@@ -562,7 +562,7 @@ fn parse_sub_stream<'a>(
                         return Err(mux_err(xlayer_u8, "MFH id out of range"));
                     }
                 }
-                obu_type if is_frame_bearing(obu_type) => {
+                obu_type if obu_type.is_frame_bearing() => {
                     let is_first = if obu_type.is_tile_group() {
                         read_is_first_tile_group(obu, xlayer_u8)?
                     } else {
@@ -1184,13 +1184,6 @@ fn write_celu_obus(
         }
     }
     Ok(())
-}
-
-fn is_frame_bearing(obu_type: ObuType) -> bool {
-    obu_type.is_tile_group()
-        || obu_type.is_sef()
-        || obu_type.is_tip_frame()
-        || obu_type == ObuType::BridgeFrame
 }
 
 #[cold]

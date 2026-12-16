@@ -636,7 +636,7 @@ impl ValidatorContext {
         let (c, moff) = (opt_or!(cs[usize::from(x.get())]), *moff);
         let (sid, g) = opt_or!(self.confirmed_activation_for(x));
         let anchor = self
-            .hls
+            .parser
             .sequence(x, sid)
             .and_then(|s| s.offset)
             .unwrap_or(moff);
@@ -702,7 +702,7 @@ impl ValidatorContext {
                             && !sg.monotonic_output_order_flag
                         {
                             let anchor = self
-                                .hls
+                                .parser
                                 .sequence(x, sid)
                                 .and_then(|s| s.offset)
                                 .unwrap_or(g.1);
@@ -734,11 +734,8 @@ impl ValidatorContext {
         let (_, g) = opt_or!(self.agreement_activation_for(x));
         let flag = g.monotonic_output_order_flag;
         let mut diffs = Vec::new();
-        for (i, act) in self.active_seq.iter().enumerate() {
-            let Ok(xu) = u8::try_from(i) else { continue };
-            let other = XId::from_bits(xu);
-            if act.is_some()
-                && other != x
+        for other in (0..32).map(XId::from_bits) {
+            if other != x
                 && let Some((_, og)) = self.agreement_activation_for(other)
                 && og.monotonic_output_order_flag != flag
             {

@@ -18,7 +18,7 @@ const fn mk(
 ) -> RoleStep {
     (
         ty,
-        CeluRole::Frame(FrameFacts {
+        CeluRole::Frame(CeluFrame {
             boundary,
             output,
             order_hint,

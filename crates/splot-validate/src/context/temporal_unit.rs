@@ -128,11 +128,6 @@ impl TemporalUnitState {
     }
 }
 
-pub(super) fn sequence_header_can_activate(obu: &Env<'_>) -> bool {
-    !obu.header.extended_layer_id.is_global()
-        && obu.header.temporal_layer_id.get() == 0
-        && obu.header.embedded_layer_id.get() == 0
-}
 pub(super) fn requires_active_sequence(obu: &Env<'_>) -> bool {
     !obu.header.extended_layer_id.is_global()
         && !matches!(
@@ -226,7 +221,13 @@ impl CvsTracker {
 }
 
 impl ValidatorContext {
-    pub(super) fn complete_tu(&mut self, eos: bool, opt: &Opt, rep: &mut Rep) {
+    pub(super) fn complete_tu(
+        &mut self,
+        eos: bool,
+        structure: &[StructureFact],
+        opt: &Opt,
+        rep: &mut Rep,
+    ) {
         let done = self.cvs.tu_index;
         if eos {
             self.tu.finish(rep);
@@ -250,27 +251,32 @@ impl ValidatorContext {
                 }
             }
             self.tc_pend.clear();
-            self.frame_unit.finish(rep);
-        } else {
-            self.frames_in_tu.clear();
-            self.frame_unit.reset_temporal_unit(rep);
+        }
+        report_structure(structure, eos, rep);
+        if !eos {
             self.clear_fh_copy_records();
         }
         self.celu
             .set_doh_flag_active(self.doh_flag_active(cmvs_win));
         self.celu.reset_temporal_unit(rep);
         self.resolve_ci_first_celu(done, opt, rep);
-        if eos {
-            self.commit_pending_ref();
-        } else {
+        if !eos {
             self.dist_m.advance_tu();
         }
     }
 
-    pub(super) fn observe_cvs_boundary_events(&mut self, obu: &Env<'_>, opt: &Opt, rep: &mut Rep) {
+    pub(super) fn observe_cvs_boundary_events(
+        &mut self,
+        obu: &Env<'_>,
+        structure: &[StructureFact],
+        opt: &Opt,
+        rep: &mut Rep,
+    ) {
         let (x, ty) = (obu.header.extended_layer_id, obu.header.obu_type);
         match ty {
-            ObuType::TemporalDelimiter if x.is_global() => self.complete_tu(false, opt, rep),
+            ObuType::TemporalDelimiter if x.is_global() => {
+                self.complete_tu(false, structure, opt, rep);
+            }
             ObuType::ClosedLoopKey | ObuType::OpenLoopKey | ObuType::RasFrame => {
                 if ty == ObuType::ClosedLoopKey {
                     self.start_cvs_for_xlayer(x, rep);
@@ -324,7 +330,11 @@ impl ValidatorContext {
     ) {
         if !prefix.cur_mfh_id.is_zero()
             && prefix.cur_mfh_id.in_range()
-            && self.hls.mfh(x, prefix.cur_mfh_id).is_some()
+            && self
+                .parser
+                .multi_frame_headers(x)
+                .and_then(|t| t.get(prefix.cur_mfh_id))
+                .is_some()
         {
             self.rap
                 .note_ref(RapHlsKey::Mfh(x, prefix.cur_mfh_id.get()), x, off);

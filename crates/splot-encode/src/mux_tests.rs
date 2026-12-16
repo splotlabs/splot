@@ -1348,7 +1348,7 @@ fn inspect_frame_obu_preserves_inter_type_ref_count_and_distinct_counters() {
                     headers.save(s);
                 }
             }
-            t if is_frame_bearing(t) => {
+            t if t.is_frame_bearing() => {
                 inspect_frame_obu(&obu, 0, first, &mut headers, &mut ref_order).unwrap();
                 first = false;
             }

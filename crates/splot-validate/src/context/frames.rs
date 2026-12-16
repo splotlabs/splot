@@ -11,46 +11,42 @@ impl ValidatorContext {
     pub(super) fn observe_frame_bearing_obu(
         &mut self,
         obu: &Env<'_>,
-        first_pic: bool,
-        first_tg: Option<bool>,
+        facts: &ObuFacts<'_>,
+        frame: &FrameFacts,
         opt: &Opt,
         rep: &mut Rep,
-    ) -> Option<FrameHeaderCore> {
+    ) {
         let (x, ty, off) = (
             obu.header.extended_layer_id,
             obu.header.obu_type,
             obu.offset,
         );
-        self.frames_in_tu.insert(x);
-        let mut r = BitReader::new(obu.payload, obu.payload_offset());
-        let prefix = if ty.is_tile_group() {
-            parse_tile_group_prefix(&mut r, ty, Some(first_pic))
-                .ok()
-                .and_then(|g| g.frame_header)
-        } else {
-            parse_frame_header_prefix(&mut r, ty, Some(first_pic)).ok()
-        }?;
-        let res = self
-            .hls
-            .resolve_frame_header_reference(&prefix, obu, opt, rep);
-        self.note_frame_rap_refs(&prefix, res, x, off);
+        let (Some(reference), Some(prefix)) = (facts.sequence, facts.frame_header_prefix()) else {
+            return;
+        };
+        self.check_sequence_reference(obu, prefix, reference, opt, rep);
+        let (res, first_pic) = (reference.id(), frame.first_picture_in_tu);
+        self.note_frame_rap_refs(prefix, res, x, off);
         let Some(sid) = res else {
             self.apply_qm_reset(obu, first_pic, None, None);
-            return None;
+            return;
         };
         if prefix.is_key_frame && !x.is_global() {
             self.activate_glcr_ref(x, sid);
         }
         let xi = usize::from(x.get());
-        check_err!(!ext_declares_seq(opt) && self.confirmed_x.contains(x) && self.active_seq[xi].is_some_and(|p| p != sid) && self.confirmed_cvs[xi] == self.cvs.started_tu[xi] => rep, off, "hls/multiple-active-sequence-headers", "7.3.6"; "obu_xlayer_id {} activates sequence header {} while sequence header {} is still active for the same coded video sequence; only one sequence header may remain active until a CLK starts a new coded video sequence", x.get(), sid.get(), self.active_seq[xi].map_or(0, SeqId::get));
-        let (prev, newly) = (self.active_seq[xi].replace(sid), self.confirmed_x.insert(x));
+        check_err!(!ext_declares_seq(opt) && self.confirmed_x.contains(x) && frame.previous_sequence.is_some_and(|p| p != sid) && self.confirmed_cvs[xi] == self.cvs.started_tu[xi] => rep, off, "hls/multiple-active-sequence-headers", "7.3.6"; "obu_xlayer_id {} activates sequence header {} while sequence header {} is still active for the same coded video sequence; only one sequence header may remain active until a CLK starts a new coded video sequence", x.get(), sid.get(), frame.previous_sequence.map_or(0, SeqId::get));
+        let (prev, newly) = (frame.previous_sequence, self.confirmed_x.insert(x));
         (self.confirmed_cvs[xi], self.confirmed_tu[xi]) =
             (self.cvs.started_tu[xi], Some(self.cvs.tu_index));
-        if let Some(act) = self.hls.sequence(x, sid) {
-            if act.offset.is_none() {
+        if let Some(act) = self.parser.sequence(x, sid) {
+            if act.offset.is_none()
+                && let ExternalHlsMode::Objects(objs) = &opt.external_hls
+                && let Some(external) = objs.sequences.get(&(x, sid))
+            {
                 self.seq_fps
                     .entry((x, sid))
-                    .or_insert((act.fingerprint, self.cvs.tu_index));
+                    .or_insert((external.fingerprint, self.cvs.tu_index));
             }
             self.confirmed_limits[xi] = Some((
                 act.header.general.max_tlayer_id,
@@ -68,61 +64,26 @@ impl ValidatorContext {
         }
         self.check_monotonic_order(x, off, opt, rep);
         self.check_seq_delay_sum(x, off, opt, rep);
-        if self
-            .frame_unit
-            .commits_pending_ref_update(obu, frame_seg_role(ty, first_tg, None))
-        {
-            self.commit_pending_ref();
-            self.prepare_ref_for_frame(x, ty, first_pic);
-        }
-        let Some(seq) = self.hls.sequence_header(x, sid) else {
-            self.apply_qm_reset(obu, first_pic, Some(sid), None);
-            return None;
+        let core = frame.core();
+        self.apply_qm_reset(obu, first_pic, Some(sid), core);
+        let (Some(parsed), Some(seq)) = (&frame.header, self.parser.sequence(x, sid)) else {
+            return;
         };
-        let mut core = init_core_from_prefix(&prefix, ty, first_pic);
         let mfh = self
-            .hls
-            .mfh(x, prefix.cur_mfh_id)
+            .parser
+            .multi_frame_headers(x)
+            .and_then(|t| t.get(prefix.cur_mfh_id))
             .filter(|m| m.mfh_seq_header_id == sid);
-        let known_ref = self.ref_layer(x).filter(|l| !l.has_unknown_active_slots());
-        let parsed = if seq.is_core_ready() {
-            parse_core_body_in_layers(
-                &mut r,
-                &mut core,
-                seq,
-                mfh,
-                known_ref,
-                obu.header.embedded_layer_id,
-                obu.header.temporal_layer_id,
-            )
-        } else {
-            Ok(())
-        };
-        core.consumed_bits = r.consumed_bits() - u64::from(ty.is_tile_group());
-        let parsed = parsed.map(|()| &core);
-        self.apply_qm_reset(obu, first_pic, Some(sid), parsed.as_ref().ok().copied());
-        let (fg_slot, mut qm_mask) = self
-            .hls
-            .layer(x)
-            .and_then(|st| {
-                let seq = &st.sequences[usize::from(sid.get())].as_ref()?.header;
-                let mfh = st
-                    .mfh
-                    .get(prefix.cur_mfh_id)
-                    .filter(|m| m.mfh_seq_header_id == sid);
-                Some(frame_core_checks(
-                    obu,
-                    parsed.as_ref().copied(),
-                    &mut r,
-                    seq,
-                    mfh,
-                    &mut self.allocs,
-                    st,
-                    opt,
-                    rep,
-                ))
-            })
-            .unwrap_or((None, 0));
+        let (fg_slot, mut qm_mask) = frame_core_checks(
+            obu,
+            parsed.as_deref(),
+            &seq.header,
+            mfh,
+            &mut self.allocs,
+            self.hls.layer_mut(x),
+            opt,
+            rep,
+        );
         if let Some(slot) = fg_slot {
             self.rap.note_ref(RapHlsKey::Fg(x, slot), x, off);
         }
@@ -131,17 +92,15 @@ impl ValidatorContext {
             qm_mask &= qm_mask - 1;
             self.rap.note_ref(RapHlsKey::Qm(x, lv), x, off);
         }
-        parsed.is_ok().then_some(core)
     }
 
     pub(super) fn observe_frame_header_copy(
         &mut self,
         obu: &Env<'_>,
-        core: Option<&FrameHeaderCore>,
-        b: Option<FrameBoundary>,
+        frame: &FrameFacts,
         rep: &mut Rep,
     ) {
-        let b = opt_or!(b);
+        let b = opt_or!(frame.boundary);
         let x = obu.header.extended_layer_id;
         let (xi, m, t, is_tg) = (
             usize::from(x.get()),
@@ -162,7 +121,7 @@ impl ValidatorContext {
                     && record_first_fh(
                         &mut self.fh_copy[xi].get_or_insert_default()[m][t],
                         obu,
-                        core,
+                        frame.core(),
                     )
                 {
                     self.fh_copy_x.insert(x);
@@ -188,49 +147,43 @@ impl ValidatorContext {
             }
         }
     }
-}
 
-impl HlsAvailabilityStore {
-    pub(super) fn resolve_frame_header_reference(
+    fn check_sequence_reference(
         &self,
-        prefix: &FrameHeaderPrefix,
         obu: &Env<'_>,
+        prefix: &FrameHeaderPrefix,
+        reference: SequenceReference,
         opt: &Opt,
         rep: &mut Rep,
-    ) -> Option<SeqId> {
-        let off = obu.offset;
-        if prefix.cur_mfh_id.is_zero() {
-            let raw = prefix.seq_header_id_in_frame_header?;
-            if raw >= MAX_SEQ_NUM {
-                emit_err!(rep, off, "frame-header/seq-header-id-out-of-range", "6.17"; "seq_header_id_in_frame_header {raw} must be less than MAX_SEQ_NUM ({MAX_SEQ_NUM})");
-                return None;
+    ) {
+        let (x, off) = (obu.header.extended_layer_id, obu.offset);
+        match reference {
+            SequenceReference::Available(sid) => {
+                if let (Some(rec), Some(seq)) = (
+                    self.parser
+                        .multi_frame_headers(x)
+                        .and_then(|t| t.get(prefix.cur_mfh_id)),
+                    self.parser.sequence(x, sid),
+                ) && !prefix.cur_mfh_id.is_zero()
+                {
+                    let (g, cur) = (&seq.header.general, prefix.cur_mfh_id);
+                    let (mm, mt) = (rec.mfh_mlayer_id, rec.mfh_tlayer_id);
+                    let (fm, ft) = (obu.header.embedded_layer_id, obu.header.temporal_layer_id);
+                    check_err!(!g.mlayer_dependency_map.depends_on(fm, mm) => rep, off, "frame-header/mfh-mlayer-dependency-missing", "7.3.8.7"; "frame header at obu_mlayer_id {} references multi-frame header {} recorded at obu_mlayer_id {}, but the loaded sequence header {}'s MLayerDependencyMap[{}][{}] is 0 (§ 6.17.2)", fm.get(), cur.get(), mm.get(), sid.get(), fm.get(), mm.get());
+                    check_err!(!g.tlayer_dependency_map.depends_on(fm, ft, mt) => rep, off, "frame-header/mfh-tlayer-dependency-missing", "7.3.8.7"; "frame header at obu_tlayer_id {} references multi-frame header {} recorded at obu_tlayer_id {}, but the loaded sequence header {}'s TLayerDependencyMap[{}][{}][{}] is 0 (§ 6.17.2)", ft.get(), cur.get(), mt.get(), sid.get(), fm.get(), ft.get(), mt.get());
+                }
             }
-            return self.resolve_sequence_header(raw, obu, opt, rep);
+            SequenceReference::Unavailable(id) => report_unavailable_sequence(obu, id, opt, rep),
+            SequenceReference::IdOutOfRange(raw) => {
+                emit_err!(rep, off, "frame-header/seq-header-id-out-of-range", "6.17"; "seq_header_id_in_frame_header {raw} must be less than MAX_SEQ_NUM ({MAX_SEQ_NUM})");
+            }
+            SequenceReference::MultiFrameHeaderIdOutOfRange(cur) => {
+                emit_err!(rep, off, "frame-header/cur-mfh-id-out-of-range", "6.17"; "cur_mfh_id {} must be less than MAX_MFH_NUM ({MAX_MFH_NUM})", cur.get());
+            }
+            SequenceReference::MultiFrameHeaderUnavailable(cur) => {
+                check_err!(!opt.has_external_hls() => rep, off, "hls/unavailable-multi-frame-header", "7.3.8.7"; "frame header references cur_mfh_id {}, but no multi-frame header with that id is available in-band (external HLS is disabled)", cur.get());
+            }
         }
-        let cur = prefix.cur_mfh_id;
-        if !cur.in_range() {
-            emit_err!(rep, off, "frame-header/cur-mfh-id-out-of-range", "6.17"; "cur_mfh_id {} must be less than MAX_MFH_NUM ({MAX_MFH_NUM})", cur.get());
-            return None;
-        }
-        let Some(rec) = self.mfh(obu.header.extended_layer_id, cur) else {
-            check_err!(!opt.has_external_hls() => rep, off, "hls/unavailable-multi-frame-header", "7.3.8.7"; "frame header references cur_mfh_id {}, but no multi-frame header with that id is available in-band (external HLS is disabled)", cur.get());
-            return None;
-        };
-        let (mm, mt) = (rec.mfh_mlayer_id, rec.mfh_tlayer_id);
-        let res =
-            self.resolve_sequence_header(u32::from(rec.mfh_seq_header_id.get()), obu, opt, rep);
-        if let Some(sid) = res
-            && let Some(h) = self.sequence_header(obu.header.extended_layer_id, sid)
-        {
-            let (g, fm, ft) = (
-                h.general,
-                obu.header.embedded_layer_id,
-                obu.header.temporal_layer_id,
-            );
-            check_err!(!g.mlayer_dependency_map.depends_on(fm, mm) => rep, off, "frame-header/mfh-mlayer-dependency-missing", "7.3.8.7"; "frame header at obu_mlayer_id {} references multi-frame header {} recorded at obu_mlayer_id {}, but the loaded sequence header {}'s MLayerDependencyMap[{}][{}] is 0 (§ 6.17.2)", fm.get(), cur.get(), mm.get(), sid.get(), fm.get(), mm.get());
-            check_err!(!g.tlayer_dependency_map.depends_on(fm, ft, mt) => rep, off, "frame-header/mfh-tlayer-dependency-missing", "7.3.8.7"; "frame header at obu_tlayer_id {} references multi-frame header {} recorded at obu_tlayer_id {}, but the loaded sequence header {}'s TLayerDependencyMap[{}][{}][{}] is 0 (§ 6.17.2)", ft.get(), cur.get(), mt.get(), sid.get(), fm.get(), ft.get(), mt.get());
-        }
-        res
     }
 }
 
@@ -238,7 +191,6 @@ impl HlsAvailabilityStore {
 fn frame_core_checks(
     obu: &Env<'_>,
     parsed: Result<&FrameHeaderCore, &Error>,
-    r: &mut BitReader<'_>,
     seq: &SequenceHeader,
     mfh: Option<&MultiFrameHeaderRecord>,
     allocs: &mut FrameAllocations,
@@ -320,14 +272,17 @@ fn frame_core_checks(
             && c.status == FrameHeaderParseStatus::IntraHeaderComplete
             && c.frame_is_intra == Some(true)
         {
-            tile_group_structure_checks(
-                obu,
-                r,
-                TileGroupLayout::from(ti),
-                ti.tile_size_bytes,
-                true,
-                rep,
-            );
+            let mut r = BitReader::new(obu.payload, obu.payload_offset());
+            if r.skip_bits(1 + c.consumed_bits).is_ok() {
+                tile_group_structure_checks(
+                    obu,
+                    &mut r,
+                    TileGroupLayout::from(ti),
+                    ti.tile_size_bytes,
+                    true,
+                    rep,
+                );
+            }
         }
     }
     let qm_mask = c
@@ -421,8 +376,4 @@ fn record_first_fh(
         ));
     }
     true
-}
-
-pub(super) fn is_frame_bearing(ty: ObuType) -> bool {
-    ty.is_tile_group() || ty.is_sef() || ty.is_tip_frame() || ty == ObuType::BridgeFrame
 }
