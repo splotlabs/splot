@@ -1566,16 +1566,16 @@ impl EncoderInterResidual {
             .get(plane)
             .copied()
             .ok_or(DecodeHeaderStateError::InvalidInterResidualCoefficientState)?;
-        let nonzero = levels
+        let coded = levels
             .iter()
             .rposition(|&q| q != 0)
-            .map_or(0, |last| last + 1);
+            .map_or(0, |last| (last + 1).next_multiple_of(32).min(levels.len()));
         let start = self.coeffs.len();
         let coeffs = LumaCoeffBlock {
             eob: eob as u16,
             quant_start: start as u32,
-            quant_len: nonzero as u16,
-            zero_tail: (levels.len() - nonzero) as u16,
+            quant_len: coded as u16,
+            zero_tail: (levels.len() - coded) as u16,
             use_tcq,
             intra_ist,
             ..LumaCoeffBlock::empty(tx_type, lossless)
@@ -1588,7 +1588,7 @@ impl EncoderInterResidual {
             tx_size,
             coeffs,
         )?;
-        self.coeffs.extend_from_slice(&levels[..nonzero]);
+        self.coeffs.extend_from_slice(&levels[..coded]);
         Ok(())
     }
 

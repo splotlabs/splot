@@ -292,18 +292,18 @@ impl GeneralIntraResidualPlan {
         mut coeffs: LumaCoeffBlock,
     ) -> core::result::Result<(ResidualPlanePlan, LumaCoeffBlock), GeneralIntraResidualError> {
         let plane = self.unit(index)?;
-        let nonzero = if eob == 0 {
+        let coded = if eob == 0 {
             0
         } else {
             quant
                 .iter()
                 .rposition(|&q| q != 0)
-                .map_or(0, |last| last + 1)
+                .map_or(0, |last| (last + 1).next_multiple_of(32).min(quant.len()))
         };
         coeffs.eob = eob as u16;
         coeffs.quant_start = 0;
-        coeffs.quant_len = nonzero as u16;
-        coeffs.zero_tail = (quant.len() - nonzero) as u16;
+        coeffs.quant_len = coded as u16;
+        coeffs.zero_tail = (quant.len() - coded) as u16;
         plane.apply_reconstruction_tx_type(&mut coeffs);
         Ok((plane, coeffs))
     }

@@ -394,7 +394,11 @@ impl InverseTransformAdd {
             return false;
         }
         #[cfg(target_arch = "x86_64")]
-        if let (Some(token), Some(dst)) = (backend.avx2_token(), T::u16_slice_mut(&mut *dst)) {
+        let avx2 = backend
+            .avx2_token()
+            .filter(|_| coeffs.len().is_multiple_of(w));
+        #[cfg(target_arch = "x86_64")]
+        if let (Some(token), Some(dst)) = (avx2, T::u16_slice_mut(&mut *dst)) {
             let block = (dst, stride, bit_depth);
             if avx2::transform_words(token, self, dequant, coeffs, false, block, &mut scratch[0]) {
                 return true;
@@ -433,7 +437,7 @@ impl InverseTransformAdd {
             );
         };
         #[cfg(target_arch = "x86_64")]
-        if let Some(token) = backend.avx2_token() {
+        if let Some(token) = avx2 {
             let sink = avx2::Sink::Add { dst, stride };
             avx2::transform(token, self, dequant, coeffs, false, sink, &mut scratch[0]);
             return true;
@@ -442,7 +446,9 @@ impl InverseTransformAdd {
         if let Some(token) = backend.neon_token() {
             match coeffs {
                 [] => {}
-                &[dc] if self.flat => neon::add_flat(token, *self, (dc, dequant), (dst, stride)),
+                [dc, rest @ ..] if self.flat && rest.len() < w && rest.iter().all(|&c| c == 0) => {
+                    neon::add_flat(token, *self, (*dc, dequant), (dst, stride));
+                }
                 _ if w * h <= 32 => neon::add_small(token, *self, (coeffs, dequant), (dst, stride)),
                 _ => neon::add(
                     token,
@@ -643,7 +649,7 @@ impl InverseTransformAdd {
             return None;
         }
         let (&dc, rest) = coeffs.split_first()?;
-        if rest.len() >= self.w() || rest.iter().any(|&coeff| coeff != 0) {
+        if rest.len() >= self.w() || rest.iter().fold(0, |bits, &coeff| bits | coeff) != 0 {
             return None;
         }
         let dc = dequant.map_or(dc, |dq| {

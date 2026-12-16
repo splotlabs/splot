@@ -882,6 +882,8 @@ fn decode_nonzero_plane_coeffs(
     let (start_idx, coeff_count) = (arena.len(), start.coeff_count());
     let scan_order =
         !use_fsc && plane == 0 && meta.intra_ist.is_some_and(|ist| ist.sec_tx_type != 0);
+    let mask = usize::from(!scan_order) * (usize::from(tx.width) - 1);
+    let stored = |len: usize| start_idx + ((len + mask) & !mask);
     #[cfg(feature = "block-evidence")]
     let coding;
     if use_fsc {
@@ -894,7 +896,7 @@ fn decode_nonzero_plane_coeffs(
             lines,
             &mut arena[start_idx..],
         );
-        arena.truncate(start_idx + qend.as_ref().map_or(0, |&end| end));
+        arena.truncate(stored(qend.as_ref().map_or(0, |&end| end)));
         qend.map_err(|source| E::StagedFscPass { source })?;
         #[cfg(feature = "block-evidence")]
         {
@@ -902,15 +904,12 @@ fn decode_nonzero_plane_coeffs(
         }
     } else {
         let tx_class = splot_recon::tx_class(plane_tx_type);
-        arena.resize(
-            start_idx
-                + if scan_order {
-                    eob
-                } else {
-                    scan_extent(tx_class, tx, eob)
-                },
-            0,
-        );
+        let extent = if scan_order {
+            eob
+        } else {
+            scan_extent(tx_class, tx, eob)
+        };
+        arena.resize(stored(extent), 0);
         let qend = decode_ordinary_transform_block(
             context,
             cdfs,
@@ -929,7 +928,7 @@ fn decode_nonzero_plane_coeffs(
         );
         #[cfg(feature = "block-evidence")]
         {
-            arena.truncate(start_idx + qend.as_ref().map_or(0, |b| b.quant_end));
+            arena.truncate(stored(qend.as_ref().map_or(0, |b| b.quant_end)));
             let ord = qend.map_err(|source| E::StagedNonZeroPass { source })?;
             coding = if ord.dc_parity_hidden {
                 CoefficientCoding::HiddenDcParity
@@ -939,7 +938,7 @@ fn decode_nonzero_plane_coeffs(
         }
         #[cfg(not(feature = "block-evidence"))]
         {
-            arena.truncate(start_idx + qend.as_ref().map_or(0, |&end| end));
+            arena.truncate(stored(qend.as_ref().map_or(0, |&end| end)));
             qend.map_err(|source| E::StagedNonZeroPass { source })?;
         }
     }

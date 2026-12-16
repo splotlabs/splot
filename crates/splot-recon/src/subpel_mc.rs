@@ -29,12 +29,9 @@ mod portable;
 mod refinemv_window;
 #[cfg_attr(
     not(target_arch = "aarch64"),
-    allow(
-        dead_code,
-        reason = "walked by the NEON kernels; AVX2 has its own rows"
-    )
+    allow(dead_code, reason = "the strip and pair walkers run on NEON only")
 )]
-mod rows;
+pub(crate) mod rows;
 mod search_window;
 mod sixteen_bit;
 mod tip_overlap;

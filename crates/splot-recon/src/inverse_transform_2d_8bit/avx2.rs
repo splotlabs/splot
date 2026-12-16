@@ -11,6 +11,7 @@ mod tables;
 use super::{FlatDequant, InverseTransformAdd};
 use crate::inverse_transform::InverseTransform1dType;
 use crate::inverse_transform_2d::InverseTransform2dDim;
+use crate::subpel_mc::rows::rows_mut;
 use tables::{
     ADJACENT_PAIRS, ADST4, ADST8, ADST16, DCT_PAIRS, DCT4, DCT8, DCT8_SPLIT, DCT16, DCT16_SPLIT,
     DCT32, DCT32_EVEN, DCT32_ODD, DDTX8, DDTX16, FDDT8, FDDT16, FDST4, FDST8, FDST16, INTERLEAVE,
@@ -181,8 +182,7 @@ impl Round {
 }
 
 #[derive(Clone, Copy)]
-struct Input<'a, const DQ: bool, const RS: bool> {
-    coeffs: &'a [i32],
+struct Input<const DQ: bool, const RS: bool> {
     dc: __m256i,
     ac: __m256i,
     shift: __m128i,
@@ -194,20 +194,17 @@ fn stage<const DQ: bool, const RS: bool>(
     t: Avx2,
     coeffs: &[i32],
     dq: &FlatDequant,
-    count: usize,
     staged: &mut [i32],
 ) {
-    let input = Input::<DQ, false>::new(coeffs, dq);
-    let load = |offset| {
-        let v = input.finish(input.coeffs8(t, offset), offset == 0);
+    let input = Input::<DQ, false>::new(dq);
+    let load = |lanes: &[i32; 8], dc: bool| {
+        let v = input.finish(i32x8::load_array_ref(t, lanes).into(), dc);
         if RS && !DQ { rescale(v) } else { v }
     };
-    for (j, out) in staged
-        .chunks_exact_mut(8)
-        .take(count.div_ceil(16))
-        .enumerate()
-    {
-        let mut packed = _mm256_packs_epi32(load(16 * j), load(16 * j + 8));
+    let (halves, _) = coeffs.as_chunks::<8>().0.as_chunks::<2>();
+    let staged = staged.as_chunks_mut::<8>().0;
+    for (j, ([a, b], out)) in halves.iter().zip(staged).enumerate() {
+        let mut packed = _mm256_packs_epi32(load(a, j == 0), load(b, false));
         if RS && DQ {
             packed = _mm256_mulhrs_epi16(packed, _mm256_set1_epi16(2896 * 8));
         }
@@ -215,59 +212,16 @@ fn stage<const DQ: bool, const RS: bool>(
     }
 }
 
-impl<'a, const DQ: bool, const RS: bool> Input<'a, DQ, RS> {
+impl<const DQ: bool, const RS: bool> Input<DQ, RS> {
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn new(coeffs: &'a [i32], dq: &FlatDequant) -> Self {
+    fn new(dq: &FlatDequant) -> Self {
         let (dc, ac) = (dq.dc as i32, dq.ac as i32);
         Self {
-            coeffs,
             dc: _mm256_setr_epi32(dc, ac, ac, ac, ac, ac, ac, ac),
             ac: _mm256_set1_epi32(ac),
             shift: _mm_cvtsi32_si128(3 + dq.denom_shift as i32),
         }
-    }
-
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    fn coeffs4(self, t: Avx2, start: usize) -> __m128i {
-        if start + 4 <= self.coeffs.len() {
-            return load4(t, self.coeffs, start);
-        }
-        let mut padded = [0i32; 4];
-        for (i, slot) in padded.iter_mut().enumerate().take(3) {
-            if let Some(&coeff) = self.coeffs.get(start + i) {
-                *slot = coeff;
-            }
-        }
-        i32x4::load_array(t, padded).into()
-    }
-
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    fn coeffs8(self, t: Avx2, start: usize) -> __m256i {
-        let len = self.coeffs.len();
-        if start + 8 <= len {
-            return load8(t, self.coeffs, start);
-        }
-        if start >= len {
-            return _mm256_setzero_si256();
-        }
-        let n = (len - start) as i32;
-        let lane = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
-        if len >= 8 {
-            let tail = load8(t, self.coeffs, len - 8);
-            let index = _mm256_add_epi32(lane, _mm256_set1_epi32(8 - n));
-            let moved = _mm256_permutevar8x32_epi32(tail, index);
-            return _mm256_and_si256(moved, _mm256_cmpgt_epi32(_mm256_set1_epi32(n), lane));
-        }
-        let mut padded = [0i32; 8];
-        for (i, slot) in padded.iter_mut().enumerate().take(7) {
-            if let Some(&coeff) = self.coeffs.get(start + i) {
-                *slot = coeff;
-            }
-        }
-        i32x8::load_array(t, padded).into()
     }
 
     #[inline]
@@ -405,38 +359,6 @@ fn row_pass<const N: usize, const H: usize, const KIND: u8>(
     mask
 }
 
-#[derive(Clone, Copy)]
-struct Rows<'a, const W: usize> {
-    full: &'a [[i32; W]],
-    tail: __m256i,
-}
-
-impl<'a, const W: usize> Rows<'a, W> {
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    fn new<const DQ: bool, const RS: bool>(t: Avx2, input: Input<'a, DQ, RS>) -> Self {
-        let (full, rest) = input.coeffs.as_chunks::<W>();
-        let at = full.len() * W;
-        let tail = match (rest.is_empty(), W) {
-            (true, _) => _mm256_setzero_si256(),
-            (false, 4) => _mm256_castsi128_si256(input.coeffs4(t, at)),
-            _ => input.coeffs8(t, at),
-        };
-        Self { full, tail }
-    }
-
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    fn row(self, t: Avx2, r: usize) -> __m256i {
-        match self.full.get(r) {
-            Some(row) if W == 4 => _mm256_castsi128_si256(load4(t, row, 0)),
-            Some(row) => load8(t, row, 0),
-            None if r == self.full.len() => self.tail,
-            None => _mm256_setzero_si256(),
-        }
-    }
-}
-
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 #[expect(
@@ -456,10 +378,15 @@ fn row_pass_direct<
     (pairs, shift): (&[(u8, u8)], u32),
     out: &mut [i32; 16 * PAIR],
 ) -> u32 {
-    let input = Input::<DQ, RS>::new(coeffs, dq);
-    let rows = Rows::<W>::new(t, input);
+    let input = Input::<DQ, RS>::new(dq);
+    let rows = coeffs.as_chunks::<W>().0;
+    let coded = rows.len();
+    let row_at = |r: usize| match rows.get(r) {
+        Some(row) if W == 4 => _mm256_castsi128_si256(load4(t, row, 0)),
+        Some(row) => load8(t, row, 0),
+        None => _mm256_setzero_si256(),
+    };
     let round = Round::new(shift);
-    let coded = coeffs.len().div_ceil(W);
     let mut mask = 0;
     for (q, &(a, b)) in pairs.iter().enumerate().take(16) {
         let (a, b) = (usize::from(a), usize::from(b));
@@ -468,7 +395,7 @@ fn row_pass_direct<
         }
         mask |= 1 << q;
         let pair = if W == 4 {
-            let x = _mm256_permute2x128_si256::<0x20>(rows.row(t, a), rows.row(t, b));
+            let x = _mm256_permute2x128_si256::<0x20>(row_at(a), row_at(b));
             let x = input.finish(x, a == 0);
             _mm256_broadcastsi128_si256(if RK == IDENTITY {
                 let v = _mm256_mullo_epi32(clamp16(x), _mm256_set1_epi32(row.2));
@@ -477,8 +404,8 @@ fn row_pass_direct<
                 row4_pairs(t, _mm256_packs_epi32(x, x), row.1.as_flattened(), round)
             })
         } else {
-            let xa = input.finish(rows.row(t, a), a == 0);
-            let xb = input.finish(rows.row(t, b), b == 0);
+            let xa = input.finish(row_at(a), a == 0);
+            let xb = input.finish(row_at(b), b == 0);
             if RK == IDENTITY {
                 let scale = _mm256_set1_epi32(row.2);
                 let va = round.apply(_mm256_mullo_epi32(clamp16(xa), scale));
@@ -1051,7 +978,7 @@ fn col_pass<const M: usize, const HM: usize, const KIND: u8, const OUT: u8, cons
         w,
         c: 0,
     };
-    for c in 0..(w / 8).clamp(1, PAIR / 8) {
+    for c in 0..(w / 8).clamp(1, if OUT == DIRECT { 1 } else { PAIR / 8 }) {
         put.c = c;
         let mut v = [_mm256_setzero_si256(); HM];
         for (q, v) in v.iter_mut().enumerate() {
@@ -1352,9 +1279,12 @@ fn add_pairs<const W: usize>(
     (stride, h): (usize, usize),
     mut pair: impl FnMut(usize) -> __m256i,
 ) {
-    let mut rest = dst;
+    let Some((mut rows, last)) = rows_mut(dst, 0, stride, W, h) else {
+        return;
+    };
+    let mut last = Some(last);
     for m in 0..h / 2 {
-        let Some((a, b)) = rest.split_at_mut_checked(stride) else {
+        let (Some(a), Some(b)) = (rows.next(), rows.next().or_else(|| last.take())) else {
             return;
         };
         let packed = pair(m);
@@ -1364,10 +1294,6 @@ fn add_pairs<const W: usize>(
             };
             add_rows::<W>(a, b, packed);
         }
-        let Some(next) = b.get_mut(stride..) else {
-            return;
-        };
-        rest = next;
     }
 }
 
@@ -1583,13 +1509,12 @@ macro_rules! row_passes {
             };
             rows8_pass($t, $shape, rows, $pairs)
         } else {
-            let coded = ($coeffs.len() + w - 1) >> $shape.w_log2;
-            let count = coded * w;
+            let coded = $coeffs.len() >> $shape.w_log2;
             match ($dequant.is_some(), $shape.rescale) {
-                (true, false) => stage::<true, false>($t, $coeffs, dq, count, $staged),
-                (true, true) => stage::<true, true>($t, $coeffs, dq, count, $staged),
-                (false, false) => stage::<false, false>($t, $coeffs, dq, count, $staged),
-                (false, true) => stage::<false, true>($t, $coeffs, dq, count, $staged),
+                (true, false) => stage::<true, false>($t, $coeffs, dq, $staged),
+                (true, true) => stage::<true, true>($t, $coeffs, dq, $staged),
+                (false, false) => stage::<false, false>($t, $coeffs, dq, $staged),
+                (false, true) => stage::<false, true>($t, $coeffs, dq, $staged),
             }
             rows($t, $shape, $staged, coded, $pairs)
         }
