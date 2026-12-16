@@ -92,6 +92,20 @@ fn frame_unit_order_cases_2() {
 }
 
 #[test]
+fn a_duplicate_content_interpretation_is_an_error_at_its_second_obu() {
+    let (base, ci) = (seg_td_and_seq(), content_interpretation_obu(0, 0, None));
+    let report = validate(&obus![&base, &ci, &ci, clk_frame_decidable(true, true)]);
+    let found: Vec<_> = report
+        .diagnostics
+        .iter()
+        .filter(|d| d.rule_id == "frame-unit/duplicate-content-interpretation")
+        .map(|d| (d.severity, d.byte_offset.map(ByteOffset::get)))
+        .collect();
+    let second = (base.len() + ci.len() + 1) as u64;
+    assert_eq!(found, [(Severity::Error, Some(second))]);
+}
+
+#[test]
 fn frame_unit_order_batch_2() {
     let (base, sef, ci) = (
         seg_td_and_seq(),

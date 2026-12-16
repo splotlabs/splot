@@ -244,8 +244,8 @@ impl ValidatorContext {
             }
             ObuType::RasFrame | ObuType::Switch => {
                 let pres = resolved
-                    .and_then(|id| self.hls.sequence_header(x, id))
-                    .map(|h| h.general.mlayer_dependency_map.presence_map());
+                    .and_then(|id| self.parser.sequence(x, id))
+                    .map(|s| s.header.general.mlayer_dependency_map.presence_map());
                 let qm = &mut self.hls.layer_mut(x).qm;
                 match core {
                     Some(c) if c.reached_qm_reset => {
@@ -529,7 +529,7 @@ impl ValidatorContext {
                         continue;
                     };
                     if seen == tu {
-                        if !suf || self.frame_unit.completed_units_for_embedded_layer(xl, ml) > 0 {
+                        if !suf || self.parser.completed_frame_units(xl, ml) > 0 {
                             eager.push((xl, ml));
                         }
                     } else {

@@ -17,6 +17,7 @@ workspace = true
 
 [dependencies]
 splot-core.workspace = true
+splot-parser.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 

@@ -128,12 +128,7 @@ fn metadata_truncated_observer_is_silent() {
         ValidatorContext::default(),
     );
     for obu in &obus {
-        ctx.observe_obu(
-            obu,
-            &mut crate::checks::ParsedObuPayload::parse(obu),
-            &opts,
-            &mut obs_r,
-        );
+        ctx.observe_obu(obu, &opts, &mut obs_r);
     }
     assert!(obs_r.diagnostics.is_empty(), "{obs_r}");
 }

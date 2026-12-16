@@ -4,7 +4,6 @@
 //! Layer metadata evidence from AV2 § 6.14 and § 7.3.8.11.
 
 use super::*;
-use splot_core::obu::{ParsedObu, PayloadStatus};
 
 /// Effective content interpretation for one embedded layer at a completed TU.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,12 +45,11 @@ type Rap = (Off, Option<Off>, MId, MLayerPresenceMap);
 
 /// Tracks effective CI from ordered AV2 OBU envelopes for one stream.
 pub struct LayerMetadataTracker {
-    hls: HlsAvailabilityStore,
-    options: ValidationOptions,
+    parser: Parser,
+    unknown_inheritance: bool,
     active_ci: BTreeMap<XId, CiEpoch>,
     pending_ci: BTreeMap<(XId, MId), CiLayer>,
     pending_rap: BTreeMap<XId, Option<Rap>>,
-    seen_frames: XLayerSet,
     tu_index: u64,
     pending: bool,
 }
@@ -59,18 +57,17 @@ pub struct LayerMetadataTracker {
 impl LayerMetadataTracker {
     /// Creates an empty tracker with the supplied external HLS options.
     #[must_use]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "keeps the published signature"
+    )]
     pub fn new(options: ValidationOptions) -> Self {
-        let mut hls = HlsAvailabilityStore::default();
-        if let ExternalHlsMode::Objects(objs) = &options.external_hls {
-            hls.load_sequences(objs);
-        }
         Self {
-            hls,
-            options,
+            parser: external_parser(&options),
+            unknown_inheritance: options.has_external_hls(),
             active_ci: BTreeMap::new(),
             pending_ci: BTreeMap::new(),
             pending_rap: BTreeMap::new(),
-            seen_frames: XLayerSet::default(),
             tu_index: 0,
             pending: false,
         }
@@ -79,57 +76,36 @@ impl LayerMetadataTracker {
     /// Observes an OBU, returning the completed TU index when a global temporal delimiter closes a pending TU (`None` otherwise).
     pub fn observe(&mut self, obu: &ObuEnvelope<'_>) -> Option<u64> {
         let (x, ty) = (obu.header.extended_layer_id, obu.header.obu_type);
+        let facts = self.parser.observe(obu);
         if ty == ObuType::TemporalDelimiter && x.is_global() {
             let done = self.finish();
             self.tu_index = self.tu_index.saturating_add(1);
             return done;
         }
         self.pending = true;
-        if x.get() >= 31 || obu.header.embedded_layer_id.get() >= 8 {
+        if x.is_global() {
             return None;
         }
         match ty {
-            ObuType::SequenceHeader if sequence_header_can_activate(obu) => {
-                if let Ok(PayloadStatus::Parsed(ParsedObu::SequenceHeader(h))) =
-                    obu.payload_status()
-                {
-                    let id = h.general.seq_header_id;
-                    self.hls.layer_mut(x).sequences[usize::from(id.get())] =
-                        Some(Box::new(StoredSequenceHeader {
-                            header: *h,
-                            offset: Some(obu.offset),
-                            fingerprint: payload_fingerprint(obu.payload),
-                        }));
-                }
-            }
-            ObuType::MultiFrameHeader => {
-                if let Ok(PayloadStatus::Parsed(ParsedObu::MultiFrameHeader(mfh))) =
-                    obu.payload_status()
-                {
-                    self.hls.layer_mut(x).mfh.save_from_obu(obu, &mfh);
-                }
-            }
-            ObuType::ContentInterpretation => self.observe_ci(obu),
-            _ if is_frame_bearing(ty) => {
-                let first = self.seen_frames.insert(x);
-                if matches!(ty, ObuType::ClosedLoopKey | ObuType::OpenLoopKey) {
-                    self.observe_rap(obu, first);
-                }
-            }
+            ObuType::ContentInterpretation => self.observe_ci(obu, &facts),
+            ObuType::ClosedLoopKey | ObuType::OpenLoopKey => self.observe_rap(obu, &facts),
             _ => {}
         }
         None
     }
 
-    fn observe_ci(&mut self, obu: &Env<'_>) {
+    fn observe_ci(&mut self, obu: &Env<'_>, facts: &ObuFacts<'_>) {
         let key = (obu.header.extended_layer_id, obu.header.embedded_layer_id);
-        if let Ok(PayloadStatus::Parsed(ParsedObu::ContentInterpretation(c))) = obu.payload_status()
+        if let Ok(ObuPayload {
+            syntax: PayloadStatus::Parsed(ParsedObu::ContentInterpretation(c)),
+            tail: Some(Ok(())),
+        }) = &facts.payload
         {
             match self.pending_ci.entry(key) {
                 Entry::Vacant(e) => {
-                    e.insert(CiLayer::Signaled(obu.offset, Vec::new(), c));
+                    e.insert(CiLayer::Signaled(obu.offset, Vec::new(), *c));
                 }
-                Entry::Occupied(mut e) if matches!(e.get(), CiLayer::Signaled(_, _, v) if v.information_differs(&c)) =>
+                Entry::Occupied(mut e) if matches!(e.get(), CiLayer::Signaled(_, _, v) if v.information_differs(c)) =>
                 {
                     e.insert(CiLayer::Unavailable);
                 }
@@ -140,29 +116,41 @@ impl LayerMetadataTracker {
         }
     }
 
-    fn observe_rap(&mut self, obu: &Env<'_>, first: bool) {
-        let mut r = BitReader::new(obu.payload, obu.payload_offset());
-        let p = parse_tile_group_prefix(&mut r, obu.header.obu_type, Some(first));
-        if p.as_ref().is_ok_and(|g| !g.is_first_tile_group) {
+    fn observe_rap(&mut self, obu: &Env<'_>, facts: &ObuFacts<'_>) {
+        if matches!(
+            &facts.payload,
+            Ok(ObuPayload {
+                syntax: PayloadStatus::PrefixParsed {
+                    prefix: FramePayloadPrefix::TileGroup(group),
+                    ..
+                },
+                ..
+            }) if !group.is_first_tile_group
+        ) {
             return;
         }
-        let rap = p.ok().and_then(|g| g.frame_header).and_then(|fp| {
-            let mut rep = Rep::new();
-            let id = self
-                .hls
-                .resolve_frame_header_reference(&fp, obu, &self.options, &mut rep)?;
-            let seq = rep
-                .is_conformant()
-                .then(|| self.hls.sequence(obu.header.extended_layer_id, id))
-                .flatten()?;
-            Some((
-                obu.offset,
-                seq.offset,
-                seq.header.general.max_mlayer_id,
-                seq.header.general.mlayer_dependency_map.presence_map(),
-            ))
-        });
-        self.pending_rap.insert(obu.header.extended_layer_id, rap);
+        let x = obu.header.extended_layer_id;
+        let rap = facts
+            .sequence
+            .and_then(SequenceReference::id)
+            .and_then(|id| self.parser.sequence(x, id))
+            .filter(|seq| {
+                let (m, t) = (obu.header.embedded_layer_id, obu.header.temporal_layer_id);
+                let mfh = facts.frame_header_prefix().map(|p| p.cur_mfh_id);
+                seq.header.is_fully_parsed()
+                    && mfh.is_some_and(|id| {
+                        id.is_zero()
+                            || self.parser.multi_frame_headers(x).is_some_and(|table| {
+                                table.resolve_for_frame(id, &seq.header, m, t).is_ok()
+                            })
+                    })
+            })
+            .map(|seq| {
+                let general = &seq.header.general;
+                let presence = general.mlayer_dependency_map.presence_map();
+                (obu.offset, seq.offset, general.max_mlayer_id, presence)
+            });
+        self.pending_rap.insert(x, rap);
     }
 
     /// Completes the last pending TU at clean end of input.
@@ -179,7 +167,6 @@ impl LayerMetadataTracker {
             }
         }
         self.pending_ci.clear();
-        self.seen_frames.clear();
         Some(self.tu_index)
     }
 
@@ -223,7 +210,7 @@ impl LayerMetadataTracker {
         {
             let val = if let Some(d) = self.pending_ci.remove(&(x, MId::from_bits(i as u8))) {
                 d
-            } else if matches!(self.options.external_hls, ExternalHlsMode::Provided(_)) {
+            } else if self.unknown_inheritance {
                 CiLayer::Unavailable
             } else if let Some(s) = src {
                 let prepend =

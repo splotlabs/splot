@@ -146,8 +146,8 @@ fn classify(rest: &[u8], error: &Error) -> Next {
 /// units. A temporal delimiter starts the next unit and stays in the input.
 ///
 /// The scan position survives between calls, so each OBU is examined once and the caller can move
-/// the bytes to another allocation. After an error the framer repeats the error until
-/// [`Self::reset`].
+/// the bytes to another allocation. An error does not move the scan position: the same input gives
+/// the same error until [`Self::reset`].
 #[derive(Debug, Clone)]
 pub struct TuFramer {
     offset: ByteOffset,
