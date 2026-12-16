@@ -301,6 +301,39 @@ fn structure_departures_keep_every_obu_and_its_offset() {
 }
 
 #[test]
+fn suffix_metadata_ends_a_frame_unit_and_cannot_start_one() {
+    let mut unit = units("syn-multi-tile-group-intra-256x128.ivf").remove(0);
+    let first = unit
+        .iter()
+        .position(|o| obu_type(o) == ObuType::ClosedLoopKey);
+    let first = first.unwrap();
+    let suffix = vec![0x02, 0x20, 0x80];
+    assert_eq!(obu_type(&suffix), ObuType::MetadataShort);
+    let run = |unit: &[Vec<u8>]| {
+        let (mut parser, bytes) = (Parser::new(), unit.concat());
+        let items = parser.obus(&bytes, ByteOffset::new(0)).map(Result::unwrap);
+        let (boundaries, structure): (Vec<_>, Vec<_>) = items
+            .map(|(_, facts)| (facts.frame.and_then(|f| f.boundary), facts.structure))
+            .unzip();
+        let kinds: Vec<_> = structure.concat().iter().map(|f| f.kind).collect();
+        (boundaries.into_iter().flatten().collect::<Vec<_>>(), kinds)
+    };
+    let (new, more) = (FrameBoundary::OpensNewUnit, FrameBoundary::ContinuesUnit);
+    let (boundaries, kinds) = run(&unit[..first + 2]);
+    assert_eq!((&boundaries[..], &kinds[..]), (&[new, more][..], &[][..]));
+
+    unit.insert(first + 1, suffix.clone());
+    let (boundaries, kinds) = run(&unit[..first + 3]);
+    assert_eq!(boundaries, [new, new]);
+    assert_eq!(kinds, [StructureKind::MissingFirstTileGroup]);
+
+    unit.swap(first, first + 1);
+    let (boundaries, kinds) = run(&unit[..first + 3]);
+    assert_eq!(boundaries, [new, more]);
+    assert_eq!(kinds, [StructureKind::EarlySuffixMetadata]);
+}
+
+#[test]
 fn an_error_ends_the_unit_after_its_valid_obus() {
     let mut parser = Parser::new();
     assert!(parser.obus(&[], ByteOffset::new(7)).next().is_none());

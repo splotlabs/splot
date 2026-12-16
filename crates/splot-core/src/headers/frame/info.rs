@@ -380,15 +380,8 @@ pub fn parse_core_body(
     mfh: Option<&MultiFrameHeaderRecord>,
     refs: Option<&ReferenceHeaderState>,
 ) -> Result<()> {
-    parse_core_body_in_layers(
-        reader,
-        core,
-        seq,
-        mfh,
-        refs,
-        EmbeddedLayerId::BASE,
-        TemporalLayerId::BASE,
-    )
+    let (mlayer, tlayer) = (EmbeddedLayerId::BASE, TemporalLayerId::BASE);
+    parse_core_body_in_layers(reader, core, seq, mfh, refs, mlayer, tlayer)
 }
 /// [`parse_core_body`] of a frame whose OBU codes `mlayer` and `tlayer`.
 ///

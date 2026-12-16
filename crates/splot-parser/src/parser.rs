@@ -62,7 +62,9 @@ pub struct FrameFacts {
     pub first_picture_in_tu: bool,
     /// The relation to the coded frame units of the layer. `None` for the global layer.
     pub boundary: Option<FrameBoundary>,
-    /// Whether the frame is output. `None` when the parsed syntax does not show it.
+    /// Whether the frame is output. `None` when the parsed syntax does not show it. The active
+    /// sequence header decides this for a bridge frame, also when the frame refers to a header
+    /// that is not available.
     pub output: Option<bool>,
     /// The active sequence header of the layer before this OBU.
     pub previous_sequence: Option<SequenceHeaderId>,
@@ -205,8 +207,11 @@ impl Parser {
         self.advance(obu, &mut NoopObserver)
     }
 
-    /// [`Self::observe`] with an event for each syntax element of the payload, for example for a
+    /// [`Self::observe`] with an event for each syntax element that it reads, for example for a
     /// [`SyntaxRecorder`](splot_core::syntax::SyntaxRecorder).
+    ///
+    /// The events of a frame OBU stop where the frame header or its modeled syntax ends. The
+    /// elements after `seq_header_id_in_frame_header` are not in the scope of the payload prefix.
     pub fn observe_syntax<'a, O: SyntaxObserver>(
         &mut self,
         obu: &ObuEnvelope<'a>,
