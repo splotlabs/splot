@@ -99,9 +99,9 @@ fn search_windows_sads_and_bilinear_u8_match_scalar() {
             let (mut exp, mut act, mut go) =
                 (vec![0u16; bw * bh], vec![0u8; bw * bh], vec![0u8; bw * bh]);
             put_strided(be, &view, &prm, &mut exp, bw).unwrap();
-            assert!(search_window::subpel_predict_bilinear_search_window_u8(
-                be, &view, &prm, &mut act
-            ));
+            let plane = SearchPlane::new(&view, [rw as i32 - 1, rh as i32 - 1]);
+            let start = [prm.start_x >> 6, prm.start_y >> 6];
+            search_window::bilinear_window_u8(be, &plane, start, [bw, bh], &mut act).unwrap();
             let phs = [ph as u8 % 16, ph as u8 / 16];
             baseline_simd!(s => search_window::generic::window(s, &tex, [10 * rw + 6, rw], [bw, bh], phs, &mut go));
             assert_eq!(go, act);

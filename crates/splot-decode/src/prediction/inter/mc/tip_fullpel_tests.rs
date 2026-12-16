@@ -60,14 +60,11 @@ helpers! {
         assert_eq!(fast.is_some(), c.fast);
         if let Some(fast) = fast { assert_eq!(fast, full); }
     }
-    fn scalar_tip_sad(a: &[u16; 256], b: &[u16; 256], dx: i32, dy: i32) -> u32 {
-        (2..14).step_by(2).flat_map(|y| (2..14).map(move |x| (x, y)))
-            .map(|(x, y)| u32::from(a[((y + dy) * 16 + x + dx) as usize].abs_diff(b[((y - dy) * 16 + x - dx) as usize]))).sum()
+    fn scalar_tip_sad(a: &[u16; 256], b: &[u16; 256]) -> u32 {
+        (2..14).step_by(2).flat_map(|y| (2..14).map(move |x| y * 16 + x)).map(|at| u32::from(a[at].abs_diff(b[at]))).sum()
     }
-    fn window_params(size: usize, x0: i32, y0: i32, (hp, vp): (i32, i32), bit_depth: BitDepth) -> SubpelPredictParams {
-        let bounds = |origin: i32| if size == 8 { (origin - 3, origin + 11) } else { (origin + 1, origin + size as i32 - 1) };
-        let ((first_x, last_x), (first_y, last_y)) = (bounds(x0), bounds(y0));
-        SubpelPredictParams { interp: InterpolationFilter::Bilinear, w: size, h: size, start_x: (x0 << 10) + (hp << 6), start_y: (y0 << 10) + (vp << 6), step_x: 1024, step_y: 1024, first_x, last_x, first_y, last_y, bit_depth }
+    fn window_params(x0: i32, y0: i32, (hp, vp): (i32, i32), bit_depth: BitDepth) -> SubpelPredictParams {
+        SubpelPredictParams { interp: InterpolationFilter::Bilinear, w: 8, h: 8, start_x: (x0 << 10) + (hp << 6), start_y: (y0 << 10) + (vp << 6), step_x: 1024, step_y: 1024, first_x: x0 - 3, last_x: x0 + 11, first_y: y0 - 3, last_y: y0 + 11, bit_depth }
     }
     fn partly_published(rows: usize) -> (RefFrameSlot<u8>, FrameSlotWriter<u8>) {
         let tex = reference::<u8>(BitDepth::Eight, &[]);
@@ -123,8 +120,8 @@ helpers! {
                 let (block, area, mut whole, mut centre) = (([x, y], [24; 2]), Some((v, [16; 2])), [0u16; 576], [u16::MAX; 576]);
                 let luma = LumaReference::new(sink.info(), ReferencePlanes::settled(r), ByteOffset::new(0));
                 crate::test_support::with_auto_backend!(backend => {
-                    super::super::optflow::initial_luma_prediction::<_, 0>(backend, &luma, block, v, area, None, &mut whole).unwrap();
-                    super::super::optflow::initial_luma_prediction::<_, 2>(backend, &luma, block, v, area, None, &mut centre).unwrap();
+                    super::super::optflow::initial_luma_prediction::<_, 0>(backend, &luma, block, v, area, &mut whole).unwrap();
+                    super::super::optflow::initial_luma_prediction::<_, 2>(backend, &luma, block, v, area, &mut centre).unwrap();
                 });
                 for (i, (&w, &c)) in whole.iter().zip(&centre).enumerate() {
                     let inside = (2..22).contains(&(i / 24)) && (2..22).contains(&(i % 24));
@@ -133,32 +130,23 @@ helpers! {
             }
         }
     }
-    fn check_search_window<T: ReconSample>(samples: &[T], bd: BitDepth, size: usize) {
-        let (w, h, inner) = (40usize, 36usize, size as i32 - 1);
-        let view = PlaneSlice::from_contiguous(samples, w, h).unwrap();
-        let edge = (w as i32 - 1 - inner, h as i32 - 1 - inner);
-        let origins = if size == 8 { [(0, 0), (9, 4), (31, 27)] } else { [(-1, -1), (5, 3), edge] };
+    fn check_unit_prediction<T: ReconSample>(samples: &[T], bd: BitDepth) {
+        let view = PlaneSlice::from_contiguous(samples, 40, 36).unwrap();
         crate::test_support::with_auto_backend!(backend => {
-            for (x0, y0) in origins {
+            for (x0, y0) in [(0, 0), (9, 4), (31, 27)] {
                 for (hp, vp) in (0..16).flat_map(|a| (0..16).map(move |b| (a, b))) {
-                    let p = window_params(size, x0, y0, (hp, vp), bd);
-                    let (mut want, mut got) = (vec![0u16; size * size], vec![0x5a5au16; size * size]);
-                    splot_recon::subpel_predict_block_strided_into_with(backend, &view, &p, &mut want, size).unwrap();
-                    assert!(bilinear_search_window(backend, &view, &p, &mut got));
+                    let p = window_params(x0, y0, (hp, vp), bd);
+                    let (mut want, mut got) = ([0u16; 64], [0x5a5au16; 64]);
+                    splot_recon::subpel_predict_block_strided_into_with(backend, &view, &p, &mut want, 8).unwrap();
+                    assert!(predict_bilinear(backend, &view, &p, &mut got));
                     assert_eq!(got, want);
                 }
             }
-            let mut out = vec![0u16; size * size];
-            let bad_cases = if size == 8 {
-                let mut tight = window_params(size, 9, 4, (3, 5), bd);
-                tight.last_x = 16;
-                [tight, window_params(size, 32, 4, (3, 5), bd), window_params(size, -1, 4, (3, 5), bd)]
-            } else {
-                let mut wide = window_params(size, 5, 3, (3, 5), bd);
-                wide.last_x += 1;
-                [wide, window_params(size, edge.0 + 1, edge.1, (3, 5), bd), window_params(size, -2, 3, (3, 5), bd)]
-            };
-            for bad in bad_cases { assert!(!bilinear_search_window(backend, &view, &bad, &mut out)); }
+            let mut tight = window_params(9, 4, (3, 5), bd);
+            tight.last_x = 16;
+            for bad in [tight, window_params(32, 4, (3, 5), bd), window_params(-1, 4, (3, 5), bd)] {
+                assert!(!predict_bilinear(backend, &view, &bad, &mut [0; 64]));
+            }
         });
     }
     fn timing_window<T: ReconSample>(depth: BitDepth) {
@@ -166,37 +154,27 @@ helpers! {
         let backend = resolved.backend();
         let samples: Vec<_> = (0..40 * 36).map(|i| T::try_from_u16((i * 73 + i / 40 * 13) as u16 & depth.max_sample()).unwrap()).collect();
         let view = PlaneSlice::from_contiguous(&samples, 40, 36).unwrap();
-        for size in [8, 16, 24] {
-            for rejected in [false, true] {
-                let (x, y) = (if rejected { -2 } else { 5 }, 3);
-                let params = window_params(size, x, y, (3, 5), depth);
-                let op = match (rejected, size != 8, T::u8_slice(&[]).is_some()) {
-                    (true, _, _) => "border-rejected", (false, true, _) => "local-clamped",
-                    (false, false, true) => "recon-u8", (false, false, false) => "local-unclamped",
-                };
-                let (label, id) = (format!("refinemv/window/{depth:?}/{size}x{size}/{op}"), format!("refinemv.window.{op}.{}.{}", T::TYPE_NAME, backend.kind()));
-                let descriptor = format!(r#"{{"version":1,"operation":"refinemv.window","shape":[{size},{size}],"source":[40,36],"origin":[{x},{y}],"phase":[3,5],"bounds":[{},{},{},{}],"bit_depth":{},"sample_type":"{}","blocks_per_call":1,"parity":true}}"#, params.first_x, params.first_y, params.last_x, params.last_y, depth.bits(), T::TYPE_NAME);
-                let fp = fingerprint(samples.iter().flat_map(|s| s.to_u16().to_le_bytes()).chain([x, y, params.first_x, params.last_x, params.first_y, params.last_y].into_iter().flat_map(i32::to_le_bytes)));
-                let fixture = Fixture { workload_id: &label, descriptor: &descriptor, input_fingerprint: fp, implementation: &id, source: KernelSource::Composite, requested_policy: policy.as_str(), resolved_backend: resolved.name(), production_dispatch: true };
-                let mut out = vec![0xa55a; size * size + 2];
-                checked_case(
-                    &label, &fixture, out.as_mut_slice(),
-                    |dst| bilinear_search_window(backend, black_box(&view), black_box(&params), &mut dst[1..=size * size]),
-                    |dst, accepted| {
-                        assert_eq!(accepted, !rejected, "{label}");
-                        assert_eq!((dst[0], dst[size * size + 1]), (0xa55a, 0xa55a));
-                        for (i, &sample) in dst[1..=size * size].iter().enumerate() {
-                            let read = |dx: i32, dy: i32| {
-                                let px = (x + (i % size) as i32 + dx).clamp(params.first_x.max(0), params.last_x.min(39)) as usize;
-                                let py = (y + (i / size) as i32 + dy).clamp(params.first_y.max(0), params.last_y.min(35)) as usize;
-                                u32::from(samples[py * 40 + px].to_u16())
-                            };
-                            let expected = if accepted { ((read(0, 0) * 143 + read(1, 0) * 33 + read(0, 1) * 65 + read(1, 1) * 15 + 128) >> 8) as u16 } else { 0xa55a };
-                            assert_eq!(sample, expected, "{label} sample {i}");
-                        }
-                    },
-                );
-            }
+        for rejected in [false, true] {
+            let (x, y) = (if rejected { -2 } else { 5 }, 3);
+            let params = window_params(x, y, (3, 5), depth);
+            let op = match (rejected, T::u8_slice(&[]).is_some()) { (true, _) => "border-rejected", (false, true) => "recon-u8", _ => "local-unclamped" };
+            let (label, id) = (format!("refinemv/window/{depth:?}/8x8/{op}"), format!("refinemv.window.{op}.{}.{}", T::TYPE_NAME, backend.kind()));
+            let descriptor = format!(r#"{{"version":1,"operation":"refinemv.window","shape":[8,8],"source":[40,36],"origin":[{x},{y}],"phase":[3,5],"bounds":[{},{},{},{}],"bit_depth":{},"sample_type":"{}","blocks_per_call":1,"parity":true}}"#, params.first_x, params.first_y, params.last_x, params.last_y, depth.bits(), T::TYPE_NAME);
+            let fp = fingerprint(samples.iter().flat_map(|s| s.to_u16().to_le_bytes()).chain([x, y, params.first_x, params.last_x, params.first_y, params.last_y].into_iter().flat_map(i32::to_le_bytes)));
+            let fixture = Fixture { workload_id: &label, descriptor: &descriptor, input_fingerprint: fp, implementation: &id, source: KernelSource::Composite, requested_policy: policy.as_str(), resolved_backend: resolved.name(), production_dispatch: true };
+            checked_case(
+                &label, &fixture, [0xa55a; 66].as_mut_slice(),
+                |dst| predict_bilinear(backend, black_box(&view), black_box(&params), &mut dst[1..=64]),
+                |dst, accepted| {
+                    assert_eq!(accepted, !rejected, "{label}");
+                    assert_eq!((dst[0], dst[65]), (0xa55a, 0xa55a));
+                    for (i, &sample) in dst[1..=64].iter().enumerate() {
+                        let read = |dx: usize, dy: usize| u32::from(samples[(3 + i / 8 + dy) * 40 + 5 + i % 8 + dx].to_u16());
+                        let expected = if accepted { ((read(0, 0) * 143 + read(1, 0) * 33 + read(0, 1) * 65 + read(1, 1) * 15 + 128) >> 8) as u16 } else { 0xa55a };
+                        assert_eq!(sample, expected, "{label} sample {i}");
+                    }
+                },
+            );
         }
     }
     fn timing_tip_sad<T: ReconSample>(depth: BitDepth) {
@@ -209,58 +187,31 @@ helpers! {
         let views = TipFullpelViews { views: planes.each_ref(), last: [(15, 15); 2], shift: u32::from(depth.bits() - 8), max_sample: depth.max_sample() };
         let spans = views.spans([2; 2], [[2, 4, 6, 8, 10, 12]; 2], 12).unwrap();
         let digest = fingerprint(a.iter().chain(&b).flat_map(|x| x.to_le_bytes()));
-        for (case, count, method, displacement) in [("center", 1, "rows", "[0,0]"), ("displaced", 1, "word-window", "[1,0]"), ("neighbors", SEARCH_NEIGHBORS.len(), "neighbor-search", "null")] {
-            let (label, id) = (format!("tip/search/{depth:?}/{case}"), format!("tip.search.{method}.{}", backend.kind()));
-            let storage = if case == "center" { T::TYPE_NAME } else { "u16" };
-            let descriptor = format!(r#"{{"version":1,"operation":"tip.search.{case}","bit_depth":{},"shape":[12,6],"source_stride":16,"candidates":{count},"center":[2,2],"displacement":{displacement},"storage":"{storage}","samples_per_call":{},"parity":true}}"#, depth.bits(), 72 * count);
-            let fixture = Fixture { workload_id: &label, descriptor: &descriptor, input_fingerprint: digest, implementation: &id, source: KernelSource::Composite, requested_policy: policy.as_str(), resolved_backend: resolved.name(), production_dispatch: case == "center" };
-            match case {
-                "center" => checked_case(&label, &fixture, &mut (), |()| center_sad(backend, black_box(&spans), depth.max_sample()), |(), got| assert_eq!(got, scalar_tip_sad(&a, &b, 0, 0), "{label}")),
-                "displaced" => { splot_core::with_simd!(backend, simd => checked_case(&label, &fixture, &mut (), |()| tip_refinemv_sad(simd, black_box(&a), black_box(&b), 1, 0), |(): &(), got| assert_eq!(got, scalar_tip_sad(&a, &b, 1, 0), "{label}"))); }
-                _ => {
-                    let shift = depth.bits() - 8;
-                    let center = scalar_tip_sad(&a, &b, 0, 0) >> shift;
-                    let threshold = center - (center >> 3);
-                    let check = |(): &(), got| {
-                        let winner = SEARCH_NEIGHBORS.iter().map(|&(dy, dx)| (scalar_tip_sad(&a, &b, dx, dy) >> shift, (dx, dy))).min_by_key(|&(cost, _)| cost).unwrap();
-                        let expected = if winner.0 < threshold { winner.1 } else { (0, 0) };
-                        assert!(expected != (0, 0) && got == expected, "{label}");
-                    };
-                    splot_core::with_simd!(backend, simd => checked_case(&label, &fixture, &mut (), |()| search_tip_refinemv_offset(simd, black_box(&a), black_box(&b), threshold, depth), check));
-                }
-            }
-        }
+        let (label, id) = (format!("tip/search/{depth:?}/center"), format!("tip.search.rows.{}", backend.kind()));
+        let descriptor = format!(r#"{{"version":1,"operation":"tip.search.center","bit_depth":{},"shape":[12,6],"source_stride":16,"candidates":1,"center":[2,2],"displacement":[0,0],"storage":"{}","samples_per_call":72,"parity":true}}"#, depth.bits(), T::TYPE_NAME);
+        let fixture = Fixture { workload_id: &label, descriptor: &descriptor, input_fingerprint: digest, implementation: &id, source: KernelSource::Composite, requested_policy: policy.as_str(), resolved_backend: resolved.name(), production_dispatch: true };
+        checked_case(&label, &fixture, &mut (), |()| center_sad(backend, black_box(&spans), depth.max_sample()), |(), got| assert_eq!(got, scalar_tip_sad(&a, &b), "{label}"));
     }
 }
 
 test_fns! {
-    fn tip_window_and_row_sads_match_scalar_oracle() {
+    fn tip_row_sads_match_scalar_oracle() {
         fn check_rows<T: ReconSample>(backend: splot_core::simd::SimdBackend, a: &[u16; 256], b: &[u16; 256], max: u16) {
             let typed = [a, b].map(|block| block.map(|v| T::try_from_u16(v).unwrap()));
             let rows = typed.each_ref().map(|block| core::array::from_fn(|row| &block[(2 + 2 * row) * 16 + 2..][..12]));
-            assert_eq!(center_sad(backend, &rows, max), scalar_tip_sad(a, b, 0, 0));
+            assert_eq!(center_sad(backend, &rows, max), scalar_tip_sad(a, b));
         }
         crate::test_support::with_auto_backend!(backend => {
             let mut seed = 0xd1b5_4a32u32;
             for max in [255u16, 1023] {
                 let mut sample = || { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (seed >> 16) as u16 & max };
-                let check = |a: &[u16; 256], b: &[u16; 256], dx: i32, dy: i32| {
-                    assert_eq!(splot_core::with_simd!(backend, simd => tip_refinemv_sad(simd, a, b, dx, dy)), scalar_tip_sad(a, b, dx, dy));
+                let check = |a: &[u16; 256], b: &[u16; 256]| {
                     check_rows::<u16>(backend, a, b, max);
                     if max == 255 { check_rows::<u8>(backend, a, b, max); }
                 };
-                for dy in -2..=2 {
-                    for dx in -2..=2 {
-                        check(&[0; 256], &[max; 256], dx, dy);
-                        check(&[max; 256], &[0; 256], dx, dy);
-                        let (mut a, mut b) = ([0; 256], [max; 256]);
-                        for y in (2..14).step_by(2) {
-                            for x in 2..14 { let v = sample(); (a[((y + dy) * 16 + x + dx) as usize], b[((y - dy) * 16 + x - dx) as usize]) = (v, v); }
-                        }
-                        check(&a, &b, dx, dy);
-                        for _ in 0..16 { check(&core::array::from_fn(|_| sample()), &core::array::from_fn(|_| sample()), dx, dy); }
-                    }
-                }
+                check(&[0; 256], &[max; 256]);
+                check(&[max; 256], &[0; 256]);
+                for _ in 0..400 { check(&core::array::from_fn(|_| sample()), &core::array::from_fn(|_| sample())); }
             }
         });
     }
@@ -283,17 +234,12 @@ test_fns! {
         let info = ws.info();
         let predict = |y: i32| {
             let (luma, mut out) = (LumaReference::new(info, r, ByteOffset::new(0)), [0u16; 64]);
-            crate::test_support::with_auto_backend!(b => super::super::optflow::initial_luma_prediction::<_, 0>(b, &luma, ([16, y], [8; 2]), mv(3, 5), None, None, &mut out))
+            crate::test_support::with_auto_backend!(b => super::super::optflow::initial_luma_prediction::<_, 0>(b, &luma, ([16, y], [8; 2]), mv(3, 5), None, &mut out))
         };
         assert!(predict(8).is_ok() && predict(24).is_err());
 
         let wide: Vec<u16> = (0..40 * 36).map(|i| ((i * 7919 + i / 40 * 104_729) % 1024) as u16).collect();
-        let narrow: Vec<u8> = wide.iter().map(|&s| (s >> 2) as u8).collect();
-        check_search_window(&wide, BitDepth::Ten, 8);
-        for size in [16, 24] {
-            check_search_window(&wide, BitDepth::Ten, size);
-            check_search_window(&narrow, BitDepth::Eight, size);
-        }
+        check_unit_prediction(&wide, BitDepth::Ten);
     }
 }
 

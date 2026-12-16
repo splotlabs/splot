@@ -2,16 +2,16 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::optflow::{
-    LumaReference, fullpel_center_ends_search, initial_luma_prediction, search_windows,
+    LumaReference, fullpel_center_ends_search, initial_luma_prediction, search_start,
+    search_windows,
 };
 use super::*;
 use crate::prediction::inter::mv_scaling::PlaneScaling;
 use crate::prediction::inter::read_mv::{MV_LOW, MV_UPP};
-use fearless_simd::{Bytes, Simd, SimdBase, SimdWiden, i16x16, u8x16, u16x8, u16x16, u64x2};
+use fearless_simd::{Bytes, Simd, SimdBase, SimdWiden, u8x16, u16x8, u64x2};
 
 const REFINEMV_UNIT_SIZE: usize = 16;
 pub(super) const TIP_PREDICTION_SIZE: usize = 16;
-pub(super) const TIP_PREDICTION_AREA: usize = TIP_PREDICTION_SIZE * TIP_PREDICTION_SIZE;
 
 #[derive(Debug)]
 pub(crate) struct TipSearchScratch {
@@ -28,7 +28,6 @@ impl Default for TipSearchScratch {
     }
 }
 pub(super) const SEARCH_PADDING: i32 = 4 * 8;
-use splot_recon::REFINEMV_NEIGHBORS as SEARCH_NEIGHBORS;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct ReferenceAreaBounds {
@@ -80,19 +79,13 @@ pub(super) fn unscaled_area_bounds(
     }
 }
 
-pub(super) fn bilinear_search_window<T: ReconSample>(
+pub(super) fn predict_bilinear<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     view: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
     output: &mut [u16],
 ) -> bool {
-    let window = match params.w {
-        16 => search_window::<T, 16, 2, 15>(backend, view, params, output),
-        24 => search_window::<T, 24, 3, 23>(backend, view, params, output),
-        _ => false,
-    };
-    window
-        || splot_recon::subpel_predict_bilinear_u8_with(backend, view, params, output, params.w)
+    splot_recon::subpel_predict_bilinear_u8_with(backend, view, params, output, params.w)
         || (params.w == 8 && unclamped_8x8(backend, view, params, output))
 }
 
@@ -146,79 +139,6 @@ fn unclamped_8x8<T: ReconSample>(
         }
     });
     true
-}
-
-#[inline(never)]
-fn search_window<T: ReconSample, const N: usize, const G: usize, const M: usize>(
-    backend: splot_core::simd::SimdBackend,
-    view: &PlaneSlice<'_, T>,
-    params: &SubpelPredictParams,
-    output: &mut [u16],
-) -> bool {
-    let (x0, y0) = (params.start_x >> 10, params.start_y >> 10);
-    if params.interp != InterpolationFilter::Bilinear
-        || (params.step_x, params.step_y, params.w, params.h) != (1 << 10, 1 << 10, N, N)
-        || [params.first_x, params.last_x, params.first_y, params.last_y]
-            != [x0 + 1, x0 + M as i32, y0 + 1, y0 + M as i32]
-        || x0 + 1 < 0
-        || y0 + 1 < 0
-    {
-        return false;
-    }
-    let (Some(output), Some(spans)) = (
-        output.get_mut(..N * N),
-        view.readable_spans::<M>(
-            core::array::from_fn(|row| (y0 + 1) as usize + row),
-            (x0 + 1) as usize,
-            M,
-        ),
-    ) else {
-        return false;
-    };
-    let h = ((params.start_x >> 6) & 15) as u16;
-    let v = ((params.start_y >> 6) & 15) as u16;
-    let max_sample = params.bit_depth.max_sample();
-    splot_core::with_simd!(backend, simd => {
-        let horizontal = |span: &[T; M]| -> [u16x8<_>; G] {
-            core::array::from_fn(|g| {
-                let (left, right) = if g == 0 {
-                    let s = sample_lanes(simd, span, 0);
-                    (u16x8::splat(simd, s[0]).slide::<7>(s), s)
-                } else if g + 1 == G {
-                    let s = sample_lanes(simd, span, 8 * g - 1);
-                    (s, s.slide::<1>(u16x8::splat(simd, s[7])))
-                } else {
-                    (sample_lanes(simd, span, 8 * g - 1), sample_lanes(simd, span, 8 * g))
-                };
-                left * (16 - h) + right * h
-            })
-        };
-        let mut upper = None;
-        for row in 0..N {
-            let lower = if let Some(span) = spans.get(row) {
-                let Some(span) = span.first_chunk::<M>() else {
-                    return false;
-                };
-                horizontal(span)
-            } else {
-                let Some(upper) = upper else {
-                    return false;
-                };
-                upper
-            };
-            let top = upper.unwrap_or(lower);
-            for g in 0..G {
-                if let Some(slot) = output
-                    .get_mut(row * N + 8 * g..)
-                    .and_then(<[u16]>::first_chunk_mut::<8>)
-                {
-                    vertical_blend::<_, T>(simd, top[g], lower[g], v, max_sample).store_array(slot);
-                }
-            }
-            upper = Some(lower);
-        }
-        true
-    })
 }
 
 #[inline]
@@ -276,13 +196,15 @@ pub(super) fn search_unit<T: ReconSample>(
             bytes.each_mut(),
         )?
     } else {
-        search_windows(
+        let carries = [None, None];
+        search_samples(
             backend,
             luma,
             area,
             candidates,
             allow_center,
-            samples.each_mut(),
+            samples,
+            carries,
         )?
     };
     Ok((refined_mvs(candidates, dx, dy), true))
@@ -498,7 +420,8 @@ pub(super) fn tip_refinemv_optflow_motion_cell<'a, T: ReconSample>(
             splot_recon::optflow_unit_8x8_u8_with(backend, rows, distances, threshold),
         )
     } else {
-        let (dx, dy) = tip_search(backend, luma, area, candidates, predictions, carries)?;
+        let carries = carries.each_mut().map(Some);
+        let (dx, dy) = search_samples(backend, luma, area, candidates, true, predictions, carries)?;
         let (rows, bit_depth) = (unit_rows(predictions, dx, dy), luma[0].bit_depth());
         (
             refined_mvs(candidates, dx, dy),
@@ -531,117 +454,48 @@ const fn unit_start(dx: i32, dy: i32) -> usize {
     ((4 + dy) * TIP_PREDICTION_SIZE as i32 + 4 + dx) as usize
 }
 
-fn tip_search<'a, T: ReconSample>(
+#[expect(clippy::inline_always, reason = "TIP units have one size")]
+#[inline(always)]
+fn search_samples<'a, T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     luma: &[LumaReference<'a, T>; 2],
-    area: ([i32; 2], [usize; 2]),
+    area @ (at, size): ([i32; 2], [usize; 2]),
     candidates: [MotionVector; 2],
-    [pred0, pred1]: &mut SearchSamples,
-    carries: &mut [splot_recon::BilinearOverlapCarry<'a, T>; 2],
+    allow_center: bool,
+    samples: &mut SearchSamples,
+    carries: [Option<&mut splot_recon::BilinearOverlapCarry<'a, T>>; 2],
 ) -> Result<(i32, i32)> {
-    let search_mv = |candidate: MotionVector| MotionVector {
-        row: candidate.row - SEARCH_PADDING,
-        col: candidate.col - SEARCH_PADDING,
-    };
-    for (((luma, carry), candidate), prediction) in
-        luma.iter().zip(carries.iter_mut()).zip(candidates).zip([
-            &mut pred0[..TIP_PREDICTION_AREA],
-            &mut pred1[..TIP_PREDICTION_AREA],
-        ])
-    {
-        initial_luma_prediction::<_, 2>(
-            backend,
-            luma,
-            area,
-            search_mv(candidate),
-            Some((candidate, [8; 2])),
-            Some(carry),
-            prediction,
-        )?;
-    }
-    let bit_depth = luma[0].bit_depth();
-    let center = splot_core::with_simd!(backend, simd => tip_refinemv_sad(simd, pred0, pred1, 0, 0))
-        >> bit_depth.bits().saturating_sub(8);
-    let center_sad = center - (center >> 3);
-    let (dx, dy) = if center_sad < 12 * 12 * 2 {
-        (0, 0)
-    } else {
-        for ((luma, candidate), prediction) in luma.iter().zip(candidates).zip([
-            &mut pred0[..TIP_PREDICTION_AREA],
-            &mut pred1[..TIP_PREDICTION_AREA],
-        ]) {
-            initial_luma_prediction::<_, 0>(
-                backend,
-                luma,
-                area,
-                search_mv(candidate),
-                Some((candidate, [8; 2])),
-                None,
-                prediction,
-            )?;
-        }
-        splot_core::with_simd!(backend, simd => search_tip_refinemv_offset(simd, pred0, pred1, center_sad, bit_depth))
-    };
-    Ok((dx, dy))
-}
-
-fn search_tip_refinemv_offset<S: Simd, const N: usize>(
-    simd: S,
-    pred0: &[u16; N],
-    pred1: &[u16; N],
-    mut best_sad: u32,
-    bit_depth: splot_recon::BitDepth,
-) -> (i32, i32) {
-    let mut best = (0, 0);
-    for &(dy, dx) in &SEARCH_NEIGHBORS {
-        let sad =
-            tip_refinemv_sad(simd, pred0, pred1, dx, dy) >> bit_depth.bits().saturating_sub(8);
-        if sad < best_sad {
-            best_sad = sad;
-            best = (dx, dy);
-        }
-    }
-    best
-}
-
-#[inline]
-fn tip_refinemv_sad<S: Simd, const N: usize>(
-    simd: S,
-    pred0: &[u16; N],
-    pred1: &[u16; N],
-    dx: i32,
-    dy: i32,
-) -> u32 {
-    splot_core::in_scope!(simd, {
-        const STEP: usize = 2 * TIP_PREDICTION_SIZE;
-        const SPAN: usize = 5 * STEP + 16;
-        const ACTIVE: [i16; 16] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0];
-        let start = {
-            #[inline(always)]
-            |dx: i32, dy: i32| ((2 + dy) * TIP_PREDICTION_SIZE as i32 + 2 + dx) as usize
-        };
-        let (Some(left), Some(right)) = (
-            pred0
-                .get(start(dx, dy)..)
-                .and_then(<[u16]>::first_chunk::<SPAN>),
-            pred1
-                .get(start(-dx, -dy)..)
-                .and_then(<[u16]>::first_chunk::<SPAN>),
-        ) else {
-            return u32::MAX;
-        };
-        let mut sum = i16x16::splat(simd, 0);
-        for row in 0..6 {
-            let at = row * STEP;
-            if let (Some(a), Some(b)) = (left[at..].first_chunk(), right[at..].first_chunk()) {
-                let a = u16x16::load_array_ref(simd, a);
-                let b = u16x16::load_array_ref(simd, b);
-                sum += (a - b).bitcast::<i16x16<S>>().abs();
+    if allow_center {
+        let unit = size.map(|extent| extent.saturating_sub(8));
+        for (r, (carry, samples)) in carries.into_iter().zip(samples.iter_mut()).enumerate() {
+            let (candidate, luma) = (candidates[r], &luma[r]);
+            if let (Some(carry), Some(plane)) = (carry, &luma.search)
+                && refinemv_window_centre_with(
+                    backend,
+                    plane,
+                    search_start(at, candidate),
+                    samples,
+                    carry,
+                )
+            {
+                continue;
             }
+            let start = MotionVector {
+                row: candidate.row - SEARCH_PADDING,
+                col: candidate.col - SEARCH_PADDING,
+            };
+            let bounds = Some((candidate, unit));
+            initial_luma_prediction::<_, 2>(backend, luma, area, start, bounds, samples)?;
         }
-        simd.pairwise_dot_product_i16x16(sum, i16x16::load_array_ref(simd, &ACTIVE))
-            .reduce_sum() as u32
-    })
+    }
+    search_windows(
+        backend,
+        luma,
+        area,
+        candidates,
+        allow_center,
+        samples.each_mut(),
+    )
 }
 
 #[inline]

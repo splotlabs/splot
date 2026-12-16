@@ -9,114 +9,159 @@ use super::*;
 /// The samples of the largest search window, `(16 + 8) x (16 + 8)`.
 pub const REFINEMV_SEARCH_AREA: usize = 24 * 24;
 
-/// Builds the bilinear § 7.13.3.6 search windows of one refine-MV unit of both references and runs the SAD search on them using caller-selected `backend`.
+/// An unscaled reference luma plane prepared for § 7.13.3.6 search windows.
+#[derive(Clone, Copy, Debug)]
+pub struct SearchPlane<'a, T: ReconSample> {
+    pub(super) view: &'a PlaneSlice<'a, T>,
+    last: [i32; 2],
+    pub(super) end: [i32; 2],
+}
+
+impl<'a, T: ReconSample> SearchPlane<'a, T> {
+    /// Prepares `view`, whose last reference column and row are `last`.
+    #[must_use]
+    #[inline]
+    pub fn new(view: &'a PlaneSlice<'a, T>, last: [i32; 2]) -> Self {
+        Self {
+            view,
+            last,
+            end: [
+                (view.width() as i32).min(last[0] + 1),
+                (view.readable_rows() as i32).min(last[1] + 1),
+            ],
+        }
+    }
+
+    /// The parameters of the `size` window at `start`, unless the plane lacks its samples.
+    pub(super) fn params(
+        &self,
+        start: [i32; 2],
+        size: [usize; 2],
+        bit_depth: BitDepth,
+    ) -> Option<SubpelPredictParams> {
+        let clip =
+            |axis: usize, offset: i32| ((start[axis] >> 4) + offset).max(0).min(self.last[axis]);
+        let params = SubpelPredictParams {
+            interp: InterpolationFilter::Bilinear,
+            w: size[0],
+            h: size[1],
+            start_x: start[0] << 6,
+            start_y: start[1] << 6,
+            step_x: 1 << SCALE_SUBPEL_BITS,
+            step_y: 1 << SCALE_SUBPEL_BITS,
+            first_x: clip(0, 1),
+            first_y: clip(1, 1),
+            last_x: clip(0, size[0] as i32 - 1),
+            last_y: clip(1, size[1] as i32 - 1),
+            bit_depth,
+        };
+        ((params.last_x as usize) < self.view.width()
+            && (params.last_y as usize) < self.view.readable_rows()
+            && u32::try_from(self.view.samples().len()).is_ok())
+        .then_some(params)
+    }
+}
+
+/// Builds the bilinear § 7.13.3.6 search windows of one refine-MV unit of both references, each from its first column and row in 1/16 samples, and runs the SAD search on them using caller-selected `backend`. With `allow_center`, `u16` windows already hold the prediction of their centre, all but the outer two rows and columns.
 #[must_use]
+#[inline]
 pub fn refinemv_search_windows_with<T: ReconSample, P: ReconSample>(
     backend: SimdBackend,
-    views: [&PlaneSlice<'_, T>; 2],
-    params: [&SubpelPredictParams; 2],
+    planes: [&SearchPlane<'_, T>; 2],
+    starts: [[i32; 2]; 2],
+    size: [usize; 2],
     allow_center: bool,
     bit_depth: BitDepth,
-    windows: [&mut [P; REFINEMV_SEARCH_AREA]; 2],
+    [first, second]: [&mut [P; REFINEMV_SEARCH_AREA]; 2],
 ) -> Option<(i32, i32)> {
-    let size = [params[0].w, params[0].h];
-    let bytes = T::u8_slice(&[]).is_some();
     if !matches!(size, [16 | 24, 16 | 24])
-        || [params[1].w, params[1].h] != size
-        || (P::u8_slice(&[]).is_some() && (!bytes || bit_depth != BitDepth::Eight))
+        || (P::u8_slice(&[]).is_some() && bit_depth != BitDepth::Eight)
     {
         return None;
     }
-    let lanes = if bytes { 16 } else { 8 };
-    let [first, second] = windows;
     let geometry = [size[0], size[1] - 4];
-    let shift = u32::from(bit_depth.bits().saturating_sub(8));
-    if allow_center && P::u16_slice(&[]).is_some() {
-        for ((view, params), window) in views
-            .into_iter()
-            .zip(params)
-            .zip([&mut *first, &mut *second])
-        {
-            predict_centre(backend, view, params, size, window)?;
-        }
-        let words = [&first[..], &second[..]].map(|w| P::u16_slice(w).unwrap_or_default());
-        if centre_ends_search(backend, words, geometry, shift)? {
-            return Some((0, 0));
-        }
-    }
-    for ((view, params), window) in views
-        .into_iter()
-        .zip(params)
-        .zip([&mut *first, &mut *second])
-    {
-        if let Some(output) = P::u8_slice_mut(window)
-            && search_window::subpel_predict_bilinear_search_window_u8(
-                backend, view, params, output,
-            )
-        {
-            continue;
-        }
-        predict_window(backend, view, &plan(view, params, lanes)?, size, window);
-    }
-    if let (Some(a), Some(b)) = (P::u8_slice(&first[..]), P::u8_slice(&second[..])) {
+    if let (Some(a), Some(b)) = (
+        P::u8_slice_mut(&mut first[..]),
+        P::u8_slice_mut(&mut second[..]),
+    ) {
+        search_window::bilinear_window_u8(backend, planes[0], starts[0], size, a)?;
+        search_window::bilinear_window_u8(backend, planes[1], starts[1], size, b)?;
         return Some(search_bytes(backend, [a, b], geometry, allow_center));
     }
-    Some(search_words(
-        backend,
-        [P::u16_slice(&first[..])?, P::u16_slice(&second[..])?],
-        geometry,
-        allow_center,
-        shift,
-    ))
+    let shift = u32::from(bit_depth.bits().saturating_sub(8));
+    let mut centre = None;
+    if allow_center {
+        let words = [P::u16_slice(&first[..])?, P::u16_slice(&second[..])?];
+        let sad = centre_sad(backend, words, geometry)? >> shift;
+        if sad - (sad >> 3) < (2 * (geometry[0] - 4) * geometry[1]) as u32 {
+            return Some((0, 0));
+        }
+        centre = Some(sad);
+    }
+    predict_words(backend, planes[0], starts[0], size, bit_depth, first)?;
+    predict_words(backend, planes[1], starts[1], size, bit_depth, second)?;
+    let words = [P::u16_slice(&first[..])?, P::u16_slice(&second[..])?];
+    Some(search_words(backend, words, geometry, centre, shift))
 }
 
-fn predict_centre<T: ReconSample, P: ReconSample>(
+#[inline(never)]
+fn predict_words<T: ReconSample, P: ReconSample>(
     backend: SimdBackend,
-    view: &PlaneSlice<'_, T>,
-    params: &SubpelPredictParams,
-    [w, h]: [usize; 2],
+    plane: &SearchPlane<'_, T>,
+    start: [i32; 2],
+    size: [usize; 2],
+    bit_depth: BitDepth,
     window: &mut [P],
 ) -> Option<()> {
-    checked(view, params)?;
-    let inset = 2 << SCALE_SUBPEL_BITS;
-    let centre = SubpelPredictParams {
-        w: w - 4,
-        h: h - 4,
-        start_x: params.start_x + inset,
-        start_y: params.start_y + inset,
-        ..*params
-    };
-    let output = P::u16_slice_mut(window)?.get_mut(2 * w + 2..)?;
-    subpel_predict_block_strided_into_with(backend, view, &centre, output, w).ok()
+    let [x, y] = start.map(|start| start >> 4);
+    if x >= 0
+        && y >= -1
+        && x + size[0] as i32 <= plane.end[0]
+        && y + size[1] as i32 <= plane.end[1]
+        && let Some(output) = P::u16_slice_mut(window)
+        && let Some(samples) = T::u16_slice(plane.view.samples())
+    {
+        let stride = plane.view.stride_samples();
+        let source = (
+            samples.get((y + 1) as usize * stride + x as usize..)?,
+            stride,
+        );
+        let phases = start.map(|start| (start & SUBPEL_MASK) as u16);
+        let output = output.get_mut(..size[0] * (size[1] - 1))?;
+        let done = splot_core::with_simd!(backend, simd => if size[0] == 16 {
+            generic::unclamped::<_, 16>(simd, source, phases, output)
+        } else {
+            generic::unclamped::<_, 24>(simd, source, phases, output)
+        });
+        if done.is_some() {
+            return done;
+        }
+    }
+    let params = plane.params(start, size, bit_depth)?;
+    predict_window(backend, plane.view, &params, window)
 }
 
-fn centre_ends_search(
-    backend: SimdBackend,
-    windows: [&[u16]; 2],
-    geometry: [usize; 2],
-    shift: u32,
-) -> Option<bool> {
-    let sad = splot_core::with_simd!(backend, simd => match geometry {
+fn centre_sad(backend: SimdBackend, windows: [&[u16]; 2], geometry: [usize; 2]) -> Option<u32> {
+    splot_core::with_simd!(backend, simd => match geometry {
         [16, 12] => search_window::generic::centre_sad::<_, 16, 12, 256>(simd, windows),
         [16, _] => search_window::generic::centre_sad::<_, 16, 20, 384>(simd, windows),
         [_, 12] => search_window::generic::centre_sad::<_, 24, 12, 384>(simd, windows),
         _ => search_window::generic::centre_sad::<_, 24, 20, 576>(simd, windows),
-    })? >> shift;
-    Some(sad - (sad >> 3) < (2 * (geometry[0] - 4) * geometry[1]) as u32)
+    })
 }
 
-pub(super) fn search_words(
+fn search_words(
     backend: SimdBackend,
     windows: [&[u16]; 2],
     geometry: [usize; 2],
-    allow_center: bool,
+    centre: Option<u32>,
     shift: u32,
 ) -> (i32, i32) {
     splot_core::with_simd!(backend, simd => match geometry {
-        [16, 12] => search_window::generic::search_u16::<_, 16, 12, 256>(simd, windows, allow_center, shift),
-        [16, _] => search_window::generic::search_u16::<_, 16, 20, 384>(simd, windows, allow_center, shift),
-        [_, 12] => search_window::generic::search_u16::<_, 24, 12, 384>(simd, windows, allow_center, shift),
-        _ => search_window::generic::search_u16::<_, 24, 20, 576>(simd, windows, allow_center, shift),
+        [16, 12] => search_window::generic::search_u16::<_, 16, 12, 256>(simd, windows, centre, shift),
+        [16, _] => search_window::generic::search_u16::<_, 16, 20, 384>(simd, windows, centre, shift),
+        [_, 12] => search_window::generic::search_u16::<_, 24, 12, 384>(simd, windows, centre, shift),
+        _ => search_window::generic::search_u16::<_, 24, 20, 576>(simd, windows, centre, shift),
     })
 }
 
@@ -178,31 +223,11 @@ pub(super) fn lanes_at<T, const N: usize>(source: &[T], at: u32) -> Option<&[T; 
 }
 
 #[inline]
-fn checked<T: ReconSample>(view: &PlaneSlice<'_, T>, params: &SubpelPredictParams) -> Option<()> {
-    let unscaled = 1 << SCALE_SUBPEL_BITS;
-    let [x0, y0] = [params.start_x, params.start_y].map(|start| start >> SCALE_SUBPEL_BITS);
-    let [first_x, first_y, last_x, last_y] = params.bounds();
-    let (w, h) = (params.w as i32, params.h as i32);
-    (params.interp == InterpolationFilter::Bilinear
-        && (params.step_x, params.step_y) == (unscaled, unscaled)
-        && first_x >= 0
-        && first_y >= 0
-        && first_x <= last_x
-        && first_y <= last_y
-        && ((x0 + w).max(first_x).min(last_x) as usize) < view.width()
-        && ((y0 + h).max(first_y).min(last_y) as usize) < view.readable_rows()
-        && u32::try_from(view.samples().len()).is_ok()
-        && u32::try_from(view.stride_samples()).is_ok())
-    .then_some(())
-}
-
-#[inline]
 pub(super) fn plan<T: ReconSample>(
     view: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
-    lanes: i32,
 ) -> Option<Plan> {
-    checked(view, params)?;
+    let lanes = if T::u8_slice(&[]).is_some() { 16 } else { 8 };
     let [x0, y0] = [params.start_x, params.start_y].map(|start| start >> SCALE_SUBPEL_BITS);
     let [first_x, first_y, last_x, last_y] = params.bounds();
     let (w, h) = (params.w as i32, params.h as i32);
@@ -247,35 +272,24 @@ pub(super) fn plan<T: ReconSample>(
     })
 }
 
+#[inline(never)]
 pub(super) fn predict_window<T: ReconSample, P: ReconSample>(
     backend: SimdBackend,
     view: &PlaneSlice<'_, T>,
-    plan: &Plan,
-    size: [usize; 2],
+    params: &SubpelPredictParams,
     window: &mut [P],
-) {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(t) = backend.avx2_token() {
-        if let (Some(source), Some(output)) = (T::u8_slice(view.samples()), P::u8_slice_mut(window))
-        {
-            avx2::window_u8(t, source, plan, size, output);
-            return;
-        }
-        if let (Some(source), Some(output)) =
-            (T::u16_slice(view.samples()), P::u16_slice_mut(window))
-        {
-            avx2::window_u16(t, source, plan, size, output);
-            return;
-        }
-    }
+) -> Option<()> {
+    let (plan, size) = (&plan(view, params)?, [params.w, params.h]);
     splot_core::with_simd!(backend, simd => {
         generic::window(simd, view.samples(), plan, size, window);
     });
+    Some(())
 }
 
 pub(super) mod generic {
+    use super::super::tip_overlap::{bilinear_blend_rows, blend_word_rows};
     use super::{Plan, ReconSample};
-    use fearless_simd::{Simd, i8x16, prelude::*, u8x16, u16x8, u64x2};
+    use fearless_simd::{Simd, i8x16, prelude::*, u8x16, u16x8, u16x16, u64x2};
 
     const BYTE_TAPS: [i8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5, 6, 7, 8];
 
@@ -363,10 +377,52 @@ pub(super) mod generic {
                 left * (16 - h_phase) + right * h_phase
             })
         };
-        let blend = |top: u16x8<S>, bottom: u16x8<S>| {
-            super::tip_overlap::bilinear_blend_rows::<S, u16>(top, bottom, v_phase)
-        };
+        let blend =
+            |top: u16x8<S>, bottom: u16x8<S>| bilinear_blend_rows::<S, u16>(top, bottom, v_phase);
         rows(plan, [groups, h], horizontal, blend, output);
+    }
+
+    /// The window of `W` columns whose samples all lie inside the plane, from `source` at its start column and the row below its start.
+    #[inline(never)]
+    pub(super) fn unclamped<S: Simd, const W: usize>(
+        simd: S,
+        (source, stride): (&[u16], usize),
+        [h_phase, v_phase]: [u16; 2],
+        output: &mut [u16],
+    ) -> Option<()> {
+        let parts = W / 8 - 1;
+        let lanes = u16x16::load_array(simd, core::array::from_fn(|lane| lane as u16));
+        let (first, last) = (lanes.simd_eq(0), lanes.simd_eq(15));
+        let horizontal = |line: &[u16]| -> Option<[u16x16<S>; 2]> {
+            let line = line.get(..=W)?;
+            let mut filtered = [lanes; 2];
+            for (part, filtered) in filtered.iter_mut().enumerate().take(parts) {
+                let load = |at: usize| {
+                    let lanes = line.get(8 * part + at..)?.first_chunk::<16>()?;
+                    Some(u16x16::load_array_ref(simd, lanes))
+                };
+                let (mut left, mut right) = (load(0)?, load(1)?);
+                if part == 0 {
+                    left = first.select(right, left);
+                }
+                if part + 1 == parts {
+                    right = last.select(left, right);
+                }
+                *filtered = left * (16 - h_phase) + right * h_phase;
+            }
+            Some(filtered)
+        };
+        let mut lines = source.chunks(stride);
+        let mut top = horizontal(source)?;
+        for row in output.as_chunks_mut::<W>().0 {
+            let bottom = horizontal(lines.next()?)?;
+            for part in 0..parts {
+                let slot = row.get_mut(8 * part..)?.first_chunk_mut::<16>()?;
+                blend_word_rows(top[part], bottom[part], v_phase).store_array(slot);
+            }
+            top = bottom;
+        }
+        Some(())
     }
 
     #[expect(clippy::inline_always, reason = "per refine-MV window")]
@@ -410,208 +466,5 @@ pub(super) mod generic {
             }
             (source, top) = (next, bottom);
         }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-pub(super) mod avx2 {
-    use super::Plan;
-    use core::arch::x86_64::*;
-    use fearless_simd::{Avx2, SimdBase, SimdFrom, u8x16, u16x8, u16x16};
-
-    const PAIRS: [u8; 16] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8];
-
-    fearless_simd::kernel!(
-        #[inline]
-        pub(in crate::subpel_mc) fn window_u8(
-            t: Avx2,
-            source: &[u8],
-            plan: &Plan,
-            size: [usize; 2],
-            output: &mut [u8],
-        ) {
-            match size {
-                [16, 16] => rows::<16, 16, 256>(t, source, plan, output),
-                [16, _] => rows::<16, 24, 384>(t, source, plan, output),
-                [_, 16] => rows::<24, 16, 384>(t, source, plan, output),
-                _ => rows::<24, 24, 576>(t, source, plan, output),
-            };
-        }
-    );
-
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    fn rows<const W: usize, const H: usize, const N: usize>(
-        t: Avx2,
-        source: &[u8],
-        plan: &Plan,
-        output: &mut [u8],
-    ) -> Option<()> {
-        let output = output.first_chunk_mut::<N>()?;
-        let pairs: __m128i = u8x16::load_array(t, PAIRS).into();
-        let index = |group: usize| {
-            let [a, lo, hi] = plan.taps[group][0];
-            let lanes = _mm_add_epi8(pairs, _mm_set1_epi8(a));
-            _mm_min_epi8(_mm_max_epi8(lanes, _mm_set1_epi8(lo)), _mm_set1_epi8(hi))
-        };
-        let low = _mm256_set_m128i(index(1), index(0));
-        let high = if W == 24 {
-            _mm256_broadcastsi128_si256(index(2))
-        } else {
-            low
-        };
-        let [h_phase, v_phase] = plan.phases.map(i16::from);
-        let weights = _mm256_set1_epi16((h_phase << 8) | (16 - h_phase));
-        let load = |at: u32| -> __m128i {
-            super::lanes_at::<_, 16>(source, at).map_or(_mm_setzero_si128(), |bytes| {
-                u8x16::load_array_ref(t, bytes).into()
-            })
-        };
-        let horizontal = |row: u32| -> [__m256i; 2] {
-            let at = |group: usize| plan.at(row, group, 0);
-            let bytes = _mm256_broadcastsi128_si256(load(at(0)));
-            let first = _mm256_maddubs_epi16(_mm256_shuffle_epi8(bytes, low), weights);
-            if W != 24 {
-                return [first, first];
-            }
-            let bytes = _mm256_broadcastsi128_si256(load(at(2)));
-            [
-                first,
-                _mm256_maddubs_epi16(_mm256_shuffle_epi8(bytes, high), weights),
-            ]
-        };
-        let (top_weight, bottom_weight) =
-            (_mm256_set1_epi16(16 - v_phase), _mm256_set1_epi16(v_phase));
-        let bias = _mm256_set1_epi16(128);
-        let blend = |top: __m256i, bottom: __m256i| {
-            let sum = _mm256_add_epi16(
-                _mm256_mullo_epi16(top, top_weight),
-                _mm256_mullo_epi16(bottom, bottom_weight),
-            );
-            _mm256_srli_epi16::<8>(_mm256_add_epi16(sum, bias))
-        };
-        let lines = output.as_chunks_mut::<W>().0;
-        let mut source_row = plan.first_row();
-        let mut top = horizontal(source_row);
-        for (row, line) in lines.iter_mut().enumerate().take(H - 1) {
-            let next = plan.next_row(source_row, row + 1);
-            let bottom = if next == source_row {
-                top
-            } else {
-                horizontal(next)
-            };
-            let packed = _mm256_permute4x64_epi64::<0b1101_1000>(_mm256_packus_epi16(
-                blend(top[0], bottom[0]),
-                blend(top[1], bottom[1]),
-            ));
-            if let Some(bytes) = line.first_chunk_mut::<16>() {
-                u8x16::<Avx2>::simd_from(t, _mm256_castsi256_si128(packed)).store_array(bytes);
-            }
-            if W == 24
-                && let Some(bytes) = line.last_chunk_mut::<8>()
-            {
-                *bytes = _mm_cvtsi128_si64(_mm256_extracti128_si256::<1>(packed)).to_le_bytes();
-            }
-            (source_row, top) = (next, bottom);
-        }
-        Some(())
-    }
-
-    const WORDS: [u8; 16] = [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7];
-
-    fearless_simd::kernel!(
-        #[inline]
-        pub(in crate::subpel_mc) fn window_u16(
-            t: Avx2,
-            source: &[u16],
-            plan: &Plan,
-            size: [usize; 2],
-            output: &mut [u16],
-        ) {
-            match size {
-                [16, 16] => words::<16, 16, 256>(t, source, plan, output),
-                [16, _] => words::<16, 24, 384>(t, source, plan, output),
-                [_, 16] => words::<24, 16, 384>(t, source, plan, output),
-                _ => words::<24, 24, 576>(t, source, plan, output),
-            };
-        }
-    );
-
-    #[inline]
-    #[target_feature(enable = "avx2")]
-    fn words<const W: usize, const H: usize, const N: usize>(
-        t: Avx2,
-        source: &[u16],
-        plan: &Plan,
-        output: &mut [u16],
-    ) -> Option<()> {
-        let output = output.first_chunk_mut::<N>()?;
-        let pattern: __m128i = u8x16::load_array(t, WORDS).into();
-        let odd = _mm_set1_epi16(0x0100);
-        let index = |group: usize, tap: usize| {
-            let [a, lo, hi] = plan.taps[group][tap];
-            let lanes = _mm_add_epi8(pattern, _mm_set1_epi8(a + tap as i8));
-            let lanes = _mm_min_epi8(_mm_max_epi8(lanes, _mm_set1_epi8(lo)), _mm_set1_epi8(hi));
-            _mm_add_epi8(_mm_add_epi8(lanes, lanes), odd)
-        };
-        let low = [0, 1].map(|tap| _mm256_set_m128i(index(1, tap), index(0, tap)));
-        let high = [0, 1].map(|tap| {
-            if W == 24 {
-                _mm256_broadcastsi128_si256(index(2, tap))
-            } else {
-                low[tap]
-            }
-        });
-        let [h_phase, v_phase] = plan.phases.map(i16::from);
-        let (left, right) = (_mm256_set1_epi16(16 - h_phase), _mm256_set1_epi16(h_phase));
-        let load = |at: u32| -> __m128i {
-            super::lanes_at::<_, 8>(source, at).map_or(_mm_setzero_si128(), |lanes| {
-                u16x8::load_array_ref(t, lanes).into()
-            })
-        };
-        let horizontal = |row: u32| -> [__m256i; 2] {
-            let at = |group: usize, tap: usize| plan.at(row, group, tap);
-            let filter = |taps: [__m256i; 2], indices: &[__m256i; 2]| {
-                let [l, r] = [0, 1].map(|tap| _mm256_shuffle_epi8(taps[tap], indices[tap]));
-                _mm256_add_epi16(_mm256_mullo_epi16(l, left), _mm256_mullo_epi16(r, right))
-            };
-            let first = filter(
-                [0, 1].map(|tap| _mm256_set_m128i(load(at(1, tap)), load(at(0, tap)))),
-                &low,
-            );
-            if W != 24 {
-                return [first, first];
-            }
-            let taps = [0, 1].map(|tap| _mm256_broadcastsi128_si256(load(at(2, tap))));
-            [first, filter(taps, &high)]
-        };
-        let (scaled, bias) = (_mm256_set1_epi16(v_phase << 11), _mm256_set1_epi16(8));
-        let blend = |top: __m256i, bottom: __m256i| {
-            let delta = _mm256_sub_epi16(bottom, top);
-            let part = _mm256_mulhi_epi16(_mm256_add_epi16(delta, delta), scaled);
-            _mm256_srli_epi16::<4>(_mm256_add_epi16(_mm256_add_epi16(top, part), bias))
-        };
-        let lines = output.as_chunks_mut::<W>().0;
-        let mut source_row = plan.first_row();
-        let mut top = horizontal(source_row);
-        for (row, line) in lines.iter_mut().enumerate().take(H - 1) {
-            let next = plan.next_row(source_row, row + 1);
-            let bottom = if next == source_row {
-                top
-            } else {
-                horizontal(next)
-            };
-            if let Some(slot) = line.first_chunk_mut::<16>() {
-                u16x16::<Avx2>::simd_from(t, blend(top[0], bottom[0])).store_array(slot);
-            }
-            if W == 24
-                && let Some(slot) = line.last_chunk_mut::<8>()
-            {
-                let tail = _mm256_castsi256_si128(blend(top[1], bottom[1]));
-                u16x8::<Avx2>::simd_from(t, tail).store_array(slot);
-            }
-            (source_row, top) = (next, bottom);
-        }
-        Some(())
     }
 }

@@ -94,7 +94,7 @@ mc_fns! {
             let [p0, p1] = [first, second].map(|b| super::super::grown(b, w * h));
             let at = [block.rect.luma_x, block.rect.luma_y].map(|v| v as i32);
             for ((l, mv), p) in luma.iter().zip(cands).zip([&mut *p0, &mut *p1]) {
-                initial_luma_prediction::<_, 0>(backend, l, (at, [w, h]), mv, None, None, p)?;
+                initial_luma_prediction::<_, 0>(backend, l, (at, [w, h]), mv, None, p)?;
             }
             let deltas = derive_optflow_mv_deltas_into_with(backend, [&*p0, &*p1], [0; 2], w, [w, h], size, bd, distances, optflow)?;
             cells.clear();
@@ -126,7 +126,7 @@ mc_fns! {
                 macro_rules! deltas_of { ($p:expr, $st:expr, $str:expr) => { derive_optflow_mv_deltas_into_with(backend, $p, $st, $str, size, 8, bd, distances, optflow)? }; }
                 let deltas = if !searched {
                     for (r, p) in [&mut *p0, &mut *p1].into_iter().enumerate() {
-                        initial_luma_prediction::<_, 0>(backend, &luma[r], (at, size), mvs[r], Some((cands[r], size)), None, p)?;
+                        initial_luma_prediction::<_, 0>(backend, &luma[r], (at, size), mvs[r], Some((cands[r], size)), p)?;
                     }
                     deltas_of!([&*p0, &*p1], [0; 2], uw)
                 } else if T::u8_slice(&[]).is_some() {

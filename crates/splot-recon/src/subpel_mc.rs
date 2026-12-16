@@ -46,13 +46,11 @@ use filters::{NUM_FILTER_TYPES, NUM_PHASES, NUM_TAPS, SUBPEL_FILTERS};
 pub use fullpel_u8::{
     HorizontalFilter, UnscaledPut, subpel_compound_block_with, subpel_put_block_with,
 };
-pub use refinemv_window::{REFINEMV_SEARCH_AREA, refinemv_search_windows_with};
+pub use refinemv_window::{REFINEMV_SEARCH_AREA, SearchPlane, refinemv_search_windows_with};
 pub use search_window::{
     REFINEMV_NEIGHBORS, refinemv_area_sad_u8_with, subpel_predict_bilinear_u8_with,
 };
-pub use tip_overlap::{
-    BilinearOverlapCarry, bilinear_blend_rows, subpel_predict_12x12_bilinear_overlap_into_with,
-};
+pub use tip_overlap::{BilinearOverlapCarry, bilinear_blend_rows, refinemv_window_centre_with};
 
 const SCALE_SUBPEL_BITS: u32 = 10;
 const MIN_SCALE_STEP: i32 = 1 << (SCALE_SUBPEL_BITS - 4);

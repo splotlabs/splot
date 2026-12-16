@@ -9,84 +9,84 @@ const fn window_reach(width: usize) -> usize {
     if width == 24 { 31 } else { 16 }
 }
 
-#[must_use]
-pub(super) fn subpel_predict_bilinear_search_window_u8<T: ReconSample>(
+/// Predicts the bilinear window of a `w x h` unit from its 1/16-sample `start`, or returns `None` when the plane lacks its samples.
+#[inline]
+pub(super) fn bilinear_window_u8<T: ReconSample>(
     backend: SimdBackend,
-    view: &PlaneSlice<'_, T>,
-    params: &SubpelPredictParams,
+    plane: &super::SearchPlane<'_, T>,
+    start: [i32; 2],
+    [w, h]: [usize; 2],
     output: &mut [u8],
-) -> bool {
-    let (w, h) = (params.w, params.h);
-    let (x0, y0) = (
-        params.start_x >> SCALE_SUBPEL_BITS,
-        params.start_y >> SCALE_SUBPEL_BITS,
-    );
-    let Some(view) = view.as_u8() else {
-        return false;
-    };
-    let (vw, vh) = (view.width() as i32, view.height() as i32);
-    if params.interp != InterpolationFilter::Bilinear
-        || (params.step_x, params.step_y) != (1 << SCALE_SUBPEL_BITS, 1 << SCALE_SUBPEL_BITS)
-        || !matches!((w, h), (16 | 24, 16 | 24))
-        || output.len() < w * h
+) -> Option<()> {
+    let [x, y] = start.map(|start| (start >> 4) + 1);
+    if x >= 0 && y >= 0 && x + (w as i32 - 1) <= plane.end[0] && y + (h as i32 - 1) <= plane.end[1]
     {
-        return false;
-    }
-    let reach = window_reach(w);
-    let (source, stride, origin) = if [params.first_x, params.last_x, params.first_y, params.last_y]
-        == [x0 + 1, x0 + w as i32 - 1, y0 + 1, y0 + h as i32 - 1]
-        && x0 + 1 >= 0
-        && y0 + 1 >= 0
-        && params.last_x < vw
-        && params.last_y < view.readable_rows() as i32
-    {
-        let stride = view.stride_samples();
-        let origin = (y0 + 1) as usize * stride + (x0 + 1) as usize;
-        let last_load = origin + (h - 2) * stride + reach;
-        if last_load > view.samples().len() || u32::try_from(last_load).is_err() {
-            return false;
+        let stride = plane.view.stride_samples();
+        let source = T::u8_slice(plane.view.samples())?.get(y as usize * stride + x as usize..)?;
+        if (h - 2) * stride + window_reach(w) <= source.len() {
+            filter_window(backend, source, stride, start, [w, h], output);
+            return Some(());
         }
-        (view.samples(), stride, origin)
-    } else if params.first_x == (x0 + 1).clamp(0, vw - 1)
-        && params.last_x == (x0 + w as i32 - 1).clamp(0, vw - 1)
-        && params.first_y == (y0 + 1).clamp(0, vh - 1)
-        && params.last_y == (y0 + h as i32 - 1).clamp(0, vh - 1)
-        && let Some((backing, stride, origin)) =
-            view.direct_padded_border_window(x0 + 1, y0 + 1, w - 1, h - 1, reach, params.bounds())
-        && u32::try_from(origin + (h - 2) * stride + reach).is_ok()
+    }
+    border_window(backend, plane, start, [w, h], output)
+}
+
+#[inline(never)]
+fn border_window<T: ReconSample>(
+    backend: SimdBackend,
+    plane: &super::SearchPlane<'_, T>,
+    start: [i32; 2],
+    size @ [w, h]: [usize; 2],
+    output: &mut [u8],
+) -> Option<()> {
+    let view = plane.view.as_u8()?;
+    let params = plane.params(start, size, BitDepth::Eight)?;
+    let whole = [view.width() as i32 - 1, view.height() as i32 - 1];
+    let unclipped = super::SearchPlane::new(view, whole).params(start, size, BitDepth::Eight);
+    let [x, y] = start.map(|start| (start >> 4) + 1);
+    let reach = window_reach(w);
+    if unclipped.is_some_and(|unclipped| unclipped.bounds() == params.bounds())
+        && let Some((source, stride, origin)) =
+            view.direct_padded_border_window(x, y, w - 1, h - 1, reach, params.bounds())
     {
-        (backing, stride, origin)
-    } else {
-        return false;
-    };
-    let at = [origin, stride];
-    let phases = phases(params);
+        filter_window(backend, &source[origin..], stride, start, size, output);
+        return Some(());
+    }
+    super::refinemv_window::predict_window(backend, view, &params, output)
+}
+
+#[inline]
+fn filter_window(
+    backend: SimdBackend,
+    source: &[u8],
+    stride: usize,
+    start: [i32; 2],
+    [w, h]: [usize; 2],
+    output: &mut [u8],
+) {
+    let phases = start.map(|start| (start & SUBPEL_MASK) as u8);
     if phases == [0, 0] {
-        let source = &source[origin..];
         if w == 16 {
             copy_fullpel_rows::<16>(source, stride, h, output);
         } else {
             copy_fullpel_rows::<24>(source, stride, h, output);
         }
-        return true;
+        return;
     }
     #[cfg(target_arch = "x86_64")]
     if let Some(t) = backend.avx2_token() {
-        avx2::window(t, source, at, [w, h], phases, output);
-        return true;
+        return avx2::window(t, source, [0, stride], [w, h], phases, output);
     }
     #[cfg(target_arch = "aarch64")]
     if let Some(t) = backend.neon_token() {
-        neon::window(t, source, at, [w, h], phases, output);
-        return true;
+        return neon::window(t, source, [0, stride], [w, h], phases, output);
     }
     splot_core::with_simd!(backend, simd => {
-        generic::window(simd, source, at, [w, h], phases, output);
+        generic::window(simd, source, [0, stride], [w, h], phases, output);
     });
-    true
 }
 
-#[inline]
+#[inline(never)]
 fn copy_fullpel_rows<const W: usize>(source: &[u8], stride: usize, h: usize, output: &mut [u8]) {
     let rows = &mut output[..(h - 1) * W];
     for (row, samples) in rows.as_chunks_mut::<W>().0[1..]
@@ -967,7 +967,7 @@ pub(super) mod generic {
     >(
         simd: S,
         [first, second]: [&[u16]; 2],
-        allow_center: bool,
+        centre: Option<u32>,
         shift: u32,
     ) -> (i32, i32) {
         let (Some(first), Some(second)) =
@@ -982,7 +982,7 @@ pub(super) mod generic {
         };
         super::best_offset(
             #[inline(always)]
-            || sad((0, 0)),
+            || centre.unwrap_or_default(),
             #[inline(always)]
             || {
                 splot_core::simd::lanes_from_fn(
@@ -991,7 +991,7 @@ pub(super) mod generic {
                 )
             },
             (2 * width * SAD_H) as u32,
-            allow_center,
+            centre.is_some(),
         )
     }
 

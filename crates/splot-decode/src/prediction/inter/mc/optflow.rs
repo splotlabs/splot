@@ -3,7 +3,7 @@
 
 use splot_recon::math::round2_signed_i32;
 use splot_recon::{
-    BilinearOverlapCarry, CompoundCells, OptflowScratch, REFINEMV_SEARCH_AREA,
+    BilinearOverlapCarry, CompoundCells, OptflowScratch, REFINEMV_SEARCH_AREA, SearchPlane,
     derive_optflow_mv_deltas_into_with,
 };
 
@@ -100,7 +100,6 @@ pub(super) fn tip_unit_motion_cell<T: ReconSample>(
             (at, [8, 8]),
             mv,
             block.use_refinemv.then_some((mv, [8, 8])),
-            None,
             prediction.as_flattened_mut(),
         )?;
     }
@@ -132,6 +131,7 @@ fn fullpel_run_pairs(cells: &[MotionCell], columns: usize) -> bool {
 #[derive(Clone, Copy)]
 pub(super) struct LumaReference<'a, T: ReconSample> {
     samples: ReferenceSamples<'a, T>,
+    pub(super) search: Option<SearchPlane<'a, T>>,
     bit_depth: splot_recon::BitDepth,
     offset: ByteOffset,
 }
@@ -142,8 +142,13 @@ impl<'a, T: ReconSample> LumaReference<'a, T> {
         samples: ReferenceSamples<'a, T>,
         offset: ByteOffset,
     ) -> Self {
+        let scaling = samples.scaling(PlaneId::Y);
+        let view = samples.plane_view(PlaneId::Y, 0, offset).ok();
         Self {
             samples,
+            search: view
+                .filter(|_| !scaling.is_scaled())
+                .map(|view| SearchPlane::new(view, [scaling.last_x, scaling.last_y])),
             bit_depth: info.bit_depth(),
             offset,
         }
@@ -172,13 +177,12 @@ impl<'a, T: ReconSample> LumaReference<'a, T> {
     }
 }
 
-pub(super) fn initial_luma_prediction<'a, T: ReconSample, const INSET: usize>(
+pub(super) fn initial_luma_prediction<T: ReconSample, const INSET: usize>(
     backend: splot_core::simd::SimdBackend,
-    luma: &LumaReference<'a, T>,
+    luma: &LumaReference<'_, T>,
     ([x, y], [w, h]): ([i32; 2], [usize; 2]),
     mv: MotionVector,
     refinemv_area: Option<(MotionVector, [usize; 2])>,
-    tip_centre: Option<&mut BilinearOverlapCarry<'a, T>>,
     output: &mut [u16],
 ) -> Result<()> {
     let scaling = luma.scaling().with_mv(x, y, mv.row, mv.col, 0, 0);
@@ -210,14 +214,7 @@ pub(super) fn initial_luma_prediction<'a, T: ReconSample, const INSET: usize>(
             expected: first,
             actual: available,
         })?;
-    if let Some(carry) = tip_centre
-        && subpel_predict_12x12_bilinear_overlap_into_with(
-            backend, view, &params, output, w, carry,
-        )?
-    {
-        return Ok(());
-    }
-    if INSET == 0 && super::refinemv::bilinear_search_window(backend, view, &params, output) {
+    if INSET == 0 && super::refinemv::predict_bilinear(backend, view, &params, output) {
         return Ok(());
     }
     subpel_predict_block_strided_into_with(backend, view, &params, output, w).map_err(Into::into)
@@ -264,6 +261,13 @@ pub(super) fn fullpel_center_ends_search<T: ReconSample>(
     Ok(sad.map(|sad| sad - (sad >> 3) < (2 * sad_w * sad_h) as u32))
 }
 
+/// The first column and row, in 1/16 samples, of the search window of the unit at `at`.
+#[inline]
+pub(super) fn search_start([x, y]: [i32; 2], candidate: MotionVector) -> [i32; 2] {
+    let start = |at: i32, mv: i32| (at << 4) + 2 * (mv - super::refinemv::SEARCH_PADDING);
+    [start(x, candidate.col), start(y, candidate.row)]
+}
+
 pub(super) fn search_windows<T: ReconSample, P: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     luma: &[LumaReference<'_, T>; 2],
@@ -272,33 +276,14 @@ pub(super) fn search_windows<T: ReconSample, P: ReconSample>(
     allow_center: bool,
     windows: [&mut [P; REFINEMV_SEARCH_AREA]; 2],
 ) -> Result<(i32, i32)> {
-    let unit = size.map(|extent| extent.saturating_sub(8));
-    let origin = at.map(|position| position << 4);
-    let padding = super::refinemv::SEARCH_PADDING;
-    if luma.iter().any(|luma| luma.scaling().is_scaled()) {
+    let [Some(first), Some(second)] = [&luma[0].search, &luma[1].search] else {
         return Err(crate::DecodeHeaderStateError::InvalidInterBlockModeState.into());
-    }
-    let params = [0, 1].map(|r| {
-        let (scaling, candidate) = (luma[r].scaling(), candidates[r]);
-        let bounds =
-            super::refinemv::unscaled_area_bounds(origin, unit, candidate, [0, 0], scaling);
-        let mv = [2 * (candidate.row - padding), 2 * (candidate.col - padding)];
-        unscaled_cell_params(
-            (
-                unscaled_cell_start(origin, mv, (0, 0)),
-                [bounds.first_x, bounds.first_y, bounds.last_x, bounds.last_y],
-            ),
-            size,
-            (luma[r].bit_depth, InterpolationFilter::Bilinear),
-        )
-    });
+    };
     splot_recon::refinemv_search_windows_with(
         backend,
-        [
-            luma[0].view(params[0].last_y)?,
-            luma[1].view(params[1].last_y)?,
-        ],
-        params.each_ref(),
+        [first, second],
+        candidates.map(|mv| search_start(at, mv)),
+        size,
         allow_center,
         luma[0].bit_depth,
         windows,
