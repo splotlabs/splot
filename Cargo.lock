@@ -668,6 +668,7 @@ dependencies = [
  "proptest",
  "serde",
  "splot-core",
+ "splot-parser",
  "thiserror",
 ]
 

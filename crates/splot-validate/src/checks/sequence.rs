@@ -4,31 +4,11 @@
 //! `OBU_SEQUENCE_HEADER` syntax check and `tile_params()` constraints (AV2 § 5.4).
 
 use splot_core::annexb::ObuEnvelope;
-use splot_core::error::Error;
 use splot_core::tile::{MAX_TILE_COLS, MAX_TILE_ROWS, TileParams};
 
-use super::{ParsedSequenceHeader, emit_syntax_or_parse_error, emit_tail_error};
 use crate::diagnostic::{ValidationReport, check_err};
 
-pub(super) fn check_sequence_header(
-    obu: &ObuEnvelope<'_>,
-    res: &Result<ParsedSequenceHeader, Error>,
-    rep: &mut ValidationReport,
-) {
-    match res {
-        Ok(parsed) => {
-            if let Some(p) = &parsed.tile_params {
-                check_tile_params(p, obu, rep);
-            }
-            if let Some(tail) = &parsed.tail {
-                emit_tail_error(tail, rep);
-            }
-        }
-        Err(e) => emit_syntax_or_parse_error(e, "5.4", rep),
-    }
-}
-
-pub(crate) fn check_tile_params(p: &TileParams, obu: &ObuEnvelope<'_>, rep: &mut ValidationReport) {
+pub(super) fn check_tile_params(p: &TileParams, obu: &ObuEnvelope<'_>, rep: &mut ValidationReport) {
     let off = obu.offset;
     check_err!(p.tile_cols > MAX_TILE_COLS => rep, off, "tile-params/tile-cols-out-of-range", "6.17.7.2"; "TileCols {} must be less than or equal to MAX_TILE_COLS ({MAX_TILE_COLS})", p.tile_cols);
     check_err!(p.tile_rows > MAX_TILE_ROWS => rep, off, "tile-params/tile-rows-out-of-range", "6.17.7.2"; "TileRows {} must be less than or equal to MAX_TILE_ROWS ({MAX_TILE_ROWS})", p.tile_rows);

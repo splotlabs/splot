@@ -31,8 +31,8 @@ read that file in addition to this one:
 | `crates/splot-core` | AV2 syntax, parsers, canonical HLS/DPB state -> `splot-tables` | [AGENTS.md](crates/splot-core/AGENTS.md) |
 | `crates/splot-recon` | Padded frame storage, `PlaneSlice`/`PlaneMut`, SIMD kernels -> `core`, `tables` | [AGENTS.md](crates/splot-recon/AGENTS.md) |
 | `crates/splot-decode` | Planning, tile decode, rolling SB-row pipeline -> `core`, `parallel`, `recon` | [AGENTS.md](crates/splot-decode/AGENTS.md) |
-| `crates/splot-parser` | Temporal unit framing and borrowed OBU inspection for external consumers -> `core` | no conformance rules, no decoding |
-| `crates/splot-validate` | Parser-driven conformance diagnostics -> `splot-core` | [AGENTS.md](crates/splot-validate/AGENTS.md) |
+| `crates/splot-parser` | Temporal unit framing, OBU payload facts and frame units for external consumers -> `core` | no conformance rules, no decoding |
+| `crates/splot-validate` | Parser-driven conformance diagnostics -> `core`, `parser` | [AGENTS.md](crates/splot-validate/AGENTS.md) |
 | `crates/splot-parallel` | Sole approved concurrency runtime (`WorkerPool`, `RowScheduler`) | no `splot-*` deps |
 | `crates/splot-tables` | Generated AV2 § 9 tables | dependency-free |
 | `crates/splot-encode` | Encoder API, Y4M input, IVF writer -> `core`, `parallel`, `recon`, `decode` | read `THIRD-PARTY-NOTICES.md` |

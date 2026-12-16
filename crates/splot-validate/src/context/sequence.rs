@@ -3,10 +3,9 @@
 
 //! Sequence header, Annex A, and HLS availability checks.
 
-use crate::checks::{ParsedObuPayload, ParsedSequenceHeader, run_obu_checks};
+use crate::checks::run_obu_checks;
 use crate::options::{ExternalHlsError, ExternalHlsObjects, ExternalSequenceHeader};
 use splot_core::annexb::AnnexBObuCursor;
-use splot_core::hls_state::ancillary::MfhSlotTable;
 
 use super::*;
 
@@ -144,8 +143,8 @@ macro_rules! alloc_chk {
 
 impl ValidatorContext {
     pub(super) fn active_general_for(&self, x: XId) -> Option<(SeqId, SequenceHeaderGeneral)> {
-        let id = self.active_seq[usize::from(x.get())]?;
-        Some((id, self.hls.sequence_header(x, id)?.general))
+        let general = self.active_sequence(x)?.general;
+        Some((general.seq_header_id, general))
     }
     pub(super) fn confirmed_x_in_cmvs(&self) -> XLayerSet {
         let start = opt_or!(self.cmvs.current_cmvs_start_tu_index() => XLayerSet::default());
@@ -162,12 +161,7 @@ impl ValidatorContext {
         x: XId,
     ) -> Option<(SeqId, SequenceHeaderGeneral)> {
         let res = self.active_general_for(x)?;
-        (self.confirmed_x.contains(x)
-            || self
-                .hls
-                .layer(x)
-                .is_some_and(|l| l.sequences.iter().flatten().count() == 1))
-        .then_some(res)
+        (self.confirmed_x.contains(x) || self.parser.sequences(x).count() == 1).then_some(res)
     }
     pub(super) fn confirmed_activation_for(
         &self,
@@ -181,7 +175,7 @@ impl ValidatorContext {
 
     pub(super) fn on_seq_activation(&mut self, x: XId, off: Off, opt: &Opt, rep: &mut Rep) {
         if let Some((sid, g)) = self.confirmed_activation_for(x)
-            && let Some(soff) = self.hls.sequence(x, sid).and_then(|s| s.offset)
+            && let Some(soff) = self.parser.sequence(x, sid).and_then(|s| s.offset)
             && self.once.insert((
                 "annex_a",
                 u64::from(x.get()) | (u64::from(sid.get()) << 8),
@@ -222,13 +216,11 @@ impl ValidatorContext {
     pub(super) fn observe_sequence_header(
         &mut self,
         obu: &Env<'_>,
-        seq: SequenceHeader,
+        seq: &SequenceHeader,
+        replaced: Option<&StoredSequenceHeader>,
         opt: &Opt,
         rep: &mut Rep,
     ) {
-        if !sequence_header_can_activate(obu) {
-            return;
-        }
         let (ng, sid, x, off) = (
             seq.general,
             seq.general.seq_header_id,
@@ -245,17 +237,8 @@ impl ValidatorContext {
         {
             defer_err!(self.cvs, x, stu, rep, off, "hls/repeated-sequence-header-not-identical", "7.3.6"; "activated sequence header seq_header_id {} for obu_xlayer_id {} is repeated with different payload bytes", sid.get(), x.get());
         }
-        let slot = &mut self.hls.layer_mut(x).sequences[usize::from(sid.get())];
-        let prev = slot.as_ref().map(|e| e.header.general);
-        *slot = Some(Box::new(StoredSequenceHeader {
-            header: seq,
-            offset: Some(off),
-            fingerprint: fp,
-        }));
-        let xi = usize::from(x.get());
-        self.active_seq[xi].get_or_insert(sid);
         self.snapshot_lcr_assoc(x, sid, ng.seq_lcr_id.get());
-        if prev.is_some_and(|o| {
+        if replaced.map(|s| &s.header.general).is_some_and(|o| {
             o.mlayer_dependency_map != ng.mlayer_dependency_map
                 || o.tlayer_dependency_map != ng.tlayer_dependency_map
                 || o.seq_lcr_id != ng.seq_lcr_id
@@ -263,7 +246,7 @@ impl ValidatorContext {
             self.dep_once
                 .remove(&(u64::from(x.get()) | (u64::from(sid.get()) << 8)));
         }
-        if self.active_seq[xi] == Some(sid) {
+        if self.parser.active_sequence_id(x) == Some(sid) {
             self.on_seq_activation(x, off, opt, rep);
             self.check_monotonic_order(x, off, opt, rep);
             if !ext_declares_seq(opt) {
@@ -278,11 +261,11 @@ impl ValidatorContext {
         }
         let (x, off) = (obu.header.extended_layer_id, obu.offset);
         let xi = usize::from(x.get());
-        let Some(sid) = self.active_seq[xi] else {
+        let Some(sid) = self.parser.active_sequence_id(x) else {
             emit_err!(rep, off, "sequence-state/no-active-sequence-header", "7.3.8"; "{} uses obu_xlayer_id {} before an active sequence header is available", obu.header.obu_type.spec_name(), x.get());
             return;
         };
-        let Some(seq) = self.hls.sequence_header(x, sid) else {
+        let Some(seq) = self.active_sequence(x) else {
             emit_err!(rep, off, "sequence-state/unknown-sequence-header-id", "7.3.8"; "active seq_header_id {} for obu_xlayer_id {} is unavailable", sid.get(), x.get());
             return;
         };
@@ -337,7 +320,7 @@ impl ValidatorContext {
         }
         let (sid, g) = opt_or!(self.confirmed_activation_for(x));
         let anchor = self
-            .hls
+            .parser
             .sequence(x, sid)
             .and_then(|s| s.offset)
             .unwrap_or(off);
@@ -449,7 +432,8 @@ impl ValidatorContext {
     pub(super) fn observe_mfh(
         &mut self,
         obu: &Env<'_>,
-        mfh: &splot_core::hls::MultiFrameHeader,
+        mfh: &MultiFrameHeader,
+        reference: Option<SequenceReference>,
         tail_ok: bool,
         opt: &Opt,
         rep: &mut Rep,
@@ -457,12 +441,15 @@ impl ValidatorContext {
         if !mfh.seq_header_id_in_range() {
             return;
         }
-        let id = mfh.mfh_seq_header_id;
-        let res = self.hls.resolve_sequence_header(id, obu, opt, rep);
-        let x = obu.header.extended_layer_id;
-        if tail_ok && let Some(mid) = self.hls.layer_mut(x).mfh.save_from_obu(obu, mfh) {
-            self.rap.note_resend(RapHlsKey::Mfh(x, mid.get()), x);
-            if res.is_some() {
+        let (x, id) = (obu.header.extended_layer_id, mfh.mfh_seq_header_id);
+        let available = matches!(reference, Some(SequenceReference::Available(_)));
+        if !available {
+            report_unavailable_sequence(obu, id, opt, rep);
+        }
+        if tail_ok && mfh.mfh_id_in_range() {
+            self.rap
+                .note_resend(RapHlsKey::Mfh(x, mfh.mfh_id() as u32), x);
+            if available {
                 self.rap.note_ref(RapHlsKey::Seq(x, id), x, obu.offset);
             }
         }
@@ -479,9 +466,11 @@ impl ValidatorContext {
     }
 
     pub(crate) fn with_options(opt: &Opt) -> Self {
-        let mut ctx = Self::default();
+        let mut ctx = Self {
+            parser: external_parser(opt),
+            ..Self::default()
+        };
         if let ExternalHlsMode::Objects(objs) = &opt.external_hls {
-            ctx.hls.load_sequences(objs);
             for ops in objs.operating_points.values() {
                 ctx.ops.apply(
                     ops.xlayer_id,
@@ -590,17 +579,8 @@ impl FrameAllocations {
     }
 }
 
-#[derive(Debug)]
-pub(super) struct StoredSequenceHeader {
-    pub(super) header: SequenceHeader,
-    pub(super) offset: Option<Off>,
-    pub(super) fingerprint: u64,
-}
-
 #[derive(Debug, Default)]
 pub(super) struct LayerHls {
-    pub(super) sequences: [Option<Box<StoredSequenceHeader>>; MAX_SEQ_NUM as usize],
-    pub(super) mfh: MfhSlotTable,
     pub(super) qm: QuantizerMatrixState,
     pub(super) fg_updated: u8,
     pub(super) fg_avail: [Option<FgmSlot>; MAX_FILM_GRAIN],
@@ -623,63 +603,43 @@ impl HlsAvailabilityStore {
     pub(super) fn layer_mut(&mut self, x: XId) -> &mut LayerHls {
         self.layers[usize::from(x.get())].get_or_insert_default()
     }
-    pub(super) fn sequence(&self, x: XId, id: SeqId) -> Option<&StoredSequenceHeader> {
-        self.layer(x)?.sequences[usize::from(id.get())].as_deref()
-    }
-    pub(super) fn sequence_header(&self, x: XId, id: SeqId) -> Option<&SequenceHeader> {
-        self.sequence(x, id).map(|s| &s.header)
-    }
     pub(super) fn glcr_map(&self, id: u8) -> Option<u32> {
         self.glcr_maps.get(usize::from(id)).copied().flatten()
     }
-    pub(super) fn mfh(&self, x: XId, id: MfhId) -> Option<&MultiFrameHeaderRecord> {
-        self.layer(x)?.mfh.get(id)
-    }
-    pub(super) fn resolve_sequence_header(
-        &self,
-        id: u32,
-        obu: &Env<'_>,
-        opt: &Opt,
-        rep: &mut Rep,
-    ) -> Option<SeqId> {
-        if let Some(sid) = SeqId::try_new(id)
-            && self.sequence(obu.header.extended_layer_id, sid).is_some()
-        {
-            return Some(sid);
-        }
-        if let ExternalHlsMode::Provided(set) = &opt.external_hls
-            && set.has_sequence_header(id)
-        {
-            return None;
-        }
-        let dis = matches!(opt.external_hls, ExternalHlsMode::Disabled);
-        let note = if dis {
-            " (external HLS is disabled)"
-        } else {
-            " in-band or through the supplied external HLS"
-        };
-        if obu.header.obu_type == ObuType::MultiFrameHeader {
-            emit_err!(rep, obu.offset, "mfh/sequence-header-unavailable", "7.3.8.6"; "multi-frame header references mfh_seq_header_id {id}, but no sequence header with that id is available{note}");
-        } else {
-            emit_err!(rep, obu.offset, "hls/unavailable-sequence-header", "7.3.8.6"; "frame header references sequence header {id}, but no sequence header with that id is available{note}");
-        }
-        check_warn!(dis => rep, obu.offset, "hls/external-hls-disabled", "7.3.8.1"; "sequence header {id} is not available in-band and external HLS is disabled; supply it via ValidationOptions if it is provided through external means");
-        None
-    }
-    pub(super) fn load_sequences(&mut self, objs: &ExternalHlsObjects) {
-        for (&(x, id), h) in &objs.sequences {
-            self.layer_mut(x).sequences[usize::from(id.get())] =
-                Some(Box::new(StoredSequenceHeader {
-                    header: h.header.as_ref().clone(),
-                    offset: None,
-                    fingerprint: h.fingerprint,
-                }));
+}
+
+/// A parser that has the sequence headers of the options.
+pub(super) fn external_parser(opt: &Opt) -> Parser {
+    let mut parser = Parser::new();
+    if let ExternalHlsMode::Objects(objs) = &opt.external_hls {
+        for (&(x, _), h) in &objs.sequences {
+            parser.provide_sequence_header(x, h.header.as_ref().clone());
         }
     }
+    parser
+}
+
+/// Reports a reference to a sequence header that is not in-band or in the supplied objects.
+pub(super) fn report_unavailable_sequence(obu: &Env<'_>, id: u32, opt: &Opt, rep: &mut Rep) {
+    if matches!(&opt.external_hls, ExternalHlsMode::Provided(set) if set.has_sequence_header(id)) {
+        return;
+    }
+    let dis = matches!(opt.external_hls, ExternalHlsMode::Disabled);
+    let note = if dis {
+        " (external HLS is disabled)"
+    } else {
+        " in-band or through the supplied external HLS"
+    };
+    if obu.header.obu_type == ObuType::MultiFrameHeader {
+        emit_err!(rep, obu.offset, "mfh/sequence-header-unavailable", "7.3.8.6"; "multi-frame header references mfh_seq_header_id {id}, but no sequence header with that id is available{note}");
+    } else {
+        emit_err!(rep, obu.offset, "hls/unavailable-sequence-header", "7.3.8.6"; "frame header references sequence header {id}, but no sequence header with that id is available{note}");
+    }
+    check_warn!(dis => rep, obu.offset, "hls/external-hls-disabled", "7.3.8.1"; "sequence header {id} is not available in-band and external HLS is disabled; supply it via ValidationOptions if it is provided through external means");
 }
 
 pub(crate) fn parse_external_hls(bytes: &[u8]) -> Result<ExternalHlsObjects, ExternalHlsError> {
-    use ParsedObuPayload as P;
+    use ParsedObu as S;
     if bytes.is_empty() {
         return Err(ExternalHlsError::Empty);
     }
@@ -710,14 +670,12 @@ pub(crate) fn parse_external_hls(bytes: &[u8]) -> Result<ExternalHlsObjects, Ext
         ) {
             return unsup("Supply only sequence headers and operating point sets.");
         }
-        let (mut rep, parsed) = (Rep::new(), ParsedObuPayload::parse(&obu));
-        run_obu_checks(&obu, &parsed, &mut rep);
-        match parsed {
-            P::SequenceHeader(Ok(ParsedSequenceHeader {
-                header: Some(seq),
-                tail: Some(Ok(())),
-                ..
-            })) => {
+        let (mut rep, payload) = (Rep::new(), obu.parse_payload(None));
+        run_obu_checks(&obu, &payload, &mut rep);
+        let ObuPayload { syntax, tail } = payload?;
+        tail.unwrap_or(Ok(()))?;
+        match syntax {
+            PayloadStatus::Parsed(S::SequenceHeader(seq)) if seq.is_fully_parsed() => {
                 if seq.general.seq_lcr_id.get() != 0 {
                     return unsup("The sequence header requires a layer configuration record.");
                 }
@@ -732,7 +690,7 @@ pub(crate) fn parse_external_hls(bytes: &[u8]) -> Result<ExternalHlsObjects, Ext
                     return Err(ExternalHlsError::Duplicate { offset: off });
                 }
             }
-            P::OperatingPointSet(Ok((ops, Ok(())))) => {
+            PayloadStatus::Parsed(S::OperatingPointSet(ops)) => {
                 if ops.reset_flag || ops.ops_cnt == 0 {
                     return unsup("Supply a definition without an operating point set reset.");
                 }
@@ -750,13 +708,6 @@ pub(crate) fn parse_external_hls(bytes: &[u8]) -> Result<ExternalHlsObjects, Ext
                     return Err(ExternalHlsError::Duplicate { offset: off });
                 }
             }
-            P::SequenceHeader(
-                Ok(ParsedSequenceHeader {
-                    tail: Some(Err(e)), ..
-                })
-                | Err(e),
-            )
-            | P::OperatingPointSet(Ok((_, Err(e))) | Err(e)) => return Err(e.into()),
             _ => return unsup("Splot cannot parse the full OBU payload."),
         }
     }

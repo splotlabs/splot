@@ -43,8 +43,8 @@ pub use global_motion::{
 };
 pub use info::{
     FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus, FrameType, SefTrailingBits,
-    init_core_from_prefix, parse_core_body, parse_core_body_in_layers, parse_frame_header_core,
-    parse_frame_header_core_observed,
+    init_core_from_prefix, parse_core_body, parse_core_body_in_layers, parse_core_body_observed,
+    parse_frame_header_core, parse_frame_header_core_observed,
 };
 pub use inter::{
     DELTAWARP, EXTENDWARP, INTERINTRA, InterControl, InterStop, LOCALWARP, MOTION_MODES,
