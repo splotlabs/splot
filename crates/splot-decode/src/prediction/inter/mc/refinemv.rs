@@ -5,6 +5,7 @@ use super::optflow::{LumaReference, initial_luma_prediction, search_start, searc
 use super::*;
 use crate::prediction::inter::mv_scaling::PlaneScaling;
 use crate::prediction::inter::read_mv::{MV_LOW, MV_UPP};
+use splot_recon::{OptflowSums, optflow_unit_8x8_with};
 
 const REFINEMV_UNIT_SIZE: usize = 16;
 pub(super) const TIP_PREDICTION_SIZE: usize = 16;
@@ -187,7 +188,8 @@ pub(super) fn tip_fullpel_motion_cell<T: ReconSample>(
     block: &CompoundMcBlock<'_, T>,
     (at, candidates): ([i32; 2], [MotionVector; 2]),
     luma: &[LumaReference<'_, T>; 2],
-) -> Option<MotionCell> {
+    lane: (&mut OptflowSums, usize),
+) -> Option<([MotionVector; 2], bool)> {
     let size = fullpel_candidates(candidates).then_some([8; 2])?;
     let searched = block.search_refinemv && search_range_allowed(candidates);
     let margin = if searched { CENTRE_MARGIN } else { 0 };
@@ -203,8 +205,8 @@ pub(super) fn tip_fullpel_motion_cell<T: ReconSample>(
         (unit.unwrap_or_default(), stride)
     });
     let (distances, threshold) = (block.optflow_distances?, block.optflow_sad_threshold);
-    let delta = splot_recon::optflow_unit_8x8_with(backend, units, bit_depth, distances, threshold);
-    Some(MotionCell::refined(candidates, delta))
+    let solve = optflow_unit_8x8_with(backend, units, bit_depth, distances, threshold, lane);
+    Some((candidates, solve))
 }
 
 pub(super) fn tip_refinemv_optflow_motion_cell<'a, T: ReconSample>(
@@ -214,7 +216,8 @@ pub(super) fn tip_refinemv_optflow_motion_cell<'a, T: ReconSample>(
     search: &mut TipSearchScratch,
     luma: &[LumaReference<'a, T>; 2],
     carries: &mut [splot_recon::BilinearOverlapCarry<'a, T>; 2],
-) -> Result<Option<MotionCell>> {
+    lane: (&mut OptflowSums, usize),
+) -> Result<Option<([MotionVector; 2], bool)>> {
     let Some(distances) = block.optflow_distances else {
         return Ok(None);
     };
@@ -227,24 +230,19 @@ pub(super) fn tip_refinemv_optflow_motion_cell<'a, T: ReconSample>(
     } = search;
     let (threshold, bit_depth) = (block.optflow_sad_threshold, luma[0].bit_depth());
     let area = (at, [TIP_PREDICTION_SIZE; 2]);
-    let ((dx, dy), delta) = if T::u8_slice(&[]).is_some() {
+    let ((dx, dy), solve) = if T::u8_slice(&[]).is_some() {
         let moved = search_windows(backend, luma, area, candidates, true, windows.each_mut())?;
         let units = window_units(windows, moved);
-        let delta =
-            splot_recon::optflow_unit_8x8_with(backend, units, bit_depth, distances, threshold);
-        (moved, delta)
+        let solve = optflow_unit_8x8_with(backend, units, bit_depth, distances, threshold, lane);
+        (moved, solve)
     } else {
         let carries = carries.each_mut().map(Some);
         let moved = search_samples(backend, luma, area, candidates, true, predictions, carries)?;
         let units = window_units(predictions, moved);
-        let delta =
-            splot_recon::optflow_unit_8x8_with(backend, units, bit_depth, distances, threshold);
-        (moved, delta)
+        let solve = optflow_unit_8x8_with(backend, units, bit_depth, distances, threshold, lane);
+        (moved, solve)
     };
-    Ok(Some(MotionCell::refined(
-        refined_mvs(candidates, dx, dy),
-        delta,
-    )))
+    Ok(Some((refined_mvs(candidates, dx, dy), solve)))
 }
 
 #[inline]

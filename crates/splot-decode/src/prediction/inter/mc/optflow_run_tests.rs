@@ -72,8 +72,12 @@ helpers! {
             let at = [unit.rect.luma_x, unit.rect.luma_y].map(|v| v as i32);
             let luma = LumaReference::pair(sink.info(), &unit, offset);
             crate::test_support::with_auto_backend!(b => {
-                super::super::refinemv::tip_refinemv_optflow_motion_cell(b, &unit, (at, mvs[i]), &mut super::super::TipSearchScratch::default(), &luma, &mut Default::default())
-            }).unwrap().map_or_else(|| crate::test_support::with_auto_backend!(b => tip_unit_motion_cell(b, &unit, (at, mvs[i]), &luma)), Ok).unwrap()
+                let mut sums = OptflowSums::default();
+                let found = super::super::refinemv::tip_refinemv_optflow_motion_cell(b, &unit, (at, mvs[i]), &mut super::super::TipSearchScratch::default(), &luma, &mut Default::default(), (&mut sums, 0)).unwrap();
+                let (mvs, solve) = found.unwrap_or_else(|| tip_unit_motion_cell(b, &unit, (at, mvs[i]), &luma, (&mut sums, 0)).unwrap());
+                let solved = splot_recon::solve_optflow_units_with(b, &sums, [1, -1]);
+                if solve { MotionCell::from_optflow(mvs, splot_recon::optflow_unit_delta(&solved, 0)) } else { MotionCell::from_refinemv(mvs) }
+            })
         }).collect();
         assert_eq!(grid.cells, expected);
         let fullpel = mvs.iter().any(|&v| super::super::refinemv::fullpel_candidates(v));
@@ -169,7 +173,7 @@ test_fns! {
             for iter in 0..16 {
                 let refs = noisy_ramps::<T>(bd, (WIDTH, HEIGHT), [0, 1, 3, 9][iter % 4], |_| true, &mut s);
                 let mvs = repeated(count, &mut s);
-                check_tip_grid(&refs, &mvs, ([None, Some(6), Some(40)][iter % 3], iter % 4 != 3, iter % 2 == 0), None);
+                check_tip_grid(&refs, &mvs[..count - iter % 8], ([None, Some(6), Some(40)][iter % 3], iter % 4 != 3, iter % 2 == 0), None);
             }
         }
         check::<u8>(BitDepth::Eight, 5);

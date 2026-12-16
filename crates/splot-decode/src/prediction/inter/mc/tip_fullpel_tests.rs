@@ -46,18 +46,19 @@ helpers! {
         let sink = CurrentFrameSurface::Frame(&mut ws);
         let (offset, at, mvs) = (ByteOffset::new(0), [16, y as i32], [c.mv; 2]);
         let block = unit_block(references, McBlockRect::from_luma_rect(16, y, 8, 8), mvs, c);
+        let [mut fast_sums, mut full_sums] = [OptflowSums::default(); 2];
         let (fast, full) = crate::test_support::with_auto_backend!(backend => {
             let luma = LumaReference::pair(sink.info(), &block, offset);
-            let fast = tip_fullpel_motion_cell(backend, &block, (at, mvs), &luma);
+            let fast = tip_fullpel_motion_cell(backend, &block, (at, mvs), &luma, (&mut fast_sums, 0));
             let full = if block.search_refinemv && search_range_allowed(mvs) {
-                tip_refinemv_optflow_motion_cell(backend, &block, (at, mvs), &mut TipSearchScratch::default(), &luma, &mut Default::default()).unwrap().unwrap()
+                tip_refinemv_optflow_motion_cell(backend, &block, (at, mvs), &mut TipSearchScratch::default(), &luma, &mut Default::default(), (&mut full_sums, 0)).unwrap().unwrap()
             } else {
-                super::super::optflow::tip_unit_motion_cell(backend, &block, (at, mvs), &luma).unwrap()
+                super::super::optflow::tip_unit_motion_cell(backend, &block, (at, mvs), &luma, (&mut full_sums, 0)).unwrap()
             };
             (fast, full)
         });
         assert_eq!(fast.is_some(), c.fast);
-        if let Some(fast) = fast { assert_eq!(fast, full); }
+        if let Some(fast) = fast { assert_eq!((fast, fast_sums), (full, full_sums)); }
     }
     fn partly_published(rows: usize) -> (RefFrameSlot<u8>, FrameSlotWriter<u8>) {
         let tex = reference::<u8>(BitDepth::Eight, &[]);
@@ -140,7 +141,7 @@ test_fns! {
         let block = unit_block([r; 2], McBlockRect::from_luma_rect(16, 8, 8, 8), still, case(0, 0, false, true, Some(6), true));
         let luma = LumaReference::pair(sink.info(), &block, ByteOffset::new(0));
         for mvs in [[mv(8, 0); 2], [mv(0, 0), mv(8, 0)]] {
-            assert_eq!(crate::test_support::with_auto_backend!(b => tip_fullpel_motion_cell(b, &block, (past, mvs), &luma)), None);
+            assert_eq!(crate::test_support::with_auto_backend!(b => tip_fullpel_motion_cell(b, &block, (past, mvs), &luma, (&mut OptflowSums::default(), 0))), None);
         }
         let info = ws.info();
         let predict = |y: i32| {

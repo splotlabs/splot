@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use core::num::NonZeroU64;
-
-use fearless_simd::{i16x8, i16x16, i32x8, mask16x16, prelude::*, u8x16, u16x8, u16x16, u64x2};
+use fearless_simd::{
+    f32x8, i16x8, i16x16, i32x8, mask16x16, prelude::*, u8x16, u16x8, u16x16, u32x8, u64x2,
+};
 use splot_core::simd::SimdBackend;
 
-use crate::intra_dc_math::reciprocal;
 #[cfg(test)]
 use crate::math::round2_signed_i32;
 use crate::{BitDepth, ReconError, ReconSample, Result};
@@ -18,6 +17,9 @@ const GRADIENT_UNIT: usize = 16;
 const MAX_LS_BITS: u32 = 26;
 const MV_REFINE_PREC_BITS: u32 = 4;
 const MV_DELTA_LIMIT: i32 = 1 << MV_REFINE_PREC_BITS;
+
+/// The § 7.13.3.9 sums of up to eight units, one lane per unit.
+pub type OptflowSums = [[i32; 8]; 5];
 
 /// Reusable working storage for optical-flow motion-vector derivation.
 #[derive(Debug, Default)]
@@ -154,15 +156,15 @@ fn block_deltas<S: Simd, P: ReconSample>(
                     [_, 16] => tile_sums::<S, P, 8, 16>(simd, tile, weights),
                     _ => tile_8x8(simd, tile, weights, unit_size == 4),
                 };
-                let [tile_columns, tile_rows] = size.map(|size| size >> shift);
-                for row in 0..tile_rows {
-                    let first = ((y >> shift) + row) * columns + (x >> shift);
-                    for column in 0..tile_columns {
-                        let sums = sums[row * tile_columns + column];
-                        if let Some(delta) = deltas.get_mut(first + column)
-                            && sums[3..] != [0; 2]
-                        {
-                            *delta = solve_sums(sums, weights.distances);
+                if sums[3..] != [[0; 8]; 2] {
+                    let solved = solve_units(simd, &sums, weights.distances);
+                    let [tile_columns, tile_rows] = size.map(|size| size >> shift);
+                    for row in 0..tile_rows {
+                        let first = ((y >> shift) + row) * columns + (x >> shift);
+                        for column in 0..tile_columns {
+                            if let Some(delta) = deltas.get_mut(first + column) {
+                                *delta = optflow_unit_delta(&solved, row * tile_columns + column);
+                            }
                         }
                     }
                 }
@@ -184,7 +186,7 @@ fn tile_sums<S: Simd, P: ReconSample, const W: usize, const H: usize>(
     simd: S,
     (preds, at, stride): Tile<'_, P>,
     weights: Weights,
-) -> [[i32; 5]; 4] {
+) -> OptflowSums {
     let row = {
         #[inline(always)]
         |row: usize| {
@@ -208,7 +210,7 @@ fn tile_sums<S: Simd, P: ReconSample, const W: usize, const H: usize>(
     let (tmp2, d2) = row(2);
     let mut tmp = [tmp0, tmp0, tmp0, tmp1, tmp2];
     let mut diffs = [d0, d1, d2];
-    let mut units = [[0; 5]; 4];
+    let mut units = [[64; 8], [64; 8], [0; 8], [0; 8], [0; 8]];
     for half in 0..H / 8 {
         let mut sums = [i32x8::splat(simd, 0); 5];
         for line in half * 8..half * 8 + 8 {
@@ -229,13 +231,13 @@ fn tile_sums<S: Simd, P: ReconSample, const W: usize, const H: usize>(
         }
         for (sum, lanes) in sums.into_iter().enumerate() {
             let (left, right) = lanes.split();
-            units[half * W / 8][sum] = left.reduce_sum();
+            units[sum][half * W / 8] += left.reduce_sum();
             if W == 16 {
-                units[half * 2 + 1][sum] = right.reduce_sum();
+                units[sum][half * 2 + 1] += right.reduce_sum();
             }
         }
     }
-    units.map(|sums| unit_sums(sums, 64))
+    units
 }
 
 #[expect(clippy::inline_always)]
@@ -268,7 +270,7 @@ fn tile_8x8<S: Simd, P: ReconSample>(
     (preds, at, stride): Tile<'_, P>,
     weights: Weights,
     quarters: bool,
-) -> [[i32; 5]; 4] {
+) -> OptflowSums {
     let pairs: [(i16x16<S>, i16x16<S>); 4] = core::array::from_fn(|pair| {
         let [first, second] = [0, 1].map(|pred| {
             let at = at[pred] + 2 * pair * stride;
@@ -279,15 +281,17 @@ fn tile_8x8<S: Simd, P: ReconSample>(
     let (weighted, difference) = (pairs.map(|pair| pair.0), pairs.map(|pair| pair.1));
     let halves = pair_sums(simd, weighted, difference);
     if !quarters {
-        return [whole_8x8(halves), [0; 5], [0; 5], [0; 5]];
+        return whole_8x8(halves).map(|sum| [sum; 8]);
     }
-    let mut units = [[0; 5]; 4];
+    let mut units = [[16; 8], [16; 8], [0; 8], [0; 8], [0; 8]];
     for (half, sums) in halves.iter().enumerate() {
-        for (sum, &lanes) in sums.iter().enumerate() {
-            [units[2 * half][sum], units[2 * half + 1][sum]] = column_halves(lanes);
+        for (units, &lanes) in units.iter_mut().zip(sums) {
+            let [left, right] = column_halves(lanes);
+            units[2 * half] += left;
+            units[2 * half + 1] += right;
         }
     }
-    units.map(|sums| unit_sums(sums, 16))
+    units
 }
 
 #[expect(clippy::inline_always)]
@@ -337,7 +341,7 @@ fn row_pair<S: Simd, P: ReconSample>(simd: S, [first, second]: [&[P; 8]; 2]) -> 
     first.combine(second)
 }
 
-/// Derives the § 7.13.3.9 optical-flow delta of an 8x8 unit from its first sample and stride in both references using caller-selected `backend`, returning `None` when its SAD falls below `sad_threshold` or a sample is missing.
+/// Writes the § 7.13.3.9 sums of an 8x8 unit, given from its first sample and stride in both references, to its lane using caller-selected `backend`, returning `false` when its SAD falls below `sad_threshold` or a sample is missing.
 #[doc(hidden)]
 #[expect(
     clippy::inline_always,
@@ -350,10 +354,13 @@ pub fn optflow_unit_8x8_with<P: ReconSample>(
     bit_depth: BitDepth,
     distances: [i32; 2],
     sad_threshold: Option<u32>,
-) -> Option<[[i32; 2]; 2]> {
+    lane: (&mut OptflowSums, usize),
+) -> bool {
     splot_core::with_simd!(backend, simd => {
-        let units = [unit_rows(simd, first)?, unit_rows(simd, second)?];
-        unit_8x8(simd, &units, bit_depth, distances, sad_threshold.unwrap_or(0))
+        let (Some(first), Some(second)) = (unit_rows(simd, first), unit_rows(simd, second)) else {
+            return false;
+        };
+        unit_8x8(simd, &[first, second], bit_depth, distances, sad_threshold.unwrap_or(0), lane)
     })
 }
 
@@ -384,7 +391,8 @@ fn unit_8x8<S: Simd>(
     bit_depth: BitDepth,
     distances: [i32; 2],
     threshold: u32,
-) -> Option<[[i32; 2]; 2]> {
+    (sums, lane): (&mut OptflowSums, usize),
+) -> bool {
     splot_core::in_scope!(simd, {
         let downshift = u32::from(bit_depth.bits().saturating_sub(8));
         let sad = first
@@ -395,18 +403,21 @@ fn unit_8x8<S: Simd>(
             })
             .reduce_sum();
         if u32::from(sad) >> downshift < threshold {
-            return None;
+            return false;
         }
-        if sad == 0 || distances.contains(&0) {
-            return Some([[0; 2]; 2]);
+        let mut unit = [0; 5];
+        if sad != 0 && !distances.contains(&0) {
+            let distances = reduce_distances(distances);
+            let pairs: [(i16x16<S>, i16x16<S>); 4] = core::array::from_fn(|pair| {
+                weighted_difference_row(first[pair], second[pair], distances, downshift)
+            });
+            let (weighted, difference) = (pairs.map(|pair| pair.0), pairs.map(|pair| pair.1));
+            unit = whole_8x8(pair_sums(simd, weighted, difference));
         }
-        let distances = reduce_distances(distances);
-        let pairs: [(i16x16<S>, i16x16<S>); 4] = core::array::from_fn(|pair| {
-            weighted_difference_row(first[pair], second[pair], distances, downshift)
-        });
-        let (weighted, difference) = (pairs.map(|pair| pair.0), pairs.map(|pair| pair.1));
-        let sums = whole_8x8(pair_sums(simd, weighted, difference));
-        Some(solve_sums(sums, distances))
+        for (lanes, sum) in sums.iter_mut().zip(unit) {
+            lanes[lane % 8] = sum;
+        }
+        true
     })
 }
 
@@ -503,26 +514,83 @@ fn edge_round<S: Simd>(magnitude: u16x16<S>, edges: u64) -> u16x16<S> {
         .select((magnitude + 32) >> 6, (magnitude + 64) >> 7)
 }
 
-fn solve_sums(sums: [i32; 5], distances: [i32; 2]) -> [[i32; 2]; 2] {
-    let [mut su2, mut sv2, mut suv, mut suw, mut svw] = sums;
-    let [b_su2, b_sv2, b_suv, b_suw, b_svw] = sums.map(|sum| 1 + msb(sum.unsigned_abs()));
-    let max_product_bits = (b_su2 + b_sv2.max(b_svw))
-        .max(b_suw + b_sv2.max(b_suv))
-        .max(b_suv + b_svw);
-    let reduction = max_product_bits.saturating_sub(MAX_LS_BITS - 3) >> 1;
-    if reduction != 0 {
-        let bias = 1 << (reduction - 1);
-        [su2, sv2, suv, suw, svw] = sums.map(|v| (v + (v >> 31) + bias) >> reduction);
-    }
-    let Some(determinant) = positive(su2 * sv2 - suv * suv) else {
-        return [[0; 2]; 2];
-    };
-    let [col, row] = divide_and_round([suv * svw - sv2 * suw, suv * suw - su2 * svw], determinant);
-    distances.map(|d| [row, col].map(|v| (v * d).clamp(-MV_DELTA_LIMIT, MV_DELTA_LIMIT)))
+/// Solves § 7.13.3.9 for eight units: row and column per reference, one lane per unit.
+#[doc(hidden)]
+pub fn solve_optflow_units_with(
+    backend: SimdBackend,
+    sums: &OptflowSums,
+    distances: [i32; 2],
+) -> [[[i32; 8]; 2]; 2] {
+    splot_core::with_simd!(backend, simd => solve_units(simd, sums, reduce_distances(distances)))
 }
 
-fn positive(value: i32) -> Option<NonZeroU64> {
-    NonZeroU64::new(value.max(0) as u64)
+/// The row and column per reference of the unit in `lane`.
+#[doc(hidden)]
+#[inline]
+#[must_use]
+pub fn optflow_unit_delta(solved: &[[[i32; 8]; 2]; 2], lane: usize) -> [[i32; 2]; 2] {
+    core::array::from_fn(|list| core::array::from_fn(|axis| solved[list][axis][lane % 8]))
+}
+
+/// The reduced product is below 2^24, so the split right shifts of 31 or more in § 7.13.3.12 also round to zero.
+#[inline(never)]
+fn solve_units<S: Simd>(simd: S, sums: &OptflowSums, distances: [i32; 2]) -> [[[i32; 8]; 2]; 2] {
+    splot_core::in_scope!(simd, {
+        let splat = |value| i32x8::splat(simd, value);
+        let (zero, one) = (splat(0), splat(1));
+        let signed = |magnitude: i32x8<S>, sign: i32x8<S>| (magnitude ^ sign) - sign;
+        let load = |lanes| i32x8::load_array_ref(simd, lanes);
+        let raw = sums.each_ref().map(load);
+        let [su2, sv2, suv, suw, svw] = raw.map(|lanes| msb(lanes.abs()));
+        let product = (su2 + sv2.max(svw)).max(suw + sv2.max(suv)).max(suv + svw);
+        let reduction = (product - (MAX_LS_BITS as i32 - 5)).max(zero) >> 1;
+        let bias = (one << reduction) >> 1;
+        let [su2, sv2, suv, suw, svw] =
+            raw.map(|lanes| signed((lanes.abs() + bias) >> reduction, lanes >> 31));
+        let determinant = su2 * sv2 - suv * suv;
+        let live = determinant.simd_gt(zero).to_vector();
+        let unit = determinant.simd_eq(one).to_vector();
+        let determinant = determinant.max(one);
+        let top = msb(determinant);
+        let fraction = (determinant << (splat(31) - top)) & i32::MAX;
+        let index = ((fraction + (1 << 23)).bitcast::<u32x8<S>>() >> 24).bitcast::<i32x8<S>>();
+        let inverse = reciprocal(index);
+        let inverse_msb = ((inverse >> 9) + 8) & !unit;
+        let divide = |value: i32x8<S>| {
+            let magnitude = value.abs();
+            let reduction = (msb(magnitude) + inverse_msb - (MAX_LS_BITS as i32 - 4)).max(zero);
+            let reduced = (magnitude + ((one << reduction) >> 1)) >> reduction;
+            let shift = top + (10 - MV_REFINE_PREC_BITS as i32) - reduction;
+            let left = (-shift).max(zero).bitcast::<u32x8<S>>();
+            let right = shift.max(zero).min(31).bitcast::<u32x8<S>>();
+            let scaled = (reduced * inverse).bitcast::<u32x8<S>>() << left;
+            let half = (u32x8::splat(simd, 1) << right) >> 1;
+            signed(((scaled + half) >> right).bitcast(), value >> 31) & live
+        };
+        let (col, row) = (divide(suv * svw - sv2 * suw), divide(suv * suw - su2 * svw));
+        distances.map(|distance| {
+            [row, col].map(|value| {
+                let delta = value * distance;
+                delta.clamp(-MV_DELTA_LIMIT, MV_DELTA_LIMIT).to_array()
+            })
+        })
+    })
+}
+
+/// The § 7.13.3.22 `Div_Lut` entries at `index`.
+#[expect(clippy::inline_always)]
+#[inline(always)]
+fn reciprocal<S: Simd>(index: i32x8<S>) -> i32x8<S> {
+    let divisor = (index + 128).to_float::<f32x8<S>>();
+    (f32x8::splat(index.simd, 65_536.0) / divisor + 0.5).to_int()
+}
+
+/// `ilog2(value | 1)`; clearing the bit eight below the top keeps the `f32` conversion from rounding up.
+#[expect(clippy::inline_always)]
+#[inline(always)]
+fn msb<S: Simd>(value: i32x8<S>) -> i32x8<S> {
+    let float = (value & !(value >> 8)).to_float::<f32x8<S>>();
+    (float.bitcast::<i32x8<S>>() >> 23).max(127) - 127
 }
 
 #[cfg(not(target_arch = "x86_64"))]
@@ -565,11 +633,10 @@ fn rows_8x8_sums<S: Simd>(
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn whole_8x8<S: Simd>([top, bottom]: [[i32x8<S>; 5]; 2]) -> [i32; 5] {
-    let sums = splot_core::simd::lanes_from_fn(
+    splot_core::simd::lanes_from_fn(
         #[inline(always)]
-        |sum| (top[sum] + bottom[sum]).reduce_sum(),
-    );
-    unit_sums(sums, 64)
+        |sum| (top[sum] + bottom[sum]).reduce_sum() + i32::from(sum < 2) * 64,
+    )
 }
 
 #[expect(clippy::inline_always)]
@@ -659,34 +726,6 @@ fn gradient_i16<S: Simd>(
     gradient_lanes!(i16x8<S>, near, far, round)
 }
 
-fn unit_sums(raw: [i32; 5], area: i32) -> [i32; 5] {
-    [raw[0] + area, raw[1] + area, raw[2], raw[3], raw[4]]
-}
-
-/// The reduced product is below 2^24, so the split right shifts of 31 or more in § 7.13.3.12 also round to zero.
-fn divide_and_round(values: [i32; 2], denominator: NonZeroU64) -> [i32; 2] {
-    let (shift, inverse) = if denominator.get() == 1 {
-        (0, 1)
-    } else {
-        reciprocal(denominator)
-    };
-    let inverse_msb = msb(u32::from(inverse));
-    let bias = (1u64 << shift) >> 1;
-    values.map(|value| {
-        let magnitude = value.unsigned_abs();
-        let reduction = (msb(magnitude) + inverse_msb + 4).saturating_sub(MAX_LS_BITS);
-        let reduced = (magnitude + ((1 << reduction) >> 1)) >> reduction;
-        let scaled =
-            (u64::from(reduced) * u64::from(inverse)) << (MV_REFINE_PREC_BITS - 1 + reduction);
-        let quotient = ((scaled + bias) >> shift) as i32;
-        if value < 0 { -quotient } else { quotient }
-    })
-}
-
-fn msb(value: u32) -> u32 {
-    u32::BITS - 1 - (value | 1).leading_zeros()
-}
-
 #[cfg(test)]
 #[path = "../tests/support/optflow_oracle.rs"]
 mod oracle;
@@ -714,33 +753,47 @@ mod tests {
     #[test]
     fn optical_flow_precision_fused_units_8x8_and_validation() {
         let b = crate::test_backend();
-        for xx in [64, 4096, 65536] {
-            for yy in [64, 4096, 8192] {
-                for xy in [0, xx.min(yy) - 1, 1 - xx.min(yy)] {
-                    for xd in [0, 4095, -4096, 8193] {
-                        let sums = [xx, yy, xy, xd, -xd];
-                        assert_eq!(
-                            solve_sums(sums, [1, -2]),
-                            oracle::displacement(sums.map(i64::from), [1, -2])
-                        );
-                    }
-                }
-            }
-        }
-        for exp in (0..31).step_by(3) {
-            let den = (1 << exp) | 3;
-            let rec = oracle::reciprocal(i64::from(den));
-            for val in [1, (1 << 13) + 1, (1 << 24) - 1] {
-                assert_eq!(
-                    divide_and_round([val, -val], positive(den).unwrap()),
-                    [val, -val].map(|v| oracle::approximate_quotient(i64::from(v), rec) as i32)
-                );
-            }
-        }
-
         let rnd = |s: usize, i: usize| {
             ((i.wrapping_add(s) as u32).wrapping_mul(2_654_435_761) >> 16) as u16
         };
+        let mut cases = Vec::new();
+        for xx in [64, 4096, 65536] {
+            for yy in [64, 4096, 8192] {
+                for xy in [0, xx.min(yy) - 1, 1 - xx.min(yy)] {
+                    cases.extend([0, 4095, -4096, 8193].map(|xd| [xx, yy, xy, xd, -xd]));
+                }
+            }
+        }
+        for den in (0..22).flat_map(|exp| [1 << exp, (1 << exp) | 3, (2 << exp) - 1]) {
+            for half in 0..34 {
+                let val = den * half / 16;
+                cases.extend([val, -val, val + 1].map(|val| [den, 1, 0, val, val & 3]));
+            }
+            cases.push([den, 1, 0, (1 << 24) - 1, 0]);
+        }
+        for i in 0..4096 {
+            let limit = 1 << (i % 11);
+            let at = |k: usize| i32::from(rnd(3, 16 * i + k)) % (2 * limit) - limit;
+            let dot = |(a, b): (usize, usize)| {
+                (0..4).map(|k| 16 * at(a + k) * at(b + k)).sum::<i32>() + i32::from(a == b)
+            };
+            cases.push([(0, 0), (4, 4), (0, 4), (0, 8), (4, 8)].map(dot));
+        }
+        for (index, cases) in cases.chunks(8).enumerate() {
+            let dist = [[1, -2], [2, 1], [-1, 1]][index % 3];
+            let sums = [0, 1, 2, 3, 4]
+                .map(|sum| core::array::from_fn(|lane| cases[lane % cases.len()][sum]));
+            let solved = solve_optflow_units_with(b, &sums, dist);
+            for (lane, case) in cases.iter().enumerate() {
+                let want = oracle::displacement(case.map(i64::from), dist.map(i64::from));
+                assert_eq!(optflow_unit_delta(&solved, lane), want, "{case:?} {dist:?}");
+            }
+        }
+        baseline_simd!(simd => for index in 0..129 {
+            let (_, scale) = crate::intra_dc_math::resolve_divisor(256 + 2 * index - index / 128).unwrap();
+            assert_eq!(reciprocal(i32x8::splat(simd, index as i32)).to_array(), [i32::from(scale); 8]);
+        });
+
         let fill = |kind: usize, i: usize, w: usize, max: u16| match kind {
             0 => 0,
             1 => max,
@@ -807,15 +860,19 @@ mod tests {
                     let delta = derive8(&a, &bb, bd, dist);
                     for thr in [None, Some(sad >> sh), Some((sad >> sh) + 1)] {
                         let want = thr.is_none_or(|t| (sad >> sh) >= t).then_some(delta);
-                        let got = if bd == BitDepth::Eight {
+                        let mut sums = [[7; 8]; 5];
+                        let lane = (&mut sums, 3);
+                        let solve = if bd == BitDepth::Eight {
                             let bytes =
                                 [&a, &bb].map(|p| p.iter().map(|&v| v as u8).collect::<Vec<_>>());
                             let units = bytes.each_ref().map(|p| (&p[..], 8));
-                            optflow_unit_8x8_with(b, units, bd, dist, thr)
+                            optflow_unit_8x8_with(b, units, bd, dist, thr, lane)
                         } else {
-                            optflow_unit_8x8_with(b, [(&a[..], 8), (&bb[..], 8)], bd, dist, thr)
+                            let units = [(&a[..], 8), (&bb[..], 8)];
+                            optflow_unit_8x8_with(b, units, bd, dist, thr, lane)
                         };
-                        assert_eq!(got, want);
+                        let solved = solve_optflow_units_with(b, &sums, dist);
+                        assert_eq!(solve.then(|| optflow_unit_delta(&solved, 3)), want);
                     }
                 }
             }

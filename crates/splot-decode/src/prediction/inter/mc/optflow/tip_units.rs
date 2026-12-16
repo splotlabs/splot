@@ -3,7 +3,9 @@
 
 //! The 8x8 or 16x16 units of a § 7.13.3.2 TIP block: refinement and cell-by-cell prediction.
 
-use super::super::refinemv::{fullpel_candidates, tip_fullpel_motion_cell};
+use super::super::refinemv::{
+    fullpel_candidates, tip_fullpel_motion_cell, tip_refinemv_optflow_motion_cell,
+};
 use super::*;
 use crate::DecodeHeaderStateError;
 
@@ -79,20 +81,30 @@ mc_fns! {
         units.changes.clear();
         cells.clear();
         cells.try_reserve(candidates.len()).map_err(|_| ReconError::ArithmeticOverflow { context: "TIP compound motion grid" })?;
-        if block.optflow_distances.is_none() {
+        let Some(distances) = block.optflow_distances else {
             search_tip_units(backend, sink, block, candidates, (cells, search), (columns, unit_size), offset)?;
             *fullpel_runs = candidates.iter().copied().any(fullpel_candidates) && fullpel_run_pairs(cells, columns);
             return Ok(());
-        }
+        };
         let luma = LumaReference::pair(sink.info(), block, offset);
         let mut carries: [BilinearOverlapCarry<'_, T>; 2] = Default::default();
+        let (mut sums, mut live) = (OptflowSums::default(), 0u32);
         for (row, row_cands) in candidates.chunks(columns).enumerate() {
             for (col, &mvs) in row_cands.iter().enumerate() {
                 let at = [block.rect.luma_x + col * 8, block.rect.luma_y + row * 8].map(|v| v as i32);
-                let cell = if let Some(cell) = tip_fullpel_motion_cell(backend, block, (at, mvs), &luma) { cell }
-                    else if let Some(cell) = super::super::refinemv::tip_refinemv_optflow_motion_cell(backend, block, (at, mvs), search, &luma, &mut carries)? { cell }
-                    else { tip_unit_motion_cell(backend, block, (at, mvs), &luma)? };
-                cells.push(cell);
+                let lane = cells.len() % 8;
+                let (mvs, solve) = if let Some(unit) = tip_fullpel_motion_cell(backend, block, (at, mvs), &luma, (&mut sums, lane)) { unit }
+                    else if let Some(unit) = tip_refinemv_optflow_motion_cell(backend, block, (at, mvs), search, &luma, &mut carries, (&mut sums, lane))? { unit }
+                    else { tip_unit_motion_cell(backend, block, (at, mvs), &luma, (&mut sums, lane))? };
+                live |= u32::from(solve) << lane;
+                cells.push(MotionCell::from_refinemv(mvs));
+                if live != 0 && (lane == 7 || cells.len() == candidates.len()) {
+                    let solved = splot_recon::solve_optflow_units_with(backend, &sums, distances);
+                    for (lane, cell) in (0..=lane).rev().zip(cells.iter_mut().rev()).filter(|(lane, _)| live >> lane & 1 != 0) {
+                        *cell = MotionCell::from_optflow(cell.base_mvs, splot_recon::optflow_unit_delta(&solved, lane));
+                    }
+                    live = 0;
+                }
             }
         }
         *fullpel_runs = candidates.iter().copied().any(fullpel_candidates) && fullpel_run_pairs(cells, columns);

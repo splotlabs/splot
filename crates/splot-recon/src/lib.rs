@@ -237,7 +237,10 @@ pub use loop_restoration::{
     LoopRestorationPlaneBounds, LoopRestorationSource, LoopRestorationSourceBounds,
     LoopRestorationSourceSample,
 };
-pub use optflow::{OptflowScratch, derive_optflow_mv_deltas_into_with, optflow_unit_8x8_with};
+pub use optflow::{
+    OptflowScratch, OptflowSums, derive_optflow_mv_deltas_into_with, optflow_unit_8x8_with,
+    optflow_unit_delta, solve_optflow_units_with,
+};
 pub use pc_wiener::{
     PC_WIENER_CLASSIFY_READ_RADIUS, PC_WIENER_FILTER_TAP_RADIUS, PC_WIENER_FULL_CLASSES,
     PC_WIENER_LUT_CLASSES, PcWienerClassifyParams, PcWienerClassifyScratch, PcWienerFilter,

@@ -4,8 +4,8 @@
 use fearless_simd::{Simd, i32x4, prelude::*};
 use splot_recon::math::round2_signed_i32;
 use splot_recon::{
-    BilinearOverlapCarry, CompoundCells, OptflowScratch, REFINEMV_SEARCH_AREA, SearchPlane,
-    derive_optflow_mv_deltas_into_with,
+    BilinearOverlapCarry, CompoundCells, OptflowScratch, OptflowSums, REFINEMV_SEARCH_AREA,
+    SearchPlane, derive_optflow_mv_deltas_into_with, optflow_unit_8x8_with,
 };
 
 use super::*;
@@ -28,14 +28,6 @@ impl MotionCell {
             ]
         });
         Self { base_mvs, mvs }
-    }
-
-    #[inline]
-    pub(super) fn refined(base_mvs: [MotionVector; 2], delta: Option<[[i32; 2]; 2]>) -> Self {
-        delta.map_or_else(
-            || Self::from_refinemv(base_mvs),
-            |delta| Self::from_optflow(base_mvs, delta),
-        )
     }
 
     pub(super) fn from_refinemv(base_mvs: [MotionVector; 2]) -> Self {
@@ -84,12 +76,14 @@ fn subblock_reference_area_size(plane: PlaneId, w: usize, h: usize) -> Option<(u
     (plane != PlaneId::Y || (w == 8 && h == 8)).then_some((w, h))
 }
 
+/// The motion of a TIP unit and whether `lane` holds sums that refine it.
 pub(super) fn tip_unit_motion_cell<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     block: &CompoundMcBlock<'_, T>,
     (at, mvs): ([i32; 2], [MotionVector; 2]),
     luma: &[LumaReference<'_, T>; 2],
-) -> Result<MotionCell> {
+    lane: (&mut OptflowSums, usize),
+) -> Result<([MotionVector; 2], bool)> {
     let Some(distances) = block.optflow_distances else {
         return Err(crate::DecodeHeaderStateError::InvalidInterTipPredictionState.into());
     };
@@ -104,16 +98,12 @@ pub(super) fn tip_unit_motion_cell<T: ReconSample>(
             prediction,
         )?;
     }
-    let delta = splot_recon::optflow_unit_8x8_with(
-        backend,
-        predictions
-            .each_ref()
-            .map(|prediction| (&prediction[..], 8)),
-        luma[0].bit_depth,
-        distances,
-        block.optflow_sad_threshold,
-    );
-    Ok(MotionCell::refined(mvs, delta))
+    let units = predictions
+        .each_ref()
+        .map(|prediction| (&prediction[..], 8));
+    let (bit_depth, threshold) = (luma[0].bit_depth, block.optflow_sad_threshold);
+    let solve = optflow_unit_8x8_with(backend, units, bit_depth, distances, threshold, lane);
+    Ok((mvs, solve))
 }
 
 fn fullpel_run_pairs(cells: &[MotionCell], columns: usize) -> bool {

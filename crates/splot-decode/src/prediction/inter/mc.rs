@@ -47,7 +47,6 @@ mod compound_mask;
 mod optflow;
 mod refinemv;
 use blend::blend_compound_average;
-use optflow::MotionCell;
 pub use optflow::RefinedUnits;
 pub(crate) use optflow::{
     TipUnits, predict_refined_block, predict_tip_units, refine_block_units, refine_tip_units,

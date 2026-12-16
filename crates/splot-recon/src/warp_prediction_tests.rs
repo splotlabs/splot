@@ -274,7 +274,7 @@ fn ext_warp_and_validation_match_oracle() {
         prep.predict_clipped_into_with(be, &p16.as_plane_ref(), [0, 0, 8, 8], &mut o8[..63], 8)
             .is_err()
     );
-    let buf: Vec<u8> = (0..384).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+    let buf: Vec<u8> = (0..768).map(|i| ((i * 7 + 3) % 251) as u8).collect();
     let part = crate::PlaneSlice::from_published_strided(&buf, 24, 24, 32, 16).unwrap();
     let pp = wp(8, 8, 24, 32, BitDepth::Eight);
     let mut pp15 = pp;
@@ -282,6 +282,11 @@ fn ext_warp_and_validation_match_oracle() {
     let (mut got, mut want) = ([0i32; 64], [0i32; 64]);
     warp_blk(be, &part, &pp, false, &mut got).unwrap();
     warp_blk(be, &part, &pp15, false, &mut want).unwrap();
+    assert_eq!(got, want);
+    for (out, last_y) in [(&mut got, 31), (&mut want, 15)] {
+        let held = |_, _| [0, 0, 23, last_y];
+        ext_blk(be, &part, &pp, [8, 8], held, ExtWarpOutput::Compound(out)).unwrap();
+    }
     assert_eq!(got, want);
     let mut cl = [0u8; 32];
     assert!(
