@@ -7,7 +7,7 @@ use splot_core::Error as CoreError;
 use splot_core::symbol::SymbolDecoder;
 use splot_recon::TransformClass;
 
-use super::super::cdf::block_read::{read_row, row_at};
+use super::super::cdf::block_read::row_at;
 use super::super::cdf::coeff_context::dc_sign_ctx;
 use super::super::cdf::{TileCdfSelector, TileCdfSubset};
 use super::CoeffScanEntry;
@@ -104,7 +104,7 @@ pub(crate) fn read_preflighted_nonzero_coeff_sign(
                 ));
             }
             let rows = row_at(cdfs.coeff_rows_mut().dc_sign(), sel.plane_type);
-            read_row(symbols, row_at(row_at(rows, sel.group), sel.ctx)) != 0
+            symbols.read_trusted(row_at(row_at(rows, sel.group), sel.ctx)) != 0
         }
         CoeffSignReadSource::SignBit => {
             #[cfg(feature = "block-evidence")]

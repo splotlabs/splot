@@ -739,7 +739,7 @@ pub(crate) fn decode_general_intra_plane_coeffs(
         let pt = usize::from(block.is_inter || block.txb_skip_fsc_mode);
         row_at(row_at(row_at(rows.txb_skip(), pt), tx.size_ctx.into()), ctx)
     };
-    if read_row(symbols, row) != 0 {
+    if symbols.read_trusted(row) != 0 {
         context.commit_block(lines, 0, 0);
         return Ok(if lossless {
             const { LumaCoeffBlock::empty(DCT_DCT, true) }
