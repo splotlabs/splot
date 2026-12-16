@@ -460,25 +460,23 @@ pub(crate) fn run(args: &InspectArgs) -> Result<ExitCode> {
         parser.accept_invalid_payload_ends();
         let mut json = serde_json::Serializer::pretty(&mut out);
         let mut records = json.serialize_seq(None)?;
-        let issues = visit_obus(&mut reader, |index, obu, record| {
+        let issues = visit_obus(&mut reader, failed_to_read, |index, obu, record| {
             let facts = parser.observe(obu);
             let record = inspect_record(index, obu, &facts, record);
             records
                 .serialize_element(&record)
                 .context("failed to serialize inspection")
-        })
-        .with_context(failed_to_read)?;
+        })?;
         records.end()?;
         writeln!(out)?;
         issues
     } else {
         let (mut count, mut text) = (0, Vec::new());
-        let issues = visit_obus(&mut reader, |index, obu, _| {
+        let issues = visit_obus(&mut reader, failed_to_read, |index, obu, _| {
             count = index + 1;
             print_obu(&mut text, index, obu, args.headers)?;
             Ok(())
-        })
-        .with_context(failed_to_read)?;
+        })?;
         if let Some(h) = reader.ivf_header() {
             writeln!(
                 out,
@@ -510,6 +508,7 @@ pub(crate) fn run(args: &InspectArgs) -> Result<ExitCode> {
 /// the parse failures.
 fn visit_obus<R: Read>(
     reader: &mut UnitReader<R>,
+    failed_to_read: impl Fn() -> String,
     mut visit: impl FnMut(usize, &Obu<'_>, Option<IvfRecord>) -> Result<()>,
 ) -> Result<Vec<String>> {
     let (mut index, mut issues) = (0, Vec::new());
@@ -548,7 +547,7 @@ fn visit_obus<R: Read>(
                 format!("failed to parse remainder of bitstream: {source}")
             }
             (FramingError::Ivf(source), _) => format!("failed to parse IVF container: {source}"),
-            (error, _) => return Err(error.into()),
+            (error, _) => return Err(error).with_context(failed_to_read),
         });
     }
 }

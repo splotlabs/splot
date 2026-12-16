@@ -19,7 +19,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! splot-parser = { git = "https://github.com/splotlabs/splot", rev = "07fe0ea670bc6ec0e26e42c9b91e5793b08e9952" }
+//! splot-parser = { git = "https://github.com/splotlabs/splot", rev = "<commit>" }
 //! ```
 //!
 //! [`splot_core`] is a re-export, so that an application needs no other Splot crate for the types
@@ -65,9 +65,11 @@
 //! # End of the stream and seeks
 //!
 //! Give [`TuFramer::frame`] the end of the input, so that it returns the last unit, and call
-//! [`Parser::end_temporal_unit`] one more time. After a seek, call [`TuFramer::reset`] with the
-//! new offset and [`Parser::reset`]. Then the parser knows only what the stream repeats, and it
-//! reports the next random access point in the same way as at the start.
+//! [`Parser::end_temporal_unit`] one more time. To seek in a raw stream, read from a
+//! [`Unit::offset`], and call [`TuFramer::reset`] with it and [`Parser::reset`]. Then the parser
+//! knows only what the stream repeats, and it reports the next random access point in the same
+//! way as at the start. In an IVF file, the input of the framer must end at the end of the
+//! record, which is [`IvfRecord::len`] bytes after [`IvfRecord::offset`].
 //!
 //! # Examples
 //!

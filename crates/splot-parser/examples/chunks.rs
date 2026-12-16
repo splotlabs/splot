@@ -38,9 +38,12 @@ pub(crate) fn each_unit(
             Framing::NeedMore { .. } => {
                 let held = buffer.len();
                 buffer.resize(held + chunk_bytes, 0);
-                let received = input.read(&mut buffer[held..])?;
-                buffer.truncate(held + received);
-                ended = received == 0;
+                let result = input.read(&mut buffer[held..]);
+                buffer.truncate(held + result.as_ref().map_or(0, |&received| received));
+                ended = match result {
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => false,
+                    result => result? == 0,
+                };
             }
             Framing::End => return Ok(()),
         }

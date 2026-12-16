@@ -189,6 +189,7 @@ impl<R: Read> TemporalUnitReader<R> {
         }
     }
     /// Reads the next whole temporal unit, or `Ok(None)` at end of stream.
+    /// Reserved OBUs before the first delimiter belong to its unit (AV2 § 6.3).
     ///
     /// # Errors
     /// Returns [`ReaderError`] on I/O, cap overflow, or terminal IVF container error.
@@ -247,19 +248,21 @@ impl<R: Read> TemporalUnitReader<R> {
             }));
         }
         self.unit.clear();
-        if core::mem::take(&mut self.carried) {
+        let mut started = core::mem::take(&mut self.carried);
+        if started {
             self.unit.extend_from_slice(&self.buf);
         }
         while let Some(StreamUnit::AnnexBObu { offset, bytes }) = self.next_unit()? {
-            let delimiter = AnnexBObuCursor::new(bytes, offset)
+            let obu_type = AnnexBObuCursor::new(bytes, offset)
                 .next_obu()
                 .ok()
                 .flatten()
-                .is_some_and(|obu| obu.header.obu_type == ObuType::TemporalDelimiter);
-            if delimiter && !self.unit.is_empty() {
+                .map(|obu| obu.header.obu_type);
+            if started && obu_type == Some(ObuType::TemporalDelimiter) {
                 self.carried = true;
                 break;
             }
+            started |= !obu_type.is_some_and(ObuType::is_reserved);
             if self.unit.is_empty() {
                 self.unit_offset = offset.get();
             }

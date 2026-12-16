@@ -202,8 +202,12 @@ fn reserved_obus_before_the_first_delimiter_stay_in_its_unit() {
     let second = 100 + unit.len() as u64;
     assert_eq!(
         (units, error),
-        (vec![(100, unit), (second, TD.to_vec())], None)
+        (vec![(100, unit.clone()), (second, TD.to_vec())], None)
     );
+    let mut reader = UnitReader::new(&stream[..]);
+    assert_eq!(reader.next_unit().unwrap().unwrap().bytes, unit);
+    assert_eq!(reader.next_unit().unwrap().unwrap().bytes, TD);
+    assert!(reader.next_unit().unwrap().is_none());
     let mut parser = splot_parser::Parser::new();
     let facts = parser.obus(&stream, at(0)).map(|item| item.unwrap().1);
     let units: Vec<_> = facts

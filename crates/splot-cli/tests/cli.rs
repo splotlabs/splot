@@ -367,6 +367,26 @@ fn inspect_continues_after_a_malformed_ivf_record_and_keeps_the_positions() {
 }
 
 #[test]
+fn inspect_does_not_report_a_closed_output_as_an_input_error() {
+    let input = Tmp::input("obu", &[0x01, 0x08].repeat(2000));
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_splot"))
+        .args(["inspect", "--json", input.s()])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("splot");
+    drop(child.stdout.take());
+    let out = child.wait_with_output().expect("splot");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("failed to serialize inspection"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("failed to read input file"), "{stderr}");
+}
+
+#[test]
 fn inspect_shows_complete_headers_of_inter_frames() {
     let vector = common::conformance_vector("syn-frame-olk-leading-64x64.ivf");
     let records = inspect_json(&vector);
