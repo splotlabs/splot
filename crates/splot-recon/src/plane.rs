@@ -11,7 +11,7 @@ use crate::{
 use core::mem;
 
 /// Padded sample border allocated on all four sides of full decoded/reference planes.
-pub const PLANE_BORDER: usize = 64;
+pub const PLANE_BORDER: usize = 16;
 
 /// Immutable owned decoded plane with explicit storage and visible geometry.
 #[derive(Debug, Eq, PartialEq)]
@@ -153,14 +153,13 @@ pub fn extend_plane_borders_slice<T: ReconSample>(
     else {
         return;
     };
-    let right_end = (right_start + border).min(stride);
     let Some(coded) = backing.get_mut(off..off + (end_row - start_row) * stride) else {
         return;
     };
     for row in coded.chunks_exact_mut(stride) {
         let (left, right) = (row[border], row[right_start - 1]);
         row[..border].fill(left);
-        row[right_start..right_end].fill(right);
+        row[right_start..].fill(right);
     }
     if start_row == 0 && first_row == 0 {
         replicate_border_rows(backing, border * stride, 0, border, stride);
@@ -194,7 +193,7 @@ fn replicate_border_rows<T: Copy>(
     let mut filled = 1;
     while filled < rows {
         let chunk = filled.min(rows - filled) * stride;
-        // splot-copy-ok: doubling replication into 64-sample padded border
+        // splot-copy-ok: doubling replication into padded border
         backing.copy_within(dst0..dst0 + chunk, dst0 + filled * stride);
         filled += filled;
     }
