@@ -568,7 +568,8 @@ impl ValidatorContext {
         {
             (r.2, r.3, r.4) = (payload.clone(), off, tu);
         } else {
-            self.hdr_base.push((assoc, mdcv, payload.clone(), off, tu));
+            let record = (assoc, mdcv, payload.clone(), off, tu);
+            push_recent(&mut self.hdr_base, 0, record);
         }
     }
 
@@ -577,7 +578,7 @@ impl ValidatorContext {
         let (req, gdesc) = opt_or!(pic_struct_group(val));
         let (sk, tu, off) = (obu.header.extended_layer_id, self.cvs.tu_index, obu.offset);
         for (xi, obs) in self.scan_scopes.iter().enumerate() {
-            let (Some(base), Ok(xu)) = (obs.first(), u8::try_from(xi)) else {
+            let (Some(base), Ok(xu)) = (obs.front(), u8::try_from(xi)) else {
                 continue;
             };
             let key = XId::from_bits(xu);
@@ -606,7 +607,8 @@ impl ValidatorContext {
                 eager[usize::from(cx.get())] |= 1u8 << cm.get();
             }
         }
-        self.scan_scopes[usize::from(sk.get())].push((val, off, tu, eager));
+        let scope = &mut self.scan_scopes[usize::from(sk.get())];
+        push_recent(scope, 1, (val, off, tu, eager));
     }
 
     fn recheck_scan_after_ci(
@@ -711,7 +713,8 @@ impl ValidatorContext {
                 }
             }
         }
-        self.tc_obs.push((tc.n_frames, off, tu, sx, tgt, eager));
+        let observed = (tc.n_frames, off, tu, sx, tgt, eager);
+        push_recent(&mut self.tc_obs, 0, observed);
     }
 
     fn recheck_tc_after_ci(

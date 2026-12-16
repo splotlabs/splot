@@ -4,52 +4,11 @@
 //! Layer metadata evidence from AV2 § 6.14 and § 7.3.8.11.
 
 use super::*;
-
-/// Effective content interpretation for one embedded layer at a completed TU.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum EffectiveContentInterpretation<'a> {
-    /// The observed stream does not establish the layer's state.
-    Unavailable,
-    /// The layer uses the AV2 unspecified defaults.
-    Unspecified {
-        /// Header offset of the CLK or OLK that initialized this state.
-        reset: ByteOffset,
-        /// The source layers in order from the nearest source to the layer whose defaults were initialized.
-        inherited_from: &'a [EmbeddedLayerId],
-    },
-    /// A CI OBU established the layer's parameters directly or by inheritance.
-    Signaled {
-        /// Header offset of the CLK or OLK that initialized this state.
-        reset: ByteOffset,
-        /// Header offset of the CI OBU that supplied the parameters.
-        origin: ByteOffset,
-        /// The source layers in order from the nearest source to the origin.
-        inherited_from: &'a [EmbeddedLayerId],
-        /// Header offset of the activated sequence header.
-        sequence_header: Option<ByteOffset>,
-        /// The parsed syntax of the source CI OBU.
-        content: &'a ContentInterpretation,
-    },
-}
-
-#[derive(Debug)]
-enum CiLayer {
-    Unavailable,
-    Unspecified(Vec<MId>),
-    Signaled(Off, Vec<MId>, ContentInterpretation),
-}
-
-type CiEpoch = (Off, Option<Off>, Vec<CiLayer>);
-type Rap = (Off, Option<Off>, MId, MLayerPresenceMap);
+use splot_parser::EffectiveContentInterpretation;
 
 /// Tracks effective CI from ordered AV2 OBU envelopes for one stream.
 pub struct LayerMetadataTracker {
     parser: Parser,
-    unknown_inheritance: bool,
-    active_ci: BTreeMap<XId, CiEpoch>,
-    pending_ci: BTreeMap<(XId, MId), CiLayer>,
-    pending_rap: BTreeMap<XId, Option<Rap>>,
     tu_index: u64,
     pending: bool,
 }
@@ -62,12 +21,12 @@ impl LayerMetadataTracker {
         reason = "keeps the published signature"
     )]
     pub fn new(options: ValidationOptions) -> Self {
+        let mut parser = external_parser(&options);
+        if options.has_external_hls() {
+            parser.expect_external_configuration();
+        }
         Self {
-            parser: external_parser(&options),
-            unknown_inheritance: options.has_external_hls(),
-            active_ci: BTreeMap::new(),
-            pending_ci: BTreeMap::new(),
-            pending_rap: BTreeMap::new(),
+            parser,
             tu_index: 0,
             pending: false,
         }
@@ -75,99 +34,21 @@ impl LayerMetadataTracker {
 
     /// Observes an OBU, returning the completed TU index when a global temporal delimiter closes a pending TU (`None` otherwise).
     pub fn observe(&mut self, obu: &ObuEnvelope<'_>) -> Option<u64> {
-        let (x, ty) = (obu.header.extended_layer_id, obu.header.obu_type);
-        let facts = self.parser.observe(obu);
-        if ty == ObuType::TemporalDelimiter && x.is_global() {
-            let done = self.finish();
-            self.tu_index = self.tu_index.saturating_add(1);
-            return done;
-        }
-        self.pending = true;
-        if x.is_global() {
+        self.parser.observe(obu);
+        let header = &obu.header;
+        if header.obu_type != ObuType::TemporalDelimiter || !header.extended_layer_id.is_global() {
+            self.pending = true;
             return None;
         }
-        match ty {
-            ObuType::ContentInterpretation => self.observe_ci(obu, &facts),
-            ObuType::ClosedLoopKey | ObuType::OpenLoopKey => self.observe_rap(obu, &facts),
-            _ => {}
-        }
-        None
-    }
-
-    fn observe_ci(&mut self, obu: &Env<'_>, facts: &ObuFacts<'_>) {
-        let key = (obu.header.extended_layer_id, obu.header.embedded_layer_id);
-        if let Ok(ObuPayload {
-            syntax: PayloadStatus::Parsed(ParsedObu::ContentInterpretation(c)),
-            tail: Some(Ok(())),
-        }) = &facts.payload
-        {
-            match self.pending_ci.entry(key) {
-                Entry::Vacant(e) => {
-                    e.insert(CiLayer::Signaled(obu.offset, Vec::new(), *c));
-                }
-                Entry::Occupied(mut e) if matches!(e.get(), CiLayer::Signaled(_, _, v) if v.information_differs(c)) =>
-                {
-                    e.insert(CiLayer::Unavailable);
-                }
-                Entry::Occupied(_) => {}
-            }
-        } else {
-            self.pending_ci.insert(key, CiLayer::Unavailable);
-        }
-    }
-
-    fn observe_rap(&mut self, obu: &Env<'_>, facts: &ObuFacts<'_>) {
-        if matches!(
-            &facts.payload,
-            Ok(ObuPayload {
-                syntax: PayloadStatus::PrefixParsed {
-                    prefix: FramePayloadPrefix::TileGroup(group),
-                    ..
-                },
-                ..
-            }) if !group.is_first_tile_group
-        ) {
-            return;
-        }
-        let x = obu.header.extended_layer_id;
-        let rap = facts
-            .sequence
-            .and_then(SequenceReference::id)
-            .and_then(|id| self.parser.sequence(x, id))
-            .filter(|seq| {
-                let (m, t) = (obu.header.embedded_layer_id, obu.header.temporal_layer_id);
-                let mfh = facts.frame_header_prefix().map(|p| p.cur_mfh_id);
-                seq.header.is_fully_parsed()
-                    && mfh.is_some_and(|id| {
-                        id.is_zero()
-                            || self.parser.multi_frame_headers(x).is_some_and(|table| {
-                                table.resolve_for_frame(id, &seq.header, m, t).is_ok()
-                            })
-                    })
-            })
-            .map(|seq| {
-                let general = &seq.header.general;
-                let presence = general.mlayer_dependency_map.presence_map();
-                (obu.offset, seq.offset, general.max_mlayer_id, presence)
-            });
-        self.pending_rap.insert(x, rap);
+        let done = core::mem::take(&mut self.pending).then_some(self.tu_index);
+        self.tu_index = self.tu_index.saturating_add(1);
+        done
     }
 
     /// Completes the last pending TU at clean end of input.
     pub fn finish(&mut self) -> Option<u64> {
-        if !core::mem::take(&mut self.pending) {
-            return None;
-        }
-        for (x, rap) in core::mem::take(&mut self.pending_rap) {
-            if let Some(rap) = rap {
-                let ep = self.resolve_ci(x, rap);
-                self.active_ci.insert(x, ep);
-            } else {
-                self.active_ci.remove(&x);
-            }
-        }
-        self.pending_ci.clear();
-        Some(self.tu_index)
+        self.parser.end_temporal_unit();
+        core::mem::take(&mut self.pending).then_some(self.tu_index)
     }
 
     /// Returns CI evidence at the last completed temporal unit.
@@ -177,55 +58,7 @@ impl LayerMetadataTracker {
         xlayer: ExtendedLayerId,
         mlayer: EmbeddedLayerId,
     ) -> EffectiveContentInterpretation<'_> {
-        let Some((reset, seq_off, layers)) = self.active_ci.get(&xlayer) else {
-            return EffectiveContentInterpretation::Unavailable;
-        };
-        match layers.get(usize::from(mlayer.get())) {
-            Some(CiLayer::Signaled(origin, chain, content)) => {
-                EffectiveContentInterpretation::Signaled {
-                    reset: *reset,
-                    origin: *origin,
-                    inherited_from: chain,
-                    sequence_header: *seq_off,
-                    content,
-                }
-            }
-            Some(CiLayer::Unspecified(chain)) => EffectiveContentInterpretation::Unspecified {
-                reset: *reset,
-                inherited_from: chain,
-            },
-            Some(CiLayer::Unavailable) | None => EffectiveContentInterpretation::Unavailable,
-        }
-    }
-
-    fn resolve_ci(&mut self, x: XId, (reset, seq_off, max_m, pres): Rap) -> CiEpoch {
-        let decl =
-            core::array::from_fn(|i| self.pending_ci.contains_key(&(x, MId::from_bits(i as u8))));
-        let mut layers = Vec::new();
-        for (i, src) in pres
-            .content_interpretation_sources(decl)
-            .into_iter()
-            .enumerate()
-            .take(usize::from(max_m.get()) + 1)
-        {
-            let val = if let Some(d) = self.pending_ci.remove(&(x, MId::from_bits(i as u8))) {
-                d
-            } else if self.unknown_inheritance {
-                CiLayer::Unavailable
-            } else if let Some(s) = src {
-                let prepend =
-                    |chain: &[MId]| core::iter::once(s).chain(chain.iter().copied()).collect();
-                match &layers[usize::from(s.get())] {
-                    CiLayer::Signaled(o, chain, c) => CiLayer::Signaled(*o, prepend(chain), *c),
-                    CiLayer::Unavailable => CiLayer::Unavailable,
-                    CiLayer::Unspecified(chain) => CiLayer::Unspecified(prepend(chain)),
-                }
-            } else {
-                CiLayer::Unspecified(Vec::new())
-            };
-            layers.push(val);
-        }
-        (reset, seq_off, layers)
+        self.parser.content_interpretation(xlayer, mlayer)
     }
 }
 

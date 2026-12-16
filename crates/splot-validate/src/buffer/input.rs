@@ -4,21 +4,19 @@
 //! Collect model inputs at the validator's frame and metadata boundaries.
 
 use super::{Group, ModelError, Parameters};
-use crate::context::ValidatorContext;
-use crate::validator::streaming::run_observed;
+use crate::validator::streaming::run_session;
 use crate::{
-    EffectiveContentInterpretation, LayerMetadataTracker, StreamValidateError,
-    ValidationCompletion, ValidationLimits, ValidationOptions,
+    StreamValidateError, ValidationCompletion, ValidationLimits, ValidationOptions,
+    ValidationSession,
 };
 use splot_core::annexb::ObuEnvelope;
 use splot_core::headers::frame::{FrameHeaderCore, FrameHeaderParseStatus};
 use splot_core::headers::sequence::{SequenceHeader, SequenceHeaderGeneral, Tier, TimingInfo};
 use splot_core::level::level_rate_limits;
 use splot_core::obu::{ObuPayload, ParsedObu, PayloadStatus};
-use splot_core::span::ByteOffset;
 use splot_core::stream_reader::TemporalUnitReader;
 use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType};
-use splot_parser::{FrameFacts, ObuFacts};
+use splot_parser::{EffectiveContentInterpretation, FrameFacts, Obu, ObuFacts, Parser};
 use std::io::Read;
 
 struct Pending {
@@ -135,8 +133,10 @@ pub(super) struct Observation {
     pub group: Group,
 }
 
+#[derive(Default)]
 struct Collector {
-    metadata: LayerMetadataTracker,
+    /// Whether the current temporal unit has an OBU other than its delimiter.
+    pending: bool,
     layer: Option<ExtendedLayerId>,
     frame: Option<Pending>,
     removal: Option<(u64, u32)>,
@@ -148,9 +148,8 @@ struct Collector {
 impl Collector {
     fn observe(
         &mut self,
-        context: &ValidatorContext,
-        obu: &ObuEnvelope<'_>,
-        start: ByteOffset,
+        parser: &Parser,
+        obu: &Obu<'_>,
         facts: &ObuFacts<'_>,
     ) -> Result<(), ModelError> {
         let layer = obu.header.extended_layer_id;
@@ -160,15 +159,12 @@ impl Collector {
         {
             return Err(ModelError::Layer);
         }
-        if self.metadata.observe(obu).is_some() {
-            self.complete()?;
+        if obu.header.obu_type != ObuType::TemporalDelimiter || !layer.is_global() {
+            self.pending = true;
+        } else if core::mem::take(&mut self.pending) {
+            self.complete(parser)?;
         }
-        let prefix = obu
-            .offset
-            .get()
-            .checked_sub(start.get())
-            .ok_or(ModelError::Malformed)?;
-        let prefix = prefix.checked_mul(8).ok_or(ModelError::Arithmetic)?;
+        let prefix = obu.prefix_span().len * 8;
         self.coded_bits = self
             .coded_bits
             .checked_add(u64::from(obu.size) * 8)
@@ -211,15 +207,15 @@ impl Collector {
             if self.frame.is_some() {
                 return Err(ModelError::OutputOrder);
             }
-            let sequence = context
+            let sequence = parser
                 .active_sequence(layer)
                 .ok_or(ModelError::MissingTiming)?;
-            self.frame = Some(Pending::new(obu, core, sequence)?);
+            self.frame = Some(Pending::new(obu, core, &sequence.header)?);
         }
         Ok(())
     }
 
-    fn complete(&mut self) -> Result<(), ModelError> {
+    fn complete(&mut self, parser: &Parser) -> Result<(), ModelError> {
         if self.observations.len() == 4096 {
             return Err(ModelError::Limit);
         }
@@ -231,9 +227,7 @@ impl Collector {
             sequence_header: Some(sequence),
             content,
             ..
-        } = self
-            .metadata
-            .content_interpretation(layer, EmbeddedLayerId::from_bits(0))
+        } = parser.content_interpretation(layer, EmbeddedLayerId::BASE)
         else {
             return Err(ModelError::MissingTiming);
         };
@@ -263,29 +257,21 @@ pub(super) fn collect(
     limits: ValidationLimits,
     stop: impl FnMut() -> bool,
 ) -> Result<Vec<Observation>, ModelError> {
-    let options = ValidationOptions::default();
-    let mut collector = Collector {
-        metadata: LayerMetadataTracker::new(options.clone()),
-        layer: None,
-        frame: None,
-        removal: None,
-        coded_bits: 0,
-        prefix_bits: 0,
-        observations: Vec::new(),
-    };
+    let mut collector = Collector::default();
+    let mut session = ValidationSession::new(ValidationOptions::default(), 0);
     let mut result = Ok(());
-    let run = run_observed(
+    let completion = run_session(
+        &mut session,
         TemporalUnitReader::with_max_unit_bytes(input, limits.max_unit_bytes),
-        &options,
         Some(limits),
         stop,
-        |context, obu, start, facts| {
+        |parser, obu, facts| {
             if result.is_ok() {
-                result = collector.observe(context, obu, start, facts);
+                result = collector.observe(parser, obu, facts);
             }
         },
     );
-    match run.completion {
+    match completion {
         ValidationCompletion::Cancelled => return Err(ModelError::Cancelled),
         ValidationCompletion::ObuLimit { .. }
         | ValidationCompletion::InputError(StreamValidateError::UnitTooLarge { .. }) => {
@@ -295,14 +281,13 @@ pub(super) fn collect(
         ValidationCompletion::MalformedInput => return Err(ModelError::Malformed),
         ValidationCompletion::EndOfInput => {}
     }
-    if run.counts.errors != 0 || run.coverage.malformed_units != 0 {
+    if session.counts().errors != 0 || session.coverage().malformed_units != 0 {
         return Err(ModelError::Malformed);
     }
     result?;
-    collector.metadata.finish();
     if collector.frame.is_none() && collector.observations.is_empty() {
         return Err(ModelError::MissingTiming);
     }
-    collector.complete()?;
+    collector.complete(session.parser())?;
     Ok(collector.observations)
 }
