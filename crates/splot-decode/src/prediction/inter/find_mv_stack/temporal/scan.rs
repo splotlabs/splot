@@ -9,8 +9,8 @@ use fearless_simd::{
 
 use super::trajectory::{BandGeometry, PackedTrajectoryMv, TrajectorySlot};
 use super::{
-    MotionVector, ProjectedFieldBand, ProjectedTemporalMotionCell, REFMVS_LIMIT,
-    StoredTemporalCell, TemporalMotionRows, TemporalProjectionSource, TrajectoryBand,
+    MotionVector, PROJECTED_VALID, ProjectedFieldBand, REFMVS_LIMIT, StoredTemporalCell,
+    TemporalMotionRows, TemporalProjectionSource, TrajectoryBand, unpack_projected,
 };
 
 const LANES: usize = 16;
@@ -398,17 +398,12 @@ fn write_projection(
     let Some(output_cell) = output.cells.get_mut(ints.cell(OUTPUT_CELL)) else {
         return false;
     };
-    if output_cell.valid
-        && !(target.end_is_target && output_cell.ref_offset() != target.ref_distance)
+    if unpack_projected(*output_cell)
+        .is_some_and(|(_, held)| !target.end_is_target || held == target.ref_distance)
     {
         return false;
     }
-    let packed = ints.get(OUTPUT_MV);
-    let mv = MotionVector {
-        row: i32::from(packed as i16),
-        col: packed >> 16,
-    };
-    *output_cell = ProjectedTemporalMotionCell::new(true, mv, target.ref_distance);
+    *output_cell = [ints.get(OUTPUT_MV), target.ref_distance | PROJECTED_VALID];
     true
 }
 

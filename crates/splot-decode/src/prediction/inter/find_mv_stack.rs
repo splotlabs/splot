@@ -185,7 +185,7 @@ impl RelativeProbe {
     }
 }
 
-fn mv_stack_spatial_probes(block: &MvBlockContext) -> [Option<RelativeProbe>; 7] {
+fn mv_stack_spatial_probes(block: &MvBlockContext) -> [Option<RelativeProbe>; 9] {
     let bw4 = block.bw4 as i32;
     let bh4 = block.bh4 as i32;
     let is_sb_border_adj = i32::from(block.is_sb_border());
@@ -223,6 +223,7 @@ fn mv_stack_spatial_probes(block: &MvBlockContext) -> [Option<RelativeProbe>; 7]
         ),
         Some(RelativeProbe::new(-1, -1 - is_sb_border_adj)),
     ];
+    let far = -3 + i32::from(bw4 == 1 && block.mi_col & 1 == 1);
     [
         left_bottom,
         above(above_right),
@@ -231,11 +232,30 @@ fn mv_stack_spatial_probes(block: &MvBlockContext) -> [Option<RelativeProbe>; 7]
         bottom_left,
         above(top_right),
         above(top_left),
+        Some(RelativeProbe::new(bh4 - 1, far)),
+        optional_probe(bh4 > 1, 0, far),
     ]
 }
 
 fn optional_probe(enabled: bool, delta_row: i32, delta_col: i32) -> Option<RelativeProbe> {
     enabled.then_some(RelativeProbe::new(delta_row, delta_col))
+}
+
+/// The leaf under `probe`. A far-column probe gives none when its leaf also covers the column next to the block.
+#[expect(clippy::inline_always)]
+#[inline(always)]
+fn probed_leaf<'g>(
+    grid: &'g NeighbourMvGrid,
+    block: &MvBlockContext,
+    origin: Option<usize>,
+    probe: RelativeProbe,
+    far: bool,
+) -> Option<ProbedLeaf<'g>> {
+    let (row, col, _) = probe.adjusted_target(block);
+    let leaf = grid.probe_at(origin, (row, col), (probe.delta_row, probe.delta_col))?;
+    let left = (row, block.mi_col as i32 - 1);
+    let beside = || grid.probe_at(origin, left, (probe.delta_row, -1));
+    (!far || beside().is_some_and(|near| near.base_c() != leaf.base_c())).then_some(leaf)
 }
 
 fn matches_block_ref(cell: NeighbourFlags, block: &MvBlockContext) -> bool {
@@ -1392,57 +1412,37 @@ pub(crate) fn find_mv_stack_upto(
         scan_temporal_mv_stack(grid, block, temporal, &mut entries, &mut prune_count);
     }
 
-    let probes = mv_stack_spatial_probes(block);
-    let probed = |probe: RelativeProbe| {
-        let (row, col, _) = probe.adjusted_target(block);
-        Some((probe, grid.probe(row, col)?))
-    };
-    for (probe, leaf) in probes[..6]
-        .iter()
-        .flatten()
-        .filter_map(|&probe| probed(probe))
-    {
-        scan_mv_stack_probe(
-            grid,
-            block,
-            probe,
-            leaf,
-            &mut entries,
-            &mut prune_count,
-            &mut derived,
-            warp.as_mut(),
-        );
+    let (probes, origin) = (mv_stack_spatial_probes(block), grid.probe_origin(block));
+    let stages = [&probes[..6], &probes[6..7], &probes[7..]];
+    let mut num_nearest = usize::MAX;
+    for (stage, probes) in stages.into_iter().enumerate() {
+        if stage == 1 && !use_temporal_first {
+            scan_temporal_mv_stack(grid, block, temporal, &mut entries, &mut prune_count);
+        }
+        if stage == 2 {
+            num_nearest = entries.len();
+        }
+        let wanted = entries.len() <= need || warp.is_some();
+        let constrained = stage == 1 && drl_reorder == DrlReorder::Constraint;
+        if stage != 0 && !wanted && !constrained {
+            break;
+        }
+        for &probe in probes.iter().flatten() {
+            if let Some(leaf) = probed_leaf(grid, block, origin, probe, stage == 2) {
+                scan_mv_stack_probe(
+                    grid,
+                    block,
+                    probe,
+                    leaf,
+                    &mut entries,
+                    &mut prune_count,
+                    &mut derived,
+                    warp.as_mut(),
+                );
+            }
+        }
     }
-    if !use_temporal_first {
-        scan_temporal_mv_stack(grid, block, temporal, &mut entries, &mut prune_count);
-    }
-    if (entries.len() <= need || warp.is_some() || drl_reorder == DrlReorder::Constraint)
-        && let Some((probe, leaf)) = probes[6].and_then(probed)
-    {
-        scan_mv_stack_probe(
-            grid,
-            block,
-            probe,
-            leaf,
-            &mut entries,
-            &mut prune_count,
-            &mut derived,
-            warp.as_mut(),
-        );
-    }
-
-    let num_nearest = entries.len();
-    if num_nearest <= need || warp.is_some() {
-        scan_mv_stack_col(
-            grid,
-            block,
-            -3,
-            &mut entries,
-            &mut prune_count,
-            &mut derived,
-            warp.as_mut(),
-        );
-    }
+    let num_nearest = num_nearest.min(entries.len());
     reorder_drl_front(
         &mut entries,
         num_nearest,
@@ -1511,21 +1511,27 @@ pub(crate) fn find_compound_mv_stack_upto(
     need: usize,
 ) -> CompoundMvStack {
     let mut state = CompoundScanState::new(global_mvs);
-    let probes = mv_stack_spatial_probes(block);
-    for probe in probes.iter().take(6).copied().flatten() {
-        scan_compound_mv_stack_probe(grid, block, probe, temporal, &mut state);
+    let (probes, origin) = (mv_stack_spatial_probes(block), grid.probe_origin(block));
+    let stages = [&probes[..6], &probes[6..7], &probes[7..]];
+    let mut num_nearest = usize::MAX;
+    for (stage, probes) in stages.into_iter().enumerate() {
+        if stage == 1 {
+            scan_compound_temporal_mv_stack(grid, block, temporal, &mut state);
+        }
+        if stage == 2 {
+            num_nearest = state.entries.len();
+        }
+        let constrained = stage == 1 && drl_reorder == DrlReorder::Constraint;
+        if stage != 0 && state.entries.len() > need && !constrained {
+            break;
+        }
+        for &probe in probes.iter().flatten() {
+            if let Some(leaf) = probed_leaf(grid, block, origin, probe, stage == 2) {
+                scan_compound_mv_stack_probe(grid, block, probe, leaf, temporal, &mut state);
+            }
+        }
     }
-    scan_compound_temporal_mv_stack(grid, block, temporal, &mut state);
-    if (state.entries.len() <= need || drl_reorder == DrlReorder::Constraint)
-        && let Some(probe) = probes[6]
-    {
-        scan_compound_mv_stack_probe(grid, block, probe, temporal, &mut state);
-    }
-
-    let num_nearest = state.entries.len();
-    if num_nearest <= need {
-        scan_compound_mv_stack_col(grid, block, -3, temporal, &mut state);
-    }
+    let num_nearest = num_nearest.min(state.entries.len());
     reorder_drl_front(
         &mut state.entries,
         num_nearest,
@@ -1604,22 +1610,11 @@ fn reorder_drl_front<E>(
     }
 }
 
-fn scan_compound_mv_stack_col(
-    grid: &NeighbourMvGrid,
-    block: &MvBlockContext,
-    delta_col: i32,
-    temporal: Option<&TemporalMvView<'_>>,
-    state: &mut CompoundScanState,
-) {
-    visit_mv_stack_column(grid, block, delta_col, |probe, _leaf| {
-        scan_compound_mv_stack_probe(grid, block, probe, temporal, state);
-    });
-}
-
 fn scan_compound_mv_stack_probe(
     grid: &NeighbourMvGrid,
     block: &MvBlockContext,
     probe: RelativeProbe,
+    leaf: ProbedLeaf<'_>,
     temporal: Option<&TemporalMvView<'_>>,
     state: &mut CompoundScanState,
 ) {
@@ -1627,9 +1622,6 @@ fn scan_compound_mv_stack_probe(
         return;
     };
     let (row, col, delta_col) = probe.adjusted_target(block);
-    let Some(leaf) = grid.probe(row, col) else {
-        return;
-    };
     let flags = leaf.flags();
     if !flags.is_inter() {
         return;
@@ -1763,57 +1755,6 @@ struct MvStackEntry {
     mv: MotionVector,
     weight: u32,
     offsets: (i32, i32),
-}
-
-fn scan_mv_stack_col(
-    grid: &NeighbourMvGrid,
-    block: &MvBlockContext,
-    delta_col: i32,
-    entries: &mut FixedStack<MvStackEntry, MAX_REF_MV_STACK_SIZE>,
-    prune_count: &mut usize,
-    derived: &mut DerivedMvState<'_>,
-    mut warp: Option<&mut WarpParamStack>,
-) {
-    visit_mv_stack_column(grid, block, delta_col, |probe, leaf| {
-        scan_mv_stack_probe(
-            grid,
-            block,
-            probe,
-            leaf,
-            entries,
-            prune_count,
-            derived,
-            warp.as_deref_mut(),
-        );
-    });
-}
-
-#[inline]
-fn visit_mv_stack_column<'g>(
-    grid: &'g NeighbourMvGrid,
-    block: &MvBlockContext,
-    delta_col: i32,
-    mut visit: impl FnMut(RelativeProbe, ProbedLeaf<'g>),
-) {
-    let delta_col = delta_col + i32::from(block.bw4 == 1 && block.mi_col & 1 == 1);
-    let bh4 = block.bh4 as i32;
-    for delta_row in [Some(bh4 - 1), (bh4 > 1).then_some(0)]
-        .into_iter()
-        .flatten()
-    {
-        let mv_row = block.mi_row as i32 + delta_row;
-        let mv_col = block.mi_col as i32 + delta_col;
-        let Some(leaf) = grid.probe(mv_row, mv_col) else {
-            continue;
-        };
-        let Some(left_base_c) = grid.base_c_at(mv_row, block.mi_col as i32 - 1) else {
-            continue;
-        };
-        if leaf.base_c() == left_base_c {
-            continue;
-        }
-        visit(RelativeProbe::new(delta_row, delta_col), leaf);
-    }
 }
 
 #[expect(clippy::inline_always, clippy::too_many_arguments)]

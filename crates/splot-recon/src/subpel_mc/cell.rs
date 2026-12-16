@@ -331,13 +331,11 @@ pub fn cells_inside(
     [width, height]: [usize; 2],
     frame: (usize, usize),
 ) -> bool {
-    starts.into_iter().all(|[x, y]| {
+    let outside = starts.map(|[x, y]| {
         let (x, y) = (x >> 10, y >> 10);
-        x >= 0
-            && y >= 0
-            && x + width as i32 <= frame.0 as i32
-            && y + height as i32 <= frame.1 as i32
-    })
+        x | y | (frame.0 as i32 - width as i32 - x) | (frame.1 as i32 - height as i32 - y)
+    });
+    outside[0] | outside[1] >= 0
 }
 
 /// The samples of a `size`-square cell that only the first and only the second reference covers, one bit each in row order.

@@ -99,7 +99,7 @@ pub_structs! {
     pub struct TemporalMvContext {
         current_order_hint: u32, ref_order_hints: Vec<Option<u32>>, restricted_refs: u8,
         field: ProjectedTemporalMotionField, trajectories: Option<TrajectoryState>,
-        trajectory_scratch: Option<TrajectoryState>, tip: Option<(TipReferencePair, [i64; 2])>,
+        trajectory_scratch: Option<TrajectoryState>, tip: Option<(TipReferencePair, [i32; 2])>,
         banded: Option<BandedTemporalContext>, buffers: Option<Arc<DecodeBuffers>>,
     }
     /// Order-hint context for spatial MV scaling without full temporal trajectories.
@@ -116,9 +116,11 @@ pub_structs! {
     }
 }
 
+/// A projected vector (row in the low half, column in the high half), then its reference offset below `PROJECTED_VALID`.
+type ProjectedTemporalMotionCell = [i32; 2];
+const PROJECTED_VALID: i32 = 1 << 16;
+
 fms_structs! {
-    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-    struct ProjectedTemporalMotionCell { valid: bool, ref_offset: i16, mv: [i16; 2] }
     #[derive(Clone, Debug, Default, Eq, PartialEq)]
     struct ProjectedTemporalMotionField { width8: usize, height8: usize, cells: Vec<ProjectedTemporalMotionCell> }
     struct ProjectedFieldBand['a] { cells: &'a mut [ProjectedTemporalMotionCell], width8: usize, height8: usize, row_base: usize }
@@ -467,15 +469,14 @@ impl<'a> TemporalRecordRow<'a> {
     }
 }
 
-impl ProjectedTemporalMotionCell {
-    fms_fns! {
-        fn new(valid: bool, mv: MotionVector, ref_offset: i32) -> Self => {
-            debug_assert!(i16::try_from(mv.row).is_ok() && i16::try_from(mv.col).is_ok() && i16::try_from(ref_offset).is_ok());
-            Self { valid, ref_offset: ref_offset as i16, mv: [mv.row as i16, mv.col as i16] }
-        };
-        fn mv(self) -> MotionVector => MotionVector { row: i32::from(self.mv[0]), col: i32::from(self.mv[1]) };
-        fn ref_offset(self) -> i32 => i32::from(self.ref_offset);
-    }
+fms_fns! {
+    fn pack_projected(mv: MotionVector, ref_offset: i32) -> ProjectedTemporalMotionCell => {
+        debug_assert!(i16::try_from(mv.row).is_ok() && i16::try_from(mv.col).is_ok() && i16::try_from(ref_offset).is_ok());
+        [(mv.row & 0xffff) | (mv.col << 16), (ref_offset & 0xffff) | PROJECTED_VALID]
+    };
+    fn unpack_projected([mv, head]: ProjectedTemporalMotionCell) -> Option<(MotionVector, i32)> => {
+        (head & PROJECTED_VALID != 0).then(|| (MotionVector { row: i32::from(mv as i16), col: mv >> 16 }, i32::from(head as i16)))
+    };
 }
 
 impl Drop for ProjectedTemporalMotionField {
@@ -506,7 +507,7 @@ impl ProjectedTemporalMotionField {
             return;
         };
         if let Some(cell) = self.cells.get_mut(index) {
-            *cell = ProjectedTemporalMotionCell::new(valid, mv, ref_offset);
+            *cell = tests::projected_cell(valid, mv, ref_offset);
         }
     }
 
@@ -663,8 +664,8 @@ impl TemporalMvContext {
             let last = self.field.width8.saturating_sub(1);
             Some(move |x8: usize| {
                 let cell = row.get(x8.min(last))?;
-                let proj = if cell.valid { let mv = cell.mv(); [project_scaled(mv, scales[0]), project_scaled(mv, scales[1])] } else { [MotionVector::ZERO; 2] };
-                Some(proj.map(|mv| MotionVector { row: (mv.row + base_mv.row).clamp(-MV_LIMIT, MV_LIMIT), col: (mv.col + base_mv.col).clamp(-MV_LIMIT, MV_LIMIT) }))
+                let proj = unpack_projected(*cell).map_or([[0; 2]; 2], |(mv, _)| scales.map(|scale| [mv.row, mv.col].map(|v| project_component(v, scale).clamp(-MV_LIMIT, MV_LIMIT))));
+                Some(proj.map(|[row, col]| MotionVector { row: (row + base_mv.row).clamp(-MV_LIMIT, MV_LIMIT), col: (col + base_mv.col).clamp(-MV_LIMIT, MV_LIMIT) }))
             })
         };
         pub(super) fn tip_spatial_mvs(&self, grid: &NeighbourMvGrid, block: &MvBlockContext, probe: RelativeProbe, cell: &NeighbourCell) -> Option<[MotionVector; 2]> => {
@@ -914,7 +915,7 @@ fms_fns! {
         if (d0 < 0 && d1 < 0) || (d0 > 0 && d1 > 0) { super::super::get_relative_dist(r0, r1) < 0 } else { d0 > 0 && d1 < 0 }
     };
 
-    fn tip_projection(r: TipReferencePair) -> (TipReferencePair, [i64; 2]) => (r, [i64::from(clamped_tmvp_factor(r.past_offset, r.ref_offset)), i64::from(clamped_tmvp_factor(r.future_offset, r.ref_offset))]);
+    fn tip_projection(r: TipReferencePair) -> (TipReferencePair, [i32; 2]) => (r, [clamped_tmvp_factor(r.past_offset, r.ref_offset), clamped_tmvp_factor(r.future_offset, r.ref_offset)]);
 
     fn list_ref_order_hint(hints: &[Option<u32>], restricted: u8, index: usize) -> Option<CompoundOrderHint> => {
         if u32::try_from(index).ok().and_then(|i| restricted.checked_shr(i)).is_some_and(|b| b & 1 != 0) {
@@ -974,20 +975,19 @@ fms_fns! {
             let (row, next_row) = pair.split_at_mut(width8.min(pair.len()));
             let down = if next_in_unit(y8) { below.get(..width8).unwrap_or_default() } else { &[] };
             for x8 in (0..width8).step_by(2) {
-                let anchor = row[x8];
-                if !anchor.valid { continue; }
+                let Some((mv, offset)) = unpack_projected(row[x8]) else { continue; };
                 let right = next_in_unit(x8);
                 let proj = |src: Option<&ProjectedTemporalMotionCell>| {
-                    let Some(s) = src.filter(|c| c.valid) else { return (0, 0, 0); };
-                    let f = clamped_tmvp_factor(anchor.ref_offset(), s.ref_offset());
-                    let sc = |v: i16| project_component(i32::from(v), f).clamp(-REFMVS_LIMIT, REFMVS_LIMIT);
-                    (sc(s.mv[0]), sc(s.mv[1]), 1)
+                    let Some((s, held)) = src.copied().and_then(unpack_projected) else { return (0, 0, 0); };
+                    let f = clamped_tmvp_factor(offset, held);
+                    let sc = |v: i32| project_component(v, f).clamp(-REFMVS_LIMIT, REFMVS_LIMIT);
+                    (sc(s.row), sc(s.col), 1)
                 };
                 let ((rr, rc, rn), (dr, dc, dn), (cr, cc, cn)) = (proj(row.get(x8 + 2).filter(|_| right)), proj(down.get(x8)), proj(down.get(x8 + 2).filter(|_| right)));
                 let filled = |r, c, n| {
                     let w = [256, 128, 85, 64][n];
-                    let avg = |b: i16, d| round2_signed_i32((i32::from(b) + d) * w, 8);
-                    ProjectedTemporalMotionCell::new(true, MotionVector { row: avg(anchor.mv[0], r), col: avg(anchor.mv[1], c) }, anchor.ref_offset())
+                    let avg = |b: i32, d| round2_signed_i32((b + d) * w, 8);
+                    pack_projected(MotionVector { row: avg(mv.row, r), col: avg(mv.col, c) }, offset)
                 };
                 if let Some(c) = row.get_mut(x8 + 1) { *c = filled(rr, rc, rn); }
                 if let Some(c) = next_row.get_mut(x8) { *c = filled(dr, dc, dn); }

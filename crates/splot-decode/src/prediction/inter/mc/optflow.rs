@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use fearless_simd::{Simd, i32x4, prelude::*};
 use splot_recon::math::round2_signed_i32;
 use splot_recon::{
     BilinearOverlapCarry, CompoundCells, OptflowScratch, REFINEMV_SEARCH_AREA, SearchPlane,
@@ -565,6 +566,14 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
             program.clear();
             Ok(())
         };
+        let place = {
+            #[inline(always)]
+            |cell, cand, unit| {
+                splot_core::with_simd!(self.backend, simd => {
+                    unscaled_cell_placements(simd, &prediction, cell, cand, unit, sub)
+                })
+            }
+        };
         if TIP && !RUNS && W == H && W <= 8 && filled {
             let accepted = self.changes.iter().enumerate().all(|(y, &mask)| {
                 let mut pending = mask;
@@ -573,13 +582,8 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                     pending &= pending - 1;
                     let index = y * self.columns + x;
                     let (row, col) = (y * H, x * W);
-                    let placements = unscaled_cell_placements(
-                        &prediction,
-                        self.cells[index],
-                        self.candidates[index],
-                        [col, row, W, H],
-                        sub,
-                    );
+                    let unit = [col, row, W, H];
+                    let placements = place(self.cells[index], self.candidates[index], unit);
                     if !program.push([row, col], placements, (W, cell_in.frame)) {
                         return false;
                     }
@@ -660,7 +664,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                     let Some(&cand) = row_candidates.get(cell_col) else {
                         return Err(DecodeHeaderStateError::InvalidBlockGeometry.into());
                     };
-                    unscaled_cell_placements(&prediction, cell, cand, [col, row, W, H], sub)
+                    place(cell, cand, [col, row, W, H])
                 } else {
                     let at = [
                         origin[0] + ((col as i32) << 4),
@@ -773,7 +777,10 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                     let Some(&cand) = row_candidates.get(cell_col) else {
                         return Err(DecodeHeaderStateError::InvalidBlockGeometry.into());
                     };
-                    unscaled_cell_placements(&prediction, cell, cand, [col, row, w, h], sub)
+                    let unit = [col, row, w, h];
+                    splot_core::with_simd!(self.backend, simd => {
+                        unscaled_cell_placements(simd, &prediction, cell, cand, unit, sub)
+                    })
                 } else {
                     let at = [
                         origin[0] + ((col as i32) << 4),
@@ -990,24 +997,40 @@ fn predict_cell<T: ReconSample>(
     )?)
 }
 
+/// Both references' placements of the unscaled unit `[col, row, width, height]` of the plane.
 #[expect(clippy::inline_always)]
 #[inline(always)]
-fn unscaled_cell_placements<T: ReconSample>(
+fn unscaled_cell_placements<S: Simd, T: ReconSample>(
+    simd: S,
     prediction: &CompoundSubpelPlane<'_, T>,
     cell: MotionCell,
     candidates: [MotionVector; 2],
     [col, row, width, height]: [usize; 4],
-    sub: (u32, u32),
+    (sub_x, sub_y): (u32, u32),
 ) -> [CellPlacement; 2] {
-    let origin = [
-        ((prediction.plane_x + col) as i32) << 4,
-        ((prediction.plane_y + row) as i32) << 4,
-    ];
-    let unit = (origin, [width, height], sub);
-    [
-        unscaled_cell_placement(&prediction.scalings[0], cell.mvs[0], candidates[0], unit),
-        unscaled_cell_placement(&prediction.scalings[1], cell.mvs[1], candidates[1], unit),
-    ]
+    let lanes = |[a, b]: [[i32; 2]; 2]| i32x4::load_array(simd, [a[0], a[1], b[0], b[1]]);
+    let both = |x: usize, y: usize| lanes([[x as i32, y as i32]; 2]);
+    let whole = lanes([[sub_x as i32 - 1, sub_y as i32 - 1]; 2]);
+    let halves = |vectors: i32x4<S>| vectors + (vectors & whole);
+    let mvs = halves(lanes(cell.mvs.map(|[row, col]| [col, row])));
+    let origin = both(prediction.plane_x + col, prediction.plane_y + row) << 4;
+    let starts = ((origin + ((mvs + (mvs >> 31) + 1) >> 1)) << 6) + 32;
+    let at = (origin + halves(lanes(candidates.map(|mv| [mv.col, mv.row])))) >> 4;
+    let pad = |size: usize| if size == 4 { 1 } else { 3 };
+    let pads = both(pad(width), pad(height));
+    let last = lanes(prediction.scalings.each_ref().map(|s| [s.last_x, s.last_y]));
+    let clamp = |at: i32x4<S>| at.max(0).min(last);
+    let (starts, first, last) = (
+        *starts,
+        *clamp(at - pads),
+        *clamp(at + pads + both(width, height)),
+    );
+    [0, 2].map(|r| {
+        (
+            [starts[r], starts[r + 1]],
+            [first[r], first[r + 1], last[r], last[r + 1]],
+        )
+    })
 }
 
 #[expect(clippy::inline_always)]
@@ -1022,29 +1045,6 @@ fn unscaled_cell_start(
         round2_signed_sub(mv_col, sub_x),
     );
     [((x16 + col) << 6) + 32, ((y16 + row) << 6) + 32]
-}
-
-type CellUnit = ([i32; 2], [usize; 2], (u32, u32));
-
-#[expect(clippy::inline_always)]
-#[inline(always)]
-fn unscaled_cell_placement(
-    scaling: &PlaneScaling,
-    [mv_row, mv_col]: [i32; 2],
-    candidate: MotionVector,
-    ([x16, y16], [width, height], (sub_x, sub_y)): CellUnit,
-) -> CellPlacement {
-    let bounds = super::refinemv::unscaled_area_bounds(
-        [x16, y16],
-        [width, height],
-        candidate,
-        [sub_x, sub_y],
-        scaling,
-    );
-    (
-        unscaled_cell_start([x16, y16], [mv_row, mv_col], (sub_x, sub_y)),
-        [bounds.first_x, bounds.first_y, bounds.last_x, bounds.last_y],
-    )
 }
 
 #[expect(clippy::inline_always)]

@@ -12,7 +12,8 @@ macro_rules! test_fns { ($(fn $n:ident() $b:block)*) => { $(#[test] fn $n() $b)*
 
 helpers! {
     const fn mv(row: i32, col: i32) -> MotionVector { MotionVector { row, col } }
-    fn pcell(v: MotionVector, offset: i32) -> ProjectedTemporalMotionCell { ProjectedTemporalMotionCell::new(true, v, offset) }
+    fn pcell(v: MotionVector, offset: i32) -> ProjectedTemporalMotionCell { pack_projected(v, offset) }
+    pub(super) fn projected_cell(valid: bool, v: MotionVector, offset: i32) -> ProjectedTemporalMotionCell { let [mv, head] = pack_projected(v, offset); [mv, if valid { head } else { head & !PROJECTED_VALID }] }
     const fn tip_pair(past_ref: i8, future_ref: i8, past_offset: i32, future_offset: i32, ref_offset: i32) -> TipReferencePair {
         TipReferencePair { past_ref, future_ref, past_offset, future_offset, ref_offset }
     }
@@ -123,24 +124,24 @@ helpers! {
         let (w8, h8) = (field.width8, field.height8);
         for (i, cell) in field.cells.iter_mut().enumerate() {
             *cell = if (i / w8).is_multiple_of(step) && (i % w8).is_multiple_of(step) {
-                let proj = cell.valid.then(|| {
-                    let v = project_tmvp_mv(cell.mv(), references.ref_offset, cell.ref_offset());
+                let proj = unpack_projected(*cell).map(|(v, offset)| {
+                    let v = project_tmvp_mv(v, references.ref_offset, offset);
                     mv(v.row.clamp(-REFMVS_LIMIT, REFMVS_LIMIT), v.col.clamp(-REFMVS_LIMIT, REFMVS_LIMIT))
                 });
-                ProjectedTemporalMotionCell::new(proj.is_some(), proj.unwrap_or(MotionVector::ZERO), references.ref_offset)
+                projected_cell(proj.is_some(), proj.unwrap_or(MotionVector::ZERO), references.ref_offset)
             } else { ProjectedTemporalMotionCell::default() };
         }
         if fill_holes {
             for_each_tip_cell((h8, w8), unit, step, |idx, nbs| {
                 let src = field.cells[idx];
-                for &dst in nbs { if !field.cells[dst].valid { field.cells[dst] = src; } }
+                for &dst in nbs { if unpack_projected(field.cells[dst]).is_none() { field.cells[dst] = src; } }
             });
             let filled = field.cells.clone();
             for_each_tip_cell((h8, w8), unit, step, |idx, nbs| {
-                let valid: Vec<_> = core::iter::once(idx).chain(nbs.iter().copied()).map(|i| filled[i]).filter(|c| c.valid).collect();
+                let valid: Vec<_> = core::iter::once(idx).chain(nbs.iter().copied()).filter_map(|i| unpack_projected(filled[i])).collect();
                 field.cells[idx] = if valid.is_empty() { ProjectedTemporalMotionCell::default() } else {
-                    let (sr, sc): (i32, i32) = (valid.iter().map(|c| c.mv().row).sum(), valid.iter().map(|c| c.mv().col).sum());
-                    pcell(mv(divide_tip_average(sr, valid.len()), divide_tip_average(sc, valid.len())), filled[idx].ref_offset())
+                    let (sr, sc): (i32, i32) = (valid.iter().map(|(v, _)| v.row).sum(), valid.iter().map(|(v, _)| v.col).sum());
+                    pcell(mv(divide_tip_average(sr, valid.len()), divide_tip_average(sc, valid.len())), references.ref_offset)
                 };
             });
         }
@@ -148,16 +149,14 @@ helpers! {
             let anchors = field.cells.clone();
             for (i, dst) in field.cells.iter_mut().enumerate() {
                 let ((y, x), (ay, ax)) = ((i / w8, i % w8), ((i / w8) & !1, (i % w8) & !1));
-                let anchor = anchors[ay * w8 + ax];
-                if (y, x) == (ay, ax) || !anchor.valid { continue; }
-                let (mut sum, mut count) = (anchor.mv(), 1);
+                if (y, x) == (ay, ax) { continue; }
+                let (Some((mut sum, offset)), mut count) = (unpack_projected(anchors[ay * w8 + ax]), 1) else { continue; };
                 for dy in (0..=2 * (y - ay)).step_by(2) {
                     for dx in (0..=2 * (x - ax)).step_by(2) {
                         let (ny, nx) = (ay + dy, ax + dx);
                         if (dy, dx) == (0, 0) || ny >= h8 || nx >= w8 || ny / unit != ay / unit || nx / unit != ax / unit { continue; }
-                        let nb = anchors[ny * w8 + nx];
-                        if nb.valid {
-                            let v = project_tmvp_mv(nb.mv(), anchor.ref_offset(), nb.ref_offset());
+                        if let Some((nb, held)) = unpack_projected(anchors[ny * w8 + nx]) {
+                            let v = project_tmvp_mv(nb, offset, held);
                             sum.row += v.row.clamp(-REFMVS_LIMIT, REFMVS_LIMIT);
                             sum.col += v.col.clamp(-REFMVS_LIMIT, REFMVS_LIMIT);
                             count += 1;
@@ -166,7 +165,7 @@ helpers! {
                 }
                 let weight = (256 + count / 2) / count;
                 let avg = |v: i32| splot_recon::math::round2_signed(i64::from(v * weight), 8) as i32;
-                *dst = pcell(mv(avg(sum.row), avg(sum.col)), anchor.ref_offset());
+                *dst = pcell(mv(avg(sum.row), avg(sum.col)), offset);
             }
         }
     }
@@ -405,7 +404,7 @@ test_fns! {
         });
         let o1 = proj_dir(1);
         assert_eq!(o1.cell(8, 25), Some(pcell(mv(-10, -232), 5)));
-        assert!(!o1.cell(8, 27).unwrap().valid && o1 == proj_dir(4));
+        assert!(unpack_projected(o1.cell(8, 27).unwrap()).is_none() && o1 == proj_dir(4));
 
         let mk_zero_src = |h| {
             let mut s = tmv_field(4, 4, &[Some(h)]);
@@ -428,7 +427,7 @@ test_fns! {
             let (mut tr, mut o) = (TrajectoryState::new((4, 4), 4, 1, 8).unwrap(), ProjectedTemporalMotionField::new(4, 4).unwrap());
             project_field(&mk_zero_src(0), (4, 8), (3, 0, None), &rh, Some(&mut tr), &mut o);
             project_field(&mk_zero_src(6), (7, 8), (2, 0, target), &rh, Some(&mut tr), &mut o);
-            (o.cell(0, 0).unwrap().ref_offset(), tr.trajectory_cell(2, 0, 0))
+            (unpack_projected(o.cell(0, 0).unwrap()).unwrap().1, tr.trajectory_cell(2, 0, 0))
         };
         assert_eq!((repl(Some(1)), repl(Some(0))), ((4, None), (1, Some(MotionVector::ZERO))));
 
@@ -439,14 +438,14 @@ test_fns! {
         let mut o_rej = ProjectedTemporalMotionField::new(112, 252).unwrap();
         project_field(&s_rej, (4, 5), (1, 1, None), &[Some(6), Some(4), None, None, None, Some(0)], Some(&mut tr), &mut o_rej);
         assert_eq!(tr.into_fields()[5].cell(54, 123), Some(mv(68, -288)));
-        assert!(o_rej.cells.iter().all(|c| !c.valid));
+        assert!(o_rej.cells.iter().all(|&c| unpack_projected(c).is_none()));
     }
 
     fn sampling_gaps_unit_bounds_and_tip_edge_cases() {
         let mut src = tmv_field(8, 8, &[Some(0)]);
         for x8 in 0..src.width8 { set_cell(&mut src, 0, x8, [0, INVALID_TEMPORAL_REF], [compress_tmvp_mv(mv(0, -64)), CompressedTemporalMv::ZERO]); }
         let mut c2 = TemporalMvContext::from_references((8, 8), 2, proj_cfg((32, 32), 2, 8, false), &[0, 1], &[true, true], &[1, 3], &[Some(Arc::new(src)), Some(Arc::new(tmv_field(8, 8, &[])))]).unwrap();
-        assert!(c2.field.cell(0, 0).unwrap().valid && !c2.field.cell(0, 1).unwrap().valid);
+        assert_eq!([0, 1].map(|x8| unpack_projected(c2.field.cell(0, x8).unwrap()).is_some()), [true, false]);
         c2.fill_sampling_gaps(2, 16);
         assert_eq!((c2.field.cell(0, 1), c2.field.cell(0, 3)), (c2.field.cell(0, 0), c2.field.cell(0, 2)));
 
@@ -464,7 +463,7 @@ test_fns! {
         for (y, x, r, c, o) in [(0, 1, 25, 8, 4), (1, 0, 8, 3, 4), (1, 1, 11, 3, 4), (0, 3, 5, 6, 2), (1, 3, 5, 1, 2), (1, 4, -2048, 2047, 0)] {
             assert_eq!(g_avg.field.cell(y, x), Some(pcell(mv(r, c), o)));
         }
-        assert!(!g_avg.field.cell(2, 4).unwrap().valid);
+        assert_eq!(unpack_projected(g_avg.field.cell(2, 4).unwrap()), None);
 
         for &(y, x, sy, sx, step, unit, exp) in &[
             (52, 107, 47, 107, 2, 16, false), (47, 107, 47, 107, 2, 16, true),
@@ -531,7 +530,7 @@ test_fns! {
                     _ => xorshift(&mut state, 4095) as i32 - 2047,
                 };
                 let offset = if (case / 7).is_multiple_of(2) { xorshift(&mut state, 40) as i32 - 4 } else { [1, 31][xorshift(&mut state, 2) as usize] };
-                *cell = ProjectedTemporalMotionCell::new(xorshift(&mut state, 100) < density, mv(row, col), offset);
+                *cell = projected_cell(xorshift(&mut state, 100) < density, mv(row, col), offset);
             }
             let ref_offset = [xorshift(&mut state, 33) as i32 - 1, 31, -31, xorshift(&mut state, 80) as i32 - 40][(case / 11) % 4];
             let refs = tip_pair(0, 1, -1, 1, ref_offset);
@@ -583,7 +582,7 @@ test_fns! {
                 assert!(bc.banded.as_ref().unwrap().bands[idx].published.get().is_none());
                 project_empty_band(&plan, &bc, idx).unwrap();
                 let res = bc.banded.as_ref().unwrap().bands[idx].published.get().unwrap().as_ref().unwrap();
-                assert!(res.field.iter().all(|c| !c.valid));
+                assert!(res.field.iter().all(|&c| unpack_projected(c).is_none()));
                 assert_eq!(bc.acquire_band_trajectories(idx).view().trajectory_cell(0, res.row_base8, 0), None);
                 if it == 0 { addrs.push(res.field.as_ptr()); } else { assert_eq!(res.field.as_ptr(), addrs[idx]); }
             }

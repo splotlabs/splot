@@ -395,7 +395,7 @@ impl ProbedLeaf<'_> {
 
     #[expect(clippy::inline_always)]
     #[inline(always)]
-    pub(super) fn sub_mv(&self, list: usize) -> MotionVector {
+    pub(super) fn sub_mv(self, list: usize) -> MotionVector {
         if self.leaf.model_bits() & (LeafRecord::SPLAT0 << list) == 0 {
             return if list == 0 {
                 self.leaf.mv
@@ -407,7 +407,7 @@ impl ProbedLeaf<'_> {
     }
 
     #[inline(never)]
-    fn splat_sub_mv(&self, list: usize) -> MotionVector {
+    fn splat_sub_mv(self, list: usize) -> MotionVector {
         let mv = if list == 0 {
             self.leaf.mv
         } else {
@@ -425,7 +425,7 @@ impl ProbedLeaf<'_> {
     }
 
     #[inline]
-    pub(super) fn sub_mvs(&self) -> [MotionVector; 2] {
+    pub(super) fn sub_mvs(self) -> [MotionVector; 2] {
         [self.sub_mv(0), self.sub_mv(1)]
     }
 
@@ -1520,13 +1520,59 @@ impl NeighbourMvGrid {
     #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn probe(&self, r: i32, c: i32) -> Option<ProbedLeaf<'_>> {
-        let leaf = self.leaf_at_raw(r, c);
+        let slot = self.cell_slot(r as isize as usize, c as isize as usize);
+        self.resolved(slot, r, c)
+    }
+
+    #[expect(clippy::inline_always)]
+    #[inline(always)]
+    fn resolved(&self, slot: u32, r: i32, c: i32) -> Option<ProbedLeaf<'_>> {
+        let leaves = &self.planes.leaves;
+        let leaf = leaves.get(slot as usize).unwrap_or(&LeafRecord::SENTINEL);
         leaf.is_resolved().then_some(ProbedLeaf {
             leaf,
             models: &self.planes.models,
             r,
             c,
         })
+    }
+
+    /// Plane index of the block's first cell, when every cell its § 7.12.2 probes can name lies inside the plane.
+    #[inline]
+    pub(super) fn probe_origin(&self, block: &super::MvBlockContext) -> Option<usize> {
+        let pr = block
+            .mi_row
+            .wrapping_sub(self.origin_row)
+            .wrapping_add(self.row_bias);
+        let pc = block
+            .mi_col
+            .wrapping_sub(self.origin_col)
+            .wrapping_add(LEFT_SENTINEL);
+        let rows = 1..self.total_rows.saturating_sub(block.bh4);
+        let cols = LEFT_SENTINEL..self.stride.saturating_sub(block.bw4.max(2));
+        (rows.contains(&pr) && cols.contains(&pc)).then(|| pr * self.stride + pc)
+    }
+
+    /// `Self::probe` of `(r, c)`, which is `(dr, dc)` away from a block at `origin`.
+    #[expect(clippy::inline_always)]
+    #[inline(always)]
+    pub(super) fn probe_at(
+        &self,
+        origin: Option<usize>,
+        (r, c): (i32, i32),
+        (dr, dc): (i32, i32),
+    ) -> Option<ProbedLeaf<'_>> {
+        let Some(origin) = origin else {
+            return self.probe_outside(r, c);
+        };
+        let cell = origin.wrapping_add_signed(dr as isize * self.stride as isize + dc as isize);
+        self.resolved(self.planes.cells[cell], r, c)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn probe_outside(&self, r: i32, c: i32) -> Option<ProbedLeaf<'_>> {
+        self.probe(r, c)
     }
 
     #[inline(never)]

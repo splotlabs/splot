@@ -3,7 +3,8 @@
 
 use super::super::{
     CompressedTemporalMv, ProjectedTemporalMotionField, TemporalMotionCell, TemporalMotionField,
-    TrajectoryState, project_tmvp_mv, sampled_temporal_position, uncompress_tmvp_mv,
+    TrajectoryState, pack_projected, project_tmvp_mv, sampled_temporal_position,
+    uncompress_tmvp_mv,
 };
 use super::*;
 use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
@@ -42,7 +43,7 @@ helpers! {
                 requested_policy: policy.as_str(), resolved_backend: resolved.name(), production_dispatch: !reset,
             };
             let (mut state, mut lanes) = (initial(), ChunkLanes::default());
-            state.0.cells.fill(ProjectedTemporalMotionCell::new(true, MotionVector::ZERO, 9));
+            state.0.cells.fill(pack_projected(MotionVector::ZERO, 9));
             checked_case(
                 &label, &fixture, &mut state,
                 |(output, history)| {
@@ -67,7 +68,7 @@ helpers! {
                                 let mv = uncompress_tmvp_mv(input.mvs[0]);
                                 let projected = project_tmvp_mv(mv, 2, distance);
                                 assert_eq!(sampled_temporal_position(y, x, projected, 1, 8, (WIDTH, HEIGHT)), Some((y, x)));
-                                output.cells[y * WIDTH + x] = ProjectedTemporalMotionCell::new(true, mv, distance);
+                                output.cells[y * WIDTH + x] = pack_projected(mv, distance);
                                 if tracked {
                                     expected[y * WIDTH + x][0] = Some(MotionVector { row: -projected.row, col: -projected.col });
                                     expected[y * WIDTH + x][end] = Some(project_tmvp_mv(mv, distance - 2, distance));

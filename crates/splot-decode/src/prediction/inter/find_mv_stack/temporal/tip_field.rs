@@ -3,10 +3,10 @@
 
 //! AV2 § 7.10.4 TIP motion field: the projected field scaled to the TIP pair, hole-filled and averaged inside each TMVP unit.
 
-use fearless_simd::{Simd, i32x8, i32x16, prelude::*};
+use fearless_simd::{Simd, f32x8, i32x8, i32x16, prelude::*};
 
 use super::{
-    DIV_MULT, MAX_FRAME_DISTANCE, ProjectedTemporalMotionCell, ProjectedTemporalMotionField,
+    MAX_FRAME_DISTANCE, PROJECTED_VALID, ProjectedTemporalMotionCell, ProjectedTemporalMotionField,
     REFMVS_LIMIT, TipReferencePair, fill_temporal_sampling_gaps,
 };
 
@@ -34,40 +34,44 @@ fms_fns! {
         if unit == 0 || !unit.is_multiple_of(STEP) || unit > 8 * C * STEP || 8 * C > MAX_TIP_UNIT8 || width8.checked_mul(height8) != Some(field.cells.len()) {
             return Err(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState.into());
         }
-        let (num, offset, splat) = (references.ref_offset.clamp(-MAX_FRAME_DISTANCE, MAX_FRAME_DISTANCE), references.ref_offset as i16, |v: i32| i32x8::splat(simd, v));
+        let (num, held, splat) = (references.ref_offset.clamp(-MAX_FRAME_DISTANCE, MAX_FRAME_DISTANCE), references.ref_offset & 0xffff, |v: i32| i32x8::splat(simd, v));
         let limit = splat(REFMVS_LIMIT);
-        let load = |plane: &[i32], at: usize| -> TipRow<S, C> {
-            splot_core::simd::lanes_from_fn(#[inline(always)] |c| plane.get(at + 8 * c..).and_then(<[i32]>::first_chunk::<8>).map_or(splat(0), |l| i32x8::from_slice(simd, l)))
-        };
-        let store = |plane: &mut [i32], at: usize, row: TipRow<S, C>| {
-            for (c, v) in row.into_iter().enumerate() {
-                if let Some(s) = plane.get_mut(at + 8 * c..).and_then(<[i32]>::first_chunk_mut::<8>) { v.store_array(s); }
-            }
-        };
+        let get = { #[inline(always)] |words: &[i32], at: usize| words.get(at..).and_then(<[i32]>::first_chunk::<8>).map_or(splat(0), |l| i32x8::from_slice(simd, l)) };
+        let put = { #[inline(always)] |words: &mut [i32], at: usize, v: i32x8<S>| if let Some(s) = words.get_mut(at..).and_then(<[i32]>::first_chunk_mut::<8>) { v.store_array(s); } };
+        let load = |plane: &[i32], at: usize| -> TipRow<S, C> { splot_core::simd::lanes_from_fn(#[inline(always)] |c| get(plane, at + 8 * c)) };
+        let mut padded = [ProjectedTemporalMotionCell::default(); MAX_TIP_UNIT8];
         let mut planes: TipPlanes = [[0; TIP_GRID * TIP_GRID]; 3];
         for by in (0..height8).step_by(unit) {
             let urows = (height8 - by).min(unit);
             for bx in (0..width8).step_by(unit) {
                 let ucols = (width8 - bx).min(unit);
+                let full = STEP == 1 && ucols == 8 * C;
                 let (rows, cols, mut counts) = (urows.div_ceil(STEP), ucols.div_ceil(STEP), [splat(0); C]);
                 for y in 0..rows {
                     let start = (by + y * STEP) * width8 + bx;
-                    let mut lanes = [[0; MAX_TIP_UNIT8]; 4];
-                    for (lane, cell) in field.cells[start..start + ucols].iter().step_by(STEP).enumerate() {
-                        (lanes[0][lane], lanes[1][lane], lanes[2][lane], lanes[3][lane]) = (i32::from(cell.valid), i32::from(cell.mv[0]), i32::from(cell.mv[1]), DIV_MULT[cell.ref_offset().clamp(0, MAX_FRAME_DISTANCE) as usize]);
+                    let mut cells = &field.cells[start..start + ucols];
+                    if !full {
+                        padded.fill(ProjectedTemporalMotionCell::default());
+                        for (to, &from) in padded.iter_mut().zip(cells.iter().step_by(STEP)) { *to = from; }
+                        cells = &padded;
                     }
-                    let [valid, mv_row, mv_col, div] = lanes.each_ref().map(|l| load(l, 0));
-                    for (cnt, ch) in counts.iter_mut().zip(valid) { *cnt += ch; }
-                    let scale = |mv: TipRow<S, C>| -> TipRow<S, C> {
-                        splot_core::simd::lanes_from_fn(#[inline(always)] |c| {
-                            let s = mv[c] * div[c];
-                            let neg = (s * splat(num.signum())) >> 31;
-                            let prod = (s >> 14) * splat(num) + (((s & splat(0x3fff)) * splat(num) + splat(1 << 13) + neg) >> 14);
-                            prod.max(-limit).min(limit) & -valid[c]
-                        })
-                    };
-                    let at = (y + 1) * TIP_GRID + 1;
-                    for (p, v) in planes.iter_mut().zip([valid, scale(mv_row), scale(mv_col)]) { store(p, at, v); }
+                    let (words, at) = (cells.as_flattened(), (y + 1) * TIP_GRID + 1);
+                    for (c, count) in counts.iter_mut().enumerate() {
+                        let (mv, head) = get(words, 16 * c).deinterleave(get(words, 16 * c + 8));
+                        let (valid, den) = (head >> 16, ((head << 16) >> 16).max(splat(0)).min(splat(MAX_FRAME_DISTANCE)));
+                        let div = den.simd_eq(splat(0)).select(splat(0), (f32x8::splat(simd, 16_384.0) / den.to_float::<f32x8<S>>()).to_int::<i32x8<S>>());
+                        let scale = {
+                            #[inline(always)]
+                            |mv: i32x8<S>| {
+                                let s = mv * div;
+                                let neg = (s * splat(num.signum())) >> 31;
+                                let prod = (s >> 14) * splat(num) + (((s & splat(0x3fff)) * splat(num) + splat(1 << 13) + neg) >> 14);
+                                prod.max(-limit).min(limit) & -valid
+                            }
+                        };
+                        *count += valid;
+                        for (p, v) in planes.iter_mut().zip([valid, scale((mv << 16) >> 16), scale(mv >> 16)]) { put(p, at + 8 * c, v); }
+                    }
                 }
                 let below = (rows + 1) * TIP_GRID + 1;
                 for p in &mut planes { p[below..below + 8 * C].fill(0); }
@@ -78,7 +82,7 @@ fms_fns! {
                     let cells = &mut field.cells[start..start + ucols];
                     if !y.is_multiple_of(STEP) { cells.fill(ProjectedTemporalMotionCell::default()); continue; }
                     let at = (y / STEP + 1) * TIP_GRID + 1;
-                    let rows = if fill_holes {
+                    let [valid, mv_row, mv_col] = if fill_holes {
                         let cross = {
                             #[inline(always)]
                             |p: &[i32]| -> TipRow<S, C> {
@@ -96,12 +100,15 @@ fms_fns! {
                         };
                         [count, avg(&planes[1]), avg(&planes[2])]
                     } else { [load(&planes[0], at), load(&planes[1], at), load(&planes[2], at)] };
-                    let [valid, mv_row, mv_col] = rows.map(|r| { let mut l = [0; MAX_TIP_UNIT8]; store(&mut l, 0, r); l });
                     if STEP > 1 { cells.fill(ProjectedTemporalMotionCell::default()); }
-                    for (lane, cell) in cells.iter_mut().step_by(STEP).enumerate() {
-                        let v = valid[lane] != 0;
-                        *cell = ProjectedTemporalMotionCell { valid: v, ref_offset: if v || !fill_holes { offset } else { 0 }, mv: [mv_row[lane] as i16, mv_col[lane] as i16] };
+                    let words = if full { cells.as_flattened_mut() } else { padded.as_flattened_mut() };
+                    for c in 0..C {
+                        let head = valid[c].simd_eq(splat(0)).select(splat(if fill_holes { 0 } else { held }), splat(held | PROJECTED_VALID));
+                        let (low, high) = ((mv_row[c] & 0xffff) | (mv_col[c] << 16)).interleave(head);
+                        put(words, 16 * c, low);
+                        put(words, 16 * c + 8, high);
                     }
+                    if !full { for (to, &from) in cells.iter_mut().step_by(STEP).zip(&padded) { *to = from; } }
                 }
             }
         }
@@ -151,6 +158,7 @@ fms_fns! {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{MotionVector, tests::projected_cell};
     use super::*;
 
     /// The raster pass of § 7.10.3 as written, one sample at a time.
@@ -234,36 +242,33 @@ mod tests {
                 future_offset: 0,
                 ref_offset,
             };
-            let cells: Vec<_> = (0..64)
-                .map(|_| ProjectedTemporalMotionCell {
-                    valid: next(&mut state) % 4 != 0,
-                    ref_offset: (next(&mut state) % 40) as i16 - 4,
-                    mv: [component(&mut state), component(&mut state)],
+            let (cells, packed): (Vec<_>, Vec<_>) = (0..64)
+                .map(|_| {
+                    let valid = next(&mut state) % 4 != 0;
+                    let offset = (next(&mut state) % 40) as i32 - 4;
+                    let [row, col] = [(); 2].map(|()| i32::from(component(&mut state)));
+                    let mv = MotionVector { row, col };
+                    ((valid, mv, offset), projected_cell(valid, mv, offset))
                 })
-                .collect();
+                .unzip();
             let mut field = ProjectedTemporalMotionField {
                 width8: 8,
                 height8: 8,
-                cells: cells.clone(),
+                cells: packed,
             };
             let prepared = crate::baseline_simd!(simd => prepare_tip_units::<_, 1, 1>(
                 simd, &mut field, references, 8, false,
             ));
             assert!(prepared.is_ok(), "case {case}: {prepared:?}");
-            for (index, (got, cell)) in field.cells.iter().zip(&cells).enumerate() {
-                let want = if cell.valid {
-                    let mv = super::super::project_tmvp_mv(
-                        cell.mv(),
-                        ref_offset,
-                        i32::from(cell.ref_offset),
-                    );
-                    let clamp = |value: i32| value.clamp(-REFMVS_LIMIT, REFMVS_LIMIT) as i16;
-                    [clamp(mv.row), clamp(mv.col)]
+            for (i, (&got, &(valid, mv, offset))) in field.cells.iter().zip(&cells).enumerate() {
+                let [row, col] = if valid {
+                    let mv = super::super::project_tmvp_mv(mv, ref_offset, offset);
+                    [mv.row, mv.col].map(|value| value.clamp(-REFMVS_LIMIT, REFMVS_LIMIT))
                 } else {
                     [0, 0]
                 };
-                assert_eq!(got.mv, want, "case {case} cell {index} {cell:?}");
-                assert_eq!(got.valid, cell.valid, "case {case} cell {index}");
+                let want = projected_cell(valid, MotionVector { row, col }, ref_offset);
+                assert_eq!(got, want, "case {case} cell {i} {mv:?} {offset}");
             }
         }
     }
@@ -349,23 +354,27 @@ fn kernel_timing_tip_prepare() {
         ref_offset: 4,
     };
     for (width, height, suffix) in [(16, 16, ""), (13, 9, "/partial")] {
+        let cells = (0..(width * height) as i16).map(|i| {
+            let mv = [13, 19].map(|scale| (i * scale) % 512 - 256);
+            (i % 5 != 0, 1 + i % 12, mv)
+        });
+        let digest = fingerprint(cells.clone().flat_map(|(valid, offset, mv)| {
+            [u8::from(valid)]
+                .into_iter()
+                .chain(offset.to_le_bytes())
+                .chain(mv.into_iter().flat_map(i16::to_le_bytes))
+        }));
         let seed = ProjectedTemporalMotionField {
             width8: width,
             height8: height,
-            cells: (0..(width * height) as i16)
-                .map(|i| ProjectedTemporalMotionCell {
-                    valid: i % 5 != 0,
-                    ref_offset: 1 + i % 12,
-                    mv: [(i * 13) % 512 - 256, (i * 19) % 512 - 256],
+            cells: cells
+                .map(|(valid, offset, mv)| {
+                    let [row, col] = mv.map(i32::from);
+                    let mv = super::MotionVector { row, col };
+                    super::tests::projected_cell(valid, mv, offset.into())
                 })
                 .collect(),
         };
-        let digest = fingerprint(seed.cells.iter().flat_map(|cell| {
-            [u8::from(cell.valid)]
-                .into_iter()
-                .chain(cell.ref_offset.to_le_bytes())
-                .chain(cell.mv.into_iter().flat_map(i16::to_le_bytes))
-        }));
         for (step, unit) in [(1, 8), (1, 16), (2, 16)] {
             for holes in [false, true] {
                 for reset in [false, true] {

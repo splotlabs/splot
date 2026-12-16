@@ -7,8 +7,8 @@ use splot_recon::IDENTITY_WARP_PARAMS;
 
 use super::{
     MAX_WARP_REF_CANDIDATES, MvBlockContext, NeighbourMvGrid, ProbedLeaf, bank_ring_update,
-    generate_points_from_corners, mv_stack_spatial_probes, seed_walk_from_row_above, superblock_of,
-    visit_mv_stack_column,
+    generate_points_from_corners, mv_stack_spatial_probes, probed_leaf, seed_walk_from_row_above,
+    superblock_of,
 };
 
 const WARP_PARAM_BANK_SIZE: usize = 4;
@@ -84,15 +84,15 @@ impl WarpParamBank {
             let mut warp = WarpParamStack::new();
             generate_points_from_corners(grid, block, &mut warp);
             if warp.num_found > index { return warp.slots[index]; }
-            for probe in mv_stack_spatial_probes(block).into_iter().flatten() {
-                let (row, col, _) = probe.adjusted_target(block);
-                if let Some(leaf) = grid.probe(row, col) {
+            let origin = grid.probe_origin(block);
+            for (i, probe) in mv_stack_spatial_probes(block).into_iter().enumerate() {
+                if let Some(leaf) = probe.and_then(|probe| probed_leaf(grid, block, origin, probe, i >= 7)) {
                     warp.insert_neighbour(block.ref_frame0, leaf);
                     if warp.num_found > index { return warp.slots[index]; }
                 }
             }
-            visit_mv_stack_column(grid, block, -3, |_, leaf| warp.insert_neighbour(block.ref_frame0, leaf));
-            if warp.num_found <= index { self.fill(block.ref_frame0, &mut warp); warp.insert(global); }
+            self.fill(block.ref_frame0, &mut warp);
+            warp.insert(global);
             warp.slots[index]
         };
     }

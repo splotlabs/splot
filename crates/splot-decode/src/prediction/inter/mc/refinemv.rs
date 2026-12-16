@@ -188,7 +188,7 @@ pub(super) fn tip_fullpel_motion_cell<T: ReconSample>(
     (at, candidates): ([i32; 2], [MotionVector; 2]),
     luma: &[LumaReference<'_, T>; 2],
 ) -> Option<MotionCell> {
-    let (distances, size) = (block.optflow_distances?, [8; 2]);
+    let size = fullpel_candidates(candidates).then_some([8; 2])?;
     let searched = block.search_refinemv && search_range_allowed(candidates);
     let margin = if searched { CENTRE_MARGIN } else { 0 };
     let (areas, bit_depth) = (
@@ -202,7 +202,7 @@ pub(super) fn tip_fullpel_motion_cell<T: ReconSample>(
         let unit = samples.get(margin * (stride + 1)..);
         (unit.unwrap_or_default(), stride)
     });
-    let threshold = block.optflow_sad_threshold;
+    let (distances, threshold) = (block.optflow_distances?, block.optflow_sad_threshold);
     let delta = splot_recon::optflow_unit_8x8_with(backend, units, bit_depth, distances, threshold);
     Some(MotionCell::refined(candidates, delta))
 }
