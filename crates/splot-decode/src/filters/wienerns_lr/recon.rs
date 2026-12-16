@@ -82,7 +82,7 @@ gen_structs! {
         cdef_skip_grid: Option<CdefSkipGrid>, cdef_strengths: Option<Vec<CdefFrameParams>>,
         ccso_grid: Option<Arc<CcsoUnitGrid>>, ccso_config: Option<CcsoFrameConfig>, gdf_grid: Option<GdfBlockGrid>,
         tx_skip_grid: Option<super::WienerNsLrTxSkipGrid>, gdf_reference: Option<GdfReferenceContext>,
-        gdf_active: bool, window_reads: [bool; 3], cdef_units: [Option<splot_recon::CdefUnitFilters>; 8],
+        gdf_active: bool, window_reads: [bool; 3], cdef_units: Box<[Option<splot_recon::CdefUnitFilters>; 8]>,
         lossless_grid: Option<LosslessBlockGrid>, plane_sizes: [Option<PlaneSize>; 3], max_sample_fits: bool,
         lr_source_blocks: Vec<crate::bitstream::tile_payload::WienerNsLrSourceBlock>, lr_plane_ends: [usize; 2],
         lr_max_block_height: usize, lr_unit_filters: Vec<crate::bitstream::tile_payload::WienerNsLrUnitFilter>,
@@ -156,7 +156,7 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
             s.lifecycles.resize(s.ranges.len(), StripeLifecycle::Pending);
             let ccso_config = self.ccso_grid.as_ref().map(|g| prepare_ccso(&core, g, self.bit_depth, subsampling)).transpose().map_err(|e| ccso_filter_error(&e))?;
             let gdf_active = crate::filters::gdf::is_active(&core, self.gdf_grid.as_ref(), self.bit_depth, self.gdf_reference)?;
-            let cdef_units = crate::filters::cdef::cdef_units(cdef_strengths.as_deref().unwrap_or_default(), u32::from(self.bit_depth.bits()) - 8, subsampling);
+            let cdef_units = Box::new(crate::filters::cdef::cdef_units(cdef_strengths.as_deref().unwrap_or_default(), u32::from(self.bit_depth.bits()) - 8, subsampling));
             let progress = match (progress, self.workspace.take()) {
                 (Some(p), None) => p,
                 (None, Some(w)) => Arc::new(FrameProgress::from_workspace(w, None)?),

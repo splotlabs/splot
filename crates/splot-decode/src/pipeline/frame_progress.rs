@@ -338,7 +338,7 @@ impl<T: ReconSample> FrameProgress<T> {
                 let (off, len) = (bstart * st.stride, (bend - bstart) * st.stride);
                 if off + len > st.backing_len { continue; }
                 let slice = unsafe { slice::from_raw_parts_mut(st.backing.as_ptr().wrapping_add(off), len) }; // SAFETY: caller holds `border_publish`; rows past published watermark are landed, unleased and unread, and `with_unpublished_workspace` refuses once any stripe lands.
-                splot_recon::extend_plane_borders_slice(slice, bstart, st.stride, st.size.width(), st.height, border, start, end);
+                splot_recon::extend_plane_borders_slice(slice, bstart, st.stride, st.size.width(), st.height, start, end);
             }
         };
         fn publish_direct(&self, stripe: usize) -> bool => {

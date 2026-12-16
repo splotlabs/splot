@@ -572,12 +572,12 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
                 pl.samples.backing_len(),
             )?;
             if pl.extend_borders && !preextended && pl.border > 0 {
-                let (st, lead, bnd) = (pl.stride, pl.lead(), pl.border.into());
+                let (st, lead) = (pl.stride, pl.lead());
                 let (wid, hgt) = (pl.storage_size.width(), pl.storage_size.height());
                 pl.samples
                     .with_backing_mut(pl.coded_origin, hgt * st, |bak| {
                         let rows = &mut bak[lead..];
-                        crate::extend_plane_borders_slice(rows, 0, st, wid, hgt, bnd, 0, hgt);
+                        crate::extend_plane_borders_slice(rows, 0, st, wid, hgt, 0, hgt);
                     });
             }
         }

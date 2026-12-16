@@ -128,28 +128,20 @@ impl<T: ReconSample> Plane<T> {
 }
 
 /// Extends padded borders for coded rows `start_row..end_row` within a contiguous backing slice.
-#[expect(clippy::too_many_arguments)]
 pub fn extend_plane_borders_slice<T: ReconSample>(
     backing: &mut [T],
     first_row: usize,
     stride: usize,
     wid: usize,
     hgt: usize,
-    border: usize,
     start_row: usize,
     end_row: usize,
 ) {
-    let right_start = border + wid;
-    if border == 0
-        || wid == 0
-        || hgt == 0
-        || start_row >= end_row
-        || end_row > hgt
-        || right_start > stride
-    {
+    let right_start = PLANE_BORDER + wid;
+    if wid == 0 || start_row >= end_row || end_row > hgt || right_start + PLANE_BORDER > stride {
         return;
     }
-    let Some(off) = (border + start_row)
+    let Some(off) = (PLANE_BORDER + start_row)
         .checked_sub(first_row)
         .and_then(|r| r.checked_mul(stride))
     else {
@@ -159,18 +151,22 @@ pub fn extend_plane_borders_slice<T: ReconSample>(
         return;
     };
     for row in coded.chunks_exact_mut(stride) {
-        let (left, right) = (row[border], row[right_start - 1]);
-        row[..border].fill(left);
-        row[right_start..].fill(right);
+        let (left, right) = (row[PLANE_BORDER], row[right_start - 1]);
+        row[..PLANE_BORDER].fill(left);
+        let (near, far) = row[right_start..].split_at_mut(PLANE_BORDER);
+        near.fill(right);
+        if !far.is_empty() {
+            far.fill(right);
+        }
     }
     if start_row == 0 && first_row == 0 {
-        replicate_border_rows(backing, border * stride, 0, border, stride);
+        replicate_border_rows(backing, PLANE_BORDER * stride, 0, PLANE_BORDER, stride);
     }
     if end_row == hgt
-        && let Some(src_row) = (border + hgt - 1).checked_sub(first_row)
+        && let Some(src_row) = (PLANE_BORDER + hgt - 1).checked_sub(first_row)
     {
         let (src, dst0) = (src_row * stride, (src_row + 1) * stride);
-        replicate_border_rows(backing, src, dst0, border, stride);
+        replicate_border_rows(backing, src, dst0, PLANE_BORDER, stride);
     }
 }
 

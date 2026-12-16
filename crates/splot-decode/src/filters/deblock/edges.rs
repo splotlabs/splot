@@ -9,7 +9,7 @@ use splot_recon::{
 use fearless_simd::{Simd, mask16x16, prelude::*, u8x32, u16x16};
 
 use super::facts::{
-    COVERED, EDGE_H, EDGE_V, LOSSLESS, PlaneFacts, SKIP, SUB_H, SUB_V, padded_stride,
+    COVERED, EDGE_H, EDGE_V, LOSSLESS, PlaneFacts, SKIP, SUB_H, SUB_V, TX_H, TX_V, padded_stride,
 };
 use super::{
     DeblockError, GATHER_HALF, MI_SIZE, PlaneCtx, PlanePass, SB_SIZE, StrengthCache, starts_tile,
@@ -18,6 +18,7 @@ use super::{
 type ControlKey = (usize, usize, usize, (usize, usize), bool);
 const SB_EDGE: u16 = 1 << 8;
 const NO_FILTER: u16 = 1 << 9;
+const REPEATS: u16 = !(EDGE_H | SUB_H | TX_H | 7 << 3);
 const GROUP: usize = 16;
 const LANE_INDEX: [u16; GROUP] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 pub(super) const LONE_RUN: usize = 8;
@@ -48,7 +49,7 @@ gen_structs! {
         pub(super) disable_loopfilters_across_tiles: bool, pub(super) width: usize, pub(super) height: usize,
     }
     #[derive(Clone, Copy)]
-    struct Side[S: Simd] { keys: u16x16<S>, info: u16x16<S>, qindex: u16x16<S> }
+    struct Side[S: Simd] { info: u16x16<S>, qindex: u16x16<S> }
     struct Strengths['a] { cache: &'a StrengthCache, last: (u16, [u16; 2]) }
     #[derive(Clone, Copy)]
     pub(super) struct LoneRun['a] { pub(super) x_p: usize, pub(super) y_p: usize, pub(super) edges: &'a [DeblockEdge] }
@@ -103,8 +104,8 @@ def_fns! {
         let zero = splat(0);
         let set = |v: u16x16<S>, bit: u16| (v & bit).simd_eq(splat(bit));
         let uncovered = !(set(curr.info, COVERED) & set(prev.info, COVERED)) & valid;
-        let (block_edge, sub_edge) = if PASS == 0 { (EDGE_V, SUB_V) } else { (EDGE_H, SUB_H) };
-        let (same, sub) = (curr.keys.simd_eq(prev.keys), set(curr.info, sub_edge));
+        let (tx_edge, block_edge, sub_edge) = if PASS == 0 { (TX_V, EDGE_V, SUB_V) } else { (TX_H, EDGE_H, SUB_H) };
+        let (same, sub) = (!set(curr.info, tx_edge), set(curr.info, sub_edge));
         let skipped = (curr.info & (block_edge | sub_edge | SKIP)).simd_eq(splat(SKIP));
         let strong = |q: u16x16<S>, side: u16x16<S>| !(q.simd_eq(zero) | side.simd_eq(zero));
         let code = |info: u16x16<S>| (info >> (3 * PASS as u32)) & 7;
@@ -176,7 +177,7 @@ impl PassEdges {
         fn build_from_facts[const CHROMA: bool, const PASS: usize](&mut self, backend: splot_core::simd::SimdBackend, facts: &PlaneFacts, plane_pass: &PlanePass, geometry: &PassGeometry<'_>, first: usize, cache: &StrengthCache) -> Result<(), DeblockError> => {
             let (sub_x, mut strengths, (rows, cols, stride)) = (plane_pass.plane_sub_x, Strengths::new(cache), (self.rows, self.cols, self.stride));
             let (reach, disable) = (if CHROMA { 8 } else { 16 }, geometry.disable_loopfilters_across_tiles);
-            let sub_edge = if PASS == 0 { SUB_V } else { SUB_H };
+            let no_edge = if PASS == 0 { TX_V | SUB_V } else { TX_H | SUB_H };
             let control = |near: bool, sb_edge: bool, tile: bool| {
                 size_code(if near { reach as u32 } else { 64 }) as u16 | if sb_edge || tile { SB_EDGE } else { 0 } | if tile && disable { NO_FILTER } else { 0 }
             };
@@ -201,10 +202,10 @@ impl PassEdges {
                     let uncovered = || DeblockError::UncoveredMi { row: r, col: 0 };
                     let curr = facts.row(cell_row, offset, span).ok_or_else(uncovered)?;
                     let prev = facts.row(cell_row - PASS, 0, span).ok_or_else(uncovered)?;
-                    if PASS == 1 && curr[0].get(..cols).is_some_and(|k| prev[0].get(..cols) == Some(k)) && (0..span).step_by(GROUP).all(|at| {
+                    if PASS == 1 && (0..span).step_by(GROUP).all(|at| {
                         let load = |w: &[u16]| u16x16::from_slice(simd, &w[at..at + GROUP]);
                         let valid = lane.simd_lt(u16x16::splat(simd, (cols - at).min(GROUP) as u16));
-                        let clean = (load(curr[1]) & (load(prev[1]) | SUB_H) & (COVERED | SUB_H)).simd_eq(u16x16::splat(simd, COVERED));
+                        let clean = (load(curr[0]) & (load(prev[0]) | TX_H | SUB_H) & (COVERED | TX_H | SUB_H)).simd_eq(u16x16::splat(simd, COVERED));
                         !(!clean & valid).any_true()
                     }) { continue; }
                     let row_control = u16x16::splat(simd, if PASS == 1 {
@@ -219,7 +220,7 @@ impl PassEdges {
                     let mut same_left = false;
                     let above = if PASS == 0 && row_index > 0 && span != 0 {
                         let above = facts.row(cell_row - 1, 0, span + offset).ok_or_else(uncovered)?;
-                        let first_cell = |[k, i, q]: [&[u16]; 3]| (k[0], i[0] & !(EDGE_H | SUB_H), q[0]);
+                        let first_cell = |[i, q]: [&[u16]; 2]| (i[0] & REPEATS, q[0]);
                         same_left = first_cell(above) == first_cell(prev);
                         Some(above.map(|w| w[offset..].as_chunks::<GROUP>().0))
                     } else { None };
@@ -228,11 +229,11 @@ impl PassEdges {
                     let (Some(controls), Some(marks), Some(edges)) = (controls, marks, rest.get_mut(offset..offset + span)) else { return Err(DeblockError::Workspace); };
                     for (group, at) in (0..span).step_by(GROUP).enumerate() {
                         let lanes = at..at + GROUP;
-                        let side = |[k, i, q]: [&[u16]; 3]| Side { keys: u16x16::from_slice(simd, &k[lanes.clone()]), info: u16x16::from_slice(simd, &i[lanes.clone()]), qindex: u16x16::from_slice(simd, &q[lanes.clone()]) };
+                        let side = |[i, q]: [&[u16]; 2]| Side { info: u16x16::from_slice(simd, &i[lanes.clone()]), qindex: u16x16::from_slice(simd, &q[lanes.clone()]) };
                         let curr = side(curr);
                         if let Some(above) = above {
-                            let [k, i, q] = above.map(|w| u16x16::from_slice(simd, &w[group]));
-                            let same = ((curr.keys ^ k) | (curr.info ^ i) & !(EDGE_H | SUB_H) | (curr.qindex ^ q)).bitcast::<u8x32<_>>().simd_eq(0).to_bitmask();
+                            let [i, q] = above.map(|w| u16x16::from_slice(simd, &w[group]));
+                            let same = ((curr.info ^ i) & REPEATS | (curr.qindex ^ q)).bitcast::<u8x32<_>>().simd_eq(0).to_bitmask();
                             let repeats = same_left && same == u64::from(u32::MAX);
                             same_left = same >> 30 == 3;
                             if let Some(above) = above_edges.get(lanes.clone()) && repeats {
@@ -243,7 +244,7 @@ impl PassEdges {
                         let sides = (curr, side(prev));
                         let valid = lane.simd_lt(u16x16::splat(simd, (cols - offset - at).min(GROUP) as u16));
                         let control = if PASS == 0 { u16x16::from_slice(simd, &controls[lanes.clone()]) } else { row_control };
-                        if ((sides.0.keys ^ sides.1.keys) | (sides.0.info & sub_edge)).simd_eq(u16x16::splat(simd, 0)).all_true() {
+                        if (sides.0.info & no_edge).simd_eq(u16x16::splat(simd, 0)).all_true() {
                             let covered = |info: u16x16<_>| (info & COVERED).simd_eq(u16x16::splat(simd, COVERED));
                             if (!(covered(sides.0.info) & covered(sides.1.info)) & valid).any_true() { return Err(uncovered()); }
                             edges[lanes].fill(DeblockEdge::NONE);
@@ -411,27 +412,26 @@ mod edge_timing_tests {
         let (plane, pass) = (if CHROMA { "chroma" } else { "luma" }, if PASS == 0 { "vertical" } else { "horizontal" });
         let label = format!("deblock/decide-{plane}-{pass}/16{}", if count == 16 { "" } else { "/partial" });
         let lanes = |bias: u16| core::array::from_fn::<_, GROUP, _>(|i| (i as u16 * 97 + bias) & 255);
-        let side = |bias: u16| {
-            let keys = lanes(bias);
-            let info: [u16; GROUP] = core::array::from_fn(|i| { let v = lanes(bias + 4)[i] | COVERED; if count < GROUP && i % 4 == 0 { v & !COVERED } else { v } });
-            (keys, info, Side { keys: u16x16::from_slice(simd, &keys), info: u16x16::from_slice(simd, &info), qindex: u16x16::from_slice(simd, &lanes(bias + 12)) })
+        let side = |bias: u16, edges: u16| {
+            let info: [u16; GROUP] = core::array::from_fn(|i| { let v = lanes(bias + 4)[i] | COVERED | if i % 5 == 0 { 0 } else { edges }; if count < GROUP && i % 4 == 0 { v & !COVERED } else { v } });
+            (info, Side { info: u16x16::from_slice(simd, &info), qindex: u16x16::from_slice(simd, &lanes(bias + 12)) })
         };
-        let ((curr_keys, curr_info, curr), (prev_keys, prev_info, prev)) = (side(13), side(21));
+        let ((curr_info, curr), (prev_info, prev)) = (side(13, TX_V | TX_H), side(21, 0));
         let control: [u16; GROUP] = core::array::from_fn(|i| if count == GROUP { 4 } else { match i % 3 { 0 => 4 | SB_EDGE, 1 => 4 | NO_FILTER, _ => 4 } });
         let (controls, valid) = (u16x16::from_slice(simd, &control), u16x16::from_fn(simd, |i| i as u16).simd_lt(u16x16::splat(simd, count as u16)));
         let strength_values = [21u16, 7, 17, 5];
         let (strengths, resolved) = (strength_values.map(|v| u16x16::splat(simd, v)), selected.1);
         let descriptor = format!(r#"{{"version":1,"operation":"deblock.decide","plane":"{plane}","pass":"{pass}","shape":[16],"valid_lanes":{count},"units":"edge cells","pattern":"linear-97","samples_per_call":{count},"parity":true}}"#);
         let id = format!("deblock.decide.{plane}.{pass}.{}", resolved.backend().kind());
-        let fp = fingerprint(curr_keys.iter().chain(&curr_info).chain(&lanes(25)).chain(&prev_keys).chain(&prev_info).chain(&lanes(33)).chain(&control).chain(&strength_values).flat_map(|x| x.to_le_bytes()).chain((count as u16).to_le_bytes()));
+        let fp = fingerprint(curr_info.iter().chain(&lanes(25)).chain(&prev_info).chain(&lanes(33)).chain(&control).chain(&strength_values).flat_map(|x| x.to_le_bytes()).chain((count as u16).to_le_bytes()));
         crate::test_support::check_kernel(
             &label, &descriptor, fp, (&id, KernelSource::generic(resolved.backend().kind().as_str()), false), &mut (),
             |()| decide_lanes::<_, CHROMA, PASS>(simd, black_box((curr, prev)), black_box(strengths), black_box(controls), black_box(valid)),
             |(), (result, uncovered)| {
                 let mut expected = [[0; GROUP]; 4];
                 for i in 0..count {
-                    let edge = if PASS == 0 { EDGE_V } else { EDGE_H };
-                    if curr_keys[i] == prev_keys[i] || (curr_info[i] & SKIP != 0 && curr_info[i] & edge == 0) || control[i] & NO_FILTER != 0 { continue; }
+                    let (edge, tx) = if PASS == 0 { (EDGE_V, TX_V) } else { (EDGE_H, TX_H) };
+                    if curr_info[i] & tx == 0 || (curr_info[i] & SKIP != 0 && curr_info[i] & edge == 0) || control[i] & NO_FILTER != 0 { continue; }
                     let size = |info: u16| ((info >> (3 * PASS)) & 7).min(control[i] & 255);
                     let dim = 4 << size(curr_info[i]).min(size(prev_info[i])).saturating_sub(1);
                     let (neg, pos) = deblock_filter_max_width(dim, CHROMA, control[i] & SB_EDGE != 0);
