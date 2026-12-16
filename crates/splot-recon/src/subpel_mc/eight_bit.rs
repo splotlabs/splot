@@ -126,14 +126,19 @@ fn prep_wide(backend: SimdBackend, block: &Block<'_, u8>, output: &mut [i32]) {
 #[inline]
 fn widen<S: Simd>(simd: S, narrow: &[i16], output: &mut [i32]) {
     splot_core::in_scope!(simd, {
-        let last = narrow.len().saturating_sub(8);
-        for at in (0..narrow.len()).step_by(8).map(|at| at.min(last)) {
-            let lanes = narrow.get(at..).and_then(<[i16]>::first_chunk::<8>);
-            let slot = output.get_mut(at..).and_then(<[i32]>::first_chunk_mut::<8>);
-            if let (Some(lanes), Some(slot)) = (lanes, slot) {
-                let (low, high) = simd.widen_i16x8(i16x8::load_array_ref(simd, lanes));
-                simd.combine_i32x4(low, high).store_array(slot);
-            }
+        let store = |slot: &mut [i32; 8], lanes: &[i16; 8]| {
+            let (low, high) = simd.widen_i16x8(i16x8::load_array_ref(simd, lanes));
+            simd.combine_i32x4(low, high).store_array(slot);
+        };
+        let Some(output) = output.get_mut(..narrow.len()) else {
+            return;
+        };
+        if let (Some(slot), Some(lanes)) = (output.last_chunk_mut(), narrow.last_chunk()) {
+            store(slot, lanes);
+        }
+        let slots = output.as_chunks_mut::<8>().0;
+        for (slot, lanes) in slots.iter_mut().zip(narrow.as_chunks::<8>().0) {
+            store(slot, lanes);
         }
     });
 }
