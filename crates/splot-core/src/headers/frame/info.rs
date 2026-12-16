@@ -42,6 +42,7 @@ use crate::headers::sequence::{
     SequenceHeader, SequenceHeaderId, SequenceSccConfig, SequenceSegmentConfig,
 };
 use crate::hls::{MfhId, MultiFrameHeaderRecord};
+use crate::obu::ObuHeader;
 use crate::syntax::{SyntaxObserver, SyntaxReader};
 use crate::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
 mod show_existing;
@@ -379,15 +380,8 @@ pub fn parse_core_body(
     mfh: Option<&MultiFrameHeaderRecord>,
     refs: Option<&ReferenceHeaderState>,
 ) -> Result<()> {
-    parse_core_body_in_layers(
-        reader,
-        core,
-        seq,
-        mfh,
-        refs,
-        EmbeddedLayerId::BASE,
-        TemporalLayerId::BASE,
-    )
+    let (mlayer, tlayer) = (EmbeddedLayerId::BASE, TemporalLayerId::BASE);
+    parse_core_body_in_layers(reader, core, seq, mfh, refs, mlayer, tlayer)
 }
 /// [`parse_core_body`] of a frame whose OBU codes `mlayer` and `tlayer`.
 ///
@@ -410,6 +404,35 @@ pub fn parse_core_body_in_layers(
         layers: FrameLayerIds { mlayer, tlayer },
     };
     SyntaxReader::with_noop(reader, |sr| ctx.parse_body(sr, core))
+}
+/// [`parse_core_body`] of the frame in the OBU `header`, with syntax events for `observer`.
+/// Event positions are relative to the start of `reader`. A no-op observer uses the code of
+/// [`parse_core_body_in_layers`], as in `ObuEnvelope::parse_payload_observed`.
+///
+/// # Errors
+/// Returns [`Error::UnexpectedEof`] or a descriptor error on malformed input.
+pub fn parse_core_body_observed<O: SyntaxObserver>(
+    reader: &mut BitReader<'_>,
+    core: &mut FrameHeaderCore,
+    seq: &SequenceHeader,
+    mfh: Option<&MultiFrameHeaderRecord>,
+    refs: Option<&ReferenceHeaderState>,
+    header: &ObuHeader,
+    observer: &mut O,
+) -> Result<()> {
+    let (mlayer, tlayer) = (header.embedded_layer_id, header.temporal_layer_id);
+
+    if observer.is_noop() {
+        return parse_core_body_in_layers(reader, core, seq, mfh, refs, mlayer, tlayer);
+    }
+    let layers = FrameLayerIds { mlayer, tlayer };
+    let ctx = CoreCtx {
+        seq,
+        mfh,
+        refs,
+        layers,
+    };
+    ctx.parse_body(&mut SyntaxReader::resume(reader, observer), core)
 }
 impl CoreCtx<'_> {
     fn default_dims(self, core: &FrameHeaderCore) -> Option<(u32, u32)> {

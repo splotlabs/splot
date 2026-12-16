@@ -1,33 +1,9 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Frame-unit role mapping, tile-group checks, and § 7.23 reference-frame state tracking.
-
-use std::borrow::Cow;
-
-use splot_core::headers::frame::{SavedGlobalMotionOrderHints, SavedGlobalMotionParams};
-use splot_core::headers::sequence::MAX_REF_FRAMES;
+//! Tile-group checks and § 7.23 reference-frame checks.
 
 use super::*;
-
-fn core_out(core: Option<&FrameHeaderCore>) -> Option<bool> {
-    let c = core?;
-    match (c.immediate_output_frame, c.implicit_output_frame) {
-        (Some(a), Some(b)) => Some(a || b),
-        (Some(true), _) | (_, Some(true)) => Some(true),
-        _ => None,
-    }
-}
-
-pub(super) fn frame_seg_role(ty: ObuType, first_tg: Option<bool>, out: Option<bool>) -> SegRole {
-    match ty {
-        ObuType::LeadingSef | ObuType::RegularSef => SegRole::SefFrame,
-        ObuType::BridgeFrame => SegRole::BridgeFrame(out),
-        ObuType::LeadingTip | ObuType::RegularTip => SegRole::TipFrame(out),
-        _ if ty.is_tile_group() => SegRole::TileFrame(first_tg, out),
-        _ => SegRole::Padding,
-    }
-}
 
 pub(super) fn tile_group_structure_checks(
     obu: &Env<'_>,
@@ -100,49 +76,7 @@ pub(super) fn frame_ccso_params_checks(ccso: &CcsoParams, obu: &Env<'_>, rep: &m
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum FrameRefUpdate {
-    Refresh(
-        Option<usize>,
-        Option<(MId, MLayerPresenceMap)>,
-        u32,
-        bool,
-        RefSlotFacts,
-        Box<(SavedGlobalMotionOrderHints, SavedGlobalMotionParams)>,
-    ),
-    SefNoUpdate,
-    PoisonAll,
-}
-
 impl ValidatorContext {
-    pub(super) fn seg_role_for(
-        &self,
-        obu: &Env<'_>,
-        first_tg: Option<bool>,
-        core: Option<&FrameHeaderCore>,
-    ) -> SegRole {
-        match obu.header.obu_type {
-            ObuType::ContentInterpretation => SegRole::ContentInterpretation,
-            ObuType::MultiFrameHeader => SegRole::MultiFrameHeader,
-            ObuType::BufferRemovalTiming => SegRole::BufferRemovalTiming,
-            ObuType::QuantizationMatrix => SegRole::QuantizationMatrix,
-            ObuType::FilmGrain => SegRole::FilmGrain,
-            ObuType::MetadataShort | ObuType::MetadataGroup => {
-                SegRole::Metadata(metadata_is_suffix(obu))
-            }
-            ObuType::BridgeFrame => SegRole::BridgeFrame(
-                self.active_seq_for(obu.header.extended_layer_id)
-                    .map(|s| s.general.single_picture_header_flag),
-            ),
-            t => frame_seg_role(t, first_tg, core_out(core)),
-        }
-    }
-
-    pub(crate) fn active_seq_for(&self, x: XId) -> Option<&SequenceHeader> {
-        self.hls
-            .sequence_header(x, self.active_seq[usize::from(x.get())]?)
-    }
-
     pub(super) fn celu_role_for(obu: &Env<'_>) -> CeluRole {
         match obu.header.obu_type {
             ObuType::LayerConfigurationRecord => CeluRole::LayerConfigurationRecord,
@@ -160,164 +94,31 @@ impl ValidatorContext {
         }
     }
 
-    pub(super) fn frame_celu_facts(
-        &self,
-        obu: &Env<'_>,
-        core: Option<&FrameHeaderCore>,
-        role: SegRole,
-        boundary: Option<FrameBoundary>,
-    ) -> FrameFacts {
-        FrameFacts {
-            boundary: boundary.unwrap_or(FrameBoundary::OpensNewUnit),
-            output: match role {
-                SegRole::BridgeFrame(None) => core_out(core),
-                _ => role.output(),
-            },
+    pub(super) fn frame_celu_facts(&self, obu: &Env<'_>, frame: &FrameFacts) -> CeluFrame {
+        let core = frame.core();
+        CeluFrame {
+            boundary: frame.boundary.unwrap_or(FrameBoundary::OpensNewUnit),
+            output: frame.output,
             order_hint: core.and_then(|c| c.order_hint_lsb),
             order_hint_bits: core
-                .and_then(|_| self.active_seq_for(obu.header.extended_layer_id))
+                .and_then(|_| self.active_sequence(obu.header.extended_layer_id))
                 .and_then(|s| s.inter.as_ref())
                 .map(|i| u32::from(i.order_hint_bits)),
         }
     }
 
-    pub(super) fn ref_layer(&self, x: XId) -> Option<&ReferenceHeaderState> {
-        self.refs[usize::from(x.get())].as_deref()
-    }
-    pub(super) fn prepare_ref_for_frame(&mut self, x: XId, ty: ObuType, first: bool) {
-        if let Some(l) = self.refs[usize::from(x.get())].as_deref_mut() {
-            l.prepare_for_frame(ty, first);
-        }
-    }
     fn ref_slot(&self, x: XId, i: usize) -> RefSlotState {
-        self.ref_layer(x)
+        self.parser
+            .references(x)
             .map_or(RefSlotState::Unknown, |l| l.slot(i))
     }
 
-    pub(super) fn observe_reference_state(
-        &mut self,
+    pub(super) fn ref_state_checks(
+        &self,
         obu: &Env<'_>,
-        first_pic: bool,
         core: Option<&FrameHeaderCore>,
-        b: Option<FrameBoundary>,
         rep: &mut Rep,
     ) {
-        match b {
-            None | Some(FrameBoundary::ContinuesUnit) => {}
-            Some(FrameBoundary::OpensNewUnit) => {
-                self.commit_pending_ref();
-                self.prepare_ref_for_frame(
-                    obu.header.extended_layer_id,
-                    obu.header.obu_type,
-                    first_pic,
-                );
-                self.ref_state_checks(obu, core, rep);
-                self.pending_ref = Some((obu.header, first_pic, self.derive_ref_update(obu, core)));
-            }
-            Some(FrameBoundary::Ambiguous) => {
-                self.commit_pending_ref();
-                self.pending_ref = Some((obu.header, first_pic, FrameRefUpdate::PoisonAll));
-            }
-        }
-    }
-
-    pub(super) fn commit_pending_ref(&mut self) {
-        let (h, first, upd) = opt_or!(self.pending_ref.take());
-        let l = self.refs[usize::from(h.extended_layer_id.get())].get_or_insert_default();
-        match upd {
-            FrameRefUpdate::Refresh(clk, sw, rff, kos, facts, gm) => {
-                if let Some(n) = clk {
-                    l.clk_reset(n);
-                }
-                if let Some((m, p)) = sw {
-                    l.restrict_for_switch(m, p);
-                }
-                l.apply_refresh(rff, kos, facts);
-                l.set_saved_gm(rff, kos, gm.0, gm.1);
-                if clk.is_none() {
-                    l.note_open_loop_frame(h.embedded_layer_id, h.obu_type, first, rff);
-                }
-            }
-            FrameRefUpdate::SefNoUpdate => {}
-            FrameRefUpdate::PoisonAll => l.poison_all(),
-        }
-    }
-
-    fn effective_ref_state<'a>(
-        &'a self,
-        obu: &Env<'_>,
-        core: &FrameHeaderCore,
-    ) -> Option<Cow<'a, ReferenceHeaderState>> {
-        let x = obu.header.extended_layer_id;
-        let l = self.ref_layer(x)?;
-        Some(self.active_seq_for(x).map_or(Cow::Borrowed(l), |s| {
-            l.with_switch_restriction(
-                core,
-                obu.header.embedded_layer_id,
-                s.general.mlayer_dependency_map.presence_map(),
-            )
-        }))
-    }
-
-    fn derive_ref_update(&self, obu: &Env<'_>, core: Option<&FrameHeaderCore>) -> FrameRefUpdate {
-        let c = opt_or!(core.filter(|c| matches!(c.status, FrameHeaderParseStatus::IntraHeaderComplete | FrameHeaderParseStatus::InterHeaderComplete | FrameHeaderParseStatus::ShowExistingFrameComplete)) => FrameRefUpdate::PoisonAll);
-        if c.show_existing_frame == Some(true) {
-            return FrameRefUpdate::SefNoUpdate;
-        }
-        (|| -> Option<FrameRefUpdate> {
-            let (base_q_idx, delta_q_u_ac, delta_q_v_ac) =
-                ReferenceHeaderState::effective_quantizer(
-                    self.effective_ref_state(obu, c).as_deref(),
-                    c,
-                )?;
-            let (frame_type, sz) = (c.frame_type?, c.frame_size?);
-            let (num_total_refs, oh, gm) = c.saved_global_motion_state();
-            let seq = self.active_seq_for(obu.header.extended_layer_id);
-            let clk_reset =
-                (c.starts_cvs && obu.header.obu_type == ObuType::ClosedLoopKey).then(|| {
-                    seq.and_then(|s| s.inter.as_ref())
-                        .map_or(MAX_REF_FRAMES, |i| usize::from(i.num_ref_frames))
-                });
-            let restrict_switch = (frame_type == FrameType::Switch
-                && c.restricted_prediction_switch == Some(true))
-            .then_some(seq)
-            .flatten()
-            .map(|s| {
-                (
-                    obu.header.embedded_layer_id,
-                    s.general.mlayer_dependency_map.presence_map(),
-                )
-            });
-            let facts = RefSlotFacts {
-                order_hint: c.order_hint?,
-                order_hint_lsb: c.order_hint_lsb?,
-                width: sz.width,
-                height: sz.height,
-                base_q_idx,
-                delta_q_u_ac,
-                delta_q_v_ac,
-                implicit_output_frame: c.implicit_output_frame?,
-                immediate_output_frame: c.immediate_output_frame?,
-                frame_type,
-                long_term_id: c.long_term_id.and_then(|id| u32::try_from(id).ok()),
-                lr_frame_filter_class_counts: RefSlotFacts::lr_class_counts(c.lr_params.as_ref()),
-                mlayer_id: obu.header.embedded_layer_id.get(),
-                tlayer_id: obu.header.temporal_layer_id.get(),
-                num_total_refs,
-            };
-            Some(FrameRefUpdate::Refresh(
-                clk_reset,
-                restrict_switch,
-                c.refresh_frame_flags?,
-                clk_reset.is_some() || is_key_or_switch(frame_type),
-                facts,
-                Box::new((oh, gm)),
-            ))
-        })()
-        .unwrap_or(FrameRefUpdate::PoisonAll)
-    }
-
-    fn ref_state_checks(&self, obu: &Env<'_>, core: Option<&FrameHeaderCore>, rep: &mut Rep) {
         let c = opt_or!(core);
         let (x, off) = (obu.header.extended_layer_id, obu.offset);
         if c.show_existing_frame == Some(true)
@@ -355,7 +156,7 @@ impl ValidatorContext {
             }
         }
         if obu.header.obu_type == ObuType::RasFrame
-            && let Some(l) = self.ref_layer(x)
+            && let Some(l) = self.parser.references(x)
             && let Some((idx, slt)) = inter.ref_frame_idx.iter().find_map(|&idx| {
                 let lt = l.slot_long_term_id(idx as usize)?;
                 (!lt.is_some_and(|id| c.ref_long_term_ids.contains(&id))).then_some((idx, lt))
@@ -371,7 +172,7 @@ impl ValidatorContext {
             .tip_frame_mode
             .is_some_and(|m| m != TipFrameMode::Disabled)
             && let Some(oh) = c.order_hint
-            && let Some(st) = self.effective_ref_state(obu, c)
+            && let Some(st) = self.parser.references_for_frame(obu, c)
             && let Some([(ps, past), (fs, fut)]) = st.tip_reference_pair(oh, &inter.ref_frame_idx)
         {
             check_err!(!past.is_motion_field_eligible_by_frame_type() && !fut.is_motion_field_eligible_by_frame_type() => rep, off, "frame-header/tip-ref-pair-ineligible-frame-type", "7.9"; "TIP frame has no inter-eligible reference in its ClosestPast (slot {ps}, {}) / ClosestFuture (slot {fs}, {}) pair (§7.9 / §7.10.1 requires is_ref_motion_field_eligible_by_frame_type for at least one of the two — neither KEY_FRAME nor INTRA_ONLY_FRAME)", past.frame_type.label(), fut.frame_type.label());
