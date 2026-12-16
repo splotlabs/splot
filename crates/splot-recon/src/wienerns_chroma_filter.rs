@@ -352,7 +352,6 @@ fn validate_padded_samples<T: ReconSample>(
     Ok(())
 }
 
-#[inline(never)]
 fn downsample_luma_window<T: ReconSample>(
     backend: SimdBackend,
     output: &mut [u16],

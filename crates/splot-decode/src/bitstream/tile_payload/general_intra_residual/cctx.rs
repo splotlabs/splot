@@ -70,6 +70,7 @@ pub fn reconstruct_cctx_pair_with<T: ReconSample>(
 }
 
 #[expect(clippy::too_many_arguments)]
+#[inline(never)]
 pub(crate) fn add_cctx_pair_residual_in_place_with<T: ReconSample>(
     backend: SimdBackend,
     surface: &mut CurrentFrameSurface<'_, '_, T>,

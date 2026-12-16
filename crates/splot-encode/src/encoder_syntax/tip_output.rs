@@ -14,7 +14,7 @@ use super::{EncoderReferences, settled_state};
 use super::{EncoderSyntaxError, Result, rule};
 use splot_decode::codec_shared::pipeline::frame_ref_update_from_core;
 use splot_decode::codec_shared::prediction::inter::{
-    FrameDecodeGeometry, InterDecodeScratch, reconstruct_tip_output, resolve_tip_output_core,
+    FrameDecodeGeometry, InterDecodeScratch, block::tip, resolve_tip_output_core,
 };
 
 impl EncoderReferences {
@@ -44,12 +44,12 @@ impl EncoderReferences {
             false,
         )
         .map_err(rule("TIP output geometry"))?;
-        let frame = reconstruct_tip_output(
+        let frame = tip::reconstruct_output(
             self.backend,
             &mut InterDecodeScratch::default(),
             FramePlaneSamples::default(),
-            &core,
             &self.sequence,
+            &core,
             &self.state,
             geometry,
             ByteOffset::new(0),
