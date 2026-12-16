@@ -89,33 +89,30 @@ impl WarpPredictBlockParams {
 
 /// Validated affine-warp setup reusable across the 8x8 sections of one block.
 #[derive(Clone, Copy, Debug)]
-pub struct PreparedWarpPrediction {
-    params: WarpPredictBlockParams,
+pub struct PreparedWarpPrediction<'p> {
+    params: &'p WarpPredictBlockParams,
     shear: Shear,
 }
 
-impl PreparedWarpPrediction {
+impl<'p> PreparedWarpPrediction<'p> {
     /// Validates warp parameters and derives the § 7.13.3.21 shear.
     #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-    pub fn new(params: &WarpPredictBlockParams) -> Result<Self> {
+    pub fn new(params: &'p WarpPredictBlockParams) -> Result<Self> {
         validate_params(params)?;
         Ok(Self {
-            params: *params,
+            params,
             shear: setup_shear(params.warp_params)?,
         })
     }
 
     /// Returns `Ok(None)` when § 7.13.3.21 setup-shear rejects the model, else `Ok(Some(setup))`.
     #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-    pub fn with_valid_shear(params: &WarpPredictBlockParams) -> Result<Option<Self>> {
+    pub fn with_valid_shear(params: &'p WarpPredictBlockParams) -> Result<Option<Self>> {
         let Ok(shear) = setup_shear(params.warp_params) else {
             return Ok(None);
         };
         validate_params(params)?;
-        Ok(Some(Self {
-            params: *params,
-            shear,
-        }))
+        Ok(Some(Self { params, shear }))
     }
 
     /// Writes one 8x8 section using the prepared affine-warp setup and `backend`.
@@ -132,7 +129,7 @@ impl PreparedWarpPrediction {
         let params = WarpPredictBlockParams {
             block_x,
             block_y,
-            ..self.params
+            ..*self.params
         };
         let round1 = if is_compound {
             INTER_ROUND1_COMPOUND
@@ -191,7 +188,7 @@ impl PreparedWarpPrediction {
                     let params = WarpPredictBlockParams {
                         block_x: (x + local_x) as i32,
                         block_y: (y + local_y) as i32,
-                        ..self.params
+                        ..*self.params
                     };
                     warp_predict_section(
                         backend,
@@ -289,7 +286,7 @@ impl PreparedWarpPrediction {
                 let row = WarpPredictBlockParams {
                     block_x: x as i32,
                     block_y: (y + local_y) as i32,
-                    ..self.params
+                    ..*self.params
                 };
                 let written = match output.get_mut(local_y * stride..) {
                     Some(target) if section_h == WARPED_BLOCK_SIZE => {
@@ -370,7 +367,7 @@ impl PreparedWarpPrediction {
         let projected = project_section_center(&WarpPredictBlockParams {
             block_x: x as i32,
             block_y: y as i32,
-            ..self.params
+            ..*self.params
         })?;
         let (Some(high), Some(vertical_high)) =
             (two_tap_phase(projected.sx4), two_tap_phase(projected.sy4))
@@ -380,7 +377,7 @@ impl PreparedWarpPrediction {
         let first_tap = TWO_TAP_FIRST as i64 - 7;
         let first_col = i64::from(projected.x4_int) + first_tap;
         let first_row = i64::from(projected.y4_int) + first_tap;
-        let params = &self.params;
+        let params = self.params;
         let last_col = i64::from(params.last_x).min(reference.width() as i64 - 1);
         let last_row = i64::from(params.last_y).min(reference.height() as i64 - 1);
         if first_col < i64::from(params.first_x)

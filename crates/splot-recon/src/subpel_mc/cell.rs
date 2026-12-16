@@ -10,46 +10,10 @@ use crate::format::ReconSample;
 use fearless_simd::{Simd, prelude::*, u8x16, u16x8, u32x4, u64x2};
 use splot_core::simd::SimdBackend;
 
-pub(super) trait CellSample: block::Sample {
-    fn program(
-        backend: SimdBackend,
-        planes: &mut [Option<Plane<'_, '_, Self>>; 2],
-        shape: (usize, usize),
-        cells: &[Cell],
-        clip: (i32, u16),
-    ) -> Written;
-}
-
-impl CellSample for u8 {
-    #[inline]
-    fn program(
-        backend: SimdBackend,
-        planes: &mut [Option<Plane<'_, '_, u8>>; 2],
-        shape: (usize, usize),
-        cells: &[Cell],
-        clip: (i32, u16),
-    ) -> Written {
-        super::eight_bit::program(backend, planes, shape, cells, clip)
-    }
-}
-
-impl CellSample for u16 {
-    #[inline]
-    fn program(
-        backend: SimdBackend,
-        planes: &mut [Option<Plane<'_, '_, u16>>; 2],
-        shape: (usize, usize),
-        cells: &[Cell],
-        clip: (i32, u16),
-    ) -> Written {
-        super::sixteen_bit::program(backend, planes, shape, cells, clip)
-    }
-}
-
 #[cfg(test)]
 #[inline]
 #[expect(clippy::too_many_arguments)]
-pub(super) fn compound_at<P: CellSample>(
+pub(super) fn compound_at<P: block::Sample>(
     backend: SimdBackend,
     references: [&PlaneSlice<'_, P>; 2],
     interp: InterpolationFilter,
@@ -269,23 +233,14 @@ const PROGRAM_CELLS: usize = 256;
 pub struct CompoundCells(Vec<Cell>);
 
 impl CompoundCells {
-    /// Appends a cell at output `row, col`, or returns `false` without storing it when the program is full. With the plane size `frame` of § 7.13.3.22 implicit masks, a sample of the `size`-square cell that only one reference covers takes that reference alone.
+    /// Appends a cell at output `row, col`, or returns `false` without storing it when the program is full.
     #[inline]
-    pub fn push(
-        &mut self,
-        [row, col]: [usize; 2],
-        placements: [CellPlacement; 2],
-        (size, frame): (usize, Option<(usize, usize)>),
-    ) -> bool {
+    pub fn push(&mut self, [row, col]: [usize; 2], placements: [CellPlacement; 2]) -> bool {
         let free = self.0.len() < PROGRAM_CELLS;
         let (Ok(row), Ok(col), true) = (u32::try_from(row), u32::try_from(col), free) else {
             return false;
         };
-        let starts = placements.map(|(start, _)| start);
-        let alone = frame
-            .filter(|&frame| !cells_inside(starts, [size; 2], frame))
-            .map_or([0; 2], |frame| covered_alone(starts, size, frame));
-        self.0.push(([row, col], placements, alone));
+        self.0.push(([row, col], placements));
         true
     }
 
@@ -301,6 +256,13 @@ impl CompoundCells {
         self.0.is_empty()
     }
 
+    /// Whether `written` marks every cell.
+    #[must_use]
+    #[inline]
+    pub fn all_in(&self, written: &[u64; PROGRAM_CELLS / 64]) -> bool {
+        written.iter().map(|bits| bits.count_ones()).sum::<u32>() as usize == self.0.len()
+    }
+
     /// Removes every cell.
     pub fn clear(&mut self) {
         self.0.clear();
@@ -310,7 +272,7 @@ impl CompoundCells {
     #[must_use]
     #[inline]
     pub fn get(&self, index: usize) -> Option<([usize; 2], [CellPlacement; 2])> {
-        let ([row, col], placements, _) = *self.0.get(index)?;
+        let ([row, col], placements) = *self.0.get(index)?;
         Some(([row as usize, col as usize], placements))
     }
 }
@@ -319,8 +281,11 @@ type CellPlane<'a, 'b, T, O> = ([&'a PlaneSlice<'b, T>; 2], &'a mut [O], usize);
 pub(super) type Plane<'a, 'b, P> = CellPlane<'a, 'b, P, P>;
 pub(super) type Written = [[u64; PROGRAM_CELLS / 64]; 2];
 
-/// The output `row, col` and placements of a cell, and its [`covered_alone`] samples.
-pub(super) type Cell = ([u32; 2], [CellPlacement; 2], [u64; 2]);
+/// The output `row, col` and placements of a cell.
+pub(super) type Cell = ([u32; 2], [CellPlacement; 2]);
+
+/// The filter and size of the cells of a program, and the plane size of § 7.13.3.22 implicit masks.
+pub(super) type Shape = (usize, usize, Option<(usize, usize)>);
 
 /// Whether the plane of size `frame` covers the `width, height` cells of both references at their 1/1024-sample `starts`.
 #[doc(hidden)]
@@ -336,6 +301,19 @@ pub fn cells_inside(
         x | y | (frame.0 as i32 - width as i32 - x) | (frame.1 as i32 - height as i32 - y)
     });
     outside[0] | outside[1] >= 0
+}
+
+/// The [`covered_alone`] samples of a `size`-square cell, none without the plane size `frame` of implicit masks.
+#[inline]
+pub(super) fn alone(
+    placements: &[CellPlacement; 2],
+    size: usize,
+    frame: Option<(usize, usize)>,
+) -> [u64; 2] {
+    let starts = placements.map(|(start, _)| start);
+    frame
+        .filter(|&frame| !cells_inside(starts, [size; 2], frame))
+        .map_or([0; 2], |frame| covered_alone(starts, size, frame))
 }
 
 /// The samples of a `size`-square cell that only the first and only the second reference covers, one bit each in row order.
@@ -379,14 +357,14 @@ where
     [first, second]
 }
 
-/// Runs a `CompoundCells` program of `size`-square cells into each plane using `backend`.
+/// Runs a `CompoundCells` program of `size`-square cells into each plane using `backend`. With the plane size `frame` of § 7.13.3.22 implicit masks, a sample that only one reference covers takes that reference alone.
 #[doc(hidden)]
 #[inline]
 pub fn subpel_compound_cells_with<T: ReconSample, O: ReconSample>(
     backend: SimdBackend,
     mut planes: [Option<CellPlane<'_, '_, T, O>>; 2],
     interp: InterpolationFilter,
-    size: usize,
+    (size, frame): (usize, Option<(usize, usize)>),
     cells: &mut CompoundCells,
     (cwp_weight, bit_depth): (i16, crate::format::BitDepth),
 ) -> Written {
@@ -394,26 +372,27 @@ pub fn subpel_compound_cells_with<T: ReconSample, O: ReconSample>(
         return [[0; PROGRAM_CELLS / 64]; 2];
     }
     let clip = (i32::from(cwp_weight), bit_depth.max_sample());
+    let shape = (usize::from(interp.pass_index(size as u32)), size, frame);
     macro_rules! run_depth {
-        ($as_view:ident, $as_out:ident) => {{
+        ($kernel:path, $as_view:ident, $as_out:ident) => {{
             let planes = planes.each_mut().map(|plane| {
                 let ([first, second], output, stride) = plane.as_mut()?;
                 let views = [first.$as_view()?, second.$as_view()?];
                 (*stride >= size).then_some((views, O::$as_out(output)?, *stride))
             });
             by_geometry(planes, |planes| {
-                program(backend, planes, interp, size, cells, clip)
+                program($kernel, backend, planes, shape, cells, clip)
             })
         }};
     }
     if O::u8_slice(&[]).is_some() {
-        run_depth!(as_u8, u8_slice_mut)
+        run_depth!(super::eight_bit::program, as_u8, u8_slice_mut)
     } else {
-        run_depth!(as_u16, u16_slice_mut)
+        run_depth!(super::sixteen_bit::program, as_u16, u16_slice_mut)
     }
 }
 
-fn by_geometry<P: CellSample>(
+fn by_geometry<P: block::Sample>(
     planes: [Option<Plane<'_, '_, P>>; 2],
     mut run: impl FnMut([Option<Plane<'_, '_, P>>; 2]) -> Written,
 ) -> Written {
@@ -437,30 +416,39 @@ fn by_geometry<P: CellSample>(
 }
 
 #[inline(never)]
-fn program<P: CellSample>(
+fn program<P: block::Sample>(
+    kernel: impl Fn(
+        SimdBackend,
+        &mut [Option<Plane<'_, '_, P>>; 2],
+        Shape,
+        &[Cell],
+        (i32, u16),
+    ) -> Written,
     backend: SimdBackend,
     mut planes: [Option<Plane<'_, '_, P>>; 2],
-    interp: InterpolationFilter,
-    size: usize,
+    shape: Shape,
     cells: &CompoundCells,
     clip: (i32, u16),
 ) -> Written {
-    let filter = usize::from(interp.pass_index(size as u32));
-    let cells = &cells.0;
-    let written = P::program(backend, &mut planes, (filter, size), cells, clip);
-    cell_by_cell(backend, &mut planes, (filter, size), cells, clip, written)
+    let written = kernel(backend, &mut planes, shape, &cells.0, clip);
+    if cells.all_in(&written[0]) {
+        return written;
+    }
+    cell_by_cell(backend, &mut planes, shape, &cells.0, clip, written)
 }
 
-pub(super) fn cell_by_cell<P: CellSample>(
+fn cell_by_cell<P: block::Sample>(
     backend: SimdBackend,
     planes: &mut [Option<Plane<'_, '_, P>>; 2],
-    (filter, size): (usize, usize),
+    (filter, size, frame): Shape,
     cells: &[Cell],
     clip: (i32, u16),
     mut written: Written,
 ) -> Written {
-    for (index, &([row, col], placements, alone)) in cells.iter().enumerate() {
-        if alone != [0; 2] || written[0][index / 64 % 4] & 1 << (index % 64) != 0 {
+    for (index, &([row, col], placements)) in cells.iter().enumerate() {
+        if written[0][index / 64 % 4] & 1 << (index % 64) != 0
+            || alone(&placements, size, frame) != [0; 2]
+        {
             continue;
         }
         let windows =

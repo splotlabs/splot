@@ -267,7 +267,7 @@ fn register_cell_routes(
     base: &Fixture<'_>,
     input: &[u16],
     mut window: impl FnMut([&PlaneSlice<'_, u16>; 2], &[Window; 2], &mut [u16], usize) -> bool,
-    mut program: impl FnMut(&mut [Option<Plane<'_, '_, u16>>; 2], (usize, usize), &[Cell]) -> Written,
+    mut program: impl FnMut(&mut [Option<Plane<'_, '_, u16>>; 2], Shape, &[Cell]) -> Written,
 ) {
     const SZ: usize = 8;
     let (flt, pos) = (
@@ -311,8 +311,8 @@ fn register_cell_routes(
     );
     let starts = [clamped, interior].map(|pr| pr.each_ref().map(pos));
     let cells = [
-        ([0, 0], starts[0].map(|st| (st, BOUNDS)), [0; 2]),
-        ([0, SZ as u32], starts[1].map(|st| (st, BOUNDS)), [0; 2]),
+        ([0, 0], starts[0].map(|st| (st, BOUNDS))),
+        ([0, SZ as u32], starts[1].map(|st| (st, BOUNDS))),
     ];
     let fp = fingerprint(
         input.iter().flat_map(|v| v.to_le_bytes()).chain(
@@ -321,7 +321,7 @@ fn register_cell_routes(
                 .flat_map(|(cp, ..)| cp.iter().flat_map(|v| v.to_le_bytes())),
         ),
     );
-    let key = (usize::from(flt.pass_index(SZ as u32)), SZ);
+    let key = (usize::from(flt.pass_index(SZ as u32)), SZ, None);
     WordCase(
         var,
         "subpel/10/16x8/word-compound-program/two-cells",

@@ -357,21 +357,24 @@ mc_fns! {
         Ok((view, PlaneRect::new(px, py, bw, bh)?, params))
     };
 
-    fn prepare_warp_plane['a, T: ReconSample](
-        reference: ReferenceSamples<'a, T>, plane: PlaneId, (px, py, bw, bh): (usize, usize, usize, usize),
-        warp_params: [i32; 6], (sx, sy): (u32, u32), (scaling, bit_depth, offset): (PlaneScaling, splot_recon::BitDepth, ByteOffset),
-    ) -> Result<(&'a PlaneSlice<'a, T>, WarpPredictBlockParams, Option<PreparedWarpPrediction>)> => {
-        let view = match reference.settled_plane_view(plane) {
-            Some(v) => v,
-            None => reference.plane_view(plane, warp_plane_last_row(warp_params, (px, py, bw, bh), sx, sy, scaling), offset)?,
-        };
-        let params = WarpPredictBlockParams {
-            warp_params, block_x: px as i32, block_y: py as i32, subsampling_x: sx as u8, subsampling_y: sy as u8,
-            reference_scale_x: scaling.scale_x, reference_scale_y: scaling.scale_y,
-            first_x: 0, first_y: 0, last_x: view.width() as i32 - 1, last_y: view.height() as i32 - 1, bit_depth,
-        };
-        let prepared = if bw < WARPED_BLOCK_SIZE || bh < WARPED_BLOCK_SIZE || scaling.is_scaled() { None } else { PreparedWarpPrediction::with_valid_shear(&params)? };
-        Ok((view, params, prepared))
+    fn warp_plane_view['a, T: ReconSample](
+        reference: ReferenceSamples<'a, T>, plane: PlaneId, rect: (usize, usize, usize, usize),
+        warp_params: [i32; 6], (sx, sy): (u32, u32), scaling: PlaneScaling, offset: ByteOffset,
+    ) -> Result<&'a PlaneSlice<'a, T>> => {
+        reference.settled_plane_view(plane).map_or_else(|| reference.plane_view(plane, warp_plane_last_row(warp_params, rect, sx, sy, scaling), offset), Ok)
+    };
+
+    fn warp_block_params[T: ReconSample](
+        view: &PlaneSlice<'_, T>, (px, py): (usize, usize), warp_params: [i32; 6], (sx, sy): (u32, u32), scaling: PlaneScaling, bit_depth: splot_recon::BitDepth,
+    ) -> WarpPredictBlockParams => WarpPredictBlockParams {
+        warp_params, block_x: px as i32, block_y: py as i32, subsampling_x: sx as u8, subsampling_y: sy as u8,
+        reference_scale_x: scaling.scale_x, reference_scale_y: scaling.scale_y,
+        first_x: 0, first_y: 0, last_x: view.width() as i32 - 1, last_y: view.height() as i32 - 1, bit_depth,
+    };
+
+    fn valid_warp['p](params: &'p WarpPredictBlockParams, [bw, bh]: [usize; 2], scaling: PlaneScaling) -> Result<Option<PreparedWarpPrediction<'p>>> => {
+        if bw < WARPED_BLOCK_SIZE || bh < WARPED_BLOCK_SIZE || scaling.is_scaled() { return Ok(None); }
+        Ok(PreparedWarpPrediction::with_valid_shear(params)?)
     };
 
     fn predict_warp_plane[T: ReconSample](
@@ -381,8 +384,9 @@ mc_fns! {
         let dst = sink.plane_storage_size(plane)?;
         let (px, py, bw, bh) = rect.plane_rect(plane, sx, sy);
         let scaling = *reference.scaling(plane);
-        let (view, params, prepared) = prepare_warp_plane(reference, plane, (px, py, bw, bh), warp_params, (sx, sy), (scaling, sink.info().bit_depth(), offset))?;
-        let Some(prepared) = prepared else {
+        let view = warp_plane_view(reference, plane, (px, py, bw, bh), warp_params, (sx, sy), scaling, offset)?;
+        let params = warp_block_params(view, (px, py), warp_params, (sx, sy), scaling, sink.info().bit_depth());
+        let Some(prepared) = valid_warp(&params, [bw, bh], scaling)? else {
             let frame = sink.info().storage_luma_size();
             return write_plane(backend, sink, plane, PlaneRect::new(px, py, bw, bh)?, |output, stride| {
                 Ok(ext_warp_predict_block_with(backend, view, &params, [bw, bh], ext_warp_bounds(&params, rect, plane, [bw, bh], frame, scaling), ExtWarpOutput::Clipped { output, stride })?)
@@ -489,8 +493,9 @@ mc_fns! {
             subpel_predict_block_compound_intermediate_into_with(backend, view, &params, None, samples, bw)?;
             return Ok(scaling);
         };
-        let (view, params, prepared) = prepare_warp_plane(reference, plane, (px, py, bw, bh), warp, (sx, sy), (scaling, bd, offset))?;
-        if let Some(prepared) = prepared {
+        let view = warp_plane_view(reference, plane, (px, py, bw, bh), warp, (sx, sy), scaling, offset)?;
+        let params = warp_block_params(view, (px, py), warp, (sx, sy), scaling, bd);
+        if let Some(prepared) = valid_warp(&params, [bw, bh], scaling)? {
             prepared.predict_compound_into_with(backend, view, [px, py, bw, bh], samples)?;
         } else {
             ext_warp_predict_block_with(backend, view, &params, [bw, bh], ext_warp_bounds(&params, rect, plane, [bw, bh], info.storage_luma_size(), scaling), ExtWarpOutput::Compound(samples))?;

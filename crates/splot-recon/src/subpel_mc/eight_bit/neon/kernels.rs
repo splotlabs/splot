@@ -211,7 +211,7 @@ macro_rules! kernels {
         #[inline(never)]
         #[target_feature(enable = $features)]
         pub(super) fn run_program<const W: usize>(t: Neon, program: Program<'_, '_>) -> Written {
-            let Program { mut planes, geometry, filter, cells, forward } = program;
+            let Program { mut planes, geometry, filter, frame, cells, forward } = program;
             let mut written = [[0u64; 4]; 2];
             let place = |(start, bounds): CellPlacement, geometry: Geometry| {
                 let window = Window::of_filters([filter; 2], W, W, start);
@@ -219,7 +219,8 @@ macro_rules! kernels {
                 let base = window.origin(geometry, bounds).filter(|_| is_cell(W, W, horizontal, vertical))?;
                 Some((base, horizontal, vertical))
             };
-            for (index, &([row, col], placements, alone)) in cells.iter().enumerate() {
+            for (index, &([row, col], placements)) in cells.iter().enumerate() {
+                let alone = alone(&placements, W, frame);
                 let (Some(first), Some(second)) = (place(placements[0], geometry[0]), place(placements[1], geometry[1])) else {
                     if clamped_cell::<W>(t, &mut planes, (geometry, filter, forward), ([row, col], placements, alone)) {
                         for written in &mut written {
@@ -259,7 +260,7 @@ macro_rules! kernels {
             t: Neon,
             planes: &mut [Option<ProgramPlane<'_, '_>>; 2],
             (geometry, filter, forward): ([Geometry; 2], usize, i32),
-            ([row, col], placements, alone): super::super::super::cell::Cell,
+            ([row, col], placements, alone): ([u32; 2], [CellPlacement; 2], [u64; 2]),
         ) -> bool {
             let (Some(first), Some(second)) =
                 (place::<W>(filter, placements[0], geometry[0]), place::<W>(filter, placements[1], geometry[1]))

@@ -4,7 +4,7 @@
 //! Unscaled § 7.13.3.18 interpolation of 16-bit storage in word lanes.
 
 use super::block::{self, Block, Sink, Window, is_cell};
-use super::cell::{Cell, Plane, Written};
+use super::cell::{Cell, Plane, Shape, Written};
 use crate::PlaneSlice;
 use crate::format::ReconSample;
 use splot_core::simd::SimdBackend;
@@ -115,7 +115,7 @@ pub(super) fn compound_windows(
 pub(super) fn program(
     backend: SimdBackend,
     planes: &mut [Option<Plane<'_, '_, u16>>; 2],
-    shape: (usize, usize),
+    shape: Shape,
     cells: &[Cell],
     clip: (i32, u16),
 ) -> Written {

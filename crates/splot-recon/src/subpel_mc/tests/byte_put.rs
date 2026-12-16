@@ -325,11 +325,12 @@ fn exercise_compound<const CELL: bool>(
         );
     });
     let placements = [px, px + case.second_x].map(|x| ([x, py], BOUNDS));
-    let cells = [([0, 0], placements, [0; 2])];
+    let cells = [([0, 0], placements)];
     let prog = neon::Program {
         planes: [None, None],
         geometry: [GEOMETRY; 2],
         filter: usize::from(InterpolationFilter::EightTap.pass_index(bw as u32)),
+        frame: None,
         cells: &cells,
         forward: FORWARD,
     };

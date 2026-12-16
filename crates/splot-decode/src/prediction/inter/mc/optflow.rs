@@ -584,7 +584,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                     let (row, col) = (y * H, x * W);
                     let unit = [col, row, W, H];
                     let placements = place(self.cells[index], self.candidates[index], unit);
-                    if !program.push([row, col], placements, (W, cell_in.frame)) {
+                    if !program.push([row, col], placements) {
                         return false;
                     }
                 }
@@ -673,10 +673,9 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                     core::array::from_fn(|r| (unscaled_cell_start(at, cell.mvs[r], sub), bounds[r]))
                 };
                 if W == H && W <= 8 && (!RUNS || skip == [false, luma]) {
-                    let edges = (W, cell_in.frame);
-                    if !program.push([row, col], placements, edges) {
+                    if !program.push([row, col], placements) {
                         run(program, &mut outputs, pred, intermediate)?;
-                        program.push([row, col], placements, edges);
+                        program.push([row, col], placements);
                     }
                     continue;
                 }
@@ -870,12 +869,12 @@ fn run_program<T: ReconSample, const SIZE: usize>(
             Some((*views, &mut **output, *stride))
         }),
         cell_in.interp,
-        SIZE,
+        (SIZE, cell_in.frame),
         program,
         (cell_in.cwp_weight, cell_in.bit_depth),
     );
     for (plane, written) in planes.into_iter().zip(written) {
-        let Some((views, output, stride)) = plane else {
+        let Some((views, output, stride)) = plane.filter(|_| !program.all_in(&written)) else {
             continue;
         };
         let stored = |index: usize| {

@@ -10,7 +10,7 @@
 
 use super::super::CellPlacement;
 use super::super::block::{Block, Geometry, Sink, Taps, Window, is_cell};
-use super::super::cell::{Cell, Plane, Written, cover};
+use super::super::cell::{Cell, Plane, Shape, Written, alone, cover};
 use super::super::rows::{Average, Out, Prep, Put, rows, rows_mut, span, store_pair};
 use super::pairs;
 use crate::PlaneSlice;
@@ -259,6 +259,7 @@ pub(in crate::subpel_mc) struct Program<'a, 'b> {
     pub(in crate::subpel_mc) planes: [Option<ProgramPlane<'a, 'b>>; 2],
     pub(in crate::subpel_mc) geometry: [Geometry; 2],
     pub(in crate::subpel_mc) filter: usize,
+    pub(in crate::subpel_mc) frame: Option<(usize, usize)>,
     pub(in crate::subpel_mc) cells: &'a [super::super::cell::Cell],
     pub(in crate::subpel_mc) forward: i32,
 }
@@ -311,7 +312,7 @@ pub(in crate::subpel_mc) struct Programs<'a, 'b>(
 pub(in crate::subpel_mc) fn program(
     t: Neon,
     planes: &mut [Option<Plane<'_, '_, u8>>; 2],
-    (filter, size): (usize, usize),
+    (filter, size, frame): Shape,
     cells: &[Cell],
     (forward, _): (i32, u16),
 ) -> Written {
@@ -332,6 +333,7 @@ pub(in crate::subpel_mc) fn program(
         planes,
         geometry,
         filter,
+        frame,
         cells,
         forward,
     };

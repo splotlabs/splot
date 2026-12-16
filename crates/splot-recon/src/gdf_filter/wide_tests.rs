@@ -394,9 +394,9 @@ fn scratch_bytes(scratch: &ClassScratch) -> impl Iterator<Item = u8> + '_ {
     scratch
         .grads
         .iter()
+        .flat_map(|chunk| chunk.0)
         .flatten()
-        .flatten()
-        .flat_map(|v| v.to_le_bytes())
+        .flat_map(u16::to_le_bytes)
         .chain(
             scratch
                 .errors
@@ -424,7 +424,7 @@ fn tile_case<T: GdfSample + ReconSample>(depth: BitDepth, width: usize, cold: bo
     let initial = initial_output::<T, TILE_OUTPUT>(&block);
     let mut output = Aligned(initial.0);
     let mut scratch = ClassScratch {
-        grads: vec![Default::default(); 2 * ((width >> 1).div_ceil(8) + 1)],
+        grads: vec![GradChunk::default(); 2 * ((width >> 1).div_ceil(8) + 1)],
         errors: vec![0; 2 * width.next_multiple_of(16)],
         ..Default::default()
     };

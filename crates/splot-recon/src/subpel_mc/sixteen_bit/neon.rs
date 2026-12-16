@@ -10,7 +10,7 @@
 
 use super::super::CellPlacement;
 use super::super::block::{Block, Geometry, Sink, Taps, Window};
-use super::super::cell::{Cell, Plane, Written, cover, fullpel_u16_simd};
+use super::super::cell::{Cell, Plane, Shape, Written, alone, cover, fullpel_u16_simd};
 use super::super::eight_bit::neon::{Reads, Sums, neon_tap_sums, reads, slide, sums32};
 use super::super::rows::{self, Average, Out, Prep, Put, rows_mut};
 use crate::PlaneSlice;
@@ -54,7 +54,7 @@ pub(super) fn compound_windows(
 pub(super) fn program(
     t: Neon,
     planes: &mut [Option<Plane<'_, '_, u16>>; 2],
-    shape: (usize, usize),
+    shape: Shape,
     cells: &[Cell],
     clip: (i32, u16),
 ) -> Written {
@@ -197,15 +197,15 @@ fearless_simd::kernel!(
         t: Neon,
         planes: &mut [Option<ProgramPlane<'_, '_>>; 2],
         geometry: [Geometry; 2],
-        shape: (usize, usize),
+        shape: Shape,
         cells: &[Cell],
         clip: (i32, u16),
     ) -> Written {
-        let (filter, size) = shape;
+        let (filter, size, frame) = shape;
         if size == 4 {
-            run_program::<4>(t, planes, geometry, filter, cells, clip)
+            run_program::<4>(t, planes, geometry, (filter, frame), cells, clip)
         } else {
-            run_program::<8>(t, planes, geometry, filter, cells, clip)
+            run_program::<8>(t, planes, geometry, (filter, frame), cells, clip)
         }
     }
 );
@@ -273,13 +273,14 @@ fn run_program<const W: usize>(
     t: Neon,
     planes: &mut [Option<ProgramPlane<'_, '_>>; 2],
     geometry: [Geometry; 2],
-    filter: usize,
+    (filter, frame): (usize, Option<(usize, usize)>),
     cells: &[Cell],
     (forward, max): (i32, u16),
 ) -> Written {
     let mut written = [[0u64; 4]; 2];
     let max = vdupq_n_u16(max);
-    for (index, &([row, col], placements, alone)) in cells.iter().enumerate() {
+    for (index, &([row, col], placements)) in cells.iter().enumerate() {
+        let alone = alone(&placements, W, frame);
         let (Some(a), Some(b)) = (
             place::<W>(filter, placements[0], geometry[0]),
             place::<W>(filter, placements[1], geometry[1]),

@@ -3,11 +3,9 @@
 
 //! The eight-bit unscaled § 7.13.3.18 interpolation of `super` in AVX2 lanes.
 
-use super::super::block::{Block, Sink, Taps, Window};
-use super::super::cell::{Cell, Plane, Written};
+use super::super::block::{Block, Sink, Taps};
 use super::super::rows::{self, Average, Out, Prep, Put};
 use super::pairs;
-use crate::PlaneSlice;
 use core::arch::x86_64::*;
 use fearless_simd::{Avx2, SimdBase, SimdFrom, i16x8, i16x16, u8x16, u8x32};
 
@@ -135,13 +133,10 @@ pub(super) fn put_pair(
     blocks: [&Block<'_, u8>; 2],
     outputs: [(&mut [u8], usize); 2],
 ) -> bool {
-    if !fits(blocks[0]) || !fits(blocks[1]) {
-        return false;
-    }
-    for (block, (output, stride)) in blocks.into_iter().zip(outputs) {
-        let _ = put(t, block, output, stride);
-    }
-    true
+    blocks
+        .into_iter()
+        .zip(outputs)
+        .all(|(block, (output, stride))| put(t, block, output, stride))
 }
 
 pub(super) fn compound_cell<const P: usize>(
@@ -150,16 +145,13 @@ pub(super) fn compound_cell<const P: usize>(
     forward: i32,
     outputs: [(&mut [u8], usize); P],
 ) -> bool {
-    let mut handled = true;
-    for (blocks, (output, stride)) in pairs.into_iter().zip(outputs) {
-        let size = blocks[0].w;
-        if !cell::compound(t, blocks, size, forward, &mut *output, stride)
-            && !compound_fullpel(t, blocks, forward, output, stride)
-        {
-            handled = false;
-        }
-    }
-    handled
+    pairs
+        .into_iter()
+        .zip(outputs)
+        .all(|(blocks, (output, stride))| {
+            cell::compound(t, blocks, blocks[0].w, forward, &mut *output, stride)
+                || compound_fullpel(t, blocks, forward, output, stride)
+        })
 }
 
 pub(super) fn compound_fullpel(
@@ -171,6 +163,17 @@ pub(super) fn compound_fullpel(
 ) -> bool {
     if !fits(blocks[0]) || !fits(blocks[1]) {
         return false;
+    }
+    let still = blocks
+        .iter()
+        .all(|b| b.horizontal.is_none() && b.vertical.is_none());
+    if still && forward == 8 && blocks[0].w >= 16 {
+        if blocks[0].w < 32 {
+            still_average16(t, blocks, output, stride);
+        } else {
+            still_average32(t, blocks, output, stride);
+        }
+        return true;
     }
     let len = blocks[0].w * blocks[0].h;
     if len <= 64 {
@@ -189,38 +192,10 @@ pub(super) fn compound_strips<const P: usize>(
     forward: i32,
     outputs: [(&mut [u8], usize); P],
 ) -> bool {
-    if !pairs
-        .iter()
-        .all(|blocks| fits(blocks[0]) && fits(blocks[1]))
-    {
-        return false;
-    }
-    for (blocks, (output, stride)) in pairs.into_iter().zip(outputs) {
-        let _ = compound_fullpel(t, blocks, forward, output, stride);
-    }
-    true
-}
-
-pub(super) fn compound_windows(
-    t: Avx2,
-    views: [&PlaneSlice<'_, u8>; 2],
-    windows: &[Window; 2],
-    bounds: [[i32; 4]; 2],
-    forward: i32,
-    output: &mut [u8],
-    stride: usize,
-) -> bool {
-    cell::compound_windows(t, views, windows, bounds, forward, output, stride)
-}
-
-pub(super) fn program(
-    t: Avx2,
-    planes: &mut [Option<Plane<'_, '_, u8>>; 2],
-    shape: (usize, usize),
-    cells: &[Cell],
-    clip: (i32, u16),
-) -> Written {
-    cell::program(t, planes, shape, cells, clip)
+    pairs
+        .into_iter()
+        .zip(outputs)
+        .all(|(blocks, (output, stride))| compound_fullpel(t, blocks, forward, output, stride))
 }
 
 const fn pair_shuffles(half_rows: bool) -> [[u8; 32]; 4] {
@@ -343,6 +318,44 @@ fearless_simd::kernel!(
         );
     }
 );
+
+macro_rules! still_average {
+    ($name:ident, $n:literal, $lanes:ident, $mean:ident) => {
+        fearless_simd::kernel!(
+            /// Stores the rounded mean of the samples of two `blocks`, at least one vector wide, in strips of that vector.
+            #[inline]
+            fn $name(t: Avx2, blocks: [&Block<'_, u8>; 2], output: &mut [u8], stride: usize) {
+                let (w, h) = (blocks[0].w, blocks[0].h);
+                let mean = |a: &[u8], b: &[u8], target: &mut [u8]| {
+                    let (a, b) = (a.first_chunk::<$n>(), b.first_chunk::<$n>());
+                    if let (Some(a), Some(b), Some(slot)) = (a, b, target.first_chunk_mut::<$n>()) {
+                        let [a, b] = [a, b].map(|row| $lanes::load_array_ref(t, row).into());
+                        $lanes::<Avx2>::simd_from(t, $mean(a, b)).store_array(slot);
+                    }
+                };
+                for col in (0..w).step_by($n).map(|col| col.min(w - $n)) {
+                    let [first, second] = blocks.map(|block| {
+                        let span = rows::span(block.stride, h)?;
+                        rows::rows(block.source, block.origin + col, span, $n)
+                    });
+                    let targets = rows::rows_mut(output, col, stride, $n, h);
+                    let (Some((a, last_a)), Some((b, last_b)), Some((targets, target))) =
+                        (first, second, targets)
+                    else {
+                        return;
+                    };
+                    for ((a, b), target) in a.zip(b).zip(targets) {
+                        mean(a, b, target);
+                    }
+                    mean(last_a, last_b, target);
+                }
+            }
+        );
+    };
+}
+
+still_average!(still_average16, 16, u8x16, _mm_avg_epu8);
+still_average!(still_average32, 32, u8x32, _mm256_avg_epu8);
 
 #[inline]
 #[target_feature(enable = "avx2")]
@@ -871,7 +884,7 @@ mod tests {
         let words: Vec<u16> = input.iter().copied().map(u16::from).collect();
         let mut p = full_pel_params(InterpolationFilter::Bilinear, 4, 4, 3, 4, 12, 16);
         (p.start_x, p.start_y) = (p.start_x + 320, p.start_y + 640);
-        let win = Window::new(p.interp, 4, 4, [p.start_x, p.start_y]);
+        let win = crate::subpel_mc::block::Window::new(p.interp, 4, 4, [p.start_x, p.start_y]);
         let blk = win.block(
             &input,
             12,

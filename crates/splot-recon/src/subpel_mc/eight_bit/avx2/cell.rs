@@ -6,7 +6,7 @@
 use super::{Horizontal, SKIPPED, load16, store_rows};
 use crate::PlaneSlice;
 use crate::subpel_mc::block::{Block, Geometry, PASSES, Passes, Taps, Window, is_cell, reach};
-use crate::subpel_mc::cell::{Cell, Plane, Written, cover};
+use crate::subpel_mc::cell::{Cell, Plane, Shape, Written, alone, cover};
 use crate::subpel_mc::{
     BILINEAR, CellPlacement, NUM_FILTER_TYPES, NUM_PHASES, SCALE_SUBPEL_BITS, SUBPEL_MASK,
 };
@@ -322,23 +322,24 @@ fearless_simd::kernel!(
     pub(in crate::subpel_mc) fn program(
         t: Avx2,
         planes: &mut [Option<Plane<'_, '_, u8>>; 2],
-        shape: (usize, usize),
+        shape: Shape,
         cells: &[Cell],
         clip: (i32, u16),
     ) -> Written {
-        let (filter, size) = shape;
+        let (filter, size, frame) = shape;
+        let key = (filter, frame);
         if let (4, [Some(u), Some(v)]) = (size, &mut *planes) {
-            return run_program::<4, 1, 2>(t, [u, v], filter, cells, clip.0);
+            return run_program::<4, 1, 2>(t, [u, v], key, cells, clip.0);
         }
         planes.each_mut().map(|plane| match (size, plane) {
-            (4, Some(p)) => run_program::<4, 1, 1>(t, [p], filter, cells, clip.0)[0],
-            (8, Some(p)) => run_program::<8, 4, 1>(t, [p], filter, cells, clip.0)[0],
+            (4, Some(p)) => run_program::<4, 1, 1>(t, [p], key, cells, clip.0)[0],
+            (8, Some(p)) => run_program::<8, 4, 1>(t, [p], key, cells, clip.0)[0],
             _ => [0; 4],
         })
     }
 );
 
-/// One reference of a program cell: its passes, the first column and row they read, and the index of that sample if the plane and its bounds hold the whole window.
+/// One reference of a program cell: its passes, the first column and row they read, and the index of that sample if the plane, the implicit-mask frame and the bounds hold the whole window.
 type CellWindow = ([Option<&'static Taps>; 2], [i32; 2], Option<usize>);
 
 #[expect(clippy::inline_always, reason = "per program cell")]
@@ -347,6 +348,7 @@ fn cell_windows<const W: usize>(
     t: Avx2,
     passes: &'static Passes,
     geometry: &[Geometry; 2],
+    [near, far]: [[i32; 2]; 2],
     &[(first, a), (second, b)]: &[CellPlacement; 2],
 ) -> [CellWindow; 2] {
     let lanes = |x: [i32; 2], y: [i32; 2]| i32x4::load_array(t, [x[0], x[1], y[0], y[1]]);
@@ -359,7 +361,6 @@ fn cell_windows<const W: usize>(
     let at = starts >> SCALE_SUBPEL_BITS;
     let low = at - read(passes.reach[0]);
     let high = at + read(passes.reach[1]) + (W as i32 - 1);
-    let [near, far] = geometry.map(|[_, width, rows, _]| [width as i32 - 1, rows as i32 - 1]);
     let from = lanes([a[0], a[1]], [b[0], b[1]]).max(0);
     let to = lanes([a[2], a[3]], [b[2], b[3]]).min(lanes(near, far));
     let outside = (from.simd_gt(low) | high.simd_gt(to)).to_bitmask();
@@ -381,7 +382,7 @@ fn cell_windows<const W: usize>(
 fn run_program<const W: usize, const G: usize, const N: usize>(
     t: Avx2,
     mut planes: [&mut Plane<'_, '_, u8>; N],
-    filter: usize,
+    (filter, frame): (usize, Option<(usize, usize)>),
     cells: &[Cell],
     forward: i32,
 ) -> [[u64; 4]; N] {
@@ -395,8 +396,10 @@ fn run_program<const W: usize, const G: usize, const N: usize>(
         return written;
     }
     let passes = &PASSES[filter % NUM_FILTER_TYPES];
-    for (index, &([row, col], placements, alone)) in cells.iter().enumerate() {
-        let windows = cell_windows::<W>(t, passes, &geometry, &placements);
+    let (fw, fh) = frame.unwrap_or((usize::MAX, usize::MAX));
+    let limits = geometry.map(|[_, w, rows, _]| [w.min(fw) as i32 - 1, rows.min(fh) as i32 - 1]);
+    for (index, &([row, col], placements)) in cells.iter().enumerate() {
+        let windows = cell_windows::<W>(t, passes, &geometry, limits, &placements);
         let reads = |r: usize, stride: u32| match windows[r].2 {
             Some(base) => Some(Reads::in_place(base as u32, stride)),
             None => clamped(t, windows[r].1, &geometry[r], placements[r].1, stride),
@@ -408,7 +411,13 @@ fn run_program<const W: usize, const G: usize, const N: usize>(
             let [h, v] = windows[r].0;
             groups::<W, G, false, N>(t, sources[r], reads, h, v)
         };
-        let (a, b) = (predict(0, &first), predict(1, &second));
+        let (mut a, mut b) = (predict(0, &first), predict(1, &second));
+        if windows.iter().any(|window| window.2.is_none()) {
+            let alone = alone(&placements, W, frame);
+            for (a, b) in a.iter_mut().zip(&mut b) {
+                [*a, *b] = cover::<_, i16x16<_>, _, G>(t, [*a, *b], alone);
+            }
+        }
         for ((plane, written), (a, b)) in planes
             .iter_mut()
             .zip(&mut written)
@@ -424,7 +433,6 @@ fn run_program<const W: usize, const G: usize, const N: usize>(
             ) else {
                 continue;
             };
-            let [a, b] = cover::<_, i16x16<_>, _, G>(t, [a, b], alone);
             store_average!(t, W, [a, b], forward, output, out_stride);
             written[index / 64 % 4] |= 1 << (index % 64);
         }

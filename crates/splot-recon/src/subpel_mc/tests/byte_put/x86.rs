@@ -132,8 +132,8 @@ pub(super) fn cells(
             )
         },
     );
-    let cells = [([0, 0], starts.map(|start| (start, BOUNDS)), [0; 2])];
-    let key = (usize::from(flt.pass_index(u32::from(wins[0].w))), bw);
+    let cells = [([0, 0], starts.map(|start| (start, BOUNDS)))];
+    let key = (usize::from(flt.pass_index(u32::from(wins[0].w))), bw, None);
     clamped.measure(
         "cell-program",
         ("avx2", "subpel.cell-program.avx2", false),

@@ -252,7 +252,7 @@ fn block_entries_and_cells_match_oracle() {
     check_block::<u8>(BitDepth::Eight);
     check_block::<u16>(BitDepth::Ten);
     let mut full = CompoundCells::default();
-    while full.push([0, 0], [([0; 2], [0; 4]); 2], (4, None)) {}
+    while full.push([0, 0], [([0; 2], [0; 4]); 2]) {}
     assert_eq!(full.len(), 256);
     let view = PlaneSlice::from_contiguous(&[7u8; 1280], 40, 32).unwrap();
     let pl = ([8 << 10, 8 << 10], [0, 0, 39, 31]);
@@ -441,12 +441,10 @@ fn check_reg<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth) {
         let view = PlaneSlice::from_contiguous(&src, rw, rh).unwrap();
         for flt in FILTERS {
             for sz in [4usize, 8] {
-                let frames = [None, Some((19, 17))];
-                for (fwd, frame) in [-4i16, 8, 16, 20]
-                    .iter()
-                    .flat_map(|&w| frames.map(|f| (w, f)))
-                {
-                    let (st, mut prog) = (4 * sz, CompoundCells::default());
+                for case in 0..12 {
+                    let frame = [None, Some((19, 17)), Some((rw + 1, rh + 1))][case % 3];
+                    let (fwd, st) = ([-4i16, 8, 16, 20][case / 3], 4 * sz);
+                    let mut prog = CompoundCells::default();
                     let (mut want, mut got) =
                         (vec![T::default(); st * st], vec![T::default(); st * st]);
                     for idx in 0..8usize {
@@ -482,13 +480,13 @@ fn check_reg<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth) {
                             want[(row + i / sz) * st + col + i % sz] =
                                 T::try_from_u16(val).unwrap();
                         }
-                        assert!(prog.push([row, col], pls, (sz, frame)));
+                        assert!(prog.push([row, col], pls));
                     }
                     let m = subpel_compound_cells_with(
                         crate::test_backend(),
                         [Some(([&view; 2], &mut got, st)), None],
                         flt,
-                        sz,
+                        (sz, frame),
                         &mut prog,
                         (fwd, bd),
                     )[0];
