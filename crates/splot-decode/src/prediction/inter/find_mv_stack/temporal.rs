@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use fearless_simd::{Simd, f32x4, i32x4, prelude::*, u8x16, u32x4};
 use splot_core::headers::frame::{RESTRICTED_ORDER_HINT, ReferenceOrder, ReferenceOrderEntry};
+use splot_core::simd::SimdBackend;
 use splot_recon::math::{round2_signed, round2_signed_i32};
 use std::ops::Range;
 use std::sync::Arc;
@@ -48,16 +50,8 @@ const DIV_MULT: [i32; 32] = [
 
 /// One 8x8 unit of a motion field: `ref0, row0, col0, ref1, row1, col1`.
 pub type StoredTemporalCell = [u8; 6];
-/// The compressed form of every component a motion field stores, from `-REFMVS_LIMIT`.
-static COMPRESSED_TMVP: [u8; 2 * REFMVS_LIMIT as usize + 1] = {
-    let mut table = [0; 2 * REFMVS_LIMIT as usize + 1];
-    let mut index = 0;
-    while index < table.len() {
-        table[index] = compress_tmvp_component(index as i32 - REFMVS_LIMIT) as u8;
-        index += 1;
-    }
-    table
-};
+/// The half of a cell without a reference: its list has no motion.
+const NO_REFERENCE: [u8; 2] = [INVALID_TEMPORAL_REF, 2];
 const STORED_EMPTY: StoredTemporalCell = [INVALID_TEMPORAL_REF, 0, 0, INVALID_TEMPORAL_REF, 0, 0];
 pub(crate) type RefOrderHints = crate::reference::buffer::RefSlots<Option<u32>>;
 type PreparedProjections<'a> = splot_core::tile::InlineVec<
@@ -88,9 +82,12 @@ pub_structs! {
     /// A reference as the motion field names it: its order hint, and the first list that has the same one.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct StoredRef { order_hint: u32, slot: u8 }
-    /// The references a block's motion is stored under.
-    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-    pub struct TemporalRefs { slots: [Option<u8>; 2], swap: bool }
+    /// The references a block's motion is stored under: the `[slot, list]` that fills each half of a cell.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct TemporalRefs { halves: [[u8; 2]; 2] }
+    /// A row of units on its way into records, with the run of equal cells at its end.
+    #[derive(Debug)]
+    pub struct TemporalRecordRow<'a> { records: &'a mut Vec<TemporalMotionBlock>, run: TemporalMotionBlock }
     /// Past/future reference pair for TIP temporal projection.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct TipReferencePair {
@@ -396,22 +393,31 @@ impl TemporalRefs {
         pub(crate) fn new(current_order_hint: u32, refs: [Option<StoredRef>; 2]) -> Self => {
             let hint = |h: u32| i32::try_from(h).unwrap_or(i32::MAX);
             let swap = matches!(refs, [Some(a), Some(b)] if temporal_lists_swap(hint(a.order_hint), hint(b.order_hint), hint(current_order_hint)));
-            Self { slots: refs.map(|r| r.map(|r| r.slot)), swap }
+            let [a, b] = [0, 1].map(|half| { let list = half ^ u8::from(swap); refs[usize::from(list)].map(|r| [r.slot, list]) });
+            Self { halves: [a.or(b), b.or(a)].map(|half| half.unwrap_or(NO_REFERENCE)) }
         };
-        pub(crate) fn only(self, list: usize) -> Self => Self { slots: [self.slots[list], None], swap: false };
-        /// The stored cell of a unit with motion `mvs`: a list without a reference or beyond the stored range takes the other list's place.
+        /// These references with the motion of `list` in both halves.
+        pub(crate) fn only(self, list: u8) -> Self => Self { halves: [self.halves.into_iter().find(|half| half[1] == list).unwrap_or(NO_REFERENCE); 2] };
+        /// The stored cell of a unit without motion.
+        pub(crate) const fn still(self) -> StoredTemporalCell => [self.halves[0][0], 0, 0, self.halves[1][0], 0, 0];
+        /// The stored cell of a unit with motion `mvs`: a list beyond the stored range leaves both halves to the other one.
         #[inline(always)]
-        fn cell(self, mvs: [MotionVector; 2]) -> StoredTemporalCell => {
-            let part = |v: i32| COMPRESSED_TMVP.get((v + REFMVS_LIMIT) as usize).copied();
-            let list = |i: usize| Some(u32::from_le_bytes([self.slots[i]?, part(mvs[i].row)?, part(mvs[i].col)?, 0]));
-            let (first, second) = match (list(0), list(1)) {
-                (Some(a), Some(b)) if self.swap => (b, a),
-                (Some(a), Some(b)) => (a, b),
-                (Some(only), None) | (None, Some(only)) => (only, only),
-                (None, None) => return STORED_EMPTY,
-            };
-            (u64::from(second) << 24 | u64::from(first)).to_le_bytes().first_chunk().copied().unwrap_or(STORED_EMPTY)
+        pub(crate) fn cell[S: Simd](self, simd: S, mvs: [MotionVector; 2]) -> StoredTemporalCell => {
+            let lanes = i32x4::from_slice(simd, &[mvs[0].row, mvs[0].col, mvs[1].row, mvs[1].col]);
+            let size = lanes.abs();
+            let beyond = size.simd_gt(REFMVS_LIMIT).to_bitmask();
+            let refs = if beyond == 0 { self } else { [0, 1].into_iter().filter(|list| beyond >> (2 * list) & 3 != 0).fold(self, |refs, list| refs.only(1 - list)) };
+            // From 16 up, a float holds the shift and the four bits below the leading one side by side.
+            let size = ((size.to_float::<f32x4<S>>().bitcast::<i32x4<S>>() >> 19) - ((127 + 3) << 4)).max(size.min(15));
+            let sign = lanes >> 31;
+            let bytes = ((size ^ sign) - sign).bitcast::<u8x16<S>>().swizzle_dyn(u8x16::from_fn(simd, |lane| lane as u8 * 4 % 16));
+            let [bytes, ..] = <[u32; 4]>::from(bytes.bitcast::<u32x4<S>>());
+            let half = |[slot, list]: [u8; 2]| u64::from(slot) | (u64::from(bytes) >> (16 * u32::from(list)) & 0xffff) << 8;
+            let [r0, y0, x0, r1, y1, x1, ..] = (half(refs.halves[0]) | half(refs.halves[1]) << 24).to_le_bytes();
+            [r0, y0, x0, r1, y1, x1]
         };
+        #[cfg(test)]
+        pub(crate) fn stored(self, mvs: [MotionVector; 2]) -> StoredTemporalCell => crate::test_support::with_auto_backend!(b => splot_core::with_simd!(b, simd => self.cell(simd, mvs)));
     }
 }
 
@@ -419,43 +425,45 @@ impl TemporalMotionBlock {
     fms_fns! {
         /// The `(row, column)` of the record's top-left 8x8 unit.
         pub fn origin8(&self) -> (usize, usize) => (usize::from(self.rows8[0]), usize::from(self.cols8[0]));
-        /// The 8x8 units that `len` mode-info units from `start` fill before `limit`.
-        #[inline(always)]
-        pub(crate) fn units8(start: usize, len: usize, limit: usize) -> [u16; 2] => {
-            let first = start >> 1;
-            [first as u16, (first + (start + len).min(limit).saturating_sub(start).div_ceil(2)) as u16]
-        };
-        /// The record of the 8x8 units `rows8` x `cols8`.
-        #[inline(always)]
-        pub(crate) fn of_units(rows8: [u16; 2], cols8: [u16; 2], refs: TemporalRefs, mvs: [MotionVector; 2]) -> Self => Self { rows8, cols8, cell: refs.cell(mvs) };
-        /// The record of the mode-info rectangle `[row, col, n4w, n4h]` with one motion throughout, in a frame of `(rows, cols)`.
+        /// The 8x8 units that `len` mode-info units from `start` touch; those beyond the frame are dropped when the record is stored.
+        const fn units8(start: usize, len: usize) -> [u16; 2] => [(start >> 1) as u16, ((start >> 1) + len.div_ceil(2)) as u16];
+        /// The record of the mode-info rectangle `[row, col, n4w, n4h]` with one cell throughout.
         #[inline]
-        pub(crate) fn new([row, col, n4w, n4h]: [usize; 4], (mi_rows, mi_cols): (usize, usize), refs: TemporalRefs, mvs: [MotionVector; 2]) -> Self =>
-            Self::of_units(Self::units8(row, n4h, mi_rows), Self::units8(col, n4w, mi_cols), refs, mvs);
+        pub(crate) const fn new([row, col, n4w, n4h]: [usize; 4], cell: StoredTemporalCell) -> Self => Self { rows8: Self::units8(row, n4h), cols8: Self::units8(col, n4w), cell };
         /// A record that empties the units of `rect`.
-        pub fn clear(rect: [usize; 4], mi_dims: (usize, usize)) -> Self => Self::new(rect, mi_dims, TemporalRefs::default(), [MotionVector::ZERO; 2]);
+        pub const fn clear(rect: [usize; 4]) -> Self => Self::new(rect, STORED_EMPTY);
         /// Appends the records of the block at `rect`: one, or with a warp model those of its 8x8 units.
-        pub fn append(records: &mut Vec<Self>, rect: [usize; 4], mi_dims: (usize, usize), refs: TemporalRefs, mvs: [MotionVector; 2], warp: [Option<[i32; 6]>; 2]) => {
-            let whole = Self::new(rect, mi_dims, refs, mvs);
-            if warp == [None, None] { records.push(whole); return; }
-            let first = records.len();
-            for (i8, row8) in (whole.rows8[0]..whole.rows8[1]).enumerate() {
-                let mut walks = warp.map(|w| w.map(|params| WarpSubMvWalk::new(params, rect[0], rect[1], i8)));
-                for col8 in whole.cols8[0]..whole.cols8[1] {
+        pub fn append(backend: SimdBackend, records: &mut Vec<Self>, rect: [usize; 4], refs: TemporalRefs, mvs: [MotionVector; 2], warp: [Option<[i32; 6]>; 2]) => splot_core::with_simd!(backend, simd => {
+            if warp == [None, None] { records.push(Self::new(rect, refs.cell(simd, mvs))); return; }
+            let [row, col, n4w, n4h] = rect;
+            for i8 in 0..n4h.div_ceil(2) {
+                let mut walks = warp.map(|w| w.map(|params| WarpSubMvWalk::new(params, row, col, i8)));
+                let mut units = TemporalRecordRow::new(records, [row + i8 * 2, col, 2]);
+                for _ in 0..n4w.div_ceil(2) {
                     let [a, b] = walks.each_mut();
-                    let unit = [a.as_mut().map_or(mvs[0], WarpSubMvWalk::next), b.as_mut().map_or(mvs[1], WarpSubMvWalk::next)];
-                    Self::push_merged(records, first, Self::of_units([row8, row8 + 1], [col8, col8 + 1], refs, unit));
+                    units.push(1, refs.cell(simd, [a.as_mut().map_or(mvs[0], WarpSubMvWalk::next), b.as_mut().map_or(mvs[1], WarpSubMvWalk::next)]));
                 }
+                units.finish();
             }
-        };
-        /// Appends `record`, or widens the last record past `first` when the two store one run.
-        #[inline]
-        pub(crate) fn push_merged(records: &mut Vec<Self>, first: usize, record: Self) => {
-            match records.get_mut(first..).and_then(<[Self]>::last_mut) {
-                Some(last) if last.cell == record.cell && last.rows8 == record.rows8 && last.cols8[1] == record.cols8[0] => last.cols8[1] = record.cols8[1],
-                _ => records.push(record),
+        });
+    }
+}
+
+impl<'a> TemporalRecordRow<'a> {
+    fms_fns! {
+        /// The units of the `n4h` mode-info rows from `row`, starting at column `col`.
+        pub(crate) fn new(records: &'a mut Vec<TemporalMotionBlock>, [row, col, n4h]: [usize; 3]) -> Self => Self { records, run: TemporalMotionBlock::new([row, col, 0, n4h], STORED_EMPTY) };
+        /// Adds `units8` columns of 8x8 units that store `cell`.
+        #[inline(always)]
+        pub(crate) fn push(&mut self, units8: usize, cell: StoredTemporalCell) => {
+            if cell != self.run.cell {
+                self.finish();
+                (self.run.cols8[0], self.run.cell) = (self.run.cols8[1], cell);
             }
+            self.run.cols8[1] += units8 as u16;
         };
+        /// Appends the last run.
+        pub(crate) fn finish(&mut self) => if self.run.cols8[0] != self.run.cols8[1] { self.records.push(self.run); };
     }
 }
 
@@ -1030,6 +1038,7 @@ fms_fns! {
         row: cand.row.saturating_add(dst.row).saturating_sub(ct.row).clamp(-MV_LIMIT, MV_LIMIT),
         col: cand.col.saturating_add(dst.col).saturating_sub(ct.col).clamp(-MV_LIMIT, MV_LIMIT),
     };
+#[cfg(test)]
     const fn compress_tmvp_component(v: i32) -> i32 => {
         let a = v.unsigned_abs();
         let sl = 27u32.saturating_sub(a.leading_zeros());

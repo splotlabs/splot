@@ -76,7 +76,6 @@ inter_structs! {
         pub(super) temporal_context: &'a TemporalMvContext, pub(super) sequence: &'a SequenceHeader,
         pub(super) core: &'a FrameHeaderCore, pub(super) luma_use_tcq: bool,
         pub(super) residual_use_ddt: bool, pub(super) bit_depth: BitDepth,
-        pub(super) mi_dims: (usize, usize),
         pub(super) tip: core::cell::OnceCell<tip::TipFramePlan>,
     }
 }
@@ -87,13 +86,13 @@ impl<'a, T: ReconSample> ReconShared<'a, T> {
         pub(super) fn new(
             tile_offset: ByteOffset, temporal_context: &'a TemporalMvContext,
             reference: &'a InterReferenceState<T>, (ref_frame_idx, ref_facts): (&'a [u32], &'a FrameRefFacts),
-            sequence: &'a SequenceHeader, core: &'a FrameHeaderCore, mi_dims: (usize, usize),
+            sequence: &'a SequenceHeader, core: &'a FrameHeaderCore,
             luma_use_tcq: bool, residual_use_ddt: bool, bit_depth: BitDepth,
         ) -> Self => Self {
             tile_offset, reference, ref_frame_idx, ref_facts,
             held: super::super::hold_row_references(reference, (ref_frame_idx, ref_facts), |_| true),
             temporal_context, sequence, core, luma_use_tcq, residual_use_ddt, bit_depth,
-            mi_dims, tip: core::cell::OnceCell::new(),
+            tip: core::cell::OnceCell::new(),
         };
         fn tip(&self, info: DecodedFrameInfo) -> Result<&tip::TipFramePlan> => {
             if let Some(plan) = self.tip.get() { return Ok(plan); }
@@ -210,7 +209,7 @@ impl InterReconCommand {
             _ => None,
         };
         fn append_records[T: ReconSample](&self, backend: splot_core::simd::SimdBackend, records: &mut Vec<TemporalMotionBlock>, shared: &ReconShared<'_, T>, motion: Option<&mc::RefinedUnits>) -> Result<()> =>
-            append_temporal_motion(backend, records, shared.ref_facts, &self.placed, motion, shared.mi_dims);
+            append_temporal_motion(backend, records, shared.ref_facts, &self.placed, motion);
     }
 }
 

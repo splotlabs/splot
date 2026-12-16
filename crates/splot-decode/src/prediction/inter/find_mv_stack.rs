@@ -126,8 +126,8 @@ pub use temporal::{
     MotionFieldLayout, OrderHintMvContext, OwnedTrajectoryFields, OwnedTrajectoryScratch,
     StoredRef, StoredTemporalCell, TemporalBandPlan, TemporalMotionBand, TemporalMotionBlock,
     TemporalMotionField, TemporalMotionFieldMetadata, TemporalMvContext, TemporalMvView,
-    TemporalProjectionConfig, TemporalRefs, TipReferencePair, restricted_reference_mask,
-    tip_reference_pair_from_hints,
+    TemporalProjectionConfig, TemporalRecordRow, TemporalRefs, TipReferencePair,
+    restricted_reference_mask, tip_reference_pair_from_hints,
 };
 pub use warp_bank::{WarpParamBank, WarpParamStack};
 

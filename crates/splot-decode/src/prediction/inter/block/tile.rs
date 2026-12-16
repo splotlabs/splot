@@ -210,7 +210,7 @@ impl<'a, T: ReconSample> TileDecodeContext<'a, T> {
     inter_fns! {
         fn recon(&self, tile_offset: ByteOffset, temporal: &'a TemporalMvContext) -> deferred_recon::ReconShared<'a, T> => deferred_recon::ReconShared::new(
             tile_offset, temporal, self.reference, (self.ref_frame_idx, &self.params.ref_facts),
-            self.sequence, self.core, (self.params.mi_rows, self.params.mi_cols), self.params.luma_use_tcq, self.params.residual_use_ddt, self.params.bit_depth,
+            self.sequence, self.core, self.params.luma_use_tcq, self.params.residual_use_ddt, self.params.bit_depth,
         );
         fn parse(&self) -> TileParseContext<'a> =>
             self.params.parse_context(self.sequence, self.core, super::super::previous_segment_handle(self.core, self.reference));
@@ -537,12 +537,12 @@ impl ReconRowEntry {
         pub(super) fn slot['a](&self, slots: &'a [LeafSlot]) -> Option<&'a LeafSlot> => slots.get(self.slot_index()?);
         pub(super) fn slot_mut['a](&self, slots: &'a mut [LeafSlot]) -> Option<&'a mut LeafSlot> => slots.get_mut(self.slot_index()?);
         pub(super) fn temporal_clear_record(
-            &self, origin: [usize; 2], slots: &[LeafSlot], mi_dims: (usize, usize),
+            &self, origin: [usize; 2], slots: &[LeafSlot],
         ) -> Option<TemporalMotionBlock> => {
             if !matches!(self.state, EntryState::Intra(_)) && !matches!(self.slot(slots), Some(LeafSlot::Intrabc(_))) { return None; }
             let (mi_row, mi_col, n4w, n4h) = self.publication.luma_tree_block(origin)?;
             if (mi_row | mi_col | n4w | n4h) & 1 == 0 { return None; }
-            Some(TemporalMotionBlock::clear([mi_row, mi_col, n4w, n4h], mi_dims))
+            Some(TemporalMotionBlock::clear([mi_row, mi_col, n4w, n4h]))
         };
     }
 }
@@ -825,7 +825,7 @@ inter_fns! {
         let surface = &mut CurrentFrameSurface::OwnedRect(rect);
         let info = surface.info();
         let shared = context.recon(tile_offset, temporal);
-        let TileWalkParams { mi_rows, mi_cols, sb_h4, record_motion, .. } = *context.params;
+        let TileWalkParams { sb_h4, record_motion, .. } = *context.params;
         'superblocks: for superblock in &mut row.superblocks {
             let entry_start = superblock.entries.start;
             let Some(entries) = row.entries.get_mut(superblock.entries.clone()) else { break; };
@@ -833,7 +833,7 @@ inter_fns! {
             for (offset, entry) in entries.iter_mut().enumerate() {
                 let Some(LeafSlot::Inter(command)) = entry.slot(&row.slots) else {
                     if record_motion
-                        && let Some(clear) = entry.temporal_clear_record(superblock.origin, &row.slots, (mi_rows, mi_cols))
+                        && let Some(clear) = entry.temporal_clear_record(superblock.origin, &row.slots)
                     {
                         row.temporal.push(clear);
                     }

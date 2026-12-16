@@ -38,7 +38,7 @@ inter_fns! {
                             && let Some((_, err)) = precompute_error.take()
                         { return Err(err); }
                         if motion_owed
-                            && let Some(clear) = entry.temporal_clear_record(superblock.origin, slots, shared.mi_dims)
+                            && let Some(clear) = entry.temporal_clear_record(superblock.origin, slots)
                         { temporal.push(clear); }
                         match (&entry.state, entry.slot(slots)) {
                             (EntryState::Intra(cmd), _) => {

@@ -39,7 +39,7 @@ mod tests {
 
     fn block(order_hint: u32, mv: MotionVector) -> TemporalMotionBlock {
         let refs = TemporalRefs::new(0, [Some(StoredRef::new(order_hint, &LISTS)), None]);
-        TemporalMotionBlock::new([0, 0, 2, 2], (2, 2), refs, [mv, MotionVector::ZERO])
+        TemporalMotionBlock::new([0, 0, 2, 2], refs.stored([mv, MotionVector::ZERO]))
     }
 
     #[test]
@@ -89,7 +89,7 @@ mod tests {
 
     #[test]
     fn non_inter_clear_record_resets_a_previously_stored_cell() {
-        let clear = TemporalMotionBlock::clear([0, 0, 2, 2], (2, 2));
+        let clear = TemporalMotionBlock::clear([0, 0, 2, 2]);
         let mut cleared = TemporalMotionField::new(2, 2).expect("cleared field");
         cleared.set_reference_metadata(true, (8, 8), &LISTS);
         cleared.record_block(block(1, MotionVector { row: 8, col: 16 }));

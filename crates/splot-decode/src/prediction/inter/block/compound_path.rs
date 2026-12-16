@@ -8,7 +8,9 @@ use super::super::CompoundOrderHint;
 use super::super::compound::{
     CompoundMode, CompoundParseInput, read_compound_mode_syntax, read_compound_reference_pair,
 };
-use super::super::find_mv_stack::{StoredRef, TemporalMotionBlock, TemporalRefs};
+use super::super::find_mv_stack::{
+    StoredRef, TemporalMotionBlock, TemporalRecordRow, TemporalRefs,
+};
 use super::super::mv_scaling::PlaneScaling;
 use super::super::read_mv::apply_inter_mvd_sign_pair;
 use super::warp::mvd_sign_derivation_block_scope_allowed;
@@ -372,31 +374,30 @@ inter_fns! {
     /// Appends the § 7.22 records of `placed`: those of its refined `motion`, of the lists its wedge shows, or of its own motion.
     pub fn append_temporal_motion(
         backend: splot_core::simd::SimdBackend, records: &mut Vec<TemporalMotionBlock>, facts: &FrameRefFacts,
-        placed: &PlacedInterBlock, motion: Option<&mc::RefinedUnits>, mi_dims: (usize, usize),
+        placed: &PlacedInterBlock, motion: Option<&mc::RefinedUnits>,
     ) -> Result<()> => {
         let block = &placed.block;
         let refs = facts.temporal_refs([Some(block.ref_frame0), block.ref_frame1]);
         let (mi_row, mi_col, width, height) = (placed.luma_y() / 4, placed.luma_x() / 4, placed.luma_w(), placed.luma_h());
         if motion.is_none() && !matches!(block.compound_blend, mc::CompoundBlend::Wedge { .. }) {
-            TemporalMotionBlock::append(records, [mi_row, mi_col, width / 4, height / 4], mi_dims, refs, [block.mv, block.mv1], block.warp_params);
+            TemporalMotionBlock::append(backend, records, [mi_row, mi_col, width / 4, height / 4], refs, [block.mv, block.mv1], block.warp_params);
             return Ok(());
         }
-        let first = records.len();
-        for y in (0..height).step_by(8) {
-            for x in (0..width).step_by(8) {
-                let mvs = if let Some(motion) = motion { motion.temporal_mvs_at_luma_offset(x, y)? } else {
-                    let unit_mv = |params: Option<[i32; 6]>, mv: MotionVector| params.map_or(mv, |p| super::super::find_mv_stack::warp_sub_mv_at(p, mi_row, mi_col, mi_row + y / 4, mi_col + x / 4));
-                    [unit_mv(block.warp_params[0], block.mv), unit_mv(block.warp_params[1], block.mv1)]
-                };
-                let (refs, mvs) = match wedge_temporal_allowed_lists(backend, block.compound_blend, width, height, x, y)? {
-                    [true, false] => (refs.only(0), mvs),
-                    [false, true] => (refs.only(1), [mvs[1], MotionVector::ZERO]),
-                    _ => (refs, mvs),
-                };
-                TemporalMotionBlock::push_merged(records, first, TemporalMotionBlock::of_units(TemporalMotionBlock::units8(mi_row + y / 4, 2, mi_dims.0), TemporalMotionBlock::units8(mi_col + x / 4, 2, mi_dims.1), refs, mvs));
+        splot_core::with_simd!(backend, simd => {
+            for y in (0..height).step_by(8) {
+                let mut units = TemporalRecordRow::new(records, [mi_row + y / 4, mi_col, 2]);
+                for x in (0..width).step_by(8) {
+                    let mvs = if let Some(motion) = motion { motion.temporal_mvs_at_luma_offset(x, y)? } else {
+                        [(block.warp_params[0], block.mv), (block.warp_params[1], block.mv1)].map(|(params, mv)| params.map_or(mv, |p| super::super::find_mv_stack::warp_sub_mv_at(p, mi_row, mi_col, mi_row + y / 4, mi_col + x / 4)))
+                    };
+                    let [first, second] = wedge_temporal_allowed_lists(backend, block.compound_blend, width, height, x, y)?;
+                    let refs = if first == second { refs } else { refs.only(u8::from(second)) };
+                    units.push(1, refs.cell(simd, mvs));
+                }
+                units.finish();
             }
-        }
-        Ok(())
+            Ok(())
+        })
     };
     fn wedge_temporal_allowed_lists(backend: splot_core::simd::SimdBackend, blend: mc::CompoundBlend, luma_w: usize, luma_h: usize, x: usize, y: usize) -> Result<[bool; 2]> => match blend {
         mc::CompoundBlend::Wedge { index, sign } => wedge_dominant_lists(backend, luma_w, luma_h, (index, sign), x, y),

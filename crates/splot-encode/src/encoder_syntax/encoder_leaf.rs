@@ -978,7 +978,6 @@ impl EncoderInterTile {
             &self.ref_facts,
             placed,
             motion,
-            (self.mi_rows, self.mi_cols),
         )
     }
 
@@ -1148,12 +1147,14 @@ impl EncoderInterTile {
     /// a warp block of a `force_integer_mv` frame stores its translation
     /// (§ 7.13.3.14). A global list of a compound block stores the global
     /// model, as `is_global_mv_cand` does for each list (§ 7.22).
-    pub(crate) fn temporal_records(&self) -> Vec<TemporalMotionBlock> {
+    pub(crate) fn temporal_records(
+        &self,
+        backend: splot_core::simd::SimdBackend,
+    ) -> Vec<TemporalMotionBlock> {
         if self.is_intra_frame {
             return Vec::new();
         }
         let integer_mv = effective_force_integer_mv(&self.core);
-        let mi_dims = (self.mi_rows, self.mi_cols);
         let mut unit_leaves: Vec<(usize, usize)> = self
             .tip_records
             .iter()
@@ -1164,7 +1165,7 @@ impl EncoderInterTile {
         for ((r, c, n4w, n4h), refs, mvs, splat, global) in grid_published_leaves(&self.grid) {
             let rect = [r, c, n4w, n4h];
             let Some((ref_frame0, ref_frame1)) = refs else {
-                records.push(TemporalMotionBlock::clear(rect, mi_dims));
+                records.push(TemporalMotionBlock::clear(rect));
                 continue;
             };
             if ref_frame0 == TIP_REF_FRAME || unit_leaves.binary_search(&(r >> 1, c >> 1)).is_ok() {
@@ -1180,7 +1181,7 @@ impl EncoderInterTile {
                 _ => splat,
             };
             let refs = self.ref_facts.temporal_refs([Some(ref_frame0), ref_frame1]);
-            TemporalMotionBlock::append(&mut records, rect, mi_dims, refs, mvs, warp);
+            TemporalMotionBlock::append(backend, &mut records, rect, refs, mvs, warp);
         }
         records.extend_from_slice(&self.tip_records);
         records

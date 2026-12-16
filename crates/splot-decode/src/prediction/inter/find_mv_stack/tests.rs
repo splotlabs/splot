@@ -481,7 +481,7 @@ test_fns! {
         record_single(&mut g_tp, (3, 5, 1, 1), 0, true, heavy_mv, true);
         let mut src = TemporalMotionField::new(MI_DIM, MI_DIM).unwrap();
         src.set_reference_metadata(true, (MI_DIM * 4, MI_DIM * 4), &[Some(0)]);
-        src.record_block(TemporalMotionBlock::new([4, 4, 2, 2], (MI_DIM, MI_DIM), TemporalRefs::new(2, [Some(StoredRef::new(0, &[Some(0)])), None]), [heavy_mv, MotionVector::ZERO]));
+        src.record_block(TemporalMotionBlock::new([4, 4, 2, 2], TemporalRefs::new(2, [Some(StoredRef::new(0, &[Some(0)])), None]).stored([heavy_mv, MotionVector::ZERO])));
         let mut other = TemporalMotionField::new(MI_DIM, MI_DIM).unwrap();
         other.set_reference_metadata(true, (MI_DIM * 4, MI_DIM * 4), &[]);
         let t_dup = TemporalMvContext::from_references((MI_DIM, MI_DIM), 2, proj_cfg(MI_DIM), &[0, 1], &[true, true], &[1, 3], &[Some(Arc::new(src)), Some(Arc::new(other))]).unwrap();

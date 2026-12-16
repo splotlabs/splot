@@ -78,7 +78,7 @@ br_fn! {
         let mut field = TemporalMotionField::new_with_metadata(mr, mc, true, (w, h), ref_ohs)?;
         field.set_band_rows8(layout.band_rows8());
         let refs = TemporalRefs::new(cur_oh, [Some(StoredRef::new(ref_oh, ref_ohs)), None]);
-        field.record_block(TemporalMotionBlock::new([0, 0, mc, mr], (mr, mc), refs, [MotionVector::ZERO; 2]));
+        field.record_block(TemporalMotionBlock::new([0, 0, mc, mr], refs.still()));
         Some(field)
     }
 }

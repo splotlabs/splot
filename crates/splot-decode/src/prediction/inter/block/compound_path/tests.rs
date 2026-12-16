@@ -280,10 +280,10 @@ test_fns! {
                 block: InterBlock { ref_frame0: 0, ref_frame1: Some(1), mv: mv0, mv1, interp: ReconInterpolationFilter::EightTap, warp_params, bawp: BawpSyntax::default(), interintra: None, compound_blend, optflow_distances: None, residual: None },
             };
             let mut recs = Vec::new();
-            crate::test_support::with_auto_backend!(b => append_temporal_motion(b, &mut recs, &facts, &placed, None, (64, 64))).unwrap();
+            crate::test_support::with_auto_backend!(b => append_temporal_motion(b, &mut recs, &facts, &placed, None)).unwrap();
             recs
         };
-        let whole = TemporalMotionBlock::new([6, 4, 4, 6], (64, 64), facts.temporal_refs([Some(0), Some(1)]), [mv0, mv1]);
+        let whole = TemporalMotionBlock::new([6, 4, 4, 6], facts.temporal_refs([Some(0), Some(1)]).stored([mv0, mv1]));
         assert_eq!(records(16, 24, Blend::default(), [None, None]), [whole]);
         let warp = Some([1 << 16, 0, 2 << 16, 0, 1 << 16, -(1 << 16)]);
         for (w, h, blend, wp, len) in [(16, 24, Blend::default(), [warp, None], 6), (16, 24, Blend::default(), [None, warp], 6), (16, 16, Blend::Wedge { index: 0, sign: false }, [None, None], 4)] {
