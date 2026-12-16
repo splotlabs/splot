@@ -52,7 +52,8 @@ pub struct RandomAccess {
     pub layer: ExtendedLayerId,
     /// The random access process.
     pub kind: RandomAccessKind,
-    /// Offset of the first OBU of the temporal unit, where a decoder starts to read.
+    /// Offset of the first OBU header of the temporal unit. The length prefix of the OBU is
+    /// before it, so a decoder starts to read at the offset of the unit.
     pub unit_offset: ByteOffset,
     /// The objects that a frame uses and that do not precede it in the temporal unit. A
     /// sequence header from [`Parser::provide_sequence_header`](crate::Parser) is not in the list.

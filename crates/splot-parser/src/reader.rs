@@ -14,6 +14,8 @@ use std::ops::Range;
 /// The IVF record that contains a unit. One record can contain several units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IvfRecord {
+    /// The IVF file header, which has the timebase of `pts`.
+    pub header: IvfHeader,
     /// Zero-based index of the record in the file.
     pub index: usize,
     /// Presentation timestamp of the record, in IVF timebase units. It belongs to the record and
@@ -58,7 +60,7 @@ pub struct UnitReader<R: Read> {
     consumed: usize,
     record: Option<IvfRecord>,
     index: usize,
-    valid_prefix: Range<usize>,
+    rejected: Option<Range<usize>>,
     done: bool,
 }
 
@@ -78,11 +80,11 @@ impl<R: Read> UnitReader<R> {
             consumed: 0,
             record: None,
             index: 0,
-            valid_prefix: 0..0,
+            rejected: None,
             done: false,
         }
     }
-    /// The IVF file header, available after the first unit.
+    /// The IVF file header, available after the first [`Self::next_unit`] call.
     pub const fn ivf_header(&self) -> Option<IvfHeader> {
         self.source.ivf_header()
     }
@@ -90,9 +92,10 @@ impl<R: Read> UnitReader<R> {
     pub const fn ivf_warning(&self) -> Option<&IvfWarning> {
         self.source.ivf_warning()
     }
-    /// The complete OBUs at the start of the unit that the last [`Self::next_unit`] call rejected.
+    /// The unit that the last [`Self::next_unit`] call rejected, up to its last complete OBU.
+    /// The bytes are empty when the first OBU is not valid.
     pub fn valid_prefix(&self) -> Option<Unit<'_>> {
-        (!self.valid_prefix.is_empty()).then(|| self.unit(self.valid_prefix.clone()))
+        self.rejected.clone().map(|range| self.unit(range))
     }
     /// Reads the next unit, or `None` at the end of the input.
     ///
@@ -101,7 +104,7 @@ impl<R: Read> UnitReader<R> {
     /// [`TuFramer`] rejects. A unit that [`TuFramer`] rejects also has an index. An OBU or an IVF
     /// record above the limit has no index and no [`Self::valid_prefix`], because it is not read.
     pub fn next_unit(&mut self) -> Result<Option<Unit<'_>>, FramingError> {
-        self.valid_prefix = 0..0;
+        self.rejected = None;
         loop {
             let start = self.consumed;
             let rest = self.chunk.get(start..).unwrap_or_default();
@@ -118,7 +121,7 @@ impl<R: Read> UnitReader<R> {
                 }
                 Err(error) => {
                     self.done = self.record.is_none();
-                    self.valid_prefix = start..start + error.valid_len();
+                    self.rejected = Some(start..start + error.valid_len());
                     self.consumed = self.chunk.len();
                     self.framer.reset(ByteOffset::new(0));
                     self.index += 1;
@@ -143,7 +146,9 @@ impl<R: Read> UnitReader<R> {
             return Ok(false);
         };
         (self.done, self.consumed, self.chunk_offset) = (false, 0, chunk.offset);
-        self.record = chunk.pts.map(|pts| IvfRecord {
+        let file = self.source.ivf_header();
+        self.record = chunk.pts.zip(file).map(|(pts, header)| IvfRecord {
+            header,
             index: chunk.index,
             pts,
             offset: chunk.offset,
