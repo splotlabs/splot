@@ -417,26 +417,28 @@ pub fn parse_core_body_in_layers(
 ///
 /// # Errors
 /// Returns [`Error::UnexpectedEof`] or a descriptor error on malformed input.
-pub fn parse_core_body_observed(
+pub fn parse_core_body_observed<O: SyntaxObserver>(
     reader: &mut BitReader<'_>,
     core: &mut FrameHeaderCore,
     seq: &SequenceHeader,
     mfh: Option<&MultiFrameHeaderRecord>,
     refs: Option<&ReferenceHeaderState>,
     header: &ObuHeader,
-    observer: &mut dyn SyntaxObserver,
+    observer: &mut O,
 ) -> Result<()> {
-    let layers = FrameLayerIds {
-        mlayer: header.embedded_layer_id,
-        tlayer: header.temporal_layer_id,
-    };
+    let (mlayer, tlayer) = (header.embedded_layer_id, header.temporal_layer_id);
+    // As in `ObuEnvelope::parse_payload_observed`, the no-op parsers stay in this crate.
+    if observer.is_noop() {
+        return parse_core_body_in_layers(reader, core, seq, mfh, refs, mlayer, tlayer);
+    }
+    let layers = FrameLayerIds { mlayer, tlayer };
     let ctx = CoreCtx {
         seq,
         mfh,
         refs,
         layers,
     };
-    ctx.parse_body(&mut SyntaxReader::resume(reader, &mut { observer }), core)
+    ctx.parse_body(&mut SyntaxReader::resume(reader, observer), core)
 }
 impl CoreCtx<'_> {
     fn default_dims(self, core: &FrameHeaderCore) -> Option<(u32, u32)> {

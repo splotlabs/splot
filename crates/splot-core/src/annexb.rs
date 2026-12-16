@@ -52,15 +52,17 @@ impl<'a> ObuEnvelope<'a> {
     ///
     /// # Errors
     /// Returns the same errors as [`Self::parse_payload`].
-    pub fn parse_payload_observed(
+    pub fn parse_payload_observed<O: SyntaxObserver>(
         &self,
         first_picture_in_tu: Option<bool>,
-        observer: &mut dyn SyntaxObserver,
+        observer: &mut O,
     ) -> Result<ObuPayload<'a>> {
+        // Each crate that names `NoopObserver` here would otherwise get its own copy of the parsers.
+        if observer.is_noop() {
+            return self.parse_payload(first_picture_in_tu);
+        }
         let (payload, offset) = (self.payload, self.payload_offset());
-        parse_obu_payload(self.header, payload, offset, first_picture_in_tu, &mut {
-            observer
-        })
+        parse_obu_payload(self.header, payload, offset, first_picture_in_tu, observer)
     }
 }
 /// Stateful cursor over an AV2 Annex B length-delimited bitstream.

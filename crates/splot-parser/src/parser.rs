@@ -11,14 +11,14 @@ use splot_core::bitio::BitReader;
 use splot_core::error::Result;
 use splot_core::headers::frame::{
     FrameHeaderCore, FrameHeaderPrefix, ReferenceHeaderState, init_core_from_prefix,
-    parse_core_body_in_layers, parse_core_body_observed,
+    parse_core_body_observed,
 };
 use splot_core::headers::sequence::{MAX_SEQ_NUM, SequenceHeader, SequenceHeaderId};
 use splot_core::hls::MfhId;
 use splot_core::hls_state::ancillary::MfhSlotTable;
 use splot_core::obu::{ObuPayload, ParsedObu, PayloadStatus};
 use splot_core::span::ByteOffset;
-use splot_core::syntax::SyntaxObserver;
+use splot_core::syntax::{NoopObserver, SyntaxObserver};
 use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType, XLayerSet};
 
 /// A sequence header that frames can refer to.
@@ -202,23 +202,23 @@ impl Parser {
 
     /// Parses the next OBU of the stream.
     pub fn observe<'a>(&mut self, obu: &ObuEnvelope<'a>) -> ObuFacts<'a> {
-        self.advance(obu, None)
+        self.advance(obu, &mut NoopObserver)
     }
 
     /// [`Self::observe`] with an event for each syntax element of the payload, for example for a
     /// [`SyntaxRecorder`](splot_core::syntax::SyntaxRecorder).
-    pub fn observe_syntax<'a>(
+    pub fn observe_syntax<'a, O: SyntaxObserver>(
         &mut self,
         obu: &ObuEnvelope<'a>,
-        observer: &mut dyn SyntaxObserver,
+        observer: &mut O,
     ) -> ObuFacts<'a> {
-        self.advance(obu, Some(observer))
+        self.advance(obu, observer)
     }
 
-    fn advance<'a>(
+    fn advance<'a, O: SyntaxObserver>(
         &mut self,
         obu: &ObuEnvelope<'a>,
-        mut observer: Option<&mut dyn SyntaxObserver>,
+        observer: &mut O,
     ) -> ObuFacts<'a> {
         let (x, ty) = (obu.header.extended_layer_id, obu.header.obu_type);
         let structure = if ty == ObuType::TemporalDelimiter && x.is_global() {
@@ -230,10 +230,7 @@ impl Parser {
         let first_picture_in_tu = !self.pictures_in_tu.contains(x);
         let mut facts = ObuFacts {
             temporal_unit: self.temporal_unit,
-            payload: match observer.as_deref_mut() {
-                None => obu.parse_payload(Some(first_picture_in_tu)),
-                Some(o) => obu.parse_payload_observed(Some(first_picture_in_tu), o),
-            },
+            payload: obu.parse_payload_observed(Some(first_picture_in_tu), observer),
             sequence: None,
             replaced: None,
             frame: None,
@@ -342,11 +339,11 @@ impl Parser {
             .replace(Box::new(StoredSequenceHeader { header, offset }))
     }
 
-    fn observe_frame(
+    fn observe_frame<O: SyntaxObserver>(
         &mut self,
         obu: &ObuEnvelope<'_>,
         first_picture_in_tu: bool,
-        observer: Option<&mut dyn SyntaxObserver>,
+        observer: &mut O,
         facts: &mut ObuFacts<'_>,
     ) {
         let (x, ty) = (obu.header.extended_layer_id, obu.header.obu_type);
@@ -384,13 +381,13 @@ impl Parser {
         });
     }
 
-    fn frame_header(
+    fn frame_header<O: SyntaxObserver>(
         &self,
         obu: &ObuEnvelope<'_>,
         (prefix, prefix_bits): (&FrameHeaderPrefix, u64),
         id: SequenceHeaderId,
         first_picture_in_tu: bool,
-        observer: Option<&mut dyn SyntaxObserver>,
+        observer: &mut O,
     ) -> Option<Result<Box<FrameHeaderCore>>> {
         let (header, layer) = (&obu.header, self.layer(obu.header.extended_layer_id)?);
         let sequence = &layer.sequence(id)?.header;
@@ -408,27 +405,15 @@ impl Parser {
             if !sequence.is_core_ready() {
                 return Ok(());
             }
-            let (reader, core) = (&mut reader, &mut core);
-            match observer {
-                None => parse_core_body_in_layers(
-                    reader,
-                    core,
-                    sequence,
-                    multi_frame_header,
-                    references,
-                    header.embedded_layer_id,
-                    header.temporal_layer_id,
-                ),
-                Some(observer) => parse_core_body_observed(
-                    reader,
-                    core,
-                    sequence,
-                    multi_frame_header,
-                    references,
-                    header,
-                    observer,
-                ),
-            }
+            parse_core_body_observed(
+                &mut reader,
+                &mut core,
+                sequence,
+                multi_frame_header,
+                references,
+                header,
+                observer,
+            )
         });
         core.consumed_bits = reader.consumed_bits() - u64::from(header.obu_type.is_tile_group());
         Some(parsed.map(|()| Box::new(core)))
