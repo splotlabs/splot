@@ -60,8 +60,7 @@ use splot_decode::codec_shared::prediction::inter::{
     BawpSyntax, FrameDecodeGeometry, InterBlock, InterIntraPrediction, InterReferenceState,
     InterResidual, InterResidualBlock, MotionFieldHandle, MotionFieldLayout, MotionVector,
     PlacedInterBlock, ReferenceMetadata, RowReferences, SINGLE_MODE_GLOBALMV, SINGLE_MODE_NEARMV,
-    SINGLE_MODE_NEWMV, add_inter_residual_to_workspace, hold_reference_slot, hold_row_references,
-    mc,
+    SINGLE_MODE_NEWMV, add_inter_residual_u16, hold_reference_slot, hold_row_references, mc,
 };
 use splot_decode::codec_shared::tile::{SbRowWindow, frame_superblock_h4};
 use splot_decode::codec_shared::tile_payload::{
@@ -870,13 +869,12 @@ impl EncoderInterTile {
             predicted?;
             return Ok(mvs);
         }
-        prediction::reconstruct_pure_inter_block(
+        prediction::reconstruct_pure_inter_block_u16(
             backend,
             &mut CurrentFrameSurface::Frame(workspace),
             &placed,
             (&self.ref_frame_idx, &self.held_references(&placed.block)),
             &self.reference,
-            ByteOffset::new(0),
         )?;
         Ok(mvs)
     }
@@ -890,7 +888,7 @@ impl EncoderInterTile {
         use_intrabc: bool,
         workspace: &mut CurrentFrameWorkspace<u16>,
     ) -> Result<()> {
-        add_inter_residual_to_workspace(
+        add_inter_residual_u16(
             backend,
             &mut CurrentFrameSurface::Frame(workspace),
             &residual.range(),
@@ -1001,7 +999,7 @@ impl EncoderInterTile {
         units: &mut mc::RefinedUnits,
         predict: bool,
     ) -> Result<()> {
-        prediction::predict_refined_inter_block(
+        prediction::predict_refined_inter_block_u16(
             backend,
             &mut CurrentFrameSurface::Frame(workspace),
             units,
@@ -1012,8 +1010,6 @@ impl EncoderInterTile {
                 &self.reference,
             ),
             predict,
-            ByteOffset::new(0),
-            |_| Ok(()),
         )
     }
 
@@ -1056,17 +1052,16 @@ impl EncoderInterTile {
             &self.reference,
         )?;
         let references = frame.row_references((&self.ref_frame_idx, &held), &self.reference)?;
-        tip::predict_block(
+        tip::predict_block_u16(
             backend,
             &mut self.tip_scratch,
             &mut sink,
-            Some(records),
+            records,
             predict,
             placed,
             &frame,
             &temporal,
             references,
-            ByteOffset::new(0),
         )
     }
 

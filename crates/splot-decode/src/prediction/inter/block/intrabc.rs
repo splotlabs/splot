@@ -65,6 +65,7 @@ impl IntrabcReconPrediction {
 impl IntrabcReconCommand {
     inter_fns! {
         pub fn new(prediction: IntrabcReconPrediction, residual: Option<InterResidual>, segment_id: u8, qindex: u32, luma_use_tcq: bool, bit_depth: BitDepth) -> Self => Self { prediction, residual, segment_id, qindex, luma_use_tcq, bit_depth };
+        pub fn predict_u16(&self, backend: splot_core::simd::SimdBackend, workspace: &mut CurrentFrameWorkspace<u16>) -> Result<()> => self.reconstruct(backend, &[], &[], workspace);
         pub fn reconstruct[T: ReconSample](&self, backend: splot_core::simd::SimdBackend, residual_blocks: &[InterResidualBlock], residual_coeffs: &[i32], workspace: &mut CurrentFrameWorkspace<T>) -> Result<()> => {
             let p = &self.prediction;
             match p.luma_source {

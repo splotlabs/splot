@@ -182,7 +182,7 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
         pub fn into_filtered_frame(self, backend: SimdBackend, core: Arc<FrameHeaderCore>, disable_loopfilters_across_tiles: bool, deblock_quant_deltas: DeblockQuantDeltas, writer: Option<FrameSlotWriter<T>>) -> FrozenFrame<T> => {
             let progress = writer.as_ref().map(FrameSlotWriter::progress_handle);
             let setup = self.into_owned_filter_setup(core, disable_loopfilters_across_tiles, progress)?;
-            OwnedFilterFrontier::start(setup, deblock_quant_deltas, None)?.run_inline(backend)?.finish(writer).0
+            OwnedFilterFrontier::start(setup, deblock_quant_deltas, None)?.run_inline(backend, None)?.finish(writer).0
         };
         fn ensure_tx_skip_grid(&mut self, mi_rows: usize, mi_cols: usize) -> Result<()> => {
             if self.tx_skip_grid.is_some() { return Ok(()); }
@@ -194,6 +194,7 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
 
 impl WienerNsLrReconSink<u16> {
     def_fns! {
+        pub fn into_filtered_frame_u16(self, backend: SimdBackend, core: Arc<FrameHeaderCore>, disable_loopfilters_across_tiles: bool, deblock_quant_deltas: DeblockQuantDeltas) -> FrozenFrame<u16> => self.into_filtered_frame(backend, core, disable_loopfilters_across_tiles, deblock_quant_deltas, None);
         /// Runs loop restoration alone over post-CDEF/CCSO samples with § 7.20.2 rows from `deblocked`.
         pub fn into_restored_frame(self, backend: SimdBackend, mut core: FrameHeaderCore, disable_loopfilters_across_tiles: bool, deblocked: &DecodedFrame<u16>) -> FrozenFrame<u16> => {
             let key = |i: splot_recon::DecodedFrameInfo| (i.bit_depth(), i.pixel_format(), i.coded_luma_size(), i.storage_luma_size());
@@ -212,7 +213,7 @@ impl WienerNsLrReconSink<u16> {
             if ext[0].is_none() { return Err(lr_pipeline_state_error()); }
             (core.deblocking_filter_params, core.cdef_params, core.ccso_params, core.gdf_params) = (None, None, None, None);
             let setup = self.into_owned_filter_setup(Arc::new(core), disable_loopfilters_across_tiles, None)?;
-            OwnedFilterFrontier::start(setup, DeblockQuantDeltas::default(), None)?.run_inline_with(backend, Some(ext))?.finish(None).0
+            OwnedFilterFrontier::start(setup, DeblockQuantDeltas::default(), None)?.run_inline(backend, Some(ext))?.finish(None).0
         };
     }
 }
@@ -249,8 +250,7 @@ impl<T: ReconSample> OwnedFilterFrontier<T> {
             let Some(stripe) = self.deblock_next_stripe(backend)? else { return Ok(None); };
             OwnedFilterSetup::window_job(&self.setup, stripe, &mut self.rows, &mut self.carry)?.ok_or_else(lr_pipeline_state_error).map(Some)
         };
-        pub(crate) fn run_inline(self, backend: SimdBackend) -> Result<OwnedFilterFinish<T>> => self.run_inline_with(backend, None);
-        fn run_inline_with(mut self, backend: SimdBackend, external_deblocked: Option<ExternalDeblocked<'_, T>>) -> Result<OwnedFilterFinish<T>> => {
+        pub(crate) fn run_inline(mut self, backend: SimdBackend, external_deblocked: Option<ExternalDeblocked<'_, T>>) -> Result<OwnedFilterFinish<T>> => {
             let mut fringes = setup_ref(&self.setup).ok().filter(|s| !s.ranges.is_empty()).and_then(OwnedFilterSetup::take_spare_planes).map(StripeFringes::from_samples).unwrap_or_default();
             while let Some(stripe) = self.deblock_next_stripe(backend)? {
                 let setup = setup_ref(&self.setup)?;

@@ -413,6 +413,7 @@ inter_fns! {
         }
         Ok(())
     };
+    #[expect(clippy::too_many_arguments)] pub fn predict_block_u16(backend: splot_core::simd::SimdBackend, scratch: &mut TipReconstructScratch, sink: &mut CurrentFrameSurface<'_, '_, u16>, records: &mut Vec<TemporalMotionBlock>, predict: bool, placed: &PlacedInterBlock, frame: &TipFramePlan, temporal: &TemporalMvContext, references: [ReferenceSamples<'_, u16>; 2]) -> Result<()> => predict_block(backend, scratch, sink, Some(records), predict, placed, frame, temporal, references, ByteOffset::new(0));
     /// Derives one § 7.13.3.2 TIP block's units and, with `records`, every unit's § 7.22 temporal record; with `predict`, it also predicts the block into `sink`.
     #[expect(clippy::too_many_arguments)]
     pub fn predict_block[T: ReconSample](
@@ -464,6 +465,7 @@ inter_fns! {
         band.chroma_luma = band.luma;
         band
     };
+    pub fn reconstruct_output_u16(backend: splot_core::simd::SimdBackend, sequence: &SequenceHeader, core: &FrameHeaderCore, reference: &InterReferenceState<u16>, geometry: super::super::FrameDecodeGeometry) -> Result<(DecodedFrame<u16>, TemporalMotionField)> => reconstruct_output(backend, &mut super::InterDecodeScratch::default(), splot_recon::FramePlaneSamples::default(), sequence, core, reference, geometry, ByteOffset::new(0));
     #[expect(clippy::too_many_arguments)]
     pub(in crate::prediction::inter) fn reconstruct_output[T: ReconSample](
         backend: splot_core::simd::SimdBackend, decode_scratch: &mut super::InterDecodeScratch<T>,

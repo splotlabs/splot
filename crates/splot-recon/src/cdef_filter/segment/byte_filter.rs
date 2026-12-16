@@ -186,7 +186,6 @@ pub(super) fn cdef_filter_rows_u8_quad<
 pub(super) fn cdef_filter_rows_wide8<
     S: SimdToken,
     Q: QuadLanes<S>,
-    T: crate::ReconSample,
     const STRIDE: usize,
     const CENTER: usize,
     const ROWS: usize,
@@ -199,7 +198,7 @@ pub(super) fn cdef_filter_rows_wide8<
     simd: S,
     quads: Q,
     (bytes, plan, starts): (&[u8; AREA8], &CdefFilterPlan, &CdefTapStarts),
-    (out, out_stride): (&mut [T], usize),
+    (out, out_stride): (&mut [u8], usize),
 ) -> Option<()> {
     splot_core::in_scope!(simd, {
         const {
@@ -302,30 +301,13 @@ pub(super) fn cdef_filter_rows_wide8<
             } else {
                 quads.round_single(simd, secondary, 1)
             };
-            if let Some(out) = T::u8_slice_mut(&mut *out) {
-                let bias = u8x32::splat(simd, 0x80);
-                let bytes = (center_signed + offset).bitcast::<u8x32<S>>() ^ bias;
-                if packed_pair {
-                    bytes.store_slice(out);
-                } else {
-                    for (lanes, &row) in bytes.to_array().chunks_exact(8).zip(&Q::ROWS) {
-                        let at = (first + row) * out_stride;
-                        out.get_mut(at..at + 8)?.copy_from_slice(lanes); // splot-copy-ok: publish the filtered byte rows into output
-                    }
-                }
+            let bytes = (center_signed + offset).bitcast::<u8x32<S>>() ^ u8x32::splat(simd, 0x80);
+            if packed_pair {
+                bytes.store_slice(&mut *out);
             } else {
-                let [low, high] = quads.widen(simd, center_signed);
-                let center = [low + 128, high + 128];
-                let offset = quads.widen(simd, offset);
-                let out = T::u16_slice_mut(&mut *out)?;
-                for half in 0..2 {
-                    let filtered = (center[half] + offset[half])
-                        .bitcast::<u16x16<S>>()
-                        .to_array();
-                    for (lanes, row) in filtered.chunks_exact(8).zip(first + 2 * half..) {
-                        let at = row * out_stride;
-                        out.get_mut(at..at + 8)?.copy_from_slice(lanes); // splot-copy-ok: publish the filtered rows into output
-                    }
+                for (lanes, &row) in bytes.to_array().chunks_exact(8).zip(&Q::ROWS) {
+                    let at = (first + row) * out_stride;
+                    out.get_mut(at..at + 8)?.copy_from_slice(lanes); // splot-copy-ok: publish the filtered byte rows into output
                 }
             }
             Some(())

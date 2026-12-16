@@ -10,7 +10,6 @@ use splot_decode::codec_shared::pipeline::general_intra::GeneralIntraReconScratc
 use splot_decode::codec_shared::prediction::intra_edge::IntraEdgeCtx;
 use splot_decode::codec_shared::residual::pipeline::{
     MAX_RESIDUAL_PLANES, ReconStep, ResidualPlanError, ResidualPlanInput, ResidualPlanePlan,
-    reconstruct_chroma_pair,
 };
 use splot_decode::codec_shared::tile::block_context::{BlockCtx, FrameTileCtx};
 use splot_decode::codec_shared::tile_payload::{
@@ -111,10 +110,10 @@ impl GeneralIntraResidualPlan {
             intra_edge,
             luma_context,
         };
-        plane.reconstruct(
+        plane.reconstruct_u16(
             &mut ctx,
             block_decoded,
-            &[(plane.plane_id, CoeffBlock::new(&coeffs, quant)?)],
+            CoeffBlock::new(&coeffs, quant)?,
             palette_map,
         )
     }
@@ -152,10 +151,9 @@ impl GeneralIntraResidualPlan {
             intra_edge,
             luma_context,
         };
-        reconstruct_chroma_pair(
+        u_plane.reconstruct_chroma_pair_u16(
             &mut ctx,
             block_decoded,
-            &u_plane,
             [
                 CoeffBlock::new(&u_coeffs, u.1)?,
                 CoeffBlock::new(&v_coeffs, v.1)?,
