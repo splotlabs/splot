@@ -66,7 +66,9 @@ pub struct Packet {
 /// The encoder gives no decoding timestamp. When `reorder` is 0, the packets
 /// come in input order, and the PTS of a packet is also a valid DTS. If not, a
 /// valid DTS for packet `n` of the stream is the PTS of input frame `n` minus
-/// `reorder` frame periods, for a constant frame rate.
+/// `reorder` frame periods, for a constant frame rate. If
+/// [`Encoder::reconfigure`] can change `reorder`, use the highest value for the
+/// full stream: a higher value that starts later makes the DTS decrease.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PacketDelay {

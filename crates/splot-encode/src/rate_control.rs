@@ -688,7 +688,9 @@ impl FirstPass {
     }
 
     /// Codes `frame`, the next input frame, built for the second pass's
-    /// configuration.
+    /// configuration. Request the same key frames in the second pass
+    /// ([`crate::SourceFrame::with_key_frame`]): if not, a key frame gets the
+    /// bits of a different frame type.
     ///
     /// # Errors
     /// Returns the encoder's error.

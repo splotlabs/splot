@@ -527,7 +527,7 @@ impl GopPlanner {
     /// [`Self::next_len`] plans its output, when a plan starts with
     /// `lookahead` queued frames.
     pub(crate) fn max_delay(&self, lookahead: u64) -> u64 {
-        let repeats = if self.sef_repeat {
+        let repeats = if self.sef_repeat && self.mini_gop_size > 1 {
             (self.half_order_hint_window() << u8::from(self.repack_hidden())).min(self.keyint)
         } else {
             0

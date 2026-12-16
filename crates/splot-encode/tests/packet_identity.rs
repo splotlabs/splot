@@ -131,6 +131,12 @@ fn packets_identify_their_frames_and_honour_requests() {
         ("bitrate_mini_gop_size", "1"),
         ("lookahead_frames", "1"),
     ][..];
+    let low_delay_repeats = &[
+        ("sef_repeat", "true"),
+        ("mini_gop_size", "1"),
+        ("bitrate_mini_gop_size", "1"),
+        ("lookahead_frames", "1"),
+    ][..];
     for (name, overrides, (delay, reorder)) in [
         ("default", &[][..], (7, 0)),
         ("hidden", hidden, (11, 0)),
@@ -142,6 +148,7 @@ fn packets_identify_their_frames_and_honour_requests() {
         ("layered repeats", layered_repeats, (16, 0)),
         ("switches", switches, (7, 0)),
         ("low delay", low_delay, (0, 0)),
+        ("low delay repeats", low_delay_repeats, (0, 0)),
     ] {
         let config = config(64, overrides);
         let repeat = name.contains("repeats");
