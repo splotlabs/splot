@@ -26,7 +26,7 @@ splot-cli ───────┬──> splot-validate ───> splot-parser
 
 - `splot-core`: AV2 syntax model, `BitReader`, Annex B/IVF/OBU parsers, canonical
   HLS/DPB/layer state machine, and typed parse errors.
-- `splot-parser`: stream framing, payload facts and frame units, without rules or decoding.
+- `splot-parser`: stream framing, payload facts, frame units, stream information and random access evidence, without rules or decoding.
 - `splot-validate`: thin multi-diagnostic lint layer over `splot-parser`.
 - `splot-parallel`: sole approved concurrency runtime (`WorkerPool`, `RowScheduler`).
 - `splot-tables`: generated AV2 § 9 tables, dependency-free.
