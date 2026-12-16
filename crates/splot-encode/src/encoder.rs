@@ -42,13 +42,42 @@ pub struct Packet {
     /// One AV2 Annex B temporal unit: the hidden frames coded since the last
     /// packet and one output: a shown, implicit-output or show-existing frame.
     pub data: Vec<u8>,
-    /// Presentation timestamp of the output frame; not monotonic with implicit output.
+    /// Identity of the output frame: the number of frames that
+    /// [`Encoder::send_frame`] accepted before it. Each accepted frame has one
+    /// packet. [`Encoder::reconfigure`] continues the count, and a new encoder
+    /// starts at 0.
+    pub display_index: u64,
+    /// [`SourceFrame::pts`] of the output frame. It does not identify the frame.
     pub pts: u64,
     /// Frame type of the output frame.
     pub frame_type: FrameType,
+    /// The unit starts with a sequence header and a closed-loop key frame: a
+    /// decoder that starts here gives this frame and all frames after it. The
+    /// key frame of an open-loop unit does not set this flag, because its
+    /// leading frames need earlier frames.
+    pub random_access: bool,
     /// Statistics of each frame coded in this temporal unit, in coding order;
     /// empty when the unit only shows an earlier hidden frame.
     pub stats: Vec<FrameStats>,
+}
+
+/// The delay and the order of the packets of an [`Encoder`], in frames.
+///
+/// The encoder gives no decoding timestamp. When `reorder` is 0, the packets
+/// come in input order, and the PTS of a packet is also a valid DTS. If not, a
+/// valid DTS for packet `n` of the stream is the PTS of input frame `n` minus
+/// `reorder` frame periods, for a constant frame rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PacketDelay {
+    /// The most frames that [`Encoder::send_frame`] must accept after a frame
+    /// before [`Encoder::receive_packet`] returns its packet. After
+    /// [`Encoder::flush`], no more frames are necessary.
+    pub frames: u64,
+    /// The most packets that come before a packet and have a higher
+    /// [`Packet::display_index`]. It is 0 without the preset's
+    /// `implicit_output`.
+    pub reorder: u32,
 }
 
 /// The header, filtered reconstruction, initial CDFs, final tile CDFs and
@@ -217,6 +246,11 @@ enum State {
 
 /// The AV2 encoder. Output depends only on the input frames and the [`Config`];
 /// [`Config::threads`] never changes it.
+///
+/// To finish a stream, call [`Self::flush`], then [`Self::receive_packet`]
+/// until it returns `None`: each accepted frame gets its packet. To abandon a
+/// stream, drop the encoder: the queued frames and the packets not received
+/// are discarded. A [`CancelToken`] stops a call that is in progress.
 pub struct Encoder {
     config: Config,
     /// [`Config::coded`] when the configuration resizes its frames.
@@ -258,8 +292,9 @@ pub struct Encoder {
     tu_data: Vec<u8>,
     /// The statistics of the frames coded since the last emitted packet.
     tu_stats: Vec<FrameStats>,
-    /// `(pts, frame_type)` of planned frames not yet emitted, by display index.
-    pending_outputs: BTreeMap<u64, (u64, FrameType)>,
+    /// `(pts, frame_type, random_access)` of planned frames not yet emitted,
+    /// by display index.
+    pending_outputs: BTreeMap<u64, (u64, FrameType, bool)>,
     ready: VecDeque<Packet>,
     state: State,
     cancel: CancelToken,
@@ -433,6 +468,16 @@ impl Encoder {
         self.progress.clone()
     }
 
+    /// The delay and the order of the packets. [`Self::reconfigure`] can
+    /// change them.
+    #[must_use]
+    pub fn packet_delay(&self) -> PacketDelay {
+        PacketDelay {
+            frames: self.planner.max_delay(self.lookahead_frames as u64),
+            reorder: self.planner.reorder_depth(),
+        }
+    }
+
     /// Calls `sink` with the statistics of every frame coded from now on.
     pub fn set_stats_sink(&mut self, sink: StatsSink) {
         self.stats_sink = Some(sink);
@@ -504,6 +549,9 @@ impl Encoder {
         let display_index = self.planner.next_display() + self.pending.len() as u64;
         if self.lookahead.push(&frame, display_index) {
             self.planner.force_key(display_index);
+        }
+        if frame.wants_key_frame() {
+            self.planner.request_key(display_index);
         }
         let same_scheduled_size = self.config.resize_schedule.is_empty()
             || self.config.scheduled_dimensions(display_index)
@@ -893,7 +941,7 @@ impl Encoder {
         }
         for (i, frame) in frames.iter().enumerate() {
             self.pending_outputs
-                .insert(first + i as u64, (frame.pts(), FrameType::Inter));
+                .insert(first + i as u64, (frame.pts(), FrameType::Inter, false));
         }
         Ok(MiniGop {
             steps: self.planner.plan(frames.len())?,
@@ -948,7 +996,7 @@ impl Encoder {
             }
             buffer.drain();
         }
-        let (pts, frame_type) =
+        let (pts, frame_type, random_access) =
             self.pending_outputs
                 .remove(&display_index)
                 .ok_or(Error::Unsupported {
@@ -957,8 +1005,10 @@ impl Encoder {
         self.packets += 1;
         self.ready.push_back(Packet {
             data: core::mem::take(&mut self.tu_data),
+            display_index,
             pts,
             frame_type,
+            random_access,
             stats: core::mem::take(&mut self.tu_stats),
         });
         Ok(())
@@ -1173,6 +1223,7 @@ impl Encoder {
                         && let Some(entry) = self.pending_outputs.get_mut(&plan.display_index)
                     {
                         entry.1 = coded.frame_type;
+                        entry.2 = coded.frame_type == FrameType::Key && !plan.open_loop;
                     }
                     self.tu_data.extend(coded.temporal_unit);
                     if let Some(display_index) = step.output() {
@@ -1356,6 +1407,7 @@ impl Encoder {
         }
         let stats = FrameStats {
             frame_index: gop_frame.frame_index,
+            display_index: gop_frame.display_index,
             pts: frame.pts(),
             qp,
             bits: coded.temporal_unit.len() as u64 * 8,

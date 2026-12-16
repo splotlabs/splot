@@ -515,6 +515,36 @@ impl GopPlanner {
         }
     }
 
+    /// Makes the last input frame, `display_index`, a closed-loop key frame,
+    /// also in place of a periodic open-loop one.
+    pub(crate) fn request_key(&mut self, display_index: u64) {
+        if self.cuts.last() != Some(&display_index) {
+            self.cuts.push(display_index);
+        }
+    }
+
+    /// The most frames that must follow an input frame before
+    /// [`Self::next_len`] plans its output, when a plan starts with
+    /// `lookahead` queued frames.
+    pub(crate) fn max_delay(&self, lookahead: u64) -> u64 {
+        let repeats = if self.sef_repeat {
+            (self.half_order_hint_window() << u8::from(self.repack_hidden())).min(self.keyint)
+        } else {
+            0
+        };
+        lookahead.max(repeats).max(1) - 1 + u64::from(self.repack_hidden())
+    }
+
+    /// The most outputs that come before another output in coding order and
+    /// after it in display order.
+    pub(crate) const fn reorder_depth(&self) -> u32 {
+        if self.implicit_output {
+            self.mini_gop_size.ilog2()
+        } else {
+            0
+        }
+    }
+
     /// The display index of the next key frame.
     pub(crate) fn next_key(&self) -> u64 {
         self.cuts

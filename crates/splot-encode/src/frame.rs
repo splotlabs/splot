@@ -14,6 +14,7 @@ use crate::error::{Error, Result};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceFrame {
     pts: u64,
+    key_frame: bool,
     bit_depth: BitDepth,
     sizes: [PlaneSize; 3],
     plane_count: u8,
@@ -57,6 +58,7 @@ impl SourceFrame {
         }
         Ok(Self {
             pts,
+            key_frame: false,
             bit_depth: config.bit_depth,
             sizes,
             plane_count,
@@ -132,6 +134,7 @@ impl SourceFrame {
         }
         Ok(Self {
             pts,
+            key_frame: false,
             bit_depth: config.bit_depth,
             sizes,
             plane_count,
@@ -139,10 +142,30 @@ impl SourceFrame {
         })
     }
 
-    /// Presentation timestamp.
+    /// Presentation timestamp in a unit of the caller. The encoder only copies
+    /// it to [`crate::Packet::pts`] and [`crate::FrameStats::pts`]: it can
+    /// repeat or decrease, and rate control uses [`Config::frame_rate`].
     #[must_use]
     pub fn pts(&self) -> u64 {
         self.pts
+    }
+
+    /// Requests a closed-loop key frame for this frame.
+    ///
+    /// The encoder codes the frames sent before it first, in a shorter
+    /// mini-GOP if necessary, and the next periodic key frame is
+    /// [`Config::keyint`] frames after it. The request does not change the
+    /// delay, and rate control treats the frame as any key frame. The packet
+    /// with the display index of this frame has
+    /// [`crate::Packet::random_access`] set.
+    #[must_use]
+    pub fn with_key_frame(mut self) -> Self {
+        self.key_frame = true;
+        self
+    }
+
+    pub(crate) fn wants_key_frame(&self) -> bool {
+        self.key_frame
     }
 
     /// Sample bit depth.
@@ -168,6 +191,7 @@ impl SourceFrame {
     pub(crate) fn with_planes(&self, planes: [Vec<u16>; 3]) -> Self {
         Self {
             pts: self.pts,
+            key_frame: self.key_frame,
             bit_depth: self.bit_depth,
             sizes: self.sizes,
             plane_count: self.plane_count,
