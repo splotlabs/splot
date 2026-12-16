@@ -1738,10 +1738,12 @@ mod tests {
             for pat in 0..4usize {
                 let pad: [u16; CDEF_PADDED_AREA] = core::array::from_fn(|i| {
                     let (r, c) = (i / CDEF_PADDED_SIDE, i % CDEF_PADDED_SIDE);
+                    let rnd = (lcg(&mut state) >> 16) as u16 & 255;
+                    let v = [0, 255, [0, 255][i & 1], rnd][pat];
                     if r < 2 || c < 2 || r >= h + 2 || c >= w + 2 {
                         CDEF_UNAVAILABLE
                     } else {
-                        [0, 255, [0, 255][i & 1], ((i * 97 + r * 31) % 256) as u16][pat]
+                        v
                     }
                 });
                 for (pri, sec) in [(0, 0), (8, 0), (0, 4), (12, 4)] {
