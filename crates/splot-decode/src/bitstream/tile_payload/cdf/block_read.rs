@@ -252,9 +252,8 @@ fn annotate_symbol(symbols: &SymbolDecoder<'_>, selector: TileCdfSelector) {
     symbols.annotate_entropy(EntropySyntax::new(key, context, values));
 }
 
-/// Trusted read of a decoder-owned row in the tile's update mode.
-#[expect(clippy::inline_always, reason = "measured: per-block symbol read")]
-#[inline(always)]
+/// Trusted read of a decoder-owned row in the tile's update mode, out of line so the block syntax shares one copy for each row length.
+#[inline(never)]
 pub(crate) fn read_row<const L: usize>(
     symbols: &mut SymbolDecoder<'_>,
     row: &mut [u16; L],

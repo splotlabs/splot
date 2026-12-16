@@ -6,7 +6,7 @@
 use splot_core::Error as CoreError;
 use splot_core::symbol::{Symbol, SymbolDecoder};
 
-use super::block_read::BlockSymbolTraceReadError;
+use super::block_read::{BlockSymbolTraceReadError, read_row};
 use super::{TileCdfError, TileCdfSelector, TileCdfSubset};
 
 error_enums! {
@@ -47,7 +47,7 @@ impl TileCdfSubset {
             _ => None,
         };
         if let Some(row) = row {
-            return Ok(symbols.read_trusted(row) != 0);
+            return Ok(read_row(symbols, row) != 0);
         }
         Ok(self.read_partition_entry_symbol(selector, symbols)?.get() != 0)
     }

@@ -1194,8 +1194,7 @@ impl<'a> SymbolDecoder<'a> {
     }
 
     /// [`Self::read_trusted`] of a slice row in the configured update mode.
-    #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
-    #[inline(always)]
+    #[inline(never)]
     pub fn read_trusted_row(&mut self, cdf: &mut [u16]) -> Option<u32> {
         if self.config.cdf_validation == CdfValidationMode::Validated {
             return None;
