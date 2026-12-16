@@ -543,10 +543,9 @@ pub(super) fn with_scratch_slot<T: Copy + Default, R>(
     f: impl FnOnce(&mut [T]) -> R,
 ) -> R {
     let mut storage = slot.take();
-    if storage.len() < len {
-        storage.resize(len, T::default());
-    }
-    let result = f(&mut storage[..len]);
+    storage.resize(storage.len().max(len + 64 / size_of::<T>()), T::default());
+    let start = storage.as_ptr().align_offset(64);
+    let result = f(&mut storage[start..start + len]);
     slot.set(storage);
     result
 }

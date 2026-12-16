@@ -142,29 +142,28 @@ helpers! {
             splot_core::simd::SelectedBackend::Fallback => KernelSource::Scalar,
             isa => KernelSource::GenericSimd(isa.as_str()),
         };
-        let window = Window(core::array::from_fn(|i| (i * 197 + 31) as u8));
+        let window: Window = core::array::from_fn(|group| core::array::from_fn(|lane| core::array::from_fn(|i| (((group * LANES + lane) * 12 + i) * 197 + 31) as u8)));
+        let saved = window.as_flattened().as_flattened();
         for step in [1, 2] {
             let label = format!("temporal/deinterleave/step{step}");
             let id = format!("temporal.deinterleave.step{step}.{}", resolved.backend().kind());
             let descriptor = format!(r#"{{"version":1,"operation":"temporal.deinterleave","step":{step},"group":0,"cell_bytes":6,"samples_per_call":16,"parity":true}}"#);
             let fixture = Fixture {
-                workload_id: &label, descriptor: &descriptor, input_fingerprint: fingerprint(window.0),
+                workload_id: &label, descriptor: &descriptor, input_fingerprint: fingerprint(saved.iter().copied()),
                 implementation: &id, source, requested_policy: policy, resolved_backend: resolved.name(), production_dispatch: false,
             };
-            checked_case(&label, &fixture, &mut (), |()| deinterleave(simd, black_box(&window), 0, step).unwrap(), |(), got| {
-                for (i, col) in got.into_iter().enumerate() { assert_eq!(col.to_array(), core::array::from_fn(|lane| window.0[lane * step * 6 + i]), "{label}"); }
-            });
+            checked_case(&label, &fixture, &mut (), |()| deinterleave(simd, black_box(&window), 0, step).unwrap(), |(), got| assert_eq!(got.map(<[u8; 16]>::from), core::array::from_fn(|i| core::array::from_fn(|lane| saved[lane * step * 6 + i])), "{label}"));
         }
-        let (bytes, factor) = (u8x16::from_slice(simd, &window.0[..16]), Lanes::splat(simd, 239));
+        let (bytes, factor) = (u8x16::from_slice(simd, &saved[..16]), Lanes::splat(simd, 239));
         let (id, label) = (format!("temporal.project-component.{}", resolved.backend().kind()), "temporal/project-component/16");
         let fixture = Fixture {
             workload_id: label,
             descriptor: r#"{"version":1,"operation":"temporal.project-component","factor":239,"samples_per_call":16,"parity":true}"#,
-            input_fingerprint: fingerprint(window.0[..16].iter().copied().chain(239i32.to_le_bytes())),
+            input_fingerprint: fingerprint(saved[..16].iter().copied().chain(239i32.to_le_bytes())),
             implementation: &id, source, requested_policy: policy, resolved_backend: resolved.name(), production_dispatch: false,
         };
         checked_case(label, &fixture, &mut (), |()| project(decompress(widen_i8(simd, black_box(bytes))), black_box(factor)), |(), got| {
-            let expected = core::array::from_fn(|lane| project_component(super::super::uncompress_tmvp_component(i32::from(window.0[lane] as i8)), 239));
+            let expected = core::array::from_fn(|lane| project_component(super::super::uncompress_tmvp_component(i32::from(saved[lane] as i8)), 239));
             assert_eq!(got.to_array(), expected, "{label}");
         });
     }

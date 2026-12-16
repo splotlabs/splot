@@ -16,10 +16,10 @@ use super::{
 const LANES: usize = 16;
 const GROUPS: usize = 4;
 const CHUNK: usize = LANES * GROUPS;
-const WINDOW: usize = CHUNK * 2 * size_of::<StoredTemporalCell>();
 
 type Lanes<S> = i32x16<S>;
 type Grid<T> = [[T; LANES]; GROUPS];
+type Window = Grid<[u8; 2 * size_of::<StoredTemporalCell>()]>;
 
 /// One target for every value of a saved four-bit reference.
 pub(super) const TARGETS: usize = 16;
@@ -53,6 +53,7 @@ const END_CELL: usize = 7;
 const INT_ROWS: usize = 8;
 const LANE_SPAN: usize = (INT_ROWS - 1) * CHUNK + 1;
 
+#[repr(align(64))]
 #[derive(Debug, Default)]
 pub(super) struct ChunkLanes {
     window: Window,
@@ -428,7 +429,7 @@ fn chunk_lanes<S: Simd, const TRACKED: bool>(
         .as_flattened()
         .get(side * size_of::<StoredTemporalCell>() / 2..)
         .unwrap_or_default();
-    let window = &mut lanes.window.0;
+    let window = lanes.window.as_flattened_mut().as_flattened_mut();
     let needed = count * geometry.step * size_of::<StoredTemporalCell>();
     let copied = stored.len().min(window.len()).min(needed);
     window[..copied].copy_from_slice(&stored[..copied]);
@@ -591,15 +592,6 @@ fn chunk_lanes<S: Simd, const TRACKED: bool>(
     Some(walk & live)
 }
 
-#[derive(Debug)]
-struct Window([u8; WINDOW]);
-
-impl Default for Window {
-    fn default() -> Self {
-        Self([0; WINDOW])
-    }
-}
-
 #[inline]
 fn deinterleave<S: Simd>(
     simd: S,
@@ -607,9 +599,10 @@ fn deinterleave<S: Simd>(
     group: usize,
     step: usize,
 ) -> Option<[u8x16<S>; 3]> {
+    let window = window.as_flattened().as_flattened();
     splot_core::in_scope!(simd, {
         if step == 1 {
-            let span: &[u8; 112] = window.0.get(96 * group..)?.first_chunk()?;
+            let span: &[u8; 112] = window.get(96 * group..)?.first_chunk()?;
             let [even_low, even_high, odd_low, odd_high] = [
                 compact(simd, span, 0)?,
                 compact(simd, span, 48)?,
@@ -621,7 +614,7 @@ fn deinterleave<S: Simd>(
                 [even_low.zip_high(odd_low), even_high.zip_high(odd_high)],
             ))
         } else {
-            let span: &[u8; 192] = window.0.get(192 * group..)?.first_chunk()?;
+            let span: &[u8; 192] = window.get(192 * group..)?.first_chunk()?;
             let [first, second, third, fourth] = [
                 compact(simd, span, 0)?.bitcast::<u32x4<S>>(),
                 compact(simd, span, 48)?.bitcast(),

@@ -10,6 +10,7 @@ const REFINEMV_UNIT_SIZE: usize = 16;
 pub(super) const TIP_PREDICTION_SIZE: usize = 16;
 
 #[derive(Debug)]
+#[repr(align(64))]
 pub(crate) struct TipSearchScratch {
     pub(super) predictions: SearchSamples,
     pub(super) windows: SearchBytes,
