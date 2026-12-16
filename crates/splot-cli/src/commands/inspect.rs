@@ -3,42 +3,31 @@
 
 //! `splot inspect` — print OBUs and headers from a bitstream.
 
-use std::io::{self, BufWriter, Write as _};
+use std::fs::File;
+use std::io::{self, BufRead as _, BufReader, BufWriter, Read, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
 use clap::Args;
+use serde::ser::SerializeSeq as _;
 use serde::{Serialize, Serializer};
-use splot_core::annexb::ObuEnvelope;
 use splot_core::bitio::BitReader;
-use splot_core::headers::buffer_removal_timing::parse_buffer_removal_timing;
-use splot_core::headers::content_interpretation::parse_content_interpretation;
-use splot_core::headers::film_grain::parse_film_grain;
 use splot_core::headers::frame::{
-    CdefParams, DeltaQParams, FilmGrainConfig, FrameHeaderCore, FrameHeaderParseInput,
-    FrameHeaderParseStatus, FrameHeaderPrefix, FrameSize, FrameType, GdfParams, InterStop,
-    InterpolationFilter, MvPrecision, QmSetLevels, QuantizationParams, SefTrailingBits,
-    TipFrameMode, WienerNsFrameFilterBank, parse_frame_header_core,
+    CdefParams, DeltaQParams, FilmGrainConfig, FrameHeaderCore, FrameHeaderParseStatus, FrameSize,
+    FrameType, GdfParams, InterStop, InterpolationFilter, MvPrecision, QmSetLevels,
+    QuantizationParams, SefTrailingBits, TipFrameMode, WienerNsFrameFilterBank,
+    init_core_from_prefix,
 };
-use splot_core::headers::metadata::{parse_metadata_group, parse_metadata_short};
-use splot_core::headers::operating_point_set::parse_operating_point_set;
-use splot_core::headers::quantizer_matrix::parse_quantizer_matrix;
-use splot_core::headers::sequence::{
-    MAX_SEQ_NUM, SequenceHeader, SequenceHeaderId, parse_sequence_header,
-};
+use splot_core::headers::sequence::SequenceHeaderId;
 use splot_core::headers::tile_group::{
     TileFramingDefect, TileGroupLayout, parse_tile_group_framing, parse_tile_group_structure,
 };
-use splot_core::hls::parse_multi_frame_header;
-use splot_core::hls_state::ancillary::MfhSlotTable;
-use splot_core::ivf::{IvfFrame, IvfHeader};
-use splot_core::obu::{FramePayloadPrefix, ObuHeader, ParsedObu, PayloadStatus};
-use splot_core::stream::{ParsedBitstream, parse_bitstream_partial};
-use splot_core::types::ObuType;
+use splot_core::ivf::IVF_FRAME_HEADER_SIZE;
+use splot_core::obu::{FramePayloadPrefix, ObuHeader, ObuPayload, ParsedObu, PayloadStatus};
+use splot_parser::{FramingError, IvfRecord, Obu, ObuFacts, Parser, Unit, UnitReader};
 
 use crate::commands::atlas::AtlasSegmentView;
-use crate::commands::read_input;
 
 /// Arguments for `splot inspect`.
 #[derive(Args, Debug)]
@@ -104,59 +93,70 @@ macro_rules! jpush {
 }
 macro_rules! jobj { ($($tt:tt)*) => {{ let mut o = JsonObj(Vec::new()); jpush!(o; $($tt)*); o }}; }
 
-fn inspect_record(
-    index: usize,
-    obu: &ObuEnvelope<'_>,
-    sequences: &mut [Option<Box<SequenceHeader>>; MAX_SEQ_NUM as usize],
-    mfhs: &mut MfhSlotTable,
-    ivf_header: Option<IvfHeader>,
-    ivf_frame: Option<IvfFrame<'_>>,
-) -> JsonObj {
-    let payload = obu.payload_status();
-    let payload_status = match &payload {
-        Ok(PayloadStatus::Parsed(p)) => {
-            jobj! { @"status": "parsed", @"syntax": p.syntax_name(), @"feature": p.feature_id() }
-        }
-        Ok(PayloadStatus::Opaque(_)) => jobj! { @"status": "opaque" },
-        Ok(PayloadStatus::PrefixParsed {
-            prefix,
-            blocked_on,
-            feature,
+fn payload_status_view(payload: &splot_core::error::Result<ObuPayload<'_>>) -> JsonObj {
+    match payload {
+        Err(e)
+        | Ok(ObuPayload {
+            tail: Some(Err(e)), ..
         }) => {
-            jobj! { @"status": "prefix_parsed_awaiting_state", @"syntax": prefix.label(), @"feature": *feature, @"blocked_on": *blocked_on }
-        }
-        Ok(PayloadStatus::Unimplemented { feature, .. }) => {
-            jobj! { @"status": "unimplemented", @"feature": *feature }
-        }
-        Err(e) => {
             jobj! { @"status": "invalid", @"feature": "AV2-5.2.1-OBU-DISPATCH", "error": e.to_string() }
         }
+        Ok(ObuPayload { syntax, .. }) => match syntax {
+            PayloadStatus::Parsed(ParsedObu::SequenceHeader(seq))
+                if let Some(feature) = seq.unimplemented_at =>
+            {
+                jobj! { @"status": "unimplemented", @"feature": feature }
+            }
+            PayloadStatus::Parsed(p) => {
+                jobj! { @"status": "parsed", @"syntax": p.syntax_name(), @"feature": p.feature_id() }
+            }
+            PayloadStatus::Opaque(_) => jobj! { @"status": "opaque" },
+            PayloadStatus::PrefixParsed {
+                prefix,
+                blocked_on,
+                feature,
+            } => {
+                jobj! { @"status": "prefix_parsed_awaiting_state", @"syntax": prefix.label(), @"feature": *feature, @"blocked_on": *blocked_on }
+            }
+            PayloadStatus::Unimplemented { feature, .. } => {
+                jobj! { @"status": "unimplemented", @"feature": *feature }
+            }
+        },
+    }
+}
+
+fn inspect_record(
+    index: usize,
+    obu: &Obu<'_>,
+    facts: &ObuFacts<'_>,
+    record: Option<IvfRecord>,
+) -> JsonObj {
+    let activation_only;
+    let core = match facts.frame.as_ref().map(|frame| &frame.header) {
+        Some(Some(header)) => header.as_deref().ok(),
+        Some(None) => {
+            activation_only = activation_fields(obu, facts);
+            activation_only.as_ref()
+        }
+        None => None,
     };
-    let (prefix, parsed) = match payload {
-        Ok(PayloadStatus::Parsed(p)) => (None, Some(p)),
+    let (prefix, syntax) = match facts.payload.as_ref().map(|payload| &payload.syntax) {
         Ok(PayloadStatus::PrefixParsed { prefix, .. }) => (Some(prefix), None),
-        Err(_) | Ok(PayloadStatus::Unimplemented { .. }) => (None, partial_payload(obu)),
+        Ok(PayloadStatus::Parsed(parsed)) => (None, inspect_syntax(parsed)),
         _ => (None, None),
     };
-    let fp = match prefix {
-        Some(FramePayloadPrefix::FrameHeader(p)) => Some(p),
-        Some(FramePayloadPrefix::TileGroup(g)) => g.frame_header,
-        _ => None,
-    };
-    let (core_view, tile_view) = inspect_frame_views(obu, fp.as_ref(), sequences, mfhs);
-    let syntax = parsed.and_then(|p| inspect_syntax(p, obu, sequences, mfhs));
     let mut obj = jobj! {
         "index": index, "byte_offset": obu.offset.get(), "size": obu.size, "payload_len": obu.payload.len(),
-        ?@"ivf_header": ivf_header.map(|h| jobj! {
+        ?@"ivf_header": record.map(|IvfRecord { header: h, .. }| jobj! {
             "fourcc": fourcc_string(h.fourcc), "width": h.width, "height": h.height,
             "timebase_denominator": h.timebase_denominator, "timebase_numerator": h.timebase_numerator,
             "declared_frame_count": h.frame_count
         }),
-        ?@"ivf_frame": ivf_frame.map(|f| jobj! {
-            "index": f.index, "header_offset": f.header_offset.get(),
-            "payload_offset": f.payload_offset.get(), "size": f.size, "pts": f.pts
+        ?@"ivf_frame": record.map(|r| jobj! {
+            "index": r.index, "header_offset": r.offset.get() - IVF_FRAME_HEADER_SIZE as u64,
+            "payload_offset": r.offset.get(), "size": r.len, "pts": r.pts
         }),
-        @"payload_status": payload_status
+        @"payload_status": payload_status_view(&facts.payload)
     };
     if let Some((k, v)) = syntax {
         obj.0.push((k, v));
@@ -174,53 +174,57 @@ fn inspect_record(
         _ => None,
     };
     jpush!(obj;
-        ?@"frame_header_prefix": fp.as_ref().map(|p| jobj! {
+        ?@"frame_header_prefix": facts.frame_header_prefix().map(|p| jobj! {
             @"payload_kind": "frame_header_prefix", @"prefix_status": "activation_fields_only",
             "cur_mfh_id": p.cur_mfh_id.get(), ?"seq_header_id_in_frame_header": p.seq_header_id_in_frame_header,
             ?"referenced_sequence_header_id": p.referenced_sequence_header_id.map(SequenceHeaderId::get),
             "is_key_frame": p.is_key_frame, "is_bridge": p.is_bridge, "is_regular": p.is_regular
         }),
-        ?@"frame_header_core": core_view, ?@"frame_header_copy": copy_view,
-        ?@"tile_group_structure": tile_view, @"header": obu.header
+        ?@"frame_header_core": core.map(frame_header_core_view), ?@"frame_header_copy": copy_view,
+        ?@"tile_group_structure": core.and_then(|core| tile_group_view(obu, core)), @"header": obu.header
     );
     obj
 }
 
-fn inspect_syntax(
-    parsed: ParsedObu,
-    obu: &ObuEnvelope<'_>,
-    sequences: &mut [Option<Box<SequenceHeader>>; MAX_SEQ_NUM as usize],
-    mfhs: &mut MfhSlotTable,
-) -> Option<(&'static str, JVal)> {
+/// The frame header of an OBU whose sequence header is not available.
+fn activation_fields(obu: &Obu<'_>, facts: &ObuFacts<'_>) -> Option<FrameHeaderCore> {
+    let Ok(PayloadStatus::PrefixParsed { prefix, .. }) = facts.payload.as_ref().map(|p| &p.syntax)
+    else {
+        return None;
+    };
+    let (prefix, bits) = prefix.frame_header()?;
+    let mut core = init_core_from_prefix(prefix, obu.header.obu_type, false);
+    core.consumed_bits = bits - u64::from(obu.header.obu_type.is_tile_group());
+    Some(core)
+}
+
+fn inspect_syntax(parsed: &ParsedObu) -> Option<(&'static str, JVal)> {
     let pair = |k, v: JsonObj| Some((k, JVal::Obj(v)));
     match parsed {
         ParsedObu::SequenceHeader(seq) => {
-            let g = seq.general;
-            let view = jobj! {
-                "seq_header_id": g.seq_header_id.get(), "seq_profile_idc": g.seq_profile_idc.get(),
-                "single_picture_header_flag": g.single_picture_header_flag,
-                "chroma_format_idc": g.chroma_format_idc.get(), "bit_depth": g.bit_depth_idc.bit_depth(),
-                "max_tlayer_id": g.max_tlayer_id.get(), "max_mlayer_id": g.max_mlayer_id.get(),
-                "fully_parsed": seq.is_fully_parsed(), ?"unimplemented_at": seq.unimplemented_at,
-                @"children": jobj! {
-                    "partition": seq.partition.is_some(), "segment": seq.segment.is_some(),
-                    "intra": seq.intra.is_some(), "inter": seq.inter.is_some(),
-                    "screen_content": seq.screen_content.is_some(),
-                    "transform_quant_entropy": seq.transform_quant_entropy.is_some(),
-                    "filter": seq.filter.is_some(), "tile": seq.tile.is_some(),
-                    "film_grain_params_present": seq.film_grain_params_present.is_some()
-                }
-            };
-            sequences[usize::from(g.seq_header_id.get())] = Some(seq);
-            pair("sequence_header", view)
-        }
-        ParsedObu::MultiFrameHeader(mfh) => {
-            mfhs.save_from_obu(obu, &mfh);
-            None
+            let g = &seq.general;
+            pair(
+                "sequence_header",
+                jobj! {
+                    "seq_header_id": g.seq_header_id.get(), "seq_profile_idc": g.seq_profile_idc.get(),
+                    "single_picture_header_flag": g.single_picture_header_flag,
+                    "chroma_format_idc": g.chroma_format_idc.get(), "bit_depth": g.bit_depth_idc.bit_depth(),
+                    "max_tlayer_id": g.max_tlayer_id.get(), "max_mlayer_id": g.max_mlayer_id.get(),
+                    "fully_parsed": seq.is_fully_parsed(), ?"unimplemented_at": seq.unimplemented_at,
+                    @"children": jobj! {
+                        "partition": seq.partition.is_some(), "segment": seq.segment.is_some(),
+                        "intra": seq.intra.is_some(), "inter": seq.inter.is_some(),
+                        "screen_content": seq.screen_content.is_some(),
+                        "transform_quant_entropy": seq.transform_quant_entropy.is_some(),
+                        "filter": seq.filter.is_some(), "tile": seq.tile.is_some(),
+                        "film_grain_params_present": seq.film_grain_params_present.is_some()
+                    }
+                },
+            )
         }
         ParsedObu::AtlasSegment(a) => Some((
             "atlas_segment",
-            JVal::Atlas(Box::new(AtlasSegmentView::new(*a))),
+            JVal::Atlas(Box::new(AtlasSegmentView::new(a.as_ref().clone()))),
         )),
         ParsedObu::BufferRemovalTiming(brt) => {
             let ops = brt.ops_reference();
@@ -309,39 +313,6 @@ fn inspect_syntax(
     }
 }
 
-fn partial_payload(obu: &ObuEnvelope<'_>) -> Option<ParsedObu> {
-    let mut r = BitReader::new(obu.payload, obu.payload_offset());
-    let l = obu.header.extended_layer_id;
-    Some(match obu.header.obu_type {
-        ObuType::SequenceHeader => {
-            ParsedObu::SequenceHeader(Box::new(parse_sequence_header(&mut r).ok()?))
-        }
-        ObuType::MultiFrameHeader => {
-            ParsedObu::MultiFrameHeader(Box::new(parse_multi_frame_header(&mut r).ok()?))
-        }
-        ObuType::OperatingPointSet => {
-            ParsedObu::OperatingPointSet(Box::new(parse_operating_point_set(&mut r, l).ok()?))
-        }
-        ObuType::BufferRemovalTiming => {
-            ParsedObu::BufferRemovalTiming(parse_buffer_removal_timing(&mut r).ok()?)
-        }
-        ObuType::QuantizationMatrix => {
-            ParsedObu::QuantizationMatrix(Box::new(parse_quantizer_matrix(&mut r).ok()?))
-        }
-        ObuType::FilmGrain => ParsedObu::FilmGrain(Box::new(parse_film_grain(&mut r).ok()?)),
-        ObuType::ContentInterpretation => {
-            ParsedObu::ContentInterpretation(parse_content_interpretation(&mut r).ok()?)
-        }
-        ObuType::MetadataShort => ParsedObu::MetadataShort(Box::new(
-            parse_metadata_short(&mut r, obu.payload.len()).ok()?,
-        )),
-        ObuType::MetadataGroup => {
-            ParsedObu::MetadataGroup(Box::new(parse_metadata_group(&mut r, l).ok()?))
-        }
-        _ => return None,
-    })
-}
-
 fn fourcc_string(fourcc: [u8; 4]) -> String {
     fourcc
         .iter()
@@ -355,73 +326,48 @@ fn fourcc_string(fourcc: [u8; 4]) -> String {
         .collect()
 }
 
-fn inspect_frame_views(
-    obu: &ObuEnvelope<'_>,
-    prefix: Option<&FrameHeaderPrefix>,
-    sequences: &[Option<Box<SequenceHeader>>; MAX_SEQ_NUM as usize],
-    mfhs: &MfhSlotTable,
-) -> (Option<JsonObj>, Option<JsonObj>) {
-    let Some(prefix) = prefix else {
-        return (None, None);
-    };
-    let mfh_record = mfhs.get(prefix.cur_mfh_id);
-    let active_sequence = if prefix.cur_mfh_id.is_zero() {
-        prefix.referenced_sequence_header_id
-    } else {
-        mfh_record.map(|r| r.mfh_seq_header_id)
+fn tile_group_view(obu: &Obu<'_>, core: &FrameHeaderCore) -> Option<JsonObj> {
+    if !obu.header.obu_type.is_tile_group()
+        || core.status != FrameHeaderParseStatus::IntraHeaderComplete
+        || core.frame_is_intra != Some(true)
+    {
+        return None;
     }
-    .and_then(|id| sequences[usize::from(id.get())].as_deref());
-    let obu_type = obu.header.obu_type;
+    let tile_info = core.tile_info.as_ref()?;
+    let layout = TileGroupLayout::from(tile_info);
     let mut reader = BitReader::new(obu.payload, obu.payload_offset());
-    let is_tile_group = obu_type.is_tile_group();
-    if is_tile_group && reader.read_bit().is_err() {
-        return (None, None);
+    reader.skip_bits(core.consumed_bits + 1).ok()?;
+    let s = parse_tile_group_structure(&mut reader, layout, obu.payload.len() as u64).ok()?;
+    let (mut framing_vec, mut defect) = (Vec::new(), None);
+    if let (Some(hb), Some(ps)) = (s.header_bytes, s.payload_size)
+        && s.tg_end >= s.tg_start
+    {
+        let count = u64::from(s.tg_end - s.tg_start) + 1;
+        let tsb = match tile_info.tile_size_bytes {
+            Some(t) if (1..=4).contains(&t) => Some(t),
+            None if count == 1 => Some(1),
+            _ => None,
+        };
+        if let Some(tsb) = tsb
+            && let Some(region) = obu.payload.get(
+                usize::try_from(hb).unwrap_or(usize::MAX)
+                    ..usize::try_from(hb.saturating_add(ps))
+                        .unwrap_or(usize::MAX)
+                        .min(obu.payload.len()),
+            )
+        {
+            let framing = parse_tile_group_framing(region, s.tg_start, s.tg_end, tsb, false);
+            framing_vec = framing.tiles.iter().map(|t| jobj! { "tile_num": t.tile_num, ?"size_field_offset": t.size_field_offset, "tile_data_offset": t.tile_data_offset, "tile_size": t.tile_size }).collect();
+            defect = framing.defect.map(TileFramingDefect::label);
+        }
     }
-    let input = FrameHeaderParseInput {
-        obu_type,
-        obu_mlayer_id: obu.header.embedded_layer_id,
-        obu_tlayer_id: obu.header.temporal_layer_id,
-        first_picture_in_tu: false,
-        active_sequence,
-        mfh_record,
-        reference_state: None,
-    };
-    let Ok(core) = parse_frame_header_core(&mut reader, &input) else {
-        return (None, None);
-    };
-    let tile_view = (is_tile_group && core.status == FrameHeaderParseStatus::IntraHeaderComplete && core.frame_is_intra == Some(true))
-        .then(|| {
-            let tile_info = core.tile_info.as_ref()?;
-            let layout = TileGroupLayout::from(tile_info);
-            let s = parse_tile_group_structure(&mut reader, layout, obu.payload.len() as u64).ok()?;
-            let (mut framing_vec, mut defect) = (Vec::new(), None);
-            if let (Some(hb), Some(ps)) = (s.header_bytes, s.payload_size)
-                && s.tg_end >= s.tg_start
-            {
-                let count = u64::from(s.tg_end - s.tg_start) + 1;
-                let tsb = match tile_info.tile_size_bytes {
-                    Some(t) if (1..=4).contains(&t) => Some(t),
-                    None if count == 1 => Some(1),
-                    _ => None,
-                };
-                if let Some(tsb) = tsb
-                    && let Some(region) = obu.payload.get(usize::try_from(hb).unwrap_or(usize::MAX)..usize::try_from(hb.saturating_add(ps)).unwrap_or(usize::MAX).min(obu.payload.len()))
-                {
-                    let framing = parse_tile_group_framing(region, s.tg_start, s.tg_end, tsb, false);
-                    framing_vec = framing.tiles.iter().map(|t| jobj! { "tile_num": t.tile_num, ?"size_field_offset": t.size_field_offset, "tile_data_offset": t.tile_data_offset, "tile_size": t.tile_size }).collect();
-                    defect = framing.defect.map(TileFramingDefect::label);
-                }
-            }
-            Some(jobj! {
-                @"payload_kind": "tile_group_structure", "num_tiles": layout.num_tiles,
-                "tile_start_and_end_present_flag": s.tile_start_and_end_present_flag,
-                "tg_start": s.tg_start, "tg_end": s.tg_end, @"status": s.outcome.label(),
-                ?"header_bytes": s.header_bytes, ?"payload_size": s.payload_size,
-                [@]"tile_framing": framing_vec, ?"tile_framing_defect": defect
-            })
-        })
-        .flatten();
-    (Some(frame_header_core_view(&core)), tile_view)
+    Some(jobj! {
+        @"payload_kind": "tile_group_structure", "num_tiles": layout.num_tiles,
+        "tile_start_and_end_present_flag": s.tile_start_and_end_present_flag,
+        "tg_start": s.tg_start, "tg_end": s.tg_end, @"status": s.outcome.label(),
+        ?"header_bytes": s.header_bytes, ?"payload_size": s.payload_size,
+        [@]"tile_framing": framing_vec, ?"tile_framing_defect": defect
+    })
 }
 
 fn frame_header_core_view(core: &FrameHeaderCore) -> JsonObj {
@@ -504,17 +450,36 @@ fn frame_header_core_view(core: &FrameHeaderCore) -> JsonObj {
 }
 
 pub(crate) fn run(args: &InspectArgs) -> Result<ExitCode> {
-    let data = read_input(&args.input)?;
-    let parsed = parse_bitstream_partial(&data);
+    let failed_to_read = || format!("failed to read input file: {}", args.input.display());
+    let mut input = BufReader::new(File::open(&args.input).with_context(failed_to_read)?);
+    input.fill_buf().with_context(failed_to_read)?;
+    let mut reader = UnitReader::with_max_unit_bytes(input, usize::MAX);
     let mut out = BufWriter::new(io::stdout().lock());
-    if args.json {
-        serde_json::to_writer_pretty(&mut out, &InspectRecords(&parsed))
-            .context("failed to serialize inspection")?;
+    let issues = if args.json {
+        let mut parser = Parser::new();
+        parser.accept_invalid_payload_ends();
+        let mut json = serde_json::Serializer::pretty(&mut out);
+        let mut records = json.serialize_seq(None)?;
+        let issues = visit_obus(&mut reader, |index, obu, record| {
+            let facts = parser.observe(obu);
+            let record = inspect_record(index, obu, &facts, record);
+            records
+                .serialize_element(&record)
+                .context("failed to serialize inspection")
+        })
+        .with_context(failed_to_read)?;
+        records.end()?;
         writeln!(out)?;
+        issues
     } else {
-        if let ParsedBitstream::Ivf(p) = &parsed
-            && let Some(h) = p.header
-        {
+        let (mut count, mut text) = (0, Vec::new());
+        let issues = visit_obus(&mut reader, |index, obu, _| {
+            count = index + 1;
+            print_obu(&mut text, index, obu, args.headers)?;
+            Ok(())
+        })
+        .with_context(failed_to_read)?;
+        if let Some(h) = reader.ivf_header() {
             writeln!(
                 out,
                 "IVF fourcc={} {}x{} timebase={}/{} declared_frames={}",
@@ -526,106 +491,89 @@ pub(crate) fn run(args: &InspectArgs) -> Result<ExitCode> {
                 h.frame_count
             )?;
         }
-        match &parsed {
-            ParsedBitstream::AnnexB(p) => {
-                print_obus(&mut out, p.obus.len(), p.obus.iter(), args.headers)?;
-            }
-            ParsedBitstream::Ivf(p) => print_obus(
-                &mut out,
-                p.frames.iter().map(|f| f.obus.len()).sum(),
-                p.frames.iter().flat_map(|f| f.obus.iter()),
-                args.headers,
-            )?,
-        }
-    }
+        writeln!(out, "{count} OBU(s)")?;
+        out.write_all(&text)?;
+        issues
+    };
     out.flush()?;
-    Ok(ExitCode::from(u8::from(print_parse_issues(&parsed))))
+    let mut err = io::stderr().lock();
+    for issue in &issues {
+        let _ = writeln!(err, "error: {issue}");
+    }
+    if let Some(warning) = reader.ivf_warning() {
+        let _ = writeln!(err, "warning: {}: {warning}", warning.rule_id());
+    }
+    Ok(ExitCode::from(u8::from(!issues.is_empty())))
 }
 
-struct InspectRecords<'a>(&'a ParsedBitstream<'a>);
-impl Serialize for InspectRecords<'_> {
-    fn serialize<S: Serializer>(&self, ser: S) -> std::result::Result<S::Ok, S::Error> {
-        use serde::ser::SerializeSeq as _;
-        let mut seqs: [Option<Box<SequenceHeader>>; MAX_SEQ_NUM as usize] = Default::default();
-        let (mut mfhs, mut index, mut seq) =
-            (MfhSlotTable::default(), 0usize, ser.serialize_seq(None)?);
-        let mut emit = |obus: &[ObuEnvelope<'_>], hdr, frame| -> Result<(), S::Error> {
-            for obu in obus {
-                seq.serialize_element(&inspect_record(
-                    index, obu, &mut seqs, &mut mfhs, hdr, frame,
-                ))?;
-                index += 1;
+/// Calls `visit` with the index, the OBU and the IVF record of each OBU in input order. Returns
+/// the parse failures.
+fn visit_obus<R: Read>(
+    reader: &mut UnitReader<R>,
+    mut visit: impl FnMut(usize, &Obu<'_>, Option<IvfRecord>) -> Result<()>,
+) -> Result<Vec<String>> {
+    let (mut index, mut issues) = (0, Vec::new());
+    let mut visit_unit = |unit: Unit<'_>| {
+        unit.obus().flatten().try_for_each(|obu| {
+            visit(index, &obu, unit.record)?;
+            index += 1;
+            Ok::<_, anyhow::Error>(())
+        })
+    };
+    loop {
+        let error = match reader.next_unit() {
+            Ok(Some(unit)) => {
+                visit_unit(unit)?;
+                continue;
             }
-            Ok(())
+            Ok(None) => return Ok(issues),
+            Err(error) => error,
         };
-        match self.0 {
-            ParsedBitstream::AnnexB(p) => emit(&p.obus, None, None)?,
-            ParsedBitstream::Ivf(p) => {
-                for f in &p.frames {
-                    emit(&f.obus, p.header, Some(f.frame))?;
-                }
-            }
+        let rejected = reader.valid_prefix();
+        if let Some(unit) = rejected {
+            visit_unit(unit)?;
         }
-        seq.end()
+        issues.push(match (error, rejected.and_then(|unit| unit.record)) {
+            (
+                FramingError::Malformed { source, .. } | FramingError::Truncated { source, .. },
+                Some(record),
+            ) => format!(
+                "failed to parse IVF frame {} payload: {source}",
+                record.index
+            ),
+            (
+                FramingError::Malformed { source, .. } | FramingError::Truncated { source, .. },
+                None,
+            ) => {
+                format!("failed to parse remainder of bitstream: {source}")
+            }
+            (FramingError::Ivf(source), _) => format!("failed to parse IVF container: {source}"),
+            (error, _) => return Err(error.into()),
+        });
     }
 }
 
-fn print_obus<'d>(
+fn print_obu(
     out: &mut impl io::Write,
-    count: usize,
-    obus: impl Iterator<Item = &'d ObuEnvelope<'d>>,
+    index: usize,
+    obu: &Obu<'_>,
     headers_only: bool,
 ) -> io::Result<()> {
-    writeln!(out, "{count} OBU(s)")?;
-    for (i, obu) in obus.enumerate() {
-        let h = &obu.header;
-        writeln!(
-            out,
-            "OBU #{i}  @byte {}  size={}  type={}({})  ext={}  tlayer={} mlayer={} xlayer={}",
-            obu.offset,
-            obu.size,
-            h.obu_type.spec_name(),
-            h.obu_type.raw(),
-            h.has_header_extension,
-            h.temporal_layer_id.get(),
-            h.embedded_layer_id.get(),
-            h.extended_layer_id.get()
-        )?;
-        if !headers_only {
-            writeln!(out, "        payload: {} byte(s)", obu.payload.len())?;
-        }
+    let h = &obu.header;
+    writeln!(
+        out,
+        "OBU #{index}  @byte {}  size={}  type={}({})  ext={}  tlayer={} mlayer={} xlayer={}",
+        obu.offset,
+        obu.size,
+        h.obu_type.spec_name(),
+        h.obu_type.raw(),
+        h.has_header_extension,
+        h.temporal_layer_id.get(),
+        h.embedded_layer_id.get(),
+        h.extended_layer_id.get()
+    )?;
+    if !headers_only {
+        writeln!(out, "        payload: {} byte(s)", obu.payload.len())?;
     }
     Ok(())
-}
-
-fn print_parse_issues(parsed: &ParsedBitstream<'_>) -> bool {
-    let (mut failed, mut err) = (false, io::stderr().lock());
-    match parsed {
-        ParsedBitstream::AnnexB(p) => {
-            if let Some(e) = &p.error {
-                let _ = writeln!(err, "error: failed to parse remainder of bitstream: {e}");
-                failed = true;
-            }
-        }
-        ParsedBitstream::Ivf(p) => {
-            for f in &p.frames {
-                if let Some(e) = &f.error {
-                    let _ = writeln!(
-                        err,
-                        "error: failed to parse IVF frame {} payload: {e}",
-                        f.frame.index
-                    );
-                    failed = true;
-                }
-            }
-            for w in &p.warnings {
-                let _ = writeln!(err, "warning: {}: {w}", w.rule_id());
-            }
-            if let Some(e) = &p.error {
-                let _ = writeln!(err, "error: failed to parse IVF container: {e}");
-                failed = true;
-            }
-        }
-    }
-    failed
 }

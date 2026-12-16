@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+//! Runs the examples on small streams.
+#![expect(clippy::unwrap_used)]
+
+#[expect(dead_code)]
+#[path = "../examples/chunks.rs"]
+mod chunks;
+#[expect(dead_code)]
+mod common;
+#[expect(dead_code)]
+#[path = "../examples/index.rs"]
+mod index;
+#[expect(dead_code)]
+#[path = "../examples/unit.rs"]
+mod unit;
+
+use splot_parser::splot_core::ivf::{IvfHeader, write_ivf_frame, write_ivf_header};
+use splot_parser::splot_core::span::ByteOffset;
+
+#[test]
+fn a_sample_is_described_at_its_offset() {
+    let sample = common::units("syn-output-ci-2frame-64x64.ivf")[0].concat();
+    let mut out = Vec::new();
+    unit::describe(&sample, ByteOffset::new(5000), &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.starts_with("5001: TemporalDelimiter, 0 payload bytes\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("frame type Some(Key), order hint Some(0)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("layer 0: Some((64, 64)), 8 bits, timing Some("),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_units_do_not_depend_on_the_chunks() {
+    let units = common::units("syn-2seq-crop-intra-64x64.obu");
+    let units: Vec<_> = units.iter().map(|obus| obus.concat()).collect();
+    let stream = units.concat();
+    for chunk in [1, 7, stream.len()] {
+        let mut found = Vec::new();
+        chunks::each_unit(&stream[..], chunk, |offset, unit| {
+            found.push((offset.get(), unit.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+        let second = units[0].len() as u64;
+        assert_eq!(found, [(0, units[0].clone()), (second, units[1].clone())]);
+    }
+}
+
+#[test]
+fn the_index_names_each_unit_of_a_record() {
+    let units = common::units("syn-frame-olk-leading-64x64.ivf");
+    let units: Vec<_> = units.iter().map(|obus| obus.concat()).collect();
+    let mut file = Vec::new();
+    let header = IvfHeader::new(*b"AV02", 64, 64, 30, 1, 2);
+    write_ivf_header(&mut file, &header).unwrap();
+    write_ivf_frame(&mut file, 0, &units[..2].concat()).unwrap();
+    write_ivf_frame(&mut file, 7, &units[0]).unwrap();
+    let (first, second) = (44, 44 + units[0].len());
+    let third = second + units[1].len() + 12;
+    let mut out = Vec::new();
+    index::index(&file[..], &mut out).unwrap();
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        format!(
+            "unit 0 at {first}: ClosedLoopKey, record 0, pts 0\n\
+             unit 1 at {second}: OpenLoopKey, record 0, pts 0\n\
+             unit 2 at {third}: ClosedLoopKey, record 1, pts 7\n"
+        )
+    );
+}

@@ -217,6 +217,8 @@ pub struct Parser {
     unit_offset: Option<ByteOffset>,
     access: UnitAccess,
     external: bool,
+    /// See [`Parser::accept_invalid_payload_ends`].
+    accepts_invalid_ends: bool,
 }
 
 impl Parser {
@@ -243,6 +245,13 @@ impl Parser {
     /// interpretation and not the default one. [`Self::reset`] also forgets this.
     pub const fn expect_external_configuration(&mut self) {
         self.external = true;
+    }
+
+    /// Uses sequence headers and multi-frame headers whose syntax is complete but whose trailing
+    /// bits are invalid. A tool that shows as much as possible of a malformed stream can need
+    /// this. [`Self::reset`] also forgets it.
+    pub const fn accept_invalid_payload_ends(&mut self) {
+        self.accepts_invalid_ends = true;
     }
 
     /// Parses the OBUs of `bytes`, whose first byte is at the absolute position `offset`.
@@ -287,7 +296,9 @@ impl Parser {
         let ends_unit = ty == ObuType::TemporalDelimiter && x.is_global();
         let previous_unit =
             (ends_unit && self.unit_offset.is_some()).then(|| self.end_temporal_unit());
-        self.unit_offset.get_or_insert(obu.offset);
+        if !ty.is_reserved() {
+            self.unit_offset.get_or_insert(obu.offset);
+        }
         let first_picture_in_tu = !self.pictures_in_tu.contains(x);
         let mut facts = ObuFacts {
             temporal_unit: self.temporal_unit,
@@ -305,8 +316,10 @@ impl Parser {
         match &facts.payload {
             Ok(ObuPayload {
                 syntax: PayloadStatus::Parsed(ParsedObu::SequenceHeader(header)),
-                tail: None | Some(Ok(())),
-            }) if can_activate(obu) => {
+                tail,
+            }) if can_activate(obu)
+                && (self.accepts_invalid_ends || matches!(tail, None | Some(Ok(())))) =>
+            {
                 let id = header.general.seq_header_id;
                 facts.sequence = Some(SequenceReference::Available(id));
                 facts.replaced = self.store_sequence(x, header.as_ref().clone(), Some(obu.offset));
@@ -319,7 +332,7 @@ impl Parser {
             }) => {
                 let layer = self.layers[usize::from(x.get())].get_or_insert_default();
                 facts.sequence = Some(layer.reference(header.mfh_seq_header_id));
-                if matches!(tail, Some(Ok(())))
+                if (self.accepts_invalid_ends || matches!(tail, Some(Ok(()))))
                     && let Some(id) = layer.multi_frame_headers.save_from_obu(obu, header)
                 {
                     let sent = AccessDependency::MultiFrameHeader(id.get());

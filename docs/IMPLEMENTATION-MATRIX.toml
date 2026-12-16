@@ -8688,7 +8688,7 @@ module = "crates/splot-cli/src/commands/inspect.rs"
 change_id = ""
 owner = "cli"
 risk = "low"
-notes = "Lists OBUs and headers with text or JSON output, including the parseable prefix before a tail error. Snapshot coverage is tracked by CONF-INSPECT-SNAPSHOTS."
+notes = "Lists OBUs and headers with text or JSON output, including the parseable prefix before a tail error. Framing, payload syntax, reference state and the active headers come from splot-parser; the command owns the JSON fields, the text and the exit code. It reads one temporal unit at a time. Snapshot coverage is tracked by CONF-INSPECT-SNAPSHOTS."
 
 [feature.status]
 mapped = "done"
@@ -21204,7 +21204,7 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-parser/tests/framing.rs", "crates/splot-parser/tests/parser.rs", "crates/splot-parser/tests/stream_info.rs"]
+tests = ["crates/splot-parser/tests/examples.rs", "crates/splot-parser/tests/framing.rs", "crates/splot-parser/tests/parser.rs", "crates/splot-parser/tests/stream_info.rs"]
 commands = ["cargo test -p splot-parser"]
 fixtures = []
 diagnostics = []
@@ -21221,7 +21221,7 @@ module = "crates/splot-validate/src/validator/streaming.rs"
 change_id = "streaming-validator-input"
 owner = "cli"
 risk = "low"
-notes = "ValidationSession checks units or OBUs as the application receives them, with a limit for the findings it keeps, an explicit finish and a reset. The state for rules that compare with earlier OBUs has a limit too, so that the memory and the time for each unit do not grow with the stream. Validator::validate_reader and validate_bytes read units from TemporalUnitReader into the same session, preserving deferred-diagnostic order. Properties compare arbitrary raw/IVF-prefixed input and fragmented reads. Malformed input produces reports; I/O failure or an over-cap unit produces StreamValidateError. The CLI streams files and stdin; inspect still reads an in-memory bitstream."
+notes = "ValidationSession checks units or OBUs as the application receives them, with a limit for the findings it keeps, an explicit finish and a reset. The state for rules that compare with earlier OBUs has a limit too, so that the memory and the time for each unit do not grow with the stream. Validator::validate_reader and validate_bytes read units from TemporalUnitReader into the same session, preserving deferred-diagnostic order. Properties compare arbitrary raw/IVF-prefixed input and fragmented reads. Malformed input produces reports; I/O failure or an over-cap unit produces StreamValidateError. The CLI streams files and stdin."
 
 [feature.status]
 mapped = "done"

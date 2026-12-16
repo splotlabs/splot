@@ -324,6 +324,63 @@ fn inspect_cli_headers_ivf_and_obus() {
 }
 
 #[test]
+fn inspect_continues_after_a_malformed_ivf_record_and_keeps_the_positions() {
+    let unit = std::fs::read(fixture("conformant.av2")).expect("fixture");
+    let two = [&unit[..], &unit].concat();
+    let cut = &unit[..unit.len() - 1];
+    let file = Tmp::input("ivf", &ivf_stream(&[&two, cut, &unit]));
+    let json = splot(&["inspect", "--json", file.s()]);
+    let records: Value = serde_json::from_slice(&json.stdout).expect("valid JSON");
+    let positions: Vec<_> = records
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|r| {
+            let number = |path: &str| r.pointer(path).and_then(Value::as_u64);
+            let frame = number("/ivf_frame/index").expect("frame");
+            (frame, number("/ivf_frame/pts"), number("/byte_offset"))
+        })
+        .collect();
+    let at = |record: u64, offset: u64| (record, Some(record), Some(offset));
+    assert_eq!(
+        positions,
+        [
+            at(0, 45),
+            at(0, 47),
+            at(0, 59),
+            at(0, 61),
+            at(1, 85),
+            at(2, 110),
+            at(2, 112)
+        ]
+    );
+    let text = splot(&["inspect", file.s()]);
+    assert!(String::from_utf8_lossy(&text.stdout).contains("\n7 OBU(s)\n"));
+    for out in [json, text] {
+        assert_eq!(out.status.code(), Some(1));
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error.starts_with("error: failed to parse IVF frame 1 payload: "),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn inspect_shows_complete_headers_of_inter_frames() {
+    let vector = common::conformance_vector("syn-frame-olk-leading-64x64.ivf");
+    let records = inspect_json(&vector);
+    let headers = records.as_array().expect("array").iter();
+    let status = headers.filter_map(|r| r.pointer("/frame_header_core/status"));
+    let status: Vec<_> = status.filter_map(Value::as_str).collect();
+    assert!(status.contains(&"inter_header_complete"));
+    assert!(
+        status.iter().all(|s| s.ends_with("_header_complete")),
+        "{status:?}"
+    );
+}
+
+#[test]
 fn inspect_json_includes_payload_status_without_dropping_header_fields() {
     let j = inspect_json(&fixture("conformant.av2"));
     let r = j.as_array().unwrap();

@@ -95,6 +95,7 @@ fn streams() -> Vec<Vec<u8>> {
         .flat_map(|tail| [[&valid, *tail].concat(), tail.to_vec()])
         .collect();
     out.push([&SEQ[..], &unit].concat());
+    out.push([&RESERVED[..], &RESERVED, &unit, &TD].concat());
     out.push([&unit[..], &[0x06, 0x04, 0, 0, 0, 0, 0]].concat());
     out.push([&unit[..], &[0x07, 0x04, 0, 0, 0, 0, 0, 0]].concat());
     out
@@ -191,6 +192,25 @@ fn delimiters_start_units_and_the_last_unit_needs_the_end_of_input() {
         assert_eq!(framer.frame(&[], true).unwrap(), Framing::End);
     }
     assert_eq!(framer.offset(), at(7));
+}
+
+#[test]
+fn reserved_obus_before_the_first_delimiter_stay_in_its_unit() {
+    let unit = [&RESERVED[..], &TD, &SEQ, &RESERVED].concat();
+    let stream = [&unit[..], &TD].concat();
+    let (units, error) = frame_on_demand(&stream);
+    let second = 100 + unit.len() as u64;
+    assert_eq!(
+        (units, error),
+        (vec![(100, unit), (second, TD.to_vec())], None)
+    );
+    let mut parser = splot_parser::Parser::new();
+    let facts = parser.obus(&stream, at(0)).map(|item| item.unwrap().1);
+    let units: Vec<_> = facts
+        .map(|f| (f.temporal_unit, f.previous_unit.is_some()))
+        .collect();
+    let first = (0, false);
+    assert_eq!(units, [first, first, first, first, (1, true)]);
 }
 
 #[test]

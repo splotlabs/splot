@@ -72,7 +72,7 @@ const INTERNAL_DEP_RULES: &[(&str, &str)] = &[
     ),
     (
         "splot-cli",
-        "splot-core splot-decode splot-validate splot-encode splot-parallel",
+        "splot-core splot-parser splot-decode splot-validate splot-encode splot-parallel",
     ),
     ("splot-capi", "splot-core splot-decode"),
     ("xtask", ""),

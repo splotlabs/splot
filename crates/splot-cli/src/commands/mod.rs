@@ -3,11 +3,6 @@
 
 //! CLI subcommand implementations and shared helpers.
 
-use std::fs;
-use std::path::Path;
-
-use anyhow::{Context as _, Result};
-
 mod atlas;
 pub(crate) mod compose;
 pub(crate) mod decode;
@@ -16,7 +11,3 @@ pub(crate) mod explain;
 pub(crate) mod inspect;
 pub(crate) mod mux;
 pub(crate) mod validate;
-
-fn read_input(path: &Path) -> Result<Vec<u8>> {
-    fs::read(path).with_context(|| format!("failed to read input file: {}", path.display()))
-}
