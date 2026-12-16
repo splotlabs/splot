@@ -50,6 +50,9 @@ impl<'a> ObuEnvelope<'a> {
     }
     /// [`Self::parse_payload`] with syntax events for `observer`.
     ///
+    /// A no-op observer uses the code of [`Self::parse_payload`]. Thus the calling crate does not
+    /// get its own copy of the parsers.
+    ///
     /// # Errors
     /// Returns the same errors as [`Self::parse_payload`].
     pub fn parse_payload_observed<O: SyntaxObserver>(
@@ -57,7 +60,6 @@ impl<'a> ObuEnvelope<'a> {
         first_picture_in_tu: Option<bool>,
         observer: &mut O,
     ) -> Result<ObuPayload<'a>> {
-        // Each crate that names `NoopObserver` here would otherwise get its own copy of the parsers.
         if observer.is_noop() {
             return self.parse_payload(first_picture_in_tu);
         }

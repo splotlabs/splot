@@ -406,7 +406,8 @@ pub fn parse_core_body_in_layers(
     SyntaxReader::with_noop(reader, |sr| ctx.parse_body(sr, core))
 }
 /// [`parse_core_body`] of the frame in the OBU `header`, with syntax events for `observer`.
-/// Event positions are relative to the start of `reader`.
+/// Event positions are relative to the start of `reader`. A no-op observer uses the code of
+/// [`parse_core_body_in_layers`], as in `ObuEnvelope::parse_payload_observed`.
 ///
 /// # Errors
 /// Returns [`Error::UnexpectedEof`] or a descriptor error on malformed input.
@@ -420,7 +421,7 @@ pub fn parse_core_body_observed<O: SyntaxObserver>(
     observer: &mut O,
 ) -> Result<()> {
     let (mlayer, tlayer) = (header.embedded_layer_id, header.temporal_layer_id);
-    // As in `ObuEnvelope::parse_payload_observed`, the no-op parsers stay in this crate.
+
     if observer.is_noop() {
         return parse_core_body_in_layers(reader, core, seq, mfh, refs, mlayer, tlayer);
     }
