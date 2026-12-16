@@ -9,7 +9,6 @@ use crate::bitstream::tile_payload::{CflParams, LumaPalette, SupportedChromaMode
 use crate::tile::block_context::{BlockRect, TxShape};
 
 mod chroma_pair;
-pub use chroma_pair::reconstruct_chroma_pair;
 mod palette;
 pub use palette::palette_color_index_context;
 mod plan;

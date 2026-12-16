@@ -63,6 +63,7 @@ inter_fns! {
         Ok(())
     };
 
+    pub fn reconstruct_pure_inter_block_u16(backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, u16>, placed: &PlacedInterBlock, lists: super::super::BlockLists<'_, u16>, reference: &InterReferenceState<u16>) -> Result<()> => reconstruct_pure_inter_block(backend, sink, placed, lists, reference, ByteOffset::new(0));
     #[inline]
     pub fn reconstruct_pure_inter_block[T: ReconSample](
         backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, placed: &PlacedInterBlock,
@@ -110,6 +111,7 @@ inter_fns! {
         );
     };
 
+    pub fn predict_refined_inter_block_u16(backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, u16>, units: &mut mc::RefinedUnits, placed: &PlacedInterBlock, refinemv: (bool, bool), refs: (super::super::BlockLists<'_, u16>, &InterReferenceState<u16>), predict: bool) -> Result<()> => predict_refined_inter_block(backend, sink, units, placed, refinemv, refs, predict, ByteOffset::new(0), |_| Ok(()));
     #[expect(clippy::too_many_arguments)]
     pub fn predict_refined_inter_block[T: ReconSample](
         backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, units: &mut mc::RefinedUnits,

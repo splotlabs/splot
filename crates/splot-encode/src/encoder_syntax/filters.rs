@@ -755,13 +755,12 @@ pub fn apply_loop_filters(
         (cdef_indices, ccso_blocks, gdf),
         lr_on,
     )?;
-    sink.into_filtered_frame(
+    sink.into_filtered_frame_u16(
         backend,
         Arc::new(core.clone()),
         seq.filter
             .is_some_and(|filter| filter.disable_loopfilters_across_tiles),
         splot_decode::codec_shared::pipeline::deblock_quant_deltas(seq, core),
-        None,
     )
     .and_then(|(filtered, _)| {
         filtered.ok_or_else(
