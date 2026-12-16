@@ -231,12 +231,12 @@ inter_fns! {
                 }
                 let Some(slot) = entry.slot_mut(slots) else { continue; };
                 match slot {
-                    LeafSlot::PendingInter(command) => {
+                    LeafSlot::Inter(command) if !command.is_resolved() => {
                         let tb = LOCAL_IBC.then(|| entry.publication.tree_block(sb.origin));
                         if LOCAL_IBC && let Some(ibc) = state.ibc_local.as_mut() && let Some((mr, mc, w, h)) = tb {
                             ibc.enter_leaf(mr, mc, w, h, sb.bru_inactive);
                         }
-                        *slot = LeafSlot::Inter(command.resolve(state)?);
+                        command.resolve(state)?;
                         if LOCAL_IBC && let Some(ibc) = state.ibc_local.as_mut() && let Some((mr, mc, w, h)) = tb {
                             ibc.finish_large_leaf(mr, mc, w, h, sb.bru_inactive);
                         }

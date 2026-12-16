@@ -122,13 +122,8 @@ impl InterChromaGroup {
 
 impl InterResidualReader<'_, '_> {
     inter_fns! {
-        /// Reads the residual of the leaf, or resets its coefficient contexts when `skip` is set.
-        pub(crate) fn read(mut self, skip: bool) -> Result<Option<InterResidual>> => {
-            if skip {
-                let size = self.frontier.b_size;
-                reset_inter_skip_coeff_contexts(self.coeff_ctx, self.frontier, size.num_4x4_wide(), size.num_4x4_high(), block_chroma_subsampling(self.chroma))?;
-                return Ok(None);
-            }
+        /// Reads the residual of a leaf that is not skipped.
+        pub(crate) fn read(mut self) -> Result<Option<InterResidual>> => {
             let (block_start, arena_start) = (self.blocks.len(), self.arena.len());
             if let Err(error) = self.read_chunks() {
                 self.blocks.truncate(block_start);

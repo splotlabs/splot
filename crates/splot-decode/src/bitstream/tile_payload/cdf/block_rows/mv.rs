@@ -245,7 +245,7 @@ impl MvCdfRows {
 
     crate_getters! {
         pub(crate) fn average_from_tile(&mut self, tile: &Self, tile_num: u32, num_log2: u8) => avg_cdf_store(&mut self.store, &tile.store, &Self::BOUNDS, tile_num, num_log2);
-        pub(crate) fn blend_from_saved(&mut self, saved: &Self) => blend_cdf_store(&mut self.store, &saved.store, &Self::BOUNDS);
+        pub(crate) fn blend_from_saved(&mut self, saved: &Self) => blend_cdf_store(&mut self.store, &saved.store, &Self::STATE);
         #[cfg(any(debug_assertions, fuzzing, test))]
         pub(crate) fn rows_valid(&self) -> bool => cdf_store_valid(&self.store, &Self::BOUNDS);
         pub(crate) fn scale_counts(&mut self) => scale_cdf_store(&mut self.store, &Self::BOUNDS);

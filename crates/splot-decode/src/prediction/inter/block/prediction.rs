@@ -13,7 +13,7 @@ inter_fns! {
 
     /// `block` placed at its leaf in a tile that starts at 4x4 position `(row, col)`.
     #[inline]
-    pub fn placed_inter_block_at[B](frontier: &DecodeBlockFrontier, (tile_row_start, tile_col_start): (usize, usize), (n4w, n4h): (usize, usize), chroma_planes: bool, block: B) -> PlacedInterBlock<B> => {
+    pub fn placed_inter_block_at(frontier: &DecodeBlockFrontier, (tile_row_start, tile_col_start): (usize, usize), (n4w, n4h): (usize, usize), chroma_planes: bool, block: InterBlock) -> PlacedInterBlock => {
         let (lx, ly, lw, lh) = (frontier.c * 4, frontier.r * 4, n4w * 4, n4h * 4);
         let chroma_ref = frontier.chroma_ref_geometry();
         let chroma_luma = if frontier.has_chroma {

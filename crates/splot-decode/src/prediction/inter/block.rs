@@ -668,10 +668,12 @@ inter_fns! {
             let block_qindex = segment_block_qindex(sequence, core, usize::from(segment_id), delta_q_state.qindex_u32());
             if let Some(info) = pending_intrabc {
                 let segment_lossless = work_unit.coeff_frame_facts().lossless_for_segment(usize::from(segment_id));
-                let residual = InterResidualReader {
-                    work_unit, symbols, coeff_ctx, luma_tx_types, blocks: residual_blocks, arena: residual_arena, core, frontier,
-                    frame_mi: (params.mi_rows, params.mi_cols), chroma: sequence.general.chroma_format_idc, segment_lossless, tile_offset,
-                }.read(intrabc_skip)?;
+                let residual = if intrabc_skip { reset_inter_skip_coeff_contexts(coeff_ctx, frontier, n4w, n4h, block_chroma_subsampling(sequence.general.chroma_format_idc))?; None } else {
+                    InterResidualReader {
+                        work_unit, symbols, coeff_ctx, luma_tx_types, blocks: residual_blocks, arena: residual_arena, core, frontier,
+                        frame_mi: (params.mi_rows, params.mi_cols), chroma: sequence.general.chroma_format_idc, segment_lossless, tile_offset,
+                    }.read()?
+                };
                 filter_records.record_inter_leaf(frontier, residual.as_ref(), None, block_qindex, segment_lossless.unwrap_or(false), sequence.general.chroma_format_idc, residual_blocks)?;
                 mv_grid.record_flags(mi_row, mi_col, n4w, n4h, non_inter_flag_syntax(Some((intrabc_skip, info.morph_pred())), params.frame_mv_precision()));
                 *sb_has_intrabc = true;
@@ -828,27 +830,37 @@ inter_fns! {
     #[expect(clippy::too_many_arguments)]
     fn finish_inter_leaf(
         work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>, sink: &mut InterLeafSink<'_>,
-        frontier: &DecodeBlockFrontier, syntax: InterBlockSyntax, mut block: deferred_recon::ParsedInterBlock,
+        frontier: &DecodeBlockFrontier, syntax: InterBlockSyntax, block: deferred_recon::ParsedInterBlock,
         sub_pu_size: Option<crate::filters::deblock::DeblockSubPuSize>, (n4w, n4h): (usize, usize),
         (skip, segment_id, block_qindex): (u8, u8, u32),
     ) -> Result<u32> => {
         let InterLeafSink { sequence, core, params, tile_offset, ref mut coeff_ctx, ref mut luma_tx_types, ref mut residual_blocks, ref mut residual_arena, ref mut mv_grid, ref mut filter_records, ref mut slots, sb_has_intrabc: _ } = *sink;
         let segment_lossless = work_unit.coeff_frame_facts().lossless_for_segment(usize::from(segment_id));
-        let residual = InterResidualReader {
-            work_unit, symbols, coeff_ctx, luma_tx_types, blocks: residual_blocks, arena: residual_arena, core, frontier,
-            frame_mi: (params.mi_rows, params.mi_cols), chroma: sequence.general.chroma_format_idc, segment_lossless, tile_offset,
-        }.read(skip != 0)?;
+        let residual = if skip != 0 { reset_inter_skip_coeff_contexts(coeff_ctx, frontier, n4w, n4h, block_chroma_subsampling(sequence.general.chroma_format_idc))?; None } else {
+            InterResidualReader {
+                work_unit, symbols, coeff_ctx, luma_tx_types, blocks: residual_blocks, arena: residual_arena, core, frontier,
+                frame_mi: (params.mi_rows, params.mi_cols), chroma: sequence.general.chroma_format_idc, segment_lossless, tile_offset,
+            }.read()?
+        };
         filter_records.record_inter_leaf(frontier, residual.as_ref(), sub_pu_size, block_qindex, segment_lossless.unwrap_or(false), sequence.general.chroma_format_idc, residual_blocks)?;
-        let flags = syntax.flag_syntax(block.ref_frame0);
-        block.residual = residual;
-        let placed = placed_inter_block_at(
-            frontier, (work_unit.mi_row_range().start as usize, work_unit.mi_col_range().start as usize),
-            (n4w, n4h), sequence.general.chroma_format_idc != ChromaFormatIdc::Monochrome, block,
-        );
-        let leaf = mv_grid.record_flags(frontier.r, frontier.c, n4w, n4h, flags);
+        let deferred_recon::ParsedInterBlock { ref_frame0, bawp, interintra, optflow_distances } = block;
+        let (ref_frame1, kind) = match syntax.motion {
+            InterMotionSyntax::Single(SingleMotionSyntax { tip_ref: true, .. }) => (None, deferred_recon::InterReconKind::Tip { use_16x16_units: syntax.tip_size_16x16 }),
+            InterMotionSyntax::Compound(ref c) => (Some(c.ref_frame1), deferred_recon::InterReconKind::Compound { use_refinemv: c.use_refinemv, refinemv_switchable: c.refinemv_switchable }),
+            _ => (None, deferred_recon::InterReconKind::Single),
+        };
+        let leaf = mv_grid.record_flags(frontier.r, frontier.c, n4w, n4h, syntax.flag_syntax(ref_frame0));
         let index = slots.len() as u32;
-        slots.extend(core::iter::once_with(|| tile::LeafSlot::PendingInter(deferred_recon::PendingInterCommand {
-            placed, syntax, segment_id, qindex: block_qindex, leaf,
+        slots.extend(core::iter::once_with(|| tile::LeafSlot::Inter(deferred_recon::InterReconCommand {
+            placed: placed_inter_block_at(
+                frontier, (work_unit.mi_row_range().start as usize, work_unit.mi_col_range().start as usize),
+                (n4w, n4h), sequence.general.chroma_format_idc != ChromaFormatIdc::Monochrome,
+                InterBlock {
+                    ref_frame0, ref_frame1, mv: MotionVector::ZERO, mv1: MotionVector::ZERO, interp: syntax.interp,
+                    warp_params: [None, None], bawp, interintra, compound_blend: syntax.blend, optflow_distances, residual,
+                },
+            ),
+            segment_id, qindex: block_qindex, kind, pending: Some((syntax, leaf)),
         })));
         Ok(index)
     };
@@ -969,7 +981,7 @@ pub(crate) use tip::{TipOutputStages, TipSpares, deblock_output as deblock_tip_o
 
 use self::interintra::predict_interintra_planes;
 use self::prediction::placed_inter_block_at;
-use self::residual::{InterLumaTxTypeMap, InterResidualReader};
+use self::residual::{InterLumaTxTypeMap, InterResidualReader, reset_inter_skip_coeff_contexts};
 use self::resolve::{
     CompoundJointMvProjection, CompoundMotionSyntax, InterBlockSyntax, InterMotionSyntax,
     MvResolutionState, PendingIntrabcBlock, SingleMotionSyntax, WarpDeltaSyntax, WarpModelSource,

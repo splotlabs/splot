@@ -603,7 +603,7 @@ impl TileCdfRows {
         self.block.avg_from_tile(tile_num, &tile.block, num_log2);
     }
     fn blend_from_saved(&mut self, saved: &Self) {
-        blend_cdf_store(&mut self.store, &saved.store, &Self::BOUNDS);
+        blend_cdf_store(&mut self.store, &saved.store, &Self::STATE);
         self.block.blend_from_saved(&saved.block);
     }
     fn scale_counts_for_frame_end_update(&mut self) {

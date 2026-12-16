@@ -35,7 +35,6 @@ pub(super) enum EntryState {
 }
 
 pub(super) enum LeafSlot {
-    PendingInter(deferred_recon::PendingInterCommand),
     PendingIntrabc(PendingIntrabcBlock),
     Inter(deferred_recon::InterReconCommand),
     Intrabc(intrabc::IntrabcReconCommand),
@@ -534,6 +533,10 @@ impl ReconRowEntry {
             EntryState::Intra(_) | EntryState::OutOfFrame | EntryState::Spent => None,
         };
         pub(super) fn slot['a](&self, slots: &'a [LeafSlot]) -> Option<&'a LeafSlot> => slots.get(self.slot_index()?);
+        pub(super) fn inter['a](&self, slots: &'a [LeafSlot]) -> Option<&'a deferred_recon::InterReconCommand> => match self.slot(slots) {
+            Some(LeafSlot::Inter(command)) if command.is_resolved() => Some(command),
+            _ => None,
+        };
         pub(super) fn slot_mut['a](&self, slots: &'a mut [LeafSlot]) -> Option<&'a mut LeafSlot> => slots.get_mut(self.slot_index()?);
         pub(super) fn temporal_clear_record(
             &self, origin: [usize; 2], slots: &[LeafSlot],
@@ -573,13 +576,13 @@ impl ReconRow {
                     let Some((r, c, n4w, n4h)) = entry.publication.luma_tree_block(sb.origin) else { continue; };
                     let slot = entry.slot_mut(&mut self.slots);
                     let syntax = match (&slot, &entry.state) {
-                        (Some(LeafSlot::PendingInter(cmd)), _) => cmd.flag_syntax(),
+                        (Some(LeafSlot::Inter(cmd)), _) => { let Some(syntax) = cmd.flag_syntax() else { continue; }; syntax }
                         (Some(LeafSlot::PendingIntrabc(b)), _) => non_inter_flag_syntax(Some((b.residual.is_none(), b.info.morph_pred())), frame_precision),
                         (None, EntryState::Intra(_)) => non_inter_flag_syntax(None, frame_precision),
                         _ => continue,
                     };
                     let leaf = grid.record_flags(r, c, n4w, n4h, syntax);
-                    if let Some(LeafSlot::PendingInter(cmd)) = slot { cmd.leaf = leaf; }
+                    if let Some(LeafSlot::Inter(cmd)) = slot && let Some((_, stored)) = &mut cmd.pending { *stored = leaf; }
                 }
             }
             Ok(())
@@ -829,7 +832,7 @@ inter_fns! {
             let Some(entries) = row.entries.get_mut(superblock.entries.clone()) else { break; };
             let mut skipped_any = false;
             for (offset, entry) in entries.iter_mut().enumerate() {
-                let Some(LeafSlot::Inter(command)) = entry.slot(&row.slots) else {
+                let Some(command) = entry.inter(&row.slots) else {
                     if record_motion
                         && let Some(clear) = entry.temporal_clear_record(superblock.origin, &row.slots)
                     {

@@ -161,7 +161,7 @@ impl CoeffCdfRows {
         pub fn br_row(&mut self, plane: usize, is_lf: bool, ctx: usize) -> Result<&mut [u16; COEFF_BR_ROW_LEN], TileCdfError> => self.level_rows(0)?.br_row(plane, is_lf, ctx);
         pub(crate) fn level_rows(&mut self, tx_size: usize) -> Result<CoeffLevelRows<'_>, TileCdfError> => Ok(CoeffLevelRows { cdf: self, tx_size: checked_tx_size(TileCdfArray::CoeffBase, tx_size)? });
         pub(crate) fn avg_from_tile(&mut self, tile_num: u32, tile: &Self, num_log2: u8) => avg_cdf_store(&mut self.store, &tile.store, &Self::BOUNDS, tile_num, num_log2);
-        pub(crate) fn blend_from_saved(&mut self, saved: &Self) => blend_cdf_store(&mut self.store, &saved.store, &Self::BOUNDS);
+        pub(crate) fn blend_from_saved(&mut self, saved: &Self) => blend_cdf_store(&mut self.store, &saved.store, &Self::STATE);
         #[cfg(any(debug_assertions, fuzzing, test))]
         pub(crate) fn rows_valid(&self) -> bool => cdf_store_valid(&self.store, &Self::BOUNDS);
         pub(crate) fn scale_counts_for_frame_end_update(&mut self) => scale_cdf_store(&mut self.store, &Self::BOUNDS);
