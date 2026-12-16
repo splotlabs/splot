@@ -2,17 +2,17 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Runs the examples on small streams.
-#![expect(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "a failure must stop the test")]
 
-#[expect(dead_code)]
+#[expect(dead_code, reason = "the tests do not call `main`")]
 #[path = "../examples/chunks.rs"]
 mod chunks;
-#[expect(dead_code)]
+#[expect(dead_code, reason = "other tests use the other helpers")]
 mod common;
-#[expect(dead_code)]
+#[expect(dead_code, reason = "the tests do not call `main`")]
 #[path = "../examples/index.rs"]
 mod index;
-#[expect(dead_code)]
+#[expect(dead_code, reason = "the tests do not call `main`")]
 #[path = "../examples/unit.rs"]
 mod unit;
 

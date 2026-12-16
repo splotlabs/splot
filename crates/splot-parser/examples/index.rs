@@ -17,7 +17,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     index(std::fs::File::open(path)?, &mut io::stdout())
 }
 
-/// Writes one line for each unit that contains all the objects that its frames use.
+/// Writes one line for each unit whose random access points have all the objects that they use.
 pub(crate) fn index(input: impl Read, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
     let (mut reader, mut parser) = (UnitReader::new(input), Parser::new());
     while let Some(unit) = reader.next_unit()? {
