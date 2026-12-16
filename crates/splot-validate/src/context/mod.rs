@@ -3,7 +3,7 @@
 
 //! Stateful validator context for checks that depend on earlier OBUs.
 
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet};
 
 use splot_core::{
     annexb::ObuEnvelope,
@@ -21,8 +21,8 @@ use splot_core::{
         operating_point_set::{OperatingPointSet, OpsMlayerSource},
         quantizer_matrix::{NUM_CUSTOM_QMS, QuantizerMatrixObu},
         sequence::{
-            MAX_NUM_MLAYERS, MAX_SEQ_NUM, MLayerPresenceMap, SequenceHeader, SequenceHeaderGeneral,
-            SequenceHeaderId, Tier, TimingInfo,
+            MAX_NUM_MLAYERS, MAX_SEQ_NUM, SequenceHeader, SequenceHeaderGeneral, SequenceHeaderId,
+            Tier, TimingInfo,
         },
         tile_group::{
             FrameHeaderCopyOutcome, RecordedFrameHeaderBits, TileFramingDefect, TileGroupLayout,
@@ -35,7 +35,7 @@ use splot_core::{
         InteroperabilityPoint, MIN_FRAME_DIMENSION, interoperability_point, is_reserved_level,
         level_limits,
     },
-    obu::{FramePayloadPrefix, ObuPayload, ParsedObu, PayloadStatus},
+    obu::{ObuPayload, ParsedObu, PayloadStatus},
     span::{BitOffset, ByteOffset},
     tile::{MAX_TILE_COLS, MAX_TILE_ROWS},
     types::{EmbeddedLayerId, ExtendedLayerId, GLOBAL_XLAYER_ID, ObuType, TemporalLayerId},
@@ -43,7 +43,7 @@ use splot_core::{
 
 use splot_parser::{
     FrameBoundary, FrameFacts, ObuFacts, Parser, SequenceReference, StoredSequenceHeader,
-    StructureFact, StructureKind,
+    StructureFact, StructureKind, UnitFacts,
 };
 
 use crate::celu::{CeluFrame, CeluRole, CodedExtendedLayerTracker};
@@ -161,7 +161,7 @@ impl ValidatorContext {
         use ParsedObu as S;
         let (x, ty) = (obu.header.extended_layer_id, obu.header.obu_type);
         let facts = self.parser.observe(obu);
-        self.observe_cvs_boundary_events(obu, &facts.structure, opt, rep);
+        self.observe_cvs_boundary_events(obu, facts.previous_unit.as_ref(), opt, rep);
         self.tu.observe_obu(obu, rep);
         if ty == ObuType::TemporalDelimiter {
             self.hls
@@ -233,9 +233,7 @@ impl ValidatorContext {
             st.qm.reset_coded_frame_window();
             st.fg_updated = 0;
         }
-        if ty != ObuType::TemporalDelimiter {
-            report_structure(&facts.structure, false, rep);
-        }
+        report_structure(&facts.structure, false, rep);
         let celu_role = if let Some(frame) = &facts.frame {
             self.observe_frame_header_copy(obu, frame, rep);
             let celu = self.frame_celu_facts(obu, frame);
@@ -262,8 +260,8 @@ impl ValidatorContext {
     }
 
     pub(crate) fn finish(&mut self, opt: &Opt, rep: &mut Rep) {
-        let structure = self.parser.end_temporal_unit();
-        self.complete_tu(true, &structure, opt, rep);
+        let unit = self.parser.end_temporal_unit();
+        self.complete_tu(true, &unit.structure, opt, rep);
     }
     pub(crate) fn active_sequence(&self, x: XId) -> Option<&SequenceHeader> {
         self.parser.active_sequence(x).map(|s| &s.header)

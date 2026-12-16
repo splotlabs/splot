@@ -268,13 +268,14 @@ impl ValidatorContext {
     pub(super) fn observe_cvs_boundary_events(
         &mut self,
         obu: &Env<'_>,
-        structure: &[StructureFact],
+        previous_unit: Option<&UnitFacts>,
         opt: &Opt,
         rep: &mut Rep,
     ) {
         let (x, ty) = (obu.header.extended_layer_id, obu.header.obu_type);
         match ty {
             ObuType::TemporalDelimiter if x.is_global() => {
+                let structure = previous_unit.map_or(&[][..], |unit| &unit.structure);
                 self.complete_tu(false, structure, opt, rep);
             }
             ObuType::ClosedLoopKey | ObuType::OpenLoopKey | ObuType::RasFrame => {
