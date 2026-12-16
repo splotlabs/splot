@@ -50,14 +50,16 @@ impl<T: ReconSample> Plane<T> {
             .height()
             .checked_add(2 * border)
             .ok_or(ovf("plane padded height"))?;
+        let lead = border.wrapping_neg() % (crate::PLANE_ALIGNMENT / mem::size_of::<T>());
         let req = stride
             .checked_mul(rows)
+            .and_then(|t| t.checked_add(lead))
             .ok_or(ovf("plane required sample count"))?;
         req.checked_mul(mem::size_of::<T>())
             .ok_or(ovf("plane allocation byte count"))?;
         let origin = border
             .checked_mul(stride)
-            .and_then(|t| t.checked_add(border))
+            .and_then(|t| t.checked_add(lead + border))
             .ok_or(ovf("plane coded origin"))?;
         Ok((req, origin))
     }
@@ -168,13 +170,7 @@ pub fn extend_plane_borders_slice<T: ReconSample>(
         && let Some(src_row) = (border + hgt - 1).checked_sub(first_row)
     {
         let (src, dst0) = (src_row * stride, (src_row + 1) * stride);
-        replicate_border_rows(
-            backing,
-            src,
-            dst0,
-            border.min(backing.len().saturating_sub(dst0) / stride),
-            stride,
-        );
+        replicate_border_rows(backing, src, dst0, border, stride);
     }
 }
 
@@ -185,17 +181,10 @@ fn replicate_border_rows<T: Copy>(
     rows: usize,
     stride: usize,
 ) {
-    if rows == 0 || src + stride > backing.len() || dst0 + rows * stride > backing.len() {
-        return;
-    }
-    // splot-copy-ok: seed padded border row from coded edge row
-    backing.copy_within(src..src + stride, dst0);
-    let mut filled = 1;
-    while filled < rows {
-        let chunk = filled.min(rows - filled) * stride;
-        // splot-copy-ok: doubling replication into padded border
-        backing.copy_within(dst0..dst0 + chunk, dst0 + filled * stride);
-        filled += filled;
+    let end = backing.len().min(dst0 + rows * stride);
+    for dst_end in (dst0 + stride..=end).step_by(stride) {
+        // splot-copy-ok: replicate the coded edge row into the padded border
+        backing.copy_within(src..src + stride, dst_end - stride);
     }
 }
 
