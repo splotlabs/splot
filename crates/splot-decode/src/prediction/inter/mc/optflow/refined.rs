@@ -145,7 +145,6 @@ mc_fns! {
         Ok(())
     };
 
-    #[inline(never)]
     pub(crate) fn predict_refined_block[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, units: &mut RefinedUnits, offset: ByteOffset) -> Result<()> => {
         let CompoundBlend::Average { implicit_mask, cwp_weight } = block.blend else {
             return Err(DecodeHeaderStateError::InvalidInterBlockModeState.into());

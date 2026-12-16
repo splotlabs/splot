@@ -94,7 +94,6 @@ fn prepare_optflow_deltas<P: ReconSample>(
 /// Derives AV2 § 7.13.3.9 optical-flow deltas for each `unit_size` square using `backend`.
 #[expect(clippy::too_many_arguments)]
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-#[inline(never)]
 pub fn derive_optflow_mv_deltas_into_with<'a, P: ReconSample>(
     backend: SimdBackend,
     preds: [&[P]; 2],

@@ -455,7 +455,6 @@ inter_fns! {
     };
     /// Derives one § 7.13.3.2 TIP block's units and, with `records`, every unit's § 7.22 temporal record; with `predict`, it also predicts the block into `sink`.
     #[expect(clippy::too_many_arguments)]
-    #[inline(never)]
     pub fn predict_block[T: ReconSample](
         backend: splot_core::simd::SimdBackend, scratch: &mut TipReconstructScratch,
         sink: &mut CurrentFrameSurface<'_, '_, T>, mut records: Option<&mut Vec<TemporalMotionBlock>>,

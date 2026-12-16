@@ -305,7 +305,6 @@ pub(crate) fn motion_compensate_inter_block_into<T: ReconSample>(
 }
 
 mc_fns! {
-    #[inline(never)]
     pub(crate) fn predict_inter_block[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &InterBlockParams<'_, T>, offset: ByteOffset) -> Result<()> => match block.prediction {
         InterPrediction::Single { reference, mv } => motion_compensate_single_block_into(backend, sink, reference, block.rect, mv, block.interp, block.has_chroma, offset),
         InterPrediction::SingleWarp { reference, mv, warp_params } => motion_compensate_single_warp_block_into(backend, sink, reference, block, mv, warp_params, offset),
@@ -317,7 +316,6 @@ mc_fns! {
     };
 
     #[expect(clippy::too_many_arguments)]
-    #[inline(never)]
     pub(crate) fn motion_compensate_single_block_into[T: ReconSample](
         backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, reference: ReferenceSamples<'_, T>,
         rect: McBlockRect, mv: MotionVector, interp: InterpolationFilter, has_chroma: bool, offset: ByteOffset,
@@ -635,7 +633,6 @@ mc_fns! {
         workspace.copy_rect_within_plane(plane, src, dst).map_err(Into::into)
     };
 
-    #[inline(never)]
     pub(crate) fn intrabc_predict_subpel_plane_into[T: ReconSample](
         backend: SimdBackend, workspace: &mut CurrentFrameWorkspace<T>, plane: PlaneId, target: PlaneRect, scaling: PlaneScaling,
     ) -> Result<()> => {
