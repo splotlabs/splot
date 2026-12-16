@@ -440,41 +440,18 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         program: &mut GridProgram,
         edge: bool,
     ) -> Result<()> {
-        if TIP {
-            return match (RUNS, cell) {
-                (false, (8, 8)) => self.plane::<8, 8, false, true>(plane, outputs, program, edge),
-                (false, (4, 8)) => self.plane::<4, 8, false, true>(plane, outputs, program, edge),
-                (false, (4, 4)) => self.plane::<4, 4, false, true>(plane, outputs, program, edge),
-                (true, (16, 16)) => self.plane::<16, 16, true, true>(plane, outputs, program, edge),
-                (true, (8, 16)) => self.plane::<8, 16, true, true>(plane, outputs, program, edge),
-                (true, (8, 8)) => self.plane::<8, 8, true, true>(plane, outputs, program, edge),
-                _ => Err(DecodeHeaderStateError::InvalidBlockGeometry.into()),
-            };
+        let supported = match (TIP, RUNS) {
+            (true, false) => matches!(cell, (4 | 8, 8) | (4, 4)),
+            (true, true) => matches!(cell, (8 | 16, 16) | (8, 8)),
+            (false, _) => matches!(cell, (4 | 8, 4 | 8 | 16) | (16, 8 | 16)),
+        };
+        if !supported {
+            return Err(DecodeHeaderStateError::InvalidBlockGeometry.into());
         }
-        match cell {
-            (4, 4) => self.plane::<4, 4, RUNS, false>(plane, outputs, program, edge),
-            (4, 8) => self.plane::<4, 8, RUNS, false>(plane, outputs, program, edge),
-            (8, 4) => self.plane::<8, 4, RUNS, false>(plane, outputs, program, edge),
-            (8, 8) => self.plane::<8, 8, RUNS, false>(plane, outputs, program, edge),
-            (4, 16) => self.plane::<4, 16, RUNS, false>(plane, outputs, program, edge),
-            (8, 16) => self.plane::<8, 16, RUNS, false>(plane, outputs, program, edge),
-            (16, 8) => self.plane::<16, 8, RUNS, false>(plane, outputs, program, edge),
-            (16, 16) => self.plane::<16, 16, RUNS, false>(plane, outputs, program, edge),
-            _ => Err(DecodeHeaderStateError::InvalidBlockGeometry.into()),
-        }
-    }
-
-    pub(super) fn plane<const W: usize, const H: usize, const RUNS: bool, const TIP: bool>(
-        &self,
-        plane: PlaneId,
-        outputs: [(&mut [T], usize); 2],
-        program: &mut GridProgram,
-        edge: bool,
-    ) -> Result<()> {
         if edge {
-            self.plane_edge([W, H], [RUNS, TIP], plane, outputs, program)
+            self.plane_edge(cell.into(), [RUNS, TIP], plane, outputs, program)
         } else {
-            self.plane_interior::<W, H, RUNS, TIP>(plane, outputs, program)
+            self.plane_interior::<RUNS, TIP>(cell.into(), plane, outputs, program)
         }
     }
 
@@ -557,14 +534,15 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
     }
 
     #[inline(never)]
-    fn plane_interior<const W: usize, const H: usize, const RUNS: bool, const TIP: bool>(
+    fn plane_interior<const RUNS: bool, const TIP: bool>(
         &self,
+        [w, h]: [usize; 2],
         plane: PlaneId,
         mut outputs: [(&mut [T], usize); 2],
         program: &mut GridProgram,
     ) -> Result<()> {
         let (prediction, second, sub, frame, _, area, subblock_area) =
-            self.prepare_plane([W, H], [RUNS, TIP, false], plane)?;
+            self.prepare_plane([w, h], [RUNS, TIP, false], plane)?;
         let (block_w, block_h) = (prediction.block_w, prediction.block_h);
         let bit_depth = self.info.bit_depth();
         let block_candidates = [self.block.mv0, self.block.mv1];
@@ -578,7 +556,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         let weights = (self.check_uniform, self.cwp_weight, frame);
         let fullpel = (bit_depth, self.block.interp, subblock_area);
         let views = [Some(&prediction.views), second.as_ref()];
-        let sparse = TIP && !RUNS && W == H && W <= 8 && !self.changes.is_empty();
+        let sparse = TIP && !RUNS && w == h && w <= 8 && !self.changes.is_empty();
         let base = if sparse {
             self.cells.first().map_or(&[][..], core::slice::from_ref)
         } else {
@@ -633,23 +611,27 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
             let [first, second] = outputs;
             let planes = [(views[0], first), (views[1], second)]
                 .map(|(v, (out, s))| Some((v?, &mut **out, *s)));
-            run_program::<_, W>(self.backend, program, planes, &cell_in, pred, intermediate)?;
+            if w == 4 {
+                run_program::<_, 4>(self.backend, program, planes, &cell_in, pred, intermediate)?;
+            } else {
+                run_program::<_, 8>(self.backend, program, planes, &cell_in, pred, intermediate)?;
+            }
             program.clear();
             Ok(())
         };
-        if TIP && !RUNS && W == H && W <= 8 && filled {
+        if TIP && !RUNS && w == h && w <= 8 && filled {
             let accepted = self.changes.iter().enumerate().all(|(y, &mask)| {
                 let mut pending = mask;
                 while pending != 0 {
                     let x = pending.trailing_zeros() as usize;
                     pending &= pending - 1;
                     let index = y * self.columns + x;
-                    let (row, col) = (y * H, x * W);
+                    let (row, col) = (y * h, x * w);
                     let (placements, uniform) = unscaled_cell_placements(
                         &prediction,
                         self.cells[index],
                         self.candidates[index],
-                        [col, row, W, H],
+                        [col, row, w, h],
                         sub,
                         self.check_uniform,
                         frame,
@@ -668,9 +650,9 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         let origin = [prediction.plane_x, prediction.plane_y].map(|v| (v as i32) << 4);
         let mut bounds = prediction.scalings.map(|s| [0, 0, s.last_x, s.last_y]);
         let (runs, luma, columns) = (RUNS && self.fullpel_runs, views[1].is_none(), self.columns);
-        let row_len = block_w / W;
-        for cell_row in 0..block_h / H {
-            let row = cell_row * H;
+        let row_len = block_w / w;
+        for cell_row in 0..block_h / h {
+            let row = cell_row * h;
             let mut merged = [0, u64::from(RUNS && luma).wrapping_neg()];
             if runs {
                 let [(first, first_stride), (second, second_stride)] = &mut outputs;
@@ -682,7 +664,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                     self.cells,
                     refine,
                     cell_row * columns,
-                    [row, W, H],
+                    [row, w, h],
                     sub,
                     fullpel,
                     weights,
@@ -708,7 +690,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                 &[]
             };
             for (cell_col, &cell) in row_cells.iter().enumerate() {
-                let col = cell_col * W;
+                let col = cell_col * w;
                 if !TIP
                     && let Some([area_w, area_h]) = area
                     && ((col & (area_w - 1)) == 0 || cell_col == 0)
@@ -738,7 +720,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                         &prediction,
                         cell,
                         cand,
-                        [col, row, W, H],
+                        [col, row, w, h],
                         sub,
                         self.check_uniform,
                         frame,
@@ -752,10 +734,10 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                         (unscaled_cell_start(at, cell.mvs[r], sub), bounds[r])
                     });
                     let uniform =
-                        !self.check_uniform || placements_inside(&placements, [W, H], frame);
+                        !self.check_uniform || placements_inside(&placements, [w, h], frame);
                     (placements, uniform)
                 };
-                if uniform && W == H && W <= 8 && (!RUNS || skip == [false, luma]) {
+                if uniform && w == h && w <= 8 && (!RUNS || skip == [false, luma]) {
                     if !program.push([row, col], placements) {
                         run(program, &mut outputs, pred, intermediate)?;
                         program.push([row, col], placements);
@@ -763,9 +745,9 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                     continue;
                 }
                 let params = placements.map(|placement| {
-                    unscaled_cell_params(placement, [W, H], (bit_depth, self.block.interp))
+                    unscaled_cell_params(placement, [w, h], (bit_depth, self.block.interp))
                 });
-                let target = (cell, &params, uniform, [col, row, W, H]);
+                let target = (cell, &params, uniform, [col, row, w, h]);
                 for ((views, (output, stride)), skip) in
                     views.iter().zip(outputs.iter_mut()).zip(skip)
                 {
