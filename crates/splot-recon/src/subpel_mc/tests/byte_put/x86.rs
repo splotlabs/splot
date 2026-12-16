@@ -47,7 +47,6 @@ pub(super) fn cells(
     );
     exercise_sinks(
         case,
-        pixels,
         preds[0],
         ("avx2", "avx2"),
         |sk| format!("subpel.{sk}.strips.avx2"),

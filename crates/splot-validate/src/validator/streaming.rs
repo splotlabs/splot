@@ -6,19 +6,16 @@
 use std::fmt;
 use std::io::Read;
 
-use crate::checks::run_obu_checks;
-use splot_core::annexb::{AnnexBObuCursor, ObuEnvelope};
 use splot_core::span::ByteOffset;
 use splot_core::stream_reader::{ReaderError, StreamUnit, TemporalUnitReader};
-use splot_parser::ObuFacts;
+use splot_parser::{Obu, ObuFacts, Obus, Parser};
 
-use crate::context::ValidatorContext;
-use crate::diagnostic::{Severity, ValidationReport};
+use crate::diagnostic::ValidationReport;
 use crate::options::ValidationOptions;
 
 use super::{
-    ValidationCompletion as Comp, ValidationExecution, ValidationLimits, ivf_error_diagnostic,
-    ivf_warning_diagnostic, parse_error_diagnostic,
+    ValidationCompletion as Comp, ValidationExecution, ValidationLimits, ValidationSession,
+    ivf_error_diagnostic, ivf_warning_diagnostic, parse_error_diagnostic,
 };
 
 /// A streaming-validation failure that is **not** a bitstream conformance finding.
@@ -96,43 +93,29 @@ pub(super) fn validate_reader_with_evidence<R: Read>(
     )
 }
 
-fn retain_findings(ex: &mut ValidationExecution, rep: &mut ValidationReport, cap: usize) {
-    for d in rep.diagnostics.drain(..) {
-        let c = match d.severity {
-            Severity::Error => &mut ex.counts.errors,
-            Severity::Warning => &mut ex.counts.warnings,
-            Severity::Info => &mut ex.counts.info,
-        };
-        *c = c.saturating_add(1);
-        if ex.report.diagnostics.len() < cap {
-            ex.report.push(d);
-        }
-    }
-}
-
 fn run_stream<R: Read>(
     reader: TemporalUnitReader<R>,
     opt: &ValidationOptions,
     limits: Option<ValidationLimits>,
     cancel: impl FnMut() -> bool,
 ) -> ValidationExecution {
-    run_observed(reader, opt, limits, cancel, |_, _, _, _| {})
+    let max_findings = limits.map_or(usize::MAX, |limits| limits.max_diagnostics);
+    let mut session = ValidationSession::new(opt.clone(), max_findings);
+    let completion = run_session(&mut session, reader, limits, cancel, |_, _, _| {});
+    session.into_execution(completion)
 }
 
-pub(crate) fn run_observed<R: Read>(
+/// Checks the units of `reader`. Without `limits`, malformed framing also ends the stream, and
+/// its finding follows those of the end.
+pub(crate) fn run_session<R: Read>(
+    session: &mut ValidationSession,
     mut reader: TemporalUnitReader<R>,
-    opt: &ValidationOptions,
     limits: Option<ValidationLimits>,
     mut cancel: impl FnMut() -> bool,
-    mut observe: impl FnMut(&ValidatorContext, &ObuEnvelope<'_>, ByteOffset, &ObuFacts<'_>),
-) -> ValidationExecution {
-    let (mut ex, mut rep, mut ctx, mut term) = (
-        ValidationExecution::default(),
-        ValidationReport::new(),
-        ValidatorContext::with_options(opt),
-        None,
-    );
-    ex.completion = 'stream: loop {
+    mut observe: impl FnMut(&Parser, &Obu<'_>, &ObuFacts<'_>),
+) -> Comp {
+    let mut failure = None;
+    let mut completion = 'stream: loop {
         if cancel() {
             break Comp::Cancelled;
         }
@@ -145,13 +128,11 @@ pub(crate) fn run_observed<R: Read>(
                 ..
             })) => (payload_offset, payload, true),
             Ok(Some(StreamUnit::IvfWarning(w))) => {
-                ex.coverage.malformed_units += 1;
-                term = Some(ivf_warning_diagnostic(&w));
+                failure = Some(ivf_warning_diagnostic(&w));
                 break Comp::MalformedInput;
             }
             Err(ReaderError::Ivf(e)) => {
-                ex.coverage.malformed_units += 1;
-                term = Some(ivf_error_diagnostic(&e));
+                failure = Some(ivf_error_diagnostic(&e));
                 break Comp::MalformedInput;
             }
             Err(ReaderError::Io(e)) => {
@@ -173,65 +154,48 @@ pub(crate) fn run_observed<R: Read>(
                 });
             }
         };
-        let mut cursor = AnnexBObuCursor::new(bytes, offset);
-        while cursor.has_remaining() {
+        let end = offset.saturating_add(bytes.len() as u64);
+        let mut obus = Obus::new(bytes, offset);
+        while obus.offset() < end {
             if cancel() {
                 break 'stream Comp::Cancelled;
             }
             if let Some(lim) = limits
-                && ex.coverage.checked_obus == lim.max_obus
+                && session.coverage().checked_obus == lim.max_obus
             {
                 break 'stream Comp::ObuLimit {
                     max_obus: lim.max_obus,
                 };
             }
-            let start = cursor.offset();
-            match cursor.next_obu() {
-                Ok(Some(obu)) => {
-                    let facts = ctx.observe_obu(&obu, opt, &mut rep);
-                    run_obu_checks(&obu, &facts.payload, &mut rep);
-                    observe(&ctx, &obu, start, &facts);
-                    ex.coverage.checked_obus += 1;
-                    ex.coverage.last_checked_obu_end = Some(cursor.offset());
-                    if let Some(lim) = limits {
-                        retain_findings(&mut ex, &mut rep, lim.max_diagnostics);
-                    }
+            match obus.next() {
+                Some(Ok(obu)) => {
+                    let facts = session.observe(&obu);
+                    observe(session.parser(), &obu, &facts);
                 }
-                Ok(None) => break,
-                Err(e) => {
-                    ex.coverage.malformed_units += 1;
-                    let d = parse_error_diagnostic(&e);
-                    if !in_ivf {
-                        term = Some(d);
-                        break 'stream Comp::MalformedInput;
-                    }
-                    rep.push(d);
-                    if let Some(lim) = limits {
-                        retain_findings(&mut ex, &mut rep, lim.max_diagnostics);
-                    }
+                Some(Err(e)) if in_ivf => {
+                    session.record_malformed(parse_error_diagnostic(&e));
                     break;
                 }
+                Some(Err(e)) => {
+                    failure = Some(parse_error_diagnostic(&e));
+                    break 'stream Comp::MalformedInput;
+                }
+                None => break,
             }
         }
     };
-    if matches!(ex.completion, Comp::EndOfInput) && cancel() {
-        ex.completion = Comp::Cancelled;
+    if matches!(completion, Comp::EndOfInput) && cancel() {
+        completion = Comp::Cancelled;
     }
-    if (limits.is_none() && matches!(ex.completion, Comp::MalformedInput))
-        || matches!(ex.completion, Comp::EndOfInput)
+    if matches!(completion, Comp::EndOfInput)
+        || (limits.is_none() && matches!(completion, Comp::MalformedInput))
     {
-        ctx.finish(opt, &mut rep);
-        ex.coverage.finalized = true;
+        session.finish();
     }
-    if let Some(d) = term {
-        rep.push(d);
+    if let Some(finding) = failure {
+        session.record_malformed(finding);
     }
-    if let Some(lim) = limits {
-        retain_findings(&mut ex, &mut rep, lim.max_diagnostics);
-    } else {
-        ex.report = rep;
-    }
-    ex
+    completion
 }
 
 #[cfg(test)]
