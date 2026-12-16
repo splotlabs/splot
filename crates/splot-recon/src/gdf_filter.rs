@@ -755,20 +755,21 @@ impl<S: Simd> RowPairs<S> for Rough {
 type HalfSums<S> = [i32x8<S>; 3];
 
 #[inline(never)]
-fn rough_half<S: Simd, W: WindowRows, const HALF: usize, const CLIP: bool, const COMB: bool>(
+fn rough_half<S: Simd, W: WindowRows, const CLIP: bool, const COMB: bool>(
     simd: S,
     window: &W,
-    (index, odd): (u8x16<S>, mask16x8<S>),
+    (half, index, odd): (usize, u8x16<S>, mask16x8<S>),
     init: &HalfSums<S>,
     (pos, params): (&mut [[u16; 16]; 2], &GdfSymParams),
 ) {
     splot_core::in_scope!(simd, {
+        let lane = 8 * (half & 1);
         let mut sums = [*init, *init];
         let load = {
             #[inline(always)]
             |row: usize, col: usize| -> i16x8<S> {
                 let row = window.row(row);
-                u16x8::from_slice(simd, &row[col + 8 * HALF..col + 8 * HALF + 8]).bitcast()
+                u16x8::from_slice(simd, &row[col + lane..col + lane + 8]).bitcast()
             }
         };
         let lookup = {
@@ -838,7 +839,7 @@ fn rough_half<S: Simd, W: WindowRows, const HALF: usize, const CLIP: bool, const
         }
         taps!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17);
         for (sums, pos) in sums.into_iter().zip(pos) {
-            rough_index(simd, sums, odd, params).store_slice(&mut pos[8 * HALF..8 * HALF + 8]);
+            rough_index(simd, sums, odd, params).store_slice(&mut pos[lane..lane + 8]);
         }
     });
 }
@@ -903,20 +904,15 @@ fn rough_rows<S: Simd, W: WindowRows, R: RowSink>(
         let mut pos = [[0; 16]; 2];
         macro_rules! halves {
             ($clip:literal, $comb:literal, $sums:expr) => {{
-                rough_half::<S, W, 0, $clip, $comb>(
-                    simd,
-                    window,
-                    (index[0], parity[0]),
-                    &init(0, $sums),
-                    (&mut pos, params),
-                );
-                rough_half::<S, W, 1, $clip, $comb>(
-                    simd,
-                    window,
-                    (index[1], parity[1]),
-                    &init(1, $sums),
-                    (&mut pos, params),
-                );
+                for half in 0..2 {
+                    rough_half::<S, W, $clip, $comb>(
+                        simd,
+                        window,
+                        (half, index[half], parity[half]),
+                        &init(half, $sums),
+                        (&mut pos, params),
+                    );
+                }
             }};
         }
         match (clipped != 0, range > LINEAR_RANGE) {
