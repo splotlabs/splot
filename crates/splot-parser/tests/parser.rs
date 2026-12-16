@@ -156,6 +156,18 @@ fn interleaved_extended_layers_keep_separate_state() {
     };
     assert_eq!(sorted(&interleaved), sorted(&stream));
     assert_eq!(sorted(&stream).len(), 8);
+
+    let mut parser = Parser::new();
+    let mut seen = std::collections::HashSet::new();
+    for (obu, facts) in parser
+        .obus(&interleaved, ByteOffset::new(0))
+        .map(Result::unwrap)
+    {
+        if let Some(frame) = &facts.frame {
+            let first = seen.insert((facts.temporal_unit, obu.header.extended_layer_id));
+            assert_eq!(frame.first_picture_in_tu, first);
+        }
+    }
 }
 
 #[test]
