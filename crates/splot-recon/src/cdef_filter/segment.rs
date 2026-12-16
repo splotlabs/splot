@@ -561,7 +561,7 @@ fn pair_segment_with<S: SimdToken, Q: QuadLanes<S>>(
             ),
             return copy!().is_some()
         )
-        .and_then(|()| widen_rows(&rows, &mut out[..], 8))
+        .and_then(|()| widen_rows(simd, &rows, (&mut out[..], 8)))
         .is_some();
     }
     if Q::QUAD && plan.quad_diffs {
@@ -822,7 +822,7 @@ fn luma_segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
             ),
             return copy!().is_some()
         )
-        .and_then(|()| widen_rows(&rows, out, out_stride))
+        .and_then(|()| widen_rows(simd, &rows, (out, out_stride)))
         .is_some();
     }
     macro_rules! quad {
@@ -877,14 +877,13 @@ fn luma_wide8_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
     let (Some(bytes), true) = (bytes, plan.wide8) else {
         return false;
     };
-    let filter = &plan.filter;
     let inputs = (bytes, plan, &LUMA_BYTE_STARTS);
     let mut rows = [0; 64];
     let target = T::u8_slice_mut(&mut *out).map_or((&mut rows[..], 8), |out| (out, out_stride));
     macro_rules! run {
         ($mode:ident) => {
             cdef_by_families!(
-                filter,
+                plan.filter,
                 cdef_filter_rows_wide8::<S, Q, STRIDE, 2, 8, SPAN8, AREA8, $mode>(
                     simd, quads, inputs, target
                 ),
@@ -897,7 +896,7 @@ fn luma_wide8_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
         CDEF_CLAMPED => run!(CDEF_CLAMPED),
         _ => run!(CDEF_GENERAL),
     }
-    .and_then(|()| widen_rows(&rows, out, out_stride))
+    .and_then(|()| widen_rows(simd, &rows, (out, out_stride)))
     .is_some()
 }
 
@@ -1333,13 +1332,19 @@ fn store_lanes<S: SimdToken, T: crate::ReconSample>(
 }
 
 /// Writes 8-sample rows filtered as bytes into 16-bit storage; 8-bit storage already holds them.
-fn widen_rows<T: crate::ReconSample>(rows: &[u8], out: &mut [T], stride: usize) -> Option<()> {
-    let Some(out) = T::u16_slice_mut(out) else {
-        return Some(());
-    };
-    let stride = (8..=(1 << 24)).contains(&stride).then_some(stride)?;
-    for (row, lanes) in rows.as_chunks::<8>().0.iter().enumerate() {
-        *out.get_mut(row * stride..)?.first_chunk_mut()? = lanes.map(u16::from);
+#[expect(clippy::inline_always, reason = "measured CDEF hot path")]
+#[inline(always)]
+fn widen_rows<S: SimdToken, T: crate::ReconSample>(
+    simd: S,
+    rows: &[u8],
+    (out, stride): (&mut [T], usize),
+) -> Option<()> {
+    if let Some(out) = T::u16_slice_mut(out) {
+        let stride = (8..=(1 << 24)).contains(&stride).then_some(stride)?;
+        for (row, &src) in rows.as_chunks::<8>().0.iter().enumerate() {
+            let (wide, _) = simd.widen_u8x16(u64x2::splat(simd, u64::from_ne_bytes(src)).bitcast());
+            wide.store_slice(out.get_mut(row * stride..)?.get_mut(..8)?);
+        }
     }
     Some(())
 }
