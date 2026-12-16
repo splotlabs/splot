@@ -530,17 +530,12 @@ fn check_byte_lanes() {
                             exp
                         }};
                     }
-                    eq_sink!(0i32, |output| block::Sink::Prep { output, stride: os });
+                    eq_sink!(0i32, |output| block::Sink::Prep { output, stride: bw });
                     eq_sink!(0i16, |output| block::Sink::PrepNarrow {
                         output,
                         stride: os
                     });
                     let put_exp = eq_sink!(7u8, |output| block::Sink::Put { output, stride: os });
-                    eq_sink!(7u16, |output| block::Sink::PutWide {
-                        output,
-                        stride: os,
-                        max: 255
-                    });
                     let (mut da, mut db) = (vec![7u8; os * bh], vec![7u8; os * bh]);
                     eight_bit::put(be, &blk, &mut da, os);
                     assert_eq!(da, put_exp);
@@ -560,22 +555,22 @@ fn check_byte_lanes() {
                         .collect();
                     let pred0_n: Vec<i16> = pred0.iter().map(|&v| v as i16).collect();
                     for fwd in [0, 8, 5, 16] {
-                        let a0 = eq_sink!(9u8, |output| block::Sink::Average {
-                            pred0: &pred0,
+                        let mut a0 = vec![9u8; os * bh];
+                        run(
+                            false,
+                            &mut block::Sink::Average {
+                                pred0: &pred0,
+                                forward: fwd,
+                                output: &mut a0,
+                                stride: os,
+                            },
+                        );
+                        let an = eq_sink!(9u8, |output| block::Sink::AverageNarrow {
+                            pred0: &pred0_n,
                             forward: fwd,
                             output,
                             stride: os
                         });
-                        let mut an = vec![9u8; os * bh];
-                        run(
-                            true,
-                            &mut block::Sink::AverageNarrow {
-                                pred0: &pred0_n,
-                                forward: fwd,
-                                output: &mut an,
-                                stride: os,
-                            },
-                        );
                         assert_eq!(a0, an);
                         let (mut f0, mut f1, mut first, mut ostg) = (
                             vec![3u8; os * bh],

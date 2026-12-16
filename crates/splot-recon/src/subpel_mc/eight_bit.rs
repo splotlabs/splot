@@ -7,6 +7,7 @@ use super::block::{self, Block, Sink, Taps, Window, is_cell};
 use super::cell::{Cell, Plane, Written};
 use crate::PlaneSlice;
 use crate::format::ReconSample;
+use fearless_simd::{Simd, SimdBase, i16x8};
 use splot_core::simd::SimdBackend;
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -25,29 +26,9 @@ macro_rules! with_byte_sink {
                 output,
                 stride: *stride
             }),
-            Sink::PutWide { output, stride, .. } => apply!(Put {
-                output,
-                stride: *stride
-            }),
-            Sink::Prep { output, stride } => apply!(Prep {
-                output,
-                stride: *stride
-            }),
             Sink::PrepNarrow { output, stride } => apply!(Prep {
                 output,
                 stride: *stride
-            }),
-            Sink::Average {
-                pred0,
-                forward,
-                output,
-                stride,
-            } => apply!(Average {
-                pred0,
-                w: $w,
-                forward: *forward,
-                output,
-                stride: *stride,
             }),
             Sink::AverageNarrow {
                 pred0,
@@ -61,7 +42,10 @@ macro_rules! with_byte_sink {
                 output,
                 stride: *stride,
             }),
-            Sink::AverageWide { .. } => {}
+            Sink::PutWide { .. }
+            | Sink::Prep { .. }
+            | Sink::Average { .. }
+            | Sink::AverageWide { .. } => {}
         }
     }};
 }
@@ -108,17 +92,50 @@ pub(super) fn predict<T: ReconSample>(
     block: &Block<'_, T>,
     sink: &mut Sink<'_>,
 ) -> bool {
-    let admitted = match sink {
-        Sink::PutWide { max, .. } => *max == u16::from(u8::MAX),
-        Sink::AverageWide { .. } => false,
-        _ => true,
-    };
-    let Some(source) = T::u8_slice(block.source).filter(|_| admitted && fits(block)) else {
+    let Some(source) = T::u8_slice(block.source).filter(|_| fits(block)) else {
         return false;
     };
     let block = block.with_source(source);
-    predict_u8(backend, &block, sink);
+    match sink {
+        Sink::Put { .. } | Sink::PrepNarrow { .. } | Sink::AverageNarrow { .. } => {
+            predict_u8(backend, &block, sink);
+        }
+        Sink::Prep { output, stride } if *stride == block.w => prep_wide(backend, &block, output),
+        _ => return false,
+    }
     true
+}
+
+/// Writes the packed `i32` predictors of `block`, widened from the `i16` ones.
+#[inline(never)]
+fn prep_wide(backend: SimdBackend, block: &Block<'_, u8>, output: &mut [i32]) {
+    super::with_compound_pred0_narrow(block.w * block.h, |narrow| {
+        let stride = block.w;
+        predict_u8(
+            backend,
+            block,
+            &mut Sink::PrepNarrow {
+                output: &mut *narrow,
+                stride,
+            },
+        );
+        splot_core::with_simd!(backend, simd => widen(simd, narrow, output));
+    });
+}
+
+#[inline]
+fn widen<S: Simd>(simd: S, narrow: &[i16], output: &mut [i32]) {
+    splot_core::in_scope!(simd, {
+        let last = narrow.len().saturating_sub(8);
+        for at in (0..narrow.len()).step_by(8).map(|at| at.min(last)) {
+            let lanes = narrow.get(at..).and_then(<[i16]>::first_chunk::<8>);
+            let slot = output.get_mut(at..).and_then(<[i32]>::first_chunk_mut::<8>);
+            if let (Some(lanes), Some(slot)) = (lanes, slot) {
+                let (low, high) = simd.widen_i16x8(i16x8::load_array_ref(simd, lanes));
+                simd.combine_i32x4(low, high).store_array(slot);
+            }
+        }
+    });
 }
 
 #[inline]
