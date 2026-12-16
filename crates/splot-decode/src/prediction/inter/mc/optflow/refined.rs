@@ -82,9 +82,9 @@ impl RefinedUnits {
 
 mc_fns! {
     pub(crate) fn refine_block_units[T: ReconSample](backend: SimdBackend, sink: &CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, units: &mut RefinedUnits, offset: ByteOffset) -> Result<()> => {
-        let ((w, h), cands, bd) = ((block.rect.luma_w, block.rect.luma_h), [block.mv0, block.mv1], sink.info().bit_depth());
-        let mut luma = LumaReference::pair(sink.info(), block, offset);
-        if luma.iter().any(|l| l.scaling.is_scaled()) || w == 0 || h == 0 {
+        let ((w, h), cands, bd) = ((block.rect.luma_w, block.rect.luma_h), block.mvs, sink.info().bit_depth());
+        let luma = LumaReference::pair(sink.info(), block, offset);
+        if luma.iter().any(|l| l.scaling().is_scaled()) || w == 0 || h == 0 {
             return Err(DecodeHeaderStateError::InvalidInterBlockModeState.into());
         }
         let RefinedUnits { cells, columns, unit_size, fullpel_runs, optflow, initial: [first, second], bytes, samples, .. } = units;
@@ -92,8 +92,9 @@ mc_fns! {
             let Some(distances) = block.optflow_distances else { return Err(DecodeHeaderStateError::InvalidInterBlockModeState.into()); };
             let size = super::optflow_unit_size(w, h);
             let [p0, p1] = [first, second].map(|b| super::super::grown(b, w * h));
-            for ((l, mv), p) in luma.iter_mut().zip(cands).zip([&mut *p0, &mut *p1]) {
-                initial_luma_prediction::<_, 0>(backend, l, block.rect, mv, InterpolationFilter::Bilinear, None, None, p)?;
+            let at = [block.rect.luma_x, block.rect.luma_y].map(|v| v as i32);
+            for ((l, mv), p) in luma.iter().zip(cands).zip([&mut *p0, &mut *p1]) {
+                initial_luma_prediction::<_, 0>(backend, l, (at, [w, h]), mv, None, None, p)?;
             }
             let deltas = derive_optflow_mv_deltas_into_with(backend, [&*p0, &*p1], [0; 2], w, [w, h], size, bd, distances, optflow)?;
             cells.clear();
@@ -111,21 +112,21 @@ mc_fns! {
         let allow_center = !block.refinemv_switchable;
         for y in (0..h).step_by(uh) {
             for x in (0..w).step_by(uw) {
-                let rect = McBlockRect::from_luma_rect(block.rect.luma_x + x, block.rect.luma_y + y, uw, uh);
+                let (at, size) = ([block.rect.luma_x + x, block.rect.luma_y + y].map(|v| v as i32), [uw, uh]);
                 let (mvs, searched) = if block.search_refinemv {
-                    search_unit(backend, &mut luma, (rect, cands, allow_center), bytes, samples)?
+                    search_unit(backend, &luma, (at, size), (cands, allow_center), bytes, samples)?
                 } else { (cands, false) };
                 let Some(distances) = block.optflow_distances else {
                     if let Some(c) = cells.get_mut(y / uh * *columns + x / uw) { *c = MotionCell::from_refinemv(mvs); }
                     continue;
                 };
-                let (stride, size) = (uw + 8, [uw, uh]);
+                let stride = uw + 8;
                 let offs = [(mvs[0].col - cands[0].col) / 8, (mvs[0].row - cands[0].row) / 8];
                 let starts = [1, -1].map(|s| (4 + s * offs[1]) as usize * stride + (4 + s * offs[0]) as usize);
                 macro_rules! deltas_of { ($p:expr, $st:expr, $str:expr) => { derive_optflow_mv_deltas_into_with(backend, $p, $st, $str, size, 8, bd, distances, optflow)? }; }
                 let deltas = if !searched {
                     for (r, p) in [&mut *p0, &mut *p1].into_iter().enumerate() {
-                        initial_luma_prediction::<_, 0>(backend, &mut luma[r], rect, mvs[r], InterpolationFilter::Bilinear, Some((cands[r], uw, uh)), None, p)?;
+                        initial_luma_prediction::<_, 0>(backend, &luma[r], (at, size), mvs[r], Some((cands[r], size)), None, p)?;
                     }
                     deltas_of!([&*p0, &*p1], [0; 2], uw)
                 } else if T::u8_slice(&[]).is_some() {

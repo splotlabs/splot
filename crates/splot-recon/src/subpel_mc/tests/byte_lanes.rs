@@ -458,7 +458,7 @@ fn check_reg<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth) {
                     }
                     let m = subpel_compound_cells_with(
                         crate::test_backend(),
-                        [Some((&[view, view], &mut got, st)), None],
+                        [Some(([&view; 2], &mut got, st)), None],
                         flt,
                         sz,
                         &mut prog,

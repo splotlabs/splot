@@ -43,12 +43,11 @@ inter_fns! {
         lists: super::super::BlockLists<'_, T>, reference: &InterReferenceState<T>, bit_depth: BitDepth,
         enable_ibp: bool, tile_offset: ByteOffset,
     ) -> Result<()> => {
-        let rect = placed.motion_compensation_rect();
         if let Some(prediction) = placed.block.interintra {
             super::predict_interintra_planes(backend, interintra_scratch, workspace, placed, block_decoded, prediction.mode(), enable_ibp, bit_depth)?;
         }
         let held = super::super::hold_inter_block_references(lists, reference, placed)?;
-        held.predict_into(backend, &mut CurrentFrameSurface::Frame(workspace), placed, rect, tile_offset)?;
+        held.predict_into(backend, &mut CurrentFrameSurface::Frame(workspace), placed, tile_offset)?;
         if placed.block.bawp.enabled {
             super::super::bawp::apply_bawp(backend, workspace, held.reference0_samples(), placed, placed.block.bawp, placed.block.mv, tile_offset)?;
         }
@@ -69,7 +68,7 @@ inter_fns! {
         lists: super::super::BlockLists<'_, T>, reference: &InterReferenceState<T>, tile_offset: ByteOffset,
     ) -> Result<()> => {
         let held = super::super::hold_inter_block_references(lists, reference, placed)?;
-        held.predict_into(backend, sink, placed, placed.motion_compensation_rect(), tile_offset)?;
+        held.predict_into(backend, sink, placed, tile_offset)?;
         #[cfg(feature = "block-evidence")]
         crate::block_evidence::stages::prediction(|selection| {
             observe_translation(selection, held.reference0_samples(), placed, lists.0, tile_offset);
@@ -118,8 +117,8 @@ inter_fns! {
         predict: bool, tile_offset: ByteOffset, records: impl FnOnce(&mc::RefinedUnits) -> Result<()>,
     ) -> Result<()> => {
         let held = super::super::hold_inter_block_references(lists, reference, placed)?;
-        let block = held.block_params(placed, placed.motion_compensation_rect()).with_refinemv(use_refinemv)
-            .with_switchable_refinemv(refinemv_switchable).into_compound().ok_or(crate::DecodeHeaderStateError::InvalidInterBlockModeState)?;
+        let block = held.compound_block(placed).ok_or(crate::DecodeHeaderStateError::InvalidInterBlockModeState)?
+            .with_refinemv(use_refinemv).with_switchable_refinemv(refinemv_switchable);
         mc::refine_block_units(backend, sink, &block, units, tile_offset)?;
         records(units)?;
         if predict { mc::predict_refined_block(backend, sink, &block, units, tile_offset)?; }

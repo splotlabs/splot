@@ -7,6 +7,7 @@ use super::*;
 use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
 use crate::pipeline::frame_progress::PublishedFrame;
 use crate::pipeline::inflight::{FrameSlotWriter, RefFrameSlot};
+use crate::prediction::inter::reference::{HeldFrameSamples, ReferencePlanes};
 use splot_recon::{BitDepth, DecodedFrame, PixelFormat};
 use std::hint::black_box;
 
@@ -38,22 +39,21 @@ helpers! {
         Case { mv: mv(row, col), search, refine, threshold, fast }
     }
     fn unit_block<T: ReconSample>(references: [ReferenceSamples<'_, T>; 2], rect: McBlockRect, mvs: [MotionVector; 2], c: Case) -> CompoundMcBlock<'_, T> {
-        InterBlockParams::compound_average(references[0], references[1], rect, mvs[0], mvs[1], InterpolationFilter::EightTap, CompoundBlend::default())
-            .with_optflow_distances(Some([1, -1])).with_optflow_sad_threshold(c.threshold)
-            .with_refinemv(c.refine).with_refinemv_search(c.search).into_compound().unwrap()
+        CompoundMcBlock::new(references, rect, mvs, InterpolationFilter::EightTap, CompoundBlend::default())
+            .with_optflow(Some([1, -1]), c.threshold).with_refinemv(c.refine).with_refinemv_search(c.search)
     }
     fn check_at<T: ReconSample>(references: [ReferenceSamples<'_, T>; 2], y: usize, c: Case) {
         let mut ws = workspace_for::<T>(references[0].info().bit_depth(), PixelFormat::Yuv420, WIDTH, HEIGHT);
         let sink = CurrentFrameSurface::Frame(&mut ws);
-        let (offset, rect, mvs) = (ByteOffset::new(0), McBlockRect::from_luma_rect(16, y, 8, 8), [c.mv; 2]);
-        let block = unit_block(references, rect, mvs, c);
+        let (offset, at, mvs) = (ByteOffset::new(0), [16, y as i32], [c.mv; 2]);
+        let block = unit_block(references, McBlockRect::from_luma_rect(16, y, 8, 8), mvs, c);
         let (fast, full) = crate::test_support::with_auto_backend!(backend => {
-            let fast = TipFullpelViews::new(&sink, &block, (rect, mvs), offset).unwrap().motion_cell(backend, &sink, &block, (rect, mvs)).unwrap();
-            let mut luma = LumaReference::pair(sink.info(), &block, offset);
+            let fast = TipFullpelViews::new(&sink, &block, (at, mvs), offset).unwrap().motion_cell(backend, &sink, &block, (at, mvs));
+            let luma = LumaReference::pair(sink.info(), &block, offset);
             let full = if block.search_refinemv && search_range_allowed(mvs) {
-                tip_refinemv_optflow_motion_cell(backend, &block, (block.rect, [block.mv0, block.mv1]), &mut TipSearchScratch::default(), &mut luma, &mut Default::default()).unwrap().unwrap()
+                tip_refinemv_optflow_motion_cell(backend, &block, (at, mvs), &mut TipSearchScratch::default(), &luma, &mut Default::default()).unwrap().unwrap()
             } else {
-                super::super::optflow::tip_unit_motion_cell(backend, &sink, &block, (block.rect, [block.mv0, block.mv1]), &mut luma).unwrap()
+                super::super::optflow::tip_unit_motion_cell(backend, &block, (at, mvs), &luma).unwrap()
             };
             (fast, full)
         });
@@ -89,7 +89,7 @@ helpers! {
     fn check_fullpel_depth<T: ReconSample>(bd: BitDepth) {
         let shift = u16::from(bd.bits() - 8);
         let still = [reference::<T>(bd, &[]), reference::<T>(bd, &[])];
-        let chk = |refs: &[DecodedFrame<T>; 2], c: Case| check_at(refs.each_ref().map(ReferenceSamples::settled), 16, c);
+        let chk = |refs: &[DecodedFrame<T>; 2], c: Case| check_at(refs.each_ref().map(ReferencePlanes::settled), 16, c);
         for c in [
             case(0, 0, true, true, Some(6), true), case(0, 0, false, true, Some(6), true), case(0, 0, false, false, Some(6), true),
             case(0, 0, true, true, None, true), case(0, 0, false, true, None, true), case(0, 0, false, false, None, true),
@@ -120,11 +120,11 @@ helpers! {
         let sink = CurrentFrameSurface::Frame(&mut ws);
         for r in &[reference::<T>(bd, &[]), ramp::<T>(bd, 3)] {
             for (x, y, v) in [(16, 8, mv(3, 5)), (0, 0, mv(-9, -13)), (40, 24, mv(7, -1)), (8, 16, mv(-44, 60)), (24, 16, mv(0, 0))] {
-                let (rect, area, mut whole, mut centre) = (McBlockRect::from_luma_rect(x, y, 24, 24), Some((v, 16, 16)), [0u16; 576], [u16::MAX; 576]);
-                let mut luma = LumaReference::new(sink.info(), ReferenceSamples::settled(r), ByteOffset::new(0));
+                let (block, area, mut whole, mut centre) = (([x, y], [24; 2]), Some((v, [16; 2])), [0u16; 576], [u16::MAX; 576]);
+                let luma = LumaReference::new(sink.info(), ReferencePlanes::settled(r), ByteOffset::new(0));
                 crate::test_support::with_auto_backend!(backend => {
-                    super::super::optflow::initial_luma_prediction::<_, 0>(backend, &mut luma, rect, v, InterpolationFilter::Bilinear, area, None, &mut whole).unwrap();
-                    super::super::optflow::initial_luma_prediction::<_, 2>(backend, &mut luma, rect, v, InterpolationFilter::Bilinear, area, None, &mut centre).unwrap();
+                    super::super::optflow::initial_luma_prediction::<_, 0>(backend, &luma, block, v, area, None, &mut whole).unwrap();
+                    super::super::optflow::initial_luma_prediction::<_, 2>(backend, &luma, block, v, area, None, &mut centre).unwrap();
                 });
                 for (i, (&w, &c)) in whole.iter().zip(&centre).enumerate() {
                     let inside = (2..22).contains(&(i / 24)) && (2..22).contains(&(i % 24));
@@ -205,17 +205,17 @@ helpers! {
         let pattern = |i: usize| ((i * 73 + i / 16 * 117 + 29) as u16) & depth.max_sample();
         let (a, b): ([u16; 256], [u16; 256]) = (core::array::from_fn(pattern), core::array::from_fn(|i| pattern(i + 2)));
         let typed = [a, b].map(|row| row.map(|x| T::try_from_u16(x).unwrap()));
-        let views = TipFullpelViews { views: typed.each_ref().map(|p| PlaneSlice::from_contiguous(p, 16, 16).unwrap()), last: [(15, 15); 2], shift: u32::from(depth.bits() - 8), max_sample: depth.max_sample() };
+        let planes = typed.each_ref().map(|p| PlaneSlice::from_contiguous(p, 16, 16).unwrap());
+        let views = TipFullpelViews { views: planes.each_ref(), last: [(15, 15); 2], shift: u32::from(depth.bits() - 8), max_sample: depth.max_sample() };
         let spans = views.spans([2; 2], [[2, 4, 6, 8, 10, 12]; 2], 12).unwrap();
         let digest = fingerprint(a.iter().chain(&b).flat_map(|x| x.to_le_bytes()));
-        let center_method = if T::u8_slice(&[]).is_some() { "packed-byte" } else { "word-rows" };
-        for (case, count, method, displacement) in [("center", 1, center_method, "[0,0]"), ("displaced", 1, "word-window", "[1,0]"), ("neighbors", SEARCH_NEIGHBORS.len(), "neighbor-search", "null")] {
+        for (case, count, method, displacement) in [("center", 1, "rows", "[0,0]"), ("displaced", 1, "word-window", "[1,0]"), ("neighbors", SEARCH_NEIGHBORS.len(), "neighbor-search", "null")] {
             let (label, id) = (format!("tip/search/{depth:?}/{case}"), format!("tip.search.{method}.{}", backend.kind()));
             let storage = if case == "center" { T::TYPE_NAME } else { "u16" };
             let descriptor = format!(r#"{{"version":1,"operation":"tip.search.{case}","bit_depth":{},"shape":[12,6],"source_stride":16,"candidates":{count},"center":[2,2],"displacement":{displacement},"storage":"{storage}","samples_per_call":{},"parity":true}}"#, depth.bits(), 72 * count);
             let fixture = Fixture { workload_id: &label, descriptor: &descriptor, input_fingerprint: digest, implementation: &id, source: KernelSource::Composite, requested_policy: policy.as_str(), resolved_backend: resolved.name(), production_dispatch: case == "center" };
             match case {
-                "center" => checked_case(&label, &fixture, &mut (), |()| views.center_sad(backend, black_box(&spans)).unwrap(), |(), got| assert_eq!(got, scalar_tip_sad(&a, &b, 0, 0), "{label}")),
+                "center" => checked_case(&label, &fixture, &mut (), |()| center_sad(backend, black_box(&spans), depth.max_sample()), |(), got| assert_eq!(got, scalar_tip_sad(&a, &b, 0, 0), "{label}")),
                 "displaced" => { splot_core::with_simd!(backend, simd => checked_case(&label, &fixture, &mut (), |()| tip_refinemv_sad(simd, black_box(&a), black_box(&b), 1, 0), |(): &(), got| assert_eq!(got, scalar_tip_sad(&a, &b, 1, 0), "{label}"))); }
                 _ => {
                     let shift = depth.bits() - 8;
@@ -234,13 +234,21 @@ helpers! {
 }
 
 test_fns! {
-    fn tip_sad_and_byte_sad_12x6_match_scalar_oracle() {
-        type ByteBlock = [[u8; 12]; 6];
+    fn tip_window_and_row_sads_match_scalar_oracle() {
+        fn check_rows<T: ReconSample>(backend: splot_core::simd::SimdBackend, a: &[u16; 256], b: &[u16; 256], max: u16) {
+            let typed = [a, b].map(|block| block.map(|v| T::try_from_u16(v).unwrap()));
+            let rows = typed.each_ref().map(|block| core::array::from_fn(|row| &block[(2 + 2 * row) * 16 + 2..][..12]));
+            assert_eq!(center_sad(backend, &rows, max), scalar_tip_sad(a, b, 0, 0));
+        }
         crate::test_support::with_auto_backend!(backend => {
             let mut seed = 0xd1b5_4a32u32;
             for max in [255u16, 1023] {
                 let mut sample = || { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (seed >> 16) as u16 & max };
-                let check = |a: &[u16; 256], b: &[u16; 256], dx: i32, dy: i32| assert_eq!(splot_core::with_simd!(backend, simd => tip_refinemv_sad(simd, a, b, dx, dy)), scalar_tip_sad(a, b, dx, dy));
+                let check = |a: &[u16; 256], b: &[u16; 256], dx: i32, dy: i32| {
+                    assert_eq!(splot_core::with_simd!(backend, simd => tip_refinemv_sad(simd, a, b, dx, dy)), scalar_tip_sad(a, b, dx, dy));
+                    check_rows::<u16>(backend, a, b, max);
+                    if max == 255 { check_rows::<u8>(backend, a, b, max); }
+                };
                 for dy in -2..=2 {
                     for dx in -2..=2 {
                         check(&[0; 256], &[max; 256], dx, dy);
@@ -254,19 +262,6 @@ test_fns! {
                     }
                 }
             }
-            let pack = |b: &[u8; 12]| [u64::from_le_bytes(b[..8].try_into().unwrap()), u64::from(u32::from_le_bytes(b[8..12].try_into().unwrap()))];
-            let mut s = 0x5EED_CAFE_1234_5678u64;
-            let mut nu8 = || { s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407); (s >> 56) as u8 };
-            let cases: [(ByteBlock, ByteBlock); 5] = [
-                ([[0; 12]; 6], [[0; 12]; 6]), ([[255; 12]; 6], [[0; 12]; 6]), ([[255; 12]; 6], [[255; 12]; 6]),
-                (core::array::from_fn(|r| core::array::from_fn(|c| if (r + c) & 1 == 0 { 0 } else { 255 })), core::array::from_fn(|r| core::array::from_fn(|c| if (r + c) & 1 == 0 { 255 } else { 0 }))),
-                (core::array::from_fn(|_| core::array::from_fn(|_| nu8())), core::array::from_fn(|_| core::array::from_fn(|_| nu8()))),
-            ];
-            for (l, r) in &cases {
-                let packed = core::array::from_fn(|row| (pack(&l[row]), pack(&r[row])));
-                let want: u32 = l.iter().zip(r).flat_map(|(a, b)| a.iter().zip(b)).map(|(&a, &b)| u32::from(a.abs_diff(b))).sum();
-                assert_eq!(splot_core::with_simd!(backend, simd => byte_sad_12x6(simd, &packed)), want);
-            }
         });
     }
 
@@ -275,25 +270,22 @@ test_fns! {
         check_fullpel_depth::<u16>(BitDepth::Ten);
         let (slot, _writer) = partly_published(24);
         let published = PublishedFrame::of_slot(&slot).unwrap();
-        let r = ReferenceSamples::publishing(&published);
+        let r = ReferencePlanes::leaked(HeldFrameSamples::Filtering(published));
         for search in [true, false] { check_at([r; 2], 8, case(0, 0, search, true, Some(6), true)); }
         let mut ws = workspace_for::<u8>(BitDepth::Eight, PixelFormat::Yuv420, WIDTH, HEIGHT);
         let sink = CurrentFrameSurface::Frame(&mut ws);
-        let (first, past, still) = (McBlockRect::from_luma_rect(16, 8, 8, 8), McBlockRect::from_luma_rect(16, 16, 8, 8), [mv(0, 0); 2]);
-        let block = unit_block([r; 2], first, still, case(0, 0, false, true, Some(6), true));
+        let (first, past, still) = ([16, 8], [16, 16], [mv(0, 0); 2]);
+        let block = unit_block([r; 2], McBlockRect::from_luma_rect(16, 8, 8, 8), still, case(0, 0, false, true, Some(6), true));
         let views = TipFullpelViews::new(&sink, &block, (first, still), ByteOffset::new(0)).unwrap();
         for mvs in [[mv(8, 0); 2], [mv(0, 0), mv(8, 0)]] {
-            assert_eq!(crate::test_support::with_auto_backend!(b => views.motion_cell(b, &sink, &block, (past, mvs))).unwrap(), None);
+            assert_eq!(crate::test_support::with_auto_backend!(b => views.motion_cell(b, &sink, &block, (past, mvs))), None);
         }
         let info = ws.info();
-        let predict = |luma: &mut LumaReference<'_, u8>, y: usize| {
-            let mut out = [0u16; 64];
-            crate::test_support::with_auto_backend!(b => super::super::optflow::initial_luma_prediction::<_, 0>(b, luma, McBlockRect::from_luma_rect(16, y, 8, 8), mv(3, 5), InterpolationFilter::Bilinear, None, None, &mut out)).map(|()| out)
+        let predict = |y: i32| {
+            let (luma, mut out) = (LumaReference::new(info, r, ByteOffset::new(0)), [0u16; 64]);
+            crate::test_support::with_auto_backend!(b => super::super::optflow::initial_luma_prediction::<_, 0>(b, &luma, ([16, y], [8; 2]), mv(3, 5), None, None, &mut out))
         };
-        let mut cached = LumaReference::new(info, r, ByteOffset::new(0));
-        let inside = predict(&mut cached, 8).unwrap();
-        assert_eq!(predict(&mut LumaReference::new(info, r, ByteOffset::new(0)), 8).unwrap(), inside);
-        assert!(predict(&mut cached, 24).is_err() && predict(&mut LumaReference::new(info, r, ByteOffset::new(0)), 24).is_err());
+        assert!(predict(8).is_ok() && predict(24).is_err());
 
         let wide: Vec<u16> = (0..40 * 36).map(|i| ((i * 7919 + i / 40 * 104_729) % 1024) as u16).collect();
         let narrow: Vec<u8> = wide.iter().map(|&s| (s >> 2) as u8).collect();

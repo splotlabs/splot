@@ -60,8 +60,9 @@ use splot_decode::codec_shared::prediction::inter::read_mv::MvReadConfig;
 use splot_decode::codec_shared::prediction::inter::{
     BawpSyntax, FrameDecodeGeometry, InterBlock, InterIntraPrediction, InterReferenceState,
     InterResidual, InterResidualBlock, MotionFieldHandle, MotionFieldLayout, MotionVector,
-    PlacedInterBlock, ReferenceMetadata, SINGLE_MODE_GLOBALMV, SINGLE_MODE_NEARMV,
-    SINGLE_MODE_NEWMV, add_inter_residual_to_workspace, hold_reference_slot, mc,
+    PlacedInterBlock, ReferenceMetadata, RowReferences, SINGLE_MODE_GLOBALMV, SINGLE_MODE_NEARMV,
+    SINGLE_MODE_NEWMV, add_inter_residual_to_workspace, hold_reference_slot, hold_row_references,
+    mc,
 };
 use splot_decode::codec_shared::tile::{SbRowWindow, frame_superblock_h4};
 use splot_decode::codec_shared::tile_payload::{
@@ -845,18 +846,21 @@ impl EncoderInterTile {
             return Ok(mvs);
         }
         if placed.block.interintra.is_some() || placed.block.bawp.enabled {
-            prediction::reconstruct_placed_inter_block(
+            let mut scratch = core::mem::take(&mut self.interintra_scratch);
+            let predicted = prediction::reconstruct_placed_inter_block(
                 backend,
-                &mut self.interintra_scratch,
+                &mut scratch,
                 workspace,
                 &placed,
                 block_decoded,
-                (&self.ref_frame_idx, &self.ref_facts, &[None; 8]),
+                (&self.ref_frame_idx, &self.held_references(&placed.block)),
                 &self.reference,
                 self.bit_depth,
                 enable_ibp,
                 ByteOffset::new(0),
-            )?;
+            );
+            self.interintra_scratch = scratch;
+            predicted?;
             return Ok(mvs);
         }
         if refine.0 || placed.block.optflow_distances.is_some() {
@@ -871,7 +875,7 @@ impl EncoderInterTile {
             backend,
             &mut CurrentFrameSurface::Frame(workspace),
             &placed,
-            (&self.ref_frame_idx, &self.ref_facts, &[None; 8]),
+            (&self.ref_frame_idx, &self.held_references(&placed.block)),
             &self.reference,
             ByteOffset::new(0),
         )?;
@@ -1009,12 +1013,21 @@ impl EncoderInterTile {
             placed,
             (use_refinemv, switchable),
             (
-                (&self.ref_frame_idx, &self.ref_facts, &[None; 8]),
+                (&self.ref_frame_idx, &self.held_references(&placed.block)),
                 &self.reference,
             ),
             predict,
             ByteOffset::new(0),
             |_| Ok(()),
+        )
+    }
+
+    /// The planes of the references `block` predicts from.
+    fn held_references(&self, block: &InterBlock) -> RowReferences<'_, u16> {
+        hold_row_references(
+            &self.reference,
+            (&self.ref_frame_idx, &self.ref_facts),
+            |list| list == block.ref_frame0 || Some(list) == block.ref_frame1,
         )
     }
 
@@ -1034,6 +1047,11 @@ impl EncoderInterTile {
             .clone()
             .ok_or(DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
         let mut sink = CurrentFrameSurface::Frame(workspace);
+        let held = hold_row_references(
+            &self.reference,
+            (&self.ref_frame_idx, &self.ref_facts),
+            |_| true,
+        );
         let frame = tip::TipFramePlan::new(
             sink.info(),
             &temporal,
@@ -1042,6 +1060,7 @@ impl EncoderInterTile {
             &self.ref_frame_idx,
             &self.reference,
         )?;
+        let references = frame.row_references((&self.ref_frame_idx, &held), &self.reference)?;
         tip::predict_block(
             backend,
             &mut self.tip_scratch,
@@ -1051,7 +1070,7 @@ impl EncoderInterTile {
             placed,
             &frame,
             &temporal,
-            (&self.reference, &[None; 8]),
+            references,
             ByteOffset::new(0),
         )
     }
@@ -1321,9 +1340,10 @@ impl EncoderInterTile {
             .ref_facts
             .scalings(ref_frame)
             .ok_or(DecodeHeaderStateError::InvalidInterReferenceMap)?;
+        let planes = held.samples(scalings);
         let (view, _, params) = mc::plane_prediction(
             self.frame_info()?,
-            held.samples(scalings),
+            &planes,
             ReconPlaneId::Y,
             mc::McBlockRect::from_luma_rect(rect.0, rect.1, rect.2, rect.3),
             mv,
@@ -1332,7 +1352,7 @@ impl EncoderInterTile {
             0,
             ByteOffset::new(0),
         )?;
-        Ok(read(&view, &params))
+        Ok(read(view, &params))
     }
 
     /// Records the deblocking and restoration facts of a coded inter leaf.

@@ -29,6 +29,14 @@ impl MotionCell {
         Self { base_mvs, mvs }
     }
 
+    #[inline]
+    pub(super) fn refined(base_mvs: [MotionVector; 2], delta: Option<[[i32; 2]; 2]>) -> Self {
+        delta.map_or_else(
+            || Self::from_refinemv(base_mvs),
+            |delta| Self::from_optflow(base_mvs, delta),
+        )
+    }
+
     pub(super) fn from_refinemv(base_mvs: [MotionVector; 2]) -> Self {
         Self {
             base_mvs,
@@ -73,42 +81,35 @@ fn subblock_reference_area_size(plane: PlaneId, w: usize, h: usize) -> Option<(u
     (plane != PlaneId::Y || (w == 8 && h == 8)).then_some((w, h))
 }
 
-pub(super) fn tip_unit_motion_cell<'a, T: ReconSample>(
+pub(super) fn tip_unit_motion_cell<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    sink: &CurrentFrameSurface<'_, '_, T>,
-    block: &CompoundMcBlock<'a, T>,
-    (rect, mvs): (McBlockRect, [MotionVector; 2]),
-    luma: &mut [LumaReference<'a, T>; 2],
+    block: &CompoundMcBlock<'_, T>,
+    (at, mvs): ([i32; 2], [MotionVector; 2]),
+    luma: &[LumaReference<'_, T>; 2],
 ) -> Result<MotionCell> {
-    let (Some(distances), 8, 8) = (block.optflow_distances, rect.luma_w, rect.luma_h) else {
+    let Some(distances) = block.optflow_distances else {
         return Err(crate::DecodeHeaderStateError::InvalidInterTipPredictionState.into());
     };
     let mut predictions = [[[0u16; 8]; 8]; 2];
-    for (reference, (luma, prediction)) in luma.iter_mut().zip(&mut predictions).enumerate() {
+    for ((luma, mv), prediction) in luma.iter().zip(mvs).zip(&mut predictions) {
         initial_luma_prediction::<_, 0>(
             backend,
             luma,
-            rect,
-            mvs[reference],
-            InterpolationFilter::Bilinear,
-            block.use_refinemv.then_some((mvs[reference], 8, 8)),
+            (at, [8, 8]),
+            mv,
+            block.use_refinemv.then_some((mv, [8, 8])),
             None,
             prediction.as_flattened_mut(),
         )?;
     }
-    let bit_depth = sink.info().bit_depth();
-    let threshold = block.optflow_sad_threshold;
     let delta = splot_recon::optflow_unit_8x8_u16_with(
         backend,
         predictions,
-        bit_depth,
+        luma[0].bit_depth,
         distances,
-        threshold,
-    )?;
-    Ok(delta.map_or_else(
-        || MotionCell::from_refinemv(mvs),
-        |delta| MotionCell::from_optflow(mvs, delta),
-    ))
+        block.optflow_sad_threshold,
+    );
+    Ok(MotionCell::refined(mvs, delta))
 }
 
 fn fullpel_run_pairs(cells: &[MotionCell], columns: usize) -> bool {
@@ -129,8 +130,6 @@ fn fullpel_run_pairs(cells: &[MotionCell], columns: usize) -> bool {
 #[derive(Clone, Copy)]
 pub(super) struct LumaReference<'a, T: ReconSample> {
     samples: ReferenceSamples<'a, T>,
-    scaling: PlaneScaling,
-    view: Option<PlaneSlice<'a, T>>,
     bit_depth: splot_recon::BitDepth,
     offset: ByteOffset,
 }
@@ -143,8 +142,6 @@ impl<'a, T: ReconSample> LumaReference<'a, T> {
     ) -> Self {
         Self {
             samples,
-            scaling: *samples.scaling(PlaneId::Y),
-            view: None,
             bit_depth: info.bit_depth(),
             offset,
         }
@@ -155,74 +152,44 @@ impl<'a, T: ReconSample> LumaReference<'a, T> {
         block: &CompoundMcBlock<'a, T>,
         offset: ByteOffset,
     ) -> [Self; 2] {
-        [block.reference0, block.reference1].map(|samples| Self::new(info, samples, offset))
+        block
+            .references
+            .map(|samples| Self::new(info, samples, offset))
     }
 
     pub(super) const fn bit_depth(&self) -> splot_recon::BitDepth {
         self.bit_depth
     }
 
-    #[inline(never)]
-    fn fetch_view(
-        samples: ReferenceSamples<'a, T>,
-        last_row: i32,
-        offset: ByteOffset,
-    ) -> Result<PlaneSlice<'a, T>> {
-        samples.plane_view(PlaneId::Y, last_row, offset)
+    fn scaling(&self) -> &'a PlaneScaling {
+        self.samples.scaling(PlaneId::Y)
     }
 
-    fn view(&mut self, last_row: i32) -> Result<&PlaneSlice<'a, T>> {
-        let fetch = || Self::fetch_view(self.samples, last_row, self.offset);
-        match &mut self.view {
-            Some(view) => {
-                let row = (last_row.max(0) as usize).min(view.height() - 1);
-                if row >= view.readable_rows() {
-                    *view = fetch()?;
-                }
-                Ok(view)
-            }
-            slot @ None => Ok(slot.insert(fetch()?)),
-        }
+    fn view(&self, last_row: i32) -> Result<&'a PlaneSlice<'a, T>> {
+        self.samples.plane_view(PlaneId::Y, last_row, self.offset)
     }
 }
 
-#[expect(clippy::too_many_arguments)]
 pub(super) fn initial_luma_prediction<'a, T: ReconSample, const INSET: usize>(
     backend: splot_core::simd::SimdBackend,
-    luma: &mut LumaReference<'a, T>,
-    rect: McBlockRect,
+    luma: &LumaReference<'a, T>,
+    ([x, y], [w, h]): ([i32; 2], [usize; 2]),
     mv: MotionVector,
-    interp: InterpolationFilter,
-    refinemv_area: Option<(MotionVector, usize, usize)>,
+    refinemv_area: Option<(MotionVector, [usize; 2])>,
     tip_centre: Option<&mut BilinearOverlapCarry<'a, T>>,
     output: &mut [u16],
 ) -> Result<()> {
-    let scaling =
-        luma.scaling
-            .with_mv(rect.luma_x as i32, rect.luma_y as i32, mv.row, mv.col, 0, 0);
-    let bounds = refinemv_area.map(|(candidate, width, height)| {
+    let scaling = luma.scaling().with_mv(x, y, mv.row, mv.col, 0, 0);
+    let bounds = refinemv_area.map(|(candidate, size)| {
         if scaling.is_scaled() {
-            return super::refinemv::scaled_area_bounds(
-                rect.luma_x as i32,
-                rect.luma_y as i32,
-                width,
-                height,
-                candidate,
-                &scaling,
-            );
+            return super::refinemv::scaled_area_bounds([x, y], size, candidate, &scaling);
         }
-        super::refinemv::unscaled_area_bounds(
-            [(rect.luma_x as i32) << 4, (rect.luma_y as i32) << 4],
-            [width, height],
-            candidate,
-            [0, 0],
-            &scaling,
-        )
+        super::refinemv::unscaled_area_bounds([x << 4, y << 4], size, candidate, [0, 0], &scaling)
     });
     let params = SubpelPredictParams {
-        interp,
-        w: rect.luma_w.saturating_sub(2 * INSET),
-        h: rect.luma_h.saturating_sub(2 * INSET),
+        interp: InterpolationFilter::Bilinear,
+        w: w.saturating_sub(2 * INSET),
+        h: h.saturating_sub(2 * INSET),
         start_x: scaling.start_x + INSET as i32 * scaling.step_x,
         start_y: scaling.start_y + INSET as i32 * scaling.step_y,
         step_x: scaling.step_x,
@@ -234,7 +201,7 @@ pub(super) fn initial_luma_prediction<'a, T: ReconSample, const INSET: usize>(
         bit_depth: luma.bit_depth,
     };
     let view = luma.view(subpel_last_reference_row(&params))?;
-    let (first, available) = (INSET * rect.luma_w + INSET, output.len());
+    let (first, available) = (INSET * w + INSET, output.len());
     let output = output
         .get_mut(first..)
         .ok_or(ReconError::BufferLengthMismatch {
@@ -243,12 +210,7 @@ pub(super) fn initial_luma_prediction<'a, T: ReconSample, const INSET: usize>(
         })?;
     if let Some(carry) = tip_centre
         && subpel_predict_12x12_bilinear_overlap_into_with(
-            backend,
-            view,
-            &params,
-            output,
-            rect.luma_w,
-            carry,
+            backend, view, &params, output, w, carry,
         )?
     {
         return Ok(());
@@ -256,34 +218,25 @@ pub(super) fn initial_luma_prediction<'a, T: ReconSample, const INSET: usize>(
     if INSET == 0 && super::refinemv::bilinear_search_window(backend, view, &params, output) {
         return Ok(());
     }
-    subpel_predict_block_strided_into_with(backend, view, &params, output, rect.luma_w)
-        .map_err(Into::into)
+    subpel_predict_block_strided_into_with(backend, view, &params, output, w).map_err(Into::into)
 }
 
 pub(super) fn fullpel_center_ends_search<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    luma: &mut [LumaReference<'_, T>; 2],
-    rect: McBlockRect,
+    luma: &[LumaReference<'_, T>; 2],
+    (at, [width, height]): ([i32; 2], [usize; 2]),
     candidates: [MotionVector; 2],
 ) -> Result<Option<bool>> {
-    let [width, height] = [rect.luma_w, rect.luma_h];
     if !super::refinemv::fullpel_candidates(candidates)
         || !matches!([width, height], [16 | 24, 16 | 24])
     {
         return Ok(None);
     }
     let padding = super::refinemv::SEARCH_PADDING / 8;
-    let mut corners = [[0usize; 2]; 2];
-    let mut views = [None; 2];
-    for (((luma, candidate), corner), view) in luma
-        .iter_mut()
-        .zip(candidates)
-        .zip(&mut corners)
-        .zip(&mut views)
-    {
-        let scaling = luma.scaling;
-        let x = rect.luma_x as i32 + (candidate.col >> 3) - padding;
-        let y = rect.luma_y as i32 + (candidate.row >> 3) - padding;
+    let window = |r: usize| {
+        let scaling = luma[r].scaling();
+        let x = at[0] + (candidates[r].col >> 3) - padding;
+        let y = at[1] + (candidates[r].row >> 3) - padding;
         let (last_x, last_y) = (x + width as i32 - 1, y + height as i32 - 1);
         if scaling.is_scaled()
             || x + 1 < 0
@@ -293,67 +246,65 @@ pub(super) fn fullpel_center_ends_search<T: ReconSample>(
         {
             return Ok(None);
         }
-        *corner = [(x + 2) as usize, (y + 2) as usize];
-        *view = Some(luma.view(last_y)?);
-    }
-    let [Some(first), Some(second)] = views else {
+        let corner = [(x + 2) as usize, (y + 2) as usize];
+        luma[r].view(last_y).map(|view| Some((view, corner)))
+    };
+    let (Some((first, corner0)), Some((second, corner1))) = (window(0)?, window(1)?) else {
         return Ok(None);
     };
     let (sad_w, sad_h) = (width - 4, height - 4);
-    let Some(sad) =
-        splot_recon::refinemv_area_sad_u8_with(backend, [first, second], corners, [sad_w, sad_h])
-    else {
-        return Ok(None);
-    };
-    Ok(Some(sad - (sad >> 3) < (2 * sad_w * sad_h) as u32))
+    let sad = splot_recon::refinemv_area_sad_u8_with(
+        backend,
+        [first, second],
+        [corner0, corner1],
+        [sad_w, sad_h],
+    );
+    Ok(sad.map(|sad| sad - (sad >> 3) < (2 * sad_w * sad_h) as u32))
 }
 
 pub(super) fn search_windows<T: ReconSample, P: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    luma: &mut [LumaReference<'_, T>; 2],
-    rect: McBlockRect,
+    luma: &[LumaReference<'_, T>; 2],
+    (at, size): ([i32; 2], [usize; 2]),
     candidates: [MotionVector; 2],
     allow_center: bool,
     windows: [&mut [P; REFINEMV_SEARCH_AREA]; 2],
 ) -> Result<(i32, i32)> {
-    let unit = [rect.luma_w.saturating_sub(8), rect.luma_h.saturating_sub(8)];
-    let origin = [(rect.luma_x as i32) << 4, (rect.luma_y as i32) << 4];
+    let unit = size.map(|extent| extent.saturating_sub(8));
+    let origin = at.map(|position| position << 4);
     let padding = super::refinemv::SEARCH_PADDING;
-    let bit_depth = luma[0].bit_depth;
-    let mut found = [None; 2];
-    for ((luma, candidate), found) in luma.iter_mut().zip(candidates).zip(&mut found) {
-        let scaling = luma.scaling;
-        if scaling.is_scaled() {
-            return Err(crate::DecodeHeaderStateError::InvalidInterBlockModeState.into());
-        }
+    if luma.iter().any(|luma| luma.scaling().is_scaled()) {
+        return Err(crate::DecodeHeaderStateError::InvalidInterBlockModeState.into());
+    }
+    let params = [0, 1].map(|r| {
+        let (scaling, candidate) = (luma[r].scaling(), candidates[r]);
         let bounds =
-            super::refinemv::unscaled_area_bounds(origin, unit, candidate, [0, 0], &scaling);
+            super::refinemv::unscaled_area_bounds(origin, unit, candidate, [0, 0], scaling);
         let mv = [2 * (candidate.row - padding), 2 * (candidate.col - padding)];
-        let params = unscaled_cell_params(
+        unscaled_cell_params(
             (
                 unscaled_cell_start(origin, mv, (0, 0)),
                 [bounds.first_x, bounds.first_y, bounds.last_x, bounds.last_y],
             ),
-            [rect.luma_w, rect.luma_h],
-            (luma.bit_depth, InterpolationFilter::Bilinear),
-        );
-        *found = Some((luma.view(params.last_y)?, params));
-    }
-    let [Some((first, first_params)), Some((second, second_params))] = found else {
-        return Err(crate::DecodeHeaderStateError::InvalidBlockGeometry.into());
-    };
+            size,
+            (luma[r].bit_depth, InterpolationFilter::Bilinear),
+        )
+    });
     splot_recon::refinemv_search_windows_with(
         backend,
-        [first, second],
-        [&first_params, &second_params],
+        [
+            luma[0].view(params[0].last_y)?,
+            luma[1].view(params[1].last_y)?,
+        ],
+        params.each_ref(),
         allow_center,
-        bit_depth,
+        luma[0].bit_depth,
         windows,
     )
     .ok_or_else(|| crate::DecodeHeaderStateError::InvalidBlockGeometry.into())
 }
 
-type GridPlane<'a, 'b, T> = (&'a [PlaneSlice<'b, T>; 2], &'a mut [T], usize);
+type GridPlane<'a, 'b, T> = ([&'a PlaneSlice<'b, T>; 2], &'a mut [T], usize);
 
 pub(super) struct MotionGridPass<'a, 'b, T: ReconSample> {
     pub(super) backend: splot_core::simd::SimdBackend,
@@ -414,10 +365,10 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                 super::predict_plane(
                     self.backend,
                     sink,
-                    self.block.reference0,
+                    self.block.references[0],
                     plane,
                     self.block.rect,
-                    self.block.mv0,
+                    self.block.mvs[0],
                     self.block.interp,
                     (sub_x, sub_y),
                     self.offset,
@@ -487,7 +438,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         plane: PlaneId,
     ) -> Result<(
         CompoundSubpelPlane<'_, T>,
-        Option<[PlaneSlice<'_, T>; 2]>,
+        Option<[&PlaneSlice<'_, T>; 2]>,
         (u32, u32),
         (usize, usize),
         [usize; 2],
@@ -567,7 +518,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
             self.prepare_plane([W, H], [RUNS, TIP, false], plane)?;
         let (block_w, block_h) = (prediction.block_w, prediction.block_h);
         let bit_depth = self.info.bit_depth();
-        let block_candidates = [self.block.mv0, self.block.mv1];
+        let block_candidates = self.block.mvs;
         let refine = if TIP {
             (self.candidates, 1, if RUNS { 16 } else { 8 })
         } else if self.block.use_refinemv {
@@ -577,7 +528,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         };
         let weights = (self.check_uniform, self.cwp_weight, frame);
         let fullpel = (bit_depth, self.block.interp, subblock_area);
-        let views = [Some(&prediction.views), second.as_ref()];
+        let views = [Some(prediction.views), second];
         let sparse = TIP && !RUNS && W == H && W <= 8 && !self.changes.is_empty();
         let base = if sparse {
             self.cells.first().map_or(&[][..], core::slice::from_ref)
@@ -589,13 +540,13 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
             && let Some([params0, params1]) =
                 uniform_fullpel_params(&prediction, base, refine, sub, fullpel, weights)
         {
-            let whole = |v: Option<&[PlaneSlice<'_, T>; 2]>, (out, s): &mut (&mut [T], usize)| {
-                v.map_or(Ok(true), |v| {
+            let whole = |v: Option<[&PlaneSlice<'_, T>; 2]>, (out, s): &mut (&mut [T], usize)| {
+                v.map_or(Ok(true), |[first, second]| {
                     subpel_predict_block_compound_average_fast_validated_strided_into_with(
                         self.backend,
-                        &v[0],
+                        first,
                         &params0,
-                        &v[1],
+                        second,
                         &params1,
                         self.cwp_weight,
                         out,
@@ -767,7 +718,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                 });
                 let target = (cell, &params, uniform, [col, row, W, H]);
                 for ((views, (output, stride)), skip) in
-                    views.iter().zip(outputs.iter_mut()).zip(skip)
+                    views.into_iter().zip(outputs.iter_mut()).zip(skip)
                 {
                     let (Some(views), Some(output), false) =
                         (views, output.get_mut(row * *stride + col..), skip)
@@ -804,8 +755,8 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
             self.prepare_plane([w, h], [runs_flag, tip, true], plane)?;
         let (block_w, block_h) = (prediction.block_w, prediction.block_h);
         let bit_depth = self.info.bit_depth();
-        let block_candidates = [self.block.mv0, self.block.mv1];
-        let views = [Some(&prediction.views), second.as_ref()];
+        let block_candidates = self.block.mvs;
+        let views = [Some(prediction.views), second];
         let GridProgram {
             pred, intermediate, ..
         } = program;
@@ -887,7 +838,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                     .map(|p| unscaled_cell_params(p, [w, h], (bit_depth, self.block.interp)));
                 let target = (cell, &params, uniform, [col, row, w, h]);
                 let clipped = col + w > visible[0] || row + h > visible[1];
-                for (v, (out, stride)) in views.iter().zip(outputs.iter_mut()) {
+                for (v, (out, stride)) in views.into_iter().zip(outputs.iter_mut()) {
                     let (Some(v), Some(out)) = (v, out.get_mut(row * *stride + col..)) else {
                         continue;
                     };
@@ -1014,7 +965,7 @@ fn run_program<T: ReconSample, const SIZE: usize>(
 #[inline(never)]
 fn predict_edge_cell<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    views: &[PlaneSlice<'_, T>; 2],
+    views: [&PlaneSlice<'_, T>; 2],
     target: CellTarget<'_>,
     cell_in: &CellInputs<'_, '_, T>,
     (pred, intermediate): (&mut Pred, &mut Intermediate),
@@ -1048,7 +999,7 @@ fn predict_edge_cell<T: ReconSample>(
 #[inline(always)]
 fn predict_cell<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    views: &[PlaneSlice<'_, T>; 2],
+    views: [&PlaneSlice<'_, T>; 2],
     (cell, params, uniform, [col, row, width, height]): CellTarget<'_>,
     cell_in: &CellInputs<'_, '_, T>,
     pred: &mut Pred,
@@ -1056,20 +1007,10 @@ fn predict_cell<T: ReconSample>(
     output: &mut [T],
     output_stride: usize,
 ) -> Result<()> {
-    let prediction = cell_in.prediction;
-    let (plane_x, plane_y) = (prediction.plane_x + col, prediction.plane_y + row);
     if uniform {
-        let subplane = CompoundSubpelPlane {
-            views: *views,
-            plane_x,
-            plane_y,
-            block_w: width,
-            block_h: height,
-            scalings: prediction.scalings,
-        };
         return Ok(super::predict_compound_average_into(
             backend,
-            &subplane,
+            views,
             params,
             cell_in.cwp_weight,
             Some(&mut pred[0]),
@@ -1079,7 +1020,11 @@ fn predict_cell<T: ReconSample>(
         )?);
     }
     let [pred0, pred1] = pred;
-    for ((view, pred), params) in views.iter().zip([&mut *pred0, &mut *pred1]).zip(params) {
+    for ((view, pred), params) in views
+        .into_iter()
+        .zip([&mut *pred0, &mut *pred1])
+        .zip(params)
+    {
         subpel_predict_block_compound_intermediate_into_with(
             backend,
             view,
@@ -1089,11 +1034,11 @@ fn predict_cell<T: ReconSample>(
             width,
         )?;
     }
-    let (sub_x, sub_y) = cell_in.sub;
+    let (prediction, (sub_x, sub_y)) = (cell_in.prediction, cell_in.sub);
     let starts = core::array::from_fn(|r| {
         prediction.scalings[r].with_prescaled_mv(
-            plane_x as i32,
-            plane_y as i32,
+            (prediction.plane_x + col) as i32,
+            (prediction.plane_y + row) as i32,
             cell.mvs[r][0],
             cell.mvs[r][1],
             sub_x,

@@ -127,13 +127,8 @@ pub(crate) type InterDecodeOutput<T> = (
     TemporalMotionField,
     Arc<FrameSegmentIdMap>,
 );
-pub(in crate::prediction::inter) type RowReferences<'a, T> =
-    [Option<reference::ReferenceSamples<'a, T>>; ROW_LISTS];
-pub(in crate::prediction::inter) type BlockLists<'a, T> = (
-    &'a [u32],
-    &'a block::FrameRefFacts,
-    &'a RowReferences<'a, T>,
-);
+pub type RowReferences<'a, T> = [Option<reference::ReferencePlanes<'a, T>>; ROW_LISTS];
+pub type BlockLists<'a, T> = (&'a [u32], &'a RowReferences<'a, T>);
 
 pub_enums! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -183,8 +178,7 @@ inter_structs! {
         segment_ids: Option<SegmentIdMapHandle>,
     }
     pub(in crate::prediction::inter) struct HeldInterBlockReferences['a, T: ReconSample] {
-        reference0: reference::ReferenceSamples<'a, T>,
-        reference1: reference::ReferenceSamples<'a, T>,
+        references: [reference::ReferenceSamples<'a, T>; 2],
         compound: bool,
     }
     #[derive(Clone, Debug)]
@@ -271,38 +265,27 @@ impl EntropyDependencies {
 
 impl<'a, T: ReconSample> HeldInterBlockReferences<'a, T> {
     inter_fns! {
-        pub(in crate::prediction::inter) const fn reference0_samples(&self) -> reference::ReferenceSamples<'a, T> => self.reference0;
+        pub(in crate::prediction::inter) const fn reference0_samples(&self) -> reference::ReferenceSamples<'a, T> => self.references[0];
         pub(in crate::prediction::inter) fn predict_into(
             &self, backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>,
-            placed: &PlacedInterBlock, rect: mc::McBlockRect, offset: ByteOffset,
+            placed: &PlacedInterBlock, offset: ByteOffset,
         ) -> Result<()> => {
-            if !self.compound && placed.block.warp_params[0].is_none() {
-                return mc::motion_compensate_single_block_into(
-                    backend, sink, self.reference0, rect, placed.block.mv, placed.block.interp,
-                    placed.predict_chroma, offset,
-                );
-            }
-            mc::predict_inter_block(backend, sink, &self.block_params(placed, rect), offset)
+            if let Some(block) = self.compound_block(placed) { return mc::predict_compound_block(backend, sink, &block, offset); }
+            let (reference, rect, block) = (self.references[0], placed.motion_compensation_rect(), &placed.block);
+            let Some(warp_params) = block.warp_params[0] else {
+                return mc::motion_compensate_single_block_into(backend, sink, reference, rect, block.mv, block.interp, placed.predict_chroma, offset);
+            };
+            mc::motion_compensate_single_warp_block_into(
+                backend, sink, reference, rect, (block.mv, warp_params), block.interp, (placed.predict_chroma, placed.sub8x8_chroma), offset,
+            )
         };
-        pub(in crate::prediction::inter) fn block_params(&self, placed: &PlacedInterBlock, rect: mc::McBlockRect) -> mc::InterBlockParams<'a, T> => {
-            let ref_frame0 = self.reference0;
-            if self.compound {
-                mc::InterBlockParams::compound_average(
-                    ref_frame0, self.reference1, rect, placed.block.mv, placed.block.mv1,
-                    placed.block.interp, placed.block.compound_blend,
-                )
-                .with_optflow_distances(placed.block.optflow_distances)
-                .with_compound_warp(placed.block.warp_params)
-                .with_sub8x8_chroma(placed.sub8x8_chroma)
-                .with_chroma(placed.predict_chroma)
-            } else if let Some(warp_params) = placed.block.warp_params[0] {
-                mc::InterBlockParams::single_warp(ref_frame0, rect, placed.block.mv, placed.block.interp, warp_params)
-                    .with_sub8x8_chroma(placed.sub8x8_chroma)
-                    .with_chroma(placed.predict_chroma)
-            } else {
-                mc::InterBlockParams::single(ref_frame0, rect, placed.block.mv, placed.block.interp)
-                    .with_chroma(placed.predict_chroma)
-            }
+        pub(in crate::prediction::inter) fn compound_block['b](&'b self, placed: &'b PlacedInterBlock) -> Option<mc::CompoundMcBlock<'b, T>> => {
+            let block = &placed.block;
+            self.compound.then(|| {
+                mc::CompoundMcBlock::new(self.references, placed.motion_compensation_rect(), [block.mv, block.mv1], block.interp, block.compound_blend)
+                    .with_optflow(block.optflow_distances, None).with_warp(&block.warp_params)
+                    .with_sub8x8_chroma(placed.sub8x8_chroma).with_chroma(placed.predict_chroma)
+            })
         };
     }
 }
@@ -671,33 +654,30 @@ inter_fns! {
         previous?.product().filter(|map| map.dimensions() == (mi_rows, mi_cols));
     const fn cdf_blending_enabled(enable_avg_cdf: bool, tip_frame_mode: Option<TipFrameMode>, bru_inactive: bool) -> bool =>
         enable_avg_cdf && !matches!(tip_frame_mode, Some(TipFrameMode::AsOutput)) && !bru_inactive;
-    pub(in crate::prediction::inter) fn hold_row_references['a, T: ReconSample](
-        reference: &'a InterReferenceState<T>, (ref_frame_idx, facts): (&[u32], &'a block::FrameRefFacts),
+    pub fn hold_row_references['a, T: ReconSample](
+        reference: &'a InterReferenceState<T>, (ref_frame_idx, facts): (&[u32], &'a block::FrameRefFacts), wanted: impl Fn(i8) -> bool,
     ) -> RowReferences<'a, T> => core::array::from_fn(|list| {
-        let scalings = facts.scalings(i8::try_from(list).ok()?)?;
+        let scalings = facts.scalings(i8::try_from(list).ok().filter(|&list| wanted(list))?)?;
         Some(reference.slot(*ref_frame_idx.get(list)?)?.hold_samples()?.samples(scalings))
     });
     #[inline]
-    fn row_reference['a, T: ReconSample](row: &RowReferences<'a, T>, ref_frame: i8) -> Option<reference::ReferenceSamples<'a, T>> =>
-        *row.get(usize::try_from(ref_frame).ok()?)?;
+    pub(in crate::prediction::inter) fn row_reference['a, T: ReconSample](
+        (ref_frame_idx, row): BlockLists<'a, T>, reference: &InterReferenceState<T>, ref_frame: i8,
+    ) -> Result<reference::ReferenceSamples<'a, T>> =>
+        usize::try_from(ref_frame).ok().and_then(|list| row.get(list)?.as_ref()).ok_or_else(|| missing_row_reference(ref_frame_idx, reference, ref_frame));
+    #[cold]
+    fn missing_row_reference[T: ReconSample](ref_frame_idx: &[u32], reference: &InterReferenceState<T>, ref_frame: i8) -> DecodeError =>
+        match block_reference_slot(ref_frame_idx, ref_frame).and_then(|slot| hold_reference_slot(reference, slot).map(|_| slot)) {
+            Ok(slot) => DecodeReferenceStateError::ReferenceSamplesUnavailable { slot: slot as usize }.into(),
+            Err(error) => error,
+        };
     #[inline]
     pub(in crate::prediction::inter) fn hold_inter_block_references['a, T: ReconSample](
-        (ref_frame_idx, facts, row): BlockLists<'a, T>, reference: &'a InterReferenceState<T>, placed: &PlacedInterBlock,
+        lists: BlockLists<'a, T>, reference: &InterReferenceState<T>, placed: &PlacedInterBlock,
     ) -> Result<HeldInterBlockReferences<'a, T>> => {
-        let (ref_frame0, ref_frame1) = (placed.block.ref_frame0, placed.block.ref_frame1);
-        if let Some(reference0) = row_reference(row, ref_frame0) {
-            let reference1 = match ref_frame1 { None => Some(reference0), Some(r1) => row_reference(row, r1) };
-            if let Some(reference1) = reference1 {
-                return Ok(HeldInterBlockReferences { reference0, reference1, compound: ref_frame1.is_some() });
-            }
-        }
-        let slot0 = block_reference_slot(ref_frame_idx, ref_frame0)?;
-        let slot1 = ref_frame1.map(|r1| block_reference_slot(ref_frame_idx, r1)).transpose()?;
-        let (held0, held1) = hold_reference_pair(reference, slot0, slot1)?;
-        let scalings = |rf: i8, slot: u32| facts.scalings(rf).ok_or(DecodeReferenceStateError::ReferenceSamplesUnavailable { slot: slot as usize });
-        let scaling0 = scalings(ref_frame0, slot0)?;
-        let scaling1 = match (ref_frame1, slot1) { (Some(r1), Some(s1)) => scalings(r1, s1)?, _ => scaling0 };
-        Ok(HeldInterBlockReferences { reference0: held0.samples(scaling0), reference1: held1.unwrap_or(held0).samples(scaling1), compound: slot1.is_some() })
+        let reference0 = row_reference(lists, reference, placed.block.ref_frame0)?;
+        let reference1 = placed.block.ref_frame1.map_or(Ok(reference0), |list| row_reference(lists, reference, list))?;
+        Ok(HeldInterBlockReferences { references: [reference0, reference1], compound: placed.block.ref_frame1.is_some() })
     };
     fn block_reference_slot(ref_frame_idx: &[u32], ref_frame: i8) -> Result<u32> =>
         usize::try_from(ref_frame).ok().and_then(|i| ref_frame_idx.get(i)).copied()
@@ -710,13 +690,6 @@ inter_fns! {
             else { DecodeReferenceStateError::SlotOutOfRange { slot: slot_index, slot_count } }
         })?;
         frame.hold_samples().ok_or(DecodeReferenceStateError::ReferenceSamplesUnavailable { slot: slot_index }).map_err(Into::into)
-    };
-    pub(in crate::prediction::inter) fn hold_reference_pair[T: ReconSample](
-        reference: &InterReferenceState<T>, first: u32, second: Option<u32>,
-    ) -> Result<(reference::HeldFrameSamples<'_, T>, Option<reference::HeldFrameSamples<'_, T>>)> => {
-        let first_held = hold_reference_slot(reference, first)?;
-        let second = second.filter(|s| *s != first).map(|s| hold_reference_slot(reference, s)).transpose()?;
-        Ok((first_held, second))
     };
     fn compound_is_joint_context_from_order_hints(a: CompoundOrderHint, b: CompoundOrderHint, cur: CompoundOrderHint) -> usize => {
         let (sa, sb) = (a.relative_dist(cur), b.relative_dist(cur));

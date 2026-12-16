@@ -409,7 +409,7 @@ pub(in crate::subpel_mc) fn program(
     let Some((views, ..)) = &planes[0] else {
         return written;
     };
-    let geometry = views.each_ref().map(PlaneSlice::geometry);
+    let geometry = views.map(PlaneSlice::geometry);
     let planes = planes.each_mut().map(|plane| {
         let (views, output, stride) = plane.as_mut()?;
         Some((

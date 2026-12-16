@@ -224,7 +224,7 @@ test_fns! {
         for index in [-1, 1] {
             let mut placed = placed_luma_block(0, 0, 4, 4, IIM::Dc);
             (placed.block.ref_frame0, placed.block.bawp.enabled) = (index, true);
-            assert_ref_err(&hold_inter_block_references((&[0], &facts, &[None; 8]), &r_empty, &placed).err().unwrap(), &RE::ReferenceListIndexOutOfRange { index, list_len: 1 });
+            assert_ref_err(&hold_inter_block_references((&[0], &[const { None }; 8]), &r_empty, &placed).err().unwrap(), &RE::ReferenceListIndexOutOfRange { index, list_len: 1 });
         }
         assert_ref_err(&facts.scaled(0).err().unwrap(), &RE::SlotOutOfRange { slot: 0, slot_count: 0 });
         r_empty.header_state.num_ref_frames = 1;

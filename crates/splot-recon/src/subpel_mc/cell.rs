@@ -321,7 +321,7 @@ impl CompoundCells {
     }
 }
 
-type CellPlane<'a, 'b, T, O> = (&'a [PlaneSlice<'b, T>; 2], &'a mut [O], usize);
+type CellPlane<'a, 'b, T, O> = ([&'a PlaneSlice<'b, T>; 2], &'a mut [O], usize);
 pub(super) type Plane<'a, 'b, P> = CellPlane<'a, 'b, P, P>;
 pub(super) type Written = [[u64; PROGRAM_CELLS / 64]; 2];
 pub(super) type Cell = ([u32; 2], [CellPlacement; 2]);
@@ -344,8 +344,8 @@ pub fn subpel_compound_cells_with<T: ReconSample, O: ReconSample>(
     macro_rules! run_depth {
         ($as_view:ident, $as_out:ident) => {{
             let planes = planes.each_mut().map(|plane| {
-                let (views, output, stride) = plane.as_mut()?;
-                let views = T::$as_view(*views)?;
+                let ([first, second], output, stride) = plane.as_mut()?;
+                let views = [first.$as_view()?, second.$as_view()?];
                 (*stride >= size).then_some((views, O::$as_out(output)?, *stride))
             });
             by_geometry(planes, |planes| {
@@ -354,9 +354,9 @@ pub fn subpel_compound_cells_with<T: ReconSample, O: ReconSample>(
         }};
     }
     if O::u8_slice(&[]).is_some() {
-        run_depth!(planes_u8, u8_slice_mut)
+        run_depth!(as_u8, u8_slice_mut)
     } else {
-        run_depth!(planes_u16, u16_slice_mut)
+        run_depth!(as_u16, u16_slice_mut)
     }
 }
 
@@ -426,15 +426,7 @@ pub(super) fn cell_by_cell<P: CellSample>(
             else {
                 continue;
             };
-            if block::compound(
-                backend,
-                [&views[0], &views[1]],
-                windows,
-                bounds,
-                clip,
-                output,
-                stride,
-            ) {
+            if block::compound(backend, *views, windows, bounds, clip, output, stride) {
                 written[index / 64 % 4] |= 1 << (index % 64);
             }
         }

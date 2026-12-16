@@ -6,7 +6,6 @@
 use fearless_simd::{i16x8, i16x16, i32x8, prelude::*, u8x32, u64x4};
 
 use super::{edge_round, gradient_16, solve_sums, whole_8x8};
-use crate::Result;
 
 const REVERSE: [u8; 32] = {
     let mut out = [0; 32];
@@ -24,14 +23,14 @@ pub(super) fn unit_8x8<S: Simd>(
     rows: &[[u64; 8]; 2],
     distances: [i32; 2],
     sad_threshold: u32,
-) -> Result<Option<[[i32; 2]; 2]>> {
+) -> Option<[[i32; 2]; 2]> {
     let avx2 = simd.level().as_avx2();
     if let Some(avx2) = avx2 {
         if sad_8x8(avx2, rows) < sad_threshold {
-            return Ok(None);
+            return None;
         }
         if distances == [0; 2] {
-            return Ok(Some([[0; 2]; 2]));
+            return Some([[0; 2]; 2]);
         }
     }
     let [first, second] = rows.each_ref().map(|rows| byte_rows(simd, rows));
@@ -41,15 +40,18 @@ pub(super) fn unit_8x8<S: Simd>(
             .iter()
             .fold(i16x16::splat(simd, 0), |sum, pair| sum + pair.abs());
         if u32::from(lanes.reduce_sum().unsigned_abs()) < sad_threshold {
-            return Ok(None);
+            return None;
         }
         if distances == [0; 2] {
-            return Ok(Some([[0; 2]; 2]));
+            return Some([[0; 2]; 2]);
         }
     }
     let [near, far] = distances.map(|distance| distance as i16);
     let weighted = core::array::from_fn(|pair| first[pair] * near - second[pair] * far);
-    solve_sums(whole_8x8(sums(simd, weighted, difference)), distances).map(Some)
+    Some(solve_sums(
+        whole_8x8(sums(simd, weighted, difference)),
+        distances,
+    ))
 }
 
 fearless_simd::kernel!(

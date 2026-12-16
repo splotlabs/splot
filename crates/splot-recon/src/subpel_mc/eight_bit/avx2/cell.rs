@@ -354,7 +354,7 @@ fn run_program<const W: usize, const G: usize, const N: usize>(
     forward: i32,
 ) -> [[u64; 4]; N] {
     let mut written = [[0u64; 4]; N];
-    let geometry = planes[0].0.each_ref().map(PlaneSlice::geometry);
+    let geometry = planes[0].0.map(PlaneSlice::geometry);
     let sources = [0, 1].map(|r| planes.each_ref().map(|p| p.0[r].samples()));
     for (index, &([row, col], placements)) in cells.iter().enumerate() {
         let windows = placements.map(|(start, _)| Window::of_filters([filter; 2], W, W, start));

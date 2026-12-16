@@ -84,23 +84,23 @@ mc_fns! {
             return Ok(());
         }
         let (mut fullpel, mut fullpel_views) = (false, None);
-        let mut luma = LumaReference::pair(sink.info(), block, offset);
+        let luma = LumaReference::pair(sink.info(), block, offset);
         let mut carries: [BilinearOverlapCarry<'_, T>; 2] = Default::default();
         for (row, row_cands) in candidates.chunks(columns).enumerate() {
             for (col, &mvs) in row_cands.iter().enumerate() {
-                let rect = McBlockRect::from_luma_rect(block.rect.luma_x + col * 8, block.rect.luma_y + row * 8, 8, 8);
+                let at = [block.rect.luma_x + col * 8, block.rect.luma_y + row * 8].map(|v| v as i32);
                 if fullpel_candidates(mvs) {
                     fullpel = true;
-                    if let Some(views) = fullpel_views.get_or_insert_with(|| TipFullpelViews::new(sink, block, (rect, mvs), offset))
-                        && let Some(cell) = views.motion_cell(backend, sink, block, (rect, mvs))?
+                    if let Some(views) = fullpel_views.get_or_insert_with(|| TipFullpelViews::new(sink, block, (at, mvs), offset))
+                        && let Some(cell) = views.motion_cell(backend, sink, block, (at, mvs))
                     {
                         cells.push(cell);
                         continue;
                     }
                 }
-                let cell = match super::super::refinemv::tip_refinemv_optflow_motion_cell(backend, block, (rect, mvs), search, &mut luma, &mut carries)? {
+                let cell = match super::super::refinemv::tip_refinemv_optflow_motion_cell(backend, block, (at, mvs), search, &luma, &mut carries)? {
                     Some(c) => c,
-                    None => tip_unit_motion_cell(backend, sink, block, (rect, mvs), &mut luma)?,
+                    None => tip_unit_motion_cell(backend, block, (at, mvs), &luma)?,
                 };
                 cells.push(cell);
             }
@@ -118,12 +118,12 @@ mc_fns! {
         candidates: &[[MotionVector; 2]], (cells, search): (&mut Vec<MotionCell>, &mut super::super::refinemv::TipSearchScratch),
         (columns, unit_size): (usize, usize), offset: ByteOffset,
     ) -> Result<()> => {
-        let mut luma = LumaReference::pair(sink.info(), block, offset);
+        let luma = LumaReference::pair(sink.info(), block, offset);
         for (row, row_cands) in candidates.chunks(columns).enumerate() {
             for (col, &mvs) in row_cands.iter().enumerate() {
-                let rect = McBlockRect::from_luma_rect(block.rect.luma_x + col * unit_size, block.rect.luma_y + row * unit_size, unit_size, unit_size);
+                let at = [block.rect.luma_x + col * unit_size, block.rect.luma_y + row * unit_size].map(|v| v as i32);
                 let out = if block.search_refinemv {
-                    super::super::refinemv::search_unit(backend, &mut luma, (rect, mvs, !block.refinemv_switchable), &mut search.windows, &mut search.predictions)?.0
+                    super::super::refinemv::search_unit(backend, &luma, (at, [unit_size; 2]), (mvs, !block.refinemv_switchable), &mut search.windows, &mut search.predictions)?.0
                 } else { mvs };
                 cells.push(MotionCell::from_refinemv(out));
             }

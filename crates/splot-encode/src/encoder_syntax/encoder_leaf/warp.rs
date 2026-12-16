@@ -350,7 +350,7 @@ impl EncoderInterTile {
             backend,
             &mut CurrentFrameSurface::Frame(workspace),
             &placed,
-            (&self.ref_frame_idx, &self.ref_facts, &[None; 8]),
+            (&self.ref_frame_idx, &self.held_references(&placed.block)),
             &self.reference,
             ByteOffset::new(0),
         )?;

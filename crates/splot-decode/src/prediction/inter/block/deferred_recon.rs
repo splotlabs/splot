@@ -91,7 +91,7 @@ impl<'a, T: ReconSample> ReconShared<'a, T> {
             current_order_hint: u32, luma_use_tcq: bool, residual_use_ddt: bool, bit_depth: BitDepth,
         ) -> Self => Self {
             tile_offset, reference, ref_frame_idx, ref_facts,
-            held: super::super::hold_row_references(reference, (ref_frame_idx, ref_facts)),
+            held: super::super::hold_row_references(reference, (ref_frame_idx, ref_facts), |_| true),
             temporal_context, sequence, core, luma_use_tcq, residual_use_ddt, bit_depth,
             mi_rows, mi_cols, current_order_hint, tip: core::cell::OnceCell::new(),
         };
@@ -240,12 +240,12 @@ impl<T: ReconSample> InterReconScratch<T> {
         ) -> Result<()> => {
             if command.is_tip() {
                 let frame = shared.tip(sink.info())?;
-                return tip::predict_block(backend, &mut self.tip, sink, records, block_decoded.is_some(), &command.placed, frame, shared.temporal_context, (shared.reference, &shared.held), shared.tile_offset);
+                return tip::predict_block(backend, &mut self.tip, sink, records, block_decoded.is_some(), &command.placed, frame, shared.temporal_context, frame.row_references((shared.ref_frame_idx, &shared.held), shared.reference)?, shared.tile_offset);
             }
             if let Some(flags) = command.refined() {
                 return super::prediction::predict_refined_inter_block(
                     backend, sink, &mut self.refined, &command.placed, flags,
-                    ((shared.ref_frame_idx, shared.ref_facts, &shared.held), shared.reference),
+                    ((shared.ref_frame_idx, &shared.held), shared.reference),
                     block_decoded.is_some(), shared.tile_offset,
                     |units| records.map_or(Ok(()), |r| command.compound_records(backend, r, shared, Some(units))),
                 );
@@ -255,7 +255,7 @@ impl<T: ReconSample> InterReconScratch<T> {
                 else { records.push(command.single_temporal_record(shared)); }
             }
             let Some(block_decoded) = block_decoded else { return Ok(()); };
-            let lists = (shared.ref_frame_idx, shared.ref_facts, &shared.held);
+            let lists = (shared.ref_frame_idx, &shared.held);
             match &mut *sink {
                 CurrentFrameSurface::Frame(ws) if command.reads_current_frame() =>
                     super::prediction::reconstruct_placed_inter_block(backend, &mut self.interintra, ws, &command.placed, block_decoded, lists, shared.reference, shared.bit_depth, super::sequence_enables_ibp(shared.sequence), shared.tile_offset),

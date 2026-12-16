@@ -61,7 +61,7 @@ pub(super) fn program(
     let Some((views, ..)) = &planes[0] else {
         return [[0; 4]; 2];
     };
-    let geometry = views.each_ref().map(PlaneSlice::geometry);
+    let geometry = views.map(PlaneSlice::geometry);
     let mut planes = planes.each_mut().map(|plane| {
         let (views, output, stride) = plane.as_mut()?;
         Some((

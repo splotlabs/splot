@@ -54,7 +54,7 @@ mc_fns! {
     fn fill_intermediates[T: ReconSample, P: splot_recon::CompoundPredictor + Copy + Default](
         backend: SimdBackend, tr: &super::TranslationalCompoundPlane<'_, T>, bufs: &mut [Vec<P>; 2], len: usize,
     ) -> splot_recon::Result<()> => {
-        for (pred, (view, params)) in bufs.iter_mut().zip(tr.plane.views.iter().zip(&tr.params)) {
+        for (pred, (view, params)) in bufs.iter_mut().zip(tr.plane.views.into_iter().zip(&tr.params)) {
             subpel_predict_block_compound_intermediate_into_with(backend, view, params, None, grown(pred, len), tr.plane.block_w)?;
         }
         Ok(())
@@ -67,7 +67,7 @@ mc_fns! {
         for (plane, sx, sy) in planes {
             if plane != PlaneId::Y && !block.has_chroma { continue; }
             if plane != PlaneId::Y && block.sub8x8_chroma {
-                predict_plane(backend, sink, block.reference0, plane, block.rect, block.mv0, block.interp, (sx, sy), offset)?;
+                predict_plane(backend, sink, block.references[0], plane, block.rect, block.mvs[0], block.interp, (sx, sy), offset)?;
                 continue;
             }
             let tr = translational_compound_plane(info, block, plane, sx, sy, offset)?;
@@ -81,7 +81,7 @@ mc_fns! {
                 && compound_average_weights_are_uniform(implicit_mask, cwp_weight, w, h, tr.plane.scalings, tr.plane.scalings, layout.frame)
             {
                 write_plane(backend, sink, plane, target, |out, stride| {
-                    Ok(predict_compound_average_into(backend, &tr.plane, &tr.params, cwp_weight, None, None, out, stride)?)
+                    Ok(predict_compound_average_into(backend, tr.plane.views, &tr.params, cwp_weight, None, None, out, stride)?)
                 })?;
                 continue;
             }
