@@ -224,7 +224,7 @@ fn block_entries_and_cells_match_oracle() {
     check_block::<u8>(BitDepth::Eight);
     check_block::<u16>(BitDepth::Ten);
     let mut full = CompoundCells::default();
-    while full.push([0, 0], [([0; 2], [0; 4]); 2]) {}
+    while full.push([0, 0], [([0; 2], [0; 4]); 2], (4, None)) {}
     assert_eq!(full.len(), 256);
     let view = PlaneSlice::from_contiguous(&[7u8; 1280], 40, 32).unwrap();
     let pl = ([8 << 10, 8 << 10], [0, 0, 39, 31]);
@@ -413,7 +413,11 @@ fn check_reg<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth) {
         let view = PlaneSlice::from_contiguous(&src, rw, rh).unwrap();
         for flt in FILTERS {
             for sz in [4usize, 8] {
-                for fwd in [-4i16, 8, 16, 20] {
+                let frames = [None, Some((19, 17))];
+                for (fwd, frame) in [-4i16, 8, 16, 20]
+                    .iter()
+                    .flat_map(|&w| frames.map(|f| (w, f)))
+                {
                     let (st, mut prog) = (4 * sz, CompoundCells::default());
                     let (mut want, mut got) =
                         (vec![T::default(); st * st], vec![T::default(); st * st]);
@@ -421,40 +425,36 @@ fn check_reg<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth) {
                         let (ph, row, col) =
                             ((idx * 37) as i32 % 256, (idx / 4) * sz, (idx % 4) * sz);
                         let pls: [CellPlacement; 2] = [0, 1].map(|ri| {
-                            let (px, py, pv) = (
-                                16 + ri * 3 - (idx as i32 % 5),
-                                14 + ri,
-                                (ph + ri * 73) % 256,
-                            );
-                            let bnd = if idx % 2 == 0 {
-                                [0, 0, 47, 39]
-                            } else {
-                                [px - 2, 12, px + sz as i32 + 2, 15 + sz as i32]
-                            };
-                            (
-                                [(px << 10) + ((pv % 16) << 6), (py << 10) + ((pv / 16) << 6)],
-                                bnd,
-                            )
+                            let (px, py) = (16 + ri * 3 - (idx as i32 % 5), 15 - ri);
+                            let pv = (ph + ri * 73) % 256;
+                            let near = [px - 2, 12, px + sz as i32 + 2, 15 + sz as i32];
+                            let bnd = [[0, 0, 47, 39], near][idx % 2];
+                            let start =
+                                [(px << 10) + ((pv % 16) << 6), (py << 10) + ((pv / 16) << 6)];
+                            (start, bnd)
                         });
-                        let [p0, p1] = pls.map(|([sx, sy], [fx, fy, lx, ly])| {
-                            let bp = SubpelPredictParams {
-                                start_x: sx,
-                                start_y: sy,
-                                first_x: fx,
-                                first_y: fy,
-                                last_x: lx,
-                                last_y: ly,
-                                bit_depth: bd,
-                                ..full_pel_params(flt, sz, sz, 0, 0, rw as i32, rh as i32)
-                            };
+                        let [p0, p1] = pls.map(|(start, bounds)| {
+                            let mut bp = full_pel_params(flt, sz, sz, 0, 0, rw as i32, rh as i32);
+                            bp.bit_depth = bd;
+                            [bp.start_x, bp.start_y] = start;
+                            [bp.first_x, bp.first_y, bp.last_x, bp.last_y] = bounds;
                             reference_subpel_compound(tex, rw, rh, &bp)
                         });
                         for (i, (&p0v, &p1v)) in p0.iter().zip(&p1).enumerate() {
-                            let val = block::blend(p0v, p1v, i32::from(fwd), i32::from(max)) as u16;
+                            let covers = |([sx, sy], _): CellPlacement| {
+                                let x = ((sx >> 10) + (i % sz) as i32) as usize;
+                                let y = ((sy >> 10) + (i / sz) as i32) as usize;
+                                frame.is_none_or(|(fw, fh)| x < fw && y < fh)
+                            };
+                            let [in0, in1] = pls.map(covers);
+                            let first = if in0 || !in1 { p0v } else { p1v };
+                            let second = if in1 || !in0 { p1v } else { p0v };
+                            let val =
+                                block::blend(first, second, i32::from(fwd), i32::from(max)) as u16;
                             want[(row + i / sz) * st + col + i % sz] =
                                 T::try_from_u16(val).unwrap();
                         }
-                        assert!(prog.push([row, col], pls));
+                        assert!(prog.push([row, col], pls, (sz, frame)));
                     }
                     let m = subpel_compound_cells_with(
                         crate::test_backend(),

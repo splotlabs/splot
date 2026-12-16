@@ -10,7 +10,7 @@
 
 use super::super::CellPlacement;
 use super::super::block::{Block, Geometry, Sink, Taps, Window, is_cell};
-use super::super::cell::{Cell, Plane, Written};
+use super::super::cell::{Cell, Plane, Written, cover};
 use super::super::rows::{Average, Out, Prep, Put, rows, rows_mut, span, store_pair};
 use super::pairs;
 use crate::PlaneSlice;

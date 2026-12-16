@@ -133,7 +133,7 @@ pub(super) fn cells(
             )
         },
     );
-    let cells = [([0, 0], starts.map(|start| (start, BOUNDS)))];
+    let cells = [([0, 0], starts.map(|start| (start, BOUNDS)), [0; 2])];
     let key = (usize::from(flt.pass_index(u32::from(wins[0].w))), bw);
     clamped.measure(
         "cell-program",

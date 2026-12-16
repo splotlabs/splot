@@ -6,9 +6,9 @@
 use super::{Horizontal, SKIPPED, load16, store_rows};
 use crate::PlaneSlice;
 use crate::subpel_mc::block::{Block, Geometry, Taps, Window, is_cell};
-use crate::subpel_mc::cell::{Cell, Plane, Written};
+use crate::subpel_mc::cell::{Cell, Plane, Written, cover};
 use core::arch::x86_64::*;
-use fearless_simd::{Avx2, SimdBase, SimdFrom, u8x32, u32x8};
+use fearless_simd::{Avx2, SimdBase, SimdFrom, i16x16, u8x32, u32x8};
 
 const NARROW_ROWS: [u8; 32] = {
     let mut out = [0x80; 32];
@@ -356,7 +356,7 @@ fn run_program<const W: usize, const G: usize, const N: usize>(
     let mut written = [[0u64; 4]; N];
     let geometry = planes[0].0.map(PlaneSlice::geometry);
     let sources = [0, 1].map(|r| planes.each_ref().map(|p| p.0[r].samples()));
-    for (index, &([row, col], placements)) in cells.iter().enumerate() {
+    for (index, &([row, col], placements, alone)) in cells.iter().enumerate() {
         let windows = placements.map(|(start, _)| Window::of_filters([filter; 2], W, W, start));
         let (Some(first), Some(second)) = (
             reads::<W>(t, &windows[0], geometry[0], placements[0].1),
@@ -389,6 +389,7 @@ fn run_program<const W: usize, const G: usize, const N: usize>(
             ) else {
                 continue;
             };
+            let [a, b] = cover::<_, i16x16<_>, _, G>(t, [a, b], alone);
             store_average!(t, W, [a, b], forward, output, out_stride);
             written[index / 64 % 4] |= 1 << (index % 64);
         }

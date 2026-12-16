@@ -311,14 +311,14 @@ fn register_cell_routes(
     );
     let starts = [clamped, interior].map(|pr| pr.each_ref().map(pos));
     let cells = [
-        ([0, 0], starts[0].map(|st| (st, BOUNDS))),
-        ([0, SZ as u32], starts[1].map(|st| (st, BOUNDS))),
+        ([0, 0], starts[0].map(|st| (st, BOUNDS)), [0; 2]),
+        ([0, SZ as u32], starts[1].map(|st| (st, BOUNDS)), [0; 2]),
     ];
     let fp = fingerprint(
         input.iter().flat_map(|v| v.to_le_bytes()).chain(
             cells
                 .iter()
-                .flat_map(|(cp, _)| cp.iter().flat_map(|v| v.to_le_bytes())),
+                .flat_map(|(cp, ..)| cp.iter().flat_map(|v| v.to_le_bytes())),
         ),
     );
     let key = (usize::from(flt.pass_index(SZ as u32)), SZ);

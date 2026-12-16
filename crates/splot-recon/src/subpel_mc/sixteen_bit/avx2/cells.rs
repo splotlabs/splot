@@ -5,14 +5,14 @@
 
 use super::super::super::CellPlacement;
 use super::super::super::block::{Block, Geometry, Taps, Window};
-use super::super::super::cell::{Cell as ProgramCell, Plane, Written, fullpel_u16_simd};
+use super::super::super::cell::{Cell as ProgramCell, Plane, Written, cover, fullpel_u16_simd};
 use super::super::super::rows;
 use super::{
     average, interleave, load8, madds, pair, pairs_of, round, store_u16, sums_of, weights,
 };
 use crate::PlaneSlice;
 use core::arch::x86_64::*;
-use fearless_simd::Avx2;
+use fearless_simd::{Avx2, i32x8};
 
 pub(in crate::subpel_mc::sixteen_bit) fn compound_cell(
     t: Avx2,
@@ -102,9 +102,9 @@ fearless_simd::kernel!(
         });
         let sources = [blocks[0].source, blocks[1].source];
         if blocks[0].w == 4 {
-            store_cell::<4>(t, sources, [&a, &b], clip, output, stride);
+            store_cell::<4>(t, sources, ([&a, &b], [0; 2]), clip, output, stride);
         } else {
-            store_cell::<8>(t, sources, [&a, &b], clip, output, stride);
+            store_cell::<8>(t, sources, ([&a, &b], [0; 2]), clip, output, stride);
         }
     }
 );
@@ -141,7 +141,7 @@ fearless_simd::kernel!(
                 ) else {
                     return false;
                 };
-                store_cell::<$w>(t, sources, [&a, &b], clip, output, stride)
+                store_cell::<$w>(t, sources, ([&a, &b], [0; 2]), clip, output, stride)
             }};
         }
         if windows[0].w == 4 {
@@ -194,7 +194,7 @@ fn run_program<const W: usize>(
         return written;
     };
     let geometry = [views[0].geometry(), views[1].geometry()];
-    for (index, &([row, col], placements)) in cells.iter().enumerate() {
+    for (index, &([row, col], placements, alone)) in cells.iter().enumerate() {
         let window = |(start, bounds): CellPlacement, geometry: Geometry| {
             place::<W>(
                 &Window::of_filters([filter; 2], W, W, start),
@@ -217,7 +217,7 @@ fn run_program<const W: usize>(
                 continue;
             };
             let sources = [views[0].samples(), views[1].samples()];
-            if store_cell::<W>(t, sources, [&a, &b], clip, output, *stride) {
+            if store_cell::<W>(t, sources, ([&a, &b], alone), clip, output, *stride) {
                 written[index / 64 % 4] |= 1 << (index % 64);
             }
         }
@@ -230,7 +230,7 @@ fn run_program<const W: usize>(
 fn store_cell<const W: usize>(
     t: Avx2,
     sources: [&[u16]; 2],
-    [a, b]: [&Placed; 2],
+    ([a, b], alone): ([&Placed; 2], [u64; 2]),
     (forward, max): (i32, u16),
     output: &mut [u16],
     stride: usize,
@@ -242,7 +242,7 @@ fn store_cell<const W: usize>(
         return false;
     }
     let still = |placed: &Placed| !placed.1 && placed.2.is_none() && placed.3.is_none();
-    if still(a) && still(b) && (0..=16).contains(&forward) {
+    if still(a) && still(b) && alone == [0; 2] && (0..=16).contains(&forward) {
         let sources = [(sources[0], a.0.stride), (sources[1], b.0.stride)];
         let origins = [a.0.base, b.0.base];
         fullpel_u16_simd(t, sources, origins, W, (forward, max), output, stride);
@@ -254,6 +254,7 @@ fn store_cell<const W: usize>(
     ) else {
         return false;
     };
+    let [first, second] = cover::<_, i32x8<_>, _, 8>(t, [first, second], alone);
     let Some((mut rows, last)) = rows::rows_mut(output, 0, stride, W, W) else {
         return false;
     };

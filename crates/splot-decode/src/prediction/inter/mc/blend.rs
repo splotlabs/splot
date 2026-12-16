@@ -65,17 +65,17 @@ mc_fns! {
             }
             return Ok(());
         }
-        blend_nonuniform_implicit_mask(backend, pred0, pred1, (bit_depth, w), scalings, (frame_w, frame_h), output, stride)
+        blend_nonuniform_implicit_mask(backend, pred0, pred1, (bit_depth, w), scalings.map(|s| [s.start_x, s.start_y]), (frame_w, frame_h), output, stride)
     };
 
     #[expect(clippy::too_many_arguments)]
     pub(super) fn blend_nonuniform_implicit_mask[T: ReconSample](
         backend: SimdBackend, pred0: &[i32], pred1: &[i32], (bit_depth, width): (splot_recon::BitDepth, usize),
-        scaling_templates: [PlaneScaling; 2], (frame_w, frame_h): (usize, usize), output: &mut [T], output_stride: usize,
+        starts: [[i32; 2]; 2], (frame_w, frame_h): (usize, usize), output: &mut [T], output_stride: usize,
     ) -> splot_recon::Result<()> => {
         if output.is_empty() { return Ok(()); }
         let blend = ImplicitMaskBlend::new(bit_depth, frame_w, frame_h);
-        let ref_starts = scaling_templates.map(|s| (s.start_x >> 10, s.start_y >> 10));
+        let ref_starts = starts.map(|[x, y]| (x >> 10, y >> 10));
         for (row, ((out, p0), p1)) in output.chunks_mut(output_stride.max(1)).zip(pred0.chunks(width)).zip(pred1.chunks(width)).enumerate() {
             blend.row(backend, p0, p1, ref_starts.map(|(x, y)| (x, y + row as i32)), &mut out[..width])?;
         }

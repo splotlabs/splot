@@ -39,7 +39,7 @@ mod search_window;
 mod sixteen_bit;
 mod tip_overlap;
 use block::Sink;
-pub use cell::{CompoundCells, subpel_compound_cells_with};
+pub use cell::{CompoundCells, cells_inside, subpel_compound_cells_with};
 #[cfg(target_arch = "aarch64")]
 pub(crate) use eight_bit::neon::dot;
 use filters::{NUM_FILTER_TYPES, NUM_PHASES, NUM_TAPS, SUBPEL_FILTERS};

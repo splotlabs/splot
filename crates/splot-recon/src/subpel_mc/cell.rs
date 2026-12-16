@@ -265,66 +265,121 @@ pub(super) fn fullpel_u16_simd<S: Simd>(
 const PROGRAM_CELLS: usize = 256;
 
 /// A program of unscaled compound cells of one grid plane that share a size and filter: each cell's `row, col` output position and both references' `CellPlacement`.
-#[derive(Clone)]
-pub struct CompoundCells {
-    len: usize,
-    cells: [([u32; 2], [CellPlacement; 2]); PROGRAM_CELLS],
-}
-
-impl Default for CompoundCells {
-    fn default() -> Self {
-        Self {
-            len: 0,
-            cells: [([0; 2], [([0; 2], [0; 4]); 2]); PROGRAM_CELLS],
-        }
-    }
-}
+#[derive(Clone, Default)]
+pub struct CompoundCells(Vec<Cell>);
 
 impl CompoundCells {
-    /// Appends a cell at output `row, col`, or returns `false` without storing it when the program is full.
+    /// Appends a cell at output `row, col`, or returns `false` without storing it when the program is full. With the plane size `frame` of § 7.13.3.22 implicit masks, a sample of the `size`-square cell that only one reference covers takes that reference alone.
     #[inline]
-    pub fn push(&mut self, [row, col]: [usize; 2], placements: [CellPlacement; 2]) -> bool {
-        let (Ok(row), Ok(col)) = (u32::try_from(row), u32::try_from(col)) else {
+    pub fn push(
+        &mut self,
+        [row, col]: [usize; 2],
+        placements: [CellPlacement; 2],
+        (size, frame): (usize, Option<(usize, usize)>),
+    ) -> bool {
+        let free = self.0.len() < PROGRAM_CELLS;
+        let (Ok(row), Ok(col), true) = (u32::try_from(row), u32::try_from(col), free) else {
             return false;
         };
-        let Some(slot) = self.cells.get_mut(self.len) else {
-            return false;
-        };
-        *slot = ([row, col], placements);
-        self.len += 1;
+        let starts = placements.map(|(start, _)| start);
+        let alone = frame
+            .filter(|&frame| !cells_inside(starts, [size; 2], frame))
+            .map_or([0; 2], |frame| covered_alone(starts, size, frame));
+        self.0.push(([row, col], placements, alone));
         true
     }
 
     /// The number of cells.
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.len
+        self.0.len()
     }
 
     /// Whether the program holds no cell.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.len == 0
+        self.0.is_empty()
     }
 
     /// Removes every cell.
     pub fn clear(&mut self) {
-        self.len = 0;
+        self.0.clear();
     }
 
     /// The output position and placements of cell `index`.
     #[must_use]
     #[inline]
     pub fn get(&self, index: usize) -> Option<([usize; 2], [CellPlacement; 2])> {
-        let ([row, col], placements) = *self.cells.get(index.min(self.len))?;
-        (index < self.len).then_some(([row as usize, col as usize], placements))
+        let ([row, col], placements, _) = *self.0.get(index)?;
+        Some(([row as usize, col as usize], placements))
     }
 }
 
 type CellPlane<'a, 'b, T, O> = ([&'a PlaneSlice<'b, T>; 2], &'a mut [O], usize);
 pub(super) type Plane<'a, 'b, P> = CellPlane<'a, 'b, P, P>;
 pub(super) type Written = [[u64; PROGRAM_CELLS / 64]; 2];
-pub(super) type Cell = ([u32; 2], [CellPlacement; 2]);
+
+/// The output `row, col` and placements of a cell, and its [`covered_alone`] samples.
+pub(super) type Cell = ([u32; 2], [CellPlacement; 2], [u64; 2]);
+
+/// Whether the plane of size `frame` covers the `width, height` cells of both references at their 1/1024-sample `starts`.
+#[doc(hidden)]
+#[must_use]
+#[inline]
+pub fn cells_inside(
+    starts: [[i32; 2]; 2],
+    [width, height]: [usize; 2],
+    frame: (usize, usize),
+) -> bool {
+    starts.into_iter().all(|[x, y]| {
+        let (x, y) = (x >> 10, y >> 10);
+        x >= 0
+            && y >= 0
+            && x + width as i32 <= frame.0 as i32
+            && y + height as i32 <= frame.1 as i32
+    })
+}
+
+/// The samples of a `size`-square cell that only the first and only the second reference covers, one bit each in row order.
+#[inline(never)]
+fn covered_alone(starts: [[i32; 2]; 2], size: usize, frame: (usize, usize)) -> [u64; 2] {
+    let columns = u64::MAX / ((1 << size) - 1);
+    let [first, second] = starts.map(|start| {
+        let span = |axis: usize, edge: usize, unit: usize| {
+            let below = |edge: i32| {
+                let lanes = (edge - (start[axis] >> 10)).clamp(0, size as i32) as usize;
+                ((1u128 << (lanes * unit)) - 1) as u64
+            };
+            below(edge as i32) & !below(0)
+        };
+        (span(0, frame.0, 1) * columns) & span(1, frame.1, size)
+    });
+    [first & !second, second & !first]
+}
+
+/// Gives both `predictors` of a cell the samples that only one reference covers, by its [`covered_alone`] bits.
+#[expect(clippy::inline_always)]
+#[inline(always)]
+pub(super) fn cover<S: Simd, V, R: Copy, const G: usize>(
+    simd: S,
+    predictors: [[R; G]; 2],
+    alone: [u64; 2],
+) -> [[R; G]; 2]
+where
+    V: SimdBase<S> + SimdFrom<R, S> + Into<R>,
+    V::Mask: Select<V>,
+{
+    let [mut first, mut second] = predictors;
+    if alone != [0; 2] {
+        for (group, (a, b)) in first.iter_mut().zip(&mut second).enumerate() {
+            let [one, two] =
+                alone.map(|bits| V::Mask::from_bitmask(simd, bits >> (group * V::LEN)));
+            let (x, y) = (V::simd_from(simd, *a), V::simd_from(simd, *b));
+            (*a, *b) = (two.select(y, x).into(), one.select(x, y).into());
+        }
+    }
+    [first, second]
+}
 
 /// Runs a `CompoundCells` program of `size`-square cells into each plane using `backend`.
 #[doc(hidden)]
@@ -393,8 +448,7 @@ fn program<P: CellSample>(
     clip: (i32, u16),
 ) -> Written {
     let filter = usize::from(interp.pass_index(size as u32));
-    let len = cells.len.min(PROGRAM_CELLS);
-    let cells = &cells.cells[..len];
+    let cells = &cells.0;
     let written = P::program(backend, &mut planes, (filter, size), cells, clip);
     cell_by_cell(backend, &mut planes, (filter, size), cells, clip, written)
 }
@@ -407,8 +461,8 @@ pub(super) fn cell_by_cell<P: CellSample>(
     clip: (i32, u16),
     mut written: Written,
 ) -> Written {
-    for (index, &([row, col], placements)) in cells.iter().enumerate() {
-        if written[0][index / 64 % 4] & 1 << (index % 64) != 0 {
+    for (index, &([row, col], placements, alone)) in cells.iter().enumerate() {
+        if alone != [0; 2] || written[0][index / 64 % 4] & 1 << (index % 64) != 0 {
             continue;
         }
         let windows =

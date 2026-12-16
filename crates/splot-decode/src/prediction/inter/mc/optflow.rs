@@ -556,12 +556,10 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         } = program;
         program.clear();
         let cell_in = CellInputs {
-            prediction: &prediction,
             bit_depth,
             interp: self.block.interp,
             cwp_weight: self.cwp_weight,
-            frame,
-            sub,
+            frame: self.check_uniform.then_some(frame),
         };
         let run = |program: &mut CompoundCells,
                    outputs: &mut [(&mut [T], usize); 2],
@@ -583,16 +581,14 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                     pending &= pending - 1;
                     let index = y * self.columns + x;
                     let (row, col) = (y * H, x * W);
-                    let (placements, uniform) = unscaled_cell_placements(
+                    let placements = unscaled_cell_placements(
                         &prediction,
                         self.cells[index],
                         self.candidates[index],
                         [col, row, W, H],
                         sub,
-                        self.check_uniform,
-                        frame,
                     );
-                    if !uniform || !program.push([row, col], placements) {
+                    if !program.push([row, col], placements, (W, cell_in.frame)) {
                         return false;
                     }
                 }
@@ -668,42 +664,29 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                 if RUNS && skip == [true; 2] {
                     continue;
                 }
-                let (placements, uniform) = if TIP {
+                let placements = if TIP {
                     let Some(&cand) = row_candidates.get(cell_col) else {
                         return Err(DecodeHeaderStateError::InvalidBlockGeometry.into());
                     };
-                    unscaled_cell_placements(
-                        &prediction,
-                        cell,
-                        cand,
-                        [col, row, W, H],
-                        sub,
-                        self.check_uniform,
-                        frame,
-                    )
+                    unscaled_cell_placements(&prediction, cell, cand, [col, row, W, H], sub)
                 } else {
                     let at = [
                         origin[0] + ((col as i32) << 4),
                         origin[1] + ((row as i32) << 4),
                     ];
-                    let placements: [CellPlacement; 2] = core::array::from_fn(|r| {
-                        (unscaled_cell_start(at, cell.mvs[r], sub), bounds[r])
-                    });
-                    let uniform =
-                        !self.check_uniform || placements_inside(&placements, [W, H], frame);
-                    (placements, uniform)
+                    core::array::from_fn(|r| (unscaled_cell_start(at, cell.mvs[r], sub), bounds[r]))
                 };
-                if uniform && W == H && W <= 8 && (!RUNS || skip == [false, luma]) {
-                    if !program.push([row, col], placements) {
+                if W == H && W <= 8 && (!RUNS || skip == [false, luma]) {
+                    let edges = (W, cell_in.frame);
+                    if !program.push([row, col], placements, edges) {
                         run(program, &mut outputs, pred, intermediate)?;
-                        program.push([row, col], placements);
+                        program.push([row, col], placements, edges);
                     }
                     continue;
                 }
                 let params = placements.map(|placement| {
                     unscaled_cell_params(placement, [W, H], (bit_depth, self.block.interp))
                 });
-                let target = (cell, &params, uniform, [col, row, W, H]);
                 for ((views, (output, stride)), skip) in
                     views.into_iter().zip(outputs.iter_mut()).zip(skip)
                 {
@@ -715,7 +698,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                     predict_cell(
                         self.backend,
                         views,
-                        target,
+                        &params,
                         &cell_in,
                         pred,
                         intermediate,
@@ -748,12 +731,10 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
             pred, intermediate, ..
         } = program;
         let cell_in = CellInputs {
-            prediction: &prediction,
             bit_depth,
             interp: self.block.interp,
             cwp_weight: self.cwp_weight,
-            frame,
-            sub,
+            frame: self.check_uniform.then_some(frame),
         };
         let origin = [prediction.plane_x, prediction.plane_y].map(|v| (v as i32) << 4);
         let mut bounds = prediction.scalings.map(|s| [0, 0, s.last_x, s.last_y]);
@@ -796,34 +777,20 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                         sub,
                     );
                 }
-                let (placements, uniform) = if tip {
+                let placements = if tip {
                     let Some(&cand) = row_candidates.get(cell_col) else {
                         return Err(DecodeHeaderStateError::InvalidBlockGeometry.into());
                     };
-                    unscaled_cell_placements(
-                        &prediction,
-                        cell,
-                        cand,
-                        [col, row, w, h],
-                        sub,
-                        self.check_uniform,
-                        frame,
-                    )
+                    unscaled_cell_placements(&prediction, cell, cand, [col, row, w, h], sub)
                 } else {
                     let at = [
                         origin[0] + ((col as i32) << 4),
                         origin[1] + ((row as i32) << 4),
                     ];
-                    let placements = core::array::from_fn(|r| {
-                        (unscaled_cell_start(at, cell.mvs[r], sub), bounds[r])
-                    });
-                    let uniform =
-                        !self.check_uniform || placements_inside(&placements, [w, h], frame);
-                    (placements, uniform)
+                    core::array::from_fn(|r| (unscaled_cell_start(at, cell.mvs[r], sub), bounds[r]))
                 };
                 let params = placements
                     .map(|p| unscaled_cell_params(p, [w, h], (bit_depth, self.block.interp)));
-                let target = (cell, &params, uniform, [col, row, w, h]);
                 let clipped = col + w > visible[0] || row + h > visible[1];
                 for (v, (out, stride)) in views.into_iter().zip(outputs.iter_mut()) {
                     let (Some(v), Some(out)) = (v, out.get_mut(row * *stride + col..)) else {
@@ -833,16 +800,16 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                         predict_edge_cell(
                             self.backend,
                             v,
-                            target,
+                            &params,
                             &cell_in,
                             (pred, intermediate),
-                            (visible, out, *stride),
+                            ([visible[0] - col, visible[1] - row], out, *stride),
                         )?;
                     } else {
                         predict_cell(
                             self.backend,
                             v,
-                            target,
+                            &params,
                             &cell_in,
                             pred,
                             intermediate,
@@ -878,22 +845,19 @@ fn update_area_bounds(
     }
 }
 
-struct CellInputs<'a, 'b, T: ReconSample> {
-    prediction: &'a CompoundSubpelPlane<'b, T>,
+struct CellInputs {
     bit_depth: splot_recon::BitDepth,
     interp: InterpolationFilter,
     cwp_weight: i16,
-    frame: (usize, usize),
-    sub: (u32, u32),
+    /// The plane size of implicit masks.
+    frame: Option<(usize, usize)>,
 }
-
-type CellTarget<'a> = (MotionCell, &'a [SubpelPredictParams; 2], bool, [usize; 4]);
 
 fn run_program<T: ReconSample, const SIZE: usize>(
     backend: splot_core::simd::SimdBackend,
     program: &mut CompoundCells,
     mut planes: [Option<GridPlane<'_, '_, T>>; 2],
-    cell_in: &CellInputs<'_, '_, T>,
+    cell_in: &CellInputs,
     pred: &mut Pred,
     intermediate: &mut Intermediate,
 ) -> Result<()> {
@@ -927,16 +891,10 @@ fn run_program<T: ReconSample, const SIZE: usize>(
             let params = placements.map(|placement| {
                 unscaled_cell_params(placement, [SIZE; 2], (cell_in.bit_depth, cell_in.interp))
             });
-            let target = (
-                MotionCell::from_refinemv([MotionVector::ZERO; 2]),
-                &params,
-                true,
-                [col, row, SIZE, SIZE],
-            );
             predict_cell(
                 backend,
                 views,
-                target,
+                &params,
                 cell_in,
                 pred,
                 intermediate,
@@ -953,28 +911,28 @@ fn run_program<T: ReconSample, const SIZE: usize>(
 fn predict_edge_cell<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     views: [&PlaneSlice<'_, T>; 2],
-    target: CellTarget<'_>,
-    cell_in: &CellInputs<'_, '_, T>,
+    params: &[SubpelPredictParams; 2],
+    cell_in: &CellInputs,
     (pred, intermediate): (&mut Pred, &mut Intermediate),
     (visible, output, stride): ([usize; 2], &mut [T], usize),
 ) -> Result<()> {
-    let (_, _, _, [col, row, w, h]) = target;
+    let (w, h) = (params[0].w, params[0].h);
     let mut staged = [T::default(); MAX_MOTION_GRID_SUBBLOCK_SAMPLES];
     predict_cell(
         backend,
         views,
-        target,
+        params,
         cell_in,
         pred,
         intermediate,
         &mut staged,
         w,
     )?;
-    let width = w.min(visible[0].saturating_sub(col));
+    let width = w.min(visible[0]);
     for (src, dst) in staged
         .chunks_exact(w)
         .zip(output.chunks_mut(stride))
-        .take(h.min(visible[1].saturating_sub(row)))
+        .take(h.min(visible[1]))
     {
         dst[..width].copy_from_slice(&src[..width]);
     }
@@ -987,14 +945,21 @@ fn predict_edge_cell<T: ReconSample>(
 fn predict_cell<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     views: [&PlaneSlice<'_, T>; 2],
-    (cell, params, uniform, [col, row, width, height]): CellTarget<'_>,
-    cell_in: &CellInputs<'_, '_, T>,
+    params: &[SubpelPredictParams; 2],
+    cell_in: &CellInputs,
     pred: &mut Pred,
     intermediate: &mut Intermediate,
     output: &mut [T],
     output_stride: usize,
 ) -> Result<()> {
-    if uniform {
+    let (width, height) = (params[0].w, params[0].h);
+    let starts = params
+        .each_ref()
+        .map(|params| [params.start_x, params.start_y]);
+    let Some(frame) = cell_in
+        .frame
+        .filter(|&frame| !splot_recon::cells_inside(starts, [width, height], frame))
+    else {
         return Ok(super::predict_compound_average_into(
             backend,
             views,
@@ -1005,7 +970,7 @@ fn predict_cell<T: ReconSample>(
             output,
             output_stride,
         )?);
-    }
+    };
     let [pred0, pred1] = pred;
     for ((view, pred), params) in views
         .into_iter()
@@ -1021,24 +986,13 @@ fn predict_cell<T: ReconSample>(
             width,
         )?;
     }
-    let (prediction, (sub_x, sub_y)) = (cell_in.prediction, cell_in.sub);
-    let starts = core::array::from_fn(|r| {
-        prediction.scalings[r].with_prescaled_mv(
-            (prediction.plane_x + col) as i32,
-            (prediction.plane_y + row) as i32,
-            cell.mvs[r][0],
-            cell.mvs[r][1],
-            sub_x,
-            sub_y,
-        )
-    });
     Ok(super::blend::blend_nonuniform_implicit_mask(
         backend,
         &pred0[..width * height],
         &pred1[..width * height],
         (cell_in.bit_depth, width),
         starts,
-        cell_in.frame,
+        frame,
         output,
         output_stride,
     )?)
@@ -1052,37 +1006,16 @@ fn unscaled_cell_placements<T: ReconSample>(
     candidates: [MotionVector; 2],
     [col, row, width, height]: [usize; 4],
     sub: (u32, u32),
-    check_uniform: bool,
-    frame: (usize, usize),
-) -> ([CellPlacement; 2], bool) {
+) -> [CellPlacement; 2] {
     let origin = [
         ((prediction.plane_x + col) as i32) << 4,
         ((prediction.plane_y + row) as i32) << 4,
     ];
     let unit = (origin, [width, height], sub);
-    let placements = [
+    [
         unscaled_cell_placement(&prediction.scalings[0], cell.mvs[0], candidates[0], unit),
         unscaled_cell_placement(&prediction.scalings[1], cell.mvs[1], candidates[1], unit),
-    ];
-    let uniform = !check_uniform || placements_inside(&placements, [width, height], frame);
-    (placements, uniform)
-}
-
-#[expect(clippy::inline_always)]
-#[inline(always)]
-fn placements_inside(
-    placements: &[CellPlacement; 2],
-    [width, height]: [usize; 2],
-    (frame_w, frame_h): (usize, usize),
-) -> bool {
-    let inside = |([x, y], _): &CellPlacement| {
-        let (x, y) = (x >> 10, y >> 10);
-        x >= 0
-            && y >= 0
-            && x + width as i32 <= frame_w as i32
-            && y + height as i32 <= frame_h as i32
-    };
-    inside(&placements[0]) && inside(&placements[1])
+    ]
 }
 
 #[expect(clippy::inline_always)]
@@ -1248,7 +1181,7 @@ mod tests {
                     &pred0,
                     &pred1,
                     (bit_depth, w),
-                    scalings,
+                    scalings.map(|s| [s.start_x, s.start_y]),
                     (frame_w, frame_h),
                     &mut output,
                     w,
