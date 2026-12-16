@@ -98,7 +98,8 @@ impl<R: Read> UnitReader<R> {
     ///
     /// # Errors
     /// Returns [`FramingError`] for a read failure, a malformed container, or a unit that
-    /// [`TuFramer`] rejects. Every unit has an index, also a rejected one.
+    /// [`TuFramer`] rejects. A unit that [`TuFramer`] rejects also has an index. An OBU or an IVF
+    /// record above the limit has no index and no [`Self::valid_prefix`], because it is not read.
     pub fn next_unit(&mut self) -> Result<Option<Unit<'_>>, FramingError> {
         self.valid_prefix = 0..0;
         loop {

@@ -159,29 +159,15 @@ fn closure_and_layer_replacement() -> Result<(), Box<dyn std::error::Error>> {
     );
     for _ in 0..4 {
         for obu in &obus {
-            ctx.observe_obu(
-                obu,
-                &mut crate::checks::ParsedObuPayload::parse(obu),
-                &opts,
-                &mut report,
-            );
+            ctx.observe_obu(obu, &opts, &mut report);
         }
     }
     assert_eq!(ctx.hls.layers.iter().flatten().count(), 2);
     for layer in [3, 7] {
         let x = ExtendedLayerId::from_bits(layer);
-        assert_eq!(
-            ctx.hls
-                .layer(x)
-                .ok_or("missing")?
-                .sequences
-                .iter()
-                .flatten()
-                .count(),
-            1
-        );
+        assert_eq!(ctx.parser.sequences(x).count(), 1);
         let stored = ctx
-            .hls
+            .parser
             .sequence(x, SequenceHeaderId::try_new(0).ok_or("bad id")?)
             .ok_or("missing")?;
         let last = obus

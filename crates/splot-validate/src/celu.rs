@@ -8,8 +8,8 @@ use splot_core::span::ByteOffset;
 use splot_core::types::{EmbeddedLayerId, ObuType};
 
 use crate::diagnostic::{ValidationReport, check_err, emit_err};
-use crate::frame_unit::FrameBoundary;
 use crate::{MLayerSet, XLayerSet};
+use splot_parser::FrameBoundary;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum CeluRole {
@@ -18,13 +18,13 @@ pub(crate) enum CeluRole {
     AtlasSegment,
     SequenceHeader,
     ContentInterpretation,
-    Frame(FrameFacts),
+    Frame(CeluFrame),
     Padding,
     FrameInterior,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct FrameFacts {
+pub(crate) struct CeluFrame {
     pub boundary: FrameBoundary,
     pub output: Option<bool>,
     pub order_hint: Option<u32>,
@@ -180,7 +180,7 @@ impl CodedExtendedLayerTracker {
     fn observe_frame(
         c: &mut CeluState,
         m: EmbeddedLayerId,
-        f: FrameFacts,
+        f: CeluFrame,
         obu: &ObuEnvelope<'_>,
         rep: &mut ValidationReport,
     ) {

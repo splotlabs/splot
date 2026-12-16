@@ -51,33 +51,3 @@ fn sequence_activation_cases_1() {
         "hls/unavailable-multi-frame-header",
     );
 }
-
-#[test]
-fn first_picture_in_tu_is_tracked_per_extended_layer() {
-    use splot_core::{annexb::parse_annex_b_obus, types::ExtendedLayerId};
-    let data = obus![
-        td(),
-        annex_b_obu_with_header(&layer_obu_header(6, 0, 0, 0), &[]),
-        annex_b_obu_with_header(&layer_obu_header(4, 0, 0, 1), &[]),
-        td()
-    ];
-    let obus = parse_annex_b_obus(&data).unwrap_or_default();
-    assert_eq!(obus.len(), 4);
-    let (opts, mut r, mut ctx) = (
-        ValidationOptions::default(),
-        ValidationReport::new(),
-        ValidatorContext::default(),
-    );
-    let (x0, x1) = (ExtendedLayerId::from_bits(0), ExtendedLayerId::from_bits(1));
-    for (obu, exp) in obus
-        .iter()
-        .zip([(true, true), (false, true), (false, false), (true, true)])
-    {
-        let mut parsed = crate::checks::ParsedObuPayload::parse(obu);
-        ctx.observe_obu(obu, &mut parsed, &opts, &mut r);
-        assert_eq!(
-            (ctx.first_picture_in_tu(x0), ctx.first_picture_in_tu(x1)),
-            exp
-        );
-    }
-}

@@ -4,7 +4,6 @@
 //! Collect model inputs at the validator's frame and metadata boundaries.
 
 use super::{Group, ModelError, Parameters};
-use crate::checks::ParsedObuPayload;
 use crate::context::ValidatorContext;
 use crate::validator::streaming::run_observed;
 use crate::{
@@ -15,9 +14,11 @@ use splot_core::annexb::ObuEnvelope;
 use splot_core::headers::frame::{FrameHeaderCore, FrameHeaderParseStatus};
 use splot_core::headers::sequence::{SequenceHeader, SequenceHeaderGeneral, Tier, TimingInfo};
 use splot_core::level::level_rate_limits;
+use splot_core::obu::{ObuPayload, ParsedObu, PayloadStatus};
 use splot_core::span::ByteOffset;
 use splot_core::stream_reader::TemporalUnitReader;
 use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType};
+use splot_parser::{FrameFacts, ObuFacts};
 use std::io::Read;
 
 struct Pending {
@@ -150,8 +151,7 @@ impl Collector {
         context: &ValidatorContext,
         obu: &ObuEnvelope<'_>,
         start: ByteOffset,
-        payload: &ParsedObuPayload,
-        core: Option<&FrameHeaderCore>,
+        facts: &ObuFacts<'_>,
     ) -> Result<(), ModelError> {
         let layer = obu.header.extended_layer_id;
         if !layer.is_global()
@@ -192,7 +192,11 @@ impl Collector {
         {
             return Err(ModelError::OutputOrder);
         }
-        if let ParsedObuPayload::BufferRemovalTiming(Ok((timing, Ok(())))) = payload {
+        if let Ok(ObuPayload {
+            syntax: PayloadStatus::Parsed(ParsedObu::BufferRemovalTiming(timing)),
+            tail: Some(Ok(())),
+        }) = &facts.payload
+        {
             if self.removal.is_some() || self.frame.is_some() {
                 return Err(ModelError::OutputOrder);
             }
@@ -202,13 +206,13 @@ impl Collector {
             ));
         }
         if kind.is_tile_group()
-            && let Some(core) = core
+            && let Some(core) = facts.frame.as_ref().and_then(FrameFacts::core)
         {
             if self.frame.is_some() {
                 return Err(ModelError::OutputOrder);
             }
             let sequence = context
-                .active_seq_for(layer)
+                .active_sequence(layer)
                 .ok_or(ModelError::MissingTiming)?;
             self.frame = Some(Pending::new(obu, core, sequence)?);
         }
@@ -275,9 +279,9 @@ pub(super) fn collect(
         &options,
         Some(limits),
         stop,
-        |context, obu, start, payload, core| {
+        |context, obu, start, facts| {
             if result.is_ok() {
-                result = collector.observe(context, obu, start, payload, core);
+                result = collector.observe(context, obu, start, facts);
             }
         },
     );

@@ -3,7 +3,7 @@
 
 [package]
 name = "splot-parser"
-description = "Reusable AV2 elementary stream parser: temporal unit framing and borrowed OBU inspection."
+description = "Reusable AV2 elementary stream parser: temporal unit framing, OBU payload facts and frame units."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
