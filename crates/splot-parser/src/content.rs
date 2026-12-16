@@ -18,14 +18,16 @@ pub enum EffectiveContentInterpretation<'a> {
     Unavailable,
     /// The layer uses the AV2 unspecified defaults.
     Unspecified {
-        /// Header offset of the CLK or OLK that initialized this state.
+        /// Header offset of the CLK or OLK, or of the RAS frame at the start, that initialized
+        /// this state.
         reset: ByteOffset,
         /// The source layers in order from the nearest source to the layer whose defaults were initialized.
         inherited_from: &'a [EmbeddedLayerId],
     },
     /// A CI OBU established the layer's parameters directly or by inheritance.
     Signaled {
-        /// Header offset of the CLK or OLK that initialized this state.
+        /// Header offset of the CLK or OLK, or of the RAS frame at the start, that initialized
+        /// this state.
         reset: ByteOffset,
         /// Header offset of the CI OBU that supplied the parameters.
         origin: ByteOffset,
@@ -45,7 +47,7 @@ enum LayerContent {
     Signaled(ByteOffset, Vec<EmbeddedLayerId>, ContentInterpretation),
 }
 
-/// The CLK or OLK that initializes the parameters at the end of its temporal unit.
+/// The frame that initializes the parameters at the end of its temporal unit.
 #[derive(Debug)]
 pub(crate) struct ContentReset {
     pub(crate) offset: ByteOffset,
@@ -54,7 +56,7 @@ pub(crate) struct ContentReset {
     pub(crate) presence: MLayerPresenceMap,
 }
 
-/// What the last CLK or OLK in the current temporal unit does.
+/// What the last initializing frame in the current temporal unit does.
 #[derive(Debug, Default)]
 enum PendingReset {
     #[default]
@@ -93,6 +95,10 @@ impl ContentState {
 
     pub(crate) fn reset(&mut self, reset: Option<ContentReset>) {
         self.reset = reset.map_or(PendingReset::WithoutHeader, PendingReset::Usable);
+    }
+
+    pub(crate) const fn is_uninitialized(&self) -> bool {
+        self.active.is_none() && matches!(self.reset, PendingReset::Absent)
     }
 
     /// Applies the resets and the OBUs of a complete temporal unit.

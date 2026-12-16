@@ -3,6 +3,8 @@
 
 //! Temporal-unit ordering, CVS boundaries, and RAP replay checks.
 
+use std::collections::BTreeSet;
+
 use super::*;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -373,16 +375,46 @@ pub(super) enum RapHlsKey {
     Qm(XId, u8),
 }
 
+/// The random access points for which the use of one HLS object needs no check.
+#[derive(Debug, Default)]
+struct ReplayState {
+    /// The object is available or reported for all points before this temporal unit.
+    settled: u64,
+    /// The later points for which the object is available or reported.
+    done: BTreeSet<u64>,
+}
+
+impl ReplayState {
+    fn settle_before(&mut self, end: u64) {
+        if end > self.settled {
+            self.settled = end;
+            self.done = self.done.split_off(&end);
+        }
+    }
+    fn finish(&mut self, rap_tu: u64) {
+        if rap_tu >= self.settled {
+            self.done.insert(rap_tu);
+            if self.done.len() > HISTORY_LIMIT
+                && let Some(oldest) = self.done.pop_first()
+            {
+                self.settled = oldest + 1;
+            }
+        }
+    }
+}
+
+/// The temporal units with a random access point, and whether they have leading frames.
+type RapHistory = BTreeMap<u64, bool>;
+
 #[derive(Debug, Default)]
 pub(super) struct RapReplayTracker {
-    events: BTreeMap<RapHlsKey, Vec<(u64, XLayerSet, bool)>>,
+    objects: BTreeMap<RapHlsKey, ReplayState>,
     resent: BTreeMap<RapHlsKey, XLayerSet>,
     pending: Vec<(RapHlsKey, XId, XLayerSet, Off)>,
     pub(super) cur_rap: XLayerSet,
     pub(super) cur_leading: XLayerSet,
-    history: [BTreeMap<u64, bool>; 32],
-    history_any: BTreeMap<u64, bool>,
-    emitted: BTreeSet<(RapHlsKey, u64)>,
+    history: [RapHistory; 32],
+    history_any: RapHistory,
 }
 
 macro_rules! rap_match {
@@ -401,6 +433,7 @@ impl RapReplayTracker {
         self.pending
             .push((k, x, self.resent.get(&k).copied().unwrap_or_default(), off));
     }
+    /// Whether a decoder that starts at `rap_tu` gets an object that `senders` send in unit `tu`.
     fn visible(&self, (tu, senders, lead): (u64, XLayerSet, bool), rap_tu: u64) -> bool {
         !(tu != rap_tu && lead)
             && senders.iter().any(|s| {
@@ -411,16 +444,45 @@ impl RapReplayTracker {
             })
     }
 
+    /// Records the points for which [`Self::visible`] is true for an object sent in unit `tu`.
+    fn record(&mut self, key: RapHlsKey, (tu, senders, lead): (u64, XLayerSet, bool)) {
+        let state = self.objects.entry(key).or_default();
+        if senders.contains(GLOBAL_XLAYER_ID) && !lead {
+            state.settle_before(tu + 1);
+            return;
+        }
+        for s in senders.iter() {
+            let history = &self.history[usize::from(s.get())];
+            if lead {
+                if s.is_global() || history.contains_key(&tu) {
+                    state.finish(tu);
+                }
+                continue;
+            }
+            if let Some((&last, _)) = history.iter().rev().find(|(_, leading)| !**leading) {
+                state.settle_before(last + 1);
+            }
+            for &rap_tu in history.range(state.settled..).map(|(t, _)| t) {
+                state.finish(rap_tu);
+            }
+        }
+    }
+
     pub(super) fn complete_tu(&mut self, tu: u64, opt: &Opt, rep: &mut Rep) {
         use RapHlsKey as K;
         let lead = !self.cur_leading.is_empty();
         if !self.cur_rap.is_empty() {
-            self.history_any.insert(tu, lead);
-            for x in self.cur_rap.iter() {
-                self.history[usize::from(x.get())].insert(tu, lead);
-            }
+            let layers = self.cur_rap.iter().map(|x| usize::from(x.get()));
+            let add = |history: &mut RapHistory| {
+                history.insert(tu, lead);
+                if history.len() > HISTORY_LIMIT {
+                    history.pop_first();
+                }
+            };
+            add(&mut self.history_any);
+            layers.for_each(|x| add(&mut self.history[x]));
         }
-        for &(key, layer, senders, off) in &self.pending {
+        for (key, layer, senders, off) in core::mem::take(&mut self.pending) {
             if senders.contains(layer) || senders.contains(GLOBAL_XLAYER_ID) {
                 continue;
             }
@@ -429,15 +491,16 @@ impl RapReplayTracker {
             } else {
                 &self.history[usize::from(layer.get())]
             };
-            let evs = self.events.get(&key).map_or(&[][..], Vec::as_slice);
-            for &rap_tu in hist.keys() {
-                let first = evs.partition_point(|e| e.0 < rap_tu);
+            let mut state = self.objects.remove(&key).unwrap_or_default();
+            for &rap_tu in hist.range(state.settled..).map(|(t, _)| t) {
                 if (tu > rap_tu && lead)
+                    || state.done.contains(&rap_tu)
                     || self.visible((tu, senders, lead), rap_tu)
-                    || evs[first..].iter().any(|&e| self.visible(e, rap_tu))
-                    || !self.emitted.insert((key, rap_tu))
-                    || rap_suppressed(key, &opt.external_hls)
                 {
+                    continue;
+                }
+                state.finish(rap_tu);
+                if rap_suppressed(key, &opt.external_hls) {
                     continue;
                 }
                 rap_match! { key => rep, off, rap_tu;
@@ -451,14 +514,11 @@ impl RapReplayTracker {
                     K::Qm(_, lv) => "quantizer matrix level", "7.3.8.9", ("custom quantizer matrix level {lv}");
                 }
             }
+            self.objects.insert(key, state);
         }
-        self.pending.clear();
-        if !self.history_any.is_empty() {
-            for (&k, &s) in &self.resent {
-                self.events.entry(k).or_default().push((tu, s, lead));
-            }
+        for (key, senders) in core::mem::take(&mut self.resent) {
+            self.record(key, (tu, senders, lead));
         }
-        self.resent.clear();
         self.cur_rap.clear();
         self.cur_leading.clear();
     }
@@ -479,5 +539,45 @@ fn rap_suppressed(key: RapHlsKey, ext: &ExternalHlsMode) -> bool {
             RapHlsKey::Ops(x, id) => set.has_operating_point_set(x, id),
             _ => true,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs a long stream of random access points. Returns the number of findings.
+    fn run(units: u64, resend: impl Fn(u64) -> bool, refer: impl Fn(u64) -> bool) -> usize {
+        let x = XId::from_bits(0);
+        let key = RapHlsKey::Seq(x, 0);
+        let (mut tracker, mut rep) = (RapReplayTracker::default(), Rep::default());
+        for tu in 0..units {
+            tracker.cur_rap.insert(x);
+            if resend(tu) {
+                tracker.note_resend(key, x);
+            }
+            if refer(tu) {
+                tracker.note_ref(key, x, Off::new(tu));
+            }
+            tracker.complete_tu(tu, &Opt::default(), &mut rep);
+            let state = &tracker.objects[&key];
+            assert!(state.done.len() <= HISTORY_LIMIT);
+            assert!(tracker.history_any.len() <= HISTORY_LIMIT);
+        }
+        rep.diagnostics.len()
+    }
+
+    #[test]
+    fn the_replay_state_of_a_long_stream_is_bounded() {
+        let units = 3 * HISTORY_LIMIT;
+        let all = units as u64;
+        assert_eq!(run(all, |_| true, |_| true), 0);
+        assert_eq!(run(all, |tu| tu % 100 == 0, |tu| tu % 100 == 0), 0);
+        assert_eq!(run(all, |tu| tu == 0, |_| true), units - 1);
+        assert_eq!(
+            run(all, |tu| tu == 0, |tu| tu == all - 1),
+            HISTORY_LIMIT,
+            "only the newest points"
+        );
     }
 }

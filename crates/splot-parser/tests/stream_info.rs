@@ -10,8 +10,8 @@ use common::{obu_type, units};
 use splot_parser::splot_core::span::ByteOffset;
 use splot_parser::splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType};
 use splot_parser::{
-    AccessDependency as Needs, EffectiveContentInterpretation as Content, Parser, RandomAccess,
-    RandomAccessKind as Kind, StreamInfo,
+    AccessDependency as Needs, EffectiveContentInterpretation as Content, Obus, Parser,
+    RandomAccess, RandomAccessKind as Kind, StreamInfo,
 };
 
 type Unit = Vec<Vec<u8>>;
@@ -25,13 +25,12 @@ const fn m(id: u8) -> EmbeddedLayerId {
 /// Parses one unit. Returns the random access evidence and the layers whose configuration changed.
 fn observe(parser: &mut Parser, unit: &[Vec<u8>]) -> (Vec<RandomAccess>, Vec<u8>) {
     let bytes = unit.concat();
-    let access = parser
-        .obus(&bytes, ByteOffset::new(1000))
-        .filter_map(|item| item.unwrap().1.frame?.random_access)
-        .collect();
+    for obu in parser.obus(&bytes, ByteOffset::new(1000)) {
+        obu.unwrap();
+    }
     let end = parser.end_temporal_unit();
     (
-        access,
+        end.random_access,
         end.changed_layers
             .iter()
             .map(ExtendedLayerId::get)
@@ -176,10 +175,11 @@ fn random_access_names_the_process_and_the_missing_objects() {
             false,
         ),
         (
-            "syn-2frame-lcr-inter-64x64-q160.ivf",
+            "syn-atlas-mode-1.obu",
             ObuType::LayerConfigurationRecord,
             true,
         ),
+        ("syn-atlas-mode-1.obu", ObuType::AtlasSegment, true),
         ("syn-filmgrain-intra-64x64.ivf", ObuType::FilmGrain, true),
     ];
     for (name, ty, complete) in cases {
@@ -194,6 +194,7 @@ fn random_access_names_the_process_and_the_missing_objects() {
                         ObuType::LayerConfigurationRecord,
                         [Needs::LayerConfigurationRecord(_)]
                     )
+                    | (ObuType::AtlasSegment, [Needs::AtlasSegment(_)])
                     | (ObuType::FilmGrain, [Needs::FilmGrainModel(_)])
             ),
             "{name}: {first:?}"
@@ -247,4 +248,62 @@ fn random_access_distinguishes_missing_external_and_unreadable_headers() {
         (&malformed.missing[..], malformed.is_sufficient()),
         (&[][..], None)
     );
+}
+
+#[test]
+fn random_access_covers_the_records_and_all_frames_of_the_unit() {
+    let unit = &units("syn-xlayer3-7-9-shared-global-parent.obu")[0];
+    let is_global = |obu: &&Vec<u8>| {
+        let header = Obus::new(obu, ByteOffset::new(0)).next().unwrap().unwrap();
+        header.header.extended_layer_id.is_global()
+            && obu_type(obu) == ObuType::LayerConfigurationRecord
+    };
+    let missing = |unit: &[Vec<u8>]| {
+        let access = observe(&mut Parser::new(), unit).0;
+        let list = access.into_iter().map(|a| (a.layer.get(), a.missing));
+        list.collect::<Vec<_>>()
+    };
+    assert_eq!(missing(unit), [(3, vec![]), (7, vec![]), (9, vec![])]);
+    let bare: Unit = unit.iter().filter(|o| !is_global(o)).cloned().collect();
+    let parent = || vec![Needs::LayerConfigurationRecord(1)];
+    assert_eq!(
+        missing(&bare),
+        [(3, parent()), (7, parent()), (9, parent())]
+    );
+
+    let complete = &units("syn-2frame-mfh-inter-64x64-q160.ivf")[0];
+    let mut twice = units("syn-2seq-compatible-intra-64x64.obu")[0].clone();
+    assert_eq!(missing(&twice), [(0, vec![])]);
+    twice.push(complete.last().unwrap().clone());
+    assert!(matches!(
+        &missing(&twice)[..],
+        [(0, missing)] if matches!(missing[..], [Needs::MultiFrameHeader(_)])
+    ));
+}
+
+#[test]
+fn a_start_at_a_ras_frame_uses_the_content_interpretation_of_its_unit() {
+    let ras = units("syn-frame-ras-64x64.ivf");
+    let source = units("syn-output-ci-2frame-64x64.ivf");
+    let find = |unit: &Unit, ty| unit.iter().position(|o| obu_type(o) == ty);
+    let content = find(&source[0], ObuType::ContentInterpretation).unwrap();
+    let header = find(&ras[0], ObuType::SequenceHeader).unwrap();
+    let mut unit = ras
+        .iter()
+        .find(|unit| find(unit, ObuType::RasFrame).is_some())
+        .unwrap()
+        .clone();
+    unit.insert(1, source[0][content].clone());
+    if find(&unit, ObuType::SequenceHeader).is_none() {
+        unit.insert(1, ras[0][header].clone());
+    }
+    let mut parser = Parser::new();
+    let access = observe(&mut parser, &unit).0;
+    assert_eq!(access[0].kind, Kind::RasFrame);
+    assert!(info(&parser, 0).timing.is_some());
+
+    let mut parser = Parser::new();
+    observe(&mut parser, &ras[0]);
+    assert_eq!(observe(&mut parser, &unit).1, []);
+    assert_eq!(info(&parser, 0).timing, None);
 }

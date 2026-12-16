@@ -3,7 +3,7 @@
 
 //! Stateful validator context for checks that depend on earlier OBUs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, VecDeque};
 
 use splot_core::{
     annexb::ObuEnvelope,
@@ -56,6 +56,7 @@ use crate::{MLayerSet, XLayerSet};
 
 mod ancillary;
 mod frames;
+mod history;
 pub(crate) mod layer_metadata;
 mod layers;
 mod reference_state;
@@ -65,7 +66,10 @@ mod temporal_unit;
 mod tests;
 
 pub(crate) use self::sequence::parse_external_hls;
-use self::{ancillary::*, frames::*, layers::*, reference_state::*, sequence::*, temporal_unit::*};
+use self::{
+    ancillary::*, frames::*, history::*, layers::*, reference_state::*, sequence::*,
+    temporal_unit::*,
+};
 pub(super) use splot_core::hls_state::payload_fingerprint;
 
 macro_rules! opt_or {
@@ -93,8 +97,8 @@ type MId = EmbeddedLayerId;
 type TId = TemporalLayerId;
 type SeqId = SequenceHeaderId;
 type Off = ByteOffset;
-type ReportedChecks = BTreeSet<(&'static str, u64, u64, u64, u64)>;
-type ReportedDeps = BTreeMap<u64, BTreeSet<(&'static str, u64, u64, u64)>>;
+type ReportedChecks = Reported<(&'static str, u64, u64, u64, u64)>;
+type ReportedDeps = Reported<(u64, &'static str, u64, u64, u64)>;
 type LayerFhCopies = [[Option<FhCopyRec>; 4]; 8];
 type TcInference = ([bool; 3], u64, XId, Option<HdrAssociation>);
 type TcObsEntry = (u16, Off, u64, XId, Option<HdrAssociation>, [u8; 32]);
@@ -108,12 +112,12 @@ pub(crate) struct ValidatorContext {
     cis: BTreeMap<(XId, MId), CiRec>,
     hls: HlsAvailabilityStore,
     ops: OpsAvailabilityStore,
-    hdr_base: Vec<HdrRec>,
+    hdr_base: VecDeque<HdrRec>,
     ci_rap_tu: [Option<u64>; 32],
     repaired_rap_tu: [Option<u64>; 32],
-    scan_scopes: [Vec<ScanObs>; 32],
+    scan_scopes: [VecDeque<ScanObs>; 32],
     tc_inf: BTreeMap<(XId, MId), TcInference>,
-    tc_obs: Vec<TcObsEntry>,
+    tc_obs: VecDeque<TcObsEntry>,
     tc_pend: Vec<(XId, Option<HdrAssociation>, Diagnostic)>,
     tu: TemporalUnitState,
     cvs: CvsTracker,
@@ -135,7 +139,7 @@ pub(crate) struct ValidatorContext {
     seq_delay: [Option<(u64, u64, SeqId)>; 32],
     msdo_max: Option<([Option<SubStreamCeiling>; 32], bool, Off)>,
     allocs: FrameAllocations,
-    msdo_snaps: Vec<(MultistreamDecoderOperation, Off, u64)>,
+    msdo_snaps: VecDeque<(MultistreamDecoderOperation, Off, u64)>,
     msdo_prev_fp: Option<u64>,
     msdo_tu_fps: Vec<(u64, Off)>,
     msdo_tu_rap: bool,
@@ -259,9 +263,10 @@ impl ValidatorContext {
         facts
     }
 
-    pub(crate) fn finish(&mut self, opt: &Opt, rep: &mut Rep) {
+    pub(crate) fn finish(&mut self, opt: &Opt, rep: &mut Rep) -> UnitFacts {
         let unit = self.parser.end_temporal_unit();
         self.complete_tu(true, &unit.structure, opt, rep);
+        unit
     }
     pub(crate) fn active_sequence(&self, x: XId) -> Option<&SequenceHeader> {
         self.parser.active_sequence(x).map(|s| &s.header)

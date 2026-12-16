@@ -14,7 +14,7 @@ use crate::options::ValidationOptions;
 use splot_core::Error;
 use splot_core::annexb::ObuEnvelope;
 use splot_core::span::ByteOffset;
-use splot_parser::{ObuFacts, Obus, Parser};
+use splot_parser::{ObuFacts, Obus, Parser, UnitFacts};
 
 /// Why a [`ValidationSession`] did not accept a unit or an OBU.
 #[derive(Debug, thiserror::Error)]
@@ -38,7 +38,11 @@ pub enum SessionError {
 /// The session keeps the findings until [`Self::take_findings`] removes them. It keeps only the
 /// first ones up to its limit, and [`Self::counts`] also includes the omitted ones. Remove the
 /// findings after each unit to validate a stream of any length in bounded memory. The limit for
-/// the size of a unit is the responsibility of the application, which owns the bytes.
+/// the size of a unit is the responsibility of the application, which owns the bytes. Without
+/// temporal delimiters, the complete stream is one temporal unit.
+///
+/// A rule that compares an OBU with earlier ones uses at most the last 1024 applicable events,
+/// for example random access points. A later violation against an older event has no finding.
 ///
 /// [`Validator::validate_reader_with_evidence`]: crate::Validator::validate_reader_with_evidence
 pub struct ValidationSession {
@@ -67,6 +71,9 @@ impl ValidationSession {
     /// Checks the complete OBUs of `bytes`, whose first byte is at the position `offset` of the
     /// stream. All offsets in the findings are relative to the same origin.
     ///
+    /// An offset also identifies its OBU, and the checks use that to report a violation once.
+    /// Thus `offset` must not decrease, and two units must not have the same one.
+    ///
     /// The end of `bytes` must be the end of an OBU. It does not have to be the end of a temporal
     /// unit: only a temporal delimiter or [`Self::finish`] ends that.
     ///
@@ -88,6 +95,7 @@ impl ValidationSession {
     }
 
     /// Checks the next OBU of the stream and returns the parsed facts that the checks used.
+    /// The rules of [`Self::check_unit`] for offsets apply to the offset of the OBU.
     ///
     /// # Errors
     /// Returns [`SessionError::Finished`] without an effect after [`Self::finish`].
@@ -96,14 +104,17 @@ impl ValidationSession {
         Ok(self.observe(obu))
     }
 
-    /// Runs the checks for the end of the stream. A second call has no effect.
-    pub fn finish(&mut self) {
-        if self.require_open().is_ok() {
-            let known = self.findings.diagnostics.len();
-            self.context.finish(&self.options, &mut self.findings);
-            self.coverage.finalized = true;
-            self.settle(known);
+    /// Runs the checks for the end of the stream and returns the facts of the last temporal unit.
+    /// A second call has no effect and returns no facts.
+    pub fn finish(&mut self) -> UnitFacts {
+        if self.require_open().is_err() {
+            return UnitFacts::default();
         }
+        let known = self.findings.diagnostics.len();
+        let unit = self.context.finish(&self.options, &mut self.findings);
+        self.coverage.finalized = true;
+        self.settle(known);
+        unit
     }
 
     /// Starts a new stream with the same options, for example after a seek.
@@ -136,7 +147,9 @@ impl ValidationSession {
         Ok(())
     }
 
-    pub(crate) const fn parser(&self) -> &Parser {
+    /// The parser whose facts the checks use. It has the configuration of the stream, so that an
+    /// application does not parse the stream a second time.
+    pub const fn parser(&self) -> &Parser {
         &self.context.parser
     }
 
