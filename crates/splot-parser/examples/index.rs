@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Lists the temporal units of a raw stream or an IVF file at which a decoder can start.
+//! Lists the positions in a raw stream or an IVF file at which a decoder can start a layer.
 //!
-//! An IVF record can contain several temporal units. All of them have the timestamp of the
-//! record, so the list names the record and the offset of the unit itself.
+//! An IVF record can contain several temporal units, and a unit can continue in the next record.
+//! The list names the offset of each unit and the record in which it starts.
 //!
 //! `cargo run -p splot-parser --example index -- video.ivf`
 
-use splot_parser::{Parser, UnitReader};
+use splot_parser::{Parser, UnitFacts, UnitReader};
 use std::error::Error;
 use std::io::{self, Read, Write};
 
@@ -17,28 +17,28 @@ fn main() -> Result<(), Box<dyn Error>> {
     index(std::fs::File::open(path)?, &mut io::stdout())
 }
 
-/// Writes one line for each unit whose random access points have all the objects that they use.
+/// Writes one line for each random access point that has all the objects that it uses.
 pub(crate) fn index(input: impl Read, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
     let (mut reader, mut parser) = (UnitReader::new(input), Parser::new());
+    let mut start = None::<String>;
     while let Some(unit) = reader.next_unit()? {
         for obu in parser.obus(unit.bytes, unit.offset) {
-            obu?;
+            if let Some(facts) = obu?.1.previous_unit {
+                list(&start.take().unwrap_or_default(), &facts, out)?;
+            }
+            start.get_or_insert_with(|| match unit.record {
+                Some(r) => format!("record {}, pts {}, offset {}", r.index, r.pts, unit.offset),
+                None => format!("offset {}", unit.offset),
+            });
         }
-        let access = parser.end_temporal_unit().random_access;
-        let Some(first) = access.first() else {
-            continue;
-        };
-        if access.iter().any(|a| a.is_sufficient() != Some(true)) {
-            continue;
-        }
-        write!(
-            out,
-            "unit {} at {}: {:?}",
-            unit.index, unit.offset, first.kind
-        )?;
-        match unit.record {
-            Some(record) => writeln!(out, ", record {}, pts {}", record.index, record.pts)?,
-            None => writeln!(out)?,
+    }
+    list(&start.unwrap_or_default(), &parser.end_temporal_unit(), out)
+}
+
+fn list(start: &str, facts: &UnitFacts, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
+    for point in &facts.random_access {
+        if point.is_sufficient() == Some(true) {
+            writeln!(out, "{start}: layer {} {:?}", point.layer.get(), point.kind)?;
         }
     }
     Ok(())

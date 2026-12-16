@@ -57,24 +57,23 @@ fn the_units_do_not_depend_on_the_chunks() {
 }
 
 #[test]
-fn the_index_names_each_unit_of_a_record() {
-    let units = common::units("syn-frame-olk-leading-64x64.ivf");
-    let units: Vec<_> = units.iter().map(|obus| obus.concat()).collect();
-    let mut file = Vec::new();
-    let header = IvfHeader::new(*b"AV02", 64, 64, 30, 1, 2);
-    write_ivf_header(&mut file, &header).unwrap();
+fn the_index_has_units_that_share_a_record_or_continue_in_the_next() {
+    let obus = common::units("syn-frame-olk-leading-64x64.ivf");
+    let units: Vec<_> = obus.iter().map(|obus| obus.concat()).collect();
+    let (mut file, mut out) = (Vec::new(), Vec::new());
+    write_ivf_header(&mut file, &IvfHeader::new(*b"AV02", 64, 64, 30, 1, 2)).unwrap();
     write_ivf_frame(&mut file, 0, &units[..2].concat()).unwrap();
-    write_ivf_frame(&mut file, 7, &units[0]).unwrap();
+    write_ivf_frame(&mut file, 7, &obus[0][..2].concat()).unwrap();
+    write_ivf_frame(&mut file, 8, &obus[0][2..].concat()).unwrap();
     let (first, second) = (44, 44 + units[0].len());
     let third = second + units[1].len() + 12;
-    let mut out = Vec::new();
     index::index(&file[..], &mut out).unwrap();
     assert_eq!(
         String::from_utf8(out).unwrap(),
         format!(
-            "unit 0 at {first}: ClosedLoopKey, record 0, pts 0\n\
-             unit 1 at {second}: OpenLoopKey, record 0, pts 0\n\
-             unit 2 at {third}: ClosedLoopKey, record 1, pts 7\n"
+            "record 0, pts 0, offset {first}: layer 0 ClosedLoopKey\n\
+             record 0, pts 0, offset {second}: layer 0 OpenLoopKey\n\
+             record 1, pts 7, offset {third}: layer 0 ClosedLoopKey\n"
         )
     );
 }
