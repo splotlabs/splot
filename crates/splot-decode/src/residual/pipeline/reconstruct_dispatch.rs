@@ -78,6 +78,8 @@ impl ResidualPlanePlan {
         #[inline] pub(super) fn plane_neighbours(&self, frame: FrameTileCtx, block_decoded: &TileBlockDecodedState) -> NeighbourAvailability => {
             frame.neighbours_from_block_decoded(self.rect, self.tx, self.plane_id, block_decoded)
         };
+        pub fn reconstruct_u16(&self, ctx: &mut ReconStep<'_, u16>, block_decoded: &TileBlockDecodedState, block: CoeffBlock<'_>, palette_color_map: Option<&[u8]>) -> core::result::Result<(), GeneralIntraResidualError> => self.reconstruct(ctx, block_decoded, &[(self.plane_id, block)], palette_color_map);
+        pub fn reconstruct_chroma_pair_u16(&self, ctx: &mut ReconStep<'_, u16>, block_decoded: &TileBlockDecodedState, pair: [CoeffBlock<'_>; 2]) -> core::result::Result<(), GeneralIntraResidualError> => super::chroma_pair::reconstruct_chroma_pair(ctx, block_decoded, self, pair);
         /// Reconstructs `blocks`: the luma block, or the chroma blocks that share this plan.
         pub fn reconstruct[T: ReconSample](&self, ctx: &mut ReconStep<'_, T>, block_decoded: &TileBlockDecodedState, blocks: &[(PlaneId, CoeffBlock<'_>)], palette_color_map: Option<&[u8]>) -> core::result::Result<(), GeneralIntraResidualError> => {
             let Some(&(_, coeffs)) = blocks.first() else { return Ok(()); };

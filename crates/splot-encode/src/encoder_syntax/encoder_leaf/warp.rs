@@ -346,13 +346,12 @@ impl EncoderInterTile {
             false,
             parsed,
         );
-        prediction::reconstruct_pure_inter_block(
+        prediction::reconstruct_pure_inter_block_u16(
             backend,
             &mut CurrentFrameSurface::Frame(workspace),
             &placed,
             (&self.ref_frame_idx, &self.ref_facts, &[None; 8]),
             &self.reference,
-            ByteOffset::new(0),
         )?;
         Ok(())
     }

@@ -495,7 +495,7 @@ inter_fns! {
         reference: &InterReferenceState<T>, geometry: FrameDecodeGeometry, products: &mut FrameProductWriters,
     ) -> Result<InterDecodeOutput<T>> => {
         let (frame_cdfs, segment_ids) = tip_output_products(&core, candidate, offset, sequence, options, reference, &geometry, products)?;
-        let (frame, motion_field) = reconstruct_tip_output(backend, scratch, planes, &core, sequence, reference, geometry, offset)?;
+        let (frame, motion_field) = block::tip::reconstruct_output(backend, scratch, planes, sequence, &core, reference, geometry, offset)?;
         Ok((frame, core, frame_cdfs, None, motion_field, segment_ids))
     };
     #[expect(clippy::too_many_arguments)]
@@ -509,13 +509,6 @@ inter_fns! {
         let frame_cdfs = resolve_initial_frame_cdfs(core, sequence, reference, Some(candidate), offset)?;
         publish_empty_products(products, &frame_cdfs, geometry.mi_dimensions())
     };
-    #[expect(clippy::too_many_arguments)]
-    pub fn reconstruct_tip_output[T: ReconSample](
-        backend: splot_core::simd::SimdBackend, scratch: &mut InterDecodeScratch<T>,
-        planes: splot_recon::FramePlaneSamples<T>, core: &FrameHeaderCore, sequence: &SequenceHeader,
-        reference: &InterReferenceState<T>, geometry: FrameDecodeGeometry, offset: ByteOffset,
-    ) -> Result<(DecodedFrame<T>, TemporalMotionField)> =>
-        block::tip::reconstruct_output(backend, scratch, planes, sequence, core, reference, geometry, offset);
     #[expect(clippy::too_many_arguments)]
     fn decode_bridge_frame[T: ReconSample](
         backend: splot_core::simd::SimdBackend, candidate: &DecodePlannedObu,
@@ -722,6 +715,7 @@ inter_fns! {
         let (sa, sb) = (a.relative_dist(cur), b.relative_dist(cur));
         usize::from((sa < 0 && sb < 0) || (sa > 0 && sb > 0) || sa.abs() != sb.abs() || a.is_restricted() != b.is_restricted())
     };
+    #[expect(clippy::too_many_arguments)] pub fn add_inter_residual_u16(backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, u16>, residual: &InterResidual, residual_blocks: &[InterResidualBlock], residual_coeffs: &[i32], qindex: u32, luma_use_tcq: bool, use_ddt: bool, bit_depth: BitDepth) -> Result<()> => add_inter_residual_to_workspace(backend, sink, residual, residual_blocks, residual_coeffs, qindex, luma_use_tcq, use_ddt, bit_depth);
     #[expect(clippy::too_many_arguments)]
     pub fn add_inter_residual_to_workspace[T: ReconSample](
         backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>,

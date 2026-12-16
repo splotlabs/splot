@@ -902,21 +902,14 @@ fn rough_rows<S: Simd, W: WindowRows, R: RowSink>(
         };
         let mut pos = [[0; 16]; 2];
         macro_rules! halves {
-            ($clip:literal, $comb:literal, $sums:expr) => {{
-                rough_half::<S, W, 0, $clip, $comb>(
+            ($($half:literal)*, $clip:literal, $comb:literal, $sums:expr) => {{
+                $(rough_half::<S, W, $half, $clip, $comb>(
                     simd,
                     window,
-                    (index[0], parity[0]),
-                    &init(0, $sums),
+                    (index[$half], parity[$half]),
+                    &init($half, $sums),
                     (&mut pos, params),
-                );
-                rough_half::<S, W, 1, $clip, $comb>(
-                    simd,
-                    window,
-                    (index[1], parity[1]),
-                    &init(1, $sums),
-                    (&mut pos, params),
-                );
+                );)*
             }};
         }
         match (clipped != 0, range > LINEAR_RANGE) {
@@ -927,7 +920,7 @@ fn rough_rows<S: Simd, W: WindowRows, R: RowSink>(
                 }
                 pos[1] = pos[0];
             }
-            (true, true) => halves!(true, true, &sums),
+            (true, true) => halves!(0 1, true, true, &sums),
             (true, false) => {
                 let offsets = ((classes & 3) * 0x0404_0404 + 0x0302_0100).bitcast::<u8x32<S>>();
                 let sums = core::array::from_fn(|sum| {
@@ -935,10 +928,10 @@ fn rough_rows<S: Simd, W: WindowRows, R: RowSink>(
                     let offset = simd.swizzle_dyn_within_blocks_u8x32(table, offsets);
                     sums[sum] + offset.bitcast::<i32x8<S>>()
                 });
-                halves!(true, false, &sums);
+                halves!(0 1, true, false, &sums);
             }
-            (false, true) => halves!(false, true, &sums),
-            (false, false) => halves!(false, false, &sums),
+            (false, true) => halves!(0 1, false, true, &sums),
+            (false, false) => halves!(0 1, false, false, &sums),
         }
         sink.row(simd, 0, &pos[0], block);
         sink.row(simd, 1, &pos[1], block);

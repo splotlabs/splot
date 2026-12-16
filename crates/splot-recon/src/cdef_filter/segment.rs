@@ -550,16 +550,18 @@ fn pair_segment_with<S: SimdToken, Q: QuadLanes<S>>(
         _ => {}
     }
     if let (Some(bytes), true) = (bytes, plan.wide8) {
+        let mut rows = [0; 32];
         return cdef_by_families!(
             filter,
-            cdef_filter_rows_wide8::<S, Q, _, STRIDE, 4, 4, SPAN8, AREA8, CDEF_GENERAL>(
+            cdef_filter_rows_wide8::<S, Q, STRIDE, 4, 4, SPAN8, AREA8, CDEF_GENERAL>(
                 simd,
                 quads,
                 (bytes, plan, starts),
-                (out, 8)
+                (&mut rows, 8)
             ),
-            copy!()
+            return copy!().is_some()
         )
+        .and_then(|()| widen_rows(simd, &rows, (&mut out[..], 8)))
         .is_some();
     }
     if Q::QUAD && plan.quad_diffs {
@@ -808,16 +810,19 @@ fn luma_segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
         _ => {}
     }
     if let (Some(bytes), true) = (bytes, plan.wide8) {
+        let mut rows = [0; 64];
+        let target = T::u8_slice_mut(&mut *out).map_or((&mut rows[..], 8), |out| (out, out_stride));
         return cdef_by_families!(
             filter,
-            cdef_filter_rows_wide8::<S, Q, _, STRIDE, 2, 8, SPAN8, AREA8, CDEF_GENERAL>(
+            cdef_filter_rows_wide8::<S, Q, STRIDE, 2, 8, SPAN8, AREA8, CDEF_GENERAL>(
                 simd,
                 quads,
                 (bytes, plan, starts),
-                (out, out_stride)
+                target
             ),
-            copy!()
+            return copy!().is_some()
         )
+        .and_then(|()| widen_rows(simd, &rows, (out, out_stride)))
         .is_some();
     }
     macro_rules! quad {
@@ -864,7 +869,7 @@ fn luma_wide8_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
     bytes: Option<&[u8; LUMA_PADDED_BYTES]>,
     range: i32,
     plan: &CdefFilterPlan,
-    out: (&mut [T], usize),
+    (out, out_stride): (&mut [T], usize),
 ) -> bool {
     const STRIDE: usize = LUMA_BYTE_STRIDE;
     const SPAN8: usize = LUMA_BYTE_SPAN;
@@ -872,16 +877,17 @@ fn luma_wide8_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
     let (Some(bytes), true) = (bytes, plan.wide8) else {
         return false;
     };
-    let filter = &plan.filter;
     let inputs = (bytes, plan, &LUMA_BYTE_STARTS);
+    let mut rows = [0; 64];
+    let target = T::u8_slice_mut(&mut *out).map_or((&mut rows[..], 8), |out| (out, out_stride));
     macro_rules! run {
         ($mode:ident) => {
             cdef_by_families!(
-                filter,
-                cdef_filter_rows_wide8::<S, Q, _, STRIDE, 2, 8, SPAN8, AREA8, $mode>(
-                    simd, quads, inputs, out
+                plan.filter,
+                cdef_filter_rows_wide8::<S, Q, STRIDE, 2, 8, SPAN8, AREA8, $mode>(
+                    simd, quads, inputs, target
                 ),
-                Some(())
+                return true
             )
         };
     }
@@ -890,6 +896,7 @@ fn luma_wide8_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
         CDEF_CLAMPED => run!(CDEF_CLAMPED),
         _ => run!(CDEF_GENERAL),
     }
+    .and_then(|()| widen_rows(simd, &rows, (out, out_stride)))
     .is_some()
 }
 
@@ -1322,6 +1329,24 @@ fn store_lanes<S: SimdToken, T: crate::ReconSample>(
         stride,
         [0, 1, 2, 3],
     )
+}
+
+/// Writes 8-sample rows filtered as bytes into 16-bit storage; 8-bit storage already holds them.
+#[expect(clippy::inline_always, reason = "measured CDEF hot path")]
+#[inline(always)]
+fn widen_rows<S: SimdToken, T: crate::ReconSample>(
+    simd: S,
+    rows: &[u8],
+    (out, stride): (&mut [T], usize),
+) -> Option<()> {
+    if let Some(out) = T::u16_slice_mut(out) {
+        let stride = (8..=(1 << 24)).contains(&stride).then_some(stride)?;
+        for (row, &src) in rows.as_chunks::<8>().0.iter().enumerate() {
+            let (wide, _) = simd.widen_u8x16(u64x2::splat(simd, u64::from_ne_bytes(src)).bitcast());
+            wide.store_slice(out.get_mut(row * stride..)?.get_mut(..8)?);
+        }
+    }
+    Some(())
 }
 
 #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
