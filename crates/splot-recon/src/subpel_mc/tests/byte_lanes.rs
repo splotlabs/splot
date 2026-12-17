@@ -401,6 +401,10 @@ fn check_fullpel_cell<T: Copy + Into<u16>>(
         descriptor: &desc,
         input_fingerprint: fp,
         implementation: &imp,
+        source: match (isa, depth) {
+            ("avx2", BitDepth::Ten) if weight != 8 => KernelSource::NativeSimd(isa),
+            _ => base.source,
+        },
         ..*base
     };
     checked_case(&label, &fix, &mut dst[..], run, check);

@@ -142,12 +142,38 @@ fn fullpel_cell_u16<S: Simd, const N: usize>(
             rows(sources[0], origins[0], row),
             rows(sources[1], origins[1], row),
         );
-        let average = if forward == 8 {
-            (a + b + 1) >> 1
-        } else {
+        let weighted = || {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(t) = simd.level().as_avx2() {
+                use core::arch::x86_64::*;
+                use fearless_simd::SimdInto;
+                fearless_simd::kernel!(
+                    /// Bias unsigned words into the signed domain. Both weights together restore 16 times the bias.
+                    #[inline]
+                    fn weighted_words(_t: Avx2, a: __m128i, b: __m128i, w: i32) -> __m128i {
+                        let pair =
+                            _mm256_set_m128i(_mm_unpackhi_epi16(a, b), _mm_unpacklo_epi16(a, b));
+                        let signed = _mm256_xor_si256(pair, _mm256_set1_epi16(i16::MIN));
+                        let weights = _mm256_set1_epi32(w | ((16 - w) << 16));
+                        let products = _mm256_madd_epi16(signed, weights);
+                        let rounded = _mm256_add_epi32(products, _mm256_set1_epi32((1 << 19) + 8));
+                        let y = _mm256_srli_epi32::<4>(rounded);
+                        _mm_packus_epi32(
+                            _mm256_castsi256_si128(y),
+                            _mm256_extracti128_si256::<1>(y),
+                        )
+                    }
+                );
+                return weighted_words(t, a.into(), b.into(), forward).simd_into(simd);
+            }
             let (a0, a1) = simd.widening_mul_u16x8(a, u16x8::splat(simd, forward as u16));
             let (b0, b1) = simd.widening_mul_u16x8(b, u16x8::splat(simd, (16 - forward) as u16));
             simd.narrow_u32x4((a0 + b0 + 8) >> 4, (a1 + b1 + 8) >> 4)
+        };
+        let average = if forward == 8 {
+            (a + b + 1) >> 1
+        } else {
+            weighted()
         }
         .min(max);
         if N == 8 {
