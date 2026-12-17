@@ -246,36 +246,14 @@ pub(crate) fn decode_ordinary_transform_block(
     input.parity_hiding &= !input.lossless;
     input.use_tcq &= !input.lossless;
     preflight(&input, quant.len())?;
-    let res = match (
-        input.tx_class,
-        input.plane == 0,
-        input.use_tcq,
-        input.parity_hiding,
-    ) {
-        (TwoD, true, true, _) => run::<0, true, true, false>(state, cdfs, symbols, &input, quant),
-        (TwoD, true, false, true) => {
-            run::<0, true, false, true>(state, cdfs, symbols, &input, quant)
-        }
-        (TwoD, true, false, false) => {
-            run::<0, true, false, false>(state, cdfs, symbols, &input, quant)
-        }
-        (Horizontal, true, _, true) => {
-            run::<1, true, false, true>(state, cdfs, symbols, &input, quant)
-        }
-        (Horizontal, true, _, false) => {
-            run::<1, true, false, false>(state, cdfs, symbols, &input, quant)
-        }
-        (Vertical, true, _, true) => {
-            run::<2, true, false, true>(state, cdfs, symbols, &input, quant)
-        }
-        (Vertical, true, _, false) => {
-            run::<2, true, false, false>(state, cdfs, symbols, &input, quant)
-        }
-        (TwoD, false, ..) => run::<0, false, false, false>(state, cdfs, symbols, &input, quant),
-        (Horizontal, false, ..) => {
-            run::<1, false, false, false>(state, cdfs, symbols, &input, quant)
-        }
-        (Vertical, false, ..) => run::<2, false, false, false>(state, cdfs, symbols, &input, quant),
+    let res = match (input.tx_class, input.plane == 0, input.use_tcq) {
+        (TwoD, true, true) => run::<0, true, true>(state, cdfs, symbols, &input, quant),
+        (TwoD, true, false) => run::<0, true, false>(state, cdfs, symbols, &input, quant),
+        (Horizontal, true, _) => run::<1, true, false>(state, cdfs, symbols, &input, quant),
+        (Vertical, true, _) => run::<2, true, false>(state, cdfs, symbols, &input, quant),
+        (TwoD, false, _) => run::<0, false, false>(state, cdfs, symbols, &input, quant),
+        (Horizontal, false, _) => run::<1, false, false>(state, cdfs, symbols, &input, quant),
+        (Vertical, false, _) => run::<2, false, false>(state, cdfs, symbols, &input, quant),
     };
     Ok(res?)
 }
@@ -322,8 +300,7 @@ struct BlockSummary {
     quant_end: usize,
 }
 
-#[inline(never)]
-fn run<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
+fn run<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
     state: &mut TileCoeffContextState,
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
@@ -385,8 +362,11 @@ fn run<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
         nonzero: &mut *nonzero,
         nonzero_len: 0,
     };
-    let dc_level =
-        pass.levels_pass::<CLASS, LUMA, TCQ, PH>(&mut rows, scan, eob_entry, eob_level, lf_end);
+    let dc_level = if LUMA && !TCQ && input.parity_hiding {
+        pass.levels_pass::<CLASS, true, false, true>(&mut rows, scan, eob_entry, eob_level, lf_end)
+    } else {
+        pass.levels_pass::<CLASS, LUMA, TCQ, false>(&mut rows, scan, eob_entry, eob_level, lf_end)
+    };
     let dc_q0 = TCQ && pass.tcq_q0 & 1 != 0;
     let (mut owned, ph, nonzero_len) = (pass.symbols, pass.ph, pass.nonzero_len);
     let nonzero = nonzero.get(..nonzero_len).unwrap_or_default();
@@ -394,8 +374,8 @@ fn run<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
         dc_level,
         dc_q0,
         lf_end,
-        is_hidden: PH && (ph >> 1) >= PHTHRESH,
-        sum_abs1: if PH { ph & 1 } else { 0 },
+        is_hidden: (ph >> 1) >= PHTHRESH,
+        sum_abs1: ph & 1,
     };
     let result =
         sign_pass::<CLASS, LUMA, TCQ>(cdfs, &mut owned, levels, quant, &block, facts, nonzero);
