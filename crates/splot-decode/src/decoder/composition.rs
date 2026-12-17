@@ -6,7 +6,7 @@
 mod render;
 mod resample;
 mod sources;
-pub use sources::{AtlasSampleSource, AtlasSourceMap};
+pub use sources::{AtlasSampleInputs, AtlasSampleSource, AtlasSourceMap};
 #[cfg(test)]
 mod tests;
 
@@ -133,7 +133,7 @@ pub_enums! {
     #[non_exhaustive]
     pub enum AtlasCompositionError {
         #[error("Select a multistream atlas with mode 3 or 4.")] UnsupportedMode,
-        #[error("Use nearest-neighbor resampling and a mode 3 atlas for single-source mapping.")] UnsupportedSourceMap,
+        #[error("Use nearest-neighbor mapping. For alpha blends, query all inputs.")] UnsupportedSourceMap,
         #[error("The sample is outside the selected canvas plane.")] SampleOutOfBounds,
         #[error("The atlas has invalid geometry, stream identifiers, or alpha pairing.")] InvalidLayout,
         #[error("Supply a picture for extended layer {0}.")] MissingPicture(u8),

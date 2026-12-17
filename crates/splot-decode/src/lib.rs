@@ -83,8 +83,8 @@ pub use context::DecodeContext;
 use core::fmt;
 pub use decoder::{
     AtlasComposite, AtlasCompositionError, AtlasCompositor, AtlasResamplingFilter,
-    AtlasSampleSource, AtlasSourceMap, BaseQuantizer, BaseQuantizerOrigin, CodedFrameEvent,
-    DataProps, Decoder, DecoderSettings, FilmGrainState, ObuLocation,
+    AtlasSampleInputs, AtlasSampleSource, AtlasSourceMap, BaseQuantizer, BaseQuantizerOrigin,
+    CodedFrameEvent, DataProps, Decoder, DecoderSettings, FilmGrainState, ObuLocation,
     ParseAtlasResamplingFilterError, Picture, PictureFrame, PictureProvenance, PictureSamples,
     ResamplingFunction, SendStatus,
 };
