@@ -6,7 +6,7 @@
 mod composition;
 pub use composition::{
     AtlasComposite, AtlasCompositionError, AtlasCompositor, AtlasResamplingFilter,
-    ParseAtlasResamplingFilterError, ResamplingFunction,
+    AtlasSampleSource, AtlasSourceMap, ParseAtlasResamplingFilterError, ResamplingFunction,
 };
 
 use std::collections::VecDeque;

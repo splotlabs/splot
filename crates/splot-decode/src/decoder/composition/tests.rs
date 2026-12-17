@@ -4,6 +4,7 @@
 use super::*;
 
 mod registered_atlas;
+mod source_map;
 use crate::{AtlasResamplingFilter as F, DataProps, Decoder, DecoderSettings, SendStatus};
 use splot_core::headers::atlas_segment::AtlasMultistreamSegment;
 use splot_core::simd::{SimdPolicy, resolve_backend};
