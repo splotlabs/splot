@@ -414,6 +414,28 @@ fn line_lanes_u16<S: Simd>(simd: S, window: &[u16], taps: [i8; 4], max: u16, out
                     }
                 };
                 let sum = madd(load(0), load(1), taps01) + madd(load(2), load(3), taps23);
+                #[cfg(target_arch = "x86_64")]
+                if let Some(t) = simd.level().as_avx2() {
+                    use core::arch::x86_64::*;
+                    use fearless_simd::SimdInto;
+                    fearless_simd::kernel!(
+                        /// A saturating pack combines the two halves and clips negative filter values to zero.
+                        #[inline]
+                        fn round_line(_t: Avx2, sum: __m256i, max: i32) -> __m128i {
+                            let pixels = _mm256_srai_epi32::<7>(_mm256_add_epi32(
+                                sum,
+                                _mm256_set1_epi32(64),
+                            ));
+                            let packed = _mm_packus_epi32(
+                                _mm256_castsi256_si128(pixels),
+                                _mm256_extracti128_si256::<1>(pixels),
+                            );
+                            _mm_min_epu16(packed, _mm_set1_epi16(max as i16))
+                        }
+                    );
+                    let lanes: u16x8<S> = round_line(t, sum.into(), max).simd_into(simd);
+                    return lanes.into();
+                }
                 let values = ((sum + 64) >> 7).max(0).min(max);
                 let (low, high) = simd.split_u32x8(values.bitcast());
                 simd.relaxed_narrow_u32x4(low, high).into()

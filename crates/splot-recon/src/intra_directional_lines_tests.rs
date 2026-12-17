@@ -133,7 +133,8 @@ fn lines<T: ReconSample + LineSample>((pol, res): (SimdPolicy, ResolvedBackend),
                     T::u16_slice_mut(&mut out).unwrap(),
                 );
                 splot_core::with_simd!(be, simd => if idif {
-                    reg!("generic", &format!("directional.line-lanes.u16.{isa}"), gsrc, out, |buf| line_lanes_u16(simd, win, taps, max, &mut buf[1..=len]));
+                    let source = if isa == "avx2" { KernelSource::NativeSimd(isa) } else { gsrc };
+                    reg!("generic", &format!("directional.line-lanes.u16.{isa}"), source, out, |buf| line_lanes_u16(simd, win, taps, max, &mut buf[1..=len]));
                 } else {
                     let wts = bilinear_weights_u16(taps);
                     let source = if isa == "avx2" { KernelSource::NativeSimd(isa) } else { gsrc };
