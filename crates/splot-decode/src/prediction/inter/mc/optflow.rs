@@ -282,6 +282,7 @@ pub(super) struct MotionGridPass<'a, 'b, T: ReconSample> {
     pub(super) block: &'a CompoundMcBlock<'b, T>,
     pub(super) cells: &'a [MotionCell],
     changes: &'a [u32],
+    tip_unit: Option<usize>,
     pub(super) candidates: &'a [[MotionVector; 2]],
     pub(super) columns: usize,
     pub(super) fullpel_runs: bool,
@@ -308,7 +309,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         ))
     }
 
-    pub(super) fn run_planes<const RUNS: bool, const TIP: bool>(
+    pub(super) fn run_planes(
         &self,
         sink: &mut CurrentFrameSurface<'_, '_, T>,
         luma_cell: (usize, usize),
@@ -319,7 +320,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         let luma = sink
             .rect_mut(PlaneId::Y, luma_rect)
             .ok_or(DecodeHeaderStateError::InvalidBlockGeometry)?;
-        self.dispatch_cell::<RUNS, TIP>(
+        self.dispatch_cell(
             luma_cell,
             PlaneId::Y,
             [luma, (&mut [][..], 0)],
@@ -350,10 +351,10 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         let chroma = sink
             .chroma_rects_mut(chroma_rect)
             .ok_or(DecodeHeaderStateError::InvalidBlockGeometry)?;
-        self.dispatch_cell::<RUNS, TIP>(chroma_cell, PlaneId::U, chroma, program, edge)
+        self.dispatch_cell(chroma_cell, PlaneId::U, chroma, program, edge)
     }
 
-    fn dispatch_cell<const RUNS: bool, const TIP: bool>(
+    fn dispatch_cell(
         &self,
         cell @ (w, h): (usize, usize),
         plane: PlaneId,
@@ -361,8 +362,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         program: &mut GridProgram,
         edge: bool,
     ) -> Result<()> {
-        let supported = if TIP {
-            let unit = if RUNS { 16 } else { 8 };
+        let supported = if let Some(unit) = self.tip_unit {
             [(unit, unit), (unit / 2, unit), (unit / 2, unit / 2)].contains(&cell)
         } else {
             matches!(cell, (4 | 8, 4 | 8 | 16) | (16, 8 | 16))
@@ -371,9 +371,9 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
             return Err(DecodeHeaderStateError::InvalidBlockGeometry.into());
         }
         if edge {
-            self.plane_edge([w, h], [RUNS, TIP], plane, outputs, program)
+            self.plane_edge([w, h], plane, outputs, program)
         } else {
-            self.plane_interior::<RUNS, TIP>([w, h], plane, outputs, program)
+            self.plane_interior([w, h], plane, outputs, program)
         }
     }
 
@@ -382,7 +382,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
     fn prepare_plane(
         &self,
         [w, h]: [usize; 2],
-        [runs_flag, tip, edge_flag]: [bool; 3],
+        edge_flag: bool,
         plane: PlaneId,
     ) -> Result<(
         CompoundSubpelPlane<'_, T>,
@@ -393,8 +393,8 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         Option<[usize; 2]>,
         Option<(usize, usize)>,
     )> {
-        let unit = if runs_flag { 16 } else { 8 };
-        let sub = if tip {
+        let tip = self.tip_unit.is_some();
+        let sub = if let Some(unit) = self.tip_unit {
             (u32::from(w < unit), u32::from(h < unit))
         } else if plane == PlaneId::Y {
             (0, 0)
@@ -455,8 +455,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         Ok((prediction, second, sub, frame, visible, area, subblock_area))
     }
 
-    #[inline(never)]
-    fn plane_interior<const RUNS: bool, const TIP: bool>(
+    fn plane_interior(
         &self,
         [w, h]: [usize; 2],
         plane: PlaneId,
@@ -464,12 +463,13 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         program: &mut GridProgram,
     ) -> Result<()> {
         let (prediction, second, sub, frame, _, area, subblock_area) =
-            self.prepare_plane([w, h], [RUNS, TIP, false], plane)?;
+            self.prepare_plane([w, h], false, plane)?;
+        let tip = self.tip_unit.is_some();
         let (block_w, block_h) = (prediction.block_w, prediction.block_h);
         let bit_depth = self.info.bit_depth();
         let block_candidates = self.block.mvs;
-        let refine = if TIP {
-            (self.candidates, 1, if RUNS { 16 } else { 8 })
+        let refine = if let Some(unit) = self.tip_unit {
+            (self.candidates, 1, unit)
         } else if self.block.use_refinemv {
             (core::slice::from_ref(&block_candidates), 0, 16)
         } else {
@@ -479,7 +479,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         let fullpel = (bit_depth, self.block.interp, subblock_area);
         let views = [Some(prediction.views), second];
         let square = w == h && w <= 8;
-        let sparse = TIP && !RUNS && square && !self.changes.is_empty();
+        let sparse = self.tip_unit == Some(8) && square && !self.changes.is_empty();
         let base = if sparse {
             self.cells.first().map_or(&[][..], core::slice::from_ref)
         } else {
@@ -575,11 +575,15 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         }
         let origin = [prediction.plane_x, prediction.plane_y].map(|v| (v as i32) << 4);
         let mut bounds = prediction.scalings.map(|s| [0, 0, s.last_x, s.last_y]);
-        let (runs, luma, columns) = (RUNS && self.fullpel_runs, views[1].is_none(), self.columns);
+        let (runs, luma, columns) = (
+            self.tip_unit != Some(8) && self.fullpel_runs,
+            views[1].is_none(),
+            self.columns,
+        );
         let row_len = block_w >> w.trailing_zeros();
         for cell_row in 0..block_h >> h.trailing_zeros() {
             let row = cell_row * h;
-            let mut merged = [0, u64::from(RUNS && luma).wrapping_neg()];
+            let mut merged = [0, u64::from(luma).wrapping_neg()];
             if runs {
                 let [(first, first_stride), (second, second_stride)] = &mut outputs;
                 let second =
@@ -606,7 +610,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                     context: "motion-grid cell lookup",
                 },
             )?;
-            let row_candidates = if TIP {
+            let row_candidates = if tip {
                 self.candidates.get(row_base..row_base + row_len).ok_or(
                     ReconError::ArithmeticOverflow {
                         context: "motion-grid candidate lookup",
@@ -617,8 +621,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
             };
             for (cell_col, &cell) in row_cells.iter().enumerate() {
                 let col = cell_col * w;
-                if !TIP
-                    && let Some([area_w, area_h]) = area
+                if let Some([area_w, area_h]) = area
                     && ((col & (area_w - 1)) == 0 || cell_col == 0)
                 {
                     update_area_bounds(
@@ -630,15 +633,11 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                         sub,
                     );
                 }
-                let skip = if RUNS {
-                    merged.map(|mask| mask >> cell_col.min(63) & 1 != 0)
-                } else {
-                    [false, luma]
-                };
-                if RUNS && skip == [true; 2] {
+                let skip = merged.map(|mask| mask >> cell_col.min(63) & 1 != 0);
+                if skip == [true; 2] {
                     continue;
                 }
-                let placements = if TIP {
+                let placements = if tip {
                     let Some(&cand) = row_candidates.get(cell_col) else {
                         return Err(DecodeHeaderStateError::InvalidBlockGeometry.into());
                     };
@@ -650,7 +649,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                     ];
                     core::array::from_fn(|r| (unscaled_cell_start(at, cell.mvs[r], sub), bounds[r]))
                 };
-                if square && (!RUNS || skip == [false, luma]) {
+                if square && skip == [false, luma] {
                     if !program.push([row, col], placements) {
                         run(program, &mut outputs, pred, intermediate)?;
                         program.push([row, col], placements);
@@ -689,13 +688,13 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
     fn plane_edge(
         &self,
         [w, h]: [usize; 2],
-        [runs_flag, tip]: [bool; 2],
         plane: PlaneId,
         mut outputs: [(&mut [T], usize); 2],
         program: &mut GridProgram,
     ) -> Result<()> {
         let (prediction, second, sub, frame, visible, area, _) =
-            self.prepare_plane([w, h], [runs_flag, tip, true], plane)?;
+            self.prepare_plane([w, h], true, plane)?;
+        let tip = self.tip_unit.is_some();
         let (block_w, block_h) = (prediction.block_w, prediction.block_h);
         let bit_depth = self.info.bit_depth();
         let block_candidates = self.block.mvs;
@@ -737,8 +736,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                 if col >= visible[0] {
                     break;
                 }
-                if !tip
-                    && let Some([aw, ah]) = area
+                if let Some([aw, ah]) = area
                     && ((col & (aw - 1)) == 0 || cell_col == 0)
                 {
                     update_area_bounds(
