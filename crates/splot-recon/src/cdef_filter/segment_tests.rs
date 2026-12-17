@@ -177,20 +177,10 @@ fn gather_segment_u8_quad_and_rejections_match_oracle() {
         [(true, true); 4],
         [(true, false), (false, true), (false, false), (true, true)],
     ];
-    for (ci, (shift, kind)) in [
-        (0u32, 0u8),
-        (0, 1),
-        (0, 2),
-        (0, 3),
-        (0, 4),
-        (2, 0),
-        (2, 1),
-        (2, 2),
-        (2, 3),
-        (2, 4),
-    ]
-    .into_iter()
-    .enumerate()
+    for (ci, (shift, kind)) in [0u32, 2]
+        .into_iter()
+        .flat_map(|shift| (0u8..5).map(move |kind| (shift, kind)))
+        .enumerate()
     {
         let max_v = (256u16 << shift) - 1;
         let mk = |rows: usize, ps: usize, seed: u32| -> Vec<u16> {
@@ -251,23 +241,30 @@ fn gather_segment_u8_quad_and_rejections_match_oracle() {
                 ));
                 assert_eq!((oy, ou, ov), want);
                 if shift == 0 {
-                    let (mut oy8, mut ou8, mut ov8) = ([7u8; 320], [7u8; 80], [7u8; 80]);
-                    assert!(luma.gather_bytes_with(backend, &l8, width, stride, (4, 3)));
-                    assert!(pair.gather_bytes_with(backend, &u8_s, &v8_s, 22, 24, (3, 3)));
-                    assert!(cdef_filter_segment_with(
-                        backend,
-                        &luma,
-                        &uf,
-                        blocks,
-                        [true; 3],
-                        (
-                            (&mut oy8, 40),
-                            Some((&pair, [(&mut ou8, 20), (&mut ov8, 20)]))
-                        ),
-                    ));
-                    assert!(oy8.iter().map(|&val| u16::from(val)).eq(want.0));
-                    assert!(ou8.iter().map(|&val| u16::from(val)).eq(want.1));
-                    assert!(ov8.iter().map(|&val| u16::from(val)).eq(want.2));
+                    for packed in [false, true] {
+                        let (mut oy8, mut ou8, mut ov8) = ([7u8; 320], [7u8; 80], [7u8; 80]);
+                        if packed {
+                            assert!(luma.gather_bytes_with(backend, &l8, width, stride, (4, 3)));
+                            assert!(pair.gather_bytes_with(backend, &u8_s, &v8_s, 22, 24, (3, 3)));
+                        } else {
+                            assert!(luma.gather_with(backend, &l8, width, stride, (4, 3)));
+                            assert!(pair.gather_with(backend, &u8_s, &v8_s, 22, 24, (3, 3)));
+                        }
+                        assert!(cdef_filter_segment_with(
+                            backend,
+                            &luma,
+                            &uf,
+                            blocks,
+                            [true; 3],
+                            (
+                                (&mut oy8, 40),
+                                Some((&pair, [(&mut ou8, 20), (&mut ov8, 20)]))
+                            ),
+                        ));
+                        assert!(oy8.iter().map(|&val| u16::from(val)).eq(want.0));
+                        assert!(ou8.iter().map(|&val| u16::from(val)).eq(want.1));
+                        assert!(ov8.iter().map(|&val| u16::from(val)).eq(want.2));
+                    }
                 }
             }
         }
@@ -514,7 +511,7 @@ fn time_cdef_segment<T: crate::ReconSample, const PACKED: bool>(
                     },
                     &mut out,
                     |(yo, uo, vo)| {
-                        segment_with::<_, _, _, PACKED>(
+                        segment_with::<_, _, T>(
                             $simd,
                             $quads,
                             &segment,
