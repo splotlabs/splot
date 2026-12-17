@@ -123,20 +123,20 @@ replaces an edited PR after `main` changes, copy the edits to its replacement.
 ### Recover delivery
 
 1. Open the failed **Release delivery** run. Check which job failed.
-2. If the tag does not exist, re-run delivery for the original push of the merge commit.
+2. Before tagging, retry temporary failures on the original push. Merge workflow fixes before recovery.
 3. If the tag exists, check that it resolves to the release PR's squash commit.
-4. Set the shell variables `tag` and `pr` to the verified tag and merged PR number.
+4. Set `tag` to the expected tag and `pr` to the merged PR number.
 5. Run `gh workflow run release-delivery.yml -r main -f "tag=$tag" -f "pull_request=$pr"`.
+   Add `-f create_missing_tag=true` only if the current version has no tag or release.
+   The workflow checks CI and tags the original squash commit.
 6. Check the run result and published assets on the release page.
 
-Keep the matching draft and staged assets. Delivery accepts stable versions.
-Recovery can use the verified archives in the draft or a retained Actions
-artifact. A rebuild must match the recorded checksums if the draft contains an uploaded asset.
-Manual recovery can record new checksums for a draft with no completed assets.
+Delivery accepts stable versions. Keep the matching draft and assets.
+Recovery uses verified draft archives or a retained Actions artifact.
+Rebuilds must match recorded checksums unless manual recovery finds no completed uploads.
 Recovery for a public tag checks the recorded assets and makes no changes.
-If the latest-release check fails after publication, check the tag on the public
-release page. Verify the newest stable release and its assets before correcting
-the latest selection in GitHub. Then repeat the verification for the same tag.
+If the latest-release check fails, verify the newest stable tag and its assets on GitHub.
+Correct the latest selection and verify the same tag again.
 If source changes accumulated during recovery, run `gh workflow run release-pr.yml -r main`.
 
 If delivery reports a conflict, compare the draft, source SHA and checksums.

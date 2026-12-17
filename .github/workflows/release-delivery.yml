@@ -9,13 +9,17 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing stable tag, such as v0.1.0
+        description: Stable tag, such as v0.1.0
         required: true
         type: string
       pull_request:
         description: Merged release PR number
         required: true
         type: string
+      create_missing_tag:
+        description: Create the missing tag for the current release PR merge
+        default: false
+        type: boolean
 
 # Serialize tag creation and publication with recovery and release PR refreshes.
 concurrency:
@@ -38,6 +42,7 @@ jobs:
       tag: ${{ steps.candidate.outputs.tag }}
       version: ${{ steps.candidate.outputs.version }}
       pr: ${{ steps.candidate.outputs.pr }}
+      create_tag: ${{ steps.candidate.outputs.create_tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -51,6 +56,7 @@ jobs:
           RELEASE_APP_SLUG: ${{ vars.RELEASE_PLZ_APP_SLUG }}
           RELEASE_TAG: ${{ inputs.tag }}
           RELEASE_PR: ${{ inputs.pull_request }}
+          CREATE_MISSING_TAG: ${{ inputs.create_missing_tag }}
         run: python3 scripts/release/deliver.py candidate
 
   release-pr:
@@ -79,8 +85,17 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Check out the verified merge separately from the recovery scripts
+        if: github.event_name == 'workflow_dispatch' && needs.candidate.outputs.create_tag == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.candidate.outputs.sha }}
+          path: tag-source
+          fetch-depth: 0
+          persist-credentials: false
+
       - name: Install pinned Rust and release-plz
-        if: github.event_name == 'push'
+        if: needs.candidate.outputs.create_tag == 'true'
         run: |
           rustup show active-toolchain || rustup toolchain install
           bash scripts/release/install-release-plz.sh "$RUNNER_TEMP/release-plz"
@@ -88,7 +103,8 @@ jobs:
       - name: Create or verify the product tag
         env:
           GH_TOKEN: ${{ github.token }}
-          GIT_TOKEN: ${{ github.event_name == 'push' && github.token || '' }}
+          CREATE_TAG: ${{ needs.candidate.outputs.create_tag }}
+          GIT_TOKEN: ${{ needs.candidate.outputs.create_tag == 'true' && github.token || '' }}
           RELEASE_PLZ: ${{ runner.temp }}/release-plz/release-plz
           RELEASE_SHA: ${{ needs.candidate.outputs.sha }}
           RELEASE_TAG: ${{ needs.candidate.outputs.tag }}
