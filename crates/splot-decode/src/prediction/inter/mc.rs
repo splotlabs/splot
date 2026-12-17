@@ -324,13 +324,16 @@ mc_fns! {
         backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, reference: ReferenceSamples<'_, T>,
         rect: McBlockRect, (mv, warp_params): (MotionVector, [i32; 6]), interp: InterpolationFilter,
         (has_chroma, sub8x8_chroma): (bool, bool), offset: ByteOffset,
-    ) -> Result<()> => motion_compensate_planes(sink, has_chroma, |sink, plane, sx, sy| {
-        if plane != PlaneId::Y && sub8x8_chroma {
-            predict_plane(backend, sink, reference, plane, rect, mv, interp, (sx, sy), offset)
-        } else {
-            predict_warp_plane(backend, sink, reference, (plane, rect, (sx, sy)), warp_params, offset)
-        }
-    });
+    ) -> Result<()> => {
+        let mut paired = false;
+        motion_compensate_planes(sink, has_chroma, |sink, plane, sx, sy| {
+            if plane != PlaneId::Y && sub8x8_chroma {
+                return predict_plane(backend, sink, reference, plane, rect, mv, interp, (sx, sy), offset);
+            }
+            if !paired { paired = predict_warp_plane(backend, sink, reference, (plane, rect, (sx, sy)), warp_params, offset)?; }
+            Ok(())
+        })
+    };
 
     #[inline]
     #[expect(clippy::too_many_arguments)]
@@ -376,26 +379,39 @@ mc_fns! {
         Ok(PreparedWarpPrediction::with_valid_shear(params)?)
     };
 
+    /// Predicts `plane` of a warped block; `true` when an extended warp of U wrote V too.
     fn predict_warp_plane[T: ReconSample](
         backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, reference: ReferenceSamples<'_, T>,
         (plane, rect, (sx, sy)): (PlaneId, McBlockRect, (u32, u32)), warp_params: [i32; 6], offset: ByteOffset,
-    ) -> Result<()> => {
+    ) -> Result<bool> => {
         let dst = sink.plane_storage_size(plane)?;
         let (px, py, bw, bh) = rect.plane_rect(plane, sx, sy);
         let scaling = *reference.scaling(plane);
-        let view = warp_plane_view(reference, plane, (px, py, bw, bh), warp_params, (sx, sy), scaling, offset)?;
+        let view_of = |plane| warp_plane_view(reference, plane, (px, py, bw, bh), warp_params, (sx, sy), scaling, offset);
+        let view = view_of(plane)?;
         let params = warp_block_params(view, (px, py), warp_params, (sx, sy), scaling, sink.info().bit_depth());
         let Some(prepared) = valid_warp(&params, [bw, bh], scaling)? else {
-            let frame = sink.info().storage_luma_size();
-            return write_plane(backend, sink, plane, PlaneRect::new(px, py, bw, bh)?, |output, stride| {
-                Ok(ext_warp_predict_block_with(backend, view, &params, [bw, bh], ext_warp_bounds(&params, rect, plane, [bw, bh], frame, scaling), ExtWarpOutput::Clipped { output, stride })?)
-            });
+            let target = PlaneRect::new(px, py, bw, bh)?;
+            let bounds = ext_warp_bounds(&params, rect, plane, [bw, bh], sink.info().storage_luma_size(), scaling);
+            if plane == PlaneId::U {
+                let other = view_of(PlaneId::V)?;
+                if (view.width(), view.height()) == (other.width(), other.height()) && let Some(outputs) = sink.chroma_rects_mut(target) {
+                    let [first, second] = outputs.map(|(output, stride)| ExtWarpOutput::Clipped { output, stride });
+                    ext_warp_predict_block_with(backend, &mut [(view, first), (other, second)], &params, [bw, bh], bounds)?;
+                    return Ok(true);
+                }
+            }
+            write_plane(backend, sink, plane, target, |output, stride| {
+                Ok(ext_warp_predict_block_with(backend, &mut [(view, ExtWarpOutput::Clipped { output, stride })], &params, [bw, bh], bounds)?)
+            })?;
+            return Ok(false);
         };
         let (vw, vh) = (bw.min(dst.width().saturating_sub(px)), bh.min(dst.height().saturating_sub(py)));
         let (bw, bh) = if vw > 0 && vh > 0 { (vw, vh) } else { (bw, bh) };
         write_plane(backend, sink, plane, PlaneRect::new(px, py, bw, bh)?, |out, stride| {
             Ok(prepared.predict_clipped_into_with(backend, view, [px, py, bw, bh], out, stride)?)
-        })
+        })?;
+        Ok(false)
     };
 
     fn predict_compound_plane_output[T: ReconSample](
@@ -497,7 +513,7 @@ mc_fns! {
         if let Some(prepared) = valid_warp(&params, [bw, bh], scaling)? {
             prepared.predict_compound_into_with(backend, view, [px, py, bw, bh], samples)?;
         } else {
-            ext_warp_predict_block_with(backend, view, &params, [bw, bh], ext_warp_bounds(&params, rect, plane, [bw, bh], info.storage_luma_size(), scaling), ExtWarpOutput::Compound(samples))?;
+            ext_warp_predict_block_with(backend, &mut [(view, ExtWarpOutput::Compound(samples))], &params, [bw, bh], ext_warp_bounds(&params, rect, plane, [bw, bh], info.storage_luma_size(), scaling))?;
         }
         Ok(scaling)
     };

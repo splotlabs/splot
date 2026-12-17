@@ -267,7 +267,7 @@ fn register_cell_routes(
     base: &Fixture<'_>,
     input: &[u16],
     mut window: impl FnMut([&PlaneSlice<'_, u16>; 2], &[Window; 2], &mut [u16], usize) -> bool,
-    mut program: impl FnMut(&mut [Option<Plane<'_, '_, u16>>; 2], Shape, &[Cell]) -> Written,
+    mut program: impl FnMut(&mut [Option<Plane<'_, '_, u16>>; 2], &Shape, &[Cell]) -> Written,
 ) {
     const SZ: usize = 8;
     let (flt, pos) = (
@@ -341,7 +341,7 @@ fn register_cell_routes(
         |out, st| {
             program(
                 &mut [Some(([&view; 2], out, st)), None],
-                key,
+                &key,
                 black_box(&cells),
             )
         },

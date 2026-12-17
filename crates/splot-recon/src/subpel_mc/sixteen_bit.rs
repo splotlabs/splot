@@ -115,7 +115,7 @@ pub(super) fn compound_windows(
 pub(super) fn program(
     backend: SimdBackend,
     planes: &mut [Option<Plane<'_, '_, u16>>; 2],
-    shape: Shape,
+    shape: &Shape,
     cells: &[Cell],
     clip: (i32, u16),
 ) -> Written {

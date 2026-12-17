@@ -173,18 +173,7 @@ fn ext_warp_and_validation_match_oracle() {
                 let mut prm = wp(8, 8, rw as i32, rh as i32, bd);
                 prm.warp_params = [12_345, -23_456, (1 << 16) + 900, -700, 500, (1 << 16) - 800];
                 (prm.reference_scale_x, prm.reference_scale_y) = (sx, sy);
-                for cmp in [false, true] {
-                    let sh = if cmp {
-                        INTER_ROUND1_COMPOUND
-                    } else {
-                        INTER_ROUND1_NON_COMPOUND
-                    };
-                    assert_eq!(
-                        ext_warp_predict_unit_with(be, &v16, &prm, 1, 1, cmp).unwrap(),
-                        oracle::extended(&v16, &prm, 1, 1, sh)
-                    );
-                }
-                for [bw, bh] in [[8usize, 4], [4, 8]] {
+                for [bw, bh] in [[8usize, 4], [4, 8], [8, 8]] {
                     let st = bw + 3;
                     let (mut g16, mut w16, mut gc, mut wc) = (
                         vec![0x5au16; bh * st],
@@ -204,42 +193,18 @@ fn ext_warp_and_validation_match_oracle() {
                             }
                         }
                     }
-                    ext_blk(
-                        be,
-                        &v16,
-                        &prm,
-                        [bw, bh],
-                        bnd,
-                        ExtWarpOutput::Clipped {
-                            output: &mut g16,
-                            stride: st,
-                        },
-                    )
-                    .unwrap();
-                    ext_blk(
-                        be,
-                        &v16,
-                        &prm,
-                        [bw, bh],
-                        bnd,
-                        ExtWarpOutput::Compound(&mut gc),
-                    )
-                    .unwrap();
+                    let (output, stride) = (&mut g16[..], st);
+                    let mut planes = [
+                        (&v16, ExtWarpOutput::Clipped { output, stride }),
+                        (&v16, ExtWarpOutput::Compound(&mut gc)),
+                    ];
+                    ext_blk(be, &mut planes, &prm, [bw, bh], bnd).unwrap();
                     assert_eq!((&g16, &gc), (&w16, &wc));
                     if bd == BitDepth::Eight {
                         let mut g8 = vec![0x5au8; bh * st];
-                        ext_blk(
-                            be,
-                            &v8,
-                            &prm,
-                            [bw, bh],
-                            bnd,
-                            ExtWarpOutput::Clipped {
-                                output: &mut g8,
-                                stride: st,
-                            },
-                        )
-                        .unwrap();
+                        let (output, stride) = (&mut g8[..], st);
+                        let mut planes = [(&v8, ExtWarpOutput::Clipped { output, stride })];
+                        ext_blk(be, &mut planes, &prm, [bw, bh], bnd).unwrap();
                         assert!(g8.iter().map(|&v| u16::from(v)).eq(w16));
                     }
                 }
@@ -285,62 +250,18 @@ fn ext_warp_and_validation_match_oracle() {
     assert_eq!(got, want);
     for (out, last_y) in [(&mut got, 31), (&mut want, 15)] {
         let held = |_, _| [0, 0, 23, last_y];
-        ext_blk(be, &part, &pp, [8, 8], held, ExtWarpOutput::Compound(out)).unwrap();
+        let mut planes = [(&part, ExtWarpOutput::Compound(&mut out[..]))];
+        ext_blk(be, &mut planes, &pp, [8, 8], held).unwrap();
     }
     assert_eq!(got, want);
-    let mut cl = [0u8; 32];
-    assert!(
-        ext_blk(
-            be,
-            &part,
-            &pp,
-            [6, 4],
-            bnd,
-            ExtWarpOutput::Compound(&mut [0; 24])
-        )
-        .is_err()
-    );
-    let bad_bnd = |_, _| [8, 0, 7, 15];
-    assert!(
-        ext_blk(
-            be,
-            &part,
-            &pp,
-            [4, 4],
-            bad_bnd,
-            ExtWarpOutput::Clipped {
-                output: &mut cl,
-                stride: 4
-            }
-        )
-        .is_err()
-    );
-    assert!(
-        ext_blk(
-            be,
-            &part,
-            &pp,
-            [8, 4],
-            bnd,
-            ExtWarpOutput::Clipped {
-                output: &mut cl,
-                stride: 4
-            }
-        )
-        .is_err()
-    );
-    assert!(
-        ext_blk(
-            be,
-            &part,
-            &pp,
-            [4, 4],
-            bnd,
-            ExtWarpOutput::Clipped {
-                output: &mut cl[..16],
-                stride: usize::MAX
-            }
-        )
-        .is_err()
-    );
+    let mut planes = [(&part, ExtWarpOutput::Compound(&mut [0; 24]))];
+    assert!(ext_blk(be, &mut planes, &pp, [6, 4], bnd).is_err());
+    let (bad_bnd, mut cl) = (|_, _| [8, 0, 7, 15], [0u8; 32]);
+    let output = &mut cl[..];
+    let mut planes = [(&part, ExtWarpOutput::Clipped { output, stride: 4 })];
+    assert!(ext_blk(be, &mut planes, &pp, [4, 4], bad_bnd).is_err());
+    assert!(ext_blk(be, &mut planes, &pp, [8, 4], bnd).is_err());
+    let (output, stride) = (&mut cl[..16], usize::MAX);
+    let mut planes = [(&part, ExtWarpOutput::Clipped { output, stride })];
+    assert!(ext_blk(be, &mut planes, &pp, [4, 4], bnd).is_err());
 }

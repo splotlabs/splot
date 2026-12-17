@@ -134,11 +134,11 @@ fearless_simd::kernel!(
     pub(in crate::subpel_mc::sixteen_bit) fn program(
         t: Avx2,
         planes: &mut [Option<Plane<'_, '_, u16>>; 2],
-        shape: Shape,
+        shape: &Shape,
         cells: &[ProgramCell],
         clip: (i32, u16),
     ) -> Written {
-        let (filter, size, frame) = shape;
+        let &(filter, size, frame) = shape;
         match size {
             4 => run_program::<4>(t, planes, (filter, frame), cells, clip),
             8 => run_program::<8>(t, planes, (filter, frame), cells, clip),
@@ -161,8 +161,8 @@ fn run_program<const W: usize>(
         return written;
     };
     let geometry = [views[0].geometry(), views[1].geometry()];
-    for (index, &([row, col], placements)) in cells.iter().enumerate() {
-        let alone = alone(&placements, W, frame);
+    for (index, &([row, col], ref placements)) in cells.iter().enumerate() {
+        let alone = alone(placements, W, frame);
         let window = |(start, bounds): CellPlacement, geometry: Geometry| {
             place::<W>(
                 &Window::of_filters([filter; 2], W, W, start),

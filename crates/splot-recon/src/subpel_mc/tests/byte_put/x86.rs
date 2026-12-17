@@ -143,7 +143,7 @@ pub(super) fn cells(
             avx2::cell::program(
                 tok,
                 &mut [Some(([&view; 2], out, st)), None],
-                key,
+                &key,
                 black_box(&cells),
                 (FORWARD, 255),
             )

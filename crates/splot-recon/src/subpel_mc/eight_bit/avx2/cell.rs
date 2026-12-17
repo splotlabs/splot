@@ -322,11 +322,11 @@ fearless_simd::kernel!(
     pub(in crate::subpel_mc) fn program(
         t: Avx2,
         planes: &mut [Option<Plane<'_, '_, u8>>; 2],
-        shape: Shape,
+        shape: &Shape,
         cells: &[Cell],
         clip: (i32, u16),
     ) -> Written {
-        let (filter, size, frame) = shape;
+        let &(filter, size, frame) = shape;
         let key = (filter, frame);
         if let (4, [Some(u), Some(v)]) = (size, &mut *planes) {
             return run_program::<4, 1, 2>(t, [u, v], key, cells, clip.0);
@@ -398,8 +398,8 @@ fn run_program<const W: usize, const G: usize, const N: usize>(
     let passes = &PASSES[filter % NUM_FILTER_TYPES];
     let (fw, fh) = frame.unwrap_or((usize::MAX, usize::MAX));
     let limits = geometry.map(|[_, w, rows, _]| [w.min(fw) as i32 - 1, rows.min(fh) as i32 - 1]);
-    for (index, &([row, col], placements)) in cells.iter().enumerate() {
-        let windows = cell_windows::<W>(t, passes, &geometry, limits, &placements);
+    for (index, &([row, col], ref placements)) in cells.iter().enumerate() {
+        let windows = cell_windows::<W>(t, passes, &geometry, limits, placements);
         let reads = |r: usize, stride: u32| match windows[r].2 {
             Some(base) => Some(Reads::in_place(base as u32, stride)),
             None => clamped(t, windows[r].1, &geometry[r], placements[r].1, stride),
@@ -413,7 +413,7 @@ fn run_program<const W: usize, const G: usize, const N: usize>(
         };
         let (mut a, mut b) = (predict(0, &first), predict(1, &second));
         if windows.iter().any(|window| window.2.is_none()) {
-            let alone = alone(&placements, W, frame);
+            let alone = alone(placements, W, frame);
             for (a, b) in a.iter_mut().zip(&mut b) {
                 [*a, *b] = cover::<_, i16x16<_>, _, G>(t, [*a, *b], alone);
             }

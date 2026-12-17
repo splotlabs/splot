@@ -219,10 +219,10 @@ macro_rules! kernels {
                 let base = window.origin(geometry, bounds).filter(|_| is_cell(W, W, horizontal, vertical))?;
                 Some((base, horizontal, vertical))
             };
-            for (index, &([row, col], placements)) in cells.iter().enumerate() {
-                let alone = alone(&placements, W, frame);
+            for (index, &([row, col], ref placements)) in cells.iter().enumerate() {
+                let alone = alone(placements, W, frame);
                 let (Some(first), Some(second)) = (place(placements[0], geometry[0]), place(placements[1], geometry[1])) else {
-                    if clamped_cell::<W>(t, &mut planes, (geometry, filter, forward), ([row, col], placements, alone)) {
+                    if clamped_cell::<W>(t, &mut planes, (geometry, filter, forward), ([row, col], *placements, alone)) {
                         for written in &mut written {
                             written[index / 64 % 4] |= 1 << (index % 64);
                         }

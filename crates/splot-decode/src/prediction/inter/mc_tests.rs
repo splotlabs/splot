@@ -402,11 +402,12 @@ test_fns! {
             let bnd = ext_warp_bounds(&params, b24, plane, [pw, ph], fsz, sc);
             let (mut got, mut want) = (vec![0i32; pw * ph], vec![0i32; pw * ph]);
             crate::test_support::with_auto_backend!(bk => {
-                ext_warp_predict_block_with(bk, &view, &params, [pw, ph], &bnd, ExtWarpOutput::Compound(&mut got)).unwrap();
+                ext_warp_predict_block_with(bk, &mut [(&view, ExtWarpOutput::Compound(&mut got))], &params, [pw, ph], &bnd).unwrap();
                 for i4 in 0..ph / 4 {
                     for j4 in 0..pw / 4 {
-                        let [first_x, first_y, last_x, last_y] = bnd((j4 & !1) * 4, (i4 & !1) * 4);
-                        let unit = splot_recon::ext_warp_predict_unit_with(bk, &view, &WarpPredictBlockParams { first_x, first_y, last_x, last_y, ..params }, i4, j4, true).unwrap();
+                        let (mut unit, limits) = ([0i32; 16], bnd((j4 & !1) * 4, (i4 & !1) * 4));
+                        let at = WarpPredictBlockParams { block_x: params.block_x + 4 * j4 as i32, block_y: params.block_y + 4 * i4 as i32, ..params };
+                        ext_warp_predict_block_with(bk, &mut [(&view, ExtWarpOutput::Compound(&mut unit))], &at, [4, 4], |_, _| limits).unwrap();
                         for row in 0..4 { want[(i4 * 4 + row) * pw + j4 * 4..][..4].copy_from_slice(&unit[row * 4..][..4]); }
                     }
                 }

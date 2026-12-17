@@ -54,7 +54,7 @@ pub(super) fn compound_windows(
 pub(super) fn program(
     t: Neon,
     planes: &mut [Option<Plane<'_, '_, u16>>; 2],
-    shape: Shape,
+    shape: &Shape,
     cells: &[Cell],
     clip: (i32, u16),
 ) -> Written {
@@ -197,11 +197,11 @@ fearless_simd::kernel!(
         t: Neon,
         planes: &mut [Option<ProgramPlane<'_, '_>>; 2],
         geometry: [Geometry; 2],
-        shape: Shape,
+        shape: &Shape,
         cells: &[Cell],
         clip: (i32, u16),
     ) -> Written {
-        let (filter, size, frame) = shape;
+        let &(filter, size, frame) = shape;
         if size == 4 {
             run_program::<4>(t, planes, geometry, (filter, frame), cells, clip)
         } else {
@@ -279,8 +279,8 @@ fn run_program<const W: usize>(
 ) -> Written {
     let mut written = [[0u64; 4]; 2];
     let max = vdupq_n_u16(max);
-    for (index, &([row, col], placements)) in cells.iter().enumerate() {
-        let alone = alone(&placements, W, frame);
+    for (index, &([row, col], ref placements)) in cells.iter().enumerate() {
+        let alone = alone(placements, W, frame);
         let (Some(a), Some(b)) = (
             place::<W>(filter, placements[0], geometry[0]),
             place::<W>(filter, placements[1], geometry[1]),

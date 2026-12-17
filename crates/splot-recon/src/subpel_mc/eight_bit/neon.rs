@@ -312,7 +312,7 @@ pub(in crate::subpel_mc) struct Programs<'a, 'b>(
 pub(in crate::subpel_mc) fn program(
     t: Neon,
     planes: &mut [Option<Plane<'_, '_, u8>>; 2],
-    (filter, size, frame): Shape,
+    &(filter, size, frame): &Shape,
     cells: &[Cell],
     (forward, _): (i32, u16),
 ) -> Written {

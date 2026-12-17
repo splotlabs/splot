@@ -381,7 +381,7 @@ pub fn subpel_compound_cells_with<T: ReconSample, O: ReconSample>(
                 (*stride >= size).then_some((views, O::$as_out(output)?, *stride))
             });
             by_geometry(planes, |planes| {
-                program($kernel, backend, planes, shape, cells, clip)
+                program($kernel, backend, planes, &shape, cells, clip)
             })
         }};
     }
@@ -420,13 +420,13 @@ fn program<P: block::Sample>(
     kernel: impl Fn(
         SimdBackend,
         &mut [Option<Plane<'_, '_, P>>; 2],
-        Shape,
+        &Shape,
         &[Cell],
         (i32, u16),
     ) -> Written,
     backend: SimdBackend,
     mut planes: [Option<Plane<'_, '_, P>>; 2],
-    shape: Shape,
+    shape: &Shape,
     cells: &CompoundCells,
     clip: (i32, u16),
 ) -> Written {
@@ -434,7 +434,7 @@ fn program<P: block::Sample>(
     if cells.all_in(&written[0]) {
         return written;
     }
-    cell_by_cell(backend, &mut planes, shape, &cells.0, clip, written)
+    cell_by_cell(backend, &mut planes, *shape, &cells.0, clip, written)
 }
 
 fn cell_by_cell<P: block::Sample>(
