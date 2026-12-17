@@ -333,6 +333,22 @@ pub(super) fn quantize_error_simd(
 /// `(|c| - |dq|)²` of eight lanes, summed into `acc`.
 #[inline]
 fn add_error<S: Simd>(acc: &mut u64x4<S>, c: i32x8<S>, dq: i32x8<S>) {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = c.simd.level().as_avx2() {
+        use core::arch::x86_64::*;
+        use fearless_simd::SimdInto;
+        fearless_simd::kernel!(
+            /// Reconstruction preserves the sign, so squaring the signed difference is exact.
+            #[inline]
+            fn error_pairs(_t: Avx2, e: __m256i) -> __m256i {
+                let odd = _mm256_shuffle_epi32::<0xf5>(e);
+                _mm256_add_epi64(_mm256_mul_epi32(e, e), _mm256_mul_epi32(odd, odd))
+            }
+        );
+        let pairs: u64x4<S> = error_pairs(t, (c - dq).into()).simd_into(c.simd);
+        *acc += pairs;
+        return;
+    }
     let (a, b) = (c.unsigned_abs(), dq.unsigned_abs());
     let e = a.max(b) - a.min(b);
     let (lo, hi) = e.widening_mul(e);
@@ -375,7 +391,7 @@ fn quantize_kernel<S: Simd, const ERROR: bool>(
         let c = i32x8::load_array_ref(simd, c);
         if c.unsigned_abs().simd_lt(steps.zero_below).all_true() {
             (*l, *d) = ([0; LANES], [0; LANES]);
-            if ERROR {
+            if ERROR && !c.simd_eq(0).all_true() {
                 add_error(&mut error, c, zero);
             }
             continue;
