@@ -91,7 +91,7 @@ usize_consts! {
 }
 const ANGLE_STEP: i32 = 3;
 const MRL_INDEX_TO_DELTA: [i32; 4] = [0, 1, -1, 0];
-const WAIP_WH_RATIO_THRESHOLDS: [(usize, i32); 4] = [(2, 61), (4, 73), (8, 82), (16, 86)];
+const WAIP_ANGLE_LIMITS: [i32; 8] = [0, 61, 73, 82, 86, 0, 0, 0];
 pub const ZERO_QUANTIZER_DELTAS: QuantizerDeltas = QuantizerDeltas {
     y_dc: 0,
     u_dc: 0,
@@ -1301,19 +1301,19 @@ pub(super) fn directional_intra_dir(
 }
 
 pub(crate) fn wide_angle_mapping(mode: usize, w: usize, h: usize, p_angle: i32) -> usize {
-    if WAIP_WH_RATIO_THRESHOLDS
-        .iter()
-        .any(|&(s, t)| w.checked_mul(s) == Some(h) && p_angle < t)
-    {
-        D203_PRED
-    } else if WAIP_WH_RATIO_THRESHOLDS
-        .iter()
-        .any(|&(s, t)| h.checked_mul(s) == Some(w) && p_angle > 270 - t)
-    {
-        D45_PRED
-    } else {
-        mode
+    match wide_angle_offset(w, h, p_angle) {
+        180 => D203_PRED,
+        -180 => D45_PRED,
+        _ => mode,
     }
+}
+
+pub(crate) fn wide_angle_offset(w: usize, h: usize, p_angle: i32) -> i32 {
+    let limit = |long: usize, short: usize| {
+        let ratio_log2 = long.trailing_zeros().saturating_sub(short.trailing_zeros());
+        WAIP_ANGLE_LIMITS[ratio_log2 as usize & 7]
+    };
+    180 * (i32::from(p_angle < limit(h, w)) - i32::from(p_angle > 270 - limit(w, h)))
 }
 
 pub fn transform_set_from_flags(
