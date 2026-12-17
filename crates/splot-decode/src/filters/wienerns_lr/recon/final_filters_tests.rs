@@ -170,7 +170,7 @@ fn inline_mt_restored_bru_and_lr_block_helpers() {
         let run_seam = |deb_seed: u32, ws_seed: u32| {
             let deb = make_ws::<u16>(w, h, BitDepth::Ten, deb_seed).freeze_in_place_clamped().unwrap();
             let mut sink = populate_sink(make_ws::<u16>(w, h, BitDepth::Ten, ws_seed), (w, h), BitDepth::Ten, &seam_core, &tr2, false, None);
-            for b in &mut sink.filter_records.lr_source_blocks {
+            for b in &mut sink.fields.filter_records.lr_source_blocks {
                 if b.plane != 0 && b.tile_mi_row_start > 0 && b.luma_stripe_start_y == b.tile_mi_row_start * MI_SIZE {
                     b.luma_stripe_start_y -= 8;
                 }
