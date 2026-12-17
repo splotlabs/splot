@@ -497,7 +497,7 @@ pub(super) fn parse_encoded_header_in_layers(
     multi_frame_header: bool,
     obu_type: ObuType,
     bytes: Vec<u8>,
-    complete: impl FnOnce(&FrameHeaderCore) -> bool,
+    complete: &dyn Fn(&FrameHeaderCore) -> bool,
 ) -> Result<EncodedFrameHeader, EncoderHeaderError> {
     if layers.xlayer.get() > 30 {
         return Err(unsupported("extended layer id outside 0..=30"));
@@ -535,7 +535,7 @@ fn parse_encoded_header(
     params: &InterFrameParams,
     obu_type: ObuType,
     bytes: Vec<u8>,
-    complete: impl FnOnce(&FrameHeaderCore) -> bool,
+    complete: impl Fn(&FrameHeaderCore) -> bool,
 ) -> Result<EncodedFrameHeader, EncoderHeaderError> {
     parse_encoded_header_in_layers(
         seq,
@@ -548,7 +548,7 @@ fn parse_encoded_header(
         params.tx.multi_frame_header,
         obu_type,
         bytes,
-        complete,
+        &complete,
     )
 }
 
