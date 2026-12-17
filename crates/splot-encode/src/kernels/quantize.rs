@@ -19,12 +19,12 @@
 //! `|l| * q2 < 2^24` so the `0xFFFFFF` mask never wraps, and at or below the
 //! first level whose reconstruction reaches the `Clip3` bound.
 //!
-//! The scalar test oracle searches `lo` from an exact integer division. The SIMD form
-//! estimates `t = |c| * 8 * dqDenom / q2` in `f32` (error below 0.2 for every
-//! `t` below `2^20`), and `r(l)` stays within `l * step - 1.5` and
-//! `l * step + 0.5` with `step >= 1`, so `lo` lies in
-//! `floor(t) - 1 ..= floor(t) + 2` (`floor(t) + 3` when the `Clip3` bound
-//! saturates it); it tests the six levels above `estimate - 2`.
+//! Let `a = |c|` and `D = 8 * dqDenom`. Below the clip limit, the largest
+//! level before capping is `floor((a * D + D - 5) / q2)`. For `a <= limit`,
+//! `a * D < 2^23`. Rounding the reciprocal and product to `f32` gives an
+//! estimate `t` with `|t * q2 - a * D| < 2`. Since `8 <= D <= q2`, the exact
+//! quotient lies between `t` and `t + 1`. At the limit, `floor(t) + 1` reaches
+//! at least `ceil((limit * D - 4) / q2)`. Larger inputs also reach the cap.
 
 use fearless_simd::{
     Bytes as _, Level, Select as _, Simd, SimdBase as _, SimdCvtFloat as _, SimdCvtTruncate as _,
@@ -428,15 +428,11 @@ fn quantize_lanes<S: Simd>(
     let a = c.unsigned_abs();
     let estimate =
         u32x8::truncate_from(f32x8::float_from(a) * steps.reciprocal).min(steps.max_level);
-    let base = estimate.saturating_sub(2);
-    let mut lo = base;
-    for offset in 1..=6 {
-        let candidate = (base + offset).min(steps.max_level);
-        lo = steps
-            .recon(candidate)
-            .simd_le(a)
-            .select(lo.max(candidate), lo);
-    }
+    let candidate = (estimate + 1).min(steps.max_level);
+    let lo = steps
+        .recon(candidate)
+        .simd_le(a)
+        .select(candidate, estimate);
     let r_lo = steps.recon(lo);
     let below_max = lo.simd_lt(steps.max_level);
     let next = (lo + 1).min(steps.max_level);

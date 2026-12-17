@@ -198,10 +198,13 @@ fn simd_matches_scalar_exhaustively() {
         (BitDepth::Eight, 41),
         (BitDepth::Eight, 1600),
         (BitDepth::Ten, 57),
+        (BitDepth::Ten, 64),
+        (BitDepth::Ten, 65),
         (BitDepth::Ten, 245_760),
+        (BitDepth::Ten, (1 << 24) - 1),
     ];
     for (bd, q2) in cases {
-        for denom in [1, 2, 4] {
+        for denom in [1, 2, 4, 8].into_iter().filter(|d| 8 * d <= q2) {
             let q = Quantizer::new(q2, q2, denom, bd, 128).unwrap();
             let bound = 1i32 << (7 + bd.bits());
             let coeffs: Vec<i32> = (-bound - 8..=bound + 8).collect();
@@ -267,6 +270,7 @@ fn simd_matches_scalar_at_every_tail_length() {
         (BitDepth::Eight, 1600, 1336),
         (BitDepth::Ten, 57, 245_760),
         (BitDepth::Ten, 4_000, 3_000),
+        (BitDepth::Ten, 64, 65),
     ] {
         let bound = 1i32 << (7 + bd.bits());
         let values = [
@@ -282,7 +286,10 @@ fn simd_matches_scalar_at_every_tail_length() {
             0,
             -(dc as i32) / 3,
         ];
-        for (denom, rounding) in [(1, 128), (2, 0), (4, 77)] {
+        for (denom, rounding) in [(1, 128), (2, 0), (4, 77), (8, 128)] {
+            if dc.min(ac) < 8 * denom {
+                continue;
+            }
             let q = Quantizer::new(dc, ac, denom, bd, rounding).unwrap();
             for len in 1..=23 {
                 for shift in 0..values.len() {
