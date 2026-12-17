@@ -53,6 +53,7 @@ impl<T> EntropyProductHandle<T> {
         pub fn settled(product: Arc<T>) -> Self => Self(Arc::new(CompletionCell::completed(Some(product))));
         pub(crate) fn pending() -> Self => Self(Arc::new(CompletionCell::new()));
         pub(crate) fn fail(&self) => { let _ = self.0.set(None); };
+        pub(crate) fn wait(&self) => { let _ = self.0.wait(); };
         /// Returns the settled product, if available.
         pub fn product(&self) -> Option<&Arc<T>> => self.0.get().and_then(Option::as_ref);
         pub(crate) fn is_settled(&self) -> bool => self.0.is_set();
@@ -69,6 +70,7 @@ impl CcsoGridHandle {
         };
         fn pending() -> Self => Self(Arc::new(CompletionCell::new()));
         pub(crate) fn fail(&self) => { let _ = self.0.set(None); };
+        pub(crate) fn wait(&self) => { let _ = self.0.wait(); };
         pub(crate) fn is_settled(&self) -> bool => self.0.is_set();
         /// Returns the settled CCSO grid option, if available.
         pub fn product(&self) -> Option<&Option<Arc<CcsoUnitGrid>>> => self.0.get().and_then(Option::as_ref).map(|v| &v.visible);
@@ -100,20 +102,14 @@ impl FrameProductWriters {
     }
 
     fp! {
+        fn sched_err() -> crate::DecodeError => crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into();
         pub(crate) fn set_segment_id_pool(&mut self, pool: Arc<crate::support::decode_buffers::SegmentIdCellPool>) => {
             if let Some(m) = self.segment_ids.as_mut().and_then(Arc::get_mut) { m.set_cell_pool(pool.clone()); }
             self.segment_id_pool = Some(pool);
         };
         pub(crate) fn handles(&self) -> FrameProducts => self.handles.clone();
-        pub(crate) fn frame_cdfs(&mut self) -> crate::Result<&mut FrameCdfSubset> => {
-            Arc::get_mut(self.frame_cdfs.get_or_insert_with(|| Arc::new(FrameCdfSubset::from_defaults())))
-                .ok_or_else(|| crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into())
-        };
-        fn segment_ids_mut(&mut self) -> crate::Result<&mut FrameSegmentIdMap> => {
-            let pool = &self.segment_id_pool;
-            Arc::get_mut(self.segment_ids.get_or_insert_with(|| Arc::new(FrameSegmentIdMap::empty_pooled(pool.clone()))))
-                .ok_or_else(|| crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into())
-        };
+        pub(crate) fn frame_cdfs(&mut self) -> crate::Result<&mut FrameCdfSubset> => Arc::get_mut(self.frame_cdfs.get_or_insert_with(|| Arc::new(FrameCdfSubset::from_defaults()))).ok_or_else(Self::sched_err);
+        fn segment_ids_mut(&mut self) -> crate::Result<&mut FrameSegmentIdMap> => Arc::get_mut(self.segment_ids.get_or_insert_with(|| Arc::new(FrameSegmentIdMap::empty_pooled(self.segment_id_pool.clone())))).ok_or_else(Self::sched_err);
         pub(crate) fn segment_ids(&mut self, mi_rows: usize, mi_cols: usize, enabled: bool) -> crate::Result<Option<&mut FrameSegmentIdMap>> => {
             if !enabled {
                 match self.segment_ids.as_mut().and_then(Arc::get_mut) {
@@ -132,18 +128,16 @@ impl FrameProductWriters {
         pub(crate) fn ccso_grid(&mut self) -> &mut Arc<CcsoUnitGrid> => self.ccso_grid.get_or_insert_with(|| Arc::new(CcsoUnitGrid::spare()));
         pub(crate) fn take_ccso_blocks(&mut self, active: bool) -> crate::Result<[Vec<u8>; 3]> => {
             if !active && self.ccso_grid.is_none() { return Ok(std::array::from_fn(|_| Vec::new())); }
-            Arc::get_mut(self.ccso_grid()).map(CcsoUnitGrid::take_blocks)
-                .ok_or_else(|| crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into())
+            Arc::get_mut(self.ccso_grid()).map(CcsoUnitGrid::take_blocks).ok_or_else(Self::sched_err)
         };
         pub(crate) fn finish_ccso(&mut self, state: crate::filters::wienerns_lr::tx_records::ccso::CcsoState) -> crate::Result<Option<Arc<CcsoUnitGrid>>> => {
             if !state.active && self.ccso_grid.is_none() { return Ok(None); }
-            let out = self.ccso_grid.take().ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
-            let (out, active) = state.finish_into(out)?;
+            let (out, active) = state.finish_into(self.ccso_grid.take().ok_or_else(Self::sched_err)?)?;
             self.ccso_grid = Some(Arc::clone(&out));
             Ok(active.then_some(out))
         };
-        pub(crate) fn cdf_output(&self) -> crate::Result<Arc<FrameCdfSubset>> => self.frame_cdfs.as_ref().map(Arc::clone).ok_or_else(|| crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into());
-        pub(crate) fn finish_segment_ids(&self) -> crate::Result<Arc<FrameSegmentIdMap>> => self.segment_ids.as_ref().map(Arc::clone).ok_or_else(|| crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into());
+        pub(crate) fn cdf_output(&self) -> crate::Result<Arc<FrameCdfSubset>> => self.frame_cdfs.as_ref().map(Arc::clone).ok_or_else(Self::sched_err);
+        pub(crate) fn finish_segment_ids(&self) -> crate::Result<Arc<FrameSegmentIdMap>> => self.segment_ids.as_ref().map(Arc::clone).ok_or_else(Self::sched_err);
         pub(crate) fn settle(mut self, frame_cdfs: Arc<FrameCdfSubset>, ccso_grid: Option<Arc<CcsoUnitGrid>>, segment_ids: Arc<FrameSegmentIdMap>) -> FrameProducts => {
             self.settle_entropy(frame_cdfs, segment_ids);
             self.settle_ccso(ccso_grid)
@@ -183,32 +177,60 @@ impl Default for FrameProducts {
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
+
+    fn default_cdfs() -> Arc<FrameCdfSubset> {
+        Arc::new(FrameCdfSubset::from_defaults())
+    }
+    fn unit_segments() -> Arc<FrameSegmentIdMap> {
+        Arc::new(FrameSegmentIdMap::new(1, 1).unwrap())
+    }
+
+    fn pending_deps(slots: &FrameProducts, with_seg: bool) -> super::super::EntropyDependencies {
+        super::super::EntropyDependencies {
+            cdfs: [Some(slots.frame_cdfs.clone()), None],
+            ccso_grids: [Some(slots.ccso_grid.clone()), None, None],
+            segment_ids: with_seg.then(|| slots.segment_ids.clone()),
+        }
+    }
 
     #[test]
     fn a_pending_reused_ccso_grid_gates_the_filters_not_the_entropy_pass() {
         let mut slots = FrameProducts::default();
         let mut writers = slots.claim().unwrap();
-        let dependencies = super::super::EntropyDependencies {
-            cdfs: [Some(slots.frame_cdfs.clone()), None],
-            ccso_grids: [Some(slots.ccso_grid.clone()), None, None],
-            segment_ids: None,
-        };
-        assert!(!dependencies.is_settled());
+        let deps = pending_deps(&slots, false);
+        assert!(!deps.is_settled());
         let grid = Arc::new(CcsoUnitGrid::spare());
-        writers.settle_entropy(
-            Arc::new(FrameCdfSubset::from_defaults()),
-            Arc::new(FrameSegmentIdMap::new(1, 1).unwrap()),
-        );
-        assert!(dependencies.is_settled());
-        assert!(!dependencies.ccso_settled());
-        assert!(dependencies.reused_ccso()[0].is_none());
+        writers.settle_entropy(default_cdfs(), unit_segments());
+        assert!(deps.is_settled() && !deps.ccso_settled() && deps.reused_ccso()[0].is_none());
         writers.settle_ccso(Some(Arc::clone(&grid)));
-        assert!(dependencies.ccso_settled());
+        assert!(deps.ccso_settled());
         assert!(core::ptr::eq(
-            dependencies.reused_ccso()[0].unwrap(),
+            deps.reused_ccso()[0].unwrap(),
             Arc::as_ptr(&grid)
+        ));
+    }
+
+    #[test]
+    fn entropy_dependencies_wait_blocks_until_background_settlement() {
+        let mut slots = FrameProducts::default();
+        let mut writers = slots.claim().unwrap();
+        let deps = pending_deps(&slots, true);
+        assert!(slots.frame_cdfs.product().is_none());
+        let expected_ccso = Arc::new(CcsoUnitGrid::spare());
+        std::thread::scope(|scope| {
+            let ccso = Arc::clone(&expected_ccso);
+            scope.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                writers.settle_entropy(default_cdfs(), unit_segments());
+                let _ = writers.settle_ccso(Some(ccso));
+            });
+            deps.wait();
+        });
+        assert!(slots.frame_cdfs.product().is_some() && slots.segment_ids.product().is_some());
+        assert!(core::ptr::eq(
+            deps.reused_ccso()[0].unwrap(),
+            Arc::as_ptr(&expected_ccso)
         ));
     }
 
@@ -216,40 +238,27 @@ mod tests {
     fn writers_dropped_after_the_entropy_products_fail_only_the_ccso_grid() {
         let mut slots = FrameProducts::default();
         let mut writers = slots.claim().unwrap();
-        writers.settle_entropy(
-            Arc::new(FrameCdfSubset::from_defaults()),
-            Arc::new(FrameSegmentIdMap::new(1, 1).unwrap()),
-        );
+        writers.settle_entropy(default_cdfs(), unit_segments());
         drop(writers);
-        assert!(slots.frame_cdfs.product().is_some());
-        assert!(slots.segment_ids.product().is_some());
-        assert!(slots.ccso_grid.is_settled());
-        assert!(slots.ccso_grid.product().is_none());
+        assert!(slots.frame_cdfs.product().is_some() && slots.segment_ids.product().is_some());
+        assert!(slots.ccso_grid.is_settled() && slots.ccso_grid.product().is_none());
     }
 
     #[test]
     fn failed_claim_keeps_completed_products_unchanged() {
         let mut slots = FrameProducts::default();
         let writers = slots.claim().unwrap();
-        let cdfs = Arc::new(FrameCdfSubset::from_defaults());
-        let segments = Arc::new(FrameSegmentIdMap::new(1, 1).unwrap());
-        let ccso = Arc::new(
-            CcsoUnitGrid::new(
-                false,
-                0,
-                [false; 3],
-                std::array::from_fn(|_| Vec::new()),
-                0,
-                0,
-            )
-            .unwrap(),
+        let (cdfs, segments, ccso) = (
+            default_cdfs(),
+            unit_segments(),
+            Arc::new(CcsoUnitGrid::spare()),
         );
         let handles = writers.settle(
             Arc::clone(&cdfs),
             Some(Arc::clone(&ccso)),
             Arc::clone(&segments),
         );
-        let identities = (
+        let ids = (
             handles.frame_cdfs.identity(),
             Arc::as_ptr(&cdfs),
             Arc::as_ptr(&ccso),
@@ -258,79 +267,65 @@ mod tests {
         drop(handles);
         let readers = (Arc::clone(&cdfs), Arc::clone(&ccso), Arc::clone(&segments));
 
-        assert!(slots.claim().is_none());
-        assert_eq!(slots.frame_cdfs.identity(), identities.0);
+        assert!(slots.claim().is_none() && slots.frame_cdfs.identity() == ids.0);
         assert!(Arc::ptr_eq(slots.frame_cdfs.product().unwrap(), &cdfs));
         assert!(Arc::ptr_eq(
             slots.ccso_grid.product().unwrap().as_ref().unwrap(),
-            &ccso,
+            &ccso
         ));
         assert!(Arc::ptr_eq(slots.segment_ids.product().unwrap(), &segments));
 
-        drop(readers);
-        drop(cdfs);
-        drop(ccso);
-        drop(segments);
+        drop((readers, cdfs, ccso, segments));
         let mut reused = slots.claim().unwrap();
-        assert_eq!(
-            std::ptr::from_ref(reused.frame_cdfs().unwrap()),
-            identities.1
-        );
-        assert_eq!(Arc::as_ptr(reused.ccso_grid()), identities.2);
+        assert_eq!(std::ptr::from_ref(reused.frame_cdfs().unwrap()), ids.1);
+        assert_eq!(Arc::as_ptr(reused.ccso_grid()), ids.2);
         assert_eq!(
             std::ptr::from_ref(reused.segment_ids(1, 1, true).unwrap().unwrap()),
-            identities.3,
+            ids.3
         );
     }
 
     #[test]
     fn inherited_segment_values_use_current_slot_backing() {
-        let mut previous_slots = FrameProducts::default();
-        let previous_writers = previous_slots.claim().unwrap();
-        let mut previous = Arc::new(FrameSegmentIdMap::new(2, 3).unwrap());
-        Arc::get_mut(&mut previous).unwrap().fill(7);
-        let previous_handles = previous_writers.settle(
-            Arc::new(FrameCdfSubset::from_defaults()),
-            None,
-            Arc::clone(&previous),
-        );
+        let mut prev_slots = FrameProducts::default();
+        let mut prev = Arc::new(FrameSegmentIdMap::new(2, 3).unwrap());
+        Arc::get_mut(&mut prev).unwrap().fill(7);
+        let prev_handles =
+            prev_slots
+                .claim()
+                .unwrap()
+                .settle(default_cdfs(), None, Arc::clone(&prev));
 
-        let mut current_slots = FrameProducts::default();
-        let current_writers = current_slots.claim().unwrap();
-        let warm_map = Arc::new(FrameSegmentIdMap::new(1, 1).unwrap());
-        let warm_pointer = Arc::as_ptr(&warm_map);
-        let current_handles = current_writers.settle(
-            Arc::new(FrameCdfSubset::from_defaults()),
-            None,
-            Arc::clone(&warm_map),
-        );
-        drop(current_handles);
-        drop(warm_map);
-        let mut current_writers = current_slots.claim().unwrap();
-        current_writers.inherit_segment_ids(&previous).unwrap();
-        let current = current_writers.finish_segment_ids().unwrap();
-        assert_eq!(current.as_ref(), previous.as_ref());
-        assert_eq!(current.block_min(0, 0, 3, 2), 7);
-        assert!(!Arc::ptr_eq(&current, &previous));
-        assert_eq!(Arc::as_ptr(&current), warm_pointer);
-        let current_pointer = Arc::as_ptr(&current);
-        let current_handles = current_writers.settle(
-            Arc::new(FrameCdfSubset::from_defaults()),
-            None,
-            Arc::clone(&current),
-        );
+        let mut cur_slots = FrameProducts::default();
+        let warm = unit_segments();
+        let warm_ptr = Arc::as_ptr(&warm);
+        drop((
+            cur_slots
+                .claim()
+                .unwrap()
+                .settle(default_cdfs(), None, Arc::clone(&warm)),
+            warm,
+        ));
 
-        drop(previous_handles);
-        drop(previous);
-        assert!(previous_slots.claim().is_some());
-
-        drop(current_handles);
-        drop(current);
-        let mut reused = current_slots.claim().unwrap();
-        let reused_map = std::ptr::from_ref::<FrameSegmentIdMap>(
-            reused.segment_ids(2, 3, true).unwrap().unwrap(),
+        let mut writers = cur_slots.claim().unwrap();
+        writers.inherit_segment_ids(&prev).unwrap();
+        let cur = writers.finish_segment_ids().unwrap();
+        assert_eq!(
+            (cur.as_ref(), cur.block_min(0, 0, 3, 2)),
+            (prev.as_ref(), 7)
         );
-        assert_eq!(reused_map, current_pointer);
+        assert!(!Arc::ptr_eq(&cur, &prev) && Arc::as_ptr(&cur) == warm_ptr);
+        let cur_ptr = Arc::as_ptr(&cur);
+        let cur_handles = writers.settle(default_cdfs(), None, Arc::clone(&cur));
+
+        drop((prev_handles, prev));
+        assert!(prev_slots.claim().is_some());
+        drop((cur_handles, cur));
+        let mut reused = cur_slots.claim().unwrap();
+        assert_eq!(
+            std::ptr::from_ref(reused.segment_ids(2, 3, true).unwrap().unwrap()),
+            cur_ptr
+        );
     }
 
     #[test]
@@ -343,39 +338,32 @@ mod tests {
         let state =
             CcsoState::active(4, [true, false, false], [false; 3], (1, 2, 2), blocks).unwrap();
         let first = enabled.finish_ccso(state).unwrap().unwrap();
-        let arc_pointer = Arc::as_ptr(&first);
-        let vec_pointer = first.plane_blocks(0).unwrap().as_ptr();
-        let handles = enabled.settle(
-            Arc::new(FrameCdfSubset::from_defaults()),
-            Some(Arc::clone(&first)),
-            Arc::new(FrameSegmentIdMap::new(1, 1).unwrap()),
-        );
-        drop(handles);
-        drop(first);
+        let (arc_ptr, vec_ptr) = (Arc::as_ptr(&first), first.plane_blocks(0).unwrap().as_ptr());
+        drop((
+            enabled.settle(default_cdfs(), Some(Arc::clone(&first)), unit_segments()),
+            first,
+        ));
 
         let mut disabled = slots.claim().unwrap();
         let blocks = disabled.take_ccso_blocks(false).unwrap();
-        assert_eq!(blocks[0].as_ptr(), vec_pointer);
+        assert_eq!(blocks[0].as_ptr(), vec_ptr);
         assert!(
             disabled
                 .finish_ccso(CcsoState::inactive_with(blocks))
                 .unwrap()
                 .is_none()
         );
-        let handles = disabled.settle(
-            Arc::new(FrameCdfSubset::from_defaults()),
-            None,
-            Arc::new(FrameSegmentIdMap::new(1, 1).unwrap()),
-        );
-        drop(handles);
+        drop(disabled.settle(default_cdfs(), None, unit_segments()));
 
         let mut reenabled = slots.claim().unwrap();
         let blocks = reenabled.take_ccso_blocks(true).unwrap();
-        assert_eq!(blocks[0].as_ptr(), vec_pointer);
+        assert_eq!(blocks[0].as_ptr(), vec_ptr);
         let state =
             CcsoState::active(4, [true, false, false], [false; 3], (1, 1, 1), blocks).unwrap();
         let grid = reenabled.finish_ccso(state).unwrap().unwrap();
-        assert_eq!(Arc::as_ptr(&grid), arc_pointer);
-        assert_eq!(grid.plane_blocks(0).unwrap().as_ptr(), vec_pointer);
+        assert_eq!(
+            (Arc::as_ptr(&grid), grid.plane_blocks(0).unwrap().as_ptr()),
+            (arc_ptr, vec_ptr)
+        );
     }
 }

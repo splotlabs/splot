@@ -258,6 +258,11 @@ impl EntropyDependencies {
                 && self.segment_ids.iter().all(SegmentIdMapHandle::is_settled);
         pub(crate) fn ccso_settled(&self) -> bool =>
             self.ccso_grids.iter().flatten().all(CcsoGridHandle::is_settled);
+        pub(crate) fn wait(&self) => {
+            self.cdfs.iter().flatten().for_each(FrameCdfHandle::wait);
+            self.segment_ids.iter().for_each(SegmentIdMapHandle::wait);
+            self.ccso_grids.iter().flatten().for_each(CcsoGridHandle::wait);
+        };
         pub(crate) fn reused_ccso(&self) -> [Option<&crate::filters::ccso::CcsoUnitGrid>; 3] =>
             reused_ccso_sources(&self.ccso_grids);
     }
@@ -346,11 +351,7 @@ impl ReferenceMetadata {
         pub(crate) fn frame_info(&self, slot: u32) -> Option<DecodedFrameInfo> => *self.ref_frame_info.get(slot as usize)?;
         fn retire_handles(&mut self) => {
             self.ref_frame_info = Default::default();
-            self.ref_frame_cdfs = RefSlots::default();
-            self.ref_ccso_headers = RefSlots::default();
-            self.ref_ccso_unit_grids = RefSlots::default();
-            self.ref_segment_ids = RefSlots::default();
-            self.ref_motion_fields = RefSlots::default();
+            (self.ref_frame_cdfs, self.ref_ccso_headers, self.ref_ccso_unit_grids, self.ref_segment_ids, self.ref_motion_fields) = Default::default();
         };
         pub(crate) fn resolve_motion_fields(&self, ref_frame_idx: &[u32]) -> Result<RefSlots<Option<Arc<TemporalMotionField>>>> => {
             let mut resolved = RefSlots::default();
@@ -396,14 +397,10 @@ impl<T: ReconSample> PixelReferenceGate<'_, T> {
     inter_fns! {
         pub(crate) fn is_ready(&self) -> bool => self.slots.iter().flatten().all(|slot| slot.is_settled());
         pub(crate) fn wait(&self) -> Result<()> => {
-            let mut first_error = None;
-            for slot in self.slots.iter().flatten() {
-                if let Err(error) = slot.wait_settled() && first_error.is_none() {
-                    first_error = Some(error);
-                }
-            }
-            if let Some(error) = first_error { return Err(error); }
-            Ok(())
+            self.slots.iter().flatten().fold(Ok(()), |acc, slot| match (acc, slot.wait_settled()) {
+                (Ok(()), Err(err)) => Err(err),
+                (acc, _) => acc,
+            })
         };
     }
 }
@@ -428,6 +425,7 @@ inter_fns! {
         core: Arc<FrameHeaderCore>, sequence: &SequenceHeader, options: &DecodeOptions,
         reference: &InterReferenceState<T>, bit_depth: BitDepth, products: &mut FrameProductWriters,
     ) -> Result<FrameWalk<T>> => {
+        entropy_dependencies(&core, sequence, reference).wait();
         if frame_envelope.header.obu_type == ObuType::BridgeFrame || bru_inactive_frame(&core) {
             reference.pixel_reference_gate(named_pixel_reference_slots(&core)).wait()?;
             return decode_bridge_frame(backend, candidate, frame_envelope, core, sequence, options, reference, bit_depth, products)
