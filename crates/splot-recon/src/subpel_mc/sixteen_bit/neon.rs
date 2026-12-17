@@ -72,14 +72,18 @@ macro_rules! specialize {
     };
 }
 
+const fn horizontal_pairs(count: usize) -> usize {
+    count.next_multiple_of(2)
+}
+
 macro_rules! specialize_pairs {
     ($width:expr, $h:expr, $v:expr, $f:ident $args:tt) => {
         specialize_pairs!(@ $width, $h, $v, $f $args,
-            [1 2, 1 3, 1 4, 2 1, 2 2, 2 3, 2 4],
-            [1 2, 1 3, 1 4, 2 1, 2 2, 2 3, 2 4, 3 1, 3 2, 3 3, 3 4, 4 1, 4 2, 4 3, 4 4])
+            [2 1, 2 2, 2 3, 2 4],
+            [2 1, 2 2, 2 3, 2 4, 4 1, 4 2, 4 3, 4 4])
     };
     (@ $width:expr, $h:expr, $v:expr, $f:ident $args:tt, [$($h4:literal $v4:literal),*], [$($h8:literal $v8:literal),*]) => {
-        match ($width == 4, $h.min(4), $v.min(4)) {
+        match ($width == 4, horizontal_pairs($h), $v) {
             $((true, $h4, $v4) => $f::<4, $h4, $v4, _> $args,)*
             $((false, $h8, $v8) => $f::<8, $h8, $v8, _> $args,)*
             _ => {}
@@ -345,34 +349,15 @@ type Placed = (Reads, bool, Option<&'static Taps>, Option<&'static Taps>);
 
 type CellReads<'a> = (&'a [u16], &'a Placed);
 
-#[inline]
-#[target_feature(enable = "neon")]
-fn placed_weights(
-    t: Neon,
-    placed: &Placed,
-) -> (
-    bool,
-    Option<&'static Taps>,
-    Option<&'static Taps>,
-    (int16x8_t, int16x8_t),
-) {
-    let (_, clamped, horizontal, vertical) = *placed;
-    (
-        clamped,
-        horizontal,
-        vertical,
-        (pass_weights(t, horizontal), pass_weights(t, vertical)),
-    )
-}
-
 macro_rules! def_cell_of {
     ($name:ident, $w:literal, [$($h:literal $v:literal),+]) => {
         #[inline]
         #[target_feature(enable = "neon")]
         fn $name(t: Neon, (source, placed): CellReads<'_>) -> [Sums; $w] {
-            let (clamped, horizontal, vertical, weights) = placed_weights(t, placed);
+            let (_, clamped, horizontal, vertical) = *placed;
+            let weights = (pass_weights(t, horizontal), pass_weights(t, vertical));
             by_pairs!(
-                pairs(horizontal),
+                horizontal_pairs(pairs(horizontal)),
                 pairs(vertical),
                 clamped,
                 cell::<$w>(t, source, &placed.0, weights),
@@ -382,10 +367,10 @@ macro_rules! def_cell_of {
     };
 }
 
-def_cell_of!(cell_of4, 4, [0 0, 0 1, 0 2, 1 0, 1 1, 1 2, 2 0, 2 1, 2 2]);
+def_cell_of!(cell_of4, 4, [0 0, 0 1, 0 2, 2 0, 2 1, 2 2]);
 def_cell_of!(cell_of8, 8, [
-    0 0, 0 1, 0 2, 0 3, 0 4, 1 0, 1 1, 1 2, 1 3, 1 4, 2 0, 2 1, 2 2, 2 3, 2 4,
-    3 0, 3 1, 3 2, 3 3, 3 4, 4 0, 4 1, 4 2, 4 3, 4 4
+    0 0, 0 1, 0 2, 0 3, 0 4, 2 0, 2 1, 2 2, 2 3, 2 4,
+    4 0, 4 1, 4 2, 4 3, 4 4
 ]);
 
 #[inline(never)]
