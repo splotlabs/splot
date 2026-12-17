@@ -10,8 +10,8 @@
 //! of SADs wrap in `u32` on both paths.
 
 use fearless_simd::{
-    Bytes as _, Level, Simd, SimdBase, SimdCombine as _, SimdMask as _, SimdNarrow as _,
-    SimdSplit as _, SimdWiden as _, dispatch, u8x16, u16x16, u32x4, u64x2,
+    Bytes as _, Level, Simd, SimdBase, SimdCombine as _, SimdIntWiden as _, SimdMask as _,
+    SimdNarrow as _, SimdSplit as _, SimdWiden as _, dispatch, u8x16, u16x16, u32x4, u64x2,
 };
 
 use super::{load_last_u8x32, store_last};
@@ -231,15 +231,11 @@ pub(super) fn downscale_row_simd(top: &[u8], bottom: &[u8], out: &mut [u8]) {
     let len = out.len().min(top.len() / 2).min(bottom.len() / 2);
     let (top, bottom, out) = (&top[..2 * len], &bottom[..2 * len], &mut out[..len]);
     dispatch!(Level::baseline(), simd => {
-        let pairs = |lo: u8x16<_>, hi: u8x16<_>| {
-            let (even, odd) = lo.deinterleave(hi);
-            let ((even_lo, even_hi), (odd_lo, odd_hi)) = (even.widen(), odd.widen());
-            (even_lo + odd_lo, even_hi + odd_hi)
+        let mean = |a: u8x16<_>, b: u8x16<_>| {
+            (a.pairwise_widening_add() + b.pairwise_widening_add()) >> 2
         };
         let means = |(top_lo, top_hi), (bot_lo, bot_hi)| {
-            let ((top_lo, top_hi), (bottom_lo, bottom_hi)) =
-                (pairs(top_lo, top_hi), pairs(bot_lo, bot_hi));
-            ((top_lo + bottom_lo) >> 2).narrow((top_hi + bottom_hi) >> 2)
+            mean(top_lo, bot_lo).narrow(mean(top_hi, bot_hi))
         };
         let mut i = 0;
         while i + 16 <= len {
