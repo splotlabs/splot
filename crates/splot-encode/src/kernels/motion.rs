@@ -253,12 +253,30 @@ pub(super) fn keep_best_simd(sads: &[[u32; WAYS]], mv: [i16; 2], best: &mut [Mot
     dispatch!(Level::baseline(), simd => {
         for (sads, best) in sads.iter().zip(best.iter_mut()) {
             let sads = u32x4::load_array_ref(simd, sads);
-            let min = sads.reduce_min();
-            let lanes = sads.simd_eq(min).to_bitmask();
-            if min < best.sad && lanes != 0 {
+            let select = || {
+                #[cfg(target_arch="x86_64")]
+                if let Some(t) = simd.level().as_avx2() {
+                    use core::arch::x86_64::*;
+                    fearless_simd::kernel!(
+                        /// Keep the minimum broadcast so a single equality mask preserves the first lane on ties.
+                        #[inline]
+                        fn best_lane(_t: Avx2, s: __m128i) -> (u32, i16) {
+                            let m = _mm_min_epu32(s, _mm_shuffle_epi32::<0x4e>(s));
+                            let low = _mm_min_epu32(m, _mm_shuffle_epi32::<0xb1>(m));
+                            let lanes = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(s, low)));
+                            (_mm_cvtsi128_si32(low) as u32, lanes.trailing_zeros() as i16)
+                        }
+                    );
+                    return best_lane(t, sads.into());
+                }
+                let min = sads.reduce_min();
+                (min, sads.simd_eq(min).to_bitmask().trailing_zeros() as i16)
+            };
+            let (min, lane) = select();
+            if min < best.sad {
                 *best = Motion {
                     sad: min,
-                    mv: [mv[0].wrapping_add(lanes.trailing_zeros() as i16), mv[1]],
+                    mv: [mv[0].wrapping_add(lane), mv[1]],
                 };
             }
         }
