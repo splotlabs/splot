@@ -1217,8 +1217,8 @@ pub use frame_products::{
 };
 pub use frame_walk::FrameDecodeGeometry;
 pub(crate) use frame_walk::{
-    DeferredInterWalk, InterFrameStart, InterWalkEarly, TileParseJobs, TileParseOutcome,
-    splittable_inter_frame,
+    DeferredInterWalk, InterFrameStart, InterWalkEarly, PendingInterWalk, TileParseJobs,
+    TileParseOutcome, splittable_inter_frame,
 };
 use layer_dependencies::{
     validate_inter_layer_dependencies, validate_obu_layer_ids, validate_sef_layer_dependency,

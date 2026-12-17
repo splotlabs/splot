@@ -12,25 +12,23 @@ use super::super::mc::{McBlockRect, mc_planes};
 use super::super::mv_scaling::PlaneScaling;
 use super::super::reference::{compound_last_row, subpel_last_row, warp_last_row};
 use super::super::{
-    InterReferenceState, MotionVector, PixelReferenceGate, PlacedInterBlock,
-    named_pixel_reference_slots,
+    InterReferenceState, MotionVector, PlacedInterBlock, named_pixel_reference_slots,
 };
 use super::deferred_recon::InterReconCommand;
 use super::tile::ReconRow;
-use crate::pipeline::inflight::RefFrameSlot;
 
 const MAX_LISTS: usize = 8;
 const TIP_FIELD_CELL: usize = 8;
 const TIP_MAX_UNIT: usize = 16;
 
-type ListSlot<'a, T> = (&'a RefFrameSlot<T>, Option<[PlaneScaling; 2]>);
+type ListSlot = Option<(DecodedFrameInfo, [PlaneScaling; 2])>;
 
 inter_structs! {
     #[derive(Clone, Copy, Default)] struct ListReach { compound: bool, warp: Option<[i32; 6]>, bawp: u32 }
     /// One parsed row's reference requirement.
     #[derive(Clone, Copy, Debug, Default)] pub struct RowReferenceBounds { needs: [u32; MAX_LISTS], settle: bool }
-    pub(super) struct RowReferenceGate['a, T: ReconSample] {
-        lists: [Option<ListSlot<'a, T>>; MAX_LISTS], settle: PixelReferenceGate<'a, T>,
+    pub(super) struct RowReferenceGate['a] {
+        lists: [Option<ListSlot>; MAX_LISTS], ready: bool,
         frame: DecodedFrameInfo, temporal: &'a TemporalMvContext, tip: Option<TipReferencePair>,
     }
 }
@@ -44,19 +42,18 @@ impl RowReferenceBounds {
     }
 }
 
-impl<'a, T: ReconSample> RowReferenceGate<'a, T> {
+impl<'a> RowReferenceGate<'a> {
     inter_fns! {
-        pub(super) fn new(reference: &'a InterReferenceState<T>, core: &FrameHeaderCore, ref_frame_idx: &[u32], frame: DecodedFrameInfo, temporal: &'a TemporalMvContext) -> Self => {
+        pub(super) fn new[T: ReconSample](reference: &InterReferenceState<T>, core: &FrameHeaderCore, ref_frame_idx: &[u32], frame: DecodedFrameInfo, temporal: &'a TemporalMvContext) -> Self => {
             let (mut lists, frame_size) = ([None; MAX_LISTS], frame.coded_luma_size());
             for (entry, slot) in lists.iter_mut().zip(ref_frame_idx) {
                 *entry = ReferenceSlot::new(*slot as usize).ok().and_then(|s| reference.frame(s)).map(|s| {
-                    let sc = (!s.is_settled()).then(|| PlaneScaling::of_reference_planes(s.info(), frame_size));
-                    (s, sc)
+                    (!s.is_settled()).then(|| (s.info(), PlaneScaling::of_reference_planes(s.info(), frame_size)))
                 });
             }
-            Self { lists, settle: reference.pixel_reference_gate(named_pixel_reference_slots(core)), frame, temporal, tip: temporal.tip_references() }
+            Self { lists, ready: reference.pixel_reference_gate(named_pixel_reference_slots(core)).is_ready(), frame, temporal, tip: temporal.tip_references() }
         };
-        pub(super) fn is_ready(&self) -> bool => self.settle.is_ready();
+        pub(super) fn is_ready(&self) -> bool => self.ready;
         pub(super) fn bounds_for_row(&self, row: &ReconRow) -> RowReferenceBounds => {
             let mut bounds = RowReferenceBounds::default();
             if self.is_ready() { return bounds; }
@@ -103,12 +100,11 @@ impl<'a, T: ReconSample> RowReferenceGate<'a, T> {
             }
         };
         fn note_list(&self, bounds: &mut RowReferenceBounds, ref_frame: i8, mv: MotionVector, rect: McBlockRect, predict_chroma: bool, reach: ListReach) => {
-            let Some((list, &(slot, ref scalings))) = usize::try_from(ref_frame).ok().and_then(|l| self.lists.get(l).and_then(Option::as_ref).map(|s| (l, s))) else {
+            let Some((list, entry)) = usize::try_from(ref_frame).ok().and_then(|l| self.lists.get(l).and_then(Option::as_ref).map(|s| (l, s))) else {
                 bounds.settle = true; return;
             };
-            let Some(scalings) = scalings else { return; };
-            if slot.is_settled() { return; }
-            let Some(rows) = block_published_rows(self.frame, slot.info(), scalings, rect, predict_chroma, mv, reach) else {
+            let Some((info, ref scalings)) = *entry else { return; };
+            let Some(rows) = block_published_rows(self.frame, info, scalings, rect, predict_chroma, mv, reach) else {
                 bounds.settle = true; return;
             };
             if let Some(entry) = bounds.needs.get_mut(list) { *entry = (*entry).max(rows); }
