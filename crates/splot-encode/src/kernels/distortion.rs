@@ -774,10 +774,10 @@ fn satd_kernel<S: Simd>(
     total
 }
 
-/// The magnitude sum of the row Hadamard of a tile's rows, two rows at once:
-/// each stage pairs the even and odd lanes of the two vectors, so every
-/// butterfly stays inside one row and needs no sign multiply. The stages
-/// permute their outputs, which leaves the sum of magnitudes unchanged.
+/// Sum the magnitudes of the row Hadamard transforms two rows at a time.
+/// Each stage pairs even and odd lanes within a row. The last butterfly
+/// contributes `|x + y| + |x - y| = 2 * max(|x|, |y|)`, so we can double
+/// the sum once per tile.
 #[inline]
 fn row_hadamard_magnitudes<S: Simd, V: SimdBase<S, Element = i32>, const N: usize>(
     simd: S,
@@ -785,13 +785,14 @@ fn row_hadamard_magnitudes<S: Simd, V: SimdBase<S, Element = i32>, const N: usiz
 ) -> u64 {
     let mut acc = V::splat(simd, 0);
     for &[mut lo, mut hi] in rows.as_chunks::<2>().0 {
-        for _ in 0..N.trailing_zeros() {
+        for _ in 1..N.trailing_zeros() {
             let (even, odd) = (lo.unzip_low(hi), lo.unzip_high(hi));
             (lo, hi) = (even + odd, even - odd);
         }
-        acc += lo.abs() + hi.abs();
+        let (lo, hi) = (lo.abs(), hi.abs());
+        acc += lo.unzip_low(hi).max(lo.unzip_high(hi));
     }
-    u64::from(acc.reduce_sum() as u32)
+    2 * u64::from(acc.reduce_sum() as u32)
 }
 
 #[inline]
