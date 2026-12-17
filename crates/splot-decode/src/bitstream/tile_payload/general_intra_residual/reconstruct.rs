@@ -143,9 +143,8 @@ pub(crate) fn add_coeff_block_residual_with<T: ReconSample>(
     let (plane, dpcm) = target.quantizer_plane_and_dpcm();
     #[cfg(feature = "block-evidence")]
     let capture = capture_residual(target.plane_id, x, y, size);
-    if !block.lossless
-        && dpcm.is_none()
-        && residual_capture_path!(true, !capture)
+    let allow_fused = !block.lossless && dpcm.is_none();
+    if residual_capture_path!(allow_fused, !capture && allow_fused)
         && let Some(fused) = fused_transform(block, size, plane, target.use_ddt)
     {
         let (dc_q, ac_q) = current_quantizers(plane, target.qindex, bit_depth);
@@ -217,14 +216,13 @@ fn add_buffered_residual<T: ReconSample>(
         ),
     );
     check_dense_len(block, &setup)?;
-    if residual_capture_path!(true, !capture)
-        && block.eob == 1
+    let dc_only = block.eob == 1
         && block.plane_tx_type() == DCT_DCT
         && !block.lossless
         && dpcm.is_none()
         && sec.is_none()
-        && setup.params.qm.is_none()
-    {
+        && setup.params.qm.is_none();
+    if residual_capture_path!(dc_only, !capture && dc_only) {
         let res = dct_dc_residual(
             block.quant.first().copied().unwrap_or(0),
             &setup,

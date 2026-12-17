@@ -331,6 +331,7 @@ fn run_ci(fast: bool, only: Option<CiGroup>, exclude_tests: &[String]) -> Result
 fn run_checks(fast: bool, exclude_tests: &[String]) -> Result<()> {
     run_cargo_str("fmt --all -- --check")?;
     run_cargo_str("clippy --workspace --all-targets --all-features --locked -- -D warnings")?;
+    run_cargo_str("clippy --locked -p splot-decode --all-targets -- -D warnings")?;
     if !fast {
         if !exclude_tests.iter().any(|p| p == "splot-decode") {
             let mut args: Vec<String> = "test --locked -p splot-decode --features block-evidence --test block_evidence --test block_chroma_prediction_evidence --test block_transform_evidence"
@@ -404,13 +405,9 @@ fn run_checks(fast: bool, exclude_tests: &[String]) -> Result<()> {
 }
 
 fn check_capi_example(root: &Path, exclude: &[&str]) -> Result<()> {
-    run_cargo(
-        &[
-            &["build", "--workspace", "--lib", "--tests", "--locked"][..],
-            exclude,
-        ]
-        .concat(),
-    )?;
+    let mut build = vec!["build", "--workspace", "--lib", "--tests", "--locked"];
+    build.extend_from_slice(exclude);
+    run_cargo(&build)?;
     let scratch = std::env::temp_dir().join(format!("splot-capi-{}", std::process::id()));
     ensure_dir(&scratch)?;
     let (prog, out) = (scratch.join("decode"), scratch.join("decoded.raw"));
@@ -418,33 +415,33 @@ fn check_capi_example(root: &Path, exclude: &[&str]) -> Result<()> {
         root.join("crates/splot-capi"),
         root.join("tests/conformance/vectors/valid/syn-flat-intra-64x64-minimal"),
     );
-    let s = |p: &Path| p.to_string_lossy().into_owned();
-    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_owned());
+    let (cc, s) = (
+        std::env::var("CC").unwrap_or_else(|_| "cc".to_owned()),
+        |p: &Path| p.to_string_lossy().into_owned(),
+    );
     let (src, inc, tgt, prg) = (
         s(&cd.join("examples/decode.c")),
         s(&cd.join("include")),
         s(&target_profile_dir(root, "debug")),
         s(&prog),
     );
-    run_program(
-        &cc,
-        &[],
-        &[
-            "-std=c11",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            &src,
-            "-I",
-            &inc,
-            "-L",
-            &tgt,
-            "-lsplot_capi",
-            &format!("-Wl,-rpath,{tgt}"),
-            "-o",
-            &prg,
-        ],
-    )?;
+    let rpath = format!("-Wl,-rpath,{tgt}");
+    let cc_args = [
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        &src,
+        "-I",
+        &inc,
+        "-L",
+        &tgt,
+        "-lsplot_capi",
+        &rpath,
+        "-o",
+        &prg,
+    ];
+    run_program(&cc, &[], &cc_args)?;
     run_program(&prg, &[], &[&s(&vec.with_extension("ivf")), &s(&out)])?;
     let ok = read_bytes(&out)? == read_bytes(&vec.with_extension("raw"))?;
     std::fs::remove_dir_all(&scratch)?;

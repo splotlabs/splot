@@ -396,12 +396,9 @@ impl ReferenceMetadata {
 impl<T: ReconSample> PixelReferenceGate<'_, T> {
     inter_fns! {
         pub(crate) fn is_ready(&self) -> bool => self.slots.iter().flatten().all(|slot| slot.is_settled());
-        pub(crate) fn wait(&self) -> Result<()> => {
-            self.slots.iter().flatten().fold(Ok(()), |acc, slot| match (acc, slot.wait_settled()) {
-                (Ok(()), Err(err)) => Err(err),
-                (acc, _) => acc,
-            })
-        };
+        pub(crate) fn wait(&self) -> Result<()> => self.slots.iter().flatten()
+            .fold(None, |err, slot| err.or(slot.wait_settled().err()))
+            .map_or(Ok(()), Err);
     }
 }
 
