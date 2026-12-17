@@ -13,9 +13,9 @@ use crate::inverse_transform::InverseTransform1dType;
 use crate::inverse_transform_2d::InverseTransform2dDim;
 use crate::subpel_mc::rows::rows_mut;
 use tables::{
-    ADJACENT_PAIRS, ADST4, ADST8, ADST16, DCT_PAIRS, DCT4, DCT8, DCT16, DCT16_SPLIT, DCT32,
-    DCT32_EVEN, DCT32_ODD, DDTX8, DDTX16, FDDT8, FDDT16, FDST4, FDST8, FDST16, IDENTITY4,
-    IDENTITY8, INTERLEAVE, INTERLEAVE_REVERSED, ODD4, ODD8, ODD16, ODD32, SPLIT_ORDER,
+    ADST4, ADST8, ADST16, DCT4, DCT8, DCT16, DCT16_SPLIT, DCT32, DCT32_EVEN, DCT32_ODD, DDTX8,
+    DDTX16, FDDT8, FDDT16, FDST4, FDST8, FDST16, IDENTITY4, IDENTITY8, INTERLEAVE,
+    INTERLEAVE_REVERSED, ODD4, ODD8, ODD16, ODD32, ROW_PAIRS, RowPairs, SPLIT_ORDER,
     TWO_LEVEL_ORDER, pack,
 };
 
@@ -227,7 +227,8 @@ impl Input {
 fn stage(t: Avx2, coeffs: &[i32], input: Input, staged: &mut [i32]) {
     let (halves, _) = coeffs.as_chunks::<8>().0.as_chunks::<2>();
     let mut quant = input.dc;
-    for ([a, b], out) in halves.iter().zip(staged.as_chunks_mut::<8>().0) {
+    let staged = staged.as_chunks_mut::<8>().0;
+    for ([a, b], out) in halves.iter().zip(staged.iter_mut()) {
         let a = input.level(i32x8::load_array_ref(t, a).into(), quant);
         let b = input.level(i32x8::load_array_ref(t, b).into(), input.ac);
         quant = input.ac;
@@ -237,6 +238,9 @@ fn stage(t: Avx2, coeffs: &[i32], input: Input, staged: &mut [i32]) {
             0,
             _mm256_permute4x64_epi64::<0xD8>(input.pack(a, b)),
         );
+    }
+    for out in staged.iter_mut().skip(halves.len()).take(2) {
+        *out = [0; 8];
     }
 }
 
@@ -263,21 +267,13 @@ impl<const N: usize> Staged<'_, N> {
     #[inline]
     #[target_feature(enable = "avx2")]
     fn x16(self, t: Avx2, r: usize, at: usize) -> __m256i {
-        if r < self.coded {
-            load8(t, self.rows, (r * N + at) / 2)
-        } else {
-            _mm256_setzero_si256()
-        }
+        load8(t, self.rows, (r.min(self.coded) * N + at) / 2)
     }
 
     #[inline]
     #[target_feature(enable = "avx2")]
     fn x8(self, t: Avx2, r: usize, at: usize) -> __m128i {
-        if r < self.coded {
-            load4(t, self.rows, (r * N + at) / 2)
-        } else {
-            _mm_setzero_si128()
-        }
+        load4(t, self.rows, (r.min(self.coded) * N + at) / 2)
     }
 }
 
@@ -294,23 +290,27 @@ const DENSE: u8 = 2;
 const PAIR: usize = 32;
 const TILE_ROW: usize = 16;
 
+#[inline]
+fn coded_pairs(pairs: &RowPairs, coded: usize) -> impl Iterator<Item = [usize; 3]> {
+    pairs
+        .iter()
+        .map(|pair| pair.map(usize::from))
+        .take_while(move |&[a, ..]| a < coded)
+}
+
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 fn row_pass<const N: usize, const H: usize, const KIND: u8>(
     t: Avx2,
     rows: Staged<'_, N>,
-    pairs: &[(u8, u8)],
+    pairs: &RowPairs,
     (shift, scale): (u32, i32),
     kernel: &[[u32; N]; H],
     scratch: &mut [i32],
 ) -> u32 {
     let round = Round::new(shift);
     let mut mask = 0;
-    for (q, &(a, b)) in pairs.iter().enumerate() {
-        let (a, b) = (usize::from(a), usize::from(b));
-        if a >= rows.coded && b >= rows.coded {
-            continue;
-        }
+    for [a, b, q] in coded_pairs(pairs, rows.coded) {
         let Some(out) = scratch.get_mut(q * PAIR..q * PAIR + N) else {
             break;
         };
@@ -340,23 +340,21 @@ fn row_pass_direct<const W: usize, const H: usize>(
     coeffs: &[i32],
     input: Input,
     kernel: &[[u32; W]; H],
-    (pairs, shift): (&[(u8, u8)], u32),
+    (pairs, shift): (&RowPairs, u32),
     out: &mut [i32; 16 * PAIR],
 ) -> u32 {
     let rows = coeffs.as_chunks::<W>().0;
-    let coded = rows.len();
-    let row_at = |r: usize| match rows.get(r) {
-        Some(row) if W == 4 => _mm256_castsi128_si256(load4(t, row, 0)),
-        Some(row) => load8(t, row, 0),
-        None => _mm256_setzero_si256(),
+    let row_at = |r: usize| {
+        let row = rows.get(r).unwrap_or(&[0; W]);
+        if W == 4 {
+            _mm256_castsi128_si256(load4(t, row, 0))
+        } else {
+            load8(t, row, 0)
+        }
     };
     let (round, kernel) = (Round::new(shift), kernel.as_flattened());
     let (mut mask, mut quant) = (0, input.dc);
-    for (q, &(a, b)) in pairs.iter().enumerate().take(16) {
-        let (a, b) = (usize::from(a), usize::from(b));
-        if a >= coded && b >= coded {
-            continue;
-        }
+    for [a, b, q] in coded_pairs(pairs, rows.len()) {
         mask |= 1 << q;
         let (xa, xb) = (row_at(a), row_at(b));
         let pair = if W == 4 {
@@ -578,7 +576,7 @@ impl Rows8<'_> {
 fn row_pass8<const N: usize, const H: usize, const KIND: u8>(
     t: Avx2,
     rows: Rows8<'_>,
-    (pairs, shift): (&[(u8, u8)], u32),
+    (pairs, shift): (&RowPairs, u32),
     kernel: &[[u32; N]; H],
     scratch: &mut [i32],
 ) -> u32 {
@@ -632,11 +630,7 @@ fn row_pass8<const N: usize, const H: usize, const KIND: u8>(
     };
     let coded = rows.rows.len();
     let mut mask = 0;
-    for (q, &(a, b)) in pairs.iter().enumerate() {
-        let (a, b) = (usize::from(a), usize::from(b));
-        if a >= coded && b >= coded {
-            continue;
-        }
+    for [a, b, q] in coded_pairs(pairs, coded) {
         let (xa, xb) = (rows.x8(t, a), rows.x8(t, b));
         if is_zero(_mm256_set_m128i(xa, xb)) {
             continue;
@@ -664,10 +658,7 @@ fn row_pass8<const N: usize, const H: usize, const KIND: u8>(
 #[inline]
 #[target_feature(enable = "avx2")]
 fn rows8_pass(t: Avx2, shape: &InverseTransformAdd, rows: Rows8<'_>, scratch: &mut [i32]) -> u32 {
-    let p = (
-        pairs_of(shape.passes.1, shape.h()),
-        u32::from(shape.row_shift),
-    );
+    let p = (pairs_of(shape), u32::from(shape.row_shift));
     match shape.passes.0 {
         Pass::Dct16 => row_pass8::<16, 8, SPLIT>(t, rows, p, &DCT16_SPLIT, scratch),
         Pass::Adst16 => row_pass8::<16, 8, DENSE>(t, rows, p, &ADST16, scratch),
@@ -1244,13 +1235,9 @@ fn put_flat(t: Avx2, value: i32, residual: &mut [i32]) {
     }
 }
 
-fn pairs_of(col: Pass, h: usize) -> &'static [(u8, u8)] {
-    let pairs = if col.is_dct() {
-        &DCT_PAIRS[(h.trailing_zeros() as usize).saturating_sub(2).min(3)]
-    } else {
-        &ADJACENT_PAIRS
-    };
-    pairs.get(..h / 2).unwrap_or_default()
+fn pairs_of(shape: &InverseTransformAdd) -> &'static RowPairs {
+    let size = usize::from(shape.h_log2).saturating_sub(2).min(3);
+    &ROW_PAIRS[usize::from(shape.passes.1.is_dct())][size]
 }
 
 #[inline]
@@ -1262,10 +1249,7 @@ fn rows(
     coded: usize,
     scratch: &mut [i32],
 ) -> u32 {
-    let p = (
-        pairs_of(shape.passes.1, shape.h()),
-        u32::from(shape.row_shift),
-    );
+    let p = (pairs_of(shape), u32::from(shape.row_shift));
     macro_rules! pass {
         ($n:literal, $h:literal, $kind:expr, $k:expr, $scale:expr) => {
             row_pass::<$n, $h, { $kind }>(
@@ -1303,10 +1287,7 @@ fn rows_direct(
     input: Input,
     out: &mut [i32; 16 * PAIR],
 ) -> u32 {
-    let p = (
-        pairs_of(shape.passes.1, shape.h()),
-        u32::from(shape.row_shift),
-    );
+    let p = (pairs_of(shape), u32::from(shape.row_shift));
     if shape.w() == 4 {
         let kernel = match shape.passes.0 {
             Pass::Identity4 => &IDENTITY4,
@@ -1421,14 +1402,13 @@ fearless_simd::kernel!(
             Sink::Add { dst, stride } => (dst, stride, None),
             Sink::Residual(residual) => (&mut [][..], 0, Some(residual)),
         };
-        if let Some(value) = shape.flat_residual(coeffs, dequant, crate::BitDepth::Eight) {
-            let out = (dst, stride);
-            match (residual, shape.w_log2) {
-                (None, 2) => add_flat::<4>(value, h, out),
-                (None, 3) => add_flat::<8>(value, h, out),
-                (None, 4) => add_flat::<16>(value, h, out),
-                (None, _) => add_flat::<32>(value, h, out),
-                (Some(residual), _) => put_flat(t, value, residual),
+        if w > 8
+            && let Some(value) = shape.flat_residual(coeffs, dequant, crate::BitDepth::Eight)
+        {
+            match residual {
+                None if w == 16 => add_flat::<16>(value, h, (dst, stride)),
+                None => add_flat::<32>(value, h, (dst, stride)),
+                Some(residual) => put_flat(t, value, residual),
             }
             return;
         }

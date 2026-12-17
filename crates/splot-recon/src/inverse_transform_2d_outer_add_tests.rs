@@ -102,6 +102,8 @@ fn fused_deep_and_secondary_add_match_residual_path() {
         (2, 3, 3, false),
         (3, 2, 6, true),
         (3, 3, 9, false),
+        (3, 3, 0, false),
+        (3, 4, 0, false),
         (4, 3, 2, false),
         (4, 3, 0, false),
         (4, 5, 0, false),
@@ -129,6 +131,7 @@ fn fused_deep_and_secondary_add_match_residual_path() {
                 let len = match pat {
                     0 => 1,
                     1 => 1 + bw,
+                    3 => (bh - 1) * bw,
                     7 | 10 => bw,
                     8 | 9 => 2 * bw,
                     _ => bw * bh,
