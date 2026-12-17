@@ -236,10 +236,11 @@ impl AtlasCompositor {
                 filter: self.filter, plans: &self.ws.plans, plane_temp: &mut self.ws.plane_temp,
                 alpha_plane: &mut self.ws.alpha_plane, scale_scratch: &mut self.ws.scale_scratch,
             });
-            let planes = match geometry.depth {
-                BitDepth::Eight => render::canvas(texture.backend, self.ws.canvas.eight_exclusive(needed)?, &mut self.ws.alpha, info, &frames, geometry, work.as_mut())?,
-                BitDepth::Ten => render::canvas(texture.backend, self.ws.canvas.ten_exclusive(needed)?, &mut self.ws.alpha, info, &frames, geometry, work.as_mut())?,
+            let buf = match geometry.depth {
+                BitDepth::Eight => render::CanvasBufMut::Eight(self.ws.canvas.eight_exclusive(needed)?),
+                BitDepth::Ten => render::CanvasBufMut::Ten(self.ws.canvas.ten_exclusive(needed)?),
             };
+            let planes = render::canvas(texture.backend, buf, &mut self.ws.alpha, info, &frames, geometry, work.as_mut())?;
             Ok(AtlasComposite { geometry, pts, planes })
         };
     }
