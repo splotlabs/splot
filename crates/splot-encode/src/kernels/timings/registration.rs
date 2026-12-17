@@ -37,6 +37,14 @@ impl<'a> Implementation<'a> {
         }
     }
 
+    pub(in crate::kernels) fn avx2(name: &'a str) -> Self {
+        if cfg!(target_arch = "x86_64") && matches!(build_backend(), "avx2" | "avx512") {
+            Self::new(name, KernelSource::NativeSimd("avx2"))
+        } else {
+            name.into()
+        }
+    }
+
     fn production(mut self) -> Self {
         self.boundary = Boundary::Production;
         self
@@ -167,31 +175,26 @@ impl<F: FnOnce() -> u64> Workload<F> {
         self.variant("reference", reference, &initial, &scalar, &simd);
     }
 
-    pub(in crate::kernels) fn entry<S: Debug + PartialEq, R: Debug + PartialEq>(
+    pub(in crate::kernels) fn entry<'a, S: Debug + PartialEq, R: Debug + PartialEq>(
         &self,
-        implementation: &str,
+        implementation: impl Into<Implementation<'a>>,
         initial: impl Fn() -> S,
         scalar: impl Fn(&mut S) -> R,
         simd: impl Fn(&mut S) -> R,
     ) {
-        self.pair(
-            Implementation::from(implementation).production(),
-            initial,
-            scalar,
-            simd,
-        );
+        self.pair(implementation.into().production(), initial, scalar, simd);
     }
 
-    pub(in crate::kernels) fn bound<S: Debug + PartialEq, R: Debug + PartialEq>(
+    pub(in crate::kernels) fn bound<'a, S: Debug + PartialEq, R: Debug + PartialEq>(
         &self,
-        (name, implementation): (&str, &str),
+        (name, implementation): (&str, impl Into<Implementation<'a>>),
         initial: impl Fn() -> S,
         run: impl Fn(&mut S) -> R,
         oracle: impl Fn(&mut S) -> R,
     ) {
         self.variant(
             name,
-            Implementation::from(implementation).bound(build_backend()),
+            implementation.into().bound(build_backend()),
             initial,
             run,
             oracle,

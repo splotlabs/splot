@@ -117,6 +117,26 @@ fn row_abs_diff<S: Simd>(simd: S, a: &[u16], b: &[u16], mut f: impl FnMut(u32x8<
     }
     for (a, b) in a.as_chunks::<16>().0.iter().zip(b.as_chunks::<16>().0) {
         let (a, b) = (u16x16::simd_from(simd, *a), u16x16::simd_from(simd, *b));
+        #[cfg(target_arch = "x86_64")]
+        if let Some(t) = simd.level().as_avx2() {
+            use core::arch::x86_64::*;
+            use fearless_simd::SimdInto;
+            fearless_simd::kernel!(
+                /// Only a sum consumes the differences, so even and odd columns can be reduced separately.
+                #[inline]
+                fn even_odd(_t: Avx2, a: __m256i, b: __m256i) -> (__m256i, __m256i) {
+                    let d = _mm256_or_si256(_mm256_subs_epu16(a, b), _mm256_subs_epu16(b, a));
+                    (
+                        _mm256_and_si256(d, _mm256_set1_epi32(0xffff)),
+                        _mm256_srli_epi32::<16>(d),
+                    )
+                }
+            );
+            let (even, odd) = even_odd(t, a.into(), b.into());
+            f(even.simd_into(simd));
+            f(odd.simd_into(simd));
+            continue;
+        }
         let (lo, hi) = (a.max(b) - a.min(b)).widen();
         f(lo);
         f(hi);
@@ -184,6 +204,19 @@ pub(super) fn sse_scalar(
         .sum()
 }
 
+#[cfg(test)]
+fn row_implementation(
+    id: &str,
+    dims: BlockDims,
+) -> super::timings::registration::Implementation<'_> {
+    use super::timings::registration::Implementation;
+    if dims.width() >= 16 {
+        Implementation::avx2(id)
+    } else {
+        id.into()
+    }
+}
+
 macro_rules! register_block_reduction {
     ($method:ident, $entry:ident, $kernel:ident, $register:ident: $result:ty, $packed:ident, $rows:ident) => {
         pub(super) fn $entry(
@@ -233,7 +266,7 @@ macro_rules! register_block_reduction {
             let packed = blocks_4x4(src, stride, pred, stride, dims);
             let entry = if packed.is_some() { PACKED } else { ROWS };
             let scalar = |(): &mut ()| ScalarKernels.$method(src, stride, pred, stride, dims);
-            case.entry(entry.1, || (), scalar, |()| {
+            case.entry(row_implementation(entry.1, dims), || (), scalar, |()| {
                 kernels().$method(black_box(src), stride, black_box(pred), stride, dims)
             });
             if let Some(blocks) = packed {
@@ -415,9 +448,9 @@ pub(super) fn register_sad_row(
     };
     case.entry(
         if admitted && prefer_candidate_lanes(dims, count) {
-            LANES.1
+            LANES.1.into()
         } else {
-            BLOCKS.1
+            row_implementation(BLOCKS.1, dims)
         },
         &initial,
         scalar,
@@ -435,7 +468,7 @@ pub(super) fn register_sad_row(
     if admitted {
         dispatch!(Level::baseline(), token => {
             case.bound(LANES, &initial, |dst| sad_row_candidates(token, black_box(src), stride, black_box(pred), pred_stride, dims, &mut dst[..count]), scalar);
-            case.bound(BLOCKS, &initial, |dst| sad_row_by_block(token, black_box(src), stride, black_box(pred), pred_stride, dims, &mut dst[..count]), scalar);
+            case.bound((BLOCKS.0, row_implementation(BLOCKS.1, dims)), &initial, |dst| sad_row_by_block(token, black_box(src), stride, black_box(pred), pred_stride, dims, &mut dst[..count]), scalar);
         });
     }
 }
