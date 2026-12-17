@@ -11,6 +11,17 @@
 - *(encode)* [**breaking**] identify packets and accept key frame requests ([#2461](https://github.com/splotlabs/splot/pull/2461))
 - *(validate)* add an incremental session and stream information ([#2460](https://github.com/splotlabs/splot/pull/2460))
 
+### Rust API changes
+
+- Add `display_index` to `FrameStats` literals. Use the zero-based input index. A repeated PTS can identify several frames. `Packet::display_index` identifies the output. Use `Packet::random_access` to find independent starts. Request a closed-loop key frame with `SourceFrame::with_key_frame`.
+- `splot_parser` now defines `EffectiveContentInterpretation`. The `splot_validate::EffectiveContentInterpretation` import remains available through a re-export.
+- For `refinemv_search_windows_with`, supply two `SearchPlane` references, two start positions and a size in place of the old views and prediction parameters. Use `refinemv_area_sad_with` for both sample widths. The specialized `subpel_predict_12x12_bilinear_overlap_into_with` helper was removed.
+- Pass reference and destination pairs to `ext_warp_predict_block_with`. Use the block API for 4 × 4 units. `ext_warp_predict_unit_with` was removed. Include the borrow lifetime in `PreparedWarpPrediction<'_>` type annotations.
+- Use `cdef_gather_rows_with` in place of `cdef_gather_interior_rows`. Omit the border argument to `extend_plane_borders_slice`. The function uses the plane border constant.
+- Write the prediction to the destination before calling `InverseTransformAdd::add_with`. The public `add_onto_with`, `put_prediction_with`, `flat_residual` and `PlaneMut::add_block_residual_with` helpers were removed.
+
+The C header and ABI are unchanged.
+
 ### Other
 
 - *(inspect)* read streams through splot-parser ([#2462](https://github.com/splotlabs/splot/pull/2462))
