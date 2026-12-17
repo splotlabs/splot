@@ -32,7 +32,7 @@ use super::{
     NonZeroCoeffBlockStart, TxGeometry, derive_coeff_max_level, visible_max_level,
 };
 
-const PHTHRESH: u32 = 4;
+const PHTHRESH: usize = 4;
 const Q0_BIT: u32 = 24;
 const CTX_CLASS_SHIFT: u32 = 11;
 const SCAN_DIMS: usize = 4;
@@ -358,24 +358,27 @@ fn run<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
         plane: input.plane,
         tcq: 0,
         tcq_q0: 0,
-        ph: 0,
+        parity_hiding: LUMA && !TCQ && input.parity_hiding,
         nonzero: &mut *nonzero,
         nonzero_len: 0,
     };
-    let dc_level = if LUMA && !TCQ && input.parity_hiding {
-        pass.levels_pass::<CLASS, true, false, true>(&mut rows, scan, eob_entry, eob_level, lf_end)
-    } else {
-        pass.levels_pass::<CLASS, LUMA, TCQ, false>(&mut rows, scan, eob_entry, eob_level, lf_end)
-    };
+    let dc_level =
+        pass.levels_pass::<CLASS, LUMA, TCQ>(&mut rows, scan, eob_entry, eob_level, lf_end);
     let dc_q0 = TCQ && pass.tcq_q0 & 1 != 0;
-    let (mut owned, ph, nonzero_len) = (pass.symbols, pass.ph, pass.nonzero_len);
+    let is_hidden = pass.parity_hiding && pass.nonzero_len >= PHTHRESH;
+    let (mut owned, nonzero_len) = (pass.symbols, pass.nonzero_len);
     let nonzero = nonzero.get(..nonzero_len).unwrap_or_default();
+    let sum_abs1 = if is_hidden {
+        hidden_parity(levels, nonzero)
+    } else {
+        0
+    };
     let facts = SignFacts {
         dc_level,
         dc_q0,
         lf_end,
-        is_hidden: (ph >> 1) >= PHTHRESH,
-        sum_abs1: ph & 1,
+        is_hidden,
+        sum_abs1,
     };
     let result =
         sign_pass::<CLASS, LUMA, TCQ>(cdfs, &mut owned, levels, quant, &block, facts, nonzero);
@@ -449,6 +452,13 @@ const fn ctx_class_of(entry: u32) -> usize {
     (entry >> CTX_CLASS_SHIFT) as usize & 3
 }
 
+fn hidden_parity(levels: &CoeffLevelWords, nonzero: &[u32]) -> u32 {
+    nonzero.iter().fold(0, |parity, &entry| {
+        let level = (levels[entry_grid(entry)] >> 16) & 15;
+        parity ^ (level.min(NUM_BASE_LEVELS + COEFF_BASE_RANGE + 1) & 1)
+    })
+}
+
 struct LevelPass<'a, 'r> {
     symbols: SymbolDecoder<'a>,
     levels: &'r mut CoeffLevelWords,
@@ -456,7 +466,7 @@ struct LevelPass<'a, 'r> {
     plane: usize,
     tcq: usize,
     tcq_q0: usize,
-    ph: u32,
+    parity_hiding: bool,
     nonzero: &'r mut CoeffNonzeroList,
     nonzero_len: usize,
 }
@@ -671,7 +681,7 @@ impl LevelPass<'_, '_> {
 
     #[expect(clippy::inline_always, reason = "measured: per-coefficient update")]
     #[inline(always)]
-    fn finish<const TCQ: bool, const PH: bool>(&mut self, entry: u32, level: u32) {
+    fn finish<const TCQ: bool>(&mut self, entry: u32, level: u32) {
         let nonzero = level != 0;
         let q0 = if TCQ { self.tcq_q0 & 1 } else { 0 };
         self.levels[entry_grid(entry)] = LEVEL_WORD[(q0 << 4) | (level as usize & 15)];
@@ -681,41 +691,37 @@ impl LevelPass<'_, '_> {
             self.tcq_q0 = (self.tcq >> 2) & 1;
             self.tcq = next_tcq_state(self.tcq, level);
         }
-        if PH {
-            let clipped = level.min(NUM_BASE_LEVELS + COEFF_BASE_RANGE + 1);
-            self.ph = (self.ph ^ (clipped & 1)) + (u32::from(level != 0) << 1);
-        }
     }
 
     #[inline(never)]
-    fn hf_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
+    fn hf_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
         &mut self,
         mut rows: CoeffLevelRows<'_>,
         hf: &[u32],
     ) {
         for &entry in hf.iter().rev() {
             let level = self.read_hf_level::<CLASS, LUMA, TCQ>(&mut rows, entry);
-            self.finish::<TCQ, PH>(entry, level);
+            self.finish::<TCQ>(entry, level);
         }
     }
 
     #[allow(clippy::inline_always, reason = "measured: one loop per tool set")]
     #[cfg_attr(target_arch = "x86_64", inline(never))]
     #[cfg_attr(not(target_arch = "x86_64"), inline(always))]
-    fn lf_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
+    fn lf_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
         &mut self,
         mut rows: CoeffLevelRows<'_>,
         lf: &[u32],
     ) {
         for &entry in lf.iter().rev() {
             let level = self.read_lf_level::<CLASS, LUMA, false, TCQ>(&mut rows, entry);
-            self.finish::<TCQ, PH>(entry, level);
+            self.finish::<TCQ>(entry, level);
         }
     }
 
     #[expect(clippy::inline_always, reason = "measured: one loop per tool set")]
     #[inline(always)]
-    fn levels_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
+    fn levels_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
         &mut self,
         rows: &mut CoeffLevelRows<'_>,
         scan: &[u32],
@@ -732,15 +738,15 @@ impl LevelPass<'_, '_> {
         if eob_index == 0 {
             return eob_level;
         }
-        self.finish::<TCQ, PH>(eob_entry, eob_level);
+        self.finish::<TCQ>(eob_entry, eob_level);
         if lf_end < eob_index {
-            self.hf_pass::<CLASS, LUMA, TCQ, PH>(rows.reborrow(), &scan[lf_end..eob_index]);
+            self.hf_pass::<CLASS, LUMA, TCQ>(rows.reborrow(), &scan[lf_end..eob_index]);
         }
         let end = lf_end.min(eob_index);
         if end > 1 {
-            self.lf_pass::<CLASS, LUMA, TCQ, PH>(rows.reborrow(), &scan[1..end]);
+            self.lf_pass::<CLASS, LUMA, TCQ>(rows.reborrow(), &scan[1..end]);
         }
-        if PH && (self.ph >> 1) >= PHTHRESH {
+        if self.parity_hiding && self.nonzero_len >= PHTHRESH {
             let count = if LUMA {
                 5
             } else if CLASS == 0 {
