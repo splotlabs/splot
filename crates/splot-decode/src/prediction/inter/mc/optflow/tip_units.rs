@@ -149,8 +149,8 @@ mc_fns! {
         let [_, (_, sx, sy), _] = super::super::mc_planes(info.pixel_format());
         let chroma = block.has_chroma.then_some((unit_size >> sx, unit_size >> sy));
         match unit_size {
-            8 => pass.run_planes::<false, true>(sink, (8, 8), chroma, program),
-            16 => pass.run_planes::<true, true>(sink, (16, 16), chroma, program),
+            8 => pass.run_planes(sink, (8, 8), chroma, program, [false, true]),
+            16 => pass.run_planes(sink, (16, 16), chroma, program, [true, true]),
             _ => Err(DecodeHeaderStateError::InvalidBlockGeometry.into()),
         }
     };

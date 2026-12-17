@@ -13,15 +13,14 @@ mc_structs! {
 mc_fns! {
     #[expect(clippy::too_many_arguments)]
     #[inline(never)]
-    pub(super) fn predict_fullpel_runs[T: ReconSample](
-        backend: SimdBackend, prediction: &CompoundSubpelPlane<'_, T>, cells: &[MotionCell],
+    pub(super) fn predict_fullpel_runs(
+        backend: SimdBackend, meta: &PlaneMeta, planes: &mut dyn GridPlanesOps, cells: &[MotionCell],
         refine: (&[[MotionVector; 2]], usize, usize), row_index: usize,
         [row, subblock_w, height]: [usize; 3], (sub_x, sub_y): (u32, u32),
         (bit_depth, interp, subblock_area): (splot_recon::BitDepth, InterpolationFilter, Option<(usize, usize)>),
         (implicit_mask, cwp_weight, frame): (bool, i16, (usize, usize)),
-        output: &mut [T], output_stride: usize, mut second: Option<GridPlane<'_, '_, T>>,
     ) -> Result<[u64; 2]> => {
-        let columns = (prediction.block_w / subblock_w).min(64);
+        let columns = (meta.block_w / subblock_w).min(64);
         let row_cells = cells.get(row_index..row_index + columns).unwrap_or_default();
         let cand = |col: usize| refine.0.get((row_index + col) * refine.1);
         let (mut merged, mut start) = ([0u64; 2], 0);
@@ -37,20 +36,12 @@ mc_fns! {
             let col = start * subblock_w;
             if run > 1
                 && let Some(params) = fullpel_rect_params(
-                    prediction, cell, cell_clip_area(refine, cell, row_index + start, subblock_area, (sub_x, sub_y)),
+                    meta, planes, cell, cell_clip_area(refine, cell, row_index + start, subblock_area, (sub_x, sub_y)),
                     [col, row, run * subblock_w, height], (sub_x, sub_y), (bit_depth, interp), (implicit_mask, cwp_weight, frame),
                 )
             {
                 let run_cells = ((1 << run) - 1) << start;
-                let run_plane = |views: &[PlaneSlice<'_, T>; 2], out: &mut [T], stride: usize| {
-                    subpel_predict_block_compound_average_fast_validated_strided_into_with(
-                        backend, &views[0], &params[0], &views[1], &params[1], cwp_weight, out, stride,
-                    )
-                };
-                if run_plane(&prediction.views, &mut output[col..], output_stride)? { merged[0] |= run_cells; }
-                if let Some((views, out, stride)) = &mut second && run_plane(views, &mut out[col..], *stride)? {
-                    merged[1] |= run_cells;
-                }
+                planes.run_fullpel_row(backend, row, col, &params, cwp_weight, run_cells, &mut merged)?;
             }
             start += run;
         }
@@ -62,23 +53,25 @@ mc_fns! {
         None => subblock_area.map(|(w, h)| ClipArea { size: [w, h], centre: cell.base_mvs, shrinks: false }),
     };
 
-    fn fullpel_rect_params[T: ReconSample](
-        prediction: &CompoundSubpelPlane<'_, T>, cell: MotionCell, area: Option<ClipArea>,
+    #[expect(clippy::too_many_arguments)]
+    fn fullpel_rect_params(
+        meta: &PlaneMeta, planes: &dyn GridPlanesOps, cell: MotionCell, area: Option<ClipArea>,
         [col, row, width, height]: [usize; 4], (sx, sy): (u32, u32),
         (bit_depth, interp): (splot_recon::BitDepth, InterpolationFilter),
         (implicit_mask, cwp_weight, frame): (bool, i16, (usize, usize)),
     ) -> Option<[SubpelPredictParams; 2]> => {
         if !fullpel_motion(cell.mvs, sx, sy) { return None; }
-        let origin = [(prediction.plane_x + col) as i32, (prediction.plane_y + row) as i32];
+        let origin = [(meta.plane_x + col) as i32, (meta.plane_y + row) as i32];
         let scalings: [PlaneScaling; 2] = core::array::from_fn(|r| {
-            prediction.scalings[r].with_prescaled_mv(origin[0], origin[1], cell.mvs[r][0], cell.mvs[r][1], sx, sy)
+            meta.scalings[r].with_prescaled_mv(origin[0], origin[1], cell.mvs[r][0], cell.mvs[r][1], sx, sy)
         });
-        if !super::compound_average_weights_are_uniform(implicit_mask, cwp_weight, width, height, prediction.scalings, scalings, frame) {
+        if !super::compound_average_weights_are_uniform(implicit_mask, cwp_weight, width, height, meta.scalings, scalings, frame) {
             return None;
         }
-        let (block, rect, extent) = ([prediction.block_w, prediction.block_h], [col, row], [width, height]);
+        let (block, rect, extent) = ([meta.block_w, meta.block_h], [col, row], [width, height]);
+        let view_sizes = planes.primary_view_sizes();
         let params = |r: usize| -> Option<SubpelPredictParams> {
-            let (plane, view) = (&prediction.scalings[r], &prediction.views[r]);
+            let (plane, (vw, vh)) = (&meta.scalings[r], view_sizes[r]);
             let start = [scalings[r].start_x, scalings[r].start_y];
             let mut bounds = [0, 0, plane.last_x, plane.last_y];
             if let Some(area) = area {
@@ -86,7 +79,7 @@ mc_fns! {
                 let size = [0, 1].map(|a| if area.shrinks { area.size[a].min(block[a] - (rect[a] - offsets[a])) } else { area.size[a] });
                 let ab = super::refinemv::unscaled_area_bounds([0, 1].map(|a| (origin[a] - offsets[a] as i32) << 4), size, area.centre[r], [sx, sy], plane);
                 let ab = [ab.first_x, ab.first_y, ab.last_x, ab.last_y];
-                let last = [plane.last_x.min(view.width() as i32 - 1), plane.last_y.min(view.height() as i32 - 1)];
+                let last = [plane.last_x.min(vw as i32 - 1), plane.last_y.min(vh as i32 - 1)];
                 for a in 0..2 {
                     let (off, ext) = (offsets[a], extent[a]);
                     let (first, end) = ((start[a] >> 10) - off as i32, (start[a] >> 10) + ext as i32 - 1);
@@ -95,7 +88,7 @@ mc_fns! {
                         (bounds[a], bounds[a + 2]) = (ab[a], ab[a + 2]);
                     } else if size[a] != area.size[a] || area.shrinks && rect[a] - off + touched > block[a]
                         || first < ab[a] || first + size[a] as i32 - 1 > ab[a + 2]
-                        || end > last[a] || a == 1 && view.readable_row(end as usize).is_none()
+                        || end > last[a] || a == 1 && !planes.primary_has_readable_row(r, end as usize)
                     {
                         return None;
                     }
@@ -109,8 +102,8 @@ mc_fns! {
         Some([params(0)?, params(1)?])
     };
 
-    pub(super) fn uniform_fullpel_params[T: ReconSample](
-        prediction: &CompoundSubpelPlane<'_, T>, cells: &[MotionCell],
+    pub(super) fn uniform_fullpel_params(
+        meta: &PlaneMeta, planes: &dyn GridPlanesOps, cells: &[MotionCell],
         refine: (&[[MotionVector; 2]], usize, usize), sub: (u32, u32),
         (bit_depth, interp, subblock_area): (splot_recon::BitDepth, InterpolationFilter, Option<(usize, usize)>),
         weights: (bool, i16, (usize, usize)),
@@ -118,6 +111,6 @@ mc_fns! {
         let cell = *cells.first()?;
         let cands = refine.0.get(..cells.len() * refine.1)?;
         if cells.iter().any(|o| *o != cell) || cands.iter().any(|o| *o != cands[0]) { return None; }
-        fullpel_rect_params(prediction, cell, cell_clip_area(refine, cell, 0, subblock_area, sub), [0, 0, prediction.block_w, prediction.block_h], sub, (bit_depth, interp), weights)
+        fullpel_rect_params(meta, planes, cell, cell_clip_area(refine, cell, 0, subblock_area, sub), [0, 0, meta.block_w, meta.block_h], sub, (bit_depth, interp), weights)
     };
 }

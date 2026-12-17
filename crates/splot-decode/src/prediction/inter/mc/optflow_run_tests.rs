@@ -106,7 +106,7 @@ test_fns! {
                     let block = comp_block(&refs, rect, cand, InterpolationFilter::EightTap, CompoundBlend::default()).into_compound().unwrap();
                     let pred = super::super::compound_subpel_plane(&block, PlaneId::Y, 0, 0, ByteOffset::new(0)).unwrap();
                     let rslice = if refine { (core::slice::from_ref(&cand), 0, 16) } else { (&[][..], 0, 0) };
-                    let params = uniform_fullpel_params(&pred, &ucells, rslice, (0, 0), (bd, InterpolationFilter::EightTap, (unit == 8).then_some((8, 8))), (false, CWP_EQUAL, (WIDTH, HEIGHT)));
+                    let params = uniform_fullpel_params(&PlaneMeta { plane_x: pred.plane_x, plane_y: pred.plane_y, block_w: pred.block_w, block_h: pred.block_h, scalings: pred.scalings }, &TypedGridPlanes { views: [Some(&pred.views), None], outputs: [(&mut [][..], 0), (&mut [][..], 0)] }, &ucells, rslice, (0, 0), (bd, InterpolationFilter::EightTap, (unit == 8).then_some((8, 8))), (false, CWP_EQUAL, (WIDTH, HEIGHT)));
                     if cand == cands[0] && rect.luma_y == 8 && rect.luma_w == 32 {
                         assert_eq!(params.is_none(), delta[1] == 96 && (refine || unit == 8));
                     }

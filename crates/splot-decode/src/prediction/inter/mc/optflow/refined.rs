@@ -160,7 +160,7 @@ mc_fns! {
         let luma_cell = if refine_only { (uw, uh) } else { (units.unit_size, units.unit_size) };
         let [_, (_, sx, sy), _] = super::super::mc_planes(info.pixel_format());
         let chroma = block.has_chroma.then(|| if refine_only { (uw >> sx, uh >> sy) } else { ((units.unit_size >> sx).max(4), (units.unit_size >> sy).max(4)) });
-        pass.run_planes::<true, false>(sink, luma_cell, chroma, program)
+        pass.run_planes(sink, luma_cell, chroma, program, [true, false])
     };
 }
 
