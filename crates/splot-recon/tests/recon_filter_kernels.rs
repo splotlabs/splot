@@ -94,6 +94,8 @@ fn run_case<T: ReconSample + SummedSample>(
         );
         let src = if is_u8 {
             KernelSource::Composite
+        } else if kind == "avx2" {
+            KernelSource::NativeSimd("avx2")
         } else {
             KernelSource::generic(kind)
         };
