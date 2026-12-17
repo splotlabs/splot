@@ -10,7 +10,7 @@
 //! of SADs wrap in `u32` on both paths.
 
 use fearless_simd::{
-    Bytes as _, Level, Simd, SimdBase, SimdCombine as _, SimdIntWiden as _, SimdMask as _,
+    Bytes as _, Level, Simd, SimdBase, SimdCombine as _, SimdInt, SimdIntWiden as _, SimdMask as _,
     SimdNarrow as _, SimdSplit as _, SimdWiden as _, dispatch, u8x16, u16x16, u32x4, u64x2,
 };
 
@@ -129,10 +129,10 @@ pub(super) fn sad8x8_x4_simd(
     });
 }
 
-/// The per-column `|d|` sums over eight rows of a strip at `(x, y)` as wide
-/// as the lanes `load` widens, one accumulator per position.
+/// Sum absolute differences by column over eight rows, once per position.
+/// Each input is a widened byte, so the signed difference fits in `i16`.
 #[inline]
-fn row_sads<S: Simd, V: SimdBase<S, Element = u16>>(
+fn row_sads<S: Simd, V: SimdInt<S, Element = u16, Unsigned = V>>(
     simd: S,
     load: impl Fn(&[u8]) -> V,
     (src, src_stride): (&[u8], usize),
@@ -145,7 +145,7 @@ fn row_sads<S: Simd, V: SimdBase<S, Element = u16>>(
         let candidates = &refs[row * ref_stride + x..];
         for (lane, acc) in acc.iter_mut().enumerate() {
             let candidate = load(&candidates[lane..]);
-            *acc += source.max(candidate) - source.min(candidate);
+            *acc += (source - candidate).cast_signed().unsigned_abs();
         }
     }
     acc
