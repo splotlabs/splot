@@ -344,13 +344,15 @@ fn decode_ordinary_pass(
     let (qstate, quant_end, is_hidden) = result?;
     state.commit_block(lines, qstate.cul_level(), qstate.dc_category());
     #[cfg(feature = "block-evidence")]
-    let quant_end = OrdinaryTransformCoefficients {
+    return Ok(OrdinaryTransformCoefficients {
         quant_end,
         dc_parity_hidden: is_hidden,
-    };
+    });
     #[cfg(not(feature = "block-evidence"))]
-    let _ = is_hidden;
-    Ok(quant_end)
+    {
+        let _ = is_hidden;
+        Ok(quant_end)
+    }
 }
 
 struct Block<'a> {
@@ -430,24 +432,21 @@ fn read_eob_base<const LUMA: bool>(
     ctx: usize,
     lf: bool,
 ) -> u32 {
-    #[cfg(feature = "block-evidence")]
-    {
-        let (key, fields, args) = match (LUMA, lf) {
-            (true, true) => (
-                "coeff_base_lf_eob",
-                "tx_size_ctx,ctx",
-                [rows.tx_size as u16, ctx as u16, 0],
-            ),
-            (true, false) => (
-                "coeff_base_eob",
-                "tx_size_ctx,ctx",
-                [rows.tx_size as u16, ctx as u16, 0],
-            ),
-            (false, true) => ("coeff_base_lf_eob_uv", "ctx", [ctx as u16, 0, 0]),
-            (false, false) => ("coeff_base_eob_uv", "ctx", [ctx as u16, 0, 0]),
-        };
-        annotate!(symbols, key, fields, args);
-    }
+    annotate!(
+        symbols,
+        match (LUMA, lf) {
+            (true, true) => "coeff_base_lf_eob",
+            (true, false) => "coeff_base_eob",
+            (false, true) => "coeff_base_lf_eob_uv",
+            (false, false) => "coeff_base_eob_uv",
+        },
+        if LUMA { "tx_size_ctx,ctx" } else { "ctx" },
+        if LUMA {
+            [rows.tx_size as u16, ctx as u16, 0]
+        } else {
+            [ctx as u16, 0, 0]
+        }
+    );
     match (LUMA, lf) {
         (true, true) => symbols.read_trusted(row_at(rows.base_lf_eob(), ctx)),
         (true, false) => symbols.read_trusted(row_at(rows.base_eob(), ctx)),
@@ -515,12 +514,11 @@ impl LevelPass<'_, '_> {
             "ctx",
             [ctx as u16, 0, 0]
         );
-        let row = match (LUMA, LF) {
+        self.symbols.read_trusted(match (LUMA, LF) {
             (false, _) => row_at(rows.cdf.coeff_br_uv(), ctx),
             (true, true) => row_at(rows.cdf.coeff_br_lf(), ctx),
             (true, false) => row_at(rows.cdf.coeff_br(), ctx),
-        };
-        self.symbols.read_trusted(row)
+        })
     }
 
     fn add_eob_range<const CLASS: usize, const LUMA: bool, const LF: bool>(
