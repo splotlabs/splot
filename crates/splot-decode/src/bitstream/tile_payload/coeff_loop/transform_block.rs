@@ -505,12 +505,16 @@ impl LevelPass<'_, '_> {
         rows: &mut CoeffLevelRows<'_>,
         ctx: usize,
     ) -> u32 {
-        let key = match (LUMA, LF) {
-            (false, _) => "coeff_br_uv",
-            (true, true) => "coeff_br_lf",
-            (true, false) => "coeff_br",
-        };
-        annotate!(self.symbols, key, "ctx", [ctx as u16, 0, 0]);
+        annotate!(
+            self.symbols,
+            match (LUMA, LF) {
+                (false, _) => "coeff_br_uv",
+                (true, true) => "coeff_br_lf",
+                (true, false) => "coeff_br",
+            },
+            "ctx",
+            [ctx as u16, 0, 0]
+        );
         let row = match (LUMA, LF) {
             (false, _) => row_at(rows.cdf.coeff_br_uv(), ctx),
             (true, true) => row_at(rows.cdf.coeff_br_lf(), ctx),
