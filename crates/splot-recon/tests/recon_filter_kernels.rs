@@ -59,7 +59,11 @@ fn run_case<T: ReconSample + SummedSample>(
         );
         let imp = format!("sample.sum.{kind}");
         let fp = fingerprint(input.iter().flat_map(|s| s.to_u16().to_le_bytes()));
-        let fix = mk_fixture(sel, &label, &desc, fp, &imp, KernelSource::generic(kind));
+        let source = match kind {
+            "avx2" if size_of::<T>() == 2 => KernelSource::NativeSimd("avx2"),
+            isa => KernelSource::generic(isa),
+        };
+        let fix = mk_fixture(sel, &label, &desc, fp, &imp, source);
         let mut sum = 0u32;
         checked_case(
             &label,
