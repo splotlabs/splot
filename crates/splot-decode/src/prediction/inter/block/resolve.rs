@@ -302,13 +302,13 @@ inter_fns! {
             resolved.warp_params = [None, None];
         }
     };
-    /// Resolves one parsed inter leaf: § 7.12 stack, warp models, motion-plane publication and bank maintenance, in the fused walk's order.
-    pub fn resolve_inter_block(block: &MvBlockContext, syntax: &InterBlockSyntax, leaf: u32, state: &mut MvResolutionState<'_>) -> Result<ResolvedInterBlock> => {
+    /// Resolves one parsed inter leaf: § 7.12 stack, warp models, motion-plane publication and bank maintenance, in the fused walk's order, and hands the motion to `finish`.
+    pub fn resolve_inter_block[R](block: &MvBlockContext, syntax: &InterBlockSyntax, leaf: u32, state: &mut MvResolutionState<'_>, finish: impl FnOnce(ResolvedInterBlock, &MvResolutionState<'_>) -> R) -> Result<R> => {
         let resolved = match &syntax.motion {
             InterMotionSyntax::Single(s) => resolve_single(block, syntax, s, state),
             InterMotionSyntax::Warp(w) => resolve_warp(block, syntax, w, state)?,
             InterMotionSyntax::Compound(c) => resolve_compound(block, syntax, c, state)?,
-            InterMotionSyntax::Bru => return Ok(resolve_bru(block, syntax, leaf, state)),
+            InterMotionSyntax::Bru => return Ok(finish(resolve_bru(block, syntax, leaf, state), state)),
         };
         let (stored_warp, global_mv) = match &syntax.motion {
             InterMotionSyntax::Single(s) => (None, [!s.tip_ref && s.mode == SINGLE_MODE_GLOBALMV && is_global_mv_candidate(state.core, block.ref_frame0, block.bw4, block.bh4), false]),
@@ -329,7 +329,7 @@ inter_fns! {
         if let Some(bank) = state.ref_mv_bank.as_mut() {
             bank.update_for_block(block.ref_frame0, block.ref_frame1, resolved.mv[0], block.ref_frame1.map(|_| resolved.mv[1]), resolved.blend.cwp_weight(), block.mi_row, block.mi_col, block.bw4, block.bh4, block.sb_h4);
         }
-        Ok(resolved)
+        Ok(finish(resolved, state))
     };
     #[cold]
     #[inline(never)]

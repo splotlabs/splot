@@ -132,7 +132,8 @@ pub(crate) trait LeafDecoder<'payload> {
         symbols: &mut SymbolDecoder<'payload>,
         frontier: &DecodeBlockFrontier,
         neighbours: LeafNeighbours<'_>,
-    ) -> Result<(GeneralIntraLeafMode, Self::Command), Self::Error>;
+        leaf_mode: &mut GeneralIntraLeafMode,
+    ) -> Result<Self::Command, Self::Error>;
     #[inline]
     fn wants_out_of_frame_partitions(&self) -> bool {
         false
@@ -164,8 +165,11 @@ where
         s: &mut SymbolDecoder<'p>,
         f: &DecodeBlockFrontier,
         n: LeafNeighbours<'_>,
-    ) -> Result<(GeneralIntraLeafMode, C), Err> {
-        self(w, s, f, n)
+        leaf_mode: &mut GeneralIntraLeafMode,
+    ) -> Result<C, Err> {
+        let (mode, command) = self(w, s, f, n)?;
+        *leaf_mode = mode;
+        Ok(command)
     }
 }
 
@@ -487,7 +491,8 @@ where
         ev.record_terminal_partition(call, hooks.evidence_parent);
         hooks.on_leaf.set_evidence_parent(hooks.evidence_parent);
     }
-    let (leaf_mode, cmd) = hooks
+    let mut leaf_mode = GeneralIntraLeafMode::no_luma_mode();
+    let cmd = hooks
         .on_leaf
         .decode_leaf(
             hooks.work_unit,
@@ -497,6 +502,7 @@ where
                 edges: hooks.mi_size_state,
                 collocated: &walker.intra_facts,
             },
+            &mut leaf_mode,
         )
         .map_err(|e| Box::new(GeneralIntraTreeWalkError::Leaf(e)))?;
     publish_intra_leaf_state(
@@ -603,7 +609,10 @@ impl TreeWalker<SymbolDecoder<'_>> {
         } else if self.bru_mode != BRU_ACTIVE {
             P::None
         } else {
-            let (pc, sc) = partition_context_inputs(node, self.tile_bounds, mi_size_state)?;
+            let Some((pc, sc)) = partition_context_inputs(node, self.tile_bounds, mi_size_state)
+            else {
+                return Err(partition_context_error(node));
+            };
             super::partition::read_partition_symbols(
                 facts.read_partition_decision_input(pc, sc),
                 cdfs,
@@ -700,7 +709,8 @@ pub(super) fn read_frontier_partition_decision(
 ) -> Res<P> {
     let facts =
         PartitionDecisionMemo::default().facts(partition_allowed_input(call, &frame, forced)?)?;
-    let (pc, sc) = partition_context_inputs(call, tb, ctx)?;
+    let (pc, sc) =
+        partition_context_inputs(call, tb, ctx).ok_or_else(|| partition_context_error(call))?;
     Ok(super::partition::read_partition_decision(
         facts.read_partition_decision_input(pc, sc),
         cdfs,
@@ -717,16 +727,15 @@ crate_getters! {
             f.max_pb_aspect_ratio, call.has_chroma(), call.chroma_offset(), f.num_planes, forced,
         )?)
     }
-    pub fn partition_context_inputs(call: TilePartitionCall, tb: TilePartitionBounds, mi: &TileMiSizeState) -> Res<(PartitionContextInput, SquareSplitContextInput)> {
+    pub fn partition_context_inputs(call: TilePartitionCall, tb: TilePartitionBounds, mi: &TileMiSizeState) -> Option<(PartitionContextInput, SquareSplitContextInput)> {
         let plane = partition_cdf_plane(call.tree_type);
-        let Some(n) = mi.partition_neighbours(plane, call.r(), call.c(), call.b_size.num_4x4_high() >> 1, call.b_size.num_4x4_wide() >> 1) else {
-            return Err(E::CoordinateOverflow { coordinate: "partition context line", base: call.r(), offset: call.c() });
-        };
-        Ok((
+        let n = mi.partition_neighbours(plane, call.r(), call.c(), call.b_size.num_4x4_high() >> 1, call.b_size.num_4x4_wide() >> 1)?;
+        Some((
             PartitionContextInput::from_neighbours(call.b_size, plane, n.left, n.above),
             SquareSplitContextInput::from_neighbours(call.b_size, tb.avail_u(call).then_some(n.luma_above), tb.avail_l(call).then_some(n.luma_left)),
         ))
     }
+    pub fn partition_context_error(call: TilePartitionCall) -> E => E::CoordinateOverflow { coordinate: "partition context line", base: call.r(), offset: call.c() };
     pub(super) const fn partition_cdf_plane(tree_type: T) -> usize => matches!(tree_type, T::ChromaPart) as usize;
     pub fn is_intra_sdp_shared_root(frame: &TilePartitionFrameFacts, call: TilePartitionCall) -> bool => frame.enable_sdp && frame.frame_is_intra && call.tree_type == T::Shared && call.b_size.index() == BLOCK_64X64;
     pub(crate) fn extended_sdp_allowed_for_child(frame: &TilePartitionFrameFacts, call: TilePartitionCall, part: P, sub: BlockSize) -> bool =>

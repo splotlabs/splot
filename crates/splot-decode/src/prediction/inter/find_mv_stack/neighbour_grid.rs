@@ -874,14 +874,14 @@ impl NeighbourMvGrid {
         {
             return;
         }
-        let [splat0, splat1] = values.splat_warp;
+        let [splat0, splat1] = &values.splat_warp;
         let has_models = splat0.is_some() || splat1.is_some() || values.stored_warp.is_some();
         let mut model_bits = 0u8;
         let models = if has_models {
             let base = self.planes.models.len();
             let needed = usize::from(splat0.is_some())
                 + usize::from(splat1.is_some())
-                + usize::from(values.stored_warp.is_some() && values.stored_warp != splat0);
+                + usize::from(values.stored_warp.is_some() && values.stored_warp != *splat0);
             if base
                 .checked_add(needed)
                 .is_none_or(|end| end > LeafRecord::MAX_MODELS + 1)
@@ -890,16 +890,16 @@ impl NeighbourMvGrid {
             }
             for (bit, model) in [(LeafRecord::SPLAT0, splat0), (LeafRecord::SPLAT1, splat1)] {
                 if let Some(params) = model {
-                    self.planes.models.push(params);
+                    self.planes.models.push(*params);
                     model_bits |= bit;
                 }
             }
-            match values.stored_warp {
-                Some(params) if splat0 == Some(params) => {
+            match &values.stored_warp {
+                Some(params) if splat0.as_ref() == Some(params) => {
                     model_bits |= LeafRecord::STORED_IS_SPLAT0;
                 }
                 Some(params) => {
-                    self.planes.models.push(params);
+                    self.planes.models.push(*params);
                     model_bits |= LeafRecord::STORED_OWN;
                 }
                 None => {}

@@ -227,7 +227,8 @@ impl<'payload> crate::bitstream::tile_payload::LeafDecoder<'payload>
         symbols: &mut SymbolDecoder<'payload>,
         frontier: &DecodeBlockFrontier,
         neighbours: crate::bitstream::tile_payload::LeafNeighbours<'_>,
-    ) -> Result<(crate::bitstream::tile_payload::GeneralIntraLeafMode, ())> {
+        leaf_mode: &mut crate::bitstream::tile_payload::GeneralIntraLeafMode,
+    ) -> Result<()> {
         #[cfg(test)]
         crate::prediction::inter::find_mv_stack::neighbour_state_tests::observe_leaf(
             frontier,
@@ -244,7 +245,7 @@ impl<'payload> crate::bitstream::tile_payload::LeafDecoder<'payload>
         let mut parse_leaf = |work_unit: &mut DecodeTileWorkUnit,
                               symbols: &mut SymbolDecoder<'_>| {
             if frontier.bru_active() {
-                decode_block(work_unit, symbols, frontier, self, neighbours)
+                decode_block(work_unit, symbols, frontier, self, neighbours, leaf_mode)
             } else {
                 super::bru::decode_bru_leaf(work_unit, symbols, frontier, self)
             }
@@ -268,16 +269,16 @@ impl<'payload> crate::bitstream::tile_payload::LeafDecoder<'payload>
         };
         #[cfg(not(feature = "block-evidence"))]
         let leaf = if frontier.bru_active() {
-            decode_block(work_unit, symbols, frontier, self, neighbours)
+            decode_block(work_unit, symbols, frontier, self, neighbours, leaf_mode)
         } else {
             super::bru::decode_bru_leaf(work_unit, symbols, frontier, self)
         };
-        let leaf = leaf?;
+        leaf?;
         #[cfg(feature = "block-evidence")]
         if let Some(evidence) = self.evidence(work_unit.tile_num() as usize) {
             evidence::observe_leaf(evidence, self, frontier);
         }
-        Ok((leaf, ()))
+        Ok(())
     }
 
     #[cfg(feature = "block-evidence")]

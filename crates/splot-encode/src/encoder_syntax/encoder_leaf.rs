@@ -923,7 +923,7 @@ impl EncoderInterTile {
             syntax.flag_syntax(block.ref_frame0),
         );
         let resolved = self.with_resolution_state(&block, |state| {
-            resolve_inter_block(&block, &syntax, leaf, state)
+            resolve_inter_block(&block, &syntax, leaf, state, |resolved, _| resolved)
         })?;
         let refined = match syntax.motion {
             InterMotionSyntax::Compound(compound)

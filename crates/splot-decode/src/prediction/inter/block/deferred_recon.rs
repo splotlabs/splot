@@ -158,16 +158,18 @@ impl InterReconCommand {
                 sb_h4: state.sb_h4, ref_frame0: placed.block.ref_frame0, ref_frame1: placed.block.ref_frame1,
                 mi_rows: state.mi_rows, mi_cols: state.mi_cols,
             };
-            let mut resolved = resolve_inter_block(&block, syntax, *leaf, state)?;
-            predict_by_translation_under_integer_mv(syntax, state.core, &mut resolved);
-            #[cfg(feature = "block-evidence")]
-            if let Some(evidence) = &state.evidence {
-                evidence.record_motion(
-                    BlockEvidenceTree::Shared, placed.luma_x(), placed.luma_y(), placed.luma_w(), placed.luma_h(),
-                    inter_motion_evidence(&self.kind, &resolved, placed.block.optflow_distances.is_some()),
-                );
-            }
-            resolved.apply(&mut self.placed.block);
+            resolve_inter_block(&block, syntax, *leaf, state, |mut resolved, state| {
+                predict_by_translation_under_integer_mv(syntax, state.core, &mut resolved);
+                #[cfg(feature = "block-evidence")]
+                if let Some(evidence) = &state.evidence {
+                    let placed = &self.placed;
+                    evidence.record_motion(
+                        BlockEvidenceTree::Shared, placed.luma_x(), placed.luma_y(), placed.luma_w(), placed.luma_h(),
+                        inter_motion_evidence(&self.kind, &resolved, placed.block.optflow_distances.is_some()),
+                    );
+                }
+                resolved.apply(&mut self.placed.block);
+            })?;
             self.pending = None;
             Ok(())
         };

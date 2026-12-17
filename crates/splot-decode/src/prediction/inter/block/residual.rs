@@ -186,8 +186,9 @@ impl InterResidualReader<'_, '_> {
         };
         fn read_luma_block(&mut self, row: usize, col: usize, tx_size: usize, tx_fills_block: bool) -> Result<()> => {
             let coeffs = self.read_plane(&PlaneCoeffBlock { x: col * MI_SIZE, y: row * MI_SIZE, tx_fills_block, ..self.plane_block(0, tx_size) })?;
-            if self.frontier.has_chroma { self.luma_tx_types.update(row, col, tx_size, coeffs.plane_tx_type())?; }
-            push_inter_residual_block(self.blocks, ReconPlaneId::Y, col, row, tx_size, coeffs).map(drop)
+            let index = push_inter_residual_block(self.blocks, ReconPlaneId::Y, col, row, tx_size, coeffs)?;
+            if self.frontier.has_chroma { self.luma_tx_types.update(row, col, tx_size, self.blocks[index].coeffs.plane_tx_type())?; }
+            Ok(())
         };
         fn read_chroma_group(&mut self, mi_size_chunk: BlockSize, chunk: (usize, usize), lossless_luma_tx_size: Option<usize>) -> Result<()> => {
             let (frontier, sub, lossless) = (self.frontier, self.chroma.subsampling(), lossless_luma_tx_size.is_some());

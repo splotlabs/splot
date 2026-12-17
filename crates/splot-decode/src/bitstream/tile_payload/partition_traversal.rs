@@ -43,8 +43,8 @@ pub use tree_walk::{
     GeneralIntraTreeWalkError, INTRA_REGION, LeafNeighbours, MIXED_REGION, SdpPartitionState,
     TileTraversalStorage, decode_block_frontier, decode_block_part, extended_sdp_chroma_call,
     intra_region_context, is_intra_sdp_shared_root, partition_allowed_input,
-    partition_context_inputs, should_read_extended_sdp_region_type, updated_chroma_offset,
-    valid_subsize, visit_bridge_partition_leaves,
+    partition_context_error, partition_context_inputs, should_read_extended_sdp_region_type,
+    updated_chroma_offset, valid_subsize, visit_bridge_partition_leaves,
 };
 #[cfg(test)]
 use tree_walk::{

@@ -609,18 +609,13 @@ pub fn block_neighbour_ctx(
     let cells = grid.immediate_flags(block.mi_row, block.mi_col, block.bw4, block.bh4);
     let present = (0..4).fold(0u32, |mask, i| mask | u32::from(cells[i].is_present()) << i);
     let first_two = |mask: u32| {
-        let rest = mask & mask.wrapping_sub(1);
-        let pick = |m: u32| {
-            if m == 0 {
-                ABSENT_NEIGHBOUR_FLAGS
-            } else {
-                cells[m.trailing_zeros() as usize & 3]
+        let mut found = [ABSENT_NEIGHBOUR_FLAGS; 2];
+        for i in (0..4).rev() {
+            if mask >> i & 1 != 0 {
+                found = [cells[i], found[0]];
             }
-        };
-        (
-            [pick(mask), pick(rest)],
-            (mask.count_ones() as usize).min(2),
-        )
+        }
+        (found, (mask.count_ones() as usize).min(2))
     };
     let (buf, num_buf) = first_two(present);
     let (npos_cells, npos_count) = if block.is_sb_border() {
