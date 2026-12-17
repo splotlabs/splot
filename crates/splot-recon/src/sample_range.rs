@@ -80,13 +80,13 @@ fn u16_peak_exceeds<S: Simd>(simd: S, samples: &[u16], max: u16) -> bool {
         .last_chunk::<16>()
         .copied()
         .unwrap_or_else(|| overlapped(samples));
-    let peak = samples
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .fold(u16x16::from_slice(simd, &tail), |p, c| {
-            p.max(u16x16::from_slice(simd, c))
-        });
+    let (chunks, _) = samples.as_chunks::<16>();
+    let peak = chunks.iter().fold(u16x16::from_slice(simd, &tail), |p, c| {
+        p.max(u16x16::from_slice(simd, c))
+    });
+    if cfg!(target_arch = "aarch64") {
+        return simd.reduce_max_u16x16(peak) > max;
+    }
     simd.any_true_mask16x16(peak.simd_gt(u16x16::splat(simd, max)))
 }
 
