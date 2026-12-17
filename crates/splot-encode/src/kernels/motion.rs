@@ -95,6 +95,60 @@ pub(super) fn sad8x8_x4_simd(
         out.fill([u32::MAX; WAYS]);
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = Level::baseline().as_avx2() {
+        use core::arch::x86_64::*;
+        fearless_simd::kernel!(
+            /// Each 128-bit half scores a separate offset. The two qwords within it score adjacent blocks.
+            #[inline]
+            fn grid(
+                t: Avx2,
+                source: (&[u8], usize),
+                reference: (&[u8], usize),
+                cols: usize,
+                out: &mut [[u32; WAYS]],
+            ) {
+                let (src, ss) = source;
+                let (refs, rs) = reference;
+                for (y, scores) in out.chunks_exact_mut(cols).enumerate() {
+                    for (x, pair) in scores.chunks_mut(2).enumerate() {
+                        let read = |row: &[u8]| {
+                            if pair.len() == 2 {
+                                __m128i::from(u8x16::from_slice(t, &row[..16]))
+                            } else {
+                                _mm_cvtsi64_si128(i64::from_le_bytes(
+                                    *row.first_chunk().unwrap_or(&[0; 8]),
+                                ))
+                            }
+                        };
+                        let mut sums = [_mm256_setzero_si256(); WAYS / 2];
+                        for row in y * 8..y * 8 + 8 {
+                            let s = _mm256_broadcastsi128_si256(read(&src[row * ss + x * 16..]));
+                            let window = &refs[row * rs + x * 16..];
+                            for (i, sum) in sums.iter_mut().enumerate() {
+                                let candidates = _mm256_set_m128i(
+                                    read(&window[i * 2 + 1..]),
+                                    read(&window[i * 2..]),
+                                );
+                                *sum = _mm256_add_epi64(*sum, _mm256_sad_epu8(s, candidates));
+                            }
+                        }
+                        for (i, sum) in sums.into_iter().enumerate() {
+                            let lo = _mm256_castsi256_si128(sum);
+                            let hi = _mm256_extracti128_si256::<1>(sum);
+                            pair[0][i * 2] = _mm_cvtsi128_si32(lo) as u32;
+                            pair[0][i * 2 + 1] = _mm_cvtsi128_si32(hi) as u32;
+                            if let Some(right) = pair.get_mut(1) {
+                                right[i * 2] = _mm_extract_epi32::<2>(lo) as u32;
+                                right[i * 2 + 1] = _mm_extract_epi32::<2>(hi) as u32;
+                            }
+                        }
+                    }
+                }
+            }
+        );
+        return grid(t, (src, src_stride), (refs, ref_stride), cols, out);
+    }
     dispatch!(Level::baseline(), simd => {
         let wide = |row: &[u8]| {
             let (lo, hi) = u8x16::from_slice(simd, &row[..16]).widen();
