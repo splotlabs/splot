@@ -161,6 +161,25 @@ fn mask_moments_kernel<S: Simd>(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+fearless_simd::kernel!(
+    #[inline(always)]
+    fn accumulate_moment(t: Neon, sum: [i64; 4], a: [i32; 8], b: [i32; 8]) -> [i64; 4] {
+        use core::arch::aarch64::{vget_low_s32, vmlal_high_s32, vmlal_s32};
+        use fearless_simd::{Neon, SimdFrom as _, i32x4, i64x2};
+
+        let add = |z: i64x2<Neon>, x: i32x4<Neon>, y: i32x4<Neon>| {
+            let (x, y) = (x.into(), y.into());
+            let lo = vmlal_s32(z.into(), vget_low_s32(x), vget_low_s32(y));
+            i64x2::simd_from(t, vmlal_high_s32(lo, x, y))
+        };
+        let (s0, s1) = i64x4::load_array(t, sum).split();
+        let (a0, a1) = i32x8::load_array(t, a).split();
+        let (b0, b1) = i32x8::load_array(t, b).split();
+        add(s0, a0, b0).combine(add(s1, a1, b1)).to_array()
+    }
+);
+
 #[inline]
 pub(super) fn mask_moments_generic<S: Simd>(
     simd: S,
@@ -173,11 +192,14 @@ pub(super) fn mask_moments_generic<S: Simd>(
     let mut add = |m: u16x8<S>, d: i32x8<S>, e: i32x8<S>, keep: i32x8<S>| {
         let (low, high) = m.widen();
         let m = low.combine(high).bitcast::<i32x8<S>>() & keep;
-        for (acc, (lo, hi)) in acc.iter_mut().zip([
-            m.widening_mul(d),
-            m.widening_mul(e),
-            (m * m).widening_mul(e),
-        ]) {
+        for (acc, (a, b)) in acc.iter_mut().zip([(m, d), (m, e), (m * m, e)]) {
+            #[cfg(target_arch = "aarch64")]
+            if let Some(neon) = simd.level().as_neon() {
+                let lanes = accumulate_moment(neon, acc.to_array(), a.to_array(), b.to_array());
+                *acc = i64x4::load_array(simd, lanes);
+                continue;
+            }
+            let (lo, hi) = a.widening_mul(b);
             *acc += lo + hi;
         }
     };
