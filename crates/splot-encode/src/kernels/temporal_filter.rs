@@ -151,6 +151,30 @@ pub(crate) fn normalize_simd(accum: &[u32], count: u32, out: &mut [u16]) {
 )]
 #[inline(always)]
 fn quotients<S: Simd>(sums: u32x8<S>, half: u64, divisor: f64) -> u16x8<S> {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = sums.simd.level().as_avx2() {
+        use core::arch::x86_64::*;
+        use fearless_simd::SimdInto;
+        fearless_simd::kernel!(
+            /// A sign-bit flip subtracts 2^31 from each unsigned input. Add it back with the rounding term.
+            #[inline]
+            fn normalize8(_t: Avx2, x: __m256i, half: u64, divisor: f64) -> __m128i {
+                let bias = _mm256_set1_pd(f64::from(1u32 << 31) + half as f64);
+                let convert = |s| {
+                    let signed = _mm_xor_si128(s, _mm_set1_epi32(i32::MIN));
+                    let num = _mm256_add_pd(_mm256_cvtepi32_pd(signed), bias);
+                    let q = _mm256_div_pd(num, _mm256_set1_pd(divisor));
+                    let clipped = _mm256_min_pd(q, _mm256_set1_pd(f64::from(u16::MAX)));
+                    _mm256_cvttpd_epi32(clipped)
+                };
+                _mm_packus_epi32(
+                    convert(_mm256_castsi256_si128(x)),
+                    convert(_mm256_extracti128_si256::<1>(x)),
+                )
+            }
+        );
+        return normalize8(t, sums.into(), half, divisor).simd_into(sums.simd);
+    }
     let quotient = |sums: u64x4<S>| {
         let quotient = (f64x4::float_from(sums + half) / divisor).min(f64::from(u16::MAX));
         u64x4::truncate_from(quotient)
