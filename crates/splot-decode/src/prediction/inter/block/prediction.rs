@@ -13,7 +13,7 @@ inter_fns! {
 
     /// `block` placed at its leaf in a tile that starts at 4x4 position `(row, col)`.
     #[inline]
-    pub fn placed_inter_block_at[B](frontier: &DecodeBlockFrontier, (tile_row_start, tile_col_start): (usize, usize), (n4w, n4h): (usize, usize), chroma_planes: bool, block: B) -> PlacedInterBlock<B> => {
+    pub fn placed_inter_block_at(frontier: &DecodeBlockFrontier, (tile_row_start, tile_col_start): (usize, usize), (n4w, n4h): (usize, usize), chroma_planes: bool, block: InterBlock) -> PlacedInterBlock => {
         let (lx, ly, lw, lh) = (frontier.c * 4, frontier.r * 4, n4w * 4, n4h * 4);
         let chroma_ref = frontier.chroma_ref_geometry();
         let chroma_luma = if frontier.has_chroma {
@@ -43,12 +43,11 @@ inter_fns! {
         lists: super::super::BlockLists<'_, T>, reference: &InterReferenceState<T>, bit_depth: BitDepth,
         enable_ibp: bool, tile_offset: ByteOffset,
     ) -> Result<()> => {
-        let rect = placed.motion_compensation_rect();
         if let Some(prediction) = placed.block.interintra {
             super::predict_interintra_planes(backend, interintra_scratch, workspace, placed, block_decoded, prediction.mode(), enable_ibp, bit_depth)?;
         }
         let held = super::super::hold_inter_block_references(lists, reference, placed)?;
-        held.predict_into(backend, &mut CurrentFrameSurface::Frame(workspace), placed, rect, tile_offset)?;
+        held.predict_into(backend, &mut CurrentFrameSurface::Frame(workspace), placed, tile_offset)?;
         if placed.block.bawp.enabled {
             super::super::bawp::apply_bawp(backend, workspace, held.reference0_samples(), placed, placed.block.bawp, placed.block.mv, tile_offset)?;
         }
@@ -70,10 +69,10 @@ inter_fns! {
         lists: super::super::BlockLists<'_, T>, reference: &InterReferenceState<T>, tile_offset: ByteOffset,
     ) -> Result<()> => {
         let held = super::super::hold_inter_block_references(lists, reference, placed)?;
-        held.predict_into(backend, sink, placed, placed.motion_compensation_rect(), tile_offset)?;
+        held.predict_into(backend, sink, placed, tile_offset)?;
         #[cfg(feature = "block-evidence")]
         crate::block_evidence::stages::prediction(|selection| {
-            observe_translation(selection, held.reference0_samples(), placed, lists.0, tile_offset);
+            observe_translation(selection, held.reference0_samples(), sink.info().pixel_format(), placed, lists.0, tile_offset);
         });
         Ok(())
     };
@@ -81,7 +80,7 @@ inter_fns! {
     #[cfg(feature = "block-evidence")]
     fn observe_translation[T: ReconSample](
         selection: crate::block_evidence::Selection<'_>, samples: super::super::reference::ReferenceSamples<'_, T>,
-        placed: &PlacedInterBlock, slots: &[u32], offset: ByteOffset,
+        format: splot_recon::PixelFormat, placed: &PlacedInterBlock, slots: &[u32], offset: ByteOffset,
     ) => {
         use crate::block_evidence::{BlockReference, PredictionOperand, PredictionOperation};
         let plane = selection.plane;
@@ -90,7 +89,7 @@ inter_fns! {
         { return; }
         let Ok(list_index) = u8::try_from(placed.block.ref_frame0) else { return; };
         let Some(&slot) = slots.get(usize::from(list_index)) else { return; };
-        let Some((_, sub_x, sub_y)) = mc::mc_planes(samples.info().pixel_format()).into_iter().find(|&(id, ..)| id == plane) else { return; };
+        let Some((_, sub_x, sub_y)) = mc::mc_planes(format).into_iter().find(|&(id, ..)| id == plane) else { return; };
         let Some(put) = mc::unscaled_put(placed.motion_compensation_rect(), plane, (sub_x, sub_y), placed.block.mv, samples) else { return; };
         if !selection.inside(put.rect) { return; }
         let Some(filter) = put.horizontal_filter(placed.block.interp) else { return; };
@@ -120,8 +119,8 @@ inter_fns! {
         predict: bool, tile_offset: ByteOffset, records: impl FnOnce(&mc::RefinedUnits) -> Result<()>,
     ) -> Result<()> => {
         let held = super::super::hold_inter_block_references(lists, reference, placed)?;
-        let block = held.block_params(placed, placed.motion_compensation_rect()).with_refinemv(use_refinemv)
-            .with_switchable_refinemv(refinemv_switchable).into_compound().ok_or(crate::DecodeHeaderStateError::InvalidInterBlockModeState)?;
+        let block = held.compound_block(placed).ok_or(crate::DecodeHeaderStateError::InvalidInterBlockModeState)?
+            .with_refinemv(use_refinemv).with_switchable_refinemv(refinemv_switchable);
         mc::refine_block_units(backend, sink, &block, units, tile_offset)?;
         records(units)?;
         if predict { mc::predict_refined_block(backend, sink, &block, units, tile_offset)?; }

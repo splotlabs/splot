@@ -3,7 +3,7 @@
 
 //! x86 AVX2 GDF row-pair kernel: class-0 slots with per-class tap swaps and `pmaddwd`.
 
-use fearless_simd::{Avx2, Simd, f32x8, i16x16, i32x8, kernel, mask32x8, prelude::*, u16x16};
+use fearless_simd::{Avx2, Simd, i16x16, i32x8, kernel, prelude::*, u16x16};
 use splot_core::tables::loop_restoration::{GDF_ALPHA, GDF_BIAS, GDF_WEIGHT};
 
 use super::{
@@ -297,13 +297,13 @@ fn clipped_sum<S: Simd>(
         .bitcast()
 }
 
-/// A 2×2 class gives both adjacent samples the same orientation. Select the
-/// pair with one AVX2 32-bit blend per result. The bitcasts perform no arithmetic.
+/// Exchange the selected lanes. Three-input blends cost several times a logic operation
+/// on current cores, so the pair shares one masked difference.
 #[expect(clippy::inline_always)]
 #[inline(always)]
-fn swap<S: Simd>(a: u16x16<S>, b: u16x16<S>, select: mask32x8<S>) -> (u16x16<S>, u16x16<S>) {
-    let (a, b) = (a.bitcast::<f32x8<S>>(), b.bitcast::<f32x8<S>>());
-    (select.select(b, a).bitcast(), select.select(a, b).bitcast())
+fn swap<S: Simd>(a: u16x16<S>, b: u16x16<S>, select: u16x16<S>) -> (u16x16<S>, u16x16<S>) {
+    let exchanged = (a ^ b) & select;
+    (a ^ exchanged, b ^ exchanged)
 }
 
 #[expect(clippy::inline_always)]
@@ -326,14 +326,14 @@ fn linear_comb<S: Simd, const TAP: usize, const ROW: usize>(
     ) - center2
 }
 
-type Masks<S> = (mask32x8<S>, mask32x8<S>);
+type Masks<S> = [u16x16<S>; 2];
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn paired_combs<S: Simd, const K: usize, const T: usize, const ROW: usize, const SWAP: bool>(
     simd: S,
     window: &TiledWindow<'_>,
     centers: Centers<S>,
-    select: mask32x8<S>,
+    select: u16x16<S>,
     params: &GdfSymParams,
 ) -> [i16x16<S>; 2] {
     let (above, below) = tap_diffs::<S, K, ROW>(simd, window, centers);
@@ -368,7 +368,7 @@ fn cycle_combs<
     simd: S,
     window: &TiledWindow<'_>,
     centers: Centers<S>,
-    (transposed, mirrored): Masks<S>,
+    [transposed, mirrored]: Masks<S>,
     params: &GdfSymParams,
 ) -> [i16x16<S>; 4] {
     let (a_above, a_below) = tap_diffs::<S, A, ROW>(simd, window, centers);
@@ -467,7 +467,7 @@ fn row_index<const ROW: usize, const TIER: u8, const SWAP_TRANSPOSE: bool>(
         let center = samples(simd, window.row(TAP_REACH + ROW), TAP_REACH);
         let centers = (center + ABOVE_OFFSET, center + BELOW_OFFSET);
         let center2 = centers.0 + centers.1;
-        let (transposed, mirrored) = *masks;
+        let [transposed, mirrored] = *masks;
         macro_rules! unit {
             ($unit:literal, |$linear:ident| $body:block) => {{
                 const GROUPS: u32 = unit_groups(UNITS[$unit]);
@@ -592,8 +592,7 @@ fn slot_rows_with(
         return;
     }
     let gradient = unpack_blocks(simd, (classes >> 2) + params.slot.tap_bias[2]);
-    let zero = i32x8::splat(simd, 0);
-    let masks = ((classes << 31).simd_lt(zero), (classes << 30).simd_lt(zero));
+    let masks = [31, 30].map(|shift| (classes << shift >> 31).bitcast::<u16x16<Avx2>>());
     let clipped = params.slot.mixed_groups;
     macro_rules! rows {
         ($tier:ident, $swap_transpose:literal) => {{
@@ -607,7 +606,7 @@ fn slot_rows_with(
             sink.row(simd, 1, &pos, block);
         }};
     }
-    match (range == ROUGH, masks.0.all_false()) {
+    match (range == ROUGH, masks[0].simd_eq(0).all_true()) {
         (false, _) if range <= params.slot.linear_bound => rows!(LINEAR, true),
         (false, true) => rows!(MIXED, false),
         (false, false) => rows!(MIXED, true),

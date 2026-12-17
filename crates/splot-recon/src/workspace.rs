@@ -252,11 +252,10 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         "Adds a contiguous signed residual block directly to reconstructed samples using `backend`."
         fn add_residual_rect_block_with(&mut self, be: SimdBackend, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize, res: &[i32]) -> Result<()> => self.add_residual_rows(be, pl, checked_sample_block_rect(x, y, sz, res.len())?, res, (sz.width(), 0, 0));
         "Mutable residual block slice and stride after the same checks as `add_residual_rect_block_with`, or `None` on overhang."
-        fn residual_rect_mut(&mut self, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize) -> Result<Option<(&mut [T], usize)>> => {
+        #[allow(clippy::inline_always)] #[inline(always)] fn residual_rect_mut(&mut self, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize) -> Result<Option<(&mut [T], usize)>> => {
             let rc = block_rect(x, y, sz)?;
             if let Self::Frame(w) = self { return Ok(w.plane_mut(pl)?.rect_mut(rc)); }
-            let (buf, st, clipped, _) = self.residual_target(pl, rc)?;
-            Ok((clipped == rc).then_some((buf, st)))
+            self.contiguous_rect(pl, rc)
         };
         "Adds one constant signed residual directly to a rectangular block using `backend`."
         fn add_constant_residual_rect_block_with(&mut self, be: SimdBackend, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize, res: i32) -> Result<()> => {
@@ -491,8 +490,10 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
             let (y, u, v) = map_planes(&mut self.y, self.u.as_mut(), self.v.as_mut(), |pl| {
                 pl.ensure_whole_plane()?;
                 let border = if pl.extend_borders { pl.border } else { 0 };
-                let (raw, len) = pl.samples.backing_mut_for_publication(pl.coded_origin, pl.storage_size.height() * pl.stride);
-                Ok((raw, len, pl.coded_origin, pl.stride, pl.storage_size, border))
+                let (lead, coded_len) = (pl.lead(), pl.storage_size.height() * pl.stride);
+                let origin = pl.coded_origin - lead;
+                let (raw, len) = pl.samples.backing_mut_for_publication(lead, origin, coded_len);
+                Ok((raw, len, origin, pl.stride, pl.storage_size, border))
             })?;
             Ok([Some(y), u, v])
         };
@@ -571,16 +572,13 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
                 pl.samples.backing_len(),
             )?;
             if pl.extend_borders && !preextended && pl.border > 0 {
-                let (st, wid, hgt, bnd, orig) = (
-                    pl.stride,
-                    pl.storage_size.width(),
-                    pl.storage_size.height(),
-                    usize::from(pl.border),
-                    pl.coded_origin,
-                );
-                pl.samples.with_backing_mut(orig, hgt * st, |bak| {
-                    crate::extend_plane_borders_slice(bak, 0, st, wid, hgt, bnd, 0, hgt);
-                });
+                let (st, lead) = (pl.stride, pl.lead());
+                let (wid, hgt) = (pl.storage_size.width(), pl.storage_size.height());
+                pl.samples
+                    .with_backing_mut(pl.coded_origin, hgt * st, |bak| {
+                        let rows = &mut bak[lead..];
+                        crate::extend_plane_borders_slice(rows, 0, st, wid, hgt, 0, hgt);
+                    });
             }
         }
         let take = |pl: &mut CurrentFramePlane<T>| {
@@ -651,6 +649,10 @@ impl<T: ReconSample> Drop for CurrentFramePlane<T> {
     }
 }
 impl<T: ReconSample> CurrentFramePlane<T> {
+    /// Returns the count of unused samples before the padded rows.
+    const fn lead(&self) -> usize {
+        self.coded_origin - self.border as usize * (self.stride + 1)
+    }
     #[inline]
     fn rect_mut(&mut self, rc: PlaneRect) -> Option<(&mut [T], usize)> {
         let (st, sz, ly) = (
@@ -700,6 +702,7 @@ impl<T: ReconSample> CurrentFramePlane<T> {
         if let Some(fill) = fill {
             samples[..recycled.min(req)].fill(fill);
         }
+        samples[..coded_origin - border * (stride + 1)].fill(T::default());
         let coded_len = storage_size.height() * stride;
         Ok(Self {
             pool: pool.map(Arc::clone),

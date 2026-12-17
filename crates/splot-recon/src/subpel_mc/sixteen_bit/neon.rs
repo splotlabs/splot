@@ -10,12 +10,12 @@
 
 use super::super::CellPlacement;
 use super::super::block::{Block, Geometry, Sink, Taps, Window};
-use super::super::cell::{Cell, Plane, Written, fullpel_u16_simd};
+use super::super::cell::{Cell, Plane, Shape, Written, alone, cover, fullpel_u16_simd};
 use super::super::eight_bit::neon::{Reads, Sums, neon_tap_sums, reads, slide, sums32};
 use super::super::rows::{self, Average, Out, Prep, Put, rows_mut};
 use crate::PlaneSlice;
 use core::arch::aarch64::*;
-use fearless_simd::{Neon, SimdBase, SimdFrom, i16x8, i32x4, u16x8};
+use fearless_simd::{Neon, SimdBase, SimdFrom, i16x8, i32x4, i32x8, u16x8};
 
 type ProgramPlane<'a, 'b> = ([&'b [u16]; 2], &'a mut [u16], usize);
 
@@ -38,14 +38,14 @@ pub(super) fn compound_windows(
 pub(super) fn program(
     t: Neon,
     planes: &mut [Option<Plane<'_, '_, u16>>; 2],
-    shape: (usize, usize),
+    shape: &Shape,
     cells: &[Cell],
     clip: (i32, u16),
 ) -> Written {
     let Some((views, ..)) = &planes[0] else {
         return [[0; 4]; 2];
     };
-    let geometry = views.each_ref().map(PlaneSlice::geometry);
+    let geometry = views.map(PlaneSlice::geometry);
     let mut planes = planes.each_mut().map(|plane| {
         let (views, output, stride) = plane.as_mut()?;
         Some((
@@ -169,9 +169,9 @@ fearless_simd::kernel!(
         ];
         let cells = [(a.source, &placed[0]), (b.source, &placed[1])];
         if a.w == 4 {
-            store_cell::<4>(t, cells, forward, max, output, stride);
+            store_cell::<4>(t, cells, [0; 2], forward, max, output, stride);
         } else {
-            store_cell::<8>(t, cells, forward, max, output, stride);
+            store_cell::<8>(t, cells, [0; 2], forward, max, output, stride);
         }
     }
 );
@@ -182,15 +182,15 @@ fearless_simd::kernel!(
         t: Neon,
         planes: &mut [Option<ProgramPlane<'_, '_>>; 2],
         geometry: [Geometry; 2],
-        shape: (usize, usize),
+        shape: &Shape,
         cells: &[Cell],
         clip: (i32, u16),
     ) -> Written {
-        let (filter, size) = shape;
+        let &(filter, size, frame) = shape;
         if size == 4 {
-            run_program::<4>(t, planes, geometry, filter, cells, clip)
+            run_program::<4>(t, planes, geometry, (filter, frame), cells, clip)
         } else {
-            run_program::<8>(t, planes, geometry, filter, cells, clip)
+            run_program::<8>(t, planes, geometry, (filter, frame), cells, clip)
         }
     }
 );
@@ -217,7 +217,7 @@ fearless_simd::kernel!(
                 ) else {
                     return false;
                 };
-                store_placed::<$w>(t, sources, [&a, &b], clip.0, max, output, stride);
+                store_placed::<$w>(t, sources, ([&a, &b], [0; 2]), clip.0, max, output, stride);
                 true
             }};
         }
@@ -234,7 +234,7 @@ fearless_simd::kernel!(
 fn store_placed<const W: usize>(
     t: Neon,
     sources: [&[u16]; 2],
-    placed: [&Placed; 2],
+    (placed, alone): ([&Placed; 2], [u64; 2]),
     forward: i32,
     max: uint16x8_t,
     output: &mut [u16],
@@ -242,14 +242,14 @@ fn store_placed<const W: usize>(
 ) {
     let still = |placed: &Placed| !placed.1 && placed.2.is_none() && placed.3.is_none();
     let [a, b] = placed;
-    if still(a) && still(b) && (0..=16).contains(&forward) {
+    if still(a) && still(b) && alone == [0; 2] && (0..=16).contains(&forward) {
         let sources = [(sources[0], a.0.stride), (sources[1], b.0.stride)];
         let clip = (forward, vgetq_lane_u16::<0>(max));
         fullpel_u16_simd(t, sources, [a.0.base, b.0.base], W, clip, output, stride);
         return;
     }
     let cells = [(sources[0], a), (sources[1], b)];
-    store_cell::<W>(t, cells, forward, max, output, stride);
+    store_cell::<W>(t, cells, alone, forward, max, output, stride);
 }
 
 #[inline(never)]
@@ -258,13 +258,14 @@ fn run_program<const W: usize>(
     t: Neon,
     planes: &mut [Option<ProgramPlane<'_, '_>>; 2],
     geometry: [Geometry; 2],
-    filter: usize,
+    (filter, frame): (usize, Option<(usize, usize)>),
     cells: &[Cell],
     (forward, max): (i32, u16),
 ) -> Written {
     let mut written = [[0u64; 4]; 2];
     let max = vdupq_n_u16(max);
-    for (index, &([row, col], placements)) in cells.iter().enumerate() {
+    for (index, &([row, col], ref placements)) in cells.iter().enumerate() {
+        let alone = alone(placements, W, frame);
         let (Some(a), Some(b)) = (
             place::<W>(filter, placements[0], geometry[0]),
             place::<W>(filter, placements[1], geometry[1]),
@@ -282,7 +283,8 @@ fn run_program<const W: usize>(
             else {
                 continue;
             };
-            store_placed::<W>(t, *sources, [&a, &b], forward, max, output, *stride);
+            let placed = ([&a, &b], alone);
+            store_placed::<W>(t, *sources, placed, forward, max, output, *stride);
             written[index / 64 % 4] |= 1 << (index % 64);
         }
     }
@@ -503,18 +505,25 @@ fn cell<const W: usize, const H: usize, const V: usize, const C: bool>(
 fn store_cell<const W: usize>(
     t: Neon,
     cells: [CellReads<'_>; 2],
+    alone: [u64; 2],
     forward: i32,
     max: uint16x8_t,
     output: &mut [u16],
     stride: usize,
 ) {
     if W == 4 {
-        let (first, second) = (cell_of4(t, cells[0]), cell_of4(t, cells[1]));
+        let [first, second] = cover_sums(t, [cell_of4(t, cells[0]), cell_of4(t, cells[1])], alone);
         blend_cell::<4, 2>(t, &first, &second, forward, max, output, stride);
     } else {
-        let (first, second) = (cell_of8(t, cells[0]), cell_of8(t, cells[1]));
+        let [first, second] = cover_sums(t, [cell_of8(t, cells[0]), cell_of8(t, cells[1])], alone);
         blend_cell::<8, 8>(t, &first, &second, forward, max, output, stride);
     }
+}
+
+#[inline(always)]
+fn cover_sums<const W: usize>(t: Neon, sums: [[Sums; W]; 2], alone: [u64; 2]) -> [[Sums; W]; 2] {
+    let pairs = sums.map(|sums| sums.map(|(low, high)| int32x4x2_t(low, high)));
+    cover::<_, i32x8<_>, _, W>(t, pairs, alone).map(|sums| sums.map(|pair| (pair.0, pair.1)))
 }
 
 #[inline]

@@ -29,30 +29,25 @@ mod portable;
 mod refinemv_window;
 #[cfg_attr(
     not(target_arch = "aarch64"),
-    allow(
-        dead_code,
-        reason = "walked by the NEON kernels; AVX2 has its own rows"
-    )
+    allow(dead_code, reason = "the strip and pair walkers run on NEON only")
 )]
-mod rows;
+pub(crate) mod rows;
 mod search_window;
 mod sixteen_bit;
 mod tip_overlap;
 use block::Sink;
-pub use cell::{CompoundCells, subpel_compound_cells_with};
+pub use cell::{CompoundCells, cells_inside, subpel_compound_cells_with};
 #[cfg(target_arch = "aarch64")]
 pub(crate) use eight_bit::neon::dot;
 use filters::{NUM_FILTER_TYPES, NUM_PHASES, NUM_TAPS, SUBPEL_FILTERS};
 pub use fullpel_u8::{
     HorizontalFilter, UnscaledPut, subpel_compound_block_with, subpel_put_block_with,
 };
-pub use refinemv_window::{REFINEMV_SEARCH_AREA, refinemv_search_windows_with};
+pub use refinemv_window::{REFINEMV_SEARCH_AREA, SearchPlane, refinemv_search_windows_with};
 pub use search_window::{
-    REFINEMV_NEIGHBORS, refinemv_area_sad_u8_with, subpel_predict_bilinear_u8_with,
+    REFINEMV_NEIGHBORS, bilinear_area_with, refinemv_area_sad_with, subpel_predict_bilinear_u8_with,
 };
-pub use tip_overlap::{
-    BilinearOverlapCarry, bilinear_blend_rows, subpel_predict_12x12_bilinear_overlap_into_with,
-};
+pub use tip_overlap::{BilinearOverlapCarry, refinemv_window_centre_with};
 
 const SCALE_SUBPEL_BITS: u32 = 10;
 const MIN_SCALE_STEP: i32 = 1 << (SCALE_SUBPEL_BITS - 4);
@@ -545,10 +540,9 @@ pub(super) fn with_scratch_slot<T: Copy + Default, R>(
     f: impl FnOnce(&mut [T]) -> R,
 ) -> R {
     let mut storage = slot.take();
-    if storage.len() < len {
-        storage.resize(len, T::default());
-    }
-    let result = f(&mut storage[..len]);
+    storage.resize(storage.len().max(len + 64 / size_of::<T>()), T::default());
+    let start = storage.as_ptr().align_offset(64);
+    let result = f(&mut storage[start..start + len]);
     slot.set(storage);
     result
 }

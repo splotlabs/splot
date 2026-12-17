@@ -27,7 +27,6 @@ use crate::tile::block_context::{BlockCtx, BlockRect, FrameTileCtx, TxShape, pla
 const MI_SIZE: usize = 4;
 const ANGLE_STEP: i32 = 3;
 pub(crate) const MRL_INDEX_TO_DELTA: [i32; 4] = [0, 1, -1, 0];
-const WAIP_WH_RATIO_THRESHOLDS: [(usize, i32); 4] = [(2, 61), (4, 73), (8, 82), (16, 86)];
 const MAX_INTRA_BLOCK_SAMPLES: usize = 128 * 128;
 const MAX_INTRA_EDGE_SAMPLES: usize = 128 + 32;
 
@@ -275,9 +274,7 @@ def_fns! {
     };
 
     pub(crate) fn wide_angle_mapped_p_angle(wid: usize, hgt: usize, p_angle: i32) -> i32 =>
-        if WAIP_WH_RATIO_THRESHOLDS.iter().any(|&(sc, th)| hgt == wid.saturating_mul(sc) && p_angle < th) { 180 + p_angle }
-        else if WAIP_WH_RATIO_THRESHOLDS.iter().any(|&(sc, th)| wid == hgt.saturating_mul(sc) && p_angle > 270 - th) { p_angle - 180 }
-        else { p_angle };
+        p_angle + tp::general_intra_residual::wide_angle_offset(wid, hgt, p_angle);
 
     fn parse_general_intra_residual_plan(leaf: &mut GeneralIntraLeafParse<'_, '_>, plan: ResidualPlanInput, intra_edge: IntraEdgeCtx, facts: &LeafResidualFacts) -> Result<GeneralIntraReconCommand> => {
         let blk = facts.block_ctx.block();

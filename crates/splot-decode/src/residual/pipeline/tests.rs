@@ -154,6 +154,8 @@ fn deblock_recorder_and_chroma_ref_and_chunk_ordering() {
 
     let c444 = ctx_full((0, 0, 64, 64), (64, 64), B10, ChromaFormatIdc::Yuv444);
     assert_eq!(dc_planes(c444, Some(cfl), false, false).iter().filter(|p| p.defer_reconstruction).count(), MAX_RESIDUAL_PLANES / 3);
+    let order: Vec<_> = dc_planes(c444, None, false, false).iter().map(|p| (p.x / 64, p.y / 64)).collect();
+    assert_eq!(order, [(0, 0), (1, 0), (0, 1), (1, 1), (2, 0), (3, 0), (2, 1), (3, 1), (0, 2), (1, 2), (0, 3), (1, 3), (2, 2), (3, 2), (2, 3), (3, 3)]);
 
     let cref1 = bctx(1, 11, 1, 1, B8).with_chroma_ref(BlockRect::new(0, 10, 2, 2), TxShape::from_luma_4x4(2, 2).unwrap());
     let u1 = plane_of(&dc_planes(cref1, Some(Rcp::Mode(Scm::Paeth, None)), false, false), Pl::U).unwrap();

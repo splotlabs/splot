@@ -42,13 +42,13 @@ mc_fns! {
                 )
             {
                 let run_cells = ((1 << run) - 1) << start;
-                let run_plane = |views: &[PlaneSlice<'_, T>; 2], out: &mut [T], stride: usize| {
+                let run_plane = |[first, second]: [&PlaneSlice<'_, T>; 2], out: &mut [T], stride: usize| {
                     subpel_predict_block_compound_average_fast_validated_strided_into_with(
-                        backend, &views[0], &params[0], &views[1], &params[1], cwp_weight, out, stride,
+                        backend, first, &params[0], second, &params[1], cwp_weight, out, stride,
                     )
                 };
-                if run_plane(&prediction.views, &mut output[col..], output_stride)? { merged[0] |= run_cells; }
-                if let Some((views, out, stride)) = &mut second && run_plane(views, &mut out[col..], *stride)? {
+                if run_plane(prediction.views, &mut output[col..], output_stride)? { merged[0] |= run_cells; }
+                if let Some((views, out, stride)) = &mut second && run_plane(*views, &mut out[col..], *stride)? {
                     merged[1] |= run_cells;
                 }
             }
@@ -78,7 +78,7 @@ mc_fns! {
         }
         let (block, rect, extent) = ([prediction.block_w, prediction.block_h], [col, row], [width, height]);
         let params = |r: usize| -> Option<SubpelPredictParams> {
-            let (plane, view) = (&prediction.scalings[r], &prediction.views[r]);
+            let (plane, view) = (&prediction.scalings[r], prediction.views[r]);
             let start = [scalings[r].start_x, scalings[r].start_y];
             let mut bounds = [0, 0, plane.last_x, plane.last_y];
             if let Some(area) = area {

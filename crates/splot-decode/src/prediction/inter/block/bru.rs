@@ -12,13 +12,13 @@ use super::super::read_mv::MV_PRECISION_ONE_PEL;
 use super::resolve::{InterBlockSyntax, InterMotionSyntax};
 use super::{BlockDecodeContext, finish_inter_leaf, tile};
 use crate::bitstream::tile_payload::{
-    DecodeBlockFrontier, DecodeTileWorkUnit, DecodedLeafPublication, GeneralIntraLeafMode,
+    DecodeBlockFrontier, DecodeTileWorkUnit, DecodedLeafPublication,
 };
 use crate::error::Result;
 
 inter_fns! {
     #[inline(never)]
-    pub(super) fn decode_bru_leaf(work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>, frontier: &DecodeBlockFrontier, context: &mut BlockDecodeContext<'_>) -> Result<GeneralIntraLeafMode> => {
+    pub(super) fn decode_bru_leaf(work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>, frontier: &DecodeBlockFrontier, context: &mut BlockDecodeContext<'_>) -> Result<()> => {
         let ((n4w, n4h), tile_offset): (_, ByteOffset) = ((frontier.b_size.num_4x4_wide(), frontier.b_size.num_4x4_high()), context.sink.tile_offset);
         let bru_ref = context.sink.core.inter.as_ref().and_then(|i| i.bru_ref).and_then(|r| i8::try_from(r).ok()).ok_or(crate::DecodeHeaderStateError::InvalidInterReferenceMap)?;
         context.segment_id_state.record_block(frontier.r, frontier.c, n4w, n4h, 0);
@@ -38,6 +38,6 @@ inter_fns! {
             None, (n4w, n4h), (1, 0, block_qindex),
         )?;
         context.entries.push(tile::ReconRowEntry::new(DecodedLeafPublication::from_frontier(frontier, context.sb_mask), tile::EntryState::Slot(index)));
-        Ok(GeneralIntraLeafMode::no_luma_mode())
+        Ok(())
     };
 }

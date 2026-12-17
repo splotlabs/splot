@@ -43,8 +43,8 @@ pub_structs! {
 impl PartitionContextInput {
     crate_getters! {
         pub(crate) const fn from_neighbours(b_size: BlockSize, plane_start: usize, left: [u8; 2], above: [u8; 2]) -> Self => Self { b_size, plane_start: plane_start as u8, left, above };
-        pub(crate) fn do_split_selector(self) -> TileCdfSelector => TileCdfSelector::DoSplit { plane_start: self.plane_start.into(), ctx: self.neighbour_context(&PARTITION_SIZE_ADJUST) };
-        pub(crate) fn rect_type_selector(self) -> TileCdfSelector => TileCdfSelector::RectType { plane_start: self.plane_start.into(), ctx: self.neighbour_context(&PARTITION_SIZE_ADJUST_RECT_TYPE) };
+        pub(crate) fn do_split_selector(self) -> TileCdfSelector => TileCdfSelector::DoSplit { plane_start: self.plane_start.into(), ctx: split_context(self.b_size, self.b_size.entry(&PARTITION_SIZE_ADJUST), self.left[0], self.above[0]) };
+        pub(crate) fn rect_type_selector(self) -> TileCdfSelector => TileCdfSelector::RectType { plane_start: self.plane_start.into(), ctx: split_context(self.b_size, self.b_size.entry(&PARTITION_SIZE_ADJUST_RECT_TYPE), self.left[0], self.above[0]) };
         pub(crate) fn do_ext_partition_selector(self, rt: RectPartitionType) -> TileCdfSelector => TileCdfSelector::DoExtPartition { plane_start: self.plane_start.into(), ctx: self.extended_context(rt) };
         pub(crate) fn do_uneven_4way_partition_selector(self, rt: RectPartitionType) -> TileCdfSelector => TileCdfSelector::DoUneven4WayPartition { plane_start: self.plane_start.into(), ctx: self.extended_context(rt) };
     }
@@ -75,25 +75,12 @@ impl PartitionContextInput {
             ],
         })
     }
-    #[expect(clippy::inline_always, reason = "measured: once per partition read")]
-    #[inline(always)]
-    fn neighbour_context(self, adj: &[u8; 32]) -> usize {
-        let (bsw, bsh) = (
-            self.b_size.mi_width_log2().max(1),
-            self.b_size.mi_height_log2().max(1),
-        );
-        partition_context(
-            self.b_size.entry(adj),
-            smaller(self.left[0], bsh),
-            smaller(self.above[0], bsw),
-        )
-    }
     fn extended_context(self, rt: RectPartitionType) -> usize {
         let (line, log2) = match rt {
             RectPartitionType::Horz => (self.left, self.b_size.mi_height_log2()),
             RectPartitionType::Vert => (self.above, self.b_size.mi_width_log2()),
         };
-        let thr = log2.saturating_sub(1).max(1);
+        let thr = log2.saturating_sub(1);
         partition_context(
             self.b_size.entry(&PARTITION_SIZE_ADJUST),
             smaller(line[0], thr),
@@ -105,10 +92,14 @@ impl PartitionContextInput {
 impl SquareSplitContextInput {
     crate_getters! {
         pub(crate) const fn from_neighbours(b_size: BlockSize, above: Option<u8>, left: Option<u8>) -> Self => Self { b_size, above: match above { Some(v) => v, None => 0 }, left: match left { Some(v) => v, None => 0 } };
-        pub(crate) fn do_square_split_selector(self) -> TileCdfSelector => TileCdfSelector::DoSquareSplit {
+    }
+    #[cfg_attr(not(debug_assertions), expect(clippy::inline_always), inline(always))]
+    pub(crate) fn do_square_split_selector(self) -> TileCdfSelector {
+        let adj = usize::from(self.b_size.index() == BLOCK_256X256_INDEX);
+        TileCdfSelector::DoSquareSplit {
             plane_start: 0,
-            ctx: partition_context(usize::from(self.b_size.index() == BLOCK_256X256_INDEX), smaller(self.left, self.b_size.mi_height_log2()), smaller(self.above, self.b_size.mi_width_log2())),
-        };
+            ctx: split_context(self.b_size, adj, self.left, self.above),
+        }
     }
     #[cfg(test)]
     pub fn new(b_size: usize, above: Option<u8>, left: Option<u8>) -> Result<Self, TileCdfError> {
@@ -143,9 +134,18 @@ fn neighbour(
             len: u32::try_from(line.len()).unwrap_or(u32::MAX),
         })
 }
+#[cfg_attr(not(debug_assertions), expect(clippy::inline_always), inline(always))]
+fn split_context(b_size: BlockSize, adj: usize, left: u8, above: u8) -> usize {
+    partition_context(
+        adj,
+        smaller(left, b_size.mi_height_log2()),
+        smaller(above, b_size.mi_width_log2()),
+    )
+}
 
 crate_getters! {
-    const fn smaller(ctx: u8, log2: usize) -> usize => if log2 == 0 { 0 } else { (ctx >> (log2 - 1) & 1) as usize };
+    /// Whether the neighbour with context byte `ctx` is smaller than `Max(log2, 1)`.
+    const fn smaller(ctx: u8, log2: usize) -> usize => (ctx >> log2.saturating_sub(1) & 1) as usize;
     const fn partition_context(adj: usize, c1: usize, c2: usize) -> usize => adj * 4 + c1 * 2 + c2;
 }
 

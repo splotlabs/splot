@@ -139,14 +139,13 @@ test_fns! {
             let lines = skip_ctx.block_lines(plane, [0, 0, 5, 5]).unwrap();
             skip_ctx.commit_block(&lines, 4, 2);
         }
-        assert!(reader!(wu, sym, skip_ctx, InterLumaTxTypeMap::default(), blocks, arena, frontier, (16, 16), false).read(true).unwrap().is_none());
-        assert_eq!(sym.symbol_count(), 0);
+        reset_inter_skip_coeff_contexts(&mut skip_ctx, &frontier, 4, 4, (1, 1)).unwrap();
         assert!(blocks.is_empty() && arena == [7; 3]);
         for (plane, expected) in [(0, [0, 0, 0, 0, 4]), (1, [0, 0, 4, 4, 4]), (2, [0, 0, 4, 4, 4])] {
             assert_eq!(skip_ctx.above_level(plane).unwrap()[..5], expected);
             assert_eq!(skip_ctx.left_level(plane).unwrap()[..5], expected);
         }
-        assert!(reader!(wu, sym, coeff_ctx, InterLumaTxTypeMap::default(), blocks, arena, frontier, (16, 16), false).read(false).is_err());
+        assert!(reader!(wu, sym, coeff_ctx, InterLumaTxTypeMap::default(), blocks, arena, frontier, (16, 16), false).read().is_err());
         assert!(blocks.is_empty() && arena == [7; 3]);
     }
 }

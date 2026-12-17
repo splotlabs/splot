@@ -67,7 +67,10 @@ pub struct GdfRunConfig {
 }
 
 type RunParamsKey = (usize, usize, i32, BitDepth);
-type GradChunk = [[u16; 16]; 4];
+
+#[derive(Clone, Default)]
+#[repr(align(64))]
+struct GradChunk([[u16; 16]; 4]);
 
 #[derive(Default)]
 struct ClassScratch {
@@ -1237,7 +1240,7 @@ fn pair_gradients<S: Simd>(simd: S, chunks: [&[u16; 18]; 4]) -> [i16x16<S>; 4] {
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn store_gradients<S: Simd>(grad: [i16x16<S>; 4], out: &mut GradChunk) {
-    for (dir, out) in grad.into_iter().zip(out) {
+    for (dir, out) in grad.into_iter().zip(&mut out.0) {
         dir.bitcast::<u16x16<S>>().store_array(out);
     }
 }
@@ -1270,7 +1273,7 @@ fn classify_tiled_gradient_row<S: Simd>(
                 store_gradients(grad, out);
                 splot_core::simd::lanes_from_fn(
                     #[inline(always)]
-                    |d| grad[d] + u16x16::from_slice(simd, &previous[d]).bitcast::<i16x16<S>>(),
+                    |d| grad[d] + u16x16::from_slice(simd, &previous.0[d]).bitcast::<i16x16<S>>(),
                 )
             }
         };

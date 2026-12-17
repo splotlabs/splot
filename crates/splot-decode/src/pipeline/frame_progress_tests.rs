@@ -126,8 +126,8 @@ fn watermarks_geometry_validation_and_chroma_row_truncation() {
         let (slot, _w, pr) = pending::<u8>(64, h, fmt);
         pr.begin(&ranges).unwrap();
         pr.publish(0);
-        assert_eq!(PublishedFrame::of_slot(&slot).unwrap().chroma_rows(), c0);
-        if pub1 { pr.publish(1); assert_eq!(PublishedFrame::of_slot(&slot).unwrap().chroma_rows(), c1); }
+        assert_eq!(PublishedFrame::of_slot(&slot).unwrap().plane(PlaneId::U).unwrap().rows, c0);
+        if pub1 { pr.publish(1); assert_eq!(PublishedFrame::of_slot(&slot).unwrap().plane(PlaneId::U).unwrap().rows, c1); }
     }
 }
 
@@ -142,7 +142,7 @@ fn publication_lifecycle_freeze_terminal_and_failed_freeze() {
     }).unwrap();
     p.publish(0);
     let pub_f = PublishedFrame::of_slot(&slot).unwrap();
-    assert_eq!(pub_f.luma_rows(), 64);
+    assert_eq!(pub_f.plane(PlaneId::Y).unwrap().rows, 64);
     let rows = pub_f.plane(PlaneId::Y).unwrap().samples;
     p.freeze_workspace(writer).unwrap();
     assert!(PublishedFrame::of_slot(&slot).is_none() && p.published_luma_rows.current() == FROZEN && p.published_luma_rows() == 128);
@@ -185,7 +185,7 @@ fn concurrent_stripes_reset_frontier_and_commit_bands() {
     fn val(r: usize) -> u16 { (r * 7 + 3) as u16 }
     fn check(pub_f: PublishedFrame<'_, u16>) {
         let p = pub_f.plane(PlaneId::Y).unwrap();
-        for (r, s) in p.samples.chunks(p.stride).enumerate() { assert!(r < pub_f.luma_rows() && s[..8].iter().all(|&v| v == val(r))); }
+        for (r, s) in p.samples.chunks(p.stride).enumerate() { assert!(r < p.rows && s[..8].iter().all(|&v| v == val(r))); }
     }
     let (slot, writer, progress) = pending::<u16>(8, HEIGHT, PixelFormat::Monochrome);
     let ranges: Vec<_> = (0..STRIPES).map(|s| (s * ROWS, (s + 1) * ROWS)).collect();
@@ -212,7 +212,7 @@ fn concurrent_stripes_reset_frontier_and_commit_bands() {
             loop {
                 if let Some(p) = PublishedFrame::of_slot(&slot) {
                     check(p);
-                    if held.is_none() && p.luma_rows() == HEIGHT { whole.fetch_add(1, Ordering::Release); held = Some(p); }
+                    if held.is_none() && p.plane(PlaneId::Y).is_some_and(|y| y.rows == HEIGHT) { whole.fetch_add(1, Ordering::Release); held = Some(p); }
                 } else if let Some(frame) = slot.try_frozen() {
                     let held = held.unwrap();
                     check(held);

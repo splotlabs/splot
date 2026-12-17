@@ -15,7 +15,9 @@ use crate::bitstream::tile_payload::{bridge_partition_frame_facts, visit_bridge_
 use crate::error::{DecodeHeaderStateError, Result};
 
 use super::MotionVector;
-use super::find_mv_stack::{MotionFieldLayout, TemporalMotionBlock, TemporalMotionField};
+use super::find_mv_stack::{
+    MotionFieldLayout, StoredRef, TemporalMotionBlock, TemporalMotionField, TemporalRefs,
+};
 use super::mc::{McBlockRect, motion_compensate_single_block_into};
 use super::mv_scaling::PlaneScaling;
 use super::reference::HeldFrameSamples;
@@ -48,7 +50,7 @@ br_fn! {
         let mut ws = CurrentFrameWorkspace::new_recycled(info, splot_recon::KernelSelection::default())?;
         let (pf, hc) = (rinfo.pixel_format(), !rinfo.pixel_format().is_monochrome());
         visit_bridge_rects(scalings[0].is_scaled(), partition, frame_is_intra, pf, sw, sh, &mut |rect| {
-            motion_compensate_single_block_into(backend, &mut CurrentFrameSurface::Frame(&mut ws), reference, rect, MotionVector::ZERO, InterpolationFilter::EightTapSharp, hc, offset)
+            motion_compensate_single_block_into(backend, &mut CurrentFrameSurface::Frame(&mut ws), &reference, rect, MotionVector::ZERO, InterpolationFilter::EightTapSharp, hc, offset)
         })?;
         Ok(ws.freeze()?)
     }
@@ -75,7 +77,8 @@ br_fn! {
         let layout = MotionFieldLayout::new(mr, mc, sb_h4)?;
         let mut field = TemporalMotionField::new_with_metadata(mr, mc, true, (w, h), ref_ohs)?;
         field.set_band_rows8(layout.band_rows8());
-        field.record_block(TemporalMotionBlock::new(0, 0, mc, mr, mr, mc, cur_oh, [Some(ref_oh), None], [MotionVector::ZERO; 2], [None; 2]));
+        let refs = TemporalRefs::new(cur_oh, [Some(StoredRef::new(ref_oh, ref_ohs)), None]);
+        field.record_block(TemporalMotionBlock::new([0, 0, mc, mr], refs.still()));
         Some(field)
     }
 }
@@ -165,7 +168,7 @@ mod tests {
             let scalings = PlaneScaling::of_reference_planes(held.info(), tsz);
             let info = DecodedFrameInfo::new(OutputIndex::new(5), BitDepth::Eight, PixelFormat::Yuv420, tsz, tvis)?.with_storage_luma_size(tst)?;
             let mut single_ws = CurrentFrameWorkspace::new_recycled(info, splot_recon::KernelSelection::default())?;
-            crate::test_support::with_auto_backend!(b => motion_compensate_single_block_into(b, &mut CurrentFrameSurface::Frame(&mut single_ws), held.samples(&scalings), McBlockRect::from_luma_rect(0, 0, 160, 104), MotionVector::ZERO, InterpolationFilter::EightTapSharp, true, ByteOffset::new(0)))?;
+            crate::test_support::with_auto_backend!(b => motion_compensate_single_block_into(b, &mut CurrentFrameSurface::Frame(&mut single_ws), &held.samples(&scalings), McBlockRect::from_luma_rect(0, 0, 160, 104), MotionVector::ZERO, InterpolationFilter::EightTapSharp, true, ByteOffset::new(0)))?;
             let single = single_ws.freeze()?;
             for p in [part(false, false), part(true, false)] { assert_eq!(run_recon(&src_m, p, false, (160, 100), 5)?, single); }
 

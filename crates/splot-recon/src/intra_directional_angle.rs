@@ -242,7 +242,7 @@ impl<'a, T: ReconSample> IntraMiddleDirectionalAngleIdifMrlEdges<'a, T> {
     }
 }
 
-/// Caller-provided prepared edge for the luma IDIF one-sided AV2 §7.13.2.8 prediction: the zone-1 above edge (`pAngle < 90`, step 1) or the symmetric zone-3 left edge (`pAngle > 180`, step 3), both with `enableIdif == 1`.
+/// Caller-provided prepared edge for the luma IDIF one-sided AV2 §7.13.2.8 prediction: the zone-1 above edge (`pAngle < 90`, step 1) or the symmetric zone-3 left edge (`pAngle > 180`, step 3), both with `enableIdif == 1`. The two samples past `maxBase` repeat the sample at `maxBase`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IntraDirectionalAngleIdifEdges<'a, T: ReconSample> {
     edge: &'a [T],
@@ -302,7 +302,7 @@ pub fn predict_intra_middle_directional_angle_rect_into_with<T: ReconSample>(
     stride_samples: usize,
 ) -> Result<()> {
     let [left, above] =
-        validate_middle_inputs(bit_depth, size, angle, edges, output.len(), stride_samples)?;
+        validate_middle_inputs(bit_depth, size, edges, output.len(), stride_samples)?;
     dispatch_middle(
         backend,
         bit_depth,
@@ -478,10 +478,19 @@ fn validate_inputs<T: ReconSample>(
     Ok(edge)
 }
 
+/// Keeps every left index of a middle block at -1 or above.
+const _: () = {
+    let mut angle = 1;
+    while angle < 90 {
+        let (dx, dy) = (DR_INTRA_DERIVATIVE[angle], DR_INTRA_DERIVATIVE[90 - angle]);
+        assert!(dx as u32 * dy as u32 <= 4096);
+        angle += 1;
+    }
+};
+
 fn validate_middle_inputs<T: ReconSample>(
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
-    angle: IntraMiddleDirectionalAngle,
     edges: IntraMiddleDirectionalAngleEdges<'_, T>,
     output_len: usize,
     stride_samples: usize,
@@ -496,7 +505,6 @@ fn validate_middle_inputs<T: ReconSample>(
         .ok_or_else(|| missing("missing middle directional intra above edge"))?;
     validate_intra_edge_samples(left, size.height() + 1, bit_depth)?;
     validate_intra_edge_samples(above, size.width() + 1, bit_depth)?;
-    validate_middle_index_bounds(size, angle, left.len(), above.len())?;
     Ok([left, above])
 }
 
@@ -538,36 +546,6 @@ fn validate_middle_idif_mrl_inputs<T: ReconSample>(
         bit_depth,
     )?;
     Ok([left, above])
-}
-
-fn validate_middle_index_bounds(
-    size: IntraRectBlockSize,
-    angle: IntraMiddleDirectionalAngle,
-    left_len: usize,
-    above_len: usize,
-) -> Result<()> {
-    let branch = angle.branch();
-    let (dx, dy) = (i32::from(branch.dx), i32::from(branch.dy));
-    let width = size.width() as i32;
-    let covered = |low: i32, high: i32, len: usize| {
-        logical_edge_offset(low, 1, len)?;
-        logical_edge_offset(high + 1, 1, len).map(|_| ())
-    };
-    for row in 0..size.height() as i32 {
-        let first_above = (-(row + 1) * dx) >> 6;
-        let left_run = (-1 - first_above).clamp(0, width);
-        if left_run < width {
-            covered(first_above + left_run, first_above + width - 1, above_len)?;
-        }
-        if left_run > 0 {
-            covered(
-                (64 * row - left_run * dy) >> 6,
-                (64 * row - dy) >> 6,
-                left_len,
-            )?;
-        }
-    }
-    Ok(())
 }
 
 fn write_prediction<T: ReconSample>(
@@ -656,66 +634,15 @@ fn write_one_sided_lines<P: lines::LineSample>(
     mrl_index: usize,
     (output, stride_samples): (&mut [P], usize),
 ) -> Result<()> {
-    let branch = angle.branch();
-    let (DirectionalAngleBranch::Above { derivative }
-    | DirectionalAngleBranch::Left { derivative }) = branch;
-    let idif = filter == lines::LineFilter::Idif;
-    let max_base = if idif {
-        one_sided_max_base(size, mrl_index)?
-    } else {
-        (size.width() + size.height() - 1) as i32
-    };
-    let last = if idif {
-        edge[logical_edge_offset(max_base, 2, edge.len())?]
-    } else {
-        *edge
-            .get(max_base as usize)
-            .ok_or(ReconError::ArithmeticOverflow {
-                context: "one-sided directional angle maxBase sample",
-            })?
-    };
-    let front = usize::from(!idif);
-    let line = |line: usize| {
-        let idx = (line + 1 + mrl_index) as i32 * i32::from(derivative);
-        let base = idx >> 6;
-        let (first, active) = if idif {
-            (
-                usize::try_from(base + 1).unwrap_or(0),
-                usize::try_from(max_base - base + 1).unwrap_or(0),
-            )
-        } else {
-            let first = base as usize;
-            (first, (max_base as usize).saturating_sub(first))
-        };
-        Ok(lines::Line {
-            first,
-            shift: directional_shift(idx),
-            active,
-        })
-    };
-    if lines::is_small_one_sided(size, branch) {
-        return lines::write_one_sided_small(
-            backend,
-            size,
-            branch,
-            filter,
-            (edge, front),
-            bit_depth.max_sample(),
-            last,
-            line,
-            output,
-            stride_samples,
-        );
-    }
+    let front = usize::from(filter == lines::LineFilter::Bilinear);
     let padded = lines::PaddedEdge::new(edge, front, bit_depth.max_sample())?;
     lines::write_one_sided(
         backend,
         size,
-        branch,
+        angle.branch(),
         filter,
         &padded,
-        last,
-        line,
+        mrl_index,
         output,
         stride_samples,
     )
@@ -807,7 +734,7 @@ fn write_one_sided_idif_prediction<T: ReconSample>(
     mrl_index: usize,
     (output, stride_samples): (&mut [T], usize),
 ) -> Result<()> {
-    if angle == IntraDirectionalAngle::D45 && lines::diagonal_idif_edge_fits(size, edge.len()) {
+    if angle == IntraDirectionalAngle::D45 {
         copy_diagonal(size, &edge[3 + mrl_index..], output, stride_samples);
         return Ok(());
     }
@@ -907,19 +834,6 @@ fn write_middle_lines<P: lines::LineSample>(
         lines::PaddedEdge::new(left, edge_front, max)?,
         lines::PaddedEdge::new(above, edge_front, max)?,
     );
-    let lasts = if idif {
-        [None, None]
-    } else {
-        let (Some(&left_last), Some(&above_last)) = (left.last(), above.last()) else {
-            return Err(ReconError::ArithmeticOverflow {
-                context: "middle directional angle empty edge",
-            });
-        };
-        [
-            Some((left.len() - 1, left_last)),
-            Some((above.len() - 1, above_last)),
-        ]
-    };
     lines::write_middle(
         backend,
         size,
@@ -928,7 +842,6 @@ fn write_middle_lines<P: lines::LineSample>(
         mrl_index,
         [&padded_left, &padded_above],
         [front; 2],
-        lasts,
         output,
         stride_samples,
     )

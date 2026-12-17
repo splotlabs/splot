@@ -31,7 +31,7 @@ pub(super) fn rows<T>(
 }
 
 #[inline(always)]
-pub(super) fn rows_mut<T>(
+pub(crate) fn rows_mut<T>(
     data: &mut [T],
     at: usize,
     stride: usize,

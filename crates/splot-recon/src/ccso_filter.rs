@@ -219,25 +219,39 @@ fn filter_unit<D: ReconSample, L: ReconSample, const OBSERVE: bool>(
     .is_some()
 }
 
+/// Columns a tap may start left of the tile, and spare columns to the right.
+const TAP_MARGIN: usize = 8;
+const STAGED: usize = 4 * GROUP + 2 * TAP_MARGIN;
+
 /// Borrows a complete luma span or replicates the nearest sample at each tile edge.
-#[inline]
-fn ccso_taps<'a, L: ReconSample>(
+#[expect(clippy::inline_always)]
+#[inline(always)]
+fn ccso_taps<'a, L: ReconSample, const W: usize>(
     row: &'a [L],
     start: isize,
     (min, max): (usize, usize),
-    staged: &'a mut [L],
-) -> Option<&'a [L]> {
-    if start >= min as isize && start + staged.len() as isize <= max as isize + 1 {
-        return row.get(start as usize..start as usize + staged.len());
+    staged: &'a mut [L; STAGED],
+) -> Option<&'a [L; W]> {
+    const { assert!(W <= 2 * GROUP) };
+    let tile = row.get(min..=max)?;
+    let at = (start - min as isize).min(tile.len() as isize);
+    if let Some(inside) = usize::try_from(at)
+        .ok()
+        .and_then(|at| tile.get(at..)?.first_chunk())
+    {
+        return Some(inside);
     }
-    let left = (min as isize - start).clamp(0, staged.len() as isize) as usize;
-    let first = (start.max(min as isize) as usize).min(max + 1);
-    let len = (max + 1 - first).min(staged.len() - left);
-    let inside = row.get(first..first + len)?;
-    staged[..left].fill(*row.get(min)?);
-    staged[left..left + len].copy_from_slice(inside); // splot-copy-ok: one clipped CCSO group
-    staged[left + len..].fill(*row.get(max)?);
-    Some(staged)
+    let from = tile.len().saturating_sub(W).min(at.max(0) as usize);
+    let (left, right) = staged.split_at_mut(TAP_MARGIN);
+    left.fill(*tile.first()?);
+    right[..2 * W + TAP_MARGIN].fill(*tile.last()?);
+    if let Some(window) = tile[from..].first_chunk::<W>() {
+        right[..W].copy_from_slice(window); // splot-copy-ok: one clipped CCSO group
+    } else {
+        right[..tile.len()].copy_from_slice(tile); // splot-copy-ok: one clipped CCSO group
+    }
+    let shift = usize::try_from(at - from as isize + TAP_MARGIN as isize).ok()?;
+    staged.get(shift..)?.first_chunk()
 }
 
 #[expect(clippy::inline_always)]
@@ -482,9 +496,10 @@ fn ccso_unit_lanes<
                 Some(([c, r0, r1], (y3 - dst_oy).checked_mul(dst_s)?))
             }
         };
-        if groups > 0 {
-            for y3 in y_start..y_end {
-                let ([center_row, row0, row1], dst_off) = luma_rows_at(y3)?;
+        let [a, b, c] = &mut [[L::default(); STAGED]; 3];
+        for y3 in y_start..y_end {
+            let ([center_row, row0, row1], dst_off) = luma_rows_at(y3)?;
+            if groups > 0 {
                 let c_in = center_row
                     .get(c_x0..c_x0 + luma_span)?
                     .as_chunks::<WIDE_LUMA>()
@@ -518,11 +533,7 @@ fn ccso_unit_lanes<
                     add(offset, &mut dst_in[g])?;
                 }
             }
-        }
-        if first != x_start || end != x_end {
-            let [a, b, c] = &mut [[L::default(); 2 * GROUP]; 3];
-            for y3 in y_start..y_end {
-                let ([center_row, row0, row1], dst_off) = luma_rows_at(y3)?;
+            if first != x_start || end != x_end {
                 let destination = planes.dst.get_mut(dst_off..dst_off + dst_w)?;
                 for (start, stop) in [(x_start, first), (end, x_end)] {
                     for (i, samples) in destination
@@ -531,9 +542,9 @@ fn ccso_unit_lanes<
                         .enumerate()
                     {
                         let at = ((start + i * GROUP) << SUB_X) as isize;
-                        let center = ccso_taps(center_row, at, tile_clamp, &mut a[..2 * step])?;
-                        let tap0 = ccso_taps(row0, at + dx0, tile_clamp, &mut b[..2 * step])?;
-                        let tap1 = ccso_taps(row1, at + dx1, tile_clamp, &mut c[..2 * step])?;
+                        let center = ccso_taps::<L, WIDE_LUMA>(center_row, at, tile_clamp, a)?;
+                        let tap0 = ccso_taps::<L, WIDE_LUMA>(row0, at + dx0, tile_clamp, b)?;
+                        let tap1 = ccso_taps::<L, WIDE_LUMA>(row1, at + dx1, tile_clamp, c)?;
                         let index = wide_index(center, tap0, tap1)?;
                         let offset = lookup(index);
                         if OBSERVE {
@@ -720,11 +731,12 @@ mod tests {
                         for width in [1usize, 3, 15, 16, 17, 31, 32, 33, 49, 65] {
                             let (luma_w, rows, luma_rows) = ((width << sub_x) + 4, 2usize, 4usize);
                             let (clamp, y_clamp) = ((0, luma_w - 1), (0, luma_rows - 1));
-                            let spans: &[(usize, usize)] = if width > 1 {
-                                &[(0, width), (1, width)]
-                            } else {
-                                &[(0, 1)]
-                            };
+                            let spans = [
+                                ((0, width), clamp),
+                                ((1, width), clamp),
+                                ((1, width), (2, 2 + luma_w / 3)),
+                                ((1, width), (2, luma_w * 2 / 3)),
+                            ];
                             for pat in 0..4u32 {
                                 let mut make = |len: usize| -> Vec<u16> {
                                     (0..len)
@@ -745,7 +757,7 @@ mod tests {
                                 if width == 1 && pat == 3 {
                                     base[0] = max_s / 2;
                                 }
-                                for &span in spans {
+                                for (span, clamp) in spans {
                                     let mut want = base.clone();
                                     for row_idx in 0..rows {
                                         let yl = (row_idx + 1) as isize;
@@ -791,8 +803,8 @@ mod tests {
                                     let mut got16 = base.clone();
                                     assert!(call!(&mut got16, &luma, luma_w, clamp, bo_only));
                                     assert_eq!(got16, want);
-                                    if (width == 1
-                                        || (width == 32 && sub_x == 0 && span == (0, 32)))
+                                    if span.0 == 0
+                                        && (width == 1 || (width == 32 && sub_x == 0))
                                         && bo_only
                                         && pat == 0
                                     {

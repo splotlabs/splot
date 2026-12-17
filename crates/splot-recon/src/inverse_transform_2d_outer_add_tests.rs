@@ -19,7 +19,7 @@ fn copy_slice<T: Copy>(src: &[T]) -> Vec<T> {
 }
 
 fn check_fused<T: ReconSample + PartialEq + core::fmt::Debug>(
-    tbl: InverseTransformAdd,
+    tbl: &InverseTransformAdd,
     inputs: [(&[i32], Option<FlatDequant>); 2],
     (bd, st): (BitDepth, usize),
     (pred, blk, exp): (&[T], &[T], &[T]),
@@ -102,6 +102,8 @@ fn fused_deep_and_secondary_add_match_residual_path() {
         (2, 3, 3, false),
         (3, 2, 6, true),
         (3, 3, 9, false),
+        (3, 3, 0, false),
+        (3, 4, 0, false),
         (4, 3, 2, false),
         (4, 3, 0, false),
         (4, 5, 0, false),
@@ -125,11 +127,13 @@ fn fused_deep_and_secondary_add_match_residual_path() {
                 InverseTransformAdd::new(tx, lw, lh, ddt).unwrap(),
                 i32::from(bd.max_sample()),
             );
-            for pat in 0..10 {
+            for pat in 0..11 {
                 let len = match pat {
                     0 => 1,
-                    1 | 8 | 9 => 1 + bw,
-                    7 => bw,
+                    1 => 1 + bw,
+                    3 => (bh - 1) * bw,
+                    7 | 10 => bw,
+                    8 | 9 => 2 * bw,
                     _ => bw * bh,
                 };
                 let ext = [i32::MIN, i32::MAX, -65_536, 65_535, 1 << 20, -(1 << 23)];
@@ -141,6 +145,7 @@ fn fused_deep_and_secondary_add_match_residual_path() {
                         4 | 8 => ext[i % ext.len()],
                         5 if i / bw >= 4 && i / bw != 6 && i / bw != bh / 2 => 0,
                         6 => i32::from(i / bw == 5) * 400,
+                        10 => i32::from(i == 0) * 400,
                         _ => lcg(&mut rng, 800) - 400,
                     })
                     .collect();

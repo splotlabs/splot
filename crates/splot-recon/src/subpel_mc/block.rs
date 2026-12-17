@@ -177,18 +177,25 @@ impl Taps {
     }
 }
 
-static PASSES: [[(Option<&Taps>, i32, u32); NUM_PHASES]; NUM_FILTER_TYPES] = {
-    let mut table = [[(None, 0, 0); NUM_PHASES]; NUM_FILTER_TYPES];
-    let mut filter = 0;
-    while filter < NUM_FILTER_TYPES {
-        let mut phase = 0;
-        while phase < NUM_PHASES {
-            if let Some(taps) = &TAPS[filter][phase] {
-                table[filter][phase] = (Some(taps), taps.start as i32 - 3, taps.span() as u32 - 1);
-            }
-            phase += 1;
+/// The passes of one filter by phase, with the samples each reads before the first and past the last one it predicts.
+#[derive(Clone, Copy)]
+pub(super) struct Passes {
+    pub(super) taps: [Option<&'static Taps>; NUM_PHASES],
+    pub(super) reach: [[u8; NUM_PHASES]; 2],
+}
+
+pub(super) static PASSES: [Passes; NUM_FILTER_TYPES] = {
+    let (taps, reach) = ([None; NUM_PHASES], [[0; NUM_PHASES]; 2]);
+    let mut table = [Passes { taps, reach }; NUM_FILTER_TYPES];
+    let mut at = 0;
+    while at < NUM_FILTER_TYPES * NUM_PHASES {
+        let (filter, phase) = (at / NUM_PHASES, at % NUM_PHASES);
+        if let Some(taps) = &TAPS[filter][phase] {
+            table[filter].taps[phase] = Some(taps);
+            table[filter].reach[0][phase] = (3 - taps.start) as u8;
+            table[filter].reach[1][phase] = (taps.start + taps.span() - 4) as u8;
         }
-        filter += 1;
+        at += 1;
     }
     table
 };
@@ -318,12 +325,13 @@ impl Window {
     #[inline(always)]
     pub(super) fn of_filters(filters: [usize; 2], w: usize, h: usize, [x, y]: [i32; 2]) -> Self {
         let pass = |filter: usize, size: usize, start: i32| {
-            let (taps, offset, extent) =
-                PASSES[filter % NUM_FILTER_TYPES][((start >> 6) & SUBPEL_MASK) as usize];
+            let passes = &PASSES[filter % NUM_FILTER_TYPES];
+            let phase = ((start >> 6) & SUBPEL_MASK) as usize;
+            let (lead, tail) = (passes.reach[0][phase], passes.reach[1][phase]);
             (
-                taps,
-                (start >> SCALE_SUBPEL_BITS) + offset,
-                (size + extent as usize) as u16,
+                passes.taps[phase],
+                (start >> SCALE_SUBPEL_BITS) - i32::from(lead),
+                size as u16 + u16::from(lead) + u16::from(tail),
             )
         };
         let (horizontal, column, columns) = pass(filters[0], w, x);

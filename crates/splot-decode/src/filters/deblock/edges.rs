@@ -8,16 +8,17 @@ use splot_recon::{
 
 use fearless_simd::{Simd, mask16x16, prelude::*, u8x32, u16x16};
 
-use super::facts::{COVERED, EDGE_H, EDGE_V, LOSSLESS, PlaneFacts, SKIP, padded_stride};
-use super::grid::{MiCell, MiGrid};
+use super::facts::{
+    COVERED, EDGE_H, EDGE_V, LOSSLESS, PlaneFacts, SKIP, SUB_H, SUB_V, TX_H, TX_V, padded_stride,
+};
 use super::{
-    DeblockBlock, DeblockError, EdgeContext, GATHER_HALF, MAX_WIDTHS, MI_SIZE, PlaneCtx, PlanePass,
-    SB_SIZE, StrengthCache, edge_decision, on_sub_pu_edge, starts_tile, sub_pu_base,
+    DeblockError, GATHER_HALF, MI_SIZE, PlaneCtx, PlanePass, SB_SIZE, StrengthCache, starts_tile,
 };
 
 type ControlKey = (usize, usize, usize, (usize, usize), bool);
 const SB_EDGE: u16 = 1 << 8;
 const NO_FILTER: u16 = 1 << 9;
+const REPEATS: u16 = !(EDGE_H | SUB_H | TX_H | 7 << 3);
 const GROUP: usize = 16;
 const LANE_INDEX: [u16; GROUP] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 pub(super) const LONE_RUN: usize = 8;
@@ -41,14 +42,14 @@ gen_structs! {
     pub(crate) struct PassEdges {
         edges: Vec<DeblockEdge>, rows: usize, cols: usize, stride: usize, first_row: usize,
         controls: [(Vec<u16>, ControlKey); 2], marks: Vec<u16>, live: Vec<bool>,
-        seen: Vec<(MiCell, MiCell, DeblockEdge)>, repeat: Vec<bool>, strengths: [Option<Box<StrengthCache>>; 3],
+        strengths: [Option<Box<StrengthCache>>; 3],
     }
     pub(super) struct PassGeometry['a] {
         pub(super) mi_rows: usize, pub(super) mi_cols: usize, pub(super) tile_starts: Option<&'a [u32]>,
         pub(super) disable_loopfilters_across_tiles: bool, pub(super) width: usize, pub(super) height: usize,
     }
     #[derive(Clone, Copy)]
-    struct Side[S: Simd] { keys: u16x16<S>, info: u16x16<S>, qindex: u16x16<S> }
+    struct Side[S: Simd] { info: u16x16<S>, qindex: u16x16<S> }
     struct Strengths['a] { cache: &'a StrengthCache, last: (u16, [u16; 2]) }
     #[derive(Clone, Copy)]
     pub(super) struct LoneRun['a] { pub(super) x_p: usize, pub(super) y_p: usize, pub(super) edges: &'a [DeblockEdge] }
@@ -95,7 +96,7 @@ impl<'a> Strengths<'a> {
 
 def_fns! {
     #[inline(always)]
-    fn decide_lanes[S: Simd, const PLANE: usize, const PASS: usize](
+    fn decide_lanes[S: Simd, const CHROMA: bool, const PASS: usize](
         simd: S, (curr, prev): (Side<S>, Side<S>), [curr_q, curr_side, prev_q, prev_side]: [u16x16<S>; 4],
         control: u16x16<S>, valid: mask16x16<S>,
     ) -> ([u16x16<S>; 4], bool) => {
@@ -103,44 +104,24 @@ def_fns! {
         let zero = splat(0);
         let set = |v: u16x16<S>, bit: u16| (v & bit).simd_eq(splat(bit));
         let uncovered = !(set(curr.info, COVERED) & set(prev.info, COVERED)) & valid;
-        let block_edge = if PASS == 0 { EDGE_V } else { EDGE_H };
-        let skipped = (curr.info & (block_edge | SKIP)).simd_eq(splat(SKIP));
+        let (tx_edge, block_edge, sub_edge) = if PASS == 0 { (TX_V, EDGE_V, SUB_V) } else { (TX_H, EDGE_H, SUB_H) };
+        let (same, sub) = (!set(curr.info, tx_edge), set(curr.info, sub_edge));
+        let skipped = (curr.info & (block_edge | sub_edge | SKIP)).simd_eq(splat(SKIP));
         let strong = |q: u16x16<S>, side: u16x16<S>| !(q.simd_eq(zero) | side.simd_eq(zero));
-        let apply = !(curr.keys.simd_eq(prev.keys) | skipped | set(control, NO_FILTER))
-            & (strong(curr_q, curr_side) | strong(prev_q, prev_side)) & valid;
         let code = |info: u16x16<S>| (info >> (3 * PASS as u32)) & 7;
         let size = code(curr.info).min(code(prev.info)).min(control & 0xff);
-        let table = u8x32::from_slice(simd, &WIDTHS[usize::from(PLANE != 0)]);
+        let table = u8x32::from_slice(simd, &WIDTHS[usize::from(CHROMA)]);
         let widths = simd.swizzle_dyn_within_blocks_u8x32(table, (size * 0x0101 + ((control & SB_EDGE) << 3)).bitcast::<u8x32<S>>());
         let combine = |c: u16x16<S>, p: u16x16<S>| { let sum = c + p; simd.select_u16x16(c.min(p).simd_eq(zero), sum, (sum + 1) >> 1) };
+        let weaken = |v: u16x16<S>| simd.select_u16x16(same, v >> 3, v);
+        let (q_thr, side) = (weaken(combine(curr_q, prev_q)), weaken(combine(curr_side, prev_side)));
+        let apply = !((same & !sub) | skipped | set(control, NO_FILTER))
+            & (strong(curr_q, curr_side) | strong(prev_q, prev_side)) & strong(q_thr, side) & valid;
         let lossless = |info: u16x16<S>| (info & LOSSLESS) >> 7;
         let keep = |v: u16x16<S>| simd.select_u16x16(apply, v, zero);
-        ([keep(combine(curr_q, prev_q)), keep(combine(curr_side, prev_side)), keep(widths.bitcast::<u16x16<S>>()), keep(lossless(prev.info) | lossless(curr.info) << 1)], uncovered.any_true())
+        ([keep(q_thr), keep(side), keep(widths.bitcast::<u16x16<S>>()), keep(lossless(prev.info) | lossless(curr.info) << 1)], uncovered.any_true())
     };
     const fn size_code(size: u32) -> u32 => match size.checked_ilog2() { Some(log) => log.saturating_sub(1), None => 0 };
-    #[inline(always)]
-    fn edge_at_blocks[const PLANE: usize, const PASS: usize](
-        (curr, prev): (&DeblockBlock, &DeblockBlock), ctx: EdgeContext, geometry: &PassGeometry<'_>, strengths: &StrengthCache,
-    ) -> Result<DeblockEdge, DeblockError> => {
-        let EdgeContext { row, col, plane_sub_x, plane_sub_y, tile_edge, .. } = ctx;
-        if geometry.disable_loopfilters_across_tiles && tile_edge { return Ok(DeblockEdge::NONE); }
-        let sb_edge = PASS == 1 && (row * MI_SIZE).is_multiple_of(SB_SIZE) || PASS == 0 && tile_edge;
-        let (x_p, y_p) = ((col * MI_SIZE) >> plane_sub_x, (row * MI_SIZE) >> plane_sub_y);
-        let Some(decision) = edge_decision::<PASS>(curr, prev, x_p, y_p, ctx, strengths) else { return Ok(DeblockEdge::NONE); };
-        let (mut filter_size, (dx, dy), reach) = (decision.filter_size, if PASS == 0 { (1, 0) } else { (0, 1) }, if PLANE == 0 { 16 } else { 8 });
-        if x_p + dx * reach > geometry.width || y_p + dy * reach > geometry.height { filter_size = filter_size.min(reach); }
-        let (neg, pos) = MAX_WIDTHS[usize::from(PLANE != 0)][usize::from(sb_edge)][filter_size.min(64)];
-        if neg == 0 || pos == 0 { return Ok(DeblockEdge::NONE); }
-        DeblockEdge::new(decision.q_thr, decision.side, neg.into(), pos.into(), decision.prev_lossless, decision.curr_lossless).ok_or(DeblockError::SampleFilter)
-    };
-    fn repeats[const PASS: usize]((curr, prev): (&DeblockBlock, &DeblockBlock), ctx: EdgeContext) -> bool => {
-        let (sub_x, sub_y) = (ctx.plane_sub_x, ctx.plane_sub_y);
-        let ((x_p, y_p), (dx, dy)) = (((ctx.col * MI_SIZE) >> sub_x, (ctx.row * MI_SIZE) >> sub_y), if PASS == 0 { (1, 0) } else { (0, 1) });
-        let fixed = |(x, y): (usize, usize)| if PASS == 0 { x } else { y };
-        curr.sub_pu_size.is_none() && prev.sub_pu_size.is_none()
-            || (curr.prediction, curr.sub_pu_size) == (prev.prediction, prev.sub_pu_size)
-            || fixed(sub_pu_base(curr, x_p, y_p, sub_x, sub_y)) != fixed(sub_pu_base(prev, x_p.saturating_sub(dx), y_p.saturating_sub(dy), sub_x, sub_y))
-    };
     fn differs[T: ReconSample](new: &[T], old: impl IntoIterator<Item = T>) -> bool =>
         new.iter().zip(old).fold(0, |diff, (new, old)| diff | (new.to_u16() ^ old.to_u16())) != 0;
 }
@@ -149,7 +130,7 @@ impl PassEdges {
     def_fns! {
         pub(super) fn has_storage(&self) -> bool =>
             self.edges.capacity() != 0 || self.controls.iter().any(|c| c.0.capacity() != 0)
-                || self.marks.capacity() != 0 || self.seen.capacity() != 0 || self.live.capacity() != 0 || self.repeat.capacity() != 0;
+                || self.marks.capacity() != 0 || self.live.capacity() != 0;
         pub(super) fn for_frame(mut self) -> Self => {
             for (controls, _) in &mut self.controls { controls.clear(); }
             self
@@ -165,16 +146,14 @@ impl PassEdges {
                 }
             }
         };
-        pub(super) fn build(&mut self, backend: splot_core::simd::SimdBackend, grid: &MiGrid<'_>, plane_pass: &PlanePass, geometry: &PassGeometry<'_>) -> Result<(), DeblockError> =>
+        pub(super) fn build(&mut self, backend: splot_core::simd::SimdBackend, facts: &PlaneFacts, plane_pass: &PlanePass, geometry: &PassGeometry<'_>) -> Result<(), DeblockError> =>
             match (plane_pass.plane, plane_pass.pass) {
-                (0, 0) => self.build_specialized::<0, 0>(backend, grid, plane_pass, geometry),
-                (0, _) => self.build_specialized::<0, 1>(backend, grid, plane_pass, geometry),
-                (1, 0) => self.build_specialized::<1, 0>(backend, grid, plane_pass, geometry),
-                (1, _) => self.build_specialized::<1, 1>(backend, grid, plane_pass, geometry),
-                (2, 0) => self.build_specialized::<2, 0>(backend, grid, plane_pass, geometry),
-                _ => self.build_specialized::<2, 1>(backend, grid, plane_pass, geometry),
+                (0, 0) => self.build_specialized::<false, 0>(backend, facts, plane_pass, geometry),
+                (0, _) => self.build_specialized::<false, 1>(backend, facts, plane_pass, geometry),
+                (_, 0) => self.build_specialized::<true, 0>(backend, facts, plane_pass, geometry),
+                _ => self.build_specialized::<true, 1>(backend, facts, plane_pass, geometry),
             };
-        fn build_specialized[const PLANE: usize, const PASS: usize](&mut self, backend: splot_core::simd::SimdBackend, grid: &MiGrid<'_>, plane_pass: &PlanePass, geometry: &PassGeometry<'_>) -> Result<(), DeblockError> => {
+        fn build_specialized[const CHROMA: bool, const PASS: usize](&mut self, backend: splot_core::simd::SimdBackend, facts: &PlaneFacts, plane_pass: &PlanePass, geometry: &PassGeometry<'_>) -> Result<(), DeblockError> => {
             let ((sub_x, sub_y), row_step) = ((plane_pass.plane_sub_x, plane_pass.plane_sub_y), plane_pass.row_step);
             let end = plane_pass.mi_row_range.1.min(geometry.mi_rows);
             let mut first = plane_pass.mi_row_range.0.div_ceil(row_step).saturating_mul(row_step);
@@ -189,122 +168,23 @@ impl PassEdges {
             self.live.clear();
             self.live.resize(if PASS == 0 { self.cols } else { self.rows }, false);
             let (qd, df, bd) = (plane_pass.quant_delta, plane_pass.df_delta_q, plane_pass.bit_depth);
-            let mut strengths = self.strengths[PLANE].take().unwrap_or_else(|| Box::new(StrengthCache::new(qd, df, bd)));
+            let mut strengths = self.strengths[plane_pass.plane].take().unwrap_or_else(|| Box::new(StrengthCache::new(qd, df, bd)));
             strengths.prepare(qd, df, bd);
-            let result = self.build_specialized_with_strengths::<PLANE, PASS>(backend, grid, plane_pass, geometry, first, &strengths);
-            self.strengths[PLANE] = Some(strengths);
+            let result = self.build_from_facts::<CHROMA, PASS>(backend, facts, plane_pass, geometry, first, &strengths);
+            self.strengths[plane_pass.plane] = Some(strengths);
             result
         };
-        fn build_specialized_with_strengths[const PLANE: usize, const PASS: usize](&mut self, backend: splot_core::simd::SimdBackend, grid: &MiGrid<'_>, plane_pass: &PlanePass, geometry: &PassGeometry<'_>, first: usize, strengths: &StrengthCache) -> Result<(), DeblockError> => {
-            let (sub_x, row_step) = (plane_pass.plane_sub_x, plane_pass.row_step);
-            if !plane_pass.allow_df_sub_pu {
-                let facts = grid.facts.ok_or(DeblockError::Workspace)?;
-                return self.build_from_facts::<PLANE, PASS>(backend, facts, plane_pass, geometry, first, strengths);
-            }
-            if PASS == 0 {
-                let (reach, mut inner): (usize, Option<(MiCell, DeblockEdge)>) = (if PLANE == 0 { 16 } else { 8 }, None);
-                self.seen.clear(); self.seen.resize(self.cols, Default::default());
-                self.repeat.clear(); self.repeat.resize(self.cols.div_ceil(GROUP), false);
-                let same = |a: &[MiCell], b: &[MiCell]| a.len() == b.len() && a.iter().zip(b).fold(0, |d, (a, b)| d | (a.base ^ b.base)) == 0;
-                for row_index in 0..self.rows {
-                    let (r, row_out) = (first + row_index * row_step, row_index * self.stride);
-                    self.edges[row_out] = DeblockEdge::NONE;
-                    if self.cols <= 1 { continue; }
-                    let ids = grid.row_cells::<PLANE>(r, self.cols)?;
-                    let above = match row_index { 0 => None, _ => Some(grid.row_cells::<PLANE>(r - row_step, self.cols)?) };
-                    for (group, start) in (1..self.cols).step_by(GROUP).enumerate() {
-                        let end = (start + GROUP).min(self.cols);
-                        let cells = start - 1..end;
-                        if self.repeat[group] && above.is_some_and(|a| same(&a[cells.clone()], &ids[cells])) {
-                            let above_out = row_out - self.stride;
-                            self.edges.copy_within(above_out + start..above_out + end, row_out + start);
-                            continue;
-                        }
-                        let (mut repeat, mut col_index) = (true, start);
-                        while col_index < end {
-                            let ((id, c), left) = ((ids[col_index], col_index << sub_x), ids[col_index - 1]);
-                            if id != left {
-                                let edge = match self.seen[col_index] {
-                                    (sl, s, edge) if (sl, s) == (left, id) => edge,
-                                    _ => {
-                                        let blocks = (grid.record::<PLANE>(id, r, c)?, grid.record::<PLANE>(left, r, c)?);
-                                        let ctx = plane_pass.edge_context(r, c, starts_tile(geometry.tile_starts, c));
-                                        let edge = edge_at_blocks::<PLANE, 0>(blocks, ctx, geometry, strengths)?;
-                                        if repeats::<0>(blocks, ctx) { self.seen[col_index] = (left, id, edge); } else { repeat = false; }
-                                        edge
-                                    }
-                                };
-                                self.edges[row_out + col_index] = edge;
-                                self.live[col_index] |= !edge.is_none();
-                                col_index += 1;
-                                continue;
-                            }
-                            let prev = grid.record::<PLANE>(id, r, c)?;
-                            let cells = col_index..col_index + ids[col_index..end].iter().take_while(|&&cell| cell == id).count();
-                            col_index = cells.end;
-                            self.edges[row_out + cells.start..row_out + cells.end].fill(DeblockEdge::NONE);
-                            let Some(size) = prev.sub_pu_size else { continue; };
-                            for k in cells {
-                                if on_sub_pu_edge::<0>(prev, size, k * MI_SIZE, sub_x).is_none() { continue; }
-                                let tile_edge = starts_tile(geometry.tile_starts, k << sub_x);
-                                let alike = !tile_edge && k * MI_SIZE + reach <= geometry.width;
-                                let edge = match inner {
-                                    Some((cached, edge)) if alike && cached == id => edge,
-                                    _ => edge_at_blocks::<PLANE, 0>((prev, prev), plane_pass.edge_context(r, k << sub_x, tile_edge), geometry, strengths)?,
-                                };
-                                if alike { inner = Some((id, edge)); }
-                                self.edges[row_out + k] = edge;
-                                self.live[k] |= !edge.is_none();
-                            }
-                        }
-                        self.repeat[group] = repeat;
-                    }
-                }
-                return Ok(());
-            }
-            let sub_y = plane_pass.plane_sub_y;
-            for row_index in 0..self.rows {
-                let r = first + row_index * row_step;
-                let prev_r = r.checked_sub(1 << sub_y).ok_or(DeblockError::UncoveredMi { row: r, col: 0 })?;
-                let (row_tile_edge, row_out) = (starts_tile(geometry.tile_starts, r), row_index * self.stride);
-                let (curr_ids, prev_ids) = (grid.row_cells::<PLANE>(r, self.cols)?, grid.row_cells::<PLANE>(prev_r, self.cols)?);
-                self.edges[row_out..row_out + self.cols].fill(DeblockEdge::NONE);
-                let (mut row_live, mut col_index) = (false, 0);
-                while col_index < self.cols {
-                    let (c, ids) = (col_index << sub_x, (curr_ids[col_index], prev_ids[col_index]));
-                    if ids.0 == ids.1 {
-                        let run = 1 + curr_ids[col_index + 1..].iter().zip(&prev_ids[col_index + 1..]).take_while(|&(&a, &b)| a == ids.0 && b == ids.0).count();
-                        let record = grid.record::<PLANE>(ids.0, r, c)?;
-                        if record.sub_pu_size.is_some() {
-                            let edge = edge_at_blocks::<PLANE, 1>((record, record), plane_pass.edge_context(r, c, row_tile_edge), geometry, strengths)?;
-                            if !edge.is_none() { self.edges[row_out + col_index..row_out + col_index + run].fill(edge); row_live = true; }
-                        }
-                        col_index += run;
-                        continue;
-                    }
-                    let (curr, prev) = (grid.record::<PLANE>(ids.0, r, c)?, grid.record::<PLANE>(ids.1, prev_r, c)?);
-                    let ctx = plane_pass.edge_context(r, c, row_tile_edge);
-                    let run = if repeats::<1>((curr, prev), ctx) {
-                        curr_ids[col_index..].iter().zip(&prev_ids[col_index..]).take_while(|&(&a, &b)| (a, b) == ids).count()
-                    } else { 1 };
-                    let edge = edge_at_blocks::<PLANE, 1>((curr, prev), ctx, geometry, strengths)?;
-                    if !edge.is_none() { self.edges[row_out + col_index..row_out + col_index + run].fill(edge); row_live = true; }
-                    col_index += run;
-                }
-                self.live[row_index] = row_live;
-            }
-            Ok(())
-        };
-        fn build_from_facts[const PLANE: usize, const PASS: usize](&mut self, backend: splot_core::simd::SimdBackend, facts: &PlaneFacts, plane_pass: &PlanePass, geometry: &PassGeometry<'_>, first: usize, cache: &StrengthCache) -> Result<(), DeblockError> => {
+        fn build_from_facts[const CHROMA: bool, const PASS: usize](&mut self, backend: splot_core::simd::SimdBackend, facts: &PlaneFacts, plane_pass: &PlanePass, geometry: &PassGeometry<'_>, first: usize, cache: &StrengthCache) -> Result<(), DeblockError> => {
             let (sub_x, mut strengths, (rows, cols, stride)) = (plane_pass.plane_sub_x, Strengths::new(cache), (self.rows, self.cols, self.stride));
-            let (reach, disable) = (if PLANE == 0 { 16 } else { 8 }, geometry.disable_loopfilters_across_tiles);
+            let (reach, disable) = (if CHROMA { 8 } else { 16 }, geometry.disable_loopfilters_across_tiles);
+            let no_edge = if PASS == 0 { TX_V | SUB_V } else { TX_H | SUB_H };
             let control = |near: bool, sb_edge: bool, tile: bool| {
                 size_code(if near { reach as u32 } else { 64 }) as u16 | if sb_edge || tile { SB_EDGE } else { 0 } | if tile && disable { NO_FILTER } else { 0 }
             };
             if PASS == 0 {
                 let tiles = geometry.tile_starts.map_or((0, 0), |s| (s.as_ptr() as usize, s.len()));
                 let key = (stride, geometry.width, sub_x, tiles, disable);
-                let (controls, laid_out) = &mut self.controls[usize::from(PLANE != 0)];
+                let (controls, laid_out) = &mut self.controls[usize::from(CHROMA)];
                 if *laid_out != key || controls.len() != stride {
                     controls.clear();
                     controls.extend((0..stride).map(|col| control(col * MI_SIZE + reach > geometry.width, false, starts_tile(geometry.tile_starts, col << sub_x))));
@@ -322,10 +202,11 @@ impl PassEdges {
                     let uncovered = || DeblockError::UncoveredMi { row: r, col: 0 };
                     let curr = facts.row(cell_row, offset, span).ok_or_else(uncovered)?;
                     let prev = facts.row(cell_row - PASS, 0, span).ok_or_else(uncovered)?;
-                    if PASS == 1 && curr[0].get(..cols).is_some_and(|k| prev[0].get(..cols) == Some(k)) && (0..span).step_by(GROUP).all(|at| {
+                    if PASS == 1 && (0..span).step_by(GROUP).all(|at| {
                         let load = |w: &[u16]| u16x16::from_slice(simd, &w[at..at + GROUP]);
                         let valid = lane.simd_lt(u16x16::splat(simd, (cols - at).min(GROUP) as u16));
-                        !((load(curr[1]) & load(prev[1]) & COVERED).simd_eq(u16x16::splat(simd, 0)) & valid).any_true()
+                        let clean = (load(curr[0]) & (load(prev[0]) | TX_H | SUB_H) & (COVERED | TX_H | SUB_H)).simd_eq(u16x16::splat(simd, COVERED));
+                        !(!clean & valid).any_true()
                     }) { continue; }
                     let row_control = u16x16::splat(simd, if PASS == 1 {
                         control(cell_row * MI_SIZE + reach > geometry.height, (r * MI_SIZE).is_multiple_of(SB_SIZE), false)
@@ -334,12 +215,12 @@ impl PassEdges {
                     let out = row_index * stride;
                     self.edges[out] = DeblockEdge::NONE;
                     let mut row_marks = u16x16::splat(simd, 0);
-                    let controls = if PASS == 0 { self.controls[usize::from(PLANE != 0)].0.get(offset..offset + span) } else { Some(&[][..]) };
+                    let controls = if PASS == 0 { self.controls[usize::from(CHROMA)].0.get(offset..offset + span) } else { Some(&[][..]) };
                     let marks = if PASS == 0 { self.marks.get_mut(offset..offset + span) } else { Some(&mut [][..]) };
                     let mut same_left = false;
                     let above = if PASS == 0 && row_index > 0 && span != 0 {
                         let above = facts.row(cell_row - 1, 0, span + offset).ok_or_else(uncovered)?;
-                        let first_cell = |[k, i, q]: [&[u16]; 3]| (k[0], i[0] & !EDGE_H, q[0]);
+                        let first_cell = |[i, q]: [&[u16]; 2]| (i[0] & REPEATS, q[0]);
                         same_left = first_cell(above) == first_cell(prev);
                         Some(above.map(|w| w[offset..].as_chunks::<GROUP>().0))
                     } else { None };
@@ -348,11 +229,11 @@ impl PassEdges {
                     let (Some(controls), Some(marks), Some(edges)) = (controls, marks, rest.get_mut(offset..offset + span)) else { return Err(DeblockError::Workspace); };
                     for (group, at) in (0..span).step_by(GROUP).enumerate() {
                         let lanes = at..at + GROUP;
-                        let side = |[k, i, q]: [&[u16]; 3]| Side { keys: u16x16::from_slice(simd, &k[lanes.clone()]), info: u16x16::from_slice(simd, &i[lanes.clone()]), qindex: u16x16::from_slice(simd, &q[lanes.clone()]) };
+                        let side = |[i, q]: [&[u16]; 2]| Side { info: u16x16::from_slice(simd, &i[lanes.clone()]), qindex: u16x16::from_slice(simd, &q[lanes.clone()]) };
                         let curr = side(curr);
                         if let Some(above) = above {
-                            let [k, i, q] = above.map(|w| u16x16::from_slice(simd, &w[group]));
-                            let same = ((curr.keys ^ k) | (curr.info ^ i) & !EDGE_H | (curr.qindex ^ q)).bitcast::<u8x32<_>>().simd_eq(0).to_bitmask();
+                            let [i, q] = above.map(|w| u16x16::from_slice(simd, &w[group]));
+                            let same = ((curr.info ^ i) & REPEATS | (curr.qindex ^ q)).bitcast::<u8x32<_>>().simd_eq(0).to_bitmask();
                             let repeats = same_left && same == u64::from(u32::MAX);
                             same_left = same >> 30 == 3;
                             if let Some(above) = above_edges.get(lanes.clone()) && repeats {
@@ -363,13 +244,13 @@ impl PassEdges {
                         let sides = (curr, side(prev));
                         let valid = lane.simd_lt(u16x16::splat(simd, (cols - offset - at).min(GROUP) as u16));
                         let control = if PASS == 0 { u16x16::from_slice(simd, &controls[lanes.clone()]) } else { row_control };
-                        if sides.0.keys.simd_eq(sides.1.keys).all_true() {
+                        if (sides.0.info & no_edge).simd_eq(u16x16::splat(simd, 0)).all_true() {
                             let covered = |info: u16x16<_>| (info & COVERED).simd_eq(u16x16::splat(simd, COVERED));
                             if (!(covered(sides.0.info) & covered(sides.1.info)) & valid).any_true() { return Err(uncovered()); }
                             edges[lanes].fill(DeblockEdge::NONE);
                             continue;
                         }
-                        let (words, uncovered_lane) = decide_lanes::<_, PLANE, PASS>(simd, sides, strengths.of(simd, sides.0.qindex, sides.1.qindex), control, valid);
+                        let (words, uncovered_lane) = decide_lanes::<_, CHROMA, PASS>(simd, sides, strengths.of(simd, sides.0.qindex, sides.1.qindex), control, valid);
                         if uncovered_lane { return Err(uncovered()); }
                         DeblockEdge::from_words(simd, words, edges.get_mut(lanes.clone()).and_then(|o| o.try_into().ok()).ok_or(DeblockError::Workspace)?);
                         if PASS == 0 { let m = &mut marks[lanes]; (u16x16::from_slice(simd, m) | words[0]).store_slice(m); } else { row_marks |= words[0]; }
@@ -517,40 +398,43 @@ impl LoneRun<'_> {
 mod strength_tests;
 
 #[cfg(test)]
+#[path = "sub_pu_tests.rs"]
+mod sub_pu_tests;
+
+#[cfg(test)]
 mod edge_timing_tests {
     use super::*;
     macro_rules! t_items { ($($i:item)*) => { $($i)* }; }
     t_items! {
-    pub(super) fn measure_decisions<S: Simd, const PLANE: usize, const PASS: usize>(simd: S, selected: (splot_core::simd::SimdPolicy, splot_core::simd::ResolvedBackend), count: usize) {
+    pub(super) fn measure_decisions<S: Simd, const CHROMA: bool, const PASS: usize>(simd: S, selected: (splot_core::simd::SimdPolicy, splot_core::simd::ResolvedBackend), count: usize) {
         use crate::kernel_timing::{KernelSource, fingerprint};
         use std::hint::black_box;
-        let (plane, pass) = (if PLANE == 0 { "luma" } else { "chroma" }, if PASS == 0 { "vertical" } else { "horizontal" });
+        let (plane, pass) = (if CHROMA { "chroma" } else { "luma" }, if PASS == 0 { "vertical" } else { "horizontal" });
         let label = format!("deblock/decide-{plane}-{pass}/16{}", if count == 16 { "" } else { "/partial" });
         let lanes = |bias: u16| core::array::from_fn::<_, GROUP, _>(|i| (i as u16 * 97 + bias) & 255);
-        let side = |bias: u16| {
-            let keys = lanes(bias);
-            let info: [u16; GROUP] = core::array::from_fn(|i| { let v = lanes(bias + 4)[i] | COVERED; if count < GROUP && i % 4 == 0 { v & !COVERED } else { v } });
-            (keys, info, Side { keys: u16x16::from_slice(simd, &keys), info: u16x16::from_slice(simd, &info), qindex: u16x16::from_slice(simd, &lanes(bias + 12)) })
+        let side = |bias: u16, edges: u16| {
+            let info: [u16; GROUP] = core::array::from_fn(|i| { let v = lanes(bias + 4)[i] | COVERED | if i % 5 == 0 { 0 } else { edges }; if count < GROUP && i % 4 == 0 { v & !COVERED } else { v } });
+            (info, Side { info: u16x16::from_slice(simd, &info), qindex: u16x16::from_slice(simd, &lanes(bias + 12)) })
         };
-        let ((curr_keys, curr_info, curr), (prev_keys, prev_info, prev)) = (side(13), side(21));
+        let ((curr_info, curr), (prev_info, prev)) = (side(13, TX_V | TX_H), side(21, 0));
         let control: [u16; GROUP] = core::array::from_fn(|i| if count == GROUP { 4 } else { match i % 3 { 0 => 4 | SB_EDGE, 1 => 4 | NO_FILTER, _ => 4 } });
         let (controls, valid) = (u16x16::from_slice(simd, &control), u16x16::from_fn(simd, |i| i as u16).simd_lt(u16x16::splat(simd, count as u16)));
         let strength_values = [21u16, 7, 17, 5];
         let (strengths, resolved) = (strength_values.map(|v| u16x16::splat(simd, v)), selected.1);
         let descriptor = format!(r#"{{"version":1,"operation":"deblock.decide","plane":"{plane}","pass":"{pass}","shape":[16],"valid_lanes":{count},"units":"edge cells","pattern":"linear-97","samples_per_call":{count},"parity":true}}"#);
         let id = format!("deblock.decide.{plane}.{pass}.{}", resolved.backend().kind());
-        let fp = fingerprint(curr_keys.iter().chain(&curr_info).chain(&lanes(25)).chain(&prev_keys).chain(&prev_info).chain(&lanes(33)).chain(&control).chain(&strength_values).flat_map(|x| x.to_le_bytes()).chain((count as u16).to_le_bytes()));
+        let fp = fingerprint(curr_info.iter().chain(&lanes(25)).chain(&prev_info).chain(&lanes(33)).chain(&control).chain(&strength_values).flat_map(|x| x.to_le_bytes()).chain((count as u16).to_le_bytes()));
         crate::test_support::check_kernel(
             &label, &descriptor, fp, (&id, KernelSource::generic(resolved.backend().kind().as_str()), false), &mut (),
-            |()| decide_lanes::<_, PLANE, PASS>(simd, black_box((curr, prev)), black_box(strengths), black_box(controls), black_box(valid)),
+            |()| decide_lanes::<_, CHROMA, PASS>(simd, black_box((curr, prev)), black_box(strengths), black_box(controls), black_box(valid)),
             |(), (result, uncovered)| {
                 let mut expected = [[0; GROUP]; 4];
                 for i in 0..count {
-                    let edge = if PASS == 0 { EDGE_V } else { EDGE_H };
-                    if curr_keys[i] == prev_keys[i] || (curr_info[i] & SKIP != 0 && curr_info[i] & edge == 0) || control[i] & NO_FILTER != 0 { continue; }
+                    let (edge, tx) = if PASS == 0 { (EDGE_V, TX_V) } else { (EDGE_H, TX_H) };
+                    if curr_info[i] & tx == 0 || (curr_info[i] & SKIP != 0 && curr_info[i] & edge == 0) || control[i] & NO_FILTER != 0 { continue; }
                     let size = |info: u16| ((info >> (3 * PASS)) & 7).min(control[i] & 255);
                     let dim = 4 << size(curr_info[i]).min(size(prev_info[i])).saturating_sub(1);
-                    let (neg, pos) = deblock_filter_max_width(dim, PLANE != 0, control[i] & SB_EDGE != 0);
+                    let (neg, pos) = deblock_filter_max_width(dim, CHROMA, control[i] & SB_EDGE != 0);
                     (expected[0][i], expected[1][i], expected[2][i]) = (19, 6, (neg as u16) << 8 | pos as u16);
                     expected[3][i] = u16::from(prev_info[i] & LOSSLESS != 0) + 2 * u16::from(curr_info[i] & LOSSLESS != 0);
                 }
@@ -569,10 +453,10 @@ fn kernel_timing_edge_decisions() {
     let selected = crate::kernel_backend::policy_and_backend();
     splot_core::with_simd!(selected.1.backend(), simd => {
         for count in [16, 9] {
-            edge_timing_tests::measure_decisions::<_, 0, 0>(simd, selected, count);
-            edge_timing_tests::measure_decisions::<_, 0, 1>(simd, selected, count);
-            edge_timing_tests::measure_decisions::<_, 1, 0>(simd, selected, count);
-            edge_timing_tests::measure_decisions::<_, 1, 1>(simd, selected, count);
+            edge_timing_tests::measure_decisions::<_, false, 0>(simd, selected, count);
+            edge_timing_tests::measure_decisions::<_, false, 1>(simd, selected, count);
+            edge_timing_tests::measure_decisions::<_, true, 0>(simd, selected, count);
+            edge_timing_tests::measure_decisions::<_, true, 1>(simd, selected, count);
         }
     });
 }

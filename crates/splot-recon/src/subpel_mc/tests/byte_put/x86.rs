@@ -133,7 +133,7 @@ pub(super) fn cells(
         },
     );
     let cells = [([0, 0], starts.map(|start| (start, BOUNDS)))];
-    let key = (usize::from(flt.pass_index(u32::from(wins[0].w))), bw);
+    let key = (usize::from(flt.pass_index(u32::from(wins[0].w))), bw, None);
     clamped.measure(
         "cell-program",
         ("avx2", "subpel.cell-program.avx2", false),
@@ -142,8 +142,8 @@ pub(super) fn cells(
         |out| {
             avx2::cell::program(
                 tok,
-                &mut [Some((&[view; 2], out, st)), None],
-                key,
+                &mut [Some(([&view; 2], out, st)), None],
+                &key,
                 black_box(&cells),
                 (FORWARD, 255),
             )

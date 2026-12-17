@@ -19,24 +19,12 @@ fn plane(seed: u32, [bw, bh, st]: [usize; 3], max: u16) -> Vec<u16> {
         .collect()
 }
 
-fn wp(
-    [bw, bh]: [usize; 2],
-    [px, py]: [i32; 2],
-    [hp, vp]: [i32; 2],
-    [pw, ph]: [usize; 2],
-    bd: BitDepth,
-) -> SubpelPredictParams {
-    let cl = |v: i32, sz: usize| v.clamp(0, sz as i32 - 1);
-    SubpelPredictParams {
-        start_x: (px << 10) + (hp << 6) + 32,
-        start_y: (py << 10) + (vp << 6) + 32,
-        first_x: cl(px + 1, pw),
-        last_x: cl(px + bw as i32 - 1, pw),
-        first_y: cl(py + 1, ph),
-        last_y: cl(py + bh as i32 - 1, ph),
-        bit_depth: bd,
-        ..full_pel_params(InterpolationFilter::Bilinear, bw, bh, 0, 0, 1, 1)
-    }
+fn search_plane<'a, T: ReconSample>(view: &'a PlaneSlice<'a, T>) -> SearchPlane<'a, T> {
+    SearchPlane::new(view, [view.width() as i32 - 1, view.height() as i32 - 1])
+}
+
+const fn start([px, py]: [i32; 2], [hp, vp]: [i32; 2]) -> [i32; 2] {
+    [(px << 4) + hp, (py << 4) + vp]
 }
 
 pub(super) fn scalar_search<T: Copy + Into<u16>>(
@@ -80,11 +68,14 @@ pub(super) fn scalar_search<T: Copy + Into<u16>>(
 fn check<T: ReconSample, P: ReconSample + Into<u16>>(
     pls: [&[T]; 2],
     [bw, bh, st]: [usize; 3],
-    ps: [SubpelPredictParams; 2],
+    (sz, at): ([usize; 2], [i32; 2]),
     bd: BitDepth,
 ) {
-    let (be, sz) = (crate::test_backend(), [ps[0].w, ps[0].h]);
+    let be = crate::test_backend();
     let vs = pls.map(|pl| PlaneSlice::from_strided(pl, st, bw, bh).unwrap());
+    let planes = [search_plane(&vs[0]), search_plane(&vs[1])];
+    let starts = [start(at, [3, 9]), start([at[0] - 1, at[1] + 1], [9, 3])];
+    let ps = [0, 1].map(|r| planes[r].params(starts[r], sz, bd).unwrap());
     let exp: [Vec<u16>; 2] = [0, 1].map(|i| {
         let mut win = vec![0u16; sz[0] * sz[1]];
         subpel_predict_block_strided_into_with(be, &vs[i], &ps[i], &mut win, sz[0]).unwrap();
@@ -95,12 +86,21 @@ fn check<T: ReconSample, P: ReconSample + Into<u16>>(
     for allow in [false, true] {
         let (off, hit) = scalar_search(pair, sz, allow, shift);
         let ctr = allow && P::u16_slice(&[]).is_some() && hit;
+        let centre = |i: usize| {
+            (2..sz[1] - 2).contains(&(i / sz[0])) && (2..sz[0] - 2).contains(&(i % sz[0]))
+        };
         let mut wins = [[P::default(); REFINEMV_SEARCH_AREA]; 2];
+        for (win, ev) in wins.iter_mut().zip(&exp) {
+            for (i, &sample) in ev.iter().enumerate().filter(|&(i, _)| centre(i)) {
+                win[i] = P::try_from_u16(sample).unwrap();
+            }
+        }
         assert_eq!(
             refinemv_search_windows_with(
                 be,
-                [&vs[0], &vs[1]],
-                [&ps[0], &ps[1]],
+                planes.each_ref(),
+                starts,
+                sz,
                 allow,
                 bd,
                 wins.each_mut()
@@ -114,21 +114,16 @@ fn check<T: ReconSample, P: ReconSample + Into<u16>>(
                     .map(|&sv| sv.into())
                     .zip(ev)
                     .enumerate()
-                    .all(|(i, (av, &bv))| {
-                        (ctr && !((2..sz[1] - 2).contains(&(i / sz[0]))
-                            && (2..sz[0] - 2).contains(&(i % sz[0]))))
-                            || av == bv
-                    })
+                    .all(|(i, (av, &bv))| (ctr && !centre(i)) || av == bv)
             );
         }
     }
-    let lanes = if T::u8_slice(&[]).is_some() { 16 } else { 8 };
     for (view, (prm, ev)) in vs.iter().zip(ps.iter().zip(&exp)) {
         let (plan, mut win) = (
-            refinemv_window::plan(view, prm, lanes).unwrap(),
+            refinemv_window::plan(view, prm).unwrap(),
             [P::default(); REFINEMV_SEARCH_AREA],
         );
-        refinemv_window::predict_window(be, view, &plan, sz, &mut win);
+        refinemv_window::predict_window(be, view, prm, &mut win).unwrap();
         assert!(
             win[..ev.len()]
                 .iter()
@@ -178,16 +173,13 @@ fn refinemv_windows_match_oracle_extremes_and_rejections() {
                 [[16, 16], [16, 24], [24, 16], [24, 24]][ki],
             );
             for at in [[-40, -5], [3, 5], [37 - sz[0] as i32, 29 - sz[1] as i32]] {
-                let ps = [
-                    wp(sz, at, [3, 9], [37, 29], bd),
-                    wp(sz, [at[0] - 1, at[1] + 1], [9, 3], [37, 29], bd),
-                ];
-                check::<u16, u16>([p0, p1], geom, ps, bd);
+                let place = (sz, at);
+                check::<u16, u16>([p0, p1], geom, place, bd);
                 if bd == BitDepth::Eight {
                     let [b0, b1] =
                         [p0, p1].map(|pl| pl.iter().map(|&sv| sv as u8).collect::<Vec<_>>());
-                    check::<u8, u8>([&b0, &b1], geom, ps, bd);
-                    check::<u8, u16>([&b0, &b1], geom, ps, bd);
+                    check::<u8, u8>([&b0, &b1], geom, place, bd);
+                    check::<u8, u16>([&b0, &b1], geom, place, bd);
                 }
             }
         }
@@ -195,59 +187,19 @@ fn refinemv_windows_match_oracle_extremes_and_rejections() {
     let bytes: Vec<u8> = plane(7, [40; 3], 1023).iter().map(|&sv| sv as u8).collect();
     let bv = PlaneSlice::from_strided(&bytes, 40, 40, 40).unwrap();
     let part = PlaneSlice::from_published_strided(&bytes, 40, 40, 40, 30).unwrap();
-    let prm = wp([24, 24], [6, 7], [3, 9], [40, 40], BitDepth::Eight);
+    let (full, part) = (search_plane(&bv), search_plane(&part));
+    let at = start([6, 10], [3, 9]);
     let mut bwin = [[0u8; REFINEMV_SEARCH_AREA]; 2];
-    for bad in [
-        SubpelPredictParams {
-            step_x: 1100,
-            ..prm
-        },
-        SubpelPredictParams { w: 12, ..prm },
-        SubpelPredictParams {
-            interp: InterpolationFilter::EightTap,
-            ..prm
-        },
-        SubpelPredictParams { first_x: -1, ..prm },
-        SubpelPredictParams {
-            first_y: prm.last_y + 1,
-            ..prm
-        },
+    for (planes, sz, bd) in [
+        ([&full; 2], [12, 24], BitDepth::Eight),
+        ([&full, &part], [24, 24], BitDepth::Eight),
+        ([&full; 2], [24, 24], BitDepth::Ten),
     ] {
         assert_eq!(
-            refinemv_search_windows_with(
-                be,
-                [&bv; 2],
-                [&prm, &bad],
-                true,
-                BitDepth::Eight,
-                bwin.each_mut()
-            ),
+            refinemv_search_windows_with(be, planes, [at; 2], sz, true, bd, bwin.each_mut()),
             None
         );
     }
-    let low = wp([24, 24], [6, 10], [3, 9], [40, 40], BitDepth::Eight);
-    assert_eq!(
-        refinemv_search_windows_with(
-            be,
-            [&bv, &part],
-            [&prm, &low],
-            true,
-            BitDepth::Eight,
-            bwin.each_mut()
-        ),
-        None
-    );
-    assert_eq!(
-        refinemv_search_windows_with(
-            be,
-            [&bv; 2],
-            [&prm; 2],
-            true,
-            BitDepth::Ten,
-            bwin.each_mut()
-        ),
-        None
-    );
 }
 
 #[test]
@@ -309,6 +261,7 @@ fn byte_cases<T: Copy>(
 ) {
     let words = plane(3, [STRIDE; 3], 255);
     let bytes: Vec<_> = words.iter().map(|&sv| sv as u8).collect();
+    let view = PlaneSlice::from_contiguous(&words, STRIDE, STRIDE).unwrap();
     for sz @ [bw, bh] in [[16, 16], [16, 24], [24, 16], [24, 24]] {
         let (wl, imp) = (
             format!("refinemv/8/window-{bw}x{bh}"),
@@ -328,7 +281,9 @@ fn byte_cases<T: Copy>(
             &fix,
             var,
             &words,
-            &wp(sz, [5, 2], [3, 9], [STRIDE; 2], BitDepth::Eight),
+            &search_plane(&view)
+                .params(start([5, 2], [3, 9]), sz, BitDepth::Eight)
+                .unwrap(),
             |out| {
                 let (bs, at, gsz, phs) =
                     black_box((bytes.as_slice(), [3 * STRIDE + 6, STRIDE], sz, [3, 9]));
@@ -421,12 +376,6 @@ fn kernel_timing_refinemv_planned_windows() {
         let src = if cfg!(target_arch = "aarch64") { KernelSource::Composite } else { gv.2 };
         planned_cases::<u16, _>(sel, ("generic", &body, src), simd, refinemv_window::generic::window);
     });
-    #[cfg(target_arch = "x86_64")]
-    if let Some(tok) = be.avx2_token() {
-        let av = ("avx2", "avx2", KernelSource::NativeSimd("avx2"));
-        planned_cases(sel, av, tok, refinemv_window::avx2::window_u8);
-        planned_cases(sel, av, tok, refinemv_window::avx2::window_u16);
-    }
 }
 
 fn planned_cases<P: ReconSample, T: Copy>(
@@ -435,10 +384,10 @@ fn planned_cases<P: ReconSample, T: Copy>(
     tok: T,
     window: impl Fn(T, &[P], &refinemv_window::Plan, [usize; 2], &mut [P]),
 ) {
-    let (depth, lanes) = if P::MAX_VALUE == 255 {
-        (BitDepth::Eight, 16)
+    let depth = if P::MAX_VALUE == 255 {
+        BitDepth::Eight
     } else {
-        (BitDepth::Ten, 8)
+        BitDepth::Ten
     };
     let (bits, words) = (depth.bits(), plane(3, [STRIDE; 3], depth.max_sample()));
     let pixels: Vec<_> = words
@@ -450,8 +399,10 @@ fn planned_cases<P: ReconSample, T: Copy>(
         format!("refinemv.{}.planned-window.{body}", P::TYPE_NAME),
     );
     for sz @ [bw, bh] in [[16, 16], [16, 24], [24, 16], [24, 24]] {
-        let prm = wp(sz, [-5, 2], [3, 9], [STRIDE; 2], depth);
-        let plan = refinemv_window::plan(&view, &prm, lanes).unwrap();
+        let prm = search_plane(&view)
+            .params(start([-5, 2], [3, 9]), sz, depth)
+            .unwrap();
+        let plan = refinemv_window::plan(&view, &prm).unwrap();
         let fp = fingerprint(
             pixels
                 .iter()

@@ -445,12 +445,13 @@ fn read_eob_base<const LUMA: bool>(
             (false, false) => EntropySyntax::new("coeff_base_eob_uv", "ctx", [ctx as u16, 0, 0]),
         });
     }
-    match (LUMA, lf) {
-        (true, true) => symbols.read_trusted(row_at(rows.base_lf_eob(), ctx)),
-        (true, false) => symbols.read_trusted(row_at(rows.base_eob(), ctx)),
-        (false, true) => symbols.read_trusted(row_at(rows.cdf.coeff_base_lf_eob_uv(), ctx)),
-        (false, false) => symbols.read_trusted(row_at(rows.cdf.coeff_base_eob_uv(), ctx)),
-    }
+    let level = match (LUMA, lf) {
+        (true, true) => read_row(symbols, row_at(rows.base_lf_eob(), ctx)),
+        (true, false) => read_row(symbols, row_at(rows.base_eob(), ctx)),
+        (false, true) => read_row(symbols, row_at(rows.cdf.coeff_base_lf_eob_uv(), ctx)),
+        (false, false) => read_row(symbols, row_at(rows.cdf.coeff_base_eob_uv(), ctx)),
+    };
+    level as u32
 }
 
 #[expect(clippy::inline_always, reason = "measured: per-coefficient index")]

@@ -72,8 +72,6 @@ gen_structs! {
     pub struct PublishedFrame['a, T: ReconSample] {
         progress: &'a FrameProgress<T>, luma_rows: NonZeroUsize, chroma_rows: usize,
     }
-    #[derive(Clone, Copy)]
-    pub(crate) struct PublishedStorage['a, T: ReconSample] { progress: &'a FrameProgress<T> }
 }
 
 unsafe impl<T: ReconSample> Send for PlaneStorage<T> {} // SAFETY: FrameProgress synchronizes disjoint stripe and published slice access.
@@ -111,11 +109,6 @@ impl<T: ReconSample> Drop for FrontierRows<T> {
 impl<T: ReconSample> core::fmt::Debug for PublishedFrame<'_, T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("PublishedFrame")
-    }
-}
-impl<T: ReconSample> core::fmt::Debug for PublishedStorage<'_, T> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("PublishedStorage")
     }
 }
 
@@ -345,7 +338,7 @@ impl<T: ReconSample> FrameProgress<T> {
                 let (off, len) = (bstart * st.stride, (bend - bstart) * st.stride);
                 if off + len > st.backing_len { continue; }
                 let slice = unsafe { slice::from_raw_parts_mut(st.backing.as_ptr().wrapping_add(off), len) }; // SAFETY: caller holds `border_publish`; rows past published watermark are landed, unleased and unread, and `with_unpublished_workspace` refuses once any stripe lands.
-                splot_recon::extend_plane_borders_slice(slice, bstart, st.stride, st.size.width(), st.height, border, start, end);
+                splot_recon::extend_plane_borders_slice(slice, bstart, st.stride, st.size.width(), st.height, start, end);
             }
         };
         fn publish_direct(&self, stripe: usize) -> bool => {
@@ -520,15 +513,6 @@ impl<T: ReconSample> FrontierRows<T> {
 }
 
 impl<'a, T: ReconSample> PublishedFrame<'a, T> {
-    #[cfg(test)]
-    pub(crate) fn plane(self, plane: PlaneId) -> Option<PublishedPlane<'a, T>> {
-        let rows = if plane == PlaneId::Y {
-            self.luma_rows()
-        } else {
-            self.chroma_rows()
-        };
-        self.storage().plane(plane, rows)
-    }
     def_fns! {
         pub(crate) fn of_slot(slot: &'a RefFrameSlot<T>) -> Option<Self> => Self::of_progress(slot.progress()?);
         fn of_progress(progress: &'a FrameProgress<T>) -> Option<Self> => {
@@ -538,16 +522,9 @@ impl<'a, T: ReconSample> PublishedFrame<'a, T> {
             progress.layout.get()?;
             Some(Self { progress, luma_rows, chroma_rows: progress.readable_rows(PlaneId::U, luma_rows.get()) })
         };
-        pub(crate) const fn storage(self) -> PublishedStorage<'a, T> => PublishedStorage { progress: self.progress };
-        pub(crate) const fn luma_rows(self) -> usize => self.luma_rows.get();
-        pub(crate) const fn chroma_rows(self) -> usize => self.chroma_rows;
-    }
-}
-
-impl<'a, T: ReconSample> PublishedStorage<'a, T> {
-    def_fns! {
         pub(crate) const fn info(self) -> DecodedFrameInfo => self.progress.info;
-        pub(crate) fn plane(self, plane: PlaneId, rows: usize) -> Option<PublishedPlane<'a, T>> => self.progress.published_plane(plane, rows);
+        pub(crate) fn plane(self, plane: PlaneId) -> Option<PublishedPlane<'a, T>> =>
+            self.progress.published_plane(plane, if plane == PlaneId::Y { self.luma_rows.get() } else { self.chroma_rows });
     }
 }
 

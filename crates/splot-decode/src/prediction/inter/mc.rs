@@ -7,8 +7,7 @@ use splot_recon::{
     CellPlacement, CurrentFrameSurface, CurrentFrameWorkspace, DecodedFrameInfo, ExtWarpOutput,
     InterpolationFilter, PixelFormat, PlaneId, PlaneRect, PlaneSlice, PreparedWarpPrediction,
     ReconError, ReconSample, SubpelPredictParams, UnscaledPut, WARPED_BLOCK_SIZE,
-    WarpPredictBlockParams, ext_warp_predict_block_with,
-    subpel_predict_12x12_bilinear_overlap_into_with,
+    WarpPredictBlockParams, ext_warp_predict_block_with, refinemv_window_centre_with,
     subpel_predict_block_compound_average_fast_validated_strided_into_with,
     subpel_predict_block_compound_average_strided_into_with,
     subpel_predict_block_compound_intermediate_into_with, subpel_predict_block_strided_into_with,
@@ -48,7 +47,6 @@ mod compound_mask;
 mod optflow;
 mod refinemv;
 use blend::blend_compound_average;
-use optflow::MotionCell;
 pub use optflow::RefinedUnits;
 pub(crate) use optflow::{
     TipUnits, predict_refined_block, predict_tip_units, refine_block_units, refine_tip_units,
@@ -81,16 +79,9 @@ pub_enums! {
 
 mc_structs! {
     #[derive(Clone, Copy, Debug)]
-    pub(crate) struct InterBlockParams['a, T: ReconSample] {
-        rect: McBlockRect, prediction: InterPrediction<'a, T>, interp: InterpolationFilter,
-        has_chroma: bool, sub8x8_chroma: bool, use_refinemv: bool, search_refinemv: bool,
-        refinemv_switchable: bool, optflow_sad_threshold: Option<u32>,
-    }
-    #[derive(Clone, Copy, Debug)]
     pub(crate) struct CompoundMcBlock['a, T: ReconSample] {
-        reference0: ReferenceSamples<'a, T>, reference1: ReferenceSamples<'a, T>,
-        rect: McBlockRect, mv0: MotionVector, mv1: MotionVector, interp: InterpolationFilter,
-        blend: CompoundBlend, optflow_distances: Option<[i32; 2]>, warp_params: [Option<[i32; 6]>; 2],
+        references: [ReferenceSamples<'a, T>; 2], rect: McBlockRect, mvs: [MotionVector; 2], interp: InterpolationFilter,
+        blend: CompoundBlend, optflow_distances: Option<[i32; 2]>, warp_params: &'a [Option<[i32; 6]>; 2],
         has_chroma: bool, sub8x8_chroma: bool, use_refinemv: bool, search_refinemv: bool,
         refinemv_switchable: bool, optflow_sad_threshold: Option<u32>,
     }
@@ -101,34 +92,12 @@ mc_structs! {
     }
     struct McInstallGuard['a] { scratch: &'a mut McScratch, swapped: bool }
     struct CompoundSubpelPlane['a, T: ReconSample] {
-        views: [PlaneSlice<'a, T>; 2], plane_x: usize, plane_y: usize,
+        views: [&'a PlaneSlice<'a, T>; 2], plane_x: usize, plane_y: usize,
         block_w: usize, block_h: usize, scalings: [PlaneScaling; 2],
     }
     struct TranslationalCompoundPlane['a, T: ReconSample] {
         plane: CompoundSubpelPlane<'a, T>, params: [SubpelPredictParams; 2],
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum InterPrediction<'a, T: ReconSample> {
-    Single {
-        reference: ReferenceSamples<'a, T>,
-        mv: MotionVector,
-    },
-    SingleWarp {
-        reference: ReferenceSamples<'a, T>,
-        mv: MotionVector,
-        warp_params: [i32; 6],
-    },
-    CompoundAverage {
-        reference0: ReferenceSamples<'a, T>,
-        reference1: ReferenceSamples<'a, T>,
-        mv0: MotionVector,
-        mv1: MotionVector,
-        blend: CompoundBlend,
-        optflow_distances: Option<[i32; 2]>,
-        warp_params: [Option<[i32; 6]>; 2],
-    },
 }
 
 impl McBlockRect {
@@ -173,50 +142,20 @@ impl Default for CompoundBlend {
     }
 }
 
-impl<'a, T: ReconSample> InterBlockParams<'a, T> {
+impl<'a, T: ReconSample> CompoundMcBlock<'a, T> {
     mc_fns! {
-        pub(crate) const fn single(reference: ReferenceSamples<'a, T>, rect: McBlockRect, mv: MotionVector, interp: InterpolationFilter) -> Self => Self {
-            rect, prediction: InterPrediction::Single { reference, mv }, interp,
+        pub(crate) const fn new(references: [ReferenceSamples<'a, T>; 2], rect: McBlockRect, mvs: [MotionVector; 2], interp: InterpolationFilter, blend: CompoundBlend) -> Self => Self {
+            references, rect, mvs, interp, blend, optflow_distances: None, warp_params: &[None, None],
             has_chroma: true, sub8x8_chroma: false, use_refinemv: false,
             search_refinemv: false, refinemv_switchable: false, optflow_sad_threshold: None,
-        };
-        pub(crate) const fn compound_average(
-            reference0: ReferenceSamples<'a, T>, reference1: ReferenceSamples<'a, T>,
-            rect: McBlockRect, mv0: MotionVector, mv1: MotionVector,
-            interp: InterpolationFilter, blend: CompoundBlend,
-        ) -> Self => Self {
-            prediction: InterPrediction::CompoundAverage {
-                reference0, reference1, mv0, mv1, blend, optflow_distances: None, warp_params: [None, None],
-            },
-            ..Self::single(reference0, rect, mv0, interp)
-        };
-        pub(crate) const fn single_warp(reference: ReferenceSamples<'a, T>, rect: McBlockRect, mv: MotionVector, interp: InterpolationFilter, warp_params: [i32; 6]) -> Self => Self {
-            prediction: InterPrediction::SingleWarp { reference, mv, warp_params },
-            ..Self::single(reference, rect, mv, interp)
         };
         pub(crate) const fn with_chroma(mut self, has_chroma: bool) -> Self => { self.has_chroma = has_chroma; self };
         pub(crate) const fn with_refinemv(mut self, use_refinemv: bool) -> Self => { self.use_refinemv = use_refinemv; self.search_refinemv = use_refinemv; self };
         pub(crate) const fn with_refinemv_search(mut self, enabled: bool) -> Self => { self.search_refinemv = self.use_refinemv && enabled; self };
         pub(crate) const fn with_switchable_refinemv(mut self, switchable: bool) -> Self => { self.refinemv_switchable = switchable; self };
         pub(crate) const fn with_sub8x8_chroma(mut self, enabled: bool) -> Self => { self.sub8x8_chroma = enabled; self };
-        pub(crate) fn with_optflow_distances(mut self, distances: Option<[i32; 2]>) -> Self => {
-            if let InterPrediction::CompoundAverage { optflow_distances, .. } = &mut self.prediction { *optflow_distances = distances; }
-            self
-        };
-        pub(crate) const fn with_optflow_sad_threshold(mut self, threshold: Option<u32>) -> Self => { self.optflow_sad_threshold = threshold; self };
-        pub(crate) fn with_compound_warp(mut self, models: [Option<[i32; 6]>; 2]) -> Self => {
-            if let InterPrediction::CompoundAverage { warp_params, .. } = &mut self.prediction { *warp_params = models; }
-            self
-        };
-        pub(crate) fn into_compound(self) -> Option<CompoundMcBlock<'a, T>> => {
-            let InterPrediction::CompoundAverage { reference0, reference1, mv0, mv1, blend, optflow_distances, warp_params } = self.prediction else { return None; };
-            Some(CompoundMcBlock {
-                reference0, reference1, rect: self.rect, mv0, mv1, interp: self.interp, blend,
-                optflow_distances, warp_params, has_chroma: self.has_chroma, sub8x8_chroma: self.sub8x8_chroma,
-                use_refinemv: self.use_refinemv, search_refinemv: self.search_refinemv,
-                refinemv_switchable: self.refinemv_switchable, optflow_sad_threshold: self.optflow_sad_threshold,
-            })
-        };
+        pub(crate) const fn with_optflow(mut self, distances: Option<[i32; 2]>, sad_threshold: Option<u32>) -> Self => { self.optflow_distances = distances; self.optflow_sad_threshold = sad_threshold; self };
+        pub(crate) const fn with_warp(mut self, models: &'a [Option<[i32; 6]>; 2]) -> Self => { self.warp_params = models; self };
     }
 }
 
@@ -287,32 +226,10 @@ mc_fns! {
     const fn ceil_shift(value: usize, shift: u32) -> usize => (value >> shift) + if (value & ((1 << shift) - 1)) != 0 { 1 } else { 0 };
 }
 
-#[cfg(test)]
-pub(crate) fn motion_compensate_inter_block_into<T: ReconSample>(
-    backend: SimdBackend,
-    sink: &mut CurrentFrameSurface<'_, '_, T>,
-    block: InterBlockParams<'_, T>,
-    offset: ByteOffset,
-) -> Result<()> {
-    if let Some(c) = block.into_compound()
-        && (c.use_refinemv || c.optflow_distances.is_some())
-    {
-        let mut units = RefinedUnits::default();
-        refine_block_units(backend, sink, &c, &mut units, offset)?;
-        return predict_refined_block(backend, sink, &c, &mut units, offset);
-    }
-    predict_inter_block(backend, sink, &block, offset)
-}
-
 mc_fns! {
-    pub(crate) fn predict_inter_block[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &InterBlockParams<'_, T>, offset: ByteOffset) -> Result<()> => match block.prediction {
-        InterPrediction::Single { reference, mv } => motion_compensate_single_block_into(backend, sink, reference, block.rect, mv, block.interp, block.has_chroma, offset),
-        InterPrediction::SingleWarp { reference, mv, warp_params } => motion_compensate_single_warp_block_into(backend, sink, reference, block, mv, warp_params, offset),
-        InterPrediction::CompoundAverage { .. } => {
-            let Some(c) = block.into_compound() else { return Ok(()); };
-            if compound_average::predict_translational_direct(backend, sink, &c, offset)? { return Ok(()); }
-            predict_compound_into(backend, sink, &c, offset)
-        }
+    pub(crate) fn predict_compound_block[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, offset: ByteOffset) -> Result<()> => {
+        if compound_average::predict_translational_direct(backend, sink, block, offset)? { return Ok(()); }
+        predict_compound_into(backend, sink, block, offset)
     };
 
     #[expect(clippy::too_many_arguments)]
@@ -328,12 +245,12 @@ mc_fns! {
         }
         let [_, (_, sx, sy), _] = mc_planes(info.pixel_format());
         let chroma = has_chroma.then(|| {
-            Some(((reference.settled_plane_view(PlaneId::U)?, reference.settled_plane_view(PlaneId::V)?), unscaled_put(rect, PlaneId::U, (sx, sy), mv, reference)?))
+            Some(([reference.settled_plane_view(PlaneId::U)?, reference.settled_plane_view(PlaneId::V)?], unscaled_put(rect, PlaneId::U, (sx, sy), mv, reference)?))
         }).flatten();
         let [luma_put, chroma_put] = match unscaled_put(rect, PlaneId::Y, (0, 0), mv, reference) {
             Some(luma) => {
                 let view = luma_view(reference, luma, offset)?;
-                subpel_put_block_with(backend, sink, interp, (&view, luma), chroma.as_ref().map(|((u, v), c)| ([u, v], *c)))
+                subpel_put_block_with(backend, sink, interp, (view, luma), chroma)
             }
             None => [false; 2],
         };
@@ -355,7 +272,7 @@ mc_fns! {
     };
 
     #[inline]
-    pub(super) fn luma_view[T: ReconSample](reference: ReferenceSamples<'_, T>, put: UnscaledPut, offset: ByteOffset) -> Result<PlaneSlice<'_, T>> => {
+    pub(super) fn luma_view['a, T: ReconSample](reference: ReferenceSamples<'a, T>, put: UnscaledPut, offset: ByteOffset) -> Result<&'a PlaneSlice<'a, T>> => {
         if let Some(view) = reference.settled_plane_view(PlaneId::Y) { return Ok(view); }
         let last_row = subpel_last_row(put.start[1], 1 << 10, put.rect.height(), put.last[1]);
         reference.plane_view(PlaneId::Y, last_row, offset)
@@ -391,7 +308,7 @@ mc_fns! {
         with_compound_predictions(|buffers| {
             motion_compensate_planes(sink, block.has_chroma, |sink, plane, sx, sy| {
                 if plane != PlaneId::Y && block.sub8x8_chroma {
-                    return predict_plane(backend, sink, block.reference0, plane, block.rect, block.mv0, block.interp, (sx, sy), offset);
+                    return predict_plane(backend, sink, block.references[0], plane, block.rect, block.mvs[0], block.interp, (sx, sy), offset);
                 }
                 let (x, y, w, h) = block.rect.plane_rect(plane, sx, sy);
                 let rect = PlaneRect::new(x, y, w, h)?;
@@ -402,16 +319,21 @@ mc_fns! {
         })
     };
 
-    fn motion_compensate_single_warp_block_into[T: ReconSample](
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn motion_compensate_single_warp_block_into[T: ReconSample](
         backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, reference: ReferenceSamples<'_, T>,
-        block: &InterBlockParams<'_, T>, mv: MotionVector, warp_params: [i32; 6], offset: ByteOffset,
-    ) -> Result<()> => motion_compensate_planes(sink, block.has_chroma, |sink, plane, sx, sy| {
-        if plane != PlaneId::Y && block.sub8x8_chroma {
-            predict_plane(backend, sink, reference, plane, block.rect, mv, block.interp, (sx, sy), offset)
-        } else {
-            predict_warp_plane(backend, sink, reference, (plane, block.rect, (sx, sy)), warp_params, offset)
-        }
-    });
+        rect: McBlockRect, (mv, warp_params): (MotionVector, [i32; 6]), interp: InterpolationFilter,
+        (has_chroma, sub8x8_chroma): (bool, bool), offset: ByteOffset,
+    ) -> Result<()> => {
+        let mut paired = false;
+        motion_compensate_planes(sink, has_chroma, |sink, plane, sx, sy| {
+            if plane != PlaneId::Y && sub8x8_chroma {
+                return predict_plane(backend, sink, reference, plane, rect, mv, interp, (sx, sy), offset);
+            }
+            if !paired { paired = predict_warp_plane(backend, sink, reference, (plane, rect, (sx, sy)), warp_params, offset)?; }
+            Ok(())
+        })
+    };
 
     #[inline]
     #[expect(clippy::too_many_arguments)]
@@ -420,16 +342,16 @@ mc_fns! {
         plane: PlaneId, rect: McBlockRect, mv: MotionVector, interp: InterpolationFilter, (sx, sy): (u32, u32), offset: ByteOffset,
     ) -> Result<()> => {
         let (view, target, params) = plane_prediction(sink.info(), reference, plane, rect, mv, interp, sx, sy, offset)?;
-        write_plane(backend, sink, plane, target, |out, stride| Ok(subpel_predict_block_strided_into_with(backend, &view, &params, out, stride)?))
+        write_plane(backend, sink, plane, target, |out, stride| Ok(subpel_predict_block_strided_into_with(backend, view, &params, out, stride)?))
     };
 
     /// Resolves a single-reference subpel plane slice, target rectangle, and parameters.
     #[expect(clippy::too_many_arguments)]
     #[inline]
-    pub fn plane_prediction[T: ReconSample](
-        info: DecodedFrameInfo, reference: ReferenceSamples<'_, T>, plane: PlaneId, rect: McBlockRect,
+    pub fn plane_prediction['a, T: ReconSample](
+        info: DecodedFrameInfo, reference: ReferenceSamples<'a, T>, plane: PlaneId, rect: McBlockRect,
         mv: MotionVector, interp: InterpolationFilter, sub_x: u32, sub_y: u32, offset: ByteOffset,
-    ) -> Result<(PlaneSlice<'_, T>, PlaneRect, SubpelPredictParams)> => {
+    ) -> Result<(&'a PlaneSlice<'a, T>, PlaneRect, SubpelPredictParams)> => {
         let (px, py, bw, bh) = rect.plane_rect(plane, sub_x, sub_y);
         let scaling = reference.scaling(plane).with_mv(px as i32, py as i32, mv.row, mv.col, sub_x, sub_y);
         let params = scaling.subpel_params(interp, bw, bh, info.bit_depth());
@@ -437,42 +359,59 @@ mc_fns! {
         Ok((view, PlaneRect::new(px, py, bw, bh)?, params))
     };
 
-    fn prepare_warp_plane[T: ReconSample](
-        reference: ReferenceSamples<'_, T>, plane: PlaneId, (px, py, bw, bh): (usize, usize, usize, usize),
-        warp_params: [i32; 6], (sx, sy): (u32, u32), (scaling, bit_depth, offset): (PlaneScaling, splot_recon::BitDepth, ByteOffset),
-    ) -> Result<(PlaneSlice<'_, T>, WarpPredictBlockParams, Option<PreparedWarpPrediction>)> => {
-        let view = match reference.settled_plane_view(plane) {
-            Some(v) => v,
-            None => reference.banded_plane_view(plane, warp_plane_last_row(warp_params, (px, py, bw, bh), sx, sy, scaling), offset)?,
-        };
-        let params = WarpPredictBlockParams {
-            warp_params, block_x: px as i32, block_y: py as i32, subsampling_x: sx as u8, subsampling_y: sy as u8,
-            reference_scale_x: scaling.scale_x, reference_scale_y: scaling.scale_y,
-            first_x: 0, first_y: 0, last_x: view.width() as i32 - 1, last_y: view.height() as i32 - 1, bit_depth,
-        };
-        let prepared = if bw < WARPED_BLOCK_SIZE || bh < WARPED_BLOCK_SIZE || scaling.is_scaled() { None } else { PreparedWarpPrediction::with_valid_shear(&params)? };
-        Ok((view, params, prepared))
+    fn warp_plane_view['a, T: ReconSample](
+        reference: ReferenceSamples<'a, T>, plane: PlaneId, rect: (usize, usize, usize, usize),
+        warp_params: [i32; 6], (sx, sy): (u32, u32), scaling: PlaneScaling, offset: ByteOffset,
+    ) -> Result<&'a PlaneSlice<'a, T>> => {
+        reference.settled_plane_view(plane).map_or_else(|| reference.plane_view(plane, warp_plane_last_row(warp_params, rect, sx, sy, scaling), offset), Ok)
     };
 
+    fn warp_block_params[T: ReconSample](
+        view: &PlaneSlice<'_, T>, (px, py): (usize, usize), warp_params: [i32; 6], (sx, sy): (u32, u32), scaling: PlaneScaling, bit_depth: splot_recon::BitDepth,
+    ) -> WarpPredictBlockParams => WarpPredictBlockParams {
+        warp_params, block_x: px as i32, block_y: py as i32, subsampling_x: sx as u8, subsampling_y: sy as u8,
+        reference_scale_x: scaling.scale_x, reference_scale_y: scaling.scale_y,
+        first_x: 0, first_y: 0, last_x: view.width() as i32 - 1, last_y: view.height() as i32 - 1, bit_depth,
+    };
+
+    fn valid_warp['p](params: &'p WarpPredictBlockParams, [bw, bh]: [usize; 2], scaling: PlaneScaling) -> Result<Option<PreparedWarpPrediction<'p>>> => {
+        if bw < WARPED_BLOCK_SIZE || bh < WARPED_BLOCK_SIZE || scaling.is_scaled() { return Ok(None); }
+        Ok(PreparedWarpPrediction::with_valid_shear(params)?)
+    };
+
+    /// Predicts `plane` of a warped block; `true` when an extended warp of U wrote V too.
     fn predict_warp_plane[T: ReconSample](
         backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, reference: ReferenceSamples<'_, T>,
         (plane, rect, (sx, sy)): (PlaneId, McBlockRect, (u32, u32)), warp_params: [i32; 6], offset: ByteOffset,
-    ) -> Result<()> => {
+    ) -> Result<bool> => {
         let dst = sink.plane_storage_size(plane)?;
         let (px, py, bw, bh) = rect.plane_rect(plane, sx, sy);
         let scaling = *reference.scaling(plane);
-        let (view, params, prepared) = prepare_warp_plane(reference, plane, (px, py, bw, bh), warp_params, (sx, sy), (scaling, sink.info().bit_depth(), offset))?;
-        let Some(prepared) = prepared else {
-            let frame = sink.info().storage_luma_size();
-            return write_plane(backend, sink, plane, PlaneRect::new(px, py, bw, bh)?, |output, stride| {
-                Ok(ext_warp_predict_block_with(backend, &view, &params, [bw, bh], ext_warp_bounds(&params, rect, plane, [bw, bh], frame, scaling), ExtWarpOutput::Clipped { output, stride })?)
-            });
+        let view_of = |plane| warp_plane_view(reference, plane, (px, py, bw, bh), warp_params, (sx, sy), scaling, offset);
+        let view = view_of(plane)?;
+        let params = warp_block_params(view, (px, py), warp_params, (sx, sy), scaling, sink.info().bit_depth());
+        let Some(prepared) = valid_warp(&params, [bw, bh], scaling)? else {
+            let target = PlaneRect::new(px, py, bw, bh)?;
+            let bounds = ext_warp_bounds(&params, rect, plane, [bw, bh], sink.info().storage_luma_size(), scaling);
+            if plane == PlaneId::U {
+                let other = view_of(PlaneId::V)?;
+                if (view.width(), view.height()) == (other.width(), other.height()) && let Some(outputs) = sink.chroma_rects_mut(target) {
+                    let [first, second] = outputs.map(|(output, stride)| ExtWarpOutput::Clipped { output, stride });
+                    ext_warp_predict_block_with(backend, &mut [(view, first), (other, second)], &params, [bw, bh], bounds)?;
+                    return Ok(true);
+                }
+            }
+            write_plane(backend, sink, plane, target, |output, stride| {
+                Ok(ext_warp_predict_block_with(backend, &mut [(view, ExtWarpOutput::Clipped { output, stride })], &params, [bw, bh], bounds)?)
+            })?;
+            return Ok(false);
         };
         let (vw, vh) = (bw.min(dst.width().saturating_sub(px)), bh.min(dst.height().saturating_sub(py)));
         let (bw, bh) = if vw > 0 && vh > 0 { (vw, vh) } else { (bw, bh) };
         write_plane(backend, sink, plane, PlaneRect::new(px, py, bw, bh)?, |out, stride| {
-            Ok(prepared.predict_clipped_into_with(backend, &view, [px, py, bw, bh], out, stride)?)
-        })
+            Ok(prepared.predict_clipped_into_with(backend, view, [px, py, bw, bh], out, stride)?)
+        })?;
+        Ok(false)
     };
 
     fn predict_compound_plane_output[T: ReconSample](
@@ -486,8 +425,8 @@ mc_fns! {
         let len = bw.checked_mul(bh).ok_or(ReconError::ArithmeticOverflow { context: "compound prediction sample count" })?;
         let run = |r, w, mv, dst: &mut [i32]| compound_ref_intermediate(backend, info, r, (plane, block.rect, target), (w, mv, block.interp), (sx, sy), offset, dst);
         let (pred0, pred1) = (grown(first, len), grown(second, len));
-        let s0 = run(block.reference0, block.warp_params[0], block.mv0, pred0)?;
-        let s1 = run(block.reference1, block.warp_params[1], block.mv1, pred1)?;
+        let s0 = run(block.references[0], block.warp_params[0], block.mvs[0], pred0)?;
+        let s1 = run(block.references[1], block.warp_params[1], block.mvs[1], pred1)?;
         if !matches!(block.blend, CompoundBlend::Average { .. }) {
             let [_, (_, cx, cy), _] = mc_planes(info.pixel_format());
             let layout = compound_mask::PlaneLayout { plane, size: (bw, bh), sub: (sx, sy), chroma_sub: (cx, cy), scalings: [s0, s1], frame: (fw, fh) };
@@ -499,17 +438,17 @@ mc_fns! {
     #[inline]
     #[expect(clippy::too_many_arguments)]
     fn predict_compound_average_into[T: ReconSample](
-        backend: SimdBackend, plane: &CompoundSubpelPlane<'_, T>, params: &[SubpelPredictParams; 2],
+        backend: SimdBackend, [first, second]: [&PlaneSlice<'_, T>; 2], params: &[SubpelPredictParams; 2],
         cwp_weight: i16, pred0_scratch: Option<&mut [i32]>, intermediate_scratch: Option<&mut [i16]>,
         output: &mut [T], output_stride: usize,
     ) -> splot_recon::Result<()> => {
         if subpel_predict_block_compound_average_fast_validated_strided_into_with(
-            backend, &plane.views[0], &params[0], &plane.views[1], &params[1], cwp_weight, output, output_stride,
+            backend, first, &params[0], second, &params[1], cwp_weight, output, output_stride,
         )? { return Ok(()); }
-        let n = plane.block_w.checked_mul(plane.block_h).ok_or(ReconError::ArithmeticOverflow { context: "compound prediction sample count" })?;
+        let n = params[0].w.checked_mul(params[0].h).ok_or(ReconError::ArithmeticOverflow { context: "compound prediction sample count" })?;
         let finish = |pred0: &mut [i32], mut inter: Option<&mut [i16]>, output: &mut [T]| {
-            subpel_predict_block_compound_intermediate_into_with(backend, &plane.views[0], &params[0], inter.as_deref_mut(), pred0, plane.block_w)?;
-            subpel_predict_block_compound_average_strided_into_with(backend, &plane.views[1], &params[1], pred0, cwp_weight, inter, output, output_stride)
+            subpel_predict_block_compound_intermediate_into_with(backend, first, &params[0], inter.as_deref_mut(), pred0, params[0].w)?;
+            subpel_predict_block_compound_average_strided_into_with(backend, second, &params[1], pred0, cwp_weight, inter, output, output_stride)
         };
         match pred0_scratch.and_then(|s| s.get_mut(..n)) {
             Some(pred0) => finish(pred0, intermediate_scratch, output),
@@ -532,19 +471,17 @@ mc_fns! {
     fn compound_subpel_plane['a, T: ReconSample](block: &CompoundMcBlock<'a, T>, plane: PlaneId, sub_x: u32, sub_y: u32, offset: ByteOffset) -> Result<CompoundSubpelPlane<'a, T>> => {
         let (plane_x, plane_y, block_w, block_h) = block.rect.plane_rect(plane, sub_x, sub_y);
         let (x, y) = (plane_x as i32, plane_y as i32);
-        let scalings = [
-            block.reference0.scaling(plane).with_mv(x, y, block.mv0.row, block.mv0.col, sub_x, sub_y),
-            block.reference1.scaling(plane).with_mv(x, y, block.mv1.row, block.mv1.col, sub_x, sub_y),
-        ];
+        let scaling = |r: usize| block.references[r].scaling(plane).with_mv(x, y, block.mvs[r].row, block.mvs[r].col, sub_x, sub_y);
+        let scalings = [scaling(0), scaling(1)];
         Ok(CompoundSubpelPlane { views: compound_plane_views(block, plane, scalings, block_h, offset)?, plane_x, plane_y, block_w, block_h, scalings })
     };
 
-    fn compound_plane_views['a, T: ReconSample](block: &CompoundMcBlock<'a, T>, plane: PlaneId, scalings: [PlaneScaling; 2], block_h: usize, offset: ByteOffset) -> Result<[PlaneSlice<'a, T>; 2]> => {
-        if let (Some(v0), Some(v1)) = (block.reference0.settled_plane_view(plane), block.reference1.settled_plane_view(plane)) {
-            return Ok([v0, v1]);
-        }
-        let view = |r: ReferenceSamples<'a, T>, s: PlaneScaling| r.plane_view(plane, compound_last_row(s.start_y, s.step_y, block_h, s.last_y), offset);
-        Ok([view(block.reference0, scalings[0])?, view(block.reference1, scalings[1])?])
+    fn compound_plane_views['a, T: ReconSample](block: &CompoundMcBlock<'a, T>, plane: PlaneId, scalings: [PlaneScaling; 2], block_h: usize, offset: ByteOffset) -> Result<[&'a PlaneSlice<'a, T>; 2]> => {
+        let view = |r: usize| {
+            let (reference, s) = (block.references[r], &scalings[r]);
+            reference.settled_plane_view(plane).map_or_else(|| reference.plane_view(plane, compound_last_row(s.start_y, s.step_y, block_h, s.last_y), offset), Ok)
+        };
+        Ok([view(0)?, view(1)?])
     };
 
     fn translational_compound_plane['a, T: ReconSample](info: DecodedFrameInfo, block: &CompoundMcBlock<'a, T>, plane: PlaneId, sub_x: u32, sub_y: u32, offset: ByteOffset) -> Result<TranslationalCompoundPlane<'a, T>> => {
@@ -565,17 +502,18 @@ mc_fns! {
         let Some(warp) = warp_params else {
             let view = match reference.settled_plane_view(plane) {
                 Some(v) => v,
-                None => reference.banded_plane_view(plane, compound_last_row(scaling.start_y, scaling.step_y, bh, scaling.last_y), offset)?,
+                None => reference.plane_view(plane, compound_last_row(scaling.start_y, scaling.step_y, bh, scaling.last_y), offset)?,
             };
             let params = scaling.subpel_params(interp, bw, bh, bd);
-            subpel_predict_block_compound_intermediate_into_with(backend, &view, &params, None, samples, bw)?;
+            subpel_predict_block_compound_intermediate_into_with(backend, view, &params, None, samples, bw)?;
             return Ok(scaling);
         };
-        let (view, params, prepared) = prepare_warp_plane(reference, plane, (px, py, bw, bh), warp, (sx, sy), (scaling, bd, offset))?;
-        if let Some(prepared) = prepared {
-            prepared.predict_compound_into_with(backend, &view, [px, py, bw, bh], samples)?;
+        let view = warp_plane_view(reference, plane, (px, py, bw, bh), warp, (sx, sy), scaling, offset)?;
+        let params = warp_block_params(view, (px, py), warp, (sx, sy), scaling, bd);
+        if let Some(prepared) = valid_warp(&params, [bw, bh], scaling)? {
+            prepared.predict_compound_into_with(backend, view, [px, py, bw, bh], samples)?;
         } else {
-            ext_warp_predict_block_with(backend, &view, &params, [bw, bh], ext_warp_bounds(&params, rect, plane, [bw, bh], info.storage_luma_size(), scaling), ExtWarpOutput::Compound(samples))?;
+            ext_warp_predict_block_with(backend, &mut [(view, ExtWarpOutput::Compound(samples))], &params, [bw, bh], ext_warp_bounds(&params, rect, plane, [bw, bh], info.storage_luma_size(), scaling))?;
         }
         Ok(scaling)
     };

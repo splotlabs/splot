@@ -59,6 +59,19 @@ pub(super) const fn cdf_layout<const E: usize>(shapes: [(usize, usize); E]) -> C
     }
 }
 
+/// Whether each entry of a store is a row's adaptation state.
+pub(super) const fn state_entries<const LEN: usize>(bounds: &RowLenBounds) -> [bool; LEN] {
+    let (mut state, mut len, mut end) = ([false; LEN], MIN_ROW_LEN, 0);
+    while end < LEN {
+        while end == bounds[len + 1 - MIN_ROW_LEN] {
+            len += 1;
+        }
+        end += len;
+        state[end - 2] = true;
+    }
+    state
+}
+
 pub(super) const fn set_rows(store: &mut [u16], span: RowSpan, rows: &[u16]) {
     store
         .split_at_mut(span.offset)
@@ -148,6 +161,7 @@ macro_rules! cdf_rows {
         }
         impl $name {
             const BOUNDS: $crate::bitstream::tile_payload::cdf::layout::RowLenBounds = $element::LAYOUT.bounds;
+            const STATE: [bool; $element::LAYOUT.len] = $crate::bitstream::tile_payload::cdf::layout::state_entries(&Self::BOUNDS);
             pub(crate) const fn from_defaults($($arg: $arg_ty),*) -> Self {
                 let mut store = [0; $element::LAYOUT.len];
                 $(
@@ -181,6 +195,9 @@ mod tests {
         assert_eq!(offsets, [15, 0, 27, 23]);
         assert_eq!(layout.bounds, [0, 15, 27, 27, 27, 27, 27, 36]);
         assert_eq!(layout.len, 36);
+        let state = state_entries::<36>(&layout.bounds);
+        let rows = [1, 4, 7, 10, 13, 17, 21, 25, 34];
+        assert!((0..36).all(|entry| state[entry] == rows.contains(&entry)));
 
         let mut store: [u16; 36] = core::array::from_fn(|entry| entry as u16);
         let fours: &[[u16; 4]] = rows_of_len(&store, &layout.bounds);

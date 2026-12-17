@@ -91,7 +91,7 @@ usize_consts! {
 }
 const ANGLE_STEP: i32 = 3;
 const MRL_INDEX_TO_DELTA: [i32; 4] = [0, 1, -1, 0];
-const WAIP_WH_RATIO_THRESHOLDS: [(usize, i32); 4] = [(2, 61), (4, 73), (8, 82), (16, 86)];
+const WAIP_ANGLE_LIMITS: [i32; 8] = [0, 61, 73, 82, 86, 0, 0, 0];
 pub const ZERO_QUANTIZER_DELTAS: QuantizerDeltas = QuantizerDeltas {
     y_dc: 0,
     u_dc: 0,
@@ -103,6 +103,8 @@ pub const ZERO_QUANTIZER_DELTAS: QuantizerDeltas = QuantizerDeltas {
 pub type FrameUserQmLevels = Arc<[Option<FrameUserQmLevel>; NUM_CUSTOM_QMS]>;
 
 pub_structs! {
+    /// Where a `PlaneCoeffBlock` lies in the coefficient contexts of its plane.
+    pub(crate) struct CoeffBlockSite { tx: &'static TxGeometry, tx_size: usize, pub(crate) lines: CoeffBlockLines }
     #[derive(Clone, Debug)]
     pub struct FrameUserQmLevel { pub transforms: [[Option<QmUserPlane>; 3]; 3] }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -274,6 +276,13 @@ crate_getters! {
     pub fn luma_transform_records_for_partition(sx: usize, sy: usize, tx: usize, part: LumaTxPartition) -> Res<LumaTransformPartitionUnits> => LumaTransformPartitionUnits::new(sx & !(MI_SIZE - 1), sy & !(MI_SIZE - 1), tx, part);
     pub fn block_size_table_usize(table: &[i32], name: &'static str, index: usize) -> Res<usize> => table.get(index).and_then(|&v| usize::try_from(v).ok()).ok_or(E::TransformPartitionGeometry { table: name, index });
     fn plane_coeff_tx_size(block: &PlaneCoeffBlock, lossless: bool) -> usize => if lossless && !block.is_inter && !block.fsc_mode { TX_4X4 } else { block.tx_size };
+    /// Locates `block` in `context`.
+    pub(crate) fn coeff_block_site(block: &PlaneCoeffBlock, context: &TileCoeffContextState) -> Res<CoeffBlockSite> {
+        let tx_size = plane_coeff_tx_size(block, block.segment_lossless.unwrap_or(false));
+        let tx = TX_GEOMETRY.get(tx_size).ok_or_else(|| invalid_reconstruction_state_error("transform size"))?;
+        let lines = context.block_lines(block.plane, [block.x >> 2, block.y >> 2, tx.w4.into(), tx.h4.into()]).map_err(|source| E::CoeffContextState { source })?;
+        Ok(CoeffBlockSite { tx, tx_size, lines })
+    }
     pub const fn is_cctx_geometry_allowed(is_420: bool, w: usize, h: usize) -> bool => is_420 || w < 32 || h < 32;
     fn inter_ist_can_read_sec_tx(tx_size: usize, eob: usize) -> Res<bool> {
         let tx = TX_GEOMETRY.get(tx_size).ok_or_else(|| invalid_reconstruction_state_error("transform size"))?;
@@ -651,8 +660,9 @@ pub(crate) fn decode_general_intra_plane_coeffs_observed(
     ctx: &mut TileCoeffContextState,
     arena: &mut Vec<i32>,
     block: &PlaneCoeffBlock,
+    site: &CoeffBlockSite,
 ) -> Res<LumaCoeffBlock> {
-    let tx_size = plane_coeff_tx_size(block, block.segment_lossless.unwrap_or(false));
+    let tx_size = site.tx_size;
     let scoped = wu.entropy_transform.is_some_and(|t| {
         t.plane.index() == block.plane
             && t.coded.x() == block.x
@@ -672,7 +682,7 @@ pub(crate) fn decode_general_intra_plane_coeffs_observed(
             tx_size as u32,
         ]));
     }
-    let result = decode_general_intra_plane_coeffs(wu, symbols, ctx, arena, block);
+    let result = decode_general_intra_plane_coeffs(wu, symbols, ctx, arena, block, site);
     if rec {
         let _ = symbols.replace_entropy_scope_tag(None);
     }
@@ -693,21 +703,13 @@ pub(crate) fn decode_general_intra_plane_coeffs(
     context: &mut TileCoeffContextState,
     arena: &mut Vec<i32>,
     block: &PlaneCoeffBlock,
+    site: &CoeffBlockSite,
 ) -> Res<LumaCoeffBlock> {
     let lossless = block.segment_lossless.unwrap_or(false);
-    let tx_size = plane_coeff_tx_size(block, lossless);
-    let Some(tx) = TX_GEOMETRY.get(tx_size) else {
-        return Err(invalid_reconstruction_state_error("transform size"));
-    };
-    let lines = context
-        .block_lines(
-            block.plane,
-            [block.x >> 2, block.y >> 2, tx.w4.into(), tx.h4.into()],
-        )
-        .map_err(|source| E::CoeffContextState { source })?;
+    let CoeffBlockSite { tx, tx_size, lines } = site;
     let ctx = txb_skip_ctx(
         context,
-        &lines,
+        lines,
         [
             block.tx_fills_block,
             block.eob_u_nonzero,
@@ -737,8 +739,8 @@ pub(crate) fn decode_general_intra_plane_coeffs(
         let pt = usize::from(block.is_inter || block.txb_skip_fsc_mode);
         row_at(row_at(row_at(rows.txb_skip(), pt), tx.size_ctx.into()), ctx)
     };
-    if read_row(symbols, row) != 0 {
-        context.commit_block(&lines, 0, 0);
+    if symbols.read_trusted(row) != 0 {
+        context.commit_block(lines, 0, 0);
         return Ok(if lossless {
             const { LumaCoeffBlock::empty(DCT_DCT, true) }
         } else {
@@ -752,7 +754,7 @@ pub(crate) fn decode_general_intra_plane_coeffs(
         context,
         arena,
         block,
-        (tx, tx_size, block.segment_lossless, &lines),
+        (tx, *tx_size, block.segment_lossless, lines),
     )
 }
 
@@ -880,6 +882,8 @@ fn decode_nonzero_plane_coeffs(
     let (start_idx, coeff_count) = (arena.len(), start.coeff_count());
     let scan_order =
         !use_fsc && plane == 0 && meta.intra_ist.is_some_and(|ist| ist.sec_tx_type != 0);
+    let mask = usize::from(!scan_order) * (usize::from(tx.width) - 1);
+    let stored = |len: usize| start_idx + ((len + mask) & !mask);
     #[cfg(feature = "block-evidence")]
     let coding;
     if use_fsc {
@@ -892,7 +896,7 @@ fn decode_nonzero_plane_coeffs(
             lines,
             &mut arena[start_idx..],
         );
-        arena.truncate(start_idx + qend.as_ref().map_or(0, |&end| end));
+        arena.truncate(stored(qend.as_ref().map_or(0, |&end| end)));
         qend.map_err(|source| E::StagedFscPass { source })?;
         #[cfg(feature = "block-evidence")]
         {
@@ -900,15 +904,12 @@ fn decode_nonzero_plane_coeffs(
         }
     } else {
         let tx_class = splot_recon::tx_class(plane_tx_type);
-        arena.resize(
-            start_idx
-                + if scan_order {
-                    eob
-                } else {
-                    scan_extent(tx_class, tx, eob)
-                },
-            0,
-        );
+        let extent = if scan_order {
+            eob
+        } else {
+            scan_extent(tx_class, tx, eob)
+        };
+        arena.resize(stored(extent), 0);
         let qend = decode_ordinary_transform_block(
             context,
             cdfs,
@@ -927,7 +928,7 @@ fn decode_nonzero_plane_coeffs(
         );
         #[cfg(feature = "block-evidence")]
         {
-            arena.truncate(start_idx + qend.as_ref().map_or(0, |b| b.quant_end));
+            arena.truncate(stored(qend.as_ref().map_or(0, |b| b.quant_end)));
             let ord = qend.map_err(|source| E::StagedNonZeroPass { source })?;
             coding = if ord.dc_parity_hidden {
                 CoefficientCoding::HiddenDcParity
@@ -937,7 +938,7 @@ fn decode_nonzero_plane_coeffs(
         }
         #[cfg(not(feature = "block-evidence"))]
         {
-            arena.truncate(start_idx + qend.as_ref().map_or(0, |&end| end));
+            arena.truncate(stored(qend.as_ref().map_or(0, |&end| end)));
             qend.map_err(|source| E::StagedNonZeroPass { source })?;
         }
     }
@@ -1300,19 +1301,19 @@ pub(super) fn directional_intra_dir(
 }
 
 pub(crate) fn wide_angle_mapping(mode: usize, w: usize, h: usize, p_angle: i32) -> usize {
-    if WAIP_WH_RATIO_THRESHOLDS
-        .iter()
-        .any(|&(s, t)| w.checked_mul(s) == Some(h) && p_angle < t)
-    {
-        D203_PRED
-    } else if WAIP_WH_RATIO_THRESHOLDS
-        .iter()
-        .any(|&(s, t)| h.checked_mul(s) == Some(w) && p_angle > 270 - t)
-    {
-        D45_PRED
-    } else {
-        mode
+    match wide_angle_offset(w, h, p_angle) {
+        180 => D203_PRED,
+        -180 => D45_PRED,
+        _ => mode,
     }
+}
+
+pub(crate) fn wide_angle_offset(w: usize, h: usize, p_angle: i32) -> i32 {
+    let limit = |long: usize, short: usize| {
+        let ratio_log2 = long.trailing_zeros().saturating_sub(short.trailing_zeros());
+        WAIP_ANGLE_LIMITS[ratio_log2 as usize & 7]
+    };
+    180 * (i32::from(p_angle < limit(h, w)) - i32::from(p_angle > 270 - limit(w, h)))
 }
 
 pub fn transform_set_from_flags(

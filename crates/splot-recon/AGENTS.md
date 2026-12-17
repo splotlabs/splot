@@ -4,7 +4,7 @@ Read the repository root [AGENTS.md](../../AGENTS.md) together with this file.
 
 ## Ownership
 
-`splot-recon` owns 64-byte-aligned, **64-sample border-padded** frame/reference storage (`PlaneBuf`, `SharedFrame`), the lightweight plane views (`PlaneSlice<'a, T>`, `PlaneMut<'a, T>`), all sample reconstruction and loop-filter kernels (intra, inverse transform, subpel MC, warp, optflow, deblock, CDEF, CCSO, GDF, WienerNS/LR, film grain, atlas blend), and raw/Y4M plane writers.
+`splot-recon` owns 64-byte-aligned, **16-sample border-padded** frame/reference storage (`PlaneBuf`, `SharedFrame`), the lightweight plane views (`PlaneSlice<'a, T>`, `PlaneMut<'a, T>`), all sample reconstruction and loop-filter kernels (intra, inverse transform, subpel MC, warp, optflow, deblock, CDEF, CCSO, GDF, WienerNS/LR, film grain, atlas blend), and raw/Y4M plane writers.
 
 ## Kernel and SIMD Rules
 
@@ -15,7 +15,7 @@ Read the repository root [AGENTS.md](../../AGENTS.md) together with this file.
 
 ## Storage, Views, and Verification
 
-- **No bespoke window or rect wrappers**: borrow `PlaneSlice` / `PlaneMut` directly, fast-path inter prediction directly on the 64-sample padded reference border whenever the MV bounding box fits, and validate geometry at frame/tile entry rather than per-block helpers.
+- **No bespoke window or rect wrappers**: borrow `PlaneSlice` / `PlaneMut` directly, fast-path inter prediction directly on the 16-sample padded reference border whenever the MV bounding box fits, and validate geometry at frame/tile entry rather than per-block helpers.
 - **Zero-copy media buffers**: never derive `Clone` on frame/plane storage or copy plane memory without a specific `splot-copy-ok: <reason>` boundary marker (`cargo xtask check-zero-copy-policy`).
 - **Oracle lane tests**: every touched SIMD kernel needs compact seeded-random and extreme-value (`0`, `max`, alternating `0`/`max` across lane boundaries) tests against its `#[cfg(test)]` scalar oracle.
 - **Cross-target lint**: on non-x86 hosts, verify `x86_64` code with `cargo clippy --workspace --all-features --no-deps --target x86_64-apple-darwin --locked -- -D warnings`.

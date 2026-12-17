@@ -14,7 +14,7 @@ use super::{
     ProjectedTemporalMotionField, TemporalMotionBand, TemporalMvContext, TemporalProjectionConfig,
     TemporalProjectionSource, TipReferencePair, TrajectoryState, derive_mv_from_trajectories,
     fill_temporal_sampling_gaps, prepare_tip_field, project_mv, project_temporal_motion_field,
-    selection,
+    selection, unpack_projected,
 };
 
 std::thread_local! {
@@ -201,8 +201,8 @@ impl TemporalMvView<'_> {
         pub(in super::super) fn motion_field_mv(&self, ref_frame: i8, y8: usize, x8: usize) -> Option<MotionVector> => {
             if let Some(mv) = self.trajectory_cell(usize::try_from(ref_frame).ok()?, y8, x8) { return Some(mv); }
             let dist = self.context.ref_relative_dist(ref_frame)?;
-            let cell = self.context.projected_cell(y8, x8)?;
-            cell.valid.then(|| project_mv(cell.mv(), dist, cell.ref_offset()))
+            let (mv, offset) = unpack_projected(self.context.projected_cell(y8, x8)?)?;
+            Some(project_mv(mv, dist, offset))
         };
 
         pub(in super::super) fn derive_spatial_mv(&self, dst_ref: i8, cand_ref: i8, cand_mv: MotionVector, y8: usize, x8: usize) -> Option<MotionVector> => {
