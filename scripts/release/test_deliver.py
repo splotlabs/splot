@@ -152,14 +152,30 @@ class RecoveryTest(unittest.TestCase):
         def release(command, *, cwd, text):
             self.assertEqual(cwd, "tag-source")
             self.assertEqual(command[:2], [self.env["RELEASE_PLZ"], "release"])
-            self.tags[TAG] = SHA
             return json.dumps({"releases": [{"package_name": "splot-cli", "version": TAG[1:], "tag": TAG}]})
 
-        with patch.object(deliver.subprocess, "check_output", side_effect=release) as tool:
+        with (
+            patch.object(deliver.subprocess, "check_output", side_effect=release) as tool,
+            patch.object(deliver.time, "sleep", side_effect=lambda _: self.tags.update({TAG: SHA})) as delay,
+        ):
             deliver.create_tag(TAG, SHA)
+            delay.assert_called_once()
             with self.assertRaisesRegex(SystemExit, "already exists"):
                 deliver.create_tag(TAG, SHA)
             tool.assert_called_once()
+
+    def test_new_tag_must_appear_and_resolve_to_the_verified_merge(self):
+        with patch.object(deliver.time, "sleep") as delay:
+            with self.assertRaisesRegex(SystemExit, "did not list"):
+                deliver.check_tag(TAG, SHA, just_created=True)
+            self.assertGreater(delay.call_count, 0)
+            delay.reset_mock()
+            self.tags[TAG] = self.head
+            with self.assertRaisesRegex(SystemExit, self.head):
+                deliver.check_tag(TAG, SHA, just_created=True)
+            self.tags[TAG] = SHA
+            deliver.check_tag(TAG, SHA, just_created=True)
+            delay.assert_not_called()
 
     def test_manual_recovery_requires_existing_tag_by_default(self):
         del os.environ["CREATE_MISSING_TAG"]

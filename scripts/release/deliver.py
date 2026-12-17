@@ -265,8 +265,17 @@ def tags():
     }
 
 
-def check_tag(tag, sha):
-    require(tags().get(tag) == sha, f"Tag {tag} must resolve to {sha}.")
+def check_tag(tag, sha, *, just_created=False):
+    # GitHub can acknowledge tag creation before its tag list includes the new ref.
+    for attempt in range(6 if just_created else 1):
+        if attempt:
+            print(f"Wait for GitHub to list {tag}.", flush=True)
+            time.sleep(10)
+        targets = tags()
+        if tag in targets:
+            require(targets[tag] == sha, f"Tag {tag} resolves to {targets[tag]}. Expected {sha}.")
+            return
+    raise SystemExit(f"GitHub did not list {tag}. It must resolve to {sha}. Check the tag before recovery.")
 
 
 def version_key(version):
@@ -344,7 +353,7 @@ def create_tag(tag, sha):
         all(entry["tag"] == tag and entry["version"] == tag[1:] for entry in entries),
         "The release-plz output contains a different product tag or version.",
     )
-    check_tag(tag, sha)
+    check_tag(tag, sha, just_created=True)
 
 
 def archive_names():
