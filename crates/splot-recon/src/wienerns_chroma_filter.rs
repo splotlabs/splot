@@ -234,6 +234,7 @@ pub fn wiener_ns_chroma_luma_window_with<'s, T: ReconSample>(
     luma_rows: &[&[T]],
     scratch: &'s mut WienerNsChromaScratch,
 ) -> Result<&'s [u16]> {
+    scratch.luma_window = None;
     validate_sample_type::<T>(window.bit_depth)?;
     let shape = padded_window_shape(
         window.width,
@@ -259,7 +260,6 @@ fn prepare_luma_ds(
     scratch: &mut WienerNsChromaScratch,
 ) -> Result<()> {
     let context = luma_context(params)?;
-    scratch.luma_window = None;
     let ds_width = params.width + 2 * WIENER_NS_CHROMA_TAP_RADIUS;
     let ds_len = ds_width
         .checked_mul(params.height + 2 * WIENER_NS_CHROMA_TAP_RADIUS)
