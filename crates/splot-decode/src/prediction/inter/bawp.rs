@@ -43,15 +43,12 @@ struct CurrentTemplate<'a, T> {
 impl TemplateStats {
     bw! {
         fn implicit_alpha(&self) -> i16 => {
-            let mut alpha = 1i16 << SHIFT;
-            if self.count > 0 {
-                let (nor, der) = (self.sum_xy - self.sum_x * self.sum_y / self.count, self.sum_xx - self.sum_x * self.sum_x / self.count);
-                if der != 0 && nor != 0 {
-                    alpha = splot_recon::math::resolve_division(nor, der, SHIFT as u8);
-                    if alpha == 0 { alpha = 1 << SHIFT; }
-                }
-            }
-            alpha
+            let unity = 1i16 << SHIFT;
+            if self.count <= 0 { return unity; }
+            let (nor, der) = (self.sum_xy - self.sum_x * self.sum_y / self.count, self.sum_xx - self.sum_x * self.sum_x / self.count);
+            if der == 0 || nor == 0 { return unity; }
+            let alpha = splot_recon::math::resolve_division(nor, der, SHIFT as u8);
+            if alpha == 0 { unity } else { alpha }
         };
         fn beta(&self, alpha: i16) -> i32 => if self.count > 0 { ((self.sum_y << SHIFT) - self.sum_x * i32::from(alpha)) / self.count } else { -(1 << (SHIFT - 1)) };
     }
@@ -87,10 +84,13 @@ impl TemplatePairs {
                 let keep = lane.simd_lt(u16x16::splat(simd, len as u16))
                     & (lane & u16x16::splat(simd, step.wrapping_sub(1) as u16)).simd_eq(u16x16::splat(simd, (step >> 1) as u16));
                 let zero = u16x16::splat(simd, 0);
-                let above = self.above.map(|l| keep.select(u16x16::load_array(simd, l), zero));
-                let left = self.left.map(|l| u16x16::load_array(simd, l));
-                let (x, y) = ([above[0], left[0]], [above[1], left[1]]);
+                let [x, y] = [0, 1].map(|i| [keep.select(u16x16::load_array(simd, self.above[i]), zero), u16x16::load_array(simd, self.left[i])]);
                 let prod = |a: [u16x16<_>; 2], b: [u16x16<_>; 2]| {
+                    if cfg!(target_arch = "aarch64") {
+                        let (lo, hi) = a[0].widening_mul(b[0]);
+                        let (left_lo, left_hi) = a[1].widening_mul(b[1]);
+                        return (lo + hi + left_lo + left_hi).reduce_sum() as i32;
+                    }
                     (simd.pairwise_dot_product_i16x16(a[0].bitcast(), b[0].bitcast()) + simd.pairwise_dot_product_i16x16(a[1].bitcast(), b[1].bitcast())).reduce_sum()
                 };
                 TemplateStats { sum_x: i32::from((x[0] + x[1]).reduce_sum()), sum_y: i32::from((y[0] + y[1]).reduce_sum()), sum_xx: prod(x, x), sum_xy: prod(x, y), count: self.count }
