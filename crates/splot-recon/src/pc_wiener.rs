@@ -164,19 +164,6 @@ where
     T: ReconSample,
     FT: FnMut(PcWienerTxSkipRun) -> Result<&'g [u8]>,
 {
-    let cached = |lut: &SubclassLut| lut.0.is_some_and(|key| core::ptr::eq(key, subclasses));
-    if !cached(&scratch.luts[usize::from(scratch.recent_lut)]) {
-        scratch.recent_lut = !scratch.recent_lut;
-        let slot = &mut scratch.luts[usize::from(scratch.recent_lut)];
-        if !cached(slot) {
-            let (key, lut) = slot;
-            for (entry, &class) in lut.iter_mut().zip(&PC_WIENER_LUT_TO_CLASS) {
-                *entry = subclasses[usize::from(class)];
-            }
-            *key = Some(subclasses);
-        }
-    }
-    let lut = &scratch.luts[usize::from(scratch.recent_lut)].1;
     output.clear();
     validate_sample_type::<T>(params.bit_depth)?;
     validate_params(params)?;
@@ -185,46 +172,25 @@ where
     }
     let geo = classify_grid_geometry(params, cell_cols, cell_rows)?;
     let source = (source.for_depth(params.bit_depth)?, col, origin_x, origin_y);
-    let region = padded_source_region(source, &geo)?;
-    let key = (params.base_q_idx, params.bit_depth);
-    if scratch.qval_cache_key != Some(key) {
-        prepare_qval_offsets_cache(
-            params.base_q_idx,
-            params.bit_depth,
-            &mut scratch.qval_offsets,
-        )?;
-        scratch.qval_cache_key = Some(key);
-    }
-    macro_rules! classify_rows {
-        ($cast:expr) => {
-            classify_grid_from_cache(
-                backend,
-                params,
-                cell_cols,
-                cell_rows,
-                &geo,
-                |row| {
-                    row_slice(region.0, region.1, row, geo.source_width)
-                        .and_then($cast)
-                        .ok_or(ReconError::BufferLengthMismatch {
-                            expected: geo.source_width,
-                            actual: 0,
-                        })
-                },
-                &mut scratch.feature_rows,
-                &mut scratch.skip_sums,
-                &scratch.qval_offsets,
-                lut,
-                output,
-                &mut tx_skip,
-            )
-        };
-    }
-    let result = if T::u8_slice(&[]).is_some() {
-        classify_rows!(T::u8_slice)
-    } else {
-        classify_rows!(T::u16_slice)
-    };
+    let (rows, region_col) = padded_source_region(source, &geo)?;
+    let result = crate::loop_restoration::with_sample_rows(&rows[..geo.source_height], |rows| {
+        classify_grid_from_cache(
+            backend,
+            params,
+            cell_cols,
+            cell_rows,
+            &geo,
+            (rows, region_col),
+            scratch,
+            subclasses,
+            output,
+            &mut tx_skip,
+        )
+    })
+    .unwrap_or(Err(ReconError::BufferLengthMismatch {
+        expected: geo.source_width,
+        actual: 0,
+    }));
     if let Err(error) = result {
         output.clear();
         return Err(error);
@@ -330,25 +296,41 @@ fn padded_source_region<'a, T: ReconSample>(
 }
 
 #[expect(clippy::too_many_arguments)]
-fn classify_grid_from_cache<'s, 'g, T, FR, FT>(
+fn classify_grid_from_cache<'g>(
     backend: SimdBackend,
     params: &PcWienerClassifyParams,
     cell_cols: usize,
     cell_rows: usize,
     geo: &ClassifyGridGeometry,
-    source_row: FR,
-    feature_rows: &mut Vec<u16>,
-    skip_sums: &mut Vec<u8>,
-    offsets_cache: &QvalOffsetsCache,
-    lut: &[u8; PC_WIENER_LUT_INPUTS],
+    (source_rows, col): (crate::loop_restoration::SampleRows<'_>, usize),
+    scratch: &mut PcWienerClassifyScratch,
+    subclasses: &'static [u8; PC_WIENER_LUT_CLASSES],
     output: &mut Vec<u8>,
-    tx_skip: &mut FT,
-) -> Result<()>
-where
-    T: LumaSimdSource + 's,
-    FR: Fn(usize) -> Result<&'s [T]>,
-    FT: FnMut(PcWienerTxSkipRun) -> Result<&'g [u8]>,
-{
+    tx_skip: &mut dyn FnMut(PcWienerTxSkipRun) -> Result<&'g [u8]>,
+) -> Result<()> {
+    let cached = |lut: &SubclassLut| lut.0.is_some_and(|key| core::ptr::eq(key, subclasses));
+    if !cached(&scratch.luts[usize::from(scratch.recent_lut)]) {
+        scratch.recent_lut = !scratch.recent_lut;
+        let slot = &mut scratch.luts[usize::from(scratch.recent_lut)];
+        if !cached(slot) {
+            let (key, lut) = slot;
+            for (entry, &class) in lut.iter_mut().zip(&PC_WIENER_LUT_TO_CLASS) {
+                *entry = subclasses[usize::from(class)];
+            }
+            *key = Some(subclasses);
+        }
+    }
+    let key = (params.base_q_idx, params.bit_depth);
+    if scratch.qval_cache_key != Some(key) {
+        prepare_qval_offsets_cache(
+            params.base_q_idx,
+            params.bit_depth,
+            &mut scratch.qval_offsets,
+        )?;
+        scratch.qval_cache_key = Some(key);
+    }
+    let lut = &scratch.luts[usize::from(scratch.recent_lut)].1;
+    let offsets_cache = &scratch.qval_offsets;
     let cell_count = checked_area(
         cell_cols,
         cell_rows,
@@ -373,20 +355,27 @@ where
         });
     }
     let skip_sums = tx_skip::window_sums(
-        backend, params, cell_cols, cell_rows, true, tx_skip, skip_sums,
+        backend,
+        params,
+        cell_cols,
+        cell_rows,
+        true,
+        tx_skip,
+        &mut scratch.skip_sums,
     )?;
     let skip_stride = tx_skip::sums_stride(cell_cols);
     let plan = PooledPlan::new(geo.feature_width / 2, pooled_feature_columns(geo)?);
     let plane_width = 16 * (cell_cols.div_ceil(8) + 1);
     let row_count = 9 * plane_width;
-    feature_rows
-        .try_reserve_exact(row_count.saturating_sub(feature_rows.len()))
+    scratch
+        .feature_rows
+        .try_reserve_exact(row_count.saturating_sub(scratch.feature_rows.len()))
         .map_err(|_| ReconError::WorkspaceAllocationFailed {
             plane: PlaneId::Y,
             context: "PC-Wiener feature rows",
         })?;
-    feature_rows.resize(row_count, 0);
-    let feature_buf = &mut feature_rows[..row_count];
+    scratch.feature_rows.resize(row_count, 0);
+    let feature_buf = &mut scratch.feature_rows[..row_count];
     let out_buf = &mut output[..cell_count];
     let tables = (offsets_cache, lut);
     let rows_missing = || ReconError::BufferLengthMismatch {
@@ -395,19 +384,29 @@ where
     };
     splot_core::with_simd!(backend, simd => {
         let build_row = |buf: &mut [u16], slot: usize, pooled_row: usize| -> Result<()> {
-            let rows = [
-                source_row(2 * pooled_row)?,
-                source_row(2 * pooled_row + 1)?,
-                source_row(2 * pooled_row + 2)?,
-                source_row(2 * pooled_row + 3)?,
-            ];
             let planes = buf
                 .get_mut(3 * slot * plane_width..(3 * slot + 3) * plane_width)
                 .ok_or_else(rows_missing)?;
             let (vertical, rest) = planes.split_at_mut(plane_width);
             let (anti_diag, diag) = rest.split_at_mut(plane_width);
-            pooled_feature_row(simd, rows, [vertical, anti_diag, diag], &plan)
-                .ok_or_else(rows_missing)
+            let base = 2 * pooled_row;
+            let src_missing = || ReconError::BufferLengthMismatch {
+                expected: geo.source_width,
+                actual: 0,
+            };
+            match source_rows {
+                crate::loop_restoration::SampleRows::U8(r) => {
+                    let row = |i| row_slice(r, col, base + i, geo.source_width).ok_or_else(src_missing);
+                    let rows = [row(0)?, row(1)?, row(2)?, row(3)?];
+                    pooled_feature_row(simd, rows, [vertical, anti_diag, diag], &plan)
+                }
+                crate::loop_restoration::SampleRows::U16(r) => {
+                    let row = |i| row_slice(r, col, base + i, geo.source_width).ok_or_else(src_missing);
+                    let rows = [row(0)?, row(1)?, row(2)?, row(3)?];
+                    pooled_feature_row(simd, rows, [vertical, anti_diag, diag], &plan)
+                }
+            }
+            .ok_or_else(rows_missing)
         };
         build_row(feature_buf, 0, 0)?;
         for (cell_row, (cells, row_sums)) in out_buf

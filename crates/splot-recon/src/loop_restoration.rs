@@ -74,6 +74,40 @@ pub(crate) fn row_slice<'a, T>(
 ) -> Option<&'a [T]> {
     rows.get(idx)?.get(col..col.checked_add(wid)?)
 }
+#[derive(Clone, Copy)]
+pub(crate) enum SampleRows<'a> {
+    U8(&'a [&'a [u8]]),
+    U16(&'a [&'a [u16]]),
+}
+
+fn collect_rows<'a, T, S, R>(
+    rows: &'a [&'a [T]],
+    cast: fn(&'a [T]) -> Option<&'a [S]>,
+    f: impl FnOnce(&[&'a [S]]) -> R,
+) -> Option<R> {
+    const STACK: usize = 272;
+    if rows.len() <= STACK {
+        let mut buf: [&[S]; STACK] = [&[]; STACK];
+        for (dst, &src) in buf.iter_mut().zip(rows) {
+            *dst = cast(src)?;
+        }
+        return Some(f(&buf[..rows.len()]));
+    }
+    let buf: Vec<&[S]> = rows.iter().map(|&r| cast(r)).collect::<Option<_>>()?;
+    Some(f(&buf))
+}
+
+pub(crate) fn with_sample_rows<T: crate::ReconSample, R>(
+    rows: &[&[T]],
+    f: impl FnOnce(SampleRows<'_>) -> R,
+) -> Option<R> {
+    if T::u8_slice(&[]).is_some() {
+        collect_rows(rows, T::u8_slice, |r| f(SampleRows::U8(r)))
+    } else {
+        collect_rows(rows, T::u16_slice, |r| f(SampleRows::U16(r)))
+    }
+}
+
 #[inline]
 pub(crate) fn rows_cover<T>(rows: &[&[T]], col: usize, hgt: usize, wid: usize) -> bool {
     hgt == 0
