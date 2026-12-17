@@ -372,7 +372,14 @@ fn distortion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) {
             ),
             || fingerprint(src.iter().chain(pred).flat_map(|x| x.to_le_bytes())),
         );
-        pair!(case, "encoder-sse-row", || (), |kernel, ()| kernel
+        let id = "encoder-sse-row";
+        let implementation =
+            if cfg!(target_arch = "x86_64") && matches!(build_backend(), "avx2" | "avx512") {
+                Implementation::new(id, KernelSource::NativeSimd("avx2"))
+            } else {
+                id.into()
+            };
+        pair!(case, implementation, || (), |kernel, ()| kernel
             .sse_row(black_box(src), black_box(pred)));
     }
     let dims = BlockDims::new(8, 8).unwrap();
