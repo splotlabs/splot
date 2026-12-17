@@ -380,11 +380,6 @@ fn quantize_kernel<S: Simd, const ERROR: bool>(
     let zero = i32x8::splat(simd, 0);
     let mut error = u64x4::splat(simd, 0);
     for (i, ((c, l), d)) in c_chunks.iter().zip(l_chunks).zip(d_chunks).enumerate() {
-        let c = i32x8::load_array_ref(simd, c);
-        if ERROR && c.simd_eq(0).all_true() {
-            (*l, *d) = ([0; LANES], [0; LANES]);
-            continue;
-        }
         let steps = match &unweighted {
             Some((first, _)) if i == 0 => first,
             Some((_, rest)) => rest,
@@ -393,6 +388,11 @@ fn quantize_kernel<S: Simd, const ERROR: bool>(
                 &lanes
             }
         };
+        let c = i32x8::load_array_ref(simd, c);
+        if ERROR && c.simd_eq(0).all_true() {
+            (*l, *d) = ([0; LANES], [0; LANES]);
+            continue;
+        }
         if c.unsigned_abs().simd_lt(steps.zero_below).all_true() {
             (*l, *d) = ([0; LANES], [0; LANES]);
             if ERROR {
