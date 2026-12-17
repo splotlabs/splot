@@ -461,7 +461,7 @@ impl Job for Windows<'_, '_> {
     #[target_feature(enable = "neon,dotprod,i8mm")]
     unsafe fn usdot(self, t: Neon) -> bool {
         if self.1[0].w == 4 {
-            super::usdot::windows_cell::<4>(t, self)
+            super::sdot::windows_cell::<4>(t, self)
         } else {
             super::usdot::windows_cell::<8>(t, self)
         }
@@ -514,7 +514,7 @@ impl Job for Programs<'_, '_> {
     #[target_feature(enable = "neon,dotprod,i8mm")]
     unsafe fn usdot(self, t: Neon) {
         *self.2 = if self.1 == 4 {
-            super::usdot::run_program::<4>(t, self.0)
+            super::sdot::run_program::<4>(t, self.0)
         } else {
             super::usdot::run_program::<8>(t, self.0)
         };

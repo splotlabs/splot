@@ -4,14 +4,14 @@
 //! The kernels of one horizontal-sum form, defined by `kernels` in `super::mla`, `super::sdot` and `super::usdot`. A shape without a horizontal pass is the one of `super::mla` in every form.
 
 macro_rules! kernels {
-    ($features:literal) => {
+    ($features:literal, $four:ident $(, $pair:ident)?) => {
         #[inline]
         #[target_feature(enable = $features)]
         pub(super) fn strips<O: ByteOut>(t: Neon, block: &Block<'_, u8>, out: &mut O) {
             let (h, v) = (pairs(block.horizontal), pairs(block.vertical));
             let key = 5 * h.div_ceil(2) + v;
             if block.w == 4 {
-                pair_shapes!(key, pair_block::<O>(t, block, out));
+                pair_shapes!((h.div_ceil(2), v), $four, O, (t, block, out), [0, 1, 2, 3, 4]);
                 return;
             }
             let sixteen = block.w.is_multiple_of(16) && (h == 0 || v == 0);
@@ -99,13 +99,14 @@ macro_rules! kernels {
             crate::subpel_mc::rows::strips::<u8, _, _, O, V>(block, out, (N, reach), zero, line, vertical, emit);
         }
 
+        $(
         /// A 4-column `block` whose passes have `H` and `V` tap pairs, two rows
         /// per vector: the horizontal sums or samples of each window row pair
         /// in a register ring, whose last pair repeats the last window row,
         /// which no tap weighs.
         #[inline(never)]
         #[target_feature(enable = $features)]
-        pub(super) fn pair_block<const H: usize, const V: usize, O: ByteOut>(
+        pub(super) fn $pair<const H: usize, const V: usize, O: ByteOut>(
             t: Neon,
             block: &Block<'_, u8>,
             out: &mut O,
@@ -167,7 +168,7 @@ macro_rules! kernels {
                 }
             };
             crate::subpel_mc::rows::pairs::<u8, _, _, O, V>(block, out, 8, vdupq_n_s16(0), line, vertical, emit);
-        }
+        })?
 
         /// Stores the COMPOUND_AVERAGE of a 4x4 or 8x8 [`is_cell`] pair
         /// predicted in registers into `output`.
@@ -183,7 +184,7 @@ macro_rules! kernels {
             if blocks[0].w == 8 {
                 store_cell(t, cell_of::<8>(t, blocks[0]), cell_of::<8>(t, blocks[1]), forward, output, stride);
             } else {
-                store_cell(t, cell_of::<4>(t, blocks[0]), cell_of::<4>(t, blocks[1]), forward, output, stride);
+                store_cell(t, super::$four::cell_of::<4>(t, blocks[0]), super::$four::cell_of::<4>(t, blocks[1]), forward, output, stride);
             }
         }
 
@@ -323,7 +324,7 @@ macro_rules! kernels {
         /// 4x4 one.
         #[inline]
         #[target_feature(enable = $features)]
-        fn cell_of<const W: usize>(t: Neon, block: &Block<'_, u8>) -> [int16x8_t; W] {
+        pub(super) fn cell_of<const W: usize>(t: Neon, block: &Block<'_, u8>) -> [int16x8_t; W] {
             let (horizontal, vertical) = (block.horizontal, block.vertical);
             let place = (block.origin, block.stride);
             cells!(pairs(horizontal), pairs(vertical), false, (t, block.source, place, &IN_PLACE, horizontal, vertical))
