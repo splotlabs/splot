@@ -8,6 +8,7 @@ use subpel_predict_block_strided_into_with as put_strided;
 
 const CELL_SRC_STRIDE: usize = 12;
 const CELL_SRC_ROWS: usize = 10;
+const CELL_SAMPLES: usize = CELL_SRC_STRIDE * CELL_SRC_ROWS;
 const CELL_DST_STRIDE: usize = 11;
 const CELL_ORIGINS: [usize; 2] = [CELL_SRC_STRIDE + 1, 2 * CELL_SRC_STRIDE];
 
@@ -303,43 +304,58 @@ fn fullpel_cells(backend: SimdBackend, fixture: Option<&Fixture<'_>>) {
                 _ => ((i * 37 + salt * 101) % (usize::from(max) + 1)) as u16,
             })
         });
-        let bytes = words.map(|plane| plane.map(|v| v as u8));
-        for size in [4, 8] {
-            for &wt in wts {
-                if depth == BitDepth::Eight {
-                    check_fullpel_cell((depth, size, wt), &bytes, 0xa5, reg, |src, dst| {
-                        cell::fullpel_u8(
-                            backend,
-                            src,
-                            CELL_ORIGINS,
-                            size,
-                            i32::from(wt),
-                            dst,
-                            CELL_DST_STRIDE,
-                        )
-                    });
-                }
-                if depth == BitDepth::Ten || fixture.is_none() {
-                    check_fullpel_cell((depth, size, wt), &words, 0xabcd, reg, |src, dst| {
-                        cell::fullpel_u16(
-                            backend,
-                            src,
-                            CELL_ORIGINS,
-                            size,
-                            (i32::from(wt), max),
-                            dst,
-                            CELL_DST_STRIDE,
-                        )
-                    });
+        let check = |words: [[u16; CELL_SAMPLES]; 2]| {
+            let bytes = words.map(|plane| plane.map(|v| v as u8));
+            for size in [4, 8] {
+                for &wt in wts {
+                    if depth == BitDepth::Eight {
+                        check_fullpel_cell((depth, size, wt), &bytes, 0xa5, reg, |src, dst| {
+                            cell::fullpel_u8(
+                                backend,
+                                src,
+                                CELL_ORIGINS,
+                                size,
+                                i32::from(wt),
+                                dst,
+                                CELL_DST_STRIDE,
+                            )
+                        });
+                    }
+                    if depth == BitDepth::Ten || fixture.is_none() {
+                        check_fullpel_cell((depth, size, wt), &words, 0xabcd, reg, |src, dst| {
+                            cell::fullpel_u16(
+                                backend,
+                                src,
+                                CELL_ORIGINS,
+                                size,
+                                (i32::from(wt), max),
+                                dst,
+                                CELL_DST_STRIDE,
+                            )
+                        });
+                    }
                 }
             }
+        };
+        check(words);
+        if fixture.is_none() {
+            let mut seed = 0x7d09_31abu32;
+            check([[0; CELL_SAMPLES]; 2]);
+            check([[max; CELL_SAMPLES]; 2]);
+            check([std::array::from_fn(|i| max * (i % 2) as u16); 2]);
+            check(std::array::from_fn(|_| {
+                std::array::from_fn(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 16) as u16 & max
+                })
+            }));
         }
     }
 }
 
 fn check_fullpel_cell<T: Copy + Into<u16>>(
     (depth, size, weight): (BitDepth, usize, i16),
-    input: &[[T; CELL_SRC_STRIDE * CELL_SRC_ROWS]; 2],
+    input: &[[T; CELL_SAMPLES]; 2],
     guard: T,
     reg: Option<(&Fixture<'_>, &str)>,
     mut call: impl FnMut([(&[T], usize); 2], &mut [T]) -> bool,
@@ -377,10 +393,8 @@ fn check_fullpel_cell<T: Copy + Into<u16>>(
         if weight == 8 { "equal" } else { "weighted" },
         depth.bits(),
     );
-    let (wl, label) = (
-        format!("subpel/{bits}/{size}x{size}/{kind}-fullpel-cell/{mode}"),
-        format!("subpel/{bits}/{size}x{size}/{kind}-fullpel-cell/{mode}/shared"),
-    );
+    let wl = format!("subpel/{bits}/{size}x{size}/{kind}-fullpel-cell/{mode}");
+    let label = format!("{wl}/shared");
     if !selected_case(&label) {
         return;
     }
