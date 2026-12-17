@@ -425,6 +425,33 @@ fn add_residual_lanes<S: Simd, const LANES: usize>(
         } else {
             return [0; LANES];
         };
+    let sum = clip_add_words(simd, pred, res, max).to_array();
+    let mut out = [0u16; LANES];
+    out.copy_from_slice(&sum[..LANES]); // splot-copy-ok: one residual lane group
+    out
+}
+
+#[inline]
+fn clip_add_words<S: Simd>(simd: S, pred: u16x8<S>, res: i32x8<S>, max: i32) -> u16x8<S> {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = simd.level().as_avx2() {
+        use core::arch::x86_64::*;
+        use fearless_simd::SimdInto;
+        fearless_simd::kernel!(
+            /// Bound positive residuals before addition. A nonnegative prediction cannot undo clipping.
+            #[inline]
+            fn add_words(_t: Avx2, pred: __m128i, res: __m256i, max: i32) -> __m128i {
+                let delta = _mm256_min_epi32(res, _mm256_set1_epi32(max));
+                let sum = _mm256_add_epi32(_mm256_cvtepu16_epi32(pred), delta);
+                let words = _mm_packus_epi32(
+                    _mm256_castsi256_si128(sum),
+                    _mm256_extracti128_si256::<1>(sum),
+                );
+                _mm_min_epu16(words, _mm_set1_epi16(max as i16))
+            }
+        );
+        return add_words(t, pred.into(), res.into(), max).simd_into(simd);
+    }
     let (lo, hi) = pred.widen();
     let pred: i32x8<S> = simd.combine_u32x4(lo, hi).bitcast();
     let sum = pred
@@ -432,10 +459,7 @@ fn add_residual_lanes<S: Simd, const LANES: usize>(
         .max(i32x8::splat(simd, 0))
         .min(i32x8::splat(simd, max))
         .bitcast::<u32x8<S>>();
-    let sum: [u16; 16] = sum.narrow(sum).into();
-    let mut out = [0u16; LANES];
-    out.copy_from_slice(&sum[..LANES]); // splot-copy-ok: one residual lane group
-    out
+    simd.split_u16x16(sum.narrow(sum)).0
 }
 
 #[cfg(test)]
