@@ -192,6 +192,26 @@ fn rotate_kernel<S: Simd>(simd: S, u: &mut [i32], v: &mut [i32], rotation: [i32;
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+fearless_simd::kernel!(
+    #[inline(always)]
+    fn round_rotation(t: Neon, input: [i32; LANES]) -> [i32; LANES] {
+        use core::arch::aarch64::{vrshrq_n_s32, vsraq_n_s32};
+        use fearless_simd::{Neon, SimdCombine as _, SimdFrom as _, SimdSplit as _, i32x4};
+
+        let round = |v: i32x4<Neon>| {
+            let v = v.into();
+            let biased_for_signed_ties = vsraq_n_s32::<31>(v, v);
+            i32x4::simd_from(
+                t,
+                vrshrq_n_s32::<{ PREC_BITS as i32 }>(biased_for_signed_ties),
+            )
+        };
+        let (lo, hi) = i32x8::load_array(t, input).split();
+        round(lo).combine(round(hi)).to_array()
+    }
+);
+
 /// The forward rotation of eight lanes, `(cos·u + sin·v, cos·v − sin·u) >>
 /// CCTX_PREC_BITS` of inputs clamped to `INPUT_BOUND`.
 #[expect(
@@ -200,7 +220,16 @@ fn rotate_kernel<S: Simd>(simd: S, u: &mut [i32], v: &mut [i32], rotation: [i32;
 )]
 #[inline(always)]
 fn rotate<S: Simd>(u: i32x8<S>, v: i32x8<S>, [cos, sin]: [i32; 2]) -> (i32x8<S>, i32x8<S>) {
-    let round = |sum: i32x8<S>| (sum + (1 << (PREC_BITS - 1)) + (sum >> 31)) >> PREC_BITS;
+    let round = |sum: i32x8<S>| {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let simd = fearless_simd::ExtractToken::token(&sum);
+            if let Some(t) = simd.level().as_neon() {
+                return i32x8::load_array(simd, round_rotation(t, sum.to_array()));
+            }
+        }
+        (sum + (1 << (PREC_BITS - 1)) + (sum >> 31)) >> PREC_BITS
+    };
     let (u, v) = (
         u.clamp(-INPUT_BOUND, INPUT_BOUND),
         v.clamp(-INPUT_BOUND, INPUT_BOUND),
