@@ -139,13 +139,32 @@ fn sse_row_kernel<S: Simd>(simd: S, a: &[u16], b: &[u16]) -> u64 {
     let len = a.len().min(b.len());
     let (a, b) = (&a[..len], &b[..len]);
     let mut acc = u64x4::splat(simd, 0);
+    let mut accumulate = |d: u32x8<S>| {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(t) = simd.level().as_avx2() {
+            use core::arch::x86_64::*;
+            use fearless_simd::SimdInto;
+            fearless_simd::kernel!(
+                /// Each multiply widens the even lanes. Shift the odd lanes down for the second product.
+                #[inline]
+                fn square_pairs(_t: Avx2, d: __m256i) -> __m256i {
+                    let odd = _mm256_srli_epi64::<32>(d);
+                    _mm256_add_epi64(_mm256_mul_epu32(d, d), _mm256_mul_epu32(odd, odd))
+                }
+            );
+            let sum: u64x4<S> = square_pairs(t, d.into()).simd_into(simd);
+            acc += sum;
+            return;
+        }
+        add_squares(&mut acc, d);
+    };
     let mut x = 0;
     while x + 16 <= len {
         let va = u16x16::from_slice(simd, &a[x..x + 16]);
         let vb = u16x16::from_slice(simd, &b[x..x + 16]);
         let (lo, hi) = (va.max(vb) - va.min(vb)).widen();
-        add_squares(&mut acc, lo);
-        add_squares(&mut acc, hi);
+        accumulate(lo);
+        accumulate(hi);
         x += 16;
     }
     let fresh = len % 16;
@@ -161,8 +180,8 @@ fn sse_row_kernel<S: Simd>(simd: S, a: &[u16], b: &[u16]) -> u64 {
         };
         let mask = u16x16::load_array(simd, fresh_lanes(fresh));
         let (lo, hi) = ((va.max(vb) - va.min(vb)) & mask).widen();
-        add_squares(&mut acc, lo);
-        add_squares(&mut acc, hi);
+        accumulate(lo);
+        accumulate(hi);
     }
     acc.reduce_sum()
 }
