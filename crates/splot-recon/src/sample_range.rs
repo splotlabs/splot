@@ -184,19 +184,18 @@ pub(crate) fn sum_lanes<S: Simd, T: SummedSample>(
         let pair_sum = {
             #[inline(always)]
             |group: &[T; 16]| {
-                let lanes = match mask {
-                    Some(m) => T::lanes(simd, group) & m,
-                    None => T::lanes(simd, group),
-                };
-                let (lo, hi) = simd.widen_u16x16(lanes);
-                lo + hi
+                let lanes = T::lanes(simd, group);
+                let lanes = mask.map_or(lanes, |m| lanes & m);
+                if cfg!(target_arch = "aarch64") {
+                    simd.pairwise_widening_add_u16x16(lanes)
+                } else {
+                    let (lo, hi) = simd.widen_u16x16(lanes);
+                    lo + hi
+                }
             }
         };
-        let mut sum = chunks
-            .iter()
-            .fold(fearless_simd::u32x8::splat(simd, 0), |acc, g| {
-                acc + pair_sum(g)
-            });
+        let zero = fearless_simd::u32x8::splat(simd, 0);
+        let mut sum = chunks.iter().fold(zero, |acc, g| acc + pair_sum(g));
         if !rest.is_empty() {
             let tail = pair_sum(&zero_padded_group::<T, 16>(rest));
             sum = if chunks.is_empty() { tail } else { sum + tail };
