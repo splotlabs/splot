@@ -17,7 +17,7 @@ use super::{
 use crate::intra_dc_math::IntraLaneSample;
 use crate::{IntraRectBlockSize, ReconError, Result};
 
-const PADDED_LEN: usize = 184;
+const PADDED_LEN: usize = 256;
 const MAX_SIDE: usize = 64;
 const OVER_READ: usize = 40;
 
@@ -29,25 +29,19 @@ pub(super) enum LineFilter {
 
 impl LineFilter {
     fn taps(self, shift: u16) -> Option<[i8; 4]> {
-        if shift == 0 {
-            return None;
-        }
-        Some(match self {
-            Self::Idif => IDIF_TAPS[usize::from(shift & 31)],
-            Self::Bilinear => [0, (4 * (32 - shift)) as i8, (4 * shift) as i8, 0],
-        })
+        (shift != 0).then(|| TAPS[self as usize][usize::from(shift & 31)])
     }
 }
 
-static IDIF_TAPS: [[i8; 4]; 32] = {
-    let mut taps = [[0i8; 4]; 32];
-    let mut shift = 0;
+/// Taps by [`LineFilter`] and sub-sample shift; shift 0 is a copy.
+static TAPS: [[[i8; 4]; 32]; 2] = {
+    let mut taps = [[[0i8; 4]; 32]; 2];
+    let mut shift = 1;
     while shift < 32 {
-        let mut tap = 0;
-        while tap < 4 {
-            taps[shift][tap] = DR_INTERP_FILTER[shift][tap] as i8;
-            tap += 1;
-        }
+        let [a, b, c, d] = DR_INTERP_FILTER[shift];
+        taps[LineFilter::Idif as usize][shift] = [a as i8, b as i8, c as i8, d as i8];
+        let far = 4 * shift as i8;
+        taps[LineFilter::Bilinear as usize][shift] = [0, (128 - 4 * shift) as i8, far, 0];
         shift += 1;
     }
     taps
@@ -72,7 +66,7 @@ fn select_left_simd<S: Simd, P: LineSample>(
 }
 
 #[inline]
-fn small_lanes_u8_simd<S: Simd>(simd: S, lanes: &SmallLanes<u8>, last: u8) -> [u8; 16] {
+fn small_lanes_u8_simd<S: Simd>(simd: S, lanes: &SmallLanes<u8>) -> [u8; 16] {
     let tap = |t: usize| {
         let (low, high) = simd.widen_u8x16(u8x16::from_slice(simd, &lanes.taps[t][..16]));
         simd.combine_u16x8(low, high) * u16x16::from_slice(simd, &lanes.weights[t][..16])
@@ -81,7 +75,6 @@ fn small_lanes_u8_simd<S: Simd>(simd: S, lanes: &SmallLanes<u8>, last: u8) -> [u
     let values = simd
         .saturating_sub_u16x16(sum >> 7, u16x16::splat(simd, LINE_BIAS))
         .min(255);
-    let values = lanes.clamp_tail(simd, values, u16::from(last));
     let (low, high) = simd.split_u16x16(values);
     simd.relaxed_narrow_u16x8(low, high).into()
 }
@@ -130,7 +123,6 @@ pub(super) trait LineSample: IntraLaneSample + Default {
         lanes: &SmallLanes<Self>,
         filter: LineFilter,
         max: u16,
-        last: Self,
     ) -> [Self; 16];
 
     fn transpose<S: Simd>(
@@ -150,12 +142,12 @@ impl LineSample for u8 {
         lanes: &SmallLanes<u8>,
         _filter: LineFilter,
         _max: u16,
-        last: u8,
     ) -> [u8; 16] {
-        small_lanes_u8_simd(simd, lanes, last)
+        small_lanes_u8_simd(simd, lanes)
     }
 
-    #[inline]
+    #[expect(clippy::inline_always)]
+    #[inline(always)]
     fn filter<S: Simd>(
         simd: S,
         #[cfg(target_arch = "x86_64")] avx2: Option<fearless_simd::Avx2>,
@@ -198,9 +190,8 @@ impl LineSample for u16 {
         lanes: &SmallLanes<u16>,
         filter: LineFilter,
         max: u16,
-        last: u16,
     ) -> [u16; 16] {
-        small_lanes_u16(simd, lanes, filter, max, last)
+        small_lanes_u16(simd, lanes, filter, max)
     }
 
     #[expect(clippy::inline_always)]
@@ -240,22 +231,30 @@ impl LineSample for u16 {
     }
 }
 
+/// A directional edge that repeats its last sample far enough for every line.
 pub(super) struct PaddedEdge<P: LineSample> {
     samples: [P; PADDED_LEN],
+    end: usize,
     max: u16,
 }
 
 impl<P: LineSample> PaddedEdge<P> {
     pub(super) fn new(edge: &[P], front: usize, max: u16) -> Result<Self> {
-        let mut samples = [P::default(); PADDED_LEN];
+        let overflow = || ReconError::ArithmeticOverflow {
+            context: "directional padded edge length",
+        };
+        let &last = edge.last().ok_or_else(overflow)?;
+        let mut samples = [last; PADDED_LEN];
         samples
             .get_mut(front..front + edge.len())
-            .filter(|_| front + edge.len() + OVER_READ <= PADDED_LEN)
-            .ok_or(ReconError::ArithmeticOverflow {
-                context: "directional padded edge length",
-            })?
+            .filter(|_| front + edge.len() + MAX_SIDE + OVER_READ <= PADDED_LEN)
+            .ok_or_else(overflow)?
             .copy_from_slice(edge); // splot-copy-ok: pad the directional edge for the line kernels
-        Ok(Self { samples, max })
+        Ok(Self {
+            samples,
+            end: front + edge.len() - 1,
+            max,
+        })
     }
 
     #[expect(clippy::inline_always)]
@@ -429,7 +428,6 @@ fn small_lanes_u16<S: Simd>(
     lanes: &SmallLanes<u16>,
     filter: LineFilter,
     max: u16,
-    last: u16,
 ) -> [u16; 16] {
     splot_core::in_scope!(simd, {
         let load = {
@@ -485,7 +483,7 @@ fn small_lanes_u16<S: Simd>(
             let [low, high] = [narrow(0), narrow(1)];
             simd.combine_u16x8(low, high)
         };
-        lanes.clamp_tail(simd, values, last).into()
+        values.into()
     })
 }
 
@@ -625,173 +623,11 @@ fearless_simd::kernel!(
     }
 );
 
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Line {
-    pub(super) first: usize,
-    pub(super) shift: u16,
-    pub(super) active: usize,
-}
-
 const SMALL_PADDED_LEN: usize = 48;
 
 pub(super) struct SmallLanes<P> {
     taps: [[P; 32]; 4],
     weights: [[u16; 32]; 4],
-    along: [u16; 16],
-    active: [u16; 16],
-}
-
-impl<P> SmallLanes<P> {
-    #[inline]
-    fn clamp_tail<S: Simd>(&self, simd: S, values: u16x16<S>, last: u16) -> u16x16<S> {
-        let tail = simd.simd_ge_u16x16(
-            u16x16::from_slice(simd, &self.along),
-            u16x16::from_slice(simd, &self.active),
-        );
-        simd.select_u16x16(tail, u16x16::splat(simd, last), values)
-    }
-}
-
-pub(super) fn is_small_one_sided(size: IntraRectBlockSize, branch: DirectionalAngleBranch) -> bool {
-    let along = match branch {
-        DirectionalAngleBranch::Above { .. } => size.width(),
-        DirectionalAngleBranch::Left { .. } => size.height(),
-    };
-    size.width() * size.height() <= 64 && matches!(along, 4 | 8)
-}
-
-pub(super) fn diagonal_idif_edge_fits(size: IntraRectBlockSize, len: usize) -> bool {
-    if is_small_one_sided(size, DirectionalAngleBranch::Above { derivative: 64 }) {
-        len <= SMALL_PADDED_LEN - size.width() - 3
-    } else {
-        len <= PADDED_LEN - OVER_READ
-    }
-}
-
-#[expect(clippy::too_many_arguments)]
-pub(super) fn write_one_sided_small<P: LineSample>(
-    backend: SimdBackend,
-    size: IntraRectBlockSize,
-    branch: DirectionalAngleBranch,
-    filter: LineFilter,
-    (edge, front): (&[P], usize),
-    max: u16,
-    last: P,
-    line: impl FnMut(usize) -> Result<Line>,
-    output: &mut [P],
-    stride: usize,
-) -> Result<()> {
-    let along = match branch {
-        DirectionalAngleBranch::Above { .. } => size.width(),
-        DirectionalAngleBranch::Left { .. } => size.height(),
-    };
-    let request = SmallRequest {
-        size,
-        branch,
-        filter,
-        max,
-        last,
-    };
-    if along == 4 {
-        small_lines::<P, 4>(backend, request, (edge, front), line, output, stride)
-    } else {
-        small_lines::<P, 8>(backend, request, (edge, front), line, output, stride)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct SmallRequest<P> {
-    size: IntraRectBlockSize,
-    branch: DirectionalAngleBranch,
-    filter: LineFilter,
-    max: u16,
-    last: P,
-}
-
-#[inline]
-fn small_lines<P: LineSample, const L: usize>(
-    backend: SimdBackend,
-    request: SmallRequest<P>,
-    (edge, front): (&[P], usize),
-    mut line: impl FnMut(usize) -> Result<Line>,
-    output: &mut [P],
-    stride: usize,
-) -> Result<()> {
-    let SmallRequest {
-        size,
-        branch,
-        filter,
-        max,
-        last,
-    } = request;
-    let overflow = || ReconError::ArithmeticOverflow {
-        context: "small directional block edge",
-    };
-    if edge.len() < 8 {
-        return Err(overflow());
-    }
-    let padded = small_padded(edge, front, last)?;
-    let rows = matches!(branch, DirectionalAngleBranch::Above { .. });
-    let lines = if rows { size.height() } else { size.width() };
-    let mut columns = [P::default(); 64 + COLUMN_SLACK];
-    let mut lanes = SmallLanes {
-        taps: [[P::default(); 32]; 4],
-        weights: [[0u16; 32]; 4],
-        along: core::array::from_fn(|lane| (lane % L) as u16),
-        active: [0; 16],
-    };
-    splot_core::with_simd!(backend, simd => {
-        for group in (0..lines).step_by(16 / L) {
-            for j in 0..16 / L {
-                let spec = line(group + j)?;
-                let first = if spec.active == 0 { 0 } else { spec.first };
-                let window = padded
-                    .get(first..)
-                    .and_then(<[P]>::first_chunk::<19>)
-                    .ok_or_else(overflow)?;
-                let taps = filter
-                    .taps(spec.shift)
-                    .map_or([0, 128, 0, 0], |taps| taps.map(|tap| i16::from(tap) as u16));
-                put_line::<P, L>(&mut lanes, window, j * L, taps);
-                if let Some(to) = lanes
-                    .active
-                    .get_mut(j * L..)
-                    .and_then(<[u16]>::first_chunk_mut::<L>)
-                {
-                    *to = [spec.active.min(L) as u16; L];
-                }
-            }
-            let values = P::small_lanes(simd, &lanes, filter, max, last);
-            if rows {
-                for j in 0..16 / L {
-                    if let (Some(row), Some(from)) = (
-                        output
-                            .get_mut((group + j) * stride..)
-                            .and_then(<[P]>::first_chunk_mut::<L>),
-                        values.get(j * L..).and_then(<[P]>::first_chunk::<L>),
-                    ) {
-                        *row = *from;
-                    }
-                }
-            } else if let Some(to) = columns
-                .get_mut(group * L..)
-                .and_then(<[P]>::first_chunk_mut::<16>)
-            {
-                *to = values;
-            }
-        }
-        if !rows {
-            P::transpose(
-                simd,
-                size.width(),
-                size.height(),
-                &columns,
-                output,
-                stride,
-            );
-        }
-        Ok(())
-    })
 }
 
 fn small_padded<P: Copy + Default>(
@@ -950,8 +786,6 @@ fn middle_small<P: LineSample, const W: usize, const H: usize>(
     let mut lanes = SmallLanes {
         taps: [[P::default(); 32]; 4],
         weights: [[0u16; 32]; 4],
-        along: [0; 16],
-        active: [u16::MAX; 16],
     };
     splot_core::with_simd!(backend, simd => {
         let mut above_values = [P::default(); 64];
@@ -964,7 +798,7 @@ fn middle_small<P: LineSample, const W: usize, const H: usize>(
                 let from = small_window(above, (above_idx >> 6) + front).ok_or_else(overflow)?;
                 put_line::<P, W>(&mut lanes, from, (row - group) * W + run, taps(above_idx));
             }
-            let values = P::small_lanes(simd, &lanes, filter, max, P::default());
+            let values = P::small_lanes(simd, &lanes, filter, max);
             if let Some(to) = above_values
                 .get_mut(group * W..)
                 .and_then(<[P]>::first_chunk_mut::<16>)
@@ -986,7 +820,7 @@ fn middle_small<P: LineSample, const W: usize, const H: usize>(
                     taps(left_idx),
                 );
             }
-            let values = P::small_lanes(simd, &lanes, filter, max, P::default());
+            let values = P::small_lanes(simd, &lanes, filter, max);
             if let Some(to) = columns
                 .get_mut(group * H..)
                 .and_then(<[P]>::first_chunk_mut::<16>)
@@ -1028,6 +862,38 @@ fn middle_small<P: LineSample, const W: usize, const H: usize>(
     })
 }
 
+#[inline]
+fn block_lines<S: Simd, P: LineSample, const L: usize>(
+    simd: S,
+    #[cfg(target_arch = "x86_64")] avx2: Option<fearless_simd::Avx2>,
+    edge: &PaddedEdge<P>,
+    (filter, step, mrl): (LineFilter, usize, usize),
+    count: usize,
+    out: &mut [P],
+    stride: usize,
+) -> Result<()> {
+    let lead = usize::from(filter == LineFilter::Idif);
+    let mut idx = mrl * step;
+    for row in out.chunks_mut(stride).take(count) {
+        idx += step;
+        let row = row
+            .first_chunk_mut::<L>()
+            .ok_or(ReconError::ArithmeticOverflow {
+                context: "directional line window",
+            })?;
+        edge.line(
+            simd,
+            #[cfg(target_arch = "x86_64")]
+            avx2,
+            filter,
+            ((idx >> 6) + lead).min(edge.end),
+            ((idx >> 1) & 31) as u16,
+            row,
+        )?;
+    }
+    Ok(())
+}
+
 #[expect(clippy::too_many_arguments)]
 pub(super) fn write_one_sided<P: LineSample>(
     backend: SimdBackend,
@@ -1035,52 +901,45 @@ pub(super) fn write_one_sided<P: LineSample>(
     branch: DirectionalAngleBranch,
     filter: LineFilter,
     edge: &PaddedEdge<P>,
-    last: P,
-    mut line: impl FnMut(usize) -> Result<Line>,
+    mrl_index: usize,
     output: &mut [P],
     stride: usize,
 ) -> Result<()> {
     let (width, height) = (size.width(), size.height());
+    let (DirectionalAngleBranch::Above { derivative }
+    | DirectionalAngleBranch::Left { derivative }) = branch;
+    let request = (filter, usize::from(derivative), mrl_index);
     #[cfg(target_arch = "x86_64")]
     let avx2 = backend.avx2_token();
     splot_core::with_simd!(backend, simd => {
-        if let DirectionalAngleBranch::Above { .. } = branch {
-            for row in 0..height {
-                let spec = line(row)?;
-                let out = &mut output[row * stride..row * stride + width];
-                let active = spec.active.min(width);
-                edge.line(
-                    simd,
-                    #[cfg(target_arch = "x86_64")]
-                    avx2,
-                    filter,
-                    spec.first,
-                    spec.shift,
-                    &mut out[..active],
-                )?;
-                if active < width {
-                    out[active..].fill(last);
-                }
+        let lines = |(len, count): (usize, usize), out: &mut [P], stride: usize| {
+            macro_rules! lines {
+                ($len:literal) => {
+                    block_lines::<_, P, $len>(
+                        simd,
+                        #[cfg(target_arch = "x86_64")]
+                        avx2,
+                        edge,
+                        request,
+                        count,
+                        out,
+                        stride,
+                    )
+                };
             }
-            return Ok(());
+            match len {
+                4 => lines!(4),
+                8 => lines!(8),
+                16 => lines!(16),
+                32 => lines!(32),
+                _ => lines!(64),
+            }
+        };
+        if let DirectionalAngleBranch::Above { .. } = branch {
+            return lines((width, height), output, stride);
         }
         with_columns(width * height, |columns| {
-            for (column, samples) in columns.chunks_exact_mut(height).enumerate().take(width) {
-                let spec = line(column)?;
-                let active = spec.active.min(height);
-                edge.line(
-                    simd,
-                    #[cfg(target_arch = "x86_64")]
-                    avx2,
-                    filter,
-                    spec.first,
-                    spec.shift,
-                    &mut samples[..active],
-                )?;
-                if active < height {
-                    samples[active..].fill(last);
-                }
-            }
+            lines((height, width), columns, height)?;
             P::transpose(simd, width, height, columns, output, stride);
             Ok(())
         })
@@ -1246,7 +1105,6 @@ pub(super) fn write_middle<P: LineSample>(
     mrl_index: usize,
     [left, above]: [&PaddedEdge<P>; 2],
     [left_front, above_front]: [i32; 2],
-    [left_last, above_last]: [Option<(usize, P)>; 2],
     output: &mut [P],
     stride: usize,
 ) -> Result<()> {
@@ -1255,13 +1113,7 @@ pub(super) fn write_middle<P: LineSample>(
     #[cfg(target_arch = "x86_64")]
     let avx2 = backend.avx2_token();
     splot_core::with_simd!(backend, simd => {
-        let run = |edge: &PaddedEdge<P>,
-                   (first, shift): (usize, u16),
-                   last: Option<(usize, P)>,
-                   out: &mut [P]| {
-            let active = last.map_or(out.len(), |(end, _)| {
-                end.saturating_sub(first).min(out.len())
-            });
+        let run = |edge: &PaddedEdge<P>, (first, shift): (usize, u16), out: &mut [P]| {
             edge.line(
                 simd,
                 #[cfg(target_arch = "x86_64")]
@@ -1269,14 +1121,8 @@ pub(super) fn write_middle<P: LineSample>(
                 filter,
                 first,
                 shift,
-                &mut out[..active],
-            )?;
-            if let Some((_, value)) = last
-                && active < out.len()
-            {
-                out[active..].fill(value);
-            }
-            Ok::<(), ReconError>(())
+                out,
+            )
         };
         let above_idx = |row: usize| -((row + 1 + mrl_index) as i32) * i32::from(branch.dx);
         let mut left_runs = [0u8; MAX_SIDE];
@@ -1292,7 +1138,7 @@ pub(super) fn write_middle<P: LineSample>(
             let mut write = |column: usize, first: usize, rows: usize, left_idx: i32| {
                 let line = middle_line(left_idx, left_front)?;
                 let start = column * height + first;
-                run(left, line, left_last, &mut columns[start..start + rows])
+                run(left, line, &mut columns[start..start + rows])
             };
             if left_runs.is_sorted() {
                 let mut first = 0;
@@ -1325,7 +1171,6 @@ pub(super) fn write_middle<P: LineSample>(
                 run(
                     above,
                     line,
-                    above_last,
                     &mut output[start + left_run..start + width],
                 )?;
             }

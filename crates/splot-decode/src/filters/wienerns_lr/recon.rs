@@ -79,7 +79,7 @@ gen_structs! {
         pub(super) bit_depth: BitDepth, #[cfg(feature = "block-evidence")] stage_capture: Option<Arc<BlockEvidenceState>>, pub(super) cfl_ds_filter_index: u8, pub(super) luma_width: usize, pub(super) luma_height: usize,
         cdef_grid: Option<CdefUnitGrid>, cdef_skip_grid: Option<CdefSkipGrid>, cdef_strengths: Option<Vec<CdefFrameParams>>, ccso_grid: Option<Arc<CcsoUnitGrid>>, ccso_config: Option<CcsoFrameConfig>,
         gdf_grid: Option<GdfBlockGrid>, pub(super) tx_skip_grid: Option<super::WienerNsLrTxSkipGrid>, gdf_reference: Option<GdfReferenceContext>, gdf_active: bool, window_reads: [bool; 3],
-        cdef_units: [Option<splot_recon::CdefUnitFilters>; 8], pub(super) lossless_grid: Option<LosslessBlockGrid>, plane_sizes: [Option<PlaneSize>; 3], max_sample_fits: bool,
+        cdef_units: Box<[Option<splot_recon::CdefUnitFilters>; 8]>, pub(super) lossless_grid: Option<LosslessBlockGrid>, plane_sizes: [Option<PlaneSize>; 3], max_sample_fits: bool,
         lr_source_blocks: Vec<crate::bitstream::tile_payload::WienerNsLrSourceBlock>, lr_plane_ends: [usize; 2], lr_max_block_height: usize, pub(super) lr_unit_filters: Vec<crate::bitstream::tile_payload::WienerNsLrUnitFilter>,
         ranges: Vec<(usize, usize)>, filter_records: super::FrameFilterRecords, stripe_state: Mutex<Vec<StripeLifecycle>>, deblock_records: Mutex<Option<OwnedDeblockRecords>>, windows: Mutex<Vec<splot_recon::RetiredFramePlanes>>,
     }
@@ -126,7 +126,7 @@ impl FilterSinkFields {
             s.lifecycles.clear(); s.lifecycles.resize(s.ranges.len(), StripeLifecycle::Pending);
             let ccso_config = self.ccso_grid.as_ref().map(|g| prepare_ccso(&core, g, self.bit_depth, subsampling)).transpose().map_err(|e| ccso_filter_error(&e))?;
             let gdf_active = crate::filters::gdf::is_active(&core, self.gdf_grid.as_ref(), self.bit_depth, self.gdf_reference)?;
-            let cdef_units = crate::filters::cdef::cdef_units(cdef_strengths.as_deref().unwrap_or_default(), u32::from(self.bit_depth.bits()) - 8, subsampling);
+            let cdef_units = Box::new(crate::filters::cdef::cdef_units(cdef_strengths.as_deref().unwrap_or_default(), u32::from(self.bit_depth.bits()) - 8, subsampling));
             let mut setup = FilterSetupCore {
                 core, disable_loopfilters_across_tiles, mi_rows, mi_cols, subsampling, bit_depth: self.bit_depth, cfl_ds_filter_index: self.cfl_ds_filter_index,
                 luma_width: self.luma_width, luma_height: self.luma_height, #[cfg(feature = "block-evidence")] stage_capture: self.stage_capture,
@@ -359,7 +359,7 @@ impl FilterSetupCore {
             (rec.lr_source_blocks, rec.lr_unit_filters, rec.stripes.ranges, rec.stripes.lifecycles, rec.filter_windows) = (self.lr_source_blocks, self.lr_unit_filters, core::mem::take(&mut self.ranges), core::mem::take(self.stripe_state.get_mut()), core::mem::take(self.windows.get_mut()));
             if let Some(r) = self.deblock_records.into_inner() {
                 if !rec.deblock_blocks.is_empty() || !rec.chroma_deblock_blocks.is_empty() { return Err(lr_pipeline_state_error()); }
-                (rec.deblock_grids, rec.deblock_blocks, rec.chroma_deblock_blocks, rec.has_deblock_sub_pu) = (r.grids, r.blocks, r.chroma, r.has_sub_pu);
+                (rec.deblock_grids, rec.deblock_blocks, rec.chroma_deblock_blocks) = (r.grids, r.blocks, r.chroma);
             }
             if let Some(g) = self.cdef_grid.take() { rec.cdef_grid_values = g.into_values(); }
             if let Some(g) = self.gdf_grid.take() { rec.gdf_grid_values = g.into_values(); }
@@ -673,7 +673,7 @@ def_fns! {
         let (r, c) = ((y / MI_SIZE).saturating_mul(scale_y), (x / MI_SIZE).saturating_mul(scale_x));
         Some(DeblockBlock {
             r: r as u16, c: c as u16, n4w: shape.width4().saturating_mul(scale_x) as u8, n4h: shape.height4().saturating_mul(scale_y) as u8,
-            tx: chroma_tx as u8, skip: false, lossless, qindex, prediction: DeblockPredictionUnit::new(r, c, chroma_tx), sub_pu_size: None,
+            tx: chroma_tx as u8, skip: false, lossless, qindex, prediction: DeblockPredictionUnit::new(r, c), sub_pu_size: None,
         })
     };
 }

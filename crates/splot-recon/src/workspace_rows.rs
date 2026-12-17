@@ -226,19 +226,20 @@ impl<'a, T: ReconSample> IntraBlockFrame<'a, T> {
         fn target(&mut self) -> (&mut [T], usize) => (self.samples.get_mut(self.origin..).unwrap_or_default(), self.stride);
         "Predicts an AV2 § 7.13.2.10 DC or IBP-DC block in place using caller-selected `backend`."
         fn predict_dc_with(&mut self, be: SimdBackend, size: IntraRectBlockSize, bit_depth: BitDepth, [left, above]: [bool; 2], ibp: bool) -> Result<()> => {
-            let rows = self.samples.len().saturating_sub(self.row_start) / self.stride.max(1);
             crate::intra_ibp_dc::predict_dc_in_frame_with(be, self.samples, crate::intra_ibp_dc::DcFrameBlock {
                 size, bit_depth, origin: self.origin, stride: self.stride,
-                left: left && self.origin != self.row_start && self.rows_below.min(rows) >= size.height(),
+                left: left && self.origin != self.row_start && self.rows_below >= size.height()
+                    && size.height() * self.stride <= self.samples.len().saturating_sub(self.row_start),
                 above: above && self.above_len >= size.width(), ibp,
             })
         };
         "Copies the column left of the block into `out`, returning the sample count copied."
         fn left_column(&self, out: &mut [T]) -> usize => {
             let (st, rows) = (self.stride.max(1), self.samples.get(self.row_start..).unwrap_or_default());
-            let (len, col) = (out.len().min(self.rows_below).min(rows.len() / st), (self.origin - self.row_start).wrapping_sub(1));
+            let (want, col) = (out.len().min(self.rows_below), (self.origin - self.row_start).wrapping_sub(1));
             if col >= st { return 0; }
-            for (slot, row) in out[..len].iter_mut().zip(rows.chunks_exact(st)) { *slot = row[col]; }
+            let len = if want * st <= rows.len() { want } else { rows.len() / st };
+            for (row, slot) in out[..len].iter_mut().enumerate() { *slot = rows[row * st + col]; }
             len
         };
     }

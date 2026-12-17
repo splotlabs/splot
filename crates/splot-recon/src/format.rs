@@ -87,17 +87,13 @@ impl PlaneId {
 mod private {
     use crate::{PlaneSlice, ReconSample};
     pub trait Sealed {
-        fn planes_u8<'a, 's, const N: usize>(
-            _v: &'s [PlaneSlice<'a, Self>; N],
-        ) -> Option<&'s [PlaneSlice<'a, u8>; N]>
+        fn plane_u8<'a, 's>(_v: &'s PlaneSlice<'a, Self>) -> Option<&'s PlaneSlice<'a, u8>>
         where
             Self: ReconSample,
         {
             None
         }
-        fn planes_u16<'a, 's, const N: usize>(
-            _v: &'s [PlaneSlice<'a, Self>; N],
-        ) -> Option<&'s [PlaneSlice<'a, u16>; N]>
+        fn plane_u16<'a, 's>(_v: &'s PlaneSlice<'a, Self>) -> Option<&'s PlaneSlice<'a, u16>>
         where
             Self: ReconSample,
         {
@@ -117,9 +113,7 @@ mod private {
         }
     }
     impl Sealed for u8 {
-        fn planes_u8<'a, 's, const N: usize>(
-            v: &'s [PlaneSlice<'a, Self>; N],
-        ) -> Option<&'s [PlaneSlice<'a, u8>; N]> {
+        fn plane_u8<'a, 's>(v: &'s PlaneSlice<'a, Self>) -> Option<&'s PlaneSlice<'a, u8>> {
             Some(v)
         }
         fn rows_u8<'a>(rows: &'a [&'a [Self]]) -> Option<&'a [&'a [u8]]> {
@@ -127,9 +121,7 @@ mod private {
         }
     }
     impl Sealed for u16 {
-        fn planes_u16<'a, 's, const N: usize>(
-            v: &'s [PlaneSlice<'a, Self>; N],
-        ) -> Option<&'s [PlaneSlice<'a, u16>; N]> {
+        fn plane_u16<'a, 's>(v: &'s PlaneSlice<'a, Self>) -> Option<&'s PlaneSlice<'a, u16>> {
             Some(v)
         }
         fn rows_u16<'a>(rows: &'a [&'a [Self]]) -> Option<&'a [&'a [u16]]> {

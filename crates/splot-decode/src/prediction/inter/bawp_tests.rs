@@ -7,6 +7,7 @@ use super::{
 };
 use crate::pipeline::frame_progress::PublishedFrame;
 use crate::pipeline::inflight::{FrameSlotWriter, RefFrameSlot};
+use crate::prediction::inter::reference::{HeldFrameSamples, ReferencePlanes};
 use crate::prediction::inter::{
     BawpSyntax, InterBlock, MotionVector, PlacedInterBlock, mc::CompoundBlend,
 };
@@ -156,7 +157,7 @@ test_fns! {
             ((160, 160), 40, [20, 20, 20], (16, 16, 128, 128), bawp_syntax(false, true, true), &[(16, 16, 60), (143, 143, 60), (15, 15, 40)]),
         ] {
             let (mut ws, reference) = (workspace(PixelFormat::Yuv420, dims.0, dims.1, fill)?, flat_frame(PixelFormat::Yuv420, dims.0, dims.1, ref_fill)?);
-            run_bawp(&mut ws, ReferenceSamples::settled(&reference), rect, syntax)?;
+            run_bawp(&mut ws, ReferencePlanes::settled(&reference), rect, syntax)?;
             for &(x, y, expected) in checks { assert_eq!(ws.reconstructed_sample(PlaneId::Y, x, y)?, expected); }
         }
         let needed = bawp_reference_luma_rows(16, 128, 0) as usize;
@@ -165,7 +166,7 @@ test_fns! {
             let (slot, _writer) = published_reference(160, 160, rows, 20)?;
             let frame = PublishedFrame::of_slot(&slot).ok_or("published frame")?;
             let mut ws = workspace(PixelFormat::Yuv420, 160, 160, 40)?;
-            let res = run_bawp(&mut ws, ReferenceSamples::publishing(&frame), (16, 16, 128, 128), bawp_syntax(false, true, true));
+            let res = run_bawp(&mut ws, ReferencePlanes::leaked(HeldFrameSamples::Filtering(frame)), (16, 16, 128, 128), bawp_syntax(false, true, true));
             Ok((ws, res))
         };
         let (ws_ok, ok_res) = run_with_rows(needed)?;
@@ -178,7 +179,7 @@ test_fns! {
 
     fn inter_bawp_uses_full_resolution_444_chroma_geometry() -> TestResult {
         let (mut ws, reference) = (workspace(PixelFormat::Yuv444, 16, 16, 40)?, flat_frame(PixelFormat::Yuv444, 16, 16, [20; 3])?);
-        run_bawp(&mut ws, ReferenceSamples::settled(&reference), (4, 4, 8, 8), bawp_syntax(true, true, true))?;
+        run_bawp(&mut ws, ReferencePlanes::settled(&reference), (4, 4, 8, 8), bawp_syntax(true, true, true))?;
         assert_eq!((ws.reconstructed_sample(PlaneId::U, 4, 4)?, ws.reconstructed_sample(PlaneId::V, 4, 4)?, ws.reconstructed_sample(PlaneId::U, 2, 2)?), (60, 60, 40));
         Ok(())
     }

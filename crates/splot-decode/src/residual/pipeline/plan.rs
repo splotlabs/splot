@@ -127,19 +127,14 @@ plan_fns! {
         let (dbl_w, dbl_h) = (sub_x != 0 && w_chunks > 1 && !lossless, sub_y != 0 && h_chunks > 1 && !lossless);
         let defer = matches!(chroma_recon, Some(ResidualReconstructionPlan::ChromaCfl { .. })) && (w_chunks > 1 || h_chunks > 1);
         let (cb, single) = (block_ctx.plane_block(PlaneId::U), w_chunks == 1 && h_chunks == 1);
-        for sy in (0..h_chunks).step_by(2) {
-            for sx in (0..w_chunks).step_by(2) {
-                for cy in sy..(sy + 2).min(h_chunks) {
-                    for cx in sx..(sx + 2).min(w_chunks) {
-                        if block.row4() + cy * CHUNK_64_N4 >= block_ctx.frame_mi_rows() || block.col4() + cx * CHUNK_64_N4 >= block_ctx.frame_mi_cols() { continue; }
-                        let y_ctx = if single { block_ctx } else { residual_chunk_ctx(block_ctx, cx, cy, 1, 1)? };
-                        planes(ResidualPlanePlan::new(y_ctx, PlaneId::Y, luma_recon.for_luma_transform_row(cy == 0), (block.width4(), block.height4()), (luma_fsc_mode, luma_fsc_mode, false), luma_lossless_tx_size)?)?;
-                        if let Some(recon) = chroma_recon && (!dbl_w || cx.is_multiple_of(2)) && (!dbl_h || cy.is_multiple_of(2)) {
-                            let c_ctx = if single { block_ctx } else { residual_chunk_ctx(block_ctx, cx, cy, 1 + usize::from(dbl_w), 1 + usize::from(dbl_h))? };
-                            planes(ResidualPlanePlan::new(c_ctx, PlaneId::U, recon, (cb.width4(), cb.height4()), (false, luma_fsc_mode, defer), None)?)?;
-                        }
-                    }
-                }
+        for index in 0..if single { 1 } else { MAX_RESIDUAL_CHUNKS } {
+            let (cx, cy) = ((index & 1) | ((index >> 1) & 2), ((index >> 1) & 1) | ((index >> 2) & 2));
+            if cx >= w_chunks || cy >= h_chunks || block.row4() + cy * CHUNK_64_N4 >= block_ctx.frame_mi_rows() || block.col4() + cx * CHUNK_64_N4 >= block_ctx.frame_mi_cols() { continue; }
+            let y_ctx = if single { block_ctx } else { residual_chunk_ctx(block_ctx, cx, cy, 1, 1)? };
+            planes(ResidualPlanePlan::new(y_ctx, PlaneId::Y, luma_recon.for_luma_transform_row(cy == 0), (block.width4(), block.height4()), (luma_fsc_mode, luma_fsc_mode, false), luma_lossless_tx_size)?)?;
+            if let Some(recon) = chroma_recon && (!dbl_w || cx.is_multiple_of(2)) && (!dbl_h || cy.is_multiple_of(2)) {
+                let c_ctx = if single { block_ctx } else { residual_chunk_ctx(block_ctx, cx, cy, 1 + usize::from(dbl_w), 1 + usize::from(dbl_h))? };
+                planes(ResidualPlanePlan::new(c_ctx, PlaneId::U, recon, (cb.width4(), cb.height4()), (false, luma_fsc_mode, defer), None)?)?;
             }
         }
         Ok(())

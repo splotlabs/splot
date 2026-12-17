@@ -12,7 +12,7 @@ use splot_recon::{BitDepth, CurrentFrameWorkspace, PlaneId, ReconSample};
 use crate::bitstream::tile_payload::{
     CoeffBlock, DecodeTileWorkUnit, GeneralIntraResidualError, LumaCoeffBlock,
     LumaTransformPartitionContext, LumaTransformTypeContext, LumaTxPartition, PlaneCoeffBlock,
-    PositionedLumaCoeffBlock, TileBlockDecodedState, TileCoeffContextState,
+    PositionedLumaCoeffBlock, TileBlockDecodedState, TileCoeffContextState, coeff_block_site,
     decode_general_intra_plane_coeffs, luma_partition_record_fills_block,
     luma_transform_record_starts_in_frame, luma_transform_records_for_partition,
     read_intra_luma_tx_partition,
@@ -179,8 +179,8 @@ impl ResidualPlanePlan {
                     return self.parse_partitioned_luma(env, max_tx, part, &coeff_block, palette_color_map);
                 }
             }
-            let mut coeffs = decode_general_intra_plane_coeffs(env.work_unit, env.symbols, env.coeff_ctx, env.coeffs_arena, &coeff_block)?;
-            self.apply_reconstruction_tx_type(&mut coeffs);
+            let site = coeff_block_site(&coeff_block, env.coeff_ctx)?;
+            let coeffs = decode_general_intra_plane_coeffs(env.work_unit, env.symbols, env.coeff_ctx, env.coeffs_arena, &coeff_block, &site)?;
             env.deblock.record_luma_unit(coeff_block.y / 4, coeff_block.x / 4, self.tx.width4(), self.tx.height4(), coeff_block.tx_size, coeffs.eob());
             Ok(ParsedResidualPlaneKind::Luma { coeffs, palette_color_map })
         };
@@ -199,16 +199,16 @@ impl ResidualPlanePlan {
                 }
                 return Ok(ParsedResidualPlaneKind::Lossless(unit_range(start, env.units.len())?));
             }
-            let mut read = |block: &PlaneCoeffBlock| -> core::result::Result<LumaCoeffBlock, GeneralIntraResidualError> {
-                let mut coeffs = decode_general_intra_plane_coeffs(env.work_unit, env.symbols, env.coeff_ctx, env.coeffs_arena, block)?;
-                self.apply_reconstruction_tx_type(&mut coeffs);
-                Ok(coeffs)
-            };
-            let u = read(&block)?;
-            (block.plane, block.eob_u_nonzero) = (PlaneId::V.index(), u.eob != 0);
-            let v = read(&block)?;
+            let mut site = coeff_block_site(&block, env.coeff_ctx)?;
+            let mut pair = [const { LumaCoeffBlock::empty(DCT_DCT, false) }; 2];
+            for (coeffs, plane) in pair.iter_mut().zip(CHROMA_PLANES) {
+                (block.plane, site.lines.plane) = (plane.index(), plane.index());
+                *coeffs = decode_general_intra_plane_coeffs(env.work_unit, env.symbols, env.coeff_ctx, env.coeffs_arena, &block, &site)?;
+                self.apply_reconstruction_tx_type(coeffs);
+                block.eob_u_nonzero = coeffs.eob != 0;
+            }
             env.deblock.record_chroma_unit(PlaneId::U, block.x, block.y, block.tx_size);
-            Ok(ParsedResidualPlaneKind::ChromaPair([u, v]))
+            Ok(ParsedResidualPlaneKind::ChromaPair(pair))
         };
         #[inline(never)]
         fn parse_lossless_transform_units(&self, env: &mut ParseEnv<'_, '_, '_>, unit_tx_size: usize, coeff_block: &PlaneCoeffBlock, palette_color_map: Option<NonZeroU32>) -> core::result::Result<(), GeneralIntraResidualError> => {
@@ -218,7 +218,9 @@ impl ResidualPlanePlan {
                 for x4 in (0..self.tx.width4()).step_by(uw4) {
                     let (x, y) = (self.x as usize + x4 * 4, self.y as usize + y4 * 4);
                     if !self.lossless_unit_starts_in_frame(env.frame, x, y) { continue; }
-                    let mut coeffs = decode_general_intra_plane_coeffs(env.work_unit, env.symbols, env.coeff_ctx, env.coeffs_arena, &PlaneCoeffBlock { tx_size: unit_tx_size, x, y, tx_fills_block: false, ..*coeff_block })?;
+                    let block = PlaneCoeffBlock { tx_size: unit_tx_size, x, y, tx_fills_block: false, ..*coeff_block };
+                    let site = coeff_block_site(&block, env.coeff_ctx)?;
+                    let mut coeffs = decode_general_intra_plane_coeffs(env.work_unit, env.symbols, env.coeff_ctx, env.coeffs_arena, &block, &site)?;
                     self.apply_reconstruction_tx_type(&mut coeffs);
                     let block = PositionedLumaCoeffBlock::new(x, y, unit_tx_size, false, coeffs)?;
                     let unit = self.transform_unit_plan(env.frame, &block)?;
@@ -235,11 +237,13 @@ impl ResidualPlanePlan {
             let ((count, start), (fw, fh)) = ((records.len(), env.units.len()), (env.frame.frame_mi_cols().saturating_mul(4), env.frame.frame_mi_rows().saturating_mul(4)));
             for rec in records {
                 if !luma_transform_record_starts_in_frame(&rec, fw, fh) { continue; }
-                let coeffs = decode_general_intra_plane_coeffs(env.work_unit, env.symbols, env.coeff_ctx, env.coeffs_arena, &PlaneCoeffBlock {
+                let block = PlaneCoeffBlock {
                     tx_size: rec.tx_size, x: rec.x, y: rec.y,
                     tx_fills_block: luma_partition_record_fills_block(coeff_block.tx_fills_block, count, rec, coeff_block.x, coeff_block.y),
                     txb_skip_fsc_mode: self.fsc_mode, ..*coeff_block
-                })?;
+                };
+                let site = coeff_block_site(&block, env.coeff_ctx)?;
+                let coeffs = decode_general_intra_plane_coeffs(env.work_unit, env.symbols, env.coeff_ctx, env.coeffs_arena, &block, &site)?;
                 let block = PositionedLumaCoeffBlock::new(rec.x, rec.y, rec.tx_size, rec.middle, coeffs)?;
                 self.retain_luma_unit(block, palette_color_map, env.deblock, env.units, env.palette_maps)?;
             }

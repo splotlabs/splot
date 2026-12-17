@@ -2,18 +2,17 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
-use crate::error::{len_err, ovf};
 #[cfg(target_arch = "x86_64")]
 use fearless_simd::Avx2;
 #[cfg(target_arch = "aarch64")]
 use fearless_simd::Neon;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use fearless_simd::SimdFrom;
-use fearless_simd::{Bytes, Simd, SimdBase, SimdWiden, i16x8, u8x16, u16x8};
+use fearless_simd::{Bytes, Simd, i16x8, prelude::*, u8x16, u16x8, u16x16};
 
-/// Output columns 4..12 of the last block that `subpel_predict_12x12_bilinear_overlap_into_with` predicted, with the reference and geometry it read them at.
+/// Output columns 4..12 of the last block that [`refinemv_window_centre_with`] predicted, with the reference and geometry it read them at.
 pub struct BilinearOverlapCarry<'a, T: ReconSample> {
-    source: Option<(&'a [T], usize, [i32; 4])>,
+    source: Option<(&'a [T], [i32; 4])>,
     columns: [[u16; 8]; 12],
 }
 
@@ -26,90 +25,41 @@ impl<T: ReconSample> Default for BilinearOverlapCarry<'_, T> {
     }
 }
 
-/// Predicts an unscaled 12x12 bilinear block whose every tap lies inside both the clip bounds and the plane, so no sample is clamped, writing it at `stride` using caller-selected `backend`; returns `Ok(false)` without writing for any other block.
-#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn subpel_predict_12x12_bilinear_overlap_into_with<'a, T: ReconSample>(
-    backend: SimdBackend,
-    reference: &PlaneSlice<'a, T>,
-    params: &SubpelPredictParams,
-    output: &mut [u16],
-    stride: usize,
-    carry: &mut BilinearOverlapCarry<'a, T>,
-) -> Result<bool> {
-    let Some((window, output, geometry, ref_stride, reuse)) =
-        prepare_12x12_overlap(reference, params, output, stride, carry)?
-    else {
-        return Ok(false);
-    };
-    let [_, _, h_phase, v_phase] = geometry;
-    let block = (window, ref_stride, output, stride, &mut carry.columns);
-    splot_core::with_simd!(backend, simd => {
-        if reuse {
-            bilinear_12x12_block::<_, T, true>(simd, block, (h_phase, v_phase));
-        } else {
-            bilinear_12x12_block::<_, T, false>(simd, block, (h_phase, v_phase));
-        }
-    });
-    carry.source = Some((reference.samples(), ref_stride, geometry));
-    Ok(true)
-}
-
+/// Predicts the 12x12 centre of the 16x16 § 7.13.3.6 search `window` at `start` in 1/16 samples using caller-selected `backend`, or returns `false` without writing when the plane lacks a sample it reads.
 #[inline]
-#[expect(clippy::type_complexity)]
-fn prepare_12x12_overlap<'a, 'o, T: ReconSample>(
-    reference: &PlaneSlice<'a, T>,
-    params: &SubpelPredictParams,
-    output: &'o mut [u16],
-    stride: usize,
-    carry: &BilinearOverlapCarry<'a, T>,
-) -> Result<Option<(&'a [T], &'o mut [u16], [i32; 4], usize, bool)>> {
+pub fn refinemv_window_centre_with<'a, T: ReconSample>(
+    backend: SimdBackend,
+    plane: &SearchPlane<'a, T>,
+    start: [i32; 2],
+    window: &mut [u16],
+    carry: &mut BilinearOverlapCarry<'a, T>,
+) -> bool {
     const SIZE: usize = 12;
-    if params.interp != InterpolationFilter::Bilinear
-        || params.step_x != 1 << SCALE_SUBPEL_BITS
-        || params.step_y != 1 << SCALE_SUBPEL_BITS
-        || params.w != SIZE
-        || params.h != SIZE
-        || stride < SIZE
-    {
-        return Ok(None);
+    const STRIDE: usize = 16;
+    let [x, y] = start.map(|start| (start >> 4) + 2);
+    if x < 0 || y < 0 || x + SIZE as i32 >= plane.end[0] || y + SIZE as i32 >= plane.end[1] {
+        return false;
     }
-    let x0 = params.start_x >> SCALE_SUBPEL_BITS;
-    let y0 = params.start_y >> SCALE_SUBPEL_BITS;
-    if x0 < params.first_x.max(0)
-        || y0 < params.first_y.max(0)
-        || x0 + SIZE as i32 > params.last_x.min(reference.width() as i32 - 1)
-        || y0 + SIZE as i32 > params.last_y.min(reference.readable_rows() as i32 - 1)
-    {
-        return Ok(None);
-    }
-    let needed = stride
-        .checked_mul(SIZE - 1)
-        .and_then(|rows| rows.checked_add(SIZE))
-        .ok_or(ovf("12x12 bilinear overlap output length"))?;
-    if output.len() < needed {
-        return Err(len_err(needed, output.len()));
-    }
-    let output = &mut output[..needed];
-    let h_phase = (params.start_x >> 6) & SUBPEL_MASK;
-    let v_phase = (params.start_y >> 6) & SUBPEL_MASK;
-    let geometry = [x0, y0, h_phase, v_phase];
-    let (x0, y0) = (x0 as usize, y0 as usize);
-    let ref_stride = reference.stride_samples();
-    let origin = y0 * ref_stride + x0;
-    let Some(window) = reference
-        .samples()
-        .get(origin..origin + SIZE * ref_stride + SIZE + 1)
-    else {
-        return Ok(None);
+    let (samples, stride) = (plane.view.samples(), plane.view.stride_samples());
+    let origin = y as usize * stride + x as usize;
+    let (Some(source), Some(output)) = (
+        samples.get(origin..origin + SIZE * stride + SIZE + 1),
+        window.get_mut(2 * STRIDE + 2..(SIZE + 2) * STRIDE - 2),
+    ) else {
+        return false;
     };
-    let reuse = carry
-        .source
-        .is_some_and(|(samples, carry_stride, [x, y, h, v])| {
-            samples.as_ptr() == reference.samples().as_ptr()
-                && carry_stride == ref_stride
-                && [x + 8, y, h, v] == geometry
-        });
-    Ok(Some((window, output, geometry, ref_stride, reuse)))
+    let [h_phase, v_phase] = start.map(|start| start & SUBPEL_MASK);
+    let reuse = carry.source.is_some_and(|(carried, [cx, cy, h, v])| {
+        carried.as_ptr() == samples.as_ptr() && [cx + 8, cy, h, v] == [x, y, h_phase, v_phase]
+    });
+    let block = (source, stride, output, STRIDE, &mut carry.columns);
+    splot_core::with_simd!(backend, simd => if reuse {
+        bilinear_12x12_block::<_, T, true>(simd, block, (h_phase, v_phase));
+    } else {
+        bilinear_12x12_block::<_, T, false>(simd, block, (h_phase, v_phase));
+    });
+    carry.source = Some((samples, [x, y, h_phase, v_phase]));
+    true
 }
 
 pub(super) type Block12x12<'s, T> = (&'s [T], usize, &'s mut [u16], usize, &'s mut [[u16; 8]; 12]);
@@ -182,10 +132,9 @@ fearless_simd::kernel!(
 );
 
 /// `Round2(top * (16 - v) + bottom * v, 8)` of two horizontal bilinear rows of `T` samples, in 16-bit lanes.
-#[doc(hidden)]
 #[expect(clippy::inline_always)]
 #[inline(always)]
-pub fn bilinear_blend_rows<S: Simd, T: ReconSample>(
+pub(super) fn bilinear_blend_rows<S: Simd, T: ReconSample>(
     top: u16x8<S>,
     bottom: u16x8<S>,
     v: u16,
@@ -221,6 +170,33 @@ fn word_blend_rows<S: Simd>(top: u16x8<S>, bottom: u16x8<S>, v: u16) -> u16x8<S>
     let blend = |pair| (simd.pairwise_dot_product_i16x8(pair, weights) + 128) >> 8;
     simd.saturating_narrow_i32x4(blend(a), blend(b)).bitcast()
 }
+
+/// [`bilinear_blend_rows`] of sixteen ten-bit columns.
+#[expect(clippy::inline_always)]
+#[inline(always)]
+pub(super) fn blend_word_rows<S: Simd>(top: u16x16<S>, bottom: u16x16<S>, v: u16) -> u16x16<S> {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(avx2) = top.simd.level().as_avx2() {
+        let blended = avx2_blend_rows(avx2, top.to_array(), bottom.to_array(), v);
+        return u16x16::load_array(top.simd, blended);
+    }
+    let (top, bottom) = (top.split(), bottom.split());
+    let low = bilinear_blend_rows::<S, u16>(top.0, bottom.0, v);
+    low.combine(bilinear_blend_rows::<S, u16>(top.1, bottom.1, v))
+}
+
+#[cfg(target_arch = "x86_64")]
+fearless_simd::kernel!(
+    #[inline]
+    fn avx2_blend_rows(avx2: Avx2, top: [u16; 16], bottom: [u16; 16], v: u16) -> [u16; 16] {
+        use core::arch::x86_64::{_mm256_mulhi_epi16, _mm256_set1_epi16};
+        let [top, bottom] = [top, bottom].map(|row| u16x16::load_array(avx2, row));
+        let delta = bottom - top;
+        let scaled =
+            _mm256_mulhi_epi16((delta + delta).into(), _mm256_set1_epi16((v << 11) as i16));
+        ((top + u16x16::simd_from(avx2, scaled) + 8) >> 4).to_array()
+    }
+);
 
 #[cfg(target_arch = "aarch64")]
 fearless_simd::kernel!(
@@ -281,7 +257,7 @@ fn bilinear_12x12_rows<S: Simd, T: ReconSample, const REUSE: bool>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use subpel_predict_12x12_bilinear_overlap_into_with as overlap;
+    use refinemv_window_centre_with as overlap;
 
     #[test]
     fn blended_rows_and_12x12_overlap_match_oracle() {
@@ -329,82 +305,61 @@ mod tests {
             })
             .collect();
         let narrow: Vec<u8> = wide.iter().map(|&sv| (sv >> 2) as u8).collect();
-        check_12x12(be, &wide, BitDepth::Ten);
-        check_12x12(be, &narrow, BitDepth::Eight);
+        check_12x12(be, &wide);
+        check_12x12(be, &narrow);
     }
 
-    fn check_12x12<T: ReconSample>(be: SimdBackend, samples: &[T], bd: BitDepth) {
+    fn check_12x12<T: ReconSample>(be: SimdBackend, samples: &[T]) {
         let view = PlaneSlice::from_published_strided(samples, 48, 40, 40, 30).unwrap();
-        let at = |px: i32, py: i32, hp: i32, vp: i32| SubpelPredictParams {
-            interp: InterpolationFilter::Bilinear,
-            w: 12,
-            h: 12,
-            start_x: ((px - 2) << 10) + (hp << 6),
-            start_y: ((py - 2) << 10) + (vp << 6),
-            step_x: 1024,
-            step_y: 1024,
-            first_x: (px - 3).max(0),
-            first_y: (py - 3).max(0),
-            last_x: px + 11,
-            last_y: py + 11,
-            bit_depth: bd,
-        };
-        let (mut out, mut carry, mut exp) = (
-            vec![0u16; 188],
-            BilinearOverlapCarry::default(),
-            vec![0; 144],
-        );
-        let flat = |buf: &[u16]| -> Vec<u16> {
-            (0..12)
-                .flat_map(|row| buf[row * 16..][..12].iter().copied())
+        let plane = SearchPlane::new(&view, [39, 39]);
+        let at = |px: i32, py: i32, hp: i32, vp: i32| [(px - 4) * 16 + hp, (py - 4) * 16 + vp];
+        let (mut out, mut carry) = ([0u16; 256], BilinearOverlapCarry::default());
+        let flat = |window: &[u16]| -> Vec<u16> {
+            (2..14)
+                .flat_map(|row| window[row * 16 + 2..][..12].iter().copied())
                 .collect()
         };
-        for h in 0..16 {
-            for v in 0..16 {
-                for x in [7, 15] {
-                    let p = at(x, 8, h, v);
-                    assert!(overlap(be, &view, &p, &mut out, 16, &mut carry).unwrap());
-                    for (i, &actual) in flat(&out).iter().enumerate() {
-                        let j = (6 + i / 12) * 48 + x as usize - 2 + i % 12;
-                        let row = |k: usize| {
-                            i32::from(samples[k].to_u16()) * (16 - h)
-                                + i32::from(samples[k + 1].to_u16()) * h
-                        };
-                        let expected = (row(j) * (16 - v) + row(j + 48) * v + 128) >> 8;
-                        assert_eq!(i32::from(actual), expected, "x={x} h={h} v={v} sample={i}");
-                    }
-                }
+        let expected = |x: usize, y: usize, h: i32, v: i32| -> Vec<u16> {
+            let row = |k: usize| {
+                i32::from(samples[k].to_u16()) * (16 - h) + i32::from(samples[k + 1].to_u16()) * h
+            };
+            (0..144)
+                .map(|i| (y - 2 + i / 12) * 48 + x - 2 + i % 12)
+                .map(|j| ((row(j) * (16 - v) + row(j + 48) * v + 128) >> 8) as u16)
+                .collect()
+        };
+        for (h, v) in (0..16).flat_map(|h| (0..16).map(move |v| (h, v))) {
+            for x in [7, 15] {
+                assert!(overlap(be, &plane, at(x, 8, h, v), &mut out, &mut carry));
+                assert_eq!(
+                    flat(&out),
+                    expected(x as usize, 8, h, v),
+                    "x={x} h={h} v={v}"
+                );
             }
         }
-        assert!(overlap(be, &view, &at(7, 8, 5, 9), &mut out, 16, &mut carry).unwrap());
-        assert!(
-            overlap(
-                be,
-                &view,
-                &at(15, 8, 5, 9),
-                &mut out,
-                usize::MAX / 11 + 1,
-                &mut carry
-            )
-            .is_err()
-        );
-        assert!(overlap(be, &view, &at(15, 8, 5, 9), &mut out[1..], 16, &mut carry).is_err());
-        assert!(!overlap(be, &view, &at(-1, 8, 5, 9), &mut out, 16, &mut carry).unwrap());
-        subpel_predict_block_into_with(be, &view, &at(15, 8, 5, 9), &mut exp).unwrap();
+        assert!(overlap(be, &plane, at(7, 8, 5, 9), &mut out, &mut carry));
+        for (place, len) in [
+            (at(1, 8, 5, 9), 256),
+            (at(30, 8, 5, 9), 256),
+            (at(15, 20, 5, 9), 256),
+            (at(15, 8, 5, 9), 221),
+        ] {
+            assert!(!overlap(be, &plane, place, &mut out[..len], &mut carry));
+        }
         for poison in [false, true] {
             let mut cur = BilinearOverlapCarry::default();
-            assert!(overlap(be, &view, &at(7, 8, 5, 9), &mut out, 16, &mut cur).unwrap());
+            assert!(overlap(be, &plane, at(7, 8, 5, 9), &mut out, &mut cur));
             if poison {
                 cur.columns = [[u16::MAX; 8]; 12];
             }
-            assert!(overlap(be, &view, &at(15, 8, 5, 9), &mut out, 16, &mut cur).unwrap());
-            assert_eq!(flat(&out) == exp, !poison);
+            assert!(overlap(be, &plane, at(15, 8, 5, 9), &mut out, &mut cur));
+            assert_eq!(flat(&out) == expected(15, 8, 5, 9), !poison);
         }
         carry.columns = [[u16::MAX; 8]; 12];
-        for prm in [at(15, 9, 5, 9), at(11, 8, 5, 9), at(15, 8, 6, 9)] {
-            subpel_predict_block_into_with(be, &view, &prm, &mut exp).unwrap();
-            assert!(overlap(be, &view, &prm, &mut out, 16, &mut carry).unwrap());
-            assert_eq!(flat(&out), exp);
+        for (x, y, h, v) in [(15, 9, 5, 9), (11, 8, 5, 9), (15, 8, 6, 9)] {
+            assert!(overlap(be, &plane, at(x, y, h, v), &mut out, &mut carry));
+            assert_eq!(flat(&out), expected(x as usize, y as usize, h, v));
         }
     }
 }

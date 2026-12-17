@@ -247,7 +247,7 @@ fn tip_globalmv_resolves_to_zero_mv_without_global_warp() {
             mi_cols: MI_DIM,
         };
 
-        let resolved = resolve_inter_block(&block, &syntax, leaf, &mut state).unwrap();
+        let resolved = resolve_inter_block(&block, &syntax, leaf, &mut state, |r, _| r).unwrap();
         let stack = single_mv_stack(&block, tip_ref, false, &state, 0);
         let InterMotionSyntax::Single(ref single) = syntax.motion else {
             unreachable!("syntax holds single motion");

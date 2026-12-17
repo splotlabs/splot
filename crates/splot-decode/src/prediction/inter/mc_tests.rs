@@ -4,6 +4,7 @@
 use super::*;
 use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
 use crate::prediction::inter::mv_scaling::derive_plane_scaling;
+use crate::prediction::inter::reference::ReferencePlanes;
 use BitDepth as BD;
 use InterpolationFilter as IF;
 use MotionVector as MV;
@@ -29,25 +30,29 @@ macro_rules! helpers {
 helpers! {
     const fn mv(row: i32, col: i32) -> MV { MV { row, col } }
     fn rc(x: usize, y: usize, w: usize, h: usize) -> McBlockRect { McBlockRect::from_luma_rect(x, y, w, h) }
-    fn sgl<T: ReconSample>(r: &DecodedFrame<T>, b: McBlockRect, m: MV, i: IF) -> InterBlockParams<'_, T> {
-        InterBlockParams::single(ReferenceSamples::settled(r), b, m, i)
+    fn sgl<T: ReconSample>(r: &DecodedFrame<T>, b: McBlockRect, m: MV, i: IF) -> CompoundMcBlock<'_, T> { comp([r; 2], b, [m; 2], i, CompoundBlend::default()) }
+    fn sgl0<T: ReconSample>(r: &DecodedFrame<T>, b: McBlockRect) -> CompoundMcBlock<'_, T> { sgl(r, b, Z, IF::EightTap) }
+    fn warp0<T: ReconSample>(r: &DecodedFrame<T>, b: McBlockRect, p: [i32; 6]) -> CompoundMcBlock<'_, T> { sgl0(r, b).with_warp(Box::leak(Box::new([Some(p), None]))) }
+    fn comp<T: ReconSample>(rs: [&DecodedFrame<T>; 2], b: McBlockRect, ms: [MV; 2], i: IF, bl: CompoundBlend) -> CompoundMcBlock<'_, T> {
+        CompoundMcBlock::new(rs.map(ReferencePlanes::settled), b, ms, i, bl)
     }
-    fn sgl0<T: ReconSample>(r: &DecodedFrame<T>, b: McBlockRect) -> InterBlockParams<'_, T> { sgl(r, b, Z, IF::EightTap) }
-    fn warp0<T: ReconSample>(r: &DecodedFrame<T>, b: McBlockRect, p: [i32; 6]) -> InterBlockParams<'_, T> {
-        InterBlockParams::single_warp(ReferenceSamples::settled(r), b, Z, IF::EightTap, p)
-    }
-    fn comp<T: ReconSample>(rs: [&DecodedFrame<T>; 2], b: McBlockRect, ms: [MV; 2], i: IF, bl: CompoundBlend) -> InterBlockParams<'_, T> {
-        let [a, c] = rs.map(ReferenceSamples::settled);
-        InterBlockParams::compound_average(a, c, b, ms[0], ms[1], i, bl)
-    }
-    fn comp0<T: ReconSample>(rs: [&DecodedFrame<T>; 2], b: McBlockRect, bl: CompoundBlend) -> InterBlockParams<'_, T> {
+    fn comp0<T: ReconSample>(rs: [&DecodedFrame<T>; 2], b: McBlockRect, bl: CompoundBlend) -> CompoundMcBlock<'_, T> {
         comp(rs, b, [Z; 2], IF::EightTap, bl)
     }
-    fn dispatch<T: ReconSample + Send>(ws: &mut CurrentFrameWorkspace<T>, p: InterBlockParams<'_, T>) {
-        crate::test_support::with_auto_backend!(b => motion_compensate_inter_block_into(b, &mut CurrentFrameSurface::Frame(ws), p, ByteOffset::new(0))).expect("dispatch");
+    fn dispatch<T: ReconSample>(sink: &mut CurrentFrameSurface<'_, '_, T>, p: &CompoundMcBlock<'_, T>, single: bool) {
+        let (reference, mv, offset) = (p.references[0], p.mvs[0], ByteOffset::new(0));
+        crate::test_support::with_auto_backend!(b => match p.warp_params[0] {
+            _ if !single => predict_compound_block(b, sink, p, offset),
+            Some(model) => motion_compensate_single_warp_block_into(b, sink, reference, p.rect, (mv, model), p.interp, (p.has_chroma, p.sub8x8_chroma), offset),
+            None => motion_compensate_single_block_into(b, sink, reference, p.rect, mv, p.interp, p.has_chroma, offset),
+        }).expect("dispatch");
     }
-    fn run<T: ReconSample + Send>(mut ws: CurrentFrameWorkspace<T>, p: InterBlockParams<'_, T>) -> DecodedFrame<T> {
-        dispatch(&mut ws, p);
+    fn run<T: ReconSample>(mut ws: CurrentFrameWorkspace<T>, p: CompoundMcBlock<'_, T>) -> DecodedFrame<T> {
+        dispatch(&mut CurrentFrameSurface::Frame(&mut ws), &p, false);
+        ws.freeze().expect("freeze")
+    }
+    fn run1<T: ReconSample>(mut ws: CurrentFrameWorkspace<T>, p: CompoundMcBlock<'_, T>) -> DecodedFrame<T> {
+        dispatch(&mut CurrentFrameSurface::Frame(&mut ws), &p, true);
         ws.freeze().expect("freeze")
     }
     fn vis<T: ReconSample>(f: &DecodedFrame<T>, p: P) -> Vec<T> {
@@ -73,8 +78,7 @@ helpers! {
         let c = vec![128; w.div_ceil(2) * h.div_ceil(2)];
         [frame_for(BD::Eight, PF::Yuv420, w, h, y0, c.clone(), c.clone()), frame_for(BD::Eight, PF::Yuv420, w, h, y1, c.clone(), c)]
     }
-    fn refined<T: ReconSample>(sink: &CurrentFrameSurface<'_, '_, T>, blk: InterBlockParams<'_, T>) -> RefinedUnits {
-        let c = blk.into_compound().expect("compound");
+    fn refined<T: ReconSample>(sink: &CurrentFrameSurface<'_, '_, T>, c: CompoundMcBlock<'_, T>) -> RefinedUnits {
         let mut u = RefinedUnits::default();
         crate::test_support::with_auto_backend!(b => refine_block_units(b, sink, &c, &mut u, ByteOffset::new(0))).expect("refined");
         u
@@ -155,16 +159,15 @@ test_fns! {
         for fmt in [PF::Yuv422, PF::Yuv444] {
             let r = flat_fmt(fmt, 8, 8, (40, 90, 120));
             let b = rc(0, 0, 8, 8);
-            for p in [sgl0(&r, b), comp0([&r, &r], b, CompoundBlend::default()), warp0(&r, b, ID_WARP)] {
-                eq_planes(&run(ws_fmt(fmt, 8, 8), p), &r);
-            }
+            for p in [sgl0(&r, b), warp0(&r, b, ID_WARP)] { eq_planes(&run1(ws_fmt(fmt, 8, 8), p), &r); }
+            eq_planes(&run(ws_fmt(fmt, 8, 8), sgl0(&r, b)), &r);
         }
         for (w, h) in [(8, 8), (9, 11)] {
             let r = pat_frame(w, h);
-            eq_planes(&run(ws(w, h), sgl0(&r, rc(0, 0, w, h))), &r);
+            eq_planes(&run1(ws(w, h), sgl0(&r, rc(0, 0, w, h))), &r);
         }
         let r = pat_frame(8, 8);
-        let dec = run(ws(8, 8), sgl0(&r, rc(4, 4, 8, 8)));
+        let dec = run1(ws(8, 8), sgl0(&r, rc(4, 4, 8, 8)));
         for (p, w, st) in [(P::Y, 8, 4), (P::U, 4, 2), (P::V, 4, 2)] {
             let rs = vis(&r, p);
             let mut exp = vec![0; rs.len()];
@@ -187,8 +190,8 @@ test_fns! {
         eq_flat(&run(ws(9, 11), comp0([&o0, &o1], rc(0, 0, 9, 11), def)), (60, 100, 130));
 
         let pat = pat_frame(16, 16);
-        let warped = run(ws(16, 16), warp0(&pat, b8, [1 << 16, 0, 1 << 16, 0, 0, 1 << 16]).with_sub8x8_chroma(true));
-        let trans = run(ws(16, 16), sgl0(&pat, b8));
+        let warped = run1(ws(16, 16), warp0(&pat, b8, [1 << 16, 0, 1 << 16, 0, 0, 1 << 16]).with_sub8x8_chroma(true));
+        let trans = run1(ws(16, 16), sgl0(&pat, b8));
         assert_ne!(vis(&warped, P::Y), vis(&trans, P::Y));
         assert_eq!((vis(&warped, P::U), vis(&warped, P::V)), (vis(&trans, P::U), vis(&trans, P::V)));
 
@@ -219,7 +222,7 @@ test_fns! {
                 {
                     let mut surf = band_surface(&mut staged, lr);
                     for mut sink in [CurrentFrameSurface::Frame(&mut direct), CurrentFrameSurface::Rect(&mut surf)] {
-                        crate::test_support::with_auto_backend!(bk => motion_compensate_inter_block_into(bk, &mut sink, blk, ByteOffset::new(0))).unwrap();
+                        dispatch(&mut sink, &blk, true);
                     }
                 }
                 eq_planes(&direct.freeze().unwrap(), &staged.freeze().unwrap());
@@ -232,14 +235,14 @@ test_fns! {
         for fmt in [PF::Yuv420, PF::Yuv422, PF::Yuv444] {
             let (r0, r1) = (flat_fmt(fmt, 8, 8, (40, 90, 120)), flat_fmt(fmt, 8, 8, (80, 110, 140)));
             let mut work = ws_fmt(fmt, 8, 8);
-            let params = comp([&r0, &r1], rc(0, 0, 8, 8), [Z; 2], IF::EightTapSharp, def).with_optflow_distances(Some([1, -1]));
+            let params = comp([&r0, &r1], rc(0, 0, 8, 8), [Z; 2], IF::EightTapSharp, def).with_optflow(Some([1, -1]), None);
             assert_eq!(refined(&CurrentFrameSurface::Frame(&mut work), params).temporal_mvs_at_luma_offset(0, 0), Ok([Z; 2]));
             eq_flat(&run(work, params), (60, 100, 130));
         }
         let [r0, r1] = shifted_refs(32, 32);
         let derive = |interp| {
             let mut work = ws(32, 32);
-            let params = comp([&r0, &r1], rc(8, 8, 8, 8), [mv(3, 5), mv(-5, -3)], interp, def).with_optflow_distances(Some([1, -1]));
+            let params = comp([&r0, &r1], rc(8, 8, 8, 8), [mv(3, 5), mv(-5, -3)], interp, def).with_optflow(Some([1, -1]), None);
             refined(&CurrentFrameSurface::Frame(&mut work), params).cell_mvs(0).unwrap()
         };
         assert_eq!(derive(IF::EightTapSharp), derive(IF::Bilinear));
@@ -320,7 +323,7 @@ test_fns! {
         assert!(w10.rect_rows(P::Y, full).unwrap().flatten().all(|&s| s == 0));
 
         let (r0, r1) = (pat_fmt(PF::Yuv420, 17, 15, 11), pat_fmt(PF::Yuv420, 17, 15, 71));
-        let mut cb = comp0([&r0, &r1], rc(0, 0, 8, 8), CompoundBlend::default()).into_compound().unwrap();
+        let mut cb = comp0([&r0, &r1], rc(0, 0, 8, 8), CompoundBlend::default());
         cb.rect.chroma_luma_x = 16;
         let (mut dir, mut gen_ws) = (ws(17, 15), ws(17, 15));
         assert!(!crate::test_support::with_auto_backend!(bk => compound_average::predict_translational_direct(bk, &mut CurrentFrameSurface::Frame(&mut dir), &cb, ByteOffset::new(0))).unwrap());
@@ -340,7 +343,7 @@ test_fns! {
             } else {
                 sgl(&pad, rc(0, 0, 4, 4), mv(96, 96), IF::EightTap)
             }.with_chroma(false);
-            dispatch(&mut out, blk);
+            dispatch(&mut CurrentFrameSurface::Frame(&mut out), &blk, !is_c);
             let st = out.plane(P::Y).unwrap().stride_samples();
             for row in 0..4 { assert_eq!(&out.samples(P::Y).unwrap()[row * st..row * st + 4], &[exp; 4]); }
         }
@@ -352,13 +355,13 @@ test_fns! {
         let blk = comp0([&f0, &f1], rc(0, 0, 8, 8), CompoundBlend::default());
         let wp = Some(ID_WARP);
         for models in [[wp, None], [None, wp], [wp, wp]] {
-            eq_flat(&run(workspace_for(BD::Ten, PF::Yuv420, 8, 8), blk.with_compound_warp(models)), (400, 450, 600));
+            eq_flat(&run(workspace_for(BD::Ten, PF::Yuv420, 8, 8), blk.with_warp(&models)), (400, 450, 600));
         }
 
         let r16 = pat_frame(16, 8);
         let r16y = vis(&r16, P::Y);
         for (b, rows, sp) in [(rc(8, 0, 16, 8), 8usize, 8usize), (rc(12, 0, 8, 4), 4, 12)] {
-            let y = vis(&run(ws(16, 8), warp0(&r16, b, ID_WARP).with_chroma(false)), P::Y);
+            let y = vis(&run1(ws(16, 8), warp0(&r16, b, ID_WARP).with_chroma(false)), P::Y);
             for row in 0..rows {
                 assert_eq!(&y[row * 16..row * 16 + sp], vec![0; sp].as_slice());
                 assert_eq!(&y[row * 16 + sp..row * 16 + 16], &r16y[row * 16 + sp..row * 16 + 16]);
@@ -369,7 +372,7 @@ test_fns! {
         let (width, height) = (40usize, 24usize);
         let r40 = pat_fmt(PF::Yuv420, width, height, 7);
         let wparams = [3 << 15, -(1 << 15), (1 << 16) + 448, -320, 256, (1 << 16) - 192];
-        let dec = run(ws(width, height), warp0(&r40, rc(24, 8, 32, 32), wparams).with_chroma(false));
+        let dec = run1(ws(width, height), warp0(&r40, rc(24, 8, 32, 32), wparams).with_chroma(false));
         let (luma, ref_luma) = (vis(&dec, P::Y), vis(&r40, P::Y));
         let view = PlaneSlice::from_contiguous(&ref_luma, width, height).unwrap();
         for (bx, by) in [(24, 8), (32, 8), (24, 16), (32, 16)] {
@@ -399,11 +402,12 @@ test_fns! {
             let bnd = ext_warp_bounds(&params, b24, plane, [pw, ph], fsz, sc);
             let (mut got, mut want) = (vec![0i32; pw * ph], vec![0i32; pw * ph]);
             crate::test_support::with_auto_backend!(bk => {
-                ext_warp_predict_block_with(bk, &view, &params, [pw, ph], &bnd, ExtWarpOutput::Compound(&mut got)).unwrap();
+                ext_warp_predict_block_with(bk, &mut [(&view, ExtWarpOutput::Compound(&mut got))], &params, [pw, ph], &bnd).unwrap();
                 for i4 in 0..ph / 4 {
                     for j4 in 0..pw / 4 {
-                        let [first_x, first_y, last_x, last_y] = bnd((j4 & !1) * 4, (i4 & !1) * 4);
-                        let unit = splot_recon::ext_warp_predict_unit_with(bk, &view, &WarpPredictBlockParams { first_x, first_y, last_x, last_y, ..params }, i4, j4, true).unwrap();
+                        let (mut unit, limits) = ([0i32; 16], bnd((j4 & !1) * 4, (i4 & !1) * 4));
+                        let at = WarpPredictBlockParams { block_x: params.block_x + 4 * j4 as i32, block_y: params.block_y + 4 * i4 as i32, ..params };
+                        ext_warp_predict_block_with(bk, &mut [(&view, ExtWarpOutput::Compound(&mut unit))], &at, [4, 4], |_, _| limits).unwrap();
                         for row in 0..4 { want[(i4 * 4 + row) * pw + j4 * 4..][..4].copy_from_slice(&unit[row * 4..][..4]); }
                     }
                 }

@@ -277,11 +277,11 @@ impl<'a, T: ReconSample> PlaneSlice<'a, T> {
     }
     #[inline]
     pub(crate) fn as_u8(&self) -> Option<&PlaneSlice<'a, u8>> {
-        T::planes_u8(core::array::from_ref(self))?.first()
+        T::plane_u8(self)
     }
     #[inline]
     pub(crate) fn as_u16(&self) -> Option<&PlaneSlice<'a, u16>> {
-        T::planes_u16(core::array::from_ref(self))?.first()
+        T::plane_u16(self)
     }
 }
 

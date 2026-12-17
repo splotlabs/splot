@@ -9,10 +9,10 @@ fn recorded_trajectory(
     at: Position,
     phase: usize,
 ) -> Option<Position> {
-    let index = temporal_grid_index(state.width8, state.height8, at.0, at.1)?;
-    let cells = state.width8 * state.height8;
-    let positions = state.scratch.positions.get(reference * cells + index)?;
-    positions.phase_positions(state.scratch.epoch, state.width8)[phase]
+    let cell = state.geometry.index(at.0, at.1)?;
+    state
+        .scratch
+        .trajectories_at(cell, reference, state.geometry.width8)[phase]
 }
 
 #[test]
@@ -105,11 +105,13 @@ fn negative_boundary_positions_differ_but_both_exceed_the_unit_bounds() {
     assert_eq!(recorded_trajectory(&state, 1, (0, 4), 0), None);
     let band = state.whole_band().unwrap();
     assert_eq!(
-        band.sampled_position(0, 35, MotionVector { row: 0, col: -2048 }),
+        band.geometry
+            .sampled_position((0, 35), MotionVector { row: 0, col: -2048 }),
         Some((0, 3))
     );
     assert_eq!(
-        band.sampled_position(0, 35, MotionVector { row: 0, col: -2047 }),
+        band.geometry
+            .sampled_position((0, 35), MotionVector { row: 0, col: -2047 }),
         Some((0, 4))
     );
 }

@@ -159,7 +159,7 @@ pub use cdef_filter::{
     CdefSegmentBlock, CdefSegmentOutput, CdefStrengths, CdefUnitFilters,
     cdef_direction_padded_with, cdef_filter_block_boundary_to_valid_stride_with,
     cdef_filter_block_chroma_pair_with, cdef_filter_block_interior_to_valid_stride_with,
-    cdef_filter_segment_with, cdef_gather_chroma_pair_with, cdef_gather_interior_rows,
+    cdef_filter_segment_with, cdef_gather_chroma_pair_with, cdef_gather_rows_with,
     cdef_publish_chroma_pair_with, cdef_row_holds_value_with, cdef_window_flat_with,
 };
 #[cfg(any(test, feature = "test-oracle"))]
@@ -238,8 +238,8 @@ pub use loop_restoration::{
     LoopRestorationSourceSample,
 };
 pub use optflow::{
-    OptflowScratch, derive_optflow_mv_deltas_into_with, optflow_unit_8x8_u8_with,
-    optflow_unit_8x8_u16_with,
+    OptflowScratch, OptflowSums, derive_optflow_mv_deltas_into_with, optflow_unit_8x8_with,
+    optflow_unit_delta, solve_optflow_units_with,
 };
 pub use pc_wiener::{
     PC_WIENER_CLASSIFY_READ_RADIUS, PC_WIENER_FILTER_TAP_RADIUS, PC_WIENER_FULL_CLASSES,
@@ -267,10 +267,10 @@ pub use secondary_transform::{
 pub use splot_tables::tables::quantizer::QM_OFFSET;
 pub use subpel_mc::{
     BilinearOverlapCarry, CellPlacement, CompoundCells, CompoundPredictor, HorizontalFilter,
-    InterpolationFilter, REFINEMV_NEIGHBORS, REFINEMV_SEARCH_AREA, SubpelPredictParams,
-    UnscaledPut, bilinear_blend_rows, refinemv_area_sad_u8_with, refinemv_search_windows_with,
-    subpel_compound_block_with, subpel_compound_cells_with,
-    subpel_predict_12x12_bilinear_overlap_into_with, subpel_predict_bilinear_u8_with,
+    InterpolationFilter, REFINEMV_NEIGHBORS, REFINEMV_SEARCH_AREA, SearchPlane,
+    SubpelPredictParams, UnscaledPut, bilinear_area_with, cells_inside, refinemv_area_sad_with,
+    refinemv_search_windows_with, refinemv_window_centre_with, subpel_compound_block_with,
+    subpel_compound_cells_with, subpel_predict_bilinear_u8_with,
     subpel_predict_block_compound_average_fast_validated_strided_into_with,
     subpel_predict_block_compound_average_strided_into_with,
     subpel_predict_block_compound_intermediate_into_with, subpel_predict_block_into_with,
@@ -282,8 +282,8 @@ pub use transform_params::{
 pub use views::{FrameRef, PlaneMut, PlaneRef, PlaneRefRows, PlaneSlice};
 pub use warp_prediction::{
     ExtWarpOutput, IDENTITY_WARP_PARAMS, PreparedWarpPrediction, WARPED_BLOCK_SIZE,
-    WarpPredictBlockParams, ext_warp_predict_block_with, ext_warp_predict_unit_with,
-    warp_predict_block_into_with, warp_shear_is_valid,
+    WarpPredictBlockParams, ext_warp_predict_block_with, warp_predict_block_into_with,
+    warp_shear_is_valid,
 };
 pub use wide_kernels::KernelSelection;
 pub use wienerns_chroma_filter::{

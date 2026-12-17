@@ -196,16 +196,16 @@ pub(super) fn transform_adds<T: ReconSample>(
     );
     let (mut dst, mut scratch) = (vec![guard; prediction.len() + 1], [[0; 1024]; 2]);
     let flat = FlatDequant::new(192, 224, 4).unwrap();
-    let mut low_energy = vec![0; w + 1];
-    (low_energy[0], low_energy[1], low_energy[w]) = (8, -3, 4);
+    let (mut dc, mut low_energy) = (vec![0; w], vec![0; 2 * w]);
+    (dc[0], low_energy[0], low_energy[1], low_energy[w]) = (coefficients[0], 8, -3, 4);
     let (saturated, row_saturated) = (
         vec![8192; coefficients.len()],
         vec![3500; coefficients.len()],
     );
     let cases = [
         ("restore-prediction", &[][..], true, 0, false),
-        ("add-dc", &coefficients[..1], false, 0, false),
-        ("add-prefix", &coefficients[..=w], false, 0, false),
+        ("add-dc", &dc, false, 0, false),
+        ("add-prefix", &coefficients[..2 * w], false, 0, false),
         ("add-dense", coefficients, false, 0, false),
         ("add-sparse", &low_energy, false, 0, false),
         ("add-zero", &[][..], false, 0, false),

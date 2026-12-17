@@ -122,13 +122,8 @@ impl InterChromaGroup {
 
 impl InterResidualReader<'_, '_> {
     inter_fns! {
-        /// Reads the residual of the leaf, or resets its coefficient contexts when `skip` is set.
-        pub(crate) fn read(mut self, skip: bool) -> Result<Option<InterResidual>> => {
-            if skip {
-                let size = self.frontier.b_size;
-                reset_inter_skip_coeff_contexts(self.coeff_ctx, self.frontier, size.num_4x4_wide(), size.num_4x4_high(), block_chroma_subsampling(self.chroma))?;
-                return Ok(None);
-            }
+        /// Reads the residual of a leaf that is not skipped.
+        pub(crate) fn read(mut self) -> Result<Option<InterResidual>> => {
             let (block_start, arena_start) = (self.blocks.len(), self.arena.len());
             if let Err(error) = self.read_chunks() {
                 self.blocks.truncate(block_start);
@@ -191,8 +186,9 @@ impl InterResidualReader<'_, '_> {
         };
         fn read_luma_block(&mut self, row: usize, col: usize, tx_size: usize, tx_fills_block: bool) -> Result<()> => {
             let coeffs = self.read_plane(&PlaneCoeffBlock { x: col * MI_SIZE, y: row * MI_SIZE, tx_fills_block, ..self.plane_block(0, tx_size) })?;
-            if self.frontier.has_chroma { self.luma_tx_types.update(row, col, tx_size, coeffs.plane_tx_type())?; }
-            push_inter_residual_block(self.blocks, ReconPlaneId::Y, col, row, tx_size, coeffs).map(drop)
+            let index = push_inter_residual_block(self.blocks, ReconPlaneId::Y, col, row, tx_size, coeffs)?;
+            if self.frontier.has_chroma { self.luma_tx_types.update(row, col, tx_size, self.blocks[index].coeffs.plane_tx_type())?; }
+            Ok(())
         };
         fn read_chroma_group(&mut self, mi_size_chunk: BlockSize, chunk: (usize, usize), lossless_luma_tx_size: Option<usize>) -> Result<()> => {
             let (frontier, sub, lossless) = (self.frontier, self.chroma.subsampling(), lossless_luma_tx_size.is_some());
@@ -227,7 +223,8 @@ impl InterResidualReader<'_, '_> {
             fsc_mode: false, txb_skip_fsc_mode: false, cctx_allowed: false, luma_context: None, segment_lossless: self.segment_lossless,
         };
         fn read_plane(&mut self, block: &PlaneCoeffBlock) -> Result<LumaCoeffBlock> =>
-            decode_general_intra_plane_coeffs(self.work_unit, self.symbols, self.coeff_ctx, self.arena, block)
+            coeff_block_site(block, self.coeff_ctx)
+                .and_then(|site| decode_general_intra_plane_coeffs(self.work_unit, self.symbols, self.coeff_ctx, self.arena, block, &site))
                 .map_err(|e| residual_plane_read_error(&e, self.tile_offset));
     }
 }

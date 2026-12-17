@@ -63,6 +63,8 @@ pub_structs! {
     pub struct TileTraversalStorage {
         pub(crate) active_source_blocks: Vec<WienerNsLrSourceBlock>,
         pub(crate) unit_filters: Vec<WienerNsLrUnitFilter>,
+        /// Partition facts and the frame-level inputs that they hold for.
+        pub(crate) partition_memo: Option<(PartitionAllowedInput, Box<PartitionDecisionMemo>)>,
     }
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub struct SdpPartitionState {
@@ -115,7 +117,7 @@ struct TreeWalker<S> {
     step_count: u64,
     step_max: u64,
     sdp_state: SdpPartitionState,
-    partition_memo: PartitionDecisionMemo,
+    partition_memo: (PartitionAllowedInput, Box<PartitionDecisionMemo>),
     chroma_ref: ChromaRefGeometry,
     bru_mode: u8,
     allow_extra_ibc_range: bool,
@@ -130,7 +132,8 @@ pub(crate) trait LeafDecoder<'payload> {
         symbols: &mut SymbolDecoder<'payload>,
         frontier: &DecodeBlockFrontier,
         neighbours: LeafNeighbours<'_>,
-    ) -> Result<(GeneralIntraLeafMode, Self::Command), Self::Error>;
+        leaf_mode: &mut GeneralIntraLeafMode,
+    ) -> Result<Self::Command, Self::Error>;
     #[inline]
     fn wants_out_of_frame_partitions(&self) -> bool {
         false
@@ -162,8 +165,11 @@ where
         s: &mut SymbolDecoder<'p>,
         f: &DecodeBlockFrontier,
         n: LeafNeighbours<'_>,
-    ) -> Result<(GeneralIntraLeafMode, C), Err> {
-        self(w, s, f, n)
+        leaf_mode: &mut GeneralIntraLeafMode,
+    ) -> Result<C, Err> {
+        let (mode, command) = self(w, s, f, n)?;
+        *leaf_mode = mode;
+        Ok(command)
     }
 }
 
@@ -244,9 +250,9 @@ impl<'payload> GeneralIntraPartitionTreeCursor<SymbolDecoder<'payload>> {
         pub(crate) const fn allow_extra_ibc_range(&self) -> bool => self.walker.allow_extra_ibc_range;
         pub(crate) const fn sb_mask(&self) -> usize => self.walker.sb_mask;
         pub(crate) fn into_output(self) -> GeneralIntraPartitionTreeOutput<'payload> {
-            let TreeWalker { symbols, lr_activity, intra_facts, .. } = self.walker;
+            let TreeWalker { symbols, lr_activity, intra_facts, partition_memo, .. } = self.walker;
             intra_facts.recycle();
-            GeneralIntraPartitionTreeOutput { symbols, storage: TileTraversalStorage { active_source_blocks: lr_activity.active_source_blocks, unit_filters: lr_activity.unit_filters } }
+            GeneralIntraPartitionTreeOutput { symbols, storage: TileTraversalStorage { active_source_blocks: lr_activity.active_source_blocks, unit_filters: lr_activity.unit_filters, partition_memo: Some(partition_memo) } }
         }
     }
 
@@ -261,6 +267,9 @@ impl<'payload> GeneralIntraPartitionTreeCursor<SymbolDecoder<'payload>> {
         let symbols = symbol_decoder_for_work_unit(wu, tile_bytes)?;
         storage.active_source_blocks.clear();
         storage.unit_filters.clear();
+        let root = TilePartitionCall::root(0, 0, frame.sb_size, ROOT_HAS_CHROMA);
+        let key = partition_allowed_input(root, &frame, None)?;
+        let kept = storage.partition_memo.filter(|(facts, _)| *facts == key);
         let lr_activity = WienerNsLrUnitActivity {
             active_source_blocks: storage.active_source_blocks,
             unit_filters: storage.unit_filters,
@@ -299,7 +308,7 @@ impl<'payload> GeneralIntraPartitionTreeCursor<SymbolDecoder<'payload>> {
                 step_count: 0,
                 step_max,
                 sdp_state: SdpPartitionState::default(),
-                partition_memo: PartitionDecisionMemo::default(),
+                partition_memo: kept.unwrap_or_else(|| (key, Box::default())),
                 chroma_ref: ChromaRefGeometry::new(0, 0, frame.sb_size),
                 bru_mode: BRU_ACTIVE,
                 allow_extra_ibc_range: false,
@@ -482,7 +491,8 @@ where
         ev.record_terminal_partition(call, hooks.evidence_parent);
         hooks.on_leaf.set_evidence_parent(hooks.evidence_parent);
     }
-    let (leaf_mode, cmd) = hooks
+    let mut leaf_mode = GeneralIntraLeafMode::no_luma_mode();
+    let cmd = hooks
         .on_leaf
         .decode_leaf(
             hooks.work_unit,
@@ -492,6 +502,7 @@ where
                 edges: hooks.mi_size_state,
                 collocated: &walker.intra_facts,
             },
+            &mut leaf_mode,
         )
         .map_err(|e| Box::new(GeneralIntraTreeWalkError::Leaf(e)))?;
     publish_intra_leaf_state(
@@ -581,7 +592,7 @@ impl TreeWalker<SymbolDecoder<'_>> {
         cdfs: &mut super::cdf::TileCdfSubset,
     ) -> Res<(P, TilePartitionCall)> {
         let facts = match self.sdp_state.forced_chroma_partition(frame, node) {
-            None => self.partition_memo.facts_at(
+            None => self.partition_memo.1.facts_at(
                 node.b_size,
                 node.tree_type,
                 usize::from(node.flags),
@@ -598,7 +609,10 @@ impl TreeWalker<SymbolDecoder<'_>> {
         } else if self.bru_mode != BRU_ACTIVE {
             P::None
         } else {
-            let (pc, sc) = partition_context_inputs(node, self.tile_bounds, mi_size_state)?;
+            let Some((pc, sc)) = partition_context_inputs(node, self.tile_bounds, mi_size_state)
+            else {
+                return Err(partition_context_error(node));
+            };
             super::partition::read_partition_symbols(
                 facts.read_partition_decision_input(pc, sc),
                 cdfs,
@@ -695,7 +709,8 @@ pub(super) fn read_frontier_partition_decision(
 ) -> Res<P> {
     let facts =
         PartitionDecisionMemo::default().facts(partition_allowed_input(call, &frame, forced)?)?;
-    let (pc, sc) = partition_context_inputs(call, tb, ctx)?;
+    let (pc, sc) =
+        partition_context_inputs(call, tb, ctx).ok_or_else(|| partition_context_error(call))?;
     Ok(super::partition::read_partition_decision(
         facts.read_partition_decision_input(pc, sc),
         cdfs,
@@ -712,16 +727,15 @@ crate_getters! {
             f.max_pb_aspect_ratio, call.has_chroma(), call.chroma_offset(), f.num_planes, forced,
         )?)
     }
-    pub fn partition_context_inputs(call: TilePartitionCall, tb: TilePartitionBounds, mi: &TileMiSizeState) -> Res<(PartitionContextInput, SquareSplitContextInput)> {
+    pub fn partition_context_inputs(call: TilePartitionCall, tb: TilePartitionBounds, mi: &TileMiSizeState) -> Option<(PartitionContextInput, SquareSplitContextInput)> {
         let plane = partition_cdf_plane(call.tree_type);
-        let Some(n) = mi.partition_neighbours(plane, call.r(), call.c(), call.b_size.num_4x4_high() >> 1, call.b_size.num_4x4_wide() >> 1) else {
-            return Err(E::CoordinateOverflow { coordinate: "partition context line", base: call.r(), offset: call.c() });
-        };
-        Ok((
+        let n = mi.partition_neighbours(plane, call.r(), call.c(), call.b_size.num_4x4_high() >> 1, call.b_size.num_4x4_wide() >> 1)?;
+        Some((
             PartitionContextInput::from_neighbours(call.b_size, plane, n.left, n.above),
             SquareSplitContextInput::from_neighbours(call.b_size, tb.avail_u(call).then_some(n.luma_above), tb.avail_l(call).then_some(n.luma_left)),
         ))
     }
+    pub fn partition_context_error(call: TilePartitionCall) -> E => E::CoordinateOverflow { coordinate: "partition context line", base: call.r(), offset: call.c() };
     pub(super) const fn partition_cdf_plane(tree_type: T) -> usize => matches!(tree_type, T::ChromaPart) as usize;
     pub fn is_intra_sdp_shared_root(frame: &TilePartitionFrameFacts, call: TilePartitionCall) -> bool => frame.enable_sdp && frame.frame_is_intra && call.tree_type == T::Shared && call.b_size.index() == BLOCK_64X64;
     pub(crate) fn extended_sdp_allowed_for_child(frame: &TilePartitionFrameFacts, call: TilePartitionCall, part: P, sub: BlockSize) -> bool =>
@@ -875,7 +889,9 @@ mod row_cursor_tests {
         TilePartitionLoopRestorationState,
     };
     use super::*;
-    use crate::bitstream::tile_payload::make_test_work_unit;
+    use crate::bitstream::tile_payload::{
+        make_test_work_unit, partition_allowed::partition_decision_facts,
+    };
     use splot_core::symbol::CdfUpdateMode;
 
     const WHOLE_TILE: usize = crate::tile::SbRowWindow::WHOLE_TILE_SB_H4;
@@ -972,7 +988,9 @@ mod row_cursor_tests {
     fn cursor_order_errors_and_child_bounds() {
         let (pay, facts) = ([0_u8; 4096], mk_frame(9, false));
         let mut stor = TileTraversalStorage::default();
-        for _ in 0..32 {
+        for tile in 0..32 {
+            let mut facts = facts;
+            facts.features = PartitionFeatureFlags::new(tile & 2 == 0, true);
             let mut wu = make_test_work_unit(&pay, CdfUpdateMode::Enabled);
             let (mut st, mut sbs, mut cur) = (
                 parser_states(facts),
@@ -993,6 +1011,11 @@ mod row_cursor_tests {
                 sbs.push(sb);
             }
             eqs! { (sbs.len(), sbs[0], sbs[7], sbs[8], sbs[63]) => (64, [0, 0], [0, 56], [8, 0], [56, 56]); }
+            for size in (0..29).map(|size| BlockSize::new(size).unwrap()) {
+                let call = TilePartitionCall::root(0, 0, size, ROOT_HAS_CHROMA);
+                let input = partition_allowed_input(call, &facts, None).unwrap();
+                eqs! { cur.walker.partition_memo.1.facts(input).unwrap() => partition_decision_facts(input).unwrap().0; }
+            }
             stor = cur.into_output().storage;
         }
 
@@ -1048,15 +1071,8 @@ mod row_cursor_tests {
                         assert!(ch.r() + ht <= mh && ch.c() + wd <= mw);
                         Ok::<_, E>(())
                     };
-                    let _ = child_calls_into(
-                        &mut sink,
-                        call,
-                        call.own_chroma_ref(),
-                        part,
-                        sub,
-                        &sf,
-                        false,
-                    );
+                    let cref = call.own_chroma_ref();
+                    let _ = child_calls_into(&mut sink, call, cref, part, sub, &sf, false);
                 }
             }
         }
@@ -1065,24 +1081,15 @@ mod row_cursor_tests {
             .with_tree_type(T::LumaPart)
             .with_intra_region(true);
         let sub = valid_subsize(P::Horz, lc.b_size).unwrap();
-        let chs =
-            super::super::child_calls(lc, lc.own_chroma_ref(), P::Horz, sub, &sdp, false).unwrap();
+        let cref = lc.own_chroma_ref();
+        let chs = super::super::child_calls(lc, cref, P::Horz, sub, &sdp, false).unwrap();
         let (cc, mut vis) = (extended_sdp_chroma_call(lc), Vec::new());
         let mut sink = |call, _| {
             vis.push(call);
             Ok::<_, E>(())
         };
-        let ext = visit_partition_children(
-            &mut sink,
-            lc,
-            lc.own_chroma_ref(),
-            P::Horz,
-            sub,
-            &sdp,
-            false,
-            true,
-        )
-        .unwrap();
+        let ext =
+            visit_partition_children(&mut sink, lc, cref, P::Horz, sub, &sdp, false, true).unwrap();
         vis.extend(ext);
         assert!(cc.is_extended_sdp_chroma_block());
         eqs! { vis => [chs.as_slice()[0], chs.as_slice()[1], cc]; }

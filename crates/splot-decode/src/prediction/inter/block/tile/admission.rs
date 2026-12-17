@@ -798,7 +798,7 @@ mod tests {
             let temporal = super::TemporalMvContext::empty();
             let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)?.backend();
             let (mut scratch, mut block_decoded, mut exp_ord, mut dec_any) = (super::deferred_recon::InterReconScratch::<u8>::default(), super::TileBlockDecodedState::default(), 0, true);
-            let shared = super::deferred_recon::ReconShared::new(splot_core::span::ByteOffset::new(0), &temporal, &empty_ref, (&[], &ref_facts), &sequence, &core, 16, 16, 0, false, false, splot_recon::BitDepth::Eight);
+            let shared = super::deferred_recon::ReconShared::new(splot_core::span::ByteOffset::new(0), &temporal, &empty_ref, (&[], &ref_facts), &sequence, &core, false, false, splot_recon::BitDepth::Eight);
             assert!(super::pixel_commit::replay_recon_row::<u8, false>(backend, &mut super::ReconRow::default(), &mut exp_ord, &mut dec_any, true, &mut scratch, None, &mut block_decoded, &shared).is_ok() && exp_ord == 1);
             let mut nonempty = super::ReconRow { ordinal: 1, superblocks: vec![super::ReconSuperblock { origin: [0, 0], entries: 0..0, allow_extra_ibc_range: false, bru_inactive: false }], ..Default::default() };
             let res = super::pixel_commit::replay_recon_row::<u8, false>(backend, &mut nonempty, &mut exp_ord, &mut dec_any, true, &mut scratch, None, &mut block_decoded, &shared);

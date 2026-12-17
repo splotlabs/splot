@@ -35,7 +35,6 @@ pub(super) enum EntryState {
 }
 
 pub(super) enum LeafSlot {
-    PendingInter(deferred_recon::PendingInterCommand),
     PendingIntrabc(PendingIntrabcBlock),
     Inter(deferred_recon::InterReconCommand),
     Intrabc(intrabc::IntrabcReconCommand),
@@ -60,7 +59,6 @@ inter_structs! {
         pub(super) deblock_blocks: Vec<crate::filters::deblock::DeblockBlock>,
         pub(super) chroma_deblock_blocks: crate::filters::deblock::ChromaDeblockRecords,
         pub(super) tx_skip_records: Vec<crate::filters::wienerns_lr::WienerNsLrTxSkipTransformRecord>,
-        pub(super) has_sub_pu: [bool; 2],
     }
     #[derive(Clone)]
     pub(crate) struct TileWalkParams {
@@ -77,7 +75,7 @@ inter_structs! {
         pub(super) enable_adaptive_mvd: bool, pub(super) allow_bawp: bool,
         pub(super) allow_warpmv_mode: bool, pub(super) allow_intrabc: bool,
         pub(super) allow_local_intrabc: bool, pub(super) frame_is_switch: bool,
-        pub(super) current_order_hint: u32, pub(super) temporal_first_frame: bool,
+        pub(super) temporal_first_frame: bool,
         pub(super) tip_ref_pair: Option<(i8, i8)>,
         pub(super) intra_tools: crate::pipeline::general_intra::GeneralIntraFrameTools,
         pub(super) segment_skip: u16, pub(super) segment_globalmv: u16,
@@ -210,8 +208,7 @@ impl<'a, T: ReconSample> TileDecodeContext<'a, T> {
     inter_fns! {
         fn recon(&self, tile_offset: ByteOffset, temporal: &'a TemporalMvContext) -> deferred_recon::ReconShared<'a, T> => deferred_recon::ReconShared::new(
             tile_offset, temporal, self.reference, (self.ref_frame_idx, &self.params.ref_facts),
-            self.sequence, self.core, self.params.mi_rows, self.params.mi_cols,
-            self.params.current_order_hint, self.params.luma_use_tcq, self.params.residual_use_ddt, self.params.bit_depth,
+            self.sequence, self.core, self.params.luma_use_tcq, self.params.residual_use_ddt, self.params.bit_depth,
         );
         fn parse(&self) -> TileParseContext<'a> =>
             self.params.parse_context(self.sequence, self.core, super::super::previous_segment_handle(self.core, self.reference));
@@ -230,7 +227,8 @@ impl<'payload> crate::bitstream::tile_payload::LeafDecoder<'payload>
         symbols: &mut SymbolDecoder<'payload>,
         frontier: &DecodeBlockFrontier,
         neighbours: crate::bitstream::tile_payload::LeafNeighbours<'_>,
-    ) -> Result<(crate::bitstream::tile_payload::GeneralIntraLeafMode, ())> {
+        leaf_mode: &mut crate::bitstream::tile_payload::GeneralIntraLeafMode,
+    ) -> Result<()> {
         #[cfg(test)]
         crate::prediction::inter::find_mv_stack::neighbour_state_tests::observe_leaf(
             frontier,
@@ -247,7 +245,7 @@ impl<'payload> crate::bitstream::tile_payload::LeafDecoder<'payload>
         let mut parse_leaf = |work_unit: &mut DecodeTileWorkUnit,
                               symbols: &mut SymbolDecoder<'_>| {
             if frontier.bru_active() {
-                decode_block(work_unit, symbols, frontier, self, neighbours)
+                decode_block(work_unit, symbols, frontier, self, neighbours, leaf_mode)
             } else {
                 super::bru::decode_bru_leaf(work_unit, symbols, frontier, self)
             }
@@ -271,16 +269,16 @@ impl<'payload> crate::bitstream::tile_payload::LeafDecoder<'payload>
         };
         #[cfg(not(feature = "block-evidence"))]
         let leaf = if frontier.bru_active() {
-            decode_block(work_unit, symbols, frontier, self, neighbours)
+            decode_block(work_unit, symbols, frontier, self, neighbours, leaf_mode)
         } else {
             super::bru::decode_bru_leaf(work_unit, symbols, frontier, self)
         };
-        let leaf = leaf?;
+        leaf?;
         #[cfg(feature = "block-evidence")]
         if let Some(evidence) = self.evidence(work_unit.tile_num() as usize) {
             evidence::observe_leaf(evidence, self, frontier);
         }
-        Ok((leaf, ()))
+        Ok(())
     }
 
     #[cfg(feature = "block-evidence")]
@@ -536,14 +534,18 @@ impl ReconRowEntry {
             EntryState::Intra(_) | EntryState::OutOfFrame | EntryState::Spent => None,
         };
         pub(super) fn slot['a](&self, slots: &'a [LeafSlot]) -> Option<&'a LeafSlot> => slots.get(self.slot_index()?);
+        pub(super) fn inter['a](&self, slots: &'a [LeafSlot]) -> Option<&'a deferred_recon::InterReconCommand> => match self.slot(slots) {
+            Some(LeafSlot::Inter(command)) if command.is_resolved() => Some(command),
+            _ => None,
+        };
         pub(super) fn slot_mut['a](&self, slots: &'a mut [LeafSlot]) -> Option<&'a mut LeafSlot> => slots.get_mut(self.slot_index()?);
         pub(super) fn temporal_clear_record(
-            &self, origin: [usize; 2], slots: &[LeafSlot], mi_rows: usize, mi_cols: usize, current_order_hint: u32,
+            &self, origin: [usize; 2], slots: &[LeafSlot],
         ) -> Option<TemporalMotionBlock> => {
             if !matches!(self.state, EntryState::Intra(_)) && !matches!(self.slot(slots), Some(LeafSlot::Intrabc(_))) { return None; }
             let (mi_row, mi_col, n4w, n4h) = self.publication.luma_tree_block(origin)?;
             if (mi_row | mi_col | n4w | n4h) & 1 == 0 { return None; }
-            Some(TemporalMotionBlock::new(mi_row, mi_col, n4w, n4h, mi_rows, mi_cols, current_order_hint, [None, None], [MotionVector::ZERO; 2], [None, None]))
+            Some(TemporalMotionBlock::clear([mi_row, mi_col, n4w, n4h]))
         };
     }
 }
@@ -575,13 +577,13 @@ impl ReconRow {
                     let Some((r, c, n4w, n4h)) = entry.publication.luma_tree_block(sb.origin) else { continue; };
                     let slot = entry.slot_mut(&mut self.slots);
                     let syntax = match (&slot, &entry.state) {
-                        (Some(LeafSlot::PendingInter(cmd)), _) => cmd.flag_syntax(),
+                        (Some(LeafSlot::Inter(cmd)), _) => { let Some(syntax) = cmd.flag_syntax() else { continue; }; syntax }
                         (Some(LeafSlot::PendingIntrabc(b)), _) => non_inter_flag_syntax(Some((b.residual.is_none(), b.info.morph_pred())), frame_precision),
                         (None, EntryState::Intra(_)) => non_inter_flag_syntax(None, frame_precision),
                         _ => continue,
                     };
                     let leaf = grid.record_flags(r, c, n4w, n4h, syntax);
-                    if let Some(LeafSlot::PendingInter(cmd)) = slot { cmd.leaf = leaf; }
+                    if let Some(LeafSlot::Inter(cmd)) = slot && let Some((_, stored)) = &mut cmd.pending { *stored = leaf; }
                 }
             }
             Ok(())
@@ -692,7 +694,6 @@ impl ParseProgress {
             if !records.deblock_blocks.is_empty() || !records.chroma_deblock_blocks.is_empty() {
                 core::mem::swap(&mut target.deblock_blocks, &mut records.deblock_blocks);
                 core::mem::swap(&mut target.chroma_deblock_blocks, &mut records.chroma_deblock_blocks);
-                target.has_deblock_sub_pu = core::mem::take(&mut records.has_deblock_sub_pu);
             }
         };
         pub(super) fn reserve(&self, capacity: usize) -> Result<()> => {
@@ -826,15 +827,15 @@ inter_fns! {
         let surface = &mut CurrentFrameSurface::OwnedRect(rect);
         let info = surface.info();
         let shared = context.recon(tile_offset, temporal);
-        let TileWalkParams { mi_rows, mi_cols, sb_h4, current_order_hint, record_motion, .. } = *context.params;
+        let TileWalkParams { sb_h4, record_motion, .. } = *context.params;
         'superblocks: for superblock in &mut row.superblocks {
             let entry_start = superblock.entries.start;
             let Some(entries) = row.entries.get_mut(superblock.entries.clone()) else { break; };
             let mut skipped_any = false;
             for (offset, entry) in entries.iter_mut().enumerate() {
-                let Some(LeafSlot::Inter(command)) = entry.slot(&row.slots) else {
+                let Some(command) = entry.inter(&row.slots) else {
                     if record_motion
-                        && let Some(clear) = entry.temporal_clear_record(superblock.origin, &row.slots, mi_rows, mi_cols, current_order_hint)
+                        && let Some(clear) = entry.temporal_clear_record(superblock.origin, &row.slots)
                     {
                         row.temporal.push(clear);
                     }

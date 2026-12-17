@@ -12,15 +12,12 @@ use splot_recon::{
 };
 
 use super::{
-    ALL_ROWS, HeldFrameSamples, PlaneScaling, PublishedRows, ReferenceSamples, SampleSource,
-    set_forced_banded_reads,
+    ALL_ROWS, HeldFrameSamples, ReferencePlanes, ReferenceSamples, set_forced_banded_reads,
 };
 use crate::pipeline::frame_progress::PublishedFrame;
 use crate::pipeline::inflight::{FrameSlotWriter, RefFrameSlot};
 use crate::prediction::inter::MotionVector;
-use crate::prediction::inter::mc::{
-    InterBlockParams, McBlockRect, motion_compensate_inter_block_into,
-};
+use crate::prediction::inter::mc::{McBlockRect, motion_compensate_single_block_into};
 use crate::{DecodeContext, DecodeError, DecodeOptions, DecodeRuntimeConfig};
 
 const WIDTH: usize = 64;
@@ -96,13 +93,9 @@ helpers! {
         (slot, writer)
     }
 
-    fn block(reference: ReferenceSamples<'_, u8>, luma_y: usize, luma_h: usize) -> InterBlockParams<'_, u8> {
-        InterBlockParams::single(reference, McBlockRect::from_luma_rect(0, luma_y, WIDTH, luma_h), MotionVector::ZERO, InterpolationFilter::EightTap).with_chroma(false)
-    }
-
-    fn own_scalings(held: &HeldFrameSamples<'_, u8>) -> [PlaneScaling; 2] {
-        let info = held.info();
-        PlaneScaling::of_reference_planes(info, info.coded_luma_size())
+    fn predict(output: &mut CurrentFrameWorkspace<u8>, reference: ReferenceSamples<'_, u8>, luma_y: usize, luma_h: usize) -> crate::Result<()> {
+        let rect = McBlockRect::from_luma_rect(0, luma_y, WIDTH, luma_h);
+        crate::test_support::with_auto_backend!(b => motion_compensate_single_block_into(b, &mut CurrentFrameSurface::Frame(output), reference, rect, MotionVector::ZERO, InterpolationFilter::EightTap, false, OFFSET))
     }
 }
 
@@ -117,11 +110,11 @@ test_fns! {
             lease.take_target().unwrap().take(PlaneId::Y).unwrap().u8_samples_mut().unwrap().fill(value);
             assert!(lease.submit());
             let published = PublishedFrame::of_slot(&slot).unwrap();
-            let reference = ReferenceSamples::publishing(&published);
+            let reference = ReferencePlanes::leaked(HeldFrameSamples::Filtering(published));
             let view = reference.plane_view(PlaneId::Y, 269, OFFSET).unwrap();
             assert_eq!(((view.width(), view.height()), view.sample(269, 271)), ((272, 272), 11));
             if stripe == 0 {
-                assert!(reference.banded_plane_view(PlaneId::Y, 270, OFFSET).is_err());
+                assert!(reference.plane_view(PlaneId::Y, 270, OFFSET).is_err());
             } else {
                 assert_eq!(reference.plane_view(PlaneId::Y, ALL_ROWS, OFFSET).unwrap().sample(271, 271), 77);
             }
@@ -136,17 +129,15 @@ test_fns! {
         ws.set_reconstructed_sample(PlaneId::Y, 0, 0, 31).unwrap();
         ws.set_reconstructed_sample(PlaneId::Y, 271, 271, 201).unwrap();
         let cropped = ws.freeze().unwrap();
-        let r_crop = ReferenceSamples::settled(&cropped);
+        let r_crop = ReferencePlanes::settled(&cropped);
         let v_crop = r_crop.plane_view(PlaneId::Y, ALL_ROWS, OFFSET).unwrap();
-        assert_eq!(((v_crop.width(), v_crop.height()), v_crop.sample(0, 0), v_crop.sample(271, 271), r_crop.info().coded_luma_size()), ((272, 272), 31, 201, PlaneSize::new(270, 270).unwrap()));
+        assert_eq!(((v_crop.width(), v_crop.height()), v_crop.sample(0, 0), v_crop.sample(271, 271)), ((272, 272), 31, 201));
 
         let settled = settled_frame();
         let (slot, _writer) = published_progress(64);
-        let held = HeldFrameSamples::Filtering(PublishedFrame::of_slot(&slot).expect("a prefix"));
-        let scalings = own_scalings(&held);
-        let banded = held.samples(&scalings);
+        let banded = ReferencePlanes::leaked(HeldFrameSamples::Filtering(PublishedFrame::of_slot(&slot).expect("a prefix")));
 
-        let sv = ReferenceSamples::settled(&settled).plane_view(PlaneId::Y, 63, OFFSET).expect("settled view");
+        let sv = ReferencePlanes::settled(&settled).plane_view(PlaneId::Y, 63, OFFSET).expect("settled view");
         let bv = banded.plane_view(PlaneId::Y, 63, OFFSET).expect("admitted read");
         assert_eq!((bv.width(), bv.height()), (sv.width(), sv.height()));
         for row in 0..64 { for col in 0..sv.width() { assert_eq!(bv.sample(row, col), sv.sample(row, col), "({row}, {col})"); } }
@@ -156,24 +147,19 @@ test_fns! {
         assert!(banded.plane_view(PlaneId::Y, ALL_ROWS, OFFSET).is_err());
 
         let mut output = CurrentFrameWorkspace::new(info(WIDTH, HEIGHT), 0u8).expect("workspace");
-        crate::test_support::with_auto_backend!(b => motion_compensate_inter_block_into(b, &mut CurrentFrameSurface::Frame(&mut output), block(banded, 96, 16), OFFSET)).expect_err("below watermark");
-        crate::test_support::with_auto_backend!(b => motion_compensate_inter_block_into(b, &mut CurrentFrameSurface::Frame(&mut output), block(banded, 0, 16), OFFSET)).expect("inside watermark");
+        predict(&mut output, banded, 96, 16).expect_err("below watermark");
+        predict(&mut output, banded, 0, 16).expect("inside watermark");
 
-        let sinfo = settled.info();
-        let sscalings = PlaneScaling::of_reference_planes(sinfo, sinfo.coded_luma_size());
-        let forced_ref = ReferenceSamples { source: SampleSource::ForcedBand(&settled, PublishedRows::new(64, 0)), scalings: &sscalings };
-        assert!(forced_ref.settled_plane_view(PlaneId::Y).is_none());
-        let fview = forced_ref.plane_view(PlaneId::Y, 63, OFFSET).unwrap();
-        assert_eq!((fview.readable_rows(), fview.sample(HEIGHT - 1, 0)), (HEIGHT, (HEIGHT - 1) as i32));
+        assert!(banded.settled_plane_view(PlaneId::Y).is_none());
         for (plane, reason) in [(PlaneId::Y, "inter_reference_rows_unpublished"), (PlaneId::U, "inter_reference_missing_plane")] {
-            let Err(DecodeError::UnsupportedFeature { unsupported }) = forced_ref.plane_view(plane, 64, OFFSET) else { panic!("expected {reason}"); };
+            let Err(DecodeError::UnsupportedFeature { unsupported }) = banded.plane_view(plane, 64, OFFSET) else { panic!("expected {reason}"); };
             assert_eq!(unsupported.reason(), reason);
         }
 
         let (mut plain, mut forced) = (CurrentFrameWorkspace::new(info(WIDTH, HEIGHT), 0u8).expect("ws"), CurrentFrameWorkspace::new(info(WIDTH, HEIGHT), 0u8).expect("ws"));
-        crate::test_support::with_auto_backend!(b => motion_compensate_inter_block_into(b, &mut CurrentFrameSurface::Frame(&mut plain), block(ReferenceSamples::settled(&settled), 0, HEIGHT), OFFSET)).expect("settled");
+        predict(&mut plain, ReferencePlanes::settled(&settled), 0, HEIGHT).expect("settled");
         let _guard = forced_band_scope();
-        crate::test_support::with_auto_backend!(b => motion_compensate_inter_block_into(b, &mut CurrentFrameSurface::Frame(&mut forced), block(ReferenceSamples::settled(&settled), 0, HEIGHT), OFFSET)).expect("forced");
+        predict(&mut forced, ReferencePlanes::settled(&settled), 0, HEIGHT).expect("forced");
         assert_eq!(plain.samples(PlaneId::Y).expect("settled"), forced.samples(PlaneId::Y).expect("banded"));
     }
 

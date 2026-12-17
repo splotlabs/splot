@@ -20,10 +20,6 @@ crate_getters! {
     pub(crate) const fn tx_partition_type_array(reduced: bool) -> TileCdfArray => if reduced { TileCdfArray::TxPartitionTypeReduced } else { TileCdfArray::TxPartitionType };
 }
 
-fn set_count<const N: usize>(cdf: &mut [u16; N], count: u16) {
-    cdf[N - 2] = cdf[N - 2] % COUNT_STEP + count * COUNT_STEP;
-}
-
 fn avg_cdf_rows<const N: usize>(
     frame: &mut [[u16; N]],
     tile: &[[u16; N]],
@@ -47,22 +43,10 @@ fn avg_cdf_rows<const N: usize>(
     }
 }
 
-fn blend_cdf_rows<const N: usize>(rows: &mut [[u16; N]], saved: &[[u16; N]]) {
-    for (cdf, sc) in rows.iter_mut().zip(saved) {
-        for i in 0..N - 2 {
-            let (s_val, c_val) = (u32::from(sc[i]), u32::from(cdf[i]));
-            cdf[i] = (CDF_PROB_SCALE
-                - (((CDF_PROB_SCALE - s_val) + 7 * (CDF_PROB_SCALE - c_val) + 4) >> 3))
-                as u16;
-        }
-        let cnt = |r: &[u16; N]| u32::from(r[N - 2] >> CDF_COUNT_SHIFT);
-        set_count(cdf, ((cnt(sc) + 7 * cnt(cdf) + 4) >> 3) as u16);
-    }
-}
-
 fn scale_cdf_rows<const N: usize>(rows: &mut [[u16; N]]) {
     for cdf in rows {
-        set_count(cdf, ((cdf[N - 2] >> CDF_COUNT_SHIFT) * 3) >> 2);
+        let count = ((cdf[N - 2] >> CDF_COUNT_SHIFT) * 3) >> 2;
+        cdf[N - 2] = cdf[N - 2] % COUNT_STEP + count * COUNT_STEP;
     }
 }
 
@@ -89,14 +73,15 @@ pub(in crate::bitstream::tile_payload::cdf) fn avg_cdf_store(
 pub(in crate::bitstream::tile_payload::cdf) fn blend_cdf_store(
     store: &mut [u16],
     saved: &[u16],
-    bounds: &RowLenBounds,
+    state: &[bool],
 ) {
-    macro_rules! go {
-        ($n:literal) => {
-            blend_cdf_rows::<$n>(rows_of_len_mut(store, bounds), rows_of_len(saved, bounds));
-        };
+    for ((entry, &saved), &state) in store.iter_mut().zip(saved).zip(state) {
+        let (cur, old) = (i32::from(*entry), i32::from(saved));
+        let probability = (old - cur + 3) >> 3;
+        let count =
+            (((old >> CDF_COUNT_SHIFT) - (cur >> CDF_COUNT_SHIFT) + 4) >> 3) << CDF_COUNT_SHIFT;
+        *entry = (cur + if state { count } else { probability }) as u16;
     }
-    for_each_cdf_row_len!(go);
 }
 
 pub(in crate::bitstream::tile_payload::cdf) fn scale_cdf_store(
@@ -124,6 +109,7 @@ pub(in crate::bitstream::tile_payload::cdf) fn cdf_store_valid(
                 p.is_sorted()
                     && p.last().is_none_or(|&l| u32::from(l) <= CDF_PROB_SCALE)
                     && row[$n - 2] >> CDF_COUNT_SHIFT <= 32
+                    && row[$n - 1] == 0
             });
         };
     }

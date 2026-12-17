@@ -58,7 +58,7 @@ impl ReconstructBlockSetup {
             let (tx, lw, lh, ddt, ll, dpcm) = self.resolve;
             InverseTransform2dOuter::resolve(tx, lw, lh, ddt, ll, self.params.bit_depth, dpcm)
         }
-        pub(super) fn fused_pre_dequant(&self) -> Option<InverseTransformAdd> {
+        pub(super) fn fused_pre_dequant(&self) -> Option<&'static InverseTransformAdd> {
             let (tx, lw, lh, ddt, ll, dpcm) = self.resolve;
             (!ll && dpcm.is_none()).then(|| InverseTransformAdd::new(tx, lw, lh, ddt)).flatten()
         }
@@ -159,29 +159,18 @@ pub(crate) fn add_coeff_block_residual_with<T: ReconSample>(
             {
                 return Ok(());
             }
-        } else if let Some(flat) = FlatDequant::new(dc_q, ac_q, denom) {
-            if let Some(res) = fused.flat_residual(block.quant, Some(flat), bit_depth) {
-                return Ok(sink.add_constant_residual_rect_block_with(
-                    backend,
-                    target.plane_id,
-                    x,
-                    y,
-                    size,
-                    res,
-                )?);
-            }
-            if let Some((dst, stride)) = sink.residual_rect_mut(target.plane_id, x, y, size)?
-                && fused.add_with(
-                    backend,
-                    block.quant,
-                    (Some(flat), bit_depth),
-                    dst,
-                    stride,
-                    &mut sc.transform,
-                )
-            {
-                return Ok(());
-            }
+        } else if let Some(flat) = FlatDequant::new(dc_q, ac_q, denom)
+            && let Some((dst, stride)) = sink.residual_rect_mut(target.plane_id, x, y, size)?
+            && fused.add_with(
+                backend,
+                block.quant,
+                (Some(flat), bit_depth),
+                dst,
+                stride,
+                &mut sc.transform,
+            )
+        {
+            return Ok(());
         }
     }
     add_buffered_residual(
@@ -275,7 +264,7 @@ fn add_secondary_residual<T: ReconSample>(
     sc: &mut ResidualScratch,
     block: CoeffBlock<'_>,
     target: &BlockTarget,
-    fused: InverseTransformAdd,
+    fused: &InverseTransformAdd,
     quantizers: (u32, u32, u32),
 ) -> Res<bool> {
     let (kernels, size) = (sink.kernels(), target.size);
@@ -314,7 +303,7 @@ fn fused_transform(
     bs: IntraRectBlockSize,
     plane_id: PlaneId,
     use_ddt: bool,
-) -> Option<InverseTransformAdd> {
+) -> Option<&'static InverseTransformAdd> {
     let tx = block.plane_tx_type();
     let fused =
         InverseTransformAdd::new(tx, bs.log2_width().into(), bs.log2_height().into(), use_ddt)?;

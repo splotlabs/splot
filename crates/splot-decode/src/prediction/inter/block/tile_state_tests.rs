@@ -93,7 +93,7 @@ test_fns! {
         assert_ws_alloc(&inter_tile_coeff_context_error(&TileCoeffStateError::Allocation(alloc_err())), "inter coefficient context state");
         assert_ws_alloc(&inter_tile_segment_id_error(&TileSegmentIdStateError::Allocation { source: alloc_err() }), "inter segment id state");
 
-        let mut tile = TileTraversalStorage { active_source_blocks: vec![lr_block(Some(0), 0)], unit_filters: vec![lr_filter(0)] };
+        let mut tile = TileTraversalStorage { active_source_blocks: vec![lr_block(Some(0), 0)], unit_filters: vec![lr_filter(0)], ..Default::default() };
         let first = (tile.active_source_blocks.as_ptr(), tile.unit_filters.as_ptr());
         let mut frame = crate::filters::wienerns_lr::FrameFilterRecords::default();
         append_lr_records(&mut frame, &mut tile).unwrap();
@@ -111,7 +111,7 @@ test_fns! {
         f2.lr_source_blocks.push(lr_block(Some(0), 0));
         f2.lr_unit_filters.push(lr_filter(0));
         let (eb, ef) = (f2.lr_source_blocks.clone(), f2.lr_unit_filters.clone());
-        let mut t2 = TileTraversalStorage { active_source_blocks: vec![lr_block(Some(0), 1), lr_block(Some(1), 2)], unit_filters: vec![lr_filter(1)] };
+        let mut t2 = TileTraversalStorage { active_source_blocks: vec![lr_block(Some(0), 1), lr_block(Some(1), 2)], unit_filters: vec![lr_filter(1)], ..Default::default() };
         let (sb, sf) = (t2.active_source_blocks.clone(), t2.unit_filters.clone());
         let err = append_lr_records(&mut f2, &mut t2).unwrap_err();
         assert_eq!((t2.active_source_blocks, t2.unit_filters, f2.lr_source_blocks, f2.lr_unit_filters), (sb, sf, eb, ef));

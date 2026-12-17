@@ -1,26 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use super::super::MotionFieldHandle;
 use super::super::find_mv_stack::{TemporalMotionBlock, TemporalMotionField};
-use super::super::{MotionFieldHandle, MotionVector, ReferenceMetadata};
-
-inter_fns! {
-    #[inline]
-    pub(super) fn temporal_ref_order_hint(reference: &ReferenceMetadata, ref_frame_idx: &[u32], ref_frame: i8) -> Option<u32> => {
-        usize::try_from(ref_frame).ok().and_then(|i| ref_frame_idx.get(i))
-            .and_then(|&slot| reference.header_state.slot_facts_or_default(slot as usize)).map(|f| f.order_hint)
-    };
-    #[expect(clippy::too_many_arguments)]
-    pub fn temporal_motion_block(
-        reference: &ReferenceMetadata, ref_frame_idx: &[u32], mi_row: usize, mi_col: usize, n4w: usize, n4h: usize,
-        mi_rows: usize, mi_cols: usize, current_order_hint: u32, ref_frame0: i8, ref_frame1: Option<i8>,
-        mv0: MotionVector, mv1: MotionVector, warp_params: [Option<[i32; 6]>; 2],
-    ) -> TemporalMotionBlock => TemporalMotionBlock::new(
-        mi_row, mi_col, n4w, n4h, mi_rows, mi_cols, current_order_hint,
-        [temporal_ref_order_hint(reference, ref_frame_idx, ref_frame0), ref_frame1.and_then(|r| temporal_ref_order_hint(reference, ref_frame_idx, r))],
-        [mv0, mv1], warp_params,
-    );
-}
 
 impl MotionFieldHandle {
     inter_fns! {
@@ -49,22 +31,15 @@ impl MotionFieldHandle {
 
 #[cfg(test)]
 mod tests {
-
+    use super::super::super::MotionVector;
+    use super::super::super::find_mv_stack::{StoredRef, TemporalRefs};
     use super::*;
 
+    const LISTS: [Option<u32>; 2] = [Some(1), Some(2)];
+
     fn block(order_hint: u32, mv: MotionVector) -> TemporalMotionBlock {
-        TemporalMotionBlock::new(
-            0,
-            0,
-            2,
-            2,
-            2,
-            2,
-            0,
-            [Some(order_hint), None],
-            [mv, MotionVector::ZERO],
-            [None, None],
-        )
+        let refs = TemporalRefs::new(0, [Some(StoredRef::new(order_hint, &LISTS)), None]);
+        TemporalMotionBlock::new([0, 0, 2, 2], refs.stored([mv, MotionVector::ZERO]))
     }
 
     #[test]
@@ -97,42 +72,31 @@ mod tests {
         let first = block(1, MotionVector { row: 8, col: 16 });
         let second = block(2, MotionVector { row: 24, col: 32 });
         let mut direct = TemporalMotionField::new(2, 2).expect("direct field");
-        direct.set_reference_metadata(true, (8, 8), &[Some(1), Some(2)]);
+        direct.set_reference_metadata(true, (8, 8), &LISTS);
         direct.record_block(first);
         direct.record_block(second);
 
         let mut logged = TemporalMotionField::new(2, 2).expect("logged field");
-        logged.set_reference_metadata(true, (8, 8), &[Some(1), Some(2)]);
+        logged.set_reference_metadata(true, (8, 8), &LISTS);
         logged.record_blocks(&[first, second]);
         assert_eq!(logged, direct);
 
         let mut reversed = TemporalMotionField::new(2, 2).expect("reversed field");
-        reversed.set_reference_metadata(true, (8, 8), &[Some(1), Some(2)]);
+        reversed.set_reference_metadata(true, (8, 8), &LISTS);
         reversed.record_blocks(&[second, first]);
         assert_ne!(reversed, direct);
     }
 
     #[test]
     fn non_inter_clear_record_resets_a_previously_stored_cell() {
-        let clear = TemporalMotionBlock::new(
-            0,
-            0,
-            2,
-            2,
-            2,
-            2,
-            0,
-            [None, None],
-            [MotionVector::ZERO; 2],
-            [None, None],
-        );
+        let clear = TemporalMotionBlock::clear([0, 0, 2, 2]);
         let mut cleared = TemporalMotionField::new(2, 2).expect("cleared field");
-        cleared.set_reference_metadata(true, (8, 8), &[Some(1), Some(2)]);
+        cleared.set_reference_metadata(true, (8, 8), &LISTS);
         cleared.record_block(block(1, MotionVector { row: 8, col: 16 }));
         cleared.record_block(clear);
 
         let mut untouched = TemporalMotionField::new(2, 2).expect("untouched field");
-        untouched.set_reference_metadata(true, (8, 8), &[Some(1), Some(2)]);
+        untouched.set_reference_metadata(true, (8, 8), &LISTS);
         assert_eq!(cleared, untouched);
     }
 

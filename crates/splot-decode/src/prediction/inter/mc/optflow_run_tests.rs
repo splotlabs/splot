@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use super::super::refinemv::{CENTRE_MARGIN, centre_ends_search, fullpel_areas};
 use super::super::tests::{frame_for, workspace_for};
 use super::*;
+use crate::prediction::inter::reference::ReferencePlanes;
 use crate::test_support::lcg_next as lcg;
 use splot_recon::{BitDepth, DecodedFrame, PixelFormat};
 
@@ -15,8 +17,8 @@ macro_rules! test_fns { ($(fn $n:ident() $b:block)*) => { $(#[test] fn $n() $b)*
 helpers! {
     fn mv(row: i32, col: i32) -> MotionVector { MotionVector { row, col } }
 
-    fn comp_block<T: ReconSample>(refs: &[DecodedFrame<T>; 2], rect: McBlockRect, mvs: [MotionVector; 2], filter: InterpolationFilter, blend: CompoundBlend) -> InterBlockParams<'_, T> {
-        InterBlockParams::compound_average(ReferenceSamples::settled(&refs[0]), ReferenceSamples::settled(&refs[1]), rect, mvs[0], mvs[1], filter, blend)
+    fn comp_block<T: ReconSample>(refs: &[DecodedFrame<T>; 2], rect: McBlockRect, mvs: [MotionVector; 2], filter: InterpolationFilter, blend: CompoundBlend) -> CompoundMcBlock<'_, T> {
+        CompoundMcBlock::new(refs.each_ref().map(ReferencePlanes::settled), rect, mvs, filter, blend)
     }
 
     fn reference<T: ReconSample>(bd: BitDepth, format: PixelFormat, (w, h): (usize, usize), seed: usize) -> DecodedFrame<T> {
@@ -29,7 +31,7 @@ helpers! {
     fn predict<T: ReconSample + Send>(refs: &[DecodedFrame<T>; 2], rect: McBlockRect, (cells, cols, unit): (&[MotionCell], usize, usize), (refine, merge, mask): (bool, bool, bool)) -> Vec<u16> {
         let info = refs[0].info();
         let block = comp_block(refs, rect, cells[0].base_mvs, InterpolationFilter::EightTap, CompoundBlend::average_with_implicit_mask(mask))
-            .with_refinemv(refine).with_optflow_distances((unit != 16).then_some([1, -1])).into_compound().unwrap();
+            .with_refinemv(refine).with_optflow((unit != 16).then_some([1, -1]), None);
         let mut ws = workspace_for::<T>(info.bit_depth(), info.pixel_format(), WIDTH, HEIGHT);
         let mut units = RefinedUnits::with_cells(cells.to_vec(), cols, unit, merge);
         crate::test_support::with_auto_backend!(b => predict_refined_block(b, &mut CurrentFrameSurface::Frame(&mut ws), &block, &mut units, ByteOffset::new(0))).unwrap();
@@ -55,7 +57,7 @@ helpers! {
         let cols = w / 8;
         let urect = |i: usize| McBlockRect::from_luma_rect(i % cols * 8, i / cols * 8, 8, 8);
         let block = comp_block(refs, urect(0), mvs[0], InterpolationFilter::EightTap, CompoundBlend::default())
-            .with_optflow_distances(Some([1, -1])).with_optflow_sad_threshold(threshold).with_refinemv(refine).with_refinemv_search(search).into_compound().unwrap();
+            .with_optflow(Some([1, -1]), threshold).with_refinemv(refine).with_refinemv_search(search);
         let mut ws = workspace_for::<T>(info.bit_depth(), PixelFormat::Yuv420, w, h);
         let (sink, offset) = (CurrentFrameSurface::Frame(&mut ws), ByteOffset::new(0));
         let run = || {
@@ -66,11 +68,16 @@ helpers! {
         let grid = pool.map_or_else(run, |p| p.install(run));
         let expected: Vec<MotionCell> = (0..mvs.len()).map(|i| {
             let mut unit = block;
-            (unit.rect, unit.mv0, unit.mv1, unit.has_chroma) = (urect(i), mvs[i][0], mvs[i][1], false);
-            let mut luma = LumaReference::pair(sink.info(), &unit, offset);
+            (unit.rect, unit.mvs, unit.has_chroma) = (urect(i), mvs[i], false);
+            let at = [unit.rect.luma_x, unit.rect.luma_y].map(|v| v as i32);
+            let luma = LumaReference::pair(sink.info(), &unit, offset);
             crate::test_support::with_auto_backend!(b => {
-                super::super::refinemv::tip_refinemv_optflow_motion_cell(b, &unit, (unit.rect, [unit.mv0, unit.mv1]), &mut super::super::TipSearchScratch::default(), &mut luma, &mut Default::default())
-            }).unwrap().map_or_else(|| crate::test_support::with_auto_backend!(b => tip_unit_motion_cell(b, &sink, &unit, (unit.rect, [unit.mv0, unit.mv1]), &mut luma)), Ok).unwrap()
+                let mut sums = OptflowSums::default();
+                let found = super::super::refinemv::tip_refinemv_optflow_motion_cell(b, &unit, (at, mvs[i]), &mut super::super::TipSearchScratch::default(), &luma, &mut Default::default(), (&mut sums, 0)).unwrap();
+                let (mvs, solve) = found.unwrap_or_else(|| tip_unit_motion_cell(b, &unit, (at, mvs[i]), &luma, (&mut sums, 0)).unwrap());
+                let solved = splot_recon::solve_optflow_units_with(b, &sums, [1, -1]);
+                if solve { MotionCell::from_optflow(mvs, splot_recon::optflow_unit_delta(&solved, 0)) } else { MotionCell::from_refinemv(mvs) }
+            })
         }).collect();
         assert_eq!(grid.cells, expected);
         let fullpel = mvs.iter().any(|&v| super::super::refinemv::fullpel_candidates(v));
@@ -103,7 +110,7 @@ test_fns! {
                     let cols = rect.luma_w / unit;
                     let ucells = vec![cell; cols * (rect.luma_h / unit)];
                     assert_eq!(predict(&refs, rect, (&ucells, cols, unit), (refine, true, false)), predict(&refs, rect, (&ucells, cols, unit), (refine, false, false)));
-                    let block = comp_block(&refs, rect, cand, InterpolationFilter::EightTap, CompoundBlend::default()).into_compound().unwrap();
+                    let block = comp_block(&refs, rect, cand, InterpolationFilter::EightTap, CompoundBlend::default());
                     let pred = super::super::compound_subpel_plane(&block, PlaneId::Y, 0, 0, ByteOffset::new(0)).unwrap();
                     let rslice = if refine { (core::slice::from_ref(&cand), 0, 16) } else { (&[][..], 0, 0) };
                     let params = uniform_fullpel_params(&pred, &ucells, rslice, (0, 0), (bd, InterpolationFilter::EightTap, (unit == 8).then_some((8, 8))), (false, CWP_EQUAL, (WIDTH, HEIGHT)));
@@ -126,12 +133,14 @@ test_fns! {
             let info = refs[0].info();
             for (unit, x, y) in [(16, 24, 8), (8, 16, 8), (16, 0, 0)] {
                 for cands in [[mv(0, 0); 2], [mv(8, -16), mv(-8, 16)], [mv(3, 0), mv(0, 0)], [mv(-64, 0), mv(64, 0)]] {
-                    let block = comp_block(&refs, McBlockRect::from_luma_rect(x, y, unit, unit), cands, InterpolationFilter::EightTap, CompoundBlend::default()).into_compound().unwrap();
-                    let rect = McBlockRect::from_luma_rect(x, y, unit + 8, unit + 8);
-                    let mut luma = LumaReference::pair(info, &block, ByteOffset::new(0));
-                    let ends = crate::test_support::with_auto_backend!(b => fullpel_center_ends_search(b, &mut luma, rect, cands)).unwrap();
+                    let block = comp_block(&refs, McBlockRect::from_luma_rect(x, y, unit, unit), cands, InterpolationFilter::EightTap, CompoundBlend::default());
+                    let (at, size) = ([x as i32, y as i32], [unit; 2]);
+                    let area = (at, [unit + 8; 2]);
+                    let luma = LumaReference::pair(info, &block, ByteOffset::new(0));
+                    let ends = fullpel_areas(&luma, at, size, cands, CENTRE_MARGIN)
+                        .map(|areas| crate::test_support::with_auto_backend!(b => centre_ends_search(b, areas, size, BitDepth::Eight)));
                     let mut windows = [[0u8; 24 * 24]; 2];
-                    crate::test_support::with_auto_backend!(b => search_windows(b, &mut luma, rect, cands, true, windows.each_mut())).unwrap();
+                    crate::test_support::with_auto_backend!(b => search_windows(b, &luma, area, cands, true, windows.each_mut())).unwrap();
                     if cands.iter().any(|v| (v.row | v.col) & 7 != 0) { assert_eq!(ends, None); continue; }
                     let Some(ends) = ends else { continue };
                     let (stride, sad_h) = (unit + 8, unit + 4);
@@ -164,7 +173,7 @@ test_fns! {
             for iter in 0..16 {
                 let refs = noisy_ramps::<T>(bd, (WIDTH, HEIGHT), [0, 1, 3, 9][iter % 4], |_| true, &mut s);
                 let mvs = repeated(count, &mut s);
-                check_tip_grid(&refs, &mvs, ([None, Some(6), Some(40)][iter % 3], iter % 4 != 3, iter % 2 == 0), None);
+                check_tip_grid(&refs, &mvs[..count - iter % 8], ([None, Some(6), Some(40)][iter % 3], iter % 4 != 3, iter % 2 == 0), None);
             }
         }
         check::<u8>(BitDepth::Eight, 5);
@@ -190,7 +199,7 @@ test_fns! {
                 let planes = [(w, h), (w + 48, h + 48)].map(|sz| {
                     let refs = [13, 29].map(|s| mk_frame(sz, s));
                     let block = comp_block(&refs, rect, cands[0], InterpolationFilter::EightTapSharp, CompoundBlend::default())
-                        .with_optflow_distances(optflow).with_optflow_sad_threshold(optflow.map(|_| 6)).with_refinemv(true).into_compound().unwrap();
+                        .with_optflow(optflow, optflow.map(|_| 6)).with_refinemv(true);
                     let mut ws = workspace_for::<T>(bd, format, sz.0, sz.1);
                     let mut sink = CurrentFrameSurface::Frame(&mut ws);
                     let (mut units, mut mvs, grid, off) = (TipUnits::default(), cands.clone(), (cols, unit), ByteOffset::new(0));
@@ -223,12 +232,9 @@ fn check_mixed_tip<T: ReconSample + Eq + core::fmt::Debug>(bd: BitDepth, format:
         InterpolationFilter::EightTapSharp,
         CompoundBlend::average_with_implicit_mask(true),
     )
-    .with_optflow_distances(Some([1, -1]))
-    .with_optflow_sad_threshold(Some(16_384))
+    .with_optflow(Some([1, -1]), Some(16_384))
     .with_refinemv(true)
-    .with_refinemv_search(false)
-    .into_compound()
-    .unwrap();
+    .with_refinemv_search(false);
     let mut units = TipUnits::default();
     let mut candidates = vec![zero; WIDTH * HEIGHT / 64];
     candidates[9] = [mv(0, -16), mv(0, 16)];

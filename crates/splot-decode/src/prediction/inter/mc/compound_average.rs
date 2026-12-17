@@ -18,7 +18,7 @@ mc_fns! {
     pub(super) fn predict_translational_direct[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, offset: ByteOffset) -> Result<bool> => {
         let CompoundBlend::Average { implicit_mask, cwp_weight } = block.blend else { return Ok(false); };
         if block.sub8x8_chroma || block.warp_params.iter().any(Option::is_some) { return Ok(false); }
-        let scaled = [block.reference0, block.reference1].iter().any(|r| r.scaling(PlaneId::Y).is_scaled());
+        let scaled = block.references.iter().any(|r| r.scaling(PlaneId::Y).is_scaled());
         let done = if scaled {
             [false; 2]
         } else {
@@ -32,10 +32,10 @@ mc_fns! {
     };
 
     fn predict_unscaled[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, (implicit_mask, cwp_weight): (bool, i16), offset: ByteOffset) -> Result<Option<[bool; 2]>> => {
-        let (info, refs) = (sink.info(), [block.reference0, block.reference1]);
+        let (info, refs) = (sink.info(), block.references);
         let frame = info.storage_luma_size();
         let puts = |plane: PlaneId, sub: (u32, u32)| -> Option<[UnscaledPut; 2]> {
-            Some([unscaled_put(block.rect, plane, sub, block.mv0, refs[0])?, unscaled_put(block.rect, plane, sub, block.mv1, refs[1])?])
+            Some([unscaled_put(block.rect, plane, sub, block.mvs[0], refs[0])?, unscaled_put(block.rect, plane, sub, block.mvs[1], refs[1])?])
         };
         let uniform = |puts: &[UnscaledPut; 2], (sx, sy): (u32, u32)| {
             if !implicit_mask || cwp_weight != CWP_EQUAL { return true; }
@@ -53,10 +53,7 @@ mc_fns! {
         let views = [luma_view(refs[0], luma[0], offset)?, luma_view(refs[1], luma[1], offset)?];
         let cviews = |p| Some([refs[0].settled_plane_view(p)?, refs[1].settled_plane_view(p)?]);
         let chroma = chroma.and_then(|p| Some(([cviews(PlaneId::U)?, cviews(PlaneId::V)?], p)));
-        Ok(Some(subpel_compound_block_with(
-            backend, sink, block.interp, cwp_weight, ([&views[0], &views[1]], luma),
-            chroma.as_ref().map(|([u, v], p)| ([[&u[0], &u[1]], [&v[0], &v[1]]], *p)),
-        )))
+        Ok(Some(subpel_compound_block_with(backend, sink, block.interp, cwp_weight, (views, luma), chroma)))
     };
 
     fn predict_planes[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, (implicit_mask, cwp_weight): (bool, i16), done: [bool; 2], offset: ByteOffset) -> Result<bool> => {
@@ -76,7 +73,7 @@ mc_fns! {
         if translations.iter().flatten().any(|(p, t, _)| sink.rect_mut(*p, *t).is_none()) { return Ok(false); }
         for (plane, target, tr) in translations.into_iter().flatten() {
             sink.with_contiguous_rect_mut(plane, target, |out, stride| {
-                predict_compound_average_into(backend, &tr.plane, &tr.params, cwp_weight, None, None, out, stride)
+                predict_compound_average_into(backend, tr.plane.views, &tr.params, cwp_weight, None, None, out, stride)
             })?;
         }
         Ok(true)

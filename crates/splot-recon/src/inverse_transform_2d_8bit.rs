@@ -292,12 +292,13 @@ impl InverseTransformAdd {
         log2_width: u32,
         log2_height: u32,
         use_ddt: bool,
-    ) -> Option<Self> {
-        *FUSED
+    ) -> Option<&'static Self> {
+        FUSED
             .get(log2_width.wrapping_sub(2) as usize)?
             .get(log2_height.wrapping_sub(2) as usize)?
             .get(plane_tx_type)?
             .get(usize::from(use_ddt))?
+            .as_ref()
     }
 
     const fn resolve(
@@ -378,9 +379,10 @@ impl InverseTransformAdd {
     }
 
     /// Adds the transform of `coeffs` at `bit_depth` to the block at the start of `dst`, whose rows are `stride` apart, using `backend`.
-    #[inline]
+    #[expect(clippy::inline_always, reason = "measured: once per transform block")]
+    #[inline(always)]
     pub fn add_with<T: ReconSample>(
-        self,
+        &self,
         backend: SimdBackend,
         coeffs: &[i32],
         (dequant, bit_depth): (Option<FlatDequant>, BitDepth),
@@ -393,9 +395,13 @@ impl InverseTransformAdd {
             return false;
         }
         #[cfg(target_arch = "x86_64")]
-        if let (Some(token), Some(dst)) = (backend.avx2_token(), T::u16_slice_mut(&mut *dst)) {
+        let avx2 = backend
+            .avx2_token()
+            .filter(|_| coeffs.len().is_multiple_of(w));
+        #[cfg(target_arch = "x86_64")]
+        if let (Some(token), Some(dst)) = (avx2, T::u16_slice_mut(&mut *dst)) {
             let block = (dst, stride, bit_depth);
-            if avx2::transform_words(token, &self, dequant, coeffs, false, block, &mut scratch[0]) {
+            if avx2::transform_words(token, self, dequant, coeffs, false, block, &mut scratch[0]) {
                 return true;
             }
         }
@@ -412,11 +418,11 @@ impl InverseTransformAdd {
                 return true;
             }
             let (input, block) = ((coeffs, w, dequant), (words, stride, bit_depth));
-            let Err(coded) = neon::add_words(token, self, input, block, &mut scratch[1]) else {
+            let Err(coded) = neon::add_words(token, *self, input, block, &mut scratch[1]) else {
                 return true;
             };
             if coded > 0 {
-                neon::wide_rows(token, self, coded, scratch, bit_depth);
+                neon::wide_rows(token, *self, coded, scratch, bit_depth);
             }
             let t = self.transform8(dequant, bit_depth);
             return self.run_add(backend, t, (coeffs, w, coded > 0), dst, stride, scratch);
@@ -432,20 +438,22 @@ impl InverseTransformAdd {
             );
         };
         #[cfg(target_arch = "x86_64")]
-        if let Some(token) = backend.avx2_token() {
+        if let Some(token) = avx2 {
             let sink = avx2::Sink::Add { dst, stride };
-            avx2::transform(token, &self, dequant, coeffs, false, sink, &mut scratch[0]);
+            avx2::transform(token, self, dequant, coeffs, false, sink, &mut scratch[0]);
             return true;
         }
         #[cfg(target_arch = "aarch64")]
         if let Some(token) = backend.neon_token() {
             match coeffs {
                 [] => {}
-                &[dc] if self.flat => neon::add_flat(token, self, (dc, dequant), (dst, stride)),
-                _ if w * h <= 32 => neon::add_small(token, self, (coeffs, dequant), (dst, stride)),
+                [dc, rest @ ..] if self.flat && rest.len() < w && rest.iter().all(|&c| c == 0) => {
+                    neon::add_flat(token, *self, (*dc, dequant), (dst, stride));
+                }
+                _ if w * h <= 32 => neon::add_small(token, *self, (coeffs, dequant), (dst, stride)),
                 _ => neon::add(
                     token,
-                    self,
+                    *self,
                     (coeffs, w, dequant),
                     (dst, stride),
                     &mut scratch[0],
@@ -467,7 +475,7 @@ impl InverseTransformAdd {
     #[expect(clippy::too_many_arguments)]
     #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn add_secondary_quant_with<T: ReconSample>(
-        self,
+        &self,
         backend: SimdBackend,
         kernels: crate::KernelSelection,
         (quantizers, secondary): ((u32, u32, u32), &SecondaryInverseTransform),
@@ -495,15 +503,7 @@ impl InverseTransformAdd {
                 && self.row != InverseTransform2dDim::Identity
             {
                 let sink = avx2::Sink::Add { dst, stride };
-                avx2::transform(
-                    token,
-                    &self,
-                    None,
-                    &rows[..len],
-                    true,
-                    sink,
-                    &mut scratch[0],
-                );
+                avx2::transform(token, self, None, &rows[..len], true, sink, &mut scratch[0]);
                 return Ok(true);
             }
             #[cfg(target_arch = "x86_64")]
@@ -513,7 +513,7 @@ impl InverseTransformAdd {
                 let block = (dst, stride, bit_depth);
                 if avx2::transform_words(
                     token,
-                    &self,
+                    self,
                     None,
                     &rows[..len],
                     true,
@@ -529,7 +529,13 @@ impl InverseTransformAdd {
             {
                 if len > 0 {
                     let scratch = &mut scratch[0];
-                    neon::add(token, self, (&rows[..len], 8, None), (dst, stride), scratch);
+                    neon::add(
+                        token,
+                        *self,
+                        (&rows[..len], 8, None),
+                        (dst, stride),
+                        scratch,
+                    );
                 }
                 return Ok(true);
             }
@@ -538,11 +544,12 @@ impl InverseTransformAdd {
             if let (Some(token), Some(words)) = (backend.neon_token(), T::u16_slice_mut(&mut *dst))
             {
                 let (input, block) = ((&rows[..len], 8, None), (words, stride, bit_depth));
-                let Err(coded) = neon::add_words(token, self, input, block, &mut scratch[1]) else {
+                let Err(coded) = neon::add_words(token, *self, input, block, &mut scratch[1])
+                else {
                     return Ok(true);
                 };
                 if coded > 0 {
-                    neon::wide_rows(token, self, coded, scratch, bit_depth);
+                    neon::wide_rows(token, *self, coded, scratch, bit_depth);
                 }
                 let input = (&rows[..len], 8, coded > 0);
                 return Ok(self.run_add(backend, t, input, dst, stride, scratch));
@@ -633,7 +640,7 @@ impl InverseTransformAdd {
     /// The constant residual at `bit_depth` of a `DCT_DCT` block whose only nonzero coefficient is the first of `coeffs` (as `Self::add_with` takes them), or `None` when the block's residual is not constant.
     #[inline]
     #[must_use]
-    pub fn flat_residual(
+    pub(crate) fn flat_residual(
         &self,
         coeffs: &[i32],
         dequant: Option<FlatDequant>,
@@ -643,7 +650,7 @@ impl InverseTransformAdd {
             return None;
         }
         let (&dc, rest) = coeffs.split_first()?;
-        if rest.len() >= self.w() || rest.iter().any(|&coeff| coeff != 0) {
+        if rest.len() >= self.w() || rest.iter().fold(0, |bits, &coeff| bits | coeff) != 0 {
             return None;
         }
         let dc = dequant.map_or(dc, |dq| {

@@ -4,7 +4,7 @@
 //! Eight-bit unscaled § 7.13.3.18 interpolation in byte lanes.
 
 use super::block::{self, Block, Sink, Taps, Window, is_cell};
-use super::cell::{Cell, Plane, Written};
+use super::cell::{Cell, Plane, Shape, Written};
 use crate::PlaneSlice;
 use crate::format::ReconSample;
 use fearless_simd::{Simd, SimdBase, i16x8};
@@ -351,7 +351,7 @@ pub(super) fn compound_windows(
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
     if let Some(t) = backend.avx2_token() {
-        return avx2::compound_windows(t, views, windows, bounds, forward, output, stride);
+        return avx2::cell::compound_windows(t, views, windows, bounds, forward, output, stride);
     }
     #[cfg(target_arch = "aarch64")]
     if let Some(t) = backend.neon_token() {
@@ -364,13 +364,13 @@ pub(super) fn compound_windows(
 pub(super) fn program(
     backend: SimdBackend,
     planes: &mut [Option<Plane<'_, '_, u8>>; 2],
-    shape: (usize, usize),
+    shape: &Shape,
     cells: &[Cell],
     clip: (i32, u16),
 ) -> Written {
     #[cfg(target_arch = "x86_64")]
     if let Some(t) = backend.avx2_token() {
-        return avx2::program(t, planes, shape, cells, clip);
+        return avx2::cell::program(t, planes, shape, cells, clip);
     }
     #[cfg(target_arch = "aarch64")]
     if let Some(t) = backend.neon_token() {

@@ -481,7 +481,7 @@ test_fns! {
         record_single(&mut g_tp, (3, 5, 1, 1), 0, true, heavy_mv, true);
         let mut src = TemporalMotionField::new(MI_DIM, MI_DIM).unwrap();
         src.set_reference_metadata(true, (MI_DIM * 4, MI_DIM * 4), &[Some(0)]);
-        src.record_block(TemporalMotionBlock::new(4, 4, 2, 2, MI_DIM, MI_DIM, 2, [Some(0), None], [heavy_mv, MotionVector::ZERO], [None, None]));
+        src.record_block(TemporalMotionBlock::new([4, 4, 2, 2], TemporalRefs::new(2, [Some(StoredRef::new(0, &[Some(0)])), None]).stored([heavy_mv, MotionVector::ZERO])));
         let mut other = TemporalMotionField::new(MI_DIM, MI_DIM).unwrap();
         other.set_reference_metadata(true, (MI_DIM * 4, MI_DIM * 4), &[]);
         let t_dup = TemporalMvContext::from_references((MI_DIM, MI_DIM), 2, proj_cfg(MI_DIM), &[0, 1], &[true, true], &[1, 3], &[Some(Arc::new(src)), Some(Arc::new(other))]).unwrap();
@@ -502,9 +502,10 @@ test_fns! {
             let pair = MvBlockContext { ref_frame1: Some(1), ..block };
             for values in [[0; 7], [1, 2, 2, 3, 0, 0, 4], [1, 2, 2, 1, 3, 4, 2]] {
                 let mut grid = NeighbourMvGrid::new(48, 48).unwrap();
-                for (probe, n) in mv_stack_spatial_probes(&block).into_iter().zip(values) {
-                    if let Some(probe) = probe && n != 0 {
-                        let (r, c, _) = probe.adjusted_target(&block);
+                let (rows, cols, enabled) = mv_stack_spatial_probes(&block);
+                for (i, n) in values.into_iter().enumerate() {
+                    if enabled >> i & 1 != 0 && n != 0 {
+                        let (r, c, _) = RelativeProbe::new(rows[i], cols[i]).adjusted_target(&block);
                         CompRec { rect: (r as usize, c as usize, 1, 1), mvs: [mk(n); 2], ..CompRec::default() }.record(&mut grid);
                     }
                 }

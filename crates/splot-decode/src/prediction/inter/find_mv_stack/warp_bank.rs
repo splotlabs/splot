@@ -6,9 +6,9 @@
 use splot_recon::IDENTITY_WARP_PARAMS;
 
 use super::{
-    MAX_WARP_REF_CANDIDATES, MvBlockContext, NeighbourMvGrid, ProbedLeaf, bank_ring_update,
-    generate_points_from_corners, mv_stack_spatial_probes, seed_walk_from_row_above, superblock_of,
-    visit_mv_stack_column,
+    LeafRecord, MAX_WARP_REF_CANDIDATES, MvBlockContext, NeighbourMvGrid, RelativeProbe,
+    bank_ring_update, generate_points_from_corners, mv_stack_spatial_probes, probed_leaf,
+    seed_walk_from_row_above, superblock_of,
 };
 
 const WARP_PARAM_BANK_SIZE: usize = 4;
@@ -84,15 +84,15 @@ impl WarpParamBank {
             let mut warp = WarpParamStack::new();
             generate_points_from_corners(grid, block, &mut warp);
             if warp.num_found > index { return warp.slots[index]; }
-            for probe in mv_stack_spatial_probes(block).into_iter().flatten() {
-                let (row, col, _) = probe.adjusted_target(block);
-                if let Some(leaf) = grid.probe(row, col) {
-                    warp.insert_neighbour(block.ref_frame0, leaf);
+            let (origin, (rows, cols, enabled)) = (grid.probe_origin(block), mv_stack_spatial_probes(block));
+            for i in (0..9).filter(|i| enabled >> i & 1 != 0) {
+                if let Some(leaf) = probed_leaf(grid, block, origin, RelativeProbe::new(rows[i], cols[i]), i >= 7) {
+                    warp.insert_neighbour(block.ref_frame0, grid, leaf);
                     if warp.num_found > index { return warp.slots[index]; }
                 }
             }
-            visit_mv_stack_column(grid, block, -3, |_, leaf| warp.insert_neighbour(block.ref_frame0, leaf));
-            if warp.num_found <= index { self.fill(block.ref_frame0, &mut warp); warp.insert(global); }
+            self.fill(block.ref_frame0, &mut warp);
+            warp.insert(global);
             warp.slots[index]
         };
     }
@@ -105,9 +105,9 @@ impl WarpParamStack {
         pub(super) fn insert(&mut self, params: [i32; 6]) => {
             if self.num_found < MAX_WARP_REF_CANDIDATES { self.slots[self.num_found] = params; self.num_found += 1; }
         };
-        pub(super) fn insert_neighbour(&mut self, reference: i8, leaf: ProbedLeaf<'_>) => {
-            let f = leaf.flags();
-            if f.is_inter() && f.is_warp() && f.ref_frame0() == reference && let Some(p) = leaf.stored_warp() { self.insert(p); }
+        pub(super) fn insert_neighbour(&mut self, reference: i8, grid: &NeighbourMvGrid, leaf: &LeafRecord) => {
+            let f = leaf.flags;
+            if f.is_inter() && f.is_warp() && f.ref_frame0() == reference && let Some(p) = grid.stored_warp(leaf) { self.insert(p); }
         };
     }
 }

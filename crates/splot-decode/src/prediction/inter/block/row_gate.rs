@@ -57,7 +57,7 @@ impl<'a> RowReferenceGate<'a> {
         pub(super) fn bounds_for_row(&self, row: &ReconRow) -> RowReferenceBounds => {
             let mut bounds = RowReferenceBounds::default();
             if self.is_ready() { return bounds; }
-            for slot in &row.slots { if let super::tile::LeafSlot::Inter(command) = slot { self.note_block(command, &mut bounds); } }
+            for slot in &row.slots { if let super::tile::LeafSlot::Inter(command) = slot && command.is_resolved() { self.note_block(command, &mut bounds); } }
             bounds
         };
         fn note_block(&self, command: &InterReconCommand, bounds: &mut RowReferenceBounds) => {

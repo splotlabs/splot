@@ -409,13 +409,10 @@ test_fns! {
         progress.begin(&[(0, 4)]).unwrap();
         progress.publish(0);
         reference.put(slot0, slot2).unwrap();
-        let (r0, r1) = inter::hold_reference_pair(&reference, 0, None).unwrap();
-        let info = frame.info();
-        let scalings = inter::mv_scaling::PlaneScaling::of_reference_planes(info, info.coded_luma_size());
-        let held = inter::HeldInterBlockReferences { reference0: r0.samples(&scalings), reference1: r1.unwrap_or(r0).samples(&scalings), compound: false };
+        let held = inter::hold_reference_slot(&reference, 0).unwrap();
         drop((writer, writer2));
         assert!(reference.slot(0).and_then(RefFrameSlot::hold_samples).is_none());
-        assert_eq!(held.reference0_samples().info(), info);
+        assert_eq!(held.info(), frame.info());
 
         let failed = inter::FrameCdfHandle::pending();
         failed.fail();

@@ -56,7 +56,7 @@ use splot_decode::codec_shared::tile_payload::partition_traversal::{
     ChromaRefGeometry, DecodeBlockFrontier, ROOT_HAS_CHROMA, SdpPartitionState,
     TilePartitionBounds, TilePartitionCall, TilePartitionFrameFacts, call_in_frame, child_calls,
     decode_block_frontier, decode_block_part, is_intra_sdp_shared_root, partition_allowed_input,
-    partition_context_inputs, updated_chroma_offset, valid_subsize,
+    partition_context_error, partition_context_inputs, updated_chroma_offset, valid_subsize,
 };
 use splot_decode::codec_shared::tile_payload::tile_frontier::minimal_partition_frame_facts;
 
@@ -1119,6 +1119,7 @@ impl IntraTileSyntax {
             .map_err(rule("partition context"))?;
         let (partition_context, square_context) =
             partition_context_inputs(node.0, self.bounds, &self.mi_sizes)
+                .ok_or_else(|| partition_context_error(node.0))
                 .map_err(rule("partition context"))?;
         let input = options
             .facts

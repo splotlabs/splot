@@ -20,7 +20,7 @@ inter_fns! {
             cmd.record_transforms(context.arena, evidence, frontier, &coeff_ctx(cmd.qindex(), cmd.segment_id()));
         }
         let residual = match entry.slot(context.sink.slots) {
-            Some(LeafSlot::PendingInter(cmd)) => {
+            Some(LeafSlot::Inter(cmd)) => {
                 if evidence.wants_blocks() {
                     evidence.record_block(frontier, context.evidence_parent, cmd.segment_id, cmd.qindex, cmd.prediction(context.sink.core, &context.sink.params.ref_facts));
                 }

@@ -990,7 +990,7 @@ impl IntraTileSyntax {
         let motion = self
             .inter
             .as_ref()
-            .map(|inter| inter.tile.temporal_records())
+            .map(|inter| inter.tile.temporal_records(self.backend))
             .unwrap_or_default();
         let segment_ids = self.segments.map(|segments| segments.ids);
         let frame = self.recon.workspace.freeze().map_err(rule("frame"))?;
