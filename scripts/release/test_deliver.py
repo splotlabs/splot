@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+import base64
 import hashlib
 import io
 import json
@@ -51,6 +52,147 @@ class ReleaseWorkflowTest(unittest.TestCase):
             "      RELEASE_PLZ_APP_PRIVATE_KEY: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}",
             delivery,
         )
+
+
+class ReleaseConfigTest(unittest.TestCase):
+    def test_checked_in_release_config_passes_delivery(self):
+        deliver.check_release_config("HEAD")
+
+    def test_parser_bootstrap_requires_inherited_private_package(self):
+        config = """[workspace]
+git_only = true
+release_always = false
+git_tag_name = "v{{ version }}"
+git_tag_enable = false
+git_release_enable = false
+[[package]]
+name = "splot-cli"
+git_tag_enable = true
+[[package]]
+name = "splot-parser"
+git_only = false
+"""
+        root = """[workspace]
+members = ["crates/splot-parser"]
+[workspace.package]
+version = "0.10.0"
+publish = false
+"""
+        parser = """[package]
+name = "splot-parser"
+publish.workspace = true
+version.workspace = true
+"""
+        files = {
+            f"{SHA}:release-plz.toml": config,
+            f"{SHA}:Cargo.toml": root,
+            f"{SHA}:crates/splot-parser/Cargo.toml": parser,
+        }
+        with patch.object(deliver, "git", side_effect=lambda op, path: files[path]):
+            deliver.check_release_config(SHA)
+            for path, old, new in (
+                ("release-plz.toml", "splot-parser", "another-package"),
+                ("release-plz.toml", "git_only = false", "git_only = false\ngit_tag_enable = true"),
+                ("release-plz.toml", "git_only = false", "git_only = false\ngit_release_enable = true"),
+                ("Cargo.toml", "publish = false", "publish = true"),
+                ("Cargo.toml", "0.10.0", "0.11.0"),
+                ("crates/splot-parser/Cargo.toml", "publish.workspace = true", "publish = true"),
+                ("crates/splot-parser/Cargo.toml", "publish.workspace = true", ""),
+            ):
+                key = f"{SHA}:{path}"
+                with self.subTest(path=path, new=new), patch.dict(files, {key: files[key].replace(old, new)}):
+                    with self.assertRaises(SystemExit):
+                        deliver.check_release_config(SHA)
+
+
+class RecoveryTest(unittest.TestCase):
+    def setUp(self):
+        repo = "fixture/splot"
+        self.head = "c" * 40
+        self.pr = {
+            "number": 2, "user": {"login": "automation[bot]"},
+            "head": {"repo": {"full_name": repo}, "ref": "release-plz-test", "sha": self.head},
+            "base": {"repo": {"full_name": repo}, "ref": "main"},
+            "merged_at": "2026-12-03T07:25:06Z", "merged_by": {"type": "User"}, "merge_commit_sha": SHA,
+        }
+        self.env = {
+            "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_SHA": "d" * 40, "GITHUB_REPOSITORY": repo,
+            "RELEASE_APP_SLUG": "automation", "RELEASE_PR": "2", "RELEASE_TAG": TAG,
+            "CREATE_MISSING_TAG": "true", "RELEASE_PLZ": "/bin/release-plz", "RELEASE_SUPERSEDED_TAGS": "",
+        }
+        self.enterContext(patch.dict(os.environ, self.env))
+        self.tags = {}
+        self.releases = []
+        self.enterContext(patch.object(deliver, "tags", return_value=self.tags))
+        self.enterContext(patch.object(deliver, "releases", return_value=self.releases))
+        self.enterContext(patch.object(deliver, "api", side_effect=lambda path: {
+            "pulls/2": self.pr,
+            f"contents/CHANGELOG.md?ref={self.head}": {"content": base64.b64encode(NOTES.encode())},
+        }[path]))
+        self.versions = {SHA: TAG[1:], f"{SHA}^": "0.1.0", "origin/main": TAG[1:]}
+        self.enterContext(patch.object(deliver, "version_at", side_effect=self.versions.__getitem__))
+        self.git = self.enterContext(patch.object(deliver, "git", side_effect=lambda *args: {
+            ("show", "-s", "--format=%P", SHA): "e" * 40,
+            ("show", f"{SHA}:CHANGELOG.md"): NOTES,
+            ("-C", "tag-source", "rev-parse", "HEAD"): SHA,
+        }[args]))
+        self.enterContext(patch.object(deliver.subprocess, "run")).return_value.returncode = 0
+        self.config = self.enterContext(patch.object(deliver, "check_release_config"))
+        self.ci = self.enterContext(patch.object(deliver, "check_ci"))
+        self.output = self.enterContext(patch.object(deliver, "output"))
+
+    def test_missing_tag_checks_original_merge_and_runs_in_verified_checkout(self):
+        deliver.find_candidate()
+        self.config.assert_called_once_with(SHA)
+        self.ci.assert_called_once_with(SHA, self.pr, wait=True)
+        self.output.assert_any_call("sha", SHA)
+        self.output.assert_any_call("create_tag", "true")
+        os.environ["CREATE_TAG"] = "true"
+
+        def release(command, *, cwd, text):
+            self.assertEqual(cwd, "tag-source")
+            self.assertEqual(command[:2], [self.env["RELEASE_PLZ"], "release"])
+            self.tags[TAG] = SHA
+            return json.dumps({"releases": [{"package_name": "splot-cli", "version": TAG[1:], "tag": TAG}]})
+
+        with patch.object(deliver.subprocess, "check_output", side_effect=release) as tool:
+            deliver.create_tag(TAG, SHA)
+            with self.assertRaisesRegex(SystemExit, "already exists"):
+                deliver.create_tag(TAG, SHA)
+            tool.assert_called_once()
+
+    def test_manual_recovery_requires_existing_tag_by_default(self):
+        del os.environ["CREATE_MISSING_TAG"]
+        with self.assertRaisesRegex(SystemExit, "must resolve"):
+            deliver.find_candidate()
+        self.tags[TAG] = SHA
+        deliver.find_candidate()
+        self.output.assert_any_call("create_tag", "false")
+        os.environ["CREATE_TAG"] = "false"
+        with patch.object(deliver.subprocess, "check_output") as tool:
+            deliver.create_tag(TAG, SHA)
+            tool.assert_not_called()
+
+    def test_reject_conflicts_and_failed_ci_before_tag_creation(self):
+        self.tags[TAG] = SHA
+        with self.assertRaisesRegex(SystemExit, "already exists"):
+            deliver.find_candidate()
+        self.tags.clear()
+        self.releases.append({"tag_name": TAG, "draft": True})
+        with self.assertRaisesRegex(SystemExit, "already exists"):
+            deliver.find_candidate()
+        self.releases.clear()
+        self.versions["origin/main"] = "0.2.0"
+        with self.assertRaisesRegex(SystemExit, "current product version"):
+            deliver.find_candidate()
+        self.versions["origin/main"] = TAG[1:]
+        self.ci.side_effect = SystemExit("CI failed")
+        with self.assertRaisesRegex(SystemExit, "CI failed"):
+            deliver.find_candidate()
+        self.output.assert_not_called()
+        os.environ["CREATE_TAG"] = "true"
+        with self.assertRaisesRegex(SystemExit, "verified merge SHA"):
+            deliver.create_tag(TAG, self.env["GITHUB_SHA"])
 
 
 class ReleaseCiTest(unittest.TestCase):
