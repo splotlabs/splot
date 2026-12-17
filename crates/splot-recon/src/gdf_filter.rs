@@ -763,21 +763,21 @@ impl<S: Simd> RowPairs<S> for Rough {
 
 type HalfSums<S> = [i32x8<S>; 3];
 
-#[inline(never)]
-fn rough_half<S: Simd, const HALF: usize, const CLIP: bool, const COMB: bool>(
+fn rough_half<S: Simd, const CLIP: bool, const COMB: bool>(
     simd: S,
     window: &TiledWindow<'_>,
-    (index, odd): (u8x16<S>, mask16x8<S>),
+    (index, odd, start): (u8x16<S>, mask16x8<S>, usize),
     init: &HalfSums<S>,
     (pos, params): (&mut [[u16; 16]; 2], &GdfSymParams),
 ) {
     splot_core::in_scope!(simd, {
+        let half = &window.0[start..start + TILE_SPAN - 8];
         let mut sums = [*init, *init];
         let load = {
             #[inline(always)]
             |row: usize, col: usize| -> i16x8<S> {
-                let row = window.row(row);
-                u16x8::from_slice(simd, &row[col + 8 * HALF..col + 8 * HALF + 8]).bitcast()
+                let at = row * TILE_STRIDE + col;
+                u16x8::from_slice(simd, &half[at..at + 8]).bitcast()
             }
         };
         let lookup = {
@@ -847,7 +847,7 @@ fn rough_half<S: Simd, const HALF: usize, const CLIP: bool, const COMB: bool>(
         }
         taps!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17);
         for (sums, pos) in sums.into_iter().zip(pos) {
-            rough_index(simd, sums, odd, params).store_slice(&mut pos[8 * HALF..8 * HALF + 8]);
+            rough_index(simd, sums, odd, params).store_slice(&mut pos[start..start + 8]);
         }
     });
 }
@@ -912,10 +912,10 @@ fn rough_rows<S: Simd>(
         let mut pos = [[0; 16]; 2];
         macro_rules! halves {
             ($($half:literal)*, $clip:literal, $comb:literal, $sums:expr) => {{
-                $(rough_half::<S, $half, $clip, $comb>(
+                $(rough_half::<S, $clip, $comb>(
                     simd,
                     window,
-                    (index[$half], parity[$half]),
+                    (index[$half], parity[$half], 8 * $half),
                     &init($half, $sums),
                     (&mut pos, params),
                 );)*
