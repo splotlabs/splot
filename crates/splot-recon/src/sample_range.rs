@@ -185,6 +185,26 @@ pub(crate) fn sum_lanes<S: Simd, T: SummedSample>(
             #[inline(always)]
             |group: &[T; 16]| {
                 let lanes = T::lanes(simd, group);
+                #[cfg(target_arch = "x86_64")]
+                if size_of::<T>() == 2
+                    && let Some(t) = simd.level().as_avx2()
+                {
+                    use core::arch::x86_64::*;
+                    use fearless_simd::SimdInto;
+                    fearless_simd::kernel!(
+                        /// Each dword holds an even word below an odd word. Preserve the full unsigned range.
+                        #[inline]
+                        fn sum_words(_t: Avx2, words: __m256i, every_second: bool) -> __m256i {
+                            let even = _mm256_and_si256(words, _mm256_set1_epi32(0xffff));
+                            if every_second {
+                                even
+                            } else {
+                                _mm256_add_epi32(even, _mm256_srli_epi32::<16>(words))
+                            }
+                        }
+                    );
+                    return sum_words(t, lanes.into(), every_second).simd_into(simd);
+                }
                 let lanes = mask.map_or(lanes, |m| lanes & m);
                 if cfg!(target_arch = "aarch64") {
                     simd.pairwise_widening_add_u16x16(lanes)
@@ -291,7 +311,10 @@ mod tests {
                     requested_policy: policy.as_str(),
                     resolved_backend: host.name(),
                     implementation: &implementation,
-                    source: KernelSource::generic(host.backend().kind().as_str()),
+                    source: match host.backend().kind().as_str() {
+                        "avx2" if size_of::<T>() == 2 => KernelSource::NativeSimd("avx2"),
+                        isa => KernelSource::generic(isa),
+                    },
                     production_dispatch: true,
                 };
                 checked_case(
