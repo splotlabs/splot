@@ -74,6 +74,21 @@ pub(crate) fn row_slice<'a, T>(
 ) -> Option<&'a [T]> {
     rows.get(idx)?.get(col..col.checked_add(wid)?)
 }
+#[derive(Clone, Copy)]
+pub(crate) enum SampleRows<'a> {
+    U8(&'a [&'a [u8]]),
+    U16(&'a [&'a [u16]]),
+}
+
+impl<'a> SampleRows<'a> {
+    #[inline]
+    pub(crate) fn of<T: crate::ReconSample>(rows: &'a [&'a [T]]) -> Option<Self> {
+        T::rows_u8(rows)
+            .map(Self::U8)
+            .or_else(|| T::rows_u16(rows).map(Self::U16))
+    }
+}
+
 #[inline]
 pub(crate) fn rows_cover<T>(rows: &[&[T]], col: usize, hgt: usize, wid: usize) -> bool {
     hgt == 0
