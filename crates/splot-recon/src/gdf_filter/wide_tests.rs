@@ -258,7 +258,7 @@ fn row_window(samples: &[u16; SOURCE_LEN]) -> [&[u16; 28]; WINDOW_ROWS] {
     })
 }
 
-fn measure_row<const RESET: bool, const NARROW: bool>(
+fn measure_row<const RESET: bool>(
     block: &GdfRunConfig,
     classes: &[i32; 8],
     samples: &Aligned<[u16; SOURCE_LEN]>,
@@ -270,15 +270,7 @@ fn measure_row<const RESET: bool, const NARROW: bool>(
     }
     let (policy, resolved) = policy_and_backend();
     with_bound_rows(resolved.backend(), target, |name, kind, kernel| {
-        let narrow;
-        let imp = if RESET {
-            "copy-only"
-        } else if NARROW {
-            narrow = format!("gdf.sym-rows-narrow.{name}");
-            &narrow
-        } else {
-            name
-        };
+        let imp = if RESET { "copy-only" } else { name };
         let params = GdfSymParams::new(block);
         let initial = initial_output::<u16, ROW_OUTPUT>(block);
         let mut output = Aligned(initial.0);
@@ -286,30 +278,16 @@ fn measure_row<const RESET: bool, const NARROW: bool>(
             out.copy_from_slice(black_box(&initial.0)); // splot-copy-ok: kernel timing fixture reset
             if !RESET {
                 let (top, bot) = out.split_at_mut(ROW_OUTPUT / 2);
-                if NARROW {
-                    sym_rows_narrow(
-                        resolved.backend(),
-                        black_box(&win.map(<[u16; 28]>::as_slice)),
-                        0,
-                        block.width,
-                        [&mut top[INSET..], &mut bot[INSET..]],
-                        black_box(classes),
-                        block,
-                        &params,
-                    )
-                    .unwrap();
-                } else {
-                    kernel(
-                        black_box(win),
-                        [
-                            (&mut top[INSET..INSET + 16]).try_into().unwrap(),
-                            (&mut bot[INSET..INSET + 16]).try_into().unwrap(),
-                        ],
-                        black_box(classes),
-                        block,
-                        &params,
-                    );
-                }
+                kernel(
+                    black_box(win),
+                    [
+                        (&mut top[INSET..INSET + 16]).try_into().unwrap(),
+                        (&mut bot[INSET..INSET + 16]).try_into().unwrap(),
+                    ],
+                    black_box(classes),
+                    block,
+                    &params,
+                );
             }
             black_box(out);
         };
@@ -336,16 +314,10 @@ fn measure_row<const RESET: bool, const NARROW: bool>(
                     .chain(initial.0.iter().flat_map(|v| v.to_le_bytes())),
             ),
             implementation: imp,
-            source: if RESET {
-                KernelSource::Control
-            } else if NARROW {
-                KernelSource::Composite
-            } else {
-                kind
-            },
+            source: if RESET { KernelSource::Control } else { kind },
             requested_policy: policy.as_str(),
             resolved_backend: resolved.name(),
-            production_dispatch: NARROW,
+            production_dispatch: false,
         };
         if verify_case(label, &fixture, || {
             let mut src = Aligned(samples.0);
@@ -434,11 +406,12 @@ fn tile_case<T: GdfSample + ReconSample>(depth: BitDepth, width: usize, cold: bo
         if cold {
             sc.table_key = None;
         }
+        let mut gdf_out = GdfOut::of(black_box(out))?;
         filter_run(
             resolved.backend(),
             black_box(src),
             (&block, &params),
-            black_box(out),
+            &mut gdf_out,
             sc,
         )
     };
@@ -565,16 +538,6 @@ fn kernel_timing_gdf() {
                 {
                     let suffix = format!("{cls}/{depth:?}/16x2{table}{spread}");
                     let classes = indices.map(|ci| (381 << 2) | ci);
-                    if cls == "mixed" && table.is_empty() && case == 3 {
-                        let label = format!("gdf/narrow/{depth:?}/6x2");
-                        measure_row::<false, true>(
-                            &GdfRunConfig { width: 6, ..block },
-                            &classes,
-                            &samples,
-                            (pat, cls),
-                            (&label, &label, true),
-                        );
-                    }
                     if cls == "uniform" && table.is_empty() && case == 1 {
                         let qp_idx = (0..GDF_ALPHA[0].len())
                             .find(|&qp| {
@@ -586,7 +549,7 @@ fn kernel_timing_gdf() {
                             })
                             .unwrap();
                         let label = format!("gdf/target/{depth:?}/flat-keep/16x2");
-                        measure_row::<false, false>(
+                        measure_row::<false>(
                             &GdfRunConfig { qp_idx, ..block },
                             &[0; 8],
                             &samples,
@@ -597,7 +560,7 @@ fn kernel_timing_gdf() {
                     for name in ["target", "portable", "reset"] {
                         let label = format!("gdf/{name}/{suffix}");
                         if name == "reset" {
-                            measure_row::<true, false>(
+                            measure_row::<true>(
                                 &block,
                                 &classes,
                                 &samples,
@@ -605,7 +568,7 @@ fn kernel_timing_gdf() {
                                 (&label, &label, false),
                             );
                         } else {
-                            measure_row::<false, false>(
+                            measure_row::<false>(
                                 &block,
                                 &classes,
                                 &samples,
