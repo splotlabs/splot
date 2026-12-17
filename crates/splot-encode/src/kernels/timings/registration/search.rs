@@ -251,9 +251,19 @@ fn cfl(depth: BitDepth, source: &[u16], prediction: &[u16]) {
                 )
             },
         );
-        pair!(case, "encoder-cfl-downsample", initial, |kernel, dst| {
-            kernel.cfl_downsample(filters, black_box(rows), &mut dst[..n]);
-        });
+        let id = "encoder-cfl-downsample";
+        let implementation =
+            if cfg!(target_arch = "x86_64") && matches!(build_backend(), "avx2" | "avx512") {
+                Implementation::new(id, KernelSource::NativeSimd("avx2"))
+            } else {
+                id.into()
+            };
+        case.pair(
+            implementation.production(),
+            initial,
+            |dst| ScalarKernels.cfl_downsample(filters, black_box(rows), &mut dst[..n]),
+            |dst| kernels().cfl_downsample(filters, black_box(rows), &mut dst[..n]),
+        );
     }
 }
 
