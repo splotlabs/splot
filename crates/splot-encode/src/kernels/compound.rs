@@ -88,8 +88,7 @@ fn terms_kernel<S: Simd>(
     };
     let add = |acc: &mut [i64x4<S>; 3], terms: [i32x8<S>; 3]| {
         for (acc, term) in acc.iter_mut().zip(terms) {
-            let (lo, hi) = term.widen();
-            *acc += lo + hi;
+            *acc += term.pairwise_widening_add();
         }
     };
     let samples = s.as_chunks::<LANES>().0.iter();
