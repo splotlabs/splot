@@ -1340,6 +1340,8 @@ pub(super) mod neon {
         }
     );
 
+    /// Check the two start offsets once for the 16-byte loads that cross a row.
+    /// Each lane sums the same pair of columns, so one final mask removes the unused pairs.
     #[inline]
     #[target_feature(enable = "neon")]
     fn search_for<const STRIDE: usize, const SAD_H: usize, const AREA: usize>(
@@ -1347,25 +1349,19 @@ pub(super) mod neon {
         [first, second]: [&[u8]; 2],
         allow_center: bool,
     ) -> (i32, i32) {
-        use core::arch::aarch64::{
-            uint8x16_t, vabdq_u8, vaddlvq_u16, vandq_u8, vdupq_n_u16, vpadalq_u8,
-        };
+        use core::arch::aarch64::{vaddq_u16, vandq_u16, vbicq_u16, vreinterpretq_u16_u8};
         let (Some(first), Some(second)) =
             (first.first_chunk::<AREA>(), second.first_chunk::<AREA>())
         else {
             return (0, 0);
         };
-        let keep = |lanes: core::ops::Range<usize>| -> uint8x16_t {
-            u8x16::load_array(
-                t,
-                core::array::from_fn(|lane| if lanes.contains(&lane) { u8::MAX } else { 0 }),
-            )
-            .into()
-        };
-        let (low, high) = (keep(0..12), keep(12..16));
+        let low = vreinterpretq_u16_u8(u8x16::load_array(t, super::MASK_12_16).into());
         let sad = |dy: i32, dx: i32| -> u32 {
             let start = |dy: i32, dx: i32| ((2 + dy) * STRIDE as i32 + 2 + dx) as usize;
             let (a, b) = (start(dy, dx), start(-dy, -dx));
+            if STRIDE == 16 && (a > 4 * STRIDE + 4 || b > 4 * STRIDE + 4) {
+                return u32::MAX;
+            }
             let diff = |at: usize| -> uint8x16_t {
                 vabdq_u8(
                     load(t, first, a + at).into(),
@@ -1373,15 +1369,19 @@ pub(super) mod neon {
                 )
             };
             let mut sum = vdupq_n_u16(0);
+            let mut tail = vdupq_n_u16(0);
             for row in (0..SAD_H).step_by(2) {
                 let at = row * STRIDE;
-                if STRIDE == 16 {
-                    sum = vpadalq_u8(sum, vandq_u8(diff(at), low));
-                } else {
-                    sum = vpadalq_u8(sum, diff(at));
-                    sum = vpadalq_u8(sum, vandq_u8(diff(at + 4), high));
+                sum = vpadalq_u8(sum, diff(at));
+                if STRIDE == 24 {
+                    tail = vpadalq_u8(tail, diff(at + 4));
                 }
             }
+            let sum = if STRIDE == 16 {
+                vandq_u16(sum, low)
+            } else {
+                vaddq_u16(sum, vbicq_u16(tail, low))
+            };
             vaddlvq_u16(sum)
         };
         super::best_offset(
