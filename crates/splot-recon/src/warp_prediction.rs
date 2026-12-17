@@ -156,6 +156,16 @@ impl PreparedWarpPrediction {
         })
     }
 
+    fn check_block_pos(x: usize, y: usize, width: usize, height: usize) -> Result<()> {
+        let fits = |s: usize, n: usize| s.checked_add(n).is_some_and(|e| i32::try_from(e).is_ok());
+        if !fits(x, width) || !fits(y, height) {
+            return Err(ReconError::ArithmeticOverflow {
+                context: "warp block position",
+            });
+        }
+        Ok(())
+    }
+
     /// Predicts a compound `width` x `height` block into packed `output` (`width * height` samples) using `backend`.
     #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn predict_compound_into_with<T: ReconSample>(
@@ -165,16 +175,7 @@ impl PreparedWarpPrediction {
         [x, y, width, height]: [usize; 4],
         output: &mut [i32],
     ) -> Result<()> {
-        let fits = |start: usize, len: usize| {
-            start
-                .checked_add(len)
-                .is_some_and(|end| i32::try_from(end).is_ok())
-        };
-        if !fits(x, width) || !fits(y, height) {
-            return Err(ReconError::ArithmeticOverflow {
-                context: "warp block position",
-            });
-        }
+        Self::check_block_pos(x, y, width, height)?;
         let needed = width
             .checked_mul(height)
             .filter(|&len| len <= output.len())
@@ -230,16 +231,7 @@ impl PreparedWarpPrediction {
         stride: usize,
     ) -> Result<()> {
         crate::intra_dc_math::validate_sample_type::<T>(self.params.bit_depth)?;
-        let fits = |start: usize, len: usize| {
-            start
-                .checked_add(len)
-                .is_some_and(|end| i32::try_from(end).is_ok())
-        };
-        if !fits(x, width) || !fits(y, height) {
-            return Err(ReconError::ArithmeticOverflow {
-                context: "warp block position",
-            });
-        }
+        Self::check_block_pos(x, y, width, height)?;
         if stride < width {
             return Err(ReconError::StrideTooSmall {
                 stride_samples: stride,
@@ -399,14 +391,13 @@ impl PreparedWarpPrediction {
         let mut col = 0;
         while col + 16 <= width {
             let strip = [first_col + col, first_row, height, high];
-            let target = &mut output[col..];
             two_tap_strip(
                 simd,
                 reference,
                 wide,
                 strip,
                 vertical_high,
-                target,
+                &mut output[col..],
                 stride,
                 max_sample,
             );
@@ -414,14 +405,13 @@ impl PreparedWarpPrediction {
         }
         if col < width {
             let strip = [first_col + col, first_row, height, high];
-            let target = &mut output[col..];
             two_tap_strip(
                 simd,
                 reference,
                 lanes,
                 strip,
                 vertical_high,
-                target,
+                &mut output[col..],
                 stride,
                 max_sample,
             );
@@ -525,15 +515,77 @@ pub enum ExtWarpOutput<'a, T: ReconSample> {
     Compound(&'a mut [i32]),
 }
 
+#[derive(Clone, Copy)]
+enum WarpRef<'a> {
+    U8(&'a PlaneSlice<'a, u8>),
+    U16(&'a PlaneSlice<'a, u16>),
+}
+
+impl<'a> WarpRef<'a> {
+    fn of<T: ReconSample>(r: &'a PlaneSlice<'a, T>) -> Result<Self> {
+        r.as_u8()
+            .map(Self::U8)
+            .or_else(|| r.as_u16().map(Self::U16))
+            .ok_or(ReconError::InvalidParameter {
+                context: "extended-warp reference",
+            })
+    }
+
+    fn width(self) -> usize {
+        match self {
+            Self::U8(r) => r.width(),
+            Self::U16(r) => r.width(),
+        }
+    }
+}
+
+enum WarpTarget<'a> {
+    ClippedU8(&'a mut [u8], usize),
+    ClippedU16(&'a mut [u16], usize),
+    Compound(&'a mut [i32]),
+}
+
 /// AV2 § 7.13.3.20 extended block warp over all 4x4 units of a `width` x `height` block in one SIMD dispatch.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn ext_warp_predict_block_with<T: ReconSample>(
     backend: SimdBackend,
     reference: &PlaneSlice<'_, T>,
     params: &WarpPredictBlockParams,
-    [width, height]: [usize; 2],
+    size: [usize; 2],
     bounds: impl Fn(usize, usize) -> [i32; 4],
-    mut target: ExtWarpOutput<'_, T>,
+    target: ExtWarpOutput<'_, T>,
+) -> Result<()> {
+    let target = match target {
+        ExtWarpOutput::Clipped { output, stride } => {
+            crate::intra_dc_math::validate_sample_type::<T>(params.bit_depth)?;
+            let bad = ReconError::InvalidParameter {
+                context: "extended-warp output",
+            };
+            if T::MAX_VALUE <= 255 {
+                WarpTarget::ClippedU8(T::u8_slice_mut(output).ok_or(bad)?, stride)
+            } else {
+                WarpTarget::ClippedU16(T::u16_slice_mut(output).ok_or(bad)?, stride)
+            }
+        }
+        ExtWarpOutput::Compound(samples) => WarpTarget::Compound(samples),
+    };
+    ext_warp_predict_block_raw(
+        backend,
+        WarpRef::of(reference)?,
+        params,
+        size,
+        &bounds,
+        target,
+    )
+}
+
+fn ext_warp_predict_block_raw(
+    backend: SimdBackend,
+    reference: WarpRef<'_>,
+    params: &WarpPredictBlockParams,
+    [width, height]: [usize; 2],
+    bounds: &dyn Fn(usize, usize) -> [i32; 4],
+    mut target: WarpTarget<'_>,
 ) -> Result<()> {
     validate_params(params)?;
     if !width.is_multiple_of(4) || !height.is_multiple_of(4) {
@@ -541,48 +593,46 @@ pub fn ext_warp_predict_block_with<T: ReconSample>(
             context: "extended-warp block size",
         });
     }
-    let (round1, max_sample) = match &target {
-        ExtWarpOutput::Clipped { output, stride } => {
-            crate::intra_dc_math::validate_sample_type::<T>(params.bit_depth)?;
-            if *stride < width {
-                return Err(ReconError::StrideTooSmall {
-                    stride_samples: *stride,
-                    storage_width: width,
-                });
-            }
-            if width > 0 && height > 0 {
-                let needed = (height - 1)
-                    .checked_mul(*stride)
-                    .and_then(|rows| rows.checked_add(width))
-                    .ok_or(ReconError::ArithmeticOverflow {
-                        context: "extended-warp output span",
-                    })?;
-                if needed > output.len() {
-                    return Err(ReconError::BufferLengthMismatch {
-                        expected: needed,
-                        actual: output.len(),
-                    });
-                }
-            }
-            (
-                INTER_ROUND1_NON_COMPOUND,
-                params.bit_depth.max_sample() as i16,
-            )
-        }
-        ExtWarpOutput::Compound(samples) => {
-            let needed = width
+    let (stride, len, compound) = match &target {
+        WarpTarget::ClippedU8(o, s) => (*s, o.len(), false),
+        WarpTarget::ClippedU16(o, s) => (*s, o.len(), false),
+        WarpTarget::Compound(o) => (width, o.len(), true),
+    };
+    if stride < width {
+        return Err(ReconError::StrideTooSmall {
+            stride_samples: stride,
+            storage_width: width,
+        });
+    }
+    let needed = match &target {
+        WarpTarget::Compound(_) => {
+            width
                 .checked_mul(height)
                 .ok_or(ReconError::ArithmeticOverflow {
                     context: "extended-warp compound output span",
-                })?;
-            if needed > samples.len() {
-                return Err(ReconError::BufferLengthMismatch {
-                    expected: needed,
-                    actual: samples.len(),
-                });
-            }
-            (INTER_ROUND1_COMPOUND, 0)
+                })?
         }
+        _ if width > 0 && height > 0 => (height - 1)
+            .checked_mul(stride)
+            .and_then(|r| r.checked_add(width))
+            .ok_or(ReconError::ArithmeticOverflow {
+                context: "extended-warp output span",
+            })?,
+        _ => 0,
+    };
+    if needed > len {
+        return Err(ReconError::BufferLengthMismatch {
+            expected: needed,
+            actual: len,
+        });
+    }
+    let (round1, max_sample) = if compound {
+        (INTER_ROUND1_COMPOUND, 0)
+    } else {
+        (
+            INTER_ROUND1_NON_COMPOUND,
+            params.bit_depth.max_sample() as i16,
+        )
     };
     let (columns, rows) = (width / 4, height / 4);
     splot_core::with_simd!(backend, simd => {
@@ -590,83 +640,37 @@ pub fn ext_warp_predict_block_with<T: ReconSample>(
             for left in (0..columns).step_by(2) {
                 let [first_x, first_y, last_x, last_y] = bounds(left * 4, top * 4);
                 if first_x > last_x || first_y > last_y {
-                    return Err(ReconError::InvalidBounds {
-                        context: "WarpReferenceBounds",
-                    });
+                    return Err(ReconError::InvalidBounds { context: "WarpReferenceBounds" });
                 }
-                let bounded = WarpPredictBlockParams {
-                    first_x,
-                    first_y,
-                    last_x,
-                    last_y,
-                    ..*params
-                };
+                let bounded = WarpPredictBlockParams { first_x, first_y, last_x, last_y, ..*params };
                 for i4 in top..(top + 2).min(rows) {
                     for j4 in left..(left + 2).min(columns) {
-                        let [rows01, rows23] = ext_warp_predict_unit_simd(
-                            simd, reference, &bounded, i4, j4, round1,
-                        )?;
+                        let [rows01, rows23] = ext_warp_predict_unit_simd(simd, reference, &bounded, i4, j4, round1)?;
+                        let ((r0, r1), (r2, r3)) = (rows01.split(), rows23.split());
+                        macro_rules! store_rows4 {
+                            ($out:expr, $stride:expr, $iter:expr) => {{
+                                let actual = $out.len();
+                                for (row, src) in $iter.enumerate() {
+                                    let start = (i4 * 4 + row) * $stride + j4 * 4;
+                                    *$out.get_mut(start..).and_then(<[_]>::first_chunk_mut::<4>).ok_or(ReconError::BufferLengthMismatch { expected: start + 4, actual })? = *src;
+                                }
+                            }};
+                        }
                         match &mut target {
-                            ExtWarpOutput::Clipped { output, stride } => {
-                                let actual = output.len();
-                                let (r0, r1) = rows01.split();
-                                let (r2, r3) = rows23.split();
-                                let c01 = r0
-                                    .saturating_narrow(r1)
-                                    .clamp(0, max_sample)
-                                    .bitcast::<u16x8<_>>();
-                                let c23 = r2
-                                    .saturating_narrow(r3)
-                                    .clamp(0, max_sample)
-                                    .bitcast::<u16x8<_>>();
-                                if let Some(u8_out) = T::u8_slice_mut(output) {
-                                    let bytes = c01.narrow(c23).to_array();
-                                    for (row, src) in bytes.as_chunks::<4>().0.iter().enumerate() {
-                                        let start = (i4 * 4 + row) * *stride + j4 * 4;
-                                        *u8_out
-                                            .get_mut(start..)
-                                            .and_then(<[u8]>::first_chunk_mut::<4>)
-                                            .ok_or(ReconError::BufferLengthMismatch {
-                                                expected: start + 4,
-                                                actual,
-                                            })? = *src;
-                                    }
-                                } else if let Some(u16_out) = T::u16_slice_mut(output) {
-                                    let top_rows = c01.to_array();
-                                    let bot_rows = c23.to_array();
-                                    for (row, src) in top_rows
-                                        .as_chunks::<4>()
-                                        .0
-                                        .iter()
-                                        .chain(bot_rows.as_chunks::<4>().0.iter())
-                                        .enumerate()
-                                    {
-                                        let start = (i4 * 4 + row) * *stride + j4 * 4;
-                                        *u16_out
-                                            .get_mut(start..)
-                                            .and_then(<[u16]>::first_chunk_mut::<4>)
-                                            .ok_or(ReconError::BufferLengthMismatch {
-                                                expected: start + 4,
-                                                actual,
-                                            })? = *src;
-                                    }
-                                }
+                            WarpTarget::ClippedU8(out, st) => {
+                                let c01 = r0.saturating_narrow(r1).clamp(0, max_sample).bitcast::<u16x8<_>>();
+                                let c23 = r2.saturating_narrow(r3).clamp(0, max_sample).bitcast::<u16x8<_>>();
+                                let bytes = c01.narrow(c23).to_array();
+                                store_rows4!(out, *st, bytes.as_chunks::<4>().0.iter());
                             }
-                            ExtWarpOutput::Compound(samples) => {
-                                let actual = samples.len();
-                                let (r0, r1) = rows01.split();
-                                let (r2, r3) = rows23.split();
-                                for (row, vec) in [r0, r1, r2, r3].into_iter().enumerate() {
-                                    let start = (i4 * 4 + row) * width + j4 * 4;
-                                    let slot = samples
-                                        .get_mut(start..)
-                                        .and_then(<[i32]>::first_chunk_mut::<4>)
-                                        .ok_or(ReconError::BufferLengthMismatch {
-                                            expected: start + 4,
-                                            actual,
-                                        })?;
-                                    vec.store_array(slot);
-                                }
+                            WarpTarget::ClippedU16(out, st) => {
+                                let c01 = r0.saturating_narrow(r1).clamp(0, max_sample).bitcast::<u16x8<_>>().to_array();
+                                let c23 = r2.saturating_narrow(r3).clamp(0, max_sample).bitcast::<u16x8<_>>().to_array();
+                                store_rows4!(out, *st, c01.as_chunks::<4>().0.iter().chain(c23.as_chunks::<4>().0.iter()));
+                            }
+                            WarpTarget::Compound(out) => {
+                                let rows4 = [r0.to_array(), r1.to_array(), r2.to_array(), r3.to_array()];
+                                store_rows4!(out, width, rows4.iter());
                             }
                         }
                     }
@@ -693,21 +697,20 @@ pub fn ext_warp_predict_unit_with<T: ReconSample>(
         INTER_ROUND1_NON_COMPOUND
     };
     validate_params(params)?;
+    let reference = WarpRef::of(reference)?;
     splot_core::with_simd!(backend, simd => {
-        let [rows01, rows23] =
-            ext_warp_predict_unit_simd(simd, reference, params, i4, j4, round1)?;
+        let [rows01, rows23] = ext_warp_predict_unit_simd(simd, reference, params, i4, j4, round1)?;
         let mut out = [0i32; 16];
-        let halves = out.as_chunks_mut::<8>().0;
-        rows01.store_array(&mut halves[0]);
-        rows23.store_array(&mut halves[1]);
+        rows01.store_slice(&mut out[..8]);
+        rows23.store_slice(&mut out[8..]);
         Ok(out)
     })
 }
 
 #[inline]
-fn ext_warp_predict_unit_simd<S: Simd, T: ReconSample>(
+fn ext_warp_predict_unit_simd<S: Simd>(
     simd: S,
-    reference: &PlaneSlice<'_, T>,
+    reference: WarpRef<'_>,
     params: &WarpPredictBlockParams,
     i4: usize,
     j4: usize,
@@ -780,9 +783,9 @@ fn ext_warp_phase(offs: i32) -> Result<usize> {
 }
 
 #[inline]
-fn ext_warp_intermediate<S: Simd, T: ReconSample>(
+fn ext_warp_intermediate<S: Simd>(
     simd: S,
-    reference: &PlaneSlice<'_, T>,
+    reference: WarpRef<'_>,
     params: &WarpPredictBlockParams,
     [ix4, iy4]: [i32; 2],
     phase_x: usize,
@@ -793,38 +796,44 @@ fn ext_warp_intermediate<S: Simd, T: ReconSample>(
         && x + 5 <= reference.width() as i64
         && y - 4 >= i64::from(params.first_y.max(0))
         && y + 4 <= i64::from(params.last_y);
-    let round_row = |sum: i32x4<S>| (sum + (1 << (INTER_ROUND0 - 1))) >> INTER_ROUND0;
-    macro_rules! pack_rows {
-        ($row_sum:expr) => {{
-            let row_sum = $row_sum;
-            let r8 = row_sum(8);
-            [
-                row_sum(0).saturating_narrow(row_sum(1)),
-                row_sum(2).saturating_narrow(row_sum(3)),
-                row_sum(4).saturating_narrow(row_sum(5)),
-                row_sum(6).saturating_narrow(row_sum(7)),
-                r8.saturating_narrow(r8),
-            ]
-        }};
+    macro_rules! load_pairs {
+        ($r:expr) => {
+            if interior {
+                let col = (ix4 - 4) as usize;
+                core::array::from_fn(|k| {
+                    let row = $r.row((iy4 + k as i32 - 4) as usize);
+                    [
+                        warp_source_lanes(simd, row, col),
+                        warp_source_lanes(simd, row, col + 1),
+                    ]
+                })
+            } else {
+                let cols =
+                    clamped_columns(simd, $r.width(), ix4 - 4, [params.first_x, params.last_x]);
+                core::array::from_fn(|k| {
+                    let row = (iy4 + k as i32 - 4).clamp(params.first_y, params.last_y) as usize;
+                    let (first, rest) = clamped_span(simd, $r.row(row), cols);
+                    [first, first.slide::<1>(rest)]
+                })
+            }
+        };
     }
-    if interior {
-        let col = (ix4 - 4) as usize;
-        pack_rows!(|k: usize| {
-            let row = reference.row((iy4 + k as i32 - 4) as usize);
-            let first = warp_source_lanes(simd, row, col);
-            let second = warp_source_lanes(simd, row, col + 1);
-            round_row(ext_unit::horizontal(simd, first, second, phase_x))
-        })
-    } else {
-        let bounds = [params.first_x, params.last_x];
-        let columns = clamped_columns(simd, reference.width(), ix4 - 4, bounds);
-        pack_rows!(|k: usize| {
-            let row = (iy4 + k as i32 - 4).clamp(params.first_y, params.last_y) as usize;
-            let (first, rest) = clamped_span(simd, reference.row(row), columns);
-            let second = first.slide::<1>(rest);
-            round_row(ext_unit::horizontal(simd, first, second, phase_x))
-        })
-    }
+    let pairs: [[i16x8<S>; 2]; 9] = match reference {
+        WarpRef::U8(r) => load_pairs!(r),
+        WarpRef::U16(r) => load_pairs!(r),
+    };
+    let row_sum = |k: usize| {
+        (ext_unit::horizontal(simd, pairs[k][0], pairs[k][1], phase_x) + (1 << (INTER_ROUND0 - 1)))
+            >> INTER_ROUND0
+    };
+    let r8 = row_sum(8);
+    [
+        row_sum(0).saturating_narrow(row_sum(1)),
+        row_sum(2).saturating_narrow(row_sum(3)),
+        row_sum(4).saturating_narrow(row_sum(5)),
+        row_sum(6).saturating_narrow(row_sum(7)),
+        r8.saturating_narrow(r8),
+    ]
 }
 
 const _: () = {
@@ -836,9 +845,9 @@ const _: () = {
     }
 };
 
-fn ext_warp_predict_scaled<S: Simd, T: ReconSample>(
+fn ext_warp_predict_scaled<S: Simd>(
     simd: S,
-    reference: &PlaneSlice<'_, T>,
+    reference: WarpRef<'_>,
     params: &WarpPredictBlockParams,
     [x4, y4]: [i64; 2],
     [step_x, step_y]: [i64; 2],
@@ -899,7 +908,10 @@ fn ext_warp_predict_scaled<S: Simd, T: ReconSample>(
         {
             let row =
                 (iy4 + k as i64 - 2).clamp(i64::from(params.first_y), i64::from(params.last_y));
-            let (low, high) = clamped_span(simd, reference.row(row as usize), columns);
+            let (low, high) = match reference {
+                WarpRef::U8(r) => clamped_span(simd, r.row(row as usize), columns),
+                WarpRef::U16(r) => clamped_span(simd, r.row(row as usize), columns),
+            };
             let mut line = [0i16; 24];
             let (head, tail) = line.split_at_mut(8);
             if let (Some(head), Some(tail)) = (head.first_chunk_mut(), tail.first_chunk_mut()) {
@@ -1029,10 +1041,10 @@ fn warp_predict_section<S: Simd, T: ReconSample>(
                 }
             }
         });
-    } else {
+    } else if let Ok(wref) = WarpRef::of(reference) {
         build_intermediate(
             simd,
-            reference,
+            wref,
             params.bounds(),
             shear,
             &projected,
@@ -1321,9 +1333,9 @@ fn clamped_span<S: Simd, T: ReconSample>(
 }
 
 #[inline(never)]
-fn build_intermediate<S: Simd, T: ReconSample>(
+fn build_intermediate<S: Simd>(
     simd: S,
-    reference: &PlaneSlice<'_, T>,
+    reference: WarpRef<'_>,
     [first_x, first_y, last_x, last_y]: [i32; 4],
     shear: &Shear,
     projected: &ProjectedCenter,
@@ -1333,12 +1345,23 @@ fn build_intermediate<S: Simd, T: ReconSample>(
     splot_core::in_scope!(simd, {
         let first_col = projected.x4_int.saturating_sub(7);
         let columns = clamped_columns(simd, reference.width(), first_col, [first_x, last_x]);
+        let mut spans = [[i16x8::splat(simd, 0); 2]; WARP_INTERMEDIATE_ROWS];
+        macro_rules! fill_spans {
+            ($r:expr) => {
+                for idx in row_range.clone() {
+                    let row = (projected.y4_int + idx as i32 - 7).clamp(first_y, last_y) as usize;
+                    let (a, b) = clamped_span(simd, $r.row(row), columns);
+                    spans[idx] = [a, b];
+                }
+            };
+        }
+        match reference {
+            WarpRef::U8(r) => fill_spans!(r),
+            WarpRef::U16(r) => fill_spans!(r),
+        }
         for idx in row_range {
-            let i1 = idx as i32 - 7;
-            let row = (projected.y4_int + i1).clamp(first_y, last_y);
-            let span = clamped_span(simd, reference.row(row as usize), columns);
-            let sx = projected.sx4 + shear.beta * i1;
-            intermediate[idx] = horizontal_row(simd, [span.0, span.1], sx, shear.alpha).into();
+            let sx = projected.sx4 + shear.beta * (idx as i32 - 7);
+            intermediate[idx] = horizontal_row(simd, spans[idx], sx, shear.alpha).into();
         }
     });
 }
@@ -1766,43 +1789,13 @@ fn filter_index(phase: i32) -> usize {
     ((phase + BIAS) as u32 >> WARPEDDIFF_PREC_BITS) as usize & (WARPED_TAPS.len() - 1)
 }
 
-fn project_pair(
-    warp_params: &[i32; 6],
-    src_x: i32,
-    src_y: i32,
-    context: &'static str,
-) -> Result<(i64, i64)> {
-    Ok((
-        project_coordinate(
-            warp_params[2],
-            warp_params[3],
-            warp_params[0],
-            src_x,
-            src_y,
-            context,
-        )?,
-        project_coordinate(
-            warp_params[4],
-            warp_params[5],
-            warp_params[1],
-            src_x,
-            src_y,
-            context,
-        )?,
-    ))
-}
-
-fn project_coordinate(
-    coefficient_x: i32,
-    coefficient_y: i32,
-    translation: i32,
-    src_x: i32,
-    src_y: i32,
-    context: &'static str,
-) -> Result<i64> {
-    (i64::from(coefficient_x) * i64::from(src_x) + i64::from(translation))
-        .checked_add(i64::from(coefficient_y) * i64::from(src_y))
-        .ok_or(ReconError::ArithmeticOverflow { context })
+fn project_pair(w: &[i32; 6], sx: i32, sy: i32, context: &'static str) -> Result<(i64, i64)> {
+    let proj = |cx: i32, cy: i32, t: i32| {
+        (i64::from(cx) * i64::from(sx) + i64::from(t))
+            .checked_add(i64::from(cy) * i64::from(sy))
+            .ok_or(ReconError::ArithmeticOverflow { context })
+    };
+    Ok((proj(w[2], w[3], w[0])?, proj(w[4], w[5], w[1])?))
 }
 
 fn warp_product(left: i32, middle: i32, right: i32, context: &'static str) -> Result<i64> {
