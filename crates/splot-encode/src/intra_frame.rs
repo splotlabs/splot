@@ -2190,7 +2190,21 @@ impl SourceResidualCoder<'_> {
         Ok((block, q8))
     }
 
-    /// The source residual of `tx` over `prediction` and its primary forward
+    fn source_residual(
+        &self,
+        tx: &TransformBlock,
+        prediction: &[u16],
+        residual: &mut Vec<i32>,
+    ) -> core::result::Result<(u32, u32), TileWriterError> {
+        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
+        let (w, h) = (1usize << log2_w, 1usize << log2_h);
+        let (source, stride) = self.source.at(tx);
+        let dims = BlockDims::new(w, h).map_err(kernel)?;
+        residual.resize(w * h, 0);
+        kernels().residual(source, stride, prediction, w, dims, residual);
+        Ok((log2_w, log2_h))
+    }
+
     fn forward(
         &self,
         tx: &TransformBlock,
@@ -2200,12 +2214,19 @@ impl SourceResidualCoder<'_> {
         residual: &mut Vec<i32>,
         coeffs: &mut Vec<i32>,
     ) -> core::result::Result<(DequantBlockParams, ForwardTransform2d), TileWriterError> {
-        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
-        let (w, h) = (1usize << log2_w, 1usize << log2_h);
-        let (source, stride) = self.source.at(tx);
-        let dims = BlockDims::new(w, h).map_err(kernel)?;
-        residual.resize(w * h, 0);
-        kernels().residual(source, stride, prediction, w, dims, residual);
+        let size = self.source_residual(tx, prediction, residual)?;
+        self.forward_residual(tx, syntax, use_tcq, size, residual, coeffs)
+    }
+
+    fn forward_residual(
+        &self,
+        tx: &TransformBlock,
+        syntax: &IntraTileSyntax,
+        use_tcq: bool,
+        (log2_w, log2_h): (u32, u32),
+        residual: &[i32],
+        coeffs: &mut Vec<i32>,
+    ) -> core::result::Result<(DequantBlockParams, ForwardTransform2d), TileWriterError> {
         let (params, transform) = recon_params_for_segment(
             self.qindex,
             plane_id(tx.plane)?,
@@ -2233,7 +2254,7 @@ impl SourceResidualCoder<'_> {
             return Ok((params, forward));
         }
         if self.lossless {
-            let block = <&[i32; 16]>::try_from(residual.as_slice())
+            let block = <&[i32; 16]>::try_from(residual)
                 .map_err(|_| TileWriterError::Shape("a lossless block that is not 4x4"))?;
             coeffs.copy_from_slice(&crate::kernels::forward_lossless_4x4(
                 block,
@@ -2281,24 +2302,25 @@ impl SourceResidualCoder<'_> {
         prediction: &[u16],
         types: &[TxType],
     ) -> core::result::Result<splot_core::tile::InlineVec<(u128, usize), 16>, TileWriterError> {
+        let mut ranked = splot_core::tile::InlineVec::empty((0u128, 0usize));
+        if types.is_empty() {
+            return Ok(ranked);
+        }
         let mut scratch = core::mem::take(&mut self.scratch);
         let mut levels = core::mem::take(&mut self.pair[0]);
         syntax.set_scalar_trial(true);
-        let mut ranked = splot_core::tile::InlineVec::empty((0u128, 0usize));
-        let mut found = Ok(());
-        for (index, &tx_type) in types.iter().enumerate() {
-            let tx = TransformBlock { tx_type, ..*tx };
-            found = self
-                .model_cost(syntax, &tx, prediction, &mut scratch, &mut levels)
-                .and_then(|cost| {
+        let found = self
+            .source_residual(tx, prediction, &mut scratch[0])
+            .and_then(|size| {
+                for (index, &tx_type) in types.iter().enumerate() {
+                    let tx = TransformBlock { tx_type, ..*tx };
+                    let cost = self.model_cost(syntax, &tx, size, &mut scratch, &mut levels)?;
                     ranked
                         .push((cost.unwrap_or(u128::MAX), index))
-                        .ok_or(TileWriterError::Shape("more luma transform types than 16"))
-                });
-            if found.is_err() {
-                break;
-            }
-        }
+                        .ok_or(TileWriterError::Shape("more luma transform types than 16"))?;
+                }
+                Ok(())
+            });
         syntax.set_scalar_trial(self.candidate || self.trial || self.scalar);
         self.scratch = scratch;
         self.pair[0] = levels;
@@ -2307,16 +2329,16 @@ impl SourceResidualCoder<'_> {
         Ok(ranked)
     }
 
-    /// The model cost of luma block `tx` in RDOQ units: the coefficient-domain
+    /// Model cost in RDOQ units for one transform of the shared residual.
     fn model_cost(
         &self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
-        prediction: &[u16],
+        size: (u32, u32),
         [residual, coeffs, dequant]: &mut [Vec<i32>; 3],
         levels: &mut Vec<i32>,
     ) -> core::result::Result<Option<u128>, TileWriterError> {
-        let (params, forward) = self.forward(tx, syntax, false, prediction, residual, coeffs)?;
+        let (params, forward) = self.forward_residual(tx, syntax, false, size, residual, coeffs)?;
         let mut user_4x4 = [0u8; 16];
         let (block, lambda_q8) = self.rdoq_block(tx, &params, &forward, &mut user_4x4)?;
         let quantizer = block.quantizer(DEADZONE_ROUNDING_Q8).map_err(kernel)?;
