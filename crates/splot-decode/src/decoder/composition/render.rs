@@ -47,7 +47,7 @@ def_fns! {
     };
     pub(super) fn plane_has_alpha_overlap(tex: &AtlasMultistreamSegment, mask: &AtlasMultistreamSegment, ext: PlaneExtent) -> bool => axis_alpha_span(tex.top_left_pos_x, mask.top_left_pos_x, mask.width, ext.sx, ext.vis_w).is_some() && axis_alpha_span(tex.top_left_pos_y, mask.top_left_pos_y, mask.height, ext.sy, ext.vis_h).is_some();
     fn segment_uses_alpha(tex: &AtlasMultistreamSegment, mask: &AtlasMultistreamSegment, geo: Geometry) -> bool => [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().any(|id| { let ext = geo.plane_extent(tex, id); !ext.is_empty() && plane_has_alpha_overlap(tex, mask, ext) });
-    fn visible_rect(samples: PictureSamples<'_>) -> PlaneRect => match samples { PictureSamples::Eight(p) => p.visible_rect(), PictureSamples::Ten(p) => p.visible_rect() };
+    pub(super) fn visible_rect(samples: PictureSamples<'_>) -> PlaneRect => match samples { PictureSamples::Eight(p) => p.visible_rect(), PictureSamples::Ten(p) => p.visible_rect() };
     #[expect(clippy::too_many_arguments)]
     fn resample_samples(plans: &PlanCache, filter: AtlasResamplingFilter, source: PictureSamples<'_>, dest: CanvasBufMut<'_>, pos: (usize, usize), full: (u32, u32), stride: usize, scratch: &mut Storage) -> Result<()> => match (source, dest) {
         (PictureSamples::Eight(s), CanvasBufMut::Eight(d)) => resample_plane(plans, filter, s, d, pos.0, pos.1, full.0, full.1, stride, scratch),
