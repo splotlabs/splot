@@ -1463,7 +1463,22 @@ impl FieldValue for [u8; 3] {
     }
 }
 
-impl<T: FieldValue + Copy> FieldValue for Levels<T> {
+fn parse_levels_dyn(
+    value: &str,
+    parse_one: &mut dyn FnMut(usize, &str) -> Option<()>,
+) -> Option<bool> {
+    if parse_one(0, value).is_some() {
+        return Some(true);
+    }
+    let separator = if value.contains('/') { '/' } else { ',' };
+    let mut parts = value.split(separator);
+    for idx in 0..4 {
+        parse_one(idx, parts.next()?)?;
+    }
+    parts.next().is_none().then_some(false)
+}
+
+impl<T: FieldValue + Copy + Default> FieldValue for Levels<T> {
     const SHAPE: PresetFieldShape = PresetFieldShape::Contextual(Self::KIND);
     const KIND: PresetValueKind = T::KIND;
     const INTEGER_RANGE: Option<PresetIntegerRange> = T::INTEGER_RANGE;
@@ -1473,18 +1488,16 @@ impl<T: FieldValue + Copy> FieldValue for Levels<T> {
 
     const EXPECTED: &'static str = "one value for every frame, or four values for key, base, mid and leaf frames, separated by commas (by slashes for mds0_budgets)";
     fn parse(value: &str) -> Option<Self> {
-        if let Some(all) = T::parse(value) {
-            return Some(Self::all(all));
-        }
-        let separator = if value.contains('/') { '/' } else { ',' };
-        let mut values = value.split(separator).map(T::parse);
-        let parsed = [
-            values.next()??,
-            values.next()??,
-            values.next()??,
-            values.next()??,
-        ];
-        values.next().is_none().then_some(Self::by_frame(parsed))
+        let mut parsed = [T::default(); 4];
+        let all = parse_levels_dyn(value, &mut |idx, part| {
+            parsed[idx] = T::parse(part)?;
+            Some(())
+        })?;
+        Some(if all {
+            Self::all(parsed[0])
+        } else {
+            Self::by_frame(parsed)
+        })
     }
 }
 
@@ -1501,10 +1514,24 @@ impl FieldValue for [bool; 3] {
     }
 }
 
-fn parse_triple<T: FieldValue>(value: &str) -> Option<[T; 3]> {
-    let mut values = value.split(',').map(T::parse);
-    let parsed = [values.next()??, values.next()??, values.next()??];
-    values.next().is_none().then_some(parsed)
+fn parse_triple_dyn(
+    value: &str,
+    parse_one: &mut dyn FnMut(usize, &str) -> Option<()>,
+) -> Option<()> {
+    let mut parts = value.split(',');
+    for idx in 0..3 {
+        parse_one(idx, parts.next()?)?;
+    }
+    parts.next().is_none().then_some(())
+}
+
+fn parse_triple<T: FieldValue + Copy + Default>(value: &str) -> Option<[T; 3]> {
+    let mut parsed = [T::default(); 3];
+    parse_triple_dyn(value, &mut |idx, part| {
+        parsed[idx] = T::parse(part)?;
+        Some(())
+    })?;
+    Some(parsed)
 }
 
 trait AssignField {
