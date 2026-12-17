@@ -70,27 +70,18 @@ pub(super) fn band(
     samples: &mut [u8],
     stride: usize,
     first: usize,
-    (edges, segments, edge_stride): (&[DeblockEdge], usize, usize),
+    runs: (&[DeblockEdge], usize, usize),
     live: &[bool],
 ) {
+    let (edges, segments, edge_stride) = runs;
     if segments >= SEGMENTS {
-        return vertical(
-            token,
-            samples,
-            stride,
-            first,
-            (edges, segments, edge_stride),
-            live,
-        );
+        return vertical(token, samples, stride, first, runs, live);
     }
     for (column, _) in live.iter().enumerate().filter(|(_, live)| **live) {
-        let mut run = [DeblockEdge::NONE; SEGMENTS];
-        for (k, slot) in run.iter_mut().take(segments).enumerate() {
-            *slot = edges
-                .get(column + k * edge_stride)
-                .copied()
-                .unwrap_or_default();
-        }
+        let run: [_; SEGMENTS] = core::array::from_fn(|k| {
+            let edge = edges.get(column + k * edge_stride);
+            edge.copied().unwrap_or_default()
+        });
         let first = first + 4 * column;
         window::<true>(token, samples, stride, first, &run[..segments]);
     }
@@ -104,10 +95,8 @@ fn window<const VERTICAL: bool>(
     edges: &[DeblockEdge],
 ) {
     let count = edges.len();
-    let mut padded = [DeblockEdge::NONE; SEGMENTS];
-    for (lane, edge) in padded.iter_mut().zip(edges) {
-        *lane = *edge;
-    }
+    let padded: [_; SEGMENTS] =
+        core::array::from_fn(|lane| edges.get(lane).copied().unwrap_or_default());
     if padded.iter().all(|edge| edge.is_none()) {
         return;
     }
@@ -140,26 +129,6 @@ fn window<const VERTICAL: bool>(
 }
 
 pub(super) const MAX_STRIDE: usize = 1 << 24;
-
-macro_rules! for_chunks {
-    ($token:ident, $edges:ident, |$start:ident, $low:ident, $high:ident, $widest:ident| $body:block) => {
-        let count = $edges.len();
-        for chunk in 0..count.div_ceil(SEGMENTS) {
-            let $start = (chunk * SEGMENTS).min(count - SEGMENTS);
-            let done = chunk * SEGMENTS - $start;
-            let Some(run) = $edges.get($start..).and_then(<[DeblockEdge]>::first_chunk::<SEGMENTS>)
-            else {
-                return;
-            };
-            let lanes = run.map(|edge| edge.0 as i64);
-            if lanes.iter().fold(0, |any, lane| any | lane) == 0 {
-                continue;
-            }
-            let ($low, $high, $widest) = pack($token, lanes, done as i32);
-            if $widest != 0 $body
-        }
-    };
-}
 
 kernel!(
     #[inline(always)]
@@ -400,42 +369,64 @@ kernel!(
         if !(LINES..=MAX_STRIDE).contains(&stride) {
             return;
         }
-        for_chunks!(token, edges, |start, low, high, widest| {
-            let first = first + 4 * start;
-            let mut rows = [_mm256_setzero_si256(); 2 * REACH];
-            macro_rules! band {
-                ($reach:literal, $row:ident, $vector:ident, $body:block) => {{
-                    let origin = first - $reach * stride;
-                    let span = (2 * $reach - 1) * stride;
-                    if let Some(band) = samples.get_mut(origin..origin + span + LINES) {
-                        let vectors = &mut rows[REACH - $reach..REACH + $reach];
-                        for (line, $vector) in vectors.iter_mut().enumerate() {
-                            let $row = &mut band[line * stride..line * stride + LINES];
-                            $body
+        let start_at = |chunk: usize| (chunk * SEGMENTS).min(edges.len() - SEGMENTS);
+        let lanes_at = |chunk: usize| {
+            let run = edges.get(start_at(chunk)..);
+            let run = run.and_then(<[DeblockEdge]>::first_chunk::<SEGMENTS>);
+            run.map_or([0; SEGMENTS], |run| run.map(|edge| edge.0 as i64))
+        };
+        let chunks = edges.len().div_ceil(SEGMENTS);
+        for base in (0..chunks).step_by(64) {
+            let mut pending = 0u64;
+            for chunk in (base..chunks.min(base + 64)).rev() {
+                let any = lanes_at(chunk).iter().fold(0, |any, lane| any | lane);
+                pending = pending << 1 | u64::from(any != 0);
+            }
+            while pending != 0 {
+                let chunk = base + pending.trailing_zeros() as usize;
+                pending &= pending - 1;
+                let start = start_at(chunk);
+                let done = (chunk * SEGMENTS - start) as i32;
+                let (low, high, widest) = pack(token, lanes_at(chunk), done);
+                if widest == 0 {
+                    continue;
+                }
+                let first = first + 4 * start;
+                let mut rows = [_mm256_setzero_si256(); 2 * REACH];
+                macro_rules! band {
+                    ($reach:literal, $row:ident, $vector:ident, $body:block) => {{
+                        let origin = first - $reach * stride;
+                        let span = (2 * $reach - 1) * stride;
+                        if let Some(band) = samples.get_mut(origin..origin + span + LINES) {
+                            let vectors = &mut rows[REACH - $reach..REACH + $reach];
+                            for (line, $vector) in vectors.iter_mut().enumerate() {
+                                let $row = &mut band[line * stride..line * stride + LINES];
+                                $body
+                            }
                         }
-                    }
-                }};
-            }
-            macro_rules! rows {
-                ($class:literal, $reach:literal) => {{
-                    band!($reach, row, vector, {
-                        *vector = u8x32::from_slice(token, row).into();
-                    });
-                    if filter_chunk!(token, rows, low, high, $class) {
-                        band!($class, row, vector, {
-                            u8x32::simd_from(token, *vector).store_slice(row);
+                    }};
+                }
+                macro_rules! rows {
+                    ($class:literal, $reach:literal) => {{
+                        band!($reach, row, vector, {
+                            *vector = u8x32::from_slice(token, row).into();
                         });
-                    }
-                }};
+                        if filter_chunk!(token, rows, low, high, $class) {
+                            band!($class, row, vector, {
+                                u8x32::simd_from(token, *vector).store_slice(row);
+                            });
+                        }
+                    }};
+                }
+                match widest {
+                    1 => rows!(1, 3),
+                    3 => rows!(3, 4),
+                    4 => rows!(4, 5),
+                    6 => rows!(6, 7),
+                    _ => rows!(8, 8),
+                }
             }
-            match widest {
-                1 => rows!(1, 3),
-                3 => rows!(3, 4),
-                4 => rows!(4, 5),
-                6 => rows!(6, 7),
-                _ => rows!(8, 8),
-            }
-        });
+        }
     }
 );
 
@@ -503,114 +494,122 @@ kernel!(
             else {
                 return;
             };
-            for (column, _) in live.iter().enumerate().filter(|(_, live)| **live) {
-                let lanes = rows.map(|row| row.get(column).map_or(0, |edge| edge.0 as i64));
-                let (low, high, widest) = pack(token, lanes, done as i32);
-                if widest == 0 {
-                    continue;
+            for (group, live) in live.chunks(64).enumerate() {
+                let mut pending = 0u64;
+                for &live in live.iter().rev() {
+                    pending = pending << 1 | u64::from(live);
                 }
-                let Some(block) = band.get_mut(4 * column..4 * column + block_len) else {
-                    return;
-                };
-                macro_rules! line {
-                    ($i:expr) => {
-                        &mut block[$i * stride..$i * stride + 2 * REACH]
+                while pending != 0 {
+                    let column = 64 * group + pending.trailing_zeros() as usize;
+                    pending &= pending - 1;
+                    let lanes = rows.map(|row| row.get(column).map_or(0, |edge| edge.0 as i64));
+                    let (low, high, widest) = pack(token, lanes, done as i32);
+                    if widest == 0 {
+                        continue;
+                    }
+                    let Some(block) = band.get_mut(4 * column..4 * column + block_len) else {
+                        return;
                     };
-                }
-                macro_rules! restore_narrow {
-                    ($rows:ident) => {{
-                        let mut v = core::array::from_fn(|i| $rows[REACH / 2 + i]);
-                        for _ in 0..3 {
-                            narrow_round(token, &mut v);
-                        }
-                        let mut put = |i: usize, word: i64| {
-                            line!(i)[REACH / 2..REACH / 2 + 8].copy_from_slice(&word.to_le_bytes()); // splot-copy-ok: one 8-byte store
+                    macro_rules! line {
+                        ($i:expr) => {
+                            &mut block[$i * stride..$i * stride + 2 * REACH]
                         };
-                        each!(I in [0, 1, 2, 3, 4, 5, 6, 7] {
-                            put(2 * I, _mm256_extract_epi64::<0>(v[I]));
-                            put(2 * I + 1, _mm256_extract_epi64::<1>(v[I]));
-                            put(16 + 2 * I, _mm256_extract_epi64::<2>(v[I]));
-                            put(17 + 2 * I, _mm256_extract_epi64::<3>(v[I]));
-                        });
-                    }};
-                }
-                macro_rules! narrow {
-                    ($class:literal) => {{
-                        let mut word = |i: usize| {
-                            let mut bytes = [0; 8];
-                            bytes.copy_from_slice(&line!(i)[REACH / 2..REACH / 2 + 8]); // splot-copy-ok: one 8-byte load
-                            f64::from_bits(u64::from_le_bytes(bytes))
-                        };
-                        let mut pair = |low, high| _mm_castpd_si128(_mm_setr_pd(word(low), word(high)));
-                        let mut v = [_mm256_setzero_si256(); 8];
-                        each!(I in [0, 1, 2, 3, 4, 5, 6, 7] {
-                            v[I] = _mm256_inserti128_si256::<1>(
-                                _mm256_castsi128_si256(pair(2 * I, 2 * I + 1)),
-                                pair(16 + 2 * I, 17 + 2 * I),
-                            );
-                        });
-                        for _ in 0..4 {
-                            narrow_round(token, &mut v);
-                        }
-                        let mut rows = [_mm256_setzero_si256(); 2 * REACH];
-                        each!(I in [0, 1, 2, 3, 4, 5, 6, 7] {
-                            rows[REACH / 2 + I] = v[I];
-                        });
-                        if filter_chunk!(token, rows, low, high, $class) {
-                            if $class == 1 {
-                                let p = rows[REACH - 1];
-                                let q = rows[REACH];
-                                let lo = _mm256_unpacklo_epi8(p, q);
-                                let hi = _mm256_unpackhi_epi8(p, q);
-                                let mut put = |i: usize, word: i32| {
-                                    line!(i)[REACH - 1..REACH + 1].copy_from_slice(&(word as u16).to_le_bytes()); // splot-copy-ok: one 2-byte store
-                                };
-                                each!(I in [0, 1, 2, 3, 4, 5, 6, 7] {
-                                    put(I, _mm256_extract_epi16::<{ I as i32 }>(lo));
-                                    put(I + 8, _mm256_extract_epi16::<{ I as i32 }>(hi));
-                                    put(I + 16, _mm256_extract_epi16::<{ I as i32 + 8 }>(lo));
-                                    put(I + 24, _mm256_extract_epi16::<{ I as i32 + 8 }>(hi));
-                                });
-                            } else {
-                                restore_narrow!(rows);
+                    }
+                    macro_rules! restore_narrow {
+                        ($rows:ident) => {{
+                            let mut v = core::array::from_fn(|i| $rows[REACH / 2 + i]);
+                            for _ in 0..3 {
+                                narrow_round(token, &mut v);
                             }
-                        }
-                    }};
-                }
-                macro_rules! wide {
-                    ($class:literal) => {{
-                        let mut load = |i: usize| -> __m128i { u8x16::from_slice(token, line!(i)).into() };
-                        let mut v = [_mm256_setzero_si256(); 16];
-                        each!(I in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
-                            v[I] = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(load(I)), load(I + 16));
-                        });
-                        for _ in 0..4 {
-                            wide_round(token, &mut v);
-                        }
-                        if filter_chunk!(token, v, low, high, $class) {
-                            if $class == 4 {
-                                restore_narrow!(v);
-                            } else {
-                                for _ in 0..4 {
-                                    wide_round(token, &mut v);
+                            let mut put = |i: usize, word: i64| {
+                                line!(i)[REACH / 2..REACH / 2 + 8].copy_from_slice(&word.to_le_bytes()); // splot-copy-ok: one 8-byte store
+                            };
+                            each!(I in [0, 1, 2, 3, 4, 5, 6, 7] {
+                                put(2 * I, _mm256_extract_epi64::<0>(v[I]));
+                                put(2 * I + 1, _mm256_extract_epi64::<1>(v[I]));
+                                put(16 + 2 * I, _mm256_extract_epi64::<2>(v[I]));
+                                put(17 + 2 * I, _mm256_extract_epi64::<3>(v[I]));
+                            });
+                        }};
+                    }
+                    macro_rules! narrow {
+                        ($class:literal) => {{
+                            let mut word = |i: usize| {
+                                let mut bytes = [0; 8];
+                                bytes.copy_from_slice(&line!(i)[REACH / 2..REACH / 2 + 8]); // splot-copy-ok: one 8-byte load
+                                f64::from_bits(u64::from_le_bytes(bytes))
+                            };
+                            let mut pair = |low, high| _mm_castpd_si128(_mm_setr_pd(word(low), word(high)));
+                            let mut v = [_mm256_setzero_si256(); 8];
+                            each!(I in [0, 1, 2, 3, 4, 5, 6, 7] {
+                                v[I] = _mm256_inserti128_si256::<1>(
+                                    _mm256_castsi128_si256(pair(2 * I, 2 * I + 1)),
+                                    pair(16 + 2 * I, 17 + 2 * I),
+                                );
+                            });
+                            for _ in 0..4 {
+                                narrow_round(token, &mut v);
+                            }
+                            let mut rows = [_mm256_setzero_si256(); 2 * REACH];
+                            each!(I in [0, 1, 2, 3, 4, 5, 6, 7] {
+                                rows[REACH / 2 + I] = v[I];
+                            });
+                            if filter_chunk!(token, rows, low, high, $class) {
+                                if $class == 1 {
+                                    let p = rows[REACH - 1];
+                                    let q = rows[REACH];
+                                    let lo = _mm256_unpacklo_epi8(p, q);
+                                    let hi = _mm256_unpackhi_epi8(p, q);
+                                    let mut put = |i: usize, word: i32| {
+                                        line!(i)[REACH - 1..REACH + 1].copy_from_slice(&(word as u16).to_le_bytes()); // splot-copy-ok: one 2-byte store
+                                    };
+                                    each!(I in [0, 1, 2, 3, 4, 5, 6, 7] {
+                                        put(I, _mm256_extract_epi16::<{ I as i32 }>(lo));
+                                        put(I + 8, _mm256_extract_epi16::<{ I as i32 }>(hi));
+                                        put(I + 16, _mm256_extract_epi16::<{ I as i32 + 8 }>(lo));
+                                        put(I + 24, _mm256_extract_epi16::<{ I as i32 + 8 }>(hi));
+                                    });
+                                } else {
+                                    restore_narrow!(rows);
                                 }
-                                let mut put = |i: usize, value: __m128i| {
-                                    u8x16::simd_from(token, value).store_slice(line!(i));
-                                };
-                                each!(I in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
-                                    put(I, _mm256_castsi256_si128(v[I]));
-                                    put(I + 16, _mm256_extracti128_si256::<1>(v[I]));
-                                });
                             }
-                        }
-                    }};
-                }
-                match widest {
-                    1 => narrow!(1),
-                    3 => narrow!(3),
-                    4 => wide!(4),
-                    6 => wide!(6),
-                    _ => wide!(8),
+                        }};
+                    }
+                    macro_rules! wide {
+                        ($class:literal) => {{
+                            let mut load = |i: usize| -> __m128i { u8x16::from_slice(token, line!(i)).into() };
+                            let mut v = [_mm256_setzero_si256(); 16];
+                            each!(I in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
+                                v[I] = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(load(I)), load(I + 16));
+                            });
+                            for _ in 0..4 {
+                                wide_round(token, &mut v);
+                            }
+                            if filter_chunk!(token, v, low, high, $class) {
+                                if $class == 4 {
+                                    restore_narrow!(v);
+                                } else {
+                                    for _ in 0..4 {
+                                        wide_round(token, &mut v);
+                                    }
+                                    let mut put = |i: usize, value: __m128i| {
+                                        u8x16::simd_from(token, value).store_slice(line!(i));
+                                    };
+                                    each!(I in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
+                                        put(I, _mm256_castsi256_si128(v[I]));
+                                        put(I + 16, _mm256_extracti128_si256::<1>(v[I]));
+                                    });
+                                }
+                            }
+                        }};
+                    }
+                    match widest {
+                        1 => narrow!(1),
+                        3 => narrow!(3),
+                        4 => wide!(4),
+                        6 => wide!(6),
+                        _ => wide!(8),
+                    }
                 }
             }
         }
