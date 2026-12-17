@@ -368,7 +368,14 @@ fn motion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) {
                 )
             },
         );
-        pair!(case, "encoder-hme-grid-sad", initial, |kernel, dst| {
+        let id = "encoder-hme-grid-sad";
+        let implementation =
+            if cfg!(target_arch = "x86_64") && matches!(build_backend(), "avx2" | "avx512") {
+                Implementation::new(id, KernelSource::NativeSimd("avx2"))
+            } else {
+                id.into()
+            };
+        pair!(case, implementation, initial, |kernel, dst| {
             kernel.sad8x8_x4(
                 (black_box(src), stride),
                 (black_box(pred), pred_stride),

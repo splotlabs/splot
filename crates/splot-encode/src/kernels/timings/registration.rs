@@ -167,19 +167,14 @@ impl<F: FnOnce() -> u64> Workload<F> {
         self.variant("reference", reference, &initial, &scalar, &simd);
     }
 
-    pub(in crate::kernels) fn entry<S: Debug + PartialEq, R: Debug + PartialEq>(
+    pub(in crate::kernels) fn entry<'a, S: Debug + PartialEq, R: Debug + PartialEq>(
         &self,
-        implementation: &str,
+        implementation: impl Into<Implementation<'a>>,
         initial: impl Fn() -> S,
         scalar: impl Fn(&mut S) -> R,
         simd: impl Fn(&mut S) -> R,
     ) {
-        self.pair(
-            Implementation::from(implementation).production(),
-            initial,
-            scalar,
-            simd,
-        );
+        self.pair(implementation.into().production(), initial, scalar, simd);
     }
 
     pub(in crate::kernels) fn bound<S: Debug + PartialEq, R: Debug + PartialEq>(
