@@ -504,6 +504,23 @@ fn bilinear_lanes_u16<S: Simd>(simd: S, window: &[u16], [near, far]: [u16; 2], o
                     #[inline(always)]
                     |tap: usize| u16x16::from_slice(simd, &window[at + tap..at + tap + 16])
                 };
+                #[cfg(target_arch = "x86_64")]
+                if let Some(t) = simd.level().as_avx2() {
+                    use core::arch::x86_64::*;
+                    use fearless_simd::SimdInto;
+                    fearless_simd::kernel!(
+                        /// Non-copy shifts are 1..=31. Moving the weight to Q15 rounds the signed difference in one multiply.
+                        #[inline]
+                        fn interpolate(_t: Avx2, a: __m256i, b: __m256i, far: u16) -> __m256i {
+                            let weight = _mm256_set1_epi16((far << 10) as i16);
+                            let delta = _mm256_mulhrs_epi16(_mm256_sub_epi16(b, a), weight);
+                            _mm256_add_epi16(a, delta)
+                        }
+                    );
+                    let result: u16x16<S> =
+                        interpolate(t, load(1).into(), load(2).into(), far).simd_into(simd);
+                    return result.into();
+                }
                 ((load(1) * near + load(2) * far + 16) >> 5).into()
             },
         );
