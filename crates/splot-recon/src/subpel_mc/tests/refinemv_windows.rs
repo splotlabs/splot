@@ -371,9 +371,10 @@ fn kernel_timing_refinemv_planned_windows() {
     );
     let body = format!("generic.{isa}");
     splot_core::with_simd!(be, simd => {
-        let gv = ("generic", body.as_str(), KernelSource::generic(isa));
-        planned_cases::<u8, _>(sel, gv, simd, refinemv_window::generic::window);
-        let src = if cfg!(target_arch = "aarch64") { KernelSource::Composite } else { gv.2 };
+        let generic = KernelSource::generic(isa);
+        let bytes = if isa == "avx2" { KernelSource::NativeSimd(isa) } else { generic };
+        planned_cases::<u8, _>(sel, ("generic", &body, bytes), simd, refinemv_window::generic::window);
+        let src = if cfg!(target_arch = "aarch64") { KernelSource::Composite } else { generic };
         planned_cases::<u16, _>(sel, ("generic", &body, src), simd, refinemv_window::generic::window);
     });
 }
