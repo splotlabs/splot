@@ -120,7 +120,6 @@ enum GdfTileRows<'a, T> {
 /// rows inside `run.y..run.y + run.height` are read from it; otherwise they are read directly
 /// from `output` one 256-column tile ahead of in-place writes. `external_row` supplies deblocked
 /// (`CurrFrame`) rows and any `CdefFrame` rows outside `run.y..run.y + run.height`.
-#[inline]
 pub fn gdf_filter_run_with<'a, T: ReconSample>(
     backend: SimdBackend,
     bounds: &LoopRestorationPlaneBounds,

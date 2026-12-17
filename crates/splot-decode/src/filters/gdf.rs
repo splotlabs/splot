@@ -103,10 +103,13 @@ def_fns! {
     pub(crate) fn is_active(core: &FrameHeaderCore, block_grid: Option<&GdfBlockGrid>, bit_depth: BitDepth, reference: Option<GdfReferenceContext>) -> Result<bool> =>
         gdf_config(core, block_grid, bit_depth, reference).map(|c| c.is_some());
     #[expect(clippy::too_many_arguments)]
-    pub fn apply_stripe['a, T: ReconSample](backend: splot_core::simd::SimdBackend, core: &FrameHeaderCore, geom: (usize, usize, usize, usize, usize), separate_cdef: Option<(&'a [T], usize)>, output: &mut [T], (block_grid, lossless_grid): (Option<&GdfBlockGrid>, Option<&crate::filters::lossless::LosslessBlockGrid>), bit_depth: BitDepth, disable_loopfilters_across_tiles: bool, reference: Option<GdfReferenceContext>, bru_modes: Option<&crate::filters::bru::BruModeMap>, error_mode: bool, external_row: impl Fn(LoopRestorationSource, usize) -> Option<&'a [T]>) -> Result<()> => {
+    pub fn apply_stripe['a, T: ReconSample](backend: splot_core::simd::SimdBackend, core: &FrameHeaderCore, geom: (usize, usize, usize, usize, usize), separate_cdef: Option<(&'a [T], usize)>, output: &mut [T], grids: (Option<&GdfBlockGrid>, Option<&crate::filters::lossless::LosslessBlockGrid>), bit_depth: BitDepth, disable_loopfilters_across_tiles: bool, reference: Option<GdfReferenceContext>, bru_modes: Option<&crate::filters::bru::BruModeMap>, error_mode: bool, external_row: impl Fn(LoopRestorationSource, usize) -> Option<&'a [T]>) -> Result<()> =>
+        apply_stripe_dyn(backend, core, geom, separate_cdef, output, grids, bit_depth, disable_loopfilters_across_tiles, reference, bru_modes, error_mode, &external_row);
+    #[expect(clippy::too_many_arguments)]
+    fn apply_stripe_dyn['a, T: ReconSample](backend: splot_core::simd::SimdBackend, core: &FrameHeaderCore, geom: (usize, usize, usize, usize, usize), separate_cdef: Option<(&'a [T], usize)>, output: &mut [T], (block_grid, lossless_grid): (Option<&GdfBlockGrid>, Option<&crate::filters::lossless::LosslessBlockGrid>), bit_depth: BitDepth, disable_loopfilters_across_tiles: bool, reference: Option<GdfReferenceContext>, bru_modes: Option<&crate::filters::bru::BruModeMap>, error_mode: bool, external_row: &dyn Fn(LoopRestorationSource, usize) -> Option<&'a [T]>) -> Result<()> => {
         for_each_gdf_run(core, geom, block_grid, bit_depth, disable_loopfilters_across_tiles, reference, bru_modes, error_mode, &mut |bounds, run_cfg, scratch| {
             if let Some(grid) = lossless_grid { keep_lossless_spans(grid, run_cfg, output, &mut scratch.lossless, false)?; }
-            if !gdf_filter_run_with(backend, bounds, run_cfg, separate_cdef, output, &mut scratch.tile, &external_row) { return Err(gdf_state_error()); }
+            if !gdf_filter_run_with(backend, bounds, run_cfg, separate_cdef, output, &mut scratch.tile, external_row) { return Err(gdf_state_error()); }
             if let Some(grid) = lossless_grid { keep_lossless_spans(grid, run_cfg, output, &mut scratch.lossless, true)?; }
             Ok(())
         })
