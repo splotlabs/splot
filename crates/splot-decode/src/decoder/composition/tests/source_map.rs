@@ -87,3 +87,95 @@ fn alpha_has_no_single_source_map() {
         Err(E::UnsupportedSourceMap)
     ));
 }
+
+#[test]
+fn alpha_inputs_match_avm_samples_across_layout_changes() {
+    use PlaneId::{U, V, Y};
+    let ten = include_bytes!(
+        "../../../../../../tests/conformance/vectors/valid/syn-atlas-alpha-paired-10bit.obu"
+    );
+    for (depth, bytes, key) in [(0, ATLAS_ALPHA_8, 2), (1, ten.as_slice(), 5)] {
+        let mut pics = decode_atlas_fixture(bytes, SimdPolicy::Auto);
+        pics.sort_by_key(|p| (p.props().pts, p.extended_layer_id().get()));
+        assert_eq!(pics.len(), key * 4);
+        let mut comp = AtlasCompositor::new(DecodeLimits::default());
+        for (frame, pair) in pics.chunks_exact(2).enumerate() {
+            let layout = global_layout(&pair[0]);
+            let pts = pair[0].props().pts;
+            let expected = compose_raw(&mut comp, layout, pair);
+            let inputs = [&pair[1], &pair[0]];
+            let (canvas, map) = comp.compose_with_inputs(layout, pts, &inputs).unwrap();
+            let mut raw = Vec::new();
+            canvas.write_raw(&mut raw).unwrap();
+            assert_eq!(raw, expected);
+            assert!(map.inputs(U, 1, 0).unwrap().next().is_none());
+            assert_eq!(map.background(U), sample(canvas.plane(U).unwrap(), 1, 0));
+            assert!(matches!(map.inputs(V, 72, 0), Err(E::SampleOutOfBounds)));
+            if frame != 0 && frame != key {
+                continue;
+            }
+            let check = |plane, x, y, tex, mask| {
+                let mut layers = map.inputs(plane, x, y).unwrap();
+                let input = layers.next().unwrap();
+                assert!(layers.next().is_none());
+                let read = |s: AtlasSampleSource, p, index| {
+                    assert_eq!((s.segment_index, s.picture_index), (index, 1 - index));
+                    (
+                        s.x,
+                        s.y,
+                        sample(inputs[s.picture_index].plane(p).unwrap(), s.x, s.y),
+                    )
+                };
+                assert_eq!(read(input.texture, plane, 1), tex);
+                assert_eq!(input.alpha.map(|s| read(s, Y, 0)), mask);
+                if mask.is_some() {
+                    assert!(matches!(
+                        map.source(plane, x, y),
+                        Err(E::UnsupportedSourceMap)
+                    ));
+                } else {
+                    assert_eq!(map.source(plane, x, y).unwrap(), Some(input.texture));
+                }
+            };
+            if frame == 0 {
+                check(Y, 12, 2, (0, 0, [83, 404][depth]), None);
+                check(
+                    Y,
+                    20,
+                    8,
+                    (6, 6, [202, 740][depth]),
+                    Some((0, 0, [42, 304][depth])),
+                );
+                check(
+                    V,
+                    41,
+                    19,
+                    (28, 18, [212, 823][depth]),
+                    Some((62, 40, [227, 912][depth])),
+                );
+                if depth == 0 {
+                    check(Y, 26, 33, (11, 31, 50), Some((6, 33, 0)));
+                } else {
+                    check(Y, 45, 55, (26, 53, 811), Some((25, 62, 0)));
+                }
+                continue;
+            }
+            check(
+                U,
+                54,
+                26,
+                (22, 24, [72, 163][depth]),
+                Some((56, 48, [91, 71][depth])),
+            );
+            check(V, 71, 31, (34, 29, [7, 966][depth]), None);
+            assert!(matches!(
+                comp.compose_with_inputs(global_layout(&pics[0]), pts, &inputs),
+                Err(E::StaleLayout(_))
+            ));
+            assert!(matches!(
+                comp.compose_with_inputs(layout, pts, &inputs[..1]),
+                Err(E::MissingPicture(_))
+            ));
+        }
+    }
+}
