@@ -262,21 +262,21 @@ def_fns! {
                 let lim_x = px.saturating_add(wid.saturating_sub(1)).min(max_x);
                 build_middle_mrl_idif(
                     wid, mrl_idx, &mut above_idif,
-                    |neg| { if have_left { gather_row_clamped(ws, PlaneId::Y, (sub_or_inv(px, neg.len())?, ar), px - 1, neg)?; } else { neg.fill(ws.reconstructed_sample(PlaneId::Y, px, ar)?); } Ok(()) },
-                    |pos| Ok(gather_row_clamped(ws, PlaneId::Y, (px, ar), lim_x, pos)?),
+                    &mut |neg| { if have_left { gather_row_clamped(ws, PlaneId::Y, (sub_or_inv(px, neg.len())?, ar), px - 1, neg)?; } else { neg.fill(ws.reconstructed_sample(PlaneId::Y, px, ar)?); } Ok(()) },
+                    &mut |pos| Ok(gather_row_clamped(ws, PlaneId::Y, (px, ar), lim_x, pos)?),
                 )?;
                 if have_left {
                     let lc = sub_or_inv(px, 1 + mrl_idx)?;
                     let lim_y = py.saturating_add(hgt.saturating_sub(1)).min(max_y);
                     build_middle_mrl_idif(
                         hgt, mrl_idx, &mut left_idif,
-                        |neg| {
+                        &mut |neg| {
                             let prev_y = sub_or_inv(py, 1)?;
                             if is_sb_boundary { neg.fill(ws.reconstructed_sample(PlaneId::Y, lc, prev_y)?); }
                             else { gather_column_clamped(ws, PlaneId::Y, (lc, sub_or_inv(py, neg.len())?), prev_y, neg)?; }
                             Ok(())
                         },
-                        |pos| Ok(gather_column_clamped(ws, PlaneId::Y, (lc, py), lim_y, pos)?),
+                        &mut |pos| Ok(gather_column_clamped(ws, PlaneId::Y, (lc, py), lim_y, pos)?),
                     )?;
                 } else { let seed = ws.reconstructed_sample(PlaneId::Y, px, ar)?; filled_middle_mrl_idif(hgt, mrl_idx, seed, seed, &mut left_idif)?; }
             }
@@ -285,7 +285,7 @@ def_fns! {
                 let seed = ws.reconstructed_sample(PlaneId::Y, lc, py)?;
                 let lim_y = py.saturating_add(hgt.saturating_sub(1)).min(max_y);
                 filled_middle_mrl_idif(wid, mrl_idx, seed, seed, &mut above_idif)?;
-                build_middle_mrl_idif(hgt, mrl_idx, &mut left_idif, |neg| { neg.fill(seed); Ok(()) }, |pos| Ok(gather_column_clamped(ws, PlaneId::Y, (lc, py), lim_y, pos)?))?;
+                build_middle_mrl_idif(hgt, mrl_idx, &mut left_idif, &mut |neg| { neg.fill(seed); Ok(()) }, &mut |pos| Ok(gather_column_clamped(ws, PlaneId::Y, (lc, py), lim_y, pos)?))?;
             }
             (false, false) => {
                 let corner = noneighbour_corner::<T>(bd);
@@ -298,9 +298,9 @@ def_fns! {
     };
 
     fn filled_middle_mrl_idif[T: ReconSample](side: usize, mrl_idx: usize, neg: T, pos: T, edge: &mut TwoSidedMiddleIdifEdge<T>) -> Res =>
-        build_middle_mrl_idif(side, mrl_idx, edge, |run| { run.fill(neg); Ok(()) }, |run| { run.fill(pos); Ok(()) });
+        build_middle_mrl_idif(side, mrl_idx, edge, &mut |run| { run.fill(neg); Ok(()) }, &mut |run| { run.fill(pos); Ok(()) });
 
-    fn build_middle_mrl_idif[T: ReconSample](side: usize, mrl_idx: usize, edge: &mut TwoSidedMiddleIdifEdge<T>, neg: impl FnOnce(&mut [T]) -> Res, pos: impl FnOnce(&mut [T]) -> Res) -> Res => {
+    fn build_middle_mrl_idif[T: ReconSample](side: usize, mrl_idx: usize, edge: &mut TwoSidedMiddleIdifEdge<T>, neg: &mut dyn FnMut(&mut [T]) -> Res, pos: &mut dyn FnMut(&mut [T]) -> Res) -> Res => {
         let len = side.checked_add(mrl_idx).and_then(|val| val.checked_add(4)).ok_or_else(inv_edge)?;
         edge.resize(len)?;
         let (head, rest) = edge.split_at_mut(2 + mrl_idx);

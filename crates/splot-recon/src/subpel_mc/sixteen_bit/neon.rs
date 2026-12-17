@@ -20,22 +20,6 @@ use fearless_simd::{Neon, SimdBase, SimdFrom, i16x8, i32x4, i32x8, u16x8};
 type ProgramPlane<'a, 'b> = ([&'b [u16]; 2], &'a mut [u16], usize);
 
 #[inline]
-pub(super) fn predict(t: Neon, block: &Block<'_, u16>, sink: &mut Sink<'_>) {
-    predict_lanes(t, block, sink);
-}
-
-#[inline]
-pub(super) fn compound_cell(
-    t: Neon,
-    blocks: [&Block<'_, u16>; 2],
-    clip: (i32, u16),
-    output: &mut [u16],
-    stride: usize,
-) {
-    cell_pair(t, blocks, clip, output, stride);
-}
-
-#[inline]
 pub(super) fn compound_windows(
     t: Neon,
     views: [&PlaneSlice<'_, u16>; 2],
@@ -91,12 +75,13 @@ macro_rules! specialize {
 macro_rules! specialize_pairs {
     ($width:expr, $h:expr, $v:expr, $f:ident $args:tt) => {
         specialize_pairs!(@ $width, $h, $v, $f $args,
-            [1 1, 1 2, 1 3, 1 4, 2 1, 2 2, 2 3, 2 4, 3 1, 3 2, 3 3, 3 4, 4 1, 4 2, 4 3, 4 4])
+            [1 2, 1 3, 1 4, 2 1, 2 2, 2 3, 2 4],
+            [1 2, 1 3, 1 4, 2 1, 2 2, 2 3, 2 4, 3 1, 3 2, 3 3, 3 4, 4 1, 4 2, 4 3, 4 4])
     };
-    (@ $width:expr, $h:expr, $v:expr, $f:ident $args:tt, [$($hh:literal $vv:literal),*]) => {
+    (@ $width:expr, $h:expr, $v:expr, $f:ident $args:tt, [$($h4:literal $v4:literal),*], [$($h8:literal $v8:literal),*]) => {
         match ($width == 4, $h.min(4), $v.min(4)) {
-            $((true, $hh, $vv) => $f::<4, $hh, $vv, _> $args,)*
-            $((false, $hh, $vv) => $f::<8, $hh, $vv, _> $args,)*
+            $((true, $h4, $v4) => $f::<4, $h4, $v4, _> $args,)*
+            $((false, $h8, $v8) => $f::<8, $h8, $v8, _> $args,)*
             _ => {}
         }
     };
@@ -104,7 +89,7 @@ macro_rules! specialize_pairs {
 
 fearless_simd::kernel!(
     #[inline]
-    fn predict_lanes(t: Neon, block: &Block<'_, u16>, sink: &mut Sink<'_>) {
+    pub(super) fn predict(t: Neon, block: &Block<'_, u16>, sink: &mut Sink<'_>) {
         let w = block.w;
         match sink {
             Sink::PutWide {
@@ -164,7 +149,7 @@ fearless_simd::kernel!(
 
 fearless_simd::kernel!(
     #[inline]
-    fn cell_pair(
+    pub(super) fn compound_cell(
         t: Neon,
         blocks: [&Block<'_, u16>; 2],
         clip: (i32, u16),
@@ -652,14 +637,32 @@ fn blend((first, second): Sums, (low, high): Sums, forward: i32) -> uint16x8_t {
 fn shapes(t: Neon, block: &Block<'_, u16>, out: &mut impl WordOut, max: u16) {
     let width = if block.w == 4 { 4 } else { 8 };
     match (block.horizontal, block.vertical) {
-        (Some(taps), None) => specialize!(width, taps.count, horizontal(t, block, taps, out, max)),
+        (Some(taps), None) => match (width, taps.count) {
+            (4, 1) => horizontal::<4, 1, _>(t, block, taps, out, max),
+            (4, _) => horizontal::<4, 2, _>(t, block, taps, out, max),
+            (_, 1) => horizontal::<8, 1, _>(t, block, taps, out, max),
+            (_, 2) => horizontal::<8, 2, _>(t, block, taps, out, max),
+            (_, 3) => horizontal::<8, 3, _>(t, block, taps, out, max),
+            (_, _) => horizontal::<8, 4, _>(t, block, taps, out, max),
+        },
         (None, Some(taps)) => specialize!(width, taps.count, vertical(t, block, taps, out, max)),
-        (Some(h_taps), Some(v_taps)) => specialize_pairs!(
-            width,
-            h_taps.count,
-            v_taps.count,
-            two_pass(t, block, (h_taps, v_taps), out, max)
-        ),
+        (Some(h_taps), Some(v_taps)) => {
+            if h_taps.count == 1 && v_taps.count == 1 {
+                let pair = (eighths(weights(t, h_taps)), eighths(weights(t, v_taps)));
+                if width == 4 {
+                    bilinear_two_pass::<4, _>(t, block, pair, out, max);
+                } else {
+                    bilinear_two_pass::<8, _>(t, block, pair, out, max);
+                }
+                return;
+            }
+            specialize_pairs!(
+                width,
+                h_taps.count,
+                v_taps.count,
+                two_pass(t, block, (h_taps, v_taps), out, max)
+            );
+        }
         (None, None) => {}
     }
 }
@@ -847,13 +850,9 @@ fn horizontal<const W: usize, const P: usize, O: WordOut>(
     let none = (vdupq_n_s32(0), vdupq_n_s32(0));
     if W == 4 {
         let row_sums = |row: &[u16]| -> Option<int32x4_t> {
-            let (a, b) = if P > 2 {
-                row16(t, row)?
-            } else {
-                row8(t, row).map(|a| (a, a))?
-            };
+            let a = row8(t, row)?;
             Some(vrshlq_s32(
-                sums4::<P>(weights, |k| vget_low_s16(slide(a, b, k))),
+                sums4::<P>(weights, |k| vget_low_s16(slide(a, a, k))),
                 round0,
             ))
         };
@@ -869,11 +868,10 @@ fn horizontal<const W: usize, const P: usize, O: WordOut>(
             }
             Some((row_sums(a)?, row_sums(b)?))
         };
-        let reach = if P > 2 { 16 } else { 8 };
         let emit = |a: O::Row<'_>, b: O::Row<'_>, x: Sums| {
             store::<O>(t, clip, (a, Some(b)), narrow::<4>(x), x);
         };
-        rows::pairs::<u16, _, _, O, 0>(block, out, reach, none, line, |_, next| next, emit);
+        rows::pairs::<u16, _, _, O, 0>(block, out, 8, none, line, |_, next| next, emit);
         return;
     }
     let line = |row: &[u16]| -> Option<Sums> {
@@ -945,20 +943,12 @@ fn two_pass<const W: usize, const H: usize, const V: usize, O: WordOut>(
     max: u16,
 ) {
     let (h_weights, v_weights) = (weights(t, h_taps), weights(t, v_taps));
-    if H == 1 && V == 1 {
-        bilinear_two_pass::<W, O>(t, block, (eighths(h_weights), eighths(v_weights)), out, max);
-        return;
-    }
     let (clip, shift) = (clip(out, max), vdupq_n_s32(-7));
     let narrow3 = |(low, high): Sums| vrshrn_high_n_s32::<3>(vrshrn_n_s32::<3>(low), high);
     if W == 4 {
         let row_sums = |row: &[u16]| -> Option<int32x4_t> {
-            let (a, b) = if H > 2 {
-                row16(t, row)?
-            } else {
-                row8(t, row).map(|a| (a, a))?
-            };
-            Some(sums4::<H>(h_weights, |k| vget_low_s16(slide(a, b, k))))
+            let a = row8(t, row)?;
+            Some(sums4::<H>(h_weights, |k| vget_low_s16(slide(a, a, k))))
         };
         let line = |a: &[u16], b: &[u16]| Some(narrow3((row_sums(a)?, row_sums(b)?)));
         let vertical =
@@ -966,8 +956,7 @@ fn two_pass<const W: usize, const H: usize, const V: usize, O: WordOut>(
         let emit = |a: O::Row<'_>, b: O::Row<'_>, y: Sums| {
             store::<O>(t, clip, (a, Some(b)), narrow::<11>(y), round(y, shift));
         };
-        let reach = if H > 2 { 16 } else { 8 };
-        rows::pairs::<u16, _, _, O, V>(block, out, reach, vdupq_n_s16(0), line, vertical, emit);
+        rows::pairs::<u16, _, _, O, V>(block, out, 8, vdupq_n_s16(0), line, vertical, emit);
         return;
     }
     let line = |row: &[u16]| {

@@ -99,15 +99,33 @@ mod private {
         {
             None
         }
+        fn rows_u8<'a>(_rows: &'a [&'a [Self]]) -> Option<&'a [&'a [u8]]>
+        where
+            Self: Sized,
+        {
+            None
+        }
+        fn rows_u16<'a>(_rows: &'a [&'a [Self]]) -> Option<&'a [&'a [u16]]>
+        where
+            Self: Sized,
+        {
+            None
+        }
     }
     impl Sealed for u8 {
         fn plane_u8<'a, 's>(v: &'s PlaneSlice<'a, Self>) -> Option<&'s PlaneSlice<'a, u8>> {
             Some(v)
         }
+        fn rows_u8<'a>(rows: &'a [&'a [Self]]) -> Option<&'a [&'a [u8]]> {
+            Some(rows)
+        }
     }
     impl Sealed for u16 {
         fn plane_u16<'a, 's>(v: &'s PlaneSlice<'a, Self>) -> Option<&'s PlaneSlice<'a, u16>> {
             Some(v)
+        }
+        fn rows_u16<'a>(rows: &'a [&'a [Self]]) -> Option<&'a [&'a [u16]]> {
+            Some(rows)
         }
     }
 }

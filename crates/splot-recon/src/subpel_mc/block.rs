@@ -247,7 +247,7 @@ pub(super) fn stage_needed<T>(block: &Block<'_, T>) -> usize {
     stage_len(rows, block.w, block.vertical)
 }
 
-pub(super) trait Sample: super::portable::Lanes {
+pub(super) trait Sample: crate::ReconSample {
     fn with_storage<R>(slot: usize, len: usize, f: impl FnOnce(&mut [Self]) -> R) -> R;
     fn bytes<S: Simd, const PADDED: bool>(simd: S, samples: &[Self], at: usize)
     -> Option<u8x16<S>>;

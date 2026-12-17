@@ -184,7 +184,7 @@ pub fn build_bridge_frame_header(
         false,
         ObuType::BridgeFrame,
         bytes,
-        |core| {
+        &|core| {
             core.status == FrameHeaderParseStatus::InterHeaderComplete
                 && core.is_bridge
                 && core.consumed_bits == bit_len

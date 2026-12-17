@@ -493,9 +493,8 @@ macro_rules! by_lane_kernel {
                     }
                     match (window, output) {
                         (Rows::Words(window), Out::Words(output)) => run!(window, output),
-                        (Rows::Words(window), Out::Bytes(output)) => run!(window, output),
-                        (Rows::Bytes(window), Out::Words(output)) => run!(window, output),
                         (Rows::Bytes(window), Out::Bytes(output)) => run!(window, output),
+                        _ => false,
                     }
                 }
             );

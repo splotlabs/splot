@@ -57,6 +57,10 @@ pub(super) fn predict<T: ReconSample>(
 
 #[inline]
 fn predict_u16(backend: SimdBackend, block: &Block<'_, u16>, sink: &mut Sink<'_>) {
+    if block.w == 4 && block.horizontal.is_some_and(|taps| taps.count > 2) {
+        super::portable::predict_staged(backend, block, sink);
+        return;
+    }
     dispatch!(
         backend,
         predict(block, sink),

@@ -136,20 +136,13 @@ impl<R: Read + Send> UnitSource for ReaderUnits<R> {
                     }
                     return Ok(None);
                 };
-                let (mut props, mut ivf_frame, unit_len, unit_offset) = (crate::DataProps::default(), None, unit.bytes.len(), unit.offset.get());
-                if let Some(pts) = unit.pts {
-                    self.limits.ensure(DecodeLimitName::MaxIvfFrameRecords, unit.index as u64 + 1)?;
-                    if unit.bytes.is_empty() { continue; }
-                    props = props.with_pts(pts.cast_signed());
-                    ivf_frame = Some(DecodeIvfFrameContext::new(unit.index, unit.offset, unit_len as u32, pts));
+                let meta = (unit.bytes.len(), unit.offset, unit.pts, unit.index);
+                if let Some(out) = finish_reader_unit(buffers, idx, meta, &self.limits, &mut self.last_unit_len)? {
+                    self.ensure_fourcc()?;
+                    self.ensure_input()?;
+                    self.yielded = true;
+                    return Ok(Some(out));
                 }
-                let out = SourceUnit { bytes: UnitBytes::new(Arc::clone(buffer), unit_offset), ivf_frame, props };
-                self.last_unit_len = unit_len;
-                trim_excess_oversized_buffers(buffers, unit_len);
-                self.ensure_fourcc()?;
-                self.ensure_input()?;
-                self.yielded = true;
-                return Ok(Some(out));
             }
         };
         fn ivf_header(&self) -> Option<IvfHeader> => self.units.ivf_header();
@@ -157,6 +150,18 @@ impl<R: Read + Send> UnitSource for ReaderUnits<R> {
 }
 
 bs_fns! {
+    fn finish_reader_unit(buffers: &mut [Arc<Vec<u8>>], idx: usize, (unit_len, unit_offset, pts, index): (usize, ByteOffset, Option<u64>, usize), limits: &DecodeLimits, last_len: &mut usize) -> Result<Option<SourceUnit>> => {
+        let (mut props, mut ivf_frame) = (crate::DataProps::default(), None);
+        if let Some(pts) = pts {
+            limits.ensure(DecodeLimitName::MaxIvfFrameRecords, index as u64 + 1)?;
+            if unit_len == 0 { return Ok(None); }
+            (props, ivf_frame) = (props.with_pts(pts.cast_signed()), Some(DecodeIvfFrameContext::new(index, unit_offset, unit_len as u32, pts)));
+        }
+        let out = SourceUnit { bytes: UnitBytes::new(Arc::clone(&buffers[idx]), unit_offset.get()), ivf_frame, props };
+        *last_len = unit_len;
+        trim_excess_oversized_buffers(buffers, unit_len);
+        Ok(Some(out))
+    };
     fn ivf_malformed(error: &IvfError) -> DecodeError => DecodeError::MalformedSource { issue: issue_from_ivf_error(error) };
     fn clear_if_unique(slot: &mut Arc<Vec<u8>>) => { if let Some(buf) = Arc::get_mut(slot) { *buf = Vec::new(); } };
     fn oversize_threshold(len: usize) -> usize => len.max(16 * 1024).saturating_mul(4);

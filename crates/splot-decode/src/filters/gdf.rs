@@ -103,7 +103,16 @@ def_fns! {
     pub(crate) fn is_active(core: &FrameHeaderCore, block_grid: Option<&GdfBlockGrid>, bit_depth: BitDepth, reference: Option<GdfReferenceContext>) -> Result<bool> =>
         gdf_config(core, block_grid, bit_depth, reference).map(|c| c.is_some());
     #[expect(clippy::too_many_arguments)]
-    pub fn apply_stripe['a, T: ReconSample](backend: splot_core::simd::SimdBackend, core: &FrameHeaderCore, (width, frame_height, y, height, stride): (usize, usize, usize, usize, usize), separate_cdef: Option<(&'a [T], usize)>, output: &mut [T], (block_grid, lossless_grid): (Option<&GdfBlockGrid>, Option<&crate::filters::lossless::LosslessBlockGrid>), bit_depth: BitDepth, disable_loopfilters_across_tiles: bool, reference: Option<GdfReferenceContext>, bru_modes: Option<&crate::filters::bru::BruModeMap>, error_mode: bool, external_row: impl Fn(LoopRestorationSource, usize) -> Option<&'a [T]>) -> Result<()> => {
+    pub fn apply_stripe['a, T: ReconSample](backend: splot_core::simd::SimdBackend, core: &FrameHeaderCore, geom: (usize, usize, usize, usize, usize), separate_cdef: Option<(&'a [T], usize)>, output: &mut [T], (block_grid, lossless_grid): (Option<&GdfBlockGrid>, Option<&crate::filters::lossless::LosslessBlockGrid>), bit_depth: BitDepth, disable_loopfilters_across_tiles: bool, reference: Option<GdfReferenceContext>, bru_modes: Option<&crate::filters::bru::BruModeMap>, error_mode: bool, external_row: impl Fn(LoopRestorationSource, usize) -> Option<&'a [T]>) -> Result<()> => {
+        for_each_gdf_run(core, geom, block_grid, bit_depth, disable_loopfilters_across_tiles, reference, bru_modes, error_mode, &mut |bounds, run_cfg, scratch| {
+            if let Some(grid) = lossless_grid { keep_lossless_spans(grid, run_cfg, output, &mut scratch.lossless, false)?; }
+            if !gdf_filter_run_with(backend, bounds, run_cfg, separate_cdef, output, &mut scratch.tile, &external_row) { return Err(gdf_state_error()); }
+            if let Some(grid) = lossless_grid { keep_lossless_spans(grid, run_cfg, output, &mut scratch.lossless, true)?; }
+            Ok(())
+        })
+    };
+    #[expect(clippy::too_many_arguments)]
+    fn for_each_gdf_run(core: &FrameHeaderCore, (width, frame_height, y, height, stride): (usize, usize, usize, usize, usize), block_grid: Option<&GdfBlockGrid>, bit_depth: BitDepth, disable_loopfilters_across_tiles: bool, reference: Option<GdfReferenceContext>, bru_modes: Option<&crate::filters::bru::BruModeMap>, error_mode: bool, run_filter: &mut dyn FnMut(&LoopRestorationPlaneBounds, &GdfRunConfig, &mut GdfScratch) -> Result<()>) -> Result<()> => {
         let Some(mut config) = gdf_config(core, block_grid, bit_depth, reference)? else { return Ok(()); };
         if error_mode { (config.pix_scale, config.max_sample) = (1 << (12 - i32::from(bit_depth.bits())), 2 * 1024 - 1); }
         if height < 2 || !height.is_multiple_of(2) || width == 0 { return Err(gdf_state_error()); }
@@ -115,30 +124,19 @@ def_fns! {
         let (segment_count, stripe_row, mi_row, tile_mi_row_end) = (tile_columns.map_or(1, |s| s.len().saturating_sub(1)), gdf_stripe_row(core, y, frame_height)?, y / MI_SIZE, tile_end.div_ceil(MI_SIZE));
         with_reusable_scratch(&GDF_SCRATCH, |scratch| {
             for segment_index in 0..segment_count {
-                let (segment_x, segment_width) = if let Some(starts) = tile_columns {
-                    gdf_band_segment(starts.get(segment_index..segment_index.checked_add(2).ok_or_else(gdf_state_error)?).ok_or_else(gdf_state_error)?, width)?
-                } else { (0, width) };
+                let (segment_x, segment_width) = if let Some(starts) = tile_columns { gdf_band_segment(starts.get(segment_index..segment_index.checked_add(2).ok_or_else(gdf_state_error)?).ok_or_else(gdf_state_error)?, width)? } else { (0, width) };
                 let segment_end = segment_x.checked_add(segment_width).ok_or_else(gdf_state_error)?;
                 let bounds = source_bounds(core, (segment_x, y, width), frame_height, disable_loopfilters_across_tiles)?;
                 let mut next_x = segment_x;
                 while next_x < segment_end {
-                    let active = if let Some(modes) = bru_modes {
-                        let r = bru_active_run(modes, mi_row, tile_mi_row_end, next_x, segment_end)?;
-                        next_x = r.end; r
-                    } else { next_x = segment_end; segment_x..segment_end };
-                    if active.is_empty() { continue; }
+                    let active = if let Some(modes) = bru_modes { let r = bru_active_run(modes, mi_row, tile_mi_row_end, next_x, segment_end)?; next_x = r.end; r } else { next_x = segment_end; segment_x..segment_end };
                     let mut active_x = active.start;
                     while active_x < active.end {
                         let run = if config.per_block { block_grid.and_then(|g| g.enabled_run(stripe_row, active_x, active.end)).ok_or_else(gdf_state_error)? } else { active.start..active.end };
                         active_x = run.end;
                         if run.is_empty() { continue; }
-                        let run_cfg = GdfRunConfig {
-                            x: run.start, y, width: run.len(), height, frame_width: width, base_stride: stride, bit_depth,
-                            qp_idx: config.qp_idx, ref_dst_idx: config.ref_dst_idx, pix_scale: config.pix_scale, max_sample: config.max_sample,
-                        };
-                        if let Some(grid) = lossless_grid { keep_lossless_spans(grid, &run_cfg, output, &mut scratch.lossless, false)?; }
-                        if !gdf_filter_run_with(backend, &bounds, &run_cfg, separate_cdef, output, &mut scratch.tile, &external_row) { return Err(gdf_state_error()); }
-                        if let Some(grid) = lossless_grid { keep_lossless_spans(grid, &run_cfg, output, &mut scratch.lossless, true)?; }
+                        let run_cfg = GdfRunConfig { x: run.start, y, width: run.len(), height, frame_width: width, base_stride: stride, bit_depth, qp_idx: config.qp_idx, ref_dst_idx: config.ref_dst_idx, pix_scale: config.pix_scale, max_sample: config.max_sample };
+                        run_filter(&bounds, &run_cfg, scratch)?;
                     }
                 }
             }

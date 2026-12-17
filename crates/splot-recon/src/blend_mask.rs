@@ -325,7 +325,7 @@ fn small_block<P: Copy + Default, O: Copy + Default, const W: usize>(
         output = store_rows::<O, W>((output, stride), &values, LANES / W);
     }
     if !tail0.is_empty() {
-        small_tail::<P, O, W>((output, stride), [tail0, tail1], tail_mask, &chunk);
+        small_tail((output, stride), [tail0, tail1], tail_mask, W, &chunk);
     }
 }
 
@@ -347,10 +347,11 @@ fn store_rows<'a, O: Copy, const W: usize>(
 
 #[cold]
 #[inline(never)]
-fn small_tail<P: Copy + Default, O: Copy + Default, const W: usize>(
-    (output, stride): (&mut [O], usize),
+fn small_tail<P: Copy + Default, O: Copy + Default>(
+    (mut output, stride): (&mut [O], usize),
     preds: [&[P]; 2],
     mask: &[u8],
+    w: usize,
     chunk: &impl Fn(&[P; LANES], &[P; LANES], &[u8; LANES], &mut [O; LANES]),
 ) {
     fn pad<V: Copy + Default>(tail: &[V]) -> [V; LANES] {
@@ -362,7 +363,13 @@ fn small_tail<P: Copy + Default, O: Copy + Default, const W: usize>(
     }
     let mut values = [O::default(); LANES];
     chunk(&pad(preds[0]), &pad(preds[1]), &pad(mask), &mut values);
-    store_rows::<O, W>((output, stride), &values, preds[0].len() / W);
+    for values in values.chunks_exact(w).take(preds[0].len() / w) {
+        let (out, rest) = output.split_at_mut(stride.min(output.len()));
+        output = rest;
+        if let Some(out) = out.get_mut(..w) {
+            out.copy_from_slice(values); // splot-copy-ok: narrow block tail row
+        }
+    }
 }
 
 #[expect(clippy::inline_always)]

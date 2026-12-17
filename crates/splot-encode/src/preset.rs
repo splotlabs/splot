@@ -1507,15 +1507,29 @@ fn parse_triple<T: FieldValue>(value: &str) -> Option<[T; 3]> {
     values.next().is_none().then_some(parsed)
 }
 
-fn parse_field<T: FieldValue>(
+trait AssignField {
+    fn assign(&mut self, value: &str) -> core::result::Result<(), &'static str>;
+}
+
+impl<T: FieldValue> AssignField for T {
+    fn assign(&mut self, value: &str) -> core::result::Result<(), &'static str> {
+        *self = T::parse(value).ok_or(T::EXPECTED)?;
+        Ok(())
+    }
+}
+
+fn assign_field(
+    slot: &mut dyn AssignField,
     field: &'static str,
     value: &str,
-) -> core::result::Result<T, PresetError> {
-    T::parse(value).ok_or_else(|| PresetError::InvalidValue {
-        field,
-        value: value.to_owned(),
-        expected: T::EXPECTED,
-    })
+) -> core::result::Result<&'static str, PresetError> {
+    slot.assign(value)
+        .map(|()| field)
+        .map_err(|expected| PresetError::InvalidValue {
+            field,
+            value: value.to_owned(),
+            expected,
+        })
 }
 
 /// Builds the preset rows, field descriptors and setter from one table.
@@ -1589,13 +1603,11 @@ macro_rules! preset_table {
                 name: &str,
                 value: &str,
             ) -> core::result::Result<&'static str, PresetError> {
-                match name {
-                    $($(stringify!($field) => {
-                        self.$field = parse_field(stringify!($field), value)?;
-                        Ok(stringify!($field))
-                    })*)*
-                    _ => Err(PresetError::UnknownField { name: name.to_owned() }),
-                }
+                let (field, slot): (&'static str, &mut dyn AssignField) = match name {
+                    $($(stringify!($field) => (stringify!($field), &mut self.$field),)*)*
+                    _ => return Err(PresetError::UnknownField { name: name.to_owned() }),
+                };
+                assign_field(slot, field, value)
             }
         }
     };

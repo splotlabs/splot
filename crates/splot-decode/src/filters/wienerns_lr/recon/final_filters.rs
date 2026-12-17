@@ -388,7 +388,7 @@ def_fns! {
         Ok((dst.samples.get_mut(start..).ok_or_else(err)?, dst.stride))
     };
     #[cold] #[inline(never)]
-    fn with_clipped_lr_rows[T: ReconSample, R](geometry: &LrWindowGeometry, scratch: &mut Vec<T>, source: LrPlaneSources<'_, T>, f: impl FnOnce(&[&[T]]) -> Result<R>) -> Result<R> => {
+    fn with_clipped_lr_rows[T: ReconSample](geometry: &LrWindowGeometry, scratch: &mut Vec<T>, source: LrPlaneSources<'_, T>, f: &mut dyn FnMut(&[&[T]]) -> Result<()>) -> Result<()> => {
         let (err, stride, len) = (super::lr_pipeline_state_error, geometry.stride, geometry.rows);
         reserve_window(scratch, source.plane_id, stride.checked_mul(len).ok_or_else(err)?).map_err(lr_window_error)?;
         let (mut slot, mut prev): (_, Option<((LoopRestorationSource, usize), u8)>) = ([u8::MAX; MAX_LR_WINDOW_ROWS], None);
@@ -405,12 +405,12 @@ def_fns! {
         f(&rows[..len])
     };
     #[expect(clippy::too_many_arguments)] #[inline]
-    fn with_lr_rows['s, T: ReconSample, R](s_rows: &mut [&'s [T]; MAX_LR_WINDOW_ROWS], scratch: &mut Vec<T>, source: LrPlaneSources<'s, T>, bounds: &LoopRestorationSourceBounds, (block_x, block_y): (isize, isize), (width, height): (usize, usize), radius: (usize, usize), f: impl FnOnce(&[&[T]], isize, isize) -> Result<R>) -> Result<R> => {
+    fn with_lr_rows['s, T: ReconSample](s_rows: &mut [&'s [T]; MAX_LR_WINDOW_ROWS], scratch: &mut Vec<T>, source: LrPlaneSources<'s, T>, bounds: &LoopRestorationSourceBounds, (block_x, block_y): (isize, isize), (width, height): (usize, usize), radius: (usize, usize), f: impl FnOnce(&[&[T]], isize, isize) -> Result<()>) -> Result<()> => {
         let err = super::lr_pipeline_state_error;
         let geometry = LrWindowGeometry::new(source, bounds, block_x, block_y, width, height, radius).ok_or_else(err)?;
         let (stride, len) = (geometry.stride, geometry.rows);
         if len > MAX_LR_WINDOW_ROWS { return Err(err()); }
-        if geometry.mid != stride { return with_clipped_lr_rows(&geometry, scratch, source, |rows| f(rows, geometry.x0, geometry.y0)); }
+        if geometry.mid != stride { let mut f = Some(f); return with_clipped_lr_rows(&geometry, scratch, source, &mut |rows| f.take().ok_or_else(err)?(rows, geometry.x0, geometry.y0)); }
         let cdef_origin = isize::try_from(source.cdef.origin_y).map_err(|_| err())?;
         let (cdef_first, cdef_last) = geometry.resolved.cdef_rows();
         let (cdef_first, cdef_last) = (cdef_first.max(cdef_origin), cdef_last.min(cdef_origin + source.cdef.rows as isize - 1));
