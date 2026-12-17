@@ -784,7 +784,34 @@ fn satd_kernel<S: Simd>(
             pred_stride,
         );
         total += if tile == 8 {
-            row_hadamard_magnitudes(simd, column_hadamard_8(simd, a, b))
+            let cols = column_hadamard_8(simd, a, b);
+            #[cfg(target_arch = "x86_64")]
+            if let Some(t) = simd.level().as_avx2() {
+                use core::arch::x86_64::*;
+                fearless_simd::kernel!(
+                    /// Each 128-bit half holds one side of the final butterfly. Fold their absolute maxima into four sums.
+                    #[inline]
+                    fn horizontal8(t: Avx2, rows: [__m256i; 8]) -> u64 {
+                        let mut sum = _mm_setzero_si128();
+                        for &[x, y] in rows.as_chunks::<2>().0 {
+                            let u = _mm256_hadd_epi32(x, y);
+                            let v = _mm256_hsub_epi32(x, y);
+                            for d in [_mm256_hadd_epi32(u, v), _mm256_hsub_epi32(u, v)] {
+                                let a = _mm256_abs_epi32(d);
+                                let pair = _mm_max_epi32(
+                                    _mm256_castsi256_si128(a),
+                                    _mm256_extracti128_si256::<1>(a),
+                                );
+                                sum = _mm_add_epi32(sum, pair);
+                            }
+                        }
+                        2 * u64::from(i32x4::simd_from(t, sum).reduce_sum() as u32)
+                    }
+                );
+                total += horizontal8(t, cols.map(Into::into));
+                continue;
+            }
+            row_hadamard_magnitudes(simd, cols)
         } else {
             row_hadamard_magnitudes(simd, column_hadamard_4(simd, a, b))
         };
