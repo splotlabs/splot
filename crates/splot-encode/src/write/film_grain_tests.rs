@@ -4,17 +4,14 @@
 #[cfg(test)]
 mod tests {
     use super::super::*;
-    use crate::write::test_bits::Bits;
-    use splot_core::bitio::BitReader;
+    use crate::write::test_bits::{Bits, reader_at_zero};
+    use crate::write::test_support::assert_write_roundtrip;
     use splot_core::headers::film_grain::parse_film_grain;
-    use splot_core::span::ByteOffset;
     fn parse(bytes: &[u8]) -> FilmGrainObu {
-        parse_film_grain(&mut BitReader::new(bytes, ByteOffset::new(0))).unwrap()
+        parse_film_grain(&mut reader_at_zero(bytes)).unwrap()
     }
     fn round_trip(fg: &FilmGrainObu) {
-        let mut w = BitWriter::new();
-        write_film_grain(&mut w, fg).unwrap();
-        assert_eq!(&parse(&w.into_bytes()), fg);
+        assert_write_roundtrip(fg, write_film_grain, parse_film_grain);
     }
     fn write_minimal_model(bits: &mut Bits) {
         crate::write::test_bits::tbits! { bits; bit(0), f(0, 4), f(0, 4), f(0, 4), f(0, 2), f(0, 2) }

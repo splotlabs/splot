@@ -594,6 +594,20 @@ mod tests {
                 "buffer_removal_timing_obu",
                 "AV2-5.12-BUFFER-REMOVAL-TIMING",
             ),
+            (
+                &[0x58],
+                Some(ObuType::QuantizationMatrix),
+                &[0x00, 0x00, 0x80],
+                "quantizer_matrix_obu",
+                "AV2-5.13-QUANTIZATION-MATRIX",
+            ),
+            (
+                &[0x5C],
+                Some(ObuType::FilmGrain),
+                &[0x00, 0xC0],
+                "film_grain_obu",
+                "AV2-5.14-FILM-GRAIN",
+            ),
         ];
         for &(hdr, exp_ty, payload, name, fid) in cases {
             let h = read_obu_header(hdr, ByteOffset::new(0)).unwrap();
@@ -607,34 +621,6 @@ mod tests {
             };
             assert_eq!((parsed.syntax_name(), parsed.feature_id()), (name, fid));
         }
-    }
-    #[test]
-    fn dispatch_parses_quantizer_matrix_payload() {
-        let h = read_obu_header(&[0x58], ByteOffset::new(0)).unwrap();
-        assert_eq!(h.obu_type, ObuType::QuantizationMatrix);
-        let PayloadStatus::Parsed(p) =
-            dispatch_obu_payload(h, &[0x00, 0x00, 0x80], ByteOffset::new(1)).unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(
-            (p.syntax_name(), p.feature_id()),
-            ("quantizer_matrix_obu", "AV2-5.13-QUANTIZATION-MATRIX")
-        );
-    }
-    #[test]
-    fn dispatch_parses_film_grain_payload() {
-        let h = read_obu_header(&[0x5C], ByteOffset::new(0)).unwrap();
-        assert_eq!(h.obu_type, ObuType::FilmGrain);
-        let PayloadStatus::Parsed(p) =
-            dispatch_obu_payload(h, &[0x00, 0xC0], ByteOffset::new(1)).unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(
-            (p.syntax_name(), p.feature_id()),
-            ("film_grain_obu", "AV2-5.14-FILM-GRAIN")
-        );
     }
     #[test]
     fn dispatch_parses_tile_group_prefix_and_blocks_on_state() {

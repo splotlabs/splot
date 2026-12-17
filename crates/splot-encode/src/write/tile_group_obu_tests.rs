@@ -3,6 +3,8 @@
 
 use super::tests::structure;
 use super::*;
+use crate::write::frame_header_core::tests::clk_direct_reference_bits as clk_frame_header_bits;
+use crate::write::test_support::base_seq_4k as base_seq;
 use splot_core::bitio::BitReader;
 use splot_core::headers::frame::{
     FrameHeaderParseStatus, FrameType, init_core_from_prefix, parse_core_body,
@@ -13,14 +15,6 @@ use splot_core::headers::tile_group::{
 };
 use splot_core::span::ByteOffset;
 use splot_core::types::ObuType;
-fn base_seq() -> SequenceHeader {
-    let mut seq = SequenceHeader::minimal_intra(4096, 2304).expect("4096x2304 is a valid maximum");
-    let inter = seq.inter.as_mut().unwrap();
-    inter.order_hint_bits = 4;
-    inter.num_ref_frames = 8;
-    seq
-}
-use crate::write::frame_header_core::tests::clk_direct_reference_bits as clk_frame_header_bits;
 fn parse_core_from(
     reader: &mut BitReader<'_>,
     obu_type: ObuType,

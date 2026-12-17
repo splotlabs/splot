@@ -6,9 +6,10 @@
 //! quantizer matrices (`pic_qm_num_minus_1 > 0`).
 
 use super::*;
+use crate::headers::tests::TestRefSlots;
 use crate::headers::{InterFrameParams, SwitchFrameParams, build_inter_frame_header};
 use splot_core::headers::frame::{
-    FrameHeaderParseInput, FrameType, ReferenceHeaderState, parse_frame_header_core,
+    FrameHeaderParseInput, ReferenceHeaderState, parse_frame_header_core,
 };
 use splot_core::headers::sequence::ChromaFormatIdc;
 
@@ -29,61 +30,12 @@ fn base_stream(ext_seg: bool, chroma: ChromaFormatIdc) -> (SequenceHeader, Seque
     (seq, view)
 }
 
-struct RefSlots {
-    valid: [bool; 8],
-    hints: [u32; 8],
-    widths: [u32; 8],
-    heights: [u32; 8],
-    base_q: [u32; 8],
-    shown: [bool; 8],
-    hidden: [bool; 8],
-    counters: [u32; 8],
-    is_inter: [bool; 8],
-    long_term: [Option<u32>; 8],
-}
-
-impl RefSlots {
-    fn after_key() -> Self {
-        let mut valid = [false; 8];
-        valid[0] = true;
-        Self {
-            valid,
-            hints: [0; 8],
-            widths: [136; 8],
-            heights: [72; 8],
-            base_q: [120; 8],
-            shown: [true; 8],
-            hidden: [false; 8],
-            counters: [0; 8],
-            is_inter: [false; 8],
-            long_term: [None; 8],
-        }
-    }
-
-    fn view(&self) -> ReferenceHeaderState {
-        let mut state = ReferenceHeaderState::empty(8);
-        for i in 0..8 {
-            state.counters[i] = self.counters[i];
-            if self.valid[i] {
-                let mut facts = splot_core::headers::frame::RefSlotFacts::minimal(
-                    self.widths[i],
-                    self.heights[i],
-                    self.hints[i],
-                );
-                facts.base_q_idx = self.base_q[i];
-                facts.implicit_output_frame = self.hidden[i];
-                facts.immediate_output_frame = self.shown[i];
-                facts.frame_type = if self.is_inter[i] {
-                    FrameType::Inter
-                } else {
-                    FrameType::Key
-                };
-                facts.long_term_id = self.long_term[i];
-                state.slots[i] = splot_core::headers::frame::RefSlotState::Valid(facts);
-            }
-        }
-        state
-    }
+fn slots_after_key() -> TestRefSlots {
+    let mut s = TestRefSlots::empty(120);
+    s.widths = [136; 8];
+    s.heights = [72; 8];
+    s.valid[0] = true;
+    s
 }
 
 fn header_bytes(bits: &splot_core::headers::tile_group::RecordedFrameHeaderBits) -> Vec<u8> {
@@ -179,7 +131,7 @@ fn ext_seg_16_segments_and_per_segment_qm_round_trip_key_and_inter() {
             );
         }
 
-        let slots = RefSlots::after_key();
+        let slots = slots_after_key();
         let ref_state = slots.view();
         let mut inter_seg = seg;
         inter_seg.temporal_update = true;
@@ -250,7 +202,7 @@ fn ext_seg_16_segments_and_per_segment_qm_round_trip_key_and_inter() {
 fn invalid_ext_seg_temporal_and_segment_qm_headers_are_rejected() {
     let (_, view8) = base_stream(false, ChromaFormatIdc::Yuv420);
     let (_, view16) = base_stream(true, ChromaFormatIdc::Yuv420);
-    let slots = RefSlots::after_key();
+    let slots = slots_after_key();
     let ref_state = slots.view();
 
     let seg_over8 = EncoderSegmentation {
@@ -323,7 +275,7 @@ fn invalid_ext_seg_temporal_and_segment_qm_headers_are_rejected() {
     })
     .unwrap();
     let ras_view = ras_seq.clone();
-    let mut ras_slots = RefSlots::after_key();
+    let mut ras_slots = slots_after_key();
     ras_slots.widths = [128; 8];
     ras_slots.heights = [128; 8];
     ras_slots.long_term[0] = Some(3);
@@ -491,7 +443,7 @@ fn invalid_ext_seg_temporal_and_segment_qm_headers_are_rejected() {
 fn choose_primary_ref_frame_syncs_segmentation_syntax_with_parser() {
     let (seq, view) = base_stream(true, ChromaFormatIdc::Yuv420);
     let seg = EncoderSegmentation::alt_q_4([-4, 0, 4, 8]);
-    let mut inter_slots = RefSlots::after_key();
+    let mut inter_slots = slots_after_key();
     inter_slots.is_inter[0] = true;
     let inter_refs = inter_slots.view();
     let header_with_primary = build_inter_frame_header(
@@ -524,7 +476,7 @@ fn choose_primary_ref_frame_syncs_segmentation_syntax_with_parser() {
             .segmentation_temporal_update
     );
 
-    let key_slots = RefSlots::after_key();
+    let key_slots = slots_after_key();
     let key_refs = key_slots.view();
     let header_without_primary = build_inter_frame_header(
         &view,

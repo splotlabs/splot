@@ -305,56 +305,52 @@ mod tests {
         );
     }
 
-    #[test]
-    fn intra_block_frame_matches_spec() {
-        fn check_dc<T: ReconSample>(bd: BitDepth, st: &mut u64) {
-            let (span, mut w) = (u64::from(bd.max_sample()) + 1, ws(bd, 72, 72, T::default()));
-            for i in 0..72 * 72 {
-                w.set_reconstructed_sample(
-                    PlaneId::Y,
-                    i % 72,
-                    i / 72,
-                    T::try_from_u16((crate::lcg_next(st) % span) as u16).unwrap(),
-                )
-                .unwrap();
-            }
-            for (lw, lh) in [(2, 2), (2, 4), (3, 3), (4, 3), (5, 5), (6, 6)] {
-                let sz = blk(lw, lh);
-                for (x, y) in [(0, 0), (0, 8), (8, 0), (8, 8)] {
-                    for edges in [[false, false], [true, false], [false, true], [true, true]] {
-                        for ibp in [false, true] {
-                            let stored = w.intra_dc_edges_for_rect(PlaneId::Y, x, y, sz).unwrap();
-                            let pred = spec_dc(
-                                bd,
-                                sz,
-                                crate::IntraDcEdges::new(
-                                    stored.left_samples().filter(|_| edges[0]),
-                                    stored.above_samples().filter(|_| edges[1]),
-                                ),
-                                ibp,
+    fn check_dc<T: ReconSample>(bd: BitDepth, st: &mut u64) {
+        let (span, mut w) = (u64::from(bd.max_sample()) + 1, ws(bd, 72, 72, T::default()));
+        for i in 0..72 * 72 {
+            w.set_reconstructed_sample(
+                PlaneId::Y,
+                i % 72,
+                i / 72,
+                T::try_from_u16((crate::lcg_next(st) % span) as u16).unwrap(),
+            )
+            .unwrap();
+        }
+        for (lw, lh) in [(2, 2), (2, 4), (3, 3), (4, 3), (5, 5), (6, 6)] {
+            let sz = blk(lw, lh);
+            for (x, y) in [(0, 0), (0, 8), (8, 0), (8, 8)] {
+                for edges in [[false, false], [true, false], [false, true], [true, true]] {
+                    for ibp in [false, true] {
+                        let stored = w.intra_dc_edges_for_rect(PlaneId::Y, x, y, sz).unwrap();
+                        let pred = spec_dc(
+                            bd,
+                            sz,
+                            crate::IntraDcEdges::new(
+                                stored.left_samples().filter(|_| edges[0]),
+                                stored.above_samples().filter(|_| edges[1]),
+                            ),
+                            ibp,
+                        );
+                        w.with_intra_block_frame(PlaneId::Y, x, y, sz, |f| {
+                            f.predict_dc_with(crate::test_backend(), sz, bd, edges, ibp)
+                        })
+                        .unwrap()
+                        .unwrap();
+                        for (i, &want) in pred.iter().enumerate() {
+                            let (px, py) = (x + i % sz.width(), y + i / sz.width());
+                            assert_eq!(
+                                w.reconstructed_sample(PlaneId::Y, px, py).unwrap().to_u16(),
+                                want
                             );
-                            w.with_intra_block_frame(PlaneId::Y, x, y, sz, |f| {
-                                f.predict_dc_with(crate::test_backend(), sz, bd, edges, ibp)
-                            })
-                            .unwrap()
-                            .unwrap();
-                            for (i, &want) in pred.iter().enumerate() {
-                                assert_eq!(
-                                    w.reconstructed_sample(
-                                        PlaneId::Y,
-                                        x + i % sz.width(),
-                                        y + i / sz.width()
-                                    )
-                                    .unwrap()
-                                    .to_u16(),
-                                    want
-                                );
-                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn intra_block_frame_matches_spec() {
         let mut st = 0x2f6e_2b1c_9d4a_1357u64;
         check_dc::<u8>(BitDepth::Eight, &mut st);
         check_dc::<u16>(BitDepth::Ten, &mut st);

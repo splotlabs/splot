@@ -4,10 +4,9 @@
 #[cfg(test)]
 mod tests {
     use super::super::*;
-    use splot_core::bitio::BitReader;
+    use crate::write::test_support::assert_write_roundtrip;
     use splot_core::headers::sequence::ProfileIdc;
     use splot_core::hls::parse_msdo;
-    use splot_core::span::ByteOffset;
     fn sub(
         sub_xlayer_id: u8,
         sub_stream_max_profile: u8,
@@ -41,12 +40,7 @@ mod tests {
         }
     }
     fn round_trip(model: &MultistreamDecoderOperation) {
-        let mut writer = BitWriter::new();
-        write_msdo(&mut writer, model).unwrap();
-        let bytes = writer.into_bytes();
-        let mut reader = BitReader::new(&bytes, ByteOffset::new(0));
-        let reparsed = parse_msdo(&mut reader).unwrap();
-        assert_eq!(&reparsed, model);
+        assert_write_roundtrip(model, write_msdo, parse_msdo);
     }
     #[test]
     fn even_allocation_round_trips() {

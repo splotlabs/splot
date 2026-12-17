@@ -763,10 +763,7 @@ fn skip_early_breakout_streams_decode_on_any_thread_count() {
     }
 }
 
-/// AVM decodes the `skip_early_breakout` stream to the encoder reconstruction.
-#[test]
-#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
-fn avm_decodes_skip_early_breakout_like_splot() {
+fn assert_avm_mds_override(field: &str, value: &str, source: fn(&Config, usize) -> SourceFrame) {
     let Some(avmdec) = avm_decoder() else {
         return;
     };
@@ -776,17 +773,20 @@ fn avm_decodes_skip_early_breakout_like_splot() {
         rows_log2: 0,
     };
     cfg.threads = splot_parallel::ThreadCount::from(2);
-    cfg.preset_overrides = vec![("skip_early_breakout".to_owned(), "8".to_owned())];
-    let frames = (0..9).map(|pts| mixed_static_and_panning_frame(&cfg, pts));
+    cfg.preset_overrides = vec![(field.to_owned(), value.to_owned())];
+    let frames = (0..9).map(|pts| source(&cfg, pts));
     let (units, expected) = encode_frames(&cfg, frames);
-    let avm = avm_decode(
-        &avmdec,
-        &units,
-        (136, 72),
-        BitDepth::Ten,
-        "skip_early_breakout",
-    );
+    let avm = avm_decode(&avmdec, &units, (136, 72), BitDepth::Ten, field);
     assert!(avm == expected, "AVM output differs");
+}
+
+/// AVM decodes the `skip_early_breakout` stream to the encoder reconstruction.
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_skip_early_breakout_like_splot() {
+    assert_avm_mds_override("skip_early_breakout", "8", |cfg, pts| {
+        mixed_static_and_panning_frame(cfg, pts as u32)
+    });
 }
 
 /// A frame with a static background on the right half and a moving textured
@@ -877,18 +877,5 @@ fn hme_depth_floor_streams_decode_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_hme_depth_floor_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
-    let mut cfg = config(136, 72, BitDepth::Ten, 6, 160);
-    cfg.tiles = TileLayout::Uniform {
-        cols_log2: 1,
-        rows_log2: 0,
-    };
-    cfg.threads = splot_parallel::ThreadCount::from(2);
-    cfg.preset_overrides = vec![("hme_depth_floor".to_owned(), "8".to_owned())];
-    let frames = (0..9).map(|pts| half_static_frame(&cfg, pts));
-    let (units, expected) = encode_frames(&cfg, frames);
-    let avm = avm_decode(&avmdec, &units, (136, 72), BitDepth::Ten, "hme_depth_floor");
-    assert!(avm == expected, "AVM output differs");
+    assert_avm_mds_override("hme_depth_floor", "8", half_static_frame);
 }

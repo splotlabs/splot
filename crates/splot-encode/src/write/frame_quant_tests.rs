@@ -6,12 +6,12 @@ use crate::write::test_bits::reader_at_zero;
 
 use splot_core::headers::frame::{
     QmSetLevels, parse_delta_q_params, parse_lossless_info, parse_quantization_params,
-    parse_setup_qm_params, read_delta_q,
+    parse_segmentation_params, parse_setup_qm_params, read_delta_q,
 };
 use splot_core::headers::sequence::BitDepthIdc;
 
 use crate::write::test_bits::Bits;
-use crate::write::test_support::{base_seq, seg_params};
+use crate::write::test_support::base_seq;
 fn quant_params(base_q_idx: u32) -> QuantizationParams {
     QuantizationParams {
         base_q_idx,
@@ -223,12 +223,13 @@ fn setup_qm_delta_q_and_lossless_round_trip_and_rejects() {
         let mut w = BitWriter::new();
         assert!(write_delta_q_params(&mut w, &dq, base_q).is_err() && w.bit_len() == 0);
     }
-    let (seg, seq, qp, qm_off) = (
-        seg_params(false),
-        base_seq(),
-        quant_params(0),
-        qm_disabled(),
-    );
+    let (seq, qp, qm_off) = (base_seq(), quant_params(0), qm_disabled());
+    let seg = parse_segmentation_params(
+        &mut reader_at_zero(&[0]),
+        seq.segment.as_ref().unwrap(),
+        None,
+    )
+    .unwrap();
     let dq = DeltaQParams {
         delta_q_present: false,
         delta_q_res: 0,
