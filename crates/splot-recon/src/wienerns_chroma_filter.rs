@@ -129,13 +129,6 @@ fn padded_window_shape(
     ))
 }
 
-fn validate_padded_window<T>(src: (&[&[T]], usize), (w, h): (usize, usize)) -> Result<()> {
-    if !rows_cover(src.0, src.1, h, w) {
-        return Err(mismatch(w));
-    }
-    Ok(())
-}
-
 /// Applies chroma Wiener NS filtering from padded `(chroma_rows, col)` and the downsampled luma window that [`wiener_ns_chroma_luma_window_with`] last left in `luma`.
 /// # Errors
 /// Returns an error on invalid parameters, geometry, or storage, or when `luma` does not hold this block's luma window.
@@ -153,31 +146,19 @@ pub fn wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with<
     validate_sample_type::<O>(params.bit_depth)?;
     validate_sample_type::<T>(params.bit_depth)?;
     validate_chroma_params(output.len(), params)?;
-    let max_sample = params.bit_depth.max_sample();
     let chroma_shape = padded_window_shape(params.width, params.height, 0, 0)?;
-    validate_padded_window(chroma, chroma_shape)?;
-    validate_padded_samples(backend, chroma, chroma_shape, max_sample)?;
+    validate_padded_samples(backend, chroma, chroma_shape, params.bit_depth.max_sample())?;
     if params.reads_luma() && luma.luma_window != Some(params.window) {
         return Err(ReconError::InvalidParameter {
             context: "Wiener NS chroma luma scratch holds another window",
         });
     }
-    dispatch_chroma_padded_output(backend, output, params, chroma, &luma.luma_ds);
-    Ok(())
-}
-
-fn dispatch_chroma_padded_output<O: ReconSample, T: ReconSample>(
-    backend: SimdBackend,
-    output: &mut [O],
-    params: &WienerNsChromaFilter<'_>,
-    chroma: (&[&[T]], usize),
-    luma_ds: &[u16],
-) {
     if let Some(output) = O::u8_slice_mut(output) {
-        filter_chroma_padded_output(backend, output, params, chroma, luma_ds);
+        filter_chroma_padded_output(backend, output, params, chroma, &luma.luma_ds);
     } else if let Some(output) = O::u16_slice_mut(output) {
-        filter_chroma_padded_output(backend, output, params, chroma, luma_ds);
+        filter_chroma_padded_output(backend, output, params, chroma, &luma.luma_ds);
     }
+    Ok(())
 }
 
 const BAND_ROWS: usize = 64;
@@ -211,26 +192,23 @@ fn filter_chroma_padded_output<O: ChromaOutputSample, T: ReconSample>(
                 .and_then(|row| row.get(..padded_width))
                 .unwrap_or_default()
         });
+        macro_rules! run_chroma {
+            ($cast:expr) => {{
+                let chroma = band_rows(chroma_src, first, padded_width, $cast);
+                filter_chroma_padded_simd(
+                    backend,
+                    output,
+                    &band,
+                    &chroma[..rows],
+                    &luma[..rows],
+                    max_sample,
+                );
+            }};
+        }
         if T::u16_slice(&[]).is_some() {
-            let chroma = band_rows(chroma_src, first, padded_width, T::u16_slice);
-            filter_chroma_padded_simd(
-                backend,
-                output,
-                &band,
-                &chroma[..rows],
-                &luma[..rows],
-                max_sample,
-            );
+            run_chroma!(T::u16_slice);
         } else if T::u8_slice(&[]).is_some() {
-            let chroma = band_rows(chroma_src, first, padded_width, T::u8_slice);
-            filter_chroma_padded_simd(
-                backend,
-                output,
-                &band,
-                &chroma[..rows],
-                &luma[..rows],
-                max_sample,
-            );
+            run_chroma!(T::u8_slice);
         }
     }
 }
@@ -256,34 +234,35 @@ pub fn wiener_ns_chroma_luma_window_with<'s, T: ReconSample>(
     luma_rows: &[&[T]],
     scratch: &'s mut WienerNsChromaScratch,
 ) -> Result<&'s [u16]> {
+    scratch.luma_window = None;
     validate_sample_type::<T>(window.bit_depth)?;
-    let context = luma_context(window)?;
-    prepare_luma_ds(backend, window, (luma_rows, 0), &context, scratch)?;
+    let shape = padded_window_shape(
+        window.width,
+        window.height,
+        window.subsampling_x,
+        window.subsampling_y,
+    )?;
+    validate_padded_samples(
+        backend,
+        (luma_rows, 0),
+        shape,
+        window.bit_depth.max_sample(),
+    )?;
+    let rows = crate::loop_restoration::SampleRows::of(luma_rows).ok_or(mismatch(shape.0))?;
+    prepare_luma_ds(backend, window, (rows, shape.0), scratch)?;
     Ok(&scratch.luma_ds)
 }
 
-fn prepare_luma_ds<T: ReconSample>(
+fn prepare_luma_ds(
     backend: SimdBackend,
     params: &WienerNsChromaLumaWindow,
-    luma: (&[&[T]], usize),
-    context: &ChromaFilterContext,
+    (rows, source_width): (crate::loop_restoration::SampleRows<'_>, usize),
     scratch: &mut WienerNsChromaScratch,
 ) -> Result<()> {
-    scratch.luma_window = None;
-    let max_sample = params.bit_depth.max_sample();
-    let luma_shape = padded_window_shape(
-        params.width,
-        params.height,
-        params.subsampling_x,
-        params.subsampling_y,
-    )?;
-    validate_padded_window(luma, luma_shape)?;
-    validate_padded_samples(backend, luma, luma_shape, max_sample)?;
-
+    let context = luma_context(params)?;
     let ds_width = params.width + 2 * WIENER_NS_CHROMA_TAP_RADIUS;
-    let ds_height = params.height + 2 * WIENER_NS_CHROMA_TAP_RADIUS;
     let ds_len = ds_width
-        .checked_mul(ds_height)
+        .checked_mul(params.height + 2 * WIENER_NS_CHROMA_TAP_RADIUS)
         .ok_or(overflow("Wiener NS chroma downsample scratch length"))?;
     if scratch.luma_ds.len() < ds_len {
         scratch
@@ -297,10 +276,9 @@ fn prepare_luma_ds<T: ReconSample>(
     } else {
         scratch.luma_ds.truncate(ds_len);
     }
-    let radius = WIENER_NS_CHROMA_TAP_RADIUS as isize;
     let origin = |coord: usize, sub: u8, ctx: &'static str| -> Result<isize> {
         checked_isize(coord, ctx)?
-            .checked_sub(radius)
+            .checked_sub(WIENER_NS_CHROMA_TAP_RADIUS as isize)
             .and_then(|v| v.checked_mul(1isize << u32::from(sub)))
             .ok_or(overflow(ctx))
     };
@@ -318,9 +296,9 @@ fn prepare_luma_ds<T: ReconSample>(
         backend,
         &mut scratch.luma_ds,
         ds_width,
-        (luma, luma_shape.0),
+        (rows, source_width),
         (luma_origin_x, luma_origin_y),
-        context,
+        &context,
     )?;
     scratch.luma_window = Some(*params);
     Ok(())
@@ -332,6 +310,9 @@ fn validate_padded_samples<T: ReconSample>(
     (width, height): (usize, usize),
     max_sample: u16,
 ) -> Result<()> {
+    if !rows_cover(rows, col, height, width) {
+        return Err(mismatch(width));
+    }
     if max_sample >= T::MAX_VALUE {
         return Ok(());
     }
@@ -352,11 +333,11 @@ fn validate_padded_samples<T: ReconSample>(
     Ok(())
 }
 
-fn downsample_luma_window<T: ReconSample>(
+fn downsample_luma_window(
     backend: SimdBackend,
     output: &mut [u16],
     output_stride: usize,
-    (source, source_width): ((&[&[T]], usize), usize),
+    (source, source_width): (crate::loop_restoration::SampleRows<'_>, usize),
     (luma_origin_x, luma_origin_y): (isize, isize),
     context: &ChromaFilterContext,
 ) -> Result<()> {
@@ -403,24 +384,15 @@ fn downsample_luma_window<T: ReconSample>(
     {
         None
     } else {
-        let start = if context.luma_start_x <= luma_origin_x {
-            0
-        } else if context.luma_start_x > luma_last_x {
-            output_stride
-        } else {
-            usize::try_from(context.luma_start_x - luma_origin_x)
-                .unwrap_or(output_stride)
-                .div_ceil(step)
-                .min(output_stride)
-        };
-        let raw_end = if context.luma_last_x >= luma_last_x {
-            output_stride
-        } else if context.luma_last_x < luma_origin_x {
+        let start = usize::try_from((context.luma_start_x - luma_origin_x).max(0))
+            .unwrap_or(output_stride)
+            .div_ceil(step)
+            .min(output_stride);
+        let raw_end = if context.luma_last_x < luma_origin_x {
             0
         } else {
             usize::try_from(context.luma_last_x - luma_origin_x)
-                .ok()
-                .map_or(0, |last| (last / step + 1).min(output_stride))
+                .map_or(output_stride, |last| (last / step + 1).min(output_stride))
         };
         Some(ClippedLumaBounds {
             luma_origin_x,
@@ -432,12 +404,20 @@ fn downsample_luma_window<T: ReconSample>(
             end: raw_end.min(source_width / step).max(start),
         })
     };
-    splot_core::with_simd!(backend, simd => match mode {
-        MODE_COPY => downsample_luma_mode::<_, T, MODE_COPY>(simd, output, output_stride, source, source_width, scale_y, clipped),
-        MODE_PICK_EVEN => downsample_luma_mode::<_, T, MODE_PICK_EVEN>(simd, output, output_stride, source, source_width, scale_y, clipped),
-        MODE_BLEND_VERTICAL => downsample_luma_mode::<_, T, MODE_BLEND_VERTICAL>(simd, output, output_stride, source, source_width, scale_y, clipped),
-        _ => downsample_luma_mode::<_, T, MODE_BLEND_BOX>(simd, output, output_stride, source, source_width, scale_y, clipped),
-    })
+    macro_rules! run_modes {
+        ($rows:expr) => {
+            splot_core::with_simd!(backend, simd => match mode {
+                MODE_COPY => downsample_luma_mode::<_, _, MODE_COPY>(simd, output, output_stride, $rows, source_width, scale_y, clipped),
+                MODE_PICK_EVEN => downsample_luma_mode::<_, _, MODE_PICK_EVEN>(simd, output, output_stride, $rows, source_width, scale_y, clipped),
+                MODE_BLEND_VERTICAL => downsample_luma_mode::<_, _, MODE_BLEND_VERTICAL>(simd, output, output_stride, $rows, source_width, scale_y, clipped),
+                _ => downsample_luma_mode::<_, _, MODE_BLEND_BOX>(simd, output, output_stride, $rows, source_width, scale_y, clipped),
+            })
+        };
+    }
+    match source {
+        crate::loop_restoration::SampleRows::U8(rows) => run_modes!(rows),
+        crate::loop_restoration::SampleRows::U16(rows) => run_modes!(rows),
+    }
 }
 
 const MODE_COPY: u8 = 0;
@@ -478,26 +458,32 @@ struct ClippedLumaBounds {
     reason = "keep the luma downsample inside the selected SIMD scope"
 )]
 #[inline(always)]
-fn downsample_luma_mode<S: Simd, T: ReconSample, const MODE: u8>(
+fn downsample_luma_mode<S: Simd, T: LumaSimdSource, const MODE: u8>(
     simd: S,
     output: &mut [u16],
     output_stride: usize,
-    source: (&[&[T]], usize),
+    source: &[&[T]],
     source_width: usize,
     scale_y: isize,
     clipped: Option<ClippedLumaBounds>,
 ) -> Result<()> {
     let get_row =
-        |idx: usize| row_slice(source.0, source.1, idx, source_width).ok_or(mismatch(source_width));
+        |idx: usize| row_slice(source, 0, idx, source_width).ok_or(mismatch(source_width));
+    let rows_at = |r: usize| -> Result<(&[T], &[T])> {
+        let top = get_row(r)?;
+        Ok((
+            top,
+            if mode_blends_rows::<MODE>() {
+                get_row(r + 1)?
+            } else {
+                top
+            },
+        ))
+    };
     let Some(bounds) = clipped else {
         let scale_y = scale_y as usize;
         for (r, out) in output.chunks_exact_mut(output_stride).enumerate() {
-            let top = get_row(scale_y * r)?;
-            let bot = if mode_blends_rows::<MODE>() {
-                get_row(2 * r + 1)?
-            } else {
-                top
-            };
+            let (top, bot) = rows_at(scale_y * r)?;
             downsample_luma_row::<S, T, MODE>(simd, out, top, bot)?;
         }
         return Ok(());
@@ -511,31 +497,26 @@ fn downsample_luma_mode<S: Simd, T: ReconSample, const MODE: u8>(
     let step = mode_step::<MODE>();
     let span = bounds.start * step..bounds.end * step;
     for (row, out) in output.chunks_exact_mut(output_stride).enumerate() {
-        let luma_y = bounds
-            .luma_origin_y
-            .checked_add(
-                checked_isize(row, "Wiener NS chroma padded luma y")?.saturating_mul(scale_y),
-            )
-            .ok_or(overflow("Wiener NS chroma padded luma y"))?
-            .clamp(0, bounds.luma_last_y);
-        let source_y = usize::try_from(luma_y - bounds.luma_origin_y)
+        let (a, b) = (
+            bounds
+                .luma_origin_y
+                .checked_add(
+                    checked_isize(row, "Wiener NS chroma padded luma y")?.saturating_mul(scale_y),
+                )
+                .ok_or(overflow("Wiener NS chroma padded luma y"))?
+                .clamp(0, bounds.luma_last_y),
+            bounds.luma_origin_y,
+        );
+        let source_y = usize::try_from(a - b)
             .map_err(|_| overflow("Wiener NS chroma padded luma source y"))?;
-        let top_row = get_row(source_y)?;
-        let bot_row = if mode_blends_rows::<MODE>() {
-            get_row(source_y + 1)?
-        } else {
-            top_row
-        };
+        let (top_row, bot_row) = rows_at(source_y)?;
         let (head, rest) = out.split_at_mut(bounds.start);
         let (middle, tail) = rest.split_at_mut(middle_len);
+        let edge = |x: isize| -> Result<u16> {
+            clamped_edge_sample::<S, T, MODE>(simd, top_row, bot_row, x, bounds.luma_origin_x)
+        };
         if !head.is_empty() {
-            head.fill(clamped_edge_sample::<S, T, MODE>(
-                simd,
-                top_row,
-                bot_row,
-                bounds.luma_start_x,
-                bounds.luma_origin_x,
-            )?);
+            head.fill(edge(bounds.luma_start_x)?);
         }
         if !middle.is_empty() {
             let top = top_row.get(span.clone()).ok_or(mismatch(0))?;
@@ -547,19 +528,13 @@ fn downsample_luma_mode<S: Simd, T: ReconSample, const MODE: u8>(
             downsample_luma_row::<S, T, MODE>(simd, middle, top, bot)?;
         }
         if !tail.is_empty() {
-            tail.fill(clamped_edge_sample::<S, T, MODE>(
-                simd,
-                top_row,
-                bot_row,
-                bounds.luma_last_x,
-                bounds.luma_origin_x,
-            )?);
+            tail.fill(edge(bounds.luma_last_x)?);
         }
     }
     Ok(())
 }
 
-fn clamped_edge_sample<S: Simd, T: ReconSample, const MODE: u8>(
+fn clamped_edge_sample<S: Simd, T: LumaSimdSource, const MODE: u8>(
     simd: S,
     top_row: &[T],
     bottom_row: &[T],
@@ -590,7 +565,7 @@ fn clamped_edge_sample<S: Simd, T: ReconSample, const MODE: u8>(
     reason = "keep the luma row downsample inside the selected SIMD scope"
 )]
 #[inline(always)]
-fn downsample_luma_row<S: Simd, T: ReconSample, const MODE: u8>(
+fn downsample_luma_row<S: Simd, T: LumaSimdSource, const MODE: u8>(
     simd: S,
     output: &mut [u16],
     top: &[T],
@@ -604,19 +579,8 @@ fn downsample_luma_row<S: Simd, T: ReconSample, const MODE: u8>(
     if top.len() < expected || (mode_blends_rows::<MODE>() && bottom.len() < expected) {
         return Err(mismatch(0));
     }
-    if let (Some(top), Some(bottom)) = (T::u16_slice(top), T::u16_slice(bottom)) {
-        downsample_luma_simd::<S, u16, MODE>(simd, output, top, bottom);
-        return Ok(());
-    }
-    if let (Some(top), Some(bottom)) = (T::u8_slice(top), T::u8_slice(bottom)) {
-        downsample_luma_simd::<S, u8, MODE>(simd, output, top, bottom);
-        return Ok(());
-    }
-    Err(ReconError::SampleValueUnsupportedStorage {
-        sample_type: T::TYPE_NAME,
-        value: 0,
-        max: T::MAX_VALUE,
-    })
+    downsample_luma_simd::<S, T, MODE>(simd, output, top, bottom);
+    Ok(())
 }
 
 #[expect(

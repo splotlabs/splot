@@ -19,18 +19,15 @@ pub(super) fn sums_stride(cell_cols: usize) -> usize {
     cell_cols.div_ceil(LANES) * LANES
 }
 
-pub(super) fn window_sums<'b, 'g, FT>(
+pub(super) fn window_sums<'b, 'g>(
     backend: SimdBackend,
     params: &PcWienerClassifyParams,
     cell_cols: usize,
     cell_rows: usize,
     split_blocks: bool,
-    tx_skip: &mut FT,
+    tx_skip: &mut dyn FnMut(PcWienerTxSkipRun) -> Result<&'g [u8]>,
     buffer: &'b mut Vec<u8>,
-) -> Result<&'b [u8]>
-where
-    FT: FnMut(PcWienerTxSkipRun) -> Result<&'g [u8]>,
-{
+) -> Result<&'b [u8]> {
     let bound = |value: usize| usize_to_isize(value, "PC-Wiener tx-skip bounds");
     let stride = sums_stride(cell_cols);
     let first = params.x >> 2;
