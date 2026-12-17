@@ -441,6 +441,32 @@ fn quantize_lanes<S: Simd>(
     let up = below_max & (distance * 256).simd_gt(gap * (256 - quantizer.rounding_q8));
     let magnitude = lo + (up.to_vector().bitcast::<u32x8<S>>() & 1);
     let r = steps.raw(magnitude);
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = c.simd.level().as_avx2() {
+        use core::arch::x86_64::*;
+        use fearless_simd::SimdInto;
+        fearless_simd::kernel!(
+            /// A negative coefficient admits one extra unit of magnitude at the signed clip limit.
+            #[inline]
+            fn signed_levels(
+                _t: Avx2,
+                c: __m256i,
+                magnitude: __m256i,
+                raw: __m256i,
+                limit: u32,
+            ) -> (__m256i, __m256i) {
+                let hi =
+                    _mm256_sub_epi32(_mm256_set1_epi32(limit as i32), _mm256_srai_epi32::<31>(c));
+                (
+                    _mm256_sign_epi32(magnitude, c),
+                    _mm256_sign_epi32(_mm256_min_epu32(raw, hi), c),
+                )
+            }
+        );
+        let (level, dq) =
+            signed_levels(t, c.into(), magnitude.into(), r.into(), quantizer.bound - 1);
+        return (level.simd_into(c.simd), dq.simd_into(c.simd));
+    }
     let negative = c.simd_lt(0);
     let magnitude = magnitude.bitcast::<i32x8<S>>();
     let level = negative.select(-magnitude, magnitude);
