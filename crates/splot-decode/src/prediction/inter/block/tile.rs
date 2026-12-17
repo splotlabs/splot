@@ -504,23 +504,23 @@ impl TileResolveState {
             self.warp_param_bank.reset();
             self.ibc_local.reset_for_tile(sequence, core, tile_rows, tile_cols, sb_h4);
         };
-        fn resolve_unit[T: ReconSample](
-            &mut self, grid: &mut NeighbourMvGrid, context: &TileDecodeContext<'_, T>,
+        fn resolve_unit(
+            &mut self, grid: &mut NeighbourMvGrid, (sequence, core, params): (&SequenceHeader, &FrameHeaderCore, &TileWalkParams),
             temporal_context: &TemporalMvView<'_>, local_ibc_end: usize, row: &mut ReconRow, tile_offset: ByteOffset,
         ) -> Result<()> => {
             if row.superblocks.is_empty() { return Ok(()); }
             let ibc_local = if local_ibc_end > 0 { self.ibc_local.ensure_active()? } else { None };
             resolve_parsed_leaves(row, local_ibc_end, &mut MvResolutionState {
                 #[cfg(feature = "block-evidence")]
-                evidence: context.params.block_evidence.as_ref().and_then(|e| e.tile(row.tile)).filter(|e| e.wants_blocks()),
+                evidence: params.block_evidence.as_ref().and_then(|e| e.tile(row.tile)).filter(|e| e.wants_blocks()),
                 grid, ref_mv_bank: &mut self.ref_mv_bank, warp_param_bank: &mut self.warp_param_bank,
-                ibc_local, core: context.core,
-                temporal: frame_uses_temporal_mvs(context.core).then_some(temporal_context),
+                ibc_local, core,
+                temporal: frame_uses_temporal_mvs(core).then_some(temporal_context),
                 order_hints: temporal_context.order_hint_mv_context(),
-                drl_reorder: sequence_drl_reorder(context.sequence),
-                max_drl_bits_minus_1: context.params.max_drl_bits_minus_1,
-                frame_precision: context.params.frame_mv_precision(),
-                tile_offset, sb_h4: context.params.sb_h4, mi_rows: context.params.mi_rows, mi_cols: context.params.mi_cols,
+                drl_reorder: sequence_drl_reorder(sequence),
+                max_drl_bits_minus_1: params.max_drl_bits_minus_1,
+                frame_precision: params.frame_mv_precision(),
+                tile_offset, sb_h4: params.sb_h4, mi_rows: params.mi_rows, mi_cols: params.mi_cols,
             })?;
             if grid.window_violated() { return Err(invalid_inter_tile_scheduling_state()); }
             Ok(())
@@ -974,7 +974,7 @@ inter_fns! {
                 while !reached_last && parsed < unit_count {
                     reached_last = parser.fill_next_unit(tile, &parse, row)?;
                     let local_ibc_end = if params.allow_local_intrabc { row.superblocks.len() } else { 0 };
-                    resolve.resolve_unit(&mut parser.mv_grid, &context, &temporal_view, local_ibc_end, row, tile_offset)?;
+                    resolve.resolve_unit(&mut parser.mv_grid, (sequence, core, params), &temporal_view, local_ibc_end, row, tile_offset)?;
                     #[cfg(test)]
                     if reached_last || parser.at_row_start() {
                         crate::prediction::inter::find_mv_stack::neighbour_state_tests::observe_resolved_unit(&parser.mv_grid);
