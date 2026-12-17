@@ -288,24 +288,19 @@ mod gather_fixtures {
                     if format != PixelFormat::Yuv420 && !suffix.is_empty() { continue; }
                     let block = cfl_block(x, y, w, h, 16, depth);
                     for filter in 0..3 {
-                        match (format, filter) {
-                            (PixelFormat::Yuv420, 0) => gather::<T, 0>(sel, &frame, block, filter, suffix),
-                            (PixelFormat::Yuv420, 1) => gather::<T, 1>(sel, &frame, block, filter, suffix),
-                            (PixelFormat::Yuv420, 2) => gather::<T, 2>(sel, &frame, block, filter, suffix),
-                            _ => gather::<T, RUNTIME_WEIGHTS>(sel, &frame, block, filter, suffix),
-                        }
+                        gather(sel, &frame, block, filter, suffix);
                     }
                 }
             }
         }
-        fn gather<T: ReconSample + CflLaneSample, const F: usize>((_, resolved): (SimdPolicy, ResolvedBackend), frame: &CurrentFrameWorkspace<T>, block: CflBlock, filter: usize, suffix: &str) {
+        fn gather<T: ReconSample + CflLaneSample>((_, resolved): (SimdPolicy, ResolvedBackend), frame: &CurrentFrameWorkspace<T>, block: CflBlock, filter: usize, suffix: &str) {
             let CflBlock { x, y, width, height, bit_depth, .. } = block;
             let format = frame.info().pixel_format();
             let label = format!("cfl/luma/{bit_depth:?}/{format:?}/filter{filter}{suffix}");
             if !crate::kernel_timing::selected_case(&label) { return; }
             let plane = frame.plane(PlaneId::Y).unwrap();
             let input = plane.samples();
-            let luma = CflLuma::<T, F>::new(frame, input, filter).unwrap();
+            let luma = CflLuma::new(frame, input, filter).unwrap();
             let (above, left, coeffs) = (y > 0, x > 0, zero_block());
             let planes = [(PlaneId::U, coeffs.view(&[]), NeighbourAvailability::new(above, left, 0, 0))];
             let len = width * (height + 1) + 8;

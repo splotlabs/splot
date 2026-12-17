@@ -42,7 +42,6 @@ const CFL_ALPHA_SCALE: i32 = 32;
 const CFL_DERIVED_ALPHA_SHIFT: u8 = 8;
 const NUM_REF_SAM_CFL: usize = 8;
 const MAX_CFL_AXIS: usize = 64;
-const RUNTIME_WEIGHTS: usize = 3;
 
 const CHROMA_EDGE_UNSTORED: GeneralIntraResidualError = err("CfL chroma edge");
 const MHCCP_GEOMETRY: GeneralIntraResidualError = err("MHCCP reference geometry");
@@ -64,7 +63,7 @@ pred_structs! {
         above: usize, above_len: usize, first_left_row: usize, left_len: usize, len: usize,
     }
     struct PlaneSamples['a, T] { samples: &'a [T], origin_y: usize, stored_rows: usize, width: usize, stride: usize, height: usize }
-    struct CflLuma['a, P, const F: usize] { plane: PlaneSamples<'a, P>, pixel_format: PixelFormat, sub_x: usize, sub_y: usize, weights: [[i32; 3]; 3] }
+    struct CflLuma['a, P] { filter: usize, plane: PlaneSamples<'a, P>, pixel_format: PixelFormat, sub_x: usize, sub_y: usize, weights: [[i32; 3]; 3] }
 }
 
 impl Default for CflLumaEdges {
@@ -101,10 +100,8 @@ pred_fns! {
         let (mut mhccp_layout, mut edges) = (None, CflLumaEdges::default());
         let average_q3 = {
             let luma_plane = workspace.plane(PlaneId::Y)?;
-            let specialised = if workspace.info().pixel_format() == PixelFormat::Yuv420 { filter } else { RUNTIME_WEIGHTS };
             macro_rules! analyse {
-                ($s:expr, $f:literal) => { analyse_cfl_block(backend, workspace, &CflLuma::<_, $f>::new(workspace, $s, filter)?, planes, block, multi, &mut edges, cfl_luma_ac, mhccp_chroma, models, &mut mhccp_layout)? };
-                ($s:expr) => { match specialised { 0 => analyse!($s, 0), 1 => analyse!($s, 1), 2 => analyse!($s, 2), _ => analyse!($s, 3) } };
+                ($s:expr) => { analyse_cfl_block(backend, workspace, &CflLuma::new(workspace, $s, filter)?, planes, block, multi, &mut edges, cfl_luma_ac, mhccp_chroma, models, &mut mhccp_layout)? };
             }
             if let Some(s) = T::u8_slice(luma_plane.samples()) { analyse!(s) }
             else if let Some(s) = T::u16_slice(luma_plane.samples()) { analyse!(s) }
@@ -146,7 +143,7 @@ pred_fns! {
     };
 
     #[expect(clippy::too_many_arguments)]
-    fn analyse_cfl_block[T: ReconSample, P: CflLaneSample, const F: usize](backend: SimdBackend, workspace: &CurrentFrameWorkspace<T>, luma: &CflLuma<'_, P, F>, planes: &[CflPlane<'_>], block: CflBlock, multi: Option<CflMultiDirection>, edges: &mut CflLumaEdges, luma_ac: &mut Vec<i16>, mhccp_chroma: &mut [Vec<u16>; 2], models: &mut [Option<MhccpPredictor>], mhccp_layout: &mut Option<MhccpLayout>) -> Res<Option<(i32, usize)>> => {
+    fn analyse_cfl_block[T: ReconSample, P: CflLaneSample](backend: SimdBackend, workspace: &CurrentFrameWorkspace<T>, luma: &CflLuma<'_, P>, planes: &[CflPlane<'_>], block: CflBlock, multi: Option<CflMultiDirection>, edges: &mut CflLumaEdges, luma_ac: &mut Vec<i16>, mhccp_chroma: &mut [Vec<u16>; 2], models: &mut [Option<MhccpPredictor>], mhccp_layout: &mut Option<MhccpLayout>) -> Res<Option<(i32, usize)>> => {
         let Some(&(_, _, neighbours)) = planes.first() else { return Ok(None); };
         let Some(direction) = multi else {
             return splot_core::with_simd!(backend, simd => {
@@ -158,18 +155,22 @@ pred_fns! {
         let layout = geometry.layout(block, direction.value());
         splot_core::with_simd!(backend, simd => geometry.gather_luma(backend, simd, luma, block, &layout, luma_ac))?;
         for (&(pid, _, _), refs) in planes.iter().zip(mhccp_chroma.iter_mut()) { geometry.gather_chroma(workspace, pid, block, &layout, refs)?; }
-        let (_, edges) = layout.views(luma_ac);
-        let [u, v] = mhccp_chroma.each_ref().map(|r| r.split_at(layout.above_len.min(r.len())));
-        let mk = |params| Some(MhccpPredictor::new(params, block.bit_depth));
-        if let [u_m, v_m] = models {
-            let [u_p, v_p] = derive_mhccp_params_with(backend, edges, [[u.0, u.1], [v.0, v.1]], block.bit_depth);
-            (*u_m, *v_m) = (mk(u_p), mk(v_p));
-        } else {
-            let [p] = derive_mhccp_params_with(backend, edges, [[u.0, u.1]], block.bit_depth);
-            models.fill(mk(p));
-        }
+        mhccp_models(backend, layout, luma_ac, mhccp_chroma, block.bit_depth, models);
         *mhccp_layout = Some(layout);
         Ok(None)
+    };
+
+    fn mhccp_models(backend: SimdBackend, layout: MhccpLayout, luma_ac: &[i16], mhccp_chroma: &[Vec<u16>; 2], bit_depth: BitDepth, models: &mut [Option<MhccpPredictor>]) => {
+        let (_, edges) = layout.views(luma_ac);
+        let [u, v] = mhccp_chroma.each_ref().map(|r| r.split_at(layout.above_len.min(r.len())));
+        let mk = |params| Some(MhccpPredictor::new(params, bit_depth));
+        if let [u_m, v_m] = models {
+            let [u_p, v_p] = derive_mhccp_params_with(backend, edges, [[u.0, u.1], [v.0, v.1]], bit_depth);
+            (*u_m, *v_m) = (mk(u_p), mk(v_p));
+        } else {
+            let [p] = derive_mhccp_params_with(backend, edges, [[u.0, u.1]], bit_depth);
+            models.fill(mk(p));
+        }
     };
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -381,7 +382,7 @@ fn cfl_predict([dc, alpha_q3, average_q3, max]: [i32; 4], luma: i32) -> i32 {
 
 impl CflLumaEdges {
     pred_fns! {
-        fn gather[S: Simd, P: CflLaneSample, const F: usize](&mut self, backend: SimdBackend, simd: S, luma: &CflLuma<'_, P, F>, planes: &[CflPlane<'_>], block: CflBlock, luma_ac: &mut Vec<i16>) -> Res<usize> => {
+        fn gather[S: Simd, P: CflLaneSample](&mut self, backend: SimdBackend, simd: S, luma: &CflLuma<'_, P>, planes: &[CflPlane<'_>], block: CflBlock, luma_ac: &mut Vec<i16>) -> Res<usize> => {
             let CflBlock { x, y, width, height, .. } = block;
             let has_left = x > 0 && planes.iter().any(|p| p.2.has_left());
             if size_of::<P>() == 1 && y > 0 && x % 32 + width <= 32 && height <= MAX_CFL_AXIS && planes.iter().any(|p| p.2.has_above()) {
@@ -401,7 +402,7 @@ impl CflLumaEdges {
             Ok(0)
         };
 
-        fn gather_above[S: Simd, P: CflLaneSample, const F: usize](&mut self, backend: SimdBackend, simd: S, luma: &CflLuma<'_, P, F>, planes: &[CflPlane<'_>], block: CflBlock) -> Res<()> => {
+        fn gather_above[S: Simd, P: CflLaneSample](&mut self, backend: SimdBackend, simd: S, luma: &CflLuma<'_, P>, planes: &[CflPlane<'_>], block: CflBlock) -> Res<()> => {
             let CflBlock { x, y, width, .. } = block;
             if width > MAX_CFL_AXIS || block.height > MAX_CFL_AXIS { return Err(err("CfL block size")); }
             if y > 0 && planes.iter().any(|p| p.2.has_above()) {
@@ -530,7 +531,7 @@ impl MhccpGeometry {
             MhccpLayout { mh_dir, width, height, top, top_stride, first_col, strip, strip_width, strip_rows, deinterleaved, above, above_len, first_left_row, left_len, len: deinterleaved + 2 * left_len }
         };
 
-        fn gather_luma[S: Simd, P: CflLaneSample, const F: usize](&self, backend: SimdBackend, simd: S, luma_plane: &CflLuma<'_, P, F>, block: CflBlock, layout: &MhccpLayout, arena: &mut Vec<i16>) -> Res<()> => {
+        fn gather_luma[S: Simd, P: CflLaneSample](&self, backend: SimdBackend, simd: S, luma_plane: &CflLuma<'_, P>, block: CflBlock, layout: &MhccpLayout, arena: &mut Vec<i16>) -> Res<()> => {
             let (above, left, ref_w) = (self.above, self.left, self.reference_width);
             let MhccpLayout { mh_dir, width: w, height: h, top_stride: ts, first_col, strip_width: sw, .. } = *layout;
             ensure_len(arena, layout.len);
@@ -690,7 +691,7 @@ impl<'a, T: ReconSample> PlaneSamples<'a, T> {
     }
 }
 
-impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
+impl<'a, P: CflLaneSample> CflLuma<'a, P> {
     pred_fns! {
         fn new[T: ReconSample](workspace: &'a CurrentFrameWorkspace<T>, samples: &'a [P], filter: usize) -> Res<Self> => {
             let pixel_format = workspace.info().pixel_format();
@@ -700,12 +701,8 @@ impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
                 (1, _) => [[0; 3], CFL_FILTERS_422[filter], [0; 3]],
                 _ => [[0; 3], [0, 8, 0], [0; 3]],
             };
-            if F != RUNTIME_WEIGHTS && (sub_x, sub_y, F) != (1, 1, filter) { return Err(err("CfL filter specialisation")); }
-            Ok(Self { plane: PlaneSamples::new(workspace, samples, PlaneId::Y)?, pixel_format, sub_x, sub_y, weights })
+            Ok(Self { filter, plane: PlaneSamples::new(workspace, samples, PlaneId::Y)?, pixel_format, sub_x, sub_y, weights })
         };
-
-        #[inline]
-        fn weights(&self) -> [[i32; 3]; 3] => if F < RUNTIME_WEIGHTS { CFL_FILTERS_420[F] } else { self.weights };
 
         #[inline]
         fn row(&self, chroma_y: usize, clamp_y: bool, min_luma_ref_y: Option<isize>) -> Res<[&'a [P]; 3]> => {
@@ -716,14 +713,14 @@ impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
                 if let Some(m) = min_luma_ref_y { sy = sy.max(m); }
                 self.plane.row_or_err(sy.clamp(0, max_y as isize) as usize)
             };
-            let (middle, weights) = (tap_row(0)?, self.weights());
+            let (middle, weights) = (tap_row(0)?, self.weights);
             let edge = |dy: isize, w: [i32; 3]| if w == [0; 3] { Ok(middle) } else { tap_row(dy) };
             Ok([edge(-1, weights[0])?, middle, edge(1, weights[2])?])
         };
 
         #[inline]
         fn q3_run[S: Simd](&self, simd: S, rows: &[&[P]; 3], chroma_x0: usize, clamp_first: bool, periodic: bool, out: &mut [i16]) => splot_core::in_scope!(simd, {
-            let sub_x = if F < RUNTIME_WEIGHTS { 1 } else { self.sub_x };
+            let sub_x = self.sub_x;
             let edge = (self.plane.width - 1) >> sub_x;
             let inside = (edge + 1).saturating_sub(chroma_x0).min(out.len());
             let (stored, past) = out.split_at_mut(inside);
@@ -742,7 +739,7 @@ impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
 
         #[inline(always)]
         fn q3_group[S: Simd](&self, simd: S, rows: &[&[P]; 3], x: usize, clamp_first: bool, periodic: bool) -> i16x8<S> => splot_core::in_scope!(simd, {
-            let sub_x = if F < RUNTIME_WEIGHTS { 1 } else { self.sub_x };
+            let sub_x = self.sub_x;
             let (start, lead) = (x << sub_x, usize::from(sub_x == 1));
             let row_taps = {
                 #[inline(always)]
@@ -753,42 +750,23 @@ impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
                     let taps = if let Some(t) = start.checked_sub(lead).and_then(|f| row.get(f..)).and_then(<[P]>::first_chunk::<17>) { t }
                     else { padded = padded_taps(row, start, lead); &padded };
                     if lead == 0 { return P::load_halves(simd, taps).0 * weights[1] as u16; }
-                    if F >= RUNTIME_WEIGHTS {
-                        let (lo, hi) = P::load_halves(simd, &taps[1..]);
-                        let centre = simd.unzip_low_u16x8(lo, hi);
-                        let mut acc = centre * weights[1] as u16;
-                        if weights[2] != 0 { acc += simd.unzip_high_u16x8(lo, hi) * weights[2] as u16; }
-                        if weights[0] != 0 {
-                            let (lo, hi) = P::load_halves(simd, taps);
-                            let left = simd.unzip_low_u16x8(lo, hi);
-                            let left = if clamp_first || periodic || x == 0 {
-                                let idx = u16x8::from_slice(simd, &[0, 1, 2, 3, 4, 5, 6, 7]) + x as u16;
-                                let mut cl = idx.simd_eq(u16x8::splat(simd, if clamp_first || x == 0 { x as u16 } else { u16::MAX }));
-                                if periodic { cl |= (idx & 31).simd_eq(zero); }
-                                cl.select(centre, left)
-                            } else { left };
-                            acc += left * weights[0] as u16;
-                        }
-                        acc
-                    } else {
-                        let pairs = |from: usize| { let (lo, hi) = P::load_halves(simd, &taps[from..]); simd.combine_u16x8(lo, hi).bitcast::<i16x16<S>>() };
-                        let pair_taps = |e: i32, o: i32| i32x8::splat(simd, e | o << 16);
-                        let mut acc = simd.pairwise_dot_product_i16x16(pairs(1), pair_taps(weights[1], weights[2]).bitcast());
-                        if weights[0] != 0 {
-                            let left = if clamp_first || periodic || x == 0 {
-                                let idx = i32x8::from_slice(simd, &[0, 1, 2, 3, 4, 5, 6, 7]) + x as i32;
-                                let mut cl = idx.simd_eq(i32x8::splat(simd, if clamp_first || x == 0 { x as i32 } else { -1 }));
-                                if periodic { cl |= (idx & 31).simd_eq(i32x8::splat(simd, 0)); }
-                                cl.select(pair_taps(0, weights[0]), pair_taps(weights[0], 0))
-                            } else { pair_taps(weights[0], 0) };
-                            acc += simd.pairwise_dot_product_i16x16(pairs(0), left.bitcast());
-                        }
-                        let (lo, hi) = simd.split_i32x8(acc);
-                        lo.saturating_narrow(hi).bitcast::<u16x8<S>>()
+                    let pairs = |from: usize| { let (lo, hi) = P::load_halves(simd, &taps[from..]); simd.combine_u16x8(lo, hi).bitcast::<i16x16<S>>() };
+                    let pair_taps = |e: i32, o: i32| i32x8::splat(simd, e | o << 16);
+                    let mut acc = simd.pairwise_dot_product_i16x16(pairs(1), pair_taps(weights[1], weights[2]).bitcast());
+                    if weights[0] != 0 {
+                        let left = if clamp_first || periodic || x == 0 {
+                            let idx = i32x8::from_slice(simd, &[0, 1, 2, 3, 4, 5, 6, 7]) + x as i32;
+                            let mut cl = idx.simd_eq(i32x8::splat(simd, if clamp_first || x == 0 { x as i32 } else { -1 }));
+                            if periodic { cl |= (idx & 31).simd_eq(i32x8::splat(simd, 0)); }
+                            cl.select(pair_taps(0, weights[0]), pair_taps(weights[0], 0))
+                        } else { pair_taps(weights[0], 0) };
+                        acc += simd.pairwise_dot_product_i16x16(pairs(0), left.bitcast());
                     }
+                    let (lo, hi) = simd.split_i32x8(acc);
+                    lo.saturating_narrow(hi).bitcast::<u16x8<S>>()
                 }
             };
-            let [top, middle, bottom] = self.weights();
+            let [top, middle, bottom] = self.weights;
             (row_taps(rows[0], top) + row_taps(rows[1], middle) + row_taps(rows[2], bottom)).bitcast()
         });
 
@@ -797,7 +775,7 @@ impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
         fn block_luma_420(&self, backend: SimdBackend, x: usize, y: usize, width: usize, clamps: [bool; 3], above: Option<[isize; 3]>, left: &mut Option<&mut [i16]>, out: &mut [i16]) -> bool => {
             let height = (out.len() / width.max(1)).saturating_sub(usize::from(above.is_some()));
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            if F < RUNTIME_WEIGHTS && width > 0 && height > 0
+            if self.pixel_format == PixelFormat::Yuv420 && width > 0 && height > 0
                 && let Some(token) = luma_token_for(backend)
                 && let Some(samples) = P::u8_slice(self.plane.samples)
                 && 2 * (x + width) <= self.plane.width && 2 * (y + height) <= self.plane.height
@@ -810,10 +788,17 @@ impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
                     None => None,
                 };
                 let block = Luma420Block { origin: local_y * self.plane.stride + 2 * x, stride: self.plane.stride, luma_x: 2 * x, luma_y: 2 * y, width, periodic, clamp_row0, clamp_col0, above };
-                if block.fits(height, samples.len()) { return luma_420::<F>(token, samples, block, left.as_deref_mut(), out); }
+                if block.fits(height, samples.len()) {
+                    let args = (left.as_deref_mut(), out);
+                    return match self.filter {
+                        0 => luma_420::<0>(token, samples, block, args.0, args.1),
+                        1 => luma_420::<1>(token, samples, block, args.0, args.1),
+                        _ => luma_420::<2>(token, samples, block, args.0, args.1),
+                    };
+                }
             }
             #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-            let _ = (backend, self, x, y, height, clamps, above, left, out);
+            let _ = (backend, self.filter, x, y, height, clamps, above, left, out);
             false
         };
 
@@ -822,7 +807,7 @@ impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
             ensure_len(luma, width * height);
             let luma = &mut luma[..width * height];
             if self.block_luma_420(backend, x, y, width, [true; 3], None, &mut left, luma) { return Ok(()); }
-            let (max_x, max_y, weights) = (self.plane.width - 1, self.plane.height - 1, self.weights());
+            let (max_x, max_y, weights) = (self.plane.width - 1, self.plane.height - 1, self.weights);
             let col = clamped_cfl_luma_coordinate(x.saturating_sub(1), self.sub_x, max_x);
             let cols = [col.saturating_sub(1), col, (col + 1).min(max_x)];
             let mut taps = [[[0u16; 8]; 3]; 3];
