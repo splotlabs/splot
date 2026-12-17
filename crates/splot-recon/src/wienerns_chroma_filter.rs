@@ -1388,13 +1388,8 @@ mod neon {
                 return false;
             };
             let (dst_lo, dst_hi) = slot.split_at_mut(8);
-            let (Some(dst_lo), Some(dst_hi)) =
-                (dst_lo.first_chunk_mut::<8>(), dst_hi.first_chunk_mut::<8>())
-            else {
-                return false;
-            };
-            u16x8::<Neon>::simd_from(t, low).store_array(dst_lo);
-            u16x8::<Neon>::simd_from(t, high).store_array(dst_hi);
+            u16x8::<Neon>::simd_from(t, low).store_slice(dst_lo);
+            u16x8::<Neon>::simd_from(t, high).store_slice(dst_hi);
             true
         }
     );
@@ -1438,6 +1433,8 @@ mod neon {
         }
     }
 
+    /// Fold the center subtractions into two unused coefficient lanes.
+    /// Each chroma pair subtracts its center twice and each luma tap once.
     #[inline]
     #[target_feature(enable = "neon")]
     fn filter_rows<S: NeonChromaSample, const LUMA: bool>(
@@ -1452,14 +1449,18 @@ mod neon {
         if width < 16 {
             return false;
         }
-        let mut lanes = [0; 24];
-        lanes[..WIENER_NS_CHROMA_COEFFS].copy_from_slice(coeffs); // splot-copy-ok: the coefficients into three weight vectors
-        let weights: [int16x8_t; 3] = core::array::from_fn(|k| {
-            match lanes.get(8 * k..).and_then(<[i16]>::first_chunk::<8>) {
-                Some(lanes) => i16x8::load_array_ref(t, lanes).into(),
-                None => vdupq_n_s16(0),
-            }
-        });
+        let (uv, y) = coeffs.split_at(WIENER_NS_CHROMA_COEFF_SLOTS);
+        let sum = |taps: &[i16]| taps.iter().copied().map(i32::from).sum::<i32>();
+        let (Ok(uv_center), Ok(y_center)) =
+            (i16::try_from(128 - 2 * sum(uv)), i16::try_from(-sum(y)))
+        else {
+            return false;
+        };
+        let mut lanes = [[0; 8]; 3];
+        lanes.as_flattened_mut()[..WIENER_NS_CHROMA_COEFFS].copy_from_slice(coeffs); // splot-copy-ok: pack three weight vectors
+        lanes[2][2] = uv_center;
+        lanes[2][3] = y_center;
+        let weights: [int16x8_t; 3] = lanes.map(|v| i16x8::load_array(t, v).into());
         let max = vdupq_n_u16(max_sample);
         let tap = |offset: isize| R.wrapping_add_signed(offset);
         for r in 0..height {
@@ -1486,12 +1487,11 @@ mod neon {
                 };
                 let center = S::load16(t, &chroma_group, R, R);
                 let mut acc = [
-                    vshll_n_s16::<7>(vget_low_s16(center[0])),
-                    vshll_high_n_s16::<7>(center[0]),
-                    vshll_n_s16::<7>(vget_low_s16(center[1])),
-                    vshll_high_n_s16::<7>(center[1]),
+                    vmull_laneq_s16::<2>(vget_low_s16(center[0]), weights[2]),
+                    vmull_high_laneq_s16::<2>(center[0], weights[2]),
+                    vmull_laneq_s16::<2>(vget_low_s16(center[1]), weights[2]),
+                    vmull_high_laneq_s16::<2>(center[1], weights[2]),
                 ];
-                let twice = center.map(|center| vaddq_s16(center, center));
                 macro_rules! mac {
                     ($terms:expr, $vector:expr, $lane:expr) => {{
                         const L: i32 = $lane;
@@ -1509,7 +1509,7 @@ mod neon {
                         let p = S::load16(t, &chroma_group, tap(dy), tap(dx));
                         let q = S::load16(t, &chroma_group, tap(-dy), tap(-dx));
                         let terms: [int16x8_t; 2] = core::array::from_fn(|h| {
-                            vsubq_s16(vaddq_s16(p[h], q[h]), twice[h])
+                            vaddq_s16(p[h], q[h])
                         });
                         mac!(terms, 0, WIENER_NS_CONFIG_UV_PAIRS[$j].2 as i32);
                     })*};
@@ -1519,20 +1519,12 @@ mod neon {
                     let Some(luma_group) = group(luma_rows, c) else {
                         return false;
                     };
-                    let luma_center = [
-                        load_u16_8(t, &luma_group, R, R),
-                        load_u16_8(t, &luma_group, R, R + 8),
-                    ];
+                    mac!(u16_load16(t, &luma_group, R, R), 2, 3);
                     macro_rules! luma_taps {
                         ($($i:literal)*) => {$({
                             const SLOT: usize = $i + WIENER_NS_CHROMA_COEFF_SLOTS;
                             let (dy, dx, _) = WIENER_NS_CONFIG_UV[$i];
-                            let terms: [int16x8_t; 2] = core::array::from_fn(|h| {
-                                vsubq_s16(
-                                    load_u16_8(t, &luma_group, tap(dy), tap(dx) + 8 * h),
-                                    luma_center[h],
-                                )
-                            });
+                            let terms = u16_load16(t, &luma_group, tap(dy), tap(dx));
                             mac!(terms, SLOT / 8, (SLOT % 8) as i32);
                         })*};
                     }
