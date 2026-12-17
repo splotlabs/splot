@@ -120,12 +120,7 @@ fn group_at<S: Simd>(simd: S, weights: &[[i32; 3]; 3], rows: [&[u16]; 3], i: usi
             }
         };
         let (even, odd) = lo.deinterleave(hi);
-        let [q0, q1]: [u64; 2] = odd.bitcast::<u64x2<S>>().into();
-        let prev: u16x8<S> = u64x2::simd_from(
-            simd,
-            [(q0 << 16) | u64::from(left0), (q1 << 16) | (q0 >> 48)],
-        )
-        .bitcast();
+        let prev = simd.slide_u16x8::<7>(u16x8::splat(simd, left0), odd);
         sum += wide(prev) * left + wide(even) * centre + wide(odd) * right;
     }
     sum
