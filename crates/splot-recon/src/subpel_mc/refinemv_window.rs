@@ -349,6 +349,30 @@ pub(super) mod generic {
                         .map_or(u8x16::splat(simd, 0), |bytes| {
                             u8x16::load_array_ref(simd, bytes)
                         });
+                    #[cfg(target_arch = "x86_64")]
+                    if let Some(t) = simd.level().as_avx2() {
+                        use core::arch::x86_64::*;
+                        use fearless_simd::SimdInto;
+                        fearless_simd::kernel!(
+                            /// Interleave clamped taps before the byte dot product. The weights sum to 16, so no sum exceeds 4080.
+                            #[inline]
+                            fn horizontal_bytes(
+                                _t: Avx2,
+                                src: __m128i,
+                                indices: __m128i,
+                                phase: u16,
+                            ) -> __m128i {
+                                let pairs = _mm_setr_epi8(
+                                    0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15,
+                                );
+                                let input = _mm_shuffle_epi8(src, _mm_shuffle_epi8(indices, pairs));
+                                let weights = _mm_set1_epi16(((phase << 8) | (16 - phase)) as i16);
+                                _mm_maddubs_epi16(input, weights)
+                            }
+                        );
+                        return horizontal_bytes(t, bytes.into(), indices[group].into(), h_phase)
+                            .simd_into(simd);
+                    }
                     let (left, right) = simd
                         .swizzle_dyn_within_blocks_u8x16(bytes, indices[group])
                         .widening_mul(weights);
