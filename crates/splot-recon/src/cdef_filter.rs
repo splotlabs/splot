@@ -545,7 +545,24 @@ impl<S: SimdToken> CdefConstrain<S> {
 
     #[expect(clippy::inline_always, reason = "measured CDEF hot path")]
     #[inline(always)]
-    fn apply(self, diff: i16x16<S>) -> i16x16<S> {
+    fn apply<const BOUNDARY: bool>(self, diff: i16x16<S>) -> i16x16<S> {
+        #[cfg(target_arch = "x86_64")]
+        if BOUNDARY && let Some(t) = diff.simd.level().as_avx2() {
+            use core::arch::x86_64::*;
+            use fearless_simd::SimdInto;
+            fearless_simd::kernel!(
+                /// Clip the unsigned magnitude once, then restore the difference sign.
+                #[inline]
+                fn constrain(_t: Avx2, diff: __m256i, threshold: __m256i, shift: u32) -> __m256i {
+                    let magnitude = _mm256_abs_epi16(diff);
+                    let decay = _mm256_srl_epi16(magnitude, _mm_cvtsi32_si128(shift as i32));
+                    let limit = _mm256_subs_epu16(threshold, decay);
+                    _mm256_sign_epi16(_mm256_min_epu16(magnitude, limit), diff)
+                }
+            );
+            return constrain(t, diff.into(), self.threshold.into(), self.shift)
+                .simd_into(diff.simd);
+        }
         let clip = self
             .threshold
             .saturating_sub(diff.abs().bitcast::<u16x16<S>>() >> self.shift)
@@ -653,7 +670,9 @@ fn cdef_filter_rows<
                     };
                     max = max.max(fm).max(sm);
                 }
-                sum += ($c.apply(first - center) + $c.apply(second - center)) * $w;
+                let taps = $c.apply::<HAS_UNAVAILABLE>(first - center)
+                    + $c.apply::<HAS_UNAVAILABLE>(second - center);
+                sum += taps * $w;
             }};
         }
         if PRI {
@@ -1553,7 +1572,10 @@ mod tests {
                         input_fingerprint: fingerprint(pad.iter().flat_map(|&val| val.to_le_bytes())),
                         requested_policy: policy.as_str(), resolved_backend: resolved.name(),
                         implementation: &format!("cdef.block.{mode}.{isa}"),
-                        source: KernelSource::generic(isa), production_dispatch: false,
+                        source: if boundary && isa == "avx2" && (pri != 0 || sec != 0) {
+                            KernelSource::NativeSimd(isa)
+                        } else { KernelSource::generic(isa) },
+                        production_dispatch: false,
                     },
                     &mut [guard; STRIDE * 8],
                     |out| if boundary {
@@ -1695,6 +1717,43 @@ mod tests {
         }
     }
 
+    fn boundary_samples<T: ReconSample>(state: &mut u32, shift: u32, max: u16) {
+        let backend = crate::test_backend();
+        for (w, h) in [(8, 8), (1, 8), (5, 6), (7, 1)] {
+            for pat in 0..4usize {
+                let pad: [u16; CDEF_PADDED_AREA] = core::array::from_fn(|i| {
+                    let (r, c) = (i / CDEF_PADDED_SIDE, i % CDEF_PADDED_SIDE);
+                    let rnd = (lcg(state) >> 16) as u16 & max;
+                    let v = [0, max, [0, max][i & 1], rnd][pat];
+                    if r < 2 || c < 2 || r >= h + 2 || c >= w + 2 {
+                        CDEF_UNAVAILABLE
+                    } else {
+                        v
+                    }
+                });
+                for (pri, sec) in [(0, 0), (8, 0), (0, 4), (12, 4)] {
+                    let flt = CdefBlockFilter {
+                        pri_str: pri << shift,
+                        sec_str: sec << shift,
+                        damping: 5 + shift as i32,
+                        dir: (w + h) & 7,
+                        coeff_shift: shift,
+                    };
+                    let mut out = [T::try_from_u16(7).unwrap(); 80];
+                    assert!(cdef_filter_block_boundary_to_valid_stride_with(
+                        backend, &pad, w, h, &flt, &mut out, 10
+                    ));
+                    assert!(out.iter().enumerate().all(|(i, &v)| i32::from(v.to_u16())
+                        == if i / 10 < h && i % 10 < w {
+                            per_sample_reference(&pad, i / 10, i % 10, &flt)
+                        } else {
+                            7
+                        }));
+                }
+            }
+        }
+    }
+
     #[test]
     fn block_boundary_pair_and_flat_match_oracle() {
         gathered_rows_match_plain_copy::<u8>();
@@ -1737,33 +1796,8 @@ mod tests {
                 }
             }
         }
-        for (w, h) in [(8, 8), (1, 8), (5, 6), (7, 1)] {
-            for pat in 0..4usize {
-                let pad: [u16; CDEF_PADDED_AREA] = core::array::from_fn(|i| {
-                    let (r, c) = (i / CDEF_PADDED_SIDE, i % CDEF_PADDED_SIDE);
-                    let rnd = (lcg(&mut state) >> 16) as u16 & 255;
-                    let v = [0, 255, [0, 255][i & 1], rnd][pat];
-                    if r < 2 || c < 2 || r >= h + 2 || c >= w + 2 {
-                        CDEF_UNAVAILABLE
-                    } else {
-                        v
-                    }
-                });
-                for (pri, sec) in [(0, 0), (8, 0), (0, 4), (12, 4)] {
-                    let flt = mk_flt(pri, sec, 5, (w + h) & 7, 0);
-                    let mut out8 = [7u8; 80];
-                    assert!(cdef_filter_block_boundary_to_valid_stride_with(
-                        backend, &pad, w, h, &flt, &mut out8, 10
-                    ));
-                    assert!(out8.iter().enumerate().all(|(i, &v)| i32::from(v)
-                        == if i / 10 < h && i % 10 < w {
-                            per_sample_reference(&pad, i / 10, i % 10, &flt)
-                        } else {
-                            7
-                        }));
-                }
-            }
-        }
+        boundary_samples::<u8>(&mut state, 0, 255);
+        boundary_samples::<u16>(&mut state, 2, 1023);
         let mut luma_pad = [333u16; CDEF_PADDED_AREA];
         luma_pad[12 * CDEF_PADDED_SIDE] = 999;
         assert!(cdef_window_flat_with::<CDEF_PADDED_SIDE, 12, 12, 1>(
