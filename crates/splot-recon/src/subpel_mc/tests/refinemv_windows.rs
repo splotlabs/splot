@@ -338,9 +338,8 @@ fn check_window<T: ReconSample>(
     }
     let (area, wr) = (prm.w * prm.h, prm.w * (prm.h - 1));
     let mut out = vec![T::try_from_u16(GUARD).unwrap(); area + 2];
-    let ref_px = std::env::var_os("SPLOT_KERNEL_VERIFY")
-        .is_some()
-        .then(|| reference_subpel(words, STRIDE, STRIDE, prm));
+    let verify = std::env::var_os("SPLOT_KERNEL_VERIFY").is_some();
+    let ref_px = verify.then(|| reference_subpel(words, STRIDE, STRIDE, prm));
     if let Some(ref rf) = ref_px {
         for (dst, &val) in out[1..=wr].iter_mut().zip(rf) {
             *dst = T::try_from_u16(val ^ 1).unwrap();
@@ -352,9 +351,10 @@ fn check_window<T: ReconSample>(
         &mut out[..],
         |buf| run(&mut buf[1..=area]),
         |buf, ()| {
-            let want = ref_px.unwrap_or_else(|| reference_subpel(words, STRIDE, STRIDE, prm));
+            let mut want = ref_px.unwrap_or_else(|| reference_subpel(words, STRIDE, STRIDE, prm));
+            want[wr..].fill(GUARD);
             assert_eq!(buf[0].to_u16(), GUARD);
-            assert!(buf[1..=wr].iter().map(|sv| sv.to_u16()).eq(want));
+            assert!(buf[1..=area].iter().map(|sv| sv.to_u16()).eq(want));
             assert!(buf[wr + 1..].iter().all(|sv| sv.to_u16() == GUARD));
         },
     );

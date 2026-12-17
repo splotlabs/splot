@@ -181,14 +181,10 @@ macro_rules! strip_shapes {
 }
 
 macro_rules! pair_shapes {
-    ($key:expr, $f:ident::<$o:ident> $args:tt) => {
-        pair_shapes!(@ $key, $f $o $args, [0 0, 1 1, 2 2, 3 3, 4 4], [5 2 0, 6 2 1, 7 2 2, 8 2 3, 9 2 4])
-    };
-    (@ $key:expr, $f:ident $o:ident $args:tt, [$($k0:literal $v0:literal),*],
-        [$($k:literal $hh:literal $vv:literal),*]) => {
-        match $key {
-            $($k0 => super::mla::$f::<0, $v0, $o> $args,)*
-            $($k => $f::<$hh, $vv, $o> $args,)*
+    ($shape:expr, $four:ident, $o:ident, $args:tt, [$($v:literal),*]) => {
+        match $shape {
+            $((0, $v) => super::mla::pair_block::<0, $v, $o> $args,)*
+            $((1, $v) => super::$four::pair_block::<2, $v, $o> $args,)*
             _ => {}
         }
     };
@@ -480,21 +476,21 @@ mod mla {
     use super::*;
     use super::{mla_line as hline, mla_row as hrow, pair_sums as hpair, weights as taps};
 
-    super::kernels::kernels!("neon");
+    super::kernels::kernels!("neon", mla, pair_block);
 }
 
 mod usdot {
     use super::*;
     use super::{dot_pair_sums as hpair, dot_taps as taps, usdot_line as hline, usdot_row as hrow};
 
-    super::kernels::kernels!("neon,dotprod,i8mm");
+    super::kernels::kernels!("neon,dotprod,i8mm", sdot);
 }
 
 mod sdot {
     use super::*;
     use super::{dot_line as hline, dot_pair_sums as hpair, dot_row as hrow, dot_taps as taps};
 
-    super::kernels::kernels!("neon,dotprod");
+    super::kernels::kernels!("neon,dotprod", sdot, pair_block);
 }
 
 #[inline]
