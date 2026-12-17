@@ -312,9 +312,11 @@ fn distortion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) {
         distortion::register_sse(&workload("sse"), src, stride, pred, dims);
         workload("satd").entry(
             if tile == 4 {
-                "encoder-satd-tile4"
+                Implementation::from("encoder-satd-tile4")
+            } else if cfg!(target_arch = "x86_64") && matches!(build_backend(), "avx2" | "avx512") {
+                Implementation::new("encoder-satd-tile8", KernelSource::NativeSimd("avx2"))
             } else {
-                "encoder-satd-tile8"
+                "encoder-satd-tile8".into()
             },
             || (),
             |()| ScalarKernels.satd(src, stride, pred, stride, dims),
