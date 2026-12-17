@@ -104,8 +104,8 @@ test_fns! {
 
     fn a_tip_batch_waits_for_its_first_candidate_over_the_whole_rectangle() {
         let frame = info(FRAME_WIDTH, FRAME_HEIGHT);
-        let (past, _pw) = RefFrameSlot::<u8>::pending(frame).expect("pending past");
-        let (future, _fw) = RefFrameSlot::<u8>::pending(frame).expect("pending future");
+        let (past, _pw) = crate::pipeline::inflight::RefFrameSlot::<u8>::pending(frame).expect("pending past");
+        let (future, _fw) = crate::pipeline::inflight::RefFrameSlot::<u8>::pending(frame).expect("pending future");
         for slot in [&past, &future] {
             slot.progress().expect("progress").begin(&[(0, 568), (568, 582), (582, FRAME_HEIGHT)]).expect("stripe geometry");
             slot.progress().expect("progress").publish(0);
@@ -113,8 +113,8 @@ test_fns! {
         let references = TipReferencePair { past_ref: 0, future_ref: 1, past_offset: -1, future_offset: 1, ref_offset: 1 };
         let temporal = TemporalMvContext::with_tip_sample(FRAME_HEIGHT.div_ceil(4), FRAME_WIDTH.div_ceil(4), references, 384 / TIP_FIELD_CELL, 0, MotionVector { row: 361, col: 0 }).expect("TIP field");
         let lists = [Some(&past), Some(&future), None, None, None, None, None, None]
-            .map(|s| s.map(|s| (s, Some(PlaneScaling::of_reference_planes(s.info(), frame.coded_luma_size())))));
-        let gate = RowReferenceGate { lists, settle: PixelReferenceGate { slots: crate::reference::buffer::RefSlots::default() }, frame, temporal: &temporal, tip: Some(references) };
+            .map(|s| s.map(|s| Some((s.info(), PlaneScaling::of_reference_planes(s.info(), frame.coded_luma_size())))));
+        let gate = RowReferenceGate { lists, ready: false, frame, temporal: &temporal, tip: Some(references) };
         let mut block = placed(384, 128, 0);
         (block.luma[2], block.chroma_luma[2]) = (128, 128);
         let mut bounds = RowReferenceBounds::default();
