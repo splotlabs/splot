@@ -12,8 +12,8 @@
 //! below `64 * 65535`, so one tile's magnitudes also sum in `u32`.
 
 use fearless_simd::{
-    Bytes as _, Level, Simd, SimdBase, SimdCombine as _, SimdFrom, SimdWiden as _, dispatch, i32x4,
-    i32x8, u16x8, u16x16, u32x8, u64x2, u64x4,
+    Bytes as _, Level, Simd, SimdBase, SimdCombine as _, SimdFrom, SimdIntWiden as _,
+    SimdWiden as _, dispatch, i32x4, i32x8, u16x8, u16x16, u32x8, u64x2, u64x4,
 };
 
 use super::{BlockDims, fresh_lanes, load_last_u16x16, load_u16_as_i32, pack_low_u16_8};
@@ -126,8 +126,7 @@ fn row_abs_diff<S: Simd>(simd: S, a: &[u16], b: &[u16], mut f: impl FnMut(u32x8<
 /// Adds the squares of `d` to `acc`; a square of a `u16` difference fits `u32`.
 #[inline]
 pub(super) fn add_squares<S: Simd>(acc: &mut u64x4<S>, d: u32x8<S>) {
-    let (lo, hi) = (d * d).widen();
-    *acc += lo + hi;
+    *acc += (d * d).pairwise_widening_add();
 }
 
 /// [`sse_row_scalar`] in 16 lanes; a final group adds only its fresh lanes.
