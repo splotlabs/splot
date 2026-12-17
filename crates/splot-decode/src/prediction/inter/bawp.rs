@@ -54,6 +54,27 @@ impl TemplateStats {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+fearless_simd::kernel!(
+    /// Reduce x, y, x² and xy together. Each signed sample pair is at most 2 × 1023.
+    #[inline]
+    fn reduce_template(t: Avx2, lanes: [core::arch::x86_64::__m256i; 4]) -> [i32; 4] {
+        use core::arch::x86_64::*;
+        use fearless_simd::{SimdFrom, i32x4};
+
+        let [x, y, xx, xy] = lanes;
+        let sum = |v| _mm256_madd_epi16(v, _mm256_set1_epi16(1));
+        let samples = _mm256_hadd_epi32(sum(x), sum(y));
+        let products = _mm256_hadd_epi32(xx, xy);
+        let halves = _mm256_hadd_epi32(samples, products);
+        let total = _mm_add_epi32(
+            _mm256_castsi256_si128(halves),
+            _mm256_extracti128_si256::<1>(halves),
+        );
+        i32x4::simd_from(t, total).to_array()
+    }
+);
+
 impl TemplatePairs {
     bw! {
         #[inline]
@@ -89,11 +110,17 @@ impl TemplatePairs {
                     if cfg!(target_arch = "aarch64") {
                         let (lo, hi) = a[0].widening_mul(b[0]);
                         let (left_lo, left_hi) = a[1].widening_mul(b[1]);
-                        return (lo + hi + left_lo + left_hi).reduce_sum() as i32;
+                        return (lo + hi + left_lo + left_hi).bitcast::<fearless_simd::i32x8<_>>();
                     }
-                    (simd.pairwise_dot_product_i16x16(a[0].bitcast(), b[0].bitcast()) + simd.pairwise_dot_product_i16x16(a[1].bitcast(), b[1].bitcast())).reduce_sum()
+                    simd.pairwise_dot_product_i16x16(a[0].bitcast(), b[0].bitcast()) + simd.pairwise_dot_product_i16x16(a[1].bitcast(), b[1].bitcast())
                 };
-                TemplateStats { sum_x: i32::from((x[0] + x[1]).reduce_sum()), sum_y: i32::from((y[0] + y[1]).reduce_sum()), sum_xx: prod(x, x), sum_xy: prod(x, y), count: self.count }
+                let (sx, sy, xx, xy) = (x[0] + x[1], y[0] + y[1], prod(x, x), prod(x, y));
+                let stats = |[sum_x, sum_y, sum_xx, sum_xy]: [i32; 4]| TemplateStats { sum_x, sum_y, sum_xx, sum_xy, count: self.count };
+                #[cfg(target_arch = "x86_64")]
+                if let Some(t) = simd.level().as_avx2() {
+                    return stats(reduce_template(t, [sx.into(), sy.into(), xx.into(), xy.into()]));
+                }
+                stats([i32::from(sx.reduce_sum()), i32::from(sy.reduce_sum()), xx.reduce_sum(), xy.reduce_sum()])
             })
         };
     }
@@ -264,6 +291,7 @@ fn kernel_timing_bawp() {
                 implementation: &id,
                 source: match backend.kind() {
                     splot_core::simd::SelectedBackend::Fallback => KernelSource::Scalar,
+                    splot_core::simd::SelectedBackend::Avx2 => KernelSource::NativeSimd("avx2"),
                     isa => KernelSource::GenericSimd(isa.as_str()),
                 },
                 requested_policy: policy.as_str(),
