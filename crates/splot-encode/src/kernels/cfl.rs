@@ -67,9 +67,8 @@ fn downsample_kernel<S: Simd>(
 }
 
 /// The eight outputs from `i`: each row loads 16 luma samples from `2i`,
-/// clamping any columns past its end in registers, deinterleaves once into
-/// `even`/`odd`, and shifts `odd` up by one lane with column `max(2i - 1, 0)`
-/// to form `prev`.
+/// clamps columns past the end, and shifts the odd samples by one lane
+/// with column `max(2i - 1, 0)` to form the left neighbours.
 #[expect(
     clippy::inline_always,
     reason = "the loop and the final group call it; out of line it loses the target features"
@@ -119,6 +118,40 @@ fn group_at<S: Simd>(simd: S, weights: &[[i32; 3]; 3], rows: [&[u16]; 3], i: usi
                 (fill, fill)
             }
         };
+        #[cfg(target_arch = "x86_64")]
+        if let Some(t) = simd.level().as_avx2() {
+            use core::arch::x86_64::*;
+            use fearless_simd::SimdInto;
+            fearless_simd::kernel!(
+                /// A dword holds the even sample below its odd neighbour. Extract both already widened.
+                #[inline]
+                fn taps(
+                    _t: Avx2,
+                    lo: __m128i,
+                    hi: __m128i,
+                    first: u16,
+                    weights: [i32; 3],
+                ) -> __m256i {
+                    let [left, centre, right] = weights;
+                    let pairs = _mm256_set_m128i(hi, lo);
+                    let even = _mm256_and_si256(pairs, _mm256_set1_epi32(0xffff));
+                    let odd = _mm256_srli_epi32::<16>(pairs);
+                    let shifted =
+                        _mm256_permutevar8x32_epi32(odd, _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6));
+                    let prev =
+                        _mm256_blend_epi32::<1>(shifted, _mm256_set1_epi32(i32::from(first)));
+                    let mul = |x, w| _mm256_mullo_epi32(x, _mm256_set1_epi32(w));
+                    _mm256_add_epi32(
+                        mul(prev, left),
+                        _mm256_add_epi32(mul(even, centre), mul(odd, right)),
+                    )
+                }
+            );
+            let value: i32x8<S> =
+                taps(t, lo.into(), hi.into(), left0, [left, centre, right]).simd_into(simd);
+            sum += value;
+            continue;
+        }
         let (even, odd) = lo.deinterleave(hi);
         let prev = simd.slide_u16x8::<7>(u16x8::splat(simd, left0), odd);
         sum += wide(prev) * left + wide(even) * centre + wide(odd) * right;
