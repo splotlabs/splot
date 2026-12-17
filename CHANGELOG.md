@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+## [0.11.0](https://github.com/splotlabs/splot/compare/v0.10.0...v0.11.0) - 2026-12-17
+
+### Added
+
+- *(decode)* map texture and mask inputs for atlas samples ([#2519](https://github.com/splotlabs/splot/pull/2519))
+
+### Fixed
+
+- *(decode)* settle reference entropy products and test feature gates ([#2516](https://github.com/splotlabs/splot/pull/2516))
+
+### Other
+
+- *(decode)* reduce BAWP template statistics together on AVX2 ([#2511](https://github.com/splotlabs/splot/pull/2511))
+- *(decode)* widen BAWP template products before reduction on NEON ([#2507](https://github.com/splotlabs/splot/pull/2507))
+- *(encode)* accumulate paired motion SADs with AVX2 ([#2520](https://github.com/splotlabs/splot/pull/2520))
+- *(encode)* extract paired CfL taps with AVX2 ([#2518](https://github.com/splotlabs/splot/pull/2518))
+- *(encode)* accumulate compound mask products with NEON ([#2515](https://github.com/splotlabs/splot/pull/2515))
+- *(encode)* round CCTX coefficients with NEON signed shifts ([#2513](https://github.com/splotlabs/splot/pull/2513))
+- *(encode)* align CfL taps with a single SIMD lane slide ([#2510](https://github.com/splotlabs/splot/pull/2510))
+- *(encode)* accumulate byte differences directly in the motion grid ([#2509](https://github.com/splotlabs/splot/pull/2509))
+- *(recon)* sum adjacent unsigned words directly on AVX2 ([#2517](https://github.com/splotlabs/splot/pull/2517))
+- *(recon)* clip word residual sums with AVX2 ([#2514](https://github.com/splotlabs/splot/pull/2514))
+- *(recon)* reduce the sample maximum directly on NEON ([#2512](https://github.com/splotlabs/splot/pull/2512))
+- *(recon)* share the two halves of the GDF rough filter ([#2506](https://github.com/splotlabs/splot/pull/2506))
+- *(recon)* sum adjacent sample pairs with NEON widening adds ([#2504](https://github.com/splotlabs/splot/pull/2504))
+
 ## [0.10.0](https://github.com/splotlabs/splot/compare/v0.9.0...v0.10.0) - 2026-12-17
 
 ### Added
