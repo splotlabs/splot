@@ -29,6 +29,18 @@ const fn pair_kernel<const N: usize, const H: usize>(
     out
 }
 
+const fn diagonal<const N: usize>(scale: i32) -> [[i32; N]; N] {
+    let mut out = [[0; N]; N];
+    let mut i = 0;
+    while i < N {
+        out[i][i] = scale;
+        i += 1;
+    }
+    out
+}
+
+pub(super) static IDENTITY4: [[u32; 4]; 2] = pair_kernel(&diagonal(128), false);
+pub(super) static IDENTITY8: [[u32; 8]; 4] = pair_kernel(&diagonal(181), false);
 pub(super) static DCT4: [[u32; 4]; 2] = pair_kernel(&DCT_KERNEL4, false);
 pub(super) static ADST4: [[u32; 4]; 2] = pair_kernel(&ADST_KERNEL4, false);
 pub(super) static FDST4: [[u32; 4]; 2] = pair_kernel(&FDST_KERNEL4, false);
@@ -43,7 +55,6 @@ pub(super) static FDST16: [[u32; 16]; 8] = pair_kernel(&FDST_KERNEL16, false);
 pub(super) static DDTX16: [[u32; 16]; 8] = pair_kernel(&DDTX_KERNEL16, false);
 pub(super) static FDDT16: [[u32; 16]; 8] = pair_kernel(&DDTX_KERNEL16, true);
 pub(super) static DCT32: [[u32; 32]; 16] = pair_kernel(&DCT_KERNEL32, false);
-pub(super) static DCT8_SPLIT: [[u32; 8]; 4] = split_pair_kernel(&DCT_KERNEL8);
 pub(super) static DCT16_SPLIT: [[u32; 16]; 8] = split_pair_kernel(&DCT_KERNEL16);
 pub(super) static DCT32_EVEN: [[[u32; 8]; 2]; 4] = dct32_even_pairs();
 pub(super) static DCT32_ODD: [[[u32; 8]; 2]; 8] = dct32_odd_pairs();
@@ -257,11 +268,10 @@ pub(super) static ADJACENT_PAIRS: [(u8, u8); 16] = {
     out
 };
 
-const fn interleave(low_reversed: bool, high_reversed: bool) -> [u8; 32] {
+const fn interleave(reversed: bool) -> [u8; 32] {
     let mut out = [0u8; 32];
     let mut i = 0;
     while i < 32 {
-        let reversed = if i < 16 { low_reversed } else { high_reversed };
         let pair = (i % 16) / 4;
         let sample = if reversed { 3 - pair } else { pair } + 4 * ((i % 4) / 2);
         out[i] = (2 * sample + i % 2) as u8;
@@ -270,6 +280,5 @@ const fn interleave(low_reversed: bool, high_reversed: bool) -> [u8; 32] {
     out
 }
 
-pub(super) static INTERLEAVE: [u8; 32] = interleave(false, false);
-pub(super) static INTERLEAVE_HIGH_REVERSED: [u8; 32] = interleave(false, true);
-pub(super) static INTERLEAVE_REVERSED: [u8; 32] = interleave(true, true);
+pub(super) static INTERLEAVE: [u8; 32] = interleave(false);
+pub(super) static INTERLEAVE_REVERSED: [u8; 32] = interleave(true);
