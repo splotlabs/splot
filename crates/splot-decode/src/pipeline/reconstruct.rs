@@ -206,13 +206,15 @@ def_fns! {
         Ok(true)
     };
 
-    #[inline]
-    pub(crate) fn predict_intra_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, block: CoeffBlock<'_>, tg: BlockTarget, predict: impl Fn(&mut [T], usize) -> Res) -> Res => {
-        if predict_intra_in_frame(be, ws, block, tg, &predict)? { return Ok(()); }
+    #[cold]
+    fn predict_intra_staged[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, block: CoeffBlock<'_>, tg: BlockTarget, predict: &dyn Fn(&mut [T], usize) -> Res) -> Res => {
         let mut pred = ws.take_intra_prediction_buffer(ScratchBuf::Primary, tg.plane_id, tg.size.sample_count())?;
         predict(&mut pred, tg.size.width())?;
         write_intra_prediction_block(be, ws, block, pred, tg)
     };
+    #[inline]
+    pub(crate) fn predict_intra_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, block: CoeffBlock<'_>, tg: BlockTarget, predict: impl Fn(&mut [T], usize) -> Res) -> Res =>
+        if predict_intra_in_frame(be, ws, block, tg, &predict)? { Ok(()) } else { predict_intra_staged(be, ws, block, tg, &predict) };
 
     pub(crate) fn commit_intra_prediction[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, block: CoeffBlock<'_>, pred: &[T], tg: BlockTarget) -> Res => {
         #[cfg(feature = "block-evidence")]

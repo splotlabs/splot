@@ -473,7 +473,7 @@ inter_fns! {
         let grid = (plan.columns, plan.unit_size);
         let Some(block) = prediction.block_params(&plan.batch_unit(first)).into_compound() else {
             let cands = &scratch.unit_mvs;
-            if let Some(records) = records { push_batch_records(records, &plan, frame, &[], |i| cands.get(i).copied())?; }
+            if let Some(records) = records { push_batch_records(records, &plan, frame, &[], &|i| cands.get(i).copied())?; }
             if predict {
                 for (i, mvs) in cands.iter().enumerate() {
                     mc::motion_compensate_single_block_into(backend, sink, prediction.reference0, plan.unit_rect(i), mvs[0], plan.plan.interpolation_filter, plan.batch_has_chroma, tile_offset)?;
@@ -483,11 +483,11 @@ inter_fns! {
         };
         let units = &mut scratch.tip_units;
         mc::refine_tip_units(backend, sink, &block, &scratch.unit_mvs, units, grid, tile_offset)?;
-        if let Some(records) = records { push_batch_records(records, &plan, frame, units.row_changes(), |i| units.stored_mvs(i))?; }
+        if let Some(records) = records { push_batch_records(records, &plan, frame, units.row_changes(), &|i| units.stored_mvs(i))?; }
         if predict { mc::predict_tip_units(backend, sink, &block, &mut scratch.unit_mvs, units, grid, tile_offset)?; }
         Ok(())
     };
-    fn push_batch_records(records: &mut Vec<TemporalMotionBlock>, plan: &TipBlockPlan, frame: &TipFramePlan, changes: &[u32], stored_mvs: impl Fn(usize) -> Option<[MotionVector; 2]>) -> Result<()> => {
+    fn push_batch_records(records: &mut Vec<TemporalMotionBlock>, plan: &TipBlockPlan, frame: &TipFramePlan, changes: &[u32], stored_mvs: &dyn Fn(usize) -> Option<[MotionVector; 2]>) -> Result<()> => {
         let stored = |i| stored_mvs(i).ok_or(ReconError::ArithmeticOverflow { context: "compound motion-grid lookup" });
         let (cols, size, x, y) = (plan.columns, plan.unit_size / 4, plan.batch_rect.luma_x / 4, plan.batch_rect.luma_y / 4);
         for (row, row_start) in (0..plan.unit_count).step_by(cols.max(1)).enumerate() {
@@ -760,8 +760,8 @@ mod tests {
                     Some(pair)
                 };
                 let (mut dense, mut indexed) = (Vec::new(), Vec::new());
-                super::push_batch_records(&mut dense, &plan, &frame, &[], stored)?;
-                super::push_batch_records(&mut indexed, &plan, &frame, &masks, stored)?;
+                super::push_batch_records(&mut dense, &plan, &frame, &[], &stored)?;
+                super::push_batch_records(&mut indexed, &plan, &frame, &masks, &stored)?;
                 assert_eq!(dense, indexed);
             }
             Ok(())
