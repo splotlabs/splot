@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use core::hint::select_unpredictable;
+
 use splot_core::headers::sequence::DrlReorder;
 use splot_recon::IDENTITY_WARP_PARAMS;
 use splot_recon::math::round2_signed;
@@ -65,12 +67,6 @@ impl<T, const N: usize> FixedStack<T, N> {
         self.len += 1;
         true
     }
-
-    fn swap_to_front(&mut self, index: usize) {
-        if index < self.len {
-            self.entries.swap(0, index);
-        }
-    }
 }
 
 impl<T, const N: usize> core::ops::Deref for FixedStack<T, N> {
@@ -89,6 +85,8 @@ impl<T, const N: usize> core::ops::DerefMut for FixedStack<T, N> {
 
 pub const TIP_REF_FRAME: i8 = 7;
 pub const INTRABC_REF_FRAME: i8 = -2;
+/// [`NeighbourFlags::refs`] of a leaf that predicts from the TIP frame alone.
+const TIP_REFS: u16 = NeighbourFlags::refs_of(TIP_REF_FRAME, None);
 
 const GM_TRANS_ONLY_PREC_DIFF: u32 = WARPEDMODEL_PREC_BITS - 3;
 
@@ -108,13 +106,15 @@ macro_rules! fms_fns {
     ($(#[$m:meta])* $vis:vis fn $n:ident $([$($g:tt)*])? ($($a:tt)*) $(-> $t:ty)? => $b:expr; $($r:tt)*) => { $(#[$m])* $vis fn $n $(<$($g)*>)? ($($a)*) $(-> $t)? { $b } fms_fns! { $($r)* } };
 }
 
+mod candidates;
 mod derived;
-mod extra_search;
 mod neighbour_grid;
 mod temporal;
 mod warp_bank;
-use derived::{CompoundScanState, DerivedMvState};
-use extra_search::{compound_extra_search, extra_search};
+pub use candidates::{CandidateStack, MvStack};
+pub(crate) use candidates::{CompoundMvCandidate, CompoundMvStack};
+use candidates::{SpatialScan, find_candidates};
+use derived::{derived_pairs, derived_singles};
 use neighbour_grid::{ABSENT_NEIGHBOUR_FLAGS, NeighbourCell, NeighbourFlags};
 pub use neighbour_grid::{
     BlockPrecisionRecord, GridPlanes, LeafRecord, NON_INTER_FLAG_SYNTAX, NeighbourFlagSyntax,
@@ -162,29 +162,6 @@ impl MvBlockContext {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct RelativeProbe {
-    delta_row: i32,
-    delta_col: i32,
-}
-
-impl RelativeProbe {
-    const fn new(delta_row: i32, delta_col: i32) -> Self {
-        Self {
-            delta_row,
-            delta_col,
-        }
-    }
-
-    fn adjusted_target(self, block: &MvBlockContext) -> (i32, i32, i32) {
-        (
-            block.mi_row as i32 + self.delta_row,
-            block.mi_col as i32 + self.delta_col,
-            self.delta_col,
-        )
-    }
-}
-
 /// Row deltas, column deltas and enable bits of the § 7.12.2 probes, in scan order.
 fn mv_stack_spatial_probes(block: &MvBlockContext) -> ([i32; 9], [i32; 9], u16) {
     let (bw4, bh4) = (block.bw4 as i32, block.bh4 as i32);
@@ -206,58 +183,12 @@ fn mv_stack_spatial_probes(block: &MvBlockContext) -> ([i32; 9], [i32; 9], u16) 
     (rows, cols, enabled)
 }
 
-/// The leaf under `probe`. A far-column probe gives none when its leaf also covers the column next to the block.
-#[expect(clippy::inline_always)]
-#[inline(always)]
-fn probed_leaf<'g>(
-    grid: &'g NeighbourMvGrid,
-    block: &MvBlockContext,
-    origin: Option<usize>,
-    probe: RelativeProbe,
-    far: bool,
-) -> Option<&'g LeafRecord> {
-    let (row, col, _) = probe.adjusted_target(block);
-    let leaf = grid.probe_at(origin, (row, col), (probe.delta_row, probe.delta_col))?;
-    let left = (row, block.mi_col as i32 - 1);
-    let beside = || grid.probe_at(origin, left, (probe.delta_row, -1));
-    (!far || beside().is_some_and(|near| near.base_c != leaf.base_c)).then_some(leaf)
-}
-
 fn matches_block_ref(cell: NeighbourFlags, block: &MvBlockContext) -> bool {
     neighbour_matches_ref(cell, block.ref_frame0)
 }
 
 fn neighbour_matches_ref(cell: NeighbourFlags, ref_frame: i8) -> bool {
     cell.is_inter() && (cell.ref_frame0() == ref_frame || cell.ref_frame1() == Some(ref_frame))
-}
-
-fn mode_ctx_match_newmv(
-    cell: NeighbourFlags,
-    block: &MvBlockContext,
-    tip_ref_pair: Option<(i8, i8)>,
-) -> Option<bool> {
-    if !cell.is_inter() {
-        return None;
-    }
-    let Some(block_ref1) = block.ref_frame1 else {
-        if cell.ref_frame0() == block.ref_frame0 {
-            return Some(cell.newmv_for_list0());
-        }
-        if cell.ref_frame1() == Some(block.ref_frame0) {
-            return Some(cell.newmv_for_list1());
-        }
-        return None;
-    };
-    if cell.ref_frame0() == TIP_REF_FRAME
-        && cell.ref_frame1().is_none()
-        && tip_ref_pair == Some((block.ref_frame0, block_ref1))
-    {
-        return Some(cell.newmv_for_list0());
-    }
-    if cell.ref_frame0() == block.ref_frame0 && cell.ref_frame1() == Some(block_ref1) {
-        return Some(cell.newmv_for_list0() || cell.newmv_for_list1());
-    }
-    None
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -296,17 +227,29 @@ pub(crate) fn mode_ctx_from_neighbours(
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
+#[expect(clippy::needless_bitwise_bool, reason = "branch-free hot path")]
 pub(crate) fn new_mv_ctx_from_neighbours(
     block: &MvBlockContext,
     tip_ref_pair: Option<(i8, i8)>,
     neighbours: &BlockNeighbourContext,
 ) -> usize {
+    let own = NeighbourFlags::refs_of(block.ref_frame0, block.ref_frame1);
+    let is_tip_pair = tip_ref_pair == block.ref_frame1.map(|ref1| (block.ref_frame0, ref1));
     let (mut found, mut newmv) = (0u32, false);
     for (index, &cell) in neighbours.immediate.iter().enumerate() {
-        if let Some(is_newmv) = mode_ctx_match_newmv(cell, block, tip_ref_pair) {
-            found |= 1 << index;
-            newmv |= is_newmv;
-        }
+        let coded = [cell.newmv_for_list0(), cell.newmv_for_list1()];
+        let (names, is_newmv) = if block.ref_frame1.is_some() {
+            let pair = cell.refs() == own;
+            let tip = is_tip_pair & (cell.refs() == TIP_REFS);
+            (pair | tip, coded[0] | (pair & coded[1]))
+        } else {
+            let lists = [0, 1].map(|list| cell.list_ref_frame(list) == block.ref_frame0);
+            let is_newmv = (lists[0] & coded[0]) | (!lists[0] & coded[1]);
+            (lists[0] | lists[1], is_newmv)
+        };
+        let names = names & cell.is_inter();
+        found |= u32::from(names) << index;
+        newmv |= names & is_newmv;
     }
     let nearest_match = usize::from(found & 0b1010 != 0) + usize::from(found & 0b0101 != 0);
     nearest_match + 2 * usize::from(newmv)
@@ -643,39 +586,6 @@ fn is_backward_ref_frame(cell: NeighbourFlags, backward: &[bool]) -> bool {
             .unwrap_or(false)
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MvStack {
-    stack: FixedStack<(MotionVector, (i32, i32)), MAX_REF_MV_STACK_SIZE>,
-    warp: Option<WarpParamStack>,
-}
-
-impl MvStack {
-    fn entry(&self, idx: usize) -> Option<&(MotionVector, (i32, i32))> {
-        self.stack.get(idx)
-    }
-
-    #[inline]
-    pub(crate) fn candidate(&self, idx: usize) -> MotionVector {
-        self.entry(idx).map_or(MotionVector::ZERO, |entry| entry.0)
-    }
-
-    /// The candidates in stack order.
-    pub fn candidates(&self) -> impl Iterator<Item = MotionVector> + '_ {
-        self.stack.iter().map(|&(mv, _)| mv)
-    }
-
-    pub(crate) fn candidate_offsets(&self, idx: usize) -> (i32, i32) {
-        self.entry(idx).map_or((0, 0), |entry| entry.1)
-    }
-
-    pub(crate) fn warp_candidate(&self, idx: usize) -> [i32; 6] {
-        self.warp
-            .as_ref()
-            .and_then(|warp| warp.slots.get(idx).copied())
-            .unwrap_or(IDENTITY_WARP_PARAMS)
-    }
-}
-
 /// AV2 § 7.12.2.2 `get_warp_motion_vector()` for a block center.
 pub fn warp_predicted_mv(params: [i32; 6], block: &MvBlockContext, precision: u8) -> MotionVector {
     if params
@@ -701,39 +611,6 @@ pub fn warp_predicted_mv(params: [i32; 6], block: &MvBlockContext, precision: u8
         super::read_mv::lower_mv_precision(precision, mv)
     } else {
         mv
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct CompoundMvCandidate {
-    pub(crate) mvs: [MotionVector; 2],
-    pub(crate) cwp_weight: i16,
-}
-
-impl Default for CompoundMvCandidate {
-    fn default() -> Self {
-        Self {
-            mvs: [MotionVector::ZERO; 2],
-            cwp_weight: CWP_EQUAL,
-        }
-    }
-}
-
-pub(crate) struct CompoundMvStack {
-    stack: FixedStack<CompoundMvCandidate, MAX_REF_MV_STACK_SIZE>,
-}
-
-impl CompoundMvStack {
-    #[cfg(test)]
-    pub(crate) fn from_candidates(stack: Vec<CompoundMvCandidate>) -> Self {
-        Self {
-            stack: FixedStack::from_entries(stack),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn candidate(&self, idx: usize) -> CompoundMvCandidate {
-        self.stack.get(idx).copied().unwrap_or_default()
     }
 }
 
@@ -911,7 +788,6 @@ impl Default for RefMvBankEntry {
 pub struct RefMvBank {
     entries: [[RefMvBankEntry; REF_MV_BANK_SIZE]; BANK_REFS_PER_FRAME as usize],
     sizes: [usize; BANK_REFS_PER_FRAME as usize],
-    starts: [usize; BANK_REFS_PER_FRAME as usize],
     sb_hits: u32,
     remain_hits: i32,
     unit_hits: i32,
@@ -923,7 +799,6 @@ impl RefMvBank {
         Self {
             entries: [[RefMvBankEntry::default(); REF_MV_BANK_SIZE]; BANK_REFS_PER_FRAME as usize],
             sizes: [0; BANK_REFS_PER_FRAME as usize],
-            starts: [0; BANK_REFS_PER_FRAME as usize],
             sb_hits: 0,
             remain_hits: 0,
             unit_hits: 0,
@@ -933,7 +808,6 @@ impl RefMvBank {
 
     pub(crate) fn reset(&mut self) {
         self.sizes.fill(0);
-        self.starts.fill(0);
         self.sb_hits = 0;
         self.remain_hits = 0;
         self.unit_hits = 0;
@@ -984,12 +858,7 @@ impl RefMvBank {
         self.remain_hits = 0;
         self.unit_hits = 0;
         if new_sb_row {
-            for size in &mut self.sizes {
-                *size = 0;
-            }
-            for start in &mut self.starts {
-                *start = 0;
-            }
+            self.sizes.fill(0);
         }
         if seed_from_above {
             seed_walk_from_row_above(grid, sb.0 * sb_size4, sb.1 * sb_size4, sb_size4, |cell| {
@@ -1087,120 +956,34 @@ impl RefMvBank {
             mv1: mv1.unwrap_or(MotionVector::ZERO),
             cwp_weight,
         };
-        bank_ring_update(
+        renew_bank_entry(
             &mut self.entries[list],
             &mut self.sizes[list],
-            &mut self.starts[list],
-            entry,
-            |candidate| {
-                candidate.key == entry.key
-                    && candidate.mv0 == entry.mv0
-                    && candidate.mv1 == entry.mv1
+            &entry,
+            |kept| {
+                (kept.key == entry.key)
+                    & (kept.mv0.bits() == entry.mv0.bits())
+                    & (kept.mv1.bits() == entry.mv1.bits())
             },
         );
     }
 
-    fn fill_entries<E>(
+    /// The entries kept for the reference pair, the newest one first.
+    fn newest_first(
         &self,
-        block: &MvBlockContext,
-        entries: &mut FixedStack<E, MAX_REF_MV_STACK_SIZE>,
-        (max_ref_mv_count, prune_count): (usize, &mut usize),
-        mut matches: impl FnMut(&E, RefMvBankEntry) -> bool,
-        mut in_frame: impl FnMut(RefMvBankEntry) -> bool,
-        mut build: impl FnMut(RefMvBankEntry) -> E,
-    ) {
-        let list = Self::list_index(block.ref_frame0, block.ref_frame1);
-        let key = Self::bank_key(block.ref_frame0, block.ref_frame1);
-        let count = self.sizes[list];
-        let start = self.starts[list];
-        for i in (0..count).rev() {
-            if entries.len() >= max_ref_mv_count {
-                return;
-            }
-            let candidate = self.entries[list][(start + i) % REF_MV_BANK_SIZE];
-            if candidate.key != key {
-                continue;
-            }
-            let mut duplicate = false;
-            if *prune_count < MAX_PR_NUM {
-                for entry in entries.iter() {
-                    *prune_count += 1;
-                    if matches(entry, candidate) {
-                        duplicate = true;
-                        break;
-                    }
-                }
-            }
-            if duplicate || !in_frame(candidate) {
-                continue;
-            }
-            if !entries.try_push(build(candidate)) {
-                return;
-            }
-        }
-    }
-
-    fn fill(
-        &self,
-        block: &MvBlockContext,
-        entries: &mut FixedStack<MvStackEntry, MAX_REF_MV_STACK_SIZE>,
-        max_ref_mv_count: usize,
-        prune_count: &mut usize,
-    ) {
-        self.fill_entries(
-            block,
-            entries,
-            (max_ref_mv_count, prune_count),
-            |entry, cand| entry.mv == cand.mv0,
-            |cand| mv_in_frame_bounds(block, cand.mv0),
-            |cand| MvStackEntry {
-                mv: cand.mv0,
-                weight: 0,
-                offsets: (0, 0),
-            },
-        );
+        ref_frame0: i8,
+        ref_frame1: Option<i8>,
+    ) -> impl Iterator<Item = &RefMvBankEntry> {
+        let list = Self::list_index(ref_frame0, ref_frame1);
+        let key = Self::bank_key(ref_frame0, ref_frame1);
+        let entries = self.entries[list][..self.sizes[list]].iter();
+        entries.rev().filter(move |entry| entry.key == key)
     }
 
     #[inline]
     pub fn intrabc_candidates(&self) -> FixedStack<MotionVector, REF_MV_BANK_SIZE> {
-        let list = Self::list_index(INTRABC_REF_FRAME, None);
-        let key = Self::bank_key(INTRABC_REF_FRAME, None);
-        let count = self.sizes[list];
-        let start = self.starts[list];
-        let mut candidates = FixedStack::new();
-        for i in (0..count).rev() {
-            let candidate = self.entries[list][(start + i) % REF_MV_BANK_SIZE];
-            if candidate.key != key {
-                continue;
-            }
-            if !candidates.try_push(candidate.mv0) {
-                break;
-            }
-        }
-        candidates
-    }
-
-    fn fill_compound(
-        &self,
-        block: &MvBlockContext,
-        entries: &mut FixedStack<CompoundMvStackEntry, MAX_REF_MV_STACK_SIZE>,
-        max_ref_mv_count: usize,
-        prune_count: &mut usize,
-    ) {
-        self.fill_entries(
-            block,
-            entries,
-            (max_ref_mv_count, prune_count),
-            |entry, cand| entry.candidate.mvs == [cand.mv0, cand.mv1],
-            |cand| mv_in_frame_bounds(block, cand.mv0) && mv_in_frame_bounds(block, cand.mv1),
-            |cand| CompoundMvStackEntry {
-                candidate: CompoundMvCandidate {
-                    mvs: [cand.mv0, cand.mv1],
-                    cwp_weight: cand.cwp_weight,
-                },
-                weight: 0,
-            },
-        );
+        let entries = self.newest_first(INTRABC_REF_FRAME, None);
+        FixedStack::from_entries(entries.map(|entry| entry.mv0))
     }
 }
 
@@ -1251,219 +1034,58 @@ fn seed_walk_from_row_above(
     }
 }
 
-fn bank_ring_update<T: Copy>(
-    entries: &mut [T],
+/// Moves the entry `matches` accepts to the end of `entries`, which run from the oldest to the newest one. Without
+/// such an entry `entry` goes to the end and a full bank drops its oldest one.
+fn renew_bank_entry<T: Copy, const N: usize>(
+    entries: &mut [T; N],
     size: &mut usize,
-    start: &mut usize,
-    entry: T,
+    entry: &T,
     matches: impl Fn(&T) -> bool,
 ) {
-    let capacity = entries.len();
-    let count = *size;
-    let mut found = None;
-    for i in 0..count {
-        let idx = (*start + i) % capacity;
-        if matches(&entries[idx]) {
-            found = Some(i);
-            break;
-        }
+    let mut found = N;
+    for (index, kept) in entries.iter().enumerate().rev() {
+        found = select_unpredictable(matches(kept), index, found);
     }
-    if let Some(found) = found {
-        let kept = entries[(*start + found) % capacity];
-        for i in found..count.saturating_sub(1) {
-            let idx0 = (*start + i) % capacity;
-            let idx1 = (*start + i + 1) % capacity;
-            entries[idx0] = entries[idx1];
-        }
-        let tail = (*start + count - 1) % capacity;
-        entries[tail] = kept;
-    } else if count < capacity {
-        let tail = (*start + count) % capacity;
-        entries[tail] = entry;
-        *size = count + 1;
-    } else {
-        entries[*start] = entry;
-        *start = (*start + 1) % capacity;
+    let is_new = found >= *size;
+    let newest = *select_unpredictable(is_new, entry, &entries[found.min(N - 1)]);
+    let gap = select_unpredictable(is_new, *size % N, found);
+    *size = (*size + usize::from(is_new)).min(N);
+    for index in 0..N - 1 {
+        entries[index] = entries[index + usize::from(index >= gap)];
     }
+    entries[*size - 1] = newest;
 }
 
-#[expect(clippy::too_many_arguments)]
 #[cfg(test)]
 pub(crate) fn find_mv_stack(
     grid: &NeighbourMvGrid,
     block: &MvBlockContext,
     global_mv: MotionVector,
     bank: Option<(&RefMvBank, usize)>,
-    warp_bank: &WarpParamBank,
-    derive_wrl: bool,
-    drl_reorder: DrlReorder,
-    use_temporal_first: bool,
+    reorder: (DrlReorder, bool),
+    (temporal, order_hints): (Option<&TemporalMvContext>, Option<OrderHintMvContext<'_>>),
 ) -> MvStack {
-    find_mv_stack_with_temporal(
-        grid,
-        block,
-        global_mv,
-        IDENTITY_WARP_PARAMS,
-        bank,
-        warp_bank,
-        derive_wrl,
-        drl_reorder,
-        None,
-        None,
-        use_temporal_first,
-    )
+    let temporal = temporal.map(TemporalMvContext::view);
+    let hints = (temporal.as_ref(), order_hints);
+    find_mv_stack_upto(grid, block, global_mv, bank, reorder, hints, ALL_CANDIDATES)
 }
 
-#[expect(clippy::too_many_arguments)]
-#[cfg(test)]
-pub(crate) fn find_mv_stack_with_temporal(
-    grid: &NeighbourMvGrid,
-    block: &MvBlockContext,
-    global_mv: MotionVector,
-    global_warp_params: [i32; 6],
-    bank: Option<(&RefMvBank, usize)>,
-    warp_bank: &WarpParamBank,
-    derive_wrl: bool,
-    drl_reorder: DrlReorder,
-    temporal: Option<&TemporalMvContext>,
-    order_hints: Option<OrderHintMvContext<'_>>,
-    use_temporal_first: bool,
-) -> MvStack {
-    let temporal_view = temporal.map(TemporalMvContext::view);
-    find_mv_stack_upto(
-        grid,
-        block,
-        global_mv,
-        global_warp_params,
-        bank,
-        warp_bank,
-        derive_wrl,
-        drl_reorder,
-        temporal_view.as_ref(),
-        order_hints,
-        use_temporal_first,
-        ALL_CANDIDATES,
-    )
-}
-
-#[expect(clippy::too_many_arguments)]
+/// The first `need + 1` candidates of a single-reference block; `reorder` pairs the DRL order with temporal-first.
 pub(crate) fn find_mv_stack_upto(
     grid: &NeighbourMvGrid,
     block: &MvBlockContext,
     global_mv: MotionVector,
-    global_warp_params: [i32; 6],
     bank: Option<(&RefMvBank, usize)>,
-    warp_bank: &WarpParamBank,
-    derive_wrl: bool,
-    drl_reorder: DrlReorder,
-    temporal: Option<&TemporalMvView<'_>>,
-    order_hints: Option<OrderHintMvContext<'_>>,
-    use_temporal_first: bool,
+    reorder: (DrlReorder, bool),
+    (temporal, order_hints): (Option<&TemporalMvView<'_>>, Option<OrderHintMvContext<'_>>),
     need: usize,
 ) -> MvStack {
-    let mut entries = FixedStack::new();
-    let mut prune_count = 0usize;
-    let mut derived = DerivedMvState::new(temporal, order_hints, global_mv);
-    let mut warp = derive_wrl.then(WarpParamStack::new);
-    if let Some(warp) = warp.as_mut() {
-        generate_points_from_corners(grid, block, warp);
-    }
-    if use_temporal_first {
-        scan_temporal_mv_stack(grid, block, temporal, &mut entries, &mut prune_count);
-    }
-
-    let (rows, cols, enabled) = mv_stack_spatial_probes(block);
-    let origin = grid.probe_origin(block);
-    let mut num_nearest = usize::MAX;
-    for (stage, span) in [0..6, 6..7, 7..9].into_iter().enumerate() {
-        if stage == 1 && !use_temporal_first {
-            scan_temporal_mv_stack(grid, block, temporal, &mut entries, &mut prune_count);
-        }
-        if stage == 2 {
-            num_nearest = entries.len();
-        }
-        let wanted = entries.len() <= need || warp.is_some();
-        let constrained = stage == 1 && drl_reorder == DrlReorder::Constraint;
-        if stage != 0 && !wanted && !constrained {
-            break;
-        }
-        for (i, (&row, &col)) in span.clone().zip(rows[span.clone()].iter().zip(&cols[span])) {
-            let probe = RelativeProbe::new(row, col);
-            if enabled >> i & 1 != 0
-                && let Some(leaf) = probed_leaf(grid, block, origin, probe, stage == 2)
-            {
-                scan_mv_stack_probe(
-                    grid,
-                    block,
-                    probe,
-                    leaf,
-                    &mut entries,
-                    &mut prune_count,
-                    &mut derived,
-                    warp.as_mut(),
-                );
-            }
-        }
-    }
-    let num_nearest = num_nearest.min(entries.len());
-    reorder_drl_front(
-        &mut entries,
-        num_nearest,
-        drl_reorder,
-        use_temporal_first,
-        |entry| entry.weight,
-    );
-    if entries.len() <= need {
-        let max_ref_mv_count = bank
-            .map_or(MAX_REF_MV_STACK_SIZE, |(_, count)| count)
-            .min(need.saturating_add(1));
-        if let Some((bank, _)) = bank {
-            bank.fill(block, &mut entries, max_ref_mv_count, &mut prune_count);
-        }
-        derived.fill(block, &mut entries, max_ref_mv_count, &mut prune_count);
-        if entries.len() <= need {
-            extra_search(block, global_mv, &mut entries, &mut prune_count);
-        }
-    }
-    if let Some(warp) = warp.as_mut() {
-        warp_bank.fill(block.ref_frame0, warp);
-        warp.insert(global_warp_params);
-        for _ in 0..2 {
-            warp.insert(IDENTITY_WARP_PARAMS);
-        }
-    }
-
-    let stack = FixedStack::from_entries(
-        entries
-            .iter()
-            .take(need.saturating_add(1))
-            .map(|entry| (clamp_mv(block, entry.mv), entry.offsets)),
-    );
-
-    MvStack { stack, warp }
+    let scan = SpatialScan::new(grid, block, temporal);
+    let derive = || derived_singles(&scan, order_hints);
+    find_candidates(&scan, &[global_mv], bank, reorder, need, derive)
 }
 
-#[cfg(test)]
-pub(crate) fn find_compound_mv_stack_with_temporal(
-    grid: &NeighbourMvGrid,
-    block: &MvBlockContext,
-    global_mvs: [MotionVector; 2],
-    bank: Option<(&RefMvBank, usize)>,
-    drl_reorder: DrlReorder,
-    temporal: Option<&TemporalMvContext>,
-) -> CompoundMvStack {
-    let temporal_view = temporal.map(TemporalMvContext::view);
-    find_compound_mv_stack_upto(
-        grid,
-        block,
-        global_mvs,
-        bank,
-        drl_reorder,
-        temporal_view.as_ref(),
-        ALL_CANDIDATES,
-    )
-}
-
+/// The first `need + 1` candidates of a compound block.
 pub(crate) fn find_compound_mv_stack_upto(
     grid: &NeighbourMvGrid,
     block: &MvBlockContext,
@@ -1473,436 +1095,9 @@ pub(crate) fn find_compound_mv_stack_upto(
     temporal: Option<&TemporalMvView<'_>>,
     need: usize,
 ) -> CompoundMvStack {
-    let mut state = CompoundScanState::new(global_mvs);
-    let (rows, cols, enabled) = mv_stack_spatial_probes(block);
-    let origin = grid.probe_origin(block);
-    let mut num_nearest = usize::MAX;
-    for (stage, span) in [0..6, 6..7, 7..9].into_iter().enumerate() {
-        if stage == 1 {
-            scan_compound_temporal_mv_stack(grid, block, temporal, &mut state);
-        }
-        if stage == 2 {
-            num_nearest = state.entries.len();
-        }
-        let constrained = stage == 1 && drl_reorder == DrlReorder::Constraint;
-        if stage != 0 && state.entries.len() > need && !constrained {
-            break;
-        }
-        for (i, (&row, &col)) in span.clone().zip(rows[span.clone()].iter().zip(&cols[span])) {
-            let probe = RelativeProbe::new(row, col);
-            if enabled >> i & 1 != 0
-                && let Some(leaf) = probed_leaf(grid, block, origin, probe, stage == 2)
-            {
-                scan_compound_mv_stack_probe(grid, block, probe, leaf, temporal, &mut state);
-            }
-        }
-    }
-    let num_nearest = num_nearest.min(state.entries.len());
-    reorder_drl_front(
-        &mut state.entries,
-        num_nearest,
-        drl_reorder,
-        false,
-        |entry| entry.weight,
-    );
-    if state.entries.len() <= need {
-        let max_ref_mv_count = bank
-            .map_or(MAX_REF_MV_STACK_SIZE, |(_, count)| count)
-            .min(need.saturating_add(1));
-        state.derived.fill(
-            block,
-            state.global_mvs,
-            temporal,
-            &mut state.entries,
-            max_ref_mv_count,
-            &mut state.prune_count,
-        );
-        if let Some((bank, _)) = bank {
-            bank.fill_compound(
-                block,
-                &mut state.entries,
-                max_ref_mv_count,
-                &mut state.prune_count,
-            );
-        }
-        if state.entries.len() <= need {
-            compound_extra_search(
-                block,
-                global_mvs,
-                &mut state.entries,
-                &mut state.prune_count,
-            );
-        }
-    }
-    let entries = state.entries.iter().take(need.saturating_add(1));
-    let stack = FixedStack::from_entries(entries.map(|entry| CompoundMvCandidate {
-        mvs: [
-            clamp_mv(block, entry.candidate.mvs[0]),
-            clamp_mv(block, entry.candidate.mvs[1]),
-        ],
-        cwp_weight: entry.candidate.cwp_weight,
-    }));
-    CompoundMvStack { stack }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct CompoundMvStackEntry {
-    candidate: CompoundMvCandidate,
-    weight: u32,
-}
-
-fn reorder_drl_front<E>(
-    entries: &mut FixedStack<E, MAX_REF_MV_STACK_SIZE>,
-    num_nearest: usize,
-    drl_reorder: DrlReorder,
-    use_temporal_first: bool,
-    weight_of: impl Fn(&E) -> u32,
-) {
-    let use_sort = match drl_reorder {
-        DrlReorder::Always => true,
-        DrlReorder::Constraint => !use_temporal_first && num_nearest >= 4,
-        DrlReorder::Disabled => false,
-    };
-    if use_sort && num_nearest > 1 {
-        let max_idx = entries
-            .iter()
-            .take(num_nearest)
-            .enumerate()
-            .max_by_key(|(idx, entry)| (weight_of(entry), core::cmp::Reverse(*idx)))
-            .map_or(0, |(idx, _)| idx);
-        if max_idx != 0 {
-            entries.swap_to_front(max_idx);
-        }
-    }
-}
-
-fn scan_compound_mv_stack_probe(
-    grid: &NeighbourMvGrid,
-    block: &MvBlockContext,
-    probe: RelativeProbe,
-    leaf: &LeafRecord,
-    temporal: Option<&TemporalMvView<'_>>,
-    state: &mut CompoundScanState,
-) {
-    let Some(ref_frame1) = block.ref_frame1 else {
-        return;
-    };
-    let (row, col, delta_col) = probe.adjusted_target(block);
-    let flags = leaf.flags;
-    if !flags.is_inter() {
-        return;
-    }
-    let (ref0, ref1) = (flags.ref_frame0(), flags.ref_frame1());
-    let zero_weight = (probe.delta_row == -1 && delta_col == -1) || delta_col < -1;
-    let weight = u32::from(!zero_weight);
-    let candidate = if ref0 == block.ref_frame0 && ref1 == Some(ref_frame1) {
-        CompoundMvCandidate {
-            mvs: core::array::from_fn(|list| {
-                if grid.is_global_mv(leaf, list) {
-                    state.global_mvs[list]
-                } else {
-                    grid.sub_mv(leaf, list, (row, col))
-                }
-            }),
-            cwp_weight: leaf.cwp_weight(),
-        }
-    } else if ref0 == TIP_REF_FRAME {
-        let Some(temporal) = temporal else {
-            return;
-        };
-        let Some(tip_refs) = temporal.tip_references() else {
-            return;
-        };
-        if ref1.is_some()
-            || (tip_refs.past_ref, tip_refs.future_ref) != (block.ref_frame0, ref_frame1)
-        {
-            return;
-        }
-        let Some(mvs) = grid
-            .get(row, col)
-            .and_then(|cell| temporal.tip_spatial_mvs(grid, block, probe, &cell))
-        else {
-            return;
-        };
-        CompoundMvCandidate {
-            mvs,
-            cwp_weight: CWP_EQUAL,
-        }
-    } else {
-        let sub_mvs = grid.sub_mvs(leaf, (row, col));
-        state.derived.add_spatial(
-            block,
-            [Some((ref0, sub_mvs[0])), ref1.map(|r| (r, sub_mvs[1]))],
-            [grid.is_global_mv(leaf, 0), grid.is_global_mv(leaf, 1)],
-            state.global_mvs,
-            temporal,
-        );
-        return;
-    };
-    insert_compound_mv_stack_entry(
-        &mut state.entries,
-        &mut state.prune_count,
-        candidate,
-        weight,
-    );
-}
-
-fn scan_compound_temporal_mv_stack(
-    grid: &NeighbourMvGrid,
-    block: &MvBlockContext,
-    temporal: Option<&TemporalMvView<'_>>,
-    state: &mut CompoundScanState,
-) {
-    let (Some(temporal), Some(ref_frame1)) = (temporal, block.ref_frame1) else {
-        return;
-    };
-    let row_end = block.bh4.min(16);
-    let col_end = block.bw4.min(16);
-    let step_h4 = if block.bh4 >= 16 { 4 } else { 2 };
-    let step_w4 = if block.bw4 >= 16 { 4 } else { 2 };
-    let samples = [
-        (row_end >= step_h4 && col_end >= step_w4).then(|| (row_end - step_h4, col_end - step_w4)),
-        (row_end >= 3 * step_h4 || col_end >= 3 * step_w4).then_some((row_end >> 1, col_end >> 1)),
-    ];
-    for (delta_row, delta_col) in samples.into_iter().flatten() {
-        let mv_row = block.mi_row.saturating_add(delta_row);
-        let mv_col = block.mi_col.saturating_add(delta_col);
-        if !grid.is_inside(mv_row, mv_col) {
-            continue;
-        }
-        let Some(mv0) = temporal.motion_field_mv(block.ref_frame0, mv_row >> 1, mv_col >> 1) else {
-            continue;
-        };
-        let Some(mv1) = temporal.motion_field_mv(ref_frame1, mv_row >> 1, mv_col >> 1) else {
-            continue;
-        };
-        if insert_compound_mv_stack_entry(
-            &mut state.entries,
-            &mut state.prune_count,
-            CompoundMvCandidate {
-                mvs: [mv0, mv1],
-                cwp_weight: CWP_EQUAL,
-            },
-            1,
-        ) == StackInsert::Inserted
-        {
-            break;
-        }
-    }
-}
-
-fn insert_compound_mv_stack_entry(
-    entries: &mut FixedStack<CompoundMvStackEntry, MAX_REF_MV_STACK_SIZE>,
-    prune_count: &mut usize,
-    candidate: CompoundMvCandidate,
-    weight: u32,
-) -> StackInsert {
-    if entries.len() >= MAX_REF_MV_STACK_SIZE {
-        return StackInsert::Skipped;
-    }
-    if *prune_count < MAX_PR_NUM {
-        for entry in entries.iter_mut() {
-            *prune_count += 1;
-            if entry.candidate.mvs == candidate.mvs {
-                entry.weight = entry.weight.saturating_add(weight);
-                return StackInsert::Updated;
-            }
-        }
-    }
-    if entries.try_push(CompoundMvStackEntry { candidate, weight }) {
-        StackInsert::Inserted
-    } else {
-        StackInsert::Skipped
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct MvStackEntry {
-    mv: MotionVector,
-    weight: u32,
-    offsets: (i32, i32),
-}
-
-#[expect(clippy::inline_always, clippy::too_many_arguments)]
-#[inline(always)]
-fn scan_mv_stack_probe(
-    grid: &NeighbourMvGrid,
-    block: &MvBlockContext,
-    probe: RelativeProbe,
-    leaf: &LeafRecord,
-    entries: &mut FixedStack<MvStackEntry, MAX_REF_MV_STACK_SIZE>,
-    prune_count: &mut usize,
-    derived: &mut DerivedMvState<'_>,
-    warp: Option<&mut WarpParamStack>,
-) {
-    let (row, col, adjusted_delta_col) = probe.adjusted_target(block);
-    let flags = leaf.flags;
-    if let Some(warp) = warp {
-        warp.insert_neighbour(block.ref_frame0, grid, leaf);
-    }
-
-    if entries.len() >= MAX_REF_MV_STACK_SIZE {
-        return;
-    }
-
-    let zero_weight =
-        (probe.delta_row == -1 && adjusted_delta_col == -1) || adjusted_delta_col < -1;
-    let weight = u32::from(!zero_weight);
-    let offsets = (probe.delta_row, adjusted_delta_col);
-    if flags.ref_frame0() == TIP_REF_FRAME
-        && flags.ref_frame1().is_none()
-        && block.ref_frame0 != TIP_REF_FRAME
-    {
-        scan_tip_spatial_probe(grid, block, probe, entries, prune_count, derived, weight);
-    }
-    let lists = if flags.ref_frame1().is_some() { 2 } else { 1 };
-    for list in 0..lists {
-        let candidate_ref = flags.list_ref_frame(list);
-        if candidate_ref == block.ref_frame0 {
-            let candidate_mv = if grid.is_global_mv(leaf, list) {
-                derived.global_mv()
-            } else {
-                grid.sub_mv(leaf, list, (row, col))
-            };
-            insert_mv_stack_entry(entries, prune_count, candidate_mv, weight, offsets);
-        } else if candidate_ref >= 0 && candidate_ref != TIP_REF_FRAME {
-            let sub_mv = grid.sub_mv(leaf, list, (row, col));
-            derived.add_spatial(block, candidate_ref, sub_mv, flags, || {
-                grid.sub_mvs(leaf, (row, col))
-            });
-        }
-    }
-}
-
-#[inline(never)]
-fn scan_tip_spatial_probe(
-    grid: &NeighbourMvGrid,
-    block: &MvBlockContext,
-    probe: RelativeProbe,
-    entries: &mut FixedStack<MvStackEntry, MAX_REF_MV_STACK_SIZE>,
-    prune_count: &mut usize,
-    derived: &mut DerivedMvState<'_>,
-    weight: u32,
-) {
-    let (row, col, adjusted_delta_col) = probe.adjusted_target(block);
-    let Some(cell) = grid.get(row, col) else {
-        return;
-    };
-    let offsets = (probe.delta_row, adjusted_delta_col);
-    if let Some(temporal) = derived.temporal()
-        && let Some(candidates) = temporal.tip_spatial_single_candidates(grid, block, probe, &cell)
-    {
-        for (candidate_ref, candidate_mv) in candidates {
-            if candidate_ref == block.ref_frame0 {
-                insert_mv_stack_entry(entries, prune_count, candidate_mv, weight, offsets);
-            } else {
-                derived.add_spatial(block, candidate_ref, candidate_mv, cell.flags, || {
-                    [cell.motion.sub_mv, cell.motion.sub_mv1]
-                });
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum StackInsert {
-    Inserted,
-    Updated,
-    Skipped,
-}
-
-fn insert_mv_stack_entry(
-    entries: &mut FixedStack<MvStackEntry, MAX_REF_MV_STACK_SIZE>,
-    prune_count: &mut usize,
-    candidate_mv: MotionVector,
-    weight: u32,
-    offsets: (i32, i32),
-) -> StackInsert {
-    if *prune_count < MAX_PR_NUM {
-        for entry in entries.iter_mut() {
-            *prune_count += 1;
-            if entry.mv == candidate_mv {
-                entry.weight = entry.weight.saturating_add(weight);
-                return StackInsert::Updated;
-            }
-        }
-    }
-    if entries.try_push(MvStackEntry {
-        mv: candidate_mv,
-        weight,
-        offsets,
-    }) {
-        StackInsert::Inserted
-    } else {
-        StackInsert::Skipped
-    }
-}
-
-fn scan_temporal_mv_stack(
-    grid: &NeighbourMvGrid,
-    block: &MvBlockContext,
-    temporal: Option<&TemporalMvView<'_>>,
-    entries: &mut FixedStack<MvStackEntry, MAX_REF_MV_STACK_SIZE>,
-    prune_count: &mut usize,
-) {
-    let Some(temporal) = temporal.filter(|_| block.ref_frame1.is_none()) else {
-        return;
-    };
-    let row_end = block.bh4.min(16);
-    let col_end = block.bw4.min(16);
-    let step_h4 = if block.bh4 >= 16 { 4 } else { 2 };
-    let step_w4 = if block.bw4 >= 16 { 4 } else { 2 };
-
-    let mut inserted = false;
-    if row_end >= step_h4 && col_end >= step_w4 {
-        inserted = add_temporal_mv_sample(
-            grid,
-            block,
-            temporal,
-            row_end - step_h4,
-            col_end - step_w4,
-            entries,
-            prune_count,
-        ) == StackInsert::Inserted;
-    }
-    if !inserted && (row_end >= 3 * step_h4 || col_end >= 3 * step_w4) {
-        add_temporal_mv_sample(
-            grid,
-            block,
-            temporal,
-            row_end >> 1,
-            col_end >> 1,
-            entries,
-            prune_count,
-        );
-    }
-}
-
-fn add_temporal_mv_sample(
-    grid: &NeighbourMvGrid,
-    block: &MvBlockContext,
-    temporal: &TemporalMvView<'_>,
-    delta_row: usize,
-    delta_col: usize,
-    entries: &mut FixedStack<MvStackEntry, MAX_REF_MV_STACK_SIZE>,
-    prune_count: &mut usize,
-) -> StackInsert {
-    if entries.len() >= MAX_REF_MV_STACK_SIZE {
-        return StackInsert::Skipped;
-    }
-    let mv_row = block.mi_row.saturating_add(delta_row);
-    let mv_col = block.mi_col.saturating_add(delta_col);
-    if !grid.is_inside(mv_row, mv_col) {
-        return StackInsert::Skipped;
-    }
-    let Some(candidate_mv) = temporal.motion_field_mv(block.ref_frame0, mv_row >> 1, mv_col >> 1)
-    else {
-        return StackInsert::Skipped;
-    };
-    let Some(weight) = temporal.single_ref_weight(block.ref_frame0) else {
-        return StackInsert::Skipped;
-    };
-    insert_mv_stack_entry(entries, prune_count, candidate_mv, weight, (0, 0))
+    let scan = SpatialScan::new(grid, block, temporal);
+    let derive = || derived_pairs(&scan, &global_mvs);
+    find_candidates(&scan, &global_mvs, bank, (drl_reorder, false), need, derive)
 }
 
 fn generate_points_from_corners(

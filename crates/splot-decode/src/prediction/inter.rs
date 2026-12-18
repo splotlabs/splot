@@ -117,6 +117,10 @@ pub struct MotionVector {
 
 impl MotionVector {
     pub const ZERO: Self = Self { row: 0, col: 0 };
+
+    const fn bits(self) -> u64 {
+        self.row as u32 as u64 | (self.col as u32 as u64) << 32
+    }
 }
 
 pub(crate) type InterDecodeOutput<T> = (

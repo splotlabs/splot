@@ -29,11 +29,11 @@ helpers! {
     }
 
     fn find_single(g: &NeighbourMvGrid, b: &MvBlockContext, gmv: MotionVector) -> MvStack {
-        find_mv_stack(g, b, gmv, None, &WarpParamBank::new(), false, DrlReorder::Disabled, false)
+        find_mv_stack(g, b, gmv, None, (DrlReorder::Disabled, false), (None, None))
     }
 
     fn find_comp(g: &NeighbourMvGrid, b: &MvBlockContext, gmvs: [MotionVector; 2]) -> CompoundMvStack {
-        find_compound_mv_stack_with_temporal(g, b, gmvs, None, DrlReorder::Disabled, None)
+        find_compound_mv_stack_upto(g, b, gmvs, None, DrlReorder::Disabled, None, ALL_CANDIDATES)
     }
 
     fn compound_stack_beside_global_globalmv(global_lists: [bool; 2]) -> (CompoundMvCandidate, [MotionVector; 2], [MotionVector; 2]) {
@@ -94,7 +94,7 @@ test_fns! {
             TemporalProjectionConfig { frame_size: (MI_DIM * 4, MI_DIM * 4), step: 1, unit_size8: 8, enable_tip: false, enable_trajectory: false, reduced: false, bru_ref: None },
             &[0, 1], &[true, true], &[8, 6], &[None, None],
         ).unwrap();
-        let stack = find_mv_stack_with_temporal(&g, &block, mv(-40, 80), IDENTITY_WARP_PARAMS, None, &WarpParamBank::new(), false, DrlReorder::Disabled, None, Some(ctx.order_hint_mv_context()), false);
+        let stack = find_mv_stack(&g, &block, mv(-40, 80), None, (DrlReorder::Disabled, false), (None, Some(ctx.order_hint_mv_context())));
         assert_eq!(stack.candidate(0), mv(4, 6));
         assert_ne!(stack.candidate(0), mv(-20, 40));
     }

@@ -359,7 +359,7 @@ inter_fns! {
     #[inline]
     pub fn single_mv_stack(block: &MvBlockContext, tip_ref: bool, use_temporal_first: bool, state: &MvResolutionState<'_>, need: usize) -> MvStack => {
         let global_mv = if tip_ref { MotionVector::ZERO } else { global_motion_mv(state.core, block.ref_frame0, block, state.frame_precision) };
-        find_mv_stack_upto(state.grid, block, global_mv, IDENTITY_WARP_PARAMS, state.bank(), state.warp_param_bank, false, state.drl_reorder, state.temporal, Some(state.order_hints), use_temporal_first, need)
+        find_mv_stack_upto(state.grid, block, global_mv, state.bank(), (state.drl_reorder, use_temporal_first), (state.temporal, Some(state.order_hints)), need)
     };
     /// The motion vector `single` codes over `stack`.
     #[inline]
@@ -378,11 +378,10 @@ inter_fns! {
     };
     /// The § 7.12 motion and § 7.13.3 model of a warp block, before the warp bank update; the encoder facade calls it too.
     pub fn warp_motion(block: &MvBlockContext, syntax: &InterBlockSyntax, warp: &WarpMotionSyntax, state: &MvResolutionState<'_>) -> Result<ResolvedInterBlock> => {
-        let global = global_motion_model(state.core, block.ref_frame0).gm_params;
         let (mv, params) = match &warp.source {
             WarpModelSource::Candidate => {
                 let base_prec = if warp.mvd.is_some() { state.frame_precision } else { MV_PRECISION_EIGHTH_PEL };
-                let mut params = if warp.derive_wrl { state.warp_param_bank.find_candidate(state.grid, block, global, usize::from(warp.ref_warp_idx)) } else { IDENTITY_WARP_PARAMS };
+                let mut params = warp_candidate(block, warp, state);
                 let base_mv = warp_predicted_mv(params, block, base_prec);
                 let mv = warp.mvd.map_or(base_mv, |mvd| add_mv_clamped(base_mv, mvd));
                 reduce_warp_model(&mut params);
@@ -391,19 +390,24 @@ inter_fns! {
             }
             source => {
                 let global_mv = global_motion_mv(state.core, block.ref_frame0, block, state.frame_precision);
-                let stack = find_mv_stack_upto(state.grid, block, global_mv, global, state.bank(), state.warp_param_bank, warp.derive_wrl && matches!(source, WarpModelSource::Delta(_)), state.drl_reorder, state.temporal, Some(state.order_hints), warp.use_temporal_first, usize::from(warp.ref_mv_idx));
+                let stack = find_mv_stack_upto(state.grid, block, global_mv, state.bank(), (state.drl_reorder, warp.use_temporal_first), (state.temporal, Some(state.order_hints)), usize::from(warp.ref_mv_idx));
                 let mv = warp_newmv(syntax, warp, &stack);
                 (mv, warp_newmv_model(source, warp, block, &stack, mv, state)?)
             }
         };
         Ok(ResolvedInterBlock { mv: [mv, MotionVector::ZERO], warp_params: [Some(params), None], blend: syntax.blend })
     };
+    fn warp_candidate(block: &MvBlockContext, warp: &WarpMotionSyntax, state: &MvResolutionState<'_>) -> [i32; 6] => {
+        if !warp.derive_wrl { return IDENTITY_WARP_PARAMS; }
+        let global = global_motion_model(state.core, block.ref_frame0).gm_params;
+        state.warp_param_bank.find_candidate(state.grid, block, global, usize::from(warp.ref_warp_idx))
+    };
     fn warp_newmv(syntax: &InterBlockSyntax, warp: &WarpMotionSyntax, stack: &MvStack) -> MotionVector =>
         add_mv_clamped(lowered_pred_mv(syntax.precision, stack.candidate(usize::from(warp.ref_mv_idx))), warp.mvd.unwrap_or(MotionVector::ZERO));
     fn warp_newmv_model(source: &WarpModelSource, warp: &WarpMotionSyntax, block: &MvBlockContext, stack: &MvStack, mv: MotionVector, state: &MvResolutionState<'_>) -> Result<[i32; 6]> => match source {
         WarpModelSource::LocalSamples => local_warp_estimation(&find_warp_samples(state.grid, block, block.ref_frame0), mv, block.mi_row, block.mi_col, block.bw4, block.bh4),
         WarpModelSource::Extended => extend_warp_estimation(state.grid, block, &ExtendWarpContext { delta: warp.extend_delta, global_warp_params: global_motion_model(state.core, block.ref_frame0).gm_params }, stack, usize::from(warp.ref_mv_idx), mv),
-        WarpModelSource::Delta(delta) => apply_warp_delta(stack.warp_candidate(usize::from(warp.ref_warp_idx)), *delta, mv, block),
+        WarpModelSource::Delta(delta) => apply_warp_delta(warp_candidate(block, warp, state), *delta, mv, block),
         WarpModelSource::Candidate => Ok(IDENTITY_WARP_PARAMS),
     };
     fn resolve_compound(block: &MvBlockContext, syntax: &InterBlockSyntax, compound: &CompoundMotionSyntax, state: &mut MvResolutionState<'_>) -> Result<ResolvedInterBlock> => {
@@ -445,7 +449,7 @@ inter_fns! {
         let mut single = *block;
         single.ref_frame0 = ref_frame;
         single.ref_frame1 = None;
-        find_mv_stack_upto(state.grid, &single, global_mv, IDENTITY_WARP_PARAMS, state.bank(), state.warp_param_bank, false, state.drl_reorder, state.temporal, Some(state.order_hints), use_temporal_first, need)
+        find_mv_stack_upto(state.grid, &single, global_mv, state.bank(), (state.drl_reorder, use_temporal_first), (state.temporal, Some(state.order_hints)), need)
     };
     /// The `NEAR_NEARMV` vectors `compound_motion` resolves for each of `syntaxes`, compound blocks at one position with one reference pair that differ in DRL indices, from one paired stack and one stack per list instead of one per block; `None` for any other block.
     pub fn near_near_mvs(block: &MvBlockContext, syntaxes: &[([usize; 2], InterBlockSyntax)], state: &MvResolutionState<'_>) -> Vec<([usize; 2], [MotionVector; 2])> => {
