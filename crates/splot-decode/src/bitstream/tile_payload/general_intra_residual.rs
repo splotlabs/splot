@@ -114,7 +114,7 @@ pub_structs! {
     pub struct LongTxSetShape { wide_or_high: usize, pub long_side_dct_is_forced: bool }
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub struct PositionedLumaCoeffBlock {
-        pub(crate) x: u32, pub(crate) y: u32, pub(crate) tx_size: u8,
+        pub(crate) x: u16, pub(crate) y: u16, pub(crate) tx_size: u8,
         pub(crate) middle: bool, pub(crate) coeffs: LumaCoeffBlock,
     }
     /// One transform block's parsed coefficients as a span of its row's arena.
@@ -523,8 +523,8 @@ impl PositionedLumaCoeffBlock {
     ) -> Res<Self> {
         let coord = |_| invalid_reconstruction_state_error("transform unit coordinate");
         Ok(Self {
-            x: u32::try_from(x).map_err(coord)?,
-            y: u32::try_from(y).map_err(coord)?,
+            x: u16::try_from(x).map_err(coord)?,
+            y: u16::try_from(y).map_err(coord)?,
             tx_size: u8::try_from(tx_size).map_err(|_| E::TransformPartitionGeometry {
                 table: "Tx_Width_Log2",
                 index: tx_size,
