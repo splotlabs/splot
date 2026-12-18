@@ -135,7 +135,7 @@ pub(crate) use general_intra_residual::{
 };
 pub use general_intra_residual::{
     CoeffBlock, GeneralIntraResidualError, IntraIstSyntax, LumaCoeffBlock,
-    LumaTransformTypeContext, LumaTxPartition, PositionedLumaCoeffBlock,
+    LumaTransformTypeContext, LumaTxPartition, PositionedLumaCoeffBlock, TransformTool,
     luma_partition_record_fills_block, luma_transform_record_starts_in_frame,
     luma_transform_records_for_partition,
 };
