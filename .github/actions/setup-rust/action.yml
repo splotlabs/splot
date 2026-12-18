@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+name: Set up Rust
+description: Install the pinned toolchain and reuse Cargo build data.
+inputs:
+  components:
+    description: Additional rustup components, separated by commas
+    default: ""
+  scope:
+    description: Group of builds with compatible compiler flags and profiles
+    default: dev
+  save:
+    description: Set this on one producer per scope on main
+    default: "false"
+  incremental:
+    description: Refresh the compiler data when decoder sources change
+    default: "false"
+  # Cargo puts each crate's outputs under build/<crate>. For workspace
+  # crates, keep only the incremental data that rustc checks against source.
+  paths:
+    description: Downloaded crates, dependency builds and incremental data
+    default: |
+      ~/.cargo/registry/cache
+      ~/.cargo/registry/index
+      target/*/build
+      target/*/debug/build
+      !target/**/build/splot-*/**
+      !target/**/build/xtask/**
+      target/*/incremental
+      !target/**/*.profraw
+      !target/**/*.profdata
+runs:
+  using: composite
+  steps:
+    - name: Install the pinned compiler and Cargo
+      shell: bash
+      env:
+        COMPONENTS: ${{ inputs.components }}
+      run: |
+        channel=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+        args=()
+        if [[ -n "$COMPONENTS" ]]; then args=(--component "$COMPONENTS"); fi
+        rustup toolchain install "$channel" --profile minimal --override "${args[@]}"
+
+    - id: cache
+      shell: bash
+      env:
+        PREFIX: >-
+          cargo-${{ runner.os }}-${{ runner.arch }}-${{ inputs.scope }}-${{ hashFiles(
+          'rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', '.cargo/config.toml') }}-
+        REVISION: >-
+          ${{ inputs.incremental == 'true' && hashFiles(
+          'crates/splot-core/**', 'crates/splot-tables/**', 'crates/splot-parallel/**',
+          'crates/splot-recon/**', 'crates/splot-decode/**', 'tests/downstream/**') || 'deps' }}
+      run: |
+        echo "key=$PREFIX$REVISION" >> "$GITHUB_OUTPUT"
+        echo "prefix=$PREFIX" >> "$GITHUB_OUTPUT"
+
+    - if: github.ref == 'refs/heads/main' && inputs.save == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ inputs.paths }}
+        key: ${{ steps.cache.outputs.key }}
+        restore-keys: ${{ steps.cache.outputs.prefix }}
+
+    - if: github.ref != 'refs/heads/main' || inputs.save != 'true'
+      id: restore
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ inputs.paths }}
+        key: ${{ steps.cache.outputs.key }}
+        restore-keys: ${{ steps.cache.outputs.prefix }}
+
+    # A cold PR cannot save the extra compiler data.
+    - if: inputs.incremental == 'true' && (github.ref == 'refs/heads/main' || steps.restore.outputs.cache-matched-key != '')
+      shell: bash
+      run: |
+        {
+          echo 'CARGO_INCREMENTAL=1'
+          echo 'CARGO_PROFILE_CI_RELEASE_CODEGEN_UNITS=256'
+          echo 'CARGO_PROFILE_RELEASE_CODEGEN_UNITS=256'
+        } >> "$GITHUB_ENV"
