@@ -206,9 +206,8 @@ impl GeneralIntraResidualPlan {
                     context: "luma transform partition unit count",
                 },
             )?;
-            if !fills {
-                unit.residual_width4 = luma.residual_width4;
-                unit.residual_height4 = luma.residual_height4;
+            if fills {
+                unit.residual = unit.tx;
             }
             *slot = unit;
             unit_count += 1;
@@ -232,10 +231,7 @@ impl GeneralIntraResidualPlan {
                 for x in cols.clone().step_by(4) {
                     let empty = LumaCoeffBlock::empty(0, false);
                     let block = PositionedLumaCoeffBlock::new(x, y, TX_4X4, false, empty)?;
-                    let mut unit = plane.transform_unit_plan(&block)?;
-                    unit.residual_width4 = plane.residual_width4;
-                    unit.residual_height4 = plane.residual_height4;
-                    units.push(unit);
+                    units.push(plane.transform_unit_plan(&block)?);
                 }
             }
         }
