@@ -15,10 +15,6 @@ splot-cli ───────┬──> splot-validate ───> splot-parser
 
 - `splot-core` depends only on `splot-tables`, which has no dependencies;
   `splot-recon` depends only on both. `splot-parallel` has no `splot-*` dependencies.
-- `splot-decode` depends only on `splot-core`, `splot-parallel`, and `splot-recon`.
-- `splot-parser` depends only on `splot-core`; `splot-validate` depends only on both.
-- `splot-encode` depends only on `splot-core`, `splot-parallel`, `splot-recon`,
-  and `splot-decode` (shared CDF/context/MV helpers and differential checks).
 - Nothing depends on `splot-cli` or `splot-capi`; out-of-workspace `fuzz` tests
   library APIs; `xtask` is standalone. Gate: `cargo xtask check-dependency-direction`.
 
