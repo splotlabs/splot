@@ -202,7 +202,7 @@ impl InterResidualReader<'_, '_> {
                         chroma_inter_tx_type, cctx_allowed: group.cctx_allowed, ..self.plane_block(plane.index(), tx_size)
                     })?;
                     let block_index = push_inter_residual_block(self.blocks, plane, x, y, tx_size, coeffs)?;
-                    if is_v && self.blocks[u_index].coeffs.cctx_type.unwrap_or(0) != 0 {
+                    if is_v && self.blocks[u_index].coeffs.tool.cctx().unwrap_or(0) != 0 {
                         record_inter_residual_chroma_pair(self.blocks, u_index, block_index)?;
                     }
                 }

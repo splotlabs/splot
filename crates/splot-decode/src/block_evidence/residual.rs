@@ -131,7 +131,7 @@ impl Selection<'_> {
                         bit_depth: params.bit_depth,
                         matrix: None,
                     },
-                    use_tcq: coeffs.use_tcq,
+                    use_tcq: coeffs.use_tcq(),
                     eob: coeffs.eob(),
                     scan,
                     coefficients,
