@@ -16,9 +16,11 @@ import subprocess
 import tempfile
 import time
 import tomllib
+import urllib.error
 import urllib.request
 
 TWELVE_BIT_NAME_RE = re.compile(r"(?:^|[._-])12bit(?:[._-]|$)")
+DOWNLOAD_ATTEMPTS = 3
 DOWNLOAD_IDLE_SECONDS = 30
 DOWNLOAD_TIMEOUT_SECONDS = 120
 DECODE_TIMEOUT_SECONDS = 600
@@ -55,23 +57,24 @@ def prepare_sample(root, source, stream):
     url = f"{source}/releases/download/{stream['release']}/{stream['path']}"
     print(f"{path.name}: starting download.", flush=True)
     deadline = time.monotonic() + DOWNLOAD_TIMEOUT_SECONDS
-    try:
-        with tempfile.TemporaryDirectory(dir=path.parent) as temp:
-            partial = pathlib.Path(temp) / (path.name + ".part")
-            try:
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        try:
+            with tempfile.TemporaryDirectory(dir=path.parent) as temp:
+                partial = pathlib.Path(temp) / (path.name + ".part")
                 download(url, partial, deadline)
-            except TimeoutError:
-                if time.monotonic() >= deadline:
-                    raise
-                print(f"{path.name}: download timed out. Retrying once.", flush=True)
-                download(url, partial, deadline)
-            verify_input(partial, expected)
-            partial.replace(path)
-    except TimeoutError as error:
-        raise SystemExit(f"{path.name}: download timed out ({error}).") from error
-    except (OSError, http.client.HTTPException, ValueError) as error:
-        raise SystemExit(f"{path.name}: download failed ({error}).") from error
-    print(f"{path.name}: download verified.", flush=True)
+                verify_input(partial, expected)
+                partial.replace(path)
+        except (OSError, http.client.HTTPException, ValueError) as error:
+            reason = error.reason if isinstance(error, urllib.error.URLError) else error
+            if not isinstance(reason, TimeoutError):
+                raise SystemExit(f"{path.name}: download failed ({error}).") from error
+            message = f"{path.name}: download timed out on attempt {attempt} ({reason})."
+            if attempt == DOWNLOAD_ATTEMPTS or time.monotonic() >= deadline:
+                raise SystemExit(message) from error
+            print(f"{message} Retrying.", flush=True)
+        else:
+            print(f"{path.name}: download verified.", flush=True)
+            return
 
 
 def prepare_samples(root, manifest):

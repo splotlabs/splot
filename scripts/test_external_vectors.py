@@ -25,10 +25,18 @@ class ReleaseTest(unittest.TestCase):
         self.sample = self.root / "sample.ivf"
         self.data = b"complete sample"
         self.requests = []
+        self.stall_tls = False
         resume = threading.Event()
         test = self
 
         class Handler(BaseHTTPRequestHandler):
+            def handle(self):
+                if test.stall_tls:
+                    test.requests.append("TLS")
+                    resume.wait(5)
+                else:
+                    super().handle()
+
             def do_GET(self):
                 test.requests.append(self.path)
                 self.send_response(200)
@@ -47,22 +55,31 @@ class ReleaseTest(unittest.TestCase):
         self.addCleanup(thread.join)
         self.addCleanup(server.shutdown)
         self.addCleanup(resume.set)
-        manifest = self.root / "tests/conformance/ewouth-av2.toml"
-        manifest.parent.mkdir(parents=True)
-        manifest.write_text(f"""schema_version = 1
-threads = [1, 7]
-source = "http://127.0.0.1:{server.server_port}"
-[[stream]]
-path = "{self.sample.name}"
-release = "test"
-input_sha256 = "{hashlib.sha256(self.data).hexdigest()}"
-""")
+        self.port = server.server_port
         self.enterContext(patch.object(vectors, "__file__", str(self.root / "scripts/check-external-vectors.py")))
         self.enterContext(patch.object(vectors, "DOWNLOAD_IDLE_SECONDS", 0.25))
 
     def fetch(self, body, stalls=0):
         self.body, self.stalls = body, stalls
+        scheme = "https" if self.stall_tls else "http"
+        manifest = self.root / "tests/conformance/ewouth-av2.toml"
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text(f"""schema_version = 1
+threads = [1, 7]
+source = "{scheme}://127.0.0.1:{self.port}"
+[[stream]]
+path = "{self.sample.name}"
+release = "test"
+input_sha256 = "{hashlib.sha256(self.data).hexdigest()}"
+""")
         vectors.check("ewouth-av2", self.root, None, fetch=[self.sample.name])
+
+    def test_tls_handshake_timeout_retries(self):
+        self.stall_tls = True
+        with self.assertRaisesRegex(SystemExit, r"sample\.ivf.*download timed out"):
+            self.fetch(self.data)
+        self.assertEqual(self.requests, ["TLS"] * 3)
+        self.assertFalse(self.sample.exists())
 
     def test_retry_replaces_partial_data(self):
         self.fetch(self.data, stalls=1)
@@ -72,13 +89,13 @@ input_sha256 = "{hashlib.sha256(self.data).hexdigest()}"
     def test_stalled_download_and_retry(self):
         start = time.monotonic()
         with self.assertRaisesRegex(SystemExit, r"sample\.ivf.*download.*timed out"):
-            self.fetch(self.data, stalls=2)
+            self.fetch(self.data, stalls=3)
         self.assertLess(time.monotonic() - start, 3)
         self.assertFalse(self.sample.exists())
-        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(len(self.requests), 3)
         self.fetch(self.data)
         self.assertEqual(self.sample.read_bytes(), self.data)
-        self.assertEqual(self.requests, ["/releases/download/test/sample.ivf"] * 3)
+        self.assertEqual(self.requests, ["/releases/download/test/sample.ivf"] * 4)
 
     def test_incomplete_or_corrupt_download_does_not_enter_cache(self):
         for body, message in [(self.data[:1], "download failed"), (b"x" * len(self.data), "input SHA-256 differs")]:
