@@ -229,7 +229,7 @@ jobs:
 
   decode-release:
     runs-on: ubuntu-latest
-    steps:
+    steps: &decoder-steps
       - *checkout
       - uses: $/.github/actions/setup-rust
         with:
@@ -238,6 +238,12 @@ jobs:
           save: "true"
 
       - run: cargo test -p splot-decode --profile ci-release --lib --locked
+
+  prime-decode-release:
+    if: github.head_ref == 'codex/ci-build-reuse'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps: *decoder-steps
 
   build-sample-decoder:
     runs-on: ubuntu-latest

@@ -19,7 +19,7 @@ jobs:
   downstream-x86:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    steps:
+    steps: &decoder-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -91,3 +91,9 @@ jobs:
             simd::tests::capability_detection_and_backend_resolution -- --exact |
             tee "$RUNNER_TEMP/avx2-test.log"
           grep -Fq 'test result: ok. 1 passed;' "$RUNNER_TEMP/avx2-test.log"
+
+  prime-downstream-x86:
+    if: github.head_ref == 'codex/ci-build-reuse'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps: *decoder-steps
