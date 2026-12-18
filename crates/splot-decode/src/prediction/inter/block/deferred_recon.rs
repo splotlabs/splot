@@ -34,6 +34,7 @@ use crate::block_evidence::{
     BlockWarpSource, InterMode,
 };
 
+#[derive(Clone, Copy)]
 enum InterReconKind {
     Single,
     Tip {
@@ -53,9 +54,11 @@ inter_structs! {
         pub(super) optflow_distances: Option<[i32; 2]>,
     }
     pub(super) struct PendingInterBlock {
-        pub(super) frontier: super::DecodeBlockFrontier, pub(super) tile_start: (u32, u32), pub(super) chroma_planes: bool,
         pub(super) block: ParsedInterBlock, pub(super) syntax: InterBlockSyntax, pub(super) leaf: u32,
         pub(super) residual: Option<super::InterResidual>, pub(super) segment_id: u8, pub(super) qindex: u32,
+    }
+    pub(super) struct ResolvedInter {
+        pub(super) block: super::InterBlock, segment_id: u8, qindex: u32, kind: InterReconKind,
     }
     pub(super) struct InterReconCommand {
         pub(super) placed: PlacedInterBlock, segment_id: u8, qindex: u32, kind: InterReconKind,
@@ -148,8 +151,8 @@ impl PendingInterBlock {
             })
         };
         #[cfg_attr(not(debug_assertions), inline(always))]
-        pub(super) fn resolve(&self, state: &mut MvResolutionState<'_>) -> Result<InterReconCommand> => {
-            let (syntax, frontier) = (&self.syntax, &self.frontier);
+        pub(super) fn resolve(&self, state: &mut MvResolutionState<'_>, (mi_row, mi_col, bw4, bh4): (usize, usize, usize, usize)) -> Result<ResolvedInter> => {
+            let syntax = &self.syntax;
             let ParsedInterBlock { ref_frame0, bawp, interintra, optflow_distances } = self.block;
             let (ref_frame1, kind) = match &syntax.motion {
                 InterMotionSyntax::Single(s) if s.tip_ref => (None, InterReconKind::Tip { use_16x16_units: syntax.tip_size_16x16 }),
@@ -157,38 +160,42 @@ impl PendingInterBlock {
                 _ => (None, InterReconKind::Single),
             };
             let block = MvBlockContext {
-                mi_row: frontier.r, mi_col: frontier.c, bw4: frontier.b_size.num_4x4_wide(), bh4: frontier.b_size.num_4x4_high(),
+                mi_row, mi_col, bw4, bh4,
                 sb_h4: state.sb_h4, ref_frame0, ref_frame1, mi_rows: state.mi_rows, mi_cols: state.mi_cols,
             };
             let mut resolved = resolve_inter_block(&block, syntax, self.leaf, state)?;
             predict_by_translation_under_integer_mv(syntax, state.core, &mut resolved);
-            let placed = super::prediction::placed_inter_block_at(
-                frontier, (self.tile_start.0 as usize, self.tile_start.1 as usize), (block.bw4, block.bh4), self.chroma_planes,
-                super::InterBlock {
-                    ref_frame0, ref_frame1, mv: resolved.mv[0], mv1: resolved.mv[1], interp: syntax.interp,
-                    warp_params: resolved.warp_params, bawp, interintra, compound_blend: resolved.blend,
-                    optflow_distances, residual: self.residual.clone(),
-                },
-            );
+            let block = super::InterBlock {
+                ref_frame0, ref_frame1, mv: resolved.mv[0], mv1: resolved.mv[1], interp: syntax.interp,
+                warp_params: resolved.warp_params, bawp, interintra, compound_blend: resolved.blend,
+                optflow_distances, residual: self.residual.clone(),
+            };
             #[cfg(feature = "block-evidence")]
             if let Some(evidence) = &state.evidence {
                 evidence.record_motion(
-                    BlockEvidenceTree::Shared, placed.luma_x(), placed.luma_y(), placed.luma_w(), placed.luma_h(),
+                    BlockEvidenceTree::Shared, mi_col * 4, mi_row * 4, bw4 * 4, bh4 * 4,
                     inter_motion_evidence(&kind, &resolved, optflow_distances.is_some()),
                 );
             }
-            Ok(InterReconCommand { placed, segment_id: self.segment_id, qindex: self.qindex, kind })
+            Ok(ResolvedInter { block, segment_id: self.segment_id, qindex: self.qindex, kind })
         };
+    }
+}
+
+impl super::InterBlock {
+    pub(super) fn reads_current_frame(&self) -> bool {
+        self.bawp.enabled || self.interintra.is_some()
     }
 }
 
 impl InterReconCommand {
     inter_fns! {
+        pub(super) fn from_resolved(resolved: &ResolvedInter, placement: super::prediction::InterPlacement, rect: (usize, usize, usize, usize)) -> Self =>
+            Self { placed: placement.place(rect, resolved.block.clone()), segment_id: resolved.segment_id, qindex: resolved.qindex, kind: resolved.kind };
         pub(super) const fn is_tip(&self) -> bool => matches!(self.kind, InterReconKind::Tip { .. });
         pub(super) const fn tip_unit_size(&self) -> usize => if matches!(self.kind, InterReconKind::Tip { use_16x16_units: true }) { 16 } else { 8 };
-        pub(super) fn reads_current_frame(&self) -> bool => self.placed.block.bawp.enabled || self.placed.block.interintra.is_some();
         pub(super) fn prepass_write_is_contained(&self, sb_origin: [usize; 2], sb_h4: usize, info: DecodedFrameInfo, residual_blocks: &[InterResidualBlock]) -> bool => {
-            if self.reads_current_frame() { return false; }
+            if self.placed.block.reads_current_frame() { return false; }
             let placed = &self.placed;
             let (Some(oy), Some(ox), Some(side)) = (sb_origin[0].checked_mul(4), sb_origin[1].checked_mul(4), sb_h4.checked_mul(4)) else { return false; };
             let luma = info.storage_luma_size();
@@ -244,7 +251,7 @@ impl<T: ReconSample> InterReconScratch<T> {
             let Some(block_decoded) = block_decoded else { return Ok(()); };
             let lists = (shared.ref_frame_idx, &shared.held);
             match &mut *sink {
-                CurrentFrameSurface::Frame(ws) if command.reads_current_frame() =>
+                CurrentFrameSurface::Frame(ws) if command.placed.block.reads_current_frame() =>
                     super::prediction::reconstruct_placed_inter_block(backend, &mut self.interintra, ws, &command.placed, block_decoded, lists, shared.reference, shared.bit_depth, super::sequence_enables_ibp(shared.sequence), shared.tile_offset),
                 surface => super::prediction::reconstruct_pure_inter_block(backend, surface, &command.placed, lists, shared.reference, shared.tile_offset),
             }
@@ -310,16 +317,15 @@ mod tests {
         mc,
     };
 
-    fn assert_send<T: Send>() {}
-
     #[test]
     fn inter_recon_command_is_send() {
+        fn assert_send<T: Send>() {}
         assert_send::<InterReconCommand>();
     }
 
     #[test]
     fn slot_command_sizes_stay_bounded() {
-        assert!(size_of::<super::super::tile::LeafSlot>() <= 184);
+        assert!(size_of::<super::super::tile::LeafSlot>() <= 128);
         assert!(size_of::<InterReconCommand>() <= 164);
         assert!(size_of::<super::InterBlockSyntax>() <= 104);
     }
@@ -410,10 +416,7 @@ mod tests {
             let mut full = command(0, 0, 64, 64);
             full.placed.predict_chroma = format != PixelFormat::Monochrome;
             full.placed.sub8x8_chroma = true;
-            full.placed.chroma_luma[0] = 4;
-            full.placed.chroma_luma[1] = 4;
-            full.placed.chroma_luma[2] = 60;
-            full.placed.chroma_luma[3] = 60;
+            full.placed.chroma_luma = [4, 4, 60, 60];
             assert!(full.prepass_write_is_contained([0, 0], 16, info(128, 128, format), &[]));
         }
 
