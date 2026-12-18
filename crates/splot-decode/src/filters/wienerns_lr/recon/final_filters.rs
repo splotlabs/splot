@@ -311,7 +311,7 @@ def_fns! {
     fn lr_unit_coeffs[const N: usize](filters: &[WienerNsLrUnitFilter], block: &WienerNsLrSourceBlock) -> Result<[i16; N]> => {
         let err = super::lr_pipeline_state_error;
         filters.get(block.unit_filter_index.ok_or_else(err)? as usize)
-            .filter(|f| (f.plane, f.unit_row, f.unit_col, f.coeff_count) == (block.plane.into(), block.unit_row.into(), block.unit_col.into(), N))
+            .filter(|f| (f.plane, f.unit_row, f.unit_col) == (block.plane, block.unit_row, block.unit_col) && WienerNsLrUnitFilter::coeff_count(f.plane.into()) == N)
             .ok_or_else(err)?.coeffs[..N].try_into().map_err(|_| err())
     };
     fn chroma_lr_frame_coeffs(plane: &LrPlaneParams) -> Result<[i16; WIENER_NS_CHROMA_COEFFS]> => {
