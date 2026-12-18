@@ -281,16 +281,7 @@ impl<'payload> GeneralIntraPartitionTreeCursor<SymbolDecoder<'payload>> {
         let tile_cols =
             wu.mi_col_range().start as usize..(wu.mi_col_range().end as usize).min(frame.mi_cols);
         let sb_size4 = frame.sb_size.num_4x4_wide().max(1);
-        let has_sdp = if frame.frame_is_intra {
-            frame.enable_sdp
-        } else {
-            frame.enable_extended_sdp
-        };
-        let intra_facts = if has_sdp || tile_rows.is_empty() || tile_cols.is_empty() {
-            TileIntraFactsState::new_for_tile(tile_rows, tile_cols, sb_size4)?
-        } else {
-            TileIntraFactsState::disabled()
-        };
+        let intra_facts = frame.intra_facts(tile_rows, tile_cols)?;
         let step_max = limits
             .threshold(DecodeLimitName::MaxTilePartitionSteps)
             .max_value()

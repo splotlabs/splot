@@ -42,10 +42,10 @@ pub_structs! {
     }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct ResidualPlanePlan {
-        pub plane_id: PlaneId, pub tx_size: u8, pub x: u32, pub y: u32,
-        pub tx: TxShape, pub residual_width4: u16, pub residual_height4: u16,
+        pub plane_id: PlaneId, pub tx_size: u8, pub x: u16, pub y: u16,
+        pub tx: TxShape, pub residual: TxShape,
         fsc_mode: bool, txb_skip_fsc_mode: bool, zero_corners: bool, defer_reconstruction: bool,
-        tx_partitioned: bool, reconstruction_tx_type: Option<u8>, reconstruction: ResidualReconstructionPlan,
+        tx_partitioned: bool, force_idtx: bool, reconstruction: ResidualReconstructionPlan,
     }
     /// Deblock metadata recorder for residual reconstruction.
     pub struct DeblockRecorder<'a> {

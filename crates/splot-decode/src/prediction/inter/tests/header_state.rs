@@ -372,8 +372,7 @@ test_fns! {
             assert_header_err(&inter::validate_bridge_frame_core(&m).unwrap_err(), &expected);
         }
 
-        let mut u_cctx = all_zero_inter_coeff_block();
-        u_cctx.cctx_type = Some(1);
+        let u_cctx = luma_coeff_block(&[], 0, Some(1));
         let blk = |plane, x, tx_size, cctx_pair_delta, coeffs| inter::InterResidualBlock { plane, x, y: 0, tx_size, cctx_pair_delta, coeffs };
         let z = all_zero_inter_coeff_block;
         let empty_rev = { let (s, e) = (1, 0); s..e };

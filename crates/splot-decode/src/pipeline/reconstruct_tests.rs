@@ -6,7 +6,7 @@
 use super::*;
 use crate::bitstream::tile_payload::{
     CoeffBlock, GeneralIntraResidualError, IntraYMode, LumaTransformTypeContext,
-    SupportedChromaMode,
+    SupportedChromaMode, TransformTool,
 };
 use crate::test_support::test_backend;
 use splot_recon::{IntraCardinalDirection, PixelFormat};
@@ -34,9 +34,9 @@ fn inter_sec_tx_secondary_mrl_and_fail_atomic_edge_errors() {
     let mut quant = [0; 32 * 16];
     (quant[0], quant[33], quant[64], quant[96]) = (1, 1, 1, 2);
     let block = LumaCoeffBlock {
-        eob: 7, quant_len: quant.len() as u16, use_tcq: true,
-        intra_ist: Some(crate::bitstream::tile_payload::IntraIstSyntax { sec_tx_type: 3, most_probable_stx_set: None }),
-        ..zero_block()
+        eob: 7, quant_len: quant.len() as u16,
+        tool: TransformTool::Ist(crate::bitstream::tile_payload::IntraIstSyntax { sec_tx_type: 3, most_probable_stx_set: None }),
+        ..LumaCoeffBlock::new(0, false, true, false, TransformTool::None)
     };
     let run = |b: CoeffBlock<'_>| {
         let mut ws = make_ws(64, 16, |_, _| 42);
@@ -46,7 +46,7 @@ fn inter_sec_tx_secondary_mrl_and_fail_atomic_edge_errors() {
     };
     assert_eq!(run(block.view(&quant)).unwrap(), 40);
     let mut missing = block;
-    missing.intra_ist = None;
+    missing.tool = TransformTool::None;
     assert_ne!(run(missing.view(&quant)).unwrap(), 40);
 
     for (lw, lh, expected, calls) in [(2, 2, 76, 1), (2, 3, 113, 2), (3, 2, 113, 2)] {

@@ -54,7 +54,7 @@ fn dc_planes(block_ctx: BlockCtx, chroma_plan: Option<Rcp>, luma_fsc_mode: bool,
 fn y_plane_of(block_ctx: BlockCtx, luma_plan: Rlp) -> ResidualPlanePlan {
     plane_of(&rect_planes(block_ctx, luma_plan, None, false, None, false), Pl::Y).unwrap()
 }
-fn pos_blk(x: u32, y: u32, tx_size: u8) -> PositionedLumaCoeffBlock {
+fn pos_blk(x: u16, y: u16, tx_size: u8) -> PositionedLumaCoeffBlock {
     PositionedLumaCoeffBlock::new(x as usize, y as usize, tx_size.into(), false, empty_coeffs()).unwrap()
 }
 fn write_y(ws: &mut CurrentFrameWorkspace<u8>, x: usize, y: usize, lw: u8, lh: u8, data: &[u8]) {
@@ -82,14 +82,14 @@ fn plans_shapes_bounds_and_invariants() {
 
     let cp = collect_planes(bctx(0, 6, 2, 2, B8), ResidualPlanInput::Chroma { chroma_plan: Rcp::Mode(Scm::Dc, None), lossless_luma_fsc: true }).unwrap();
     let p = plane_of(&cp, Pl::U).unwrap();
-    assert!(cp.len() == 1 && !p.fsc_mode && !p.txb_skip_fsc_mode && p.reconstruction_tx_type == Some(IDTX as u8));
+    assert!(cp.len() == 1 && !p.fsc_mode && !p.txb_skip_fsc_mode && p.force_idtx);
     let mut coeffs = empty_coeffs();
     p.apply_reconstruction_tx_type(&mut coeffs);
     assert_eq!(coeffs.plane_tx_type(), IDTX);
 
     let large = dc_planes(bctx(0, 0, 32, 16, B10), None, false, false);
     assert_eq!(large.len(), 2);
-    assert!(large.iter().all(|p| (p.tx.width4(), p.tx.height4()) == (16, 16) && !p.tx_fills_residual_block() && (p.residual_width4, p.residual_height4) == (32, 16)));
+    assert!(large.iter().all(|p| (p.tx.width4(), p.tx.height4()) == (16, 16) && !p.tx_fills_residual_block() && (p.residual.width4(), p.residual.height4()) == (32, 16)));
 
     for (&w4, &h4) in NUM_4X4_BLOCKS_WIDE.iter().zip(&NUM_4X4_BLOCKS_HIGH) {
         let (w4, h4) = (w4 as usize, h4 as usize);
@@ -105,10 +105,12 @@ fn plans_shapes_bounds_and_invariants() {
         }
     }
     let dc_rect = || ResidualPlanInput::Rect { luma_plan: Rlp::Dc { use_tcq: false }, chroma_plan: Some(dc_uv()), luma_fsc_mode: false, luma_lossless_tx_size: None, lossless: false };
-    let make = |w4, h4| collect_planes(ctx_full((0, 0, w4, h4), (w4, h4), B8, ChromaFormatIdc::Yuv444), dc_rect());
-    assert_eq!(make(64, 64).unwrap().len(), MAX_RESIDUAL_PLANES / 3 * 2);
+    let make = |at, w4, h4| collect_planes(ctx_full((at, at, w4, h4), (at + w4, at + h4), B8, ChromaFormatIdc::Yuv444), dc_rect());
+    assert_eq!(make(16383, 1, 1).unwrap()[0].x, 65532);
+    assert_eq!(make(16384, 1, 1), Err(ResidualPlanError::InvalidGeometry));
+    assert_eq!(make(0, 64, 64).unwrap().len(), MAX_RESIDUAL_PLANES / 3 * 2);
     assert!(TxShape::from_luma_4x4(65, 64).is_none());
-    assert_eq!(make(128, 64), Err(ResidualPlanError::InvalidGeometry));
+    assert_eq!(make(0, 128, 64), Err(ResidualPlanError::InvalidGeometry));
 
     let partial = collect_planes(BlockCtx::new(BlockRect::new(0, 0, TxShape::from_luma_4x4(64, 64).unwrap()), 66, 34, B8, ChromaFormatIdc::Yuv420), dc_rect()).unwrap();
     let luma: Vec<_> = partial.iter().filter(|p| p.plane_id == Pl::Y).collect();
@@ -116,11 +118,8 @@ fn plans_shapes_bounds_and_invariants() {
     assert!(luma.len() == 12 && luma.iter().all(|p| p.y < 34 * 4));
     assert_eq!(partial.iter().filter(|p| p.plane_id != Pl::Y).count(), 4);
 
-    for (tx, (&wl, &hl)) in TX_WIDTH_LOG2.iter().zip(&TX_HEIGHT_LOG2).enumerate() {
-        assert_eq!(splot_recon::tx_size_index(wl as u32, hl as u32), Ok(tx));
-    }
     assert!(splot_recon::tx_size_index(7, 7).is_err() && splot_recon::tx_size_index(8, 8).is_err());
-    let max_plane_bytes = if cfg!(feature = "block-evidence") { 120 } else { 88 };
+    let max_plane_bytes = if cfg!(feature = "block-evidence") { 112 } else { 80 };
     assert!(core::mem::size_of::<ParsedResidualPlane>() <= max_plane_bytes && !core::mem::needs_drop::<ParsedResidualPlane>() && !core::mem::needs_drop::<ParsedTransformUnit>());
 }
 
@@ -211,9 +210,10 @@ fn mrl_directional_and_palette_unit_replanning() {
     let parent = core::num::NonZeroU32::new(17);
     for tx_size in 0..TX_WIDTH_LOG2.len() {
         let (lw, lh) = tx_size_log2(tx_size).unwrap();
+        assert_eq!(splot_recon::tx_size_index(lw, lh), Ok(tx_size));
         let (w, h) = (1usize << lw, 1usize << lh);
         let (lx, ly) = (if w == pw { 0 } else { 4 }, if h == ph { 0 } else { 8 });
-        let coeff = pos_blk(plane.x + lx as u32, plane.y + ly as u32, tx_size as u8);
+        let coeff = pos_blk(plane.x + lx as u16, plane.y + ly as u16, tx_size as u8);
         let unit = plane.transform_unit_plan(&coeff).unwrap();
         assert_eq!(unit.reconstruction, plane.reconstruction);
         let off = plane.palette_color_map_for_unit(&mut maps, parent, &coeff).unwrap();
@@ -223,7 +223,7 @@ fn mrl_directional_and_palette_unit_replanning() {
     let (px, py) = (plane.x as usize, plane.y as usize);
     let mut pmap = vec![3; pw * ph];
     for (x, y, exp_ctx) in [(px - 1, py, "palette transform X origin"), (px, py - 1, "palette transform Y origin"), (px + pw, py, "palette transform extent")] {
-        let r = plane.palette_color_map_for_unit(&mut pmap, core::num::NonZeroU32::new(1), &pos_blk(x as u32, y as u32, 0));
+        let r = plane.palette_color_map_for_unit(&mut pmap, core::num::NonZeroU32::new(1), &pos_blk(x as u16, y as u16, 0));
         assert!(matches!(r, Err(GeneralIntraResidualError::InvalidReconstructionState { context }) if context == exp_ctx));
     }
 
@@ -238,7 +238,7 @@ fn lossless_chroma_units_publication_clipped_partition_and_tile_top_masking() {
     let u_plane = plane_of(&dc_planes(bctx(0, 0, 4, 4, B8), Some(dc_uv()), false, true), Pl::U).unwrap();
     let y_plane = y_plane_of(bctx(0, 0, 16, 16, B8), Rlp::Dc { use_tcq: false });
     let unit = |x| ParsedTransformUnit { block: pos_blk(x, 0, 0), palette_color_map: None };
-    let split = |plan: ResidualPlanePlan, count: u32| {
+    let split = |plan: ResidualPlanePlan, count: u16| {
         let units: Vec<_> = (0..count).map(unit).collect();
         plan.units_by_plane(&units).map(|(id, units)| (id, units.iter().map(|u| u.block.x).collect::<Vec<_>>())).collect::<Vec<_>>()
     };

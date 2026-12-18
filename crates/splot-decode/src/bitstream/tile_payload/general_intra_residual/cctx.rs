@@ -22,7 +22,7 @@ fn setup_cctx_pair(
         reconstruct_block_setup(
             (qindex, plane, bit_depth),
             (lw, lh, u_blk.plane_tx_type()),
-            (blk.use_tcq, use_ddt, blk.lossless, None),
+            (blk.use_tcq(), use_ddt, blk.lossless(), None),
         )
     })
 }
