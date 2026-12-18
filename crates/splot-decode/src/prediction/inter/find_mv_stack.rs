@@ -993,10 +993,8 @@ impl RefMvBank {
     ) {
         let list = Self::list_index(block.ref_frame0, block.ref_frame1);
         let key = Self::bank_key(block.ref_frame0, block.ref_frame1);
-        let (count, start) = (
-            usize::from(self.sizes[list]),
-            usize::from(self.starts[list]),
-        );
+        let count = usize::from(self.sizes[list]);
+        let start = usize::from(self.starts[list]);
         for i in (0..count).rev() {
             if entries.len() >= max_ref_mv_count {
                 return;
@@ -1005,16 +1003,11 @@ impl RefMvBank {
             if candidate.key != key {
                 continue;
             }
-            let mut duplicate = false;
-            if *prune_count < MAX_PR_NUM {
-                for entry in entries.iter() {
+            let duplicate = *prune_count < MAX_PR_NUM
+                && entries.iter().any(|entry| {
                     *prune_count += 1;
-                    if matches(entry, candidate) {
-                        duplicate = true;
-                        break;
-                    }
-                }
-            }
+                    matches(entry, candidate)
+                });
             if duplicate || !in_frame(candidate) {
                 continue;
             }
@@ -1049,10 +1042,8 @@ impl RefMvBank {
     pub fn intrabc_candidates(&self) -> FixedStack<MotionVector, REF_MV_BANK_SIZE> {
         let list = Self::list_index(INTRABC_REF_FRAME, None);
         let key = Self::bank_key(INTRABC_REF_FRAME, None);
-        let (count, start) = (
-            usize::from(self.sizes[list]),
-            usize::from(self.starts[list]),
-        );
+        let count = usize::from(self.sizes[list]);
+        let start = usize::from(self.starts[list]);
         let mut candidates = FixedStack::new();
         for i in (0..count).rev() {
             let candidate = self.entries[list][(start + i) % REF_MV_BANK_SIZE];
@@ -1140,7 +1131,10 @@ fn bank_ring_update<T: Copy, const N: usize>(
 ) {
     const { assert!(N > 0 && N <= u8::MAX as usize) };
     let (first, count) = (usize::from(*start), usize::from(*size));
-    if let Some(found) = (0..count).find(|&i| matches(&entries[(first + i) % N])) {
+    if let Some(found) = (0..count).rfind(|&i| matches(&entries[(first + i) % N])) {
+        if found + 1 == count {
+            return;
+        }
         let kept = entries[(first + found) % N];
         for i in found..count - 1 {
             entries[(first + i) % N] = entries[(first + i + 1) % N];
