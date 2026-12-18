@@ -145,24 +145,24 @@ plan_fns! {
         Ok(())
     };
     fn residual_chunk_ctx(block_ctx: BlockCtx, cx: usize, cy: usize, cw: usize, ch: usize) -> core::result::Result<BlockCtx, ResidualPlanError> => {
-        let (block, tx) = residual_chunk_geometry(block_ctx.block(), cx, cy, cw, ch)?;
-        let mut ctx = BlockCtx::from_frame(block, tx, block_ctx.frame());
-        if let Some((cref, ctx_tx)) = block_ctx.chroma_ref() {
-            let (cref, ctx_tx) = if cref.width4() == block_ctx.block().width4() && cref.height4() == block_ctx.block().height4() {
+        let block = residual_chunk_geometry(block_ctx.block(), cx, cy, cw, ch)?;
+        let mut ctx = BlockCtx::from_frame(block, block_ctx.frame());
+        if let Some(cref) = block_ctx.chroma_ref() {
+            let cref = if cref.width4() == block_ctx.block().width4() && cref.height4() == block_ctx.block().height4() {
                 residual_chunk_geometry(cref, cx, cy, cw, ch)?
-            } else { (cref, ctx_tx) };
-            ctx = ctx.with_chroma_ref(cref, ctx_tx);
+            } else { cref };
+            ctx = ctx.with_chroma_ref(cref);
         }
         Ok(ctx)
     };
-    fn residual_chunk_geometry(block: BlockRect, cx: usize, cy: usize, cw: usize, ch: usize) -> core::result::Result<(BlockRect, TxShape), ResidualPlanError> => {
+    fn residual_chunk_geometry(block: BlockRect, cx: usize, cy: usize, cw: usize, ch: usize) -> core::result::Result<BlockRect, ResidualPlanError> => {
         let geo = |v: Option<usize>| v.ok_or(ResidualPlanError::InvalidGeometry);
         let (ox, oy) = (geo(cx.checked_mul(CHUNK_64_N4))?, geo(cy.checked_mul(CHUNK_64_N4))?);
         let w4 = geo(block.width4().checked_sub(ox))?.min(CHUNK_64_N4.saturating_mul(cw));
         let h4 = geo(block.height4().checked_sub(oy))?.min(CHUNK_64_N4.saturating_mul(ch));
         let (r4, c4) = (geo(block.row4().checked_add(oy))?, geo(block.col4().checked_add(ox))?);
         let tx = TxShape::from_luma_4x4(w4, h4).ok_or(ResidualPlanError::InvalidGeometry)?;
-        Ok((BlockRect::new(r4, c4, w4, h4), tx))
+        Ok(BlockRect::new(r4, c4, tx))
     };
 }
 
@@ -178,14 +178,14 @@ mod tests {
     #[test]
     fn single_chunk_context_is_the_block_context() {
         for (w4, h4) in [(1, 1), (1, 4), (4, 1), (2, 8), (16, 16), (16, 4), (8, 16)] {
-            let block = BlockRect::new(4, 8, w4, h4);
             let tx = TxShape::from_luma_4x4(w4, h4).expect("block tx shape");
+            let block = BlockRect::new(4, 8, tx);
             let chroma_tx = TxShape::from_luma_4x4(w4.max(2), h4.max(2)).expect("chroma shape");
             for block_ctx in [
-                BlockCtx::new(block, tx, 64, 64, BitDepth::Eight, ChromaFormatIdc::Yuv420)
+                BlockCtx::new(block, 64, 64, BitDepth::Eight, ChromaFormatIdc::Yuv420)
                     .with_tile_bounds(0, 0, 64),
-                BlockCtx::new(block, tx, 64, 64, BitDepth::Ten, ChromaFormatIdc::Yuv420)
-                    .with_chroma_ref(BlockRect::new(4, 8, w4.max(2), h4.max(2)), chroma_tx),
+                BlockCtx::new(block, 64, 64, BitDepth::Ten, ChromaFormatIdc::Yuv420)
+                    .with_chroma_ref(BlockRect::new(4, 8, chroma_tx)),
             ] {
                 assert_eq!(residual_chunk_ctx(block_ctx, 0, 0, 1, 1), Ok(block_ctx));
             }

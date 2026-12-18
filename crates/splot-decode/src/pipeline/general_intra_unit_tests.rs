@@ -157,7 +157,7 @@ fn general_intra_mode_residual_and_palette_error_taxonomy() {
 }
 
 fn ctx_bd(r: usize, c: usize, w: usize, h: usize, bd: BitDepth) -> BlockCtx {
-    BlockCtx::new(BlockRect::new(r, c, w, h), TxShape::from_luma_4x4(w, h).unwrap(), 480, 270, bd, splot_core::headers::sequence::ChromaFormatIdc::Yuv420)
+    BlockCtx::new(BlockRect::new(r, c, TxShape::from_luma_4x4(w, h).unwrap()), 480, 270, bd, splot_core::headers::sequence::ChromaFormatIdc::Yuv420)
 }
 fn ctx(r: usize, c: usize, w: usize, h: usize) -> BlockCtx { ctx_bd(r, c, w, h, BitDepth::Ten) }
 fn luma_mode(y_mode: IntraYMode, angle_delta_y: i8) -> GeneralIntraLumaBlockMode {

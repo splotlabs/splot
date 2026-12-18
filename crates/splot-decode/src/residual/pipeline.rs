@@ -21,8 +21,7 @@ use crate::bitstream::tile_payload::{
 };
 pub use plan::{MAX_RESIDUAL_PLANES, ResidualPlanInput};
 pub(crate) use plane_execution::{
-    LeafResidualFacts, ParsedGeneralIntraResidual, ResidualParseError, ResidualPlaneArena,
-    tx_size_log2,
+    LeafResidualFacts, ResidualParseError, ResidualPlaneArena, tx_size_log2,
 };
 #[cfg(test)]
 use plane_execution::{ParsedResidualPlane, ParsedResidualPlaneKind, ParsedTransformUnit};
