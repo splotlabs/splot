@@ -20,7 +20,7 @@ mod grid;
 use crate::filters::{
     bru::BruModeMap,
     lossless::{LosslessBlockGrid, LosslessGridError},
-    wienerns_lr::FrameFilterRecords,
+    wienerns_lr::{FrameFilterRecords, WienerNsLrTxSkipTransformRecord},
 };
 use crate::pipeline::frame_progress::FrontierRows;
 use crate::support::decode_buffers::DecodeBuffers;
@@ -46,8 +46,8 @@ gen_structs! {
     /// One plane's transform block and its § 7.17.2 deblock facts.
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct DeblockBlock {
-        pub(crate) r: u16, pub(crate) c: u16, pub(crate) n4w: u8, pub(crate) n4h: u8,
-        pub(crate) tx: u8, pub(crate) empty_if_coded: Option<bool>, pub(crate) lossless: bool, pub(crate) qindex: u16,
+        pub(crate) r: u16, pub(crate) c: u16, pub(crate) n4h: u8, pub(crate) n4w: u8,
+        pub(crate) tx: u8, pub(crate) flags: u8, pub(crate) qindex: u16,
         pub(crate) prediction: DeblockPredictionUnit, pub sub_pu_size: Option<DeblockSubPuSize>,
     }
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -73,6 +73,17 @@ gen_structs! {
     struct PlanePass {
         plane: usize, mi_row_range: (usize, usize), pass: usize, plane_sub_x: usize, plane_sub_y: usize,
         row_step: usize, df_delta_q: i32, quant_delta: i32, bit_depth: BitDepth,
+    }
+}
+
+impl DeblockBlock {
+    def_fns! {
+        pub(crate) const fn flags(empty_if_coded: Option<bool>, lossless: bool) -> u8 =>
+            (if lossless { facts::LOSSLESS as u8 } else { 0 }) | match empty_if_coded { Some(empty) => empty as u8, None => facts::SKIP as u8 };
+        pub(crate) const fn skipped(&self) -> bool => self.flags & facts::SKIP as u8 != 0;
+        pub(crate) const fn lossless(&self) -> bool => self.flags & facts::LOSSLESS as u8 != 0;
+        pub(crate) const fn coded_skip(&self) -> WienerNsLrTxSkipTransformRecord =>
+            WienerNsLrTxSkipTransformRecord { row: self.r, col: self.c, rows: self.n4h, cols: self.n4w, skip_flag: false, empty: self.flags & 1 != 0 };
     }
 }
 

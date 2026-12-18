@@ -673,7 +673,7 @@ def_fns! {
         let (r, c) = ((y / MI_SIZE).saturating_mul(scale_y), (x / MI_SIZE).saturating_mul(scale_x));
         Some(DeblockBlock {
             r: r as u16, c: c as u16, n4w: shape.width4().saturating_mul(scale_x) as u8, n4h: shape.height4().saturating_mul(scale_y) as u8,
-            tx: chroma_tx as u8, empty_if_coded: Some(false), lossless, qindex, prediction: DeblockPredictionUnit::new(r, c), sub_pu_size: None,
+            tx: chroma_tx as u8, flags: DeblockBlock::flags(Some(false), lossless), qindex, prediction: DeblockPredictionUnit::new(r, c), sub_pu_size: None,
         })
     };
 }

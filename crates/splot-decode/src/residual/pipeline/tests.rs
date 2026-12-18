@@ -140,7 +140,7 @@ fn deblock_recorder_and_chroma_ref_and_chunk_ordering() {
     rec.record_chroma_unit(Pl::V, 0, 8, tx_8x8);
     assert_eq!(chroma_blocks.len(), 2);
     let (c0, c1) = (&chroma_blocks[0], &chroma_blocks[1]);
-    assert_eq!((c0.c, c1.c, c1.n4w, c1.r, c1.n4h, c0.qindex, c0.lossless), (0, 4, 4, 2, 2, 37, true));
+    assert_eq!((c0.c, c1.c, c1.n4w, c1.r, c1.n4h, c0.qindex, c0.lossless()), (0, 4, 4, 2, 2, 37, true));
 
     let cfl = Rcp::Cfl { params: CflParams::DerivedAlpha, cfl_ds_filter_index: 0, sb_mib: 16 };
     let bc = bctx(0, 0, 32, 16, B10);

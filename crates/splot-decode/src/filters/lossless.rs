@@ -63,7 +63,7 @@ impl LosslessBlockGrid {
 
 def_fns! {
     fn paint_lossless_cells(cells: &mut [bool], mi_rows: usize, mi_cols: usize, blocks: &[DeblockBlock]) => {
-        for block in blocks.iter().filter(|b| b.lossless) {
+        for block in blocks.iter().filter(|b| b.lossless()) {
             let (r, c) = (block.r as usize, block.c as usize);
             let (row_end, col_end) = (r.saturating_add(block.n4h as usize).min(mi_rows), c.saturating_add(block.n4w as usize).min(mi_cols));
             for row in r.min(mi_rows)..row_end {

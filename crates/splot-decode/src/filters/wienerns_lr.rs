@@ -69,7 +69,7 @@ impl FilterRecordNeeds {
         };
         pub(crate) const fn any(self) -> bool => self.deblock || self.tx_skip;
         pub(crate) fn record_luma(self, blocks: &mut Vec<crate::filters::deblock::DeblockBlock>, skips: &mut Vec<WienerNsLrTxSkipTransformRecord>, block: crate::filters::deblock::DeblockBlock) => {
-            if self.record_coded_skip { skips.push(WienerNsLrTxSkipTransformRecord::from_luma(&block)); }
+            if self.record_coded_skip { skips.push(block.coded_skip()); }
             if self.deblock { blocks.push(block); }
         };
     }

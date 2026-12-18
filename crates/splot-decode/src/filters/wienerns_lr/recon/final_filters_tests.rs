@@ -88,7 +88,7 @@ fn populate_sink<T: ReconSample>(
     let mut sink = WienerNsLrReconSink::for_final_filtering(ws, w, h, bd);
     let mut recs = FrameFilterRecords { bru_modes: bru.map(Arc::new), ..Default::default() };
     if lossless {
-        recs.deblock_blocks.push(DeblockBlock { r: 0, c: 0, n4w: 2, n4h: 2, tx: 0, empty_if_coded: Some(false), lossless: true, qindex: 0, prediction: DeblockPredictionUnit::new(0, 0), sub_pu_size: None });
+        recs.deblock_blocks.push(DeblockBlock { r: 0, c: 0, n4w: 2, n4h: 2, tx: 0, flags: DeblockBlock::flags(Some(false), true), qindex: 0, prediction: DeblockPredictionUnit::new(0, 0), sub_pu_size: None });
     }
     for r in 0..mr {
         for c in 0..mc {

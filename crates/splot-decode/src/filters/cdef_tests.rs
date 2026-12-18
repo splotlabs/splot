@@ -109,7 +109,7 @@ fn run_case<T: ReconSample + PartialEq + core::fmt::Debug>(
     let grid = CdefUnitGrid::new(ur, uc, (0..ur * uc).map(|i| (i % 3) as u8).collect()).unwrap();
     let skip_grid = skip.then(|| CdefSkipGrid::new(mr, mc, (0..mr * mc).map(|i| u8::from((i / 2 + i / mc).is_multiple_of(3))).collect()).unwrap());
     let ll_grid = lossless.then(|| {
-        LosslessBlockGrid::from_deblock_blocks(mr, mc, &[DeblockBlock { r: 0, c: 0, n4w: 2, n4h: 2, tx: 0, empty_if_coded: Some(false), lossless: true, qindex: 0, prediction: DeblockPredictionUnit::new(0, 0), sub_pu_size: None }], &[]).unwrap()
+        LosslessBlockGrid::from_deblock_blocks(mr, mc, &[DeblockBlock { r: 0, c: 0, n4w: 2, n4h: 2, tx: 0, flags: DeblockBlock::flags(Some(false), true), qindex: 0, prediction: DeblockPredictionUnit::new(0, 0), sub_pu_size: None }], &[]).unwrap()
     });
     let cs = u32::from(bd.bits()) - 8;
     let units = cdef_units(&strengths, cs, (sx, sy));

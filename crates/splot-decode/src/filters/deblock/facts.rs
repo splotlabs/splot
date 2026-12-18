@@ -72,7 +72,7 @@ impl PlaneFacts {
                 let [rows, cols] = block_cells(block, extent, (sub_x, sub_y));
                 if rows.is_empty() || cols.is_empty() { continue; }
                 let (x, y) = (usize::from(((block.prediction.base_c as usize * MI_SIZE) >> sub_x) as u16), usize::from(((block.prediction.base_r as usize * MI_SIZE) >> sub_y) as u16));
-                let flags = if block.empty_if_coded.is_none() { SKIP } else { 0 } | if block.lossless { LOSSLESS } else { 0 } | COVERED;
+                let flags = u16::from(block.flags) & (SKIP | LOSSLESS) | COVERED;
                 let size_code = SIZE_CODES_BY_TX.get(usize::from(block.tx)).copied().unwrap_or(0);
                 let rect = Rect {
                     at: rows.start * stride + cols.start, rows: rows.len(),
