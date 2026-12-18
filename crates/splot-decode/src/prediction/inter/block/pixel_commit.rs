@@ -49,7 +49,7 @@ inter_fns! {
                                 cmd.reconstruct(backend, residual_planes, residual_coeffs, scratch.general_intra_mut(), workspace, block_decoded, shared.tile_offset)
                             }
                             (_, Some(LeafSlot::Intrabc(cmd))) => cmd.reconstruct(backend, residual_blocks, residual_coeffs, workspace),
-                            (_, Some(LeafSlot::Inter(cmd))) if cmd.is_resolved() => scratch.reconstruct(backend, cmd, &mut CurrentFrameSurface::Frame(workspace), block_decoded, motion_owed.then_some(&mut *temporal), residual_blocks, residual_coeffs, shared),
+                            (_, Some(LeafSlot::Inter(cmd))) => scratch.reconstruct(backend, cmd, &mut CurrentFrameSurface::Frame(workspace), block_decoded, motion_owed.then_some(&mut *temporal), residual_blocks, residual_coeffs, shared),
                             _ => Ok(()),
                         }?;
                         if offset < last_reader.unwrap_or(0) { entry.publication.publish_block_decoded(block_decoded); }

@@ -841,25 +841,13 @@ inter_fns! {
             }.read()?
         };
         filter_records.record_inter_leaf(frontier, residual.as_ref(), sub_pu_size, block_qindex, segment_lossless.unwrap_or(false), sequence.general.chroma_format_idc, residual_blocks)?;
-        let deferred_recon::ParsedInterBlock { ref_frame0, bawp, interintra, optflow_distances } = block;
-        let (ref_frame1, kind) = match syntax.motion {
-            InterMotionSyntax::Single(SingleMotionSyntax { tip_ref: true, .. }) => (None, deferred_recon::InterReconKind::Tip { use_16x16_units: syntax.tip_size_16x16 }),
-            InterMotionSyntax::Compound(ref c) => (Some(c.ref_frame1), deferred_recon::InterReconKind::Compound { use_refinemv: c.use_refinemv, refinemv_switchable: c.refinemv_switchable }),
-            _ => (None, deferred_recon::InterReconKind::Single),
-        };
-        let leaf = mv_grid.record_flags(frontier.r, frontier.c, n4w, n4h, syntax.flag_syntax(ref_frame0));
+        let leaf = mv_grid.record_flags(frontier.r, frontier.c, n4w, n4h, syntax.flag_syntax(block.ref_frame0));
         let index = slots.len() as u32;
-        slots.extend(core::iter::once_with(|| tile::LeafSlot::Inter(deferred_recon::InterReconCommand {
-            placed: placed_inter_block_at(
-                frontier, (work_unit.mi_row_range().start as usize, work_unit.mi_col_range().start as usize),
-                (n4w, n4h), sequence.general.chroma_format_idc != ChromaFormatIdc::Monochrome,
-                InterBlock {
-                    ref_frame0, ref_frame1, mv: MotionVector::ZERO, mv1: MotionVector::ZERO, interp: syntax.interp,
-                    warp_params: [None, None], bawp, interintra, compound_blend: syntax.blend, optflow_distances, residual,
-                },
-            ),
-            segment_id, qindex: block_qindex, kind, pending: Some((syntax, leaf)),
-        })));
+        slots.push(tile::LeafSlot::PendingInter(deferred_recon::PendingInterBlock {
+            frontier: *frontier, tile_start: (work_unit.mi_row_range().start, work_unit.mi_col_range().start),
+            chroma_planes: sequence.general.chroma_format_idc != ChromaFormatIdc::Monochrome,
+            block, syntax, leaf, residual, segment_id, qindex: block_qindex,
+        }));
         Ok(index)
     };
     pub(super) fn non_inter_flag_syntax(intrabc: Option<(bool, bool)>, frame_precision: u8) -> NeighbourFlagSyntax => {
@@ -978,7 +966,6 @@ pub use tile::{ScheduledTileRecon, ScheduledTileWorkspace};
 pub(crate) use tip::{TipOutputStages, TipSpares, deblock_output as deblock_tip_output};
 
 use self::interintra::predict_interintra_planes;
-use self::prediction::placed_inter_block_at;
 use self::residual::{InterLumaTxTypeMap, InterResidualReader, reset_inter_skip_coeff_contexts};
 use self::resolve::{
     CompoundJointMvProjection, CompoundMotionSyntax, InterBlockSyntax, InterMotionSyntax,
