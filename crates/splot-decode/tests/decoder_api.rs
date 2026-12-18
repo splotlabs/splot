@@ -529,6 +529,11 @@ test_fns! {
                     write_ivf_frame(&mut ivf, 3 * u64::from(generation) + i as u64, unit).unwrap();
                 }
                 let result = inspect(&ivf, base + offsets[2]).unwrap();
+                let start = 3 * usize::from(generation);
+                assert_eq!(result.verified_start, start);
+                let verified = &result.units[result.verified_start..];
+                assert_eq!(verified.iter().map(|u| u.index).collect::<Vec<_>>(), [start, start + 1, start + 2]);
+                assert_eq!(verified.iter().map(|u| u.coded).collect::<Vec<_>>(), offsets.map(|byte| base + byte));
                 let pic = result.target;
                 assert_eq!(common::picture_digest(pic.decoded_frame().unwrap()), digest, "AVM a1ec4594d9 I420 without grain");
                 let target = result.units.last().unwrap();
@@ -543,12 +548,26 @@ test_fns! {
                 assert_eq!(refs, [base + offsets[0], base + offsets[1]], "AVM inspection found reference order hints 0 and 1");
             }
             let raw = u.concat();
+            let reset = inspect(&raw.repeat(2), raw.len() as u64 + offsets[2] - 68).unwrap();
+            assert_eq!(reset.verified_start, 3);
+            assert_eq!(reset.units[3].payload.start, raw.len() as u64);
+            assert_eq!(common::picture_digest(reset.target.decoded_frame().unwrap()), digest);
             let direct = inspect(&raw, offsets[2] - 68).unwrap();
             assert!(direct.ivf.is_none() && direct.units.iter().all(|u| u.pts.is_none()));
             assert_eq!(common::picture_digest(direct.target.decoded_frame().unwrap()), digest);
             let original = inspect(src, offsets[2] - ci.len() as u64).unwrap();
             assert_eq!(common::picture_digest(original.target.decoded_frame().unwrap()), digest);
             assert!(original.target.content_interpretation().is_none());
+            ivf.truncate(src.len() + ci.len());
+            for (i, unit) in units(src).iter().enumerate() {
+                write_ivf_frame(&mut ivf, 3 + i as u64, unit).unwrap();
+            }
+            let reset = inspect(&ivf, src.len() as u64 - 32 + offsets[2]).unwrap();
+            assert_eq!(reset.verified_start, 3);
+            assert_eq!(reset.units[5].pts, Some(5));
+            assert_eq!(common::picture_digest(reset.target.decoded_frame().unwrap()), digest);
+            assert!(reset.units[3..].iter().all(|u| u.content_interpretation.is_none()));
+            assert!(reset.target.content_interpretation().is_none());
             assert!(matches!(inspect(&raw, u64::MAX), Err(ExtractionError::Target)));
             let missing = [u[0].as_slice(), u[2].as_slice()].concat();
             assert!(inspect(&missing, u[0].len() as u64 + 3).is_err());

@@ -5,18 +5,21 @@
 //! AV2 §§ 6.4.1 and 7.3.8.11 in `docs/spec/av2/1.0.0/06-syntax-structures-semantics.md`
 //! and `docs/spec/av2/1.0.0/07-decoding-process.md`.
 
+use std::io::Cursor;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 use splot_core::annexb::AnnexBObuCursor;
 use splot_core::ivf::IvfHeader;
 use splot_core::obu::{ParsedObu, PayloadStatus};
-use splot_core::stream_reader::{ReaderError, TemporalUnit, TemporalUnitReader};
+use splot_core::stream_reader::{ReaderError, TemporalUnit, TemporalUnitReader, UnitPosition};
 use splot_core::types::{GLOBAL_XLAYER_ID, ObuType};
+use splot_recon::DecodedFrame;
 
 use crate::{
     DataProps, DecodeError, DecodeLimits, Decoder, DecoderSettings, FrameDelay, ObuLocation,
-    Picture, ReferenceFrameEvent, ReferenceSlotState, SendStatus, ThreadCount,
+    Picture, PictureFrame, PlaneId, ReconSample, ReferenceFrameEvent, ReferenceSlotState,
+    SendStatus, ThreadCount,
 };
 
 /// Maximum source size for a bounded, immutable replay.
@@ -36,6 +39,7 @@ pub_enums! {
         #[error("The stream requires layer or operating point context.")] Layers,
         #[error("The stream declares a layer configuration that can require external data.")] Configuration,
         #[error("The decoder cannot verify a dependency at byte {0}.")] Dependency(u64),
+        #[error("Independent decoding changed the selected output or its context.")] Changed,
         #[error("The replay does not support {0:?} at byte {1}.")] Unsupported(ObuType, u64),
         #[error("The unit at byte {0} does not contain one direct output.")] Boundary(u64),
         #[error("The decoder cannot read the input. {0}")] Read(ReaderError),
@@ -62,6 +66,8 @@ pub_structs! {
     #[derive(Debug)]
     pub struct OutputEvidence {
         pub units: Vec<OutputUnit>, pub ivf: Option<IvfHeader>, pub target: Picture,
+        /// Index in `units` of the verified independent start for the selected output.
+        pub verified_start: usize,
     }
 }
 
@@ -201,9 +207,35 @@ fn decode_one(decoder: &mut Decoder, bytes: &[u8], base: u64) -> Result<Picture,
     Ok(picture)
 }
 
-/// Inspect one source through a displayed coded OBU. Only direct single-layer
-/// outputs without film grain or an operating point are supported. This does
-/// not establish conformance or prove that a subset can decode independently.
+fn same_samples<T: ReconSample + PartialEq>(a: &DecodedFrame<T>, b: &DecodedFrame<T>) -> bool {
+    let (left, right) = (a.info(), b.info());
+    left.coded_luma_size() == right.coded_luma_size()
+        && left.visible_luma_rect() == right.visible_luma_rect()
+        && left.pixel_format() == right.pixel_format()
+        && [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().all(|id| {
+            match (a.plane(id), b.plane(id)) {
+                (Some(x), Some(y)) => x.visible_rows().eq(y.visible_rows()),
+                (None, None) => id != PlaneId::Y,
+                _ => false,
+            }
+        })
+}
+
+fn same_output(a: &Picture, b: &Picture) -> bool {
+    a.provenance() == b.provenance()
+        && a.content_interpretation() == b.content_interpretation()
+        && match (a.decoded_frame(), b.decoded_frame()) {
+            (Some(PictureFrame::Eight(x)), Some(PictureFrame::Eight(y))) => same_samples(x, y),
+            (Some(PictureFrame::Ten(x)), Some(PictureFrame::Ten(y))) => same_samples(x, y),
+            _ => false,
+        }
+}
+
+/// Inspect the source through the coded OBU header at byte `coded`. Verify
+/// the active sequence start by decoding from it without earlier state.
+/// The replay preserves the original unit positions and timestamps. It checks
+/// direct single-layer outputs without film grain or an operating point.
+/// It does not establish conformance or the safety of removing interior units.
 ///
 /// # Errors
 /// Returns an error on cancellation, an unsupported boundary or a decode failure.
@@ -226,16 +258,40 @@ pub fn inspect_output(
     if coded >= input.len() as u64 {
         return Err(Error::Target);
     }
-    let mut reader = TemporalUnitReader::with_max_unit_bytes(input, input.len());
-    let capture = Arc::new(Mutex::new(None));
-    let observed = Arc::clone(&capture);
+    let mut reader = TemporalUnitReader::with_max_unit_bytes(Cursor::new(input), input.len());
     let settings = DecoderSettings::default()
         .with_threads(ThreadCount::from(1))
         .with_frame_delay(FrameDelay::from(1))
         .with_limits(limits);
-    let mut decoder =
-        Decoder::new_with_reference_observer(settings, move |event| *observed.lock() = Some(event))
-            .map_err(Error::Decode)?;
+    let (source, restart) = replay(&mut reader, coded, &settings, cancelled)?;
+    if source.verified_start != 0 {
+        reader.seek(restart).map_err(Error::Read)?;
+        let (independent, _) = replay(&mut reader, coded, &settings, cancelled)?;
+        if independent.units != source.units[source.verified_start..]
+            || !same_output(&source.target, &independent.target)
+        {
+            return Err(Error::Changed);
+        }
+    }
+    if cancelled() {
+        return Err(Error::Cancelled);
+    }
+    Ok(source)
+}
+
+fn replay(
+    reader: &mut TemporalUnitReader<Cursor<&[u8]>>,
+    coded: u64,
+    settings: &DecoderSettings,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(OutputEvidence, UnitPosition), Error> {
+    let capture = Arc::new(Mutex::new(None));
+    let observed = Arc::clone(&capture);
+    let mut restart = None;
+    let mut decoder = Decoder::new_with_reference_observer(*settings, move |event| {
+        *observed.lock() = Some(event);
+    })
+    .map_err(Error::Decode)?;
     let mut units = Vec::new();
     let mut buffer = Vec::new();
     loop {
@@ -262,6 +318,9 @@ pub fn inspect_output(
             }
         }
         let mut item = inspect_unit(&unit, units.last())?;
+        if item.reset {
+            restart = Some((units.len(), unit.position()));
+        }
         if item.coded != coded && coded < item.payload.end {
             return Err(Error::Target);
         }
@@ -291,11 +350,16 @@ pub fn inspect_output(
             if cancelled() {
                 return Err(Error::Cancelled);
             }
-            return Ok(OutputEvidence {
-                units,
-                ivf: reader.ivf_header(),
-                target: picture,
-            });
+            let (verified_start, position) = restart.ok_or(Error::Dependency(coded))?;
+            return Ok((
+                OutputEvidence {
+                    units,
+                    target: picture,
+                    verified_start,
+                    ivf: reader.ivf_header(),
+                },
+                position,
+            ));
         }
     }
 }
