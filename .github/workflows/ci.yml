@@ -283,10 +283,6 @@ jobs:
 
   decode-release:
     runs-on: ubuntu-latest
-    env:
-      CARGO_INCREMENTAL: "1"
-      # Smaller units limit how much optimized code rustc must rebuild after an edit.
-      CARGO_PROFILE_CI_RELEASE_CODEGEN_UNITS: "256"
     steps:
       - *checkout
       - *rust
@@ -303,6 +299,13 @@ jobs:
             'crates/splot-parallel/**', 'crates/splot-recon/**', 'crates/splot-decode/**') }}
           restore-keys: |
             decode-release-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+
+      # Only main saves a new cache. A cold PR builds faster without one.
+      - name: Enable incremental compilation with smaller code generation units
+        if: github.ref == 'refs/heads/main' || steps.decode-cache.outputs.cache-matched-key != ''
+        run: |
+          echo 'CARGO_INCREMENTAL=1' >> "$GITHUB_ENV"
+          echo 'CARGO_PROFILE_CI_RELEASE_CODEGEN_UNITS=256' >> "$GITHUB_ENV"
 
       - run: cargo test -p splot-decode --profile ci-release --lib --locked
 
