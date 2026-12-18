@@ -14,12 +14,12 @@ use std::io::{self, BufReader, Read, Write};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let path = std::env::args().nth(1).ok_or("usage: index <video.ivf>")?;
-    index(BufReader::new(std::fs::File::open(path)?), &mut io::stdout())
+    index(std::fs::File::open(path)?, &mut io::stdout())
 }
 
 /// Writes one line for each random access point that has all the objects that it uses.
 pub(crate) fn index(input: impl Read, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
-    let (mut reader, mut parser) = (UnitReader::new(input), Parser::new());
+    let (mut reader, mut parser) = (UnitReader::new(BufReader::new(input)), Parser::new());
     let mut start = None::<String>;
     while let Some(unit) = reader.next_unit()? {
         for obu in parser.obus(unit.bytes, unit.offset) {
