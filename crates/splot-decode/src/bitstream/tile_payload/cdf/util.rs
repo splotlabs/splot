@@ -43,13 +43,6 @@ fn avg_cdf_rows<const N: usize>(
     }
 }
 
-fn scale_cdf_rows<const N: usize>(rows: &mut [[u16; N]]) {
-    for cdf in rows {
-        let count = ((cdf[N - 2] >> CDF_COUNT_SHIFT) * 3) >> 2;
-        cdf[N - 2] = cdf[N - 2] % COUNT_STEP + count * COUNT_STEP;
-    }
-}
-
 pub(in crate::bitstream::tile_payload::cdf) fn avg_cdf_store(
     frame: &mut [u16],
     tile: &[u16],
@@ -72,11 +65,12 @@ pub(in crate::bitstream::tile_payload::cdf) fn avg_cdf_store(
 
 pub(in crate::bitstream::tile_payload::cdf) fn blend_cdf_store(
     store: &mut [u16],
+    primary: &[u16],
     saved: &[u16],
     state: &[bool],
 ) {
-    for ((entry, &saved), &state) in store.iter_mut().zip(saved).zip(state) {
-        let (cur, old) = (i32::from(*entry), i32::from(saved));
+    for (((entry, &cur), &old), &state) in store.iter_mut().zip(primary).zip(saved).zip(state) {
+        let (cur, old) = (i32::from(cur), i32::from(old));
         let probability = (old - cur + 3) >> 3;
         let count =
             (((old >> CDF_COUNT_SHIFT) - (cur >> CDF_COUNT_SHIFT) + 4) >> 3) << CDF_COUNT_SHIFT;
@@ -84,16 +78,12 @@ pub(in crate::bitstream::tile_payload::cdf) fn blend_cdf_store(
     }
 }
 
-pub(in crate::bitstream::tile_payload::cdf) fn scale_cdf_store(
-    store: &mut [u16],
-    bounds: &RowLenBounds,
-) {
-    macro_rules! go {
-        ($n:literal) => {
-            scale_cdf_rows::<$n>(rows_of_len_mut(store, bounds));
-        };
+pub(in crate::bitstream::tile_payload::cdf) fn scale_cdf_store(store: &mut [u16], state: &[bool]) {
+    for (entry, &state) in store.iter_mut().zip(state) {
+        let count = ((*entry >> CDF_COUNT_SHIFT) * 3) >> 2;
+        let scaled = *entry % COUNT_STEP + (count << CDF_COUNT_SHIFT);
+        *entry = if state { scaled } else { *entry };
     }
-    for_each_cdf_row_len!(go);
 }
 
 #[cfg(any(debug_assertions, fuzzing, test))]
