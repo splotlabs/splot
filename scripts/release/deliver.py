@@ -566,9 +566,11 @@ def publish(tag, sha, pr_number, directory):
         body = asset_record(identity, expected)
         release = api(
             "releases", "--method", "POST", "-f", f"tag_name={tag}",
-            "-f", f"target_commitish={sha}", "-f", f"name={tag}", "-f", f"body={body}",
+            "-f", f"name={tag}", "-f", f"body={body}",
             "-F", "draft=true", "-F", "prerelease=false", "-f", "make_latest=false",
         )
+        require(release["tag_name"] == tag and release["draft"], f"Check the draft for {tag}.")
+        check_tag(tag, sha)
     else:
         require(release["draft"], f"Verify the public release for {tag} with manual recovery.")
         expected = recorded_assets(tag, identity, release)

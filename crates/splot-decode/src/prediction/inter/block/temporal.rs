@@ -10,7 +10,7 @@ impl MotionFieldHandle {
             if field.layout() != self.layout() { return Err(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState.into()); }
             let metadata = field.metadata();
             drop(field);
-            self.begin_bands(&metadata)?;
+            self.begin_bands(metadata)?;
             let active = if units_per_row == 0 { 0 } else { units.div_ceil(units_per_row) };
             for index in active..self.layout().band_count() { self.publish_builder_band(index); }
             if units == 0 { self.publish_whole_from_bands(); }

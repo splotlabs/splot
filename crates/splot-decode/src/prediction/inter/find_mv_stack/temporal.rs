@@ -215,7 +215,7 @@ impl TemporalMotionField {
             is_inter: self.is_inter, is_switch: self.is_switch, frame_size: self.frame_size, ref_order_hints: self.ref_order_hints,
         };
         pub(crate) fn shared_bands(field: &Arc<Self>, mut sink: impl FnMut(TemporalMotionBand)) => {
-            let (layout, metadata) = (field.layout(), field.metadata());
+            let layout = field.layout();
             let stride = layout.width8.saturating_mul(layout.band_rows8).max(1);
             let TemporalMotionStorage::Contiguous(cells) = &field.storage else {
                 if let TemporalMotionStorage::Bands(bands) = &field.storage { bands.iter().cloned().for_each(sink); }
@@ -223,7 +223,7 @@ impl TemporalMotionField {
             };
             for (i, chunk) in cells.chunks(stride).enumerate() {
                 let start = i.saturating_mul(stride);
-                sink(TemporalMotionBand { layout, metadata: metadata.clone(), row_base8: i.saturating_mul(layout.band_rows8), cells: BandCells::Shared(Arc::clone(field), start..start + chunk.len()) });
+                sink(TemporalMotionBand { layout, row_base8: i.saturating_mul(layout.band_rows8), cells: BandCells::Shared(Arc::clone(field), start..start + chunk.len()) });
             }
         };
         fn contiguous_cells(&self) -> &[StoredTemporalCell] => match &self.storage { TemporalMotionStorage::Contiguous(c) => c, TemporalMotionStorage::Bands(_) => &[] };
@@ -298,7 +298,6 @@ impl TemporalMotionField {
     #[cfg(test)]
     pub(crate) fn into_bands(mut self) -> Vec<TemporalMotionBand> {
         let layout = self.layout();
-        let metadata = self.metadata();
         let stride = layout.width8.saturating_mul(layout.band_rows8).max(1);
         let cells = match core::mem::take(&mut self.storage) {
             TemporalMotionStorage::Contiguous(cells) => cells,
@@ -309,7 +308,6 @@ impl TemporalMotionField {
             .enumerate()
             .map(|(index, cells)| TemporalMotionBand {
                 layout,
-                metadata: metadata.clone(),
                 row_base8: index.saturating_mul(layout.band_rows8),
                 cells: BandCells::Owned(cells.to_vec()),
             })

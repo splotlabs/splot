@@ -23,7 +23,6 @@ jobs:
     runs-on: ${{ vars.SPLOT_AVX512_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 180
     env:
-      CARGO_INCREMENTAL: "0"
       SPLOT_REQUIRE_AVX512: "1"
       SPLOT_TEST_PROFILE: ${{ inputs.timing && 'release' || 'ci-release' }}
     steps:
@@ -31,9 +30,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: $/.github/actions/setup-rust
+        with:
+          variant: ${{ env.SPLOT_TEST_PROFILE }}
+
       - name: Record runner and build environment
         run: |
-          rustup show active-toolchain || rustup toolchain install
           rustc -vV
           lscpu
           grep -qw avx512f /proc/cpuinfo

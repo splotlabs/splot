@@ -6,7 +6,7 @@
 use md5::{Digest, Md5};
 use splot_core::ivf::{parse_ivf_partial, write_ivf_frame};
 use splot_decode::{DecodeLimits, extraction::ExtractionError};
-use splot_encode::extraction::extract_output;
+use splot_encode::extraction::{DiagnosticPrefixes, extract_output};
 
 const EIGHT: &[u8] = include_bytes!(
     "../../../tests/conformance/vectors/valid/syn-3frame-compound-average-64x64.ivf"
@@ -106,4 +106,84 @@ fn no_extract_on_missing_context_bad_target_or_stop() {
         });
         assert!(matches!(result, Err(ExtractionError::Cancelled)));
     }
+}
+
+#[test]
+fn malformed_payloads_keep_the_original_offset_and_all_prior_context() {
+    let units = parse_ivf_partial(EIGHT).frames;
+    let malformed = [2, 8, 0];
+    let packets = [
+        units[0].payload,
+        &malformed,
+        units[1].payload,
+        units[2].payload,
+    ];
+    let mut ivf = EIGHT[..32].to_vec();
+    ivf[24] = 4;
+    for (i, packet) in packets.iter().enumerate() {
+        write_ivf_frame(&mut ivf, 19 + i as u64, packet).unwrap();
+    }
+    let first = packets[0].len();
+    for (input, overhead, header) in [(packets.concat(), 0, 0), (ivf, 12, 32)] {
+        let target = header + 2 * overhead + first + 2;
+        let plan = DiagnosticPrefixes::new(&input, target as u64, &|| false)
+            .unwrap()
+            .unwrap();
+        assert_eq!((plan.target_unit(), plan.unit_count()), (1, 4));
+        assert_eq!(plan.candidates().len(), 2);
+        for (i, candidate) in plan.candidates().enumerate() {
+            let end = target + 1 + i * (packets[2].len() + overhead);
+            let mut expected = input[..end].to_vec();
+            if header > 0 {
+                expected[24] = (2 + i) as u8;
+            }
+            assert_eq!(candidate.unwrap(), expected);
+        }
+        let last = DiagnosticPrefixes::new(&input, input.len() as u64 - 1, &|| false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(last.candidates().len(), 0);
+    }
+}
+
+#[test]
+fn diagnostic_candidates_reject_unframed_data_external_state_and_cancel() {
+    let plan = |input| DiagnosticPrefixes::new(input, 47, &|| false);
+    let external =
+        include_bytes!("../../../tests/conformance/vectors/needs-external-hls/syn-lcr-64x64.ivf");
+    assert!(matches!(
+        plan(external),
+        Err(ExtractionError::Configuration)
+    ));
+    assert!(plan(&EIGHT[..EIGHT.len() - 1]).is_err());
+    assert!(plan(&[1, 8, 3, 8]).is_err());
+    assert!(matches!(
+        plan(&[1, 9, 1, 8]),
+        Err(ExtractionError::Boundary(0))
+    ));
+    let bridge =
+        include_bytes!("../../../tests/conformance/vectors/valid/syn-bridge-celu-64x64.ivf");
+    assert!(matches!(plan(bridge), Err(ExtractionError::Boundary(44))));
+    assert!(matches!(plan(&bridge[44..]), Err(ExtractionError::Layers)));
+    let short = [EIGHT, &[0]].concat();
+    assert!(plan(&short).is_err());
+    let excessive = [1, 8].repeat(splot_decode::extraction::MAX_UNITS + 1);
+    assert!(matches!(plan(&excessive), Err(ExtractionError::Limit)));
+    let polls = std::cell::Cell::new(0);
+    assert!(matches!(
+        DiagnosticPrefixes::new(EIGHT, 47, &|| {
+            polls.set(polls.get() + 1);
+            polls.get() > 2
+        }),
+        Err(ExtractionError::Cancelled)
+    ));
+    assert!(
+        DiagnosticPrefixes::new(EIGHT, 33, &|| false)
+            .unwrap()
+            .is_none()
+    );
+    assert!(matches!(
+        DiagnosticPrefixes::new(EIGHT, 47, &|| true),
+        Err(ExtractionError::Cancelled)
+    ));
 }

@@ -29,14 +29,16 @@ enum TileParserWalk<T> {
 
 pub(super) enum EntryState {
     Intra(crate::pipeline::general_intra::GeneralIntraReconCommand),
-    Slot(u32),
+    Inter(u32, prediction::InterPlacement),
+    Intrabc(u32),
     OutOfFrame,
     Spent,
 }
 
 pub(super) enum LeafSlot {
     PendingIntrabc(PendingIntrabcBlock),
-    Inter(deferred_recon::InterReconCommand),
+    PendingInter(deferred_recon::PendingInterBlock),
+    Inter(deferred_recon::ResolvedInter),
     Intrabc(intrabc::IntrabcReconCommand),
 }
 
@@ -305,7 +307,8 @@ impl<'payload> crate::bitstream::tile_payload::LeafDecoder<'payload>
 
     fn on_out_of_frame_partition(&mut self, publication: DecodedLeafPublication) {
         if self.sink.params.allow_local_intrabc {
-            self.entries
+            self.sink
+                .entries
                 .push(ReconRowEntry::new(publication, EntryState::OutOfFrame));
         }
     }
@@ -417,22 +420,22 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
                     sequence: context.sequence, core: context.core, params: context.params, tile_offset,
                     coeff_ctx: &mut self.coeff_ctx, luma_tx_types: &mut self.luma_tx_types,
                     residual_blocks: &mut row.residual_blocks, residual_arena: &mut row.residual_coeffs,
-                    mv_grid: &mut self.mv_grid, filter_records: &mut row.filter_records, slots: &mut row.slots, sb_has_intrabc: false,
+                    mv_grid: &mut self.mv_grid, filter_records: &mut row.filter_records, slots: &mut row.slots, entries: &mut row.entries, sb_mask, sb_has_intrabc: false,
                 },
                 previous_segment_ids: context.previous_segment_ids,
                 gdf_state: &mut self.output.gdf_state, cdef_state: &mut self.output.cdef_state,
                 ccso_state: &mut self.output.ccso_state, delta_q_state: &mut self.delta_q_state,
-                segment_id_state: &mut self.output.segment_id_state, entries: &mut row.entries,
+                segment_id_state: &mut self.output.segment_id_state,
                 #[cfg(feature = "block-evidence")] evidence_parent: None,
-                sb_mask, arena: &mut row.residual_planes,
+                arena: &mut row.residual_planes,
             };
             let mut on_published = |_: DecodedLeafPublication, ()| {};
             loop {
                 block_context.sink.sb_has_intrabc = false;
-                let first = block_context.entries.len();
+                let first = block_context.sink.entries.len();
                 let Some(origin) = walk.decode_next_superblock(tile, &mut block_context, &mut on_published)
                     .map_err(|e| map_inter_multiblock_error(e, tile_offset))? else { return Ok(false); };
-                if let Some(sb) = ReconSuperblock::new(origin, first..block_context.entries.len(), walk.allow_extra_ibc_range(), walk.bru_mode() == crate::bitstream::tile_payload::BRU_INACTIVE) {
+                if let Some(sb) = ReconSuperblock::new(origin, first..block_context.sink.entries.len(), walk.allow_extra_ibc_range(), walk.bru_mode() == crate::bitstream::tile_payload::BRU_INACTIVE) {
                     row.superblocks.push(sb);
                     if block_context.sink.sb_has_intrabc { row.intrabc_end = row.superblocks.len(); }
                 }
@@ -507,19 +510,24 @@ impl TileResolveState {
             temporal_context: &TemporalMvView<'_>, local_ibc_end: usize, row: &mut ReconRow, tile_offset: ByteOffset,
         ) -> Result<()> => {
             if row.superblocks.is_empty() { return Ok(()); }
-            let ibc_local = if local_ibc_end > 0 { self.ibc_local.ensure_active()? } else { None };
-            resolve_parsed_leaves(row, local_ibc_end, &mut MvResolutionState {
-                #[cfg(feature = "block-evidence")]
-                evidence: params.block_evidence.as_ref().and_then(|e| e.tile(row.tile)).filter(|e| e.wants_blocks()),
-                grid, ref_mv_bank: &mut self.ref_mv_bank, warp_param_bank: &mut self.warp_param_bank,
-                ibc_local, core,
-                temporal: frame_uses_temporal_mvs(core).then_some(temporal_context),
-                order_hints: temporal_context.order_hint_mv_context(),
-                drl_reorder: sequence_drl_reorder(sequence),
-                max_drl_bits_minus_1: params.max_drl_bits_minus_1,
-                frame_precision: params.frame_mv_precision(),
-                tile_offset, sb_h4: params.sb_h4, mi_rows: params.mi_rows, mi_cols: params.mi_cols,
-            })?;
+            if core.frame_is_intra == Some(true) && !params.allow_intrabc && row.slots.is_empty() {
+                if row.superblocks.iter().any(|sb| row.entries.get(sb.entries.clone()).is_none()) { return Err(invalid_inter_tile_scheduling_state()); }
+                grid.resolve_new_intra_leaves();
+            } else {
+                let ibc_local = if local_ibc_end > 0 { self.ibc_local.ensure_active()? } else { None };
+                resolve_parsed_leaves(row, local_ibc_end, &mut MvResolutionState {
+                    #[cfg(feature = "block-evidence")]
+                    evidence: params.block_evidence.as_ref().and_then(|e| e.tile(row.tile)).filter(|e| e.wants_blocks()),
+                    grid, ref_mv_bank: &mut self.ref_mv_bank, warp_param_bank: &mut self.warp_param_bank,
+                    ibc_local, core,
+                    temporal: frame_uses_temporal_mvs(core).then_some(temporal_context),
+                    order_hints: temporal_context.order_hint_mv_context(),
+                    drl_reorder: sequence_drl_reorder(sequence),
+                    max_drl_bits_minus_1: params.max_drl_bits_minus_1,
+                    frame_precision: params.frame_mv_precision(),
+                    tile_offset, sb_h4: params.sb_h4, mi_rows: params.mi_rows, mi_cols: params.mi_cols,
+                })?;
+            }
             if grid.window_violated() { return Err(invalid_inter_tile_scheduling_state()); }
             Ok(())
         };
@@ -530,19 +538,19 @@ impl ReconRowEntry {
     inter_fns! {
         pub(super) fn new(publication: DecodedLeafPublication, state: EntryState) -> Self => Self { publication, state };
         const fn slot_index(&self) -> Option<usize> => match self.state {
-            EntryState::Slot(index) => Some(index as usize),
+            EntryState::Inter(index, _) | EntryState::Intrabc(index) => Some(index as usize),
             EntryState::Intra(_) | EntryState::OutOfFrame | EntryState::Spent => None,
         };
         pub(super) fn slot['a](&self, slots: &'a [LeafSlot]) -> Option<&'a LeafSlot> => slots.get(self.slot_index()?);
-        pub(super) fn inter['a](&self, slots: &'a [LeafSlot]) -> Option<&'a deferred_recon::InterReconCommand> => match self.slot(slots) {
-            Some(LeafSlot::Inter(command)) if command.is_resolved() => Some(command),
-            _ => None,
+        #[cfg_attr(not(debug_assertions), inline(always))]
+        pub(super) fn inter(&self, slots: &[LeafSlot], origin: [usize; 2]) -> Option<deferred_recon::InterReconCommand> => {
+            let EntryState::Inter(index, placement) = self.state else { return None; };
+            let LeafSlot::Inter(resolved) = slots.get(index as usize)? else { return None; };
+            Some(deferred_recon::InterReconCommand::from_resolved(resolved, placement, self.publication.tree_block(origin)))
         };
         pub(super) fn slot_mut['a](&self, slots: &'a mut [LeafSlot]) -> Option<&'a mut LeafSlot> => slots.get_mut(self.slot_index()?);
-        pub(super) fn temporal_clear_record(
-            &self, origin: [usize; 2], slots: &[LeafSlot],
-        ) -> Option<TemporalMotionBlock> => {
-            if !matches!(self.state, EntryState::Intra(_)) && !matches!(self.slot(slots), Some(LeafSlot::Intrabc(_))) { return None; }
+        pub(super) fn temporal_clear_record(&self, origin: [usize; 2]) -> Option<TemporalMotionBlock> => {
+            if !matches!(self.state, EntryState::Intra(_) | EntryState::Intrabc(_)) { return None; }
             let (mi_row, mi_col, n4w, n4h) = self.publication.luma_tree_block(origin)?;
             if (mi_row | mi_col | n4w | n4h) & 1 == 0 { return None; }
             Some(TemporalMotionBlock::clear([mi_row, mi_col, n4w, n4h]))
@@ -575,15 +583,14 @@ impl ReconRow {
                 let entries = self.entries.get(sb.entries.clone()).ok_or_else(invalid_inter_tile_scheduling_state)?;
                 for entry in entries {
                     let Some((r, c, n4w, n4h)) = entry.publication.luma_tree_block(sb.origin) else { continue; };
-                    let slot = entry.slot_mut(&mut self.slots);
-                    let syntax = match (&slot, &entry.state) {
-                        (Some(LeafSlot::Inter(cmd)), _) => { let Some(syntax) = cmd.flag_syntax() else { continue; }; syntax }
-                        (Some(LeafSlot::PendingIntrabc(b)), _) => non_inter_flag_syntax(Some((b.residual.is_none(), b.info.morph_pred())), frame_precision),
-                        (None, EntryState::Intra(_)) => non_inter_flag_syntax(None, frame_precision),
+                    let (syntax, stored) = match entry.slot_mut(&mut self.slots) {
+                        Some(LeafSlot::PendingInter(cmd)) => (cmd.syntax.flag_syntax(cmd.block.ref_frame0), Some(&mut cmd.leaf)),
+                        Some(LeafSlot::PendingIntrabc(b)) => (non_inter_flag_syntax(Some((b.residual.is_none(), b.info.morph_pred())), frame_precision), None),
+                        None if matches!(entry.state, EntryState::Intra(_)) => (non_inter_flag_syntax(None, frame_precision), None),
                         _ => continue,
                     };
                     let leaf = grid.record_flags(r, c, n4w, n4h, syntax);
-                    if let Some(LeafSlot::Inter(cmd)) = slot && let Some((_, stored)) = &mut cmd.pending { *stored = leaf; }
+                    if let Some(stored) = stored { *stored = leaf; }
                 }
             }
             Ok(())
@@ -770,11 +777,10 @@ inter_fns! {
     ) -> Result<()> => {
         let (blocks, filters) = (&mut frame.lr_source_blocks, &mut frame.lr_unit_filters);
         let (tile_blocks, tile_filters) = (&mut tile.active_source_blocks, &mut tile.unit_filters);
-        let filter_base = filters.len();
-        for block in tile_blocks.iter() {
-            if let Some(index) = block.unit_filter_index && index >= tile_filters.len() {
-                return Err(DecodeHeaderStateError::InvalidLoopRestorationFilterState.into());
-            }
+        let invalid = || DecodeHeaderStateError::InvalidLoopRestorationFilterState;
+        let filter_base = u32::try_from(filters.len()).map_err(|_| invalid())?;
+        for index in tile_blocks.iter().filter_map(|b| b.unit_filter_index) {
+            if index as usize >= tile_filters.len() || filter_base.checked_add(index).is_none() { return Err(invalid().into()); }
         }
         if blocks.is_empty() && filters.is_empty() {
             core::mem::swap(blocks, tile_blocks);
@@ -833,20 +839,20 @@ inter_fns! {
             let Some(entries) = row.entries.get_mut(superblock.entries.clone()) else { break; };
             let mut skipped_any = false;
             for (offset, entry) in entries.iter_mut().enumerate() {
-                let Some(command) = entry.inter(&row.slots) else {
+                let Some(ref command) = entry.inter(&row.slots, superblock.origin) else {
                     if record_motion
-                        && let Some(clear) = entry.temporal_clear_record(superblock.origin, &row.slots)
+                        && let Some(clear) = entry.temporal_clear_record(superblock.origin)
                     {
                         row.temporal.push(clear);
                     }
                     skipped_any = true;
                     continue;
                 };
-                let block = command.placed();
-                let safe = !command.reads_current_frame()
-                    && (!skipped_any || (block.luma_w() >= 8 && block.luma_h() >= 8
-                        && [block.chroma_luma_x(), block.chroma_luma_y(), block.chroma_luma_w(), block.chroma_luma_h()]
-                            == [block.luma_x(), block.luma_y(), block.luma_w(), block.luma_h()]));
+                let placed = &command.placed;
+                let safe = !placed.block.reads_current_frame()
+                    && (!skipped_any || (placed.luma_w() >= 8 && placed.luma_h() >= 8
+                        && [placed.chroma_luma_x(), placed.chroma_luma_y(), placed.chroma_luma_w(), placed.chroma_luma_h()]
+                            == [placed.luma_x(), placed.luma_y(), placed.luma_w(), placed.luma_h()]));
                 debug_assert!(!safe || command.prepass_write_is_contained(superblock.origin, sb_h4, info, &row.residual_blocks), "a superblock's leaves write only inside it");
                 let start = row.temporal.len();
                 let result = if safe {

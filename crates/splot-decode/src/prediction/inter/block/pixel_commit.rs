@@ -30,7 +30,7 @@ inter_fns! {
                 for superblock in superblocks.iter() {
                     let sb_entries = entries.get(superblock.entries.clone()).ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
                     let last_reader = sb_entries.iter().rposition(|e| {
-                        matches!(e.state, EntryState::Intra(_)) || e.inter(slots).is_some_and(deferred_recon::InterReconCommand::reads_current_frame)
+                        matches!(e.state, EntryState::Intra(_)) || matches!(e.slot(slots), Some(LeafSlot::Inter(cmd)) if cmd.block.reads_current_frame())
                     });
                     if last_reader.is_some() { let [r, c] = superblock.origin; block_decoded.clear_superblock(r, c); }
                     for (offset, entry) in sb_entries.iter().enumerate() {
@@ -38,7 +38,7 @@ inter_fns! {
                             && let Some((_, err)) = precompute_error.take()
                         { return Err(err); }
                         if motion_owed
-                            && let Some(clear) = entry.temporal_clear_record(superblock.origin, slots)
+                            && let Some(clear) = entry.temporal_clear_record(superblock.origin)
                         { temporal.push(clear); }
                         match (&entry.state, entry.slot(slots)) {
                             (EntryState::Intra(cmd), _) => {
@@ -48,9 +48,13 @@ inter_fns! {
                                 }
                                 cmd.reconstruct(backend, residual_planes, residual_coeffs, scratch.general_intra_mut(), workspace, block_decoded, shared.tile_offset)
                             }
-                            (_, Some(LeafSlot::Intrabc(cmd))) => cmd.reconstruct(backend, residual_blocks, residual_coeffs, workspace),
-                            (_, Some(LeafSlot::Inter(cmd))) if cmd.is_resolved() => scratch.reconstruct(backend, cmd, &mut CurrentFrameSurface::Frame(workspace), block_decoded, motion_owed.then_some(&mut *temporal), residual_blocks, residual_coeffs, shared),
-                            _ => Ok(()),
+                            (EntryState::Intrabc(_), Some(LeafSlot::Intrabc(cmd))) => cmd.reconstruct(backend, residual_blocks, residual_coeffs, workspace),
+                            (EntryState::Inter(_, placement), Some(LeafSlot::Inter(resolved))) => {
+                                let cmd = deferred_recon::InterReconCommand::from_resolved(resolved, *placement, entry.publication.tree_block(superblock.origin));
+                                scratch.reconstruct(backend, &cmd, &mut CurrentFrameSurface::Frame(workspace), block_decoded, motion_owed.then_some(&mut *temporal), residual_blocks, residual_coeffs, shared)
+                            }
+                            (EntryState::OutOfFrame | EntryState::Spent, _) => Ok(()),
+                            _ => Err(super::invalid_inter_tile_scheduling_state()),
                         }?;
                         if offset < last_reader.unwrap_or(0) { entry.publication.publish_block_decoded(block_decoded); }
                     }

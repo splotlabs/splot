@@ -8,9 +8,7 @@ use splot_core::headers::sequence::SequenceHeader;
 use splot_core::span::ByteOffset;
 use splot_recon::{BitDepth, CurrentFrameSurface, DecodedFrameInfo, PlaneId, ReconSample};
 
-use super::super::find_mv_stack::{
-    MvBlockContext, NeighbourFlagSyntax, TemporalMotionBlock, TemporalMvContext,
-};
+use super::super::find_mv_stack::{MvBlockContext, TemporalMotionBlock, TemporalMvContext};
 use super::super::mc;
 use super::super::{
     BawpSyntax, InterIntraPrediction, InterReferenceState, InterResidualBlock, PlacedInterBlock,
@@ -20,12 +18,12 @@ use super::super::{
     SINGLE_MODE_GLOBALMV, SINGLE_MODE_NEARMV, SINGLE_MODE_NEWMV, block_reference_slot,
 };
 use super::compound_path::{FrameRefFacts, append_temporal_motion};
-use super::resolve::{
-    InterBlockSyntax, MvResolutionState, predict_by_translation_under_integer_mv,
-    resolve_inter_block,
-};
 #[cfg(feature = "block-evidence")]
-use super::resolve::{InterMotionSyntax, WarpModelSource};
+use super::resolve::WarpModelSource;
+use super::resolve::{
+    InterBlockSyntax, InterMotionSyntax, MvResolutionState,
+    predict_by_translation_under_integer_mv, resolve_inter_block,
+};
 use super::tip::{self, TipReconstructScratch};
 use crate::Result;
 use crate::bitstream::tile_payload::{FrameQmSegmentScope, TileBlockDecodedState};
@@ -36,7 +34,8 @@ use crate::block_evidence::{
     BlockWarpSource, InterMode,
 };
 
-pub(super) enum InterReconKind {
+#[derive(Clone, Copy)]
+enum InterReconKind {
     Single,
     Tip {
         use_16x16_units: bool,
@@ -54,11 +53,15 @@ inter_structs! {
         pub(super) interintra: Option<InterIntraPrediction>,
         pub(super) optflow_distances: Option<[i32; 2]>,
     }
+    pub(super) struct PendingInterBlock {
+        pub(super) block: ParsedInterBlock, pub(super) syntax: InterBlockSyntax, pub(super) leaf: u32,
+        pub(super) residual: Option<super::InterResidual>, pub(super) segment_id: u8, pub(super) qindex: u32,
+    }
+    pub(super) struct ResolvedInter {
+        pub(super) block: super::InterBlock, segment_id: u8, qindex: u32, kind: InterReconKind,
+    }
     pub(super) struct InterReconCommand {
-        pub(super) placed: PlacedInterBlock, pub(super) segment_id: u8, pub(super) qindex: u32,
-        pub(super) kind: InterReconKind,
-        /// Syntax and grid leaf of a block whose motion is not resolved yet.
-        pub(super) pending: Option<(InterBlockSyntax, u32)>,
+        pub(super) placed: PlacedInterBlock, segment_id: u8, qindex: u32, kind: InterReconKind,
     }
     #[derive(Default)]
     #[repr(align(64))]
@@ -100,15 +103,12 @@ impl<'a, T: ReconSample> ReconShared<'a, T> {
     }
 }
 
-impl InterReconCommand {
+impl PendingInterBlock {
     inter_fns! {
-        pub(super) const fn is_resolved(&self) -> bool => self.pending.is_none();
-        pub(super) fn flag_syntax(&self) -> Option<NeighbourFlagSyntax> => self.pending.as_ref().map(|(syntax, _)| syntax.flag_syntax(self.placed.block.ref_frame0));
         #[cfg(feature = "block-evidence")]
         #[cold]
         pub(super) fn prediction(&self, core: &FrameHeaderCore, facts: &FrameRefFacts) -> BlockPrediction => {
-            let Some((syntax, _)) = &self.pending else { return BlockPrediction::Unavailable; };
-            let parsed = &self.placed.block;
+            let (syntax, parsed) = (&self.syntax, &self.block);
             let names = core.inter.as_ref().map_or(&[][..], |i| &i.ref_frame_idx[..]);
             let reference = |index| Some(BlockReference::Frame { list_index: u8::try_from(index).ok()?, slot: block_reference_slot(names, index).ok()?, scaled: facts.scaled(index).ok() });
             let (mut references, mut motion_differences, mut skip_mode) = ([None; 2], [None; 2], false);
@@ -150,35 +150,52 @@ impl InterReconCommand {
                 bawp: parsed.bawp.enabled, skip_mode, adaptive_mvd: syntax.use_amvd,
             })
         };
-        pub(super) fn resolve(&mut self, state: &mut MvResolutionState<'_>) -> Result<()> => {
-            let Some((syntax, leaf)) = &self.pending else { return Ok(()); };
-            let placed = &self.placed;
-            let block = MvBlockContext {
-                mi_row: placed.luma_y() / 4, mi_col: placed.luma_x() / 4, bw4: placed.luma_w() / 4, bh4: placed.luma_h() / 4,
-                sb_h4: state.sb_h4, ref_frame0: placed.block.ref_frame0, ref_frame1: placed.block.ref_frame1,
-                mi_rows: state.mi_rows, mi_cols: state.mi_cols,
+        #[cfg_attr(not(debug_assertions), inline(always))]
+        pub(super) fn resolve(&self, state: &mut MvResolutionState<'_>, (mi_row, mi_col, bw4, bh4): (usize, usize, usize, usize)) -> Result<ResolvedInter> => {
+            let syntax = &self.syntax;
+            let ParsedInterBlock { ref_frame0, bawp, interintra, optflow_distances } = self.block;
+            let (ref_frame1, kind) = match &syntax.motion {
+                InterMotionSyntax::Single(s) if s.tip_ref => (None, InterReconKind::Tip { use_16x16_units: syntax.tip_size_16x16 }),
+                InterMotionSyntax::Compound(c) => (Some(c.ref_frame1), InterReconKind::Compound { use_refinemv: c.use_refinemv, refinemv_switchable: c.refinemv_switchable }),
+                _ => (None, InterReconKind::Single),
             };
-            resolve_inter_block(&block, syntax, *leaf, state, |mut resolved, state| {
-                predict_by_translation_under_integer_mv(syntax, state.core, &mut resolved);
-                #[cfg(feature = "block-evidence")]
-                if let Some(evidence) = &state.evidence {
-                    let placed = &self.placed;
-                    evidence.record_motion(
-                        BlockEvidenceTree::Shared, placed.luma_x(), placed.luma_y(), placed.luma_w(), placed.luma_h(),
-                        inter_motion_evidence(&self.kind, &resolved, placed.block.optflow_distances.is_some()),
-                    );
-                }
-                resolved.apply(&mut self.placed.block);
-            })?;
-            self.pending = None;
-            Ok(())
+            let block = MvBlockContext {
+                mi_row, mi_col, bw4, bh4, sb_h4: state.sb_h4, ref_frame0, ref_frame1, mi_rows: state.mi_rows, mi_cols: state.mi_cols,
+            };
+            let mut resolved = resolve_inter_block(&block, syntax, self.leaf, state)?;
+            predict_by_translation_under_integer_mv(syntax, state.core, &mut resolved);
+            let block = super::InterBlock {
+                ref_frame0, ref_frame1, mv: resolved.mv[0], mv1: resolved.mv[1], interp: syntax.interp,
+                warp_params: resolved.warp_params, bawp, interintra, compound_blend: resolved.blend,
+                optflow_distances, residual: self.residual.clone(),
+            };
+            #[cfg(feature = "block-evidence")]
+            if let Some(evidence) = &state.evidence {
+                evidence.record_motion(
+                    BlockEvidenceTree::Shared, mi_col * 4, mi_row * 4, bw4 * 4, bh4 * 4,
+                    inter_motion_evidence(&kind, &resolved, optflow_distances.is_some()),
+                );
+            }
+            Ok(ResolvedInter { block, segment_id: self.segment_id, qindex: self.qindex, kind })
         };
-        pub(super) const fn placed(&self) -> &PlacedInterBlock => &self.placed;
+    }
+}
+
+impl super::InterBlock {
+    pub(super) fn reads_current_frame(&self) -> bool {
+        self.bawp.enabled || self.interintra.is_some()
+    }
+}
+
+impl InterReconCommand {
+    inter_fns! {
+        #[cfg_attr(not(debug_assertions), inline(always))]
+        pub(super) fn from_resolved(resolved: &ResolvedInter, placement: super::prediction::InterPlacement, rect: (usize, usize, usize, usize)) -> Self =>
+            Self { placed: placement.place(rect, resolved.block.clone()), segment_id: resolved.segment_id, qindex: resolved.qindex, kind: resolved.kind };
         pub(super) const fn is_tip(&self) -> bool => matches!(self.kind, InterReconKind::Tip { .. });
         pub(super) const fn tip_unit_size(&self) -> usize => if matches!(self.kind, InterReconKind::Tip { use_16x16_units: true }) { 16 } else { 8 };
-        pub(super) fn reads_current_frame(&self) -> bool => self.placed.block.bawp.enabled || self.placed.block.interintra.is_some();
         pub(super) fn prepass_write_is_contained(&self, sb_origin: [usize; 2], sb_h4: usize, info: DecodedFrameInfo, residual_blocks: &[InterResidualBlock]) -> bool => {
-            if self.reads_current_frame() { return false; }
+            if self.placed.block.reads_current_frame() { return false; }
             let placed = &self.placed;
             let (Some(oy), Some(ox), Some(side)) = (sb_origin[0].checked_mul(4), sb_origin[1].checked_mul(4), sb_h4.checked_mul(4)) else { return false; };
             let luma = info.storage_luma_size();
@@ -198,8 +215,6 @@ impl InterReconCommand {
             InterReconKind::Compound { use_refinemv, refinemv_switchable } if use_refinemv || self.placed.block.optflow_distances.is_some() => Some((use_refinemv, refinemv_switchable)),
             _ => None,
         };
-        fn append_records[T: ReconSample](&self, backend: splot_core::simd::SimdBackend, records: &mut Vec<TemporalMotionBlock>, shared: &ReconShared<'_, T>, motion: Option<&mc::RefinedUnits>) -> Result<()> =>
-            append_temporal_motion(backend, records, shared.ref_facts, &self.placed, motion);
     }
 }
 
@@ -227,14 +242,14 @@ impl<T: ReconSample> InterReconScratch<T> {
                     backend, sink, &mut self.refined, &command.placed, flags,
                     ((shared.ref_frame_idx, &shared.held), shared.reference),
                     block_decoded.is_some(), shared.tile_offset,
-                    |units| records.map_or(Ok(()), |r| command.append_records(backend, r, shared, Some(units))),
+                    |units| records.map_or(Ok(()), |r| append_temporal_motion(backend, r, shared.ref_facts, &command.placed, Some(units))),
                 );
             }
-            if let Some(records) = records { command.append_records(backend, records, shared, None)?; }
+            if let Some(records) = records { append_temporal_motion(backend, records, shared.ref_facts, &command.placed, None)?; }
             let Some(block_decoded) = block_decoded else { return Ok(()); };
             let lists = (shared.ref_frame_idx, &shared.held);
             match &mut *sink {
-                CurrentFrameSurface::Frame(ws) if command.reads_current_frame() =>
+                CurrentFrameSurface::Frame(ws) if command.placed.block.reads_current_frame() =>
                     super::prediction::reconstruct_placed_inter_block(backend, &mut self.interintra, ws, &command.placed, block_decoded, lists, shared.reference, shared.bit_depth, super::sequence_enables_ibp(shared.sequence), shared.tile_offset),
                 surface => super::prediction::reconstruct_pure_inter_block(backend, surface, &command.placed, lists, shared.reference, shared.tile_offset),
             }
@@ -300,17 +315,17 @@ mod tests {
         mc,
     };
 
-    fn assert_send<T: Send>() {}
-
     #[test]
     fn inter_recon_command_is_send() {
+        fn assert_send<T: Send>() {}
         assert_send::<InterReconCommand>();
     }
 
     #[test]
     fn slot_command_sizes_stay_bounded() {
-        assert!(core::mem::size_of::<InterReconCommand>() <= 328);
-        assert!(core::mem::size_of::<super::InterBlockSyntax>() <= 104);
+        assert!(size_of::<super::super::tile::LeafSlot>() <= 128);
+        assert!(size_of::<InterReconCommand>() <= 164);
+        assert!(size_of::<super::InterBlockSyntax>() <= 104);
     }
 
     #[test]
@@ -358,7 +373,6 @@ mod tests {
             segment_id: 0,
             qindex: 0,
             kind: super::InterReconKind::Single,
-            pending: None,
         }
     }
 
@@ -400,10 +414,7 @@ mod tests {
             let mut full = command(0, 0, 64, 64);
             full.placed.predict_chroma = format != PixelFormat::Monochrome;
             full.placed.sub8x8_chroma = true;
-            full.placed.chroma_luma[0] = 4;
-            full.placed.chroma_luma[1] = 4;
-            full.placed.chroma_luma[2] = 60;
-            full.placed.chroma_luma[3] = 60;
+            full.placed.chroma_luma = [4, 4, 60, 60];
             assert!(full.prepass_write_is_contained([0, 0], 16, info(128, 128, format), &[]));
         }
 

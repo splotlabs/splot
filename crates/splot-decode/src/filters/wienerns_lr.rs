@@ -253,8 +253,8 @@ def_fns! {
         match run.len() { 4..=7 => ends::<4>(run, value), 8..=15 => ends::<8>(run, value), 16..=32 => ends::<16>(run, value), _ => run.iter().all(|&s| s == value) }
     };
     pub fn wienerns_lr_source_block_bounds(block: &crate::bitstream::tile_payload::WienerNsLrSourceBlock, subsampling_x: u8, subsampling_y: u8) -> LoopRestorationSourceBounds => LoopRestorationSourceBounds {
-        luma_start_x: block.luma_start_x, luma_end_x: block.luma_end_x, luma_start_y: block.luma_start_y, luma_end_y: block.luma_end_y,
-        luma_stripe_start_y: block.luma_stripe_start_y, luma_stripe_end_y: block.luma_stripe_end_y, subsampling_x, subsampling_y,
+        luma_start_x: block.luma_start_x.into(), luma_end_x: block.luma_end_x.into(), luma_start_y: block.luma_start_y.into(), luma_end_y: block.luma_end_y.into(),
+        luma_stripe_start_y: block.luma_stripe_start_y.into(), luma_stripe_end_y: block.luma_stripe_end_y.into(), subsampling_x, subsampling_y,
     };
 }
 

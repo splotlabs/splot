@@ -209,7 +209,7 @@ inter_fns! {
         work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>, sink: &mut super::InterLeafSink<'_>,
         frontier: &DecodeBlockFrontier, block_ctx: &mut MvBlockContext, neighbour_ctx: &BlockNeighbourContext,
         leaf: (u8, u8, u32), n4w: usize, n4h: usize,
-    ) -> Result<u32> => {
+    ) -> Result<()> => {
         let super::InterLeafSink { sequence, core, params, tile_offset, .. } = *sink;
         let tile::TileWalkParams {
             tip_ref_pair, ref ref_facts, num_total_refs, num_same_ref_compound, max_drl_bits_minus_1,
@@ -433,7 +433,7 @@ inter_fns! {
     pub(super) fn decode_skip_mode_inter_block(
         work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>, sink: &mut super::InterLeafSink<'_>,
         frontier: &DecodeBlockFrontier, block_ctx: &mut MvBlockContext, neighbour_ctx: &BlockNeighbourContext, leaf: (u8, u8, u32),
-    ) -> Result<u32> => {
+    ) -> Result<()> => {
         let super::InterLeafSink { sequence, core, params, tile_offset, .. } = *sink;
         let (ref_frame0, ref_frame1) = skip_mode_reference_pair(&params.ref_facts, params.num_total_refs, neighbour_ctx, params.tip_ref_pair, tile_offset)?;
         block_ctx.ref_frame0 = ref_frame0;

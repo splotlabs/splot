@@ -50,9 +50,11 @@ impl<T: ReconSample> Default for GeneralIntraReconScratch<T> {
 }
 
 pub_structs! {
+    /// Keep the edge flags first so the row entry can use their spare values for its tag.
+    #[repr(C)]
     pub(crate) struct GeneralIntraReconCommand {
-        plane_start: u32, plane_count: u8, qindex: u32, intra_edge: IntraEdgeCtx,
-        luma_transform_type_context: LumaTransformTypeContext, segment_id: u8,
+        intra_edge: IntraEdgeCtx, plane_count: u8, segment_id: u8,
+        plane_start: u32, qindex: u32, luma_transform_type_context: LumaTransformTypeContext,
     }
     #[derive(Clone, Copy)]
     pub(crate) struct GeneralIntraFrameTools {
@@ -142,12 +144,10 @@ def_fns! {
         let edges = neighbours.edges;
         let (block_ctx, chroma_geom) = general_intra_block_ctx(frontier, leaf.arena.frame);
         let (n4w, n4h) = (block_ctx.block().width4(), block_ctx.block().height4());
-        let intra_nb = edges.intra_neighbours(frontier.r, frontier.c, n4w, n4h);
-        let (above_smooth, left_smooth) = intra_nb.smoothness();
         let chroma_ref = frontier.chroma_ref_geometry();
         let uv_edges = edges.uv_edges(chroma_ref.row(), chroma_ref.col());
         let (chroma_above_smooth, chroma_left_smooth) = uv_edges.smoothness();
-        let intra_edge = IntraEdgeCtx {
+        let intra_edge = |(above_smooth, left_smooth)| IntraEdgeCtx {
             enable_ibp: tools.enable_ibp, enable_intra_edge_filter: tools.enable_intra_edge_filter,
             above_smooth, left_smooth, chroma_above_smooth, chroma_left_smooth,
         };
@@ -167,7 +167,7 @@ def_fns! {
             let cmd = parse_general_intra_residual_plan(
                 leaf,
                 ResidualPlanInput::Chroma { chroma_plan, lossless_luma_fsc },
-                intra_edge,
+                intra_edge((false, false)),
                 &LeafResidualFacts {
                     block_ctx, segment_lossless, uv_mode: chroma.coeff_uv_mode(),
                     luma_tx_type: LumaTransformTypeContext::new(y_mode, angle_delta_y),
@@ -181,6 +181,7 @@ def_fns! {
             return Ok((GeneralIntraLeafMode::chroma(chroma.uv_bits()), cmd));
         }
 
+        let intra_nb = edges.intra_neighbours(frontier.r, frontier.c, n4w, n4h);
         let modes = tp::decode_general_intra_block_modes_with_fsc_context(
             leaf.work_unit, leaf.symbols, chroma_tools, edges, intra_nb,
             tools.frame_is_intra || !frontier.is_mixed_region(), uv_edges.cfl_ctx(),
@@ -195,7 +196,7 @@ def_fns! {
         let cmd = parse_general_intra_residual_plan(
             leaf,
             ResidualPlanInput::Rect { luma_plan, chroma_plan, luma_fsc_mode: modes.uses_active_fsc(), luma_lossless_tx_size, lossless },
-            intra_edge,
+            intra_edge(intra_nb.smoothness()),
             &LeafResidualFacts {
                 block_ctx, segment_lossless, uv_mode: modes.coeff_uv_mode(),
                 luma_tx_type: luma_transform_type_context(&modes),
