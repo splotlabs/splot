@@ -126,7 +126,7 @@ fms_structs! {
     struct ProjectedFieldBand['a] { cells: &'a mut [ProjectedTemporalMotionCell], width8: usize, height8: usize, row_base: usize }
     struct PreparedTemporalProjection['a] { source: TemporalProjectionSource, field: &'a TemporalMotionField }
     struct TemporalProjectionSource {
-        source_width8: usize, source_height8: usize, source_ref: usize, side: usize,
+        layout: MotionFieldLayout, source_ref: u8, side: u8,
         source_to_current: i32, targets: [ProjectionTarget; TARGETS],
     }
 }
@@ -621,7 +621,7 @@ impl TemporalMvContext {
                 let (metadata, source_layout) = (ref_motion_metadata.get(slot)?.as_ref()?, ref_motion_layouts.get(slot)?.as_ref().copied()?);
                 if source_layout.band_rows8() != target_layout.band_rows8() { return None; }
                 let source = TemporalProjectionSource::new(metadata, source_layout, sh, current_order_hint, p.ref_index, p.side, p.target_ref, &self.ref_order_hints)?;
-                prepared.push(Some(ScheduledTemporalProjection { slot, source, source_layout }))?;
+                prepared.push(Some(ScheduledTemporalProjection { slot, source }))?;
             }
             (self.current_order_hint, self.trajectories, self.tip) = (current_order_hint, None, tip.map(tip_projection));
             let banded = self.banded.get_or_insert_with(|| BandedTemporalContext { layout: target_layout, bands: Vec::new() });
@@ -833,7 +833,7 @@ impl TemporalProjectionSource {
             let (sh, ch) = (i32::try_from(source_order_hint).unwrap_or(i32::MAX), i32::try_from(current_order_hint).unwrap_or(i32::MAX));
             let s2c = super::super::get_relative_dist(sh, ch);
             let num = if side & 1 != 0 { -s2c } else { s2c };
-            let mut targets = [ProjectionTarget::default(); TARGETS];
+            let mut targets = [ProjectionTarget { end_ref: SPARE_REFERENCE as u8, ..ProjectionTarget::default() }; TARGETS];
             for (target, &hint) in targets.iter_mut().take(MAX_SORTED_REFS).zip(source.ref_order_hints.iter()) {
                 let Some(hint) = hint else { continue; };
                 let end_ref = mapped_reference(source_order_hint, hint, ref_order_hints);
@@ -842,19 +842,15 @@ impl TemporalProjectionSource {
                 let factor = tmvp_projection_factor(s2c, roff, side);
                 let end_numerator = (rdist - num).clamp(-MAX_FRAME_DISTANCE, MAX_FRAME_DISTANCE) as i8;
                 *target = ProjectionTarget {
-                    end_ref: end_ref.unwrap_or(SPARE_REFERENCE), ref_distance: rdist,
+                    end_ref: u8::try_from(end_ref.unwrap_or(SPARE_REFERENCE)).ok()?, ref_distance: factor.map_or(0, |_| rdist as u8),
                     divisor: factor.and(DIV_MULT.get(rdist as usize)).map_or(0, |&s| (if roff < 0 { -s } else { s }) as i16),
                     end_numerator: if roff < 0 { -end_numerator } else { end_numerator },
                     end_is_target: target_ref.is_some() && end_ref == target_ref,
-                    flags: if factor.is_some() { scan::PROJECTS } else { 0 } | if end_ref.is_some() { scan::INTERSECTS } else { 0 },
+                    projects: factor.is_some(),
                 };
             }
-            targets[MAX_SORTED_REFS] = ProjectionTarget {
-                end_ref: SPARE_REFERENCE,
-                flags: if tmvp_projection_factor(s2c, 0, side).is_some() { scan::PROJECTS } else { 0 },
-                ..ProjectionTarget::default()
-            };
-            Some(Self { source_width8: layout.width8(), source_height8: layout.height8(), source_ref, side, source_to_current: s2c, targets })
+            targets[MAX_SORTED_REFS].projects = tmvp_projection_factor(s2c, 0, side).is_some();
+            Some(Self { layout, source_ref: u8::try_from(source_ref).ok()?, side: (side & 1) as u8, source_to_current: s2c, targets })
         };
     }
 }
