@@ -12,7 +12,7 @@ use super::{
 use splot_decode::codec_shared::tile_payload::cdf::TileCdfSelector;
 use splot_decode::codec_shared::tile_payload::general_intra_residual::cctx::reconstruct_cctx_pair_with;
 use splot_decode::codec_shared::tile_payload::general_intra_residual::{
-    CoeffBlock, LumaCoeffBlock, is_cctx_geometry_allowed,
+    CoeffBlock, LumaCoeffBlock, TransformTool, is_cctx_geometry_allowed,
 };
 
 pub(super) fn check_cctx_pair(u: &TransformBlock, v: &TransformBlock) -> Result<()> {
@@ -74,7 +74,7 @@ impl IntraTileSyntax {
         levels: [&[i32]; 2],
     ) -> Result<[Vec<u16>; 2]> {
         check_cctx_pair(u, v)?;
-        let block = |tx: &TransformBlock, levels: &[i32], cctx_type| -> Result<LumaCoeffBlock> {
+        let block = |tx: &TransformBlock, levels: &[i32], tool| -> Result<LumaCoeffBlock> {
             let nonzero = levels
                 .iter()
                 .rposition(|&q| q != 0)
@@ -84,12 +84,12 @@ impl IntraTileSyntax {
                 quant_start: 0,
                 quant_len: nonzero as u16,
                 zero_tail: (levels.len() - nonzero) as u16,
-                cctx_type,
+                tool,
                 ..LumaCoeffBlock::empty(tx.tx_type as usize, false)
             })
         };
-        let u_block = block(u, levels[0], Some(u.cctx))?;
-        let v_block = block(v, levels[1], None)?;
+        let u_block = block(u, levels[0], TransformTool::Cctx(u.cctx))?;
+        let v_block = block(v, levels[1], TransformTool::None)?;
         let _quant = self.tools.quant_scopes(usize::from(self.leaf_segment()));
         reconstruct_cctx_pair_with(
             self.backend,

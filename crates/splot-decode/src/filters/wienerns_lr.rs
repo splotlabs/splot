@@ -132,14 +132,6 @@ gen_structs! {
 }
 
 impl WienerNsLrTxSkipGrid {
-    def_fns! {
-        pub(crate) fn new(rows: usize, cols: usize, values: Vec<u8>) -> ReconResult<Self> => {
-            let expected = rows.checked_mul(cols).filter(|&n| n > 0).ok_or(ReconError::InvalidBounds { context: "LrTxSkip grid dimensions" })?;
-            if values.len() != expected { return Err(ReconError::BufferLengthMismatch { expected, actual: values.len() }); }
-            Ok(Self { rows, cols, values })
-        };
-    }
-
     #[cfg(test)]
     pub(crate) fn lookup(&self, lookup: WienerNsLrTxSkipLookup) -> ReconResult<i32> {
         if lookup.row >= self.rows || lookup.col >= self.cols {
@@ -169,12 +161,19 @@ impl WienerNsLrTxSkipGrid {
 }
 
 def_fns! {
-    pub(crate) fn derive_cdef_skip_grid(rows: usize, cols: usize, records: &[WienerNsLrTxSkipTransformRecord], values: Vec<u8>) -> ReconResult<crate::filters::cdef::CdefSkipGrid> => {
-        let cells = derive_wienerns_lr_skip_grid(rows, cols, records, values, |r| r.skip_flag)?;
-        crate::filters::cdef::CdefSkipGrid::new(rows, cols, cells.into_values()).map_err(|_| ReconError::InvalidBounds { context: "CDEF skip grid dimensions" })
+    fn derive_cdef_skip_grid(rows: usize, cols: usize, records: &[WienerNsLrTxSkipTransformRecord], values: Vec<u8>, lr: Option<Vec<u8>>) -> ReconResult<(crate::filters::cdef::CdefSkipGrid, Option<WienerNsLrTxSkipGrid>)> => {
+        let invalid = |_| ReconError::InvalidBounds { context: "CDEF skip grid dimensions" };
+        let Some(lr) = lr else {
+            let cells = derive_wienerns_lr_skip_grid(rows, cols, records, values, |r| u8::from(r.skip_flag))?;
+            return Ok((crate::filters::cdef::CdefSkipGrid::new(rows, cols, cells.values, None).map_err(invalid)?, None));
+        };
+        let mut lr = derive_wienerns_lr_skip_grid(rows, cols, records, lr, |r| if r.skip_flag { 1 } else { u8::from(r.empty) << 1 })?;
+        let grid = crate::filters::cdef::CdefSkipGrid::new(rows, cols, values, Some(&lr.values)).map_err(invalid)?;
+        for cell in &mut lr.values { *cell = (*cell).min(1); }
+        Ok((grid, Some(lr)))
     };
     pub fn derive_wienerns_lr_tx_skip_grid_reusing(rows: usize, cols: usize, records: &[WienerNsLrTxSkipTransformRecord], values: Vec<u8>) -> ReconResult<WienerNsLrTxSkipGrid> =>
-        derive_wienerns_lr_skip_grid(rows, cols, records, values, |r| r.skip_flag || r.empty);
+        derive_wienerns_lr_skip_grid(rows, cols, records, values, |r| u8::from(r.skip_flag || r.empty));
 }
 
 #[cfg(test)]
@@ -187,17 +186,17 @@ pub(crate) fn derive_wienerns_lr_tx_skip_grid_retention(
 }
 
 def_fns! {
-    fn derive_wienerns_lr_skip_grid(rows: usize, cols: usize, records: &[WienerNsLrTxSkipTransformRecord], mut values: Vec<u8>, value_of: impl Fn(WienerNsLrTxSkipTransformRecord) -> bool) -> ReconResult<WienerNsLrTxSkipGrid> => {
+    fn derive_wienerns_lr_skip_grid(rows: usize, cols: usize, records: &[WienerNsLrTxSkipTransformRecord], mut values: Vec<u8>, value_of: impl Fn(WienerNsLrTxSkipTransformRecord) -> u8) -> ReconResult<WienerNsLrTxSkipGrid> => {
         let expected = rows.checked_mul(cols).filter(|&n| n > 0).ok_or(ReconError::InvalidBounds { context: "LrTxSkip grid dimensions" })?;
         values.clear();
         values.try_reserve(expected).map_err(|_| ReconError::WorkspaceAllocationFailed { plane: splot_recon::PlaneId::Y, context: "WienerNS LR transform-skip grid" })?;
         values.resize(expected, WIENERNS_LR_TX_SKIP_UNWRITTEN);
         let mut populated = 0usize;
         for &record in records {
-            write_wienerns_lr_tx_skip_record(rows, cols, record, u8::from(value_of(record)), &mut values, &mut populated)?;
+            write_wienerns_lr_tx_skip_record(rows, cols, record, value_of(record), &mut values, &mut populated)?;
         }
         if populated != expected { return Err(ReconError::BufferLengthMismatch { expected, actual: populated }); }
-        WienerNsLrTxSkipGrid::new(rows, cols, values)
+        Ok(WienerNsLrTxSkipGrid { rows, cols, values })
     };
     #[inline(always)]
     fn write_wienerns_lr_tx_skip_record(rows: usize, cols: usize, record: WienerNsLrTxSkipTransformRecord, value: u8, values: &mut [u8], populated: &mut usize) -> ReconResult<()> => {
@@ -205,7 +204,7 @@ def_fns! {
         let (row, col) = (usize::from(record.row), usize::from(record.col));
         if row >= rows || col >= cols { return Err(ReconError::InvalidBounds { context: "LrTxSkip transform record bounds" }); }
         let (start, width) = (row * cols + col, usize::from(record.cols).min(cols - col));
-        let run = (start, cols, (row + usize::from(record.rows)).min(rows) - row);
+        let run = (start, cols, usize::from(record.rows).min(rows - row), width);
         match width {
             1 => write_tx_skip_rows::<1>(values, run, value, populated),
             2 => write_tx_skip_rows::<2>(values, run, value, populated),
@@ -214,64 +213,29 @@ def_fns! {
             16 => write_tx_skip_rows::<16>(values, run, value, populated),
             32 => write_tx_skip_rows::<32>(values, run, value, populated),
             64 => write_tx_skip_rows::<64>(values, run, value, populated),
-            _ => {
-                let mut at = start;
-                for _ in 0..run.2 {
-                    let actual = values.len();
-                    let slots = values.get_mut(at..at + width).ok_or(ReconError::BufferLengthMismatch { expected: at.max(actual).saturating_add(1), actual })?;
-                    write_tx_skip_slots(slots, value, populated)?;
-                    at += cols;
-                }
-                Ok(())
+            _ => write_tx_skip_rows::<0>(values, run, value, populated),
+        }
+    };
+    #[inline(always)]
+    fn write_tx_skip_rows[const N: usize](values: &mut [u8], (start, cols, count, width): (usize, usize, usize, usize), value: u8, populated: &mut usize) -> ReconResult<()> => {
+        let actual = values.len();
+        for row in 0..count {
+            let at = start + row * cols;
+            let slots = values.get_mut(at..at + if N == 0 { width } else { N }).ok_or(ReconError::BufferLengthMismatch { expected: at.max(actual).saturating_add(1), actual })?;
+            if N != 0 && slots == [WIENERNS_LR_TX_SKIP_UNWRITTEN; N] {
+                slots.copy_from_slice(&[value; N]);
+                *populated += N;
+                continue;
+            }
+            for slot in slots {
+                if *slot == WIENERNS_LR_TX_SKIP_UNWRITTEN { *slot = value; *populated += 1; }
+                else if *slot != value { return Err(ReconError::InvalidBounds { context: "LrTxSkip conflicting transform records" }); }
             }
         }
-    };
-    #[inline(always)]
-    fn write_tx_skip_rows[const N: usize](values: &mut [u8], (start, cols, count): (usize, usize, usize), value: u8, populated: &mut usize) -> ReconResult<()> => {
-        let mut at = start;
-        for _ in 0..count {
-            let actual = values.len();
-            let slots = values.get_mut(at..).and_then(<[u8]>::first_chunk_mut::<N>).ok_or_else(|| ReconError::BufferLengthMismatch { expected: at.max(actual).saturating_add(1), actual })?;
-            if *slots == [WIENERNS_LR_TX_SKIP_UNWRITTEN; N] { *slots = [value; N]; *populated += N; } else { write_tx_skip_slots(slots, value, populated)?; }
-            at += cols;
-        }
         Ok(())
-    };
-    #[inline(always)]
-    fn write_tx_skip_slots(slots: &mut [u8], value: u8, populated: &mut usize) -> ReconResult<()> => {
-        if mi_run_is(slots, WIENERNS_LR_TX_SKIP_UNWRITTEN) {
-            crate::support::fill_mi_run(slots, value);
-            *populated += slots.len();
-            return Ok(());
-        }
-        for slot in slots {
-            if *slot == WIENERNS_LR_TX_SKIP_UNWRITTEN { *slot = value; *populated += 1; }
-            else if *slot != value { return Err(ReconError::InvalidBounds { context: "LrTxSkip conflicting transform records" }); }
-        }
-        Ok(())
-    };
-    fn mi_run_is(run: &[u8], value: u8) -> bool => {
-        fn ends<const N: usize>(run: &[u8], value: u8) -> bool { run[..N] == [value; N] && run[run.len() - N..] == [value; N] }
-        match run.len() { 4..=7 => ends::<4>(run, value), 8..=15 => ends::<8>(run, value), 16..=32 => ends::<16>(run, value), _ => run.iter().all(|&s| s == value) }
     };
     pub fn wienerns_lr_source_block_bounds(block: &crate::bitstream::tile_payload::WienerNsLrSourceBlock, subsampling_x: u8, subsampling_y: u8) -> LoopRestorationSourceBounds => LoopRestorationSourceBounds {
         luma_start_x: block.luma_start_x.into(), luma_end_x: block.luma_end_x.into(), luma_start_y: block.luma_start_y.into(), luma_end_y: block.luma_end_y.into(),
         luma_stripe_start_y: block.luma_stripe_start_y.into(), luma_stripe_end_y: block.luma_stripe_end_y.into(), subsampling_x, subsampling_y,
     };
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn mi_run_is_checks_every_slot_of_every_run_length() {
-        for len in 0..=40 {
-            let mut run = vec![7u8; len];
-            assert!(super::mi_run_is(&run, 7), "len {len}");
-            for index in 0..len {
-                run[index] = 6;
-                assert!(!super::mi_run_is(&run, 7), "len {len} index {index}");
-                run[index] = 7;
-            }
-        }
-    }
 }

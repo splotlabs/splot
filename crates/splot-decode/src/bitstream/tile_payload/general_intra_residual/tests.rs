@@ -295,10 +295,10 @@ fn transform_tool_handoff_lossless_fsc_ist_and_cctx_rules() {
     let (mf, _) = lh(&fsc_f, TX_8X8, false, true, 2, None, &PAYLOAD);
     let p_81 = encs! { S::IntraTxTypeSet1 { tx_size_sqr: sqr(TX_8X8) } => 1 };
     eqs! {
-        (m.luma_tx_type, m.intra_ist, n) => (DCT_DCT, None, 0);
+        (m.luma_tx_type, m.tool.ist(), n) => (DCT_DCT, None, 0);
         lh(&lf, TX_8X8, true, true, 2, None, &p_81).0.luma_tx_type => IDTX;
         h_ok(&lf, (1, TX_4X4, false, true, true, 2, true), None, &PAYLOAD).0.luma_tx_type => IDTX;
-        (mf.luma_tx_type, mf.intra_ist) => (IDTX, None);
+        (mf.luma_tx_type, mf.tool.ist()) => (IDTX, None);
     }
     for (f, tx, ec) in [
         (fsc_f, TX_8X8, "active luma transform context"),
@@ -331,7 +331,7 @@ fn transform_tool_handoff_lossless_fsc_ist_and_cctx_rules() {
         most_probable_stx_set: Some(2),
     });
     let p_sec = encs! { S::SecTxType { is_inter: 0, tx_size_sqr: sqr(TX_32X32) } => 1; S::MostProbableStxSet => 2 };
-    eqs! { lhi(TX_32X32, 2, &p_sec).intra_ist => ist12; }
+    eqs! { lhi(TX_32X32, 2, &p_sec).tool.ist() => ist12; }
     let t1 = md_idx_luma_tx_type(TX_8X8, dc, 1).unwrap();
     let t2 = md_idx_luma_tx_type(TX_8X8, dc, 2).unwrap();
     ok! { md_idx_luma_tx_type(TX_8X8, dc, 0).unwrap() == DCT_DCT && t1 != DCT_DCT && t2 != DCT_DCT && t2 != ADST_ADST; }
@@ -349,22 +349,22 @@ fn transform_tool_handoff_lossless_fsc_ist_and_cctx_rules() {
     let ma = lhi(TX_8X8, 5, &p_adst);
     eqs! {
         lh(&plain, TX_8X8, false, false, 2, Some(dc), &p_81).0.luma_tx_type => t1;
-        (m2.luma_tx_type, m2.intra_ist) => (t2, None); (mr.luma_tx_type, mr.intra_ist) => (ADST_ADST, None);
-        (ma.luma_tx_type, ma.intra_ist) => (ADST_ADST, ist12);
+        (m2.luma_tx_type, m2.tool.ist()) => (t2, None); (mr.luma_tx_type, mr.tool.ist()) => (ADST_ADST, None);
+        (ma.luma_tx_type, ma.tool.ist()) => (ADST_ADST, ist12);
     }
     let cp = encs! { S::CctxType => 1 };
     let (lf_c, cf) = (facts_t(false, true, true), facts_t(false, true, false));
     let (mc, nc) = h_ok(&lf_c, (1, TX_8X8, false, true, false, 2, true), None, &cp);
-    eqs! { (mc.cctx_type, nc) => (None, 0); }
+    eqs! { (mc.tool.cctx(), nc) => (None, 0); }
     for (inter, eob) in [(false, 2), (true, 1)] {
         for (cok, ec, en) in [(false, None, 0), (true, Some(1), 1)] {
             let (m, n) = h_ok(&cf, (1, TX_32X32, inter, false, false, eob, cok), None, &cp);
-            eqs! { (m.cctx_type, n) => (ec, en); }
+            eqs! { (m.tool.cctx(), n) => (ec, en); }
         }
         for ct in [0u8, 1] {
             let p = encs! { S::CctxType => ct };
             let (m, _) = h_ok(&cf, (1, TX_8X8, inter, false, false, eob, true), None, &p);
-            assert_eq!(m.cctx_type, Some(usize::from(ct)));
+            assert_eq!(m.tool.cctx(), Some(ct));
         }
     }
     for (inter, w, h, exp) in GEOM {
@@ -433,7 +433,7 @@ fn tx_type_tables_ist_domains_and_staged_configs() {
     check_stx(DCT_DCT, &INV_MOST_PROBABLE_STX_MAPPING);
     check_stx(ADST_ADST, &INV_MOST_PROBABLE_STX_MAPPING_ADST);
     let mut bad_ist = cblk(2, 16, DCT_DCT);
-    bad_ist.intra_ist = Some(IntraIstSyntax {
+    bad_ist.tool = TransformTool::Ist(IntraIstSyntax {
         sec_tx_type: 1,
         most_probable_stx_set: Some(0),
     });
@@ -491,11 +491,7 @@ fn tx_type_tables_ist_domains_and_staged_configs() {
     let (lf, base) = (facts_t(true, false, true), facts_t(false, false, false));
     let t1 = md_idx_luma_tx_type(TX_8X8, dc_ctx(), 1).unwrap();
     let bcfg = |f: &TileCoeffFrameFacts, p, col, ll, luma_tx_type| {
-        let md = TransformToolResidualMetadata {
-            luma_tx_type,
-            ..Default::default()
-        };
-        staged_transform_tool_lossless_base_config(f, p, 0, 0, col, ll, md)
+        staged_transform_tool_lossless_base_config(f, p, 0, 0, col, ll, luma_tx_type)
     };
     assert_eq!(bcfg(&base, 0, DCT_DCT, false, t1).luma_tx_type, t1);
     for (plane, tx_size, inter, col, ltx) in LL_CASES {
@@ -527,13 +523,13 @@ fn secondary_scan_prefix_fsc_tcq_cctx_qm_and_compact_tails() {
     let packed = std::array::from_fn::<_, IST_8X8_HEIGHT, _>(|i| (i as i32 * 11 + 28) % 29 - 14);
     let scan = splot_recon::coefficient_scan_slice(32, 32, splot_recon::tx_class(DCT_DCT)).unwrap();
     let pred = [128u8; 1024];
-    let ist0 = Some(IntraIstSyntax {
+    let ist0 = TransformTool::Ist(IntraIstSyntax {
         sec_tx_type: 1,
         most_probable_stx_set: Some(0),
     });
     let rec_ist = |vals: &[i32], scan_order, eob| {
-        let mut blk = LumaCoeffBlock::empty(DCT_DCT, false);
-        (blk.eob, blk.scan_order, blk.intra_ist) = (eob, scan_order, ist0);
+        let mut blk = LumaCoeffBlock::new(DCT_DCT, false, false, scan_order, ist0);
+        blk.eob = eob;
         let blk = blk.with_span(0..vals.len(), 1024).unwrap();
         let sp = (180, PlaneId::Y, 5, 5, false, Some(dc_ctx()), BD8);
         rec(blk.view(vals), &pred, sp).unwrap()
@@ -555,15 +551,15 @@ fn secondary_scan_prefix_fsc_tcq_cctx_qm_and_compact_tails() {
     }
     let q_fsc = [0, 0, 0, 3, 0, 0, 2, 9, 0, 0, 0, 6, 0, 0, 0, 6];
     for (use_tcq, exp) in FSC_CASES {
-        let mut blk = cblk(16, 16, IDTX);
-        blk.use_tcq = use_tcq;
+        let mut blk = LumaCoeffBlock::new(IDTX, false, use_tcq, false, TransformTool::None);
+        (blk.eob, blk.quant_len) = (16, 16);
         let sp = (78, PlaneId::Y, 2, 2, true, None, BD8);
         let out = rec(blk.view(&q_fsc), &P_FSC, sp).unwrap();
         assert_eq!(out, exp);
     }
     let q_u = [-2, -1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
     let mut u_blk = cblk(7, 16, DCT_ADST);
-    u_blk.cctx_type = Some(5);
+    u_blk.tool = TransformTool::Cctx(5);
     let v_blk = LumaCoeffBlock::empty(DCT_DCT, false);
     let blocks = [u_blk.view(&q_u), v_blk.view(&[])];
     let [u, v] = crate::test_support::with_auto_backend!(be => {
