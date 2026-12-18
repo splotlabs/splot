@@ -8,14 +8,14 @@ use std::sync::Arc;
 
 use super::{
     MotionFieldLayout, STORED_EMPTY, StoredTemporalCell, TemporalMotionBlock, TemporalMotionField,
-    TemporalMotionFieldMetadata, TemporalMotionRows, record_motion_cells,
+    TemporalMotionRows, record_motion_cells,
 };
 
 pub_structs! {
     /// One full-width source superblock row of temporal motion.
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub struct TemporalMotionBand {
-        pub(super) layout: MotionFieldLayout, pub(super) metadata: TemporalMotionFieldMetadata,
+        pub(super) layout: MotionFieldLayout,
         pub(super) row_base8: usize, pub(super) cells: BandCells,
     }
 }
@@ -64,19 +64,19 @@ impl TemporalMotionBand {
         pub(crate) fn is_field_view(&self) -> bool => matches!(self.cells, BandCells::Shared(_, _));
         pub(crate) fn is_exclusive(&mut self) -> bool => self.cells.owned_mut().is_some();
 
-        pub(crate) fn reset(&mut self, layout: MotionFieldLayout, metadata: &TemporalMotionFieldMetadata, index: usize) -> crate::Result<()> => {
+        pub(crate) fn reset(&mut self, layout: MotionFieldLayout, index: usize) -> crate::Result<()> => {
             let err = || crate::DecodeHeaderStateError::InvalidInterTemporalMotionState;
             let cells = self.cells.owned_mut().ok_or_else(err)?;
             let count = layout.width8().checked_mul(layout.rows8(index).len()).ok_or_else(err)?;
             cells.clear();
             cells.try_reserve_exact(count).map_err(|_| splot_recon::ReconError::WorkspaceAllocationFailed { plane: splot_recon::PlaneId::Y, context: "inter reference motion band" })?;
             cells.resize(count, STORED_EMPTY);
-            (self.layout, self.metadata, self.row_base8) = (layout, metadata.clone(), layout.rows8(index).start);
+            (self.layout, self.row_base8) = (layout, layout.rows8(index).start);
             Ok(())
         };
 
-        pub(crate) fn vacant(layout: MotionFieldLayout, metadata: &TemporalMotionFieldMetadata) -> Self => Self {
-            layout, metadata: metadata.clone(), row_base8: 0, cells: BandCells::Owned(Vec::new()),
+        pub(crate) fn vacant(layout: MotionFieldLayout) -> Self => Self {
+            layout, row_base8: 0, cells: BandCells::Owned(Vec::new()),
         };
 
         pub(crate) fn into_shared(mut self) -> Self => {

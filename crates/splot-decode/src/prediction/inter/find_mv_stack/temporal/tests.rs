@@ -45,9 +45,9 @@ helpers! {
             });
         }
     }
-    fn ready_band(layout: MotionFieldLayout, meta: &TemporalMotionFieldMetadata, idx: usize) -> TemporalMotionBand {
-        let mut band = TemporalMotionBand::vacant(layout, meta);
-        band.reset(layout, meta, idx).unwrap();
+    fn ready_band(layout: MotionFieldLayout, idx: usize) -> TemporalMotionBand {
+        let mut band = TemporalMotionBand::vacant(layout);
+        band.reset(layout, idx).unwrap();
         band
     }
     fn project_empty_band(plan: &TemporalBandPlan, ctx: &TemporalMvContext, idx: usize) -> Result<(), crate::DecodeError> {
@@ -229,7 +229,7 @@ test_fns! {
         assert_ne!(expected[0].2, expected[2].2);
 
         let layout = MotionFieldLayout::new(32, 32, 16).unwrap();
-        let mut band = ready_band(layout, &field.metadata(), 1);
+        let mut band = ready_band(layout, 1);
         band.record_blocks(&warped(15)).unwrap();
         for (x8, col) in [(2, 5), (3, 7)] {
             assert_eq!(TemporalMotionCell::load(band.row(8).unwrap()[x8]).mvs[0], compress_tmvp_mv(warp_sub_mv_at(params, 15, 5, 17, col)));
@@ -255,23 +255,23 @@ test_fns! {
         first.record_blocks(&[marked, clear]).unwrap();
         assert_eq!(first.row(0).unwrap().as_ptr(), addr);
 
-        let (l40, empty_meta) = (MotionFieldLayout::new(40, 8, 16).unwrap(), TemporalMotionField::empty().metadata());
-        let mut b40 = ready_band(l40, &empty_meta, 0).into_shared();
+        let l40 = MotionFieldLayout::new(40, 8, 16).unwrap();
+        let mut b40 = ready_band(l40, 0).into_shared();
         let a40 = b40.row(0).unwrap().as_ptr();
         for _ in 0..64 {
             let reader = b40.clone();
-            assert!(b40.reset(l40, &empty_meta, 0).is_err());
+            assert!(b40.reset(l40, 0).is_err());
             drop(reader);
-            b40.reset(l40, &empty_meta, 0).unwrap();
+            b40.reset(l40, 0).unwrap();
             assert_eq!(b40.row(0).unwrap().as_ptr(), a40);
         }
 
-        let (l16, m16) = (MotionFieldLayout::new(16, 16, 16).unwrap(), tmv_field(16, 16, &[Some(2)]).metadata());
-        let mut b16 = ready_band(l16, &m16, 0);
+        let l16 = MotionFieldLayout::new(16, 16, 16).unwrap();
+        let mut b16 = ready_band(l16, 0);
         b16.record_blocks(&[tmv_block((0, 0, 16, 16), tmv_refs(4, [Some(2), None], &[Some(2)]), [mv(8, -12), MotionVector::ZERO])]).unwrap();
         assert!(b16.cells.cells().iter().all(|&c| c != STORED_EMPTY));
         b16 = b16.into_shared();
-        b16.reset(l16, &m16, 0).unwrap();
+        b16.reset(l16, 0).unwrap();
         assert!(b16.cells.cells().len() == 64 && b16.cells.cells().iter().all(|&c| c == STORED_EMPTY));
 
         assert_eq!(*reference_order_hints(&[0, 1, 2, 3], &ref_state(&[true, false, true, true], &[8, 9, 12, u32::MAX])), [Some(8), None, Some(12), None]);
@@ -318,7 +318,7 @@ test_fns! {
         }
 
         let (mr, mc) = (32, 32);
-        let (lay, m32) = (MotionFieldLayout::new(mr, mc, 16).unwrap(), tmv_field(mr, mc, &hints).metadata());
+        let lay = MotionFieldLayout::new(mr, mc, 16).unwrap();
         for seed in 1..=6u64 {
             let mut st = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
             let mut next = |b: u32| xorshift(&mut st, u64::from(b)) as usize;
@@ -342,7 +342,7 @@ test_fns! {
             f2.record_blocks(&kept);
             assert_eq!(f1.contiguous_cells(), f2.contiguous_cells());
             for bi in 0..lay.band_count() {
-                let (mut band_a, mut bb) = (ready_band(lay, &m32, bi), ready_band(lay, &m32, bi));
+                let (mut band_a, mut bb) = (ready_band(lay, bi), ready_band(lay, bi));
                 band_a.record_blocks(&every).unwrap();
                 bb.record_blocks(&kept).unwrap();
                 assert_eq!(band_a.cells.cells(), bb.cells.cells());
@@ -594,7 +594,7 @@ test_fns! {
         let metas = [Some(s0.metadata()), Some(s1.metadata())];
         let mut gc = TemporalMvContext::empty();
         let gplan = begin_banded(&mut gc, l_gate, 2, false, &[0, 1], &ref_state(&[true, true], &[3, 1]), (&metas, &[Some(l_gate), Some(l_gate)]));
-        let handles = [s0, s1].map(|f| { let h = MotionFieldHandle::pending_with_layout(l_gate); h.begin_bands(&f.metadata()).unwrap(); Some(h) });
+        let handles = [s0, s1].map(|f| { let h = MotionFieldHandle::pending_with_layout(l_gate); h.begin_bands(f.metadata()).unwrap(); Some(h) });
         let reads: Vec<_> = gplan.requirements(1).collect();
         assert!(!reads.is_empty() && reads.iter().all(|&(_, r)| r == 1));
         for nb in [0, 2, 3] { for h in handles.iter().flatten() { h.publish_builder_band(nb); } }

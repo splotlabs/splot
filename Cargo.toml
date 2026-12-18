@@ -105,6 +105,7 @@ panic = "abort"
 # CI correctness builds keep release runtime settings and parallelize code generation.
 [profile.ci-release]
 inherits = "release"
+incremental = true
 lto = "off"
 codegen-units = 16
 

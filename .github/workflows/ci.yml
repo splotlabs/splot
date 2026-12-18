@@ -12,7 +12,6 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: "0"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -92,8 +91,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: $/.github/actions/setup-rust
-        with:
-          save: "true"
       # Omit debug information in codec test builds. Keep overflow checks and debug assertions.
       - &test-profile
         name: Configure the test build
@@ -124,8 +121,6 @@ jobs:
       - uses: $/.github/actions/setup-rust
         with:
           components: clippy
-          scope: generic-x86
-          save: "true"
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
@@ -158,7 +153,7 @@ jobs:
       - *checkout
       - uses: $/.github/actions/setup-rust
         with:
-          scope: ${{ matrix.profile == 'test' && 'dev' || 'ci-release' }}
+          variant: ${{ matrix.profile }}
 
       - *test-profile
       - name: Build encoder tests
@@ -232,10 +227,6 @@ jobs:
     steps:
       - *checkout
       - uses: $/.github/actions/setup-rust
-        with:
-          scope: decode-release
-          incremental: "true"
-          save: "true"
 
       - run: cargo test -p splot-decode --profile ci-release --lib --locked
 
@@ -244,9 +235,6 @@ jobs:
     steps:
       - *checkout
       - uses: $/.github/actions/setup-rust
-        with:
-          scope: ci-release
-          save: "true"
       - run: cargo build --profile ci-release -p splot-cli --locked
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -428,38 +416,16 @@ jobs:
     steps:
       - *checkout
 
-      - name: Install nightly toolchain
-        run: rustup toolchain install nightly --profile minimal
-
       - name: Install cargo-fuzz
         uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
         with:
           tool: cargo-fuzz
 
-      # Only refresh this group's cache when one of its local packages changes.
-      - name: Identify the toolchain and source trees for this group
-        id: inputs
-        shell: bash
-        run: |
-          tools=$({
-            rustc +nightly -vV
-            cargo +nightly fuzz --version
-            git rev-parse HEAD:fuzz/Cargo.lock HEAD:Cargo.toml HEAD:.cargo
-          } | sha256sum)
-          sources=$(cargo +nightly metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml \
-            --no-default-features --features "$FEATURES" |
-            jq -j '.packages[] | select(.source == null) | (.manifest_path | rtrimstr("/Cargo.toml")), "\u0000"' |
-            xargs -0 git ls-tree HEAD -- | sha256sum)
-          echo "prefix=fuzz-${FEATURES//,/-}-${tools%% *}-" >> "$GITHUB_OUTPUT"
-          echo "sources=${sources%% *}" >> "$GITHUB_OUTPUT"
-
-      - name: Restore instrumented binaries and Cargo fingerprints
-        id: fuzz-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: $/.github/actions/setup-rust
         with:
-          path: fuzz/target
-          key: ${{ steps.inputs.outputs.prefix }}${{ steps.inputs.outputs.sources }}
-          restore-keys: ${{ steps.inputs.outputs.prefix }}
+          channel: nightly
+          variant: ${{ matrix.features }}
+          paths: fuzz/target
 
       # Always let Cargo check the inputs. A fresh checkout changes source timestamps.
       # Force GNU: AddressSanitizer cannot link the static musl default.
@@ -486,13 +452,6 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
-
-      - name: Save the fuzz build on main
-        if: github.ref == 'refs/heads/main' && steps.fuzz-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: fuzz/target
-          key: ${{ steps.fuzz-cache.outputs.cache-primary-key }}
 
   # Keep two targets per runner so each target gets the full smoke budget.
   fuzz:
@@ -570,8 +529,6 @@ jobs:
       - uses: $/.github/actions/setup-rust
         with:
           components: llvm-tools-preview
-          scope: coverage
-          save: "true"
 
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
@@ -605,8 +562,6 @@ jobs:
     steps:
       - *checkout
       - uses: $/.github/actions/setup-rust
-        with:
-          scope: release
       - run: cargo xtask check-binary-size --artifact capi
 
   perf:
@@ -618,9 +573,6 @@ jobs:
     steps:
       - *full-checkout
       - uses: $/.github/actions/setup-rust
-        with:
-          scope: release
-          save: "true"
 
       # The gates below reuse the release CLI built by the size check.
       - name: Build the release CLI and check its size
