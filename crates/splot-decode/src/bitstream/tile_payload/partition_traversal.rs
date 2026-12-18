@@ -175,6 +175,12 @@ impl TilePartitionFrameFacts {
         }
     }
     pub_getters! {
+        "Collocated luma state for separate partition trees."
+        fn intra_facts(&self, rows: core::ops::Range<usize>, cols: core::ops::Range<usize>) -> Result<TileIntraFactsState, TileIntraFactsStateError> => {
+            let enabled = if self.frame_is_intra { self.enable_sdp } else { self.enable_extended_sdp };
+            if enabled || rows.is_empty() || cols.is_empty() { TileIntraFactsState::new_for_tile(rows, cols, self.sb_size.num_4x4_wide().max(1)) }
+            else { Ok(TileIntraFactsState::disabled()) }
+        };
         "Superblock size." #[must_use] const fn sb_size(&self) -> BlockSize => self.sb_size;
         "Frame height in 4x4 units." #[must_use] const fn mi_rows(&self) -> usize => self.mi_rows;
         "Frame width in 4x4 units." #[must_use] const fn mi_cols(&self) -> usize => self.mi_cols;
