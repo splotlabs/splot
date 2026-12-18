@@ -121,7 +121,7 @@ fn plans_shapes_bounds_and_invariants() {
     }
     assert!(splot_recon::tx_size_index(7, 7).is_err() && splot_recon::tx_size_index(8, 8).is_err());
     let max_plane_bytes = if cfg!(feature = "block-evidence") { 120 } else { 88 };
-    assert!(core::mem::size_of::<ParsedResidualPlane>() <= max_plane_bytes && !core::mem::needs_drop::<ParsedResidualPlane>() && !core::mem::needs_drop::<ParsedTransformUnit>());
+    assert!(core::mem::size_of::<ParsedResidualPlane>() <= max_plane_bytes && !core::mem::needs_drop::<ParsedResidualPlane>() && !core::mem::needs_drop::<PositionedLumaCoeffBlock>());
 }
 
 #[test]
@@ -172,6 +172,14 @@ fn deblock_recorder_and_chroma_ref_and_chunk_ordering() {
     assert_eq!(coords(&p_ll), [(Pl::Y, 0, 0), (Pl::U, 0, 0), (Pl::Y, 64, 0), (Pl::U, 32, 0)]);
 }
 
+fn reconstruct(bc: BlockCtx, ws: &mut CurrentFrameWorkspace<u8>, bd: &mut TileBlockDecodedState, plane: ResidualPlanePlan, kind: ParsedResidualPlaneKind, units: &[PositionedLumaCoeffBlock], maps: &[u8]) -> Result<(), GeneralIntraResidualError> {
+    let mut step = reconstruct_dispatch::ReconStep {
+        backend: crate::test_support::test_backend(), frame: bc.frame(), scratch: &mut GeneralIntraReconScratch::default(), workspace: ws,
+        qindex: 0, intra_edge: IntraEdgeCtx { enable_ibp: false, enable_intra_edge_filter: false, above_smooth: false, left_smooth: false, chroma_above_smooth: false, chroma_left_smooth: false }, luma_context: LumaTransformTypeContext::new(IntraYMode::Dc, 0),
+    };
+    ParsedResidualPlane { plane, kind }.reconstruct(&mut step, bd, &[], units, maps)
+}
+
 #[test]
 fn mrl_directional_and_palette_unit_replanning() {
     let c = ctx_full((32, 0, 16, 32), (64, 64), B10, ChromaFormatIdc::Yuv420);
@@ -202,12 +210,13 @@ fn mrl_directional_and_palette_unit_replanning() {
     assert_eq!(cu.transform_unit_plan(&pos_blk(cu.x, cu.y, TX_4X4 as u8)).unwrap().unit_directional_replan(dc_lc), Rrp::ChromaOneSided(67, None));
 
     let palette = LumaPalette::from_size_symbol(Symbol::new(2), [16, 64, 128, 240, 0, 0, 0, 0]);
-    let pp_ctx = bctx(2, 3, 16, 16, B10);
+    let pp_ctx = bctx(2, 3, 16, 16, B8);
     let plane = y_plane_of(pp_ctx, Rlp::Palette { palette, use_tcq: false });
     let (pw, ph) = (1usize << plane.tx.width_log2(), 1usize << plane.tx.height_log2());
-    let parent_map: Vec<u8> = (0..pw * ph).map(|i| (i % 251) as u8).collect();
+    let mut ws = new_general_intra_workspace::<u8>(128, 128, B8, PixelFormat::Yuv420).unwrap();
+    let mut bd = TileBlockDecodedState::new(3, 1, 1, 32, 32, 32).unwrap();
     let mut maps = vec![255; 16];
-    maps.extend_from_slice(&parent_map);
+    maps.extend((0..pw * ph).map(|i| ((i % pw + i / pw) % 4) as u8));
     let parent = core::num::NonZeroU32::new(17);
     for tx_size in 0..TX_WIDTH_LOG2.len() {
         let (lw, lh) = tx_size_log2(tx_size).unwrap();
@@ -216,14 +225,22 @@ fn mrl_directional_and_palette_unit_replanning() {
         let coeff = pos_blk(plane.x + lx as u32, plane.y + ly as u32, tx_size as u8);
         let unit = plane.transform_unit_plan(&coeff).unwrap();
         assert_eq!(unit.reconstruction, plane.reconstruction);
-        let off = plane.palette_color_map_for_unit(&mut maps, parent, &coeff).unwrap();
-        let exp: Vec<u8> = (0..h).flat_map(|r| parent_map[(ly + r) * pw + lx..][..w].iter().copied()).collect();
-        assert_eq!(unit.palette_color_map(&maps, off).unwrap().unwrap(), exp);
+        let kind = ParsedResidualPlaneKind::Units { range: 0..1, palette_color_map: parent };
+        reconstruct(pp_ctx, &mut ws, &mut bd, plane, kind, &[coeff], &maps).unwrap();
+        for row in 0..h {
+            for col in 0..w {
+                let index = maps[16 + (ly + row) * pw + lx + col];
+                assert_eq!(ws.reconstructed_sample(Pl::Y, unit.x as usize + col, unit.y as usize + row), Ok(palette.colors()[index as usize] as u8));
+            }
+        }
     }
+    maps[16] = 4;
+    let kind = ParsedResidualPlaneKind::Units { range: 0..1, palette_color_map: parent };
+    assert!(matches!(reconstruct(pp_ctx, &mut ws, &mut bd, plane, kind, &[pos_blk(plane.x, plane.y, 0)], &maps), Err(GeneralIntraResidualError::PaletteColorIndex { color_index: 4, .. })));
     let (px, py) = (plane.x as usize, plane.y as usize);
-    let mut pmap = vec![3; pw * ph];
+    assert!(plane.palette_color_map(&maps[..maps.len() - 1], parent).is_err());
     for (x, y, exp_ctx) in [(px - 1, py, "palette transform X origin"), (px, py - 1, "palette transform Y origin"), (px + pw, py, "palette transform extent")] {
-        let r = plane.palette_color_map_for_unit(&mut pmap, core::num::NonZeroU32::new(1), &pos_blk(x as u32, y as u32, 0));
+        let r = plane.palette_unit_origin(&plane.transform_unit_plan(&pos_blk(x as u32, y as u32, 0)).unwrap());
         assert!(matches!(r, Err(GeneralIntraResidualError::InvalidReconstructionState { context }) if context == exp_ctx));
     }
 
@@ -237,22 +254,14 @@ fn mrl_directional_and_palette_unit_replanning() {
 fn lossless_chroma_units_publication_clipped_partition_and_tile_top_masking() {
     let u_plane = plane_of(&dc_planes(bctx(0, 0, 4, 4, B8), Some(dc_uv()), false, true), Pl::U).unwrap();
     let y_plane = y_plane_of(bctx(0, 0, 16, 16, B8), Rlp::Dc { use_tcq: false });
-    let unit = |x| ParsedTransformUnit { block: pos_blk(x, 0, 0), palette_color_map: None };
     let split = |plan: ResidualPlanePlan, count: u32| {
-        let units: Vec<_> = (0..count).map(unit).collect();
-        plan.units_by_plane(&units).map(|(id, units)| (id, units.iter().map(|u| u.block.x).collect::<Vec<_>>())).collect::<Vec<_>>()
+        let units: Vec<_> = (0..count).map(|x| pos_blk(x, 0, 0)).collect();
+        plan.units_by_plane(&units).map(|(id, units)| (id, units.iter().map(|u| u.x).collect::<Vec<_>>())).collect::<Vec<_>>()
     };
     assert_eq!(split(u_plane, 4), [(Pl::U, vec![0, 1]), (Pl::V, vec![2, 3])]);
     assert_eq!(split(y_plane, 3), [(Pl::Y, vec![0, 1, 2])]);
     assert!(split(u_plane, 0).is_empty());
 
-    let reconstruct = |bc: BlockCtx, ws: &mut CurrentFrameWorkspace<u8>, bd: &mut TileBlockDecodedState, plane, kind, units: &[ParsedTransformUnit]| {
-        let mut step = reconstruct_dispatch::ReconStep {
-            backend: crate::test_support::test_backend(), frame: bc.frame(), scratch: &mut GeneralIntraReconScratch::default(), workspace: ws,
-            qindex: 0, intra_edge: IntraEdgeCtx { enable_ibp: false, enable_intra_edge_filter: false, above_smooth: false, left_smooth: false, chroma_above_smooth: false, chroma_left_smooth: false }, luma_context: LumaTransformTypeContext::new(IntraYMode::Dc, 0),
-        };
-        ParsedResidualPlane { plane, kind }.reconstruct(&mut step, bd, &[], units, &[]).unwrap();
-    };
     let plain = || ParsedResidualPlaneKind::Luma { coeffs: empty_coeffs(), palette_color_map: None };
     let mut bd = TileBlockDecodedState::new(3, 1, 1, 32, 32, 32).unwrap();
     bd.clear_superblock(0, 0);
@@ -261,7 +270,7 @@ fn lossless_chroma_units_publication_clipped_partition_and_tile_top_masking() {
     for (width, expected) in [(16, 0), (32, 16)] {
         let ctx = bctx(0, 32 - width, width, 16, B8);
         let chunk = *dc_planes(ctx, None, false, false).last().unwrap();
-        reconstruct(ctx, &mut frame, &mut bd, chunk, plain(), &[]);
+        reconstruct(ctx, &mut frame, &mut bd, chunk, plain(), &[], &[]).unwrap();
         assert_eq!(later.neighbours(Pl::Y, Some(&bd)).num_above_right(), expected);
     }
 
@@ -275,7 +284,7 @@ fn lossless_chroma_units_publication_clipped_partition_and_tile_top_masking() {
     };
     for (x, y) in [(32, 32), (64, 32), (32, 64), (64, 64)] {
         if x < 64 && y < 64 {
-            plane.retain_luma_unit(pos_blk(x, y, tx32 as u8), None, &mut deblock, &mut units, &mut Vec::new()).unwrap();
+            plane_execution::retain_unit(&mut units, &mut deblock, Pl::Y, pos_blk(x, y, tx32 as u8), tx_size_log2(tx32).unwrap());
         }
     }
     assert_eq!((units.len(), d_blocks.len(), skips.len()), (1, 1, 1));
@@ -289,7 +298,7 @@ fn lossless_chroma_units_publication_clipped_partition_and_tile_top_masking() {
     decoded.clear_superblock(0, 0);
     exp_decoded.clear_superblock(0, 0);
     exp_decoded.set_transform(0, 32, 32, 8, 8);
-    reconstruct(bc, &mut ws, &mut decoded, plane, ParsedResidualPlaneKind::PartitionedLuma(0..1), &units);
+    reconstruct(bc, &mut ws, &mut decoded, plane, ParsedResidualPlaneKind::Units { range: 0..1, palette_color_map: None }, &units, &[]).unwrap();
     assert_eq!(decoded, exp_decoded);
     assert_eq!((ws.reconstructed_sample(Pl::Y, 32, 32), ws.reconstructed_sample(Pl::Y, 63, 63), ws.reconstructed_sample(Pl::Y, 64, 32)), (Ok(128), Ok(128), Ok(0)));
 
@@ -300,7 +309,7 @@ fn lossless_chroma_units_publication_clipped_partition_and_tile_top_masking() {
         let left: Vec<u8> = [40u8, 45, 50, 55, 60, 65, 70, 75].into_iter().flat_map(|v| [v; 4]).collect();
         write_y(&mut tws, 4, 8, 2, 3, &left);
         let mut tbd = TileBlockDecodedState::new(3, 1, 1, 16, 16, 16).unwrap();
-        reconstruct(tc, &mut tws, &mut tbd, y_plane_of(tc, luma_plan), plain(), &[]);
+        reconstruct(tc, &mut tws, &mut tbd, y_plane_of(tc, luma_plan), plain(), &[], &[]).unwrap();
         (0..8).flat_map(|r| (0..8).map(move |c| (r, c))).map(|(r, c)| tws.reconstructed_sample(Pl::Y, 8 + c, 8 + r).unwrap()).collect()
     };
     let sm_v = Rlp::Smooth { mode: IntraSmoothMode::SmoothVertical, use_tcq: false };

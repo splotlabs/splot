@@ -159,7 +159,7 @@ def_fns! {
 
     #[cfg(feature = "block-evidence")]
     #[inline]
-    fn record_pred_evidence[T: ReconSample](target: BlockTarget, eob: u16, samples: &[T], stride: usize) => {
+    pub(crate) fn record_pred_evidence[T: ReconSample](target: BlockTarget, eob: u16, samples: &[T], stride: usize) => {
         if let Some(rect) = stages::block_rect(target.x, target.y, target.size) {
             stages::transform_samples(DecodeStage::Prediction, target.plane_id, Some(rect), true, |px, py| samples.get(py * stride + px).map(|val| i32::from(val.to_u16())));
             if eob == 0 { stages::skip_residual(target.plane_id, Some(rect)); }
@@ -273,16 +273,15 @@ def_fns! {
         })
     };
 
-    pub(crate) fn reconstruct_luma_palette_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, block: CoeffBlock<'_>, tg: BlockTarget, palette: LumaPalette, color_map: &[u8]) -> Res => {
-        let expected = tg.size.sample_count();
-        if color_map.len() != expected { return Err(GeneralIntraResidualError::PredictionLength { expected, actual: color_map.len() }); }
-        let mut pred = ws.take_intra_prediction_buffer(ScratchBuf::Primary, PlaneId::Y, expected)?;
-        let fill = sr::predict_intra_palette_into_with(be, ws.kernels(), &palette.colors(), color_map, &mut pred).map_err(GeneralIntraResidualError::from).and_then(|max_idx| {
+    pub(crate) fn with_palette_prediction[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, palette: LumaPalette, map: &[u8], write: impl FnOnce(&mut CurrentFrameWorkspace<T>, &[T]) -> Res) -> Res => {
+        let mut pred = ws.take_intra_prediction_buffer(ScratchBuf::Primary, PlaneId::Y, map.len())?;
+        let result = sr::predict_intra_palette_into_with(be, ws.kernels(), &palette.colors(), map, &mut pred).map_err(GeneralIntraResidualError::from).and_then(|max_idx| {
             let idx = usize::from(max_idx);
-            if idx < palette.size() { Ok(()) } else { Err(GeneralIntraResidualError::PaletteColorIndex { color_index: idx, palette_size: palette.size() }) }
+            if idx >= palette.size() { return Err(GeneralIntraResidualError::PaletteColorIndex { color_index: idx, palette_size: palette.size() }); }
+            write(ws, &pred)
         });
-        if let Err(err) = fill { ws.recycle_intra_prediction_buffer(ScratchBuf::Primary, pred); return Err(err); }
-        write_intra_prediction_block(be, ws, block, pred, tg)
+        ws.recycle_intra_prediction_buffer(ScratchBuf::Primary, pred);
+        result
     };
 
     pub(crate) fn reconstruct_smooth_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, block: CoeffBlock<'_>, tg: BlockTarget, mode: IntraSmoothMode, (num4_above_right, num4_below_left): (usize, usize), av: IntraEdgeAvailability) -> Res => {

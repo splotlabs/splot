@@ -24,7 +24,7 @@ pub(crate) use plane_execution::{
     LeafResidualFacts, ResidualParseError, ResidualPlaneArena, tx_size_log2,
 };
 #[cfg(test)]
-use plane_execution::{ParsedResidualPlane, ParsedResidualPlaneKind, ParsedTransformUnit};
+use plane_execution::{ParsedResidualPlane, ParsedResidualPlaneKind};
 pub use reconstruct_dispatch::ReconStep;
 #[cfg(test)]
 use splot_core::tables::conversion::TX_WIDTH_LOG2;

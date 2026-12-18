@@ -8,11 +8,10 @@ use core::num::NonZeroU32;
 use splot_core::symbol::SymbolDecoder;
 
 use crate::bitstream::tile_payload::{
-    DecodeTileWorkUnit, GeneralIntraResidualError, PALETTE_MAX_SIZE, PositionedLumaCoeffBlock,
-    TileCdfSelector,
+    DecodeTileWorkUnit, GeneralIntraResidualError, PALETTE_MAX_SIZE, TileCdfSelector,
 };
 
-use super::{LumaPalette, ResidualPlaneArena, ResidualPlanePlan, tx_size_log2};
+use super::{LumaPalette, ResidualPlaneArena, ResidualPlanePlan};
 use crate::tile::block_context::{BlockRect, FrameTileCtx};
 
 #[cfg(test)]
@@ -35,20 +34,12 @@ impl ResidualPlanePlan {
             let (start, samples) = (offset.get() as usize - 1, 1 << (self.tx.width_log2() + self.tx.height_log2()));
             maps.get(start..start.saturating_add(samples)).map(Some).ok_or(bad_state("palette color map extent"))
         };
-        pub(super) fn palette_color_map_for_unit(&self, maps: &mut Vec<u8>, parent: Option<NonZeroU32>, block: &PositionedLumaCoeffBlock) -> Result<Option<NonZeroU32>, GeneralIntraResidualError> => {
-            let Some(parent) = parent else { return Ok(None); };
-            let (start, pw, ph) = (parent.get() as usize - 1, 1usize << self.tx.width_log2(), 1usize << self.tx.height_log2());
-            self.palette_color_map(maps, Some(parent))?;
-            let (lw, lh) = tx_size_log2(usize::from(block.tx_size))?;
-            let (uw, uh) = (1usize << lw, 1usize << lh);
-            let lx = (block.x as usize).checked_sub(self.x as usize).ok_or(bad_state("palette transform X origin"))?;
-            let ly = (block.y as usize).checked_sub(self.y as usize).ok_or(bad_state("palette transform Y origin"))?;
-            if lx + uw > pw || ly + uh > ph { return Err(bad_state("palette transform extent")); }
-            let first = start + ly * pw + lx;
-            if pw == uw { return palette_offset(first).map(Some); }
-            let offset = palette_offset(maps.len())?;
-            for row in 0..uh { let from = first + row * pw; maps.extend_from_within(from..from + uw); }
-            Ok(Some(offset))
+        pub(super) fn palette_unit_origin(&self, unit: &Self) -> Result<(usize, usize), GeneralIntraResidualError> => {
+            let (pw, ph) = (1usize << self.tx.width_log2(), 1usize << self.tx.height_log2());
+            let lx = (unit.x as usize).checked_sub(self.x as usize).ok_or(bad_state("palette transform X origin"))?;
+            let ly = (unit.y as usize).checked_sub(self.y as usize).ok_or(bad_state("palette transform Y origin"))?;
+            if lx + unit.tx.width4() * 4 > pw || ly + unit.tx.height4() * 4 > ph { return Err(bad_state("palette transform extent")); }
+            Ok((ly * pw + lx, pw))
         };
     }
 }
@@ -138,18 +129,12 @@ static COLOR_CONTEXTS: [[[(u8, ColorOrder); PALETTE_MAX_SIZE]; PALETTE_MAX_SIZE]
             idx / PALETTE_MAX_SIZE % PALETTE_MAX_SIZE,
             idx % PALETTE_MAX_SIZE,
         );
-        let (ctx, first, second, count) = if left == top {
-            if left == diag {
-                (4, left, left, 1)
-            } else {
-                (3, left, diag, 2)
-            }
-        } else if top == diag {
-            (2, top, left, 2)
-        } else if left == diag {
-            (2, left, top, 2)
-        } else {
-            (1, left, top, 3)
+        let (ctx, first, second, count) = match (left == top, left == diag, top == diag) {
+            (true, true, _) => (4, left, left, 1),
+            (true, false, _) => (3, left, diag, 2),
+            (false, _, true) => (2, top, left, 2),
+            (false, true, _) => (2, left, top, 2),
+            _ => (1, left, top, 3),
         };
         let mut order = [0; PALETTE_MAX_SIZE];
         (order[0], order[1], order[2]) = (first as u8, second as u8, diag as u8);
@@ -189,23 +174,14 @@ mod tests {
 
     macro_rules! t_items { ($($i:item)*) => { $($i)* }; }
     t_items! {
-    fn extend_palette_map_oracle(map: &mut [u8], width: usize, cols: usize, rows: usize) {
-        let height = map.len() / width;
-        for y in 0..rows { for x in cols..width { map[y * width + x] = map[y * width + cols - 1]; } }
-        for y in rows..height { for x in 0..width { map[y * width + x] = map[(rows - 1) * width + x]; } }
-    }
-
     #[test]
     fn palette_map_extension_matches_the_per_sample_oracle() {
         for (width, height) in [(4, 4), (8, 4), (4, 16), (16, 8), (32, 64), (64, 64)] {
             for rows in 1..=height {
                 for cols in 1..=width {
-                    let mut map = vec![0xff_u8; width * height];
-                    for (y, row) in map.chunks_exact_mut(width).take(rows).enumerate() {
-                        for (x, index) in row[..cols].iter_mut().enumerate() { *index = ((x * 3 + y * 5) % 8) as u8; }
-                    }
-                    let mut expected = map.clone();
-                    extend_palette_map_oracle(&mut expected, width, cols, rows);
+                    let color = |x: usize, y: usize| ((x * 3 + y * 5) % 8) as u8;
+                    let mut map: Vec<_> = (0..width * height).map(|i| if i % width < cols && i / width < rows { color(i % width, i / width) } else { 0xff }).collect();
+                    let expected: Vec<_> = (0..width * height).map(|i| color((i % width).min(cols - 1), (i / width).min(rows - 1))).collect();
                     extend_palette_map(&mut map, width, cols, rows);
                     assert_eq!(map, expected, "{width}x{height} visible {cols}x{rows}");
                 }
