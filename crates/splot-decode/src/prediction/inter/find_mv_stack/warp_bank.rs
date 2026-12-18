@@ -11,7 +11,7 @@ use super::{
 };
 
 const WARP_PARAM_BANK_SIZE: usize = 4;
-const MAX_WARP_SB_HITS: u32 = 64;
+const MAX_WARP_SB_HITS: u8 = 64;
 const WARP_BANK_REFS: usize = 7;
 
 pub_structs! {
@@ -19,8 +19,8 @@ pub_structs! {
     #[derive(Clone, PartialEq, Eq)]
     pub struct WarpParamBank {
         entries: [[[i32; 6]; WARP_PARAM_BANK_SIZE]; WARP_BANK_REFS],
-        sizes: [usize; WARP_BANK_REFS],
-        sb_hits: u32, current_sb: Option<(usize, usize)>,
+        sizes: [u8; WARP_BANK_REFS],
+        sb_hits: u8, current_sb: Option<(usize, usize)>,
     }
     /// Candidate warp parameter stack for WRL.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -75,7 +75,7 @@ impl WarpParamBank {
         };
         pub(super) fn fill(&self, ref_frame0: i8, warp: &mut WarpParamStack) => {
             let Some(idx) = usize::try_from(ref_frame0).ok().filter(|&i| i < WARP_BANK_REFS) else { return; };
-            for &params in self.entries[idx][..self.sizes[idx]].iter().rev() { warp.insert(params); }
+            for &params in self.entries[idx][..usize::from(self.sizes[idx])].iter().rev() { warp.insert(params); }
         };
         pub(crate) fn find_candidate(&self, grid: &NeighbourMvGrid, block: &MvBlockContext, global: [i32; 6], index: usize) -> [i32; 6] => {
             if index >= MAX_WARP_REF_CANDIDATES { return IDENTITY_WARP_PARAMS; }
