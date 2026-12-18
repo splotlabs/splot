@@ -9,13 +9,29 @@ use splot_core::span::ByteOffset;
 use splot_core::symbol::{CdfUpdateMode, Symbol, SymbolDecoder, SymbolDecoderConfig};
 
 pub(crate) fn encode_symbol_sequence(sequence: &[(TileCdfSelector, u8)]) -> Vec<u8> {
+    encode_symbol_sequence_with_mode(sequence, CdfUpdateMode::Disabled, |_, _| {}).0
+}
+
+pub(crate) fn encode_symbol_sequence_with_tail(
+    sequence: &[(TileCdfSelector, u8)],
+    tail: impl FnOnce(&mut TileCdfSubset, &mut SymbolEncoder),
+) -> (Vec<u8>, TileCdfSubset) {
+    encode_symbol_sequence_with_mode(sequence, CdfUpdateMode::Enabled, tail)
+}
+
+fn encode_symbol_sequence_with_mode(
+    sequence: &[(TileCdfSelector, u8)],
+    mode: CdfUpdateMode,
+    tail: impl FnOnce(&mut TileCdfSubset, &mut SymbolEncoder),
+) -> (Vec<u8>, TileCdfSubset) {
     let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-    let cfg = SymbolEncoderConfig::new().with_cdf_update_mode(CdfUpdateMode::Disabled);
+    let cfg = SymbolEncoderConfig::new().with_cdf_update_mode(mode);
     let mut enc = SymbolEncoder::with_config(cfg);
     for &(sel, val) in sequence {
         write_symbol(&mut tile, &mut enc, sel, val);
     }
-    enc.finish().unwrap().into_bytes()
+    tail(&mut tile, &mut enc);
+    (enc.finish().unwrap().into_bytes(), tile)
 }
 
 pub(crate) fn symbol_decoder(p: &[u8], base: ByteOffset, mode: CdfUpdateMode) -> SymbolDecoder<'_> {

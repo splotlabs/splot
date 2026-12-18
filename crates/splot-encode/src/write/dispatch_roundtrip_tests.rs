@@ -38,10 +38,7 @@ fn padding_payload_round_trips() {
 fn quantization_matrix_payload_round_trips() {
     let header = read_obu_header_from_slice(&[0x58], ByteOffset::new(0)).unwrap();
     let mut bits = Bits::default();
-    crate::write::test_bits::tbits! { bits; f(1, 15), raw("011") }
-    while bits.bits.len() % 8 != 0 {
-        bits.bit(0);
-    }
+    crate::write::test_bits::tbits! { bits; f(1, 15), raw("011"), align() }
     let payload = reparse_payload(header, &bits.into_bytes());
     let mut writer = BitWriter::new();
     write_obu_payload(&mut writer, &payload, false, &[]).unwrap();

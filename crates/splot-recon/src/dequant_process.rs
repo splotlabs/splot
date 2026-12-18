@@ -12,10 +12,10 @@ use splot_core::simd::SimdBackend;
 
 use splot_tables::tables::quantizer::QUANTIZER_MATRIX;
 
-use crate::error::len_err;
+use crate::error::{len_err, param_err};
 use crate::intra_dc_math::round2_u32;
 use crate::sample_range::zero_padded_group;
-use crate::{BitDepth, ReconError, Result};
+use crate::{BitDepth, Result};
 
 mod cctx;
 
@@ -131,9 +131,7 @@ fn dequant_block_prefix(
 ) -> Result<usize> {
     let (tx_width, tx_height) = (params.tx_width, params.tx_height);
     if !matches!(tx_width, 4 | 8 | 16 | 32) || !matches!(tx_height, 4 | 8 | 16 | 32) {
-        return Err(ReconError::InvalidParameter {
-            context: "InvalidDequantBlockShape",
-        });
+        return Err(param_err("InvalidDequantBlockShape"));
     }
     debug_assert!(tx_width <= MAX_DEQUANT_DIM && tx_height <= MAX_DEQUANT_DIM);
     let expected = tx_width * tx_height;
@@ -141,9 +139,7 @@ fn dequant_block_prefix(
         return Err(len_err(0, 0));
     }
     if !params.dq_denom.max(1).is_power_of_two() {
-        return Err(ReconError::InvalidParameter {
-            context: "InvalidDequantDenominator",
-        });
+        return Err(param_err("InvalidDequantDenominator"));
     }
     Ok(quant_len.next_multiple_of(tx_width))
 }
@@ -356,9 +352,8 @@ fn quantization_matrix_weight(
             })
             .flatten()
     };
-    val.map(i32::from).ok_or(ReconError::InvalidParameter {
-        context: "InvalidQuantizerMatrixIndex",
-    })
+    val.map(i32::from)
+        .ok_or(param_err("InvalidQuantizerMatrixIndex"))
 }
 
 /// AV2 § 7.14.4 step 2 quantization-matrix-weighted quantizer `q2 = Round2(q * m, 5)`, computed in `i64` and clamped into `u32` so it is total (the built-in `Quantizer_Matrix` weights are non-negative).
@@ -374,6 +369,7 @@ mod tests {
     use splot_tables::tables::quantizer::QM_OFFSET;
 
     use super::*;
+    use crate::ReconError;
 
     fn mk_params(tx_width: usize, tx_height: usize) -> DequantBlockParams {
         DequantBlockParams {

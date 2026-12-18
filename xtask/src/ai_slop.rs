@@ -59,36 +59,35 @@ fn banned_marker(comment: &str) -> Option<&'static str> {
             .next()
             .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
     };
-    if let Some(&p) = BANNED_WORDS
+    BANNED_WORDS
         .iter()
+        .copied()
         .find(|p| at_boundary(&low, p, non_ident))
-    {
-        return Some(p);
-    }
-    if let Some(&p) = BANNED_PREFIXES
-        .iter()
-        .find(|p| at_boundary(&low, p, |_| true))
-    {
-        return Some(p);
-    }
-    if at_boundary(&low, "round-", |t| {
-        t.as_bytes().first().is_some_and(u8::is_ascii_digit)
-    }) {
-        return Some("round-<n> (development round)");
-    }
-    if at_boundary(&low, "pr", |t| {
-        t.trim_start_matches(' ')
-            .strip_prefix('#')
-            .is_some_and(|r| {
-                r.trim_start_matches(' ')
-                    .as_bytes()
-                    .first()
-                    .is_some_and(u8::is_ascii_digit)
+        .or_else(|| {
+            BANNED_PREFIXES
+                .iter()
+                .copied()
+                .find(|p| at_boundary(&low, p, |_| true))
+        })
+        .or_else(|| {
+            at_boundary(&low, "round-", |t| {
+                t.as_bytes().first().is_some_and(u8::is_ascii_digit)
             })
-    }) {
-        return Some("PR #<n> (pull-request reference)");
-    }
-    None
+            .then_some("round-<n> (development round)")
+        })
+        .or_else(|| {
+            at_boundary(&low, "pr", |t| {
+                t.trim_start_matches(' ')
+                    .strip_prefix('#')
+                    .is_some_and(|r| {
+                        r.trim_start_matches(' ')
+                            .as_bytes()
+                            .first()
+                            .is_some_and(u8::is_ascii_digit)
+                    })
+            })
+            .then_some("PR #<n> (pull-request reference)")
+        })
 }
 
 fn at_boundary(hay: &str, needle: &str, tail_ok: impl Fn(&str) -> bool) -> bool {

@@ -249,13 +249,8 @@ pub(crate) mod symbol_encoder {
                 coded_bits: 0,
             }
         }
-        #[expect(
-            clippy::unnecessary_wraps,
-            reason = "matches SymbolEncoder test call sites"
-        )]
         pub(crate) fn write_bool(&mut self, value: bool) -> WriteResult<()> {
-            self.write_bypass(u32::from(value), 1);
-            Ok(())
+            self.write_literal(u32::from(value), 1)
         }
         #[expect(
             clippy::unnecessary_wraps,
@@ -265,7 +260,10 @@ pub(crate) mod symbol_encoder {
             while rem > 0 {
                 let c = rem.min(8);
                 rem -= c;
-                self.write_bypass((value >> rem) & ((1u32 << c) - 1), c);
+                let mask = (1u32 << c) - 1;
+                let zeros = mask - ((value >> rem) & mask);
+                self.low = (self.low << c) + u64::from(self.range) * u64::from(zeros);
+                self.advance(c);
             }
             Ok(())
         }
@@ -321,9 +319,7 @@ pub(crate) mod symbol_encoder {
             let pad = (8 - self.low_bits % 8) % 8;
             self.low = (self.low << pad) | ((1 << pad) - 1);
             self.low_bits += pad;
-            while self.low_bits > 0 {
-                self.settle_byte();
-            }
+            self.drain_bytes(8);
             self.settled.truncate(len);
             self.settled.iter_mut().for_each(|b| *b = !*b);
             Ok(SymbolEncoderOutput(self.settled))
@@ -340,33 +336,26 @@ pub(crate) mod symbol_encoder {
             }
             Ok(())
         }
-        fn write_bypass(&mut self, value: u32, bits: u32) {
-            let zeros = !value & ((1 << bits) - 1);
-            self.low = (self.low << bits) + u64::from(self.range) * u64::from(zeros);
-            self.advance(bits);
-        }
         fn advance(&mut self, bits: u32) {
             self.low_bits += bits;
             self.coded_bits += u64::from(bits);
-            while self.low_bits >= 32 {
-                self.settle_byte();
-            }
+            self.drain_bytes(32);
         }
-        fn settle_byte(&mut self) {
-            let shift = self.low_bits - 8;
-            let byte = self.low >> shift;
-            if byte > 0xff {
-                for s in self.settled.iter_mut().rev() {
-                    let (sum, ov) = s.overflowing_add(1);
-                    *s = sum;
-                    if !ov {
-                        break;
+        fn drain_bytes(&mut self, min_bits: u32) {
+            while self.low_bits >= min_bits {
+                self.low_bits -= 8;
+                let byte = self.low >> self.low_bits;
+                self.low &= (1 << self.low_bits) - 1;
+                if byte > 0xff {
+                    for s in self.settled.iter_mut().rev() {
+                        *s = s.wrapping_add(1);
+                        if *s != 0 {
+                            break;
+                        }
                     }
                 }
+                self.settled.push(byte as u8);
             }
-            self.settled.push(byte as u8);
-            self.low &= (1 << shift) - 1;
-            self.low_bits = shift;
         }
     }
 }

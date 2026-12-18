@@ -165,24 +165,6 @@ impl ValidationReport {
     ) {
         self.push(Diagnostic::at(sev, id, sec, off, msg));
     }
-    pub(crate) fn err(
-        &mut self,
-        id: &'static str,
-        sec: &'static str,
-        off: ByteOffset,
-        msg: impl Into<String>,
-    ) {
-        self.push_at(Severity::Error, id, sec, off, msg);
-    }
-    pub(crate) fn info(
-        &mut self,
-        id: &'static str,
-        sec: &'static str,
-        off: ByteOffset,
-        msg: impl Into<String>,
-    ) {
-        self.push_at(Severity::Info, id, sec, off, msg);
-    }
     pub(crate) fn push_fmt(
         &mut self,
         sev: Severity,

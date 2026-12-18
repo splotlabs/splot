@@ -186,10 +186,7 @@ fn wiener_ns_filter_luma_block_padded_layout_into<T: ReconSample>(
             eight_bit,
         );
     }
-    Err(ReconError::SampleTypeUnsupportedBitDepth {
-        sample_type: T::TYPE_NAME,
-        bit_depth: params.bit_depth,
-    })
+    Err(crate::error::bad_depth::<T>(params.bit_depth))
 }
 
 fn prepare_luma_padded<T: ReconSample>(
@@ -206,20 +203,13 @@ fn prepare_luma_padded<T: ReconSample>(
     let padded_width = params
         .width
         .checked_add(2 * WIENER_NS_LUMA_TAP_RADIUS)
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "Wiener NS padded source rows",
-        })?;
+        .ok_or(crate::error::ovf("Wiener NS padded source rows"))?;
     let padded_rows = params
         .height
         .checked_add(2 * WIENER_NS_LUMA_TAP_RADIUS)
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "Wiener NS padded source rows",
-        })?;
+        .ok_or(crate::error::ovf("Wiener NS padded source rows"))?;
     if !rows_cover(source.0, source.1, padded_rows, padded_width) {
-        return Err(ReconError::BufferLengthMismatch {
-            expected: padded_width,
-            actual: 0,
-        });
+        return Err(crate::error::len_err(padded_width, 0));
     }
     if scratch.prepared_classes.len() != params.coeffs_by_class.len()
         || scratch
@@ -232,16 +222,12 @@ fn prepare_luma_padded<T: ReconSample>(
         scratch
             .prepared_classes
             .try_reserve_exact(params.coeffs_by_class.len())
-            .map_err(|_| ReconError::WorkspaceAllocationFailed {
-                plane: PlaneId::Y,
-                context: "Wiener NS prepared-class scratch",
-            })?;
+            .map_err(|_| crate::error::alloc_err(PlaneId::Y, "Wiener NS prepared-class scratch"))?;
         for &coeffs in params.coeffs_by_class {
             let center_scale = (1 << WIENER_NS_PREC_BITS)
                 - 2 * coeffs.iter().map(|&coeff| i32::from(coeff)).sum::<i32>();
-            let center = i16::try_from(center_scale).map_err(|_| ReconError::InvalidParameter {
-                context: "WienerNsFilterCenterScaleOutOfRange",
-            })?;
+            let center = i16::try_from(center_scale)
+                .map_err(|_| crate::error::param_err("WienerNsFilterCenterScaleOutOfRange"))?;
             scratch.prepared_classes.push((coeffs, center));
         }
     }
@@ -266,10 +252,7 @@ fn padded_row<'a, T>(
     row_index: usize,
     padded_width: usize,
 ) -> Result<&'a [T]> {
-    row_slice(rows, col, row_index, padded_width).ok_or(ReconError::BufferLengthMismatch {
-        expected: padded_width,
-        actual: 0,
-    })
+    row_slice(rows, col, row_index, padded_width).ok_or(crate::error::len_err(padded_width, 0))
 }
 
 fn for_each_luma_segment(
@@ -727,51 +710,32 @@ fn filter_luma_segment_simd<T: LumaSimdSource, O: LumaSimdOutput>(
 }
 
 const fn luma_segment_error(width: usize) -> ReconError {
-    ReconError::BufferLengthMismatch {
-        expected: width,
-        actual: 0,
-    }
+    crate::error::len_err(width, 0)
 }
 
 fn validate_luma_params(output_len: usize, params: &WienerNsLumaFilter<'_>) -> Result<()> {
     if params.width == 0 {
-        return Err(ReconError::ZeroDimension {
-            field: "wiener NS luma filter width",
-        });
+        return Err(crate::error::zero_dim("wiener NS luma filter width"));
     }
     if params.height == 0 {
-        return Err(ReconError::ZeroDimension {
-            field: "wiener NS luma filter height",
-        });
+        return Err(crate::error::zero_dim("wiener NS luma filter height"));
     }
     if params.output_stride < params.width {
-        return Err(ReconError::StrideTooSmall {
-            stride_samples: 0,
-            storage_width: 0,
-        });
+        return Err(crate::error::stride_err(0, 0));
     }
     if params.coeffs_by_class.is_empty() {
-        return Err(ReconError::InvalidParameter {
-            context: "WienerNsFilterMissingClasses",
-        });
+        return Err(crate::error::param_err("WienerNsFilterMissingClasses"));
     }
     let _ = params
         .width
         .checked_mul(params.height)
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "Wiener NS luma filter sample count",
-        })?;
+        .ok_or(crate::error::ovf("Wiener NS luma filter sample count"))?;
     let expected = (params.height - 1)
         .checked_mul(params.output_stride)
         .and_then(|rows| rows.checked_add(params.width))
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "Wiener NS luma filter output length",
-        })?;
+        .ok_or(crate::error::ovf("Wiener NS luma filter output length"))?;
     if output_len < expected {
-        return Err(ReconError::BufferLengthMismatch {
-            expected: 0,
-            actual: 0,
-        });
+        return Err(crate::error::len_err(0, 0));
     }
     Ok(())
 }
@@ -783,23 +747,16 @@ fn validate_subclass_layout(
     let LumaSubclassLayout::Cells { values, cols } = subclasses else {
         return Ok(());
     };
-    let expected =
-        cols.checked_mul(params.height.div_ceil(4))
-            .ok_or(ReconError::ArithmeticOverflow {
-                context: "Wiener NS luma cell subclass count",
-            })?;
+    let expected = cols
+        .checked_mul(params.height.div_ceil(4))
+        .ok_or(crate::error::ovf("Wiener NS luma cell subclass count"))?;
     if values.len() < expected {
-        return Err(ReconError::BufferLengthMismatch {
-            expected: 0,
-            actual: 0,
-        });
+        return Err(crate::error::len_err(0, 0));
     }
     if usize::from(values[..expected].iter().copied().max().unwrap_or(0))
         >= params.coeffs_by_class.len()
     {
-        return Err(ReconError::InvalidBounds {
-            context: "WienerNsFilterSubclassOutOfRange",
-        });
+        return Err(crate::error::bounds_err("WienerNsFilterSubclassOutOfRange"));
     }
     Ok(())
 }

@@ -5,12 +5,15 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 
-use crate::util::{ensure_dir, fail_if_nonempty, read_text, write_bytes};
+use crate::util::{
+    ensure_dir, fail_if_nonempty, is_ident_byte, read_text, strip_code_line, write_bytes,
+};
 
 mod block_symbols;
 
@@ -103,10 +106,10 @@ fn stale_rs_files(
             std::fs::read_dir(&dir).with_context(|| format!("failed to read {}", dir.display()))?
         {
             let path = entry?.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            if path.extension().and_then(OsStr::to_str) == Some("rs") {
                 let name = path
                     .file_name()
-                    .and_then(|n| n.to_str())
+                    .and_then(OsStr::to_str)
                     .ok_or_else(|| anyhow!("non-UTF-8 filename under {dir_rel}"))?;
                 let rel = format!("{dir_rel}/{name}");
                 if !expected.contains_key(&rel) {
@@ -212,14 +215,16 @@ fn generate(root: &Path) -> Result<Generated> {
     );
     for section in SECTIONS {
         if let Some(tables) = by_module.get(section.0) {
-            let content = render_module(section, tables)?;
             let dir = match section.0 {
                 "transform_1d" | "secondary_transform" | "quantizer" | "loop_restoration" => {
                     SHARED_TABLES_DIR
                 }
                 _ => CORE_TABLES_DIR,
             };
-            files.insert(format!("{dir}/{}.rs", section.0), content);
+            files.insert(
+                format!("{dir}/{}.rs", section.0),
+                render_module(section, tables)?,
+            );
             emitted_by_dir.entry(dir).or_default().push(section);
         }
     }
@@ -258,10 +263,8 @@ fn build_section_map(root: &Path, decls: &[Decl]) -> Result<BTreeMap<String, &'s
 }
 
 fn table_name_before_bracket(s: &str) -> Option<&str> {
-    s.chars().next().filter(char::is_ascii_uppercase)?;
-    let end = s
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .unwrap_or(s.len());
+    s.bytes().next().filter(u8::is_ascii_uppercase)?;
+    let end = s.bytes().take_while(|&b| is_ident_byte(b)).count();
     s[end..].trim_start().starts_with('[').then_some(&s[..end])
 }
 
@@ -269,13 +272,12 @@ fn parse_decls(raw: &str) -> Result<Vec<Decl>> {
     let text = strip_comments(raw);
     let (b, n, mut i, mut decls) = (text.as_bytes(), text.len(), 0, Vec::new());
     while i < n {
-        let prev = i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
-        if prev || !(b[i].is_ascii_alphabetic() || b[i] == b'_') {
+        if (i > 0 && is_ident_byte(b[i - 1])) || !(b[i].is_ascii_alphabetic() || b[i] == b'_') {
             i += 1;
             continue;
         }
         let name_start = i;
-        while i < n && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+        while i < n && is_ident_byte(b[i]) {
             i += 1;
         }
         let name = &text[name_start..i];
@@ -328,34 +330,11 @@ fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
 }
 
 fn strip_comments(raw: &str) -> String {
-    let (b, n, mut i, mut out) = (
-        raw.as_bytes(),
-        raw.len(),
-        0,
-        String::with_capacity(raw.len()),
-    );
-    while i < n {
-        if i + 1 < n && b[i] == b'/' && b[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < n && !(b[i] == b'*' && b[i + 1] == b'/') {
-                if b[i] == b'\n' {
-                    out.push('\n');
-                }
-                i += 1;
-            }
-            i += 2;
-            out.push(' ');
-        } else if i + 1 < n && b[i] == b'/' && b[i + 1] == b'/' {
-            i += 2;
-            while i < n && b[i] != b'\n' {
-                i += 1;
-            }
-        } else {
-            out.push(b[i] as char);
-            i += 1;
-        }
-    }
-    out
+    let mut blk = 0;
+    raw.lines()
+        .map(|l| strip_code_line(l, &mut blk))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn is_numeric_body(body: &str) -> bool {

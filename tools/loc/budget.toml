@@ -7,36 +7,36 @@
 # net-new capability cannot be offset by simplifying the touched crate, and
 # explain the delta in the PR summary.
 
-max_non_encode_prod_lines = 151093
-max_non_encode_test_lines = 88876
+max_non_encode_prod_lines = 149969
+max_non_encode_test_lines = 88749
 
 [crates.splot-core]
-max_prod_lines = 21520
-max_test_lines = 14311
+max_prod_lines = 21488
+max_test_lines = 14295
 
 [crates.splot-recon]
-max_prod_lines = 50300
-max_test_lines = 20928
+max_prod_lines = 49819
+max_test_lines = 20924
 
 [crates.splot-decode]
-max_prod_lines = 54335
-max_test_lines = 34138
+max_prod_lines = 54155
+max_test_lines = 34063
 
 [crates.splot-parser]
 max_prod_lines = 2501
 max_test_lines = 1336
 
 [crates.splot-validate]
-max_prod_lines = 6698
-max_test_lines = 7975
+max_prod_lines = 6648
+max_test_lines = 7954
 
 [crates.splot-parallel]
 max_prod_lines = 2702
 max_test_lines = 816
 
 [crates.splot-cli]
-max_prod_lines = 2309
-max_test_lines = 4916
+max_prod_lines = 2192
+max_test_lines = 4910
 
 [crates.splot-capi]
 max_prod_lines = 1499
@@ -47,11 +47,11 @@ max_prod_lines = 203
 max_test_lines = 57
 
 [crates.xtask]
-max_prod_lines = 7154
-max_test_lines = 1807
+max_prod_lines = 7009
+max_test_lines = 1802
 
 [crates.fuzz]
-max_prod_lines = 1872
+max_prod_lines = 1753
 max_test_lines = 0
 
 [crates.tests]

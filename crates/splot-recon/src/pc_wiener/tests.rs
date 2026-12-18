@@ -4,6 +4,7 @@
 //! Compact scalar-oracle tests for AV2 § 7.20.4 PC-Wiener classification and filtering.
 
 use super::*;
+use crate::ReconError;
 
 #[path = "../../tests/support/pc_wiener_oracle.rs"]
 mod oracle;

@@ -177,7 +177,14 @@ fn parse_lcr_global_info<O: SyntaxObserver>(
             "lcr_global_reserved_zero_3bits",
         )?;
         let reserved_zero_5bits = sr.read_bits_u8("lcr_global_reserved_zero_5bits", 5)?;
-        let aggregate_info = sr.read_if(aggregate_info_present, parse_lcr_aggregate_info)?;
+        let aggregate_info = sr.read_if(aggregate_info_present, |sr| {
+            crate::headers::parse_aggregate_info_fields(
+                sr,
+                "lcr_aggregate_info",
+                "5.8.3",
+                LCR_AGG_FIELDS,
+            )
+        })?;
         let seq_ptl_infos = if seq_ptl_info_present {
             sr.read_mask_vec(
                 "xlayer",
@@ -265,22 +272,11 @@ const LCR_PTL_FIELDS: [&str; 5] = [
     "lcr_max_mlayer_count",
     "lcr_ptl_reserved_2bits",
 ];
-fn parse_lcr_aggregate_info<O: SyntaxObserver>(
-    sr: &mut SyntaxReader<'_, '_, O>,
-) -> Result<crate::headers::AggregateInfo> {
-    crate::headers::parse_aggregate_info_fields(sr, "lcr_aggregate_info", "5.8.3", LCR_AGG_FIELDS)
-}
 fn parse_lcr_seq_profile_tier_level_info<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     xlayer_id: u8,
 ) -> Result<LcrSeqProfileTierLevelInfo> {
-    let crate::headers::RawSeqPtl {
-        seq_profile_idc,
-        level_idx: max_level_idx,
-        tier_flag,
-        mlayer_count: max_mlayer_count,
-        reserved_2bits,
-    } = crate::headers::parse_seq_ptl_fields(
+    let p = crate::headers::parse_seq_ptl_fields(
         sr,
         "lcr_seq_profile_tier_level_info",
         "5.8.4",
@@ -288,11 +284,11 @@ fn parse_lcr_seq_profile_tier_level_info<O: SyntaxObserver>(
     )?;
     Ok(LcrSeqProfileTierLevelInfo {
         xlayer_id,
-        seq_profile_idc,
-        max_level_idx,
-        tier_flag,
-        max_mlayer_count,
-        reserved_2bits,
+        seq_profile_idc: p.seq_profile_idc,
+        max_level_idx: p.level_idx,
+        tier_flag: p.tier_flag,
+        max_mlayer_count: p.mlayer_count,
+        reserved_2bits: p.reserved_2bits,
     })
 }
 fn parse_lcr_global_payload<O: SyntaxObserver>(
@@ -321,21 +317,16 @@ fn parse_lcr_global_payload<O: SyntaxObserver>(
         }
         let remaining_payload_bits = total_bits - parsed_bits;
         if remaining_payload_bits > sr.remaining_bits() {
-            let deficit = remaining_payload_bits - sr.remaining_bits();
             let err = Error::UnexpectedEof {
                 offset: sr.byte_offset(),
-                needed: usize::try_from(deficit.div_ceil(8)).unwrap_or(usize::MAX),
+                needed: usize::try_from((remaining_payload_bits - sr.remaining_bits()).div_ceil(8))
+                    .unwrap_or(usize::MAX),
             };
             return sr.fail_here(Some("lcr_remaining_payload_bit"), err);
         }
         if remaining_payload_bits > 0 {
             let rem_start = sr.rel_bit();
-            let mut left = remaining_payload_bits;
-            while left > 0 {
-                let step = u32::try_from(left.min(32)).unwrap_or(32);
-                sr.reader_mut().read_bits(step)?;
-                left -= u64::from(step);
-            }
+            sr.reader_mut().skip_bits(remaining_payload_bits)?;
             sr.emit_read(
                 "lcr_remaining_payload_bit",
                 SyntaxDescriptor::F(u32::try_from(remaining_payload_bits).unwrap_or(u32::MAX)),

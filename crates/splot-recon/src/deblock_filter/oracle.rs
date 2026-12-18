@@ -7,7 +7,7 @@ use core::num::NonZeroUsize;
 
 use crate::intra_dc_math::validate_sample_type;
 use crate::math::round2_i32;
-use crate::{BitDepth, ReconError, ReconSample, Result};
+use crate::{BitDepth, ReconSample, Result};
 
 pub(super) const DF_SHIFT: u32 = 8;
 const MAX_DBL_FLT_LEN: usize = 8;
@@ -80,9 +80,7 @@ pub fn deblock_sample_filter_strided_4<T: ReconSample>(
     let last = lane
         .checked_mul(3)
         .and_then(|o| params.boundary.checked_add(o))
-        .ok_or(ReconError::InvalidBounds {
-            context: "DeblockFilterLineTooShort",
-        })?;
+        .ok_or(crate::error::bounds_err("DeblockFilterLineTooShort"))?;
     for boundary in [params.boundary, last] {
         validate_span(samples.len(), boundary, params, stride)?;
     }
@@ -91,9 +89,7 @@ pub fn deblock_sample_filter_strided_4<T: ReconSample>(
 
 fn check_widths(neg: usize, pos: usize) -> Result<()> {
     if !(1..=MAX_DBL_FLT_LEN).contains(&neg) || !(1..=MAX_DBL_FLT_LEN).contains(&pos) {
-        return Err(ReconError::InvalidParameter {
-            context: "DeblockFilterInvalidWidth",
-        });
+        return Err(crate::error::param_err("DeblockFilterInvalidWidth"));
     }
     Ok(())
 }
@@ -112,9 +108,7 @@ fn check_strided_bounds(
             .and_then(|s| boundary.checked_add(s))
             .is_some_and(|last| last < len);
     if !ok {
-        return Err(ReconError::InvalidBounds {
-            context: "DeblockFilterLineTooShort",
-        });
+        return Err(crate::error::bounds_err("DeblockFilterLineTooShort"));
     }
     Ok(())
 }

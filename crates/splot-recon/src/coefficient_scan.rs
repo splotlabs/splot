@@ -3,7 +3,7 @@
 
 //! AV2 § 5.20.7.30 `get_scan` coefficient scan order.
 
-use crate::{ReconError, Result};
+use crate::Result;
 
 /// AV2 transform class (`03-symbols.md`): selects the § 5.20.7.30 scan pattern.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -93,9 +93,7 @@ pub const fn coefficient_scan_position(
 #[inline]
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn coefficient_scan_slice(w: usize, h: usize, class: TransformClass) -> Result<&'static [u16]> {
-    let invalid = || ReconError::InvalidParameter {
-        context: "InvalidScanShape",
-    };
+    let invalid = || crate::error::param_err("InvalidScanShape");
     if !matches!(w, 4 | 8 | 16 | 32) || !matches!(h, 4 | 8 | 16 | 32) {
         return Err(invalid());
     }
@@ -116,7 +114,7 @@ pub(crate) fn coefficient_scan_order(
 ) -> Result<()> {
     let scan = coefficient_scan_slice(w, h, class)?;
     if out.len() != scan.len() {
-        return Err(ReconError::BufferLengthMismatch {
+        return Err(crate::ReconError::BufferLengthMismatch {
             expected: 0,
             actual: 0,
         });
@@ -138,6 +136,7 @@ pub const fn tx_class(plane_tx_type: usize) -> TransformClass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ReconError;
     use TransformClass::{Horizontal as H, TwoD as D2, Vertical as V};
 
     const _CONST_CLASS_CHECK: () = assert!(matches!(tx_class(10), V));

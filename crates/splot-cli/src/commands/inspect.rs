@@ -140,9 +140,9 @@ fn inspect_record(
         }
         None => None,
     };
-    let (prefix, syntax) = match facts.payload.as_ref().map(|payload| &payload.syntax) {
+    let (prefix, parsed) = match facts.payload.as_ref().map(|payload| &payload.syntax) {
         Ok(PayloadStatus::PrefixParsed { prefix, .. }) => (Some(prefix), None),
-        Ok(PayloadStatus::Parsed(parsed)) => (None, inspect_syntax(parsed)),
+        Ok(PayloadStatus::Parsed(parsed)) => (None, Some(parsed)),
         _ => (None, None),
     };
     let mut obj = jobj! {
@@ -158,21 +158,9 @@ fn inspect_record(
         }),
         @"payload_status": payload_status_view(&facts.payload)
     };
-    if let Some((k, v)) = syntax {
-        obj.0.push((k, v));
+    if let Some(parsed) = parsed {
+        push_syntax(&mut obj, parsed);
     }
-    let copy_view = match prefix {
-        Some(FramePayloadPrefix::TileGroup(g))
-            if !g.is_first_tile_group && g.frame_header_present_flag =>
-        {
-            Some(jobj! {
-                @"payload_kind": "frame_header_copy",
-                "copy_region_start_byte": obu.payload_offset().saturating_add(g.consumed_bits / 8).get(),
-                "copy_region_start_bit": (g.consumed_bits % 8) as u8, "compared": false
-            })
-        }
-        _ => None,
-    };
     jpush!(obj;
         ?@"frame_header_prefix": facts.frame_header_prefix().map(|p| jobj! {
             @"payload_kind": "frame_header_prefix", @"prefix_status": "activation_fields_only",
@@ -180,7 +168,15 @@ fn inspect_record(
             ?"referenced_sequence_header_id": p.referenced_sequence_header_id.map(SequenceHeaderId::get),
             "is_key_frame": p.is_key_frame, "is_bridge": p.is_bridge, "is_regular": p.is_regular
         }),
-        ?@"frame_header_core": core.map(frame_header_core_view), ?@"frame_header_copy": copy_view,
+        ?@"frame_header_core": core.map(frame_header_core_view),
+        ?@"frame_header_copy": match prefix {
+            Some(FramePayloadPrefix::TileGroup(g)) if !g.is_first_tile_group && g.frame_header_present_flag => Some(jobj! {
+                @"payload_kind": "frame_header_copy",
+                "copy_region_start_byte": obu.payload_offset().saturating_add(g.consumed_bits / 8).get(),
+                "copy_region_start_bit": (g.consumed_bits % 8) as u8, "compared": false
+            }),
+            _ => None,
+        },
         ?@"tile_group_structure": core.and_then(|core| tile_group_view(obu, core)), @"header": obu.header
     );
     obj
@@ -198,53 +194,44 @@ fn activation_fields(obu: &Obu<'_>, facts: &ObuFacts<'_>) -> Option<FrameHeaderC
     Some(core)
 }
 
-fn inspect_syntax(parsed: &ParsedObu) -> Option<(&'static str, JVal)> {
-    let pair = |k, v: JsonObj| Some((k, JVal::Obj(v)));
+fn push_syntax(obj: &mut JsonObj, parsed: &ParsedObu) {
     match parsed {
         ParsedObu::SequenceHeader(seq) => {
             let g = &seq.general;
-            pair(
-                "sequence_header",
-                jobj! {
-                    "seq_header_id": g.seq_header_id.get(), "seq_profile_idc": g.seq_profile_idc.get(),
-                    "single_picture_header_flag": g.single_picture_header_flag,
-                    "chroma_format_idc": g.chroma_format_idc.get(), "bit_depth": g.bit_depth_idc.bit_depth(),
-                    "max_tlayer_id": g.max_tlayer_id.get(), "max_mlayer_id": g.max_mlayer_id.get(),
-                    "fully_parsed": seq.is_fully_parsed(), ?"unimplemented_at": seq.unimplemented_at,
-                    @"children": jobj! {
-                        "partition": seq.partition.is_some(), "segment": seq.segment.is_some(),
-                        "intra": seq.intra.is_some(), "inter": seq.inter.is_some(),
-                        "screen_content": seq.screen_content.is_some(),
-                        "transform_quant_entropy": seq.transform_quant_entropy.is_some(),
-                        "filter": seq.filter.is_some(), "tile": seq.tile.is_some(),
-                        "film_grain_params_present": seq.film_grain_params_present.is_some()
-                    }
-                },
-            )
+            jpush!(obj; @"sequence_header": jobj! {
+                "seq_header_id": g.seq_header_id.get(), "seq_profile_idc": g.seq_profile_idc.get(),
+                "single_picture_header_flag": g.single_picture_header_flag,
+                "chroma_format_idc": g.chroma_format_idc.get(), "bit_depth": g.bit_depth_idc.bit_depth(),
+                "max_tlayer_id": g.max_tlayer_id.get(), "max_mlayer_id": g.max_mlayer_id.get(),
+                "fully_parsed": seq.is_fully_parsed(), ?"unimplemented_at": seq.unimplemented_at,
+                @"children": jobj! {
+                    "partition": seq.partition.is_some(), "segment": seq.segment.is_some(),
+                    "intra": seq.intra.is_some(), "inter": seq.inter.is_some(),
+                    "screen_content": seq.screen_content.is_some(),
+                    "transform_quant_entropy": seq.transform_quant_entropy.is_some(),
+                    "filter": seq.filter.is_some(), "tile": seq.tile.is_some(),
+                    "film_grain_params_present": seq.film_grain_params_present.is_some()
+                }
+            });
         }
-        ParsedObu::AtlasSegment(a) => Some((
-            "atlas_segment",
-            JVal::Atlas(Box::new(AtlasSegmentView::new(a.as_ref().clone()))),
-        )),
+        ParsedObu::AtlasSegment(a) => {
+            jpush!(obj; @"atlas_segment": Box::new(AtlasSegmentView::new(a.as_ref().clone())));
+        }
         ParsedObu::BufferRemovalTiming(brt) => {
             let ops = brt.ops_reference();
-            pair(
-                "buffer_removal_timing",
-                jobj! {
-                    "ops_dependent": brt.is_ops_dependent(),
-                    ?"br_ops_id": ops.map(|(id, _)| id), ?"br_ops_cnt": ops.map(|(_, c)| c),
-                    ?"op_count": ops.map(|_| brt.op_timings().len()), ?"br_time": brt.extended_layer_time()
-                },
-            )
+            jpush!(obj; @"buffer_removal_timing": jobj! {
+                "ops_dependent": brt.is_ops_dependent(),
+                ?"br_ops_id": ops.map(|(id, _)| id), ?"br_ops_cnt": ops.map(|(_, c)| c),
+                ?"op_count": ops.map(|_| brt.op_timings().len()), ?"br_time": brt.extended_layer_time()
+            });
         }
-        ParsedObu::OperatingPointSet(ops) => pair(
-            "operating_point_set",
-            jobj! {
+        ParsedObu::OperatingPointSet(ops) => {
+            jpush!(obj; @"operating_point_set": jobj! {
                 "xlayer_id": ops.xlayer_id.get(), "is_global": ops.is_global(), "reset_flag": ops.reset_flag,
                 "ops_id": ops.ops_id, "ops_cnt": ops.ops_cnt, "payload_count": ops.payloads.len(),
                 ?"mlayer_info_idc": ops.mlayer_info_idc, ?"local_reserved_2bits": ops.local_reserved_2bits
-            },
-        ),
+            });
+        }
         ParsedObu::QuantizationMatrix(qm) => {
             let levels: Vec<_> = qm
                 .levels
@@ -252,16 +239,15 @@ fn inspect_syntax(parsed: &ParsedObu) -> Option<(&'static str, JVal)> {
                 .map(|l| {
                     let shapes: Vec<&str> = l
                         .matrices
-                        .as_ref()
-                        .map(|ms| ms.iter().map(|t| t.transform.shape_label()).collect())
-                        .unwrap_or_default();
+                        .as_deref()
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|t| t.transform.shape_label())
+                        .collect();
                     jobj! { "level": l.level, "is_default": l.is_default, "matrix_shapes": shapes }
                 })
                 .collect();
-            pair(
-                "quantizer_matrix",
-                jobj! { "qm_bit_map": qm.qm_bit_map, "num_planes": qm.num_planes, "is_reset": qm.is_reset(), @"levels": levels },
-            )
+            jpush!(obj; @"quantizer_matrix": jobj! { "qm_bit_map": qm.qm_bit_map, "num_planes": qm.num_planes, "is_reset": qm.is_reset(), @"levels": levels });
         }
         ParsedObu::FilmGrain(fg) => {
             let models: Vec<_> = fg.models.iter().map(|u| jobj! {
@@ -272,57 +258,48 @@ fn inspect_syntax(parsed: &ParsedObu) -> Option<(&'static str, JVal)> {
                 "film_grain_block_size": u.model.film_grain_block_size
             }).collect();
             let slots: Vec<u8> = fg.models.iter().map(|u| u.slot).collect();
-            pair(
-                "film_grain",
-                jobj! { "fgm_update_flags": fg.update_flags, "fgm_chroma_idc": fg.chroma_idc, "monochrome": fg.monochrome, "updated_slots": slots, @"models": models },
-            )
+            jpush!(obj; @"film_grain": jobj! { "fgm_update_flags": fg.update_flags, "fgm_chroma_idc": fg.chroma_idc, "monochrome": fg.monochrome, "updated_slots": slots, @"models": models });
         }
-        ParsedObu::ContentInterpretation(ci) => pair(
-            "content_interpretation",
-            jobj! {
+        ParsedObu::ContentInterpretation(ci) => {
+            jpush!(obj; @"content_interpretation": jobj! {
                 "scan_type_idc": ci.scan_type_idc.get(), "color_description_present": ci.color_description.is_some(),
                 "chroma_sample_position_present": ci.chroma_sample_position.is_some(),
                 "aspect_ratio_info_present": ci.aspect_ratio.is_some(), "timing_info_present": ci.timing_info.is_some(),
                 "reserved_2bit": ci.reserved_2bit
-            },
-        ),
-        ParsedObu::Padding(p) => pair(
-            "padding",
-            jobj! { "padding_len": p.padding_len, "trailing_len": p.trailing_len },
-        ),
-        ParsedObu::MetadataShort(m) => pair(
-            "metadata_short",
-            jobj! {
+            });
+        }
+        ParsedObu::Padding(p) => {
+            jpush!(obj; @"padding": jobj! { "padding_len": p.padding_len, "trailing_len": p.trailing_len });
+        }
+        ParsedObu::MetadataShort(m) => {
+            jpush!(obj; @"metadata_short": jobj! {
                 "is_suffix": m.metadata_is_suffix, "layer_idc": m.muh_layer_idc, "cancel": m.muh_cancel_flag,
                 "persistence_idc": m.muh_persistence_idc, "metadata_type": m.metadata_type.value(),
                 "metadata_type_name": m.metadata_type.spec_name(),
                 ?@"unit": m.unit.as_ref().map(|u| jobj! { "metadata_type": u.metadata_type.value(), "metadata_type_name": u.metadata_type.spec_name(), "payload_size": u.payload_size })
-            },
-        ),
+            });
+        }
         ParsedObu::MetadataGroup(g) => {
             let units: Vec<_> = g.units.iter().map(|u| jobj! {
                 "metadata_type": u.metadata_type.value(), "metadata_type_name": u.metadata_type.spec_name(),
                 "cancel": u.muh_cancel_flag, ?"payload_size": u.muh_payload_size, ?"layer_idc": u.muh_layer_idc
             }).collect();
-            pair(
-                "metadata_group",
-                jobj! { "is_suffix": g.metadata_is_suffix, "necessity_idc": g.metadata_necessity_idc, "application_id": g.metadata_application_id, "unit_count": g.units.len(), @"units": units },
-            )
+            jpush!(obj; @"metadata_group": jobj! { "is_suffix": g.metadata_is_suffix, "necessity_idc": g.metadata_necessity_idc, "application_id": g.metadata_application_id, "unit_count": g.units.len(), @"units": units });
         }
-        _ => None,
+        _ => {}
     }
 }
 
 fn fourcc_string(fourcc: [u8; 4]) -> String {
     fourcc
-        .iter()
-        .map(|&b| {
+        .map(|b| {
             if b.is_ascii_graphic() || b == b' ' {
                 char::from(b)
             } else {
                 '.'
             }
         })
+        .into_iter()
         .collect()
 }
 
@@ -343,18 +320,16 @@ fn tile_group_view(obu: &Obu<'_>, core: &FrameHeaderCore) -> Option<JsonObj> {
         && s.tg_end >= s.tg_start
     {
         let count = u64::from(s.tg_end - s.tg_start) + 1;
-        let tsb = match tile_info.tile_size_bytes {
-            Some(t) if (1..=4).contains(&t) => Some(t),
-            None if count == 1 => Some(1),
-            _ => None,
-        };
+        let tsb = tile_info
+            .tile_size_bytes
+            .filter(|t| (1..=4).contains(t))
+            .or((count == 1).then_some(1));
+        let start = usize::try_from(hb).unwrap_or(usize::MAX);
+        let end = usize::try_from(hb.saturating_add(ps))
+            .unwrap_or(usize::MAX)
+            .min(obu.payload.len());
         if let Some(tsb) = tsb
-            && let Some(region) = obu.payload.get(
-                usize::try_from(hb).unwrap_or(usize::MAX)
-                    ..usize::try_from(hb.saturating_add(ps))
-                        .unwrap_or(usize::MAX)
-                        .min(obu.payload.len()),
-            )
+            && let Some(region) = obu.payload.get(start..end)
         {
             let framing = parse_tile_group_framing(region, s.tg_start, s.tg_end, tsb, false);
             framing_vec = framing.tiles.iter().map(|t| jobj! { "tile_num": t.tile_num, ?"size_field_offset": t.size_field_offset, "tile_data_offset": t.tile_data_offset, "tile_size": t.tile_size }).collect();
@@ -474,7 +449,22 @@ pub(crate) fn run(args: &InspectArgs) -> Result<ExitCode> {
         let (mut count, mut text) = (0, Vec::new());
         let issues = visit_obus(&mut reader, failed_to_read, |index, obu, _| {
             count = index + 1;
-            print_obu(&mut text, index, obu, args.headers)?;
+            let h = &obu.header;
+            writeln!(
+                text,
+                "OBU #{index}  @byte {}  size={}  type={}({})  ext={}  tlayer={} mlayer={} xlayer={}",
+                obu.offset,
+                obu.size,
+                h.obu_type.spec_name(),
+                h.obu_type.raw(),
+                h.has_header_extension,
+                h.temporal_layer_id.get(),
+                h.embedded_layer_id.get(),
+                h.extended_layer_id.get()
+            )?;
+            if !args.headers {
+                writeln!(text, "        payload: {} byte(s)", obu.payload.len())?;
+            }
             Ok(())
         })?;
         if let Some(h) = reader.ivf_header() {
@@ -532,47 +522,15 @@ fn visit_obus<R: Read>(
         if let Some(unit) = rejected {
             visit_unit(unit)?;
         }
-        issues.push(match (error, rejected.and_then(|unit| unit.record)) {
-            (
-                FramingError::Malformed { source, .. } | FramingError::Truncated { source, .. },
-                Some(record),
-            ) => format!(
-                "failed to parse IVF frame {} payload: {source}",
-                record.index
-            ),
-            (
-                FramingError::Malformed { source, .. } | FramingError::Truncated { source, .. },
-                None,
-            ) => {
-                format!("failed to parse remainder of bitstream: {source}")
+        issues.push(match error {
+            FramingError::Malformed { source, .. } | FramingError::Truncated { source, .. } => {
+                match rejected.and_then(|unit| unit.record) {
+                    Some(r) => format!("failed to parse IVF frame {} payload: {source}", r.index),
+                    None => format!("failed to parse remainder of bitstream: {source}"),
+                }
             }
-            (FramingError::Ivf(source), _) => format!("failed to parse IVF container: {source}"),
-            (error, _) => return Err(error).with_context(failed_to_read),
+            FramingError::Ivf(source) => format!("failed to parse IVF container: {source}"),
+            error => return Err(error).with_context(failed_to_read),
         });
     }
-}
-
-fn print_obu(
-    out: &mut impl io::Write,
-    index: usize,
-    obu: &Obu<'_>,
-    headers_only: bool,
-) -> io::Result<()> {
-    let h = &obu.header;
-    writeln!(
-        out,
-        "OBU #{index}  @byte {}  size={}  type={}({})  ext={}  tlayer={} mlayer={} xlayer={}",
-        obu.offset,
-        obu.size,
-        h.obu_type.spec_name(),
-        h.obu_type.raw(),
-        h.has_header_extension,
-        h.temporal_layer_id.get(),
-        h.embedded_layer_id.get(),
-        h.extended_layer_id.get()
-    )?;
-    if !headers_only {
-        writeln!(out, "        payload: {} byte(s)", obu.payload.len())?;
-    }
-    Ok(())
 }

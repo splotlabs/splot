@@ -8,12 +8,13 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
 
-use crate::util::{extract_marker_region, read_text, write_bytes};
+use crate::diagnostic_registry::{DOC as DOC_REL, VALIDATOR_BEGIN as BEGIN, VALIDATOR_END as END};
+use crate::util::{
+    extract_marker_region, is_scoped_diagnostic_id as is_rule_id, md_table_rows, read_text,
+    write_bytes,
+};
 
-const DOC_REL: &str = "docs/DIAGNOSTICS.md";
 const GENERATED_REL: &str = "crates/splot-validate/src/explain/generated.rs";
-const BEGIN: &str = "<!-- validator-diagnostics-registry:begin -->";
-const END: &str = "<!-- validator-diagnostics-registry:end -->";
 
 type Entry = (String, String, Option<String>, String);
 
@@ -42,11 +43,7 @@ fn parse_entries(doc: &str) -> Result<Vec<Entry>> {
     let region = extract_marker_region(doc, BEGIN, END)
         .with_context(|| format!("gen-explain: in {DOC_REL}"))?;
     let mut entries: Vec<Entry> = Vec::new();
-    for line in region.lines().map(str::trim).filter(|l| l.starts_with('|')) {
-        let mut cells: Vec<&str> = line.split('|').skip(1).collect();
-        if cells.last().is_some_and(|c| c.trim().is_empty()) {
-            cells.pop();
-        }
+    for cells in md_table_rows(region) {
         let Some(id) = (cells.len() >= 4)
             .then(|| {
                 cells[0]
@@ -55,12 +52,10 @@ fn parse_entries(doc: &str) -> Result<Vec<Entry>> {
                     .and_then(|s| s.strip_suffix('`'))
             })
             .flatten()
+            .filter(|id| is_rule_id(id))
         else {
             continue;
         };
-        if !is_rule_id(id) {
-            continue;
-        }
         let sev = cells[1].trim();
         if sev.is_empty()
             || !sev
@@ -89,19 +84,6 @@ fn parse_entries(doc: &str) -> Result<Vec<Entry>> {
         );
     }
     Ok(entries)
-}
-
-fn is_rule_id(s: &str) -> bool {
-    let Some((ns, id)) = s.split_once('/') else {
-        return false;
-    };
-    !id.contains('/')
-        && [ns, id].into_iter().all(|seg| {
-            !seg.is_empty()
-                && seg
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        })
 }
 
 fn render_generated(entries: &[Entry]) -> String {

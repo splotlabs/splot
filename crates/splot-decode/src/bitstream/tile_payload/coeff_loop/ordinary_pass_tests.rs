@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use crate::bitstream::tile_payload::{symbol_decoder, write_symbol};
-use crate::test_support::symbol_encoder::SymbolEncoder;
 use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_core::span::ByteOffset;
 use splot_core::symbol::{CdfUpdateMode, SymbolDecoder};
@@ -11,6 +10,7 @@ use super::super::super::cdf::{
     CoeffCdfSelector as C, FrameCdfSubset, TileCdfSelector as S, TileCdfSubset,
 };
 use super::super::super::coeff_state::{CoeffBlockLines, TileCoeffContextState};
+use super::super::super::test_support::encode_symbol_sequence_with_tail as enc;
 use super::super::transform_block::{CoeffTransformBlockInput, decode_ordinary_transform_block};
 use super::super::{
     EobPtSize, NonZeroCoeffBlockStart, TX_GEOMETRY, read_nonzero_coeff_block_start,
@@ -57,17 +57,6 @@ fn inp(
         lossless,
         scan_order: false,
     }
-}
-fn enc(
-    syms: &[(S, u8)],
-    tail: impl FnOnce(&mut TileCdfSubset, &mut SymbolEncoder),
-) -> (Vec<u8>, TileCdfSubset) {
-    let (mut t, mut e) = (new_tile(), SymbolEncoder::new());
-    for &(sel, sym) in syms {
-        write_symbol(&mut t, &mut e, sel, sym);
-    }
-    tail(&mut t, &mut e);
-    (e.finish().unwrap().into_bytes(), t)
 }
 fn run_live(pay: &[u8], flags: (bool, bool, bool)) -> LiveOut<'_> {
     let (mut t, mut st) = (new_tile(), new_state());

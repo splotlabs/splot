@@ -10,13 +10,14 @@ use splot_tables::tables::loop_restoration::{
 
 use crate::PlaneId;
 use crate::dequant::quantizer_value;
+use crate::error::{bounds_err, len_err, ovf};
 use crate::intra_dc_math::validate_sample_type;
 use crate::loop_restoration::{row_slice, rows_cover};
 use crate::math::{round2_i32, round2_signed_i32};
 use crate::sample_range::CheckedRows;
 use crate::wienerns_filter::eight_bit::ByteLaneOutput;
 use crate::wienerns_filter::{FlatChunks, LumaSimdOutput, LumaSimdSource};
-use crate::{BitDepth, ReconError, ReconSample, Result};
+use crate::{BitDepth, ReconSample, Result};
 use splot_core::simd::SimdBackend;
 
 /// AV2 § 3 `PC_WIENER_NUM_FEATURES`.
@@ -174,10 +175,7 @@ where
     let source = (source.for_depth(params.bit_depth)?, col, origin_x, origin_y);
     let (rows, region_col) = padded_source_region(source, &geo)?;
     let Some(sample_rows) = crate::loop_restoration::SampleRows::of(rows) else {
-        return Err(ReconError::SampleTypeUnsupportedBitDepth {
-            sample_type: T::TYPE_NAME,
-            bit_depth: params.bit_depth,
-        });
+        return Err(crate::error::bad_depth::<T>(params.bit_depth));
     };
     let result = classify_grid_from_cache(
         backend,
@@ -208,20 +206,16 @@ struct ClassifyGridGeometry {
     source_height: usize,
 }
 
-fn overflow(context: &'static str) -> ReconError {
-    ReconError::ArithmeticOverflow { context }
-}
-
 fn classify_grid_geometry(
     params: &PcWienerClassifyParams,
     cell_cols: usize,
     cell_rows: usize,
 ) -> Result<ClassifyGridGeometry> {
-    let feature_span = |cells: usize, ctx: &'static str| {
+    let feature_span = |cells: usize, ctx| {
         (cells - 1)
             .checked_mul(PC_WIENER_BLOCK_SIZE)
             .and_then(|s| s.checked_add(PC_WIENER_FEATURE_WINDOW_SIDE))
-            .ok_or(overflow(ctx))
+            .ok_or(ovf(ctx))
     };
     let feature_width = feature_span(cell_cols, "PC-Wiener feature-grid width")?;
     let feature_height = feature_span(cell_rows, "PC-Wiener feature-grid height")?;
@@ -236,7 +230,7 @@ fn classify_grid_geometry(
         params
             .block_end_x
             .checked_add(2)
-            .ok_or(overflow("PC-Wiener block end plus two"))?,
+            .ok_or(ovf("PC-Wiener block end plus two"))?,
         "PC-Wiener block end plus two",
     )?;
     let source_start_x = coordinate_add(
@@ -253,7 +247,7 @@ fn classify_grid_geometry(
         .checked_sub(source_start_x)
         .and_then(|s| usize::try_from(s).ok())
         .and_then(|s| s.checked_add(1))
-        .ok_or(overflow("PC-Wiener source-grid width"))?;
+        .ok_or(ovf("PC-Wiener source-grid width"))?;
     Ok(ClassifyGridGeometry {
         feature_width,
         feature_start_x,
@@ -263,7 +257,7 @@ fn classify_grid_geometry(
         source_width,
         source_height: feature_height
             .checked_add(2)
-            .ok_or(overflow("PC-Wiener source-grid height"))?,
+            .ok_or(ovf("PC-Wiener source-grid height"))?,
     })
 }
 
@@ -276,22 +270,16 @@ fn padded_source_region<'a, T: ReconSample>(
         .checked_sub(origin_x)
         .and_then(|c| usize::try_from(c).ok())
         .and_then(|c| col.checked_add(c))
-        .ok_or(ReconError::InvalidBounds {
-            context: "PC-Wiener padded source column",
-        })?;
+        .ok_or(bounds_err("PC-Wiener padded source column"))?;
     let region_row = geo
         .source_start_y
         .checked_sub(origin_y)
         .and_then(|r| usize::try_from(r).ok())
-        .ok_or(ReconError::InvalidBounds {
-            context: "PC-Wiener padded source row",
-        })?;
+        .ok_or(bounds_err("PC-Wiener padded source row"))?;
     let sliced = rows
         .get(region_row..)
         .filter(|s| rows_cover(s, region_col, geo.source_height, geo.source_width))
-        .ok_or(ReconError::InvalidBounds {
-            context: "PC-Wiener padded source rows",
-        })?;
+        .ok_or(bounds_err("PC-Wiener padded source rows"))?;
     Ok((sliced, region_col))
 }
 
@@ -331,17 +319,12 @@ fn classify_grid_from_cache<'g>(
     }
     let lut = &scratch.luts[usize::from(scratch.recent_lut)].1;
     let offsets_cache = &scratch.qval_offsets;
-    let cell_count = checked_area(
-        cell_cols,
-        cell_rows,
-        "PC-Wiener classification-grid cell count",
-    )?;
+    let cell_count = cell_cols
+        .checked_mul(cell_rows)
+        .ok_or(ovf("PC-Wiener classification-grid cell count"))?;
     output
         .try_reserve_exact(cell_count)
-        .map_err(|_| ReconError::WorkspaceAllocationFailed {
-            plane: PlaneId::Y,
-            context: "PC-Wiener classification-grid",
-        })?;
+        .map_err(|_| crate::error::alloc_err(PlaneId::Y, "PC-Wiener classification-grid"))?;
     output.resize(cell_count, 0);
     let first_x = usize::try_from(params.x)
         .ok()
@@ -350,9 +333,7 @@ fn classify_grid_from_cache<'g>(
         (x >> 6) << 6 != params.block_start_x
             || params.block_end_x < ((x + 4 * (cell_cols - 1)) >> 6) << 6
     }) {
-        return Err(ReconError::InvalidBounds {
-            context: "PC-Wiener block span",
-        });
+        return Err(bounds_err("PC-Wiener block span"));
     }
     let skip_sums = tx_skip::window_sums(
         backend,
@@ -370,18 +351,12 @@ fn classify_grid_from_cache<'g>(
     scratch
         .feature_rows
         .try_reserve_exact(row_count.saturating_sub(scratch.feature_rows.len()))
-        .map_err(|_| ReconError::WorkspaceAllocationFailed {
-            plane: PlaneId::Y,
-            context: "PC-Wiener feature rows",
-        })?;
+        .map_err(|_| crate::error::alloc_err(PlaneId::Y, "PC-Wiener feature rows"))?;
     scratch.feature_rows.resize(row_count, 0);
     let feature_buf = &mut scratch.feature_rows[..row_count];
     let out_buf = &mut output[..cell_count];
     let tables = (offsets_cache, lut);
-    let rows_missing = || ReconError::BufferLengthMismatch {
-        expected: row_count,
-        actual: 0,
-    };
+    let rows_missing = || len_err(row_count, 0);
     splot_core::with_simd!(backend, simd => {
         let build_row = |buf: &mut [u16], slot: usize, pooled_row: usize| -> Result<()> {
             let planes = buf
@@ -390,10 +365,7 @@ fn classify_grid_from_cache<'g>(
             let (vertical, rest) = planes.split_at_mut(plane_width);
             let (anti_diag, diag) = rest.split_at_mut(plane_width);
             let base = 2 * pooled_row;
-            let src_missing = || ReconError::BufferLengthMismatch {
-                expected: geo.source_width,
-                actual: 0,
-            };
+            let src_missing = || len_err(geo.source_width, 0);
             match source_rows {
                 crate::loop_restoration::SampleRows::U8(r) => {
                     let row = |i| row_slice(r, col, base + i, geo.source_width).ok_or_else(src_missing);
@@ -494,9 +466,7 @@ type SubclassLut = (
 
 pub(super) fn check_tx_skip_cells(_run: PcWienerTxSkipRun, cells: &[u8]) -> Result<()> {
     match cells.iter().position(|&value| value > 1) {
-        Some(_) => Err(ReconError::InvalidParameter {
-            context: "PC-Wiener tx_skip",
-        }),
+        Some(_) => Err(crate::error::param_err("PC-Wiener tx_skip")),
         None => Ok(()),
     }
 }
@@ -515,9 +485,7 @@ fn pooled_feature_columns(geo: &ClassifyGridGeometry) -> Result<[usize; 2]> {
         .block_end_plus_two
         .checked_sub(geo.source_start_x)
         .and_then(|col| usize::try_from(col).ok())
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "PC-Wiener source-grid center column",
-        })?;
+        .ok_or(crate::error::ovf("PC-Wiener source-grid center column"))?;
     Ok([linear_cols, clamped_center])
 }
 
@@ -741,9 +709,7 @@ fn prepare_qval_offsets_cache(
         let normalized_tx_skip = i32::try_from(raw_tx_skip_sum)
             .ok()
             .and_then(|sum| sum.checked_mul(PC_WIENER_NORMALIZER[PC_WIENER_NUM_FEATURES]))
-            .ok_or(ReconError::ArithmeticOverflow {
-                context: "PC-Wiener tx-skip normalization",
-            })?;
+            .ok_or(crate::error::ovf("PC-Wiener tx-skip normalization"))?;
         let offsets = qval_tx_skip_offsets(base_q_idx, normalized_tx_skip, bit_depth)?;
         for (term, offset) in rounding.iter_mut().zip(offsets) {
             *term = offset
@@ -751,9 +717,7 @@ fn prepare_qval_offsets_cache(
                 .and_then(|value| value.checked_mul(1 << scale_shift))
                 .and_then(|value| value.checked_add((1 << scale_shift) >> 1))
                 .filter(|value| value.checked_add(max_product).is_some())
-                .ok_or(ReconError::ArithmeticOverflow {
-                    context: "PC-Wiener qval rounding term",
-                })?;
+                .ok_or(crate::error::ovf("PC-Wiener qval rounding term"))?;
         }
     }
     Ok(())
@@ -834,24 +798,18 @@ pub fn pc_wiener_subclass_table(
     num_classes: usize,
     filter_set_index: usize,
 ) -> Result<&'static [u8; PC_WIENER_LUT_CLASSES]> {
-    if filter_set_index >= PC_WIENER_SUB_CLASSIFY.len() {
-        return Err(ReconError::InvalidBounds {
-            context: "PC-Wiener subclass table index",
-        });
-    }
+    const TARGETS: [usize; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
+    let full = PC_WIENER_SUB_CLASSIFY
+        .get(filter_set_index)
+        .ok_or(bounds_err("PC-Wiener subclass table index"))?;
     if num_classes == PC_WIENER_FULL_CLASSES {
-        Ok(&PC_WIENER_SUB_CLASSIFY[filter_set_index])
-    } else {
-        const TARGETS: [usize; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
-        let target_index =
-            TARGETS
-                .iter()
-                .position(|&c| c == num_classes)
-                .ok_or(ReconError::InvalidBounds {
-                    context: "PC-Wiener subclass target count",
-                })?;
-        Ok(&PC_WIENER_SUB_CLASSIFY2[filter_set_index][target_index])
+        return Ok(full);
     }
+    let target_index = TARGETS
+        .iter()
+        .position(|&c| c == num_classes)
+        .ok_or(bounds_err("PC-Wiener subclass target count"))?;
+    Ok(&PC_WIENER_SUB_CLASSIFY2[filter_set_index][target_index])
 }
 
 struct PcWienerPaddedFilterSetup {
@@ -866,25 +824,51 @@ fn prepare_pc_wiener_padded_filter<T: ReconSample>(
     source: (&[&[T]], usize),
 ) -> Result<PcWienerPaddedFilterSetup> {
     validate_sample_type::<T>(params.bit_depth)?;
-    let _ = validate_pc_wiener_filter(output_len, params)?;
-    let classes =
-        PC_WIENER_CLASSES
-            .get(params.filter_set_index)
-            .ok_or(ReconError::InvalidBounds {
-                context: "PC-Wiener filter set index",
-            })?;
+    if params.width == 0 || params.height == 0 || params.output_stride < params.width {
+        return Err(bounds_err("PC-Wiener filter geometry"));
+    }
+    params
+        .width
+        .checked_mul(params.height)
+        .ok_or(ovf("PC-Wiener filter sample count"))?;
+    let output_expected = (params.height - 1)
+        .checked_mul(params.output_stride)
+        .and_then(|p| p.checked_add(params.width))
+        .ok_or(ovf("PC-Wiener filter output length"))?;
+    if output_len < output_expected {
+        return Err(len_err(output_expected, output_len));
+    }
+    let subclass_count = params
+        .width
+        .div_ceil(PC_WIENER_BLOCK_SIZE)
+        .checked_mul(params.height.div_ceil(PC_WIENER_BLOCK_SIZE))
+        .ok_or(ovf("PC-Wiener subclass count"))?;
+    if params.subclasses.len() < subclass_count {
+        return Err(len_err(subclass_count, params.subclasses.len()));
+    }
+    let classes = PC_WIENER_CLASSES
+        .get(params.filter_set_index)
+        .ok_or(bounds_err("PC-Wiener filter set index"))?;
+    if usize::from(
+        params.subclasses[..subclass_count]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0),
+    ) >= PC_WIENER_FULL_CLASSES
+    {
+        return Err(bounds_err("PC-Wiener filter index"));
+    }
     let padded_width = params
         .width
         .checked_add(2 * PC_WIENER_FILTER_TAP_RADIUS)
-        .ok_or(overflow("PC-Wiener padded width"))?;
+        .ok_or(ovf("PC-Wiener padded width"))?;
     let padded_rows = params
         .height
         .checked_add(2 * PC_WIENER_FILTER_TAP_RADIUS)
-        .ok_or(overflow("PC-Wiener padded height"))?;
+        .ok_or(ovf("PC-Wiener padded height"))?;
     if !rows_cover(source.0, source.1, padded_rows, padded_width) {
-        return Err(ReconError::InvalidBounds {
-            context: "PC-Wiener padded source rows",
-        });
+        return Err(bounds_err("PC-Wiener padded source rows"));
     }
     Ok(PcWienerPaddedFilterSetup {
         classes,
@@ -908,10 +892,8 @@ pub fn pc_wiener_filter_block_padded_with<T: ReconSample>(
     if let Some(destination) = T::u16_slice_mut(output) {
         return filter_pc_wiener_padded(backend, destination, params, source, T::u16_slice, &setup);
     }
-    let destination = T::u8_slice_mut(output).ok_or(ReconError::SampleTypeUnsupportedBitDepth {
-        sample_type: T::TYPE_NAME,
-        bit_depth: params.bit_depth,
-    })?;
+    let destination =
+        T::u8_slice_mut(output).ok_or(crate::error::bad_depth::<T>(params.bit_depth))?;
     filter_pc_wiener_padded(backend, destination, params, source, T::u8_slice, &setup)
 }
 
@@ -931,9 +913,7 @@ fn filter_pc_wiener_padded<
     const R: usize = PC_WIENER_FILTER_TAP_RADIUS;
     let padded_width = params.width + 2 * R;
     let subclass_cols = params.width.div_ceil(PC_WIENER_BLOCK_SIZE);
-    let rows_error = || ReconError::InvalidBounds {
-        context: "PC-Wiener padded source rows",
-    };
+    let rows_error = || bounds_err("PC-Wiener padded source rows");
     let mut flat = FlatChunks::<R>::new();
     let mut window = [&[][..]; PC_WIENER_BLOCK_SIZE + 2 * R];
     #[cfg(target_arch = "x86_64")]
@@ -1127,58 +1107,6 @@ const _: () = {
 
 const PC_WIENER_WINDOW_ROWS: usize = 2 * PC_WIENER_FILTER_TAP_RADIUS + 1;
 
-fn validate_pc_wiener_filter(
-    output_len: usize,
-    params: &PcWienerFilter<'_>,
-) -> Result<(usize, &'static [[i32; 13]; PC_WIENER_FULL_CLASSES])> {
-    if params.width == 0 || params.height == 0 || params.output_stride < params.width {
-        return Err(ReconError::InvalidBounds {
-            context: "PC-Wiener filter geometry",
-        });
-    }
-    let sample_count = checked_area(params.width, params.height, "PC-Wiener filter sample count")?;
-    let output_expected = (params.height - 1)
-        .checked_mul(params.output_stride)
-        .and_then(|p| p.checked_add(params.width))
-        .ok_or(overflow("PC-Wiener filter output length"))?;
-    if output_len < output_expected {
-        return Err(ReconError::BufferLengthMismatch {
-            expected: output_expected,
-            actual: output_len,
-        });
-    }
-    let subclass_count = params
-        .width
-        .div_ceil(PC_WIENER_BLOCK_SIZE)
-        .checked_mul(params.height.div_ceil(PC_WIENER_BLOCK_SIZE))
-        .ok_or(overflow("PC-Wiener subclass count"))?;
-    if params.subclasses.len() < subclass_count {
-        return Err(ReconError::BufferLengthMismatch {
-            expected: subclass_count,
-            actual: params.subclasses.len(),
-        });
-    }
-    let filters =
-        PC_WIENER_FILTERS
-            .get(params.filter_set_index)
-            .ok_or(ReconError::InvalidBounds {
-                context: "PC-Wiener filter set index",
-            })?;
-    if usize::from(
-        params.subclasses[..subclass_count]
-            .iter()
-            .copied()
-            .max()
-            .unwrap_or(0),
-    ) >= filters.len()
-    {
-        return Err(ReconError::InvalidBounds {
-            context: "PC-Wiener filter index",
-        });
-    }
-    Ok((sample_count, filters))
-}
-
 fn qval_tx_skip_offsets(
     qindex: u32,
     tx_skip: i32,
@@ -1187,18 +1115,18 @@ fn qval_tx_skip_offsets(
     let qstep_shift = QUANT_TABLE_BITS + 10;
     let qstep = round2_i32(
         i32::try_from(quantizer_value(qindex, 0, bit_depth))
-            .map_err(|_| overflow("PC-Wiener quantizer value"))?,
+            .map_err(|_| ovf("PC-Wiener quantizer value"))?,
         u32::from(bit_depth.bits() - 8),
     );
     let prod = round2_i32(
         tx_skip
             .checked_mul(qstep)
-            .ok_or(overflow("PC-Wiener tx-skip quantizer product"))?,
+            .ok_or(ovf("PC-Wiener tx-skip quantizer product"))?,
         8,
     );
     let shifted = tx_skip
         .checked_shl(qstep_shift - 8)
-        .ok_or(overflow("PC-Wiener tx-skip shift"))?;
+        .ok_or(ovf("PC-Wiener tx-skip shift"))?;
     let mut offsets = [0i32; PC_WIENER_NUM_FEATURES];
     for (i, offset) in offsets.iter_mut().enumerate() {
         let [w0, w1, w2] = MODE_WEIGHTS[i];
@@ -1206,30 +1134,27 @@ fn qval_tx_skip_offsets(
             .checked_mul(shifted)
             .and_then(|v| v.checked_add(w1.checked_mul(qstep)?))
             .and_then(|v| v.checked_add(w2.checked_mul(prod)?))
-            .ok_or(overflow("PC-Wiener tx-skip qval"))?;
+            .ok_or(ovf("PC-Wiener tx-skip qval"))?;
         *offset = MODE_OFFSETS[i]
             .checked_add(round2_signed_i32(qval, qstep_shift))
             .and_then(|v| v.checked_mul(255))
-            .ok_or(overflow("PC-Wiener tx-skip qval offset"))?;
+            .ok_or(ovf("PC-Wiener tx-skip qval offset"))?;
     }
     Ok(offsets)
 }
 
 fn validate_params(params: &PcWienerClassifyParams) -> Result<()> {
-    if params.block_start_x > params.block_end_x {
-        return Err(ReconError::InvalidBounds {
-            context: "block x range",
-        });
-    }
-    if params.luma_stripe_start_y > params.luma_stripe_end_y {
-        return Err(ReconError::InvalidBounds {
-            context: "stripe y range",
-        });
-    }
-    if params.tile_start_y > params.tile_end_y {
-        return Err(ReconError::InvalidBounds {
-            context: "tile y range",
-        });
+    for (bad, ctx) in [
+        (params.block_start_x > params.block_end_x, "block x range"),
+        (
+            params.luma_stripe_start_y > params.luma_stripe_end_y,
+            "stripe y range",
+        ),
+        (params.tile_start_y > params.tile_end_y, "tile y range"),
+    ] {
+        if bad {
+            return Err(bounds_err(ctx));
+        }
     }
     usize_to_isize(params.block_end_x, "PC-Wiener block end x")?;
     Ok(())
@@ -1237,16 +1162,12 @@ fn validate_params(params: &PcWienerClassifyParams) -> Result<()> {
 
 #[inline]
 fn usize_to_isize(value: usize, context: &'static str) -> Result<isize> {
-    isize::try_from(value).map_err(|_| overflow(context))
+    isize::try_from(value).map_err(|_| ovf(context))
 }
 
 #[inline]
 fn coordinate_add(value: isize, delta: isize, context: &'static str) -> Result<isize> {
-    value.checked_add(delta).ok_or(overflow(context))
-}
-
-fn checked_area(width: usize, height: usize, context: &'static str) -> Result<usize> {
-    width.checked_mul(height).ok_or(overflow(context))
+    value.checked_add(delta).ok_or(ovf(context))
 }
 
 #[cfg(test)]

@@ -20,13 +20,8 @@ impl DistinctMlayerTracker {
     pub(super) fn reset_cvs(&mut self, x: XId, tu: u64) {
         let i = usize::from(x.get());
         let seen = self.per_x_tu[i];
-        self.per_x[i] = (!seen.is_empty()).then(|| {
-            (
-                seen,
-                Some(tu),
-                self.per_x[i].is_some_and(|s| s.2 && s.1 == Some(tu)),
-            )
-        });
+        let rep = self.per_x[i].is_some_and(|s| s.2 && s.1 == Some(tu));
+        self.per_x[i] = (!seen.is_empty()).then_some((seen, Some(tu), rep));
     }
     pub(super) fn advance_tu(&mut self) {
         for x in core::mem::take(&mut self.tu_x).iter() {
@@ -178,7 +173,7 @@ impl ValidatorContext {
             && let Some(soff) = self.parser.sequence(x, sid).and_then(|s| s.offset)
             && self.once.insert((
                 "annex_a",
-                u64::from(x.get()) | (u64::from(sid.get()) << 8),
+                seq_tag(x, sid),
                 self.cvs.gen_epoch(x),
                 annex_a_fp(&g),
                 0,
@@ -331,8 +326,10 @@ impl ValidatorContext {
             .and_then(|a| a.3.as_ref())
             .map(|r| (r.0.xlayer_map & 0x7FFF_FFFF).count_ones());
         let p = &mut self.iop.pending;
-        p.max_emb = p.max_emb.max(u32::from(g.seq_max_mlayer_count.get()));
-        p.anchor = Some(anchor);
+        (p.max_emb, p.anchor) = (
+            p.max_emb.max(u32::from(g.seq_max_mlayer_count.get())),
+            Some(anchor),
+        );
         if let Some(c) = gcnt {
             max_opt(&mut p.act_global_cnt, c);
         }
@@ -694,11 +691,12 @@ pub(crate) fn parse_external_hls(bytes: &[u8]) -> Result<ExternalHlsObjects, Ext
                 if ops.reset_flag || ops.ops_cnt == 0 {
                     return unsup("Supply a definition without an operating point set reset.");
                 }
-                if ops.payloads.iter().any(|p| {
-                    p.xlayer_entries
-                        .iter()
-                        .any(|e| matches!(e.mlayer, OpsMlayerSource::Inherited { .. }))
-                }) {
+                if ops
+                    .payloads
+                    .iter()
+                    .flat_map(|p| &p.xlayer_entries)
+                    .any(|e| matches!(e.mlayer, OpsMlayerSource::Inherited { .. }))
+                {
                     return unsup("Supply operating points without inherited layer configuration.");
                 }
                 ctx.check_ops_semantics(&obu, &ops, &mut rep);

@@ -366,14 +366,15 @@ pub(crate) fn short_frame_header(
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn header_bytes() -> Vec<u8> {
-        let mut b = Vec::new();
-        write_ivf_header(&mut b, &IvfHeader::new(*b"AV02", 1920, 1080, 24, 1, 1)).unwrap();
-        b
-    }
     #[test]
     fn ivf_header_frames_warnings_and_errors() {
-        let h = parse_ivf_header(&header_bytes()).unwrap();
+        let mut hdr_bytes = Vec::new();
+        write_ivf_header(
+            &mut hdr_bytes,
+            &IvfHeader::new(*b"AV02", 1920, 1080, 24, 1, 1),
+        )
+        .unwrap();
+        let h = parse_ivf_header(&hdr_bytes).unwrap();
         assert_eq!(
             (
                 h.version,
@@ -387,20 +388,20 @@ mod tests {
             ),
             (0, IVF_HEADER_SIZE, *b"AV02", 1920, 1080, 24, 1, 1)
         );
-        let mut bad_sig = header_bytes();
+        let mut bad_sig = hdr_bytes.clone();
         bad_sig[0..4].copy_from_slice(b"FIKD");
         assert!(
             matches!(parse_ivf_header(&bad_sig), Err(IvfError::InvalidSignature { signature, .. }) if signature == *b"FIKD")
         );
         assert!(
-            matches!(parse_ivf_header(&header_bytes()[..20]), Err(IvfError::TruncatedHeader { offset, needed: 12 }) if offset == ByteOffset::new(20))
+            matches!(parse_ivf_header(&hdr_bytes[..20]), Err(IvfError::TruncatedHeader { offset, needed: 12 }) if offset == ByteOffset::new(20))
         );
-        let mut short_len = header_bytes();
+        let mut short_len = hdr_bytes.clone();
         short_len[6..8].copy_from_slice(&31u16.to_le_bytes());
         assert!(
             matches!(parse_ivf_header(&short_len), Err(IvfError::InvalidHeaderLength { offset, header_len: 31 }) if offset == ByteOffset::new(6))
         );
-        let mut bytes = header_bytes();
+        let mut bytes = hdr_bytes.clone();
         write_ivf_frame(&mut bytes, 7, &[0x01, 0x08]).unwrap();
         let p = parse_ivf_partial(&bytes);
         assert!(p.error.is_none() && p.warnings.is_empty() && p.frames.len() == 1);
@@ -423,7 +424,7 @@ mod tests {
                 &[0x01u8, 0x08][..]
             )
         );
-        let mut warn = header_bytes();
+        let mut warn = hdr_bytes.clone();
         write_ivf_frame(&mut warn, 0, &[0x01, 0x08]).unwrap();
         warn.extend_from_slice(&[0x05, 0x00]);
         let pw = parse_ivf_partial(&warn);
@@ -437,7 +438,7 @@ mod tests {
                         needed: 10
                     }]
         );
-        let mut cb = header_bytes();
+        let mut cb = hdr_bytes.clone();
         write_ivf_frame(&mut cb, 0, &[]).unwrap();
         cb.push(5);
         let mut cur = IvfFrameCursor::new(&cb, parse_ivf_header(&cb).unwrap());
@@ -448,7 +449,7 @@ mod tests {
             matches!(cur.next_frame_record(), Ok(IvfFrameRead::Warning(_))) && !cur.has_remaining()
         );
         assert_eq!(cur.next_frame_record(), Ok(IvfFrameRead::End));
-        let mut ti = header_bytes();
+        let mut ti = hdr_bytes.clone();
         ti.extend_from_slice(&[0x05, 0x00]);
         let pt = parse_ivf_partial(&ti);
         assert!(
@@ -469,7 +470,7 @@ mod tests {
                     })
                 )
         );
-        let mut tp = header_bytes();
+        let mut tp = hdr_bytes;
         write_ivf_frame(&mut tp, 0, &[0x01, 0x08]).unwrap();
         tp.extend_from_slice(&5u32.to_le_bytes());
         tp.extend_from_slice(&3u64.to_le_bytes());

@@ -42,10 +42,7 @@ impl<'a> PictureAtlasView<'a> {
 impl Serialize for PictureAtlasView<'_> {
     fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
         let mut m = ser.serialize_map(Some(3))?;
-        m.serialize_entry("extended_layer_id", &self.1)?;
-        m.serialize_entry("embedded_layer_id", &self.2)?;
-        let assocs: Vec<_> = self.0.iter().map(AssocView).collect();
-        m.serialize_entry("associations", &assocs)?;
+        ser_kv!(m; "extended_layer_id" => self.1, "embedded_layer_id" => self.2, "associations" => self.0.iter().map(AssocView).collect::<Vec<_>>());
         m.end()
     }
 }
@@ -54,17 +51,7 @@ struct AssocView<'a>(&'a AtlasAssociation);
 impl Serialize for AssocView<'_> {
     fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
         let (a, mut m) = (self.0, ser.serialize_map(Some(8))?);
-        m.serialize_entry("scope_xlayer_id", &a.scope.get())?;
-        m.serialize_entry("atlas_id", &a.atlas_id)?;
-        m.serialize_entry(
-            "lcr_offset",
-            &a.lcr_offset.map(splot_core::span::ByteOffset::get),
-        )?;
-        m.serialize_entry("segment_id", &a.segment_id)?;
-        m.serialize_entry("segment_index", &a.segment_index())?;
-        m.serialize_entry("priority_order", &a.priority_order)?;
-        m.serialize_entry("rendering_method", &a.rendering_method)?;
-        m.serialize_entry("layout", &a.layout.as_deref().map(LayoutView))?;
+        ser_kv!(m; "scope_xlayer_id" => a.scope.get(), "atlas_id" => a.atlas_id, "lcr_offset" => a.lcr_offset.map(splot_core::span::ByteOffset::get), "segment_id" => a.segment_id, "segment_index" => a.segment_index(), "priority_order" => a.priority_order, "rendering_method" => a.rendering_method, "layout" => a.layout.as_deref().map(LayoutView));
         m.end()
     }
 }
@@ -73,14 +60,7 @@ struct LayoutView<'a>(&'a splot_decode::AtlasLayout);
 impl Serialize for LayoutView<'_> {
     fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
         let (l, mut m) = (self.0, ser.serialize_map(Some(5))?);
-        m.serialize_entry("byte_offset", &l.offset.get())?;
-        m.serialize_entry("external", &l.external)?;
-        m.serialize_entry("mode", &l.atlas.mode.idc())?;
-        m.serialize_entry(
-            "explicit_segment_ids",
-            &l.atlas.label.signaled_atlas_segment_ids,
-        )?;
-        m.serialize_entry("segment_ids", &l.atlas.label.segment_ids)?;
+        ser_kv!(m; "byte_offset" => l.offset.get(), "external" => l.external, "mode" => l.atlas.mode.idc(), "explicit_segment_ids" => l.atlas.label.signaled_atlas_segment_ids, "segment_ids" => &l.atlas.label.segment_ids);
         m.end()
     }
 }

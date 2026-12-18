@@ -29,10 +29,7 @@ pub fn reconstruct_add_residual_with<T: ReconSample>(
         } else {
             out.len()
         };
-        return Err(ReconError::BufferLengthMismatch {
-            expected: prediction.len(),
-            actual,
-        });
+        return Err(crate::error::len_err(prediction.len(), actual));
     }
     let max_sample = bit_depth.max_sample();
     validate_prediction_range(backend, prediction, max_sample)?;

@@ -56,13 +56,8 @@ pub(super) fn validate_slice_with_options(
     data: &[u8],
     opt: &ValidationOptions,
 ) -> ValidationReport {
-    run_stream(
-        TemporalUnitReader::with_max_unit_bytes(std::io::Cursor::new(data), usize::MAX),
-        opt,
-        None,
-        || false,
-    )
-    .report
+    let r = TemporalUnitReader::with_max_unit_bytes(std::io::Cursor::new(data), usize::MAX);
+    run_stream(r, opt, None, || false).report
 }
 
 pub(super) fn validate_reader_with_options<R: Read>(
@@ -85,12 +80,8 @@ pub(super) fn validate_reader_with_evidence<R: Read>(
     limits: ValidationLimits,
     cancel: impl FnMut() -> bool,
 ) -> ValidationExecution {
-    run_stream(
-        TemporalUnitReader::with_max_unit_bytes(r, limits.max_unit_bytes),
-        opt,
-        Some(limits),
-        cancel,
-    )
+    let r = TemporalUnitReader::with_max_unit_bytes(r, limits.max_unit_bytes);
+    run_stream(r, opt, Some(limits), cancel)
 }
 
 fn run_stream<R: Read>(
@@ -99,8 +90,10 @@ fn run_stream<R: Read>(
     limits: Option<ValidationLimits>,
     cancel: impl FnMut() -> bool,
 ) -> ValidationExecution {
-    let max_findings = limits.map_or(usize::MAX, |limits| limits.max_diagnostics);
-    let mut session = ValidationSession::new(opt.clone(), max_findings);
+    let mut session = ValidationSession::new(
+        opt.clone(),
+        limits.map_or(usize::MAX, |l| l.max_diagnostics),
+    );
     let completion = run_session(&mut session, reader, limits, cancel, |_, _, _| {});
     session.into_execution(completion)
 }
@@ -154,8 +147,10 @@ pub(crate) fn run_session<R: Read>(
                 });
             }
         };
-        let end = offset.saturating_add(bytes.len() as u64);
-        let mut obus = Obus::new(bytes, offset);
+        let (end, mut obus) = (
+            offset.saturating_add(bytes.len() as u64),
+            Obus::new(bytes, offset),
+        );
         while obus.offset() < end {
             if cancel() {
                 break 'stream Comp::Cancelled;

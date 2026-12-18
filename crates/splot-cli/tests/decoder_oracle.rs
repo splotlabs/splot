@@ -18,7 +18,7 @@ use serde::Deserialize;
 use splot_core::stream_reader::{StreamUnit, TemporalUnitReader};
 use splot_decode::{
     DataProps, DecodeContext, DecodeOptions, DecodeRuntimeConfig, Decoder, DecoderSettings,
-    Picture, PictureSamples, PlaneId, SendStatus,
+    SendStatus,
 };
 use splot_parallel::ThreadCount;
 
@@ -80,6 +80,11 @@ fn decode_raw_with(
     ctx.decode_raw_bytes(bytes, *options, &mut out)?;
     Ok(out)
 }
+fn append_raw(pic: &splot_decode::Picture, out: &mut Vec<u8>) {
+    if let Some(frame) = pic.decoded_frame() {
+        frame.for_each_visible_byte_chunk(|chunk| out.extend_from_slice(chunk));
+    }
+}
 fn decode_streaming(bytes: &[u8], threads: usize) -> splot_decode::Result<Vec<u8>> {
     let (mut dec, mut out, mut reader) = (
         Decoder::new(DecoderSettings::default().with_threads(ThreadCount::from(threads)))?,
@@ -104,20 +109,6 @@ fn decode_streaming(bytes: &[u8], threads: usize) -> splot_decode::Result<Vec<u8
     dec.drain();
     drain(&mut dec)?;
     Ok(out)
-}
-fn append_raw(picture: &Picture, out: &mut Vec<u8>) {
-    for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
-        match picture.plane(plane) {
-            Some(PictureSamples::Eight(p)) => {
-                p.visible_rows().for_each(|r| out.extend_from_slice(r));
-            }
-            Some(PictureSamples::Ten(p)) => p
-                .visible_rows()
-                .flatten()
-                .for_each(|s| out.extend_from_slice(&s.to_le_bytes())),
-            None => {}
-        }
-    }
 }
 fn check_fixture(vectors: &Path, fx: &Fixture, threads: usize) {
     let bytes = std::fs::read(vectors.join(format!("{}.ivf", fx.id)))
