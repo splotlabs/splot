@@ -319,6 +319,11 @@ impl LeafRecord {
     }
 
     #[inline]
+    pub(super) const fn is_global_mv(&self, list: usize) -> bool {
+        self.global_mv_lists() & (1 << list) != 0 && self.model_bits() & Self::SPLAT0 == 0
+    }
+
+    #[inline]
     pub const fn inter_refs(&self) -> Option<(i8, Option<i8>)> {
         if self.flags.is_inter() {
             Some((self.flags.ref_frame0(), self.flags.ref_frame1()))
@@ -1173,18 +1178,7 @@ impl NeighbourMvGrid {
 
     /// The per-list splat warp models of `leaf`.
     pub fn splat_models(&self, leaf: &LeafRecord) -> [Option<[i32; 6]>; 2] {
-        let models = self
-            .planes
-            .models
-            .get(leaf.models_index()..)
-            .unwrap_or_default();
-        let bits = leaf.model_bits();
-        let splat0 = bits & LeafRecord::SPLAT0 != 0;
-        let splat1 = bits & LeafRecord::SPLAT1 != 0;
-        [
-            models.first().copied().filter(|_| splat0),
-            models.get(usize::from(splat0)).copied().filter(|_| splat1),
-        ]
+        [self.splat(leaf, 0), self.splat(leaf, 1)]
     }
 
     /// Moves the window down to the superblock row holding tile row `row`.
@@ -1493,11 +1487,6 @@ impl NeighbourMvGrid {
     #[inline]
     pub(super) fn sub_mvs(&self, leaf: &LeafRecord, at: (i32, i32)) -> [MotionVector; 2] {
         [self.sub_mv(leaf, 0, at), self.sub_mv(leaf, 1, at)]
-    }
-
-    #[inline]
-    pub(super) fn is_global_mv(&self, leaf: &LeafRecord, list: usize) -> bool {
-        leaf.global_mv_lists() & (1 << list) != 0 && self.splat(leaf, 0).is_none()
     }
 
     #[inline(never)]

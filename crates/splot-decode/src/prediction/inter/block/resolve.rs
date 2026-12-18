@@ -293,9 +293,12 @@ inter_fns! {
             InterMotionSyntax::Compound(c) => (compound_motion(block, syntax, c, state)?, c.local_warp, if c.is_global() { [block.ref_frame0, c.ref_frame1].map(global) } else { [false; 2] }),
             InterMotionSyntax::Bru => (ResolvedInterBlock { mv: [MotionVector::ZERO; 2], warp_params: [None; 2], blend: syntax.blend }, false, [false; 2]),
         };
-        let splat_warp = if local_warp { resolved.warp_params } else { [None; 2] };
-        if let Some(p) = splat_warp[0] { state.warp_param_bank.update(block.ref_frame0, p); }
-        if let (Some(r), Some(p)) = (block.ref_frame1, splat_warp[1]) { state.warp_param_bank.update(r, p); }
+        let splat_warp = if local_warp {
+            let [first, second] = resolved.warp_params;
+            if let Some(p) = first { state.warp_param_bank.update(block.ref_frame0, p); }
+            if let (Some(r), Some(p)) = (block.ref_frame1, second) { state.warp_param_bank.update(r, p); }
+            resolved.warp_params
+        } else { [None; 2] };
         let weight = resolved.blend.cwp_weight();
         state.grid.record_leaf_motion(leaf, block.mi_row, block.mi_col, block.bw4, block.bh4, NeighbourMotionValues {
             mv: resolved.mv, cwp_weight: weight, global_mv, splat_warp,
