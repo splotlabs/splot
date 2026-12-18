@@ -15,18 +15,18 @@ inputs:
     default: ""
   # Cargo puts each crate's outputs under build/<crate>. For workspace
   # crates, keep only the incremental data that rustc checks against source.
+  # Name the crate directories: the cache saves a matched directory with all
+  # its files, and an exclusion below it has no effect.
   paths:
     description: Downloaded crates, dependency builds and incremental data
     default: |
       ~/.cargo/registry/cache
       ~/.cargo/registry/index
-      target/*/build
-      target/*/debug/build
-      !target/**/build/splot-*/**
-      !target/**/build/xtask/**
+      target/*/build/*
+      target/*/debug/build/*
+      !target/**/build/splot-*
+      !target/**/build/xtask
       target/**/incremental
-      !target/**/*.profraw
-      !target/**/*.profdata
 runs:
   using: composite
   steps:
