@@ -389,6 +389,8 @@ class PublicationTest(unittest.TestCase):
             return {"number": 2}
         if endpoint == "releases":
             self.assertEqual(args[:2], ("--method", "POST"))
+            self.assertIn(f"tag_name={TAG}", args)
+            self.assertFalse(any(arg.startswith("target_commitish=") for arg in args))
             self.assertIn("draft=true", args)
             self.assertIn("make_latest=false", args)
             self.assertFalse(self.releases)
@@ -436,6 +438,16 @@ class PublicationTest(unittest.TestCase):
         if name.endswith(".sha256"):
             self.assertEqual(("sha256:" + deliver.digest(path), path.stat().st_size), (digest, size))
         self.assets[name] = {"name": name, "state": "uploaded", "digest": digest, "size": size}
+
+    def test_tag_change_during_draft_creation_stops_before_upload(self):
+        self.releases.clear()
+        with (
+            patch.object(deliver, "asset_checksums", return_value=EXPECTED),
+            patch.object(deliver, "tags", side_effect=lambda: {TAG: "b" * 40 if self.releases else SHA}),
+            self.assertRaisesRegex(SystemExit, "resolves to"),
+        ):
+            deliver.publish(TAG, SHA, "2", Path.cwd())
+        self.assertEqual(self.writes, ["create draft"])
 
     def test_interrupted_upload_reuses_matching_assets_and_public_release(self):
         self.releases.clear()
