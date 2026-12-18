@@ -29,7 +29,7 @@ pub use self::tx_records::WienerNsLrTxSkipTransformRecord;
 
 gen_structs! {
     #[derive(Clone, Copy)]
-    pub struct FilterRecordNeeds { pub(crate) deblock: bool, pub(crate) tx_skip: bool }
+    pub struct FilterRecordNeeds { pub(crate) deblock: bool, pub(crate) tx_skip: bool, pub(crate) record_coded_skip: bool }
     #[derive(Clone, Copy)]
     pub(crate) struct DirectDeblockFacts { pub(crate) mi_rows: usize, pub(crate) mi_cols: usize, pub(crate) luma_active: bool, pub(crate) chroma_sub: Option<(usize, usize)> }
     #[derive(Default)]
@@ -58,16 +58,18 @@ impl FilterRecordNeeds {
     pub const ALL: Self = Self {
         deblock: true,
         tx_skip: true,
+        record_coded_skip: true,
     };
     def_fns! {
-        pub(crate) fn from_frame(core: &splot_core::headers::frame::FrameHeaderCore) -> Self => Self {
-            deblock: core.deblocking_filter_params.as_ref().is_some_and(|f| f.apply_deblocking_filter != [false; 4])
-                || core.lossless_info.as_ref().is_some_and(|i| i.has_lossless_segment),
-            tx_skip: core.cdef_params.as_ref().is_some_and(|c| c.cdef_on_skip_txfm_frame_enable == Some(false)) || lr_uses_tx_skip(core),
+        pub(crate) fn from_frame(core: &splot_core::headers::frame::FrameHeaderCore) -> Self => {
+            let deblock = core.deblocking_filter_params.as_ref().is_some_and(|f| f.apply_deblocking_filter != [false; 4])
+                || core.lossless_info.as_ref().is_some_and(|i| i.has_lossless_segment);
+            let tx_skip = core.cdef_params.as_ref().is_some_and(|c| c.cdef_on_skip_txfm_frame_enable == Some(false)) || lr_uses_tx_skip(core);
+            Self { deblock, tx_skip, record_coded_skip: tx_skip && !deblock }
         };
         pub(crate) const fn any(self) -> bool => self.deblock || self.tx_skip;
-        pub(crate) fn record_luma(self, blocks: &mut Vec<crate::filters::deblock::DeblockBlock>, skips: &mut Vec<WienerNsLrTxSkipTransformRecord>, block: crate::filters::deblock::DeblockBlock, eob: usize) => {
-            if self.tx_skip { skips.push(WienerNsLrTxSkipTransformRecord::from_luma(&block, eob)); }
+        pub(crate) fn record_luma(self, blocks: &mut Vec<crate::filters::deblock::DeblockBlock>, skips: &mut Vec<WienerNsLrTxSkipTransformRecord>, block: crate::filters::deblock::DeblockBlock) => {
+            if self.record_coded_skip { skips.push(block.coded_skip()); }
             if self.deblock { blocks.push(block); }
         };
     }
