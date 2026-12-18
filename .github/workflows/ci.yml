@@ -283,17 +283,36 @@ jobs:
 
   decode-release:
     runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "1"
+      CARGO_PROFILE_CI_RELEASE_CODEGEN_UNITS: "256"
     steps:
       - *checkout
       - *rust
 
-      # No cargo cache: third-party crates take about 12 s of a release build.
+      # Cache only the data that rustc checks against the current sources.
+      # Cargo builds both test binaries on every checkout.
+      - id: decode-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/ci-release/incremental
+          key: decode-release-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles('crates/splot-core/**', 'crates/splot-tables/**', 'crates/splot-parallel/**', 'crates/splot-recon/**', 'crates/splot-decode/**') }}
+          restore-keys: |
+            decode-release-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+
       - run: cargo test -p splot-decode --profile ci-release --lib --locked
 
       - name: Discover and verify an exact kernel case
         run: |
           python3 scripts/kernel-suite.py list --profile ci-release --suite splot_decode --case gdf/portable/mixed/Eight/16x2 --exact --json
           python3 scripts/kernel-suite.py verify --profile ci-release --suite splot_decode --case gdf/portable/mixed/Eight/16x2 --exact --json
+
+      - name: Save incremental compilation data
+        if: steps.decode-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || !steps.decode-cache.outputs.cache-matched-key)
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/ci-release/incremental
+          key: ${{ steps.decode-cache.outputs.cache-primary-key }}
 
   build-sample-decoder:
     runs-on: ubuntu-latest
