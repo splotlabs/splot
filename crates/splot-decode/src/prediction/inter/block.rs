@@ -510,10 +510,12 @@ inter_fns! {
         work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>,
         segment_id_state: &mut TileSegmentIdState, previous_segment_ids: Option<&FrameSegmentIdMap>,
         sequence: &SequenceHeader, core: &FrameHeaderCore, frontier: &DecodeBlockFrontier,
-        n4w: usize, n4h: usize, pre_skip: bool, skip_flag: bool, tile_offset: ByteOffset,
+        n4w: usize, n4h: usize, skip_flag: bool, tile_offset: ByteOffset,
     ) -> Result<u8> => {
         if !segmentation_enabled(core) { return Ok(0); }
-        read_enabled_segment_id(work_unit, symbols, segment_id_state, previous_segment_ids, sequence, core, frontier, n4w, n4h, pre_skip, skip_flag, tile_offset)
+        let id = read_enabled_segment_id(work_unit, symbols, segment_id_state, previous_segment_ids, sequence, core, frontier, n4w, n4h, skip_flag, tile_offset)?;
+        segment_id_state.record_block(frontier.r, frontier.c, n4w, n4h, id);
+        Ok(id)
     };
     #[expect(clippy::too_many_arguments)]
     #[inline(never)]
@@ -521,13 +523,12 @@ inter_fns! {
         work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>,
         segment_id_state: &mut TileSegmentIdState, previous_segment_ids: Option<&FrameSegmentIdMap>,
         sequence: &SequenceHeader, core: &FrameHeaderCore, frontier: &DecodeBlockFrontier,
-        n4w: usize, n4h: usize, pre_skip: bool, skip_flag: bool, tile_offset: ByteOffset,
+        n4w: usize, n4h: usize, skip_flag: bool, tile_offset: ByteOffset,
     ) -> Result<u8> => {
         let Some(seg) = core.segmentation_params.as_ref().filter(|s| s.segmentation_enabled) else { return Ok(0); };
         let pred_seg = || previous_segment_ids.map_or(0, |m| m.block_min(frontier.r, frontier.c, n4w, n4h));
         if !seg.segmentation_update_map { return Ok(pred_seg()); }
-        if pre_skip && !seg.seg_id_pre_skip { return Ok(0); }
-        if !pre_skip && skip_flag {
+        if skip_flag {
             segment_id_state.record_predicted(frontier.r, frontier.c, n4w, n4h, false);
             return read_segment_id(work_unit, symbols, segment_id_state, sequence, core, frontier, true, tile_offset);
         }
@@ -627,7 +628,7 @@ inter_fns! {
         let seg_pre_skip = params.seg_pre_skip;
         let mut segment_id = if frontier.is_chroma_part() { segment_id_state.cell(mi_row, mi_col).unwrap_or(0) } else { 0 };
         if !frontier.is_chroma_part() && seg_pre_skip {
-            segment_id = read_inter_segment_id(work_unit, symbols, segment_id_state, previous_segment_ids, sequence, core, frontier, n4w, n4h, true, false, tile_offset)?;
+            segment_id = read_inter_segment_id(work_unit, symbols, segment_id_state, previous_segment_ids, sequence, core, frontier, n4w, n4h, false, tile_offset)?;
         }
         let (segment_skips, segment_globalmv) = (segment_has(params.segment_skip, segment_id), segment_has(params.segment_globalmv, segment_id));
         let skip_mode = if segment_skips || segment_globalmv { 0 } else {
@@ -649,7 +650,7 @@ inter_fns! {
                 } else { IntrabcUseSkip::default() };
                 intrabc_skip = use_skip.skip_flag;
                 if !seg_pre_skip {
-                    segment_id = read_inter_segment_id(work_unit, symbols, segment_id_state, previous_segment_ids, sequence, core, frontier, n4w, n4h, false, use_skip.skip_flag, tile_offset)?;
+                    segment_id = read_inter_segment_id(work_unit, symbols, segment_id_state, previous_segment_ids, sequence, core, frontier, n4w, n4h, use_skip.skip_flag, tile_offset)?;
                 }
                 gdf_state.read_for_block(work_unit, symbols, frontier, tile_offset)?;
                 cdef_state.read_for_block(work_unit, symbols, core, frontier, n4w, n4h, use_skip.skip_flag, tile_offset)?;
@@ -659,7 +660,6 @@ inter_fns! {
                     let morph_ctx = neighbour_ctx.as_ref().map_or(0, BlockNeighbourContext::morph_pred_ctx);
                     pending_intrabc = Some(read_pending_intrabc_info(work_unit.cdf_mut().tile_cdfs_mut(), symbols, morph_ctx, sequence, core, tile_offset)?);
                 }
-                segment_id_state.record_block(mi_row, mi_col, n4w, n4h, segment_id);
             }
             let block_qindex = segment_block_qindex(sequence, core, usize::from(segment_id), delta_q_state.qindex_u32());
             if let Some(info) = pending_intrabc {
@@ -713,11 +713,8 @@ inter_fns! {
             let rows = work_unit.cdf_mut().tile_cdfs_mut().block_rows_mut().skip();
             read_row(symbols, row_at(rows, inter_skip_txfm_ctx(neighbour_ctx.skip_ctx(), skip_mode == 1))) as u8
         };
-        if !frontier.is_chroma_part() {
-            if !seg_pre_skip {
-                segment_id = read_inter_segment_id(work_unit, symbols, segment_id_state, previous_segment_ids, sequence, core, frontier, n4w, n4h, false, skip == 1, tile_offset)?;
-            }
-            segment_id_state.record_block(mi_row, mi_col, n4w, n4h, segment_id);
+        if !frontier.is_chroma_part() && !seg_pre_skip {
+            segment_id = read_inter_segment_id(work_unit, symbols, segment_id_state, previous_segment_ids, sequence, core, frontier, n4w, n4h, skip == 1, tile_offset)?;
         }
         gdf_state.read_for_block(work_unit, symbols, frontier, tile_offset)?;
         cdef_state.read_for_block(work_unit, symbols, core, frontier, n4w, n4h, skip == 1, tile_offset)?;

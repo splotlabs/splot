@@ -364,24 +364,29 @@ impl TileSegmentIdState {
     pub fn new_for_tile(
         mi_rows: Range<usize>,
         mi_cols: Range<usize>,
+        prediction_rows: Option<usize>,
     ) -> Result<Self, TileSegmentIdStateError> {
-        let w = SbRowWindow::WHOLE_TILE_SB_H4;
-        let grid = mi_grid_new_for_tile!(
-            TileSegmentIdStateError,
-            mi_rows.clone(),
-            mi_cols.clone(),
-            w,
-            Ok(())
-        )?;
-        let predicted =
-            mi_grid_new_for_tile!(TileSegmentIdStateError, mi_rows, mi_cols, w, Ok(()))?;
+        let new_grid = |height| {
+            mi_grid_new_for_tile!(
+                TileSegmentIdStateError,
+                mi_rows.clone(),
+                mi_cols.clone(),
+                height,
+                Ok(())
+            )
+        };
+        let grid = new_grid(SbRowWindow::WHOLE_TILE_SB_H4)?;
+        let predicted = match prediction_rows {
+            Some(height) => new_grid(height)?,
+            None => MiGrid::empty(),
+        };
         Ok(Self { grid, predicted })
     }
     crate_getters! { pub(crate) fn disabled() -> Self => Self { grid: MiGrid::empty(), predicted: MiGrid::empty() }; }
     pub_getters! {
         "Segment id at `(r, c)`." fn cell(&self, r: usize, c: usize) -> Option<u8> => self.grid.cell(r, c);
         "Records a block's segment id." fn record_block(&mut self, r: usize, c: usize, w: usize, h: usize, id: u8) => { if self.grid.rows != 0 { self.grid.record_block((r, c), (w, h), id); } };
-        "Records a block's predicted flag." fn record_predicted(&mut self, row: usize, col: usize, w: usize, h: usize, pred: bool) => self.predicted.record_block((row, col), (w, h), u8::from(pred));
+        "Records a block's predicted flag." fn record_predicted(&mut self, row: usize, col: usize, w: usize, h: usize, pred: bool) => { if self.predicted.rows != 0 { self.predicted.record_block((row, col), (w, h), u8::from(pred)); } };
         "Temporal prediction context at `(r, c)`." fn predicted_context(&self, r: usize, c: usize) -> usize =>
             usize::from(r.checked_sub(1).and_then(|r| self.predicted.cell(r, c)).unwrap_or(0))
                 + usize::from(c.checked_sub(1).and_then(|c| self.predicted.cell(r, c)).unwrap_or(0));
@@ -531,30 +536,18 @@ impl FrameSegmentIdMap {
     }
 
     pub fn merge_tile(&mut self, tile: &TileSegmentIdState) {
-        let rows = tile
-            .grid
-            .rows
-            .min(self.mi_rows.saturating_sub(tile.grid.origin_row));
-        let cols = tile
-            .grid
-            .cols
-            .min(self.mi_cols.saturating_sub(tile.grid.origin_col));
-        for lr in 0..rows {
-            let src = lr.saturating_mul(tile.grid.cols);
-            let dst = tile
-                .grid
-                .origin_row
-                .saturating_add(lr)
-                .saturating_mul(self.mi_cols)
-                .saturating_add(tile.grid.origin_col);
-            let (Some(src), Some(dst)) = (
-                tile.grid.cells.get(src..src.saturating_add(cols)),
-                self.cells.get_mut(dst..dst.saturating_add(cols)),
-            ) else {
-                continue;
-            };
+        let grid = &tile.grid;
+        let width = grid.cols.min(self.mi_cols.saturating_sub(grid.origin_col));
+        if width == 0 || grid.origin_row >= self.mi_rows {
+            return;
+        }
+        let rows = self
+            .cells
+            .chunks_exact_mut(self.mi_cols)
+            .skip(grid.origin_row);
+        for (src, dst) in grid.cells.chunks_exact(grid.cols).zip(rows) {
             // splot-copy-ok: publish one tile's segment-id rows into the frame map
-            dst.copy_from_slice(src);
+            dst[grid.origin_col..grid.origin_col + width].copy_from_slice(&src[..width]);
         }
     }
 }

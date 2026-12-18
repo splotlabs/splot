@@ -90,12 +90,13 @@ impl Segments {
         if seq.transform_quant_entropy.is_none() {
             return Err(EncoderSyntaxError::Unsupported("missing quantizer config"));
         }
+        let prediction_rows = params.segmentation_temporal_update.then_some(tile.0.len());
         Ok(Some(Self {
             params,
             seq: seq.clone(),
             enable_ext_seg,
             prev_ids,
-            ids: TileSegmentIdState::new_for_tile(tile.0, tile.1)
+            ids: TileSegmentIdState::new_for_tile(tile.0, tile.1, prediction_rows)
                 .map_err(rule("segment id state"))?,
             planned: 0,
             leaf: 0,
@@ -130,8 +131,12 @@ impl Segments {
         tile: (Range<usize>, Range<usize>),
         base_q_idx: u32,
     ) -> Result<()> {
-        self.ids =
-            TileSegmentIdState::new_for_tile(tile.0, tile.1).map_err(rule("segment id state"))?;
+        let prediction_rows = self
+            .params
+            .segmentation_temporal_update
+            .then_some(tile.0.len());
+        self.ids = TileSegmentIdState::new_for_tile(tile.0, tile.1, prediction_rows)
+            .map_err(rule("segment id state"))?;
         self.planned = 0;
         self.leaf = 0;
         self.current_qindex = base_q_idx;

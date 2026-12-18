@@ -8,15 +8,21 @@ import asyncio
 import concurrent.futures
 import contextlib
 import hashlib
+import http.client
 import json
 import pathlib
 import re
 import subprocess
 import tempfile
+import time
 import tomllib
+import urllib.error
 import urllib.request
 
 TWELVE_BIT_NAME_RE = re.compile(r"(?:^|[._-])12bit(?:[._-]|$)")
+DOWNLOAD_ATTEMPTS = 3
+DOWNLOAD_IDLE_SECONDS = 30
+DOWNLOAD_TIMEOUT_SECONDS = 120
 DECODE_TIMEOUT_SECONDS = 600
 PARALLEL_STREAM_CHECKS = 3
 
@@ -26,6 +32,59 @@ def verify_input(source, expected):
         actual = hashlib.file_digest(file, "sha256").hexdigest()
     if actual != expected:
         raise SystemExit(f"{source.name}: input SHA-256 differs: {actual}.")
+
+
+def download(url, partial, deadline):
+    with urllib.request.urlopen(url, timeout=DOWNLOAD_IDLE_SECONDS) as response, partial.open("wb") as file:
+        while chunk := response.read1(1024 * 1024):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("transfer deadline exceeded")
+            file.write(chunk)
+        length = response.getheader("Content-Length")
+        if length is not None and file.tell() != int(length):
+            raise OSError(f"expected {length} bytes, received {file.tell()}")
+
+
+def prepare_sample(root, source, stream):
+    path = root / stream["path"]
+    expected = stream["input_sha256"]
+    if path.exists():
+        verify_input(path, expected)
+        return
+    if "release" not in stream:
+        raise SystemExit(f"{path.name}: the input file is missing.")
+
+    url = f"{source}/releases/download/{stream['release']}/{stream['path']}"
+    print(f"{path.name}: starting download.", flush=True)
+    deadline = time.monotonic() + DOWNLOAD_TIMEOUT_SECONDS
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        try:
+            with tempfile.TemporaryDirectory(dir=path.parent) as temp:
+                partial = pathlib.Path(temp) / (path.name + ".part")
+                download(url, partial, deadline)
+                verify_input(partial, expected)
+                partial.replace(path)
+        except (OSError, http.client.HTTPException, ValueError) as error:
+            reason = error.reason if isinstance(error, urllib.error.URLError) else error
+            if not isinstance(reason, TimeoutError):
+                raise SystemExit(f"{path.name}: download failed ({error}).") from error
+            message = f"{path.name}: download timed out on attempt {attempt} ({reason})."
+            if attempt == DOWNLOAD_ATTEMPTS or time.monotonic() >= deadline:
+                raise SystemExit(message) from error
+            print(f"{message} Retrying.", flush=True)
+        else:
+            print(f"{path.name}: download verified.", flush=True)
+            return
+
+
+def prepare_samples(root, manifest):
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
+    try:
+        jobs = [pool.submit(prepare_sample, root, manifest["source"], stream) for stream in manifest["stream"]]
+        for job in concurrent.futures.as_completed(jobs):
+            job.result()
+    finally:
+        pool.shutdown(cancel_futures=True)
 
 
 def rejection_diagnostic(splot, source, width, output):
@@ -177,21 +236,12 @@ def check(corpus, root, splot, thread_override=None, fetch=None, parallel=False)
             if unknown := sorted(set(fetch) - by_path.keys()):
                 raise SystemExit(f"No release stream in the manifest for {unknown}.")
             manifest["stream"] = [by_path[path] for path in fetch]
-        missing_releases = [
-            (f"{manifest['source']}/releases/download/{s['release']}/{s['path']}", root / s["path"])
-            for s in manifest["stream"]
-            if "release" in s and not (root / s["path"]).exists()
-        ]
-        if missing_releases:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-                list(pool.map(lambda item: urllib.request.urlretrieve(*item), missing_releases))
+        prepare_samples(root, manifest)
         if fetch:
-            for stream in manifest["stream"]:
-                verify_input(root / stream["path"], stream["input_sha256"])
             print(f"Verified {len(fetch)} fetched streams.")
             return
         streams = [dict(path=stream["path"], digest=stream["avm_raw_sha256"],
-                        input_sha256=stream["input_sha256"], raw_bytes=stream["raw_bytes"])
+                        raw_bytes=stream["raw_bytes"])
                    for stream in manifest["stream"]]
         algorithm, threads, extension = "sha256", manifest["threads"], "*.ivf"
     if thread_override is not None:
@@ -208,10 +258,6 @@ def check(corpus, root, splot, thread_override=None, fetch=None, parallel=False)
         raise SystemExit(f"The corpus files differ from the manifest: missing={missing}, unlisted={unlisted}.")
 
     ordered_streams = sorted(streams, key=lambda stream: stream["path"])
-    for stream in ordered_streams:
-        if "input_sha256" in stream:
-            verify_input(root / stream["path"], stream["input_sha256"])
-
     if parallel and corpus == "ewouth-av2":
         asyncio.run(verify_parallel_samples(splot, root, ordered_streams, threads))
         print(f"Verified all {len(ordered_streams)} {corpus} streams.")

@@ -13,11 +13,12 @@ use crate::bitstream::tile_payload::{
 use crate::pipeline::general_intra::{MRL_INDEX_TO_DELTA, wide_angle_mapped_p_angle};
 use crate::pipeline::reconstruct::{
     IbpSecondary, IntraEdgeAvailability as EdgeAvail, OneSidedEdgeFilter, OneSidedMrl,
-    reconstruct_cardinal_block, reconstruct_cardinal_mrl_luma_block, reconstruct_dc_block,
-    reconstruct_general_intra_chroma_block_into, reconstruct_general_intra_chroma_cfl_into,
-    reconstruct_luma_dip_block, reconstruct_luma_palette_block, reconstruct_middle_block,
-    reconstruct_middle_luma_mrl_block, reconstruct_one_sided_block,
+    commit_intra_prediction, reconstruct_cardinal_block, reconstruct_cardinal_mrl_luma_block,
+    reconstruct_dc_block, reconstruct_general_intra_chroma_block_into,
+    reconstruct_general_intra_chroma_cfl_into, reconstruct_luma_dip_block,
+    reconstruct_middle_block, reconstruct_middle_luma_mrl_block, reconstruct_one_sided_block,
     reconstruct_one_sided_ibp_luma_block, reconstruct_paeth_block, reconstruct_smooth_block,
+    with_palette_prediction,
 };
 use crate::prediction::intra_edge::{
     IntraEdgeCtx, UnitEdgeRole, unit_edge_filter_for_plane, unit_middle_edge_filters,
@@ -98,7 +99,10 @@ impl ResidualPlanePlan {
             match plan {
                 Plan::Luma(Luma::Palette { palette, use_tcq }) => {
                     let map = palette_color_map.ok_or(GeneralIntraResidualError::InvalidReconstructionState { context: "luma palette color map" })?;
-                    reconstruct_luma_palette_block(be, ws, *coeffs, luma_tgt(use_tcq, Some(ctx.luma_context))?, palette, map)
+                    let tg = luma_tgt(use_tcq, Some(ctx.luma_context))?;
+                    let expected = tg.size.sample_count();
+                    if map.len() != expected { return Err(GeneralIntraResidualError::PredictionLength { expected, actual: map.len() }); }
+                    with_palette_prediction(be, ws, palette, map, |ws, pred| commit_intra_prediction(be, ws, *coeffs, pred, tg))
                 }
                 Plan::Luma(Luma::Smooth { mode, use_tcq }) => {
                     let nb = self.luma_corner_neighbours(ctx.frame, block_decoded);
