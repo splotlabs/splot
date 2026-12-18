@@ -44,7 +44,6 @@ pub(in crate::prediction::inter) enum TileJobSlot {
         Option<PausedTile>,
     ),
     Done(DecodeTileWorkUnit, tile::ParsedTile),
-    Segments(TileSegmentIdState),
 }
 
 inter_structs! {
@@ -109,31 +108,25 @@ impl InterFrameParser {
             parse_progress: &tile::ParseProgress, mut products: super::super::FrameProductWriters,
         ) -> Result<InterFrameParse> => {
             let err = tile::invalid_inter_tile_scheduling_state;
-            let super::InterParseSetup { params, mut filter_states, initial_frame_cdfs } = self.setup;
+            let super::InterParseSetup { params, filter_states, initial_frame_cdfs } = self.setup;
             records.clear();
-            let mut merged_units = 0;
-            if self.tiles > 1 {
-                let frame = filter_states.as_mut().ok_or_else(err)?;
-                let mut jobs = parse_progress.jobs.lock();
-                if jobs.len() != self.tiles { return Err(err()); }
-                for (index, slot) in jobs.iter_mut().enumerate() {
-                    let Some(TileJobSlot::Done(work, parsed)) = slot.take() else { return Err(err()); };
-                    let (units, ids) = parsed.merge_scheduled_tile(&work, parse_progress, frame, &mut records)?;
-                    merged_units += units - usize::from(index + 1 < self.tiles);
-                    work_units.push(work);
-                    *slot = Some(TileJobSlot::Segments(ids));
-                }
-            }
             let previous = final_segment_ids(core, previous_segment_ids, params.mi_rows, params.mi_cols);
             let mut segment_ids = if previous.is_some() { None } else { products.segment_ids(params.mi_rows, params.mi_cols, super::segmentation_enabled(core))? };
             let (unit_count, cdef_state, gdf_state, ccso_state) = if self.tiles == 1 {
                 self.single_parsed.ok_or_else(err)?.finish_single_tile_filter_state(parse_progress, &mut records, segment_ids)?
             } else {
-                for slot in parse_progress.jobs.lock().drain(..) {
-                    let Some(TileJobSlot::Segments(ids)) = slot else { return Err(err()); };
+                let mut frame = filter_states.ok_or_else(err)?;
+                let mut jobs = parse_progress.jobs.lock();
+                if jobs.len() != self.tiles { return Err(err()); }
+                let mut merged_units = 0;
+                for (index, slot) in jobs.drain(..).enumerate() {
+                    let Some(TileJobSlot::Done(work, parsed)) = slot else { return Err(err()); };
+                    let (units, ids) = parsed.merge_scheduled_tile(&work, parse_progress, &mut frame, &mut records)?;
                     if let Some(map) = segment_ids.as_deref_mut() { map.merge_tile(&ids); }
+                    merged_units += units - usize::from(index + 1 < self.tiles);
+                    work_units.push(work);
                 }
-                let (cdef, gdf, ccso) = filter_states.ok_or_else(err)?;
+                let (cdef, gdf, ccso) = frame;
                 (merged_units, cdef, gdf, ccso)
             };
             super::validate_bru_regions(params.bru_modes.as_deref(), work_units)?;

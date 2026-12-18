@@ -71,7 +71,7 @@ test_fns! {
             assert_invalid_tile_state(&inter_tile_coeff_context_error(&TileCoeffContextState::new_for_tile_chroma(r, 0..1, ChromaFormatIdc::Yuv444).unwrap_err()));
         }
         for (rr, rc) in [(1..1, 0..1), (0..usize::MAX, 0..2)] {
-            assert_invalid_tile_state(&inter_tile_segment_id_error(&TileSegmentIdState::new_for_tile(rr, rc).unwrap_err()));
+            assert_invalid_tile_state(&inter_tile_segment_id_error(&TileSegmentIdState::new_for_tile(rr, rc, None).unwrap_err()));
         }
         for e in [
             TileBlockDecodedState::new(0, 1, 1, 16, 16, 16).unwrap_err(),
@@ -81,7 +81,7 @@ test_fns! {
             TileBlockDecodedState::new(3, 1, usize::BITS as usize, 16, 16, 16).unwrap_err(),
         ] { assert_invalid_tile_state(&inter_tile_block_decoded_error(&e)); }
         assert!(TileCoeffContextState::new_for_tile_chroma(7..8, 9..10, ChromaFormatIdc::Yuv420).is_ok());
-        assert!(TileSegmentIdState::new_for_tile(7..8, 9..10).is_ok() && NeighbourMvGrid::new_for_tile(7..8, 9..10).is_ok());
+        assert!(TileSegmentIdState::new_for_tile(7..8, 9..10, None).is_ok() && NeighbourMvGrid::new_for_tile(7..8, 9..10).is_ok());
         assert!(TileBlockDecodedState::new(1, 1, 1, 1, 1, 1).is_ok() && TileBlockDecodedState::new(3, 1, 1, 32, 32, 32).is_ok());
         for e in [TileGridConstructionError::EmptyDimensions, TileGridConstructionError::ReversedDimensions, TileGridConstructionError::AreaOverflow] {
             assert_invalid_tile_state(&inter_tile_grid_error(&e, "unused"));

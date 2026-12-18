@@ -382,8 +382,9 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
             parse.coeff_ctx.reset_for_tile_chroma(tile_rows.clone(), tile_cols.clone(), chroma)
                 .map_err(|e| inter_tile_coeff_context_error(&e))?;
             let delta_q_state = DeltaQState::new(context.sequence, context.core)?;
-            let segment_id_state = if super::segmentation_enabled(context.core) {
-                TileSegmentIdState::new_for_tile(tile_rows.clone(), tile_cols.clone()).map_err(|e| inter_tile_segment_id_error(&e))?
+            let segment_id_state = if let Some(seg) = context.core.segmentation_params.as_ref().filter(|s| s.segmentation_enabled) {
+                let prediction_rows = (seg.segmentation_update_map && seg.segmentation_temporal_update).then_some(context.params.sb_h4);
+                TileSegmentIdState::new_for_tile(tile_rows.clone(), tile_cols.clone(), prediction_rows).map_err(|e| inter_tile_segment_id_error(&e))?
             } else { TileSegmentIdState::disabled() };
             parse.mv_grid.reset_for_tile(tile_rows.clone(), tile_cols.clone(), context.params.sb_h4, grid_mode)
                 .map_err(|e| inter_tile_grid_error(&e, "inter parser MV grid"))?;
