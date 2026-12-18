@@ -98,17 +98,15 @@ pub(crate) fn run_perf(root: &Path, options: &PerfOptions) -> Result<()> {
         .collect::<Result<_>>()?;
     let streams = root.join(&options.streams);
     fetch_streams(root, &streams)?;
-    let head = crate::conformance::build_splot_binary(root, true)?;
-    let base = match &options.base_bin {
-        Some(p) if p.is_file() => p.clone(),
-        _ => build_base(root, &base_sha)?,
-    };
-    if base == head {
+    let head = crate::conformance::build_splot_binary(root, &["--release"])?;
+    let base = build_base(root, &base_sha, options.base_bin.as_deref())?;
+    if base.canonicalize()? == head.canonicalize()? {
         bail!(
-            "head and base builds wrote the same binary {}; unset CARGO_TARGET_DIR",
+            "Head and base use the same binary at {}. Use separate paths.",
             head.display()
         );
     }
+    eprintln!("perf: head {}, base {}", head.display(), base.display());
     let client = build_client(root, &home, &root.join("target/perf-client"))?;
     let mut rows = Vec::new();
     for (name, file, frames) in STREAMS {
@@ -180,16 +178,19 @@ fn fetch_streams(root: &Path, dir: &Path) -> Result<()> {
     run_status("python3", &[], &args).context("fetching perf streams failed")
 }
 
-fn build_base(root: &Path, sha: &str) -> Result<PathBuf> {
-    let tree = root.join("target/perf-base");
-    if tree.exists() {
+fn build_base(root: &Path, sha: &str, cached: Option<&Path>) -> Result<PathBuf> {
+    if let Some(bin) = cached.filter(|p| p.is_file()) {
+        return Ok(bin.to_owned());
+    }
+    let tree = root.join("target/perf-base/source");
+    if tree.join(".git").is_file() {
         run_git(&tree, &["checkout", "--quiet", "--force", "--detach", sha])?;
     } else {
         run_git(root, &["worktree", "prune"])?;
         let t = tree.to_string_lossy();
         run_git(root, &["worktree", "add", "--quiet", "--detach", &t, sha])?;
     }
-    crate::conformance::build_splot_binary(&tree, true)
+    crate::conformance::build_splot_binary(&tree, &["--release", "--target-dir", "../target"])
 }
 
 fn allowed_cpus() -> Result<Vec<usize>> {
@@ -434,27 +435,59 @@ mod tests {
     use super::{Verdict, judge, parse_accept, parse_cpus, parse_inscount, spread_pct};
 
     #[test]
+    fn missing_base_binary_preserves_both_revisions() -> anyhow::Result<()> {
+        use crate::conformance::build_splot_binary;
+        use crate::util::{TestDir, cargo_bin, run_checked, run_git};
+
+        let root = TestDir::new("perf", &[]);
+        let git = |args: &[&str]| run_git(&root, args);
+        git(&["init", "--quiet", "--template="])?;
+        git(&["config", "user.name", "Test"])?;
+        git(&["config", "user.email", "test@example.com"])?;
+        root.write(
+            "Cargo.toml",
+            "[package]\nname='splot-cli'\nversion='0.1.0'\n[workspace]",
+        );
+        root.write(
+            "src/bin/splot.rs",
+            r#"fn main() { print!("{}", include_str!("revision")) }"#,
+        );
+        run_checked(cargo_bin(), Some(&root), &[], ["generate-lockfile"])?;
+        for revision in ["base", "head"] {
+            root.write("src/bin/revision", revision);
+            git(&["add", "src", "Cargo.toml", "Cargo.lock"])?;
+            git(&["commit", "--no-gpg-sign", "-m", revision])?;
+        }
+        let sha = git(&["rev-parse", "HEAD^"])?;
+        root.write(".cargo/config.toml", "[build]\ntarget-dir='target'");
+        root.write("target/perf-base/target/release/incremental/cache", "");
+        let head = build_splot_binary(&root, &["--release", "--target-dir", "target"])?;
+        let cache = root.join("cached-splot");
+        let base = super::build_base(&root, sha.trim(), Some(&cache))?;
+        assert_eq!(git(&["log", "-1", "--format=%s"])?.trim(), "head");
+        assert_ne!(base.canonicalize()?, head.canonicalize()?);
+        let target = root.join("target/perf-base/target").canonicalize()?;
+        assert!(base.canonicalize()?.starts_with(target));
+        std::fs::copy(&base, &cache)?;
+        assert_eq!(super::build_base(&root, sha.trim(), Some(&cache))?, cache);
+        for (bin, want) in [(head, "head"), (base, "base")] {
+            let out = run_checked(bin, None, &[], [] as [&str; 0])?;
+            assert_eq!(out.stdout, want.as_bytes());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn cpus_inscount_spread_and_trailers() {
-        assert!(
-            parse_cpus("2,4-6,9").unwrap() == [2, 4, 5, 6, 9]
-                && parse_cpus("5").unwrap() == [5]
-                && parse_cpus("").is_err()
-        );
-        assert_eq!(
-            parse_inscount(
-                "frame.hash: abc\nInstrumentation results: 21219322 instructions executed\n"
-            )
-            .unwrap(),
-            21_219_322
-        );
-        assert!(
-            parse_inscount("frame.hash: abc\n").is_err()
-                && parse_inscount("Instrumentation results: many\n").is_err()
-        );
-        assert!(
-            (spread_pct(&[1000, 1001, 1000]).unwrap() - 0.1).abs() < 1e-9
-                && spread_pct(&[]).is_err()
-        );
+        assert_eq!(parse_cpus("2,4-6,9").unwrap(), [2, 4, 5, 6, 9]);
+        assert_eq!(parse_cpus("5").unwrap(), [5]);
+        assert!(parse_cpus("").is_err());
+        let output = "frame.hash: abc\nInstrumentation results: 21219322 instructions executed\n";
+        assert_eq!(parse_inscount(output).unwrap(), 21_219_322);
+        assert!(parse_inscount("frame.hash: abc\n").is_err());
+        assert!(parse_inscount("Instrumentation results: many\n").is_err());
+        assert!((spread_pct(&[1000, 1001, 1000]).unwrap() - 0.1).abs() < 1e-9);
+        assert!(spread_pct(&[]).is_err());
         assert_eq!(
             parse_accept("RitualDance +0.6% exact CDEF  rounding").unwrap(),
             ("RitualDance".into(), 0.6, "exact CDEF rounding".into())
@@ -480,57 +513,24 @@ mod tests {
     #[test]
     fn judge_limits_totals_and_accepts() {
         use Verdict::{Accepted, Fail, Ok, Warn};
-        for (h1, aa1, b2, h2, acc, want) in [
-            (100_005, 0.0, 1_000_000, 1_000_000, None, [Ok, Ok, Ok]),
-            (100_050, 0.0, 10_000_000, 10_000_000, None, [Warn, Ok, Ok]),
-            (100_150, 0.0, 10_000_000, 10_000_000, None, [Fail, Ok, Ok]),
-            (100_150, 0.1, 10_000_000, 10_000_000, None, [Warn, Ok, Ok]),
-            (100_060, 0.0, 100_000, 100_060, None, [Warn, Warn, Fail]),
-            (
-                100_500,
-                0.0,
-                100_000,
-                100_000,
-                Some(("DOTA2", 0.6)),
-                [Accepted, Ok, Accepted],
-            ),
-            (
-                100_500,
-                0.0,
-                100_000,
-                100_000,
-                Some(("DOTA2", 0.4)),
-                [Fail, Ok, Accepted],
-            ),
-            (
-                100_500,
-                0.0,
-                100_000,
-                100_000,
-                Some(("Slides1", 0.6)),
-                [Fail, Ok, Accepted],
-            ),
-            (
-                100_500,
-                0.0,
-                100_000,
-                100_000,
-                Some(("all", 0.6)),
-                [Accepted, Ok, Accepted],
-            ),
+        let accept = |stream: &str, pct| Some((stream.to_owned(), pct, "r".to_owned()));
+        let accepted = [Accepted, Ok, Accepted];
+        let exceeded = [Fail, Ok, Accepted];
+        let steady = (100_000, 100_000);
+        for (h1, aa1, (b2, h2), acc, want) in [
+            (100_005, 0.0, (1_000_000, 1_000_000), None, [Ok, Ok, Ok]),
+            (100_050, 0.0, (10_000_000, 10_000_000), None, [Warn, Ok, Ok]),
+            (100_150, 0.0, (10_000_000, 10_000_000), None, [Fail, Ok, Ok]),
+            (100_150, 0.1, (10_000_000, 10_000_000), None, [Warn, Ok, Ok]),
+            (100_060, 0.0, (100_000, 100_060), None, [Warn, Warn, Fail]),
+            (100_500, 0.0, steady, accept("DOTA2", 0.6), accepted),
+            (100_500, 0.0, steady, accept("DOTA2", 0.4), exceeded),
+            (100_500, 0.0, steady, accept("Slides1", 0.6), exceeded),
+            (100_500, 0.0, steady, accept("all", 0.6), accepted),
         ] {
             let rows = [("DOTA2", 1, 100_000, h1, aa1), ("Slides1", 1, b2, h2, 0.0)];
-            let accepts: Vec<_> = acc
-                .into_iter()
-                .map(|(s, p)| (s.to_owned(), p, "r".to_owned()))
-                .collect();
-            assert_eq!(
-                judge(&rows, &accepts)
-                    .iter()
-                    .map(|l| l.6)
-                    .collect::<Vec<_>>(),
-                want
-            );
+            let lines = judge(&rows, acc.as_slice());
+            assert_eq!(lines.iter().map(|l| l.6).collect::<Vec<_>>(), want);
         }
     }
 }
