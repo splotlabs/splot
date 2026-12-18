@@ -23,14 +23,14 @@ impl LrUnitRestorationType {
 pub_structs! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct WienerNsLrSourceBlock {
-        pub restoration_type: LrUnitRestorationType, pub(crate) plane: usize,
-        pub(crate) unit_row: usize, pub(crate) unit_col: usize,
-        pub(crate) unit_filter_index: Option<usize>, pub(crate) tile_mi_row_start: usize,
-        pub(crate) tile_mi_row_end: usize, pub(crate) tile_mi_col_end: usize,
+        pub restoration_type: LrUnitRestorationType, pub(crate) plane: u8,
+        pub(crate) unit_row: u16, pub(crate) unit_col: u16,
+        pub(crate) unit_filter_index: Option<u32>, pub(crate) tile_mi_row_start: u16,
+        pub(crate) tile_mi_row_end: u16, pub(crate) tile_mi_col_end: u16,
         pub x: usize, pub y: usize, pub width: usize, pub height: usize,
-        pub(crate) luma_start_x: usize, pub(crate) luma_end_x: usize,
-        pub(crate) luma_start_y: usize, pub(crate) luma_end_y: usize,
-        pub(crate) luma_stripe_start_y: usize, pub(crate) luma_stripe_end_y: usize,
+        pub(crate) luma_start_x: u16, pub(crate) luma_end_x: u16,
+        pub(crate) luma_start_y: u16, pub(crate) luma_end_y: u16,
+        pub(crate) luma_stripe_start_y: u16, pub(crate) luma_stripe_end_y: u16,
     }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct WienerNsLrUnitFilter {
@@ -53,35 +53,22 @@ pub_structs! {
 }
 
 impl WienerNsLrSourceBlock {
-    fn merged_axis(&self, next: &Self, horiz: bool) -> Option<usize> {
-        let (same_ortho, span, nspan) = if horiz {
-            (
-                self.y == next.y && self.height == next.height,
-                (self.x, self.width),
-                (next.x, next.width),
-            )
+    fn merge(&mut self, next: Self) -> bool {
+        let (x, y, width, height) = (next.x, next.y, next.width, next.height);
+        if self.x.checked_add(self.width) == Some(x)
+            && next == (Self { x, width, ..*self })
+            && let Some(w) = self.width.checked_add(width)
+        {
+            self.width = w;
+        } else if self.y.checked_add(self.height) == Some(y)
+            && next == (Self { y, height, ..*self })
+            && let Some(h) = self.height.checked_add(height)
+        {
+            self.height = h;
         } else {
-            (
-                self.x == next.x && self.width == next.width,
-                (self.y, self.height),
-                (next.y, next.height),
-            )
-        };
-        (self.domain_key() == next.domain_key()
-            && same_ortho
-            && span.0.checked_add(span.1) == Some(nspan.0))
-        .then(|| span.1.checked_add(nspan.1))
-        .flatten()
-    }
-    crate_getters! {
-        pub(crate) fn merged_width_with(&self, next: &Self) -> Option<usize> => self.merged_axis(next, true);
-        pub(crate) fn merged_height_with(&self, next: &Self) -> Option<usize> => self.merged_axis(next, false);
-        fn domain_key(&self) -> (LrUnitRestorationType, [usize; 13]) => (self.restoration_type, [
-            self.unit_col, self.unit_row, self.plane, self.unit_filter_index.unwrap_or(usize::MAX),
-            self.tile_mi_row_start, self.tile_mi_row_end, self.tile_mi_col_end,
-            self.luma_start_x, self.luma_end_x, self.luma_start_y, self.luma_end_y,
-            self.luma_stripe_start_y, self.luma_stripe_end_y,
-        ]);
+            return false;
+        }
+        true
     }
 }
 
@@ -100,15 +87,12 @@ impl WienerNsLrUnitActivity {
         block: WienerNsLrSourceBlock,
         limits: DecodeLimits,
     ) -> Res<()> {
-        if let Some(last) = self.active_source_blocks.last_mut() {
-            if let Some(width) = last.merged_width_with(&block) {
-                last.width = width;
-                return Ok(());
-            }
-            if let Some(height) = last.merged_height_with(&block) {
-                last.height = height;
-                return Ok(());
-            }
+        if self
+            .active_source_blocks
+            .last_mut()
+            .is_some_and(|last| last.merge(block))
+        {
+            return Ok(());
         }
         push_limited(
             &mut self.active_source_blocks,
@@ -128,23 +112,7 @@ pub(super) fn record_active_wiener_ns_source_blocks_for_unit(
     limits: DecodeLimits,
     lr_activity: &mut WienerNsLrUnitActivity,
 ) -> Res<()> {
-    let geom = lr_unit_geometry(input)?;
-    let row_axis = UnitMiAxis {
-        offset: geom.lr_row_offset,
-        units: geom.unit_rows,
-        unit_size: input.unit_size,
-        sub: input.sub_y,
-        bias: 8,
-        mi_count: geom.mi_rows,
-    };
-    let col_axis = UnitMiAxis {
-        offset: geom.lr_col_offset,
-        units: geom.unit_cols,
-        unit_size: input.unit_size,
-        sub: input.sub_x,
-        bias: 0,
-        mi_count: geom.mi_cols,
-    };
+    let (row_axis, col_axis) = lr_unit_axes(input)?;
     let (Some((row_start, row_end)), Some((col_start, col_end))) = (
         row_axis.span(input.unit_row)?,
         col_axis.span(input.unit_col)?,
@@ -169,8 +137,6 @@ pub(super) fn record_active_wiener_ns_source_blocks_for_unit(
 
 pub_structs! {
     struct UnitMiAxis { offset: usize, units: usize, unit_size: usize, sub: usize, bias: usize, mi_count: usize }
-    #[derive(Clone, Copy)]
-    struct LrUnitGeometry { unit_rows: usize, unit_cols: usize, lr_row_offset: usize, lr_col_offset: usize, mi_rows: usize, mi_cols: usize }
 }
 impl UnitMiAxis {
     fn span(&self, unit: usize) -> Res<Option<(usize, usize)>> {
@@ -198,22 +164,30 @@ impl UnitMiAxis {
     }
 }
 
-fn lr_unit_geometry(inp: LrSourceBlockDerivation) -> Res<LrUnitGeometry> {
+fn lr_unit_axes(inp: LrSourceBlockDerivation) -> Res<(UnitMiAxis, UnitMiAxis)> {
     let tb = inp.tile_bounds;
     let mi_cols = csub("lr_source_mi_cols", tb.mi_col_end, tb.mi_col_start)?;
     let mi_rows = csub("lr_source_mi_rows", tb.mi_row_end, tb.mi_row_start)?;
     let frame_cols = cmul_sh("lr_source_frame_cols", mi_cols, MI_SIZE, inp.sub_x)?;
     let frame_rows = cmul_sh("lr_source_frame_rows", mi_rows, MI_SIZE, inp.sub_y)?;
-    Ok(LrUnitGeometry {
-        unit_rows: count_units_in_frame(inp.unit_size, frame_rows)?,
-        unit_cols: count_units_in_frame(inp.unit_size, frame_cols)?,
-        lr_row_offset: cmul_sh("lr_source_row_offset", tb.mi_row_start, MI_SIZE, inp.sub_y)?
-            / inp.unit_size,
-        lr_col_offset: cmul_sh("lr_source_col_offset", tb.mi_col_start, MI_SIZE, inp.sub_x)?
-            / inp.unit_size,
-        mi_rows,
-        mi_cols,
-    })
+    let unit_size = inp.unit_size;
+    let rows = UnitMiAxis {
+        offset: cmul_sh("lr_source_row_offset", tb.mi_row_start, MI_SIZE, inp.sub_y)? / unit_size,
+        units: count_units_in_frame(unit_size, frame_rows)?,
+        unit_size,
+        sub: inp.sub_y,
+        bias: 8,
+        mi_count: mi_rows,
+    };
+    let cols = UnitMiAxis {
+        offset: cmul_sh("lr_source_col_offset", tb.mi_col_start, MI_SIZE, inp.sub_x)? / unit_size,
+        units: count_units_in_frame(unit_size, frame_cols)?,
+        unit_size,
+        sub: inp.sub_x,
+        bias: 0,
+        mi_count: mi_cols,
+    };
+    Ok((rows, cols))
 }
 
 fn lr_source_block_for(
@@ -255,23 +229,23 @@ fn lr_source_block_for(
     let luma_stripe_end_y = luma_end_y.min(cadd("lr_source_stripe_end_y", stripe_base, 55)?);
     Ok(WienerNsLrSourceBlock {
         restoration_type: inp.restoration_type,
-        plane: inp.plane,
-        unit_row: inp.unit_row,
-        unit_col: inp.unit_col,
-        unit_filter_index: inp.unit_filter_index,
-        tile_mi_row_start: tb.mi_row_start,
-        tile_mi_row_end: tb.mi_row_end,
-        tile_mi_col_end: tb.mi_col_end,
+        plane: inp.plane.try_into()?,
+        unit_row: inp.unit_row.try_into()?,
+        unit_col: inp.unit_col.try_into()?,
+        unit_filter_index: inp.unit_filter_index.map(u32::try_from).transpose()?,
+        tile_mi_row_start: tb.mi_row_start.try_into()?,
+        tile_mi_row_end: tb.mi_row_end.try_into()?,
+        tile_mi_col_end: tb.mi_col_end.try_into()?,
         x,
         y,
         width: MI_SIZE >> inp.sub_x,
         height: MI_SIZE >> inp.sub_y,
-        luma_start_x,
-        luma_end_x,
-        luma_start_y,
-        luma_end_y,
-        luma_stripe_start_y,
-        luma_stripe_end_y,
+        luma_start_x: luma_start_x.try_into()?,
+        luma_end_x: luma_end_x.try_into()?,
+        luma_start_y: luma_start_y.try_into()?,
+        luma_end_y: luma_end_y.try_into()?,
+        luma_stripe_start_y: luma_stripe_start_y.try_into()?,
+        luma_stripe_end_y: luma_stripe_end_y.try_into()?,
     })
 }
 
@@ -286,9 +260,16 @@ mod tests {
 
     #[test]
     fn stripe_runs_and_unit_mi_span_invariants() {
+        assert!(size_of::<WienerNsLrSourceBlock>() <= 64);
         let lr = super::super::TilePartitionLoopRestorationState::NoSyntax;
         let feats = super::super::PartitionFeatureFlags::new(true, true);
-        for (rows, cols, across) in [(270, 480, false), (135, 240, true), (37, 21, false)] {
+        let cases = [
+            (270, 480, false),
+            (135, 240, true),
+            (37, 21, false),
+            (16_384, 16, false),
+        ];
+        for (rows, cols, across) in cases {
             let frame = TilePartitionFrameFacts::new(
                 rows, cols, 12, 3, true, true, false, false, false, across, lr, feats, 4,
             )
@@ -312,26 +293,19 @@ mod tests {
                             sub_x: sub,
                             sub_y: sub,
                         };
+                        if rows == 16_384 && u == 0 && sub == 0 {
+                            let last = lr_source_block_for(inp, rows - 1, tile_bounds.mi_col_start)
+                                .unwrap();
+                            assert_eq!(last.luma_end_y, u16::MAX);
+                            assert_eq!(last.luma_stripe_end_y, u16::MAX);
+                        }
                         let mut runs = WienerNsLrUnitActivity::default();
                         let mut per_row = WienerNsLrUnitActivity::default();
                         let lim = DecodeLimits::default();
                         record_active_wiener_ns_source_blocks_for_unit(inp, lim, &mut runs)
                             .unwrap();
-                        let g = lr_unit_geometry(inp).unwrap();
-                        let ax = |offset, units, bias, mi_count| UnitMiAxis {
-                            offset,
-                            units,
-                            unit_size,
-                            sub,
-                            bias,
-                            mi_count,
-                        };
-                        let rs = ax(g.lr_row_offset, g.unit_rows, 8, g.mi_rows)
-                            .span(u)
-                            .unwrap();
-                        let cs = ax(g.lr_col_offset, g.unit_cols, 0, g.mi_cols)
-                            .span(u / 2)
-                            .unwrap();
+                        let (ra, ca) = lr_unit_axes(inp).unwrap();
+                        let (rs, cs) = (ra.span(u).unwrap(), ca.span(u / 2).unwrap());
                         if let (Some((r0, r1)), Some((c0, c1))) = (rs, cs) {
                             let c = tile_bounds.mi_col_start + c0;
                             for row in tile_bounds.mi_row_start + r0..tile_bounds.mi_row_start + r1

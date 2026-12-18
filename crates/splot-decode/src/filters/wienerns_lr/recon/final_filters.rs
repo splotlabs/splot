@@ -185,7 +185,7 @@ impl FilterSetupCore {
                 let clipped = clipped_lr_source_block(first, self.luma_width.div_ceil(1 << sub_x), self.luma_height.div_ceil(1 << sub_y), self.luma_width, self.luma_height)?;
                 let bounds = crate::filters::wienerns_lr::wienerns_lr_source_block_bounds(&clipped, sub_x as u8, sub_y as u8);
                 let pos = (isize::try_from(clipped.x).map_err(|_| err())?, isize::try_from(clipped.y).map_err(|_| err())?);
-                let window = WienerNsChromaLumaWindow { x: clipped.x, y: clipped.y, width: clipped.width, height: clipped.height, bit_depth: self.bit_depth, subsampling_x: sub_x as u8, subsampling_y: sub_y as u8, luma_start_x: clipped.luma_start_x, luma_end_x: clipped.luma_end_x, mi_rows: self.mi_rows, cfl_ds_filter_index: self.cfl_ds_filter_index };
+                let window = WienerNsChromaLumaWindow { x: clipped.x, y: clipped.y, width: clipped.width, height: clipped.height, bit_depth: self.bit_depth, subsampling_x: sub_x as u8, subsampling_y: sub_y as u8, luma_start_x: clipped.luma_start_x.into(), luma_end_x: clipped.luma_end_x.into(), mi_rows: self.mi_rows, cfl_ds_filter_index: self.cfl_ds_filter_index };
                 let coeffs = |item: Option<(WienerNsLrSourceBlock, Option<[i16; WIENER_NS_CHROMA_COEFFS]>)>, pid: PlaneId| -> Result<ChromaPairItem> {
                     item.map(|(b, fc)| Ok((pid, match fc { Some(c) => c, None => lr_unit_coeffs(&self.lr_unit_filters, &b)? }))).transpose()
                 };
@@ -196,10 +196,10 @@ impl FilterSetupCore {
         fn luma_classify_setup(&self, block: &WienerNsLrSourceBlock, qindex: u32, num_classes: usize, filter_set_index: usize) -> Result<(PcWienerClassifyParams, usize, usize, &'static [u8; 256])> => {
             let (err, mul_mi) = (super::lr_pipeline_state_error, |v: usize| v.checked_mul(MI_SIZE).ok_or_else(super::lr_pipeline_state_error));
             let (cell_cols, cell_rows) = (block.width.div_ceil(MI_SIZE).max(1), block.height.div_ceil(MI_SIZE).max(1));
-            let (tile_start_y, tile_end_y, tile_end_x) = (mul_mi(block.tile_mi_row_start)?, mul_mi(block.tile_mi_row_end)?.checked_sub(1).ok_or_else(err)?, mul_mi(block.tile_mi_col_end)?.checked_sub(1).ok_or_else(err)?);
+            let (tile_start_y, tile_end_y, tile_end_x) = (mul_mi(usize::from(block.tile_mi_row_start))?, mul_mi(usize::from(block.tile_mi_row_end))?.checked_sub(1).ok_or_else(err)?, mul_mi(usize::from(block.tile_mi_col_end))?.checked_sub(1).ok_or_else(err)?);
             let subclass_table = pc_wiener_subclass_table(num_classes, filter_set_index).map_err(lr_window_error)?;
             let last_x = mul_mi(cell_cols - 1)?.checked_add(block.x).ok_or_else(err)?;
-            let params = PcWienerClassifyParams { x: isize::try_from(block.x).map_err(|_| err())?, y: isize::try_from(block.y).map_err(|_| err())?, bit_depth: self.bit_depth, base_q_idx: qindex, block_start_x: (block.x >> 6) << 6, block_end_x: tile_end_x.min(((last_x >> 6) << 6).checked_add(63).ok_or_else(err)?), luma_stripe_start_y: block.luma_stripe_start_y, luma_stripe_end_y: block.luma_stripe_end_y, tile_start_y, tile_end_y };
+            let params = PcWienerClassifyParams { x: isize::try_from(block.x).map_err(|_| err())?, y: isize::try_from(block.y).map_err(|_| err())?, bit_depth: self.bit_depth, base_q_idx: qindex, block_start_x: (block.x >> 6) << 6, block_end_x: tile_end_x.min(((last_x >> 6) << 6).checked_add(63).ok_or_else(err)?), luma_stripe_start_y: block.luma_stripe_start_y.into(), luma_stripe_end_y: block.luma_stripe_end_y.into(), tile_start_y, tile_end_y };
             Ok((params, cell_cols, cell_rows, subclass_table))
         };
     }
@@ -310,8 +310,8 @@ def_fns! {
     };
     fn lr_unit_coeffs[const N: usize](filters: &[WienerNsLrUnitFilter], block: &WienerNsLrSourceBlock) -> Result<[i16; N]> => {
         let err = super::lr_pipeline_state_error;
-        filters.get(block.unit_filter_index.ok_or_else(err)?)
-            .filter(|f| (f.plane, f.unit_row, f.unit_col, f.coeff_count) == (block.plane, block.unit_row, block.unit_col, N))
+        filters.get(block.unit_filter_index.ok_or_else(err)? as usize)
+            .filter(|f| (f.plane, f.unit_row, f.unit_col, f.coeff_count) == (block.plane.into(), block.unit_row.into(), block.unit_col.into(), N))
             .ok_or_else(err)?.coeffs[..N].try_into().map_err(|_| err())
     };
     fn chroma_lr_frame_coeffs(plane: &LrPlaneParams) -> Result<[i16; WIENER_NS_CHROMA_COEFFS]> => {
@@ -336,7 +336,7 @@ def_fns! {
                 let mut push = |sx, ex| filtered.push(WienerNsLrSourceBlock { x: sx, y: cur_y, width: ex - sx, height: next_y - cur_y, ..block });
                 while cur_x < end_x {
                     let next_x = ((cur_x / sb_w + 1) * sb_w).min(end_x);
-                    if modes.lr_stripe_active(cur_mi, (cur_x << sub_x) / MI_SIZE, block.tile_mi_row_end).ok_or_else(err)? { active_start.get_or_insert(cur_x); }
+                    if modes.lr_stripe_active(cur_mi, (cur_x << sub_x) / MI_SIZE, usize::from(block.tile_mi_row_end)).ok_or_else(err)? { active_start.get_or_insert(cur_x); }
                     else if let Some(sx) = active_start.take() { push(sx, cur_x); }
                     cur_x = next_x;
                 }
@@ -357,7 +357,7 @@ def_fns! {
         c.width = block.width.min(plane_width.checked_sub(block.x).ok_or_else(err)?);
         c.height = block.height.min(plane_height.checked_sub(block.y).ok_or_else(err)?);
         if c.width == 0 || c.height == 0 || luma_width == 0 || luma_height == 0 { return Err(err()); }
-        let (lex, ley) = (luma_width - 1, luma_height - 1);
+        let [lex, ley] = [luma_width, luma_height].map(|n| (n - 1).min(usize::from(u16::MAX)) as u16);
         (c.luma_end_x, c.luma_end_y, c.luma_stripe_end_y) = (c.luma_end_x.min(lex), c.luma_end_y.min(ley), c.luma_stripe_end_y.min(ley));
         if c.luma_start_x > c.luma_end_x || c.luma_start_y > c.luma_end_y || c.luma_stripe_start_y > c.luma_stripe_end_y { return Err(err()); }
         Ok(c)

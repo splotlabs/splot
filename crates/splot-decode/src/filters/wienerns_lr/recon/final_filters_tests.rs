@@ -112,10 +112,10 @@ fn populate_sink<T: ReconSample>(
                 });
                 let restoration_type = if plane == 0 && idx % 2 == 1 { LrUnitRestorationType::PcWiener } else { LrUnitRestorationType::WienerNonsep };
                 recs.lr_source_blocks.push(WienerNsLrSourceBlock {
-                    plane, unit_row: ur, unit_col: 0, restoration_type, x: 0, y: sy >> sh, width: w >> sh, height: (ey - sy) >> sh,
-                    tile_mi_row_start: tr0, tile_mi_row_end: tr1, tile_mi_col_end: mc,
-                    luma_start_x: 0, luma_end_x: w - 1, luma_start_y: 0, luma_end_y: h - 1,
-                    luma_stripe_start_y: sy, luma_stripe_end_y: ey - 1, unit_filter_index,
+                    plane: plane as u8, unit_row: ur as u16, unit_col: 0, restoration_type, x: 0, y: sy >> sh, width: w >> sh, height: (ey - sy) >> sh,
+                    tile_mi_row_start: tr0 as u16, tile_mi_row_end: tr1 as u16, tile_mi_col_end: mc as u16,
+                    luma_start_x: 0, luma_end_x: (w - 1) as u16, luma_start_y: 0, luma_end_y: (h - 1) as u16,
+                    luma_stripe_start_y: sy as u16, luma_stripe_end_y: (ey - 1) as u16, unit_filter_index: unit_filter_index.map(|i| i as u32),
                 });
             }
         }
@@ -171,7 +171,7 @@ fn inline_mt_restored_bru_and_lr_block_helpers() {
             let deb = make_ws::<u16>(w, h, BitDepth::Ten, deb_seed).freeze_in_place_clamped().unwrap();
             let mut sink = populate_sink(make_ws::<u16>(w, h, BitDepth::Ten, ws_seed), (w, h), BitDepth::Ten, &seam_core, &tr2, false, None);
             for b in &mut sink.fields.filter_records.lr_source_blocks {
-                if b.plane != 0 && b.tile_mi_row_start > 0 && b.luma_stripe_start_y == b.tile_mi_row_start * MI_SIZE {
+                if b.plane != 0 && b.tile_mi_row_start > 0 && b.luma_stripe_start_y == b.tile_mi_row_start * MI_SIZE as u16 {
                     b.luma_stripe_start_y -= 8;
                 }
             }

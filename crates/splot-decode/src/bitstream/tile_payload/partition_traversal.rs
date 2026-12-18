@@ -98,6 +98,7 @@ error_enums! {
         #[error("{coordinate} coordinate underflow: {base} - {offset}")] CoordinateUnderflow { coordinate: &'static str, base: usize, offset: usize },
         #[error("{coordinate} coordinate overflow: {base} + {offset}")] CoordinateOverflow { coordinate: &'static str, base: usize, offset: usize },
         #[error("{coordinate} coordinate offset overflow: {left} * {right}")] CoordinateOffsetOverflow { coordinate: &'static str, left: usize, right: usize },
+        #[error("The loop restoration coordinate or filter index is out of range.")] LoopRestorationRange(#[from] core::num::TryFromIntError),
         #[error("loop restoration plane {plane} has invalid unit size {unit_size}")] InvalidLoopRestorationUnitSize { plane: usize, unit_size: usize },
         #[error("partition traversal selected invalid child size for {partition:?} at bSize {b_size}")] InvalidPartitionSubsize { partition: PartitionType, b_size: usize },
         #[error("partition traversal decoded invalid extended SDP region type {value}")] InvalidRegionType { value: u8 },

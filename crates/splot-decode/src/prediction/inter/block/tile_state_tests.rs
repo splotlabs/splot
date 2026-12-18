@@ -21,10 +21,10 @@ helpers! {
     fn assert_ws_alloc(err: &crate::DecodeError, exp: &'static str) {
         assert!(matches!(err, crate::DecodeError::Reconstruction { source: splot_recon::ReconError::WorkspaceAllocationFailed { plane: PlaneId::Y, context } } if *context == exp));
     }
-    fn lr_block(unit_filter_index: Option<usize>, x: usize) -> WienerNsLrSourceBlock {
+    fn lr_block(unit_filter_index: Option<u32>, x: u16) -> WienerNsLrSourceBlock {
         WienerNsLrSourceBlock {
             restoration_type: LrUnitRestorationType::WienerNonsep, plane: 0, unit_row: 0, unit_col: x, unit_filter_index,
-            tile_mi_row_start: 0, tile_mi_row_end: 1, tile_mi_col_end: 4, x, y: 0, width: 1, height: 1,
+            tile_mi_row_start: 0, tile_mi_row_end: 1, tile_mi_col_end: 4, x: x.into(), y: 0, width: 1, height: 1,
             luma_start_x: x, luma_end_x: x, luma_start_y: 0, luma_end_y: 0, luma_stripe_start_y: 0, luma_stripe_end_y: 0,
         }
     }

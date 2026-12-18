@@ -921,7 +921,7 @@ inter_fns! {
         | TilePartitionTraversalError::Size(_) | TilePartitionTraversalError::Allowed(_)
         | TilePartitionTraversalError::Decision(_) | TilePartitionTraversalError::Cdf(_)
         | TilePartitionTraversalError::CoordinateUnderflow { .. } | TilePartitionTraversalError::CoordinateOverflow { .. }
-        | TilePartitionTraversalError::CoordinateOffsetOverflow { .. } | TilePartitionTraversalError::InvalidLoopRestorationUnitSize { .. }
+        | TilePartitionTraversalError::CoordinateOffsetOverflow { .. } | TilePartitionTraversalError::InvalidLoopRestorationUnitSize { .. } | TilePartitionTraversalError::LoopRestorationRange(_)
         | TilePartitionTraversalError::InvalidPartitionSubsize { .. } | TilePartitionTraversalError::InvalidRegionType { .. }
         | TilePartitionTraversalError::TooManyChildCalls | TilePartitionTraversalError::MissingIntraLumaModeState { .. } =>
             DecodeHeaderStateError::InvalidInterPartitionState.into(),
