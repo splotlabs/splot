@@ -253,7 +253,7 @@ impl<T: ReconSample> TipOutputStages<T> {
             let inter = core.inter.as_ref().ok_or(DecodeHeaderStateError::MissingInterControlRegion)?;
             let gate = super::row_gate::RowReferenceGate::new(reference, core, &inter.ref_frame_idx, self.info, &self.temporal);
             for band in self.output.bands.iter().take(self.band_count()).skip(index.saturating_mul(self.parts)).take(self.parts) {
-                let _ = band.bounds.set(gate.tip_bounds(&rect_placed(&self.placed, band.rect)));
+                let _ = band.bounds.set(gate.tip_bounds(&self.placed, band.rect));
             }
             Ok(())
         };
@@ -459,12 +459,6 @@ inter_fns! {
         }
         Ok(())
     });
-    fn rect_placed(placed: &PlacedInterBlock, rect: splot_recon::PlaneRect) -> PlacedInterBlock => {
-        let mut band = placed.clone();
-        band.luma = [rect.x(), rect.y(), rect.width(), rect.height()].map(|v| v as u32);
-        band.chroma_luma = band.luma;
-        band
-    };
     pub fn reconstruct_output_u16(backend: splot_core::simd::SimdBackend, sequence: &SequenceHeader, core: &FrameHeaderCore, reference: &InterReferenceState<u16>, geometry: super::super::FrameDecodeGeometry) -> Result<(DecodedFrame<u16>, TemporalMotionField)> => reconstruct_output(backend, &mut super::InterDecodeScratch::default(), splot_recon::FramePlaneSamples::default(), sequence, core, reference, geometry, ByteOffset::new(0));
     #[expect(clippy::too_many_arguments)]
     pub(in crate::prediction::inter) fn reconstruct_output[T: ReconSample](

@@ -35,7 +35,7 @@ use crate::block_evidence::{
 };
 
 #[derive(Clone, Copy)]
-enum InterReconKind {
+pub(super) enum InterReconKind {
     Single,
     Tip {
         use_16x16_units: bool,
@@ -58,7 +58,7 @@ inter_structs! {
         pub(super) residual: Option<super::InterResidual>, pub(super) segment_id: u8, pub(super) qindex: u32,
     }
     pub(super) struct ResolvedInter {
-        pub(super) block: super::InterBlock, segment_id: u8, qindex: u32, kind: InterReconKind,
+        pub(super) block: super::InterBlock, segment_id: u8, qindex: u32, pub(super) kind: InterReconKind,
     }
     pub(super) struct InterReconCommand {
         pub(super) placed: PlacedInterBlock, segment_id: u8, qindex: u32, kind: InterReconKind,
@@ -193,7 +193,6 @@ impl InterReconCommand {
         pub(super) fn from_resolved(resolved: &ResolvedInter, placement: super::prediction::InterPlacement, rect: (usize, usize, usize, usize)) -> Self =>
             Self { placed: placement.place(rect, resolved.block.clone()), segment_id: resolved.segment_id, qindex: resolved.qindex, kind: resolved.kind };
         pub(super) const fn is_tip(&self) -> bool => matches!(self.kind, InterReconKind::Tip { .. });
-        pub(super) const fn tip_unit_size(&self) -> usize => if matches!(self.kind, InterReconKind::Tip { use_16x16_units: true }) { 16 } else { 8 };
         pub(super) fn prepass_write_is_contained(&self, sb_origin: [usize; 2], sb_h4: usize, info: DecodedFrameInfo, residual_blocks: &[InterResidualBlock]) -> bool => {
             if self.placed.block.reads_current_frame() { return false; }
             let placed = &self.placed;
