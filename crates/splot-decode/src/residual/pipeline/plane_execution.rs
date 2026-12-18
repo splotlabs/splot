@@ -20,7 +20,7 @@ use crate::bitstream::tile_payload::{
 #[cfg(feature = "block-evidence")]
 use crate::block_evidence::DecodedTransformUnit;
 use crate::pipeline::general_intra::inherited_chroma_angle_delta;
-use crate::tile::block_context::{BlockCtx, BlockRect, FrameTileCtx, TxShape};
+use crate::tile::block_context::{BlockCtx, FrameTileCtx, TxShape};
 
 use super::reconstruct_dispatch::ReconStep;
 use super::{
@@ -133,21 +133,19 @@ impl ResidualPlanePlan {
             x < ((frame.frame_mi_cols() * 4) >> sx) && y < ((frame.frame_mi_rows() * 4) >> sy)
         };
         "Builds a per-transform-unit residual plan derived from this plane plan."
-        fn transform_unit_plan(&self, frame: FrameTileCtx, block: &PositionedLumaCoeffBlock) -> core::result::Result<ResidualPlanePlan, GeneralIntraResidualError> => {
+        fn transform_unit_plan(&self, block: &PositionedLumaCoeffBlock) -> core::result::Result<ResidualPlanePlan, GeneralIntraResidualError> => {
             let tx = TxShape::from_tx_size(usize::from(block.tx_size)).ok_or(GeneralIntraResidualError::TransformPartitionGeometry { table: "Tx_Width_Log2", index: usize::from(block.tx_size) })?;
             let (w4, h4) = (tx.width4(), tx.height4());
-            let (sx, sy) = crate::tile::block_context::plane_subsampling(frame.chroma(), self.plane_id);
-            let rect = BlockRect::new((block.y as usize >> 2) << sy, (block.x as usize >> 2) << sx, w4 << sx, h4 << sy);
             Ok(ResidualPlanePlan {
-                rect, tx_size: block.tx_size, x: block.x, y: block.y, tx, residual_width4: w4 as u16, residual_height4: h4 as u16,
+                tx_size: block.tx_size, x: block.x, y: block.y, tx, residual_width4: w4 as u16, residual_height4: h4 as u16,
                 zero_corners: block.middle, tx_partitioned: true, reconstruction: self.reconstruction.for_luma_transform_row(block.y == self.y), ..*self
             })
         };
         "Returns whether the transform shape fills the residual block."
         const fn tx_fills_residual_block(&self) -> bool => self.tx.width4() == self.residual_width4 as usize && self.tx.height4() == self.residual_height4 as usize;
-        "Marks this luma transform region as decoded in `block_decoded`."
-        fn publish_luma_transform(&self, block_decoded: &mut TileBlockDecodedState) => {
-            if self.plane_id == PlaneId::Y { block_decoded.set_luma_transform(self.x as usize, self.y as usize, self.tx.width4(), self.tx.height4()); }
+        "Marks this transform in the decoded plane."
+        fn publish_transform(&self, block_decoded: &mut TileBlockDecodedState) => {
+            block_decoded.set_transform(self.plane_id.index(), self.x, self.y, self.tx.width4(), self.tx.height4());
         };
     }
 
@@ -223,7 +221,7 @@ impl ResidualPlanePlan {
                     let mut coeffs = decode_general_intra_plane_coeffs(env.work_unit, env.symbols, env.coeff_ctx, env.coeffs_arena, &block, &site)?;
                     self.apply_reconstruction_tx_type(&mut coeffs);
                     let block = PositionedLumaCoeffBlock::new(x, y, unit_tx_size, false, coeffs)?;
-                    let unit = self.transform_unit_plan(env.frame, &block)?;
+                    let unit = self.transform_unit_plan(&block)?;
                     let unit_pal = self.palette_color_map_for_unit(env.palette_maps, palette_color_map, &block)?;
                     record_plane_unit_deblock(env.deblock, unit.plane_id, (x, y), (uw4, uh4), unit_tx_size, block.coeffs.eob());
                     env.units.push(ParsedTransformUnit { block, palette_color_map: unit_pal });
@@ -289,6 +287,9 @@ impl ParsedGeneralIntraResidual {
             let ResidualPlaneArena { planes, units, palette_maps, frame } = arena;
             let planes = planes.get(self.range()).unwrap_or_default();
             let mut ctx = ReconStep { backend, frame: *frame, scratch, workspace, qindex, intra_edge, luma_context };
+            if let [plane] = planes {
+                return plane.reconstruct(&mut ctx, block_decoded, coeffs_arena, units, palette_maps);
+            }
             let mut deferred = false;
             for after_luma in [false, true] {
                 for plane in planes {
@@ -310,7 +311,7 @@ impl ParsedResidualPlane {
                 ParsedResidualPlaneKind::Luma { coeffs, palette_color_map } => {
                     let pal = plane.palette_color_map(palette_maps, *palette_color_map)?;
                     plane.reconstruct(ctx, block_decoded, &[(PlaneId::Y, CoeffBlock::new(coeffs, coeffs_arena)?)], pal)?;
-                    plane.publish_luma_transform(block_decoded);
+                    plane.publish_transform(block_decoded);
                     Ok(())
                 }
                 ParsedResidualPlaneKind::ChromaPair([u, v]) =>
@@ -319,13 +320,12 @@ impl ParsedResidualPlane {
                     let Some(units) = arena.get(u.start as usize..u.end as usize) else {
                         return Err(GeneralIntraResidualError::InvalidReconstructionState { context: "residual transform unit range" });
                     };
-                    let sb_mask = block_decoded.sb_size4().saturating_sub(1);
                     for (plane_id, units) in plane.units_by_plane(units) {
                         for unit in units {
-                            let plan = ResidualPlanePlan { plane_id, ..plane.transform_unit_plan(ctx.frame, &unit.block)? };
+                            let plan = ResidualPlanePlan { plane_id, ..plane.transform_unit_plan(&unit.block)? };
                             let pal = plan.palette_color_map(palette_maps, unit.palette_color_map)?;
                             plan.reconstruct(ctx, block_decoded, &[(plane_id, CoeffBlock::new(&unit.block.coeffs, coeffs_arena)?)], pal)?;
-                            block_decoded.set_block(plane_id.index(), plan.rect.row4() & sb_mask, plan.rect.col4() & sb_mask, plan.tx.width4(), plan.tx.height4());
+                            plan.publish_transform(block_decoded);
                         }
                     }
                     Ok(())

@@ -36,10 +36,6 @@ pub(crate) enum WalkStage<T: ReconSample> {
     Complete(DecodedFrame<T>),
 }
 
-impl<T: ReconSample> WalkStage<T> {
-    def_fns! { pub(crate) fn complete(frame: DecodedFrame<T>) -> Self => Self::Complete(frame); }
-}
-
 pub_structs! {
     pub(crate) struct FilterSinkSetup {
         pub(crate) luma_width: usize, pub(crate) luma_height: usize, pub(crate) bit_depth: splot_recon::BitDepth,

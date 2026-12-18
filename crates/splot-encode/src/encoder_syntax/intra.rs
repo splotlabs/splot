@@ -877,14 +877,11 @@ impl IntraTileSyntax {
         self.reconstruct_with(index, &quant, eob, &coded)?;
         if let Some(leaf) = &self.recon.leaf {
             let (plan_index, decoded) = (leaf.plan_index(index)?, &mut self.recon.block_decoded);
-            if self.tools.lossless {
-                leaf.plan.publish_lossless_unit(plan_index, decoded)
-            } else if tx.plane == 0 {
-                leaf.plan.publish_unit(plan_index, decoded)
-            } else {
-                Ok(())
+            if self.tools.lossless || tx.plane == 0 {
+                leaf.plan
+                    .publish_unit(plan_index, decoded)
+                    .map_err(rule("BlockDecoded update"))?;
             }
-            .map_err(rule("BlockDecoded update"))?;
         }
         Ok(())
     }

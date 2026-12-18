@@ -40,6 +40,7 @@ pub mod encoder;
 #[doc(hidden)]
 pub mod encoder_syntax;
 pub mod error;
+pub mod extraction;
 pub mod frame;
 mod global_motion;
 mod global_motion_search;

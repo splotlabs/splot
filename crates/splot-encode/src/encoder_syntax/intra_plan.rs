@@ -185,16 +185,13 @@ impl GeneralIntraResidualPlan {
             if !luma_transform_record_starts_in_frame(&record, frame_width, frame_height) {
                 continue;
             }
-            let mut unit = luma.transform_unit_plan(
-                self.frame,
-                &PositionedLumaCoeffBlock::new(
-                    record.x,
-                    record.y,
-                    record.tx_size,
-                    record.middle,
-                    LumaCoeffBlock::empty(0, false),
-                )?,
-            )?;
+            let mut unit = luma.transform_unit_plan(&PositionedLumaCoeffBlock::new(
+                record.x,
+                record.y,
+                record.tx_size,
+                record.middle,
+                LumaCoeffBlock::empty(0, false),
+            )?)?;
             let fills = luma_partition_record_fills_block(
                 luma.tx_fills_residual_block(),
                 count,
@@ -234,7 +231,7 @@ impl GeneralIntraResidualPlan {
                     if plane.lossless_unit_starts_in_frame(self.frame, x, y) {
                         let empty = LumaCoeffBlock::empty(0, false);
                         let block = PositionedLumaCoeffBlock::new(x, y, TX_4X4, false, empty)?;
-                        let mut unit = plane.transform_unit_plan(self.frame, &block)?;
+                        let mut unit = plane.transform_unit_plan(&block)?;
                         unit.residual_width4 = plane.residual_width4;
                         unit.residual_height4 = plane.residual_height4;
                         units.push(unit);
@@ -247,29 +244,12 @@ impl GeneralIntraResidualPlan {
         Ok(())
     }
 
-    pub(super) fn publish_lossless_unit(
-        &self,
-        index: usize,
-        block_decoded: &mut TileBlockDecodedState,
-    ) -> core::result::Result<(), GeneralIntraResidualError> {
-        let unit = self.unit(index)?;
-        let sb_mask = block_decoded.sb_size4().saturating_sub(1);
-        block_decoded.set_block(
-            unit.plane_id.index(),
-            unit.rect.row4() & sb_mask,
-            unit.rect.col4() & sb_mask,
-            unit.tx.width4(),
-            unit.tx.height4(),
-        );
-        Ok(())
-    }
-
     pub(super) fn publish_unit(
         &self,
         index: usize,
         block_decoded: &mut TileBlockDecodedState,
     ) -> core::result::Result<(), GeneralIntraResidualError> {
-        self.unit(index)?.publish_luma_transform(block_decoded);
+        self.unit(index)?.publish_transform(block_decoded);
         Ok(())
     }
 

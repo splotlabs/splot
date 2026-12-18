@@ -16,7 +16,7 @@ use splot_core::hls::{MfhId, MultiFrameHeaderRecord};
 use splot_core::span::ByteOffset;
 use splot_core::types::ObuType;
 use splot_recon::{
-    BitDepth, CurrentFrameSurface, DecodedFrame, DecodedFrameInfo,
+    BitDepth, CurrentFrameSurface, DecodedFrameInfo,
     InterpolationFilter as ReconInterpolationFilter, IntraRectBlockSize, PlaneId as ReconPlaneId,
     QuantizerDeltas, ReconSample, ReferenceFrameStore, ReferenceSlot,
 };
@@ -123,14 +123,6 @@ impl MotionVector {
     }
 }
 
-pub(crate) type InterDecodeOutput<T> = (
-    DecodedFrame<T>,
-    Arc<FrameHeaderCore>,
-    Arc<FrameCdfSubset>,
-    Option<Arc<crate::filters::ccso::CcsoUnitGrid>>,
-    TemporalMotionField,
-    Arc<FrameSegmentIdMap>,
-);
 pub type RowReferences<'a, T> = [Option<reference::ReferencePlanes<'a, T>>; ROW_LISTS];
 pub type BlockLists<'a, T> = (&'a [u32], &'a RowReferences<'a, T>);
 
@@ -407,10 +399,6 @@ impl<T: ReconSample> PixelReferenceGate<'_, T> {
 }
 
 inter_fns! {
-    fn completed_walk[T: ReconSample](output: InterDecodeOutput<T>) -> FrameWalk<T> => {
-        let (frame, core, frame_cdfs, ccso_grid, motion_field, segment_ids) = output;
-        FrameWalk { stage: WalkStage::complete(frame), core, frame_cdfs, ccso_grid, segment_ids, motion_field }
-    };
     fn publish_empty_products(
         products: &mut FrameProductWriters, cdfs: &FrameCdfSubset, (mi_rows, mi_cols): (usize, usize),
     ) -> Result<(Arc<FrameCdfSubset>, Arc<FrameSegmentIdMap>)> => {
@@ -420,26 +408,23 @@ inter_fns! {
         Ok((frame_cdfs, products.finish_segment_ids()?))
     };
     #[expect(clippy::too_many_arguments)]
-    pub(crate) fn walk_inter_frame[T: ReconSample](
+    pub(crate) fn walk_frame[T: ReconSample](
         backend: splot_core::simd::SimdBackend, scratch: &mut InterDecodeScratch<T>,
-        candidate: &DecodePlannedObu, bytes: SourceBytes<'_>, frame_envelope: ObuEnvelope<'_>,
+        candidate: &DecodePlannedObu, bytes: SourceBytes<'_>,
         core: Arc<FrameHeaderCore>, sequence: &SequenceHeader, options: &DecodeOptions,
-        reference: &InterReferenceState<T>, bit_depth: BitDepth, products: &mut FrameProductWriters,
+        reference: Option<&InterReferenceState<T>>, bit_depth: BitDepth, products: &mut FrameProductWriters,
     ) -> Result<FrameWalk<T>> => {
+        if core.status == FrameHeaderParseStatus::IntraHeaderComplete {
+            return crate::pipeline::frame_engine::intra::walk_intra_frame(backend, scratch, candidate, bytes, core, sequence, options, bit_depth, products);
+        }
+        let reference = reference.ok_or(DecodeHeaderStateError::InvalidInterReferenceMap)?;
         entropy_dependencies(&core, sequence, reference).wait();
-        if frame_envelope.header.obu_type == ObuType::BridgeFrame || bru_inactive_frame(&core) {
+        if candidate.obu_type() == ObuType::BridgeFrame || bru_inactive_frame(&core) {
             reference.pixel_reference_gate(named_pixel_reference_slots(&core)).wait()?;
-            return decode_bridge_frame(backend, candidate, frame_envelope, core, sequence, options, reference, bit_depth, products)
-                .map(completed_walk);
+            return decode_bridge_frame(backend, candidate, core, sequence, options, reference, bit_depth, products);
         }
         let frame_is_intra = core.frame_is_intra.ok_or(DecodeHeaderStateError::IncompleteInterFrame)?;
         let geometry = frame_walk::FrameDecodeGeometry::new(&core, sequence, bit_depth, frame_is_intra)?;
-        if frame_envelope.header.obu_type.is_tip_frame() {
-            reference.pixel_reference_gate(named_pixel_reference_slots(&core)).wait()?;
-            let planes = scratch.pooled_planes();
-            return decode_tip_output_frame(backend, scratch, planes, candidate, frame_envelope.offset, core, sequence, options, reference, geometry, products)
-                .map(completed_walk);
-        }
         if let Some(inter) = core.inter.as_ref() {
             for dependency in reference.motion_dependencies(&inter.ref_frame_idx).iter().flatten() {
                 dependency.wait_field();
@@ -464,36 +449,24 @@ inter_fns! {
             )?;
         Ok(setup.frame_walk(workspace, filter_inputs, core, frame_cdfs, segment_ids, true))
     };
-    #[expect(clippy::too_many_arguments)]
-    pub(crate) fn decode_tip_output_frame[T: ReconSample](
-        backend: splot_core::simd::SimdBackend, scratch: &mut InterDecodeScratch<T>,
-        planes: splot_recon::FramePlaneSamples<T>, candidate: &DecodePlannedObu, offset: ByteOffset,
-        core: Arc<FrameHeaderCore>, sequence: &SequenceHeader, options: &DecodeOptions,
-        reference: &InterReferenceState<T>, geometry: FrameDecodeGeometry, products: &mut FrameProductWriters,
-    ) -> Result<InterDecodeOutput<T>> => {
-        let (frame_cdfs, segment_ids) = tip_output_products(&core, candidate, offset, sequence, options, reference, &geometry, products)?;
-        let (frame, motion_field) = block::tip::reconstruct_output(backend, scratch, planes, sequence, &core, reference, geometry, offset)?;
-        Ok((frame, core, frame_cdfs, None, motion_field, segment_ids))
-    };
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn tip_output_products(
-        core: &FrameHeaderCore, candidate: &DecodePlannedObu, offset: ByteOffset,
+        core: &FrameHeaderCore, candidate: &DecodePlannedObu,
         sequence: &SequenceHeader, options: &DecodeOptions, reference: &ReferenceMetadata,
         geometry: &FrameDecodeGeometry, products: &mut FrameProductWriters,
     ) -> Result<(Arc<FrameCdfSubset>, Arc<FrameSegmentIdMap>)> => {
         let frame_size = geometry.frame_size();
         ensure_runtime_limits(options.limits(), frame_size.width, frame_size.height, 0, geometry.info().bit_depth(), sequence.general.chroma_format_idc)?;
-        let frame_cdfs = resolve_initial_frame_cdfs(core, sequence, reference, Some(candidate), offset)?;
+        let frame_cdfs = resolve_initial_frame_cdfs(core, sequence, reference, Some(candidate), candidate.offset())?;
         publish_empty_products(products, &frame_cdfs, geometry.mi_dimensions())
     };
     #[expect(clippy::too_many_arguments)]
     fn decode_bridge_frame[T: ReconSample](
         backend: splot_core::simd::SimdBackend, candidate: &DecodePlannedObu,
-        frame_envelope: ObuEnvelope<'_>, core: Arc<FrameHeaderCore>, sequence: &SequenceHeader,
+        core: Arc<FrameHeaderCore>, sequence: &SequenceHeader,
         options: &DecodeOptions, reference: &InterReferenceState<T>, bit_depth: BitDepth,
         products: &mut FrameProductWriters,
-    ) -> Result<InterDecodeOutput<T>> => {
-        let offset = frame_envelope.offset;
+    ) -> Result<FrameWalk<T>> => {
+        let offset = candidate.offset();
         let frame_size = core.frame_size.ok_or(DecodeHeaderStateError::MissingFrameSize)?;
         ensure_runtime_limits(options.limits(), frame_size.width, frame_size.height, 0, bit_depth, sequence.general.chroma_format_idc)?;
         let ref_slot = core.bridge_frame_ref_idx.or_else(|| bru_ref_slot(&core)).ok_or(DecodeHeaderStateError::InvalidInterReferenceMap)?;
@@ -517,7 +490,7 @@ inter_fns! {
         let visible = derive_visible_luma_rect(sequence, frame_size.width, frame_size.height)?;
         let frame = bridge::reconstruct(backend, &source, partition, frame_is_intra, frame_size, visible, 0, offset)?;
         let (frame_cdfs, segment_ids) = publish_empty_products(products, &frame_cdfs, segment_id_map_dimensions(&core)?)?;
-        Ok((frame, core, frame_cdfs, None, motion_field, segment_ids))
+        Ok(FrameWalk { stage: WalkStage::Complete(frame), core, frame_cdfs, ccso_grid: None, motion_field, segment_ids })
     };
 }
 

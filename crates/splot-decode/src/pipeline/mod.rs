@@ -72,9 +72,7 @@ use core::num::NonZeroUsize;
 use std::sync::Arc;
 
 use splot_core::annexb::ObuEnvelope;
-use splot_core::headers::frame::{
-    FrameHeaderCore, FrameHeaderParseStatus, ReferenceHeaderState, TxMode,
-};
+use splot_core::headers::frame::{FrameHeaderCore, ReferenceHeaderState, TxMode};
 use splot_core::headers::sequence::{BitDepthIdc, SequenceHeader};
 use splot_core::ivf::IvfHeader;
 use splot_core::span::ByteOffset;
@@ -356,13 +354,13 @@ def_fns! {
     fn walk_and_settle[T: SplitSample](
         backend: splot_core::simd::SimdBackend, rows: Option<&DecoderRowScheduler>, pools: &mut frame_tasks::RowPools,
         ring: &mut inflight::InflightRing, frames: &mut FrameStore, cand: &DecodePlannedObu, bytes: SourceBytes<'_>,
-        env: ObuEnvelope<'_>, core: Arc<FrameHeaderCore>, seq: &SequenceHeader, options: &DecodeOptions,
-        setup: &frame_engine::FrameSetup<'_, T>, fidx: usize, #[cfg(feature = "block-evidence")] block_ev: OptEvidence,
+        core: Arc<FrameHeaderCore>, seq: &SequenceHeader, options: &DecodeOptions,
+        reference: Option<&inter::InterReferenceState<T>>, fidx: usize, #[cfg(feature = "block-evidence")] block_ev: OptEvidence,
     ) -> Result<DecodedTriple> => {
         let mut writers = frames.reserve_products()?;
         #[cfg(feature = "block-evidence")]
         { writers.block_evidence = block_ev; }
-        let walk = frame_engine::walk_frame::<T>(backend, &mut T::pools(pools).scratch, cand, bytes, env, core, seq, options, setup, T::BIT_DEPTH, &mut writers)?;
+        let walk = inter::walk_frame::<T>(backend, &mut T::pools(pools).scratch, cand, bytes, core, seq, options, reference, T::BIT_DEPTH, &mut writers)?;
         let slot = inflight::settle_walk_stage(backend, walk.stage, T::erase, rows, pools, ring, frames, fidx)?;
         let products = writers.settle(walk.frame_cdfs, walk.ccso_grid, walk.segment_ids);
         Ok((slot, walk.core, products, frames.settle_motion(walk.motion_field)?))
@@ -420,7 +418,7 @@ def_fns! {
             )?)
         } else {
             with_sample!(seq, T, walk_and_settle::<T>(
-                backend, rows, pools, ring, frames, cand, bytes, env, core, seq, options, &frame_engine::FrameSetup::Intra, fidx,
+                backend, rows, pools, ring, frames, cand, bytes, core, seq, options, None, fidx,
                 #[cfg(feature = "block-evidence")] block_ev,
             )?)
         };
@@ -764,14 +762,13 @@ impl RunCtx<'_, '_> {
                     let core_ref = Arc::clone(&core);
                     self.pools.push_tip::<T>(backend, rows, self.options, frame_tasks::TipFrameInputs {
                         candidate: cand.clone(), core, sequence: share_sequence(&mut layer.shared_sequence, &layer.sequence),
-                        reference: state, geometry, products, motion: motion.clone(), finish, entropy, motion_deps, offset: cand.offset(),
+                        reference: state, geometry, products, motion: motion.clone(), finish, entropy, motion_deps,
                     })?;
                     (slot, core_ref, pubs, motion)
                 } else {
-                    let setup = if core.status == FrameHeaderParseStatus::IntraHeaderComplete { frame_engine::FrameSetup::Intra } else { frame_engine::FrameSetup::Inter(&state) };
                     walk_and_settle::<T>(
-                        backend, rows, self.pools, self.ring, self.frames, cand, input.bytes.view(), env, core, &layer.sequence,
-                        self.options, &setup, fidx, #[cfg(feature = "block-evidence")] block_ev,
+                        backend, rows, self.pools, self.ring, self.frames, cand, input.bytes.view(), core, &layer.sequence,
+                        self.options, Some(&state), fidx, #[cfg(feature = "block-evidence")] block_ev,
                     )?
                 }
             });

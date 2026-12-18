@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## [0.13.0](https://github.com/splotlabs/splot/compare/v0.12.0...v0.13.0) - 2026-12-18
+
+### Added
+
+- *(encode)* extract and verify complete units through a selected output ([#2541](https://github.com/splotlabs/splot/pull/2541))
+
+### Fixed
+
+- *(decode)* report damaged frames in serial decode order ([#2538](https://github.com/splotlabs/splot/pull/2538))
+- *(encode)* reject presets that can exhaust GOP reference slots ([#2540](https://github.com/splotlabs/splot/pull/2540))
+
 ## [0.12.0](https://github.com/splotlabs/splot/compare/v0.11.0...v0.12.0) - 2026-12-18
 
 ### Added

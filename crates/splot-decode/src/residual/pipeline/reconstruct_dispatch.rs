@@ -71,12 +71,12 @@ impl ResidualPlanePlan {
             let mrl = mrl.map(|mp| LumaMrlPlan { secondary_mrl: mp.secondary_mrl && !(uw == MI_SIZE && uh == MI_SIZE), ..mp });
             Plan::Luma(Luma::Directional { p_angle, mrl, use_tcq })
         };
-        #[inline] fn tile_edges(&self, frame: FrameTileCtx) -> NeighbourAvailability => frame.neighbours(self.rect, self.tx, self.plane_id).without_corners();
+        #[inline] fn tile_edges(&self, frame: FrameTileCtx) -> NeighbourAvailability => frame.neighbours((self.x, self.y), self.tx, self.plane_id, None).without_corners();
         #[inline] fn luma_corner_neighbours(&self, frame: FrameTileCtx, block_decoded: &TileBlockDecodedState) -> NeighbourAvailability => {
-            if self.zero_corners { self.tile_edges(frame) } else { frame.neighbours_from_block_decoded(self.rect, self.tx, PlaneId::Y, block_decoded) }
+            if self.zero_corners { self.tile_edges(frame) } else { frame.neighbours((self.x, self.y), self.tx, PlaneId::Y, Some(block_decoded)) }
         };
         #[inline] pub(super) fn plane_neighbours(&self, frame: FrameTileCtx, block_decoded: &TileBlockDecodedState) -> NeighbourAvailability => {
-            frame.neighbours_from_block_decoded(self.rect, self.tx, self.plane_id, block_decoded)
+            frame.neighbours((self.x, self.y), self.tx, self.plane_id, Some(block_decoded))
         };
         pub fn reconstruct_u16(&self, ctx: &mut ReconStep<'_, u16>, block_decoded: &TileBlockDecodedState, block: CoeffBlock<'_>, palette_color_map: Option<&[u8]>) -> core::result::Result<(), GeneralIntraResidualError> => self.reconstruct(ctx, block_decoded, &[(self.plane_id, block)], palette_color_map);
         pub fn reconstruct_chroma_pair_u16(&self, ctx: &mut ReconStep<'_, u16>, block_decoded: &TileBlockDecodedState, pair: [CoeffBlock<'_>; 2]) -> core::result::Result<(), GeneralIntraResidualError> => super::chroma_pair::reconstruct_chroma_pair(ctx, block_decoded, self, pair);
