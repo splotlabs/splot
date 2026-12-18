@@ -135,8 +135,8 @@ fn units_give_the_findings_of_the_whole_stream() {
 fn only_strict_refuses_a_stream_with_a_warning() {
     let file = "../../tests/conformance/vectors/valid/syn-2frame-global-affine-64x64-q80.ivf";
     let mut data = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(file)).unwrap();
-    // A partial record header.
-    data.extend([0; 2]);
+    let partial_record_header = [0; 2];
+    data.extend(partial_record_header);
     let options = ValidationOptions::default();
     let whole =
         Validator::new(false).validate_reader_with_evidence(&data[..], &options, LIMITS, || false);

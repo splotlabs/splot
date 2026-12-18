@@ -167,12 +167,11 @@ fn validate_cli_fixtures_ivf_stdin_and_flags() {
             && s.contains("1 error(s), 1 warning(s)")
     );
 
-    // A partial record header after a valid file is only a warning.
     let valid = "../../tests/conformance/vectors/valid/syn-2frame-global-affine-64x64-q80.ivf";
     let valid = Path::new(env!("CARGO_MANIFEST_DIR")).join(valid);
-    let mut warning = std::fs::read(valid).expect("vector");
-    warning.extend([0; 2]);
-    let warning = Tmp::input("ivf", &warning);
+    let mut with_partial_header = std::fs::read(valid).expect("vector");
+    with_partial_header.extend([0; 2]);
+    let warning = Tmp::input("ivf", &with_partial_header);
     for (flags, code) in [(&[][..], 0), (&["--strict"], 1)] {
         let out = splot(&[&["validate", warning.s()], flags].concat());
         assert_eq!(out.status.code(), Some(code));
