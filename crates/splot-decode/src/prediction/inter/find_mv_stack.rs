@@ -937,20 +937,21 @@ fn renew_bank_entry<T: Copy, const N: usize>(
     entry: &T,
     matches: impl Fn(&T) -> bool,
 ) {
+    const { assert!(N > 0 && N <= u8::MAX as usize) };
     let mut found = N;
     for (index, kept) in entries.iter().enumerate().rev() {
         found = select_unpredictable(matches(kept), index, found);
     }
-    let len = usize::from(*size);
-    let is_new = found >= len;
+    let count = usize::from(*size);
+    let is_new = found >= count;
     let newest = *select_unpredictable(is_new, entry, &entries[found.min(N - 1)]);
-    let gap = select_unpredictable(is_new, len % N, found);
-    let len = (len + usize::from(is_new)).min(N);
+    let gap = select_unpredictable(is_new, count % N, found);
+    let count = (count + usize::from(is_new)).min(N);
+    *size = count as u8;
     for index in 0..N - 1 {
         entries[index] = entries[index + usize::from(index >= gap)];
     }
-    entries[len - 1] = newest;
-    *size = len as u8;
+    entries[count - 1] = newest;
 }
 
 #[cfg(test)]

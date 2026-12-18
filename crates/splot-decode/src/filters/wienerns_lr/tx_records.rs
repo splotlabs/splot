@@ -46,17 +46,6 @@ gen_structs! {
     pub struct UnitWindow { row_start: usize, col_start: usize, rows: usize, cols: usize }
 }
 
-impl WienerNsLrTxSkipTransformRecord {
-    def_fns! {
-        pub(crate) const fn skipped_block(row: u16, col: u16, size: crate::bitstream::tile_payload::BlockSize) -> Self => {
-            let [rows, cols] = size.num_4x4();
-            Self { row, col, rows: rows as u8, cols: cols as u8, skip_flag: true, empty: true }
-        };
-        pub(crate) const fn from_luma(block: &crate::filters::deblock::DeblockBlock, eob: usize) -> Self =>
-            Self { row: block.r, col: block.c, rows: block.n4h, cols: block.n4w, skip_flag: block.skip, empty: eob == 0 };
-    }
-}
-
 impl UnitWindow {
     def_fns! {
         const fn frame(rows: usize, cols: usize) -> Self => Self { row_start: 0, col_start: 0, rows, cols };

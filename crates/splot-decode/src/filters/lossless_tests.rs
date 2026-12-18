@@ -14,8 +14,7 @@ fn block(r: usize, c: usize, n4w: usize, n4h: usize, lossless: bool) -> DeblockB
         tx: 0,
         sub_pu_size: None,
         qindex: 0,
-        skip: false,
-        lossless,
+        flags: DeblockBlock::flags(Some(false), lossless),
     }
 }
 

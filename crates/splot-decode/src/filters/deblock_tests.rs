@@ -49,7 +49,7 @@ fn tile_blocks(mi_rows: usize, mi_cols: usize, n4: usize, tx: u8, qindex: u16, l
         for c in (0..mi_cols).step_by(n4) {
             out.push(DeblockBlock {
                 r: r as u16, c: c as u16, n4w: n4.min(mi_cols - c) as u8, n4h: n4.min(mi_rows - r) as u8,
-                tx, skip: false, lossless, qindex, prediction: DeblockPredictionUnit::new(r, c), sub_pu_size: None,
+                tx, flags: DeblockBlock::flags(Some(false), lossless), qindex, prediction: DeblockPredictionUnit::new(r, c), sub_pu_size: None,
             });
         }
     }
