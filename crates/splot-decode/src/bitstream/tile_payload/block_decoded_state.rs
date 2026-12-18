@@ -233,8 +233,9 @@ impl TileBlockDecodedState {
         }
         self.rows[plane][start..end]
             .iter()
-            .take_while(|row| *row >> x & 1 != 0)
-            .count()
+            .rev()
+            .fold(0u64, |bits, row| bits << 1 | (row >> x & 1))
+            .trailing_ones() as usize
     }
 
     pub_getters! {

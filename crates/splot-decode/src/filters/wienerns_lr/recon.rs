@@ -632,14 +632,13 @@ def_fns! {
         Ok((Some(final_filters::LrPlaneSources { plane_id, cdef, external_deblocked: external_deblocked.and_then(|e| e[p]), fringes, overlap }), out))
     };
     pub(crate) fn intra_edge_filter_strength(w: u32, h: u32, filter_type: u8, delta: i32) -> u8 => {
-        let (d, wh) = (delta.unsigned_abs(), w + h);
-        match (filter_type, wh) {
-            (0, ..=8) => u8::from(d >= 56), (0, 9..=16) => u8::from(d >= 40),
-            (0, 17..=24) => u8::from(d >= 8) + u8::from(d >= 16) + u8::from(d >= 32),
-            (0, 25..=32) => 1 + u8::from(d >= 4) + u8::from(d >= 32),
-            (_, ..=8) => u8::from(d >= 40) + u8::from(d >= 64), (_, 9..=16) => u8::from(d >= 20) + u8::from(d >= 48),
-            (_, 17..=24) => 3 * u8::from(d >= 4), _ => 3,
-        }
+        const NEVER: u32 = u32::MAX;
+        const STEPS: [[[u32; 3]; 5]; 2] = [
+            [[56, NEVER, NEVER], [40, NEVER, NEVER], [8, 16, 32], [0, 4, 32], [0; 3]],
+            [[40, 64, NEVER], [20, 48, NEVER], [4; 3], [0; 3], [0; 3]],
+        ];
+        let (d, bucket) = (delta.unsigned_abs(), ((w + h).clamp(1, 33) as usize - 1) / 8);
+        STEPS[usize::from(filter_type != 0)][bucket].iter().map(|&step| u8::from(d >= step)).sum()
     };
     pub(crate) fn plane_storage_sizes[T: ReconSample](workspace: &CurrentFrameWorkspace<T>) -> [Option<PlaneSize>; 3] =>
         [PlaneId::Y, PlaneId::U, PlaneId::V].map(|p| workspace.plane(p).ok().map(splot_recon::CurrentFramePlane::storage_size));
