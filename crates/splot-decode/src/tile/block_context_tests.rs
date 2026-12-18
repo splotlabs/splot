@@ -12,8 +12,7 @@ use splot_recon::{IntraRectBlockSize as RectSz, IntraSmoothMode, PixelFormat};
 fn ctx(r: usize, c: usize, w: usize, h: usize) -> BlockCtx {
     let tx = TxShape::from_luma_4x4(w, h).unwrap();
     BlockCtx::new(
-        BlockRect::new(r, c, w, h),
-        tx,
+        BlockRect::new(r, c, tx),
         32,
         32,
         BitDepth::Eight,
@@ -46,8 +45,7 @@ fn chroma_corner_counts_follow_large_transform_dimension_caps() {
 fn large_chroma_smooth_repeats_top_edge_instead_of_decoded_above_right() {
     let tx = TxShape::from_luma_4x4(16, 16).unwrap();
     let bctx = BlockCtx::new(
-        BlockRect::new(16, 0, 16, 16),
-        tx,
+        BlockRect::new(16, 0, tx),
         32,
         32,
         BitDepth::Ten,
@@ -117,13 +115,10 @@ fn large_chroma_smooth_corner_cap_fixture_decodes_to_oracle() {
 fn plane_geometry_block_sizes_edges_and_tile_bounds() {
     let side4 = 1 << 14;
     let fr = FrameTileCtx::new(side4, side4, BitDepth::Ten, ChromaFormatIdc::Yuv422);
-    let (r1, s1) = (
-        BlockRect::new(side4 - 1, side4 - 1, 1, 1),
-        TxShape::from_luma_4x4(1, 1).unwrap(),
-    );
+    let r1 = BlockRect::new(side4 - 1, side4 - 1, TxShape::from_luma_4x4(1, 1).unwrap());
     let (y, uv) = (
-        fr.plane_block(r1, s1, PlaneId::Y),
-        fr.plane_block(r1, s1, PlaneId::U),
+        fr.plane_block(r1, PlaneId::Y),
+        fr.plane_block(r1, PlaneId::U),
     );
     assert_eq!((y.x(), y.y(), uv.x(), uv.y()), (65532, 65532, 32766, 65532));
 
@@ -168,10 +163,11 @@ fn plane_geometry_block_sizes_edges_and_tile_bounds() {
     check_pb(&scaled, PlaneId::Y, (64, 32), (16, 8), (6, 5));
     check_pb(&scaled, PlaneId::U, (32, 16), (8, 4), (5, 4));
     check_pb(&ctx(0, 0, 1, 1), PlaneId::U, (0, 0), (1, 1), (2, 2));
-    let cref = ctx(24, 207, 1, 4).with_chroma_ref(
-        BlockRect::new(24, 206, 2, 4),
+    let cref = ctx(24, 207, 1, 4).with_chroma_ref(BlockRect::new(
+        24,
+        206,
         TxShape::from_luma_4x4(2, 4).unwrap(),
-    );
+    ));
     check_pb(&cref, PlaneId::Y, (828, 96), (1, 4), (2, 4));
     check_pb(&cref, PlaneId::U, (412, 48), (1, 2), (2, 3));
 

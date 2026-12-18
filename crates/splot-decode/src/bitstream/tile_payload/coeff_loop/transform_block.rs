@@ -354,8 +354,8 @@ fn run<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
             left_dc,
             x4: lines.x4,
             y4: lines.y4,
-            w4: lines.w4,
-            h4: lines.h4,
+            w4: usize::from(tx.w4),
+            h4: usize::from(tx.h4),
         },
         lossless: input.lossless,
     };

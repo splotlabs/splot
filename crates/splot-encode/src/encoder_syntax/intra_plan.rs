@@ -225,17 +225,15 @@ impl GeneralIntraResidualPlan {
                 units.push(*plane);
                 continue;
             }
-            for y4 in 0..plane.tx.height4() {
-                for x4 in 0..plane.tx.width4() {
-                    let (x, y) = (plane.x as usize + x4 * 4, plane.y as usize + y4 * 4);
-                    if plane.lossless_unit_starts_in_frame(self.frame, x, y) {
-                        let empty = LumaCoeffBlock::empty(0, false);
-                        let block = PositionedLumaCoeffBlock::new(x, y, TX_4X4, false, empty)?;
-                        let mut unit = plane.transform_unit_plan(&block)?;
-                        unit.residual_width4 = plane.residual_width4;
-                        unit.residual_height4 = plane.residual_height4;
-                        units.push(unit);
-                    }
+            let (cols, rows) = plane.lossless_unit_ranges(self.frame);
+            for y in rows.step_by(4) {
+                for x in cols.clone().step_by(4) {
+                    let empty = LumaCoeffBlock::empty(0, false);
+                    let block = PositionedLumaCoeffBlock::new(x, y, TX_4X4, false, empty)?;
+                    let mut unit = plane.transform_unit_plan(&block)?;
+                    unit.residual_width4 = plane.residual_width4;
+                    unit.residual_height4 = plane.residual_height4;
+                    units.push(unit);
                 }
             }
         }
