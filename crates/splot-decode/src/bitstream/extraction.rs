@@ -220,14 +220,20 @@ fn same_samples<T: ReconSample + PartialEq>(a: &DecodedFrame<T>, b: &DecodedFram
         })
 }
 
-fn same_output(a: &Picture, b: &Picture) -> bool {
-    a.provenance() == b.provenance()
-        && a.content_interpretation() == b.content_interpretation()
-        && match (a.decoded_frame(), b.decoded_frame()) {
-            (Some(PictureFrame::Eight(x)), Some(PictureFrame::Eight(y))) => same_samples(x, y),
-            (Some(PictureFrame::Ten(x)), Some(PictureFrame::Ten(y))) => same_samples(x, y),
-            _ => false,
-        }
+impl OutputEvidence {
+    /// Compare PTS values, interpretation, geometry and visible native samples.
+    /// The caller checks the time bases and the mapping between streams.
+    #[must_use]
+    pub fn same_target(&self, other: &Self) -> bool {
+        let (a, b) = (&self.target, &other.target);
+        a.props().pts == b.props().pts
+            && a.content_interpretation() == b.content_interpretation()
+            && match (a.decoded_frame(), b.decoded_frame()) {
+                (Some(PictureFrame::Eight(x)), Some(PictureFrame::Eight(y))) => same_samples(x, y),
+                (Some(PictureFrame::Ten(x)), Some(PictureFrame::Ten(y))) => same_samples(x, y),
+                _ => false,
+            }
+    }
 }
 
 /// Inspect the source through the coded OBU header at byte `coded`. Verify
@@ -266,7 +272,8 @@ pub fn inspect_output(
         reader.seek(restart)?;
         let (independent, _) = replay(&mut reader, coded, &settings, cancelled)?;
         if independent.units != source.units[source.verified_start..]
-            || !same_output(&source.target, &independent.target)
+            || source.target.provenance() != independent.target.provenance()
+            || !source.same_target(&independent)
         {
             return Err(Error::Changed);
         }
