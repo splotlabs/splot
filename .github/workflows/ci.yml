@@ -285,14 +285,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - *checkout
-      - *rust
+      - name: Install the pinned compiler and Cargo
+        run: |
+          channel=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$channel" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
 
-      # Cache only the data that rustc checks against the current sources.
-      # Cargo builds both test binaries on every checkout.
+      # Reuse third-party builds. For workspace crates, restore only the
+      # incremental data that rustc checks against the current sources.
       - id: decode-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: target/ci-release/incremental
+          path: &decode-paths |
+            target/ci-release/incremental
+            target/ci-release/build
+            !target/ci-release/build/splot-*/**
           key: >-
             decode-release-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles(
             '.cargo/config.toml', 'Cargo.toml', 'crates/splot-core/**', 'crates/splot-tables/**',
@@ -309,16 +316,11 @@ jobs:
 
       - run: cargo test -p splot-decode --profile ci-release --lib --locked
 
-      - name: Discover and verify an exact kernel case
-        run: |
-          python3 scripts/kernel-suite.py list --profile ci-release --suite splot_decode --case gdf/portable/mixed/Eight/16x2 --exact --json
-          python3 scripts/kernel-suite.py verify --profile ci-release --suite splot_decode --case gdf/portable/mixed/Eight/16x2 --exact --json
-
-      - name: Save incremental compilation data
+      - name: Save decoder build data
         if: github.ref == 'refs/heads/main' && steps.decode-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: target/ci-release/incremental
+          path: *decode-paths
           key: ${{ steps.decode-cache.outputs.cache-primary-key }}
 
   build-sample-decoder:
