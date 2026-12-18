@@ -1860,7 +1860,7 @@ fn warp_corner(
     }
     let corner_mv = if flags.ref_frame0() == block.ref_frame0 {
         if flags.is_warp() {
-            warp_motion_vector_at(grid.stored_warp(leaf)?, block, mv_row + 1, mv_col + 1)
+            warp_motion_vector_at(grid.splat(leaf, 0)?, block, mv_row + 1, mv_col + 1)
         } else {
             grid.sub_mv(leaf, 0, (mv_row, mv_col2))
         }

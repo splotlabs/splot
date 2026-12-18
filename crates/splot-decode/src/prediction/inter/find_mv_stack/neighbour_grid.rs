@@ -263,9 +263,6 @@ impl LeafRecord {
     pub const SPLAT0: u8 = 1 << 0;
     /// List-1 § 7.12.2.2 sub-MV splat model.
     pub const SPLAT1: u8 = 1 << 1;
-    const STORED_IS_SPLAT0: u8 = 1 << 2;
-    /// Neighbour-facing model held in its own table entry.
-    pub const STORED_OWN: u8 = 1 << 3;
 
     pub(super) const SENTINEL: Self = Self {
         flags: ABSENT_NEIGHBOUR_FLAGS,
@@ -425,11 +422,9 @@ pub(crate) const NO_LEAF: u32 = 0;
 pub struct NeighbourMotionValues {
     pub mv: [MotionVector; 2],
     pub cwp_weight: i16,
-    /// Model the neighbour-facing derivations read (AVM `wm_params[0]`).
-    pub stored_warp: Option<[i32; 6]>,
     /// Per-list GLOBALMV facts; the model is frame state, not leaf state.
     pub global_mv: [bool; 2],
-    /// Per-list models driving the § 7.12.2.2 sub-MV splat.
+    /// Per-list § 7.12.2.2 models. Neighbour derivations use list zero.
     pub splat_warp: [Option<[i32; 6]>; 2],
 }
 
@@ -437,7 +432,6 @@ pub struct NeighbourMotionValues {
 pub const ZERO_NEIGHBOUR_MOTION_VALUES: NeighbourMotionValues = NeighbourMotionValues {
     mv: [MotionVector::ZERO; 2],
     cwp_weight: CWP_EQUAL,
-    stored_warp: None,
     global_mv: [false, false],
     splat_warp: [None, None],
 };
@@ -874,7 +868,7 @@ impl NeighbourMvGrid {
         if leaf == NO_LEAF {
             return;
         }
-        let Some(record) = self.planes.leaves.get(leaf as usize) else {
+        let Some(record) = self.planes.leaves.get_mut(leaf as usize) else {
             return;
         };
         if (record.base_r, record.base_c, record.bw4, record.bh4)
@@ -883,41 +877,23 @@ impl NeighbourMvGrid {
             return;
         }
         let [splat0, splat1] = &values.splat_warp;
-        let has_models = splat0.is_some() || splat1.is_some() || values.stored_warp.is_some();
-        let mut model_bits = 0u8;
-        let models = if has_models {
+        let model_bits = NeighbourFlags::flag(splat0.is_some(), LeafRecord::SPLAT0)
+            | NeighbourFlags::flag(splat1.is_some(), LeafRecord::SPLAT1);
+        let models = if model_bits != 0 {
             let base = self.planes.models.len();
-            let needed = usize::from(splat0.is_some())
-                + usize::from(splat1.is_some())
-                + usize::from(values.stored_warp.is_some() && values.stored_warp != *splat0);
+            let needed = model_bits.count_ones() as usize;
             if base
                 .checked_add(needed)
                 .is_none_or(|end| end > LeafRecord::MAX_MODELS + 1)
             {
                 return;
             }
-            for (bit, model) in [(LeafRecord::SPLAT0, splat0), (LeafRecord::SPLAT1, splat1)] {
-                if let Some(params) = model {
-                    self.planes.models.push(*params);
-                    model_bits |= bit;
-                }
-            }
-            match &values.stored_warp {
-                Some(params) if splat0.as_ref() == Some(params) => {
-                    model_bits |= LeafRecord::STORED_IS_SPLAT0;
-                }
-                Some(params) => {
-                    self.planes.models.push(*params);
-                    model_bits |= LeafRecord::STORED_OWN;
-                }
-                None => {}
+            for params in values.splat_warp.iter().flatten() {
+                self.planes.models.push(*params);
             }
             base
         } else {
             0
-        };
-        let Some(record) = self.planes.leaves.get_mut(leaf as usize) else {
-            return;
         };
         let byte7 = NeighbourFlags::PRESENT
             | NeighbourFlags::RESOLVED
@@ -1060,7 +1036,6 @@ impl NeighbourMvGrid {
             NeighbourMotionValues {
                 mv: [mv, MotionVector::ZERO],
                 cwp_weight: CWP_EQUAL,
-                stored_warp: warp,
                 global_mv: [warp_params.is_some() && warp.is_none(), false],
                 splat_warp: [warp, None],
             },
@@ -1157,7 +1132,6 @@ impl NeighbourMvGrid {
             NeighbourMotionValues {
                 mv: [mv0, mv1],
                 cwp_weight,
-                stored_warp: warp_params[0],
                 global_mv: [false, false],
                 splat_warp: warp_params,
             },
@@ -1487,7 +1461,7 @@ impl NeighbourMvGrid {
         models.get(leaf.models_index() + offset).copied()
     }
 
-    fn splat(&self, leaf: &LeafRecord, list: usize) -> Option<[i32; 6]> {
+    pub(super) fn splat(&self, leaf: &LeafRecord, list: usize) -> Option<[i32; 6]> {
         let bits = leaf.model_bits();
         match list {
             0 if bits & LeafRecord::SPLAT0 != 0 => self.model(leaf, 0),
@@ -1495,18 +1469,6 @@ impl NeighbourMvGrid {
                 self.model(leaf, usize::from(bits & LeafRecord::SPLAT0 != 0))
             }
             _ => None,
-        }
-    }
-
-    pub(super) fn stored_warp(&self, leaf: &LeafRecord) -> Option<[i32; 6]> {
-        let bits = leaf.model_bits();
-        if bits & LeafRecord::STORED_IS_SPLAT0 != 0 {
-            self.splat(leaf, 0)
-        } else if bits & LeafRecord::STORED_OWN != 0 {
-            let splats = (bits & (LeafRecord::SPLAT0 | LeafRecord::SPLAT1)).count_ones();
-            self.model(leaf, splats as usize)
-        } else {
-            None
         }
     }
 
@@ -1536,9 +1498,7 @@ impl NeighbourMvGrid {
 
     #[inline]
     pub(super) fn is_global_mv(&self, leaf: &LeafRecord, list: usize) -> bool {
-        leaf.global_mv_lists() & (1 << list) != 0
-            && (leaf.model_bits() & (LeafRecord::STORED_IS_SPLAT0 | LeafRecord::STORED_OWN) == 0
-                || self.stored_warp(leaf).is_none())
+        leaf.global_mv_lists() & (1 << list) != 0 && self.splat(leaf, 0).is_none()
     }
 
     #[inline(never)]
@@ -1549,20 +1509,7 @@ impl NeighbourMvGrid {
         r: i32,
         c: i32,
     ) -> (NeighbourMotionModel, MotionVector, MotionVector) {
-        let bits = leaf.model_bits();
-        let mut models = self.planes.models.get(leaf.models_index()..);
-        let mut take = |bit: u8| {
-            let (first, rest) = models.filter(|_| bits & bit != 0)?.split_first()?;
-            models = Some(rest);
-            Some(*first)
-        };
-        let splat0 = take(LeafRecord::SPLAT0);
-        let splat1 = take(LeafRecord::SPLAT1);
-        let stored = if bits & LeafRecord::STORED_IS_SPLAT0 != 0 {
-            splat0
-        } else {
-            take(LeafRecord::STORED_OWN)
-        };
+        let [splat0, splat1] = self.splat_models(leaf);
         let at = |params| {
             warp_sub_mv_at(
                 params,
@@ -1573,7 +1520,7 @@ impl NeighbourMvGrid {
             )
         };
         (
-            stored.map_or(global, NeighbourMotionModel::Warp),
+            splat0.map_or(global, NeighbourMotionModel::Warp),
             splat0.map_or(leaf.mv, at),
             splat1.map_or(leaf.mv1, at),
         )
