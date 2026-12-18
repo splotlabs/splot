@@ -4,6 +4,12 @@
 
 ## [0.14.0](https://github.com/splotlabs/splot/compare/v0.13.0...v0.14.0) - 2026-12-18
 
+### Breaking changes in the Rust API
+
+- In `splot-core`, replace `facts.chroma_ac_deltas()` on `RefSlotFacts` with `[facts.delta_q_u_ac, facts.delta_q_v_ac]`.
+- In `splot-recon`, replace `PlaneSlice::readable_spans` with a checked slice of each requested row. In a function that returns `Option`, use `let end = x.checked_add(len)?` and `plane.readable_row(row)?.get(x..end)?`. Check the width even for an empty row list.
+- Replace `CurrentFrameSurface::write_u16_rect_with` with `write_rect_with`. Keep the source stride in samples. For a `u16` surface, pass the same slice. For a `u8` surface, convert the samples with `u8::try_from` and handle conversion errors before writing.
+
 ### Added
 
 - *(encode)* retain complete prefixes for AV2 diagnostic reproducers ([#2550](https://github.com/splotlabs/splot/pull/2550))
