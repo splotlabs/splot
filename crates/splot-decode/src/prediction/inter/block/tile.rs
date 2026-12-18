@@ -36,6 +36,7 @@ pub(super) enum EntryState {
 
 pub(super) enum LeafSlot {
     PendingIntrabc(PendingIntrabcBlock),
+    PendingInter(deferred_recon::PendingInterBlock),
     Inter(deferred_recon::InterReconCommand),
     Intrabc(intrabc::IntrabcReconCommand),
 }
@@ -540,7 +541,7 @@ impl ReconRowEntry {
         };
         pub(super) fn slot['a](&self, slots: &'a [LeafSlot]) -> Option<&'a LeafSlot> => slots.get(self.slot_index()?);
         pub(super) fn inter['a](&self, slots: &'a [LeafSlot]) -> Option<&'a deferred_recon::InterReconCommand> => match self.slot(slots) {
-            Some(LeafSlot::Inter(command)) if command.is_resolved() => Some(command),
+            Some(LeafSlot::Inter(command)) => Some(command),
             _ => None,
         };
         pub(super) fn slot_mut['a](&self, slots: &'a mut [LeafSlot]) -> Option<&'a mut LeafSlot> => slots.get_mut(self.slot_index()?);
@@ -580,15 +581,14 @@ impl ReconRow {
                 let entries = self.entries.get(sb.entries.clone()).ok_or_else(invalid_inter_tile_scheduling_state)?;
                 for entry in entries {
                     let Some((r, c, n4w, n4h)) = entry.publication.luma_tree_block(sb.origin) else { continue; };
-                    let slot = entry.slot_mut(&mut self.slots);
-                    let syntax = match (&slot, &entry.state) {
-                        (Some(LeafSlot::Inter(cmd)), _) => { let Some(syntax) = cmd.flag_syntax() else { continue; }; syntax }
-                        (Some(LeafSlot::PendingIntrabc(b)), _) => non_inter_flag_syntax(Some((b.residual.is_none(), b.info.morph_pred())), frame_precision),
-                        (None, EntryState::Intra(_)) => non_inter_flag_syntax(None, frame_precision),
+                    let (syntax, stored) = match entry.slot_mut(&mut self.slots) {
+                        Some(LeafSlot::PendingInter(cmd)) => (cmd.syntax.flag_syntax(cmd.block.ref_frame0), Some(&mut cmd.leaf)),
+                        Some(LeafSlot::PendingIntrabc(b)) => (non_inter_flag_syntax(Some((b.residual.is_none(), b.info.morph_pred())), frame_precision), None),
+                        None if matches!(entry.state, EntryState::Intra(_)) => (non_inter_flag_syntax(None, frame_precision), None),
                         _ => continue,
                     };
                     let leaf = grid.record_flags(r, c, n4w, n4h, syntax);
-                    if let Some(LeafSlot::Inter(cmd)) = slot && let Some((_, stored)) = &mut cmd.pending { *stored = leaf; }
+                    if let Some(stored) = stored { *stored = leaf; }
                 }
             }
             Ok(())
@@ -847,7 +847,7 @@ inter_fns! {
                     skipped_any = true;
                     continue;
                 };
-                let block = command.placed();
+                let block = &command.placed;
                 let safe = !command.reads_current_frame()
                     && (!skipped_any || (block.luma_w() >= 8 && block.luma_h() >= 8
                         && [block.chroma_luma_x(), block.chroma_luma_y(), block.chroma_luma_w(), block.chroma_luma_h()]
