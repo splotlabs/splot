@@ -35,6 +35,8 @@ impl<T: ReconSample> SlotValue<T> {
     }
 }
 
+/// The driver resolves competing errors in serial order after earlier frames settle.
+type FrameFailure = Box<dyn FnOnce(&mut RowPools) -> DecodeError + Send>;
 type FinishReport = Arc<CompletionCell<Mutex<FinishOutcome>>>;
 
 gen_structs! {
@@ -58,7 +60,7 @@ pub_enums! {
 
 pub_structs! {
     #[derive(Default)]
-    struct FinishOutcome { error: Option<DecodeError>, records: Option<FrameFilterRecords> }
+    struct FinishOutcome { error: Option<FrameFailure>, records: Option<FrameFilterRecords> }
     struct FinishReportWriter { cell: FinishReport, outcome: FinishOutcome }
     struct InflightEntry { frame_index: usize, slot: PipelineFrameSlot, report: FinishReport }
     pub(crate) struct InflightRing {
@@ -291,11 +293,10 @@ impl InflightRing {
             if let Some(rec) = outcome.records.take() { pools.recycle_frame_filter_records(&entry.slot, rec); }
             let err = outcome.error.take();
             drop(outcome);
-            if let Some(err) = err { self.note_failure(entry.frame_index, err); }
+            if let Some(err) = err && self.failure.as_ref().is_none_or(|(seen, _)| entry.frame_index < *seen) {
+                self.failure = Some((entry.frame_index, err(pools)));
+            }
             true
-        };
-        fn note_failure(&mut self, fidx: usize, err: DecodeError) => {
-            if self.failure.as_ref().is_none_or(|(seen, _)| fidx < *seen) { self.failure = Some((fidx, err)); }
         };
     }
 }
@@ -314,10 +315,11 @@ impl<T: ReconSample + Send + 'static> PendingFinish<T> {
         pub(crate) fn run_owned_finish(self, flt: crate::filters::wienerns_lr::recon::OwnedFilterFinish<T>) -> crate::filters::wienerns_lr::recon::OwnedFilterShell<T> => {
             let Self { writer, mut report } = self;
             let (out, shell) = flt.finish(Some(writer));
-            match out { Ok((_, rec)) => report.outcome.records = Some(rec), Err(err) => report.outcome.error = Some(err) }
+            match out { Ok((_, rec)) => report.outcome.records = Some(rec), Err(err) => report.outcome.error = Some(Box::new(move |_| err)) }
             shell
         };
-        pub(crate) fn fail(mut self, err: DecodeError) => { self.report.outcome.error = Some(err); };
+        pub(crate) fn fail(self, err: DecodeError) => self.fail_with(Box::new(move |_| err));
+        pub(super) fn fail_with(mut self, error: FrameFailure) => { self.report.outcome.error = Some(error); };
     }
 }
 

@@ -673,7 +673,7 @@ test_fns! {
         }
         let mut products = inter::FrameProductWriters::fresh().unwrap();
         let err = crate::test_support::with_auto_backend!(backend => {
-            inter::decode_bridge_frame(backend, &frame5_cand, frame5_obu, Arc::new(intact), &sequence, &options, &reference, BitDepth::Eight, &mut products)
+            inter::decode_bridge_frame(backend, &frame5_cand, Arc::new(intact), &sequence, &options, &reference, BitDepth::Eight, &mut products)
         }).err().unwrap();
         assert_ref_err(&err, &RefErr::MissingFrame { slot: bru_slot });
     }

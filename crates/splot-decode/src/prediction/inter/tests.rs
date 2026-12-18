@@ -176,10 +176,10 @@ helpers! {
         super::validate_inter_frame_core(&fx.core, &fx.sequence)?;
         let mut products = super::FrameProductWriters::fresh().unwrap();
         let walk = crate::test_support::with_auto_backend!(backend => {
-            crate::pipeline::frame_engine::walk_frame(
+            super::walk_frame(
                 backend, &mut super::InterDecodeScratch::default(), fx.candidate, bytes.into(),
-                fx.envelope, std::sync::Arc::new(fx.core), &fx.sequence, &opts,
-                &crate::pipeline::frame_engine::FrameSetup::Inter(&fx.state), BitDepth::Eight, &mut products,
+                std::sync::Arc::new(fx.core), &fx.sequence, &opts,
+                Some(&fx.state), BitDepth::Eight, &mut products,
             )
         })?;
         let crate::pipeline::frame_engine::finish::WalkStage::Pending(walked) = walk.stage else {
