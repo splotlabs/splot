@@ -50,14 +50,14 @@ pub enum FramingError {
         /// See [`FramingError::valid_len`].
         valid_len: usize,
     },
-    /// The unit needs more bytes than the limit.
+    /// The unit, or the IVF record with the unit, needs more bytes than the limit.
     #[error(
         "temporal unit at byte {offset} needs {declared} byte(s), which exceeds the {cap}-byte limit"
     )]
     UnitTooLarge {
-        /// Absolute offset of the unit.
+        /// Absolute offset of the unit or of the record payload.
         offset: ByteOffset,
-        /// Bytes that the unit needs, from the declared OBU lengths read so far.
+        /// Record length, or bytes that the unit needs from the declared OBU lengths read so far.
         declared: u64,
         /// The configured limit.
         cap: usize,

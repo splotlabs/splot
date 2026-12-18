@@ -65,7 +65,7 @@ use splot_decode::codec_shared::prediction::inter::{
 use splot_decode::codec_shared::tile::{SbRowWindow, frame_superblock_h4};
 use splot_decode::codec_shared::tile_payload::{
     DecodeBlockFrontier, IntraIstSyntax, LumaCoeffBlock, TileBlockDecodedState, TileCdfSelector,
-    TileCoeffContextState,
+    TileCoeffContextState, TransformTool,
 };
 pub use splot_decode::encoder_syntax::Bawp;
 use splot_decode::error::{DecodeError, DecodeHeaderStateError, Result};
@@ -1569,9 +1569,13 @@ impl EncoderInterResidual {
             quant_start: start as u32,
             quant_len: coded as u16,
             zero_tail: (levels.len() - coded) as u16,
-            use_tcq,
-            intra_ist,
-            ..LumaCoeffBlock::empty(tx_type, lossless)
+            ..LumaCoeffBlock::new(
+                tx_type,
+                lossless,
+                use_tcq,
+                false,
+                intra_ist.map_or(TransformTool::None, TransformTool::Ist),
+            )
         };
         push_inter_residual_block(
             &mut self.blocks,

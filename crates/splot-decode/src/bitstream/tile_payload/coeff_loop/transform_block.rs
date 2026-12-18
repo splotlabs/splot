@@ -226,14 +226,11 @@ pub_structs! {
     }
 }
 
-#[cfg(feature = "block-evidence")]
 pub(crate) struct OrdinaryTransformCoefficients {
     pub(crate) quant_end: usize,
+    #[cfg(feature = "block-evidence")]
     pub(crate) dc_parity_hidden: bool,
 }
-
-#[cfg(not(feature = "block-evidence"))]
-pub(crate) type OrdinaryTransformCoefficients = usize;
 
 pub(crate) fn decode_ordinary_transform_block(
     state: &mut TileCoeffContextState,
@@ -409,14 +406,11 @@ fn run<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
         summary.state.cul_level(),
         summary.state.dc_category(),
     );
-    #[cfg(feature = "block-evidence")]
-    let quant_end = OrdinaryTransformCoefficients {
+    Ok(OrdinaryTransformCoefficients {
         quant_end: summary.quant_end,
+        #[cfg(feature = "block-evidence")]
         dc_parity_hidden: facts.is_hidden,
-    };
-    #[cfg(not(feature = "block-evidence"))]
-    let quant_end = summary.quant_end;
-    Ok(quant_end)
+    })
 }
 
 #[expect(clippy::inline_always, reason = "measured: per-block symbol read")]

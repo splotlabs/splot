@@ -543,10 +543,10 @@ impl ReconRowEntry {
         };
         pub(super) fn slot['a](&self, slots: &'a [LeafSlot]) -> Option<&'a LeafSlot> => slots.get(self.slot_index()?);
         #[cfg_attr(not(debug_assertions), inline(always))]
-        pub(super) fn inter(&self, slots: &[LeafSlot], origin: [usize; 2]) -> Option<deferred_recon::InterReconCommand> => {
+        pub(super) fn inter['a](&self, slots: &'a [LeafSlot]) -> Option<(&'a deferred_recon::ResolvedInter, prediction::InterPlacement)> => {
             let EntryState::Inter(index, placement) = self.state else { return None; };
             let LeafSlot::Inter(resolved) = slots.get(index as usize)? else { return None; };
-            Some(deferred_recon::InterReconCommand::from_resolved(resolved, placement, self.publication.tree_block(origin)))
+            Some((resolved, placement))
         };
         pub(super) fn slot_mut['a](&self, slots: &'a mut [LeafSlot]) -> Option<&'a mut LeafSlot> => slots.get_mut(self.slot_index()?);
         pub(super) fn temporal_clear_record(&self, origin: [usize; 2]) -> Option<TemporalMotionBlock> => {
@@ -839,7 +839,7 @@ inter_fns! {
             let Some(entries) = row.entries.get_mut(superblock.entries.clone()) else { break; };
             let mut skipped_any = false;
             for (offset, entry) in entries.iter_mut().enumerate() {
-                let Some(ref command) = entry.inter(&row.slots, superblock.origin) else {
+                let Some((resolved, placement)) = entry.inter(&row.slots) else {
                     if record_motion
                         && let Some(clear) = entry.temporal_clear_record(superblock.origin)
                     {
@@ -848,6 +848,7 @@ inter_fns! {
                     skipped_any = true;
                     continue;
                 };
+                let command = &deferred_recon::InterReconCommand::from_resolved(resolved, placement, entry.publication.tree_block(superblock.origin));
                 let placed = &command.placed;
                 let safe = !placed.block.reads_current_frame()
                     && (!skipped_any || (placed.luma_w() >= 8 && placed.luma_h() >= 8

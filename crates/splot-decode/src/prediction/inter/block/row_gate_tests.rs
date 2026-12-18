@@ -115,10 +115,7 @@ test_fns! {
         let lists = [Some(&past), Some(&future), None, None, None, None, None, None]
             .map(|s| s.map(|s| Some((s.info(), PlaneScaling::of_reference_planes(s.info(), frame.coded_luma_size())))));
         let gate = RowReferenceGate { lists, ready: false, frame, temporal: &temporal, tip: Some(references) };
-        let mut block = placed(384, 128, 0);
-        (block.luma[2], block.chroma_luma[2]) = (128, 128);
-        let mut bounds = RowReferenceBounds::default();
-        gate.note_tip(&block, TIP_FIELD_CELL, &mut bounds);
+        let bounds = gate.tip_bounds(&placed(0, 64, 0), PlaneRect::new(0, 384, 128, 128).unwrap());
         assert_eq!(bounds.needs[1], 582);
     }
 

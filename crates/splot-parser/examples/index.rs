@@ -10,7 +10,7 @@
 
 use splot_parser::{Parser, UnitFacts, UnitReader};
 use std::error::Error;
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let path = std::env::args().nth(1).ok_or("usage: index <video.ivf>")?;
@@ -19,7 +19,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 /// Writes one line for each random access point that has all the objects that it uses.
 pub(crate) fn index(input: impl Read, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
-    let (mut reader, mut parser) = (UnitReader::new(input), Parser::new());
+    let (mut reader, mut parser) = (UnitReader::new(BufReader::new(input)), Parser::new());
     let mut start = None::<String>;
     while let Some(unit) = reader.next_unit()? {
         for obu in parser.obus(unit.bytes, unit.offset) {
