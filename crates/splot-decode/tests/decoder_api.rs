@@ -514,11 +514,13 @@ test_fns! {
         use splot_core::ivf::write_ivf_frame;
         use splot_decode::{extraction::{inspect_output, ExtractionError}, DecodeLimits};
         let ci = &fx!("syn-output-ci-2frame-64x64.ivf")[70..82];
-        let inspect = |src: &[u8], offset| inspect_output(src, offset, DecodeLimits::DEFAULT, &|| false);
         for (src, offsets, digest) in [
             (fx!("syn-3frame-compound-average-64x64.ivf").as_slice(), [82, 220, 356], "c00f8963a73155a6c970e8a025332b0865a728c2b5915ab1ad75051f47a35d9e"),
             (TEN_BIT_INTER, [83, 568, 737], "168b08202651f98ff9ef1095ad1dce5b160edf6ae271f46b8e619bdbb7c067d6"),
         ] {
+            let inspect = |bytes: &[u8], offset| inspect_output(bytes, offset, DecodeLimits::DEFAULT, &|| false).inspect(|result| {
+                assert_eq!(common::picture_digest(result.target.decoded_frame().unwrap()), digest, "AVM a1ec4594d9 I420 without grain");
+            });
             let mut u = units(src);
             u[0].splice(25..25, ci.iter().copied());
             let mut ivf = src[..32].to_vec();
@@ -535,10 +537,8 @@ test_fns! {
                 assert_eq!(verified.iter().map(|u| u.index).collect::<Vec<_>>(), [start, start + 1, start + 2]);
                 assert_eq!(verified.iter().map(|u| u.coded).collect::<Vec<_>>(), offsets.map(|byte| base + byte));
                 let pic = result.target;
-                assert_eq!(common::picture_digest(pic.decoded_frame().unwrap()), digest, "AVM a1ec4594d9 I420 without grain");
                 let target = result.units.last().unwrap();
-                assert_eq!(target.index, if base == 0 { 2 } else { 5 });
-                assert_eq!(target.pts, Some(target.index as u64));
+                assert_eq!((target.pts, pic.props().pts), (Some(target.index as u64), i64::try_from(target.index).unwrap()));
                 assert_eq!((target.coded, target.display), (base + offsets[2], base + offsets[2]));
                 assert_eq!((target.sequence, target.content_interpretation), (base + 47, Some(base + 70)));
                 let timing = pic.content_interpretation().unwrap().timing_info.unwrap();
@@ -549,23 +549,17 @@ test_fns! {
             }
             let raw = u.concat();
             let reset = inspect(&raw.repeat(2), raw.len() as u64 + offsets[2] - 68).unwrap();
-            assert_eq!(reset.verified_start, 3);
-            assert_eq!(reset.units[3].payload.start, raw.len() as u64);
-            assert_eq!(common::picture_digest(reset.target.decoded_frame().unwrap()), digest);
+            assert_eq!((reset.verified_start, reset.units[3].payload.start), (3, raw.len() as u64));
             let direct = inspect(&raw, offsets[2] - 68).unwrap();
             assert!(direct.ivf.is_none() && direct.units.iter().all(|u| u.pts.is_none()));
-            assert_eq!(common::picture_digest(direct.target.decoded_frame().unwrap()), digest);
             let original = inspect(src, offsets[2] - ci.len() as u64).unwrap();
-            assert_eq!(common::picture_digest(original.target.decoded_frame().unwrap()), digest);
             assert!(original.target.content_interpretation().is_none());
             ivf.truncate(src.len() + ci.len());
             for (i, unit) in units(src).iter().enumerate() {
                 write_ivf_frame(&mut ivf, 3 + i as u64, unit).unwrap();
             }
             let reset = inspect(&ivf, src.len() as u64 - 32 + offsets[2]).unwrap();
-            assert_eq!(reset.verified_start, 3);
-            assert_eq!(reset.units[5].pts, Some(5));
-            assert_eq!(common::picture_digest(reset.target.decoded_frame().unwrap()), digest);
+            assert_eq!((reset.verified_start, reset.units[5].pts), (3, Some(5)));
             assert!(reset.units[3..].iter().all(|u| u.content_interpretation.is_none()));
             assert!(reset.target.content_interpretation().is_none());
             assert!(matches!(inspect(&raw, u64::MAX), Err(ExtractionError::Target)));
@@ -580,21 +574,27 @@ test_fns! {
         use splot_decode::{extraction::{inspect_output, ExtractionError as X, MAX_UNITS}, DecodeLimits};
         let inspect = |src: &[u8], offset| inspect_output(src, offset, DecodeLimits::DEFAULT, &|| false);
         let external = include_bytes!("../../../tests/conformance/vectors/needs-external-hls/syn-lcr-64x64.ivf");
-        for (src, offset) in [(external.as_slice(), 47), (fx!("syn-xlayer3-7-global-lcr-10bit.obu").as_slice(), 40)] {
-            assert!(matches!(inspect(src, offset), Err(X::Configuration)));
-        }
+        assert!(matches!(inspect(external, 47), Err(X::Configuration)));
+        assert!(matches!(inspect(fx!("syn-xlayer3-7-global-lcr-10bit.obu"), 40), Err(X::Configuration)));
         assert!(matches!(inspect(fx!("syn-ops-64x64.ivf"), 80), Err(X::Layers)));
         assert!(matches!(inspect(fx!("syn-hidden-clk-ras-initial-tu-64x64.ivf"), 95), Err(X::Unsupported(ObuType::RasFrame, 95))));
         assert!(matches!(inspect(BRIDGE, 90), Err(X::Boundary(44))));
         assert!(matches!(inspect(&BRIDGE[44..], 46), Err(X::Unsupported(ObuType::BridgeFrame, 41))));
         let mut bad = TEN_BIT_INTER.to_vec();
+        bad[8..12].copy_from_slice(b"AV01");
+        assert!(matches!(inspect(&bad, 71), Err(X::Codec(code)) if code == *b"AV01"));
+        bad[8..12].copy_from_slice(b"AV02");
         bad[16..20].fill(0);
         assert!(matches!(inspect(&bad, 71), Err(X::Container)));
         let limits = DecodeLimits::DEFAULT.with_max_input_bytes(splot_decode::DecodeLimitThreshold::max(1));
         assert!(matches!(inspect_output(TEN_BIT_INTER, 71, limits, &|| false), Err(X::Limit)));
-        let first = &units(TEN_BIT_INTER)[0];
-        let chain = first.repeat(MAX_UNITS + 1);
-        let last = (chain.len() - first.len() + 27) as u64;
+        let records = |max| DecodeLimits::DEFAULT.with_max_ivf_frame_records(splot_decode::DecodeLimitThreshold::max(max));
+        assert!(matches!(inspect_output(TEN_BIT_INTER, 725, records(2), &|| false), Err(X::Limit)));
+        assert!(inspect_output(TEN_BIT_INTER, 725, records(3), &|| false).is_ok());
+        let raw = units(TEN_BIT_INTER);
+        assert_eq!(inspect_output(&raw.concat(), 725 - 68, records(2), &|| false).unwrap().target.props().pts, 0);
+        let chain = raw[0].repeat(MAX_UNITS + 1);
+        let last = (chain.len() - raw[0].len() + 27) as u64;
         let polls = std::cell::Cell::new(0);
         assert!(matches!(inspect_output(&chain, last, DecodeLimits::DEFAULT, &|| {
             polls.set(polls.get() + 1);

@@ -17,9 +17,9 @@ use splot_core::types::{GLOBAL_XLAYER_ID, ObuType};
 use splot_recon::DecodedFrame;
 
 use crate::{
-    DataProps, DecodeError, DecodeLimits, Decoder, DecoderSettings, FrameDelay, ObuLocation,
-    Picture, PictureFrame, PlaneId, ReconSample, ReferenceFrameEvent, ReferenceSlotState,
-    SendStatus, ThreadCount,
+    DataProps, DecodeError, DecodeLimitName, DecodeLimits, Decoder, DecoderSettings, FrameDelay,
+    ObuLocation, Picture, PictureFrame, PlaneId, ReconSample, ReferenceFrameEvent,
+    ReferenceSlotState, SendStatus, ThreadCount,
 };
 
 /// Maximum source size for a bounded, immutable replay.
@@ -36,15 +36,16 @@ pub_enums! {
         #[error("The input exceeds the replay limit.")] Limit,
         #[error("The selected byte does not identify a displayed frame.")] Target,
         #[error("The IVF header does not identify a supported AV2 stream and time base.")] Container,
+        #[error("The IVF codec {0:02X?} is unsupported.")] Codec([u8; 4]),
         #[error("The stream requires layer or operating point context.")] Layers,
         #[error("The stream declares a layer configuration that can require external data.")] Configuration,
         #[error("The decoder cannot verify a dependency at byte {0}.")] Dependency(u64),
         #[error("Independent decoding changed the selected output or its context.")] Changed,
         #[error("The replay does not support {0:?} at byte {1}.")] Unsupported(ObuType, u64),
         #[error("The unit at byte {0} does not contain one direct output.")] Boundary(u64),
-        #[error("The decoder cannot read the input. {0}")] Read(ReaderError),
-        #[error("The decoder cannot parse the input. {0}")] Syntax(splot_core::Error),
-        #[error("The decoder cannot reconstruct the output. {0}")] Decode(DecodeError),
+        #[error("The decoder cannot read the input. {source}")] Read { #[from] source: ReaderError },
+        #[error("The decoder cannot parse the input. {source}")] Syntax { #[from] source: splot_core::Error },
+        #[error("The decoder cannot reconstruct the output. {source}")] Decode { #[from] source: DecodeError },
     }
 }
 use ExtractionError as Error;
@@ -79,9 +80,13 @@ fn absolute(location: ObuLocation) -> Result<u64, Error> {
 }
 
 fn candidates(event: &ReferenceFrameEvent, coded: u64) -> Result<Vec<u64>, Error> {
-    let mut offsets = Vec::new();
-    if let Some(map) = &event.mapping {
-        for &slot in map.slots.as_slice() {
+    let Some(map) = &event.mapping else {
+        return Ok(Vec::new());
+    };
+    map.slots
+        .as_slice()
+        .iter()
+        .map(|&slot| {
             let Some(ReferenceSlotState::Retained(reference)) =
                 event.before.slots.get(slot as usize)
             else {
@@ -93,10 +98,9 @@ fn candidates(event: &ReferenceFrameEvent, coded: u64) -> Result<Vec<u64>, Error
             {
                 return Err(Error::Dependency(coded));
             }
-            offsets.push(absolute(origin.coded)?);
-        }
-    }
-    Ok(offsets)
+            absolute(origin.coded)
+        })
+        .collect()
 }
 
 fn inspect_unit(
@@ -108,10 +112,7 @@ fn inspect_unit(
     let mut sequence = None;
     let mut ci = None;
     let mut frame = None;
-    let delimiter = obus
-        .next_obu()
-        .map_err(Error::Syntax)?
-        .ok_or(Error::Boundary(base))?;
+    let delimiter = obus.next_obu()?.ok_or(Error::Boundary(base))?;
     let h = delimiter.header;
     if h.obu_type != ObuType::TemporalDelimiter
         || h.extended_layer_id != GLOBAL_XLAYER_ID
@@ -121,7 +122,7 @@ fn inspect_unit(
     {
         return Err(Error::Boundary(base));
     }
-    while let Some(obu) = obus.next_obu().map_err(Error::Syntax)? {
+    while let Some(obu) = obus.next_obu()? {
         let h = obu.header;
         let offset = obu.offset.get();
         match h.obu_type {
@@ -137,7 +138,7 @@ fn inspect_unit(
             other if frame.is_some() => return Err(Error::Unsupported(other, offset)),
             ObuType::SequenceHeader if sequence.is_none() => {
                 let PayloadStatus::Parsed(ParsedObu::SequenceHeader(header)) =
-                    obu.payload_status().map_err(Error::Syntax)?
+                    obu.payload_status()?
                 else {
                     return Err(Error::Unsupported(h.obu_type, offset));
                 };
@@ -152,7 +153,7 @@ fn inspect_unit(
             }
             ObuType::ContentInterpretation if sequence.is_some() && ci.is_none() => {
                 let PayloadStatus::Parsed(ParsedObu::ContentInterpretation(info)) =
-                    obu.payload_status().map_err(Error::Syntax)?
+                    obu.payload_status()?
                 else {
                     return Err(Error::Unsupported(h.obu_type, offset));
                 };
@@ -190,18 +191,16 @@ fn inspect_unit(
     })
 }
 
-fn decode_one(decoder: &mut Decoder, bytes: &[u8], base: u64) -> Result<Picture, Error> {
-    let accepted = decoder
-        .send_data(bytes, DataProps::default().with_user_data(base))
-        .map_err(Error::Decode)?;
-    if accepted != SendStatus::Accepted {
+fn decode_one(decoder: &mut Decoder, unit: &TemporalUnit<'_>) -> Result<Picture, Error> {
+    let base = unit.offset.get();
+    let props = DataProps::default()
+        .with_user_data(base)
+        .with_pts(unit.pts.unwrap_or_default().cast_signed());
+    if decoder.send_data(unit.bytes, props)? != SendStatus::Accepted {
         return Err(Error::Boundary(base));
     }
-    let picture = decoder
-        .wait_picture()
-        .map_err(Error::Decode)?
-        .ok_or(Error::Boundary(base))?;
-    if decoder.wait_picture().map_err(Error::Decode)?.is_some() || picture.has_film_grain() {
+    let picture = decoder.wait_picture()?.ok_or(Error::Boundary(base))?;
+    if decoder.wait_picture()?.is_some() || picture.has_film_grain() {
         return Err(Error::Boundary(base));
     }
     Ok(picture)
@@ -248,13 +247,12 @@ pub fn inspect_output(
     if cancelled() {
         return Err(Error::Cancelled);
     }
-    if input.len() > MAX_SOURCE_BYTES
-        || limits
-            .ensure(crate::DecodeLimitName::MaxInputBytes, input.len() as u64)
-            .is_err()
-    {
+    if input.len() > MAX_SOURCE_BYTES {
         return Err(Error::Limit);
     }
+    limits
+        .ensure(DecodeLimitName::MaxInputBytes, input.len() as u64)
+        .map_err(|_| Error::Limit)?;
     if coded >= input.len() as u64 {
         return Err(Error::Target);
     }
@@ -265,7 +263,7 @@ pub fn inspect_output(
         .with_limits(limits);
     let (source, restart) = replay(&mut reader, coded, &settings, cancelled)?;
     if source.verified_start != 0 {
-        reader.seek(restart).map_err(Error::Read)?;
+        reader.seek(restart)?;
         let (independent, _) = replay(&mut reader, coded, &settings, cancelled)?;
         if independent.units != source.units[source.verified_start..]
             || !same_output(&source.target, &independent.target)
@@ -290,8 +288,7 @@ fn replay(
     let mut restart = None;
     let mut decoder = Decoder::new_with_reference_observer(*settings, move |event| {
         *observed.lock() = Some(event);
-    })
-    .map_err(Error::Decode)?;
+    })?;
     let mut units = Vec::new();
     let mut buffer = Vec::new();
     loop {
@@ -302,13 +299,18 @@ fn replay(
             return Err(Error::Limit);
         }
         let unit = reader
-            .next_temporal_unit_into(&mut buffer)
-            .map_err(Error::Read)?
+            .next_temporal_unit_into(&mut buffer)?
             .ok_or(Error::Target)?;
+        if unit.pts.is_some() {
+            settings
+                .limits
+                .ensure(DecodeLimitName::MaxIvfFrameRecords, unit.index as u64 + 1)
+                .map_err(|_| Error::Limit)?;
+        }
         if unit.index == 0
             && let Some(h) = reader.ivf_header()
         {
-            super::stream_plan::check_ivf_codec(h).map_err(Error::Decode)?;
+            super::stream_plan::check_ivf_codec(h).map_err(|_| Error::Codec(h.fourcc))?;
             if h.version != 0
                 || h.header_len != 32
                 || h.timebase_denominator == 0
@@ -324,7 +326,7 @@ fn replay(
         if item.coded != coded && coded < item.payload.end {
             return Err(Error::Target);
         }
-        let picture = decode_one(&mut decoder, unit.bytes, item.payload.start)?;
+        let picture = decode_one(&mut decoder, &unit)?;
         let event = capture
             .lock()
             .take()
@@ -344,11 +346,8 @@ fn replay(
         units.push(item);
         if found {
             decoder.drain();
-            if decoder.wait_picture().map_err(Error::Decode)?.is_some() {
+            if decoder.wait_picture()?.is_some() {
                 return Err(Error::Boundary(coded));
-            }
-            if cancelled() {
-                return Err(Error::Cancelled);
             }
             let (verified_start, position) = restart.ok_or(Error::Dependency(coded))?;
             return Ok((
