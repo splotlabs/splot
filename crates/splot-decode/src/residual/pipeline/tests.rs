@@ -30,8 +30,8 @@ macro_rules! t_items {
 
 t_items! {
 fn ctx_full((r, c, w4, h4): (usize, usize, usize, usize), (fw, fh): (usize, usize), bd: BitDepth, chroma: ChromaFormatIdc) -> BlockCtx {
-    let tx = TxShape::from_luma_4x4(w4.min(64), h4.min(64)).unwrap();
-    BlockCtx::new(BlockRect::new(r, c, w4, h4), tx, fw, fh, bd, chroma)
+    let tx = TxShape::from_luma_4x4(w4, h4).unwrap();
+    BlockCtx::new(BlockRect::new(r, c, tx), fw, fh, bd, chroma)
 }
 fn bctx(r: usize, c: usize, w4: usize, h4: usize, bd: BitDepth) -> BlockCtx { ctx_full((r, c, w4, h4), (32, 32), bd, ChromaFormatIdc::Yuv420) }
 fn empty_coeffs() -> LumaCoeffBlock { LumaCoeffBlock::empty(0, false) }
@@ -96,10 +96,10 @@ fn plans_shapes_bounds_and_invariants() {
 
     for (&w4, &h4) in NUM_4X4_BLOCKS_WIDE.iter().zip(&NUM_4X4_BLOCKS_HIGH) {
         let (w4, h4) = (w4 as usize, h4 as usize);
-        let (blk, tx) = (BlockRect::new(0, 0, w4, h4), TxShape::from_luma_4x4(w4, h4).unwrap());
+        let blk = BlockRect::new(0, 0, TxShape::from_luma_4x4(w4, h4).unwrap());
         for chroma in [ChromaFormatIdc::Yuv420, ChromaFormatIdc::Yuv422, ChromaFormatIdc::Yuv444] {
             for lossless in [false, true] {
-                let c = BlockCtx::new(blk, tx, w4, h4, B8, chroma).with_chroma_ref(blk, tx);
+                let c = BlockCtx::new(blk, w4, h4, B8, chroma).with_chroma_ref(blk);
                 for p in dc_planes(c, Some(dc_uv()), false, lossless) {
                     let i = usize::from(p.tx_size);
                     assert_eq!((TX_WIDTH_LOG2[i], TX_HEIGHT_LOG2[i]), (p.tx.width_log2() as i32, p.tx.height_log2() as i32));
@@ -110,9 +110,10 @@ fn plans_shapes_bounds_and_invariants() {
     let dc_rect = || ResidualPlanInput::Rect { luma_plan: Rlp::Dc { use_tcq: false }, chroma_plan: Some(dc_uv()), luma_fsc_mode: false, luma_lossless_tx_size: None, lossless: false };
     let make = |w4, h4| collect_planes(ctx_full((0, 0, w4, h4), (w4, h4), B8, ChromaFormatIdc::Yuv444), dc_rect());
     assert_eq!(make(64, 64).unwrap().len(), MAX_RESIDUAL_PLANES / 3 * 2);
-    assert_eq!(make(65, 64), Err(ResidualPlanError::InvalidGeometry));
+    assert!(TxShape::from_luma_4x4(65, 64).is_none());
+    assert_eq!(make(128, 64), Err(ResidualPlanError::InvalidGeometry));
 
-    let partial = collect_planes(BlockCtx::new(BlockRect::new(0, 0, 64, 64), TxShape::from_luma_4x4(64, 64).unwrap(), 66, 34, B8, ChromaFormatIdc::Yuv420), dc_rect()).unwrap();
+    let partial = collect_planes(BlockCtx::new(BlockRect::new(0, 0, TxShape::from_luma_4x4(64, 64).unwrap()), 66, 34, B8, ChromaFormatIdc::Yuv420), dc_rect()).unwrap();
     let luma: Vec<_> = partial.iter().filter(|p| p.plane_id == Pl::Y).collect();
     assert!(dc_planes(bctx(32, 0, 1, 1, B10), None, false, false).is_empty());
     assert!(luma.len() == 12 && luma.iter().all(|p| p.y < 34 * 4));
@@ -159,11 +160,11 @@ fn deblock_recorder_and_chroma_ref_and_chunk_ordering() {
     let order: Vec<_> = dc_planes(c444, None, false, false).iter().map(|p| (p.x / 64, p.y / 64)).collect();
     assert_eq!(order, [(0, 0), (1, 0), (0, 1), (1, 1), (2, 0), (3, 0), (2, 1), (3, 1), (0, 2), (1, 2), (0, 3), (1, 3), (2, 2), (3, 2), (2, 3), (3, 3)]);
 
-    let cref1 = bctx(1, 11, 1, 1, B8).with_chroma_ref(BlockRect::new(0, 10, 2, 2), TxShape::from_luma_4x4(2, 2).unwrap());
+    let cref1 = bctx(1, 11, 1, 1, B8).with_chroma_ref(BlockRect::new(0, 10, TxShape::from_luma_4x4(2, 2).unwrap()));
     let u1 = plane_of(&dc_planes(cref1, Some(Rcp::Mode(Scm::Paeth, None)), false, false), Pl::U).unwrap();
     assert_eq!((u1.x, u1.y, u1.tx.width_log2(), u1.tx.height_log2()), (20, 0, 2, 2));
 
-    let cref2 = bctx(23, 19, 1, 1, B8).with_chroma_ref(BlockRect::new(22, 16, 4, 2), TxShape::from_luma_4x4(4, 2).unwrap());
+    let cref2 = bctx(23, 19, 1, 1, B8).with_chroma_ref(BlockRect::new(22, 16, TxShape::from_luma_4x4(4, 2).unwrap()));
     let u2 = plane_of(&rect_planes(cref2, Rlp::Dc { use_tcq: false }, Some(dc_uv()), true, Some(0), true), Pl::U).unwrap();
     assert_eq!((u2.x, u2.y, u2.tx.width4(), u2.tx.height4(), u2.txb_skip_fsc_mode), (32, 44, 2, 1, true));
 

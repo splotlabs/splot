@@ -65,7 +65,7 @@ pub_structs! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) struct CoeffBlockLines {
         pub(crate) plane: usize, pub(crate) x4: usize, pub(crate) y4: usize,
-        above_end: usize, left_end: usize, pub(crate) w4: usize, pub(crate) h4: usize,
+        above_end: usize, left_end: usize,
     }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct CoeffContextUpdate {
@@ -332,8 +332,6 @@ impl TileCoeffContextState {
             y4,
             above_end: above.end,
             left_end: left.end,
-            w4,
-            h4,
             plane,
         })
     }
