@@ -132,6 +132,14 @@ pub(crate) fn run_git(root: &Path, args: &[&str]) -> Result<String> {
         .with_context(|| format!("`git {}` emitted non-UTF-8", args.join(" ")))
 }
 
+/// Values of the `key` commit trailers in `range`.
+pub(crate) fn trailer_values(root: &Path, range: &str, key: &str) -> Result<Vec<String>> {
+    let format = format!("--format=%(trailers:key={key},valueonly,unfold)");
+    let log = run_git(root, &["log", &format, range])?;
+    let values = log.lines().filter(|l| !l.trim().is_empty());
+    Ok(values.map(str::to_owned).collect())
+}
+
 pub(crate) fn cargo_bin() -> String {
     std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned())
 }
