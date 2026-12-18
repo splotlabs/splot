@@ -144,7 +144,7 @@ test_fns! {
         let pb = MvBlockContext { mi_row: 0, mi_col: 0, bw4: 8, bh4: 8, sb_h4: 16, ref_frame0: 0, ref_frame1: None, mi_rows: 16, mi_cols: 16 };
         let wm = [65_536, 1024, -1024, 65_536, 4, -8];
         res.warp_param_bank.update(0, wm);
-        let lookup = |r: &TileResolveState| find_mv_stack::find_mv_stack(&grid, &pb, MotionVector::ZERO, r.ref_mv_bank.as_ref().map(|b| (b, 8)), &r.warp_param_bank, false, splot_core::headers::sequence::DrlReorder::Disabled, false);
+        let lookup = |r: &TileResolveState| find_mv_stack::find_mv_stack(&grid, &pb, MotionVector::ZERO, r.ref_mv_bank.as_ref().map(|b| (b, 8)), (splot_core::headers::sequence::DrlReorder::Disabled, false), (None, None));
         assert!(lookup(&res).candidates().any(|mv| mv == ref0_mv));
         assert_eq!(res.warp_param_bank.find_candidate(&grid, &pb, splot_recon::IDENTITY_WARP_PARAMS, 0), wm);
         res.reset_for_tile(&seq, &core, 16..32, 0..16, 16);

@@ -89,7 +89,7 @@ fn fallbacks_ibp_cardinal_mrl_right_edge_and_all_modes() {
     }
 
     let mut ws = make_ws(16, 16, |_, _| 0);
-    reconstruct_general_intra_chroma_block_into(b, &mut ws, blk.view(&[]), target_8(PlaneId::U, (0, 0), (2, 2)), SupportedChromaMode::D45Follow, (0, 0), false, none).unwrap();
+    reconstruct_general_intra_chroma_block_into(b, &mut ws, blk.view(&[]), target_8(PlaneId::U, (0, 0), (2, 2)), None, SupportedChromaMode::D45Follow, (0, 0), false, none).unwrap();
     assert!((0..4).all(|r| (0..4).all(|c| ws.reconstructed_sample(PlaneId::U, c, r).unwrap() == 127)));
 
     let mut ws2 = seeded_ws(16, 16);
@@ -147,7 +147,7 @@ fn fallbacks_ibp_cardinal_mrl_right_edge_and_all_modes() {
         SupportedChromaMode::Paeth, SupportedChromaMode::D113, SupportedChromaMode::D135, SupportedChromaMode::D157,
         SupportedChromaMode::Vertical, SupportedChromaMode::Horizontal, SupportedChromaMode::D45, SupportedChromaMode::D67, SupportedChromaMode::D203,
     ] {
-        reconstruct_general_intra_chroma_block_into(b, &mut ws, blk.view(&[]), target_8(PlaneId::U, (4, 4), (2, 2)), mode, (1, 1), false, both).unwrap();
+        reconstruct_general_intra_chroma_block_into(b, &mut ws, blk.view(&[]), target_8(PlaneId::U, (4, 4), (2, 2)), None, mode, (1, 1), false, both).unwrap();
     }
 }
 }

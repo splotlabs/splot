@@ -111,8 +111,8 @@ fn run_case<T: ReconSample + PartialEq + core::fmt::Debug>(
     let ll_grid = lossless.then(|| {
         LosslessBlockGrid::from_deblock_blocks(mr, mc, &[DeblockBlock { r: 0, c: 0, n4w: 2, n4h: 2, tx: 0, skip: false, lossless: true, qindex: 0, prediction: DeblockPredictionUnit::new(0, 0), sub_pu_size: None }], &[]).unwrap()
     });
-    let cs = u32::from(bd.bits()) - 8;
-    let units = cdef_units(&strengths, cs, (sx, sy));
+    let (cs, mut units) = (u32::from(bd.bits()) - 8, [None; 8]);
+    fill_cdef_units(&mut units, &strengths, cs, (sx, sy));
     let lk = CdefLookup {
         strengths: &strengths, grid: &grid, tile_row_starts: tiles.map(|t| t.0), tile_col_starts: tiles.map(|t| t.1),
         skip_grid: skip_grid.as_ref(), lossless_grid: ll_grid.as_ref(), mi_rows: mr, mi_cols: mc, sub_x: sx, sub_y: sy, coeff_shift: cs, units: &units,

@@ -151,6 +151,25 @@ impl NeighbourFlags {
         self.byte(1 + list as u32) as i8
     }
 
+    /// Both reference frames as one value, list 0 in the low byte.
+    pub(super) const fn refs(self) -> u16 {
+        (self.0 >> 8) as u16
+    }
+
+    /// [`Self::refs`] of a leaf that predicts from `ref_frame0` and `ref_frame1`.
+    pub(super) const fn refs_of(ref_frame0: i8, ref_frame1: Option<i8>) -> u16 {
+        let list1 = match ref_frame1 {
+            Some(ref_frame) => ref_frame as u8,
+            None => Self::NO_REF,
+        };
+        u16::from_le_bytes([ref_frame0 as u8, list1])
+    }
+
+    /// Whether every cell of the leaf moves by the stored vectors: no global motion and no warp model.
+    pub(super) const fn moves_as_stored(self) -> bool {
+        self.byte(7) & !(Self::PRESENT | Self::RESOLVED) == 0
+    }
+
     pub(super) const fn interp_filter(self) -> u8 {
         self.byte(3) & 0x03
     }
@@ -1400,20 +1419,13 @@ impl NeighbourMvGrid {
     #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn probe(&self, r: i32, c: i32) -> Option<&LeafRecord> {
-        self.resolved(self.cell_slot(r as isize as usize, c as isize as usize))
-    }
-
-    #[expect(clippy::inline_always)]
-    #[inline(always)]
-    fn resolved(&self, slot: u32) -> Option<&LeafRecord> {
-        let leaves = &self.planes.leaves;
-        let leaf = leaves.get(slot as usize).unwrap_or(&LeafRecord::SENTINEL);
+        let leaf = self.leaf_at_raw(r, c);
         leaf.is_resolved().then_some(leaf)
     }
 
     /// Plane index of the block's first cell, when every cell its § 7.12.2 probes can name lies inside the plane.
     #[inline]
-    pub(super) fn probe_origin(&self, block: &super::MvBlockContext) -> Option<usize> {
+    fn probe_origin(&self, block: &super::MvBlockContext) -> Option<usize> {
         let pr = block
             .mi_row
             .wrapping_sub(self.origin_row)
@@ -1427,26 +1439,37 @@ impl NeighbourMvGrid {
         (rows.contains(&pr) && cols.contains(&pc)).then(|| pr * self.stride + pc)
     }
 
-    /// `Self::probe` of `(r, c)`, which is `(dr, dc)` away from a block at `origin`.
-    #[expect(clippy::inline_always)]
-    #[inline(always)]
-    pub(super) fn probe_at(
+    /// The leaves under the probes `(rows, cols, enabled)` of `block`, the sentinel where a probe finds none.
+    #[inline]
+    pub(super) fn probed_leaves(
         &self,
-        origin: Option<usize>,
-        (r, c): (i32, i32),
-        (dr, dc): (i32, i32),
-    ) -> Option<&LeafRecord> {
-        let Some(origin) = origin else {
-            return self.probe_outside(r, c);
+        block: &super::MvBlockContext,
+        (rows, cols, enabled): (&[i32; 9], &[i32; 9], u16),
+    ) -> [&LeafRecord; 9] {
+        let Some(origin) = self.probe_origin(block) else {
+            return self.probed_leaves_outside(block, (rows, cols, enabled));
         };
-        let cell = origin.wrapping_add_signed(dr as isize * self.stride as isize + dc as isize);
-        self.resolved(self.planes.cells[cell])
+        core::array::from_fn(|i| {
+            let offset = rows[i] as isize * self.stride as isize + cols[i] as isize;
+            let slot = self.planes.cells[origin.wrapping_add_signed(offset)];
+            let leaves = &self.planes.leaves;
+            leaves.get(slot as usize).unwrap_or(&LeafRecord::SENTINEL)
+        })
     }
 
     #[cold]
     #[inline(never)]
-    fn probe_outside(&self, r: i32, c: i32) -> Option<&LeafRecord> {
-        self.probe(r, c)
+    fn probed_leaves_outside(
+        &self,
+        block: &super::MvBlockContext,
+        (rows, cols, enabled): (&[i32; 9], &[i32; 9], u16),
+    ) -> [&LeafRecord; 9] {
+        core::array::from_fn(|i| {
+            if enabled >> i & 1 == 0 {
+                return &LeafRecord::SENTINEL;
+            }
+            self.leaf_at_raw(block.mi_row as i32 + rows[i], block.mi_col as i32 + cols[i])
+        })
     }
 
     fn model(&self, leaf: &LeafRecord, offset: usize) -> Option<[i32; 6]> {

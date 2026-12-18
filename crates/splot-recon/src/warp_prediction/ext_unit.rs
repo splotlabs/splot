@@ -33,23 +33,20 @@ pub(super) fn horizontal<S: Simd>(
     load: impl Fn(usize) -> [i16x8<S>; 2],
 ) -> [i16x8<S>; 5] {
     let pairs = &PAIRS[phase % PHASES];
-    splot_core::simd::lanes_from_fn(
-        #[inline(always)]
-        |pair| {
-            let [top, bottom] = [2 * pair, (2 * pair + 1).min(8)].map(|row| {
-                let [first, second] = load(row);
-                first.interleave(second)
-            });
-            let (near, far) = (top.0.combine(bottom.0), top.1.combine(bottom.1));
-            let mid = near.slide_within_blocks::<4>(far);
-            let mut sum = i32x8::splat(simd, 1 << (INTER_ROUND0 - 1));
-            for (lanes, weights) in [near, mid, far].into_iter().zip(pairs) {
-                sum += lanes.pairwise_dot_product(i16x16::load_array_ref(simd, weights));
-            }
-            let (low, high) = (sum >> INTER_ROUND0).split();
-            low.saturating_narrow(high)
-        },
-    )
+    let mut rows = [i16x8::splat(simd, 0); 5];
+    for (pair, rows) in rows.iter_mut().enumerate() {
+        let ([top0, top1], [bottom0, bottom1]) = (load(2 * pair), load((2 * pair + 1).min(8)));
+        let (top, bottom) = (top0.interleave(top1), bottom0.interleave(bottom1));
+        let (near, far) = (top.0.combine(bottom.0), top.1.combine(bottom.1));
+        let mid = near.slide_within_blocks::<4>(far);
+        let mut sum = i32x8::splat(simd, 1 << (INTER_ROUND0 - 1));
+        for (lanes, weights) in [near, mid, far].into_iter().zip(pairs) {
+            sum += lanes.pairwise_dot_product(i16x16::load_array_ref(simd, weights));
+        }
+        let (low, high) = (sum >> INTER_ROUND0).split();
+        *rows = low.saturating_narrow(high);
+    }
+    rows
 }
 
 #[expect(clippy::inline_always)]

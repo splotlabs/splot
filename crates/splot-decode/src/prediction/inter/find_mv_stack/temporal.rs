@@ -9,10 +9,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::super::CompoundOrderHint;
-use super::{
-    MotionVector, MvBlockContext, NeighbourCell, NeighbourMvGrid, RelativeProbe, TIP_REF_FRAME,
-    WarpSubMvWalk,
-};
+use super::{MotionVector, NeighbourCell, NeighbourMvGrid, TIP_REF_FRAME, WarpSubMvWalk};
 use crate::support::decode_buffers::{DecodeBuffers, TemporalCellPool};
 use band::BandCells;
 pub use band::TemporalMotionBand;
@@ -666,17 +663,12 @@ impl TemporalMvContext {
                 Some(proj.map(|[row, col]| MotionVector { row: (row + base_mv.row).clamp(-MV_LIMIT, MV_LIMIT), col: (col + base_mv.col).clamp(-MV_LIMIT, MV_LIMIT) }))
             })
         };
-        pub(super) fn tip_spatial_mvs(&self, grid: &NeighbourMvGrid, block: &MvBlockContext, probe: RelativeProbe, cell: &NeighbourCell) -> Option<[MotionVector; 2]> => {
+        pub(super) fn tip_spatial_mvs(&self, grid: &NeighbourMvGrid, (row, col): (i32, i32), cell: &NeighbourCell) -> Option<[MotionVector; 2]> => {
             if cell.flags.ref_frame0() != TIP_REF_FRAME || cell.flags.ref_frame1().is_some() { return None; }
-            let (row, col, _) = probe.adjusted_target(block);
             let ((row, col), shift) = ((usize::try_from(row).ok()?, usize::try_from(col).ok()?), 1 + usize::from(cell.flags.tip_size_16x16()));
             let (br, bc) = (usize::try_from(cell.motion.base_r).ok()?, usize::try_from(cell.motion.base_c).ok()?);
             let (row, col) = (br + ((row.checked_sub(br)? >> shift) << shift), bc + ((col.checked_sub(bc)? >> shift) << shift));
             self.tip_candidate(row >> 1, col >> 1, grid.get(row as i32, col as i32)?.motion.sub_mv)
-        };
-        pub(super) fn tip_spatial_single_candidates(&self, grid: &NeighbourMvGrid, block: &MvBlockContext, probe: RelativeProbe, cell: &NeighbourCell) -> Option<[(i8, MotionVector); 2]> => {
-            let (refs, mvs) = (self.tip_references()?, self.tip_spatial_mvs(grid, block, probe, cell)?);
-            Some([(refs.past_ref, mvs[0]), (refs.future_ref, mvs[1])])
         };
         pub(super) fn derive_tip_base_mv(&self, references: [i8; 2], mvs: [MotionVector; 2]) -> Option<MotionVector> => {
             let tip = self.tip_references()?;

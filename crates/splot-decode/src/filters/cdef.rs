@@ -230,8 +230,8 @@ def_fns! {
     };
     fn cdef_strengths(p: CdefFrameParams, coeff_shift: u32, (sx, sy): (usize, usize)) -> CdefStrengths =>
         CdefStrengths { y_pri: p.y_pri, y_sec: p.y_sec, uv_pri: p.uv_pri, uv_sec: p.uv_sec, damping: p.damping, coeff_shift, uv_dir: CDEF_UV_DIR[sx][sy] };
-    pub(crate) fn cdef_units(strengths: &[CdefFrameParams], coeff_shift: u32, subsampling: (usize, usize)) -> [Option<CdefUnitFilters>; 8] =>
-        core::array::from_fn(|i| strengths.get(i).map(|&p| CdefUnitFilters::new(&cdef_strengths(p, coeff_shift, subsampling))));
+    pub(crate) fn fill_cdef_units(units: &mut [Option<CdefUnitFilters>; 8], strengths: &[CdefFrameParams], coeff_shift: u32, subsampling: (usize, usize)) =>
+        for (i, unit) in units.iter_mut().enumerate() { *unit = strengths.get(i).map(|&p| CdefUnitFilters::new(&cdef_strengths(p, coeff_shift, subsampling))); };
     pub(crate) fn cdef_filter_range[T: ReconSample](backend: SimdBackend, lookup: &CdefLookup<'_>, r_range: core::ops::Range<usize>, src: SrcStrips<'_, T>, (mut dst_y, mut dst_u, mut dst_v): DstStrips<'_, T>, scratch: &mut CdefStripScratch) -> Result<(), CdefError> => {
         if lookup.skip_grid.is_some_and(|g| !g.fits((lookup.mi_rows, lookup.mi_cols))) { return Err(CdefError::Geometry); }
         let has_chroma = dst_u.is_some() && dst_v.is_some();

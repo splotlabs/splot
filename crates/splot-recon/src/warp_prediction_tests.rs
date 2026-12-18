@@ -173,7 +173,8 @@ fn ext_warp_and_validation_match_oracle() {
                 let mut prm = wp(8, 8, rw as i32, rh as i32, bd);
                 prm.warp_params = [12_345, -23_456, (1 << 16) + 900, -700, 500, (1 << 16) - 800];
                 (prm.reference_scale_x, prm.reference_scale_y) = (sx, sy);
-                for [bw, bh] in [[8usize, 4], [4, 8], [8, 8]] {
+                for [bw, bh, bx, by] in [[8usize, 4, 0, 0], [4, 8, 28, 24], [8, 8, 8, 8]] {
+                    (prm.block_x, prm.block_y) = (bx as i32, by as i32);
                     let st = bw + 3;
                     let (mut g16, mut w16, mut gc, mut wc) = (
                         vec![0x5au16; bh * st],
@@ -242,8 +243,7 @@ fn ext_warp_and_validation_match_oracle() {
     let buf: Vec<u8> = (0..768).map(|i| ((i * 7 + 3) % 251) as u8).collect();
     let part = crate::PlaneSlice::from_published_strided(&buf, 24, 24, 32, 16).unwrap();
     let pp = wp(8, 8, 24, 32, BitDepth::Eight);
-    let mut pp15 = pp;
-    pp15.last_y = 15;
+    let pp15 = WarpPredictBlockParams { last_y: 15, ..pp };
     let (mut got, mut want) = ([0i32; 64], [0i32; 64]);
     warp_blk(be, &part, &pp, false, &mut got).unwrap();
     warp_blk(be, &part, &pp15, false, &mut want).unwrap();
