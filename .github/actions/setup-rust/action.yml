@@ -57,14 +57,14 @@ runs:
         echo "key=$PREFIX$REVISION" >> "$GITHUB_OUTPUT"
         echo "prefix=$PREFIX" >> "$GITHUB_OUTPUT"
 
-    - if: (github.ref == 'refs/heads/main' || (github.head_ref == 'codex/ci-build-reuse' && github.job != 'downstream-x86' && github.job != 'decode-release')) && inputs.save == 'true'
+    - if: github.ref == 'refs/heads/main' && inputs.save == 'true'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ inputs.paths }}
         key: ${{ steps.cache.outputs.key }}
         restore-keys: ${{ steps.cache.outputs.prefix }}
 
-    - if: ${{ !(github.ref == 'refs/heads/main' || (github.head_ref == 'codex/ci-build-reuse' && github.job != 'downstream-x86' && github.job != 'decode-release')) || inputs.save != 'true' }}
+    - if: github.ref != 'refs/heads/main' || inputs.save != 'true'
       id: restore
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
@@ -73,7 +73,7 @@ runs:
         restore-keys: ${{ steps.cache.outputs.prefix }}
 
     # A cold PR cannot save the extra compiler data.
-    - if: inputs.incremental == 'true' && ((github.ref == 'refs/heads/main' || (github.head_ref == 'codex/ci-build-reuse' && github.job != 'downstream-x86' && github.job != 'decode-release')) || steps.restore.outputs.cache-matched-key != '')
+    - if: inputs.incremental == 'true' && (github.ref == 'refs/heads/main' || steps.restore.outputs.cache-matched-key != '')
       shell: bash
       run: |
         {
