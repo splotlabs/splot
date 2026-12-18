@@ -180,9 +180,7 @@ fn grid_edge(grid: &NeighbourMvGrid, rows: Range<usize>, cols: Range<usize>) -> 
             } else if let Some(&(_, name)) = names.iter().find(|(old, _)| *old == slot) {
                 name
             } else if let Some(mut leaf) = planes.leaves.get(slot as usize).copied() {
-                let count = (leaf.model_bits()
-                    & (LeafRecord::SPLAT0 | LeafRecord::SPLAT1 | LeafRecord::STORED_OWN))
-                    .count_ones() as usize;
+                let count = leaf.model_bits().count_ones() as usize;
                 let base = leaf.models_index();
                 let models = if count == 0 {
                     Some(&[][..])
