@@ -419,6 +419,8 @@ jobs:
     name: fuzz-build (${{ matrix.features }})
     needs: fuzz-list
     runs-on: ubuntu-latest
+    env:
+      FEATURES: ${{ matrix.features }}
     strategy:
       fail-fast: false
       matrix:
@@ -434,27 +436,63 @@ jobs:
         with:
           tool: cargo-fuzz
 
+      # Only refresh this group's cache when one of its local packages changes.
+      - name: Identify the toolchain and source trees for this group
+        id: inputs
+        shell: bash
+        run: |
+          tools=$({
+            rustc +nightly -vV
+            cargo +nightly fuzz --version
+            git rev-parse HEAD:fuzz/Cargo.lock HEAD:Cargo.toml HEAD:.cargo
+          } | sha256sum)
+          sources=$(cargo +nightly metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml \
+            --no-default-features --features "$FEATURES" |
+            jq -j '.packages[] | select(.source == null) | (.manifest_path | rtrimstr("/Cargo.toml")), "\u0000"' |
+            xargs -0 git ls-tree HEAD -- | sha256sum)
+          echo "prefix=fuzz-${FEATURES//,/-}-${tools%% *}-" >> "$GITHUB_OUTPUT"
+          echo "sources=${sources%% *}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore instrumented binaries and Cargo fingerprints
+        id: fuzz-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/target
+          key: ${{ steps.inputs.outputs.prefix }}${{ steps.inputs.outputs.sources }}
+          restore-keys: ${{ steps.inputs.outputs.prefix }}
+
+      # Always let Cargo check the inputs. A fresh checkout changes source timestamps.
       # Force GNU: AddressSanitizer cannot link the static musl default.
       # RUSTFLAGS restores `.cargo/config.toml`'s x86-64-v3 baseline (which `cargo-fuzz` overrides).
       - name: Build the targets of this group
         env:
-          FEATURES: ${{ matrix.features }}
           RUSTFLAGS: -C target-cpu=x86-64-v3
-        run: cargo +nightly fuzz build --no-default-features --features "$FEATURES" --codegen-units 16 --disable-branch-folding=false --target x86_64-unknown-linux-gnu
+          CARGO_BUILD_FINGERPRINT: content
+        run: cargo +nightly fuzz build -Z checksum-freshness --no-default-features --features "$FEATURES" --codegen-units 16 --disable-branch-folding=false --target x86_64-unknown-linux-gnu
 
       - name: Collect the instrumented binaries
+        working-directory: fuzz/target/x86_64-unknown-linux-gnu/release
         env:
           TARGETS: ${{ matrix.targets }}
         run: |
           read -r -a targets <<< "$TARGETS"
-          tar -cf fuzz.tar -C fuzz/target/x86_64-unknown-linux-gnu/release "${targets[@]}"
+          sha256sum "${targets[@]}"
+          tar -I 'zstd -1 -T0' -cf "$GITHUB_WORKSPACE/fuzz.tar.zst" "${targets[@]}"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fuzz-${{ matrix.features }}
-          path: fuzz.tar
+          path: fuzz.tar.zst
+          compression-level: 0
           if-no-files-found: error
           retention-days: 1
+
+      - name: Save the fuzz build on main
+        if: github.ref == 'refs/heads/main' && steps.fuzz-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/target
+          key: ${{ steps.fuzz-cache.outputs.cache-primary-key }}
 
   # Keep two targets per runner so each target gets the full smoke budget.
   fuzz:
@@ -480,7 +518,7 @@ jobs:
           ASAN_OPTIONS: detect_odr_violation=0
         run: |
           mkdir fuzz
-          tar -xf fuzz.tar -C fuzz
+          tar --zstd -xf fuzz.tar.zst -C fuzz
           tar -xf seeds.tar -C fuzz
           read -r -a fuzz_targets <<< "$TARGETS"
           # shellcheck disable=SC2016
