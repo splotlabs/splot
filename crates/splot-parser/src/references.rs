@@ -3,11 +3,12 @@
 
 //! Reference slot updates from parsed frame headers (AV2 § 7.23).
 
+use crate::access::is_complete;
 use crate::parser::Parser;
 use splot_core::annexb::ObuEnvelope;
 use splot_core::headers::frame::{
-    FrameHeaderCore, FrameHeaderParseStatus, FrameType, RefSlotFacts, ReferenceHeaderState,
-    SavedGlobalMotionOrderHints, SavedGlobalMotionParams, is_key_or_switch,
+    FrameHeaderCore, FrameType, RefSlotFacts, ReferenceHeaderState, SavedGlobalMotionOrderHints,
+    SavedGlobalMotionParams, is_key_or_switch,
 };
 use splot_core::headers::sequence::{MAX_REF_FRAMES, MLayerPresenceMap};
 use splot_core::obu::ObuHeader;
@@ -105,16 +106,7 @@ impl Parser {
         first_picture_in_tu: bool,
         core: Option<&FrameHeaderCore>,
     ) -> PendingRefresh {
-        use FrameHeaderParseStatus as S;
-        let update = match core {
-            Some(c)
-                if !matches!(
-                    c.status,
-                    S::IntraHeaderComplete | S::InterHeaderComplete | S::ShowExistingFrameComplete
-                ) =>
-            {
-                Update::Unknown
-            }
+        let update = match core.filter(|core| is_complete(core)) {
             Some(c) if c.show_existing_frame == Some(true) => Update::Unchanged,
             Some(c) => self
                 .refresh(obu, c)

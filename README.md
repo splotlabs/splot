@@ -184,6 +184,11 @@ enable `skip_film_grain` and feed the chunks from `PictureFrame::for_each_visibl
 to SHA-256 in order. For batch decoding, `DecodeContext::decode_frame_report_bytes` and
 `decode_frame_report_reader` skip film grain and store each callback result in `frame.value`.
 
+**Parser only.** [`splot-parser`](./crates/splot-parser/src/lib.rs) finds the temporal
+units of a file or of input that arrives in pieces. It reads headers, stream information
+and random access points without the decoder or the validator. Its
+[examples](./crates/splot-parser/examples) are complete programs.
+
 **C.** The decoder exposes a C API with zero-copy visible plane views
 (`splot_open`, `splot_send_data`, `splot_get_picture`,
 `splot_wait_picture`, `splot_flush`, `splot_drain`, `splot_close`, plus
