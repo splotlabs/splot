@@ -52,7 +52,11 @@ mod tests {
             assert_eq!(cont.entries.len(), step.entries.len());
             for (c, s) in cont.entries.iter().zip(&step.entries) {
                 assert_eq!((c.publication, core::mem::discriminant(&c.state)), (s.publication, core::mem::discriminant(&s.state)));
-                if let (EntryState::Slot(cs), EntryState::Slot(ss)) = (&c.state, &s.state) { assert_eq!(cs, ss); }
+                match (&c.state, &s.state) {
+                    (EntryState::Inter(cs, cp), EntryState::Inter(ss, sp)) => assert_eq!((cs, cp), (ss, sp)),
+                    (EntryState::Intrabc(cs), EntryState::Intrabc(ss)) => assert_eq!(cs, ss),
+                    _ => {}
+                }
             }
             assert_eq!(cont.slots.len(), step.slots.len());
             for (c, s) in cont.slots.iter().zip(&step.slots) { assert_eq!(core::mem::discriminant(c), core::mem::discriminant(s)); }

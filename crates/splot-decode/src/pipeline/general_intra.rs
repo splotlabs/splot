@@ -50,9 +50,11 @@ impl<T: ReconSample> Default for GeneralIntraReconScratch<T> {
 }
 
 pub_structs! {
+    /// Keep the edge flags first so the row entry can use their spare values for its tag.
+    #[repr(C)]
     pub(crate) struct GeneralIntraReconCommand {
-        plane_start: u32, plane_count: u8, qindex: u32, intra_edge: IntraEdgeCtx,
-        luma_transform_type_context: LumaTransformTypeContext, segment_id: u8,
+        intra_edge: IntraEdgeCtx, plane_count: u8, segment_id: u8,
+        plane_start: u32, qindex: u32, luma_transform_type_context: LumaTransformTypeContext,
     }
     #[derive(Clone, Copy)]
     pub(crate) struct GeneralIntraFrameTools {

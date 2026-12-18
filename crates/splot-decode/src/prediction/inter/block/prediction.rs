@@ -13,29 +13,43 @@ inter_fns! {
 
     /// `block` placed at its leaf in a tile that starts at 4x4 position `(row, col)`.
     #[inline]
-    pub fn placed_inter_block_at(frontier: &DecodeBlockFrontier, (tile_row_start, tile_col_start): (usize, usize), (n4w, n4h): (usize, usize), chroma_planes: bool, block: InterBlock) -> PlacedInterBlock => {
-        let (lx, ly, lw, lh) = (frontier.c * 4, frontier.r * 4, n4w * 4, n4h * 4);
-        let chroma_ref = frontier.chroma_ref_geometry();
-        let chroma_luma = if frontier.has_chroma {
-            let cs = chroma_ref.size();
-            [chroma_ref.col() * 4, chroma_ref.row() * 4, cs.width_samples(), cs.height_samples()]
-        } else { [lx, ly, lw, lh] };
-        let mixed_offset_chroma = !frontier.is_luma_part() && !frontier.is_chroma_part() && frontier.is_mixed_region() && frontier.chroma_offset;
-        let predict_chroma = chroma_planes && !frontier.is_luma_part();
-        PlacedInterBlock {
-            luma: [lx, ly, lw, lh].map(|v| v as u32),
-            chroma_luma: chroma_luma.map(|v| v as u32),
-            predict_chroma,
-            sub8x8_chroma: predict_chroma && sub8x8_chroma_disables_compound(frontier.b_size, chroma_ref.size()),
-            interintra_chroma: frontier.has_chroma && !mixed_offset_chroma,
-            interintra_edges: [
-                IntraEdgeAvailability::new(frontier.r > tile_row_start, frontier.c > tile_col_start),
-                IntraEdgeAvailability::new(frontier.has_chroma && chroma_ref.row() > tile_row_start, frontier.has_chroma && chroma_ref.col() > tile_col_start),
-            ],
-            block,
-        }
-    };
+    pub fn placed_inter_block_at(frontier: &DecodeBlockFrontier, start: (usize, usize), (w, h): (usize, usize), chroma_planes: bool, block: InterBlock) -> PlacedInterBlock =>
+        InterPlacement::new(frontier, start, chroma_planes).place((frontier.r, frontier.c, w, h), block);
+}
 
+inter_structs! {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) struct InterPlacement {
+        chroma_mi_origin: [u16; 2], chroma_mi_size: [u8; 2], sub8x8_chroma: Option<bool>,
+        interintra_chroma: bool, interintra_edges: [IntraEdgeAvailability; 2],
+    }
+}
+
+impl InterPlacement {
+    inter_fns! {
+        pub(super) fn new(f: &DecodeBlockFrontier, (r, c): (usize, usize), chroma_planes: bool) -> Self => {
+            let cr = f.chroma_ref_geometry();
+            let (col, row, size) = if f.has_chroma { (cr.col(), cr.row(), cr.size()) } else { (f.c, f.r, f.b_size) };
+            let predict_chroma = chroma_planes && !f.is_luma_part();
+            let mixed_offset = !f.is_luma_part() && !f.is_chroma_part() && f.is_mixed_region() && f.chroma_offset;
+            Self {
+                chroma_mi_origin: [col as u16, row as u16], chroma_mi_size: [size.num_4x4_wide() as u8, size.num_4x4_high() as u8],
+                sub8x8_chroma: predict_chroma.then(|| sub8x8_chroma_disables_compound(f.b_size, cr.size())),
+                interintra_chroma: f.has_chroma && !mixed_offset,
+                interintra_edges: [IntraEdgeAvailability::new(f.r > r, f.c > c), IntraEdgeAvailability::new(f.has_chroma && cr.row() > r, f.has_chroma && cr.col() > c)],
+            }
+        };
+        #[cfg_attr(not(debug_assertions), inline(always))]
+        pub(super) fn place(self, (row, col, w, h): (usize, usize, usize, usize), block: InterBlock) -> PlacedInterBlock => {
+            let luma = [col, row, w, h].map(|v| (v * 4) as u32);
+            let ([x, y], [cw, ch]) = (self.chroma_mi_origin, self.chroma_mi_size);
+            let chroma_luma = [x, y, u16::from(cw), u16::from(ch)].map(|v| u32::from(v) * 4);
+            PlacedInterBlock { luma, chroma_luma, predict_chroma: self.sub8x8_chroma.is_some(), sub8x8_chroma: self.sub8x8_chroma == Some(true), interintra_chroma: self.interintra_chroma, interintra_edges: self.interintra_edges, block }
+        };
+    }
+}
+
+inter_fns! {
     #[cold] #[inline(never)] #[expect(clippy::too_many_arguments)]
     pub fn reconstruct_placed_inter_block[T: ReconSample](
         backend: splot_core::simd::SimdBackend, interintra_scratch: &mut super::interintra::InterIntraScratch<T>,
