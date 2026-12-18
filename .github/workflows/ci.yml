@@ -283,9 +283,10 @@ jobs:
 
   decode-release:
     runs-on: ubuntu-latest
-    steps:
+    steps: &decode-steps
       - *checkout
-      - name: Install the pinned compiler and Cargo
+      - &decode-rust
+        name: Install the pinned compiler and Cargo
         run: |
           channel=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
           rustup toolchain install "$channel" --profile minimal
@@ -300,19 +301,19 @@ jobs:
             target/ci-release/incremental
             target/ci-release/build
             !target/ci-release/build/splot-*/**
-          key: >-
-            decode-release-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles(
+          key: &decode-key >-
+            decode-release-512-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-${{ hashFiles(
             '.cargo/config.toml', 'Cargo.toml', 'crates/splot-core/**', 'crates/splot-tables/**',
             'crates/splot-parallel/**', 'crates/splot-recon/**', 'crates/splot-decode/**') }}
           restore-keys: |
-            decode-release-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
+            decode-release-512-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}-
 
       # Only main saves a new cache. A cold PR builds faster without one.
       - name: Enable incremental compilation with smaller code generation units
         if: github.ref == 'refs/heads/main' || steps.decode-cache.outputs.cache-matched-key != ''
         run: |
           echo 'CARGO_INCREMENTAL=1' >> "$GITHUB_ENV"
-          echo 'CARGO_PROFILE_CI_RELEASE_CODEGEN_UNITS=256' >> "$GITHUB_ENV"
+          echo 'CARGO_PROFILE_CI_RELEASE_CODEGEN_UNITS=512' >> "$GITHUB_ENV"
 
       - run: cargo test -p splot-decode --profile ci-release --lib --locked
 
@@ -322,6 +323,32 @@ jobs:
         with:
           path: *decode-paths
           key: ${{ steps.decode-cache.outputs.cache-primary-key }}
+
+  seed-decoder-replay:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "1"
+      CARGO_PROFILE_CI_RELEASE_CODEGEN_UNITS: "512"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: 0aee346878b9215a06d5bc2f11e1ac1070a567be
+      - *decode-rust
+      - run: cargo test -p splot-decode --profile ci-release --lib --locked
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *decode-paths
+          key: *decode-key
+
+  replay-decoder:
+    needs: seed-decoder-replay
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        repeat: [1, 2, 3, 4, 5]
+    steps: *decode-steps
 
   build-sample-decoder:
     runs-on: ubuntu-latest
