@@ -29,10 +29,9 @@ macro_rules! pal_fns {
 
 impl ResidualPlanePlan {
     pal_fns! {
-        pub(super) fn palette_color_map<'a>(&self, maps: &'a [u8], offset: Option<NonZeroU32>) -> Result<Option<&'a [u8]>, GeneralIntraResidualError> => {
-            let Some(offset) = offset else { return Ok(None); };
+        pub(super) fn palette_color_map<'a>(&self, maps: &'a [u8], offset: NonZeroU32) -> Result<&'a [u8], GeneralIntraResidualError> => {
             let (start, samples) = (offset.get() as usize - 1, 1 << (self.tx.width_log2() + self.tx.height_log2()));
-            maps.get(start..start.saturating_add(samples)).map(Some).ok_or(bad_state("palette color map extent"))
+            maps.get(start..start.saturating_add(samples)).ok_or(bad_state("palette color map extent"))
         };
         pub(super) fn palette_unit_origin(&self, unit: &Self) -> Result<(usize, usize), GeneralIntraResidualError> => {
             let (pw, ph) = (1usize << self.tx.width_log2(), 1usize << self.tx.height_log2());

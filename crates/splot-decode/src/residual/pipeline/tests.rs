@@ -238,7 +238,7 @@ fn mrl_directional_and_palette_unit_replanning() {
     let kind = ParsedResidualPlaneKind::Units { range: 0..1, palette_color_map: parent };
     assert!(matches!(reconstruct(pp_ctx, &mut ws, &mut bd, plane, kind, &[pos_blk(plane.x, plane.y, 0)], &maps), Err(GeneralIntraResidualError::PaletteColorIndex { color_index: 4, .. })));
     let (px, py) = (plane.x as usize, plane.y as usize);
-    assert!(plane.palette_color_map(&maps[..maps.len() - 1], parent).is_err());
+    assert!(plane.palette_color_map(&maps[..maps.len() - 1], parent.unwrap()).is_err());
     for (x, y, exp_ctx) in [(px - 1, py, "palette transform X origin"), (px, py - 1, "palette transform Y origin"), (px + pw, py, "palette transform extent")] {
         let r = plane.palette_unit_origin(&plane.transform_unit_plan(&pos_blk(x as u32, y as u32, 0)).unwrap());
         assert!(matches!(r, Err(GeneralIntraResidualError::InvalidReconstructionState { context }) if context == exp_ctx));

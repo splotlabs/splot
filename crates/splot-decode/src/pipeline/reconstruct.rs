@@ -273,6 +273,7 @@ def_fns! {
         })
     };
 
+    #[cold] #[inline(never)]
     pub(crate) fn with_palette_prediction[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, palette: LumaPalette, map: &[u8], write: impl FnOnce(&mut CurrentFrameWorkspace<T>, &[T]) -> Res) -> Res => {
         let mut pred = ws.take_intra_prediction_buffer(ScratchBuf::Primary, PlaneId::Y, map.len())?;
         let result = sr::predict_intra_palette_into_with(be, ws.kernels(), &palette.colors(), map, &mut pred).map_err(GeneralIntraResidualError::from).and_then(|max_idx| {

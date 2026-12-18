@@ -235,6 +235,7 @@ impl ResidualPlanePlan {
             }
             Ok(ParsedResidualPlaneKind::Units { range: unit_range(start, env.units.len())?, palette_color_map })
         };
+        #[cfg_attr(not(debug_assertions), expect(clippy::inline_always), inline(always))]
         fn parse_unit(&self, env: &mut ParseEnv<'_, '_, '_>, block: &PlaneCoeffBlock, middle: bool, log2: (u32, u32)) -> Result<(), GeneralIntraResidualError> => {
             let site = coeff_block_site(block, env.coeff_ctx)?;
             let mut coeffs = decode_general_intra_plane_coeffs(env.work_unit, env.symbols, env.coeff_ctx, env.coeffs_arena, block, &site)?;
@@ -292,7 +293,7 @@ impl ParsedResidualPlane {
             let Self { plane, kind } = self;
             match kind {
                 ParsedResidualPlaneKind::Luma { coeffs, palette_color_map } => {
-                    let pal = plane.palette_color_map(palette_maps, *palette_color_map)?;
+                    let pal = palette_color_map.map(|offset| plane.palette_color_map(palette_maps, offset)).transpose()?;
                     plane.reconstruct(ctx, block_decoded, &[(PlaneId::Y, CoeffBlock::new(coeffs, coeffs_arena)?)], pal)?;
                     if plane.tx_partitioned { plane.publish_transform(block_decoded); }
                     Ok(())
@@ -301,7 +302,8 @@ impl ParsedResidualPlane {
                     chroma_pair::reconstruct_chroma_pair(ctx, block_decoded, plane, [CoeffBlock::new(u, coeffs_arena)?, CoeffBlock::new(v, coeffs_arena)?]),
                 ParsedResidualPlaneKind::Units { range: u, palette_color_map } => {
                     let units = arena.get(u.start as usize..u.end as usize).ok_or(GeneralIntraResidualError::InvalidReconstructionState { context: "residual transform unit range" })?;
-                    if let Some(map) = plane.palette_color_map(palette_maps, *palette_color_map)? {
+                    if let Some(offset) = *palette_color_map {
+                        let map = plane.palette_color_map(palette_maps, offset)?;
                         let ResidualReconstructionPlan::Luma(RectLumaPlan::Palette { palette, use_tcq }) = plane.reconstruction else {
                             return Err(GeneralIntraResidualError::InvalidReconstructionState { context: "luma palette color map" });
                         };
