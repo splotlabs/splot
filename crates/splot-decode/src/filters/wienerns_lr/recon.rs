@@ -118,10 +118,16 @@ impl FilterSinkFields {
             #[cfg(test)] if let Some(pre) = bru_lr_pre_blocks { record_bru_lr_audit(&core, disable_loopfilters_across_tiles, mi_rows, mi_cols, self.filter_records.bru_modes.as_deref(), self.gdf_grid.as_ref(), pre, &lr_source_blocks); }
             let (lr_unit_filters, (lr_source_blocks, lr_plane_ends)) = (core::mem::take(&mut self.filter_records.lr_unit_filters), final_filters::lr_source_blocks_by_plane(lr_source_blocks));
             let lr_max_block_height = lr_source_blocks.iter().map(|b| b.height).max().unwrap_or(0);
-            if super::lr_uses_tx_skip(&core) && lr_plane_ends[0] > 0 && self.tx_skip_grid.is_none() {
-                self.tx_skip_grid = Some(super::derive_wienerns_lr_tx_skip_grid_reusing(mi_rows, mi_cols, &self.filter_records.tx_skip_records, core::mem::take(&mut self.filter_records.tx_skip_grid_values)).map_err(|_| lr_pipeline_state_error())?);
-            }
-            let cdef_skip_grid = core.cdef_params.as_ref().is_some_and(|c| c.cdef_on_skip_txfm_frame_enable == Some(false)).then(|| crate::filters::wienerns_lr::derive_cdef_skip_grid(mi_rows, mi_cols, &self.filter_records.tx_skip_records, core::mem::take(&mut self.filter_records.cdef_skip_grid_values)).map_err(|_| lr_pipeline_state_error())).transpose()?;
+            let lr = super::lr_uses_tx_skip(&core) && lr_plane_ends[0] > 0 && self.tx_skip_grid.is_none();
+            let records = &mut self.filter_records;
+            let cdef_skip_grid = if core.cdef_params.as_ref().is_some_and(|c| c.cdef_on_skip_txfm_frame_enable == Some(false)) {
+                let (grid, tx) = super::derive_cdef_skip_grid(mi_rows, mi_cols, &records.tx_skip_records, core::mem::take(&mut records.cdef_skip_grid_values), lr.then(|| core::mem::take(&mut records.tx_skip_grid_values))).map_err(|_| lr_pipeline_state_error())?;
+                if tx.is_some() { self.tx_skip_grid = tx; }
+                Some(grid)
+            } else {
+                if lr { self.tx_skip_grid = Some(super::derive_wienerns_lr_tx_skip_grid_reusing(mi_rows, mi_cols, &records.tx_skip_records, core::mem::take(&mut records.tx_skip_grid_values)).map_err(|_| lr_pipeline_state_error())?); }
+                None
+            };
             let cdef_strengths = crate::filters::cdef::cdef_frame_strengths(&core, &mut self.filter_records.cdef_strengths).map(|()| core::mem::take(&mut self.filter_records.cdef_strengths));
             let mut s = core::mem::take(&mut self.filter_records.stripes);
             crate::filters::gdf::stripe_ranges_into(&core, self.luma_height, &mut s.ranges)?;
