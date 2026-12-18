@@ -29,7 +29,8 @@ use crate::motion_search::MotionSearch;
 use crate::preset::PresetParams;
 use crate::rd::coeff_rate::RateSink;
 use crate::rd::partition::{
-    PartitionMemo, PartitionSearch, first_pass_levels, search_guided_with_memo,
+    PartitionMemo, PartitionSearch, first_pass_intra_levels, first_pass_levels,
+    search_guided_with_memo,
 };
 use crate::rd::stages::{CandidateClass, StageLimits};
 use crate::rd::{Bits, Lambda, RdCost};
@@ -1970,7 +1971,9 @@ pub(crate) fn quadrant_sse(
 /// The partition tree of the superblock at `root`, searched with `preset`
 /// at `lambda`. With `preset.pd_window`, a superblock of an inter frame
 /// with lookahead motion `open_loop` searches only the partitions near the
-/// levels of [`first_pass_levels`]; intra frames search every partition.
+/// levels of [`first_pass_levels`]; with `preset.fast_partition`, frames
+/// without lookahead motion also guide the search through
+/// [`first_pass_intra_levels`].
 pub(crate) fn two_pass_partition(
     syntax: &mut IntraTileSyntax,
     coder: &mut SourceResidualCoder<'_>,
@@ -1981,18 +1984,31 @@ pub(crate) fn two_pass_partition(
     if syntax.leaf_segment_forces_globalmv() {
         return crate::segmentation::forced_globalmv_tree(syntax, root, preset);
     }
-    let levels = motion
-        .filter(|_| preset.pd_window.at(coder.context) != u8::MAX)
-        .and_then(|_| {
-            let (w, _) = root.dimensions().ok()?;
+    let fast_part = preset.fast_partition.at(coder.context);
+    let levels = if preset.pd_window.at(coder.context) != u8::MAX || fast_part >= 3 {
+        root.dimensions().ok().and_then(|(w, _)| {
             let depth = u32::from(coder.bit_depth.bits()) - 8;
-            first_pass_levels(
-                open_loop,
-                (root.col4() * 4, root.row4() * 4, w),
-                (lambda, depth),
-                (preset, coder.context),
-            )
-        });
+            let rect = (root.col4() * 4, root.row4() * 4, w);
+            let inter = motion.and_then(|_| {
+                first_pass_levels(open_loop, rect, (lambda, depth), (preset, coder.context))
+            });
+            inter.or_else(|| {
+                (fast_part > 0)
+                    .then(|| {
+                        let (luma, stride, _, _) = coder.source.luma();
+                        first_pass_intra_levels(
+                            (luma, stride),
+                            rect,
+                            (lambda, depth),
+                            (preset, coder.context),
+                        )
+                    })
+                    .flatten()
+            })
+        })
+    } else {
+        None
+    };
     #[cfg(test)]
     PD0_PASSES.set(PD0_PASSES.get() + usize::from(levels.is_some()));
     let mut scratch = core::mem::take(&mut coder.trial_scratch);
