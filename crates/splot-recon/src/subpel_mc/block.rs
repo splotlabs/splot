@@ -236,7 +236,6 @@ pub(super) const fn reach(w: usize) -> usize {
 
 pub(super) const fn stage_len(rows: usize, w: usize, vertical: Option<&Taps>) -> usize {
     match vertical {
-        Some(_) if w <= 4 => rows.div_ceil(2) * 8,
         Some(_) => rows * w.next_multiple_of(8),
         None => 0,
     }
@@ -690,12 +689,9 @@ pub(super) fn with_stage<R>(
     match scratch.and_then(|scratch| scratch.get_mut(..len)) {
         Some(stage) => f(stage),
         None if len == 0 => f(&mut []),
-        None if len <= PUT_STAGE => f(&mut [0; PUT_STAGE][..len]),
         None => with_subpel_intermediate(len, f),
     }
 }
-
-const PUT_STAGE: usize = 23 * 16 + 64;
 
 pub(super) fn kernels<T: Sample>(
     backend: splot_core::simd::SimdBackend,
@@ -705,10 +701,68 @@ pub(super) fn kernels<T: Sample>(
 ) {
     if super::eight_bit::predict(backend, block, sink)
         || super::sixteen_bit::predict(backend, block, sink)
+        || (block.w == 2 && two_columns(backend, block, sink))
     {
         return;
     }
     portable(backend, block, sink, scratch);
+}
+
+#[inline(never)]
+fn two_columns<T: Sample>(
+    backend: splot_core::simd::SimdBackend,
+    block: &Block<'_, T>,
+    sink: &mut Sink<'_>,
+) -> bool {
+    (0..block.h).step_by(16).all(|top| {
+        let band = &Block {
+            origin: block.start(top),
+            w: 4,
+            h: (block.h - top).min(16),
+            ..*block
+        };
+        let rows = (top, band.h);
+        match sink {
+            Sink::Put { output, stride } => keep_two(output, *stride, rows, |output| {
+                kernels(backend, band, &mut Sink::Put { output, stride: 4 }, None);
+            }),
+            Sink::PutWide {
+                output,
+                stride,
+                max,
+            } => {
+                let max = *max;
+                keep_two(output, *stride, rows, |output| {
+                    let sink = &mut Sink::PutWide {
+                        output,
+                        stride: 4,
+                        max,
+                    };
+                    kernels(backend, band, sink, None);
+                })
+            }
+            _ => false,
+        }
+    })
+}
+
+fn keep_two<P: Copy + Default>(
+    output: &mut [P],
+    stride: usize,
+    (top, h): (usize, usize),
+    put: impl FnOnce(&mut [P]),
+) -> bool {
+    let mut staged = [P::default(); 64];
+    put(&mut staged[..4 * h]);
+    let Some((body, last)) = super::rows::rows_mut(output, top * stride, stride, 2, h) else {
+        return false;
+    };
+    for (row, lanes) in body.chain([last]).zip(staged.as_chunks::<4>().0) {
+        if let Some(slot) = row.first_chunk_mut::<2>() {
+            *slot = [lanes[0], lanes[1]];
+        }
+    }
+    true
 }
 
 #[cold]

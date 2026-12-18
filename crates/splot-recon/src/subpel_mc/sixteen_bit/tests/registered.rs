@@ -59,7 +59,7 @@ fn kernel_timing_word_interpolation() {
             &format!("subpel.word.predict-staged.{isa}"),
             &format!("subpel.word.compound-u16.{isa}"),
         ],
-        |blk, sk| portable::predict_staged(backend, blk, sk),
+        |blk, sk| crate::subpel_mc::block::portable(backend, blk, sk, None),
         |blks, out, st, stg| {
             portable::compound_u16(backend, blks, i32::from(WEIGHT), MAX, stg, out, st);
         },

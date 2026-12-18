@@ -188,6 +188,20 @@ fn subpel_tables_single_ref_and_scaled_match_scalar_oracle() {
                 );
             }
         }
+        let narrow = [2, 4].map(|w| [2, 4, 6, 8, 16, 34].map(|h| (w, h)));
+        for (case, &(w, h)) in narrow.iter().flatten().enumerate() {
+            let mut prm = full_pel_params(FILTERS[case % 4], w, h, 0, 0, 32, 32);
+            [prm.start_x, prm.start_y] = [0; 2].map(|_| ((lcg(&mut state) % 640) as i32 - 64) << 6);
+            let mut put = vec![0u8; (w + 1) * h];
+            strided_into(crate::test_backend(), &v8, &prm, &mut put, w + 1).unwrap();
+            let want = reference_subpel(&w8, 32, 32, &prm);
+            for (row, want) in put.chunks(w + 1).zip(want.chunks(w)) {
+                assert!(row.iter().zip(want).all(|(&a, &b)| u16::from(a) == b));
+            }
+            prm.bit_depth = BitDepth::Ten;
+            let want = reference_subpel(&s16, 32, 32, &prm);
+            assert_eq!(pred_block(&v16, &prm).unwrap(), want);
+        }
         for (w, h) in [(9, 1), (20, 3), (21, 5)] {
             let prm = SubpelPredictParams {
                 interp: InterpolationFilter::EightTapSharp,
@@ -338,6 +352,9 @@ fn compound_and_validation_match_oracle() {
     for (bw, bh) in [
         (1, 1),
         (4, 4),
+        (4, 2),
+        (4, 6),
+        (4, 16),
         (5, 7),
         (8, 8),
         (15, 2),
