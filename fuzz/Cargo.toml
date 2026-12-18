@@ -192,4 +192,5 @@ doc = false
 bench = false
 
 [profile.release]
+incremental = true
 debug = 1
