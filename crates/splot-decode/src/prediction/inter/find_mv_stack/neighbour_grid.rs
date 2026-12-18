@@ -877,23 +877,22 @@ impl NeighbourMvGrid {
             return;
         }
         let [splat0, splat1] = &values.splat_warp;
-        let model_bits = NeighbourFlags::flag(splat0.is_some(), LeafRecord::SPLAT0)
-            | NeighbourFlags::flag(splat1.is_some(), LeafRecord::SPLAT1);
-        let models = if model_bits != 0 {
+        let mut model_bits = 0;
+        let models = if splat0.is_none() && splat1.is_none() {
+            0
+        } else {
             let base = self.planes.models.len();
-            let needed = model_bits.count_ones() as usize;
-            if base
-                .checked_add(needed)
-                .is_none_or(|end| end > LeafRecord::MAX_MODELS + 1)
-            {
+            let needed = usize::from(splat0.is_some()) + usize::from(splat1.is_some());
+            if base > LeafRecord::MAX_MODELS + 1 - needed {
                 return;
             }
-            for params in values.splat_warp.iter().flatten() {
-                self.planes.models.push(*params);
+            for (bit, model) in [(LeafRecord::SPLAT0, splat0), (LeafRecord::SPLAT1, splat1)] {
+                if let Some(params) = model {
+                    self.planes.models.push(*params);
+                    model_bits |= bit;
+                }
             }
             base
-        } else {
-            0
         };
         let byte7 = NeighbourFlags::PRESENT
             | NeighbourFlags::RESOLVED
