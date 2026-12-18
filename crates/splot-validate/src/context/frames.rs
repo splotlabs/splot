@@ -42,11 +42,11 @@ impl ValidatorContext {
         if let Some(act) = self.parser.sequence(x, sid) {
             if act.offset.is_none()
                 && let ExternalHlsMode::Objects(objs) = &opt.external_hls
-                && let Some(external) = objs.sequences.get(&(x, sid))
+                && let Some(ext) = objs.sequences.get(&(x, sid))
             {
                 self.seq_fps
                     .entry((x, sid))
-                    .or_insert((external.fingerprint, self.cvs.tu_index));
+                    .or_insert((ext.fingerprint, self.cvs.tu_index));
             }
             self.confirmed_limits[xi] = Some((
                 act.header.general.max_tlayer_id,
@@ -64,8 +64,7 @@ impl ValidatorContext {
         }
         self.check_monotonic_order(x, off, opt, rep);
         self.check_seq_delay_sum(x, off, opt, rep);
-        let core = frame.core();
-        self.apply_qm_reset(obu, first_pic, Some(sid), core);
+        self.apply_qm_reset(obu, first_pic, Some(sid), frame.core());
         let (Some(parsed), Some(seq)) = (&frame.header, self.parser.sequence(x, sid)) else {
             return;
         };
@@ -223,7 +222,13 @@ fn frame_core_checks(
                 TileParamsErrorKind::TileColsOutOfRange => "frame-header/tile-cols-out-of-range",
                 TileParamsErrorKind::TileRowsOutOfRange => "frame-header/tile-rows-out-of-range",
             };
-            rep.err(rule, "6.17.7.2", off, kind.to_string());
+            rep.push_at(
+                crate::diagnostic::Severity::Error,
+                rule,
+                "6.17.7.2",
+                off,
+                kind.to_string(),
+            );
             return (None, 0);
         }
         Err(_) => return (None, 0),
@@ -362,11 +367,11 @@ fn record_first_fh(
     }
     let (layout, tsb) = (TileGroupLayout::from(ti), ti.tile_size_bytes);
     if let Some(ex) = slot.as_mut() {
-        if ex.1.record_into(&mut r, c.consumed_bits).is_err() {
-            ex.0 = false;
+        ex.0 = ex.1.record_into(&mut r, c.consumed_bits).is_ok();
+        if !ex.0 {
             return false;
         }
-        (ex.0, ex.2, ex.3) = (true, layout, tsb);
+        (ex.2, ex.3) = (layout, tsb);
     } else {
         *slot = Some((
             true,

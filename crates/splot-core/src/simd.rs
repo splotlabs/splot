@@ -377,34 +377,25 @@ fn cached_level() -> Level {
     *CACHED_LEVEL.get_or_init(Level::new)
 }
 fn capabilities_from_level(level: Level) -> CpuCapabilities {
+    let mut c = CpuCapabilities {
+        sse2: false,
+        avx2: false,
+        avx512: false,
+        neon: false,
+    };
     #[cfg(target_arch = "x86_64")]
     {
-        CpuCapabilities {
-            sse2: !STATIC_AVX2 && level.as_sse2().is_some(),
-            avx2: level.as_avx2().is_some(),
-            avx512: level.as_avx512().is_some(),
-            neon: false,
-        }
+        c.sse2 = !STATIC_AVX2 && level.as_sse2().is_some();
+        c.avx2 = level.as_avx2().is_some();
+        c.avx512 = level.as_avx512().is_some();
     }
     #[cfg(target_arch = "aarch64")]
     {
-        CpuCapabilities {
-            sse2: false,
-            avx2: false,
-            avx512: false,
-            neon: level.as_neon().is_some(),
-        }
+        c.neon = level.as_neon().is_some();
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        let _ = level;
-        CpuCapabilities {
-            sse2: false,
-            avx2: false,
-            avx512: false,
-            neon: false,
-        }
-    }
+    let _ = level;
+    c
 }
 /// Returns the process-cached host SIMD capability set.
 pub fn detect_capabilities() -> CpuCapabilities {
@@ -418,40 +409,25 @@ fn select_policy_kind(
         requested: policy,
         capabilities: caps,
     };
+    let pick = |ok: bool, kind| ok.then_some(kind).ok_or_else(err);
     #[cfg(target_arch = "x86_64")]
-    {
-        match policy {
-            SimdPolicy::Auto if caps.avx512_qualified_for_auto() => Ok(SelectedBackend::Avx512),
-            SimdPolicy::Auto if caps.avx2 => Ok(SelectedBackend::Avx2),
-            SimdPolicy::Auto | SimdPolicy::Sse2 => caps
-                .has_sse2()
-                .then_some(SelectedBackend::Sse2)
-                .ok_or_else(err),
-            SimdPolicy::Avx2 => caps.avx2.then_some(SelectedBackend::Avx2).ok_or_else(err),
-            SimdPolicy::Avx512 => caps
-                .avx512
-                .then_some(SelectedBackend::Avx512)
-                .ok_or_else(err),
-            SimdPolicy::Neon => Err(err()),
-        }
+    match policy {
+        SimdPolicy::Auto if caps.avx512_qualified_for_auto() => Ok(SelectedBackend::Avx512),
+        SimdPolicy::Auto if caps.avx2 => Ok(SelectedBackend::Avx2),
+        SimdPolicy::Auto | SimdPolicy::Sse2 => pick(caps.has_sse2(), SelectedBackend::Sse2),
+        SimdPolicy::Avx2 => pick(caps.avx2, SelectedBackend::Avx2),
+        SimdPolicy::Avx512 => pick(caps.avx512, SelectedBackend::Avx512),
+        SimdPolicy::Neon => Err(err()),
     }
     #[cfg(target_arch = "aarch64")]
-    {
-        match policy {
-            SimdPolicy::Auto | SimdPolicy::Neon => {
-                caps.neon.then_some(SelectedBackend::Neon).ok_or_else(err)
-            }
-            SimdPolicy::Sse2 | SimdPolicy::Avx2 | SimdPolicy::Avx512 => Err(err()),
-        }
+    match policy {
+        SimdPolicy::Auto | SimdPolicy::Neon => pick(caps.neon, SelectedBackend::Neon),
+        _ => Err(err()),
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        match policy {
-            SimdPolicy::Auto => Ok(SelectedBackend::Fallback),
-            SimdPolicy::Sse2 | SimdPolicy::Avx2 | SimdPolicy::Avx512 | SimdPolicy::Neon => {
-                Err(err())
-            }
-        }
+    match policy {
+        SimdPolicy::Auto => Ok(SelectedBackend::Fallback),
+        _ => Err(err()),
     }
 }
 /// Validates and resolves `policy` against cached host SIMD capabilities.
@@ -488,7 +464,7 @@ pub fn resolve_backend(policy: SimdPolicy) -> Result<ResolvedBackend, Unsupporte
                 })
                 .ok_or_else(err)
         }
-        SelectedBackend::Neon | SelectedBackend::Fallback => Err(err()),
+        _ => Err(err()),
     }
     #[cfg(target_arch = "aarch64")]
     match selected {

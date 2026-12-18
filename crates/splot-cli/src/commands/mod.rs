@@ -3,6 +3,9 @@
 
 //! CLI subcommand implementations and shared helpers.
 
+macro_rules! ser_kv { ($m:ident; $($k:literal => $v:expr),* $(,)?) => { $($m.serialize_entry($k, &$v)?;)* }; }
+macro_rules! ser_opt { ($m:ident; $($k:literal => $v:expr),* $(,)?) => { $(if let Some(ref v) = $v { $m.serialize_entry($k, v)?; })* }; }
+
 mod atlas;
 pub(crate) mod compose;
 pub(crate) mod decode;

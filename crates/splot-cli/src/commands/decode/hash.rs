@@ -32,14 +32,7 @@ struct HashEntry<'a>(&'a str);
 impl Serialize for HashEntry<'_> {
     fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
         let mut m = ser.serialize_map(Some(4))?;
-        for (k, v) in [
-            ("variant", VARIANT),
-            ("algorithm_id", ALGORITHM),
-            ("byte_stream_id", BYTE_STREAM),
-            ("digest_hex", self.0),
-        ] {
-            m.serialize_entry(k, v)?;
-        }
+        ser_kv!(m; "variant" => VARIANT, "algorithm_id" => ALGORITHM, "byte_stream_id" => BYTE_STREAM, "digest_hex" => self.0);
         m.end()
     }
 }
@@ -48,31 +41,11 @@ struct HashFrame<'a>(&'a DecodeFrameSummary<String>);
 impl Serialize for HashFrame<'_> {
     fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
         let (f, mut m) = (self.0, ser.serialize_map(None)?);
-        m.serialize_entry("output_index", &f.output_index)?;
-        for (k, v) in [
-            ("visible_luma_left", f.visible_luma_left),
-            ("visible_luma_top", f.visible_luma_top),
-            ("visible_luma_width", f.visible_luma_width),
-            ("visible_luma_height", f.visible_luma_height),
-        ] {
-            m.serialize_entry(k, &v)?;
-        }
-        for (k, v) in [
-            ("chroma_left", f.chroma_left),
-            ("chroma_top", f.chroma_top),
-            ("chroma_width", f.chroma_width),
-            ("chroma_height", f.chroma_height),
-        ] {
-            if let Some(v) = v {
-                m.serialize_entry(k, &v)?;
-            }
-        }
-        m.serialize_entry("bit_depth", &f.bit_depth)?;
-        m.serialize_entry("pixel_format", f.pixel_format.as_str())?;
-        if let Some(a) = PictureAtlasView::of(f) {
-            m.serialize_entry("atlas", &a)?;
-        }
-        m.serialize_entry("hashes", &[HashEntry(&f.value)])?;
+        ser_kv!(m; "output_index" => f.output_index, "visible_luma_left" => f.visible_luma_left, "visible_luma_top" => f.visible_luma_top, "visible_luma_width" => f.visible_luma_width, "visible_luma_height" => f.visible_luma_height);
+        ser_opt!(m; "chroma_left" => f.chroma_left, "chroma_top" => f.chroma_top, "chroma_width" => f.chroma_width, "chroma_height" => f.chroma_height);
+        ser_kv!(m; "bit_depth" => f.bit_depth, "pixel_format" => f.pixel_format.as_str());
+        ser_opt!(m; "atlas" => PictureAtlasView::of(f));
+        ser_kv!(m; "hashes" => [HashEntry(&f.value)]);
         m.end()
     }
 }
@@ -81,12 +54,7 @@ struct HashReport<'a>(&'a DecodeFrameReport<String>);
 impl Serialize for HashReport<'_> {
     fn serialize<S: Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
         let mut m = ser.serialize_map(Some(5))?;
-        m.serialize_entry("contract_id", "splot.decode.hash_report")?;
-        m.serialize_entry("contract_version", &1u32)?;
-        m.serialize_entry("selected_output_variants", &[VARIANT])?;
-        m.serialize_entry("selected_thread_policy", &self.0.threads.to_string())?;
-        let frames: Vec<_> = self.0.frames.iter().map(HashFrame).collect();
-        m.serialize_entry("frames", &frames)?;
+        ser_kv!(m; "contract_id" => "splot.decode.hash_report", "contract_version" => 1u32, "selected_output_variants" => [VARIANT], "selected_thread_policy" => self.0.threads.to_string(), "frames" => self.0.frames.iter().map(HashFrame).collect::<Vec<_>>());
         m.end()
     }
 }
