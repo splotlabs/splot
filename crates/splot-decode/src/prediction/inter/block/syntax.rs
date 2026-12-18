@@ -126,36 +126,18 @@ mod tests {
     }
 
     #[test]
-    fn drl_idx_from_skips_prefix_indices() {
-        let payload = encode_drl_symbols(&[(2, 0)]);
-        let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-        let mut symbols = symbol_decoder(&payload, TILE_OFFSET, CdfUpdateMode::Enabled);
+    fn drl_idx_from_handles_prefix_skip_continuation_and_cap() {
+        type Case<'a> = (&'a [(usize, u8)], usize, usize);
+        let cases: &[Case<'_>] = &[(&[(2, 0)], 2, 2), (&[(1, 1), (2, 0)], 1, 2), (&[], 4, 4)];
+        for &(sequence, start_idx, expected) in cases {
+            let payload = encode_drl_symbols(sequence);
+            let mut tile = FrameCdfSubset::from_defaults().tile_copy();
+            let mut symbols = symbol_decoder(&payload, TILE_OFFSET, CdfUpdateMode::Enabled);
 
-        let idx = read_drl_idx_from(&mut tile, &mut symbols, 0, 3, 2);
+            let idx = read_drl_idx_from(&mut tile, &mut symbols, 0, 3, start_idx);
 
-        assert_eq!(idx, 2);
-    }
-
-    #[test]
-    fn drl_idx_from_continues_after_one_symbol() {
-        let payload = encode_drl_symbols(&[(1, 1), (2, 0)]);
-        let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-        let mut symbols = symbol_decoder(&payload, TILE_OFFSET, CdfUpdateMode::Enabled);
-
-        let idx = read_drl_idx_from(&mut tile, &mut symbols, 0, 3, 1);
-
-        assert_eq!(idx, 2);
-    }
-
-    #[test]
-    fn drl_idx_from_at_cap_reads_no_symbol() {
-        let payload = encode_drl_symbols(&[]);
-        let mut tile = FrameCdfSubset::from_defaults().tile_copy();
-        let mut symbols = symbol_decoder(&payload, TILE_OFFSET, CdfUpdateMode::Enabled);
-
-        let idx = read_drl_idx_from(&mut tile, &mut symbols, 0, 3, 4);
-
-        assert_eq!(idx, 4);
+            assert_eq!(idx, expected);
+        }
     }
 
     fn assert_drl_reader(

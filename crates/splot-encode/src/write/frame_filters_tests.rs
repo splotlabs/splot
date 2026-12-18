@@ -11,7 +11,19 @@ use splot_core::headers::sequence::{SequenceHeaderId, SuperblockSize};
 use splot_core::hls::MfhId;
 
 use crate::write::test_bits::Bits;
-use crate::write::test_support::{base_geometry, base_seq};
+use crate::write::test_support::base_seq;
+
+fn single_tile_geometry(mi_cols: u32, mi_rows: u32) -> GdfGeometry<'static> {
+    GdfGeometry {
+        sb_size: SuperblockSize::Block128x128,
+        mi_cols,
+        mi_rows,
+        tile_cols: 1,
+        tile_rows: 1,
+        mi_col_starts: &[0],
+        mi_row_starts: &[0],
+    }
+}
 fn base_filter() -> SequenceHeader {
     let mut seq = base_seq();
     let f = seq.filter.as_mut().unwrap();
@@ -173,15 +185,7 @@ fn cdef_and_gdf_round_trip_and_rejects() {
     };
     let mut w = BitWriter::new();
     assert!(write_cdef_params(&mut w, &bad_cdef, true, &seq).is_err() && w.bit_len() == 0);
-    let geom = GdfGeometry {
-        sb_size: SuperblockSize::Block128x128,
-        mi_cols: 32,
-        mi_rows: 32,
-        tile_cols: 1,
-        tile_rows: 1,
-        mi_col_starts: &[0],
-        mi_row_starts: &[0],
-    };
+    let geom = single_tile_geometry(32, 32);
     let mut b = Bits::default();
     b.bit(1);
     b.f(0, 2);
@@ -201,7 +205,7 @@ fn cdef_and_gdf_round_trip_and_rejects() {
     };
     let mut w = BitWriter::new();
     assert!(
-        write_gdf_params(&mut w, &bad_gdf, true, &seq, base_geometry()).is_err()
+        write_gdf_params(&mut w, &bad_gdf, true, &seq, single_tile_geometry(256, 256)).is_err()
             && w.bit_len() == 0
     );
 }

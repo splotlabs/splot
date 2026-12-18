@@ -8,6 +8,7 @@ use crate::headers::stream::{
     EncoderStreamParams, EncoderToolFlags, FrameTiles, build_encoder_sequence_header,
     build_hidden_key_frame_header, build_key_frame_header, encode_key_frame_temporal_unit,
 };
+use crate::headers::tests::TestRefSlots;
 use splot_core::annexb::parse_annex_b_obus_partial;
 use splot_core::headers::frame::{FrameSize, FrameType};
 use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
@@ -24,62 +25,8 @@ fn seq_params(width: u32, height: u32, tools: EncoderToolFlags) -> EncoderStream
     }
 }
 
-struct TestSlots {
-    valid: [bool; 8],
-    hints: [u32; 8],
-    widths: [u32; 8],
-    heights: [u32; 8],
-    base_q: [u32; 8],
-    shown: [bool; 8],
-    hidden: [bool; 8],
-    counters: [u32; 8],
-}
-
-impl TestSlots {
-    fn new() -> Self {
-        Self {
-            valid: [false; 8],
-            hints: [0; 8],
-            widths: [0; 8],
-            heights: [0; 8],
-            base_q: [80; 8],
-            shown: [true; 8],
-            hidden: [false; 8],
-            counters: [0; 8],
-        }
-    }
-
-    fn set(&mut self, slot: usize, hint: u32, width: u32, height: u32, counter: u32) {
-        self.valid[slot] = true;
-        self.hints[slot] = hint;
-        self.widths[slot] = width;
-        self.heights[slot] = height;
-        self.counters[slot] = counter;
-    }
-
-    fn view(&self) -> ReferenceHeaderState {
-        let mut state = ReferenceHeaderState::empty(8);
-        for i in 0..8 {
-            state.counters[i] = self.counters[i];
-            if self.valid[i] {
-                let mut facts = splot_core::headers::frame::RefSlotFacts::minimal(
-                    self.widths[i],
-                    self.heights[i],
-                    self.hints[i],
-                );
-                facts.base_q_idx = self.base_q[i];
-                facts.implicit_output_frame = self.hidden[i];
-                facts.immediate_output_frame = self.shown[i];
-                facts.frame_type = if self.hidden[i] {
-                    FrameType::Inter
-                } else {
-                    FrameType::Key
-                };
-                state.slots[i] = splot_core::headers::frame::RefSlotState::Valid(facts);
-            }
-        }
-        state
-    }
+fn new_slots() -> TestRefSlots {
+    TestRefSlots::empty(80)
 }
 
 #[test]
@@ -144,7 +91,7 @@ fn key_and_intra_only_headers_round_trip_frame_size_override() {
     assert_eq!(full.frame_size_override_flag, Some(false));
     assert_eq!(full.frame_size, Some(FrameSize::new(256, 192)));
 
-    let mut slots = TestSlots::new();
+    let mut slots = new_slots();
     slots.set(0, 0, 256, 192, 0);
     let refs = slots.view();
     let intra_only = build_intra_only_frame_header(
@@ -249,7 +196,7 @@ fn inter_frame_size_with_refs_hits_ref0_ref1_and_falls_back_to_explicit() {
     ))
     .unwrap();
     let view = seq.clone();
-    let mut slots = TestSlots::new();
+    let mut slots = new_slots();
     slots.set(0, 0, 120, 120, 0);
     slots.set(1, 1, 112, 112, 1);
     slots.set(2, 2, 104, 104, 2);
@@ -337,7 +284,7 @@ fn inter_frame_drops_references_outside_scale_bounds() {
     let seq =
         build_encoder_sequence_header(&seq_params(256, 192, EncoderToolFlags::default())).unwrap();
     let view = seq.clone();
-    let mut slots = TestSlots::new();
+    let mut slots = new_slots();
     slots.set(0, 0, 256, 192, 0);
     slots.set(1, 1, 160, 120, 1);
     let refs = slots.view();
@@ -361,7 +308,7 @@ fn inter_frame_drops_references_outside_scale_bounds() {
     let inter = hdr.core.inter.as_ref().unwrap();
     assert_eq!(inter.ref_frame_idx.as_slice(), &[1]);
 
-    let mut only_large = TestSlots::new();
+    let mut only_large = new_slots();
     only_large.set(0, 0, 256, 192, 0);
     assert!(
         build_inter_frame_header(
@@ -395,7 +342,7 @@ fn inter_frame_size_with_refs_skips_restricted_order_hint_reference() {
     ))
     .unwrap();
     let view = seq.clone();
-    let mut slots = TestSlots::new();
+    let mut slots = new_slots();
     slots.set(
         0,
         splot_core::headers::frame::RESTRICTED_ORDER_HINT,
@@ -424,7 +371,7 @@ fn inter_frame_size_with_refs_skips_restricted_order_hint_reference() {
     .unwrap();
     assert_eq!(restricted_hdr.core.frame_size, Some(FrameSize::new(80, 80)));
 
-    let mut normal_slots = TestSlots::new();
+    let mut normal_slots = new_slots();
     normal_slots.set(0, 0, 80, 80, 0);
     normal_slots.set(1, 1, 160, 160, 1);
     let normal_refs = normal_slots.view();
@@ -465,7 +412,7 @@ fn inter_frame_size_override_precedes_bru_syntax() {
     ))
     .unwrap();
     let view = seq.clone();
-    let mut slots = TestSlots::new();
+    let mut slots = new_slots();
     slots.set(0, 0, 160, 160, 0);
     let refs = slots.view();
     let hdr = build_inter_frame_header(

@@ -12,7 +12,7 @@ use fearless_simd::{
     Bytes as _, Simd, SimdBase, i16x16, i32x8, u8x16, u8x32, u16x8, u16x16, u32x8,
 };
 
-use crate::{BitDepth, IntraRectBlockSize, ReconError, ReconSample, Result};
+use crate::{BitDepth, IntraRectBlockSize, ReconSample, Result};
 use splot_core::simd::SimdBackend;
 
 const DIP_FEATURE_COUNT: usize = 11;
@@ -54,9 +54,7 @@ pub fn predict_intra_dip_rect_into_with<T: ReconSample>(
     validate_sample_type::<T>(bit_depth)?;
     let rows = DIP_ROW_WEIGHTS[usize::from(dip_transpose)]
         .get(dip_mode)
-        .ok_or(ReconError::InvalidParameter {
-            context: "UnsupportedIntraDipMode",
-        })?;
+        .ok_or(crate::error::param_err("UnsupportedIntraDipMode"))?;
     let extended = |edge: &[T], len: usize| edge.len().clamp(len, len + (len >> 2));
     validate_intra_edge_samples(edges.left, extended(edges.left, size.height()), bit_depth)?;
     validate_intra_edge_samples(edges.above, extended(edges.above, size.width()), bit_depth)?;

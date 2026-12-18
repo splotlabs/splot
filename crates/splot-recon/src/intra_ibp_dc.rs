@@ -9,7 +9,7 @@ use crate::intra_dc_math::{
     IntraLaneSample, load_lanes, predict_intra_dc_rect_value_from_sums, store_lanes,
     validate_dc_edge, validate_output_shape, validate_sample_type,
 };
-use crate::{BitDepth, ReconError, ReconSample, Result};
+use crate::{BitDepth, ReconSample, Result};
 use fearless_simd::{Bytes, Simd, SimdBase, i16x16, u16x16, u32x8};
 use splot_core::simd::SimdBackend;
 
@@ -64,10 +64,7 @@ pub fn predict_intra_ibp_dc_rect_into_with<T: ReconSample>(
     }
     predict!(u8_slice, u8_slice_mut);
     predict!(u16_slice, u16_slice_mut);
-    Err(ReconError::SampleTypeUnsupportedBitDepth {
-        sample_type: T::TYPE_NAME,
-        bit_depth,
-    })
+    Err(crate::error::bad_depth::<T>(bit_depth))
 }
 
 #[derive(Clone, Copy)]

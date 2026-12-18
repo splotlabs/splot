@@ -309,19 +309,6 @@ test_fns! {
         MC_INSTALL_DEPTH.with(|d| assert_eq!(d.get(), 0));
         reset_tls();
 
-        let full = PlaneRect::new(0, 0, 8, 8).unwrap();
-        let (mut w8, mut s8) = (ws(8, 8), vec![7u16; 64]);
-        s8[63] = 256;
-        let e8 = CurrentFrameSurface::Frame(&mut w8).write_u16_rect_with(tb, P::Y, full, &s8, 8).unwrap_err();
-        assert!(matches!(e8, ReconError::SampleValueUnsupportedStorage { value: 256, .. }));
-        assert!(w8.rect_rows(P::Y, full).unwrap().flatten().all(|&s| s == 0));
-
-        let (mut w10, mut s10) = (workspace_for::<u16>(BD::Ten, PF::Yuv420, 8, 8), vec![900u16; 64]);
-        s10[63] = 1024;
-        let e10 = CurrentFrameSurface::Frame(&mut w10).write_u16_rect_with(tb, P::Y, full, &s10, 8).unwrap_err();
-        assert!(matches!(e10, ReconError::SampleOutOfRange { sample_index: 63, value: 1024, max: 1023, .. }));
-        assert!(w10.rect_rows(P::Y, full).unwrap().flatten().all(|&s| s == 0));
-
         let (r0, r1) = (pat_fmt(PF::Yuv420, 17, 15, 11), pat_fmt(PF::Yuv420, 17, 15, 71));
         let mut cb = comp0([&r0, &r1], rc(0, 0, 8, 8), CompoundBlend::default());
         cb.rect.chroma_luma_x = 16;

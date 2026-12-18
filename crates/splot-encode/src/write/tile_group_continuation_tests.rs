@@ -171,24 +171,22 @@ fn rejects_empty_frame_header_copy() {
     assert_eq!(writer.bit_len(), 0);
 }
 #[test]
-fn rejects_continuation_starting_at_tile_zero() {
+fn rejects_invalid_continuation_tile_numbers() {
     let recorded = recorded_header(0b1, 1);
-    let mut writer = BitWriter::new();
-    let err = continuation_error(&mut writer, Some(&recorded), true, 0, 0);
-    assert!(
-        matches!(err, WriteError::NonCanonicalTileGroup { what } if what == "continuation_tg_start_zero")
-    );
-    assert_eq!(writer.bit_len(), 0);
-}
-#[test]
-fn rejects_framing_tile_number_mismatch() {
-    let recorded = recorded_header(0b1, 1);
-    let mut writer = BitWriter::new();
-    let err = continuation_error(&mut writer, Some(&recorded), true, 1, 0);
-    assert!(
-        matches!(err, WriteError::NonCanonicalTileGroup { what } if what == "framing_tile_number")
-    );
-    assert_eq!(writer.bit_len(), 0);
+    for (tg_start, tile_num, expected_what) in [
+        (0, 0, "continuation_tg_start_zero"),
+        (1, 0, "framing_tile_number"),
+    ] {
+        let mut writer = BitWriter::new();
+        let err = continuation_error(&mut writer, Some(&recorded), true, tg_start, tile_num);
+        assert_eq!(
+            err,
+            WriteError::NonCanonicalTileGroup {
+                what: expected_what
+            }
+        );
+        assert_eq!(writer.bit_len(), 0);
+    }
 }
 #[test]
 fn rejects_framing_range_mismatch() {

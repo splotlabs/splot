@@ -493,8 +493,8 @@ test_fns! {
         let mut bank = RefMvBank::new();
         let mk = |n: i32| mv(n * 3, -n);
         for n in 1..=4 {
-            bank.update(0, None, mk(n), None, CWP_EQUAL, false);
-            bank.update(0, Some(1), mk(n), Some(mk(-n)), 10, false);
+            bank.update(0, None, mk(n), None, CWP_EQUAL);
+            bank.update(0, Some(1), mk(n), Some(mk(-n)), 10);
         }
         let warp_bank = WarpParamBank::new();
         for row in [8, 16] {

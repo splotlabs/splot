@@ -6,6 +6,7 @@
 //! and multi-frame header builders (§ 5.4.1, § 5.7, § 5.18.2).
 
 use super::*;
+use crate::headers::tests::TestRefSlots;
 use crate::headers::{
     EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, KeyFrameTxParams,
     build_encoder_sequence_header, build_key_frame_header, encode_key_frame_temporal_unit,
@@ -31,59 +32,17 @@ fn stream_params(seq_header_id: u8) -> EncoderStreamParams {
     }
 }
 
-struct TwoFrameRefs {
-    valid: [bool; 8],
-    hints: [u32; 8],
-    widths: [u32; 8],
-    heights: [u32; 8],
-    base_q: [u32; 8],
-    shown: [bool; 8],
-    hidden: [bool; 8],
-    counters: [u32; 8],
-}
-
-impl TwoFrameRefs {
-    fn new() -> Self {
-        Self {
-            valid: [true, true, false, false, false, false, false, false],
-            hints: [0, 2, 0, 0, 0, 0, 0, 0],
-            widths: [64; 8],
-            heights: [64; 8],
-            base_q: [60; 8],
-            shown: [true, true, false, false, false, false, false, false],
-            hidden: [false; 8],
-            counters: [1, 2, 0, 0, 0, 0, 0, 0],
-        }
-    }
-
-    fn view(&self) -> ReferenceHeaderState {
-        let mut state = ReferenceHeaderState::empty(8);
-        for i in 0..8 {
-            state.counters[i] = self.counters[i];
-            if self.valid[i] {
-                let mut facts = splot_core::headers::frame::RefSlotFacts::minimal(
-                    self.widths[i],
-                    self.heights[i],
-                    self.hints[i],
-                );
-                facts.base_q_idx = self.base_q[i];
-                facts.implicit_output_frame = self.hidden[i];
-                facts.immediate_output_frame = self.shown[i];
-                facts.frame_type = if self.hidden[i] {
-                    FrameType::Inter
-                } else {
-                    FrameType::Key
-                };
-                state.slots[i] = splot_core::headers::frame::RefSlotState::Valid(facts);
-            }
-        }
-        state
-    }
+fn two_frame_refs() -> TestRefSlots {
+    let mut s = TestRefSlots::empty(60);
+    s.shown = [true, true, false, false, false, false, false, false];
+    s.set(0, 0, 64, 64, 1);
+    s.set(1, 2, 64, 64, 2);
+    s
 }
 
 #[test]
 fn seq_header_id_round_trips_across_all_frame_and_mfh_builders() {
-    let slot_state = TwoFrameRefs::new();
+    let slot_state = two_frame_refs();
     let refs = slot_state.view();
 
     for id in [0u8, 1, 7, (MAX_SEQ_NUM - 1) as u8] {

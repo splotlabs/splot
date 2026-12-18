@@ -37,30 +37,29 @@ impl Parameters {
             .try_fold(u128::from(self.time_scale), |a, b| {
                 least_common_multiple(a, u128::from(b))
             })?;
-        let ticks_per_bit = scale / u128::from(self.bit_rate);
-        let unit = scale / u128::from(self.time_scale);
+        let (ticks_per_bit, unit) = (
+            scale / u128::from(self.bit_rate),
+            scale / u128::from(self.time_scale),
+        );
         let tick = advance(0, self.decode_tick.into(), unit)?;
         let delay = advance(0, self.decoder_delay.into(), scale / 90_000)?;
         let both = advance(delay, self.encoder_delay.into(), scale / 90_000)?;
-        let mut points = Vec::with_capacity(groups.len() * 5);
-        let mut rap = delay;
-        let mut last = 0;
-        let mut previous = None;
-        let mut first_output = None;
-        for (i, group) in groups.iter().enumerate() {
+        let (mut points, mut rap, mut last, mut previous, mut first_output) =
+            (Vec::with_capacity(groups.len() * 5), delay, 0, None, None);
+        for (i, g) in groups.iter().enumerate() {
             let scheduled = if i == 0 {
                 delay
             } else {
-                advance(rap, group.removal_time.into(), tick)?
+                advance(rap, g.removal_time.into(), tick)?
             };
-            if previous.is_some_and(|time| scheduled <= time) {
+            if previous.is_some_and(|t| scheduled <= t) {
                 return Err(InvalidOrder);
             }
-            if group.random_access {
+            if g.random_access {
                 rap = scheduled;
             }
             let first = last.max(scheduled.saturating_sub(both));
-            last = advance(first, group.coded_bits.into(), ticks_per_bit)?;
+            last = advance(first, g.coded_bits.into(), ticks_per_bit)?;
             let mut add = |time, kind| {
                 points.push(Point {
                     time,
@@ -81,7 +80,7 @@ impl Parameters {
             if i == usize::from(self.initial_display_delay_minus_1) {
                 first_output = Some(advance(
                     removal,
-                    group.luma_samples.into(),
+                    g.luma_samples.into(),
                     scale / u128::from(self.decode_rate),
                 )?);
             }
@@ -99,25 +98,26 @@ impl Parameters {
             });
         }
         points.sort_unstable();
-        let mut events = Vec::with_capacity(points.len());
-        let mut filling = false;
-        let mut prior = 0;
-        let mut level = 0_u128;
-        for Point { time, kind, group } in points {
+        let (mut events, mut filling, mut prior, mut level) =
+            (Vec::with_capacity(points.len()), false, 0, 0_u128);
+        for Point {
+            time,
+            mut kind,
+            group,
+        } in points
+        {
             if filling {
                 level = level.checked_add(time - prior).ok_or(Arithmetic)?;
             }
             let before = level;
-            let mut kind = kind;
             match kind {
                 EventKind::FirstBit => filling = true,
                 EventKind::LastBit => filling = false,
                 EventKind::Removal => {
                     let amount = advance(0, groups[group].coded_bits.into(), ticks_per_bit)?;
-                    if let Some(after) = level.checked_sub(amount) {
-                        level = after;
-                    } else {
-                        kind = EventKind::Underflow;
+                    match level.checked_sub(amount) {
+                        Some(after) => level = after,
+                        None => kind = EventKind::Underflow,
                     }
                 }
                 EventKind::Output | EventKind::Deferred | EventKind::Underflow => {}

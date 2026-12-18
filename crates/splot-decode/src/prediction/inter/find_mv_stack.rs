@@ -39,13 +39,11 @@ impl<T: Default, const N: usize> FixedStack<T, N> {
         stack
     }
 }
-
 impl<T: Default, const N: usize> Default for FixedStack<T, N> {
     fn default() -> Self {
         Self::new()
     }
 }
-
 impl<T: Copy, const N: usize> FixedStack<T, N> {
     /// An empty stack whose unused slots hold `fill`.
     pub const fn filled(fill: T) -> Self {
@@ -55,7 +53,6 @@ impl<T: Copy, const N: usize> FixedStack<T, N> {
         }
     }
 }
-
 impl<T, const N: usize> FixedStack<T, N> {
     pub fn try_push(&mut self, entry: T) -> bool {
         let Some(slot) = self.entries.get_mut(self.len) else {
@@ -65,22 +62,13 @@ impl<T, const N: usize> FixedStack<T, N> {
         self.len += 1;
         true
     }
-
-    fn swap_to_front(&mut self, index: usize) {
-        if index < self.len {
-            self.entries.swap(0, index);
-        }
-    }
 }
-
 impl<T, const N: usize> core::ops::Deref for FixedStack<T, N> {
     type Target = [T];
-
     fn deref(&self) -> &Self::Target {
         &self.entries[..self.len]
     }
 }
-
 impl<T, const N: usize> core::ops::DerefMut for FixedStack<T, N> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.entries[..self.len]
@@ -223,10 +211,6 @@ fn probed_leaf<'g>(
     (!far || beside().is_some_and(|near| near.base_c != leaf.base_c)).then_some(leaf)
 }
 
-fn matches_block_ref(cell: NeighbourFlags, block: &MvBlockContext) -> bool {
-    neighbour_matches_ref(cell, block.ref_frame0)
-}
-
 fn neighbour_matches_ref(cell: NeighbourFlags, ref_frame: i8) -> bool {
     cell.is_inter() && (cell.ref_frame0() == ref_frame || cell.ref_frame1() == Some(ref_frame))
 }
@@ -239,25 +223,25 @@ fn mode_ctx_match_newmv(
     if !cell.is_inter() {
         return None;
     }
-    let Some(block_ref1) = block.ref_frame1 else {
-        if cell.ref_frame0() == block.ref_frame0 {
-            return Some(cell.newmv_for_list0());
-        }
-        if cell.ref_frame1() == Some(block.ref_frame0) {
-            return Some(cell.newmv_for_list1());
-        }
-        return None;
+    let Some(ref1) = block.ref_frame1 else {
+        return if cell.ref_frame0() == block.ref_frame0 {
+            Some(cell.newmv_for_list0())
+        } else if cell.ref_frame1() == Some(block.ref_frame0) {
+            Some(cell.newmv_for_list1())
+        } else {
+            None
+        };
     };
     if cell.ref_frame0() == TIP_REF_FRAME
         && cell.ref_frame1().is_none()
-        && tip_ref_pair == Some((block.ref_frame0, block_ref1))
+        && tip_ref_pair == Some((block.ref_frame0, ref1))
     {
-        return Some(cell.newmv_for_list0());
+        Some(cell.newmv_for_list0())
+    } else if cell.ref_frame0() == block.ref_frame0 && cell.ref_frame1() == Some(ref1) {
+        Some(cell.newmv_for_list0() || cell.newmv_for_list1())
+    } else {
+        None
     }
-    if cell.ref_frame0() == block.ref_frame0 && cell.ref_frame1() == Some(block_ref1) {
-        return Some(cell.newmv_for_list0() || cell.newmv_for_list1());
-    }
-    None
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -345,7 +329,7 @@ pub(crate) fn warp_ctx_from_neighbours(
     let probed = 3 + usize::from(bw4 >= if is_sb_border { 4 } else { 2 });
     let (mut samples, mut warp_mv_count, mut warp_sample_found1) = (0u32, 0, false);
     for (index, &cell) in cells.iter().enumerate().take(probed) {
-        if matches_block_ref(cell, block) {
+        if neighbour_matches_ref(cell, block.ref_frame0) {
             samples |= 1 << index;
             warp_mv_count += usize::from(cell.is_warp());
         }
@@ -377,6 +361,19 @@ pub struct BlockNeighbourContext {
 impl BlockNeighbourContext {
     const MAX_NEIGHBOUR_REFS: usize = 7;
 
+    #[inline]
+    fn cells(&self) -> &[NeighbourFlags] {
+        &self.cells[..self.cell_count.min(self.cells.len())]
+    }
+    #[inline]
+    fn npos(&self) -> &[NeighbourFlags] {
+        &self.npos_cells[..self.npos_count.min(self.npos_cells.len())]
+    }
+    #[inline]
+    fn count_npos(&self, f: impl FnMut(&&NeighbourFlags) -> bool) -> usize {
+        self.npos().iter().filter(f).count()
+    }
+
     pub fn is_inter_ctx(&self) -> usize {
         let intra = |n: usize| self.cell_count > n && !self.cells[n].is_inter();
         match (self.cell_count, intra(0), intra(1)) {
@@ -387,27 +384,21 @@ impl BlockNeighbourContext {
     }
 
     pub fn skip_mode_ctx(&self) -> usize {
-        self.cells
-            .map(|cell| usize::from(cell.skip_mode()))
-            .iter()
-            .sum()
+        usize::from(self.cells[0].skip_mode()) + usize::from(self.cells[1].skip_mode())
     }
 
     pub fn skip_ctx(&self) -> usize {
-        self.cells.map(|cell| usize::from(cell.skip())).iter().sum()
+        usize::from(self.cells[0].skip()) + usize::from(self.cells[1].skip())
     }
 
     /// The § 8.3.2 `count_refs` of references `0..7`, one per nibble.
     #[inline]
     pub fn ref_counts(&self) -> u32 {
         let mut ref_counts = 0u32;
-        for cell in self.cells.iter().take(self.cell_count) {
-            if !cell.is_inter() {
-                continue;
-            }
-            for ref_frame in [cell.ref_frame0(), cell.ref_frame1().unwrap_or(-1)] {
-                if (ref_frame as u8 as usize) < Self::MAX_NEIGHBOUR_REFS {
-                    ref_counts += 1 << (4 * ref_frame as u8);
+        for cell in self.cells().iter().filter(|c| c.is_inter()) {
+            for r in [cell.ref_frame0(), cell.ref_frame1().unwrap_or(-1)] {
+                if (r as u8 as usize) < Self::MAX_NEIGHBOUR_REFS {
+                    ref_counts += 1 << (4 * r as u8);
                 }
             }
         }
@@ -419,17 +410,16 @@ impl BlockNeighbourContext {
         default: (i8, i8),
         tip_ref_pair: Option<(i8, i8)>,
     ) -> (i8, i8) {
-        for cell in self.cells.iter().take(self.cell_count) {
-            if cell.ref_frame0() < 0 {
+        for cell in self.cells() {
+            let r0 = cell.ref_frame0();
+            if r0 < 0 {
                 continue;
             }
-            if cell.ref_frame0() == TIP_REF_FRAME {
-                return tip_ref_pair.map_or(default, |(first, second)| {
-                    (first.min(second), first.max(second))
-                });
+            if r0 == TIP_REF_FRAME {
+                return tip_ref_pair.map_or(default, |(a, b)| (a.min(b), a.max(b)));
             }
-            if let Some(ref_frame1) = cell.ref_frame1().filter(|&ref_frame| ref_frame >= 0) {
-                return (cell.ref_frame0(), ref_frame1);
+            if let Some(r1) = cell.ref_frame1().filter(|&r| r >= 0) {
+                return (r0, r1);
             }
             break;
         }
@@ -437,37 +427,26 @@ impl BlockNeighbourContext {
     }
 
     pub fn tip_mode_ctx(&self) -> usize {
-        self.cells
+        self.cells()
             .iter()
-            .take(self.cell_count)
-            .filter(|cell| cell.ref_frame0() == TIP_REF_FRAME)
+            .filter(|c| c.ref_frame0() == TIP_REF_FRAME)
             .count()
     }
 
     /// The § 8.3.2 comp-mode context; `backward`r` says whether logical reference `r` lies after the current frame.
     #[inline]
     pub fn comp_mode_ctx(&self, backward: &[bool]) -> usize {
-        let is_backward = |cell| is_backward_ref_frame(cell, backward);
-        match self.cell_count {
-            0 => 1,
-            1 => {
-                let neighbour = self.cells[0];
-                if neighbour.ref_frame1().is_some() {
-                    3
-                } else {
-                    usize::from(is_backward(neighbour))
-                }
-            }
-            _ => {
-                let first = self.cells[0];
-                let second = self.cells[1];
-                match (first.ref_frame1().is_some(), second.ref_frame1().is_some()) {
-                    (false, false) => usize::from(is_backward(first) ^ is_backward(second)),
-                    (false, true) => 2 + usize::from(is_backward(first) || !first.is_inter()),
-                    (true, false) => 2 + usize::from(is_backward(second) || !second.is_inter()),
-                    (true, true) => 4,
-                }
-            }
+        let is_bwd = |c| is_backward_ref_frame(c, backward);
+        match self.cells() {
+            [] => 1,
+            [c] if c.ref_frame1().is_some() => 3,
+            [c] => usize::from(is_bwd(*c)),
+            [a, b, ..] => match (a.ref_frame1().is_some(), b.ref_frame1().is_some()) {
+                (false, false) => usize::from(is_bwd(*a) ^ is_bwd(*b)),
+                (false, true) => 2 + usize::from(is_bwd(*a) || !a.is_inter()),
+                (true, false) => 2 + usize::from(is_bwd(*b) || !b.is_inter()),
+                (true, true) => 4,
+            },
         }
     }
 
@@ -476,111 +455,72 @@ impl BlockNeighbourContext {
         equal_ref_distance: bool,
         furthest_future_ref: Option<i8>,
     ) -> usize {
-        let ctx0 = self.compound_one_ref_ctx(0, furthest_future_ref);
-        let ctx1 = self.compound_one_ref_ctx(1, furthest_future_ref);
-        ctx0 + ctx1 + usize::from(ctx0 != 0 && ctx1 != 0) + usize::from(equal_ref_distance) * 6
-    }
-
-    fn compound_one_ref_ctx(&self, index: usize, furthest_future_ref: Option<i8>) -> usize {
-        let Some(cell) = self
-            .cells
-            .get(index)
-            .copied()
-            .filter(|_| index < self.cell_count)
-        else {
-            return 0;
+        let one = |i: usize| {
+            self.cells().get(i).filter(|c| c.is_inter()).map_or(0, |c| {
+                if c.ref_frame1().is_some() {
+                    usize::from(c.masked_compound())
+                } else {
+                    2 * usize::from(Some(c.ref_frame0()) == furthest_future_ref)
+                }
+            })
         };
-        if !cell.is_inter() {
-            return 0;
-        }
-        if cell.ref_frame1().is_some() {
-            usize::from(cell.masked_compound())
-        } else if Some(cell.ref_frame0()) == furthest_future_ref {
-            2
-        } else {
-            0
-        }
+        let (c0, c1) = (one(0), one(1));
+        c0 + c1 + usize::from(c0 != 0 && c1 != 0) + usize::from(equal_ref_distance) * 6
     }
 
     #[inline]
     pub fn interp_filter_ctx(&self, ref_frame0: i8, ref_frame1_is_inter: bool) -> usize {
-        let mut neighbour_filter_type = [SWITCHABLE_FILTERS; 2];
-        for (slot, cell) in self.npos_cells.iter().take(self.npos_count).enumerate() {
+        let mut nf = [SWITCHABLE_FILTERS; 2];
+        for (slot, cell) in self.npos().iter().enumerate() {
             if neighbour_matches_ref(*cell, ref_frame0) {
-                neighbour_filter_type[slot] = cell.interp_filter();
+                nf[slot] = cell.interp_filter();
             }
         }
-
-        let [left_type, above_type] = neighbour_filter_type;
-        let mut ctx = usize::from(ref_frame1_is_inter) * INTER_FILTER_COMP_OFFSET;
-        if left_type == above_type {
-            ctx += usize::from(left_type);
-        } else if left_type == SWITCHABLE_FILTERS {
-            ctx += usize::from(above_type);
-        } else if above_type == SWITCHABLE_FILTERS {
-            ctx += usize::from(left_type);
-        } else {
-            ctx += usize::from(SWITCHABLE_FILTERS);
-        }
-        ctx
+        let add = match nf {
+            [a, b] if a == b || b == SWITCHABLE_FILTERS => a,
+            [SWITCHABLE_FILTERS, b] => b,
+            _ => SWITCHABLE_FILTERS,
+        };
+        usize::from(ref_frame1_is_inter) * INTER_FILTER_COMP_OFFSET + usize::from(add)
     }
 
     pub fn amvd_ctx(&self, ref_frame0: i8) -> usize {
-        self.cells
+        self.cells()
             .iter()
-            .take(self.cell_count)
-            .filter(|cell| cell.is_inter() && cell.ref_frame0() == ref_frame0 && cell.use_amvd())
+            .filter(|c| c.is_inter() && c.ref_frame0() == ref_frame0 && c.use_amvd())
             .count()
     }
 
     pub fn use_extend_warp_ctx(&self) -> usize {
-        self.npos_cells
-            .iter()
-            .take(self.npos_count)
-            .filter(|cell| cell.is_warp())
-            .count()
+        self.count_npos(|c| c.is_warp())
     }
 
     #[inline]
     pub fn use_local_warp_ctx(&self) -> usize {
-        let cells = self.npos_cells.iter().take(self.npos_count);
-        usize::from(cells.clone().any(|cell| cell.is_warp()))
-            + cells.filter(|cell| cell.is_local_warp()).count()
+        usize::from(self.npos().iter().any(|c| c.is_warp()))
+            + self.count_npos(|c| c.is_local_warp())
     }
 
     /// The § 8.3.2 `use_intrabc` context.
     pub fn intrabc_ctx(&self) -> usize {
-        self.npos_cells
-            .iter()
-            .take(self.npos_count)
-            .filter(|cell| cell.ref_frame0() == INTRABC_REF_FRAME)
-            .count()
+        self.count_npos(|c| c.ref_frame0() == INTRABC_REF_FRAME)
     }
 
     /// The § 8.3.2 `morph_pred` context.
     pub fn morph_pred_ctx(&self) -> usize {
-        self.npos_cells
-            .iter()
-            .take(self.npos_count)
-            .filter(|cell| cell.morph_pred())
-            .count()
+        self.count_npos(|c| c.morph_pred())
     }
 
     pub(crate) fn most_probable_precision_ctx(&self) -> usize {
-        self.npos_cells
-            .iter()
-            .take(self.npos_count)
-            .filter(|cell| cell.use_most_probable_precision())
-            .count()
+        self.count_npos(|c| c.use_most_probable_precision())
     }
 
     #[inline]
     pub(crate) fn pb_mv_precision_ctx(&self, frame_precision: u8) -> usize {
         usize::from(
-            self.npos_cells
+            self.npos()
                 .iter()
-                .take(self.npos_count)
-                .any(|cell| cell.mv_precision() < frame_precision),
+                .any(|c| c.mv_precision() < frame_precision),
         )
     }
 }
@@ -650,13 +590,9 @@ pub struct MvStack {
 }
 
 impl MvStack {
-    fn entry(&self, idx: usize) -> Option<&(MotionVector, (i32, i32))> {
-        self.stack.get(idx)
-    }
-
     #[inline]
     pub(crate) fn candidate(&self, idx: usize) -> MotionVector {
-        self.entry(idx).map_or(MotionVector::ZERO, |entry| entry.0)
+        self.stack.get(idx).map_or(MotionVector::ZERO, |e| e.0)
     }
 
     /// The candidates in stack order.
@@ -665,7 +601,7 @@ impl MvStack {
     }
 
     pub(crate) fn candidate_offsets(&self, idx: usize) -> (i32, i32) {
-        self.entry(idx).map_or((0, 0), |entry| entry.1)
+        self.stack.get(idx).map_or((0, 0), |e| e.1)
     }
 
     pub(crate) fn warp_candidate(&self, idx: usize) -> [i32; 6] {
@@ -767,13 +703,8 @@ pub(crate) fn extend_warp_neighbour_params(
         cell.motion.mv1
     };
     let mut params = splot_recon::IDENTITY_WARP_PARAMS;
-    let [Some(translation_x), Some(translation_y)] =
-        [mv.col, mv.row].map(|value| value.checked_shl(WARPEDMODEL_PREC_BITS - 3))
-    else {
-        return None;
-    };
-    params[0] = translation_x;
-    params[1] = translation_y;
+    params[0] = mv.col.checked_shl(WARPEDMODEL_PREC_BITS - 3)?;
+    params[1] = mv.row.checked_shl(WARPEDMODEL_PREC_BITS - 3)?;
     Some(params)
 }
 
@@ -785,19 +716,14 @@ pub(crate) fn find_warp_samples(
     target_ref: i8,
 ) -> FixedStack<[i32; 4], LEAST_SQUARES_SAMPLES_MAX> {
     let mut samples = FixedStack::new();
-    let mi_row = block.mi_row as i32;
-    let mi_col = block.mi_col as i32;
-    let w4 = block.bw4 as i32;
-    let h4 = block.bh4 as i32;
-    let mi_rows = block.mi_rows as i32;
-    let mi_cols = block.mi_cols as i32;
-    let add_sample = |samples: &mut FixedStack<[i32; 4], LEAST_SQUARES_SAMPLES_MAX>,
-                      delta_row: i32,
-                      delta_col: i32| {
-        if samples.len() >= LEAST_SQUARES_SAMPLES_MAX {
-            return;
-        }
-        let Some(cell) = grid.get(mi_row + delta_row, mi_col + delta_col) else {
+    let (mi_row, mi_col) = (block.mi_row as i32, block.mi_col as i32);
+    let (w4, h4) = (block.bw4 as i32, block.bh4 as i32);
+    let (mi_rows, mi_cols) = (block.mi_rows as i32, block.mi_cols as i32);
+    let add_sample = |samples: &mut FixedStack<[i32; 4], LEAST_SQUARES_SAMPLES_MAX>, dr, dc| {
+        let Some(cell) = (samples.len() < LEAST_SQUARES_SAMPLES_MAX)
+            .then(|| grid.get(mi_row + dr, mi_col + dc))
+            .flatten()
+        else {
             return;
         };
         let lists = [
@@ -806,78 +732,59 @@ pub(crate) fn find_warp_samples(
             (cell.flags.ref_frame1() == Some(target_ref)).then_some(cell.motion.mv1),
         ];
         for mv in lists.into_iter().flatten() {
-            if samples.len() >= LEAST_SQUARES_SAMPLES_MAX {
+            let my = (cell.motion.base_r * 4 + u32::from(cell.motion.bh4) * 2) as i32 - 1;
+            let mx = (cell.motion.base_c * 4 + u32::from(cell.motion.bw4) * 2) as i32 - 1;
+            if !samples.try_push([my * 8, mx * 8, my * 8 + mv.row, mx * 8 + mv.col]) {
                 return;
             }
-            let mid_y = (cell.motion.base_r * 4 + u32::from(cell.motion.bh4) * 2) as i32 - 1;
-            let mid_x = (cell.motion.base_c * 4 + u32::from(cell.motion.bw4) * 2) as i32 - 1;
-            let _ =
-                samples.try_push([mid_y * 8, mid_x * 8, mid_y * 8 + mv.row, mid_x * 8 + mv.col]);
         }
     };
-    let above_sample_stored = |delta_col: i32| -> bool {
-        let col = mi_col + delta_col;
+    let above_stored = |dc: i32| -> bool {
+        let col = mi_col + dc;
         if mi_row < 1 || col < 0 || col >= mi_cols {
             return false;
         }
-        let sb_mask = block.sb_h4 as i32 - 1;
-        if (mi_row & sb_mask) != 0 {
+        if (mi_row & (block.sb_h4 as i32 - 1)) != 0 || col % 2 == 0 {
             return true;
         }
-        if col % 2 == 0 {
-            return true;
-        }
-        let src_w4 = grid
-            .get(mi_row - 1, col)
-            .map_or(0, |cell| cell.motion.bw4 as i32);
-        if src_w4 == 1 {
-            return false;
-        }
-        col + 1 < mi_cols
+        grid.get(mi_row - 1, col).is_none_or(|c| c.motion.bw4 != 1) && col + 1 < mi_cols
     };
-    let mut do_top_left = true;
-    let mut do_top_right = true;
+    let (mut do_tl, mut do_tr) = (true, true);
     if mi_row > 0 {
-        let col_offset = grid
+        let mut i = grid
             .get(mi_row - 1, mi_col)
-            .map_or(0, |cell| cell.motion.base_c as i32 - mi_col);
-        if col_offset < 0 {
-            do_top_left = false;
-        }
-        let mut i = col_offset;
+            .map_or(0, |c| c.motion.base_c as i32 - mi_col);
+        do_tl &= i >= 0;
         let limit = w4.min(mi_cols - mi_col);
         while i < limit {
-            let src_w = grid
+            let step = grid
                 .get(mi_row - 1, mi_col + i)
-                .map_or(1, |cell| (cell.motion.bw4 as i32).max(1));
-            if above_sample_stored(i) {
+                .map_or(1, |c| (c.motion.bw4 as i32).max(1));
+            if above_stored(i) {
                 add_sample(&mut samples, -1, i);
             }
-            i += src_w;
+            i += step;
         }
-        do_top_right = i == w4 && i < (mi_cols - mi_col);
+        do_tr = i == w4 && i < mi_cols - mi_col;
     }
     if mi_col > 0 {
-        let row_offset = grid
+        let mut i = grid
             .get(mi_row, mi_col - 1)
-            .map_or(0, |cell| cell.motion.base_r as i32 - mi_row);
-        if row_offset < 0 {
-            do_top_left = false;
-        }
-        let mut i = row_offset;
+            .map_or(0, |c| c.motion.base_r as i32 - mi_row);
+        do_tl &= i >= 0;
         let limit = h4.min(mi_rows - mi_row);
         while i < limit {
-            let src_h = grid
+            let step = grid
                 .get(mi_row + i, mi_col - 1)
-                .map_or(1, |cell| (cell.motion.bh4 as i32).max(1));
+                .map_or(1, |c| (c.motion.bh4 as i32).max(1));
             add_sample(&mut samples, i, -1);
-            i += src_h;
+            i += step;
         }
     }
-    if do_top_left && above_sample_stored(-1) {
+    if do_tl && above_stored(-1) {
         add_sample(&mut samples, -1, -1);
     }
-    if do_top_right && w4 <= 16 && above_sample_stored(w4) {
+    if do_tr && w4 <= 16 && above_stored(w4) {
         add_sample(&mut samples, -1, w4);
     }
     samples
@@ -980,16 +887,10 @@ impl RefMvBank {
     ) {
         let new_sb_row = self.current_sb.is_none_or(|(row, _)| row != sb.0);
         self.current_sb = Some(sb);
-        self.sb_hits = 0;
-        self.remain_hits = 0;
-        self.unit_hits = 0;
+        (self.sb_hits, self.remain_hits, self.unit_hits) = (0, 0, 0);
         if new_sb_row {
-            for size in &mut self.sizes {
-                *size = 0;
-            }
-            for start in &mut self.starts {
-                *start = 0;
-            }
+            self.sizes.fill(0);
+            self.starts.fill(0);
         }
         if seed_from_above {
             seed_walk_from_row_above(grid, sb.0 * sb_size4, sb.1 * sb_size4, sb_size4, |cell| {
@@ -999,7 +900,6 @@ impl RefMvBank {
                     cell.motion.mv,
                     cell.flags.ref_frame1().map(|_| cell.motion.mv1),
                     cell.motion.cwp_weight,
-                    false,
                 );
             });
         }
@@ -1033,10 +933,9 @@ impl RefMvBank {
         n4h: usize,
         sb_size4: usize,
     ) {
-        if self.sb_hits >= MAX_RMB_SB_HITS {
-            return;
+        if self.sb_hits < MAX_RMB_SB_HITS {
+            self.update_unit_budget(mi_row, mi_col, n4w, n4h, sb_size4);
         }
-        self.update_unit_budget(mi_row, mi_col, n4w, n4h, sb_size4);
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -1063,7 +962,7 @@ impl RefMvBank {
         }
         self.remain_hits -= 1;
         self.unit_hits += 1;
-        self.update(ref_frame0, ref_frame1, mv, mv1, cwp_weight, true);
+        self.update(ref_frame0, ref_frame1, mv, mv1, cwp_weight);
     }
 
     fn update(
@@ -1073,13 +972,8 @@ impl RefMvBank {
         mv: MotionVector,
         mv1: Option<MotionVector>,
         cwp_weight: i16,
-        from_within_sb: bool,
     ) {
-        if from_within_sb {
-            self.sb_hits += 1;
-        } else {
-            self.sb_hits = self.sb_hits.saturating_add(1);
-        }
+        self.sb_hits = self.sb_hits.saturating_add(1);
         let list = Self::list_index(ref_frame0, ref_frame1);
         let entry = RefMvBankEntry {
             key: Self::bank_key(ref_frame0, ref_frame1),
@@ -1092,11 +986,7 @@ impl RefMvBank {
             &mut self.sizes[list],
             &mut self.starts[list],
             entry,
-            |candidate| {
-                candidate.key == entry.key
-                    && candidate.mv0 == entry.mv0
-                    && candidate.mv1 == entry.mv1
-            },
+            |c| c.key == entry.key && c.mv0 == entry.mv0 && c.mv1 == entry.mv1,
         );
     }
 
@@ -1258,32 +1148,19 @@ fn bank_ring_update<T: Copy>(
     entry: T,
     matches: impl Fn(&T) -> bool,
 ) {
-    let capacity = entries.len();
-    let count = *size;
-    let mut found = None;
-    for i in 0..count {
-        let idx = (*start + i) % capacity;
-        if matches(&entries[idx]) {
-            found = Some(i);
-            break;
+    let (cap, count) = (entries.len(), *size);
+    if let Some(found) = (0..count).find(|&i| matches(&entries[(*start + i) % cap])) {
+        let kept = entries[(*start + found) % cap];
+        for i in found..count - 1 {
+            entries[(*start + i) % cap] = entries[(*start + i + 1) % cap];
         }
-    }
-    if let Some(found) = found {
-        let kept = entries[(*start + found) % capacity];
-        for i in found..count.saturating_sub(1) {
-            let idx0 = (*start + i) % capacity;
-            let idx1 = (*start + i + 1) % capacity;
-            entries[idx0] = entries[idx1];
-        }
-        let tail = (*start + count - 1) % capacity;
-        entries[tail] = kept;
-    } else if count < capacity {
-        let tail = (*start + count) % capacity;
-        entries[tail] = entry;
+        entries[(*start + count - 1) % cap] = kept;
+    } else if count < cap {
+        entries[(*start + count) % cap] = entry;
         *size = count + 1;
     } else {
         entries[*start] = entry;
-        *start = (*start + 1) % capacity;
+        *start = (*start + 1) % cap;
     }
 }
 
@@ -1346,6 +1223,42 @@ pub(crate) fn find_mv_stack_with_temporal(
     )
 }
 
+#[inline]
+fn scan_spatial_stages<S>(
+    grid: &NeighbourMvGrid,
+    block: &MvBlockContext,
+    (drl_reorder, need, force_scan): (DrlReorder, usize, bool),
+    state: &mut S,
+    mut on_stage1: impl FnMut(&mut S),
+    mut len: impl FnMut(&S) -> usize,
+    mut on_probe: impl FnMut(&mut S, RelativeProbe, &LeafRecord),
+) -> usize {
+    let (rows, cols, enabled) = mv_stack_spatial_probes(block);
+    let origin = grid.probe_origin(block);
+    let mut num_nearest = usize::MAX;
+    for (stage, span) in [0..6, 6..7, 7..9].into_iter().enumerate() {
+        if stage == 1 {
+            on_stage1(state);
+        }
+        if stage == 2 {
+            num_nearest = len(state);
+        }
+        let constrained = stage == 1 && drl_reorder == DrlReorder::Constraint;
+        if stage != 0 && !(len(state) <= need || force_scan) && !constrained {
+            break;
+        }
+        for (i, (&row, &col)) in span.clone().zip(rows[span.clone()].iter().zip(&cols[span])) {
+            let probe = RelativeProbe::new(row, col);
+            if enabled >> i & 1 != 0
+                && let Some(leaf) = probed_leaf(grid, block, origin, probe, stage == 2)
+            {
+                on_probe(state, probe, leaf);
+            }
+        }
+    }
+    num_nearest.min(len(state))
+}
+
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn find_mv_stack_upto(
     grid: &NeighbourMvGrid,
@@ -1361,51 +1274,43 @@ pub(crate) fn find_mv_stack_upto(
     use_temporal_first: bool,
     need: usize,
 ) -> MvStack {
-    let mut entries = FixedStack::new();
-    let mut prune_count = 0usize;
-    let mut derived = DerivedMvState::new(temporal, order_hints, global_mv);
-    let mut warp = derive_wrl.then(WarpParamStack::new);
-    if let Some(warp) = warp.as_mut() {
+    let mut state = (
+        FixedStack::new(),
+        0usize,
+        DerivedMvState::new(temporal, order_hints, global_mv),
+        derive_wrl.then(WarpParamStack::new),
+    );
+    if let Some(warp) = state.3.as_mut() {
         generate_points_from_corners(grid, block, warp);
     }
     if use_temporal_first {
-        scan_temporal_mv_stack(grid, block, temporal, &mut entries, &mut prune_count);
+        scan_temporal_mv_stack(grid, block, temporal, &mut state.0, &mut state.1);
     }
-
-    let (rows, cols, enabled) = mv_stack_spatial_probes(block);
-    let origin = grid.probe_origin(block);
-    let mut num_nearest = usize::MAX;
-    for (stage, span) in [0..6, 6..7, 7..9].into_iter().enumerate() {
-        if stage == 1 && !use_temporal_first {
-            scan_temporal_mv_stack(grid, block, temporal, &mut entries, &mut prune_count);
-        }
-        if stage == 2 {
-            num_nearest = entries.len();
-        }
-        let wanted = entries.len() <= need || warp.is_some();
-        let constrained = stage == 1 && drl_reorder == DrlReorder::Constraint;
-        if stage != 0 && !wanted && !constrained {
-            break;
-        }
-        for (i, (&row, &col)) in span.clone().zip(rows[span.clone()].iter().zip(&cols[span])) {
-            let probe = RelativeProbe::new(row, col);
-            if enabled >> i & 1 != 0
-                && let Some(leaf) = probed_leaf(grid, block, origin, probe, stage == 2)
-            {
-                scan_mv_stack_probe(
-                    grid,
-                    block,
-                    probe,
-                    leaf,
-                    &mut entries,
-                    &mut prune_count,
-                    &mut derived,
-                    warp.as_mut(),
-                );
+    let num_nearest = scan_spatial_stages(
+        grid,
+        block,
+        (drl_reorder, need, derive_wrl),
+        &mut state,
+        |s| {
+            if !use_temporal_first {
+                scan_temporal_mv_stack(grid, block, temporal, &mut s.0, &mut s.1);
             }
-        }
-    }
-    let num_nearest = num_nearest.min(entries.len());
+        },
+        |s| s.0.len(),
+        |s, probe, leaf| {
+            scan_mv_stack_probe(
+                grid,
+                block,
+                probe,
+                leaf,
+                &mut s.0,
+                &mut s.1,
+                &mut s.2,
+                s.3.as_mut(),
+            );
+        },
+    );
+    let (mut entries, mut prune_count, mut derived, mut warp) = state;
     reorder_drl_front(
         &mut entries,
         num_nearest,
@@ -1428,18 +1333,15 @@ pub(crate) fn find_mv_stack_upto(
     if let Some(warp) = warp.as_mut() {
         warp_bank.fill(block.ref_frame0, warp);
         warp.insert(global_warp_params);
-        for _ in 0..2 {
-            warp.insert(IDENTITY_WARP_PARAMS);
-        }
+        warp.insert(IDENTITY_WARP_PARAMS);
+        warp.insert(IDENTITY_WARP_PARAMS);
     }
-
     let stack = FixedStack::from_entries(
         entries
             .iter()
             .take(need.saturating_add(1))
             .map(|entry| (clamp_mv(block, entry.mv), entry.offsets)),
     );
-
     MvStack { stack, warp }
 }
 
@@ -1474,30 +1376,15 @@ pub(crate) fn find_compound_mv_stack_upto(
     need: usize,
 ) -> CompoundMvStack {
     let mut state = CompoundScanState::new(global_mvs);
-    let (rows, cols, enabled) = mv_stack_spatial_probes(block);
-    let origin = grid.probe_origin(block);
-    let mut num_nearest = usize::MAX;
-    for (stage, span) in [0..6, 6..7, 7..9].into_iter().enumerate() {
-        if stage == 1 {
-            scan_compound_temporal_mv_stack(grid, block, temporal, &mut state);
-        }
-        if stage == 2 {
-            num_nearest = state.entries.len();
-        }
-        let constrained = stage == 1 && drl_reorder == DrlReorder::Constraint;
-        if stage != 0 && state.entries.len() > need && !constrained {
-            break;
-        }
-        for (i, (&row, &col)) in span.clone().zip(rows[span.clone()].iter().zip(&cols[span])) {
-            let probe = RelativeProbe::new(row, col);
-            if enabled >> i & 1 != 0
-                && let Some(leaf) = probed_leaf(grid, block, origin, probe, stage == 2)
-            {
-                scan_compound_mv_stack_probe(grid, block, probe, leaf, temporal, &mut state);
-            }
-        }
-    }
-    let num_nearest = num_nearest.min(state.entries.len());
+    let num_nearest = scan_spatial_stages(
+        grid,
+        block,
+        (drl_reorder, need, false),
+        &mut state,
+        |s| scan_compound_temporal_mv_stack(grid, block, temporal, s),
+        |s| s.entries.len(),
+        |s, probe, leaf| scan_compound_mv_stack_probe(grid, block, probe, leaf, temporal, s),
+    );
     reorder_drl_front(
         &mut state.entries,
         num_nearest,
@@ -1534,14 +1421,13 @@ pub(crate) fn find_compound_mv_stack_upto(
             );
         }
     }
-    let entries = state.entries.iter().take(need.saturating_add(1));
-    let stack = FixedStack::from_entries(entries.map(|entry| CompoundMvCandidate {
-        mvs: [
-            clamp_mv(block, entry.candidate.mvs[0]),
-            clamp_mv(block, entry.candidate.mvs[1]),
-        ],
-        cwp_weight: entry.candidate.cwp_weight,
-    }));
+    let stack =
+        FixedStack::from_entries(state.entries.iter().take(need.saturating_add(1)).map(|e| {
+            CompoundMvCandidate {
+                mvs: e.candidate.mvs.map(|mv| clamp_mv(block, mv)),
+                cwp_weight: e.candidate.cwp_weight,
+            }
+        }));
     CompoundMvStack { stack }
 }
 
@@ -1570,8 +1456,8 @@ fn reorder_drl_front<E>(
             .enumerate()
             .max_by_key(|(idx, entry)| (weight_of(entry), core::cmp::Reverse(*idx)))
             .map_or(0, |(idx, _)| idx);
-        if max_idx != 0 {
-            entries.swap_to_front(max_idx);
+        if max_idx != 0 && max_idx < entries.len {
+            entries.entries.swap(0, max_idx);
         }
     }
 }
@@ -1647,6 +1533,30 @@ fn scan_compound_mv_stack_probe(
     );
 }
 
+fn temporal_sample_coords(
+    grid: &NeighbourMvGrid,
+    block: &MvBlockContext,
+) -> [Option<(usize, usize)>; 2] {
+    let (row_end, col_end) = (block.bh4.min(16), block.bw4.min(16));
+    let (step_h4, step_w4) = (
+        if block.bh4 >= 16 { 4 } else { 2 },
+        if block.bw4 >= 16 { 4 } else { 2 },
+    );
+    [
+        (row_end >= step_h4 && col_end >= step_w4).then(|| (row_end - step_h4, col_end - step_w4)),
+        (row_end >= 3 * step_h4 || col_end >= 3 * step_w4).then_some((row_end >> 1, col_end >> 1)),
+    ]
+    .map(|pos| {
+        pos.map(|(dr, dc)| {
+            (
+                block.mi_row.saturating_add(dr),
+                block.mi_col.saturating_add(dc),
+            )
+        })
+        .filter(|&(r, c)| grid.is_inside(r, c))
+    })
+}
+
 fn scan_compound_temporal_mv_stack(
     grid: &NeighbourMvGrid,
     block: &MvBlockContext,
@@ -1656,38 +1566,49 @@ fn scan_compound_temporal_mv_stack(
     let (Some(temporal), Some(ref_frame1)) = (temporal, block.ref_frame1) else {
         return;
     };
-    let row_end = block.bh4.min(16);
-    let col_end = block.bw4.min(16);
-    let step_h4 = if block.bh4 >= 16 { 4 } else { 2 };
-    let step_w4 = if block.bw4 >= 16 { 4 } else { 2 };
-    let samples = [
-        (row_end >= step_h4 && col_end >= step_w4).then(|| (row_end - step_h4, col_end - step_w4)),
-        (row_end >= 3 * step_h4 || col_end >= 3 * step_w4).then_some((row_end >> 1, col_end >> 1)),
-    ];
-    for (delta_row, delta_col) in samples.into_iter().flatten() {
-        let mv_row = block.mi_row.saturating_add(delta_row);
-        let mv_col = block.mi_col.saturating_add(delta_col);
-        if !grid.is_inside(mv_row, mv_col) {
-            continue;
-        }
-        let Some(mv0) = temporal.motion_field_mv(block.ref_frame0, mv_row >> 1, mv_col >> 1) else {
+    for (mv_row, mv_col) in temporal_sample_coords(grid, block).into_iter().flatten() {
+        let (Some(mv0), Some(mv1)) = (
+            temporal.motion_field_mv(block.ref_frame0, mv_row >> 1, mv_col >> 1),
+            temporal.motion_field_mv(ref_frame1, mv_row >> 1, mv_col >> 1),
+        ) else {
             continue;
         };
-        let Some(mv1) = temporal.motion_field_mv(ref_frame1, mv_row >> 1, mv_col >> 1) else {
-            continue;
+        let cand = CompoundMvCandidate {
+            mvs: [mv0, mv1],
+            cwp_weight: CWP_EQUAL,
         };
-        if insert_compound_mv_stack_entry(
-            &mut state.entries,
-            &mut state.prune_count,
-            CompoundMvCandidate {
-                mvs: [mv0, mv1],
-                cwp_weight: CWP_EQUAL,
-            },
-            1,
-        ) == StackInsert::Inserted
+        if insert_compound_mv_stack_entry(&mut state.entries, &mut state.prune_count, cand, 1)
+            == StackInsert::Inserted
         {
             break;
         }
+    }
+}
+
+#[inline]
+fn insert_stack_entry<E, const SKIP_WHEN_FULL: bool>(
+    entries: &mut FixedStack<E, MAX_REF_MV_STACK_SIZE>,
+    prune_count: &mut usize,
+    entry: E,
+    mut matches: impl FnMut(&E) -> bool,
+    mut add_weight: impl FnMut(&mut E),
+) -> StackInsert {
+    if SKIP_WHEN_FULL && entries.len() >= MAX_REF_MV_STACK_SIZE {
+        return StackInsert::Skipped;
+    }
+    if *prune_count < MAX_PR_NUM {
+        for cur in entries.iter_mut() {
+            *prune_count += 1;
+            if matches(cur) {
+                add_weight(cur);
+                return StackInsert::Updated;
+            }
+        }
+    }
+    if entries.try_push(entry) {
+        StackInsert::Inserted
+    } else {
+        StackInsert::Skipped
     }
 }
 
@@ -1697,23 +1618,13 @@ fn insert_compound_mv_stack_entry(
     candidate: CompoundMvCandidate,
     weight: u32,
 ) -> StackInsert {
-    if entries.len() >= MAX_REF_MV_STACK_SIZE {
-        return StackInsert::Skipped;
-    }
-    if *prune_count < MAX_PR_NUM {
-        for entry in entries.iter_mut() {
-            *prune_count += 1;
-            if entry.candidate.mvs == candidate.mvs {
-                entry.weight = entry.weight.saturating_add(weight);
-                return StackInsert::Updated;
-            }
-        }
-    }
-    if entries.try_push(CompoundMvStackEntry { candidate, weight }) {
-        StackInsert::Inserted
-    } else {
-        StackInsert::Skipped
-    }
+    insert_stack_entry::<_, true>(
+        entries,
+        prune_count,
+        CompoundMvStackEntry { candidate, weight },
+        |e| e.candidate.mvs == candidate.mvs,
+        |e| e.weight = e.weight.saturating_add(weight),
+    )
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1814,28 +1725,21 @@ enum StackInsert {
 fn insert_mv_stack_entry(
     entries: &mut FixedStack<MvStackEntry, MAX_REF_MV_STACK_SIZE>,
     prune_count: &mut usize,
-    candidate_mv: MotionVector,
+    mv: MotionVector,
     weight: u32,
     offsets: (i32, i32),
 ) -> StackInsert {
-    if *prune_count < MAX_PR_NUM {
-        for entry in entries.iter_mut() {
-            *prune_count += 1;
-            if entry.mv == candidate_mv {
-                entry.weight = entry.weight.saturating_add(weight);
-                return StackInsert::Updated;
-            }
-        }
-    }
-    if entries.try_push(MvStackEntry {
-        mv: candidate_mv,
-        weight,
-        offsets,
-    }) {
-        StackInsert::Inserted
-    } else {
-        StackInsert::Skipped
-    }
+    insert_stack_entry::<_, false>(
+        entries,
+        prune_count,
+        MvStackEntry {
+            mv,
+            weight,
+            offsets,
+        },
+        |e| e.mv == mv,
+        |e| e.weight = e.weight.saturating_add(weight),
+    )
 }
 
 fn scan_temporal_mv_stack(
@@ -1848,61 +1752,20 @@ fn scan_temporal_mv_stack(
     let Some(temporal) = temporal.filter(|_| block.ref_frame1.is_none()) else {
         return;
     };
-    let row_end = block.bh4.min(16);
-    let col_end = block.bw4.min(16);
-    let step_h4 = if block.bh4 >= 16 { 4 } else { 2 };
-    let step_w4 = if block.bw4 >= 16 { 4 } else { 2 };
-
-    let mut inserted = false;
-    if row_end >= step_h4 && col_end >= step_w4 {
-        inserted = add_temporal_mv_sample(
-            grid,
-            block,
-            temporal,
-            row_end - step_h4,
-            col_end - step_w4,
-            entries,
-            prune_count,
-        ) == StackInsert::Inserted;
-    }
-    if !inserted && (row_end >= 3 * step_h4 || col_end >= 3 * step_w4) {
-        add_temporal_mv_sample(
-            grid,
-            block,
-            temporal,
-            row_end >> 1,
-            col_end >> 1,
-            entries,
-            prune_count,
-        );
-    }
-}
-
-fn add_temporal_mv_sample(
-    grid: &NeighbourMvGrid,
-    block: &MvBlockContext,
-    temporal: &TemporalMvView<'_>,
-    delta_row: usize,
-    delta_col: usize,
-    entries: &mut FixedStack<MvStackEntry, MAX_REF_MV_STACK_SIZE>,
-    prune_count: &mut usize,
-) -> StackInsert {
-    if entries.len() >= MAX_REF_MV_STACK_SIZE {
-        return StackInsert::Skipped;
-    }
-    let mv_row = block.mi_row.saturating_add(delta_row);
-    let mv_col = block.mi_col.saturating_add(delta_col);
-    if !grid.is_inside(mv_row, mv_col) {
-        return StackInsert::Skipped;
-    }
-    let Some(candidate_mv) = temporal.motion_field_mv(block.ref_frame0, mv_row >> 1, mv_col >> 1)
-    else {
-        return StackInsert::Skipped;
-    };
     let Some(weight) = temporal.single_ref_weight(block.ref_frame0) else {
-        return StackInsert::Skipped;
+        return;
     };
-    insert_mv_stack_entry(entries, prune_count, candidate_mv, weight, (0, 0))
+    for (mv_row, mv_col) in temporal_sample_coords(grid, block).into_iter().flatten() {
+        if entries.len() >= MAX_REF_MV_STACK_SIZE {
+            return;
+        }
+        if let Some(mv) = temporal.motion_field_mv(block.ref_frame0, mv_row >> 1, mv_col >> 1)
+            && insert_mv_stack_entry(entries, prune_count, mv, weight, (0, 0))
+                == StackInsert::Inserted
+        {
+            break;
+        }
+    }
 }
 
 fn generate_points_from_corners(
@@ -1936,42 +1799,37 @@ fn model_from_corners(
     mvs: [[i32; 2]; 3],
     warp: &mut WarpParamStack,
 ) {
-    let mut ref_pts = [[0i64; 2]; 3];
-    let mut all_mvs_same = true;
-    for n in 0..3 {
-        for c in 0..2 {
-            ref_pts[n][c] = (i64::from(pts[n][c]) << WARPEDMODEL_PREC_BITS)
-                + (i64::from(mvs[n][c]) << GM_TRANS_ONLY_PREC_DIFF);
-            if mvs[n][c] != mvs[0][c] {
-                all_mvs_same = false;
-            }
-        }
-    }
-    if all_mvs_same || ref_pts.iter().flatten().any(|&value| value < 0) {
+    let ref_pts: [[i64; 2]; 3] = core::array::from_fn(|n| {
+        core::array::from_fn(|c| {
+            (i64::from(pts[n][c]) << WARPEDMODEL_PREC_BITS)
+                + (i64::from(mvs[n][c]) << GM_TRANS_ONLY_PREC_DIFF)
+        })
+    });
+    if mvs.iter().all(|&mv| mv == mvs[0]) || ref_pts.iter().flatten().any(|&v| v < 0) {
         return;
     }
-    let width_log2 = (block.bw4 as u32 * 4).trailing_zeros();
-    let height_log2 = (block.bh4 as u32 * 4).trailing_zeros();
-    let y0 = pts[0][0];
-    let x0 = pts[0][1];
-    let raw_params = [
-        (ref_pts[1][1] - ref_pts[0][1]) >> width_log2,
-        (ref_pts[2][1] - ref_pts[0][1]) >> height_log2,
-        (ref_pts[1][0] - ref_pts[0][0]) >> width_log2,
-        (ref_pts[2][0] - ref_pts[0][0]) >> height_log2,
+    let (wl2, hl2) = (
+        (block.bw4 as u32 * 4).trailing_zeros(),
+        (block.bh4 as u32 * 4).trailing_zeros(),
+    );
+    let [y0, x0] = pts[0];
+    let raw = [
+        (ref_pts[1][1] - ref_pts[0][1]) >> wl2,
+        (ref_pts[2][1] - ref_pts[0][1]) >> hl2,
+        (ref_pts[1][0] - ref_pts[0][0]) >> wl2,
+        (ref_pts[2][0] - ref_pts[0][0]) >> hl2,
     ];
-    let [Ok(wmmat2), Ok(wmmat3), Ok(wmmat4), Ok(wmmat5)] = raw_params.map(i32::try_from) else {
+    let [Ok(m2), Ok(m3), Ok(m4), Ok(m5)] = raw.map(i32::try_from) else {
         return;
     };
-    let mut wmmat = [0, 0, wmmat2, wmmat3, wmmat4, wmmat5];
-    let wmmat0 =
-        ref_pts[0][1] - i64::from(wmmat[2]) * i64::from(x0) - i64::from(wmmat[3]) * i64::from(y0);
-    let wmmat1 =
-        ref_pts[0][0] - i64::from(wmmat[4]) * i64::from(x0) - i64::from(wmmat[5]) * i64::from(y0);
+    let mut wmmat = [0, 0, m2, m3, m4, m5];
+    let wmmat0 = ref_pts[0][1] - i64::from(m2) * i64::from(x0) - i64::from(m3) * i64::from(y0);
+    let wmmat1 = ref_pts[0][0] - i64::from(m4) * i64::from(x0) - i64::from(m5) * i64::from(y0);
     reduce_warp_model(&mut wmmat);
-    let high = WARPEDMODEL_TRANS_CLAMP - (1 << WARP_PARAM_REDUCE_BITS);
-    wmmat[0] = wmmat0.clamp(-i64::from(WARPEDMODEL_TRANS_CLAMP), i64::from(high)) as i32;
-    wmmat[1] = wmmat1.clamp(-i64::from(WARPEDMODEL_TRANS_CLAMP), i64::from(high)) as i32;
+    let high = i64::from(WARPEDMODEL_TRANS_CLAMP - (1 << WARP_PARAM_REDUCE_BITS));
+    let low = -i64::from(WARPEDMODEL_TRANS_CLAMP);
+    wmmat[0] = wmmat0.clamp(low, high) as i32;
+    wmmat[1] = wmmat1.clamp(low, high) as i32;
     warp.insert(wmmat);
 }
 
@@ -2091,9 +1949,7 @@ fn warp_motion_vector_at(
     pos_row: i32,
     pos_col: i32,
 ) -> MotionVector {
-    let y = pos_row * 4;
-    let x = pos_col * 4;
-    let (row, col) = projected_warp_mv(params, x, y);
+    let (row, col) = projected_warp_mv(params, pos_col * 4, pos_row * 4);
     clip_and_clamp_projected_mv(
         block,
         round_warp_projection(row),
@@ -2103,46 +1959,35 @@ fn warp_motion_vector_at(
 
 fn clip_and_clamp_projected_mv(block: &MvBlockContext, row: i64, col: i64) -> MotionVector {
     let bound = (1 << 16) - 1;
-    let row = row.clamp(-bound, bound);
-    let col = col.clamp(-bound, bound);
     clamp_mv(
         block,
         MotionVector {
-            row: row as i32,
-            col: col as i32,
+            row: row.clamp(-bound, bound) as i32,
+            col: col.clamp(-bound, bound) as i32,
         },
     )
 }
 
 pub(crate) fn reduce_warp_model(params: &mut [i32; 6]) {
-    let max_value = (1i64 << (WARPEDMODEL_PREC_BITS - 1)) - (1i64 << WARP_PARAM_REDUCE_BITS);
-    let min_value = -max_value;
-    for (index, param) in params.iter_mut().enumerate().skip(2) {
-        let offset = if index == 2 || index == 5 {
+    let max_v = (1i64 << (WARPEDMODEL_PREC_BITS - 1)) - (1i64 << WARP_PARAM_REDUCE_BITS);
+    for (i, param) in params.iter_mut().enumerate().skip(2) {
+        let off = if i == 2 || i == 5 {
             1i64 << WARPEDMODEL_PREC_BITS
         } else {
             0
         };
-        let original = i64::from(*param) - offset;
-        let clamped = original.clamp(min_value, max_value);
-        *param = ((round2_signed(clamped, WARP_PARAM_REDUCE_BITS) << WARP_PARAM_REDUCE_BITS)
-            + offset) as i32;
+        let clamped = (i64::from(*param) - off).clamp(-max_v, max_v);
+        *param = ((round2_signed(clamped, WARP_PARAM_REDUCE_BITS) << WARP_PARAM_REDUCE_BITS) + off)
+            as i32;
     }
 }
 
 fn clamp_mv(block: &MvBlockContext, mv: MotionVector) -> MotionVector {
-    let bw4 = block.bw4 as i32;
-    let bh4 = block.bh4 as i32;
-    let mi_row = block.mi_row as i32;
-    let mi_col = block.mi_col as i32;
-    let mi_rows = block.mi_rows as i32;
-    let mi_cols = block.mi_cols as i32;
-
-    let row_low = -(mi_row + bh4) * MI_SIZE * 8 - MV_BORDER;
-    let row_high = (mi_rows - mi_row) * MI_SIZE * 8 + MV_BORDER;
-    let col_low = -(mi_col + bw4) * MI_SIZE * 8 - MV_BORDER;
-    let col_high = (mi_cols - mi_col) * MI_SIZE * 8 + MV_BORDER;
-
+    let (r, c) = (block.mi_row as i32, block.mi_col as i32);
+    let row_low = -(r + block.bh4 as i32) * MI_SIZE * 8 - MV_BORDER;
+    let row_high = (block.mi_rows as i32 - r) * MI_SIZE * 8 + MV_BORDER;
+    let col_low = -(c + block.bw4 as i32) * MI_SIZE * 8 - MV_BORDER;
+    let col_high = (block.mi_cols as i32 - c) * MI_SIZE * 8 + MV_BORDER;
     MotionVector {
         row: mv.row.max(row_low).min(row_high),
         col: mv.col.max(col_low).min(col_high),

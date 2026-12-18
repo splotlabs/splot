@@ -4,7 +4,7 @@
 //! Mutable current-frame reconstruction workspace.
 #![allow(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 
-use crate::error::{bounds_err, len_err, oob, ovf};
+use crate::error::{bounds_err, len_err, oob, ovf, stride_err};
 use crate::intra_dc_math::validate_sample_type;
 use crate::plane_buf::PlaneSamples;
 use crate::{
@@ -36,27 +36,6 @@ pub use workspace_rows::IntraBlockFrame;
 pub type PaddedPlaneMut<T> = (core::ptr::NonNull<T>, usize, usize, usize, PlaneSize, u16);
 
 const MAX_INTRA_PREDICTION_SAMPLES: usize = 64 * 64;
-
-#[inline]
-fn copy_u16_narrow_simd<S: fearless_simd::Simd>(simd: S, target: &mut [u8], samples: &[u16]) {
-    use fearless_simd::{prelude::*, u16x8};
-    let (chunks, tail) = target.as_chunks_mut::<16>();
-    let (sources, src_tail) = samples.as_chunks::<16>();
-    let narrow = |lanes: &[u16; 16]| {
-        let (lo, hi) = lanes.split_at(8);
-        u16x8::from_slice(simd, lo)
-            .narrow(u16x8::from_slice(simd, hi))
-            .to_array()
-    };
-    for (dst, src) in chunks.iter_mut().zip(sources) {
-        *dst = narrow(src);
-    }
-    if !tail.is_empty() {
-        let mut padded = [0; 16];
-        padded[..tail.len()].copy_from_slice(src_tail); // splot-copy-ok: zero-padded last chunk of a narrowed row
-        tail.copy_from_slice(&narrow(&padded)[..tail.len()]); // splot-copy-ok: narrowed last chunk into the frame row
-    }
-}
 
 /// Mutable current-frame reconstruction workspace owning checked plane storage.
 #[derive(Debug)]
@@ -154,7 +133,17 @@ fn contiguous_span<T>(
 }
 
 fn ensure_surface_rect(band: PlaneRect, rect: PlaneRect) -> Result<()> {
-    if rect_is_within(rect, band) {
+    let ok = rect
+        .x()
+        .checked_sub(band.x())
+        .and_then(|ox| ox.checked_add(rect.width()))
+        .is_some_and(|r| r <= band.width())
+        && rect
+            .y()
+            .checked_sub(band.y())
+            .and_then(|oy| oy.checked_add(rect.height()))
+            .is_some_and(|b| b <= band.height());
+    if ok {
         Ok(())
     } else {
         Err(bounds_err("workspace row band rectangle"))
@@ -218,19 +207,6 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         fn rect_mut(&mut self, pl: PlaneId, rc: PlaneRect) -> Option<(&mut [T], usize)> => if let Self::Frame(w) = self { w.plane_mut(pl).ok()?.rect_mut(rc) } else { self.contiguous_rect(pl, rc).ok()? };
         "Writes one contiguous rectangular prediction block using caller-selected `backend`."
         fn write_rect_block_with(&mut self, be: SimdBackend, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize, s: &[T]) -> Result<()> => self.write_rect_with(be, pl, checked_sample_block_rect(x, y, sz, s.len())?, s, sz.width());
-        "Writes row-strided `u16` prediction samples directly into this surface using `backend`."
-        fn write_u16_rect_with(&mut self, be: SimdBackend, pl: PlaneId, rc: PlaneRect, src: &[u16], src_st: usize) -> Result<()> => {
-            let max = self.info().bit_depth().max_sample();
-            let (dst, st, local, rc) = self.resolve_clipped_target_mut(pl, rc)?;
-            validate_strided_source_len(rc, src.len(), src_st)?;
-            if crate::sample_range::u16_samples_exceed_with(be, src, max) {
-                for (sample_index, &value) in src.iter().enumerate() {
-                    T::try_from_u16(value)?;
-                    if value > max { return Err(ReconError::SampleOutOfRange { plane: pl, sample_index, value, max }); }
-                }
-            }
-            copy_into_rect(dst, st, local, rc, (src, src_st), |dst_row, src_row| copy_u16_samples(be, dst_row, src_row))
-        };
         "The `Self::rect_mut` targets of `rect` in both chroma planes, or `None` if either is `None`."
         fn chroma_rects_mut(&mut self, rc: PlaneRect) -> Option<[(&mut [T], usize); 2]> => {
             fn rect_span<'a, T: ReconSample>(t: &'a mut CurrentFramePlaneRect<'_, T>, rc: PlaneRect) -> Option<(&'a mut [T], usize)> {
@@ -695,10 +671,7 @@ impl<T: ReconSample> CurrentFramePlane<T> {
         let recycled = samples.len();
         samples
             .try_resize(req, fill.unwrap_or_default())
-            .map_err(|_| ReconError::WorkspaceAllocationFailed {
-                plane,
-                context: "sample buffer",
-            })?;
+            .map_err(|_| crate::error::alloc_err(plane, "sample buffer"))?;
         if let Some(fill) = fill {
             samples[..recycled.min(req)].fill(fill);
         }
@@ -890,15 +863,6 @@ fn ensure_rect_in_storage(pl: PlaneId, st: PlaneSize, rc: PlaneRect) -> Result<(
         Err(oob(pl, st, rc))
     }
 }
-fn rect_is_within(rc: PlaneRect, b: PlaneRect) -> bool {
-    let (Some(ox), Some(oy)) = (rc.x().checked_sub(b.x()), rc.y().checked_sub(b.y())) else {
-        return false;
-    };
-    ox.checked_add(rc.width()).is_some_and(|r| r <= b.width())
-        && oy
-            .checked_add(rc.height())
-            .is_some_and(|bt| bt <= b.height())
-}
 
 #[inline]
 fn copy_into_rect<T, S>(
@@ -976,38 +940,6 @@ fn copy_fixed_chunk<const N: usize, T: ReconSample>(dst: &mut [T], src: &[T], at
     // splot-copy-ok: a fixed chunk length folds into inline vector loads and stores.
     dst[at..at + N].copy_from_slice(&src[at..at + N]);
 }
-fn copy_u16_samples<T: ReconSample>(be: SimdBackend, dst: &mut [T], src: &[u16]) {
-    if let Some(d) = T::u16_slice_mut(dst) {
-        copy_row_samples(d, src);
-    } else if let Some(d) = T::u8_slice_mut(dst) {
-        let len = d.len().min(src.len());
-        splot_core::with_simd!(be, simd => copy_u16_narrow_simd(simd, &mut d[..len], &src[..len]));
-    }
-}
-
-fn validate_strided_source_len(rc: PlaneRect, len: usize, st: usize) -> Result<()> {
-    if st < rc.width() {
-        return Err(ReconError::StrideTooSmall {
-            stride_samples: st,
-            storage_width: rc.width(),
-        });
-    }
-    let exp = rc
-        .height()
-        .checked_sub(1)
-        .ok_or(ReconError::ZeroDimension {
-            field: "workspace rectangle height",
-        })?
-        .checked_mul(st)
-        .ok_or(ovf("current-frame workspace source row span"))?
-        .checked_add(rc.width())
-        .ok_or(ovf("current-frame workspace source sample span"))?;
-    if len < exp {
-        return Err(len_err(exp, len));
-    }
-    Ok(())
-}
-
 fn validate_write_source_with<T: ReconSample>(
     be: SimdBackend,
     pl: PlaneId,
@@ -1017,7 +949,16 @@ fn validate_write_source_with<T: ReconSample>(
     dst_st: usize,
     max: u16,
 ) -> Result<()> {
-    validate_strided_source_len(rc, src.len(), src_st)?;
+    if src_st < rc.width() {
+        return Err(stride_err(src_st, rc.width()));
+    }
+    let exp = (rc.height() - 1)
+        .checked_mul(src_st)
+        .and_then(|s| s.checked_add(rc.width()))
+        .ok_or(ovf("current-frame workspace source sample span"))?;
+    if src.len() < exp {
+        return Err(len_err(exp, src.len()));
+    }
     let base0 = rc
         .y()
         .checked_mul(dst_st)

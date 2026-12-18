@@ -2354,6 +2354,20 @@ fn order_hints_map_references_to_display_pairs() {
     assert_eq!(pairs(7, &[1, 3]), [Some((7, 6)), Some((7, 8))]);
 }
 
+/// A 72x40 panning stream at preset 6 with custom config tweaks.
+fn panning_p6_stream(
+    (chroma, bit_depth): (PixelFormat, BitDepth),
+    frames: u32,
+    threads: usize,
+    configure: impl FnOnce(&mut Config),
+) -> (Vec<Vec<u8>>, Vec<u8>) {
+    let mut cfg = config(72, 40, bit_depth, 6, 150);
+    cfg.chroma = chroma;
+    cfg.threads = splot_parallel::ThreadCount::from(threads);
+    configure(&mut cfg);
+    encode_frames(&cfg, (0..frames).map(|index| panning_frame(&cfg, index)))
+}
+
 #[test]
 fn resolve_rejects_unencodable_sample_aspect_ratio() {
     let mut config = Config::new(64, 64);

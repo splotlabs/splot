@@ -266,15 +266,9 @@ fn walk_bru(act: bool, p: &[u8]) -> SbRun<'_> {
     run_wu(p, &mut wu, f).unwrap()
 }
 
-fn walk_edge_dq(ext: bool, syms: &[(S, u8)]) -> Vec<CapturedLeaf> {
+fn walk_dq(walk: fn(bool, &[u8]) -> SbRun<'_>, flag: bool, syms: &[(S, u8)]) -> Vec<CapturedLeaf> {
     let pay = dq_term(syms);
-    let (ls, mut out) = walk_edge_sb(ext, &pay);
-    assert_walk_end(&mut out, syms.len());
-    ls
-}
-fn walk_bru_dq(act: bool, syms: &[(S, u8)]) -> Vec<CapturedLeaf> {
-    let pay = dq_term(syms);
-    let (ls, mut out) = walk_bru(act, &pay);
+    let (ls, mut out) = walk(flag, &pay);
     assert_walk_end(&mut out, syms.len());
     ls
 }
@@ -285,7 +279,7 @@ fn walk_reads_intra_region_type_then_luma_tree_then_chroma_block() {
     const SYMS: [(S, u8); 5] = [
         (REG_64X32, INTRA_REGION), (RECT_32X16, 1), (EXT_32X16, 0), (SPLIT_16X8, 0), (SPLIT_16X8, 0),
     ];
-    let ls = walk_edge_dq(true, &SYMS);
+    let ls = walk_dq(walk_edge_sb, true, &SYMS);
     eqs! {
         ls.iter().map(shape).collect::<Vec<_>>() => [(4, 0, B16X8, true), (5, 4, B16X8, true), (5, 0, B64X32, true)];
         (ls[0].fr.part, ls[1].fr.part, ls[2].fr.is_chroma_part()) => (DecodeBlockPart::LumaPart, DecodeBlockPart::LumaPart, true);
@@ -293,17 +287,17 @@ fn walk_reads_intra_region_type_then_luma_tree_then_chroma_block() {
 }
 #[test]
 fn bru_inactive_superblock_reads_mode_then_infers_partition_none() {
-    let ls = walk_bru_dq(true, &[(S::BruMode, 0)]);
+    let ls = walk_dq(walk_bru, true, &[(S::BruMode, 0)]);
     eqs! { (ls.len(), ls[0].n, ls[0].fr.b_size.index(), ls[0].fr.bru_active()) => (1, 1, B32, false); }
 }
 #[test]
 fn bru_active_superblock_reads_its_partition() {
-    let ls = walk_bru_dq(true, &[(S::BruMode, 2), (do_split(8), 0)]);
+    let ls = walk_dq(walk_bru, true, &[(S::BruMode, 2), (do_split(8), 0)]);
     eqs! { (ls.len(), ls[0].n, ls[0].fr.bru_active()) => (1, 2, true); }
 }
 #[test]
 fn inactive_bru_tile_reads_no_mode_symbol() {
-    let ls = walk_bru_dq(false, &[]);
+    let ls = walk_dq(walk_bru, false, &[]);
     eqs! { (ls[0].n, ls[0].fr.bru_active()) => (0, false); }
 }
 #[test]
@@ -647,13 +641,13 @@ fn cursor_extended_sdp_bru_lr_gates_and_limits() {
         let ch = ext_child(sz, B128, Tree::Shared, true);
         assert_eq!(can_read(&f_ext, ch, Part::Vert, true), exp);
     }
-    let lm = walk_edge_dq(true, &MIX_S);
+    let lm = walk_dq(walk_edge_sb, true, &MIX_S);
     eqs! { lm.iter().map(shape).collect::<Vec<_>>() => [(7, 0, B16X8, false), (9, 4, B16X8, false)]; }
     assert!(lm.iter().all(|l| l.fr.part == DecodeBlockPart::Shared));
-    let ln = walk_edge_dq(false, &NO_S);
+    let ln = walk_dq(walk_edge_sb, false, &NO_S);
     eqs! { ln.iter().map(shape).collect::<Vec<_>>() => [(3, 0, B16X8, false), (4, 4, B16X8, false)]; }
     let (le, oe) = walk_edge_sb(true, &[]);
-    let ls = walk_bru_dq(true, &[(S::BruMode, 1)]);
+    let ls = walk_dq(walk_bru, true, &[(S::BruMode, 1)]);
     let (_, ob) = walk_bru(true, &[]);
     ok! {
         le[0].n >= 1 && oe.symbols.exit_symbol().is_err(); !ls[0].fr.bru_active();

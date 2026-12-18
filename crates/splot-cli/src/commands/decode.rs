@@ -46,12 +46,7 @@ enum DecodeOutputFormat {
 
 impl DecodeOutputFormat {
     fn as_str(self) -> &'static str {
-        match self {
-            Self::Y4m => "y4m",
-            Self::Raw => "raw",
-            Self::Hash => "hash",
-            Self::Null => "null",
-        }
+        ["y4m", "raw", "hash", "null"][self as usize]
     }
 }
 
@@ -139,48 +134,44 @@ fn parse_output_mask(v: &str, max: u32, name: &str) -> core::result::Result<u32,
     }
     Ok(mask)
 }
-macro_rules! layer_parsers {
-    ($(($lf:ident, $mf:ident, $sel:ident, $id:ident, $lmax:literal, $mmax:literal, $mty:ty, $name:literal)),* $(,)?) => {$(
-        fn $lf(v: &str) -> core::result::Result<$sel, String> {
-            Ok(parse_layer_arg(v, $lmax, $name)?.map_or($sel::All, |id| $sel::Target($id::from_bits(id))))
-        }
-        fn $mf(v: &str) -> core::result::Result<$sel, String> {
-            Ok($sel::OutputMask(parse_output_mask(v, $mmax, $name)? as $mty))
-        }
-    )*};
+fn parse_temporal_layer(v: &str) -> core::result::Result<TemporalLayerSelection, String> {
+    Ok(
+        parse_layer_arg(v, 3, "temporal")?.map_or(TemporalLayerSelection::All, |id| {
+            TemporalLayerSelection::Target(TemporalLayerId::from_bits(id))
+        }),
+    )
 }
-layer_parsers!(
-    (
-        parse_temporal_layer,
-        parse_temporal_output_mask,
-        TemporalLayerSelection,
-        TemporalLayerId,
-        3,
-        0x0F,
-        u8,
-        "temporal"
-    ),
-    (
-        parse_embedded_layer,
-        parse_embedded_output_mask,
-        EmbeddedLayerSelection,
-        EmbeddedLayerId,
-        7,
-        0xFF,
-        u8,
-        "embedded"
-    ),
-    (
-        parse_extended_layer,
-        parse_extended_output_mask,
-        ExtendedLayerSelection,
-        ExtendedLayerId,
-        30,
+fn parse_temporal_output_mask(v: &str) -> core::result::Result<TemporalLayerSelection, String> {
+    Ok(TemporalLayerSelection::OutputMask(
+        parse_output_mask(v, 0x0F, "temporal")? as u8,
+    ))
+}
+fn parse_embedded_layer(v: &str) -> core::result::Result<EmbeddedLayerSelection, String> {
+    Ok(
+        parse_layer_arg(v, 7, "embedded")?.map_or(EmbeddedLayerSelection::All, |id| {
+            EmbeddedLayerSelection::Target(EmbeddedLayerId::from_bits(id))
+        }),
+    )
+}
+fn parse_embedded_output_mask(v: &str) -> core::result::Result<EmbeddedLayerSelection, String> {
+    Ok(EmbeddedLayerSelection::OutputMask(
+        parse_output_mask(v, 0xFF, "embedded")? as u8,
+    ))
+}
+fn parse_extended_layer(v: &str) -> core::result::Result<ExtendedLayerSelection, String> {
+    Ok(
+        parse_layer_arg(v, 30, "extended")?.map_or(ExtendedLayerSelection::All, |id| {
+            ExtendedLayerSelection::Target(ExtendedLayerId::from_bits(id))
+        }),
+    )
+}
+fn parse_extended_output_mask(v: &str) -> core::result::Result<ExtendedLayerSelection, String> {
+    Ok(ExtendedLayerSelection::OutputMask(parse_output_mask(
+        v,
         0x7FFF_FFFF,
-        u32,
-        "extended"
-    ),
-);
+        "extended",
+    )?))
+}
 
 fn parse_u8_bounded(v: &str, max: u8, name: &str) -> core::result::Result<u8, String> {
     v.parse::<u8>()
@@ -214,13 +205,11 @@ fn parse_y4m_frame_rate(v: &str) -> core::result::Result<Y4mFrameRate, String> {
     let (n, d) = v
         .split_once(':')
         .ok_or_else(|| "frame rate must use NUM:DEN syntax".to_owned())?;
-    let n = n
-        .parse()
-        .map_err(|_| "frame-rate numerator must be a 32-bit unsigned integer".to_owned())?;
-    let d = d
-        .parse()
-        .map_err(|_| "frame-rate denominator must be a 32-bit unsigned integer".to_owned())?;
-    Y4mFrameRate::new(n, d).map_err(|e| e.to_string())
+    let parse = |s: &str, kind: &str| {
+        s.parse()
+            .map_err(|_| format!("frame-rate {kind} must be a 32-bit unsigned integer"))
+    };
+    Y4mFrameRate::new(parse(n, "numerator")?, parse(d, "denominator")?).map_err(|e| e.to_string())
 }
 
 struct OptD<T>(Option<T>);
@@ -284,9 +273,6 @@ fn render_text_diagnostic(
     }
     err.flush()
 }
-
-macro_rules! ser_kv { ($m:ident; $($k:literal => $v:expr),* $(,)?) => { $($m.serialize_entry($k, &$v)?;)* }; }
-macro_rules! ser_opt { ($m:ident; $($k:literal => $v:expr),* $(,)?) => { $(if let Some(ref v) = $v { $m.serialize_entry($k, v)?; })* }; }
 
 struct DecodeDiagnosticJson<'a>(&'a DecodeDiagnosticReport, DecodeOutputFormat);
 impl Serialize for DecodeDiagnosticJson<'_> {
@@ -393,21 +379,17 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
             .ok_or_else(|| anyhow::anyhow!("failed to plan decode input: {error}"))?,
     };
     if args.json {
-        let view = DecodeDiagnosticJson(&report, fmt);
         let to_err = matches!(fmt, DecodeOutputFormat::Y4m | DecodeOutputFormat::Raw)
             && output.is_some_and(is_stdout_path);
-        let write_json = |w: &mut dyn io::Write| -> Result<()> {
-            let mut out = BufWriter::new(w);
-            serde_json::to_writer_pretty(&mut out, &view)
-                .context("failed to serialize decode diagnostic")?;
-            writeln!(out)?;
-            Ok(out.flush()?)
-        };
-        if to_err {
-            write_json(&mut io::stderr().lock())?;
+        let mut out: BufWriter<Box<dyn io::Write>> = BufWriter::new(if to_err {
+            Box::new(io::stderr().lock())
         } else {
-            write_json(&mut io::stdout().lock())?;
-        }
+            Box::new(io::stdout().lock())
+        });
+        serde_json::to_writer_pretty(&mut out, &DecodeDiagnosticJson(&report, fmt))
+            .context("failed to serialize decode diagnostic")?;
+        writeln!(out)?;
+        out.flush()?;
     } else {
         render_text_diagnostic(&report, fmt)?;
     }
@@ -416,7 +398,7 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
 
 fn artifact_op(a: usize, op: usize) -> DecodeOutputOperation {
     use DecodeOutputOperation as D;
-    [
+    const OPS: [[D; 8]; 2] = [
         [
             D::WriteY4mStream,
             D::ResolveY4mOutputPath,
@@ -437,7 +419,8 @@ fn artifact_op(a: usize, op: usize) -> DecodeOutputOperation {
             D::RenameRawOutput,
             D::CleanupRawTempFile,
         ],
-    ][a][op]
+    ];
+    OPS[a][op]
 }
 
 fn publish_output(
@@ -491,7 +474,7 @@ fn publish_output_with<E: From<DecodeError>>(
         return write_stream_output(f, artifact, write, ignore_err);
     }
     let final_name = path.file_name().filter(|n| !n.is_empty()).ok_or_else(|| {
-        let label = if artifact == 0 { "Y4M" } else { "raw" };
+        let label = ["Y4M", "raw"][artifact];
         output_io(
             artifact_op(artifact, 1),
             io::Error::new(
@@ -531,26 +514,63 @@ struct AtomicOutput<'a> {
 }
 
 impl AtomicOutput<'_> {
+    fn create_temp(&self) -> Result<(BufWriter<File>, PathBuf), DecodeError> {
+        let (nonce, (temp_label, path_name)) = (
+            OUTPUT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed),
+            [("y4m", "Y4M"), ("raw", "raw")][self.artifact],
+        );
+        let mut last_collision = None;
+        for attempt in 0..64 {
+            let name: OsString = format!(
+                ".splot-decode-{temp_label}-{}-{nonce}-{attempt}.tmp",
+                std::process::id()
+            )
+            .into();
+            if name == self.final_name {
+                continue;
+            }
+            let path = self.parent.join(name);
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(f) => return Ok((BufWriter::new(f), path)),
+                Err(s) if s.kind() == io::ErrorKind::AlreadyExists => last_collision = Some(s),
+                Err(s) => return Err(output_io(artifact_op(self.artifact, 2), s)),
+            }
+        }
+        Err(output_io(
+            artifact_op(self.artifact, 2),
+            last_collision.unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("could not allocate a unique {path_name} temporary output name"),
+                )
+            }),
+        ))
+    }
     fn open(&mut self) -> Result<&mut BufWriter<File>, DecodeError> {
         let (file, _) = match self.temp {
             Some(ref mut t) => t,
-            None => self.temp.insert(create_temp_file(
-                self.parent,
-                self.final_name,
-                self.artifact,
-            )?),
+            None => self.temp.insert(self.create_temp()?),
         };
         Ok(file)
     }
-    fn remember(&mut self, err: DecodeError) -> io::Error {
-        let msg = err.to_string();
-        self.write_error = Some(err);
-        io::Error::other(msg)
+    fn io_op<T>(
+        &mut self,
+        op_idx: usize,
+        f: impl FnOnce(&mut BufWriter<File>) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let op = artifact_op(self.artifact, op_idx);
+        self.open()
+            .and_then(|w| f(w).map_err(|s| output_io(op, s)))
+            .map_err(|err| {
+                let msg = err.to_string();
+                self.write_error = Some(err);
+                io::Error::other(msg)
+            })
     }
     fn finish(self) -> Result<(), DecodeError> {
         let (mut file, path) = match self.temp {
             Some(t) => t,
-            None => create_temp_file(self.parent, self.final_name, self.artifact)?,
+            None => self.create_temp()?,
         };
         let res = file
             .flush()
@@ -575,16 +595,10 @@ impl AtomicOutput<'_> {
 
 impl io::Write for AtomicOutput<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let op = artifact_op(self.artifact, 3);
-        self.open()
-            .and_then(|f| f.write(bytes).map_err(|s| output_io(op, s)))
-            .map_err(|e| self.remember(e))
+        self.io_op(3, |f| f.write(bytes))
     }
     fn flush(&mut self) -> io::Result<()> {
-        let op = artifact_op(self.artifact, 4);
-        self.open()
-            .and_then(|f| f.flush().map_err(|s| output_io(op, s)))
-            .map_err(|e| self.remember(e))
+        self.io_op(4, io::Write::flush)
     }
 }
 
@@ -606,47 +620,6 @@ fn write_stream_output<E: From<DecodeError>>(
 
 fn is_stdout_path(path: &Path) -> bool {
     matches!(path.to_str(), Some("-" | "/dev/stdout"))
-}
-
-fn create_temp_file(
-    parent: &Path,
-    final_name: &OsStr,
-    a: usize,
-) -> Result<(BufWriter<File>, PathBuf), DecodeError> {
-    let (nonce, (temp_label, path_name)) = (
-        OUTPUT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed),
-        if a == 0 {
-            ("y4m", "Y4M")
-        } else {
-            ("raw", "raw")
-        },
-    );
-    let mut last_collision = None;
-    for attempt in 0..64 {
-        let name: OsString = format!(
-            ".splot-decode-{temp_label}-{}-{nonce}-{attempt}.tmp",
-            std::process::id()
-        )
-        .into();
-        if name == final_name {
-            continue;
-        }
-        let path = parent.join(name);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(f) => return Ok((BufWriter::new(f), path)),
-            Err(s) if s.kind() == io::ErrorKind::AlreadyExists => last_collision = Some(s),
-            Err(s) => return Err(output_io(artifact_op(a, 2), s)),
-        }
-    }
-    Err(output_io(
-        artifact_op(a, 2),
-        last_collision.unwrap_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("could not allocate a unique {path_name} temporary output name"),
-            )
-        }),
-    ))
 }
 
 fn cleanup_temp_file<E: From<DecodeError>>(path: &Path, a: usize, err: E) -> E {

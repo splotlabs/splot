@@ -293,18 +293,6 @@ mod proptests {
             _ => ObuType::RasFrame,
         }
     }
-    fn push_uvlc(bits: &mut Vec<u8>, value: u32) {
-        let mut encoded = crate::write::test_bits::Bits::default();
-        encoded.uvlc(value);
-        bits.extend(encoded.bits);
-    }
-    fn pack(bits: &[u8]) -> Vec<u8> {
-        let mut out = crate::write::test_bits::Bits::default();
-        for &bit in bits {
-            out.bit(bit & 1);
-        }
-        out.into_bytes()
-    }
     proptest! {
         #[test]
         fn prefix_round_trips(
@@ -314,12 +302,12 @@ mod proptests {
             seq_header_id in 0u32..4096,
         ) {
             let kind = obu_type(type_idx);
-            let mut bits = Vec::new();
-            push_uvlc(&mut bits, cur_mfh_id);
+            let mut bits = crate::write::test_bits::Bits::default();
+            bits.uvlc(cur_mfh_id);
             if cur_mfh_id == 0 {
-                push_uvlc(&mut bits, seq_header_id);
+                bits.uvlc(seq_header_id);
             }
-            let bytes = pack(&bits);
+            let bytes = bits.into_bytes();
             let mut reader = BitReader::new(&bytes, ByteOffset::new(0));
             if let Ok(prefix) = parse_frame_header_prefix(&mut reader, kind, first_pic) {
                 let mut writer = BitWriter::new();

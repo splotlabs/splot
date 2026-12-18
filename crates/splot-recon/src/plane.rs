@@ -5,9 +5,7 @@
 #![allow(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 
 use crate::error::{len_err, ovf};
-use crate::{
-    PlaneBuf, PlaneRect, PlaneRefRows, PlaneSize, PlaneSlice, ReconError, ReconSample, Result,
-};
+use crate::{PlaneBuf, PlaneRect, PlaneRefRows, PlaneSize, PlaneSlice, ReconSample, Result};
 use core::mem;
 
 /// Padded sample border allocated on all four sides of full decoded/reference planes.
@@ -77,10 +75,7 @@ impl<T: ReconSample> Plane<T> {
                 .checked_add(2 * b)
                 .ok_or(ovf("plane minimum stride"))?
         {
-            return Err(ReconError::StrideTooSmall {
-                stride_samples: stride,
-                storage_width: st.width(),
-            });
+            return Err(crate::error::stride_err(stride, st.width()));
         }
         vis.ensure_within(st)?;
         let (req, exp_origin) = Self::padded_geometry(st, stride, b)?;
@@ -187,6 +182,7 @@ fn replicate_border_rows<T: Copy>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ReconError;
     #[test]
     fn plane_validates_geometry_and_iterates_visible_rows() {
         let (sz, vis) = (

@@ -212,10 +212,7 @@ pub fn subpel_predict_block_strided_into_with<T: ReconSample, O: ReconSample>(
             max: params.bit_depth.max_sample(),
         }
     } else {
-        return Err(ReconError::SampleTypeUnsupportedBitDepth {
-            sample_type: O::TYPE_NAME,
-            bit_depth: params.bit_depth,
-        });
+        return Err(crate::error::bad_depth::<O>(params.bit_depth));
     };
     block::predict(backend, reference, params, sink, None);
     Ok(())
@@ -227,22 +224,14 @@ fn validate_output_len(
     output_stride: usize,
 ) -> Result<()> {
     if output_stride < params.w {
-        return Err(ReconError::StrideTooSmall {
-            stride_samples: output_stride,
-            storage_width: params.w,
-        });
+        return Err(crate::error::stride_err(output_stride, params.w));
     }
     let output_len = (params.h - 1)
         .checked_mul(output_stride)
         .and_then(|n| n.checked_add(params.w))
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "strided subpel output sample count",
-        })?;
+        .ok_or(crate::error::ovf("strided subpel output sample count"))?;
     if len < output_len {
-        return Err(ReconError::BufferLengthMismatch {
-            expected: output_len,
-            actual: len,
-        });
+        return Err(crate::error::len_err(output_len, len));
     }
     Ok(())
 }
@@ -336,14 +325,9 @@ fn validate_compound_average<P>(
     let sample_count = params
         .w
         .checked_mul(params.h)
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "compound prediction sample count",
-        })?;
+        .ok_or(crate::error::ovf("compound prediction sample count"))?;
     if pred0.len() != sample_count {
-        return Err(ReconError::BufferLengthMismatch {
-            expected: sample_count,
-            actual: pred0.len(),
-        });
+        return Err(crate::error::len_err(sample_count, pred0.len()));
     }
     validate_output_len(params, output_len, output_stride)
 }
@@ -402,10 +386,7 @@ pub fn subpel_predict_block_compound_average_strided_into_with<
             max: params.bit_depth.max_sample(),
         }
     } else {
-        return Err(ReconError::SampleTypeUnsupportedBitDepth {
-            sample_type: O::TYPE_NAME,
-            bit_depth: params.bit_depth,
-        });
+        return Err(crate::error::bad_depth::<O>(params.bit_depth));
     };
     block::predict(backend, reference, params, sink, scratch);
     Ok(())
@@ -631,32 +612,26 @@ fn validate_subpel_params(params: &SubpelPredictParams) -> Result<usize> {
         });
     }
     if w > MAX_BLOCK_DIM || h > MAX_BLOCK_DIM {
-        return Err(ReconError::InvalidParameter {
-            context: "subpel block dimension exceeds 256",
-        });
+        return Err(crate::error::param_err(
+            "subpel block dimension exceeds 256",
+        ));
     }
     if step_x < 0 || step_y < 0 {
-        return Err(ReconError::InvalidParameter {
-            context: "subpel step must be non-negative",
-        });
+        return Err(crate::error::param_err("subpel step must be non-negative"));
     }
     if !(MIN_SCALE_STEP..=MAX_SCALE_STEP).contains(&step_x)
         || !(MIN_SCALE_STEP..=MAX_SCALE_STEP).contains(&step_y)
     {
-        return Err(ReconError::ArithmeticOverflow {
-            context: "subpel step outside AV2 reference-scaling range",
-        });
+        return Err(crate::error::ovf(
+            "subpel step outside AV2 reference-scaling range",
+        ));
     }
     if (i64::from(last_x) - i64::from(first_x)) | (i64::from(last_y) - i64::from(first_y)) < 0 {
-        return Err(ReconError::InvalidBounds {
-            context: "subpel reference clip bounds",
-        });
+        return Err(crate::error::bounds_err("subpel reference clip bounds"));
     }
     start_x
         .checked_add((w as i32 - 1) * step_x)
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "subpel horizontal coordinate",
-        })?;
+        .ok_or(crate::error::ovf("subpel horizontal coordinate"))?;
     Ok(
         ((((h as i32 - 1) * step_y + (1 << SCALE_SUBPEL_BITS) - 1) >> SCALE_SUBPEL_BITS) + 8)
             as usize,

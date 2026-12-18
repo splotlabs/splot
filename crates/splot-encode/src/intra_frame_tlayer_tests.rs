@@ -22,17 +22,19 @@ const TLAYER_CASES: [(PixelFormat, BitDepth, u8); 3] = [
 /// 26 panning frames at preset 6 (mini-GOPs of 8, the loop filters on) with
 /// `max_tlayer_id`, `implicit_output` and the `extra` preset overrides on `threads` threads: the
 /// config, the packets and the encoder recon in display order.
-fn tlayer_stream(
+fn tlayer_stream_with(
     (chroma, bit_depth, max_tlayer_id): (PixelFormat, BitDepth, u8),
+    implicit_output: bool,
     extra: &[(&str, &str)],
     threads: usize,
 ) -> (Config, Vec<Packet>, Vec<u8>) {
     let mut config = config(72, 40, bit_depth, 6, 150);
     config.chroma = chroma;
     let max_tlayer_id = max_tlayer_id.to_string();
+    let implicit_str = if implicit_output { "true" } else { "false" };
     config.preset_overrides = [
         ("max_tlayer_id", max_tlayer_id.as_str()),
-        ("implicit_output", "true"),
+        ("implicit_output", implicit_str),
     ]
     .into_iter()
     .chain(extra.iter().copied())
@@ -42,6 +44,14 @@ fn tlayer_stream(
     config.frame_metadata.timecode = true;
     let (packets, expected) = carry::encoder_packets(&config, FRAMES, panning_frame);
     (config, packets, expected)
+}
+
+fn tlayer_stream(
+    case: (PixelFormat, BitDepth, u8),
+    extra: &[(&str, &str)],
+    threads: usize,
+) -> (Config, Vec<Packet>, Vec<u8>) {
+    tlayer_stream_with(case, true, extra, threads)
 }
 
 /// The temporal units of `packets` without the OBUs above temporal layer `n`
@@ -300,25 +310,11 @@ fn avm_decodes_temporal_layer_streams_at_each_operating_point() {
 /// 26 panning frames at preset 6 with `max_tlayer_id` and `implicit_output = false`
 /// (repacking hidden frames into lower-or-equal-layer output TUs, § 7.3.6).
 fn explicit_tlayer_stream(
-    (chroma, bit_depth, max_tlayer_id): (PixelFormat, BitDepth, u8),
+    case: (PixelFormat, BitDepth, u8),
     extra: &[(&str, &str)],
     threads: usize,
 ) -> (Config, Vec<Packet>, Vec<u8>) {
-    let mut config = config(72, 40, bit_depth, 6, 150);
-    config.chroma = chroma;
-    let max_tlayer_id = max_tlayer_id.to_string();
-    config.preset_overrides = [
-        ("max_tlayer_id", max_tlayer_id.as_str()),
-        ("implicit_output", "false"),
-    ]
-    .into_iter()
-    .chain(extra.iter().copied())
-    .map(|(field, value)| (field.to_owned(), value.to_owned()))
-    .collect();
-    config.threads = splot_parallel::ThreadCount::from(threads);
-    config.frame_metadata.timecode = true;
-    let (packets, expected) = carry::encoder_packets(&config, FRAMES, panning_frame);
-    (config, packets, expected)
+    tlayer_stream_with(case, false, extra, threads)
 }
 
 /// Asserts that every non-empty TU in every sub-bitstream `0..=max_tlayer_id`

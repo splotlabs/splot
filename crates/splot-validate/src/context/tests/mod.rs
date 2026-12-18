@@ -83,14 +83,13 @@ fn cmvs_starts_outside() {
 }
 #[test]
 fn msdo_observer_reports_first_then_unchanged() {
-    let mut o = MsdoObserver::default();
-    assert_eq!(
-        (
-            obs(&mut o, &msdo(1, 2, 0, 1, None)),
-            obs(&mut o, &msdo(1, 2, 0, 1, None))
-        ),
-        (MsdoObservation::First, MsdoObservation::Unchanged)
-    );
+    for record in [msdo(1, 2, 0, 1, None), msdo(0, 0, 0, 0, None)] {
+        let mut o = MsdoObserver::default();
+        assert_eq!(
+            (obs(&mut o, &record), obs(&mut o, &record)),
+            (MsdoObservation::First, MsdoObservation::Unchanged)
+        );
+    }
 }
 #[test]
 fn msdo_observer_detects_each_condition_two_key_field_change() {
@@ -115,17 +114,6 @@ fn msdo_observer_detects_each_condition_two_key_field_change() {
             obs(&mut o, &msdo(1, 2, 0, 1, Some(2)))
         ),
         (MsdoObservation::First, MsdoObservation::Changed)
-    );
-}
-#[test]
-fn msdo_observer_ignores_non_key_field_changes() {
-    let mut o = MsdoObserver::default();
-    assert_eq!(
-        (
-            obs(&mut o, &msdo(0, 0, 0, 0, None)),
-            obs(&mut o, &msdo(0, 0, 0, 0, None))
-        ),
-        (MsdoObservation::First, MsdoObservation::Unchanged)
     );
 }
 #[test]

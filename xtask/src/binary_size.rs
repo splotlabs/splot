@@ -4,12 +4,13 @@
 //! Release size budgets (`cargo xtask check-binary-size`).
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 
-use crate::util::{cargo_bin, load_toml, run_cmd, target_profile_dir};
+use crate::util::{cargo_bin, load_toml, run_checked, run_cmd, target_profile_dir};
 
 const BUDGET_REL: &str = "tests/perf/binary-size.toml";
 const SLACK_BYTES: u64 = 100_000;
@@ -34,15 +35,12 @@ pub(crate) fn check_binary_size(root: &Path, artifact: Option<Artifact>) -> Resu
         check_artifact("splot", &cli, budgets.budget.get(&target).copied(), &target)?;
     }
     if artifact != Some(Artifact::Cli) {
-        let out = run_cmd(
-            &cargo_bin(),
+        run_checked(
+            cargo_bin(),
             Some(root),
             &[],
-            &["build", "--release", "-p", "splot-capi", "--locked"],
+            ["build", "--release", "-p", "splot-capi", "--locked"],
         )?;
-        if !out.status.success() {
-            bail!("cargo build --release -p splot-capi failed");
-        }
         let capi = target_profile_dir(root, "release").join(format!(
             "{}splot_capi{}",
             std::env::consts::DLL_PREFIX,
@@ -63,7 +61,7 @@ fn check_artifact(artifact: &str, path: &Path, budget: Option<u64>, target: &str
         .with_context(|| format!("stat {}", path.display()))?
         .len();
     let mut line = verdict(artifact, size, budget, target)?;
-    if let Ok(out) = run_cmd("readelf", None, &[], &["-SW", &path.to_string_lossy()])
+    if let Ok(out) = run_cmd("readelf", None, &[], [OsStr::new("-SW"), path.as_os_str()])
         && out.status.success()
         && let Ok(s) = String::from_utf8(out.stdout)
         && let Some(secs) = parse_elf_sections(&s)
@@ -86,11 +84,14 @@ fn verdict(artifact: &str, size: u64, budget: Option<u64>, target: &str) -> Resu
             size - budget
         );
     }
-    let mut line = format!("{target}: {artifact} is {size} bytes (budget {budget})");
-    if budget - size > SLACK_BYTES {
-        line.push_str("; lower the budget to keep the saving");
-    }
-    Ok(line)
+    let slack = if budget - size > SLACK_BYTES {
+        "; lower the budget to keep the saving"
+    } else {
+        ""
+    };
+    Ok(format!(
+        "{target}: {artifact} is {size} bytes (budget {budget}){slack}"
+    ))
 }
 
 fn parse_elf_sections(output: &str) -> Option<String> {
@@ -103,13 +104,12 @@ fn parse_elf_sections(output: &str) -> Option<String> {
         let Some(name @ (".text" | ".rodata")) = cols.next() else {
             continue;
         };
-        let Some(sz) = cols.nth(3).and_then(|h| u64::from_str_radix(h, 16).ok()) else {
-            continue;
-        };
-        if name == ".text" {
-            text = Some(sz);
-        } else {
-            rodata = Some(sz);
+        if let Some(sz) = cols.nth(3).and_then(|h| u64::from_str_radix(h, 16).ok()) {
+            *(if name == ".text" {
+                &mut text
+            } else {
+                &mut rodata
+            }) = Some(sz);
         }
     }
     match (text, rodata) {

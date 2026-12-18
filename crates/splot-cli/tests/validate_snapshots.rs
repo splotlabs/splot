@@ -16,39 +16,42 @@ fn validate(fixture: &str, extra: &[&str]) -> (Option<i32>, String) {
 }
 
 #[test]
-fn validate_max_diagnostics_text() {
-    let (code, stdout) = validate("bad-global-xlayer.av2", &["--max-diagnostics", "1"]);
-    assert_eq!(code, Some(1));
-    insta::assert_snapshot!("validate_max_diagnostics_text", stdout);
-}
-
-#[test]
-fn validate_max_diagnostics_json() {
-    let (code, stdout) = validate(
-        "bad-global-xlayer.av2",
-        &["--max-diagnostics", "1", "--json"],
-    );
-    assert_eq!(code, Some(1));
-    insta::assert_snapshot!("validate_max_diagnostics_json", stdout);
-}
-
-#[test]
-fn validate_summary_only_text() {
-    let (code, stdout) = validate("bad-global-xlayer.av2", &["--summary-only"]);
-    assert_eq!(code, Some(1));
-    insta::assert_snapshot!("validate_summary_only_text", stdout);
-}
-
-#[test]
-fn validate_summary_only_json() {
-    let (code, stdout) = validate("bad-global-xlayer.av2", &["--summary-only", "--json"]);
-    assert_eq!(code, Some(1));
-    insta::assert_snapshot!("validate_summary_only_json", stdout);
-}
-
-#[test]
-fn validate_summary_only_clean_text() {
-    let (code, stdout) = validate("frame-header-core.av2", &["--summary-only"]);
-    assert_eq!(code, Some(0));
-    insta::assert_snapshot!("validate_summary_only_clean_text", stdout);
+fn validate_output_control_snapshots() {
+    let cases: &[(&str, &str, &[&str], i32)] = &[
+        (
+            "validate_max_diagnostics_text",
+            "bad-global-xlayer.av2",
+            &["--max-diagnostics", "1"],
+            1,
+        ),
+        (
+            "validate_max_diagnostics_json",
+            "bad-global-xlayer.av2",
+            &["--max-diagnostics", "1", "--json"],
+            1,
+        ),
+        (
+            "validate_summary_only_text",
+            "bad-global-xlayer.av2",
+            &["--summary-only"],
+            1,
+        ),
+        (
+            "validate_summary_only_json",
+            "bad-global-xlayer.av2",
+            &["--summary-only", "--json"],
+            1,
+        ),
+        (
+            "validate_summary_only_clean_text",
+            "frame-header-core.av2",
+            &["--summary-only"],
+            0,
+        ),
+    ];
+    for &(name, fixture, extra, expected_code) in cases {
+        let (code, stdout) = validate(fixture, extra);
+        assert_eq!(code, Some(expected_code), "{name}");
+        insta::assert_snapshot!(name, stdout);
+    }
 }

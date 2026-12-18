@@ -5,10 +5,11 @@
 
 use splot_core::simd::SimdBackend;
 
+use crate::error::{bad_depth, ovf, param_err};
 use crate::intra_dc_math::{
     validate_intra_edge_samples, validate_output_shape, validate_sample_type,
 };
-use crate::{BitDepth, IntraRectBlockSize, ReconError, ReconSample, Result};
+use crate::{BitDepth, IntraRectBlockSize, ReconSample, Result};
 
 pub use crate::intra_edge_filter::filter_intra_edge_corner;
 
@@ -56,9 +57,7 @@ impl IntraDirectionalAngle {
         if Self::derivative_for(p_angle).is_some() {
             Ok(Self { p_angle })
         } else {
-            Err(ReconError::InvalidParameter {
-                context: "unsupported one-sided intra directional angle",
-            })
+            Err(param_err("unsupported one-sided intra directional angle"))
         }
     }
 
@@ -163,9 +162,7 @@ impl IntraMiddleDirectionalAngle {
         if p_angle > ZONE_1_MAX && p_angle < ZONE_3_MIN {
             Ok(Self { p_angle })
         } else {
-            Err(ReconError::InvalidParameter {
-                context: "unsupported middle intra directional angle",
-            })
+            Err(param_err("unsupported middle intra directional angle"))
         }
     }
 
@@ -471,9 +468,7 @@ fn validate_inputs<T: ReconSample>(
     } else {
         edges.left
     })
-    .ok_or(ReconError::InvalidParameter {
-        context: "missing directional intra edge",
-    })?;
+    .ok_or(param_err("missing directional intra edge"))?;
     validate_intra_edge_samples(edge, size.width() + size.height(), bit_depth)?;
     Ok(edge)
 }
@@ -496,13 +491,12 @@ fn validate_middle_inputs<T: ReconSample>(
     stride_samples: usize,
 ) -> Result<[&[T]; 2]> {
     validate_common::<T>(bit_depth, size, output_len, stride_samples)?;
-    let missing = |context| ReconError::InvalidParameter { context };
     let left = edges
         .left_with_minus_one
-        .ok_or_else(|| missing("missing middle directional intra left edge"))?;
+        .ok_or(param_err("missing middle directional intra left edge"))?;
     let above = edges
         .above_with_minus_one
-        .ok_or_else(|| missing("missing middle directional intra above edge"))?;
+        .ok_or(param_err("missing middle directional intra above edge"))?;
     validate_intra_edge_samples(left, size.height() + 1, bit_depth)?;
     validate_intra_edge_samples(above, size.width() + 1, bit_depth)?;
     Ok([left, above])
@@ -517,17 +511,16 @@ fn validate_middle_idif_mrl_inputs<T: ReconSample>(
     stride_samples: usize,
 ) -> Result<[&[T]; 2]> {
     validate_common::<T>(bit_depth, size, output_len, stride_samples)?;
-    let missing = |context| ReconError::InvalidParameter { context };
     let left = edges
         .left_idif
-        .ok_or_else(|| missing("missing middle directional MRL IDIF left edge"))?;
+        .ok_or(param_err("missing middle directional MRL IDIF left edge"))?;
     let above = edges
         .above_idif
-        .ok_or_else(|| missing("missing middle directional MRL IDIF above edge"))?;
+        .ok_or(param_err("missing middle directional MRL IDIF above edge"))?;
     let req = |side: usize, context| {
         side.checked_add(mrl_index)
             .and_then(|v| v.checked_add(4))
-            .ok_or(ReconError::ArithmeticOverflow { context })
+            .ok_or(ovf(context))
     };
     validate_intra_edge_samples(
         left,
@@ -620,7 +613,7 @@ fn dispatch_one_sided<T: ReconSample>(
             (output, stride_samples),
         );
     }
-    Err(unsupported_storage::<T>(bit_depth))
+    Err(bad_depth::<T>(bit_depth))
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -648,13 +641,6 @@ fn write_one_sided_lines<P: lines::LineSample>(
     )
 }
 
-fn unsupported_storage<T: ReconSample>(bit_depth: BitDepth) -> ReconError {
-    ReconError::SampleTypeUnsupportedBitDepth {
-        sample_type: T::TYPE_NAME,
-        bit_depth,
-    }
-}
-
 fn validate_one_sided_idif_inputs<T: ReconSample>(
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
@@ -666,22 +652,16 @@ fn validate_one_sided_idif_inputs<T: ReconSample>(
 ) -> Result<&[T]> {
     validate_common::<T>(bit_depth, size, output_len, stride_samples)?;
     if edges.is_above != angle.uses_above_edge() {
-        return Err(ReconError::InvalidParameter {
-            context: "mismatched one-sided IDIF directional edge",
-        });
+        return Err(param_err("mismatched one-sided IDIF directional edge"));
     }
     let edge = edges.edge;
     let mrl_ext = mrl_index
         .checked_mul(2)
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "one-sided directional angle IDIF edge length",
-        })?;
+        .ok_or(ovf("one-sided directional angle IDIF edge length"))?;
     let edge_len = (size.width() + size.height())
         .checked_add(4)
         .and_then(|v| v.checked_add(mrl_ext))
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "one-sided directional angle IDIF edge length",
-        })?;
+        .ok_or(ovf("one-sided directional angle IDIF edge length"))?;
     validate_intra_edge_samples(edge, edge_len, bit_depth)?;
     let max_base = one_sided_max_base(size, mrl_index)?;
     let (scaled, offset) = match angle.branch() {
@@ -696,15 +676,11 @@ fn validate_one_sided_idif_inputs<T: ReconSample>(
         .and_then(|v| i32::try_from(v).ok())
         .and_then(|v| v.checked_mul(i32::from(derivative)))
         .and_then(|idx| (idx >> 6).checked_add(i32::try_from(offset).ok()?))
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "one-sided directional angle projection index",
-        })?;
+        .ok_or(ovf("one-sided directional angle projection index"))?;
     logical_edge_offset(-1, 2, edge.len())?;
     let last_tap = max_base
         .checked_add(DR_INTERP_FILTER_TAPS as i32 - 2)
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "one-sided directional angle IDIF tap index",
-        })?;
+        .ok_or(ovf("one-sided directional angle IDIF tap index"))?;
     logical_edge_offset(last_tap, 2, edge.len())?;
     Ok(edge)
 }
@@ -717,12 +693,8 @@ fn one_sided_max_base(size: IntraRectBlockSize, mrl_index: usize) -> Result<i32>
                 .checked_sub(1)?
                 .checked_add(ext)
         })
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "one-sided directional angle maxBase",
-        })?;
-    i32::try_from(max_base).map_err(|_| ReconError::ArithmeticOverflow {
-        context: "one-sided directional angle maxBase range",
-    })
+        .ok_or(ovf("one-sided directional angle maxBase"))?;
+    i32::try_from(max_base).map_err(|_| ovf("one-sided directional angle maxBase range"))
 }
 
 fn write_one_sided_idif_prediction<T: ReconSample>(
@@ -797,7 +769,7 @@ fn dispatch_middle<T: ReconSample>(
             stride_samples,
         );
     }
-    Err(unsupported_storage::<T>(bit_depth))
+    Err(bad_depth::<T>(bit_depth))
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -889,9 +861,7 @@ fn logical_edge_offset(logical_index: i32, shift: i32, len: usize) -> Result<usi
         .checked_add(shift)
         .and_then(|v| usize::try_from(v).ok())
         .filter(|&offset| offset < len)
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "directional angle logical edge coverage",
-        })?;
+        .ok_or(ovf("directional angle logical edge coverage"))?;
     Ok(offset)
 }
 

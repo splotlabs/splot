@@ -8,7 +8,7 @@ use fearless_simd::{Simd, prelude::*, u8x16, u16x8, u32x4, u32x8};
 use splot_core::simd::SimdBackend;
 
 use crate::error::{len_err, ovf};
-use crate::{ReconError, ReconSample, Result, intra_dc_math::IntraLaneSample};
+use crate::{ReconSample, Result, intra_dc_math::IntraLaneSample};
 
 /// Samples from the visible part of an alpha plane row.
 #[derive(Clone, Copy, Debug)]
@@ -75,9 +75,7 @@ impl<T: IntraLaneSample> AtlasSample for T {
             return Ok(());
         }
         if source.is_empty() {
-            return Err(ReconError::ZeroDimension {
-                field: "atlas source width",
-            });
+            return Err(crate::error::zero_dim("atlas source width"));
         }
         let src_w = u32::try_from(source.len()).map_err(|_| ovf("atlas source width"))?;
         let step = 1 + u32::from(subsampled_x);
