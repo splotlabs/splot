@@ -55,10 +55,7 @@ fn y_plane_of(block_ctx: BlockCtx, luma_plan: Rlp) -> ResidualPlanePlan {
     plane_of(&rect_planes(block_ctx, luma_plan, None, false, None, false), Pl::Y).unwrap()
 }
 fn pos_blk(x: u32, y: u32, tx_size: u8) -> PositionedLumaCoeffBlock {
-    PositionedLumaCoeffBlock { x, y, tx_size, middle: false, coeffs: empty_coeffs() }
-}
-fn plain_intra_edge() -> IntraEdgeCtx {
-    IntraEdgeCtx { enable_ibp: false, enable_intra_edge_filter: false, above_smooth: false, left_smooth: false, chroma_above_smooth: false, chroma_left_smooth: false }
+    PositionedLumaCoeffBlock::new(x as usize, y as usize, tx_size.into(), false, empty_coeffs()).unwrap()
 }
 fn write_y(ws: &mut CurrentFrameWorkspace<u8>, x: usize, y: usize, lw: u8, lh: u8, data: &[u8]) {
     ws.write_rect_block_with(crate::test_support::test_backend(), Pl::Y, x, y, IntraRectBlockSize::new(lw, lh).unwrap(), data).unwrap();
@@ -230,6 +227,8 @@ fn mrl_directional_and_palette_unit_replanning() {
         assert!(matches!(r, Err(GeneralIntraResidualError::InvalidReconstructionState { context }) if context == exp_ctx));
     }
 
+    let at = |x, y| PositionedLumaCoeffBlock::new(x, y, 0, false, empty_coeffs());
+    assert!(at(65_535, 65_535).is_ok() && at(65_536, 0).is_err() && at(0, 65_536).is_err());
     let sy = y_plane_of(bctx(0, 0, 16, 16, B8), Rlp::Smooth { mode: IntraSmoothMode::Smooth, use_tcq: false });
     assert!(matches!(sy.transform_unit_plan(&pos_blk(4, 4, u8::MAX)), Err(GeneralIntraResidualError::TransformPartitionGeometry { table: "Tx_Width_Log2", index: 255 })));
 }
@@ -250,7 +249,7 @@ fn lossless_chroma_units_publication_clipped_partition_and_tile_top_masking() {
     let reconstruct = |bc: BlockCtx, ws: &mut CurrentFrameWorkspace<u8>, bd: &mut TileBlockDecodedState, plane, kind, units: &[ParsedTransformUnit]| {
         let mut step = reconstruct_dispatch::ReconStep {
             backend: crate::test_support::test_backend(), frame: bc.frame(), scratch: &mut GeneralIntraReconScratch::default(), workspace: ws,
-            qindex: 0, intra_edge: plain_intra_edge(), luma_context: LumaTransformTypeContext::new(IntraYMode::Dc, 0),
+            qindex: 0, intra_edge: IntraEdgeCtx { enable_ibp: false, enable_intra_edge_filter: false, above_smooth: false, left_smooth: false, chroma_above_smooth: false, chroma_left_smooth: false }, luma_context: LumaTransformTypeContext::new(IntraYMode::Dc, 0),
         };
         ParsedResidualPlane { plane, kind }.reconstruct(&mut step, bd, &[], units, &[]).unwrap();
     };

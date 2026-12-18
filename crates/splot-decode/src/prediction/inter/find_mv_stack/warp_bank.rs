@@ -12,7 +12,7 @@ use super::{
 };
 
 const WARP_PARAM_BANK_SIZE: usize = 4;
-const MAX_WARP_SB_HITS: u32 = 64;
+const MAX_WARP_SB_HITS: u8 = 64;
 const WARP_BANK_REFS: usize = 7;
 
 pub_structs! {
@@ -20,8 +20,8 @@ pub_structs! {
     #[derive(Clone, PartialEq, Eq)]
     pub struct WarpParamBank {
         entries: [[[i32; 6]; WARP_PARAM_BANK_SIZE]; WARP_BANK_REFS],
-        sizes: [usize; WARP_BANK_REFS], starts: [usize; WARP_BANK_REFS],
-        sb_hits: u32, current_sb: Option<(usize, usize)>,
+        sizes: [u8; WARP_BANK_REFS], starts: [u8; WARP_BANK_REFS],
+        sb_hits: u8, current_sb: Option<(usize, usize)>,
     }
     /// Candidate warp parameter stack for WRL.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -76,7 +76,7 @@ impl WarpParamBank {
         };
         pub(super) fn fill(&self, ref_frame0: i8, warp: &mut WarpParamStack) => {
             let Some(idx) = usize::try_from(ref_frame0).ok().filter(|&i| i < WARP_BANK_REFS) else { return; };
-            let (count, start) = (self.sizes[idx], self.starts[idx]);
+            let (count, start) = (usize::from(self.sizes[idx]), usize::from(self.starts[idx]));
             for i in (0..count).rev() { warp.insert(self.entries[idx][(start + i) % WARP_PARAM_BANK_SIZE]); }
         };
         pub(crate) fn find_candidate(&self, grid: &NeighbourMvGrid, block: &MvBlockContext, global: [i32; 6], index: usize) -> [i32; 6] => {
@@ -107,7 +107,7 @@ impl WarpParamStack {
         };
         pub(super) fn insert_neighbour(&mut self, reference: i8, grid: &NeighbourMvGrid, leaf: &LeafRecord) => {
             let f = leaf.flags;
-            if f.is_inter() && f.is_warp() && f.ref_frame0() == reference && let Some(p) = grid.stored_warp(leaf) { self.insert(p); }
+            if f.is_inter() && f.is_warp() && f.ref_frame0() == reference && let Some(p) = grid.splat(leaf, 0) { self.insert(p); }
         };
     }
 }

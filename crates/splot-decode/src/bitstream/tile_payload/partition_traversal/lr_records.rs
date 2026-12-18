@@ -3,7 +3,9 @@
 
 //! Loop-restoration selection and source-block records.
 
-use super::lr_syntax::{MI_SIZE, WIENER_NS_CHROMA_COEFFS, WienerNsUnitFilterState};
+use splot_recon::{WIENER_NS_CHROMA_COEFFS, WIENER_NS_LUMA_COEFFS};
+
+use super::lr_syntax::{MI_SIZE, WienerNsUnitFilterState};
 use super::{
     DecodeLimitName, DecodeLimits, TilePartitionBounds, TilePartitionFrameFacts,
     TilePartitionTraversalError, checked_add as cadd, checked_mul as cmul,
@@ -34,8 +36,8 @@ pub_structs! {
     }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct WienerNsLrUnitFilter {
-        pub(crate) plane: usize, pub(crate) unit_row: usize, pub(crate) unit_col: usize,
-        pub(crate) coeff_count: usize, pub(crate) coeffs: [i16; WIENER_NS_CHROMA_COEFFS],
+        pub(crate) plane: u8, pub(crate) unit_row: u16, pub(crate) unit_col: u16,
+        pub(crate) coeffs: [i16; WIENER_NS_CHROMA_COEFFS],
     }
     #[derive(Clone, Debug, Default, Eq, PartialEq)]
     pub(super) struct WienerNsLrUnitActivity {
@@ -49,6 +51,12 @@ pub_structs! {
         pub(super) unit_size: usize, pub(super) unit_row: usize, pub(super) unit_col: usize,
         pub(super) unit_filter_index: Option<usize>, pub(super) frame: TilePartitionFrameFacts,
         pub(super) tile_bounds: TilePartitionBounds, pub(super) sub_x: usize, pub(super) sub_y: usize,
+    }
+}
+
+impl WienerNsLrUnitFilter {
+    crate_getters! {
+        pub(crate) const fn coeff_count(plane: usize) -> usize => if plane > 0 { WIENER_NS_CHROMA_COEFFS } else { WIENER_NS_LUMA_COEFFS };
     }
 }
 
@@ -102,7 +110,12 @@ impl WienerNsLrUnitActivity {
         )
     }
     crate_getters! {
-        pub(super) fn record_unit_filter(&mut self, filter: WienerNsLrUnitFilter, limits: DecodeLimits) -> Res<()> => push_limited(&mut self.unit_filters, filter, "lr_unit_filters", limits);
+        pub(super) fn record_unit_filter(&mut self, plane: usize, row: usize, col: usize, coeffs: [i16; WIENER_NS_CHROMA_COEFFS], limits: DecodeLimits) -> Res<usize> => {
+            let index = self.unit_filters.len();
+            let filter = WienerNsLrUnitFilter { plane: plane.try_into()?, unit_row: row.try_into()?, unit_col: col.try_into()?, coeffs };
+            push_limited(&mut self.unit_filters, filter, "lr_unit_filters", limits)?;
+            Ok(index)
+        };
     }
 }
 

@@ -139,8 +139,8 @@ impl ResidualPlanePlan {
             let tx = TxShape::from_tx_size(usize::from(block.tx_size)).ok_or(GeneralIntraResidualError::TransformPartitionGeometry { table: "Tx_Width_Log2", index: usize::from(block.tx_size) })?;
             let (w4, h4) = (tx.width4(), tx.height4());
             Ok(ResidualPlanePlan {
-                tx_size: block.tx_size, x: block.x, y: block.y, tx, residual_width4: w4 as u16, residual_height4: h4 as u16,
-                zero_corners: block.middle, tx_partitioned: true, reconstruction: self.reconstruction.for_luma_transform_row(block.y == self.y), ..*self
+                tx_size: block.tx_size, x: block.x.into(), y: block.y.into(), tx, residual_width4: w4 as u16, residual_height4: h4 as u16,
+                zero_corners: block.middle, tx_partitioned: true, reconstruction: self.reconstruction.for_luma_transform_row(u32::from(block.y) == self.y), ..*self
             })
         };
         "Returns whether the transform shape fills the residual block."

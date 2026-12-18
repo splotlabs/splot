@@ -791,13 +791,13 @@ pub(crate) fn find_warp_samples(
 }
 
 const REF_MV_BANK_SIZE: usize = 4;
-const BANK_REFS_PER_FRAME: i32 = 9;
-const MAX_RMB_SB_HITS: u32 = 64;
+const BANK_REFS_PER_FRAME: i16 = 9;
+const MAX_RMB_SB_HITS: u8 = 64;
 const MAX_PR_NUM: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RefMvBankEntry {
-    key: i32,
+    key: i16,
     mv0: MotionVector,
     mv1: MotionVector,
     cwp_weight: i16,
@@ -814,28 +814,20 @@ impl Default for RefMvBankEntry {
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct RefMvBank {
     entries: [[RefMvBankEntry; REF_MV_BANK_SIZE]; BANK_REFS_PER_FRAME as usize],
-    sizes: [usize; BANK_REFS_PER_FRAME as usize],
-    starts: [usize; BANK_REFS_PER_FRAME as usize],
-    sb_hits: u32,
+    sizes: [u8; BANK_REFS_PER_FRAME as usize],
+    starts: [u8; BANK_REFS_PER_FRAME as usize],
+    sb_hits: u8,
     remain_hits: i32,
-    unit_hits: i32,
+    unit_hits: u8,
     current_sb: Option<(usize, usize)>,
 }
 
 impl RefMvBank {
     pub fn new() -> Self {
-        Self {
-            entries: [[RefMvBankEntry::default(); REF_MV_BANK_SIZE]; BANK_REFS_PER_FRAME as usize],
-            sizes: [0; BANK_REFS_PER_FRAME as usize],
-            starts: [0; BANK_REFS_PER_FRAME as usize],
-            sb_hits: 0,
-            remain_hits: 0,
-            unit_hits: 0,
-            current_sb: None,
-        }
+        Self::default()
     }
 
     pub(crate) fn reset(&mut self) {
@@ -856,10 +848,10 @@ impl RefMvBank {
         }
     }
 
-    fn bank_key(ref_frame0: i8, ref_frame1: Option<i8>) -> i32 {
+    fn bank_key(ref_frame0: i8, ref_frame1: Option<i8>) -> i16 {
         match ref_frame1 {
-            Some(r1) => i32::from(ref_frame0) + (i32::from(r1) + 1) * BANK_REFS_PER_FRAME,
-            None => i32::from(ref_frame0),
+            Some(r1) => i16::from(ref_frame0) + (i16::from(r1) + 1) * BANK_REFS_PER_FRAME,
+            None => i16::from(ref_frame0),
         }
     }
 
@@ -1001,8 +993,8 @@ impl RefMvBank {
     ) {
         let list = Self::list_index(block.ref_frame0, block.ref_frame1);
         let key = Self::bank_key(block.ref_frame0, block.ref_frame1);
-        let count = self.sizes[list];
-        let start = self.starts[list];
+        let count = usize::from(self.sizes[list]);
+        let start = usize::from(self.starts[list]);
         for i in (0..count).rev() {
             if entries.len() >= max_ref_mv_count {
                 return;
@@ -1011,16 +1003,11 @@ impl RefMvBank {
             if candidate.key != key {
                 continue;
             }
-            let mut duplicate = false;
-            if *prune_count < MAX_PR_NUM {
-                for entry in entries.iter() {
+            let duplicate = *prune_count < MAX_PR_NUM
+                && entries.iter().any(|entry| {
                     *prune_count += 1;
-                    if matches(entry, candidate) {
-                        duplicate = true;
-                        break;
-                    }
-                }
-            }
+                    matches(entry, candidate)
+                });
             if duplicate || !in_frame(candidate) {
                 continue;
             }
@@ -1055,8 +1042,8 @@ impl RefMvBank {
     pub fn intrabc_candidates(&self) -> FixedStack<MotionVector, REF_MV_BANK_SIZE> {
         let list = Self::list_index(INTRABC_REF_FRAME, None);
         let key = Self::bank_key(INTRABC_REF_FRAME, None);
-        let count = self.sizes[list];
-        let start = self.starts[list];
+        let count = usize::from(self.sizes[list]);
+        let start = usize::from(self.starts[list]);
         let mut candidates = FixedStack::new();
         for i in (0..count).rev() {
             let candidate = self.entries[list][(start + i) % REF_MV_BANK_SIZE];
@@ -1105,12 +1092,6 @@ fn mv_in_frame_bounds(block: &MvBlockContext, mv: MotionVector) -> bool {
         && ref_y < block.mi_rows as i32 * MI_SIZE
 }
 
-impl Default for RefMvBank {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 fn seed_walk_from_row_above(
     grid: &NeighbourMvGrid,
     sb_row: usize,
@@ -1141,26 +1122,30 @@ fn seed_walk_from_row_above(
     }
 }
 
-fn bank_ring_update<T: Copy>(
-    entries: &mut [T],
-    size: &mut usize,
-    start: &mut usize,
+fn bank_ring_update<T: Copy, const N: usize>(
+    entries: &mut [T; N],
+    size: &mut u8,
+    start: &mut u8,
     entry: T,
     matches: impl Fn(&T) -> bool,
 ) {
-    let (cap, count) = (entries.len(), *size);
-    if let Some(found) = (0..count).find(|&i| matches(&entries[(*start + i) % cap])) {
-        let kept = entries[(*start + found) % cap];
-        for i in found..count - 1 {
-            entries[(*start + i) % cap] = entries[(*start + i + 1) % cap];
+    const { assert!(N > 0 && N <= u8::MAX as usize) };
+    let (first, count) = (usize::from(*start), usize::from(*size));
+    if let Some(found) = (0..count).rfind(|&i| matches(&entries[(first + i) % N])) {
+        if found + 1 == count {
+            return;
         }
-        entries[(*start + count - 1) % cap] = kept;
-    } else if count < cap {
-        entries[(*start + count) % cap] = entry;
-        *size = count + 1;
+        let kept = entries[(first + found) % N];
+        for i in found..count - 1 {
+            entries[(first + i) % N] = entries[(first + i + 1) % N];
+        }
+        entries[(first + count - 1) % N] = kept;
+    } else if count < N {
+        entries[(first + count) % N] = entry;
+        *size += 1;
     } else {
-        entries[*start] = entry;
-        *start = (*start + 1) % cap;
+        entries[first] = entry;
+        *start = ((first + 1) % N) as u8;
     }
 }
 
@@ -1484,7 +1469,7 @@ fn scan_compound_mv_stack_probe(
     let candidate = if ref0 == block.ref_frame0 && ref1 == Some(ref_frame1) {
         CompoundMvCandidate {
             mvs: core::array::from_fn(|list| {
-                if grid.is_global_mv(leaf, list) {
+                if leaf.is_global_mv(list) {
                     state.global_mvs[list]
                 } else {
                     grid.sub_mv(leaf, list, (row, col))
@@ -1519,7 +1504,7 @@ fn scan_compound_mv_stack_probe(
         state.derived.add_spatial(
             block,
             [Some((ref0, sub_mvs[0])), ref1.map(|r| (r, sub_mvs[1]))],
-            [grid.is_global_mv(leaf, 0), grid.is_global_mv(leaf, 1)],
+            [leaf.is_global_mv(0), leaf.is_global_mv(1)],
             state.global_mvs,
             temporal,
         );
@@ -1670,7 +1655,7 @@ fn scan_mv_stack_probe(
     for list in 0..lists {
         let candidate_ref = flags.list_ref_frame(list);
         if candidate_ref == block.ref_frame0 {
-            let candidate_mv = if grid.is_global_mv(leaf, list) {
+            let candidate_mv = if leaf.is_global_mv(list) {
                 derived.global_mv()
             } else {
                 grid.sub_mv(leaf, list, (row, col))
@@ -1860,7 +1845,7 @@ fn warp_corner(
     }
     let corner_mv = if flags.ref_frame0() == block.ref_frame0 {
         if flags.is_warp() {
-            warp_motion_vector_at(grid.stored_warp(leaf)?, block, mv_row + 1, mv_col + 1)
+            warp_motion_vector_at(grid.splat(leaf, 0)?, block, mv_row + 1, mv_col + 1)
         } else {
             grid.sub_mv(leaf, 0, (mv_row, mv_col2))
         }

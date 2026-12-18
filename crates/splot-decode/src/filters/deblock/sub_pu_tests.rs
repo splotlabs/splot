@@ -30,7 +30,7 @@ fn tx_dim<const PASS: usize>(tx: u8) -> usize { (if PASS == 0 { TX_WIDTH } else 
 fn base(block: &DeblockBlock, (sub_x, sub_y): Pair) -> Pair {
     ((usize::from(block.prediction.base_c) * MI_SIZE) >> sub_x, (usize::from(block.prediction.base_r) * MI_SIZE) >> sub_y)
 }
-fn unit(size: DeblockSubPuSize, (sub_x, sub_y): Pair) -> Pair { ((usize::from(size.width) >> sub_x).max(1), (usize::from(size.height) >> sub_y).max(1)) }
+fn unit(size: DeblockSubPuSize, (sub_x, sub_y): Pair) -> Pair { ((size.width() >> sub_x).max(1), (size.height() >> sub_y).max(1)) }
 fn sub_pu_base(block: &DeblockBlock, (x, y): Pair, sub: Pair) -> Pair {
     let ((bx, by), (w, h)) = (base(block, sub), block.sub_pu_size.map_or((usize::MAX, usize::MAX), |size| unit(size, sub)));
     (bx + x.saturating_sub(bx) / w * w, by + y.saturating_sub(by) / h * h)
@@ -81,7 +81,11 @@ fn layout(next: &mut impl FnMut(usize) -> usize, (mi_rows, mi_cols): Pair, (sub_
             let block = DeblockBlock {
                 r: r as u16, c: c as u16, n4w: block_w as u8, n4h: block_h as u8, tx: tx_of(tx_w, tx_h),
                 flags: DeblockBlock::flags((next(2) != 0).then_some(false), next(4) == 0), qindex: next(256) as u16, prediction: DeblockPredictionUnit::new(r, c),
-                sub_pu_size: UNITS[next(8)].map(|(w, h)| DeblockSubPuSize::new(w, h)),
+                sub_pu_size: UNITS[next(8)].map(|(w, h)| {
+                    let unit = DeblockSubPuSize::new(w, h);
+                    assert_eq!((unit.width(), unit.height()), (w, h));
+                    unit
+                }),
             };
             if sub_x == 1 { records.push((block, block.tx)); }
             let split = Some(SPLITS[next(8)]).filter(|s| s.iter().all(|&[_, _, w, h]| w * tx_w >= 16 && h * tx_h >= 16)).unwrap_or(SPLITS[0]);
