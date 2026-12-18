@@ -28,7 +28,6 @@ pub(super) const TARGETS: usize = 16;
 pub(super) struct ProjectionTarget {
     pub(super) end_ref: u8,
     pub(super) projected_head: i32,
-    pub(super) divisor: i16,
     pub(super) end_numerator: i8,
     pub(super) end_is_target: bool,
     pub(super) projects: bool,
@@ -88,20 +87,20 @@ struct TargetTables<S: Simd> {
 
 impl<S: Simd> TargetTables<S> {
     fn new(simd: S, prepared: &TemporalProjectionSource, trajectory_refs: usize) -> Self {
-        let entry = |index: usize| prepared.targets[index];
-        let byte = |index: usize, shift: u32| (entry(index).divisor >> shift) as u8;
         let tracked = usize::from(prepared.source_ref) < trajectory_refs;
         let allow = |index: usize| {
-            let target = entry(index);
+            let target = prepared.targets[index];
             let projects = u8::from(target.projects) * (PROJECT | OBSERVE);
             let intersects = tracked && usize::from(target.end_ref) < trajectory_refs;
-            projects | if intersects { INTERSECT } else { 0 }
+            REVERSE | END_WRITE | projects | if intersects { INTERSECT } else { 0 }
         };
         Self {
             simd,
             allow: u8x16::from_fn(simd, allow),
-            divisor: [0, 8].map(|shift| u8x16::from_fn(simd, |i| byte(i, shift))),
-            end_numerator: u8x16::from_fn(simd, |index| entry(index).end_numerator as u8),
+            divisor: prepared.divisor.map(|bytes| u8x16::simd_from(simd, bytes)),
+            end_numerator: u8x16::from_fn(simd, |index| {
+                prepared.targets[index].end_numerator as u8
+            }),
             source_to_current: prepared.source_to_current,
             negate: -i32::from(prepared.side),
         }
@@ -352,7 +351,7 @@ impl<'a> ChunkWalk<'a> {
                     }
                 }
             }
-            if bits & PROJECT != 0 && write_projection(output, target, ints) && bits & OBSERVE != 0
+            if bits & PROJECT != 0 && write_projection(output, *target, ints) && bits & OBSERVE != 0
             {
                 trajectories.observe_projection_at(
                     source,
@@ -374,7 +373,7 @@ impl<'a> ChunkWalk<'a> {
             let lane = (walk.trailing_zeros() as usize) & (CHUNK - 1);
             walk &= walk - 1;
             if let Some((target, ints)) = self.lane(&prepared.targets, lane) {
-                write_projection(output, target, ints);
+                write_projection(output, *target, ints);
             }
         }
     }
@@ -383,7 +382,7 @@ impl<'a> ChunkWalk<'a> {
 #[inline]
 fn write_projection(
     output: &mut ProjectedFieldBand<'_>,
-    target: &ProjectionTarget,
+    target: ProjectionTarget,
     ints: LaneInts<'_>,
 ) -> bool {
     let Some(output_cell) = output.cells.get_mut(ints.cell(OUTPUT_CELL)) else {
@@ -447,7 +446,6 @@ fn chunk_lanes<S: Simd, const TRACKED: bool>(
         if (allow & walk_flags).simd_ne(0).to_bitmask() == 0 {
             continue;
         }
-        let allow = allow | (REVERSE | END_WRITE);
         lanes.refs[group] = refs.into();
         let divisor = tables.folded(tables.divisor, refs);
         let factor = divisor * tables.source_to_current;
