@@ -3,7 +3,7 @@
 
 //! In-place loop-restoration application over a rolling filter stripe.
 
-use super::{FilterSetupCore, MI_SIZE, OwnedFilterSetup, StripeFringes};
+use super::{FilterSetupCore, LR_EDGE_PAD, MI_SIZE, OwnedFilterSetup, StripeFringes};
 use crate::Result;
 use crate::bitstream::tile_payload::{
     LrUnitRestorationType, WienerNsLrSourceBlock, WienerNsLrUnitFilter,
@@ -55,7 +55,7 @@ gen_structs! {
     struct LrSourceScratch { primary: Vec<u16>, primary8: Vec<u8>, cell_subclasses: Vec<u8>, classify: PcWienerClassifyScratch, luma: WienerNsLumaScratch, chroma: WienerNsChromaScratch }
     #[derive(Clone, Copy)]
     pub(super) struct LrPlaneSources['a, T: ReconSample] {
-        pub(super) plane_id: PlaneId, pub(super) cdef: PlaneStrip<'a, T>,
+        pub(super) plane_id: PlaneId, pub(super) cdef: PlaneStrip<'a, T>, pub(super) padded: Option<&'a [T]>,
         pub(super) external_deblocked: Option<PlaneStrip<'a, T>>, pub(super) fringes: &'a StripeFringes<T>,
         pub(super) overlap: [Option<PlaneStrip<'a, T>>; 2],
     }
@@ -211,18 +211,18 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             if self.core.lr_params.is_none() { return Ok(()); }
             let (err, luma_source) = (super::lr_pipeline_state_error, sources[0].ok_or_else(super::lr_pipeline_state_error)?);
             with_lr_source_scratch(|scratch| -> Result<()> {
-                let (mut s_rows, [dst_y, dst_u, dst_v]) = ([&[][..]; MAX_LR_WINDOW_ROWS], &mut dst);
+                let [dst_y, dst_u, dst_v] = &mut dst;
                 self.for_each_luma_lr_block(active_planes[0], dst_y.as_ref().map(|d| (d.origin_y, d.end_y())), plane_blocks[0], &mut |block, bounds, pos, qindex, kind| {
-                    self.compute_luma_lr_block(backend, block, bounds, pos, luma_source, qindex, kind, dst_y.as_mut().ok_or_else(err)?, &mut s_rows, scratch)
+                    self.compute_luma_lr_block(backend, block, bounds, pos, luma_source, qindex, kind, dst_y.as_mut().ok_or_else(err)?, scratch)
                 })?;
                 let c_ranges = [dst_u.as_ref().map(|d| (d.origin_y, d.end_y())), dst_v.as_ref().map(|d| (d.origin_y, d.end_y()))];
                 self.for_each_chroma_lr_pair([active_planes[1], active_planes[2]], c_ranges, [plane_blocks[1], plane_blocks[2]], &mut |clipped, bounds, pos, sub, window, pair| {
-                    self.compute_chroma_lr_blocks(backend, clipped, bounds, pos, sub, window, pair, [sources[1], sources[2]], [dst_u.as_mut(), dst_v.as_mut()], luma_source, &mut s_rows, scratch)
+                    self.compute_chroma_lr_blocks(backend, clipped, bounds, pos, sub, window, pair, [sources[1], sources[2]], [dst_u.as_mut(), dst_v.as_mut()], luma_source, scratch)
                 })
             })
         };
         #[expect(clippy::too_many_arguments)]
-        fn compute_chroma_lr_blocks['s](&self, backend: splot_core::simd::SimdBackend, clipped: &WienerNsLrSourceBlock, bounds: &LoopRestorationSourceBounds, (block_x, block_y): (isize, isize), (sub_x, sub_y): (usize, usize), window: &WienerNsChromaLumaWindow, pair: [ChromaPairItem; 2], sources: [Option<LrPlaneSources<'s, T>>; 2], mut dsts: [Option<&mut PlaneStripMut<'_, T>>; 2], luma_source: LrPlaneSources<'s, T>, s_rows: &mut [&'s [T]; MAX_LR_WINDOW_ROWS], scratch: &mut LrSourceScratch) -> Result<()> => {
+        fn compute_chroma_lr_blocks['s](&self, backend: splot_core::simd::SimdBackend, clipped: &WienerNsLrSourceBlock, bounds: &LoopRestorationSourceBounds, (block_x, block_y): (isize, isize), (sub_x, sub_y): (usize, usize), window: &WienerNsChromaLumaWindow, pair: [ChromaPairItem; 2], sources: [Option<LrPlaneSources<'s, T>>; 2], mut dsts: [Option<&mut PlaneStripMut<'_, T>>; 2], luma_source: LrPlaneSources<'s, T>, scratch: &mut LrSourceScratch) -> Result<()> => {
             let (err, LrSourceScratch { primary, primary8, chroma, .. }) = (super::lr_pipeline_state_error, scratch);
             let (buf, mut luma_ds_ready) = (T::depth_vec(primary8, primary), false);
             for (i, item) in pair.into_iter().enumerate() {
@@ -231,23 +231,23 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                 let (output, output_stride) = lr_block_destination(post_lr, clipped)?;
                 let params = WienerNsChromaFilter { window: *window, output_stride, coeffs: &coeffs };
                 if params.reads_luma() && !luma_ds_ready {
-                    with_lr_rows(s_rows, buf, luma_source, bounds, (block_x.checked_mul(1 << sub_x).ok_or_else(err)?, block_y.checked_mul(1 << sub_y).ok_or_else(err)?), (clipped.width.checked_shl(sub_x as u32).ok_or_else(err)?, clipped.height.checked_shl(sub_y as u32).ok_or_else(err)?), (WIENER_NS_CHROMA_TAP_RADIUS << sub_x, WIENER_NS_CHROMA_TAP_RADIUS << sub_y), &mut |l_rows, _, _| { let _ = wiener_ns_chroma_luma_window_with(backend, &params.window, l_rows, chroma).map_err(|e| lr_err(e, Some(plane_id)))?; Ok(()) })?;
+                    with_lr_rows(buf, luma_source, bounds, (block_x.checked_mul(1 << sub_x).ok_or_else(err)?, block_y.checked_mul(1 << sub_y).ok_or_else(err)?), (clipped.width.checked_shl(sub_x as u32).ok_or_else(err)?, clipped.height.checked_shl(sub_y as u32).ok_or_else(err)?), (WIENER_NS_CHROMA_TAP_RADIUS << sub_x, WIENER_NS_CHROMA_TAP_RADIUS << sub_y), &mut |l_rows, _, _| { let _ = wiener_ns_chroma_luma_window_with(backend, &params.window, l_rows, chroma).map_err(|e| lr_err(e, Some(plane_id)))?; Ok(()) })?;
                     luma_ds_ready = true;
                 }
-                with_lr_rows(s_rows, buf, source, bounds, (block_x, block_y), (clipped.width, clipped.height), (WIENER_NS_CHROMA_TAP_RADIUS, WIENER_NS_CHROMA_TAP_RADIUS), &mut |c_rows, _, _| wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with(backend, output, &params, (c_rows, 0), chroma).map_err(|e| lr_err(e, Some(plane_id))))?;
+                with_lr_rows(buf, source, bounds, (block_x, block_y), (clipped.width, clipped.height), (WIENER_NS_CHROMA_TAP_RADIUS, WIENER_NS_CHROMA_TAP_RADIUS), &mut |c_rows, _, _| wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with(backend, output, &params, (c_rows, 0), chroma).map_err(|e| lr_err(e, Some(plane_id))))?;
                 self.preserve_lossless_lr_samples(plane_id, clipped, source, output, output_stride)?;
             }
             Ok(())
         };
         #[expect(clippy::too_many_arguments)]
-        fn compute_luma_lr_block['s](&self, backend: splot_core::simd::SimdBackend, block: &WienerNsLrSourceBlock, bounds: &LoopRestorationSourceBounds, (block_x, block_y): (isize, isize), source: LrPlaneSources<'s, T>, qindex: u32, kind: LumaLrKind<'_>, post_lr: &mut PlaneStripMut<'_, T>, s_rows: &mut [&'s [T]; MAX_LR_WINDOW_ROWS], scratch: &mut LrSourceScratch) -> Result<()> => {
+        fn compute_luma_lr_block['s](&self, backend: splot_core::simd::SimdBackend, block: &WienerNsLrSourceBlock, bounds: &LoopRestorationSourceBounds, (block_x, block_y): (isize, isize), source: LrPlaneSources<'s, T>, qindex: u32, kind: LumaLrKind<'_>, post_lr: &mut PlaneStripMut<'_, T>, scratch: &mut LrSourceScratch) -> Result<()> => {
             let (err, (output, output_stride)) = (super::lr_pipeline_state_error, lr_block_destination(post_lr, block)?);
             let (tap_radius, cls_args) = match kind {
                 LumaLrKind::PcWiener { filter_set_index } => (PC_WIENER_FILTER_TAP_RADIUS, Some((PC_WIENER_FULL_CLASSES, filter_set_index))),
                 LumaLrKind::WienerNonsep { num_classes, filter_set_index, .. } => (WIENER_NS_LUMA_TAP_RADIUS, (num_classes > 1).then_some((num_classes, filter_set_index))),
             };
             let (read_rad, LrSourceScratch { primary, primary8, cell_subclasses, classify, luma, .. }) = (if cls_args.is_some() { tap_radius.max(PC_WIENER_CLASSIFY_READ_RADIUS) } else { tap_radius }, scratch);
-            with_lr_rows(s_rows, T::depth_vec(primary8, primary), source, bounds, (block_x, block_y), (block.width, block.height), (read_rad, read_rad), &mut |rows, origin_x, origin_y| {
+            with_lr_rows(T::depth_vec(primary8, primary), source, bounds, (block_x, block_y), (block.width, block.height), (read_rad, read_rad), &mut |rows, origin_x, origin_y| {
                 let (checked, pad) = (CheckedRows::new_with(backend, rows, self.bit_depth).map_err(lr_window_error)?, read_rad - tap_radius);
                 let tail = checked.sub_rows(pad, rows.len() - pad).ok_or_else(err)?;
                 for_each_lr_strip(backend, tail.rows(), pad, block.width, tap_radius, self.bit_depth.max_sample(), |x, end, flat| {
@@ -380,55 +380,41 @@ def_fns! {
         let start = (block.y - dst.origin_y).checked_mul(dst.stride).and_then(|o| o.checked_add(block.x)).ok_or_else(err)?;
         Ok((dst.samples.get_mut(start..).ok_or_else(err)?, dst.stride))
     };
-    #[cold] #[inline(never)]
-    fn with_clipped_lr_rows[T: ReconSample](geometry: &LrWindowGeometry, scratch: &mut Vec<T>, source: LrPlaneSources<'_, T>, f: &mut dyn FnMut(&[&[T]]) -> Result<()>) -> Result<()> => {
-        let (err, stride, len) = (super::lr_pipeline_state_error, geometry.stride, geometry.rows);
-        reserve_window(scratch, source.plane_id, stride.checked_mul(len).ok_or_else(err)?).map_err(lr_window_error)?;
-        let (mut slot, mut prev): (_, Option<((LoopRestorationSource, usize), u8)>) = ([u8::MAX; MAX_LR_WINDOW_ROWS], None);
-        for row_index in 0..len {
-            let s = geometry.resolved.sample(0, geometry.y0 + row_index as isize);
-            let key = (s.source, s.y);
-            if let Some((pk, pi)) = prev && pk == key { slot[row_index] = pi; continue; }
-            let src = geometry.row_at(key, source).ok_or_else(err)?;
-            geometry.write(src, &mut scratch[row_index * stride..(row_index + 1) * stride]).ok_or_else(err)?;
-            (slot[row_index], prev) = (row_index as u8, Some((key, row_index as u8)));
-        }
-        let (scratch, mut rows): (&[T], [&[T]; MAX_LR_WINDOW_ROWS]) = (scratch, [&[]; MAX_LR_WINDOW_ROWS]);
-        for (row, &s) in rows.iter_mut().zip(&slot).take(len) { *row = &scratch[usize::from(s) * stride..(usize::from(s) + 1) * stride]; }
-        f(&rows[..len])
-    };
-    #[expect(clippy::too_many_arguments)]
-    fn with_lr_rows['s, T: ReconSample](s_rows: &mut [&'s [T]; MAX_LR_WINDOW_ROWS], scratch: &mut Vec<T>, source: LrPlaneSources<'s, T>, bounds: &LoopRestorationSourceBounds, pos: (isize, isize), size: (usize, usize), radius: (usize, usize), f: LrRowsFn<'_, T>) -> Result<()> => {
+    fn with_lr_rows[T: ReconSample](scratch: &mut Vec<T>, source: LrPlaneSources<'_, T>, bounds: &LoopRestorationSourceBounds, pos: (isize, isize), size: (usize, usize), radius: (usize, usize), f: LrRowsFn<'_, T>) -> Result<()> => {
         let err = super::lr_pipeline_state_error;
-        let geometry = LrWindowGeometry::new(source.plane_id, (source.cdef.width, source.cdef.frame_height), bounds, pos, size, radius).ok_or_else(err)?;
-        let (stride, len) = (geometry.stride, geometry.rows);
+        let g = LrWindowGeometry::new(source.plane_id, (source.cdef.width, source.cdef.frame_height), bounds, pos, size, radius).ok_or_else(err)?;
+        let (stride, len, unclipped, cdef_stride) = (g.stride, g.rows, g.mid == g.stride, source.cdef.stride);
         if len > MAX_LR_WINDOW_ROWS { return Err(err()); }
-        if geometry.mid != stride { return with_clipped_lr_rows(&geometry, scratch, source, &mut |rows| f(rows, geometry.x0, geometry.y0)); }
         let cdef_origin = isize::try_from(source.cdef.origin_y).map_err(|_| err())?;
-        let (cdef_first, cdef_last) = geometry.resolved.cdef_rows();
+        let (cdef_first, cdef_last) = g.resolved.cdef_rows();
         let (cdef_first, cdef_last) = (cdef_first.max(cdef_origin), cdef_last.min(cdef_origin + source.cdef.rows as isize - 1));
-        let (cdef_samples, cdef_stride) = (source.cdef.samples, source.cdef.stride);
-        let r0 = (cdef_first - geometry.y0).clamp(0, len as isize) as usize;
-        let r1 = (cdef_last + 1 - geometry.y0).clamp(r0 as isize, len as isize) as usize;
-        if r0 < r1 {
-            let base = (geometry.y0 + r0 as isize - cdef_origin) as usize * cdef_stride + geometry.mid_start;
-            let win = cdef_samples.get(base..base + (r1 - r0 - 1) * cdef_stride + stride).ok_or_else(err)?;
-            let mut off = 0;
-            for slot in &mut s_rows[r0..r1] { *slot = &win[off..off + stride]; off += cdef_stride; }
-        }
-        let mut prev: Option<((LoopRestorationSource, usize), &'s [T])> = None;
-        for range in [0..r0, r1..len] {
-            for row_index in range {
-                let s = geometry.resolved.sample(0, geometry.y0 + row_index as isize);
-                let key = (s.source, s.y);
-                s_rows[row_index] = if let Some((pk, slice)) = prev && pk == key { slice } else {
-                    let slice = geometry.row_at(key, source).ok_or_else(err)?.get(geometry.mid_start..geometry.mid_start + stride).ok_or_else(err)?;
-                    prev = Some((key, slice));
-                    slice
-                };
+        let r0 = (cdef_first - g.y0).clamp(0, len as isize) as usize;
+        let r1 = (cdef_last + 1 - g.y0).clamp(r0 as isize, len as isize) as usize;
+        let fits = |n: usize, edge: bool| n == 0 || (edge && n <= LR_EDGE_PAD);
+        let direct = if unclipped { Some((source.cdef.samples, g.mid_start)) } else {
+            source.padded.filter(|_| fits(g.pre, g.left == 0) && fits(stride - g.pre - g.mid, g.right + 1 == source.cdef.width)).and_then(|p| Some((p, LR_EDGE_PAD.checked_add_signed(g.x0)?)))
+        };
+        let mut rows: [&[T]; MAX_LR_WINDOW_ROWS] = [&[]; MAX_LR_WINDOW_ROWS];
+        let cdef_rows = match direct.filter(|_| r0 < r1) {
+            Some((samples, x)) => {
+                let base = (g.y0 + r0 as isize - cdef_origin) as usize * cdef_stride + x;
+                let win = samples.get(base..base + (r1 - r0 - 1) * cdef_stride + stride).ok_or_else(err)?;
+                for (k, row) in rows[r0..r1].iter_mut().enumerate() { *row = &win[k * cdef_stride..k * cdef_stride + stride]; }
+                r0..r1
             }
+            None => 0..0,
+        };
+        if !unclipped { reserve_window(scratch, source.plane_id, stride.checked_mul(len).ok_or_else(err)?).map_err(lr_window_error)?; }
+        let (mut slot, mut prev) = ([0u8; MAX_LR_WINDOW_ROWS], None);
+        for i in (0..len).filter(|r| !cdef_rows.contains(r)) {
+            let s = g.resolved.sample(0, g.y0 + i as isize);
+            if let Some((key, pi)) = prev && key == (s.source, s.y) { (slot[i], rows[i]) = (slot[pi], rows[pi]); continue; }
+            let src = g.row_at((s.source, s.y), source).ok_or_else(err)?;
+            if unclipped { rows[i] = src.get(g.mid_start..g.mid_start + stride).ok_or_else(err)?; } else { g.write(src, &mut scratch[i * stride..(i + 1) * stride]).ok_or_else(err)?; }
+            (slot[i], prev) = (i as u8, Some(((s.source, s.y), i)));
         }
-        f(&s_rows[..len], geometry.x0, geometry.y0)
+        if !unclipped { for i in (0..len).filter(|r| !cdef_rows.contains(r)) { rows[i] = &scratch[usize::from(slot[i]) * stride..(usize::from(slot[i]) + 1) * stride]; } }
+        f(&rows[..len], g.x0, g.y0)
     };
     fn flat_lr_window[T: ReconSample](backend: splot_core::simd::SimdBackend, rows: &[&[T]], col: usize, width: usize) -> Option<u16> => {
         let first = rows.first()?;

@@ -43,7 +43,7 @@ gen_structs! {
         pub(crate) stripes: FilterStripeLists, pub(crate) deblock_grids: crate::filters::deblock::DeblockGridStorage,
         pub(crate) buffers: Option<std::sync::Arc<crate::support::decode_buffers::DecodeBuffers>>,
         pub cdef_grid_values: Vec<u8>, pub(crate) gdf_grid_values: Vec<u8>,
-        pub(crate) cdef_strengths: Vec<crate::filters::cdef::CdefFrameParams>,
+        pub(crate) cdef_strengths: Vec<crate::filters::cdef::CdefFrameParams>, pub(crate) cdef_units: Option<Box<[Option<splot_recon::CdefUnitFilters>; 8]>>,
         pub tx_skip_grid_values: Vec<u8>, pub cdef_skip_grid_values: Vec<u8>, pub lossless_cells: [Vec<bool>; 2],
         /// Spent stripe input windows, for the next filter phase to fill.
         pub filter_windows: Vec<splot_recon::RetiredFramePlanes>,

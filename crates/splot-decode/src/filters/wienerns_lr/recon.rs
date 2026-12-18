@@ -37,6 +37,8 @@ const CDEF_STRIP_ROWS: usize = 8;
 const CDEF_TAP_REACH: usize = 2;
 const STRIPE_WINDOW_MARGIN: usize = 2;
 const TILE_ROW_FRINGE_MARGIN: usize = 8;
+const LR_EDGE_PAD: usize = 8;
+const _: () = assert!(LR_EDGE_PAD <= splot_recon::PLANE_BORDER);
 mod rolling;
 use rolling::{
     StripMeta, WorkerFilterScratch, copy_target_rows, stage_deblocked_rows, target_strip,
@@ -126,7 +128,8 @@ impl FilterSinkFields {
             s.lifecycles.clear(); s.lifecycles.resize(s.ranges.len(), StripeLifecycle::Pending);
             let ccso_config = self.ccso_grid.as_ref().map(|g| prepare_ccso(&core, g, self.bit_depth, subsampling)).transpose().map_err(|e| ccso_filter_error(&e))?;
             let gdf_active = crate::filters::gdf::is_active(&core, self.gdf_grid.as_ref(), self.bit_depth, self.gdf_reference)?;
-            let cdef_units = Box::new(crate::filters::cdef::cdef_units(cdef_strengths.as_deref().unwrap_or_default(), u32::from(self.bit_depth.bits()) - 8, subsampling));
+            let mut cdef_units = self.filter_records.cdef_units.take().unwrap_or_default();
+            crate::filters::cdef::fill_cdef_units(&mut cdef_units, cdef_strengths.as_deref().unwrap_or_default(), u32::from(self.bit_depth.bits()) - 8, subsampling);
             let mut setup = FilterSetupCore {
                 core, disable_loopfilters_across_tiles, mi_rows, mi_cols, subsampling, bit_depth: self.bit_depth, cfl_ds_filter_index: self.cfl_ds_filter_index,
                 luma_width: self.luma_width, luma_height: self.luma_height, #[cfg(feature = "block-evidence")] stage_capture: self.stage_capture,
@@ -356,7 +359,7 @@ impl FilterSetupCore {
         fn into_records(mut self) -> Result<super::FrameFilterRecords> => {
             if !self.stripe_state.get_mut().iter().all(|lc| *lc == StripeLifecycle::Submitted) { return Err(lr_pipeline_state_error()); }
             let rec = &mut self.filter_records;
-            (rec.lr_source_blocks, rec.lr_unit_filters, rec.stripes.ranges, rec.stripes.lifecycles, rec.filter_windows) = (self.lr_source_blocks, self.lr_unit_filters, core::mem::take(&mut self.ranges), core::mem::take(self.stripe_state.get_mut()), core::mem::take(self.windows.get_mut()));
+            (rec.lr_source_blocks, rec.lr_unit_filters, rec.stripes.ranges, rec.stripes.lifecycles, rec.filter_windows, rec.cdef_units) = (self.lr_source_blocks, self.lr_unit_filters, core::mem::take(&mut self.ranges), core::mem::take(self.stripe_state.get_mut()), core::mem::take(self.windows.get_mut()), Some(self.cdef_units));
             if let Some(r) = self.deblock_records.into_inner() {
                 if !rec.deblock_blocks.is_empty() || !rec.chroma_deblock_blocks.is_empty() { return Err(lr_pipeline_state_error()); }
                 (rec.deblock_grids, rec.deblock_blocks, rec.chroma_deblock_blocks) = (r.grids, r.blocks, r.chroma);
@@ -477,7 +480,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                     let y_dest = target.get_mut(PlaneId::Y).ok_or_else(lr_pipeline_state_error)?;
                     let (width, frame_height, y0, stride) = (y_dest.width(), y_dest.frame_height(), y_dest.origin_y(), y_dest.stride());
                     let height = y_dest.end_y().checked_sub(y0).ok_or_else(lr_pipeline_state_error)?;
-                    let separate_cdef = active_lr[0].then(|| (&scratch.post_ccso[0].get::<T>()[..height * stride], stride));
+                    let separate_cdef = active_lr[0].then(|| (&scratch.post_ccso[0].get::<T>()[LR_EDGE_PAD..LR_EDGE_PAD + height * stride], stride));
                     let [ov0_buf, ov1_buf] = &mut scratch.overlap[0];
                     let (ov0, ov1, ext_y) = (overlap_spans[0][0].opt_strip::<T>(ov0_buf), overlap_spans[0][1].opt_strip::<T>(ov1_buf), external_deblocked.and_then(|e| e[0]));
                     crate::filters::gdf::apply_stripe(
@@ -627,9 +630,9 @@ def_fns! {
         let d = dest.as_mut().ok_or_else(lr_pipeline_state_error)?;
         let (w, stride, fh) = (d.width(), d.stride(), d.frame_height());
         let (cdef, out) = if active {
-            (PlaneStrip { samples: pc.get(..pc_rows * stride).ok_or_else(lr_pipeline_state_error)?, width: w, stride, frame_height: fh, origin_y: pc_y0, rows: pc_rows }, Some(target_strip_mut(d)))
+            (PlaneStrip { samples: pc.get(LR_EDGE_PAD..LR_EDGE_PAD + pc_rows * stride).ok_or_else(lr_pipeline_state_error)?, width: w, stride, frame_height: fh, origin_y: pc_y0, rows: pc_rows }, Some(target_strip_mut(d)))
         } else { (target_strip(d), None) };
-        Ok((Some(final_filters::LrPlaneSources { plane_id, cdef, external_deblocked: external_deblocked.and_then(|e| e[p]), fringes, overlap }), out))
+        Ok((Some(final_filters::LrPlaneSources { plane_id, cdef, padded: active.then_some(pc), external_deblocked: external_deblocked.and_then(|e| e[p]), fringes, overlap }), out))
     };
     pub(crate) fn intra_edge_filter_strength(w: u32, h: u32, filter_type: u8, delta: i32) -> u8 => {
         const NEVER: u32 = u32::MAX;
