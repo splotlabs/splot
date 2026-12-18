@@ -35,12 +35,12 @@ fn intra_facts_and_segment_id_state() {
     let dc = IntraJointMode::DC;
     let mk = |d, fsc| {
         let facts = IntraFacts::luma(dc, IntraYMode::Dc, d, fsc, MrlSelection::Disabled);
-        Some(facts.collocated())
+        facts.collocated()
     };
-    assert_ne!(mk(0, 0), Some(IntraFacts::NONE.collocated()));
+    assert_ne!(mk(0, 0), IntraFacts::NONE.collocated());
     st.grid_mut().record_block((2, 2), (16, 16), mk(-3, 0));
     st.grid_mut()
-        .record_block((0, 2), (1, 1), Some(IntraFacts::NONE.collocated()));
+        .record_block((0, 2), (1, 1), IntraFacts::NONE.collocated());
     let exp = Some(TileIntraYModeFacts {
         y_mode: IntraYMode::Dc,
         angle_delta_y: -3,

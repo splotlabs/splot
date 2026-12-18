@@ -68,7 +68,7 @@ pub fn publish_intra_leaf_state<E>(
             intra_facts.grid_mut().record_block(
                 (call.r(), call.c()),
                 (sub_size.num_4x4_wide(), sub_size.num_4x4_high()),
-                Some(facts.collocated()),
+                facts.collocated(),
             );
         }
         mi_size_state

@@ -292,7 +292,7 @@ const STALE: EncoderSyntaxError =
 struct Cells {
     bytes: Vec<u8>,
     intra_facts: Vec<IntraFacts>,
-    collocated: Vec<Option<CollocatedLuma>>,
+    collocated: Vec<CollocatedLuma>,
 }
 
 /// One direction of a cell copy: into a [`Cells`] list or back out of one.
