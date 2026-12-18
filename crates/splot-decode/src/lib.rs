@@ -78,7 +78,7 @@ mod test_support;
 #[doc(hidden)]
 mod tile;
 
-pub use bitstream::stream_plan;
+pub use bitstream::{extraction, stream_plan};
 pub use context::DecodeContext;
 use core::fmt;
 pub use decoder::{
