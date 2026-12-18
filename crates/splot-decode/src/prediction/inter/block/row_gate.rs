@@ -34,15 +34,6 @@ inter_structs! {
     }
 }
 
-impl RowReferenceBounds {
-    inter_fns! {
-        pub(super) fn merge(&mut self, other: Self) => {
-            for (need, o) in self.needs.iter_mut().zip(other.needs) { *need = (*need).max(o); }
-            self.settle |= other.settle;
-        };
-    }
-}
-
 impl<'a> RowReferenceGate<'a> {
     inter_fns! {
         pub(super) fn new[T: ReconSample](reference: &InterReferenceState<T>, core: &FrameHeaderCore, ref_frame_idx: &[u32], frame: DecodedFrameInfo, temporal: &'a TemporalMvContext) -> Self => {
@@ -54,19 +45,16 @@ impl<'a> RowReferenceGate<'a> {
             }
             Self { lists, ready: reference.pixel_reference_gate(named_pixel_reference_slots(core)).is_ready(), frame, temporal, tip: temporal.tip_references() }
         };
-        pub(super) fn is_ready(&self) -> bool => self.ready;
-        pub(super) fn bounds_for_row(&self, row: &ReconRow) -> RowReferenceBounds => {
-            let mut bounds = RowReferenceBounds::default();
-            if self.is_ready() { return bounds; }
+        pub(super) fn include_row(&self, row: &ReconRow, bounds: &mut RowReferenceBounds) => {
+            if self.ready || bounds.settle { return; }
             for sb in &row.superblocks {
                 let Some(entries) = row.entries.get(sb.entries.clone()) else { bounds.settle = true; break; };
                 for entry in entries {
                     let Some((resolved, placement)) = entry.inter(&row.slots) else { continue; };
                     let [x, y, w, h] = InterPlacement::luma(entry.publication.tree_block(sb.origin)).map(|v| v as usize);
-                    self.note_block(resolved, McBlockRect::from_luma_rect(x, y, w, h), placement.predict_chroma(), &mut bounds);
+                    self.note_block(resolved, McBlockRect::from_luma_rect(x, y, w, h), placement.predict_chroma(), bounds);
                 }
             }
-            bounds
         };
         fn note_block(&self, resolved: &ResolvedInter, rect: McBlockRect, predict_chroma: bool, bounds: &mut RowReferenceBounds) => {
             let block = &resolved.block;
