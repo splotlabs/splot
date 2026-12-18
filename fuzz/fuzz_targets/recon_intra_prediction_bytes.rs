@@ -26,25 +26,21 @@ fn rect_size(input: &mut FuzzInput<'_>) -> Option<IntraRectBlockSize> {
     IntraRectBlockSize::new(2 + input.byte() % 5, 2 + input.byte() % 5).ok()
 }
 fn out_buf<T: ReconSample>(
-    input: &mut FuzzInput<'_>,
+    i: &mut FuzzInput<'_>,
     sz: IntraRectBlockSize,
     bd: BitDepth,
 ) -> Option<(Vec<T>, usize)> {
-    let stride = sz.width() + input.bounded(8);
-    let buf = samples::<T>(input, (sz.height() - 1) * stride + sz.width(), bd)?;
-    let cs = if input.byte() & 1 == 0 {
-        sz.width() + input.bounded(8)
+    let stride = sz.width() + i.bounded(8);
+    let buf = samples::<T>(i, (sz.height() - 1) * stride + sz.width(), bd)?;
+    let cs = if i.byte() & 1 == 0 {
+        sz.width() + i.bounded(8)
     } else {
         sz.width().saturating_sub(1)
     };
     Some((buf, cs))
 }
 fn trim<T>(s: &[T], shorten: bool) -> &[T] {
-    if shorten {
-        &s[..s.len().saturating_sub(1)]
-    } else {
-        s
-    }
+    &s[..s.len().saturating_sub(usize::from(shorten))]
 }
 
 fn run_case<T: ReconSample>(be: SimdBackend, input: &mut FuzzInput<'_>, bd: BitDepth) {
@@ -180,12 +176,11 @@ fn predict_ws_dc<T: ReconSample>(
         sz.width(),
     );
     let _ = predict_intra_dc_rect_value(bd, sz, dc);
-    for k in 0..3 {
-        let res = match k {
-            0 => predict_intra_dc_rect_into(bd, sz, dc, &mut out, w),
-            1 => predict_intra_dc_subsampled_rect_into(bd, sz, dc, &mut out, w),
-            _ => predict_intra_ibp_dc_rect_into_with(be, bd, sz, dc, &mut out, w),
-        };
+    for res in [
+        predict_intra_dc_rect_into(bd, sz, dc, &mut out, w),
+        predict_intra_dc_subsampled_rect_into(bd, sz, dc, &mut out, w),
+        predict_intra_ibp_dc_rect_into_with(be, bd, sz, dc, &mut out, w),
+    ] {
         if res.is_ok() {
             let _ = ws.write_rect_block_with(be, p, x, y, sz, &out);
         }

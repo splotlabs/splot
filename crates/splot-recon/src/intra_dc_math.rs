@@ -53,10 +53,7 @@ pub(crate) fn validate_sample_type<T: ReconSample>(bit_depth: BitDepth) -> Resul
     if T::supports_bit_depth(bit_depth) {
         Ok(())
     } else {
-        Err(ReconError::SampleTypeUnsupportedBitDepth {
-            sample_type: T::TYPE_NAME,
-            bit_depth,
-        })
+        Err(crate::error::bad_depth::<T>(bit_depth))
     }
 }
 
@@ -314,10 +311,7 @@ pub(crate) fn validate_output_shape(
 ) -> Result<usize> {
     let width = size.width();
     if stride_samples < width {
-        return Err(ReconError::StrideTooSmall {
-            stride_samples,
-            storage_width: width,
-        });
+        return Err(crate::error::stride_err(stride_samples, width));
     }
     let required = (size.height() - 1)
         .checked_mul(stride_samples)

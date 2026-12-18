@@ -36,8 +36,8 @@ mod zero_copy;
 
 use util::{
     cargo_bin, collect_crate_manifest_info, collect_files, ensure_dir, fail_if_nonempty, has_word,
-    load_toml, os_args, read_bytes, read_text, rel_slash_path, run_git, run_status, sha256_hex,
-    target_profile_dir, tool_available, tool_ok,
+    load_toml, read_bytes, read_text, rel_slash_path, run_git, run_status, sha256_hex,
+    target_profile_dir, tool_available, tool_ok, ws_args,
 };
 
 const SPDX_LINE: &str = "// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0";
@@ -203,27 +203,21 @@ enum DecoderFixturesCmd {
 }
 
 fn main() -> Result<()> {
-    let task = Cli::parse().command;
-    match task {
+    let root = workspace_root()?;
+    match Cli::parse().command {
         Task::Ci {
             fast,
             only,
             exclude_tests,
-        } => return run_ci(fast, only, &exclude_tests),
-        Task::CheckConventionalTitle { title } => return check_conventional_title(&title),
-        Task::Coverage => return run_coverage(),
-        Task::Fuzz { time } => return run_fuzz(time),
-        Task::Audit => {
-            return run_if_present(
-                "cargo-deny",
-                "--all-features check advisories",
-                "`brew install cargo-deny` or `cargo install cargo-deny`",
-            );
-        }
-        _ => {}
-    }
-    let root = workspace_root()?;
-    match task {
+        } => run_ci(fast, only, &exclude_tests),
+        Task::CheckConventionalTitle { title } => check_conventional_title(&title),
+        Task::Coverage => run_coverage(),
+        Task::Fuzz { time } => run_fuzz(time),
+        Task::Audit => run_if_present(
+            "cargo-deny",
+            "--all-features check advisories",
+            "`brew install cargo-deny` or `cargo install cargo-deny`",
+        ),
         Task::CheckConventionalCommits { rev_range } => {
             check_conventional_commits(&root, rev_range.as_deref())
         }
@@ -260,11 +254,6 @@ fn main() -> Result<()> {
         Task::EncodePerf(opts) => encode_perf::run_encode_perf(&root, &opts),
         Task::BdRate(opts) => bd_rate::run_bd_rate(&root, &opts),
         Task::CheckBinarySize { artifact } => binary_size::check_binary_size(&root, artifact),
-        Task::Ci { .. }
-        | Task::CheckConventionalTitle { .. }
-        | Task::Coverage
-        | Task::Fuzz { .. }
-        | Task::Audit => Ok(()),
     }
 }
 
@@ -385,8 +374,8 @@ fn check_capi_example(root: &Path, exclude: &[&str]) -> Result<()> {
     run_status(
         cc,
         &[],
-        os_args(
-            &["-std=c11", "-Wall", "-Wextra", "-Werror"],
+        ws_args(
+            "-std=c11 -Wall -Wextra -Werror",
             &[
                 cd.join("examples/decode.c").as_os_str(),
                 OsStr::new("-I"),

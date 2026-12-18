@@ -6,9 +6,10 @@ use fearless_simd::{
 };
 use splot_core::simd::SimdBackend;
 
+use crate::error::{len_err, ovf, param_err, zero_dim};
 #[cfg(test)]
 use crate::math::round2_signed_i32;
-use crate::{BitDepth, ReconError, ReconSample, Result};
+use crate::{BitDepth, ReconSample, Result};
 
 #[cfg(target_arch = "x86_64")]
 mod x86_sums;
@@ -38,42 +39,31 @@ fn prepare_optflow_deltas<P: ReconSample>(
 ) -> Result<Option<Weights>> {
     scratch.deltas.clear();
     if width == 0 || height == 0 {
-        return Err(ReconError::ZeroDimension {
-            field: if width == 0 {
-                "optical-flow predictor width"
-            } else {
-                "optical-flow predictor height"
-            },
-        });
+        return Err(zero_dim(if width == 0 {
+            "optical-flow predictor width"
+        } else {
+            "optical-flow predictor height"
+        }));
     }
     if !width.is_multiple_of(8)
         || !height.is_multiple_of(8)
         || !(unit_size == 8 || unit_size == 4 && width == 8 && height == 8)
     {
-        return Err(ReconError::InvalidParameter {
-            context: "InvalidOptflowUnitSize",
-        });
+        return Err(param_err("InvalidOptflowUnitSize"));
     }
     if stride < width {
-        return Err(ReconError::BufferLengthMismatch {
-            expected: width,
-            actual: stride,
-        });
+        return Err(len_err(width, stride));
     }
-    let overflow = || ReconError::ArithmeticOverflow {
-        context: "optical-flow predictor span",
-    };
     let span = (height - 1)
         .checked_mul(stride)
         .and_then(|rows| rows.checked_add(width))
-        .ok_or_else(overflow)?;
+        .ok_or(ovf("optical-flow predictor span"))?;
     for (pred, start) in preds.iter().zip(starts) {
-        let end = start.checked_add(span).ok_or_else(overflow)?;
+        let end = start
+            .checked_add(span)
+            .ok_or(ovf("optical-flow predictor span"))?;
         if pred.len() < end {
-            return Err(ReconError::BufferLengthMismatch {
-                expected: end,
-                actual: pred.len(),
-            });
+            return Err(len_err(end, pred.len()));
         }
     }
     scratch

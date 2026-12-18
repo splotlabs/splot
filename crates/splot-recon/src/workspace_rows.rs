@@ -146,12 +146,9 @@ impl<T: ReconSample> CurrentFramePlane<T> {
             .checked_mul(stride)
             .ok_or(ovf("current-frame band sample count"))?;
         samples.truncate(len);
-        samples.try_resize(len, T::default()).map_err(|_| {
-            ReconError::WorkspaceAllocationFailed {
-                plane,
-                context: "band sample buffer",
-            }
-        })?;
+        samples
+            .try_resize(len, T::default())
+            .map_err(|_| crate::error::alloc_err(plane, "band sample buffer"))?;
         Ok(Self {
             plane,
             storage_size,

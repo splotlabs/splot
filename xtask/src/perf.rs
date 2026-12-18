@@ -10,7 +10,7 @@ use std::process::{Command, Output, Stdio};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 
-use crate::util::{ensure_dir, os_args, run_checked, run_git, run_status, write_bytes};
+use crate::util::{ensure_dir, os_args, run_checked, run_git, run_status, write_bytes, ws_args};
 
 const STREAMS: [(&str, &str, u32); 5] = [
     ("DOTA2", "DOTA2_1920x1080_60_8bit_420_qp135_130f.ivf", 20),
@@ -64,8 +64,8 @@ pub(crate) fn dynamorio() -> Option<(PathBuf, PathBuf)> {
 /// Builds the counting client in `xtask/perf-client` against `home` and returns its library path.
 pub(crate) fn build_client(root: &Path, home: &Path, build: &Path) -> Result<PathBuf> {
     let dr_dir = format!("-DDynamoRIO_DIR={}", home.join("cmake").display());
-    let cfg = os_args(
-        &["-S"],
+    let cfg = ws_args(
+        "-S",
         &[
             root.join("xtask/perf-client").as_os_str(),
             OsStr::new("-B"),
@@ -74,7 +74,7 @@ pub(crate) fn build_client(root: &Path, home: &Path, build: &Path) -> Result<Pat
             OsStr::new("-DCMAKE_BUILD_TYPE=Release"),
         ],
     );
-    let bld = os_args(&["--build"], &[build.as_os_str()]);
+    let bld = ws_args("--build", &[build.as_os_str()]);
     for args in [&cfg, &bld] {
         run_checked("cmake", None, &[], args).context("building perf client failed")?;
     }
@@ -91,18 +91,19 @@ pub(crate) fn run_perf(root: &Path, options: &PerfOptions) -> Result<()> {
         .trim()
         .to_owned();
     let range = format!("{base_sha}..HEAD");
-    let accepts: Vec<Accept> = run_git(
+    let log = run_git(
         root,
         &[
             "log",
             "--format=%(trailers:key=Perf-Accept,valueonly,unfold)",
             &range,
         ],
-    )?
-    .lines()
-    .filter(|l| !l.trim().is_empty())
-    .map(parse_accept)
-    .collect::<Result<_>>()?;
+    )?;
+    let accepts: Vec<Accept> = log
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(parse_accept)
+        .collect::<Result<_>>()?;
     let streams = root.join(&options.streams);
     fetch_streams(root, &streams)?;
     let head = crate::conformance::build_splot_binary(root, true)?;
@@ -119,19 +120,8 @@ pub(crate) fn run_perf(root: &Path, options: &PerfOptions) -> Result<()> {
     let client = build_client(root, &home, &root.join("target/perf-client"))?;
     let mut rows = Vec::new();
     for (name, file, frames) in STREAMS {
-        let flim = frames.to_string();
-        let args = os_args(
-            &[
-                "decode",
-                "--threads",
-                "1",
-                "--frame-delay",
-                "1",
-                "--output-format",
-                "null",
-                "--limit",
-                &flim,
-            ],
+        let args = ws_args(
+            &format!("decode --threads 1 --frame-delay 1 --output-format null --limit {frames}"),
             &[streams.join(file).as_os_str()],
         );
         let (base_runs, head_runs) = (

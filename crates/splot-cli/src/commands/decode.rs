@@ -134,48 +134,44 @@ fn parse_output_mask(v: &str, max: u32, name: &str) -> core::result::Result<u32,
     }
     Ok(mask)
 }
-macro_rules! layer_parsers {
-    ($(($lf:ident, $mf:ident, $sel:ident, $id:ident, $lmax:literal, $mmax:literal, $mty:ty, $name:literal)),* $(,)?) => {$(
-        fn $lf(v: &str) -> core::result::Result<$sel, String> {
-            Ok(parse_layer_arg(v, $lmax, $name)?.map_or($sel::All, |id| $sel::Target($id::from_bits(id))))
-        }
-        fn $mf(v: &str) -> core::result::Result<$sel, String> {
-            Ok($sel::OutputMask(parse_output_mask(v, $mmax, $name)? as $mty))
-        }
-    )*};
+fn parse_temporal_layer(v: &str) -> core::result::Result<TemporalLayerSelection, String> {
+    Ok(
+        parse_layer_arg(v, 3, "temporal")?.map_or(TemporalLayerSelection::All, |id| {
+            TemporalLayerSelection::Target(TemporalLayerId::from_bits(id))
+        }),
+    )
 }
-layer_parsers!(
-    (
-        parse_temporal_layer,
-        parse_temporal_output_mask,
-        TemporalLayerSelection,
-        TemporalLayerId,
-        3,
-        0x0F,
-        u8,
-        "temporal"
-    ),
-    (
-        parse_embedded_layer,
-        parse_embedded_output_mask,
-        EmbeddedLayerSelection,
-        EmbeddedLayerId,
-        7,
-        0xFF,
-        u8,
-        "embedded"
-    ),
-    (
-        parse_extended_layer,
-        parse_extended_output_mask,
-        ExtendedLayerSelection,
-        ExtendedLayerId,
-        30,
+fn parse_temporal_output_mask(v: &str) -> core::result::Result<TemporalLayerSelection, String> {
+    Ok(TemporalLayerSelection::OutputMask(
+        parse_output_mask(v, 0x0F, "temporal")? as u8,
+    ))
+}
+fn parse_embedded_layer(v: &str) -> core::result::Result<EmbeddedLayerSelection, String> {
+    Ok(
+        parse_layer_arg(v, 7, "embedded")?.map_or(EmbeddedLayerSelection::All, |id| {
+            EmbeddedLayerSelection::Target(EmbeddedLayerId::from_bits(id))
+        }),
+    )
+}
+fn parse_embedded_output_mask(v: &str) -> core::result::Result<EmbeddedLayerSelection, String> {
+    Ok(EmbeddedLayerSelection::OutputMask(
+        parse_output_mask(v, 0xFF, "embedded")? as u8,
+    ))
+}
+fn parse_extended_layer(v: &str) -> core::result::Result<ExtendedLayerSelection, String> {
+    Ok(
+        parse_layer_arg(v, 30, "extended")?.map_or(ExtendedLayerSelection::All, |id| {
+            ExtendedLayerSelection::Target(ExtendedLayerId::from_bits(id))
+        }),
+    )
+}
+fn parse_extended_output_mask(v: &str) -> core::result::Result<ExtendedLayerSelection, String> {
+    Ok(ExtendedLayerSelection::OutputMask(parse_output_mask(
+        v,
         0x7FFF_FFFF,
-        u32,
-        "extended"
-    ),
-);
+        "extended",
+    )?))
+}
 
 fn parse_u8_bounded(v: &str, max: u8, name: &str) -> core::result::Result<u8, String> {
     v.parse::<u8>()
@@ -402,7 +398,7 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
 
 fn artifact_op(a: usize, op: usize) -> DecodeOutputOperation {
     use DecodeOutputOperation as D;
-    [
+    const OPS: [[D; 8]; 2] = [
         [
             D::WriteY4mStream,
             D::ResolveY4mOutputPath,
@@ -423,7 +419,8 @@ fn artifact_op(a: usize, op: usize) -> DecodeOutputOperation {
             D::RenameRawOutput,
             D::CleanupRawTempFile,
         ],
-    ][a][op]
+    ];
+    OPS[a][op]
 }
 
 fn publish_output(

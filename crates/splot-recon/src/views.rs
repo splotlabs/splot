@@ -4,11 +4,9 @@
 //! Canonical borrowed plane and frame views (`PlaneSlice`, `PlaneMut`, `FrameRef`).
 #![allow(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 
-use crate::error::{len_err, ovf, sat_u32};
+use crate::error::{len_err, ovf, sat_u32, stride_err};
 use crate::frame::validate_frame_planes;
-use crate::{
-    DecodedFrameInfo, Plane, PlaneId, PlaneRect, PlaneSize, ReconError, ReconSample, Result,
-};
+use crate::{DecodedFrameInfo, Plane, PlaneId, PlaneRect, PlaneSize, ReconSample, Result};
 
 const ORIGIN_MASK: u32 = 0x00ff_ffff;
 
@@ -18,10 +16,7 @@ fn validate_plane_view(len: usize, stride: usize, vis: PlaneRect) -> Result<Plan
         .checked_add(vis.width())
         .ok_or(ovf("plane view visible row end"))?;
     if stride < row_end {
-        return Err(ReconError::StrideTooSmall {
-            stride_samples: stride,
-            storage_width: row_end,
-        });
+        return Err(stride_err(stride, row_end));
     }
     let bottom = vis
         .y()
@@ -190,28 +185,6 @@ impl<'a, T: ReconSample> PlaneSlice<'a, T> {
         "Returns the `width()` samples of `row`, or `None` past the published prefix."
         #[must_use] fn readable_row(&self, row: usize) -> Option<&'a [T]> => (row < self.readable_rows()).then(|| self.samples().get(row * self.stride_samples()..)?.get(..self.width())).flatten();
     }
-    /// Returns `len` samples from column `x` of each row in `rows`, or `None` if out of bounds.
-    #[must_use]
-    pub fn readable_spans<const N: usize>(
-        &self,
-        rows: [usize; N],
-        x: usize,
-        len: usize,
-    ) -> Option<[&'a [T]; N]> {
-        if x.checked_add(len)? > self.width() {
-            return None;
-        }
-        let (samples, stride) = (self.samples(), self.stride_samples());
-        let mut spans = [&samples[..0]; N];
-        for (span, row) in spans.iter_mut().zip(rows) {
-            if row >= self.readable_rows() {
-                return None;
-            }
-            let start = row * stride + x;
-            *span = samples.get(start..start + len)?;
-        }
-        Some(spans)
-    }
     #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(crate) fn geometry(&self) -> [usize; 4] {
@@ -374,8 +347,7 @@ impl<'a, T: ReconSample> FrameRef<'a, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::BitDepth;
-    use crate::{DecodedFrame, FramePlanes, OutputIndex, PixelFormat};
+    use crate::{BitDepth, DecodedFrame, FramePlanes, OutputIndex, PixelFormat, ReconError};
 
     #[test]
     fn plane_views_and_frame_ref_roundtrip_and_validate() {

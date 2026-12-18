@@ -7,6 +7,7 @@ use fearless_simd::{Simd, i16x8, i16x16, i16x32, i32x8, prelude::*, u8x16, u8x32
 
 use splot_core::headers::film_grain::{FilmGrainModel, FilmGrainScalingPoint};
 
+use crate::error::{len_err, ovf};
 use crate::{
     DecodedFrame, DecodedFrameInfo, FramePlaneSamples, FramePlanes, Plane, PlaneId, PlaneRect,
     PlaneSize, ReconError, ReconSample, Result,
@@ -33,9 +34,7 @@ pub fn apply_film_grain<T: ReconSample>(
     model: &FilmGrainModel,
     grain_seed: u16,
 ) -> Result<DecodedFrame<T>> {
-    let backend = crate::auto_backend().ok_or(ReconError::ArithmeticOverflow {
-        context: "film grain SIMD backend",
-    })?;
+    let backend = crate::auto_backend().ok_or(ovf("film grain SIMD backend"))?;
     apply_film_grain_into_with(
         backend,
         crate::KernelSelection::default(),
@@ -73,10 +72,7 @@ impl<'a, T: ReconSample> SourcePlane<'a, T> {
     fn from_plane(plane: &'a Plane<T>, width: usize, height: usize) -> Result<Self> {
         let rect = plane.visible_rect();
         if rect.height() != height || rect.width() != width {
-            return Err(ReconError::BufferLengthMismatch {
-                expected: width,
-                actual: rect.width(),
-            });
+            return Err(len_err(width, rect.width()));
         }
         let stride = plane.stride_samples();
         let samples = if height == 0 {
@@ -105,7 +101,6 @@ fn apply_film_grain_simd<S: Simd, T: ReconSample>(
     grain_seed: u16,
     mut spare: FramePlaneSamples<T>,
 ) -> Result<DecodedFrame<T>> {
-    let grain = ActiveFilmGrain { model, grain_seed };
     let (visible, pixel_format) = (frame.visible_luma_rect(), frame.pixel_format());
     let (width, height) = (visible.width(), visible.height());
     let (sub_x, sub_y) = (
@@ -125,18 +120,22 @@ fn apply_film_grain_simd<S: Simd, T: ReconSample>(
         width: 0,
     }; 3];
     let mut num_planes = 0usize;
-    for (index, plane) in [Some(frame.y()), frame.u(), frame.v()]
+    for (i, plane) in [Some(frame.y()), frame.u(), frame.v()]
         .into_iter()
         .take(pixel_format.num_planes())
-        .map_while(|plane| plane)
+        .map_while(|p| p)
         .enumerate()
     {
-        sources[index] =
-            SourcePlane::from_plane(plane, geometry.widths[index], geometry.heights[index])?;
+        sources[i] = SourcePlane::from_plane(plane, geometry.widths[i], geometry.heights[i])?;
         num_planes += 1;
     }
-    let [y, u, v] = synthesize(simd, &sources[..num_planes], &geometry, &grain, &mut spare)?;
-
+    let [y, u, v] = synthesize(
+        simd,
+        &sources[..num_planes],
+        &geometry,
+        &ActiveFilmGrain { model, grain_seed },
+        &mut spare,
+    )?;
     let info = DecodedFrameInfo::new(
         frame.output_index(),
         frame.bit_depth(),
@@ -144,14 +143,20 @@ fn apply_film_grain_simd<S: Simd, T: ReconSample>(
         PlaneSize::new(width, height)?,
         PlaneRect::new(0, 0, width, height)?,
     )?;
-    let y = plane_from_visible(width, height, y)?;
-    let chroma_size = pixel_format.chroma_size(visible.size())?;
-    let chroma = |samples| {
-        chroma_size
-            .map(|size| plane_from_visible(size.width(), size.height(), samples))
-            .transpose()
+    let to_plane = |w, h, dst: GrainDestination<T>| -> Result<Plane<T>> {
+        Plane::from_buf(
+            PlaneSize::new(w, h)?,
+            dst.stride,
+            PlaneRect::new(0, 0, w, h)?,
+            dst.samples,
+        )
     };
-    DecodedFrame::try_new(info, FramePlanes::new(y, chroma(u)?, chroma(v)?))
+    let cs = pixel_format.chroma_size(visible.size())?;
+    let chroma = |dst| cs.map(|s| to_plane(s.width(), s.height(), dst)).transpose();
+    DecodedFrame::try_new(
+        info,
+        FramePlanes::new(to_plane(width, height, y)?, chroma(u)?, chroma(v)?),
+    )
 }
 
 struct GrainGeometry {
@@ -197,16 +202,6 @@ impl<T: ReconSample> GrainDestination<T> {
     }
 }
 
-fn plane_from_visible<T: ReconSample>(
-    width: usize,
-    height: usize,
-    destination: GrainDestination<T>,
-) -> Result<Plane<T>> {
-    let size = PlaneSize::new(width, height)?;
-    let rect = PlaneRect::new(0, 0, width, height)?;
-    Plane::from_buf(size, destination.stride, rect, destination.samples)
-}
-
 struct PlaneNoise {
     lut: ScaleLut,
     max: i32,
@@ -227,14 +222,6 @@ struct RowScratch {
     scale: Vec<i16>,
 }
 
-impl RowScratch {
-    fn prepare(&mut self, width: usize, chroma_width: usize) {
-        self.noise.resize(width, 0);
-        self.index.resize(chroma_width, 0);
-        self.scale.resize(chroma_width, 0);
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct FilmGrainScratch {
     templates: GrainTemplates,
@@ -249,35 +236,35 @@ fn synthesize<S: Simd, T: ReconSample>(
     grain: &ActiveFilmGrain<'_>,
     spare: &mut FramePlaneSamples<T>,
 ) -> Result<[GrainDestination<T>; 3]> {
-    let model = grain.model;
-    let bit_depth = geometry.bit_depth;
-    let num_planes = sources.len();
-    let pool = spare.pool.clone();
+    let (model, bit_depth, num_planes, pool) = (
+        grain.model,
+        geometry.bit_depth,
+        sources.len(),
+        spare.pool.clone(),
+    );
     let mut outputs = [PlaneId::Y, PlaneId::U, PlaneId::V].map(|plane| {
-        let index = plane.index();
-        if index >= num_planes {
+        let i = plane.index();
+        if i >= num_planes {
             return GrainDestination::default();
         }
         GrainDestination::with_rows(
-            geometry.widths[index],
-            geometry.heights[index],
+            geometry.widths[i],
+            geometry.heights[i],
             spare.take(plane),
             pool.as_deref(),
         )
     });
     let (min_value, max_luma, max_chroma) = output_ranges(grain, bit_depth);
-    let noise: [Option<PlaneNoise>; 3] = core::array::from_fn(|plane| {
-        (plane < num_planes)
-            .then(|| plane_noise(model, plane, bit_depth, max_luma, max_chroma))
+    let noise: [Option<PlaneNoise>; 3] = core::array::from_fn(|p| {
+        (p < num_planes)
+            .then(|| plane_noise(model, p, bit_depth, max_luma, max_chroma))
             .flatten()
     });
-    for (plane, output) in outputs[..num_planes].iter_mut().enumerate() {
-        if noise[plane].is_none() {
-            let width = geometry.widths[plane];
-            for row in 0..geometry.heights[plane] {
-                output
-                    .row_mut(row, width)
-                    .copy_from_slice(sources[plane].row(row)); // splot-copy-ok: pass through an ungrained plane
+    for (p, output) in outputs[..num_planes].iter_mut().enumerate() {
+        if noise[p].is_none() {
+            let w = geometry.widths[p];
+            for row in 0..geometry.heights[p] {
+                output.row_mut(row, w).copy_from_slice(sources[p].row(row)); // splot-copy-ok: pass through an ungrained plane
             }
         }
     }
@@ -285,7 +272,7 @@ fn synthesize<S: Simd, T: ReconSample>(
         return Ok(outputs);
     }
 
-    let mut grain_scratch = pool
+    let mut gs = pool
         .as_deref()
         .map(crate::PlanePool::take_grain)
         .unwrap_or_default();
@@ -298,7 +285,7 @@ fn synthesize<S: Simd, T: ReconSample>(
             geometry.sub_y,
             bit_depth,
             grain_range,
-            &mut grain_scratch.templates,
+            &mut gs.templates,
         )?;
         let luma_size = if model.film_grain_block_size { 32 } else { 16 };
         let chroma_width = if num_planes > 1 {
@@ -306,7 +293,7 @@ fn synthesize<S: Simd, T: ReconSample>(
         } else {
             0
         };
-        for stripe in &mut grain_scratch.stripes {
+        for stripe in &mut gs.stripes {
             stripe.prepare(
                 &geometry.widths[..num_planes],
                 luma_size,
@@ -314,13 +301,11 @@ fn synthesize<S: Simd, T: ReconSample>(
                 geometry.sub_y,
             );
         }
-        grain_scratch.rows.prepare(geometry.widths[0], chroma_width);
+        gs.rows.noise.resize(geometry.widths[0], 0);
+        gs.rows.index.resize(chroma_width, 0);
+        gs.rows.scale.resize(chroma_width, 0);
         let active: [bool; 3] = noise.each_ref().map(Option::is_some);
-        let (templates, stripes, scratch) = (
-            &grain_scratch.templates,
-            &mut grain_scratch.stripes,
-            &mut grain_scratch.rows,
-        );
+        let (templates, stripes, scratch) = (&gs.templates, &mut gs.stripes, &mut gs.rows);
         for luma_num in 0..stripe_count(geometry.heights[0], luma_size) {
             let current = luma_num & 1;
             fill_stripe(
@@ -423,7 +408,7 @@ fn synthesize<S: Simd, T: ReconSample>(
         Ok(())
     })();
     if let Some(pool) = pool.as_deref() {
-        pool.recycle_grain(grain_scratch);
+        pool.recycle_grain(gs);
     }
     result?;
     Ok(outputs)
@@ -562,10 +547,7 @@ fn chroma_index_row<S: Simd, T: ReconSample>(
     let columns = index.len().min(chroma.len());
     let needed = columns.checked_sub(1).map_or(0, |last| (last << sub_x) + 1);
     if luma.len() < needed {
-        return Err(ReconError::BufferLengthMismatch {
-            expected: needed,
-            actual: luma.len(),
-        });
+        return Err(len_err(needed, luma.len()));
     }
     let max_index = (1_i32 << bit_depth) - 1;
     if let (Some(chroma), Some(luma)) = (T::u8_slice(chroma), T::u8_slice(luma)) {
@@ -731,9 +713,7 @@ struct NoiseParams {
 }
 
 fn validate_noise_max<T: ReconSample>(max: i32) -> Result<()> {
-    let value = u16::try_from(max).map_err(|_| ReconError::ArithmeticOverflow {
-        context: "film grain sample maximum",
-    })?;
+    let value = u16::try_from(max).map_err(|_| ovf("film grain sample maximum"))?;
     if value > T::MAX_VALUE {
         return Err(ReconError::SampleValueUnsupportedStorage {
             sample_type: T::TYPE_NAME,

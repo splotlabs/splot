@@ -4,9 +4,9 @@
 //! AV2 § 7.13.3.29 intra mode variant mask and § 7.13.3.30 interintra blend.
 
 use super::{CurrentFramePlane, CurrentFrameWorkspace, checked_sample_block_rect};
-use crate::{IntraRectBlockSize, PlaneId, ReconSample, Result, error::ovf};
 #[cfg(target_arch = "x86_64")]
-use crate::{ReconError, intra_smooth::publish_rows};
+use crate::intra_smooth::publish_rows;
+use crate::{IntraRectBlockSize, PlaneId, ReconSample, Result, error::ovf};
 use fearless_simd::{Simd, i32x4, prelude::*, u8x16, u16x8, u32x4};
 use splot_core::simd::SimdBackend;
 
@@ -34,10 +34,8 @@ fn apply_bawp_avx2<T: ReconSample>(
     (st, wid): (usize, usize),
     (alpha, beta): (i16, i32),
 ) -> Result<()> {
-    let bytes = T::u8_slice_mut(rows).ok_or(ReconError::SampleTypeUnsupportedBitDepth {
-        sample_type: T::TYPE_NAME,
-        bit_depth: crate::BitDepth::Eight,
-    })?;
+    let bytes =
+        T::u8_slice_mut(rows).ok_or(crate::error::bad_depth::<T>(crate::BitDepth::Eight))?;
     bawp_u8_avx2(token, bytes, st, (wid, kind), alpha, beta);
     Ok(())
 }

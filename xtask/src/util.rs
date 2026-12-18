@@ -118,6 +118,14 @@ pub(crate) fn tool_available(bin: &str) -> bool {
     tool_ok(bin, &["--version"])
 }
 
+pub(crate) fn ws_args(flags: &str, tail: &[&OsStr]) -> Vec<OsString> {
+    flags
+        .split_whitespace()
+        .map(OsString::from)
+        .chain(tail.iter().map(|s| (*s).to_os_string()))
+        .collect()
+}
+
 pub(crate) fn run_git(root: &Path, args: &[&str]) -> Result<String> {
     let out = run_checked("git", Some(root), &[], args)?;
     String::from_utf8(out.stdout)

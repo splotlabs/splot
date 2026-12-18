@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::perf;
 use crate::util::{
     ensure_dir, load_toml, os_args, read_bytes, read_text, run_checked, run_cmd, sha256_hex,
-    write_bytes,
+    write_bytes, ws_args,
 };
 
 const BASELINE_REL: &str = "tests/perf/encode-baseline.toml";
@@ -107,9 +107,8 @@ pub(crate) fn synthetic_y4m(width: usize, height: usize, frames: usize) -> Vec<u
 }
 
 fn encode_args(preset: u8, input: &Path, output: &Path) -> Vec<OsString> {
-    let p = preset.to_string();
-    os_args(
-        &["encode", "--threads", "1", "--preset", &p, "--qp", "80"],
+    ws_args(
+        &format!("encode --threads 1 --preset {preset} --qp 80"),
         &[input.as_os_str(), OsStr::new("-o"), output.as_os_str()],
     )
 }
@@ -163,10 +162,10 @@ pub(crate) fn run_encode_perf(root: &Path, options: &EncodePerfOptions) -> Resul
     }
     let client = dr
         .as_ref()
-        .map(|(home, drrun)| {
+        .map(|(h, d)| {
             Ok::<_, anyhow::Error>((
-                drrun.clone(),
-                perf::build_client(root, home, &work.join("perf-client"))?,
+                d.clone(),
+                perf::build_client(root, h, &work.join("perf-client"))?,
             ))
         })
         .transpose()?;
@@ -185,10 +184,7 @@ pub(crate) fn run_encode_perf(root: &Path, options: &EncodePerfOptions) -> Resul
             for _ in 0..options.runs.max(1) {
                 let (wall, count) = timed_run(&splot, &args)?;
                 best = best.min(wall);
-                retired = match (retired, count) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                };
+                retired = retired.into_iter().chain(count).min();
             }
             let (fps, sha) = (
                 frames as f64 / best.as_secs_f64(),
@@ -300,9 +296,8 @@ fn sample_macos(splot: &Path, args: &[OsString], report: &Path) -> Result<Vec<(S
         .args(args)
         .spawn()
         .context("spawn splot encode")?;
-    let pid = child.id().to_string();
-    let sample_args = os_args(
-        &[&pid, "120", "1", "-mayDie", "-file"],
+    let sample_args = ws_args(
+        &format!("{} 120 1 -mayDie -file", child.id()),
         &[report.as_os_str()],
     );
     let status = run_cmd("/usr/bin/sample", None, &[], &sample_args)?;
@@ -325,8 +320,8 @@ fn sample_macos(splot: &Path, args: &[OsString], report: &Path) -> Result<Vec<(S
 }
 
 fn sample_perf(splot: &Path, args: &[OsString], data: &Path) -> Result<Vec<(String, f64)>> {
-    let mut rec = os_args(
-        &["record", "-o"],
+    let mut rec = ws_args(
+        "record -o",
         &[data.as_os_str(), OsStr::new("--"), splot.as_os_str()],
     );
     rec.extend(args.iter().cloned());
@@ -335,15 +330,8 @@ fn sample_perf(splot: &Path, args: &[OsString], data: &Path) -> Result<Vec<(Stri
         "perf",
         None,
         &[],
-        os_args(
-            &[
-                "report",
-                "--stdio",
-                "--no-children",
-                "--sort",
-                "symbol",
-                "-i",
-            ],
+        ws_args(
+            "report --stdio --no-children --sort symbol -i",
             &[data.as_os_str()],
         ),
     )?;

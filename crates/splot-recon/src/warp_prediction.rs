@@ -12,7 +12,7 @@ use splot_core::simd::SimdBackend;
 use splot_core::tables::warp_filter::{EXT_WARPED_FILTERS, WARPED_FILTERS};
 
 use crate::PlaneSlice;
-use crate::error::{ReconError, Result};
+use crate::error::{Result, bounds_err, len_err, ovf, param_err, stride_err};
 use crate::format::{BitDepth, ReconSample};
 use crate::intra_dc_math::resolve_divisor_32;
 use crate::math::round2;
@@ -156,9 +156,7 @@ impl<'p> PreparedWarpPrediction<'p> {
     fn check_block_pos(x: usize, y: usize, width: usize, height: usize) -> Result<()> {
         let fits = |s: usize, n: usize| s.checked_add(n).is_some_and(|e| i32::try_from(e).is_ok());
         if !fits(x, width) || !fits(y, height) {
-            return Err(ReconError::ArithmeticOverflow {
-                context: "warp block position",
-            });
+            return Err(ovf("warp block position"));
         }
         Ok(())
     }
@@ -176,10 +174,7 @@ impl<'p> PreparedWarpPrediction<'p> {
         let needed = width
             .checked_mul(height)
             .filter(|&len| len <= output.len())
-            .ok_or(ReconError::BufferLengthMismatch {
-                expected: width.saturating_mul(height),
-                actual: output.len(),
-            })?;
+            .ok_or(len_err(width.saturating_mul(height), output.len()))?;
         let output = &mut output[..needed];
         splot_core::with_simd!(backend, simd => {
             for local_y in (0..height).step_by(WARPED_BLOCK_SIZE) {
@@ -230,20 +225,14 @@ impl<'p> PreparedWarpPrediction<'p> {
         crate::intra_dc_math::validate_sample_type::<T>(self.params.bit_depth)?;
         Self::check_block_pos(x, y, width, height)?;
         if stride < width {
-            return Err(ReconError::StrideTooSmall {
-                stride_samples: stride,
-                storage_width: width,
-            });
+            return Err(stride_err(stride, width));
         }
         let span = height
             .checked_sub(1)
             .and_then(|rows| rows.checked_mul(stride))
             .and_then(|start| start.checked_add(width))
             .filter(|&span| span <= output.len())
-            .ok_or(ReconError::BufferLengthMismatch {
-                expected: height.saturating_mul(stride),
-                actual: output.len(),
-            })?;
+            .ok_or(len_err(height.saturating_mul(stride), output.len()))?;
         let output = &mut output[..span];
         let max_sample = self.params.bit_depth.max_sample() as i16;
         let block = [x, y, width, height];
@@ -523,9 +512,7 @@ impl<'a> WarpRef<'a> {
         r.as_u8()
             .map(Self::U8)
             .or_else(|| r.as_u16().map(Self::U16))
-            .ok_or(ReconError::InvalidParameter {
-                context: "extended-warp reference",
-            })
+            .ok_or(param_err("extended-warp reference"))
     }
 
     fn width(self) -> usize {
@@ -557,9 +544,7 @@ impl<'a> WarpTarget<'a> {
         match target {
             ExtWarpOutput::Clipped { output, stride } => {
                 crate::intra_dc_math::validate_sample_type::<T>(bit_depth)?;
-                let bad = ReconError::InvalidParameter {
-                    context: "extended-warp output",
-                };
+                let bad = param_err("extended-warp output");
                 if T::MAX_VALUE <= 255 {
                     Ok(Self::ClippedU8(
                         T::u8_slice_mut(output).ok_or(bad)?,
@@ -618,9 +603,7 @@ fn ext_warp_predict_block_raw(
 ) -> Result<()> {
     validate_params(params)?;
     if !width.is_multiple_of(4) || !height.is_multiple_of(4) {
-        return Err(ReconError::InvalidParameter {
-            context: "extended-warp block size",
-        });
+        return Err(param_err("extended-warp block size"));
     }
     for (_, target) in &*planes {
         let (stride, actual) = match target {
@@ -629,23 +612,15 @@ fn ext_warp_predict_block_raw(
             WarpTarget::Compound(samples) => (width, samples.len()),
         };
         if stride < width {
-            return Err(ReconError::StrideTooSmall {
-                stride_samples: stride,
-                storage_width: width,
-            });
+            return Err(stride_err(stride, width));
         }
         if width > 0 && height > 0 {
             let needed = (height - 1)
                 .checked_mul(stride)
                 .and_then(|rows| rows.checked_add(width))
-                .ok_or(ReconError::ArithmeticOverflow {
-                    context: "extended-warp output span",
-                })?;
+                .ok_or(ovf("extended-warp output span"))?;
             if needed > actual {
-                return Err(ReconError::BufferLengthMismatch {
-                    expected: needed,
-                    actual,
-                });
+                return Err(len_err(needed, actual));
             }
         }
     }
@@ -656,7 +631,7 @@ fn ext_warp_predict_block_raw(
             for left in (0..columns).step_by(2) {
                 let [first_x, first_y, last_x, last_y] = bounds(left * 4, top * 4);
                 if first_x > last_x || first_y > last_y {
-                    return Err(ReconError::InvalidBounds { context: "WarpReferenceBounds" });
+                    return Err(bounds_err("WarpReferenceBounds"));
                 }
                 let bounded = WarpPredictBlockParams { first_x, first_y, last_x, last_y, ..*params };
                 for i4 in top..(top + 2).min(rows) {
@@ -713,10 +688,7 @@ fn put_unit<E: Copy>(output: &mut [E], at: usize, stride: usize, rows: &[[E; 4]]
         *rest
             .get_mut(start..)
             .and_then(<[E]>::first_chunk_mut::<4>)
-            .ok_or(ReconError::BufferLengthMismatch {
-                expected: at + start + 4,
-                actual,
-            })? = *lanes;
+            .ok_or(len_err(at + start + 4, actual))? = *lanes;
     }
     Ok(())
 }
@@ -743,9 +715,7 @@ fn ext_warp_unit(params: &WarpPredictBlockParams, i4: usize, j4: usize) -> Resul
         let scaled = coord
             .checked_sub(2 << WARPEDMODEL_PREC_BITS)
             .and_then(|v| v.checked_mul(i64::from(scale)))
-            .ok_or(ReconError::ArithmeticOverflow {
-                context: "scaled extended-warp projection",
-            })?;
+            .ok_or(ovf("scaled extended-warp projection"))?;
         Ok(round2_signed(scaled, REF_SCALE_SHIFT))
     };
     let steps = scales.map(|scale| {
@@ -777,9 +747,7 @@ fn ext_warp_predict_unit_simd<S: Simd>(
             i32x8::load_array_ref(simd, &halves[1]),
         ]);
     }
-    let to_i32 = |v: i64, context: &'static str| {
-        i32::try_from(v).map_err(|_| ReconError::ArithmeticOverflow { context })
-    };
+    let to_i32 = |v: i64, ctx| i32::try_from(v).map_err(|_| ovf(ctx));
     let ix4 = to_i32(x4 >> WARPEDMODEL_PREC_BITS, "extended-warp projected x")?;
     let iy4 = to_i32(y4 >> WARPEDMODEL_PREC_BITS, "extended-warp projected y")?;
     let phase_x = ext_warp_phase(round2_i32((x4 & 0xffff) as i32, EXT_WARP_ROUND_BITS))?;
@@ -792,9 +760,7 @@ fn ext_warp_phase(offs: i32) -> Result<usize> {
     usize::try_from(offs)
         .ok()
         .filter(|&offs| offs < EXT_WARPED_FILTERS.len())
-        .ok_or(ReconError::InvalidParameter {
-            context: "WarpFilterOffsetOutOfRange",
-        })
+        .ok_or(param_err("WarpFilterOffsetOutOfRange"))
 }
 
 #[inline]
@@ -865,20 +831,16 @@ fn ext_warp_predict_scaled<S: Simd>(
     round1: u32,
 ) -> Result<[i32; 16]> {
     let phase = |s: i64| -> Result<&'static [i32; EXT_WARP_TAPS]> {
-        let offset = i32::try_from(round2(s, EXT_WARP_ROUND_BITS)).map_err(|_| {
-            ReconError::ArithmeticOverflow {
-                context: "scaled extended-warp filter offset",
-            }
-        })?;
+        let offset = i32::try_from(round2(s, EXT_WARP_ROUND_BITS))
+            .map_err(|_| ovf("scaled extended-warp filter offset"))?;
         Ok(&EXT_WARPED_FILTERS[ext_warp_phase(offset)?])
     };
-    let ovf = |context: &'static str| ReconError::ArithmeticOverflow { context };
     let (ix4, iy4) = (x4 >> WARPEDMODEL_PREC_BITS, y4 >> WARPEDMODEL_PREC_BITS);
     let intermediate_height =
         usize::try_from(((y4 + step_y * 3) >> WARPEDMODEL_PREC_BITS) - iy4 + EXT_WARP_TAPS as i64)
             .ok()
             .filter(|&r| r <= MAX_EXT_WARP_INTERMEDIATE_ROWS)
-            .ok_or_else(|| ovf("scaled extended-warp intermediate height"))?;
+            .ok_or(ovf("scaled extended-warp intermediate height"))?;
     let first_col =
         i32::try_from(ix4 - 2).map_err(|_| ovf("scaled extended-warp source column"))?;
     let (mut offsets, mut horiz_taps, mut rows, mut vert_taps) = (
@@ -892,14 +854,14 @@ fn ext_warp_predict_scaled<S: Simd>(
         offsets[l] = usize::try_from((sx >> WARPEDMODEL_PREC_BITS) - ix4)
             .ok()
             .filter(|o| o + EXT_WARP_TAPS <= 16)
-            .ok_or_else(|| ovf("scaled extended-warp source span"))?;
+            .ok_or(ovf("scaled extended-warp source span"))?;
         for (slot, &tap) in horiz_taps[l].iter_mut().zip(phase(sx & 0xffff)?) {
             *slot = tap as i16;
         }
         rows[l] = usize::try_from((sy >> WARPEDMODEL_PREC_BITS) - iy4)
             .ok()
             .filter(|r| r + EXT_WARP_TAPS <= intermediate_height)
-            .ok_or_else(|| ovf("scaled extended-warp intermediate row"))?;
+            .ok_or(ovf("scaled extended-warp intermediate row"))?;
         vert_taps[l] = phase(sy & 0xffff)?;
     }
     Ok(splot_core::in_scope!(simd, {
@@ -1143,27 +1105,20 @@ fn interior_warp_source_origin<T: ReconSample>(
 
 fn validate_params(params: &WarpPredictBlockParams) -> Result<()> {
     if params.subsampling_x > 1 || params.subsampling_y > 1 {
-        return Err(ReconError::InvalidParameter {
-            context: "WarpSubsamplingUnsupported",
-        });
+        return Err(param_err("WarpSubsamplingUnsupported"));
     }
-    let scales = [params.reference_scale_x, params.reference_scale_y];
-    if scales
+    if [params.reference_scale_x, params.reference_scale_y]
         .iter()
-        .any(|scale| !(1..=MAX_REFERENCE_SCALE).contains(scale))
+        .any(|s| !(1..=MAX_REFERENCE_SCALE).contains(s))
     {
-        return Err(ReconError::ArithmeticOverflow {
-            context: "block-warp reference scale",
-        });
+        return Err(ovf("block-warp reference scale"));
     }
     if params.first_x < 0
         || params.first_y < 0
         || params.first_x > params.last_x
         || params.first_y > params.last_y
     {
-        return Err(ReconError::InvalidBounds {
-            context: "WarpReferenceBoundsInvalid",
-        });
+        return Err(bounds_err("WarpReferenceBoundsInvalid"));
     }
     Ok(())
 }
@@ -1174,15 +1129,12 @@ fn checked_ext_warp_source(
     subsampling: u32,
     context: &'static str,
 ) -> Result<i32> {
-    let unit = i32::try_from(unit).map_err(|_| ReconError::ArithmeticOverflow { context })?;
-    block
-        .checked_add(
-            unit.checked_mul(4)
-                .and_then(|value| value.checked_add(2))
-                .ok_or(ReconError::ArithmeticOverflow { context })?,
-        )
-        .and_then(|value| value.checked_mul(1i32 << subsampling))
-        .ok_or(ReconError::ArithmeticOverflow { context })
+    let unit = i32::try_from(unit).map_err(|_| ovf(context))?;
+    unit.checked_mul(4)
+        .and_then(|v| v.checked_add(2))
+        .and_then(|v| block.checked_add(v))
+        .and_then(|v| v.checked_mul(1i32 << subsampling))
+        .ok_or(ovf(context))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1193,77 +1145,56 @@ pub(super) struct Shear {
     delta: i32,
 }
 
-fn setup_shear(warp_params: [i32; 6]) -> Result<Shear> {
-    let alpha0 = warp_params[2]
+fn setup_shear(w: [i32; 6]) -> Result<Shear> {
+    let reduce = |v: i64| {
+        let c = v.clamp(
+            i64::from(WARP_PARAM_CLIP_LOW),
+            i64::from(WARP_PARAM_CLIP_HIGH),
+        ) as i32;
+        round2_signed_i32(c, WARP_PARAM_REDUCE_BITS) << WARP_PARAM_REDUCE_BITS
+    };
+    let alpha0 = w[2]
         .checked_sub(1 << WARPEDMODEL_PREC_BITS)
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "block-warp alpha setup",
-        })?
-        .clamp(WARP_PARAM_CLIP_LOW, WARP_PARAM_CLIP_HIGH);
-    let beta0 = warp_params[3].clamp(WARP_PARAM_CLIP_LOW, WARP_PARAM_CLIP_HIGH);
-    let (div_shift, div_factor) = resolve_signed_divisor(warp_params[2])?;
-    let v_product = warp_product(
-        warp_params[4],
+        .ok_or(ovf("block-warp alpha setup"))?;
+    let (div_shift, div_factor) = resolve_signed_divisor(w[2])?;
+    let v_prod = warp_product(
+        w[4],
         1 << WARPEDMODEL_PREC_BITS,
         div_factor,
         "block-warp gamma setup",
     )?;
-    let gamma0 = round2_signed(v_product, div_shift).clamp(
-        i64::from(WARP_PARAM_CLIP_LOW),
-        i64::from(WARP_PARAM_CLIP_HIGH),
-    ) as i32;
-
-    let w_product = warp_product(
-        warp_params[3],
-        warp_params[4],
-        div_factor,
-        "block-warp delta setup",
-    )?;
-    let rounded_w = round2_signed(w_product, div_shift);
-    let delta_input = i64::from(warp_params[5])
-        .checked_sub(rounded_w)
-        .and_then(|value| value.checked_sub(1 << WARPEDMODEL_PREC_BITS))
-        .ok_or(ReconError::ArithmeticOverflow {
-            context: "block-warp delta setup",
-        })?;
-    let delta0 = delta_input.clamp(
-        i64::from(WARP_PARAM_CLIP_LOW),
-        i64::from(WARP_PARAM_CLIP_HIGH),
-    ) as i32;
-
+    let w_prod = warp_product(w[3], w[4], div_factor, "block-warp delta setup")?;
+    let delta_in = i64::from(w[5])
+        .checked_sub(round2_signed(w_prod, div_shift))
+        .and_then(|v| v.checked_sub(1 << WARPEDMODEL_PREC_BITS))
+        .ok_or(ovf("block-warp delta setup"))?;
     let shear = Shear {
-        alpha: reduce_shear_i32(alpha0),
-        beta: reduce_shear_i32(beta0),
-        gamma: reduce_shear_i32(gamma0),
-        delta: reduce_shear_i32(delta0),
+        alpha: reduce(i64::from(alpha0)),
+        beta: reduce(i64::from(w[3])),
+        gamma: reduce(round2_signed(v_prod, div_shift)),
+        delta: reduce(delta_in),
     };
     if 4 * shear.alpha.abs() + 7 * shear.beta.abs() >= WARP_SHEAR_LIMIT
         || 4 * shear.gamma.abs() + 4 * shear.delta.abs() >= WARP_SHEAR_LIMIT
     {
-        return Err(ReconError::InvalidParameter {
-            context: "WarpInvalidShear",
-        });
+        return Err(param_err("WarpInvalidShear"));
     }
     Ok(shear)
 }
 
-fn reduce_shear_i32(value: i32) -> i32 {
-    round2_signed_i32(value, WARP_PARAM_REDUCE_BITS) << WARP_PARAM_REDUCE_BITS
-}
-
 fn resolve_signed_divisor(d: i32) -> Result<(u32, i32)> {
     if d == 0 {
-        return Err(ReconError::ArithmeticOverflow {
-            context: "block-warp divisor resolution",
-        });
+        return Err(ovf("block-warp divisor resolution"));
     }
     let (shift, factor) = resolve_divisor_32(d.unsigned_abs())?;
-    let factor = if d < 0 {
-        -i32::from(factor)
-    } else {
-        i32::from(factor)
-    };
-    Ok((u32::from(shift), factor))
+    Ok((
+        u32::from(shift),
+        if d < 0 {
+            -i32::from(factor)
+        } else {
+            i32::from(factor)
+        },
+    ))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1277,19 +1208,17 @@ struct ProjectedCenter {
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn project_section_center(params: &WarpPredictBlockParams) -> Result<ProjectedCenter> {
-    let shift_src = |coord: i32, sub: u8, context: &'static str| {
+    let shift_src = |coord: i32, sub: u8, ctx| {
         coord
             .checked_add(4)
             .and_then(|v| v.checked_mul(1i32 << sub))
-            .ok_or(ReconError::ArithmeticOverflow { context })
+            .ok_or(ovf(ctx))
     };
     let src_x = shift_src(params.block_x, params.subsampling_x, "block-warp source x")?;
     let src_y = shift_src(params.block_y, params.subsampling_y, "block-warp source y")?;
     let (dst_x, dst_y) = project_pair(&params.warp_params, src_x, src_y, "block-warp projected")?;
     let (x4, y4) = (dst_x >> params.subsampling_x, dst_y >> params.subsampling_y);
-    let to_i32 = |v: i64, context: &'static str| {
-        i32::try_from(v).map_err(|_| ReconError::ArithmeticOverflow { context })
-    };
+    let to_i32 = |v: i64, ctx| i32::try_from(v).map_err(|_| ovf(ctx));
     Ok(ProjectedCenter {
         x4_int: to_i32(x4 >> WARPEDMODEL_PREC_BITS, "block-warp projected x")?,
         y4_int: to_i32(y4 >> WARPEDMODEL_PREC_BITS, "block-warp projected y")?,
@@ -1797,14 +1726,14 @@ fn project_pair(w: &[i32; 6], sx: i32, sy: i32, context: &'static str) -> Result
     let proj = |cx: i32, cy: i32, t: i32| {
         (i64::from(cx) * i64::from(sx) + i64::from(t))
             .checked_add(i64::from(cy) * i64::from(sy))
-            .ok_or(ReconError::ArithmeticOverflow { context })
+            .ok_or(ovf(context))
     };
     Ok((proj(w[2], w[3], w[0])?, proj(w[4], w[5], w[1])?))
 }
 
 fn warp_product(left: i32, middle: i32, right: i32, context: &'static str) -> Result<i64> {
-    let product = i128::from(left) * i128::from(middle) * i128::from(right);
-    i64::try_from(product).map_err(|_| ReconError::ArithmeticOverflow { context })
+    i64::try_from(i128::from(left) * i128::from(middle) * i128::from(right))
+        .map_err(|_| ovf(context))
 }
 
 #[cfg(test)]
