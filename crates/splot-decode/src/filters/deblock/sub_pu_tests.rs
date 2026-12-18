@@ -59,7 +59,7 @@ fn scalar_edge<const PASS: usize>([curr, prev]: [&Record; 2], (r, c): Pair, pass
     let ((curr_size, on_unit), (prev_size, _)) = (filter(curr), filter(prev));
     let sub_pu_edge = on_unit && !block_edge;
     let strengths = [curr, prev].map(|record| cache.get(record.0.qindex.into()));
-    if !((tx_edge || sub_pu_edge) && strengths.iter().any(|&(q_thr, side)| q_thr != 0 && side != 0) && (block_edge || !curr.0.skip || sub_pu_edge)) { return DeblockEdge::NONE; }
+    if !((tx_edge || sub_pu_edge) && strengths.iter().any(|&(q_thr, side)| q_thr != 0 && side != 0) && (block_edge || curr.0.empty_if_coded.is_some() || sub_pu_edge)) { return DeblockEdge::NONE; }
     let average = |a: i32, b: i32| (if a != 0 && b != 0 { (a + b + 1) >> 1 } else { a.max(b) }) >> if tx_edge { 0 } else { 3 };
     let [(curr_q, curr_side), (prev_q, prev_side)] = strengths;
     let (mut size, reach) = (curr_size.min(prev_size), if pass.plane == 0 { 16 } else { 8 });
@@ -80,7 +80,7 @@ fn layout(next: &mut impl FnMut(usize) -> usize, (mi_rows, mi_cols): Pair, (sub_
         for (r, c) in (area_r..mi_rows.min(area_r + 32)).step_by(block_h).flat_map(|r| (area_c..mi_cols.min(area_c + 32)).step_by(block_w).map(move |c| (r, c))) {
             let block = DeblockBlock {
                 r: r as u16, c: c as u16, n4w: block_w as u8, n4h: block_h as u8, tx: tx_of(tx_w, tx_h),
-                skip: next(2) == 0, lossless: next(4) == 0, qindex: next(256) as u16, prediction: DeblockPredictionUnit::new(r, c),
+                empty_if_coded: (next(2) != 0).then_some(false), lossless: next(4) == 0, qindex: next(256) as u16, prediction: DeblockPredictionUnit::new(r, c),
                 sub_pu_size: UNITS[next(8)].map(|(w, h)| DeblockSubPuSize::new(w, h)),
             };
             if sub_x == 1 { records.push((block, block.tx)); }

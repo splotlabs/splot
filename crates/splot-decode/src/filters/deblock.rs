@@ -47,7 +47,7 @@ gen_structs! {
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct DeblockBlock {
         pub(crate) r: u16, pub(crate) c: u16, pub(crate) n4w: u8, pub(crate) n4h: u8,
-        pub(crate) tx: u8, pub(crate) skip: bool, pub(crate) lossless: bool, pub(crate) qindex: u16,
+        pub(crate) tx: u8, pub(crate) empty_if_coded: Option<bool>, pub(crate) lossless: bool, pub(crate) qindex: u16,
         pub(crate) prediction: DeblockPredictionUnit, pub sub_pu_size: Option<DeblockSubPuSize>,
     }
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

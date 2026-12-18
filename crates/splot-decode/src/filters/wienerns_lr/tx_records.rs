@@ -52,8 +52,8 @@ impl WienerNsLrTxSkipTransformRecord {
             let [rows, cols] = size.num_4x4();
             Self { row, col, rows: rows as u8, cols: cols as u8, skip_flag: true, empty: true }
         };
-        pub(crate) const fn from_luma(block: &crate::filters::deblock::DeblockBlock, eob: usize) -> Self =>
-            Self { row: block.r, col: block.c, rows: block.n4h, cols: block.n4w, skip_flag: block.skip, empty: eob == 0 };
+        pub(crate) fn from_luma(block: &crate::filters::deblock::DeblockBlock) -> Self =>
+            Self { row: block.r, col: block.c, rows: block.n4h, cols: block.n4w, skip_flag: block.empty_if_coded.is_none(), empty: block.empty_if_coded.unwrap_or(true) };
     }
 }
 
