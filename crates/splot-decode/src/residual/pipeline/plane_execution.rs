@@ -305,7 +305,7 @@ impl ParsedResidualPlane {
                 ParsedResidualPlaneKind::Luma { coeffs, palette_color_map } => {
                     let pal = plane.palette_color_map(palette_maps, *palette_color_map)?;
                     plane.reconstruct(ctx, block_decoded, &[(PlaneId::Y, CoeffBlock::new(coeffs, coeffs_arena)?)], pal)?;
-                    plane.publish_transform(block_decoded);
+                    if plane.tx_partitioned { plane.publish_transform(block_decoded); }
                     Ok(())
                 }
                 ParsedResidualPlaneKind::ChromaPair([u, v]) =>
