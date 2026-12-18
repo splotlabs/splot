@@ -55,7 +55,8 @@ impl LineGate {
         let accepted = self.accepted.get(unit).copied().unwrap_or(0);
         if head > base + accepted {
             bail!(
-                "{check}: {unit} grew from {base} to {head} (accepted: +{accepted}); simplify first, and only for net-new capability add the commit trailer `Loc-Accept: {unit} +{} <reason>`",
+                "{check}: {unit} grew from {base} at base {} to {head} (accepted: +{accepted}); simplify first, and only for net-new capability add the commit trailer `Loc-Accept: {unit} +{} <reason>`; if that base is stale, fetch it or set SPLOT_LOC_BASE",
+                &self.base[..self.base.len().min(12)],
                 head - base
             );
         }
@@ -631,7 +632,7 @@ mod tests {
             );
             assert_eq!(got.is_ok(), ok, "{unit} {head}");
             assert!(
-                got.is_ok() || got.is_err_and(|e| e.contains(&want)),
+                got.is_ok() || got.is_err_and(|e| e.contains(&want) && e.contains("at base b to")),
                 "{unit} {head}"
             );
         }
