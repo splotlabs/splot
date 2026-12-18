@@ -167,6 +167,17 @@ fn validate_cli_fixtures_ivf_stdin_and_flags() {
             && s.contains("1 error(s), 1 warning(s)")
     );
 
+    let valid = "../../tests/conformance/vectors/valid/syn-2frame-global-affine-64x64-q80.ivf";
+    let valid = Path::new(env!("CARGO_MANIFEST_DIR")).join(valid);
+    let mut with_partial_header = std::fs::read(valid).expect("vector");
+    with_partial_header.extend([0; 2]);
+    let warning = Tmp::input("ivf", &with_partial_header);
+    for (flags, code) in [(&[][..], 0), (&["--strict"], 1)] {
+        let out = splot(&[&["validate", warning.s()], flags].concat());
+        assert_eq!(out.status.code(), Some(code));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("0 error(s), 1 warning(s)"));
+    }
+
     let mut d = ivf_stream(&[&[0x01, 0x08]]);
     d.extend_from_slice(&5u32.to_le_bytes());
     d.extend_from_slice(&1u64.to_le_bytes());

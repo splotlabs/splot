@@ -486,11 +486,10 @@ impl Parser {
     ) {
         let (x, ty) = (obu.header.extended_layer_id, obu.header.obu_type);
         self.pictures_in_tu.insert(x);
-        let mut previous_sequence = None;
-        let mut header = None;
-        if let Some((prefix, prefix_bits)) = facts.frame_header_prefix_and_bits() {
+        let (mut previous_sequence, mut header) = (None, None);
+        if let Some(prefix) = facts.frame_header_prefix_and_bits() {
             let layer = self.layers[usize::from(x.get())].get_or_insert_default();
-            let reference = layer.frame_reference(prefix);
+            let reference = layer.frame_reference(prefix.0);
             if let Some(id) = reference.and_then(SequenceReference::id) {
                 previous_sequence = layer.active.replace(id);
                 layer.configured = layer.sequence(id).map(|stored| {
@@ -502,7 +501,6 @@ impl Parser {
                     self.commit_refresh();
                     self.prepare_references(x, ty, first_picture_in_tu);
                 }
-                let prefix = (prefix, prefix_bits);
                 header = self.frame_header(obu, prefix, id, first_picture_in_tu, observer);
             }
             facts.sequence = reference;
@@ -643,10 +641,8 @@ impl Parser {
     }
 
     fn prepare_references(&mut self, x: ExtendedLayerId, ty: ObuType, first_picture: bool) {
-        if let Some(references) = self.layers[usize::from(x.get())]
-            .as_deref_mut()
-            .and_then(|l| l.references.as_mut())
-        {
+        let layer = self.layers[usize::from(x.get())].as_deref_mut();
+        if let Some(references) = layer.and_then(|l| l.references.as_mut()) {
             references.prepare_for_frame(ty, first_picture);
         }
     }

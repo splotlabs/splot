@@ -26,6 +26,43 @@ fn at(offset: u64) -> ByteOffset {
 /// Units as `(offset, bytes)`, and the error that ended the stream.
 type Units = (Vec<(u64, Vec<u8>)>, Option<String>);
 
+/// Gives one byte for each read. At the end, `fails` gives an error.
+struct Source<'a> {
+    data: &'a [u8],
+    fails: bool,
+}
+
+impl std::io::Read for Source<'_> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.fails && self.data.is_empty() {
+            return Err(std::io::Error::other("failed"));
+        }
+        let len = out.len().min(1);
+        self.data.read(&mut out[..len])
+    }
+}
+
+fn read_units(data: &[u8]) -> Units {
+    let source = Source { data, fails: false };
+    let mut reader = UnitReader::with_max_unit_bytes(source, CAP);
+    let mut units = Vec::new();
+    loop {
+        match reader.next_unit() {
+            Ok(Some(unit)) => units.push((unit.offset.get(), unit.bytes.to_vec())),
+            Ok(None) => return (units, None),
+            Err(e) => {
+                let prefix = reader.valid_prefix().unwrap();
+                assert_eq!(
+                    (prefix.index, prefix.bytes.len()),
+                    (units.len(), e.valid_len())
+                );
+                assert!(reader.next_unit().unwrap().is_none());
+                return (units, Some(format!("{e} after {}", e.valid_len())));
+            }
+        }
+    }
+}
+
 /// Feeds `data` in pieces that end at `cuts`, as a caller with a sliding buffer does.
 fn frame_chunks(data: &[u8], cuts: impl IntoIterator<Item = usize>) -> Units {
     let (mut framer, mut pending, mut fed) = (TuFramer::with_max_unit_bytes(CAP), Vec::new(), 0);
@@ -58,9 +95,9 @@ fn frame_chunks(data: &[u8], cuts: impl IntoIterator<Item = usize>) -> Units {
 }
 
 /// Feeds exactly the number of bytes that the framer asks for.
-fn frame_on_demand(data: &[u8]) -> Units {
+fn frame_on_demand(data: &[u8], offset: u64) -> Units {
     let (mut framer, mut start, mut end) = (TuFramer::with_max_unit_bytes(CAP), 0, 0);
-    framer.reset(at(100));
+    framer.reset(at(offset));
     let mut units = Vec::new();
     loop {
         let offset = framer.offset().get();
@@ -162,7 +199,8 @@ fn every_chunking_gives_the_same_units_and_errors() {
     for data in streams() {
         let whole = frame_chunks(&data, []);
         assert_eq!(frame_chunks(&data, 0..data.len()), whole, "{data:x?}");
-        assert_eq!(frame_on_demand(&data), whole, "{data:x?}");
+        assert_eq!(frame_on_demand(&data, 100), whole, "{data:x?}");
+        assert_eq!(read_units(&data), frame_on_demand(&data, 0), "{data:x?}");
         for cut in 0..data.len() {
             assert_eq!(frame_chunks(&data, [cut]), whole, "{data:x?} at {cut}");
         }
@@ -198,7 +236,7 @@ fn delimiters_start_units_and_the_last_unit_needs_the_end_of_input() {
 fn reserved_obus_before_the_first_delimiter_stay_in_its_unit() {
     let unit = [&RESERVED[..], &TD, &SEQ, &RESERVED].concat();
     let stream = [&unit[..], &TD].concat();
-    let (units, error) = frame_on_demand(&stream);
+    let (units, error) = frame_on_demand(&stream, 100);
     let second = 100 + unit.len() as u64;
     assert_eq!(
         (units, error),
@@ -339,7 +377,13 @@ fn reader_ends_a_raw_stream_at_an_error() {
     assert_eq!(spans, [ByteSpan::new(at(5), 1), ByteSpan::new(at(7), 1)]);
     assert!(reader.next_unit().unwrap().is_none());
 
-    let mut reader = UnitReader::with_max_unit_bytes(&data[..], 4);
+    let (data, fails) = (&data[..9], true);
+    let mut reader = UnitReader::new(Source { data, fails });
+    assert_eq!(reader.next_unit().unwrap().unwrap().bytes.len(), 5);
+    assert!(matches!(reader.next_unit(), Err(FramingError::Io(_))));
+    assert!(reader.next_unit().unwrap().is_none());
+
+    let mut reader = UnitReader::with_max_unit_bytes(data, 4);
     let error = reader.next_unit().unwrap_err();
     assert!(matches!(error, FramingError::UnitTooLarge { cap: 4, .. }));
     assert!(reader.next_unit().unwrap().is_none());
@@ -390,6 +434,7 @@ proptest! {
         cuts.sort_unstable();
         let whole = frame_chunks(&data, []);
         prop_assert_eq!(frame_chunks(&data, cuts), whole.clone());
-        prop_assert_eq!(frame_on_demand(&data), whole);
+        prop_assert_eq!(frame_on_demand(&data, 100), whole);
+        prop_assert_eq!(read_units(&data), frame_on_demand(&data, 0));
     }
 }

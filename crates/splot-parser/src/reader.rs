@@ -65,8 +65,8 @@ pub struct UnitReader<R: Read> {
 }
 
 impl<R: Read> UnitReader<R> {
-    /// Creates a reader that accepts units and IVF records up to
-    /// [`DEFAULT_MAX_UNIT_BYTES`](splot_core::stream_reader::DEFAULT_MAX_UNIT_BYTES).
+    /// Creates a reader that accepts units and IVF records up to [`DEFAULT_MAX_UNIT_BYTES`]. It
+    /// makes many small reads, so put a [`BufReader`](std::io::BufReader) around a file.
     pub fn new(source: R) -> Self {
         Self::with_max_unit_bytes(source, DEFAULT_MAX_UNIT_BYTES)
     }
@@ -101,24 +101,25 @@ impl<R: Read> UnitReader<R> {
     ///
     /// # Errors
     /// Returns [`FramingError`] for a read failure, a malformed container, or a unit that
-    /// [`TuFramer`] rejects. A unit that [`TuFramer`] rejects also has an index. An OBU or an IVF
-    /// record above the limit has no index and no [`Self::valid_prefix`], because it is not read.
+    /// [`TuFramer`] rejects. A unit that [`TuFramer`] rejects also has an index. An IVF record
+    /// above the limit has no index and no [`Self::valid_prefix`], because it is not read.
     pub fn next_unit(&mut self) -> Result<Option<Unit<'_>>, FramingError> {
         self.rejected = None;
         loop {
             let start = self.consumed;
             let rest = self.chunk.get(start..).unwrap_or_default();
-            match self.framer.frame(rest, true) {
+            match self
+                .framer
+                .frame(rest, self.done || self.source.ivf_header().is_some())
+            {
                 Ok(Framing::Unit { len }) => {
                     self.consumed += len;
                     self.index += 1;
                     return Ok(Some(self.unit(start..self.consumed)));
                 }
-                Ok(Framing::End | Framing::NeedMore { .. }) => {
-                    if self.done || !self.fill()? {
-                        return Ok(None);
-                    }
-                }
+                Ok(_) if self.done => return Ok(None),
+                Ok(Framing::End) => self.fill(0)?,
+                Ok(Framing::NeedMore { len }) => self.fill(len - rest.len())?,
                 Err(error) => {
                     self.done = self.record.is_none();
                     self.rejected = Some(start..start + error.valid_len());
@@ -140,12 +141,23 @@ impl<R: Read> UnitReader<R> {
         }
     }
 
-    fn fill(&mut self) -> Result<bool, FramingError> {
+    /// Reads `missing` bytes of a raw stream, or the next IVF record.
+    fn fill(&mut self, missing: usize) -> Result<(), FramingError> {
         self.done = true;
+        self.chunk.drain(..core::mem::take(&mut self.consumed));
+        self.chunk_offset = self.framer.offset();
+        let raw = self.source.read_raw_into(&mut self.chunk, missing);
+        if let Some(read) = raw.inspect_err(|_| {
+            self.chunk.clear();
+            self.framer.reset(ByteOffset::new(0));
+        })? {
+            self.done = read < missing;
+            return Ok(());
+        }
         let Some(chunk) = self.source.next_temporal_unit_into(&mut self.chunk)? else {
-            return Ok(false);
+            return Ok(());
         };
-        (self.done, self.consumed, self.chunk_offset) = (false, 0, chunk.offset);
+        (self.done, self.chunk_offset) = (false, chunk.offset);
         let file = self.source.ivf_header();
         self.record = chunk.pts.zip(file).map(|(pts, header)| IvfRecord {
             header,
@@ -155,6 +167,6 @@ impl<R: Read> UnitReader<R> {
             len: chunk.bytes.len(),
         });
         self.framer.reset(chunk.offset);
-        Ok(true)
+        Ok(())
     }
 }

@@ -211,6 +211,24 @@ impl<R: Read> TemporalUnitReader<R> {
         self.last_ivf_payload_valid = false;
         unit
     }
+    /// Appends `len` bytes of a raw stream, or fewer at its end, and returns their number. `None`
+    /// is an IVF file. Do not mix this with the unit methods: they can keep bytes of the next unit.
+    ///
+    /// # Errors
+    /// Returns [`ReaderError::Io`].
+    pub fn read_raw_into(
+        &mut self,
+        destination: &mut Vec<u8>,
+        len: usize,
+    ) -> Result<Option<usize>, ReaderError> {
+        if self.detect_format()? == BitstreamFormat::Ivf {
+            return Ok(None);
+        }
+        core::mem::swap(&mut self.buf, destination);
+        let read = self.read_into_buf(len);
+        core::mem::swap(&mut self.buf, destination);
+        read.map(Some)
+    }
     fn check_cap(&mut self, offset: u64, declared: u64) -> Result<(), ReaderError> {
         if declared > self.cap as u64 {
             self.done = true;
@@ -307,26 +325,6 @@ impl<R: Read> TemporalUnitReader<R> {
         self.format = Some(format);
         Ok(format)
     }
-    fn read_one(&mut self) -> Result<Option<u8>, ReaderError> {
-        if self.pending_pos < self.pending_len {
-            let byte = self.pending[self.pending_pos];
-            self.pending_pos += 1;
-            self.pos += 1;
-            return Ok(Some(byte));
-        }
-        let mut one = [0u8; 1];
-        loop {
-            match self.inner.read(&mut one) {
-                Ok(0) => return Ok(None),
-                Ok(_) => {
-                    self.pos += 1;
-                    return Ok(Some(one[0]));
-                }
-                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(ReaderError::Io(e)),
-            }
-        }
-    }
     fn read_into_buf(&mut self, want: usize) -> Result<usize, ReaderError> {
         let mut got = 0;
         let take = (self.pending_len - self.pending_pos).min(want);
@@ -366,20 +364,15 @@ impl<R: Read> TemporalUnitReader<R> {
         self.buf.clear();
         let unit_offset = self.pos;
         loop {
-            match self.read_one()? {
-                None => {
-                    self.done = true;
-                    return Ok((!self.buf.is_empty()).then_some(StreamUnit::AnnexBObu {
-                        offset: ByteOffset::new(unit_offset),
-                        bytes: &self.buf,
-                    }));
-                }
-                Some(byte) => {
-                    self.buf.push(byte);
-                    if byte & 0x80 == 0 || self.buf.len() == 8 {
-                        break;
-                    }
-                }
+            if self.read_into_buf(1)? == 0 {
+                self.done = true;
+                return Ok((!self.buf.is_empty()).then_some(StreamUnit::AnnexBObu {
+                    offset: ByteOffset::new(unit_offset),
+                    bytes: &self.buf,
+                }));
+            }
+            if self.buf.len() == 8 || self.buf.last().is_some_and(|byte| byte & 0x80 == 0) {
+                break;
             }
         }
         let Ok(leb) = read_leb128(&self.buf, ByteOffset::new(0)) else {

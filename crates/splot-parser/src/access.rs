@@ -181,7 +181,7 @@ fn header_dependencies(core: &FrameHeaderCore) -> Vec<AccessDependency> {
 }
 
 /// Whether the parser read the header up to its last reference to another object.
-const fn is_complete(core: &FrameHeaderCore) -> bool {
+pub(crate) const fn is_complete(core: &FrameHeaderCore) -> bool {
     matches!(
         core.status,
         FrameHeaderParseStatus::IntraHeaderComplete
