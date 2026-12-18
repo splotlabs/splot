@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## [0.14.0](https://github.com/splotlabs/splot/compare/v0.13.0...v0.14.0) - 2026-12-18
+
+### Added
+
+- *(encode)* retain complete prefixes for AV2 diagnostic reproducers ([#2550](https://github.com/splotlabs/splot/pull/2550))
+
+### Other
+
+- *(workspace)* add parser rules, deduplicate tests, and ratchet non-encode LOC below 150k ([#2531](https://github.com/splotlabs/splot/pull/2531))
+- *(decode)* reduce per-leaf work in dense intra frames ([#2548](https://github.com/splotlabs/splot/pull/2548))
+- *(decode)* compact reconstruction rows and reuse transform geometry ([#2545](https://github.com/splotlabs/splot/pull/2545))
+- *(decode)* compact intra residual planes and skip unused chroma setup ([#2542](https://github.com/splotlabs/splot/pull/2542))
+
 ## [0.13.0](https://github.com/splotlabs/splot/compare/v0.12.0...v0.13.0) - 2026-12-18
 
 ### Added
