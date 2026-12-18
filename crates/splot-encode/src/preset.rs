@@ -1096,6 +1096,46 @@ impl PresetParams {
         [self.y_dc_delta_q, self.u_delta_q, self.v_delta_q]
     }
 
+    pub(crate) fn ref_slots(&self) -> u8 {
+        match self.num_ref_frames {
+            0 => 8,
+            slots => slots,
+        }
+    }
+
+    /// Capacity for every tail and switch position. Each bisection holds a
+    /// hidden frame in addition to the newest shown frame and any RAS key.
+    /// The three columns cover temporal layers 1, 2 and 3 in both output
+    /// modes. Higher layers cannot replace lower ones, so size 13 can need
+    /// more slots than 14. Restricted switches add a layer-0 plan under
+    /// repacking. See `accepted_slot_counts_cover_short_and_full_plans`.
+    fn required_slots(&self, size: u8) -> u8 {
+        let pinned = u8::from(self.switch_type == 1);
+        if self.max_tlayer_id == 0 || size == 1 {
+            return 1 + size.ilog2() as u8 + pinned;
+        }
+
+        let slots = match size {
+            2..=3 => [3, 3, 3],
+            4..=6 => [5, 4, 4],
+            7..=12 => [6, 7, 8],
+            13 => [6, 8, 13],
+            14..=26 => [7, 8, 11],
+            27 => [7, 9, 11],
+            _ => [8, 9, 11],
+        }[usize::from(self.max_tlayer_id - 1)];
+        if self.switch_type != 2 || self.implicit_output {
+            return slots + pinned;
+        }
+        slots
+            + match (self.max_tlayer_id, size) {
+                (3, 13) => 3,
+                (3, 7..) => 2,
+                (2, 7..) if self.sef_repeat => 2,
+                _ => 1,
+            }
+    }
+
     /// Checks the ranges the encoder supports, per field and across fields;
     /// every [`PRESETS`] row passes, a row with overrides may not.
     ///
@@ -1266,85 +1306,44 @@ impl PresetParams {
         check!(layer_records)?;
         check!(num_ref_frames)?;
         check!(switch_frames)?;
-        let olk_tlayer_refused = self.max_tlayer_id > 0 && !self.implicit_output;
-        check(
-            "open_loop_key",
-            self.open_loop_key,
-            PresetIntegerRange::new(
-                0,
-                if self.long_term_id_bits == 0 {
-                    i32::from(u8::MAX)
-                } else {
-                    0
-                },
-            ),
-            " (above 0 needs long_term_id_bits = 0: closed-loop long-term slots stay \
-             valid after an open-loop key frame in sequential decoding only)",
-        )
-        .and(check(
-            "open_loop_key",
-            self.open_loop_key,
-            PresetIntegerRange::new(
-                0,
-                if olk_tlayer_refused {
-                    0
-                } else {
-                    i32::from(u8::MAX)
-                },
-            ),
-            " (above 0 with max_tlayer_id > 0 needs implicit_output: OBU_OPEN_LOOP_KEY \
-             is non-output and cannot share a temporal unit with leading frames, § 7.3.6)",
-        ))?;
-        let ras_refused = self.switch_type == 1 && self.long_term_id_bits == 0;
+        if self.open_loop_key > 0
+            && (self.long_term_id_bits > 0 || self.max_tlayer_id > 0 && !self.implicit_output)
+        {
+            return Err(PresetError::OutOfRange {
+                field: "open_loop_key",
+                value: self.open_loop_key.into(),
+                allowed: "0 with long_term_id_bits > 0 or temporal layers without implicit_output (§ 7.3.6)".into(),
+            });
+        }
         check(
             "switch_type",
             self.switch_type,
             PresetIntegerRange::new(0, if self.switch_frames > 0 { 2 } else { 0 }),
             " (above 0 needs switch_frames > 0)",
-        )
-        .and(check(
-            "switch_type",
-            self.switch_type,
-            PresetIntegerRange::new(0, if ras_refused { 0 } else { 2 }),
-            " (1, a RAS frame, needs long_term_id_bits > 0 for the key frame's id, so \
-             open_loop_key > 0 refuses it)",
-        ))?;
-        let switch_kind = crate::gop::SwitchKind::from_preset(self.switch_type).map_err(|_| {
-            PresetError::OutOfRange {
+        )?;
+        if self.switch_type == 1 && self.long_term_id_bits == 0 {
+            return Err(PresetError::OutOfRange {
                 field: "switch_type",
-                value: self.switch_type.into(),
-                allowed: "0..=2".to_owned(),
-            }
-        })?;
-        for mini_gop in [self.mini_gop_size, self.bitrate_mini_gop_size] {
-            let slots = match self.num_ref_frames {
-                0 => 8,
-                slots => slots,
-            };
-            let fits = |max_tlayer_id, plans| {
-                let mut probe = crate::gop::GopPlanner::new(core::num::NonZeroU32::MAX, mini_gop)
-                    .with_ref_slots(slots)
-                    .with_implicit_output(self.implicit_output)
-                    .with_max_tlayer_id(max_tlayer_id)
-                    .with_switch_frames(self.switch_frames, switch_kind);
-                (0..plans).all(|_| {
-                    let len = probe.next_len(usize::MAX, true).unwrap_or(1);
-                    probe.plan(len).is_ok()
-                })
-            };
-            if self.num_ref_frames > 0 && !fits(0, 3) {
-                return Err(PresetError::OutOfRange {
-                    field: "num_ref_frames",
-                    value: self.num_ref_frames.into(),
-                    allowed: format!("the slots a mini-GOP of {mini_gop} needs"),
-                });
-            }
-            if self.max_tlayer_id > 0 && !fits(self.max_tlayer_id, 24) {
+                value: 1,
+                allowed: "0 or 2 when long_term_id_bits = 0 (RAS needs the key frame's id)".into(),
+            });
+        }
+        for size in [self.mini_gop_size, self.bitrate_mini_gop_size] {
+            if self.sef_repeat && matches!((self.max_tlayer_id, size), (2.., 3) | (3, 5 | 6)) {
+                let max = size.ilog2();
                 return Err(PresetError::OutOfRange {
                     field: "max_tlayer_id",
                     value: self.max_tlayer_id.into(),
+                    allowed: format!("0..={max} with sef_repeat and a mini-GOP of {size}"),
+                });
+            }
+            let required = self.required_slots(size);
+            if self.ref_slots() < required {
+                return Err(PresetError::OutOfRange {
+                    field: "num_ref_frames",
+                    value: self.num_ref_frames.into(),
                     allowed: format!(
-                        "0, or the temporal layers {slots} slots give a mini-GOP of {mini_gop}"
+                        "{required}..=16 for a mini-GOP of {size} (0 selects 8 slots)"
                     ),
                 });
             }
