@@ -1441,10 +1441,6 @@ pub(crate) fn gop_planner(config: &Config, params: &PresetParams) -> Result<GopP
             _ => params.mini_gop_size,
         }
     };
-    let slots = match params.num_ref_frames {
-        0 => 8,
-        slots => slots,
-    };
     let switch_kind = crate::gop::SwitchKind::from_preset(params.switch_type)?;
     let max_tlayer_id = if config.single_picture {
         0
@@ -1457,7 +1453,7 @@ pub(crate) fn gop_planner(config: &Config, params: &PresetParams) -> Result<GopP
         params.switch_type,
     );
     Ok(GopPlanner::new(config.keyint, mini_gop_size)
-        .with_ref_slots(slots)
+        .with_ref_slots(params.ref_slots())
         .with_order_hint_bits(order_hint_bits)?
         .with_intra_only(params.intra_only)
         .with_open_loop_key(params.open_loop_key)

@@ -144,7 +144,7 @@ fn switch_frames_combine_with_open_loop_keys() {
 
 /// `switch_type` needs `switch_frames > 0`; a RAS frame needs
 /// `long_term_id_bits > 0`, so it cannot combine with open-loop key frames,
-/// and a keyint of at most 256 (§ 7.4.5). A restricted switch frame needs
+/// and a keyint of at most 65536 (§ 7.4.5). A restricted switch frame needs
 /// neither.
 #[test]
 fn switch_types_refuse_what_they_cannot_code() {
@@ -162,6 +162,17 @@ fn switch_types_refuse_what_they_cannot_code() {
         ("switch_type", "1"),
         ("long_term_id_bits", "3"),
     ];
+    for (slots, valid) in [("4", false), ("5", true)] {
+        let mut overrides = ras.to_vec();
+        overrides.extend([
+            ("mini_gop_size", "12"),
+            ("bitrate_mini_gop_size", "12"),
+            ("lookahead_frames", "13"),
+            ("implicit_output", "true"),
+            ("num_ref_frames", slots),
+        ]);
+        assert_eq!(validates(&overrides, 36), valid);
+    }
     assert!(validates(&ras, 256));
     assert!(validates(&ras, 300));
     assert!(validates(&ras, 65536));
