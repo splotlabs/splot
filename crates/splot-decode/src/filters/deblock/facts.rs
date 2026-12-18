@@ -19,10 +19,10 @@ pub(super) const SUB_H: u16 = 1 << 12;
 pub(super) const TX_V: u16 = 1 << 13;
 pub(super) const TX_H: u16 = 1 << 14;
 
-const SIZE_CODES_BY_TX: [u16; TX_WIDTH_LOG2.len()] = {
-    let (mut codes, mut tx) = ([0; TX_WIDTH_LOG2.len()], 0);
-    while tx < codes.len() {
-        codes[tx] = (TX_WIDTH_LOG2[tx] - 1) as u16 | ((TX_HEIGHT_LOG2[tx] - 1) as u16) << 3;
+const TX_FACTS: [u16; 256] = {
+    let (mut codes, mut tx) = ([COVERED; 256], 0);
+    while tx < TX_WIDTH_LOG2.len() {
+        codes[tx] |= (TX_WIDTH_LOG2[tx] - 1) as u16 | ((TX_HEIGHT_LOG2[tx] - 1) as u16) << 3;
         tx += 1;
     }
     codes
@@ -72,15 +72,15 @@ impl PlaneFacts {
                 let [rows, cols] = block_cells(block, extent, (sub_x, sub_y));
                 if rows.is_empty() || cols.is_empty() { continue; }
                 let (x, y) = (usize::from(((block.prediction.base_c as usize * MI_SIZE) >> sub_x) as u16), usize::from(((block.prediction.base_r as usize * MI_SIZE) >> sub_y) as u16));
-                let flags = if block.skip { SKIP } else { 0 } | if block.lossless { LOSSLESS } else { 0 } | COVERED;
-                let size_code = SIZE_CODES_BY_TX.get(usize::from(block.tx)).copied().unwrap_or(0);
+                let flags = if block.skip { SKIP } else { 0 } | if block.lossless { LOSSLESS } else { 0 };
+                let info = flags | TX_FACTS[usize::from(block.tx)];
                 let rect = Rect {
                     at: rows.start * stride + cols.start, rows: rows.len(),
-                    values: [flags | size_code, block.qindex],
+                    values: [info, block.qindex],
                     edges: [TX_V | edge(x, cols.start, EDGE_V), TX_H | edge(y, rows.start, EDGE_H)],
                 };
                 self.paint(rect, cols.len());
-                if sub_pu && let Some(size) = block.sub_pu_size { self.mark_sub_pus(size_code, size, [&rows, &cols], (x, y), (sub_x, sub_y)); }
+                if sub_pu && let Some(size) = block.sub_pu_size { self.mark_sub_pus(info & 0x3f, size, [&rows, &cols], (x, y), (sub_x, sub_y)); }
             }
         };
         /// Marks the sub-prediction-unit edges inside one painted record and lowers its size codes to the unit.
@@ -91,8 +91,8 @@ impl PlaneFacts {
                 let mark = move |cell: usize| if tx >= unit && cell * MI_SIZE > base && (cell * MI_SIZE - base) & (unit - 1) == 0 { bit } else { 0 };
                 (reach.min(unit.max(MI_SIZE)).ilog2() as u16 - 1, mark)
             };
-            let (width, mark_col) = axis(codes & 7, (usize::from(size.width) >> sub_x).max(1), x, cols.start, SUB_V);
-            let (height, mark_row) = axis(codes >> 3, (usize::from(size.height) >> sub_y).max(1), y, rows.start, SUB_H);
+            let (width, mark_col) = axis(codes & 7, (size.width() >> sub_x).max(1), x, cols.start, SUB_V);
+            let (height, mark_row) = axis(codes >> 3, (size.height() >> sub_y).max(1), y, rows.start, SUB_H);
             let mut set = [0u16; 16];
             for (set, col) in set.iter_mut().zip(cols.clone()) { *set = width | height << 3 | mark_col(col); }
             for row in rows.clone() {
