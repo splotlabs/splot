@@ -20,8 +20,10 @@ pub(crate) fn step_range(
     range: core::ops::Range<usize>,
     step: usize,
 ) -> impl Iterator<Item = usize> {
-    core::iter::successors(Some(range.start), move |at| at.checked_add(step.max(1)))
-        .take_while(move |&at| at < range.end)
+    let end = range.end;
+    core::iter::successors(Some(range.start).filter(|&at| at < end), move |&at| {
+        at.checked_add(step.max(1)).filter(|&at| at < end)
+    })
 }
 
 /// Fills one short per-block run of a mode-info grid without a `memset` call.

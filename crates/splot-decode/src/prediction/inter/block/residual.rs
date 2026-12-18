@@ -57,12 +57,12 @@ impl InterLumaTxTypeMap {
             Ok(())
         };
         pub fn update(&mut self, row: usize, col: usize, tx_size: usize, tx_type: usize) -> Result<()> => {
-            let tx = tx_shape(tx_size)?;
             let tx_type = u8::try_from(tx_type).map_err(|_| residual_geometry_error())?;
             if self.values.is_empty() {
                 if tx_type == DCT_DCT as u8 { return Ok(()); }
                 self.values.resize(self.rows * self.cols, DCT_DCT as u8);
             }
+            let tx = tx_shape(tx_size)?;
             for dy in (0..tx.height4()).step_by(TX_TYPE_MAP_UNIT_4X4) {
                 for dx in (0..tx.width4()).step_by(TX_TYPE_MAP_UNIT_4X4) {
                     let r = row.checked_add(dy).ok_or_else(residual_geometry_error)?;
@@ -113,9 +113,8 @@ impl InterChromaGroup {
             self.extent.1 = self.extent.1.min(ey.saturating_sub(self.start.1));
         };
         fn units(&self) -> impl Iterator<Item = (usize, usize)> + '_ => {
-            use crate::support::step_range;
             let ((x0, y0), (w4, h4), (sx, sy)) = (self.start, self.extent, self.step);
-            step_range(y0..y0 + h4, sy).flat_map(move |y4| step_range(x0..x0 + w4, sx).map(move |x4| (x4, y4)))
+            core::iter::successors((w4 > 0 && h4 > 0).then_some((x0, y0)), move |&(x, y)| if x + sx < x0 + w4 { Some((x + sx, y)) } else { (y + sy < y0 + h4).then_some((x0, y + sy)) })
         };
     }
 }
@@ -148,18 +147,12 @@ impl InterResidualReader<'_, '_> {
                 read_tx_partition_symbols(self.work_unit, self.symbols, luma_tx_size, frontier.b_size.index(), 0, reduced, self.tile_offset)?
             } else { LumaTxPartition::None };
             if frontier.has_chroma { self.luma_tx_types.reset(frontier.r, frontier.c, n4h, n4w)?; }
-            for sy0 in (0..hc).step_by(2) {
-                for sx0 in (0..wc).step_by(2) {
-                    for cy in sy0..(sy0 + 2).min(hc) {
-                        for cx in sx0..(sx0 + 2).min(wc) {
-                            let (lx, ly) = (frontier.c + (cx << 4), frontier.r + (cy << 4));
-                            if ly >= mi_rows || lx >= mi_cols { continue; }
-                            self.read_luma_chunk(partition, luma_tx_size, (lx, ly))?;
-                            if let (true, Some(chunk)) = (frontier.has_chroma, chroma_parse_group_start(cx, cy, wc, hc, sx, sy, lossless)) {
-                                self.read_chroma_group(mi_size_chunk, chunk, lossless.then_some(luma_tx_size))?;
-                            }
-                        }
-                    }
+            for (cx, cy) in chunk_order(wc, hc) {
+                let (lx, ly) = (frontier.c + (cx << 4), frontier.r + (cy << 4));
+                if ly >= mi_rows || lx >= mi_cols { continue; }
+                self.read_luma_chunk(partition, luma_tx_size, (lx, ly))?;
+                if let (true, Some(chunk)) = (frontier.has_chroma, chroma_parse_group_start(cx, cy, wc, hc, sx, sy, lossless)) {
+                    self.read_chroma_group(mi_size_chunk, chunk, lossless.then_some(luma_tx_size))?;
                 }
             }
             Ok(())
@@ -179,8 +172,8 @@ impl InterResidualReader<'_, '_> {
             }
             let tx = tx_shape(tx_size)?;
             let (tw4, th4) = (tx.width4(), tx.height4());
-            for y4 in (chunk_y4..end_y4).step_by(th4) {
-                for x4 in (chunk_x4..end_x4).step_by(tw4) { self.read_luma_block(y4, x4, tx_size, tw4 == n4w && th4 == n4h)?; }
+            for y4 in crate::support::step_range(chunk_y4..end_y4, th4) {
+                for x4 in crate::support::step_range(chunk_x4..end_x4, tw4) { self.read_luma_block(y4, x4, tx_size, tw4 == n4w && th4 == n4h)?; }
             }
             Ok(())
         };
@@ -230,6 +223,11 @@ impl InterResidualReader<'_, '_> {
 }
 
 inter_fns! {
+    fn chunk_order(wc: usize, hc: usize) -> impl Iterator<Item = (usize, usize)> => core::iter::successors(Some((0, 0)), move |&(cx, cy)| {
+        let (gx, gy) = (cx & !1, cy & !1);
+        if cx + 1 < (gx + 2).min(wc) { Some((cx + 1, cy)) } else if cy + 1 < (gy + 2).min(hc) { Some((gx, cy + 1)) }
+        else if gx + 2 < wc { Some((gx + 2, gy)) } else { (gy + 2 < hc).then_some((0, gy + 2)) }
+    });
     fn chroma_parse_group_start(cx: usize, cy: usize, wc: usize, hc: usize, sx: bool, sy: bool, lossless: bool) -> Option<(usize, usize)> =>
         ((!(sx && wc > 1 && !lossless) || cx.is_multiple_of(2)) && (!(sy && hc > 1 && !lossless) || cy.is_multiple_of(2))).then_some((cx, cy));
     fn residual_uses_selectable_tx_partitions(core: &FrameHeaderCore) -> bool => {
@@ -254,25 +252,19 @@ inter_fns! {
         let (tw4, th4) = (tx.width4(), tx.height4());
         let (fills, has_chroma) = (tw4 == n4w && th4 == n4h, frontier.has_chroma && chroma != ChromaFormatIdc::Monochrome);
         let mut units = Vec::new();
-        for sy0 in (0..hc).step_by(2) {
-            for sx0 in (0..wc).step_by(2) {
-                for cy in sy0..(sy0 + 2).min(hc) {
-                    for cx in sx0..(sx0 + 2).min(wc) {
-                        let (col, row) = (frontier.c + (cx << 4), frontier.r + (cy << 4));
-                        let (col_end, row_end) = ((frontier.c + n4w).min(col + CHUNK_64_N4), (frontier.r + n4h).min(row + CHUNK_64_N4));
-                        for y4 in (row..row_end).step_by(th4) {
-                            for x4 in (col..col_end).step_by(tw4) {
-                                units.push((0, x4 * MI_SIZE, y4 * MI_SIZE, tx_size, fills));
-                            }
-                        }
-                        if let (true, Some(chunk)) = (has_chroma, chroma_parse_group_start(cx, cy, wc, hc, sub.0, sub.1, lossless)) {
-                            let group = InterChromaGroup::new(frontier, mi_size_chunk, sub, chunk, lossless)?;
-                            let (bx, by) = group.base;
-                            for plane in 1..3 {
-                                units.extend(group.units().map(|(x4, y4)| (plane, (bx + x4) * MI_SIZE, (by + y4) * MI_SIZE, group.tx_size, group.tx_fills_block)));
-                            }
-                        }
-                    }
+        for (cx, cy) in chunk_order(wc, hc) {
+            let (col, row) = (frontier.c + (cx << 4), frontier.r + (cy << 4));
+            let (col_end, row_end) = ((frontier.c + n4w).min(col + CHUNK_64_N4), (frontier.r + n4h).min(row + CHUNK_64_N4));
+            for y4 in (row..row_end).step_by(th4) {
+                for x4 in (col..col_end).step_by(tw4) {
+                    units.push((0, x4 * MI_SIZE, y4 * MI_SIZE, tx_size, fills));
+                }
+            }
+            if let (true, Some(chunk)) = (has_chroma, chroma_parse_group_start(cx, cy, wc, hc, sub.0, sub.1, lossless)) {
+                let group = InterChromaGroup::new(frontier, mi_size_chunk, sub, chunk, lossless)?;
+                let (bx, by) = group.base;
+                for plane in 1..3 {
+                    units.extend(group.units().map(|(x4, y4)| (plane, (bx + x4) * MI_SIZE, (by + y4) * MI_SIZE, group.tx_size, group.tx_fills_block)));
                 }
             }
         }

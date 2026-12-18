@@ -117,6 +117,10 @@ pub struct MotionVector {
 
 impl MotionVector {
     pub const ZERO: Self = Self { row: 0, col: 0 };
+
+    const fn bits(self) -> u64 {
+        self.row as u32 as u64 | (self.col as u32 as u64) << 32
+    }
 }
 
 pub type RowReferences<'a, T> = [Option<reference::ReferencePlanes<'a, T>>; ROW_LISTS];
@@ -528,9 +532,9 @@ inter_fns! {
         ResolvedCdfLoad::OutOfRangePrimary { index, reference_count } => Err(primary_out_of_range(candidate, offset, index, reference_count)),
         ResolvedCdfLoad::LoadSlot { primary, blend: None } => reference.cdfs_for_slot(primary),
         ResolvedCdfLoad::LoadSlot { primary, blend: Some(blend) } => {
-            let mut cdfs = (*reference.cdfs_for_slot(primary)?).clone();
-            let saved = reference.cdfs_for_slot(blend)?;
-            cdfs.blend_from_saved(saved.as_ref());
+            let primary = reference.cdfs_for_slot(primary)?;
+            let mut cdfs = (*primary).clone();
+            cdfs.blend(&primary, reference.cdfs_for_slot(blend)?.as_ref());
             Ok(Arc::new(cdfs))
         }
     };
@@ -545,19 +549,16 @@ inter_fns! {
         candidate: &DecodePlannedObu, offset: ByteOffset, storage: &mut Option<Arc<FrameCdfSubset>>,
     ) -> Result<Arc<FrameCdfSubset>> => {
         let cdf_load = frame_cdf_load(core, sequence, reference);
-        let primary = match cdf_load {
+        let blended = match cdf_load {
             ResolvedCdfLoad::OutOfRangePrimary { index, reference_count } => return Err(primary_out_of_range(Some(candidate), offset, index, reference_count)),
             ResolvedCdfLoad::Default => None,
             ResolvedCdfLoad::LoadSlot { primary, blend: None } => return reference.cdfs_for_slot(primary),
-            ResolvedCdfLoad::LoadSlot { primary, blend: Some(_) } => Some(reference.cdfs_for_slot(primary)?),
+            ResolvedCdfLoad::LoadSlot { primary, blend: Some(blend) } => Some((reference.cdfs_for_slot(primary)?, reference.cdfs_for_slot(blend)?)),
         };
         if storage.is_none() { *storage = Some(Arc::new(FrameCdfSubset::from_defaults())); }
         let output = storage.as_mut().and_then(Arc::get_mut).ok_or(DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
-        if let Some(primary) = primary.as_deref() { output.reset_from(primary); }
+        if let Some((primary, saved)) = blended { output.blend(&primary, &saved); }
         else { output.reset_to_defaults(core.quantization_params.map_or(0, |q| q.base_q_idx)); }
-        if let ResolvedCdfLoad::LoadSlot { blend: Some(blend), .. } = cdf_load {
-            output.blend_from_saved(reference.cdfs_for_slot(blend)?.as_ref());
-        }
         storage.as_ref().map(Arc::clone).ok_or(DecodeHeaderStateError::InvalidInterTileSchedulingState.into())
     };
     pub(crate) fn reused_ccso_sources(grids: &[Option<CcsoGridHandle>; 3]) -> [Option<&crate::filters::ccso::CcsoUnitGrid>; 3] =>

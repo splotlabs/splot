@@ -5,7 +5,7 @@
 
 use splot_recon::{FramePlaneSamples, PlaneBuf, PlaneId, ReconError, ReconSample};
 
-use super::lr_pipeline_state_error;
+use super::{LR_EDGE_PAD, lr_pipeline_state_error};
 use crate::Result;
 use crate::filters::cdef::{CdefStripScratch, PlaneStrip, PlaneStripMut};
 use crate::pipeline::frame_progress::{DirectPlaneTarget, FrontierRows};
@@ -219,10 +219,16 @@ def_fns! {
         Ok(())
     };
     pub(super) fn copy_target_rows[T: ReconSample](dest: &DirectPlaneTarget<T>, (y0, y1): (usize, usize), buf: &mut Vec<T>, plane: PlaneId) -> Result<()> => {
-        let (oy, ey, stride) = (dest.origin_y(), dest.end_y(), dest.stride());
-        if y0 < oy || y1 > ey || y0 > y1 { return Err(lr_pipeline_state_error()); }
+        let (oy, ey, stride, width) = (dest.origin_y(), dest.end_y(), dest.stride(), dest.width());
+        if y0 < oy || y1 > ey || y0 > y1 || width == 0 || stride < width + 2 * LR_EDGE_PAD { return Err(lr_pipeline_state_error()); }
         let (len, off) = ((y1 - y0) * stride, (y0 - oy) * stride);
-        ensure_slice(buf, len, plane, "post-CCSO LR source")?.copy_from_slice(dest.samples().get(off..off + len).ok_or_else(lr_pipeline_state_error)?);
+        let out = ensure_slice(buf, LR_EDGE_PAD + len, plane, "post-CCSO LR source")?;
+        out[LR_EDGE_PAD..].copy_from_slice(dest.samples().get(off..off + len).ok_or_else(lr_pipeline_state_error)?);
+        for row in (LR_EDGE_PAD..out.len()).step_by(stride) {
+            let (first, last) = (out[row], out[row + width - 1]);
+            out[row - LR_EDGE_PAD..row].fill(first);
+            out[row + width..row + width + LR_EDGE_PAD].fill(last);
+        }
         Ok(())
     };
     #[inline]

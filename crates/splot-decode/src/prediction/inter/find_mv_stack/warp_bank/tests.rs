@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use splot_core::headers::sequence::DrlReorder;
 use splot_recon::IDENTITY_WARP_PARAMS;
 
 use super::super::tests::{MI_DIM, N4_32, SB_H4_64, block_at, empty_grid, record_two_wide_column};
 use super::super::{
-    BlockPrecisionRecord, MAX_WARP_REF_CANDIDATES, MotionMode, MotionVector, MvBlockContext,
-    MvStack, NeighbourMvGrid, SWITCHABLE_FILTERS, find_mv_stack, find_mv_stack_with_temporal,
+    BlockPrecisionRecord, MotionMode, MotionVector, MvBlockContext, SWITCHABLE_FILTERS,
 };
 use super::WarpParamBank;
 
@@ -36,62 +34,21 @@ fn warp_stack_orders_spatial_before_bank_and_caps_at_four_without_dedup() {
     bank.update(0, older);
     bank.update(0, newer);
 
-    let stack = find_mv_stack(
-        &grid,
-        &block_at(8, 8),
-        MotionVector::ZERO,
-        None,
-        &bank,
-        true,
-        DrlReorder::Disabled,
-        false,
-    );
-    assert_eq!(stack.warp_candidate(0), spatial, "first spatial insert");
+    let block = block_at(8, 8);
+    let candidate = |index| bank.find_candidate(&grid, &block, IDENTITY_WARP_PARAMS, index);
+    assert_eq!(candidate(0), spatial, "first spatial insert");
     assert_eq!(
-        stack.warp_candidate(1),
+        candidate(1),
         spatial,
         "the second scan point re-inserts the same neighbour: 7.12.2.11 never dedups"
     );
-    assert_eq!(stack.warp_candidate(2), newer, "bank fills newest-first");
-    assert_eq!(stack.warp_candidate(3), older, "then the older bank entry");
+    assert_eq!(candidate(2), newer, "bank fills newest-first");
+    assert_eq!(candidate(3), older, "then the older bank entry");
     assert_eq!(
-        stack.warp_candidate(4),
+        candidate(4),
         IDENTITY_WARP_PARAMS,
         "out-of-range indices resolve to the identity default"
     );
-    assert_warp_candidates(&grid, &block_at(8, 8), IDENTITY_WARP_PARAMS, &bank, &stack);
-
-    let no_wrl = find_mv_stack(
-        &grid,
-        &block_at(8, 8),
-        MotionVector::ZERO,
-        None,
-        &bank,
-        false,
-        DrlReorder::Disabled,
-        false,
-    );
-    assert_eq!(
-        no_wrl.warp_candidate(0),
-        IDENTITY_WARP_PARAMS,
-        "DeriveWrl == 0 leaves the stack default-initialized"
-    );
-}
-
-fn assert_warp_candidates(
-    grid: &NeighbourMvGrid,
-    block: &MvBlockContext,
-    global: [i32; 6],
-    bank: &WarpParamBank,
-    full: &MvStack,
-) {
-    for index in 0..=MAX_WARP_REF_CANDIDATES {
-        assert_eq!(
-            bank.find_candidate(grid, block, global, index),
-            full.warp_candidate(index),
-            "candidate {index}"
-        );
-    }
 }
 
 #[test]
@@ -103,25 +60,14 @@ fn warp_stack_appends_global_motion_after_the_parameter_bank() {
     bank.update(0, older);
     bank.update(0, newer);
 
-    let stack = find_mv_stack_with_temporal(
-        &empty_grid(),
-        &block_at(8, 8),
-        MotionVector::ZERO,
-        global,
-        None,
-        &bank,
-        true,
-        DrlReorder::Disabled,
-        None,
-        None,
-        false,
-    );
+    let grid = empty_grid();
+    let block = block_at(8, 8);
+    let candidate = |index| bank.find_candidate(&grid, &block, global, index);
 
-    assert_eq!(stack.warp_candidate(0), newer);
-    assert_eq!(stack.warp_candidate(1), older);
-    assert_eq!(stack.warp_candidate(2), global);
-    assert_eq!(stack.warp_candidate(3), IDENTITY_WARP_PARAMS);
-    assert_warp_candidates(&empty_grid(), &block_at(8, 8), global, &bank, &stack);
+    assert_eq!(candidate(0), newer);
+    assert_eq!(candidate(1), older);
+    assert_eq!(candidate(2), global);
+    assert_eq!(candidate(3), IDENTITY_WARP_PARAMS);
 }
 
 #[test]
@@ -158,32 +104,17 @@ fn corner_derivation_matches_the_hand_computed_model() {
         mi_rows: MI_DIM,
         mi_cols: MI_DIM,
     };
-    let stack = find_mv_stack(
-        &grid,
-        &block,
-        MotionVector::ZERO,
-        None,
-        &WarpParamBank::new(),
-        true,
-        DrlReorder::Disabled,
-        false,
-    );
+    let bank = WarpParamBank::new();
+    let candidate = |index| bank.find_candidate(&grid, &block, IDENTITY_WARP_PARAMS, index);
     assert_eq!(
-        stack.warp_candidate(0),
+        candidate(0),
         [-131_072, 0, 73_728, 0, 0, 65_536],
         "7.12.2.3 finite differences over the three corners (one px extra x-shift across 8 px)"
     );
     assert_eq!(
-        stack.warp_candidate(1),
+        candidate(1),
         IDENTITY_WARP_PARAMS,
         "gm/default tail after the corner model"
-    );
-    assert_warp_candidates(
-        &grid,
-        &block,
-        IDENTITY_WARP_PARAMS,
-        &WarpParamBank::new(),
-        &stack,
     );
 }
 
@@ -208,36 +139,22 @@ fn scan_col_feeds_warp_stack() {
         BlockPrecisionRecord::default(),
     );
 
-    let stack = find_mv_stack(
-        &grid,
-        &block_at(8, 8),
-        MotionVector::ZERO,
-        None,
-        &WarpParamBank::new(),
-        true,
-        DrlReorder::Disabled,
-        false,
-    );
+    let bank = WarpParamBank::new();
+    let block = block_at(8, 8);
+    let candidate = |index| bank.find_candidate(&grid, &block, IDENTITY_WARP_PARAMS, index);
     assert_eq!(
-        stack.warp_candidate(0),
+        candidate(0),
         warp_params,
         "7.12.2.5 scan points insert warp neighbours into the stack"
     );
     assert_eq!(
-        stack.warp_candidate(1),
+        candidate(1),
         warp_params,
         "both scan-col rows insert without dedup"
     );
     assert_eq!(
-        stack.warp_candidate(2),
+        candidate(2),
         IDENTITY_WARP_PARAMS,
         "the tail fills identity defaults after the scan-col inserts"
-    );
-    assert_warp_candidates(
-        &grid,
-        &block_at(8, 8),
-        IDENTITY_WARP_PARAMS,
-        &WarpParamBank::new(),
-        &stack,
     );
 }

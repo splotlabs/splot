@@ -234,9 +234,9 @@ def_fns! {
             _ => SelectableTransformRecordError::TableIndex { table: "Tx_Width", index: tx_size },
         })?;
         let (h4, w4) = (TX_HEIGHT[tx_size] as usize / MI_SIZE, TX_WIDTH[tx_size] as usize / MI_SIZE);
-        Ok((row..row_end).step_by(h4).flat_map(move |r| {
+        Ok(crate::support::step_range(row..row_end, h4).flat_map(move |r| {
             let units = units.clone();
-            (col..col_end).step_by(w4).flat_map(move |c| {
+            crate::support::step_range(col..col_end, w4).flat_map(move |c| {
                 units.clone().filter_map(move |unit| {
                     let (row, col) = (r + unit.y / MI_SIZE, c + unit.x / MI_SIZE);
                     (row < row_end && col < col_end).then(|| SelectableLumaTxRecord {
