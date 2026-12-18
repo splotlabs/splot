@@ -200,12 +200,11 @@ helpers! {
         unsupported.reason()
     }
     fn luma_coeff_block(quant: &[i32], eob: usize, cctx_type: Option<usize>) -> LumaCoeffBlock {
+        use crate::bitstream::tile_payload::TransformTool;
         LumaCoeffBlock {
-            eob: eob as u16, scan_order: false,
-            #[cfg(feature = "block-evidence")]
-            coding: crate::bitstream::tile_payload::CoefficientCoding::Ordinary,
-            quant_start: 0, quant_len: quant.len() as u16, zero_tail: 0, intra_ist: None,
-            cctx_type: cctx_type.map(|c| c as u8), plane_tx_type: 0, use_tcq: false, lossless: false,
+            eob: eob as u16, quant_len: quant.len() as u16,
+            tool: cctx_type.map_or(TransformTool::None, |c| TransformTool::Cctx(c as u8)),
+            ..LumaCoeffBlock::empty(0, false)
         }
     }
     fn all_zero_inter_coeff_block() -> LumaCoeffBlock { luma_coeff_block(&[], 0, None) }

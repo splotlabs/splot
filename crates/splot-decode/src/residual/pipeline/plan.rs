@@ -9,8 +9,8 @@ use crate::bitstream::tile_payload::SupportedChromaMode;
 use crate::tile::block_context::{BlockCtx, BlockRect, PlaneBlock, TxShape};
 
 use super::{
-    CHROMA_PLANES, CHUNK_64_N4, IDTX, RectChromaPlan, RectLumaPlan, ResidualPlanError,
-    ResidualPlanePlan, ResidualReconstructionPlan,
+    CHROMA_PLANES, CHUNK_64_N4, RectChromaPlan, RectLumaPlan, ResidualPlanError, ResidualPlanePlan,
+    ResidualReconstructionPlan,
 };
 
 const MAX_RESIDUAL_BLOCK_AXIS_N4: usize = 64;
@@ -42,13 +42,13 @@ impl ResidualPlanePlan {
             ctx: BlockCtx, reconstruction: ResidualReconstructionPlan, skip_fsc: bool, lossless_luma_fsc: bool,
         ) -> Result<Self, ResidualPlanError> => {
             let cb = ctx.plane_block(PlaneId::U);
-            let mut plan = Self::new(cb, PlaneId::U, reconstruction, (cb.width4(), cb.height4()), (false, skip_fsc, false), None)?;
-            plan.reconstruction_tx_type = lossless_luma_fsc.then_some(IDTX as u8);
+            let mut plan = Self::new(cb, PlaneId::U, reconstruction, cb.tx(), (false, skip_fsc, false), None)?;
+            plan.force_idtx = lossless_luma_fsc;
             Ok(plan)
         };
         fn new(
             block: PlaneBlock, plane_id: PlaneId, reconstruction: ResidualReconstructionPlan,
-            (rw4, rh4): (usize, usize), (fsc_mode, txb_skip_fsc_mode, defer_reconstruction): (bool, bool, bool),
+            residual: TxShape, (fsc_mode, txb_skip_fsc_mode, defer_reconstruction): (bool, bool, bool),
             tx_size_override: Option<usize>,
         ) -> core::result::Result<Self, ResidualPlanError> => {
             let tx = block.tx();
@@ -58,9 +58,9 @@ impl ResidualPlanePlan {
             };
             Ok(Self {
                 plane_id, tx_size: u8::try_from(tx_size).map_err(|_| ResidualPlanError::InvalidGeometry)?,
-                x: block.x() as u32, y: block.y() as u32, tx, residual_width4: rw4 as u16, residual_height4: rh4 as u16,
+                x: u16::try_from(block.x()).map_err(|_| ResidualPlanError::InvalidGeometry)?, y: u16::try_from(block.y()).map_err(|_| ResidualPlanError::InvalidGeometry)?, tx, residual,
                 fsc_mode, txb_skip_fsc_mode, zero_corners: false, defer_reconstruction,
-                tx_partitioned: tx.width4() != rw4 || tx.height4() != rh4, reconstruction_tx_type: None, reconstruction,
+                tx_partitioned: tx != residual, force_idtx: false, reconstruction,
             })
         };
     }
@@ -95,7 +95,7 @@ impl ResidualPlanInput {
                 return Err(ResidualPlanError::InvalidGeometry.into());
             }
             let (w_chunks, h_chunks) = ((block.width4() >> 4).max(1), (block.height4() >> 4).max(1));
-            let luma = |ctx: BlockCtx, first| ResidualPlanePlan::new(ctx.plane_block(PlaneId::Y), PlaneId::Y, luma_recon.for_luma_transform_row(first), (block.width4(), block.height4()), (luma_fsc_mode, luma_fsc_mode, false), luma_lossless_tx_size);
+            let luma = |ctx: BlockCtx, first| ResidualPlanePlan::new(ctx.plane_block(PlaneId::Y), PlaneId::Y, luma_recon.for_luma_transform_row(first), block_ctx.plane_block(PlaneId::Y).tx(), (luma_fsc_mode, luma_fsc_mode, false), luma_lossless_tx_size);
             if w_chunks == 1 && h_chunks == 1 {
                 if block.row4() >= block_ctx.frame_mi_rows() || block.col4() >= block_ctx.frame_mi_cols() { return Ok(()); }
                 planes(luma(block_ctx, true)?)?;
@@ -115,7 +115,7 @@ impl ResidualPlanInput {
                 planes(luma(y_ctx, cy == 0)?)?;
                 if let Some(recon) = chroma_recon && (!dbl_w || cx.is_multiple_of(2)) && (!dbl_h || cy.is_multiple_of(2)) {
                     let c_ctx = residual_chunk_ctx(block_ctx, cx, cy, 1 + usize::from(dbl_w), 1 + usize::from(dbl_h))?;
-                    planes(ResidualPlanePlan::new(c_ctx.plane_block(PlaneId::U), PlaneId::U, recon, (cb.width4(), cb.height4()), (false, luma_fsc_mode, defer), None)?)?;
+                    planes(ResidualPlanePlan::new(c_ctx.plane_block(PlaneId::U), PlaneId::U, recon, cb.tx(), (false, luma_fsc_mode, defer), None)?)?;
                 }
             }
             Ok(())

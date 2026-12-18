@@ -65,9 +65,7 @@ fn run_live(pay: &[u8], flags: (bool, bool, bool)) -> LiveOut<'_> {
     let (mut quant, lines) = ([0; 16], st.block_lines(0, [1, 1, 1, 1]).unwrap());
     let i = inp(&lines, start, flags);
     let end = decode_ordinary_transform_block(&mut st, &mut t, &mut syms, i, &mut quant).unwrap();
-    #[cfg(feature = "block-evidence")]
-    let end = end.quant_end;
-    (end, quant, st, t, syms)
+    (end.quant_end, quant, st, t, syms)
 }
 fn check_st(st: &mut TileCoeffContextState, dc: u8) {
     ok! { st.dc_lines_and_levels(0).unwrap().2.iter().all(|&w| w == 0); }
