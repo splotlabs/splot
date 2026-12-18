@@ -11,7 +11,6 @@ use super::trajectory::{BandGeometry, PackedTrajectoryMv, TrajectorySlot};
 use super::{
     MotionVector, PROJECTED_VALID, ProjectedFieldBand, ProjectedTemporalMotionCell, REFMVS_LIMIT,
     StoredTemporalCell, TemporalMotionRows, TemporalProjectionSource, TrajectoryBand,
-    unpack_projected,
 };
 
 const LANES: usize = 16;
@@ -28,8 +27,7 @@ pub(super) const TARGETS: usize = 16;
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ProjectionTarget {
     pub(super) end_ref: u8,
-    /// Only projected cells use this distance, bounded by MAX_FRAME_DISTANCE.
-    pub(super) ref_distance: u8,
+    pub(super) projected_head: i32,
     pub(super) divisor: i16,
     pub(super) end_numerator: i8,
     pub(super) end_is_target: bool,
@@ -256,9 +254,7 @@ fn project_rows<S: Simd>(
 ) {
     let step = geometry.step;
     let side = usize::from(prepared.side);
-    let skips_held = geometry.track_history
-        && step == 1
-        && prepared.targets.iter().all(|target| !target.end_is_target);
+    let skips_held = geometry.track_history && step == 1 && !prepared.has_target;
     for y8 in rows.step_by(step) {
         let Some(row) = source.row(y8) else {
             continue;
@@ -314,15 +310,15 @@ impl<'a> ChunkWalk<'a> {
     }
 
     #[inline]
-    fn lane(
+    fn lane<'t>(
         &self,
-        targets: &[ProjectionTarget; TARGETS],
+        targets: &'t [ProjectionTarget; TARGETS],
         lane: usize,
-    ) -> Option<(ProjectionTarget, LaneInts<'a>)> {
+    ) -> Option<(&'t ProjectionTarget, LaneInts<'a>)> {
         let reference = self.lanes.refs.as_flattened().get(lane)?;
         let ints = self.lanes.ints.as_flattened().as_flattened();
         let ints = LaneInts(ints.get(lane..)?.first_chunk()?);
-        Some((targets[usize::from(*reference) % TARGETS], ints))
+        Some((&targets[usize::from(*reference) % TARGETS], ints))
     }
 
     #[inline(never)]
@@ -387,19 +383,17 @@ impl<'a> ChunkWalk<'a> {
 #[inline]
 fn write_projection(
     output: &mut ProjectedFieldBand<'_>,
-    target: ProjectionTarget,
+    target: &ProjectionTarget,
     ints: LaneInts<'_>,
 ) -> bool {
     let Some(output_cell) = output.cells.get_mut(ints.cell(OUTPUT_CELL)) else {
         return false;
     };
-    let distance = i32::from(target.ref_distance);
-    if unpack_projected(*output_cell)
-        .is_some_and(|(_, held)| !target.end_is_target || held == distance)
-    {
+    let held = output_cell[1];
+    if held & PROJECTED_VALID != 0 && (!target.end_is_target || held == target.projected_head) {
         return false;
     }
-    *output_cell = [ints.get(OUTPUT_MV), distance | PROJECTED_VALID];
+    *output_cell = [ints.get(OUTPUT_MV), target.projected_head];
     true
 }
 
@@ -711,7 +705,7 @@ mod tests {
         CompressedTemporalMv, MAX_FRAME_DISTANCE, MAX_SORTED_REFS, MotionFieldLayout,
         RefOrderHints, TemporalMotionFieldMetadata, clamped_tmvp_factor, project_no_constraint,
         project_tmvp_mv, project_tmvp_mv_with_factor, sampled_temporal_position,
-        tmvp_projection_factor, uncompress_tmvp_mv,
+        tmvp_projection_factor, uncompress_tmvp_mv, unpack_projected,
     };
     use super::*;
     use crate::prediction::inter::get_relative_dist;
