@@ -487,8 +487,8 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - name: Save the fuzz build on main
-        if: github.ref == 'refs/heads/main' && steps.fuzz-cache.outputs.cache-hit != 'true'
+      - name: Populate the PR cache for the GitHub timing comparison
+        if: (github.ref == 'refs/heads/main' || github.head_ref == 'codex/fuzz-build-cache') && steps.fuzz-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: fuzz/target
