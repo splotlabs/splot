@@ -7,8 +7,10 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::concurrency_policy::{CrateManifestInfo, collect_crate_manifest_info};
-use crate::util::{report_policy_violations, visit_crate_sources};
+use crate::util::{
+    CrateManifestInfo, collect_crate_manifest_info, has_word, ident_at, is_ident_byte,
+    report_policy_violations, strip_vis, visit_crate_sources,
+};
 
 const BANNED_CRATES: &str = "zerocopy bytes bytemuck safe-transmute rkyv memmap2 smallvec arrayvec";
 const AUDITED_UNSAFE: &[&str] = &[
@@ -48,10 +50,7 @@ fn check_marked_copy(sources: &[&str], i: usize, path: &str, what: &str, out: &m
         {
             if let Some(r) = line[c + pos + MARKER.len()..].strip_prefix(':') {
                 let low = r.trim().to_ascii_lowercase();
-                if !(low.is_empty()
-                    || VAGUE_REASONS.split(' ').any(|x| x == low)
-                    || low.starts_with("todo"))
-                {
+                if !(low.is_empty() || has_word(VAGUE_REASONS, &low) || low.starts_with("todo")) {
                     return;
                 }
             }
@@ -67,8 +66,7 @@ fn check_marked_copy(sources: &[&str], i: usize, path: &str, what: &str, out: &m
 }
 
 fn derive_has_clone(mut rest: &str) -> bool {
-    while let Some(pos) = rest.find("derive(") {
-        let after = &rest[pos + 7..];
+    while let Some((_, after)) = rest.split_once("derive(") {
         let (mut d, mut end) = (1i32, after.len());
         for (k, c) in after.char_indices() {
             d += i32::from(c == '(') - i32::from(c == ')');
@@ -88,24 +86,11 @@ fn derive_has_clone(mut rest: &str) -> bool {
     false
 }
 
-fn ident_prefix(s: &str) -> Option<&str> {
-    let end = s
-        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .unwrap_or(s.len());
-    (end > 0).then(|| &s[..end])
-}
-
 fn declared_type_name(text: &str) -> Option<&str> {
-    let mut t = text.trim_start();
-    for p in ["pub(crate) ", "pub(super) ", "pub ", "pub(in crate) "] {
-        if let Some(rest) = t.strip_prefix(p) {
-            t = rest.trim_start();
-            break;
-        }
-    }
+    let t = strip_vis(text);
     ["struct ", "enum ", "union "]
         .into_iter()
-        .find_map(|kw| t.strip_prefix(kw).and_then(ident_prefix))
+        .find_map(|kw| t.strip_prefix(kw).and_then(ident_at))
 }
 
 fn check_dependencies(crates: &[CrateManifestInfo]) -> Vec<String> {
@@ -114,7 +99,7 @@ fn check_dependencies(crates: &[CrateManifestInfo]) -> Vec<String> {
         .flat_map(|k| {
             k.direct_deps
                 .iter()
-                .filter(|d| BANNED_CRATES.split(' ').any(|x| x == d.as_str()))
+                .filter(|d| has_word(BANNED_CRATES, d))
                 .map(move |d| {
                     format!(
                         "{}: banned byte/transmute crate `{d}`; use splot views",
@@ -147,7 +132,7 @@ fn check_source(path: &str, sources: &[&str]) -> Vec<String> {
             scan.push(c);
         }
         if let Some(name) = declared_type_name(text)
-            && MEDIA_TYPES.split(' ').any(|x| x == name)
+            && has_word(MEDIA_TYPES, name)
             && derive_has_clone(&attribute_block_above(sources, i))
         {
             v.push(format!(
@@ -157,8 +142,8 @@ fn check_source(path: &str, sources: &[&str]) -> Vec<String> {
         if text.trim_start().starts_with("impl")
             && let Some(name) = text
                 .find("Clone for ")
-                .and_then(|p| ident_prefix(text[p + 10..].trim_start()))
-            && MEDIA_TYPES.split(' ').any(|x| x == name)
+                .and_then(|p| ident_at(text[p + 10..].trim_start()))
+            && has_word(MEDIA_TYPES, name)
         {
             v.push(format!(
                 "{path}:{n}: `impl Clone for {name}` duplicates media storage"
@@ -167,11 +152,11 @@ fn check_source(path: &str, sources: &[&str]) -> Vec<String> {
         for (pos, _) in scan.match_indices(".clone(") {
             let b = scan.as_bytes();
             let mut s = pos;
-            while s > 0 && (b[s - 1].is_ascii_alphanumeric() || b[s - 1] == b'_') {
+            while s > 0 && is_ident_byte(b[s - 1]) {
                 s -= 1;
             }
             let recv = &scan[s..pos];
-            if SUSPICIOUS_CLONES.split(' ').any(|x| x == recv) {
+            if has_word(SUSPICIOUS_CLONES, recv) {
                 check_marked_copy(
                     sources,
                     i,

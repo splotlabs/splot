@@ -14,8 +14,8 @@ use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 
 use crate::util::{
-    enforce_budget, load_toml, read_text, rel_slash_path, report_policy_violations, run_git,
-    tracked_files,
+    enforce_budget, fail_if_nonempty, ident_at, is_ident_byte, load_toml, read_text,
+    rel_slash_path, report_policy_violations, run_git, strip_code_line, strip_vis, tracked_files,
 };
 
 const SOFT_LIMIT: usize = 1_000;
@@ -55,12 +55,15 @@ pub(crate) fn check_source_lines(root: &Path, base_rev: Option<&str>) -> Result<
     for (p, n) in &soft {
         eprintln!("source-line advisory: {p} has {n} line(s), above {SOFT_LIMIT}");
     }
-    for (p, n) in &hard {
-        eprintln!("source-line hard violation: {p} has {n} line(s), above {HARD_LIMIT}");
-    }
-    if !hard.is_empty() {
-        bail!("check-source-lines: {} hard violation(s)", hard.len());
-    }
+    let hard_msgs: Vec<String> = hard
+        .iter()
+        .map(|(p, n)| format!("{p} has {n} line(s), above {HARD_LIMIT}"))
+        .collect();
+    fail_if_nonempty(
+        "source-line hard violation: ",
+        &hard_msgs,
+        format_args!("check-source-lines: {} hard violation(s)", hard.len()),
+    )?;
     let scan = classify_repo(&files);
     let budget: LocBudget = load_toml(&root.join(LOC_BUDGET_PATH))?;
     let (over, ratchet) = check_loc_budgets(&scan, &budget);
@@ -86,15 +89,14 @@ pub(crate) fn check_source_lines(root: &Path, base_rev: Option<&str>) -> Result<
         }
     }
     report_policy_violations("check-structural-policy", check_structural_policy(&scan.2))?;
-    if !over.is_empty() {
-        for e in &over {
-            eprintln!("error: {e}");
-        }
-        bail!(
+    fail_if_nonempty(
+        "error: ",
+        &over,
+        format_args!(
             "check-source-lines: {} LOC budget violation(s) against {LOC_BUDGET_PATH}",
             over.len()
-        );
-    }
+        ),
+    )?;
     eprintln!(
         "check-source-lines: ok ({} file(s), {} advisory warning(s), non-encode prod={}, test={})",
         counts.len(),
@@ -176,17 +178,11 @@ fn discover_cfg_test_modules(files: &BTreeMap<String, String>) -> (BTreeSet<Stri
                     .map(|(p, _)| p)
                     .or(pat);
             }
-            let m = s.strip_prefix("pub").map_or(s, |r| {
-                let r = r.trim_start();
-                r.strip_prefix('(')
-                    .and_then(|x| x.split_once(')'))
-                    .map_or(r, |(_, t)| t.trim_start())
-            });
-            let mod_name = m
+            let mod_name = strip_vis(s)
                 .strip_prefix("mod ")
                 .and_then(|r| r.trim_start().strip_suffix(';'))
                 .map(str::trim)
-                .filter(|n| !n.is_empty() && n.bytes().all(is_ident));
+                .filter(|n| !n.is_empty() && n.bytes().all(is_ident_byte));
             if let Some(name) = mod_name {
                 let cands = pat.map_or_else(
                     || {
@@ -210,39 +206,6 @@ fn discover_cfg_test_modules(files: &BTreeMap<String, String>) -> (BTreeSet<Stri
         .map(|d| format!("{d}/"))
         .collect();
     (found, dirs)
-}
-
-fn strip_code_line(line: &str, blk: &mut usize) -> String {
-    let (b, mut i, mut out) = (line.as_bytes(), 0, String::with_capacity(line.len()));
-    while i < b.len() {
-        let next = b.get(i + 1).copied();
-        if *blk > 0 {
-            match (b[i], next) {
-                (b'/', Some(b'*')) => (*blk, i) = (*blk + 1, i + 2),
-                (b'*', Some(b'/')) => (*blk, i) = (*blk - 1, i + 2),
-                _ => i += 1,
-            }
-            continue;
-        }
-        match (b[i], next) {
-            (b'/', Some(b'/')) => break,
-            (b'/', Some(b'*')) => (*blk, i) = (1, i + 2),
-            (b'"', _) => {
-                i += 1;
-                while i < b.len() {
-                    let esc = b[i] == b'\\';
-                    i += usize::from(esc) + 1;
-                    if !esc && b[i - 1] == b'"' {
-                        break;
-                    }
-                }
-            }
-            (b'\'', _) if b.get(i + 2) == Some(&b'\'') => i += 3,
-            (b'\'', Some(b'\\')) if b.get(i + 3) == Some(&b'\'') => i += 4,
-            (c, _) => (out.push(c as char), i += 1).0,
-        }
-    }
-    out
 }
 
 fn classify_repo(files: &BTreeMap<String, String>) -> RepoScan {
@@ -354,19 +317,16 @@ fn check_loc_budgets(scan: &RepoScan, b: &LocBudget) -> (Vec<String>, Vec<String
     (over, ratchet)
 }
 
-fn is_ident(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-fn ident_at(s: &str) -> Option<&str> {
-    let n = s.bytes().take_while(|&b| is_ident(b)).count();
-    (n > 0).then(|| &s[..n])
-}
 fn is_word(s: &str, i: usize, len: usize) -> bool {
-    (i == 0 || !is_ident(s.as_bytes()[i - 1]))
-        && (i + len >= s.len() || !is_ident(s.as_bytes()[i + len]))
+    (i == 0 || !is_ident_byte(s.as_bytes()[i - 1]))
+        && (i + len >= s.len() || !is_ident_byte(s.as_bytes()[i + len]))
 }
 fn close_angle(b: &[u8], i: usize) -> bool {
     b[i] == b'>' && (i == 0 || !matches!(b[i - 1], b'-' | b'='))
+}
+fn bracket_delta(b: &[u8], i: usize) -> i32 {
+    i32::from(matches!(b[i], b'<' | b'(' | b'['))
+        - i32::from(matches!(b[i], b')' | b']') || close_angle(b, i))
 }
 
 fn parse_impl_and_dyn_stats(prod: &ProdLines) -> (HashMap<String, (usize, bool)>, HashSet<String>) {
@@ -402,12 +362,10 @@ fn parse_impl_and_dyn_stats(prod: &ProdLines) -> (HashMap<String, (usize, bool)>
                 };
                 let (pb, mut ps, mut pd, mut st) = (&gb[..k], Vec::new(), 0i32, 0usize);
                 for x in 0..=pb.len() {
-                    let ch = pb.get(x).copied().unwrap_or(b',');
-                    pd += i32::from(matches!(ch, b'<' | b'(' | b'['))
-                        - i32::from(
-                            matches!(ch, b')' | b']') || (x < pb.len() && close_angle(pb, x)),
-                        );
-                    if ch == b',' && pd == 0 {
+                    if x < pb.len() {
+                        pd += bracket_delta(pb, x);
+                    }
+                    if (x == pb.len() || pb[x] == b',') && pd == 0 {
                         let s = g[st..x].trim();
                         if !s.starts_with('\'') && !s.starts_with("const ") {
                             ps.extend(ident_at(s));
@@ -421,9 +379,7 @@ fn parse_impl_and_dyn_stats(prod: &ProdLines) -> (HashMap<String, (usize, bool)>
             };
             let (rb, mut d, mut end, mut fat) = (rest.as_bytes(), 0i32, rest.len(), None);
             for k in 0..rb.len() {
-                d = (d + i32::from(matches!(rb[k], b'<' | b'(' | b'['))
-                    - i32::from(matches!(rb[k], b')' | b']') || close_angle(rb, k)))
-                .max(0);
+                d = (d + bracket_delta(rb, k)).max(0);
                 if d == 0 && matches!(rb[k], b'{' | b';') {
                     end = k;
                     break;
@@ -477,18 +433,8 @@ fn check_structural_policy(prod: &ProdLines) -> Vec<String> {
         let rec = REC_PART_FILES.contains(&rel.as_str());
         let (mut abuf, mut adepth, mut iln) = (String::new(), 0i32, None::<usize>);
         for (ln, raw_nc, line) in lines {
-            let mut s = line.as_str();
-            for p in [
-                "pub(crate) ",
-                "pub(super) ",
-                "pub(in crate) ",
-                "pub ",
-                "unsafe ",
-            ] {
-                while let Some(r) = s.strip_prefix(p) {
-                    s = r.trim_start();
-                }
-            }
+            let s = strip_vis(line);
+            let s = s.strip_prefix("unsafe ").map_or(s, str::trim_start);
             if let Some(name) = s
                 .strip_prefix("trait ")
                 .and_then(|r| ident_at(r.trim_start()))
@@ -553,7 +499,8 @@ fn load_git_rust_files(root: &Path, rev: &str) -> Result<Option<BTreeMap<String,
     let mut files = BTreeMap::new();
     for chunk in entries.chunks(256) {
         let mut child = Command::new("git")
-            .args(["-C", &root.to_string_lossy(), "cat-file", "--batch"])
+            .current_dir(root)
+            .args(["cat-file", "--batch"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

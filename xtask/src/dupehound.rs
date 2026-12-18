@@ -5,12 +5,11 @@
 
 use std::path::Path;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::tool_available;
-use crate::util::{enforce_budget as check_budget, load_toml, run_cmd};
+use crate::util::{enforce_budget as check_budget, load_toml, run_checked, tool_available};
 
 const BUDGET_PATH: &str = "tools/dupehound/budget.toml";
 
@@ -65,14 +64,7 @@ fn scan_deletable_lines(root: &Path, exclude_tests: bool) -> Result<u64> {
     };
     args.push("--json");
     eprintln!("> {disp}");
-    let out = run_cmd("dupehound", None, &[], &args)?;
-    if !out.status.success() {
-        bail!(
-            "`{disp}` failed ({}): {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
+    let out = run_checked("dupehound", None, &[], &args)?;
     let v: Value =
         serde_json::from_slice(&out.stdout).with_context(|| format!("parse JSON from `{disp}`"))?;
     v["score"]["deletable_lines"]

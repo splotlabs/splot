@@ -4,46 +4,124 @@
 //! Small helpers shared across `xtask` modules.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::{OsStr, OsString};
 use std::fmt::{Display, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 
-pub(crate) fn run_cmd(
-    program: &str,
+pub(crate) fn os_args(head: &[&str], tail: &[&OsStr]) -> Vec<OsString> {
+    head.iter()
+        .map(OsString::from)
+        .chain(tail.iter().map(|s| s.to_os_string()))
+        .collect()
+}
+
+pub(crate) fn run_cmd<I, S>(
+    prog: impl AsRef<OsStr>,
     dir: Option<&Path>,
     envs: &[(&str, &str)],
-    args: &[&str],
-) -> Result<Output> {
-    let mut cmd = Command::new(program);
+    args: I,
+) -> Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut cmd = Command::new(prog.as_ref());
     if let Some(d) = dir {
         cmd.current_dir(d);
     }
     cmd.envs(envs.iter().copied())
         .args(args)
         .output()
-        .with_context(|| format!("failed to spawn `{program} {}`", args.join(" ")))
+        .with_context(|| format!("failed to spawn `{}`", prog.as_ref().to_string_lossy()))
+}
+
+pub(crate) fn run_checked<I, S>(
+    prog: impl AsRef<OsStr>,
+    dir: Option<&Path>,
+    envs: &[(&str, &str)],
+    args: I,
+) -> Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let p = prog.as_ref();
+    let out = run_cmd(p, dir, envs, args)?;
+    if !out.status.success() {
+        let (se, so) = (
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout),
+        );
+        let msg = if se.trim().is_empty() {
+            so.trim_end()
+        } else {
+            se.trim_end()
+        };
+        bail!(
+            "`{}` failed with {}; {msg}",
+            p.to_string_lossy(),
+            out.status
+        );
+    }
+    Ok(out)
+}
+
+pub(crate) fn run_status<I, S>(
+    prog: impl AsRef<OsStr>,
+    envs: &[(&str, &str)],
+    args: I,
+) -> Result<()>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let p = prog.as_ref();
+    let argv: Vec<OsString> = args
+        .into_iter()
+        .map(|a| a.as_ref().to_os_string())
+        .collect();
+    let mut disp = String::new();
+    for (k, v) in envs {
+        let _ = write!(disp, "{k}='{v}' ");
+    }
+    let _ = write!(disp, "{}", p.to_string_lossy());
+    for a in &argv {
+        let _ = write!(disp, " {}", a.to_string_lossy());
+    }
+    eprintln!("> {disp}");
+    let status = Command::new(p)
+        .args(&argv)
+        .envs(envs.iter().copied())
+        .status()
+        .with_context(|| format!("failed to spawn `{disp}`"))?;
+    if !status.success() {
+        bail!("`{disp}` failed with {status}");
+    }
+    Ok(())
+}
+
+pub(crate) fn tool_ok(bin: &str, args: &[&str]) -> bool {
+    Command::new(bin)
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+pub(crate) fn tool_available(bin: &str) -> bool {
+    tool_ok(bin, &["--version"])
 }
 
 pub(crate) fn run_git(root: &Path, args: &[&str]) -> Result<String> {
-    let display = format!("git -C {} {}", root.display(), args.join(" "));
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .with_context(|| format!("failed to spawn `{display}`"))?;
-    if !out.status.success() {
-        bail!(
-            "`{display}` failed with {}; stderr:\n{}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim_end()
-        );
-    }
-    String::from_utf8(out.stdout).with_context(|| format!("`{display}` emitted non-UTF-8"))
+    let out = run_checked("git", Some(root), &[], args)?;
+    String::from_utf8(out.stdout)
+        .with_context(|| format!("`git {}` emitted non-UTF-8", args.join(" ")))
 }
 
 pub(crate) fn cargo_bin() -> String {
@@ -57,21 +135,18 @@ pub(crate) fn target_profile_dir(root: &Path, profile: &str) -> PathBuf {
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hex = String::with_capacity(64);
-    for b in Sha256::digest(bytes) {
-        let _ = write!(hex, "{b:02x}");
-    }
-    hex
+    Sha256::digest(bytes)
+        .iter()
+        .fold(String::with_capacity(64), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
 }
 
 pub(crate) fn is_sha256_hex(s: &str, lower: bool) -> bool {
     s.len() == 64
         && s.bytes().all(|b| {
-            if lower {
-                b.is_ascii_digit() || (b'a'..=b'f').contains(&b)
-            } else {
-                b.is_ascii_hexdigit()
-            }
+            b.is_ascii_hexdigit() && (!lower || b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         })
 }
 
@@ -93,11 +168,11 @@ pub(crate) fn load_toml<T: DeserializeOwned>(path: &Path) -> Result<T> {
 
 pub(crate) fn write_report(
     report: &str,
-    output: Option<PathBuf>,
+    output: Option<&Path>,
     message: impl Display,
 ) -> Result<()> {
     if let Some(path) = output {
-        write_bytes(&path, report)?;
+        write_bytes(path, report)?;
         eprintln!("{message} {}", path.display());
     } else {
         print!("{report}");
@@ -112,15 +187,49 @@ pub(crate) fn md_escape(cell: &str) -> String {
     cell.replace('|', "\\|")
 }
 
-pub(crate) fn md_list_cell<S: AsRef<str>>(values: &[S]) -> String {
+pub(crate) fn md_join_or<S: AsRef<str>>(
+    values: &[S],
+    sep: &str,
+    empty: &str,
+    escape: bool,
+) -> String {
     if values.is_empty() {
-        "none".to_owned()
-    } else {
-        values
-            .iter()
-            .map(|v| md_escape(v.as_ref()))
-            .collect::<Vec<_>>()
-            .join("<br>")
+        return empty.to_owned();
+    }
+    let parts: Vec<String> = values
+        .iter()
+        .map(|v| {
+            if escape {
+                md_escape(v.as_ref())
+            } else {
+                v.as_ref().to_owned()
+            }
+        })
+        .collect();
+    parts.join(sep)
+}
+
+pub(crate) fn md_table_rows(text: &str) -> impl Iterator<Item = Vec<&str>> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with('|'))
+        .map(|l| {
+            let mut cells: Vec<&str> = l.split('|').skip(1).collect();
+            if cells.last().is_some_and(|c| c.trim().is_empty()) {
+                cells.pop();
+            }
+            cells
+        })
+}
+
+pub(crate) fn md_count_table<K: Display>(
+    out: &mut String,
+    header: &str,
+    rows: impl IntoIterator<Item = (K, usize)>,
+) {
+    out.push_str(header);
+    for (k, n) in rows {
+        let _ = writeln!(out, "| {k} | {n} |");
     }
 }
 
@@ -158,7 +267,7 @@ pub(crate) fn collect_files(dir: &Path, exts: &[&str]) -> Result<Vec<PathBuf>> {
                 .is_dir()
             {
                 if !matches!(
-                    path.file_name().and_then(|n| n.to_str()),
+                    path.file_name().and_then(OsStr::to_str),
                     Some("target" | ".git" | "corpus")
                 ) {
                     stack.push(path);
@@ -166,7 +275,7 @@ pub(crate) fn collect_files(dir: &Path, exts: &[&str]) -> Result<Vec<PathBuf>> {
             } else if exts.is_empty()
                 || path
                     .extension()
-                    .and_then(|e| e.to_str())
+                    .and_then(OsStr::to_str)
                     .is_some_and(|e| exts.contains(&e))
             {
                 out.push(path);
@@ -182,14 +291,17 @@ pub(crate) fn tracked_files(
     pathspecs: &[&str],
     ext: Option<&str>,
 ) -> Result<Vec<PathBuf>> {
-    let mut args = vec![
-        "ls-files",
-        "--cached",
-        "--others",
-        "--exclude-standard",
-        "--",
-    ];
-    args.extend_from_slice(pathspecs);
+    let args = [
+        &[
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+        ][..],
+        pathspecs,
+    ]
+    .concat();
     let mut files: Vec<PathBuf> = run_git(root, &args)?
         .lines()
         .filter(|l| {
@@ -213,13 +325,12 @@ pub(crate) fn visit_crate_sources(
     mut visit: impl FnMut(&str, &str),
 ) -> Result<()> {
     let crates = root.join("crates");
-    if !crates.is_dir() {
-        return Ok(());
-    }
-    for path in collect_files(&crates, &["rs"])? {
-        let rel = rel_slash_path(root, &path);
-        if include(&rel) {
-            visit(&rel, &read_text(&path)?);
+    if crates.is_dir() {
+        for path in collect_files(&crates, &["rs"])? {
+            let rel = rel_slash_path(root, &path);
+            if include(&rel) {
+                visit(&rel, &read_text(&path)?);
+            }
         }
     }
     Ok(())
@@ -271,57 +382,115 @@ pub(crate) fn extract_marker_region<'a>(text: &'a str, begin: &str, end: &str) -
     Ok(&text[after..after + end_rel])
 }
 
-pub(crate) fn extract_rust_strings(code: &str, skip_comments: bool) -> Vec<String> {
-    let c: Vec<char> = code.chars().collect();
-    let (n, mut i, mut out) = (c.len(), 0, Vec::new());
-    while i < n {
-        if skip_comments && c.get(i..i + 2) == Some(&['/', '/']) {
-            while i < n && c[i] != '\n' {
+pub(crate) fn has_word(words: &str, target: &str) -> bool {
+    words.split_ascii_whitespace().any(|w| w == target)
+}
+pub(crate) fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+pub(crate) fn ident_at(s: &str) -> Option<&str> {
+    let n = s.bytes().take_while(|&b| is_ident_byte(b)).count();
+    (n > 0).then(|| &s[..n])
+}
+pub(crate) fn strip_vis(s: &str) -> &str {
+    let t = s.trim_start();
+    t.strip_prefix("pub(")
+        .and_then(|r| r.split_once(')').map(|(_, tail)| tail.trim_start()))
+        .or_else(|| t.strip_prefix("pub ").map(str::trim_start))
+        .unwrap_or(t)
+}
+
+pub(crate) fn strip_code_line(line: &str, blk: &mut usize) -> String {
+    let (b, mut i, mut out) = (line.as_bytes(), 0, String::with_capacity(line.len()));
+    while i < b.len() {
+        let next = b.get(i + 1).copied();
+        if *blk > 0 {
+            match (b[i], next) {
+                (b'/', Some(b'*')) => (*blk, i) = (*blk + 1, i + 2),
+                (b'*', Some(b'/')) => {
+                    (*blk, i) = (*blk - 1, i + 2);
+                    if *blk == 0 {
+                        out.push(' ');
+                    }
+                }
+                _ => i += 1,
+            }
+            continue;
+        }
+        match (b[i], next) {
+            (b'/', Some(b'/')) => break,
+            (b'/', Some(b'*')) => (*blk, i) = (1, i + 2),
+            (b'"', _) => {
                 i += 1;
-            }
-        } else if skip_comments && c.get(i..i + 2) == Some(&['/', '*']) {
-            let mut d = 1u32;
-            i += 2;
-            while i < n && d > 0 {
-                if c.get(i..i + 2) == Some(&['/', '*']) {
-                    d += 1;
-                    i += 2;
-                } else if c.get(i..i + 2) == Some(&['*', '/']) {
-                    d -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-        } else if skip_comments && c[i] == '\'' {
-            if c.get(i + 1) == Some(&'\\') {
-                i += 2;
-                while i < n && c[i] != '\'' {
-                    i += 1;
-                }
-                i = (i + 1).min(n);
-            } else {
-                i += if c.get(i + 2) == Some(&'\'') { 3 } else { 1 };
-            }
-        } else if c[i] == '"' {
-            i += 1;
-            let mut s = String::new();
-            while i < n {
-                match c[i] {
-                    '\\' => i += 2,
-                    '"' => {
-                        i += 1;
+                while i < b.len() {
+                    let esc = b[i] == b'\\';
+                    i += usize::from(esc) + 1;
+                    if !esc && b[i - 1] == b'"' {
                         break;
                     }
-                    ch => {
-                        s.push(ch);
-                        i += 1;
+                }
+            }
+            (b'\'', _) if b.get(i + 2) == Some(&b'\'') => i += 3,
+            (b'\'', Some(b'\\')) if b.get(i + 3) == Some(&b'\'') => i += 4,
+            (c, _) => (out.push(c as char), i += 1).0,
+        }
+    }
+    out
+}
+
+pub(crate) fn extract_rust_strings(code: &str, skip_comments: bool) -> Vec<String> {
+    let (b, n, mut i, mut out) = (code.as_bytes(), code.len(), 0, Vec::new());
+    while i < n {
+        match (skip_comments, b[i], b.get(i + 1).copied()) {
+            (true, b'/', Some(b'/')) => {
+                i = b[i..].iter().position(|&x| x == b'\n').map_or(n, |p| i + p);
+            }
+            (true, b'/', Some(b'*')) => {
+                let mut d = 1u32;
+                i += 2;
+                while i < n && d > 0 {
+                    match (b[i], b.get(i + 1)) {
+                        (b'/', Some(b'*')) => (d, i) = (d + 1, i + 2),
+                        (b'*', Some(b'/')) => (d, i) = (d - 1, i + 2),
+                        _ => i += 1,
                     }
                 }
             }
-            out.push(s);
-        } else {
-            i += 1;
+            (true, b'\'', Some(b'\\')) => {
+                i = b[i + 2..]
+                    .iter()
+                    .position(|&x| x == b'\'')
+                    .map_or(n, |p| i + 3 + p);
+            }
+            (true, b'\'', _) => {
+                let len = code[i + 1..].chars().next().map_or(0, char::len_utf8);
+                i += if len > 0 && b.get(i + 1 + len) == Some(&b'\'') {
+                    2 + len
+                } else {
+                    1
+                };
+            }
+            (_, b'"', _) => {
+                i += 1;
+                let (mut s, mut seg) = (String::new(), i);
+                while i < n {
+                    if b[i] == b'\\' {
+                        s.push_str(&code[seg..i]);
+                        i = (i + 1 + code[i + 1..].chars().next().map_or(0, char::len_utf8)).min(n);
+                        seg = i;
+                    } else if b[i] == b'"' {
+                        s.push_str(&code[seg..i]);
+                        i += 1;
+                        seg = i;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                s.push_str(&code[seg..i]);
+                out.push(s);
+            }
+            _ => i += 1,
         }
     }
     out
@@ -342,46 +511,163 @@ pub(crate) fn is_valid_feature_id(s: &str) -> bool {
         })
 }
 
-pub(crate) fn is_windows_absolute_path(token: &str) -> bool {
-    let b = token.as_bytes();
-    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
+pub(crate) fn is_diagnostic_id(s: &str) -> bool {
+    s.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'/'))
+        && (s.contains('-') || s.contains('/'))
+        && !s.starts_with(['-', '/'])
+        && !s.ends_with(['-', '/'])
+        && !s.split(['/', '-']).any(str::is_empty)
 }
 
-pub(crate) fn workspace_dep_names(root_manifest: &toml::Table) -> HashMap<String, String> {
-    root_manifest
+pub(crate) fn is_scoped_diagnostic_id(s: &str) -> bool {
+    is_diagnostic_id(s) && s.matches('/').count() == 1
+}
+
+pub(crate) fn local_abs_path(v: &str) -> Option<&str> {
+    path_fragments(v).find(|f| f.starts_with("file://") || looks_abs(f))
+}
+
+pub(crate) fn path_fragments(v: &str) -> impl Iterator<Item = &str> {
+    v.split(|c: char| c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '(' | ')' | '<' | '>'))
+        .map(|t| t.trim_matches([',', ';', ':', '.']))
+        .filter(|t| !t.is_empty())
+        .flat_map(|t| std::iter::once(t).chain(t.split('=').skip(1).filter(|f| !f.is_empty())))
+}
+
+pub(crate) fn looks_abs(t: &str) -> bool {
+    let b = t.as_bytes();
+    let win =
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+    !t.contains("://") && (t.starts_with('/') || t.starts_with("~/") || win)
+}
+
+pub(crate) struct CrateManifestInfo {
+    pub name: String,
+    pub direct_deps: Vec<String>,
+}
+
+pub(crate) fn collect_crate_manifest_info(root: &Path) -> Result<Vec<CrateManifestInfo>> {
+    let root_m: toml::Table = load_toml(&root.join("Cargo.toml"))?;
+    let ws = root_m
         .get("workspace")
-        .and_then(|w| w.get("dependencies"))
+        .context("workspace manifest has no [workspace]")?;
+    let ws_deps: HashMap<String, String> = ws
+        .get("dependencies")
         .and_then(toml::Value::as_table)
         .into_iter()
         .flatten()
-        .map(|(alias, val)| {
-            let real = val
+        .map(|(a, v)| {
+            let real = v
                 .as_table()
                 .and_then(|t| t.get("package"))
+                .and_then(toml::Value::as_str);
+            (a.clone(), real.map_or_else(|| a.clone(), str::to_owned))
+        })
+        .collect();
+    ws.get("members")
+        .and_then(toml::Value::as_array)
+        .context("workspace manifest has no members array")?
+        .iter()
+        .map(|val| {
+            let mp = root
+                .join(val.as_str().context("workspace member is not a string")?)
+                .join("Cargo.toml");
+            let m: toml::Table = load_toml(&mp)?;
+            let name = m
+                .get("package")
+                .and_then(|p| p.get("name"))
                 .and_then(toml::Value::as_str)
-                .map_or_else(|| alias.clone(), str::to_owned);
-            (alias.clone(), real)
+                .map(str::to_owned)
+                .with_context(|| format!("{} has no [package].name", mp.display()))?;
+            Ok(CrateManifestInfo {
+                name,
+                direct_deps: direct_dependency_names(&m, &ws_deps),
+            })
         })
         .collect()
 }
 
-pub(crate) fn resolved_dep_name(
-    key: &str,
-    value: &toml::Value,
-    workspace_deps: &HashMap<String, String>,
-) -> String {
-    let Some(t) = value.as_table() else {
-        return key.to_owned();
+pub(crate) fn direct_dependency_names(
+    manifest: &toml::Table,
+    ws_deps: &HashMap<String, String>,
+) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut collect = |parent: &toml::Table| {
+        for sec in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            if let Some(t) = parent.get(sec).and_then(toml::Value::as_table) {
+                names.extend(t.iter().map(|(k, v)| {
+                    let tb = v.as_table();
+                    tb.and_then(|t| t.get("package").and_then(toml::Value::as_str))
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            tb.filter(|t| {
+                                t.get("workspace").and_then(toml::Value::as_bool) == Some(true)
+                            })
+                            .and_then(|_| ws_deps.get(k).cloned())
+                        })
+                        .unwrap_or_else(|| k.clone())
+                }));
+            }
+        }
     };
-    if let Some(pkg) = t.get("package").and_then(toml::Value::as_str) {
-        return pkg.to_owned();
+    collect(manifest);
+    if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
+        targets
+            .values()
+            .filter_map(toml::Value::as_table)
+            .for_each(collect);
     }
-    if t.get("workspace").and_then(toml::Value::as_bool) == Some(true)
-        && let Some(real) = workspace_deps.get(key)
-    {
-        return real.clone();
+    names.sort();
+    names.dedup();
+    names
+}
+
+pub(crate) struct SourceLine<'a> {
+    pub path: &'a str,
+    pub line_no: usize,
+    pub text: &'a str,
+    pub in_test: bool,
+}
+
+pub(crate) fn scan_source_lines<'a>(path: &'a str, contents: &'a str) -> Vec<SourceLine<'a>> {
+    let test_file =
+        path.contains("/tests/") || path.ends_with("/tests.rs") || path.ends_with("_tests.rs");
+    let (mut out, mut pending, mut depth) = (Vec::new(), false, 0i32);
+    for (idx, text) in contents.lines().enumerate() {
+        let trimmed = text.trim();
+        let delta = text.matches('{').count() as i32 - text.matches('}').count() as i32;
+        let mut in_test = test_file || depth > 0;
+        if depth > 0 {
+            depth += delta;
+        } else {
+            let item = if trimmed.starts_with("#[cfg(test)]")
+                || (trimmed.starts_with("#[cfg(all(test,") && trimmed.contains("))]"))
+            {
+                pending = true;
+                trimmed
+                    .split_once(']')
+                    .map_or(trimmed, |(_, r)| r.trim_start())
+            } else {
+                trimmed
+            };
+            if pending && item.contains('{') {
+                (pending, depth, in_test) = (false, delta, true);
+            } else if item.ends_with(';') {
+                pending = false;
+            }
+        }
+        if !trimmed.starts_with("//") {
+            out.push(SourceLine {
+                path,
+                line_no: idx + 1,
+                text,
+                in_test,
+            });
+        }
     }
-    key.to_owned()
+    out
 }
 
 pub(crate) fn enforce_budget(

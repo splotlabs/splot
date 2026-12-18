@@ -3,13 +3,12 @@
 
 //! Local luma BD-rate (`cargo xtask bd-rate`).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context as _, Result, bail};
 
-use crate::util::{ensure_dir, read_bytes, write_bytes};
+use crate::util::{ensure_dir, os_args, read_bytes, run_checked, write_bytes};
 
 /// Options of `cargo xtask bd-rate`.
 #[derive(clap::Args, Debug)]
@@ -68,25 +67,21 @@ pub(crate) fn run_bd_rate(root: &Path, options: &BdRateOptions) -> Result<()> {
         let mut points = Vec::new();
         for &qp in &options.qps {
             let ivf = work.join(format!("{name}-q{qp}.ivf"));
-            let status = Command::new(binary)
-                .args(encode_args(is_splot, options, qp, &clip, &ivf))
-                .output()
-                .context("spawn encoder")?;
-            if !status.status.success() {
-                bail!(
-                    "{name} qp {qp} failed:\n{}",
-                    String::from_utf8_lossy(&status.stderr)
-                );
-            }
+            run_checked(
+                binary,
+                None,
+                &[],
+                encode_args(is_splot, options, qp, &clip, &ivf),
+            )
+            .with_context(|| format!("{name} qp {qp} failed"))?;
             let bytes = std::fs::metadata(&ivf)?.len();
-            let decoded = Command::new(&splot)
-                .args(["decode", "-o", "-"])
-                .arg(&ivf)
-                .output()
-                .context("spawn splot decode")?;
-            if !decoded.status.success() {
-                bail!("decode of {} failed", ivf.display());
-            }
+            let decoded = run_checked(
+                &splot,
+                None,
+                &[],
+                os_args(&["decode", "-o", "-"], &[ivf.as_os_str()]),
+            )
+            .with_context(|| format!("decode of {} failed", ivf.display()))?;
             let psnr = luma_psnr(&source, &y4m_luma(&decoded.stdout, options.frames)?)?;
             let kbits = bytes as f64 * 8.0 / 1000.0 / source.3.len() as f64;
             println!("{name:<6} qp {qp:>3}: {kbits:>9.2} kbit/frame  Y-PSNR {psnr:>6.2}");
@@ -127,10 +122,11 @@ fn encode_args(
 ) -> Vec<OsString> {
     let frames = options.frames.to_string();
     if is_splot {
+        let (preset, qp_s) = (options.preset.to_string(), qp.to_string());
         let mut args: Vec<OsString> = vec!["encode".into()];
         args.extend(options.encoder_args.iter().map(OsString::from));
-        args.extend(
-            [
+        args.extend(os_args(
+            &[
                 "--threads",
                 "1",
                 "--limit",
@@ -138,30 +134,27 @@ fn encode_args(
                 "--keyint",
                 if options.intra { "1" } else { "30" },
                 "--preset",
-                &options.preset.to_string(),
+                &preset,
                 "--qp",
-                &qp.to_string(),
+                &qp_s,
                 "-o",
-            ]
-            .map(OsString::from),
-        );
-        args.extend([ivf.into(), clip.into()]);
+            ],
+            &[ivf.as_os_str(), clip.as_os_str()],
+        ));
         args
     } else {
-        let mut args: Vec<OsString> = vec![clip.into(), "-o".into(), ivf.into()];
-        args.extend(
-            [
-                "--ivf".into(),
-                "-q".into(),
-                format!("--limit={frames}"),
-                "--end-usage=q".into(),
-                format!("--qp={qp}"),
-                format!("--cpu-used={}", options.cpu_used),
-                format!("--kf-max-dist={}", if options.intra { 0 } else { 30 }),
-                format!("--lag-in-frames={}", if options.intra { 0 } else { 16 }),
-            ]
-            .map(OsString::from),
+        let (lim, q, cpu, kf, lag) = (
+            format!("--limit={frames}"),
+            format!("--qp={qp}"),
+            format!("--cpu-used={}", options.cpu_used),
+            format!("--kf-max-dist={}", if options.intra { 0 } else { 30 }),
+            format!("--lag-in-frames={}", if options.intra { 0 } else { 16 }),
         );
+        let mut args = os_args(&[], &[clip.as_os_str(), OsStr::new("-o"), ivf.as_os_str()]);
+        args.extend(os_args(
+            &["--ivf", "-q", &lim, "--end-usage=q", &q, &cpu, &kf, &lag],
+            &[],
+        ));
         args
     }
 }

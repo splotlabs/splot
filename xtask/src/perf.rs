@@ -3,14 +3,14 @@
 
 //! Decode instruction-count gate (`cargo xtask perf --base <rev>`).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 
-use crate::util::{ensure_dir, run_git, write_bytes};
+use crate::util::{ensure_dir, os_args, run_checked, run_git, run_status, write_bytes};
 
 const STREAMS: [(&str, &str, u32); 5] = [
     ("DOTA2", "DOTA2_1920x1080_60_8bit_420_qp135_130f.ivf", 20),
@@ -64,29 +64,19 @@ pub(crate) fn dynamorio() -> Option<(PathBuf, PathBuf)> {
 /// Builds the counting client in `xtask/perf-client` against `home` and returns its library path.
 pub(crate) fn build_client(root: &Path, home: &Path, build: &Path) -> Result<PathBuf> {
     let dr_dir = format!("-DDynamoRIO_DIR={}", home.join("cmake").display());
-    for args in [
-        vec![
-            OsString::from("-S"),
-            root.join("xtask/perf-client").into(),
-            "-B".into(),
-            build.into(),
-            dr_dir.into(),
-            "-DCMAKE_BUILD_TYPE=Release".into(),
+    let cfg = os_args(
+        &["-S"],
+        &[
+            root.join("xtask/perf-client").as_os_str(),
+            OsStr::new("-B"),
+            build.as_os_str(),
+            OsStr::new(&dr_dir),
+            OsStr::new("-DCMAKE_BUILD_TYPE=Release"),
         ],
-        vec!["--build".into(), build.into()],
-    ] {
-        let out = Command::new("cmake")
-            .args(args)
-            .output()
-            .context("failed to run cmake for the perf client")?;
-        if !out.status.success() {
-            bail!(
-                "building perf client failed ({}):\n{}{}",
-                out.status,
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
+    );
+    let bld = os_args(&["--build"], &[build.as_os_str()]);
+    for args in [&cfg, &bld] {
+        run_checked("cmake", None, &[], args).context("building perf client failed")?;
     }
     Ok(build.join("libsplotinscount.so"))
 }
@@ -96,29 +86,23 @@ pub(crate) fn run_perf(root: &Path, options: &PerfOptions) -> Result<()> {
     let Some((home, drrun)) = dynamorio() else {
         bail!("perf needs Linux with DYNAMORIO_HOME set");
     };
-    let base_sha = run_git(
-        root,
-        &[
-            "rev-parse",
-            "--verify",
-            &format!("{}^{{commit}}", options.base),
-        ],
-    )?
-    .trim()
-    .to_owned();
-    let log = run_git(
+    let rev = format!("{}^{{commit}}", options.base);
+    let base_sha = run_git(root, &["rev-parse", "--verify", &rev])?
+        .trim()
+        .to_owned();
+    let range = format!("{base_sha}..HEAD");
+    let accepts: Vec<Accept> = run_git(
         root,
         &[
             "log",
             "--format=%(trailers:key=Perf-Accept,valueonly,unfold)",
-            &format!("{base_sha}..HEAD"),
+            &range,
         ],
-    )?;
-    let accepts: Vec<Accept> = log
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(parse_accept)
-        .collect::<Result<_>>()?;
+    )?
+    .lines()
+    .filter(|l| !l.trim().is_empty())
+    .map(parse_accept)
+    .collect::<Result<_>>()?;
     let streams = root.join(&options.streams);
     fetch_streams(root, &streams)?;
     let head = crate::conformance::build_splot_binary(root, true)?;
@@ -135,19 +119,21 @@ pub(crate) fn run_perf(root: &Path, options: &PerfOptions) -> Result<()> {
     let client = build_client(root, &home, &root.join("target/perf-client"))?;
     let mut rows = Vec::new();
     for (name, file, frames) in STREAMS {
-        let mut args: Vec<OsString> = [
-            "decode",
-            "--threads",
-            "1",
-            "--frame-delay",
-            "1",
-            "--output-format",
-            "null",
-            "--limit",
-        ]
-        .map(Into::into)
-        .into();
-        args.extend([frames.to_string().into(), streams.join(file).into()]);
+        let flim = frames.to_string();
+        let args = os_args(
+            &[
+                "decode",
+                "--threads",
+                "1",
+                "--frame-delay",
+                "1",
+                "--output-format",
+                "null",
+                "--limit",
+                &flim,
+            ],
+            &[streams.join(file).as_os_str()],
+        );
         let (base_runs, head_runs) = (
             measure_runs(&drrun, &client, &base, &args)?,
             measure_runs(&drrun, &client, &head, &args)?,
@@ -198,20 +184,18 @@ pub(crate) fn run_perf(root: &Path, options: &PerfOptions) -> Result<()> {
 
 fn fetch_streams(root: &Path, dir: &Path) -> Result<()> {
     ensure_dir(dir)?;
-    let mut cmd = Command::new("python3");
-    cmd.arg(root.join("scripts/check-external-vectors.py"))
-        .arg("ewouth-av2")
-        .arg(dir);
+    let mut args = os_args(
+        &[],
+        &[
+            root.join("scripts/check-external-vectors.py").as_os_str(),
+            OsStr::new("ewouth-av2"),
+            dir.as_os_str(),
+        ],
+    );
     for (_, file, _) in STREAMS {
-        cmd.args(["--fetch", file]);
+        args.extend([OsString::from("--fetch"), OsString::from(file)]);
     }
-    let status = cmd
-        .status()
-        .context("failed to run scripts/check-external-vectors.py")?;
-    if !status.success() {
-        bail!("fetching perf streams failed ({status})");
-    }
-    Ok(())
+    run_status("python3", &[], &args).context("fetching perf streams failed")
 }
 
 fn build_base(root: &Path, sha: &str) -> Result<PathBuf> {
@@ -220,17 +204,8 @@ fn build_base(root: &Path, sha: &str) -> Result<PathBuf> {
         run_git(&tree, &["checkout", "--quiet", "--force", "--detach", sha])?;
     } else {
         run_git(root, &["worktree", "prune"])?;
-        run_git(
-            root,
-            &[
-                "worktree",
-                "add",
-                "--quiet",
-                "--detach",
-                &tree.to_string_lossy(),
-                sha,
-            ],
-        )?;
+        let t = tree.to_string_lossy();
+        run_git(root, &["worktree", "add", "--quiet", "--detach", &t, sha])?;
     }
     crate::conformance::build_splot_binary(&tree, true)
 }

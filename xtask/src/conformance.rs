@@ -4,13 +4,14 @@
 //! Committed conformance-corpus runner (`cargo xtask conformance`).
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::util::{cargo_bin, load_toml, run_cmd};
+use crate::util::{cargo_bin, load_toml, run_checked, run_cmd};
 
 #[derive(Debug, Deserialize)]
 struct Manifest {
@@ -109,14 +110,7 @@ pub(crate) fn build_splot_binary(root: &Path, release: bool) -> Result<PathBuf> 
     if release {
         args.push("--release");
     }
-    let out = run_cmd(&cargo_bin(), Some(root), &[], &args)?;
-    if !out.status.success() {
-        bail!(
-            "`cargo build -p splot-cli` failed ({}): {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+    let out = run_checked(cargo_bin(), Some(root), &[], &args)?;
     for line in String::from_utf8(out.stdout)
         .context("non-UTF-8 cargo JSON")?
         .lines()
@@ -136,10 +130,14 @@ pub(crate) fn build_splot_binary(root: &Path, release: bool) -> Result<PathBuf> 
 
 fn validate_vector(splot: &Path, vector: &Path) -> Result<BTreeSet<String>> {
     let out = run_cmd(
-        &splot.to_string_lossy(),
+        splot,
         None,
         &[],
-        &["validate", "--json", &vector.to_string_lossy()],
+        [
+            OsStr::new("validate"),
+            OsStr::new("--json"),
+            vector.as_os_str(),
+        ],
     )?;
     let stdout = String::from_utf8(out.stdout).context("non-UTF-8 validate JSON")?;
     let v: Value =
