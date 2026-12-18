@@ -28,9 +28,6 @@ helpers! {
             luma_start_x: x, luma_end_x: x, luma_start_y: 0, luma_end_y: 0, luma_stripe_start_y: 0, luma_stripe_end_y: 0,
         }
     }
-    fn lr_filter(unit_col: usize) -> WienerNsLrUnitFilter {
-        WienerNsLrUnitFilter { plane: 0, unit_row: 0, unit_col, coeff_count: 18, coeffs: [0; 18] }
-    }
     fn surface_storage(s: &mut splot_recon::OwnedFrameRect<u8>) -> *const u8 {
         let rect = s.luma_rect();
         splot_recon::CurrentFrameSurface::OwnedRect(s).rect_rows(PlaneId::Y, rect).unwrap().next().unwrap().as_ptr()
@@ -93,6 +90,7 @@ test_fns! {
         assert_ws_alloc(&inter_tile_coeff_context_error(&TileCoeffStateError::Allocation(alloc_err())), "inter coefficient context state");
         assert_ws_alloc(&inter_tile_segment_id_error(&TileSegmentIdStateError::Allocation { source: alloc_err() }), "inter segment id state");
 
+        let lr_filter = |unit_col| WienerNsLrUnitFilter { plane: 0, unit_row: 0, unit_col, coeffs: [0; 18] };
         let mut tile = TileTraversalStorage { active_source_blocks: vec![lr_block(Some(0), 0)], unit_filters: vec![lr_filter(0)], ..Default::default() };
         let first = (tile.active_source_blocks.as_ptr(), tile.unit_filters.as_ptr());
         let mut frame = crate::filters::wienerns_lr::FrameFilterRecords::default();

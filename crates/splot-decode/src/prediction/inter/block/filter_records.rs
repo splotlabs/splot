@@ -46,9 +46,9 @@ inter_fns! {
         needs: FilterRecordNeeds, chroma_format: ChromaFormatIdc, residual_blocks: &[InterResidualBlock],
     ) -> Result<()> => {
         let ((row, col, size), qindex) = ((frontier.r, frontier.c, frontier.b_size), qindex as u16);
-        if !needs.deblock && residual.is_none() {
+        if residual.is_none() {
             if needs.tx_skip { tx_skip_records.push(WienerNsLrTxSkipTransformRecord::skipped_block(row as u16, col as u16, size)); }
-            return Ok(());
+            if !needs.deblock { return Ok(()); }
         }
         let (sub_x, sub_y) = chroma_format.subsampling();
         let chroma_ref = frontier.chroma_ref_geometry();
@@ -56,8 +56,6 @@ inter_fns! {
         let chroma_prediction = DeblockPredictionUnit::new(chroma_ref.row(), chroma_ref.col());
         let chroma_size = || get_plane_residual_size(chroma_ref.size(), 1, sub_x, sub_y).ok_or_else(super::residual::residual_geometry_error);
         let Some(residual) = residual else {
-            if needs.tx_skip { tx_skip_records.push(WienerNsLrTxSkipTransformRecord::skipped_block(row as u16, col as u16, size)); }
-            if !needs.deblock { return Ok(()); }
             record_skipped(deblock_blocks, luma_prediction, size, (false, false), (qindex, lossless, sub_pu_size))?;
             if frontier.has_chroma { record_skipped(chroma_deblock_blocks, chroma_prediction, chroma_size()?, (sub_x, sub_y), (qindex, lossless, sub_pu_size))?; }
             return Ok(());
@@ -76,10 +74,8 @@ inter_fns! {
                     block.coeffs.eob(),
                 ),
                 ReconPlaneId::U if needs.deblock => {
-                    if let Some(mut record) = crate::filters::wienerns_lr::chroma_transform_deblock_block(usize::from(block.x), usize::from(block.y), usize::from(block.tx_size), Some(tx), (u32::from(sub_x), u32::from(sub_y)), qindex, lossless) {
-                        record.prediction = chroma_prediction;
-                        record.sub_pu_size = sub_pu_size;
-                        chroma_deblock_blocks.push(record);
+                    if let Some(record) = crate::filters::wienerns_lr::chroma_transform_deblock_block(usize::from(block.x), usize::from(block.y), usize::from(block.tx_size), Some(tx), (u32::from(sub_x), u32::from(sub_y)), qindex, lossless) {
+                        chroma_deblock_blocks.push(DeblockBlock { prediction: chroma_prediction, sub_pu_size, ..record });
                     }
                 }
                 ReconPlaneId::V | ReconPlaneId::U => {}
@@ -125,19 +121,11 @@ mod tests {
         assert_eq!(records.len(), 1);
         let r = records[0];
         assert_eq!(
-            (
-                r.r,
-                r.c,
-                r.n4h,
-                r.n4w,
-                r.skip,
-                r.qindex,
-                r.prediction.base_r,
-                r.prediction.base_c,
-                r.sub_pu_size
-            ),
-            (128, 96, 32, 16, true, 200, 128, 96, sub_pu)
+            (r.r, r.c, r.n4h, r.n4w, r.skip, r.qindex),
+            (128, 96, 32, 16, true, 200)
         );
+        assert_eq!(r.prediction, DeblockPredictionUnit::new(128, 96));
+        assert_eq!(r.sub_pu_size, sub_pu);
     }
 
     #[test]

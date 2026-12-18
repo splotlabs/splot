@@ -25,7 +25,7 @@ helpers! {
 
     fn rec_pair(g: &mut NeighbourMvGrid, mvs: [MotionVector; 2], global_mv: [bool; 2]) {
         g.record_flags(8, 0, N4_32, N4_32, NeighbourFlagSyntax { is_inter: true, ref_frame0: 0, ref_frame1: Some(1), motion_mode: MotionMode::Simple, ..NON_INTER_FLAG_SYNTAX });
-        g.record_motion(8, 0, N4_32, N4_32, NeighbourMotionValues { mv: mvs, cwp_weight: CWP_EQUAL, stored_warp: None, global_mv, splat_warp: [None, None] });
+        g.record_motion(8, 0, N4_32, N4_32, NeighbourMotionValues { mv: mvs, cwp_weight: CWP_EQUAL, global_mv, splat_warp: [None, None] });
     }
 
     fn find_single(g: &NeighbourMvGrid, b: &MvBlockContext, gmv: MotionVector) -> MvStack {
