@@ -100,8 +100,8 @@ impl NeighbourFlags {
     }
 
     #[inline]
-    const fn with_byte7(self, byte7: u8) -> Self {
-        Self((self.0 & 0x00ff_ffff_ffff_ffff) | ((byte7 as u64) << 56))
+    fn mark_resolved(&mut self) {
+        self.0 |= u64::from(Self::RESOLVED) << 56;
     }
 
     pub(super) const fn is_inter(self) -> bool {
@@ -840,6 +840,15 @@ impl NeighbourMvGrid {
         }
     }
 
+    pub(crate) fn resolve_new_intra_leaves(&mut self) {
+        for leaf in self.planes.leaves.iter_mut().skip(1).rev() {
+            if leaf.is_resolved() {
+                break;
+            }
+            leaf.flags.mark_resolved();
+        }
+    }
+
     #[inline]
     pub(crate) fn record_zero_motion(&mut self, r: usize, c: usize, n4w: usize, n4h: usize) {
         let slot = self.cell_slot(r, c);
@@ -848,8 +857,7 @@ impl NeighbourMvGrid {
             && (record.base_r, record.base_c, record.bw4, record.bh4)
                 == (r as u16, c as u16, n4w as u8, n4h as u8)
         {
-            let b7 = record.flags.byte(7) | NeighbourFlags::RESOLVED;
-            record.flags = record.flags.with_byte7(b7);
+            record.flags.mark_resolved();
         }
     }
 

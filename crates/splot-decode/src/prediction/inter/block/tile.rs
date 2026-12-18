@@ -507,19 +507,24 @@ impl TileResolveState {
             temporal_context: &TemporalMvView<'_>, local_ibc_end: usize, row: &mut ReconRow, tile_offset: ByteOffset,
         ) -> Result<()> => {
             if row.superblocks.is_empty() { return Ok(()); }
-            let ibc_local = if local_ibc_end > 0 { self.ibc_local.ensure_active()? } else { None };
-            resolve_parsed_leaves(row, local_ibc_end, &mut MvResolutionState {
-                #[cfg(feature = "block-evidence")]
-                evidence: params.block_evidence.as_ref().and_then(|e| e.tile(row.tile)).filter(|e| e.wants_blocks()),
-                grid, ref_mv_bank: &mut self.ref_mv_bank, warp_param_bank: &mut self.warp_param_bank,
-                ibc_local, core,
-                temporal: frame_uses_temporal_mvs(core).then_some(temporal_context),
-                order_hints: temporal_context.order_hint_mv_context(),
-                drl_reorder: sequence_drl_reorder(sequence),
-                max_drl_bits_minus_1: params.max_drl_bits_minus_1,
-                frame_precision: params.frame_mv_precision(),
-                tile_offset, sb_h4: params.sb_h4, mi_rows: params.mi_rows, mi_cols: params.mi_cols,
-            })?;
+            if core.frame_is_intra == Some(true) && !params.allow_intrabc && row.slots.is_empty() {
+                if row.superblocks.iter().any(|sb| row.entries.get(sb.entries.clone()).is_none()) { return Err(invalid_inter_tile_scheduling_state()); }
+                grid.resolve_new_intra_leaves();
+            } else {
+                let ibc_local = if local_ibc_end > 0 { self.ibc_local.ensure_active()? } else { None };
+                resolve_parsed_leaves(row, local_ibc_end, &mut MvResolutionState {
+                    #[cfg(feature = "block-evidence")]
+                    evidence: params.block_evidence.as_ref().and_then(|e| e.tile(row.tile)).filter(|e| e.wants_blocks()),
+                    grid, ref_mv_bank: &mut self.ref_mv_bank, warp_param_bank: &mut self.warp_param_bank,
+                    ibc_local, core,
+                    temporal: frame_uses_temporal_mvs(core).then_some(temporal_context),
+                    order_hints: temporal_context.order_hint_mv_context(),
+                    drl_reorder: sequence_drl_reorder(sequence),
+                    max_drl_bits_minus_1: params.max_drl_bits_minus_1,
+                    frame_precision: params.frame_mv_precision(),
+                    tile_offset, sb_h4: params.sb_h4, mi_rows: params.mi_rows, mi_cols: params.mi_cols,
+                })?;
+            }
             if grid.window_violated() { return Err(invalid_inter_tile_scheduling_state()); }
             Ok(())
         };
