@@ -4,6 +4,7 @@
 //! Loop-restoration unit symbol reads for the partition walk.
 
 use core::ops::Range;
+use splot_recon::WIENER_NS_CHROMA_COEFFS;
 
 use super::cdf::{TileCdfSelector as S, TileCdfSubset};
 use super::lr_records::{
@@ -22,8 +23,6 @@ use crate::tile::block_context::plane_subsampling_idx;
 
 pub(super) const MI_SIZE: usize = 4;
 const LR_BANK_SIZE: usize = 4;
-const WIENER_NS_LUMA_COEFFS: usize = 16;
-pub(super) const WIENER_NS_CHROMA_COEFFS: usize = 18;
 const WIENER_NS_SHORT_COEFFS: usize = 6;
 const WIENER_NS_LUMA_SUBSETS: usize = 4;
 const WIENER_NS_CHROMA_SUBSETS: usize = 3;
@@ -47,7 +46,6 @@ const WIENER_NS_TAPS_MASK: [[u32; WIENER_NS_LUMA_SUBSETS]; 2] = [
 
 crate_getters! {
     const fn ovf(coordinate: &'static str, base: usize, offset: usize) -> ErrKind => ErrKind::CoordinateOverflow { coordinate, base, offset };
-    const fn coeff_count(plane: usize) -> usize => if plane > 0 { WIENER_NS_CHROMA_COEFFS } else { WIENER_NS_LUMA_COEFFS };
     fn read_lr_sym(cdfs: &mut TileCdfSubset, sel: S, symbols: &mut SymbolDecoder<'_>) -> Res<u8> => symbols.read_symbol_u16(cdfs.row_mut(sel)?).map(splot_core::symbol::Symbol::get).map_err(ErrKind::LoopRestorationSymbol);
     fn read_switchable_lr_unit(plane: usize, cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>) -> Res<R> {
         for (tool, rtype) in [R::None, R::PcWiener].into_iter().enumerate() {
@@ -164,52 +162,36 @@ pub(super) fn read_loop_restoration_for_call(
                         }
                         LrTool::Switchable => read_switchable_lr_unit(plane, cdfs, symbols)?,
                     };
-                    if matches!(tool, LrTool::WienerNs | LrTool::Switchable)
-                        && rtype == R::WienerNonsep
-                        && !filters_on
-                    {
+                    if !rtype.is_active() {
+                        continue;
+                    }
+                    let unit_filter_index = if rtype == R::WienerNonsep && !filters_on {
                         let coeffs = read_wiener_ns_unit_filter(
                             plane,
                             cdfs,
                             symbols,
                             &mut act.unit_filter_state,
                         )?;
-                        act.record_unit_filter(
-                            WienerNsLrUnitFilter {
-                                plane,
-                                unit_row,
-                                unit_col,
-                                coeff_count: coeff_count(plane),
-                                coeffs,
-                            },
-                            limits,
-                        )?;
-                    }
-                    if rtype.is_active() {
-                        let unit_filter_index = act
-                            .unit_filters
-                            .last()
-                            .filter(|f| {
-                                f.plane == plane && f.unit_row == unit_row && f.unit_col == unit_col
-                            })
-                            .map(|_| act.unit_filters.len() - 1);
-                        record_active_wiener_ns_source_blocks_for_unit(
-                            LrSourceBlockDerivation {
-                                restoration_type: rtype,
-                                plane,
-                                unit_size,
-                                unit_row,
-                                unit_col,
-                                unit_filter_index,
-                                frame,
-                                tile_bounds: tb,
-                                sub_x,
-                                sub_y,
-                            },
-                            limits,
-                            act,
-                        )?;
-                    }
+                        Some(act.record_unit_filter(plane, unit_row, unit_col, coeffs, limits)?)
+                    } else {
+                        None
+                    };
+                    record_active_wiener_ns_source_blocks_for_unit(
+                        LrSourceBlockDerivation {
+                            restoration_type: rtype,
+                            plane,
+                            unit_size,
+                            unit_row,
+                            unit_col,
+                            unit_filter_index,
+                            frame,
+                            tile_bounds: tb,
+                            sub_x,
+                            sub_y,
+                        },
+                        limits,
+                        act,
+                    )?;
                 }
             }
             Ok(())
@@ -368,7 +350,8 @@ pub(super) fn read_wiener_ns_unit_filter(
         subset = cadd("wiener_ns_subset", subset, 1)?;
     }
     let uv_sym = plane > 0 && subset > 0 && read_lr_sym(cdfs, S::WienerNsUvSym, symbols)? != 0;
-    let (pi, n_coeffs) = (usize::from(plane > 0), coeff_count(plane));
+    let pi = usize::from(plane > 0);
+    let n_coeffs = WienerNsLrUnitFilter::coeff_count(plane);
     let (mut coeffs, mut j) = ([0i16; WIENER_NS_CHROMA_COEFFS], 0usize);
     while j < n_coeffs {
         if (WIENER_NS_TAPS_MASK[pi][subset] >> j) & 1 != 0 {

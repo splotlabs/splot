@@ -1469,7 +1469,7 @@ fn scan_compound_mv_stack_probe(
     let candidate = if ref0 == block.ref_frame0 && ref1 == Some(ref_frame1) {
         CompoundMvCandidate {
             mvs: core::array::from_fn(|list| {
-                if grid.is_global_mv(leaf, list) {
+                if leaf.is_global_mv(list) {
                     state.global_mvs[list]
                 } else {
                     grid.sub_mv(leaf, list, (row, col))
@@ -1504,7 +1504,7 @@ fn scan_compound_mv_stack_probe(
         state.derived.add_spatial(
             block,
             [Some((ref0, sub_mvs[0])), ref1.map(|r| (r, sub_mvs[1]))],
-            [grid.is_global_mv(leaf, 0), grid.is_global_mv(leaf, 1)],
+            [leaf.is_global_mv(0), leaf.is_global_mv(1)],
             state.global_mvs,
             temporal,
         );
@@ -1655,7 +1655,7 @@ fn scan_mv_stack_probe(
     for list in 0..lists {
         let candidate_ref = flags.list_ref_frame(list);
         if candidate_ref == block.ref_frame0 {
-            let candidate_mv = if grid.is_global_mv(leaf, list) {
+            let candidate_mv = if leaf.is_global_mv(list) {
                 derived.global_mv()
             } else {
                 grid.sub_mv(leaf, list, (row, col))
@@ -1845,7 +1845,7 @@ fn warp_corner(
     }
     let corner_mv = if flags.ref_frame0() == block.ref_frame0 {
         if flags.is_warp() {
-            warp_motion_vector_at(grid.stored_warp(leaf)?, block, mv_row + 1, mv_col + 1)
+            warp_motion_vector_at(grid.splat(leaf, 0)?, block, mv_row + 1, mv_col + 1)
         } else {
             grid.sub_mv(leaf, 0, (mv_row, mv_col2))
         }
