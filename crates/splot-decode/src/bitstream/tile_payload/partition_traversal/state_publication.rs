@@ -53,7 +53,7 @@ pub fn publish_intra_leaf_state<E>(
     if tt != PartitionTreeType::ChromaPart {
         let facts = match leaf_mode.luma {
             Some(facts) => Some(facts),
-            None if leaf_mode.is_intrabc() => Some(IntraFacts::intrabc()),
+            None if leaf_mode.is_intrabc() => Some(IntraFacts::NONE),
             None if frame.frame_is_intra => {
                 return Err(GeneralIntraTreeWalkError::Traversal(
                     TilePartitionTraversalError::MissingIntraLumaModeState {
@@ -68,7 +68,7 @@ pub fn publish_intra_leaf_state<E>(
             intra_facts.grid_mut().record_block(
                 (call.r(), call.c()),
                 (sub_size.num_4x4_wide(), sub_size.num_4x4_high()),
-                facts,
+                Some(facts.collocated()),
             );
         }
         mi_size_state

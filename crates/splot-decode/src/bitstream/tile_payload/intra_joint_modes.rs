@@ -209,14 +209,16 @@ pub_structs! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct IntraFacts {
         pub(super) palette: Option<NonZeroU32>, joint_mode: IntraJointMode,
-        y_mode: IntraYMode, angle_delta_y: i8, bits: u8,
+        mode: Option<TileIntraYModeFacts>, bits: u8,
     }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct CollocatedLuma { mode: Option<TileIntraYModeFacts>, fsc: bool }
     #[derive(Clone, Copy)]
     pub struct IntraNeighbours {
         joint: [IntraJointMode; 2], npos_any: u8, npos_both: u8, above_left_bits: [u8; 2],
     }
     #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct TileIntraFactsState { grid: MiGrid<IntraFacts> }
+    pub struct TileIntraFactsState { grid: MiGrid<Option<CollocatedLuma>> }
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub struct TileSegmentIdState { grid: MiGrid<u8>, predicted: MiGrid<u8> }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -240,7 +242,6 @@ impl LumaPalette {
 }
 
 impl IntraFacts {
-    const HAS_Y_MODE: u8 = 1;
     const SMOOTH: u8 = 1 << 1;
     const FSC: u8 = 1 << 2;
     const DIP: u8 = 1 << 3;
@@ -250,8 +251,7 @@ impl IntraFacts {
     pub(crate) const NONE: Self = Self {
         palette: None,
         joint_mode: IntraJointMode::DC,
-        y_mode: IntraYMode::Dc,
-        angle_delta_y: 0,
+        mode: None,
         bits: 0,
     };
     pub(super) const ABSENT: Self = Self {
@@ -270,10 +270,11 @@ impl IntraFacts {
         Self {
             palette: None,
             joint_mode,
-            y_mode,
-            angle_delta_y,
-            bits: Self::HAS_Y_MODE
-                | f(y_mode.is_smooth(), Self::SMOOTH)
+            mode: Some(TileIntraYModeFacts {
+                y_mode,
+                angle_delta_y,
+            }),
+            bits: f(y_mode.is_smooth(), Self::SMOOTH)
                 | f(fsc_mode != 0, Self::FSC)
                 | f(mrl.is_active(), Self::MRL)
                 | f(mrl.is_secondary(), Self::MRL_SECONDARY),
@@ -281,8 +282,7 @@ impl IntraFacts {
     }
     crate_getters! {
         #[must_use] pub(crate) const fn with_dip(self, use_dip: bool) -> Self => Self { bits: self.bits & !Self::DIP | if use_dip { Self::DIP } else { 0 }, ..self };
-        pub(crate) const fn intrabc() -> Self => Self { bits: Self::HAS_Y_MODE, ..Self::NONE };
-        pub(crate) const fn y_mode_facts(self) -> Option<TileIntraYModeFacts> => if self.bits & Self::HAS_Y_MODE == 0 { None } else { Some(TileIntraYModeFacts { y_mode: self.y_mode, angle_delta_y: self.angle_delta_y }) };
+        pub(crate) fn collocated(self) -> CollocatedLuma => CollocatedLuma { mode: self.mode, fsc: self.bits & Self::FSC != 0 };
     }
 }
 
@@ -329,29 +329,20 @@ impl TileIntraFactsState {
         cols: Range<usize>,
         sb_size4: usize,
     ) -> Result<Self, TileIntraFactsStateError> {
-        let pre = if sb_size4 == 0 {
-            Err(TileIntraFactsStateError::EmptySuperblockSize)
-        } else {
-            Ok(())
-        };
-        Ok(Self {
-            grid: mi_grid_new_for_tile!(
-                TileIntraFactsStateError,
-                IntraFacts::NONE,
-                rows,
-                cols,
-                sb_size4,
-                pre
-            )?,
-        })
+        let pre = (sb_size4 != 0)
+            .then_some(())
+            .ok_or(TileIntraFactsStateError::EmptySuperblockSize);
+        let grid =
+            mi_grid_new_for_tile!(TileIntraFactsStateError, None, rows, cols, sb_size4, pre)?;
+        Ok(Self { grid })
     }
     pub_getters! {
-        "Whether the leaf at `(r, c)` uses FSC." fn uses_fsc_at(&self, r: usize, c: usize) -> bool => self.grid.cell(r, c).is_some_and(|f| f.bits & IntraFacts::FSC != 0);
-        "Mutable backing MI grid." fn grid_mut(&mut self) -> &mut MiGrid<IntraFacts> => &mut self.grid;
+        "Whether the leaf at `(r, c)` uses FSC." fn uses_fsc_at(&self, r: usize, c: usize) -> bool => self.grid.cell(r, c).flatten().is_some_and(|f| f.fsc);
+        "Mutable backing MI grid." fn grid_mut(&mut self) -> &mut MiGrid<Option<CollocatedLuma>> => &mut self.grid;
     }
     crate_getters! {
-        pub(crate) fn disabled() -> Self => Self { grid: MiGrid::empty(IntraFacts::NONE) };
-        pub(crate) fn y_mode_facts_at(&self, r: usize, c: usize) -> Option<TileIntraYModeFacts> => self.grid.cell(r, c).and_then(IntraFacts::y_mode_facts);
+        pub(crate) fn disabled() -> Self => Self { grid: MiGrid::empty(None) };
+        pub(crate) fn y_mode_facts_at(&self, r: usize, c: usize) -> Option<TileIntraYModeFacts> => Some(self.grid.cell(r, c)??.mode.unwrap_or(TileIntraYModeFacts { y_mode: IntraYMode::Dc, angle_delta_y: 0 }));
         pub(crate) fn window_violated(&self) -> bool => self.grid.window_violated();
         pub(crate) fn recycle(self) => recycle_pooled_vec(self.grid.into_cells());
     }

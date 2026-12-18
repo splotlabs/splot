@@ -26,7 +26,9 @@ use splot_decode::codec_shared::tile_payload::cdf::coeff_context::CoeffBaseSelec
 use splot_decode::codec_shared::tile_payload::cdf::{
     CoeffBaseRow, CoeffCdfSelector, TileCdfSelector, TileCdfSubset,
 };
-use splot_decode::codec_shared::tile_payload::intra_joint_modes::{IntraFacts, LumaPalette};
+use splot_decode::codec_shared::tile_payload::intra_joint_modes::{
+    CollocatedLuma, IntraFacts, LumaPalette,
+};
 
 const BLOCK_DECODED_MAX_PLANES: usize = 3;
 
@@ -290,6 +292,7 @@ const STALE: EncoderSyntaxError =
 struct Cells {
     bytes: Vec<u8>,
     intra_facts: Vec<IntraFacts>,
+    collocated: Vec<Option<CollocatedLuma>>,
 }
 
 /// One direction of a cell copy: into a [`Cells`] list or back out of one.
@@ -298,11 +301,7 @@ enum Pass<'a, T> {
     Restore(&'a [T], bool),
 }
 
-impl<'a, T: Copy> Pass<'a, T> {
-    fn new(save: Option<&'a mut Vec<T>>, saved: &'a [T]) -> Self {
-        save.map_or(Self::Restore(saved, true), Self::Save)
-    }
-
+impl<T: Copy> Pass<'_, T> {
     fn visit(&mut self, cells: &mut [T]) {
         match self {
             Self::Save(store) => store.extend_from_slice(cells),
@@ -515,9 +514,18 @@ impl IntraTileSyntax {
         save: Option<&mut Cells>,
         saved: &Cells,
     ) -> bool {
-        let (bytes, intra_facts) = save.map(|c| (&mut c.bytes, &mut c.intra_facts)).unzip();
-        let mut bytes = Pass::new(bytes, &saved.bytes);
-        let mut intra_facts = Pass::new(intra_facts, &saved.intra_facts);
+        let (mut bytes, mut intra_facts, mut collocated) = match save {
+            Some(c) => (
+                Pass::Save(&mut c.bytes),
+                Pass::Save(&mut c.intra_facts),
+                Pass::Save(&mut c.collocated),
+            ),
+            None => (
+                Pass::Restore(&saved.bytes, true),
+                Pass::Restore(&saved.intra_facts, true),
+                Pass::Restore(&saved.collocated, true),
+            ),
+        };
         self.mi_sizes.visit_region(
             rows.clone(),
             cols,
@@ -528,13 +536,13 @@ impl IntraTileSyntax {
             .visit_region(rows, cols, self.subsampling(), |c| bytes.visit(c));
         self.intra_facts
             .grid_mut()
-            .visit_cells(rows.clone(), cols, |c| intra_facts.visit(c));
+            .visit_cells(rows.clone(), cols, |c| collocated.visit(c));
         if let Some(segments) = &mut self.segments {
             segments
                 .ids
                 .visit_cells(rows.clone(), cols, |c| bytes.visit(c));
         }
-        bytes.done() && intra_facts.done()
+        bytes.done() && intra_facts.done() && collocated.done()
     }
 
     #[cfg(debug_assertions)]

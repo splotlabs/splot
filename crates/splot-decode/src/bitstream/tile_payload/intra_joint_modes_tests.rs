@@ -32,18 +32,15 @@ fn intra_facts_and_segment_id_state() {
     }
 
     let mut st = TileIntraFactsState::new_for_tile(0..4, 0..4, WHOLE_TILE).unwrap();
+    let dc = IntraJointMode::DC;
     let mk = |d, fsc| {
-        IntraFacts::luma(
-            IntraJointMode::DC,
-            IntraYMode::Dc,
-            d,
-            fsc,
-            MrlSelection::Disabled,
-        )
+        let facts = IntraFacts::luma(dc, IntraYMode::Dc, d, fsc, MrlSelection::Disabled);
+        Some(facts.collocated())
     };
+    assert_ne!(mk(0, 0), Some(IntraFacts::NONE.collocated()));
     st.grid_mut().record_block((2, 2), (16, 16), mk(-3, 0));
     st.grid_mut()
-        .record_block((0, 2), (1, 1), IntraFacts::intrabc());
+        .record_block((0, 2), (1, 1), Some(IntraFacts::NONE.collocated()));
     let exp = Some(TileIntraYModeFacts {
         y_mode: IntraYMode::Dc,
         angle_delta_y: -3,
