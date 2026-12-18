@@ -15,7 +15,7 @@ use splot_decode::codec_shared::tile::block_context::{BlockCtx, FrameTileCtx};
 use splot_decode::codec_shared::tile_payload::{
     CoeffBlock, GeneralIntraResidualError, IntraIstSyntax, LumaCoeffBlock,
     LumaTransformTypeContext, LumaTxPartition, PositionedLumaCoeffBlock, TileBlockDecodedState,
-    luma_partition_record_fills_block, luma_transform_record_starts_in_frame,
+    TransformTool, luma_partition_record_fills_block, luma_transform_record_starts_in_frame,
     luma_transform_records_for_partition,
 };
 
@@ -95,11 +95,13 @@ impl GeneralIntraResidualPlan {
     ) -> core::result::Result<(), GeneralIntraResidualError> {
         let (plane, coeffs) = self.unit_coeffs(
             (index, quant, eob),
-            LumaCoeffBlock {
-                intra_ist,
+            LumaCoeffBlock::new(
+                plane_tx_type,
+                lossless,
                 use_tcq,
-                ..LumaCoeffBlock::empty(plane_tx_type, lossless)
-            },
+                false,
+                intra_ist.map_or(TransformTool::None, TransformTool::Ist),
+            ),
         )?;
         let mut ctx = ReconStep {
             backend,
@@ -131,17 +133,17 @@ impl GeneralIntraResidualPlan {
         intra_edge: IntraEdgeCtx,
         luma_context: LumaTransformTypeContext,
     ) -> core::result::Result<(), GeneralIntraResidualError> {
-        let block = |unit, cctx_type| {
+        let block = |unit, tool| {
             self.unit_coeffs(
                 unit,
                 LumaCoeffBlock {
-                    cctx_type,
+                    tool,
                     ..LumaCoeffBlock::empty(plane_tx_type, false)
                 },
             )
         };
-        let (u_plane, u_coeffs) = block(u, Some(cctx_type as u8))?;
-        let (_, v_coeffs) = block(v, None)?;
+        let (u_plane, u_coeffs) = block(u, TransformTool::Cctx(cctx_type as u8))?;
+        let (_, v_coeffs) = block(v, TransformTool::None)?;
         let mut ctx = ReconStep {
             backend,
             frame: self.frame,
