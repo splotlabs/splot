@@ -775,11 +775,10 @@ inter_fns! {
     ) -> Result<()> => {
         let (blocks, filters) = (&mut frame.lr_source_blocks, &mut frame.lr_unit_filters);
         let (tile_blocks, tile_filters) = (&mut tile.active_source_blocks, &mut tile.unit_filters);
-        let filter_base = filters.len();
-        for block in tile_blocks.iter() {
-            if let Some(index) = block.unit_filter_index && index >= tile_filters.len() {
-                return Err(DecodeHeaderStateError::InvalidLoopRestorationFilterState.into());
-            }
+        let invalid = || DecodeHeaderStateError::InvalidLoopRestorationFilterState;
+        let filter_base = u32::try_from(filters.len()).map_err(|_| invalid())?;
+        for index in tile_blocks.iter().filter_map(|b| b.unit_filter_index) {
+            if index as usize >= tile_filters.len() || filter_base.checked_add(index).is_none() { return Err(invalid().into()); }
         }
         if blocks.is_empty() && filters.is_empty() {
             core::mem::swap(blocks, tile_blocks);

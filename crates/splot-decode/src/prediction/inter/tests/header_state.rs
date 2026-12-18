@@ -711,7 +711,7 @@ test_fns! {
                         let shift = usize::from(plane != 0);
                         let (x, y) = ((c * 4) >> shift, (row * 4 - 8) >> shift);
                         let covers = |b: &WienerNsLrSourceBlock| {
-                            b.plane == plane && b.restoration_type == expected_unit && b.tile_mi_row_end > row
+                            b.plane == plane && b.restoration_type == expected_unit && usize::from(b.tile_mi_row_end) > row
                                 && (b.x..b.x + b.width).contains(&x) && (b.y..b.y + b.height).contains(&y)
                         };
                         if audit.pre_bru_blocks.iter().any(covers) {
