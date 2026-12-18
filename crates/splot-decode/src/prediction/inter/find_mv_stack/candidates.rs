@@ -173,15 +173,11 @@ impl CompoundMvStack {
     pub(crate) fn from_candidates(candidates: Vec<CompoundMvCandidate>) -> Self {
         let mut stack = Self::new();
         for CompoundMvCandidate { mvs, cwp_weight } in candidates {
-            let offsets = [0; 2];
-            stack.merge(
-                mvs,
-                0,
-                CandidateSource {
-                    offsets,
-                    cwp_weight,
-                },
-            );
+            let source = CandidateSource {
+                offsets: [0; 2],
+                cwp_weight,
+            };
+            stack.place(stack.len, mvs, 0, source);
         }
         stack
     }
