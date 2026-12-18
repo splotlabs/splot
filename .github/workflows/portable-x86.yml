@@ -30,10 +30,6 @@ jobs:
           sudo apt-get install -y --no-install-recommends qemu-user
 
       - uses: $/.github/actions/setup-rust
-        with:
-          scope: downstream-x86
-          incremental: "true"
-          save: "true"
 
       - name: Build a standalone Rust consumer with the default CPU baseline
         run: |
