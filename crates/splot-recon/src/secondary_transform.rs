@@ -15,7 +15,7 @@ use splot_tables::tables::secondary_transform::{IST_4X4_KERNEL, IST_8X8_KERNEL, 
 
 use crate::coefficient_scan::TransformClass;
 use crate::error::len_err;
-use crate::{BitDepth, KernelSelection, ReconError, Result};
+use crate::{BitDepth, KernelSelection, Result};
 
 const IST_4X4_HEIGHT: usize = 8;
 const IST_4X4_WIDTH: usize = 16;
@@ -92,9 +92,7 @@ pub fn secondary_transform_layout(
     } else {
         (IST_4X4_WIDTH, 2, 4)
     };
-    let invalid = || ReconError::InvalidParameter {
-        context: "SecondaryTransformInvalidParams",
-    };
+    let invalid = || crate::error::param_err("SecondaryTransformInvalidParams");
     let mut inputs = [0u16; IST_8X8_HEIGHT];
     inputs[..n].copy_from_slice(&scan[..n]); // splot-copy-ok: primary scan prefix of secondary transform inputs
     let mut outputs = [0u16; IST_8X8_WIDTH];
@@ -183,9 +181,7 @@ pub(crate) fn secondary_inverse_transform_quant_with(
         SecondaryOutput::Full(dst) => (dst.len(), *params, dst),
         SecondaryOutput::Rows8(rows) => {
             if params.w < 16 {
-                return Err(ReconError::InvalidParameter {
-                    context: "SecondaryTransformInvalidShape",
-                });
+                return Err(crate::error::param_err("SecondaryTransformInvalidShape"));
             }
             (
                 params.w.wrapping_mul(params.h),
@@ -353,9 +349,7 @@ fn dequantized_inputs_with(
     }
     let dq_denom = dq_denom.max(1);
     if !dq_denom.is_power_of_two() {
-        return Err(ReconError::InvalidParameter {
-            context: "InvalidDequantDenominator",
-        });
+        return Err(crate::error::param_err("InvalidDequantDenominator"));
     }
     let shift = dq_denom.trailing_zeros();
     splot_core::with_simd!(backend, simd => {
@@ -380,9 +374,7 @@ fn validated(
         ..
     } = *params;
     if !is_valid_side(w) || !is_valid_side(h) {
-        return Err(ReconError::InvalidParameter {
-            context: "SecondaryTransformInvalidShape",
-        });
+        return Err(crate::error::param_err("SecondaryTransformInvalidShape"));
     }
     let (set_size, kernel_height) = if w >= 8 && h >= 8 {
         (IST_SET_SIZE_8X8, IST_8X8_HEIGHT)
@@ -390,9 +382,7 @@ fn validated(
         (IST_SET_SIZE_4X4, IST_4X4_HEIGHT)
     };
     if n == 0 || n > kernel_height || kernel >= set_size || !(1..STX_TYPES).contains(&sec_tx_type) {
-        return Err(ReconError::InvalidParameter {
-            context: "SecondaryTransformInvalidParams",
-        });
+        return Err(crate::error::param_err("SecondaryTransformInvalidParams"));
     }
     let scan = crate::coefficient_scan_slice(w, h, primary_scan_class)?;
     if len != w * h || coded > len {
@@ -698,6 +688,7 @@ mod reference;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ReconError;
     use crate::coefficient_scan::coefficient_scan_order;
 
     fn mk(

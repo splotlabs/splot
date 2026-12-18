@@ -159,16 +159,14 @@ fn uncodable_levels_are_refused() {
 
 /// A 72x40 panning stream at preset 6 (mini-GOPs of 8, filters on).
 fn level_stream(
-    (chroma, bit_depth): (PixelFormat, BitDepth),
+    format: (PixelFormat, BitDepth),
     (index, tier): (Option<u8>, Tier),
     threads: usize,
 ) -> (Vec<Vec<u8>>, Vec<u8>) {
-    let mut config = config(72, 40, bit_depth, 6, 150);
-    config.chroma = chroma;
-    config.level = index.map(LevelIdx::from_bits);
-    config.tier = Some(tier);
-    config.threads = splot_parallel::ThreadCount::from(threads);
-    encode_frames(&config, (0..9).map(|index| panning_frame(&config, index)))
+    panning_p6_stream(format, 9, threads, |cfg| {
+        cfg.level = index.map(LevelIdx::from_bits);
+        cfg.tier = Some(tier);
+    })
 }
 
 /// The level and tier of every sequence header in `units`, the payloads of

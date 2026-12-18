@@ -277,41 +277,22 @@ impl ValidatorContext {
 fn report_structure(facts: &[StructureFact], end_of_stream: bool, rep: &mut Rep) {
     use StructureKind as K;
     for &StructureFact { offset: off, kind } in facts {
-        match kind {
-            K::MissingCodedFrame if end_of_stream => {
-                emit_warn!(rep, off, "frame-unit/missing-coded-frame", "7.3.3"; "a coded frame unit's head OBUs (content-interpretation / multi-frame-header / pre-frame) are not followed by a coded frame before the end of the bitstream; every coded frame unit must contain exactly one coded frame (the stream may be truncated)");
-            }
-            K::MissingCodedFrame => {
-                emit_err!(rep, off, "frame-unit/missing-coded-frame", "7.3.3"; "a coded frame unit's head OBUs (content-interpretation / multi-frame-header / pre-frame) are not followed by a coded frame before the temporal unit ends; every coded frame unit must contain exactly one coded frame");
-            }
-            K::ContentInterpretationAfterFirstUnit => {
-                emit_err!(rep, off, "frame-unit/ci-not-in-first-frame-unit", "7.3.8.10"; "OBU_CONTENT_INTERPRETATION appears outside the first coded frame unit of its embedded layer in the temporal unit");
-            }
-            K::RepeatedContentInterpretation => {
-                emit_err!(rep, off, "frame-unit/duplicate-content-interpretation", "7.3.3"; "a coded frame unit carries more than one OBU_CONTENT_INTERPRETATION (zero or one permitted)");
-            }
-            K::LateContentInterpretation => {
-                emit_err!(rep, off, "frame-unit/region-order", "7.3.3"; "OBU_CONTENT_INTERPRETATION must precede the multi-frame-header, pre-frame, and coded-frame regions of its coded frame unit");
-            }
-            K::LateMultiFrameHeader => {
-                emit_err!(rep, off, "frame-unit/region-order", "7.3.3"; "OBU_MULTI_FRAME_HEADER must precede the pre-frame and coded-frame regions of its coded frame unit");
-            }
-            K::EarlySuffixMetadata => {
-                emit_err!(rep, off, "frame-unit/suffix-metadata-before-coded-frame", "7.3.3"; "suffix metadata (metadata_is_suffix == 1) appears before the coded frame of its coded frame unit");
-            }
-            K::MissingFirstTileGroup => {
-                emit_err!(rep, off, "frame-unit/first-tile-group-flag", "7.3.3"; "the first tile OBU of a coded frame must have is_first_tile_group == 1");
-            }
-            K::ExtraObuAfterShowExistingFrame => {
-                emit_err!(rep, off, "frame-unit/sef-single-obu", "7.3.3"; "a SEF coded frame must consist of exactly one OBU; a non-SEF frame OBU follows the SEF in the same coded frame unit");
-            }
-            K::MixedFrameTypes { first, found } => {
-                emit_err!(rep, off, "frame-unit/mixed-coded-frame-types", "7.3.3"; "the OBUs of a coded frame must all share one obu_type; {} follows {}", found.spec_name(), first.spec_name());
-            }
-            K::RepeatedBufferRemovalTiming => {
-                emit_err!(rep, off, "frame-unit/buffer-removal-timing-multiplicity", "7.3.4"; "a coded non-output frame unit carries more than one OBU_BUFFER_REMOVAL_TIMING (zero or one permitted; an output frame unit permits more)");
-            }
-            _ => {}
+        if kind == K::MissingCodedFrame && end_of_stream {
+            emit_warn!(rep, off, "frame-unit/missing-coded-frame", "7.3.3"; "a coded frame unit's head OBUs (content-interpretation / multi-frame-header / pre-frame) are not followed by a coded frame before the end of the bitstream; every coded frame unit must contain exactly one coded frame (the stream may be truncated)");
+            continue;
+        }
+        match_err! { kind => rep, off;
+            K::MissingCodedFrame => "frame-unit/missing-coded-frame", "7.3.3", ("a coded frame unit's head OBUs (content-interpretation / multi-frame-header / pre-frame) are not followed by a coded frame before the temporal unit ends; every coded frame unit must contain exactly one coded frame");
+            K::ContentInterpretationAfterFirstUnit => "frame-unit/ci-not-in-first-frame-unit", "7.3.8.10", ("OBU_CONTENT_INTERPRETATION appears outside the first coded frame unit of its embedded layer in the temporal unit");
+            K::RepeatedContentInterpretation => "frame-unit/duplicate-content-interpretation", "7.3.3", ("a coded frame unit carries more than one OBU_CONTENT_INTERPRETATION (zero or one permitted)");
+            K::LateContentInterpretation => "frame-unit/region-order", "7.3.3", ("OBU_CONTENT_INTERPRETATION must precede the multi-frame-header, pre-frame, and coded-frame regions of its coded frame unit");
+            K::LateMultiFrameHeader => "frame-unit/region-order", "7.3.3", ("OBU_MULTI_FRAME_HEADER must precede the pre-frame and coded-frame regions of its coded frame unit");
+            K::EarlySuffixMetadata => "frame-unit/suffix-metadata-before-coded-frame", "7.3.3", ("suffix metadata (metadata_is_suffix == 1) appears before the coded frame of its coded frame unit");
+            K::MissingFirstTileGroup => "frame-unit/first-tile-group-flag", "7.3.3", ("the first tile OBU of a coded frame must have is_first_tile_group == 1");
+            K::ExtraObuAfterShowExistingFrame => "frame-unit/sef-single-obu", "7.3.3", ("a SEF coded frame must consist of exactly one OBU; a non-SEF frame OBU follows the SEF in the same coded frame unit");
+            K::MixedFrameTypes { first, found } => "frame-unit/mixed-coded-frame-types", "7.3.3", ("the OBUs of a coded frame must all share one obu_type; {} follows {}", found.spec_name(), first.spec_name());
+            K::RepeatedBufferRemovalTiming => "frame-unit/buffer-removal-timing-multiplicity", "7.3.4", ("a coded non-output frame unit carries more than one OBU_BUFFER_REMOVAL_TIMING (zero or one permitted; an output frame unit permits more)");
+            _;
         }
     }
 }

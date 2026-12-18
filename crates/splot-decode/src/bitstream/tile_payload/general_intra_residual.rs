@@ -28,9 +28,8 @@ use super::cdf::{BlockCdfRows, TileCdfSelector as S};
 use super::coeff_loop::fsc_block::{CoeffFscBranchError, decode_fsc_transform_block};
 use super::coeff_loop::ordinary_pass::CoeffOrdinaryBranchError;
 use super::coeff_loop::ordinary_pass::geometry::{
-    CoeffOrdinaryBranchModeToTxfmBaseConfig, CoeffOrdinaryBranchTxSetBaseConfig,
-    CoeffOrdinaryTxSizeGeometryConfig, lossless_plane_tx_type, read_lossless_inter_plane_tx_type,
-    resolve_mode_to_txfm_plane_tx_type,
+    CoeffOrdinaryBranchTxSetBaseConfig, CoeffOrdinaryTxSizeGeometryConfig, lossless_plane_tx_type,
+    read_lossless_inter_plane_tx_type, resolve_mode_to_txfm_plane_tx_type,
 };
 use super::coeff_loop::transform_block::{
     CoeffTransformBlockInput, decode_ordinary_transform_block, scan_extent,
@@ -990,17 +989,7 @@ fn staged_transform_tool_plane_tx_type(
     if lossless {
         return Ok(lossless_plane_tx_type(geom, is_inter, b));
     }
-    let cfg = CoeffOrdinaryBranchModeToTxfmBaseConfig {
-        tx_set,
-        uv_mode: b.uv_mode,
-        angle_delta_uv: b.angle_delta_uv,
-        luma_tx_type: b.luma_tx_type,
-        chroma_inter_tx_type: b.chroma_inter_tx_type,
-        enable_chroma_dctonly: b.enable_chroma_dctonly,
-        parity_hiding: b.parity_hiding,
-        use_tcq: b.use_tcq,
-    };
-    resolve_mode_to_txfm_plane_tx_type(geom, is_inter, cfg)
+    resolve_mode_to_txfm_plane_tx_type(geom, is_inter, tx_set, b)
         .map_err(|source| E::StagedNonZeroPass { source })
 }
 
@@ -1325,23 +1314,16 @@ pub fn transform_set_from_flags(
 ) -> Res<usize> {
     let sqr = tx_size_table_usize(&TX_SIZE_SQR, "Tx_Size_Sqr", tx_size)?;
     let sqr_up = tx_size_table_usize(&TX_SIZE_SQR_UP, "Tx_Size_Sqr_Up", tx_size)?;
-    if sqr_up > TX_32X32 {
-        if sqr >= TX_32X32 {
+    if sqr_up > TX_32X32 || (sqr_up == TX_32X32 && sqr != TX_32X32) {
+        if sqr_up > TX_32X32 && sqr >= TX_32X32 {
             return Ok(TX_SET_DCTONLY);
         }
         let (tw, th) = tx_size_dimensions(tx_size)?;
-        return Ok(if tw > th {
-            TX_SET_WIDE_64
-        } else {
-            TX_SET_HIGH_64
-        });
-    }
-    if sqr_up == TX_32X32 && sqr != TX_32X32 {
-        let (tw, th) = tx_size_dimensions(tx_size)?;
-        return Ok(if tw > th {
-            TX_SET_WIDE_32
-        } else {
-            TX_SET_HIGH_32
+        return Ok(match (sqr_up > TX_32X32, tw > th) {
+            (true, true) => TX_SET_WIDE_64,
+            (true, false) => TX_SET_HIGH_64,
+            (false, true) => TX_SET_WIDE_32,
+            (false, false) => TX_SET_HIGH_32,
         });
     }
     if !is_inter && sqr_up == TX_32X32 {
@@ -1463,15 +1445,13 @@ pub fn inter_tx_type_symbols(
                 long_tx_set_shape(tx_set),
                 S::InterTxTypeLong { ctx, tx_size_sqr },
             );
-            for long_side in [1, 0] {
-                if shape.long_side_dct_is_forced && long_side == 0 {
-                    continue;
-                }
+            let start = usize::from(shape.long_side_dct_is_forced);
+            for long_side in [1, 0][..2 - start].iter().copied() {
                 for i in 0..arity(row) {
                     let steps = [(S::IsLongSideDct { is_inter: 1 }, long_side), (row, i)];
                     emit(
                         long_tx_type_from_index(shape, long_side, i),
-                        &steps[usize::from(shape.long_side_dct_is_forced)..],
+                        &steps[start..],
                     );
                 }
             }

@@ -21,15 +21,13 @@ const CASES: [(PixelFormat, BitDepth, u8); 5] = [
 
 /// A 72x40 panning stream at preset 6 (mini-GOPs, filters on).
 fn profile_stream(
-    (chroma, bit_depth): (PixelFormat, BitDepth),
+    format: (PixelFormat, BitDepth),
     profile: Option<u8>,
     threads: usize,
 ) -> (Vec<Vec<u8>>, Vec<u8>) {
-    let mut config = config(72, 40, bit_depth, 6, 150);
-    config.chroma = chroma;
-    config.profile = profile.map(ProfileIdc::from_bits);
-    config.threads = splot_parallel::ThreadCount::from(threads);
-    encode_frames(&config, (0..7).map(|index| panning_frame(&config, index)))
+    panning_p6_stream(format, 7, threads, |cfg| {
+        cfg.profile = profile.map(ProfileIdc::from_bits);
+    })
 }
 
 /// The `seq_profile_idc` of every sequence header in `units`, and the

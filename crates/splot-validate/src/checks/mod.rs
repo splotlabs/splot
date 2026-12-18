@@ -24,7 +24,8 @@ pub(crate) fn run_obu_checks(
 ) {
     let h = &obu.header;
     if h.obu_type.is_reserved() {
-        report.info(
+        report.push_at(
+            crate::diagnostic::Severity::Info,
             "obu-header/reserved-obu-type",
             "6.2.2",
             obu.offset,

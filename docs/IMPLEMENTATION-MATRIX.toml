@@ -9058,7 +9058,7 @@ module = "xtask/src/main.rs"
 change_id = "ci-pipeline-speedups"
 owner = "automation"
 risk = "low"
-notes = "CI relies on all-target clippy and tests to compile the workspace, without a separate build pass. GitHub CI disables incremental compilation and caches the pinned dupehound binary."
+notes = "CI relies on all-target clippy and tests to compile the workspace, without a separate build pass. Only decode-release enables incremental compilation. CI caches the pinned dupehound binary."
 
 [feature.status]
 mapped = "done"

@@ -301,18 +301,35 @@ mod tests {
         assert_eq!(write(&reparsed), bytes);
     }
 
-    fn push_until_deps(b: &mut Bits, mt: u32, mm: u32) {
-        tbits! { b; uvlc(0), f(0, 5), bit(0), f(0, 5), uvlc(0), uvlc(0), f(0, 3), bit(0), f(mt, 2), f(mm, 3) }
+    fn general_with_deps(mt: u32, mm: u32, tail: impl FnOnce(&mut Bits)) -> SequenceHeaderGeneral {
+        let mut b = Bits::default();
+        b.uvlc(0);
+        b.f(0, 5).bit(0).f(0, 5);
+        b.uvlc(0);
+        b.uvlc(0);
+        b.f(0, 3).bit(0).f(mt, 2).f(mm, 3);
         if mm > 0 {
-            b.f(mm, u32::BITS - mm.leading_zeros());
+            b.f(mm, mm.ilog2() + 1);
         }
-        tbits! { b; bit(0), f(3, 4), f(3, 4), f(15, 4), f(7, 4), raw("000") }
+        for (val, width) in [(0, 1), (3, 4), (3, 4), (15, 4), (7, 4), (0, 3)] {
+            b.f(val, width);
+        }
+        tail(&mut b);
+        parse(&b.into_bytes())
     }
 
     fn single_picture_fixture() -> Vec<u8> {
-        bits_bytes(
-            |b| tbits! { b; uvlc(0), f(0, 5), bit(1), f(0, 5), uvlc(0), uvlc(0), f(3, 4), f(3, 4), f(15, 4), f(7, 4), bit(0) },
-        )
+        let mut w = BitWriter::new();
+        w.write_uvlc(0).unwrap();
+        w.write_bits(0, 5).unwrap();
+        w.write_flag(true).unwrap();
+        w.write_bits(0, 5).unwrap();
+        w.write_uvlc(0).unwrap();
+        w.write_uvlc(0).unwrap();
+        for (val, width) in [(3, 4), (3, 4), (15, 4), (7, 4), (0, 1)] {
+            w.write_bits(val, width).unwrap();
+        }
+        w.into_bytes()
     }
 
     #[test]
@@ -361,10 +378,7 @@ mod tests {
             (1, 1, "01010", false, true, false),
             (1, 1, "0111001", false, true, true),
         ] {
-            let g = parse(&bits_bytes(|b| {
-                push_until_deps(b, mt, mm);
-                b.raw(bits);
-            }));
+            let g = general_with_deps(mt, mm, |b| b.raw(bits));
             assert_eq!(
                 (
                     g.mlayer_dependency_present_flag,
@@ -376,8 +390,7 @@ mod tests {
             assert_roundtrip(&g);
         }
 
-        let g_max = parse(&bits_bytes(|b| {
-            push_until_deps(b, 3, 7);
+        let g_max = general_with_deps(3, 7, |b| {
             b.bit(1);
             for curr in 1u32..=7 {
                 for r in (0..=curr).rev() {
@@ -392,7 +405,7 @@ mod tests {
                     }
                 }
             }
-        }));
+        });
         assert!(
             g_max.mlayer_dependency_present_flag && g_max.multi_tlayer_dependency_map_present_flag
         );
@@ -487,10 +500,9 @@ mod tests {
             )
         });
 
-        let mut g_ml = parse(&bits_bytes(|b| {
-            push_until_deps(b, 0, 2);
+        let mut g_ml = general_with_deps(0, 2, |b| {
             b.bit(0);
-        }));
+        });
         g_ml.mlayer_dependency_map =
             MLayerDependencyMap::default_for(EmbeddedLayerId::from_bits(1));
         check_err(&g_ml, |e| {
@@ -502,10 +514,9 @@ mod tests {
             )
         });
 
-        let base_non_sp = parse(&bits_bytes(|b| {
-            push_until_deps(b, 0, 0);
+        let base_non_sp = general_with_deps(0, 0, |b| {
             b.bit(0);
-        }));
+        });
         for num_units in [None, Some(0)] {
             let mut g = base_non_sp;
             g.decoder_model_info_present_flag = true;

@@ -3,10 +3,10 @@
 
 //! AV2 § 7.15.4 inverse-transform parameter derivations.
 
+use crate::Result;
 use crate::inverse_transform::InverseTransform1dType;
 use crate::inverse_transform_2d::InverseTransform2dDim;
 use crate::inverse_transform_2d_outer::DpcmDirection;
-use crate::{ReconError, Result};
 
 #[rustfmt::skip]
 const TRANSFORM_SHIFT: [(u8, u8); 25] = [
@@ -43,9 +43,7 @@ pub const fn tx_size_index(log2_width: u32, log2_height: u32) -> Result<usize> {
     if w < 5 && h < 5 {
         return Ok(TX_SIZE_BY_LOG2[w][h] as usize);
     }
-    Err(ReconError::InvalidParameter {
-        context: "tx_size_index",
-    })
+    Err(crate::error::param_err("tx_size_index"))
 }
 
 /// Selects the § 7.15.4.1 row or column 1D transform pass.
@@ -79,9 +77,7 @@ pub const fn get_transform_1d_type(
     use_ddt: bool,
 ) -> Result<InverseTransform2dDim> {
     if plane_tx_type >= TRANSFORM_1D_TYPE.len() {
-        return Err(ReconError::InvalidParameter {
-            context: "InvalidPlaneTxType",
-        });
+        return Err(crate::error::param_err("InvalidPlaneTxType"));
     }
     let dir = matches!(pass, TransformPass::Col) as usize;
     let base = TRANSFORM_1D_TYPE[plane_tx_type][dir];
@@ -113,6 +109,7 @@ pub const fn dpcm_direction(use_dpcm: bool, mode_is_v_pred: bool) -> Option<Dpcm
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ReconError;
     use InverseTransform1dType::{Adst, Dct, Ddtx, Fddt, Fdst};
     use InverseTransform2dDim::{Identity, Kernel};
 

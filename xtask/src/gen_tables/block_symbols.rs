@@ -5,6 +5,8 @@
 
 use anyhow::{Result, bail};
 
+use crate::util::{has_word, is_ident_byte};
+
 type DomainSpec = (&'static str, &'static str, Option<(&'static str, i32)>);
 const DOMAINS: &[DomainSpec] = &[
     (
@@ -26,10 +28,7 @@ const DOMAINS: &[DomainSpec] = &[
 
 /// Resolves supported symbolic table bodies into numeric bodies.
 pub(super) fn resolve_body(table_name: &str, body: &str) -> Result<Option<String>> {
-    let Some(&(_, seq, extra)) = DOMAINS
-        .iter()
-        .find(|d| d.0.split(' ').any(|t| t == table_name))
-    else {
+    let Some(&(_, seq, extra)) = DOMAINS.iter().find(|d| has_word(d.0, table_name)) else {
         return Ok(None);
     };
     let (bytes, mut out, mut i) = (body.as_bytes(), String::with_capacity(body.len()), 0);
@@ -37,7 +36,7 @@ pub(super) fn resolve_body(table_name: &str, body: &str) -> Result<Option<String
         let b = bytes[i];
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
                 i += 1;
             }
             let sym = &body[start..i];

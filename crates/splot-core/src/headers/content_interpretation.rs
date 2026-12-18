@@ -210,12 +210,15 @@ pub(crate) fn parse_content_interpretation_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
 ) -> Result<ContentInterpretation> {
     sr.in_struct("content_interpretation_obu", Some("5.15"), |sr| {
-        let scan_type_idc = ScanTypeIdc::from_bits(sr.read_bits_u8("ci_scan_type_idc", 2)?);
-        let color_present = sr.read_flag("ci_color_description_present_flag")?;
-        let chroma_present = sr.read_flag("ci_chroma_sample_position_present_flag")?;
-        let ar_present = sr.read_flag("ci_aspect_ratio_info_present_flag")?;
-        let timing_present = sr.read_flag("ci_timing_info_present_flag")?;
-        let reserved_2bit = sr.read_bits_u8("ci_reserved_2bit", 2)?;
+        sr_lets! { sr;
+            u8(2) scan = "ci_scan_type_idc",
+            flag color_present = "ci_color_description_present_flag",
+            flag chroma_present = "ci_chroma_sample_position_present_flag",
+            flag ar_present = "ci_aspect_ratio_info_present_flag",
+            flag timing_present = "ci_timing_info_present_flag",
+            u8(2) reserved_2bit = "ci_reserved_2bit",
+        }
+        let scan_type_idc = ScanTypeIdc::from_bits(scan);
         let color_description = if color_present {
             let idc = sr.read_rg("ci_color_description_idc", 2)?;
             let primaries = sr

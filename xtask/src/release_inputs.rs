@@ -10,7 +10,7 @@ use std::path::Path;
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::util::{cargo_bin, load_toml, read_bytes, run_cmd, sha256_hex, write_bytes};
+use crate::util::{cargo_bin, load_toml, read_bytes, run_checked, sha256_hex, write_bytes};
 
 const CLI_PACKAGE: &str = "splot-cli";
 const MANIFEST: &str = "release-inputs.sha256";
@@ -113,13 +113,7 @@ fn render(root: &Path) -> Result<String> {
 
 fn cargo_out(root: &Path, args: &str) -> Result<Vec<u8>> {
     let argv: Vec<&str> = args.split_whitespace().collect();
-    let out = run_cmd(&cargo_bin(), Some(root), &[], &argv)?;
-    ensure!(
-        out.status.success(),
-        "`cargo {args}` failed.\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(out.stdout)
+    Ok(run_checked(cargo_bin(), Some(root), &[], &argv)?.stdout)
 }
 
 #[derive(Deserialize)]

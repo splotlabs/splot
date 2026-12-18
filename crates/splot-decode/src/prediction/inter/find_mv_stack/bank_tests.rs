@@ -38,8 +38,8 @@ fn ref_mv_bank_same_mvs_refresh_preserves_original_cwp_weight() {
     let mut bank = RefMvBank::new();
     let mv0 = MotionVector { row: 0, col: 8 };
     let mv1 = MotionVector { row: 0, col: -8 };
-    bank.update(0, Some(1), mv0, Some(mv1), 10, false);
-    bank.update(0, Some(1), mv0, Some(mv1), CWP_EQUAL, false);
+    bank.update(0, Some(1), mv0, Some(mv1), 10);
+    bank.update(0, Some(1), mv0, Some(mv1), CWP_EQUAL);
 
     let block = MvBlockContext {
         mi_row: 0,
@@ -65,7 +65,7 @@ fn ref_mv_bank_same_mvs_refresh_preserves_original_cwp_weight() {
 fn shared_ref_mv_bank_ordinary_entries_evict_intrabc_candidate() {
     let mut bank = RefMvBank::new();
     let intrabc = MotionVector { row: 0, col: -256 };
-    bank.update(INTRABC_REF_FRAME, None, intrabc, None, CWP_EQUAL, false);
+    bank.update(INTRABC_REF_FRAME, None, intrabc, None, CWP_EQUAL);
     for (index, mv) in [
         MotionVector { row: -72, col: 176 },
         MotionVector { row: 98, col: 58 },
@@ -75,7 +75,7 @@ fn shared_ref_mv_bank_ordinary_entries_evict_intrabc_candidate() {
     .into_iter()
     .enumerate()
     {
-        bank.update(8, None, mv, None, CWP_EQUAL, false);
+        bank.update(8, None, mv, None, CWP_EQUAL);
         let expected = usize::from(index < 3);
         assert_eq!(bank.intrabc_candidates().len(), expected);
     }
@@ -86,11 +86,11 @@ fn shared_ref_mv_bank_intrabc_candidates_are_newest_first() {
     let mut bank = RefMvBank::new();
     let older = MotionVector { row: -512, col: 0 };
     let newer = MotionVector { row: 0, col: -512 };
-    bank.update(INTRABC_REF_FRAME, None, older, None, CWP_EQUAL, false);
-    bank.update(INTRABC_REF_FRAME, None, newer, None, CWP_EQUAL, false);
+    bank.update(INTRABC_REF_FRAME, None, older, None, CWP_EQUAL);
+    bank.update(INTRABC_REF_FRAME, None, newer, None, CWP_EQUAL);
     assert_eq!(bank.intrabc_candidates()[..], [newer, older]);
 
-    bank.update(INTRABC_REF_FRAME, None, older, None, CWP_EQUAL, false);
+    bank.update(INTRABC_REF_FRAME, None, older, None, CWP_EQUAL);
     assert_eq!(bank.intrabc_candidates()[..], [older, newer]);
 }
 

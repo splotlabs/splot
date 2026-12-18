@@ -95,12 +95,9 @@ impl<T: ReconSample> OwnedFrameRect<T> {
     }
     fn grow(&mut self, total: usize, fill: T) -> Result<()> {
         if let Some(add) = total.checked_sub(self.samples.len()).filter(|&n| n > 0) {
-            self.samples.try_reserve_exact(add).map_err(|_| {
-                ReconError::WorkspaceAllocationFailed {
-                    plane: PlaneId::Y,
-                    context: "owned rectangle samples",
-                }
-            })?;
+            self.samples
+                .try_reserve_exact(add)
+                .map_err(|_| crate::error::alloc_err(PlaneId::Y, "owned rectangle samples"))?;
             self.samples.resize(total, fill);
         }
         Ok(())

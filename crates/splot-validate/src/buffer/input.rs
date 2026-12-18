@@ -34,14 +34,11 @@ impl Pending {
         core: &FrameHeaderCore,
         sequence: &SequenceHeader,
     ) -> Result<Self, ModelError> {
+        use FrameHeaderParseStatus as S;
         if core.status.is_truncated_in_modeled_region() {
             return Err(ModelError::Malformed);
         }
-        if !matches!(
-            core.status,
-            FrameHeaderParseStatus::IntraHeaderComplete
-                | FrameHeaderParseStatus::InterHeaderComplete
-        ) {
+        if !matches!(core.status, S::IntraHeaderComplete | S::InterHeaderComplete) {
             return Err(ModelError::UnavailableFrame);
         }
         if core.immediate_output_frame != Some(true) || core.show_existing_frame != Some(false) {
@@ -70,18 +67,19 @@ impl Pending {
             {
                 return Err(ModelError::MissingPresentation);
             }
-            let size = core.frame_size.as_ref().ok_or(ModelError::Malformed)?;
-            u64::from(size.width) * u64::from(size.height)
+            let s = core.frame_size.as_ref().ok_or(ModelError::Malformed)?;
+            u64::from(s.width) * u64::from(s.height)
         } else {
             u64::from(general.max_frame_width.get()) * u64::from(general.max_frame_height.get())
         };
+        let ty = obu.header.obu_type;
         Ok(Self {
             general,
             initial,
             frame: obu.offset.get(),
             temporal: obu.header.temporal_layer_id.get(),
             random_access: matches!(
-                obu.header.obu_type,
+                ty,
                 ObuType::ClosedLoopKey | ObuType::OpenLoopKey | ObuType::RasFrame
             ),
             luma_samples,
@@ -93,20 +91,21 @@ impl Pending {
         layer: ExtendedLayerId,
         clock: TimingInfo,
     ) -> Result<Parameters, ModelError> {
-        let header = self.general;
-        let model = header.decoder_model_info.ok_or(ModelError::MissingTiming)?;
-        let decode_tick = header
-            .num_units_in_decoding_tick
-            .ok_or(ModelError::MissingTiming)?;
+        let h = self.general;
+        let (model, decode_tick) = (
+            h.decoder_model_info.ok_or(ModelError::MissingTiming)?,
+            h.num_units_in_decoding_tick
+                .ok_or(ModelError::MissingTiming)?,
+        );
         let ticks = clock
             .num_ticks_per_picture_minus_1
             .ok_or(ModelError::MissingPresentation)?;
-        let limits = level_rate_limits(header.seq_level_idx.get()).ok_or(ModelError::NoRate)?;
-        let kbps = match header.seq_tier {
+        let limits = level_rate_limits(h.seq_level_idx.get()).ok_or(ModelError::NoRate)?;
+        let kbps = match h.seq_tier {
             Tier::Main => limits.main_kbps,
             Tier::High => limits.high_kbps.ok_or(ModelError::NoRate)?,
         };
-        let factor = header
+        let factor = h
             .seq_profile_idc
             .bitrate_factor_milli()
             .ok_or(ModelError::NoRate)?;
@@ -152,29 +151,22 @@ impl Collector {
         obu: &Obu<'_>,
         facts: &ObuFacts<'_>,
     ) -> Result<(), ModelError> {
-        let layer = obu.header.extended_layer_id;
+        let (layer, kind) = (obu.header.extended_layer_id, obu.header.obu_type);
         if !layer.is_global()
             && (*self.layer.get_or_insert(layer) != layer
                 || obu.header.embedded_layer_id.get() != 0)
         {
             return Err(ModelError::Layer);
         }
-        if obu.header.obu_type != ObuType::TemporalDelimiter || !layer.is_global() {
+        if kind != ObuType::TemporalDelimiter || !layer.is_global() {
             self.pending = true;
         } else if core::mem::take(&mut self.pending) {
             self.complete(parser)?;
         }
         let prefix = obu.prefix_span().len * 8;
-        self.coded_bits = self
-            .coded_bits
-            .checked_add(u64::from(obu.size) * 8)
-            .and_then(|v| v.checked_add(prefix))
-            .ok_or(ModelError::Arithmetic)?;
-        self.prefix_bits = self
-            .prefix_bits
-            .checked_add(prefix)
-            .ok_or(ModelError::Arithmetic)?;
-        let kind = obu.header.obu_type;
+        let add = |acc: u64, v: u64| acc.checked_add(v).ok_or(ModelError::Arithmetic);
+        self.coded_bits = add(add(self.coded_bits, u64::from(obu.size) * 8)?, prefix)?;
+        self.prefix_bits = add(self.prefix_bits, prefix)?;
         if matches!(
             kind,
             ObuType::Msdo | ObuType::AtlasSegment | ObuType::LayerConfigurationRecord
@@ -196,10 +188,8 @@ impl Collector {
             if self.removal.is_some() || self.frame.is_some() {
                 return Err(ModelError::OutputOrder);
             }
-            self.removal = Some((
-                obu.offset.get(),
-                timing.extended_layer_time().ok_or(ModelError::Layer)?,
-            ));
+            let time = timing.extended_layer_time().ok_or(ModelError::Layer)?;
+            self.removal = Some((obu.offset.get(), time));
         }
         if kind.is_tile_group()
             && let Some(core) = facts.frame.as_ref().and_then(FrameFacts::core)
@@ -207,10 +197,10 @@ impl Collector {
             if self.frame.is_some() {
                 return Err(ModelError::OutputOrder);
             }
-            let sequence = parser
+            let seq = parser
                 .active_sequence(layer)
                 .ok_or(ModelError::MissingTiming)?;
-            self.frame = Some(Pending::new(obu, core, &sequence.header)?);
+            self.frame = Some(Pending::new(obu, core, &seq.header)?);
         }
         Ok(())
     }
@@ -224,7 +214,7 @@ impl Collector {
         let (timing, removal_time) = self.removal.take().ok_or(ModelError::MissingTiming)?;
         let EffectiveContentInterpretation::Signaled {
             origin,
-            sequence_header: Some(sequence),
+            sequence_header: Some(seq),
             content,
             ..
         } = parser.content_interpretation(layer, EmbeddedLayerId::BASE)
@@ -237,7 +227,7 @@ impl Collector {
             group: Group {
                 frame: frame.frame,
                 timing,
-                sequence: sequence.get(),
+                sequence: seq.get(),
                 content: origin.get(),
                 temporal: frame.temporal,
                 embedded: 0,
@@ -257,29 +247,30 @@ pub(super) fn collect(
     limits: ValidationLimits,
     stop: impl FnMut() -> bool,
 ) -> Result<Vec<Observation>, ModelError> {
-    let mut collector = Collector::default();
-    let mut session = ValidationSession::new(ValidationOptions::default(), 0);
-    let mut result = Ok(());
-    let completion = run_session(
+    use ValidationCompletion as C;
+    let (mut collector, mut session, mut result) = (
+        Collector::default(),
+        ValidationSession::new(ValidationOptions::default(), 0),
+        Ok(()),
+    );
+    match run_session(
         &mut session,
         TemporalUnitReader::with_max_unit_bytes(input, limits.max_unit_bytes),
         Some(limits),
         stop,
-        |parser, obu, facts| {
+        |p, obu, f| {
             if result.is_ok() {
-                result = collector.observe(parser, obu, facts);
+                result = collector.observe(p, obu, f);
             }
         },
-    );
-    match completion {
-        ValidationCompletion::Cancelled => return Err(ModelError::Cancelled),
-        ValidationCompletion::ObuLimit { .. }
-        | ValidationCompletion::InputError(StreamValidateError::UnitTooLarge { .. }) => {
+    ) {
+        C::Cancelled => return Err(ModelError::Cancelled),
+        C::ObuLimit { .. } | C::InputError(StreamValidateError::UnitTooLarge { .. }) => {
             return Err(ModelError::Limit);
         }
-        ValidationCompletion::InputError(_) => return Err(ModelError::Read),
-        ValidationCompletion::MalformedInput => return Err(ModelError::Malformed),
-        ValidationCompletion::EndOfInput => {}
+        C::InputError(_) => return Err(ModelError::Read),
+        C::MalformedInput => return Err(ModelError::Malformed),
+        C::EndOfInput => {}
     }
     if session.counts().errors != 0 || session.coverage().malformed_units != 0 {
         return Err(ModelError::Malformed);

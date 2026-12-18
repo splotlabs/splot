@@ -141,8 +141,7 @@ fn clipped_residuals_surfaces_bands_and_packed_publish() {
 
     let mut ws = CurrentFrameWorkspace::<u8>::new(fi, 10).unwrap();
     let mut surf = CurrentFrameSurface::Frame(&mut ws);
-    surf.write_u16_rect_with(be, py, orig, &[20; 16], 4)
-        .unwrap();
+    surf.write_rect_with(be, py, orig, &[20; 16], 4).unwrap();
     surf.add_residual_rect_block_with(be, py, 0, 0, block(2, 2), &[5; 16])
         .unwrap();
     surf.add_constant_residual_rect_block_with(be, py, 0, 0, block(2, 2), -3)

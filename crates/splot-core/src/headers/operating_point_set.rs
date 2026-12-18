@@ -90,32 +90,36 @@ pub(crate) fn parse_operating_point_set_with_reader<O: SyntaxObserver>(
     xlayer_id: ExtendedLayerId,
 ) -> Result<OperatingPointSet> {
     sr.in_struct("operating_point_set_obu", Some("5.10"), |sr| {
-        let reset_flag = sr.read_flag("ops_reset_flag")?;
-        let ops_id = sr.read_bits_u8("ops_id", 4)?;
-        let ops_cnt = sr.read_bits_u8("ops_cnt", 3)?;
+        sr_lets! { sr; flag reset_flag = "ops_reset_flag", u8(4) ops_id, u8(3) ops_cnt, }
         let (mut priority, mut intent, mut mlayer_info_idc, mut local_reserved_2bits) =
             (None, None, None, None);
         let (mut intent_present, mut ptl_present, mut color_info_present) = (false, false, false);
         let mut payloads = Vec::new();
         if ops_cnt > 0 {
-            priority = Some(sr.read_bits_u8("ops_priority", 4)?);
-            intent = Some(sr.read_bits_u8("ops_intent", 7)?);
-            intent_present = sr.read_flag("ops_intent_present_flag")?;
-            ptl_present = sr.read_flag("ops_ptl_present_flag")?;
-            color_info_present = sr.read_flag("ops_color_info_present_flag")?;
+            sr_lets! { sr;
+                u8(4) prio = "ops_priority", u8(7) int = "ops_intent",
+                flag ip = "ops_intent_present_flag", flag pp = "ops_ptl_present_flag",
+                flag cp = "ops_color_info_present_flag",
+            }
+            (
+                priority,
+                intent,
+                intent_present,
+                ptl_present,
+                color_info_present,
+            ) = (Some(prio), Some(int), ip, pp, cp);
             if xlayer_id.is_global() {
                 mlayer_info_idc = Some(sr.read_bits_u8("ops_mlayer_info_idc", 2)?);
             } else {
                 local_reserved_2bits = Some(sr.read_bits_u8("ops_reserved_2bits", 2)?);
             }
-            let flags = OpsPayloadFlags {
-                intent_present,
-                ptl_present,
-                color_info_present,
-                mlayer_info_idc,
-            };
             payloads = sr.read_loop_vec("i", usize::from(ops_cnt), |sr, idx| {
-                parse_operating_point_payload(sr, xlayer_id, idx as u8, &flags)
+                parse_operating_point_payload(
+                    sr,
+                    xlayer_id,
+                    idx as u8,
+                    (ip, pp, cp, mlayer_info_idc),
+                )
             })?;
         } else {
             sr.absents("ops_cnt == 0", &["ops_priority", "ops_intent"]);
@@ -144,36 +148,54 @@ pub(crate) fn parse_operating_point_set_with_reader<O: SyntaxObserver>(
         })
     })
 }
-struct OpsPayloadFlags {
-    intent_present: bool,
-    ptl_present: bool,
-    color_info_present: bool,
-    mlayer_info_idc: Option<u8>,
-}
 fn parse_operating_point_payload<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     xlayer_id: ExtendedLayerId,
     index: u8,
-    flags: &OpsPayloadFlags,
+    (intent_present, ptl_present, color_info_present, mlayer_info_idc): (
+        bool,
+        bool,
+        bool,
+        Option<u8>,
+    ),
 ) -> Result<OperatingPointPayload> {
     sr.in_struct("operating_point_payload", Some("5.11"), |sr| {
         let declared_size_bytes = sr.read_leb128("ops_data_size")?;
         let start_bits = sr.consumed_bits();
         let is_global = xlayer_id.is_global();
         let op_intent = sr.read_opt_bits_u8(
-            flags.intent_present,
+            intent_present,
             "ops_op_intent",
             7,
             "!ops_intent_present_flag",
         )?;
-        let (aggregate_info, local_ptl) = match (flags.ptl_present, is_global) {
-            (true, true) => (Some(parse_ops_aggregate_info(sr)?), None),
+        let (aggregate_info, local_ptl) = match (ptl_present, is_global) {
+            (true, true) => (
+                Some(crate::headers::parse_aggregate_info_fields(
+                    sr,
+                    "ops_aggregate_info",
+                    "5.11.1",
+                    OPS_AGG_FIELDS,
+                )?),
+                None,
+            ),
             (true, false) => (None, Some(parse_ops_seq_ptl(sr, xlayer_id)?)),
             (false, _) => (None, None),
         };
-        let color_info = sr.read_if(flags.color_info_present, parse_ops_color_info)?;
+        let color_info = sr.read_if(color_info_present, parse_ops_color_info)?;
         let dm_present = sr.read_flag("ops_decoder_model_info_for_this_op_present_flag")?;
-        let decoder_model_info = sr.read_if(dm_present, parse_ops_decoder_model_info)?;
+        let decoder_model_info = sr.read_if(dm_present, |sr| {
+            crate::headers::parse_decoder_model_info(
+                sr,
+                "ops_decoder_model_info",
+                "5.11.3",
+                [
+                    "ops_decoder_buffer_delay",
+                    "ops_encoder_buffer_delay",
+                    "ops_low_delay_mode_flag",
+                ],
+            )
+        })?;
         let delay_present = sr.read_flag("ops_initial_display_delay_present_flag")?;
         let initial_display_delay_minus_1 = sr.read_opt_bits_u8(
             delay_present,
@@ -187,8 +209,8 @@ fn parse_operating_point_payload<O: SyntaxObserver>(
                 let xid = ExtendedLayerId::from_bits(j);
                 Ok(OpsXlayerEntry {
                     xlayer_id: xid,
-                    ptl_info: sr.read_if(flags.ptl_present, |sr| parse_ops_seq_ptl(sr, xid))?,
-                    mlayer: parse_global_mlayer_source(sr, flags.mlayer_info_idc)?,
+                    ptl_info: sr.read_if(ptl_present, |sr| parse_ops_seq_ptl(sr, xid))?,
+                    mlayer: parse_global_mlayer_source(sr, mlayer_info_idc)?,
                 })
             })?;
             (Some(map), entries)
@@ -225,16 +247,13 @@ fn parse_global_mlayer_source<O: SyntaxObserver>(
 ) -> Result<OpsMlayerSource> {
     match mlayer_info_idc {
         Some(1) => Ok(OpsMlayerSource::Explicit(parse_ops_mlayer_info(sr)?)),
-        Some(2) => {
-            if sr.read_flag("ops_explicit_mlayer_info_flag")? {
-                Ok(OpsMlayerSource::Explicit(parse_ops_mlayer_info(sr)?))
-            } else {
-                Ok(OpsMlayerSource::Inherited {
-                    embedded_ops_id: sr.read_bits_u8("ops_embedded_ops_id", 4)?,
-                    embedded_op_index: sr.read_bits_u8("ops_embedded_op_index", 3)?,
-                })
-            }
+        Some(2) if sr.read_flag("ops_explicit_mlayer_info_flag")? => {
+            Ok(OpsMlayerSource::Explicit(parse_ops_mlayer_info(sr)?))
         }
+        Some(2) => Ok(OpsMlayerSource::Inherited {
+            embedded_ops_id: sr.read_bits_u8("ops_embedded_ops_id", 4)?,
+            embedded_op_index: sr.read_bits_u8("ops_embedded_op_index", 3)?,
+        }),
         _ => Ok(OpsMlayerSource::Absent),
     }
 }
@@ -251,47 +270,33 @@ const OPS_PTL_FIELDS: [&str; 5] = [
     "ops_mlayer_count",
     "ops_ptl_reserved_2bits",
 ];
-fn parse_ops_aggregate_info<O: SyntaxObserver>(
-    sr: &mut SyntaxReader<'_, '_, O>,
-) -> Result<OpsAggregateInfo> {
-    crate::headers::parse_aggregate_info_fields(sr, "ops_aggregate_info", "5.11.1", OPS_AGG_FIELDS)
-}
 fn parse_ops_seq_ptl<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     target_xlayer_id: ExtendedLayerId,
 ) -> Result<OpsSeqProfileTierLevelInfo> {
-    crate::headers::parse_seq_ptl_fields(
+    let crate::headers::RawSeqPtl {
+        seq_profile_idc,
+        level_idx,
+        tier_flag,
+        mlayer_count,
+        reserved_2bits,
+    } = crate::headers::parse_seq_ptl_fields(
         sr,
         "ops_seq_profile_tier_level_info",
         "5.11.2",
         OPS_PTL_FIELDS,
-    )
-    .map(|p| OpsSeqProfileTierLevelInfo {
+    )?;
+    Ok(OpsSeqProfileTierLevelInfo {
         target_xlayer_id,
-        seq_profile_idc: p.seq_profile_idc,
-        level_idx: p.level_idx,
-        tier_flag: p.tier_flag,
-        mlayer_count: p.mlayer_count,
-        reserved_2bits: p.reserved_2bits,
+        seq_profile_idc,
+        level_idx,
+        tier_flag,
+        mlayer_count,
+        reserved_2bits,
     })
 }
 /// Parsed `ops_decoder_model_info()` syntax (AV2 § 5.11.3).
 pub type OpsDecoderModelInfo = crate::headers::DecoderModelInfo;
-
-fn parse_ops_decoder_model_info<O: SyntaxObserver>(
-    sr: &mut SyntaxReader<'_, '_, O>,
-) -> Result<OpsDecoderModelInfo> {
-    crate::headers::parse_decoder_model_info(
-        sr,
-        "ops_decoder_model_info",
-        "5.11.3",
-        [
-            "ops_decoder_buffer_delay",
-            "ops_encoder_buffer_delay",
-            "ops_low_delay_mode_flag",
-        ],
-    )
-}
 fn parse_ops_color_info<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
 ) -> Result<OpsColorInfo> {

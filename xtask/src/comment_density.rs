@@ -8,7 +8,9 @@ use std::path::Path;
 use anyhow::Result;
 use serde::Deserialize;
 
-use crate::util::{enforce_budget as check_budget, load_toml, read_text, tracked_files};
+use crate::util::{
+    enforce_budget as check_budget, is_ident_byte, load_toml, read_text, tracked_files,
+};
 
 const BUDGET_PATH: &str = "tools/comments/budget.toml";
 pub(crate) const GATED_SOURCE_PATHSPECS: &[&str] = &["crates", "xtask", "fuzz/fuzz_targets"];
@@ -132,13 +134,9 @@ fn consume_block(tail: &str, mut depth: usize) -> (usize, usize) {
     let (b, mut i) = (tail.as_bytes(), 0);
     while i + 1 < b.len() {
         match (b[i], b[i + 1]) {
-            (b'/', b'*') => {
-                depth += 1;
-                i += 2;
-            }
+            (b'/', b'*') => (depth, i) = (depth + 1, i + 2),
             (b'*', b'/') => {
-                depth -= 1;
-                i += 2;
+                (depth, i) = (depth - 1, i + 2);
                 if depth == 0 {
                     return (i, 0);
                 }
@@ -189,7 +187,7 @@ fn first_comment(line: &str, start: usize, state: &mut StringState) -> Option<(u
 }
 
 fn raw_string_start(b: &[u8], start: usize) -> Option<(usize, usize)> {
-    if start > 0 && (b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'_') {
+    if start > 0 && is_ident_byte(b[start - 1]) {
         return None;
     }
     let mut i = match b.get(start)? {

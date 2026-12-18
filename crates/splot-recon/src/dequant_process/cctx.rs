@@ -7,8 +7,8 @@ use fearless_simd::{Simd, SimdBase as _, i32x8};
 use splot_core::simd::SimdBackend;
 
 use super::{DequantBlockParams, dequant_block_prefix, dequant_lanes, group_quantizers};
+use crate::Result;
 use crate::sample_range::zero_padded_group;
-use crate::{ReconError, Result};
 
 const CCTX_PREC_BITS: u32 = 8;
 
@@ -34,9 +34,7 @@ pub fn dequantize_cctx_pair_with(
 ) -> Result<usize> {
     let [u, v] = params;
     if (v.tx_width, v.tx_height) != (u.tx_width, u.tx_height) {
-        return Err(ReconError::InvalidParameter {
-            context: "InvalidDequantBlockShape",
-        });
+        return Err(crate::error::param_err("InvalidDequantBlockShape"));
     }
     let u_coded = dequant_block_prefix(u, quant[0].len(), u_out.len())?;
     let v_coded = dequant_block_prefix(v, quant[1].len(), v_out.len())?;
@@ -122,8 +120,8 @@ mod tests {
     use super::super::tests::reference_dequantize;
     use super::super::{QmDequant, QmUserPlane};
     use super::*;
-    use crate::BitDepth;
     use crate::math::round2_signed_i32;
+    use crate::{BitDepth, ReconError};
 
     fn rotate_pair(u: i32, v: i32, [cos, sin]: [i32; 2], bd: BitDepth) -> [i32; 2] {
         let bound = 1i32 << (u32::from(bd.bits()) + 7);

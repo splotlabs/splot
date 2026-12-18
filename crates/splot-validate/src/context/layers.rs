@@ -641,23 +641,20 @@ impl ValidatorContext {
             .sequence(x, sid)
             .and_then(|s| s.offset)
             .unwrap_or(moff);
-        let key = (
-            "msdo_sub",
-            u64::from_le_bytes([
-                x.get(),
-                sid.get(),
-                c.max_profile,
-                c.max_level,
-                c.max_tier,
-                0,
-                0,
-                0,
-            ]),
-            self.cvs.gen_epoch(x),
-            annex_a_fp(&g),
+        let tag = u64::from_le_bytes([
+            x.get(),
+            sid.get(),
+            c.max_profile,
+            c.max_level,
+            c.max_tier,
             0,
-        );
-        if !self.once.insert(key) {
+            0,
+            0,
+        ]);
+        if !self
+            .once
+            .insert(("msdo_sub", tag, self.cvs.gen_epoch(x), annex_a_fp(&g), 0))
+        {
             return;
         }
         check_err!(g.seq_profile_idc.get() > c.max_profile => rep, anchor, "msdo/substream-profile-exceeds-max", "6.6"; "the sequence header activated for sub-stream obu_xlayer_id {} has seq_profile_idc {}, exceeding the MSDO's sub_stream_max_profile {} for that sub-stream (§ 6.6)", x.get(), g.seq_profile_idc.get(), c.max_profile);

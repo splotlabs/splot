@@ -5,6 +5,7 @@
 //! and tile-group OBU writers (§ 5.4.6, § 5.18.2, § 5.19).
 
 use super::*;
+use crate::headers::tests::TestRefSlots;
 use crate::headers::{
     EncoderStreamParams, EncoderToolFlags, FrameFilmGrain, build_encoder_sequence_header,
 };
@@ -15,68 +16,15 @@ use splot_core::headers::tile_group::{TileGroupLayout, parse_tile_group_structur
 use splot_core::obu::parse_trailing_bits;
 use splot_core::types::ObuType;
 
-struct RefSlots {
-    valid: [bool; 8],
-    order_hint: [u32; 8],
-    width: [u32; 8],
-    height: [u32; 8],
-    base_q_idx: [u32; 8],
-    chroma_ac_deltas: [[i32; 2]; 8],
-    is_inter: [bool; 8],
-    shown: [bool; 8],
-    hidden: [bool; 8],
-    counter: [u32; 8],
-}
-
-impl RefSlots {
-    fn with_count(width: u32, height: u32, count: usize) -> Self {
-        let mut s = Self {
-            valid: [false; 8],
-            order_hint: [0; 8],
-            width: [width; 8],
-            height: [height; 8],
-            base_q_idx: [90; 8],
-            chroma_ac_deltas: [[0, 0]; 8],
-            is_inter: [false; 8],
-            shown: [true; 8],
-            hidden: [false; 8],
-            counter: [0; 8],
-        };
-        for i in 0..count {
-            s.valid[i] = true;
-            s.order_hint[i] = i as u32;
-            s.base_q_idx[i] = 90;
-            s.is_inter[i] = i > 0;
-            s.counter[i] = (i + 1) as u32;
-        }
-        s
+fn ref_slots_with_count(width: u32, height: u32, count: usize) -> TestRefSlots {
+    let mut s = TestRefSlots::empty(90);
+    s.widths = [width; 8];
+    s.heights = [height; 8];
+    for i in 0..count {
+        s.set(i, i as u32, width, height, (i + 1) as u32);
+        s.is_inter[i] = i > 0;
     }
-
-    fn view(&self) -> ReferenceHeaderState {
-        let mut state = ReferenceHeaderState::empty(8);
-        for i in 0..8 {
-            state.counters[i] = self.counter[i];
-            if self.valid[i] {
-                let mut facts = splot_core::headers::frame::RefSlotFacts::minimal(
-                    self.width[i],
-                    self.height[i],
-                    self.order_hint[i],
-                );
-                facts.base_q_idx = self.base_q_idx[i];
-                facts.delta_q_u_ac = self.chroma_ac_deltas[i][0];
-                facts.delta_q_v_ac = self.chroma_ac_deltas[i][1];
-                facts.implicit_output_frame = self.hidden[i];
-                facts.immediate_output_frame = self.shown[i];
-                facts.frame_type = if self.is_inter[i] {
-                    FrameType::Inter
-                } else {
-                    FrameType::Key
-                };
-                state.slots[i] = splot_core::headers::frame::RefSlotState::Valid(facts);
-            }
-        }
-        state
-    }
+    s
 }
 
 fn parse_input<'a>(
@@ -125,7 +73,7 @@ fn inter_header_bru_active_and_off_round_trip_across_ref_counts() {
     let view = seq.clone();
 
     for (ref_count, bru_ref) in [(1usize, 0u32), (2, 0), (2, 1), (3, 2)] {
-        let slots = RefSlots::with_count(256, 128, ref_count);
+        let slots = ref_slots_with_count(256, 128, ref_count);
         let bru_slot = ref_count - 1 - bru_ref as usize;
         let base_params = InterFrameParams {
             base_q_idx: 90,
@@ -214,7 +162,7 @@ fn inter_header_bru_inactive_emits_early_return_and_trailing_bits_obu() {
     for film_grain in [false, true] {
         let seq = bru_sequence(128, 128, true, film_grain);
         let view = seq.clone();
-        let slots = RefSlots::with_count(128, 128, 2);
+        let slots = ref_slots_with_count(128, 128, 2);
         let params = InterFrameParams {
             base_q_idx: 90,
             order_hint: 3,
@@ -263,7 +211,7 @@ fn inter_header_bru_rejects_invalid_combinations() {
     let view_no_bru = seq_no_bru.clone();
     let seq_bru = bru_sequence(128, 128, true, false);
     let view_bru = seq_bru.clone();
-    let slots = RefSlots::with_count(128, 128, 2);
+    let slots = ref_slots_with_count(128, 128, 2);
 
     let base = InterFrameParams {
         base_q_idx: 90,

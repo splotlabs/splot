@@ -43,9 +43,9 @@ impl<'a, T: ReconSample> CheckedRows<'a, T> {
     pub(crate) fn for_depth(self, bit_depth: BitDepth) -> Result<&'a [&'a [T]]> {
         (self.bit_depth == bit_depth)
             .then_some(self.rows)
-            .ok_or(ReconError::InvalidParameter {
-                context: "checked rows bit depth differs from the filter bit depth",
-            })
+            .ok_or(crate::error::param_err(
+                "checked rows bit depth differs from the filter bit depth",
+            ))
     }
 }
 

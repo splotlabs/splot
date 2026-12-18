@@ -9,7 +9,7 @@ use super::{
     PC_WIENER_LEAD, PcWienerClassifyParams, PcWienerTxSkipRun, check_tx_skip_cells, coordinate_add,
     usize_to_isize,
 };
-use crate::{ReconError, Result};
+use crate::Result;
 use splot_core::simd::SimdBackend;
 
 const LANES: usize = 16;
@@ -57,10 +57,7 @@ pub(super) fn window_sums<'b, 'g>(
     let total = padded + LANES + (row_count + cell_rows) * stride;
     buffer
         .try_reserve(total.saturating_sub(buffer.len()))
-        .map_err(|_| ReconError::WorkspaceAllocationFailed {
-            plane: crate::PlaneId::Y,
-            context: "PC-Wiener tx-skip sums",
-        })?;
+        .map_err(|_| crate::error::alloc_err(crate::PlaneId::Y, "PC-Wiener tx-skip sums"))?;
     buffer.resize(total, 0);
     let (clipped, rest) = buffer.split_at_mut(padded + LANES);
     let (column_sums, sums) = rest.split_at_mut(row_count * stride);
@@ -76,10 +73,9 @@ pub(super) fn window_sums<'b, 'g>(
             len,
         };
         let cells = tx_skip(run)?;
-        let cells = cells.get(..len).ok_or(ReconError::BufferLengthMismatch {
-            expected: len,
-            actual: cells.len(),
-        })?;
+        let cells = cells
+            .get(..len)
+            .ok_or(crate::error::len_err(len, cells.len()))?;
         let exceeds = splot_core::with_simd!(backend, simd => {
             replicate_run(simd, clipped, pre, &cells[..take]);
             column_row(simd, clipped, sums_row, weights, split_blocks.then_some(first))
