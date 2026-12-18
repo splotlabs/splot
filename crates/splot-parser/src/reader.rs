@@ -65,8 +65,8 @@ pub struct UnitReader<R: Read> {
 }
 
 impl<R: Read> UnitReader<R> {
-    /// Creates a reader that accepts units and IVF records up to
-    /// [`DEFAULT_MAX_UNIT_BYTES`](splot_core::stream_reader::DEFAULT_MAX_UNIT_BYTES).
+    /// Creates a reader that accepts units and IVF records up to [`DEFAULT_MAX_UNIT_BYTES`]. It
+    /// makes many small reads, so put a [`BufReader`](std::io::BufReader) around a file.
     pub fn new(source: R) -> Self {
         Self::with_max_unit_bytes(source, DEFAULT_MAX_UNIT_BYTES)
     }

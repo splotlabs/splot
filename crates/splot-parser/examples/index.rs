@@ -10,11 +10,11 @@
 
 use splot_parser::{Parser, UnitFacts, UnitReader};
 use std::error::Error;
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let path = std::env::args().nth(1).ok_or("usage: index <video.ivf>")?;
-    index(std::fs::File::open(path)?, &mut io::stdout())
+    index(BufReader::new(std::fs::File::open(path)?), &mut io::stdout())
 }
 
 /// Writes one line for each random access point that has all the objects that it uses.

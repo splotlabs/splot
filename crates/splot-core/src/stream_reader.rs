@@ -211,8 +211,8 @@ impl<R: Read> TemporalUnitReader<R> {
         self.last_ivf_payload_valid = false;
         unit
     }
-    /// Appends up to `len` bytes of a raw stream to `destination`. Returns the number of bytes,
-    /// which is below `len` only at the end of the input, or `None` for an IVF file.
+    /// Appends `len` bytes of a raw stream, or fewer at its end, and returns their number. `None`
+    /// is an IVF file. Do not mix this with the unit methods: they can keep bytes of the next unit.
     ///
     /// # Errors
     /// Returns [`ReaderError::Io`].
