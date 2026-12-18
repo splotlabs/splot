@@ -678,13 +678,13 @@ pub(crate) fn find_warp_samples(
 }
 
 const REF_MV_BANK_SIZE: usize = 4;
-const BANK_REFS_PER_FRAME: i32 = 9;
-const MAX_RMB_SB_HITS: u32 = 64;
+const BANK_REFS_PER_FRAME: i16 = 9;
+const MAX_RMB_SB_HITS: u8 = 64;
 const MAX_PR_NUM: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RefMvBankEntry {
-    key: i32,
+    key: i16,
     mv0: MotionVector,
     mv1: MotionVector,
     cwp_weight: i16,
@@ -701,26 +701,19 @@ impl Default for RefMvBankEntry {
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct RefMvBank {
     entries: [[RefMvBankEntry; REF_MV_BANK_SIZE]; BANK_REFS_PER_FRAME as usize],
-    sizes: [usize; BANK_REFS_PER_FRAME as usize],
-    sb_hits: u32,
+    sizes: [u8; BANK_REFS_PER_FRAME as usize],
+    sb_hits: u8,
     remain_hits: i32,
-    unit_hits: i32,
+    unit_hits: u8,
     current_sb: Option<(usize, usize)>,
 }
 
 impl RefMvBank {
     pub fn new() -> Self {
-        Self {
-            entries: [[RefMvBankEntry::default(); REF_MV_BANK_SIZE]; BANK_REFS_PER_FRAME as usize],
-            sizes: [0; BANK_REFS_PER_FRAME as usize],
-            sb_hits: 0,
-            remain_hits: 0,
-            unit_hits: 0,
-            current_sb: None,
-        }
+        Self::default()
     }
 
     pub(crate) fn reset(&mut self) {
@@ -740,10 +733,10 @@ impl RefMvBank {
         }
     }
 
-    fn bank_key(ref_frame0: i8, ref_frame1: Option<i8>) -> i32 {
+    fn bank_key(ref_frame0: i8, ref_frame1: Option<i8>) -> i16 {
         match ref_frame1 {
-            Some(r1) => i32::from(ref_frame0) + (i32::from(r1) + 1) * BANK_REFS_PER_FRAME,
-            None => i32::from(ref_frame0),
+            Some(r1) => i16::from(ref_frame0) + (i16::from(r1) + 1) * BANK_REFS_PER_FRAME,
+            None => i16::from(ref_frame0),
         }
     }
 
@@ -884,7 +877,7 @@ impl RefMvBank {
     ) -> impl Iterator<Item = &RefMvBankEntry> {
         let list = Self::list_index(ref_frame0, ref_frame1);
         let key = Self::bank_key(ref_frame0, ref_frame1);
-        let entries = self.entries[list][..self.sizes[list]].iter();
+        let entries = self.entries[list][..usize::from(self.sizes[list])].iter();
         entries.rev().filter(move |entry| entry.key == key)
     }
 
@@ -904,12 +897,6 @@ fn mv_in_frame_bounds(block: &MvBlockContext, mv: MotionVector) -> bool {
         && ref_y > -bh
         && ref_x < block.mi_cols as i32 * MI_SIZE
         && ref_y < block.mi_rows as i32 * MI_SIZE
-}
-
-impl Default for RefMvBank {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 fn seed_walk_from_row_above(
@@ -946,7 +933,7 @@ fn seed_walk_from_row_above(
 /// such an entry `entry` goes to the end and a full bank drops its oldest one.
 fn renew_bank_entry<T: Copy, const N: usize>(
     entries: &mut [T; N],
-    size: &mut usize,
+    size: &mut u8,
     entry: &T,
     matches: impl Fn(&T) -> bool,
 ) {
@@ -954,14 +941,16 @@ fn renew_bank_entry<T: Copy, const N: usize>(
     for (index, kept) in entries.iter().enumerate().rev() {
         found = select_unpredictable(matches(kept), index, found);
     }
-    let is_new = found >= *size;
+    let len = usize::from(*size);
+    let is_new = found >= len;
     let newest = *select_unpredictable(is_new, entry, &entries[found.min(N - 1)]);
-    let gap = select_unpredictable(is_new, *size % N, found);
-    *size = (*size + usize::from(is_new)).min(N);
+    let gap = select_unpredictable(is_new, len % N, found);
+    let len = (len + usize::from(is_new)).min(N);
     for index in 0..N - 1 {
         entries[index] = entries[index + usize::from(index >= gap)];
     }
-    entries[*size - 1] = newest;
+    entries[len - 1] = newest;
+    *size = len as u8;
 }
 
 #[cfg(test)]
