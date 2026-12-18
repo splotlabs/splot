@@ -111,21 +111,29 @@ impl CdefUnitGrid {
 
 impl CdefSkipGrid {
     def_fns! {
-        pub(crate) fn new(rows: usize, cols: usize, mut values: Vec<u8>) -> Result<Self, CdefError> => {
-            validate_grid_len(rows, cols, values.len())?;
+        pub(crate) fn new(rows: usize, cols: usize, mut values: Vec<u8>, cells: Option<&[u8]>) -> Result<Self, CdefError> => {
+            validate_grid_len(rows, cols, cells.unwrap_or(&values).len())?;
             let blocks = cols.div_ceil(STEP4);
+            let len = rows.div_ceil(STEP4) * blocks;
+            if cells.is_some() {
+                values.clear();
+                values.try_reserve(len).map_err(|_| CdefError::Workspace)?;
+                values.resize(len, 0);
+            }
             for row in (0..rows).step_by(STEP4) {
                 let (top, bot, dst) = (row * cols, (row + 1).min(rows - 1) * cols, row / STEP4 * blocks);
                 for b in 0..cols / STEP4 {
                     let c = b * STEP4;
-                    values[dst + b] = u8::from(values[top + c..top + c + STEP4] == [1, 1] && values[bot + c..bot + c + STEP4] == [1, 1]);
+                    let src = cells.unwrap_or(&values);
+                    values[dst + b] = u8::from(src[top + c..top + c + STEP4] == [1, 1] && src[bot + c..bot + c + STEP4] == [1, 1]);
                 }
                 if !cols.is_multiple_of(STEP4) {
                     let c = cols - 1;
-                    values[dst + c / STEP4] = u8::from(values[top + c] == 1 && values[bot + c] == 1);
+                    let src = cells.unwrap_or(&values);
+                    values[dst + c / STEP4] = u8::from(src[top + c] == 1 && src[bot + c] == 1);
                 }
             }
-            values.truncate(rows.div_ceil(STEP4) * blocks);
+            values.truncate(len);
             Ok(Self { rows, cols, skipped_8x8: values })
         };
         pub(crate) fn into_values(self) -> Vec<u8> => self.skipped_8x8;

@@ -958,7 +958,8 @@ impl IntraTileSyntax {
             coeff,
             mi_sizes: TileMiSizeState::new_for_tile(rows.clone(), cols.clone(), frame.sb_size())
                 .map_err(rule("MI-size state"))?,
-            intra_facts: TileIntraFactsState::new_for_tile(rows.clone(), cols.clone(), sb_size4)
+            intra_facts: frame
+                .intra_facts(rows.clone(), cols.clone())
                 .map_err(rule("neighbour state"))?,
             y_mode_table: intra::YModeTable::default(),
             inter,
@@ -1037,9 +1038,10 @@ impl IntraTileSyntax {
         self.mi_sizes =
             TileMiSizeState::new_for_tile(rows.clone(), cols.clone(), self.frame.sb_size())
                 .map_err(rule("MI-size state"))?;
-        self.intra_facts =
-            TileIntraFactsState::new_for_tile(rows.clone(), cols.clone(), self.sb_size4)
-                .map_err(rule("neighbour state"))?;
+        self.intra_facts = self
+            .frame
+            .intra_facts(rows.clone(), cols.clone())
+            .map_err(rule("neighbour state"))?;
         if let Some(inter) = &mut self.inter {
             inter.reset_for_row(rows.clone(), cols.clone(), base_q_idx as u32)?;
         }

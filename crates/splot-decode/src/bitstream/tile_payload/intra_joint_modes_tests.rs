@@ -19,31 +19,30 @@ fn intra_facts_and_segment_id_state() {
     }
     ok! { matches!(TileIntraFactsState::new_for_tile(0..4, 0..4, 0), Err(TileIntraFactsStateError::EmptySuperblockSize)); }
 
-    let mut seg = TileSegmentIdState::new_for_tile(16..20, 32..37).unwrap();
+    let mut seg = TileSegmentIdState::new_for_tile(16..20, 32..37, None).unwrap();
     seg.record_block(17, 34, 2, 2, 7);
-    eqs! { seg.grid.cells.len() => 20; }
+    eqs! { seg.grid.cells.len() => 20; seg.predicted.cells.capacity() => 0; }
     for (r, c, e) in [
         (17, 34, Some(7)),
         (18, 35, Some(7)),
         (15, 34, None),
         (17, 37, None),
+        (16, 31, None),
     ] {
         assert_eq!(seg.cell(r, c), e);
     }
 
+    eqs! { seg.predictor_and_ctx(18, 35, true, true) => (7, 2); }
     let mut st = TileIntraFactsState::new_for_tile(0..4, 0..4, WHOLE_TILE).unwrap();
+    let dc = IntraJointMode::DC;
     let mk = |d, fsc| {
-        IntraFacts::luma(
-            IntraJointMode::DC,
-            IntraYMode::Dc,
-            d,
-            fsc,
-            MrlSelection::Disabled,
-        )
+        let facts = IntraFacts::luma(dc, IntraYMode::Dc, d, fsc, MrlSelection::Disabled);
+        facts.collocated()
     };
+    assert_ne!(mk(0, 0), IntraFacts::NONE.collocated());
     st.grid_mut().record_block((2, 2), (16, 16), mk(-3, 0));
     st.grid_mut()
-        .record_block((0, 2), (1, 1), IntraFacts::intrabc());
+        .record_block((0, 2), (1, 1), IntraFacts::NONE.collocated());
     let exp = Some(TileIntraYModeFacts {
         y_mode: IntraYMode::Dc,
         angle_delta_y: -3,
@@ -58,7 +57,7 @@ fn intra_facts_and_segment_id_state() {
         assert_eq!(neg_deinterleave(diff, r, 8), e);
     }
 
-    let mut seg2 = TileSegmentIdState::new_for_tile(0..4, 0..4).unwrap();
+    let mut seg2 = TileSegmentIdState::new_for_tile(0..48, 0..4, Some(16)).unwrap();
     eqs! { (seg2.predictor_and_ctx(0, 0, false, false), seg2.predicted_context(0, 0)) => ((0, 0), 0); }
     for (row, col, wd, ht, val) in [(0, 0, 2, 1, 5), (0, 1, 1, 1, 5), (1, 0, 1, 1, 5)] {
         seg2.record_block(row, col, wd, ht, val);
@@ -71,15 +70,11 @@ fn intra_facts_and_segment_id_state() {
     seg2.record_predicted(1, 0, 1, 1, false);
     eqs! { seg2.predicted_context(1, 1) => 1; }
 
-    let mut tr = TileSegmentIdState::new_for_tile(4..8, 8..12).unwrap();
-    tr.record_block(4, 8, 2, 2, 3);
-    for (r, c, e) in [(4, 8, Some(3)), (5, 9, Some(3)), (3, 8, None), (4, 7, None)] {
-        assert_eq!(tr.cell(r, c), e);
-    }
-    eqs! { tr.predictor_and_ctx(5, 9, true, true) => (3, 2); }
-
+    seg2.record_predicted(15, 0, 2, 1, true);
+    seg2.record_predicted(16, 0, 1, 1, true);
+    eqs! { seg2.predicted_context(16, 1) => 2; seg2.predicted.cells.len() => 80; seg2.cell(0, 1) => Some(5); }
     let mut frame = FrameSegmentIdMap::new(4, 6).unwrap();
-    let mut tile = TileSegmentIdState::new_for_tile(1..4, 2..6).unwrap();
+    let mut tile = TileSegmentIdState::new_for_tile(1..4, 2..6, None).unwrap();
     tile.record_block(1, 2, 2, 2, 5);
     tile.record_block(2, 3, 3, 2, 3);
     frame.merge_tile(&tile);

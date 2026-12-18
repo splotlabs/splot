@@ -120,12 +120,12 @@ enum Task {
     ReleaseInputs(CheckFlag),
     /// Verify every tracked `.rs` file starts with the SPDX license header.
     CheckLicenseHeaders,
-    /// Verify Rust source files stay within file, per-crate LOC, and structural anti-slop budgets.
+    /// Verify Rust file sizes, per-crate LOC against the base revision, and structural anti-slop rules.
     CheckSourceLines {
         #[arg(long, value_name = "REV")]
         base: Option<String>,
     },
-    /// Verify implementation comments stay within the repository comment budget.
+    /// Verify implementation comments do not grow past the base revision.
     CheckCommentDensity,
     /// Verify tracked source comments carry no banned AI-slop phrase.
     CheckAiSlop,
@@ -149,7 +149,7 @@ enum Task {
     CheckFixtures,
     /// Verify duplicate-code stays within tools/dupehound/budget.toml.
     CheckDuplication,
-    /// Verify committed manual markdown stays within the documentation budget.
+    /// Verify manual markdown honors the documentation policy and does not grow past the base revision.
     CheckDocBudget,
     /// Render the implementation matrix (docs/IMPLEMENTATION-MATRIX.toml).
     FeatureStatus(feature_status::StatusOptions),

@@ -72,7 +72,7 @@ pub fn resolve_secondary_inverse_transform(
     bit_depth: BitDepth,
     luma_ctx: Option<LumaTransformTypeContext>,
 ) -> Res<Option<SecondaryInverseTransform>> {
-    let Some(ist) = block.intra_ist.filter(|i| i.sec_tx_type != 0) else {
+    let Some(ist) = block.tool.ist().filter(|i| i.sec_tx_type != 0) else {
         return Ok(None);
     };
     if !(2..=6).contains(&lw) || !(2..=6).contains(&lh) {
@@ -143,17 +143,17 @@ pub(crate) fn add_coeff_block_residual_with<T: ReconSample>(
     let (plane, dpcm) = target.quantizer_plane_and_dpcm();
     #[cfg(feature = "block-evidence")]
     let capture = capture_residual(target.plane_id, x, y, size);
-    let allow_fused = !block.lossless && dpcm.is_none();
+    let allow_fused = !block.lossless() && dpcm.is_none();
     if residual_capture_path!(allow_fused, !capture && allow_fused)
         && let Some(fused) = fused_transform(block, size, plane, target.use_ddt)
     {
         let (dc_q, ac_q) = current_quantizers(plane, target.qindex, bit_depth);
         let denom = dq_denom(
             size.sample_count(),
-            target.use_tcq && block.use_tcq,
+            target.use_tcq && block.use_tcq(),
             block.plane_tx_type(),
         );
-        if has_secondary(block) {
+        if block.tool.has_secondary() {
             if add_secondary_residual(backend, sink, sc, block, target, fused, (dc_q, ac_q, denom))?
             {
                 return Ok(());
@@ -209,16 +209,16 @@ fn add_buffered_residual<T: ReconSample>(
         (qindex, quant_plane, bit_depth),
         (lw, lh, block.plane_tx_type()),
         (
-            target.use_tcq && block.use_tcq,
+            target.use_tcq && block.use_tcq(),
             target.use_ddt,
-            block.lossless,
+            block.lossless(),
             dpcm,
         ),
     );
     check_dense_len(block, &setup)?;
     let dc_only = block.eob == 1
         && block.plane_tx_type() == DCT_DCT
-        && !block.lossless
+        && !block.lossless()
         && dpcm.is_none()
         && sec.is_none()
         && setup.params.qm.is_none();
@@ -248,7 +248,6 @@ fn add_buffered_residual<T: ReconSample>(
 }
 
 crate_getters! {
-    fn has_secondary(block: CoeffBlock<'_>) -> bool => block.intra_ist.is_some_and(|ist| ist.sec_tx_type != 0);
     fn dq_denom(pels: usize, use_tcq: bool, tx: usize) -> u32 => 1 << (u32::from(pels > 256) + u32::from(pels > 1024) + u32::from(use_tcq && tx_class(tx) == TransformClass::TwoD));
     #[cfg(feature = "block-evidence")]
     pub(super) fn capture_residual(plane: PlaneId, x: usize, y: usize, size: IntraRectBlockSize) -> bool => stages::captures_block(plane, stages::block_rect(x, y, size));
@@ -279,7 +278,7 @@ fn add_secondary_residual<T: ReconSample>(
     let Some(dst) = sink.residual_rect_mut(target.plane_id, target.x, target.y, size)? else {
         return Ok(false);
     };
-    let quant = if block.scan_order {
+    let quant = if block.scan_order() {
         SecondaryQuant::Scan(block.quant)
     } else {
         SecondaryQuant::Raster(block.quant)
@@ -314,7 +313,7 @@ fn raster_quant<'a>(
     params: &DequantBlockParams,
     scratch: &'a mut [i32],
 ) -> splot_recon::Result<&'a [i32]> {
-    if !block.scan_order {
+    if !block.scan_order() {
         return Ok(block.quant);
     }
     let err = ReconError::BufferLengthMismatch {
@@ -347,7 +346,7 @@ fn block_residual<'s>(
     #[cfg(feature = "block-evidence")] capture: Option<(PlaneId, usize, usize, u32)>,
 ) -> splot_recon::Result<&'s [i32]> {
     let (dequant, p) = (&mut sc.dequant[..setup.adjusted], &setup.params);
-    let coded = if block.scan_order
+    let coded = if block.scan_order()
         && p.qm.is_none()
         && let Some(s) = sec
         && (p.tx_width, p.tx_height) == (s.w, s.h)
@@ -368,7 +367,7 @@ fn block_residual<'s>(
     #[cfg(feature = "block-evidence")]
     if let Some((PlaneId::Y, x, y, qindex)) = capture
         && sec.is_none()
-        && !block.scan_order
+        && !block.scan_order()
         && setup.params.qm.is_none()
         && setup.adjusted == setup.samples
         && let Ok(area) =

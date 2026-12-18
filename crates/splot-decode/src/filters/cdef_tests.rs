@@ -107,7 +107,7 @@ fn run_case<T: ReconSample + PartialEq + core::fmt::Debug>(
     let strengths = [fp(7, 2, 5, 1, 5), fp(11, 4, 0, 2, 6), fp(0, 0, 0, 0, 5)];
     let (ur, uc) = (mr.div_ceil(CDEF_UNIT_MI), mc.div_ceil(CDEF_UNIT_MI));
     let grid = CdefUnitGrid::new(ur, uc, (0..ur * uc).map(|i| (i % 3) as u8).collect()).unwrap();
-    let skip_grid = skip.then(|| CdefSkipGrid::new(mr, mc, (0..mr * mc).map(|i| u8::from((i / 2 + i / mc).is_multiple_of(3))).collect()).unwrap());
+    let skip_grid = skip.then(|| CdefSkipGrid::new(mr, mc, (0..mr * mc).map(|i| u8::from((i / 2 + i / mc).is_multiple_of(3))).collect(), None).unwrap());
     let ll_grid = lossless.then(|| {
         LosslessBlockGrid::from_deblock_blocks(mr, mc, &[DeblockBlock { r: 0, c: 0, n4w: 2, n4h: 2, tx: 0, flags: DeblockBlock::flags(Some(false), true), qindex: 0, prediction: DeblockPredictionUnit::new(0, 0), sub_pu_size: None }], &[]).unwrap()
     });
@@ -166,7 +166,7 @@ fn cdef_strip_oracle_and_stripe_identity() {
 
     let set = |y_pri, uv_pri| CdefFrameParams { y_pri, y_sec: 0, uv_pri, uv_sec: 0, damping: 5 };
     let grid = CdefUnitGrid::new(1, 2, vec![0, 1]).unwrap();
-    let skip_all = CdefSkipGrid::new(8, 32, vec![1; 8 * 32]).unwrap();
+    let skip_all = CdefSkipGrid::new(8, 32, vec![1; 8 * 32], None).unwrap();
     for (s, sk, exp) in [
         ([set(0, 0), set(0, 0)], None, [true, true]),
         ([set(0, 4), set(0, 0)], None, [true, false]),

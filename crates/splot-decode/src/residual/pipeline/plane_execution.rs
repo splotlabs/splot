@@ -116,7 +116,7 @@ impl ResidualReconstructionPlan {
 impl ResidualPlanePlan {
     pub_getters! {
         "Overrides reconstructed transform type when fixed by the plan."
-        fn apply_reconstruction_tx_type(&self, coeffs: &mut LumaCoeffBlock) => { if let Some(tx_type) = self.reconstruction_tx_type { coeffs.plane_tx_type = tx_type; } };
+        fn apply_reconstruction_tx_type(&self, coeffs: &mut LumaCoeffBlock) => { if self.force_idtx { coeffs.plane_tx_type = super::IDTX as u8; } };
         "Returns the lossless sub-unit transform size when a plane splits into lossless units."
         fn lossless_transform_unit_tx_size(&self, segment_lossless: Option<bool>) -> Option<usize> => {
             let tx_size = usize::from(self.tx_size);
@@ -135,17 +135,16 @@ impl ResidualPlanePlan {
         "Builds a per-transform-unit residual plan derived from this plane plan."
         fn transform_unit_plan(&self, block: &PositionedLumaCoeffBlock) -> core::result::Result<ResidualPlanePlan, GeneralIntraResidualError> => {
             let tx = TxShape::from_tx_size(usize::from(block.tx_size)).ok_or(GeneralIntraResidualError::TransformPartitionGeometry { table: "Tx_Width_Log2", index: usize::from(block.tx_size) })?;
-            let (w4, h4) = (tx.width4(), tx.height4());
             Ok(ResidualPlanePlan {
-                tx_size: block.tx_size, x: block.x.into(), y: block.y.into(), tx, residual_width4: w4 as u16, residual_height4: h4 as u16,
-                zero_corners: block.middle, tx_partitioned: true, reconstruction: self.reconstruction.for_luma_transform_row(u32::from(block.y) == self.y), ..*self
+                tx_size: block.tx_size, x: block.x, y: block.y, tx,
+                zero_corners: block.middle, tx_partitioned: true, reconstruction: self.reconstruction.for_luma_transform_row(block.y == self.y), ..*self
             })
         };
         "Returns whether the transform shape fills the residual block."
-        const fn tx_fills_residual_block(&self) -> bool => self.tx.width4() == self.residual_width4 as usize && self.tx.height4() == self.residual_height4 as usize;
+        fn tx_fills_residual_block(&self) -> bool => self.tx == self.residual;
         "Marks this transform in the decoded plane."
         fn publish_transform(&self, block_decoded: &mut TileBlockDecodedState) => {
-            block_decoded.set_transform(self.plane_id.index(), self.x, self.y, self.tx.width4(), self.tx.height4());
+            block_decoded.set_transform(self.plane_id.index(), self.x.into(), self.y.into(), self.tx.width4(), self.tx.height4());
         };
     }
 

@@ -110,7 +110,7 @@ impl DecodedTransformUnit<'_> {
         BlockTransformDetails {
             has_coefficients,
             plane_tx_type,
-            lossless: self.coeffs.lossless,
+            lossless: self.coeffs.lossless(),
         }
     }
     pub(super) fn capture_coefficients(
@@ -124,7 +124,7 @@ impl DecodedTransformUnit<'_> {
         let eob = self.coeffs.eob();
         let cctx = self
             .cctx_u
-            .and_then(|u| u.cctx_type.filter(|&m| m != 0).map(|m| (u, m)));
+            .and_then(|u| u.tool.cctx().filter(|&m| m != 0).map(|m| (u, m)));
         let domain = cctx.map_or(BlockCoefficientDomain::Plane, |(_, mode)| {
             BlockCoefficientDomain::CrossComponent { mode }
         });
@@ -133,7 +133,7 @@ impl DecodedTransformUnit<'_> {
             let block = CoeffBlock::new(self.coeffs, ctx.arena).map_err(unavail)?;
             let scan_map = coefficient_scan_slice(width, height, tx_class(block.plane_tx_type()))
                 .map_err(unavail)?;
-            if block.scan_order {
+            if block.scan_order() {
                 let positions = scan_map.get(..block.quant.len()).ok_or(S::Unavailable)?;
                 for (&v, &pos) in block.quant.iter().zip(positions) {
                     quantized[usize::from(pos)] = v;
@@ -152,7 +152,7 @@ impl DecodedTransformUnit<'_> {
                 id.plane,
                 (id.coded.width(), id.coded.height()),
                 tx_type,
-                block.use_tcq,
+                block.use_tcq(),
                 ctx.bit_depth,
             );
             let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
@@ -182,8 +182,8 @@ impl DecodedTransformUnit<'_> {
             eob,
             domain,
             quantization,
-            use_tcq: self.coeffs.use_tcq,
-            secondary: self.coeffs.intra_ist.map(|i| BlockSecondaryTransform {
+            use_tcq: self.coeffs.use_tcq(),
+            secondary: self.coeffs.tool.ist().map(|i| BlockSecondaryTransform {
                 sec_tx_type: i.sec_tx_type,
                 most_probable_stx_set: i.most_probable_stx_set,
             }),

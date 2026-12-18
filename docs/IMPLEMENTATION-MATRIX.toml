@@ -8869,7 +8869,7 @@ module = "xtask/src/source_lines.rs"
 change_id = "validator-source-line-budget"
 owner = "automation"
 risk = "low"
-notes = "`check-source-lines` warns above 1000 physical Rust source lines, fails above 2500, enforces per-crate Prod/Test LOC budgets (`tools/loc/budget.toml`) and structural anti-slop lints, and emits an optional `--base` PR LOC delta summary. It runs in local and GitHub CI."
+notes = "`check-source-lines` warns above 1000 physical Rust source lines, fails above 2500, gates per-crate Prod/Test LOC on the merge base (a `Loc-Accept` commit trailer accepts growth), enforces structural anti-slop lints, and emits a `--base` LOC delta summary. It runs in local and GitHub CI."
 
 [feature.status]
 mapped = "done"
@@ -9211,7 +9211,6 @@ fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/fsc_block.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass/geometry.rs",
     "crates/splot-recon/src/intra_directional_angle.rs",
-    "tools/comments/budget.toml",
     "tools/dupehound/budget.toml",
     "change_id:decoder-runtime-deslop/proposal.md",
     "change_id:decoder-runtime-deslop/tasks.md",
@@ -13915,7 +13914,7 @@ module = "xtask/src/comment_density.rs"
 change_id = "comment-density-ratchet"
 owner = "automation"
 risk = "low"
-notes = "check-comment-density budgets full-line Rust implementation comments under crates, xtask, and fuzz targets. It excludes SPDX, Rustdoc, generated sources, and comment-looking string contents; the current ceiling lives in tools/comments/budget.toml."
+notes = "check-comment-density budgets full-line Rust implementation comments under crates, xtask, and fuzz targets. It excludes SPDX, Rustdoc, generated sources, and comment-looking string contents; the merge base holds the ceiling and a `Loc-Accept` commit trailer accepts growth."
 
 [feature.status]
 mapped = "done"
@@ -13940,7 +13939,6 @@ commands = [
     "cargo xtask ci",
 ]
 fixtures = [
-    "tools/comments/budget.toml",
     "xtask/src/comment_density.rs",
     ".github/workflows/ci.yml",
     "AGENTS.md",
@@ -14046,7 +14044,7 @@ module = "xtask/src/doc_budget.rs"
 change_id = "doc-budget-gate"
 owner = "automation"
 risk = "low"
-notes = "check-doc-budget limits committed manual Markdown, excluding the spec mirror and designated legal/fixture notices. It rejects generated status reports and archive/status-document bypasses; status renders remain available on demand."
+notes = "check-doc-budget gates committed manual Markdown on the merge base, excluding the spec mirror and designated legal/fixture notices. It rejects generated status reports and archive/status-document bypasses; status renders remain available on demand."
 
 [feature.status]
 mapped = "done"

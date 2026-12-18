@@ -529,7 +529,7 @@ inter_fns! {
         };
         row.replay_flags(grid, params.frame_mv_precision())?;
         state.resolve_unit(grid, (sequence, core, params), temporal_view, row.superblocks.len(), row, tile.tile_offset)?;
-        resolve.pending_bounds.merge(row_gate.bounds_for_row(row));
+        row_gate.include_row(row, &mut resolve.pending_bounds);
         resolve.next += 1;
         Ok(true)
     };
