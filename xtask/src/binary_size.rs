@@ -31,7 +31,7 @@ pub(crate) fn check_binary_size(root: &Path, artifact: Option<Artifact>) -> Resu
     let budgets: Budgets = load_toml(&root.join(BUDGET_REL))?;
     let target = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
     if artifact != Some(Artifact::Capi) {
-        let cli = crate::conformance::build_splot_binary(root, true)?;
+        let cli = crate::conformance::build_splot_binary(root, &["--release"])?;
         check_artifact("splot", &cli, budgets.budget.get(&target).copied(), &target)?;
     }
     if artifact != Some(Artifact::Cli) {

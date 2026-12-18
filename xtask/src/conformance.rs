@@ -46,7 +46,7 @@ pub(crate) fn run_conformance(root: &Path) -> Result<()> {
     if m.vector.is_empty() {
         bail!("manifest {} has no [[vector]] entries", mpath.display());
     }
-    let (splot, mut fails) = (build_splot_binary(root, false)?, 0usize);
+    let (splot, mut fails) = (build_splot_binary(root, &[])?, 0usize);
     eprintln!(
         "conformance: validating {} committed vector(s) (no AVM)",
         m.vector.len()
@@ -97,20 +97,11 @@ fn check_entry(expect: &Expect, got: &BTreeSet<String>) -> Result<(), String> {
     }
 }
 
-pub(crate) fn build_splot_binary(root: &Path, release: bool) -> Result<PathBuf> {
-    let mut args = vec![
-        "build",
-        "--locked",
-        "-p",
-        "splot-cli",
-        "--bin",
-        "splot",
-        "--message-format=json",
-    ];
-    if release {
-        args.push("--release");
-    }
-    let out = run_checked(cargo_bin(), Some(root), &[], &args)?;
+pub(crate) fn build_splot_binary(root: &Path, flags: &[&str]) -> Result<PathBuf> {
+    let args = "build --locked -p splot-cli --bin splot --message-format=json"
+        .split_whitespace()
+        .chain(flags.iter().copied());
+    let out = run_checked(cargo_bin(), Some(root), &[], args)?;
     for line in String::from_utf8(out.stdout)
         .context("non-UTF-8 cargo JSON")?
         .lines()

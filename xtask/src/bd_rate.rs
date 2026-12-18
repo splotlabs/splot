@@ -49,7 +49,7 @@ pub(crate) fn run_bd_rate(root: &Path, options: &BdRateOptions) -> Result<()> {
         p
     };
     let source = y4m_luma(&read_bytes(&clip)?, options.frames)?;
-    let splot = crate::conformance::build_splot_binary(root, true)?;
+    let splot = crate::conformance::build_splot_binary(root, &["--release"])?;
     let avmenc = std::env::var_os("AVMENC").map(PathBuf::from);
     let (anchor_is_splot, anchor_bin) = match (&options.baseline, &avmenc) {
         (Some(b), _) => (true, b.as_path()),
