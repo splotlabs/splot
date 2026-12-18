@@ -12,7 +12,7 @@ use crate::prediction::inter::{InterResidual, InterResidualBlock};
 inter_fns! {
     #[cold]
     pub(super) fn observe_leaf(evidence: BlockEvidenceTile<'_>, context: &BlockDecodeContext<'_>, frontier: &DecodeBlockFrontier) => {
-        let Some(entry) = context.entries.last() else { return; };
+        let Some(entry) = context.sink.entries.last() else { return; };
         let coeff_ctx = |qindex, segment_id| TransformCoefficientContext {
             arena: context.sink.residual_arena, qindex, segment_id, bit_depth: context.sink.params.bit_depth,
         };

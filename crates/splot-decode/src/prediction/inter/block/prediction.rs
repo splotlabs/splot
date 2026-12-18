@@ -20,7 +20,7 @@ inter_fns! {
 inter_structs! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(super) struct InterPlacement {
-        chroma_origin: [u16; 2], chroma_size: Option<BlockSize>, sub8x8_chroma: Option<bool>,
+        chroma_mi_origin: [u16; 2], chroma_mi_size: [u8; 2], sub8x8_chroma: Option<bool>,
         interintra_chroma: bool, interintra_edges: [IntraEdgeAvailability; 2],
     }
 }
@@ -29,19 +29,21 @@ impl InterPlacement {
     inter_fns! {
         pub(super) fn new(f: &DecodeBlockFrontier, (r, c): (usize, usize), chroma_planes: bool) -> Self => {
             let cr = f.chroma_ref_geometry();
+            let (col, row, size) = if f.has_chroma { (cr.col(), cr.row(), cr.size()) } else { (f.c, f.r, f.b_size) };
             let predict_chroma = chroma_planes && !f.is_luma_part();
             let mixed_offset = !f.is_luma_part() && !f.is_chroma_part() && f.is_mixed_region() && f.chroma_offset;
             Self {
-                chroma_origin: [cr.col() as u16, cr.row() as u16], chroma_size: f.has_chroma.then_some(cr.size()),
+                chroma_mi_origin: [col as u16, row as u16], chroma_mi_size: [size.num_4x4_wide() as u8, size.num_4x4_high() as u8],
                 sub8x8_chroma: predict_chroma.then(|| sub8x8_chroma_disables_compound(f.b_size, cr.size())),
                 interintra_chroma: f.has_chroma && !mixed_offset,
                 interintra_edges: [IntraEdgeAvailability::new(f.r > r, f.c > c), IntraEdgeAvailability::new(f.has_chroma && cr.row() > r, f.has_chroma && cr.col() > c)],
             }
         };
+        #[cfg_attr(not(debug_assertions), inline(always))]
         pub(super) fn place(self, (row, col, w, h): (usize, usize, usize, usize), block: InterBlock) -> PlacedInterBlock => {
             let luma = [col, row, w, h].map(|v| (v * 4) as u32);
-            let [x, y] = self.chroma_origin.map(|v| u32::from(v) * 4);
-            let chroma_luma = self.chroma_size.map_or(luma, |s| [x, y, s.width_samples() as u32, s.height_samples() as u32]);
+            let ([x, y], [cw, ch]) = (self.chroma_mi_origin, self.chroma_mi_size);
+            let chroma_luma = [x, y, u16::from(cw), u16::from(ch)].map(|v| u32::from(v) * 4);
             PlacedInterBlock { luma, chroma_luma, predict_chroma: self.sub8x8_chroma.is_some(), sub8x8_chroma: self.sub8x8_chroma == Some(true), interintra_chroma: self.interintra_chroma, interintra_edges: self.interintra_edges, block }
         };
     }

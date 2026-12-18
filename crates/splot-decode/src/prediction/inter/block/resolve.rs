@@ -205,10 +205,6 @@ inter_fns! {
             let sb_entries = entries.get_mut(sb.entries.clone()).ok_or_else(invalid_inter_tile_scheduling_state)?;
             for entry in sb_entries {
                 let (mr, mc, w, h) = entry.publication.tree_block(sb.origin);
-                if matches!(entry.state, EntryState::OutOfFrame) {
-                    if LOCAL_IBC && let Some(ibc) = state.ibc_local.as_mut() { ibc.record_out_of_frame(mr, mc, w, h, sb.bru_inactive); }
-                    continue;
-                }
                 let enter = |state: &mut MvResolutionState<'_>| {
                     if LOCAL_IBC && let Some(ibc) = state.ibc_local.as_mut() { ibc.enter_leaf(mr, mc, w, h, sb.bru_inactive); }
                 };
@@ -226,7 +222,10 @@ inter_fns! {
                         if let Some(bank) = state.ref_mv_bank.as_mut() { bank.update_count_for_non_inter(mr, mc, w, h, intrabc_sb_h4); }
                     }
                     enter(state);
-                } else { continue; }
+                } else {
+                    if LOCAL_IBC && matches!(entry.state, EntryState::OutOfFrame) && let Some(ibc) = state.ibc_local.as_mut() { ibc.record_out_of_frame(mr, mc, w, h, sb.bru_inactive); }
+                    continue;
+                }
                 if LOCAL_IBC && let Some(ibc) = state.ibc_local.as_mut() { ibc.finish_large_leaf(mr, mc, w, h, sb.bru_inactive); }
             }
         }

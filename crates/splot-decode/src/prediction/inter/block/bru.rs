@@ -10,10 +10,8 @@ use splot_recon::InterpolationFilter as ReconInterpolationFilter;
 use super::super::find_mv_stack::BlockPrecisionRecord;
 use super::super::read_mv::MV_PRECISION_ONE_PEL;
 use super::resolve::{InterBlockSyntax, InterMotionSyntax};
-use super::{BlockDecodeContext, finish_inter_leaf, tile};
-use crate::bitstream::tile_payload::{
-    DecodeBlockFrontier, DecodeTileWorkUnit, DecodedLeafPublication,
-};
+use super::{BlockDecodeContext, finish_inter_leaf};
+use crate::bitstream::tile_payload::{DecodeBlockFrontier, DecodeTileWorkUnit};
 use crate::error::Result;
 
 inter_fns! {
@@ -27,7 +25,7 @@ inter_fns! {
         context.gdf_state.read_for_block(work_unit, symbols, frontier, tile_offset)?;
         context.ccso_state.read_for_block(work_unit, symbols, frontier, tile_offset)?;
         let block_qindex = super::segment_block_qindex(context.sink.sequence, context.sink.core, 0, context.delta_q_state.qindex_u32());
-        let state = finish_inter_leaf(
+        finish_inter_leaf(
             work_unit, symbols, &mut context.sink, frontier,
             InterBlockSyntax {
                 motion: InterMotionSyntax::Bru, interp: ReconInterpolationFilter::EightTapSharp,
@@ -36,8 +34,6 @@ inter_fns! {
             },
             super::deferred_recon::ParsedInterBlock { ref_frame0: bru_ref, ..Default::default() },
             None, (n4w, n4h), (1, 0, block_qindex),
-        )?;
-        context.entries.push(tile::ReconRowEntry::new(DecodedLeafPublication::from_frontier(frontier, context.sb_mask), state));
-        Ok(())
+        )
     };
 }

@@ -307,7 +307,8 @@ impl<'payload> crate::bitstream::tile_payload::LeafDecoder<'payload>
 
     fn on_out_of_frame_partition(&mut self, publication: DecodedLeafPublication) {
         if self.sink.params.allow_local_intrabc {
-            self.entries
+            self.sink
+                .entries
                 .push(ReconRowEntry::new(publication, EntryState::OutOfFrame));
         }
     }
@@ -419,22 +420,22 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
                     sequence: context.sequence, core: context.core, params: context.params, tile_offset,
                     coeff_ctx: &mut self.coeff_ctx, luma_tx_types: &mut self.luma_tx_types,
                     residual_blocks: &mut row.residual_blocks, residual_arena: &mut row.residual_coeffs,
-                    mv_grid: &mut self.mv_grid, filter_records: &mut row.filter_records, slots: &mut row.slots, sb_has_intrabc: false,
+                    mv_grid: &mut self.mv_grid, filter_records: &mut row.filter_records, slots: &mut row.slots, entries: &mut row.entries, sb_mask, sb_has_intrabc: false,
                 },
                 previous_segment_ids: context.previous_segment_ids,
                 gdf_state: &mut self.output.gdf_state, cdef_state: &mut self.output.cdef_state,
                 ccso_state: &mut self.output.ccso_state, delta_q_state: &mut self.delta_q_state,
-                segment_id_state: &mut self.output.segment_id_state, entries: &mut row.entries,
+                segment_id_state: &mut self.output.segment_id_state,
                 #[cfg(feature = "block-evidence")] evidence_parent: None,
-                sb_mask, arena: &mut row.residual_planes,
+                arena: &mut row.residual_planes,
             };
             let mut on_published = |_: DecodedLeafPublication, ()| {};
             loop {
                 block_context.sink.sb_has_intrabc = false;
-                let first = block_context.entries.len();
+                let first = block_context.sink.entries.len();
                 let Some(origin) = walk.decode_next_superblock(tile, &mut block_context, &mut on_published)
                     .map_err(|e| map_inter_multiblock_error(e, tile_offset))? else { return Ok(false); };
-                if let Some(sb) = ReconSuperblock::new(origin, first..block_context.entries.len(), walk.allow_extra_ibc_range(), walk.bru_mode() == crate::bitstream::tile_payload::BRU_INACTIVE) {
+                if let Some(sb) = ReconSuperblock::new(origin, first..block_context.sink.entries.len(), walk.allow_extra_ibc_range(), walk.bru_mode() == crate::bitstream::tile_payload::BRU_INACTIVE) {
                     row.superblocks.push(sb);
                     if block_context.sink.sb_has_intrabc { row.intrabc_end = row.superblocks.len(); }
                 }
@@ -541,9 +542,11 @@ impl ReconRowEntry {
             EntryState::Intra(_) | EntryState::OutOfFrame | EntryState::Spent => None,
         };
         pub(super) fn slot['a](&self, slots: &'a [LeafSlot]) -> Option<&'a LeafSlot> => slots.get(self.slot_index()?);
-        pub(super) fn inter(&self, slots: &[LeafSlot], origin: [usize; 2]) -> Option<deferred_recon::InterReconCommand> => match (&self.state, self.slot(slots)) {
-            (EntryState::Inter(_, placement), Some(LeafSlot::Inter(resolved))) => Some(deferred_recon::InterReconCommand::from_resolved(resolved, *placement, self.publication.tree_block(origin))),
-            _ => None,
+        #[cfg_attr(not(debug_assertions), inline(always))]
+        pub(super) fn inter(&self, slots: &[LeafSlot], origin: [usize; 2]) -> Option<deferred_recon::InterReconCommand> => {
+            let EntryState::Inter(index, placement) = self.state else { return None; };
+            let LeafSlot::Inter(resolved) = slots.get(index as usize)? else { return None; };
+            Some(deferred_recon::InterReconCommand::from_resolved(resolved, placement, self.publication.tree_block(origin)))
         };
         pub(super) fn slot_mut['a](&self, slots: &'a mut [LeafSlot]) -> Option<&'a mut LeafSlot> => slots.get_mut(self.slot_index()?);
         pub(super) fn temporal_clear_record(&self, origin: [usize; 2]) -> Option<TemporalMotionBlock> => {

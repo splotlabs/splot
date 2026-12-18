@@ -48,12 +48,13 @@ inter_fns! {
                                 }
                                 cmd.reconstruct(backend, residual_planes, residual_coeffs, scratch.general_intra_mut(), workspace, block_decoded, shared.tile_offset)
                             }
-                            (_, Some(LeafSlot::Intrabc(cmd))) => cmd.reconstruct(backend, residual_blocks, residual_coeffs, workspace),
-                            (EntryState::Inter(_, _), _) => {
-                                let cmd = entry.inter(slots, superblock.origin).ok_or_else(super::invalid_inter_tile_scheduling_state)?;
+                            (EntryState::Intrabc(_), Some(LeafSlot::Intrabc(cmd))) => cmd.reconstruct(backend, residual_blocks, residual_coeffs, workspace),
+                            (EntryState::Inter(_, placement), Some(LeafSlot::Inter(resolved))) => {
+                                let cmd = deferred_recon::InterReconCommand::from_resolved(resolved, *placement, entry.publication.tree_block(superblock.origin));
                                 scratch.reconstruct(backend, &cmd, &mut CurrentFrameSurface::Frame(workspace), block_decoded, motion_owed.then_some(&mut *temporal), residual_blocks, residual_coeffs, shared)
                             }
-                            _ => Ok(()),
+                            (EntryState::OutOfFrame | EntryState::Spent, _) => Ok(()),
+                            _ => Err(super::invalid_inter_tile_scheduling_state()),
                         }?;
                         if offset < last_reader.unwrap_or(0) { entry.publication.publish_block_decoded(block_decoded); }
                     }

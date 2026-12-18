@@ -160,8 +160,7 @@ impl PendingInterBlock {
                 _ => (None, InterReconKind::Single),
             };
             let block = MvBlockContext {
-                mi_row, mi_col, bw4, bh4,
-                sb_h4: state.sb_h4, ref_frame0, ref_frame1, mi_rows: state.mi_rows, mi_cols: state.mi_cols,
+                mi_row, mi_col, bw4, bh4, sb_h4: state.sb_h4, ref_frame0, ref_frame1, mi_rows: state.mi_rows, mi_cols: state.mi_cols,
             };
             let mut resolved = resolve_inter_block(&block, syntax, self.leaf, state)?;
             predict_by_translation_under_integer_mv(syntax, state.core, &mut resolved);
@@ -190,6 +189,7 @@ impl super::InterBlock {
 
 impl InterReconCommand {
     inter_fns! {
+        #[cfg_attr(not(debug_assertions), inline(always))]
         pub(super) fn from_resolved(resolved: &ResolvedInter, placement: super::prediction::InterPlacement, rect: (usize, usize, usize, usize)) -> Self =>
             Self { placed: placement.place(rect, resolved.block.clone()), segment_id: resolved.segment_id, qindex: resolved.qindex, kind: resolved.kind };
         pub(super) const fn is_tip(&self) -> bool => matches!(self.kind, InterReconKind::Tip { .. });
@@ -215,8 +215,6 @@ impl InterReconCommand {
             InterReconKind::Compound { use_refinemv, refinemv_switchable } if use_refinemv || self.placed.block.optflow_distances.is_some() => Some((use_refinemv, refinemv_switchable)),
             _ => None,
         };
-        fn append_records[T: ReconSample](&self, backend: splot_core::simd::SimdBackend, records: &mut Vec<TemporalMotionBlock>, shared: &ReconShared<'_, T>, motion: Option<&mc::RefinedUnits>) -> Result<()> =>
-            append_temporal_motion(backend, records, shared.ref_facts, &self.placed, motion);
     }
 }
 
@@ -244,10 +242,10 @@ impl<T: ReconSample> InterReconScratch<T> {
                     backend, sink, &mut self.refined, &command.placed, flags,
                     ((shared.ref_frame_idx, &shared.held), shared.reference),
                     block_decoded.is_some(), shared.tile_offset,
-                    |units| records.map_or(Ok(()), |r| command.append_records(backend, r, shared, Some(units))),
+                    |units| records.map_or(Ok(()), |r| append_temporal_motion(backend, r, shared.ref_facts, &command.placed, Some(units))),
                 );
             }
-            if let Some(records) = records { command.append_records(backend, records, shared, None)?; }
+            if let Some(records) = records { append_temporal_motion(backend, records, shared.ref_facts, &command.placed, None)?; }
             let Some(block_decoded) = block_decoded else { return Ok(()); };
             let lists = (shared.ref_frame_idx, &shared.held);
             match &mut *sink {
