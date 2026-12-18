@@ -168,14 +168,16 @@ impl MvStack {
     }
 }
 
-impl<const LISTS: usize> PartialEq for CandidateStack<LISTS> {
+impl PartialEq for MvStack {
     fn eq(&self, other: &Self) -> bool {
         let n = self.len;
-        n == other.len && self.mvs[..n] == other.mvs[..n] && self.sources[..n] == other.sources[..n]
+        n == other.len
+            && self.mvs[..n] == other.mvs[..n]
+            && (0..n).all(|i| self.sources[i].offsets == other.sources[i].offsets)
     }
 }
 
-impl<const LISTS: usize> Eq for CandidateStack<LISTS> {}
+impl Eq for MvStack {}
 
 impl CompoundMvStack {
     #[cfg(test)]
