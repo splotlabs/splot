@@ -107,7 +107,7 @@ fn populate_sink<T: ReconSample>(
                     let i = recs.lr_unit_filters.len();
                     let mut coeffs = [0i16; WIENER_NS_CHROMA_COEFFS];
                     (coeffs[0], coeffs[1]) = (5, -3);
-                    recs.lr_unit_filters.push(WienerNsLrUnitFilter { plane, unit_row: ur, unit_col: 0, coeff_count: WIENER_NS_CHROMA_COEFFS, coeffs });
+                    recs.lr_unit_filters.push(WienerNsLrUnitFilter { plane: plane as u8, unit_row: ur as u16, unit_col: 0, coeffs });
                     i
                 });
                 let restoration_type = if plane == 0 && idx % 2 == 1 { LrUnitRestorationType::PcWiener } else { LrUnitRestorationType::WienerNonsep };
@@ -117,6 +117,7 @@ fn populate_sink<T: ReconSample>(
                     luma_start_x: 0, luma_end_x: (w - 1) as u16, luma_start_y: 0, luma_end_y: (h - 1) as u16,
                     luma_stripe_start_y: sy as u16, luma_stripe_end_y: (ey - 1) as u16, unit_filter_index: unit_filter_index.map(|i| i as u32),
                 });
+                if plane != 0 { assert!(lr_unit_coeffs::<WIENER_NS_LUMA_COEFFS>(&recs.lr_unit_filters, recs.lr_source_blocks.last().unwrap()).is_err()); }
             }
         }
     }
