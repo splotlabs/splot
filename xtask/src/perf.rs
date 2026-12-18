@@ -10,7 +10,9 @@ use std::process::{Command, Output, Stdio};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 
-use crate::util::{ensure_dir, os_args, run_checked, run_git, run_status, write_bytes, ws_args};
+use crate::util::{
+    ensure_dir, os_args, run_checked, run_git, run_status, trailer_values, write_bytes, ws_args,
+};
 
 const STREAMS: [(&str, &str, u32); 5] = [
     ("DOTA2", "DOTA2_1920x1080_60_8bit_420_qp135_130f.ivf", 20),
@@ -90,19 +92,9 @@ pub(crate) fn run_perf(root: &Path, options: &PerfOptions) -> Result<()> {
     let base_sha = run_git(root, &["rev-parse", "--verify", &rev])?
         .trim()
         .to_owned();
-    let range = format!("{base_sha}..HEAD");
-    let log = run_git(
-        root,
-        &[
-            "log",
-            "--format=%(trailers:key=Perf-Accept,valueonly,unfold)",
-            &range,
-        ],
-    )?;
-    let accepts: Vec<Accept> = log
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(parse_accept)
+    let accepts: Vec<Accept> = trailer_values(root, &format!("{base_sha}..HEAD"), "Perf-Accept")?
+        .iter()
+        .map(|v| parse_accept(v))
         .collect::<Result<_>>()?;
     let streams = root.join(&options.streams);
     fetch_streams(root, &streams)?;

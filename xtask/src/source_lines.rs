@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Source-file size, per-crate LOC budget, structural anti-slop, and PR delta checks.
+//! Source-file size, base-revision line gate, structural anti-slop, and PR delta checks.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -11,32 +11,73 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, Result, bail};
-use serde::Deserialize;
 
 use crate::util::{
-    enforce_budget, fail_if_nonempty, ident_at, is_ident_byte, load_toml, read_text,
-    rel_slash_path, report_policy_violations, run_git, strip_code_line, strip_vis, tracked_files,
+    fail_if_nonempty, ident_at, is_ident_byte, read_text, rel_slash_path, report_policy_violations,
+    run_git, strip_code_line, strip_vis, tracked_files, trailer_values,
 };
 
 const SOFT_LIMIT: usize = 1_000;
 const HARD_LIMIT: usize = 2_500;
-const LOC_BUDGET_PATH: &str = "tools/loc/budget.toml";
 const ALLOWED_SINGLE_IMPL: &[&str] = &["LeafDecoder"];
 const REC_PART_FILES: &[&str] = &[
     "crates/splot-decode/src/bitstream/tile_payload/partition_traversal/tree_walk.rs",
     "crates/splot-decode/src/bitstream/tile_payload/cdf/partition_read.rs",
 ];
 
-#[derive(Deserialize)]
-struct LocBudget {
-    max_non_encode_prod_lines: u64,
-    max_non_encode_test_lines: u64,
-    crates: BTreeMap<String, CrateLocBudget>,
+/// Line counts at the merge base of HEAD and `--base`, `SPLOT_LOC_BASE`, or
+/// `origin/main` are the ceilings. A `Loc-Accept: <unit> +N <reason>` trailer
+/// on a commit after that base accepts growth of one unit.
+#[derive(Debug)]
+pub(crate) struct LineGate {
+    pub(crate) base: String,
+    accepted: BTreeMap<String, u64>,
 }
-#[derive(Deserialize)]
-struct CrateLocBudget {
-    max_prod_lines: u64,
-    max_test_lines: u64,
+
+impl LineGate {
+    pub(crate) fn open(root: &Path, base_rev: Option<&str>) -> Result<Self> {
+        let env = std::env::var("SPLOT_LOC_BASE").ok();
+        let rev = base_rev
+            .or(env.as_deref().filter(|s| !s.is_empty()))
+            .unwrap_or("origin/main");
+        let base = run_git(root, &["merge-base", rev, "HEAD"]).with_context(|| {
+            format!("line gates need base revision `{rev}`: fetch it, pass `--base <rev>`, or set SPLOT_LOC_BASE")
+        })?;
+        let base = base.trim().to_owned();
+        let trailers = trailer_values(root, &format!("{base}..HEAD"), "Loc-Accept")?;
+        Ok(Self {
+            accepted: parse_accepts(&trailers)?,
+            base,
+        })
+    }
+
+    pub(crate) fn enforce(&self, check: &str, unit: &str, head: u64, base: u64) -> Result<()> {
+        let accepted = self.accepted.get(unit).copied().unwrap_or(0);
+        if head > base + accepted {
+            bail!(
+                "{check}: {unit} grew from {base} to {head} (accepted: +{accepted}); simplify first, and only for net-new capability add the commit trailer `Loc-Accept: {unit} +{} <reason>`",
+                head - base
+            );
+        }
+        Ok(())
+    }
+}
+
+fn parse_accepts(values: &[String]) -> Result<BTreeMap<String, u64>> {
+    let mut accepted = BTreeMap::new();
+    for value in values {
+        let mut words = value.split_whitespace();
+        let unit = words.next();
+        let lines = words
+            .next()
+            .and_then(|w| w.strip_prefix('+')?.parse::<u64>().ok());
+        let (Some(unit), Some(lines), Some(_)) = (unit, lines, words.next()) else {
+            bail!("malformed `Loc-Accept: {value}`; expected `<unit> +N <reason>`");
+        };
+        let most = accepted.entry(unit.to_owned()).or_default();
+        *most = lines.max(*most);
+    }
+    Ok(accepted)
 }
 
 type FileCounts = Vec<(String, usize)>;
@@ -65,36 +106,29 @@ pub(crate) fn check_source_lines(root: &Path, base_rev: Option<&str>) -> Result<
         format_args!("check-source-lines: {} hard violation(s)", hard.len()),
     )?;
     let scan = classify_repo(&files);
-    let budget: LocBudget = load_toml(&root.join(LOC_BUDGET_PATH))?;
-    let (over, ratchet) = check_loc_budgets(&scan, &budget);
-    for l in &ratchet {
-        eprintln!("check-source-lines: {l}");
+    let gate = LineGate::open(root, base_rev)?;
+    let base = classify_repo(&base_files(root, &gate.base, "rs")?);
+    let md = render_delta_markdown(&gate.base, &base, &scan);
+    if base_rev.is_some() {
+        println!("{md}");
     }
-    let env_base = std::env::var("SPLOT_LOC_BASE_SHA")
-        .ok()
-        .filter(|s| !s.is_empty() && !s.bytes().all(|b| b == b'0'));
-    if let Some(rev) = base_rev.or(env_base.as_deref())
-        && (base_rev.is_some() || std::env::var_os("GITHUB_STEP_SUMMARY").is_some())
-        && let Some(base_files) = load_git_rust_files(root, rev)?
+    if base.0 != scan.0
+        && let Some(p) = std::env::var_os("GITHUB_STEP_SUMMARY")
     {
-        let md = render_delta_markdown(rev, &classify_repo(&base_files), &scan, &budget);
-        if base_rev.is_some() {
-            println!("{md}");
-        }
-        if let Some(p) = std::env::var_os("GITHUB_STEP_SUMMARY") {
-            writeln!(
-                OpenOptions::new().create(true).append(true).open(p)?,
-                "\n{md}"
-            )?;
-        }
+        writeln!(
+            OpenOptions::new().create(true).append(true).open(p)?,
+            "\n{md}"
+        )?;
     }
     report_policy_violations("check-structural-policy", check_structural_policy(&scan.2))?;
+    let over = loc_growth(&gate, &base, &scan);
     fail_if_nonempty(
         "error: ",
         &over,
         format_args!(
-            "check-source-lines: {} LOC budget violation(s) against {LOC_BUDGET_PATH}",
-            over.len()
+            "check-source-lines: {} LOC unit(s) grew past base {}",
+            over.len(),
+            gate.base
         ),
     )?;
     eprintln!(
@@ -279,42 +313,20 @@ fn classify_repo(files: &BTreeMap<String, String>) -> RepoScan {
     (by_t, ne, prod_lines)
 }
 
-fn check_loc_budgets(scan: &RepoScan, b: &LocBudget) -> (Vec<String>, Vec<String>) {
-    let (mut over, mut ratchet) = (Vec::new(), Vec::new());
-    let mut pairs = vec![
-        (
-            "non-encode prod lines".into(),
-            scan.1.0,
-            b.max_non_encode_prod_lines,
-        ),
-        (
-            "non-encode test lines".into(),
-            scan.1.1,
-            b.max_non_encode_test_lines,
-        ),
-    ];
-    for (t, &(pr, te)) in scan.0.iter().filter(|(t, _)| *t != "splot-encode") {
-        if let Some(cb) = b.crates.get(t) {
-            pairs.extend([
-                (format!("{t} prod lines"), pr, cb.max_prod_lines),
-                (format!("{t} test lines"), te, cb.max_test_lines),
-            ]);
-        } else {
-            over.push(format!("missing [crates.{t}] entry in {LOC_BUDGET_PATH}"));
+fn loc_growth(gate: &LineGate, base: &RepoScan, head: &RepoScan) -> Vec<String> {
+    let mut over = Vec::new();
+    for (target, &(prod, test)) in head.0.iter().filter(|(t, _)| *t != "splot-encode") {
+        let (base_prod, base_test) = base.0.get(target).copied().unwrap_or_default();
+        for (kind, head, base) in [("prod", prod, base_prod), ("test", test, base_test)] {
+            let unit = format!("{target}:{kind}");
+            over.extend(
+                gate.enforce("loc-gate", &unit, head, base)
+                    .err()
+                    .map(|e| e.to_string()),
+            );
         }
     }
-    let oh = format!(
-        "; simplify the touched crate first — never raise {LOC_BUDGET_PATH} for refactors or scaffolding (explain genuine net-new feature deltas in the PR body)"
-    );
-    for (lbl, act, ceil) in pairs {
-        let uh = format!("; ratchet {lbl} in {LOC_BUDGET_PATH} down to {act}");
-        match enforce_budget("loc-budget", &lbl, act, ceil, &oh, &uh) {
-            Ok(m) if act < ceil => ratchet.push(m),
-            Ok(_) => {}
-            Err(e) => over.push(e.to_string()),
-        }
-    }
-    (over, ratchet)
+    over
 }
 
 fn is_word(s: &str, i: usize, len: usize) -> bool {
@@ -478,10 +490,9 @@ fn check_structural_policy(prod: &ProdLines) -> Vec<String> {
     v
 }
 
-fn load_git_rust_files(root: &Path, rev: &str) -> Result<Option<BTreeMap<String, String>>> {
-    let Ok(tree) = run_git(root, &["ls-tree", "-r", rev]) else {
-        return Ok(None);
-    };
+/// Text of every `ext` file in the tree of `rev`, by repository path.
+pub(crate) fn base_files(root: &Path, rev: &str, ext: &str) -> Result<BTreeMap<String, String>> {
+    let tree = run_git(root, &["ls-tree", "-r", rev])?;
     let entries: Vec<(String, String)> = tree
         .lines()
         .filter_map(|l| {
@@ -491,7 +502,7 @@ fn load_git_rust_files(root: &Path, rev: &str) -> Result<Option<BTreeMap<String,
             let (_, k, sha) = (c.next()?, c.next()?, c.next()?);
             (Path::new(&p)
                 .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("rs"))
+                .is_some_and(|e| e.eq_ignore_ascii_case(ext))
                 && k == "blob")
                 .then(|| (sha.to_owned(), p))
         })
@@ -538,14 +549,14 @@ fn load_git_rust_files(root: &Path, rev: &str) -> Result<Option<BTreeMap<String,
             cur += sz + 1;
         }
     }
-    Ok(Some(files))
+    Ok(files)
 }
 
-fn render_delta_markdown(rev: &str, base: &RepoScan, head: &RepoScan, b: &LocBudget) -> String {
-    type DeltaRow<'a> = (&'a str, (u64, u64), (u64, u64), Option<(u64, u64)>);
+fn render_delta_markdown(rev: &str, base: &RepoScan, head: &RepoScan) -> String {
+    type DeltaRow<'a> = (&'a str, (u64, u64), (u64, u64));
     let short = &rev[..rev.len().min(12)];
     let mut out = format!(
-        "### Rust LOC delta: head vs base `{short}`\n\n| Target | Base Prod | Head Prod | Δ Prod | Budget Prod | Base Test | Head Test | Δ Test | Budget Test |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|\n"
+        "### Rust LOC delta: head vs base `{short}`\n\n| Target | Base Prod | Head Prod | Δ Prod | Base Test | Head Test | Δ Test |\n|---|---:|---:|---:|---:|---:|---:|\n"
     );
     let tgts: BTreeSet<&str> = base
         .0
@@ -557,39 +568,21 @@ fn render_delta_markdown(rev: &str, base: &RepoScan, head: &RepoScan, b: &LocBud
     let mut rows: Vec<DeltaRow<'_>> = tgts
         .iter()
         .filter(|&&t| t != "splot-encode")
-        .map(|&t| {
-            (
-                t,
-                get(&base.0, t),
-                get(&head.0, t),
-                b.crates
-                    .get(t)
-                    .map(|c| (c.max_prod_lines, c.max_test_lines)),
-            )
-        })
+        .map(|&t| (t, get(&base.0, t), get(&head.0, t)))
         .collect();
-    rows.push((
-        "**NON-ENCODE TOTAL**",
-        base.1,
-        head.1,
-        Some((b.max_non_encode_prod_lines, b.max_non_encode_test_lines)),
-    ));
+    rows.push(("**NON-ENCODE TOTAL**", base.1, head.1));
     if tgts.contains("splot-encode") {
         rows.push((
             "splot-encode (WIP)",
             get(&base.0, "splot-encode"),
             get(&head.0, "splot-encode"),
-            None,
         ));
     }
-    let f = |v: Option<u64>| v.map_or_else(|| "—".to_owned(), |n| n.to_string());
-    for (name, (bp, bt), (hp, ht), lim) in rows {
+    for (name, (bp, bt), (hp, ht)) in rows {
         let (dp, dt) = (hp as i64 - bp as i64, ht as i64 - bt as i64);
         let _ = writeln!(
             out,
-            "| {name} | {bp} | {hp} | {dp:+} | {} | {bt} | {ht} | {dt:+} | {} |",
-            f(lim.map(|x| x.0)),
-            f(lim.map(|x| x.1))
+            "| {name} | {bp} | {hp} | {dp:+} | {bt} | {ht} | {dt:+} |"
         );
     }
     out
@@ -612,6 +605,88 @@ mod tests {
             (r"src\hard.rs".into(), HARD_LIMIT),
         ]);
         assert!(s == [("src/hard.rs".into(), HARD_LIMIT)] && h.is_empty());
+    }
+
+    #[test]
+    fn line_gate_accepts_only_growth_a_trailer_states() {
+        let parse =
+            |xs: &[&str]| parse_accepts(&xs.iter().map(|&x| x.to_owned()).collect::<Vec<_>>());
+        let accepted = parse(&["a:prod +2 small table", "a:prod +5 new syntax element"]).unwrap();
+        let gate = LineGate {
+            base: "b".into(),
+            accepted,
+        };
+        for (unit, head, ok) in [
+            ("a:prod", 105, true),
+            ("a:prod", 106, false),
+            ("a:test", 99, true),
+            ("a:test", 101, false),
+        ] {
+            let got = gate
+                .enforce("c", unit, head, 100)
+                .map_err(|e| e.to_string());
+            let want = format!(
+                "`Loc-Accept: {unit} +{} <reason>`",
+                head.saturating_sub(100)
+            );
+            assert_eq!(got.is_ok(), ok, "{unit} {head}");
+            assert!(
+                got.is_ok() || got.is_err_and(|e| e.contains(&want)),
+                "{unit} {head}"
+            );
+        }
+        for bad in ["a:prod 5 reason", "a:prod +5", "+5 reason"] {
+            let err = parse(&[bad]).unwrap_err().to_string();
+            assert!(err.contains("malformed `Loc-Accept"), "{bad}: {err}");
+        }
+        let scan = |targets: &[(&str, (u64, u64))]| -> RepoScan {
+            let by_target = targets.iter().map(|&(t, n)| (t.to_owned(), n)).collect();
+            (by_target, (0, 0), BTreeMap::new())
+        };
+        let base = scan(&[("a", (100, 100)), ("splot-encode", (1, 1))]);
+        let head = scan(&[("a", (105, 101)), ("new", (3, 0)), ("splot-encode", (9, 9))]);
+        let over = loc_growth(&gate, &base, &head);
+        assert_eq!(over.len(), 2, "{over:?}");
+        assert!(
+            over[0].contains("a:test") && over[1].contains("new:prod"),
+            "{over:?}"
+        );
+    }
+
+    #[test]
+    fn line_gates_compare_the_work_tree_with_the_base_commit() {
+        let (lib, base_lib) = ("crates/a/src/lib.rs", "// note\nfn a() {}\n");
+        let files = [
+            (lib, base_lib),
+            ("README.md", "one\n"),
+            ("tools/docs/budget.toml", ""),
+        ];
+        let dir = crate::util::TestDir::new("xtask-line-gate", &files);
+        let git = |args: &str| {
+            let cmd = format!("-c user.name=t -c user.email=t@t -c commit.gpgsign=false {args}");
+            run_git(&dir, &cmd.split(' ').collect::<Vec<_>>()).unwrap()
+        };
+        let base_ref = "update-ref refs/remotes/origin/main HEAD";
+        for args in ["init -q", "add .", "commit -qm base", base_ref] {
+            git(args);
+        }
+        let checks: [fn(&Path) -> Result<()>; 2] = [
+            crate::comment_density::check_comment_density,
+            crate::doc_budget::check_doc_budget,
+        ];
+        assert!(checks.iter().all(|check| check(&dir).is_ok()));
+        dir.write(lib, "// note\n// more\nfn a() {}\n");
+        dir.write("README.md", "one\ntwo\n");
+        assert!(checks.iter().all(|check| check(&dir).is_err()));
+        let trailers = "Loc-Accept: comments +1 reason\nLoc-Accept: docs:lines +1 reason\n";
+        dir.write("msg", format!("grow\n\n{trailers}"));
+        git("commit -qaF msg");
+        assert!(checks.iter().all(|check| check(&dir).is_ok()));
+        let gate = LineGate::open(&dir, None).unwrap();
+        assert_eq!(gate.base, git("rev-parse HEAD~1").trim());
+        assert_eq!(base_files(&dir, &gate.base, "rs").unwrap()[lib], base_lib);
+        let missing = LineGate::open(&dir, Some("no-such-rev")).unwrap_err();
+        assert!(missing.to_string().contains("--base <rev>"), "{missing}");
     }
 
     #[test]
