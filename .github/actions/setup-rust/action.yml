@@ -42,7 +42,6 @@ runs:
         args=()
         if [[ -n "$COMPONENTS" ]]; then args=(--component "$COMPONENTS"); fi
         rustup toolchain install "$channel" --profile minimal --override "${args[@]}"
-        echo 'CARGO_INCREMENTAL=1' >> "$GITHUB_ENV"
 
         tools=$({
           rustc +"$channel" -vV
