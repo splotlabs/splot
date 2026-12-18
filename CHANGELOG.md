@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+## [0.13.0](https://github.com/splotlabs/splot/compare/v0.12.0...v0.13.0) - 2026-12-18
+
+### Added
+
+- *(encode)* extract and verify complete units through a selected output ([#2541](https://github.com/splotlabs/splot/pull/2541))
+
+### Fixed
+
+- *(decode)* report damaged frames in serial decode order ([#2538](https://github.com/splotlabs/splot/pull/2538))
+- *(encode)* reject presets that can exhaust GOP reference slots ([#2540](https://github.com/splotlabs/splot/pull/2540))
+
+## [0.12.0](https://github.com/splotlabs/splot/compare/v0.11.0...v0.12.0) - 2026-12-18
+
+### Added
+
+- *(decode)* verify independent starts for read-only extraction plans ([#2535](https://github.com/splotlabs/splot/pull/2535))
+
+### Other
+
+- *(encode)* square quantization errors in signed AVX2 lanes ([#2533](https://github.com/splotlabs/splot/pull/2533))
+- *(encode)* select the first HME winner with AVX2 ([#2527](https://github.com/splotlabs/splot/pull/2527))
+- *(encode)* fold 8x8 SATD butterflies with AVX2 ([#2528](https://github.com/splotlabs/splot/pull/2528))
+- *(encode)* widen squared row differences with AVX2 ([#2524](https://github.com/splotlabs/splot/pull/2524))
+- *(encode)* normalize temporal filter sums with AVX2 ([#2522](https://github.com/splotlabs/splot/pull/2522))
+- *(encode)* restore quantizer signs with AVX2 ([#2521](https://github.com/splotlabs/splot/pull/2521))
+- *(recon)* saturate directional IDIF word lines on AVX2 ([#2534](https://github.com/splotlabs/splot/pull/2534))
+- *(recon)* interpolate directional word lines with AVX2 ([#2530](https://github.com/splotlabs/splot/pull/2530))
+- *(recon)* pair clamped RefineMV byte taps with AVX2 ([#2529](https://github.com/splotlabs/splot/pull/2529))
+
 ## [0.11.0](https://github.com/splotlabs/splot/compare/v0.10.0...v0.11.0) - 2026-12-17
 
 ### Added

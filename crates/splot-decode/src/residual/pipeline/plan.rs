@@ -86,15 +86,14 @@ impl ResidualPlanePlan {
             (rw4, rh4): (usize, usize), (fsc_mode, txb_skip_fsc_mode, defer_reconstruction): (bool, bool, bool),
             tx_size_override: Option<usize>,
         ) -> core::result::Result<Self, ResidualPlanError> => {
-            let (rect, rect_tx) = block_ctx.plane_geometry(plane_id);
-            let block = block_ctx.frame().plane_block(rect, rect_tx, plane_id);
+            let block = block_ctx.plane_block(plane_id);
             let tx = block.tx();
             let tx_size = match tx_size_override {
                 Some(ts) => ts,
                 None => tx_size_index(tx.width_log2(), tx.height_log2()).map_err(|_| ResidualPlanError::InvalidGeometry)?,
             };
             Ok(Self {
-                plane_id, rect, tx_size: u8::try_from(tx_size).map_err(|_| ResidualPlanError::InvalidGeometry)?,
+                plane_id, tx_size: u8::try_from(tx_size).map_err(|_| ResidualPlanError::InvalidGeometry)?,
                 x: block.x() as u32, y: block.y() as u32, tx, residual_width4: rw4 as u16, residual_height4: rh4 as u16,
                 fsc_mode, txb_skip_fsc_mode, zero_corners: false, defer_reconstruction,
                 tx_partitioned: tx.width4() != rw4 || tx.height4() != rh4, reconstruction_tx_type: None, reconstruction,
@@ -123,15 +122,21 @@ plan_fns! {
             return Err(ResidualPlanError::InvalidGeometry.into());
         }
         let (w_chunks, h_chunks) = ((block.width4() >> 4).max(1), (block.height4() >> 4).max(1));
+        let single = w_chunks == 1 && h_chunks == 1;
+        let luma = |ctx, first| ResidualPlanePlan::new(ctx, PlaneId::Y, luma_recon.for_luma_transform_row(first), (block.width4(), block.height4()), (luma_fsc_mode, luma_fsc_mode, false), luma_lossless_tx_size);
+        if single && chroma_recon.is_none() {
+            if block.row4() >= block_ctx.frame_mi_rows() || block.col4() >= block_ctx.frame_mi_cols() { return Ok(()); }
+            return planes(luma(block_ctx, true)?);
+        }
         let (sub_x, sub_y) = crate::tile::block_context::plane_subsampling(block_ctx.chroma(), PlaneId::U);
         let (dbl_w, dbl_h) = (sub_x != 0 && w_chunks > 1 && !lossless, sub_y != 0 && h_chunks > 1 && !lossless);
         let defer = matches!(chroma_recon, Some(ResidualReconstructionPlan::ChromaCfl { .. })) && (w_chunks > 1 || h_chunks > 1);
-        let (cb, single) = (block_ctx.plane_block(PlaneId::U), w_chunks == 1 && h_chunks == 1);
+        let cb = block_ctx.plane_block(PlaneId::U);
         for index in 0..if single { 1 } else { MAX_RESIDUAL_CHUNKS } {
             let (cx, cy) = ((index & 1) | ((index >> 1) & 2), ((index >> 1) & 1) | ((index >> 2) & 2));
             if cx >= w_chunks || cy >= h_chunks || block.row4() + cy * CHUNK_64_N4 >= block_ctx.frame_mi_rows() || block.col4() + cx * CHUNK_64_N4 >= block_ctx.frame_mi_cols() { continue; }
             let y_ctx = if single { block_ctx } else { residual_chunk_ctx(block_ctx, cx, cy, 1, 1)? };
-            planes(ResidualPlanePlan::new(y_ctx, PlaneId::Y, luma_recon.for_luma_transform_row(cy == 0), (block.width4(), block.height4()), (luma_fsc_mode, luma_fsc_mode, false), luma_lossless_tx_size)?)?;
+            planes(luma(y_ctx, cy == 0)?)?;
             if let Some(recon) = chroma_recon && (!dbl_w || cx.is_multiple_of(2)) && (!dbl_h || cy.is_multiple_of(2)) {
                 let c_ctx = if single { block_ctx } else { residual_chunk_ctx(block_ctx, cx, cy, 1 + usize::from(dbl_w), 1 + usize::from(dbl_h))? };
                 planes(ResidualPlanePlan::new(c_ctx, PlaneId::U, recon, (cb.width4(), cb.height4()), (false, luma_fsc_mode, defer), None)?)?;

@@ -414,6 +414,28 @@ fn line_lanes_u16<S: Simd>(simd: S, window: &[u16], taps: [i8; 4], max: u16, out
                     }
                 };
                 let sum = madd(load(0), load(1), taps01) + madd(load(2), load(3), taps23);
+                #[cfg(target_arch = "x86_64")]
+                if let Some(t) = simd.level().as_avx2() {
+                    use core::arch::x86_64::*;
+                    use fearless_simd::SimdInto;
+                    fearless_simd::kernel!(
+                        /// A saturating pack combines the two halves and clips negative filter values to zero.
+                        #[inline]
+                        fn round_line(_t: Avx2, sum: __m256i, max: i32) -> __m128i {
+                            let pixels = _mm256_srai_epi32::<7>(_mm256_add_epi32(
+                                sum,
+                                _mm256_set1_epi32(64),
+                            ));
+                            let packed = _mm_packus_epi32(
+                                _mm256_castsi256_si128(pixels),
+                                _mm256_extracti128_si256::<1>(pixels),
+                            );
+                            _mm_min_epu16(packed, _mm_set1_epi16(max as i16))
+                        }
+                    );
+                    let lanes: u16x8<S> = round_line(t, sum.into(), max).simd_into(simd);
+                    return lanes.into();
+                }
                 let values = ((sum + 64) >> 7).max(0).min(max);
                 let (low, high) = simd.split_u32x8(values.bitcast());
                 simd.relaxed_narrow_u32x4(low, high).into()
@@ -504,6 +526,23 @@ fn bilinear_lanes_u16<S: Simd>(simd: S, window: &[u16], [near, far]: [u16; 2], o
                     #[inline(always)]
                     |tap: usize| u16x16::from_slice(simd, &window[at + tap..at + tap + 16])
                 };
+                #[cfg(target_arch = "x86_64")]
+                if let Some(t) = simd.level().as_avx2() {
+                    use core::arch::x86_64::*;
+                    use fearless_simd::SimdInto;
+                    fearless_simd::kernel!(
+                        /// Non-copy shifts are 1..=31. Moving the weight to Q15 rounds the signed difference in one multiply.
+                        #[inline]
+                        fn interpolate(_t: Avx2, a: __m256i, b: __m256i, far: u16) -> __m256i {
+                            let weight = _mm256_set1_epi16((far << 10) as i16);
+                            let delta = _mm256_mulhrs_epi16(_mm256_sub_epi16(b, a), weight);
+                            _mm256_add_epi16(a, delta)
+                        }
+                    );
+                    let result: u16x16<S> =
+                        interpolate(t, load(1).into(), load(2).into(), far).simd_into(simd);
+                    return result.into();
+                }
                 ((load(1) * near + load(2) * far + 16) >> 5).into()
             },
         );
