@@ -8,14 +8,13 @@ use std::path::Path;
 use anyhow::{Result, bail};
 use serde::Deserialize;
 
+use crate::source_lines::{LineGate, base_files};
 use crate::util::{load_toml, read_text, rel_slash_path, tracked_files};
 
 const BUDGET_PATH: &str = "tools/docs/budget.toml";
 
 #[derive(Debug, Deserialize)]
 struct Budget {
-    max_manual_markdown_files: usize,
-    max_manual_markdown_lines: usize,
     #[serde(default)]
     exclude: Vec<String>,
     #[serde(default)]
@@ -32,7 +31,20 @@ pub(crate) fn check_doc_budget(root: &Path) -> Result<()> {
         .into_iter()
         .map(|p| Ok((rel_slash_path(root, &p), read_text(&p)?.lines().count())))
         .collect::<Result<_>>()?;
-    let (files, lines, largest, problems) = evaluate_doc_budget(&budget, &entries);
+    let (files, lines, largest, mut problems) = evaluate_doc_budget(&budget, &entries);
+    let gate = LineGate::open(root, None)?;
+    let base: Vec<(String, usize)> = base_files(root, &gate.base, "md")?
+        .into_iter()
+        .map(|(path, text)| (path, text.lines().count()))
+        .collect();
+    let (base_count, base_lines, ..) = evaluate_doc_budget(&budget, &base);
+    for (unit, head, base) in [
+        ("docs:files", files, base_count),
+        ("docs:lines", lines, base_lines),
+    ] {
+        let grown = gate.enforce("check-doc-budget", unit, head as u64, base as u64);
+        problems.extend(grown.err().map(|e| e.to_string()));
+    }
     if problems.is_empty() {
         eprintln!("check-doc-budget: ok ({files} manual markdown file(s), {lines} line(s))");
         return Ok(());
@@ -74,18 +86,6 @@ fn evaluate_doc_budget(
         }
     }
     let (files, lines): (usize, usize) = (manual.len(), manual.iter().map(|(_, n)| *n).sum());
-    if files > b.max_manual_markdown_files {
-        probs.push(format!(
-            "{files} manual markdown files exceed the budget of {}",
-            b.max_manual_markdown_files
-        ));
-    }
-    if lines > b.max_manual_markdown_lines {
-        probs.push(format!(
-            "{lines} manual markdown lines exceed the budget of {}",
-            b.max_manual_markdown_lines
-        ));
-    }
     manual.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     manual.truncate(10);
     (files, lines, manual, probs)
@@ -137,8 +137,6 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let b = Budget {
-            max_manual_markdown_files: 2,
-            max_manual_markdown_lines: 8,
             exclude: s(&["docs/spec/av2/1.0.0/**", "LICENSE*"]),
             allowed_manual_docs: s(&["README.md", "docs/README.md"]),
             banned_paths: s(&[
@@ -158,22 +156,17 @@ mod tests {
             !matches_any(&b.exclude, "openspec/specs/process/spec.md")
                 && matches_any(&b.banned_paths, "openspec/specs/process/spec.md")
         );
-        let over = evaluate_doc_budget(
+        let (files, lines, _, over) = evaluate_doc_budget(
             &b,
             &e(&[
                 ("README.md", 4),
                 ("docs/README.md", 4),
                 ("docs/EXTRA.md", 1),
+                ("LICENSE.md", 9),
             ]),
-        )
-        .3;
-        for n in [
-            "not in allowed_manual_docs",
-            "manual markdown files exceed",
-            "manual markdown lines exceed",
-        ] {
-            assert!(over.iter().any(|p| p.contains(n)), "{n}");
-        }
+        );
+        assert_eq!((files, lines), (3, 9));
+        assert!(over.len() == 1 && over[0].contains("not in allowed_manual_docs"));
         let banned = evaluate_doc_budget(
             &b,
             &e(&[

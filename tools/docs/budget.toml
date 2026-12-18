@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-# Ratchet down when durable docs shrink. Deleted process/assistant markdown must
-# stay deleted; git history is the archive.
-max_manual_markdown_files = 16
-max_manual_markdown_lines = 1699
+# Deleted process/assistant markdown must stay deleted; git history is the
+# archive. `check-doc-budget` gates the file and line counts on the merge base.
 
 exclude = [
   "docs/spec/av2/1.0.0/**",
