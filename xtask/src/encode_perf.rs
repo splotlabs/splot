@@ -150,7 +150,7 @@ pub(crate) struct EncodePerfOptions {
 pub(crate) fn run_encode_perf(root: &Path, options: &EncodePerfOptions) -> Result<()> {
     let work = root.join("target/encode-perf");
     ensure_dir(&work)?;
-    let splot = crate::conformance::build_splot_binary(root, true)?;
+    let splot = crate::conformance::build_splot_binary(root, &["--release"])?;
     if options.coverage {
         return run_coverage(&splot, &work);
     }
