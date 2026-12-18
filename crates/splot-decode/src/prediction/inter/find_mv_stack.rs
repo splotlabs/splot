@@ -791,13 +791,13 @@ pub(crate) fn find_warp_samples(
 }
 
 const REF_MV_BANK_SIZE: usize = 4;
-const BANK_REFS_PER_FRAME: i32 = 9;
-const MAX_RMB_SB_HITS: u32 = 64;
+const BANK_REFS_PER_FRAME: i16 = 9;
+const MAX_RMB_SB_HITS: u8 = 64;
 const MAX_PR_NUM: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RefMvBankEntry {
-    key: i32,
+    key: i16,
     mv0: MotionVector,
     mv1: MotionVector,
     cwp_weight: i16,
@@ -814,28 +814,20 @@ impl Default for RefMvBankEntry {
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct RefMvBank {
     entries: [[RefMvBankEntry; REF_MV_BANK_SIZE]; BANK_REFS_PER_FRAME as usize],
-    sizes: [usize; BANK_REFS_PER_FRAME as usize],
-    starts: [usize; BANK_REFS_PER_FRAME as usize],
-    sb_hits: u32,
+    sizes: [u8; BANK_REFS_PER_FRAME as usize],
+    starts: [u8; BANK_REFS_PER_FRAME as usize],
+    sb_hits: u8,
     remain_hits: i32,
-    unit_hits: i32,
+    unit_hits: u8,
     current_sb: Option<(usize, usize)>,
 }
 
 impl RefMvBank {
     pub fn new() -> Self {
-        Self {
-            entries: [[RefMvBankEntry::default(); REF_MV_BANK_SIZE]; BANK_REFS_PER_FRAME as usize],
-            sizes: [0; BANK_REFS_PER_FRAME as usize],
-            starts: [0; BANK_REFS_PER_FRAME as usize],
-            sb_hits: 0,
-            remain_hits: 0,
-            unit_hits: 0,
-            current_sb: None,
-        }
+        Self::default()
     }
 
     pub(crate) fn reset(&mut self) {
@@ -856,10 +848,10 @@ impl RefMvBank {
         }
     }
 
-    fn bank_key(ref_frame0: i8, ref_frame1: Option<i8>) -> i32 {
+    fn bank_key(ref_frame0: i8, ref_frame1: Option<i8>) -> i16 {
         match ref_frame1 {
-            Some(r1) => i32::from(ref_frame0) + (i32::from(r1) + 1) * BANK_REFS_PER_FRAME,
-            None => i32::from(ref_frame0),
+            Some(r1) => i16::from(ref_frame0) + (i16::from(r1) + 1) * BANK_REFS_PER_FRAME,
+            None => i16::from(ref_frame0),
         }
     }
 
@@ -1001,8 +993,10 @@ impl RefMvBank {
     ) {
         let list = Self::list_index(block.ref_frame0, block.ref_frame1);
         let key = Self::bank_key(block.ref_frame0, block.ref_frame1);
-        let count = self.sizes[list];
-        let start = self.starts[list];
+        let (count, start) = (
+            usize::from(self.sizes[list]),
+            usize::from(self.starts[list]),
+        );
         for i in (0..count).rev() {
             if entries.len() >= max_ref_mv_count {
                 return;
@@ -1055,8 +1049,10 @@ impl RefMvBank {
     pub fn intrabc_candidates(&self) -> FixedStack<MotionVector, REF_MV_BANK_SIZE> {
         let list = Self::list_index(INTRABC_REF_FRAME, None);
         let key = Self::bank_key(INTRABC_REF_FRAME, None);
-        let count = self.sizes[list];
-        let start = self.starts[list];
+        let (count, start) = (
+            usize::from(self.sizes[list]),
+            usize::from(self.starts[list]),
+        );
         let mut candidates = FixedStack::new();
         for i in (0..count).rev() {
             let candidate = self.entries[list][(start + i) % REF_MV_BANK_SIZE];
@@ -1105,12 +1101,6 @@ fn mv_in_frame_bounds(block: &MvBlockContext, mv: MotionVector) -> bool {
         && ref_y < block.mi_rows as i32 * MI_SIZE
 }
 
-impl Default for RefMvBank {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 fn seed_walk_from_row_above(
     grid: &NeighbourMvGrid,
     sb_row: usize,
@@ -1141,26 +1131,27 @@ fn seed_walk_from_row_above(
     }
 }
 
-fn bank_ring_update<T: Copy>(
-    entries: &mut [T],
-    size: &mut usize,
-    start: &mut usize,
+fn bank_ring_update<T: Copy, const N: usize>(
+    entries: &mut [T; N],
+    size: &mut u8,
+    start: &mut u8,
     entry: T,
     matches: impl Fn(&T) -> bool,
 ) {
-    let (cap, count) = (entries.len(), *size);
-    if let Some(found) = (0..count).find(|&i| matches(&entries[(*start + i) % cap])) {
-        let kept = entries[(*start + found) % cap];
+    const { assert!(N > 0 && N <= u8::MAX as usize) };
+    let (first, count) = (usize::from(*start), usize::from(*size));
+    if let Some(found) = (0..count).find(|&i| matches(&entries[(first + i) % N])) {
+        let kept = entries[(first + found) % N];
         for i in found..count - 1 {
-            entries[(*start + i) % cap] = entries[(*start + i + 1) % cap];
+            entries[(first + i) % N] = entries[(first + i + 1) % N];
         }
-        entries[(*start + count - 1) % cap] = kept;
-    } else if count < cap {
-        entries[(*start + count) % cap] = entry;
-        *size = count + 1;
+        entries[(first + count - 1) % N] = kept;
+    } else if count < N {
+        entries[(first + count) % N] = entry;
+        *size += 1;
     } else {
-        entries[*start] = entry;
-        *start = (*start + 1) % cap;
+        entries[first] = entry;
+        *start = ((first + 1) % N) as u8;
     }
 }
 
