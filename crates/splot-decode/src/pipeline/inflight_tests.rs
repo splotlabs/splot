@@ -128,7 +128,7 @@ fn inflight_ring_harvest_failure_ordering_and_scratch_recycling() {
     let mut rf = InflightRing::new(nz(4), pool(), 1);
     for (idx, reason) in [(2, "later_failure"), (1, "earlier_failure")] {
         let (w, mut rep) = pending_entry(&mut rf, idx);
-        rep.outcome.error = Some(unsupported(reason, None, "test filter phase failure"));
+        rep.outcome.error = Some(Box::new(move |_| unsupported(reason, None, "test filter phase failure")));
         drop((w, rep));
     }
     rf.harvest_all(&mut pools);
@@ -172,7 +172,7 @@ fn report_and_slot_reuse_preserve_storage_identity() {
         assert!(rep.get().is_none() && addrs.contains(&Arc::as_ptr(&rep)));
         let mut w = FinishReportWriter { cell: Arc::clone(&rep), outcome: FinishOutcome::default() };
         let failed = i % 2 == 0;
-        if failed { w.outcome.error = Some(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into()); }
+        if failed { w.outcome.error = Some(Box::new(|_| crate::DecodeHeaderStateError::InvalidInterTileSchedulingState.into())); }
         drop(w);
         assert_eq!(rep.get().unwrap().lock().error.is_some(), failed);
         if let Some(p) = prev.as_ref() { assert!(p.get().is_some()); }

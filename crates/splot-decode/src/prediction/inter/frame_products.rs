@@ -96,7 +96,6 @@ impl FrameProducts {
 }
 
 impl FrameProductWriters {
-    #[cfg(test)]
     pub(crate) fn fresh() -> Option<Self> {
         FrameProducts::default().claim()
     }
