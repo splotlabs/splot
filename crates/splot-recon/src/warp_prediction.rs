@@ -534,13 +534,6 @@ impl<'a> WarpRef<'a> {
             Self::U16(r) => r.width(),
         }
     }
-
-    fn readable_rows(self) -> usize {
-        match self {
-            Self::U8(r) => r.readable_rows(),
-            Self::U16(r) => r.readable_rows(),
-        }
-    }
 }
 
 enum WarpTarget<'a> {
@@ -784,7 +777,10 @@ fn ext_warp_predict_unit_simd<S: Simd>(
     let iy4 = to_i32(y4 >> WARPEDMODEL_PREC_BITS, "extended-warp projected y")?;
     let phase_x = ext_warp_phase(round2_i32((x4 & 0xffff) as i32, EXT_WARP_ROUND_BITS))?;
     let phase_y = ext_warp_phase(round2_i32((y4 & 0xffff) as i32, EXT_WARP_ROUND_BITS))?;
-    let intermediate = ext_warp_intermediate(simd, reference, params, [ix4, iy4], phase_x);
+    let intermediate = match reference {
+        WarpRef::U8(r) => ext_warp_first_pass(simd, r, params, [ix4, iy4], phase_x),
+        WarpRef::U16(r) => ext_warp_first_pass(simd, r, params, [ix4, iy4], phase_x),
+    };
     Ok(ext_unit::vertical(simd, &intermediate, phase_y, round1))
 }
 
@@ -797,54 +793,60 @@ fn ext_warp_phase(offs: i32) -> Result<usize> {
         })
 }
 
-#[inline]
-fn ext_warp_intermediate<S: Simd>(
+#[expect(
+    clippy::inline_always,
+    reason = "the interior unit must inline into the plane loop"
+)]
+#[inline(always)]
+fn ext_warp_first_pass<S: Simd, T: ReconSample>(
     simd: S,
-    reference: WarpRef<'_>,
+    reference: &PlaneSlice<'_, T>,
     params: &WarpPredictBlockParams,
     [ix4, iy4]: [i32; 2],
     phase_x: usize,
 ) -> [i16x8<S>; 5] {
-    let (x, y) = (i64::from(ix4), i64::from(iy4));
-    let interior = x - 4 >= i64::from(params.first_x.max(0))
+    let (x, y, zero) = (i64::from(ix4), i64::from(iy4), i16x8::splat(simd, 0));
+    if x - 4 >= i64::from(params.first_x.max(0))
         && x + 4 <= i64::from(params.last_x)
         && x + 5 <= reference.width() as i64
         && y - 4 >= i64::from(params.first_y.max(0))
         && y + 4 <= i64::from(params.last_y)
-        && y + 4 < reference.readable_rows() as i64;
-    macro_rules! load_pairs {
-        ($r:expr) => {
-            if interior
-                && let Some((samples, stride)) = $r.rows_from((iy4 - 4) as usize)
-                && let Some(window) = samples
-                    .get((ix4 - 4) as usize..)
-                    .and_then(|samples| samples.get(..8 * stride + 9))
-            {
-                core::array::from_fn(|k| {
-                    let line = window.get(k * stride..k * stride + 9).unwrap_or_default();
-                    [0, 1].map(|col| warp_source_lanes(simd, line, col))
-                })
-            } else {
-                let cols =
-                    clamped_columns(simd, $r.width(), ix4 - 4, [params.first_x, params.last_x]);
-                core::array::from_fn(|k| {
-                    let row = (iy4 + k as i32 - 4).clamp(params.first_y, params.last_y) as usize;
-                    let (first, rest) = clamped_span(simd, $r.row(row), cols);
-                    [first, first.slide::<1>(rest)]
-                })
-            }
-        };
+        && y + 4 < reference.readable_rows() as i64
+        && let Some((samples, stride)) = reference.rows_from((iy4 - 4) as usize)
+        && let Some(window) = samples.get((ix4 - 4) as usize..)
+        && let Some(window) = window.get(..8 * stride + 9)
+    {
+        return ext_unit::horizontal(
+            simd,
+            phase_x,
+            #[inline(always)]
+            |k| {
+                let row = window.get(k * stride..).and_then(<[T]>::first_chunk::<9>);
+                let lanes = |col| row.map_or(zero, |row| warp_source_lanes(simd, row, col));
+                [lanes(0), lanes(1)]
+            },
+        );
     }
-    let pairs: [[i16x8<S>; 2]; 9] = match reference {
-        WarpRef::U8(r) => load_pairs!(r),
-        WarpRef::U16(r) => load_pairs!(r),
-    };
-    ext_unit::horizontal(
-        simd,
-        phase_x,
-        #[inline(always)]
-        |k: usize| pairs[k],
-    )
+    ext_warp_clamped(simd, reference, params, [ix4, iy4], phase_x)
+}
+
+#[inline(never)]
+fn ext_warp_clamped<S: Simd, T: ReconSample>(
+    simd: S,
+    reference: &PlaneSlice<'_, T>,
+    params: &WarpPredictBlockParams,
+    [ix4, iy4]: [i32; 2],
+    phase_x: usize,
+) -> [i16x8<S>; 5] {
+    splot_core::in_scope!(simd, {
+        let bounds = [params.first_x, params.last_x];
+        let cols = clamped_columns(simd, reference.width(), ix4 - 4, bounds);
+        ext_unit::horizontal(simd, phase_x, |k| {
+            let row = (iy4 + k as i32 - 4).clamp(params.first_y, params.last_y) as usize;
+            let (first, rest) = clamped_span(simd, reference.row(row), cols);
+            [first, first.slide::<1>(rest)]
+        })
+    })
 }
 
 const _: () = {
@@ -856,6 +858,7 @@ const _: () = {
     }
 };
 
+#[inline(never)]
 fn ext_warp_predict_scaled<S: Simd>(
     simd: S,
     reference: WarpRef<'_>,
