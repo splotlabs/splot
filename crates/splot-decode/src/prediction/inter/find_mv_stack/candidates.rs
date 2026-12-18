@@ -324,7 +324,7 @@ impl<const LISTS: usize> CandidateStack<LISTS> {
             return;
         }
         let mv = |list: usize, global_mv| {
-            if grid.is_global_mv(leaf, list) {
+            if leaf.is_global_mv(list) {
                 global_mv
             } else {
                 grid.sub_mv(leaf, list, target)

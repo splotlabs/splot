@@ -102,7 +102,7 @@ impl WarpParamStack {
         };
         pub(super) fn insert_neighbour(&mut self, reference: i8, grid: &NeighbourMvGrid, leaf: &LeafRecord) => {
             let f = leaf.flags;
-            if f.is_inter() && f.is_warp() && f.ref_frame0() == reference && let Some(p) = grid.stored_warp(leaf) { self.insert(p); }
+            if f.is_inter() && f.is_warp() && f.ref_frame0() == reference && let Some(p) = grid.splat(leaf, 0) { self.insert(p); }
         };
     }
 }

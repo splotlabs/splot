@@ -138,7 +138,7 @@ pub(super) fn derived_pairs(
         }) else {
             continue;
         };
-        let mv = if grid.is_global_mv(leaf, list) {
+        let mv = if leaf.is_global_mv(list) {
             global_mvs[target]
         } else {
             sub_mvs[list]

@@ -140,7 +140,7 @@ test_fns! {
         grid.record_flags(4, 2, 2, 2, NeighbourFlagSyntax { is_inter: true, ref_frame0: INTRABC_REF_FRAME, ..NON_INTER_FLAG_SYNTAX });
         assert!(probes.resolve(|r, c| grid.intrabc_mv_at(r, c)).candidates.is_empty());
         let bv = mv(0, -128);
-        grid.record_motion(4, 2, 2, 2, NeighbourMotionValues { mv: [bv, MotionVector::ZERO], cwp_weight: 0, stored_warp: None, global_mv: [false, false], splat_warp: [None, None] });
+        grid.record_motion(4, 2, 2, 2, NeighbourMotionValues { mv: [bv, MotionVector::ZERO], cwp_weight: 0, global_mv: [false, false], splat_warp: [None, None] });
         assert_eq!(probes.resolve(|r, c| grid.intrabc_mv_at(r, c)).candidates[0].mv, bv);
         Ok(())
     }
