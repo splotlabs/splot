@@ -66,15 +66,11 @@ fn shared_ref_mv_bank_ordinary_entries_evict_intrabc_candidate() {
     let mut bank = RefMvBank::new();
     let intrabc = MotionVector { row: 0, col: -256 };
     bank.update(INTRABC_REF_FRAME, None, intrabc, None, CWP_EQUAL);
-    for (index, mv) in [
-        MotionVector { row: -72, col: 176 },
-        MotionVector { row: 98, col: 58 },
-        MotionVector { row: 0, col: 56 },
-        MotionVector { row: -2, col: 56 },
-    ]
-    .into_iter()
-    .enumerate()
+    for (index, (row, col)) in [(-72, 176), (98, 58), (0, 56), (-2, 56)]
+        .into_iter()
+        .enumerate()
     {
+        let mv = MotionVector { row, col };
         bank.update(8, None, mv, None, CWP_EQUAL);
         let expected = usize::from(index < 3);
         assert_eq!(bank.intrabc_candidates().len(), expected);
@@ -88,6 +84,8 @@ fn shared_ref_mv_bank_intrabc_candidates_are_newest_first() {
     let newer = MotionVector { row: 0, col: -512 };
     bank.update(INTRABC_REF_FRAME, None, older, None, CWP_EQUAL);
     bank.update(INTRABC_REF_FRAME, None, newer, None, CWP_EQUAL);
+    bank.update(6, Some(6), older, Some(newer), CWP_EQUAL);
+    bank.update(7, None, newer, None, CWP_EQUAL);
     assert_eq!(bank.intrabc_candidates()[..], [newer, older]);
 
     bank.update(INTRABC_REF_FRAME, None, older, None, CWP_EQUAL);
