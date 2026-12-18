@@ -88,17 +88,19 @@ test_fns! {
         assert!(win.flags_at(10, 0).is_none() && !win.window_violated());
         assert!(win.flags_at(3, 0).is_none() && win.window_violated());
 
-        let inter1 = inter_flags(1, None, MotionMode::Simple, false);
         let mut sent = grid_for(8..40, 4..9, 8, NeighbourGridMode::Motion);
         for sb_row in [8, 16, 24, 32] {
             sent.enter_sb_row(sb_row);
-            sent.record_flags(sb_row, 4, 4, 8, inter1);
+            for col in [4, 6] { sent.record_flags(sb_row, col, 2, 8, NON_INTER_FLAG_SYNTAX); }
+            assert!(sent.get(sb_row as i32, 4).is_none());
+            sent.resolve_new_intra_leaves();
             for r in -2..44 {
                 if r < sb_row as i32 - 4 && r >= 8 { continue; }
                 for c in -2..12 {
                     let in_leaf = r >= sb_row as i32 && r < (sb_row + 8) as i32 && (4..8).contains(&c);
                     let in_prev = sb_row > 8 && r >= (sb_row - 4) as i32 && r < sb_row as i32 && (4..8).contains(&c);
                     assert_eq!(sent.flags_at(r, c).is_some(), in_leaf || in_prev, "({r}, {c}) in row {sb_row}");
+                    assert_eq!(sent.get(r, c).map(|cell| cell.motion.mv), (in_leaf || in_prev).then_some(MotionVector::ZERO));
                 }
             }
         }

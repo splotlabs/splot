@@ -247,12 +247,24 @@ fn lossless_chroma_units_publication_clipped_partition_and_tile_top_masking() {
     assert_eq!(split(y_plane, 3), [(Pl::Y, vec![0, 1, 2])]);
     assert!(split(u_plane, 0).is_empty());
 
+    let reconstruct = |bc: BlockCtx, ws: &mut CurrentFrameWorkspace<u8>, bd: &mut TileBlockDecodedState, plane, kind, units: &[ParsedTransformUnit]| {
+        let mut step = reconstruct_dispatch::ReconStep {
+            backend: crate::test_support::test_backend(), frame: bc.frame(), scratch: &mut GeneralIntraReconScratch::default(), workspace: ws,
+            qindex: 0, intra_edge: plain_intra_edge(), luma_context: LumaTransformTypeContext::new(IntraYMode::Dc, 0),
+        };
+        ParsedResidualPlane { plane, kind }.reconstruct(&mut step, bd, &[], units, &[]).unwrap();
+    };
+    let plain = || ParsedResidualPlaneKind::Luma { coeffs: empty_coeffs(), palette_color_map: None };
     let mut bd = TileBlockDecodedState::new(3, 1, 1, 32, 32, 32).unwrap();
     bd.clear_superblock(0, 0);
+    let mut frame = new_general_intra_workspace::<u8>(128, 128, B8, PixelFormat::Yuv420).unwrap();
     let later = bctx(16, 0, 16, 16, B8);
-    assert_eq!(later.neighbours(Pl::Y, Some(&bd)).num_above_right(), 0);
-    ResidualPlanePlan { x: 64, y: 0, ..y_plane }.publish_transform(&mut bd);
-    assert_eq!(later.neighbours(Pl::Y, Some(&bd)).num_above_right(), 16);
+    for (width, expected) in [(16, 0), (32, 16)] {
+        let ctx = bctx(0, 32 - width, width, 16, B8);
+        let chunk = *dc_planes(ctx, None, false, false).last().unwrap();
+        reconstruct(ctx, &mut frame, &mut bd, chunk, plain(), &[]);
+        assert_eq!(later.neighbours(Pl::Y, Some(&bd)).num_above_right(), expected);
+    }
 
     let bc = ctx_full((8, 8, 16, 16), (16, 16), B8, ChromaFormatIdc::Yuv420);
     let plane = y_plane_of(bc, Rlp::Dc { use_tcq: false });
@@ -278,15 +290,7 @@ fn lossless_chroma_units_publication_clipped_partition_and_tile_top_masking() {
     decoded.clear_superblock(0, 0);
     exp_decoded.clear_superblock(0, 0);
     exp_decoded.set_transform(0, 32, 32, 8, 8);
-    let parsed = ParsedResidualPlane { plane, kind: ParsedResidualPlaneKind::PartitionedLuma(0..1) };
-    let mut scratch = GeneralIntraReconScratch::default();
-    crate::test_support::with_auto_backend!(backend => {
-        let mut step = super::reconstruct_dispatch::ReconStep {
-            backend, frame: bc.frame(), scratch: &mut scratch, workspace: &mut ws, qindex: 0,
-            intra_edge: plain_intra_edge(), luma_context: LumaTransformTypeContext::new(IntraYMode::Dc, 0),
-        };
-        parsed.reconstruct(&mut step, &mut decoded, &[], &units, &[])
-    }).unwrap();
+    reconstruct(bc, &mut ws, &mut decoded, plane, ParsedResidualPlaneKind::PartitionedLuma(0..1), &units);
     assert_eq!(decoded, exp_decoded);
     assert_eq!((ws.reconstructed_sample(Pl::Y, 32, 32), ws.reconstructed_sample(Pl::Y, 63, 63), ws.reconstructed_sample(Pl::Y, 64, 32)), (Ok(128), Ok(128), Ok(0)));
 
@@ -296,16 +300,8 @@ fn lossless_chroma_units_publication_clipped_partition_and_tile_top_masking() {
         write_y(&mut tws, 8, 4, 3, 2, &[above; 32]);
         let left: Vec<u8> = [40u8, 45, 50, 55, 60, 65, 70, 75].into_iter().flat_map(|v| [v; 4]).collect();
         write_y(&mut tws, 4, 8, 2, 3, &left);
-        let tbd = TileBlockDecodedState::new(3, 1, 1, 16, 16, 16).unwrap();
-        let pl = y_plane_of(tc, luma_plan);
-        let mut tscratch = GeneralIntraReconScratch::default();
-        crate::test_support::with_auto_backend!(backend => {
-            let mut step = reconstruct_dispatch::ReconStep {
-                backend, frame: tc.frame(), scratch: &mut tscratch, workspace: &mut tws, qindex: 0,
-                intra_edge: plain_intra_edge(), luma_context: LumaTransformTypeContext::new(IntraYMode::Dc, 0),
-            };
-            pl.reconstruct(&mut step, &tbd, &[(Pl::Y, empty_coeffs().view(&[]))], None)
-        }).unwrap();
+        let mut tbd = TileBlockDecodedState::new(3, 1, 1, 16, 16, 16).unwrap();
+        reconstruct(tc, &mut tws, &mut tbd, y_plane_of(tc, luma_plan), plain(), &[]);
         (0..8).flat_map(|r| (0..8).map(move |c| (r, c))).map(|(r, c)| tws.reconstructed_sample(Pl::Y, 8 + c, 8 + r).unwrap()).collect()
     };
     let sm_v = Rlp::Smooth { mode: IntraSmoothMode::SmoothVertical, use_tcq: false };
