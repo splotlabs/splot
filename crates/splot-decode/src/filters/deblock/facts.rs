@@ -91,8 +91,8 @@ impl PlaneFacts {
                 let mark = move |cell: usize| if tx >= unit && cell * MI_SIZE > base && (cell * MI_SIZE - base) & (unit - 1) == 0 { bit } else { 0 };
                 (reach.min(unit.max(MI_SIZE)).ilog2() as u16 - 1, mark)
             };
-            let (width, mark_col) = axis(codes & 7, (usize::from(size.width) >> sub_x).max(1), x, cols.start, SUB_V);
-            let (height, mark_row) = axis(codes >> 3, (usize::from(size.height) >> sub_y).max(1), y, rows.start, SUB_H);
+            let (width, mark_col) = axis(codes & 7, (size.width() >> sub_x).max(1), x, cols.start, SUB_V);
+            let (height, mark_row) = axis(codes >> 3, (size.height() >> sub_y).max(1), y, rows.start, SUB_H);
             let mut set = [0u16; 16];
             for (set, col) in set.iter_mut().zip(cols.clone()) { *set = width | height << 3 | mark_col(col); }
             for row in rows.clone() {
