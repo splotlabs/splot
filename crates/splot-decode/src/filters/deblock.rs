@@ -42,7 +42,7 @@ gen_structs! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) struct DeblockPredictionUnit { pub(crate) base_r: u16, pub(crate) base_c: u16 }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub struct DeblockSubPuSize { pub(crate) width: u16, pub(crate) height: u16 }
+    pub struct DeblockSubPuSize { units: core::num::NonZeroU8 }
     /// One plane's transform block and its § 7.17.2 deblock facts.
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct DeblockBlock {
@@ -84,7 +84,10 @@ impl DeblockPredictionUnit {
 
 impl DeblockSubPuSize {
     def_fns! {
-        pub(crate) const fn new(width: usize, height: usize) -> Self => Self { width: width as u16, height: height as u16 };
+        /// Each axis is 4, 8 or 16 pixels. Bit zero keeps the optional size in one byte.
+        pub(crate) const fn new(width: usize, height: usize) -> Self => Self { units: core::num::NonZeroU8::MIN.saturating_add((width | height << 3) as u8) };
+        const fn width(self) -> usize => (self.units.get() & 0x1c) as usize;
+        const fn height(self) -> usize => (self.units.get() >> 3 & 0x1c) as usize;
         pub const fn square(size: usize) -> Self => Self::new(size, size);
     }
 }

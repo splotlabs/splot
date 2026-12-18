@@ -52,7 +52,7 @@ fms_structs! {
         pub(super) spare_trajectories: Option<OwnedTrajectoryFields>,
     }
     pub(super) struct ScheduledTemporalProjection {
-        pub(super) slot: usize, pub(super) source: TemporalProjectionSource, pub(super) source_layout: MotionFieldLayout,
+        pub(super) slot: usize, pub(super) source: TemporalProjectionSource,
     }
 }
 
@@ -95,8 +95,8 @@ impl TemporalBandPlan {
         pub(crate) fn len(&self) -> usize => self.layout.band_count();
         pub(crate) fn rows8(&self, index: usize) -> Range<usize> => self.layout.rows8(index);
         pub(crate) fn requirements(&self, index: usize) -> impl Iterator<Item = (usize, usize)> + '_ => self.projections.iter().flatten().enumerate().filter(move |(pos, p)| {
-            index < p.source_layout.band_count()
-                && !self.projections[..*pos].iter().flatten().any(|prev| prev.slot == p.slot && index < prev.source_layout.band_count())
+            index < p.source.layout.band_count()
+                && !self.projections[..*pos].iter().flatten().any(|prev| prev.slot == p.slot && index < prev.source.layout.band_count())
         }).map(move |(_, p)| (p.slot, index));
 
         pub(crate) fn sources_settled(&self, index: usize, fields: &[Option<crate::prediction::inter::MotionFieldHandle>]) -> bool => {
@@ -129,9 +129,9 @@ impl TemporalBandPlan {
                     let mut output = ProjectedFieldBand { cells: &mut field.cells, width8, height8: self.layout.height8(), row_base: rows.start };
                     crate::support::reusable_scratch::with_reusable_scratch(&TEMPORAL_CHUNK_LANES, |lanes| -> crate::Result<()> {
                         for (pass, p) in self.projections.iter().flatten().enumerate() {
-                            if index >= p.source_layout.band_count() { continue; }
+                            if index >= p.source.layout.band_count() { continue; }
                             let src = source_band(p.slot, index).ok_or_else(err)?;
-                            if src.layout != p.source_layout || src.row_base8 != p.source_layout.rows8(index).start { return Err(err().into()); }
+                            if src.layout != p.source.layout || src.row_base8 != p.source.layout.rows8(index).start { return Err(err().into()); }
                             let mut traj = trajectories.as_mut().map(OwnedTrajectoryBand::as_band);
                             project_temporal_motion_field(backend, lanes, &p.source, src, rows.clone(), (self.config.step, self.config.unit_size8), traj.as_mut().map(|b| (b, pass != 0)), &mut output);
                         }
