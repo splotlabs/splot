@@ -114,6 +114,7 @@ fn plans_shapes_bounds_and_invariants() {
 
     let partial = collect_planes(BlockCtx::new(BlockRect::new(0, 0, 64, 64), TxShape::from_luma_4x4(64, 64).unwrap(), 66, 34, B8, ChromaFormatIdc::Yuv420), dc_rect()).unwrap();
     let luma: Vec<_> = partial.iter().filter(|p| p.plane_id == Pl::Y).collect();
+    assert!(dc_planes(bctx(32, 0, 1, 1, B10), None, false, false).is_empty());
     assert!(luma.len() == 12 && luma.iter().all(|p| p.y < 34 * 4));
     assert_eq!(partial.iter().filter(|p| p.plane_id != Pl::Y).count(), 4);
 
@@ -121,7 +122,8 @@ fn plans_shapes_bounds_and_invariants() {
         assert_eq!(splot_recon::tx_size_index(wl as u32, hl as u32), Ok(tx));
     }
     assert!(splot_recon::tx_size_index(7, 7).is_err() && splot_recon::tx_size_index(8, 8).is_err());
-    assert!(core::mem::size_of::<ParsedResidualPlane>() <= 120 && !core::mem::needs_drop::<ParsedResidualPlane>() && !core::mem::needs_drop::<ParsedTransformUnit>());
+    let max_plane_bytes = if cfg!(feature = "block-evidence") { 120 } else { 88 };
+    assert!(core::mem::size_of::<ParsedResidualPlane>() <= max_plane_bytes && !core::mem::needs_drop::<ParsedResidualPlane>() && !core::mem::needs_drop::<ParsedTransformUnit>());
 }
 
 #[test]
@@ -148,7 +150,7 @@ fn deblock_recorder_and_chroma_ref_and_chunk_ordering() {
         assert!(planes.iter().filter(|p| p.plane_id != Pl::Y).all(|p| p.defer_reconstruction == defer));
         if defer {
             let u = plane_of(&planes, Pl::U).unwrap();
-            assert_eq!(u.transform_unit_plan(bc.frame(), &pos_blk(u.x, u.y, TX_4X4 as u8)).unwrap().reconstruction, u.reconstruction);
+            assert_eq!(u.transform_unit_plan(&pos_blk(u.x, u.y, TX_4X4 as u8)).unwrap().reconstruction, u.reconstruction);
         }
     }
 
@@ -189,9 +191,8 @@ fn mrl_directional_and_palette_unit_replanning() {
     let p203 = y_plane_of(bctx(0, 0, 8, 4, B8), dir_mrl(210, 1, 0, true, true, false));
     assert_eq!(p203.unit_directional_replan(lc203), Rrp::Luma(dir_mrl(30, 1, 0, true, true, false)));
 
-    let frame = bctx(0, 0, 1, 1, B8).frame();
     let tx16 = splot_recon::tx_size_index(4, 4).unwrap() as u8;
-    let mid_unit = y_plane_of(bctx(0, 0, 8, 8, B8), dir_mrl(135, 3, 0, true, true, false)).transform_unit_plan(frame, &pos_blk(0, 16, tx16)).unwrap();
+    let mid_unit = y_plane_of(bctx(0, 0, 8, 8, B8), dir_mrl(135, 3, 0, true, true, false)).transform_unit_plan(&pos_blk(0, 16, tx16)).unwrap();
     let lc135 = LumaTransformTypeContext::with_mrl_indices(IntraYMode::D135, 0, 3, None);
     assert_eq!(mid_unit.unit_directional_replan(lc135), Rrp::Luma(dir_mrl(135, 3, 3, false, true, false)));
 
@@ -200,7 +201,7 @@ fn mrl_directional_and_palette_unit_replanning() {
     let cu = plane_of(&dc_planes(cd_ctx, cd_chroma, false, true), Pl::U).unwrap();
     let dc_lc = LumaTransformTypeContext::new(IntraYMode::Dc, 0);
     assert_eq!(cu.unit_directional_replan(dc_lc), Rrp::ChromaOneSided(247, None));
-    assert_eq!(cu.transform_unit_plan(cd_ctx.frame(), &pos_blk(cu.x, cu.y, TX_4X4 as u8)).unwrap().unit_directional_replan(dc_lc), Rrp::ChromaOneSided(67, None));
+    assert_eq!(cu.transform_unit_plan(&pos_blk(cu.x, cu.y, TX_4X4 as u8)).unwrap().unit_directional_replan(dc_lc), Rrp::ChromaOneSided(67, None));
 
     let palette = LumaPalette::from_size_symbol(Symbol::new(2), [16, 64, 128, 240, 0, 0, 0, 0]);
     let pp_ctx = bctx(2, 3, 16, 16, B10);
@@ -215,7 +216,7 @@ fn mrl_directional_and_palette_unit_replanning() {
         let (w, h) = (1usize << lw, 1usize << lh);
         let (lx, ly) = (if w == pw { 0 } else { 4 }, if h == ph { 0 } else { 8 });
         let coeff = pos_blk(plane.x + lx as u32, plane.y + ly as u32, tx_size as u8);
-        let unit = plane.transform_unit_plan(pp_ctx.frame(), &coeff).unwrap();
+        let unit = plane.transform_unit_plan(&coeff).unwrap();
         assert_eq!(unit.reconstruction, plane.reconstruction);
         let off = plane.palette_color_map_for_unit(&mut maps, parent, &coeff).unwrap();
         let exp: Vec<u8> = (0..h).flat_map(|r| parent_map[(ly + r) * pw + lx..][..w].iter().copied()).collect();
@@ -229,7 +230,7 @@ fn mrl_directional_and_palette_unit_replanning() {
     }
 
     let sy = y_plane_of(bctx(0, 0, 16, 16, B8), Rlp::Smooth { mode: IntraSmoothMode::Smooth, use_tcq: false });
-    assert!(matches!(sy.transform_unit_plan(frame, &pos_blk(4, 4, u8::MAX)), Err(GeneralIntraResidualError::TransformPartitionGeometry { table: "Tx_Width_Log2", index: 255 })));
+    assert!(matches!(sy.transform_unit_plan(&pos_blk(4, 4, u8::MAX)), Err(GeneralIntraResidualError::TransformPartitionGeometry { table: "Tx_Width_Log2", index: 255 })));
 }
 
 #[test]
@@ -248,9 +249,9 @@ fn lossless_chroma_units_publication_clipped_partition_and_tile_top_masking() {
     let mut bd = TileBlockDecodedState::new(3, 1, 1, 32, 32, 32).unwrap();
     bd.clear_superblock(0, 0);
     let later = bctx(16, 0, 16, 16, B8);
-    assert_eq!(later.neighbours_from_block_decoded(Pl::Y, &bd).num_above_right(), 0);
-    ResidualPlanePlan { x: 64, y: 0, ..y_plane }.publish_luma_transform(&mut bd);
-    assert_eq!(later.neighbours_from_block_decoded(Pl::Y, &bd).num_above_right(), 16);
+    assert_eq!(later.neighbours(Pl::Y, Some(&bd)).num_above_right(), 0);
+    ResidualPlanePlan { x: 64, y: 0, ..y_plane }.publish_transform(&mut bd);
+    assert_eq!(later.neighbours(Pl::Y, Some(&bd)).num_above_right(), 16);
 
     let bc = ctx_full((8, 8, 16, 16), (16, 16), B8, ChromaFormatIdc::Yuv420);
     let plane = y_plane_of(bc, Rlp::Dc { use_tcq: false });
@@ -275,7 +276,7 @@ fn lossless_chroma_units_publication_clipped_partition_and_tile_top_masking() {
     let (mut decoded, mut exp_decoded) = (TileBlockDecodedState::new(3, 1, 1, 16, 24, 24).unwrap(), TileBlockDecodedState::new(3, 1, 1, 16, 24, 24).unwrap());
     decoded.clear_superblock(0, 0);
     exp_decoded.clear_superblock(0, 0);
-    exp_decoded.set_luma_transform(32, 32, 8, 8);
+    exp_decoded.set_transform(0, 32, 32, 8, 8);
     let parsed = ParsedResidualPlane { plane, kind: ParsedResidualPlaneKind::PartitionedLuma(0..1) };
     let mut scratch = GeneralIntraReconScratch::default();
     crate::test_support::with_auto_backend!(backend => {

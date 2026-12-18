@@ -56,7 +56,7 @@ fn large_chroma_smooth_repeats_top_edge_instead_of_decoded_above_right() {
     let mut dec = TileBlockDecodedState::new(3, 0, 0, 16, 32, 32).unwrap();
     dec.clear_superblock(16, 0);
     assert_eq!(dec.count_top_right_avail(1, 0, 0, 16), 16);
-    let nb = bctx.neighbours_from_block_decoded(PlaneId::U, &dec);
+    let nb = bctx.neighbours(PlaneId::U, Some(&dec));
     assert_eq!(nb.num_above_right(), 0);
 
     let mut ws =
@@ -161,7 +161,7 @@ fn plane_geometry_block_sizes_edges_and_tile_bounds() {
             (true, false, 0, 0),
         ),
     ] {
-        assert_eq!(nb_t(c.neighbours(PlaneId::Y)), exp);
+        assert_eq!(nb_t(c.neighbours(PlaneId::Y, None)), exp);
     }
 
     let scaled = ctx(8, 16, 16, 8);
@@ -179,7 +179,7 @@ fn plane_geometry_block_sizes_edges_and_tile_bounds() {
     bd.clear_superblock(0, 0);
     bd.set_block(0, 0, 8, 8, 8);
     assert_eq!(
-        nb_t(ctx(8, 0, 8, 8).neighbours_from_block_decoded(PlaneId::Y, &bd)),
+        nb_t(ctx(8, 0, 8, 8).neighbours(PlaneId::Y, Some(&bd))),
         (true, false, 8, 0)
     );
 }
