@@ -35,7 +35,7 @@ pub fn reconstruct_chroma_pair<T: ReconSample>(
             None,
         );
     }
-    let empty = [u, v].map(|block| LumaCoeffBlock::empty(block.plane_tx_type(), block.lossless));
+    let empty = [u, v].map(|block| LumaCoeffBlock::empty(block.plane_tx_type(), block.lossless()));
     let blocks = [
         (PlaneId::U, CoeffBlock::new(&empty[0], &[])?),
         (PlaneId::V, CoeffBlock::new(&empty[1], &[])?),
