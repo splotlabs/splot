@@ -220,10 +220,10 @@ fn stream_with(overrides: &[(&str, &str)]) -> Result<Vec<u8>> {
 fn preset_overrides_change_the_stream() -> Result<()> {
     let plain = stream_with(&[])?;
     assert_eq!(
-        stream_with(&[("max_block_log2", "7"), ("mini_gop_size", "4")])?,
+        stream_with(&[("max_block_log2", "6"), ("mini_gop_size", "4")])?,
         plain
     );
-    assert_ne!(stream_with(&[("max_block_log2", "6")])?, plain);
+    assert_ne!(stream_with(&[("max_block_log2", "7")])?, plain);
     let ippp = [("mini_gop_size", "1"), ("bitrate_mini_gop_size", "1")];
     assert_ne!(stream_with(&ippp)?, plain);
     assert!(matches!(
@@ -315,6 +315,7 @@ fn packs_hidden_frames_into_the_next_output_unit() -> Result<()> {
 #[test]
 fn a_call_codes_only_the_waves_of_its_packet() -> Result<()> {
     let mut config = encoder(None, 6)?.config().clone();
+    config.preset_overrides = crate::test_support::tool_overrides(6);
     config.keyint = Config::DEFAULT_KEYINT;
     let mut encoder = Encoder::with_coder(config, Box::new(FakeCoder { fail_at: None }))?;
     let progress = encoder.progress();
@@ -373,6 +374,7 @@ fn progress_counts_the_superblocks_of_a_frame() -> Result<()> {
 fn textured(rate_control: RateControlMode, shift: usize, cut: u64) -> Result<Vec<Packet>> {
     let mut config = Config::new(64, 64);
     config.rate_control = rate_control;
+    config.preset_overrides = crate::test_support::tool_overrides(6);
     let mut encoder = Encoder::with_coder(config.clone(), Box::new(FakeCoder { fail_at: None }))?;
     for pts in 0..12 {
         let scene = u32::from(pts >= cut);

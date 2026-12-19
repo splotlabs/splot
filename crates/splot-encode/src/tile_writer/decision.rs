@@ -203,6 +203,12 @@ pub(crate) trait ResidualCoder {
         ])
     }
 
+    /// Runs after the writer reconstructs intra block `tx`, before it predicts
+    /// the next block of the leaf.
+    fn reconstructed(&mut self, _syntax: &mut IntraTileSyntax, _tx: &TransformBlock) -> Result<()> {
+        Ok(())
+    }
+
     /// The row-major color map of `palette` over the luma of `leaf`, one
     /// index per sample; the default refuses palette leaves.
     fn palette_map(&mut self, _leaf: &LeafBlock, _palette: &Palette) -> Result<&[u8]> {

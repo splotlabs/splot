@@ -27,7 +27,7 @@ fn full_split() -> &'static PresetParams {
     Box::leak(Box::new(PresetParams {
         partition_early_exit: crate::preset::Levels::all(false),
         cctx: false,
-        ..*Preset::new(6).unwrap().params()
+        ..*crate::test_support::tool_row(6)
     }))
 }
 
@@ -219,7 +219,7 @@ fn disabled_restoration_tools_are_never_coded() {
 fn class_stream() -> (Vec<Vec<u8>>, Vec<u8>, Vec<Option<u8>>) {
     let preset = Box::leak(Box::new(PresetParams {
         wiener_ns_classes: 16,
-        ..*Preset::new(9).unwrap().params()
+        ..*crate::test_support::tool_row(9)
     }));
     let mut config = config(352, 288, BitDepth::Eight, 9, 150);
     config.threads = splot_parallel::ThreadCount::from(2);
@@ -255,7 +255,7 @@ fn temporal_wiener_ns_bank_decodes_to_the_encoder_recon() {
     let on: &'static PresetParams = Box::leak(Box::new(PresetParams {
         tx_type_depth: 1,
         tx_type_model_keep: 0,
-        ..*Preset::new(6).unwrap().params()
+        ..*crate::test_support::tool_row(6)
     }));
     let (units, recon, lr) = pan_stream((2, PixelFormat::Yuv420), with_wiener_ns(on, (1, 1)), 0);
     assert!(
@@ -269,7 +269,7 @@ fn temporal_wiener_ns_bank_decodes_to_the_encoder_recon() {
 /// decode to the encoder recon.
 #[test]
 fn wiener_ns_422_and_444_tiles_decode_to_the_encoder_recon() {
-    let on = Preset::new(6).unwrap().params();
+    let on = crate::test_support::tool_row(6);
     each_case([PixelFormat::Yuv422, PixelFormat::Yuv444], |chroma| {
         let (units, recon, lr) = wiener_stream((2, chroma), on);
         assert!(

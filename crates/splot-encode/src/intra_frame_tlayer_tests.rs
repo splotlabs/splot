@@ -249,7 +249,9 @@ fn temporal_layers_combine_with_switch_frames() {
 #[test]
 fn temporal_layers_refuse_long_key_frame_intervals() {
     let mut config = config(72, 40, BitDepth::Eight, 6, 150);
-    config.preset_overrides = vec![("max_tlayer_id".to_owned(), "1".to_owned())];
+    config
+        .preset_overrides
+        .extend([("max_tlayer_id".to_owned(), "1".to_owned())]);
     assert!(config.validate().is_ok());
     config
         .preset_overrides
@@ -566,10 +568,8 @@ fn explicit_output_temporal_layers_combine_with_switch_repeat_and_short_streams(
 fn wide_order_hint_stream(overrides: &[(&str, &str)]) -> (Config, Vec<Packet>, Vec<u8>) {
     let mut cfg = config(16, 16, BitDepth::Eight, 10, 180);
     cfg.keyint = core::num::NonZeroU32::new(300).unwrap();
-    cfg.preset_overrides = overrides
-        .iter()
-        .map(|&(f, v)| (f.to_owned(), v.to_owned()))
-        .collect();
+    cfg.preset_overrides
+        .extend(overrides.iter().map(|&(f, v)| (f.to_owned(), v.to_owned())));
     let (packets, expected) = carry::encoder_packets(&cfg, 270, |cfg, i| {
         let planes = panning_frame(cfg, i % 16).planes().clone();
         SourceFrame::new(cfg, u64::from(i), planes).unwrap()

@@ -215,6 +215,8 @@ struct Slot {
 pub(crate) struct GopPlanner {
     keyint: u64,
     mini_gop_size: u64,
+    /// [`crate::preset::PresetParams::reference_layers`].
+    reference_layers: u8,
     slots: [Option<Slot>; MAX_REF_SLOTS],
     /// `NumRefFrames`: the first slots the planner uses.
     ref_slots: usize,
@@ -284,6 +286,7 @@ impl GopPlanner {
         Self {
             keyint: u64::from(keyint.get()),
             mini_gop_size: u64::from(mini_gop_size.max(1)),
+            reference_layers: u8::MAX,
             slots: [None; MAX_REF_SLOTS],
             ref_slots: DEFAULT_REF_SLOTS,
             next_display: 0,
@@ -313,6 +316,15 @@ impl GopPlanner {
             switch_frames: 0,
             switch_kind: SwitchKind::Switch,
             switch_next: false,
+        }
+    }
+
+    /// The planner whose frames more than `reference_layers` layers below the
+    /// base refresh no slot; `u8::MAX` sets no limit.
+    pub(crate) fn with_reference_layers(self, reference_layers: u8) -> Self {
+        Self {
+            reference_layers,
+            ..self
         }
     }
 
@@ -537,9 +549,10 @@ impl GopPlanner {
 
     /// The most outputs that come before another output in coding order and
     /// after it in display order.
-    pub(crate) const fn reorder_depth(&self) -> u32 {
+    pub(crate) fn reorder_depth(&self) -> u32 {
         if self.implicit_output {
-            self.mini_gop_size.ilog2()
+            let limit = u32::from(self.reference_layers) + 1;
+            self.mini_gop_size.ilog2().min(limit)
         } else {
             0
         }
@@ -550,6 +563,29 @@ impl GopPlanner {
         self.cuts
             .first()
             .map_or(self.scheduled_key, |&cut| cut.min(self.scheduled_key))
+    }
+
+    /// The mini-GOP lengths of the run that starts with the next `first`
+    /// frames: every full mini-GOP of the `queued` frames up to the next key
+    /// frame.
+    ///
+    /// # Errors
+    /// As [`Self::plan`].
+    pub(crate) fn run(&self, first: usize, queued: usize) -> Result<Vec<usize>> {
+        let mut planner = self.clone();
+        let mut lens = vec![first];
+        let mut left = queued.saturating_sub(first);
+        let key_first = planner.next_key() == planner.next_display;
+        planner.plan(first)?;
+        while !key_first
+            && planner.next_key() != planner.next_display
+            && let Some(len) = planner.next_len(left, false)
+        {
+            planner.plan(len)?;
+            lens.push(len);
+            left -= len;
+        }
+        Ok(lens)
     }
 
     /// The number of frames the next [`Self::plan`] takes from `queued` input
@@ -669,7 +705,7 @@ impl GopPlanner {
                 return Ok(());
             }
             self.flush_pending_sef(steps);
-            let keep_slot = hi + 1 == self.last_display;
+            let keep_slot = hi + 1 == self.last_display && self.advance_shown();
             let base = self.code(hi, FrameType::Inter, true, layer, keep_slot)?;
             steps.push(GopStep::Code(base));
             if self.embedded_layers > 1 {
@@ -693,6 +729,16 @@ impl GopPlanner {
             self.show_hidden(slot, hi, true, steps);
         }
         Ok(())
+    }
+
+    /// Whether the last shown frame of the mini-GOP refreshes a slot. Under a
+    /// [`Self::with_reference_layers`] limit it does so only when the next
+    /// mini-GOP could leave half the order-hint window of the newest shown
+    /// frame, whose slot no hidden frame takes (§ 5.18.2).
+    fn advance_shown(&self) -> bool {
+        let next_last = self.last_display + self.mini_gop_size;
+        self.reference_layers == u8::MAX
+            || next_last >= self.max_disp_display() + self.half_order_hint_window()
     }
 
     fn code_hidden_inter(
@@ -754,7 +800,11 @@ impl GopPlanner {
 
     /// Codes the frames between the coded frames `lo` and `hi` from `layer` on.
     fn fill(&mut self, lo: u64, hi: u64, layer: u8, steps: &mut Vec<GopStep>) -> Result<()> {
-        if hi - lo > 1 {
+        if layer > self.reference_layers {
+            for display in lo + 1..hi {
+                self.place(display - 1, display, layer, steps)?;
+            }
+        } else if hi - lo > 1 {
             let mid = lo + (hi - lo) / 2;
             self.place(lo, mid, layer, steps)?;
             self.fill(mid, hi, layer + 1, steps)?;

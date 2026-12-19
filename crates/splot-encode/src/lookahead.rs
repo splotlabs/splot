@@ -327,9 +327,9 @@ impl Lookahead {
     }
 
     fn intra_costs(&self, plane: &Plane) -> Vec<u32> {
-        let mut costs = Vec::with_capacity(self.cols * self.rows);
-        let mut prediction = [0u16; BLOCK * BLOCK];
-        for row in 0..self.rows {
+        self.map_rows(|row| {
+            let mut costs = Vec::with_capacity(self.cols);
+            let mut prediction = [0u16; BLOCK * BLOCK];
             for col in 0..self.cols {
                 let (x, y) = ((col * BLOCK) as i32, (row * BLOCK) as i32);
                 let Some(source) = plane.block8(x, y) else {
@@ -363,8 +363,13 @@ impl Lookahead {
                 }
                 costs.push(u32::try_from(best).unwrap_or(u32::MAX));
             }
-        }
-        costs
+            costs
+        })
+    }
+
+    /// The analysis blocks of every `row`, in raster order.
+    fn map_rows<T: Clone + Send>(&self, row: impl Fn(usize) -> Vec<T> + Send + Sync) -> Vec<T> {
+        map_pairs(self.pool.as_ref(), (0..self.rows).collect(), row).concat()
     }
 
     /// Each analysis block's prediction from the open-loop `motion`: the
@@ -375,8 +380,8 @@ impl Lookahead {
         let ((stride, blocks), (sub_stride, sub_blocks)) =
             (motion.blocks(size), motion.blocks(size - 1));
         let scaled = |found: &Motion| found.mv.map(|v| i32::from(v) >> self.shift);
-        let mut out: Vec<BlockMotion> = Vec::with_capacity(self.cols * self.rows);
-        for row in 0..self.rows {
+        self.map_rows(|row| {
+            let mut out: Vec<BlockMotion> = Vec::with_capacity(self.cols);
             for col in 0..self.cols {
                 let at = ((col * BLOCK) as i32, (row * BLOCK) as i32);
                 let sub =
@@ -420,8 +425,8 @@ impl Lookahead {
                     },
                 ));
             }
-        }
-        out
+            out
+        })
     }
 }
 

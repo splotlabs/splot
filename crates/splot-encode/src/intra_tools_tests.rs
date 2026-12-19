@@ -52,8 +52,12 @@ fn cfl_filters_decode_to_the_encoder_recon() {
     for chroma in CHROMAS.into_iter().filter(|chroma| !chroma.is_monochrome()) {
         for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
             for index in 1..3 {
-                let (units, recon, seq) =
-                    cfl_stream((2, chroma, bit_depth), &PRESETS[9], index, panning_frame);
+                let (units, recon, seq) = cfl_stream(
+                    (2, chroma, bit_depth),
+                    crate::test_support::tool_row(9),
+                    index,
+                    panning_frame,
+                );
                 assert_eq!(seq.intra.unwrap().cfl_ds_filter_index, index);
                 let name = format!("{chroma:?} {bit_depth:?} filter {index}");
                 assert_same_samples(&decode(&units.concat()), &recon, &name);
@@ -72,7 +76,7 @@ fn avm_decodes_cfl_filters_like_splot() {
     for (index, bit_depth) in [(1, BitDepth::Eight), (2, BitDepth::Ten)] {
         let (units, recon, _) = cfl_stream(
             (2, PixelFormat::Yuv420, bit_depth),
-            &PRESETS[9],
+            crate::test_support::tool_row(9),
             index,
             panning_frame,
         );
@@ -83,14 +87,14 @@ fn avm_decodes_cfl_filters_like_splot() {
 
 /// Preset 9, fast enough for debug tests, with `set` applied.
 fn preset_with(set: impl FnOnce(&mut PresetParams)) -> &'static PresetParams {
-    let mut preset = PRESETS[9];
+    let mut preset = *crate::test_support::tool_row(9);
     set(&mut preset);
     Box::leak(Box::new(preset))
 }
 
 /// Preset 9 with the MRL trials of preset 6.
 fn mrl_preset() -> &'static PresetParams {
-    preset_with(|p| p.mrl_trials = PRESETS[6].mrl_trials)
+    preset_with(|p| p.mrl_trials = crate::test_support::tool_row(6).mrl_trials)
 }
 
 /// Preset 9 with every IST set.
@@ -460,7 +464,7 @@ fn source_stream(
 /// Preset 9 with local-area IntraBC on leaves down to 4x4 and SDP off (as
 /// the screen-content rows), and `intrabc_small` as `small` says.
 fn small_intrabc_preset(small: bool) -> &'static PresetParams {
-    let mut preset = PRESETS[9];
+    let mut preset = *crate::test_support::tool_row(9);
     (preset.intrabc, preset.intrabc_local, preset.intrabc_small) = (true, true, small);
     preset.sdp = false;
     preset.min_block_log2 = crate::preset::Levels::all(2);
@@ -754,7 +758,7 @@ fn avm_decodes_quarter_sample_intrabc_frames_like_splot() {
 /// Preset 9 with IntraBC, the local area as `local` says, and superblocks
 /// of `1 << sb_log2`.
 fn local_intrabc_preset(local: bool, sb_log2: u8) -> &'static PresetParams {
-    let mut preset = PRESETS[9];
+    let mut preset = *crate::test_support::tool_row(9);
     (preset.intrabc, preset.intrabc_local, preset.max_block_log2) = (true, local, sb_log2);
     Box::leak(Box::new(preset))
 }
@@ -1569,7 +1573,7 @@ fn tx_eob_skip_skips_zero_and_dc_blocks_and_is_thread_deterministic() {
             tx_partition_search: Levels::all(true),
             tcq_type_trellis,
             tx_eob_skip: skip,
-            ..PRESETS[9]
+            ..*crate::test_support::tool_row(9)
         }))
     };
     let stream = |threads: usize,
@@ -1697,7 +1701,7 @@ fn avm_decodes_tx_eob_skip_frames_like_splot() {
             tx_type_depth: 3,
             tx_type_model_keep: 2,
             tx_eob_skip: level,
-            ..PRESETS[9]
+            ..*crate::test_support::tool_row(9)
         }));
         assert_avm_decodes(params, &format!("tx_eob_skip_{level}_420"));
         for (chroma, bit_depth, label) in [
@@ -1722,6 +1726,10 @@ fn fast_decode_stream(
 ) -> (Vec<Vec<u8>>, Vec<u8>, SequenceHeader, Vec<FrameHeaderCore>) {
     let mut config = config(136, 72, BitDepth::Ten, 6, 220);
     config.fast_decode = fast_decode;
+    let fast_field = |field: &str| Config::FAST_DECODE.iter().any(|&(name, _)| name == field);
+    config
+        .preset_overrides
+        .retain(|(field, _)| !fast_field(field));
     config.tiles = TileLayout::Uniform {
         cols_log2: 1,
         rows_log2: 0,

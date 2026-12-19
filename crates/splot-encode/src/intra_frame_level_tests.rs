@@ -110,7 +110,9 @@ fn requested_levels_refuse_the_limits_the_stream_breaks() {
     assert_eq!(exceeded(&config), "NumFrameHeadersPerSec");
     let mut config = base.clone();
     (config.width, config.height) = (640, 224);
-    config.preset_overrides = vec![("num_ref_frames".into(), "9".into())];
+    config
+        .preset_overrides
+        .extend([("num_ref_frames".into(), "9".into())]);
     assert_eq!(exceeded(&config), "NumRefFrames");
     let mut config = base.clone();
     config.rate_control = RateControlMode::Cbr {

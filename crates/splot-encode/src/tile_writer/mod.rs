@@ -874,6 +874,8 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                         self.syntax
                             .reconstruct_cctx_pair([index, v_index], u, levels)?;
                     }
+                    coder.reconstructed(self.syntax, &tx)?;
+                    coder.reconstructed(self.syntax, &v)?;
                     levels[index] = u_decision.levels;
                     levels[v_index] = v_decision.levels;
                     continue;
@@ -890,6 +892,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                     ..*tx
                 };
                 self.syntax.reconstruct_as(index, tx, &decision.levels)?;
+                coder.reconstructed(self.syntax, tx)?;
                 levels[index] = decision.levels;
             }
         }

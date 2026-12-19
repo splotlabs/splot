@@ -49,7 +49,7 @@ fn gdf_stream(
 /// it and the stream differs.
 #[test]
 fn gdf_frames_decode_to_the_encoder_recon_on_any_thread_count() {
-    let on = Preset::new(9).unwrap().params();
+    let on = crate::test_support::tool_row(9);
     let (one, recon, flags, enabled) = gdf_stream(1, on);
     assert!(
         enabled && flags[0] && flags[1..].contains(&true),
@@ -73,7 +73,7 @@ fn avm_decodes_gdf_frames_like_splot() {
     let Some(avmdec) = avm_decoder() else {
         return;
     };
-    let (units, recon, flags, _) = gdf_stream(2, Preset::new(9).unwrap().params());
+    let (units, recon, flags, _) = gdf_stream(2, crate::test_support::tool_row(9));
     assert!(flags.iter().all(|&on| on), "{flags:?}");
     let avm = avm_decode(&avmdec, &units, (200, 136), BitDepth::Ten, "gdf");
     assert!(avm == recon, "AVM output differs");

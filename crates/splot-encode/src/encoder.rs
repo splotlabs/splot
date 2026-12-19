@@ -278,6 +278,8 @@ pub struct Encoder {
     window: Vec<FramePlanInfo>,
     /// The preset's `tpl_delta_q` strength in percent.
     tpl_delta_q: u8,
+    /// Whether the mini-GOPs of the lookahead window are coded as one run.
+    gop_runs: bool,
     /// The preset's `global_motion` estimator level.
     global_motion: u8,
     /// The preset's temporal filter frames and strengths of key and base frames.
@@ -420,9 +422,10 @@ impl Encoder {
             last_coded_original: None,
             planner,
             lookahead,
-            lookahead_frames: usize::from(params.lookahead_frames),
+            lookahead_frames: lookahead_frames(&config, params),
             window: Vec::new(),
             tpl_delta_q: params.tpl_delta_q,
+            gop_runs: reference_layers(&config, params) != u8::MAX,
             global_motion: params.global_motion,
             temporal_filter: [FrameKind::Key, FrameKind::Base].map(|frame| {
                 let context = PresetContext { frame, ..key };
@@ -694,9 +697,10 @@ impl Encoder {
         self.last_coded_original = None;
         self.planner = planner;
         self.lookahead = lookahead;
-        self.lookahead_frames = usize::from(normal.lookahead_frames);
+        self.lookahead_frames = lookahead_frames(&self.config, &normal);
         self.window.clear();
         self.tpl_delta_q = normal.tpl_delta_q;
+        self.gop_runs = reference_layers(&self.config, &normal) != u8::MAX;
         self.global_motion = normal.global_motion;
         self.temporal_filter = temporal_filter;
         self.key_boost = key_boost;
@@ -825,7 +829,7 @@ impl Encoder {
             .len()
             .min(self.lookahead_frames.max(min_frames));
         let mut plan = Vec::new();
-        let mut first_step = None;
+        let (mut first_step, mut planned) = (None, 0);
         while let Some(len) = planner.next_len(remaining, true) {
             plan.extend(
                 planner
@@ -841,7 +845,10 @@ impl Encoder {
                     }),
             );
             remaining -= len;
-            first_step.get_or_insert(plan.len());
+            planned += len;
+            if planned >= min_frames {
+                first_step.get_or_insert(plan.len());
+            }
         }
         let next = self.planner.next_display();
         let coded_before = (next > self.seq_display_base).then(|| next - 1);
@@ -925,8 +932,16 @@ impl Encoder {
     }
 
     /// Plans the next `len` queued frames, the next frames of the plan, as
-    /// the mini-GOP that [`Self::code_wave`] codes.
+    /// the mini-GOP that [`Self::code_wave`] codes, with the mini-GOPs of its
+    /// run under [`Self::gop_runs`].
     fn start_mini_gop(&mut self, len: usize) -> Result<MiniGop> {
+        let lens = if self.gop_runs {
+            let queued = self.pending.len().min(self.lookahead_frames.max(len));
+            self.planner.run(len, queued)?
+        } else {
+            vec![len]
+        };
+        let len = lens.iter().sum();
         self.plan_window(len)?;
         let frames: Vec<SourceFrame> = self.pending.drain(..len).collect();
         let originals: Vec<SourceFrame> = if self.config.denoise_noise_level > 0 {
@@ -945,8 +960,12 @@ impl Encoder {
             self.pending_outputs
                 .insert(first + i as u64, (frame.pts(), FrameType::Inter, false));
         }
+        let mut steps = Vec::new();
+        for len in lens {
+            steps.extend(self.planner.plan(len)?);
+        }
         Ok(MiniGop {
-            steps: self.planner.plan(frames.len())?,
+            steps,
             frames,
             originals,
             first,
@@ -1462,7 +1481,46 @@ pub(crate) fn gop_planner(config: &Config, params: &PresetParams) -> Result<GopP
         .with_sef_repeat(params.sef_repeat)
         .with_max_tlayer_id(max_tlayer_id)
         .with_embedded_layers(config.embedded_layers)
+        .with_reference_layers(reference_layers(config, params))
         .with_bru(config.bru))
+}
+
+/// The mini-GOPs of a run under [`reference_layers`].
+const RUN_MINI_GOPS: usize = 2;
+
+/// The [`PresetParams::reference_layers`] of a stream. A bitrate controller
+/// needs the size of each mini-GOP before the next, temporal layers need the
+/// whole pyramid, repeats have their own plan, and an open-loop key or a switch
+/// frame ends the references of the frames that a run codes next to it: these
+/// have no limit.
+const fn reference_layers(config: &Config, params: &PresetParams) -> u8 {
+    let quality = matches!(
+        config.rate_control,
+        RateControlMode::ConstantQp { .. } | RateControlMode::Crf { .. }
+    );
+    if quality
+        && config.embedded_layers <= 1
+        && params.mini_gop_size > 1
+        && params.max_tlayer_id == 0
+        && params.open_loop_key == 0
+        && params.switch_frames == 0
+        && !params.sef_repeat
+    {
+        params.reference_layers
+    } else {
+        u8::MAX
+    }
+}
+
+/// The frames the encoder queues before it plans: the preset's
+/// `lookahead_frames`, and at least a run under [`reference_layers`].
+fn lookahead_frames(config: &Config, params: &PresetParams) -> usize {
+    let run = if reference_layers(config, params) == u8::MAX {
+        0
+    } else {
+        RUN_MINI_GOPS * usize::from(params.mini_gop_size)
+    };
+    run.max(usize::from(params.lookahead_frames))
 }
 
 fn rate_controller(config: &Config) -> Result<Box<dyn RateController + Send>> {

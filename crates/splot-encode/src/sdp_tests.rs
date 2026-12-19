@@ -41,7 +41,7 @@ fn sdp_stream(case: SdpCase, threads: usize, chroma: u8) -> (Vec<Vec<u8>>, Vec<u
         rows_log2,
     };
     config.threads = splot_parallel::ThreadCount::from(threads);
-    let params = config.preset.params();
+    let params = crate::test_support::tool_row(config.preset.get());
     let kinds = params.min_block_log2.values();
     let preset = PresetParams {
         sdp: true,
@@ -201,7 +201,7 @@ fn sdp_search_codes_chroma_trees_that_merge_luma_nodes() {
     let source = synthetic_frame(&config, 3);
     let sdp = PresetParams {
         sdp: true,
-        ..*config.preset.params()
+        ..*crate::test_support::tool_row(config.preset.get())
     };
     let coder = IntraFrameCoder::with_preset(&config, &sdp).unwrap();
     let trees = search_frame(&coder, &key, &source, config.bit_depth);

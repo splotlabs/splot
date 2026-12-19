@@ -24,6 +24,10 @@ fn every_field_is_monotone_from_slow_to_fast() {
                 .all(|&m| m <= fast.max_block_log2)
         );
         assert!(at_most(&fast.intra_modes, &slow.intra_modes));
+        assert!(at_most(&fast.intra_gate, &slow.intra_gate));
+        assert!(at_most(&slow.chroma_fast, &fast.chroma_fast));
+        assert!(at_most(&slow.estimate_residual, &fast.estimate_residual));
+        assert!(fast.reference_layers <= slow.reference_layers);
         assert!(at_most(
             &slow.partition_early_exit,
             &fast.partition_early_exit
@@ -479,7 +483,7 @@ fn validate_rejects_unsupported_ranges() {
         (&[("tx_eob_skip", "3")], "tx_eob_skip"),
         (&[("fast_filter_search", "4")], "fast_filter_search"),
         (&[("fast_filter_search", "0,1,2,4")], "fast_filter_search"),
-        (&[("cdef_strengths", "0")], "cdef_strengths"),
+        (&[("cdef_strengths", "9")], "cdef_strengths"),
         (&[("ccso_candidates", "113")], "ccso_candidates"),
         (&[("ccso_bo_band_log2", "7")], "ccso_bo_band_log2"),
         (&[("ccso_reuse", "3")], "ccso_reuse"),

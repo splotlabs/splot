@@ -46,7 +46,7 @@ pub(super) fn top_left(
 #[test]
 fn mv_prediction_reaches_the_headers_and_the_decoder() {
     let config = config(72, 40, BitDepth::Ten, 6, 110);
-    let on = Preset::new(6).unwrap().params();
+    let on = crate::test_support::tool_row(6);
     assert!(on.mv_prediction && on.drl_bits > 1);
     let mut streams = Vec::new();
     for (preset, tools) in [(on, true), (without_mv_prediction(on), false)] {
@@ -79,7 +79,7 @@ fn mv_prediction_reaches_the_headers_and_the_decoder() {
 #[test]
 fn temporal_candidates_reach_the_first_leaf_of_a_frame() {
     let config = config(72, 40, BitDepth::Eight, 6, 110);
-    let on = Preset::new(6).unwrap().params();
+    let on = crate::test_support::tool_row(6);
     for (preset, tools) in [(on, true), (without_mv_prediction(on), false)] {
         let mut coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
         let mut planner = crate::gop::GopPlanner::new(config.keyint, 4);
@@ -214,7 +214,7 @@ fn rollback_restores_the_reference_mv_bank() {
 fn deep_drl_streams_decode_alike_on_any_thread_count() {
     let stream = |threads: usize| {
         let mut config = config(136, 72, BitDepth::Eight, 6, 100);
-        assert!(config.preset.params().drl_bits > 1);
+        assert!(crate::test_support::tool_row(config.preset.get()).drl_bits > 1);
         config.tiles = TileLayout::Uniform {
             cols_log2: 1,
             rows_log2: 1,
@@ -235,7 +235,7 @@ fn deep_drl_streams_decode_alike_on_any_thread_count() {
 #[test]
 fn switchable_filters_reach_the_headers_and_the_decoder() {
     let config = config(72, 40, BitDepth::Ten, 6, 110);
-    let off = Preset::new(6).unwrap().params();
+    let off = crate::test_support::tool_row(6);
     let on: &'static PresetParams = Box::leak(Box::new(PresetParams {
         interp_filter_search: 2,
         ..*off
@@ -263,7 +263,7 @@ fn switchable_filters_reach_the_headers_and_the_decoder() {
 #[test]
 fn mvd_tools_reach_the_sequence_and_the_decoder() {
     let config = config(72, 40, BitDepth::Eight, 6, 140);
-    let base = Preset::new(6).unwrap().params();
+    let base = crate::test_support::tool_row(6);
     let with = |mvd_tools| -> &'static PresetParams {
         Box::leak(Box::new(PresetParams { mvd_tools, ..*base }))
     };
@@ -336,10 +336,11 @@ fn panning_stream(threads: usize, overrides: &[(&str, &str)]) -> (Vec<Vec<u8>>, 
         rows_log2: 1,
     };
     config.threads = splot_parallel::ThreadCount::from(threads);
-    config.preset_overrides = overrides
-        .iter()
-        .map(|&(name, value)| (name.to_owned(), value.to_owned()))
-        .collect();
+    config.preset_overrides.extend(
+        overrides
+            .iter()
+            .map(|&(name, value)| (name.to_owned(), value.to_owned())),
+    );
     let pan = |pts: u64| crate::hme::tests::moved(&config, pts, |_, _| (5.0 * pts as f64, 0.0));
     encode_frames(&config, (0..9).map(pan))
 }
@@ -495,7 +496,7 @@ fn mvd_bracketing_stream(
         eighth_pel_max_qindex,
         subpel_depth: 3,
         max_block_log2: 6,
-        ..*Preset::new(6).unwrap().params()
+        ..*crate::test_support::tool_row(6)
     }));
     let mut cfg = config(136, 72, bit_depth, 6, qp);
     cfg.chroma = chroma;

@@ -12,7 +12,7 @@ fn with_wavefront(preset: u8, max_block_log2: u8, on: bool) -> &'static PresetPa
     Box::leak(Box::new(PresetParams {
         max_block_log2,
         wavefront: on,
-        ..*Preset::new(preset).unwrap().params()
+        ..*crate::test_support::tool_row(preset)
     }))
 }
 
@@ -45,6 +45,7 @@ fn wavefront_stream(
             let mut offset_config = config.clone();
             if preset.max_block_log2 >= 7 {
                 offset_config.preset = Preset::new(6).unwrap();
+                offset_config.preset_overrides = crate::test_support::tool_overrides(6);
             }
             super::delta_q::offsets(&offset_config, index as usize)
         } else {

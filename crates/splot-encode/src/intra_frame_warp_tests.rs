@@ -314,7 +314,7 @@ fn zoom_frames_code_warp_leaves() {
     let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
         warp: 1,
         compound_types: 0,
-        ..*Preset::new(6).unwrap().params()
+        ..*crate::test_support::tool_row(6)
     }));
     let mut coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
     let mut units = Vec::new();
