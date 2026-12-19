@@ -151,7 +151,7 @@ helpers! {
                         let m = cell.motion;
                         (flags(cell.flags), [m.mv, m.mv1, m.sub_mv, m.sub_mv1], m.warp_params(), [m.is_global_mv(0), m.is_global_mv(1)], m.cwp_weight, [m.base_r, m.base_c, u32::from(m.bw4), u32::from(m.bh4)])
                     }));
-                    plane.add(grid.probe(ri, ci).map(|l| (flags(l.flags()), l.base_c(), l.cwp_weight(), l.stored_warp(), l.sub_mvs(), [l.is_global_mv(0), l.is_global_mv(1)])));
+                    plane.add(grid.probe(ri, ci).map(|l| (flags(l.flags), l.base_c, l.cwp_weight(), grid.splat(l, 0), grid.sub_mvs(l, (ri, ci)), [0, 1].map(|list| l.is_global_mv(list)))));
                     if let Some(cell) = cell.filter(|cell| r >= top && (cell.motion.base_r, cell.motion.base_c) == (r as u32, c as u32)) {
                         let f = cell.flags;
                         self.counts[if !f.is_inter() { 4 } else if f.ref_frame0() == super::INTRABC_REF_FRAME { 9 } else if f.ref_frame0() == super::TIP_REF_FRAME { 7 } else if f.ref_frame1().is_some() { 6 } else if f.is_warp() { 8 } else { 5 }] += 1;

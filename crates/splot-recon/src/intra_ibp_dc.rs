@@ -9,7 +9,7 @@ use crate::intra_dc_math::{
     IntraLaneSample, load_lanes, predict_intra_dc_rect_value_from_sums, store_lanes,
     validate_dc_edge, validate_output_shape, validate_sample_type,
 };
-use crate::{BitDepth, ReconError, ReconSample, Result};
+use crate::{BitDepth, ReconSample, Result};
 use fearless_simd::{Bytes, Simd, SimdBase, i16x16, u16x16, u32x8};
 use splot_core::simd::SimdBackend;
 
@@ -64,10 +64,7 @@ pub fn predict_intra_ibp_dc_rect_into_with<T: ReconSample>(
     }
     predict!(u8_slice, u8_slice_mut);
     predict!(u16_slice, u16_slice_mut);
-    Err(ReconError::SampleTypeUnsupportedBitDepth {
-        sample_type: T::TYPE_NAME,
-        bit_depth,
-    })
+    Err(crate::error::bad_depth::<T>(bit_depth))
 }
 
 #[derive(Clone, Copy)]
@@ -138,16 +135,11 @@ fn dc_frame_rows<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
     let mut column = [P::default(); 64];
     let left_slice = if left {
         let rows = samples.get(origin.checked_sub(1)?..)?;
-        let mut count = 0usize;
-        for (slot, row) in column
-            .get_mut(..height)?
-            .iter_mut()
-            .zip(rows.chunks(stride))
-        {
-            *slot = *row.first()?;
-            count += 1;
+        let column = column.get_mut(..height)?;
+        for (row, slot) in column.iter_mut().enumerate() {
+            *slot = *rows.get(row * stride)?;
         }
-        (count == height).then_some(column.get(..height)?)
+        Some(&*column)
     } else {
         None
     };

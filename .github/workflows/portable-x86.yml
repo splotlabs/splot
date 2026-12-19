@@ -8,6 +8,10 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -20,18 +24,19 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install pinned Rust toolchain and QEMU user-mode
+      - name: Install QEMU user-mode
         run: |
-          rustup show active-toolchain || rustup toolchain install
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-user
 
-      - name: Build a standalone Rust consumer with default compiler flags
+      - uses: $/.github/actions/setup-rust
+
+      - name: Build a standalone Rust consumer with the default CPU baseline
         run: |
           consumer="$RUNNER_TEMP/splot-consumer"
           mkdir -p "$consumer/src"
           cp tests/downstream/portable-x86.rs "$consumer/src/main.rs"
-          cp Cargo.lock rust-toolchain.toml "$consumer/"
+          cp Cargo.lock "$consumer/"
           cat > "$consumer/Cargo.toml" <<MANIFEST
           [package]
           name = "splot-portable-x86"
@@ -42,21 +47,25 @@ jobs:
           [dependencies]
           splot-core = { path = "$GITHUB_WORKSPACE/crates/splot-core" }
           splot-decode = { path = "$GITHUB_WORKSPACE/crates/splot-decode" }
+
+          [profile.release]
+          incremental = true
           MANIFEST
+          # Keep the pinned toolchain outside the checkout without its x86-64-v3 flags.
+          toolchain=$(rustup show active-toolchain | cut -d' ' -f1)
           cd "$consumer"
-          cargo build --release
+          cargo +"$toolchain" build --release --target-dir "$GITHUB_WORKSPACE/target"
 
       - name: Decode frozen 8-bit and 10-bit vectors on emulated SSE2 and AVX2
         run: |
           qemu-x86_64 --version
           python3 - <<'PY'
           import hashlib
-          import os
           from pathlib import Path
           import subprocess
           import tomllib
 
-          consumer = Path(os.environ["RUNNER_TEMP"]) / "splot-consumer/target/release/splot-portable-x86"
+          consumer = Path("target/release/splot-portable-x86")
           conformance = Path("tests/conformance")
           oracle = tomllib.loads((conformance / "decoder-oracle.toml").read_text())
           fixtures = {entry["id"]: entry for entry in oracle["fixture"]}
@@ -76,5 +85,8 @@ jobs:
           RUSTFLAGS: -C target-cpu=x86-64 -C target-feature=+avx2
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: qemu-x86_64 -cpu Haswell-noTSX,-fma
         run: |
+          set -o pipefail
           cargo test --locked -p splot-core --target x86_64-unknown-linux-gnu --lib \
-            simd::tests::resolve_backend_matches_detected_host_capabilities -- --exact
+            simd::tests::capability_detection_and_backend_resolution -- --exact |
+            tee "$RUNNER_TEMP/avx2-test.log"
+          grep -Fq 'test result: ok. 1 passed;' "$RUNNER_TEMP/avx2-test.log"

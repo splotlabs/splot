@@ -31,12 +31,38 @@ pub(crate) const fn bounds_err(context: &'static str) -> ReconError {
     ReconError::InvalidBounds { context }
 }
 #[inline]
+pub(crate) const fn param_err(context: &'static str) -> ReconError {
+    ReconError::InvalidParameter { context }
+}
+#[inline]
+pub(crate) const fn stride_err(stride_samples: usize, storage_width: usize) -> ReconError {
+    ReconError::StrideTooSmall {
+        stride_samples,
+        storage_width,
+    }
+}
+#[inline]
 pub(crate) fn oob(plane: PlaneId, st: PlaneSize, rc: PlaneRect) -> ReconError {
     ReconError::WorkspaceRectOutOfBounds {
         plane,
         storage: st.into(),
         rect: rc.into(),
     }
+}
+#[inline]
+pub(crate) const fn zero_dim(field: &'static str) -> ReconError {
+    ReconError::ZeroDimension { field }
+}
+#[inline]
+pub(crate) const fn bad_depth<T: crate::ReconSample>(bit_depth: BitDepth) -> ReconError {
+    ReconError::SampleTypeUnsupportedBitDepth {
+        sample_type: T::TYPE_NAME,
+        bit_depth,
+    }
+}
+#[inline]
+pub(crate) const fn alloc_err(plane: PlaneId, context: &'static str) -> ReconError {
+    ReconError::WorkspaceAllocationFailed { plane, context }
 }
 
 /// Compact `u32`-backed plane size carried in `ReconError` diagnostics.

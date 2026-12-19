@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+name: Set up Rust
+description: Install Rust and reuse incremental builds.
+inputs:
+  components:
+    description: Additional rustup components, separated by commas
+    default: ""
+  channel:
+    description: Optional toolchain in place of the pinned compiler
+    default: ""
+  variant:
+    description: Build configuration within a matrix job
+    default: ""
+  # Cargo puts each crate's outputs under build/<crate>. For workspace
+  # crates, keep only the incremental data that rustc checks against source.
+  # Name the crate directories: the cache saves a matched directory with all
+  # its files, and an exclusion below it has no effect.
+  paths:
+    description: Downloaded crates, dependency builds and incremental data
+    default: |
+      ~/.cargo/registry/cache
+      ~/.cargo/registry/index
+      target/*/build/*
+      target/*/debug/build/*
+      !target/**/build/splot-*
+      !target/**/build/xtask
+      target/**/incremental
+runs:
+  using: composite
+  steps:
+    - name: Install Rust and identify the build cache
+      id: cache
+      shell: bash
+      env:
+        CHANNEL: ${{ inputs.channel }}
+        VARIANT: ${{ inputs.variant }}
+        COMPONENTS: ${{ inputs.components }}
+      run: |
+        channel=${CHANNEL:-$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')}
+        args=()
+        if [[ -n "$COMPONENTS" ]]; then args=(--component "$COMPONENTS"); fi
+        rustup toolchain install "$channel" --profile minimal --override "${args[@]}"
+
+        tools=$({
+          rustc +"$channel" -vV
+          git rev-parse HEAD:Cargo.toml HEAD:Cargo.lock HEAD:.cargo
+          if [[ "$channel" == nightly ]]; then
+            cargo +nightly fuzz --version
+            git rev-parse HEAD:fuzz/Cargo.lock
+          fi
+        } | sha256sum)
+        # On a source edit, restore the last compatible build and let rustc check its inputs.
+        sources=$(git ls-tree HEAD -- crates xtask tests/downstream fuzz | sha256sum)
+        prefix="cargo-$RUNNER_OS-$RUNNER_ARCH-$GITHUB_JOB-${VARIANT//,/-}-${tools%% *}-"
+        echo "key=$prefix${sources%% *}" >> "$GITHUB_OUTPUT"
+        echo "prefix=$prefix" >> "$GITHUB_OUTPUT"
+
+    - if: github.ref == 'refs/heads/main'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ inputs.paths }}
+        key: ${{ steps.cache.outputs.key }}
+        restore-keys: ${{ steps.cache.outputs.prefix }}
+
+    - if: github.ref != 'refs/heads/main'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ inputs.paths }}
+        key: ${{ steps.cache.outputs.key }}
+        restore-keys: ${{ steps.cache.outputs.prefix }}

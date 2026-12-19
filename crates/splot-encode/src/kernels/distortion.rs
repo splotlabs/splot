@@ -12,8 +12,8 @@
 //! below `64 * 65535`, so one tile's magnitudes also sum in `u32`.
 
 use fearless_simd::{
-    Bytes as _, Level, Simd, SimdBase, SimdCombine as _, SimdFrom, SimdWiden as _, dispatch, i32x4,
-    i32x8, u16x8, u16x16, u32x8, u64x2, u64x4,
+    Bytes as _, Level, Simd, SimdBase, SimdCombine as _, SimdFrom, SimdIntWiden as _,
+    SimdWiden as _, dispatch, i32x4, i32x8, u16x8, u16x16, u32x8, u64x2, u64x4,
 };
 
 use super::{BlockDims, fresh_lanes, load_last_u16x16, load_u16_as_i32, pack_low_u16_8};
@@ -126,8 +126,7 @@ fn row_abs_diff<S: Simd>(simd: S, a: &[u16], b: &[u16], mut f: impl FnMut(u32x8<
 /// Adds the squares of `d` to `acc`; a square of a `u16` difference fits `u32`.
 #[inline]
 pub(super) fn add_squares<S: Simd>(acc: &mut u64x4<S>, d: u32x8<S>) {
-    let (lo, hi) = (d * d).widen();
-    *acc += lo + hi;
+    *acc += (d * d).pairwise_widening_add();
 }
 
 /// [`sse_row_scalar`] in 16 lanes; a final group adds only its fresh lanes.
@@ -140,13 +139,32 @@ fn sse_row_kernel<S: Simd>(simd: S, a: &[u16], b: &[u16]) -> u64 {
     let len = a.len().min(b.len());
     let (a, b) = (&a[..len], &b[..len]);
     let mut acc = u64x4::splat(simd, 0);
+    let mut accumulate = |d: u32x8<S>| {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(t) = simd.level().as_avx2() {
+            use core::arch::x86_64::*;
+            use fearless_simd::SimdInto;
+            fearless_simd::kernel!(
+                /// Each multiply widens the even lanes. Shift the odd lanes down for the second product.
+                #[inline]
+                fn square_pairs(_t: Avx2, d: __m256i) -> __m256i {
+                    let odd = _mm256_srli_epi64::<32>(d);
+                    _mm256_add_epi64(_mm256_mul_epu32(d, d), _mm256_mul_epu32(odd, odd))
+                }
+            );
+            let sum: u64x4<S> = square_pairs(t, d.into()).simd_into(simd);
+            acc += sum;
+            return;
+        }
+        add_squares(&mut acc, d);
+    };
     let mut x = 0;
     while x + 16 <= len {
         let va = u16x16::from_slice(simd, &a[x..x + 16]);
         let vb = u16x16::from_slice(simd, &b[x..x + 16]);
         let (lo, hi) = (va.max(vb) - va.min(vb)).widen();
-        add_squares(&mut acc, lo);
-        add_squares(&mut acc, hi);
+        accumulate(lo);
+        accumulate(hi);
         x += 16;
     }
     let fresh = len % 16;
@@ -162,8 +180,8 @@ fn sse_row_kernel<S: Simd>(simd: S, a: &[u16], b: &[u16]) -> u64 {
         };
         let mask = u16x16::load_array(simd, fresh_lanes(fresh));
         let (lo, hi) = ((va.max(vb) - va.min(vb)) & mask).widen();
-        add_squares(&mut acc, lo);
-        add_squares(&mut acc, hi);
+        accumulate(lo);
+        accumulate(hi);
     }
     acc.reduce_sum()
 }
@@ -766,7 +784,34 @@ fn satd_kernel<S: Simd>(
             pred_stride,
         );
         total += if tile == 8 {
-            row_hadamard_magnitudes(simd, column_hadamard_8(simd, a, b))
+            let cols = column_hadamard_8(simd, a, b);
+            #[cfg(target_arch = "x86_64")]
+            if let Some(t) = simd.level().as_avx2() {
+                use core::arch::x86_64::*;
+                fearless_simd::kernel!(
+                    /// Each 128-bit half holds one side of the final butterfly. Fold their absolute maxima into four sums.
+                    #[inline]
+                    fn horizontal8(t: Avx2, rows: [__m256i; 8]) -> u64 {
+                        let mut sum = _mm_setzero_si128();
+                        for &[x, y] in rows.as_chunks::<2>().0 {
+                            let u = _mm256_hadd_epi32(x, y);
+                            let v = _mm256_hsub_epi32(x, y);
+                            for d in [_mm256_hadd_epi32(u, v), _mm256_hsub_epi32(u, v)] {
+                                let a = _mm256_abs_epi32(d);
+                                let pair = _mm_max_epi32(
+                                    _mm256_castsi256_si128(a),
+                                    _mm256_extracti128_si256::<1>(a),
+                                );
+                                sum = _mm_add_epi32(sum, pair);
+                            }
+                        }
+                        2 * u64::from(i32x4::simd_from(t, sum).reduce_sum() as u32)
+                    }
+                );
+                total += horizontal8(t, cols.map(Into::into));
+                continue;
+            }
+            row_hadamard_magnitudes(simd, cols)
         } else {
             row_hadamard_magnitudes(simd, column_hadamard_4(simd, a, b))
         };
@@ -774,10 +819,10 @@ fn satd_kernel<S: Simd>(
     total
 }
 
-/// The magnitude sum of the row Hadamard of a tile's rows, two rows at once:
-/// each stage pairs the even and odd lanes of the two vectors, so every
-/// butterfly stays inside one row and needs no sign multiply. The stages
-/// permute their outputs, which leaves the sum of magnitudes unchanged.
+/// Sum the magnitudes of the row Hadamard transforms two rows at a time.
+/// Each stage pairs even and odd lanes within a row. The last butterfly
+/// contributes `|x + y| + |x - y| = 2 * max(|x|, |y|)`, so we can double
+/// the sum once per tile.
 #[inline]
 fn row_hadamard_magnitudes<S: Simd, V: SimdBase<S, Element = i32>, const N: usize>(
     simd: S,
@@ -785,13 +830,14 @@ fn row_hadamard_magnitudes<S: Simd, V: SimdBase<S, Element = i32>, const N: usiz
 ) -> u64 {
     let mut acc = V::splat(simd, 0);
     for &[mut lo, mut hi] in rows.as_chunks::<2>().0 {
-        for _ in 0..N.trailing_zeros() {
+        for _ in 1..N.trailing_zeros() {
             let (even, odd) = (lo.unzip_low(hi), lo.unzip_high(hi));
             (lo, hi) = (even + odd, even - odd);
         }
-        acc += lo.abs() + hi.abs();
+        let (lo, hi) = (lo.abs(), hi.abs());
+        acc += lo.unzip_low(hi).max(lo.unzip_high(hi));
     }
-    u64::from(acc.reduce_sum() as u32)
+    2 * u64::from(acc.reduce_sum() as u32)
 }
 
 #[inline]

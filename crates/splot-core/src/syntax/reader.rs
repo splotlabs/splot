@@ -62,6 +62,13 @@ impl<'r, 'a, O: SyntaxObserver + ?Sized> SyntaxReader<'r, 'a, O> {
             observer,
         }
     }
+    /// Continues in a payload: event positions stay relative to the start of `reader`.
+    pub(crate) fn resume(reader: &'r mut BitReader<'a>, observer: &'r mut O) -> Self {
+        let consumed = reader.consumed_bits();
+        let mut sr = Self::new(reader, observer);
+        sr.origin_abs_bit -= consumed;
+        sr
+    }
     #[inline]
     pub(crate) fn with_origin(
         reader: &'r mut BitReader<'a>,

@@ -19,12 +19,12 @@
 //! `|l| * q2 < 2^24` so the `0xFFFFFF` mask never wraps, and at or below the
 //! first level whose reconstruction reaches the `Clip3` bound.
 //!
-//! The scalar test oracle searches `lo` from an exact integer division. The SIMD form
-//! estimates `t = |c| * 8 * dqDenom / q2` in `f32` (error below 0.2 for every
-//! `t` below `2^20`), and `r(l)` stays within `l * step - 1.5` and
-//! `l * step + 0.5` with `step >= 1`, so `lo` lies in
-//! `floor(t) - 1 ..= floor(t) + 2` (`floor(t) + 3` when the `Clip3` bound
-//! saturates it); it tests the six levels above `estimate - 2`.
+//! Let `a = |c|` and `D = 8 * dqDenom`. Below the clip limit, the largest
+//! level before capping is `floor((a * D + D - 5) / q2)`. For `a <= limit`,
+//! `a * D < 2^23`. Rounding the reciprocal and product to `f32` gives an
+//! estimate `t` with `|t * q2 - a * D| < 2`. Since `8 <= D <= q2`, the exact
+//! quotient lies between `t` and `t + 1`. At the limit, `floor(t) + 1` reaches
+//! at least `ceil((limit * D - 4) / q2)`. Larger inputs also reach the cap.
 
 use fearless_simd::{
     Bytes as _, Level, Select as _, Simd, SimdBase as _, SimdCvtFloat as _, SimdCvtTruncate as _,
@@ -333,6 +333,22 @@ pub(super) fn quantize_error_simd(
 /// `(|c| - |dq|)²` of eight lanes, summed into `acc`.
 #[inline]
 fn add_error<S: Simd>(acc: &mut u64x4<S>, c: i32x8<S>, dq: i32x8<S>) {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = c.simd.level().as_avx2() {
+        use core::arch::x86_64::*;
+        use fearless_simd::SimdInto;
+        fearless_simd::kernel!(
+            /// Reconstruction preserves the sign, so squaring the signed difference is exact.
+            #[inline]
+            fn error_pairs(_t: Avx2, e: __m256i) -> __m256i {
+                let odd = _mm256_shuffle_epi32::<0xf5>(e);
+                _mm256_add_epi64(_mm256_mul_epi32(e, e), _mm256_mul_epi32(odd, odd))
+            }
+        );
+        let pairs: u64x4<S> = error_pairs(t, (c - dq).into()).simd_into(c.simd);
+        *acc += pairs;
+        return;
+    }
     let (a, b) = (c.unsigned_abs(), dq.unsigned_abs());
     let e = a.max(b) - a.min(b);
     let (lo, hi) = e.widening_mul(e);
@@ -373,6 +389,10 @@ fn quantize_kernel<S: Simd, const ERROR: bool>(
             }
         };
         let c = i32x8::load_array_ref(simd, c);
+        if ERROR && c.simd_eq(0).all_true() {
+            (*l, *d) = ([0; LANES], [0; LANES]);
+            continue;
+        }
         if c.unsigned_abs().simd_lt(steps.zero_below).all_true() {
             (*l, *d) = ([0; LANES], [0; LANES]);
             if ERROR {
@@ -428,15 +448,11 @@ fn quantize_lanes<S: Simd>(
     let a = c.unsigned_abs();
     let estimate =
         u32x8::truncate_from(f32x8::float_from(a) * steps.reciprocal).min(steps.max_level);
-    let base = estimate.saturating_sub(2);
-    let mut lo = base;
-    for offset in 1..=6 {
-        let candidate = (base + offset).min(steps.max_level);
-        lo = steps
-            .recon(candidate)
-            .simd_le(a)
-            .select(lo.max(candidate), lo);
-    }
+    let candidate = (estimate + 1).min(steps.max_level);
+    let lo = steps
+        .recon(candidate)
+        .simd_le(a)
+        .select(candidate, estimate);
     let r_lo = steps.recon(lo);
     let below_max = lo.simd_lt(steps.max_level);
     let next = (lo + 1).min(steps.max_level);
@@ -445,6 +461,32 @@ fn quantize_lanes<S: Simd>(
     let up = below_max & (distance * 256).simd_gt(gap * (256 - quantizer.rounding_q8));
     let magnitude = lo + (up.to_vector().bitcast::<u32x8<S>>() & 1);
     let r = steps.raw(magnitude);
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = c.simd.level().as_avx2() {
+        use core::arch::x86_64::*;
+        use fearless_simd::SimdInto;
+        fearless_simd::kernel!(
+            /// A negative coefficient admits one extra unit of magnitude at the signed clip limit.
+            #[inline]
+            fn signed_levels(
+                _t: Avx2,
+                c: __m256i,
+                magnitude: __m256i,
+                raw: __m256i,
+                limit: u32,
+            ) -> (__m256i, __m256i) {
+                let hi =
+                    _mm256_sub_epi32(_mm256_set1_epi32(limit as i32), _mm256_srai_epi32::<31>(c));
+                (
+                    _mm256_sign_epi32(magnitude, c),
+                    _mm256_sign_epi32(_mm256_min_epu32(raw, hi), c),
+                )
+            }
+        );
+        let (level, dq) =
+            signed_levels(t, c.into(), magnitude.into(), r.into(), quantizer.bound - 1);
+        return (level.simd_into(c.simd), dq.simd_into(c.simd));
+    }
     let negative = c.simd_lt(0);
     let magnitude = magnitude.bitcast::<i32x8<S>>();
     let level = negative.select(-magnitude, magnitude);

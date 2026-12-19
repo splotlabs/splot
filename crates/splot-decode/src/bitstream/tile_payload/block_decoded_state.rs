@@ -53,7 +53,16 @@ impl TileBlockDecodedState {
             let mut s = Self::default(); s.reset(np, sx, sy, sb, ce, re)?; Ok(s)
         }
         pub(crate) const fn subsampling(&self, plane: usize) -> (usize, usize) => crate::tile::block_context::plane_subsampling_idx(plane, self.subsampling_x, self.subsampling_y);
-        pub(crate) fn set_luma_transform(&mut self, x: usize, y: usize, w4: usize, h4: usize) => self.set_block(0, (y >> 2) & self.sb_size4.saturating_sub(1), (x >> 2) & self.sb_size4.saturating_sub(1), w4, h4);
+        pub(crate) fn transform_origin4(&self, plane: usize, x: u32, y: u32) -> (usize, usize) {
+            let (sx, sy) = self.subsampling(plane);
+            let mask = self.sb_size4.saturating_sub(1);
+            ((x as usize >> 2) & (mask >> sx), (y as usize >> 2) & (mask >> sy))
+        }
+        pub(crate) fn set_transform(&mut self, plane: usize, x: u32, y: u32, w4: usize, h4: usize) {
+            if plane >= self.num_planes { return; }
+            let (x4, y4) = self.transform_origin4(plane, x, y);
+            self.mark_planes(plane..plane + 1, x4, y4, w4, h4, self.plane_rows[plane]);
+        }
     }
 
     #[inline]
@@ -233,7 +242,7 @@ impl TileBlockDecodedState {
         }
         self.rows[plane][start..end]
             .iter()
-            .take_while(|row| *row >> x & 1 != 0)
+            .take_while(|&&row| row >> x & 1 != 0)
             .count()
     }
 

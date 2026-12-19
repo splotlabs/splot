@@ -5,10 +5,13 @@
 
 use super::{Horizontal, SKIPPED, load16, store_rows};
 use crate::PlaneSlice;
-use crate::subpel_mc::block::{Block, Geometry, Taps, Window, is_cell};
-use crate::subpel_mc::cell::{Cell, Plane, Written};
+use crate::subpel_mc::block::{Block, Geometry, PASSES, Passes, Taps, Window, is_cell, reach};
+use crate::subpel_mc::cell::{Cell, Plane, Shape, Written, alone, cover};
+use crate::subpel_mc::{
+    BILINEAR, CellPlacement, NUM_FILTER_TYPES, NUM_PHASES, SCALE_SUBPEL_BITS, SUBPEL_MASK,
+};
 use core::arch::x86_64::*;
-use fearless_simd::{Avx2, SimdBase, SimdFrom, u8x32, u32x8};
+use fearless_simd::{Avx2, i16x16, i32x4, prelude::*, u8x16, u8x32, u32x8};
 
 const NARROW_ROWS: [u8; 32] = {
     let mut out = [0x80; 32];
@@ -37,10 +40,7 @@ impl Reads {
         if block.w != size || !is_cell(size, block.h, block.horizontal, block.vertical) {
             return None;
         }
-        u32::try_from(block.source.len()).ok()?;
-        let stride = u32::try_from(block.stride)
-            .ok()
-            .filter(|&stride| stride >= 16)?;
+        let stride = read_stride([block.stride, 0, 0, block.source.len()])?;
         Some(Self::in_place(block.origin as u32, stride))
     }
 
@@ -55,51 +55,37 @@ impl Reads {
     }
 }
 
-#[expect(clippy::inline_always, reason = "in-place reads of every cell")]
-#[inline(always)]
-fn reads<const W: usize>(
-    t: Avx2,
-    window: &Window,
-    geometry: Geometry,
-    bounds: [i32; 4],
-) -> Option<Reads> {
-    let [stride, .., len] = geometry;
-    if usize::from(window.w) != W || !is_cell(W, W, window.horizontal, window.vertical) {
-        return None;
-    }
+/// The stride of a plane whose samples [`Reads`] can address.
+fn read_stride([stride, .., len]: Geometry) -> Option<u32> {
     u32::try_from(len).ok()?;
-    let stride32 = u32::try_from(stride).ok().filter(|&stride| stride >= 16)?;
-    if let Some(base) = window.origin(geometry, bounds) {
-        return Some(Reads::in_place(base as u32, stride32));
-    }
-    clamped(t, window, geometry, bounds, stride32)
+    u32::try_from(stride).ok().filter(|&stride| stride >= 16)
 }
 
 fearless_simd::kernel!(
     #[inline(never)]
     fn clamped(
         t: Avx2,
-        window: &Window,
-        geometry: Geometry,
+        at: [i32; 2],
+        geometry: &Geometry,
         bounds: [i32; 4],
         stride32: u32,
     ) -> Option<Reads> {
-        let [stride, width, rows, len] = geometry;
+        let [stride, width, rows, len] = *geometry;
         let bound = |value: i32, size: usize| value.max(0).min(size as i32 - 1);
         let (first_x, last_x) = (bound(bounds[0], width), bound(bounds[2], width));
         let (first, last) = (bound(bounds[1], rows), bound(bounds[3], rows));
         if first_x > last_x || first > last {
             return None;
         }
-        let column = window.column.max(first_x).min(last_x);
+        let column = at[0].max(first_x).min(last_x);
         if last as usize * stride + column as usize + 16 > len {
             return None;
         }
-        let start = window.column.max(first_x - 16).min(last_x + 16) - column;
+        let start = at[0].max(first_x - 16).min(last_x + 16) - column;
         let reads = Reads {
             base: column as u32,
             stride: stride32,
-            rows: Some(row_offsets(t, window.row, [first, last], stride32)),
+            rows: Some(row_offsets(t, at[1], [first, last], stride32)),
             start: start as i8,
             high: (last_x - column).min(15) as i8,
         };
@@ -268,7 +254,15 @@ fn window_groups<const W: usize, const G: usize>(
     window: &Window,
     bounds: [i32; 4],
 ) -> Option<[__m256i; G]> {
-    let reads = reads::<W>(t, window, view.geometry(), bounds)?;
+    if usize::from(window.w) != W || !is_cell(W, W, window.horizontal, window.vertical) {
+        return None;
+    }
+    let (geometry, at) = (view.geometry(), [window.column, window.row]);
+    let stride = read_stride(geometry)?;
+    let reads = match window.origin(geometry, bounds) {
+        Some(base) => Reads::in_place(base as u32, stride),
+        None => clamped(t, at, &geometry, bounds, stride)?,
+    };
     let [group] = groups::<W, G, false, 1>(
         t,
         [view.samples()],
@@ -328,52 +322,102 @@ fearless_simd::kernel!(
     pub(in crate::subpel_mc) fn program(
         t: Avx2,
         planes: &mut [Option<Plane<'_, '_, u8>>; 2],
-        shape: (usize, usize),
+        shape: &Shape,
         cells: &[Cell],
         clip: (i32, u16),
     ) -> Written {
-        let (filter, size) = shape;
+        let &(filter, size, frame) = shape;
+        let key = (filter, frame);
         if let (4, [Some(u), Some(v)]) = (size, &mut *planes) {
-            return run_program::<4, 1, 2>(t, [u, v], filter, cells, clip.0);
+            return run_program::<4, 1, 2>(t, [u, v], key, cells, clip.0);
         }
         planes.each_mut().map(|plane| match (size, plane) {
-            (4, Some(p)) => run_program::<4, 1, 1>(t, [p], filter, cells, clip.0)[0],
-            (8, Some(p)) => run_program::<8, 4, 1>(t, [p], filter, cells, clip.0)[0],
+            (4, Some(p)) => run_program::<4, 1, 1>(t, [p], key, cells, clip.0)[0],
+            (8, Some(p)) => run_program::<8, 4, 1>(t, [p], key, cells, clip.0)[0],
             _ => [0; 4],
         })
     }
 );
+
+/// One reference of a program cell: its passes, the first column and row they read, and the index of that sample if the plane, the implicit-mask frame and the bounds hold the whole window.
+type CellWindow = ([Option<&'static Taps>; 2], [i32; 2], Option<usize>);
+
+#[expect(clippy::inline_always, reason = "per program cell")]
+#[inline(always)]
+fn cell_windows<const W: usize>(
+    t: Avx2,
+    passes: &'static Passes,
+    geometry: &[Geometry; 2],
+    [near, far]: [[i32; 2]; 2],
+    &[(first, a), (second, b)]: &[CellPlacement; 2],
+) -> [CellWindow; 2] {
+    let lanes = |x: [i32; 2], y: [i32; 2]| i32x4::load_array(t, [x[0], x[1], y[0], y[1]]);
+    let starts = lanes(first, second);
+    let phases = (starts >> 6) & SUBPEL_MASK;
+    let read = |table: [u8; NUM_PHASES]| -> i32x4<Avx2> {
+        let phases = phases.bitcast::<u8x16<Avx2>>();
+        u8x16::load_array(t, table).swizzle_dyn(phases).bitcast()
+    };
+    let at = starts >> SCALE_SUBPEL_BITS;
+    let low = at - read(passes.reach[0]);
+    let high = at + read(passes.reach[1]) + (W as i32 - 1);
+    let from = lanes([a[0], a[1]], [b[0], b[1]]).max(0);
+    let to = lanes([a[2], a[3]], [b[2], b[3]]).min(lanes(near, far));
+    let outside = (from.simd_gt(low) | high.simd_gt(to)).to_bitmask();
+    let (phases, low, high) = (*phases, *low, *high);
+    core::array::from_fn(|r| {
+        let ([stride, .., len], col, row) = (geometry[r], 2 * r, 2 * r + 1);
+        let index = |line: i32| line as usize * stride + low[col] as usize;
+        let inside = outside & 3 << col == 0 && index(high[row]) + reach(W) <= len;
+        (
+            [col, row].map(|axis| passes.taps[phases[axis] as usize % NUM_PHASES]),
+            [low[col], low[row]],
+            inside.then(|| index(low[row])),
+        )
+    })
+}
 
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 fn run_program<const W: usize, const G: usize, const N: usize>(
     t: Avx2,
     mut planes: [&mut Plane<'_, '_, u8>; N],
-    filter: usize,
+    (filter, frame): (usize, Option<(usize, usize)>),
     cells: &[Cell],
     forward: i32,
 ) -> [[u64; 4]; N] {
     let mut written = [[0u64; 4]; N];
-    let geometry = planes[0].0.each_ref().map(PlaneSlice::geometry);
+    let geometry = planes[0].0.map(PlaneSlice::geometry);
     let sources = [0, 1].map(|r| planes.each_ref().map(|p| p.0[r].samples()));
-    for (index, &([row, col], placements)) in cells.iter().enumerate() {
-        let windows = placements.map(|(start, _)| Window::of_filters([filter; 2], W, W, start));
-        let (Some(first), Some(second)) = (
-            reads::<W>(t, &windows[0], geometry[0], placements[0].1),
-            reads::<W>(t, &windows[1], geometry[1], placements[1].1),
-        ) else {
+    let [Some(near), Some(far)] = geometry.map(read_stride) else {
+        return written;
+    };
+    if W == 4 && filter < usize::from(BILINEAR) {
+        return written;
+    }
+    let passes = &PASSES[filter % NUM_FILTER_TYPES];
+    let (fw, fh) = frame.unwrap_or((usize::MAX, usize::MAX));
+    let limits = geometry.map(|[_, w, rows, _]| [w.min(fw) as i32 - 1, rows.min(fh) as i32 - 1]);
+    for (index, &([row, col], ref placements)) in cells.iter().enumerate() {
+        let windows = cell_windows::<W>(t, passes, &geometry, limits, placements);
+        let reads = |r: usize, stride: u32| match windows[r].2 {
+            Some(base) => Some(Reads::in_place(base as u32, stride)),
+            None => clamped(t, windows[r].1, &geometry[r], placements[r].1, stride),
+        };
+        let (Some(first), Some(second)) = (reads(0, near), reads(1, far)) else {
             continue;
         };
         let predict = |r: usize, reads: &Reads| {
-            groups::<W, G, false, N>(
-                t,
-                sources[r],
-                reads,
-                windows[r].horizontal,
-                windows[r].vertical,
-            )
+            let [h, v] = windows[r].0;
+            groups::<W, G, false, N>(t, sources[r], reads, h, v)
         };
-        let (a, b) = (predict(0, &first), predict(1, &second));
+        let (mut a, mut b) = (predict(0, &first), predict(1, &second));
+        if windows.iter().any(|window| window.2.is_none()) {
+            let alone = alone(placements, W, frame);
+            for (a, b) in a.iter_mut().zip(&mut b) {
+                [*a, *b] = cover::<_, i16x16<_>, _, G>(t, [*a, *b], alone);
+            }
+        }
         for ((plane, written), (a, b)) in planes
             .iter_mut()
             .zip(&mut written)

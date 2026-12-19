@@ -99,9 +99,15 @@ pub(crate) fn intra_structure_tail(fb: &mut Bits, col_inc: u32) {
     tbits! { fb; bit(1), zeros(col_inc as usize), f(100, 9), zeros(5) }
 }
 
-fn clk_size_override(w: u32, h: u32, col_inc: u32) -> Vec<u8> {
+pub(crate) fn clk_size_override(mfh: bool, w: u32, h: u32, col_inc: u32) -> Vec<u8> {
     let mut fb = Bits::default();
-    tbits! { fb; bit(1), uvlc(0), uvlc(0), raw("01"), f(0, 1), f(w - 1, 8), f(h - 1, 8), zeros(3) }
+    fb.bit(1);
+    if mfh {
+        fb.uvlc(1);
+    } else {
+        tbits! { fb; uvlc(0), uvlc(0) }
+    }
+    tbits! { fb; raw("01"), f(0, 1), f(w - 1, 8), f(h - 1, 8), zeros(3) }
     intra_structure_tail(&mut fb, col_inc);
     annex_b_obu(CLK_HEADER, &fb.into_bytes())
 }
@@ -118,9 +124,9 @@ fn frame_header_core_batch_1() {
         "frame-header/ras-requires-long-term-frame-id-bits" => [td_and_seq_header(0, 0, 0), frame_obu_direct_seq_ref(RAS_HEADER, 0)] => true;
         "frame-header/bridge-ref-index-out-of-range" => [td_and_frame_core_seq(FrameCoreSeq { num_ref_frames_minus_1: 5, ..FrameCoreSeq::base() }), bridge] => true;
         "frame-header/frame-size-exceeds-sequence-max" =>
-            [&base, clk_size_override(256, 8, 1)] => true,
-            [&base, clk_size_override(16, 16, 0)] => false,
-            [bounded, clk_size_override(256, 8, 1)] => true;
+            [&base, clk_size_override(false, 256, 8, 1)] => true,
+            [&base, clk_size_override(false, 16, 16, 0)] => false,
+            [bounded, clk_size_override(false, 256, 8, 1)] => true;
     }
 }
 

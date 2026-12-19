@@ -11,15 +11,19 @@ use super::*;
 use crate::preset::PresetParams;
 use splot_core::headers::frame::{FrameHeaderCore, FrameType as CoreFrameType};
 
-/// Preset 9 with IntraBC in inter frames and SDP off, and IntraBC off in key
-/// frames: each IntraBC leaf lies in an inter frame.
-fn inter_intrabc_preset() -> &'static PresetParams {
+fn intrabc_preset(overrides: &[(&str, &str)]) -> &'static PresetParams {
     let mut preset = *Preset::new(9).unwrap().params();
-    for (field, value) in [("intrabc_local", "1"), ("intrabc_inter", "1"), ("sdp", "0")] {
+    for &(field, value) in overrides {
         preset.set(field, value).unwrap();
     }
     preset.validate().unwrap();
     Box::leak(Box::new(preset))
+}
+
+/// Preset 9 with IntraBC in inter frames and SDP off, and IntraBC off in key
+/// frames: each IntraBC leaf lies in an inter frame.
+fn inter_intrabc_preset() -> &'static PresetParams {
+    intrabc_preset(&[("intrabc_local", "1"), ("intrabc_inter", "1"), ("sdp", "0")])
 }
 
 /// A mini-GOP [`tiled_text`] stream with IntraBC in its inter frames, with
@@ -94,12 +98,10 @@ fn inter_frames_code_intrabc_leaves_that_decode_to_the_recon() {
     }
 }
 
-/// AVM decodes the forced streams of
-/// [`inter_frames_code_intrabc_leaves_that_decode_to_the_recon`] to the
-/// encoder recon.
-#[test]
-#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
-fn avm_decodes_inter_frame_intrabc_like_splot() {
+fn assert_avm_intrabc(
+    prefix: &str,
+    run: impl Fn(PixelFormat, BitDepth) -> (Vec<u8>, Vec<u8>, Vec<FrameHeaderCore>, usize),
+) {
     let Some(avmdec) = avm_decoder() else {
         return;
     };
@@ -107,26 +109,32 @@ fn avm_decodes_inter_frame_intrabc_like_splot() {
         (PixelFormat::Yuv420, BitDepth::Eight),
         (PixelFormat::Yuv444, BitDepth::Ten),
     ] {
-        let (units, recon, ..) = inter_intrabc_stream((1, chroma, bit_depth), true);
-        let name = format!("inter-intrabc-{chroma:?}-{bit_depth:?}");
+        let (units, recon, ..) = run(chroma, bit_depth);
+        let name = format!("{prefix}-{chroma:?}-{bit_depth:?}");
         let avm = avm_decode(&avmdec, &[units], (128, 64), bit_depth, &name);
         assert!(avm == recon, "{name}: AVM output differs");
     }
 }
 
+/// AVM decodes the forced streams of
+/// [`inter_frames_code_intrabc_leaves_that_decode_to_the_recon`] to the
+/// encoder recon.
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_inter_frame_intrabc_like_splot() {
+    assert_avm_intrabc("inter-intrabc", |chroma, bit_depth| {
+        inter_intrabc_stream((1, chroma, bit_depth), true)
+    });
+}
+
 /// Preset 9 with IntraBC and its local area, SDP off and `intra_only = n`.
 fn intra_only_intrabc_preset(n: &str) -> &'static PresetParams {
-    let mut preset = *Preset::new(9).unwrap().params();
-    for (field, value) in [
+    intrabc_preset(&[
         ("intrabc", "1"),
         ("intrabc_local", "1"),
         ("sdp", "0"),
         ("intra_only", n),
-    ] {
-        preset.set(field, value).unwrap();
-    }
-    preset.validate().unwrap();
-    Box::leak(Box::new(preset))
+    ])
 }
 
 /// [`tiled_text`] with noise on the key frame, so that the block hashes find
@@ -202,16 +210,7 @@ fn intra_only_frames_code_intrabc_leaves_that_decode_to_the_recon() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_intra_only_intrabc_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
-    for (chroma, bit_depth) in [
-        (PixelFormat::Yuv420, BitDepth::Eight),
-        (PixelFormat::Yuv444, BitDepth::Ten),
-    ] {
-        let (units, recon, ..) = intra_only_intrabc_stream("1", (1, chroma, bit_depth), true);
-        let name = format!("intra-only-intrabc-{chroma:?}-{bit_depth:?}");
-        let avm = avm_decode(&avmdec, &[units], (128, 64), bit_depth, &name);
-        assert!(avm == recon, "{name}: AVM output differs");
-    }
+    assert_avm_intrabc("intra-only-intrabc", |chroma, bit_depth| {
+        intra_only_intrabc_stream("1", (1, chroma, bit_depth), true)
+    });
 }

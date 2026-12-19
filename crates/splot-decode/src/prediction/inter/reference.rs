@@ -5,14 +5,13 @@
 
 use splot_core::span::ByteOffset;
 use splot_recon::{
-    DecodedFrame, DecodedFrameInfo, PlaneId, PlaneSize, PlaneSlice, ReconSample,
-    SubpelPredictParams,
+    DecodedFrame, DecodedFrameInfo, PlaneId, PlaneSlice, ReconSample, SubpelPredictParams,
 };
 
 use super::mv_scaling::PlaneScaling;
 use super::{SPEC_MC, unsupported_at};
 use crate::Result;
-use crate::pipeline::frame_progress::{PublishedFrame, PublishedStorage};
+use crate::pipeline::frame_progress::PublishedFrame;
 
 pub(crate) const ALL_ROWS: i32 = i32::MAX;
 const SCALE_SUBPEL_BITS: u32 = 10;
@@ -25,105 +24,52 @@ macro_rules! ref_fn {
     ($( $(#[$a:meta])* $v:vis fn $n:ident($($p:tt)*) -> $r:ty $b:block )*) => { $($( #[$a] )* $v fn $n($($p)*) -> $r $b)* };
 }
 
-pub_structs! { #[derive(Clone, Copy, Debug)] struct PublishedRows { luma: u32, chroma: u32, } }
-impl PublishedRows {
-    fn new(l: usize, c: usize) -> Self {
-        Self {
-            luma: u32::try_from(l).unwrap_or(u32::MAX),
-            chroma: u32::try_from(c).unwrap_or(u32::MAX),
-        }
-    }
-    const fn of(self, p: PlaneId) -> usize {
-        (if matches!(p, PlaneId::Y) {
-            self.luma
-        } else {
-            self.chroma
-        }) as usize
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum SampleSource<'a, T: ReconSample> {
-    Frozen(&'a DecodedFrame<T>),
-    Publishing(PublishedStorage<'a, T>, PublishedRows),
-    #[cfg(test)]
-    ForcedBand(&'a DecodedFrame<T>, PublishedRows),
-}
-
-/// One reference frame's samples as one block's prediction reads them.
-#[derive(Clone, Copy, Debug)]
-pub struct ReferenceSamples<'a, T: ReconSample> {
-    source: SampleSource<'a, T>,
+/// One reference frame's planes as a row's prediction reads them.
+#[derive(Debug)]
+pub struct ReferencePlanes<'a, T: ReconSample> {
+    views: [Option<PlaneSlice<'a, T>>; 3],
     scalings: &'a [PlaneScaling; 2],
 }
 
-impl<'a, T: ReconSample> ReferenceSamples<'a, T> {
+pub(crate) type ReferenceSamples<'a, T> = &'a ReferencePlanes<'a, T>;
+
+impl<'a, T: ReconSample> ReferencePlanes<'a, T> {
     #[cfg(test)]
-    fn leaked_scalings(info: DecodedFrameInfo) -> &'static [PlaneScaling; 2] {
+    pub(crate) fn leaked(held: HeldFrameSamples<'a, T>) -> ReferenceSamples<'a, T> {
+        let info = held.info();
         let scalings = PlaneScaling::of_reference_planes(info, info.coded_luma_size());
-        Box::leak(Box::new(scalings))
+        Box::leak(Box::new(held.samples(Box::leak(Box::new(scalings)))))
     }
 
     #[cfg(test)]
-    pub(crate) fn settled(frame: &'a DecodedFrame<T>) -> Self {
-        Self::settled_with(frame, Self::leaked_scalings(frame.info()))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn publishing(published: &PublishedFrame<'a, T>) -> Self {
-        Self::publishing_with(published, Self::leaked_scalings(published.storage().info()))
-    }
-
-    pub(crate) const fn with_scalings(self, scalings: &'a [PlaneScaling; 2]) -> Self {
-        Self { scalings, ..self }
+    pub(crate) fn settled(frame: &'a DecodedFrame<T>) -> ReferenceSamples<'a, T> {
+        Self::leaked(HeldFrameSamples::Settled(frame))
     }
 
     ref_fn! {
-        fn settled_with(frame: &'a DecodedFrame<T>, scalings: &'a [PlaneScaling; 2]) -> Self {
-            let source = SampleSource::Frozen(frame);
-            #[cfg(test)] let source = forced_band(frame).map_or(source, |rows| SampleSource::ForcedBand(frame, rows));
-            Self { source, scalings }
-        }
-        fn publishing_with(p: &PublishedFrame<'a, T>, scalings: &'a [PlaneScaling; 2]) -> Self {
-            Self { source: SampleSource::Publishing(p.storage(), PublishedRows::new(p.luma_rows(), p.chroma_rows())), scalings }
-        }
         #[inline]
-        pub(crate) fn scaling(self, plane: PlaneId) -> &'a PlaneScaling { &self.scalings[usize::from(plane != PlaneId::Y)] }
-        pub(crate) fn info(self) -> DecodedFrameInfo {
-            match self.source {
-                SampleSource::Frozen(f) => f.info(),
-                SampleSource::Publishing(s, _) => s.info(),
-                #[cfg(test)] SampleSource::ForcedBand(f, _) => f.info(),
-            }
-        }
-        pub(crate) fn plane_view(self, plane: PlaneId, last_row: i32, offset: ByteOffset) -> Result<PlaneSlice<'a, T>> {
-            match self.settled_plane_view(plane) { Some(v) => Ok(v), None => self.banded_plane_view(plane, last_row, offset) }
-        }
+        pub(crate) fn scaling(&self, plane: PlaneId) -> &'a PlaneScaling { &self.scalings[usize::from(plane != PlaneId::Y)] }
+        /// Borrows `plane` once its rows through `last_row` are published.
         #[inline]
-        pub(crate) fn settled_plane_view(self, plane: PlaneId) -> Option<PlaneSlice<'a, T>> {
-            let SampleSource::Frozen(frame) = self.source else { return None };
-            PlaneSlice::of_plane(frame.plane(plane)?)
-        }
-        pub(super) fn banded_plane_view(self, plane: PlaneId, last_row: i32, offset: ByteOffset) -> Result<PlaneSlice<'a, T>> {
-            let (frame, forced_rows) = match self.source {
-                SampleSource::Publishing(storage, rows) => {
-                    let rows = rows.of(plane);
-                    let b = storage.plane(plane, rows).ok_or_else(|| missing_plane(offset))?;
-                    ensure_published(rows, last_row, b.size, offset)?;
-                    return PlaneSlice::from_published_padded(b.backing, b.coded_origin, b.stride, b.size.width(), b.size.height(), b.rows, b.border)
-                        .map_err(|_| ref_err("inter_reference_plane_geometry", offset, "minimal inter motion compensation requires a reference plane whose storage covers its visible rectangle"));
-                }
-                SampleSource::Frozen(f) => (f, None),
-                #[cfg(test)] SampleSource::ForcedBand(f, r) => (f, Some(r.of(plane))),
+        pub(crate) fn plane_view(&self, plane: PlaneId, last_row: i32, offset: ByteOffset) -> Result<&PlaneSlice<'a, T>> {
+            let Some(view) = &self.views[plane.index()] else {
+                return Err(ref_err("inter_reference_missing_plane", offset, "minimal inter motion compensation requires the reference frame to carry every plane"));
             };
-            let b = frame.plane(plane).ok_or_else(|| missing_plane(offset))?;
-            if let Some(rows) = forced_rows { ensure_published(rows, last_row, b.storage_size(), offset)?; }
-            Ok(b.as_plane_ref())
+            if (last_row.max(0) as usize).saturating_add(1).min(view.height()) > view.readable_rows() {
+                return Err(ref_err("inter_reference_rows_unpublished", offset, "inter motion compensation requires every reference row it reads to have been published by the reference frame's filter phase"));
+            }
+            Ok(view)
+        }
+        /// Borrows `plane` when every row of it is final.
+        #[inline]
+        pub(crate) fn settled_plane_view(&self, plane: PlaneId) -> Option<&PlaneSlice<'a, T>> {
+            #[cfg(test)] if FORCE_BANDED_READS.load(core::sync::atomic::Ordering::Relaxed) { return None; }
+            self.views[plane.index()].as_ref().filter(|view| view.readable_rows() == view.height())
         }
     }
 }
 
-/// A borrow of one reference slot's samples, held for one block's reads.
+/// A borrow of one reference slot's samples, held for one row's reads.
 #[derive(Clone, Copy)]
 pub enum HeldFrameSamples<'a, T: ReconSample> {
     /// The slot has settled; every row is final.
@@ -134,22 +80,25 @@ pub enum HeldFrameSamples<'a, T: ReconSample> {
 
 impl<'a, T: ReconSample> HeldFrameSamples<'a, T> {
     ref_fn! {
-        /// Resolves the held borrow into the samples blocks read, with the reference's per-frame `scalings`.
-        pub fn samples(self, scalings: &'a [PlaneScaling; 2]) -> ReferenceSamples<'a, T> {
-            match self { Self::Settled(f) => ReferenceSamples::settled_with(f, scalings), Self::Filtering(p) => ReferenceSamples::publishing_with(&p, scalings) }
+        /// Borrows every final row of the held planes, with the reference's per-frame `scalings`.
+        pub fn samples(self, scalings: &'a [PlaneScaling; 2]) -> ReferencePlanes<'a, T> {
+            let views = [PlaneId::Y, PlaneId::U, PlaneId::V].map(|plane| match self {
+                Self::Settled(frame) => PlaneSlice::of_plane(frame.plane(plane)?),
+                Self::Filtering(published) => {
+                    let b = published.plane(plane)?;
+                    PlaneSlice::from_published_padded(b.backing, b.coded_origin, b.stride, b.size.width(), b.size.height(), b.rows, b.border).ok()
+                }
+            });
+            ReferencePlanes { views, scalings }
         }
         /// The held frame's decoded geometry.
         pub fn info(&self) -> DecodedFrameInfo {
-            match self { Self::Settled(f) => f.info(), Self::Filtering(p) => p.storage().info() }
+            match self { Self::Settled(f) => f.info(), Self::Filtering(p) => p.info() }
         }
     }
 }
 
 ref_fn! {
-    fn ensure_published(published: usize, last_row: i32, size: PlaneSize, offset: ByteOffset) -> Result<()> {
-        if (last_row.max(0) as usize).saturating_add(1).min(size.height()) <= published { return Ok(()); }
-        Err(ref_err("inter_reference_rows_unpublished", offset, "inter motion compensation requires every reference row it reads to have been published by the reference frame's filter phase"))
-    }
     pub(crate) fn subpel_last_reference_row(p: &SubpelPredictParams) -> i32 { subpel_last_row(p.start_y, p.step_y, p.h, p.last_y) }
     pub(crate) fn subpel_last_row(start_y: i32, step_y: i32, height: usize, last_y: i32) -> i32 {
         let span = i64::from(step_y) * (height.saturating_sub(1) as i64);
@@ -168,9 +117,6 @@ ref_fn! {
         if s.is_scaled() { ALL_ROWS } else { warp_last_row(wp, rect, sx, sy, s.last_y) }
     }
     fn ref_err(code: &'static str, offset: ByteOffset, msg: &'static str) -> crate::error::DecodeError { unsupported_at(code, offset, msg, SPEC_MC) }
-    fn missing_plane(offset: ByteOffset) -> crate::error::DecodeError {
-        ref_err("inter_reference_missing_plane", offset, "minimal inter motion compensation requires the reference frame to carry every plane")
-    }
 }
 
 #[cfg(test)]
@@ -180,20 +126,6 @@ static FORCE_BANDED_READS: core::sync::atomic::AtomicBool =
 #[cfg(test)]
 pub(crate) fn set_forced_banded_reads(enabled: bool) {
     FORCE_BANDED_READS.store(enabled, core::sync::atomic::Ordering::Relaxed);
-}
-
-#[cfg(test)]
-fn forced_band<T: ReconSample>(frame: &DecodedFrame<T>) -> Option<PublishedRows> {
-    if !FORCE_BANDED_READS.load(core::sync::atomic::Ordering::Relaxed) {
-        return None;
-    }
-    let luma = frame.y().storage_size().height();
-    Some(PublishedRows::new(
-        luma,
-        frame
-            .plane(PlaneId::U)
-            .map_or(luma, |plane| plane.storage_size().height()),
-    ))
 }
 
 #[cfg(test)]

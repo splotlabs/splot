@@ -139,14 +139,16 @@ fn temporal(depth: BitDepth, source: &[u16], prediction: &[u16]) {
                 )
             },
         );
-        pair!(
-            case,
-            "encoder-temporal-normalize",
-            initial,
-            |kernel, dst| {
-                kernel.tf_normalize(black_box(&row), count, &mut dst[..len]);
-            }
-        );
+        let id = "encoder-temporal-normalize";
+        let implementation =
+            if cfg!(target_arch = "x86_64") && matches!(build_backend(), "avx2" | "avx512") {
+                Implementation::new(id, KernelSource::NativeSimd("avx2"))
+            } else {
+                id.into()
+            };
+        pair!(case, implementation, initial, |kernel, dst| {
+            kernel.tf_normalize(black_box(&row), count, &mut dst[..len]);
+        });
     }
 }
 

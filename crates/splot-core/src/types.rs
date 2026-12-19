@@ -166,6 +166,8 @@ obu_predicates! {
     is_tip_frame => Self::LeadingTip | Self::RegularTip,
     /// `is_sef()` (AV2 § 5.2.1).
     is_sef => Self::LeadingSef | Self::RegularSef,
+    /// `true` if the OBU carries coded frame data or a frame header (AV2 § 5.2.1).
+    is_frame_bearing => Self::LeadingTileGroup | Self::RegularTileGroup | Self::ClosedLoopKey | Self::OpenLoopKey | Self::Switch | Self::RasFrame | Self::LeadingTip | Self::RegularTip | Self::LeadingSef | Self::RegularSef | Self::BridgeFrame,
     /// `IsRegular` (AV2 § 5.18.1).
     #[inline]
     is_regular_frame => Self::OpenLoopKey | Self::RegularTileGroup | Self::RegularTip | Self::RegularSef | Self::Switch | Self::RasFrame | Self::BridgeFrame,

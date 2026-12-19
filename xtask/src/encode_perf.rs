@@ -3,7 +3,7 @@
 
 //! Encoder speed harness (`cargo xtask encode-perf`).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
@@ -13,7 +13,10 @@ use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::perf;
-use crate::util::{ensure_dir, load_toml, read_bytes, sha256_hex, write_bytes};
+use crate::util::{
+    ensure_dir, load_toml, os_args, read_bytes, read_text, run_checked, run_cmd, sha256_hex,
+    write_bytes, ws_args,
+};
 
 const BASELINE_REL: &str = "tests/perf/encode-baseline.toml";
 const BASELINE_HEADER: &str = "\
@@ -74,12 +77,8 @@ struct Row {
 /// Generates a deterministic 8-bit 4:2:0 Y4M clip.
 pub(crate) fn synthetic_y4m(width: usize, height: usize, frames: usize) -> Vec<u8> {
     let tri = |v: usize| {
-        u8::try_from(if v % 512 < 256 {
-            v % 512
-        } else {
-            511 - v % 512
-        })
-        .unwrap_or(u8::MAX)
+        let m = v % 512;
+        u8::try_from(if m < 256 { m } else { 511 - m }).unwrap_or(u8::MAX)
     };
     let tex = |x: usize, y: usize| {
         ((((x as u32).wrapping_mul(7919) ^ (y as u32).wrapping_mul(104_729))
@@ -108,38 +107,22 @@ pub(crate) fn synthetic_y4m(width: usize, height: usize, frames: usize) -> Vec<u
 }
 
 fn encode_args(preset: u8, input: &Path, output: &Path) -> Vec<OsString> {
-    let mut a: Vec<OsString> = [
-        "encode",
-        "--threads",
-        "1",
-        "--preset",
-        &preset.to_string(),
-        "--qp",
-        "80",
-    ]
-    .map(Into::into)
-    .into();
-    a.extend([input.into(), "-o".into(), output.into()]);
-    a
+    ws_args(
+        &format!("encode --threads 1 --preset {preset} --qp 80"),
+        &[input.as_os_str(), OsStr::new("-o"), output.as_os_str()],
+    )
 }
 
 fn timed_run(splot: &Path, args: &[OsString]) -> Result<(Duration, Option<u64>)> {
-    let mut cmd = if cfg!(target_os = "macos") {
-        let mut c = Command::new("/usr/bin/time");
-        c.arg("-l").arg(splot);
-        c
-    } else {
-        Command::new(splot)
-    };
     let start = Instant::now();
-    let out = cmd
-        .args(args)
-        .output()
-        .context("failed to spawn splot encode")?;
+    let out = if cfg!(target_os = "macos") {
+        let mut full = os_args(&["-l"], &[splot.as_os_str()]);
+        full.extend(args.iter().cloned());
+        run_checked("/usr/bin/time", None, &[], &full)?
+    } else {
+        run_checked(splot, None, &[], args)?
+    };
     let (wall, stderr) = (start.elapsed(), String::from_utf8_lossy(&out.stderr));
-    if !out.status.success() {
-        bail!("splot {args:?} failed ({}):\n{stderr}", out.status);
-    }
     let retired = stderr.lines().find_map(|l| {
         l.trim()
             .strip_suffix("instructions retired")?
@@ -167,7 +150,7 @@ pub(crate) struct EncodePerfOptions {
 pub(crate) fn run_encode_perf(root: &Path, options: &EncodePerfOptions) -> Result<()> {
     let work = root.join("target/encode-perf");
     ensure_dir(&work)?;
-    let splot = crate::conformance::build_splot_binary(root, true)?;
+    let splot = crate::conformance::build_splot_binary(root, &["--release"])?;
     if options.coverage {
         return run_coverage(&splot, &work);
     }
@@ -177,13 +160,15 @@ pub(crate) fn run_encode_perf(root: &Path, options: &EncodePerfOptions) -> Resul
     if (options.parallel || options.bless) && dr.is_none() {
         bail!("encode-perf --parallel/--bless requires DynamoRIO (set DYNAMORIO_HOME)");
     }
-    let client = match &dr {
-        Some((home, drrun)) => Some((
-            drrun.clone(),
-            perf::build_client(root, home, &work.join("perf-client"))?,
-        )),
-        None => None,
-    };
+    let client = dr
+        .as_ref()
+        .map(|(h, d)| {
+            Ok::<_, anyhow::Error>((
+                d.clone(),
+                perf::build_client(root, h, &work.join("perf-client"))?,
+            ))
+        })
+        .transpose()?;
     let mut regressions = Vec::new();
     println!(
         "{:<15} {:>6} {:>9} {:>15} {:>15} {:>8}  sha256",
@@ -199,10 +184,7 @@ pub(crate) fn run_encode_perf(root: &Path, options: &EncodePerfOptions) -> Resul
             for _ in 0..options.runs.max(1) {
                 let (wall, count) = timed_run(&splot, &args)?;
                 best = best.min(wall);
-                retired = match (retired, count) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                };
+                retired = retired.into_iter().chain(count).min();
             }
             let (fps, sha) = (
                 frames as f64 / best.as_secs_f64(),
@@ -314,16 +296,15 @@ fn sample_macos(splot: &Path, args: &[OsString], report: &Path) -> Result<Vec<(S
         .args(args)
         .spawn()
         .context("spawn splot encode")?;
-    let status = Command::new("/usr/bin/sample")
-        .arg(child.id().to_string())
-        .args(["120", "1", "-mayDie", "-file"])
-        .arg(report)
-        .output()
-        .context("spawn sample")?;
+    let sample_args = ws_args(
+        &format!("{} 120 1 -mayDie -file", child.id()),
+        &[report.as_os_str()],
+    );
+    let status = run_cmd("/usr/bin/sample", None, &[], &sample_args)?;
     if !child.wait().context("wait splot encode")?.success() || !status.status.success() {
         bail!("coverage encode or sample failed");
     }
-    let text = std::fs::read_to_string(report)?;
+    let text = read_text(report)?;
     let (_, section) = text
         .split_once("Sort by top of stack")
         .context("sample report has no top-of-stack section")?;
@@ -339,32 +320,21 @@ fn sample_macos(splot: &Path, args: &[OsString], report: &Path) -> Result<Vec<(S
 }
 
 fn sample_perf(splot: &Path, args: &[OsString], data: &Path) -> Result<Vec<(String, f64)>> {
-    let rec = Command::new("perf")
-        .args(["record", "-o"])
-        .arg(data)
-        .arg("--")
-        .arg(splot)
-        .args(args)
-        .output()
-        .context("spawn perf record")?;
-    if !rec.status.success() {
-        bail!(
-            "perf record failed: {}",
-            String::from_utf8_lossy(&rec.stderr)
-        );
-    }
-    let rep = Command::new("perf")
-        .args([
-            "report",
-            "--stdio",
-            "--no-children",
-            "--sort",
-            "symbol",
-            "-i",
-        ])
-        .arg(data)
-        .output()
-        .context("spawn perf report")?;
+    let mut rec = ws_args(
+        "record -o",
+        &[data.as_os_str(), OsStr::new("--"), splot.as_os_str()],
+    );
+    rec.extend(args.iter().cloned());
+    run_checked("perf", None, &[], &rec)?;
+    let rep = run_cmd(
+        "perf",
+        None,
+        &[],
+        ws_args(
+            "report --stdio --no-children --sort symbol -i",
+            &[data.as_os_str()],
+        ),
+    )?;
     Ok(String::from_utf8_lossy(&rep.stdout)
         .lines()
         .filter_map(|l| {

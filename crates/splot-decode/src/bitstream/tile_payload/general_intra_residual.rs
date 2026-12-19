@@ -28,9 +28,8 @@ use super::cdf::{BlockCdfRows, TileCdfSelector as S};
 use super::coeff_loop::fsc_block::{CoeffFscBranchError, decode_fsc_transform_block};
 use super::coeff_loop::ordinary_pass::CoeffOrdinaryBranchError;
 use super::coeff_loop::ordinary_pass::geometry::{
-    CoeffOrdinaryBranchModeToTxfmBaseConfig, CoeffOrdinaryBranchTxSetBaseConfig,
-    CoeffOrdinaryTxSizeGeometryConfig, lossless_plane_tx_type, read_lossless_inter_plane_tx_type,
-    resolve_mode_to_txfm_plane_tx_type,
+    CoeffOrdinaryBranchTxSetBaseConfig, CoeffOrdinaryTxSizeGeometryConfig, lossless_plane_tx_type,
+    read_lossless_inter_plane_tx_type, resolve_mode_to_txfm_plane_tx_type,
 };
 use super::coeff_loop::transform_block::{
     CoeffTransformBlockInput, decode_ordinary_transform_block, scan_extent,
@@ -65,16 +64,9 @@ pub mod reconstruct;
 
 pub(crate) use cctx::add_cctx_pair_residual_in_place_with;
 #[cfg(test)]
-pub(crate) use cctx::reconstruct_general_intra_chroma_cctx_pair_with_predictions;
+pub(crate) use cctx::reconstruct_cctx_pair_with;
 pub use luma_transform_partition::{LumaTransformPartitionContext, LumaTransformPartitionUnits};
-#[cfg(test)]
-pub(crate) use reconstruct::reconstruct_general_intra_coeff_block_rect_with_prediction_into;
-pub(crate) use reconstruct::{
-    add_general_intra_coeff_block_residual_in_place_with,
-    reconstruct_general_intra_coeff_block_rect_into_frame_with,
-    reconstruct_general_intra_coeff_block_rect_with_prediction_into_with,
-    reconstruct_inter_coeff_block_residual_rect_into_with,
-};
+pub(crate) use reconstruct::{BlockTarget, add_coeff_block_residual_with};
 
 type Res<T> = Result<T, GeneralIntraResidualError>;
 use GeneralIntraResidualError as E;
@@ -98,7 +90,7 @@ usize_consts! {
 }
 const ANGLE_STEP: i32 = 3;
 const MRL_INDEX_TO_DELTA: [i32; 4] = [0, 1, -1, 0];
-const WAIP_WH_RATIO_THRESHOLDS: [(usize, i32); 4] = [(2, 61), (4, 73), (8, 82), (16, 86)];
+const WAIP_ANGLE_LIMITS: [i32; 8] = [0, 61, 73, 82, 86, 0, 0, 0];
 pub const ZERO_QUANTIZER_DELTAS: QuantizerDeltas = QuantizerDeltas {
     y_dc: 0,
     u_dc: 0,
@@ -110,10 +102,10 @@ pub const ZERO_QUANTIZER_DELTAS: QuantizerDeltas = QuantizerDeltas {
 pub type FrameUserQmLevels = Arc<[Option<FrameUserQmLevel>; NUM_CUSTOM_QMS]>;
 
 pub_structs! {
+    /// Where a `PlaneCoeffBlock` lies in the coefficient contexts of its plane.
+    pub(crate) struct CoeffBlockSite { tx: &'static TxGeometry, tx_size: usize, pub(crate) lines: CoeffBlockLines }
     #[derive(Clone, Debug)]
     pub struct FrameUserQmLevel { pub transforms: [[Option<QmUserPlane>; 3]; 3] }
-    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-    pub struct TransformToolResidualPolicy { pub(crate) luma: Option<LumaTransformTypeContext> }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct IntraIstSyntax { pub sec_tx_type: u8, pub most_probable_stx_set: Option<u8> }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -122,16 +114,15 @@ pub_structs! {
     pub struct LongTxSetShape { wide_or_high: usize, pub long_side_dct_is_forced: bool }
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub struct PositionedLumaCoeffBlock {
-        pub(crate) x: u32, pub(crate) y: u32, pub(crate) tx_size: u8,
+        pub(crate) x: u16, pub(crate) y: u16, pub(crate) tx_size: u8,
         pub(crate) middle: bool, pub(crate) coeffs: LumaCoeffBlock,
     }
     /// One transform block's parsed coefficients as a span of its row's arena.
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub struct LumaCoeffBlock {
         pub quant_start: u32, pub quant_len: u16, pub eob: u16, pub zero_tail: u16,
-        pub plane_tx_type: u8, pub cctx_type: Option<u8>, pub intra_ist: Option<IntraIstSyntax>,
-        pub scan_order: bool, #[cfg(feature = "block-evidence")] pub coding: CoefficientCoding,
-        pub use_tcq: bool, pub lossless: bool,
+        pub plane_tx_type: u8, pub tool: TransformTool, pub flags: u8,
+        #[cfg(feature = "block-evidence")] pub coding: CoefficientCoding,
     }
     /// One transform block of a plane residual (§ 5.20.7.27) at plane sample `(x, y)`.
     #[derive(Clone, Copy, Debug)]
@@ -140,7 +131,7 @@ pub_structs! {
         pub(crate) tx_fills_block: bool, pub(crate) eob_u_nonzero: bool, pub(crate) uv_mode: usize,
         pub(crate) angle_delta_uv: i32, pub(crate) chroma_inter_tx_type: usize,
         pub(crate) is_inter: bool, pub(crate) fsc_mode: bool, pub(crate) txb_skip_fsc_mode: bool,
-        pub(crate) cctx_allowed: bool, pub(crate) policy: TransformToolResidualPolicy,
+        pub(crate) cctx_allowed: bool, pub(crate) luma_context: Option<LumaTransformTypeContext>,
         pub(crate) segment_lossless: Option<bool>,
     }
     #[derive(Clone, Debug)]
@@ -156,7 +147,7 @@ pub_structs! {
     pub struct CoeffBlock<'a> { block: &'a LumaCoeffBlock, pub(crate) quant: &'a [i32] }
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     struct TransformToolResidualMetadata {
-        intra_ist: Option<IntraIstSyntax>, luma_tx_type: usize, cctx_type: Option<usize>,
+        luma_tx_type: usize, tool: TransformTool,
     }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     struct TransformToolResidualInput<'f> {
@@ -171,6 +162,9 @@ pub_structs! {
 }
 
 error_enums! {
+    /// Secondary transforms apply to luma and cross-component transforms to U.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub enum TransformTool { #[default] None, Ist(IntraIstSyntax), Cctx(u8) }
     /// AV2 § 6.19.6.3 Table 6.23 `TX_PARTITION_*` values.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum LumaTxPartition { None, Split, Horz, Vert, Horz4, Vert4, Horz5, Vert5 }
@@ -276,15 +270,20 @@ impl Drop for FrameUserQmScope {
 
 crate_getters! {
     const fn plane_index(plane: PlaneId) -> usize => match plane { PlaneId::Y => 0, PlaneId::U => 1, PlaneId::V => 2 };
-    pub(crate) fn current_frame_qm_segment_id() -> usize => FRAME_QUANTIZER_TLS.with(|tls| tls.segment_id.get());
-    pub(crate) fn current_segment_lossless(wu: &DecodeTileWorkUnit) -> Option<bool> => wu.coeff_frame_facts().lossless_for_segment(current_frame_qm_segment_id());
     #[cfg(feature = "block-evidence")]
-    pub fn evidence_dequant_params(qindex: u32, plane: PlaneId, (w, h): (usize, usize), tx: usize, use_tcq: bool, bd: BitDepth) -> Res<DequantBlockParams> => reconstruct::reconstruct_block_setup((w * h, qindex, plane, bd), (w.ilog2(), h.ilog2(), tx), (use_tcq, false, false, None)).map(|s| s.params);
+    pub fn evidence_dequant_params(qindex: u32, plane: PlaneId, (w, h): (usize, usize), tx: usize, use_tcq: bool, bd: BitDepth) -> DequantBlockParams => reconstruct::reconstruct_block_setup((qindex, plane, bd), (w.ilog2(), h.ilog2(), tx), (use_tcq, false, false, None)).params;
     pub fn luma_partition_record_fills_block(fills: bool, count: usize, rec: LumaTransformPartitionRecord, sx: usize, sy: usize) -> bool => fills && count == 1 && rec.x == sx && rec.y == sy;
     pub fn luma_transform_record_starts_in_frame(rec: &LumaTransformPartitionRecord, fw: usize, fh: usize) -> bool => rec.x < fw && rec.y < fh;
     pub fn luma_transform_records_for_partition(sx: usize, sy: usize, tx: usize, part: LumaTxPartition) -> Res<LumaTransformPartitionUnits> => LumaTransformPartitionUnits::new(sx & !(MI_SIZE - 1), sy & !(MI_SIZE - 1), tx, part);
     pub fn block_size_table_usize(table: &[i32], name: &'static str, index: usize) -> Res<usize> => table.get(index).and_then(|&v| usize::try_from(v).ok()).ok_or(E::TransformPartitionGeometry { table: name, index });
     fn plane_coeff_tx_size(block: &PlaneCoeffBlock, lossless: bool) -> usize => if lossless && !block.is_inter && !block.fsc_mode { TX_4X4 } else { block.tx_size };
+    /// Locates `block` in `context`.
+    pub(crate) fn coeff_block_site(block: &PlaneCoeffBlock, context: &TileCoeffContextState) -> Res<CoeffBlockSite> {
+        let tx_size = plane_coeff_tx_size(block, block.segment_lossless.unwrap_or(false));
+        let tx = TX_GEOMETRY.get(tx_size).ok_or_else(|| invalid_reconstruction_state_error("transform size"))?;
+        let lines = context.block_lines(block.plane, [block.x >> 2, block.y >> 2, tx.w4.into(), tx.h4.into()]).map_err(|source| E::CoeffContextState { source })?;
+        Ok(CoeffBlockSite { tx, tx_size, lines })
+    }
     pub const fn is_cctx_geometry_allowed(is_420: bool, w: usize, h: usize) -> bool => is_420 || w < 32 || h < 32;
     fn inter_ist_can_read_sec_tx(tx_size: usize, eob: usize) -> Res<bool> {
         let tx = TX_GEOMETRY.get(tx_size).ok_or_else(|| invalid_reconstruction_state_error("transform size"))?;
@@ -452,28 +451,46 @@ impl LumaTransformTypeContext {
     pub_getters! { "Luma intra prediction mode." #[must_use] const fn y_mode(self) -> IntraYMode => self.y_mode; }
 }
 
+impl TransformTool {
+    crate_getters! {
+        pub(crate) fn has_secondary(self) -> bool => self.ist().is_some_and(|ist| ist.sec_tx_type != 0);
+        pub(crate) fn ist(self) -> Option<IntraIstSyntax> => if let Self::Ist(ist) = self { Some(ist) } else { None };
+        pub(crate) fn cctx(self) -> Option<u8> => if let Self::Cctx(mode) = self { Some(mode) } else { None };
+    }
+}
+
 impl LumaCoeffBlock {
     /// A block with no coefficients of its own.
     pub const fn empty(plane_tx_type: usize, lossless: bool) -> Self {
+        Self::new(plane_tx_type, lossless, false, false, TransformTool::None)
+    }
+
+    pub const fn new(
+        tx: usize,
+        lossless: bool,
+        tcq: bool,
+        scan: bool,
+        tool: TransformTool,
+    ) -> Self {
         Self {
             quant_start: 0,
             quant_len: 0,
             eob: 0,
             zero_tail: 0,
-            plane_tx_type: plane_tx_type as u8,
-            cctx_type: None,
-            intra_ist: None,
-            scan_order: false,
+            plane_tx_type: tx as u8,
+            tool,
+            flags: lossless as u8 | (tcq as u8) << 1 | (scan as u8) << 2,
             #[cfg(feature = "block-evidence")]
             coding: CoefficientCoding::Ordinary,
-            use_tcq: false,
-            lossless,
         }
     }
     crate_getters! {
+        pub(crate) fn lossless(&self) -> bool => self.flags & 1 != 0;
+        pub(crate) fn use_tcq(&self) -> bool => self.flags & 2 != 0;
+        pub(crate) fn scan_order(&self) -> bool => self.flags & 4 != 0;
         pub(crate) const fn eob(&self) -> usize => self.eob as usize;
         pub(crate) const fn plane_tx_type(&self) -> usize => self.plane_tx_type as usize;
-        pub(crate) fn cctx_type(&self) -> Option<usize> => self.cctx_type.map(usize::from);
+        pub(crate) fn cctx_type(&self) -> Option<usize> => self.tool.cctx().map(usize::from);
         pub(crate) fn quant_range(&self) -> Range<usize> { let s = self.quant_start as usize; s..s + usize::from(self.quant_len) }
         pub(crate) fn with_span(mut self, span: Range<usize>, dense_len: usize) -> Option<Self> {
             self.quant_start = u32::try_from(span.start).ok()?;
@@ -509,6 +526,12 @@ impl<'a> CoeffBlock<'a> {
         fn dense_len(self) -> usize => self.quant.len().saturating_add(usize::from(self.zero_tail));
     }
 }
+impl CoeffBlock<'static> {
+    pub(crate) const EMPTY: Self = Self {
+        block: &LumaCoeffBlock::empty(0, false),
+        quant: &[],
+    };
+}
 impl Deref for CoeffBlock<'_> {
     type Target = LumaCoeffBlock;
     fn deref(&self) -> &Self::Target {
@@ -526,8 +549,8 @@ impl PositionedLumaCoeffBlock {
     ) -> Res<Self> {
         let coord = |_| invalid_reconstruction_state_error("transform unit coordinate");
         Ok(Self {
-            x: u32::try_from(x).map_err(coord)?,
-            y: u32::try_from(y).map_err(coord)?,
+            x: u16::try_from(x).map_err(coord)?,
+            y: u16::try_from(y).map_err(coord)?,
             tx_size: u8::try_from(tx_size).map_err(|_| E::TransformPartitionGeometry {
                 table: "Tx_Width_Log2",
                 index: tx_size,
@@ -662,8 +685,9 @@ pub(crate) fn decode_general_intra_plane_coeffs_observed(
     ctx: &mut TileCoeffContextState,
     arena: &mut Vec<i32>,
     block: &PlaneCoeffBlock,
+    site: &CoeffBlockSite,
 ) -> Res<LumaCoeffBlock> {
-    let tx_size = plane_coeff_tx_size(block, block.segment_lossless.unwrap_or(false));
+    let tx_size = site.tx_size;
     let scoped = wu.entropy_transform.is_some_and(|t| {
         t.plane.index() == block.plane
             && t.coded.x() == block.x
@@ -683,7 +707,7 @@ pub(crate) fn decode_general_intra_plane_coeffs_observed(
             tx_size as u32,
         ]));
     }
-    let result = decode_general_intra_plane_coeffs(wu, symbols, ctx, arena, block);
+    let result = decode_general_intra_plane_coeffs(wu, symbols, ctx, arena, block, site);
     if rec {
         let _ = symbols.replace_entropy_scope_tag(None);
     }
@@ -704,21 +728,12 @@ pub(crate) fn decode_general_intra_plane_coeffs(
     context: &mut TileCoeffContextState,
     arena: &mut Vec<i32>,
     block: &PlaneCoeffBlock,
+    site: &CoeffBlockSite,
 ) -> Res<LumaCoeffBlock> {
-    let lossless = block.segment_lossless.unwrap_or(false);
-    let tx_size = plane_coeff_tx_size(block, lossless);
-    let Some(tx) = TX_GEOMETRY.get(tx_size) else {
-        return Err(invalid_reconstruction_state_error("transform size"));
-    };
-    let lines = context
-        .block_lines(
-            block.plane,
-            [block.x >> 2, block.y >> 2, tx.w4.into(), tx.h4.into()],
-        )
-        .map_err(|source| E::CoeffContextState { source })?;
+    let CoeffBlockSite { tx, lines, .. } = site;
     let ctx = txb_skip_ctx(
         context,
-        &lines,
+        lines,
         [
             block.tx_fills_block,
             block.eob_u_nonzero,
@@ -748,13 +763,12 @@ pub(crate) fn decode_general_intra_plane_coeffs(
         let pt = usize::from(block.is_inter || block.txb_skip_fsc_mode);
         row_at(row_at(row_at(rows.txb_skip(), pt), tx.size_ctx.into()), ctx)
     };
-    if read_row(symbols, row) != 0 {
-        context.commit_block(&lines, 0, 0);
-        return Ok(if lossless {
-            const { LumaCoeffBlock::empty(DCT_DCT, true) }
-        } else {
-            const { LumaCoeffBlock::empty(DCT_DCT, false) }
-        });
+    if symbols.read_trusted(row) != 0 {
+        context.commit_block(lines, 0, 0);
+        return Ok(LumaCoeffBlock::empty(
+            DCT_DCT,
+            block.segment_lossless.unwrap_or(false),
+        ));
     }
     decode_nonzero_plane_coeffs(
         cdfs,
@@ -763,7 +777,7 @@ pub(crate) fn decode_general_intra_plane_coeffs(
         context,
         arena,
         block,
-        (tx, tx_size, block.segment_lossless, &lines),
+        site,
     )
 }
 
@@ -824,25 +838,21 @@ fn decode_nonzero_plane_coeffs(
     context: &mut TileCoeffContextState,
     arena: &mut Vec<i32>,
     block: &PlaneCoeffBlock,
-    (tx, tx_size, seg_lossless, lines): (
-        &'static TxGeometry,
-        usize,
-        Option<bool>,
-        &CoeffBlockLines,
-    ),
+    site: &CoeffBlockSite,
 ) -> Res<LumaCoeffBlock> {
-    let (plane, geom) = (
-        block.plane,
-        CoeffOrdinaryTxSizeGeometryConfig {
-            plane: block.plane,
-            tx_size,
-        },
-    );
+    let CoeffBlockSite {
+        tx,
+        tx_size,
+        ref lines,
+    } = *site;
+    let plane = block.plane;
+    let geom = CoeffOrdinaryTxSizeGeometryConfig { plane, tx_size };
     let start = read_nonzero_coeff_block_start(cdfs, symbols, tx, plane, block.is_inter)
         .map_err(|source| E::NonZeroStart { source })?;
     let eob = start.eob_read();
-    let lossless =
-        seg_lossless.ok_or_else(|| invalid_reconstruction_state_error("residual segment id"))?;
+    let lossless = block
+        .segment_lossless
+        .ok_or_else(|| invalid_reconstruction_state_error("residual segment id"))?;
     let tx_set = if lossless {
         0
     } else {
@@ -867,7 +877,7 @@ fn decode_nonzero_plane_coeffs(
             fsc_mode: block.fsc_mode || (plane > 0 && block.txb_skip_fsc_mode),
             eob,
             cctx_allowed: block.cctx_allowed,
-            luma_transform_type_context: block.policy.luma,
+            luma_transform_type_context: block.luma_context,
         },
     )?;
     let use_fsc = facts.enable_fsc
@@ -881,16 +891,15 @@ fn decode_nonzero_plane_coeffs(
         block.angle_delta_uv,
         block.chroma_inter_tx_type,
         lossless,
-        meta,
+        meta.luma_tx_type,
     );
-    if use_fsc {
-        cfg.use_tcq = false;
-    }
+    cfg.use_tcq &= !use_fsc;
     let plane_tx_type =
         staged_transform_tool_plane_tx_type(geom, block.is_inter, lossless, tx_set, cfg)?;
     let (start_idx, coeff_count) = (arena.len(), start.coeff_count());
-    let scan_order =
-        !use_fsc && plane == 0 && meta.intra_ist.is_some_and(|ist| ist.sec_tx_type != 0);
+    let scan_order = meta.tool.has_secondary();
+    let mask = usize::from(!scan_order) * (usize::from(tx.width) - 1);
+    let stored = |len: usize| start_idx + ((len + mask) & !mask);
     #[cfg(feature = "block-evidence")]
     let coding;
     if use_fsc {
@@ -903,7 +912,7 @@ fn decode_nonzero_plane_coeffs(
             lines,
             &mut arena[start_idx..],
         );
-        arena.truncate(start_idx + qend.as_ref().map_or(0, |&end| end));
+        arena.truncate(stored(qend.as_ref().map_or(0, |&end| end)));
         qend.map_err(|source| E::StagedFscPass { source })?;
         #[cfg(feature = "block-evidence")]
         {
@@ -911,16 +920,13 @@ fn decode_nonzero_plane_coeffs(
         }
     } else {
         let tx_class = splot_recon::tx_class(plane_tx_type);
-        arena.resize(
-            start_idx
-                + if scan_order {
-                    eob
-                } else {
-                    scan_extent(tx_class, tx, eob)
-                },
-            0,
-        );
-        let qend = decode_ordinary_transform_block(
+        let extent = if scan_order {
+            eob
+        } else {
+            scan_extent(tx_class, tx, eob)
+        };
+        arena.resize(stored(extent), 0);
+        let ord = decode_ordinary_transform_block(
             context,
             cdfs,
             symbols,
@@ -935,32 +941,26 @@ fn decode_nonzero_plane_coeffs(
                 lossless,
             },
             &mut arena[start_idx..],
-        );
+        )
+        .map_err(|source| {
+            arena.truncate(start_idx);
+            E::StagedNonZeroPass { source }
+        })?;
+        arena.truncate(stored(ord.quant_end));
         #[cfg(feature = "block-evidence")]
         {
-            arena.truncate(start_idx + qend.as_ref().map_or(0, |b| b.quant_end));
-            let ord = qend.map_err(|source| E::StagedNonZeroPass { source })?;
             coding = if ord.dc_parity_hidden {
                 CoefficientCoding::HiddenDcParity
             } else {
                 CoefficientCoding::Ordinary
             };
         }
-        #[cfg(not(feature = "block-evidence"))]
-        {
-            arena.truncate(start_idx + qend.as_ref().map_or(0, |&end| end));
-            qend.map_err(|source| E::StagedNonZeroPass { source })?;
-        }
     }
     LumaCoeffBlock {
         eob: eob as u16,
-        intra_ist: meta.intra_ist,
-        scan_order,
-        cctx_type: meta.cctx_type.map(|c| c as u8),
-        use_tcq: cfg.use_tcq,
         #[cfg(feature = "block-evidence")]
         coding,
-        ..LumaCoeffBlock::empty(plane_tx_type, lossless)
+        ..LumaCoeffBlock::new(plane_tx_type, lossless, cfg.use_tcq, scan_order, meta.tool)
     }
     .with_span(start_idx..arena.len(), coeff_count)
     .ok_or_else(|| invalid_reconstruction_state_error("coefficient arena span"))
@@ -973,19 +973,19 @@ fn staged_transform_tool_lossless_base_config(
     angle_delta_uv: i32,
     chroma_inter_tx_type: usize,
     lossless: bool,
-    meta: TransformToolResidualMetadata,
+    luma_tx_type: usize,
 ) -> CoeffOrdinaryBranchTxSetBaseConfig {
     let luma_lossy = !lossless && plane == 0;
     CoeffOrdinaryBranchTxSetBaseConfig {
         enable_chroma_dctonly: facts.enable_chroma_dctonly,
         uv_mode,
         angle_delta_uv,
-        luma_tx_type: meta.luma_tx_type,
+        luma_tx_type,
         chroma_inter_tx_type,
-        parity_hiding: facts.allow_parity_hiding && luma_lossy && meta.luma_tx_type != IDTX,
+        parity_hiding: facts.allow_parity_hiding && luma_lossy && luma_tx_type != IDTX,
         use_tcq: facts.allow_tcq
             && luma_lossy
-            && splot_recon::tx_class(meta.luma_tx_type) == TransformClass::TwoD,
+            && splot_recon::tx_class(luma_tx_type) == TransformClass::TwoD,
     }
 }
 
@@ -1000,17 +1000,7 @@ fn staged_transform_tool_plane_tx_type(
     if lossless {
         return Ok(lossless_plane_tx_type(geom, is_inter, b));
     }
-    let cfg = CoeffOrdinaryBranchModeToTxfmBaseConfig {
-        tx_set,
-        uv_mode: b.uv_mode,
-        angle_delta_uv: b.angle_delta_uv,
-        luma_tx_type: b.luma_tx_type,
-        chroma_inter_tx_type: b.chroma_inter_tx_type,
-        enable_chroma_dctonly: b.enable_chroma_dctonly,
-        parity_hiding: b.parity_hiding,
-        use_tcq: b.use_tcq,
-    };
-    resolve_mode_to_txfm_plane_tx_type(geom, is_inter, cfg)
+    resolve_mode_to_txfm_plane_tx_type(geom, is_inter, tx_set, b)
         .map_err(|source| E::StagedNonZeroPass { source })
 }
 
@@ -1047,7 +1037,7 @@ fn ensure_transform_tool_residual_handoff(
                 symbols.replace_entropy_scope_tag(None)
             })
             .flatten();
-        meta.cctx_type = Some(read_row(symbols, cdfs.block_rows_mut().cctx_type()));
+        meta.tool = TransformTool::Cctx(read_row(symbols, cdfs.block_rows_mut().cctx_type()) as u8);
         #[cfg(feature = "block-evidence")]
         if tag.is_some() {
             let _ = symbols.replace_entropy_scope_tag(tag);
@@ -1097,7 +1087,7 @@ fn ensure_transform_tool_residual_handoff(
             symbols,
             row_at(&mut cdfs.block_rows_mut().sec_tx_type()[1], sqr),
         );
-        meta.intra_ist = Some(IntraIstSyntax {
+        meta.tool = TransformTool::Ist(IntraIstSyntax {
             sec_tx_type: sec as u8,
             most_probable_stx_set: None,
         });
@@ -1109,13 +1099,14 @@ fn ensure_transform_tool_residual_handoff(
         && matches!(meta.luma_tx_type, DCT_DCT | ADST_ADST)
         && eob <= ist_eob_limit(tx_size, meta.luma_tx_type)?
     {
-        meta.intra_ist = read_intra_ist_sec_tx(
+        meta.tool = read_intra_ist_sec_tx(
             cdfs,
             symbols,
             input.luma_transform_type_context,
             tx_size,
             meta.luma_tx_type,
-        )?;
+        )?
+        .map_or(TransformTool::None, TransformTool::Ist);
     }
     Ok(meta)
 }
@@ -1311,19 +1302,19 @@ pub(super) fn directional_intra_dir(
 }
 
 pub(crate) fn wide_angle_mapping(mode: usize, w: usize, h: usize, p_angle: i32) -> usize {
-    if WAIP_WH_RATIO_THRESHOLDS
-        .iter()
-        .any(|&(s, t)| w.checked_mul(s) == Some(h) && p_angle < t)
-    {
-        D203_PRED
-    } else if WAIP_WH_RATIO_THRESHOLDS
-        .iter()
-        .any(|&(s, t)| h.checked_mul(s) == Some(w) && p_angle > 270 - t)
-    {
-        D45_PRED
-    } else {
-        mode
+    match wide_angle_offset(w, h, p_angle) {
+        180 => D203_PRED,
+        -180 => D45_PRED,
+        _ => mode,
     }
+}
+
+pub(crate) fn wide_angle_offset(w: usize, h: usize, p_angle: i32) -> i32 {
+    let limit = |long: usize, short: usize| {
+        let ratio_log2 = long.trailing_zeros().saturating_sub(short.trailing_zeros());
+        WAIP_ANGLE_LIMITS[ratio_log2 as usize & 7]
+    };
+    180 * (i32::from(p_angle < limit(h, w)) - i32::from(p_angle > 270 - limit(w, h)))
 }
 
 pub fn transform_set_from_flags(
@@ -1335,23 +1326,16 @@ pub fn transform_set_from_flags(
 ) -> Res<usize> {
     let sqr = tx_size_table_usize(&TX_SIZE_SQR, "Tx_Size_Sqr", tx_size)?;
     let sqr_up = tx_size_table_usize(&TX_SIZE_SQR_UP, "Tx_Size_Sqr_Up", tx_size)?;
-    if sqr_up > TX_32X32 {
-        if sqr >= TX_32X32 {
+    if sqr_up > TX_32X32 || (sqr_up == TX_32X32 && sqr != TX_32X32) {
+        if sqr_up > TX_32X32 && sqr >= TX_32X32 {
             return Ok(TX_SET_DCTONLY);
         }
         let (tw, th) = tx_size_dimensions(tx_size)?;
-        return Ok(if tw > th {
-            TX_SET_WIDE_64
-        } else {
-            TX_SET_HIGH_64
-        });
-    }
-    if sqr_up == TX_32X32 && sqr != TX_32X32 {
-        let (tw, th) = tx_size_dimensions(tx_size)?;
-        return Ok(if tw > th {
-            TX_SET_WIDE_32
-        } else {
-            TX_SET_HIGH_32
+        return Ok(match (sqr_up > TX_32X32, tw > th) {
+            (true, true) => TX_SET_WIDE_64,
+            (true, false) => TX_SET_HIGH_64,
+            (false, true) => TX_SET_WIDE_32,
+            (false, false) => TX_SET_HIGH_32,
         });
     }
     if !is_inter && sqr_up == TX_32X32 {
@@ -1424,10 +1408,10 @@ pub fn block_recon_params(
         FrameQmSegmentScope::install(seg_id),
     );
     let setup = reconstruct::reconstruct_block_setup(
-        ((1usize << lw) << lh, qindex, plane_id, bit_depth),
+        (qindex, plane_id, bit_depth),
         (lw, lh, tx),
         (use_tcq, use_ddt, false, None),
-    )?;
+    );
     let transform = setup.transform()?;
     Ok((setup.params, transform))
 }
@@ -1473,15 +1457,13 @@ pub fn inter_tx_type_symbols(
                 long_tx_set_shape(tx_set),
                 S::InterTxTypeLong { ctx, tx_size_sqr },
             );
-            for long_side in [1, 0] {
-                if shape.long_side_dct_is_forced && long_side == 0 {
-                    continue;
-                }
+            let start = usize::from(shape.long_side_dct_is_forced);
+            for long_side in [1, 0][..2 - start].iter().copied() {
                 for i in 0..arity(row) {
                     let steps = [(S::IsLongSideDct { is_inter: 1 }, long_side), (row, i)];
                     emit(
                         long_tx_type_from_index(shape, long_side, i),
-                        &steps[usize::from(shape.long_side_dct_is_forced)..],
+                        &steps[start..],
                     );
                 }
             }

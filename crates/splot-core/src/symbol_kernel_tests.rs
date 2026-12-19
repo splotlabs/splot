@@ -185,13 +185,10 @@ fn row<const N: usize, const L: usize>(token: LaneToken, requested: &str) {
             &fixture(&label, &desc, digest, requested, &id, false),
             &mut (input, value, range),
             |&mut (mut out, val, rng)| {
-                let (sym, cur, prev, r, below) =
-                    row_search_lanes::<N>(token, &out.entries, val, rng);
+                let (sym, cur, prev, row) = row_search_lanes::<N>(token, &out.entries, val, rng);
                 if update {
-                    let st = out.entries[N - 1];
-                    let rate = trusted_rate::<N>(st);
-                    adapt_lanes::<N>(token, &mut out.entries, r, below, rate & RATE_BITS);
-                    out.entries[N - 1] = counted(st, rate);
+                    let state = out.entries[N - 1];
+                    adapt_lanes::<N>(token, &mut out.entries, row, state);
                 }
                 (sym, cur, prev, out)
             },

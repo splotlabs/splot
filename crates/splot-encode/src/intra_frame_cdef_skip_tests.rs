@@ -45,7 +45,13 @@ fn tiled_filter_stream(
     for index in 0..4 {
         let plan = crate::gop::plan(u64::from(index), config.keyint);
         let mut coded = coder
-            .code_frame(&panning_frame(&config, index), &plan, 200, &[])
+            .code_frame(
+                &coder.state,
+                &panning_frame(&config, index),
+                &plan,
+                200,
+                &[],
+            )
             .unwrap();
         let core = &coded.reference.as_ref().unwrap().0;
         flags.push(flag(core));
@@ -67,7 +73,7 @@ fn on_skip(core: &FrameHeaderCore) -> bool {
 /// recon and 1, 2 and 8 threads write the same bytes. Off, no frame codes it.
 #[test]
 fn cdef_on_skip_frames_decode_to_the_encoder_recon_on_any_thread_count() {
-    let base = Preset::new(9).unwrap().params();
+    let base = crate::test_support::tool_row(9);
     let on = with_cdef_on_skip(base, true);
     let (one, recon, flags) = filter_stream(1, on, on_skip);
     assert!(flags.contains(&true), "{flags:?}");
@@ -90,7 +96,7 @@ fn avm_decodes_cdef_on_skip_frames_like_splot() {
     let Some(avmdec) = avm_decoder() else {
         return;
     };
-    let on = with_cdef_on_skip(Preset::new(9).unwrap().params(), true);
+    let on = with_cdef_on_skip(crate::test_support::tool_row(9), true);
     let (units, recon, flags) = filter_stream(2, on, on_skip);
     assert!(flags.contains(&true), "{flags:?}");
     let avm = avm_decode(&avmdec, &units, (200, 136), BitDepth::Eight, "cdef-skip");
@@ -110,7 +116,7 @@ fn off_skip(core: &FrameHeaderCore) -> bool {
 #[test]
 fn cdef_on_skip_modes_decode_to_the_encoder_recon() {
     use splot_core::headers::sequence::CdefOnSkipTxfm;
-    let base = Preset::new(9).unwrap().params();
+    let base = crate::test_support::tool_row(9);
     for (mode, expected) in [(1, CdefOnSkipTxfm::AlwaysOn), (2, CdefOnSkipTxfm::Disabled)] {
         let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
             cdef_on_skip_mode: mode,
@@ -157,7 +163,7 @@ fn avm_decodes_cdef_on_skip_modes_like_splot() {
         let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
             cdef_on_skip_mode: mode,
             cdef_on_skip: mode == 1,
-            ..*Preset::new(9).unwrap().params()
+            ..*crate::test_support::tool_row(9)
         }));
         let (units, recon, _) = filter_stream(2, preset, on_skip);
         let name = format!("cdef-skip-mode{mode}");
@@ -181,36 +187,47 @@ fn sub_pu(core: &FrameHeaderCore) -> bool {
         .is_some_and(|params| params.allow_df_sub_pu)
 }
 
+fn assert_filter_stream_decodes(
+    on: &'static PresetParams,
+    off_preset: u8,
+    check: fn(&FrameHeaderCore) -> bool,
+    label: &str,
+) {
+    let (one, recon, flags) = filter_stream(1, on, check);
+    assert!(flags.contains(&true), "{flags:?}");
+    assert_same_samples(&decode(&one.concat()), &recon, label);
+    assert!(filter_stream(2, on, check).0 == one, "2 threads");
+    let (_, _, off) = filter_stream(1, crate::test_support::tool_row(off_preset), check);
+    assert!(!off.contains(&true), "{off:?}");
+}
+
+fn assert_avm_filter_stream(
+    preset: &'static PresetParams,
+    check: fn(&FrameHeaderCore) -> bool,
+    name: &str,
+) {
+    let Some(avmdec) = avm_decoder() else {
+        return;
+    };
+    let (units, recon, flags) = filter_stream(2, preset, check);
+    assert!(flags.contains(&true), "{flags:?}");
+    let avm = avm_decode(&avmdec, &units, (200, 136), BitDepth::Eight, name);
+    assert!(avm == recon, "AVM output differs");
+}
+
 /// With `df_sub_pu` some inter frame deblocks prediction sub-units; the
 /// stream decodes to the encoder recon and 1, 2 and 8 threads write the same
 /// bytes. Off, the sequence does not enable it.
 #[test]
 fn df_sub_pu_frames_decode_to_the_encoder_recon_on_any_thread_count() {
-    let (one, recon, flags) = filter_stream(1, with_df_sub_pu(), sub_pu);
-    assert!(flags.contains(&true), "{flags:?}");
-    assert_same_samples(&decode(&one.concat()), &recon, "df sub-pu");
-    {
-        let threads = 2;
-        assert!(
-            filter_stream(threads, with_df_sub_pu(), sub_pu).0 == one,
-            "{threads} threads"
-        );
-    }
-    let (_, _, off) = filter_stream(1, Preset::new(6).unwrap().params(), sub_pu);
-    assert!(!off.contains(&true), "{off:?}");
+    assert_filter_stream_decodes(with_df_sub_pu(), 6, sub_pu, "df sub-pu");
 }
 
 /// AVM decodes frames that deblock prediction sub-units to the splot output.
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_df_sub_pu_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
-    let (units, recon, flags) = filter_stream(2, with_df_sub_pu(), sub_pu);
-    assert!(flags.contains(&true), "{flags:?}");
-    let avm = avm_decode(&avmdec, &units, (200, 136), BitDepth::Eight, "df-sub-pu");
-    assert!(avm == recon, "AVM output differs");
+    assert_avm_filter_stream(with_df_sub_pu(), sub_pu, "df-sub-pu");
 }
 
 /// Preset 6 with the whole deblocking ladder of `f(5)` and split luma offsets.
@@ -240,18 +257,7 @@ fn new_deblock_choice(core: &FrameHeaderCore) -> bool {
 /// threads write the same bytes. With the search of preset 6, no frame does.
 #[test]
 fn split_deblock_frames_decode_to_the_encoder_recon_on_any_thread_count() {
-    let (one, recon, flags) = filter_stream(1, with_split_deblock(), new_deblock_choice);
-    assert!(flags.contains(&true), "{flags:?}");
-    assert_same_samples(&decode(&one.concat()), &recon, "split deblock");
-    {
-        let threads = 2;
-        assert!(
-            filter_stream(threads, with_split_deblock(), new_deblock_choice).0 == one,
-            "{threads} threads"
-        );
-    }
-    let (_, _, off) = filter_stream(1, Preset::new(6).unwrap().params(), new_deblock_choice);
-    assert!(!off.contains(&true), "{off:?}");
+    assert_filter_stream_decodes(with_split_deblock(), 6, new_deblock_choice, "split deblock");
 }
 
 /// AVM decodes frames with split and wide luma deblocking offsets to the
@@ -259,19 +265,7 @@ fn split_deblock_frames_decode_to_the_encoder_recon_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_split_deblock_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
-    let (units, recon, flags) = filter_stream(2, with_split_deblock(), new_deblock_choice);
-    assert!(flags.contains(&true), "{flags:?}");
-    let avm = avm_decode(
-        &avmdec,
-        &units,
-        (200, 136),
-        BitDepth::Eight,
-        "split-deblock",
-    );
-    assert!(avm == recon, "AVM output differs");
+    assert_avm_filter_stream(with_split_deblock(), new_deblock_choice, "split-deblock");
 }
 
 /// Preset 9 with the full CDEF search: all 64 strength pairs and every damping.
@@ -279,7 +273,7 @@ fn with_full_cdef() -> &'static PresetParams {
     Box::leak(Box::new(PresetParams {
         cdef_pairs: 64,
         cdef_damping_search: true,
-        ..*Preset::new(9).unwrap().params()
+        ..*crate::test_support::tool_row(9)
     }))
 }
 
@@ -309,39 +303,21 @@ fn new_cdef_choice(core: &FrameHeaderCore) -> bool {
 /// frame does.
 #[test]
 fn full_cdef_search_frames_decode_to_the_encoder_recon_on_any_thread_count() {
-    let (one, recon, flags) = filter_stream(1, with_full_cdef(), new_cdef_choice);
-    let chosen = flags.iter().filter(|&&flag| flag).count();
-    assert!(chosen > 0, "{flags:?}");
-    assert_same_samples(&decode(&one.concat()), &recon, "full cdef");
-    {
-        let threads = 2;
-        assert!(
-            filter_stream(threads, with_full_cdef(), new_cdef_choice).0 == one,
-            "{threads} threads"
-        );
-    }
-    let (_, _, off) = filter_stream(1, Preset::new(9).unwrap().params(), new_cdef_choice);
-    assert!(!off.contains(&true), "{off:?}");
+    assert_filter_stream_decodes(with_full_cdef(), 9, new_cdef_choice, "full cdef");
 }
 
 /// AVM decodes frames of the full CDEF search to the splot output.
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_full_cdef_search_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
-    let (units, recon, flags) = filter_stream(2, with_full_cdef(), new_cdef_choice);
-    assert!(flags.contains(&true), "{flags:?}");
-    let avm = avm_decode(&avmdec, &units, (200, 136), BitDepth::Eight, "full-cdef");
-    assert!(avm == recon, "AVM output differs");
+    assert_avm_filter_stream(with_full_cdef(), new_cdef_choice, "full-cdef");
 }
 
 /// Preset 6 with every luma restoration unit size.
 fn with_lr_sizes() -> &'static PresetParams {
     Box::leak(Box::new(PresetParams {
         lr_unit_sizes: 4,
-        ..*Preset::new(6).unwrap().params()
+        ..*crate::test_support::tool_row(6)
     }))
 }
 
@@ -368,7 +344,7 @@ fn lr_unit_size_frames_decode_to_the_encoder_recon_on_any_thread_count() {
             "{threads} threads"
         );
     }
-    let (_, _, off) = tiled_filter_stream(1, Preset::new(6).unwrap().params(), large_lr_units, 0);
+    let (_, _, off) = tiled_filter_stream(1, crate::test_support::tool_row(6), large_lr_units, 0);
     assert!(!off.contains(&true), "{off:?}");
 }
 

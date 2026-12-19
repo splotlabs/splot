@@ -965,6 +965,45 @@ fn filter_fast_candidates<S: PartitionSearch>(
     Ok(true)
 }
 
+/// Default PD0 window used when `fast_partition > 0` activates guidance with
+/// `pd_window == u8::MAX`.
+const DEFAULT_FAST_PD_WINDOW: u8 = 2;
+
+/// Effective PD0 level window for `preset` in `context`.
+fn effective_pd_window(preset: &PresetParams, context: PresetContext) -> u8 {
+    let window = preset.pd_window.at(context);
+    if window == u8::MAX && preset.fast_partition.at(context) > 0 {
+        DEFAULT_FAST_PD_WINDOW
+    } else {
+        window
+    }
+}
+
+/// Selects first-pass PD0 partition levels for a superblock at `rect`: uses
+/// open-loop motion when available, falling back to intra spatial variance
+/// when `fast_partition > 0`. Returns `None` when both `pd_window == u8::MAX`
+/// and `fast_partition == 0`.
+pub(crate) fn select_first_pass_levels(
+    open_loop: Option<&[Option<Arc<FrameMotion>>]>,
+    luma: (&[u16], usize),
+    rect: Option<(usize, usize, usize)>,
+    (lambda, depth): (Lambda, u32),
+    (preset, context): (&PresetParams, PresetContext),
+) -> Option<Levels> {
+    let fast_part = preset.fast_partition.at(context);
+    if preset.pd_window.at(context) == u8::MAX && fast_part == 0 {
+        return None;
+    }
+    let rect = rect?;
+    let inter = open_loop
+        .and_then(|fields| first_pass_levels(fields, rect, (lambda, depth), (preset, context)));
+    inter.or_else(|| {
+        (fast_part > 0)
+            .then(|| first_pass_intra_levels(luma, rect, (lambda, depth), (preset, context)))
+            .flatten()
+    })
+}
+
 /// Rate-cost scale applied to `pd0_leaf_bits` in [`first_pass_intra_levels`],
 /// accounting for directional/smooth intra prediction and transform compaction
 /// absorbing most raw DC variance.
@@ -1004,7 +1043,7 @@ pub(crate) fn first_pass_intra_levels(
     let floor = DepthFloor::new(preset, context, lambda, depth);
     let mut levels = Levels::new(
         (left, top, side),
-        preset.pd_window.at(context),
+        effective_pd_window(preset, context),
         floor.is_some(),
     );
     let q_cells = quarter / 8;
@@ -1119,7 +1158,7 @@ pub(crate) fn first_pass_levels(
     let floor = DepthFloor::new(preset, context, lambda, depth);
     let mut levels = Levels::new(
         (left, top, side),
-        preset.pd_window.at(context),
+        effective_pd_window(preset, context),
         floor.is_some(),
     );
     let quarter = side.min(64);

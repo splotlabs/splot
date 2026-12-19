@@ -3,6 +3,8 @@
 
 //! Shared DC intra prediction math.
 
+use core::num::NonZeroU64;
+
 use fearless_simd::{Bytes as _, Simd, SimdBase, u8x16, u16x8, u16x16};
 
 use crate::error::{len_err, ovf};
@@ -51,10 +53,7 @@ pub(crate) fn validate_sample_type<T: ReconSample>(bit_depth: BitDepth) -> Resul
     if T::supports_bit_depth(bit_depth) {
         Ok(())
     } else {
-        Err(ReconError::SampleTypeUnsupportedBitDepth {
-            sample_type: T::TYPE_NAME,
-            bit_depth,
-        })
+        Err(crate::error::bad_depth::<T>(bit_depth))
     }
 }
 
@@ -312,10 +311,7 @@ pub(crate) fn validate_output_shape(
 ) -> Result<usize> {
     let width = size.width();
     if stride_samples < width {
-        return Err(ReconError::StrideTooSmall {
-            stride_samples,
-            storage_width: width,
-        });
+        return Err(crate::error::stride_err(stride_samples, width));
     }
     let required = (size.height() - 1)
         .checked_mul(stride_samples)
@@ -408,23 +404,20 @@ pub(crate) fn round2_u32(value: u32, shift: u8) -> u32 {
 
 /// AV2 §7.13.2.9 / §7.13.2.12 `resolve_divisor(D)`: returns `(shift, scale)` for `1/D ≈ scale / 2^shift`.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
+#[inline]
 pub fn resolve_divisor(den: u64) -> Result<(u8, u16)> {
-    if den == 0 {
-        return Err(ovf("intra DC divisor resolution"));
-    }
-    let bits = den.ilog2() as u8;
-    let frac = den - (1u64 << bits);
-    let idx = if bits > DIV_LUT_BITS {
-        let shift = bits - DIV_LUT_BITS;
-        ((frac + (1u64 << (shift - 1))) >> shift) as usize
-    } else {
-        (frac << (DIV_LUT_BITS - bits)) as usize
-    };
-    let scale = DIV_LUT
-        .get(idx)
-        .copied()
-        .ok_or(ovf("intra DC divisor lookup"))?;
-    Ok((bits + DIV_LUT_PREC_BITS, scale))
+    let den = NonZeroU64::new(den).ok_or(ovf("intra DC divisor resolution"))?;
+    Ok(reciprocal(den))
+}
+
+/// `resolve_divisor` of a nonzero `den`: the fraction below its top bit, rounded to seven bits, selects the scale.
+#[inline]
+pub(crate) fn reciprocal(den: NonZeroU64) -> (u8, u16) {
+    const FRACTION_SHIFT: u32 = u64::BITS - 1 - DIV_LUT_BITS as u32;
+    let fraction = (den.get() << den.leading_zeros()) & (u64::MAX >> 1);
+    let index = (fraction + (1 << (FRACTION_SHIFT - 1))) >> FRACTION_SHIFT;
+    let scale = DIV_LUT.get(index as usize).copied().unwrap_or_default();
+    (den.ilog2() as u8 + DIV_LUT_PREC_BITS, scale)
 }
 
 #[inline]

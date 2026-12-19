@@ -102,7 +102,7 @@ fn inter_ist_rd_streams_decode_to_the_encoder_recon_on_any_thread_count() {
             let params = Box::leak(Box::new(PresetParams {
                 inter_ist: true,
                 inter_ist_rd: rd,
-                ..*Preset::new(6).unwrap().params()
+                ..*crate::test_support::tool_row(6)
             }));
             let coder = IntraFrameCoder::with_preset(&config, params).unwrap();
             super::carry::planned_stream_of(&config, coder, super::panning_frame, qp)

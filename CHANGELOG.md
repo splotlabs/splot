@@ -2,6 +2,172 @@
 
 ## Unreleased
 
+## [0.15.0](https://github.com/splotlabs/splot/compare/v0.14.0...v0.15.0) - 2026-12-19
+
+### Added
+
+- *(decode)* record bounded wall times for coded frame tasks ([#2582](https://github.com/splotlabs/splot/pull/2582))
+
+### Fixed
+
+- *(parser)* frame raw input with one framer ([#2568](https://github.com/splotlabs/splot/pull/2568))
+
+### Other
+
+- *(mc)* route 2-wide blocks through the 4-wide kernels ([#2567](https://github.com/splotlabs/splot/pull/2567))
+- *(decode)* reuse the parent palette prediction across transforms ([#2577](https://github.com/splotlabs/splot/pull/2577))
+- *(decode)* limit segment prediction flags to live rows ([#2575](https://github.com/splotlabs/splot/pull/2575))
+- *(decode)* retain only collocated luma mode and FSC ([#2574](https://github.com/splotlabs/splot/pull/2574))
+- *(decode)* borrow resolved motion for row reference checks ([#2572](https://github.com/splotlabs/splot/pull/2572))
+- *(decode)* reuse the parent residual shape and narrow plane origins ([#2576](https://github.com/splotlabs/splot/pull/2576))
+- *(decode)* derive CDEF and Wiener-NS skips in one traversal ([#2573](https://github.com/splotlabs/splot/pull/2573))
+- *(decode)* share transform syntax storage in coefficient blocks ([#2571](https://github.com/splotlabs/splot/pull/2571))
+- *(decode)* retain compact keys and counts in contiguous motion banks ([#2569](https://github.com/splotlabs/splot/pull/2569))
+- *(decode)* reuse tile deblock records for coded luma ([#2565](https://github.com/splotlabs/splot/pull/2565))
+- *(decode)* narrow the remaining single-thread gap to dav2d ([#2536](https://github.com/splotlabs/splot/pull/2536))
+- *(decode)* narrow motion bank keys and ring positions ([#2564](https://github.com/splotlabs/splot/pull/2564))
+- *(decode)* fit two parsed transform units in 64 bytes ([#2563](https://github.com/splotlabs/splot/pull/2563))
+- *(decode)* keep compact Wiener unit filters and return their indices ([#2562](https://github.com/splotlabs/splot/pull/2562))
+- *(decode)* compact temporal projection targets and share source geometry ([#2561](https://github.com/splotlabs/splot/pull/2561))
+- *(decode)* use the first warp model for neighbour motion ([#2560](https://github.com/splotlabs/splot/pull/2560))
+- *(decode)* fit four deblock records in 64 bytes ([#2559](https://github.com/splotlabs/splot/pull/2559))
+- *(decode)* fit inter and IntraBC leaves in 128-byte slots ([#2556](https://github.com/splotlabs/splot/pull/2556))
+- *(decode)* fit Wiener restoration source blocks in 64 bytes ([#2558](https://github.com/splotlabs/splot/pull/2558))
+- *(decode)* keep temporal motion metadata on the field ([#2555](https://github.com/splotlabs/splot/pull/2555))
+- *(decode)* reuse inter slots for syntax and resolved motion ([#2552](https://github.com/splotlabs/splot/pull/2552))
+
+## [0.14.0](https://github.com/splotlabs/splot/compare/v0.13.0...v0.14.0) - 2026-12-18
+
+### Breaking changes in the Rust API
+
+- In `splot-core`, replace `facts.chroma_ac_deltas()` on `RefSlotFacts` with `[facts.delta_q_u_ac, facts.delta_q_v_ac]`.
+- In `splot-recon`, replace `PlaneSlice::readable_spans` with a checked slice of each requested row. In a function that returns `Option`, use `let end = x.checked_add(len)?` and `plane.readable_row(row)?.get(x..end)?`. Check the width even for an empty row list.
+- Replace `CurrentFrameSurface::write_u16_rect_with` with `write_rect_with`. Keep the source stride in samples. For a `u16` surface, pass the same slice. For a `u8` surface, convert the samples with `u8::try_from` and handle conversion errors before writing.
+
+### Added
+
+- *(encode)* retain complete prefixes for AV2 diagnostic reproducers ([#2550](https://github.com/splotlabs/splot/pull/2550))
+
+### Other
+
+- *(workspace)* add parser rules, deduplicate tests, and ratchet non-encode LOC below 150k ([#2531](https://github.com/splotlabs/splot/pull/2531))
+- *(decode)* reduce per-leaf work in dense intra frames ([#2548](https://github.com/splotlabs/splot/pull/2548))
+- *(decode)* compact reconstruction rows and reuse transform geometry ([#2545](https://github.com/splotlabs/splot/pull/2545))
+- *(decode)* compact intra residual planes and skip unused chroma setup ([#2542](https://github.com/splotlabs/splot/pull/2542))
+
+## [0.13.0](https://github.com/splotlabs/splot/compare/v0.12.0...v0.13.0) - 2026-12-18
+
+### Added
+
+- *(encode)* extract and verify complete units through a selected output ([#2541](https://github.com/splotlabs/splot/pull/2541))
+
+### Fixed
+
+- *(decode)* report damaged frames in serial decode order ([#2538](https://github.com/splotlabs/splot/pull/2538))
+- *(encode)* reject presets that can exhaust GOP reference slots ([#2540](https://github.com/splotlabs/splot/pull/2540))
+
+## [0.12.0](https://github.com/splotlabs/splot/compare/v0.11.0...v0.12.0) - 2026-12-18
+
+### Added
+
+- *(decode)* verify independent starts for read-only extraction plans ([#2535](https://github.com/splotlabs/splot/pull/2535))
+
+### Other
+
+- *(encode)* square quantization errors in signed AVX2 lanes ([#2533](https://github.com/splotlabs/splot/pull/2533))
+- *(encode)* select the first HME winner with AVX2 ([#2527](https://github.com/splotlabs/splot/pull/2527))
+- *(encode)* fold 8x8 SATD butterflies with AVX2 ([#2528](https://github.com/splotlabs/splot/pull/2528))
+- *(encode)* widen squared row differences with AVX2 ([#2524](https://github.com/splotlabs/splot/pull/2524))
+- *(encode)* normalize temporal filter sums with AVX2 ([#2522](https://github.com/splotlabs/splot/pull/2522))
+- *(encode)* restore quantizer signs with AVX2 ([#2521](https://github.com/splotlabs/splot/pull/2521))
+- *(recon)* saturate directional IDIF word lines on AVX2 ([#2534](https://github.com/splotlabs/splot/pull/2534))
+- *(recon)* interpolate directional word lines with AVX2 ([#2530](https://github.com/splotlabs/splot/pull/2530))
+- *(recon)* pair clamped RefineMV byte taps with AVX2 ([#2529](https://github.com/splotlabs/splot/pull/2529))
+
+## [0.11.0](https://github.com/splotlabs/splot/compare/v0.10.0...v0.11.0) - 2026-12-17
+
+### Added
+
+- *(decode)* map texture and mask inputs for atlas samples ([#2519](https://github.com/splotlabs/splot/pull/2519))
+
+### Fixed
+
+- *(decode)* settle reference entropy products and test feature gates ([#2516](https://github.com/splotlabs/splot/pull/2516))
+
+### Other
+
+- *(decode)* reduce BAWP template statistics together on AVX2 ([#2511](https://github.com/splotlabs/splot/pull/2511))
+- *(decode)* widen BAWP template products before reduction on NEON ([#2507](https://github.com/splotlabs/splot/pull/2507))
+- *(encode)* accumulate paired motion SADs with AVX2 ([#2520](https://github.com/splotlabs/splot/pull/2520))
+- *(encode)* extract paired CfL taps with AVX2 ([#2518](https://github.com/splotlabs/splot/pull/2518))
+- *(encode)* accumulate compound mask products with NEON ([#2515](https://github.com/splotlabs/splot/pull/2515))
+- *(encode)* round CCTX coefficients with NEON signed shifts ([#2513](https://github.com/splotlabs/splot/pull/2513))
+- *(encode)* align CfL taps with a single SIMD lane slide ([#2510](https://github.com/splotlabs/splot/pull/2510))
+- *(encode)* accumulate byte differences directly in the motion grid ([#2509](https://github.com/splotlabs/splot/pull/2509))
+- *(recon)* sum adjacent unsigned words directly on AVX2 ([#2517](https://github.com/splotlabs/splot/pull/2517))
+- *(recon)* clip word residual sums with AVX2 ([#2514](https://github.com/splotlabs/splot/pull/2514))
+- *(recon)* reduce the sample maximum directly on NEON ([#2512](https://github.com/splotlabs/splot/pull/2512))
+- *(recon)* share the two halves of the GDF rough filter ([#2506](https://github.com/splotlabs/splot/pull/2506))
+- *(recon)* sum adjacent sample pairs with NEON widening adds ([#2504](https://github.com/splotlabs/splot/pull/2504))
+
+## [0.10.0](https://github.com/splotlabs/splot/compare/v0.9.0...v0.10.0) - 2026-12-17
+
+### Added
+
+- *(parser)* add splot-parser with incremental temporal unit framing ([#2456](https://github.com/splotlabs/splot/pull/2456))
+- *(decode)* map nearest atlas samples to their inputs ([#2485](https://github.com/splotlabs/splot/pull/2485))
+- *(encode)* [**breaking**] identify packets and accept key frame requests ([#2461](https://github.com/splotlabs/splot/pull/2461))
+- *(validate)* add an incremental session and stream information ([#2460](https://github.com/splotlabs/splot/pull/2460))
+
+### Breaking Rust API changes and migration
+
+`splot-encode` and `splot-recon` callers must update the affected code.
+
+- In `splot-encode`, add `display_index` to `FrameStats` literals. Use the zero-based input index. A repeated PTS can identify several frames. `Packet::display_index` identifies the output. Use `Packet::random_access` to find independent starts. Request a closed-loop key frame with `SourceFrame::with_key_frame`.
+- In `splot-validate`, `splot_parser` now defines `EffectiveContentInterpretation`. The `splot_validate::EffectiveContentInterpretation` import remains available through a re-export.
+- In `splot-recon`, for `refinemv_search_windows_with`, supply two `SearchPlane` references, two start positions and a size in place of the old views and prediction parameters. Use `refinemv_area_sad_with` for both sample widths. The specialized `subpel_predict_12x12_bilinear_overlap_into_with` helper was removed.
+- Pass reference and destination pairs to `ext_warp_predict_block_with`. Use the block API for 4 × 4 units. `ext_warp_predict_unit_with` was removed. Include the borrow lifetime in `PreparedWarpPrediction<'_>` type annotations.
+- Use `cdef_gather_rows_with` in place of `cdef_gather_interior_rows`. Omit the border argument to `extend_plane_borders_slice`. The function uses the plane border constant.
+- Write the prediction to the destination before calling `InverseTransformAdd::add_with`. The public `add_onto_with`, `put_prediction_with`, `flat_residual` and `PlaneMut::add_block_residual_with` helpers were removed.
+
+The C header and ABI are unchanged.
+
+### Other
+
+- *(inspect)* read streams through splot-parser ([#2462](https://github.com/splotlabs/splot/pull/2462))
+- *(validate)* take payload and frame unit facts from splot-parser ([#2458](https://github.com/splotlabs/splot/pull/2458))
+- *(decode)* reduce T1 unified pipeline overhead and cross-arch hot-path cost ([#2429](https://github.com/splotlabs/splot/pull/2429))
+- *(decode)* deduplicate Annex D.5 atlas composition render across u8/u16 ([#2479](https://github.com/splotlabs/splot/pull/2479))
+- *(filters)* deduplicate WienerNS/LR stripe setup and GDF apply_stripe closure ([#2478](https://github.com/splotlabs/splot/pull/2478))
+- *(decode)* narrow the single-thread gap to dav2d ([#2433](https://github.com/splotlabs/splot/pull/2433))
+- *(decode)* deduplicate SplitFrame scheduler, RowReferenceGate, and scheduled inter parse/resolve ([#2477](https://github.com/splotlabs/splot/pull/2477))
+- *(decode)* deduplicate intra staged fallback, MRL IDIF, TIP batch records, blend, and reader unit assembly ([#2475](https://github.com/splotlabs/splot/pull/2475))
+- *(recon)* deduplicate loop restoration dispatch and dead cross-type kernels ([#2471](https://github.com/splotlabs/splot/pull/2471))
+- *(decode)* deduplicate compound_mask::blend_plane and filters::gdf::apply_stripe ([#2472](https://github.com/splotlabs/splot/pull/2472))
+- *(decode)* share the decoder's u16 code with the encoder ([#2434](https://github.com/splotlabs/splot/pull/2434))
+- *(encode)* reuse the residual across transform model trials ([#2500](https://github.com/splotlabs/splot/pull/2500))
+- *(encode)* reuse eight rows of hashes in intra-block copy search ([#2496](https://github.com/splotlabs/splot/pull/2496))
+- *(encode)* accumulate compound search terms in widening pairs ([#2495](https://github.com/splotlabs/splot/pull/2495))
+- *(encode)* accumulate squared errors with widening pair sums ([#2494](https://github.com/splotlabs/splot/pull/2494))
+- *(encode)* use pairwise maxima for the final SATD butterfly ([#2493](https://github.com/splotlabs/splot/pull/2493))
+- *(encode)* sum adjacent bytes directly in motion downscaling ([#2492](https://github.com/splotlabs/splot/pull/2492))
+- *(encode)* correct SIMD quantization with one level check ([#2490](https://github.com/splotlabs/splot/pull/2490))
+- *(encode)* deduplicate Levels::parse and parse_triple via dynamic element parser ([#2480](https://github.com/splotlabs/splot/pull/2480))
+- *(encode)* deduplicate preset::parse_field and parse_encoded_header_in_layers ([#2474](https://github.com/splotlabs/splot/pull/2474))
+- *(encode)* add diagonal and recursive symmetric SIMD forward transform ([#2430](https://github.com/splotlabs/splot/pull/2430))
+- *(recon)* mask NEON motion search costs after row accumulation ([#2499](https://github.com/splotlabs/splot/pull/2499))
+- *(recon)* saturate weighted predictions before clipping the sample range ([#2498](https://github.com/splotlabs/splot/pull/2498))
+- *(recon)* fold Wiener chroma center terms into NEON weights ([#2497](https://github.com/splotlabs/splot/pull/2497))
+- *(recon)* share four-column NEON byte motion filters ([#2489](https://github.com/splotlabs/splot/pull/2489))
+- *(recon)* share NEON word filters across horizontal tap counts ([#2482](https://github.com/splotlabs/splot/pull/2482))
+- *(recon)* deduplicate warp prediction over u8/u16 and cold blend_mask tail ([#2473](https://github.com/splotlabs/splot/pull/2473))
+- *(recon)* unify GDF window/sink types and deduplicate filter_run ([#2469](https://github.com/splotlabs/splot/pull/2469))
+- *(recon)* drop dead width-4 16-bit motion specializations and bilinear wrappers ([#2467](https://github.com/splotlabs/splot/pull/2467))
+- *(recon)* deduplicate portable subpel_mc across sample types and tap counts ([#2466](https://github.com/splotlabs/splot/pull/2466))
+- *(recon)* deduplicate single-block CDEF filter over sample type ([#2464](https://github.com/splotlabs/splot/pull/2464))
+- *(recon)* deduplicate inverse transform fallback and drop neon residual copy ([#2465](https://github.com/splotlabs/splot/pull/2465))
+- *(recon)* remove unused output types from the 8-bit motion kernels ([#2457](https://github.com/splotlabs/splot/pull/2457))
+
 ## [0.9.0](https://github.com/splotlabs/splot/compare/v0.8.0...v0.9.0) - 2026-12-15
 
 ### Added

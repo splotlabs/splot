@@ -6,8 +6,9 @@ use std::num::NonZeroU32;
 use super::*;
 use crate::test_support::{
     assert_same_samples, avm_decode_annexb, avm_decoder, decode_with_options, encode_base_layer,
+    wave_pattern_source,
 };
-use crate::{BitDepth, Config, PixelFormat, Preset, RateControlMode, SourceFrame};
+use crate::{BitDepth, Config, PixelFormat, Preset, RateControlMode};
 use splot_core::annexb::parse_annex_b_obus;
 use splot_core::headers::atlas_segment::{AtlasModeInfo, AtlasSegmentMode};
 use splot_core::headers::content_interpretation::ContentInterpretation;
@@ -22,35 +23,13 @@ use splot_decode::{
     ThreadCount,
 };
 
-fn pattern_source(cfg: &Config, index: u32, seed: u32) -> SourceFrame {
-    let max = cfg.bit_depth.max_sample() as f64;
-    let sizes = cfg.plane_sizes().unwrap();
-    let shift = f64::from(index) * 3.0 + f64::from(seed) * 7.0;
-    let planes = core::array::from_fn(|plane| {
-        let Some(&size) = sizes.get(plane) else {
-            return Vec::new();
-        };
-        let (w, h) = (size.width() as f64, size.height() as f64);
-        (0..size.height())
-            .flat_map(|y| (0..size.width()).map(move |x| (x as f64, y as f64)))
-            .map(|(x, y)| {
-                let u = (x + shift) / w;
-                let v = (y + shift * 0.5 + f64::from(seed)) / h;
-                let wave = 0.5
-                    + 0.25 * (u * core::f64::consts::TAU + plane as f64).sin()
-                    + 0.15 * (v * (1.5 * core::f64::consts::TAU) + f64::from(index) * 0.2).cos();
-                (wave.clamp(0.05, 0.95) * max).round() as u16
-            })
-            .collect()
-    });
-    SourceFrame::new(cfg, u64::from(index), planes).unwrap()
-}
-
 fn encode_stream(cfg: &Config, frames: u32, seed: u32) -> (Vec<u8>, Vec<Vec<u8>>) {
     let mut cfg = cfg.clone();
     cfg.threads = ThreadCount::from(1);
-    let (units, recons) =
-        encode_base_layer(&cfg, (0..frames).map(|i| pattern_source(&cfg, i, seed)));
+    let (units, recons) = encode_base_layer(
+        &cfg,
+        (0..frames).map(|i| wave_pattern_source(&cfg, i, seed)),
+    );
     (units.concat(), recons)
 }
 
@@ -1348,7 +1327,7 @@ fn inspect_frame_obu_preserves_inter_type_ref_count_and_distinct_counters() {
                     headers.save(s);
                 }
             }
-            t if is_frame_bearing(t) => {
+            t if t.is_frame_bearing() => {
                 inspect_frame_obu(&obu, 0, first, &mut headers, &mut ref_order).unwrap();
                 first = false;
             }

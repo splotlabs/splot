@@ -251,9 +251,19 @@ fn cfl(depth: BitDepth, source: &[u16], prediction: &[u16]) {
                 )
             },
         );
-        pair!(case, "encoder-cfl-downsample", initial, |kernel, dst| {
-            kernel.cfl_downsample(filters, black_box(rows), &mut dst[..n]);
-        });
+        let id = "encoder-cfl-downsample";
+        let implementation =
+            if cfg!(target_arch = "x86_64") && matches!(build_backend(), "avx2" | "avx512") {
+                Implementation::new(id, KernelSource::NativeSimd("avx2"))
+            } else {
+                id.into()
+            };
+        case.pair(
+            implementation.production(),
+            initial,
+            |dst| ScalarKernels.cfl_downsample(filters, black_box(rows), &mut dst[..n]),
+            |dst| kernels().cfl_downsample(filters, black_box(rows), &mut dst[..n]),
+        );
     }
 }
 
@@ -288,6 +298,14 @@ fn cfl_selection(depth: BitDepth) {
             |()| crate::cfl_filter::cfl_ds_filter(black_box(&frame)),
             |()| 1,
         );
+    }
+}
+
+fn hme_implementation(id: &str) -> Implementation<'_> {
+    if cfg!(target_arch = "x86_64") && matches!(build_backend(), "avx2" | "avx512") {
+        Implementation::new(id, KernelSource::NativeSimd("avx2"))
+    } else {
+        id.into()
     }
 }
 
@@ -368,7 +386,8 @@ fn motion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) {
                 )
             },
         );
-        pair!(case, "encoder-hme-grid-sad", initial, |kernel, dst| {
+        let implementation = hme_implementation("encoder-hme-grid-sad");
+        pair!(case, implementation, initial, |kernel, dst| {
             kernel.sad8x8_x4(
                 (black_box(src), stride),
                 (black_box(pred), pred_stride),
@@ -435,10 +454,15 @@ fn motion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) {
             ),
             || fingerprint(sads_bytes().chain(state_bytes())),
         );
-        pair!(case, "encoder-hme-keep-best", initial, |kernel, dst| {
-            restore(dst);
-            kernel.keep_best(black_box(&baseline_sads), mv, &mut dst[..16]);
-        });
+        pair!(
+            case,
+            hme_implementation("encoder-hme-keep-best"),
+            initial,
+            |kernel, dst| {
+                restore(dst);
+                kernel.keep_best(black_box(&baseline_sads), mv, &mut dst[..16]);
+            }
+        );
         case.restore_control(
             "restore-hme-winners",
             &format!(r#""grid":[4,4],"mixed_winners":{mixed}"#),

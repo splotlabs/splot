@@ -31,6 +31,12 @@ inter_structs! {
         next_filter_stripe: usize,
         spare_filters: Vec<crate::filters::wienerns_lr::recon::OwnedFilterJob<T>>,
     }
+    struct PreparedTileMeta {
+        geometry: Arc<TileGeometry>, unit_count: usize, units_per_row: usize,
+        quantizer: FrameQuantizerSnapshot, resolve_grids: Vec<NeighbourMvGrid>,
+        prepass_block_decoded: TileBlockDecodedState, bounds: splot_recon::PlaneRect,
+        resolve_states: Vec<TileResolveState>,
+    }
     struct ScheduledResolve {
         next: usize, submitted_batches: usize, pending_bounds: row_gate::RowReferenceBounds,
         grids: Vec<NeighbourMvGrid>, states: Vec<TileResolveState>,
@@ -73,7 +79,7 @@ inter_structs! {
         grids: Vec<NeighbourMvGrid>, resolve_states: Vec<TileResolveState>,
         batches: Vec<ReconBatch<T>>,
         filters: Vec<crate::filters::wienerns_lr::recon::OwnedFilterJob<T>>,
-        reference: Option<Arc<InterReferenceState<T>>>, initial_cdfs: Option<Arc<FrameCdfSubset>>,
+        reference: Option<Arc<InterReferenceState<T>>>, pub(crate) initial_cdfs: Option<Arc<FrameCdfSubset>>,
         carry: crate::filters::wienerns_lr::recon::StripeCarry<T>,
         pub(crate) recon_band: Option<CurrentFrameWorkspace<T>>,
         intra_prediction_scratch: splot_recon::IntraPredictionScratch<T>,
@@ -82,7 +88,6 @@ inter_structs! {
 
 impl<T: ReconSample> ScheduledTileWorkspace<T> {
     inter_fns! {
-        pub(crate) fn initial_cdfs(&mut self) -> &mut Option<Arc<FrameCdfSubset>> => &mut self.initial_cdfs;
         pub(crate) fn producer_storage_reusable(&mut self) -> bool =>
             self.initial_cdfs.as_mut().is_none_or(|c| Arc::get_mut(c).is_some())
                 && self.reference.as_mut().is_none_or(|r| Arc::get_mut(r).is_some());
@@ -181,7 +186,7 @@ impl<T: ReconSample> TileRecon<T> {
                         super::reset_tile_block_decoded(&mut commit.block_decoded, self.sequence.general.chroma_format_idc, &self.params, tile.mi_cols.end, tile.mi_rows.end)?;
                         commit.block_decoded_tile = Some(ready.row.tile);
                     }
-                    let motion_owed = ready.surface.is_none();
+                    let motion_owed = self.params.record_motion && ready.surface.is_none();
                     if let Some(surface) = ready.surface.take() {
                         if ready.surface_written {
                             let ws = commit.workspace.as_mut().ok_or_else(invalid_inter_tile_scheduling_state)?;
@@ -250,7 +255,6 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         pub(crate) fn resolve(&self, index: usize) -> Result<(Range<usize>, Option<usize>)> => {
             let projected_rows = self.temporal_plan.rows8(index);
             let final_band = index.saturating_add(1) == self.temporal_plan.len();
-            let context = self.recon.params.context(&self.recon.sequence, &self.recon.core, &self.recon.reference, self.recon.ref_frame_idx.as_slice());
             let row_gate = RowReferenceGate::new(&self.recon.reference, &self.recon.core, self.recon.ref_frame_idx.as_slice(), self.recon.info, &self.recon.temporal);
             self.materialize_rows();
             let band_trajectories = self.recon.temporal.acquire_band_trajectories(index);
@@ -265,18 +269,9 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
                     if !self.parse_failed() { awaiting = Some(resolve.next + 1); }
                     break;
                 };
-                let row = &mut ready.row;
-                if !final_band && row.superblocks.iter().filter_map(|sb| sb.origin[0].checked_add(self.recon.params.sb_h4)).any(|end4| end4.div_ceil(2) > projected_rows.end) {
+                if !resolve_row_in_band(&mut resolve, &mut ready.row, &self.recon.geometry, (&self.recon.sequence, &self.recon.core, &self.recon.params), &temporal_view, &row_gate, projected_rows.end, final_band)? {
                     break;
                 }
-                let ScheduledResolve { grids, states, .. } = &mut *resolve;
-                let (Some(grid), Some(state), Some(tile)) = (grids.get_mut(row.tile), states.get_mut(row.tile), self.recon.geometry.tiles.get(row.tile)) else {
-                    return Err(invalid_inter_tile_scheduling_state());
-                };
-                row.replay_flags(grid, frame_mv_precision(context.core)?)?;
-                state.resolve_unit(grid, &context, &temporal_view, row.superblocks.len(), row, tile.tile_offset)?;
-                resolve.pending_bounds.merge(row_gate.bounds_for_row(row));
-                resolve.next += 1;
                 if batch.range.end == resolve.next {
                     let bounds = core::mem::take(&mut resolve.pending_bounds);
                     batch.bounds.set(bounds).map_err(|_| invalid_inter_tile_scheduling_state())?;
@@ -297,20 +292,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
             &mut self, storage: crate::filters::deblock::OwnedDeblockRecords,
             quant_deltas: crate::filters::deblock::DeblockQuantDeltas, lossless_cells: Option<[Vec<bool>; 2]>,
         ) -> Result<()> => {
-            let Some(filter) = self.recon.core.deblocking_filter_params else { return Ok(()); };
-            let (sx, sy) = self.recon.sequence.general.chroma_format_idc.subsampling();
-            let mut deblock = crate::filters::deblock::FrameDeblock::prepare_owned(
-                storage, self.recon.params.mi_rows, self.recon.params.mi_cols, filter, self.recon.core.tile_info.clone(),
-                self.recon.sequence.filter.is_some_and(|f| f.disable_loopfilters_across_tiles),
-                quant_deltas, (usize::from(sx), usize::from(sy)),
-            );
-            if let Some(deblock) = deblock.as_mut() {
-                deblock.arm_streamed_facts().map_err(|e| crate::filters::wienerns_lr::recon::deblock_prepare_error(&e))?;
-                if let Some(cells) = lossless_cells {
-                    deblock.enable_lossless_grid(cells).map_err(|e| crate::filters::wienerns_lr::recon::deblock_prepare_error(&e))?;
-                }
-            }
-            self.frontier.get_mut().deblock = deblock;
+            self.frontier.get_mut().deblock = prepare_frame_deblock(&self.recon.sequence, &self.recon.core, &self.recon.params, storage, quant_deltas, lossless_cells)?;
             Ok(())
         };
         pub(in crate::prediction::inter::block) fn take_deblock_records(&self) -> Option<crate::filters::lossless::LosslessBlockGrid> => {
@@ -532,11 +514,49 @@ inter_fns! {
             (start..end).step_by(batch).map(move |first| first..first.saturating_add(batch).min(end))
         })
     };
+    #[expect(clippy::too_many_arguments)]
+    fn resolve_row_in_band(
+        resolve: &mut ScheduledResolve, row: &mut ReconRow, geometry: &TileGeometry,
+        (sequence, core, params): (&SequenceHeader, &FrameHeaderCore, &TileWalkParams), temporal_view: &TemporalMvView<'_>,
+        row_gate: &RowReferenceGate<'_>, projected_end: usize, final_band: bool,
+    ) -> Result<bool> => {
+        if !final_band && row.superblocks.iter().filter_map(|sb| sb.origin[0].checked_add(params.sb_h4)).any(|end4| end4.div_ceil(2) > projected_end) {
+            return Ok(false);
+        }
+        let ScheduledResolve { grids, states, .. } = resolve;
+        let (Some(grid), Some(state), Some(tile)) = (grids.get_mut(row.tile), states.get_mut(row.tile), geometry.tiles.get(row.tile)) else {
+            return Err(invalid_inter_tile_scheduling_state());
+        };
+        row.replay_flags(grid, params.frame_mv_precision())?;
+        state.resolve_unit(grid, (sequence, core, params), temporal_view, row.superblocks.len(), row, tile.tile_offset)?;
+        row_gate.include_row(row, &mut resolve.pending_bounds);
+        resolve.next += 1;
+        Ok(true)
+    };
+    fn prepare_frame_deblock(
+        sequence: &SequenceHeader, core: &FrameHeaderCore, params: &TileWalkParams,
+        storage: crate::filters::deblock::OwnedDeblockRecords,
+        quant_deltas: crate::filters::deblock::DeblockQuantDeltas, lossless_cells: Option<[Vec<bool>; 2]>,
+    ) -> Result<Option<crate::filters::deblock::FrameDeblock>> => {
+        let Some(filter) = core.deblocking_filter_params else { return Ok(None); };
+        let (sx, sy) = sequence.general.chroma_format_idc.subsampling();
+        let mut deblock = crate::filters::deblock::FrameDeblock::prepare_owned(
+            storage, params.mi_rows, params.mi_cols, filter, core.tile_info.clone(),
+            sequence.filter.is_some_and(|f| f.disable_loopfilters_across_tiles),
+            quant_deltas, (usize::from(sx), usize::from(sy)),
+        );
+        if let Some(deblock) = deblock.as_mut() {
+            deblock.arm_streamed_facts().map_err(|e| crate::filters::wienerns_lr::recon::deblock_prepare_error(&e))?;
+            if let Some(cells) = lossless_cells {
+                deblock.enable_lossless_grid(cells).map_err(|e| crate::filters::wienerns_lr::recon::deblock_prepare_error(&e))?;
+            }
+        }
+        Ok(deblock)
+    };
     fn prepare_scheduled_motion(
-        reusable: &mut ScheduledTileWorkspace<impl ReconSample>, tiles: &[GeometryTile], sb_h4: usize,
+        grids: &mut Vec<NeighbourMvGrid>, tiles: &[GeometryTile], sb_h4: usize,
         motion_field: TemporalMotionField, units: usize, units_per_row: usize, motion_handle: &MotionFieldHandle,
     ) -> Result<Vec<NeighbourMvGrid>> => {
-        let grids = &mut reusable.grids;
         grids.truncate(tiles.len());
         grids.try_reserve(tiles.len() - grids.len()).map_err(|_| inter_allocation!("inter admission MV grids"))?;
         grids.resize_with(tiles.len(), NeighbourMvGrid::default);
@@ -548,6 +568,31 @@ inter_fns! {
         Ok(core::mem::take(grids))
     };
     #[expect(clippy::too_many_arguments)]
+    fn prepare_scheduled_tile_meta(
+        grids: &mut Vec<NeighbourMvGrid>, states: &mut Vec<TileResolveState>,
+        params: &TileWalkParams, sequence: &SequenceHeader, core: &FrameHeaderCore,
+        info: splot_recon::DecodedFrameInfo, motion_field: TemporalMotionField,
+        motion_handle: &MotionFieldHandle, parse_progress: &super::ParseProgress,
+    ) -> Result<PreparedTileMeta> => {
+        let geometry = parse_progress.geometry().ok_or_else(invalid_inter_tile_scheduling_state)?;
+        let unit_count = geometry.unit_count;
+        let quantizer = FrameQuantizerSnapshot::capture();
+        let units_per_row = geometry.mi_cols.end.min(params.mi_cols).saturating_sub(geometry.mi_cols.start).div_ceil(params.sb_h4);
+        let resolve_grids = prepare_scheduled_motion(grids, &geometry.tiles, params.sb_h4, motion_field, unit_count.saturating_sub(1), units_per_row, motion_handle)?;
+        if unit_count == 0 { return Err(invalid_inter_tile_scheduling_state()); }
+        let mut prepass_block_decoded = TileBlockDecodedState::default();
+        super::reset_tile_block_decoded(&mut prepass_block_decoded, sequence.general.chroma_format_idc, params, geometry.mi_cols.end, geometry.mi_rows.end)?;
+        let bounds = super::luma_rect(&geometry.mi_rows, &geometry.mi_cols, info.storage_luma_size())?;
+        let mut resolve_states = core::mem::take(states);
+        resolve_states.truncate(geometry.tiles.len());
+        resolve_states.try_reserve(geometry.tiles.len() - resolve_states.len()).map_err(|_| inter_allocation!("inter admission resolve banks"))?;
+        resolve_states.resize_with(geometry.tiles.len(), TileResolveState::default);
+        for (state, tg) in resolve_states.iter_mut().zip(&geometry.tiles) {
+            state.reset_for_tile(sequence, core, tg.mi_rows.clone(), tg.mi_cols.clone(), params.sb_h4);
+        }
+        Ok(PreparedTileMeta { geometry, unit_count, units_per_row, quantizer, resolve_grids, prepass_block_decoded, bounds, resolve_states })
+    };
+    #[expect(clippy::too_many_arguments)]
     pub(in crate::prediction::inter::block) fn prepare_scheduled_tile[T: ReconSample](
         reusable: &mut ScheduledTileWorkspace<T>, workers: Arc<InterReconScratchPool<T>>,
         params: TileWalkParams, sequence: Arc<SequenceHeader>, core: Arc<FrameHeaderCore>,
@@ -557,24 +602,10 @@ inter_fns! {
         temporal_plan: TemporalBandPlan, parse_progress: Arc<super::ParseProgress>,
     ) -> Result<ScheduledTileRecon<T>> => {
         let (info, kernels) = (progress.info(), progress.kernels());
-        let geometry = parse_progress.geometry().ok_or_else(invalid_inter_tile_scheduling_state)?;
-        let unit_count = geometry.unit_count;
-        let quantizer = FrameQuantizerSnapshot::capture();
-        let units_per_row = geometry.mi_cols.end.min(params.mi_cols).saturating_sub(geometry.mi_cols.start).div_ceil(params.sb_h4);
-        let resolve_grids = prepare_scheduled_motion(reusable, &geometry.tiles, params.sb_h4, motion_field, unit_count.saturating_sub(1), units_per_row, &motion_handle)?;
-        if unit_count == 0 { return Err(invalid_inter_tile_scheduling_state()); }
-        let mut prepass_block_decoded = TileBlockDecodedState::default();
-        super::reset_tile_block_decoded(&mut prepass_block_decoded, sequence.general.chroma_format_idc, &params, geometry.mi_cols.end, geometry.mi_rows.end)?;
+        let PreparedTileMeta { geometry, unit_count, units_per_row, quantizer, resolve_grids, prepass_block_decoded, bounds, resolve_states } =
+            prepare_scheduled_tile_meta(&mut reusable.grids, &mut reusable.resolve_states, &params, &sequence, &core, info, motion_field, &motion_handle, &parse_progress)?;
         let mut batches = core::mem::take(&mut reusable.batches);
         let batch_count = reset_batches(&mut batches, superblock_row_batches(unit_count, units_per_row, recon_batch_units(units_per_row, workers.workers.len())))?;
-        let bounds = super::luma_rect(&geometry.mi_rows, &geometry.mi_cols, info.storage_luma_size())?;
-        let mut resolve_states = core::mem::take(&mut reusable.resolve_states);
-        resolve_states.truncate(geometry.tiles.len());
-        resolve_states.try_reserve(geometry.tiles.len() - resolve_states.len()).map_err(|_| inter_allocation!("inter admission resolve banks"))?;
-        resolve_states.resize_with(geometry.tiles.len(), TileResolveState::default);
-        for (state, tg) in resolve_states.iter_mut().zip(&geometry.tiles) {
-            state.reset_for_tile(&sequence, &core, tg.mi_rows.clone(), tg.mi_cols.clone(), params.sb_h4);
-        }
         let mut sealed = progress.frontier_rows().ok_or_else(invalid_inter_tile_scheduling_state)?;
         let (workspace, lent) = if super::super::global_intrabc_enabled(core.intrabc) {
             (Some(workspace.ok_or_else(invalid_inter_tile_scheduling_state)?), false)
@@ -732,7 +763,7 @@ mod tests {
                 let mh = super::MotionFieldHandle::pending_with_layout(field.layout());
                 mh.publish_metadata(field.metadata());
                 let obs = mh.clone();
-                let res = super::prepare_scheduled_motion(&mut super::ScheduledTileWorkspace::<u8>::default(), &[super::GeometryTile { tile_offset: super::ByteOffset::new(0), mi_rows: rr, mi_cols: rc }], 16, field, 0, 1, &mh);
+                let res = super::prepare_scheduled_motion(&mut Vec::new(), &[super::GeometryTile { tile_offset: super::ByteOffset::new(0), mi_rows: rr, mi_cols: rc }], 16, field, 0, 1, &mh);
                 if bad {
                     assert!(matches!(res, Err(crate::DecodeError::HeaderState { source: crate::DecodeHeaderStateError::InvalidInterTileConstructionState })) && obs.band(0).is_none() && obs.field().is_none());
                 } else {
@@ -767,7 +798,7 @@ mod tests {
             let temporal = super::TemporalMvContext::empty();
             let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)?.backend();
             let (mut scratch, mut block_decoded, mut exp_ord, mut dec_any) = (super::deferred_recon::InterReconScratch::<u8>::default(), super::TileBlockDecodedState::default(), 0, true);
-            let shared = super::deferred_recon::ReconShared::new(splot_core::span::ByteOffset::new(0), &temporal, &empty_ref, (&[], &ref_facts), &sequence, &core, 16, 16, 0, false, false, splot_recon::BitDepth::Eight);
+            let shared = super::deferred_recon::ReconShared::new(splot_core::span::ByteOffset::new(0), &temporal, &empty_ref, (&[], &ref_facts), &sequence, &core, false, false, splot_recon::BitDepth::Eight);
             assert!(super::pixel_commit::replay_recon_row::<u8, false>(backend, &mut super::ReconRow::default(), &mut exp_ord, &mut dec_any, true, &mut scratch, None, &mut block_decoded, &shared).is_ok() && exp_ord == 1);
             let mut nonempty = super::ReconRow { ordinal: 1, superblocks: vec![super::ReconSuperblock { origin: [0, 0], entries: 0..0, allow_extra_ibc_range: false, bru_inactive: false }], ..Default::default() };
             let res = super::pixel_commit::replay_recon_row::<u8, false>(backend, &mut nonempty, &mut exp_ord, &mut dec_any, true, &mut scratch, None, &mut block_decoded, &shared);

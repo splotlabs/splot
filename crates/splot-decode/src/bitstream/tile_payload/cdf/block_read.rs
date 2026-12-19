@@ -197,13 +197,13 @@ impl TileCdfSubset {
     ) -> Result<u8, BlockSymbolTraceReadError> {
         let rows = &mut self.rows.block;
         let sym = match palette_size {
-            2 => read_row(symbols, row_at(rows.palette_size_2_y_color(), ctx)),
-            3 => read_row(symbols, row_at(rows.palette_size_3_y_color(), ctx)),
-            4 => read_row(symbols, row_at(rows.palette_size_4_y_color(), ctx)),
-            5 => read_row(symbols, row_at(rows.palette_size_5_y_color(), ctx)),
-            6 => read_row(symbols, row_at(rows.palette_size_6_y_color(), ctx)),
-            7 => read_row(symbols, row_at(rows.palette_size_7_y_color(), ctx)),
-            8 => read_row(symbols, row_at(rows.palette_size_8_y_color(), ctx)),
+            2 => symbols.read_trusted(row_at(rows.palette_size_2_y_color(), ctx)),
+            3 => symbols.read_trusted(row_at(rows.palette_size_3_y_color(), ctx)),
+            4 => symbols.read_trusted(row_at(rows.palette_size_4_y_color(), ctx)),
+            5 => symbols.read_trusted(row_at(rows.palette_size_5_y_color(), ctx)),
+            6 => symbols.read_trusted(row_at(rows.palette_size_6_y_color(), ctx)),
+            7 => symbols.read_trusted(row_at(rows.palette_size_7_y_color(), ctx)),
+            8 => symbols.read_trusted(row_at(rows.palette_size_8_y_color(), ctx)),
             _ => {
                 let sel = TileCdfSelector::PaletteYColorIndex { palette_size, ctx };
                 return self.read_block_symbol_trace(sel, symbols).map(Symbol::get);
@@ -253,8 +253,7 @@ fn annotate_symbol(symbols: &SymbolDecoder<'_>, selector: TileCdfSelector) {
 }
 
 /// Trusted read of a decoder-owned row in the tile's update mode.
-#[expect(clippy::inline_always, reason = "measured: per-block symbol read")]
-#[inline(always)]
+#[inline(never)]
 pub(crate) fn read_row<const L: usize>(
     symbols: &mut SymbolDecoder<'_>,
     row: &mut [u16; L],

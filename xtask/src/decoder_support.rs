@@ -11,8 +11,8 @@ use anyhow::Result;
 use serde::Deserialize;
 
 use crate::util::{
-    count_by, fail_if_nonempty, is_valid_feature_id, is_windows_absolute_path, load_toml,
-    md_escape, md_list_cell as list_cell, write_report,
+    count_by, fail_if_nonempty, has_word, is_valid_feature_id, load_toml, local_abs_path,
+    looks_abs, md_count_table, md_escape, md_join_or, path_fragments, write_report,
 };
 
 const MATRIX_PATH: &str = "docs/DECODER-SUPPORT-MATRIX.toml";
@@ -27,19 +27,23 @@ pub(crate) enum DecoderSupportFormat {
     Markdown,
 }
 
-pub(crate) fn run_decoder_support(
-    root: &Path,
-    format: DecoderSupportFormat,
-    output: Option<PathBuf>,
-) -> Result<()> {
+#[derive(clap::Args, Debug)]
+pub(crate) struct SupportOptions {
+    #[arg(long, value_enum, default_value_t = DecoderSupportFormat::Markdown)]
+    pub(crate) format: DecoderSupportFormat,
+    #[arg(long)]
+    pub(crate) output: Option<PathBuf>,
+}
+
+pub(crate) fn run_decoder_support(root: &Path, opts: &SupportOptions) -> Result<()> {
     let m: Matrix = load_toml(&root.join(MATRIX_PATH))?;
     validate_matrix(&m)?;
-    let rendered = match format {
+    let rendered = match opts.format {
         DecoderSupportFormat::Markdown => render_markdown(&m),
     };
     write_report(
         &rendered,
-        output,
+        opts.output.as_deref(),
         format_args!("decoder-support: wrote {} row(s) to", m.row.len()),
     )
 }
@@ -105,20 +109,30 @@ fn validate_matrix(m: &Matrix) -> Result<()> {
             r.id.as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .map_or_else(|| format!("row {}", idx + 1), |s| format!("row `{s}`"));
-        for (f, v, allow_empty) in [
-            ("id", &r.id, false),
-            ("name", &r.name, false),
-            ("feature_id", &r.feature_id, true),
-            ("parser_source", &r.parser_source, false),
-            ("decode_module", &r.decode_module, false),
-            ("tier", &r.tier, false),
-            ("status", &r.status, false),
-            ("notes", &r.notes, false),
+        for (f, v, allow_empty, chk_path) in [
+            ("id", &r.id, false, false),
+            ("name", &r.name, false, true),
+            ("feature_id", &r.feature_id, true, false),
+            ("parser_source", &r.parser_source, false, true),
+            ("decode_module", &r.decode_module, false, true),
+            ("tier", &r.tier, false, true),
+            ("status", &r.status, false, false),
+            ("notes", &r.notes, false, true),
         ] {
-            match v.as_deref() {
-                Some(s) if allow_empty || !s.trim().is_empty() => {}
-                Some(_) => probs.push(format!("{lbl}: `{f}` must not be empty")),
-                None => probs.push(format!("{lbl}: missing `{f}`")),
+            let Some(s) = v.as_deref() else {
+                probs.push(format!("{lbl}: missing `{f}`"));
+                continue;
+            };
+            if !allow_empty && s.trim().is_empty() {
+                probs.push(format!("{lbl}: `{f}` must not be empty"));
+            }
+            if chk_path {
+                if let Some(p) = local_abs_path(s) {
+                    probs.push(format!("{lbl}: {f} contains local absolute path `{p}`"));
+                }
+                if let Some(p) = path_fragments(s).find(|x| looks_abs(x) && mentions_ext(x)) {
+                    probs.push(format!("{lbl}: {f} mentions reference decoder path `{p}`"));
+                }
             }
         }
         if let Some(id) = r.id.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -140,7 +154,7 @@ fn validate_matrix(m: &Matrix) -> Result<()> {
             probs.push(format!("{lbl}: invalid feature_id `{fid}`"));
         }
         if let Some(st) = r.status.as_deref().filter(|s| !s.trim().is_empty()) {
-            if !STATUSES.split(' ').any(|x| x == st) {
+            if !has_word(STATUSES, st) {
                 probs.push(format!("{lbl}: invalid status `{st}`"));
             }
             if st == "supported"
@@ -152,68 +166,43 @@ fn validate_matrix(m: &Matrix) -> Result<()> {
                 ));
             }
         }
-        for (f, opt) in [
-            ("spec_sections", &r.spec_sections),
-            ("self_contained_tests", &r.self_contained_tests),
-            ("diagnostics", &r.diagnostics),
-            ("local_reference_evidence", &r.local_reference_evidence),
-        ] {
-            if opt.is_none() {
-                probs.push(format!("{lbl}: missing `{f}`"));
-            }
-        }
-        for (f, vals, chk_ext) in [
+        for (f, opt, chk_ext) in [
+            ("spec_sections", r.spec_sections.as_deref(), false),
             (
-                "tests",
-                r.self_contained_tests.as_deref().unwrap_or(&[]),
+                "self_contained_tests",
+                r.self_contained_tests.as_deref(),
                 true,
             ),
-            ("fixtures", r.fixtures.as_slice(), true),
-            (
-                "spec_sections",
-                r.spec_sections.as_deref().unwrap_or(&[]),
-                false,
-            ),
-            (
-                "diagnostics",
-                r.diagnostics.as_deref().unwrap_or(&[]),
-                false,
-            ),
+            ("fixtures", Some(r.fixtures.as_slice()), true),
+            ("diagnostics", r.diagnostics.as_deref(), false),
             (
                 "local_reference_evidence",
-                r.local_reference_evidence.as_deref().unwrap_or(&[]),
+                r.local_reference_evidence.as_deref(),
                 false,
             ),
         ] {
+            let Some(vals) = opt else {
+                probs.push(format!("{lbl}: missing `{f}`"));
+                continue;
+            };
+            let fl = if f == "self_contained_tests" {
+                "tests"
+            } else {
+                f
+            };
             for (i, val) in vals.iter().enumerate() {
                 if val.trim().is_empty() {
-                    probs.push(format!("{lbl}: `{f}` entry {} must not be empty", i + 1));
+                    probs.push(format!("{lbl}: `{fl}` entry {} must not be empty", i + 1));
                 }
                 if let Some(p) = local_abs_path(val) {
                     probs.push(format!(
-                        "{lbl}: {f} `{val}` contains local absolute path `{p}`"
+                        "{lbl}: {fl} `{val}` contains local absolute path `{p}`"
                     ));
                 }
                 if chk_ext && mentions_ext(val) {
                     probs.push(format!(
-                        "{lbl}: {f} `{val}` must not require an external decoder"
+                        "{lbl}: {fl} `{val}` must not require an external decoder"
                     ));
-                }
-            }
-        }
-        for (f, opt) in [
-            ("name", &r.name),
-            ("parser_source", &r.parser_source),
-            ("decode_module", &r.decode_module),
-            ("tier", &r.tier),
-            ("notes", &r.notes),
-        ] {
-            if let Some(val) = opt.as_deref() {
-                if let Some(p) = local_abs_path(val) {
-                    probs.push(format!("{lbl}: {f} contains local absolute path `{p}`"));
-                }
-                if let Some(p) = path_fragments(val).find(|x| looks_abs(x) && mentions_ext(x)) {
-                    probs.push(format!("{lbl}: {f} mentions reference decoder path `{p}`"));
                 }
             }
         }
@@ -228,22 +217,34 @@ fn validate_matrix(m: &Matrix) -> Result<()> {
     )
 }
 
+fn opt_str(o: Option<&String>) -> &str {
+    o.map_or("", String::as_str)
+}
+
 fn render_markdown(m: &Matrix) -> String {
     let rev = m.last_reviewed.as_deref().unwrap_or("unknown");
     let mut out = format!(
         "# Decoder Support Status\n\nGenerated from `{MATRIX_PATH}` by `cargo xtask decoder-support --format markdown`. Do not edit by hand.\n\n\
-         Matrix version {VERSION}. Last reviewed {rev}. {} row(s).\n\n## Status Counts\n\n| Status | Rows |\n|---|---:|\n",
+         Matrix version {VERSION}. Last reviewed {rev}. {} row(s).\n",
         m.row.len()
     );
     let counts = count_by(&m.row, |r| r.status.as_deref().unwrap_or(""));
-    for st in STATUSES.split(' ') {
-        let _ = writeln!(out, "| `{st}` | {} |", counts.get(st).unwrap_or(&0));
-    }
-    out.push_str("\n## Tier Counts\n\n| Tier | Rows |\n|---|---:|\n");
-    for (tier, count) in count_by(&m.row, |r| r.tier.as_deref().unwrap_or("")) {
-        let _ = writeln!(out, "| `{}` | {count} |", md_escape(tier));
-    }
+    md_count_table(
+        &mut out,
+        "\n## Status Counts\n\n| Status | Rows |\n|---|---:|\n",
+        STATUSES
+            .split(' ')
+            .map(|st| (format!("`{st}`"), counts.get(st).copied().unwrap_or(0))),
+    );
+    md_count_table(
+        &mut out,
+        "\n## Tier Counts\n\n| Tier | Rows |\n|---|---:|\n",
+        count_by(&m.row, |r| r.tier.as_deref().unwrap_or(""))
+            .into_iter()
+            .map(|(t, c)| (format!("`{}`", md_escape(t)), c)),
+    );
     out.push_str("\n## Rows\n\n| ID | Name | Feature | Tier | Status | Spec Sections | Tests | Diagnostics | Local Evidence | Module |\n|---|---|---|---|---|---|---|---|---|---|\n");
+    let cell = |v: &[String]| md_join_or(v, "<br>", "none", true);
     for r in &m.row {
         let tests: Vec<String> = r
             .self_contained_tests
@@ -253,7 +254,7 @@ fn render_markdown(m: &Matrix) -> String {
             .cloned()
             .chain(r.fixtures.iter().map(|f| format!("fixture: {f}")))
             .collect();
-        let fid = r.feature_id.as_deref().unwrap_or("");
+        let fid = opt_str(r.feature_id.as_ref());
         let feat = if fid.is_empty() {
             "none".into()
         } else {
@@ -262,15 +263,15 @@ fn render_markdown(m: &Matrix) -> String {
         let _ = writeln!(
             out,
             "| `{}` | {} | {feat} | `{}` | `{}` | {} | {} | {} | {} | `{}` |",
-            md_escape(r.id.as_deref().unwrap_or("")),
-            md_escape(r.name.as_deref().unwrap_or("")),
-            md_escape(r.tier.as_deref().unwrap_or("")),
-            r.status.as_deref().unwrap_or(""),
-            list_cell(r.spec_sections.as_deref().unwrap_or(&[])),
-            list_cell(&tests),
-            list_cell(r.diagnostics.as_deref().unwrap_or(&[])),
-            list_cell(r.local_reference_evidence.as_deref().unwrap_or(&[])),
-            md_escape(r.decode_module.as_deref().unwrap_or(""))
+            md_escape(opt_str(r.id.as_ref())),
+            md_escape(opt_str(r.name.as_ref())),
+            md_escape(opt_str(r.tier.as_ref())),
+            opt_str(r.status.as_ref()),
+            cell(r.spec_sections.as_deref().unwrap_or(&[])),
+            cell(&tests),
+            cell(r.diagnostics.as_deref().unwrap_or(&[])),
+            cell(r.local_reference_evidence.as_deref().unwrap_or(&[])),
+            md_escape(opt_str(r.decode_module.as_ref()))
         );
     }
     out
@@ -279,21 +280,6 @@ fn render_markdown(m: &Matrix) -> String {
 fn mentions_ext(v: &str) -> bool {
     let low = v.to_ascii_lowercase();
     EXT_TOKENS.split(' ').any(|t| low.contains(t))
-}
-
-fn local_abs_path(v: &str) -> Option<&str> {
-    path_fragments(v).find(|f| f.starts_with("file://") || looks_abs(f))
-}
-
-fn path_fragments(v: &str) -> impl Iterator<Item = &str> {
-    v.split(|c: char| c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '(' | ')' | '<' | '>'))
-        .map(|t| t.trim_matches([',', ';', ':', '.']))
-        .filter(|t| !t.is_empty())
-        .flat_map(|t| std::iter::once(t).chain(t.split('=').skip(1).filter(|f| !f.is_empty())))
-}
-
-fn looks_abs(t: &str) -> bool {
-    !t.contains("://") && (t.starts_with('/') || t.starts_with("~/") || is_windows_absolute_path(t))
 }
 
 #[cfg(test)]

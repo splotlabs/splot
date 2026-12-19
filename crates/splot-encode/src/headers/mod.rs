@@ -107,8 +107,85 @@ pub fn encode_padding_obu_in_xlayer(
 #[cfg(test)]
 mod tests {
     use splot_core::annexb::parse_annex_b_obus_partial;
+    use splot_core::headers::frame::{FrameType, RefSlotFacts, RefSlotState, ReferenceHeaderState};
 
     use super::*;
+
+    pub(super) struct TestRefSlots {
+        pub(super) valid: [bool; 8],
+        pub(super) hints: [u32; 8],
+        pub(super) widths: [u32; 8],
+        pub(super) heights: [u32; 8],
+        pub(super) base_q: [u32; 8],
+        pub(super) shown: [bool; 8],
+        pub(super) hidden: [bool; 8],
+        pub(super) counters: [u32; 8],
+        pub(super) is_inter: [bool; 8],
+        pub(super) long_term: [Option<u32>; 8],
+    }
+
+    impl TestRefSlots {
+        pub(super) fn empty(base_q: u32) -> Self {
+            Self {
+                valid: [false; 8],
+                hints: [0; 8],
+                widths: [0; 8],
+                heights: [0; 8],
+                base_q: [base_q; 8],
+                shown: [true; 8],
+                hidden: [false; 8],
+                counters: [0; 8],
+                is_inter: [false; 8],
+                long_term: [None; 8],
+            }
+        }
+
+        pub(super) fn after_key(width: u32, height: u32, hint: u32) -> Self {
+            let mut s = Self::empty(60);
+            s.valid[0] = true;
+            s.hints = [hint; 8];
+            s.widths = [width; 8];
+            s.heights = [height; 8];
+            s
+        }
+
+        pub(super) fn set(
+            &mut self,
+            slot: usize,
+            hint: u32,
+            width: u32,
+            height: u32,
+            counter: u32,
+        ) {
+            self.valid[slot] = true;
+            self.hints[slot] = hint;
+            self.widths[slot] = width;
+            self.heights[slot] = height;
+            self.counters[slot] = counter;
+        }
+
+        pub(super) fn view(&self) -> ReferenceHeaderState {
+            let mut state = ReferenceHeaderState::empty(8);
+            for i in 0..8 {
+                state.counters[i] = self.counters[i];
+                if self.valid[i] {
+                    let mut facts =
+                        RefSlotFacts::minimal(self.widths[i], self.heights[i], self.hints[i]);
+                    facts.base_q_idx = self.base_q[i];
+                    facts.implicit_output_frame = self.hidden[i];
+                    facts.immediate_output_frame = self.shown[i];
+                    facts.frame_type = if self.is_inter[i] {
+                        FrameType::Inter
+                    } else {
+                        FrameType::Key
+                    };
+                    facts.long_term_id = self.long_term[i];
+                    state.slots[i] = RefSlotState::Valid(facts);
+                }
+            }
+            state
+        }
+    }
 
     #[test]
     fn encode_temporal_delimiter_obu_round_trips() {

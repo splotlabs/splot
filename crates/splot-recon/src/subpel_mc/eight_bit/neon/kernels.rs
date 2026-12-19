@@ -4,14 +4,14 @@
 //! The kernels of one horizontal-sum form, defined by `kernels` in `super::mla`, `super::sdot` and `super::usdot`. A shape without a horizontal pass is the one of `super::mla` in every form.
 
 macro_rules! kernels {
-    ($features:literal) => {
+    ($features:literal, $four:ident $(, $pair:ident)?) => {
         #[inline]
         #[target_feature(enable = $features)]
         pub(super) fn strips<O: ByteOut>(t: Neon, block: &Block<'_, u8>, out: &mut O) {
             let (h, v) = (pairs(block.horizontal), pairs(block.vertical));
             let key = 5 * h.div_ceil(2) + v;
             if block.w == 4 {
-                pair_shapes!(key, pair_block::<O>(t, block, out));
+                pair_shapes!((h.div_ceil(2), v), $four, O, (t, block, out), [0, 1, 2, 3, 4]);
                 return;
             }
             let sixteen = block.w.is_multiple_of(16) && (h == 0 || v == 0);
@@ -99,13 +99,14 @@ macro_rules! kernels {
             crate::subpel_mc::rows::strips::<u8, _, _, O, V>(block, out, (N, reach), zero, line, vertical, emit);
         }
 
+        $(
         /// A 4-column `block` whose passes have `H` and `V` tap pairs, two rows
         /// per vector: the horizontal sums or samples of each window row pair
         /// in a register ring, whose last pair repeats the last window row,
         /// which no tap weighs.
         #[inline(never)]
         #[target_feature(enable = $features)]
-        pub(super) fn pair_block<const H: usize, const V: usize, O: ByteOut>(
+        pub(super) fn $pair<const H: usize, const V: usize, O: ByteOut>(
             t: Neon,
             block: &Block<'_, u8>,
             out: &mut O,
@@ -167,7 +168,7 @@ macro_rules! kernels {
                 }
             };
             crate::subpel_mc::rows::pairs::<u8, _, _, O, V>(block, out, 8, vdupq_n_s16(0), line, vertical, emit);
-        }
+        })?
 
         /// Stores the COMPOUND_AVERAGE of a 4x4 or 8x8 [`is_cell`] pair
         /// predicted in registers into `output`.
@@ -183,7 +184,7 @@ macro_rules! kernels {
             if blocks[0].w == 8 {
                 store_cell(t, cell_of::<8>(t, blocks[0]), cell_of::<8>(t, blocks[1]), forward, output, stride);
             } else {
-                store_cell(t, cell_of::<4>(t, blocks[0]), cell_of::<4>(t, blocks[1]), forward, output, stride);
+                store_cell(t, super::$four::cell_of::<4>(t, blocks[0]), super::$four::cell_of::<4>(t, blocks[1]), forward, output, stride);
             }
         }
 
@@ -211,7 +212,7 @@ macro_rules! kernels {
         #[inline(never)]
         #[target_feature(enable = $features)]
         pub(super) fn run_program<const W: usize>(t: Neon, program: Program<'_, '_>) -> Written {
-            let Program { mut planes, geometry, filter, cells, forward } = program;
+            let Program { mut planes, geometry, filter, frame, cells, forward } = program;
             let mut written = [[0u64; 4]; 2];
             let place = |(start, bounds): CellPlacement, geometry: Geometry| {
                 let window = Window::of_filters([filter; 2], W, W, start);
@@ -219,9 +220,10 @@ macro_rules! kernels {
                 let base = window.origin(geometry, bounds).filter(|_| is_cell(W, W, horizontal, vertical))?;
                 Some((base, horizontal, vertical))
             };
-            for (index, &([row, col], placements)) in cells.iter().enumerate() {
+            for (index, &([row, col], ref placements)) in cells.iter().enumerate() {
+                let alone = alone(placements, W, frame);
                 let (Some(first), Some(second)) = (place(placements[0], geometry[0]), place(placements[1], geometry[1])) else {
-                    if clamped_cell::<W>(t, &mut planes, (geometry, filter, forward), ([row, col], placements)) {
+                    if clamped_cell::<W>(t, &mut planes, (geometry, filter, forward), ([row, col], *placements, alone)) {
                         for written in &mut written {
                             written[index / 64 % 4] |= 1 << (index % 64);
                         }
@@ -240,6 +242,7 @@ macro_rules! kernels {
                     let [(base0, h0, v0), (base1, h1, v1)] = [first, second];
                     let groups0 = cells!(pairs(h0), pairs(v0), false, (t, sources[0], (base0, geometry[0][0]), &IN_PLACE, h0, v0));
                     let groups1 = cells!(pairs(h1), pairs(v1), false, (t, sources[1], (base1, geometry[1][0]), &IN_PLACE, h1, v1));
+                    let [groups0, groups1] = cover::<_, i16x8<_>, _, W>(t, [groups0, groups1], alone);
                     store_cell(t, groups0, groups1, forward, output, *out_stride);
                     written[index / 64 % 4] |= 1 << (index % 64);
                 }
@@ -258,7 +261,7 @@ macro_rules! kernels {
             t: Neon,
             planes: &mut [Option<ProgramPlane<'_, '_>>; 2],
             (geometry, filter, forward): ([Geometry; 2], usize, i32),
-            ([row, col], placements): super::super::super::cell::Cell,
+            ([row, col], placements, alone): ([u32; 2], [CellPlacement; 2], [u64; 2]),
         ) -> bool {
             let (Some(first), Some(second)) =
                 (place::<W>(filter, placements[0], geometry[0]), place::<W>(filter, placements[1], geometry[1]))
@@ -275,8 +278,9 @@ macro_rules! kernels {
             for (sources, output, out_stride) in planes.iter_mut().flatten() {
                 let at = row as usize * *out_stride + col as usize;
                 let Some(output) = output.get_mut(at..) else { continue };
-                let groups = (placed_groups::<W>(t, sources[0], first), placed_groups::<W>(t, sources[1], second));
-                store_cell(t, groups.0, groups.1, forward, output, *out_stride);
+                let groups = [placed_groups::<W>(t, sources[0], first), placed_groups::<W>(t, sources[1], second)];
+                let [first, second] = cover::<_, i16x8<_>, _, W>(t, groups, alone);
+                store_cell(t, first, second, forward, output, *out_stride);
             }
             true
         }
@@ -320,7 +324,7 @@ macro_rules! kernels {
         /// 4x4 one.
         #[inline]
         #[target_feature(enable = $features)]
-        fn cell_of<const W: usize>(t: Neon, block: &Block<'_, u8>) -> [int16x8_t; W] {
+        pub(super) fn cell_of<const W: usize>(t: Neon, block: &Block<'_, u8>) -> [int16x8_t; W] {
             let (horizontal, vertical) = (block.horizontal, block.vertical);
             let place = (block.origin, block.stride);
             cells!(pairs(horizontal), pairs(vertical), false, (t, block.source, place, &IN_PLACE, horizontal, vertical))

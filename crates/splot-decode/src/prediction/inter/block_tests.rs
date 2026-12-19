@@ -140,7 +140,7 @@ test_fns! {
         grid.record_flags(4, 2, 2, 2, NeighbourFlagSyntax { is_inter: true, ref_frame0: INTRABC_REF_FRAME, ..NON_INTER_FLAG_SYNTAX });
         assert!(probes.resolve(|r, c| grid.intrabc_mv_at(r, c)).candidates.is_empty());
         let bv = mv(0, -128);
-        grid.record_motion(4, 2, 2, 2, NeighbourMotionValues { mv: [bv, MotionVector::ZERO], cwp_weight: 0, stored_warp: None, global_mv: [false, false], splat_warp: [None, None] });
+        grid.record_motion(4, 2, 2, 2, NeighbourMotionValues { mv: [bv, MotionVector::ZERO], cwp_weight: 0, global_mv: [false, false], splat_warp: [None, None] });
         assert_eq!(probes.resolve(|r, c| grid.intrabc_mv_at(r, c)).candidates[0].mv, bv);
         Ok(())
     }
@@ -224,7 +224,7 @@ test_fns! {
         for index in [-1, 1] {
             let mut placed = placed_luma_block(0, 0, 4, 4, IIM::Dc);
             (placed.block.ref_frame0, placed.block.bawp.enabled) = (index, true);
-            assert_ref_err(&hold_inter_block_references((&[0], &facts, &[None; 8]), &r_empty, &placed).err().unwrap(), &RE::ReferenceListIndexOutOfRange { index, list_len: 1 });
+            assert_ref_err(&hold_inter_block_references((&[0], &[const { None }; 8]), &r_empty, &placed).err().unwrap(), &RE::ReferenceListIndexOutOfRange { index, list_len: 1 });
         }
         assert_ref_err(&facts.scaled(0).err().unwrap(), &RE::SlotOutOfRange { slot: 0, slot_count: 0 });
         r_empty.header_state.num_ref_frames = 1;
@@ -361,7 +361,7 @@ test_fns! {
             let payload = crate::bitstream::tile_payload::encode_symbol_sequence(&[(Sel::SegIdExtFlag { ctx: 0 }, u8::from(ext)), (Sel::SegmentId { ctx: 0, ext }, raw)]);
             let mut wu = crate::bitstream::tile_payload::make_test_work_unit(&payload, CdfUpdateMode::Disabled);
             let mut dec = SymbolDecoder::with_base_and_config(&payload, ByteOffset::new(0), SymbolDecoderConfig::new().with_cdf_update_mode(CdfUpdateMode::Disabled)).unwrap();
-            let mut state = TileSegmentIdState::new_for_tile(0..64, 0..64).unwrap();
+            let mut state = TileSegmentIdState::new_for_tile(0..64, 0..64, None).unwrap();
             let col = if let Some(id) = left { state.record_block(0, 0, 1, 1, id); 1 } else { 0 };
             read_segment_id(&mut wu, &mut dec, &state, &sequence, c, &DecodeBlockFrontier::shared_leaf(0, col, BlockSize::new(0).unwrap()), false, ByteOffset::new(0))
         };

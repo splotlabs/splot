@@ -25,12 +25,6 @@ const TX_TYPE_IN_SET: [u16; 9] = [
 
 pub_structs! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(crate) struct CoeffOrdinaryBranchModeToTxfmBaseConfig {
-        pub(crate) tx_set: usize, pub(crate) uv_mode: usize, pub(crate) angle_delta_uv: i32,
-        pub(crate) luma_tx_type: usize, pub(crate) chroma_inter_tx_type: usize,
-        pub(crate) enable_chroma_dctonly: bool, pub(crate) parity_hiding: bool, pub(crate) use_tcq: bool,
-    }
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) struct CoeffOrdinaryBranchTxSetBaseConfig {
         pub(crate) enable_chroma_dctonly: bool, pub(crate) uv_mode: usize, pub(crate) angle_delta_uv: i32,
         pub(crate) luma_tx_type: usize, pub(crate) chroma_inter_tx_type: usize,
@@ -72,7 +66,8 @@ pub(crate) fn lossless_plane_tx_type(
 pub(crate) fn resolve_mode_to_txfm_plane_tx_type(
     geom: CoeffOrdinaryTxSizeGeometryConfig,
     is_inter: bool,
-    cfg: CoeffOrdinaryBranchModeToTxfmBaseConfig,
+    tx_set: usize,
+    cfg: CoeffOrdinaryBranchTxSetBaseConfig,
 ) -> Result<usize, E> {
     if geom.plane == 0 {
         return if cfg.luma_tx_type < TX_TYPES {
@@ -93,8 +88,8 @@ pub(crate) fn resolve_mode_to_txfm_plane_tx_type(
             });
         }
         let &mask = TX_TYPE_IN_SET
-            .get(cfg.tx_set)
-            .ok_or(E::InvalidInterTransformSet { tx_set: cfg.tx_set })?;
+            .get(tx_set)
+            .ok_or(E::InvalidInterTransformSet { tx_set })?;
         return Ok(if (mask >> cfg.chroma_inter_tx_type) & 1 != 0 {
             cfg.chroma_inter_tx_type
         } else {
@@ -113,8 +108,8 @@ pub(crate) fn resolve_mode_to_txfm_plane_tx_type(
         uv_mode,
         value: raw,
     })?;
-    if cfg.tx_set > 6 {
-        return Err(E::InvalidIntraTransformSet { tx_set: cfg.tx_set });
+    if tx_set > 6 {
+        return Err(E::InvalidIntraTransformSet { tx_set });
     }
     if tx_type >= TX_TYPES {
         return Err(E::InvalidModeToTxfmTableValue {
@@ -122,7 +117,7 @@ pub(crate) fn resolve_mode_to_txfm_plane_tx_type(
             value: tx_type as i32,
         });
     }
-    Ok(if (TX_TYPE_IN_SET[cfg.tx_set.min(5)] >> tx_type) & 1 != 0 {
+    Ok(if (TX_TYPE_IN_SET[tx_set.min(5)] >> tx_type) & 1 != 0 {
         tx_type
     } else {
         DCT_DCT
@@ -132,7 +127,7 @@ pub(crate) fn resolve_mode_to_txfm_plane_tx_type(
 #[inline]
 fn directional_uv_mode(
     geom: CoeffOrdinaryTxSizeGeometryConfig,
-    cfg: CoeffOrdinaryBranchModeToTxfmBaseConfig,
+    cfg: CoeffOrdinaryBranchTxSetBaseConfig,
 ) -> Result<usize, E> {
     let &base_angle = MODE_TO_ANGLE.get(cfg.uv_mode).ok_or(E::InvalidUvMode {
         uv_mode: cfg.uv_mode,

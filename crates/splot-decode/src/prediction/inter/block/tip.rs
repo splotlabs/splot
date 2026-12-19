@@ -6,7 +6,9 @@ use splot_core::headers::frame::RESTRICTED_ORDER_HINT;
 use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_recon::{CurrentFrameSurface, CurrentFrameWorkspace, DecodedFrame, ReconError};
 
-use super::super::find_mv_stack::TemporalMotionBlock;
+use super::super::find_mv_stack::{
+    StoredRef, TemporalMotionBlock, TemporalRecordRow, TemporalRefs,
+};
 use super::super::mv_scaling::PlaneScaling;
 use super::super::reference::ReferenceSamples;
 use super::*;
@@ -34,23 +36,13 @@ enum TipMotion {
 }
 
 inter_structs! {
-    #[derive(Debug)]
-    struct TipUnit { rect: mc::McBlockRect, has_chroma: bool, mvs: [MotionVector; 2] }
-    #[derive(Clone, Copy)]
-    struct TipPrediction['a, T: ReconSample] {
-        reference0: ReferenceSamples<'a, T>, reference1: Option<ReferenceSamples<'a, T>>,
-        interpolation_filter: ReconInterpolationFilter, blend: mc::CompoundBlend,
-        optflow_distances: Option<[i32; 2]>, use_refinemv: bool, search_refinemv: bool,
-        optflow_sad_threshold: Option<u32>,
-    }
     #[derive(Clone, Copy, Debug)]
     struct TipReferencePlan {
-        past: u32, future: Option<u32>, lists: [i8; 2],
+        lists: [i8; 2], compound: bool,
         interpolation_filter: ReconInterpolationFilter, blend: mc::CompoundBlend,
         optflow_distances: Option<[i32; 2]>, use_refinemv: bool, search_refinemv: bool,
         optflow_sad_threshold: Option<u32>,
     }
-    struct TipHeldReferences['a, T: ReconSample] { past: ReferenceSamples<'a, T>, future: Option<ReferenceSamples<'a, T>> }
     #[derive(Debug, Default)]
     pub struct TipReconstructScratch { unit_mvs: Vec<[MotionVector; 2]>, tip_units: mc::TipUnits }
     #[derive(Debug, Default)]
@@ -68,62 +60,17 @@ inter_structs! {
     #[derive(Clone, Copy, Debug)]
     pub struct TipFramePlan {
         plan: TipReferencePlan, output: bool, enable_tip_refinemv: bool, optflow_allowed: bool,
-        frame_size: splot_recon::PlaneSize, current_order_hint: u32,
-        ref_order_hints: [Option<u32>; 2], scalings: [[PlaneScaling; 2]; 2],
+        frame_size: splot_recon::PlaneSize, refs: TemporalRefs,
     }
     #[derive(Debug)]
     struct TipBlockPlan {
         plan: TipReferencePlan, columns: usize, unit_size: usize, unit_count: usize,
         block_h: usize, batch_rect: mc::McBlockRect, batch_has_chroma: bool,
-        frame_mi_rows: usize, frame_mi_cols: usize,
     }
     pub(crate) struct TipOutputStages[T: ReconSample] {
         temporal: TemporalMvContext, output: TipOutputScratch, info: splot_recon::DecodedFrameInfo,
         progress: Arc<crate::pipeline::frame_progress::FrameProgress<T>>, motion: TipMotion,
         folded: AtomicUsize, placed: PlacedInterBlock, parts: usize, band_w: usize, offset: ByteOffset,
-    }
-}
-
-impl<'a, T: ReconSample> TipPrediction<'a, T> {
-    inter_fns! {
-        fn block_params(&self, unit: &TipUnit) -> mc::InterBlockParams<'a, T> => {
-            let params = if let Some(ref1) = self.reference1 {
-                mc::InterBlockParams::compound_average(self.reference0, ref1, unit.rect, unit.mvs[0], unit.mvs[1], self.interpolation_filter, self.blend)
-                    .with_optflow_distances(self.optflow_distances)
-            } else {
-                mc::InterBlockParams::single(self.reference0, unit.rect, unit.mvs[0], self.interpolation_filter)
-            };
-            params.with_chroma(unit.has_chroma).with_refinemv(self.use_refinemv).with_refinemv_search(self.search_refinemv).with_optflow_sad_threshold(self.optflow_sad_threshold)
-        };
-    }
-}
-
-impl TipReferencePlan {
-    inter_fns! {
-        fn hold['a, T: ReconSample](&self, reference: &'a InterReferenceState<T>, row: &super::super::RowReferences<'a, T>, scalings: &'a [[PlaneScaling; 2]; 2]) -> Result<TipHeldReferences<'a, T>> => {
-            let past = super::super::row_reference(row, self.lists[0]);
-            let future = self.future.filter(|f| *f != self.past).map(|_| super::super::row_reference(row, self.lists[1]));
-            if let (Some(past), None | Some(Some(_))) = (past, future) {
-                return Ok(TipHeldReferences { past, future: future.flatten() });
-            }
-            let (past, future) = super::super::hold_reference_pair(reference, self.past, self.future)?;
-            Ok(TipHeldReferences { past: past.samples(&scalings[0]), future: future.map(|f| f.samples(&scalings[1])) })
-        };
-    }
-}
-
-impl<'a, T: ReconSample> TipHeldReferences<'a, T> {
-    inter_fns! {
-        fn prediction(&self, plan: &TipReferencePlan, scalings: &'a [[PlaneScaling; 2]; 2]) -> TipPrediction<'a, T> => {
-            let compound_ref = self.future.unwrap_or(self.past);
-            TipPrediction {
-                reference0: self.past.with_scalings(&scalings[0]),
-                reference1: plan.future.is_some().then(|| compound_ref.with_scalings(&scalings[1])),
-                interpolation_filter: plan.interpolation_filter, blend: plan.blend,
-                optflow_distances: plan.optflow_distances, use_refinemv: plan.use_refinemv,
-                search_refinemv: plan.search_refinemv, optflow_sad_threshold: plan.optflow_sad_threshold,
-            }
-        };
     }
 }
 
@@ -134,7 +81,12 @@ impl TipBlockPlan {
             self.batch_rect.luma_y + index / self.columns * self.unit_size,
             self.unit_size, self.unit_size,
         );
-        const fn batch_unit(&self, mvs: [MotionVector; 2]) -> TipUnit => TipUnit { rect: self.batch_rect, has_chroma: self.batch_has_chroma, mvs };
+        fn compound_block['a, T: ReconSample](&self, references: [ReferenceSamples<'a, T>; 2], mvs: [MotionVector; 2]) -> mc::CompoundMcBlock<'a, T> => {
+            let plan = &self.plan;
+            mc::CompoundMcBlock::new(references, self.batch_rect, mvs, plan.interpolation_filter, plan.blend)
+                .with_optflow(plan.optflow_distances, plan.optflow_sad_threshold).with_chroma(self.batch_has_chroma)
+                .with_refinemv(plan.use_refinemv).with_refinemv_search(plan.search_refinemv)
+        };
     }
 }
 
@@ -157,23 +109,28 @@ impl TipFramePlan {
             let optflow_allowed = opfl_refine_type != 0 && enable_tip_refinemv
                 && interpolation_filter == ReconInterpolationFilter::EightTapSharp && two_references
                 && tip_optflow_weight_and_references_allowed(output, weight, unscaled && tip_optflow_offsets_allowed(past_offset, future_offset));
-            let past = super::super::block_reference_slot(ref_frame_idx, references.past_ref)?;
-            let future = two_references.then(|| super::super::block_reference_slot(ref_frame_idx, references.future_ref)).transpose()?;
-            let order_hint = |slot: u32| reference.header_state.slot_facts_or_default(slot as usize).map(|f| f.order_hint);
-            let scalings = |slot: u32| PlaneScaling::of_reference_planes(reference.frame_info(slot).unwrap_or(info), info.coded_luma_size());
+            let lists = [references.past_ref, if two_references { references.future_ref } else { references.past_ref }];
+            let stored_lists = super::super::find_mv_stack::reference_order_hints(ref_frame_idx, &reference.header_state);
+            let stored = |list: i8| -> Result<Option<StoredRef>> {
+                let slot = super::super::block_reference_slot(ref_frame_idx, list)?;
+                Ok(reference.header_state.slot_facts_or_default(slot as usize).map(|f| StoredRef::new(f.order_hint, &stored_lists)))
+            };
+            let refs = [stored(lists[0])?, if two_references { stored(lists[1])? } else { None }];
             Ok(Self {
                 plan: TipReferencePlan {
-                    past, future, lists: [references.past_ref, references.future_ref], interpolation_filter, blend,
+                    lists, compound: two_references, interpolation_filter, blend,
                     optflow_distances: Some([past_offset, future_offset]), use_refinemv, search_refinemv,
                     optflow_sad_threshold: Some(if output { 15 } else { 6 }),
                 },
                 output, enable_tip_refinemv, optflow_allowed, frame_size: info.storage_luma_size(),
-                current_order_hint: core.display_order_hint().ok_or(DecodeHeaderStateError::MissingDisplayOrderHint)?,
-                ref_order_hints: [order_hint(past), future.and_then(order_hint)],
-                scalings: [scalings(past), scalings(future.unwrap_or(past))],
+                refs: TemporalRefs::new(core.display_order_hint().ok_or(DecodeHeaderStateError::MissingDisplayOrderHint)?, refs),
             })
         };
-        fn block(&self, placed: &PlacedInterBlock) -> Result<TipBlockPlan> => {
+        pub fn row_references['a, T: ReconSample](&self, lists: super::super::BlockLists<'a, T>, reference: &InterReferenceState<T>) -> Result<[ReferenceSamples<'a, T>; 2]> => {
+            let [past, future] = self.plan.lists.map(|list| super::super::row_reference(lists, reference, list));
+            Ok([past?, future?])
+        };
+        #[inline(always)] fn block(&self, placed: &PlacedInterBlock) -> Result<TipBlockPlan> => {
             let unit_size = if self.output { output_prediction_unit_size(self.enable_tip_refinemv, self.plan.interpolation_filter) }
                 else { prediction_unit_size(placed.luma_w(), placed.luma_h(), self.enable_tip_refinemv) };
             let extent = |size: usize, frame: usize, at: usize| size.min(frame.saturating_sub(at).next_multiple_of(unit_size)).next_multiple_of(unit_size);
@@ -194,7 +151,6 @@ impl TipFramePlan {
                     chroma_luma_x: bcx, chroma_luma_y: bcy, chroma_luma_w: bc_ex.saturating_sub(bcx), chroma_luma_h: bc_ey.saturating_sub(bcy),
                 },
                 batch_has_chroma: placed.predict_chroma && bc_ex > bcx && bc_ey > bcy,
-                frame_mi_rows: self.frame_size.height().div_ceil(4), frame_mi_cols: self.frame_size.width().div_ceil(4),
             })
         };
     }
@@ -297,7 +253,7 @@ impl<T: ReconSample> TipOutputStages<T> {
             let inter = core.inter.as_ref().ok_or(DecodeHeaderStateError::MissingInterControlRegion)?;
             let gate = super::row_gate::RowReferenceGate::new(reference, core, &inter.ref_frame_idx, self.info, &self.temporal);
             for band in self.output.bands.iter().take(self.band_count()).skip(index.saturating_mul(self.parts)).take(self.parts) {
-                let _ = band.bounds.set(gate.tip_bounds(&rect_placed(&self.placed, band.rect)));
+                let _ = band.bounds.set(gate.tip_bounds(&self.placed, band.rect));
             }
             Ok(())
         };
@@ -349,11 +305,15 @@ impl<T: ReconSample> TipOutputStages<T> {
             placed.luma[1] = rect.y() as u32; placed.luma[3] = rect.height() as u32;
             placed.chroma_luma[1] = rect.y() as u32; placed.chroma_luma[3] = rect.height() as u32;
             let frame = TipFramePlan::new(self.info, &self.temporal, sequence, core, &inter.ref_frame_idx, reference)?;
+            let hold = |list| super::super::hold_reference_slot(reference, super::super::block_reference_slot(&inter.ref_frame_idx, list)?);
+            let held = [hold(frame.plan.lists[0])?, hold(frame.plan.lists[1])?];
+            let scalings = held.map(|h| PlaneScaling::of_reference_planes(h.info(), self.info.coded_luma_size()));
+            let planes = [held[0].samples(&scalings[0]), held[1].samples(&scalings[1])];
             for band_x in (rect.x()..rect.x() + rect.width()).step_by(self.band_w) {
                 let cols = self.band_w.min(width - band_x);
                 placed.luma[0] = band_x as u32; placed.luma[2] = cols as u32;
                 placed.chroma_luma[0] = band_x as u32; placed.chroma_luma[2] = cols as u32;
-                predict_block(backend, &mut band.scratch, sink, Some(&mut band.records), true, &placed, &frame, &self.temporal, (reference, &[None; 8]), self.offset)?;
+                predict_block(backend, &mut band.scratch, sink, Some(&mut band.records), true, &placed, &frame, &self.temporal, planes.each_ref(), self.offset)?;
             }
             Ok(())
         };
@@ -453,66 +413,53 @@ inter_fns! {
         }
         Ok(())
     };
+    #[expect(clippy::too_many_arguments)] pub fn predict_block_u16(backend: splot_core::simd::SimdBackend, scratch: &mut TipReconstructScratch, sink: &mut CurrentFrameSurface<'_, '_, u16>, records: &mut Vec<TemporalMotionBlock>, predict: bool, placed: &PlacedInterBlock, frame: &TipFramePlan, temporal: &TemporalMvContext, references: [ReferenceSamples<'_, u16>; 2]) -> Result<()> => predict_block(backend, scratch, sink, Some(records), predict, placed, frame, temporal, references, ByteOffset::new(0));
     /// Derives one § 7.13.3.2 TIP block's units and, with `records`, every unit's § 7.22 temporal record; with `predict`, it also predicts the block into `sink`.
     #[expect(clippy::too_many_arguments)]
     pub fn predict_block[T: ReconSample](
         backend: splot_core::simd::SimdBackend, scratch: &mut TipReconstructScratch,
         sink: &mut CurrentFrameSurface<'_, '_, T>, mut records: Option<&mut Vec<TemporalMotionBlock>>,
         predict: bool, placed: &PlacedInterBlock, frame: &TipFramePlan, temporal: &TemporalMvContext,
-        (reference, row): (&InterReferenceState<T>, &super::super::RowReferences<'_, T>), tile_offset: ByteOffset,
+        references: [ReferenceSamples<'_, T>; 2], tile_offset: ByteOffset,
     ) -> Result<()> => {
         let plan = frame.block(placed)?;
         if let Some(records) = records.as_deref_mut() {
             records.try_reserve(plan.unit_count).map_err(|_| inter_allocation!("TIP temporal records"))?;
         }
         batch_candidates(&mut scratch.unit_mvs, &plan, placed, temporal)?;
-        let held = plan.plan.hold(reference, row, &frame.scalings)?;
         let first = *scratch.unit_mvs.first().ok_or(ReconError::ZeroDimension { field: "TIP compound batch" })?;
-        let prediction = held.prediction(&plan.plan, &frame.scalings);
-        let grid = (plan.columns, plan.unit_size);
-        let Some(block) = prediction.block_params(&plan.batch_unit(first)).into_compound() else {
+        if !plan.plan.compound {
             let cands = &scratch.unit_mvs;
-            if let Some(records) = records { push_batch_records(records, &plan, frame, &[], |i| cands.get(i).copied())?; }
+            if let Some(records) = records { push_batch_records(backend, records, &plan, frame.refs, &[], |i| cands.get(i).copied())?; }
             if predict {
                 for (i, mvs) in cands.iter().enumerate() {
-                    mc::motion_compensate_single_block_into(backend, sink, prediction.reference0, plan.unit_rect(i), mvs[0], plan.plan.interpolation_filter, plan.batch_has_chroma, tile_offset)?;
+                    mc::motion_compensate_single_block_into(backend, sink, references[0], plan.unit_rect(i), mvs[0], plan.plan.interpolation_filter, plan.batch_has_chroma, tile_offset)?;
                 }
             }
             return Ok(());
-        };
-        let units = &mut scratch.tip_units;
+        }
+        let (block, units, grid) = (plan.compound_block(references, first), &mut scratch.tip_units, (plan.columns, plan.unit_size));
         mc::refine_tip_units(backend, sink, &block, &scratch.unit_mvs, units, grid, tile_offset)?;
-        if let Some(records) = records { push_batch_records(records, &plan, frame, units.row_changes(), |i| units.stored_mvs(i))?; }
+        if let Some(records) = records { push_batch_records(backend, records, &plan, frame.refs, units.row_changes(), |i| units.stored_mvs(i))?; }
         if predict { mc::predict_tip_units(backend, sink, &block, &mut scratch.unit_mvs, units, grid, tile_offset)?; }
         Ok(())
     };
-    fn push_batch_records(records: &mut Vec<TemporalMotionBlock>, plan: &TipBlockPlan, frame: &TipFramePlan, changes: &[u32], stored_mvs: impl Fn(usize) -> Option<[MotionVector; 2]>) -> Result<()> => {
-        let stored = |i| stored_mvs(i).ok_or(ReconError::ArithmeticOverflow { context: "compound motion-grid lookup" });
+    fn push_batch_records(backend: splot_core::simd::SimdBackend, records: &mut Vec<TemporalMotionBlock>, plan: &TipBlockPlan, refs: TemporalRefs, changes: &[u32], stored_mvs: impl Fn(usize) -> Option<[MotionVector; 2]>) -> Result<()> => splot_core::with_simd!(backend, simd => {
         let (cols, size, x, y) = (plan.columns, plan.unit_size / 4, plan.batch_rect.luma_x / 4, plan.batch_rect.luma_y / 4);
         for (row, row_start) in (0..plan.unit_count).step_by(cols.max(1)).enumerate() {
-            let mut run = (row_start, stored(row_start)?);
-            let mut index = row_start;
-            while index < row_start + cols {
-                let col = index - row_start;
-                let step = changes.get(row).map_or(1, |mask| ((mask >> col).trailing_zeros() as usize).max(1));
-                index += step.min(cols - col);
-                let next = if index < row_start + cols { Some(stored(index)?) } else { None };
-                if next == Some(run.1) { continue; }
-                records.push(TemporalMotionBlock::new(
-                    y + row * size, x + (run.0 - row_start) * size, (index - run.0) * size, size,
-                    plan.frame_mi_rows, plan.frame_mi_cols, frame.current_order_hint, frame.ref_order_hints, run.1, [None, None],
-                ));
-                if let Some(mvs) = next { run = (index, mvs); }
+            let mut units = TemporalRecordRow::new(records, [y + row * size, x, size]);
+            let mut col = 0;
+            while col < cols {
+                let run = changes.get(row).map_or(1, |mask| ((mask >> col).trailing_zeros() as usize).max(1)).min(cols - col);
+                let mvs = stored_mvs(row_start + col).ok_or(ReconError::ArithmeticOverflow { context: "compound motion-grid lookup" })?;
+                units.push(run * size / 2, refs.cell(simd, mvs));
+                col += run;
             }
+            units.finish();
         }
         Ok(())
-    };
-    fn rect_placed(placed: &PlacedInterBlock, rect: splot_recon::PlaneRect) -> PlacedInterBlock => {
-        let mut band = placed.clone();
-        band.luma = [rect.x(), rect.y(), rect.width(), rect.height()].map(|v| v as u32);
-        band.chroma_luma = band.luma;
-        band
-    };
+    });
+    pub fn reconstruct_output_u16(backend: splot_core::simd::SimdBackend, sequence: &SequenceHeader, core: &FrameHeaderCore, reference: &InterReferenceState<u16>, geometry: super::super::FrameDecodeGeometry) -> Result<(DecodedFrame<u16>, TemporalMotionField)> => reconstruct_output(backend, &mut super::InterDecodeScratch::default(), splot_recon::FramePlaneSamples::default(), sequence, core, reference, geometry, ByteOffset::new(0));
     #[expect(clippy::too_many_arguments)]
     pub(in crate::prediction::inter) fn reconstruct_output[T: ReconSample](
         backend: splot_core::simd::SimdBackend, decode_scratch: &mut super::InterDecodeScratch<T>,
@@ -563,16 +510,15 @@ inter_fns! {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::mv_scaling::PlaneScaling;
     use super::{
-        TipHeldReferences, TipReferencePlan, output_interpolation_filter,
+        StoredRef, TemporalRefs, TipReferencePlan, output_interpolation_filter,
         output_prediction_unit_size, prediction_unit_size, tip_optflow_offsets_allowed,
         tip_optflow_weight_and_references_allowed, tip_prediction_controls,
         tip_references_unscaled, tip_refinemv_offsets_allowed, tip_uses_refinemv,
         tip_uses_two_references, tmvp_unit_size8,
     };
     use crate::prediction::inter::mc;
-    use crate::prediction::inter::reference::ReferenceSamples;
+    use crate::prediction::inter::reference::ReferencePlanes;
     use crate::{DecodeContext, DecodeOptions, DecodeRuntimeConfig};
     use splot_core::headers::frame::{
         FrameSize, FrameType, InterControl, InterpolationFilter as FrameInterpolationFilter,
@@ -634,7 +580,7 @@ mod tests {
                 let progress = crate::pipeline::frame_progress::FrameProgress::<u8>::new(geometry.info())?;
                 let stages = crate::test_support::with_auto_backend!(b => super::TipOutputStages::init(b, spares, super::Arc::new(progress), &sequence, &core, &reference, geometry, super::ByteOffset::new(0), Some(handle.clone())))?;
                 assert_eq!(stages.output.rows, [(0, 32), (32, 64)]);
-                let record = |strip: usize| super::TemporalMotionBlock::new(strip * 8, 0, 2, 2, 16, 128, 2, [Some(hints[strip]), None], [super::MotionVector::ZERO; 2], [None, None]);
+                let record = |strip: usize| super::TemporalMotionBlock::new([strip * 8, 0, 2, 2], TemporalRefs::new(2, [Some(StoredRef::new(hints[strip], &hints.map(Some))), None]).still());
                 stages.fold(1, &[record(1)])?;
                 assert!(handle.band_publication(0).is_none() && handle.field().is_none());
                 stages.fold(0, &[record(0)])?;
@@ -719,37 +665,21 @@ mod tests {
 
         fn tip_compound_borrow_and_optflow_sad_gate() -> Res {
             let reference = tip_workspace()?.freeze()?;
-            let held = TipHeldReferences { past: ReferenceSamples::settled(&reference), future: None };
-            let plan0 = TipReferencePlan {
-                past: 0, future: Some(0), lists: [0, 0], interpolation_filter: InterpolationFilter::EightTapSharp,
-                blend: mc::CompoundBlend::default(), optflow_distances: None, use_refinemv: false, search_refinemv: false, optflow_sad_threshold: None,
+            let tip = TipReferencePlan {
+                lists: [0, 0], compound: true, interpolation_filter: InterpolationFilter::EightTapSharp, blend: mc::CompoundBlend::default(),
+                optflow_distances: Some([1, -1]), use_refinemv: false, search_refinemv: false, optflow_sad_threshold: Some(6),
             };
-            let info = reference.info();
-            let scalings = [PlaneScaling::of_reference_planes(info, info.coded_luma_size()); 2];
-            assert!(held.prediction(&plan0, &scalings).reference1.is_some());
-
-            let mut ref_state = crate::prediction::inter::InterReferenceState::<u8>::with_slot_count(2)?;
-            for slot in 0..2 {
-                ref_state.put(splot_recon::ReferenceSlot::new(slot)?, crate::pipeline::inflight::RefFrameSlot::completed(splot_recon::SharedFrame::new(tip_workspace()?.freeze()?)))?;
-            }
-            let plan1 = TipReferencePlan { future: Some(1), lists: [0, 1], optflow_distances: Some([1, -1]), optflow_sad_threshold: Some(6), ..plan0 };
             let zero = [crate::prediction::inter::MotionVector::ZERO; 2];
-            let unit = super::TipUnit { rect: mc::McBlockRect::from_luma_rect(0, 0, 8, 8), has_chroma: false, mvs: zero };
-            let held1 = plan1.hold(&ref_state, &[None; 8], &scalings)?;
-            let block = held1.prediction(&plan1, &scalings).block_params(&unit).into_compound().ok_or("compound TIP block")?;
+            let plan = super::TipBlockPlan {
+                plan: tip, columns: 8, unit_size: 8, unit_count: 16, block_h: 16,
+                batch_rect: mc::McBlockRect::from_luma_rect(0, 0, 64, 16), batch_has_chroma: false,
+            };
+            let block = plan.compound_block([ReferencePlanes::settled(&reference); 2], zero);
             let (mut units, mut ws) = (mc::TipUnits::default(), tip_workspace()?);
             let sink = CurrentFrameSurface::Frame(&mut ws);
             crate::test_support::with_auto_backend!(b => mc::refine_tip_units(b, &sink, &block, &[zero], &mut units, (1, 8), splot_core::span::ByteOffset::new(0)))?;
             assert_eq!(units.stored_mvs(0), Some(zero));
-            let frame = super::TipFramePlan {
-                plan: plan1, output: false, enable_tip_refinemv: true, optflow_allowed: true,
-                frame_size: info.coded_luma_size(), current_order_hint: 2, ref_order_hints: [Some(1), Some(3)], scalings,
-            };
-            let plan = super::TipBlockPlan {
-                plan: plan1, columns: 8, unit_size: 8, unit_count: 16, block_h: 16,
-                batch_rect: mc::McBlockRect::from_luma_rect(0, 0, 64, 16), batch_has_chroma: false,
-                frame_mi_rows: 4, frame_mi_cols: 16,
-            };
+            let refs = TemporalRefs::new(2, [1, 3].map(|h| Some(StoredRef::new(h, &[Some(1), Some(3)]))));
             for mask in 0..=255u32 {
                 let masks = [mask, mask ^ 255];
                 let stored = |i: usize| {
@@ -758,8 +688,8 @@ mod tests {
                     Some(pair)
                 };
                 let (mut dense, mut indexed) = (Vec::new(), Vec::new());
-                super::push_batch_records(&mut dense, &plan, &frame, &[], stored)?;
-                super::push_batch_records(&mut indexed, &plan, &frame, &masks, stored)?;
+                crate::test_support::with_auto_backend!(b => super::push_batch_records(b, &mut dense, &plan, refs, &[], stored))?;
+                crate::test_support::with_auto_backend!(b => super::push_batch_records(b, &mut indexed, &plan, refs, &masks, stored))?;
                 assert_eq!(dense, indexed);
             }
             Ok(())

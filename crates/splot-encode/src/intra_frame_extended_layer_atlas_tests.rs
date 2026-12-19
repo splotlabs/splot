@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::FrameHash;
-use crate::test_support::{avm_decode_with_args, encode_base_layer};
+use crate::test_support::{avm_decode_with_args, encode_base_layer, wave_pattern_source};
 use splot_core::annexb::parse_annex_b_obus_partial;
 use splot_core::bitio::BitReader;
 use splot_core::headers::atlas_segment::{
@@ -23,36 +23,13 @@ use splot_decode::{
 };
 use splot_parallel::ThreadCount;
 
-fn panning_source(cfg: &Config, index: u32) -> SourceFrame {
-    let max = cfg.bit_depth.max_sample() as f64;
-    let sizes = cfg.plane_sizes().unwrap();
-    let shift = f64::from(index) * 3.0;
-    let planes = core::array::from_fn(|plane| {
-        let Some(&size) = sizes.get(plane) else {
-            return Vec::new();
-        };
-        let (w, h) = (size.width() as f64, size.height() as f64);
-        (0..size.height())
-            .flat_map(|y| (0..size.width()).map(move |x| (x as f64, y as f64)))
-            .map(|(x, y)| {
-                let u = (x + shift) / w;
-                let v = (y + shift * 0.5) / h;
-                let wave = 0.5
-                    + 0.25 * (u * core::f64::consts::TAU + plane as f64).sin()
-                    + 0.15 * (v * (1.5 * core::f64::consts::TAU) + f64::from(index) * 0.2).cos();
-                (wave.clamp(0.05, 0.95) * max).round() as u16
-            })
-            .collect()
-    });
-    SourceFrame::new(cfg, u64::from(index), planes).unwrap()
-}
-
 fn encode_and_record(cfg: &Config, frames: u32) -> (Vec<Vec<u8>>, Vec<u8>) {
     let mut cfg = cfg.clone();
     if cfg.threads == ThreadCount::Auto {
         cfg.threads = ThreadCount::from(1);
     }
-    let (units, recons) = encode_base_layer(&cfg, (0..frames).map(|i| panning_source(&cfg, i)));
+    let (units, recons) =
+        encode_base_layer(&cfg, (0..frames).map(|i| wave_pattern_source(&cfg, i, 0)));
     (units, recons.concat())
 }
 

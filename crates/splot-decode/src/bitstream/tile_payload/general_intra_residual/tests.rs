@@ -75,19 +75,39 @@ fn inv_ctx<T>(r: &Result<T, E>) -> Option<&'static str> {
         _ => None,
     }
 }
-fn rec_into<T: splot_recon::ReconSample>(
+fn rec<T: splot_recon::ReconSample>(
     blk: CoeffBlock<'_>,
     pred: &[T],
-    out: &mut Vec<T>,
-    (q, pl, lw, lh, fsc, luma, bd): RecSpec,
-) -> Result<(), E> {
-    reconstruct_general_intra_coeff_block_rect_with_prediction_into(
-        blk, pred, out, q, pl, lw, lh, fsc, luma, None, bd,
-    )
-}
-fn rec_y8(q: &[i32], pred: &[u8], out: &mut Vec<u8>, l: u32) -> Result<(), E> {
-    let sp = (64, PlaneId::Y, l, l, false, None, BD8);
-    rec_into(cblk(1, q.len(), DCT_DCT).view(q), pred, out, sp)
+    (qindex, plane_id, lw, lh, use_tcq, luma_context, bit_depth): RecSpec,
+) -> Result<Vec<T>, E> {
+    let size = splot_recon::IntraRectBlockSize::new(lw as u8, lh as u8)?;
+    let (w, h) = (size.width(), size.height());
+    let format = splot_recon::PixelFormat::Yuv444;
+    let mut ws =
+        crate::pipeline::reconstruct::new_general_intra_workspace::<T>(w, h, bit_depth, format)
+            .unwrap();
+    let target = BlockTarget {
+        plane_id,
+        x: 0,
+        y: 0,
+        size,
+        qindex,
+        use_tcq,
+        use_ddt: false,
+        luma_context,
+        dpcm: None,
+        bit_depth,
+    };
+    crate::test_support::with_auto_backend!(be => {
+        ws.write_rect_block_with(be, plane_id, 0, 0, size, pred)?;
+        let sink = &mut splot_recon::CurrentFrameSurface::Frame(&mut ws);
+        with_residual_scratch(|sc| add_coeff_block_residual_with(be, sink, sc, blk, &target))
+    })?;
+    let rect = splot_recon::PlaneRect::new(0, 0, w, h)?;
+    Ok(ws
+        .rect_rows(plane_id, rect)?
+        .flat_map(|row| row.iter().copied())
+        .collect())
 }
 fn h_in(f: &TileCoeffFrameFacts, a: HandoffArgs, luma: Ltc) -> TransformToolResidualInput<'_> {
     let (plane, tx_size, is_inter, lossless, fsc_mode, eob, cctx_allowed) = a;
@@ -130,58 +150,30 @@ fn h_ok(
 }
 
 #[test]
-fn reconstruct_with_prediction_shapes_errors_reuse_and_scratch_isolation() {
-    let mut q16 = [0i32; 16];
-    q16[0] = 1;
-    let r = rec_y8(&q16, &[128u8; 8], &mut Vec::new(), 2);
-    ok! { matches!(r, Err(E::PredictionLength { expected: 16, actual: 8 })); }
-    let mut out16 = vec![u16::MAX; 64];
-    let alloc = out16.as_ptr();
-    for (lw, lh) in [(2, 3), (2, 2), (3, 3), (2, 3)] {
-        let n = 1 << (lw + lh);
-        let (mut q, pred, mut exp) = (vec![0; n], vec![301u16; n], Vec::new());
-        q[0] = 1;
-        out16.fill(u16::MAX);
-        let (blk, sp) = (
-            cblk(1, n, DCT_DCT),
-            (80, PlaneId::Y, lw, lh, false, None, BD10),
-        );
-        for dst in [&mut exp, &mut out16] {
-            rec_into(blk.view(&q), &pred, dst, sp).unwrap();
-        }
-        eqs! { (out16.as_slice(), out16.as_ptr()) => (exp.as_slice(), alloc); }
-        if (lw, lh) == (2, 3) {
-            assert_eq!(out16, vec![302; 32]);
-        }
-    }
-    let (mut q64, pred64) = (vec![0; 1024], vec![128u8; 4096]);
+fn residual_add_shapes_errors_and_scratch_isolation() {
+    let mut q32 = [0; 32];
+    q32[0] = 1;
+    let sp = (80, PlaneId::Y, 2, 3, false, None, BD10);
+    let out = rec(cblk(1, 32, DCT_DCT).view(&q32), &[301u16; 32], sp).unwrap();
+    assert_eq!(out, [302; 32]);
+    let mut q64 = vec![0; 1024];
     q64[0] = 1;
-    let mut out64 = Vec::with_capacity(4096);
-    let alloc64 = out64.as_ptr();
-    rec_y8(&q64, &pred64, &mut out64, 6).unwrap();
-    eqs! { (out64.as_ptr(), out64) => (alloc64, pred64); }
-    let (mut q15, mut kept, pred16) = ([0; 15], vec![91u8; 7], [128u8; 16]);
-    q15[0] = 1;
-    let e1 = rec_y8(&q15, &pred16, &mut kept, 2);
-    let e2 = rec_y8(&q15, &pred16[..15], &mut kept, 2);
-    ok! {
-        matches!(e1, Err(E::QuantLength { expected: 16, actual: 15 }));
-        matches!(e2, Err(E::PredictionLength { expected: 16, actual: 15 })); kept == [91; 7];
-    }
+    let sp = (64, PlaneId::Y, 6, 6, false, None, BD8);
+    let pred64 = vec![128u8; 4096];
+    assert_eq!(
+        rec(cblk(1, 1024, DCT_DCT).view(&q64), &pred64, sp).unwrap(),
+        pred64
+    );
+    let sp = (64, PlaneId::Y, 2, 2, false, None, BD8);
+    let short = rec(cblk(1, 15, DCT_DCT).view(&q32[..15]), &[128u8; 16], sp);
+    ok! { matches!(short, Err(E::QuantLength { expected: 16, actual: 15 })); }
     let run = |len, ents: &[(usize, i32)], eob, pv, q, pl, l| -> Vec<u16> {
-        let (mut qv, mut out) = (vec![0i32; len], Vec::new());
+        let mut qv = vec![0i32; len];
         for &(i, v) in ents {
             qv[i] = v;
         }
         let sp = (q, pl, l, l, false, None, BD10);
-        rec_into(
-            cblk(eob, len, DCT_DCT).view(&qv),
-            &vec![pv; len],
-            &mut out,
-            sp,
-        )
-        .unwrap();
-        out
+        rec(cblk(eob, len, DCT_DCT).view(&qv), &vec![pv; len], sp).unwrap()
     };
     let ra = move || run(16, &[(0, 37), (1, -21), (5, 9)], 6, 301, 80, PlaneId::Y, 2);
     let rb = move || run(64, &[(0, -5), (9, 61)], 10, 144, 96, PlaneId::U, 3);
@@ -303,10 +295,10 @@ fn transform_tool_handoff_lossless_fsc_ist_and_cctx_rules() {
     let (mf, _) = lh(&fsc_f, TX_8X8, false, true, 2, None, &PAYLOAD);
     let p_81 = encs! { S::IntraTxTypeSet1 { tx_size_sqr: sqr(TX_8X8) } => 1 };
     eqs! {
-        (m.luma_tx_type, m.intra_ist, n) => (DCT_DCT, None, 0);
+        (m.luma_tx_type, m.tool.ist(), n) => (DCT_DCT, None, 0);
         lh(&lf, TX_8X8, true, true, 2, None, &p_81).0.luma_tx_type => IDTX;
         h_ok(&lf, (1, TX_4X4, false, true, true, 2, true), None, &PAYLOAD).0.luma_tx_type => IDTX;
-        (mf.luma_tx_type, mf.intra_ist) => (IDTX, None);
+        (mf.luma_tx_type, mf.tool.ist()) => (IDTX, None);
     }
     for (f, tx, ec) in [
         (fsc_f, TX_8X8, "active luma transform context"),
@@ -339,7 +331,7 @@ fn transform_tool_handoff_lossless_fsc_ist_and_cctx_rules() {
         most_probable_stx_set: Some(2),
     });
     let p_sec = encs! { S::SecTxType { is_inter: 0, tx_size_sqr: sqr(TX_32X32) } => 1; S::MostProbableStxSet => 2 };
-    eqs! { lhi(TX_32X32, 2, &p_sec).intra_ist => ist12; }
+    eqs! { lhi(TX_32X32, 2, &p_sec).tool.ist() => ist12; }
     let t1 = md_idx_luma_tx_type(TX_8X8, dc, 1).unwrap();
     let t2 = md_idx_luma_tx_type(TX_8X8, dc, 2).unwrap();
     ok! { md_idx_luma_tx_type(TX_8X8, dc, 0).unwrap() == DCT_DCT && t1 != DCT_DCT && t2 != DCT_DCT && t2 != ADST_ADST; }
@@ -357,22 +349,22 @@ fn transform_tool_handoff_lossless_fsc_ist_and_cctx_rules() {
     let ma = lhi(TX_8X8, 5, &p_adst);
     eqs! {
         lh(&plain, TX_8X8, false, false, 2, Some(dc), &p_81).0.luma_tx_type => t1;
-        (m2.luma_tx_type, m2.intra_ist) => (t2, None); (mr.luma_tx_type, mr.intra_ist) => (ADST_ADST, None);
-        (ma.luma_tx_type, ma.intra_ist) => (ADST_ADST, ist12);
+        (m2.luma_tx_type, m2.tool.ist()) => (t2, None); (mr.luma_tx_type, mr.tool.ist()) => (ADST_ADST, None);
+        (ma.luma_tx_type, ma.tool.ist()) => (ADST_ADST, ist12);
     }
     let cp = encs! { S::CctxType => 1 };
     let (lf_c, cf) = (facts_t(false, true, true), facts_t(false, true, false));
     let (mc, nc) = h_ok(&lf_c, (1, TX_8X8, false, true, false, 2, true), None, &cp);
-    eqs! { (mc.cctx_type, nc) => (None, 0); }
+    eqs! { (mc.tool.cctx(), nc) => (None, 0); }
     for (inter, eob) in [(false, 2), (true, 1)] {
         for (cok, ec, en) in [(false, None, 0), (true, Some(1), 1)] {
             let (m, n) = h_ok(&cf, (1, TX_32X32, inter, false, false, eob, cok), None, &cp);
-            eqs! { (m.cctx_type, n) => (ec, en); }
+            eqs! { (m.tool.cctx(), n) => (ec, en); }
         }
         for ct in [0u8, 1] {
             let p = encs! { S::CctxType => ct };
             let (m, _) = h_ok(&cf, (1, TX_8X8, inter, false, false, eob, true), None, &p);
-            assert_eq!(m.cctx_type, Some(usize::from(ct)));
+            assert_eq!(m.tool.cctx(), Some(ct));
         }
     }
     for (inter, w, h, exp) in GEOM {
@@ -441,7 +433,7 @@ fn tx_type_tables_ist_domains_and_staged_configs() {
     check_stx(DCT_DCT, &INV_MOST_PROBABLE_STX_MAPPING);
     check_stx(ADST_ADST, &INV_MOST_PROBABLE_STX_MAPPING_ADST);
     let mut bad_ist = cblk(2, 16, DCT_DCT);
-    bad_ist.intra_ist = Some(IntraIstSyntax {
+    bad_ist.tool = TransformTool::Ist(IntraIstSyntax {
         sec_tx_type: 1,
         most_probable_stx_set: Some(0),
     });
@@ -499,11 +491,7 @@ fn tx_type_tables_ist_domains_and_staged_configs() {
     let (lf, base) = (facts_t(true, false, true), facts_t(false, false, false));
     let t1 = md_idx_luma_tx_type(TX_8X8, dc_ctx(), 1).unwrap();
     let bcfg = |f: &TileCoeffFrameFacts, p, col, ll, luma_tx_type| {
-        let md = TransformToolResidualMetadata {
-            luma_tx_type,
-            ..Default::default()
-        };
-        staged_transform_tool_lossless_base_config(f, p, 0, 0, col, ll, md)
+        staged_transform_tool_lossless_base_config(f, p, 0, 0, col, ll, luma_tx_type)
     };
     assert_eq!(bcfg(&base, 0, DCT_DCT, false, t1).luma_tx_type, t1);
     for (plane, tx_size, inter, col, ltx) in LL_CASES {
@@ -532,23 +520,19 @@ fn secondary_scan_prefix_fsc_tcq_cctx_qm_and_compact_tails() {
     const UP: [u8; 16] = [124, 125, 125, 126, 126, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127];
     #[rustfmt::skip]
     const VP: [u8; 16] = [126, 126, 126, 127, 126, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127];
-    let packed = std::array::from_fn::<_, 35, _>(|i| (i as i32 * 11 + 28) % 29 - 14);
+    let packed = std::array::from_fn::<_, IST_8X8_HEIGHT, _>(|i| (i as i32 * 11 + 28) % 29 - 14);
     let scan = splot_recon::coefficient_scan_slice(32, 32, splot_recon::tx_class(DCT_DCT)).unwrap();
     let pred = [128u8; 1024];
-    let ist0 = Some(IntraIstSyntax {
+    let ist0 = TransformTool::Ist(IntraIstSyntax {
         sec_tx_type: 1,
         most_probable_stx_set: Some(0),
     });
-    let rec = |vals: &[i32], scan_order, eob| {
-        let mut blk = LumaCoeffBlock::empty(DCT_DCT, false);
-        (blk.eob, blk.scan_order, blk.intra_ist) = (eob, scan_order, ist0);
+    let rec_ist = |vals: &[i32], scan_order, eob| {
+        let mut blk = LumaCoeffBlock::new(DCT_DCT, false, false, scan_order, ist0);
+        blk.eob = eob;
         let blk = blk.with_span(0..vals.len(), 1024).unwrap();
-        let (mut out, sp) = (
-            Vec::new(),
-            (180, PlaneId::Y, 5, 5, false, Some(dc_ctx()), BD8),
-        );
-        rec_into(blk.view(vals), &pred, &mut out, sp).unwrap();
-        out
+        let sp = (180, PlaneId::Y, 5, 5, false, Some(dc_ctx()), BD8);
+        rec(blk.view(vals), &pred, sp).unwrap()
     };
     let qm_lvl = |v| QmFrameLevels {
         levels_gt8: [v; 3],
@@ -561,39 +545,26 @@ fn secondary_scan_prefix_fsc_tcq_cctx_qm_and_compact_tails() {
             for (&pos, &v) in scan.iter().zip(slice) {
                 raster[usize::from(pos)] = v;
             }
-            let exp = rec(&raster, false, slice.len() as u16);
-            ok! { exp.as_slice() != pred.as_slice(); rec(slice, true, slice.len() as u16) == exp; }
+            let exp = rec_ist(&raster, false, slice.len() as u16);
+            ok! { exp.as_slice() != pred.as_slice(); rec_ist(slice, true, slice.len() as u16) == exp; }
         }
     }
     let q_fsc = [0, 0, 0, 3, 0, 0, 2, 9, 0, 0, 0, 6, 0, 0, 0, 6];
     for (use_tcq, exp) in FSC_CASES {
-        let (mut out, mut blk) = (Vec::new(), cblk(16, 16, IDTX));
-        blk.use_tcq = use_tcq;
-        rec_into(
-            blk.view(&q_fsc),
-            &P_FSC,
-            &mut out,
-            (78, PlaneId::Y, 2, 2, true, None, BD8),
-        )
-        .unwrap();
+        let mut blk = LumaCoeffBlock::new(IDTX, false, use_tcq, false, TransformTool::None);
+        (blk.eob, blk.quant_len) = (16, 16);
+        let sp = (78, PlaneId::Y, 2, 2, true, None, BD8);
+        let out = rec(blk.view(&q_fsc), &P_FSC, sp).unwrap();
         assert_eq!(out, exp);
     }
     let q_u = [-2, -1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
     let mut u_blk = cblk(7, 16, DCT_ADST);
-    u_blk.cctx_type = Some(5);
+    u_blk.tool = TransformTool::Cctx(5);
     let v_blk = LumaCoeffBlock::empty(DCT_DCT, false);
-    let (u, v) = reconstruct_general_intra_chroma_cctx_pair_with_predictions(
-        u_blk.view(&q_u),
-        &UP,
-        v_blk.view(&[]),
-        &VP,
-        83,
-        2,
-        2,
-        5,
-        false,
-        BD8,
-    )
+    let blocks = [u_blk.view(&q_u), v_blk.view(&[])];
+    let [u, v] = crate::test_support::with_auto_backend!(be => {
+        reconstruct_cctx_pair_with(be, blocks, [&UP[..], &VP], 83, (2, 2), 5, false, BD8)
+    })
     .unwrap();
     eqs! {
         u => [123, 122, 124, 127, 123, 120, 119, 120, 125, 123, 124, 125, 125, 123, 124, 126];

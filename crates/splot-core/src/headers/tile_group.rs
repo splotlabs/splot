@@ -679,38 +679,35 @@ mod tests {
         }
     }
     #[test]
-    fn frame_header_copy_reports_first_mismatch_bit() {
-        let (rec, _) = record_bits("101100101");
-        assert_eq!(
-            parse_frame_header_copy(
-                &mut reader_at_zero(&bits_bytes(|b| b.raw("101101101"))),
-                &rec
+    fn frame_header_copy_reports_mismatch_and_truncation() {
+        for (recorded, probe, expected) in [
+            (
+                "101100101",
+                "101101101",
+                CopyOut::Mismatch { mismatch_bit: 5 },
             ),
-            CopyOut::Mismatch { mismatch_bit: 5 }
-        );
-    }
-    #[test]
-    fn frame_header_copy_reports_truncation_when_payload_short() {
-        let (r10, _) = record_bits("1011001011");
-        assert_eq!(
-            parse_frame_header_copy(&mut reader_at_zero(&bits_bytes(|b| b.raw("101100"))), &r10),
-            CopyOut::Mismatch { mismatch_bit: 6 }
-        );
-        let (r20, _) = record_bits("10110010110100111010");
-        assert_eq!(
-            parse_frame_header_copy(
-                &mut reader_at_zero(&bits_bytes(|b| b.raw("101100101101"))),
-                &r20
+            (
+                "1011001011",
+                "101100",
+                CopyOut::Mismatch { mismatch_bit: 6 },
             ),
-            CopyOut::Mismatch { mismatch_bit: 14 }
-        );
-        assert_eq!(
-            parse_frame_header_copy(
-                &mut reader_at_zero(&bits_bytes(|b| b.raw("10110010"))),
-                &r20
+            (
+                "10110010110100111010",
+                "101100101101",
+                CopyOut::Mismatch { mismatch_bit: 14 },
             ),
-            CopyOut::Truncated { available_bits: 8 }
-        );
+            (
+                "10110010110100111010",
+                "10110010",
+                CopyOut::Truncated { available_bits: 8 },
+            ),
+        ] {
+            let (rec, _) = record_bits(recorded);
+            assert_eq!(
+                parse_frame_header_copy(&mut reader_at_zero(&bits_bytes(|b| b.raw(probe))), &rec),
+                expected
+            );
+        }
     }
     #[test]
     fn structure_single_tile_infers_range_and_payload_boundary() {

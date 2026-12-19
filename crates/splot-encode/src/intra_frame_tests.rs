@@ -87,6 +87,7 @@ fn config(width: u32, height: u32, bit_depth: BitDepth, preset: u8, qp: u16) -> 
     let mut config = Config::new(width, height);
     config.bit_depth = bit_depth;
     config.preset = Preset::new(preset).unwrap();
+    config.preset_overrides = crate::test_support::tool_overrides(preset);
     config.rate_control = RateControlMode::ConstantQp { qp };
     config
 }
@@ -202,7 +203,7 @@ fn resolve_checks_the_coded_tile_layout() {
 fn fast_p6() -> PresetParams {
     PresetParams {
         max_block_log2: 7,
-        ..*Preset::new(9).unwrap().params()
+        ..*crate::test_support::tool_row(9)
     }
 }
 
@@ -360,7 +361,7 @@ fn parity_hiding_streams_decode_to_the_encoder_recon_on_any_thread_count() {
     each_case([(1u8, 40, 24), (6, 72, 40)], |(preset, width, height)| {
         let params: &'static PresetParams = Box::leak(Box::new(PresetParams {
             parity_hiding: true,
-            ..*Preset::new(preset).unwrap().params()
+            ..*crate::test_support::tool_row(preset)
         }));
         let mut config = config(width, height, BitDepth::Ten, preset, 60);
         config.keyint = core::num::NonZeroU32::new(3).unwrap();
@@ -406,7 +407,7 @@ fn parity_hiding_codes_the_frames_without_tcq() {
     {
         let params: &'static PresetParams = Box::leak(Box::new(PresetParams {
             parity_hiding: true,
-            ..*Preset::new(6).unwrap().params()
+            ..*crate::test_support::tool_row(6)
         }));
         assert!(params.tx_type_model_keep > 0);
         let stream = |threads: usize| {
@@ -449,7 +450,7 @@ fn tcq_streams_decode_to_the_encoder_recon_on_any_thread_count() {
         |(preset, width, height, bit_depth, chroma)| {
             let params: &'static PresetParams = Box::leak(Box::new(PresetParams {
                 tcq: Levels::all(true),
-                ..*Preset::new(preset).unwrap().params()
+                ..*crate::test_support::tool_row(preset)
             }));
             let mut config = config(width, height, bit_depth, preset, 60);
             config.keyint = core::num::NonZeroU32::new(3).unwrap();
@@ -491,7 +492,7 @@ fn type_model_params(keep: u8) -> &'static PresetParams {
     Box::leak(Box::new(PresetParams {
         tx_type_depth: 8,
         tx_type_model_keep: keep,
-        ..*Preset::new(6).unwrap().params()
+        ..*crate::test_support::tool_row(6)
     }))
 }
 
@@ -638,7 +639,7 @@ fn cctx_rd_over_every_rotation_decodes_to_the_encoder_recon_on_any_thread_count(
         let stream = |candidates: u8, threads: usize| -> (Vec<u8>, Vec<u8>) {
             let params: &'static PresetParams = Box::leak(Box::new(PresetParams {
                 cctx_candidates: candidates,
-                ..*Preset::new(6).unwrap().params()
+                ..*crate::test_support::tool_row(6)
             }));
             let mut config = config.clone();
             config.threads = splot_parallel::ThreadCount::from(threads);
@@ -689,7 +690,7 @@ fn cfl_zero_alpha_streams_decode_to_the_encoder_recon_on_any_thread_count() {
         let stream = |zero: bool, threads: usize| -> (Vec<u8>, Vec<u8>) {
             let params: &'static PresetParams = Box::leak(Box::new(PresetParams {
                 cfl_zero_alpha: zero,
-                ..*Preset::new(6).unwrap().params()
+                ..*crate::test_support::tool_row(6)
             }));
             let mut config = config.clone();
             config.threads = splot_parallel::ThreadCount::from(threads);
@@ -742,7 +743,7 @@ fn intra_ist_rd_streams_decode_to_the_encoder_recon_on_any_thread_count() {
             let params: &'static PresetParams = Box::leak(Box::new(PresetParams {
                 ist_sets: 7,
                 intra_ist_rd: rd,
-                ..*Preset::new(6).unwrap().params()
+                ..*crate::test_support::tool_row(6)
             }));
             let mut config = config.clone();
             config.threads = splot_parallel::ThreadCount::from(threads);
@@ -802,7 +803,7 @@ fn dip_trials_streams_decode_to_the_encoder_recon_on_any_thread_count() {
                 dip: true,
                 dip_trials: trials,
                 short_refresh: false,
-                ..*Preset::new(6).unwrap().params()
+                ..*crate::test_support::tool_row(6)
             }));
             let mut config = config.clone();
             config.threads = splot_parallel::ThreadCount::from(threads);
@@ -860,7 +861,7 @@ fn tcq_frames_follow_the_preset() {
     let config = config(16, 16, BitDepth::Eight, 6, 60);
     let off: &'static PresetParams = Box::leak(Box::new(PresetParams {
         tcq: Levels::all(false),
-        ..*Preset::new(6).unwrap().params()
+        ..*crate::test_support::tool_row(6)
     }));
     let tq = IntraFrameCoder::with_preset(&config, off)
         .unwrap()
@@ -869,7 +870,8 @@ fn tcq_frames_follow_the_preset() {
         .unwrap();
     assert!(!tq.enable_tcq && !tq.choose_tcq_per_frame);
     let base = Levels::by_frame([true, true, false, false]);
-    assert!(PRESETS.iter().all(|params| params.tcq == base));
+    assert!(PRESETS[..10].iter().all(|params| params.tcq == base));
+    assert_eq!(PRESETS[10].tcq, Levels::all(false));
 }
 
 #[test]
@@ -965,7 +967,7 @@ impl IntraFrameCoder {
         plan: &GopFrame,
         qp: u16,
     ) -> Result<CodedFrame> {
-        let mut coded = self.code_frame(source, plan, qp, &[])?;
+        let mut coded = self.code_frame(&self.state, source, plan, qp, &[])?;
         self.commit(&mut coded)?;
         Ok(coded)
     }
@@ -1670,7 +1672,7 @@ fn inter_stream_of(
         implicit_mask: true,
         interintra: true,
         bawp: true,
-        ..*config.preset.params()
+        ..*crate::test_support::tool_row(config.preset.get())
     }));
     let mut coder = IntraFrameCoder::with_preset(config, preset).unwrap();
     let mut planner = crate::gop::GopPlanner::new(config.keyint, 4);
@@ -1705,9 +1707,16 @@ fn inter_stream_of(
     tools.2.7 = gm::random_models(seed);
     let filters = FrameFilterParams::default();
     let core = plan
-        .header(&coder.sequence, &coder.references, qindex, &filters, tools)
+        .header(
+            &coder.sequence,
+            &coder.state.references,
+            qindex,
+            &filters,
+            tools,
+        )
         .unwrap();
-    let mut writer = KeyFrameTileWriter::new(&coder.sequence, &core, &coder.references, 0).unwrap();
+    let mut writer =
+        KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
     let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
     let sb = writer.syntax().superblock_size4() * 4;
     let source = frame(config, 1);
@@ -1737,7 +1746,7 @@ fn inter_stream_of(
     let unit = plan
         .temporal_unit(
             &coder.sequence,
-            &coder.references,
+            &coder.state.references,
             (qindex, &filters, tools),
             &core,
             (&[&tile], 1),
@@ -1911,7 +1920,7 @@ fn search_frame_at(
     let core = plan
         .header(
             &coder.sequence,
-            &coder.references,
+            &coder.state.references,
             u32::from(qindex),
             &FrameFilterParams::default(),
             crate::gop::frame_tools(
@@ -1921,7 +1930,8 @@ fn search_frame_at(
             ),
         )
         .unwrap();
-    let mut writer = KeyFrameTileWriter::new(&coder.sequence, &core, &coder.references, 0).unwrap();
+    let mut writer =
+        KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
     let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
     let sb = writer.syntax().superblock_size4() * 4;
     let padded = PaddedSource::new(source, coder.chroma, mi_cols * 4 + sb, mi_rows * 4 + sb);
@@ -2077,7 +2087,7 @@ fn tiled_stream(
         rows_log2,
     };
     config.threads = splot_parallel::ThreadCount::from(threads);
-    let preset = params.unwrap_or(config.preset.params());
+    let preset = params.unwrap_or(crate::test_support::tool_row(config.preset.get()));
     let mut coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
     let coded: Vec<CodedFrame> = (0..3)
         .map(|index| {
@@ -2135,7 +2145,7 @@ fn all_tools_decode_alike_on_any_thread_count() {
             implicit_mask: true,
             tip: 2,
             warp: 1,
-            ..*Preset::new(9).unwrap().params()
+            ..*crate::test_support::tool_row(9)
         }));
         let coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
         carry::planned_stream_of(&config, coder, panning_frame, 150)
@@ -2159,17 +2169,17 @@ fn all_tools_decode_alike_on_any_thread_count() {
 }
 
 /// Preset 9 refining to eighth samples in frames up to `base_q_idx` 100.
-static EIGHTH_PEL: PresetParams = PresetParams {
+static EIGHTH_PEL: std::sync::LazyLock<PresetParams> = std::sync::LazyLock::new(|| PresetParams {
     subpel_depth: 3,
     eighth_pel_max_qindex: 100,
-    ..PRESETS[9]
-};
+    ..*crate::test_support::tool_row(9)
+});
 
 /// [`EIGHTH_PEL`] refining to quarter samples.
-static QUARTER_PEL: PresetParams = PresetParams {
+static QUARTER_PEL: std::sync::LazyLock<PresetParams> = std::sync::LazyLock::new(|| PresetParams {
     subpel_depth: 2,
-    ..EIGHTH_PEL
-};
+    ..*EIGHTH_PEL
+});
 
 /// Eighth-pel refinement up to the preset's quantizer threshold: the search
 /// picks odd vector components, the stream decodes to the encoder recon, and
@@ -2178,21 +2188,21 @@ static QUARTER_PEL: PresetParams = PresetParams {
 #[test]
 fn eighth_pel_vectors_decode_to_the_encoder_recon_on_any_thread_count() {
     let case = (72, 8, BitDepth::Eight, 9, 100, (1, 0));
-    let (one, expected) = tiled_stream(case, 1, Some(&EIGHTH_PEL));
+    let (one, expected) = tiled_stream(case, 1, Some(&*EIGHTH_PEL));
     assert_same_samples(&decode(&one.concat()), &expected, "eighth-pel");
     {
         let threads = 2;
-        let (units, _) = tiled_stream(case, threads, Some(&EIGHTH_PEL));
+        let (units, _) = tiled_stream(case, threads, Some(&*EIGHTH_PEL));
         assert!(units == one, "{threads} threads");
     }
     let above = (72, 8, BitDepth::Eight, 9, 101, (1, 0));
     assert_eq!(
-        tiled_stream(above, 1, Some(&EIGHTH_PEL)).0,
-        tiled_stream(above, 1, Some(&QUARTER_PEL)).0
+        tiled_stream(above, 1, Some(&*EIGHTH_PEL)).0,
+        tiled_stream(above, 1, Some(&*QUARTER_PEL)).0
     );
     let config = config(72, 8, BitDepth::Eight, 9, 90);
     let mut coder = IntraFrameCoder::new(&config).unwrap();
-    coder.preset = EIGHTH_PEL;
+    coder.preset = *EIGHTH_PEL;
     let key = crate::gop::plan(0, config.keyint);
     coder
         .encode_frame(&panning_frame(&config, 0), &key, 90)
@@ -2297,6 +2307,8 @@ mod repeat;
 mod restriction;
 #[path = "intra_frame_segmentation_tests.rs"]
 mod segmentation;
+#[path = "intra_frame_speed_tests.rs"]
+mod speed;
 #[path = "intra_frame_still_tests.rs"]
 mod still;
 #[path = "intra_frame_switch_tests.rs"]
@@ -2352,6 +2364,20 @@ fn order_hints_map_references_to_display_pairs() {
     );
     assert_eq!(plan(7).order_hint, 2, "frame 5 is a key frame");
     assert_eq!(pairs(7, &[1, 3]), [Some((7, 6)), Some((7, 8))]);
+}
+
+/// A 72x40 panning stream at preset 6 with custom config tweaks.
+fn panning_p6_stream(
+    (chroma, bit_depth): (PixelFormat, BitDepth),
+    frames: u32,
+    threads: usize,
+    configure: impl FnOnce(&mut Config),
+) -> (Vec<Vec<u8>>, Vec<u8>) {
+    let mut cfg = config(72, 40, bit_depth, 6, 150);
+    cfg.chroma = chroma;
+    cfg.threads = splot_parallel::ThreadCount::from(threads);
+    configure(&mut cfg);
+    encode_frames(&cfg, (0..frames).map(|index| panning_frame(&cfg, index)))
 }
 
 #[test]

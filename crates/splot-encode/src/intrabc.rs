@@ -57,16 +57,29 @@ impl BvSearch {
     pub(crate) fn new(luma: &[u16], stride: usize, (width, height): (usize, usize)) -> Self {
         let columns = (width + 1).saturating_sub(SIDE);
         let rows = (height + 1).saturating_sub(SIDE);
-        let mut row_hashes = vec![0u32; columns * height];
-        for (y, out) in row_hashes.chunks_exact_mut(columns.max(1)).enumerate() {
-            if let Some(row) = luma.get(y * stride..y * stride + width) {
-                kernels().row_hashes(row, out);
-            }
-        }
         let mut hashes = vec![0u32; columns * rows];
-        for (y, out) in hashes.chunks_exact_mut(columns.max(1)).enumerate() {
-            let run = |j: usize| &row_hashes[(y + j) * columns..(y + j + 1) * columns];
-            kernels().column_hashes(core::array::from_fn(run), out);
+        if !hashes.is_empty() {
+            let mut row_hashes = vec![0u32; columns * SIDE];
+            let slot = |y: usize| {
+                let start = y % SIDE * columns;
+                start..start + columns
+            };
+            for y in 0..height {
+                let out = &mut row_hashes[slot(y)];
+                if let Some(row) = luma.get(y * stride..y * stride + width) {
+                    kernels().row_hashes(row, out);
+                } else {
+                    out.fill(0);
+                }
+                if y + 1 >= SIDE {
+                    let top = y + 1 - SIDE;
+                    let run = |j| &row_hashes[slot(top + j)];
+                    kernels().column_hashes(
+                        core::array::from_fn(run),
+                        &mut hashes[top * columns..][..columns],
+                    );
+                }
+            }
         }
         let mut prev = vec![u32::MAX; hashes.len()];
         if !hashes.is_empty() {
@@ -557,6 +570,14 @@ mod tests {
         }
         plane[(12 + 7) * 64 + 24 + 15] ^= 1;
         plane
+    }
+
+    #[test]
+    fn finds_a_copy_after_nine_strided_rows() {
+        let plane: Vec<u16> = (0..17 * 11).map(|i| (i % 99) as u16).collect();
+        let search = BvSearch::new(&plane, 11, (8, 17));
+        let found = search.search((&plane, 11), (0, 9, 8, 8), |_| true, false);
+        assert_eq!(found, Some(([-9 * 8, 0], 0)));
     }
 
     #[test]

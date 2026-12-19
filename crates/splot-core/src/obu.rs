@@ -101,12 +101,32 @@ pub enum PayloadStatus<'a, T> {
         payload: &'a [u8],
     },
 }
+/// An OBU payload whose syntax parsed, with the separate result of the payload end (AV2 § 5.2.1).
+#[derive(Debug)]
+pub struct ObuPayload<'a> {
+    /// The typed syntax, which stays available when `tail` is an error.
+    pub syntax: PayloadStatus<'a, ParsedObu>,
+    /// The extension flag and the trailing bits. `None` when the parser did not reach them.
+    pub tail: Option<Result<()>>,
+}
 impl FramePayloadPrefix {
     /// Stable snake-case label for tools and JSON output.
     pub const fn label(&self) -> &'static str {
         match self {
             Self::TileGroup(_) => "tile_group_prefix",
             Self::FrameHeader(_) => "frame_header_prefix",
+        }
+    }
+    /// The frame header prefix and the number of payload bits before its end.
+    ///
+    /// `None` for a tile group without a first frame header.
+    pub const fn frame_header(&self) -> Option<(&FrameHeaderPrefix, u64)> {
+        match self {
+            Self::TileGroup(group) => match &group.frame_header {
+                Some(header) => Some((header, group.consumed_bits)),
+                None => None,
+            },
+            Self::FrameHeader(header) => Some((header, header.consumed_bits)),
         }
     }
 }
@@ -157,7 +177,7 @@ pub fn dispatch_obu_payload(
     payload: &[u8],
     payload_offset: ByteOffset,
 ) -> Result<PayloadStatus<'_, ParsedObu>> {
-    dispatch_obu_payload_impl(header, payload, payload_offset, &mut NoopObserver)
+    parse_obu_payload(header, payload, payload_offset, None, &mut NoopObserver)?.complete(payload)
 }
 /// Dispatches an OBU payload while reporting syntax events to `observer` (AV2 § 5.2.1).
 ///
@@ -169,51 +189,73 @@ pub fn dispatch_obu_payload_observed<'a>(
     payload_offset: ByteOffset,
     observer: &mut dyn SyntaxObserver,
 ) -> Result<PayloadStatus<'a, ParsedObu>> {
-    dispatch_obu_payload_impl(header, payload, payload_offset, &mut { observer })
+    parse_obu_payload(header, payload, payload_offset, None, &mut { observer })?.complete(payload)
 }
-fn dispatch_obu_payload_impl<'a, O: SyntaxObserver>(
+impl<'a> ObuPayload<'a> {
+    const fn without_tail(syntax: PayloadStatus<'a, ParsedObu>) -> Self {
+        Self { syntax, tail: None }
+    }
+    fn complete(self, payload: &'a [u8]) -> Result<PayloadStatus<'a, ParsedObu>> {
+        self.tail.unwrap_or(Ok(()))?;
+        if let PayloadStatus::Parsed(ParsedObu::SequenceHeader(seq)) = &self.syntax
+            && let Some(feature) = seq.unimplemented_at
+        {
+            return Ok(PayloadStatus::Unimplemented { feature, payload });
+        }
+        Ok(self.syntax)
+    }
+}
+pub(crate) fn parse_obu_payload<'a, O: SyntaxObserver>(
     header: ObuHeader,
     payload: &'a [u8],
     payload_offset: ByteOffset,
+    first_picture_in_tu: Option<bool>,
     observer: &mut O,
-) -> Result<PayloadStatus<'a, ParsedObu>> {
+) -> Result<ObuPayload<'a>> {
     let mut reader = BitReader::new(payload, payload_offset);
     let mut sr = SyntaxReader::new(&mut reader, observer);
     let parsed = match header.obu_type {
-        ObuType::Reserved0 | ObuType::Reserved(_) => return Ok(PayloadStatus::Opaque(payload)),
+        ObuType::Reserved0 | ObuType::Reserved(_) => {
+            return Ok(ObuPayload::without_tail(PayloadStatus::Opaque(payload)));
+        }
         ObuType::TemporalDelimiter => {
-            if !payload.is_empty() {
-                parse_trailing_bits_with_reader(&mut sr, (payload.len() as u64).saturating_mul(8))?;
-            }
-            return Ok(PayloadStatus::Parsed(ParsedObu::TemporalDelimiter));
+            let bits = (payload.len() as u64).saturating_mul(8);
+            let tail = (bits != 0).then(|| parse_trailing_bits_with_reader(&mut sr, bits));
+            return Ok(ObuPayload {
+                syntax: PayloadStatus::Parsed(ParsedObu::TemporalDelimiter),
+                tail,
+            });
         }
         ObuType::Padding => {
-            return Ok(PayloadStatus::Parsed(ParsedObu::Padding(
-                parse_padding_obu_impl(payload, payload_offset, sr.observer_mut())?,
+            let padding = parse_padding_obu_impl(payload, payload_offset, sr.observer_mut())?;
+            return Ok(ObuPayload::without_tail(PayloadStatus::Parsed(
+                ParsedObu::Padding(padding),
             )));
         }
         t if t.is_tile_group() => {
-            let prefix = parse_tile_group_prefix_with_reader(&mut sr, t, None)?;
-            return Ok(PayloadStatus::PrefixParsed {
+            let prefix = parse_tile_group_prefix_with_reader(&mut sr, t, first_picture_in_tu)?;
+            return Ok(ObuPayload::without_tail(PayloadStatus::PrefixParsed {
                 prefix: FramePayloadPrefix::TileGroup(prefix),
                 blocked_on: BLOCKED_ON_ACTIVE_SEQUENCE_HEADER_STATE,
                 feature: "AV2-5.19-TILE-GROUP",
-            });
+            }));
         }
-        t if t.is_sef() || t.is_tip_frame() || t == ObuType::BridgeFrame => {
-            let prefix = parse_frame_header_prefix_with_reader(&mut sr, t, None)?;
-            return Ok(PayloadStatus::PrefixParsed {
+        t if t.is_frame_bearing() => {
+            let prefix = parse_frame_header_prefix_with_reader(&mut sr, t, first_picture_in_tu)?;
+            return Ok(ObuPayload::without_tail(PayloadStatus::PrefixParsed {
                 prefix: FramePayloadPrefix::FrameHeader(prefix),
                 blocked_on: BLOCKED_ON_ACTIVE_SEQUENCE_HEADER_STATE,
                 feature: "AV2-5.18-FRAME-HEADER",
-            });
+            }));
         }
         ObuType::SequenceHeader => {
-            let seq = parse_sequence_header_with_reader(&mut sr, None)?;
-            if let Some(feature) = seq.unimplemented_at {
-                return Ok(PayloadStatus::Unimplemented { feature, payload });
+            let seq = Box::new(parse_sequence_header_with_reader(&mut sr, None)?);
+            let modeled = seq.is_fully_parsed();
+            let syntax = ParsedObu::SequenceHeader(seq);
+            if !modeled {
+                return Ok(ObuPayload::without_tail(PayloadStatus::Parsed(syntax)));
             }
-            ParsedObu::SequenceHeader(Box::new(seq))
+            syntax
         }
         ObuType::Msdo => ParsedObu::Msdo(parse_msdo_with_reader(&mut sr)?),
         ObuType::MultiFrameHeader => {
@@ -247,14 +289,17 @@ fn dispatch_obu_payload_impl<'a, O: SyntaxObserver>(
             parse_metadata_group_with_reader(&mut sr, header.extended_layer_id)?,
         )),
         _ => {
-            return Ok(PayloadStatus::Unimplemented {
+            return Ok(ObuPayload::without_tail(PayloadStatus::Unimplemented {
                 feature: "AV2-5.2.1-OBU-DISPATCH",
                 payload,
-            });
+            }));
         }
     };
-    finish_obu_payload_with_reader(&mut sr, payload, header.obu_type.is_extensible_obu())?;
-    Ok(PayloadStatus::Parsed(parsed))
+    let extensible = header.obu_type.is_extensible_obu();
+    Ok(ObuPayload {
+        syntax: PayloadStatus::Parsed(parsed),
+        tail: Some(finish_obu_payload_with_reader(&mut sr, payload, extensible)),
+    })
 }
 noop_parsers! {
     /// Validates extension flag and trailing bits at the OBU boundary (AV2 § 5.2.1).
@@ -549,6 +594,20 @@ mod tests {
                 "buffer_removal_timing_obu",
                 "AV2-5.12-BUFFER-REMOVAL-TIMING",
             ),
+            (
+                &[0x58],
+                Some(ObuType::QuantizationMatrix),
+                &[0x00, 0x00, 0x80],
+                "quantizer_matrix_obu",
+                "AV2-5.13-QUANTIZATION-MATRIX",
+            ),
+            (
+                &[0x5C],
+                Some(ObuType::FilmGrain),
+                &[0x00, 0xC0],
+                "film_grain_obu",
+                "AV2-5.14-FILM-GRAIN",
+            ),
         ];
         for &(hdr, exp_ty, payload, name, fid) in cases {
             let h = read_obu_header(hdr, ByteOffset::new(0)).unwrap();
@@ -562,34 +621,6 @@ mod tests {
             };
             assert_eq!((parsed.syntax_name(), parsed.feature_id()), (name, fid));
         }
-    }
-    #[test]
-    fn dispatch_parses_quantizer_matrix_payload() {
-        let h = read_obu_header(&[0x58], ByteOffset::new(0)).unwrap();
-        assert_eq!(h.obu_type, ObuType::QuantizationMatrix);
-        let PayloadStatus::Parsed(p) =
-            dispatch_obu_payload(h, &[0x00, 0x00, 0x80], ByteOffset::new(1)).unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(
-            (p.syntax_name(), p.feature_id()),
-            ("quantizer_matrix_obu", "AV2-5.13-QUANTIZATION-MATRIX")
-        );
-    }
-    #[test]
-    fn dispatch_parses_film_grain_payload() {
-        let h = read_obu_header(&[0x5C], ByteOffset::new(0)).unwrap();
-        assert_eq!(h.obu_type, ObuType::FilmGrain);
-        let PayloadStatus::Parsed(p) =
-            dispatch_obu_payload(h, &[0x00, 0xC0], ByteOffset::new(1)).unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(
-            (p.syntax_name(), p.feature_id()),
-            ("film_grain_obu", "AV2-5.14-FILM-GRAIN")
-        );
     }
     #[test]
     fn dispatch_parses_tile_group_prefix_and_blocks_on_state() {

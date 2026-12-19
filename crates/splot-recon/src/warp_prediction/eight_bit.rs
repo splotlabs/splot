@@ -4,8 +4,8 @@
 //! § 7.13.3.19 8-bit warp of an interior 8x8 section in byte lanes.
 
 use super::{
-    ProjectedCenter, Shear, WARP_FILTER_CENTER, WARP_FILTER_TAPS, WARPED_FILTERS, WARPED_TAPS,
-    WARPEDDIFF_PREC_BITS, WarpPredictBlockParams, two_tap_phase,
+    ProjectedCenter, WARP_FILTER_CENTER, WARP_FILTER_TAPS, WARPED_FILTERS, WARPED_TAPS,
+    WARPEDDIFF_PREC_BITS, WarpPredictBlockParams, WarpShear, two_tap_phase,
 };
 use crate::PlaneSlice;
 use crate::format::ReconSample;
@@ -114,7 +114,7 @@ impl<'a> Window<'a> {
 pub(super) fn section<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     reference: &PlaneSlice<'_, T>,
-    shear: &Shear,
+    shear: &WarpShear,
     projected: &ProjectedCenter,
     origin: Option<(usize, usize)>,
     params: &WarpPredictBlockParams,
@@ -256,7 +256,7 @@ pub(super) fn put_row<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     reference: &PlaneSlice<'_, T>,
     params: &WarpPredictBlockParams,
-    shear: &Shear,
+    shear: &WarpShear,
     sections: usize,
     output: &mut [T],
     stride: usize,

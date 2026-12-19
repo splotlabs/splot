@@ -56,7 +56,7 @@ fn ccso_stream_tiles(
     for index in 0..3 {
         let plan = crate::gop::plan(u64::from(index), config.keyint);
         let mut coded = coder
-            .code_frame(&panning_frame(&config, index), &plan, qp, &[])
+            .code_frame(&coder.state, &panning_frame(&config, index), &plan, qp, &[])
             .unwrap();
         let core = &coded.reference.as_ref().unwrap().0;
         flags.push(flag(core));
@@ -73,7 +73,7 @@ fn ccso_stream_tiles(
 /// it and no frame codes it.
 #[test]
 fn ccso_frames_decode_to_the_encoder_recon_on_any_thread_count() {
-    let on = Preset::new(9).unwrap().params();
+    let on = crate::test_support::tool_row(9);
     let (one, recon, flags, enabled) = ccso_stream((1, PixelFormat::Yuv420), on);
     assert!(
         enabled && flags[0] && flags[1..].contains(&true),
@@ -98,7 +98,7 @@ fn ccso_frames_decode_to_the_encoder_recon_on_any_thread_count() {
 /// the tiles merge with the chroma subsampling of the stream.
 #[test]
 fn ccso_422_and_444_tiles_decode_to_the_encoder_recon() {
-    let on = Preset::new(9).unwrap().params();
+    let on = crate::test_support::tool_row(9);
     for chroma in [PixelFormat::Yuv422, PixelFormat::Yuv444] {
         let (units, recon, flags, _) = ccso_stream((2, chroma), on);
         assert!(flags.contains(&true), "{chroma:?}: {flags:?}");
@@ -114,7 +114,7 @@ fn avm_decodes_ccso_frames_like_splot() {
         return;
     };
     let (units, recon, flags, _) =
-        ccso_stream((2, PixelFormat::Yuv420), Preset::new(9).unwrap().params());
+        ccso_stream((2, PixelFormat::Yuv420), crate::test_support::tool_row(9));
     assert!(flags.contains(&true), "{flags:?}");
     let avm = avm_decode(&avmdec, &units, (200, 96), BitDepth::Eight, "ccso");
     assert!(avm == recon, "AVM output differs");
@@ -124,7 +124,7 @@ fn avm_decodes_ccso_frames_like_splot() {
 fn with_full_ladder() -> &'static PresetParams {
     Box::leak(Box::new(PresetParams {
         ccso_candidates: 112,
-        ..*Preset::new(9).unwrap().params()
+        ..*crate::test_support::tool_row(9)
     }))
 }
 
@@ -165,7 +165,7 @@ fn full_ccso_ladder_frames_decode_to_the_encoder_recon_on_any_thread_count() {
             "{threads} threads"
         );
     }
-    let base = Preset::new(9).unwrap().params();
+    let base = crate::test_support::tool_row(9);
     let (_, _, off, _) = ccso_stream_with((1, yuv, 90), base, new_ccso_choice);
     assert!(!off.contains(&true), "{off:?}");
 }
@@ -202,7 +202,7 @@ fn wide_band_offsets(core: &FrameHeaderCore) -> bool {
 fn wide_band_offsets_decode_to_the_encoder_recon() {
     let wide: &'static PresetParams = Box::leak(Box::new(PresetParams {
         ccso_bo_band_log2: 6,
-        ..*Preset::new(9).unwrap().params()
+        ..*crate::test_support::tool_row(9)
     }));
     let forced = |preset| {
         crate::loop_filter::ccso::FORCE_WIDE_BANDS.with(|force| force.set(true));
@@ -213,7 +213,7 @@ fn wide_band_offsets_decode_to_the_encoder_recon() {
     let (units, recon, flags, _) = forced(wide);
     assert!(flags.iter().all(|&flag| flag), "{flags:?}");
     assert_same_samples(&decode(&units.concat()), &recon, "wide band offsets");
-    let (_, _, off, _) = forced(Preset::new(9).unwrap().params());
+    let (_, _, off, _) = forced(crate::test_support::tool_row(9));
     assert!(!off.contains(&true), "{off:?}");
 }
 
@@ -221,7 +221,7 @@ fn wide_band_offsets_decode_to_the_encoder_recon() {
 fn with_reuse() -> &'static PresetParams {
     Box::leak(Box::new(PresetParams {
         ccso_reuse: 1,
-        ..*Preset::new(9).unwrap().params()
+        ..*crate::test_support::tool_row(9)
     }))
 }
 
@@ -257,7 +257,7 @@ fn ccso_reuse_frames_decode_to_the_encoder_recon_on_any_thread_count() {
         let threads = 2;
         assert!(forced(threads, with_reuse()).0 == one, "{threads} threads");
     }
-    let (_, _, off, _) = forced(1, Preset::new(9).unwrap().params());
+    let (_, _, off, _) = forced(1, crate::test_support::tool_row(9));
     assert!(!off.contains(&true), "{off:?}");
     let (_, _, natural, _) = ccso_stream_with((1, yuv, 170), with_reuse(), reuses_ccso);
     assert!(
@@ -286,7 +286,7 @@ fn avm_decodes_ccso_reuse_frames_like_splot() {
 fn with_block_reuse() -> &'static PresetParams {
     Box::leak(Box::new(PresetParams {
         ccso_reuse: 2,
-        ..*Preset::new(9).unwrap().params()
+        ..*crate::test_support::tool_row(9)
     }))
 }
 
@@ -372,7 +372,7 @@ fn facade_saves_the_ccso_parameters_of_each_slot() {
     let mut planner = crate::gop::GopPlanner::new(config.keyint, coder.preset.mini_gop_size.min(4));
     let saved = |coder: &IntraFrameCoder| -> Vec<Option<splot_core::headers::frame::CcsoParams>> {
         (0..8)
-            .map(|slot| coder.references.ccso_params(slot).cloned())
+            .map(|slot| coder.state.references.ccso_params(slot).cloned())
             .collect()
     };
     let (mut queued, mut cases) = (9, [0usize; 4]);
@@ -383,7 +383,9 @@ fn facade_saves_the_ccso_parameters_of_each_slot() {
             match step {
                 crate::gop::GopStep::Code(plan) => {
                     let source = panning_frame(&config, plan.display_index as u32);
-                    let mut coded = coder.code_frame(&source, &plan, 170, &[]).unwrap();
+                    let mut coded = coder
+                        .code_frame(&coder.state, &source, &plan, 170, &[])
+                        .unwrap();
                     let core = coded.reference.as_ref().unwrap().0.ccso_params.clone();
                     coder.commit(&mut coded).unwrap();
                     let after = saved(&coder);

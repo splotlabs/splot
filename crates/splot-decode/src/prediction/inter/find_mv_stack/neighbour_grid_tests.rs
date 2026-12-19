@@ -27,10 +27,9 @@ helpers! {
         grid.record_flags(0, 0, 4, 4, inter_flags(0, None, motion_mode, false));
         grid
     }
-    fn record_warp_leaf(grid: &mut NeighbourMvGrid, (r, c, w, h): (usize, usize, usize, usize), refs: (i8, Option<i8>), mv: [MotionVector; 2], cwp_weight: i16, (stored_warp, splat_warp): (Option<WarpModel>, [Option<WarpModel>; 2])) {
-        let mode = if stored_warp.is_some() { MotionMode::LocalWarp } else { MotionMode::Simple };
-        grid.record_flags(r, c, w, h, inter_flags(refs.0, refs.1, mode, false));
-        grid.record_motion(r, c, w, h, NeighbourMotionValues { mv, cwp_weight, stored_warp, global_mv: [false, false], splat_warp });
+    fn record_warp_leaf(grid: &mut NeighbourMvGrid, (r, c, w, h): (usize, usize, usize, usize), refs: (i8, Option<i8>), mv: [MotionVector; 2], cwp_weight: i16, splat_warp: [Option<WarpModel>; 2]) {
+        grid.record_flags(r, c, w, h, inter_flags(refs.0, refs.1, MotionMode::LocalWarp, false));
+        grid.record_motion(r, c, w, h, NeighbourMotionValues { mv, cwp_weight, global_mv: [false, false], splat_warp });
     }
     fn partition_leaves(r: usize, c: usize, size: usize, seed: &mut u32, out: &mut Vec<[usize; 4]>) {
         *seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
@@ -58,23 +57,24 @@ test_fns! {
         let model = [131_072, 65_536, 69_632, 4_096, -4_096, 69_632];
 
         let mut g_glob = leaf_grid(MotionMode::Simple);
-        g_glob.record_motion(0, 0, 4, 4, NeighbourMotionValues { mv: [mv0, MotionVector::ZERO], cwp_weight: CWP_EQUAL, stored_warp: None, global_mv: [true, false], splat_warp: [None, None] });
+        g_glob.record_motion(0, 0, 4, 4, NeighbourMotionValues { mv: [mv0, MotionVector::ZERO], cwp_weight: CWP_EQUAL, global_mv: [true, false], splat_warp: [None, None] });
         for (r, c) in [(0, 0), (0, 3), (3, 0), (3, 3)] {
             let cell = g_glob.get(r, c).unwrap();
             assert_eq!((cell.motion.warp_params(), cell.motion.is_global_mv(0), cell.motion.sub_mv), (None, true, mv0));
         }
 
         let mut g_warp = leaf_grid(MotionMode::LocalWarp);
-        g_warp.record_motion(0, 0, 4, 4, NeighbourMotionValues { mv: [mv0, MotionVector::ZERO], cwp_weight: CWP_EQUAL, stored_warp: Some(model), global_mv: [false, false], splat_warp: [Some(model), None] });
+        g_warp.record_motion(0, 0, 4, 4, NeighbourMotionValues { mv: [mv0, MotionVector::ZERO], cwp_weight: CWP_EQUAL, global_mv: [false, false], splat_warp: [Some(model), None] });
         assert_eq!(g_warp.get(3, 3).unwrap().motion.sub_mv, warp_sub_mv_at(model, 0, 0, 3, 3));
         assert_ne!(g_warp.get(0, 0).unwrap().motion.sub_mv, g_warp.get(3, 3).unwrap().motion.sub_mv);
 
         let mv_pair = [mv0, MotionVector { row: 12, col: -8 }];
-        let values = NeighbourMotionValues { mv: mv_pair, cwp_weight: CWP_EQUAL, stored_warp: None, global_mv: [false, true], splat_warp: [None, Some(model)] };
+        let values = NeighbourMotionValues { mv: mv_pair, cwp_weight: CWP_EQUAL, global_mv: [false, true], splat_warp: [None, Some(model)] };
         let mut g_list = leaf_grid(MotionMode::Simple);
         g_list.record_motion(0, 0, 2, 2, values);
         assert!(g_list.flags_at(1, 1).is_some() && g_list.get(1, 1).is_none());
         g_list.record_motion(0, 0, 4, 4, values);
+        assert_eq!(g_list.splat_models(g_list.probe(3, 3).unwrap()), [None, Some(model)]);
         let cell = g_list.get(3, 3).unwrap();
         assert_eq!((cell.motion.warp_params(), cell.motion.is_global_mv(0), cell.motion.is_global_mv(1), cell.motion.sub_mv, cell.motion.sub_mv1), (None, false, true, mv_pair[0], warp_sub_mv_at(model, 0, 0, 3, 3)));
 
@@ -88,17 +88,19 @@ test_fns! {
         assert!(win.flags_at(10, 0).is_none() && !win.window_violated());
         assert!(win.flags_at(3, 0).is_none() && win.window_violated());
 
-        let inter1 = inter_flags(1, None, MotionMode::Simple, false);
         let mut sent = grid_for(8..40, 4..9, 8, NeighbourGridMode::Motion);
         for sb_row in [8, 16, 24, 32] {
             sent.enter_sb_row(sb_row);
-            sent.record_flags(sb_row, 4, 4, 8, inter1);
+            for col in [4, 6] { sent.record_flags(sb_row, col, 2, 8, NON_INTER_FLAG_SYNTAX); }
+            assert!(sent.get(sb_row as i32, 4).is_none());
+            sent.resolve_new_intra_leaves();
             for r in -2..44 {
                 if r < sb_row as i32 - 4 && r >= 8 { continue; }
                 for c in -2..12 {
                     let in_leaf = r >= sb_row as i32 && r < (sb_row + 8) as i32 && (4..8).contains(&c);
                     let in_prev = sb_row > 8 && r >= (sb_row - 4) as i32 && r < sb_row as i32 && (4..8).contains(&c);
                     assert_eq!(sent.flags_at(r, c).is_some(), in_leaf || in_prev, "({r}, {c}) in row {sb_row}");
+                    assert_eq!(sent.get(r, c).map(|cell| cell.motion.mv), (in_leaf || in_prev).then_some(MotionVector::ZERO));
                 }
             }
         }
@@ -168,11 +170,11 @@ test_fns! {
         let warp = [65_536, 128, -64, 65_536, 12, -4];
         let inter = NeighbourFlagSyntax { is_inter: true, ref_frame0: 0, ..NON_INTER_FLAG_SYNTAX };
         let warp_leaf = grid.record_flags(0, 0, 2, 2, inter);
-        grid.record_leaf_motion(warp_leaf, 0, 0, 2, 2, NeighbourMotionValues { mv: [MotionVector { row: 8, col: -4 }, MotionVector::ZERO], splat_warp: [Some(warp), None], stored_warp: Some(warp), ..ZERO_NEIGHBOUR_MOTION_VALUES });
+        grid.record_leaf_motion(warp_leaf, 0, 0, 2, 2, NeighbourMotionValues { mv: [MotionVector { row: 8, col: -4 }, MotionVector::ZERO], splat_warp: [Some(warp), None], ..ZERO_NEIGHBOUR_MOTION_VALUES });
         let plain_leaf = grid.record_flags(0, 2, 2, 2, inter);
         grid.record_leaf_motion(plain_leaf, 0, 2, 2, 2, NeighbourMotionValues { mv: [MotionVector { row: -12, col: 16 }, MotionVector::ZERO], ..ZERO_NEIGHBOUR_MOTION_VALUES });
         let stored_warp_leaf = grid.planes.leaves[warp_leaf as usize];
-        assert_eq!((stored_warp_leaf.models_index(), grid.splat_models(&stored_warp_leaf), grid.probe(0, 0).and_then(|p| p.stored_warp())), (65_540, [Some(warp), None], Some(warp)));
+        assert_eq!((stored_warp_leaf.models_index(), grid.splat_models(&stored_warp_leaf), grid.probe(0, 0).and_then(|p| grid.splat(p, 0))), (65_540, [Some(warp), None], Some(warp)));
         let plain = grid.get(0, 2).expect("non-warp leaf must resolve");
         assert_eq!((plain.motion.mv, grid.planes.leaves[plain_leaf as usize].models_index()), (MotionVector { row: -12, col: 16 }, 0));
     }
@@ -191,25 +193,25 @@ test_fns! {
             for rr in base_r..base_r + 4 {
                 for cc in 0..cols {
                     let m = model0(tag);
-                    record_warp_leaf(&mut grid, (rr, cc, 1, 1), (1, None), [mv_for(sb, tag & 7), MotionVector::ZERO], CWP_EQUAL, (Some(m), [Some(m), None]));
+                    record_warp_leaf(&mut grid, (rr, cc, 1, 1), (1, None), [mv_for(sb, tag & 7), MotionVector::ZERO], CWP_EQUAL, [Some(m), None]);
                     tag += 1;
                 }
             }
             let sm = model0(sb * 10 + 1);
-            record_warp_leaf(&mut grid, (base_r + 2, 0, 8, 6), (1, None), [mv_for(sb, 1), MotionVector::ZERO], CWP_EQUAL, (Some(sm), [Some(sm), None]));
-            record_warp_leaf(&mut grid, (base_r + 4, 8, 8, 4), (1, Some(2)), [mv_for(sb, 2), mv_for(sb, 3)], 24, (Some(model0(sb * 10 + 2)), [Some(model0(sb * 10 + 3)), Some(model1(sb * 10 + 4))]));
+            record_warp_leaf(&mut grid, (base_r + 2, 0, 8, 6), (1, None), [mv_for(sb, 1), MotionVector::ZERO], CWP_EQUAL, [Some(sm), None]);
+            record_warp_leaf(&mut grid, (base_r + 4, 8, 8, 4), (1, Some(2)), [mv_for(sb, 2), mv_for(sb, 3)], 24, [Some(model0(sb * 10 + 3)), Some(model1(sb * 10 + 4))]);
             if sb > 0 {
                 let pb = (sb - 1) * sb_h4;
                 let (exp_sm, exp_smv) = (model0((sb - 1) * 10 + 1), mv_for(sb - 1, 1));
-                let (exp_cs, exp_c0, exp_c1) = (model0((sb - 1) * 10 + 2), model0((sb - 1) * 10 + 3), model1((sb - 1) * 10 + 4));
+                let (exp_c0, exp_c1) = (model0((sb - 1) * 10 + 3), model1((sb - 1) * 10 + 4));
                 for rr in pb + 4..pb + 8 {
                     for cc in [0i32, 3, 7] {
                         let (p, c) = (grid.probe(rr as i32, cc).unwrap(), grid.get(rr as i32, cc).unwrap());
-                        assert_eq!((p.stored_warp(), p.sub_mv(0), c.motion.mv, c.motion.warp_params()), (Some(exp_sm), warp_sub_mv_at(exp_sm, pb + 2, 0, rr, cc as usize), exp_smv, Some(exp_sm)));
+                        assert_eq!((grid.splat(p, 0), grid.sub_mv(p, 0, (rr as i32, cc)), c.motion.mv, c.motion.warp_params()), (Some(exp_sm), warp_sub_mv_at(exp_sm, pb + 2, 0, rr, cc as usize), exp_smv, Some(exp_sm)));
                     }
                     for cc in [8i32, 11, 15] {
                         let (p, c) = (grid.probe(rr as i32, cc).unwrap(), grid.get(rr as i32, cc).unwrap());
-                        assert_eq!((p.stored_warp(), p.sub_mv(0), p.sub_mv(1), c.motion.cwp_weight, c.motion.warp_params()), (Some(exp_cs), warp_sub_mv_at(exp_c0, pb + 4, 8, rr, cc as usize), warp_sub_mv_at(exp_c1, pb + 4, 8, rr, cc as usize), 24, Some(exp_cs)));
+                        assert_eq!((grid.splat(p, 0), grid.sub_mvs(p, (rr as i32, cc)), c.motion.cwp_weight, c.motion.warp_params()), (Some(exp_c0), [exp_c0, exp_c1].map(|m| warp_sub_mv_at(m, pb + 4, 8, rr, cc as usize)), 24, Some(exp_c0)));
                     }
                 }
             }
@@ -218,7 +220,7 @@ test_fns! {
 
         let mut jump = grid_for(0..40, 0..16, 8, NeighbourGridMode::Motion);
         jump.enter_sb_row(0);
-        record_warp_leaf(&mut jump, (0, 0, 8, 8), (1, None), [MotionVector { row: 1, col: 2 }, MotionVector::ZERO], CWP_EQUAL, (Some(model0(1)), [None, None]));
+        record_warp_leaf(&mut jump, (0, 0, 8, 8), (1, None), [MotionVector { row: 1, col: 2 }, MotionVector::ZERO], CWP_EQUAL, [Some(model0(1)), None]);
         assert_eq!((jump.planes.leaves.len(), jump.planes.models.len()), (2, 1));
         jump.enter_sb_row(16);
         assert_eq!((jump.planes.leaves.len(), jump.planes.models.len()), (1, 0));

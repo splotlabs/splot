@@ -42,7 +42,7 @@ fn explicit_stream(
 
 /// `row` of `preset` with the changes of `edit`.
 fn row(preset: u8, edit: fn(&mut PresetParams)) -> &'static PresetParams {
-    let mut params = *Preset::new(preset).unwrap().params();
+    let mut params = *crate::test_support::tool_row(preset);
     edit(&mut params);
     Box::leak(Box::new(params))
 }
@@ -148,7 +148,7 @@ fn explicit_tiles_decode_to_the_encoder_recon_on_any_thread_count() {
 /// more than 64 columns, and sizes that end on the edge code no extra column.
 #[test]
 fn explicit_tiles_outside_the_frame_are_refused() {
-    let preset = Preset::new(7).unwrap().params();
+    let preset = crate::test_support::tool_row(7);
     let coder = |widths: Vec<u32>| {
         let mut config = config(200, 136, BitDepth::Eight, 7, 200);
         config.tiles = TileLayout::Explicit {

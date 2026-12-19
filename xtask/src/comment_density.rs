@@ -1,46 +1,42 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Implementation-comment budget gate (`cargo xtask check-comment-density`).
+//! Implementation-comment gate against the base revision (`cargo xtask check-comment-density`).
 
 use std::path::Path;
 
 use anyhow::Result;
-use serde::Deserialize;
 
-use crate::util::{enforce_budget as check_budget, load_toml, read_text, tracked_files};
+use crate::source_lines::{LineGate, base_files};
+use crate::util::{is_ident_byte, read_text, tracked_files};
 
-const BUDGET_PATH: &str = "tools/comments/budget.toml";
 pub(crate) const GATED_SOURCE_PATHSPECS: &[&str] = &["crates", "xtask", "fuzz/fuzz_targets"];
 
-#[derive(Deserialize)]
-struct Budget {
-    max_implementation_comment_lines: usize,
-}
-
 pub(crate) fn check_comment_density(root: &Path) -> Result<()> {
-    let budget: Budget = load_toml(&root.join(BUDGET_PATH))?;
-    let mut c = [0usize; 5];
+    let (mut c, mut base) = ([0usize; 5], [0usize; 5]);
     for path in tracked_files(root, GATED_SOURCE_PATHSPECS, Some("rs"))? {
         add_file(&mut c, &read_text(&path)?);
     }
-    let msg = enforce_budget(c[2], budget.max_implementation_comment_lines)?;
+    let gate = LineGate::open(root, None)?;
+    for (path, text) in base_files(root, &gate.base, "rs")? {
+        if GATED_SOURCE_PATHSPECS
+            .iter()
+            .any(|g| Path::new(&path).starts_with(g))
+        {
+            add_file(&mut base, &text);
+        }
+    }
+    gate.enforce(
+        "check-comment-density",
+        "comments",
+        c[2] as u64,
+        base[2] as u64,
+    )?;
     eprintln!(
-        "{msg}; files={}, generated_files={}, doc_comment_lines={}, spdx_lines={}",
-        c[0], c[1], c[3], c[4]
+        "check-comment-density: ok ({} implementation comment line(s), base {}); files={}, generated_files={}, doc_comment_lines={}, spdx_lines={}",
+        c[2], base[2], c[0], c[1], c[3], c[4]
     );
     Ok(())
-}
-
-fn enforce_budget(actual: usize, ceiling: usize) -> Result<String> {
-    check_budget(
-        "check-comment-density",
-        "implementation comment line(s)",
-        actual as u64,
-        ceiling as u64,
-        "",
-        &format!(". Ratchet down {BUDGET_PATH} to {actual}"),
-    )
 }
 
 fn add_file(c: &mut [usize; 5], text: &str) {
@@ -132,13 +128,9 @@ fn consume_block(tail: &str, mut depth: usize) -> (usize, usize) {
     let (b, mut i) = (tail.as_bytes(), 0);
     while i + 1 < b.len() {
         match (b[i], b[i + 1]) {
-            (b'/', b'*') => {
-                depth += 1;
-                i += 2;
-            }
+            (b'/', b'*') => (depth, i) = (depth + 1, i + 2),
             (b'*', b'/') => {
-                depth -= 1;
-                i += 2;
+                (depth, i) = (depth - 1, i + 2);
                 if depth == 0 {
                     return (i, 0);
                 }
@@ -189,7 +181,7 @@ fn first_comment(line: &str, start: usize, state: &mut StringState) -> Option<(u
 }
 
 fn raw_string_start(b: &[u8], start: usize) -> Option<(usize, usize)> {
-    if start > 0 && (b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'_') {
+    if start > 0 && is_ident_byte(b[start - 1]) {
         return None;
     }
     let mut i = match b.get(start)? {
@@ -239,7 +231,7 @@ mod tests {
     }
 
     #[test]
-    fn comment_counting_and_budget_messages() {
+    fn comment_counting() {
         let m = count(
             "// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0\n//! crate docs\n/// item docs\n// implementation\n/*\n * block\n */\nconst S: &str = \"\\\n// inside string\n\";\nfn main() {} // inline\n",
         );
@@ -265,10 +257,5 @@ mod tests {
             ),
             [1, 1, 0, 0, 0]
         );
-        let err = enforce_budget(11, 10).unwrap_err().to_string();
-        assert!(err.contains("exceed the budget of 10") && err.contains("+1 over"));
-        assert!(enforce_budget(10, 10).unwrap().contains("at budget"));
-        let under = enforce_budget(7, 10).unwrap();
-        assert!(under.contains("3 under") && under.contains("Ratchet down"));
     }
 }

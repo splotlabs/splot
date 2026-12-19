@@ -1381,3 +1381,82 @@ fn fast_partition_levels_prune_progressively_and_keep_boundaries_codable() {
         );
     }
 }
+
+/// `select_first_pass_levels` keeps `pd_window == 255, fast_partition == 0`
+/// off (`None`), activates effective PD0 guidance (`window = 2`) for
+/// `fast_partition` levels 1–3 even when `pd_window == 255`, and preserves
+/// an explicit `pd_window`.
+#[test]
+fn select_first_pass_levels_activates_guidance_when_pd_window_is_off() {
+    use crate::rd::partition::{search_guided, select_first_pass_levels};
+    let ctx = crate::preset::PresetContext::default();
+    let plane = vec![128u16; 64 * 64];
+    let fields = [Some(field(|_, _, _| 0))];
+    let lambda = Lambda::from_qindex(110, splot_recon::BitDepth::Eight).unwrap();
+    let preset_with = |pd_window, fast_partition| PresetParams {
+        pd_window: crate::preset::Levels::all(pd_window),
+        fast_partition: crate::preset::Levels::all(fast_partition),
+        extended_sdp: 0,
+        ..PRESETS[0]
+    };
+
+    for open_loop in [None, Some(fields.as_slice())] {
+        assert!(
+            select_first_pass_levels(
+                open_loop,
+                (&plane, 64),
+                Some((0, 0, 64)),
+                (lambda, 0),
+                (&preset_with(u8::MAX, 0), ctx),
+            )
+            .is_none()
+        );
+    }
+
+    for level in 1..=3 {
+        for open_loop in [None, Some(fields.as_slice())] {
+            let p = preset_with(u8::MAX, level);
+            let levels = select_first_pass_levels(
+                open_loop,
+                (&plane, 64),
+                Some((0, 0, 64)),
+                (lambda, 0),
+                (&p, ctx),
+            )
+            .expect("fast_partition > 0 should activate PD0 guidance");
+            assert_eq!(levels.window, 2);
+            assert_eq!(levels.cells, vec![12; 64]);
+        }
+    }
+
+    let explicit = preset_with(1, 2);
+    let levels = select_first_pass_levels(
+        None,
+        (&plane, 64),
+        Some((0, 0, 64)),
+        (lambda, 0),
+        (&explicit, ctx),
+    )
+    .unwrap();
+    assert_eq!(levels.window, 1);
+
+    let prefer_small_or_horz = sized(&[((6, 6), 500), ((6, 5), 10), ((3, 3), 1)]);
+    for level in [1u8, 2] {
+        let p = preset_with(u8::MAX, level);
+        let levels =
+            select_first_pass_levels(None, (&plane, 64), Some((0, 0, 64)), (lambda, 0), (&p, ctx))
+                .unwrap();
+        let mut coder = Synthetic::new(64, &prefer_small_or_horz);
+        search_guided(&mut coder, (0, 0, 6, 6), &p, unit_lambda(), Some(&levels)).unwrap();
+        assert!(
+            !coder.evaluated.contains_key(&(0, 0, 3, 3)),
+            "level {level} should prune 8x8 leaves outside window 2 from 64x64 cell"
+        );
+        if level == 2 {
+            assert!(
+                !coder.evaluated.contains_key(&(0, 0, 6, 5)),
+                "level 2 should prune NSQ HORZ when pd_window is 255"
+            );
+        }
+    }
+}

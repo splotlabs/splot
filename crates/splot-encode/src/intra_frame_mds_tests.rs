@@ -15,7 +15,7 @@ use crate::rd::partition::{BREAKOUTS, DEPTH_FLOORS};
 /// Preset 6 searched in one pass, with MDS0 `budgets` and an inter-frame
 /// intra shortlist of `intra`.
 fn staged(budgets: [u8; 3], intra: u8) -> &'static PresetParams {
-    let p6 = Preset::new(6).unwrap().params();
+    let p6 = crate::test_support::tool_row(6);
     let key = p6.intra_modes.at(PresetContext::default());
     Box::leak(Box::new(PresetParams {
         mds0_budgets: Levels::all(budgets),
@@ -97,7 +97,7 @@ fn open_budgets_code_the_unstaged_stream() {
         tcq_type_trellis: false,
         cctx: false,
         short_refresh: false,
-        ..*Preset::new(5).unwrap().params()
+        ..*crate::test_support::tool_row(5)
     }));
     assert_eq!(p5.mds0_budgets, Levels::all([u8::MAX; 3]));
     let inter = PresetContext {
@@ -126,7 +126,7 @@ fn open_limits_drop_no_candidate() {
 fn full_staged() -> &'static PresetParams {
     Box::leak(Box::new(PresetParams {
         full_trials: 2,
-        ..*Preset::new(6).unwrap().params()
+        ..*crate::test_support::tool_row(6)
     }))
 }
 
@@ -186,7 +186,7 @@ fn full_trials_255_code_the_old_full_trial_stream() {
         tx_type_model_keep: 0,
         cctx: false,
         short_refresh: false,
-        ..*Preset::new(6).unwrap().params()
+        ..*crate::test_support::tool_row(6)
     }));
     MDS1_PRUNED.set(0);
     let (units, ..) = staged_stream(preset, 200, 1);
@@ -226,9 +226,7 @@ fn two_pass_stream(preset: u8, threads: usize) -> (Vec<u8>, Vec<u8>, usize, usiz
 #[test]
 fn two_pass_streams_decode_on_any_thread_count() {
     assert!(
-        Preset::new(6)
-            .unwrap()
-            .params()
+        crate::test_support::tool_row(6)
             .pd_window
             .values()
             .iter()
@@ -297,7 +295,7 @@ fn reference_intra() -> &'static PresetParams {
         pd_window: Levels::all(u8::MAX),
         tx_type_depth: 1,
         tx_type_model_keep: 0,
-        ..*Preset::new(6).unwrap().params()
+        ..*crate::test_support::tool_row(6)
     }))
 }
 
@@ -464,7 +462,7 @@ fn newmv_pruned(margin: u8) -> &'static PresetParams {
         newmv_ref_margin: Levels::all(margin),
         light_leaf: Levels::all(u8::MAX),
         short_refresh: false,
-        ..*Preset::new(10).unwrap().params()
+        ..*crate::test_support::tool_row(10)
     }))
 }
 
@@ -501,7 +499,7 @@ fn light_leaf(margin: u8) -> &'static PresetParams {
     Box::leak(Box::new(PresetParams {
         light_leaf: Levels::all(margin),
         short_refresh: false,
-        ..*Preset::new(10).unwrap().params()
+        ..*crate::test_support::tool_row(10)
     }))
 }
 
@@ -542,7 +540,7 @@ fn hme_ref_pruned(margin: u8) -> &'static PresetParams {
         newmv_ref_margin: Levels::all(u8::MAX),
         light_leaf: Levels::all(u8::MAX),
         short_refresh: false,
-        ..*Preset::new(10).unwrap().params()
+        ..*crate::test_support::tool_row(10)
     }))
 }
 
@@ -577,7 +575,8 @@ fn hme_ref_prune_streams_decode_on_any_thread_count() {
             rows_log2: 0,
         };
         cfg.threads = splot_parallel::ThreadCount::from(threads);
-        cfg.preset_overrides = vec![("hme_ref_prune".to_owned(), prune.to_owned())];
+        cfg.preset_overrides
+            .extend([("hme_ref_prune".to_owned(), prune.to_owned())]);
         let frames = (0..9).map(|pts| super::compound::noisy_panning_frame(&cfg, pts));
         encode_frames(&cfg, frames)
     };
@@ -606,7 +605,8 @@ fn avm_decodes_hme_ref_prune_like_splot() {
         rows_log2: 0,
     };
     cfg.threads = splot_parallel::ThreadCount::from(2);
-    cfg.preset_overrides = vec![("hme_ref_prune".to_owned(), "4".to_owned())];
+    cfg.preset_overrides
+        .extend([("hme_ref_prune".to_owned(), "4".to_owned())]);
     let frames = (0..9).map(|pts| super::compound::noisy_panning_frame(&cfg, pts));
     let (units, expected) = encode_frames(&cfg, frames);
     let avm = avm_decode(&avmdec, &units, (136, 72), BitDepth::Ten, "hme_ref_prune");
@@ -621,7 +621,8 @@ fn skip_early_breakout_triggers_on_static_and_skips_high_residual() {
     let run = |static_frames: bool, qp: u16, level: &str| {
         let mut cfg = config(96, 64, BitDepth::Eight, 6, qp);
         cfg.threads = splot_parallel::ThreadCount::from(1);
-        cfg.preset_overrides = vec![("skip_early_breakout".to_owned(), level.to_owned())];
+        cfg.preset_overrides
+            .extend([("skip_early_breakout".to_owned(), level.to_owned())]);
         let frames = (0..4usize).map(|pts| {
             let phase = if static_frames { 0 } else { pts };
             let y: Vec<u16> = (0..96 * 64)
@@ -711,7 +712,7 @@ fn skip_early_breakout_streams_decode_on_any_thread_count() {
             skip_early_breakout: Levels::all(level),
             light_leaf: Levels::all(u8::MAX),
             short_refresh: false,
-            ..*Preset::new(10).unwrap().params()
+            ..*crate::test_support::tool_row(10)
         }))
     };
     let encode_mixed = |preset: &'static PresetParams, threads: usize| {
@@ -747,7 +748,8 @@ fn skip_early_breakout_streams_decode_on_any_thread_count() {
             rows_log2: 0,
         };
         cfg.threads = splot_parallel::ThreadCount::from(threads);
-        cfg.preset_overrides = vec![("skip_early_breakout".to_owned(), "8".to_owned())];
+        cfg.preset_overrides
+            .extend([("skip_early_breakout".to_owned(), "8".to_owned())]);
         let frames = (0..9).map(|pts| mixed_static_and_panning_frame(&cfg, pts));
         encode_frames(&cfg, frames)
     };
@@ -763,10 +765,7 @@ fn skip_early_breakout_streams_decode_on_any_thread_count() {
     }
 }
 
-/// AVM decodes the `skip_early_breakout` stream to the encoder reconstruction.
-#[test]
-#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
-fn avm_decodes_skip_early_breakout_like_splot() {
+fn assert_avm_mds_override(field: &str, value: &str, source: fn(&Config, usize) -> SourceFrame) {
     let Some(avmdec) = avm_decoder() else {
         return;
     };
@@ -776,17 +775,21 @@ fn avm_decodes_skip_early_breakout_like_splot() {
         rows_log2: 0,
     };
     cfg.threads = splot_parallel::ThreadCount::from(2);
-    cfg.preset_overrides = vec![("skip_early_breakout".to_owned(), "8".to_owned())];
-    let frames = (0..9).map(|pts| mixed_static_and_panning_frame(&cfg, pts));
+    cfg.preset_overrides
+        .extend([(field.to_owned(), value.to_owned())]);
+    let frames = (0..9).map(|pts| source(&cfg, pts));
     let (units, expected) = encode_frames(&cfg, frames);
-    let avm = avm_decode(
-        &avmdec,
-        &units,
-        (136, 72),
-        BitDepth::Ten,
-        "skip_early_breakout",
-    );
+    let avm = avm_decode(&avmdec, &units, (136, 72), BitDepth::Ten, field);
     assert!(avm == expected, "AVM output differs");
+}
+
+/// AVM decodes the `skip_early_breakout` stream to the encoder reconstruction.
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_skip_early_breakout_like_splot() {
+    assert_avm_mds_override("skip_early_breakout", "8", |cfg, pts| {
+        mixed_static_and_panning_frame(cfg, pts as u32)
+    });
 }
 
 /// A frame with a static background on the right half and a moving textured
@@ -838,7 +841,8 @@ fn hme_depth_floor_streams_decode_on_any_thread_count() {
             rows_log2: 0,
         };
         cfg.threads = splot_parallel::ThreadCount::from(threads);
-        cfg.preset_overrides = vec![("hme_depth_floor".to_owned(), floor.to_owned())];
+        cfg.preset_overrides
+            .extend([("hme_depth_floor".to_owned(), floor.to_owned())]);
         let frames = (0..9).map(|pts| half_static_frame(&cfg, pts));
         encode_frames(&cfg, frames)
     };
@@ -877,18 +881,5 @@ fn hme_depth_floor_streams_decode_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_hme_depth_floor_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
-    let mut cfg = config(136, 72, BitDepth::Ten, 6, 160);
-    cfg.tiles = TileLayout::Uniform {
-        cols_log2: 1,
-        rows_log2: 0,
-    };
-    cfg.threads = splot_parallel::ThreadCount::from(2);
-    cfg.preset_overrides = vec![("hme_depth_floor".to_owned(), "8".to_owned())];
-    let frames = (0..9).map(|pts| half_static_frame(&cfg, pts));
-    let (units, expected) = encode_frames(&cfg, frames);
-    let avm = avm_decode(&avmdec, &units, (136, 72), BitDepth::Ten, "hme_depth_floor");
-    assert!(avm == expected, "AVM output differs");
+    assert_avm_mds_override("hme_depth_floor", "8", half_static_frame);
 }

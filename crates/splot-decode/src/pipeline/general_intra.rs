@@ -10,7 +10,7 @@ use crate::bitstream::tile_payload::{
     GeneralIntraBlockModes, GeneralIntraChromaBlockMode, GeneralIntraChromaModeContext,
     GeneralIntraChromaToolConfig, GeneralIntraLeafMode, IntraYMode, IntraYModeClass,
     LumaTransformPartitionContext, LumaTransformTypeContext, TileCoeffStateError,
-    TransformToolResidualPolicy, classify_coeff_parse_error, read_lossless_luma_tx_size,
+    classify_coeff_parse_error, read_lossless_luma_tx_size,
 };
 #[cfg(feature = "block-evidence")]
 use crate::block_evidence::{
@@ -19,7 +19,7 @@ use crate::block_evidence::{
 use crate::filters::{deblock, wienerns_lr};
 use crate::prediction::intra_edge::IntraEdgeCtx;
 use crate::residual::pipeline::{
-    DeblockRecorder, LumaMrlPlan, ParsedGeneralIntraResidual, RectChromaPlan, RectLumaPlan,
+    DeblockRecorder, LeafResidualFacts, LumaMrlPlan, ReconStep, RectChromaPlan, RectLumaPlan,
     ResidualParseError, ResidualPlanError, ResidualPlanInput, ResidualPlaneArena,
 };
 use crate::tile::block_context::{BlockCtx, BlockRect, FrameTileCtx, TxShape, plane_subsampling};
@@ -27,7 +27,6 @@ use crate::tile::block_context::{BlockCtx, BlockRect, FrameTileCtx, TxShape, pla
 const MI_SIZE: usize = 4;
 const ANGLE_STEP: i32 = 3;
 pub(crate) const MRL_INDEX_TO_DELTA: [i32; 4] = [0, 1, -1, 0];
-const WAIP_WH_RATIO_THRESHOLDS: [(usize, i32); 4] = [(2, 61), (4, 73), (8, 82), (16, 86)];
 const MAX_INTRA_BLOCK_SAMPLES: usize = 128 * 128;
 const MAX_INTRA_EDGE_SAMPLES: usize = 128 + 32;
 
@@ -51,9 +50,11 @@ impl<T: ReconSample> Default for GeneralIntraReconScratch<T> {
 }
 
 pub_structs! {
+    /// Keep the edge flags first so the row entry can use their spare values for its tag.
+    #[repr(C)]
     pub(crate) struct GeneralIntraReconCommand {
-        residual: ParsedGeneralIntraResidual, qindex: u32, intra_edge: IntraEdgeCtx,
-        luma_transform_type_context: LumaTransformTypeContext, segment_id: u8,
+        intra_edge: IntraEdgeCtx, plane_count: u8, segment_id: u8,
+        plane_start: u32, qindex: u32, luma_transform_type_context: LumaTransformTypeContext,
     }
     #[derive(Clone, Copy)]
     pub(crate) struct GeneralIntraFrameTools {
@@ -69,30 +70,27 @@ pub_structs! {
         pub(crate) tx_skip_records: &'a mut Vec<wienerns_lr::WienerNsLrTxSkipTransformRecord>,
         pub(crate) arena: &'a mut ResidualPlaneArena, pub(crate) coeffs_arena: &'a mut Vec<i32>,
         pub(crate) qindex: u32, pub(crate) segment_id: u8, pub(crate) luma_use_tcq: bool,
-        pub(crate) policy: TransformToolResidualPolicy, pub(crate) tile_offset: ByteOffset,
-    }
-    struct LeafResidualFacts<'a> {
-        block_ctx: &'a BlockCtx, intra_edge: IntraEdgeCtx, lossless: bool, uv_mode: usize,
-        luma_tx_type: LumaTransformTypeContext, luma_tx_part: Option<LumaTransformPartitionContext>,
-        luma_palette_map: Option<core::num::NonZeroU32>,
+        pub(crate) tile_offset: ByteOffset,
     }
 }
 
 impl GeneralIntraReconCommand {
     def_fns! {
+        fn planes(&self) -> core::ops::Range<usize> => { let start = self.plane_start as usize; start..start + usize::from(self.plane_count) };
         #[cfg(feature = "block-evidence")] pub(crate) const fn segment_id(&self) -> u8 => self.segment_id;
         #[cfg(feature = "block-evidence")] pub(crate) const fn qindex(&self) -> u32 => self.qindex;
 
         #[expect(clippy::too_many_arguments)]
-        pub(crate) fn reconstruct[T: ReconSample](&self, be: splot_core::simd::SimdBackend, arena: &mut ResidualPlaneArena, coeffs_arena: &[i32], scratch: &mut GeneralIntraReconScratch<T>, ws: &mut CurrentFrameWorkspace<T>, block_decoded: &mut tp::TileBlockDecodedState, tile_offset: ByteOffset) -> Result<()> => {
+        pub(crate) fn reconstruct[T: ReconSample](&self, be: splot_core::simd::SimdBackend, arena: &ResidualPlaneArena, coeffs_arena: &[i32], scratch: &mut GeneralIntraReconScratch<T>, ws: &mut CurrentFrameWorkspace<T>, block_decoded: &mut tp::TileBlockDecodedState, tile_offset: ByteOffset) -> Result<()> => {
             let _qm_seg = tp::FrameQmSegmentScope::install(usize::from(self.segment_id));
-            self.residual.reconstruct(be, arena, coeffs_arena, scratch, ws, block_decoded, self.qindex, self.intra_edge, self.luma_transform_type_context)
+            let step = ReconStep { backend: be, frame: arena.frame, scratch, workspace: ws, qindex: self.qindex, intra_edge: self.intra_edge, luma_context: self.luma_transform_type_context };
+            arena.reconstruct(self.planes(), step, block_decoded, coeffs_arena)
                 .map_err(|err| general_intra_residual_error(err, tile_offset))
         };
 
         #[cfg(feature = "block-evidence")]
         pub(crate) fn record_transforms(&self, arena: &ResidualPlaneArena, evidence: crate::block_evidence::BlockEvidenceTile<'_>, frontier: &tp::DecodeBlockFrontier, ctx: &crate::block_evidence::TransformCoefficientContext<'_>) => {
-            self.residual.visit_transform_units(arena, |unit| evidence.record_transform(frontier, &unit, ctx));
+            arena.visit_transform_units(self.planes(), |unit| evidence.record_transform(frontier, &unit, ctx));
         };
     }
 }
@@ -144,19 +142,17 @@ def_fns! {
         #[cfg(feature = "block-evidence")] evidence: Option<&BlockIntraEvidence<'_>>,
     ) -> Result<(GeneralIntraLeafMode, GeneralIntraReconCommand)> => {
         let edges = neighbours.edges;
-        let _qm_seg = tp::FrameQmSegmentScope::install(usize::from(leaf.segment_id));
         let (block_ctx, chroma_geom) = general_intra_block_ctx(frontier, leaf.arena.frame);
         let (n4w, n4h) = (block_ctx.block().width4(), block_ctx.block().height4());
-        let intra_nb = edges.intra_neighbours(frontier.r, frontier.c, n4w, n4h);
-        let (above_smooth, left_smooth) = intra_nb.smoothness();
         let chroma_ref = frontier.chroma_ref_geometry();
         let uv_edges = edges.uv_edges(chroma_ref.row(), chroma_ref.col());
         let (chroma_above_smooth, chroma_left_smooth) = uv_edges.smoothness();
-        let intra_edge = IntraEdgeCtx {
+        let intra_edge = |(above_smooth, left_smooth)| IntraEdgeCtx {
             enable_ibp: tools.enable_ibp, enable_intra_edge_filter: tools.enable_intra_edge_filter,
             above_smooth, left_smooth, chroma_above_smooth, chroma_left_smooth,
         };
-        let lossless = leaf.work_unit.coeff_frame_facts().lossless_for_segment(usize::from(leaf.segment_id)).unwrap_or(false);
+        let segment_lossless = leaf.work_unit.coeff_frame_facts().lossless_for_segment(usize::from(leaf.segment_id));
+        let lossless = segment_lossless.unwrap_or(false);
         let chroma_tools = tools.chroma_tools.with_lossless(lossless);
         let off = leaf.tile_offset;
 
@@ -171,8 +167,9 @@ def_fns! {
             let cmd = parse_general_intra_residual_plan(
                 leaf,
                 ResidualPlanInput::Chroma { chroma_plan, lossless_luma_fsc },
+                intra_edge((false, false)),
                 &LeafResidualFacts {
-                    block_ctx: &block_ctx, intra_edge, lossless, uv_mode: chroma.coeff_uv_mode(),
+                    block_ctx, segment_lossless, uv_mode: chroma.coeff_uv_mode(),
                     luma_tx_type: LumaTransformTypeContext::new(y_mode, angle_delta_y),
                     luma_tx_part: None, luma_palette_map: None,
                 },
@@ -184,6 +181,7 @@ def_fns! {
             return Ok((GeneralIntraLeafMode::chroma(chroma.uv_bits()), cmd));
         }
 
+        let intra_nb = edges.intra_neighbours(frontier.r, frontier.c, n4w, n4h);
         let modes = tp::decode_general_intra_block_modes_with_fsc_context(
             leaf.work_unit, leaf.symbols, chroma_tools, edges, intra_nb,
             tools.frame_is_intra || !frontier.is_mixed_region(), uv_edges.cfl_ctx(),
@@ -198,8 +196,9 @@ def_fns! {
         let cmd = parse_general_intra_residual_plan(
             leaf,
             ResidualPlanInput::Rect { luma_plan, chroma_plan, luma_fsc_mode: modes.uses_active_fsc(), luma_lossless_tx_size, lossless },
+            intra_edge(intra_nb.smoothness()),
             &LeafResidualFacts {
-                block_ctx: &block_ctx, intra_edge, lossless, uv_mode: modes.coeff_uv_mode(),
+                block_ctx, segment_lossless, uv_mode: modes.coeff_uv_mode(),
                 luma_tx_type: luma_transform_type_context(&modes),
                 luma_tx_part: luma_tx_partition_context(tools.tx_mode, frontier.b_size, lossless),
                 luma_palette_map,
@@ -218,12 +217,12 @@ def_fns! {
     #[inline]
     pub fn general_intra_block_ctx(frontier: &tp::DecodeBlockFrontier, frame: FrameTileCtx) -> (BlockCtx, Option<(usize, usize)>) => {
         let shape = TxShape::from_av2_block_size(frontier.b_size);
-        let ctx = BlockCtx::from_frame(BlockRect::new(frontier.r, frontier.c, shape.width4(), shape.height4()), shape, frame);
+        let ctx = BlockCtx::from_frame(BlockRect::new(frontier.r, frontier.c, shape), frame);
         if !frontier.has_chroma { return (ctx, None); }
         let cref = frontier.chroma_ref_geometry();
         let cshape = TxShape::from_av2_block_size(cref.size());
         let (cw, ch) = (cshape.width4(), cshape.height4());
-        (ctx.with_chroma_ref(BlockRect::new(cref.row(), cref.col(), cw, ch), cshape), Some((cw, ch)))
+        (ctx.with_chroma_ref(BlockRect::new(cref.row(), cref.col(), cshape)), Some((cw, ch)))
     };
 
     /// Build the luma transform-type context for a parsed general intra block.
@@ -278,27 +277,23 @@ def_fns! {
     };
 
     pub(crate) fn wide_angle_mapped_p_angle(wid: usize, hgt: usize, p_angle: i32) -> i32 =>
-        if WAIP_WH_RATIO_THRESHOLDS.iter().any(|&(sc, th)| hgt == wid.saturating_mul(sc) && p_angle < th) { 180 + p_angle }
-        else if WAIP_WH_RATIO_THRESHOLDS.iter().any(|&(sc, th)| wid == hgt.saturating_mul(sc) && p_angle > 270 - th) { p_angle - 180 }
-        else { p_angle };
+        p_angle + tp::general_intra_residual::wide_angle_offset(wid, hgt, p_angle);
 
-    fn parse_general_intra_residual_plan(leaf: &mut GeneralIntraLeafParse<'_, '_>, plan: ResidualPlanInput, facts: &LeafResidualFacts<'_>) -> Result<GeneralIntraReconCommand> => {
+    fn parse_general_intra_residual_plan(leaf: &mut GeneralIntraLeafParse<'_, '_>, plan: ResidualPlanInput, intra_edge: IntraEdgeCtx, facts: &LeafResidualFacts) -> Result<GeneralIntraReconCommand> => {
         let blk = facts.block_ctx.block();
         let mut deblock = DeblockRecorder {
             needs: leaf.filter_record_needs, blocks: leaf.deblock_blocks, chroma_blocks: leaf.chroma_deblock_blocks,
             tx_skip_records: leaf.tx_skip_records, block_r: blk.row4(), block_c: blk.col4(),
             chroma_subsampling: plane_subsampling(facts.block_ctx.chroma(), PlaneId::U),
-            qindex: leaf.qindex as u16, lossless: facts.lossless,
+            qindex: leaf.qindex as u16, lossless: facts.segment_lossless.unwrap_or(false),
         };
-        let residual = leaf.arena.parse(
-            *facts.block_ctx, plan, leaf.work_unit, leaf.symbols, leaf.coeff_ctx,
-            facts.uv_mode, facts.luma_tx_type, facts.luma_tx_part, facts.luma_palette_map,
-            leaf.policy, &mut deblock, leaf.coeffs_arena,
+        let (plane_start, plane_count) = leaf.arena.parse(
+            facts, plan, leaf.work_unit, leaf.symbols, leaf.coeff_ctx, &mut deblock, leaf.coeffs_arena,
         ).map_err(|err| match err {
             ResidualParseError::Plan(err) => general_intra_residual_plan_error(err),
             ResidualParseError::Plane(err) => general_intra_residual_error(err, leaf.tile_offset),
         })?;
-        Ok(GeneralIntraReconCommand { residual, qindex: leaf.qindex, intra_edge: facts.intra_edge, luma_transform_type_context: facts.luma_tx_type, segment_id: leaf.segment_id })
+        Ok(GeneralIntraReconCommand { plane_start, plane_count, qindex: leaf.qindex, intra_edge, luma_transform_type_context: facts.luma_tx_type, segment_id: leaf.segment_id })
     };
 
     fn ws_alloc_err(plane: PlaneId, context: &'static str) -> DecodeError =>

@@ -74,7 +74,7 @@ pub(super) fn filter_byte_pair<S: SimdToken, Q: QuadLanes<S>, T: ReconSample>(
         ($mode:ident) => {
             cdef_by_families!(
                 plan.filter,
-                cdef_filter_rows_wide8::<S, Q, _, STRIDE, 4, 4, SPAN, AREA, $mode>(
+                cdef_filter_rows_wide8::<S, Q, STRIDE, 4, 4, SPAN, AREA, $mode>(
                     simd,
                     quads,
                     inputs,

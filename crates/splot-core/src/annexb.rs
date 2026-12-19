@@ -6,9 +6,11 @@
 use crate::error::{Error, Result};
 use crate::leb128::read_leb128_slice;
 use crate::obu::{
-    ObuHeader, ParsedObu, PayloadStatus, dispatch_obu_payload, read_obu_header_from_slice,
+    ObuHeader, ObuPayload, ParsedObu, PayloadStatus, dispatch_obu_payload, parse_obu_payload,
+    read_obu_header_from_slice,
 };
 use crate::span::ByteOffset;
+use crate::syntax::{NoopObserver, SyntaxObserver};
 pub_structs! {
     /// One length-delimited OBU from an Annex B bitstream.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +32,40 @@ impl<'a> ObuEnvelope<'a> {
     pub fn payload_status(&self) -> Result<PayloadStatus<'a, ParsedObu>> {
         dispatch_obu_payload(self.header, self.payload, self.payload_offset())
     }
+    /// Parses this OBU's payload and keeps the syntax when only the payload end is malformed.
+    ///
+    /// `first_picture_in_tu` is the `FirstPictureInTU` value of a frame header (AV2 § 5.18.2).
+    ///
+    /// # Errors
+    /// Returns a typed parser or EOF error when the syntax before the payload end is malformed.
+    pub fn parse_payload(&self, first_picture_in_tu: Option<bool>) -> Result<ObuPayload<'a>> {
+        let (payload, offset) = (self.payload, self.payload_offset());
+        parse_obu_payload(
+            self.header,
+            payload,
+            offset,
+            first_picture_in_tu,
+            &mut NoopObserver,
+        )
+    }
+    /// [`Self::parse_payload`] with syntax events for `observer`.
+    ///
+    /// A no-op observer uses the code of [`Self::parse_payload`]. Thus the calling crate does not
+    /// get its own copy of the parsers.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::parse_payload`].
+    pub fn parse_payload_observed<O: SyntaxObserver>(
+        &self,
+        first_picture_in_tu: Option<bool>,
+        observer: &mut O,
+    ) -> Result<ObuPayload<'a>> {
+        if observer.is_noop() {
+            return self.parse_payload(first_picture_in_tu);
+        }
+        let (payload, offset) = (self.payload, self.payload_offset());
+        parse_obu_payload(self.header, payload, offset, first_picture_in_tu, observer)
+    }
 }
 /// Stateful cursor over an AV2 Annex B length-delimited bitstream.
 #[derive(Debug, Clone)]
@@ -46,6 +82,10 @@ impl<'a> AnnexBObuCursor<'a> {
             base_offset,
             cursor: 0,
         }
+    }
+    /// Absolute offset of the next unread byte, which is also the end of the parsed OBUs.
+    pub const fn offset(&self) -> ByteOffset {
+        self.base_offset.saturating_add(self.cursor as u64)
     }
     /// Returns whether unread bytes remain.
     pub fn has_remaining(&self) -> bool {
@@ -71,19 +111,14 @@ pub fn parse_annex_b_obus_partial(input: &[u8]) -> PartialParse<'_> {
 /// Parses an AV2 Annex B bitstream at `base_offset`, retaining OBUs parsed before the first error.
 pub fn parse_annex_b_obus_partial_at(input: &[u8], base_offset: ByteOffset) -> PartialParse<'_> {
     let (mut obus, mut cursor) = (Vec::new(), AnnexBObuCursor::new(input, base_offset));
-    while cursor.has_remaining() {
+    let error = loop {
         match cursor.next_obu() {
             Ok(Some(e)) => obus.push(e),
-            Ok(None) => break,
-            Err(e) => {
-                return PartialParse {
-                    obus,
-                    error: Some(e),
-                };
-            }
+            Ok(None) => break None,
+            Err(e) => break Some(e),
         }
-    }
-    PartialParse { obus, error: None }
+    };
+    PartialParse { obus, error }
 }
 /// Parses a complete AV2 Annex B length-delimited bitstream into OBU envelopes (§ B.2).
 ///

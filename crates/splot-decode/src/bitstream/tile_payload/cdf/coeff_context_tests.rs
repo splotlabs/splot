@@ -26,16 +26,16 @@ fn a16<T: Copy + Default>(ents: &[(usize, T)]) -> [T; 16] {
     }
     a
 }
-fn br(pos: usize, plane: usize, is_lf: bool, tx_class: usize) -> CoeffBrContext {
-    let (row, col, stride) = (pos >> 2, pos & 3, 4 + PAD);
+fn br_ctx(pos: usize, plane: usize, is_lf: bool, tx_class: usize, levels: &LevelGrid) -> usize {
     CoeffBrContext {
-        row,
-        col,
-        stride,
+        row: pos >> 2,
+        col: pos & 3,
+        stride: 4 + PAD,
         plane,
         is_lf,
         tx_class,
     }
+    .ctx(levels)
 }
 fn cb8(
     pos: usize,
@@ -45,11 +45,10 @@ fn cb8(
     c: usize,
     tx_class: usize,
 ) -> CoeffBaseContext {
-    let (row, col, stride) = (pos >> 3, pos & 7, 8 + PAD);
     CoeffBaseContext {
-        row,
-        col,
-        stride,
+        row: pos >> 3,
+        col: pos & 7,
+        stride: 8 + PAD,
         plane,
         is_lf,
         is_hidden,
@@ -96,12 +95,12 @@ fn coeff_br_contexts_cover_neighbour_and_plane_rules() {
         (&[(1, 5), (4, 5), (5, 5)], (0, 1, false, 0), 3), (&[(6, 1), (9, 1), (13, 4)], (5, 1, false, 2), 1),
     ];
     for &(ents, (pos, pl, lf, tc), exp) in CS {
-        assert_eq!(br(pos, pl, lf, tc).ctx(&grid(4, ents)), exp);
+        assert_eq!(br_ctx(pos, pl, lf, tc, &grid(4, ents)), exp);
     }
     let full: Vec<_> = (0..16).map(|i| (i, 9)).collect();
     let mut low = [0u8; LEVEL_GRID_LEN];
     low[1] = 9;
-    eqs! { br(15, 0, false, 0).ctx(&grid(4, &full)) => 0; br(0, 0, false, 0).ctx(&low) => 3; }
+    eqs! { br_ctx(15, 0, false, 0, &grid(4, &full)) => 0; br_ctx(0, 0, false, 0, &low) => 3; }
 }
 #[test]
 fn coeff_br_is_total_for_pathological_geometry() {

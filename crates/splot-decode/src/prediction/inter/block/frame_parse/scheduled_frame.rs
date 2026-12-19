@@ -52,7 +52,11 @@ mod tests {
             assert_eq!(cont.entries.len(), step.entries.len());
             for (c, s) in cont.entries.iter().zip(&step.entries) {
                 assert_eq!((c.publication, core::mem::discriminant(&c.state)), (s.publication, core::mem::discriminant(&s.state)));
-                if let (EntryState::Slot(cs), EntryState::Slot(ss)) = (&c.state, &s.state) { assert_eq!(cs, ss); }
+                match (&c.state, &s.state) {
+                    (EntryState::Inter(cs, cp), EntryState::Inter(ss, sp)) => assert_eq!((cs, cp), (ss, sp)),
+                    (EntryState::Intrabc(cs), EntryState::Intrabc(ss)) => assert_eq!(cs, ss),
+                    _ => {}
+                }
             }
             assert_eq!(cont.slots.len(), step.slots.len());
             for (c, s) in cont.slots.iter().zip(&step.slots) { assert_eq!(core::mem::discriminant(c), core::mem::discriminant(s)); }
@@ -74,24 +78,42 @@ mod tests {
             requires_send::<crate::prediction::inter::frame_walk::PendingInterWalk>();
         }
 
+        fn damaged_tile_reports_the_first_serial_error() -> Res {
+            for (threads, delay) in [(1usize, 0), (2, 0), (4, 0), (4, 1)] {
+                let config = DecodeRuntimeConfig::new(ThreadCount::from(threads)).with_frame_delay(splot_parallel::FrameDelay::from_count_or_auto(delay));
+                let ctx = DecodeContext::new(config)?;
+                for (fixture, byte, offset, section, message) in [
+                    (vec_ivf!("syn-bru-inter-128x64-q220"), 305, 101, "6.19.7.12", "is_mv_valid"),
+                    (vec_ivf!("syn-bru-10bit-128x64-q220"), 253, 91, "6.19.7.12", "is_mv_valid"),
+                    (vec_ivf!("syn-bru-local-intrabc-multitile-8bit"), 2487, 2365, "6.19.7.12", "is_mv_valid"),
+                    (vec_ivf!("syn-intrabc-extra-range-512x128"), 1850, 148, "6.19.7.23", "EOB"),
+                ] {
+                    let mut bytes = fixture.to_vec();
+                    bytes[byte] ^= 1;
+                    for _ in 0..4 {
+                        let err = ctx.decode_discard_reader(bytes.as_slice(), DecodeOptions::default()).unwrap_err();
+                        let crate::DecodeError::MalformedSource { issue } = err else { panic!("{err}") };
+                        assert_eq!((issue.spec_section(), issue.offset().map(splot_core::span::ByteOffset::get)), (Some(section), Some(offset)), "{issue:?}");
+                        assert!(issue.message().contains(message), "{issue:?}");
+                    }
+                }
+            }
+            Ok(())
+        }
+
         fn scheduled_frames_match_serial() -> Res {
             let serial = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize)))?;
             let parallel = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(8usize)))?;
-            let decode_digests = |ctx: &DecodeContext, bytes: &[u8]| {
-                ctx.decode_frame_report_bytes(bytes, DecodeOptions::default(), picture_digest)
+            let compare = |bytes: &[u8]| {
+                let frames = serial.decode_frame_report_bytes(bytes, DecodeOptions::default(), picture_digest)?.frames;
+                assert!(!frames.is_empty());
+                assert_eq!(frames, parallel.decode_frame_report_bytes(bytes, DecodeOptions::default(), picture_digest)?.frames);
+                Ok::<_, crate::DecodeError>(frames)
             };
-            let mr_s = decode_digests(&serial, MULTIROW_FIXTURE)?;
-            let mr_p = decode_digests(&parallel, MULTIROW_FIXTURE)?;
-            assert_eq!((&mr_s.frames[1].value, mr_p.frames[1].visible_luma_height), (&mr_p.frames[1].value, 256));
-            assert!(mr_p.frames[1].visible_luma_height > 56, "fixture must retain multiple final-filter stripes");
-
-            let db_bytes = vec_ivf!("syn-2frame-multirow-deblock-inter-64x256-10bit-q158");
-            assert_eq!(decode_digests(&serial, db_bytes)?.frames[1].value, decode_digests(&parallel, db_bytes)?.frames[1].value);
-
-            let wide_bytes = vec_ivf!("syn-3frame-derived-smvp-96x64-q100");
-            let (ws, wp) = (decode_digests(&serial, wide_bytes)?, decode_digests(&parallel, wide_bytes)?);
-            assert_eq!((ws.frames.len(), wp.frames.len(), wp.frames[2].visible_luma_width), (3, 3, 96));
-            for (s, p) in ws.frames.iter().zip(&wp.frames) { assert_eq!(s.value, p.value); }
+            assert_eq!(compare(MULTIROW_FIXTURE)?[1].visible_luma_height, 256, "fixture must retain multiple final-filter stripes");
+            assert_eq!(compare(vec_ivf!("syn-2frame-multirow-deblock-inter-64x256-10bit-q158"))?.len(), 2);
+            let wide = compare(vec_ivf!("syn-3frame-derived-smvp-96x64-q100"))?;
+            assert_eq!((wide.len(), wide[2].visible_luma_width), (3, 96));
 
             for fixture in [
                 vec_ivf!("syn-4frame-bawp-tile-column-256x128"),
@@ -101,9 +123,7 @@ mod tests {
                 vec_ivf!("syn-wienerns-tilerows-intra-256x128"),
                 vec_ivf!("syn-multi-tile-group-intra-256x128"),
             ] {
-                let (s, p) = (decode_digests(&serial, fixture)?, decode_digests(&parallel, fixture)?);
-                assert!(!s.frames.is_empty() && s.frames.len() == p.frames.len());
-                for (sf, pf) in s.frames.iter().zip(&p.frames) { assert_eq!(sf.value, pf.value); }
+                compare(fixture)?;
             }
             Ok(())
         }

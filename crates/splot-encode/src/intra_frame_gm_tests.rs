@@ -242,11 +242,11 @@ fn estimated_stream_frames(
     extra: &[(&str, &str)],
 ) -> EstimatedStream {
     let mut config = config(width, height, BitDepth::Eight, preset, qp);
-    config.preset_overrides = vec![
+    config.preset_overrides.extend([
         ("global_motion".to_owned(), level.to_string()),
         ("global_motion_predict".to_owned(), predict.to_string()),
         ("short_refresh".to_owned(), "false".to_owned()),
-    ];
+    ]);
     config
         .preset_overrides
         .extend(extra.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())));
@@ -501,12 +501,12 @@ fn parallax_pan_frame(config: &Config, index: u64) -> SourceFrame {
 fn quarter_sample_estimator_rejects_unprofitable_pan_stream() {
     let encode_pan = |level: u8, threads: usize| {
         let mut cfg = config(160, 96, BitDepth::Eight, 6, 120);
-        cfg.preset_overrides = vec![
+        cfg.preset_overrides.extend([
             ("global_motion".to_owned(), level.to_string()),
             ("global_motion_predict".to_owned(), (level > 0).to_string()),
             ("short_refresh".to_owned(), "false".to_owned()),
             ("tip_output".to_owned(), "0".to_owned()),
-        ];
+        ]);
         cfg.threads = splot_parallel::ThreadCount::from(threads);
         let (recons, global_frames, tip_outputs) = (Arc::default(), Arc::default(), Arc::default());
         let coder = Counting {

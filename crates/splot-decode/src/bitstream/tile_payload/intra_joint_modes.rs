@@ -25,13 +25,12 @@ pub struct MiGrid<T> {
     cols: usize,
     window: SbRowWindow,
     readable: (usize, usize, usize),
-    default: T,
     cells: Vec<T>,
 }
 
-impl<T: Copy> MiGrid<T> {
+impl<T: Copy + Default> MiGrid<T> {
     crate_getters! {
-        fn empty(default: T) -> Self => Self { origin_row: 0, origin_col: 0, rows: 0, cols: 0, window: SbRowWindow::new(0, SbRowWindow::WHOLE_TILE_SB_H4), readable: (0, 0, 0), default, cells: Vec::new() };
+        fn empty() -> Self => Self { origin_row: 0, origin_col: 0, rows: 0, cols: 0, window: SbRowWindow::new(0, SbRowWindow::WHOLE_TILE_SB_H4), readable: (0, 0, 0), cells: Vec::new() };
         pub(crate) fn into_cells(self) -> Vec<T> => self.cells;
         pub(crate) fn window_violated(&self) -> bool => self.window.violated();
     }
@@ -49,7 +48,7 @@ impl<T: Copy> MiGrid<T> {
         }
         Some(
             self.plane_row(row)
-                .map_or(self.default, |pr| self.cells[pr * self.cols + col]),
+                .map_or(T::default(), |pr| self.cells[pr * self.cols + col]),
         )
     }
 
@@ -136,19 +135,17 @@ impl<T: Copy> MiGrid<T> {
     #[inline(never)]
     fn enter_row_of(&mut self, r: usize) {
         if let Some(slide) = self.window.enter(r) {
-            slide.apply(&mut self.cells, self.cols, self.default);
+            slide.apply(&mut self.cells, self.cols, T::default());
         }
         self.readable = self.window.readable_rows();
     }
 }
 
-impl<T: Copy + Send + 'static> MiGrid<T> {
-    #[expect(clippy::too_many_arguments)]
+impl<T: Copy + Default + Send + 'static> MiGrid<T> {
     fn new_for_tile<E>(
         rr: Range<usize>,
         cr: Range<usize>,
         sb_h4: usize,
-        default: T,
         empty: impl FnOnce(usize, usize) -> E,
         overflow: impl FnOnce(&'static str, usize, usize) -> E,
         alloc: impl FnOnce(TryReserveError) -> E,
@@ -170,7 +167,7 @@ impl<T: Copy + Send + 'static> MiGrid<T> {
         let mut cells = take_pooled_vec::<T>(len);
         cells.clear();
         cells.try_reserve_exact(len).map_err(alloc)?;
-        cells.resize(len, default);
+        cells.resize(len, T::default());
         Ok(Self {
             origin_row: rr.start,
             origin_col: cr.start,
@@ -178,19 +175,17 @@ impl<T: Copy + Send + 'static> MiGrid<T> {
             cols,
             window,
             readable: (0, 0, 0),
-            default,
             cells,
         })
     }
 }
 
 macro_rules! mi_grid_new_for_tile {
-    ($err:ident, $default:expr, $rows:expr, $cols:expr, $sb_h4:expr, $precheck:expr $(,)?) => {
+    ($err:ident, $rows:expr, $cols:expr, $sb_h4:expr, $precheck:expr $(,)?) => {
         MiGrid::new_for_tile(
             $rows,
             $cols,
             $sb_h4,
-            $default,
             |mi_rows, mi_cols| $err::EmptyDimensions { mi_rows, mi_cols },
             |operation, left, right| $err::ArithmeticOverflow {
                 operation,
@@ -209,14 +204,14 @@ pub_structs! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct IntraFacts {
         pub(super) palette: Option<NonZeroU32>, joint_mode: IntraJointMode,
-        y_mode: IntraYMode, angle_delta_y: i8, bits: u8,
+        mode: Option<TileIntraYModeFacts>, bits: u8,
     }
     #[derive(Clone, Copy)]
     pub struct IntraNeighbours {
         joint: [IntraJointMode; 2], npos_any: u8, npos_both: u8, above_left_bits: [u8; 2],
     }
     #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct TileIntraFactsState { grid: MiGrid<IntraFacts> }
+    pub struct TileIntraFactsState { grid: MiGrid<CollocatedLuma> }
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub struct TileSegmentIdState { grid: MiGrid<u8>, predicted: MiGrid<u8> }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -239,8 +234,16 @@ impl LumaPalette {
     crate_getters! { pub(crate) fn colors(self) -> [u16; PALETTE_MAX_SIZE] => self.colors; }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[repr(u8)]
+pub enum CollocatedLuma {
+    #[default]
+    Absent,
+    IntraBc,
+    Intra(IntraYMode, i8, bool),
+}
+
 impl IntraFacts {
-    const HAS_Y_MODE: u8 = 1;
     const SMOOTH: u8 = 1 << 1;
     const FSC: u8 = 1 << 2;
     const DIP: u8 = 1 << 3;
@@ -250,8 +253,7 @@ impl IntraFacts {
     pub(crate) const NONE: Self = Self {
         palette: None,
         joint_mode: IntraJointMode::DC,
-        y_mode: IntraYMode::Dc,
-        angle_delta_y: 0,
+        mode: None,
         bits: 0,
     };
     pub(super) const ABSENT: Self = Self {
@@ -270,10 +272,11 @@ impl IntraFacts {
         Self {
             palette: None,
             joint_mode,
-            y_mode,
-            angle_delta_y,
-            bits: Self::HAS_Y_MODE
-                | f(y_mode.is_smooth(), Self::SMOOTH)
+            mode: Some(TileIntraYModeFacts {
+                y_mode,
+                angle_delta_y,
+            }),
+            bits: f(y_mode.is_smooth(), Self::SMOOTH)
                 | f(fsc_mode != 0, Self::FSC)
                 | f(mrl.is_active(), Self::MRL)
                 | f(mrl.is_secondary(), Self::MRL_SECONDARY),
@@ -281,8 +284,7 @@ impl IntraFacts {
     }
     crate_getters! {
         #[must_use] pub(crate) const fn with_dip(self, use_dip: bool) -> Self => Self { bits: self.bits & !Self::DIP | if use_dip { Self::DIP } else { 0 }, ..self };
-        pub(crate) const fn intrabc() -> Self => Self { bits: Self::HAS_Y_MODE, ..Self::NONE };
-        pub(crate) const fn y_mode_facts(self) -> Option<TileIntraYModeFacts> => if self.bits & Self::HAS_Y_MODE == 0 { None } else { Some(TileIntraYModeFacts { y_mode: self.y_mode, angle_delta_y: self.angle_delta_y }) };
+        pub(crate) fn collocated(self) -> CollocatedLuma => match self.mode { Some(m) => CollocatedLuma::Intra(m.y_mode, m.angle_delta_y, self.bits & Self::FSC != 0), None => CollocatedLuma::IntraBc };
     }
 }
 
@@ -329,29 +331,23 @@ impl TileIntraFactsState {
         cols: Range<usize>,
         sb_size4: usize,
     ) -> Result<Self, TileIntraFactsStateError> {
-        let pre = if sb_size4 == 0 {
-            Err(TileIntraFactsStateError::EmptySuperblockSize)
-        } else {
-            Ok(())
-        };
-        Ok(Self {
-            grid: mi_grid_new_for_tile!(
-                TileIntraFactsStateError,
-                IntraFacts::NONE,
-                rows,
-                cols,
-                sb_size4,
-                pre
-            )?,
-        })
+        let pre = (sb_size4 != 0)
+            .then_some(())
+            .ok_or(TileIntraFactsStateError::EmptySuperblockSize);
+        let grid = mi_grid_new_for_tile!(TileIntraFactsStateError, rows, cols, sb_size4, pre)?;
+        Ok(Self { grid })
     }
     pub_getters! {
-        "Whether the leaf at `(r, c)` uses FSC." fn uses_fsc_at(&self, r: usize, c: usize) -> bool => self.grid.cell(r, c).is_some_and(|f| f.bits & IntraFacts::FSC != 0);
-        "Mutable backing MI grid." fn grid_mut(&mut self) -> &mut MiGrid<IntraFacts> => &mut self.grid;
+        "Whether the leaf at `(r, c)` uses FSC." fn uses_fsc_at(&self, r: usize, c: usize) -> bool => matches!(self.grid.cell(r, c), Some(CollocatedLuma::Intra(_, _, true)));
+        "Mutable backing MI grid." fn grid_mut(&mut self) -> &mut MiGrid<CollocatedLuma> => &mut self.grid;
     }
     crate_getters! {
-        pub(crate) fn disabled() -> Self => Self { grid: MiGrid::empty(IntraFacts::NONE) };
-        pub(crate) fn y_mode_facts_at(&self, r: usize, c: usize) -> Option<TileIntraYModeFacts> => self.grid.cell(r, c).and_then(IntraFacts::y_mode_facts);
+        pub(crate) fn disabled() -> Self => Self { grid: MiGrid::empty() };
+        pub(crate) fn y_mode_facts_at(&self, r: usize, c: usize) -> Option<TileIntraYModeFacts> => match self.grid.cell(r, c)? {
+            CollocatedLuma::Absent => None,
+            CollocatedLuma::IntraBc => Some(TileIntraYModeFacts { y_mode: IntraYMode::Dc, angle_delta_y: 0 }),
+            CollocatedLuma::Intra(y_mode, angle_delta_y, _) => Some(TileIntraYModeFacts { y_mode, angle_delta_y }),
+        };
         pub(crate) fn window_violated(&self) -> bool => self.grid.window_violated();
         pub(crate) fn recycle(self) => recycle_pooled_vec(self.grid.into_cells());
     }
@@ -368,25 +364,29 @@ impl TileSegmentIdState {
     pub fn new_for_tile(
         mi_rows: Range<usize>,
         mi_cols: Range<usize>,
+        prediction_rows: Option<usize>,
     ) -> Result<Self, TileSegmentIdStateError> {
-        let w = SbRowWindow::WHOLE_TILE_SB_H4;
-        let grid = mi_grid_new_for_tile!(
-            TileSegmentIdStateError,
-            0u8,
-            mi_rows.clone(),
-            mi_cols.clone(),
-            w,
-            Ok(())
-        )?;
-        let predicted =
-            mi_grid_new_for_tile!(TileSegmentIdStateError, 0u8, mi_rows, mi_cols, w, Ok(()))?;
+        let new_grid = |height| {
+            mi_grid_new_for_tile!(
+                TileSegmentIdStateError,
+                mi_rows.clone(),
+                mi_cols.clone(),
+                height,
+                Ok(())
+            )
+        };
+        let grid = new_grid(SbRowWindow::WHOLE_TILE_SB_H4)?;
+        let predicted = match prediction_rows {
+            Some(height) => new_grid(height)?,
+            None => MiGrid::empty(),
+        };
         Ok(Self { grid, predicted })
     }
-    crate_getters! { pub(crate) fn disabled() -> Self => Self { grid: MiGrid::empty(0), predicted: MiGrid::empty(0) }; }
+    crate_getters! { pub(crate) fn disabled() -> Self => Self { grid: MiGrid::empty(), predicted: MiGrid::empty() }; }
     pub_getters! {
         "Segment id at `(r, c)`." fn cell(&self, r: usize, c: usize) -> Option<u8> => self.grid.cell(r, c);
         "Records a block's segment id." fn record_block(&mut self, r: usize, c: usize, w: usize, h: usize, id: u8) => { if self.grid.rows != 0 { self.grid.record_block((r, c), (w, h), id); } };
-        "Records a block's predicted flag." fn record_predicted(&mut self, row: usize, col: usize, w: usize, h: usize, pred: bool) => self.predicted.record_block((row, col), (w, h), u8::from(pred));
+        "Records a block's predicted flag." fn record_predicted(&mut self, row: usize, col: usize, w: usize, h: usize, pred: bool) => { if self.predicted.rows != 0 { self.predicted.record_block((row, col), (w, h), u8::from(pred)); } };
         "Temporal prediction context at `(r, c)`." fn predicted_context(&self, r: usize, c: usize) -> usize =>
             usize::from(r.checked_sub(1).and_then(|r| self.predicted.cell(r, c)).unwrap_or(0))
                 + usize::from(c.checked_sub(1).and_then(|c| self.predicted.cell(r, c)).unwrap_or(0));
@@ -536,30 +536,18 @@ impl FrameSegmentIdMap {
     }
 
     pub fn merge_tile(&mut self, tile: &TileSegmentIdState) {
-        let rows = tile
-            .grid
-            .rows
-            .min(self.mi_rows.saturating_sub(tile.grid.origin_row));
-        let cols = tile
-            .grid
-            .cols
-            .min(self.mi_cols.saturating_sub(tile.grid.origin_col));
-        for lr in 0..rows {
-            let src = lr.saturating_mul(tile.grid.cols);
-            let dst = tile
-                .grid
-                .origin_row
-                .saturating_add(lr)
-                .saturating_mul(self.mi_cols)
-                .saturating_add(tile.grid.origin_col);
-            let (Some(src), Some(dst)) = (
-                tile.grid.cells.get(src..src.saturating_add(cols)),
-                self.cells.get_mut(dst..dst.saturating_add(cols)),
-            ) else {
-                continue;
-            };
+        let grid = &tile.grid;
+        let width = grid.cols.min(self.mi_cols.saturating_sub(grid.origin_col));
+        if width == 0 || grid.origin_row >= self.mi_rows {
+            return;
+        }
+        let rows = self
+            .cells
+            .chunks_exact_mut(self.mi_cols)
+            .skip(grid.origin_row);
+        for (src, dst) in grid.cells.chunks_exact(grid.cols).zip(rows) {
             // splot-copy-ok: publish one tile's segment-id rows into the frame map
-            dst.copy_from_slice(src);
+            dst[grid.origin_col..grid.origin_col + width].copy_from_slice(&src[..width]);
         }
     }
 }

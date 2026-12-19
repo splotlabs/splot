@@ -13,9 +13,7 @@ use super::{
     CompoundOrderHint, MotionFieldHandle, TemporalMotionField, ccso_reference_slot,
     compound_is_joint_context_from_order_hints,
 };
-use crate::bitstream::tile_payload::{
-    LumaCoeffBlock, reconstruct_general_intra_chroma_cctx_pair_with_predictions,
-};
+use crate::bitstream::tile_payload::{LumaCoeffBlock, reconstruct_cctx_pair_with};
 use crate::error::{DecodeError, DecodeHeaderStateError, Result};
 use crate::pipeline::frame_engine::finish::finish_walked_frame;
 use crate::pipeline::{
@@ -178,10 +176,10 @@ helpers! {
         super::validate_inter_frame_core(&fx.core, &fx.sequence)?;
         let mut products = super::FrameProductWriters::fresh().unwrap();
         let walk = crate::test_support::with_auto_backend!(backend => {
-            crate::pipeline::frame_engine::walk_frame(
+            super::walk_frame(
                 backend, &mut super::InterDecodeScratch::default(), fx.candidate, bytes.into(),
-                fx.envelope, std::sync::Arc::new(fx.core), &fx.sequence, &opts,
-                &crate::pipeline::frame_engine::FrameSetup::Inter(&fx.state), BitDepth::Eight, &mut products,
+                std::sync::Arc::new(fx.core), &fx.sequence, &opts,
+                Some(&fx.state), BitDepth::Eight, &mut products,
             )
         })?;
         let crate::pipeline::frame_engine::finish::WalkStage::Pending(walked) = walk.stage else {
@@ -202,12 +200,11 @@ helpers! {
         unsupported.reason()
     }
     fn luma_coeff_block(quant: &[i32], eob: usize, cctx_type: Option<usize>) -> LumaCoeffBlock {
+        use crate::bitstream::tile_payload::TransformTool;
         LumaCoeffBlock {
-            eob: eob as u16, scan_order: false,
-            #[cfg(feature = "block-evidence")]
-            coding: crate::bitstream::tile_payload::CoefficientCoding::Ordinary,
-            quant_start: 0, quant_len: quant.len() as u16, zero_tail: 0, intra_ist: None,
-            cctx_type: cctx_type.map(|c| c as u8), plane_tx_type: 0, use_tcq: false, lossless: false,
+            eob: eob as u16, quant_len: quant.len() as u16,
+            tool: cctx_type.map_or(TransformTool::None, |c| TransformTool::Cctx(c as u8)),
+            ..LumaCoeffBlock::empty(0, false)
         }
     }
     fn all_zero_inter_coeff_block() -> LumaCoeffBlock { luma_coeff_block(&[], 0, None) }
@@ -545,10 +542,10 @@ test_fns! {
         let mut uc = luma_coeff_block(&uq, 3, Some(5));
         uc.plane_tx_type = 6;
         let vc = all_zero_inter_coeff_block();
-        let want = reconstruct_general_intra_chroma_cctx_pair_with_predictions(uc.view(&uq), &pred, vc.view(&[]), &pred, 101, 3, 2, 5, true, BitDepth::Eight).unwrap();
+        let want = crate::test_support::with_auto_backend!(b => reconstruct_cctx_pair_with(b, [uc.view(&uq), vc.view(&[])], [&pred[..]; 2], 101, (3, 2), 5, true, BitDepth::Eight)).unwrap();
         let rblks = [rblk(PlaneId::U, 6, 2, uc), rblk(PlaneId::Y, 0, 0, all_zero_inter_coeff_block()), rblk(PlaneId::V, 6, -2, vc)];
         crate::test_support::with_auto_backend!(b => super::add_inter_residual_to_workspace(b, &mut CurrentFrameSurface::Frame(&mut ws), &super::InterResidual { block_range: 0..3 }, &rblks, &uq, 101, false, true, BitDepth::Eight)).unwrap();
-        assert_eq!((read_rect(&ws, PlaneId::U, rect), read_rect(&ws, PlaneId::V, rect)), want);
+        assert_eq!([read_rect(&ws, PlaneId::U, rect), read_rect(&ws, PlaneId::V, rect)], want);
 
         let mut ws10 = crate::pipeline::reconstruct::new_general_intra_workspace::<u16>(16, 16, BitDepth::Ten, PixelFormat::Yuv420).unwrap();
         let rect16 = PlaneRect::new(0, 0, 16, 16).unwrap();

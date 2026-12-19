@@ -4,9 +4,10 @@
 //! Eight-bit unscaled § 7.13.3.18 interpolation in byte lanes.
 
 use super::block::{self, Block, Sink, Taps, Window, is_cell};
-use super::cell::{Cell, Plane, Written};
+use super::cell::{Cell, Plane, Shape, Written};
 use crate::PlaneSlice;
 use crate::format::ReconSample;
+use fearless_simd::{Simd, SimdBase, i16x8};
 use splot_core::simd::SimdBackend;
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -25,29 +26,9 @@ macro_rules! with_byte_sink {
                 output,
                 stride: *stride
             }),
-            Sink::PutWide { output, stride, .. } => apply!(Put {
-                output,
-                stride: *stride
-            }),
-            Sink::Prep { output, stride } => apply!(Prep {
-                output,
-                stride: *stride
-            }),
             Sink::PrepNarrow { output, stride } => apply!(Prep {
                 output,
                 stride: *stride
-            }),
-            Sink::Average {
-                pred0,
-                forward,
-                output,
-                stride,
-            } => apply!(Average {
-                pred0,
-                w: $w,
-                forward: *forward,
-                output,
-                stride: *stride,
             }),
             Sink::AverageNarrow {
                 pred0,
@@ -61,7 +42,10 @@ macro_rules! with_byte_sink {
                 output,
                 stride: *stride,
             }),
-            Sink::AverageWide { .. } => {}
+            Sink::PutWide { .. }
+            | Sink::Prep { .. }
+            | Sink::Average { .. }
+            | Sink::AverageWide { .. } => {}
         }
     }};
 }
@@ -108,17 +92,55 @@ pub(super) fn predict<T: ReconSample>(
     block: &Block<'_, T>,
     sink: &mut Sink<'_>,
 ) -> bool {
-    let admitted = match sink {
-        Sink::PutWide { max, .. } => *max == u16::from(u8::MAX),
-        Sink::AverageWide { .. } => false,
-        _ => true,
-    };
-    let Some(source) = T::u8_slice(block.source).filter(|_| admitted && fits(block)) else {
+    let Some(source) = T::u8_slice(block.source).filter(|_| fits(block)) else {
         return false;
     };
     let block = block.with_source(source);
-    predict_u8(backend, &block, sink);
+    match sink {
+        Sink::Put { .. } | Sink::PrepNarrow { .. } | Sink::AverageNarrow { .. } => {
+            predict_u8(backend, &block, sink);
+        }
+        Sink::Prep { output, stride } if *stride == block.w => prep_wide(backend, &block, output),
+        _ => return false,
+    }
     true
+}
+
+/// Writes the packed `i32` predictors of `block`, widened from the `i16` ones.
+#[inline(never)]
+fn prep_wide(backend: SimdBackend, block: &Block<'_, u8>, output: &mut [i32]) {
+    super::with_compound_pred0_narrow(block.w * block.h, |narrow| {
+        let stride = block.w;
+        predict_u8(
+            backend,
+            block,
+            &mut Sink::PrepNarrow {
+                output: &mut *narrow,
+                stride,
+            },
+        );
+        splot_core::with_simd!(backend, simd => widen(simd, narrow, output));
+    });
+}
+
+#[inline]
+fn widen<S: Simd>(simd: S, narrow: &[i16], output: &mut [i32]) {
+    splot_core::in_scope!(simd, {
+        let store = |slot: &mut [i32; 8], lanes: &[i16; 8]| {
+            let (low, high) = simd.widen_i16x8(i16x8::load_array_ref(simd, lanes));
+            simd.combine_i32x4(low, high).store_array(slot);
+        };
+        let Some(output) = output.get_mut(..narrow.len()) else {
+            return;
+        };
+        if let (Some(slot), Some(lanes)) = (output.last_chunk_mut(), narrow.last_chunk()) {
+            store(slot, lanes);
+        }
+        let slots = output.as_chunks_mut::<8>().0;
+        for (slot, lanes) in slots.iter_mut().zip(narrow.as_chunks::<8>().0) {
+            store(slot, lanes);
+        }
+    });
 }
 
 #[inline]
@@ -126,7 +148,7 @@ fn predict_u8(backend: SimdBackend, block: &Block<'_, u8>, sink: &mut Sink<'_>) 
     kernel_or!(
         backend,
         predict(block, sink),
-        super::portable::predict_staged(backend, block, sink)
+        block::portable(backend, block, sink, None)
     );
 }
 
@@ -140,7 +162,7 @@ pub(super) fn put(backend: SimdBackend, block: &Block<'_, u8>, output: &mut [u8]
         kernel_or!(
             backend,
             put(block, output, stride),
-            super::portable::predict_staged(backend, block, &mut Sink::Put { output, stride })
+            block::portable(backend, block, &mut Sink::Put { output, stride }, None)
         );
         return;
     }
@@ -159,7 +181,7 @@ pub(super) fn put_pair(
             backend,
             put_pair(blocks, outputs.each_mut().map(|(o, s)| (&mut **o, *s))),
             for (block, (output, stride)) in blocks.into_iter().zip(outputs) {
-                super::portable::predict_staged(backend, block, &mut Sink::Put { output, stride });
+                block::portable(backend, block, &mut Sink::Put { output, stride }, None);
             }
         );
         return;
@@ -329,7 +351,7 @@ pub(super) fn compound_windows(
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
     if let Some(t) = backend.avx2_token() {
-        return avx2::compound_windows(t, views, windows, bounds, forward, output, stride);
+        return avx2::cell::compound_windows(t, views, windows, bounds, forward, output, stride);
     }
     #[cfg(target_arch = "aarch64")]
     if let Some(t) = backend.neon_token() {
@@ -342,13 +364,13 @@ pub(super) fn compound_windows(
 pub(super) fn program(
     backend: SimdBackend,
     planes: &mut [Option<Plane<'_, '_, u8>>; 2],
-    shape: (usize, usize),
+    shape: &Shape,
     cells: &[Cell],
     clip: (i32, u16),
 ) -> Written {
     #[cfg(target_arch = "x86_64")]
     if let Some(t) = backend.avx2_token() {
-        return avx2::program(t, planes, shape, cells, clip);
+        return avx2::cell::program(t, planes, shape, cells, clip);
     }
     #[cfg(target_arch = "aarch64")]
     if let Some(t) = backend.neon_token() {

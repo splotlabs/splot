@@ -36,7 +36,9 @@
 
 use std::sync::LazyLock;
 
-use fearless_simd::{Level, Simd, SimdBase, SimdInt, dispatch, i32x4, i32x8};
+use fearless_simd::{
+    Level, Simd, SimdBase, SimdCombine, SimdInt, SimdSplit, dispatch, i32x4, i32x8,
+};
 
 use splot_recon::{
     BitDepth, InverseTransform1dType, InverseTransform2dDim, inverse_transform_1d, transform_shift,
@@ -61,19 +63,117 @@ const KINDS: [InverseTransform2dDim; 6] = [
     InverseTransform2dDim::Kernel(InverseTransform1dType::Fddt),
 ];
 
-/// Forward matrices, sample-major (`m[x * n + k]` weights sample `x` into
+/// Structural form of a 1D forward transform matrix, verified directly from
+/// its rounded integer entries so every fast path matches `forward_scalar`
+/// bit-for-bit.
+#[derive(Debug)]
+enum MatrixPlan {
+    /// Diagonal matrix: `m[x * n + k] == scale` iff `x == k`, else `0`.
+    Diagonal(i32),
+    /// Recursively even/odd symmetric matrix of `levels` (`1..=log2n`) folding
+    /// stages with packed per-level dot-product weights.
+    Symmetric { levels: u32, weights: Box<[i32]> },
+    /// General matrix with column-major weights (`transposed[k * n + x] = m[x * n + k]`).
+    Dense { transposed: Box<[i32]> },
+}
+
+/// Precomputed 1D forward transform matrix and its verified execution plan.
+#[derive(Debug)]
+struct ForwardMatrix {
+    raw: Box<[i32]>,
+    plan: MatrixPlan,
+}
+
+/// Forward matrices, sample-major (`raw[x * n + k]` weights sample `x` into
 /// coefficient `k`), indexed by [`matrix_index`].
-static MATRICES: LazyLock<Vec<Box<[i32]>>> = LazyLock::new(|| {
+static MATRICES: LazyLock<Vec<ForwardMatrix>> = LazyLock::new(|| {
     let mut out = Vec::with_capacity(KINDS.len() * 8);
     for kind in KINDS {
         for log2n in 2..=5 {
             for rescaled in [false, true] {
-                out.push(forward_matrix(kind, log2n, rescaled));
+                let raw = forward_matrix(kind, log2n, rescaled);
+                let plan = classify_matrix(&raw, 1usize << log2n, log2n);
+                out.push(ForwardMatrix { raw, plan });
             }
         }
     }
     out
 });
+
+fn classify_matrix(m: &[i32], n: usize, log2n: u32) -> MatrixPlan {
+    let scale = m[0];
+    let diagonal = (0..n).all(|x| {
+        (0..n).all(|k| {
+            let expected = if x == k { scale } else { 0 };
+            m[x * n + k] == expected
+        })
+    });
+    if diagonal {
+        return MatrixPlan::Diagonal(scale);
+    }
+    let levels = symmetric_levels(m, n, log2n);
+    if levels > 0 {
+        return MatrixPlan::Symmetric {
+            levels,
+            weights: pack_symmetric_weights(m, n, levels),
+        };
+    }
+    let mut transposed = vec![0; n * n];
+    for k in 0..n {
+        for x in 0..n {
+            transposed[k * n + x] = m[x * n + k];
+        }
+    }
+    MatrixPlan::Dense {
+        transposed: transposed.into_boxed_slice(),
+    }
+}
+
+fn symmetric_levels(m: &[i32], n: usize, log2n: u32) -> u32 {
+    let mut levels = 0;
+    while levels < log2n {
+        let len = n >> levels;
+        let half = len >> 1;
+        let step = 1usize << levels;
+        let ok = (0..n).step_by(step).all(|k| {
+            let odd = ((k >> levels) & 1) != 0;
+            (0..half).all(|x| {
+                let a = m[x * n + k];
+                let b = m[(len - 1 - x) * n + k];
+                if odd { a == b.wrapping_neg() } else { a == b }
+            })
+        });
+        if !ok {
+            break;
+        }
+        levels += 1;
+    }
+    levels
+}
+
+/// Packs per-level weights for in-place folding: level `l` stores odd
+/// differences at `vals[half..len]` in reverse `x` order (`vals[len - 1 - x]`),
+/// so its weights are stored in reverse `x` order to match sequential loads.
+fn pack_symmetric_weights(m: &[i32], n: usize, levels: u32) -> Box<[i32]> {
+    let mut weights = Vec::new();
+    for l in 0..levels {
+        let half = n >> (l + 1);
+        for j in 0..half {
+            let k = (2 * j + 1) << l;
+            for y in 0..half {
+                weights.push(m[(half - 1 - y) * n + k]);
+            }
+        }
+    }
+    let rem = n >> levels;
+    for j in 0..rem {
+        let k = j << levels;
+        for x in 0..rem {
+            weights.push(m[x * n + k]);
+        }
+    }
+    weights.into_boxed_slice()
+}
 
 fn matrix_index(kind: InverseTransform2dDim, log2n: u32, rescaled: bool) -> usize {
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(0);
@@ -171,8 +271,8 @@ pub(crate) struct ForwardTransform2d {
     log2_height: u32,
     pair_width: bool,
     pair_height: bool,
-    row: &'static [i32],
-    col: &'static [i32],
+    row: &'static ForwardMatrix,
+    col: &'static ForwardMatrix,
     row_shift: u32,
     col_shift: u32,
 }
@@ -399,7 +499,7 @@ pub(super) fn forward_scalar(
         for (k, slot) in t_row.iter_mut().enumerate() {
             let mut sum = 0i32;
             for (x, &sample) in x_row.iter().enumerate() {
-                sum = sum.wrapping_add(sample.wrapping_mul(tx.row[x * w + k]));
+                sum = sum.wrapping_add(sample.wrapping_mul(tx.row.raw[x * w + k]));
             }
             *slot = round_shift(sum, tx.row_shift);
         }
@@ -408,7 +508,7 @@ pub(super) fn forward_scalar(
         for (k, slot) in c_row.iter_mut().enumerate() {
             let mut sum = 0i32;
             for y in 0..h {
-                sum = sum.wrapping_add(tx.col[y * h + i].wrapping_mul(tmp[y * w + k]));
+                sum = sum.wrapping_add(tx.col.raw[y * h + i].wrapping_mul(tmp[y * w + k]));
             }
             *slot = round_shift(sum, tx.col_shift);
         }
@@ -447,17 +547,459 @@ fn forward_paired_simd(tx: &ForwardTransform2d, residual: &[i32], coeffs: &mut [
 }
 
 #[inline]
-fn forward_kernel<S: Simd>(simd: S, tx: &ForwardTransform2d, input: &[i32], coeffs: &mut [i32]) {
+const fn round_offset(shift: u32) -> i32 {
+    if shift == 0 { 0 } else { 1 << (shift - 1) }
+}
+
+/// Output placement and rounding shift for one 1D weighted block.
+#[derive(Clone, Copy)]
+struct BlockOut {
+    base: usize,
+    step: usize,
+    round: i32,
+    shift: u32,
+}
+
+impl BlockOut {
+    #[inline]
+    const fn new(base: usize, step: usize, round: i32, shift: u32) -> Self {
+        Self {
+            base,
+            step,
+            round,
+            shift,
+        }
+    }
+}
+
+#[inline]
+fn dot_pair_fixed<S: Simd, V: SimdInt<S, Element = i32>, const M: usize>(
+    xs: &[V; M],
+    w0: &[i32; M],
+    w1: &[i32; M],
+) -> (V, V) {
+    let mut acc0 = xs[0] * w0[0];
+    let mut acc1 = xs[0] * w1[0];
+    let mut i = 1;
+    while i < M {
+        let x = xs[i];
+        acc0 += x * w0[i];
+        acc1 += x * w1[i];
+        i += 1;
+    }
+    (acc0, acc1)
+}
+
+#[inline]
+fn apply_fixed<S: Simd, V: SimdInt<S, Element = i32>, const M: usize>(
+    xs: &[V; M],
+    weights: &[i32],
+    out: &mut [V],
+    spec: BlockOut,
+) {
+    let mut k = spec.base;
+    for [w0, w1] in weights.as_chunks::<M>().0.as_chunks::<2>().0 {
+        let (acc0, acc1) = dot_pair_fixed(xs, w0, w1);
+        if let Some(slot) = out.get_mut(k) {
+            *slot = (acc0 + spec.round) >> spec.shift;
+        }
+        if let Some(slot) = out.get_mut(k + spec.step) {
+            *slot = (acc1 + spec.round) >> spec.shift;
+        }
+        k += spec.step * 2;
+    }
+}
+
+/// Applies one dense weight block of side `xs.len()` to `xs`, storing rounded
+/// results into `out` according to `spec`.
+#[inline]
+fn apply_weighted_block<S: Simd, V: SimdInt<S, Element = i32>>(
+    simd: S,
+    xs: &[V],
+    weights: &[i32],
+    out: &mut [V],
+    spec: BlockOut,
+) {
+    let m = xs.len();
+    match m {
+        1 => {
+            if let (Some(&x0), Some(&w0), Some(slot)) =
+                (xs.first(), weights.first(), out.get_mut(spec.base))
+            {
+                *slot = (x0 * w0 + spec.round) >> spec.shift;
+            }
+        }
+        2 => {
+            if let Ok(a) = <&[V; 2]>::try_from(xs) {
+                apply_fixed(a, weights, out, spec);
+            }
+        }
+        4 => {
+            if let Ok(a) = <&[V; 4]>::try_from(xs) {
+                apply_fixed(a, weights, out, spec);
+            }
+        }
+        8 => {
+            if let Ok(a) = <&[V; 8]>::try_from(xs) {
+                apply_fixed(a, weights, out, spec);
+            }
+        }
+        16 => {
+            if let Ok(a) = <&[V; 16]>::try_from(xs) {
+                apply_fixed(a, weights, out, spec);
+            }
+        }
+        _ => {
+            for (j, w) in weights.chunks_exact(m).enumerate() {
+                let mut acc = V::splat(simd, 0);
+                for (&x, &coeff) in xs.iter().zip(w) {
+                    acc += x * coeff;
+                }
+                if let Some(slot) = out.get_mut(spec.base + j * spec.step) {
+                    *slot = (acc + spec.round) >> spec.shift;
+                }
+            }
+        }
+    }
+}
+
+/// Straight-line 4-point recursive even/odd symmetric 1D transform.
+#[inline]
+fn transform_1d_sym4<S: Simd, V: SimdInt<S, Element = i32>>(
+    vals: &[V; 4],
+    w: &[i32; 6],
+    out: &mut [V; 4],
+    round: i32,
+    shift: u32,
+) {
+    let (e0, o0) = (vals[0] + vals[3], vals[0] - vals[3]);
+    let (e1, o1) = (vals[1] + vals[2], vals[1] - vals[2]);
+    out[0] = ((e0 + e1) * w[5] + round) >> shift;
+    out[1] = (o1 * w[0] + o0 * w[1] + round) >> shift;
+    out[2] = ((e0 - e1) * w[4] + round) >> shift;
+    out[3] = (o1 * w[2] + o0 * w[3] + round) >> shift;
+}
+
+/// Recursive in-place even/odd symmetric 1D transform across parallel lanes.
+#[inline]
+fn transform_1d_symmetric<S: Simd, V: SimdInt<S, Element = i32>>(
+    simd: S,
+    vals: &mut [V],
+    out: &mut [V],
+    levels: u32,
+    weights: &[i32],
+    round: i32,
+    shift: u32,
+) {
+    if levels == 2
+        && let (Ok(v4), Ok(w6), Ok(o4)) = (
+            <&[V; 4]>::try_from(&*vals),
+            <&[i32; 6]>::try_from(weights),
+            <&mut [V; 4]>::try_from(&mut *out),
+        )
+    {
+        return transform_1d_sym4(v4, w6, o4, round, shift);
+    }
+    let n = vals.len();
+    let mut w_off = 0;
+    for l in 0..levels {
+        let len = n >> l;
+        let half = len >> 1;
+        for x in 0..half {
+            let (a, b) = (vals[x], vals[len - 1 - x]);
+            vals[x] = a + b;
+            vals[len - 1 - x] = a - b;
+        }
+        let block_len = half * half;
+        if let Some(w) = weights.get(w_off..w_off + block_len) {
+            let spec = BlockOut::new(1 << l, 2 << l, round, shift);
+            apply_weighted_block(simd, &vals[half..len], w, out, spec);
+        }
+        w_off += block_len;
+    }
+    let rem = n >> levels;
+    if let Some(w) = weights.get(w_off..w_off + rem * rem) {
+        let spec = BlockOut::new(0, 1 << levels, round, shift);
+        apply_weighted_block(simd, &vals[..rem], w, out, spec);
+    }
+}
+
+/// Applies one 1D forward matrix across `vals` into `out` using the matrix's
+/// verified diagonal, symmetric, or dense plan.
+#[inline]
+fn transform_1d<S: Simd, V: SimdInt<S, Element = i32>>(
+    simd: S,
+    matrix: &ForwardMatrix,
+    vals: &mut [V],
+    out: &mut [V],
+    round: i32,
+    shift: u32,
+) {
+    match &matrix.plan {
+        MatrixPlan::Diagonal(scale) => {
+            let scale = *scale;
+            for (dst, &src) in out.iter_mut().zip(vals.iter()) {
+                *dst = (src * scale + round) >> shift;
+            }
+        }
+        MatrixPlan::Symmetric { levels, weights } => {
+            transform_1d_symmetric(simd, vals, out, *levels, weights, round, shift);
+        }
+        MatrixPlan::Dense { transposed } => {
+            apply_weighted_block(
+                simd,
+                vals,
+                transposed,
+                out,
+                BlockOut::new(0, 1, round, shift),
+            );
+        }
+    }
+}
+
+/// Runs `f` with two stack vector buffers sized to `len` (`4, 8, 16, 32`) to
+/// avoid zero-initializing unused `MAX_DIM` lanes on small blocks.
+#[inline]
+fn with_vec_pair<S: Simd, V: SimdInt<S, Element = i32>>(
+    simd: S,
+    len: usize,
+    f: impl FnOnce(&mut [V], &mut [V]),
+) {
+    let z = V::splat(simd, 0);
+    match len {
+        4 => f(&mut [z; 4], &mut [z; 4]),
+        8 => f(&mut [z; 8], &mut [z; 8]),
+        16 => f(&mut [z; 16], &mut [z; 16]),
+        _ => f(&mut [z; MAX_DIM][..len], &mut [z; MAX_DIM][..len]),
+    }
+}
+
+#[inline]
+fn load_block4<S: Simd>(simd: S, rows: &[i32], w: usize, col: usize) -> [i32x4<S>; 4] {
+    transpose4(core::array::from_fn(|r| {
+        i32x4::from_slice(simd, &rows[r * w + col..r * w + col + 4])
+    }))
+}
+
+#[inline]
+fn store_block4<S: Simd>(cols: [i32x4<S>; 4], rows: &mut [i32], w: usize, col: usize) {
+    for (r, v) in transpose4(cols).into_iter().enumerate() {
+        v.store_slice(&mut rows[r * w + col..r * w + col + 4]);
+    }
+}
+
+#[inline]
+fn transpose8<S: Simd>(rows: [i32x8<S>; 8]) -> [i32x8<S>; 8] {
+    let s = rows.map(SimdSplit::split);
+    let tl = transpose4([s[0].0, s[1].0, s[2].0, s[3].0]);
+    let tr = transpose4([s[0].1, s[1].1, s[2].1, s[3].1]);
+    let bl = transpose4([s[4].0, s[5].0, s[6].0, s[7].0]);
+    let br = transpose4([s[4].1, s[5].1, s[6].1, s[7].1]);
+    core::array::from_fn(|i| {
+        if i < 4 {
+            tl[i].combine(bl[i])
+        } else {
+            tr[i - 4].combine(br[i - 4])
+        }
+    })
+}
+
+/// Register-resident square 2D forward transform for 4x4 and 8x8 blocks with a
+/// symmetric row matrix.
+#[inline]
+fn forward_square_in_reg<S: Simd, V: SimdInt<S, Element = i32>, const N: usize>(
+    simd: S,
+    tx: &ForwardTransform2d,
+    input: &[i32],
+    coeffs: &mut [i32],
+    transpose: fn([V; N]) -> [V; N],
+) {
+    let (row_round, col_round) = (round_offset(tx.row_shift), round_offset(tx.col_shift));
+    let mut rows = transpose(core::array::from_fn(|r| {
+        V::from_slice(simd, &input[r * N..r * N + N])
+    }));
+    let mut mid = [V::splat(simd, 0); N];
+    transform_1d(simd, tx.row, &mut rows, &mut mid, row_round, tx.row_shift);
+    let mut cols = transpose(mid);
+    let mut out = [V::splat(simd, 0); N];
+    transform_1d(simd, tx.col, &mut cols, &mut out, col_round, tx.col_shift);
+    for (dst, v) in coeffs.chunks_exact_mut(N).zip(out) {
+        v.store_slice(dst);
+    }
+}
+
+#[inline]
+fn row_pass_symmetric<S: Simd, V: SimdInt<S, Element = i32>, const L: usize>(
+    simd: S,
+    tx: &ForwardTransform2d,
+    input: &[i32],
+    dst: &mut [i32],
+    col_diag: Option<i32>,
+    load: impl Fn(S, &[i32], usize, &mut [V]),
+    store: impl Fn(&[V], &mut [i32], usize),
+) {
+    let w = tx.coeff_width();
+    let (row_round, col_round) = (round_offset(tx.row_shift), round_offset(tx.col_shift));
+    with_vec_pair::<S, V>(simd, w, |vals, out| {
+        for (in_strip, out_strip) in input.chunks_exact(L * w).zip(dst.chunks_exact_mut(L * w)) {
+            load(simd, in_strip, w, vals);
+            transform_1d(simd, tx.row, vals, out, row_round, tx.row_shift);
+            if let Some(scale) = col_diag {
+                for v in out.iter_mut() {
+                    *v = (*v * scale + col_round) >> tx.col_shift;
+                }
+            }
+            store(out, out_strip, w);
+        }
+    });
+}
+
+#[inline]
+fn run_symmetric_row<S: Simd>(
+    simd: S,
+    tx: &ForwardTransform2d,
+    input: &[i32],
+    dst: &mut [i32],
+    col_diag: Option<i32>,
+) {
+    if tx.coeff_height() == 4 {
+        row_pass_symmetric::<S, i32x4<S>, 4>(
+            simd,
+            tx,
+            input,
+            dst,
+            col_diag,
+            |s, rows, w, out| {
+                for (c, slot) in out.chunks_exact_mut(4).enumerate() {
+                    slot.copy_from_slice(&load_block4(s, rows, w, c * 4));
+                }
+            },
+            |src, rows, w| {
+                for (c, cols) in src.as_chunks::<4>().0.iter().enumerate() {
+                    store_block4(*cols, rows, w, c * 4);
+                }
+            },
+        );
+    } else {
+        row_pass_symmetric::<S, i32x8<S>, 8>(
+            simd,
+            tx,
+            input,
+            dst,
+            col_diag,
+            |s, rows, w, out| {
+                let (top, bot) = rows.split_at(4 * w);
+                for (c, slot) in out.chunks_exact_mut(4).enumerate() {
+                    let (a, b) = (load_block4(s, top, w, c * 4), load_block4(s, bot, w, c * 4));
+                    for k in 0..4 {
+                        slot[k] = a[k].combine(b[k]);
+                    }
+                }
+            },
+            |src, rows, w| {
+                let (top, bot) = rows.split_at_mut(4 * w);
+                for (c, cols) in src.as_chunks::<4>().0.iter().enumerate() {
+                    let split = cols.map(SimdSplit::split);
+                    store_block4(split.map(|(lo, _)| lo), top, w, c * 4);
+                    store_block4(split.map(|(_, hi)| hi), bot, w, c * 4);
+                }
+            },
+        );
+    }
+}
+
+/// Runs the column pass across each `L`-column strip after `fill_strip` fills
+/// the `h` row vectors for that strip.
+#[inline]
+fn run_col_strips<S: Simd, V: SimdInt<S, Element = i32>, const L: usize>(
+    simd: S,
+    tx: &ForwardTransform2d,
+    coeffs: &mut [i32],
+    fill_strip: impl Fn(usize, &mut [V]),
+) {
+    let (w, h) = (tx.coeff_width(), tx.coeff_height());
+    let col_round = round_offset(tx.col_shift);
+    with_vec_pair::<S, V>(simd, h, |col_in, col_out| {
+        for strip in (0..w).step_by(L) {
+            fill_strip(strip, col_in);
+            transform_1d(simd, tx.col, col_in, col_out, col_round, tx.col_shift);
+            for (out_row, &v) in coeffs.chunks_exact_mut(w).zip(col_out.iter()) {
+                v.store_slice(&mut out_row[strip..strip + L]);
+            }
+        }
+    });
+}
+
+#[inline]
+fn col_pass_tmp<S: Simd, V: SimdInt<S, Element = i32>, const L: usize>(
+    simd: S,
+    tx: &ForwardTransform2d,
+    tmp: &[i32],
+    coeffs: &mut [i32],
+) {
+    let w = tx.coeff_width();
+    run_col_strips::<S, V, L>(simd, tx, coeffs, |strip, col_in| {
+        for (slot, row) in col_in.iter_mut().zip(tmp.chunks_exact(w)) {
+            *slot = V::from_slice(simd, &row[strip..strip + L]);
+        }
+    });
+}
+
+#[inline]
+fn forward_symmetric_with_tmp<S: Simd>(
+    simd: S,
+    tx: &ForwardTransform2d,
+    input: &[i32],
+    tmp: &mut [i32],
+    coeffs: &mut [i32],
+) {
+    run_symmetric_row(simd, tx, input, tmp, None);
     if tx.coeff_width() == 4 {
+        col_pass_tmp::<S, i32x4<S>, 4>(simd, tx, tmp, coeffs);
+    } else {
+        col_pass_tmp::<S, i32x8<S>, 8>(simd, tx, tmp, coeffs);
+    }
+}
+
+#[inline]
+fn forward_kernel<S: Simd>(simd: S, tx: &ForwardTransform2d, input: &[i32], coeffs: &mut [i32]) {
+    let (w, h) = (tx.coeff_width(), tx.coeff_height());
+    if let (MatrixPlan::Diagonal(rs), MatrixPlan::Diagonal(cs)) = (&tx.row.plan, &tx.col.plan) {
+        let (row_round, col_round) = (round_offset(tx.row_shift), round_offset(tx.col_shift));
+        for (src, dst) in input.chunks_exact(8).zip(coeffs.chunks_exact_mut(8)) {
+            let v = (i32x8::from_slice(simd, src) * *rs + row_round) >> tx.row_shift;
+            ((v * *cs + col_round) >> tx.col_shift).store_slice(dst);
+        }
+        return;
+    }
+    if matches!(tx.row.plan, MatrixPlan::Symmetric { .. }) {
+        if w == 4 && h == 4 {
+            return forward_square_in_reg::<S, i32x4<S>, 4>(simd, tx, input, coeffs, transpose4);
+        }
+        if w == 8 && h == 8 {
+            return forward_square_in_reg::<S, i32x8<S>, 8>(simd, tx, input, coeffs, transpose8);
+        }
+        if let MatrixPlan::Diagonal(scale) = tx.col.plan {
+            return run_symmetric_row(simd, tx, input, coeffs, Some(scale));
+        }
+        if w * h <= 256 {
+            let mut tmp = [0i32; 256];
+            forward_symmetric_with_tmp(simd, tx, input, &mut tmp[..w * h], coeffs);
+        } else {
+            let mut tmp = [0i32; MAX_DIM * MAX_DIM];
+            forward_symmetric_with_tmp(simd, tx, input, &mut tmp[..w * h], coeffs);
+        }
+        return;
+    }
+    if w == 4 {
         forward_lanes::<S, i32x4<S>, 4>(simd, tx, input, coeffs);
     } else {
         forward_lanes::<S, i32x8<S>, 8>(simd, tx, input, coeffs);
     }
 }
 
-/// Both passes over each `L`-column strip with one `L`-lane vector per row:
-/// the row pass accumulates `sample * matrix row`, the column pass
-/// `matrix weight * intermediate row`, and neither mixes columns.
+/// Both passes over each `L`-column strip for diagonal or dense row matrices,
+/// followed by the verified 1D column plan on the `h` row vectors.
 #[inline]
 fn forward_lanes<S: Simd, V: SimdInt<S, Element = i32>, const L: usize>(
     simd: S,
@@ -465,26 +1007,24 @@ fn forward_lanes<S: Simd, V: SimdInt<S, Element = i32>, const L: usize>(
     input: &[i32],
     coeffs: &mut [i32],
 ) {
-    let (w, h) = (tx.coeff_width(), tx.coeff_height());
-    let round = |shift: u32| if shift == 0 { 0 } else { 1 << (shift - 1) };
-    let (row_round, col_round) = (round(tx.row_shift), round(tx.col_shift));
-    for strip in (0..w).step_by(L) {
-        let mut tmp = [V::splat(simd, 0); MAX_DIM];
-        for (slot, x_row) in tmp.iter_mut().zip(input.chunks_exact(w)) {
-            let mut acc = V::splat(simd, 0);
-            for (&sample, m_row) in x_row.iter().zip(tx.row.chunks_exact(w)) {
-                acc += V::from_slice(simd, &m_row[strip..strip + L]) * sample;
+    let w = tx.coeff_width();
+    let row_round = round_offset(tx.row_shift);
+    run_col_strips::<S, V, L>(simd, tx, coeffs, |strip, tmp| {
+        if let MatrixPlan::Diagonal(scale) = tx.row.plan {
+            for (slot, x_row) in tmp.iter_mut().zip(input.chunks_exact(w)) {
+                *slot = (V::from_slice(simd, &x_row[strip..strip + L]) * scale + row_round)
+                    >> tx.row_shift;
             }
-            *slot = (acc + row_round) >> tx.row_shift;
-        }
-        for (i, out) in coeffs.chunks_exact_mut(w).enumerate() {
-            let mut acc = V::splat(simd, 0);
-            for (y, &row) in tmp.iter().take(h).enumerate() {
-                acc += row * tx.col[y * h + i];
+        } else {
+            for (slot, x_row) in tmp.iter_mut().zip(input.chunks_exact(w)) {
+                let mut acc = V::splat(simd, 0);
+                for (&sample, m_row) in x_row.iter().zip(tx.row.raw.chunks_exact(w)) {
+                    acc += V::from_slice(simd, &m_row[strip..strip + L]) * sample;
+                }
+                *slot = (acc + row_round) >> tx.row_shift;
             }
-            ((acc + col_round) >> tx.col_shift).store_slice(&mut out[strip..strip + L]);
         }
-    }
+    });
 }
 
 /// The lossless forward transform of a row-major 4x4 `residual` into the

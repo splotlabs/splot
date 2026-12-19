@@ -3,7 +3,8 @@
 
 use super::super::{
     CompressedTemporalMv, ProjectedTemporalMotionField, TemporalMotionCell, TemporalMotionField,
-    TrajectoryState, project_tmvp_mv, sampled_temporal_position, uncompress_tmvp_mv,
+    TrajectoryState, pack_projected, project_tmvp_mv, sampled_temporal_position,
+    uncompress_tmvp_mv,
 };
 use super::*;
 use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
@@ -42,14 +43,14 @@ helpers! {
                 requested_policy: policy.as_str(), resolved_backend: resolved.name(), production_dispatch: !reset,
             };
             let (mut state, mut lanes) = (initial(), ChunkLanes::default());
-            state.0.cells.fill(ProjectedTemporalMotionCell::new(true, MotionVector::ZERO, 9));
+            state.0.cells.fill(pack_projected(MotionVector::ZERO, 9));
             checked_case(
                 &label, &fixture, &mut state,
                 |(output, history)| {
                     output.reset(DIMENSIONS.0, DIMENSIONS.1).unwrap();
                     if tracked {
                         history.reset(DIMENSIONS, 4, 1, 8).unwrap();
-                        history.scratch.reset(WIDTH * HEIGHT, 4).unwrap();
+                        history.scratch.reset(WIDTH * HEIGHT).unwrap();
                     }
                     if !reset {
                         let mut band = tracked.then(|| history.whole_band().unwrap());
@@ -67,7 +68,7 @@ helpers! {
                                 let mv = uncompress_tmvp_mv(input.mvs[0]);
                                 let projected = project_tmvp_mv(mv, 2, distance);
                                 assert_eq!(sampled_temporal_position(y, x, projected, 1, 8, (WIDTH, HEIGHT)), Some((y, x)));
-                                output.cells[y * WIDTH + x] = ProjectedTemporalMotionCell::new(true, mv, distance);
+                                output.cells[y * WIDTH + x] = pack_projected(mv, distance);
                                 if tracked {
                                     expected[y * WIDTH + x][0] = Some(MotionVector { row: -projected.row, col: -projected.col });
                                     expected[y * WIDTH + x][end] = Some(project_tmvp_mv(mv, distance - 2, distance));
@@ -77,16 +78,15 @@ helpers! {
                     }
                     assert_eq!(got, &output, "{label} published field");
                     assert_eq!(history.scratch.epoch, u8::from(tracked), "{label} epoch");
-                    assert_eq!(history.scratch.positions.len(), if tracked { WIDTH * HEIGHT * 4 } else { 0 }, "{label} scratch extent");
+                    assert_eq!(history.scratch.positions.len(), if tracked { WIDTH * HEIGHT } else { 0 }, "{label} scratch extent");
                     for (i, refs) in expected.iter().enumerate() {
                         let (y, x) = (i / WIDTH, i % WIDTH);
                         for (reference, &mv) in refs.iter().enumerate() {
                             assert_eq!(history.trajectory_cell(reference, y, x), mv, "{label} motion ({reference},{y},{x})");
                             if tracked {
-                                let slot = history.scratch.positions[reference * WIDTH * HEIGHT + i];
                                 let phase = x / 8 % 3;
                                 let positions = core::array::from_fn(|j| (mv.is_some() && j == phase).then_some((y, x)));
-                                assert_eq!(slot.phase_positions(history.scratch.epoch, WIDTH), positions, "{label} phase ({reference},{y},{x})");
+                                assert_eq!(history.scratch.trajectories_at(i, reference, WIDTH), positions, "{label} phase ({reference},{y},{x})");
                             }
                         }
                     }
@@ -98,7 +98,7 @@ helpers! {
     fn chunk_case<S: Simd, const TRACKED: bool>(simd: S, prepared: &TemporalProjectionSource, step: usize, count: usize, policy: &str, resolved: splot_core::simd::ResolvedBackend) {
         let tracked = TRACKED;
         let label = format!("temporal/chunk/step{step}/tracked={tracked}{}", if count == CHUNK { "" } else { "/partial" });
-        let band = BandGeometry { row_base: 0, width8: WIDTH, height8: HEIGHT, cells: WIDTH * HEIGHT, unit_size8: 8, col_offset8: if step == 1 { 4 } else { 8 }, reference_count: 4 };
+        let band = BandGeometry::new((WIDTH, HEIGHT), 0..HEIGHT, 4, step, 8).unwrap();
         let geometry = LaneGeometry::new(step, 8, &ProjectedFieldBand { cells: &mut [], width8: WIDTH, height8: HEIGHT, row_base: 0 }, tracked.then_some(band), tracked).unwrap();
         let tables = TargetTables::new(simd, prepared, if tracked { 4 } else { 0 });
         let mut stored: Vec<_> = (0..count * step).map(|i| cell(i).store()).collect();
@@ -111,10 +111,10 @@ helpers! {
         };
         checked_case(
             &label, &fixture, &mut ChunkLanes::default(),
-            |lanes| simd.vectorize(#[inline(always)] || chunk_lanes::<_, TRACKED>(lanes, black_box(&stored), 0, &tables, 8, 32, geometry).unwrap()),
+            |lanes| simd.vectorize(#[inline(always)] || chunk_lanes::<_, TRACKED>(lanes, (black_box(&stored), &[]), 0, &tables, 8, 32, geometry).unwrap()),
             |lanes, walk| {
                 tests::check_chunk::<TRACKED>((lanes, walk), stored.iter().copied().map(TemporalMotionCell::load), 0, [8, 32], step, (band, 0), |reference, mv| {
-                    let projected = match reference { 0 => Some(project_tmvp_mv(mv, 2, 6)), 1 => Some(project_tmvp_mv(mv, 2, 3)), _ => None };
+                    let projected = match reference { 0 => Some([2, 4].map(|n| project_tmvp_mv(mv, n, 6))), 1 => Some([2, 1].map(|n| project_tmvp_mv(mv, n, 3))), _ => None };
                     (projected, reference <= 2)
                 });
             },
@@ -143,29 +143,28 @@ helpers! {
             splot_core::simd::SelectedBackend::Fallback => KernelSource::Scalar,
             isa => KernelSource::GenericSimd(isa.as_str()),
         };
-        let window = Window(core::array::from_fn(|i| (i * 197 + 31) as u8));
+        let window: Window = core::array::from_fn(|group| core::array::from_fn(|lane| core::array::from_fn(|i| (((group * LANES + lane) * 12 + i) * 197 + 31) as u8)));
+        let saved = window.as_flattened().as_flattened();
         for step in [1, 2] {
             let label = format!("temporal/deinterleave/step{step}");
             let id = format!("temporal.deinterleave.step{step}.{}", resolved.backend().kind());
             let descriptor = format!(r#"{{"version":1,"operation":"temporal.deinterleave","step":{step},"group":0,"cell_bytes":6,"samples_per_call":16,"parity":true}}"#);
             let fixture = Fixture {
-                workload_id: &label, descriptor: &descriptor, input_fingerprint: fingerprint(window.0),
+                workload_id: &label, descriptor: &descriptor, input_fingerprint: fingerprint(saved.iter().copied()),
                 implementation: &id, source, requested_policy: policy, resolved_backend: resolved.name(), production_dispatch: false,
             };
-            checked_case(&label, &fixture, &mut (), |()| deinterleave(simd, black_box(&window), 0, step).unwrap(), |(), got| {
-                for (i, col) in got.into_iter().enumerate() { assert_eq!(col.to_array(), core::array::from_fn(|lane| window.0[lane * step * 6 + i]), "{label}"); }
-            });
+            checked_case(&label, &fixture, &mut (), |()| deinterleave(simd, black_box(&window), 0, step).unwrap(), |(), got| assert_eq!(got.map(<[u8; 16]>::from), core::array::from_fn(|i| core::array::from_fn(|lane| saved[lane * step * 6 + i])), "{label}"));
         }
-        let (bytes, factor) = (u8x16::from_slice(simd, &window.0[..16]), Lanes::splat(simd, 239));
+        let (bytes, factor) = (u8x16::from_slice(simd, &saved[..16]), Lanes::splat(simd, 239));
         let (id, label) = (format!("temporal.project-component.{}", resolved.backend().kind()), "temporal/project-component/16");
         let fixture = Fixture {
             workload_id: label,
             descriptor: r#"{"version":1,"operation":"temporal.project-component","factor":239,"samples_per_call":16,"parity":true}"#,
-            input_fingerprint: fingerprint(window.0[..16].iter().copied().chain(239i32.to_le_bytes())),
+            input_fingerprint: fingerprint(saved[..16].iter().copied().chain(239i32.to_le_bytes())),
             implementation: &id, source, requested_policy: policy, resolved_backend: resolved.name(), production_dispatch: false,
         };
         checked_case(label, &fixture, &mut (), |()| project(decompress(widen_i8(simd, black_box(bytes))), black_box(factor)), |(), got| {
-            let expected = core::array::from_fn(|lane| project_component(super::super::uncompress_tmvp_component(i32::from(window.0[lane] as i8)), 239));
+            let expected = core::array::from_fn(|lane| project_component(super::super::uncompress_tmvp_component(i32::from(saved[lane] as i8)), 239));
             assert_eq!(got.to_array(), expected, "{label}");
         });
     }

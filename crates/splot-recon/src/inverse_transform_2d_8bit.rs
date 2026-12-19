@@ -8,7 +8,7 @@ use fearless_simd::{
     u32x8, u64x2,
 };
 use splot_core::simd::SimdBackend;
-use splot_tables::tables::transform_1d::{DCT_KERNEL8, DCT_KERNEL16, DCT_KERNEL32};
+use splot_tables::tables::transform_1d::{DCT_KERNEL4, DCT_KERNEL8, DCT_KERNEL16, DCT_KERNEL32};
 
 use crate::dequant_process::{dequant_coefficient, dequant_lanes};
 use crate::inverse_transform::{InverseTransform1dType, Kernel1d, select_kernel};
@@ -139,14 +139,15 @@ fn tile_group<S: Simd>(simd: S, words: &[i32; 4]) -> i16x8<S> {
 }
 
 #[inline]
-fn put_out<S: Simd, const RESIDUAL: bool>(
+fn put_out<S: Simd>(
     simd: S,
     out: &mut [i32],
     index: usize,
     v: i32x8<S>,
     bound: i32,
+    residual: bool,
 ) {
-    if RESIDUAL {
+    if residual {
         let v = v
             .max(i32x8::splat(simd, -bound))
             .min(i32x8::splat(simd, bound - 1));
@@ -291,12 +292,13 @@ impl InverseTransformAdd {
         log2_width: u32,
         log2_height: u32,
         use_ddt: bool,
-    ) -> Option<Self> {
-        *FUSED
+    ) -> Option<&'static Self> {
+        FUSED
             .get(log2_width.wrapping_sub(2) as usize)?
             .get(log2_height.wrapping_sub(2) as usize)?
             .get(plane_tx_type)?
             .get(usize::from(use_ddt))?
+            .as_ref()
     }
 
     const fn resolve(
@@ -377,9 +379,10 @@ impl InverseTransformAdd {
     }
 
     /// Adds the transform of `coeffs` at `bit_depth` to the block at the start of `dst`, whose rows are `stride` apart, using `backend`.
-    #[inline]
+    #[expect(clippy::inline_always, reason = "measured: once per transform block")]
+    #[inline(always)]
     pub fn add_with<T: ReconSample>(
-        self,
+        &self,
         backend: SimdBackend,
         coeffs: &[i32],
         (dequant, bit_depth): (Option<FlatDequant>, BitDepth),
@@ -392,9 +395,13 @@ impl InverseTransformAdd {
             return false;
         }
         #[cfg(target_arch = "x86_64")]
-        if let (Some(token), Some(dst)) = (backend.avx2_token(), T::u16_slice_mut(&mut *dst)) {
+        let avx2 = backend
+            .avx2_token()
+            .filter(|_| coeffs.len().is_multiple_of(w));
+        #[cfg(target_arch = "x86_64")]
+        if let (Some(token), Some(dst)) = (avx2, T::u16_slice_mut(&mut *dst)) {
             let block = (dst, stride, bit_depth);
-            if avx2::transform_words(token, &self, dequant, coeffs, false, block, &mut scratch[0]) {
+            if avx2::transform_words(token, self, dequant, coeffs, false, block, &mut scratch[0]) {
                 return true;
             }
         }
@@ -411,11 +418,11 @@ impl InverseTransformAdd {
                 return true;
             }
             let (input, block) = ((coeffs, w, dequant), (words, stride, bit_depth));
-            let Err(coded) = neon::add_words(token, self, input, block, &mut scratch[1]) else {
+            let Err(coded) = neon::add_words(token, *self, input, block, &mut scratch[1]) else {
                 return true;
             };
             if coded > 0 {
-                neon::wide_rows(token, self, coded, scratch, bit_depth);
+                neon::wide_rows(token, *self, coded, scratch, bit_depth);
             }
             let t = self.transform8(dequant, bit_depth);
             return self.run_add(backend, t, (coeffs, w, coded > 0), dst, stride, scratch);
@@ -431,20 +438,22 @@ impl InverseTransformAdd {
             );
         };
         #[cfg(target_arch = "x86_64")]
-        if let Some(token) = backend.avx2_token() {
+        if let Some(token) = avx2 {
             let sink = avx2::Sink::Add { dst, stride };
-            avx2::transform(token, &self, dequant, coeffs, false, sink, &mut scratch[0]);
+            avx2::transform(token, self, dequant, coeffs, false, sink, &mut scratch[0]);
             return true;
         }
         #[cfg(target_arch = "aarch64")]
         if let Some(token) = backend.neon_token() {
             match coeffs {
                 [] => {}
-                &[dc] if self.flat => neon::add_flat(token, self, (dc, dequant), (dst, stride)),
-                _ if w * h <= 32 => neon::add_small(token, self, (coeffs, dequant), (dst, stride)),
+                [dc, rest @ ..] if self.flat && rest.len() < w && rest.iter().all(|&c| c == 0) => {
+                    neon::add_flat(token, *self, (*dc, dequant), (dst, stride));
+                }
+                _ if w * h <= 32 => neon::add_small(token, *self, (coeffs, dequant), (dst, stride)),
                 _ => neon::add(
                     token,
-                    self,
+                    *self,
                     (coeffs, w, dequant),
                     (dst, stride),
                     &mut scratch[0],
@@ -462,83 +471,11 @@ impl InverseTransformAdd {
         )
     }
 
-    /// `Self::put_prediction_with`, then `Self::add_with` onto it using `backend`; `false` with `dst` untouched where either would return it.
-    #[expect(clippy::too_many_arguments)]
-    #[inline]
-    pub fn add_onto_with<T: ReconSample>(
-        self,
-        backend: SimdBackend,
-        prediction: &[T],
-        coeffs: &[i32],
-        (dequant, bit_depth): (Option<FlatDequant>, BitDepth),
-        dst: &mut [T],
-        stride: usize,
-        scratch: &mut InverseTransformAddScratch,
-    ) -> bool {
-        coeffs.len() <= self.w() * self.h()
-            && self.put_prediction_with(backend, prediction, bit_depth, dst, stride)
-            && self.add_with(backend, coeffs, (dequant, bit_depth), dst, stride, scratch)
-    }
-
-    /// Writes the `w x h` block `prediction` (rows `w` apart) into the block at the start of `dst`, rows `stride` apart, checking sample range with `backend`.
-    #[inline]
-    pub fn put_prediction_with<T: ReconSample>(
-        self,
-        backend: SimdBackend,
-        prediction: &[T],
-        bit_depth: BitDepth,
-        dst: &mut [T],
-        stride: usize,
-    ) -> bool {
-        let in_range = match T::u16_slice(prediction) {
-            Some(samples) => !crate::sample_range::u16_samples_exceed_with(
-                backend,
-                samples,
-                bit_depth.max_sample(),
-            ),
-            None => bit_depth == BitDepth::Eight,
-        };
-        self.write_prediction_checked(prediction, dst, stride, in_range)
-    }
-
-    #[inline]
-    fn write_prediction_checked<T: ReconSample>(
-        self,
-        prediction: &[T],
-        dst: &mut [T],
-        stride: usize,
-        in_range: bool,
-    ) -> bool {
-        let w = self.w();
-        if !self.fits(dst.len(), stride) || prediction.len() != w * self.h() || !in_range {
-            return false;
-        }
-        macro_rules! put_rows {
-            ($n:literal) => {
-                for (row, pred) in prediction.as_chunks::<$n>().0.iter().enumerate() {
-                    if let Some(out) = dst
-                        .get_mut(row * stride..)
-                        .and_then(<[T]>::first_chunk_mut::<$n>)
-                    {
-                        *out = *pred;
-                    }
-                }
-            };
-        }
-        match w {
-            4 => put_rows!(4),
-            8 => put_rows!(8),
-            16 => put_rows!(16),
-            _ => put_rows!(32),
-        }
-        true
-    }
-
     /// Adds the secondary and primary inverse transforms using either row-major coefficients or the active primary-scan prefix, using `backend`.
     #[expect(clippy::too_many_arguments)]
     #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn add_secondary_quant_with<T: ReconSample>(
-        self,
+        &self,
         backend: SimdBackend,
         kernels: crate::KernelSelection,
         (quantizers, secondary): ((u32, u32, u32), &SecondaryInverseTransform),
@@ -566,15 +503,7 @@ impl InverseTransformAdd {
                 && self.row != InverseTransform2dDim::Identity
             {
                 let sink = avx2::Sink::Add { dst, stride };
-                avx2::transform(
-                    token,
-                    &self,
-                    None,
-                    &rows[..len],
-                    true,
-                    sink,
-                    &mut scratch[0],
-                );
+                avx2::transform(token, self, None, &rows[..len], true, sink, &mut scratch[0]);
                 return Ok(true);
             }
             #[cfg(target_arch = "x86_64")]
@@ -584,7 +513,7 @@ impl InverseTransformAdd {
                 let block = (dst, stride, bit_depth);
                 if avx2::transform_words(
                     token,
-                    &self,
+                    self,
                     None,
                     &rows[..len],
                     true,
@@ -600,7 +529,13 @@ impl InverseTransformAdd {
             {
                 if len > 0 {
                     let scratch = &mut scratch[0];
-                    neon::add(token, self, (&rows[..len], 8, None), (dst, stride), scratch);
+                    neon::add(
+                        token,
+                        *self,
+                        (&rows[..len], 8, None),
+                        (dst, stride),
+                        scratch,
+                    );
                 }
                 return Ok(true);
             }
@@ -609,11 +544,12 @@ impl InverseTransformAdd {
             if let (Some(token), Some(words)) = (backend.neon_token(), T::u16_slice_mut(&mut *dst))
             {
                 let (input, block) = ((&rows[..len], 8, None), (words, stride, bit_depth));
-                let Err(coded) = neon::add_words(token, self, input, block, &mut scratch[1]) else {
+                let Err(coded) = neon::add_words(token, *self, input, block, &mut scratch[1])
+                else {
                     return Ok(true);
                 };
                 if coded > 0 {
-                    neon::wide_rows(token, self, coded, scratch, bit_depth);
+                    neon::wide_rows(token, *self, coded, scratch, bit_depth);
                 }
                 let input = (&rows[..len], 8, coded > 0);
                 return Ok(self.run_add(backend, t, input, dst, stride, scratch));
@@ -650,7 +586,7 @@ impl InverseTransformAdd {
         let w = self.w();
         let tile = &mut tile[..w * self.h() / 2];
         if let Some(dst) = T::u8_slice_mut(&mut *dst) {
-            if t.bit_depth != BitDepth::Eight || !run::<false>(backend, t, input, tile, rows) {
+            if t.bit_depth != BitDepth::Eight || !run(backend, t, input, tile, rows, false) {
                 return false;
             }
             splot_core::with_simd!(backend, simd => add_tile_u8(simd, tile, w, dst, stride));
@@ -673,7 +609,7 @@ impl InverseTransformAdd {
             );
             return true;
         }
-        if !run::<false>(backend, t, input, tile, rows) {
+        if !run(backend, t, input, tile, rows, false) {
             return false;
         }
         splot_core::with_simd!(backend, simd => add_tile_u16(simd, tile, w, (dst, stride), max));
@@ -704,7 +640,7 @@ impl InverseTransformAdd {
     /// The constant residual at `bit_depth` of a `DCT_DCT` block whose only nonzero coefficient is the first of `coeffs` (as `Self::add_with` takes them), or `None` when the block's residual is not constant.
     #[inline]
     #[must_use]
-    pub fn flat_residual(
+    pub(crate) fn flat_residual(
         &self,
         coeffs: &[i32],
         dequant: Option<FlatDequant>,
@@ -714,7 +650,7 @@ impl InverseTransformAdd {
             return None;
         }
         let (&dc, rest) = coeffs.split_first()?;
-        if rest.len() >= self.w() || rest.iter().any(|&coeff| coeff != 0) {
+        if rest.len() >= self.w() || rest.iter().fold(0, |bits, &coeff| bits | coeff) != 0 {
             return None;
         }
         let dc = dequant.map_or(dc, |dq| {
@@ -760,29 +696,7 @@ pub(crate) fn inverse_transform_2d_8bit_with(
         avx2::transform(token, &shape, t.dequant, dequant, false, sink, scratch);
         return true;
     }
-    #[cfg(target_arch = "aarch64")]
-    if let Some(token) = backend.neon_token()
-        && matches!(t.bit_depth, crate::BitDepth::Eight | crate::BitDepth::Ten)
-        && let Some(shape) = InverseTransformAdd::of(
-            t.row,
-            t.col,
-            (t.w.trailing_zeros(), t.h.trailing_zeros()),
-            (t.row_shift, t.col_shift),
-            t.rescale,
-        )
-        .filter(|s| s.w() == t.w && s.h() == t.h)
-        && neon::residual(
-            token,
-            shape,
-            (dequant, t.dequant),
-            residual,
-            t.bit_depth,
-            scratch,
-        )
-    {
-        return true;
-    }
-    run::<true>(backend, t, (dequant, t.w, false), residual, scratch)
+    run(backend, t, (dequant, t.w, false), residual, scratch, true)
 }
 
 fn valid(t: &Transform8, dequant: &[i32]) -> bool {
@@ -811,7 +725,7 @@ const fn dct_symmetric<const N: usize>(kernel: &[[i32; N]; N]) -> bool {
         let mut i = 0;
         while i < N {
             let sign = if j % 2 == 0 { 1 } else { -1 };
-            if kernel[j][N - 1 - i] != sign * kernel[j][i] {
+            if kernel[0][i] != kernel[0][0] || kernel[j][N - 1 - i] != sign * kernel[j][i] {
                 return false;
             }
             i += 1;
@@ -822,18 +736,22 @@ const fn dct_symmetric<const N: usize>(kernel: &[[i32; N]; N]) -> bool {
 }
 
 const _: () = assert!(
-    dct_symmetric(&DCT_KERNEL8) && dct_symmetric(&DCT_KERNEL16) && dct_symmetric(&DCT_KERNEL32)
+    dct_symmetric(&DCT_KERNEL4)
+        && dct_symmetric(&DCT_KERNEL8)
+        && dct_symmetric(&DCT_KERNEL16)
+        && dct_symmetric(&DCT_KERNEL32)
 );
 
-pub(super) fn run<const RESIDUAL: bool>(
+pub(super) fn run(
     backend: SimdBackend,
     t: Transform8,
     (dequant, in_w, rows_done): (&[i32], usize, bool),
     out: &mut [i32],
     scratch: &mut [i32; 32 * 32],
+    residual: bool,
 ) -> bool {
     if !valid(&t, dequant)
-        || out.len() != t.w * t.h / if RESIDUAL { 1 } else { 2 }
+        || out.len() != t.w * t.h / if residual { 1 } else { 2 }
         || !(in_w == t.w || (in_w == 8 && t.w >= 16))
     {
         return false;
@@ -848,7 +766,7 @@ pub(super) fn run<const RESIDUAL: bool>(
     };
     if let Some(dc) = dc_only(&t, dequant, in_w) {
         splot_core::with_simd!(backend, simd => {
-            dc_only_transform::<_, RESIDUAL>(simd, t, dc, (row, col), out);
+            dc_only_transform(simd, t, dc, (row, col), out, residual);
         });
         return true;
     }
@@ -868,16 +786,17 @@ pub(super) fn run<const RESIDUAL: bool>(
         h: t.h,
         shift: u32::from(t.col_shift).min(31),
         bound: bounds(t.bit_depth).1,
+        residual,
     };
     splot_core::with_simd!(backend, simd => {
-        transform::<_, RESIDUAL>(simd, (row, col), (rows, rows_done), pass, out, scratch);
+        transform(simd, (row, col), (rows, rows_done), pass, out, scratch);
     });
     true
 }
 
 #[allow(clippy::inline_always)]
 #[inline(always)]
-fn transform<S: Simd, const RESIDUAL: bool>(
+fn transform<S: Simd>(
     simd: S,
     (row, col): (Pass1d, Pass1d),
     (rows, rows_done): (Rows<'_>, bool),
@@ -885,7 +804,7 @@ fn transform<S: Simd, const RESIDUAL: bool>(
     out: &mut [i32],
     scratch: &mut [i32; 32 * 32],
 ) {
-    if RESIDUAL || !rows_done {
+    if pass.residual || !rows_done {
         row_dispatch(simd, row, pass.w, rows, &mut scratch[..]);
     }
     if col.is_none() {
@@ -895,11 +814,46 @@ fn transform<S: Simd, const RESIDUAL: bool>(
         for (index, chunk) in row_outputs.iter().enumerate().take(coded) {
             let v = i32x8::from_slice(simd, chunk) * scale;
             let v = round_lanes(v, pass.shift);
-            put_out::<_, RESIDUAL>(simd, out, index, v, pass.bound);
+            put_out(simd, out, index, v, pass.bound, pass.residual);
         }
-        let written = coded * if RESIDUAL { 2 } else { 1 };
+        let written = coded * if pass.residual { 2 } else { 1 };
         for words in out.as_chunks_mut::<4>().0.iter_mut().skip(written) {
             *words = [0; 4];
+        }
+        return;
+    }
+    if pass.w >= 8
+        && (1..=2).contains(&rows.coded)
+        && let Some((kernel, true)) = col
+    {
+        let (dc, ac): (i32, &[i32]) = match kernel {
+            Kernel1d::N4(k) => (k[0][0], &k[1]),
+            Kernel1d::N8(k, _) => (k[0][0], &k[1]),
+            Kernel1d::N16(k, _) => (k[0][0], &k[1]),
+            Kernel1d::N32(k) => (k[0][0], &k[1]),
+        };
+        let chunks = pass.w / 8;
+        let input = scratch.as_chunks::<8>().0;
+        for c in 0..chunks {
+            let even = i32x8::load_array_ref(simd, &input[c]).mul_weight(i32x8::splat(simd, dc));
+            let odd = if rows.coded == 2 {
+                i32x8::load_array_ref(simd, &input[chunks + c])
+            } else {
+                i32x8::splat(simd, 0)
+            };
+            for (r, &weight) in ac.iter().take(pass.h / 2).enumerate() {
+                let v = odd.mul_weight(i32x8::splat(simd, weight));
+                for (y, sum) in [(r, even + v), (pass.h - 1 - r, even - v)] {
+                    put_out(
+                        simd,
+                        out,
+                        y * chunks + c,
+                        round_lanes(sum, pass.shift),
+                        pass.bound,
+                        pass.residual,
+                    );
+                }
+            }
         }
         return;
     }
@@ -913,9 +867,9 @@ fn transform<S: Simd, const RESIDUAL: bool>(
     }
     let pass = (pass, rows.coded);
     if pass.0.w == 4 {
-        col_dispatch::<_, i32x4<S>, RESIDUAL>(simd, col, scratch, pass, out);
+        col_dispatch::<_, i32x4<S>>(simd, col, scratch, pass, out);
     } else {
-        col_dispatch::<_, i32x8<S>, RESIDUAL>(simd, col, scratch, pass, out);
+        col_dispatch::<_, i32x8<S>>(simd, col, scratch, pass, out);
     }
 }
 
@@ -925,21 +879,25 @@ fn row_dispatch<S: Simd>(simd: S, row: Pass1d, w: usize, rows: Rows<'_>, out: &m
     match row {
         None => row_pass_identity(simd, w, rows, out),
         Some((Kernel1d::N4(k), _)) => row_pass_4(simd, k, rows, out),
-        Some((Kernel1d::N8(k, true), _)) => row_pass::<_, 8, false, true>(simd, k, rows, out),
+        Some((Kernel1d::N8(k, true), _)) => {
+            row_pass::<_, i32x4<S>, 8, false, true>(simd, k, rows, out);
+        }
         Some((Kernel1d::N8(k, false), true)) => {
-            row_pass::<_, 8, true, false>(simd, k, rows, out);
+            row_pass::<_, i32x4<S>, 8, true, false>(simd, k, rows, out);
         }
         Some((Kernel1d::N8(k, false), false)) => {
-            row_pass::<_, 8, false, false>(simd, k, rows, out);
+            row_pass::<_, i32x4<S>, 8, false, false>(simd, k, rows, out);
         }
-        Some((Kernel1d::N16(k, true), _)) => row_pass::<_, 16, false, true>(simd, k, rows, out),
+        Some((Kernel1d::N16(k, true), _)) => {
+            row_pass::<_, i32x4<S>, 16, false, true>(simd, k, rows, out);
+        }
         Some((Kernel1d::N16(k, false), true)) => {
-            row_pass::<_, 16, true, false>(simd, k, rows, out);
+            row_pass::<_, i32x4<S>, 16, true, false>(simd, k, rows, out);
         }
         Some((Kernel1d::N16(k, false), false)) => {
-            row_pass::<_, 16, false, false>(simd, k, rows, out);
+            row_pass::<_, i32x4<S>, 16, false, false>(simd, k, rows, out);
         }
-        Some((Kernel1d::N32(k), _)) => row_pass::<_, 32, true, false>(simd, k, rows, out),
+        Some((Kernel1d::N32(k), _)) => row_pass::<_, i32x8<S>, 32, true, false>(simd, k, rows, out),
     }
 }
 
@@ -971,12 +929,13 @@ fn first_kernel_row(pass: Pass1d, len: usize) -> [i32; 32] {
     row
 }
 
-fn dc_only_transform<S: Simd, const RESIDUAL: bool>(
+fn dc_only_transform<S: Simd>(
     simd: S,
     t: Transform8,
     dc: i32,
     (row, col): (Pass1d, Pass1d),
     out: &mut [i32],
+    residual: bool,
 ) {
     let (row_bound, col_bound) = bounds(t.bit_depth);
     let dc = row_input(i32x8::splat(simd, dc), t.rescale, row_bound);
@@ -995,7 +954,7 @@ fn dc_only_transform<S: Simd, const RESIDUAL: bool>(
         let value: [i32; 8] = round_lanes(row0(0) * kc[0], col_shift).into();
         let value = i32x8::splat(simd, value[0]);
         for index in 0..t.w * t.h / 8 {
-            put_out::<_, RESIDUAL>(simd, out, index, value, col_bound);
+            put_out(simd, out, index, value, col_bound, residual);
         }
         return;
     }
@@ -1005,7 +964,7 @@ fn dc_only_transform<S: Simd, const RESIDUAL: bool>(
         for (index, &[a, b]) in kc.as_chunks::<2>().0.iter().take(t.h / 2).enumerate() {
             let k = i32x8::from_slice(simd, &[a, a, a, a, b, b, b, b]);
             let v = round_lanes(row0 * k, col_shift);
-            put_out::<_, RESIDUAL>(simd, out, index, v, col_bound);
+            put_out(simd, out, index, v, col_bound, residual);
         }
         return;
     }
@@ -1017,7 +976,7 @@ fn dc_only_transform<S: Simd, const RESIDUAL: bool>(
     for (r, &k) in kc.iter().take(t.h).enumerate() {
         for (c, &row0) in row0s.iter().take(chunks).enumerate() {
             let v = round_lanes(row0 * k, col_shift);
-            put_out::<_, RESIDUAL>(simd, out, r * chunks + c, v, col_bound);
+            put_out(simd, out, r * chunks + c, v, col_bound, residual);
         }
     }
 }
@@ -1040,10 +999,10 @@ fn row_input<S: Simd>(v: i32x8<S>, rescale: bool, bound: i32) -> i32x8<S> {
 }
 
 #[inline]
-fn clip_round<S: Simd>(sum: i32x8<S>, shift: u32, bound: i32) -> i32x8<S> {
+fn clip_round<S: Simd, V: Lanes<S>>(sum: V, shift: u32, bound: i32) -> V {
     round_lanes(sum, shift)
-        .max(i32x8::splat(sum.simd, -bound))
-        .min(i32x8::splat(sum.simd, bound - 1))
+        .max(V::splat(sum.token(), -bound))
+        .min(V::splat(sum.token(), bound - 1))
 }
 
 #[inline]
@@ -1072,21 +1031,16 @@ impl Rows<'_> {
     }
 }
 
-#[inline]
-fn any<S: Simd>(simd: S, v: i32x4<S>) -> bool {
-    simd.any_true_mask32x4(v.simd_ne(i32x4::splat(simd, 0)))
-}
-
 #[expect(clippy::inline_always)]
 #[inline(always)]
-fn row_pass<S: Simd, const N: usize, const SPLIT: bool, const REV: bool>(
+fn row_pass<S: Simd, V: Lanes<S>, const N: usize, const SPLIT: bool, const REV: bool>(
     simd: S,
     kernel: &[[i32; N]; N],
     rows: Rows<'_>,
     out: &mut [i32],
 ) {
     let zero = i32x4::splat(simd, 0);
-    let step = if N >= 32 { 1 } else { 32 / N };
+    let step = 32 / N;
     for r0 in (0..rows.coded).step_by(step) {
         let mut x = [[zero; 8]; 4];
         for (r, x) in (r0..).zip(&mut x).take(step) {
@@ -1096,38 +1050,37 @@ fn row_pass<S: Simd, const N: usize, const SPLIT: bool, const REV: bool>(
                 (pair[0], pair[1]) = simd.split_i32x8(v);
             }
         }
-        let mut sums = [[[zero; 8]; 2]; 4];
+        let chunks = N / V::LEN;
+        let mut sums = [[[V::splat(simd, 0); 4]; 2]; 4];
         for (g, k) in kernel.as_chunks::<4>().0.iter().enumerate() {
-            if 4 * g >= rows.in_w || (N >= 32 && !any(simd, x[0][g])) {
+            if 4 * g >= rows.in_w || (N >= 32 && !simd.any_true_mask32x4(x[0][g].simd_ne(zero))) {
                 continue;
             }
             for (lane, k) in k.iter().enumerate() {
-                let (parity, len) = if SPLIT { (lane % 2, N / 8) } else { (0, N / 4) };
-                for (v, k) in k.as_chunks::<4>().0.iter().take(len).enumerate() {
-                    let k = i32x4::from_slice(simd, k);
+                let parity = if SPLIT { lane % 2 } else { 0 };
+                let len = if SPLIT { chunks / 2 } else { chunks };
+                for (v, k) in k.chunks_exact(V::LEN).take(len).enumerate() {
+                    let k = V::from_slice(simd, k);
                     for (sums, x) in sums.iter_mut().zip(&x).take(step) {
-                        sums[parity][v] += k * x[g][lane];
+                        sums[parity][v] += V::splat(simd, x[g][lane]).mul_weight(k);
                     }
                 }
             }
         }
         for (r, [first, second]) in (r0..rows.coded).zip(sums).take(step) {
-            let mut y = [zero; 8];
-            for (i, y) in y.iter_mut().enumerate().take(N / 4) {
-                *y = if SPLIT && i < N / 8 {
+            for i in 0..chunks {
+                let v = if SPLIT && i < chunks / 2 {
                     first[i] + second[i]
                 } else if SPLIT {
-                    let i = N / 4 - 1 - i;
+                    let i = chunks - 1 - i;
                     (first[i] - second[i]).reverse()
                 } else if REV {
-                    first[N / 4 - 1 - i].reverse()
+                    first[chunks - 1 - i].reverse()
                 } else {
                     first[i]
                 };
-            }
-            for (j, y) in y.as_chunks::<2>().0.iter().take(N / 8).enumerate() {
-                let v = clip_round(simd.combine_i32x4(y[0], y[1]), rows.shift, rows.bound);
-                put(out, r * N / 8 + j, v);
+                let start = r * N + i * V::LEN;
+                clip_round(v, rows.shift, rows.bound).store_slice(&mut out[start..start + V::LEN]);
             }
         }
     }
@@ -1138,7 +1091,10 @@ fn row_pass_4<S: Simd>(simd: S, kernel: &[[i32; 4]; 4], rows: Rows<'_>, out: &mu
         let k = kernel.map(|k| i32x4::from_slice(simd, &k));
         let transform = {
             #[inline(always)]
-            |x: i32x4<S>| k[0] * x[0] + k[1] * x[1] + k[2] * x[2] + k[3] * x[3]
+            |x: i32x4<S>| {
+                let term = |i: usize| i32x4::splat(simd, x[i]).mul_weight(k[i]);
+                term(0) + term(1) + term(2) + term(3)
+            }
         };
         for q in 0..rows.coded.div_ceil(2) {
             let (a, b) = simd.split_i32x8(rows.inputs(simd, rows.input, q, q == 0));
@@ -1177,47 +1133,79 @@ struct ColPass {
     h: usize,
     shift: u32,
     bound: i32,
+    residual: bool,
 }
 
 trait Lanes<S: Simd>: SimdInt<S, Element = i32> {
-    fn put<const RESIDUAL: bool>(
-        simd: S,
-        at: (usize, usize, usize),
-        v: [Self; 4],
-        out: (&mut [i32], i32),
-    );
+    fn mul_weight(self, k: Self) -> Self;
+
+    fn put(simd: S, at: (usize, usize, usize), v: [Self; 4], out: (&mut [i32], i32, bool));
 }
 
 impl<S: Simd> Lanes<S> for i32x4<S> {
+    #[inline]
+    fn mul_weight(self, k: Self) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        if matches!(self.simd.level(), fearless_simd::Level::Sse2(_)) {
+            let wide = |x| self.simd.combine_i32x4(x, x);
+            return self.simd.split_i32x8(wide(self).mul_weight(wide(k))).0;
+        }
+        self * k
+    }
+
     #[expect(clippy::inline_always)]
     #[inline(always)]
-    fn put<const RESIDUAL: bool>(
+    fn put(
         simd: S,
         (_, _, start): (usize, usize, usize),
         v: [Self; 4],
-        (out, bound): (&mut [i32], i32),
+        (out, bound, residual): (&mut [i32], i32, bool),
     ) {
-        let (low, high) = (
-            simd.combine_i32x4(v[0], v[1]),
-            simd.combine_i32x4(v[2], v[3]),
+        let [r0, r1, r2, r3] = v;
+        put_out(
+            simd,
+            out,
+            start / 2,
+            simd.combine_i32x4(r0, r1),
+            bound,
+            residual,
         );
-        put_out::<_, RESIDUAL>(simd, out, start / 2, low, bound);
-        put_out::<_, RESIDUAL>(simd, out, start / 2 + 1, high, bound);
+        put_out(
+            simd,
+            out,
+            start / 2 + 1,
+            simd.combine_i32x4(r2, r3),
+            bound,
+            residual,
+        );
     }
 }
 
 impl<S: Simd> Lanes<S> for i32x8<S> {
+    #[inline]
+    fn mul_weight(self, k: Self) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        if matches!(self.simd.level(), fearless_simd::Level::Sse2(_)) {
+            let lo = self
+                .simd
+                .pairwise_dot_product_i16x16(self.bitcast(), (k & 0xffff).bitcast());
+            let high = (self + 0x8000).bitcast::<i16x16<S>>() * (k << 16).bitcast::<i16x16<S>>();
+            return lo + high.bitcast::<Self>();
+        }
+        self * k
+    }
+
     #[expect(clippy::inline_always)]
     #[inline(always)]
-    fn put<const RESIDUAL: bool>(
+    fn put(
         simd: S,
         (w, c, start): (usize, usize, usize),
         v: [Self; 4],
-        (out, bound): (&mut [i32], i32),
+        (out, bound, residual): (&mut [i32], i32, bool),
     ) {
         let chunks = w / 8;
         for (row, v) in (start..).zip(v) {
-            put_out::<_, RESIDUAL>(simd, out, row * chunks + c, v, bound);
+            put_out(simd, out, row * chunks + c, v, bound, residual);
         }
     }
 }
@@ -1234,7 +1222,7 @@ fn col_input_rows(height: usize, coded: usize) -> usize {
 
 #[allow(clippy::inline_always)]
 #[inline(always)]
-fn col_dispatch<S: Simd, V: Lanes<S>, const RESIDUAL: bool>(
+fn col_dispatch<S: Simd, V: Lanes<S>>(
     simd: S,
     col: Pass1d,
     scratch: &[i32; 32 * 32],
@@ -1244,48 +1232,45 @@ fn col_dispatch<S: Simd, V: Lanes<S>, const RESIDUAL: bool>(
     match col {
         None => {}
         Some((Kernel1d::N4(k), _)) => {
-            col_pass::<_, V, 4, false, false, RESIDUAL>(simd, k, scratch, pass, out);
+            col_pass::<_, V, 4, false, false>(simd, k, scratch, pass, out);
         }
         Some((Kernel1d::N8(k, true), _)) => {
-            col_pass::<_, V, 8, false, true, RESIDUAL>(simd, k, scratch, pass, out);
+            col_pass::<_, V, 8, false, true>(simd, k, scratch, pass, out);
         }
         Some((Kernel1d::N8(k, false), true)) => {
-            col_pass::<_, V, 8, true, false, RESIDUAL>(simd, k, scratch, pass, out);
+            col_pass::<_, V, 8, true, false>(simd, k, scratch, pass, out);
         }
         Some((Kernel1d::N8(k, false), false)) => {
-            col_pass::<_, V, 8, false, false, RESIDUAL>(simd, k, scratch, pass, out);
+            col_pass::<_, V, 8, false, false>(simd, k, scratch, pass, out);
         }
         Some((Kernel1d::N16(k, true), _)) => {
-            col_pass::<_, V, 16, false, true, RESIDUAL>(simd, k, scratch, pass, out);
+            col_pass::<_, V, 16, false, true>(simd, k, scratch, pass, out);
         }
         Some((Kernel1d::N16(k, false), true)) => {
-            col_pass::<_, V, 16, true, false, RESIDUAL>(simd, k, scratch, pass, out);
+            col_pass::<_, V, 16, true, false>(simd, k, scratch, pass, out);
         }
         Some((Kernel1d::N16(k, false), false)) => {
-            col_pass::<_, V, 16, false, false, RESIDUAL>(simd, k, scratch, pass, out);
+            col_pass::<_, V, 16, false, false>(simd, k, scratch, pass, out);
         }
         Some((Kernel1d::N32(k), _)) => {
-            col_pass::<_, V, 32, true, false, RESIDUAL>(simd, k, scratch, pass, out);
+            col_pass::<_, V, 32, true, false>(simd, k, scratch, pass, out);
         }
     }
 }
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
-fn col_pass<
-    S: Simd,
-    V: Lanes<S>,
-    const M: usize,
-    const SPLIT: bool,
-    const REV: bool,
-    const RESIDUAL: bool,
->(
+fn col_pass<S: Simd, V: Lanes<S>, const M: usize, const SPLIT: bool, const REV: bool>(
     simd: S,
     kernel: &[[i32; M]; M],
     scratch: &[i32; 32 * 32],
     (
         ColPass {
-            w, shift, bound, ..
+            w,
+            shift,
+            bound,
+            residual,
+            ..
         },
         coded,
     ): (ColPass, usize),
@@ -1312,21 +1297,36 @@ fn col_pass<
                         break;
                     };
                     for (sum, &k) in sum.iter_mut().zip(k) {
-                        *sum += y * k;
+                        *sum += y.mul_weight(V::splat(simd, k));
                     }
                 }
             }
             let [first, second] = sums;
             if SPLIT {
                 let low = core::array::from_fn(|o| round(first[o] + second[o]));
-                V::put::<RESIDUAL>(simd, (w, c, base), low, (&mut *out, bound));
+                V::put(simd, (w, c, base), low, (&mut *out, bound, residual));
                 let high = core::array::from_fn(|o| round(first[3 - o] - second[3 - o]));
-                V::put::<RESIDUAL>(simd, (w, c, M - 4 - base), high, (&mut *out, bound));
+                V::put(
+                    simd,
+                    (w, c, M - 4 - base),
+                    high,
+                    (&mut *out, bound, residual),
+                );
             } else if REV {
                 let high = core::array::from_fn(|o| round(first[3 - o]));
-                V::put::<RESIDUAL>(simd, (w, c, M - 4 - base), high, (&mut *out, bound));
+                V::put(
+                    simd,
+                    (w, c, M - 4 - base),
+                    high,
+                    (&mut *out, bound, residual),
+                );
             } else {
-                V::put::<RESIDUAL>(simd, (w, c, base), first.map(round), (&mut *out, bound));
+                V::put(
+                    simd,
+                    (w, c, base),
+                    first.map(round),
+                    (&mut *out, bound, residual),
+                );
             }
         }
     }
@@ -1337,6 +1337,28 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn sse2_transform_weights_preserve_wide_signed_samples() {
+        let simd = baseline_simd!(t => t.level().as_sse2().unwrap());
+        let mut seed = 0x3322_1155;
+        let edge = [0, -1, 32_767, 32_768, -32_769, -32_768, -40_211, 37_441];
+        for i in 0..96 {
+            let input = match i {
+                0 => edge,
+                1 => core::array::from_fn(|j| [-524_288, 524_287][j % 2]),
+                _ => core::array::from_fn(|_| (crate::lcg_next(&mut seed) as i32) >> 12),
+            };
+            let weights = DCT_KERNEL32[i % 32].first_chunk::<8>().unwrap();
+            let got =
+                i32x8::load_array(simd, input).mul_weight(i32x8::load_array_ref(simd, weights));
+            assert_eq!(
+                got.to_array(),
+                core::array::from_fn(|j| input[j] * weights[j])
+            );
+        }
+    }
 
     fn tile_samples(count: usize, seed: u32) -> Vec<i16> {
         let mut state = seed;

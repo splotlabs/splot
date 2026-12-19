@@ -130,6 +130,7 @@ fn subpel_tables_single_ref_and_scaled_match_scalar_oracle() {
         [64i32, 512, 896, 1024, 1536, 2048],
     );
     let base = full_pel_params(FILTERS[0], 1, 1, 0, 0, 32, 32);
+    let mut negative = false;
     for pat in 0..4usize {
         let s16: Vec<u16> = match pat {
             0 => vec![0; 1024],
@@ -172,6 +173,10 @@ fn subpel_tables_single_ref_and_scaled_match_scalar_oracle() {
                     pred_block(&v8, &prm).unwrap(),
                     reference_subpel(&w8, 32, 32, &prm)
                 );
+                assert_eq!(
+                    pred_comp(&v8, &prm).unwrap(),
+                    reference_subpel_compound(&w8, 32, 32, &prm)
+                );
             } else {
                 assert_eq!(
                     pred_block(&v16, &prm).unwrap(),
@@ -183,7 +188,49 @@ fn subpel_tables_single_ref_and_scaled_match_scalar_oracle() {
                 );
             }
         }
+        let narrow = [2, 4].map(|w| [2, 4, 6, 8, 16, 34].map(|h| (w, h)));
+        for (case, &(w, h)) in narrow.iter().flatten().enumerate() {
+            let mut prm = full_pel_params(FILTERS[case % 4], w, h, 0, 0, 32, 32);
+            [prm.start_x, prm.start_y] = [0; 2].map(|_| ((lcg(&mut state) % 640) as i32 - 64) << 6);
+            for (pw, start_x) in [(32, prm.start_x), (4, 0)] {
+                (prm.start_x, prm.bit_depth) = (start_x, BitDepth::Eight);
+                let view = PlaneSlice::from_contiguous(&s8, pw, 1024 / pw).unwrap();
+                let mut put = vec![0u8; (w + 1) * h];
+                strided_into(crate::test_backend(), &view, &prm, &mut put, w + 1).unwrap();
+                let want = reference_subpel(&w8, pw, 1024 / pw, &prm);
+                for (row, want) in put.chunks(w + 1).zip(want.chunks(w)) {
+                    assert!(
+                        row.iter().zip(want).all(|(&a, &b)| u16::from(a) == b),
+                        "{w}x{h} pw{pw} {prm:?} {row:?} {want:?}"
+                    );
+                }
+                prm.bit_depth = BitDepth::Ten;
+                let view = PlaneSlice::from_contiguous(&s16, pw, 1024 / pw).unwrap();
+                let want = reference_subpel(&s16, pw, 1024 / pw, &prm);
+                assert_eq!(pred_block(&view, &prm).unwrap(), want);
+                let want = reference_subpel_compound(&s16, pw, 1024 / pw, &prm);
+                assert_eq!(
+                    pred_comp(&view, &prm).unwrap(),
+                    want,
+                    "PROBE {w}x{h} pw{pw}"
+                );
+            }
+        }
+        for (w, h) in [(9, 1), (20, 3), (21, 5)] {
+            let prm = SubpelPredictParams {
+                interp: InterpolationFilter::EightTapSharp,
+                w,
+                h,
+                start_x: (5 << 10) + 512,
+                start_y: (6 << 10) + 512,
+                ..base
+            };
+            let preds = reference_subpel_compound(&w8, 32, 32, &prm);
+            assert_eq!(pred_comp(&v8, &prm).unwrap(), preds);
+            negative |= preds.iter().any(|&pred| pred < 0);
+        }
     }
+    assert!(negative);
 }
 
 #[test]
@@ -214,7 +261,7 @@ fn strided_published_vertical_only_and_u8_paths_match_oracle() {
         pred_block(&PlaneSlice::from_contiguous(&flat_s, 16, 12).unwrap(), &sp).unwrap()
     );
     let pv = PlaneSlice::from_published_strided(&[1u16, 2, 3, 4, 5, 6], 3, 3, 4, 2).unwrap();
-    assert_eq!((pv.sample(3, 2), pv.row(3)), (6, &[4, 5, 6][..]));
+    assert_eq!(pv.row(3), &[4, 5, 6][..]);
     let p12: Vec<u16> = (0..32).map(|i| if i < 16 { 1 } else { 2 }).collect();
     let p12v = PlaneSlice::from_published_strided(&p12, 16, 16, 16, 2).unwrap();
     let p12p = full_pel_params(InterpolationFilter::Bilinear, 8, 4, 0, 8, 16, 16);
@@ -319,6 +366,9 @@ fn compound_and_validation_match_oracle() {
     for (bw, bh) in [
         (1, 1),
         (4, 4),
+        (4, 2),
+        (4, 6),
+        (4, 16),
         (5, 7),
         (8, 8),
         (15, 2),

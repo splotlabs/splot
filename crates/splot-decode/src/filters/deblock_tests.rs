@@ -15,7 +15,6 @@ use splot_recon::{DecodedFrameInfo, OutputIndex, PixelFormat, PlaneRect, PlaneSi
 macro_rules! t_items { ($($i:item)*) => { $($i)* }; }
 
 t_items! {
-pub(super) const fn prediction(r: usize, c: usize, tx: usize) -> DeblockPredictionUnit { DeblockPredictionUnit::new(r, c, tx) }
 pub(super) fn coded_plane_dimensions<T: ReconSample>(ws: &CurrentFrameWorkspace<T>, plane: PlaneId) -> Option<(usize, usize)> {
     let size = ws.plane(plane).ok()?.storage_size();
     Some((size.width(), size.height()))
@@ -27,7 +26,6 @@ pub(super) fn with_plane_ctx<T: ReconSample, R>(ws: &mut CurrentFrameWorkspace<T
     let stride = view.stride_samples();
     f(&mut PlaneCtx::new(view.samples_mut(), stride, width, height, 0, height).unwrap())
 }
-pub(super) fn deblock_blocks(mi_rows: usize, mi_cols: usize) -> Vec<DeblockBlock> { tile_blocks(mi_rows, mi_cols, 8, 3, 100, false) }
 
 fn make_ws<T: ReconSample>(width: usize, height: usize, depth: BitDepth, fmt: PixelFormat) -> CurrentFrameWorkspace<T> {
     let info = DecodedFrameInfo::new(OutputIndex::new(0), depth, fmt, PlaneSize::new(width, height).unwrap(), PlaneRect::new(0, 0, width, height).unwrap()).unwrap();
@@ -51,7 +49,7 @@ fn tile_blocks(mi_rows: usize, mi_cols: usize, n4: usize, tx: u8, qindex: u16, l
         for c in (0..mi_cols).step_by(n4) {
             out.push(DeblockBlock {
                 r: r as u16, c: c as u16, n4w: n4.min(mi_cols - c) as u8, n4h: n4.min(mi_rows - r) as u8,
-                tx, skip: false, lossless, qindex, prediction: DeblockPredictionUnit::new(r, c, usize::from(tx)), sub_pu_size: None,
+                tx, flags: DeblockBlock::flags(Some(false), lossless), qindex, prediction: DeblockPredictionUnit::new(r, c), sub_pu_size: None,
             });
         }
     }

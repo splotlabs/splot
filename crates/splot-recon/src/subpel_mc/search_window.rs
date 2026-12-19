@@ -9,84 +9,84 @@ const fn window_reach(width: usize) -> usize {
     if width == 24 { 31 } else { 16 }
 }
 
-#[must_use]
-pub(super) fn subpel_predict_bilinear_search_window_u8<T: ReconSample>(
+/// Predicts the bilinear window of a `w x h` unit from its 1/16-sample `start`, or returns `None` when the plane lacks its samples.
+#[inline]
+pub(super) fn bilinear_window_u8<T: ReconSample>(
     backend: SimdBackend,
-    view: &PlaneSlice<'_, T>,
-    params: &SubpelPredictParams,
+    plane: &super::SearchPlane<'_, T>,
+    start: [i32; 2],
+    [w, h]: [usize; 2],
     output: &mut [u8],
-) -> bool {
-    let (w, h) = (params.w, params.h);
-    let (x0, y0) = (
-        params.start_x >> SCALE_SUBPEL_BITS,
-        params.start_y >> SCALE_SUBPEL_BITS,
-    );
-    let Some(view) = view.as_u8() else {
-        return false;
-    };
-    let (vw, vh) = (view.width() as i32, view.height() as i32);
-    if params.interp != InterpolationFilter::Bilinear
-        || (params.step_x, params.step_y) != (1 << SCALE_SUBPEL_BITS, 1 << SCALE_SUBPEL_BITS)
-        || !matches!((w, h), (16 | 24, 16 | 24))
-        || output.len() < w * h
+) -> Option<()> {
+    let [x, y] = start.map(|start| (start >> 4) + 1);
+    if x >= 0 && y >= 0 && x + (w as i32 - 1) <= plane.end[0] && y + (h as i32 - 1) <= plane.end[1]
     {
-        return false;
-    }
-    let reach = window_reach(w);
-    let (source, stride, origin) = if [params.first_x, params.last_x, params.first_y, params.last_y]
-        == [x0 + 1, x0 + w as i32 - 1, y0 + 1, y0 + h as i32 - 1]
-        && x0 + 1 >= 0
-        && y0 + 1 >= 0
-        && params.last_x < vw
-        && params.last_y < view.readable_rows() as i32
-    {
-        let stride = view.stride_samples();
-        let origin = (y0 + 1) as usize * stride + (x0 + 1) as usize;
-        let last_load = origin + (h - 2) * stride + reach;
-        if last_load > view.samples().len() || u32::try_from(last_load).is_err() {
-            return false;
+        let stride = plane.view.stride_samples();
+        let source = T::u8_slice(plane.view.samples())?.get(y as usize * stride + x as usize..)?;
+        if (h - 2) * stride + window_reach(w) <= source.len() {
+            filter_window(backend, source, stride, start, [w, h], output);
+            return Some(());
         }
-        (view.samples(), stride, origin)
-    } else if params.first_x == (x0 + 1).clamp(0, vw - 1)
-        && params.last_x == (x0 + w as i32 - 1).clamp(0, vw - 1)
-        && params.first_y == (y0 + 1).clamp(0, vh - 1)
-        && params.last_y == (y0 + h as i32 - 1).clamp(0, vh - 1)
-        && let Some((backing, stride, origin)) =
-            view.direct_padded_border_window(x0 + 1, y0 + 1, w - 1, h - 1, reach, params.bounds())
-        && u32::try_from(origin + (h - 2) * stride + reach).is_ok()
+    }
+    border_window(backend, plane, start, [w, h], output)
+}
+
+#[inline(never)]
+fn border_window<T: ReconSample>(
+    backend: SimdBackend,
+    plane: &super::SearchPlane<'_, T>,
+    start: [i32; 2],
+    size @ [w, h]: [usize; 2],
+    output: &mut [u8],
+) -> Option<()> {
+    let view = plane.view.as_u8()?;
+    let params = plane.params(start, size, BitDepth::Eight)?;
+    let whole = [view.width() as i32 - 1, view.height() as i32 - 1];
+    let unclipped = super::SearchPlane::new(view, whole).params(start, size, BitDepth::Eight);
+    let [x, y] = start.map(|start| (start >> 4) + 1);
+    let reach = window_reach(w);
+    if unclipped.is_some_and(|unclipped| unclipped.bounds() == params.bounds())
+        && let Some((source, stride, origin)) =
+            view.direct_padded_border_window(x, y, w - 1, h - 1, reach, params.bounds())
     {
-        (backing, stride, origin)
-    } else {
-        return false;
-    };
-    let at = [origin, stride];
-    let phases = phases(params);
+        filter_window(backend, &source[origin..], stride, start, size, output);
+        return Some(());
+    }
+    super::refinemv_window::predict_window(backend, view, &params, output)
+}
+
+#[inline]
+fn filter_window(
+    backend: SimdBackend,
+    source: &[u8],
+    stride: usize,
+    start: [i32; 2],
+    [w, h]: [usize; 2],
+    output: &mut [u8],
+) {
+    let phases = start.map(|start| (start & SUBPEL_MASK) as u8);
     if phases == [0, 0] {
-        let source = &source[origin..];
         if w == 16 {
             copy_fullpel_rows::<16>(source, stride, h, output);
         } else {
             copy_fullpel_rows::<24>(source, stride, h, output);
         }
-        return true;
+        return;
     }
     #[cfg(target_arch = "x86_64")]
     if let Some(t) = backend.avx2_token() {
-        avx2::window(t, source, at, [w, h], phases, output);
-        return true;
+        return avx2::window(t, source, [0, stride], [w, h], phases, output);
     }
     #[cfg(target_arch = "aarch64")]
     if let Some(t) = backend.neon_token() {
-        neon::window(t, source, at, [w, h], phases, output);
-        return true;
+        return neon::window(t, source, [0, stride], [w, h], phases, output);
     }
     splot_core::with_simd!(backend, simd => {
-        generic::window(simd, source, at, [w, h], phases, output);
+        generic::window(simd, source, [0, stride], [w, h], phases, output);
     });
-    true
 }
 
-#[inline]
+#[inline(never)]
 fn copy_fullpel_rows<const W: usize>(source: &[u8], stride: usize, h: usize, output: &mut [u8]) {
     let rows = &mut output[..(h - 1) * W];
     for (row, samples) in rows.as_chunks_mut::<W>().0[1..]
@@ -116,15 +116,61 @@ pub fn subpel_predict_bilinear_u8_with<T: ReconSample>(
     else {
         return false;
     };
+    block(backend, samples, geometry, phases, output, stride);
+    true
+}
+
+/// Predicts a bilinear block of `size`, `w` a multiple of 8 and `h` even, at `phases` in 1/16 samples from the first sample and stride of its area, which is a column and a row larger, into `output` at `stride` using caller-selected `backend`. Returns `false` without writing for another size or if a sample is missing.
+#[must_use]
+#[inline]
+pub fn bilinear_area_with<T: ReconSample>(
+    backend: SimdBackend,
+    (samples, samples_stride): (&[T], usize),
+    size @ [w, h]: [usize; 2],
+    phases: [u8; 2],
+    output: &mut [u16],
+    stride: usize,
+) -> bool {
+    let last_load = if T::u8_slice(&[]).is_some() { 8 } else { 1 };
+    let end = h * samples_stride + w + last_load;
+    if w == 0
+        || !w.is_multiple_of(8)
+        || h == 0
+        || !h.is_multiple_of(2)
+        || stride < w
+        || output.len() < (h - 1) * stride + w
+        || samples.len() < end
+        || u32::try_from(end).is_err()
+    {
+        return false;
+    }
+    block(
+        backend,
+        samples,
+        ([0, samples_stride], size),
+        phases,
+        output,
+        stride,
+    );
+    true
+}
+
+#[inline]
+fn block<T: ReconSample>(
+    backend: SimdBackend,
+    samples: &[T],
+    geometry: ([usize; 2], [usize; 2]),
+    phases: [u8; 2],
+    output: &mut [u16],
+    stride: usize,
+) {
     #[cfg(target_arch = "x86_64")]
-    if let Some(t) = backend.avx2_token() {
-        avx2::block(t, samples, geometry, phases, output, stride);
-        return true;
+    if let (Some(t), Some(samples)) = (backend.avx2_token(), T::u8_slice(samples)) {
+        return avx2::block(t, samples, geometry, phases, output, stride);
     }
     splot_core::with_simd!(backend, simd => {
         generic::block(simd, samples, geometry, phases, output, stride);
     });
-    true
 }
 
 type PreparedBilinearU8<'a> = (&'a [u8], ([usize; 2], [usize; 2]), [u8; 2]);
@@ -189,46 +235,43 @@ pub const REFINEMV_NEIGHBORS: [(i32, i32); 24] = {
     out
 };
 
-/// The § 7.13.3.6 SAD of the `w x h` areas (`w` 12 or 20, `h` even) at `x, y` `corners` of two eight-bit planes, over every other row, using caller-selected `backend`.
-#[must_use]
-pub fn refinemv_area_sad_u8_with<T: ReconSample>(
-    backend: SimdBackend,
-    views: [&PlaneSlice<'_, T>; 2],
-    corners: [[usize; 2]; 2],
-    size: [usize; 2],
-) -> Option<u32> {
-    let (planes, strides) = prepare_area_sad_u8(views, corners, size)?;
-    Some(splot_core::with_simd!(
-        backend,
-        simd => generic::area_sad(simd, planes, [0; 2], strides, size)
-    ))
-}
+const MASK_12_16: [u8; 16] = [
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0,
+];
+const MASK_HIGH4_16: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255];
 
-#[inline]
-fn prepare_area_sad_u8<'a, T: ReconSample>(
-    views: [&PlaneSlice<'a, T>; 2],
-    corners: [[usize; 2]; 2],
-    [w, h]: [usize; 2],
-) -> Option<([&'a [u8]; 2], [usize; 2])> {
-    if !matches!(w, 12 | 20) || h < 2 || !h.is_multiple_of(2) {
+/// The § 7.13.3.6 SAD of a 12 or 20 samples wide and high area over every other row, given by its first sample and stride in both references, using caller-selected `backend`. Returns `None` for another size or if a sample is missing.
+#[must_use]
+pub fn refinemv_area_sad_with<T: ReconSample>(
+    backend: SimdBackend,
+    areas: [(&[T], usize); 2],
+    size @ [w, h]: [usize; 2],
+) -> Option<u32> {
+    if !matches!([w, h], [12 | 20, 12 | 20]) {
         return None;
     }
-    let mut planes = [&[][..]; 2];
-    let mut strides = [0; 2];
-    for (((plane, stride), view), [x, y]) in
-        planes.iter_mut().zip(&mut strides).zip(views).zip(corners)
-    {
-        let view = view.as_u8()?;
-        let start = y * view.stride_samples() + x;
-        if x + w > view.width() || y + h - 2 >= view.readable_rows() {
-            return None;
-        }
-        *plane = view
-            .samples()
-            .get(start..start + (h - 2) * view.stride_samples() + w.max(16))?;
-        *stride = view.stride_samples();
+    let strides = areas.map(|(_, stride)| stride);
+    let [first, second] =
+        areas.map(|(samples, stride)| samples.get(..(h - 2) * stride + w.max(16)));
+    let (first, second) = (first?, second?);
+    let (Some(first), Some(second)) = (T::u8_slice(first), T::u8_slice(second)) else {
+        let planes = [T::u16_slice(first)?, T::u16_slice(second)?];
+        return Some(splot_core::with_simd!(backend, simd => {
+            generic::area_sad_u16(simd, planes, strides, size)
+        }));
+    };
+    let planes = [first, second];
+    #[cfg(target_arch = "x86_64")]
+    if let Some(avx2) = backend.avx2_token() {
+        return Some(avx2::area_sad(avx2, planes, strides, size));
     }
-    Some((planes, strides))
+    #[cfg(target_arch = "aarch64")]
+    if let Some(neon) = backend.neon_token() {
+        return Some(neon::area_sad(neon, planes, strides, size));
+    }
+    Some(
+        splot_core::with_simd!(backend, simd => generic::area_sad(simd, planes, [0; 2], strides, size)),
+    )
 }
 
 #[expect(clippy::inline_always, reason = "per refine-MV unit search")]
@@ -404,19 +447,38 @@ pub(super) mod avx2 {
             );
             _mm256_srli_epi16::<8>(_mm256_add_epi16(sum, bias))
         };
-        let rows = output.as_chunks_mut::<W>().0;
-        let mut write = |row: usize, top: [__m256i; 2], bottom: [__m256i; 2]| {
+        let mut top = horizontal(0)?;
+        let mut blended = |row: usize| -> Option<[__m256i; 2]> {
+            let bottom = if row == 0 { top } else { horizontal(row)? };
             let low = blend(top[0], bottom[0]);
             let high = if W == 24 {
                 blend(top[1], bottom[1])
             } else {
                 low
             };
-            let packed = _mm256_permute4x64_epi64::<0b1101_1000>(_mm256_packus_epi16(low, high));
-            let Some(slot) = rows.get_mut(row) else {
-                return;
+            top = bottom;
+            Some([low, high])
+        };
+        let pairs = W == 16;
+        let slots = output.get_mut(..(H - 1) * W)?;
+        for (index, slot) in slots.chunks_mut(if pairs { 32 } else { W }).enumerate() {
+            let [low, high] = if pairs {
+                let first = blended(2 * index)?[0];
+                [
+                    first,
+                    if slot.len() == 32 {
+                        blended(2 * index + 1)?[0]
+                    } else {
+                        first
+                    },
+                ]
+            } else {
+                blended(index)?
             };
-            if let Some(bytes) = slot.first_chunk_mut::<16>() {
+            let packed = _mm256_permute4x64_epi64::<0b1101_1000>(_mm256_packus_epi16(low, high));
+            if let Some(bytes) = slot.first_chunk_mut::<32>() {
+                u8x32::<Avx2>::simd_from(t, packed).store_array(bytes);
+            } else if let Some(bytes) = slot.first_chunk_mut::<16>() {
                 u8x16::<Avx2>::simd_from(t, _mm256_castsi256_si128(packed)).store_array(bytes);
             }
             if W == 24
@@ -424,13 +486,6 @@ pub(super) mod avx2 {
             {
                 *bytes = _mm_cvtsi128_si64(_mm256_extracti128_si256::<1>(packed)).to_le_bytes();
             }
-        };
-        let mut top = horizontal(0)?;
-        write(0, top, top);
-        for row in 1..H - 1 {
-            let bottom = horizontal(row)?;
-            write(row, top, bottom);
-            top = bottom;
         }
         Some(())
     }
@@ -518,6 +573,47 @@ pub(super) mod avx2 {
             }
         }
     }
+
+    fearless_simd::kernel!(
+        #[inline]
+        pub(in crate::subpel_mc) fn area_sad(
+            t: Avx2,
+            planes: [&[u8]; 2],
+            strides: [usize; 2],
+            size: [usize; 2],
+        ) -> u32 {
+            let mut sum = _mm256_setzero_si256();
+            if size[0] == 12 {
+                let mask: __m128i = u8x16::load_array(t, super::MASK_12_16).into();
+                let both = _mm256_set_m128i(mask, mask);
+                let mut row = 0;
+                while row < size[1] {
+                    let x = _mm256_set_m128i(
+                        load16(t, planes[0], (row + 2) * strides[0]),
+                        load16(t, planes[0], row * strides[0]),
+                    );
+                    let y = _mm256_set_m128i(
+                        load16(t, planes[1], (row + 2) * strides[1]),
+                        load16(t, planes[1], row * strides[1]),
+                    );
+                    let sad = _mm256_sad_epu8(_mm256_and_si256(x, both), _mm256_and_si256(y, both));
+                    sum = _mm256_add_epi64(sum, sad);
+                    row += 4;
+                }
+            } else {
+                let mask: __m128i = u8x16::load_array(t, super::MASK_HIGH4_16).into();
+                for (a, b) in planes[0]
+                    .chunks(2 * strides[0])
+                    .zip(planes[1].chunks(2 * strides[1]))
+                {
+                    let x = _mm256_set_m128i(_mm_and_si128(load16(t, a, 4), mask), load16(t, a, 0));
+                    let y = _mm256_set_m128i(_mm_and_si128(load16(t, b, 4), mask), load16(t, b, 0));
+                    sum = _mm256_add_epi64(sum, _mm256_sad_epu8(x, y));
+                }
+            }
+            _mm_cvtsi128_si64(fold(sum)) as u32
+        }
+    );
 
     fearless_simd::kernel!(
         #[inline]
@@ -677,7 +773,9 @@ pub(super) mod avx2 {
 }
 
 pub(super) mod generic {
-    use fearless_simd::{Simd, prelude::*, u8x16, u16x8, u16x16, u64x2};
+    use crate::subpel_mc::tip_overlap::bilinear_blend_rows;
+    use crate::{BitDepth, ReconSample};
+    use fearless_simd::{Simd, i16x8, i16x16, prelude::*, u8x16, u16x8, u16x16, u32x4, u64x2};
 
     const fn taps(first: usize, base: usize, m: usize, right: bool) -> [u8; 16] {
         let mut out = [0u8; 16];
@@ -782,9 +880,9 @@ pub(super) mod generic {
     }
 
     #[inline(never)]
-    pub(in crate::subpel_mc) fn block<S: Simd>(
+    pub(in crate::subpel_mc) fn block<S: Simd, T: ReconSample>(
         simd: S,
-        source: &[u8],
+        source: &[T],
         ([origin, source_stride], [w, h]): ([usize; 2], [usize; 2]),
         [h_phase, v_phase]: [u8; 2],
         output: &mut [u16],
@@ -796,15 +894,27 @@ pub(super) mod generic {
         );
         for column in (0..w).step_by(8) {
             let horizontal = |row: usize| {
-                let bytes = load(simd, source, origin + column + row * source_stride);
-                bytes.widening_mul(weights.0).0 + bytes.slide::<1>(bytes).widening_mul(weights.1).0
+                let at = origin + column + row * source_stride;
+                if let Some(source) = T::u8_slice(source) {
+                    let bytes = load(simd, source, at);
+                    return bytes.widening_mul(weights.0).0
+                        + bytes.slide::<1>(bytes).widening_mul(weights.1).0;
+                }
+                let words = T::u16_slice(source).and_then(|source| source.get(at..at + 9));
+                let lanes = |tap: usize| {
+                    let lanes = words.and_then(|words| words.get(tap..)?.first_chunk());
+                    lanes.map_or(u16x8::splat(simd, 0), |lanes| {
+                        u16x8::load_array_ref(simd, lanes)
+                    })
+                };
+                lanes(0) * (16 - u16::from(h_phase)) + lanes(1) * u16::from(h_phase)
             };
             let mut top = horizontal(0);
             for row in 0..h {
                 let bottom = horizontal(row + 1);
                 let at = row * stride + column;
                 if let Some(slot) = output.get_mut(at..).and_then(<[u16]>::first_chunk_mut::<8>) {
-                    blend(simd, v_phase, top, bottom).store_array(slot);
+                    bilinear_blend_rows::<S, T>(top, bottom, u16::from(v_phase)).store_array(slot);
                 }
                 top = bottom;
             }
@@ -846,7 +956,7 @@ pub(super) mod generic {
                 super::neon::add_abs_diff_u16(neon, acc.to_array(), x.to_array(), y.to_array());
             return u16x8::load_array(acc.simd, sum);
         }
-        acc + (x.max(y) - x.min(y))
+        acc + (x - y).bitcast::<i16x8<S>>().abs().bitcast::<u16x8<S>>()
     }
 
     #[expect(clippy::inline_always, reason = "per refine-MV unit search")]
@@ -857,7 +967,51 @@ pub(super) mod generic {
             let ((acc0, acc1), (x0, x1), (y0, y1)) = (acc.split(), x.split(), y.split());
             return add_abs_diff_u16x8(acc0, x0, y0).combine(add_abs_diff_u16x8(acc1, x1, y1));
         }
-        acc + (x.max(y) - x.min(y))
+        acc + (x - y).bitcast::<i16x16<S>>().abs().bitcast::<u16x16<S>>()
+    }
+
+    #[expect(clippy::inline_always, reason = "per refine-MV unit search")]
+    #[inline(always)]
+    fn sad_u16<S: Simd, const STRIDE: usize, const SAD_H: usize, const AREA: usize>(
+        simd: S,
+        [first, second]: [&[u16; AREA]; 2],
+        (dy, dx): (i32, i32),
+    ) -> u32 {
+        let span = const {
+            assert!(
+                3 * SAD_H.div_ceil(2) * BitDepth::Ten.max_sample() as usize <= i16::MAX as usize
+            );
+            let last_load_end = if STRIDE == 16 { 16 } else { 20 };
+            let span = (SAD_H - 2) * STRIDE + last_load_end;
+
+            assert!(4 * STRIDE + 4 + span <= AREA);
+            span
+        };
+        let high = u16x8::load_array(simd, [0, 0, 0, 0, u16::MAX, u16::MAX, u16::MAX, u16::MAX]);
+        let start = |dy: i32, dx: i32| ((2 + dy) * STRIDE as i32 + 2 + dx) as usize;
+        let (a, b) = (start(dy, dx), start(-dy, -dx));
+        let (a, b) = (&first[a..a + span], &second[b..b + span]);
+        let mut head = u16x16::splat(simd, 0);
+        let mut tail = u16x8::splat(simd, 0);
+        for row in (0..SAD_H).step_by(2) {
+            let at = row * STRIDE;
+            let x = u16x16::from_slice(simd, &a[at..at + 16]);
+            let y = u16x16::from_slice(simd, &b[at..at + 16]);
+            head = add_abs_diff_u16x16(head, x, y);
+            if STRIDE == 24 {
+                let x = u16x8::from_slice(simd, &a[at + 12..at + 20]);
+                let y = u16x8::from_slice(simd, &b[at + 12..at + 20]);
+                tail = add_abs_diff_u16x8(tail, x, y);
+            }
+        }
+
+        let (lo, mut hi) = head.split();
+        if STRIDE == 16 {
+            hi &= !high;
+        }
+
+        let sum = (lo + hi + (tail & high)).bitcast::<i16x8<S>>();
+        sum.pairwise_dot_product(i16x8::splat(simd, 1)).reduce_sum() as u32
     }
 
     #[inline]
@@ -869,7 +1023,7 @@ pub(super) mod generic {
     >(
         simd: S,
         [first, second]: [&[u16]; 2],
-        allow_center: bool,
+        centre: Option<u32>,
         shift: u32,
     ) -> (i32, i32) {
         let (Some(first), Some(second)) =
@@ -878,49 +1032,13 @@ pub(super) mod generic {
             return (0, 0);
         };
         let width = STRIDE - 4;
-        let span = const {
-            let last_load_end = if STRIDE == 16 { 16 } else { 20 };
-            let span = (SAD_H - 2) * STRIDE + last_load_end;
-
-            assert!(4 * STRIDE + 4 + span <= AREA);
-            span
-        };
-        let high = u16x8::load_array(simd, [0, 0, 0, 0, u16::MAX, u16::MAX, u16::MAX, u16::MAX]);
         let sad = {
             #[inline(always)]
-            |(dy, dx): (i32, i32)| -> u32 {
-                let start = |dy: i32, dx: i32| ((2 + dy) * STRIDE as i32 + 2 + dx) as usize;
-                let (a, b) = (start(dy, dx), start(-dy, -dx));
-                let (a, b) = (&first[a..a + span], &second[b..b + span]);
-                let mut head = u16x16::splat(simd, 0);
-                let mut tail = u16x8::splat(simd, 0);
-                for row in (0..SAD_H).step_by(2) {
-                    let at = row * STRIDE;
-                    let x = u16x16::from_slice(simd, &a[at..at + 16]);
-                    let y = u16x16::from_slice(simd, &b[at..at + 16]);
-                    head = add_abs_diff_u16x16(head, x, y);
-                    if STRIDE == 24 {
-                        let x = u16x8::from_slice(simd, &a[at + 12..at + 20]);
-                        let y = u16x8::from_slice(simd, &b[at + 12..at + 20]);
-                        tail = add_abs_diff_u16x8(tail, x, y);
-                    }
-                }
-
-                let (lo, mut hi) = head.split();
-                if STRIDE == 16 {
-                    hi &= !high;
-                }
-                let mut total = fearless_simd::u32x4::splat(simd, 0);
-                for lanes in [lo, hi, tail & high] {
-                    let (lo, hi) = lanes.widen();
-                    total = total + lo + hi;
-                }
-                total.reduce_sum() >> shift
-            }
+            |offset| sad_u16::<S, STRIDE, SAD_H, AREA>(simd, [first, second], offset) >> shift
         };
         super::best_offset(
             #[inline(always)]
-            || sad((0, 0)),
+            || centre.unwrap_or_default(),
             #[inline(always)]
             || {
                 splot_core::simd::lanes_from_fn(
@@ -929,8 +1047,74 @@ pub(super) mod generic {
                 )
             },
             (2 * width * SAD_H) as u32,
-            allow_center,
+            centre.is_some(),
         )
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fearless_simd::kernel!(
+        #[inline]
+        fn sad_bytes(t: Sse2, x: [u8; 16], y: [u8; 16]) -> [u64; 2] {
+            use core::arch::x86_64::_mm_sad_epu8;
+            let a = u8x16::load_array(t, x);
+            let b = u8x16::load_array(t, y);
+            u64x2::simd_from(t, _mm_sad_epu8(a.into(), b.into())).to_array()
+        }
+    );
+
+    #[expect(
+        clippy::inline_always,
+        reason = "keep the centre SAD in the caller's SIMD scope"
+    )]
+    #[inline(always)]
+    pub(in crate::subpel_mc) fn centre_sad<
+        S: Simd,
+        const STRIDE: usize,
+        const SAD_H: usize,
+        const AREA: usize,
+    >(
+        simd: S,
+        [first, second]: [&[u16]; 2],
+    ) -> Option<u32> {
+        let (first, second) = (first.first_chunk::<AREA>()?, second.first_chunk::<AREA>()?);
+        Some(sad_u16::<S, STRIDE, SAD_H, AREA>(
+            simd,
+            [first, second],
+            (0, 0),
+        ))
+    }
+
+    #[expect(clippy::inline_always, reason = "per refine-MV unit search")]
+    #[inline(always)]
+    pub(in crate::subpel_mc) fn area_sad_u16<S: Simd>(
+        simd: S,
+        planes: [&[u16]; 2],
+        strides: [usize; 2],
+        [w, h]: [usize; 2],
+    ) -> u32 {
+        let high = u16x8::load_array(simd, [0, 0, 0, 0, u16::MAX, u16::MAX, u16::MAX, u16::MAX]);
+        let mut sum = u32x4::splat(simd, 0);
+        for row in (0..h).step_by(2) {
+            let difference = |at: usize| {
+                let [x, y] = [0, 1].map(|k| {
+                    let samples = planes[k].get(row * strides[k] + at..);
+                    samples
+                        .and_then(<[u16]>::first_chunk)
+                        .map_or(u16x8::splat(simd, 0), |s| u16x8::load_array_ref(simd, s))
+                });
+                x.max(y) - x.min(y)
+            };
+            let mut add = |lanes: u16x8<S>| {
+                let (low, high) = lanes.widen();
+                sum += low + high;
+            };
+            add(difference(0));
+            if w == 20 {
+                add(difference(8));
+            }
+            add(difference(w - 8) & high);
+        }
+        sum.reduce_sum()
     }
 
     #[expect(clippy::inline_always, reason = "per refine-MV unit search")]
@@ -942,18 +1126,32 @@ pub(super) mod generic {
         strides: [usize; 2],
         [w, h]: [usize; 2],
     ) -> u32 {
-        let keep = |lanes: core::ops::Range<usize>| {
-            u8x16::load_array(
-                simd,
-                core::array::from_fn(|lane| if lanes.contains(&lane) { u8::MAX } else { 0 }),
-            )
+        let low = u8x16::load_array(simd, super::MASK_12_16);
+        let high = u8x16::load_array(simd, super::MASK_HIGH4_16);
+        let all = u8x16::splat(simd, u8::MAX);
+        let samples = |row: usize, at: usize| {
+            [0, 1].map(|k| load(simd, planes[k], starts[k] + row * strides[k] + at))
         };
-        let (low, all, high) = (keep(0..12), keep(0..16), keep(12..16));
+        #[cfg(target_arch = "x86_64")]
+        if let fearless_simd::Level::Sse2(t) = simd.level() {
+            let mut sum = u64x2::splat(simd, 0);
+            for row in (0..h).step_by(2) {
+                let add = |at: usize, mask: u8x16<S>| {
+                    let [x, y] = samples(row, at).map(|p| (p & mask).to_array());
+                    u64x2::load_array(simd, sad_bytes(t, x, y))
+                };
+                sum += if w == 12 {
+                    add(0, low)
+                } else {
+                    add(0, all) + add(4, high)
+                };
+            }
+            return sum.reduce_sum() as u32;
+        }
         let mut sum = u16x8::splat(simd, 0);
         for row in (0..h).step_by(2) {
             let mut add = |at: usize, mask: u8x16<S>| {
-                let [x, y] =
-                    [0, 1].map(|k| load(simd, planes[k], starts[k] + row * strides[k] + at));
+                let [x, y] = samples(row, at);
                 let (low, high) = simd.widen_u8x16((x.max(y) - x.min(y)) & mask);
                 sum = sum + low + high;
             };
@@ -972,8 +1170,9 @@ pub(super) mod generic {
 pub(super) mod neon {
     use super::generic::load;
     use core::arch::aarch64::{
-        uint8x16_t, uint16x8_t, vdupq_n_u8, vdupq_n_u16, vget_low_u8, vmlal_high_u8, vmlal_u8,
-        vmull_high_u8, vmull_u8, vmulq_u16, vqtbl1q_u8, vraddhn_high_u16, vraddhn_u16,
+        uint8x16_t, uint16x8_t, vabdq_u8, vaddlvq_u16, vandq_u8, vdupq_n_u8, vdupq_n_u16,
+        vget_low_u8, vmlal_high_u8, vmlal_u8, vmull_high_u8, vmull_u8, vmulq_u16, vpadalq_u8,
+        vqtbl1q_u8, vraddhn_high_u16, vraddhn_u16,
     };
     use fearless_simd::{Neon, SimdBase, SimdFrom, u8x16, u16x8};
 
@@ -1106,6 +1305,38 @@ pub(super) mod neon {
 
     fearless_simd::kernel!(
         #[inline]
+        pub(in crate::subpel_mc) fn area_sad(
+            t: Neon,
+            planes: [&[u8]; 2],
+            strides: [usize; 2],
+            size: [usize; 2],
+        ) -> u32 {
+            let [w, h] = size;
+            let mask12: uint8x16_t = u8x16::load_array(t, super::MASK_12_16).into();
+            let mask_hi4: uint8x16_t = u8x16::load_array(t, super::MASK_HIGH4_16).into();
+            let mut sum = vdupq_n_u16(0);
+            for row in (0..h).step_by(2) {
+                let d0 = vabdq_u8(
+                    load(t, planes[0], row * strides[0]).into(),
+                    load(t, planes[1], row * strides[1]).into(),
+                );
+                if w == 12 {
+                    sum = vpadalq_u8(sum, vandq_u8(d0, mask12));
+                } else {
+                    sum = vpadalq_u8(sum, d0);
+                    let d1 = vabdq_u8(
+                        load(t, planes[0], row * strides[0] + 4).into(),
+                        load(t, planes[1], row * strides[1] + 4).into(),
+                    );
+                    sum = vpadalq_u8(sum, vandq_u8(d1, mask_hi4));
+                }
+            }
+            vaddlvq_u16(sum)
+        }
+    );
+
+    fearless_simd::kernel!(
+        #[inline]
         pub(in crate::subpel_mc) fn search(
             t: Neon,
             windows: [&[u8]; 2],
@@ -1121,6 +1352,8 @@ pub(super) mod neon {
         }
     );
 
+    /// Check the two start offsets once for the 16-byte loads that cross a row.
+    /// Each lane sums the same pair of columns, so one final mask removes the unused pairs.
     #[inline]
     #[target_feature(enable = "neon")]
     fn search_for<const STRIDE: usize, const SAD_H: usize, const AREA: usize>(
@@ -1128,25 +1361,19 @@ pub(super) mod neon {
         [first, second]: [&[u8]; 2],
         allow_center: bool,
     ) -> (i32, i32) {
-        use core::arch::aarch64::{
-            uint8x16_t, vabdq_u8, vaddlvq_u16, vandq_u8, vdupq_n_u16, vpadalq_u8,
-        };
+        use core::arch::aarch64::{vaddq_u16, vandq_u16, vbicq_u16, vreinterpretq_u16_u8};
         let (Some(first), Some(second)) =
             (first.first_chunk::<AREA>(), second.first_chunk::<AREA>())
         else {
             return (0, 0);
         };
-        let keep = |lanes: core::ops::Range<usize>| -> uint8x16_t {
-            u8x16::load_array(
-                t,
-                core::array::from_fn(|lane| if lanes.contains(&lane) { u8::MAX } else { 0 }),
-            )
-            .into()
-        };
-        let (low, high) = (keep(0..12), keep(12..16));
+        let low = vreinterpretq_u16_u8(u8x16::load_array(t, super::MASK_12_16).into());
         let sad = |dy: i32, dx: i32| -> u32 {
             let start = |dy: i32, dx: i32| ((2 + dy) * STRIDE as i32 + 2 + dx) as usize;
             let (a, b) = (start(dy, dx), start(-dy, -dx));
+            if STRIDE == 16 && (a > 4 * STRIDE + 4 || b > 4 * STRIDE + 4) {
+                return u32::MAX;
+            }
             let diff = |at: usize| -> uint8x16_t {
                 vabdq_u8(
                     load(t, first, a + at).into(),
@@ -1154,15 +1381,19 @@ pub(super) mod neon {
                 )
             };
             let mut sum = vdupq_n_u16(0);
+            let mut tail = vdupq_n_u16(0);
             for row in (0..SAD_H).step_by(2) {
                 let at = row * STRIDE;
-                if STRIDE == 16 {
-                    sum = vpadalq_u8(sum, vandq_u8(diff(at), low));
-                } else {
-                    sum = vpadalq_u8(sum, diff(at));
-                    sum = vpadalq_u8(sum, vandq_u8(diff(at + 4), high));
+                sum = vpadalq_u8(sum, diff(at));
+                if STRIDE == 24 {
+                    tail = vpadalq_u8(tail, diff(at + 4));
                 }
             }
+            let sum = if STRIDE == 16 {
+                vandq_u16(sum, low)
+            } else {
+                vaddq_u16(sum, vbicq_u16(tail, low))
+            };
             vaddlvq_u16(sum)
         };
         super::best_offset(

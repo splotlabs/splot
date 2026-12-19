@@ -299,19 +299,7 @@ fn operation_limit_bounds_high_skew_zero_bit_symbols() {
     assert_eq!(encoder.operation_count(), 1);
 }
 
-pub(super) struct Rng(u64);
-
-impl Rng {
-    pub(super) fn new(seed: u64) -> Self {
-        Self((seed << 1) | 1)
-    }
-    pub(super) fn below(&mut self, bound: u64) -> u64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) % bound
-    }
-}
+pub(super) use crate::test_support::Rng;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum MixedOp {

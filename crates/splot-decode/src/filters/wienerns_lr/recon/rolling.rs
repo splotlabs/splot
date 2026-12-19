@@ -5,7 +5,7 @@
 
 use splot_recon::{FramePlaneSamples, PlaneBuf, PlaneId, ReconError, ReconSample};
 
-use super::lr_pipeline_state_error;
+use super::{LR_EDGE_PAD, lr_pipeline_state_error};
 use crate::Result;
 use crate::filters::cdef::{CdefStripScratch, PlaneStrip, PlaneStripMut};
 use crate::pipeline::frame_progress::{DirectPlaneTarget, FrontierRows};
@@ -17,7 +17,7 @@ gen_structs! {
     pub(super) struct DepthBufs { b8: Vec<u8>, b16: Vec<u16> }
     #[derive(Default)]
     pub(super) struct WorkerFilterScratch {
-        pub(super) ring: [DepthBufs; 3], pub(super) post_ccso: [DepthBufs; 3],
+        pub(super) ring: [DepthBufs; 3],
         pub(super) overlap: [[DepthBufs; 2]; 3], pub(super) cdef: CdefStripScratch,
         pub(super) lossless_saved: DepthBufs,
     }
@@ -45,7 +45,6 @@ impl DepthBufs {
 impl WorkerFilterScratch {
     def_fns! {
         fn is_bounded(&self) -> bool => self.ring.iter().all(DepthBufs::is_bounded)
-            && self.post_ccso.iter().all(DepthBufs::is_bounded)
             && self.overlap.iter().all(|pair| pair.iter().all(DepthBufs::is_bounded))
             && self.lossless_saved.is_bounded();
     }
@@ -65,12 +64,6 @@ impl<T: ReconSample> StripeCarry<T> {
             for plane in &mut self.planes { plane.clear(); }
             (self.rows, self.geoms) = ([None; 3], [(0, 0, 0); 3]);
         };
-        fn overlap(&self, index: usize, geom: (usize, usize, usize), start: usize, end: usize) -> Option<(usize, core::ops::Range<usize>)> => {
-            let (carry_start, carry_end) = self.rows[index]?;
-            if self.geoms[index] != geom || start < carry_start || start >= carry_end { return None; }
-            let (stride, kept_end) = (geom.2, carry_end.min(end));
-            Some((kept_end, (start - carry_start).checked_mul(stride)?..(kept_end - carry_start).checked_mul(stride)?))
-        };
     }
 }
 
@@ -83,7 +76,7 @@ impl<T: ReconSample> StripeFringes<T> {
             let [y, u, v] = self.planes;
             FramePlaneSamples::new(y, Some(u), Some(v))
         };
-        pub(crate) fn capture(&mut self, frame: &mut FrontierRows<T>, carry: &mut StripeCarry<T>, luma: (usize, usize), margin: usize, reads: [bool; 3], skip: [bool; 3]) -> Result<()> => {
+        pub(crate) fn capture(&mut self, frame: &mut FrontierRows<T>, carry: &mut StripeCarry<T>, luma: (usize, usize), tile_edges: [bool; 2], reads: [bool; 3], skip: [bool; 3]) -> Result<()> => {
             let (sub_y, storage_height) = (usize::from(frame.info().pixel_format().subsampling_y()), frame.info().storage_luma_size().height());
             if skip == [true; 3] && luma.1 >= storage_height {
                 (self.meta, carry.rows) = ([None; 3], [None; 3]);
@@ -99,33 +92,34 @@ impl<T: ReconSample> StripeFringes<T> {
                 let (p_start, p_end) = (luma.0 >> shift, luma.1.div_ceil(1 << shift));
                 if luma.0 >= luma.1 || p_start >= p_end || p_end > height { return Err(lr_pipeline_state_error()); }
                 if !reads[index] { carry.rows[index] = None; continue; }
-                let (win_start, win_end) = (p_start.saturating_sub(margin), p_end.saturating_add(margin).min(height));
+                let [above, below] = tile_edges.map(|edge| super::STRIPE_WINDOW_MARGIN + usize::from(edge) * (super::TILE_ROW_FRINGE_MARGIN >> shift));
+                let (win_start, win_end) = (p_start.saturating_sub(above), p_end.saturating_add(below).min(height));
                 let alloc = |_| crate::error::DecodeError::from(ReconError::WorkspaceAllocationFailed { plane, context: "deblocked stripe fringes" });
+                let carried = &mut carry.planes[index];
+                let top_rows = p_start - win_start;
+                if top_rows > 0 && (carry.rows[index] != Some((win_start, p_start)) || carry.geoms[index] != geom || carried.len() != top_rows * stride) {
+                    return Err(lr_pipeline_state_error());
+                }
                 if !skip[index] {
-                    let (top_rows, bottom_rows) = (p_start - win_start, win_end - p_end);
-                    samples.try_reserve_exact((top_rows + bottom_rows) * stride).map_err(alloc)?;
-                    if top_rows > 0 {
-                        let mut next = win_start;
-                        if let Some((kept, rows)) = carry.overlap(index, geom, win_start, p_start) {
-                            samples.append_samples(carry.planes[index].get(rows).ok_or_else(lr_pipeline_state_error)?);
-                            next = kept;
-                        }
-                        if next < p_start { frame.append_rows(plane, next, p_start, samples).ok_or_else(lr_pipeline_state_error)?; }
+                    if top_rows > 0 { core::mem::swap(samples, carried); }
+                    if win_end > p_end {
+                        samples.try_reserve_exact((win_end - p_end) * stride).map_err(alloc)?;
+                        frame.append_rows(plane, p_end, win_end, samples).ok_or_else(lr_pipeline_state_error)?;
                     }
-                    if bottom_rows > 0 { frame.append_rows(plane, p_end, win_end, samples).ok_or_else(lr_pipeline_state_error)?; }
                     self.meta[index] = Some(FringeMeta { width, stride, p_start, p_end, win_start, win_end, top_rows });
                 }
                 if luma.1 < storage_height {
-                    let next_carry_start = p_end.saturating_sub(margin);
-                    let overlap = carry.overlap(index, geom, next_carry_start, p_start);
-                    let (carried, mut from) = (&mut carry.planes[index], next_carry_start);
-                    if let Some((kept, rows)) = overlap {
-                        let count = carried.get(rows.clone()).ok_or_else(lr_pipeline_state_error)?.len();
-                        carried.copy_within(rows, 0);
-                        carried.truncate(count);
-                        from = kept;
-                    } else { carried.clear(); }
-                    carried.try_reserve_exact((p_end - from) * stride).map_err(alloc)?;
+                    let next_carry_start = p_end.saturating_sub(below);
+                    let from = next_carry_start.max(p_start);
+                    let kept = (from - next_carry_start) * stride;
+                    if kept > top_rows * stride { return Err(lr_pipeline_state_error()); }
+                    if kept == 0 { carried.clear(); }
+                    else if skip[index] {
+                        carried.copy_within(top_rows * stride - kept.., 0);
+                        carried.truncate(kept);
+                    }
+                    carried.try_reserve_exact((p_end - next_carry_start) * stride - carried.len()).map_err(alloc)?;
+                    if kept > 0 && !skip[index] { carried.append_samples(&samples[top_rows * stride - kept..top_rows * stride]); }
                     if from < p_end { frame.append_rows(plane, from, p_end, carried).ok_or_else(lr_pipeline_state_error)?; }
                     (carry.rows[index], carry.geoms[index]) = (Some((next_carry_start, p_end)), geom);
                 } else { carry.rows[index] = None; }
@@ -219,10 +213,16 @@ def_fns! {
         Ok(())
     };
     pub(super) fn copy_target_rows[T: ReconSample](dest: &DirectPlaneTarget<T>, (y0, y1): (usize, usize), buf: &mut Vec<T>, plane: PlaneId) -> Result<()> => {
-        let (oy, ey, stride) = (dest.origin_y(), dest.end_y(), dest.stride());
-        if y0 < oy || y1 > ey || y0 > y1 { return Err(lr_pipeline_state_error()); }
+        let (oy, ey, stride, width) = (dest.origin_y(), dest.end_y(), dest.stride(), dest.width());
+        if y0 < oy || y1 > ey || y0 > y1 || width == 0 || stride < width + 2 * LR_EDGE_PAD { return Err(lr_pipeline_state_error()); }
         let (len, off) = ((y1 - y0) * stride, (y0 - oy) * stride);
-        ensure_slice(buf, len, plane, "post-CCSO LR source")?.copy_from_slice(dest.samples().get(off..off + len).ok_or_else(lr_pipeline_state_error)?);
+        let out = ensure_slice(buf, LR_EDGE_PAD + len, plane, "post-CCSO LR source")?;
+        out[LR_EDGE_PAD..].copy_from_slice(dest.samples().get(off..off + len).ok_or_else(lr_pipeline_state_error)?);
+        for row in (LR_EDGE_PAD..out.len()).step_by(stride) {
+            let (first, last) = (out[row], out[row + width - 1]);
+            out[row - LR_EDGE_PAD..row].fill(first);
+            out[row + width..row + width + LR_EDGE_PAD].fill(last);
+        }
         Ok(())
     };
     #[inline]

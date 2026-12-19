@@ -7,8 +7,7 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::concurrency_policy::{SourceLine, scan_source_lines};
-use crate::util::{report_policy_violations, visit_crate_sources};
+use crate::util::{SourceLine, report_policy_violations, scan_source_lines, visit_crate_sources};
 
 const RUNTIME_PREFIXES: &[&str] = &[
     "crates/splot-core/",

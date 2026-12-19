@@ -4,11 +4,49 @@
 //! Coded-frame-unit segmentation (AV2 § 7.3.3 / § 7.3.4 / § 7.3.5).
 
 use splot_core::annexb::ObuEnvelope;
+use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::span::ByteOffset;
-use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType};
+use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType, XLayerSet};
 
-use crate::XLayerSet;
-use crate::diagnostic::{ValidationReport, check_err, emit_err, emit_warn};
+/// A departure from the OBU order of a coded frame unit, at the OBU that shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StructureFact {
+    /// Header offset of the OBU.
+    pub offset: ByteOffset,
+    /// What the OBU order shows.
+    pub kind: StructureKind,
+}
+
+/// The kinds of [`StructureFact`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StructureKind {
+    /// The temporal unit or the stream ended before the coded frame that this OBU introduces.
+    MissingCodedFrame,
+    /// A content interpretation OBU is not in the first frame unit of its embedded layer.
+    ContentInterpretationAfterFirstUnit,
+    /// A frame unit has a second content interpretation OBU.
+    RepeatedContentInterpretation,
+    /// A content interpretation OBU follows a later region of its frame unit.
+    LateContentInterpretation,
+    /// A multi-frame header follows a later region of its frame unit.
+    LateMultiFrameHeader,
+    /// Suffix metadata comes before the coded frame.
+    EarlySuffixMetadata,
+    /// A coded frame starts with a tile group that is not its first one.
+    MissingFirstTileGroup,
+    /// A frame OBU continues the coded frame of a show-existing-frame OBU.
+    ExtraObuAfterShowExistingFrame,
+    /// The OBUs of one coded frame have two types.
+    MixedFrameTypes {
+        /// Type of the first OBU of the coded frame.
+        first: ObuType,
+        /// Type of this OBU.
+        found: ObuType,
+    },
+    /// A frame unit without output has a second buffer removal timing OBU.
+    RepeatedBufferRemovalTiming,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum SegRole {
@@ -26,6 +64,31 @@ pub(crate) enum SegRole {
 }
 
 impl SegRole {
+    /// The role of an OBU without frame data.
+    pub(crate) fn of_ancillary(obu: &ObuEnvelope<'_>) -> Self {
+        match obu.header.obu_type {
+            ObuType::ContentInterpretation => Self::ContentInterpretation,
+            ObuType::MultiFrameHeader => Self::MultiFrameHeader,
+            ObuType::BufferRemovalTiming => Self::BufferRemovalTiming,
+            ObuType::QuantizationMatrix => Self::QuantizationMatrix,
+            ObuType::FilmGrain => Self::FilmGrain,
+            ObuType::MetadataShort | ObuType::MetadataGroup => Self::Metadata(first_bit(obu)),
+            _ => Self::Padding,
+        }
+    }
+    /// The role of a frame OBU. `single_picture` is the flag of the active sequence header.
+    pub(crate) fn of_frame(
+        obu: &ObuEnvelope<'_>,
+        core: Option<&FrameHeaderCore>,
+        single_picture: Option<bool>,
+    ) -> Self {
+        match obu.header.obu_type {
+            ObuType::LeadingSef | ObuType::RegularSef => Self::SefFrame,
+            ObuType::BridgeFrame => Self::BridgeFrame(single_picture),
+            ObuType::LeadingTip | ObuType::RegularTip => Self::TipFrame(frame_output(core)),
+            _ => Self::TileFrame(first_bit(obu), frame_output(core)),
+        }
+    }
     pub(crate) fn output(self) -> Option<bool> {
         match self {
             Self::SefFrame => Some(true),
@@ -49,10 +112,29 @@ impl SegRole {
     }
 }
 
+/// `metadata_is_suffix` of a metadata OBU, or `is_first_tile_group` of a tile group OBU.
+fn first_bit(obu: &ObuEnvelope<'_>) -> Option<bool> {
+    obu.payload.first().map(|&b| b & 0x80 != 0)
+}
+
+/// Whether the syntax shows that a frame is output, now or later.
+pub(crate) fn frame_output(core: Option<&FrameHeaderCore>) -> Option<bool> {
+    let core = core?;
+    match (core.immediate_output_frame, core.implicit_output_frame) {
+        (Some(a), Some(b)) => Some(a || b),
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        _ => None,
+    }
+}
+
+/// The relation of a frame OBU to the coded frame units of its layer (AV2 § 7.3.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FrameBoundary {
+pub enum FrameBoundary {
+    /// The OBU has the first data of a coded frame.
     OpensNewUnit,
+    /// The OBU has more data of the current coded frame.
     ContinuesUnit,
+    /// The syntax does not show whether a new coded frame starts.
     Ambiguous,
 }
 
@@ -91,24 +173,19 @@ pub(crate) struct FrameUnitSegmenter {
     active_xlayers: XLayerSet,
 }
 
+fn note(facts: &mut Vec<StructureFact>, offset: ByteOffset, kind: StructureKind) {
+    facts.push(StructureFact { offset, kind });
+}
+
 impl FrameUnitSegmenter {
-    pub(crate) fn reset_temporal_unit(&mut self, rep: &mut ValidationReport) {
-        self.flush(false, rep);
-    }
-    pub(crate) fn finish(&mut self, rep: &mut ValidationReport) {
-        self.flush(true, rep);
-    }
-    pub(crate) fn completed_units_for_embedded_layer(
-        &self,
-        x: ExtendedLayerId,
-        m: EmbeddedLayerId,
-    ) -> u32 {
+    pub(crate) fn completed_units(&self, x: ExtendedLayerId, m: EmbeddedLayerId) -> u32 {
         self.layers[usize::from(x.get())]
             .as_ref()
             .map_or(0, |l| l.opened[usize::from(m.get())].saturating_sub(1))
     }
 
-    fn flush(&mut self, eos: bool, rep: &mut ValidationReport) {
+    /// Ends the open frame units of all layers at the end of a temporal unit.
+    pub(crate) fn flush(&mut self, facts: &mut Vec<StructureFact>) {
         for x in core::mem::take(&mut self.active_xlayers).iter() {
             let Some(layer) = self.layers[usize::from(x.get())].as_deref_mut() else {
                 continue;
@@ -119,13 +196,9 @@ impl FrameUnitSegmenter {
                 let bit = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
                 let st = core::mem::take(&mut layer.slots[bit / 4][bit % 4]);
-                Self::resolve(&st, rep);
-                if let (Some(off), None) = (st.head, st.coded) {
-                    if eos {
-                        emit_warn!(rep, off, "frame-unit/missing-coded-frame", "7.3.3"; "a coded frame unit's head OBUs (content-interpretation / multi-frame-header / pre-frame) are not followed by a coded frame before the end of the bitstream; every coded frame unit must contain exactly one coded frame (the stream may be truncated)");
-                    } else {
-                        emit_err!(rep, off, "frame-unit/missing-coded-frame", "7.3.3"; "a coded frame unit's head OBUs (content-interpretation / multi-frame-header / pre-frame) are not followed by a coded frame before the temporal unit ends; every coded frame unit must contain exactly one coded frame");
-                    }
+                Self::resolve(&st, facts);
+                if let (Some(offset), None) = (st.head, st.coded) {
+                    note(facts, offset, StructureKind::MissingCodedFrame);
                 }
             }
         }
@@ -150,8 +223,9 @@ impl FrameUnitSegmenter {
         &mut self,
         obu: &ObuEnvelope<'_>,
         role: SegRole,
-        rep: &mut ValidationReport,
+        facts: &mut Vec<StructureFact>,
     ) -> Option<FrameBoundary> {
+        use StructureKind as K;
         let h = &obu.header;
         if h.extended_layer_id.is_global() || matches!(role, SegRole::Padding) {
             return None;
@@ -167,7 +241,7 @@ impl FrameUnitSegmenter {
         layer.active_slots |= 1u32 << (m * 4 + t);
         let (st, opened) = (&mut layer.slots[m][t], &mut layer.opened[m]);
         if Self::starts_new(st, role, h.obu_type) {
-            Self::resolve(st, rep);
+            Self::resolve(st, facts);
             *st = UnitState::default();
         }
         if role.is_head() {
@@ -175,12 +249,14 @@ impl FrameUnitSegmenter {
         }
         match role {
             SegRole::ContentInterpretation => {
-                check_err!(*opened > 1 || (st.coded.is_none() && *opened > 0) => rep, off, "frame-unit/ci-not-in-first-frame-unit", "7.3.8.10"; "OBU_CONTENT_INTERPRETATION appears outside the first coded frame unit of its embedded layer in the temporal unit");
+                if *opened > 1 || (st.coded.is_none() && *opened > 0) {
+                    note(facts, off, K::ContentInterpretationAfterFirstUnit);
+                }
                 if !st.blind {
                     if st.saw_ci {
-                        emit_err!(rep, off, "frame-unit/duplicate-content-interpretation", "7.3.3"; "a coded frame unit carries more than one OBU_CONTENT_INTERPRETATION (zero or one permitted)");
+                        note(facts, off, K::RepeatedContentInterpretation);
                     } else if st.region != Region::Start {
-                        emit_err!(rep, off, "frame-unit/region-order", "7.3.3"; "OBU_CONTENT_INTERPRETATION must precede the multi-frame-header, pre-frame, and coded-frame regions of its coded frame unit");
+                        note(facts, off, K::LateContentInterpretation);
                     }
                 }
                 st.saw_ci = true;
@@ -191,7 +267,12 @@ impl FrameUnitSegmenter {
             }
             SegRole::MultiFrameHeader => {
                 if !st.blind {
-                    check_err!(matches!(st.region, Region::PreFrame | Region::CodedFrame | Region::SuffixTail) => rep, off, "frame-unit/region-order", "7.3.3"; "OBU_MULTI_FRAME_HEADER must precede the pre-frame and coded-frame regions of its coded frame unit");
+                    if matches!(
+                        st.region,
+                        Region::PreFrame | Region::CodedFrame | Region::SuffixTail
+                    ) {
+                        note(facts, off, K::LateMultiFrameHeader);
+                    }
                     st.region = Region::Mfh;
                 }
                 None
@@ -221,7 +302,7 @@ impl FrameUnitSegmenter {
                             st.region,
                             Region::Start | Region::AfterCi | Region::Mfh | Region::PreFrame
                         ) {
-                            emit_err!(rep, off, "frame-unit/suffix-metadata-before-coded-frame", "7.3.3"; "suffix metadata (metadata_is_suffix == 1) appears before the coded frame of its coded frame unit");
+                            note(facts, off, K::EarlySuffixMetadata);
                         } else {
                             st.region = Region::SuffixTail;
                         }
@@ -233,7 +314,7 @@ impl FrameUnitSegmenter {
             SegRole::TileFrame(..)
             | SegRole::SefFrame
             | SegRole::TipFrame(_)
-            | SegRole::BridgeFrame(_) => Some(Self::observe_frame(st, opened, role, obu, rep)),
+            | SegRole::BridgeFrame(_) => Some(Self::observe_frame(st, opened, role, obu, facts)),
             SegRole::Padding => None,
         }
     }
@@ -264,12 +345,15 @@ impl FrameUnitSegmenter {
         opened: &mut u32,
         role: SegRole,
         obu: &ObuEnvelope<'_>,
-        rep: &mut ValidationReport,
+        facts: &mut Vec<StructureFact>,
     ) -> FrameBoundary {
+        use StructureKind as K;
         let (ty, off) = (obu.header.obu_type, obu.offset);
         match &mut st.coded {
             None => {
-                check_err!(matches!(role, SegRole::TileFrame(Some(false), _)) => rep, off, "frame-unit/first-tile-group-flag", "7.3.3"; "the first tile OBU of a coded frame must have is_first_tile_group == 1");
+                if matches!(role, SegRole::TileFrame(Some(false), _)) {
+                    note(facts, off, K::MissingFirstTileGroup);
+                }
                 st.coded = Some((ty, role.output() == Some(false)));
                 if !st.blind {
                     st.region = Region::CodedFrame;
@@ -282,10 +366,17 @@ impl FrameUnitSegmenter {
                     *non_out = false;
                     FrameBoundary::Ambiguous
                 } else if ft.is_sef() {
-                    emit_err!(rep, off, "frame-unit/sef-single-obu", "7.3.3"; "a SEF coded frame must consist of exactly one OBU; a non-SEF frame OBU follows the SEF in the same coded frame unit");
+                    note(facts, off, K::ExtraObuAfterShowExistingFrame);
                     FrameBoundary::ContinuesUnit
                 } else if *ft != ty {
-                    emit_err!(rep, off, "frame-unit/mixed-coded-frame-types", "7.3.3"; "the OBUs of a coded frame must all share one obu_type; {} follows {}", ty.spec_name(), ft.spec_name());
+                    note(
+                        facts,
+                        off,
+                        K::MixedFrameTypes {
+                            first: *ft,
+                            found: ty,
+                        },
+                    );
                     FrameBoundary::ContinuesUnit
                 } else if role.no_delim() {
                     if !matches!(role, SegRole::BridgeFrame(Some(_))) {
@@ -299,9 +390,9 @@ impl FrameUnitSegmenter {
         }
     }
 
-    fn resolve(u: &UnitState, rep: &mut ValidationReport) {
+    fn resolve(u: &UnitState, facts: &mut Vec<StructureFact>) {
         if let (Some((_, true)), Some(off)) = (u.coded, u.second_brt) {
-            emit_err!(rep, off, "frame-unit/buffer-removal-timing-multiplicity", "7.3.4"; "a coded non-output frame unit carries more than one OBU_BUFFER_REMOVAL_TIMING (zero or one permitted; an output frame unit permits more)");
+            note(facts, off, StructureKind::RepeatedBufferRemovalTiming);
         }
     }
 }
@@ -330,7 +421,7 @@ mod tests {
 
     #[test]
     fn same_type_adjacent_bridge_reports_ambiguous_boundary() {
-        let (mut seg, mut r) = (FrameUnitSegmenter::default(), ValidationReport::new());
+        let (mut seg, mut r) = (FrameUnitSegmenter::default(), Vec::new());
         assert_eq!(
             seg.observe(&obu(ObuType::BridgeFrame, 0), BRIDGE, &mut r),
             Some(FrameBoundary::OpensNewUnit)
@@ -339,11 +430,11 @@ mod tests {
             seg.observe(&obu(ObuType::BridgeFrame, 1), BRIDGE, &mut r),
             Some(FrameBoundary::Ambiguous)
         );
-        assert!(r.errors().next().is_none(), "{r}");
+        assert_eq!(r, []);
     }
     #[test]
     fn same_type_adjacent_bridge_keeps_type_decided_non_output_class() {
-        let (mut seg, mut r) = (FrameUnitSegmenter::default(), ValidationReport::new());
+        let (mut seg, mut r) = (FrameUnitSegmenter::default(), Vec::new());
         for (i, (ty, role)) in [
             (ObuType::BufferRemovalTiming, SegRole::BufferRemovalTiming),
             (ObuType::BufferRemovalTiming, SegRole::BufferRemovalTiming),
@@ -358,16 +449,18 @@ mod tests {
             seg.observe(&obu(ObuType::BridgeFrame, 3), BRIDGE, &mut r),
             Some(FrameBoundary::Ambiguous)
         );
-        seg.finish(&mut r);
-        assert!(
-            r.errors()
-                .any(|d| d.rule_id == "frame-unit/buffer-removal-timing-multiplicity"),
-            "{r}"
+        seg.flush(&mut r);
+        assert_eq!(
+            r,
+            [StructureFact {
+                offset: ByteOffset::new(1),
+                kind: StructureKind::RepeatedBufferRemovalTiming
+            }]
         );
     }
     #[test]
     fn different_type_and_commits_pending_ref_update() {
-        let (mut seg, mut r) = (FrameUnitSegmenter::default(), ValidationReport::new());
+        let (mut seg, mut r) = (FrameUnitSegmenter::default(), Vec::new());
         seg.observe(&obu(ObuType::BridgeFrame, 0), BRIDGE, &mut r);
         assert_eq!(
             seg.observe(
@@ -385,7 +478,7 @@ mod tests {
         macro_rules! chk_ref {
             ($($p:expr => $ty:expr, $role:expr, $wb:expr, $wc:expr;)*) => {
                 $(
-                    let (mut p, mut a, mut rep) = (FrameUnitSegmenter::default(), FrameUnitSegmenter::default(), ValidationReport::new());
+                    let (mut p, mut a, mut rep) = (FrameUnitSegmenter::default(), FrameUnitSegmenter::default(), Vec::new());
                     let prior: Option<(ObuType, SegRole)> = $p;
                     if let Some((pty, prole)) = prior { p.observe(&obu(pty, 0), prole, &mut rep); a.observe(&obu(pty, 0), prole, &mut rep); }
                     let next = obu($ty, u64::from(prior.is_some()));

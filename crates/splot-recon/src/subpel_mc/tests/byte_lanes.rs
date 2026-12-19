@@ -24,6 +24,55 @@ fn pat_u8(len: usize, width: usize, kind: usize) -> Vec<u8> {
     }
 }
 
+fn check_area_sad(planes: [&[u8]; 2], stride: usize, offset: usize, size: [usize; 2]) {
+    let [width, height] = size;
+    let mut sad = 0;
+    for row in (0..height).step_by(2) {
+        for i in row * stride..row * stride + width {
+            sad += u32::from(planes[0][i].abs_diff(planes[1][offset + i]));
+        }
+    }
+    let areas = [(planes[0], stride), (&planes[1][offset..], stride)];
+    let got = refinemv_area_sad_with(crate::test_backend(), areas, size);
+    let portable = baseline_simd!(s => search_window::generic::area_sad(s, planes, [0, offset], [stride; 2], size));
+    assert_eq!((got, portable), (Some(sad), sad), "{size:?}");
+    let [first, second] = planes.map(|plane| {
+        let wide = plane.iter().map(|&sample| 4 * u16::from(sample) + 3);
+        wide.collect::<Vec<_>>()
+    });
+    let wide = [&first[..], &second[offset..]];
+    let got = refinemv_area_sad_with(crate::test_backend(), wide.map(|area| (area, stride)), size);
+    let portable =
+        baseline_simd!(s => search_window::generic::area_sad_u16(s, wide, [stride; 2], size));
+    assert_eq!((got, portable), (Some(4 * sad), 4 * sad), "wide {size:?}");
+}
+
+#[test]
+fn area_sad_matches_scalar_and_rejects_missing_samples() {
+    const LEN: usize = 24 * 22;
+    let mut seed = 0x00a2_2429;
+    let mut random = || std::array::from_fn::<_, LEN, _>(|_| crate::lcg_next(&mut seed) as u8);
+    let (a, b) = (random(), random());
+    let edges = pat_u8(LEN, 24, 2);
+    for size in [[12, 12], [20, 12], [12, 20], [20, 20]] {
+        check_area_sad([&a, &b], 24, 27, size);
+        check_area_sad([&edges; 2], 24, 1, size);
+        check_area_sad([&[0; LEN], &[255; LEN]], 24, 0, size);
+        let end = (size[1] - 2) * 24 + size[0].max(16);
+        let sad = |end: usize| {
+            refinemv_area_sad_with(crate::test_backend(), [(&a[..end], 24), (&b, 24)], size)
+        };
+        assert!(sad(end).is_some() && sad(end - 1).is_none());
+    }
+    for size in [[16, 12], [12, 6], [20, 22]] {
+        let areas = [(&a[..], 24), (&b[..], 24)];
+        assert_eq!(
+            refinemv_area_sad_with(crate::test_backend(), areas, size),
+            None
+        );
+    }
+}
+
 #[test]
 fn search_windows_sads_and_bilinear_u8_match_scalar() {
     let (be, rw, rh) = (crate::test_backend(), 72usize, 64usize);
@@ -47,9 +96,9 @@ fn search_windows_sads_and_bilinear_u8_match_scalar() {
             let (mut exp, mut act, mut go) =
                 (vec![0u16; bw * bh], vec![0u8; bw * bh], vec![0u8; bw * bh]);
             put_strided(be, &view, &prm, &mut exp, bw).unwrap();
-            assert!(search_window::subpel_predict_bilinear_search_window_u8(
-                be, &view, &prm, &mut act
-            ));
+            let plane = SearchPlane::new(&view, [rw as i32 - 1, rh as i32 - 1]);
+            let start = [prm.start_x >> 6, prm.start_y >> 6];
+            search_window::bilinear_window_u8(be, &plane, start, [bw, bh], &mut act).unwrap();
             let phs = [ph as u8 % 16, ph as u8 / 16];
             baseline_simd!(s => search_window::generic::window(s, &tex, [10 * rw + 6, rw], [bw, bh], phs, &mut go));
             assert_eq!(go, act);
@@ -59,33 +108,14 @@ fn search_windows_sads_and_bilinear_u8_match_scalar() {
                     .map(|&v| u16::from(v))
                     .eq(exp[..bw * (bh - 1)].iter().copied())
             );
+            let search_size = [bw, bh - 4];
             for allow in [false, true] {
                 let best = super::refinemv_windows::scalar_search(pair, [bw, bh], allow, 0).0;
-                assert_eq!(
-                    refinemv_window::search_bytes(be, pair, [bw, bh - 4], allow),
-                    best
-                );
-                assert_eq!(
-                    baseline_simd!(s => search_window::generic::search(s, pair, [bw, bh - 4], allow)),
-                    best
-                );
+                let native = refinemv_window::search_bytes(be, pair, search_size, allow);
+                let portable = baseline_simd!(s => search_window::generic::search(s, pair, search_size, allow));
+                assert_eq!((native, portable), (best, best));
             }
-            let (sw, sh) = (bw - 4, bh - 4);
-            let tex_ref = tex.as_slice();
-            let sad: u32 = (0..sh)
-                .step_by(2)
-                .flat_map(|row| {
-                    (0..sw).map(move |col| {
-                        u32::from(
-                            tex_ref[row * rw + col].abs_diff(tex_ref[(7 + row) * rw + 3 + col]),
-                        )
-                    })
-                })
-                .sum();
-            assert_eq!(
-                refinemv_area_sad_u8_with(be, [&view; 2], [[0, 0], [3, 7]], [sw, sh]),
-                Some(sad)
-            );
+            check_area_sad([&tex; 2], rw, 7 * rw + 3, [bw - 4, bh - 4]);
         }
         for sz in [[8, 8], [16, 8], [8, 16], [32, 16], [24, 6]] {
             let (st, prm) = (sz[0] + 8, bp(9, 4, (pat * 37) as i32 % 256, sz, 4));
@@ -94,6 +124,37 @@ fn search_windows_sads_and_bilinear_u8_match_scalar() {
             assert!(subpel_predict_bilinear_u8_with(
                 be, &view, &prm, &mut act, st
             ));
+            assert_eq!(act, exp);
+            let phases = search_window::phases(&prm);
+            act.fill(0x5a5a);
+            assert!(bilinear_area_with(
+                be,
+                (&tex[4 * rw + 9..], rw),
+                sz,
+                phases,
+                &mut act,
+                st
+            ));
+            assert_eq!(act, exp);
+            let wide: Vec<u16> = tex.iter().map(|&v| 4 * u16::from(v) + 3).collect();
+            let wide_view = PlaneSlice::from_contiguous(&wide, rw, rh).unwrap();
+            let prm = SubpelPredictParams {
+                bit_depth: BitDepth::Ten,
+                ..prm
+            };
+            put_strided(be, &wide_view, &prm, &mut exp, st).unwrap();
+            let area = &wide[4 * rw + 9..][..=sz[1] * rw + sz[0]];
+            act.fill(0x5a5a);
+            assert!(!bilinear_area_with(
+                be,
+                (&area[1..], rw),
+                sz,
+                phases,
+                &mut act,
+                st
+            ));
+            assert!(act.iter().all(|&v| v == 0x5a5a));
+            assert!(bilinear_area_with(be, (area, rw), sz, phases, &mut act, st));
             assert_eq!(act, exp);
         }
         let bad = SubpelPredictParams {
@@ -380,44 +441,42 @@ fn check_reg<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth) {
         let view = PlaneSlice::from_contiguous(&src, rw, rh).unwrap();
         for flt in FILTERS {
             for sz in [4usize, 8] {
-                for fwd in [-4i16, 8, 16, 20] {
-                    let (st, mut prog) = (4 * sz, CompoundCells::default());
+                for case in 0..12 {
+                    let frame = [None, Some((19, 17)), Some((rw + 1, rh + 1))][case % 3];
+                    let (fwd, st) = ([-4i16, 8, 16, 20][case / 3], 4 * sz);
+                    let mut prog = CompoundCells::default();
                     let (mut want, mut got) =
                         (vec![T::default(); st * st], vec![T::default(); st * st]);
                     for idx in 0..8usize {
                         let (ph, row, col) =
                             ((idx * 37) as i32 % 256, (idx / 4) * sz, (idx % 4) * sz);
                         let pls: [CellPlacement; 2] = [0, 1].map(|ri| {
-                            let (px, py, pv) = (
-                                16 + ri * 3 - (idx as i32 % 5),
-                                14 + ri,
-                                (ph + ri * 73) % 256,
-                            );
-                            let bnd = if idx % 2 == 0 {
-                                [0, 0, 47, 39]
-                            } else {
-                                [px - 2, 12, px + sz as i32 + 2, 15 + sz as i32]
-                            };
-                            (
-                                [(px << 10) + ((pv % 16) << 6), (py << 10) + ((pv / 16) << 6)],
-                                bnd,
-                            )
+                            let (px, py) = (16 + ri * 3 - (idx as i32 % 5), 15 - ri);
+                            let pv = (ph + ri * 73) % 256;
+                            let near = [px - 2, 12, px + sz as i32 + 2, 15 + sz as i32];
+                            let bnd = [[0, 0, 47, 39], near][idx % 2];
+                            let start =
+                                [(px << 10) + ((pv % 16) << 6), (py << 10) + ((pv / 16) << 6)];
+                            (start, bnd)
                         });
-                        let [p0, p1] = pls.map(|([sx, sy], [fx, fy, lx, ly])| {
-                            let bp = SubpelPredictParams {
-                                start_x: sx,
-                                start_y: sy,
-                                first_x: fx,
-                                first_y: fy,
-                                last_x: lx,
-                                last_y: ly,
-                                bit_depth: bd,
-                                ..full_pel_params(flt, sz, sz, 0, 0, rw as i32, rh as i32)
-                            };
+                        let [p0, p1] = pls.map(|(start, bounds)| {
+                            let mut bp = full_pel_params(flt, sz, sz, 0, 0, rw as i32, rh as i32);
+                            bp.bit_depth = bd;
+                            [bp.start_x, bp.start_y] = start;
+                            [bp.first_x, bp.first_y, bp.last_x, bp.last_y] = bounds;
                             reference_subpel_compound(tex, rw, rh, &bp)
                         });
                         for (i, (&p0v, &p1v)) in p0.iter().zip(&p1).enumerate() {
-                            let val = block::blend(p0v, p1v, i32::from(fwd), i32::from(max)) as u16;
+                            let covers = |([sx, sy], _): CellPlacement| {
+                                let x = ((sx >> 10) + (i % sz) as i32) as usize;
+                                let y = ((sy >> 10) + (i / sz) as i32) as usize;
+                                frame.is_none_or(|(fw, fh)| x < fw && y < fh)
+                            };
+                            let [in0, in1] = pls.map(covers);
+                            let first = if in0 || !in1 { p0v } else { p1v };
+                            let second = if in1 || !in0 { p1v } else { p0v };
+                            let val =
+                                block::blend(first, second, i32::from(fwd), i32::from(max)) as u16;
                             want[(row + i / sz) * st + col + i % sz] =
                                 T::try_from_u16(val).unwrap();
                         }
@@ -425,9 +484,9 @@ fn check_reg<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth) {
                     }
                     let m = subpel_compound_cells_with(
                         crate::test_backend(),
-                        [Some((&[view, view], &mut got, st)), None],
+                        [Some(([&view; 2], &mut got, st)), None],
                         flt,
-                        sz,
+                        (sz, frame),
                         &mut prog,
                         (fwd, bd),
                     )[0];
@@ -497,17 +556,12 @@ fn check_byte_lanes() {
                             exp
                         }};
                     }
-                    eq_sink!(0i32, |output| block::Sink::Prep { output, stride: os });
+                    eq_sink!(0i32, |output| block::Sink::Prep { output, stride: bw });
                     eq_sink!(0i16, |output| block::Sink::PrepNarrow {
                         output,
                         stride: os
                     });
                     let put_exp = eq_sink!(7u8, |output| block::Sink::Put { output, stride: os });
-                    eq_sink!(7u16, |output| block::Sink::PutWide {
-                        output,
-                        stride: os,
-                        max: 255
-                    });
                     let (mut da, mut db) = (vec![7u8; os * bh], vec![7u8; os * bh]);
                     eight_bit::put(be, &blk, &mut da, os);
                     assert_eq!(da, put_exp);
@@ -527,22 +581,22 @@ fn check_byte_lanes() {
                         .collect();
                     let pred0_n: Vec<i16> = pred0.iter().map(|&v| v as i16).collect();
                     for fwd in [0, 8, 5, 16] {
-                        let a0 = eq_sink!(9u8, |output| block::Sink::Average {
-                            pred0: &pred0,
+                        let mut a0 = vec![9u8; os * bh];
+                        run(
+                            false,
+                            &mut block::Sink::Average {
+                                pred0: &pred0,
+                                forward: fwd,
+                                output: &mut a0,
+                                stride: os,
+                            },
+                        );
+                        let an = eq_sink!(9u8, |output| block::Sink::AverageNarrow {
+                            pred0: &pred0_n,
                             forward: fwd,
                             output,
                             stride: os
                         });
-                        let mut an = vec![9u8; os * bh];
-                        run(
-                            true,
-                            &mut block::Sink::AverageNarrow {
-                                pred0: &pred0_n,
-                                forward: fwd,
-                                output: &mut an,
-                                stride: os,
-                            },
-                        );
                         assert_eq!(a0, an);
                         let (mut f0, mut f1, mut first, mut ostg) = (
                             vec![3u8; os * bh],

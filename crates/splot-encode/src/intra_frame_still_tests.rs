@@ -39,7 +39,9 @@ fn still_unit(config: &Config, flat: bool) -> (Vec<u8>, Vec<u8>, FrameHeaderCore
         panning_frame(config, 0)
     };
     let plan = crate::gop::plan(0, config.keyint);
-    let mut coded = coder.code_frame(&source, &plan, 150, &[]).unwrap();
+    let mut coded = coder
+        .code_frame(&coder.state, &source, &plan, 150, &[])
+        .unwrap();
     let core = coded.reference.as_ref().unwrap().0.clone();
     coder.commit(&mut coded).unwrap();
     (
@@ -146,10 +148,10 @@ fn avm_decodes_still_pictures_like_splot() {
 #[test]
 fn still_with_256_superblocks_codes_gdf_off_per_block() {
     let mut config = still_config((200, 200), PixelFormat::Yuv420, BitDepth::Eight, 1);
-    config.preset_overrides = vec![
+    config.preset_overrides.extend([
         ("max_block_log2".into(), "8".into()),
         ("sb256_min_height".into(), "64".into()),
-    ];
+    ]);
     let (unit, recon, core) = still_unit(&config, true);
     let coder = IntraFrameCoder::new(&config).unwrap();
     let partition = coder.sequence.partition.unwrap();
@@ -206,7 +208,9 @@ fn still_options_code_or_are_refused() {
         );
     }
     let mut skip_mode = base;
-    skip_mode.preset_overrides = vec![("cdef_on_skip_mode".into(), "1".into())];
+    skip_mode
+        .preset_overrides
+        .extend([("cdef_on_skip_mode".into(), "1".into())]);
     assert!(matches!(
         skip_mode.validate(),
         Err(Error::SinglePictureWith { .. })

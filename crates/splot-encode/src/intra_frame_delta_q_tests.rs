@@ -10,7 +10,7 @@ use super::*;
 /// superblock of `config`: large jumps both ways, zeros, and offsets that
 /// the `delta_q_res` step does not divide.
 pub(super) fn offsets(config: &Config, seed: usize) -> Vec<(i16, i16)> {
-    let mut params = *config.preset.params();
+    let mut params = *crate::test_support::tool_row(config.preset.get());
     for (name, value) in &config.preset_overrides {
         params.set(name, value).unwrap();
     }
@@ -43,7 +43,13 @@ fn delta_q_stream(mut config: Config, threads: usize) -> (Vec<Vec<u8>>, Vec<u8>,
         let plan = crate::gop::plan(u64::from(index), config.keyint);
         let source = panning_frame(&config, index / 2);
         let mut coded = coder
-            .code_frame(&source, &plan, qp, &offsets(&config, index as usize))
+            .code_frame(
+                &coder.state,
+                &source,
+                &plan,
+                qp,
+                &offsets(&config, index as usize),
+            )
             .unwrap();
         let core = &coded.reference.as_ref().unwrap().0;
         present.push(core.delta_q_params.is_some_and(|dq| dq.delta_q_present));
@@ -105,14 +111,16 @@ fn empty_offsets_code_no_delta_q() {
     let coder = IntraFrameCoder::new(&config).unwrap();
     let plan = crate::gop::plan(0, config.keyint);
     let source = panning_frame(&config, 0);
-    let off = coder.code_frame(&source, &plan, 150, &[]).unwrap();
+    let off = coder
+        .code_frame(&coder.state, &source, &plan, 150, &[])
+        .unwrap();
     let on = coder
-        .code_frame(&source, &plan, 150, &offsets(&config, 1))
+        .code_frame(&coder.state, &source, &plan, 150, &offsets(&config, 1))
         .unwrap();
     let mut short = offsets(&config, 1);
     short.pop();
     assert!(matches!(
-        coder.code_frame(&source, &plan, 150, &short),
+        coder.code_frame(&coder.state, &source, &plan, 150, &short),
         Err(Error::Unsupported { .. })
     ));
     let present = |coded: &CodedFrame| {
@@ -333,10 +341,10 @@ fn tuned_wavefront_streams_are_thread_count_invariant() {
 #[test]
 fn sb256_sequences_take_key_frame_offsets_on_the_128_grid() {
     let mut config = config(200, 136, BitDepth::Eight, 9, 0);
-    config.preset_overrides = vec![
+    config.preset_overrides.extend([
         ("max_block_log2".into(), "8".into()),
         ("sb256_min_height".into(), "64".into()),
-    ];
+    ]);
     let (units, recon, tools) = tpl_stream(config, 100, 1);
     assert_same_samples(&decode(&units.concat()), &recon, "sb256");
     assert!(tools.iter().any(|t| t[0]), "{tools:?}");
@@ -412,7 +420,7 @@ fn with_plane_deltas([y, u, v]: [i8; 3]) -> &'static crate::preset::PresetParams
         tip_output: 200,
         df_sub_pu: true,
         tip_explicit_qp: true,
-        ..*Preset::new(9).unwrap().params()
+        ..*crate::test_support::tool_row(9)
     }))
 }
 

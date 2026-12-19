@@ -54,11 +54,11 @@ macro_rules! inline_const_fns {
 }
 pub_structs! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub struct BlockRect { row4: u16, col4: u16, width4: u16, height4: u16 }
+    pub struct BlockRect { row4: u16, col4: u16, tx: TxShape }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct TxShape { width_log2: u8, height_log2: u8 }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub struct PlaneBlock { x: u32, y: u32, width4: u16, height4: u16, tx: TxShape }
+    pub struct PlaneBlock { x: u32, y: u32, tx: TxShape }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) struct NeighbourAvailability {
         has_above: bool, has_left: bool, num_above_right: u16, num_below_left: u16,
@@ -71,16 +71,16 @@ pub_structs! {
     }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct BlockCtx {
-        block: BlockRect, tx: TxShape, chroma_ref: Option<(BlockRect, TxShape)>, frame: FrameTileCtx,
+        block: BlockRect, chroma_ref: Option<BlockRect>, frame: FrameTileCtx,
     }
 }
 impl BlockRect {
     inline_const_fns! {
-        pub(crate) fn new(row4: usize, col4: usize, width4: usize, height4: usize) -> Self => Self { row4: row4 as u16, col4: col4 as u16, width4: width4 as u16, height4: height4 as u16 };
+        pub(crate) fn new(row4: usize, col4: usize, tx: TxShape) -> Self => Self { row4: row4 as u16, col4: col4 as u16, tx };
         pub fn row4(self) -> usize => self.row4 as usize;
         pub fn col4(self) -> usize => self.col4 as usize;
-        pub(crate) fn width4(self) -> usize => self.width4 as usize;
-        pub(crate) fn height4(self) -> usize => self.height4 as usize;
+        pub(crate) fn width4(self) -> usize => self.tx.width4();
+        pub(crate) fn height4(self) -> usize => self.tx.height4();
     }
 }
 impl TxShape {
@@ -125,6 +125,10 @@ impl TxShape {
         pub fn height4(self) -> usize => 1usize << (self.height_log2 - 2);
     }
     #[inline]
+    pub(crate) fn rect_size(self) -> splot_recon::Result<splot_recon::IntraRectBlockSize> {
+        splot_recon::IntraRectBlockSize::new(self.width_log2, self.height_log2)
+    }
+    #[inline]
     pub(crate) const fn subsampled(self, sub_x: u32, sub_y: u32) -> Self {
         let w = self.width_log2.saturating_sub(sub_x as u8);
         let h = self.height_log2.saturating_sub(sub_y as u8);
@@ -138,8 +142,8 @@ impl PlaneBlock {
     inline_const_fns! {
         pub(crate) fn x(self) -> usize => self.x as usize;
         pub(crate) fn y(self) -> usize => self.y as usize;
-        pub fn width4(self) -> usize => self.width4 as usize;
-        pub fn height4(self) -> usize => self.height4 as usize;
+        pub fn width4(self) -> usize => self.tx.width4();
+        pub fn height4(self) -> usize => self.tx.height4();
         pub(crate) fn tx(self) -> TxShape => self.tx;
     }
 }
@@ -172,68 +176,39 @@ impl FrameTileCtx {
         self
     }
     #[inline]
-    pub(crate) fn plane_block(self, block: BlockRect, tx: TxShape, plane: PlaneId) -> PlaneBlock {
+    pub(crate) fn plane_block(self, block: BlockRect, plane: PlaneId) -> PlaneBlock {
         let (sub_x, sub_y) = plane_subsampling(self.chroma, plane);
         PlaneBlock {
             x: (u32::from(block.col4) * 4) >> sub_x,
             y: (u32::from(block.row4) * 4) >> sub_y,
-            width4: (block.width4 >> sub_x).max(1),
-            height4: (block.height4 >> sub_y).max(1),
-            tx: tx.subsampled(sub_x, sub_y),
+            tx: block.tx.subsampled(sub_x, sub_y),
         }
     }
     #[inline]
     pub(crate) fn neighbours(
         self,
-        block: BlockRect,
-        plane_tx: TxShape,
+        (x, y): (u32, u32),
+        tx: TxShape,
         plane: PlaneId,
+        decoded: Option<&crate::bitstream::tile_payload::TileBlockDecodedState>,
     ) -> NeighbourAvailability {
-        let (sub_x, _) = plane_subsampling(self.chroma, plane);
-        let width4 = (block.width4 >> sub_x).max(1) as usize;
-        let above = (self.tile_mi_col_end.saturating_sub(block.col4) >> sub_x) as usize;
-        let (ar, bl) = normalize_intra_corner_counts(
-            plane,
-            plane_tx.width_log2(),
-            plane_tx.height_log2(),
-            above.saturating_sub(width4).min(width4),
-            0,
-        );
+        let (sx, sy) = plane_subsampling(self.chroma, plane);
+        let (ar, bl) = if let Some(state) = decoded {
+            let (x4, y4) = state.transform_origin4(plane.index(), x, y);
+            (
+                state.count_top_right_avail(plane.index(), x4, y4, tx.width4()),
+                state.count_bottom_left_avail(plane.index(), x4, y4, tx.height4()),
+            )
+        } else {
+            let end = (u32::from(self.tile_mi_col_end) * 4) >> sx;
+            let above = (end.saturating_sub(x) >> 2) as usize;
+            (above.saturating_sub(tx.width4()).min(tx.width4()), 0)
+        };
+        let (ar, bl) =
+            normalize_intra_corner_counts(plane, tx.width_log2(), tx.height_log2(), ar, bl);
         NeighbourAvailability::new(
-            block.row4 > self.tile_mi_row_start,
-            block.col4 > self.tile_mi_col_start,
-            ar,
-            bl,
-        )
-    }
-    #[inline]
-    pub(crate) fn neighbours_from_block_decoded(
-        self,
-        block: BlockRect,
-        plane_tx: TxShape,
-        plane: PlaneId,
-        block_decoded: &crate::bitstream::tile_payload::TileBlockDecodedState,
-    ) -> NeighbourAvailability {
-        let (sub_x, sub_y) = plane_subsampling(self.chroma, plane);
-        let sb_mask = block_decoded.sb_size4().saturating_sub(1);
-        let (x4, y4) = (
-            (block.col4() & sb_mask) >> sub_x,
-            (block.row4() & sb_mask) >> sub_y,
-        );
-        let (w4, h4) = (
-            (block.width4() >> sub_x).max(1),
-            (block.height4() >> sub_y).max(1),
-        );
-        let (ar, bl) = normalize_intra_corner_counts(
-            plane,
-            plane_tx.width_log2(),
-            plane_tx.height_log2(),
-            block_decoded.count_top_right_avail(plane.index(), x4, y4, w4),
-            block_decoded.count_bottom_left_avail(plane.index(), x4, y4, h4),
-        );
-        NeighbourAvailability::new(
-            block.row4 > self.tile_mi_row_start,
-            block.col4 > self.tile_mi_col_start,
+            y > (u32::from(self.tile_mi_row_start) * 4) >> sy,
+            x > (u32::from(self.tile_mi_col_start) * 4) >> sx,
             ar,
             bl,
         )
@@ -243,7 +218,6 @@ impl BlockCtx {
     #[cfg(test)]
     pub(crate) const fn new(
         block: BlockRect,
-        tx: TxShape,
         frame_mi_cols: usize,
         frame_mi_rows: usize,
         bit_depth: BitDepth,
@@ -251,19 +225,18 @@ impl BlockCtx {
     ) -> Self {
         Self::from_frame(
             block,
-            tx,
             FrameTileCtx::new(frame_mi_cols, frame_mi_rows, bit_depth, chroma),
         )
     }
     inline_const_fns! {
-        pub(crate) fn from_frame(block: BlockRect, tx: TxShape, frame: FrameTileCtx) -> Self => Self { block, tx, chroma_ref: None, frame };
+        pub(crate) fn from_frame(block: BlockRect, frame: FrameTileCtx) -> Self => Self { block, chroma_ref: None, frame };
         pub(crate) fn block(self) -> BlockRect => self.block;
         pub fn frame(self) -> FrameTileCtx => self.frame;
         pub(crate) fn frame_mi_cols(self) -> usize => self.frame.frame_mi_cols();
         pub(crate) fn frame_mi_rows(self) -> usize => self.frame.frame_mi_rows();
         pub(crate) fn chroma(self) -> ChromaFormatIdc => self.frame.chroma;
-        pub(crate) fn with_chroma_ref(self, block: BlockRect, tx: TxShape) -> Self => Self { chroma_ref: Some((block, tx)), ..self };
-        pub(crate) fn chroma_ref(self) -> Option<(BlockRect, TxShape)> => self.chroma_ref;
+        pub(crate) fn with_chroma_ref(self, block: BlockRect) -> Self => Self { chroma_ref: Some(block), ..self };
+        pub(crate) fn chroma_ref(self) -> Option<BlockRect> => self.chroma_ref;
     }
     #[cfg(test)]
     pub(crate) fn with_tile_bounds(
@@ -277,35 +250,21 @@ impl BlockCtx {
     }
     #[inline]
     pub fn plane_block(self, plane: PlaneId) -> PlaneBlock {
-        let (block, tx) = self.plane_geometry(plane);
-        self.frame.plane_block(block, tx, plane)
+        let block = match plane {
+            PlaneId::Y => self.block,
+            PlaneId::U | PlaneId::V => self.chroma_ref.unwrap_or(self.block),
+        };
+        self.frame.plane_block(block, plane)
     }
     #[cfg(test)]
-    pub(crate) fn neighbours(self, plane: PlaneId) -> NeighbourAvailability {
-        let (block, _) = self.plane_geometry(plane);
-        self.frame
-            .neighbours(block, self.plane_block(plane).tx(), plane)
-    }
-    #[cfg(test)]
-    pub(crate) fn neighbours_from_block_decoded(
+    pub(crate) fn neighbours(
         self,
         plane: PlaneId,
-        block_decoded: &crate::bitstream::tile_payload::TileBlockDecodedState,
+        decoded: Option<&crate::bitstream::tile_payload::TileBlockDecodedState>,
     ) -> NeighbourAvailability {
-        let (block, _) = self.plane_geometry(plane);
-        self.frame.neighbours_from_block_decoded(
-            block,
-            self.plane_block(plane).tx(),
-            plane,
-            block_decoded,
-        )
-    }
-    #[inline]
-    pub(crate) fn plane_geometry(self, plane: PlaneId) -> (BlockRect, TxShape) {
-        match (plane, self.chroma_ref) {
-            (PlaneId::Y, _) | (_, None) => (self.block, self.tx),
-            (PlaneId::U | PlaneId::V, Some(chroma_ref)) => chroma_ref,
-        }
+        let block = self.plane_block(plane);
+        self.frame
+            .neighbours((block.x, block.y), block.tx, plane, decoded)
     }
 }
 #[cfg(test)]

@@ -22,22 +22,17 @@ fn fractional_mv_produces_subpel_phase() {
 }
 
 #[test]
-fn chroma_420_halves_dimensions() {
-    let s = derive_plane_scaling(0, 0, 0, 0, 1, 1, 64, 64, 64, 64);
-    assert_eq!(s.last_x, 31);
-    assert_eq!(s.last_y, 31);
-}
+fn chroma_420_and_scaled_reference_ratios_and_dimensions() {
+    let chroma = derive_plane_scaling(0, 0, 0, 0, 1, 1, 64, 64, 64, 64);
+    assert_eq!((chroma.last_x, chroma.last_y), (31, 31));
 
-#[test]
-fn scaled_reference_uses_spec_ratio_and_independent_axis_steps() {
     let s = derive_plane_scaling(0, 0, 0, 0, 0, 0, 64, 48, 51, 60);
-    assert_eq!(s.scale_x, 20_560);
-    assert_eq!(s.scale_y, 13_107);
-    assert_eq!(s.step_x, 1_285);
-    assert_eq!(s.step_y, 819);
-    assert_eq!(s.start_x, 163);
-    assert_eq!(s.last_x, 63);
-    assert_eq!(s.last_y, 47);
+    assert_eq!(
+        (
+            s.scale_x, s.scale_y, s.step_x, s.step_y, s.start_x, s.last_x, s.last_y
+        ),
+        (20_560, 13_107, 1_285, 819, 163, 63, 47)
+    );
     assert!(s.is_scaled());
 }
 
@@ -82,17 +77,11 @@ fn reference_scale_detection_uses_rounded_spec_scale() {
 }
 
 #[test]
-fn prescaled_sixteenth_pel_mv_matches_ordinary_eighth_pel_mv() {
+fn prescaled_chroma_mv_matches_ordinary_and_rounds_odd_components() {
     let ordinary = derive_plane_scaling(3, 5, -7, 11, 1, 1, 64, 64, 64, 64);
-    let prescaled = ordinary.with_prescaled_mv(3, 5, -14, 22, 1, 1);
-    assert_eq!(ordinary, prescaled);
-}
-
-#[test]
-fn prescaled_chroma_mv_rounds_odd_components() {
-    let ordinary = derive_plane_scaling(3, 5, -7, 11, 1, 1, 64, 64, 64, 64);
-    let prescaled = ordinary.with_prescaled_mv(3, 5, -13, 21, 1, 1);
-    assert_eq!(ordinary, prescaled);
+    for (mv_r, mv_c) in [(-14, 22), (-13, 21)] {
+        assert_eq!(ordinary, ordinary.with_prescaled_mv(3, 5, mv_r, mv_c, 1, 1));
+    }
 }
 
 #[test]

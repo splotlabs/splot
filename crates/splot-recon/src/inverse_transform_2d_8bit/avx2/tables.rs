@@ -29,6 +29,18 @@ const fn pair_kernel<const N: usize, const H: usize>(
     out
 }
 
+const fn diagonal<const N: usize>(scale: i32) -> [[i32; N]; N] {
+    let mut out = [[0; N]; N];
+    let mut i = 0;
+    while i < N {
+        out[i][i] = scale;
+        i += 1;
+    }
+    out
+}
+
+pub(super) static IDENTITY4: [[u32; 4]; 2] = pair_kernel(&diagonal(128), false);
+pub(super) static IDENTITY8: [[u32; 8]; 4] = pair_kernel(&diagonal(181), false);
 pub(super) static DCT4: [[u32; 4]; 2] = pair_kernel(&DCT_KERNEL4, false);
 pub(super) static ADST4: [[u32; 4]; 2] = pair_kernel(&ADST_KERNEL4, false);
 pub(super) static FDST4: [[u32; 4]; 2] = pair_kernel(&FDST_KERNEL4, false);
@@ -43,7 +55,6 @@ pub(super) static FDST16: [[u32; 16]; 8] = pair_kernel(&FDST_KERNEL16, false);
 pub(super) static DDTX16: [[u32; 16]; 8] = pair_kernel(&DDTX_KERNEL16, false);
 pub(super) static FDDT16: [[u32; 16]; 8] = pair_kernel(&DDTX_KERNEL16, true);
 pub(super) static DCT32: [[u32; 32]; 16] = pair_kernel(&DCT_KERNEL32, false);
-pub(super) static DCT8_SPLIT: [[u32; 8]; 4] = split_pair_kernel(&DCT_KERNEL8);
 pub(super) static DCT16_SPLIT: [[u32; 16]; 8] = split_pair_kernel(&DCT_KERNEL16);
 pub(super) static DCT32_EVEN: [[[u32; 8]; 2]; 4] = dct32_even_pairs();
 pub(super) static DCT32_ODD: [[[u32; 8]; 2]; 8] = dct32_odd_pairs();
@@ -200,7 +211,7 @@ pub(super) static ODD8: [[u32; 4]; 2] = odd_pairs(&DCT_KERNEL8);
 pub(super) static ODD16: [[u32; 8]; 4] = odd_pairs(&DCT_KERNEL16);
 pub(super) static ODD32: [[u32; 16]; 8] = odd_pairs(&DCT_KERNEL32);
 
-pub(super) const fn dct_pairs(m: usize) -> [(u8, u8); 16] {
+const fn dct_pairs(m: usize) -> [(u8, u8); 16] {
     let mut out = [(0u8, 1u8); 16];
     let (mut len, mut size) = (1, 2);
     while size < m {
@@ -220,24 +231,59 @@ pub(super) const fn dct_pairs(m: usize) -> [(u8, u8); 16] {
     out
 }
 
-pub(super) static DCT_PAIRS: [[(u8, u8); 16]; 4] =
-    [dct_pairs(4), dct_pairs(8), dct_pairs(16), dct_pairs(32)];
+pub(super) const fn low_indices(h: usize) -> [usize; 3] {
+    [0, h / 4, h / 8]
+}
 
-pub(super) static ADJACENT_PAIRS: [(u8, u8); 16] = {
-    let mut out = [(0u8, 0u8); 16];
-    let mut q = 0;
-    while q < 16 {
-        out[q] = (2 * q as u8, 2 * q as u8 + 1);
-        q += 1;
+const fn low_pairs<const N: usize>(kernel: &[[i32; N]; N]) -> [[u32; 3]; N] {
+    let pairs = dct_pairs(N);
+    let mut weights = [[0; 3]; N];
+    let mut r = 0;
+    while r < N {
+        let mut i = 0;
+        while i < 3 {
+            let (a, b) = pairs[low_indices(N)[i]];
+            weights[r][i] = pack(kernel[a as usize][r], kernel[b as usize][r]);
+            i += 1;
+        }
+        r += 1;
+    }
+    weights
+}
+
+pub(super) static LOW8: [[u32; 3]; 8] = low_pairs(&DCT_KERNEL8);
+pub(super) static LOW16: [[u32; 3]; 16] = low_pairs(&DCT_KERNEL16);
+pub(super) static LOW32: [[u32; 3]; 32] = low_pairs(&DCT_KERNEL32);
+
+pub(super) type RowPairs = [[u8; 3]; 16];
+
+const fn row_pairs(dct: bool) -> [RowPairs; 4] {
+    let mut out = [[[u8::MAX; 3]; 16]; 4];
+    let mut size = 0;
+    while size < out.len() {
+        let half = 2 << size;
+        let pairs = dct_pairs(2 * half);
+        let (mut len, mut i) = (0, 0);
+        while i < 2 * half * half {
+            let q = i % half;
+            let (a, b) = [(2 * q as u8, 2 * q as u8 + 1), pairs[q]][dct as usize];
+            if a as usize == i / half {
+                out[size][len] = [a, b, q as u8];
+                len += 1;
+            }
+            i += 1;
+        }
+        size += 1;
     }
     out
-};
+}
 
-const fn interleave(low_reversed: bool, high_reversed: bool) -> [u8; 32] {
+pub(super) static ROW_PAIRS: [[RowPairs; 4]; 2] = [row_pairs(false), row_pairs(true)];
+
+const fn interleave(reversed: bool) -> [u8; 32] {
     let mut out = [0u8; 32];
     let mut i = 0;
     while i < 32 {
-        let reversed = if i < 16 { low_reversed } else { high_reversed };
         let pair = (i % 16) / 4;
         let sample = if reversed { 3 - pair } else { pair } + 4 * ((i % 4) / 2);
         out[i] = (2 * sample + i % 2) as u8;
@@ -246,6 +292,5 @@ const fn interleave(low_reversed: bool, high_reversed: bool) -> [u8; 32] {
     out
 }
 
-pub(super) static INTERLEAVE: [u8; 32] = interleave(false, false);
-pub(super) static INTERLEAVE_HIGH_REVERSED: [u8; 32] = interleave(false, true);
-pub(super) static INTERLEAVE_REVERSED: [u8; 32] = interleave(true, true);
+pub(super) static INTERLEAVE: [u8; 32] = interleave(false);
+pub(super) static INTERLEAVE_REVERSED: [u8; 32] = interleave(true);

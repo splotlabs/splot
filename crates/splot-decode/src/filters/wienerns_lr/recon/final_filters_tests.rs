@@ -88,7 +88,7 @@ fn populate_sink<T: ReconSample>(
     let mut sink = WienerNsLrReconSink::for_final_filtering(ws, w, h, bd);
     let mut recs = FrameFilterRecords { bru_modes: bru.map(Arc::new), ..Default::default() };
     if lossless {
-        recs.deblock_blocks.push(DeblockBlock { r: 0, c: 0, n4w: 2, n4h: 2, tx: 0, skip: false, lossless: true, qindex: 0, prediction: DeblockPredictionUnit::new(0, 0, 0), sub_pu_size: None });
+        recs.deblock_blocks.push(DeblockBlock { r: 0, c: 0, n4w: 2, n4h: 2, tx: 0, flags: DeblockBlock::flags(Some(false), true), qindex: 0, prediction: DeblockPredictionUnit::new(0, 0), sub_pu_size: None });
     }
     for r in 0..mr {
         for c in 0..mc {
@@ -107,16 +107,17 @@ fn populate_sink<T: ReconSample>(
                     let i = recs.lr_unit_filters.len();
                     let mut coeffs = [0i16; WIENER_NS_CHROMA_COEFFS];
                     (coeffs[0], coeffs[1]) = (5, -3);
-                    recs.lr_unit_filters.push(WienerNsLrUnitFilter { plane, unit_row: ur, unit_col: 0, coeff_count: WIENER_NS_CHROMA_COEFFS, coeffs });
+                    recs.lr_unit_filters.push(WienerNsLrUnitFilter { plane: plane as u8, unit_row: ur as u16, unit_col: 0, coeffs });
                     i
                 });
                 let restoration_type = if plane == 0 && idx % 2 == 1 { LrUnitRestorationType::PcWiener } else { LrUnitRestorationType::WienerNonsep };
                 recs.lr_source_blocks.push(WienerNsLrSourceBlock {
-                    plane, unit_row: ur, unit_col: 0, restoration_type, x: 0, y: sy >> sh, width: w >> sh, height: (ey - sy) >> sh,
-                    tile_mi_row_start: tr0, tile_mi_row_end: tr1, tile_mi_col_end: mc,
-                    luma_start_x: 0, luma_end_x: w - 1, luma_start_y: 0, luma_end_y: h - 1,
-                    luma_stripe_start_y: sy, luma_stripe_end_y: ey - 1, unit_filter_index,
+                    plane: plane as u8, unit_row: ur as u16, unit_col: 0, restoration_type, x: 0, y: sy >> sh, width: w >> sh, height: (ey - sy) >> sh,
+                    tile_mi_row_start: tr0 as u16, tile_mi_row_end: tr1 as u16, tile_mi_col_end: mc as u16,
+                    luma_start_x: 0, luma_end_x: (w - 1) as u16, luma_start_y: 0, luma_end_y: (h - 1) as u16,
+                    luma_stripe_start_y: sy as u16, luma_stripe_end_y: (ey - 1) as u16, unit_filter_index: unit_filter_index.map(|i| i as u32),
                 });
+                if plane != 0 { assert!(lr_unit_coeffs::<WIENER_NS_LUMA_COEFFS>(&recs.lr_unit_filters, recs.lr_source_blocks.last().unwrap()).is_err()); }
             }
         }
     }
@@ -170,8 +171,8 @@ fn inline_mt_restored_bru_and_lr_block_helpers() {
         let run_seam = |deb_seed: u32, ws_seed: u32| {
             let deb = make_ws::<u16>(w, h, BitDepth::Ten, deb_seed).freeze_in_place_clamped().unwrap();
             let mut sink = populate_sink(make_ws::<u16>(w, h, BitDepth::Ten, ws_seed), (w, h), BitDepth::Ten, &seam_core, &tr2, false, None);
-            for b in &mut sink.filter_records.lr_source_blocks {
-                if b.plane != 0 && b.tile_mi_row_start > 0 && b.luma_stripe_start_y == b.tile_mi_row_start * MI_SIZE {
+            for b in &mut sink.fields.filter_records.lr_source_blocks {
+                if b.plane != 0 && b.tile_mi_row_start > 0 && b.luma_stripe_start_y == b.tile_mi_row_start * MI_SIZE as u16 {
                     b.luma_stripe_start_y -= 8;
                 }
             }

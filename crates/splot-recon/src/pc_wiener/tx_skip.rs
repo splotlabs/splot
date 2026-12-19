@@ -9,7 +9,7 @@ use super::{
     PC_WIENER_LEAD, PcWienerClassifyParams, PcWienerTxSkipRun, check_tx_skip_cells, coordinate_add,
     usize_to_isize,
 };
-use crate::{ReconError, Result};
+use crate::Result;
 use splot_core::simd::SimdBackend;
 
 const LANES: usize = 16;
@@ -19,18 +19,15 @@ pub(super) fn sums_stride(cell_cols: usize) -> usize {
     cell_cols.div_ceil(LANES) * LANES
 }
 
-pub(super) fn window_sums<'b, 'g, FT>(
+pub(super) fn window_sums<'b, 'g>(
     backend: SimdBackend,
     params: &PcWienerClassifyParams,
     cell_cols: usize,
     cell_rows: usize,
     split_blocks: bool,
-    tx_skip: &mut FT,
+    tx_skip: &mut dyn FnMut(PcWienerTxSkipRun) -> Result<&'g [u8]>,
     buffer: &'b mut Vec<u8>,
-) -> Result<&'b [u8]>
-where
-    FT: FnMut(PcWienerTxSkipRun) -> Result<&'g [u8]>,
-{
+) -> Result<&'b [u8]> {
     let bound = |value: usize| usize_to_isize(value, "PC-Wiener tx-skip bounds");
     let stride = sums_stride(cell_cols);
     let first = params.x >> 2;
@@ -60,10 +57,7 @@ where
     let total = padded + LANES + (row_count + cell_rows) * stride;
     buffer
         .try_reserve(total.saturating_sub(buffer.len()))
-        .map_err(|_| ReconError::WorkspaceAllocationFailed {
-            plane: crate::PlaneId::Y,
-            context: "PC-Wiener tx-skip sums",
-        })?;
+        .map_err(|_| crate::error::alloc_err(crate::PlaneId::Y, "PC-Wiener tx-skip sums"))?;
     buffer.resize(total, 0);
     let (clipped, rest) = buffer.split_at_mut(padded + LANES);
     let (column_sums, sums) = rest.split_at_mut(row_count * stride);
@@ -79,10 +73,9 @@ where
             len,
         };
         let cells = tx_skip(run)?;
-        let cells = cells.get(..len).ok_or(ReconError::BufferLengthMismatch {
-            expected: len,
-            actual: cells.len(),
-        })?;
+        let cells = cells
+            .get(..len)
+            .ok_or(crate::error::len_err(len, cells.len()))?;
         let exceeds = splot_core::with_simd!(backend, simd => {
             replicate_run(simd, clipped, pre, &cells[..take]);
             column_row(simd, clipped, sums_row, weights, split_blocks.then_some(first))

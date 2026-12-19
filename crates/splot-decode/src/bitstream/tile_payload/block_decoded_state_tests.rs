@@ -32,7 +32,7 @@ fn split_bottom_left_reads_decoded_top_right_sibling() {
     s.clear_superblock(0, 0);
     eqs! { s.count_top_right_avail(0, 0, 8, 8) => 0; }
     s.set_block(0, 0, 0, 8, 8);
-    s.set_luma_transform(32, 0, 8, 8);
+    s.set_transform(0, 32, 0, 8, 8);
     eqs! { s.count_top_right_avail(0, 0, 8, 8) => 8; }
 }
 #[test]
@@ -99,12 +99,18 @@ fn geometry_clear_counts_reset_and_set_leaf() {
             for (r, c, w4, h4) in [(0, 0, 1, 1), (3, 5, 1, 2), (4, 8, 8, 4), (0, 12, 4, 16)] {
                 let mut leaf = TileBlockDecodedState::new(3, sx, sy, SB, 64, 64).unwrap();
                 let mut blks = leaf.clone();
+                let mut transforms = leaf.clone();
                 leaf.set_leaf(planes.clone(), r, c, w4, h4);
                 for p in planes.clone() {
                     let (psx, psy) = blks.subsampling(p);
-                    blks.set_block(p, r, c, (w4 >> psx).max(1), (h4 >> psy).max(1));
+                    let (width, height) = ((w4 >> psx).max(1), (h4 >> psy).max(1));
+                    blks.set_block(p, r, c, width, height);
+                    let plane_x = ((SB + c) * 4) >> psx;
+                    let plane_y = ((SB + r) * 4) >> psy;
+                    transforms.set_transform(p, plane_x as u32, plane_y as u32, width, height);
                 }
                 assert_eq!(leaf, blks);
+                assert_eq!(transforms, blks);
             }
         }
     }

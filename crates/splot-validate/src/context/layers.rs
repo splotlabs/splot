@@ -43,7 +43,7 @@ pub(super) struct LcrAssoc(
 fn lcr_key(x: XId, seq: SeqId, global: bool, id: u8, tag: u8) -> u64 {
     u64::from_le_bytes([x.get(), seq.get(), u8::from(global), id, tag, 0, 0, 0])
 }
-fn seq_tag(x: XId, seq: SeqId) -> u64 {
+pub(super) fn seq_tag(x: XId, seq: SeqId) -> u64 {
     u64::from(x.get()) | (u64::from(seq.get()) << 8)
 }
 
@@ -333,14 +333,14 @@ impl ValidatorContext {
             let (st, bk) = (seq_tag(x, sid), lcr_key(x, sid, is_g, lid, 0));
             if let Some((c, r)) = mlayer_closure_violation(maps.mlayer_map, g.mlayer_dependency_map)
             {
-                check_err!(self.dep_once.entry(st).or_default().insert(("dep_lcr_m", bk, off.get(), 0)) => rep, off, "lcr/mlayer-dependency-missing", "6.8.9"; "activated {scope} layer configuration record {lid} includes embedded layer {c} but not embedded layer {r} for extended layer {xv}, which the activated sequence header {sv}'s MLayerDependencyMap[{c}][{r}] requires");
+                check_err!(self.dep_once.insert((st, "dep_lcr_m", bk, off.get(), 0)) => rep, off, "lcr/mlayer-dependency-missing", "6.8.9"; "activated {scope} layer configuration record {lid} includes embedded layer {c} but not embedded layer {r} for extended layer {xv}, which the activated sequence header {sv}'s MLayerDependencyMap[{c}][{r}] requires");
             }
             for layer in &maps.layers {
                 let m = layer.mlayer_index;
                 if let Some((c, r)) =
                     tlayer_closure_violation(m, layer.tlayer_map, &g.tlayer_dependency_map)
                 {
-                    check_err!(self.dep_once.entry(st).or_default().insert(("dep_lcr_t", bk, off.get(), u64::from(m))) => rep, off, "lcr/tlayer-dependency-missing", "6.8.9"; "activated {scope} layer configuration record {lid} includes temporal layer {c} of embedded layer {m} but not temporal layer {r} for extended layer {xv}, which the activated sequence header {sv}'s TLayerDependencyMap[{m}][{c}][{r}] requires");
+                    check_err!(self.dep_once.insert((st, "dep_lcr_t", bk, off.get(), u64::from(m))) => rep, off, "lcr/tlayer-dependency-missing", "6.8.9"; "activated {scope} layer configuration record {lid} includes temporal layer {c} of embedded layer {m} but not temporal layer {r} for extended layer {xv}, which the activated sequence header {sv}'s TLayerDependencyMap[{m}][{c}][{r}] requires");
                 }
                 for (iw, val, max, dim) in [
                     (true, layer.max_expected_width, hw, "width"),
@@ -474,11 +474,11 @@ impl ValidatorContext {
             sid.get(),
         );
         if let Some((c, r)) = mlayer_closure_violation(e.info.mlayer_map, g.mlayer_dependency_map) {
-            check_err!(deps.entry(st).or_default().insert(("dep_ops_m", ok, off.get(), 0)) => rep, off, "ops/mlayer-dependency-missing", "6.10.7"; "OPS {ops_id} operating point {pi} for extended layer {x} includes embedded layer {c} but not embedded layer {r}, which the activated sequence header {sv}'s MLayerDependencyMap[{c}][{r}] requires");
+            check_err!(deps.insert((st, "dep_ops_m", ok, off.get(), 0)) => rep, off, "ops/mlayer-dependency-missing", "6.10.7"; "OPS {ops_id} operating point {pi} for extended layer {x} includes embedded layer {c} but not embedded layer {r}, which the activated sequence header {sv}'s MLayerDependencyMap[{c}][{r}] requires");
         }
         for &(m, tmask) in &e.info.tlayer_maps {
             if let Some((c, r)) = tlayer_closure_violation(m, tmask, &g.tlayer_dependency_map) {
-                check_err!(deps.entry(st).or_default().insert(("dep_ops_t", ok, off.get(), u64::from(m))) => rep, off, "ops/tlayer-dependency-missing", "6.10.7"; "OPS {ops_id} operating point {pi} for extended layer {x} includes temporal layer {c} of embedded layer {m} but not temporal layer {r}, which the activated sequence header {sv}'s TLayerDependencyMap[{m}][{c}][{r}] requires");
+                check_err!(deps.insert((st, "dep_ops_t", ok, off.get(), u64::from(m))) => rep, off, "ops/tlayer-dependency-missing", "6.10.7"; "OPS {ops_id} operating point {pi} for extended layer {x} includes temporal layer {c} of embedded layer {m} but not temporal layer {r}, which the activated sequence header {sv}'s TLayerDependencyMap[{m}][{c}][{r}] requires");
             }
         }
     }
@@ -620,7 +620,8 @@ impl ValidatorContext {
             .push((payload_fingerprint(obu.payload), obu.offset));
         let (ceilings, _) = compute_substream_ceilings(&msdo);
         if !self.msdo_snaps.iter().any(|s| s.1 == obu.offset) {
-            self.msdo_snaps.push((msdo, obu.offset, self.cvs.tu_index));
+            let snapshot = (msdo, obu.offset, self.cvs.tu_index);
+            push_recent(&mut self.msdo_snaps, 0, snapshot);
         }
         self.msdo_max = Some((ceilings, msdo.multistream_doh_constraint_flag, obu.offset));
         for x in self.confirmed_x.iter() {
@@ -636,27 +637,24 @@ impl ValidatorContext {
         let (c, moff) = (opt_or!(cs[usize::from(x.get())]), *moff);
         let (sid, g) = opt_or!(self.confirmed_activation_for(x));
         let anchor = self
-            .hls
+            .parser
             .sequence(x, sid)
             .and_then(|s| s.offset)
             .unwrap_or(moff);
-        let key = (
-            "msdo_sub",
-            u64::from_le_bytes([
-                x.get(),
-                sid.get(),
-                c.max_profile,
-                c.max_level,
-                c.max_tier,
-                0,
-                0,
-                0,
-            ]),
-            self.cvs.gen_epoch(x),
-            annex_a_fp(&g),
+        let tag = u64::from_le_bytes([
+            x.get(),
+            sid.get(),
+            c.max_profile,
+            c.max_level,
+            c.max_tier,
             0,
-        );
-        if !self.once.insert(key) {
+            0,
+            0,
+        ]);
+        if !self
+            .once
+            .insert(("msdo_sub", tag, self.cvs.gen_epoch(x), annex_a_fp(&g), 0))
+        {
             return;
         }
         check_err!(g.seq_profile_idc.get() > c.max_profile => rep, anchor, "msdo/substream-profile-exceeds-max", "6.6"; "the sequence header activated for sub-stream obu_xlayer_id {} has seq_profile_idc {}, exceeding the MSDO's sub_stream_max_profile {} for that sub-stream (§ 6.6)", x.get(), g.seq_profile_idc.get(), c.max_profile);
@@ -702,7 +700,7 @@ impl ValidatorContext {
                             && !sg.monotonic_output_order_flag
                         {
                             let anchor = self
-                                .hls
+                                .parser
                                 .sequence(x, sid)
                                 .and_then(|s| s.offset)
                                 .unwrap_or(g.1);
@@ -734,11 +732,8 @@ impl ValidatorContext {
         let (_, g) = opt_or!(self.agreement_activation_for(x));
         let flag = g.monotonic_output_order_flag;
         let mut diffs = Vec::new();
-        for (i, act) in self.active_seq.iter().enumerate() {
-            let Ok(xu) = u8::try_from(i) else { continue };
-            let other = XId::from_bits(xu);
-            if act.is_some()
-                && other != x
+        for other in (0..32).map(XId::from_bits) {
+            if other != x
                 && let Some((_, og)) = self.agreement_activation_for(other)
                 && og.monotonic_output_order_flag != flag
             {

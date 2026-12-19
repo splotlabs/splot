@@ -59,7 +59,7 @@ fn kernel_timing_word_interpolation() {
             &format!("subpel.word.predict-staged.{isa}"),
             &format!("subpel.word.compound-u16.{isa}"),
         ],
-        |blk, sk| portable::predict_staged(backend, blk, sk),
+        |blk, sk| crate::subpel_mc::block::portable(backend, blk, sk, None),
         |blks, out, st, stg| {
             portable::compound_u16(backend, blks, i32::from(WEIGHT), MAX, stg, out, st);
         },
@@ -267,7 +267,7 @@ fn register_cell_routes(
     base: &Fixture<'_>,
     input: &[u16],
     mut window: impl FnMut([&PlaneSlice<'_, u16>; 2], &[Window; 2], &mut [u16], usize) -> bool,
-    mut program: impl FnMut(&mut [Option<Plane<'_, '_, u16>>; 2], (usize, usize), &[Cell]) -> Written,
+    mut program: impl FnMut(&mut [Option<Plane<'_, '_, u16>>; 2], &Shape, &[Cell]) -> Written,
 ) {
     const SZ: usize = 8;
     let (flt, pos) = (
@@ -318,10 +318,10 @@ fn register_cell_routes(
         input.iter().flat_map(|v| v.to_le_bytes()).chain(
             cells
                 .iter()
-                .flat_map(|(cp, _)| cp.iter().flat_map(|v| v.to_le_bytes())),
+                .flat_map(|(cp, ..)| cp.iter().flat_map(|v| v.to_le_bytes())),
         ),
     );
-    let key = (usize::from(flt.pass_index(SZ as u32)), SZ);
+    let key = (usize::from(flt.pass_index(SZ as u32)), SZ, None);
     WordCase(
         var,
         "subpel/10/16x8/word-compound-program/two-cells",
@@ -340,8 +340,8 @@ fn register_cell_routes(
         Some(WEIGHT),
         |out, st| {
             program(
-                &mut [Some((&[view; 2], out, st)), None],
-                key,
+                &mut [Some(([&view; 2], out, st)), None],
+                &key,
                 black_box(&cells),
             )
         },

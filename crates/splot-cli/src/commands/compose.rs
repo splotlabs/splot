@@ -164,15 +164,16 @@ impl CompositeOutput {
             .segments
             .iter()
             .fold(0u32, |m, s| m | 1 << s.input_stream_id);
-        let (layer, layer_bit) = (
-            picture.extended_layer_id().get(),
-            1u32 << picture.extended_layer_id().get(),
-        );
+        let layer = picture.extended_layer_id().get();
+        let layer_bit = 1u32 << layer;
         if required & layer_bit == 0 {
             return Ok(());
         }
-        let props = picture.props();
-        let (unit, pts) = (props.user_data, props.pts);
+        let DataProps {
+            user_data: unit,
+            pts,
+            ..
+        } = picture.props();
         self.latest_unit = self.latest_unit.max(unit);
         let oldest = self.latest_unit.saturating_sub(REORDER_WINDOW as u64 - 1);
         ensure!(

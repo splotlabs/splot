@@ -53,7 +53,7 @@ fn region_stream(level: u8, chroma: PixelFormat, threads: usize) -> (Vec<u8>, Ve
     let preset = PresetParams {
         sdp: true,
         extended_sdp: level,
-        ..*config.preset.params()
+        ..*crate::test_support::tool_row(config.preset.get())
     };
     let mut coder = IntraFrameCoder::with_preset(&config, &preset).unwrap();
     assert_eq!(
@@ -118,7 +118,7 @@ fn the_facade_codes_region_type_where_the_decoder_reads_it() {
     let preset = PresetParams {
         sdp: true,
         extended_sdp: 2,
-        ..*config.preset.params()
+        ..*crate::test_support::tool_row(config.preset.get())
     };
     let mut coder = IntraFrameCoder::with_preset(&config, &preset).unwrap();
     let key = crate::gop::plan(0, config.keyint);
@@ -131,13 +131,14 @@ fn the_facade_codes_region_type_where_the_decoder_reads_it() {
     let core = plan
         .header(
             &coder.sequence,
-            &coder.references,
+            &coder.state.references,
             90,
             &FrameFilterParams::default(),
             tools,
         )
         .unwrap();
-    let mut syntax = IntraTileSyntax::new(&coder.sequence, &core, &coder.references, 0).unwrap();
+    let mut syntax =
+        IntraTileSyntax::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
     let mut sink = crate::rd::coeff_rate::RateSink::adapting();
     let root = syntax.superblock_root(0, 0);
     syntax.begin_superblock(root);

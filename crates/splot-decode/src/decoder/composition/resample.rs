@@ -13,7 +13,7 @@ use pic_scale::{
 };
 use splot_core::headers::atlas_segment::{AtlasMultistreamInfo, AtlasMultistreamSegment};
 
-use super::render::{CanvasSample, plane_has_alpha_overlap};
+use super::render::plane_has_alpha_overlap;
 use super::{
     AtlasCompositionError as E, AtlasResamplingFilter, BitDepth, DecodeLimitName, DecodeLimits,
     Geometry, Picture, PictureSamples, PlaneId, PlaneRef, Result, Storage, Workspace,
@@ -66,7 +66,7 @@ impl PlanCache {
         };
     }
 }
-pub(super) trait ResampleSample: CanvasSample {
+pub(super) trait ResampleSample: splot_recon::AtlasSample {
     const DEPTH: BitDepth;
     fn execute_plan(
         cached: &CachedPlan,

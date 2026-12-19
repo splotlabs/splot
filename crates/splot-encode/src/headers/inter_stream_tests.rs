@@ -16,54 +16,7 @@ use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SequenceHeader
 
 /// The § 7.23 slot state after one closed-loop key frame refreshed every slot:
 /// only slot 0 is valid (§ 7.20), with order hint `hint`.
-pub(super) struct Slots {
-    valid: [bool; 8],
-    hints: [u32; 8],
-    widths: [u32; 8],
-    heights: [u32; 8],
-    base_q: [u32; 8],
-    shown: [bool; 8],
-    hidden: [bool; 8],
-    counters: [u32; 8],
-}
-
-impl Slots {
-    pub(super) fn after_key(width: u32, height: u32, hint: u32) -> Self {
-        let mut valid = [false; 8];
-        valid[0] = true;
-        Self {
-            valid,
-            hints: [hint; 8],
-            widths: [width; 8],
-            heights: [height; 8],
-            base_q: [60; 8],
-            shown: [true; 8],
-            hidden: [false; 8],
-            counters: [0; 8],
-        }
-    }
-
-    pub(super) fn view(&self) -> ReferenceHeaderState {
-        use splot_core::headers::frame::{RefSlotFacts, RefSlotState};
-        let mut state = ReferenceHeaderState::empty(8);
-        for i in 0..8 {
-            state.counters[i] = self.counters[i];
-            if self.valid[i] {
-                let mut f = RefSlotFacts::minimal(self.widths[i], self.heights[i], self.hints[i]);
-                f.base_q_idx = self.base_q[i];
-                f.implicit_output_frame = self.hidden[i];
-                f.immediate_output_frame = self.shown[i];
-                f.frame_type = if self.hidden[i] {
-                    FrameType::Inter
-                } else {
-                    FrameType::Key
-                };
-                state.slots[i] = RefSlotState::Valid(f);
-            }
-        }
-        state
-    }
-}
+pub(super) use crate::headers::tests::TestRefSlots as Slots;
 
 fn parse_input<'a>(
     obu_type: ObuType,

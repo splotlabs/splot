@@ -21,16 +21,16 @@ use crate::encoder_syntax::{
 };
 use splot_recon::InterpolationFilter;
 
+use crate::coded_state::IntraCells;
 use crate::hme::FrameMotion;
-use crate::intra_frame::{IntraCells, codable_children};
+use crate::intra_frame::codable_children;
 use crate::intra_frame::{PaddedSource, SourceResidualCoder};
 use crate::kernels::{BlockDims, kernels};
 use crate::motion_search::MotionSearch;
 use crate::preset::PresetParams;
 use crate::rd::coeff_rate::RateSink;
 use crate::rd::partition::{
-    PartitionMemo, PartitionSearch, first_pass_intra_levels, first_pass_levels,
-    search_guided_with_memo,
+    PartitionMemo, PartitionSearch, search_guided_with_memo, select_first_pass_levels,
 };
 use crate::rd::stages::{CandidateClass, StageLimits};
 use crate::rd::{Bits, Lambda, RdCost};
@@ -163,6 +163,8 @@ pub(crate) struct TrialCoder<'a, 'b> {
     pub(crate) reference_intra: Option<&'a IntraCells>,
     /// Whether the last trial coded a nonzero coefficient.
     coded: bool,
+    /// Whether trials estimate the residual (`preset.estimate_residual`).
+    estimate: bool,
     /// The choice of each leaf searched so far, by position and block size:
     /// a partition path that reaches the same block again may code it
     /// (`preset.leaf_reuse`).
@@ -208,6 +210,7 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
             samples: scratch.samples,
             reference_intra: None,
             coded: true,
+            estimate: false,
             leaves: scratch.leaves,
         }
     }
@@ -230,6 +233,9 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         choice: LeafChoice,
         planes: Range<usize>,
     ) -> Result<RdCost> {
+        if self.estimate {
+            return self.estimated_trial(leaf, choice, planes);
+        }
         let mut sink = RateSink::adapting();
         let mut walk = Walk::trial(self.syntax, &mut sink);
         let blocks = walk.write_leaf(leaf, choice, self.coder, planes.clone())?;
@@ -306,14 +312,26 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
     /// deltas of the shortlisted directional modes; then the
     /// `preset.mrl_trials` MRL lines of the [`MRL_MODES`] best directional
     /// modes with the lowest SATD, appended so they displace no line-0 mode.
-    fn luma_shortlist(&mut self, leaf: &LeafBlock) -> Result<Vec<LeafChoice>> {
-        let base = INTRA_MODES.map(|y_mode| IntraModes {
+    /// With a `gate` only the [`GATE_MODES`] are ranked, and the list is empty
+    /// when the lowest SATD exceeds the gate.
+    fn luma_shortlist(&mut self, leaf: &LeafBlock, gate: Option<u64>) -> Result<Vec<LeafChoice>> {
+        let modes: &[IntraMode] = if gate.is_some() {
+            &estimate_search::GATE_MODES
+        } else {
+            &INTRA_MODES
+        };
+        let base = modes.iter().map(|&y_mode| IntraModes {
             y_mode,
             ..IntraModes::DC
         });
         let mut ranked = Vec::with_capacity(INTRA_MODES.len());
         self.rank(leaf, base, LUMA, &mut ranked)?;
         ranked.sort_by_key(|&(satd, _)| satd);
+        if let (Some(gate), Some(&(satd, _))) = (gate, ranked.first())
+            && satd > gate
+        {
+            return Ok(Vec::new());
+        }
         let budget = usize::from(self.preset.intra_modes.at(self.coder.context).max(1));
         let mut directional = [IntraModes::DC; INTRA_MODES.len()];
         let mut dir_len = 0;
@@ -551,6 +569,9 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         modes: IntraModes,
     ) -> Result<Vec<IntraModes>> {
         let with = |uv_mode| IntraModes { uv_mode, ..modes };
+        if self.preset.chroma_fast.at(self.coder.context) {
+            return Ok(self.fast_chroma(leaf, modes));
+        }
         let mut candidates: Vec<IntraModes> = INTRA_MODES
             .map(|mode| with(ChromaMode::Intra(mode)))
             .to_vec();
@@ -1655,20 +1676,14 @@ impl TrialCoder<'_, '_> {
         let Some(motion) = self.motion.filter(|_| !limits.keeps_all()) else {
             return Ok(candidates);
         };
-        let (w, h) = leaf.dimensions()?;
-        let rate_scale = if w.min(h) >= 8 { 8 } else { 4 };
         let mut scored = Vec::with_capacity(candidates.len());
         for choice in &candidates {
             let Some(prediction) = choice.inter else {
                 scored.push(None);
                 continue;
             };
-            scored.push(self.luma_score(leaf, prediction)?.map(|(satd, bits)| {
-                (
-                    candidate_class(prediction),
-                    satd + rate_scale * motion.bits_cost(bits),
-                )
-            }));
+            let cost = self.prediction_cost(leaf, motion, prediction)?;
+            scored.push(cost.map(|cost| (candidate_class(prediction), cost)));
         }
         let keep = limits.survivors(&scored);
         #[cfg(test)]
@@ -1691,18 +1706,9 @@ impl TrialCoder<'_, '_> {
         if let Some(&(_, satd, bits)) = self.scored.iter().find(|(p, ..)| *p == prediction) {
             return Ok(Some((satd, bits)));
         }
-        let Some(blocks) = codable(
-            self.syntax
-                .luma_prediction(leaf, prediction)
-                .map_err(Into::into),
-        )?
-        else {
+        let Some(satd) = self.prediction_satd(leaf, prediction)? else {
             return Ok(None);
         };
-        let mut satd = 0;
-        for (tx, samples) in &blocks {
-            satd += self.coder.source.satd(tx, samples)?;
-        }
         let mut sink = RateSink::adapting();
         self.syntax.price_inter_modes(leaf, prediction, &mut sink)?;
         self.syntax
@@ -1860,14 +1866,19 @@ impl TrialCoder<'_, '_> {
 
     /// The best intra choice of `leaf`: luma modes on luma alone, the winner
     /// against a palette, the winner with FSC, then the luma transform
-    /// partition, then the chroma mode over the coded luma.
+    /// partition, then the chroma mode over the coded luma. `None` when no
+    /// luma mode passes the SATD `gate`.
     fn intra_choice(
         &mut self,
         node: PartitionNode,
         leaf: &LeafBlock,
         start: &SyntaxSnapshot,
-    ) -> Result<LeafChoice> {
-        let luma = self.luma_shortlist(leaf)?;
+        gate: Option<u64>,
+    ) -> Result<Option<LeafChoice>> {
+        let luma = self.luma_shortlist(leaf, gate)?;
+        if luma.is_empty() {
+            return Ok(None);
+        }
         let mut choice = self.best(leaf, luma, LUMA, start)?;
         if self.preset.palette
             && self.syntax.palette_allowed(leaf)
@@ -1942,7 +1953,7 @@ impl TrialCoder<'_, '_> {
             choice = self.best(leaf, chroma, CHROMA, &luma)?;
             self.syntax.restore(start)?;
         }
-        Ok(choice)
+        Ok(Some(choice))
     }
 }
 
@@ -1969,11 +1980,7 @@ pub(crate) fn quadrant_sse(
 }
 
 /// The partition tree of the superblock at `root`, searched with `preset`
-/// at `lambda`. With `preset.pd_window`, a superblock of an inter frame
-/// with lookahead motion `open_loop` searches only the partitions near the
-/// levels of [`first_pass_levels`]; with `preset.fast_partition`, frames
-/// without lookahead motion also guide the search through
-/// [`first_pass_intra_levels`].
+/// at `lambda`, using [`select_first_pass_levels`] for PD0 guidance.
 pub(crate) fn two_pass_partition(
     syntax: &mut IntraTileSyntax,
     coder: &mut SourceResidualCoder<'_>,
@@ -1984,31 +1991,16 @@ pub(crate) fn two_pass_partition(
     if syntax.leaf_segment_forces_globalmv() {
         return crate::segmentation::forced_globalmv_tree(syntax, root, preset);
     }
-    let fast_part = preset.fast_partition.at(coder.context);
-    let levels = if preset.pd_window.at(coder.context) != u8::MAX || fast_part >= 3 {
-        root.dimensions().ok().and_then(|(w, _)| {
-            let depth = u32::from(coder.bit_depth.bits()) - 8;
-            let rect = (root.col4() * 4, root.row4() * 4, w);
-            let inter = motion.and_then(|_| {
-                first_pass_levels(open_loop, rect, (lambda, depth), (preset, coder.context))
-            });
-            inter.or_else(|| {
-                (fast_part > 0)
-                    .then(|| {
-                        let (luma, stride, _, _) = coder.source.luma();
-                        first_pass_intra_levels(
-                            (luma, stride),
-                            rect,
-                            (lambda, depth),
-                            (preset, coder.context),
-                        )
-                    })
-                    .flatten()
-            })
-        })
-    } else {
-        None
-    };
+    let (luma, stride, ..) = coder.source.luma();
+    let levels = select_first_pass_levels(
+        motion.map(|_| open_loop),
+        (luma, stride),
+        root.dimensions()
+            .ok()
+            .map(|(w, _)| (root.col4() * 4, root.row4() * 4, w)),
+        (lambda, u32::from(coder.bit_depth.bits()) - 8),
+        (preset, coder.context),
+    );
     #[cfg(test)]
     PD0_PASSES.set(PD0_PASSES.get() + usize::from(levels.is_some()));
     let mut scratch = core::mem::take(&mut coder.trial_scratch);
@@ -2018,6 +2010,8 @@ pub(crate) fn two_pass_partition(
     let mut memo = core::mem::take(&mut scratch.memo);
     let mut trial = TrialCoder::with_scratch(syntax, coder, preset, lambda, motion, scratch);
     trial.reference_intra = reference_intra;
+    trial.estimate =
+        preset.estimate_residual.at(trial.coder.context) && !trial.syntax.dpcm_allowed();
     let result =
         search_guided_with_memo(&mut trial, root, preset, lambda, levels.as_ref(), &mut memo);
     let mut scratch = trial.into_scratch();
@@ -2406,8 +2400,14 @@ impl TrialCoder<'_, '_> {
         #[cfg(test)]
         INTRA_SKIPPED
             .set(INTRA_SKIPPED.get() + usize::from(self.syntax.intra_allowed(&leaf) && skip_intra));
+        let mut inter_choices = if inter {
+            self.inter_candidates(&leaf)?
+        } else {
+            Vec::new()
+        };
         if self.syntax.intra_allowed(&leaf) && !skip_intra {
-            candidates.push(self.intra_choice(node, &leaf, &start)?);
+            let gate = self.intra_gate(&leaf, &inter_choices)?;
+            candidates.extend(self.intra_choice(node, &leaf, &start, gate)?);
         }
         crate::intrabc::intrabc_choices(
             self.syntax,
@@ -2424,20 +2424,19 @@ impl TrialCoder<'_, '_> {
             &mut candidates,
         )?;
         if inter {
-            let inter = self.inter_candidates(&leaf)?;
             #[cfg(test)]
             if self.preset.compound_types == FORCED_COMPOUND_TYPES
-                && inter
+                && inter_choices
                     .iter()
                     .any(|choice| matches!(choice.inter, Some(InterPrediction::Compound(_))))
                 || FORCE_INTERINTRA.get()
-                    && inter.iter().any(|choice| {
+                    && inter_choices.iter().any(|choice| {
                         matches!(choice.inter, Some(InterPrediction::Single(single)) if single.interintra.is_some())
                     })
             {
                 candidates.clear();
             }
-            candidates.extend(inter);
+            candidates.append(&mut inter_choices);
         }
         #[cfg(test)]
         if FORCE_INTRABC.get() && candidates.iter().any(|choice| choice.intrabc.is_some()) {
@@ -2472,6 +2471,8 @@ pub(crate) use compound_search::choose_opfl_refine_type;
 pub(crate) use compound_search::{
     COMPOUND_DEDUP_REPLACED, SAME_REF_PARTNER_STATS, TYPED_DROPPED, TYPED_REFINED, TYPED_UNITS,
 };
+#[path = "estimate_search.rs"]
+mod estimate_search;
 #[path = "interintra_search.rs"]
 mod interintra_search;
 #[path = "tip_search.rs"]

@@ -12,7 +12,7 @@ use crate::KernelSelection;
 use crate::intra_dc_math::{
     IntraLaneSample, validate_intra_edge_samples, validate_output_shape, validate_sample_type,
 };
-use crate::{BitDepth, IntraRectBlockSize, ReconError, ReconSample, Result};
+use crate::{BitDepth, IntraRectBlockSize, ReconSample, Result};
 
 /// Caller-provided prepared edge samples for AV2 §7.13.2.2 basic prediction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -111,10 +111,7 @@ pub fn predict_intra_paeth_rect_into_with<T: ReconSample>(
     let tl = edges.top_left.to_u16();
     dispatch!(u16_slice, u16_slice_mut, tl);
     dispatch!(u8_slice, u8_slice_mut, tl);
-    Err(ReconError::SampleTypeUnsupportedBitDepth {
-        sample_type: T::TYPE_NAME,
-        bit_depth,
-    })
+    Err(crate::error::bad_depth::<T>(bit_depth))
 }
 
 #[inline]
@@ -225,6 +222,7 @@ mod wide_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ReconError;
     use BitDepth::{Eight as B8, Ten as B10};
 
     pub(super) fn predict_paeth_sample<T: ReconSample>(lt: T, ab: T, tl: T) -> T {

@@ -2,17 +2,14 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
-use crate::write::test_bits::Bits;
-use splot_core::bitio::BitReader;
+use crate::write::test_bits::{Bits, reader_at_zero};
+use crate::write::test_support::assert_write_roundtrip;
 use splot_core::hls::parse_multi_frame_header;
-use splot_core::span::ByteOffset;
 fn parse(bytes: &[u8]) -> MultiFrameHeader {
-    parse_multi_frame_header(&mut BitReader::new(bytes, ByteOffset::new(0))).unwrap()
+    parse_multi_frame_header(&mut reader_at_zero(bytes)).unwrap()
 }
 fn round_trip(mfh: &MultiFrameHeader) {
-    let mut w = BitWriter::new();
-    write_multi_frame_header(&mut w, mfh).unwrap();
-    assert_eq!(&parse(&w.into_bytes()), mfh);
+    assert_write_roundtrip(mfh, write_multi_frame_header, parse_multi_frame_header);
 }
 #[test]
 fn multi_frame_header_round_trips_and_rejects() {

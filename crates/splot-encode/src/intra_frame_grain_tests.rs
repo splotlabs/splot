@@ -64,7 +64,9 @@ fn grain_stream(
             )
             .unwrap();
         }
-        let mut coded = coder.code_frame(&source, &plan, 120, &[]).unwrap();
+        let mut coded = coder
+            .code_frame(&coder.state, &source, &plan, 120, &[])
+            .unwrap();
         let frame = &coded.reference.as_ref().unwrap().1;
         let planes = if on {
             let seed = crate::gop::coded_grain_seed(plan.frame_index);
@@ -251,19 +253,15 @@ pub(super) fn grain_updates(
 /// The visible samples of `pictures` as the decoder's raw output.
 pub(super) fn picture_bytes(pictures: &[Picture]) -> Vec<u8> {
     let mut out = Vec::new();
-    for picture in pictures {
-        for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
-            match picture.plane(plane) {
-                Some(PictureSamples::Eight(plane)) => {
-                    plane
-                        .visible_rows()
-                        .for_each(|row| out.extend_from_slice(row));
-                }
-                Some(PictureSamples::Ten(plane)) => plane
-                    .visible_rows()
-                    .flatten()
-                    .for_each(|sample| out.extend_from_slice(&sample.to_le_bytes())),
-                None => {}
+    for plane in pictures.iter().flat_map(|picture| {
+        [PlaneId::Y, PlaneId::U, PlaneId::V]
+            .into_iter()
+            .filter_map(|id| picture.plane(id))
+    }) {
+        match plane {
+            PictureSamples::Eight(p) => p.visible_rows().for_each(|row| out.extend_from_slice(row)),
+            PictureSamples::Ten(p) => {
+                out.extend(p.visible_rows().flatten().flat_map(|s| s.to_le_bytes()));
             }
         }
     }

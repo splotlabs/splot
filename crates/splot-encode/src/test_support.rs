@@ -6,11 +6,12 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::encoder::{CodedFrame, FrameCoder};
 use crate::gop::{GopFrame, GopPlanner, GopStep};
 use crate::intra_frame::IntraFrameCoder;
+use crate::preset::{PRESETS, PresetParams};
 use crate::{Config, Encoder, Packet, PixelFormat, Preset, RateControlMode, SourceFrame};
 use crate::{Result, grain};
 use splot_core::headers::frame::FrameSize;
@@ -18,6 +19,74 @@ use splot_core::types::{ExtendedLayerId, ObuType};
 use splot_decode::{DecodeContext, DecodeOptions, DecodeRuntimeConfig, OperatingPointSelection};
 use splot_parallel::ThreadCount;
 use splot_recon::BitDepth;
+
+/// Values of presets 6 to 10 that keep the tools and searches those rows give
+/// up for speed, so that a test of one tool can start from a fast row.
+const TOOL_ROWS: [(&str, [&str; 5]); 27] = [
+    (
+        "min_block_log2",
+        ["2,3,3,3", "3", "3", "3,3,4,4", "3,4,4,4"],
+    ),
+    ("max_block_log2", ["7", "6", "6", "6", "6"]),
+    (
+        "pd_window",
+        ["3,2,1,2", "2,2,1,2", "2,2,1,2", "2,2,1,2", "1"],
+    ),
+    ("hme_depth_floor", ["0"; 5]),
+    ("intra_gate", ["255"; 5]),
+    ("chroma_fast", ["false"; 5]),
+    ("estimate_residual", ["false"; 5]),
+    (
+        "intra_modes",
+        ["6,3,3,2", "5,3,3,2", "4,3,3,2", "3,3,3,2", "2,1,1,1"],
+    ),
+    ("tcq", ["true,true,false,false"; 5]),
+    (
+        "tx_partition_search",
+        ["true", "true", "false", "false", "false"],
+    ),
+    ("hme_range", ["8"; 5]),
+    ("me_range", ["8", "8", "6", "4", "4"]),
+    ("hme_ref_prune", ["0"; 5]),
+    ("tip", ["1"; 5]),
+    ("opfl", ["true"; 5]),
+    ("tip_refinemv", ["true"; 5]),
+    ("compound_types", ["1", "1", "1", "0", "0"]),
+    ("fast_filter_search", ["0"; 5]),
+    ("ccso_candidates", ["4", "2", "2", "1", "1"]),
+    ("wiener_ns", ["2", "1", "1", "1", "1"]),
+    ("wiener_ns_chroma", ["2", "1", "1", "1", "1"]),
+    ("gdf_candidates", ["16", "16", "16", "16", "4"]),
+    ("cdef_strengths", ["8"; 5]),
+    ("reference_layers", ["255"; 5]),
+    ("tf_frames", ["4,0,0,0"; 5]),
+    ("light_leaf", ["255", "255", "255", "255", "2"]),
+    ("skip_early_breakout", ["0"; 5]),
+];
+
+/// The [`TOOL_ROWS`] overrides of `preset`.
+pub(crate) fn tool_overrides(preset: u8) -> Vec<(String, String)> {
+    let Some(column) = usize::from(preset).checked_sub(6) else {
+        return Vec::new();
+    };
+    TOOL_ROWS
+        .map(|(field, values)| (field.to_owned(), values[column].to_owned()))
+        .to_vec()
+}
+
+/// The row of `preset` with its [`tool_overrides`].
+pub(crate) fn tool_row(preset: u8) -> &'static PresetParams {
+    static ROWS: LazyLock<[PresetParams; 11]> = LazyLock::new(|| {
+        core::array::from_fn(|preset| {
+            let mut row = PRESETS[preset];
+            for (field, value) in tool_overrides(preset as u8) {
+                row.set(&field, &value).unwrap();
+            }
+            row
+        })
+    });
+    &ROWS[usize::from(preset)]
+}
 
 pub(crate) fn encode_units(
     config: &Config,
@@ -174,6 +243,31 @@ pub(crate) fn encode_base_layer(
     (units, base)
 }
 
+/// Deterministic wave pattern source frame for encoder integration tests.
+pub(crate) fn wave_pattern_source(cfg: &Config, index: u32, seed: u32) -> SourceFrame {
+    let max = cfg.bit_depth.max_sample() as f64;
+    let sizes = cfg.plane_sizes().unwrap();
+    let shift = f64::from(index) * 3.0 + f64::from(seed) * 7.0;
+    let planes = core::array::from_fn(|plane| {
+        let Some(&size) = sizes.get(plane) else {
+            return Vec::new();
+        };
+        let (w, h) = (size.width() as f64, size.height() as f64);
+        (0..size.height())
+            .flat_map(|y| (0..size.width()).map(move |x| (x as f64, y as f64)))
+            .map(|(x, y)| {
+                let u = (x + shift) / w;
+                let v = (y + shift * 0.5 + f64::from(seed)) / h;
+                let wave = 0.5
+                    + 0.25 * (u * core::f64::consts::TAU + plane as f64).sin()
+                    + 0.15 * (v * (1.5 * core::f64::consts::TAU) + f64::from(index) * 0.2).cos();
+                (wave.clamp(0.05, 0.95) * max).round() as u16
+            })
+            .collect()
+    });
+    SourceFrame::new(cfg, u64::from(index), planes).unwrap()
+}
+
 /// Rich moving test pattern so inter prediction, motion search, and all loop filters engage.
 pub(crate) fn moving_frames(config: &Config, count: usize) -> Vec<SourceFrame> {
     let sizes = config.plane_sizes().unwrap();
@@ -280,7 +374,8 @@ pub(crate) fn all_filters_config(
     config.preset = Preset::new(9).unwrap();
     config.rate_control = RateControlMode::ConstantQp { qp: 100 };
     config.resize_schedule = schedule;
-    config.preset_overrides = vec![
+    config.preset_overrides = tool_overrides(9);
+    config.preset_overrides.extend([
         ("mini_gop_size".to_owned(), "1".to_owned()),
         ("bitrate_mini_gop_size".to_owned(), "1".to_owned()),
         ("loop_filter_search".to_owned(), "1".to_owned()),
@@ -293,7 +388,7 @@ pub(crate) fn all_filters_config(
         ("mv_prediction".to_owned(), "true".to_owned()),
         ("compound_candidates".to_owned(), "2".to_owned()),
         ("warp".to_owned(), "1".to_owned()),
-    ];
+    ]);
     config
 }
 
@@ -613,6 +708,10 @@ pub(crate) fn refs_for(
 pub(crate) struct Rng(pub(crate) u64);
 
 impl Rng {
+    pub(crate) const fn new(seed: u64) -> Self {
+        Self((seed << 1) | 1)
+    }
+
     pub(crate) fn below(&mut self, n: u64) -> u64 {
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;

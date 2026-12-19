@@ -22,7 +22,7 @@ and `.github/copilot-instructions.md` point here.
 
 ## Project and Crate Boundaries
 
-`splot` is a Rust AV2 toolkit (stable Rust 1.100.0, edition 2024, resolver 3;
+`splot` is a Rust AV2 toolkit (stable Rust 1.100.1, edition 2024, resolver 3;
 fuzzing uses nightly). Before editing a crate that has its own `AGENTS.md`,
 read that file in addition to this one:
 
@@ -31,7 +31,8 @@ read that file in addition to this one:
 | `crates/splot-core` | AV2 syntax, parsers, canonical HLS/DPB state -> `splot-tables` | [AGENTS.md](crates/splot-core/AGENTS.md) |
 | `crates/splot-recon` | Padded frame storage, `PlaneSlice`/`PlaneMut`, SIMD kernels -> `core`, `tables` | [AGENTS.md](crates/splot-recon/AGENTS.md) |
 | `crates/splot-decode` | Planning, tile decode, rolling SB-row pipeline -> `core`, `parallel`, `recon` | [AGENTS.md](crates/splot-decode/AGENTS.md) |
-| `crates/splot-validate` | Parser-driven conformance diagnostics -> `splot-core` | [AGENTS.md](crates/splot-validate/AGENTS.md) |
+| `crates/splot-parser` | Temporal unit framing, OBU payload facts and frame units for external consumers -> `core` | [AGENTS.md](crates/splot-parser/AGENTS.md) |
+| `crates/splot-validate` | Parser-driven conformance diagnostics -> `core`, `parser` | [AGENTS.md](crates/splot-validate/AGENTS.md) |
 | `crates/splot-parallel` | Sole approved concurrency runtime (`WorkerPool`, `RowScheduler`) | no `splot-*` deps |
 | `crates/splot-tables` | Generated AV2 § 9 tables | dependency-free |
 | `crates/splot-encode` | Encoder API, Y4M input, IVF writer -> `core`, `parallel`, `recon`, `decode` | read `THIRD-PARTY-NOTICES.md` |
@@ -59,14 +60,14 @@ read that file in addition to this one:
 - **No cosmetic line-packing macros**: use macros or tables only to remove real
   AST duplication across types/lanes, never wrapper macros that obscure control
   flow just to compress line counts.
-- **Ratchet budgets autonomously**: `cargo xtask check-duplication` and
-  `cargo xtask check-source-lines` enforce duplication, per-crate LOC, and
-  structural budgets in CI. Lower `tools/*/budget.toml` ceilings whenever code
-  shrinks, never raise `max_deletable_lines = 0`, and never raise a LOC ceiling
-  for refactors, bug fixes, or scaffolding — simplify the touched crate first,
-  and only update `tools/loc/budget.toml` when genuine net-new capability or
-  required regression coverage still needs lines (explain the delta in the PR
-  summary; no human sign-off pause).
+- **Line counts do not grow silently**: `check-source-lines`,
+  `check-comment-density`, and `check-doc-budget` gate per-crate LOC,
+  implementation comments, and manual markdown on the merge base, so no count is
+  stored. Never accept growth for refactors, bug fixes, or scaffolding —
+  simplify the touched crate first. When genuine net-new capability or required
+  regression coverage still needs lines, a commit carries the trailer the check
+  names, `Loc-Accept: <unit> +N <reason>` (no human sign-off pause; comment
+  growth needs maintainer approval). Never raise `max_deletable_lines = 0`.
 
 ## Before Editing
 

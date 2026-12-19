@@ -106,6 +106,7 @@ test_fns! {
         }
         assert!(InterReconScratchPool::<u16>::default().with_scratch(0, |_| ()).is_err());
         assert!(!core::mem::needs_drop::<LeafSlot>());
+        assert!(size_of::<ReconRowEntry>() <= 24);
         assert!(size_of::<PendingIntrabcBlock>() <= size_of::<deferred_recon::InterReconCommand>().max(size_of::<intrabc::IntrabcReconCommand>()));
     }
 

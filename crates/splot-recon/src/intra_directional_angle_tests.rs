@@ -93,12 +93,9 @@ fn one_sided_and_middle_bilinear_and_idif_match_oracle() {
                 if mrl == 2 && (bw > 16 || bh > 16) {
                     continue;
                 }
-                let ie = fill_edge(
-                    bw + bh + 4 + 2 * mrl,
-                    bd.max_sample(),
-                    (kind + mrl) % 4,
-                    &mut seed,
-                );
+                let (len, kind) = (bw + bh + 2 + 2 * mrl, (kind + mrl) % 4);
+                let mut ie = fill_edge(len, bd.max_sample(), kind, &mut seed);
+                ie.extend([ie[len - 1]; 2]);
                 let ed = if ang.uses_above_edge() {
                     OneIe::above(&ie)
                 } else {

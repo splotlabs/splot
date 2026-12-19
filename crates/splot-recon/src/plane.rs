@@ -5,13 +5,11 @@
 #![allow(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 
 use crate::error::{len_err, ovf};
-use crate::{
-    PlaneBuf, PlaneRect, PlaneRefRows, PlaneSize, PlaneSlice, ReconError, ReconSample, Result,
-};
+use crate::{PlaneBuf, PlaneRect, PlaneRefRows, PlaneSize, PlaneSlice, ReconSample, Result};
 use core::mem;
 
 /// Padded sample border allocated on all four sides of full decoded/reference planes.
-pub const PLANE_BORDER: usize = 64;
+pub const PLANE_BORDER: usize = 16;
 
 /// Immutable owned decoded plane with explicit storage and visible geometry.
 #[derive(Debug, Eq, PartialEq)]
@@ -50,14 +48,16 @@ impl<T: ReconSample> Plane<T> {
             .height()
             .checked_add(2 * border)
             .ok_or(ovf("plane padded height"))?;
+        let lead = border.wrapping_neg() % (crate::PLANE_ALIGNMENT / mem::size_of::<T>());
         let req = stride
             .checked_mul(rows)
+            .and_then(|t| t.checked_add(lead))
             .ok_or(ovf("plane required sample count"))?;
         req.checked_mul(mem::size_of::<T>())
             .ok_or(ovf("plane allocation byte count"))?;
         let origin = border
             .checked_mul(stride)
-            .and_then(|t| t.checked_add(border))
+            .and_then(|t| t.checked_add(lead + border))
             .ok_or(ovf("plane coded origin"))?;
         Ok((req, origin))
     }
@@ -75,10 +75,7 @@ impl<T: ReconSample> Plane<T> {
                 .checked_add(2 * b)
                 .ok_or(ovf("plane minimum stride"))?
         {
-            return Err(ReconError::StrideTooSmall {
-                stride_samples: stride,
-                storage_width: st.width(),
-            });
+            return Err(crate::error::stride_err(stride, st.width()));
         }
         vis.ensure_within(st)?;
         let (req, exp_origin) = Self::padded_geometry(st, stride, b)?;
@@ -126,56 +123,45 @@ impl<T: ReconSample> Plane<T> {
 }
 
 /// Extends padded borders for coded rows `start_row..end_row` within a contiguous backing slice.
-#[expect(clippy::too_many_arguments)]
 pub fn extend_plane_borders_slice<T: ReconSample>(
     backing: &mut [T],
     first_row: usize,
     stride: usize,
     wid: usize,
     hgt: usize,
-    border: usize,
     start_row: usize,
     end_row: usize,
 ) {
-    let right_start = border + wid;
-    if border == 0
-        || wid == 0
-        || hgt == 0
-        || start_row >= end_row
-        || end_row > hgt
-        || right_start > stride
-    {
+    let right_start = PLANE_BORDER + wid;
+    if wid == 0 || start_row >= end_row || end_row > hgt || right_start + PLANE_BORDER > stride {
         return;
     }
-    let Some(off) = (border + start_row)
+    let Some(off) = (PLANE_BORDER + start_row)
         .checked_sub(first_row)
         .and_then(|r| r.checked_mul(stride))
     else {
         return;
     };
-    let right_end = (right_start + border).min(stride);
     let Some(coded) = backing.get_mut(off..off + (end_row - start_row) * stride) else {
         return;
     };
     for row in coded.chunks_exact_mut(stride) {
-        let (left, right) = (row[border], row[right_start - 1]);
-        row[..border].fill(left);
-        row[right_start..right_end].fill(right);
+        let (left, right) = (row[PLANE_BORDER], row[right_start - 1]);
+        row[..PLANE_BORDER].fill(left);
+        let (near, far) = row[right_start..].split_at_mut(PLANE_BORDER);
+        near.fill(right);
+        if !far.is_empty() {
+            far.fill(right);
+        }
     }
     if start_row == 0 && first_row == 0 {
-        replicate_border_rows(backing, border * stride, 0, border, stride);
+        replicate_border_rows(backing, PLANE_BORDER * stride, 0, PLANE_BORDER, stride);
     }
     if end_row == hgt
-        && let Some(src_row) = (border + hgt - 1).checked_sub(first_row)
+        && let Some(src_row) = (PLANE_BORDER + hgt - 1).checked_sub(first_row)
     {
         let (src, dst0) = (src_row * stride, (src_row + 1) * stride);
-        replicate_border_rows(
-            backing,
-            src,
-            dst0,
-            border.min(backing.len().saturating_sub(dst0) / stride),
-            stride,
-        );
+        replicate_border_rows(backing, src, dst0, PLANE_BORDER, stride);
     }
 }
 
@@ -186,23 +172,17 @@ fn replicate_border_rows<T: Copy>(
     rows: usize,
     stride: usize,
 ) {
-    if rows == 0 || src + stride > backing.len() || dst0 + rows * stride > backing.len() {
-        return;
-    }
-    // splot-copy-ok: seed padded border row from coded edge row
-    backing.copy_within(src..src + stride, dst0);
-    let mut filled = 1;
-    while filled < rows {
-        let chunk = filled.min(rows - filled) * stride;
-        // splot-copy-ok: doubling replication into 64-sample padded border
-        backing.copy_within(dst0..dst0 + chunk, dst0 + filled * stride);
-        filled += filled;
+    let end = backing.len().min(dst0 + rows * stride);
+    for dst_end in (dst0 + stride..=end).step_by(stride) {
+        // splot-copy-ok: replicate the coded edge row into the padded border
+        backing.copy_within(src..src + stride, dst_end - stride);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ReconError;
     #[test]
     fn plane_validates_geometry_and_iterates_visible_rows() {
         let (sz, vis) = (

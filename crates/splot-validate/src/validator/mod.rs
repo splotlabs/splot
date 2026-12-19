@@ -13,7 +13,9 @@ use crate::checks::{payload_parse_error_diagnostic, syntax_error_diagnostic};
 use crate::diagnostic::{Diagnostic, Severity, ValidationReport};
 use crate::options::ValidationOptions;
 
+mod session;
 pub(crate) mod streaming;
+pub use session::{SessionError, ValidationSession};
 pub use streaming::StreamValidateError;
 #[cfg(test)]
 mod tests;
@@ -38,6 +40,14 @@ pub struct DiagnosticCounts {
     pub warnings: usize,
     /// Number of informational findings.
     pub info: usize,
+}
+
+impl DiagnosticCounts {
+    /// [`Validator::is_acceptable`] for a report with these counts.
+    #[must_use]
+    pub const fn is_acceptable(self, strict: bool) -> bool {
+        self.errors == 0 && !(strict && self.warnings != 0)
+    }
 }
 
 /// Why streaming validation stopped.

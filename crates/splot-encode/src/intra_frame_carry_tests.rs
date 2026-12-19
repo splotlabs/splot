@@ -52,7 +52,9 @@ pub(super) fn planned_stream_frames(
             match step {
                 GopStep::Code(plan) => {
                     let source = frame(config, plan.display_index as u32);
-                    let mut coded = coder.code_frame(&source, &plan, qp, &[]).unwrap();
+                    let mut coded = coder
+                        .code_frame(&coder.state, &source, &plan, qp, &[])
+                        .unwrap();
                     cores.push(
                         coded
                             .tip_output
@@ -96,7 +98,7 @@ pub(super) fn planned_stream_frames(
 #[test]
 fn inter_frames_start_from_the_primary_reference_cdfs() {
     let config = config(72, 24, BitDepth::Ten, 9, 110);
-    let on = Preset::new(9).unwrap().params();
+    let on = crate::test_support::tool_row(9);
     let off: &'static PresetParams = Box::leak(Box::new(PresetParams {
         cdf_carry: false,
         ..*on
@@ -175,7 +177,7 @@ fn avm_decodes_tiled_mini_gops_like_splot() {
 /// all off and codes the same bytes on 1, 2 and 8 threads.
 #[test]
 fn cdf_control_streams_decode_alike_on_any_thread_count() {
-    let base = *Preset::new(9).unwrap().params();
+    let base = *crate::test_support::tool_row(9);
     let stream = |preset: PresetParams, threads: usize| {
         let preset: &'static PresetParams = Box::leak(Box::new(preset));
         let mut config = config(136, 136, BitDepth::Eight, 9, 150);
@@ -252,7 +254,7 @@ fn cdf_control_streams_decode_alike_on_any_thread_count() {
 /// decodes to it, and multiple threads write the same bytes.
 #[test]
 fn chosen_primary_references_keep_the_recon_on_any_thread_count() {
-    let base = *Preset::new(9).unwrap().params();
+    let base = *crate::test_support::tool_row(9);
     let stream = |preset: PresetParams, threads: usize| {
         let preset: &'static PresetParams = Box::leak(Box::new(preset));
         let mut config = config(136, 72, BitDepth::Eight, 9, 150);
@@ -339,7 +341,7 @@ fn sequence_tile_info_streams_decode_alike_on_any_thread_count() {
 /// encoder recon with the same bytes on any thread count.
 #[test]
 fn explicit_reference_map_streams_decode_alike_on_any_thread_count() {
-    let base = *Preset::new(9).unwrap().params();
+    let base = *crate::test_support::tool_row(9);
     let mut most = 0;
     for explicit_refs in [1, 2, 3, 8] {
         let stream = |threads: usize| {
@@ -377,7 +379,9 @@ fn explicit_reference_map_streams_decode_alike_on_any_thread_count() {
 fn explicit_slot_count_streams_decode_alike_on_any_thread_count() {
     let stream = |slots: u8, threads: usize| {
         let mut config = config(72, 40, BitDepth::Eight, 9, 150);
-        config.preset_overrides = vec![("num_ref_frames".to_owned(), slots.to_string())];
+        config
+            .preset_overrides
+            .extend([("num_ref_frames".to_owned(), slots.to_string())]);
         config.threads = splot_parallel::ThreadCount::from(threads);
         encode_frames(&config, (0..18).map(|index| panning_frame(&config, index)))
     };
@@ -390,7 +394,9 @@ fn explicit_slot_count_streams_decode_alike_on_any_thread_count() {
         }
     }
     let mut config = config(72, 40, BitDepth::Eight, 9, 150);
-    config.preset_overrides = vec![("num_ref_frames".to_owned(), "2".to_owned())];
+    config
+        .preset_overrides
+        .extend([("num_ref_frames".to_owned(), "2".to_owned())]);
     assert!(config.validate().is_err());
 }
 
@@ -438,7 +444,7 @@ fn intra_only_stream(
 ) -> (Vec<u8>, Vec<u8>, Vec<FrameHeaderCore>) {
     let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
         intra_only: 1,
-        ..*Preset::new(9).unwrap().params()
+        ..*crate::test_support::tool_row(9)
     }));
     let mut config = config(72, 40, BitDepth::Eight, 9, 150);
     config.chroma = chroma;
@@ -457,7 +463,9 @@ fn rate_controlled_intra_only_streams_decode_to_the_encoder_recon() {
     ] {
         let mut config = config(72, 40, BitDepth::Eight, 9, 150);
         config.rate_control = mode;
-        config.preset_overrides = vec![("intra_only".to_owned(), "1".to_owned())];
+        config
+            .preset_overrides
+            .extend([("intra_only".to_owned(), "1".to_owned())]);
         let (units, expected) =
             encode_frames(&config, (0..18).map(|index| panning_frame(&config, index)));
         assert_same_samples(&decode(&units.concat()), &expected, &format!("{mode:?}"));
@@ -482,7 +490,9 @@ fn avm_decodes_intra_only_streams_like_splot() {
 /// `implicit_output` on `threads`, and the encoder recon in display order.
 fn implicit_output_stream(frames: u32, threads: usize) -> (Config, Vec<Packet>, Vec<u8>) {
     let mut config = config(72, 40, BitDepth::Eight, 9, 150);
-    config.preset_overrides = vec![("implicit_output".to_owned(), "true".to_owned())];
+    config
+        .preset_overrides
+        .extend([("implicit_output".to_owned(), "true".to_owned())]);
     config.threads = splot_parallel::ThreadCount::from(threads);
     let (packets, expected) = encoder_packets(&config, frames, panning_frame);
     (config, packets, expected)
@@ -565,7 +575,7 @@ fn key_frames_cycle_their_long_term_ids() {
     let stream = |threads: usize| {
         let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
             long_term_id_bits: 2,
-            ..*Preset::new(9).unwrap().params()
+            ..*crate::test_support::tool_row(9)
         }));
         let mut config = config(72, 40, BitDepth::Eight, 9, 150);
         config.keyint = core::num::NonZeroU32::new(2).unwrap();
@@ -608,11 +618,11 @@ fn open_loop_stream(
     config.film_grain = grain;
     config.rate_control = mode;
     config.keyint = core::num::NonZeroU32::new(12).unwrap();
-    config.preset_overrides = vec![
+    config.preset_overrides.extend([
         ("open_loop_key".to_owned(), "1".to_owned()),
         ("implicit_output".to_owned(), implicit.to_string()),
         ("short_refresh".to_owned(), short_refresh.to_string()),
-    ];
+    ]);
     config.threads = splot_parallel::ThreadCount::from(threads);
     let frame: fn(&Config, u32) -> SourceFrame = if grain {
         |config, index| with_noise(config, &panning_frame(config, index), index)
@@ -724,10 +734,10 @@ fn rate_controlled_open_loop_key_streams_decode_to_the_encoder_recon() {
 #[test]
 fn open_loop_keys_refuse_long_term_ids() {
     let mut config = config(72, 40, BitDepth::Eight, 6, 150);
-    config.preset_overrides = vec![
+    config.preset_overrides.extend([
         ("open_loop_key".to_owned(), "1".to_owned()),
         ("long_term_id_bits".to_owned(), "2".to_owned()),
-    ];
+    ]);
     assert!(config.validate().is_err());
     config.preset_overrides.truncate(1);
     assert!(config.validate().is_ok());

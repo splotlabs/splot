@@ -199,10 +199,10 @@ fn grain_slot_update_respects_temporal_layers_and_open_loop_keys() {
     cfg.keyint = core::num::NonZeroU32::new(16).unwrap();
     cfg.film_grain = true;
     cfg.film_grain_update = true;
-    cfg.preset_overrides = vec![
+    cfg.preset_overrides.extend([
         ("max_tlayer_id".to_owned(), "2".to_owned()),
         ("implicit_output".to_owned(), "true".to_owned()),
-    ];
+    ]);
     let frame_count = 10usize;
     let frame_bytes = 128 * 96 * 3 / 2;
     let packets = encode_packets(&cfg, varying_noise_frames(&cfg));
@@ -246,7 +246,9 @@ fn grain_slot_update_respects_temporal_layers_and_open_loop_keys() {
     olk_cfg.keyint = core::num::NonZeroU32::new(4).unwrap();
     olk_cfg.film_grain = true;
     olk_cfg.film_grain_update = true;
-    olk_cfg.preset_overrides = vec![("open_loop_key".to_owned(), "1".to_owned())];
+    olk_cfg
+        .preset_overrides
+        .extend([("open_loop_key".to_owned(), "1".to_owned())]);
     let olk_units = encode_units(&olk_cfg, varying_noise_frames(&olk_cfg));
     assert_eq!(decode(&olk_units.concat()).len(), frame_count * frame_bytes);
     let mut olk_t2 = olk_cfg.clone();
@@ -306,10 +308,10 @@ fn avm_decodes_grain_slot_update_like_splot() {
         cfg.film_grain = true;
         cfg.film_grain_update = true;
         if tlayers {
-            cfg.preset_overrides = vec![
+            cfg.preset_overrides.extend([
                 ("max_tlayer_id".to_owned(), "2".to_owned()),
                 ("implicit_output".to_owned(), "true".to_owned()),
-            ];
+            ]);
         }
         let frames = if ten_regimes {
             ten_regime_frames(&cfg)
