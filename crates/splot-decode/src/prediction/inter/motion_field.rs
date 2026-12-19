@@ -111,16 +111,16 @@ impl MotionFieldHandle {
         };
 
         /// Folds unit `ordinal`'s records, given as `segments` in decode order; the last unit of a band publishes it, and the
-        /// last unit of all the whole field. Units fold in any order: they cover disjoint motion cells. Returns whether a band published.
+        /// last unit of all the whole field. Units fold in any order: they cover disjoint motion cells. A fold publishes its band before it
+        /// counts toward the field, so the fold that completes the field finds every band published. Returns whether a band published.
         pub(crate) fn fold_unit(&self, ordinal: usize, mut segments: &mut dyn Iterator<Item = &[TemporalMotionBlock]>) -> crate::Result<bool> => {
             let take = |count: &AtomicUsize| count.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).ok().map(|n| n == 1);
             let band = ordinal.checked_div(self.0.units_per_band.load(Ordering::Relaxed)).filter(|&b| b < self.0.layout.band_count());
             let slot = band.and_then(|b| self.0.bands.get(b)).filter(|s| s.building.lock().as_mut().is_some_and(|b| Iterator::all(&mut segments, |r| b.record_blocks(r).is_ok())));
-            let (Some(band), Some(last_of_band), Some(last)) = (band, slot.and_then(|s| take(&s.pending)), take(&self.0.pending_units)) else {
-                self.fail(); return Err(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState.into());
-            };
+            let invalid = || { self.fail(); Err(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState.into()) };
+            let (Some(band), Some(last_of_band)) = (band, slot.and_then(|s| take(&s.pending))) else { return invalid(); };
             if last_of_band { self.publish_builder_band(band); }
-            if last { self.publish_whole_from_bands(); }
+            match take(&self.0.pending_units) { Some(true) => self.publish_whole_from_bands(), Some(false) => {} None => return invalid() }
             Ok(last_of_band)
         };
 
