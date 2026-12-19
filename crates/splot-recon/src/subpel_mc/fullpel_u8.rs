@@ -78,20 +78,16 @@ pub fn subpel_put_block_with<T: ReconSample>(
     let max = surface.info().bit_depth().max_sample();
     let luma_put = luma.window(interp).is_some_and(|(window, bounds)| {
         surface
-            .rect_mut(crate::PlaneId::Y, luma.rect)
-            .is_some_and(|(output, stride)| {
-                put_window(backend, &window, bounds, view, max, output, stride)
-            })
+            .rect_rows_mut(crate::PlaneId::Y, luma.rect)
+            .is_some_and(|output| put_window(backend, &window, bounds, view, max, output))
     });
     let chroma_put = chroma.is_some_and(|([u, v], put)| {
         let Some((window, bounds)) = put.window(interp) else {
             return false;
         };
         surface
-            .chroma_rects_mut(put.rect)
-            .is_some_and(|[u_out, v_out]| {
-                put_pair(backend, &window, bounds, [u, v], max, [u_out, v_out])
-            })
+            .chroma_rect_rows_mut(put.rect)
+            .is_some_and(|outputs| put_pair(backend, &window, bounds, [u, v], max, outputs))
     });
     [luma_put, chroma_put]
 }
@@ -114,17 +110,15 @@ pub fn subpel_compound_block_with<T: ReconSample>(
     );
     let luma_put = windows(interp, luma).is_some_and(|(windows, bounds)| {
         surface
-            .rect_mut(crate::PlaneId::Y, luma[0].rect)
-            .is_some_and(|(output, stride)| {
-                compound_windows(backend, views, windows, bounds, clip, output, stride)
-            })
+            .rect_rows_mut(crate::PlaneId::Y, luma[0].rect)
+            .is_some_and(|output| compound_windows(backend, views, windows, bounds, clip, output))
     });
     let chroma_put = chroma.is_some_and(|([u, v], puts)| {
         let Some((windows, bounds)) = windows(interp, puts) else {
             return false;
         };
         surface
-            .chroma_rects_mut(puts[0].rect)
+            .chroma_rect_rows_mut(puts[0].rect)
             .is_some_and(|outputs| compound_pair(backend, [u, v], windows, bounds, clip, outputs))
     });
     [luma_put, chroma_put]
@@ -148,7 +142,7 @@ fn compound_pair<T: ReconSample>(
     windows: [block::Window; 2],
     bounds: [[i32; 4]; 2],
     clip: (i32, u16),
-    [(u_out, u_stride), (v_out, v_stride)]: [(&mut [T], usize); 2],
+    [mut u_out, mut v_out]: [StridedMut<'_, T>; 2],
 ) -> bool {
     let filtered = windows
         .iter()
@@ -159,8 +153,8 @@ fn compound_pair<T: ReconSample>(
             T::u8_slice(u[1].samples()),
             T::u8_slice(v[0].samples()),
             T::u8_slice(v[1].samples()),
-            T::u8_slice_mut(&mut *u_out),
-            T::u8_slice_mut(&mut *v_out),
+            u_out.reborrow().cast::<u8>(),
+            v_out.reborrow().cast::<u8>(),
         )
     {
         let [first, second] = &windows;
@@ -174,13 +168,13 @@ fn compound_pair<T: ReconSample>(
             let bu1 = second.block(u1, u[1].stride_samples(), ob);
             let bv0 = first.block(v0, v[0].stride_samples(), oc);
             let bv1 = second.block(v1, v[1].stride_samples(), od);
-            let outputs = [(u8_u, u_stride), (u8_v, v_stride)];
+            let outputs = [u8_u, u8_v];
             super::eight_bit::compound_pair(backend, [[&bu0, &bu1], [&bv0, &bv1]], clip.0, outputs);
             return true;
         }
     }
-    compound_windows(backend, u, windows, bounds, clip, u_out, u_stride)
-        && compound_windows(backend, v, windows, bounds, clip, v_out, v_stride)
+    compound_windows(backend, u, windows, bounds, clip, u_out)
+        && compound_windows(backend, v, windows, bounds, clip, v_out)
 }
 
 #[expect(clippy::inline_always)]
@@ -191,13 +185,13 @@ fn put_pair<T: ReconSample>(
     bounds: [i32; 4],
     views: [&PlaneSlice<'_, T>; 2],
     max: u16,
-    [(first, first_stride), (second, second_stride)]: [(&mut [T], usize); 2],
+    [mut first, mut second]: [StridedMut<'_, T>; 2],
 ) -> bool {
     if let (Some(u_s), Some(v_s), Some(first), Some(second)) = (
         T::u8_slice(views[0].samples()),
         T::u8_slice(views[1].samples()),
-        T::u8_slice_mut(&mut *first),
-        T::u8_slice_mut(&mut *second),
+        first.reborrow().cast::<u8>(),
+        second.reborrow().cast::<u8>(),
     ) && let (Some(u_origin), Some(v_origin)) = (
         window.origin(views[0].geometry(), bounds),
         window.origin(views[1].geometry(), bounds),
@@ -206,39 +200,21 @@ fn put_pair<T: ReconSample>(
             window.block(u_s, views[0].stride_samples(), u_origin),
             window.block(v_s, views[1].stride_samples(), v_origin),
         ];
-        super::eight_bit::put_pair(
-            backend,
-            [&blocks[0], &blocks[1]],
-            [(first, first_stride), (second, second_stride)],
-        );
+        super::eight_bit::put_pair(backend, [&blocks[0], &blocks[1]], [first, second]);
         return true;
     }
-    put_window(backend, window, bounds, views[0], max, first, first_stride)
-        && put_window(
-            backend,
-            window,
-            bounds,
-            views[1],
-            max,
-            second,
-            second_stride,
-        )
+    put_window(backend, window, bounds, views[0], max, first)
+        && put_window(backend, window, bounds, views[1], max, second)
 }
 
 #[inline]
 fn put_wide(
     backend: SimdBackend,
     block: &block::Block<'_, u16>,
-    output: &mut [u16],
-    stride: usize,
+    output: StridedMut<'_, u16>,
     max: u16,
 ) {
-    let sink = &mut Sink::PutWide {
-        output,
-        stride,
-        max,
-    };
-    block::kernels(backend, block, sink, None);
+    block::kernels(backend, block, &mut Sink::PutWide { output, max }, None);
 }
 
 #[expect(clippy::inline_always)]
@@ -249,29 +225,28 @@ fn put_window<T: ReconSample>(
     bounds: [i32; 4],
     view: &PlaneSlice<'_, T>,
     max: u16,
-    output: &mut [T],
-    stride: usize,
+    mut output: StridedMut<'_, T>,
 ) -> bool {
     let in_place = window.origin(view.geometry(), bounds);
     if let (Some(origin), Some(samples), Some(output)) = (
         in_place,
         T::u8_slice(view.samples()),
-        T::u8_slice_mut(&mut *output),
+        output.reborrow().cast::<u8>(),
     ) {
         let block = window.block(samples, view.stride_samples(), origin);
-        super::eight_bit::put(backend, &block, output, stride);
+        super::eight_bit::put(backend, &block, output);
         return true;
     }
     if let (Some(origin), Some(samples), Some(output)) = (
         in_place,
         T::u16_slice(view.samples()),
-        T::u16_slice_mut(&mut *output),
+        output.reborrow().cast::<u16>(),
     ) {
         let block = window.block(samples, view.stride_samples(), origin);
-        put_wide(backend, &block, output, stride, max);
+        put_wide(backend, &block, output, max);
         return true;
     }
-    in_place.is_none() && put_emulated(backend, *window, bounds, view, max, output, stride)
+    in_place.is_none() && put_emulated(backend, *window, bounds, view, max, output)
 }
 
 #[cold]
@@ -282,20 +257,19 @@ fn put_emulated<T: ReconSample>(
     bounds: [i32; 4],
     view: &PlaneSlice<'_, T>,
     max: u16,
-    output: &mut [T],
-    stride: usize,
+    mut output: StridedMut<'_, T>,
 ) -> bool {
-    if let (Some(view), Some(output)) = (view.as_u8(), T::u8_slice_mut(&mut *output)) {
+    if let (Some(view), Some(output)) = (view.as_u8(), output.reborrow().cast::<u8>()) {
         return block::with_block(backend, &window, view, bounds, 0, |block| {
-            super::eight_bit::put(backend, block, output, stride);
+            super::eight_bit::put(backend, block, output);
         })
         .is_some();
     }
-    let (Some(view), Some(output)) = (view.as_u16(), T::u16_slice_mut(output)) else {
+    let (Some(view), Some(output)) = (view.as_u16(), output.cast::<u16>()) else {
         return false;
     };
     block::with_block(backend, &window, view, bounds, 0, |block| {
-        put_wide(backend, block, output, stride, max);
+        put_wide(backend, block, output, max);
     })
     .is_some()
 }

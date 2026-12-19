@@ -275,6 +275,185 @@ impl<T: ReconSample> PlaneSamples<T> {
 }
 impl_slice_deref!(PlaneSamples, Copy, |self| &self.rows, |self| &mut self.rows);
 
+/// `height` rows of `width` samples, `stride` samples apart, borrowed without the samples between
+/// them, so views of disjoint rectangles of one plane coexist. Every access stays inside the rows.
+pub struct StridedMut<'a, T> {
+    first: NonNull<T>,
+    stride: usize,
+    width: usize,
+    height: usize,
+    rows: PhantomData<&'a mut [T]>,
+}
+unsafe impl<T: Send> Send for StridedMut<'_, T> {} // SAFETY: owns its rows as `&mut [T]` owns its samples.
+unsafe impl<T: Sync> Sync for StridedMut<'_, T> {} // SAFETY: `&self` reads only, as a shared `&mut [T]` does.
+impl<'a, T> StridedMut<'a, T> {
+    /// The `width` x `height` rows at the start of `samples`, or `None` unless they fit with `stride >= width`.
+    #[must_use]
+    pub fn new(samples: &'a mut [T], stride: usize, width: usize, height: usize) -> Option<Self> {
+        let end = height
+            .checked_sub(1)
+            .map_or(Some(0), |last| last.checked_mul(stride)?.checked_add(width))?;
+        (end <= samples.len() && (stride >= width || height <= 1)).then(|| Self {
+            first: NonNull::from(samples).cast(),
+            stride,
+            width,
+            height,
+            rows: PhantomData,
+        })
+    }
+    crate::pub_getters! {
+        "Samples per row." #[must_use] const fn width(&self) -> usize => self.width;
+        "Rows." #[must_use] const fn height(&self) -> usize => self.height;
+        "Samples from one row's start to the next." #[must_use] const fn stride(&self) -> usize => self.stride;
+    }
+    /// Row `row`, exactly `width` samples.
+    #[inline]
+    #[must_use]
+    pub fn row_mut(&mut self, row: usize) -> Option<&mut [T]> {
+        // SAFETY: `new` and `sub` keep rows below `height` inside the borrow, and `&mut self` is unique.
+        (row < self.height).then(|| unsafe {
+            core::slice::from_raw_parts_mut(self.first.as_ptr().add(row * self.stride), self.width)
+        })
+    }
+    /// Each row in order.
+    #[inline]
+    pub fn rows_mut(&mut self) -> RowsMut<'_, T> {
+        self.reborrow().into_rows()
+    }
+    /// Each row in order, for the whole borrow.
+    #[inline]
+    #[must_use]
+    pub const fn into_rows(self) -> RowsMut<'a, T> {
+        RowsMut {
+            rows: self,
+            next: 0,
+        }
+    }
+    /// The rows above the last, and the last row.
+    #[inline]
+    #[must_use]
+    pub fn split_last_row(self) -> Option<(RowsMut<'a, T>, &'a mut [T])> {
+        let last = self.height.checked_sub(1)?;
+        // SAFETY: as in `row_mut`; the iterator stops above the last row, so the two never meet.
+        let row = unsafe {
+            core::slice::from_raw_parts_mut(self.first.as_ptr().add(last * self.stride), self.width)
+        };
+        Some((
+            StridedMut {
+                height: last,
+                ..self
+            }
+            .into_rows(),
+            row,
+        ))
+    }
+    /// A shorter-lived view of the same rows.
+    #[inline]
+    #[must_use]
+    pub fn reborrow(&mut self) -> StridedMut<'_, T> {
+        StridedMut {
+            first: self.first,
+            stride: self.stride,
+            width: self.width,
+            height: self.height,
+            rows: PhantomData,
+        }
+    }
+    /// The `width` x `height` rectangle at (`x`, `y`) inside these rows.
+    #[inline]
+    #[must_use]
+    pub fn into_sub(self, x: usize, y: usize, width: usize, height: usize) -> Option<Self> {
+        if x.checked_add(width)? > self.width || y.checked_add(height)? > self.height {
+            return None;
+        }
+        let at = if width == 0 || height == 0 {
+            0
+        } else {
+            y * self.stride + x
+        };
+        // SAFETY: the rectangle is inside the rows, so `at` is inside the borrow.
+        let first = unsafe { self.first.add(at) };
+        Some(Self {
+            first,
+            stride: self.stride,
+            width,
+            height,
+            rows: PhantomData,
+        })
+    }
+    /// `Self::into_sub` of a reborrow.
+    #[inline]
+    #[must_use]
+    pub fn sub(
+        &mut self,
+        x: usize,
+        y: usize,
+        width: usize,
+        height: usize,
+    ) -> Option<StridedMut<'_, T>> {
+        self.reborrow().into_sub(x, y, width, height)
+    }
+    /// The rows as one slice when nothing lies between them.
+    #[must_use]
+    pub fn contiguous_mut(&mut self) -> Option<&mut [T]> {
+        // SAFETY: rows `stride == width` apart are one run of `width * height` samples inside the borrow.
+        (self.stride == self.width || self.height <= 1).then(|| unsafe {
+            core::slice::from_raw_parts_mut(self.first.as_ptr(), self.width * self.height)
+        })
+    }
+    /// The same rows as samples of `U` when `U` is `T`.
+    #[must_use]
+    pub fn cast<U: 'static>(self) -> Option<StridedMut<'a, U>>
+    where
+        T: 'static,
+    {
+        (core::any::TypeId::of::<T>() == core::any::TypeId::of::<U>()).then(|| StridedMut {
+            first: self.first.cast(),
+            stride: self.stride,
+            width: self.width,
+            height: self.height,
+            rows: PhantomData,
+        })
+    }
+}
+/// The rows of a [`StridedMut`] in order, each exactly `width` samples.
+pub struct RowsMut<'a, T> {
+    rows: StridedMut<'a, T>,
+    next: usize,
+}
+impl<'a, T> Iterator for RowsMut<'a, T> {
+    type Item = &'a mut [T];
+    #[inline]
+    fn next(&mut self) -> Option<&'a mut [T]> {
+        let row = self.next;
+        (row < self.rows.height).then(|| {
+            self.next += 1;
+            // SAFETY: each row below `height` is inside the borrow and is handed out once.
+            unsafe {
+                core::slice::from_raw_parts_mut(
+                    self.rows.first.as_ptr().add(row * self.rows.stride),
+                    self.rows.width,
+                )
+            }
+        })
+    }
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let left = self.rows.height - self.next;
+        (left, Some(left))
+    }
+}
+impl<T> ExactSizeIterator for RowsMut<'_, T> {}
+impl<T> fmt::Debug for StridedMut<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "StridedMut({}x{}/{})",
+            self.width, self.height, self.stride
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

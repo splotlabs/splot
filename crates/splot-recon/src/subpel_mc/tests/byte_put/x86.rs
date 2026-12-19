@@ -28,7 +28,7 @@ pub(super) fn cells(
     let mut stage = vec![0; block::stage_needed(first)];
     splot_core::with_simd!(backend, simd => case.measure(
         "byte-put", ("portable", &gen_id, false), KernelSource::generic(isa), (&exp, ()),
-        |output| portable::run(simd, black_box(first), &mut Sink::Put { output, stride: st }, &mut stage),
+        |output| portable::run(simd, black_box(first), &mut Sink::Put { output: rows(output, st, [bw, bh]) }, &mut stage),
     ));
     let Some(tok) = backend.avx2_token() else {
         case.measure(
@@ -36,7 +36,7 @@ pub(super) fn cells(
             ("dispatch", &gen_id, true),
             KernelSource::generic(isa),
             (&exp, ()),
-            |out| eight_bit::put(backend, black_box(first), out, st),
+            |out| eight_bit::put(backend, black_box(first), rows(out, st, [bw, bh])),
         );
         return;
     };
@@ -59,7 +59,7 @@ pub(super) fn cells(
         ("dispatch", chosen.id, true),
         KernelSource::NativeSimd(chosen.isa),
         (&exp, true),
-        |out| avx2::put(tok, black_box(first), out, st),
+        |out| avx2::put(tok, black_box(first), rows(out, st, [bw, bh])),
     );
     for entry in avx2::BYTE_PUT_KERNELS
         .iter()
@@ -70,7 +70,7 @@ pub(super) fn cells(
             (entry.variant, entry.id, false),
             KernelSource::NativeSimd(entry.isa),
             (&exp, true),
-            |out| (entry.call)(tok, black_box(first), out, st),
+            |out| (entry.call)(tok, black_box(first), rows(out, st, [bw, bh])),
         );
     }
     let src = KernelSource::NativeSimd("avx2");
@@ -85,7 +85,7 @@ pub(super) fn cells(
         ("cell", "subpel.compound.cell.avx2", false),
         src,
         (&cexp, true),
-        |out| avx2::cell::compound(tok, black_box(blocks), bw, FORWARD, out, st),
+        |out| avx2::cell::compound(tok, black_box(blocks), bw, FORWARD, rows(out, st, [bw, bh])),
     );
     let mut pred0 = vec![0; bw * bh];
     case.measure(
@@ -94,7 +94,13 @@ pub(super) fn cells(
         src,
         (&cexp, ()),
         |out| {
-            avx2::compound_on(tok, black_box(blocks), FORWARD, &mut pred0, out, st);
+            avx2::compound_on(
+                tok,
+                black_box(blocks),
+                FORWARD,
+                &mut pred0,
+                rows(out, st, [bw, bh]),
+            );
         },
     );
     let (flt, [_, py]) = (InterpolationFilter::EightTap, case.phase);
@@ -127,8 +133,7 @@ pub(super) fn cells(
                 black_box(&wins),
                 [BOUNDS; 2],
                 FORWARD,
-                out,
-                st,
+                rows(out, st, [bw, bh]),
             )
         },
     );

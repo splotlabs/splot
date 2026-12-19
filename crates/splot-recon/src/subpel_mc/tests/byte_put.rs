@@ -263,13 +263,14 @@ fn exercise_sinks(
         case,
         "narrow-prep",
         guarded(bw, bh, stride, i16::MIN, preds.iter().map(narrow)),
-        |output| Sink::PrepNarrow { output, stride }
+        |output| Sink::PrepNarrow {
+            output: rows(output, stride, [bw, bh])
+        }
     );
     sc!(nar, "narrow-average", avg, |output| Sink::AverageNarrow {
         pred0: &pred0_n,
         forward: FORWARD,
-        output,
-        stride
+        output: rows(output, stride, [bw, bh]),
     });
 }
 
@@ -559,4 +560,9 @@ fn kernel_timing_byte_put() {
             }
         }
     }
+}
+
+/// The `w` x `h` rows of `output`, `stride` apart.
+fn rows<T>(output: &mut [T], stride: usize, [w, h]: [usize; 2]) -> crate::StridedMut<'_, T> {
+    crate::StridedMut::new(output, stride, w, h).unwrap()
 }

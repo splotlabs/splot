@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
+use crate::StridedMut;
 use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint, selected_case};
 use std::hint::black_box;
 use subpel_predict_block_strided_into_with as put_strided;
@@ -314,8 +315,7 @@ fn fullpel_cells(backend: SimdBackend, fixture: Option<&Fixture<'_>>) {
                             CELL_ORIGINS,
                             size,
                             i32::from(wt),
-                            dst,
-                            CELL_DST_STRIDE,
+                            StridedMut::new(dst, CELL_DST_STRIDE, size, size).unwrap(),
                         )
                     });
                 }
@@ -327,8 +327,7 @@ fn fullpel_cells(backend: SimdBackend, fixture: Option<&Fixture<'_>>) {
                             CELL_ORIGINS,
                             size,
                             (i32::from(wt), max),
-                            dst,
-                            CELL_DST_STRIDE,
+                            StridedMut::new(dst, CELL_DST_STRIDE, size, size).unwrap(),
                         )
                     });
                 }
@@ -542,30 +541,31 @@ fn check_byte_lanes() {
                         }
                     };
                     macro_rules! eq_sink {
-                        ($init:expr, |$out:ident| $mk:expr) => {{
+                        ($init:expr, $st:expr, |$out:ident| $mk:expr) => {{
                             let (mut exp, mut act) = (vec![$init; os * bh], vec![$init; os * bh]);
                             {
-                                let $out = &mut exp;
+                                let $out = StridedMut::new(&mut exp, $st, bw, bh).unwrap();
                                 run(false, &mut $mk);
                             }
                             {
-                                let $out = &mut act;
+                                let $out = StridedMut::new(&mut act, $st, bw, bh).unwrap();
                                 run(true, &mut $mk);
                             }
                             assert_eq!(exp, act);
                             exp
                         }};
                     }
-                    eq_sink!(0i32, |output| block::Sink::Prep { output, stride: bw });
-                    eq_sink!(0i16, |output| block::Sink::PrepNarrow {
-                        output,
-                        stride: os
-                    });
-                    let put_exp = eq_sink!(7u8, |output| block::Sink::Put { output, stride: os });
+                    eq_sink!(0i32, bw, |output| block::Sink::Prep { output });
+                    eq_sink!(0i16, os, |output| block::Sink::PrepNarrow { output });
+                    let put_exp = eq_sink!(7u8, os, |output| block::Sink::Put { output });
                     let (mut da, mut db) = (vec![7u8; os * bh], vec![7u8; os * bh]);
-                    eight_bit::put(be, &blk, &mut da, os);
+                    eight_bit::put(be, &blk, out_rows(os, bw, bh, &mut da));
                     assert_eq!(da, put_exp);
-                    eight_bit::put_pair(be, [&blk, &blk], [(&mut da, os), (&mut db, os)]);
+                    eight_bit::put_pair(
+                        be,
+                        [&blk, &blk],
+                        [out_rows(os, bw, bh, &mut da), out_rows(os, bw, bh, &mut db)],
+                    );
                     assert_eq!((&da, &db), (&put_exp, &put_exp));
                     let oth = block::Block {
                         horizontal: taps(yp),
@@ -587,15 +587,13 @@ fn check_byte_lanes() {
                             &mut block::Sink::Average {
                                 pred0: &pred0,
                                 forward: fwd,
-                                output: &mut a0,
-                                stride: os,
+                                output: out_rows(os, bw, bh, &mut a0),
                             },
                         );
-                        let an = eq_sink!(9u8, |output| block::Sink::AverageNarrow {
+                        let an = eq_sink!(9u8, os, |output| block::Sink::AverageNarrow {
                             pred0: &pred0_n,
                             forward: fwd,
-                            output,
-                            stride: os
+                            output
                         });
                         assert_eq!(a0, an);
                         let (mut f0, mut f1, mut first, mut ostg) = (
@@ -608,8 +606,7 @@ fn check_byte_lanes() {
                             be,
                             &blk,
                             &mut block::Sink::PrepNarrow {
-                                output: &mut first,
-                                stride: bw,
+                                output: StridedMut::new(&mut first, bw, bw, bh).unwrap(),
                             },
                             &mut ostg,
                         );
@@ -619,16 +616,19 @@ fn check_byte_lanes() {
                             &mut block::Sink::AverageNarrow {
                                 pred0: &first,
                                 forward: fwd,
-                                output: &mut f0,
-                                stride: os,
+                                output: out_rows(os, bw, bh, &mut f0),
                             },
                             &mut ostg,
                         );
-                        eight_bit::compound(be, [&blk, &oth], fwd, &mut f1, os);
+                        eight_bit::compound(be, [&blk, &oth], fwd, out_rows(os, bw, bh, &mut f1));
                         assert_eq!(f0, f1);
                     }
                 }
             }
         }
     }
+}
+
+fn out_rows(stride: usize, w: usize, h: usize, output: &mut [u8]) -> StridedMut<'_, u8> {
+    StridedMut::new(output, stride, w, h).unwrap()
 }

@@ -4,12 +4,12 @@
 //! The AVX2 4x4 and 8x8 register cells of `super`: both passes of a cell in registers, the vertical pass reading its rows from the horizontal groups.
 
 use super::{Horizontal, SKIPPED, load16, store_rows};
-use crate::PlaneSlice;
 use crate::subpel_mc::block::{Block, Geometry, PASSES, Passes, Taps, Window, is_cell, reach};
 use crate::subpel_mc::cell::{Cell, Plane, Shape, Written, alone, cover};
 use crate::subpel_mc::{
     BILINEAR, CellPlacement, NUM_FILTER_TYPES, NUM_PHASES, SCALE_SUBPEL_BITS, SUBPEL_MASK,
 };
+use crate::{PlaneSlice, StridedMut};
 use core::arch::x86_64::*;
 use fearless_simd::{Avx2, i16x16, i32x4, prelude::*, u8x16, u8x32, u32x8};
 
@@ -138,22 +138,15 @@ fn groups<const W: usize, const G: usize, const PUT: bool, const N: usize>(
     )
 }
 
-#[inline]
-fn output_stride(stride: usize) -> Option<u32> {
-    u32::try_from(stride)
-        .ok()
-        .filter(|&stride| stride <= u32::MAX / 8)
-}
-
 macro_rules! store_average {
-    ($t:expr, $w:ident, [$first:expr, $second:expr], $forward:expr, $output:expr, $stride:expr) => {{
-        let (t, forward, output, stride) = ($t, $forward, $output, $stride);
+    ($t:expr, $w:ident, [$first:expr, $second:expr], $forward:expr, $output:expr) => {{
+        let (t, forward, output) = ($t, $forward, $output);
         let pairs = $first.into_iter().zip($second);
         if forward == 8 {
             let round = _mm256_set1_epi16(1 << 10);
             for (group, (a, b)) in (0..).zip(pairs) {
                 let blended = _mm256_mulhrs_epi16(_mm256_add_epi16(a, b), round);
-                store_rows::<$w, u32>(t, output, 2 * group * stride, stride, blended);
+                store_rows::<$w>(t, output, 2 * group, blended);
             }
         } else {
             let weights = _mm256_set1_epi32((forward & 0xffff) | ((16 - forward) << 16));
@@ -165,7 +158,7 @@ macro_rules! store_average {
                     _mm256_srai_epi32::<8>(_mm256_add_epi32(low, bias)),
                     _mm256_srai_epi32::<8>(_mm256_add_epi32(high, bias)),
                 );
-                store_rows::<$w, u32>(t, output, 2 * group * stride, stride, blended);
+                store_rows::<$w>(t, output, 2 * group, blended);
             }
         }
     }};
@@ -177,8 +170,7 @@ fn compound_blocks<const W: usize, const G: usize>(
     t: Avx2,
     blocks: [&Block<'_, u8>; 2],
     forward: i32,
-    output: &mut [u8],
-    stride: u32,
+    output: &mut StridedMut<'_, u8>,
 ) -> Option<()> {
     let [first] = groups::<W, G, false, 1>(
         t,
@@ -194,7 +186,7 @@ fn compound_blocks<const W: usize, const G: usize>(
         blocks[1].horizontal,
         blocks[1].vertical,
     );
-    store_average!(t, W, [first, second], forward, output, stride);
+    store_average!(t, W, [first, second], forward, output);
     Some(())
 }
 
@@ -205,16 +197,13 @@ fearless_simd::kernel!(
         blocks: [&Block<'_, u8>; 2],
         size: usize,
         forward: i32,
-        output: &mut [u8],
-        stride: usize,
+        output: StridedMut<'_, u8>,
     ) -> bool {
-        let Some(stride) = output_stride(stride) else {
-            return false;
-        };
+        let mut output = output;
         if size == 4 {
-            compound_blocks::<4, 1>(t, blocks, forward, output, stride)
+            compound_blocks::<4, 1>(t, blocks, forward, &mut output)
         } else {
-            compound_blocks::<8, 4>(t, blocks, forward, output, stride)
+            compound_blocks::<8, 4>(t, blocks, forward, &mut output)
         }
         .is_some()
     }
@@ -226,21 +215,21 @@ fearless_simd::kernel!(
         t: Avx2,
         block: &Block<'_, u8>,
         size: usize,
-        output: &mut [u8],
-        stride: usize,
+        output: StridedMut<'_, u8>,
     ) -> bool {
+        let mut output = output;
         let Some(reads) = Reads::of(block, size) else {
             return false;
         };
         let (source, h, v) = (block.source, block.horizontal, block.vertical);
         if size == 4 {
             let [[values]] = groups::<4, 1, true, 1>(t, [source], &reads, h, v);
-            store_rows::<4, usize>(t, output, 0, stride, values);
+            store_rows::<4>(t, &mut output, 0, values);
             return true;
         }
         let [groups] = groups::<8, 4, true, 1>(t, [source], &reads, h, v);
         for (group, values) in groups.into_iter().enumerate() {
-            store_rows::<8, usize>(t, output, 2 * group * stride, stride, values);
+            store_rows::<8>(t, &mut output, 2 * group, values);
         }
         true
     }
@@ -281,20 +270,19 @@ fearless_simd::kernel!(
         windows: &[Window; 2],
         bounds: [[i32; 4]; 2],
         forward: i32,
-        output: &mut [u8],
-        stride: usize,
+        output: StridedMut<'_, u8>,
     ) -> bool {
         let size = usize::from(windows[0].w);
-        let fits = (size - 1) * stride + size <= output.len() && stride >= size;
-        let Some(stride) =
-            output_stride(stride).filter(|_| fits && usize::from(windows[1].w) == size)
+        let Some(mut output) = output
+            .into_sub(0, 0, size, size)
+            .filter(|_| usize::from(windows[1].w) == size)
         else {
             return false;
         };
         if size == 4 {
-            windows_cell::<4, 1>(t, views, windows, bounds, forward, output, stride)
+            windows_cell::<4, 1>(t, views, windows, bounds, forward, &mut output)
         } else {
-            windows_cell::<8, 4>(t, views, windows, bounds, forward, output, stride)
+            windows_cell::<8, 4>(t, views, windows, bounds, forward, &mut output)
         }
         .is_some()
     }
@@ -308,12 +296,11 @@ fn windows_cell<const W: usize, const G: usize>(
     windows: &[Window; 2],
     bounds: [[i32; 4]; 2],
     forward: i32,
-    output: &mut [u8],
-    stride: u32,
+    output: &mut StridedMut<'_, u8>,
 ) -> Option<()> {
     let first = window_groups::<W, G>(t, views[0], &windows[0], bounds[0])?;
     let second = window_groups::<W, G>(t, views[1], &windows[1], bounds[1])?;
-    store_average!(t, W, [first, second], forward, output, stride);
+    store_average!(t, W, [first, second], forward, output);
     Some(())
 }
 
@@ -425,15 +412,13 @@ fn run_program<const W: usize, const G: usize, const N: usize>(
         {
             let (_, output, stride) = &mut **plane;
             let at = row as usize * *stride + col as usize;
-            let (Some(out_stride), Some(output)) = (
-                output_stride(*stride),
-                output
-                    .get_mut(at..)
-                    .filter(|output| (W - 1) * *stride + W <= output.len()),
-            ) else {
+            let Some(mut output) = output
+                .get_mut(at..)
+                .and_then(|output| StridedMut::new(output, *stride, W, W))
+            else {
                 continue;
             };
-            store_average!(t, W, [a, b], forward, output, out_stride);
+            store_average!(t, W, [a, b], forward, &mut output);
             written[index / 64 % 4] |= 1 << (index % 64);
         }
     }

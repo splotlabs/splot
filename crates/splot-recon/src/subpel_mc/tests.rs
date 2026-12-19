@@ -11,6 +11,7 @@ use subpel_predict_block_strided_into_with as strided_into;
 mod byte_lanes;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod byte_put;
+mod canary;
 mod refinemv_windows;
 
 #[path = "../../tests/support/subpel_oracle.rs"]

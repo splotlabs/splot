@@ -9,6 +9,7 @@ use super::{
     SubpelPredictParams, scaled_position,
 };
 use crate::PlaneSlice;
+use crate::StridedMut;
 use fearless_simd::{Simd, i16x8, i32x4, prelude::*, u8x16, u16x8};
 
 #[derive(Clone, Copy)]
@@ -108,20 +109,19 @@ pub(super) fn compound_u16(
     forward: i32,
     max: u16,
     stage: &mut [i16],
-    output: &mut [u16],
-    stride: usize,
+    mut output: StridedMut<'_, u16>,
 ) {
     if blocks
         .iter()
         .all(|b| b.horizontal.is_none() && b.vertical.is_none())
     {
         splot_core::with_simd!(backend, simd => {
-            copy_compound_u16(simd, blocks, forward, max, output, stride);
+            copy_compound_u16(simd, blocks, forward, max, &mut output);
         });
         return;
     }
     splot_core::with_simd!(backend, simd => {
-        compound_u16_simd(simd, blocks, forward, max, stage, output, stride);
+        compound_u16_simd(simd, blocks, forward, max, stage, output.reborrow());
     });
 }
 
@@ -132,20 +132,14 @@ pub(super) fn compound_u16_simd<S: Simd>(
     forward: i32,
     max: u16,
     stage: &mut [i16],
-    output: &mut [u16],
-    stride: usize,
+    output: StridedMut<'_, u16>,
 ) {
-    let w = blocks[0].w;
+    let (w, h) = (blocks[0].w, blocks[0].h);
     let mut pred0 = [0i32; 64];
-    run(
-        simd,
-        blocks[0],
-        &mut Sink::Prep {
-            output: &mut pred0,
-            stride: w,
-        },
-        stage,
-    );
+    let Some(prep) = StridedMut::new(&mut pred0, w, w, h) else {
+        return;
+    };
+    run(simd, blocks[0], &mut Sink::Prep { output: prep }, stage);
     run(
         simd,
         blocks[1],
@@ -153,7 +147,6 @@ pub(super) fn compound_u16_simd<S: Simd>(
             pred0: &pred0,
             forward,
             output,
-            stride,
             max,
         },
         stage,
@@ -165,8 +158,7 @@ pub(super) fn copy_compound_u16<S: Simd>(
     blocks: [&Block<'_, u16>; 2],
     forward: i32,
     max: u16,
-    output: &mut [u16],
-    stride: usize,
+    output: &mut StridedMut<'_, u16>,
 ) {
     splot_core::in_scope!(simd, {
         let (w, h) = (blocks[0].w, blocks[0].h);
@@ -187,13 +179,15 @@ pub(super) fn copy_compound_u16<S: Simd>(
                 l0.narrow(l1).bitcast()
             }
         };
-        for row in 0..h {
-            let (s0, s1, out_row) = (blocks[0].start(row), blocks[1].start(row), row * stride);
+        let Some(mut output) = output.sub(0, 0, w, h) else {
+            return;
+        };
+        for (row, dst) in output.rows_mut().enumerate() {
+            let (s0, s1) = (blocks[0].start(row), blocks[1].start(row));
             if w.is_multiple_of(8)
-                && let (Some(src0), Some(src1), Some(dst)) = (
+                && let (Some(src0), Some(src1)) = (
                     blocks[0].source.get(s0..s0 + w),
                     blocks[1].source.get(s1..s1 + w),
-                    output.get_mut(out_row..out_row + w),
                 )
             {
                 for ((slot, a), b) in dst
@@ -212,7 +206,7 @@ pub(super) fn copy_compound_u16<S: Simd>(
             for col in (0..w).step_by(8) {
                 let a = Src::U16(blocks[0].source).lanes(simd, s0 + col);
                 let b = Src::U16(blocks[1].source).lanes(simd, s1 + col);
-                store_wide(output, out_row + col, (w - col).min(8), blend(a, b));
+                store_wide(dst, col, (w - col).min(8), blend(a, b));
             }
         }
     });
@@ -513,22 +507,17 @@ fn round<S: Simd>(
 
 fn copy<S: Simd>(simd: S, block: &RawBlock<'_>, sink: &mut Sink<'_>) {
     let (w, h) = (block.w, block.h);
-    if let Sink::PutWide {
-        output,
-        stride,
-        max,
-    } = sink
-    {
-        let (stride, max_v) = (*stride, u16x8::splat(simd, *max));
+    if let Sink::PutWide { output, max } = sink {
+        let max_v = u16x8::splat(simd, *max);
+        let Some(mut output) = output.sub(0, 0, w, h) else {
+            return;
+        };
         if w.is_multiple_of(8)
             && let Src::U16(source) = block.source
         {
-            for row in 0..h {
-                let (row_start, out_row) = (block.start(row), row * stride);
-                if let (Some(src), Some(dst)) = (
-                    source.get(row_start..row_start + w),
-                    output.get_mut(out_row..out_row + w),
-                ) {
+            for (row, dst) in output.rows_mut().enumerate() {
+                let row_start = block.start(row);
+                if let Some(src) = source.get(row_start..row_start + w) {
                     for (slot, lanes) in dst
                         .as_chunks_mut::<8>()
                         .0
@@ -541,15 +530,15 @@ fn copy<S: Simd>(simd: S, block: &RawBlock<'_>, sink: &mut Sink<'_>) {
             }
             return;
         }
-        for row in 0..h {
-            let (row_start, out_row) = (block.start(row), row * stride);
+        for (row, dst) in output.rows_mut().enumerate() {
+            let row_start = block.start(row);
             for col in (0..w).step_by(8) {
                 let lanes = block
                     .source
                     .lanes(simd, row_start + col)
                     .bitcast::<u16x8<S>>()
                     .min(max_v);
-                store_wide(output, out_row + col, (w - col).min(8), lanes);
+                store_wide(dst, col, (w - col).min(8), lanes);
             }
         }
         return;
@@ -728,10 +717,10 @@ fn emit<S: Simd>(
             .bitcast::<u16x8<S>>()
     };
     let at = row * w + col;
-    let put_u8 = |output: &mut [u8], stride: usize, (a, b): (i32x4<S>, i32x4<S>)| {
+    let put_u8 = |output: &mut StridedMut<'_, u8>, (a, b): (i32x4<S>, i32x4<S>)| {
         store(
-            output,
-            row * stride + col,
+            output.row_mut(row),
+            col,
             count,
             clip(a, b, 255).to_array().map(|v| v as u8),
         );
@@ -741,24 +730,17 @@ fn emit<S: Simd>(
         core::array::from_fn::<i32, 8, _>(|i| if i < 4 { lo[i] } else { hi[i - 4] })
     };
     match sink {
-        Sink::Put { output, stride } => put_u8(output, *stride, (low, high)),
-        Sink::PutWide {
-            output,
-            stride,
-            max,
-        } => {
-            store_wide(
-                output,
-                row * *stride + col,
-                count,
-                clip(low, high, i32::from(*max)),
-            );
+        Sink::Put { output } => put_u8(output, (low, high)),
+        Sink::PutWide { output, max } => {
+            if let Some(dst) = output.row_mut(row) {
+                store_wide(dst, col, count, clip(low, high, i32::from(*max)));
+            }
         }
-        Sink::Prep { output, stride } => store(output, row * *stride + col, count, pair_i32()),
-        Sink::PrepNarrow { output, stride } => {
+        Sink::Prep { output } => store(output.row_mut(row), col, count, pair_i32()),
+        Sink::PrepNarrow { output } => {
             store(
-                output,
-                row * *stride + col,
+                output.row_mut(row),
+                col,
                 count,
                 pair_i32().map(|v| v as i16),
             );
@@ -767,40 +749,26 @@ fn emit<S: Simd>(
             pred0,
             forward,
             output,
-            stride,
         } => {
-            put_u8(
-                output,
-                *stride,
-                blend_pair(simd, pred0, at, (low, high), *forward),
-            );
+            put_u8(output, blend_pair(simd, pred0, at, (low, high), *forward));
         }
         Sink::Average {
             pred0,
             forward,
             output,
-            stride,
         } => {
-            put_u8(
-                output,
-                *stride,
-                blend_pair(simd, pred0, at, (low, high), *forward),
-            );
+            put_u8(output, blend_pair(simd, pred0, at, (low, high), *forward));
         }
         Sink::AverageWide {
             pred0,
             forward,
             output,
-            stride,
             max,
         } => {
             let (a, b) = blend_pair(simd, pred0, at, (low, high), *forward);
-            store_wide(
-                output,
-                row * *stride + col,
-                count,
-                clip(a, b, i32::from(*max)),
-            );
+            if let Some(dst) = output.row_mut(row) {
+                store_wide(dst, col, count, clip(a, b, i32::from(*max)));
+            }
         }
     }
 }
@@ -808,7 +776,7 @@ fn emit<S: Simd>(
 fn store_wide<S: Simd>(output: &mut [u16], at: usize, count: usize, lanes: u16x8<S>) {
     match output.get_mut(at..).and_then(<[u16]>::first_chunk_mut::<8>) {
         Some(slot) if count == 8 => lanes.store_array(slot),
-        _ => store(output, at, count, lanes.to_array()),
+        _ => store(Some(output), at, count, lanes.to_array()),
     }
 }
 
@@ -818,8 +786,8 @@ fn put_chunk<T: Copy, const N: usize>(dst: &mut [T], lanes: &[T; 8]) {
     }
 }
 
-fn store<T: Copy>(output: &mut [T], at: usize, count: usize, lanes: [T; 8]) {
-    let Some(dst) = output.get_mut(at..) else {
+fn store<T: Copy>(row: Option<&mut [T]>, at: usize, count: usize, lanes: [T; 8]) {
+    let Some(dst) = row.and_then(|row| row.get_mut(at..)) else {
         return;
     };
     match count {

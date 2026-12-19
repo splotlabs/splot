@@ -5,8 +5,8 @@
 
 use super::block::{self, Block, Sink, Window, is_cell};
 use super::cell::{Cell, Plane, Shape, Written};
-use crate::PlaneSlice;
 use crate::format::ReconSample;
+use crate::{PlaneSlice, StridedMut};
 use splot_core::simd::SimdBackend;
 
 #[cfg(target_arch = "x86_64")]
@@ -72,15 +72,14 @@ pub(super) fn compound(
     backend: SimdBackend,
     blocks: [&Block<'_, u16>; 2],
     clip: (i32, u16),
-    output: &mut [u16],
-    stride: usize,
+    output: StridedMut<'_, u16>,
 ) -> bool {
     let (w, h) = (blocks[0].w, blocks[0].h);
     let cell = |b: &Block<'_, u16>| b.w == w && b.h == h && is_cell(w, h, b.horizontal, b.vertical);
     if !(cell(blocks[0]) && cell(blocks[1])) {
         return false;
     }
-    compound_cell(backend, blocks, clip, output, stride);
+    compound_cell(backend, blocks, clip, output);
     true
 }
 
@@ -89,13 +88,12 @@ fn compound_cell(
     backend: SimdBackend,
     blocks: [&Block<'_, u16>; 2],
     clip: (i32, u16),
-    output: &mut [u16],
-    stride: usize,
+    output: StridedMut<'_, u16>,
 ) {
-    dispatch!(backend, compound_cell(blocks, clip, output, stride), {
+    dispatch!(backend, compound_cell(blocks, clip, output), {
         let len = blocks.map(block::stage_needed);
         block::with_stage(len[0].max(len[1]), None, |stage| {
-            super::portable::compound_u16(backend, blocks, clip.0, clip.1, stage, output, stride);
+            super::portable::compound_u16(backend, blocks, clip.0, clip.1, stage, output);
         });
     });
 }
@@ -106,13 +104,12 @@ pub(super) fn compound_windows(
     windows: &[Window; 2],
     bounds: [[i32; 4]; 2],
     clip: (i32, u16),
-    output: &mut [u16],
-    stride: usize,
+    output: StridedMut<'_, u16>,
 ) -> bool {
     dispatch!(
         backend,
-        compound_windows(views, windows, bounds, clip, output, stride),
-        block::copied(backend, views, windows, bounds, clip, output, stride)
+        compound_windows(views, windows, bounds, clip, output),
+        block::copied(backend, views, windows, bounds, clip, output)
     )
 }
 

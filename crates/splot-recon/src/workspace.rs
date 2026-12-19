@@ -6,7 +6,7 @@
 
 use crate::error::{bounds_err, len_err, oob, ovf, stride_err};
 use crate::intra_dc_math::validate_sample_type;
-use crate::plane_buf::PlaneSamples;
+use crate::plane_buf::{PlaneSamples, StridedMut};
 use crate::{
     DecodedFrame, DecodedFrameInfo, FramePlaneSamples, FramePlanes, FrameRef, IntraRectBlockSize,
     KernelSelection, PixelFormat, Plane, PlaneBuf, PlaneId, PlaneMut, PlanePool, PlaneRect,
@@ -205,6 +205,13 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         };
         "The target `Self::with_contiguous_rect_mut` runs on, or `None` if clipped or invalid."
         fn rect_mut(&mut self, pl: PlaneId, rc: PlaneRect) -> Option<(&mut [T], usize)> => if let Self::Frame(w) = self { w.plane_mut(pl).ok()?.rect_mut(rc) } else { self.contiguous_rect(pl, rc).ok()? };
+        "`Self::rect_mut` as rows that borrow only the rectangle."
+        fn rect_rows_mut(&mut self, pl: PlaneId, rc: PlaneRect) -> Option<StridedMut<'_, T>> => self.rect_mut(pl, rc).and_then(|(s, st)| StridedMut::new(s, st, rc.width(), rc.height()));
+        "`Self::chroma_rects_mut` as rows that borrow only the rectangles."
+        fn chroma_rect_rows_mut(&mut self, rc: PlaneRect) -> Option<[StridedMut<'_, T>; 2]> => {
+            let [(u, u_st), (v, v_st)] = self.chroma_rects_mut(rc)?;
+            Some([StridedMut::new(u, u_st, rc.width(), rc.height())?, StridedMut::new(v, v_st, rc.width(), rc.height())?])
+        };
         "Writes one contiguous rectangular prediction block using caller-selected `backend`."
         fn write_rect_block_with(&mut self, be: SimdBackend, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize, s: &[T]) -> Result<()> => self.write_rect_with(be, pl, checked_sample_block_rect(x, y, sz, s.len())?, s, sz.width());
         "The `Self::rect_mut` targets of `rect` in both chroma planes, or `None` if either is `None`."

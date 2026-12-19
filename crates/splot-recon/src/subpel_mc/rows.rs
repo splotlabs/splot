@@ -6,8 +6,9 @@
 #![expect(clippy::inline_always, reason = "measured strip-kernel row helpers")]
 
 use super::block::Block;
+use crate::{RowsMut, StridedMut};
 use core::num::NonZeroU32;
-use core::slice::{ChunksExact, ChunksExactMut};
+use core::slice::ChunksExact;
 
 #[inline(always)]
 pub(super) fn span(stride: usize, n: usize) -> Option<(NonZeroU32, u16)> {
@@ -30,6 +31,17 @@ pub(super) fn rows<T>(
     Some((body.chunks_exact(stride), last))
 }
 
+/// Rows `0..n` of columns `col..col + len` of `output`, the last apart.
+#[inline(always)]
+pub(super) fn view_rows<'o, T>(
+    output: &'o mut StridedMut<'_, T>,
+    col: usize,
+    len: usize,
+    n: usize,
+) -> Option<(RowsMut<'o, T>, &'o mut [T])> {
+    output.sub(col, 0, len, n)?.split_last_row()
+}
+
 #[inline(always)]
 pub(crate) fn rows_mut<T>(
     data: &mut [T],
@@ -37,7 +49,7 @@ pub(crate) fn rows_mut<T>(
     stride: usize,
     len: usize,
     n: usize,
-) -> Option<(ChunksExactMut<'_, T>, &mut [T])> {
+) -> Option<(core::slice::ChunksExactMut<'_, T>, &mut [T])> {
     let (stride, n) = span(stride, n)?;
     let (stride, span) = (
         stride.get() as usize,
@@ -85,8 +97,7 @@ pub(super) trait Out {
 }
 
 pub(super) struct Strided<'a, T, const PUT: bool> {
-    pub(super) output: &'a mut [T],
-    pub(super) stride: usize,
+    pub(super) output: StridedMut<'a, T>,
 }
 
 pub(super) type Put<'a, T> = Strided<'a, T, true>;
@@ -99,7 +110,7 @@ impl<T, const PUT: bool> Out for Strided<'_, T, PUT> {
     where
         Self: 'r;
     type Rows<'r>
-        = ChunksExactMut<'r, T>
+        = RowsMut<'r, T>
     where
         Self: 'r;
     #[inline(always)]
@@ -109,7 +120,7 @@ impl<T, const PUT: bool> Out for Strided<'_, T, PUT> {
         len: usize,
         n: usize,
     ) -> Option<(Self::Rows<'_>, Self::Row<'_>)> {
-        rows_mut(self.output, col, self.stride, len, n)
+        view_rows(&mut self.output, col, len, n)
     }
 }
 
@@ -117,8 +128,7 @@ pub(super) struct Average<'a, P, T> {
     pub(super) pred0: &'a [P],
     pub(super) w: usize,
     pub(super) forward: i32,
-    pub(super) output: &'a mut [T],
-    pub(super) stride: usize,
+    pub(super) output: StridedMut<'a, T>,
 }
 
 impl<P, T> Out for Average<'_, P, T> {
@@ -129,7 +139,7 @@ impl<P, T> Out for Average<'_, P, T> {
     where
         Self: 'r;
     type Rows<'r>
-        = core::iter::Zip<ChunksExact<'r, P>, ChunksExactMut<'r, T>>
+        = core::iter::Zip<ChunksExact<'r, P>, RowsMut<'r, T>>
     where
         Self: 'r;
     #[inline(always)]
@@ -144,7 +154,7 @@ impl<P, T> Out for Average<'_, P, T> {
         n: usize,
     ) -> Option<(Self::Rows<'_>, Self::Row<'_>)> {
         let (first, first_last) = rows(self.pred0, col, span(self.w, n)?, len)?;
-        let (output, last) = rows_mut(self.output, col, self.stride, len, n)?;
+        let (output, last) = view_rows(&mut self.output, col, len, n)?;
         Some((first.zip(output), (first_last, last)))
     }
 }

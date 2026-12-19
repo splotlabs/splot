@@ -5,8 +5,8 @@
 
 use super::block::{self, Block, Sink, Taps, Window, is_cell};
 use super::cell::{Cell, Plane, Shape, Written};
-use crate::PlaneSlice;
 use crate::format::ReconSample;
+use crate::{PlaneSlice, StridedMut};
 use fearless_simd::{Simd, SimdBase, i16x8};
 use splot_core::simd::SimdBackend;
 
@@ -22,25 +22,21 @@ macro_rules! with_byte_sink {
             }};
         }
         match $sink {
-            Sink::Put { output, stride } => apply!(Put {
-                output,
-                stride: *stride
+            Sink::Put { output } => apply!(Put {
+                output: output.reborrow()
             }),
-            Sink::PrepNarrow { output, stride } => apply!(Prep {
-                output,
-                stride: *stride
+            Sink::PrepNarrow { output } => apply!(Prep {
+                output: output.reborrow()
             }),
             Sink::AverageNarrow {
                 pred0,
                 forward,
                 output,
-                stride,
             } => apply!(Average {
                 pred0,
                 w: $w,
                 forward: *forward,
-                output,
-                stride: *stride,
+                output: output.reborrow(),
             }),
             Sink::PutWide { .. }
             | Sink::Prep { .. }
@@ -100,7 +96,10 @@ pub(super) fn predict<T: ReconSample>(
         Sink::Put { .. } | Sink::PrepNarrow { .. } | Sink::AverageNarrow { .. } => {
             predict_u8(backend, &block, sink);
         }
-        Sink::Prep { output, stride } if *stride == block.w => prep_wide(backend, &block, output),
+        Sink::Prep { output } if output.width() == block.w => match output.contiguous_mut() {
+            Some(output) => prep_wide(backend, &block, output),
+            None => return false,
+        },
         _ => return false,
     }
     true
@@ -110,15 +109,10 @@ pub(super) fn predict<T: ReconSample>(
 #[inline(never)]
 fn prep_wide(backend: SimdBackend, block: &Block<'_, u8>, output: &mut [i32]) {
     super::with_compound_pred0_narrow(block.w * block.h, |narrow| {
-        let stride = block.w;
-        predict_u8(
-            backend,
-            block,
-            &mut Sink::PrepNarrow {
-                output: &mut *narrow,
-                stride,
-            },
-        );
+        let Some(stage) = StridedMut::new(&mut *narrow, block.w, block.w, block.h) else {
+            return;
+        };
+        predict_u8(backend, block, &mut Sink::PrepNarrow { output: stage });
         splot_core::with_simd!(backend, simd => widen(simd, narrow, output));
     });
 }
@@ -154,67 +148,65 @@ fn predict_u8(backend: SimdBackend, block: &Block<'_, u8>, sink: &mut Sink<'_>) 
 
 #[expect(clippy::inline_always, reason = "measured put hot path")]
 #[inline(always)]
-pub(super) fn put(backend: SimdBackend, block: &Block<'_, u8>, output: &mut [u8], stride: usize) {
-    if block.horizontal.is_none() && block.vertical.is_none() && copy(block, output, stride) {
+pub(super) fn put(backend: SimdBackend, block: &Block<'_, u8>, mut output: StridedMut<'_, u8>) {
+    if block.horizontal.is_none() && block.vertical.is_none() && copy(block, &mut output) {
         return;
     }
     if fits(block) {
         kernel_or!(
             backend,
-            put(block, output, stride),
-            block::portable(backend, block, &mut Sink::Put { output, stride }, None)
+            put(block, output.reborrow()),
+            block::portable(backend, block, &mut Sink::Put { output }, None)
         );
         return;
     }
-    block::kernels(backend, block, &mut Sink::Put { output, stride }, None);
+    block::kernels(backend, block, &mut Sink::Put { output }, None);
 }
 
 #[inline]
 pub(super) fn put_pair(
     backend: SimdBackend,
     blocks: [&Block<'_, u8>; 2],
-    mut outputs: [(&mut [u8], usize); 2],
+    mut outputs: [StridedMut<'_, u8>; 2],
 ) {
     let filtered = blocks[0].horizontal.is_some() || blocks[0].vertical.is_some();
     if filtered && fits(blocks[0]) {
         kernel_or!(
             backend,
-            put_pair(blocks, outputs.each_mut().map(|(o, s)| (&mut **o, *s))),
-            for (block, (output, stride)) in blocks.into_iter().zip(outputs) {
-                block::portable(backend, block, &mut Sink::Put { output, stride }, None);
+            put_pair(blocks, outputs.each_mut().map(StridedMut::reborrow)),
+            for (block, output) in blocks.into_iter().zip(outputs) {
+                block::portable(backend, block, &mut Sink::Put { output }, None);
             }
         );
         return;
     }
-    let [(first, first_stride), (second, second_stride)] = outputs;
-    put(backend, blocks[0], first, first_stride);
-    put(backend, blocks[1], second, second_stride);
+    let [first, second] = outputs;
+    put(backend, blocks[0], first);
+    put(backend, blocks[1], second);
 }
 
 #[inline(never)]
-fn copy(block: &Block<'_, u8>, output: &mut [u8], stride: usize) -> bool {
+fn copy(block: &Block<'_, u8>, output: &mut StridedMut<'_, u8>) -> bool {
     let (w, h) = (block.w, block.h);
-    let fits_len = |len: usize, s: usize| {
-        (h - 1)
-            .checked_mul(s)
-            .and_then(|end| end.checked_add(w))
-            .is_some_and(|end| end <= len)
-    };
     let Some(source) = block.source.get(block.origin..).filter(|source| {
-        stride >= w && fits_len(source.len(), block.stride) && fits_len(output.len(), stride)
+        (h - 1)
+            .checked_mul(block.stride)
+            .and_then(|end| end.checked_add(w))
+            .is_some_and(|end| end <= source.len())
     }) else {
+        return false;
+    };
+    let Some(mut output) = output.sub(0, 0, w, h) else {
         return false;
     };
     macro_rules! copy_lines {
         ($n:literal) => {
-            for row in 0..h {
+            for (row, dst) in output.rows_mut().enumerate() {
                 if let (Some(src), Some(dst)) = (
                     source
                         .get(row * block.stride..)
                         .and_then(<[u8]>::first_chunk::<$n>),
-                    output
-                        .get_mut(row * stride..)
-                        .and_then(<[u8]>::first_chunk_mut::<$n>),
+                    dst.first_chunk_mut::<$n>(),
                 ) {
                     *dst = *src;
                 }
@@ -231,10 +223,9 @@ fn copy(block: &Block<'_, u8>, output: &mut [u8], stride: usize) -> bool {
         128 => copy_lines!(128),
         256 => copy_lines!(256),
         _ => {
-            for row in 0..h {
+            for (row, dst) in output.rows_mut().enumerate() {
                 let s = row * block.stride;
-                let d = row * stride;
-                if let (Some(src), Some(dst)) = (source.get(s..s + w), output.get_mut(d..d + w)) {
+                if let Some(src) = source.get(s..s + w) {
                     // splot-copy-ok: a zero-phase prediction is its reference samples
                     dst.copy_from_slice(src);
                 }
@@ -275,45 +266,37 @@ fn compound_many<const P: usize>(
     backend: SimdBackend,
     pairs: [[&Block<'_, u8>; 2]; P],
     forward: i32,
-    mut outputs: [(&mut [u8], usize); P],
+    mut outputs: [StridedMut<'_, u8>; P],
 ) {
-    let run_staged = |pairs: [[&Block<'_, u8>; 2]; P], outputs: [(&mut [u8], usize); P]| {
-        for (blocks, (output, stride)) in pairs.into_iter().zip(outputs) {
-            let _ = block::two_pass(backend, blocks, (forward, 255), output, stride);
+    let run_staged = |pairs: [[&Block<'_, u8>; 2]; P], outputs: [StridedMut<'_, u8>; P]| {
+        for (blocks, output) in pairs.into_iter().zip(outputs) {
+            let _ = block::two_pass(backend, blocks, (forward, 255), output);
         }
     };
     match path(pairs[0]) {
         Path::Cell => kernel_or!(
             backend,
-            compound_cell(
-                pairs,
-                forward,
-                outputs.each_mut().map(|(o, s)| (&mut **o, *s))
-            ),
+            compound_cell(pairs, forward, outputs.each_mut().map(StridedMut::reborrow)),
             run_staged(pairs, outputs)
         ),
         Path::Strips => kernel_or!(
             backend,
-            compound_strips(
-                pairs,
-                forward,
-                outputs.each_mut().map(|(o, s)| (&mut **o, *s))
-            ),
+            compound_strips(pairs, forward, outputs.each_mut().map(StridedMut::reborrow)),
             run_staged(pairs, outputs)
         ),
         Path::Fullpel if P == 1 => {
-            let (output, stride) = (&mut *outputs[0].0, outputs[0].1);
+            let output = &mut outputs[0];
             kernel_or!(
                 backend,
-                compound_fullpel(pairs[0], forward, output, stride),
+                compound_fullpel(pairs[0], forward, output.reborrow()),
                 {
-                    let _ = block::two_pass(backend, pairs[0], (forward, 255), output, stride);
+                    let _ = block::two_pass(backend, pairs[0], (forward, 255), output.reborrow());
                 }
             );
         }
         Path::Fullpel => {
-            for (blocks, (output, stride)) in pairs.into_iter().zip(outputs) {
-                compound(backend, blocks, forward, output, stride);
+            for (blocks, output) in pairs.into_iter().zip(outputs) {
+                compound(backend, blocks, forward, output);
             }
         }
         Path::Staged => run_staged(pairs, outputs),
@@ -324,10 +307,9 @@ pub(super) fn compound(
     backend: SimdBackend,
     blocks: [&Block<'_, u8>; 2],
     forward: i32,
-    output: &mut [u8],
-    stride: usize,
+    output: StridedMut<'_, u8>,
 ) {
-    compound_many(backend, [blocks], forward, [(output, stride)]);
+    compound_many(backend, [blocks], forward, [output]);
 }
 
 #[inline]
@@ -335,7 +317,7 @@ pub(super) fn compound_pair(
     backend: SimdBackend,
     pairs: [[&Block<'_, u8>; 2]; 2],
     forward: i32,
-    outputs: [(&mut [u8], usize); 2],
+    outputs: [StridedMut<'_, u8>; 2],
 ) {
     compound_many(backend, pairs, forward, outputs);
 }
@@ -346,19 +328,18 @@ pub(super) fn compound_windows(
     windows: &[Window; 2],
     bounds: [[i32; 4]; 2],
     forward: i32,
-    output: &mut [u8],
-    stride: usize,
+    output: StridedMut<'_, u8>,
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
     if let Some(t) = backend.avx2_token() {
-        return avx2::cell::compound_windows(t, views, windows, bounds, forward, output, stride);
+        return avx2::cell::compound_windows(t, views, windows, bounds, forward, output);
     }
     #[cfg(target_arch = "aarch64")]
     if let Some(t) = backend.neon_token() {
-        return neon::compound_windows(t, views, windows, bounds, forward, output, stride);
+        return neon::compound_windows(t, views, windows, bounds, forward, output);
     }
     let clip = (forward, u16::from(u8::MAX));
-    block::copied(backend, views, windows, bounds, clip, output, stride)
+    block::copied(backend, views, windows, bounds, clip, output)
 }
 
 pub(super) fn program(

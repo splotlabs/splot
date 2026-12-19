@@ -12,7 +12,7 @@ use crate::subpel_mc::tests::{
     reference_subpel_compound,
 };
 use crate::subpel_mc::{InterpolationFilter, portable};
-use crate::{BitDepth, SubpelPredictParams};
+use crate::{BitDepth, StridedMut, SubpelPredictParams};
 use std::{fmt::Debug, hint::black_box};
 
 const SIDE: usize = 64;
@@ -61,7 +61,14 @@ fn kernel_timing_word_interpolation() {
         ],
         |blk, sk| crate::subpel_mc::block::portable(backend, blk, sk, None),
         |blks, out, st, stg| {
-            portable::compound_u16(backend, blks, i32::from(WEIGHT), MAX, stg, out, st);
+            portable::compound_u16(
+                backend,
+                blks,
+                i32::from(WEIGHT),
+                MAX,
+                stg,
+                rows(out, st, blks[0]),
+            );
         },
     );
     #[cfg(target_arch = "aarch64")]
@@ -86,14 +93,18 @@ fn kernel_timing_word_interpolation() {
                 native::predict(tok, blk, sk);
             },
             |blks, out, st, _| {
-                native::compound_cell(tok, blks, CLIP, out, st);
+                native::compound_cell(tok, blks, CLIP, rows(out, st, blks[0]));
             },
         );
         register_cell_routes(
             nisa,
             &nfix,
             &input,
-            |vs, ws, out, st| native::compound_windows(tok, vs, ws, [BOUNDS; 2], CLIP, out, st),
+            |vs, ws, out, st| {
+                let side = usize::from(ws[0].w);
+                let out = StridedMut::new(out, st, side, side).unwrap();
+                native::compound_windows(tok, vs, ws, [BOUNDS; 2], CLIP, out)
+            },
             |pls, sh, cells| native::program(tok, pls, sh, cells, CLIP),
         );
     }
@@ -176,14 +187,8 @@ fn register(
             WORD_GUARD,
             None,
             |output, stride| {
-                predict(
-                    black_box(&blk),
-                    &mut Sink::PutWide {
-                        output,
-                        stride,
-                        max: MAX,
-                    },
-                );
+                let output = rows(output, stride, &blk);
+                predict(black_box(&blk), &mut Sink::PutWide { output, max: MAX });
             },
             || (reference_subpel(input, SIDE, SIDE, &prm), ()),
         );
@@ -193,7 +198,10 @@ fn register(
             &[pos(&prm)],
             PREP_GUARD,
             None,
-            |output, stride| predict(black_box(&blk), &mut Sink::Prep { output, stride }),
+            |output, stride| {
+                let output = rows(output, stride, &blk);
+                predict(black_box(&blk), &mut Sink::Prep { output });
+            },
             || (prep(input, &prm), ()),
         );
         if selected_case(&format!("{wl}/average-weighted/{var}")) {
@@ -219,8 +227,7 @@ fn register(
                         &mut Sink::AverageWide {
                             pred0: black_box(&p0),
                             forward: i32::from(WEIGHT),
-                            output,
-                            stride,
+                            output: rows(output, stride, &blk),
                             max: MAX,
                         },
                     );
@@ -426,4 +433,9 @@ impl WordCase<'_> {
             },
         );
     }
+}
+
+/// The `block`-sized rows of `output`, `stride` apart.
+fn rows<'a, T, S>(output: &'a mut [T], stride: usize, block: &Block<'_, S>) -> StridedMut<'a, T> {
+    StridedMut::new(output, stride, block.w, block.h).unwrap()
 }

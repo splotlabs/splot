@@ -5,6 +5,7 @@
 
 use crate::error::{ReconError, Result};
 use crate::format::{BitDepth, ReconSample};
+use crate::plane_buf::StridedMut;
 use crate::views::PlaneSlice;
 use splot_core::simd::SimdBackend;
 
@@ -184,32 +185,30 @@ pub fn subpel_predict_block_strided_into_with<T: ReconSample, O: ReconSample>(
             .is_some_and(|end| end <= out.len())
     {
         let window = block::Window::new(params.interp, w, h, [params.start_x, params.start_y]);
-        if let Some(origin) = window.origin(reference.geometry(), params.bounds()) {
-            let blk = window.block(src, reference.stride_samples(), origin);
-            eight_bit::put(backend, &blk, out, output_stride);
-            return Ok(());
-        }
-        if let Some(view) = reference.as_u8()
-            && block::with_block(backend, &window, view, params.bounds(), 0, |block| {
-                eight_bit::put(backend, block, out, output_stride);
-            })
-            .is_some()
-        {
-            return Ok(());
+        if let Some(mut out) = StridedMut::new(out, output_stride, w, h) {
+            if let Some(origin) = window.origin(reference.geometry(), params.bounds()) {
+                let blk = window.block(src, reference.stride_samples(), origin);
+                eight_bit::put(backend, &blk, out);
+                return Ok(());
+            }
+            if let Some(view) = reference.as_u8()
+                && block::with_block(backend, &window, view, params.bounds(), 0, |block| {
+                    eight_bit::put(backend, block, out.reborrow());
+                })
+                .is_some()
+            {
+                return Ok(());
+            }
         }
     }
     crate::intra_dc_math::validate_sample_type::<O>(params.bit_depth)?;
     validate_subpel_params(params)?;
-    validate_output_len(params, output.len(), output_stride)?;
-    let sink = if let Some(out) = O::u8_slice_mut(&mut *output) {
-        Sink::Put {
-            output: out,
-            stride: output_stride,
-        }
-    } else if let Some(out) = O::u16_slice_mut(output) {
+    let mut output = output_rows(params, output, output_stride)?;
+    let sink = if let Some(out) = output.reborrow().cast::<u8>() {
+        Sink::Put { output: out }
+    } else if let Some(out) = output.cast::<u16>() {
         Sink::PutWide {
             output: out,
-            stride: output_stride,
             max: params.bit_depth.max_sample(),
         }
     } else {
@@ -237,6 +236,17 @@ fn validate_output_len(
     Ok(())
 }
 
+/// The `params.w` x `params.h` rows of `output`, `stride` apart.
+fn output_rows<'a, O>(
+    params: &SubpelPredictParams,
+    output: &'a mut [O],
+    stride: usize,
+) -> Result<StridedMut<'a, O>> {
+    validate_output_len(params, output.len(), stride)?;
+    StridedMut::new(output, stride, params.w, params.h)
+        .ok_or(crate::error::ovf("strided subpel output rows"))
+}
+
 /// Writes one compound intermediate predictor into strided storage using `backend`.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn subpel_predict_block_compound_intermediate_into_with<
@@ -251,17 +261,14 @@ pub fn subpel_predict_block_compound_intermediate_into_with<
     output_stride: usize,
 ) -> Result<()> {
     validate_subpel_params(params)?;
-    validate_output_len(params, output.len(), output_stride)?;
     let sink = match P::slice_mut(output) {
         Ok(output) => Sink::Prep {
-            output,
-            stride: output_stride,
+            output: output_rows(params, output, output_stride)?,
         },
         Err(output) => {
             narrow_admitted(reference, params)?;
             Sink::PrepNarrow {
-                output,
-                stride: output_stride,
+                output: output_rows(params, output, output_stride)?,
             }
         }
     };
@@ -354,13 +361,13 @@ pub fn subpel_predict_block_compound_average_strided_into_with<
     crate::intra_dc_math::validate_sample_type::<O>(params.bit_depth)?;
     validate_compound_average(params, pred0, output.len(), output_stride)?;
     let forward = i32::from(cwp_weight);
-    let sink = if let Some(output) = O::u8_slice_mut(&mut *output) {
+    let mut output = output_rows(params, output, output_stride)?;
+    let sink = if let Some(output) = output.reborrow().cast::<u8>() {
         match P::slice(pred0) {
             Ok(pred0) => Sink::Average {
                 pred0,
                 forward,
                 output,
-                stride: output_stride,
             },
             Err(pred0) => {
                 narrow_admitted(reference, params)?;
@@ -368,11 +375,10 @@ pub fn subpel_predict_block_compound_average_strided_into_with<
                     pred0,
                     forward,
                     output,
-                    stride: output_stride,
                 }
             }
         }
-    } else if let Some(output) = O::u16_slice_mut(output) {
+    } else if let Some(output) = output.cast::<u16>() {
         let Ok(pred0) = P::slice(pred0) else {
             return Err(ReconError::SampleTypeUnsupportedBitDepth {
                 sample_type: "i16",
@@ -383,7 +389,6 @@ pub fn subpel_predict_block_compound_average_strided_into_with<
             pred0,
             forward,
             output,
-            stride: output_stride,
             max: params.bit_depth.max_sample(),
         }
     } else {
@@ -414,7 +419,7 @@ pub fn subpel_predict_block_compound_average_fast_validated_strided_into_with<
     if !fast_admitted(params0, params1) {
         return Ok(false);
     }
-    validate_output_len(params0, output.len(), output_stride)?;
+    let output = output_rows(params0, output, output_stride)?;
     let windows =
         [params0, params1].map(|p| block::Window::new(p.interp, p.w, p.h, [p.start_x, p.start_y]));
     let bounds = [params0.bounds(), params1.bounds()];
@@ -426,7 +431,6 @@ pub fn subpel_predict_block_compound_average_fast_validated_strided_into_with<
         bounds,
         clip,
         output,
-        output_stride,
     ))
 }
 
@@ -438,8 +442,7 @@ fn compound_windows<T: ReconSample, O: ReconSample>(
     windows: [block::Window; 2],
     bounds: [[i32; 4]; 2],
     clip: (i32, u16),
-    output: &mut [O],
-    output_stride: usize,
+    output: StridedMut<'_, O>,
 ) -> bool {
     if let (Some(o0), Some(o1)) = (
         windows[0].origin(references[0].geometry(), bounds[0]),
@@ -451,7 +454,7 @@ fn compound_windows<T: ReconSample, O: ReconSample>(
         ) {
             let b0 = windows[0].block(s0, references[0].stride_samples(), o0);
             let b1 = windows[1].block(s1, references[1].stride_samples(), o1);
-            return block::compound_blocks(backend, [&b0, &b1], clip, output, output_stride);
+            return block::compound_blocks(backend, [&b0, &b1], clip, output);
         }
         if let (Some(s0), Some(s1)) = (
             T::u16_slice(references[0].samples()),
@@ -459,18 +462,10 @@ fn compound_windows<T: ReconSample, O: ReconSample>(
         ) {
             let b0 = windows[0].block(s0, references[0].stride_samples(), o0);
             let b1 = windows[1].block(s1, references[1].stride_samples(), o1);
-            return block::compound_blocks(backend, [&b0, &b1], clip, output, output_stride);
+            return block::compound_blocks(backend, [&b0, &b1], clip, output);
         }
     }
-    compound_windows_emulated(
-        backend,
-        references,
-        windows,
-        bounds,
-        clip,
-        output,
-        output_stride,
-    )
+    compound_windows_emulated(backend, references, windows, bounds, clip, output)
 }
 
 #[cold]
@@ -481,29 +476,12 @@ fn compound_windows_emulated<T: ReconSample, O: ReconSample>(
     windows: [block::Window; 2],
     bounds: [[i32; 4]; 2],
     clip: (i32, u16),
-    output: &mut [O],
-    output_stride: usize,
+    output: StridedMut<'_, O>,
 ) -> bool {
     if let [Some(first), Some(second)] = references.map(PlaneSlice::as_u8) {
-        block::compound_emulated(
-            backend,
-            [first, second],
-            windows,
-            bounds,
-            clip,
-            output,
-            output_stride,
-        )
+        block::compound_emulated(backend, [first, second], windows, bounds, clip, output)
     } else if let [Some(first), Some(second)] = references.map(PlaneSlice::as_u16) {
-        block::compound_emulated(
-            backend,
-            [first, second],
-            windows,
-            bounds,
-            clip,
-            output,
-            output_stride,
-        )
+        block::compound_emulated(backend, [first, second], windows, bounds, clip, output)
     } else {
         false
     }

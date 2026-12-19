@@ -123,7 +123,7 @@ pub use mhccp::{
     MHCCP_BITS, MhccpEdge, MhccpPredictor, PredictedSample, derive_mhccp_params_with,
     mul_fixed32_adapt,
 };
-pub use plane_buf::{LentRows, PLANE_ALIGNMENT, PlaneBuf, plane_buf};
+pub use plane_buf::{LentRows, PLANE_ALIGNMENT, PlaneBuf, RowsMut, StridedMut, plane_buf};
 pub use plane_pool::PlanePool;
 mod reconstruct;
 mod reconstruct_block;

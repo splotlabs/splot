@@ -6,6 +6,7 @@
 use super::super::block::{Block, Sink, Taps};
 use super::super::rows::{self, Average, Out, Prep, Put};
 use super::pairs;
+use crate::StridedMut;
 use core::arch::x86_64::*;
 use fearless_simd::{Avx2, SimdBase, SimdFrom, i16x8, i16x16, u8x16, u8x32};
 
@@ -35,8 +36,8 @@ fn admits_put_cell(block: &Block<'_, u8>) -> bool {
     reason = "preserve direct cell call in byte put"
 )]
 #[inline(always)]
-fn put_cell(t: Avx2, block: &Block<'_, u8>, output: &mut [u8], stride: usize) -> bool {
-    cell::put(t, block, block.w, output, stride)
+fn put_cell(t: Avx2, block: &Block<'_, u8>, output: StridedMut<'_, u8>) -> bool {
+    cell::put(t, block, block.w, output)
 }
 
 #[expect(
@@ -44,8 +45,8 @@ fn put_cell(t: Avx2, block: &Block<'_, u8>, output: &mut [u8], stride: usize) ->
     reason = "preserve direct strip call in byte put"
 )]
 #[inline(always)]
-fn put_strips(t: Avx2, block: &Block<'_, u8>, output: &mut [u8], stride: usize) -> bool {
-    put_on(t, block, output, stride);
+fn put_strips(t: Avx2, block: &Block<'_, u8>, output: StridedMut<'_, u8>) -> bool {
+    put_on(t, block, output);
     true
 }
 
@@ -57,7 +58,7 @@ pub(in crate::subpel_mc) struct BytePutEntry {
     pub(in crate::subpel_mc) required_features: &'static [&'static str],
     pub(in crate::subpel_mc) constraints: &'static str,
     pub(in crate::subpel_mc) admits: fn(&Block<'_, u8>) -> bool,
-    pub(in crate::subpel_mc) call: fn(Avx2, &Block<'_, u8>, &mut [u8], usize) -> bool,
+    pub(in crate::subpel_mc) call: fn(Avx2, &Block<'_, u8>, StridedMut<'_, u8>) -> bool,
 }
 
 macro_rules! declare_byte_put {
@@ -71,9 +72,9 @@ macro_rules! declare_byte_put {
             call: $call:expr $(,)?
         }
     ),+ $(,)?) => {
-        pub(in crate::subpel_mc) fn put(t: Avx2, block: &Block<'_, u8>, output: &mut [u8], stride: usize) -> bool {
+        pub(in crate::subpel_mc) fn put(t: Avx2, block: &Block<'_, u8>, mut output: StridedMut<'_, u8>) -> bool {
             $(
-                if ($admits)(block) && ($call)(t, block, output, stride) {
+                if ($admits)(block) && ($call)(t, block, output.reborrow()) {
                     return true;
                 }
             )+
@@ -123,43 +124,41 @@ pub(in crate::subpel_mc) fn selected_byte_put(
     stride: usize,
 ) -> Option<&'static BytePutEntry> {
     let mut scratch = vec![0u8; block.h * stride];
-    BYTE_PUT_KERNELS
-        .iter()
-        .find(|entry| (entry.admits)(block) && (entry.call)(t, block, &mut scratch, stride))
+    BYTE_PUT_KERNELS.iter().find(|entry| {
+        (entry.admits)(block)
+            && StridedMut::new(&mut scratch, stride, block.w, block.h)
+                .is_some_and(|output| (entry.call)(t, block, output))
+    })
 }
 
 pub(super) fn put_pair(
     t: Avx2,
     blocks: [&Block<'_, u8>; 2],
-    outputs: [(&mut [u8], usize); 2],
+    outputs: [StridedMut<'_, u8>; 2],
 ) -> bool {
     blocks
         .into_iter()
         .zip(outputs)
-        .all(|(block, (output, stride))| put(t, block, output, stride))
+        .all(|(block, output)| put(t, block, output))
 }
 
 pub(super) fn compound_cell<const P: usize>(
     t: Avx2,
     pairs: [[&Block<'_, u8>; 2]; P],
     forward: i32,
-    outputs: [(&mut [u8], usize); P],
+    outputs: [StridedMut<'_, u8>; P],
 ) -> bool {
-    pairs
-        .into_iter()
-        .zip(outputs)
-        .all(|(blocks, (output, stride))| {
-            cell::compound(t, blocks, blocks[0].w, forward, &mut *output, stride)
-                || compound_fullpel(t, blocks, forward, output, stride)
-        })
+    pairs.into_iter().zip(outputs).all(|(blocks, mut output)| {
+        cell::compound(t, blocks, blocks[0].w, forward, output.reborrow())
+            || compound_fullpel(t, blocks, forward, output)
+    })
 }
 
-pub(super) fn compound_fullpel(
+pub(in crate::subpel_mc) fn compound_fullpel(
     t: Avx2,
     blocks: [&Block<'_, u8>; 2],
     forward: i32,
-    output: &mut [u8],
-    stride: usize,
+    output: StridedMut<'_, u8>,
 ) -> bool {
     if !fits(blocks[0]) || !fits(blocks[1]) {
         return false;
@@ -169,18 +168,18 @@ pub(super) fn compound_fullpel(
         .all(|b| b.horizontal.is_none() && b.vertical.is_none());
     if still && forward == 8 && blocks[0].w >= 16 {
         if blocks[0].w < 32 {
-            still_average16(t, blocks, output, stride);
+            still_average16(t, blocks, output);
         } else {
-            still_average32(t, blocks, output, stride);
+            still_average32(t, blocks, output);
         }
         return true;
     }
     let len = blocks[0].w * blocks[0].h;
     if len <= 64 {
-        compound_on(t, blocks, forward, &mut [0; 64], output, stride);
+        compound_on(t, blocks, forward, &mut [0; 64], output);
     } else {
         super::super::with_compound_pred0_narrow(len, |pred0| {
-            compound_on(t, blocks, forward, pred0, output, stride);
+            compound_on(t, blocks, forward, pred0, output);
         });
     }
     true
@@ -190,12 +189,12 @@ pub(super) fn compound_strips<const P: usize>(
     t: Avx2,
     pairs: [[&Block<'_, u8>; 2]; P],
     forward: i32,
-    outputs: [(&mut [u8], usize); P],
+    outputs: [StridedMut<'_, u8>; P],
 ) -> bool {
     pairs
         .into_iter()
         .zip(outputs)
-        .all(|(blocks, (output, stride))| compound_fullpel(t, blocks, forward, output, stride))
+        .all(|(blocks, output)| compound_fullpel(t, blocks, forward, output))
 }
 
 const fn pair_shuffles(half_rows: bool) -> [[u8; 32]; 4] {
@@ -220,32 +219,6 @@ const fn pair_shuffles(half_rows: bool) -> [[u8; 32]; 4] {
 
 const LANE_SHUFFLES: [[u8; 32]; 4] = pair_shuffles(false);
 const HALF_SHUFFLES: [[u8; 32]; 4] = pair_shuffles(true);
-
-pub(in crate::subpel_mc) trait RowStart:
-    Copy + core::ops::Add<Output = Self> + core::ops::Mul<Output = Self> + From<u8>
-{
-    fn row_mut<const N: usize>(self, output: &mut [u8]) -> Option<&mut [u8; N]>;
-}
-
-impl RowStart for usize {
-    #[expect(clippy::inline_always, reason = "measured subpel hot path")]
-    #[inline(always)]
-    fn row_mut<const N: usize>(self, output: &mut [u8]) -> Option<&mut [u8; N]> {
-        output.get_mut(self..)?.first_chunk_mut::<N>()
-    }
-}
-
-impl RowStart for u32 {
-    #[expect(clippy::inline_always, reason = "measured subpel hot path")]
-    #[inline(always)]
-    fn row_mut<const N: usize>(self, output: &mut [u8]) -> Option<&mut [u8; N]> {
-        let at = self as usize;
-        if at + N > output.len() {
-            return None;
-        }
-        output.get_mut(at..)?.first_chunk_mut::<N>()
-    }
-}
 
 macro_rules! shapes {
     ($key:expr, $max_h:expr, $max_v:expr, $call:ident, $decline:expr) => {
@@ -278,8 +251,8 @@ fearless_simd::kernel!(
 
 fearless_simd::kernel!(
     #[inline]
-    fn put_on(t: Avx2, block: &Block<'_, u8>, output: &mut [u8], stride: usize) {
-        strips(t, block, &mut Put { output, stride });
+    fn put_on(t: Avx2, block: &Block<'_, u8>, output: StridedMut<'_, u8>) {
+        strips(t, block, &mut Put { output });
     }
 );
 
@@ -290,21 +263,16 @@ fearless_simd::kernel!(
         blocks: [&Block<'_, u8>; 2],
         forward: i32,
         pred0: &mut [i16],
-        output: &mut [u8],
-        stride: usize,
+        output: StridedMut<'_, u8>,
     ) {
-        let w = blocks[0].w;
-        let Some(pred0) = pred0.get_mut(..w * blocks[0].h) else {
+        let (w, h) = (blocks[0].w, blocks[0].h);
+        let Some(pred0) = pred0.get_mut(..w * h) else {
             return;
         };
-        strips(
-            t,
-            blocks[0],
-            &mut Prep {
-                output: &mut *pred0,
-                stride: w,
-            },
-        );
+        let Some(stage) = StridedMut::new(&mut *pred0, w, w, h) else {
+            return;
+        };
+        strips(t, blocks[0], &mut Prep { output: stage });
         strips(
             t,
             blocks[1],
@@ -313,7 +281,6 @@ fearless_simd::kernel!(
                 w,
                 forward,
                 output,
-                stride,
             },
         );
     }
@@ -324,7 +291,8 @@ macro_rules! still_average {
         fearless_simd::kernel!(
             /// Stores the rounded mean of the samples of two `blocks`, at least one vector wide, in strips of that vector.
             #[inline]
-            fn $name(t: Avx2, blocks: [&Block<'_, u8>; 2], output: &mut [u8], stride: usize) {
+            fn $name(t: Avx2, blocks: [&Block<'_, u8>; 2], output: StridedMut<'_, u8>) {
+                let mut output = output;
                 let (w, h) = (blocks[0].w, blocks[0].h);
                 let mean = |a: &[u8], b: &[u8], target: &mut [u8]| {
                     let (a, b) = (a.first_chunk::<$n>(), b.first_chunk::<$n>());
@@ -338,7 +306,7 @@ macro_rules! still_average {
                         let span = rows::span(block.stride, h)?;
                         rows::rows(block.source, block.origin + col, span, $n)
                     });
-                    let targets = rows::rows_mut(output, col, stride, $n, h);
+                    let targets = rows::view_rows(&mut output, col, $n, h);
                     let (Some((a, last_a)), Some((b, last_b)), Some((targets, target))) =
                         (first, second, targets)
                     else {
@@ -814,14 +782,12 @@ impl Horizontal {
 
 #[inline]
 #[target_feature(enable = "avx2")]
-pub(in crate::subpel_mc) fn store_rows<const W: usize, S: RowStart>(
+pub(in crate::subpel_mc) fn store_rows<const W: usize>(
     t: Avx2,
-    output: &mut [u8],
-    at: S,
-    stride: S,
+    output: &mut StridedMut<'_, u8>,
+    top: usize,
     values: __m256i,
 ) {
-    let row = |row: u8| at + S::from(row) * stride;
     let packed = _mm256_packus_epi16(values, values);
     let lanes = _mm256_castsi256_si128(_mm256_permute4x64_epi64::<0b1000>(packed));
     match W {
@@ -832,22 +798,22 @@ pub(in crate::subpel_mc) fn store_rows<const W: usize, S: RowStart>(
                 _mm_extract_epi32::<2>(lanes),
                 _mm_extract_epi32::<3>(lanes),
             ];
-            for (index, word) in (0..).zip(words) {
-                if let Some(slot) = row(index).row_mut::<4>(output) {
+            for (row, word) in (top..).zip(words) {
+                if let Some(slot) = output.row_mut(row).and_then(<[u8]>::first_chunk_mut::<4>) {
                     *slot = word.to_le_bytes();
                 }
             }
         }
         8 => {
             let words = [_mm_cvtsi128_si64(lanes), _mm_extract_epi64::<1>(lanes)];
-            for (index, word) in (0..).zip(words) {
-                if let Some(slot) = row(index).row_mut::<8>(output) {
+            for (row, word) in (top..).zip(words) {
+                if let Some(slot) = output.row_mut(row).and_then(<[u8]>::first_chunk_mut::<8>) {
                     *slot = word.to_le_bytes();
                 }
             }
         }
         _ => {
-            if let Some(slot) = at.row_mut::<16>(output) {
+            if let Some(slot) = output.row_mut(top).and_then(<[u8]>::first_chunk_mut::<16>) {
                 u8x16::<Avx2>::simd_from(t, lanes).store_array(slot);
             }
         }
@@ -890,13 +856,18 @@ mod tests {
             12,
             win.origin([12, 12, 16, 192], [0, 0, 11, 15]).unwrap(),
         );
-        assert!(admits_put_cell(&blk) && !put_cell(token, &blk, &mut [0xa5u8; 16], 4));
+        let mut out = [0xa5u8; 16];
+        let view = StridedMut::new(&mut out, 4, 4, 4).unwrap();
+        assert!(admits_put_cell(&blk) && !put_cell(token, &blk, view));
         assert_eq!(
             selected_byte_put(token, &blk, 4).map(|e| e.id),
             Some("subpel.byte-put.strips.avx2")
         );
-        let mut out = [0xa5u8; 16];
-        assert!(put(token, &blk, &mut out, 4));
+        assert!(put(
+            token,
+            &blk,
+            StridedMut::new(&mut out, 4, 4, 4).unwrap()
+        ));
         assert!(
             out.iter()
                 .map(|&v| u16::from(v))

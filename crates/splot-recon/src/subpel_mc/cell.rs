@@ -5,8 +5,8 @@
 
 use super::block::{self, Window};
 use super::{CellPlacement, InterpolationFilter};
-use crate::PlaneSlice;
 use crate::format::ReconSample;
+use crate::{PlaneSlice, StridedMut};
 use fearless_simd::{Simd, prelude::*, u8x16, u16x8, u32x4, u64x2};
 use splot_core::simd::SimdBackend;
 
@@ -24,15 +24,16 @@ pub(super) fn compound_at<P: block::Sample>(
     stride: usize,
 ) -> bool {
     (size == 4 || size == 8)
-        && block::compound(
-            backend,
-            references,
-            placements.map(|(start, _)| Window::new(interp, size, size, start)),
-            placements.map(|(_, bounds)| bounds),
-            clip,
-            output,
-            stride,
-        )
+        && StridedMut::new(output, stride, size, size).is_some_and(|output| {
+            block::compound(
+                backend,
+                references,
+                placements.map(|(start, _)| Window::new(interp, size, size, start)),
+                placements.map(|(_, bounds)| bounds),
+                clip,
+                output,
+            )
+        })
 }
 
 #[expect(clippy::inline_always)]
@@ -42,8 +43,7 @@ fn fullpel_cell<S: Simd, const N: usize>(
     sources: [(&[u8], usize); 2],
     origins: [usize; 2],
     forward: i32,
-    output: &mut [u8],
-    stride: usize,
+    output: &mut StridedMut<'_, u8>,
 ) {
     let load_rows = |(samples, step): (&[u8], usize), origin: usize, row: usize| -> u8x16<S> {
         let at = |lane: usize| origin + (row + lane) * step;
@@ -83,7 +83,7 @@ fn fullpel_cell<S: Simd, const N: usize>(
             let words = bytes.bitcast::<u64x2<S>>();
             for lane in 0..2 {
                 if let Some(slot) = output
-                    .get_mut((row + lane) * stride..)
+                    .row_mut(row + lane)
                     .and_then(<[u8]>::first_chunk_mut::<8>)
                 {
                     *slot = words[lane].to_le_bytes();
@@ -93,7 +93,7 @@ fn fullpel_cell<S: Simd, const N: usize>(
             let words = bytes.bitcast::<u32x4<S>>();
             for lane in 0..4 {
                 if let Some(slot) = output
-                    .get_mut((row + lane) * stride..)
+                    .row_mut(row + lane)
                     .and_then(<[u8]>::first_chunk_mut::<4>)
                 {
                     *slot = words[lane].to_le_bytes();
@@ -110,8 +110,7 @@ fn fullpel_cell_u16<S: Simd, const N: usize>(
     sources: [(&[u16], usize); 2],
     origins: [usize; 2],
     (forward, max): (i32, u16),
-    output: &mut [u16],
-    stride: usize,
+    output: &mut StridedMut<'_, u16>,
 ) {
     let rows = |(samples, step): (&[u16], usize), origin: usize, row: usize| -> u16x8<S> {
         let at = |lane: usize| origin + (row + lane) * step;
@@ -151,10 +150,7 @@ fn fullpel_cell_u16<S: Simd, const N: usize>(
         }
         .min(max);
         if N == 8 {
-            if let Some(slot) = output
-                .get_mut(row * stride..)
-                .and_then(<[u16]>::first_chunk_mut::<8>)
-            {
+            if let Some(slot) = output.row_mut(row).and_then(<[u16]>::first_chunk_mut::<8>) {
                 average.store_array(slot);
             }
             continue;
@@ -162,7 +158,7 @@ fn fullpel_cell_u16<S: Simd, const N: usize>(
         let lanes = average.to_array();
         for lane in 0..2 {
             if let Some(slot) = output
-                .get_mut((row + lane) * stride..)
+                .row_mut(row + lane)
                 .and_then(<[u16]>::first_chunk_mut::<4>)
             {
                 *slot = core::array::from_fn(|column| lanes[4 * lane + column]);
@@ -177,15 +173,15 @@ pub(super) fn fullpel_u8(
     origins: [usize; 2],
     size: usize,
     forward: i32,
-    output: &mut [u8],
-    stride: usize,
+    mut output: StridedMut<'_, u8>,
 ) -> bool {
     let 0..=16 = forward else { return false };
+    let output = &mut output;
     splot_core::with_simd!(backend, simd => match (size, forward) {
-        (4, 8) => fullpel_cell::<_, 4>(simd, sources, origins, 8, output, stride),
-        (4, _) => fullpel_cell::<_, 4>(simd, sources, origins, forward, output, stride),
-        (_, 8) => fullpel_cell::<_, 8>(simd, sources, origins, 8, output, stride),
-        _ => fullpel_cell::<_, 8>(simd, sources, origins, forward, output, stride),
+        (4, 8) => fullpel_cell::<_, 4>(simd, sources, origins, 8, output),
+        (4, _) => fullpel_cell::<_, 4>(simd, sources, origins, forward, output),
+        (_, 8) => fullpel_cell::<_, 8>(simd, sources, origins, 8, output),
+        _ => fullpel_cell::<_, 8>(simd, sources, origins, forward, output),
     });
     true
 }
@@ -196,12 +192,11 @@ pub(super) fn fullpel_u16(
     origins: [usize; 2],
     size: usize,
     clip: (i32, u16),
-    output: &mut [u16],
-    stride: usize,
+    mut output: StridedMut<'_, u16>,
 ) -> bool {
     let 0..=16 = clip.0 else { return false };
     splot_core::with_simd!(backend, simd => {
-        fullpel_u16_simd(simd, sources, origins, size, clip, output, stride);
+        fullpel_u16_simd(simd, sources, origins, size, clip, &mut output);
     });
     true
 }
@@ -213,15 +208,14 @@ pub(super) fn fullpel_u16_simd<S: Simd>(
     origins: [usize; 2],
     size: usize,
     clip: (i32, u16),
-    output: &mut [u16],
-    stride: usize,
+    output: &mut StridedMut<'_, u16>,
 ) {
     splot_core::in_scope!(simd, {
         match (size, clip.0) {
-            (4, 8) => fullpel_cell_u16::<_, 4>(simd, sources, origins, (8, clip.1), output, stride),
-            (4, _) => fullpel_cell_u16::<_, 4>(simd, sources, origins, clip, output, stride),
-            (_, 8) => fullpel_cell_u16::<_, 8>(simd, sources, origins, (8, clip.1), output, stride),
-            _ => fullpel_cell_u16::<_, 8>(simd, sources, origins, clip, output, stride),
+            (4, 8) => fullpel_cell_u16::<_, 4>(simd, sources, origins, (8, clip.1), output),
+            (4, _) => fullpel_cell_u16::<_, 4>(simd, sources, origins, clip, output),
+            (_, 8) => fullpel_cell_u16::<_, 8>(simd, sources, origins, (8, clip.1), output),
+            _ => fullpel_cell_u16::<_, 8>(simd, sources, origins, clip, output),
         }
     });
 }
@@ -462,11 +456,11 @@ fn cell_by_cell<P: block::Sample>(
             let at = row as usize * stride + col as usize;
             let Some(output) = output
                 .get_mut(at..)
-                .filter(|output| (size - 1) * stride + size <= output.len())
+                .and_then(|output| StridedMut::new(output, stride, size, size))
             else {
                 continue;
             };
-            if block::compound(backend, *views, windows, bounds, clip, output, stride) {
+            if block::compound(backend, *views, windows, bounds, clip, output) {
                 written[index / 64 % 4] |= 1 << (index % 64);
             }
         }

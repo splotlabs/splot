@@ -53,32 +53,37 @@ fearless_simd::kernel!(
     fn predict_lanes(t: Avx2, block: &Block<'_, u16>, sink: &mut Sink<'_>) {
         let w = block.w;
         match sink {
-            Sink::PutWide {
-                output,
-                stride,
-                max,
-            } => {
-                let stride = *stride;
-                shapes(t, block, &mut Put { output, stride }, *max);
+            Sink::PutWide { output, max } => {
+                shapes(
+                    t,
+                    block,
+                    &mut Put {
+                        output: output.reborrow(),
+                    },
+                    *max,
+                );
             }
-            Sink::Prep { output, stride } => {
-                let stride = *stride;
-                shapes(t, block, &mut Prep { output, stride }, 0);
+            Sink::Prep { output } => {
+                shapes(
+                    t,
+                    block,
+                    &mut Prep {
+                        output: output.reborrow(),
+                    },
+                    0,
+                );
             }
             Sink::AverageWide {
                 pred0,
                 forward,
                 output,
-                stride,
                 max,
             } => {
-                let (forward, stride) = (*forward, *stride);
                 let out = &mut Average {
                     pred0,
                     w,
-                    forward,
-                    output,
-                    stride,
+                    forward: *forward,
+                    output: output.reborrow(),
                 };
                 shapes(t, block, out, *max);
             }

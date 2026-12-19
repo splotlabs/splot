@@ -12,7 +12,7 @@ use super::super::super::rows;
 use super::{
     average, interleave, load8, madds, pair, pairs_of, round, store_u16, sums_of, weights,
 };
-use crate::PlaneSlice;
+use crate::{PlaneSlice, StridedMut};
 use core::arch::x86_64::*;
 use fearless_simd::{Avx2, i32x8};
 
@@ -84,18 +84,18 @@ fearless_simd::kernel!(
         t: Avx2,
         blocks: [&Block<'_, u16>; 2],
         clip: (i32, u16),
-        output: &mut [u16],
-        stride: usize,
+        output: StridedMut<'_, u16>,
     ) {
+        let mut output = output;
         let [a, b] = blocks.map(|block| {
             let reads = Reads::in_place(block.origin, block.stride);
             (reads, false, block.horizontal, block.vertical)
         });
         let sources = [blocks[0].source, blocks[1].source];
         if blocks[0].w == 4 {
-            store_cell::<4>(t, sources, ([&a, &b], [0; 2]), clip, output, stride);
+            store_cell::<4>(t, sources, ([&a, &b], [0; 2]), clip, &mut output);
         } else {
-            store_cell::<8>(t, sources, ([&a, &b], [0; 2]), clip, output, stride);
+            store_cell::<8>(t, sources, ([&a, &b], [0; 2]), clip, &mut output);
         }
     }
 );
@@ -107,9 +107,9 @@ fearless_simd::kernel!(
         windows: &[Window; 2],
         bounds: [[i32; 4]; 2],
         clip: (i32, u16),
-        output: &mut [u16],
-        stride: usize,
+        output: StridedMut<'_, u16>,
     ) -> bool {
+        let mut output = output;
         let sources = [views[0].samples(), views[1].samples()];
         macro_rules! cell {
             ($w:literal) => {{
@@ -119,7 +119,7 @@ fearless_simd::kernel!(
                 ) else {
                     return false;
                 };
-                store_cell::<$w>(t, sources, ([&a, &b], [0; 2]), clip, output, stride)
+                store_cell::<$w>(t, sources, ([&a, &b], [0; 2]), clip, &mut output)
             }};
         }
         if windows[0].w == 4 {
@@ -181,11 +181,14 @@ fn run_program<const W: usize>(
                 continue;
             };
             let at = row as usize * *stride + col as usize;
-            let Some(output) = output.get_mut(at..) else {
+            let Some(mut output) = output
+                .get_mut(at..)
+                .and_then(|output| StridedMut::new(output, *stride, W, W))
+            else {
                 continue;
             };
             let sources = [views[0].samples(), views[1].samples()];
-            if store_cell::<W>(t, sources, ([&a, &b], alone), clip, output, *stride) {
+            if store_cell::<W>(t, sources, ([&a, &b], alone), clip, &mut output) {
                 written[index / 64 % 4] |= 1 << (index % 64);
             }
         }
@@ -200,20 +203,16 @@ fn store_cell<const W: usize>(
     sources: [&[u16]; 2],
     ([a, b], alone): ([&Placed; 2], [u64; 2]),
     (forward, max): (i32, u16),
-    output: &mut [u16],
-    stride: usize,
+    output: &mut StridedMut<'_, u16>,
 ) -> bool {
-    let span = (W - 1).checked_mul(stride);
-    if stride < W
-        || span.is_none_or(|span| output.len().checked_sub(W).is_none_or(|room| span > room))
-    {
+    let Some(mut output) = output.sub(0, 0, W, W) else {
         return false;
-    }
+    };
     let still = |placed: &Placed| !placed.1 && placed.2.is_none() && placed.3.is_none();
     if still(a) && still(b) && alone == [0; 2] && (0..=16).contains(&forward) {
         let sources = [(sources[0], a.0.stride), (sources[1], b.0.stride)];
         let origins = [a.0.base, b.0.base];
-        fullpel_u16_simd(t, sources, origins, W, (forward, max), output, stride);
+        fullpel_u16_simd(t, sources, origins, W, (forward, max), &mut output);
         return true;
     }
     let (Some(first), Some(second)) = (
@@ -223,7 +222,7 @@ fn store_cell<const W: usize>(
         return false;
     };
     let [first, second] = cover::<_, i32x8<_>, _, 8>(t, [first, second], alone);
-    let Some((mut rows, last)) = rows::rows_mut(output, 0, stride, W, W) else {
+    let Some((mut rows, last)) = rows::view_rows(&mut output, 0, W, W) else {
         return false;
     };
     let mut last = Some(last);
