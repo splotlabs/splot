@@ -2,6 +2,40 @@
 
 ## Unreleased
 
+## [0.15.0](https://github.com/splotlabs/splot/compare/v0.14.0...v0.15.0) - 2026-12-19
+
+### Added
+
+- *(decode)* record bounded wall times for coded frame tasks ([#2582](https://github.com/splotlabs/splot/pull/2582))
+
+### Fixed
+
+- *(parser)* frame raw input with one framer ([#2568](https://github.com/splotlabs/splot/pull/2568))
+
+### Other
+
+- *(mc)* route 2-wide blocks through the 4-wide kernels ([#2567](https://github.com/splotlabs/splot/pull/2567))
+- *(decode)* reuse the parent palette prediction across transforms ([#2577](https://github.com/splotlabs/splot/pull/2577))
+- *(decode)* limit segment prediction flags to live rows ([#2575](https://github.com/splotlabs/splot/pull/2575))
+- *(decode)* retain only collocated luma mode and FSC ([#2574](https://github.com/splotlabs/splot/pull/2574))
+- *(decode)* borrow resolved motion for row reference checks ([#2572](https://github.com/splotlabs/splot/pull/2572))
+- *(decode)* reuse the parent residual shape and narrow plane origins ([#2576](https://github.com/splotlabs/splot/pull/2576))
+- *(decode)* derive CDEF and Wiener-NS skips in one traversal ([#2573](https://github.com/splotlabs/splot/pull/2573))
+- *(decode)* share transform syntax storage in coefficient blocks ([#2571](https://github.com/splotlabs/splot/pull/2571))
+- *(decode)* retain compact keys and counts in contiguous motion banks ([#2569](https://github.com/splotlabs/splot/pull/2569))
+- *(decode)* reuse tile deblock records for coded luma ([#2565](https://github.com/splotlabs/splot/pull/2565))
+- *(decode)* narrow the remaining single-thread gap to dav2d ([#2536](https://github.com/splotlabs/splot/pull/2536))
+- *(decode)* narrow motion bank keys and ring positions ([#2564](https://github.com/splotlabs/splot/pull/2564))
+- *(decode)* fit two parsed transform units in 64 bytes ([#2563](https://github.com/splotlabs/splot/pull/2563))
+- *(decode)* keep compact Wiener unit filters and return their indices ([#2562](https://github.com/splotlabs/splot/pull/2562))
+- *(decode)* compact temporal projection targets and share source geometry ([#2561](https://github.com/splotlabs/splot/pull/2561))
+- *(decode)* use the first warp model for neighbour motion ([#2560](https://github.com/splotlabs/splot/pull/2560))
+- *(decode)* fit four deblock records in 64 bytes ([#2559](https://github.com/splotlabs/splot/pull/2559))
+- *(decode)* fit inter and IntraBC leaves in 128-byte slots ([#2556](https://github.com/splotlabs/splot/pull/2556))
+- *(decode)* fit Wiener restoration source blocks in 64 bytes ([#2558](https://github.com/splotlabs/splot/pull/2558))
+- *(decode)* keep temporal motion metadata on the field ([#2555](https://github.com/splotlabs/splot/pull/2555))
+- *(decode)* reuse inter slots for syntax and resolved motion ([#2552](https://github.com/splotlabs/splot/pull/2552))
+
 ## [0.14.0](https://github.com/splotlabs/splot/compare/v0.13.0...v0.14.0) - 2026-12-18
 
 ### Breaking changes in the Rust API
