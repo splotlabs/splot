@@ -158,28 +158,47 @@ impl<T: ReconSample> TileRecon<T> {
         fn chunk_ready(&self, slot: usize) -> bool => self.chunk(slot).and_then(|(_, c)| c.plan.get()).is_some_and(|plan| self.has_work(plan) && self.gate_open(plan));
         fn precompute(&self, backend: splot_core::simd::SimdBackend, slot: usize, worker: usize) -> Result<()> => {
             let (unit, chunk) = self.chunk(slot).ok_or_else(invalid_inter_tile_scheduling_state)?;
+            self.run_chunk(backend, unit, chunk, None, worker)
+        };
+        /// Runs one chunk into a fresh surface, or into `frame` when the committer takes it.
+        fn run_chunk(&self, backend: splot_core::simd::SimdBackend, unit: &ReconUnit<T>, chunk: &ChunkSlot<T>, frame: Option<&mut CurrentFrameWorkspace<T>>, worker: usize) -> Result<()> => {
             let plan = chunk.plan.get().ok_or_else(invalid_inter_tile_scheduling_state)?;
             let guard = unit.row.read();
             let row = guard.as_ref().ok_or_else(invalid_inter_tile_scheduling_state)?;
             let tile = self.geometry.tiles.get(row.tile).ok_or_else(invalid_inter_tile_scheduling_state)?;
             let mut out = chunk.out.lock();
-            if let Some(rect) = plan.rect { out.surface = Some(self.workers.take_surface(worker, self.info, self.kernels, rect)?); }
+            if frame.is_none() && let Some(rect) = plan.rect { out.surface = Some(self.workers.take_surface(worker, self.info, self.kernels, rect)?); }
             let context = self.params.context(&self.sequence, &self.core, &self.reference, self.ref_frame_idx.as_slice());
             self.workers.with_scratch(worker, |scratch| {
                 let _quantizer_scopes = self.quantizer.install_frame();
-                scratch.with_installed(|scratch| super::chunks::precompute_chunk(backend, row, plan, &mut out, tile.tile_offset, scratch, &self.prepass_block_decoded, &self.temporal, &context));
+                scratch.with_installed(|scratch| super::chunks::precompute_chunk(backend, row, plan, &mut out, frame, tile.tile_offset, scratch, &self.prepass_block_decoded, &self.temporal, &context));
             })?;
             out.ran = true;
             Ok(())
         };
-        /// Whether unit `index` can commit: no chunk is running, and every chunk whose inter entries the commit replays has its references.
+        /// Whether unit `index` can commit: it is planned, every chunk has its references, and none is running, as the worker finishing the last one commits.
         fn commit_ready(&self, stage: &splot_parallel::ParallelStage, index: usize) -> bool =>
-            (index * self.chunk_slots..(index + 1) * self.chunk_slots).all(|slot| match (stage.is_done(slot), self.chunk(slot).and_then(|(_, c)| c.plan.get())) {
-                (true, plan) => plan.is_none_or(|p| !p.inter || self.gate_open(p)),
-                (false, plan) => stage.is_pending(slot) && plan.is_some_and(|p| self.gate_open(p)),
-            });
-        /// Publishes the chunks other workers ran; the commit absorbs the unclaimed ones, so replay reconstructs them straight into the frame.
-        fn absorb_chunks(&self, index: usize, row: &mut ReconRow, workspace: Option<&mut CurrentFrameWorkspace<T>>, worker: usize) -> Result<()> => {
+            self.units().get(index).is_some_and(|unit| unit.planned.get().and_then(|&n| unit.chunks.get(..n)).is_some_and(|chunks| chunks.iter().all(|c| c.plan.get().is_some_and(|p| self.gate_open(p)))))
+                && (index * self.chunk_slots..(index + 1) * self.chunk_slots).all(|slot| stage.is_done(slot) || stage.is_pending(slot));
+        /// Runs the unit's unclaimed chunks straight into the frame one at a time, so woken helpers can take the others, then waits for theirs.
+        fn run_unit_chunks(&self, backend: splot_core::simd::SimdBackend, index: usize, stage: &splot_parallel::ParallelStage, workspace: Option<&mut CurrentFrameWorkspace<T>>, worker: usize) -> Result<()> => {
+            let unit = self.units().get(index).ok_or_else(invalid_inter_tile_scheduling_state)?;
+            let (slots, mut workspace) = (index * self.chunk_slots..(index + 1) * self.chunk_slots, workspace);
+            for (slot, chunk) in slots.clone().zip(&unit.chunks) {
+                if stage.skip(slot) && chunk.plan.get().is_some_and(|p| self.has_work(p)) {
+                    self.run_chunk(backend, unit, chunk, Some(workspace.as_deref_mut().ok_or_else(invalid_inter_tile_scheduling_state)?), worker)?;
+                }
+            }
+            for slot in slots {
+                for spin in 0u32.. {
+                    if stage.is_done(slot) { break; }
+                    if spin < 64 { std::hint::spin_loop(); } else { std::thread::yield_now(); }
+                }
+            }
+            Ok(())
+        };
+        /// Publishes the surfaces of chunks helpers ran and appends every run chunk's motion; replay owes motion for the idle chunks.
+        fn publish_chunks(&self, index: usize, row: &mut ReconRow, workspace: Option<&mut CurrentFrameWorkspace<T>>, worker: usize) -> Result<()> => {
             let unit = self.units().get(index).ok_or_else(invalid_inter_tile_scheduling_state)?;
             let planned = *unit.planned.get().ok_or_else(invalid_inter_tile_scheduling_state)?;
             let mut workspace = workspace;
@@ -205,9 +224,7 @@ impl<T: ReconSample> TileRecon<T> {
         };
         fn commit_unit(&self, backend: splot_core::simd::SimdBackend, index: usize, stage: &splot_parallel::ParallelStage, parse_progress: &super::ParseProgress, worker: usize) -> Result<TileCommit<T>> => {
             let mut commit = take_active_commit(&self.commit)?;
-            for slot in index * self.chunk_slots..(index + 1) * self.chunk_slots {
-                if !stage.skip(slot) { while !stage.is_done(slot) { std::hint::spin_loop(); } }
-            }
+            self.run_unit_chunks(backend, index, stage, commit.workspace.as_mut(), worker)?;
             let mut ready = self.units().get(index).ok_or_else(invalid_inter_tile_scheduling_state)?.row.write().take().ok_or_else(invalid_inter_tile_scheduling_state)?;
             if index != commit.next { return Err(invalid_inter_tile_scheduling_state()); }
             let context = self.params.context(&self.sequence, &self.core, &self.reference, self.ref_frame_idx.as_slice());
@@ -217,7 +234,7 @@ impl<T: ReconSample> TileRecon<T> {
                 super::reset_tile_block_decoded(&mut commit.block_decoded, self.sequence.general.chroma_format_idc, &self.params, tile.mi_cols.end, tile.mi_rows.end)?;
                 commit.block_decoded_tile = Some(ready.tile);
             }
-            self.absorb_chunks(index, &mut ready, commit.workspace.as_mut(), worker)?;
+            self.publish_chunks(index, &mut ready, commit.workspace.as_mut(), worker)?;
             let shared = context.recon(tile.tile_offset, &self.temporal);
             let owed = core::mem::take(&mut ready.prepass);
             let replayed = commit.ordered.with_installed(|scratch| pixel_commit::replay_recon_row::<T, false>(
@@ -279,15 +296,23 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         /// Ready unclaimed chunks among `slots` of the first `units` resolved units, counted up to `limit`.
         pub(crate) fn ready_chunks(&self, stage: &splot_parallel::ParallelStage, slots: Range<usize>, units: usize, limit: usize) -> usize =>
             stage.count_ready(slots.start..slots.end.min(units.saturating_mul(self.recon.chunk_slots)), limit, |slot| self.recon.chunk_ready(slot));
-        /// Slots of the next superblock row of chunks after `slot`, for waking workers on a burst of ready chunks.
-        pub(crate) fn chunk_row_after(&self, slot: usize) -> Range<usize> => slot + 1..slot + 1 + self.recon.units_per_row.max(1) * self.recon.chunk_slots;
+        /// Chunk slots worth waking helpers for: the committed unit's own, or the superblock row of chunks after a started `slot`.
+        pub(crate) fn wake_slots(&self, commit: bool, row: usize) -> Range<usize> => {
+            let k = self.recon.chunk_slots;
+            if commit { row * k..(row + 1) * k } else { row + 1..row + 1 + self.recon.units_per_row.max(1) * k }
+        };
         pub(crate) fn commit_ready(&self, stage: &splot_parallel::ParallelStage, unit: usize) -> bool => self.recon.commit_ready(stage, unit);
-        /// Completes the slots of `unit` that hold no chunk or nothing to reconstruct ahead of commit, so they are never claimed.
-        pub(crate) fn skip_idle_chunks(&self, stage: &splot_parallel::ParallelStage, unit: usize) => {
-            let Some(slots) = self.recon.units().get(unit) else { return };
-            for (k, chunk) in slots.chunks.iter().take(self.recon.chunk_slots).enumerate() {
-                if !chunk.plan.get().is_some_and(|p| self.recon.has_work(p)) { let _ = stage.skip(unit * self.recon.chunk_slots + k); }
+        /// Admits freshly resolved `units`: completes their slots with nothing to reconstruct ahead of commit, so they are never claimed,
+        /// and returns how many of their chunks are ready.
+        pub(crate) fn admit_units(&self, stage: &splot_parallel::ParallelStage, units: Range<usize>) -> usize => {
+            let k = self.recon.chunk_slots;
+            for unit in units.clone() {
+                let Some(slots) = self.recon.units().get(unit) else { break };
+                for (n, chunk) in slots.chunks.iter().take(k).enumerate() {
+                    if !chunk.plan.get().is_some_and(|p| self.recon.has_work(p)) { let _ = stage.skip(unit * k + n); }
+                }
             }
+            self.ready_chunks(stage, units.start * k..units.end * k, units.end, usize::MAX)
         };
         fn parse_failed(&self) -> bool => self.parse_progress.is_failed();
         pub(crate) fn project(&self, backend: splot_core::simd::SimdBackend, index: usize) -> Result<()> =>

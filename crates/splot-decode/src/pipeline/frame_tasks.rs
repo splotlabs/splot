@@ -277,7 +277,7 @@ trait SplitFrameTyped {
     fn project(&self, be: SimdBackend, band: usize) -> Result<()>;
     fn precompute(&self, be: SimdBackend, slot: usize, worker: usize) -> Result<()>;
     fn claim_chunk(&self, stage: &ParallelStage, units: usize) -> Option<usize>;
-    fn chunk_wake(&self, stage: &ParallelStage, slot: usize, units: usize, limit: usize) -> usize;
+    fn chunk_wake(&self, stage: &ParallelStage, at: Claim, units: usize, limit: usize) -> usize;
     fn commit_ready(&self, stage: &ParallelStage, unit: usize) -> bool;
     fn claim_unit_chunk(&self, stage: &ParallelStage, slot: usize) -> Option<usize>;
     fn commit(&self, be: SimdBackend, unit: usize, worker: usize) -> Result<()>;
@@ -368,8 +368,8 @@ impl SplitFrameCore {
         fn done(&self) -> bool => self.failed.load(Ordering::Acquire) || self.stages[OUTPUT].is_finished();
         fn run_with_backend(&self, typed: &dyn SplitFrameTyped, be: SimdBackend, mut claim: Claim, worker: usize) => {
             loop {
-                let idle = if claim.stage == PRECOMPUTE { self.wake.idle_workers() } else { 0 };
-                if idle > 0 { let more = typed.chunk_wake(&self.precompute, claim.row, self.resolved_units.load(Ordering::Acquire), idle); if more > 0 { self.wake.notify_many(more); } }
+                let (idle, own) = (if matches!(claim.stage, PRECOMPUTE | COMMIT) { self.wake.idle_workers() } else { 0 }, usize::from(claim.stage == COMMIT));
+                if idle > 0 { let more = typed.chunk_wake(&self.precompute, claim, self.resolved_units.load(Ordering::Acquire), idle + own).saturating_sub(own); if more > 0 { self.wake.notify_many(more); } }
                 let mut unlocked = 0usize;
                 #[cfg(feature = "block-evidence")] let interval = self.timer.as_ref().map(FrameTimer::start);
                 let out = match claim.stage {
@@ -484,17 +484,15 @@ impl<T: SplitSample> SplitFrameTyped for SplitFrame<T> {
         fn resolve(&self, band: usize) -> Result<(usize, bool)> => {
             let recon = self.recon_state()?;
             let (units, awaiting) = recon.resolve(band)?;
-            for unit in units.clone() { recon.skip_idle_chunks(&self.core.precompute, unit); }
+            let ready = recon.admit_units(&self.core.precompute, units.clone());
             self.core.resolved_units.fetch_max(units.end, Ordering::SeqCst);
-            let k = recon.chunk_slots();
-            let ready = recon.ready_chunks(&self.core.precompute, units.start * k..units.end * k, units.end, usize::MAX);
             self.core.awaiting_units.store(awaiting.unwrap_or(0), Ordering::SeqCst);
             Ok((ready, awaiting.is_none()))
         };
         fn project(&self, be: SimdBackend, band: usize) -> Result<()> => self.recon_state()?.project(be, band);
         fn precompute(&self, be: SimdBackend, slot: usize, worker: usize) -> Result<()> => self.recon_state()?.precompute(be, slot, worker);
         fn claim_chunk(&self, stage: &ParallelStage, units: usize) -> Option<usize> => self.recon.get()?.claim_chunk(stage, units);
-        fn chunk_wake(&self, stage: &ParallelStage, slot: usize, units: usize, limit: usize) -> usize => self.recon.get().map_or(0, |r| r.ready_chunks(stage, r.chunk_row_after(slot), units, limit));
+        fn chunk_wake(&self, stage: &ParallelStage, at: Claim, units: usize, limit: usize) -> usize => self.recon.get().map_or(0, |r| r.ready_chunks(stage, r.wake_slots(at.stage == COMMIT, at.row), units, limit));
         fn commit_ready(&self, stage: &ParallelStage, unit: usize) -> bool => self.recon.get().is_some_and(|r| r.commit_ready(stage, unit));
         fn claim_unit_chunk(&self, stage: &ParallelStage, slot: usize) -> Option<usize> => self.recon.get()?.claim_unit_chunk(stage, slot);
         fn commit(&self, be: SimdBackend, unit: usize, worker: usize) -> Result<()> => {

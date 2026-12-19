@@ -101,15 +101,17 @@ inter_fns! {
         });
         plan_chunks(sb.entries.clone(), luma, inter, slots, [cw, ch], prepass, chunks)
     };
+    /// Reconstructs a chunk into its own surface, or straight into `frame` when the committer runs it.
     #[expect(clippy::too_many_arguments)]
     pub(super) fn precompute_chunk[T: ReconSample](
-        backend: splot_core::simd::SimdBackend, row: &ReconRow, chunk: &ReconChunk, out: &mut ChunkOutput<T>, tile_offset: ByteOffset,
-        scratch: &mut deferred_recon::InterReconScratch<T>, block_decoded: &TileBlockDecodedState,
+        backend: splot_core::simd::SimdBackend, row: &ReconRow, chunk: &ReconChunk, out: &mut ChunkOutput<T>, frame: Option<&mut CurrentFrameWorkspace<T>>,
+        tile_offset: ByteOffset, scratch: &mut deferred_recon::InterReconScratch<T>, block_decoded: &TileBlockDecodedState,
         temporal: &TemporalMvContext, context: &TileDecodeContext<'_, T>,
     ) => {
         let ChunkOutput { surface, temporal: records, error, .. } = out;
-        let (Some(sb), Some(rect)) = (row.superblocks.first(), surface.as_mut()) else { *error = Some((chunk.entries.start, invalid_inter_tile_scheduling_state())); return; };
-        let surface = &mut CurrentFrameSurface::OwnedRect(rect);
+        let target = match frame { Some(frame) => Some(CurrentFrameSurface::Frame(frame)), None => surface.as_mut().map(CurrentFrameSurface::OwnedRect) };
+        let (Some(sb), Some(mut target)) = (row.superblocks.first(), target) else { *error = Some((chunk.entries.start, invalid_inter_tile_scheduling_state())); return; };
+        let surface = &mut target;
         let shared = context.recon(tile_offset, temporal);
         let record_motion = context.params.record_motion;
         for (i, entry) in row.entries.iter().enumerate().take(chunk.entries.end).skip(chunk.entries.start) {
