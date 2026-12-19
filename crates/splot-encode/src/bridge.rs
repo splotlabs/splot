@@ -110,7 +110,7 @@ enum BridgeAction {
 
 /// Emits zero or more chained `OBU_BRIDGE_FRAME`s (each shrinking at most 2x
 /// per axis per § 6.17.2) before coding a down-scaled inter frame `plan` at
-/// `target` dimensions, updating `coder.references` and clearing stale
+/// `target` dimensions, updating `coder.state.references` and clearing stale
 /// `slot_intra` / `slot_hash` entries for refreshed slots.
 ///
 /// When at least one bridge OBU is emitted and `plan.opens_temporal_unit` is
@@ -135,7 +135,7 @@ pub(crate) fn emit_bridges_for_frame(
         height: mut cur_h,
         mut overwrite_dst,
     } = match select_bridge_source(
-        coder.references.header_view(),
+        coder.state.references.header_view(),
         (plan.mlayer, plan.tlayer),
         target,
         protected_sef,
@@ -168,9 +168,12 @@ pub(crate) fn emit_bridges_for_frame(
                 tlayer: bridge_tlayer,
             },
         };
-        let header =
-            build_bridge_frame_header(&coder.sequence, coder.references.header_view(), &params)
-                .map_err(coding("bridge frame header"))?;
+        let header = build_bridge_frame_header(
+            &coder.sequence,
+            coder.state.references.header_view(),
+            &params,
+        )
+        .map_err(coding("bridge frame header"))?;
         if out.is_empty() && plan.opens_temporal_unit {
             let td =
                 encode_temporal_delimiter_obu().map_err(coding("bridge temporal delimiter"))?;
@@ -181,12 +184,14 @@ pub(crate) fn emit_bridges_for_frame(
         out.extend_from_slice(&obu);
 
         coder
+            .state
             .references
             .update_bridge(&header.core, (plan.mlayer, bridge_tlayer))
             .map_err(coding("bridge reference update"))?;
 
         let refreshed = header.core.refresh_frame_flags.unwrap_or(0);
         for (slot, (intra, hash)) in coder
+            .state
             .slot_intra
             .iter_mut()
             .zip(coder.slot_hash.iter_mut())

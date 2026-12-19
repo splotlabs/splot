@@ -69,6 +69,7 @@ impl FakeCoder {
             frame_type: plan.frame_type,
             display_index: plan.display_index,
             reference: None,
+            next: None,
             tip_output: None,
             bru_inactive: None,
             bru_source: None,

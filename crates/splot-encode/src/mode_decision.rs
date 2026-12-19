@@ -21,8 +21,9 @@ use crate::encoder_syntax::{
 };
 use splot_recon::InterpolationFilter;
 
+use crate::coded_state::IntraCells;
 use crate::hme::FrameMotion;
-use crate::intra_frame::{IntraCells, codable_children};
+use crate::intra_frame::codable_children;
 use crate::intra_frame::{PaddedSource, SourceResidualCoder};
 use crate::kernels::{BlockDims, kernels};
 use crate::motion_search::MotionSearch;

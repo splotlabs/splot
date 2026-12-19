@@ -131,13 +131,14 @@ fn the_facade_codes_region_type_where_the_decoder_reads_it() {
     let core = plan
         .header(
             &coder.sequence,
-            &coder.references,
+            &coder.state.references,
             90,
             &FrameFilterParams::default(),
             tools,
         )
         .unwrap();
-    let mut syntax = IntraTileSyntax::new(&coder.sequence, &core, &coder.references, 0).unwrap();
+    let mut syntax =
+        IntraTileSyntax::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
     let mut sink = crate::rd::coeff_rate::RateSink::adapting();
     let root = syntax.superblock_root(0, 0);
     syntax.begin_superblock(root);

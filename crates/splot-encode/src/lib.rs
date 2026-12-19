@@ -34,6 +34,7 @@ pub mod cancel;
 mod cfl_filter;
 #[doc(hidden)]
 pub mod cli_driver;
+mod coded_state;
 pub mod config;
 pub mod content;
 pub mod encoder;

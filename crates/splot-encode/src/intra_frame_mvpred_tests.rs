@@ -102,7 +102,7 @@ fn temporal_candidates_reach_the_first_leaf_of_a_frame() {
         let core = plan
             .header(
                 &coder.sequence,
-                &coder.references,
+                &coder.state.references,
                 110,
                 &FrameFilterParams::default(),
                 tools_of,
@@ -110,7 +110,7 @@ fn temporal_candidates_reach_the_first_leaf_of_a_frame() {
             .unwrap();
         assert!(core.inter.as_ref().unwrap().num_total_refs.unwrap() >= 2);
         let mut writer =
-            KeyFrameTileWriter::new(&coder.sequence, &core, &coder.references, 0).unwrap();
+            KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
         let stacks = writer
             .search_superblock(|syntax, root| {
                 let leaf = syntax.leaf(top_left(syntax, root, 16))?;
@@ -149,9 +149,16 @@ fn rollback_restores_the_reference_mv_bank() {
     );
     let filters = FrameFilterParams::default();
     let core = plan
-        .header(&coder.sequence, &coder.references, 110, &filters, tools)
+        .header(
+            &coder.sequence,
+            &coder.state.references,
+            110,
+            &filters,
+            tools,
+        )
         .unwrap();
-    let mut writer = KeyFrameTileWriter::new(&coder.sequence, &core, &coder.references, 0).unwrap();
+    let mut writer =
+        KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
     let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
     let sb = writer.syntax().superblock_size4() * 4;
     let source = panning_frame(&config, 1);

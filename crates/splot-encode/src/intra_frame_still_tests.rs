@@ -39,7 +39,9 @@ fn still_unit(config: &Config, flat: bool) -> (Vec<u8>, Vec<u8>, FrameHeaderCore
         panning_frame(config, 0)
     };
     let plan = crate::gop::plan(0, config.keyint);
-    let mut coded = coder.code_frame(&source, &plan, 150, &[]).unwrap();
+    let mut coded = coder
+        .code_frame(&coder.state, &source, &plan, 150, &[])
+        .unwrap();
     let core = coded.reference.as_ref().unwrap().0.clone();
     coder.commit(&mut coded).unwrap();
     (

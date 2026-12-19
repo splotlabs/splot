@@ -104,3 +104,47 @@ fn avm_decodes_32_frame_mini_gops_like_splot() {
     );
     assert!(avm == stream.recon, "AVM output differs");
 }
+
+/// Two mini-GOPs coded as one wave, where frames start as soon as their
+/// references are coded, give the bytes of the same frames coded one by one.
+#[test]
+fn a_wave_of_two_mini_gops_codes_as_its_frames_one_by_one() {
+    let units = |threads: usize, whole: bool| {
+        let mut config = config(160, 64, BitDepth::Eight, 8, 160);
+        config.threads = crate::ThreadCount::from(threads);
+        let mut coder = IntraFrameCoder::new(&config).unwrap();
+        let mut planner = crate::gop::GopPlanner::new(config.keyint, 8).with_reference_layers(1);
+        let mut units = Vec::new();
+        for lens in [&[1][..], &[8, 8]] {
+            let plans: Vec<GopFrame> = lens
+                .iter()
+                .flat_map(|&len| planner.plan(len).unwrap())
+                .filter_map(|step| match step {
+                    crate::gop::GopStep::Code(plan) => Some(plan),
+                    crate::gop::GopStep::ShowExisting { .. } => None,
+                })
+                .collect();
+            let sources: Vec<SourceFrame> = plans
+                .iter()
+                .map(|plan| pan_frame(&config, plan.display_index as u32))
+                .collect();
+            let jobs: Vec<_> = sources
+                .iter()
+                .zip(plans)
+                .map(|(s, p)| (s, p, 160))
+                .collect();
+            for wave in jobs.chunks(if whole { jobs.len() } else { 1 }) {
+                for mut frame in coder.encode_wave(wave).unwrap() {
+                    coder.commit(&mut frame).unwrap();
+                    units.push(frame.temporal_unit);
+                }
+            }
+        }
+        units
+    };
+    let one_by_one = units(1, false);
+    assert_eq!(one_by_one.len(), 17);
+    each_case([1, 3], |threads| {
+        assert!(units(threads, true) == one_by_one, "{threads} threads");
+    });
+}

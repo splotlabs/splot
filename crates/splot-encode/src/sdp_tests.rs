@@ -74,7 +74,13 @@ fn sdp_stream(case: SdpCase, threads: usize, chroma: u8) -> (Vec<Vec<u8>>, Vec<u
             .map(|offset| (offset, offset * 256 / 12))
             .collect();
         let mut coded = coder
-            .code_frame(&panning_frame(&config, index), &plan, QP, &offsets)
+            .code_frame(
+                &coder.state,
+                &panning_frame(&config, index),
+                &plan,
+                QP,
+                &offsets,
+            )
             .unwrap();
         let core = &coded.reference.as_ref().unwrap().0;
         let lr = |plane: usize| {

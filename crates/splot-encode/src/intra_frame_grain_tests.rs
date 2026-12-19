@@ -64,7 +64,9 @@ fn grain_stream(
             )
             .unwrap();
         }
-        let mut coded = coder.code_frame(&source, &plan, 120, &[]).unwrap();
+        let mut coded = coder
+            .code_frame(&coder.state, &source, &plan, 120, &[])
+            .unwrap();
         let frame = &coded.reference.as_ref().unwrap().1;
         let planes = if on {
             let seed = crate::gop::coded_grain_seed(plan.frame_index);

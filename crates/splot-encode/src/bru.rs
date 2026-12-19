@@ -38,7 +38,10 @@ pub(crate) enum BruPrepared {
 #[cold]
 #[inline(never)]
 pub(crate) fn prepare_bru_frame(
-    coder: &crate::intra_frame::IntraFrameCoder,
+    (coder, state): (
+        &crate::intra_frame::IntraFrameCoder,
+        &crate::intra_frame::CodedState,
+    ),
     source: &SourceFrame,
     plan: &GopFrame,
     qindex: u32,
@@ -48,7 +51,7 @@ pub(crate) fn prepare_bru_frame(
     match plan_bru_frame(
         source,
         plan,
-        &coder.references,
+        &state.references,
         coder.slot0_source.as_ref(),
         coder.superblock_grid(plan, source),
         (qindex, coder.bit_depth, coder.chroma),
@@ -59,7 +62,7 @@ pub(crate) fn prepare_bru_frame(
         }),
         BruFramePlan::Inactive => Ok(BruPrepared::Inactive(Box::new(code_bru_inactive_frame(
             &coder.sequence,
-            &coder.references,
+            &state.references,
             plan,
             (qindex, tools.0),
             (key_obus, coder.xlayer),
@@ -67,7 +70,7 @@ pub(crate) fn prepare_bru_frame(
         BruFramePlan::Active { sb_modes, sb_cols } => {
             let params = resolve_bru_active(
                 &coder.sequence,
-                &coder.references,
+                &state.references,
                 plan,
                 (qindex, source.plane_sizes()[0], coder.chroma),
                 (&sb_modes, sb_cols),
@@ -112,6 +115,7 @@ pub(crate) fn commit_bru_inactive(
 ) -> Result<()> {
     let refreshed = core.refresh_frame_flags.unwrap_or(0);
     for (slot, (intra, entry)) in coder
+        .state
         .slot_intra
         .iter_mut()
         .zip(coder.slot_hash.iter_mut())
@@ -124,6 +128,7 @@ pub(crate) fn commit_bru_inactive(
         }
     }
     coder
+        .state
         .references
         .update_bru_inactive(&core, recon, layers)
         .map_err(coding("BRU inactive update"))
@@ -616,6 +621,7 @@ pub(crate) fn code_bru_inactive_frame(
         frame_type: plan.frame_type,
         display_index: plan.display_index,
         reference: None,
+        next: None,
         tip_output: None,
         bru_inactive: Some((core, recon, (plan.mlayer, plan.tlayer))),
         bru_source: None,

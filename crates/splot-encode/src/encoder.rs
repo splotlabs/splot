@@ -109,6 +109,12 @@ pub(crate) struct CodedFrame {
     pub(crate) display_index: u64,
     /// What [`FrameCoder::commit`] stores.
     pub(crate) reference: Option<CodedReference>,
+    /// The state after the frame, which took `reference`, when a later frame of
+    /// the wave reads it.
+    pub(crate) next: Option<(
+        crate::coded_state::CodedState,
+        crate::coded_state::StoredFrame,
+    )>,
     /// The header of a `TIP_FRAME_AS_OUTPUT` frame, which
     /// [`FrameCoder::commit`] records in place of `reference`.
     pub(crate) tip_output: Option<FrameHeaderCore>,
@@ -130,7 +136,7 @@ pub(crate) struct CodedFrame {
     pub(crate) warp: Option<crate::warp::WarpUse>,
     /// The 8x8 cells the intra leaves of the coded trees cover, which later
     /// frames read from their primary reference; `None` without leaves.
-    pub(crate) intra_cells: Option<std::sync::Arc<crate::intra_frame::IntraCells>>,
+    pub(crate) intra_cells: Option<std::sync::Arc<crate::coded_state::IntraCells>>,
     /// A key frame whose temporal unit carries a film grain model; the
     /// frames after it apply grain.
     pub(crate) film_grain_model: bool,
@@ -143,8 +149,9 @@ pub(crate) struct CodedFrame {
 
 /// Codes the frames and show-existing frames of the plan, in coding order.
 pub(crate) trait FrameCoder {
-    /// Codes each `(source, plan, qp)` of one wave against the committed
-    /// references; the frames of a wave can code at the same time.
+    /// Codes each `(source, plan, qp)` of one wave, in coding order, against the
+    /// committed references and the frames before it in the wave; a frame starts
+    /// when its references are coded.
     fn encode_wave(&self, wave: &[(&SourceFrame, GopFrame, u16)]) -> Result<Vec<CodedFrame>>;
     /// Stores a frame of [`Self::encode_wave`] in the references, in coding order.
     fn commit(&mut self, frame: &mut CodedFrame) -> Result<()>;
@@ -1064,9 +1071,12 @@ impl Encoder {
                 .and_then(|delta| usize::try_from(delta).ok())
                 .and_then(|index| originals.get(index))
         };
-        let wave = gop::waves(steps.get(*position..).unwrap_or(&[]))
-            .next()
-            .unwrap_or(&[]);
+        let left = steps.get(*position..).unwrap_or(&[]);
+        let wave = if self.gop_runs {
+            left
+        } else {
+            gop::waves(left).next().unwrap_or(&[])
+        };
         let mut planned = Vec::new();
         for step in wave {
             if let GopStep::Code(plan) = *step {

@@ -226,10 +226,12 @@ fn planned_stream(
                 GopStep::Code(plan) => {
                     coder.start_wave(&plan).unwrap();
                     let source = frame(config, plan.display_index as u32);
-                    let mut coded = coder.code_frame(&source, &plan, qp, &[]).unwrap();
+                    let mut coded = coder
+                        .code_frame(&coder.state, &source, &plan, qp, &[])
+                        .unwrap();
                     let core = coded.reference.as_ref().unwrap().0.clone();
                     coder.commit(&mut coded).unwrap();
-                    let view = coder.references.header_view();
+                    let view = coder.state.references.header_view();
                     let valid: Vec<bool> = (0..view.active_len())
                         .map(|i| view.valid_facts(i).is_some())
                         .collect();

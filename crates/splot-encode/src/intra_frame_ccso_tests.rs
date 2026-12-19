@@ -56,7 +56,7 @@ fn ccso_stream_tiles(
     for index in 0..3 {
         let plan = crate::gop::plan(u64::from(index), config.keyint);
         let mut coded = coder
-            .code_frame(&panning_frame(&config, index), &plan, qp, &[])
+            .code_frame(&coder.state, &panning_frame(&config, index), &plan, qp, &[])
             .unwrap();
         let core = &coded.reference.as_ref().unwrap().0;
         flags.push(flag(core));
@@ -372,7 +372,7 @@ fn facade_saves_the_ccso_parameters_of_each_slot() {
     let mut planner = crate::gop::GopPlanner::new(config.keyint, coder.preset.mini_gop_size.min(4));
     let saved = |coder: &IntraFrameCoder| -> Vec<Option<splot_core::headers::frame::CcsoParams>> {
         (0..8)
-            .map(|slot| coder.references.ccso_params(slot).cloned())
+            .map(|slot| coder.state.references.ccso_params(slot).cloned())
             .collect()
     };
     let (mut queued, mut cases) = (9, [0usize; 4]);
@@ -383,7 +383,9 @@ fn facade_saves_the_ccso_parameters_of_each_slot() {
             match step {
                 crate::gop::GopStep::Code(plan) => {
                     let source = panning_frame(&config, plan.display_index as u32);
-                    let mut coded = coder.code_frame(&source, &plan, 170, &[]).unwrap();
+                    let mut coded = coder
+                        .code_frame(&coder.state, &source, &plan, 170, &[])
+                        .unwrap();
                     let core = coded.reference.as_ref().unwrap().0.ccso_params.clone();
                     coder.commit(&mut coded).unwrap();
                     let after = saved(&coder);
