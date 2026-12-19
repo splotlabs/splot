@@ -42,10 +42,13 @@ impl InterPlacement {
         pub(super) fn luma((row, col, w, h): (usize, usize, usize, usize)) -> [u32; 4] => [col, row, w, h].map(|v| (v * 4) as u32);
         pub(super) fn predict_chroma(self) -> bool => self.sub8x8_chroma.is_some();
         #[cfg_attr(not(debug_assertions), inline(always))]
-        pub(super) fn place(self, rect: (usize, usize, usize, usize), block: InterBlock) -> PlacedInterBlock => {
+        pub(super) fn chroma_luma(self) -> [u32; 4] => {
             let ([x, y], [cw, ch]) = (self.chroma_mi_origin, self.chroma_mi_size);
-            let chroma_luma = [x, y, u16::from(cw), u16::from(ch)].map(|v| u32::from(v) * 4);
-            PlacedInterBlock { luma: Self::luma(rect), chroma_luma, predict_chroma: self.predict_chroma(), sub8x8_chroma: self.sub8x8_chroma == Some(true), interintra_chroma: self.interintra_chroma, interintra_edges: self.interintra_edges, block }
+            [x, y, u16::from(cw), u16::from(ch)].map(|v| u32::from(v) * 4)
+        };
+        #[cfg_attr(not(debug_assertions), inline(always))]
+        pub(super) fn place(self, rect: (usize, usize, usize, usize), block: InterBlock) -> PlacedInterBlock => {
+            PlacedInterBlock { luma: Self::luma(rect), chroma_luma: self.chroma_luma(), predict_chroma: self.predict_chroma(), sub8x8_chroma: self.sub8x8_chroma == Some(true), interintra_chroma: self.interintra_chroma, interintra_edges: self.interintra_edges, block }
         };
     }
 }

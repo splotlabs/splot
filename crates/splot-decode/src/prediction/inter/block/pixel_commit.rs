@@ -15,7 +15,7 @@ inter_fns! {
     #[expect(clippy::too_many_arguments)]
     pub(super) fn replay_recon_row[T: ReconSample, const INTRA_INSTALLED: bool](
         backend: SimdBackend, row: &mut ReconRow, expected_ordinal: &mut usize, decoded_any: &mut bool,
-        motion_owed: bool, scratch: &mut deferred_recon::InterReconScratch<T>,
+        motion_owed: impl Fn(usize) -> bool, scratch: &mut deferred_recon::InterReconScratch<T>,
         mut workspace: Option<&mut CurrentFrameWorkspace<T>>, block_decoded: &mut TileBlockDecodedState,
         shared: &deferred_recon::ReconShared<'_, T>,
     ) -> Result<()> => {
@@ -34,6 +34,7 @@ inter_fns! {
                     });
                     if last_reader.is_some() { let [r, c] = superblock.origin; block_decoded.clear_superblock(r, c); }
                     for (offset, entry) in sb_entries.iter().enumerate() {
+                        let motion_owed = motion_owed(superblock.entries.start + offset);
                         if precompute_error.as_ref().is_some_and(|(i, _)| *i == superblock.entries.start + offset)
                             && let Some((_, err)) = precompute_error.take()
                         { return Err(err); }

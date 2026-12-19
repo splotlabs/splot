@@ -222,7 +222,7 @@ test_fns! {
         rec.tx_skip_records.reserve_exact(32);
         let rec_ptr = rec.tx_skip_records.as_ptr();
         for cycle in 0..1200 {
-            assert!(p7.reset(&b7) && p7.publication.get_mut().next_batch == 0);
+            assert!(p7.reset(&b7) && p7.publication.get_mut().next_unit == 0);
             rec.tx_skip_records.push(crate::filters::wienerns_lr::WienerNsLrTxSkipTransformRecord { row: cycle, col: 0, rows: 1, cols: 1, skip_flag: false, empty: false });
             p7.reserve(1).unwrap();
             let mut row = ReconRow { filter_records: core::mem::take(&mut rec), ..Default::default() };
@@ -232,7 +232,7 @@ test_fns! {
             assert!(rec.tx_skip_records.is_empty() && rec.tx_skip_records.as_ptr() == rec_ptr && rec.deblock_blocks.capacity() >= 32 && rec.chroma_deblock_blocks.capacity() >= 32);
             let _r = p7.take_row(0).unwrap();
             let pub_st = p7.publication.get_mut();
-            pub_st.next_batch = 1;
+            pub_st.next_unit = 1;
             assert_eq!((pub_st.records.tx_skip_records.len(), pub_st.records.tx_skip_records[0].row), (1, cycle));
         }
 

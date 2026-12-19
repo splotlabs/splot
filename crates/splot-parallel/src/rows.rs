@@ -87,6 +87,13 @@ impl RowWake {
         }
     }
 
+    /// Parked workers that no wake is already reaching; a hint that may be stale by the time it is used.
+    #[must_use]
+    #[inline]
+    pub fn idle_workers(&self) -> usize {
+        self.0.as_ref().map_or(0, |target| target.idle_workers())
+    }
+
     /// Claims and wakes up to `count` idle workers in one parallel batch.
     #[inline]
     pub fn notify_many(&self, count: usize) {
@@ -141,6 +148,11 @@ impl<W: FrameWork + Clone + 'static> WakeTarget for Core<W> {
         let mut list = None;
         self.dispatch_ready(budget, in_transit, &mut epoch, &mut list);
         self.drop_list(list);
+    }
+
+    #[inline]
+    fn idle_workers(&self) -> usize {
+        self.idle.idle_workers()
     }
 
     #[inline]
@@ -626,7 +638,7 @@ mod tests {
     impl FrameWork for BarrierBurst {
         fn claim(&self) -> Option<Claim> {
             self.stage
-                .claim(|_| true)
+                .claim(usize::MAX, |_| true)
                 .map(|row| Claim { stage: 0, row })
         }
         fn run(&self, claim: Claim, _: usize) {

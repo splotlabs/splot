@@ -15,6 +15,7 @@ use crate::support::decode_buffers::DecodeBuffers;
 use crate::tile::block_context::FrameTileCtx;
 
 mod admission;
+mod chunks;
 #[cfg(feature = "block-evidence")]
 mod evidence;
 pub use admission::{ScheduledTileRecon, ScheduledTileWorkspace};
@@ -125,9 +126,6 @@ inter_structs! {
         pub(super) origin: [usize; 2], pub(super) entries: Range<usize>,
         pub(super) allow_extra_ibc_range: bool, pub(super) bru_inactive: bool,
     }
-    struct ScheduledRow[T: ReconSample] {
-        row: ReconRow, surface: Option<splot_recon::OwnedFrameRect<T>>, surface_written: bool,
-    }
     #[derive(Default)]
     struct ReconWorker[T: ReconSample] {
         scratch: Mutex<deferred_recon::InterReconScratch<T>>,
@@ -165,7 +163,7 @@ inter_structs! {
     #[derive(Default)]
     struct ParsedRows { slots: Vec<Option<ReconRow>>, prefix: usize }
     #[derive(Default)]
-    struct FilterPublication { next_batch: usize, records: crate::filters::wienerns_lr::FrameFilterRecords }
+    struct FilterPublication { next_unit: usize, records: crate::filters::wienerns_lr::FrameFilterRecords }
     #[derive(Default)]
     pub(crate) struct ParseProgress {
         pub(in crate::prediction::inter) jobs: Mutex<Vec<Option<super::frame_parse::TileJobSlot>>>,
@@ -189,6 +187,8 @@ pub(crate) struct ReconRow {
     pub(super) residual_planes: crate::residual::pipeline::ResidualPlaneArena,
     pub(super) filter_records: TileFilterRecords,
     pub(super) intrabc_end: usize,
+    /// Per entry: planning marks the entries a chunk reconstructs ahead of commit; commit reuses it to mark the entries whose motion replay records.
+    pub(super) prepass: Vec<bool>,
     precompute_error: Option<(usize, crate::DecodeError)>,
 }
 
@@ -671,7 +671,7 @@ impl ParseProgress {
             };
             self.finished.reset();
             let pub_ = self.publication.get_mut();
-            pub_.next_batch = 0;
+            pub_.next_unit = 0;
             pub_.records.clear();
             self.buffers = Some(Arc::clone(buffers));
             true
@@ -824,57 +824,6 @@ inter_fns! {
         };
         luma.checked_add(chroma).ok_or_else(|| DecodeHeaderStateError::InvalidBlockGeometry.into())
     };
-    fn precompute_recon_row[T: ReconSample](
-        backend: splot_core::simd::SimdBackend, ready: &mut ScheduledRow<T>, tile_offset: ByteOffset,
-        scratch: &mut deferred_recon::InterReconScratch<T>, block_decoded: &TileBlockDecodedState,
-        temporal: &TemporalMvContext, context: &TileDecodeContext<'_, T>,
-    ) => {
-        let Some(rect) = ready.surface.as_mut() else { return; };
-        let row = &mut ready.row;
-        let surface = &mut CurrentFrameSurface::OwnedRect(rect);
-        let info = surface.info();
-        let shared = context.recon(tile_offset, temporal);
-        let TileWalkParams { sb_h4, record_motion, .. } = *context.params;
-        'superblocks: for superblock in &mut row.superblocks {
-            let entry_start = superblock.entries.start;
-            let Some(entries) = row.entries.get_mut(superblock.entries.clone()) else { break; };
-            let mut skipped_any = false;
-            for (offset, entry) in entries.iter_mut().enumerate() {
-                let Some((resolved, placement)) = entry.inter(&row.slots) else {
-                    if record_motion
-                        && let Some(clear) = entry.temporal_clear_record(superblock.origin)
-                    {
-                        row.temporal.push(clear);
-                    }
-                    skipped_any = true;
-                    continue;
-                };
-                let command = &deferred_recon::InterReconCommand::from_resolved(resolved, placement, entry.publication.tree_block(superblock.origin));
-                let placed = &command.placed;
-                let safe = !placed.block.reads_current_frame()
-                    && (!skipped_any || (placed.luma_w() >= 8 && placed.luma_h() >= 8
-                        && [placed.chroma_luma_x(), placed.chroma_luma_y(), placed.chroma_luma_w(), placed.chroma_luma_h()]
-                            == [placed.luma_x(), placed.luma_y(), placed.luma_w(), placed.luma_h()]));
-                debug_assert!(!safe || command.prepass_write_is_contained(superblock.origin, sb_h4, info, &row.residual_blocks), "a superblock's leaves write only inside it");
-                let start = row.temporal.len();
-                let result = if safe {
-                    ready.surface_written = true;
-                    entry.state = EntryState::Spent;
-                    scratch.reconstruct(backend, command, surface, block_decoded, record_motion.then_some(&mut row.temporal), &row.residual_blocks, &row.residual_coeffs, &shared)
-                } else {
-                    skipped_any = true;
-                    if !record_motion { continue; }
-                    scratch.predict(backend, command, surface, None, Some(&mut row.temporal), &shared)
-                };
-                if let Err(error) = result {
-                    row.temporal.truncate(start);
-                    row.precompute_error.get_or_insert((entry_start + offset, error));
-                    break 'superblocks;
-                }
-            }
-            if !skipped_any { superblock.entries.end = entry_start; }
-        }
-    };
     pub(super) fn tile_filter_states(
         (cdef, gdf, ccso): (&CdefState, &GdfState, &CcsoState), tile: &DecodeTileWorkUnit, spent: Option<TileFilters>,
     ) -> Result<TileFilters> => {
@@ -922,10 +871,6 @@ inter_fns! {
         let right = mul4(mi_cols.end, "tile rectangle luma right edge")?.min(storage.width());
         let bottom = mul4(mi_rows.end, "tile rectangle luma bottom edge")?.min(storage.height());
         Ok(splot_recon::PlaneRect::new(x, y, right.saturating_sub(x), bottom.saturating_sub(y))?)
-    };
-    fn superblock_luma_rect(bounds: splot_recon::PlaneRect, [row, col]: [usize; 2], sb_h4: usize) -> splot_recon::Result<splot_recon::PlaneRect> => {
-        let (x, y, side) = (col * 4, row * 4, sb_h4 * 4);
-        splot_recon::PlaneRect::new(x, y, side.min((bounds.x() + bounds.width()).saturating_sub(x)), side.min((bounds.y() + bounds.height()).saturating_sub(y)))
     };
     fn no_decoded_block_error() -> crate::DecodeError => DecodeHeaderStateError::InvalidInterTileTraversalState.into();
     pub(crate) fn invalid_inter_tile_scheduling_state() -> crate::DecodeError => DecodeHeaderStateError::InvalidInterTileSchedulingState.into();
@@ -989,7 +934,7 @@ inter_fns! {
                         crate::prediction::inter::find_mv_stack::neighbour_state_tests::observe_resolved_unit(&parser.mv_grid);
                     }
                     row.filter_records.publish_into(frame_filter_records);
-                    pixel_commit::replay_recon_row::<T, true>(backend, row, &mut parsed, &mut decoded_any, params.record_motion, scratch, Some(&mut workspace), &mut block_decoded, &shared)?;
+                    pixel_commit::replay_recon_row::<T, true>(backend, row, &mut parsed, &mut decoded_any, |_| params.record_motion, scratch, Some(&mut workspace), &mut block_decoded, &shared)?;
                     if params.record_motion {
                         motion_field.record_blocks(&row.temporal);
                         row.temporal.clear();

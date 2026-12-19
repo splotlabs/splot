@@ -193,13 +193,13 @@ impl InterReconCommand {
         pub(super) fn from_resolved(resolved: &ResolvedInter, placement: super::prediction::InterPlacement, rect: (usize, usize, usize, usize)) -> Self =>
             Self { placed: placement.place(rect, resolved.block.clone()), segment_id: resolved.segment_id, qindex: resolved.qindex, kind: resolved.kind };
         pub(super) const fn is_tip(&self) -> bool => matches!(self.kind, InterReconKind::Tip { .. });
-        pub(super) fn prepass_write_is_contained(&self, sb_origin: [usize; 2], sb_h4: usize, info: DecodedFrameInfo, residual_blocks: &[InterResidualBlock]) -> bool => {
+        pub(super) fn prepass_write_is_contained(&self, band: splot_recon::PlaneRect, info: DecodedFrameInfo, residual_blocks: &[InterResidualBlock]) -> bool => {
             if self.placed.block.reads_current_frame() { return false; }
             let placed = &self.placed;
-            let (Some(oy), Some(ox), Some(side)) = (sb_origin[0].checked_mul(4), sb_origin[1].checked_mul(4), sb_h4.checked_mul(4)) else { return false; };
+            let (ox, oy, bw, bh) = (band.x(), band.y(), band.width(), band.height());
             let luma = info.storage_luma_size();
-            if !clipped_rect_is_inside_band(placed.luma_x(), placed.luma_y(), placed.luma_w(), placed.luma_h(), ox, oy, side, side, luma.width(), luma.height()) { return false; }
-            if placed.predict_chroma && !clipped_rect_is_inside_band(placed.chroma_luma_x(), placed.chroma_luma_y(), placed.chroma_luma_w(), placed.chroma_luma_h(), ox, oy, side, side, luma.width(), luma.height()) { return false; }
+            if !clipped_rect_is_inside_band(placed.luma_x(), placed.luma_y(), placed.luma_w(), placed.luma_h(), ox, oy, bw, bh, luma.width(), luma.height()) { return false; }
+            if placed.predict_chroma && !clipped_rect_is_inside_band(placed.chroma_luma_x(), placed.chroma_luma_y(), placed.chroma_luma_w(), placed.chroma_luma_h(), ox, oy, bw, bh, luma.width(), luma.height()) { return false; }
             placed.block.residual.as_ref().is_none_or(|res| res.blocks(residual_blocks).is_some_and(|blocks| blocks.iter().all(|b| {
                 let (sx, sy, storage) = match b.plane {
                     PlaneId::Y => (0, 0, Some(luma)),
@@ -207,7 +207,7 @@ impl InterReconCommand {
                 };
                 let (Some(storage), Ok((lw, lh))) = (storage, crate::residual::pipeline::tx_size_log2(usize::from(b.tx_size))) else { return false; };
                 let (Some(w), Some(h)) = (1usize.checked_shl(lw), 1usize.checked_shl(lh)) else { return false; };
-                clipped_rect_is_inside_band(usize::from(b.x), usize::from(b.y), w, h, ox >> sx, oy >> sy, side >> sx, side >> sy, storage.width(), storage.height())
+                clipped_rect_is_inside_band(usize::from(b.x), usize::from(b.y), w, h, ox >> sx, oy >> sy, bw >> sx, bh >> sy, storage.width(), storage.height())
             })))
         };
         fn refined(&self) -> Option<(bool, bool)> => match self.kind {
@@ -288,7 +288,7 @@ inter_fns! {
         BlockMotion::Inter(BlockInterMotion { vectors: [Some(resolved.mv[0]), compound.then_some(resolved.mv[1])], warp: resolved.warp_params, refinement, blend })
     };
     #[expect(clippy::too_many_arguments)]
-    fn clipped_rect_is_inside_band(
+    pub(super) fn clipped_rect_is_inside_band(
         x: usize, y: usize, width: usize, height: usize, band_x: usize, band_y: usize,
         band_w: usize, band_h: usize, storage_w: usize, storage_h: usize,
     ) -> bool => {
@@ -342,6 +342,10 @@ mod tests {
             PlaneRect::new(0, 0, width, height).expect("visible rect"),
         )
         .expect("frame info")
+    }
+
+    fn sb(x: usize, y: usize) -> PlaneRect {
+        PlaneRect::new(x, y, 64, 64).expect("superblock rect")
     }
 
     fn command(x: usize, y: usize, width: usize, height: usize) -> InterReconCommand {
@@ -414,13 +418,12 @@ mod tests {
             full.placed.predict_chroma = format != PixelFormat::Monochrome;
             full.placed.sub8x8_chroma = true;
             full.placed.chroma_luma = [4, 4, 60, 60];
-            assert!(full.prepass_write_is_contained([0, 0], 16, info(128, 128, format), &[]));
+            assert!(full.prepass_write_is_contained(sb(0, 0), info(128, 128, format), &[]));
         }
 
         let edge = command(64, 64, 4, 4);
         assert!(edge.prepass_write_is_contained(
-            [16, 16],
-            16,
+            sb(64, 64),
             info(65, 65, PixelFormat::Monochrome),
             &[],
         ));
@@ -430,8 +433,7 @@ mod tests {
     fn footprint_rejects_cross_sb_and_residual_bottom_by_one() {
         let crossing = command(63, 0, 2, 8);
         assert!(!crossing.prepass_write_is_contained(
-            [0, 0],
-            16,
+            sb(0, 0),
             info(128, 128, PixelFormat::Monochrome),
             &[],
         ));
@@ -441,8 +443,7 @@ mod tests {
         residual_crossing.placed.block.residual =
             Some(residual(&mut blocks, PlaneId::Y, 0, 63, tx_size_for(4, 4)));
         assert!(!residual_crossing.prepass_write_is_contained(
-            [0, 0],
-            16,
+            sb(0, 0),
             info(128, 128, PixelFormat::Monochrome),
             &blocks,
         ));
@@ -455,8 +456,7 @@ mod tests {
         command.placed.block.residual = Some(residual(&mut blocks, PlaneId::Y, 0, 0, usize::MAX));
 
         assert!(!command.prepass_write_is_contained(
-            [0, 0],
-            16,
+            sb(0, 0),
             info(128, 128, PixelFormat::Monochrome),
             &blocks,
         ));
@@ -478,7 +478,7 @@ mod tests {
                 0,
                 tx_size_for(16, plane_height),
             ));
-            assert!(exact.prepass_write_is_contained([0, 0], 16, info(128, 128, format), &blocks,));
+            assert!(exact.prepass_write_is_contained(sb(0, 0), info(128, 128, format), &blocks,));
 
             let mut crossing = command(0, 0, 64, 64);
             crossing.placed.block.residual = Some(residual(
@@ -489,8 +489,7 @@ mod tests {
                 tx_size_for(4, 4),
             ));
             assert!(!crossing.prepass_write_is_contained(
-                [0, 0],
-                16,
+                sb(0, 0),
                 info(128, 128, format),
                 &blocks,
             ));
@@ -501,8 +500,7 @@ mod tests {
         monochrome.placed.block.residual =
             Some(residual(&mut blocks, PlaneId::U, 0, 0, tx_size_for(4, 4)));
         assert!(!monochrome.prepass_write_is_contained(
-            [0, 0],
-            16,
+            sb(0, 0),
             info(128, 128, PixelFormat::Monochrome),
             &blocks,
         ));

@@ -289,32 +289,73 @@ impl ParallelStage {
         }
     }
 
-    /// Claims the first pending row when `ready(row)` holds.
+    /// Claims the lowest pending row below `end` for which `ready(row)` holds; pending rows that are not ready are passed over.
     #[inline]
-    pub fn claim(&self, ready: impl Fn(usize) -> bool) -> Option<usize> {
+    pub fn claim(&self, end: usize, ready: impl Fn(usize) -> bool) -> Option<usize> {
         if self.claims.0.count.load(Ordering::Acquire) == 0 {
             return None;
         }
         let (pending_words, _) = self.word_slices()?;
         for (w, word) in pending_words.iter().enumerate() {
-            loop {
-                let bits = word.load(Ordering::Acquire);
-                if bits == 0 {
-                    break;
-                }
+            let Some(mut bits) = below(end, w).map(|limit| word.load(Ordering::Acquire) & limit)
+            else {
+                break;
+            };
+            while bits != 0 {
                 let bit = bits.trailing_zeros() as usize;
-                let row = w * 64 + bit;
-                if !ready(row) {
-                    return None;
-                }
                 let mask = 1u64 << bit;
-                if word.fetch_and(!mask, Ordering::AcqRel) & mask != 0 {
+                bits &= !mask;
+                if ready(w * 64 + bit) && word.fetch_and(!mask, Ordering::AcqRel) & mask != 0 {
                     self.claims.0.count.fetch_sub(1, Ordering::AcqRel);
-                    return Some(row);
+                    return Some(w * 64 + bit);
                 }
             }
         }
         None
+    }
+
+    /// Counts, up to `limit`, the pending rows in `rows` for which `ready(row)` holds.
+    pub fn count_ready(
+        &self,
+        rows: core::ops::Range<usize>,
+        limit: usize,
+        ready: impl Fn(usize) -> bool,
+    ) -> usize {
+        let Some((pending_words, _)) = self.word_slices() else {
+            return 0;
+        };
+        rows.filter(|&row| {
+            pending_words
+                .get(row / 64)
+                .is_some_and(|w| w.load(Ordering::Acquire) & (1u64 << (row % 64)) != 0)
+                && ready(row)
+        })
+        .take(limit)
+        .count()
+    }
+
+    /// Completes a still-pending `row` without running it; returns whether it was pending, so no other claim runs it.
+    pub fn skip(&self, row: usize) -> bool {
+        let Some((pending_words, _)) = self.word_slices() else {
+            return false;
+        };
+        let mask = 1u64 << (row % 64);
+        let taken = pending_words
+            .get(row / 64)
+            .is_some_and(|w| w.fetch_and(!mask, Ordering::AcqRel) & mask != 0);
+        if taken {
+            self.claims.0.count.fetch_sub(1, Ordering::AcqRel);
+            self.finish(row);
+        }
+        taken
+    }
+
+    /// Whether `row` is still waiting to be claimed.
+    #[must_use]
+    pub fn is_pending(&self, row: usize) -> bool {
+        self.word_slices()
+            .and_then(|(pending_words, _)| pending_words.get(row / 64))
+            .is_some_and(|w| w.load(Ordering::Acquire) & (1u64 << (row % 64)) != 0)
     }
 
     /// Returns a running `row` to pending so it can be claimed again.
@@ -374,6 +415,18 @@ impl ParallelStage {
 }
 
 #[inline]
+const fn below(end: usize, word: usize) -> Option<u64> {
+    let rem = end.saturating_sub(word * 64);
+    if rem == 0 {
+        None
+    } else if rem >= 64 {
+        Some(u64::MAX)
+    } else {
+        Some((1u64 << rem) - 1)
+    }
+}
+
+#[inline]
 const fn word_mask(rows: usize, word: usize) -> u64 {
     let rem = rows.saturating_sub(word * 64);
     if rem >= 64 {
@@ -424,26 +477,41 @@ mod tests {
             assert!(ps.is_finished() && !ps.is_done(0));
             ps.set_rows(count);
             if count == 0 {
-                assert!(ps.is_finished() && ps.claim(|_| true).is_none());
+                assert!(ps.is_finished() && ps.claim(usize::MAX, |_| true).is_none());
                 ps.reset();
                 continue;
             }
             assert!(
                 !ps.is_finished()
-                    && ps.claim(|r| r != 0).is_none()
-                    && ps.claim(|_| true) == Some(0)
+                    && ps.claim(1, |r| r != 0).is_none()
+                    && ps.claim(usize::MAX, |_| true) == Some(0)
             );
             ps.retry(0);
             assert!(!ps.is_done(0));
             for i in 0..count {
-                assert!(!ps.is_done(i) && ps.claim(|_| true) == Some(i));
+                assert!(!ps.is_done(i) && ps.claim(usize::MAX, |_| true) == Some(i));
                 ps.finish(i);
                 assert!(ps.is_done(i));
             }
-            assert!(ps.is_finished() && ps.claim(|_| true).is_none());
+            assert!(ps.is_finished() && ps.claim(usize::MAX, |_| true).is_none());
             ps.reset();
             assert!(ps.is_finished());
         }
+        ps.set_rows(130);
+        assert!(ps.is_pending(1) && ps.skip(1) && !ps.skip(1) && !ps.is_pending(1));
+        assert!(
+            ps.is_done(1)
+                && ps.claim(130, |r| r % 2 == 1) == Some(3)
+                && ps.claim(65, |r| r > 64).is_none()
+        );
+        assert_eq!(
+            (
+                ps.count_ready(0..130, usize::MAX, |r| r > 63),
+                ps.count_ready(0..130, 2, |r| r > 63)
+            ),
+            (66, 2)
+        );
+        assert_eq!(ps.claim(130, |r| r > 63), Some(64));
     }
 
     #[test]
@@ -456,7 +524,7 @@ mod tests {
                     sc.spawn(|| {
                         start.wait();
                         let mut mine = Vec::new();
-                        while let Some(row) = stage.claim(|_| true) {
+                        while let Some(row) = stage.claim(usize::MAX, |_| true) {
                             stage.finish(row);
                             mine.push(row);
                         }

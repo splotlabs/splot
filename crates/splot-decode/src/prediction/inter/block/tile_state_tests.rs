@@ -59,13 +59,6 @@ test_fns! {
         assert_eq!(tile_unit_capacity(&(MAX_MI - 1..MAX_MI + 32), &(MAX_MI - 1..MAX_MI + 32), MAX_MI, MAX_MI, 64), 2);
     }
 
-    fn superblock_surfaces_follow_raster_order_and_clip_the_frame_edge() -> TestResult {
-        let ws = crate::test_support::yuv420_workspace(129, 16, 0);
-        let bounds = luma_rect(&(0..4), &(0..34), ws.info().storage_luma_size())?;
-        assert_eq!([superblock_luma_rect(bounds, [0, 0], 32)?, superblock_luma_rect(bounds, [0, 32], 32)?], [splot_recon::PlaneRect::new(0, 0, 128, 16)?, splot_recon::PlaneRect::new(128, 0, 1, 16)?]);
-        Ok(())
-    }
-
     fn tile_constructors_errors_lr_rebase_surfaces_and_resolve_reset() -> TestResult {
         for r in [0..0, 0..usize::MAX] {
             assert_invalid_tile_state(&inter_tile_coeff_context_error(&TileCoeffContextState::new_for_tile_chroma(r, 0..1, ChromaFormatIdc::Yuv444).unwrap_err()));

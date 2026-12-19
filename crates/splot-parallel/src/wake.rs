@@ -83,6 +83,7 @@ impl WaitSignal {
 
 pub(crate) trait WakeTarget: Send + Sync {
     fn wake_workers(&self, count: usize);
+    fn idle_workers(&self) -> usize;
     fn wake_driver(&self);
 }
 
@@ -558,6 +559,13 @@ impl IdleWake {
         for handle in handles {
             handle.thread().unpark();
         }
+    }
+
+    /// Parked workers no wake is already on its way to, read without locking.
+    #[inline]
+    pub(crate) fn idle_workers(&self) -> usize {
+        let (parked, in_transit, _) = unpack_counts(self.counts_mirror.0.load(Ordering::Acquire));
+        parked.saturating_sub(in_transit)
     }
 
     #[cfg(test)]
