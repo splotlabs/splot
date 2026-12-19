@@ -178,37 +178,32 @@ pub fn inverse_transform_2d_outer_with_scratch_and_backend(
     let (adj_w, adj_h, orig_w, orig_h) =
         validated_outer(params, dequant.len(), residual.len(), false)?;
     let adj_pels = adj_w * adj_h;
-    if orig_w * orig_h == adj_pels {
-        return inverse_transform_2d_outer_adjusted_inner(
-            backend,
-            params,
-            dequant,
-            residual,
-            transform_scratch,
-            adj_w,
-            adj_h,
-        );
-    }
-    let mut adjusted = [0i32; MAX_ADJ_DIM * MAX_ADJ_DIM];
-    let adj = &mut adjusted[..adj_pels];
     inverse_transform_2d_outer_adjusted_inner(
         backend,
         params,
         dequant,
-        adj,
+        &mut residual[..adj_pels],
         transform_scratch,
         adj_w,
         adj_h,
     )?;
+    if orig_w * orig_h == adj_pels {
+        return Ok(());
+    }
     let h_shift = (orig_h / adj_h).trailing_zeros();
     if orig_w == adj_w {
-        for (oi, dst) in residual.chunks_exact_mut(orig_w).enumerate() {
-            dst.copy_from_slice(&adj[(oi >> h_shift) * adj_w..][..adj_w]); // splot-copy-ok: § 7.15.4 sample duplication row
+        for oi in (1..orig_h).rev() {
+            let (src, dst) = residual.split_at_mut(oi * orig_w);
+            dst[..orig_w].copy_from_slice(&src[(oi >> h_shift) * adj_w..][..adj_w]); // splot-copy-ok: § 7.15.4 sample duplication row
         }
     } else {
         splot_core::with_simd!(backend, simd => {
-            for (oi, dst) in residual.chunks_exact_mut(orig_w).enumerate() {
-                duplicate_columns_lanes(simd, &adj[(oi >> h_shift) * adj_w..][..adj_w], dst);
+            for oi in (1..orig_h).rev() {
+                let (src, dst) = residual.split_at_mut(oi * orig_w);
+                duplicate_columns_lanes(simd, &src[(oi >> h_shift) * adj_w..][..adj_w], &mut dst[..orig_w]);
+            }
+            if let Some(&row0) = residual.first_chunk::<MAX_ADJ_DIM>() {
+                duplicate_columns_lanes(simd, &row0[..adj_w], &mut residual[..orig_w]);
             }
         });
     }
