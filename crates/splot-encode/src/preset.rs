@@ -157,6 +157,14 @@ pub struct PresetParams {
     pub newmv_ref_margin: Levels<u8>,
     /// Sub-pel refinement depth: `0` full-pel, `1` half, `2` quarter, `3` eighth.
     pub subpel_depth: u8,
+    /// Fast motion search level (`0..=3`), per frame kind: `0` keeps the full
+    /// pyramid and 8-neighbour sub-pel search; `1` omits half/quarter pyramids
+    /// when `motion_range <= 16` and uses 4-cardinal plus 1 winning diagonal
+    /// sub-pel refinement; `2` omits coarse pyramids unconditionally and runs
+    /// bounded 3-step small-diamond full-pel plus 4-cardinal half-pel search;
+    /// `3` runs a 1-step full-pel cross around the best seed and at most 2
+    /// half-pel probes along the winning gradient axis.
+    pub fast_me: Levels<u8>,
     /// The largest frame `base_q_idx` that codes eighth-pel vectors when
     /// `subpel_depth` is `3`; other inter frames code quarter-pel vectors and
     /// refine to quarter samples. `0` never codes eighth-pel.
@@ -1229,6 +1237,9 @@ impl PresetParams {
             )?;
         }
         check!(subpel_depth)?;
+        for &level in self.fast_me.values() {
+            check("fast_me", level, ranges::fast_me, "")?;
+        }
         check!(loop_filter_search)?;
         for &level in self.fast_filter_search.values() {
             check("fast_filter_search", level, ranges::fast_filter_search, "")?;
@@ -1850,6 +1861,8 @@ preset_table! {
                                [  255,   255,   255,   255,   255,   255,   255,   255,     0,     0,     0]]),
         "Motion precision to test. Use 0 for full, 1 for half, 2 for quarter, or 3 for eighth samples." [0, 3]
         subpel_depth:          [    3,     3,     3,     2,     2,     2,     2,     1,     1,     1,     1],
+        "Fast motion search level per frame kind (0 full, 1 lazy pyramid/5-pt subpel, 2 3-step diamond/4-pt halfpel, 3 1-step cross/2-pt halfpel)." [0, 3]
+        fast_me:               frames([[0; 11]; 4]),
         "Largest qindex that allows eighth-pel vectors. Requires subpel_depth of 3. Zero disables eighth-pel vectors."
         eighth_pel_max_qindex: [  128,   128,   128,     0,     0,     0,     0,     0,     0,     0,     0],
         "Number of compound candidates to test with full rate-distortion trials. Zero also disables skip-mode blocks."

@@ -41,6 +41,8 @@ const EDGE: usize = 80;
 const FULL: i32 = 8;
 /// `1 << SCALE_SUBPEL_BITS`: unscaled § 7.13.3.18 step per sample.
 const SCALE_ONE: i32 = 1 << 10;
+/// The four cardinal neighbour offsets, `(row, col)`.
+const CARDINAL: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
 /// The eight neighbours of a sub-pixel refinement step, `(row, col)`.
 pub(crate) const NEIGHBOURS: [(i32, i32); 8] = [
     (-1, -1),
@@ -53,13 +55,39 @@ pub(crate) const NEIGHBOURS: [(i32, i32); 8] = [
     (1, 1),
 ];
 
-type Pyramid = [Plane<u16>; MAX_LEVEL + 1];
+/// Full-resolution luma plane with optional half- and quarter-resolution levels.
+struct Pyramid {
+    full: Plane<u16>,
+    coarse: Option<[Plane<u16>; MAX_LEVEL]>,
+}
 
-/// The full luma plane and its half- and quarter-resolution levels.
-fn pyramid(base: Plane<u16>) -> Pyramid {
-    let half = half_level(&base, (EDGE >> 1) + 4);
-    let quarter = half_level(&half, (EDGE >> 2) + 4);
-    [base, half, quarter]
+impl Pyramid {
+    fn build(full: Plane<u16>, build_coarse: bool) -> Self {
+        let coarse = build_coarse.then(|| {
+            let half = half_level(&full, (EDGE >> 1) + 4);
+            let quarter = half_level(&half, (EDGE >> 2) + 4);
+            [half, quarter]
+        });
+        Self { full, coarse }
+    }
+
+    fn level(&self, level: usize) -> Option<&Plane<u16>> {
+        match level {
+            0 => Some(&self.full),
+            1..=MAX_LEVEL => self.coarse.as_ref().map(|levels| &levels[level - 1]),
+            _ => None,
+        }
+    }
+
+    fn max_level(&self) -> usize {
+        if self.coarse.is_some() { MAX_LEVEL } else { 0 }
+    }
+}
+
+/// Whether `fast_me` at full-pel `range` builds half- and quarter-resolution
+/// pyramids.
+const fn builds_pyramid(fast_me: u8, range: i32) -> bool {
+    fast_me == 0 || (fast_me == 1 && range > 16)
 }
 
 fn half_level(source: &Plane<u16>, pad: usize) -> Plane<u16> {
@@ -90,9 +118,11 @@ pub(crate) struct MotionSearch {
     /// The lookahead's open-loop motion against each list reference, where
     /// it has some.
     open_loop: Vec<Option<Arc<FrameMotion>>>,
-    /// [`PresetParams::me_seeds`] and [`PresetParams::compound_skip_sad`].
+    /// [`PresetParams::me_seeds`], [`PresetParams::compound_skip_sad`], and
+    /// [`PresetParams::fast_me`].
     me_seeds: u32,
     compound_skip_sad: u64,
+    fast_me: u8,
 }
 
 /// The open-loop view of one leaf against one reference: the vectors of its
@@ -132,6 +162,9 @@ impl MotionSearch {
         if syntax.reference_count() == 0 {
             return Ok(None);
         }
+        let range = i32::from(preset.motion_range.at(context));
+        let fast_me = preset.fast_me.at(context);
+        let build_coarse = builds_pyramid(fast_me, range);
         let (luma, stride, width, height) = source.luma();
         let (vis_w, vis_h) = source.visible_luma()?;
         let mut references = Vec::with_capacity(syntax.reference_count());
@@ -154,22 +187,26 @@ impl MotionSearch {
                     }
                 },
             )??;
-            references.push(pyramid(base));
+            references.push(Pyramid::build(base, build_coarse));
         }
         let mv_step = syntax.mv_step().unsigned_abs();
-        let source = pyramid(Plane::build(width, height, 0, |y, row| {
-            row.copy_from_slice(&luma[y * stride..][..width]);
-        }));
+        let source = Pyramid::build(
+            Plane::build(width, height, 0, |y, row| {
+                row.copy_from_slice(&luma[y * stride..][..width]);
+            }),
+            build_coarse,
+        );
         Ok(Some(Self {
             references,
             source,
-            range: i32::from(preset.motion_range.at(context)),
+            range,
             subpel_depth: preset.subpel_depth.min(3 - mv_step.ilog2().min(3) as u8),
             mv_step,
             sad_lambda_q8: lambda.sse_per_bit_q16().isqrt(),
             open_loop,
             me_seeds: u32::from(preset.me_seeds),
             compound_skip_sad: u64::from(preset.compound_skip_sad),
+            fast_me,
         }))
     }
 
@@ -186,6 +223,24 @@ impl MotionSearch {
     /// The lookahead open-loop motion fields stored for each list reference.
     pub(crate) fn open_loop(&self) -> &[Option<Arc<FrameMotion>>] {
         &self.open_loop
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_pyramid_level(&self) -> usize {
+        self.source.max_level()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn probe_fast_subpel(
+        &self,
+        syntax: &IntraTileSyntax,
+        ref_frame: usize,
+        block: (usize, usize, usize, usize),
+        mv: MotionVector,
+        pred: MotionVector,
+        vertical_axis: bool,
+    ) -> Result<MotionVector> {
+        self.fast_subpel(syntax, ref_frame, block, mv, pred, vertical_axis)
     }
 
     /// Whether `block` skips the compound search: one reference with
@@ -217,12 +272,15 @@ impl MotionSearch {
             return u16::MAX;
         }
         let (left, top, width, height) = block;
-        let coarse = (width.min(height).ilog2().saturating_sub(2) as usize).min(MAX_LEVEL);
+        let coarse =
+            (width.min(height).ilog2().saturating_sub(2) as usize).min(self.source.max_level());
         let Ok(dims) = BlockDims::new(width >> coarse, height >> coarse) else {
             return u16::MAX;
         };
         let (sx, sy) = ((left >> coarse) as i32, (top >> coarse) as i32);
-        let source = &self.source[coarse];
+        let Some(source) = self.source.level(coarse) else {
+            return u16::MAX;
+        };
         let Some(src) = source.block(sx, sy, dims.width(), dims.height()) else {
             return u16::MAX;
         };
@@ -232,7 +290,9 @@ impl MotionSearch {
             if bru_ref == Some(ref_frame) {
                 continue;
             }
-            let candidate = &self.references[ref_frame][coarse];
+            let Some(candidate) = self.references[ref_frame].level(coarse) else {
+                continue;
+            };
             let mut positions = [(0i32, 0i32); 4];
             let mut len = 0usize;
             let mut push = |mv: MotionVector| {
@@ -280,13 +340,26 @@ impl MotionSearch {
             .references
             .get(ref_frame)
             .ok_or(TileWriterError::Unsupported("reference index"))?;
+        let open_loop = (self.me_seeds > 0)
+            .then(|| self.open_loop_leaf(ref_frame, block))
+            .flatten();
+        if self.fast_me >= 2 || (self.fast_me == 1 && self.source.max_level() == 0) {
+            let ((dx, dy), vertical_axis) =
+                self.fast_fullpel(&reference.full, block, seeds, open_loop.as_ref(), pred);
+            let mv = MotionVector {
+                row: dy * FULL,
+                col: dx * FULL,
+            };
+            return self.fast_subpel(syntax, ref_frame, block, mv, pred, vertical_axis);
+        }
         let (left, top, width, height) = block;
-        let coarse = (width.min(height).ilog2().saturating_sub(2) as usize).min(MAX_LEVEL);
+        let coarse =
+            (width.min(height).ilog2().saturating_sub(2) as usize).min(self.source.max_level());
         let cost = |level: usize, (dx, dy): (i32, i32)| -> Option<u64> {
             let dims = BlockDims::new(width >> level, height >> level).ok()?;
             let (sx, sy) = ((left >> level) as i32, (top >> level) as i32);
-            let source = &self.source[level];
-            let candidate = &reference[level];
+            let source = self.source.level(level)?;
+            let candidate = reference.level(level)?;
             let sad = kernels().sad(
                 source.block(sx, sy, dims.width(), dims.height())?,
                 source.stride,
@@ -318,7 +391,11 @@ impl MotionSearch {
             };
             let (w, h) = (dims.width(), dims.height());
             let (sx, sy) = ((left >> level) as i32, (top >> level) as i32);
-            let (source, candidate) = (&self.source[level], &reference[level]);
+            let (Some(source), Some(candidate)) =
+                (self.source.level(level), reference.level(level))
+            else {
+                return;
+            };
             let Some(src) = source.block(sx, sy, w, h) else {
                 return;
             };
@@ -346,9 +423,6 @@ impl MotionSearch {
                 }
             }
         };
-        let open_loop = (self.me_seeds > 0)
-            .then(|| self.open_loop_leaf(ref_frame, block))
-            .flatten();
         let open_seeds = open_loop
             .iter()
             .flat_map(|leaf| leaf.seeds.iter().flatten());
@@ -385,6 +459,9 @@ impl MotionSearch {
             row: best.1.1 * FULL,
             col: best.1.0 * FULL,
         };
+        if self.fast_me > 0 {
+            return self.fast_subpel(syntax, ref_frame, block, mv, pred, false);
+        }
         if self.subpel_depth == 0 {
             return Ok(mv);
         }
@@ -400,6 +477,188 @@ impl MotionSearch {
                 let cost = self.subpel_cost(syntax, ref_frame, block, candidate, pred)?;
                 if cost < best_cost {
                     (best_cost, mv) = (cost, candidate);
+                }
+            }
+        }
+        Ok(mv)
+    }
+
+    /// Full-pel seed evaluation and bounded cardinal diamond refinement at
+    /// level 0 when coarse pyramids are omitted. Returns `((dx, dy), vertical)`
+    /// where `vertical` marks the winning gradient axis for level-3 half-pel
+    /// probing.
+    #[cold]
+    #[inline(never)]
+    fn fast_fullpel(
+        &self,
+        reference: &Plane<u16>,
+        block: (usize, usize, usize, usize),
+        seeds: &[MotionVector],
+        open_loop: Option<&OpenLoopLeaf>,
+        pred: MotionVector,
+    ) -> ((i32, i32), bool) {
+        let (left, top, width, height) = block;
+        let Ok(dims) = BlockDims::new(width, height) else {
+            return ((0, 0), false);
+        };
+        let (sx, sy) = (left as i32, top as i32);
+        let Some(src) = self.source.full.block(sx, sy, width, height) else {
+            return ((0, 0), false);
+        };
+        let k = kernels();
+        let (src_stride, ref_stride) = (self.source.full.stride, reference.stride);
+        let score = |(dx, dy): (i32, i32)| -> Option<u64> {
+            let pred_block = reference.block(sx + dx, sy + dy, width, height)?;
+            let sad = k.sad(src, src_stride, pred_block, ref_stride, dims);
+            let mv = MotionVector {
+                row: dy * FULL,
+                col: dx * FULL,
+            };
+            Some(u64::from(sad) + self.rate(mv, pred))
+        };
+        let mut best = (u64::MAX, (0, 0));
+        let mut seen = [(0i32, 0i32); 16];
+        let mut seen_len = 0usize;
+        let open_seeds = open_loop
+            .iter()
+            .flat_map(|leaf| leaf.seeds.iter().flatten());
+        let zero = [MotionVector::default()];
+        for &seed in seeds.iter().chain(&zero).chain(open_seeds) {
+            let pos = (seed.col.div_euclid(FULL), seed.row.div_euclid(FULL));
+            if seen[..seen_len].contains(&pos) {
+                continue;
+            }
+            if seen_len < seen.len() {
+                seen[seen_len] = pos;
+                seen_len += 1;
+            }
+            if let Some(cost) = score(pos)
+                && cost < best.0
+            {
+                best = (cost, pos);
+            }
+        }
+        let limit = self.range.max(0);
+        if limit == 0 {
+            return (best.1, false);
+        }
+        let origin = best.1;
+        let in_range = |(x, y): (i32, i32)| (x - origin.0).abs().max((y - origin.1).abs()) <= limit;
+        let mut diamond = |step: i32, max_steps: usize| -> (bool, [u64; 4]) {
+            let mut prev: Option<(i32, i32)> = None;
+            let mut last_costs = [u64::MAX; 4];
+            let mut moved_vertical = false;
+            for _ in 0..max_steps {
+                let center = best.1;
+                let mut next = best;
+                last_costs = [u64::MAX; 4];
+                for (i, &(dr, dc)) in CARDINAL.iter().enumerate() {
+                    let pos = (center.0 + dc * step, center.1 + dr * step);
+                    if prev == Some(pos) || !in_range(pos) {
+                        continue;
+                    }
+                    if let Some(cost) = score(pos) {
+                        last_costs[i] = cost;
+                        if cost < next.0 {
+                            next = (cost, pos);
+                        }
+                    }
+                }
+                if next.1 == center {
+                    break;
+                }
+                moved_vertical = next.1.1 != center.1;
+                prev = Some(center);
+                best = next;
+            }
+            (moved_vertical, last_costs)
+        };
+        match self.fast_me {
+            1 => {
+                let confident = open_loop
+                    .is_some_and(|leaf| leaf.sad <= self.me_seeds.saturating_mul(leaf.samples));
+                if confident {
+                    diamond(1, 1);
+                } else {
+                    if limit >= 2 {
+                        diamond(2, (limit / 2).clamp(1, 8) as usize);
+                    }
+                    diamond(1, 2);
+                }
+                (best.1, false)
+            }
+            2 => {
+                diamond(1, 3);
+                (best.1, false)
+            }
+            _ => {
+                let (moved_vertical, costs) = diamond(1, 1);
+                let vertical = if best.1 != origin {
+                    moved_vertical
+                } else {
+                    costs[0].min(costs[1]) < costs[2].min(costs[3])
+                };
+                (best.1, vertical)
+            }
+        }
+    }
+
+    /// Fast sub-pixel refinement for `fast_me` levels `1..=3`: level 1 probes
+    /// 4 cardinal neighbours plus the winning diagonal corner at every
+    /// `subpel_depth` step; level 2 probes 4 cardinal half-pel neighbours;
+    /// level 3 probes 2 half-pel neighbours along the winning gradient axis.
+    #[cold]
+    #[inline(never)]
+    fn fast_subpel(
+        &self,
+        syntax: &IntraTileSyntax,
+        ref_frame: usize,
+        block: (usize, usize, usize, usize),
+        mut mv: MotionVector,
+        pred: MotionVector,
+        vertical_axis: bool,
+    ) -> Result<MotionVector> {
+        if self.subpel_depth == 0 {
+            return Ok(mv);
+        }
+        let mut best_cost = self.subpel_cost(syntax, ref_frame, block, mv, pred)?;
+        let steps = [FULL / 2, FULL / 4, FULL / 8];
+        let depth = if self.fast_me == 1 {
+            usize::from(self.subpel_depth).min(steps.len())
+        } else {
+            1
+        };
+        let offsets: &[(i32, i32)] = if self.fast_me >= 3 {
+            if vertical_axis {
+                &CARDINAL[..2]
+            } else {
+                &CARDINAL[2..]
+            }
+        } else {
+            &CARDINAL
+        };
+        for &step in &steps[..depth] {
+            let center = mv;
+            let mut card = [u64::MAX; 4];
+            for (i, &(dr, dc)) in offsets.iter().enumerate() {
+                let candidate = MotionVector {
+                    row: center.row + dr * step,
+                    col: center.col + dc * step,
+                };
+                let cost = self.subpel_cost(syntax, ref_frame, block, candidate, pred)?;
+                card[i] = cost;
+                if cost < best_cost {
+                    (best_cost, mv) = (cost, candidate);
+                }
+            }
+            if self.fast_me == 1 {
+                let diag = MotionVector {
+                    row: center.row + if card[0] <= card[1] { -step } else { step },
+                    col: center.col + if card[2] <= card[3] { -step } else { step },
+                };
+                let cost = self.subpel_cost(syntax, ref_frame, block, diag, pred)?;
+                if cost < best_cost {
+                    (best_cost, mv) = (cost, diag);
                 }
             }
         }
@@ -465,7 +724,7 @@ impl MotionSearch {
         [rows, p0, p1]: [&mut Vec<u16>; 3],
     ) -> Result<()> {
         let (left, top, width, height) = block;
-        let source = &self.source[0];
+        let source = &self.source.full;
         let samples = source.block(left as i32, top as i32, width, height).ok_or(
             TileWriterError::Unsupported("source block outside the plane"),
         )?;
@@ -489,7 +748,7 @@ impl MotionSearch {
         (left, top, width, height): (usize, usize, usize, usize),
         predicted: &[u16],
     ) -> Result<u64> {
-        let source = &self.source[0];
+        let source = &self.source.full;
         let samples = source.block(left as i32, top as i32, width, height).ok_or(
             TileWriterError::Unsupported("source block outside the plane"),
         )?;
@@ -680,7 +939,9 @@ mod tests {
     fn odd_levels_repeat_the_last_sample_and_row() {
         let input = [[1, 8, 2], [5, 7, 9], [3, 10, 6]];
         let full = Plane::build(3, 3, 0, |y, out| out.copy_from_slice(&input[y]));
-        let [_, half, quarter] = pyramid(full);
+        let built = Pyramid::build(full, true);
+        let half = built.level(1).unwrap();
+        let quarter = built.level(2).unwrap();
 
         assert_eq!(half.row(0), &[5, 6]);
         assert_eq!(half.row(1), &[7, 6]);
@@ -826,5 +1087,262 @@ mod tests {
         assert_ne!(kept & (1 << 2), 0, "best future kept");
         assert_ne!(kept & (1 << 3), 0, "future within 4/16 margin kept");
         assert_eq!(kept & (1 << 4), 0, "future above 4/16 margin pruned");
+    }
+
+    #[test]
+    fn builds_pyramid_skips_coarse_levels_by_fast_me_and_range() {
+        for (fast_me, range, expected) in [
+            (0, 8, true),
+            (0, 24, true),
+            (1, 0, false),
+            (1, 8, false),
+            (1, 16, false),
+            (1, 17, true),
+            (1, 24, true),
+            (2, 8, false),
+            (2, 64, false),
+            (3, 8, false),
+            (3, 256, false),
+        ] {
+            assert_eq!(
+                builds_pyramid(fast_me, range),
+                expected,
+                "fast_me={fast_me} range={range}"
+            );
+        }
+        let plane = || Plane::build(8, 8, 0, |y, out| out.fill(y as u16));
+        let lazy = Pyramid::build(plane(), false);
+        assert_eq!(lazy.max_level(), 0);
+        assert!(lazy.level(0).is_some());
+        assert!(lazy.level(1).is_none());
+        assert!(lazy.level(2).is_none());
+        let full = Pyramid::build(plane(), true);
+        assert_eq!(full.max_level(), MAX_LEVEL);
+        assert!(full.level(1).is_some() && full.level(2).is_some());
+    }
+
+    #[test]
+    fn fast_fullpel_bounds_steps_and_gradient_axis() {
+        let sample = |x: i32, y: i32| -> u16 {
+            let d = (x - 24).abs() * 5 + (y - 24).abs() * 7;
+            240u16.saturating_sub(d as u16)
+        };
+        let make_search = |fast_me: u8, range: i32, shift: (i32, i32)| {
+            let (w, h) = (48, 48);
+            let reference = Plane::build(w, h, EDGE, |y, row| {
+                for (x, dst) in row.iter_mut().enumerate() {
+                    *dst = sample(x as i32, y as i32);
+                }
+            });
+            let source = Plane::build(w, h, 0, |y, row| {
+                for (x, dst) in row.iter_mut().enumerate() {
+                    *dst = sample(x as i32 + shift.0, y as i32 + shift.1);
+                }
+            });
+            MotionSearch {
+                references: vec![Pyramid::build(reference, false)],
+                source: Pyramid::build(source, false),
+                range,
+                subpel_depth: 1,
+                mv_step: 2,
+                sad_lambda_q8: 0,
+                open_loop: Vec::new(),
+                me_seeds: 4,
+                compound_skip_sad: 0,
+                fast_me,
+            }
+        };
+        let block = (16, 16, 16, 16);
+        let zero = MotionVector::default();
+
+        let l1 = make_search(1, 8, (5, 0));
+        let (mv1, _) = l1.fast_fullpel(&l1.references[0].full, block, &[], None, zero);
+        assert_eq!(mv1, (5, 0), "level 1 step-2 diamond reaches beyond 3 steps");
+
+        let confident_open = OpenLoopLeaf {
+            seeds: [Some(zero), None, None, None, None, None],
+            sad: 100,
+            samples: 256,
+        };
+        let (mv1_conf, _) = l1.fast_fullpel(
+            &l1.references[0].full,
+            block,
+            &[],
+            Some(&confident_open),
+            zero,
+        );
+        assert_eq!(
+            mv1_conf,
+            (1, 0),
+            "level 1 confident open-loop stops after 1 small-diamond step"
+        );
+        let unconfident_open = OpenLoopLeaf {
+            sad: l1.me_seeds * 256 + 1,
+            ..confident_open
+        };
+        let (mv1_unconf, _) = l1.fast_fullpel(
+            &l1.references[0].full,
+            block,
+            &[],
+            Some(&unconfident_open),
+            zero,
+        );
+        assert_eq!(
+            mv1_unconf,
+            (5, 0),
+            "level 1 unconfident open-loop runs step-2 and step-1 diamonds"
+        );
+
+        let l2 = make_search(2, 8, (5, 0));
+        let (mv2_unseeded, _) = l2.fast_fullpel(&l2.references[0].full, block, &[], None, zero);
+        assert!(
+            mv2_unseeded.0.abs() + mv2_unseeded.1.abs() <= 3,
+            "level 2 bounded to at most 3 small-diamond steps, got {mv2_unseeded:?}"
+        );
+        let open = OpenLoopLeaf {
+            seeds: [
+                Some(MotionVector {
+                    row: 0,
+                    col: 4 * FULL,
+                }),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
+            sad: 100,
+            samples: 256,
+        };
+        let (mv2_seeded, _) =
+            l2.fast_fullpel(&l2.references[0].full, block, &[], Some(&open), zero);
+        assert_eq!(mv2_seeded, (5, 0), "level 2 refines from open-loop seed");
+
+        let l3_h = make_search(3, 8, (3, 0));
+        let (mv3_h, vert_h) = l3_h.fast_fullpel(&l3_h.references[0].full, block, &[], None, zero);
+        assert!(mv3_h.0.abs() + mv3_h.1.abs() <= 1);
+        assert!(!vert_h, "horizontal shift selects horizontal gradient axis");
+
+        let l3_v = make_search(3, 8, (0, -3));
+        let (mv3_v, vert_v) = l3_v.fast_fullpel(&l3_v.references[0].full, block, &[], None, zero);
+        assert!(mv3_v.0.abs() + mv3_v.1.abs() <= 1);
+        assert!(vert_v, "vertical shift selects vertical gradient axis");
+
+        let l3_tie = make_search(3, 8, (0, 0));
+        let (mv3_tie, vert_tie) =
+            l3_tie.fast_fullpel(&l3_tie.references[0].full, block, &[], None, zero);
+        assert_eq!(mv3_tie, (0, 0));
+        assert!(
+            !vert_tie,
+            "unmoved level 3 selects gentler horizontal gradient axis"
+        );
+
+        let l3_zero_range = make_search(3, 0, (1, 0));
+        let (mv3_0, _) =
+            l3_zero_range.fast_fullpel(&l3_zero_range.references[0].full, block, &[], None, zero);
+        assert_eq!(mv3_0, (0, 0), "range 0 skips full-pel refinement");
+    }
+
+    #[test]
+    fn fast_me_levels_encode_decode_deterministic() {
+        use crate::test_support::{
+            assert_same_samples, decode, encode_base_layer, encode_units, moving_frames,
+        };
+        use crate::{Config, PixelFormat, Preset, RateControlMode};
+        use splot_recon::BitDepth;
+
+        struct Case<'a> {
+            label: &'a str,
+            bit_depth: BitDepth,
+            chroma: PixelFormat,
+            resize_schedule: &'a [u8],
+            overrides: &'a [(&'a str, &'a str)],
+        }
+        let cases = [
+            Case {
+                label: "l1_pyramid",
+                bit_depth: BitDepth::Eight,
+                chroma: PixelFormat::Yuv420,
+                resize_schedule: &[],
+                overrides: &[("fast_me", "1"), ("motion_range", "24")],
+            },
+            Case {
+                label: "l1_lazy_prune",
+                bit_depth: BitDepth::Eight,
+                chroma: PixelFormat::Yuv420,
+                resize_schedule: &[],
+                overrides: &[
+                    ("fast_me", "1"),
+                    ("motion_range", "8"),
+                    ("hme_ref_prune", "4"),
+                ],
+            },
+            Case {
+                label: "l2_10bit_444",
+                bit_depth: BitDepth::Ten,
+                chroma: PixelFormat::Yuv444,
+                resize_schedule: &[],
+                overrides: &[("fast_me", "2")],
+            },
+            Case {
+                label: "l2_scaled_ref",
+                bit_depth: BitDepth::Eight,
+                chroma: PixelFormat::Yuv420,
+                resize_schedule: &[8, 12, 8],
+                overrides: &[("fast_me", "2")],
+            },
+            Case {
+                label: "l3_halfpel",
+                bit_depth: BitDepth::Eight,
+                chroma: PixelFormat::Yuv420,
+                resize_schedule: &[],
+                overrides: &[("fast_me", "3")],
+            },
+            Case {
+                label: "l3_integer_mv",
+                bit_depth: BitDepth::Eight,
+                chroma: PixelFormat::Yuv420,
+                resize_schedule: &[],
+                overrides: &[("fast_me", "3"), ("integer_mv", "true")],
+            },
+            Case {
+                label: "per_frame_kind",
+                bit_depth: BitDepth::Eight,
+                chroma: PixelFormat::Yuv420,
+                resize_schedule: &[],
+                overrides: &[("fast_me", "0,1,2,3")],
+            },
+        ];
+        for case in cases {
+            let mut cfg = Config::new(64, 64);
+            cfg.preset = Preset::new(9).unwrap();
+            cfg.bit_depth = case.bit_depth;
+            cfg.chroma = case.chroma;
+            cfg.rate_control = RateControlMode::ConstantQp { qp: 140 };
+            cfg.resize_schedule = case.resize_schedule.to_vec();
+            cfg.threads = splot_parallel::ThreadCount::from(1);
+            for &(k, v) in case.overrides {
+                cfg.preset_overrides.push((k.to_owned(), v.to_owned()));
+            }
+            let frames = moving_frames(&cfg, 4);
+            let (units_1t, recons) = encode_base_layer(&cfg, frames.clone());
+            let stream_1t: Vec<u8> = units_1t.into_iter().flatten().collect();
+            let expected: Vec<u8> = recons.into_iter().flatten().collect();
+            assert_same_samples(&decode(&stream_1t), &expected, case.label);
+
+            for threads in [2, 8] {
+                let mut cfg_nt = cfg.clone();
+                cfg_nt.threads = splot_parallel::ThreadCount::from(threads);
+                let stream_nt: Vec<u8> = encode_units(&cfg_nt, frames.clone())
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                assert_eq!(
+                    stream_1t, stream_nt,
+                    "{}: 1T vs {threads}T mismatch",
+                    case.label
+                );
+            }
+        }
     }
 }
