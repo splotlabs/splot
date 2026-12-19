@@ -182,7 +182,7 @@ impl InterFrameParse {
             if parse_progress.geometry().is_none_or(|g| g.unit_count != unit_count) {
                 return Err(tile::invalid_inter_tile_scheduling_state());
             }
-            let lossless_grid = tile.take_deblock_records();
+            tile.flush_deblock_records();
             parse_progress.finish_records(&mut records);
             let (filter_setup, _) = filter_sink_setup.deferred_filter_setup(
                 info, plane_sizes,
@@ -190,7 +190,7 @@ impl InterFrameParse {
                     #[cfg(feature = "block-evidence")] stage_capture: None,
                     records, cdef_grid, ccso_grid, gdf_grid, motion_field: TemporalMotionField::empty(),
                 },
-                lossless_grid, core, progress,
+                core, progress,
             )?;
             tile.attach_filters(filter_setup, filter_shell)
         };
@@ -222,7 +222,7 @@ inter_fns! {
         reference: Arc<InterReferenceState<T>>, workspace: Option<CurrentFrameWorkspace<T>>,
         motion_handle: MotionFieldHandle, parse_progress: &Arc<super::tile::ParseProgress>,
         params: &tile::TileWalkParams, prelude: TemporalPrelude, motion_field: TemporalMotionField,
-        deblock: Option<crate::filters::deblock::OwnedDeblockRecords>, lossless_cells: Option<[Vec<bool>; 2]>,
+        deblock: Option<crate::filters::deblock::OwnedDeblockRecords>,
     ) -> Result<(tile::ScheduledTileRecon<T>, PendingFilterAttach<T>)> => {
         let context = Arc::get_mut(temporal).ok_or(DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
         if let Some(buffers) = progress.buffers() { context.set_decode_buffers(buffers); }
@@ -235,7 +235,7 @@ inter_fns! {
             temporal_plan, Arc::clone(parse_progress),
         )?;
         if let Some(deblock) = deblock {
-            tile.arm_deblock(deblock, filter_sink_setup.deblock_quant_deltas, lossless_cells)?;
+            tile.arm_deblock(deblock, filter_sink_setup.deblock_quant_deltas)?;
         }
         Ok((tile, PendingFilterAttach { info, plane_sizes, filter_sink_setup, core, progress }))
     };

@@ -111,30 +111,10 @@ impl CdefUnitGrid {
 
 impl CdefSkipGrid {
     def_fns! {
-        pub(crate) fn new(rows: usize, cols: usize, mut values: Vec<u8>, cells: Option<&[u8]>) -> Result<Self, CdefError> => {
-            validate_grid_len(rows, cols, cells.unwrap_or(&values).len())?;
-            let blocks = cols.div_ceil(STEP4);
-            let len = rows.div_ceil(STEP4) * blocks;
-            if cells.is_some() {
-                values.clear();
-                values.try_reserve(len).map_err(|_| CdefError::Workspace)?;
-                values.resize(len, 0);
-            }
-            for row in (0..rows).step_by(STEP4) {
-                let (top, bot, dst) = (row * cols, (row + 1).min(rows - 1) * cols, row / STEP4 * blocks);
-                for b in 0..cols / STEP4 {
-                    let c = b * STEP4;
-                    let src = cells.unwrap_or(&values);
-                    values[dst + b] = u8::from(src[top + c..top + c + STEP4] == [1, 1] && src[bot + c..bot + c + STEP4] == [1, 1]);
-                }
-                if !cols.is_multiple_of(STEP4) {
-                    let c = cols - 1;
-                    let src = cells.unwrap_or(&values);
-                    values[dst + c / STEP4] = u8::from(src[top + c] == 1 && src[bot + c] == 1);
-                }
-            }
-            values.truncate(len);
-            Ok(Self { rows, cols, skipped_8x8: values })
+        pub(crate) fn from_8x8(rows: usize, cols: usize, skipped_8x8: Vec<u8>) -> Result<Self, CdefError> => {
+            if rows == 0 || cols == 0 { return Err(CdefError::Geometry); }
+            validate_grid_len(rows.div_ceil(STEP4), cols.div_ceil(STEP4), skipped_8x8.len())?;
+            Ok(Self { rows, cols, skipped_8x8 })
         };
         pub(crate) fn into_values(self) -> Vec<u8> => self.skipped_8x8;
         #[inline]
@@ -163,7 +143,7 @@ impl CdefLookup<'_> {
         #[inline]
         fn block_planes(&self, r: usize, c: usize, has_chroma: bool) -> Result<Option<CdefSegmentBlock>, CdefError> => {
             if let Some(skip_grid) = self.skip_grid && skip_grid.all_skipped_8x8(r, c)? { return Ok(None); }
-            let (ll, cl) = self.lossless_grid.map_or((false, false), |g| (g.cdef_luma_lossless(r, c), g.cdef_chroma_lossless(r, c)));
+            let (ll, cl) = self.lossless_grid.map_or((false, false), |g| g.cdef_planes(r, c));
             if ll && (!has_chroma || cl) { return Ok(None); }
             Ok(Some(CdefSegmentBlock { luma: !ll, chroma: !cl }))
         };

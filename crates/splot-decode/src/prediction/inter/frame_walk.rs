@@ -46,7 +46,6 @@ inter_structs! {
         params: block::TileWalkParams, prelude: block::TemporalPrelude,
         motion_field: super::find_mv_stack::TemporalMotionField,
         deblock: Option<crate::filters::deblock::OwnedDeblockRecords>,
-        lossless_cells: Option<[Vec<bool>; 2]>,
     }
     /// The half of an inter walk that is settled before the § 8.2 pass reads its first unit, so the scheduled reconstruction can be built while the pass runs.
     pub struct InterWalkEarly[T: ReconSample] {
@@ -266,12 +265,15 @@ inter_fns! {
         };
         let _quantizer_delta_scope = FrameQuantizerDeltasScope::install(quantizer_deltas);
         let quantizer = FrameQuantizerSnapshot::capture();
+        let deblock_active = core.deblocking_filter_params.is_some_and(|f| f.apply_deblocking_filter != [false; 4]);
         let prepared = (|| {
             let block_setup = super::block::derive_inter_block_setup(&work_units, &sequence, &core, options, facts, ref_frame_idx.as_slice(), reference, true, None, &mut products, &mut records)?;
             motion.publish_metadata(block_setup.motion_field_metadata());
             let (parse_setup, params, prelude, motion_field) = block_setup.split();
             records.bru_modes.clone_from(&params.bru_modes);
             block::publish_tile_geometry(&work_units, &params, &parse_progress)?;
+            let (mi_rows, mi_cols) = geometry.mi_dimensions();
+            parse_progress.arm_publication_records(mi_rows, mi_cols, &core, sequence.general.chroma_format_idc, &mut records.lossless_cells)?;
             Ok((InterFrameParser::new(parse_setup, work_units.len()), params, prelude, motion_field))
         })();
         let (parser, params, prelude, motion_field) = match prepared {
@@ -279,11 +281,9 @@ inter_fns! {
             Err(e) => { crate::bitstream::tile_payload::retire_work_units(&mut work_units, &mut payload_scratch); *payload_slot = payload_scratch; return Err(e); }
         };
         let previous_segment_ids = super::previous_segment_handle(&core, reference).cloned();
-        let deblock_active = core.deblocking_filter_params.is_some_and(|f| f.apply_deblocking_filter != [false; 4]);
-        let lossless_cells = (deblock_active && core.lossless_info.as_ref().is_some_and(|l| l.has_lossless_segment)).then(|| core::mem::take(&mut records.lossless_cells));
         let early = InterWalkEarlyMeta {
             setup, ref_frame_idx, quantizer: quantizer.clone(), params, prelude, motion_field,
-            deblock: deblock_active.then(|| crate::filters::deblock::OwnedDeblockRecords::take_from(&mut records, true)), lossless_cells,
+            deblock: deblock_active.then(|| crate::filters::deblock::OwnedDeblockRecords::take_from(&mut records, true)),
         };
         let pending = PendingInterWalk {
             unit, work_units, records, core, sequence, previous_segment_ids, parse_progress,
@@ -433,12 +433,12 @@ impl<T: ReconSample> InterWalkEarly<T> {
             workers: Arc<block::InterReconScratchPool<T>>,
             progress: Arc<crate::pipeline::frame_progress::FrameProgress<T>>,
         ) -> Result<(block::ScheduledTileRecon<T>, block::PendingFilterAttach<T>)> => {
-            let Self { core, motion, workspace, sequence, reference, parse_progress, meta: InterWalkEarlyMeta { setup, ref_frame_idx, quantizer, params, prelude, motion_field, deblock, lossless_cells } } = self;
+            let Self { core, motion, workspace, sequence, reference, parse_progress, meta: InterWalkEarlyMeta { setup, ref_frame_idx, quantizer, params, prelude, motion_field, deblock } } = self;
             let _quantizer_scopes = quantizer.install_frame();
             block::prepare_scheduled_recon(
                 reusable, temporal, workers, setup, progress, sequence, core, ref_frame_idx,
                 reference, workspace, motion, &parse_progress, &params, prelude, motion_field,
-                deblock, lossless_cells,
+                deblock,
             )
         };
     }

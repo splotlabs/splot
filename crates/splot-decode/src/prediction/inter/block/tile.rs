@@ -692,6 +692,11 @@ impl ParseProgress {
             Ok(())
         };
         pub(super) fn take_row(&self, index: usize) -> Option<ReconRow> => self.rows.lock().slots.get_mut(index).and_then(Option::take);
+        pub(in crate::prediction::inter) fn arm_publication_records(&self, mi_rows: usize, mi_cols: usize, core: &FrameHeaderCore, chroma: ChromaFormatIdc, cells: &mut Vec<u8>) -> Result<()> => {
+            let mut pub_ = self.publication.lock();
+            if core.lossless_info.as_ref().is_some_and(|l| l.has_lossless_segment) && cells.capacity() > pub_.records.lossless_cells.capacity() { pub_.records.lossless_cells = core::mem::take(cells); }
+            pub_.records.arm_frame(mi_rows, mi_cols, core, chroma, false)
+        };
         pub(super) fn take_deblock_records(&self, deblock: &mut crate::filters::deblock::FrameDeblock) =>
             deblock.append_records(&mut self.publication.lock().records);
         pub(super) fn finish_records(&self, target: &mut crate::filters::wienerns_lr::FrameFilterRecords) => {
@@ -699,6 +704,7 @@ impl ParseProgress {
             debug_assert!(target.tx_skip_records.is_empty());
             debug_assert!(target.deblock_blocks.is_empty() && target.chroma_deblock_blocks.is_empty());
             core::mem::swap(&mut target.tx_skip_records, &mut records.tx_skip_records);
+            target.lossless_grid = records.lossless_grid.take();
             if !records.deblock_blocks.is_empty() || !records.chroma_deblock_blocks.is_empty() {
                 core::mem::swap(&mut target.deblock_blocks, &mut records.deblock_blocks);
                 core::mem::swap(&mut target.chroma_deblock_blocks, &mut records.chroma_deblock_blocks);
@@ -943,12 +949,7 @@ inter_fns! {
         let context = params.context(sequence, core, reference, ref_frame_idx);
         let &TileWalkParams { mi_rows, mi_cols, sb_h4, .. } = params;
         frame_filter_records.clear();
-        let any_lossless = plan.work_units().first().is_some_and(|u| u.coeff_frame_facts().lossless_array.iter().any(|&b| b));
-        if params.filter_record_needs.deblock && !any_lossless
-            && let Some(df) = core.deblocking_filter_params.filter(|df| !df.allow_df_sub_pu && df.apply_deblocking_filter != [false; 4])
-        {
-            frame_filter_records.arm_direct_deblock_facts(mi_rows, mi_cols, df, sequence.general.chroma_format_idc)?;
-        }
+        frame_filter_records.arm_frame(mi_rows, mi_cols, core, sequence.general.chroma_format_idc, params.filter_record_needs.deblock)?;
         let (mut decoded_any, single_tile) = (false, plan.work_units().len() == 1);
         let mut block_decoded = TileBlockDecodedState::default();
         let references = reference.pixel_reference_gate(super::super::named_pixel_reference_slots(core));

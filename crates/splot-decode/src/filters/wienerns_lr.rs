@@ -30,13 +30,12 @@ pub use self::tx_records::WienerNsLrTxSkipTransformRecord;
 gen_structs! {
     #[derive(Clone, Copy)]
     pub struct FilterRecordNeeds { pub(crate) deblock: bool, pub(crate) tx_skip: bool, pub(crate) record_coded_skip: bool }
-    #[derive(Clone, Copy)]
-    pub(crate) struct DirectDeblockFacts { pub(crate) mi_rows: usize, pub(crate) mi_cols: usize, pub(crate) luma_active: bool, pub(crate) chroma_sub: Option<(usize, usize)> }
     #[derive(Default)]
     pub struct FrameFilterRecords {
         pub deblock_blocks: Vec<crate::filters::deblock::DeblockBlock>,
         pub chroma_deblock_blocks: crate::filters::deblock::ChromaDeblockRecords,
-        pub(crate) direct_deblock_facts: Option<DirectDeblockFacts>,
+        pub(crate) direct_deblock_facts: Option<crate::filters::deblock::DirectDeblockFacts>,
+        pub(crate) skip_deblock_blocks: bool,
         pub tx_skip_records: Vec<WienerNsLrTxSkipTransformRecord>,
         pub lr_source_blocks: Vec<crate::bitstream::tile_payload::WienerNsLrSourceBlock>,
         pub lr_unit_filters: Vec<crate::bitstream::tile_payload::WienerNsLrUnitFilter>,
@@ -44,7 +43,8 @@ gen_structs! {
         pub(crate) buffers: Option<std::sync::Arc<crate::support::decode_buffers::DecodeBuffers>>,
         pub cdef_grid_values: Vec<u8>, pub(crate) gdf_grid_values: Vec<u8>,
         pub(crate) cdef_strengths: Vec<crate::filters::cdef::CdefFrameParams>, pub(crate) cdef_units: Option<Box<[Option<splot_recon::CdefUnitFilters>; 8]>>,
-        pub tx_skip_grid_values: Vec<u8>, pub cdef_skip_grid_values: Vec<u8>, pub lossless_cells: [Vec<bool>; 2],
+        pub tx_skip_grid_values: Vec<u8>, pub cdef_skip_grid_values: Vec<u8>, pub lossless_cells: Vec<u8>,
+        pub(crate) lossless_grid: Option<crate::filters::lossless::LosslessBlockGrid>,
         /// Spent stripe input windows, for the next filter phase to fill.
         pub filter_windows: Vec<splot_recon::RetiredFramePlanes>,
         /// The frame's `BruModes`, `None` when `use_bru == 0`.
@@ -85,19 +85,22 @@ impl FrameFilterRecords {
     def_fns! {
         pub(crate) fn clear(&mut self) => {
             self.deblock_blocks.clear(); self.chroma_deblock_blocks.clear();
-            self.direct_deblock_facts = None;
+            self.direct_deblock_facts = None; self.skip_deblock_blocks = false;
+            if let Some(grid) = self.lossless_grid.take() { self.lossless_cells = grid.into_cells(); }
             self.tx_skip_records.clear(); self.lr_source_blocks.clear(); self.lr_unit_filters.clear();
         };
-        pub(crate) fn arm_direct_deblock_facts(&mut self, mi_rows: usize, mi_cols: usize, filter: splot_core::headers::frame::DeblockingFilterParams, chroma: splot_core::headers::sequence::ChromaFormatIdc) -> Result<()> => {
-            let luma_active = filter.apply_deblocking_filter[0] || filter.apply_deblocking_filter[1];
-            let chroma_sub = (chroma != splot_core::headers::sequence::ChromaFormatIdc::Monochrome && filter.apply_deblocking_filter[2..] != [false; 2])
-                .then(|| { let (sx, sy) = chroma.subsampling(); (usize::from(sx), usize::from(sy)) });
-            if !self.deblock_grids.has_storage() && let Some(pool) = &self.buffers { self.deblock_grids = pool.take_deblock_grids(); }
-            self.deblock_grids.init_direct_facts(mi_rows, mi_cols, luma_active, chroma_sub).map_err(|err| match err {
-                crate::filters::deblock::DeblockError::Allocation { plane, context } => DecodeError::from(ReconError::WorkspaceAllocationFailed { plane, context }),
-                _ => DecodeError::from(crate::DecodeHeaderStateError::InvalidLoopRestorationFilterState),
-            })?;
-            self.direct_deblock_facts = Some(DirectDeblockFacts { mi_rows, mi_cols, luma_active, chroma_sub });
+        pub(crate) fn arm_frame(&mut self, mi_rows: usize, mi_cols: usize, core: &splot_core::headers::frame::FrameHeaderCore, chroma: splot_core::headers::sequence::ChromaFormatIdc, arm_direct: bool) -> Result<()> => {
+            self.skip_deblock_blocks = core.deblocking_filter_params.is_none_or(|f| f.apply_deblocking_filter == [false; 4]);
+            if core.lossless_info.as_ref().is_some_and(|l| l.has_lossless_segment) {
+                self.lossless_grid = Some(crate::filters::lossless::LosslessBlockGrid::new_reusing((mi_rows, mi_cols), core::mem::take(&mut self.lossless_cells))?);
+            }
+            if arm_direct && let Some(df) = core.deblocking_filter_params.filter(|df| !df.allow_df_sub_pu)
+                && let Some(facts) = crate::filters::deblock::DirectDeblockFacts::new(mi_rows, mi_cols, df, crate::filters::deblock::chroma_subsampling(chroma))
+            {
+                if !self.deblock_grids.has_storage() && let Some(pool) = &self.buffers { self.deblock_grids = pool.take_deblock_grids(); }
+                facts.init_facts(&mut self.deblock_grids.facts).map_err(|err| recon::deblock_prepare_error(&err))?;
+                self.direct_deblock_facts = Some(facts);
+            }
             Ok(())
         };
     }
@@ -161,78 +164,102 @@ impl WienerNsLrTxSkipGrid {
 }
 
 def_fns! {
-    fn derive_cdef_skip_grid(rows: usize, cols: usize, records: &[WienerNsLrTxSkipTransformRecord], values: Vec<u8>, lr: Option<Vec<u8>>) -> ReconResult<(crate::filters::cdef::CdefSkipGrid, Option<WienerNsLrTxSkipGrid>)> => {
-        let invalid = |_| ReconError::InvalidBounds { context: "CDEF skip grid dimensions" };
-        let Some(lr) = lr else {
-            let cells = derive_wienerns_lr_skip_grid(rows, cols, records, values, |r| u8::from(r.skip_flag))?;
-            return Ok((crate::filters::cdef::CdefSkipGrid::new(rows, cols, cells.values, None).map_err(invalid)?, None));
+    fn derive_cdef_skip_grid(rows: usize, cols: usize, records: &[WienerNsLrTxSkipTransformRecord], mut values: Vec<u8>, lr: Option<Vec<u8>>) -> ReconResult<(crate::filters::cdef::CdefSkipGrid, Option<WienerNsLrTxSkipGrid>)> => {
+        let b_cols = cols.div_ceil(2);
+        let (expected, len_8x8) = rows.checked_mul(cols).filter(|&n| n > 0).zip(rows.div_ceil(2).checked_mul(b_cols)).ok_or(ReconError::InvalidBounds { context: "CDEF skip grid dimensions" })?;
+        reserve_skip_grid(&mut values, len_8x8, u8::from(lr.is_some()), "CDEF skip grid")?;
+        let lr = if let Some(lr_values) = lr {
+            let mut lr = write_tx_skip_grid(rows, cols, expected, records, lr_values, Some((b_cols, &mut values)), |r| if r.skip_flag { 1 } else { u8::from(r.empty) << 1 })?;
+            for cell in &mut lr.values { if *cell > 1 { *cell = 1; } }
+            Some(lr)
+        } else {
+            for_each_skip_record(rows, cols, expected, records, |bounds, r| write_cdef_skip_record(b_cols, bounds, r.skip_flag, &mut values))?;
+            for b in &mut values { *b = u8::from((*b & 0x55) == 0); }
+            None
         };
-        let mut lr = derive_wienerns_lr_skip_grid(rows, cols, records, lr, |r| if r.skip_flag { 1 } else { u8::from(r.empty) << 1 })?;
-        let grid = crate::filters::cdef::CdefSkipGrid::new(rows, cols, values, Some(&lr.values)).map_err(invalid)?;
-        for cell in &mut lr.values { *cell = (*cell).min(1); }
-        Ok((grid, Some(lr)))
+        Ok((crate::filters::cdef::CdefSkipGrid::from_8x8(rows, cols, values).map_err(|_| ReconError::InvalidBounds { context: "CDEF skip grid dimensions" })?, lr))
     };
-    pub fn derive_wienerns_lr_tx_skip_grid_reusing(rows: usize, cols: usize, records: &[WienerNsLrTxSkipTransformRecord], values: Vec<u8>) -> ReconResult<WienerNsLrTxSkipGrid> =>
-        derive_wienerns_lr_skip_grid(rows, cols, records, values, |r| u8::from(r.skip_flag || r.empty));
-}
-
-#[cfg(test)]
-pub(crate) fn derive_wienerns_lr_tx_skip_grid_retention(
-    rows: usize,
-    cols: usize,
-    records: &[WienerNsLrTxSkipTransformRecord],
-) -> ReconResult<WienerNsLrTxSkipGrid> {
-    derive_wienerns_lr_tx_skip_grid_reusing(rows, cols, records, Vec::new())
+    pub fn derive_wienerns_lr_tx_skip_grid_reusing(rows: usize, cols: usize, records: &[WienerNsLrTxSkipTransformRecord], values: Vec<u8>) -> ReconResult<WienerNsLrTxSkipGrid> => {
+        let expected = rows.checked_mul(cols).filter(|&n| n > 0).ok_or(ReconError::InvalidBounds { context: "LrTxSkip grid dimensions" })?;
+        write_tx_skip_grid(rows, cols, expected, records, values, None, |r| u8::from(r.skip_flag || r.empty))
+    };
 }
 
 def_fns! {
-    fn derive_wienerns_lr_skip_grid(rows: usize, cols: usize, records: &[WienerNsLrTxSkipTransformRecord], mut values: Vec<u8>, value_of: impl Fn(WienerNsLrTxSkipTransformRecord) -> u8) -> ReconResult<WienerNsLrTxSkipGrid> => {
-        let expected = rows.checked_mul(cols).filter(|&n| n > 0).ok_or(ReconError::InvalidBounds { context: "LrTxSkip grid dimensions" })?;
+    fn reserve_skip_grid(values: &mut Vec<u8>, expected: usize, fill: u8, context: &'static str) -> ReconResult<()> => {
         values.clear();
-        values.try_reserve(expected).map_err(|_| ReconError::WorkspaceAllocationFailed { plane: splot_recon::PlaneId::Y, context: "WienerNS LR transform-skip grid" })?;
-        values.resize(expected, WIENERNS_LR_TX_SKIP_UNWRITTEN);
+        values.try_reserve(expected).map_err(|_| ReconError::WorkspaceAllocationFailed { plane: splot_recon::PlaneId::Y, context })?;
+        values.resize(expected, fill);
+        Ok(())
+    };
+    fn for_each_skip_record(rows: usize, cols: usize, expected: usize, records: &[WienerNsLrTxSkipTransformRecord], mut write: impl FnMut((usize, usize, usize, usize), WienerNsLrTxSkipTransformRecord) -> ReconResult<usize>) -> ReconResult<()> => {
         let mut populated = 0usize;
         for &record in records {
-            write_wienerns_lr_tx_skip_record(rows, cols, record, value_of(record), &mut values, &mut populated)?;
+            if record.rows == 0 || record.cols == 0 { return Err(ReconError::InvalidBounds { context: "LrTxSkip transform record dimensions" }); }
+            let (row, col) = (usize::from(record.row), usize::from(record.col));
+            if row >= rows || col >= cols { return Err(ReconError::InvalidBounds { context: "LrTxSkip transform record bounds" }); }
+            populated += write((row, col, row.saturating_add(usize::from(record.rows)).min(rows), col.saturating_add(usize::from(record.cols)).min(cols)), record)?;
         }
         if populated != expected { return Err(ReconError::BufferLengthMismatch { expected, actual: populated }); }
+        Ok(())
+    };
+    fn write_tx_skip_grid(rows: usize, cols: usize, expected: usize, records: &[WienerNsLrTxSkipTransformRecord], mut values: Vec<u8>, mut cdef: Option<(usize, &mut [u8])>, value_of: impl Fn(WienerNsLrTxSkipTransformRecord) -> u8) -> ReconResult<WienerNsLrTxSkipGrid> => {
+        reserve_skip_grid(&mut values, expected, WIENERNS_LR_TX_SKIP_UNWRITTEN, "WienerNS LR transform-skip grid")?;
+        for_each_skip_record(rows, cols, expected, records, |bounds @ (row, col, r_end, c_end), record| {
+            let added = write_wienerns_lr_tx_skip_record(cols, bounds, value_of(record), &mut values)?;
+            if !record.skip_flag && let Some(&mut (b_cols, ref mut skipped_8x8)) = cdef.as_mut() {
+                let (br0, br1, c0, c1) = (row / 2, (r_end - 1) / 2, col / 2, (c_end - 1) / 2 + 1);
+                if br0 == br1 && c1 - c0 == 1 { skipped_8x8[br0 * b_cols + c0] = 0; }
+                else { for br in br0..=br1 { skipped_8x8[br * b_cols + c0..br * b_cols + c1].fill(0); } }
+            }
+            Ok(added)
+        })?;
         Ok(WienerNsLrTxSkipGrid { rows, cols, values })
     };
     #[inline(always)]
-    fn write_wienerns_lr_tx_skip_record(rows: usize, cols: usize, record: WienerNsLrTxSkipTransformRecord, value: u8, values: &mut [u8], populated: &mut usize) -> ReconResult<()> => {
-        if record.rows == 0 || record.cols == 0 { return Err(ReconError::InvalidBounds { context: "LrTxSkip transform record dimensions" }); }
-        let (row, col) = (usize::from(record.row), usize::from(record.col));
-        if row >= rows || col >= cols { return Err(ReconError::InvalidBounds { context: "LrTxSkip transform record bounds" }); }
-        let (start, width) = (row * cols + col, usize::from(record.cols).min(cols - col));
-        let run = (start, cols, usize::from(record.rows).min(rows - row), width);
-        match width {
-            1 => write_tx_skip_rows::<1>(values, run, value, populated),
-            2 => write_tx_skip_rows::<2>(values, run, value, populated),
-            4 => write_tx_skip_rows::<4>(values, run, value, populated),
-            8 => write_tx_skip_rows::<8>(values, run, value, populated),
-            16 => write_tx_skip_rows::<16>(values, run, value, populated),
-            32 => write_tx_skip_rows::<32>(values, run, value, populated),
-            64 => write_tx_skip_rows::<64>(values, run, value, populated),
-            _ => write_tx_skip_rows::<0>(values, run, value, populated),
+    fn write_cdef_skip_record(b_cols: usize, (row, col, r_end, c_end): (usize, usize, usize, usize), skip_flag: bool, skipped_8x8: &mut [u8]) -> ReconResult<usize> => {
+        let (fill, mut added) = (if skip_flag { 0xAAu8 } else { 0x55u8 }, 0usize);
+        for br in row / 2..=(r_end - 1) / 2 {
+            let r_mask = if br * 2 >= row { 0x0F } else { 0 } | if br * 2 + 1 < r_end { 0xF0 } else { 0 };
+            let base = br * b_cols;
+            for bc in col / 2..=(c_end - 1) / 2 {
+                let c_mask = if bc * 2 >= col { 0x33 } else { 0 } | if bc * 2 + 1 < c_end { 0xCC } else { 0 };
+                let (slot, mask) = (&mut skipped_8x8[base + bc], r_mask & c_mask);
+                let cur = *slot & mask;
+                if cur == 0 { *slot |= fill & mask; added += (mask.count_ones() / 2) as usize; continue; }
+                if cur == (fill & mask) { continue; }
+                for shift in (0..8).step_by(2).filter(|s| mask & (0b11 << s) != 0) {
+                    let bit = 0b11 << shift;
+                    if *slot & bit == 0 { *slot |= fill & bit; added += 1; }
+                    else if *slot & bit != fill & bit { return Err(ReconError::InvalidBounds { context: "LrTxSkip conflicting transform records" }); }
+                }
+            }
+        }
+        Ok(added)
+    };
+    #[inline(always)]
+    fn write_wienerns_lr_tx_skip_record(cols: usize, (row, col, r_end, c_end): (usize, usize, usize, usize), value: u8, values: &mut [u8]) -> ReconResult<usize> => {
+        let run = (row * cols + col, cols, r_end - row, c_end - col);
+        match run.3 {
+            1 => write_tx_skip_rows::<1>(values, run, value), 2 => write_tx_skip_rows::<2>(values, run, value),
+            4 => write_tx_skip_rows::<4>(values, run, value), 8 => write_tx_skip_rows::<8>(values, run, value),
+            16 => write_tx_skip_rows::<16>(values, run, value), 32 => write_tx_skip_rows::<32>(values, run, value),
+            64 => write_tx_skip_rows::<64>(values, run, value), _ => write_tx_skip_rows::<0>(values, run, value),
         }
     };
     #[inline(always)]
-    fn write_tx_skip_rows[const N: usize](values: &mut [u8], (start, cols, count, width): (usize, usize, usize, usize), value: u8, populated: &mut usize) -> ReconResult<()> => {
-        let actual = values.len();
+    fn write_tx_skip_rows[const N: usize](values: &mut [u8], (start, cols, count, width): (usize, usize, usize, usize), value: u8) -> ReconResult<usize> => {
+        let (actual, mut added) = (values.len(), 0usize);
         for row in 0..count {
             let at = start + row * cols;
             let slots = values.get_mut(at..at + if N == 0 { width } else { N }).ok_or(ReconError::BufferLengthMismatch { expected: at.max(actual).saturating_add(1), actual })?;
-            if N != 0 && slots == [WIENERNS_LR_TX_SKIP_UNWRITTEN; N] {
-                slots.copy_from_slice(&[value; N]);
-                *populated += N;
-                continue;
-            }
+            if N != 0 && slots == [WIENERNS_LR_TX_SKIP_UNWRITTEN; N] { slots.copy_from_slice(&[value; N]); added += N; continue; }
             for slot in slots {
-                if *slot == WIENERNS_LR_TX_SKIP_UNWRITTEN { *slot = value; *populated += 1; }
+                if *slot == WIENERNS_LR_TX_SKIP_UNWRITTEN { *slot = value; added += 1; }
                 else if *slot != value { return Err(ReconError::InvalidBounds { context: "LrTxSkip conflicting transform records" }); }
             }
         }
-        Ok(())
+        Ok(added)
     };
     pub fn wienerns_lr_source_block_bounds(block: &crate::bitstream::tile_payload::WienerNsLrSourceBlock, subsampling_x: u8, subsampling_y: u8) -> LoopRestorationSourceBounds => LoopRestorationSourceBounds {
         luma_start_x: block.luma_start_x.into(), luma_end_x: block.luma_end_x.into(), luma_start_y: block.luma_start_y.into(), luma_end_y: block.luma_end_y.into(),

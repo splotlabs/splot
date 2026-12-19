@@ -288,17 +288,20 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         };
         pub(in crate::prediction::inter::block) fn arm_deblock(
             &mut self, storage: crate::filters::deblock::OwnedDeblockRecords,
-            quant_deltas: crate::filters::deblock::DeblockQuantDeltas, lossless_cells: Option<[Vec<bool>; 2]>,
+            quant_deltas: crate::filters::deblock::DeblockQuantDeltas,
         ) -> Result<()> => {
-            self.frontier.get_mut().deblock = prepare_frame_deblock(&self.recon.sequence, &self.recon.core, &self.recon.params, storage, quant_deltas, lossless_cells)?;
+            self.frontier.get_mut().deblock = crate::filters::deblock::FrameDeblock::prepare_streamed(
+                &self.recon.sequence, &self.recon.core, self.recon.params.mi_rows, self.recon.params.mi_cols,
+                storage, quant_deltas,
+            ).map_err(|e| crate::filters::wienerns_lr::recon::deblock_prepare_error(&e))?;
             Ok(())
         };
-        pub(in crate::prediction::inter::block) fn take_deblock_records(&self) -> Option<crate::filters::lossless::LosslessBlockGrid> => {
+        pub(in crate::prediction::inter::block) fn flush_deblock_records(&self) => {
             self.materialize_rows();
             let mut frontier = self.frontier.lock();
-            let deblock = frontier.deblock.as_mut()?;
-            self.parse_progress.take_deblock_records(deblock);
-            deblock.take_lossless_grid()
+            if let Some(deblock) = frontier.deblock.as_mut() {
+                self.parse_progress.take_deblock_records(deblock);
+            }
         };
         pub(in crate::prediction::inter::block) fn attach_filters(
             &self, filter_setup: crate::filters::wienerns_lr::recon::OwnedFilterSetup<T>,
@@ -529,26 +532,6 @@ inter_fns! {
         row_gate.include_row(row, &mut resolve.pending_bounds);
         resolve.next += 1;
         Ok(true)
-    };
-    fn prepare_frame_deblock(
-        sequence: &SequenceHeader, core: &FrameHeaderCore, params: &TileWalkParams,
-        storage: crate::filters::deblock::OwnedDeblockRecords,
-        quant_deltas: crate::filters::deblock::DeblockQuantDeltas, lossless_cells: Option<[Vec<bool>; 2]>,
-    ) -> Result<Option<crate::filters::deblock::FrameDeblock>> => {
-        let Some(filter) = core.deblocking_filter_params else { return Ok(None); };
-        let (sx, sy) = sequence.general.chroma_format_idc.subsampling();
-        let mut deblock = crate::filters::deblock::FrameDeblock::prepare_owned(
-            storage, params.mi_rows, params.mi_cols, filter, core.tile_info.clone(),
-            sequence.filter.is_some_and(|f| f.disable_loopfilters_across_tiles),
-            quant_deltas, (usize::from(sx), usize::from(sy)),
-        );
-        if let Some(deblock) = deblock.as_mut() {
-            deblock.arm_streamed_facts().map_err(|e| crate::filters::wienerns_lr::recon::deblock_prepare_error(&e))?;
-            if let Some(cells) = lossless_cells {
-                deblock.enable_lossless_grid(cells).map_err(|e| crate::filters::wienerns_lr::recon::deblock_prepare_error(&e))?;
-            }
-        }
-        Ok(deblock)
     };
     fn prepare_scheduled_motion(
         grids: &mut Vec<NeighbourMvGrid>, tiles: &[GeometryTile], sb_h4: usize,
