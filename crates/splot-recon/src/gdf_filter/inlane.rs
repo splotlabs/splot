@@ -3,12 +3,12 @@
 
 //! x86 AVX2 GDF row-pair kernel: class-0 slots with per-class tap swaps and `pmaddwd`.
 
-use fearless_simd::{Avx2, Simd, f32x8, i16x16, i32x8, kernel, mask32x8, prelude::*, u16x16};
+use fearless_simd::{Avx2, Simd, i16x16, i32x8, kernel, prelude::*, u16x16};
 use splot_core::tables::loop_restoration::{GDF_ALPHA, GDF_BIAS, GDF_WEIGHT};
 
 use super::{
-    GDF_COORDS, GdfRunConfig, GdfSymParams, LINEAR_RANGE, ROUGH, RowPairs, RowSink, TAP_GROUPS,
-    TAP_REACH, WindowRows, window_range,
+    ErrorRows, GDF_COORDS, GdfRunConfig, GdfSymParams, LINEAR_RANGE, ROUGH, RowPairs, TAP_GROUPS,
+    TAP_REACH, TiledWindow, window_range,
 };
 
 #[repr(C, align(32))]
@@ -101,11 +101,11 @@ impl RowPairs<Avx2> for InLane {
 
     #[expect(clippy::inline_always)]
     #[inline(always)]
-    fn rows<W: WindowRows, R: RowSink>(
+    fn rows(
         self,
         simd: Avx2,
-        window: &W,
-        sink: R,
+        window: &TiledWindow<'_>,
+        sink: ErrorRows<'_>,
         classes: i32x8<Avx2>,
         (block, params): (&GdfRunConfig, &GdfSymParams),
     ) {
@@ -255,9 +255,9 @@ fn samples<S: Simd>(simd: S, row: &[u16; 28], col: usize) -> u16x16<S> {
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
-fn tap_diffs<S: Simd, W: WindowRows, const TAP: usize, const ROW: usize>(
+fn tap_diffs<S: Simd, const TAP: usize, const ROW: usize>(
     simd: S,
-    window: &W,
+    window: &TiledWindow<'_>,
     (above, below): Centers<S>,
 ) -> (u16x16<S>, u16x16<S>) {
     let (dy, dx) = GDF_COORDS[TAP];
@@ -297,20 +297,20 @@ fn clipped_sum<S: Simd>(
         .bitcast()
 }
 
-/// A 2×2 class gives both adjacent samples the same orientation. Select the
-/// pair with one AVX2 32-bit blend per result. The bitcasts perform no arithmetic.
+/// Exchange the selected lanes. Three-input blends cost several times a logic operation
+/// on current cores, so the pair shares one masked difference.
 #[expect(clippy::inline_always)]
 #[inline(always)]
-fn swap<S: Simd>(a: u16x16<S>, b: u16x16<S>, select: mask32x8<S>) -> (u16x16<S>, u16x16<S>) {
-    let (a, b) = (a.bitcast::<f32x8<S>>(), b.bitcast::<f32x8<S>>());
-    (select.select(b, a).bitcast(), select.select(a, b).bitcast())
+fn swap<S: Simd>(a: u16x16<S>, b: u16x16<S>, select: u16x16<S>) -> (u16x16<S>, u16x16<S>) {
+    let exchanged = (a ^ b) & select;
+    (a ^ exchanged, b ^ exchanged)
 }
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
-fn linear_comb<S: Simd, W: WindowRows, const TAP: usize, const ROW: usize>(
+fn linear_comb<S: Simd, const TAP: usize, const ROW: usize>(
     simd: S,
-    window: &W,
+    window: &TiledWindow<'_>,
     center2: u16x16<S>,
 ) -> u16x16<S> {
     let (dy, dx) = GDF_COORDS[TAP];
@@ -326,25 +326,18 @@ fn linear_comb<S: Simd, W: WindowRows, const TAP: usize, const ROW: usize>(
     ) - center2
 }
 
-type Masks<S> = (mask32x8<S>, mask32x8<S>);
+type Masks<S> = [u16x16<S>; 2];
 #[expect(clippy::inline_always)]
 #[inline(always)]
-fn paired_combs<
-    S: Simd,
-    W: WindowRows,
-    const K: usize,
-    const T: usize,
-    const ROW: usize,
-    const SWAP: bool,
->(
+fn paired_combs<S: Simd, const K: usize, const T: usize, const ROW: usize, const SWAP: bool>(
     simd: S,
-    window: &W,
+    window: &TiledWindow<'_>,
     centers: Centers<S>,
-    select: mask32x8<S>,
+    select: u16x16<S>,
     params: &GdfSymParams,
 ) -> [i16x16<S>; 2] {
-    let (above, below) = tap_diffs::<S, W, K, ROW>(simd, window, centers);
-    let (t_above, t_below) = tap_diffs::<S, W, T, ROW>(simd, window, centers);
+    let (above, below) = tap_diffs::<S, K, ROW>(simd, window, centers);
+    let (t_above, t_below) = tap_diffs::<S, T, ROW>(simd, window, centers);
     let (above, t_above) = if SWAP {
         swap(above, t_above, select)
     } else {
@@ -365,7 +358,6 @@ fn paired_combs<
 #[inline(always)]
 fn cycle_combs<
     S: Simd,
-    W: WindowRows,
     const A: usize,
     const B: usize,
     const C: usize,
@@ -374,15 +366,15 @@ fn cycle_combs<
     const SWAP_TRANSPOSE: bool,
 >(
     simd: S,
-    window: &W,
+    window: &TiledWindow<'_>,
     centers: Centers<S>,
-    (transposed, mirrored): Masks<S>,
+    [transposed, mirrored]: Masks<S>,
     params: &GdfSymParams,
 ) -> [i16x16<S>; 4] {
-    let (a_above, a_below) = tap_diffs::<S, W, A, ROW>(simd, window, centers);
-    let (b_above, b_below) = tap_diffs::<S, W, B, ROW>(simd, window, centers);
-    let (c_above, c_below) = tap_diffs::<S, W, C, ROW>(simd, window, centers);
-    let (d_above, d_below) = tap_diffs::<S, W, D, ROW>(simd, window, centers);
+    let (a_above, a_below) = tap_diffs::<S, A, ROW>(simd, window, centers);
+    let (b_above, b_below) = tap_diffs::<S, B, ROW>(simd, window, centers);
+    let (c_above, c_below) = tap_diffs::<S, C, ROW>(simd, window, centers);
+    let (d_above, d_below) = tap_diffs::<S, D, ROW>(simd, window, centers);
     let select4 = {
         #[inline(always)]
         |a: u16x16<S>, b: u16x16<S>, c: u16x16<S>, d: u16x16<S>| {
@@ -463,9 +455,9 @@ fn error_index(simd: Avx2, sums: Sums, params: &GdfSymParams) -> [u16; 16] {
 }
 
 #[inline(never)]
-fn row_index<W: WindowRows, const ROW: usize, const TIER: u8, const SWAP_TRANSPOSE: bool>(
+fn row_index<const ROW: usize, const TIER: u8, const SWAP_TRANSPOSE: bool>(
     simd: Avx2,
-    window: &W,
+    window: &TiledWindow<'_>,
     masks: &Masks<Avx2>,
     gradient: &[i32x8<Avx2>; 2],
     clipped: u32,
@@ -475,7 +467,7 @@ fn row_index<W: WindowRows, const ROW: usize, const TIER: u8, const SWAP_TRANSPO
         let center = samples(simd, window.row(TAP_REACH + ROW), TAP_REACH);
         let centers = (center + ABOVE_OFFSET, center + BELOW_OFFSET);
         let center2 = centers.0 + centers.1;
-        let (transposed, mirrored) = *masks;
+        let [transposed, mirrored] = *masks;
         macro_rules! unit {
             ($unit:literal, |$linear:ident| $body:block) => {{
                 const GROUPS: u32 = unit_groups(UNITS[$unit]);
@@ -491,14 +483,12 @@ fn row_index<W: WindowRows, const ROW: usize, const TIER: u8, const SWAP_TRANSPO
         macro_rules! pair {
             ($linear:ident, $k:literal, $t:literal, $select:expr, $swap:expr) => {
                 if $linear {
-                    let k = linear_comb::<Avx2, W, $k, ROW>(simd, window, center2);
-                    let t = linear_comb::<Avx2, W, $t, ROW>(simd, window, center2);
+                    let k = linear_comb::<Avx2, $k, ROW>(simd, window, center2);
+                    let t = linear_comb::<Avx2, $t, ROW>(simd, window, center2);
                     let (k, t) = if $swap { swap(k, t, $select) } else { (k, t) };
                     [k.bitcast(), t.bitcast()]
                 } else {
-                    paired_combs::<Avx2, W, $k, $t, ROW, $swap>(
-                        simd, window, centers, $select, params,
-                    )
+                    paired_combs::<Avx2, $k, $t, ROW, $swap>(simd, window, centers, $select, params)
                 }
             };
         }
@@ -509,10 +499,8 @@ fn row_index<W: WindowRows, const ROW: usize, const TIER: u8, const SWAP_TRANSPO
             *gradient,
         ];
         let mut add = |linear: bool, slot: usize, a: i16x16<Avx2>, b: i16x16<Avx2>| {
-            splot_core::in_scope!(simd, {
-                let pair = unpack_pairs(simd, a, b);
-                accumulate(simd, &mut sums, (slot, pair, !linear), params);
-            });
+            let pair = unpack_pairs(simd, a, b);
+            accumulate(simd, &mut sums, (slot, pair, !linear), params);
         };
         unit!(0, |linear| {
             let [tap4, tap6, tap7, tap11] = if linear {
@@ -521,13 +509,13 @@ fn row_index<W: WindowRows, const ROW: usize, const TIER: u8, const SWAP_TRANSPO
                     |tap: u16x16<Avx2>| tap.bitcast::<i16x16<Avx2>>()
                 };
                 let (a, b) = swap(
-                    linear_comb::<Avx2, W, 4, ROW>(simd, window, center2),
-                    linear_comb::<Avx2, W, 6, ROW>(simd, window, center2),
+                    linear_comb::<Avx2, 4, ROW>(simd, window, center2),
+                    linear_comb::<Avx2, 6, ROW>(simd, window, center2),
                     mirrored,
                 );
                 let (c, d) = swap(
-                    linear_comb::<Avx2, W, 7, ROW>(simd, window, center2),
-                    linear_comb::<Avx2, W, 11, ROW>(simd, window, center2),
+                    linear_comb::<Avx2, 7, ROW>(simd, window, center2),
+                    linear_comb::<Avx2, 11, ROW>(simd, window, center2),
                     mirrored,
                 );
                 let ((first, third), (second, fourth)) = if SWAP_TRANSPOSE {
@@ -537,7 +525,7 @@ fn row_index<W: WindowRows, const ROW: usize, const TIER: u8, const SWAP_TRANSPO
                 };
                 [comb(first), comb(second), comb(third), comb(fourth)]
             } else {
-                cycle_combs::<Avx2, W, 4, 6, 7, 11, ROW, SWAP_TRANSPOSE>(
+                cycle_combs::<Avx2, 4, 6, 7, 11, ROW, SWAP_TRANSPOSE>(
                     simd, window, centers, *masks, params,
                 )
             };
@@ -575,10 +563,10 @@ fn row_index<W: WindowRows, const ROW: usize, const TIER: u8, const SWAP_TRANSPO
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
-fn slot_rows_with<W: WindowRows, R: RowSink>(
+fn slot_rows_with(
     simd: Avx2,
-    window: &W,
-    mut sink: R,
+    window: &TiledWindow<'_>,
+    mut sink: ErrorRows<'_>,
     classes: i32x8<Avx2>,
     block: &GdfRunConfig,
     params: &GdfSymParams,
@@ -604,22 +592,21 @@ fn slot_rows_with<W: WindowRows, R: RowSink>(
         return;
     }
     let gradient = unpack_blocks(simd, (classes >> 2) + params.slot.tap_bias[2]);
-    let zero = i32x8::splat(simd, 0);
-    let masks = ((classes << 31).simd_lt(zero), (classes << 30).simd_lt(zero));
+    let masks = [31, 30].map(|shift| (classes << shift >> 31).bitcast::<u16x16<Avx2>>());
     let clipped = params.slot.mixed_groups;
     macro_rules! rows {
         ($tier:ident, $swap_transpose:literal) => {{
-            let pos = row_index::<W, 0, $tier, $swap_transpose>(
+            let pos = row_index::<0, $tier, $swap_transpose>(
                 simd, window, &masks, &gradient, clipped, params,
             );
             sink.row(simd, 0, &pos, block);
-            let pos = row_index::<W, 1, $tier, $swap_transpose>(
+            let pos = row_index::<1, $tier, $swap_transpose>(
                 simd, window, &masks, &gradient, clipped, params,
             );
             sink.row(simd, 1, &pos, block);
         }};
     }
-    match (range == ROUGH, masks.0.all_false()) {
+    match (range == ROUGH, masks[0].simd_eq(0).all_true()) {
         (false, _) if range <= params.slot.linear_bound => rows!(LINEAR, true),
         (false, true) => rows!(MIXED, false),
         (false, false) => rows!(MIXED, true),

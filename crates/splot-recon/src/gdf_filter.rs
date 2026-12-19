@@ -67,7 +67,10 @@ pub struct GdfRunConfig {
 }
 
 type RunParamsKey = (usize, usize, i32, BitDepth);
-type GradChunk = [[u16; 16]; 4];
+
+#[derive(Clone, Default)]
+#[repr(align(64))]
+struct GradChunk([[u16; 16]; 4]);
 
 #[derive(Default)]
 struct ClassScratch {
@@ -83,7 +86,22 @@ struct ClassScratch {
 pub struct GdfTileScratch {
     source: Vec<u16>,
     class_scratch: ClassScratch,
-    run_params: Option<(RunParamsKey, Box<RunParams>)>,
+    run_params: Option<(RunParamsKey, RunParams)>,
+}
+
+enum GdfOut<'a> {
+    U8(&'a mut [u8]),
+    U16(&'a mut [u16]),
+}
+
+impl<'a> GdfOut<'a> {
+    fn of<T: ReconSample>(s: &'a mut [T]) -> Option<Self> {
+        if T::MAX_VALUE <= 255 {
+            T::u8_slice_mut(s).map(Self::U8)
+        } else {
+            T::u16_slice_mut(s).map(Self::U16)
+        }
+    }
 }
 
 enum GdfRowSource<'a, T> {
@@ -105,7 +123,6 @@ enum GdfTileRows<'a, T> {
 /// rows inside `run.y..run.y + run.height` are read from it; otherwise they are read directly
 /// from `output` one 256-column tile ahead of in-place writes. `external_row` supplies deblocked
 /// (`CurrFrame`) rows and any `CdefFrame` rows outside `run.y..run.y + run.height`.
-#[inline]
 pub fn gdf_filter_run_with<'a, T: ReconSample>(
     backend: SimdBackend,
     bounds: &LoopRestorationPlaneBounds,
@@ -198,8 +215,8 @@ pub fn gdf_filter_run_with<'a, T: ReconSample>(
         let source = scratch.source.get_mut(offset..)?;
         let key = (run.ref_dst_idx, run.qp_idx, run.pix_scale, run.bit_depth);
         let params = match &mut scratch.run_params {
-            Some((k, p)) if *k == key => &**p,
-            slot => &*slot.insert((key, Box::new(RunParams::new(run)))).1,
+            Some((k, p)) if *k == key => &*p,
+            slot => &slot.insert((key, RunParams::new(run))).1,
         };
         let cs = &mut scratch.class_scratch;
         let buffer = |i: usize| i % buffers * area..(i % buffers + 1) * area;
@@ -215,17 +232,13 @@ pub fn gdf_filter_run_with<'a, T: ReconSample>(
                 ..*run
             };
             let samples = source.get(buffer(index))?;
-            if let Some(out) = T::u8_slice_mut(output) {
-                filter_run(backend, samples, (&tile, params), out, cs)?;
-            } else {
-                filter_run(
-                    backend,
-                    samples,
-                    (&tile, params),
-                    T::u16_slice_mut(output)?,
-                    cs,
-                )?;
-            }
+            filter_run(
+                backend,
+                samples,
+                (&tile, params),
+                &mut GdfOut::of(output)?,
+                cs,
+            )?;
         }
         Some(())
     })()
@@ -264,6 +277,7 @@ fn fill_tile<S: ReconSample>(
         block.height.checked_add(2 * TAP_REACH)?,
         cols + 2 * TAP_REACH,
     );
+    let padded_width = cols.next_multiple_of(16) + 2 * TAP_REACH;
     let origin_x = isize::try_from(block.x + skipped).ok()? - TAP_REACH as isize;
     let pre = usize::try_from(left as isize - origin_x)
         .unwrap_or(0)
@@ -278,8 +292,8 @@ fn fill_tile<S: ReconSample>(
     if cols == 0
         || mid == 0
         || right >= block.frame_width
-        || TILE_STRIDE < width
-        || samples.len() < (height - 1) * TILE_STRIDE + width
+        || TILE_STRIDE < padded_width
+        || samples.len() < (height - 1) * TILE_STRIDE + padded_width
     {
         return None;
     }
@@ -289,7 +303,8 @@ fn fill_tile<S: ReconSample>(
             #[inline(always)]
             |samples: &mut [u16], row: usize, src: &[S]| -> Option<()> {
                 let start = row * TILE_STRIDE;
-                let (pads, rest) = samples.get_mut(start..start + width)?.split_at_mut(pre);
+                let (active, tail_pad) = samples.get_mut(start..start + padded_width)?.split_at_mut(width);
+                let (pads, rest) = active.split_at_mut(pre);
                 let (copied, posts) = rest.split_at_mut(mid);
                 if let Some(bytes) = S::u8_slice(src) {
                     copy_shifted_with(simd, bytes, copied, shift);
@@ -307,6 +322,9 @@ fn fill_tile<S: ReconSample>(
                 if post > 0 {
                     posts.fill(copied[mid - 1]);
                 }
+                if !tail_pad.is_empty() {
+                    tail_pad.fill(0);
+                }
                 Some(())
             }
         };
@@ -316,7 +334,7 @@ fn fill_tile<S: ReconSample>(
                 let start = row * TILE_STRIDE;
                 let row_samples = match *kind {
                     GdfRowSource::RepeatPrev => {
-                        samples.copy_within(start - TILE_STRIDE..start - TILE_STRIDE + width, start); // splot-copy-ok: repeat clamped vertical boundary row inside 256-col GDF tile scratch
+                        samples.copy_within(start - TILE_STRIDE..start - TILE_STRIDE + padded_width, start); // splot-copy-ok: repeat clamped vertical boundary row inside 256-col GDF tile scratch
                         return Some(());
                     }
                     GdfRowSource::External(slice) => slice,
@@ -358,21 +376,9 @@ fn fill_tile<S: ReconSample>(
     }))
 }
 
-trait WindowRows {
-    fn row(&self, index: usize) -> &[u16; 28];
-}
-
-impl WindowRows for [&[u16; 28]; WINDOW_ROWS] {
-    #[expect(clippy::inline_always)]
-    #[inline(always)]
-    fn row(&self, index: usize) -> &[u16; 28] {
-        self.get(index).copied().unwrap_or(&[0; 28])
-    }
-}
-
 struct TiledWindow<'a>(&'a [u16; TILE_SPAN]);
 
-impl WindowRows for TiledWindow<'_> {
+impl TiledWindow<'_> {
     #[expect(clippy::inline_always)]
     #[inline(always)]
     fn row(&self, index: usize) -> &[u16; 28] {
@@ -397,9 +403,9 @@ const TAP_COLUMN_REACH: [usize; TAP_REACH + 1] = {
 };
 
 #[inline]
-fn window_range<S: Simd, W: WindowRows>(
+fn window_range<S: Simd>(
     simd: S,
-    window: &W,
+    window: &TiledWindow<'_>,
     limit: u16,
     range: impl Fn(u16x16<S>, u16x16<S>) -> u16,
 ) -> u16 {
@@ -438,13 +444,11 @@ fn window_range<S: Simd, W: WindowRows>(
     })
 }
 
-const LANE_BITS: [u16; 16] = [
-    1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768,
-];
+const OUTER_TAPS: [usize; 4] = [0, 1, 12, 13];
 const LINEAR_RANGE: u16 = 255;
-const CLIP_RANGE: u16 = 511;
 const ROUGH: u16 = u16::MAX;
 
+#[cfg(target_arch = "x86_64")]
 #[rustfmt::skip]
 const TAP_GROUPS: [&[usize]; 8] = [
     &[0, 12], &[1, 13], &[2, 14], &[3, 15], &[4, 6, 7, 11], &[8, 10], &[9, 17], &[5, 16],
@@ -475,16 +479,19 @@ static GDF_INTER_ERROR_I8: [[[i8; 1024]; 6]; 5] = {
     table
 };
 
-#[expect(clippy::inline_always)]
-#[inline(always)]
-fn errors(block: &GdfRunConfig, pos: &[u16; 16]) -> [i8; 16] {
-    let table = error_table(block).unwrap_or_default();
-    pos.map(|pos| {
-        table
-            .get(usize::from(pos) & (table.len() - 1))
-            .copied()
-            .unwrap_or(0)
-    })
+fn fill_error_table<S: Simd>(simd: S, block: &GdfRunConfig, table: &mut Vec<i8>) -> Option<()> {
+    table.resize(1 << 16, 0);
+    for (entries, errors) in table
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
+        .zip(error_table(block)?.as_chunks::<16>().0)
+    {
+        let (low, high) = simd.widen_i8x16(i8x16::from_slice(simd, errors));
+        let (low, high) = simd.split_i16x16(residuals(simd.combine_i16x8(low, high), block));
+        simd.saturating_narrow_i16x8(low, high).store_slice(entries);
+    }
+    Some(())
 }
 
 fn error_table(block: &GdfRunConfig) -> Option<&'static [i8]> {
@@ -608,10 +615,10 @@ fn zero_limits(block: &GdfRunConfig) -> (i32, i32) {
 
 #[repr(C, align(32))]
 struct GdfSymParams {
-    group_bounds: [u16; 16],
+    clip_limit: u16,
     lane_alpha: [[u16; 8]; GDF_COORDS.len() / 2],
     lane_weights: [[[i16; 8]; GDF_COORDS.len() / 2]; 3],
-    clip_offsets: [[i32; 8]; 3],
+    outer_limit: u16,
     bias: [i32; 3],
     scale: i16,
     #[cfg(target_arch = "x86_64")]
@@ -646,15 +653,10 @@ impl GdfSymParams {
             table[if sum < 2 { sum ^ (class & 1) } else { sum }][k][class] * 2 * scale
         };
         Self {
-            group_bounds: core::array::from_fn(|lane| {
-                let taps = TAP_GROUPS[lane % TAP_GROUPS.len()];
-                let bound = if lane < TAP_GROUPS.len() {
-                    LINEAR_RANGE
-                } else {
-                    u16::MAX
-                };
-                taps.iter().fold(bound, |bound, &k| bound.min(alpha[k][0]))
-            }),
+            clip_limit: alpha[..GDF_COORDS.len()]
+                .iter()
+                .flatten()
+                .fold(LINEAR_RANGE, |limit, &a| limit.min(a)),
             lane_alpha: core::array::from_fn(|pair| {
                 core::array::from_fn(|lane| alpha[2 * pair + lane / 4][lane % 4])
             }),
@@ -663,14 +665,10 @@ impl GdfSymParams {
                     core::array::from_fn(|lane| weight(sum, 2 * pair + lane / 4, lane % 4))
                 })
             }),
-            clip_offsets: core::array::from_fn(|sum| {
-                core::array::from_fn(|lane| {
-                    let class = lane % 4;
-                    (0..GDF_COORDS.len()).fold(0, |offset, k| {
-                        offset + 2 * i32::from(alpha[k][class]) * i32::from(weight(sum, k, class))
-                    })
-                })
-            }),
+            outer_limit: OUTER_TAPS
+                .into_iter()
+                .flat_map(|k| alpha[k])
+                .fold(LINEAR_RANGE, u16::min),
             bias,
             scale,
             #[cfg(target_arch = "x86_64")]
@@ -713,11 +711,11 @@ trait RowPairs<S: Simd>: Copy {
         isa: splot_core::simd::SelectedBackend,
     ) -> (String, crate::kernel_timing::KernelSource<'static>);
 
-    fn rows<W: WindowRows, R: RowSink>(
+    fn rows(
         self,
         simd: S,
-        window: &W,
-        sink: R,
+        window: &TiledWindow<'_>,
+        sink: ErrorRows<'_>,
         classes: i32x8<S>,
         block_params: (&GdfRunConfig, &GdfSymParams),
     );
@@ -740,11 +738,11 @@ impl<S: Simd> RowPairs<S> for Rough {
 
     #[expect(clippy::inline_always)]
     #[inline(always)]
-    fn rows<W: WindowRows, R: RowSink>(
+    fn rows(
         self,
         simd: S,
-        window: &W,
-        sink: R,
+        window: &TiledWindow<'_>,
+        sink: ErrorRows<'_>,
         classes: i32x8<S>,
         (block, params): (&GdfRunConfig, &GdfSymParams),
     ) {
@@ -754,21 +752,21 @@ impl<S: Simd> RowPairs<S> for Rough {
 
 type HalfSums<S> = [i32x8<S>; 3];
 
-#[inline(never)]
-fn rough_half<S: Simd, W: WindowRows, const HALF: usize, const CLIP: bool, const COMB: bool>(
+fn rough_half<S: Simd, const CLIP: bool, const COMB: bool, const OUTER: bool>(
     simd: S,
-    window: &W,
-    (index, odd): (u8x16<S>, mask16x8<S>),
+    window: &TiledWindow<'_>,
+    (index, odd, start): (u8x16<S>, mask16x8<S>, usize),
     init: &HalfSums<S>,
     (pos, params): (&mut [[u16; 16]; 2], &GdfSymParams),
 ) {
     splot_core::in_scope!(simd, {
+        let half = &window.0[start..start + TILE_SPAN - 8];
         let mut sums = [*init, *init];
         let load = {
             #[inline(always)]
             |row: usize, col: usize| -> i16x8<S> {
-                let row = window.row(row);
-                u16x8::from_slice(simd, &row[col + 8 * HALF..col + 8 * HALF + 8]).bitcast()
+                let at = row * TILE_STRIDE + col;
+                u16x8::from_slice(simd, &half[at..at + 8]).bitcast()
             }
         };
         let lookup = {
@@ -806,31 +804,21 @@ fn rough_half<S: Simd, W: WindowRows, const HALF: usize, const CLIP: bool, const
                     let at = TAP_REACH + row;
                     let above = load(at - dy as usize, (TAP_REACH as isize - dx) as usize);
                     let below = load(at + dy as usize, (TAP_REACH as isize + dx) as usize);
-                    let comb = if CLIP && !COMB {
-                        let high = (*center + alpha).bitcast::<u16x8<S>>();
-                        let twice = (alpha + alpha).bitcast::<u16x8<S>>();
-                        let above = high.saturating_sub(above.bitcast::<u16x8<S>>()).min(twice);
-                        let below = high.saturating_sub(below.bitcast::<u16x8<S>>()).min(twice);
-                        (above + below).bitcast::<i16x8<S>>()
+                    let comb = if CLIP && (OUTER || !OUTER_TAPS.contains(&K)) {
+                        (above - *center).max(low).min(alpha) + (below - *center).max(low).min(alpha)
                     } else {
-                        let (above, below) = (above - *center, below - *center);
-                        let (above, below) = if CLIP {
-                            (above.max(low).min(alpha), below.max(low).min(alpha))
-                        } else {
-                            (above, below)
-                        };
-                        let comb = above + below;
-                        if COMB {
-                            comb.max(i16x8::splat(simd, -512)).min(i16x8::splat(simd, 511))
-                        } else {
-                            comb
-                        }
+                        (above + below) - (*center + *center)
+                    };
+                    let comb = if COMB {
+                        comb.max(i16x8::splat(simd, -512)).min(i16x8::splat(simd, 511))
+                    } else {
+                        comb
                     };
                     for (sum, (total, weight)) in sums.iter_mut().zip(weights).enumerate() {
                         if LANE_ZERO_WEIGHTS >> (sum * GDF_COORDS.len() + K) & 1 == 0 {
                             let (first, second) = comb.widening_mul(weight);
                             let product = simd.combine_i32x4(first, second);
-                            *total = if CLIP && !COMB { *total - product } else { *total + product };
+                            *total += product;
                         }
                     }
                 }
@@ -838,7 +826,7 @@ fn rough_half<S: Simd, W: WindowRows, const HALF: usize, const CLIP: bool, const
         }
         taps!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17);
         for (sums, pos) in sums.into_iter().zip(pos) {
-            rough_index(simd, sums, odd, params).store_slice(&mut pos[8 * HALF..8 * HALF + 8]);
+            rough_index(simd, sums, odd, params).store_slice(&mut pos[start..start + 8]);
         }
     });
 }
@@ -867,12 +855,12 @@ fn rough_index<S: Simd>(
 const HALF_INDEX: [u8; 16] = [0, 1, 0, 1, 4, 5, 4, 5, 8, 9, 8, 9, 12, 13, 12, 13];
 
 #[inline(never)]
-fn rough_rows<S: Simd, W: WindowRows, R: RowSink>(
+fn rough_rows<S: Simd>(
     simd: S,
-    window: &W,
-    mut sink: R,
+    window: &TiledWindow<'_>,
+    mut sink: ErrorRows<'_>,
     classes: i32x8<S>,
-    (clipped, range): (u8, u16),
+    range: u16,
     block: &GdfRunConfig,
     params: &GdfSymParams,
 ) {
@@ -893,7 +881,7 @@ fn rough_rows<S: Simd, W: WindowRows, R: RowSink>(
             index.map(|index| (index.bitcast::<u16x8<S>>() & 2).simd_ne(u16x8::splat(simd, 0)));
         let init = {
             #[inline(always)]
-            |half: usize, sums: &[i32x8<S>; 3]| -> HalfSums<S> {
+            |half: usize| -> HalfSums<S> {
                 sums.map(|sum| {
                     let (first, second) = simd.interleave_i32x8(sum, sum);
                     if half == 0 { first } else { second }
@@ -902,43 +890,28 @@ fn rough_rows<S: Simd, W: WindowRows, R: RowSink>(
         };
         let mut pos = [[0; 16]; 2];
         macro_rules! halves {
-            ($clip:literal, $comb:literal, $sums:expr) => {{
-                rough_half::<S, W, 0, $clip, $comb>(
+            ($($half:literal)*, $clip:literal, $comb:literal, $outer:literal) => {{
+                $(rough_half::<S, $clip, $comb, $outer>(
                     simd,
                     window,
-                    (index[0], parity[0]),
-                    &init(0, $sums),
+                    (index[$half], parity[$half], 8 * $half),
+                    &init($half),
                     (&mut pos, params),
-                );
-                rough_half::<S, W, 1, $clip, $comb>(
-                    simd,
-                    window,
-                    (index[1], parity[1]),
-                    &init(1, $sums),
-                    (&mut pos, params),
-                );
+                );)*
             }};
         }
-        match (clipped != 0, range > LINEAR_RANGE) {
-            _ if range == 0 => {
+        match range {
+            0 => {
                 for half in 0..2 {
-                    rough_index(simd, init(half, &sums), parity[half], params)
+                    rough_index(simd, init(half), parity[half], params)
                         .store_slice(&mut pos[0][8 * half..8 * half + 8]);
                 }
                 pos[1] = pos[0];
             }
-            (true, true) => halves!(true, true, &sums),
-            (true, false) => {
-                let offsets = ((classes & 3) * 0x0404_0404 + 0x0302_0100).bitcast::<u8x32<S>>();
-                let sums = core::array::from_fn(|sum| {
-                    let table = i32x8::from_slice(simd, &params.clip_offsets[sum]).bitcast();
-                    let offset = simd.swizzle_dyn_within_blocks_u8x32(table, offsets);
-                    sums[sum] + offset.bitcast::<i32x8<S>>()
-                });
-                halves!(true, false, &sums);
-            }
-            (false, true) => halves!(false, true, &sums),
-            (false, false) => halves!(false, false, &sums),
+            _ if range > LINEAR_RANGE => halves!(0 1, true, true, true),
+            _ if range > params.outer_limit => halves!(0 1, true, false, true),
+            _ if range > params.clip_limit => halves!(0 1, true, false, false),
+            _ => halves!(0 1, false, false, false),
         }
         sink.row(simd, 0, &pos[0], block);
         sink.row(simd, 1, &pos[1], block);
@@ -1050,58 +1023,27 @@ impl GdfSample for u8 {
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
-fn sym_rows_with<S: Simd, W: WindowRows, R: RowSink>(
+fn sym_rows_with<S: Simd>(
     simd: S,
-    window: &W,
-    mut sink: R,
+    window: &TiledWindow<'_>,
+    mut sink: ErrorRows<'_>,
     classes: i32x8<S>,
     block: &GdfRunConfig,
     params: &GdfSymParams,
 ) {
-    let range = window_range(simd, window, CLIP_RANGE, |low, high| {
+    let range = window_range(simd, window, LINEAR_RANGE, |low, high| {
         simd.reduce_max_u16x16(high) - simd.reduce_min_u16x16(low)
     });
     if params.unchanged(range, classes) {
         sink.keep(simd);
         return;
     }
-    let below = u16x16::from_slice(simd, &params.group_bounds).simd_lt(u16x16::splat(simd, range));
-    let bits = u16x16::from_slice(simd, &LANE_BITS);
-    let groups = simd.reduce_sum_u16x16(below.select(bits, u16x16::splat(simd, 0)));
-    rough_rows(
-        simd,
-        window,
-        sink,
-        classes,
-        ((groups >> 8) as u8, range),
-        block,
-        params,
-    );
-}
-
-trait RowSink {
-    fn row<S: Simd>(&mut self, simd: S, row: usize, pos: &[u16; 16], block: &GdfRunConfig);
-    fn keep<S: Simd>(&mut self, simd: S);
-}
-
-impl<O: GdfSample> RowSink for [&mut [O; 16]; 2] {
-    #[expect(clippy::inline_always)]
-    #[inline(always)]
-    fn row<S: Simd>(&mut self, simd: S, row: usize, pos: &[u16; 16], block: &GdfRunConfig) {
-        if let Some(output) = self.get_mut(row) {
-            let (low, high) = simd.widen_i8x16(i8x16::from_slice(simd, &errors(block, pos)));
-            let residual = residuals(simd.combine_i16x8(low, high), block);
-            apply_residuals(simd, residual, output, block);
-        }
-    }
-
-    #[inline(always)]
-    fn keep<S: Simd>(&mut self, _simd: S) {}
+    rough_rows(simd, window, sink, classes, range, block, params);
 }
 
 struct ErrorRows<'a>([&'a mut [i8; 16]; 2], &'a [i8; 1 << 16]);
 
-impl RowSink for ErrorRows<'_> {
+impl ErrorRows<'_> {
     #[expect(clippy::inline_always)]
     #[inline(always)]
     fn row<S: Simd>(&mut self, simd: S, row: usize, pos: &[u16; 16], _block: &GdfRunConfig) {
@@ -1158,40 +1100,34 @@ macro_rules! with_row_pairs {
     };
 }
 
-#[expect(clippy::too_many_arguments)]
-fn sym_rows_narrow<O: GdfSample>(
-    backend: SimdBackend,
-    rows: &[&[u16]; WINDOW_ROWS],
-    x: usize,
-    width: usize,
-    [top, bottom]: [&mut [O]; 2],
-    classes: &[i32; 8],
-    block: &GdfRunConfig,
-    params: &GdfSymParams,
-) -> Option<()> {
-    let mut window = [[0; 28]; WINDOW_ROWS];
-    for (padded, row) in window.iter_mut().zip(rows) {
-        let samples = row.get(x..x.checked_add(width + 2 * TAP_REACH)?)?;
-        padded.get_mut(..samples.len())?.copy_from_slice(samples); // splot-copy-ok: stage sub-16 right-tail GDF tap window for SIMD evaluation
+#[cfg(test)]
+fn eval_window_rows<S: Simd, P: RowPairs<S>, O: GdfSample>(
+    simd: S,
+    pairs: P,
+    window: &[&[u16; 28]; WINDOW_ROWS],
+    output: [&mut [O; 16]; 2],
+    classes: i32x8<S>,
+    (block, params): (&GdfRunConfig, &GdfSymParams),
+) {
+    let mut staged = [0u16; TILE_SPAN];
+    for (r, row) in window.iter().enumerate() {
+        staged[r * TILE_STRIDE..r * TILE_STRIDE + 28].copy_from_slice(*row); // splot-copy-ok: test window staging
     }
-    let (top, bottom) = (top.get_mut(..width)?, bottom.get_mut(..width)?);
-    let mut output = [[O::default(); 16]; 2];
-    output[0][..width].copy_from_slice(top); // splot-copy-ok: stage sub-16 right-tail GDF output rows
-    output[1][..width].copy_from_slice(bottom); // splot-copy-ok: stage sub-16 right-tail GDF output rows
-    let [first, second] = &mut output;
-    let win_refs = window.each_ref();
-    with_row_pairs!(backend, true, |simd, pairs| {
-        pairs.rows(
-            simd,
-            &win_refs,
-            [first, second],
-            i32x8::from_slice(simd, classes),
-            (block, params),
-        );
-    });
-    top.copy_from_slice(&output[0][..width]); // splot-copy-ok: write back sub-16 right-tail GDF output rows
-    bottom.copy_from_slice(&output[1][..width]); // splot-copy-ok: write back sub-16 right-tail GDF output rows
-    Some(())
+    let (mut table, mut errs) = (Vec::new(), [[0i8; 16]; 2]);
+    fill_error_table(simd, block, &mut table).unwrap();
+    let [e0, e1] = &mut errs;
+    let tbl = table.first_chunk().unwrap();
+    pairs.rows(
+        simd,
+        &TiledWindow(&staged),
+        ErrorRows([e0, e1], tbl),
+        classes,
+        (block, params),
+    );
+    for (err, out) in errs.iter().zip(output) {
+        let (low, high) = simd.widen_i8x16(i8x16::from_slice(simd, err));
+        apply_residuals(simd, simd.combine_i16x8(low, high), out, block);
+    }
 }
 
 #[expect(clippy::inline_always)]
@@ -1263,7 +1199,7 @@ fn pair_gradients<S: Simd>(simd: S, chunks: [&[u16; 18]; 4]) -> [i16x16<S>; 4] {
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn store_gradients<S: Simd>(grad: [i16x16<S>; 4], out: &mut GradChunk) {
-    for (dir, out) in grad.into_iter().zip(out) {
+    for (dir, out) in grad.into_iter().zip(&mut out.0) {
         dir.bitcast::<u16x16<S>>().store_array(out);
     }
 }
@@ -1296,7 +1232,7 @@ fn classify_tiled_gradient_row<S: Simd>(
                 store_gradients(grad, out);
                 splot_core::simd::lanes_from_fn(
                     #[inline(always)]
-                    |d| grad[d] + u16x16::from_slice(simd, &previous[d]).bitcast::<i16x16<S>>(),
+                    |d| grad[d] + u16x16::from_slice(simd, &previous.0[d]).bitcast::<i16x16<S>>(),
                 )
             }
         };
@@ -1374,27 +1310,26 @@ impl RunParams {
 }
 
 #[inline(never)]
-fn filter_run<O: GdfSample>(
+fn filter_run(
     backend: SimdBackend,
     source: &[u16],
     run: (&GdfRunConfig, &RunParams),
-    output: &mut [O],
+    output: &mut GdfOut<'_>,
     scratch: &mut ClassScratch,
 ) -> Option<()> {
     with_row_pairs!(backend, true, |simd, pairs| filter_run_with(
-        backend, simd, pairs, source, run, output, scratch,
+        simd, pairs, source, run, output, scratch,
     ))
 }
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
-fn filter_run_with<S: Simd, P: RowPairs<S>, O: GdfSample>(
-    backend: SimdBackend,
+fn filter_run_with<S: Simd, P: RowPairs<S>>(
     simd: S,
     pairs: P,
     source: &[u16],
     (block, params): (&GdfRunConfig, &RunParams),
-    output: &mut [O],
+    output: &mut GdfOut<'_>,
     scratch: &mut ClassScratch,
 ) -> Option<()> {
     let run = block.width;
@@ -1420,16 +1355,7 @@ fn filter_run_with<S: Simd, P: RowPairs<S>, O: GdfSample>(
         block.bit_depth,
     );
     if scratch.table_key != Some(key) {
-        scratch.table.resize(1 << 16, 0);
-        let (entries, _) = scratch.table.as_chunks_mut::<16>();
-        for (entries, errors) in entries
-            .iter_mut()
-            .zip(error_table(block)?.as_chunks::<16>().0)
-        {
-            let (low, high) = simd.widen_i8x16(i8x16::from_slice(simd, errors));
-            let (low, high) = simd.split_i16x16(residuals(simd.combine_i16x8(low, high), block));
-            simd.saturating_narrow_i16x8(low, high).store_slice(entries);
-        }
+        fill_error_table(simd, block, &mut scratch.table)?;
         scratch.table_key = Some(key);
     }
     let table = scratch.table.first_chunk()?;
@@ -1455,11 +1381,11 @@ fn filter_run_with<S: Simd, P: RowPairs<S>, O: GdfSample>(
             &params.classes,
         )?;
         let windows = rows.as_flattened().array_windows::<TILE_SPAN>().step_by(16);
-        let errors = top_errors[..full]
+        let errors = top_errors[..error_row]
             .as_chunks_mut::<16>()
             .0
             .iter_mut()
-            .zip(bottom_errors[..full].as_chunks_mut::<16>().0);
+            .zip(bottom_errors[..error_row].as_chunks_mut::<16>().0);
         for ((window, classes), (top, bottom)) in windows.zip(&*chunk_classes).zip(errors) {
             pairs.rows(
                 simd,
@@ -1470,27 +1396,39 @@ fn filter_run_with<S: Simd, P: RowPairs<S>, O: GdfSample>(
             );
         }
         let start = (2 * row_pair * block.base_stride).checked_add(block.x)?;
-        let (top, bottom) = output
-            .get_mut(start..)?
-            .split_at_mut_checked(block.base_stride)?;
-        let (top, bottom) = (top.get_mut(..run)?, bottom.get_mut(..run)?);
-        let (top, top_tail) = top.split_at_mut(full);
-        let (bottom, bottom_tail) = bottom.split_at_mut(full);
-        O::add_residuals(simd, &top_errors[..full], top, block);
-        O::add_residuals(simd, &bottom_errors[..full], bottom, block);
-        if full != run {
-            let classes = chunk_classes.last()?;
-            let rows = rows.each_ref().map(<[u16; TILE_STRIDE]>::as_slice);
-            sym_rows_narrow(
-                backend,
-                &rows,
-                full,
-                run - full,
-                [top_tail, bottom_tail],
-                classes,
-                block,
-                &params.sym,
-            )?;
+        let errs = [&top_errors[..run], &bottom_errors[..run]];
+        match output {
+            GdfOut::U8(o) => apply_pair(simd, o, start, (run, full), errs, block)?,
+            GdfOut::U16(o) => apply_pair(simd, o, start, (run, full), errs, block)?,
+        }
+    }
+    Some(())
+}
+
+#[inline]
+fn apply_pair<S: Simd, O: GdfSample + ReconSample>(
+    simd: S,
+    out: &mut [O],
+    start: usize,
+    (run, full): (usize, usize),
+    errs: [&[i8]; 2],
+    block: &GdfRunConfig,
+) -> Option<()> {
+    let (top, bot) = out
+        .get_mut(start..)?
+        .split_at_mut_checked(block.base_stride)?;
+    let max = block.max_sample.min(i32::from(O::MAX_VALUE));
+    for (row, err) in [top.get_mut(..run)?, bot.get_mut(..run)?]
+        .into_iter()
+        .zip(errs)
+    {
+        O::add_residuals(simd, &err[..full], &mut row[..full], block);
+        for (dst, &e) in row[full..].iter_mut().zip(&err[full..]) {
+            if let Ok(s) =
+                O::try_from_u16((i32::from(dst.to_u16()) + i32::from(e)).clamp(0, max) as u16)
+            {
+                *dst = s;
+            }
         }
     }
     Some(())
@@ -1514,8 +1452,9 @@ fn with_bound_rows(
     ) {
         let (name, source) = pairs.registration(isa);
         measure(&name, source, &|window, output, classes, block, params| {
-            pairs.rows(
+            eval_window_rows(
                 simd,
+                pairs,
                 window,
                 output,
                 i32x8::from_slice(simd, classes),
@@ -1572,11 +1511,9 @@ mod tests {
 
     #[test]
     fn gdf_run_matches_scalar_oracle_across_lane_and_tile_boundaries() {
-        let (backend, mut seed, mut scratch) = (
-            crate::test_backend(),
-            0x1234_5678u64,
-            GdfTileScratch::default(),
-        );
+        let backend = crate::test_backend();
+        let mut seed = 0x1234_5678u64;
+        let mut scratch = GdfTileScratch::default();
         let mk_bounds = |lx0, lx1, ly1, sy0, sy1| {
             LoopRestorationPlaneBounds::new(
                 PlaneId::Y,
@@ -1593,16 +1530,17 @@ mod tests {
             )
             .unwrap()
         };
-        for (bit_depth, ref_dst_idx, qp_idx, pix_scale) in [
-            (BitDepth::Eight, 0, 2, 1),
-            (BitDepth::Eight, 3, 5, 4),
-            (BitDepth::Ten, 0, 0, 2),
-            (BitDepth::Ten, 5, 4, 3),
-        ] {
-            let (max_s, shift) = (
-                bit_depth.max_sample(),
-                u32::from(10 - bit_depth.bits().min(10)),
-            );
+        let cases = [
+            (BitDepth::Eight, 1),
+            (BitDepth::Eight, 4),
+            (BitDepth::Ten, 2),
+            (BitDepth::Ten, 3),
+        ];
+        for (table, (bit_depth, pix_scale)) in (0..36).flat_map(|i| cases.map(|case| (i, case))) {
+            let (ref_dst_idx, qp_idx) = (table / 6, table % 6);
+            let max_s = bit_depth.max_sample();
+            let shift = 10 - bit_depth.bits();
+            let levels = [max_s, 32 >> shift, 255 >> shift, 256 >> shift, 260 >> shift];
             for (width, height, separate) in
                 [(6, 4, true), (16, 4, false), (34, 6, true), (274, 4, false)]
             {
@@ -1620,13 +1558,13 @@ mod tests {
                     pix_scale,
                     max_sample: i32::from(max_s),
                 };
-                for pat in 0..4u32 {
+                for pat in 0..8 {
                     let mut make = || -> Vec<u16> {
                         (0..width * (height + 4))
                             .map(|idx| match pat {
                                 0 => 0,
                                 1 => max_s,
-                                2 => [0, max_s][idx & 1],
+                                2..=6 => [0, levels[pat - 2]][idx & 1],
                                 _ => (crate::lcg_next(&mut seed) % (u64::from(max_s) + 1)) as u16,
                             })
                             .collect()

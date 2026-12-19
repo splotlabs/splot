@@ -18,18 +18,18 @@ fn warp_bank_hit_keeps_the_original_translation_and_evicts_oldest() {
         "params_equal on [2..6) rotates the EXISTING entry to the tail; its translation is kept"
     );
     assert_eq!(stack.slots[1], base(2 << 16, 128));
-    assert_eq!(stack.num_found, 2, "the hit did not grow the ring");
+    assert_eq!(stack.num_found, 2, "the hit did not grow the bank");
 
     for scale in [192, 256, 320] {
         bank.update(0, base(3 << 16, scale));
     }
     let mut stack = WarpParamStack::new();
     bank.fill(0, &mut stack);
-    assert_eq!(stack.num_found, 4, "ring capacity");
+    assert_eq!(stack.num_found, 4, "bank capacity");
     assert_eq!(
         stack.slots[3],
         base(1 << 16, 64),
-        "oldest surviving entry after the size-4 ring evicted the front"
+        "oldest surviving entry after the size-4 bank evicted the front"
     );
 }
 
@@ -38,11 +38,9 @@ fn ref_mv_bank_same_mvs_refresh_preserves_original_cwp_weight() {
     let mut bank = RefMvBank::new();
     let mv0 = MotionVector { row: 0, col: 8 };
     let mv1 = MotionVector { row: 0, col: -8 };
-    bank.update(0, Some(1), mv0, Some(mv1), 10, false);
-    bank.update(0, Some(1), mv0, Some(mv1), CWP_EQUAL, false);
+    bank.update(0, Some(1), mv0, Some(mv1), 10);
+    bank.update(0, Some(1), mv0, Some(mv1), CWP_EQUAL);
 
-    let mut entries = FixedStack::new();
-    let mut prune_count = 0;
     let block = MvBlockContext {
         mi_row: 0,
         mi_col: 0,
@@ -54,33 +52,26 @@ fn ref_mv_bank_same_mvs_refresh_preserves_original_cwp_weight() {
         mi_rows: 16,
         mi_cols: 16,
     };
-    bank.fill_compound(
-        &block,
-        &mut entries,
-        MAX_REF_MV_STACK_SIZE,
-        &mut prune_count,
-    );
+    let mut stack = CompoundMvStack::new();
+    stack.fill_from_bank(&block, &bank, MAX_REF_MV_STACK_SIZE);
 
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].candidate.mvs, [mv0, mv1]);
-    assert_eq!(entries[0].candidate.cwp_weight, 10);
+    assert_eq!(stack.entries().len(), 1);
+    let cwp_weight = 10;
+    let mvs = [mv0, mv1];
+    assert_eq!(stack.candidate(0), CompoundMvCandidate { mvs, cwp_weight });
 }
 
 #[test]
 fn shared_ref_mv_bank_ordinary_entries_evict_intrabc_candidate() {
     let mut bank = RefMvBank::new();
     let intrabc = MotionVector { row: 0, col: -256 };
-    bank.update(INTRABC_REF_FRAME, None, intrabc, None, CWP_EQUAL, false);
-    for (index, mv) in [
-        MotionVector { row: -72, col: 176 },
-        MotionVector { row: 98, col: 58 },
-        MotionVector { row: 0, col: 56 },
-        MotionVector { row: -2, col: 56 },
-    ]
-    .into_iter()
-    .enumerate()
+    bank.update(INTRABC_REF_FRAME, None, intrabc, None, CWP_EQUAL);
+    for (index, (row, col)) in [(-72, 176), (98, 58), (0, 56), (-2, 56)]
+        .into_iter()
+        .enumerate()
     {
-        bank.update(8, None, mv, None, CWP_EQUAL, false);
+        let mv = MotionVector { row, col };
+        bank.update(8, None, mv, None, CWP_EQUAL);
         let expected = usize::from(index < 3);
         assert_eq!(bank.intrabc_candidates().len(), expected);
     }
@@ -91,11 +82,13 @@ fn shared_ref_mv_bank_intrabc_candidates_are_newest_first() {
     let mut bank = RefMvBank::new();
     let older = MotionVector { row: -512, col: 0 };
     let newer = MotionVector { row: 0, col: -512 };
-    bank.update(INTRABC_REF_FRAME, None, older, None, CWP_EQUAL, false);
-    bank.update(INTRABC_REF_FRAME, None, newer, None, CWP_EQUAL, false);
+    bank.update(INTRABC_REF_FRAME, None, older, None, CWP_EQUAL);
+    bank.update(INTRABC_REF_FRAME, None, newer, None, CWP_EQUAL);
+    bank.update(6, Some(6), older, Some(newer), CWP_EQUAL);
+    bank.update(7, None, newer, None, CWP_EQUAL);
     assert_eq!(bank.intrabc_candidates()[..], [newer, older]);
 
-    bank.update(INTRABC_REF_FRAME, None, older, None, CWP_EQUAL, false);
+    bank.update(INTRABC_REF_FRAME, None, older, None, CWP_EQUAL);
     assert_eq!(bank.intrabc_candidates()[..], [older, newer]);
 }
 

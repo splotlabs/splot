@@ -178,12 +178,12 @@ fn resize_schedule_with_denoise_and_deferred_sef_grain_update_decodes_cleanly() 
     cfg.denoise_noise_level = 10;
     cfg.film_grain_update = true;
     cfg.resize_schedule = vec![16];
-    cfg.preset_overrides = vec![
+    cfg.preset_overrides.extend([
         ("mini_gop_size".to_owned(), "2".to_owned()),
         ("bitrate_mini_gop_size".to_owned(), "2".to_owned()),
         ("max_tlayer_id".to_owned(), "1".to_owned()),
         ("implicit_output".to_owned(), "false".to_owned()),
-    ];
+    ]);
     let frames = moving_frames(&cfg, 3);
     let annexb: Vec<u8> = encode_units(&cfg, frames).concat();
     let decoded = decode(&annexb);

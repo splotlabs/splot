@@ -372,8 +372,7 @@ test_fns! {
             assert_header_err(&inter::validate_bridge_frame_core(&m).unwrap_err(), &expected);
         }
 
-        let mut u_cctx = all_zero_inter_coeff_block();
-        u_cctx.cctx_type = Some(1);
+        let u_cctx = luma_coeff_block(&[], 0, Some(1));
         let blk = |plane, x, tx_size, cctx_pair_delta, coeffs| inter::InterResidualBlock { plane, x, y: 0, tx_size, cctx_pair_delta, coeffs };
         let z = all_zero_inter_coeff_block;
         let empty_rev = { let (s, e) = (1, 0); s..e };
@@ -409,13 +408,10 @@ test_fns! {
         progress.begin(&[(0, 4)]).unwrap();
         progress.publish(0);
         reference.put(slot0, slot2).unwrap();
-        let (r0, r1) = inter::hold_reference_pair(&reference, 0, None).unwrap();
-        let info = frame.info();
-        let scalings = inter::mv_scaling::PlaneScaling::of_reference_planes(info, info.coded_luma_size());
-        let held = inter::HeldInterBlockReferences { reference0: r0.samples(&scalings), reference1: r1.unwrap_or(r0).samples(&scalings), compound: false };
+        let held = inter::hold_reference_slot(&reference, 0).unwrap();
         drop((writer, writer2));
         assert!(reference.slot(0).and_then(RefFrameSlot::hold_samples).is_none());
-        assert_eq!(held.reference0_samples().info(), info);
+        assert_eq!(held.info(), frame.info());
 
         let failed = inter::FrameCdfHandle::pending();
         failed.fail();
@@ -676,7 +672,7 @@ test_fns! {
         }
         let mut products = inter::FrameProductWriters::fresh().unwrap();
         let err = crate::test_support::with_auto_backend!(backend => {
-            inter::decode_bridge_frame(backend, &frame5_cand, frame5_obu, Arc::new(intact), &sequence, &options, &reference, BitDepth::Eight, &mut products)
+            inter::decode_bridge_frame(backend, &frame5_cand, Arc::new(intact), &sequence, &options, &reference, BitDepth::Eight, &mut products)
         }).err().unwrap();
         assert_ref_err(&err, &RefErr::MissingFrame { slot: bru_slot });
     }
@@ -714,7 +710,7 @@ test_fns! {
                         let shift = usize::from(plane != 0);
                         let (x, y) = ((c * 4) >> shift, (row * 4 - 8) >> shift);
                         let covers = |b: &WienerNsLrSourceBlock| {
-                            b.plane == plane && b.restoration_type == expected_unit && b.tile_mi_row_end > row
+                            b.plane == plane && b.restoration_type == expected_unit && usize::from(b.tile_mi_row_end) > row
                                 && (b.x..b.x + b.width).contains(&x) && (b.y..b.y + b.height).contains(&y)
                         };
                         if audit.pre_bru_blocks.iter().any(covers) {

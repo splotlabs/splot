@@ -14,6 +14,7 @@ fn config(bit_depth: BitDepth, threads: usize) -> Config {
     let mut config = Config::new(96, 64);
     config.bit_depth = bit_depth;
     config.preset = Preset::new(9).unwrap();
+    config.preset_overrides = crate::test_support::tool_overrides(9);
     config.threads = ThreadCount::from_count_or_auto(threads);
     config
 }

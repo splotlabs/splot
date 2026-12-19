@@ -489,13 +489,15 @@ fn banks_blending_selectors_save_policy_and_resets() {
         frame_cdf.rows.block.tip_mode()[1],
         sv.rows.block.tip_mode()[1],
     );
-    frame_cdf.blend_from_saved(&sv);
-    assert!(
-        (0..DELTA_Q_CDF_ROW_LEN - 2).all(|i| frame_cdf.rows.delta_q()[i] == bp(DQ_F[i], DQ_S[i]))
-    );
+    let mut out = FrameCdfSubset::default_for_base_q(255);
+    out.blend(&frame_cdf, &sv);
+    let mut fresh = frame_cdf.clone();
+    fresh.blend(&frame_cdf, &sv);
+    assert_eq!(out, fresh);
+    assert!((0..DELTA_Q_CDF_ROW_LEN - 2).all(|i| out.rows.delta_q()[i] == bp(DQ_F[i], DQ_S[i])));
     eqs! {
-        frame_cdf.rows.delta_q()[DELTA_Q_CDF_ROW_LEN - 2..] => [30 + (bc(12, 28) << cs), 0];
-        frame_cdf.rows.block.tip_mode()[1] => [bp(otip[0], saved_tip[0]), 28 + (bc(9, 32) << cs), 0];
+        out.rows.delta_q()[DELTA_Q_CDF_ROW_LEN - 2..] => [30 + (bc(12, 28) << cs), 0];
+        out.rows.block.tip_mode()[1] => [bp(otip[0], saved_tip[0]), 28 + (bc(9, 32) << cs), 0];
     }
 
     for (q, qi) in Q_BASE.into_iter().enumerate() {
@@ -567,10 +569,8 @@ fn banks_blending_selectors_save_policy_and_resets() {
     let def = FrameCdfSubset::from_defaults();
     let mut reused = FrameCdfSubset::from_defaults();
     let rp = std::ptr::from_ref(reused.rows.as_ref());
-    reused.reset_from(&src);
+    reused.reset_to_defaults(255);
     eqs! { std::ptr::from_ref(reused.rows.as_ref()) => rp; &reused => &src; }
     reused.reset_to_defaults(0);
     eqs! { std::ptr::from_ref(reused.rows.as_ref()) => rp; &reused => &def; }
-    reused.reset_to_defaults(255);
-    assert_eq!(reused, src);
 }

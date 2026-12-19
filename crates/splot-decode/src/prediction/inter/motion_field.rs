@@ -77,10 +77,10 @@ impl MotionFieldHandle {
             let _ = self.0.field.set(Some(shared));
         };
 
-        pub(crate) fn begin_bands(&self, metadata: &TemporalMotionFieldMetadata) -> crate::Result<()> => {
-            self.publish_metadata(metadata.clone());
+        pub(crate) fn begin_bands(&self, metadata: TemporalMotionFieldMetadata) -> crate::Result<()> => {
+            self.publish_metadata(metadata);
             for (i, slot) in self.0.bands.iter().take(self.0.layout.band_count()).enumerate() {
-                slot.building.lock().get_or_insert_with(|| TemporalMotionBand::vacant(self.0.layout, metadata)).reset(self.0.layout, metadata, i)?;
+                slot.building.lock().get_or_insert_with(|| TemporalMotionBand::vacant(self.0.layout)).reset(self.0.layout, i)?;
             }
             Ok(())
         };
@@ -155,13 +155,12 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let field = TemporalMotionField::new(40, 8).ok_or("field")?;
         let layout = field.layout();
-        let metadata = field.metadata();
         let mut handle = MotionFieldHandle::pending_with_layout(layout);
         let publication = Arc::as_ptr(&handle.0);
         let slots = handle.0.bands.as_ptr();
         let mut terminal = None;
         for _ in 0..1200 {
-            handle.begin_bands(&metadata)?;
+            handle.begin_bands(field.metadata())?;
             for index in 0..layout.band_count() {
                 handle.publish_builder_band(index);
             }
@@ -185,7 +184,7 @@ mod tests {
         }
         let smaller = MotionFieldLayout::new(4, 4, 16).ok_or("smaller layout")?;
         handle.reset_layout(smaller)?;
-        handle.begin_bands(&metadata)?;
+        handle.begin_bands(field.metadata())?;
         for index in 0..smaller.band_count() {
             handle.publish_builder_band(index);
         }
@@ -194,7 +193,7 @@ mod tests {
         assert!(handle.band_settled(smaller.band_count()));
         assert!(handle.try_retire());
         handle.reset_layout(layout)?;
-        handle.begin_bands(&metadata)?;
+        handle.begin_bands(field.metadata())?;
         handle.fail();
         assert!(handle.try_retire());
         Ok(())

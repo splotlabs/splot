@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use splot_core::headers::frame::{DeblockingFilterParams, QuantizationParams, TileInfo};
-use splot_core::tables::conversion::{SIDE_THRESHOLDS, TX_HEIGHT, TX_WIDTH};
+use splot_core::tables::conversion::SIDE_THRESHOLDS;
 use splot_recon::{
     BitDepth, CurrentFrameWorkspace, DeblockEdge, PixelFormat, PlaneId, ReconSample,
     deblock_adaptive_filter_strength, deblock_filter_max_width, deblock_side_threshold_index,
@@ -20,14 +20,13 @@ mod grid;
 use crate::filters::{
     bru::BruModeMap,
     lossless::{LosslessBlockGrid, LosslessGridError},
-    wienerns_lr::FrameFilterRecords,
+    wienerns_lr::{FrameFilterRecords, WienerNsLrTxSkipTransformRecord},
 };
 use crate::pipeline::frame_progress::FrontierRows;
 use crate::support::decode_buffers::DecodeBuffers;
 use edges::{PassEdges, PassGeometry};
 use facts::PlaneFacts;
 pub(crate) use grid::DeblockGridStorage;
-use grid::{MiGrid, MiGridStorage};
 
 const MI_SIZE: usize = 4;
 const SB_SIZE: usize = 64;
@@ -41,31 +40,29 @@ pub type ChromaDeblockRecords = Vec<DeblockBlock>;
 
 gen_structs! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(crate) struct DeblockPredictionUnit { pub(crate) base_r: u16, pub(crate) base_c: u16, pub(crate) default_sub_pu_tx: u8 }
+    pub(crate) struct DeblockPredictionUnit { pub(crate) base_r: u16, pub(crate) base_c: u16 }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub struct DeblockSubPuSize { pub(crate) width: u16, pub(crate) height: u16 }
+    pub struct DeblockSubPuSize { units: core::num::NonZeroU8 }
     /// One plane's transform block and its § 7.17.2 deblock facts.
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct DeblockBlock {
-        pub(crate) r: u16, pub(crate) c: u16, pub(crate) n4w: u8, pub(crate) n4h: u8,
-        pub(crate) tx: u8, pub(crate) skip: bool, pub(crate) lossless: bool, pub(crate) qindex: u16,
+        pub(crate) r: u16, pub(crate) c: u16, pub(crate) n4h: u8, pub(crate) n4w: u8,
+        pub(crate) tx: u8, pub(crate) flags: u8, pub(crate) qindex: u16,
         pub(crate) prediction: DeblockPredictionUnit, pub sub_pu_size: Option<DeblockSubPuSize>,
     }
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub struct DeblockQuantDeltas { u_ac: i32, v_ac: i32 }
     pub(crate) struct FrameDeblock {
-        records: OwnedDeblockRecords, grid: MiGridStorage, chroma: Option<MiGridStorage>,
-        facts: [PlaneFacts; 2], lossless: Option<LosslessBlockGrid>, streamed: bool, has_sub_pu: bool,
-        facts_initialized: bool, mi_grids_initialized: bool, laid_out: [usize; 2], mi_rows: usize,
+        records: OwnedDeblockRecords, mi_rows: usize, mi_cols: usize, chroma_sub: Option<(usize, usize)>,
+        facts: [PlaneFacts; 2], lossless: Option<LosslessBlockGrid>, streamed: bool, facts_initialized: bool, laid_out: [usize; 2],
         filter: DeblockingFilterParams, tile_info: Option<TileInfo>, disable_loopfilters_across_tiles: bool,
         quant_deltas: DeblockQuantDeltas, next_pass_0_mi_row: usize, next_pass_1_mi_row: usize, edges: [PassEdges; 2],
     }
     #[derive(Default)]
     pub(crate) struct OwnedDeblockRecords {
         pub(crate) grids: DeblockGridStorage, pub(crate) blocks: Vec<DeblockBlock>,
-        pub(crate) chroma: ChromaDeblockRecords, pub(crate) has_sub_pu: [bool; 2],
-        pub(crate) prepainted_facts: bool, pub(crate) bru_modes: Option<std::sync::Arc<BruModeMap>>,
-        pub(crate) buffers: Option<std::sync::Arc<DecodeBuffers>>,
+        pub(crate) chroma: ChromaDeblockRecords, pub(crate) prepainted_facts: bool,
+        pub(crate) bru_modes: Option<std::sync::Arc<BruModeMap>>, pub(crate) buffers: Option<std::sync::Arc<DecodeBuffers>>,
     }
     struct PlaneCtx['a, T: ReconSample] { samples: &'a mut [T], stride: usize, width: usize, height: usize, y_origin: usize, band_rows: usize }
     struct StrengthCache {
@@ -75,24 +72,33 @@ gen_structs! {
     #[derive(Clone, Copy)]
     struct PlanePass {
         plane: usize, mi_row_range: (usize, usize), pass: usize, plane_sub_x: usize, plane_sub_y: usize,
-        row_step: usize, df_delta_q: i32, quant_delta: i32, bit_depth: BitDepth, allow_df_sub_pu: bool,
+        row_step: usize, df_delta_q: i32, quant_delta: i32, bit_depth: BitDepth,
     }
-    #[derive(Clone, Copy)]
-    struct EdgeContext { row: usize, col: usize, plane_sub_x: usize, plane_sub_y: usize, allow_df_sub_pu: bool, tile_edge: bool }
-    #[derive(Clone, Copy)]
-    struct EdgeDecision { filter_size: usize, q_thr: i32, side: i32, prev_lossless: bool, curr_lossless: bool }
+}
+
+impl DeblockBlock {
+    def_fns! {
+        pub(crate) const fn flags(empty_if_coded: Option<bool>, lossless: bool) -> u8 =>
+            (if lossless { facts::LOSSLESS as u8 } else { 0 }) | match empty_if_coded { Some(empty) => empty as u8, None => facts::SKIP as u8 };
+        pub(crate) const fn skipped(&self) -> bool => self.flags & facts::SKIP as u8 != 0;
+        pub(crate) const fn lossless(&self) -> bool => self.flags & facts::LOSSLESS as u8 != 0;
+        pub(crate) const fn coded_skip(&self) -> WienerNsLrTxSkipTransformRecord =>
+            WienerNsLrTxSkipTransformRecord { row: self.r, col: self.c, rows: self.n4h, cols: self.n4w, skip_flag: false, empty: self.flags & 1 != 0 };
+    }
 }
 
 impl DeblockPredictionUnit {
     def_fns! {
-        pub(crate) const fn new(base_r: usize, base_c: usize, default_sub_pu_tx: usize) -> Self =>
-            Self { base_r: base_r as u16, base_c: base_c as u16, default_sub_pu_tx: default_sub_pu_tx as u8 };
+        pub(crate) const fn new(base_r: usize, base_c: usize) -> Self => Self { base_r: base_r as u16, base_c: base_c as u16 };
     }
 }
 
 impl DeblockSubPuSize {
     def_fns! {
-        pub(crate) const fn new(width: usize, height: usize) -> Self => Self { width: width as u16, height: height as u16 };
+        /// Each axis is 4, 8 or 16 pixels. Bit zero keeps the optional size in one byte.
+        pub(crate) const fn new(width: usize, height: usize) -> Self => Self { units: core::num::NonZeroU8::MIN.saturating_add((width | height << 3) as u8) };
+        const fn width(self) -> usize => (self.units.get() & 0x1c) as usize;
+        const fn height(self) -> usize => (self.units.get() >> 3 & 0x1c) as usize;
         pub const fn square(size: usize) -> Self => Self::new(size, size);
     }
 }
@@ -116,11 +122,9 @@ impl OwnedDeblockRecords {
             let mut storage = Self {
                 grids, blocks: core::mem::take(&mut records.deblock_blocks),
                 chroma: core::mem::take(&mut records.chroma_deblock_blocks),
-                has_sub_pu: core::mem::take(&mut records.has_deblock_sub_pu),
                 prepainted_facts, bru_modes: records.bru_modes.clone(), buffers,
             };
             if clear_records {
-                storage.has_sub_pu = [false; 2];
                 storage.blocks.clear();
                 storage.chroma.clear();
             }
@@ -138,33 +142,27 @@ impl FrameDeblock {
             quant_deltas: DeblockQuantDeltas, chroma_subsampling: (usize, usize),
         ) -> Option<Self> => {
             if filter.apply_deblocking_filter == [false; 4] { return None; }
-            let luma_active = filter.apply_deblocking_filter[0] || filter.apply_deblocking_filter[1];
-            let chroma = (filter.apply_deblocking_filter[2..] != [false; 2])
-                .then(|| MiGridStorage::new_chroma(mi_cols, chroma_subsampling, &mut records.grids.chroma));
-            let grid = MiGridStorage::new(mi_cols, &mut records.grids);
+            let chroma_sub = (filter.apply_deblocking_filter[2..] != [false; 2]).then_some(chroma_subsampling);
             let facts = core::mem::take(&mut records.grids.facts);
             let edges = core::mem::take(&mut records.grids.edges).map(PassEdges::for_frame);
             let prepainted = records.prepainted_facts;
             let streamed = prepainted || (records.blocks.is_empty() && records.chroma.is_empty());
-            let has_sub_pu = !prepainted && filter.allow_df_sub_pu
-                && ((luma_active && records.has_sub_pu[0]) || (chroma.is_some() && records.has_sub_pu[1]));
             Some(Self {
-                records, grid, chroma, facts, lossless: None, streamed, has_sub_pu,
-                facts_initialized: prepainted, mi_grids_initialized: false, laid_out: [0; 2], mi_rows,
-                filter, tile_info, disable_loopfilters_across_tiles, quant_deltas,
+                records, mi_rows, mi_cols, chroma_sub, facts, lossless: None, streamed,
+                facts_initialized: prepainted, laid_out: [0; 2], filter, tile_info, disable_loopfilters_across_tiles, quant_deltas,
                 next_pass_0_mi_row: 0, next_pass_1_mi_row: 0, edges,
             })
         };
         fn init_facts(&mut self) -> Result<(), DeblockError> => {
-            if self.luma_active() { self.facts[0].reset((self.mi_rows, self.grid.cell_cols), PlaneId::Y)?; }
-            if let Some(grid) = &self.chroma { self.facts[1].reset((grid::shr_ceil(self.mi_rows, grid.sub_y), grid.cell_cols), PlaneId::U)?; }
+            if self.luma_active() { self.facts[0].reset((self.mi_rows, self.mi_cols), PlaneId::Y)?; }
+            if let Some((sub_x, sub_y)) = self.chroma_sub { self.facts[1].reset((grid::shr_ceil(self.mi_rows, sub_y), grid::shr_ceil(self.mi_cols, sub_x)), PlaneId::U)?; }
             self.facts_initialized = true;
             Ok(())
         };
         pub(crate) fn arm_streamed_facts(&mut self) -> Result<(), DeblockError> =>
-            if !self.streamed || self.has_sub_pu || self.facts_initialized { Ok(()) } else { self.init_facts() };
+            if !self.streamed || self.facts_initialized { Ok(()) } else { self.init_facts() };
         pub(crate) fn enable_lossless_grid(&mut self, cells: [Vec<bool>; 2]) -> Result<(), DeblockError> => {
-            let mut grid = LosslessBlockGrid::new_reusing((self.mi_rows, self.grid.cell_cols), cells).map_err(|e| match e {
+            let mut grid = LosslessBlockGrid::new_reusing((self.mi_rows, self.mi_cols), cells).map_err(|e| match e {
                 LosslessGridError::Allocation(plane) => DeblockError::Allocation { plane, context: "lossless block grid" },
                 LosslessGridError::Geometry => DeblockError::Workspace,
             })?;
@@ -191,8 +189,6 @@ impl FrameDeblock {
         fn run_ranges_source[T: ReconSample](&mut self, backend: splot_core::simd::SimdBackend, source: &mut FrontierRows<T>, ranges: &[Range<usize>; 2], bit_depth: BitDepth) -> Result<(), DeblockError> => {
             if ranges.iter().all(Range::is_empty) { return Ok(()); }
             let pixel_format = source.info().pixel_format();
-            let mut active_filter = self.filter;
-            active_filter.allow_df_sub_pu = self.has_sub_pu;
             let mut edges = core::mem::take(&mut self.edges);
             let mut u_passes = [None; 2];
             let same = |u: Option<PlanePass>, v: Option<PlanePass>| match (u, v) {
@@ -201,8 +197,8 @@ impl FrameDeblock {
             };
             let result = (0..3).try_for_each(|plane| {
                 let plane_id = [PlaneId::Y, PlaneId::U, PlaneId::V][plane];
-                if plane != 0 && !active_filter.apply_deblocking_filter[plane + 1] { return Ok(()); }
-                let passes = [0usize, 1].map(|pass| (!ranges[pass].is_empty()).then(|| PlanePass::active(plane, pass, active_filter, self.quant_deltas, bit_depth, pixel_format, &ranges[pass])).flatten());
+                if plane != 0 && !self.filter.apply_deblocking_filter[plane + 1] { return Ok(()); }
+                let passes = [0usize, 1].map(|pass| (!ranges[pass].is_empty()).then(|| PlanePass::active(plane, pass, self.filter, self.quant_deltas, bit_depth, pixel_format, &ranges[pass])).flatten());
                 if passes.iter().all(Option::is_none) { return Ok(()); }
                 let reuse = plane == 2 && same(u_passes[0], passes[0]) && same(u_passes[1], passes[1]);
                 let Some((_, height)) = source.plane_size(plane_id) else { return Ok(()); };
@@ -210,33 +206,29 @@ impl FrameDeblock {
                 let (start, end) = deblock_plane_row_bounds(passes, height).ok_or(DeblockError::Workspace)?;
                 source.with_plane_rows_mut(plane_id, start, end, |samples, stride, width, height, y_origin| {
                     let mut ctx = PlaneCtx::new(samples, stride, width, height, y_origin, end - start)?;
-                    self.run_plane_passes(backend, &mut ctx, &self.plane_grid(plane), passes, &mut edges, reuse)
+                    self.run_plane_passes(backend, &mut ctx, &self.facts[plane.min(1)], passes, &mut edges, reuse)
                 }).ok_or(DeblockError::Workspace)?
             });
             self.edges = edges;
             result
         };
-        fn run_plane_passes[T: ReconSample](&self, backend: splot_core::simd::SimdBackend, ctx: &mut PlaneCtx<'_, T>, grid: &MiGrid<'_>, passes: [Option<PlanePass>; 2], edges: &mut [PassEdges; 2], reuse: bool) -> Result<(), DeblockError> => {
+        fn run_plane_passes[T: ReconSample](&self, backend: splot_core::simd::SimdBackend, ctx: &mut PlaneCtx<'_, T>, facts: &PlaneFacts, passes: [Option<PlanePass>; 2], edges: &mut [PassEdges; 2], reuse: bool) -> Result<(), DeblockError> => {
             for plane_pass in passes.into_iter().flatten() {
                 let geometry = PassGeometry {
-                    mi_rows: self.mi_rows, mi_cols: self.grid.cell_cols,
+                    mi_rows: self.mi_rows, mi_cols: self.mi_cols,
                     tile_starts: pass_tile_starts(self.tile_info(), plane_pass.pass),
                     disable_loopfilters_across_tiles: self.disable_loopfilters_across_tiles,
                     width: ctx.width, height: ctx.height,
                 };
                 let edges = &mut edges[plane_pass.pass];
                 if !reuse {
-                    edges.build(backend, grid, &plane_pass, &geometry)?;
+                    edges.build(backend, facts, &plane_pass, &geometry)?;
                     if let Some(modes) = &self.records.bru_modes { edges.clear_bru_inactive(modes, &plane_pass); }
                 }
                 if plane_pass.pass == 0 { edges.apply::<T, 0>(backend, ctx, plane_pass.bit_depth)?; }
                 else { edges.apply::<T, 1>(backend, ctx, plane_pass.bit_depth)?; }
             }
             Ok(())
-        };
-        fn plane_grid(&self, plane: usize) -> MiGrid<'_> => MiGrid {
-            facts: (!self.has_sub_pu).then(|| &self.facts[plane.min(1)]),
-            ..MiGrid::new(&self.grid, self.chroma.as_ref().filter(|_| plane != 0), &self.records.blocks, &self.records.chroma)
         };
         pub(crate) const fn final_luma_rows(&self, subsampling_y: usize) -> usize => {
             let frontier = self.next_pass_1_mi_row * MI_SIZE;
@@ -247,48 +239,29 @@ impl FrameDeblock {
         pub(crate) const fn luma_rows(&self) -> usize => self.mi_rows * MI_SIZE;
         pub(crate) fn append_records(&mut self, records: &mut FrameFilterRecords) => {
             let (blocks, chroma) = (&mut records.deblock_blocks, &mut records.chroma_deblock_blocks);
-            let [luma_sub_pu, chroma_sub_pu] = core::mem::take(&mut records.has_deblock_sub_pu);
             if let Some(lossless) = self.lossless.as_mut() { lossless.paint_luma(blocks); lossless.paint_chroma(chroma); }
-            let luma_active = self.luma_active();
-            self.has_sub_pu |= self.filter.allow_df_sub_pu && ((luma_active && luma_sub_pu) || (self.chroma.is_some() && chroma_sub_pu));
-            let painted = !self.has_sub_pu && self.facts_initialized;
-            if painted {
-                let extent = (self.mi_rows, self.grid.cell_cols);
-                if luma_active { self.facts[0].paint_records(blocks, extent, (0, 0)); }
-                if let Some(grid) = &self.chroma { self.facts[1].paint_records(chroma, extent, (grid.sub_x, grid.sub_y)); }
-                if !self.filter.allow_df_sub_pu { blocks.clear(); chroma.clear(); return; }
+            let (extent, luma_active, sub_pu) = ((self.mi_rows, self.mi_cols), self.luma_active(), self.filter.allow_df_sub_pu);
+            if self.facts_initialized {
+                if luma_active { self.facts[0].paint_records(blocks, extent, (0, 0), sub_pu); }
+                if let Some(sub) = self.chroma_sub { self.facts[1].paint_records(chroma, extent, sub, sub_pu); }
+                blocks.clear();
+                chroma.clear();
+                return;
             }
             if luma_active { self.records.blocks.append(blocks); } else { blocks.clear(); }
-            if self.chroma.is_some() { self.records.chroma.append(chroma); } else { chroma.clear(); }
-            if painted { self.laid_out = [self.records.blocks.len(), self.records.chroma.len()]; }
+            if self.chroma_sub.is_some() { self.records.chroma.append(chroma); } else { chroma.clear(); }
         };
         fn lay_out(&mut self) -> Result<(), DeblockError> => {
-            let (extent, luma_active) = ((self.mi_rows, self.grid.cell_cols), self.luma_active());
             let target = [self.records.blocks.len(), self.records.chroma.len()];
-            if (if !self.has_sub_pu { self.facts_initialized } else { self.mi_grids_initialized }) && self.laid_out == target { return Ok(()); }
-            if !self.has_sub_pu {
-                if !self.facts_initialized { self.init_facts()?; self.laid_out = [0; 2]; }
-                if luma_active && let Some(fresh) = self.records.blocks.get(self.laid_out[0]..) { self.facts[0].paint_records(fresh, extent, (0, 0)); }
-                if let Some(grid) = &self.chroma && let Some(fresh) = self.records.chroma.get(self.laid_out[1]..) {
-                    self.facts[1].paint_records(fresh, extent, (grid.sub_x, grid.sub_y));
-                }
-            } else {
-                if !self.mi_grids_initialized {
-                    if luma_active { self.grid.reset(self.mi_rows)?; }
-                    if let Some(grid) = self.chroma.as_mut() { grid.reset(self.mi_rows)?; }
-                    (self.mi_grids_initialized, self.laid_out) = (true, [0; 2]);
-                }
-                if luma_active && let Some(fresh) = self.records.blocks.get(self.laid_out[0]..) { self.grid.fill(extent, fresh, self.laid_out[0])?; }
-                if let Some(grid) = self.chroma.as_mut() && let Some(fresh) = self.records.chroma.get(self.laid_out[1]..) {
-                    grid.fill(extent, fresh, self.laid_out[1])?;
-                }
-            }
+            if self.facts_initialized && self.laid_out == target { return Ok(()); }
+            if !self.facts_initialized { self.init_facts()?; }
+            let (extent, sub_pu) = ((self.mi_rows, self.mi_cols), self.filter.allow_df_sub_pu);
+            if self.luma_active() && let Some(fresh) = self.records.blocks.get(self.laid_out[0]..) { self.facts[0].paint_records(fresh, extent, (0, 0), sub_pu); }
+            if let Some(sub) = self.chroma_sub && let Some(fresh) = self.records.chroma.get(self.laid_out[1]..) { self.facts[1].paint_records(fresh, extent, sub, sub_pu); }
             self.laid_out = target;
             Ok(())
         };
         pub(crate) fn release_grids(&mut self, storage: &mut DeblockGridStorage) => {
-            storage.cells = core::mem::take(&mut self.grid.cells);
-            if let Some(grid) = self.chroma.as_mut() { storage.chroma = core::mem::take(&mut grid.cells); }
             storage.facts = core::mem::take(&mut self.facts);
             storage.edges = core::mem::take(&mut self.edges);
         };
@@ -335,10 +308,6 @@ impl FrameDeblock {
         Self::prepare_owned(
             OwnedDeblockRecords {
                 grids: core::mem::take(grids),
-                has_sub_pu: [
-                    blocks.iter().any(|b| b.sub_pu_size.is_some()),
-                    chroma_blocks.iter().any(|b| b.sub_pu_size.is_some()),
-                ],
                 blocks: blocks.to_vec(),
                 chroma: chroma_blocks.to_vec(),
                 prepainted_facts: false,
@@ -409,27 +378,11 @@ impl PlanePass {
             Some(Self {
                 plane, mi_row_range: (mi_row_range.start, mi_row_range.end), pass, plane_sub_x, plane_sub_y,
                 row_step: 1 << plane_sub_y, df_delta_q: filter.df_delta_q[apply_index],
-                quant_delta: quant_deltas.ac_delta(plane), bit_depth, allow_df_sub_pu: filter.allow_df_sub_pu,
+                quant_delta: quant_deltas.ac_delta(plane), bit_depth,
             })
-        };
-        #[inline(always)]
-        fn edge_context(self, row: usize, col: usize, tile_edge: bool) -> EdgeContext => EdgeContext {
-            row, col, plane_sub_x: self.plane_sub_x, plane_sub_y: self.plane_sub_y,
-            allow_df_sub_pu: self.allow_df_sub_pu, tile_edge,
         };
     }
 }
-
-const MAX_WIDTHS: [[[(u8, u8); 65]; 2]; 2] = {
-    let (mut table, mut entry) = ([[[(0, 0); 65]; 2]; 2], 0);
-    while entry < 4 * 65 {
-        let (chroma, sb_edge, size) = (entry / 130, entry / 65 % 2, entry % 65);
-        let (neg, pos) = deblock_filter_max_width(size, chroma == 1, sb_edge == 1);
-        table[chroma][sb_edge][size] = (neg as u8, pos as u8);
-        entry += 1;
-    }
-    table
-};
 
 def_fns! {
     fn pass_tile_starts(tile_info: Option<&TileInfo>, pass: usize) -> Option<&[u32]> => tile_info.and_then(|t| {
@@ -493,80 +446,6 @@ def_fns! {
     };
     fn starts_tile(starts: Option<&[u32]>, coordinate: usize) -> bool =>
         starts.is_some_and(|s| u32::try_from(coordinate).is_ok_and(|c| s.contains(&c)));
-    #[inline(always)]
-    fn sub_pu_dimension(info: &DeblockBlock, pass: usize, sub_x: usize, sub_y: usize) -> usize => {
-        if let Some(size) = info.sub_pu_size {
-            let (dim, sub) = if pass == 0 { (size.width, sub_x) } else { (size.height, sub_y) };
-            return (usize::from(dim) >> sub).max(1);
-        }
-        (if pass == 0 { &TX_WIDTH } else { &TX_HEIGHT }).get(usize::from(info.prediction.default_sub_pu_tx)).and_then(|&s| usize::try_from(s).ok()).unwrap_or(1)
-    };
-    #[inline(always)]
-    fn sub_pu_base(info: &DeblockBlock, x: usize, y: usize, sub_x: usize, sub_y: usize) -> (usize, usize) => {
-        let (bx, by) = ((info.prediction.base_c as usize * MI_SIZE) >> sub_x, (info.prediction.base_r as usize * MI_SIZE) >> sub_y);
-        let Some(size) = info.sub_pu_size else { return (bx, by); };
-        let (w, h) = ((usize::from(size.width) >> sub_x).max(1), (usize::from(size.height) >> sub_y).max(1));
-        (bx + round_down(x.saturating_sub(bx), w), by + round_down(y.saturating_sub(by), h))
-    };
-    #[inline]
-    const fn round_down(value: usize, step: usize) -> usize => if step.is_power_of_two() { value & !(step - 1) } else { value / step * step };
-    fn sub_pu_filter_dimension(tx_size: usize, sub_pu_size: usize, is_tx_edge: bool) -> (usize, bool) => {
-        if tx_size < sub_pu_size { (tx_size, false) }
-        else if !is_tx_edge && tx_size == 8 { (4, true) }
-        else if !is_tx_edge && tx_size == 16 && sub_pu_size == 16 { (8, true) }
-        else { (sub_pu_size, true) }
-    };
-    #[inline(always)]
-    fn edge_decision[const PASS: usize](curr: &DeblockBlock, prev: &DeblockBlock, x_p: usize, y_p: usize, ctx: EdgeContext, strengths: &StrengthCache) -> Option<EdgeDecision> => {
-        let EdgeContext { plane_sub_x, plane_sub_y, allow_df_sub_pu, .. } = ctx;
-        let (dx, dy) = if PASS == 0 { (1usize, 0usize) } else { (0, 1) };
-        if core::ptr::eq(curr, prev) { return same_record_decision::<PASS>(curr, x_p, y_p, ctx, strengths); }
-        let (block_y, block_x) = ((curr.prediction.base_r as usize * MI_SIZE) >> plane_sub_y, (curr.prediction.base_c as usize * MI_SIZE) >> plane_sub_x);
-        let (curr_tx_size, prev_tx_size) = (tx_dim::<PASS>(curr.tx), tx_dim::<PASS>(prev.tx));
-        let sub_pu_sizes = allow_df_sub_pu.then(|| {
-            let cur_b = sub_pu_base(curr, x_p, y_p, plane_sub_x, plane_sub_y);
-            let prev_b = sub_pu_base(prev, x_p.saturating_sub(dx), y_p.saturating_sub(dy), plane_sub_x, plane_sub_y);
-            (cur_b != prev_b).then(|| (sub_pu_dimension(curr, PASS, plane_sub_x, plane_sub_y), sub_pu_dimension(prev, PASS, plane_sub_x, plane_sub_y)))
-        }).flatten();
-        let (is_block_edge, is_tx_edge) = ((PASS == 0 && x_p == block_x) || (PASS == 1 && y_p == block_y), (curr.r, curr.c) != (prev.r, prev.c));
-        let (curr_filter_size, curr_sub_pu_edge) = sub_pu_sizes.map_or((curr_tx_size, false), |(s, _)| sub_pu_filter_dimension(curr_tx_size, s, is_tx_edge));
-        let prev_filter_size = sub_pu_sizes.map_or(prev_tx_size, |(_, s)| sub_pu_filter_dimension(prev_tx_size, s, is_tx_edge).0);
-        let is_sub_pu_edge = curr_sub_pu_edge && !is_block_edge;
-        let (curr_strength, prev_strength) = (strengths.get(curr.qindex.into()), strengths.get(prev.qindex.into()));
-        let strong = |(q_thr, side): (i32, i32)| q_thr != 0 && side != 0;
-        if !((is_tx_edge || is_sub_pu_edge) && (strong(curr_strength) || strong(prev_strength)) && (is_block_edge || !curr.skip || is_sub_pu_edge)) {
-            return None;
-        }
-        let (q_thr, side) = edge_strengths(curr_strength, prev_strength, is_sub_pu_edge && !is_tx_edge);
-        Some(EdgeDecision { filter_size: curr_filter_size.min(prev_filter_size), q_thr, side, prev_lossless: prev.lossless, curr_lossless: curr.lossless })
-    };
-    #[inline]
-    const fn tx_dim[const PASS: usize](tx: u8) -> usize => {
-        let raw = if PASS == 0 { TX_WIDTH[tx as usize] } else { TX_HEIGHT[tx as usize] };
-        if raw > 0 { raw as usize } else { 0 }
-    };
-    fn edge_strengths((cq, cs): (i32, i32), (pq, ps): (i32, i32), sub_pu_only: bool) -> (i32, i32) => {
-        let avg = |a: i32, b: i32| if a != 0 && b != 0 { (a + b + 1) >> 1 } else { a.max(b) };
-        let shift = u32::from(sub_pu_only) * 3;
-        (avg(cq, pq) >> shift, avg(cs, ps) >> shift)
-    };
-    #[inline(always)]
-    fn same_record_decision[const PASS: usize](record: &DeblockBlock, x_p: usize, y_p: usize, ctx: EdgeContext, strengths: &StrengthCache) -> Option<EdgeDecision> => {
-        let size = record.sub_pu_size.filter(|_| ctx.allow_df_sub_pu)?;
-        let (at, sub) = if PASS == 0 { (x_p, ctx.plane_sub_x) } else { (y_p, ctx.plane_sub_y) };
-        let sub_pu_size = on_sub_pu_edge::<PASS>(record, size, at, sub)?;
-        let (filter_size, sub_pu_edge) = sub_pu_filter_dimension(tx_dim::<PASS>(record.tx), sub_pu_size, false);
-        let strength = strengths.get(record.qindex.into());
-        if !sub_pu_edge || strength.0 == 0 || strength.1 == 0 { return None; }
-        let (q_thr, side) = edge_strengths(strength, strength, true);
-        Some(EdgeDecision { filter_size, q_thr, side, prev_lossless: record.lossless, curr_lossless: record.lossless })
-    };
-    #[inline(always)]
-    fn on_sub_pu_edge[const PASS: usize](record: &DeblockBlock, size: DeblockSubPuSize, at: usize, sub: usize) -> Option<usize> => {
-        let (base, size) = if PASS == 0 { (record.prediction.base_c, size.width) } else { (record.prediction.base_r, size.height) };
-        let (base, sub_pu_size) = ((base as usize * MI_SIZE) >> sub, (usize::from(size) >> sub).max(1));
-        (at > base && round_down(at - base, sub_pu_size) == at - base).then_some(sub_pu_size)
-    };
     fn deblock_level(qindex: u32, quant_delta: i32, df_delta_q: i32, bit_depth: BitDepth) -> u32 => {
         let clamped = if qindex == 0 && quant_delta <= 0 { 0 } else { qindex.saturating_add_signed(quant_delta).clamp(1, max_quantizer_index(bit_depth)) };
         clamped.saturating_add_signed(df_delta_q.saturating_mul(DF_DELTA_SCALE))
@@ -594,9 +473,6 @@ pub(crate) enum DeblockError {
 #[cfg(test)]
 #[path = "deblock_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-mod sub_pu_tests;
 
 #[cfg(test)]
 mod tip_tests;

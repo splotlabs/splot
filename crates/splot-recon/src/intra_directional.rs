@@ -7,7 +7,7 @@ use crate::intra_dc_math::{
     validate_intra_edge_samples, validate_output_shape, validate_sample_type,
 };
 use crate::intra_directional_angle::IntraDirectionalAngleEdges;
-use crate::{BitDepth, IntraRectBlockSize, ReconError, ReconSample, Result};
+use crate::{BitDepth, IntraRectBlockSize, ReconSample, Result};
 
 /// Cardinal AV2 directional intra prediction mode.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -48,9 +48,9 @@ pub fn predict_intra_cardinal_directional_rect_into<T: ReconSample>(
     } else {
         edges.left_samples()
     }
-    .ok_or(ReconError::InvalidParameter {
-        context: "missing cardinal directional intra edge",
-    })?;
+    .ok_or(crate::error::param_err(
+        "missing cardinal directional intra edge",
+    ))?;
     let edge_len = if vertical {
         size.width()
     } else {
@@ -93,6 +93,7 @@ fn write_cardinal_rows<T: Copy, const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ReconError;
     use BitDepth::{Eight as B8, Ten as B10};
     use IntraCardinalDirection::{Horizontal as H, Vertical as V};
     use IntraDirectionalAngleEdges as E;

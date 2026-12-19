@@ -227,12 +227,12 @@ fn bridge_frames_preserves_deferred_pending_sef_and_uses_unwritten_anchor_slot()
     deferred.rate_control = RateControlMode::ConstantQp { qp: 100 };
     deferred.resize_schedule = vec![8, 16, 8];
     deferred.bridge_frames = true;
-    deferred.preset_overrides = vec![
+    deferred.preset_overrides.extend([
         ("mini_gop_size".to_owned(), "2".to_owned()),
         ("bitrate_mini_gop_size".to_owned(), "2".to_owned()),
         ("max_tlayer_id".to_owned(), "1".to_owned()),
         ("implicit_output".to_owned(), "false".to_owned()),
-    ];
+    ]);
     let frames = moving_frames(&deferred, 4);
     let annexb: Vec<u8> = encode_units(&deferred, frames).concat();
     let decoded = decode(&annexb);
@@ -246,14 +246,14 @@ fn bridge_frames_preserves_deferred_pending_sef_and_uses_unwritten_anchor_slot()
     two_slot_lt.rate_control = RateControlMode::ConstantQp { qp: 100 };
     two_slot_lt.resize_schedule = vec![8, 16, 32];
     two_slot_lt.bridge_frames = true;
-    two_slot_lt.preset_overrides = vec![
+    two_slot_lt.preset_overrides.extend([
         ("mini_gop_size".to_owned(), "2".to_owned()),
         ("bitrate_mini_gop_size".to_owned(), "2".to_owned()),
         ("max_tlayer_id".to_owned(), "0".to_owned()),
         ("implicit_output".to_owned(), "false".to_owned()),
         ("num_ref_frames".to_owned(), "2".to_owned()),
         ("long_term_id_bits".to_owned(), "1".to_owned()),
-    ];
+    ]);
     let frames2 = moving_frames(&two_slot_lt, 3);
     let annexb2: Vec<u8> = encode_units(&two_slot_lt, frames2).concat();
     let decoded2 = decode(&annexb2);

@@ -7,8 +7,9 @@ use fearless_simd::{Bytes, Simd, SimdBase, i16x8, i16x16, u8x16, u16x8, u16x16, 
 use splot_core::simd::SimdBackend;
 use splot_core::tables::conversion::{Q_FIRST, Q_THRESH_MULTS, W_MULT};
 
+use crate::error::{bounds_err, stride_err};
 use crate::intra_dc_math::validate_sample_type;
-use crate::{BitDepth, ReconError, ReconSample, Result};
+use crate::{BitDepth, ReconSample, Result};
 
 const LINES: usize = 4;
 const SEGMENTS: usize = 4;
@@ -116,39 +117,14 @@ impl DeblockEdge {
         });
     }
 
-    /// Whether the edge filters nothing.
-    pub const fn is_none(self) -> bool {
-        self.0 == 0
-    }
-
-    /// The § 7.17.5 `qThr`.
-    pub const fn q_thr(self) -> i16 {
-        self.0 as u16 as i16
-    }
-
-    /// The § 7.17.5 `sideThr`.
-    pub const fn side(self) -> i16 {
-        (self.0 >> 16) as u16 as i16
-    }
-
-    /// The § 7.17.3 `maxWidthPos` (0 for `DeblockEdge::NONE`).
-    pub const fn max_width_pos(self) -> usize {
-        (self.0 >> 32) as u8 as usize
-    }
-
-    /// The § 7.17.3 `maxWidthNeg` (0 for `DeblockEdge::NONE`).
-    pub const fn max_width_neg(self) -> usize {
-        (self.0 >> 40) as u8 as usize
-    }
-
-    /// Whether the previous-side samples are lossless.
-    pub const fn prev_lossless(self) -> bool {
-        self.0 >> 48 & 1 != 0
-    }
-
-    /// Whether the current-side samples are lossless.
-    pub const fn curr_lossless(self) -> bool {
-        self.0 >> 49 & 1 != 0
+    crate::pub_getters! {
+        "Whether the edge filters nothing." const fn is_none(self) -> bool => self.0 == 0;
+        "The § 7.17.5 `qThr`." const fn q_thr(self) -> i16 => self.0 as u16 as i16;
+        "The § 7.17.5 `sideThr`." const fn side(self) -> i16 => (self.0 >> 16) as u16 as i16;
+        "The § 7.17.3 `maxWidthPos` (0 for `DeblockEdge::NONE`)." const fn max_width_pos(self) -> usize => (self.0 >> 32) as u8 as usize;
+        "The § 7.17.3 `maxWidthNeg` (0 for `DeblockEdge::NONE`)." const fn max_width_neg(self) -> usize => (self.0 >> 40) as u8 as usize;
+        "Whether the previous-side samples are lossless." const fn prev_lossless(self) -> bool => self.0 >> 48 & 1 != 0;
+        "Whether the current-side samples are lossless." const fn curr_lossless(self) -> bool => self.0 >> 49 & 1 != 0;
     }
 }
 
@@ -211,10 +187,7 @@ pub fn deblock_vertical_edge_band_with<T: ReconSample>(
 ) -> Result<()> {
     validate_sample_type::<T>(bit_depth)?;
     if stride < ROWS {
-        return Err(ReconError::StrideTooSmall {
-            stride_samples: stride,
-            storage_width: ROWS,
-        });
+        return Err(stride_err(stride, ROWS));
     }
     let span = LINES * live.len().saturating_sub(1);
     let column = first % stride;
@@ -232,7 +205,7 @@ pub fn deblock_vertical_edge_band_with<T: ReconSample>(
         && (segments <= 1 || edge_stride >= live.len())
         && last.is_none_or(|last| live.is_empty() || last <= edges.len());
     if !fits {
-        return Err(too_short(first, samples.len()));
+        return Err(bounds_err("DeblockFilterLineTooShort"));
     }
     if segments == 0 {
         return Ok(());
@@ -254,7 +227,7 @@ pub fn deblock_vertical_edge_band_with<T: ReconSample>(
         }
         band::<u16>(backend, samples, stride, first, runs, live, max_sample);
     } else {
-        return Err(too_short(first, samples.len()));
+        return Err(bounds_err("DeblockFilterLineTooShort"));
     }
     Ok(())
 }
@@ -304,16 +277,13 @@ pub fn deblock_horizontal_edges_with<T: ReconSample>(
     validate_sample_type::<T>(bit_depth)?;
     let width = edges.len() * LINES;
     if stride < width {
-        return Err(ReconError::StrideTooSmall {
-            stride_samples: stride,
-            storage_width: width,
-        });
+        return Err(stride_err(stride, width));
     }
     let fits = first % stride + width <= stride
         && first >= REACH * stride
         && first + (REACH - 1) * stride + width <= samples.len();
     if !fits {
-        return Err(too_short(first, samples.len()));
+        return Err(bounds_err("DeblockFilterLineTooShort"));
     }
     let max_sample = bit_depth.max_sample() as i16;
     let runs = (edges, edges.len(), 1);
@@ -336,16 +306,9 @@ pub fn deblock_horizontal_edges_with<T: ReconSample>(
             run_with_simd::<_, u16, false>(simd, samples, stride, first, runs, max_sample, ramp_step);
         });
     } else {
-        return Err(too_short(first, samples.len()));
+        return Err(bounds_err("DeblockFilterLineTooShort"));
     }
     Ok(())
-}
-
-#[cold]
-fn too_short(_boundary: usize, _len: usize) -> ReconError {
-    ReconError::InvalidBounds {
-        context: "DeblockFilterLineTooShort",
-    }
 }
 
 trait EdgeSample: Copy + Default {
@@ -567,15 +530,17 @@ fn words_avx2<const VERTICAL: bool>(
     runs: (&[DeblockEdge], usize, usize),
     max_sample: i16,
 ) {
-    run_chunks::<u16, VERTICAL>(
-        samples,
-        stride,
-        first,
-        runs,
-        |samples, stride, at, chunk| {
-            words_chunk_avx2::<VERTICAL>(token, samples, stride, at, chunk, max_sample);
-        },
-    );
+    splot_core::in_scope!(token, {
+        run_chunks::<u16, VERTICAL>(
+            samples,
+            stride,
+            first,
+            runs,
+            |samples, stride, at, chunk| {
+                words_chunk_avx2::<VERTICAL>(token, samples, stride, at, chunk, max_sample);
+            },
+        );
+    });
 }
 
 #[cfg(target_arch = "x86_64")]

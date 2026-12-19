@@ -128,7 +128,7 @@ fn a_frame_without_a_tip_pair_codes_tip_disabled() {
     let core = past_less
         .header(
             &coder.sequence,
-            &coder.references,
+            &coder.state.references,
             110,
             &FrameFilterParams::default(),
             tools,
@@ -139,9 +139,15 @@ fn a_frame_without_a_tip_pair_codes_tip_disabled() {
         core.inter.as_ref().unwrap().tip_frame_mode,
         Some(TipFrameMode::AsRef)
     );
-    assert!(!coder.references.tip_pair_available(&core));
+    assert!(!coder.state.references.tip_pair_available(&core));
     let mut coded = coder
-        .code_frame(&panning_frame(&config, 0), &past_less, 110, &[])
+        .code_frame(
+            &coder.state,
+            &panning_frame(&config, 0),
+            &past_less,
+            110,
+            &[],
+        )
         .unwrap();
     let core = coded.reference.as_ref().unwrap().0.clone();
     assert_eq!(
@@ -191,7 +197,7 @@ fn frames_between_intra_references_code_no_tip() {
     let core = middle
         .header(
             &coder.sequence,
-            &coder.references,
+            &coder.state.references,
             110,
             &FrameFilterParams::default(),
             tools,
@@ -201,9 +207,9 @@ fn frames_between_intra_references_code_no_tip() {
         core.inter.as_ref().unwrap().tip_frame_mode,
         Some(TipFrameMode::AsRef)
     );
-    assert!(!coder.references.tip_pair_available(&core));
+    assert!(!coder.state.references.tip_pair_available(&core));
     let mut coded = coder
-        .code_frame(&panning_frame(&config, 2), &middle, 110, &[])
+        .code_frame(&coder.state, &panning_frame(&config, 2), &middle, 110, &[])
         .unwrap();
     let core = coded.reference.as_ref().unwrap().0.clone();
     assert_eq!(
@@ -252,13 +258,13 @@ fn the_tip_weight_search_follows_the_nearer_content() {
     let core = middle
         .header(
             &coder.sequence,
-            &coder.references,
+            &coder.state.references,
             110,
             &FrameFilterParams::default(),
             tools,
         )
         .unwrap();
-    assert!(coder.references.tip_pair_available(&core));
+    assert!(coder.state.references.tip_pair_available(&core));
     let (to_past, to_future) = (
         coder.tip_weight(&past, &core).unwrap(),
         coder.tip_weight(&future, &core).unwrap(),
@@ -268,7 +274,9 @@ fn the_tip_weight_search_follows_the_nearer_content() {
         factor(to_past) * factor(to_future) < 0,
         "{to_past} {to_future}"
     );
-    let mut coded = coder.code_frame(&past, &middle, 110, &[]).unwrap();
+    let mut coded = coder
+        .code_frame(&coder.state, &past, &middle, 110, &[])
+        .unwrap();
     let core = coded.reference.as_ref().unwrap().0.clone();
     assert_eq!(core.inter.unwrap().tip_global_wtd_index, Some(to_past));
     coder.commit(&mut coded).unwrap();
@@ -583,7 +591,9 @@ fn tip_tree(
 #[test]
 fn refined_tip_units_match_the_decoder_in_a_zooming_frame() {
     let mut config = config(192, 128, BitDepth::Eight, 9, 110);
-    config.preset_overrides = vec![("tip_refinemv".into(), "true".into())];
+    config
+        .preset_overrides
+        .extend([("tip_refinemv".into(), "true".into())]);
     let leaves = each_case(0..2, |seed| {
         let (units, expected, coverage) =
             super::inter_stream_of(&config, 0x71F + seed, zooming_frame, tip_tree);
@@ -1175,15 +1185,21 @@ fn tip_hole_fill_choose_matches_lower_sse_and_keeps_off_on_ties() {
             let probe = plan
                 .header(
                     &coder.sequence,
-                    &coder.references,
+                    &coder.state.references,
                     180,
                     &FrameFilterParams::default(),
                     tools,
                 )
                 .unwrap();
-            let expected_fill = if coder.references.tip_pair_available(&probe) {
+            let expected_fill = if coder.state.references.tip_pair_available(&probe) {
                 let (sse_off, sse_on) = crate::tip_frame::tip_hole_fill_sse(
-                    &coder, &source, &plan, 180, &tools, &probe, 0,
+                    (&coder, &coder.state),
+                    &source,
+                    &plan,
+                    180,
+                    &tools,
+                    &probe,
+                    0,
                 )
                 .unwrap();
                 if sse_on < sse_off {
@@ -1195,7 +1211,9 @@ fn tip_hole_fill_choose_matches_lower_sse_and_keeps_off_on_ties() {
             } else {
                 None
             };
-            let mut coded = coder.code_frame(&source, &plan, 180, &[]).unwrap();
+            let mut coded = coder
+                .code_frame(&coder.state, &source, &plan, 180, &[])
+                .unwrap();
             if let Some(want) = expected_fill {
                 let inter = coded.reference.as_ref().unwrap().0.inter.as_ref().unwrap();
                 assert_eq!(inter.allow_tip_hole_fill, Some(want));
@@ -1229,15 +1247,15 @@ fn tip_hole_fill_choose_matches_lower_sse_and_keeps_off_on_ties() {
     let probe = middle
         .header(
             &tie_coder.sequence,
-            &tie_coder.references,
+            &tie_coder.state.references,
             180,
             &FrameFilterParams::default(),
             tools,
         )
         .unwrap();
-    assert!(tie_coder.references.tip_pair_available(&probe));
+    assert!(tie_coder.state.references.tip_pair_available(&probe));
     let (sse_off, sse_on) = crate::tip_frame::tip_hole_fill_sse(
-        &tie_coder,
+        (&tie_coder, &tie_coder.state),
         &static_frame,
         &middle,
         180,
@@ -1248,7 +1266,7 @@ fn tip_hole_fill_choose_matches_lower_sse_and_keeps_off_on_ties() {
     .unwrap();
     assert_eq!(sse_off, sse_on, "static frame should tie");
     let chosen = crate::tip_frame::choose_tip_hole_fill(
-        &tie_coder,
+        (&tie_coder, &tie_coder.state),
         &static_frame,
         &middle,
         180,

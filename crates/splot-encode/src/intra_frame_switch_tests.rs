@@ -144,17 +144,18 @@ fn switch_frames_combine_with_open_loop_keys() {
 
 /// `switch_type` needs `switch_frames > 0`; a RAS frame needs
 /// `long_term_id_bits > 0`, so it cannot combine with open-loop key frames,
-/// and a keyint of at most 256 (§ 7.4.5). A restricted switch frame needs
+/// and a keyint of at most 65536 (§ 7.4.5). A restricted switch frame needs
 /// neither.
 #[test]
 fn switch_types_refuse_what_they_cannot_code() {
     let validates = |overrides: &[(&str, &str)], keyint: u32| {
         let mut config = config(72, 40, BitDepth::Eight, 6, 150);
         config.keyint = core::num::NonZeroU32::new(keyint).unwrap();
-        config.preset_overrides = overrides
-            .iter()
-            .map(|&(name, value)| (name.to_owned(), value.to_owned()))
-            .collect();
+        config.preset_overrides.extend(
+            overrides
+                .iter()
+                .map(|&(name, value)| (name.to_owned(), value.to_owned())),
+        );
         config.validate().is_ok()
     };
     let ras = [
@@ -162,6 +163,17 @@ fn switch_types_refuse_what_they_cannot_code() {
         ("switch_type", "1"),
         ("long_term_id_bits", "3"),
     ];
+    for (slots, valid) in [("4", false), ("5", true)] {
+        let mut overrides = ras.to_vec();
+        overrides.extend([
+            ("mini_gop_size", "12"),
+            ("bitrate_mini_gop_size", "12"),
+            ("lookahead_frames", "13"),
+            ("implicit_output", "true"),
+            ("num_ref_frames", slots),
+        ]);
+        assert_eq!(validates(&overrides, 36), valid);
+    }
     assert!(validates(&ras, 256));
     assert!(validates(&ras, 300));
     assert!(validates(&ras, 65536));
@@ -194,7 +206,9 @@ fn planned_stream(
     count: usize,
     frame: impl Fn(&Config, u32) -> SourceFrame,
 ) -> (Vec<Vec<u8>>, Vec<u8>, Vec<PlannedFrame>) {
-    let preset = config.override_preset(config.preset.params()).unwrap();
+    let preset = config
+        .override_preset(crate::test_support::tool_row(config.preset.get()))
+        .unwrap();
     let qp = match config.rate_control {
         RateControlMode::ConstantQp { qp } => qp,
         _ => 150,
@@ -212,10 +226,12 @@ fn planned_stream(
                 GopStep::Code(plan) => {
                     coder.start_wave(&plan).unwrap();
                     let source = frame(config, plan.display_index as u32);
-                    let mut coded = coder.code_frame(&source, &plan, qp, &[]).unwrap();
+                    let mut coded = coder
+                        .code_frame(&coder.state, &source, &plan, qp, &[])
+                        .unwrap();
                     let core = coded.reference.as_ref().unwrap().0.clone();
                     coder.commit(&mut coded).unwrap();
-                    let view = coder.references.header_view();
+                    let view = coder.state.references.header_view();
                     let valid: Vec<bool> = (0..view.active_len())
                         .map(|i| view.valid_facts(i).is_some())
                         .collect();

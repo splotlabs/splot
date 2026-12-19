@@ -226,14 +226,11 @@ pub_structs! {
     }
 }
 
-#[cfg(feature = "block-evidence")]
 pub(crate) struct OrdinaryTransformCoefficients {
     pub(crate) quant_end: usize,
+    #[cfg(feature = "block-evidence")]
     pub(crate) dc_parity_hidden: bool,
 }
-
-#[cfg(not(feature = "block-evidence"))]
-pub(crate) type OrdinaryTransformCoefficients = usize;
 
 pub(crate) fn decode_ordinary_transform_block(
     state: &mut TileCoeffContextState,
@@ -354,8 +351,8 @@ fn run<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
             left_dc,
             x4: lines.x4,
             y4: lines.y4,
-            w4: lines.w4,
-            h4: lines.h4,
+            w4: usize::from(tx.w4),
+            h4: usize::from(tx.h4),
         },
         lossless: input.lossless,
     };
@@ -409,14 +406,11 @@ fn run<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
         summary.state.cul_level(),
         summary.state.dc_category(),
     );
-    #[cfg(feature = "block-evidence")]
-    let quant_end = OrdinaryTransformCoefficients {
+    Ok(OrdinaryTransformCoefficients {
         quant_end: summary.quant_end,
+        #[cfg(feature = "block-evidence")]
         dc_parity_hidden: facts.is_hidden,
-    };
-    #[cfg(not(feature = "block-evidence"))]
-    let quant_end = summary.quant_end;
-    Ok(quant_end)
+    })
 }
 
 #[expect(clippy::inline_always, reason = "measured: per-block symbol read")]
@@ -445,12 +439,13 @@ fn read_eob_base<const LUMA: bool>(
             (false, false) => EntropySyntax::new("coeff_base_eob_uv", "ctx", [ctx as u16, 0, 0]),
         });
     }
-    match (LUMA, lf) {
-        (true, true) => symbols.read_trusted(row_at(rows.base_lf_eob(), ctx)),
-        (true, false) => symbols.read_trusted(row_at(rows.base_eob(), ctx)),
-        (false, true) => symbols.read_trusted(row_at(rows.cdf.coeff_base_lf_eob_uv(), ctx)),
-        (false, false) => symbols.read_trusted(row_at(rows.cdf.coeff_base_eob_uv(), ctx)),
-    }
+    let level = match (LUMA, lf) {
+        (true, true) => read_row(symbols, row_at(rows.base_lf_eob(), ctx)),
+        (true, false) => read_row(symbols, row_at(rows.base_eob(), ctx)),
+        (false, true) => read_row(symbols, row_at(rows.cdf.coeff_base_lf_eob_uv(), ctx)),
+        (false, false) => read_row(symbols, row_at(rows.cdf.coeff_base_eob_uv(), ctx)),
+    };
+    level as u32
 }
 
 #[expect(clippy::inline_always, reason = "measured: per-coefficient index")]
@@ -839,14 +834,14 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
         levels[grid] = 0;
         let pos = entry_pos(scan_entry);
         let (level, tcq_q0) = ((word >> 16) & 0xff, word >> Q0_BIT != 0);
-        let entry = CoeffScanEntry::new(scan_index, pos, pos >> wl, pos & col_mask);
         let axis_cdf = LUMA
             && match CLASS {
-                1 => entry.col() == 0,
-                2 => entry.row() == 0,
+                1 => (pos & col_mask) == 0,
+                2 => (pos >> wl) == 0,
                 _ => false,
             };
         let sign = if axis_cdf {
+            let entry = CoeffScanEntry::new(scan_index, pos, pos >> wl, pos & col_mask);
             let source = derive_coeff_sign_source(entry, level, sign_config);
             symbols.end_bypass_run(run);
             let sign = read_preflighted_nonzero_coeff_sign(cdfs, symbols, source)?;

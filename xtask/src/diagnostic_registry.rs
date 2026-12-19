@@ -9,13 +9,15 @@ use std::path::Path;
 use anyhow::{Context as _, Result, bail};
 
 use crate::comment_density::is_generated_source;
-use crate::feature_status::is_diagnostic_id;
 use crate::util::{
     collect_files, display_path, extract_marker_region, extract_rust_strings, fail_if_nonempty,
-    read_text,
+    is_scoped_diagnostic_id, read_text,
 };
 
-const DOC: &str = "docs/DIAGNOSTICS.md";
+pub(crate) const DOC: &str = "docs/DIAGNOSTICS.md";
+pub(crate) const VALIDATOR_BEGIN: &str = "<!-- validator-diagnostics-registry:begin -->";
+pub(crate) const VALIDATOR_END: &str = "<!-- validator-diagnostics-registry:end -->";
+
 type Reg = (
     &'static str,
     &'static [&'static str],
@@ -28,8 +30,8 @@ const REGISTRIES: &[Reg] = &[
     (
         "validator",
         &["crates/splot-validate/src"],
-        "<!-- validator-diagnostics-registry:begin -->",
-        "<!-- validator-diagnostics-registry:end -->",
+        VALIDATOR_BEGIN,
+        VALIDATOR_END,
         None,
         true,
     ),
@@ -122,7 +124,7 @@ fn is_standalone_test(src_root: &Path, path: &Path) -> bool {
 }
 
 fn accepts(r: &Reg, s: &str, origin: &str) -> Result<bool> {
-    if !(is_diagnostic_id(s) && s.matches('/').count() == 1) {
+    if !is_scoped_diagnostic_id(s) {
         return Ok(false);
     }
     if let Some(p) = r.4
@@ -136,43 +138,35 @@ fn accepts(r: &Reg, s: &str, origin: &str) -> Result<bool> {
     Ok(true)
 }
 
-pub(crate) fn strip_test_modules(text: &str) -> &str {
-    let mut off = 0;
-    let lines: Vec<_> = text
-        .split_inclusive('\n')
-        .map(|l| {
-            let s = off;
-            off += l.len();
-            (s, l)
-        })
-        .collect();
-    for (i, &(offset, line)) in lines.iter().enumerate() {
-        if line.trim() != "#[cfg(test)]" {
-            continue;
-        }
-        for &(_, next) in &lines[i + 1..] {
-            let t = next.trim();
-            if t.is_empty() || t.starts_with("#[") {
-                continue;
+fn strip_test_modules(text: &str) -> &str {
+    let (mut off, mut pending) = (0usize, None::<usize>);
+    for line in text.split_inclusive('\n') {
+        let t = line.trim();
+        if let Some(start) = pending {
+            if !t.is_empty() && !t.starts_with("#[") {
+                if (t.starts_with("mod ") || t.starts_with("pub mod ")) && !t.ends_with(';') {
+                    return &text[..start];
+                }
+                pending = None;
             }
-            if (t.starts_with("mod ") || t.starts_with("pub mod ")) && !t.ends_with(';') {
-                return &text[..offset];
-            }
-            break;
+        } else if t == "#[cfg(test)]" {
+            pending = Some(off);
         }
+        off += line.len();
     }
     text
 }
 
 fn backtick_ids_for(r: &Reg, mut rest: &str) -> Result<BTreeSet<String>> {
     let mut ids = BTreeSet::new();
-    while let Some(open) = rest.find('`') {
-        let after = &rest[open + 1..];
-        let Some(close) = after.find('`') else { break };
-        if accepts(r, &after[..close], DOC)? {
-            ids.insert(after[..close].to_owned());
+    while let Some((_, after)) = rest.split_once('`') {
+        let Some((id, tail)) = after.split_once('`') else {
+            break;
+        };
+        if accepts(r, id, DOC)? {
+            ids.insert(id.to_owned());
         }
-        rest = &after[close + 1..];
+        rest = tail;
     }
     Ok(ids)
 }

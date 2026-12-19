@@ -215,7 +215,6 @@ fn exercise_strips(
         if extra {
             exercise_sinks(
                 case,
-                pixels,
                 preds,
                 (info.variant, info.isa),
                 |op| format!("subpel.{op}.strips.neon.{}", info.variant),
@@ -230,7 +229,6 @@ fn exercise_strips(
 
 fn exercise_sinks(
     case: &MotionCase<'_>,
-    pixels: &[u16],
     preds: &[i32],
     (var, isa): (&str, &str),
     imp: impl Fn(&str) -> String,
@@ -241,17 +239,15 @@ fn exercise_sinks(
     let pred0: Vec<_> = preds.iter().rev().copied().collect();
     let pred0_n: Vec<_> = pred0.iter().map(narrow).collect();
     let avg = case.compound_pixels([&pred0, preds]);
-    let with_p0 = |hash: u64| MotionCase {
+    let nar = MotionCase {
         signature: fingerprint(
             case.signature
                 .to_le_bytes()
                 .into_iter()
-                .chain(hash.to_le_bytes()),
+                .chain(fingerprint(pred0_n.iter().flat_map(|v| v.to_le_bytes())).to_le_bytes()),
         ),
         ..*case
     };
-    let wide = with_p0(fingerprint(pred0.iter().flat_map(|v| v.to_le_bytes())));
-    let nar = with_p0(fingerprint(pred0_n.iter().flat_map(|v| v.to_le_bytes())));
     macro_rules! sc {
         ($fx:expr, $nm:literal, $exp:expr, |$out:ident| $sk:expr) => {
             $fx.measure(
@@ -265,32 +261,10 @@ fn exercise_sinks(
     }
     sc!(
         case,
-        "word-put",
-        guarded(bw, bh, stride, u16::MAX, pixels.iter().copied()),
-        |output| Sink::PutWide {
-            output,
-            stride,
-            max: 255
-        }
-    );
-    sc!(
-        case,
-        "wide-prep",
-        guarded(bw, bh, stride, i32::MIN, preds.iter().copied()),
-        |output| Sink::Prep { output, stride }
-    );
-    sc!(
-        case,
         "narrow-prep",
         guarded(bw, bh, stride, i16::MIN, preds.iter().map(narrow)),
         |output| Sink::PrepNarrow { output, stride }
     );
-    sc!(wide, "wide-average", avg, |output| Sink::Average {
-        pred0: &pred0,
-        forward: FORWARD,
-        output,
-        stride
-    });
     sc!(nar, "narrow-average", avg, |output| Sink::AverageNarrow {
         pred0: &pred0_n,
         forward: FORWARD,
@@ -350,14 +324,13 @@ fn exercise_compound<const CELL: bool>(
             },
         );
     });
-    let cells = [(
-        [0, 0],
-        [([px, py], BOUNDS), ([px + case.second_x, py], BOUNDS)],
-    )];
+    let placements = [px, px + case.second_x].map(|x| ([x, py], BOUNDS));
+    let cells = [([0, 0], placements)];
     let prog = neon::Program {
         planes: [None, None],
         geometry: [GEOMETRY; 2],
         filter: usize::from(InterpolationFilter::EightTap.pass_index(bw as u32)),
+        frame: None,
         cells: &cells,
         forward: FORWARD,
     };

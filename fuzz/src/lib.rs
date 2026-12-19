@@ -138,25 +138,23 @@ pub mod recon {
     pub fn sample<T: ReconSample>(input: &mut FuzzInput<'_>, bd: BitDepth) -> Option<T> {
         T::try_from_u16(sample_u16(input, bd)).ok()
     }
+    fn try_collect<T>(n: usize, mut f: impl FnMut(usize) -> Option<T>) -> Option<Vec<T>> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(n).ok()?;
+        for k in 0..n {
+            out.push(f(k)?);
+        }
+        Some(out)
+    }
     pub fn samples<T: ReconSample>(
         i: &mut FuzzInput<'_>,
         n: usize,
         bd: BitDepth,
     ) -> Option<Vec<T>> {
-        let mut out = Vec::new();
-        out.try_reserve_exact(n).ok()?;
-        for _ in 0..n {
-            out.push(sample::<T>(i, bd)?);
-        }
-        Some(out)
+        try_collect(n, |_| sample(i, bd))
     }
     pub fn samples_from_u16<T: ReconSample>(src: &[u16]) -> Option<Vec<T>> {
-        let mut out = Vec::new();
-        out.try_reserve_exact(src.len()).ok()?;
-        for &s in src {
-            out.push(T::try_from_u16(s).ok()?);
-        }
-        Some(out)
+        try_collect(src.len(), |k| T::try_from_u16(src[k]).ok())
     }
 
     pub struct PlaneModel {
@@ -288,16 +286,19 @@ pub mod recon {
                 self.y.visible,
             )
             .ok()?;
-            let y = self.y.build::<T>(self.bd, pad_var)?;
-            let u = match self.u.as_ref() {
-                Some(p) => Some(p.build::<T>(self.bd, pad_var)?),
-                None => None,
+            let build_opt = |p: &Option<PlaneModel>| {
+                p.as_ref()
+                    .map_or(Some(None), |m| m.build::<T>(self.bd, pad_var).map(Some))
             };
-            let v = match self.v.as_ref() {
-                Some(p) => Some(p.build::<T>(self.bd, pad_var)?),
-                None => None,
-            };
-            DecodedFrame::try_new(info, FramePlanes::new(y, u, v)).ok()
+            DecodedFrame::try_new(
+                info,
+                FramePlanes::new(
+                    self.y.build::<T>(self.bd, pad_var)?,
+                    build_opt(&self.u)?,
+                    build_opt(&self.v)?,
+                ),
+            )
+            .ok()
         }
     }
 }

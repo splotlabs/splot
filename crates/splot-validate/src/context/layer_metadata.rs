@@ -4,54 +4,11 @@
 //! Layer metadata evidence from AV2 § 6.14 and § 7.3.8.11.
 
 use super::*;
-use splot_core::obu::{ParsedObu, PayloadStatus};
-
-/// Effective content interpretation for one embedded layer at a completed TU.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum EffectiveContentInterpretation<'a> {
-    /// The observed stream does not establish the layer's state.
-    Unavailable,
-    /// The layer uses the AV2 unspecified defaults.
-    Unspecified {
-        /// Header offset of the CLK or OLK that initialized this state.
-        reset: ByteOffset,
-        /// The source layers in order from the nearest source to the layer whose defaults were initialized.
-        inherited_from: &'a [EmbeddedLayerId],
-    },
-    /// A CI OBU established the layer's parameters directly or by inheritance.
-    Signaled {
-        /// Header offset of the CLK or OLK that initialized this state.
-        reset: ByteOffset,
-        /// Header offset of the CI OBU that supplied the parameters.
-        origin: ByteOffset,
-        /// The source layers in order from the nearest source to the origin.
-        inherited_from: &'a [EmbeddedLayerId],
-        /// Header offset of the activated sequence header.
-        sequence_header: Option<ByteOffset>,
-        /// The parsed syntax of the source CI OBU.
-        content: &'a ContentInterpretation,
-    },
-}
-
-#[derive(Debug)]
-enum CiLayer {
-    Unavailable,
-    Unspecified(Vec<MId>),
-    Signaled(Off, Vec<MId>, ContentInterpretation),
-}
-
-type CiEpoch = (Off, Option<Off>, Vec<CiLayer>);
-type Rap = (Off, Option<Off>, MId, MLayerPresenceMap);
+use splot_parser::EffectiveContentInterpretation;
 
 /// Tracks effective CI from ordered AV2 OBU envelopes for one stream.
 pub struct LayerMetadataTracker {
-    hls: HlsAvailabilityStore,
-    options: ValidationOptions,
-    active_ci: BTreeMap<XId, CiEpoch>,
-    pending_ci: BTreeMap<(XId, MId), CiLayer>,
-    pending_rap: BTreeMap<XId, Option<Rap>>,
-    seen_frames: XLayerSet,
+    parser: Parser,
     tu_index: u64,
     pending: bool,
 }
@@ -59,18 +16,17 @@ pub struct LayerMetadataTracker {
 impl LayerMetadataTracker {
     /// Creates an empty tracker with the supplied external HLS options.
     #[must_use]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "keeps the published signature"
+    )]
     pub fn new(options: ValidationOptions) -> Self {
-        let mut hls = HlsAvailabilityStore::default();
-        if let ExternalHlsMode::Objects(objs) = &options.external_hls {
-            hls.load_sequences(objs);
+        let mut parser = external_parser(&options);
+        if options.has_external_hls() {
+            parser.expect_external_configuration();
         }
         Self {
-            hls,
-            options,
-            active_ci: BTreeMap::new(),
-            pending_ci: BTreeMap::new(),
-            pending_rap: BTreeMap::new(),
-            seen_frames: XLayerSet::default(),
+            parser,
             tu_index: 0,
             pending: false,
         }
@@ -78,109 +34,21 @@ impl LayerMetadataTracker {
 
     /// Observes an OBU, returning the completed TU index when a global temporal delimiter closes a pending TU (`None` otherwise).
     pub fn observe(&mut self, obu: &ObuEnvelope<'_>) -> Option<u64> {
-        let (x, ty) = (obu.header.extended_layer_id, obu.header.obu_type);
-        if ty == ObuType::TemporalDelimiter && x.is_global() {
-            let done = self.finish();
-            self.tu_index = self.tu_index.saturating_add(1);
-            return done;
-        }
-        self.pending = true;
-        if x.get() >= 31 || obu.header.embedded_layer_id.get() >= 8 {
+        self.parser.observe(obu);
+        let header = &obu.header;
+        if header.obu_type != ObuType::TemporalDelimiter || !header.extended_layer_id.is_global() {
+            self.pending = true;
             return None;
         }
-        match ty {
-            ObuType::SequenceHeader if sequence_header_can_activate(obu) => {
-                if let Ok(PayloadStatus::Parsed(ParsedObu::SequenceHeader(h))) =
-                    obu.payload_status()
-                {
-                    let id = h.general.seq_header_id;
-                    self.hls.layer_mut(x).sequences[usize::from(id.get())] =
-                        Some(Box::new(StoredSequenceHeader {
-                            header: *h,
-                            offset: Some(obu.offset),
-                            fingerprint: payload_fingerprint(obu.payload),
-                        }));
-                }
-            }
-            ObuType::MultiFrameHeader => {
-                if let Ok(PayloadStatus::Parsed(ParsedObu::MultiFrameHeader(mfh))) =
-                    obu.payload_status()
-                {
-                    self.hls.layer_mut(x).mfh.save_from_obu(obu, &mfh);
-                }
-            }
-            ObuType::ContentInterpretation => self.observe_ci(obu),
-            _ if is_frame_bearing(ty) => {
-                let first = self.seen_frames.insert(x);
-                if matches!(ty, ObuType::ClosedLoopKey | ObuType::OpenLoopKey) {
-                    self.observe_rap(obu, first);
-                }
-            }
-            _ => {}
-        }
-        None
-    }
-
-    fn observe_ci(&mut self, obu: &Env<'_>) {
-        let key = (obu.header.extended_layer_id, obu.header.embedded_layer_id);
-        if let Ok(PayloadStatus::Parsed(ParsedObu::ContentInterpretation(c))) = obu.payload_status()
-        {
-            match self.pending_ci.entry(key) {
-                Entry::Vacant(e) => {
-                    e.insert(CiLayer::Signaled(obu.offset, Vec::new(), c));
-                }
-                Entry::Occupied(mut e) if matches!(e.get(), CiLayer::Signaled(_, _, v) if v.information_differs(&c)) =>
-                {
-                    e.insert(CiLayer::Unavailable);
-                }
-                Entry::Occupied(_) => {}
-            }
-        } else {
-            self.pending_ci.insert(key, CiLayer::Unavailable);
-        }
-    }
-
-    fn observe_rap(&mut self, obu: &Env<'_>, first: bool) {
-        let mut r = BitReader::new(obu.payload, obu.payload_offset());
-        let p = parse_tile_group_prefix(&mut r, obu.header.obu_type, Some(first));
-        if p.as_ref().is_ok_and(|g| !g.is_first_tile_group) {
-            return;
-        }
-        let rap = p.ok().and_then(|g| g.frame_header).and_then(|fp| {
-            let mut rep = Rep::new();
-            let id = self
-                .hls
-                .resolve_frame_header_reference(&fp, obu, &self.options, &mut rep)?;
-            let seq = rep
-                .is_conformant()
-                .then(|| self.hls.sequence(obu.header.extended_layer_id, id))
-                .flatten()?;
-            Some((
-                obu.offset,
-                seq.offset,
-                seq.header.general.max_mlayer_id,
-                seq.header.general.mlayer_dependency_map.presence_map(),
-            ))
-        });
-        self.pending_rap.insert(obu.header.extended_layer_id, rap);
+        let done = core::mem::take(&mut self.pending).then_some(self.tu_index);
+        self.tu_index = self.tu_index.saturating_add(1);
+        done
     }
 
     /// Completes the last pending TU at clean end of input.
     pub fn finish(&mut self) -> Option<u64> {
-        if !core::mem::take(&mut self.pending) {
-            return None;
-        }
-        for (x, rap) in core::mem::take(&mut self.pending_rap) {
-            if let Some(rap) = rap {
-                let ep = self.resolve_ci(x, rap);
-                self.active_ci.insert(x, ep);
-            } else {
-                self.active_ci.remove(&x);
-            }
-        }
-        self.pending_ci.clear();
-        self.seen_frames.clear();
-        Some(self.tu_index)
+        self.parser.end_temporal_unit();
+        core::mem::take(&mut self.pending).then_some(self.tu_index)
     }
 
     /// Returns CI evidence at the last completed temporal unit.
@@ -190,55 +58,7 @@ impl LayerMetadataTracker {
         xlayer: ExtendedLayerId,
         mlayer: EmbeddedLayerId,
     ) -> EffectiveContentInterpretation<'_> {
-        let Some((reset, seq_off, layers)) = self.active_ci.get(&xlayer) else {
-            return EffectiveContentInterpretation::Unavailable;
-        };
-        match layers.get(usize::from(mlayer.get())) {
-            Some(CiLayer::Signaled(origin, chain, content)) => {
-                EffectiveContentInterpretation::Signaled {
-                    reset: *reset,
-                    origin: *origin,
-                    inherited_from: chain,
-                    sequence_header: *seq_off,
-                    content,
-                }
-            }
-            Some(CiLayer::Unspecified(chain)) => EffectiveContentInterpretation::Unspecified {
-                reset: *reset,
-                inherited_from: chain,
-            },
-            Some(CiLayer::Unavailable) | None => EffectiveContentInterpretation::Unavailable,
-        }
-    }
-
-    fn resolve_ci(&mut self, x: XId, (reset, seq_off, max_m, pres): Rap) -> CiEpoch {
-        let decl =
-            core::array::from_fn(|i| self.pending_ci.contains_key(&(x, MId::from_bits(i as u8))));
-        let mut layers = Vec::new();
-        for (i, src) in pres
-            .content_interpretation_sources(decl)
-            .into_iter()
-            .enumerate()
-            .take(usize::from(max_m.get()) + 1)
-        {
-            let val = if let Some(d) = self.pending_ci.remove(&(x, MId::from_bits(i as u8))) {
-                d
-            } else if matches!(self.options.external_hls, ExternalHlsMode::Provided(_)) {
-                CiLayer::Unavailable
-            } else if let Some(s) = src {
-                let prepend =
-                    |chain: &[MId]| core::iter::once(s).chain(chain.iter().copied()).collect();
-                match &layers[usize::from(s.get())] {
-                    CiLayer::Signaled(o, chain, c) => CiLayer::Signaled(*o, prepend(chain), *c),
-                    CiLayer::Unavailable => CiLayer::Unavailable,
-                    CiLayer::Unspecified(chain) => CiLayer::Unspecified(prepend(chain)),
-                }
-            } else {
-                CiLayer::Unspecified(Vec::new())
-            };
-            layers.push(val);
-        }
-        (reset, seq_off, layers)
+        self.parser.content_interpretation(xlayer, mlayer)
     }
 }
 

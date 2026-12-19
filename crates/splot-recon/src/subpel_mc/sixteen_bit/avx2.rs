@@ -36,12 +36,13 @@ macro_rules! specialize {
 macro_rules! specialize_pairs {
     ($four:expr, $h:expr, $v:expr, $f:ident $args:tt) => {
         specialize_pairs!(@ $four, $h, $v, $f $args,
+            [1 1, 1 2, 1 3, 1 4, 2 1, 2 2, 2 3, 2 4],
             [1 1, 1 2, 1 3, 1 4, 2 1, 2 2, 2 3, 2 4, 3 1, 3 2, 3 3, 3 4, 4 1, 4 2, 4 3, 4 4])
     };
-    (@ $four:expr, $h:expr, $v:expr, $f:ident $args:tt, [$($hh:literal $vv:literal),*]) => {
+    (@ $four:expr, $h:expr, $v:expr, $f:ident $args:tt, [$($h4:literal $v4:literal),*], [$($h8:literal $v8:literal),*]) => {
         match ($four, $h.min(4), $v.min(4)) {
-            $((true, $hh, $vv) => $f::<4, $hh, $vv, _> $args,)*
-            $((false, $hh, $vv) => $f::<8, $hh, $vv, _> $args,)*
+            $((true, $h4, $v4) => $f::<4, $h4, $v4, _> $args,)*
+            $((false, $h8, $v8) => $f::<8, $h8, $v8, _> $args,)*
             _ => {}
         }
     };
@@ -110,7 +111,14 @@ fn shapes<O: WordOut>(t: Avx2, block: &Block<'_, u16>, out: &mut O, max: u16) {
         return;
     }
     match (block.horizontal, block.vertical) {
-        (Some(taps), None) => specialize!(four, taps.count, horizontal(t, block, taps, out, max)),
+        (Some(taps), None) => match (four, taps.count) {
+            (true, 1) => horizontal::<4, 1, _>(t, block, taps, out, max),
+            (true, _) => horizontal::<4, 2, _>(t, block, taps, out, max),
+            (false, 1) => horizontal::<8, 1, _>(t, block, taps, out, max),
+            (false, 2) => horizontal::<8, 2, _>(t, block, taps, out, max),
+            (false, 3) => horizontal::<8, 3, _>(t, block, taps, out, max),
+            (false, _) => horizontal::<8, 4, _>(t, block, taps, out, max),
+        },
         (None, Some(taps)) => specialize!(four, taps.count, vertical(t, block, taps, out, max)),
         (Some(h_taps), Some(v_taps)) => specialize_pairs!(
             four,
@@ -310,12 +318,7 @@ fn pair_sums<const P: usize>(
     weights: &[__m256i; 4],
 ) -> Option<__m256i> {
     let low = _mm256_set_m128i(load8(t, b, 0)?, load8(t, a, 0)?);
-    let high = if P > 2 {
-        _mm256_set_m128i(load8(t, b, 4)?, load8(t, a, 4)?)
-    } else {
-        low
-    };
-    Some(pairs_of::<P>(t, (low, high), weights))
+    Some(pairs_of::<P>(t, (low, low), weights))
 }
 
 #[inline]

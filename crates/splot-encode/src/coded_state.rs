@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+//! What a frame reads of the frames coded before it.
+
+use std::sync::Arc;
+
+use splot_core::headers::frame::FrameHeaderCore;
+use splot_core::types::{EmbeddedLayerId, TemporalLayerId};
+
+use crate::encoder::CodedFrame;
+use crate::encoder_syntax::{EncoderReferences, IntraTileSyntax, PartitionNode};
+use crate::error::{Error, Result, coding};
+use crate::tile_writer::{PartitionTree, TileWriterError};
+
+/// The references of a frame. A frame that refreshes a slot makes the state
+/// that the frames after it code against.
+pub(crate) struct CodedState {
+    pub(crate) references: EncoderReferences,
+    /// The intra superblocks of the frame in each reference slot.
+    pub(crate) slot_intra: [Option<Arc<IntraCells>>; 16],
+}
+
+/// The header and the layers of a frame that a [`CodedState`] stores.
+pub(crate) type StoredFrame = (FrameHeaderCore, (EmbeddedLayerId, TemporalLayerId));
+
+impl CodedState {
+    pub(crate) fn new(references: EncoderReferences) -> Self {
+        Self {
+            references,
+            slot_intra: Default::default(),
+        }
+    }
+
+    /// Stores `frame`, which coded against `self`, in the slots it refreshes.
+    pub(crate) fn store(&mut self, frame: &mut CodedFrame) -> Result<StoredFrame> {
+        let (core, recon, initial, cdfs, ccso_blocks, layers) =
+            frame.reference.take().ok_or(Error::Unsupported {
+                what: "a frame committed twice",
+            })?;
+        let refreshed = core.refresh_frame_flags.unwrap_or(u32::MAX);
+        for (slot, intra) in self.slot_intra.iter_mut().enumerate() {
+            if refreshed >> slot & 1 == 1 {
+                intra.clone_from(&frame.intra_cells);
+            }
+        }
+        self.references
+            .update(&core, recon, &initial, &cdfs, &ccso_blocks, layers)
+            .map_err(coding("reference update"))?;
+        Ok((core, layers))
+    }
+
+    /// [`Self::store`] into a new state, while other frames read `self`.
+    pub(crate) fn after(&self, frame: &mut CodedFrame) -> Result<(Self, StoredFrame)> {
+        let mut next = Self {
+            references: self.references.fork().map_err(coding("reference fork"))?,
+            slot_intra: self.slot_intra.clone(),
+        };
+        let stored = next.store(frame)?;
+        Ok((next, stored))
+    }
+}
+
+/// One flag per 8x8 luma cell of a frame, in raster order: whether an
+/// intra leaf covers it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IntraCells {
+    /// Cells per row.
+    pub(crate) cols: usize,
+    /// Cell rows.
+    pub(crate) rows: usize,
+    /// Whether an intra leaf covers each cell.
+    flags: Vec<bool>,
+    /// Frames since the chain of primary references last searched intra in
+    /// every leaf: `0` for a frame that skipped no intra search.
+    pub(crate) age: u8,
+}
+
+impl IntraCells {
+    /// The cells of a `width x height` luma frame that the luma rectangles
+    /// `intra` cover, `age` frames after a full intra search.
+    pub(crate) fn new(
+        (width, height): (usize, usize),
+        intra: impl IntoIterator<Item = (usize, usize, usize, usize)>,
+        age: u8,
+    ) -> Self {
+        let (cols, rows) = (width.div_ceil(8), height.div_ceil(8));
+        let mut cells = Self {
+            cols,
+            rows,
+            flags: vec![false; cols * rows],
+            age,
+        };
+        for rect in intra {
+            let (columns, rows) = cells.span(rect, 0);
+            for row in rows {
+                for col in columns.clone() {
+                    cells.flags[row * cols + col] = true;
+                }
+            }
+        }
+        cells
+    }
+
+    /// The cell columns and rows of the luma rectangle `(x, y, w, h)` grown
+    /// by `margin` cells, inside the frame.
+    fn span(
+        &self,
+        (x, y, w, h): (usize, usize, usize, usize),
+        margin: usize,
+    ) -> (core::ops::Range<usize>, core::ops::Range<usize>) {
+        (
+            (x / 8).saturating_sub(margin)..((x + w).div_ceil(8) + margin).min(self.cols),
+            (y / 8).saturating_sub(margin)..((y + h).div_ceil(8) + margin).min(self.rows),
+        )
+    }
+
+    /// Whether an intra leaf covers a cell of the luma rectangle `rect`
+    /// grown by `margin` cells.
+    pub(crate) fn near(&self, rect: (usize, usize, usize, usize), margin: u8) -> bool {
+        let (cols, rows) = self.span(rect, usize::from(margin));
+        rows.into_iter()
+            .any(|row| cols.clone().any(|col| self.flags[row * self.cols + col]))
+    }
+}
+
+/// Appends to `out` the luma rectangle of each intra leaf of `tree` at
+/// `node` (the luma tree of an SDP node).
+pub(crate) fn intra_leaves(
+    syntax: &IntraTileSyntax,
+    node: PartitionNode,
+    tree: &PartitionTree,
+    out: &mut Vec<(usize, usize, usize, usize)>,
+) -> core::result::Result<(), TileWriterError> {
+    if !syntax.in_frame(node) {
+        return Ok(());
+    }
+    match (tree, syntax.sdp_roots(node)) {
+        (PartitionTree::Sdp { luma, .. }, Some((root, _))) => intra_leaves(syntax, root, luma, out),
+        (PartitionTree::Sdp { .. }, None) => {
+            Err(TileWriterError::Shape("SDP tree at a shared node"))
+        }
+        (PartitionTree::Split { kind, children }, _) => {
+            for (child, tree) in syntax.children(node, *kind)?.into_iter().zip(children) {
+                intra_leaves(syntax, child, tree, out)?;
+            }
+            Ok(())
+        }
+        (PartitionTree::Region { .. }, _) => {
+            let (w, h) = node.dimensions()?;
+            out.push((node.col4() * 4, node.row4() * 4, w, h));
+            Ok(())
+        }
+        (PartitionTree::Leaf(choice), _) => {
+            if choice.inter.is_none() {
+                let (w, h) = node.dimensions()?;
+                out.push((node.col4() * 4, node.row4() * 4, w, h));
+            }
+            Ok(())
+        }
+    }
+}

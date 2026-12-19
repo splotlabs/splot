@@ -43,9 +43,9 @@ impl<'a, T: ReconSample> CheckedRows<'a, T> {
     pub(crate) fn for_depth(self, bit_depth: BitDepth) -> Result<&'a [&'a [T]]> {
         (self.bit_depth == bit_depth)
             .then_some(self.rows)
-            .ok_or(ReconError::InvalidParameter {
-                context: "checked rows bit depth differs from the filter bit depth",
-            })
+            .ok_or(crate::error::param_err(
+                "checked rows bit depth differs from the filter bit depth",
+            ))
     }
 }
 
@@ -80,13 +80,13 @@ fn u16_peak_exceeds<S: Simd>(simd: S, samples: &[u16], max: u16) -> bool {
         .last_chunk::<16>()
         .copied()
         .unwrap_or_else(|| overlapped(samples));
-    let peak = samples
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .fold(u16x16::from_slice(simd, &tail), |p, c| {
-            p.max(u16x16::from_slice(simd, c))
-        });
+    let (chunks, _) = samples.as_chunks::<16>();
+    let peak = chunks.iter().fold(u16x16::from_slice(simd, &tail), |p, c| {
+        p.max(u16x16::from_slice(simd, c))
+    });
+    if cfg!(target_arch = "aarch64") {
+        return simd.reduce_max_u16x16(peak) > max;
+    }
     simd.any_true_mask16x16(peak.simd_gt(u16x16::splat(simd, max)))
 }
 
@@ -184,19 +184,38 @@ pub(crate) fn sum_lanes<S: Simd, T: SummedSample>(
         let pair_sum = {
             #[inline(always)]
             |group: &[T; 16]| {
-                let lanes = match mask {
-                    Some(m) => T::lanes(simd, group) & m,
-                    None => T::lanes(simd, group),
-                };
-                let (lo, hi) = simd.widen_u16x16(lanes);
-                lo + hi
+                let lanes = T::lanes(simd, group);
+                #[cfg(target_arch = "x86_64")]
+                if size_of::<T>() == 2
+                    && let Some(t) = simd.level().as_avx2()
+                {
+                    use core::arch::x86_64::*;
+                    use fearless_simd::SimdInto;
+                    fearless_simd::kernel!(
+                        /// Each dword holds an even word below an odd word. Preserve the full unsigned range.
+                        #[inline]
+                        fn sum_words(_t: Avx2, words: __m256i, every_second: bool) -> __m256i {
+                            let even = _mm256_and_si256(words, _mm256_set1_epi32(0xffff));
+                            if every_second {
+                                even
+                            } else {
+                                _mm256_add_epi32(even, _mm256_srli_epi32::<16>(words))
+                            }
+                        }
+                    );
+                    return sum_words(t, lanes.into(), every_second).simd_into(simd);
+                }
+                let lanes = mask.map_or(lanes, |m| lanes & m);
+                if cfg!(target_arch = "aarch64") {
+                    simd.pairwise_widening_add_u16x16(lanes)
+                } else {
+                    let (lo, hi) = simd.widen_u16x16(lanes);
+                    lo + hi
+                }
             }
         };
-        let mut sum = chunks
-            .iter()
-            .fold(fearless_simd::u32x8::splat(simd, 0), |acc, g| {
-                acc + pair_sum(g)
-            });
+        let zero = fearless_simd::u32x8::splat(simd, 0);
+        let mut sum = chunks.iter().fold(zero, |acc, g| acc + pair_sum(g));
         if !rest.is_empty() {
             let tail = pair_sum(&zero_padded_group::<T, 16>(rest));
             sum = if chunks.is_empty() { tail } else { sum + tail };
@@ -292,7 +311,10 @@ mod tests {
                     requested_policy: policy.as_str(),
                     resolved_backend: host.name(),
                     implementation: &implementation,
-                    source: KernelSource::generic(host.backend().kind().as_str()),
+                    source: match host.backend().kind().as_str() {
+                        "avx2" if size_of::<T>() == 2 => KernelSource::NativeSimd("avx2"),
+                        isa => KernelSource::generic(isa),
+                    },
                     production_dispatch: true,
                 };
                 checked_case(

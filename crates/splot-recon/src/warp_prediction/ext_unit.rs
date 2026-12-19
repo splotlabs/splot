@@ -3,29 +3,13 @@
 
 //! The two passes of an unscaled § 7.13.3.20 extended-warp 4x4 unit as `i16` multiply-adds.
 
-use super::{EXT_WARP_TAPS, hadd_blocks};
-use fearless_simd::{Simd, i16x8, i16x16, i32x4, i32x8, prelude::*};
+use super::{EXT_WARP_TAPS, INTER_ROUND0};
+use fearless_simd::{Simd, i16x8, i16x16, i32x8, prelude::*};
 use splot_core::tables::warp_filter::EXT_WARPED_FILTERS;
 
 const PHASES: usize = EXT_WARPED_FILTERS.len();
 
-const HORIZONTAL: [[i16; 16]; PHASES] = {
-    let mut taps = [[0; 16]; PHASES];
-    let mut phase = 0;
-    while phase < PHASES {
-        let mut tap = 0;
-        while tap < EXT_WARP_TAPS {
-            let value = EXT_WARPED_FILTERS[phase][tap] as i16;
-            taps[phase][tap] = value;
-            taps[phase][10 + tap] = value;
-            tap += 1;
-        }
-        phase += 1;
-    }
-    taps
-};
-
-const VERTICAL: [[[i16; 16]; EXT_WARP_TAPS / 2]; PHASES] = {
+const PAIRS: [[[i16; 16]; EXT_WARP_TAPS / 2]; PHASES] = {
     let mut pairs = [[[0; 16]; EXT_WARP_TAPS / 2]; PHASES];
     let mut phase = 0;
     while phase < PHASES {
@@ -40,18 +24,29 @@ const VERTICAL: [[[i16; 16]; EXT_WARP_TAPS / 2]; PHASES] = {
     pairs
 };
 
+/// The first pass over nine rows, two rows per vector; `load` gives a row from its first and from its second column.
 #[expect(clippy::inline_always)]
 #[inline(always)]
 pub(super) fn horizontal<S: Simd>(
     simd: S,
-    first: i16x8<S>,
-    second: i16x8<S>,
     phase: usize,
-) -> i32x4<S> {
-    let taps = i16x16::load_array_ref(simd, &HORIZONTAL[phase % PHASES]);
-    let sums = |window: i16x8<S>| window.combine(window).pairwise_dot_product(taps);
-    let (low, high) = hadd_blocks(simd, sums(first), sums(second)).split();
-    low.unzip_low(high) + low.unzip_high(high)
+    load: impl Fn(usize) -> [i16x8<S>; 2],
+) -> [i16x8<S>; 5] {
+    let pairs = &PAIRS[phase % PHASES];
+    let mut rows = [i16x8::splat(simd, 0); 5];
+    for (pair, rows) in rows.iter_mut().enumerate() {
+        let ([top0, top1], [bottom0, bottom1]) = (load(2 * pair), load((2 * pair + 1).min(8)));
+        let (top, bottom) = (top0.interleave(top1), bottom0.interleave(bottom1));
+        let (near, far) = (top.0.combine(bottom.0), top.1.combine(bottom.1));
+        let mid = near.slide_within_blocks::<4>(far);
+        let mut sum = i32x8::splat(simd, 1 << (INTER_ROUND0 - 1));
+        for (lanes, weights) in [near, mid, far].into_iter().zip(pairs) {
+            sum += lanes.pairwise_dot_product(i16x16::load_array_ref(simd, weights));
+        }
+        let (low, high) = (sum >> INTER_ROUND0).split();
+        *rows = low.saturating_narrow(high);
+    }
+    rows
 }
 
 #[expect(clippy::inline_always)]
@@ -62,7 +57,7 @@ pub(super) fn vertical<S: Simd>(
     phase: usize,
     round1: u32,
 ) -> [i32x8<S>; 2] {
-    let pairs = &VERTICAL[phase % PHASES];
+    let pairs = &PAIRS[phase % PHASES];
     let bias = i32x8::splat(simd, 1 << (round1 - 1));
     let (mut low, mut high) = (bias, bias);
     for (pair, weights) in pairs.iter().enumerate() {

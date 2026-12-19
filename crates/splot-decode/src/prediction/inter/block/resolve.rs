@@ -176,11 +176,6 @@ impl ResolvedInterBlock {
 }
 
 inter_fns! {
-    pub(super) fn pending_intrabc_leaf(slots: &mut Vec<LeafSlot>, pending: PendingIntrabcBlock) -> EntryState => {
-        let index = slots.len() as u32;
-        slots.push(LeafSlot::PendingIntrabc(pending));
-        EntryState::Slot(index)
-    };
     pub(super) fn resolve_parsed_leaves(row: &mut ReconRow, local_ibc_end: usize, state: &mut MvResolutionState<'_>) -> Result<()> => {
         let mut remaining = row.superblocks.as_slice();
         if let Some(ibc) = state.ibc_local.as_mut() {
@@ -209,41 +204,29 @@ inter_fns! {
             state.warp_param_bank.reset_for_leaf(state.grid, r, c, sb_h4);
             let sb_entries = entries.get_mut(sb.entries.clone()).ok_or_else(invalid_inter_tile_scheduling_state)?;
             for entry in sb_entries {
-                if LOCAL_IBC && matches!(entry.state, EntryState::OutOfFrame) {
-                    if let Some(ibc) = state.ibc_local.as_mut() {
-                        let (mr, mc, w, h) = entry.publication.tree_block(sb.origin);
-                        ibc.record_out_of_frame(mr, mc, w, h, sb.bru_inactive);
+                let (mr, mc, w, h) = entry.publication.tree_block(sb.origin);
+                let enter = |state: &mut MvResolutionState<'_>| {
+                    if LOCAL_IBC && let Some(ibc) = state.ibc_local.as_mut() { ibc.enter_leaf(mr, mc, w, h, sb.bru_inactive); }
+                };
+                if let Some(slot) = entry.slot_mut(slots) {
+                    if matches!(slot, LeafSlot::Inter(_) | LeafSlot::Intrabc(_)) { continue; }
+                    enter(state);
+                    if let LeafSlot::PendingIntrabc(block) = slot {
+                        *slot = LeafSlot::Intrabc(resolve_pending_intrabc(block, state, intrabc_sb_h4, sb)?);
+                        continue;
                     }
-                    continue;
-                }
-                if let EntryState::Intra(_) = entry.state {
-                    let luma_block = entry.publication.luma_tree_block(sb.origin);
-                    if let Some((mr, mc, w, h)) = luma_block {
+                    if let LeafSlot::PendingInter(cmd) = slot { *slot = LeafSlot::Inter(cmd.resolve(state, (mr, mc, w, h))?); }
+                } else if matches!(entry.state, EntryState::Intra(_)) {
+                    if entry.publication.luma_tree_block(sb.origin).is_some() {
                         state.grid.record_zero_motion(mr, mc, w, h);
                         if let Some(bank) = state.ref_mv_bank.as_mut() { bank.update_count_for_non_inter(mr, mc, w, h, intrabc_sb_h4); }
                     }
-                    if LOCAL_IBC && let Some(ibc) = state.ibc_local.as_mut() {
-                        let (mr, mc, w, h) = luma_block.unwrap_or_else(|| entry.publication.tree_block(sb.origin));
-                        ibc.enter_leaf(mr, mc, w, h, sb.bru_inactive);
-                        ibc.finish_large_leaf(mr, mc, w, h, sb.bru_inactive);
-                    }
+                    enter(state);
+                } else {
+                    if LOCAL_IBC && matches!(entry.state, EntryState::OutOfFrame) && let Some(ibc) = state.ibc_local.as_mut() { ibc.record_out_of_frame(mr, mc, w, h, sb.bru_inactive); }
                     continue;
                 }
-                let Some(slot) = entry.slot_mut(slots) else { continue; };
-                match slot {
-                    LeafSlot::PendingInter(command) => {
-                        let tb = LOCAL_IBC.then(|| entry.publication.tree_block(sb.origin));
-                        if LOCAL_IBC && let Some(ibc) = state.ibc_local.as_mut() && let Some((mr, mc, w, h)) = tb {
-                            ibc.enter_leaf(mr, mc, w, h, sb.bru_inactive);
-                        }
-                        *slot = LeafSlot::Inter(command.resolve(state)?);
-                        if LOCAL_IBC && let Some(ibc) = state.ibc_local.as_mut() && let Some((mr, mc, w, h)) = tb {
-                            ibc.finish_large_leaf(mr, mc, w, h, sb.bru_inactive);
-                        }
-                    }
-                    LeafSlot::PendingIntrabc(block) => *slot = LeafSlot::Intrabc(resolve_pending_intrabc(block, state, intrabc_sb_h4, sb, LOCAL_IBC)?),
-                    LeafSlot::Inter(_) | LeafSlot::Intrabc(_) => {}
-                }
+                if LOCAL_IBC && let Some(ibc) = state.ibc_local.as_mut() { ibc.finish_large_leaf(mr, mc, w, h, sb.bru_inactive); }
             }
         }
         Ok(())
@@ -251,13 +234,12 @@ inter_fns! {
     pub fn effective_intrabc_sb_h4(sb_h4: usize, frame_is_intra: bool) -> usize => if frame_is_intra { sb_h4.min(32) } else { sb_h4 };
     fn resolve_pending_intrabc(
         pending: &mut PendingIntrabcBlock, state: &mut MvResolutionState<'_>,
-        sb_h4: usize, superblock: &super::tile::ReconSuperblock, local_ibc: bool,
+        sb_h4: usize, superblock: &super::tile::ReconSuperblock,
     ) -> Result<intrabc::IntrabcReconCommand> => {
         use crate::filters::wienerns_lr::intrabc_records::resolve_pending_intrabc_info;
         use crate::filters::wienerns_lr::intrabc_ref_mv_stack::{IntrabcStackGeometry, select_intrabc_ref_mv_from_candidates};
         let PendingIntrabcBlock { frontier, info, ref mut residual, segment_id, qindex, luma_use_tcq, bit_depth, subsampling, avail_up, avail_left } = *pending;
         let [n4h, n4w] = frontier.b_size.num_4x4();
-        if local_ibc && let Some(ibc) = state.ibc_local.as_mut() { ibc.enter_leaf(frontier.r, frontier.c, n4w, n4h, superblock.bru_inactive); }
         let block = MvBlockContext {
             mi_row: frontier.r, mi_col: frontier.c, bw4: n4w, bh4: n4h, sb_h4,
             ref_frame0: INTRABC_REF_FRAME, ref_frame1: None, mi_rows: state.mi_rows, mi_cols: state.mi_cols,
@@ -284,12 +266,12 @@ inter_fns! {
             evidence.record_motion(tree, frontier.c * 4, frontier.r * 4, n4w * 4, n4h * 4, BlockMotion::IntraBlockCopy(BlockCopyMotion {
                 vector: mv,
                 precision: pending_info.difference().and_then(|_| BlockMotionPrecision::from_decoder(pending_info.precision())),
-                difference: pending_info.difference(), morph: info.morph_pred, source: prediction.direct_luma_source(),
+                difference: pending_info.difference(), morph: info.morph_pred, source: prediction.direct_luma_source()?,
             }));
         }
         let command = intrabc::IntrabcReconCommand::new(prediction, residual.take(), segment_id, qindex, luma_use_tcq, bit_depth);
         state.grid.record_motion(frontier.r, frontier.c, n4w, n4h, NeighbourMotionValues {
-            mv: [mv, MotionVector::ZERO], cwp_weight: mc::CWP_EQUAL, stored_warp: None, global_mv: [false, false], splat_warp: [None, None],
+            mv: [mv, MotionVector::ZERO], cwp_weight: mc::CWP_EQUAL, global_mv: [false, false], splat_warp: [None, None],
         });
         if let Some(bank) = state.ref_mv_bank.as_mut() {
             bank.update_for_block(INTRABC_REF_FRAME, None, mv, None, mc::CWP_EQUAL, frontier.r, frontier.c, n4w, n4h, sb_h4);
@@ -302,43 +284,29 @@ inter_fns! {
             resolved.warp_params = [None, None];
         }
     };
-    /// Resolves one parsed inter leaf: § 7.12 stack, warp models, motion-plane publication and bank maintenance, in the fused walk's order.
+    /// Resolves § 7.12 motion and updates the motion plane and banks in leaf order.
     pub fn resolve_inter_block(block: &MvBlockContext, syntax: &InterBlockSyntax, leaf: u32, state: &mut MvResolutionState<'_>) -> Result<ResolvedInterBlock> => {
-        let resolved = match &syntax.motion {
-            InterMotionSyntax::Single(s) => resolve_single(block, syntax, s, state),
-            InterMotionSyntax::Warp(w) => resolve_warp(block, syntax, w, state)?,
-            InterMotionSyntax::Compound(c) => resolve_compound(block, syntax, c, state)?,
-            InterMotionSyntax::Bru => return Ok(resolve_bru(block, syntax, leaf, state)),
+        let global = |r| is_global_mv_candidate(state.core, r, block.bw4, block.bh4);
+        let (resolved, local_warp, global_mv) = match &syntax.motion {
+            InterMotionSyntax::Single(s) => (resolve_single(block, syntax, s, state), false, [!s.tip_ref && s.mode == SINGLE_MODE_GLOBALMV && global(block.ref_frame0), false]),
+            InterMotionSyntax::Warp(w) => (warp_motion(block, syntax, w, state)?, true, [false; 2]),
+            InterMotionSyntax::Compound(c) => (compound_motion(block, syntax, c, state)?, c.local_warp, if c.is_global() { [block.ref_frame0, c.ref_frame1].map(global) } else { [false; 2] }),
+            InterMotionSyntax::Bru => (ResolvedInterBlock { mv: [MotionVector::ZERO; 2], warp_params: [None; 2], blend: syntax.blend }, false, [false; 2]),
         };
-        let (stored_warp, global_mv) = match &syntax.motion {
-            InterMotionSyntax::Single(s) => (None, [!s.tip_ref && s.mode == SINGLE_MODE_GLOBALMV && is_global_mv_candidate(state.core, block.ref_frame0, block.bw4, block.bh4), false]),
-            InterMotionSyntax::Warp(_) | InterMotionSyntax::Bru => (resolved.warp_params[0], [false, false]),
-            InterMotionSyntax::Compound(c) => (
-                if c.local_warp { resolved.warp_params[0] } else { None },
-                if c.is_global() { [block.ref_frame0, c.ref_frame1].map(|r| is_global_mv_candidate(state.core, r, block.bw4, block.bh4)) } else { [false; 2] },
-            ),
-        };
+        let splat_warp = if local_warp {
+            let [first, second] = resolved.warp_params;
+            if let Some(p) = first { state.warp_param_bank.update(block.ref_frame0, p); }
+            if let (Some(r), Some(p)) = (block.ref_frame1, second) { state.warp_param_bank.update(r, p); }
+            resolved.warp_params
+        } else { [None; 2] };
+        let weight = resolved.blend.cwp_weight();
         state.grid.record_leaf_motion(leaf, block.mi_row, block.mi_col, block.bw4, block.bh4, NeighbourMotionValues {
-            mv: resolved.mv, cwp_weight: resolved.blend.cwp_weight(), stored_warp, global_mv,
-            splat_warp: match &syntax.motion {
-                InterMotionSyntax::Warp(_) => resolved.warp_params,
-                InterMotionSyntax::Compound(c) if c.local_warp => resolved.warp_params,
-                InterMotionSyntax::Single(_) | InterMotionSyntax::Compound(_) | InterMotionSyntax::Bru => [None, None],
-            },
+            mv: resolved.mv, cwp_weight: weight, global_mv, splat_warp,
         });
-        if let Some(bank) = state.ref_mv_bank.as_mut() {
-            bank.update_for_block(block.ref_frame0, block.ref_frame1, resolved.mv[0], block.ref_frame1.map(|_| resolved.mv[1]), resolved.blend.cwp_weight(), block.mi_row, block.mi_col, block.bw4, block.bh4, block.sb_h4);
+        if !matches!(syntax.motion, InterMotionSyntax::Bru) && let Some(bank) = state.ref_mv_bank.as_mut() {
+            bank.update_for_block(block.ref_frame0, block.ref_frame1, resolved.mv[0], block.ref_frame1.map(|_| resolved.mv[1]), weight, block.mi_row, block.mi_col, block.bw4, block.bh4, block.sb_h4);
         }
         Ok(resolved)
-    };
-    #[cold]
-    #[inline(never)]
-    fn resolve_bru(block: &MvBlockContext, syntax: &InterBlockSyntax, leaf: u32, state: &mut MvResolutionState<'_>) -> ResolvedInterBlock => {
-        let resolved = ResolvedInterBlock { mv: [MotionVector::ZERO; 2], warp_params: [None, None], blend: syntax.blend };
-        state.grid.record_leaf_motion(leaf, block.mi_row, block.mi_col, block.bw4, block.bh4, NeighbourMotionValues {
-            mv: resolved.mv, cwp_weight: resolved.blend.cwp_weight(), stored_warp: None, global_mv: [false, false], splat_warp: [None, None],
-        });
-        resolved
     };
     /// The § 7.12 motion of a single-reference block; the encoder facade calls it too.
     #[inline(always)]
@@ -359,7 +327,7 @@ inter_fns! {
     #[inline]
     pub fn single_mv_stack(block: &MvBlockContext, tip_ref: bool, use_temporal_first: bool, state: &MvResolutionState<'_>, need: usize) -> MvStack => {
         let global_mv = if tip_ref { MotionVector::ZERO } else { global_motion_mv(state.core, block.ref_frame0, block, state.frame_precision) };
-        find_mv_stack_upto(state.grid, block, global_mv, IDENTITY_WARP_PARAMS, state.bank(), state.warp_param_bank, false, state.drl_reorder, state.temporal, Some(state.order_hints), use_temporal_first, need)
+        find_mv_stack_upto(state.grid, block, global_mv, state.bank(), (state.drl_reorder, use_temporal_first), (state.temporal, Some(state.order_hints)), need)
     };
     /// The motion vector `single` codes over `stack`.
     #[inline]
@@ -371,18 +339,12 @@ inter_fns! {
             _ => add_mv_clamped(if use_amvd { pred_mv } else { lowered_pred_mv(precision, pred_mv) }, single.mvd),
         }
     };
-    fn resolve_warp(block: &MvBlockContext, syntax: &InterBlockSyntax, warp: &WarpMotionSyntax, state: &mut MvResolutionState<'_>) -> Result<ResolvedInterBlock> => {
-        let resolved = warp_motion(block, syntax, warp, state)?;
-        if let Some(params) = resolved.warp_params[0] { state.warp_param_bank.update(block.ref_frame0, params); }
-        Ok(resolved)
-    };
     /// The § 7.12 motion and § 7.13.3 model of a warp block, before the warp bank update; the encoder facade calls it too.
     pub fn warp_motion(block: &MvBlockContext, syntax: &InterBlockSyntax, warp: &WarpMotionSyntax, state: &MvResolutionState<'_>) -> Result<ResolvedInterBlock> => {
-        let global = global_motion_model(state.core, block.ref_frame0).gm_params;
         let (mv, params) = match &warp.source {
             WarpModelSource::Candidate => {
                 let base_prec = if warp.mvd.is_some() { state.frame_precision } else { MV_PRECISION_EIGHTH_PEL };
-                let mut params = if warp.derive_wrl { state.warp_param_bank.find_candidate(state.grid, block, global, usize::from(warp.ref_warp_idx)) } else { IDENTITY_WARP_PARAMS };
+                let mut params = warp_candidate(block, warp, state);
                 let base_mv = warp_predicted_mv(params, block, base_prec);
                 let mv = warp.mvd.map_or(base_mv, |mvd| add_mv_clamped(base_mv, mvd));
                 reduce_warp_model(&mut params);
@@ -391,28 +353,25 @@ inter_fns! {
             }
             source => {
                 let global_mv = global_motion_mv(state.core, block.ref_frame0, block, state.frame_precision);
-                let stack = find_mv_stack_upto(state.grid, block, global_mv, global, state.bank(), state.warp_param_bank, warp.derive_wrl && matches!(source, WarpModelSource::Delta(_)), state.drl_reorder, state.temporal, Some(state.order_hints), warp.use_temporal_first, usize::from(warp.ref_mv_idx));
+                let stack = find_mv_stack_upto(state.grid, block, global_mv, state.bank(), (state.drl_reorder, warp.use_temporal_first), (state.temporal, Some(state.order_hints)), usize::from(warp.ref_mv_idx));
                 let mv = warp_newmv(syntax, warp, &stack);
                 (mv, warp_newmv_model(source, warp, block, &stack, mv, state)?)
             }
         };
         Ok(ResolvedInterBlock { mv: [mv, MotionVector::ZERO], warp_params: [Some(params), None], blend: syntax.blend })
     };
+    fn warp_candidate(block: &MvBlockContext, warp: &WarpMotionSyntax, state: &MvResolutionState<'_>) -> [i32; 6] => {
+        if !warp.derive_wrl { return IDENTITY_WARP_PARAMS; }
+        let global = global_motion_model(state.core, block.ref_frame0).gm_params;
+        state.warp_param_bank.find_candidate(state.grid, block, global, usize::from(warp.ref_warp_idx))
+    };
     fn warp_newmv(syntax: &InterBlockSyntax, warp: &WarpMotionSyntax, stack: &MvStack) -> MotionVector =>
         add_mv_clamped(lowered_pred_mv(syntax.precision, stack.candidate(usize::from(warp.ref_mv_idx))), warp.mvd.unwrap_or(MotionVector::ZERO));
     fn warp_newmv_model(source: &WarpModelSource, warp: &WarpMotionSyntax, block: &MvBlockContext, stack: &MvStack, mv: MotionVector, state: &MvResolutionState<'_>) -> Result<[i32; 6]> => match source {
         WarpModelSource::LocalSamples => local_warp_estimation(&find_warp_samples(state.grid, block, block.ref_frame0), mv, block.mi_row, block.mi_col, block.bw4, block.bh4),
         WarpModelSource::Extended => extend_warp_estimation(state.grid, block, &ExtendWarpContext { delta: warp.extend_delta, global_warp_params: global_motion_model(state.core, block.ref_frame0).gm_params }, stack, usize::from(warp.ref_mv_idx), mv),
-        WarpModelSource::Delta(delta) => apply_warp_delta(stack.warp_candidate(usize::from(warp.ref_warp_idx)), *delta, mv, block),
+        WarpModelSource::Delta(delta) => apply_warp_delta(warp_candidate(block, warp, state), *delta, mv, block),
         WarpModelSource::Candidate => Ok(IDENTITY_WARP_PARAMS),
-    };
-    fn resolve_compound(block: &MvBlockContext, syntax: &InterBlockSyntax, compound: &CompoundMotionSyntax, state: &mut MvResolutionState<'_>) -> Result<ResolvedInterBlock> => {
-        let resolved = compound_motion(block, syntax, compound, state)?;
-        if compound.local_warp {
-            if let Some(p) = resolved.warp_params[0] { state.warp_param_bank.update(block.ref_frame0, p); }
-            if let Some(p) = resolved.warp_params[1] { state.warp_param_bank.update(compound.ref_frame1, p); }
-        }
-        Ok(resolved)
     };
     /// The § 7.12 motion of a compound or skip-mode block, before the warp bank update; the encoder facade calls it too, so its vectors are the ones the decoder resolves.
     #[inline(always)]
@@ -445,7 +404,7 @@ inter_fns! {
         let mut single = *block;
         single.ref_frame0 = ref_frame;
         single.ref_frame1 = None;
-        find_mv_stack_upto(state.grid, &single, global_mv, IDENTITY_WARP_PARAMS, state.bank(), state.warp_param_bank, false, state.drl_reorder, state.temporal, Some(state.order_hints), use_temporal_first, need)
+        find_mv_stack_upto(state.grid, &single, global_mv, state.bank(), (state.drl_reorder, use_temporal_first), (state.temporal, Some(state.order_hints)), need)
     };
     /// The `NEAR_NEARMV` vectors `compound_motion` resolves for each of `syntaxes`, compound blocks at one position with one reference pair that differ in DRL indices, from one paired stack and one stack per list instead of one per block; `None` for any other block.
     pub fn near_near_mvs(block: &MvBlockContext, syntaxes: &[([usize; 2], InterBlockSyntax)], state: &MvResolutionState<'_>) -> Vec<([usize; 2], [MotionVector; 2])> => {

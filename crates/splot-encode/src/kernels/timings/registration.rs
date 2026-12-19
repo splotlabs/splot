@@ -167,19 +167,14 @@ impl<F: FnOnce() -> u64> Workload<F> {
         self.variant("reference", reference, &initial, &scalar, &simd);
     }
 
-    pub(in crate::kernels) fn entry<S: Debug + PartialEq, R: Debug + PartialEq>(
+    pub(in crate::kernels) fn entry<'a, S: Debug + PartialEq, R: Debug + PartialEq>(
         &self,
-        implementation: &str,
+        implementation: impl Into<Implementation<'a>>,
         initial: impl Fn() -> S,
         scalar: impl Fn(&mut S) -> R,
         simd: impl Fn(&mut S) -> R,
     ) {
-        self.pair(
-            Implementation::from(implementation).production(),
-            initial,
-            scalar,
-            simd,
-        );
+        self.pair(implementation.into().production(), initial, scalar, simd);
     }
 
     pub(in crate::kernels) fn bound<S: Debug + PartialEq, R: Debug + PartialEq>(
@@ -317,9 +312,11 @@ fn distortion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) {
         distortion::register_sse(&workload("sse"), src, stride, pred, dims);
         workload("satd").entry(
             if tile == 4 {
-                "encoder-satd-tile4"
+                Implementation::from("encoder-satd-tile4")
+            } else if cfg!(target_arch = "x86_64") && matches!(build_backend(), "avx2" | "avx512") {
+                Implementation::new("encoder-satd-tile8", KernelSource::NativeSimd("avx2"))
             } else {
-                "encoder-satd-tile8"
+                "encoder-satd-tile8".into()
             },
             || (),
             |()| ScalarKernels.satd(src, stride, pred, stride, dims),
@@ -377,7 +374,14 @@ fn distortion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) {
             ),
             || fingerprint(src.iter().chain(pred).flat_map(|x| x.to_le_bytes())),
         );
-        pair!(case, "encoder-sse-row", || (), |kernel, ()| kernel
+        let id = "encoder-sse-row";
+        let implementation =
+            if cfg!(target_arch = "x86_64") && matches!(build_backend(), "avx2" | "avx512") {
+                Implementation::new(id, KernelSource::NativeSimd("avx2"))
+            } else {
+                id.into()
+            };
+        pair!(case, implementation, || (), |kernel, ()| kernel
             .sse_row(black_box(src), black_box(pred)));
     }
     let dims = BlockDims::new(8, 8).unwrap();

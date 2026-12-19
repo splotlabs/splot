@@ -5,6 +5,8 @@
 
 mod render;
 mod resample;
+mod sources;
+pub use sources::{AtlasSampleInputs, AtlasSampleSource, AtlasSourceMap};
 #[cfg(test)]
 mod tests;
 
@@ -131,6 +133,8 @@ pub_enums! {
     #[non_exhaustive]
     pub enum AtlasCompositionError {
         #[error("Select a multistream atlas with mode 3 or 4.")] UnsupportedMode,
+        #[error("Use nearest-neighbor mapping. For alpha blends, query all inputs.")] UnsupportedSourceMap,
+        #[error("The sample is outside the selected canvas plane.")] SampleOutOfBounds,
         #[error("The atlas has invalid geometry, stream identifiers, or alpha pairing.")] InvalidLayout,
         #[error("Supply a picture for extended layer {0}.")] MissingPicture(u8),
         #[error("Extended layer {0} is unexpected or occurs twice in this group.")] UnexpectedPicture(u8),
@@ -236,10 +240,11 @@ impl AtlasCompositor {
                 filter: self.filter, plans: &self.ws.plans, plane_temp: &mut self.ws.plane_temp,
                 alpha_plane: &mut self.ws.alpha_plane, scale_scratch: &mut self.ws.scale_scratch,
             });
-            let planes = match geometry.depth {
-                BitDepth::Eight => render::canvas(texture.backend, self.ws.canvas.eight_exclusive(needed)?, &mut self.ws.alpha, info, &frames, geometry, work.as_mut())?,
-                BitDepth::Ten => render::canvas(texture.backend, self.ws.canvas.ten_exclusive(needed)?, &mut self.ws.alpha, info, &frames, geometry, work.as_mut())?,
+            let buf = match geometry.depth {
+                BitDepth::Eight => render::CanvasBufMut::Eight(self.ws.canvas.eight_exclusive(needed)?),
+                BitDepth::Ten => render::CanvasBufMut::Ten(self.ws.canvas.ten_exclusive(needed)?),
             };
+            let planes = render::canvas(texture.backend, buf, &mut self.ws.alpha, info, &frames, geometry, work.as_mut())?;
             Ok(AtlasComposite { geometry, pts, planes })
         };
     }

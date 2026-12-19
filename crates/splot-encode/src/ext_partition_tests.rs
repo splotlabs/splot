@@ -6,12 +6,12 @@
 use super::*;
 
 /// Preset 9 with every extended shape on and open margins.
-static EXT: PresetParams = PresetParams {
+static EXT: std::sync::LazyLock<PresetParams> = std::sync::LazyLock::new(|| PresetParams {
     ext_partitions: 2,
     ext_three_way_margin: u8::MAX,
     ext_four_way_margin: u8::MAX,
-    ..PRESETS[9]
-};
+    ..*crate::test_support::tool_row(9)
+});
 
 /// Key and inter frames with extended partitions decode to the encoder recon,
 /// and 1, 2 and 8 threads write the same bytes.
@@ -23,11 +23,11 @@ fn ext_partitions_decode_to_the_encoder_recon_on_any_thread_count() {
             (97, 70, BitDepth::Ten, 9, 60, (0, 0)),
         ],
         |case| {
-            let (one, expected) = tiled_stream(case, 1, Some(&EXT));
+            let (one, expected) = tiled_stream(case, 1, Some(&*EXT));
             assert_same_samples(&decode(&one.concat()), &expected, &format!("{case:?}"));
             each_case([2], |threads| {
                 assert!(
-                    tiled_stream(case, threads, Some(&EXT)).0 == one,
+                    tiled_stream(case, threads, Some(&*EXT)).0 == one,
                     "{threads} threads"
                 );
             });
@@ -120,8 +120,8 @@ fn search_codes_three_way_and_uneven_four_way_partitions() {
         found.iter().any(|kind| EXTENDED[2..].contains(kind)),
         "{found:?}"
     );
-    assert_eq!(PRESETS[9].ext_partitions, 0);
-    let off = banded_kinds(&PRESETS[9]);
+    assert_eq!(crate::test_support::tool_row(9).ext_partitions, 0);
+    let off = banded_kinds(crate::test_support::tool_row(9));
     assert!(!off.iter().any(|kind| EXTENDED.contains(kind)), "{off:?}");
 }
 
@@ -132,7 +132,7 @@ fn sequence_flags_follow_the_preset_level() {
     for (level, flags) in [(0, (false, false)), (1, (true, false)), (2, (true, true))] {
         let preset = Box::leak(Box::new(PresetParams {
             ext_partitions: level,
-            ..EXT
+            ..*EXT
         }));
         let coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
         let partition = coder.sequence.partition.unwrap();
@@ -156,7 +156,7 @@ fn avm_decodes_ext_partitions_like_splot() {
         return;
     };
     let case = (136, 72, BitDepth::Eight, 9, 120, (1, 0));
-    let (units, expected) = tiled_stream(case, 2, Some(&EXT));
+    let (units, expected) = tiled_stream(case, 2, Some(&*EXT));
     let avm = avm_decode(&avmdec, &units, (136, 72), BitDepth::Eight, "ext");
     assert!(avm == expected, "AVM output differs");
 }
@@ -168,7 +168,7 @@ fn avm_decodes_ext_partitions_like_splot() {
 fn restored_trials_of_ext_partition_leaves_keep_their_chroma_samples() {
     use crate::rd::partition::PartitionSearch;
     let config = config(32, 32, BitDepth::Eight, 0, 110);
-    let preset = &crate::preset::PRESETS[0];
+    let preset = crate::test_support::tool_row(0);
     let lambda = Lambda::from_qindex(110, config.bit_depth).unwrap();
     let wide =
         super::large_inter::in_first_inter_frame(&config, preset, |syntax, root, residual| {

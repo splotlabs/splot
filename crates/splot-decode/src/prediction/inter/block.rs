@@ -44,15 +44,15 @@ use super::{
 };
 use crate::bitstream::tile_payload::{
     BlockSize, BlockSymbolTraceReadError, CoeffContextReset, DecodeBlockFrontier,
-    DecodeTileWorkUnit, DecodedLeafPublication, FrameCdfSubset, FrameQmSegmentScope,
-    FrameQuantizerSnapshot, FrameSegmentIdMap, GeneralIntraLeafMode, GeneralIntraMultiblockCursor,
+    DecodeTileWorkUnit, DecodedLeafPublication, FrameCdfSubset, FrameQuantizerSnapshot,
+    FrameSegmentIdMap, GeneralIntraLeafMode, GeneralIntraMultiblockCursor,
     GeneralIntraMultiblockError, GeneralIntraTreeWalkError, LumaCoeffBlock, PlaneCoeffBlock,
     TileBlockDecodedState, TileBlockDecodedStateError, TileCdfSelector, TileCdfSubset,
     TileCoeffContextState, TileCoeffStateError, TilePartitionFrontierError,
     TilePartitionTraversalError, TilePartitionTraversalUnsupported, TileSegmentIdState,
-    TileSegmentIdStateError, TransformToolResidualPolicy, current_segment_lossless,
-    decode_general_intra_plane_coeffs, get_plane_residual_size, is_cctx_geometry_allowed,
-    neg_deinterleave, read_lossless_tx_size, read_row, row_at,
+    TileSegmentIdStateError, coeff_block_site, decode_general_intra_plane_coeffs,
+    get_plane_residual_size, is_cctx_geometry_allowed, neg_deinterleave, read_lossless_tx_size,
+    read_row, row_at,
 };
 use crate::filters::wienerns_lr::intrabc_records::{
     IntrabcBlockGeometry, IntrabcUseSkip, read_intrabc_use_and_skip, read_pending_intrabc_info,
@@ -170,10 +170,8 @@ inter_structs! {
         pub(super) gdf_state: &'a mut GdfState, pub(super) cdef_state: &'a mut CdefState,
         pub(super) ccso_state: &'a mut CcsoState, pub(super) delta_q_state: &'a mut DeltaQState,
         pub(super) segment_id_state: &'a mut TileSegmentIdState,
-        entries: &'a mut Vec<tile::ReconRowEntry>,
         #[cfg(feature = "block-evidence")]
         evidence_parent: Option<crate::bitstream::tile_payload::TilePartitionCall>,
-        sb_mask: usize,
         pub(super) arena: &'a mut crate::residual::pipeline::ResidualPlaneArena,
     }
     pub(super) struct InterLeafSink['a] {
@@ -185,7 +183,7 @@ inter_structs! {
         pub(super) residual_arena: &'a mut Vec<i32>,
         pub(super) mv_grid: &'a mut NeighbourMvGrid,
         filter_records: &'a mut tile::TileFilterRecords,
-        slots: &'a mut Vec<tile::LeafSlot>,
+        slots: &'a mut Vec<tile::LeafSlot>, entries: &'a mut Vec<tile::ReconRowEntry>, sb_mask: usize,
         pub(super) sb_has_intrabc: bool,
     }
 }
@@ -305,8 +303,11 @@ inter_fns! {
         let temporal_config = temporal_projection_config(sequence, core, geometry);
         let derived_order_hints = super::find_mv_stack::reference_order_hints(ref_frame_idx, &reference.header_state);
         let expected_tip_pair = derived_tip_reference_pair(core, &derived_order_hints);
+        let record_motion = !frame_is_intra && core.refresh_frame_flags != Some(0);
         let motion_field = if deferred_motion {
             geometry.motion_field_header(&derived_order_hints)
+        } else if !record_motion {
+            TemporalMotionField::empty()
         } else {
             geometry.new_motion_field(&derived_order_hints, cell_pool).ok_or(inter_allocation!("inter temporal motion field"))?
         };
@@ -316,12 +317,13 @@ inter_fns! {
         let ccso_active = sequence.filter.as_ref().is_some_and(|f| f.enable_ccso)
             && core.ccso_params.as_ref().and_then(|c| c.ccso_frame_flag).unwrap_or(false);
         let ccso_state = CcsoState::new(mi_rows, mi_cols, sequence, core, first_tile_offset, products.take_ccso_blocks(ccso_active)?)?;
+        let mv_config = if frame_is_intra { None } else { Some(inter_mv_read_config(core)?) };
         let params = tile::TileWalkParams {
             #[cfg(feature = "block-evidence")]
             block_evidence: products.block_evidence.as_ref().map(|ev| ev.start_walk(geometry.info().visible_luma_rect(), sequence.general.chroma_format_idc.subsampling())),
             filter_record_needs: crate::filters::wienerns_lr::FilterRecordNeeds::from_frame(core),
             limits: options.limits(), mi_rows, mi_cols, sb_h4, max_drl_bits_minus_1,
-            frame_interpolation_filter, residual_tool_policy: TransformToolResidualPolicy::default(),
+            frame_interpolation_filter,
             num_total_refs, reference_select, num_same_ref_compound, luma_use_tcq, residual_use_ddt, bit_depth,
             enable_adaptive_mvd: sequence.inter.as_ref().is_some_and(|i| i.enable_adaptive_mvd),
             allow_bawp: core.inter_tail.as_ref().is_some_and(|t| t.allow_bawp),
@@ -329,7 +331,6 @@ inter_fns! {
             allow_intrabc: crate::filters::wienerns_lr::intrabc_records::frame_allows_intrabc(core),
             allow_local_intrabc: crate::filters::wienerns_lr::intrabc_records::frame_allows_local_intrabc(core),
             frame_is_switch: core.frame_type == Some(FrameType::Switch),
-            current_order_hint,
             temporal_first_frame: frame_temporal_first(sequence, core, ref_frame_idx, reference, current_order_hint, num_total_refs),
             tip_ref_pair: expected_tip_pair.map(|p| (p.past_ref, p.future_ref)),
             intra_tools: crate::pipeline::general_intra::GeneralIntraFrameTools::new(sequence, core),
@@ -340,8 +341,8 @@ inter_fns! {
             skip_mode_present: core.inter_tail.as_ref().is_some_and(|t| t.skip_mode_present),
             tip_frame_mode: core.inter.as_ref().and_then(|i| i.tip_frame_mode).unwrap_or(TipFrameMode::Disabled),
             force_integer_mv: effective_force_integer_mv(core),
-            mv_config: inter_mv_read_config(core).ok(),
-            mvd_sign_derive: inter_mv_read_config(core).is_ok_and(|c| frame_mvd_sign_derivation_allowed(sequence, core, c)),
+            record_motion, mv_config,
+            mvd_sign_derive: mv_config.is_some_and(|c| frame_mvd_sign_derivation_allowed(sequence, core, c)),
             per_block_mv_precision: use_per_block_mv_precision(sequence, core),
             ref_facts: compound_path::FrameRefFacts::new(core, reference, ref_frame_idx, num_total_refs),
             bru_modes: core.inter.as_ref().is_some_and(|i| i.use_bru == Some(true))
@@ -509,10 +510,12 @@ inter_fns! {
         work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>,
         segment_id_state: &mut TileSegmentIdState, previous_segment_ids: Option<&FrameSegmentIdMap>,
         sequence: &SequenceHeader, core: &FrameHeaderCore, frontier: &DecodeBlockFrontier,
-        n4w: usize, n4h: usize, pre_skip: bool, skip_flag: bool, tile_offset: ByteOffset,
+        n4w: usize, n4h: usize, skip_flag: bool, tile_offset: ByteOffset,
     ) -> Result<u8> => {
         if !segmentation_enabled(core) { return Ok(0); }
-        read_enabled_segment_id(work_unit, symbols, segment_id_state, previous_segment_ids, sequence, core, frontier, n4w, n4h, pre_skip, skip_flag, tile_offset)
+        let id = read_enabled_segment_id(work_unit, symbols, segment_id_state, previous_segment_ids, sequence, core, frontier, n4w, n4h, skip_flag, tile_offset)?;
+        segment_id_state.record_block(frontier.r, frontier.c, n4w, n4h, id);
+        Ok(id)
     };
     #[expect(clippy::too_many_arguments)]
     #[inline(never)]
@@ -520,13 +523,12 @@ inter_fns! {
         work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>,
         segment_id_state: &mut TileSegmentIdState, previous_segment_ids: Option<&FrameSegmentIdMap>,
         sequence: &SequenceHeader, core: &FrameHeaderCore, frontier: &DecodeBlockFrontier,
-        n4w: usize, n4h: usize, pre_skip: bool, skip_flag: bool, tile_offset: ByteOffset,
+        n4w: usize, n4h: usize, skip_flag: bool, tile_offset: ByteOffset,
     ) -> Result<u8> => {
         let Some(seg) = core.segmentation_params.as_ref().filter(|s| s.segmentation_enabled) else { return Ok(0); };
         let pred_seg = || previous_segment_ids.map_or(0, |m| m.block_min(frontier.r, frontier.c, n4w, n4h));
         if !seg.segmentation_update_map { return Ok(pred_seg()); }
-        if pre_skip && !seg.seg_id_pre_skip { return Ok(0); }
-        if !pre_skip && skip_flag {
+        if skip_flag {
             segment_id_state.record_predicted(frontier.r, frontier.c, n4w, n4h, false);
             return read_segment_id(work_unit, symbols, segment_id_state, sequence, core, frontier, true, tile_offset);
         }
@@ -601,21 +603,19 @@ inter_fns! {
         }
         !has_past || !has_future
     };
+    fn store_leaf(sink: &mut InterLeafSink<'_>, frontier: &DecodeBlockFrontier, state: EntryState) =>
+        sink.entries.push(tile::ReconRowEntry::new(DecodedLeafPublication::from_frontier(frontier, sink.sb_mask), state));
     fn decode_block(
         work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>,
         frontier: &DecodeBlockFrontier, context: &mut BlockDecodeContext<'_>,
-        neighbours: crate::bitstream::tile_payload::LeafNeighbours<'_>,
-    ) -> Result<GeneralIntraLeafMode> => {
+        neighbours: crate::bitstream::tile_payload::LeafNeighbours<'_>, leaf_mode: &mut GeneralIntraLeafMode,
+    ) -> Result<()> => {
         let BlockDecodeContext {
             ref mut sink, previous_segment_ids, ref mut gdf_state, ref mut cdef_state,
-            ref mut ccso_state, ref mut delta_q_state, ref mut segment_id_state, ref mut entries,
-            #[cfg(feature = "block-evidence")] evidence_parent, sb_mask, ref mut arena,
+            ref mut ccso_state, ref mut delta_q_state, ref mut segment_id_state,
+            #[cfg(feature = "block-evidence")] evidence_parent, ref mut arena,
         } = *context;
         let InterLeafSink { sequence, core, params, tile_offset, .. } = *sink;
-        let mut store = |leaf, state| {
-            entries.push(tile::ReconRowEntry::new(DecodedLeafPublication::from_frontier(frontier, sb_mask), state));
-            leaf
-        };
         let (avail_up, avail_left) = tile_neighbour_availability(frontier.r, frontier.c, work_unit.mi_row_range().start as usize, work_unit.mi_col_range().start as usize);
         let (n4w, n4h, mi_row, mi_col) = (frontier.b_size.num_4x4_wide(), frontier.b_size.num_4x4_high(), frontier.r, frontier.c);
         let mut block_ctx = MvBlockContext {
@@ -628,7 +628,7 @@ inter_fns! {
         let seg_pre_skip = params.seg_pre_skip;
         let mut segment_id = if frontier.is_chroma_part() { segment_id_state.cell(mi_row, mi_col).unwrap_or(0) } else { 0 };
         if !frontier.is_chroma_part() && seg_pre_skip {
-            segment_id = read_inter_segment_id(work_unit, symbols, segment_id_state, previous_segment_ids, sequence, core, frontier, n4w, n4h, true, false, tile_offset)?;
+            segment_id = read_inter_segment_id(work_unit, symbols, segment_id_state, previous_segment_ids, sequence, core, frontier, n4w, n4h, false, tile_offset)?;
         }
         let (segment_skips, segment_globalmv) = (segment_has(params.segment_skip, segment_id), segment_has(params.segment_globalmv, segment_id));
         let skip_mode = if segment_skips || segment_globalmv { 0 } else {
@@ -650,7 +650,7 @@ inter_fns! {
                 } else { IntrabcUseSkip::default() };
                 intrabc_skip = use_skip.skip_flag;
                 if !seg_pre_skip {
-                    segment_id = read_inter_segment_id(work_unit, symbols, segment_id_state, previous_segment_ids, sequence, core, frontier, n4w, n4h, false, use_skip.skip_flag, tile_offset)?;
+                    segment_id = read_inter_segment_id(work_unit, symbols, segment_id_state, previous_segment_ids, sequence, core, frontier, n4w, n4h, use_skip.skip_flag, tile_offset)?;
                 }
                 gdf_state.read_for_block(work_unit, symbols, frontier, tile_offset)?;
                 cdef_state.read_for_block(work_unit, symbols, core, frontier, n4w, n4h, use_skip.skip_flag, tile_offset)?;
@@ -660,51 +660,52 @@ inter_fns! {
                     let morph_ctx = neighbour_ctx.as_ref().map_or(0, BlockNeighbourContext::morph_pred_ctx);
                     pending_intrabc = Some(read_pending_intrabc_info(work_unit.cdf_mut().tile_cdfs_mut(), symbols, morph_ctx, sequence, core, tile_offset)?);
                 }
-                segment_id_state.record_block(mi_row, mi_col, n4w, n4h, segment_id);
             }
             let block_qindex = segment_block_qindex(sequence, core, usize::from(segment_id), delta_q_state.qindex_u32());
             if let Some(info) = pending_intrabc {
-                let lossless = work_unit.coeff_frame_facts().lossless_for_segment(usize::from(segment_id)).unwrap_or(false);
-                let residual = if intrabc_skip {
-                    reset_inter_skip_coeff_contexts(coeff_ctx, frontier, n4w, n4h, block_chroma_subsampling(sequence.general.chroma_format_idc))?;
-                    None
-                } else {
-                    let _segment_scope = FrameQmSegmentScope::install(usize::from(segment_id));
-                    Some(read_inter_residual(work_unit, symbols, coeff_ctx, luma_tx_types, residual_blocks, residual_arena, sequence, core, frontier, n4w, n4h, params.mi_rows, params.mi_cols, lossless, params.residual_tool_policy, tile_offset)?)
+                let segment_lossless = work_unit.coeff_frame_facts().lossless_for_segment(usize::from(segment_id));
+                let residual = if intrabc_skip { reset_inter_skip_coeff_contexts(coeff_ctx, frontier, n4w, n4h, block_chroma_subsampling(sequence.general.chroma_format_idc))?; None } else {
+                    InterResidualReader {
+                        work_unit, symbols, coeff_ctx, luma_tx_types, blocks: residual_blocks, arena: residual_arena, core, frontier,
+                        frame_mi: (params.mi_rows, params.mi_cols), chroma: sequence.general.chroma_format_idc, segment_lossless, tile_offset,
+                    }.read()?
                 };
-                filter_records.record_inter_leaf(frontier, residual.as_ref(), None, block_qindex, lossless, sequence.general.chroma_format_idc, residual_blocks)?;
-                mv_grid.record_flags(mi_row, mi_col, n4w, n4h, non_inter_flag_syntax(Some((intrabc_skip, info.morph_pred())), frame_mv_precision(core)?));
+                filter_records.record_inter_leaf(frontier, residual.as_ref(), None, block_qindex, segment_lossless.unwrap_or(false), sequence.general.chroma_format_idc, residual_blocks)?;
+                mv_grid.record_flags(mi_row, mi_col, n4w, n4h, non_inter_flag_syntax(Some((intrabc_skip, info.morph_pred())), params.frame_mv_precision()));
                 *sb_has_intrabc = true;
-                return Ok(store(
-                    GeneralIntraLeafMode::no_luma_mode().mark_intrabc(),
-                    pending_intrabc_leaf(slots, PendingIntrabcBlock {
-                        frontier: *frontier, info, residual, segment_id, qindex: block_qindex,
-                        luma_use_tcq: params.luma_use_tcq, bit_depth: params.bit_depth,
-                        subsampling: block_chroma_subsampling(sequence.general.chroma_format_idc), avail_up, avail_left,
-                    }),
-                ));
+                *leaf_mode = GeneralIntraLeafMode::no_luma_mode().mark_intrabc();
+                let index = slots.len() as u32;
+                slots.push(tile::LeafSlot::PendingIntrabc(PendingIntrabcBlock {
+                    frontier: *frontier, info, residual, segment_id, qindex: block_qindex,
+                    luma_use_tcq: params.luma_use_tcq, bit_depth: params.bit_depth,
+                    subsampling: block_chroma_subsampling(sequence.general.chroma_format_idc), avail_up, avail_left,
+                }));
+                store_leaf(sink, frontier, EntryState::Intrabc(index));
+                return Ok(());
             }
             #[cfg(feature = "block-evidence")]
             let evidence = params.block_evidence.as_ref().and_then(|ev| {
                 let tile = ev.tile(work_unit.tile_num() as usize)?;
                 tile.wants_blocks().then_some(crate::block_evidence::BlockIntraEvidence { tile, frontier, parent: evidence_parent })
             });
-            let (leaf, command) = crate::pipeline::general_intra::decode_one_general_intra_block(
+            let (mode, command) = crate::pipeline::general_intra::decode_one_general_intra_block(
                 &mut crate::pipeline::general_intra::GeneralIntraLeafParse {
                     work_unit, symbols, coeff_ctx, filter_record_needs: filter_records.needs,
                     deblock_blocks: &mut filter_records.deblock_blocks, chroma_deblock_blocks: &mut filter_records.chroma_deblock_blocks,
                     tx_skip_records: &mut filter_records.tx_skip_records, arena, coeffs_arena: residual_arena,
-                    qindex: block_qindex, segment_id, luma_use_tcq: params.luma_use_tcq, policy: params.residual_tool_policy, tile_offset,
+                    qindex: block_qindex, segment_id, luma_use_tcq: params.luma_use_tcq, tile_offset,
                 },
                 frontier, &params.intra_tools, neighbours,
                 #[cfg(feature = "block-evidence")] evidence.as_ref(),
             )?;
             if !frontier.is_chroma_part() {
-                mv_grid.record_flags(mi_row, mi_col, n4w, n4h, non_inter_flag_syntax(None, frame_mv_precision(core)?));
+                mv_grid.record_flags(mi_row, mi_col, n4w, n4h, non_inter_flag_syntax(None, params.frame_mv_precision()));
             }
-            return Ok(store(leaf, EntryState::Intra(command)));
+            *leaf_mode = mode;
+            store_leaf(sink, frontier, EntryState::Intra(command));
+            return Ok(());
         }
-        let Some(neighbour_ctx) = neighbour_ctx else { return Err(DecodeHeaderStateError::InvalidInterPartitionState.into()); };
+        let Some(neighbour_ctx) = &neighbour_ctx else { return Err(DecodeHeaderStateError::InvalidInterPartitionState.into()); };
         if params.num_total_refs == 0 {
             return Err(crate::pipeline::malformed_tile_payload(tile_offset, SPEC_MODE_INFO, DecodeReferenceStateError::ReferenceListIndexOutOfRange { index: 0, list_len: 0 }));
         }
@@ -712,29 +713,24 @@ inter_fns! {
             let rows = work_unit.cdf_mut().tile_cdfs_mut().block_rows_mut().skip();
             read_row(symbols, row_at(rows, inter_skip_txfm_ctx(neighbour_ctx.skip_ctx(), skip_mode == 1))) as u8
         };
-        if !frontier.is_chroma_part() {
-            if !seg_pre_skip {
-                segment_id = read_inter_segment_id(work_unit, symbols, segment_id_state, previous_segment_ids, sequence, core, frontier, n4w, n4h, false, skip == 1, tile_offset)?;
-            }
-            segment_id_state.record_block(mi_row, mi_col, n4w, n4h, segment_id);
+        if !frontier.is_chroma_part() && !seg_pre_skip {
+            segment_id = read_inter_segment_id(work_unit, symbols, segment_id_state, previous_segment_ids, sequence, core, frontier, n4w, n4h, skip == 1, tile_offset)?;
         }
-        let _segment_scope = FrameQmSegmentScope::install(usize::from(segment_id));
         gdf_state.read_for_block(work_unit, symbols, frontier, tile_offset)?;
         cdef_state.read_for_block(work_unit, symbols, core, frontier, n4w, n4h, skip == 1, tile_offset)?;
         ccso_state.read_for_block(work_unit, symbols, frontier, tile_offset)?;
         delta_q_state.read_for_block(work_unit, symbols, frontier, skip == 1, tile_offset)?;
         let block_qindex = segment_block_qindex(sequence, core, usize::from(segment_id), delta_q_state.qindex_u32());
-        let store_inter = |index| store(GeneralIntraLeafMode::no_luma_mode(), EntryState::Slot(index));
         if skip_mode == 1 {
-            return compound_path::decode_skip_mode_inter_block(work_unit, symbols, sink, frontier, &mut block_ctx, &neighbour_ctx, (skip, segment_id, block_qindex)).map(store_inter);
+            return compound_path::decode_skip_mode_inter_block(work_unit, symbols, sink, frontier, &mut block_ctx, neighbour_ctx, (skip, segment_id, block_qindex));
         }
         let cdfs = work_unit.cdf_mut().tile_cdfs_mut();
         let segment_forces_globalmv = segment_skips || segment_globalmv;
-        let tip_ref = tip::read_reference(cdfs, symbols, params.tip_frame_mode, frontier, &neighbour_ctx, (n4w, n4h));
+        let tip_ref = tip::read_reference(cdfs, symbols, params.tip_frame_mode, frontier, neighbour_ctx, (n4w, n4h));
         let uses_compound = !segment_forces_globalmv && !tip_ref && params.reference_select && is_comp_ref_allowed(n4w, n4h)
-            && compound_path::read_reference_mode(cdfs, symbols, &neighbour_ctx, &params.ref_facts);
+            && compound_path::read_reference_mode(cdfs, symbols, neighbour_ctx, &params.ref_facts);
         if uses_compound {
-            return compound_path::decode_compound_inter_block(work_unit, symbols, sink, frontier, &mut block_ctx, &neighbour_ctx, (skip, segment_id, block_qindex), n4w, n4h).map(store_inter);
+            return compound_path::decode_compound_inter_block(work_unit, symbols, sink, frontier, &mut block_ctx, neighbour_ctx, (skip, segment_id, block_qindex), n4w, n4h);
         }
         let ref_frame0: i8 = if tip_ref { TIP_REF_FRAME }
             else if segment_forces_globalmv { params.skip_segment_ref }
@@ -743,20 +739,20 @@ inter_fns! {
                 super::mode_symbols::read_single_ref(cdfs, symbols, params.num_total_refs, |r| ref_count_ctx(counts, params.num_total_refs, r)) as i8
             } else { SINGLE_REF_FRAME0 };
         block_ctx.ref_frame0 = ref_frame0;
-        let new_mv_context = new_mv_ctx_from_neighbours(&block_ctx, None, &neighbour_ctx);
+        let new_mv_context = new_mv_ctx_from_neighbours(&block_ctx, None, neighbour_ctx);
         let warp_mode = (!tip_ref && !segment_forces_globalmv && params.allow_warpmv_mode && n4w >= 2 && n4h >= 2)
-            .then(|| warp_ctx_from_neighbours(sink.mv_grid, &block_ctx, &neighbour_ctx))
+            .then(|| warp_ctx_from_neighbours(sink.mv_grid, &block_ctx, neighbour_ctx))
             .and_then(|mode_ctx| read_warp_inter_mode_syntax(cdfs, symbols, params.force_integer_mv, mode_ctx.warp_mv_count).map(|m| (m, mode_ctx)));
         if let Some((warp_mode, mode_ctx)) = warp_mode {
             let mv_config = params.mv_config(core)?;
             let motion_mode = if warp_mode == WarpInterMode::WarpNewmv {
-                read_warp_newmv_motion_mode_syntax(cdfs, symbols, core, &neighbour_ctx, mode_ctx.warp_sample_found)
+                read_warp_newmv_motion_mode_syntax(cdfs, symbols, core, neighbour_ctx, mode_ctx.warp_sample_found)
             } else { MotionMode::DeltaWarp };
             let warp = match (warp_mode, motion_mode) {
                 (WarpInterMode::WarpNewmv, MotionMode::ExtendWarp | MotionMode::LocalWarp) =>
-                    read_warp_extend_syntax(cdfs, symbols, sequence, core, &neighbour_ctx, mv_config, motion_mode, new_mv_context, params.max_drl_bits_minus_1, tile_offset)?,
+                    read_warp_extend_syntax(cdfs, symbols, sequence, core, neighbour_ctx, mv_config, motion_mode, new_mv_context, params.max_drl_bits_minus_1, tile_offset)?,
                 (WarpInterMode::WarpNewmv, _) =>
-                    read_warp_newmv_delta_syntax(cdfs, symbols, sequence, core, &neighbour_ctx, mv_config, frontier.b_size.index(), new_mv_context, params.max_drl_bits_minus_1, tile_offset)?,
+                    read_warp_newmv_delta_syntax(cdfs, symbols, sequence, core, neighbour_ctx, mv_config, frontier.b_size.index(), new_mv_context, params.max_drl_bits_minus_1, tile_offset)?,
                 (WarpInterMode::Warpmv, _) => read_warpmv_delta_syntax(cdfs, symbols, mv_config, tile_offset)?,
             };
             let interintra = if warp_mode == WarpInterMode::Warpmv {
@@ -775,7 +771,7 @@ inter_fns! {
                 },
                 deferred_recon::ParsedInterBlock { ref_frame0, interintra, ..Default::default() },
                 None, (n4w, n4h), (skip, segment_id, block_qindex),
-            ).map(store_inter);
+            );
         }
         let single_mode = if segment_forces_globalmv { SINGLE_MODE_GLOBALMV }
             else if tip_ref { if read_row(symbols, cdfs.block_rows_mut().tip_pred_mode()) == 0 { SINGLE_MODE_NEARMV } else { SINGLE_MODE_NEWMV } }
@@ -798,7 +794,7 @@ inter_fns! {
             else { read_drl_idx(cdfs, symbols, new_mv_context, params.max_drl_bits_minus_1) }
         } else { 0 };
         let frame_mv_config = params.mv_config(core)?;
-        let precision = read_block_mv_precision_syntax(cdfs, symbols, params.per_block_mv_precision, &neighbour_ctx, frame_mv_config.precision(), single_mode == SINGLE_MODE_NEWMV, use_amvd)?;
+        let precision = read_block_mv_precision_syntax(cdfs, symbols, params.per_block_mv_precision, neighbour_ctx, frame_mv_config.precision(), single_mode == SINGLE_MODE_NEWMV, use_amvd)?;
         let mvd = if single_mode == SINGLE_MODE_NEWMV {
             let config = MvReadConfig::inter(precision.mv_precision);
             if use_amvd {
@@ -824,36 +820,33 @@ inter_fns! {
             deferred_recon::ParsedInterBlock { ref_frame0, bawp, interintra, ..Default::default() },
             tip_ref.then_some(crate::filters::deblock::DeblockSubPuSize::square(if tip_uses_16x16_units { 16 } else { 8 })),
             (n4w, n4h), (skip, segment_id, block_qindex),
-        ).map(store_inter)
+        )
     };
     #[expect(clippy::too_many_arguments)]
     fn finish_inter_leaf(
         work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>, sink: &mut InterLeafSink<'_>,
-        frontier: &DecodeBlockFrontier, syntax: InterBlockSyntax, mut block: deferred_recon::ParsedInterBlock,
+        frontier: &DecodeBlockFrontier, syntax: InterBlockSyntax, block: deferred_recon::ParsedInterBlock,
         sub_pu_size: Option<crate::filters::deblock::DeblockSubPuSize>, (n4w, n4h): (usize, usize),
         (skip, segment_id, block_qindex): (u8, u8, u32),
-    ) -> Result<u32> => {
-        let InterLeafSink { sequence, core, params, tile_offset, ref mut coeff_ctx, ref mut luma_tx_types, ref mut residual_blocks, ref mut residual_arena, ref mut mv_grid, ref mut filter_records, ref mut slots, sb_has_intrabc: _ } = *sink;
-        let lossless = work_unit.coeff_frame_facts().lossless_for_segment(usize::from(segment_id)).unwrap_or(false);
-        let residual = if skip == 0 {
-            Some(read_inter_residual(work_unit, symbols, coeff_ctx, luma_tx_types, residual_blocks, residual_arena, sequence, core, frontier, n4w, n4h, params.mi_rows, params.mi_cols, lossless, params.residual_tool_policy, tile_offset)?)
-        } else {
-            reset_inter_skip_coeff_contexts(coeff_ctx, frontier, n4w, n4h, block_chroma_subsampling(sequence.general.chroma_format_idc))?;
-            None
+    ) -> Result<()> => {
+        let InterLeafSink { sequence, core, params, tile_offset, ref mut coeff_ctx, ref mut luma_tx_types, ref mut residual_blocks, ref mut residual_arena, ref mut mv_grid, ref mut filter_records, ref mut slots, .. } = *sink;
+        let segment_lossless = work_unit.coeff_frame_facts().lossless_for_segment(usize::from(segment_id));
+        let residual = if skip != 0 { reset_inter_skip_coeff_contexts(coeff_ctx, frontier, n4w, n4h, block_chroma_subsampling(sequence.general.chroma_format_idc))?; None } else {
+            InterResidualReader {
+                work_unit, symbols, coeff_ctx, luma_tx_types, blocks: residual_blocks, arena: residual_arena, core, frontier,
+                frame_mi: (params.mi_rows, params.mi_cols), chroma: sequence.general.chroma_format_idc, segment_lossless, tile_offset,
+            }.read()?
         };
-        filter_records.record_inter_leaf(frontier, residual.as_ref(), sub_pu_size, block_qindex, lossless, sequence.general.chroma_format_idc, residual_blocks)?;
-        let flags = syntax.flag_syntax(block.ref_frame0);
-        block.residual = residual;
-        let placed = placed_inter_block_at(
-            frontier, (work_unit.mi_row_range().start as usize, work_unit.mi_col_range().start as usize),
-            (n4w, n4h), sequence.general.chroma_format_idc != ChromaFormatIdc::Monochrome, block,
-        );
-        let leaf = mv_grid.record_flags(frontier.r, frontier.c, n4w, n4h, flags);
+        filter_records.record_inter_leaf(frontier, residual.as_ref(), sub_pu_size, block_qindex, segment_lossless.unwrap_or(false), sequence.general.chroma_format_idc, residual_blocks)?;
+        let leaf = mv_grid.record_flags(frontier.r, frontier.c, n4w, n4h, syntax.flag_syntax(block.ref_frame0));
         let index = slots.len() as u32;
-        slots.extend(core::iter::once_with(|| tile::LeafSlot::PendingInter(deferred_recon::PendingInterCommand {
-            placed, syntax, segment_id, qindex: block_qindex, leaf,
-        })));
-        Ok(index)
+        slots.push(tile::LeafSlot::PendingInter(deferred_recon::PendingInterBlock {
+            block, syntax, leaf, residual, segment_id, qindex: block_qindex,
+        }));
+        let start = (work_unit.mi_row_range().start as usize, work_unit.mi_col_range().start as usize);
+        let placement = prediction::InterPlacement::new(frontier, start, sequence.general.chroma_format_idc != ChromaFormatIdc::Monochrome);
+        store_leaf(sink, frontier, EntryState::Inter(index, placement));
+        Ok(())
     };
     pub(super) fn non_inter_flag_syntax(intrabc: Option<(bool, bool)>, frame_precision: u8) -> NeighbourFlagSyntax => {
         let mut syntax = NeighbourFlagSyntax {
@@ -926,7 +919,7 @@ inter_fns! {
         | TilePartitionTraversalError::Size(_) | TilePartitionTraversalError::Allowed(_)
         | TilePartitionTraversalError::Decision(_) | TilePartitionTraversalError::Cdf(_)
         | TilePartitionTraversalError::CoordinateUnderflow { .. } | TilePartitionTraversalError::CoordinateOverflow { .. }
-        | TilePartitionTraversalError::CoordinateOffsetOverflow { .. } | TilePartitionTraversalError::InvalidLoopRestorationUnitSize { .. }
+        | TilePartitionTraversalError::CoordinateOffsetOverflow { .. } | TilePartitionTraversalError::InvalidLoopRestorationUnitSize { .. } | TilePartitionTraversalError::LoopRestorationRange(_)
         | TilePartitionTraversalError::InvalidPartitionSubsize { .. } | TilePartitionTraversalError::InvalidRegionType { .. }
         | TilePartitionTraversalError::TooManyChildCalls | TilePartitionTraversalError::MissingIntraLumaModeState { .. } =>
             DecodeHeaderStateError::InvalidInterPartitionState.into(),
@@ -971,12 +964,11 @@ pub use tile::{ScheduledTileRecon, ScheduledTileWorkspace};
 pub(crate) use tip::{TipOutputStages, TipSpares, deblock_output as deblock_tip_output};
 
 use self::interintra::predict_interintra_planes;
-use self::prediction::placed_inter_block_at;
-use self::residual::{InterLumaTxTypeMap, read_inter_residual, reset_inter_skip_coeff_contexts};
+use self::residual::{InterLumaTxTypeMap, InterResidualReader, reset_inter_skip_coeff_contexts};
 use self::resolve::{
     CompoundJointMvProjection, CompoundMotionSyntax, InterBlockSyntax, InterMotionSyntax,
     MvResolutionState, PendingIntrabcBlock, SingleMotionSyntax, WarpDeltaSyntax, WarpModelSource,
-    WarpMotionSyntax, pending_intrabc_leaf, resolve_parsed_leaves,
+    WarpMotionSyntax, resolve_parsed_leaves,
 };
 use self::syntax::{
     effective_force_integer_mv, interp_filter_symbol, lowered_pred_mv,

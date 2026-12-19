@@ -8,6 +8,7 @@ members = [
     "crates/splot-tables",
     "crates/splot-recon",
     "crates/splot-decode",
+    "crates/splot-parser",
     "crates/splot-validate",
     "crates/splot-encode",
     "crates/splot-cli",
@@ -18,7 +19,7 @@ exclude = ["fuzz"]
 resolver = "3"
 
 [workspace.package]
-version = "0.9.0"
+version = "0.15.0"
 edition = "2024"
 rust-version = "1.100.0"
 authors = ["Bartosz Tomczyk <bartekplus@gmail.com>"]
@@ -27,18 +28,19 @@ license = "PolyForm-Noncommercial-1.0.0"
 publish = false
 
 [workspace.dependencies]
-splot-core = { path = "crates/splot-core", version = "0.9.0" }
-splot-parallel = { path = "crates/splot-parallel", version = "0.9.0" }
-splot-tables = { path = "crates/splot-tables", version = "0.9.0" }
-splot-recon = { path = "crates/splot-recon", version = "0.9.0" }
-splot-decode = { path = "crates/splot-decode", version = "0.9.0" }
-splot-validate = { path = "crates/splot-validate", version = "0.9.0" }
-splot-encode = { path = "crates/splot-encode", version = "0.9.0" }
+splot-core = { path = "crates/splot-core", version = "0.15.0" }
+splot-parallel = { path = "crates/splot-parallel", version = "0.15.0" }
+splot-tables = { path = "crates/splot-tables", version = "0.15.0" }
+splot-recon = { path = "crates/splot-recon", version = "0.15.0" }
+splot-decode = { path = "crates/splot-decode", version = "0.15.0" }
+splot-parser = { path = "crates/splot-parser", version = "0.15.0" }
+splot-validate = { path = "crates/splot-validate", version = "0.15.0" }
+splot-encode = { path = "crates/splot-encode", version = "0.15.0" }
 
 thiserror = "2"
 # Avoid macOS std mutex allocations on first use.
 parking_lot = "0.13"
-clap = { version = "4.6", features = ["derive"] }
+clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -103,6 +105,7 @@ panic = "abort"
 # CI correctness builds keep release runtime settings and parallelize code generation.
 [profile.ci-release]
 inherits = "release"
+incremental = true
 lto = "off"
 codegen-units = 16
 

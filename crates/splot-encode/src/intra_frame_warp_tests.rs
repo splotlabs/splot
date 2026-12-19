@@ -178,7 +178,9 @@ pub(super) fn zooming_stream(
             match step {
                 crate::gop::GopStep::Code(plan) => {
                     let source = zooming_frame(config, plan.display_index as u32);
-                    let mut coded = coder.code_frame(&source, &plan, qp, &[]).unwrap();
+                    let mut coded = coder
+                        .code_frame(&coder.state, &source, &plan, qp, &[])
+                        .unwrap();
                     let core = coded
                         .tip_output
                         .clone()
@@ -314,7 +316,7 @@ fn zoom_frames_code_warp_leaves() {
     let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
         warp: 1,
         compound_types: 0,
-        ..*Preset::new(6).unwrap().params()
+        ..*crate::test_support::tool_row(6)
     }));
     let mut coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
     let mut units = Vec::new();
@@ -323,7 +325,7 @@ fn zoom_frames_code_warp_leaves() {
     for frame in 0..2 {
         let plan = crate::gop::plan(u64::from(frame), config.keyint);
         let mut coded = coder
-            .code_frame(&zooming_frame(&config, frame), &plan, 90, &[])
+            .code_frame(&coder.state, &zooming_frame(&config, frame), &plan, 90, &[])
             .unwrap();
         warps += coded.warp.map_or(0, |used| used.leaves.0);
         expected.extend(recon_bytes(&coded, config.bit_depth));
@@ -364,6 +366,7 @@ fn warp_search_keeps_the_cheapest_models_under_the_bar() {
     let mut coder = IntraFrameCoder::with_preset(&config, with_warp(|_| {})).unwrap();
     let mut key = coder
         .code_frame(
+            &coder.state,
             &zooming_frame(&config, 0),
             &crate::gop::plan(0, config.keyint),
             90,
@@ -375,7 +378,7 @@ fn warp_search_keeps_the_cheapest_models_under_the_bar() {
     let core = plan
         .header(
             &coder.sequence,
-            &coder.references,
+            &coder.state.references,
             90,
             &FrameFilterParams::default(),
             crate::gop::frame_tools(
@@ -385,7 +388,8 @@ fn warp_search_keeps_the_cheapest_models_under_the_bar() {
             ),
         )
         .unwrap();
-    let mut writer = KeyFrameTileWriter::new(&coder.sequence, &core, &coder.references, 0).unwrap();
+    let mut writer =
+        KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
     let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
     let sb = writer.syntax().superblock_size4() * 4;
     let source = zooming_frame(&config, 1);

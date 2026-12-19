@@ -621,13 +621,14 @@ impl Search<'_> {
         let mut syntax = FilterSyntax::default();
         let skip_post_cdef = self.fast_level >= 3 && self.is_non_ref;
         let ccso = filter.enable_ccso && preset.ccso_candidates > 0 && !skip_post_cdef;
-        let deblocked = if params.deblocking == [false; 4] || !(filter.enable_cdef || ccso) {
+        let cdef = filter.enable_cdef && preset.cdef_strengths > 0;
+        let deblocked = if params.deblocking == [false; 4] || !(cdef || ccso) {
             None
         } else {
             Some(self.filtered(&params, self.recon, &[])?)
         };
         let deblocked = deblocked.as_ref().unwrap_or(self.recon);
-        if filter.enable_cdef {
+        if cdef {
             let derived = cdef_damping(self.qindex, self.recon.bit_depth());
             let dampings = (3..=6)
                 .filter(|&d| self.fast_level < 2 && preset.cdef_damping_search && d != derived);
@@ -683,7 +684,7 @@ impl Search<'_> {
                 preset.lr_unit_sizes
             };
             let (chosen, lr_on) = if preset.wiener_ns > 0 {
-                let pre_cdef = (filter.enable_cdef || ccso).then_some(deblocked);
+                let pre_cdef = (cdef || ccso).then_some(deblocked);
                 let mut best =
                     self.restoration_rd(&candidate(unit), &syntax, (preset, pre_cdef))?;
                 for size in (1..unit_sizes).map(|k| unit << k).filter(|&s| s <= 512) {

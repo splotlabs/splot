@@ -89,15 +89,3 @@ pub(crate) fn seq_header_payload_monotonic(id: u32, mono: bool) -> Vec<u8> {
 pub(crate) fn seq_header_obu_monotonic(x: u8, id: u32, mono: bool) -> Vec<u8> {
     seq_header_obu_ptl(x, id, 0, 0, false, mono)
 }
-pub(crate) fn cmvs_two_layer_stream(m0: bool, m1: bool) -> Vec<u8> {
-    obus![
-        td(),
-        annex_b_obu(0x50, &msdo_payload(0)),
-        seq_header_obu_monotonic(0, 0, m0),
-        seq_header_obu_monotonic(1, 1, m1),
-        annex_b_obu(0x10, &[]),
-        td(),
-        frame_obu_direct_seq_ref_layer(7, 0, 0, 0, 0),
-        frame_obu_direct_seq_ref_layer(7, 0, 0, 1, 1)
-    ]
-}

@@ -71,16 +71,17 @@ helpers! {
     pub(super) fn record_two_wide_column(grid: &mut NeighbourMvGrid, c: usize, vec: MotionVector) { record_single(grid, (8, c, 2, 8), 0, true, vec, true); }
     fn grid_with_block0() -> NeighbourMvGrid { let mut g = empty_grid(); record_inter(&mut g, 0, 0, true, BLOCK0_MV, true); g }
     fn stack_for(grid: &NeighbourMvGrid, block: &MvBlockContext) -> MvStack {
-        find_mv_stack(grid, block, MotionVector::ZERO, None, &WarpParamBank::new(), false, DrlReorder::Disabled, false)
+        find_mv_stack(grid, block, MotionVector::ZERO, None, (DrlReorder::Disabled, false), (None, None))
     }
     fn stack_with_temp(grid: &NeighbourMvGrid, block: &MvBlockContext, reorder: DrlReorder, temporal: Option<&TemporalMvContext>, order_hint: Option<OrderHintMvContext<'_>>) -> MvStack {
-        find_mv_stack_with_temporal(grid, block, MotionVector::ZERO, IDENTITY_WARP_PARAMS, None, &WarpParamBank::new(), false, reorder, temporal, order_hint, false)
+        find_mv_stack(grid, block, MotionVector::ZERO, None, (reorder, false), (temporal, order_hint))
     }
     fn stack_temp(grid: &NeighbourMvGrid, block: &MvBlockContext, reorder: DrlReorder, temporal: &TemporalMvContext) -> MvStack {
         stack_with_temp(grid, block, reorder, Some(temporal), Some(temporal.order_hint_mv_context()))
     }
     fn compound_stack(grid: &NeighbourMvGrid, block: &MvBlockContext, global_mvs: [MotionVector; 2], temporal: Option<&TemporalMvContext>) -> CompoundMvStack {
-        find_compound_mv_stack_with_temporal(grid, block, global_mvs, None, DrlReorder::Disabled, temporal)
+        let temporal = temporal.map(TemporalMvContext::view);
+        find_compound_mv_stack_upto(grid, block, global_mvs, None, DrlReorder::Disabled, temporal.as_ref(), ALL_CANDIDATES)
     }
     const fn tip_pair(past_ref: i8, future_ref: i8, past_offset: i32, future_offset: i32, ref_offset: i32) -> temporal::TipReferencePair {
         temporal::TipReferencePair { past_ref, future_ref, past_offset, future_offset, ref_offset }
@@ -204,32 +205,6 @@ test_fns! {
         assert_eq!((stack.candidate(1).mvs, stack.candidate(1).cwp_weight), ([mvs[0], mvs[2]], CWP_EQUAL));
     }
 
-    fn single_mv_storage_keeps_the_first_six_candidates() {
-        let (mut entries, mut prune_count) = (FixedStack::new(), 0);
-        for col in 0..MAX_REF_MV_STACK_SIZE as i32 {
-            assert_eq!(insert_mv_stack_entry(&mut entries, &mut prune_count, mv(0, col), 1, (-1, col)), StackInsert::Inserted);
-        }
-        assert_eq!(insert_mv_stack_entry(&mut entries, &mut prune_count, mv(0, 6), 1, (-1, 6)), StackInsert::Skipped);
-        assert_eq!(entries.len(), MAX_REF_MV_STACK_SIZE);
-        for (i, e) in entries.iter().enumerate() { assert_eq!((e.mv.col, e.offsets), (i as i32, (-1, i as i32))); }
-        prune_count = 0;
-        assert_eq!(insert_mv_stack_entry(&mut entries, &mut prune_count, mv(0, 1), 1, (-1, 9)), StackInsert::Updated);
-        assert_eq!((entries.len(), entries[1].weight), (MAX_REF_MV_STACK_SIZE, 2));
-    }
-
-    fn compound_mv_storage_keeps_the_first_six_candidates() {
-        let (mut entries, mut prune_count) = (FixedStack::new(), 0);
-        let mk = |col: i32| CompoundMvCandidate { mvs: [mv(0, col), mv(1, col)], cwp_weight: col as i16 };
-        for col in 0..MAX_REF_MV_STACK_SIZE as i32 {
-            assert_eq!(insert_compound_mv_stack_entry(&mut entries, &mut prune_count, mk(col), 1), StackInsert::Inserted);
-        }
-        assert_eq!(insert_compound_mv_stack_entry(&mut entries, &mut prune_count, mk(6), 1), StackInsert::Skipped);
-        assert_eq!(entries.len(), MAX_REF_MV_STACK_SIZE);
-        for (i, e) in entries.iter().enumerate() {
-            assert_eq!((e.candidate.mvs[0].col, e.candidate.mvs[1].col, e.candidate.cwp_weight), (i as i32, i as i32, i as i16));
-        }
-    }
-
     fn warp_sample_storage_keeps_the_first_eight_samples() {
         let mut grid = NeighbourMvGrid::new(3, 10).unwrap();
         for col in 0..10 { record_single(&mut grid, (0, col, 1, 1), 0, false, mv(col as i32, -(col as i32)), false); }
@@ -258,7 +233,7 @@ test_fns! {
         let mut grid = empty_grid();
         for (r, c, v) in [(0, 0, mv(0, 64)), (0, N4_32, mv(0, -32)), (N4_32, 0, mv(0, 32))] { record_inter(&mut grid, r, c, true, v, true); }
         let stack = stack_for(&grid, &block_at(N4_32, N4_32));
-        assert_eq!(stack.stack.len(), 4);
+        assert_eq!(stack.candidates().count(), 4);
         assert_eq!([0, 1, 2, 3].map(|i| stack.candidate(i)), [mv(0, 32), mv(0, -32), mv(0, 64), MotionVector::ZERO]);
     }
 
@@ -271,7 +246,7 @@ test_fns! {
 
     fn undecoded_later_sb_column_yields_no_candidate() {
         let stack = stack_for(&empty_sb_grid(), &sb_block_at(0, N4_64));
-        assert_eq!((stack.stack.len(), stack.candidate(0)), (1, MotionVector::ZERO));
+        assert_eq!((stack.candidates().count(), stack.candidate(0)), (1, MotionVector::ZERO));
     }
 
     fn single_ref_ctx_no_neighbour_is_one() {
@@ -307,7 +282,7 @@ test_fns! {
         let (empty, b0, b1, b3) = (empty_grid(), block_at(0, 0), block_at(0, N4_32), block_at(N4_32, N4_32));
         let (m0, n0, s0) = (find_mode_ctx(&empty, &b0), block_neighbour_ctx(&empty, &b0), stack_for(&empty, &b0));
         assert_eq!((m0.new_mv_context, m0.warp_mv_count, n0.is_inter_ctx(), n0.skip_mode_ctx(), n0.skip_ctx()), (0, 0, 0, 0, 0));
-        assert_eq!((s0.stack.len(), s0.candidate(0)), (1, MotionVector::ZERO));
+        assert_eq!((s0.candidates().count(), s0.candidate(0)), (1, MotionVector::ZERO));
         assert_eq!((n0.interp_filter_ctx(0, false), n0.interp_filter_ctx(0, true)), (usize::from(SWITCHABLE_FILTERS), usize::from(SWITCHABLE_FILTERS) + INTER_FILTER_COMP_OFFSET));
         assert_eq!((n0.compound_group_idx_ctx(false, Some(0)), n0.compound_group_idx_ctx(true, Some(0))), (0, 6));
 
@@ -343,11 +318,11 @@ test_fns! {
 
         let mut g_intra = empty_grid();
         record_block_full(&mut g_intra, (0, 0, N4_32, N4_32), false, -1, false, (MotionVector::ZERO, SWITCHABLE_FILTERS, false));
-        assert_eq!((find_mode_ctx(&g_intra, &b1).new_mv_context, block_neighbour_ctx(&g_intra, &b1).is_inter_ctx(), stack_for(&g_intra, &b1).stack.len()), (0, 3, 1));
+        assert_eq!((find_mode_ctx(&g_intra, &b1).new_mv_context, block_neighbour_ctx(&g_intra, &b1).is_inter_ctx(), stack_for(&g_intra, &b1).candidates().count()), (0, 3, 1));
 
         let mut g_mis = empty_grid();
         record_inter_ref(&mut g_mis, 0, 0, 1, true, BLOCK0_MV, true);
-        assert_eq!((find_mode_ctx(&g_mis, &b1).new_mv_context, stack_for(&g_mis, &b1).stack.len()), (0, 1));
+        assert_eq!((find_mode_ctx(&g_mis, &b1).new_mv_context, stack_for(&g_mis, &b1).candidates().count()), (0, 1));
 
         for (newmv, expected) in [([true, false], 1), ([false, true], 3)] {
             let mut g = empty_grid();
@@ -359,7 +334,7 @@ test_fns! {
         record_inter(&mut g_dup, 0, 0, false, BLOCK0_MV, true);
         record_inter(&mut g_dup, N4_32, 0, false, BLOCK0_MV, true);
         let s_dup = stack_for(&g_dup, &b3);
-        assert_eq!((s_dup.stack.len(), s_dup.candidate(0), s_dup.candidate(1)), (2, BLOCK0_MV, MotionVector::ZERO));
+        assert_eq!((s_dup.candidates().count(), s_dup.candidate(0), s_dup.candidate(1)), (2, BLOCK0_MV, MotionVector::ZERO));
 
         let mut g_sr = empty_grid();
         CompRec { refs: (0, 0), mvs: [mv(8, 16), mv(-8, 24)], ..CompRec::default() }.record(&mut g_sr);
@@ -410,19 +385,10 @@ test_fns! {
         let (g_end, b_end) = (NeighbourMvGrid::new_for_tile(0..8, 0..8).unwrap(), block_at(4, 4));
         let rej0 = t_end.motion_field_mv(0, 5, 5).unwrap();
         let s_end = stack_temp(&g_end, &b_end, DrlReorder::Disabled, &t_end);
-        assert!((0..s_end.stack.len()).all(|i| s_end.candidate(i) != rej0));
+        assert!((0..s_end.candidates().count()).all(|i| s_end.candidate(i) != rej0));
         let rej_c = [rej0, t_end.motion_field_mv(1, 5, 5).unwrap()];
         let c_end = compound_stack(&g_end, &MvBlockContext { ref_frame1: Some(1), ..b_end }, [MotionVector::ZERO; 2], Some(&t_end));
         assert!((0..MAX_REF_MV_STACK_SIZE).all(|i| c_end.candidate(i).mvs != rej_c));
-
-        let mut entries = FixedStack::from_entries([
-            CompoundMvStackEntry { candidate: CompoundMvCandidate { mvs: [MotionVector::ZERO; 2], cwp_weight: CWP_EQUAL }, weight: 6 },
-            CompoundMvStackEntry { candidate: CompoundMvCandidate { mvs: [mv(-8, 0), mv(-9, 1)], cwp_weight: CWP_EQUAL }, weight: 1 },
-        ]);
-        let mut prune = 0;
-        let b_lg = MvBlockContext { bw4: 16, bh4: 16, ref_frame1: Some(1), ..block_at(0, 0) };
-        compound_extra_search(&b_lg, [MotionVector::ZERO; 2], &mut entries, &mut prune);
-        assert_eq!((entries.len(), entries[2].candidate.mvs, entries[3].candidate.mvs), (4, [MotionVector::ZERO, mv(0, 1)], [mv(-8, 0), mv(-9, 0)]));
 
         let mut g_seed = NeighbourMvGrid::new_for_tile(0..32, 16..32).unwrap();
         record_single(&mut g_seed, (15, 16, 2, 1), 0, false, mv(4, -12), false);
@@ -432,25 +398,25 @@ test_fns! {
 
         let mut g_col = empty_grid();
         record_two_wide_column(&mut g_col, 6, mv(0, 16));
-        assert_eq!(stack_for(&g_col, &block_at(8, 8)).stack.len(), 2);
+        assert_eq!(stack_for(&g_col, &block_at(8, 8)).candidates().count(), 2);
         record_two_wide_column(&mut g_col, 4, mv(0, 48));
         let s_col = stack_for(&g_col, &block_at(8, 8));
-        assert_eq!((s_col.stack.len(), s_col.candidate(0), s_col.candidate(1)), (3, mv(0, 16), mv(0, 48)));
+        assert_eq!((s_col.candidates().count(), s_col.candidate(0), s_col.candidate(1)), (3, mv(0, 16), mv(0, 48)));
 
         let bw = block_at(4, 8);
         let stack_for_bank = |params| {
             let mut bank = WarpParamBank::new();
             bank.update(0, params);
-            find_mv_stack(&empty_grid(), &bw, MotionVector::ZERO, None, &bank, true, DrlReorder::Disabled, false)
+            [0, 1].map(|index| bank.find_candidate(&empty_grid(), &bw, IDENTITY_WARP_PARAMS, index))
         };
         let trans = [3 << 16, -2 << 16, 1 << 16, 0, 0, 1 << 16];
         let sw = stack_for_bank(trans);
-        assert_eq!(sw.warp_candidate(0), trans);
-        assert_eq!(warp_predicted_mv(sw.warp_candidate(0), &bw, MV_PRECISION_EIGHTH_PEL), mv(-16, 24));
-        assert_eq!(warp_predicted_mv(sw.warp_candidate(1), &bw, MV_PRECISION_EIGHTH_PEL), MotionVector::ZERO);
+        assert_eq!(sw[0], trans);
+        assert_eq!(warp_predicted_mv(sw[0], &bw, MV_PRECISION_EIGHTH_PEL), mv(-16, 24));
+        assert_eq!(warp_predicted_mv(sw[1], &bw, MV_PRECISION_EIGHTH_PEL), MotionVector::ZERO);
         let ss = stack_for_bank([0, 0, (1 << 16) + 1024, 0, 0, 1 << 16]);
-        assert_eq!(warp_predicted_mv(ss.warp_candidate(0), &bw, MV_PRECISION_EIGHTH_PEL), mv(0, 6));
-        assert_eq!(warp_predicted_mv(ss.warp_candidate(0), &bw, MV_PRECISION_HALF_PEL), mv(0, 6));
+        assert_eq!(warp_predicted_mv(ss[0], &bw, MV_PRECISION_EIGHTH_PEL), mv(0, 6));
+        assert_eq!(warp_predicted_mv(ss[0], &bw, MV_PRECISION_HALF_PEL), mv(0, 6));
 
         let mut g_cw = empty_grid();
         let (m0, m1) = ([320, -640, 65_536 + 256, -128, 192, 65_536 - 320], [-960, 480, 65_536 - 512, 96, -64, 65_536 + 448]);
@@ -471,9 +437,9 @@ test_fns! {
             record_single(&mut g_ro, (r, c, 1, 1), 0, true, v, true);
         }
         let b_ro = MvBlockContext { bw4: 4, bh4: 4, ..block_at(8, 8) };
-        let sorted = find_mv_stack(&g_ro, &b_ro, MotionVector::ZERO, None, &WarpParamBank::new(), false, DrlReorder::Constraint, false);
-        let unsorted = find_mv_stack(&g_ro, &b_ro, MotionVector::ZERO, None, &WarpParamBank::new(), false, DrlReorder::Constraint, true);
-        assert_eq!((sorted.stack.len(), sorted.candidate(0), sorted.candidate(3)), (5, heavy_mv, first_mv));
+        let sorted = find_mv_stack(&g_ro, &b_ro, MotionVector::ZERO, None, (DrlReorder::Constraint, false), (None, None));
+        let unsorted = find_mv_stack(&g_ro, &b_ro, MotionVector::ZERO, None, (DrlReorder::Constraint, true), (None, None));
+        assert_eq!((sorted.candidates().count(), sorted.candidate(0), sorted.candidate(3)), (5, heavy_mv, first_mv));
         assert_eq!((unsorted.candidate(0), unsorted.candidate(3)), (first_mv, heavy_mv));
 
         let mut g_tp = empty_grid();
@@ -481,7 +447,7 @@ test_fns! {
         record_single(&mut g_tp, (3, 5, 1, 1), 0, true, heavy_mv, true);
         let mut src = TemporalMotionField::new(MI_DIM, MI_DIM).unwrap();
         src.set_reference_metadata(true, (MI_DIM * 4, MI_DIM * 4), &[Some(0)]);
-        src.record_block(TemporalMotionBlock::new(4, 4, 2, 2, MI_DIM, MI_DIM, 2, [Some(0), None], [heavy_mv, MotionVector::ZERO], [None, None]));
+        src.record_block(TemporalMotionBlock::new([4, 4, 2, 2], TemporalRefs::new(2, [Some(StoredRef::new(0, &[Some(0)])), None]).stored([heavy_mv, MotionVector::ZERO])));
         let mut other = TemporalMotionField::new(MI_DIM, MI_DIM).unwrap();
         other.set_reference_metadata(true, (MI_DIM * 4, MI_DIM * 4), &[]);
         let t_dup = TemporalMvContext::from_references((MI_DIM, MI_DIM), 2, proj_cfg(MI_DIM), &[0, 1], &[true, true], &[1, 3], &[Some(Arc::new(src)), Some(Arc::new(other))]).unwrap();
@@ -493,30 +459,30 @@ test_fns! {
         let mut bank = RefMvBank::new();
         let mk = |n: i32| mv(n * 3, -n);
         for n in 1..=4 {
-            bank.update(0, None, mk(n), None, CWP_EQUAL, false);
-            bank.update(0, Some(1), mk(n), Some(mk(-n)), 10, false);
+            bank.update(0, None, mk(n), None, CWP_EQUAL);
+            bank.update(0, Some(1), mk(n), Some(mk(-n)), 10);
         }
-        let warp_bank = WarpParamBank::new();
         for row in [8, 16] {
             let block = MvBlockContext { bw4: 16, bh4: 16, mi_cols: 48, mi_rows: 48, ..block_at(row, 8) };
             let pair = MvBlockContext { ref_frame1: Some(1), ..block };
             for values in [[0; 7], [1, 2, 2, 3, 0, 0, 4], [1, 2, 2, 1, 3, 4, 2]] {
                 let mut grid = NeighbourMvGrid::new(48, 48).unwrap();
-                for (probe, n) in mv_stack_spatial_probes(&block).into_iter().zip(values) {
-                    if let Some(probe) = probe && n != 0 {
-                        let (r, c, _) = probe.adjusted_target(&block);
+                let (rows, cols, enabled) = mv_stack_spatial_probes(&block);
+                for (i, n) in values.into_iter().enumerate() {
+                    if enabled >> i & 1 != 0 && n != 0 {
+                        let (r, c) = (block.mi_row as i32 + rows[i], block.mi_col as i32 + cols[i]);
                         CompRec { rect: (r as usize, c as usize, 1, 1), mvs: [mk(n); 2], ..CompRec::default() }.record(&mut grid);
                     }
                 }
                 for reorder in [DrlReorder::Disabled, DrlReorder::Constraint, DrlReorder::Always] {
                     for limit in [1, 3, MAX_REF_MV_STACK_SIZE] {
                         let b = Some((&bank, limit));
-                        let single = |need| find_mv_stack_upto(&grid, &block, mk(5), IDENTITY_WARP_PARAMS, b, &warp_bank, false, reorder, None, None, false, need);
-                        let compound = |need| find_compound_mv_stack_upto(&grid, &pair, [mk(5), mk(-5)], b, reorder, None, need);
+                        let single = |need| find_mv_stack_upto(&grid, &block, mk(5), b, (reorder, false), (None, None), need).entries();
+                        let compound = |need| find_compound_mv_stack_upto(&grid, &pair, [mk(5), mk(-5)], b, reorder, None, need).entries();
                         let (full, full_pair) = (single(ALL_CANDIDATES), compound(ALL_CANDIDATES));
                         for need in 0..MAX_REF_MV_STACK_SIZE {
-                            assert_eq!(&single(need).stack[..], &full.stack[..full.stack.len().min(need + 1)]);
-                            assert_eq!(&compound(need).stack[..], &full_pair.stack[..full_pair.stack.len().min(need + 1)]);
+                            assert_eq!(single(need), full[..full.len().min(need + 1)]);
+                            assert_eq!(compound(need), full_pair[..full_pair.len().min(need + 1)]);
                         }
                     }
                 }

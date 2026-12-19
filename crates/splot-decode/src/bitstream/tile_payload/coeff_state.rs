@@ -3,7 +3,6 @@
 
 //! AV2 tile-local coefficient context state.
 
-use core::cell::Cell;
 use core::ops::Range;
 use std::collections::TryReserveError;
 
@@ -14,15 +13,16 @@ use crate::tile::block_context::plane_subsampling;
 
 const PLANE_COUNT: usize = 3;
 const MAX_ADJUSTED_TX_EXTENT: usize = 32;
-pub(crate) const LEVEL_GRID_PAD: usize = 4;
-pub(crate) const LEVEL_STRIDE: usize = MAX_ADJUSTED_TX_EXTENT + LEVEL_GRID_PAD;
+/// Padding rows and columns around a coefficient level grid.
+pub const LEVEL_GRID_PAD: usize = 4;
+/// Row stride of the padded coefficient level grid.
+pub const LEVEL_STRIDE: usize = MAX_ADJUSTED_TX_EXTENT + LEVEL_GRID_PAD;
 const MAX_PADDED_COEFF_LEN: usize = LEVEL_STRIDE * (MAX_ADJUSTED_TX_EXTENT + LEVEL_GRID_PAD);
 pub(crate) const LEVEL_INDEX_MASK: usize = MAX_PADDED_COEFF_LEN.next_power_of_two() - 1;
-pub(crate) const LEVEL_GRID_LEN: usize = 2 * (LEVEL_INDEX_MASK + 1);
+/// Total length of a padded [`LevelGrid`].
+pub const LEVEL_GRID_LEN: usize = 2 * (LEVEL_INDEX_MASK + 1);
 /// A block's level grid; entries past its padded extent are zero.
 pub type LevelGrid = [u8; LEVEL_GRID_LEN];
-static ZERO_LEVEL_GRID: LevelGrid = [0; LEVEL_GRID_LEN];
-static ZERO_QUANT_SIGN: [i8; MAX_PADDED_COEFF_LEN] = [0; MAX_PADDED_COEFF_LEN];
 pub(crate) const LEVEL_WORDS_MASK: usize = 2047;
 pub(crate) type CoeffLevelWords = [u32; LEVEL_WORDS_MASK + 1 + 256];
 pub(crate) type CoeffNonzeroList = [u32; 1024];
@@ -34,28 +34,7 @@ pub(crate) const CUL_LEVEL_MASK: u8 = (1 << DC_CATEGORY_SHIFT) - 1;
 type Res<T> = Result<T, TileCoeffStateError>;
 use TileCoeffStateError as E;
 
-type CoeffBlockBuffers = (Vec<u8>, usize, Vec<i8>, usize);
-
-std::thread_local! {
-    static COEFF_BLOCK_BUFFERS: Cell<Option<CoeffBlockBuffers>> = const { Cell::new(None) };
-}
-
-#[inline]
-fn zero_buffer<T: Default + Copy>(mut buf: Vec<T>, len: usize) -> Result<Vec<T>, TryReserveError> {
-    buf.clear();
-    if buf.capacity() < len {
-        buf.try_reserve_exact(len)?;
-    }
-    buf.resize(len, T::default());
-    Ok(buf)
-}
-
 pub_structs! {
-    #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct TransformCoeffBlockState {
-        width: usize, height: usize, level_len: usize,
-        level: Vec<u8>, quant_sign: Vec<i8>, sign_end: usize,
-    }
     #[derive(Clone, Debug, Eq, PartialEq, Default)]
     pub struct TileCoeffContextState {
         plane_row_origins: [usize; PLANE_COUNT], plane_col_origins: [usize; PLANE_COUNT],
@@ -65,7 +44,7 @@ pub_structs! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) struct CoeffBlockLines {
         pub(crate) plane: usize, pub(crate) x4: usize, pub(crate) y4: usize,
-        above_end: usize, left_end: usize, pub(crate) w4: usize, pub(crate) h4: usize,
+        above_end: usize, left_end: usize,
     }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct CoeffContextUpdate {
@@ -84,8 +63,6 @@ error_enums! {
     pub enum TileCoeffStateError {
         #[error("coefficient context state dimensions must be nonzero, got {mi_rows}x{mi_cols}")]
         EmptyTileDimensions { mi_rows: usize, mi_cols: usize },
-        #[error("invalid adjusted transform {axis} {value}; expected 1..={MAX_ADJUSTED_TX_EXTENT}")]
-        InvalidAdjustedTransformExtent { axis: &'static str, value: usize },
         #[error("{operation} overflow: left {left}, right {right}")]
         ArithmeticOverflow { operation: &'static str, left: usize, right: usize },
         #[error("coefficient state allocation failed: {0}")]
@@ -100,88 +77,8 @@ error_enums! {
         CoordinateOverflow { coordinate: &'static str, base: usize, offset: usize },
         #[error("{context} range {start}..{end} exceeds coefficient context line length {len}")]
         ContextRangeOutOfBounds { context: &'static str, start: usize, end: usize, len: usize },
-        #[error("coefficient transform coordinate ({row},{col}) exceeds adjusted block {height}x{width}")]
-        TransformCoordinateOutOfBounds { row: usize, col: usize, height: usize, width: usize },
         #[error("invalid coefficient context subsampling {axis} shift {value}")]
         InvalidSubsampling { axis: &'static str, value: u32 },
-    }
-}
-
-impl Drop for TransformCoeffBlockState {
-    fn drop(&mut self) {
-        if self.level.len() != LEVEL_GRID_LEN {
-            return;
-        }
-        let _ = COEFF_BLOCK_BUFFERS.try_with(|slot| {
-            slot.set(Some((
-                core::mem::take(&mut self.level),
-                self.level_len,
-                core::mem::take(&mut self.quant_sign),
-                self.sign_end,
-            )));
-        });
-    }
-}
-
-impl TransformCoeffBlockState {
-    #[expect(
-        clippy::inline_always,
-        reason = "measured: an out-of-line return spills the state through memory"
-    )]
-    #[inline(always)]
-    pub fn new(width: usize, height: usize) -> Res<Self> {
-        Self::allocation(width, height)?;
-        let level_len = LEVEL_STRIDE * (height + LEVEL_GRID_PAD);
-        let (mut level, used_len, mut quant_sign, sign_end) =
-            COEFF_BLOCK_BUFFERS.with(Cell::take).unwrap_or_default();
-        if level.len() == LEVEL_GRID_LEN {
-            if let Some(used) = level.get_mut(..used_len) {
-                used.fill(0);
-            }
-        } else {
-            level = zero_buffer(level, LEVEL_GRID_LEN)?;
-        }
-        quant_sign.clear();
-        Ok(Self {
-            width,
-            height,
-            level_len,
-            level,
-            quant_sign,
-            sign_end,
-        })
-    }
-
-    pub_getters! {
-        "Adjusted transform block width." #[must_use] const fn width(&self) -> usize => self.width;
-        "Adjusted transform block height." #[must_use] const fn height(&self) -> usize => self.height;
-        "Padded level grid." #[must_use] fn level(&self) -> &LevelGrid => self.level.first_chunk().unwrap_or(&ZERO_LEVEL_GRID);
-        "Mutable level grid." fn level_mut(&mut self) -> &mut [u8] => &mut self.level;
-        "Row stride of the padded level and sign grids." #[must_use] const fn level_stride(&self) -> usize => LEVEL_STRIDE;
-        "Quantized sign grid." #[must_use] fn quant_sign(&self) -> &[i8] => if self.quant_sign.is_empty() { &ZERO_QUANT_SIGN[..self.level_len] } else { &self.quant_sign };
-    }
-
-    crate_getters! {
-        pub(crate) fn allocation(width: usize, height: usize) -> Res<usize> {
-            if !(1..=MAX_ADJUSTED_TX_EXTENT).contains(&width) { return Err(E::InvalidAdjustedTransformExtent { axis: "width", value: width }); }
-            if !(1..=MAX_ADJUSTED_TX_EXTENT).contains(&height) { return Err(E::InvalidAdjustedTransformExtent { axis: "height", value: height }); }
-            checked_mul("width * height", width, height)
-        }
-        pub fn ensure_quant_sign(&mut self) {
-            if self.quant_sign.is_empty() {
-                let mut buf = core::mem::take(&mut self.quant_sign);
-                buf.truncate(self.level_len);
-                let dirty = self.sign_end.min(buf.len());
-                buf[..dirty].fill(0);
-                if buf.len() < self.level_len { buf.resize(self.level_len, 0); }
-                (self.quant_sign, self.sign_end) = (buf, 0);
-            }
-        }
-        pub fn set_level(&mut self, row: usize, col: usize, value: u32) -> Res<()> { let idx = self.index(row, col)?; debug_assert!(u8::try_from(value).is_ok()); self.level[idx] = value as u8; Ok(()) }
-        pub fn set_quant_sign(&mut self, row: usize, col: usize, value: i8) -> Res<()> { let idx = self.index(row, col)?; self.ensure_quant_sign(); self.quant_sign[idx] = value; self.sign_end = self.sign_end.max(idx + 1); Ok(()) }
-        #[cfg(test)] pub(crate) fn level_at(&self, row: usize, col: usize) -> Res<u32> => Ok(u32::from(self.level[self.index(row, col)?]));
-        #[cfg(test)] pub(crate) fn quant_sign_at(&self, row: usize, col: usize) -> Res<i8> => Ok(self.quant_sign()[self.index(row, col)?]);
-        fn index(&self, row: usize, col: usize) -> Res<usize> => if row >= self.height || col >= self.width { Err(E::TransformCoordinateOutOfBounds { row, col, height: self.height, width: self.width }) } else { Ok(row * LEVEL_STRIDE + col) };
     }
 }
 
@@ -195,7 +92,11 @@ impl TileCoeffContextState {
         }
         fn ensure_levels(&mut self) -> Res<()> {
             const LEN: usize = LEVEL_WORDS + core::mem::size_of::<CoeffNonzeroList>() / 4;
-            if self.levels.len() != LEN { self.levels = zero_buffer(core::mem::take(&mut self.levels), LEN)?; }
+            if self.levels.len() != LEN {
+                self.levels.clear();
+                self.levels.try_reserve_exact(LEN)?;
+                self.levels.resize(LEN, 0);
+            }
             Ok(())
         }
         pub fn update_after_coeffs(&mut self, input: CoeffContextUpdate) -> Res<()> {
@@ -332,8 +233,6 @@ impl TileCoeffContextState {
             y4,
             above_end: above.end,
             left_end: left.end,
-            w4,
-            h4,
             plane,
         })
     }

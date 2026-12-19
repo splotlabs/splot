@@ -384,6 +384,13 @@ fn equal_adjacent_adaptation_determinism_trusted_and_rate_tables() {
     let (r1, r2) = (decode_run(), decode_run());
     assert!(r1 == r2 && r1.1 < 0);
     let trusted = SymbolDecoderConfig::new().with_cdf_validation_mode(CdfValidationMode::Trusted);
+    for mut row in [[0, 16_384, 32_768, 0, 0], [1, 1, 32_767, 0, 0]] {
+        let mut scalar = SymbolDecoder::with_config(&[0; 8], trusted).unwrap();
+        let mut fast = scalar.clone();
+        let expected = scalar.read_symbol(&mut row.map(i32::from)).unwrap();
+        assert_eq!(fast.read_trusted(&mut row), u32::from(expected.get()));
+        assert_eq!(fast.checkpoint(), scalar.checkpoint());
+    }
     for mut bad in [
         vec![100_000, 0, 5],
         vec![-1, 0, 0],

@@ -8,4 +8,4 @@
 # Never raise max_deletable_lines above 0; ratchet max_total_deletable_lines down as tests consolidate.
 
 max_deletable_lines = 0
-max_total_deletable_lines = 421
+max_total_deletable_lines = 0

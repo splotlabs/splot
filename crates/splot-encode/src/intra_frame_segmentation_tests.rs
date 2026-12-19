@@ -115,7 +115,9 @@ fn ext_segment_stream_mode(
                     } else {
                         Vec::new()
                     };
-                    let mut coded = coder.code_frame(&source, &plan, qp, &sb_quant).unwrap();
+                    let mut coded = coder
+                        .code_frame(&coder.state, &source, &plan, qp, &sb_quant)
+                        .unwrap();
                     cores.push(
                         coded
                             .tip_output
@@ -337,7 +339,7 @@ fn ext_segmentation_exercises_skip_globalmv_temporal_ext_and_per_segment_qm() {
 
 #[test]
 fn ext_segmentation_keeps_globalmv_lambda_neutral_and_respects_chroma_changes() {
-    let mut preset = *crate::preset::Preset::new(6).unwrap().params();
+    let mut preset = *crate::test_support::tool_row(6);
     preset.segmentation = 2;
     let mut inter_header = crate::headers::EncoderSegmentation::default();
     inter_header.alt_q[0] = Some(-10);
@@ -374,11 +376,11 @@ fn ext_segmentation_keeps_globalmv_lambda_neutral_and_respects_chroma_changes() 
     changed_planes[1].fill(240);
     let f1 = SourceFrame::new(&cfg, 1, changed_planes).unwrap();
     let p0 = crate::gop::plan(0, cfg.keyint);
-    let mut c0 = coder.code_frame(&f0, &p0, 120, &[]).unwrap();
+    let mut c0 = coder.code_frame(&coder.state, &f0, &p0, 120, &[]).unwrap();
     coder.commit(&mut c0).unwrap();
     crate::tile_writer::CODED_EXT_SEG.set([0; 5]);
     let p1 = crate::gop::plan(1, cfg.keyint);
-    let mut c1 = coder.code_frame(&f1, &p1, 120, &[]).unwrap();
+    let mut c1 = coder.code_frame(&coder.state, &f1, &p1, 120, &[]).unwrap();
     let stats = crate::tile_writer::CODED_EXT_SEG.get();
     coder.commit(&mut c1).unwrap();
     assert_eq!(stats[0], 0, "chroma change must not become SEG_LVL_SKIP");

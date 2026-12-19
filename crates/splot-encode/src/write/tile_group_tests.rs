@@ -49,26 +49,25 @@ fn round_trips_multi_tile_flag_set_explicit_range() {
     assert_round_trips(&structure(true, 1, 2), layout);
 }
 #[test]
-fn round_trips_explicit_range_tile_bits_boundary_one() {
-    let layout = TileGroupLayout::new(2, 1, 1, 0);
-    assert_eq!(layout.num_tiles, 2);
-    assert_eq!(layout.tile_bits(), 1);
-    assert_round_trips(&structure(true, 0, 1), layout);
-    assert_round_trips(&structure(true, 1, 1), layout);
-}
-#[test]
-fn round_trips_explicit_range_wider_tile_bits() {
-    let layout = TileGroupLayout::new(8, 8, 3, 3);
-    assert_eq!(layout.num_tiles, 64);
-    assert_eq!(layout.tile_bits(), 6);
-    assert_round_trips(&structure(true, 5, 63), layout);
-}
-#[test]
-fn round_trips_explicit_range_at_tile_bits_cap() {
-    let layout = TileGroupLayout::new(u32::MAX, 1, 200, 200);
-    assert_eq!(layout.num_tiles, u32::MAX);
-    assert_eq!(layout.tile_bits(), 32);
-    assert_round_trips(&structure(true, 0x1234_5678, u32::MAX - 1), layout);
+fn round_trips_explicit_ranges() {
+    type Case<'a> = (TileGroupLayout, u32, u32, &'a [(u32, u32)]);
+    let cases: &[Case<'_>] = &[
+        (TileGroupLayout::new(2, 1, 1, 0), 2, 1, &[(0, 1), (1, 1)]),
+        (TileGroupLayout::new(8, 8, 3, 3), 64, 6, &[(5, 63)]),
+        (
+            TileGroupLayout::new(u32::MAX, 1, 200, 200),
+            u32::MAX,
+            32,
+            &[(0x1234_5678, u32::MAX - 1)],
+        ),
+    ];
+    for &(layout, expected_tiles, expected_bits, ranges) in cases {
+        assert_eq!(layout.num_tiles, expected_tiles);
+        assert_eq!(layout.tile_bits(), expected_bits);
+        for &(start, end) in ranges {
+            assert_round_trips(&structure(true, start, end), layout);
+        }
+    }
 }
 #[test]
 fn rejects_incomplete_structure() {
@@ -86,76 +85,45 @@ fn rejects_incomplete_structure() {
     assert_eq!(writer.bit_len(), 0);
 }
 #[test]
-fn rejects_degenerate_layout() {
-    let layout = TileGroupLayout::new(0, 0, 0, 0);
-    assert_eq!(layout.num_tiles, 0);
-    let mut writer = BitWriter::new();
-    let err = write_tile_group_structure(&mut writer, &structure(false, 0, 0), layout).unwrap_err();
-    assert_eq!(
-        err,
-        WriteError::NonCanonicalTileGroup {
-            what: "degenerate_layout"
-        }
-    );
-    assert_eq!(writer.bit_len(), 0);
-}
-#[test]
-fn rejects_inferred_range_mismatch() {
-    let layout = TileGroupLayout::new(2, 2, 1, 1);
-    let mut writer = BitWriter::new();
-    let err = write_tile_group_structure(&mut writer, &structure(false, 0, 2), layout).unwrap_err();
-    assert_eq!(
-        err,
-        WriteError::NonCanonicalTileGroup {
-            what: "inferred_range_mismatch"
-        }
-    );
-    assert_eq!(writer.bit_len(), 0);
-}
-#[test]
-fn rejects_flag_without_multi_tile() {
-    let layout = TileGroupLayout::new(1, 1, 0, 0);
-    let mut writer = BitWriter::new();
-    let err = write_tile_group_structure(&mut writer, &structure(true, 0, 0), layout).unwrap_err();
-    assert_eq!(
-        err,
-        WriteError::NonCanonicalTileGroup {
-            what: "flag_without_multi_tile"
-        }
-    );
-    assert_eq!(writer.bit_len(), 0);
-}
-#[test]
-fn rejects_tg_range_inverted() {
-    let layout = TileGroupLayout::new(2, 2, 1, 1);
-    let mut writer = BitWriter::new();
-    let err = write_tile_group_structure(&mut writer, &structure(true, 2, 1), layout).unwrap_err();
-    assert_eq!(err, WriteError::NonCanonicalTileGroup { what: "tg_range" });
-    assert_eq!(writer.bit_len(), 0);
-}
-#[test]
-fn rejects_tg_range_out_of_field() {
-    let layout = TileGroupLayout::new(2, 2, 1, 1);
-    assert_eq!(layout.tile_bits(), 2);
-    let mut writer = BitWriter::new();
-    let err = write_tile_group_structure(&mut writer, &structure(true, 4, 5), layout).unwrap_err();
-    assert_eq!(err, WriteError::NonCanonicalTileGroup { what: "tg_range" });
-    assert_eq!(writer.bit_len(), 0);
-}
-#[test]
-fn rejects_tg_out_of_range() {
-    let layout = TileGroupLayout::new(3, 1, 1, 1);
-    assert_eq!(layout.num_tiles, 3);
-    assert_eq!(layout.tile_bits(), 2);
-    let mut writer = BitWriter::new();
-    let err = write_tile_group_structure(&mut writer, &structure(true, 0, 3), layout).unwrap_err();
-    assert_eq!(
-        err,
-        WriteError::NonCanonicalTileGroup {
-            what: "tg_out_of_range"
-        }
-    );
-    assert_eq!(writer.bit_len(), 0);
+fn rejects_non_canonical_tile_group_structures() {
+    let cases = [
+        (
+            TileGroupLayout::new(0, 0, 0, 0),
+            structure(false, 0, 0),
+            "degenerate_layout",
+        ),
+        (
+            TileGroupLayout::new(2, 2, 1, 1),
+            structure(false, 0, 2),
+            "inferred_range_mismatch",
+        ),
+        (
+            TileGroupLayout::new(1, 1, 0, 0),
+            structure(true, 0, 0),
+            "flag_without_multi_tile",
+        ),
+        (
+            TileGroupLayout::new(2, 2, 1, 1),
+            structure(true, 2, 1),
+            "tg_range",
+        ),
+        (
+            TileGroupLayout::new(2, 2, 1, 1),
+            structure(true, 4, 5),
+            "tg_range",
+        ),
+        (
+            TileGroupLayout::new(3, 1, 1, 1),
+            structure(true, 0, 3),
+            "tg_out_of_range",
+        ),
+    ];
+    for (layout, s, what) in cases {
+        let mut writer = BitWriter::new();
+        let err = write_tile_group_structure(&mut writer, &s, layout).unwrap_err();
+        assert_eq!(err, WriteError::NonCanonicalTileGroup { what });
+        assert_eq!(writer.bit_len(), 0);
+    }
 }
 
 #[cfg(test)]

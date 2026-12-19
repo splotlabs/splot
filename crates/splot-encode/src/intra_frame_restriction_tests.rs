@@ -34,10 +34,11 @@ fn stream(
     let mut config = config(width, height, bit_depth, preset, 120);
     config.chroma = chroma;
     config.threads = splot_parallel::ThreadCount::from(threads);
-    config.preset_overrides = overrides
-        .iter()
-        .map(|&(field, value)| (field.to_owned(), value.to_owned()))
-        .collect();
+    config.preset_overrides.extend(
+        overrides
+            .iter()
+            .map(|&(field, value)| (field.to_owned(), value.to_owned())),
+    );
     encode_frames(&config, (0..3).map(|index| panning_frame(&config, index)))
 }
 
@@ -260,7 +261,7 @@ fn restriction_switches_refuse_forms_the_syntax_cannot_carry() {
             "ccso_unit_sb",
         ),
     ] {
-        let mut preset = PRESETS[8];
+        let mut preset = *crate::test_support::tool_row(8);
         for &(name, value) in overrides {
             preset.set(name, value).unwrap();
         }

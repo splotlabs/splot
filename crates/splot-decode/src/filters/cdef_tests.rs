@@ -104,15 +104,15 @@ fn run_case<T: ReconSample + PartialEq + core::fmt::Debug>(
         if has_uv { noise(cw * ch, max, seed ^ 0xAAAA) } else { Vec::new() },
     );
     let fp = |y_pri, y_sec, uv_pri, uv_sec, damping| CdefFrameParams { y_pri, y_sec, uv_pri, uv_sec, damping };
-    let strengths = [fp(7, 2, 5, 1, 5), fp(0, 0, 0, 0, 5), fp(11, 4, 0, 2, 6)];
+    let strengths = [fp(7, 2, 5, 1, 5), fp(11, 4, 0, 2, 6), fp(0, 0, 0, 0, 5)];
     let (ur, uc) = (mr.div_ceil(CDEF_UNIT_MI), mc.div_ceil(CDEF_UNIT_MI));
     let grid = CdefUnitGrid::new(ur, uc, (0..ur * uc).map(|i| (i % 3) as u8).collect()).unwrap();
-    let skip_grid = skip.then(|| CdefSkipGrid::new(mr, mc, (0..mr * mc).map(|i| u8::from((i / 2 + i / mc).is_multiple_of(3))).collect()).unwrap());
+    let skip_grid = skip.then(|| CdefSkipGrid::new(mr, mc, (0..mr * mc).map(|i| u8::from((i / 2 + i / mc).is_multiple_of(3))).collect(), None).unwrap());
     let ll_grid = lossless.then(|| {
-        LosslessBlockGrid::from_deblock_blocks(mr, mc, &[DeblockBlock { r: 0, c: 0, n4w: 2, n4h: 2, tx: 0, skip: false, lossless: true, qindex: 0, prediction: DeblockPredictionUnit::new(0, 0, 0), sub_pu_size: None }], &[]).unwrap()
+        LosslessBlockGrid::from_deblock_blocks(mr, mc, &[DeblockBlock { r: 0, c: 0, n4w: 2, n4h: 2, tx: 0, flags: DeblockBlock::flags(Some(false), true), qindex: 0, prediction: DeblockPredictionUnit::new(0, 0), sub_pu_size: None }], &[]).unwrap()
     });
-    let cs = u32::from(bd.bits()) - 8;
-    let units = cdef_units(&strengths, cs, (sx, sy));
+    let (cs, mut units) = (u32::from(bd.bits()) - 8, [None; 8]);
+    fill_cdef_units(&mut units, &strengths, cs, (sx, sy));
     let lk = CdefLookup {
         strengths: &strengths, grid: &grid, tile_row_starts: tiles.map(|t| t.0), tile_col_starts: tiles.map(|t| t.1),
         skip_grid: skip_grid.as_ref(), lossless_grid: ll_grid.as_ref(), mi_rows: mr, mi_cols: mc, sub_x: sx, sub_y: sy, coeff_shift: cs, units: &units,
@@ -158,10 +158,15 @@ fn cdef_strip_oracle_and_stripe_identity() {
         ((68, 28), PixelFormat::Monochrome, None, true, false, 5),
     ] { run_case::<u8>(sz, fmt, BitDepth::Eight, tiles, skip, ll, seed); }
     run_case::<u16>((132, 68), PixelFormat::Yuv420, BitDepth::Ten, None, true, true, 3);
+    for w in [12, 39, 46].into_iter().chain(57..64).chain(81..89).chain(133..136) {
+        let tiles = (w > 64).then_some((&tr[..], &tc[..]));
+        run_case::<u8>((w, 28), PixelFormat::Yuv420, BitDepth::Eight, tiles, w % 2 == 0, false, w as u32);
+        run_case::<u16>((w, 28), PixelFormat::Yuv420, BitDepth::Ten, tiles, true, false, w as u32);
+    }
 
     let set = |y_pri, uv_pri| CdefFrameParams { y_pri, y_sec: 0, uv_pri, uv_sec: 0, damping: 5 };
     let grid = CdefUnitGrid::new(1, 2, vec![0, 1]).unwrap();
-    let skip_all = CdefSkipGrid::new(8, 32, vec![1; 8 * 32]).unwrap();
+    let skip_all = CdefSkipGrid::new(8, 32, vec![1; 8 * 32], None).unwrap();
     for (s, sk, exp) in [
         ([set(0, 0), set(0, 0)], None, [true, true]),
         ([set(0, 4), set(0, 0)], None, [true, false]),

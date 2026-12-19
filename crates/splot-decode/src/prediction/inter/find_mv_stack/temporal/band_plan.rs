@@ -14,7 +14,7 @@ use super::{
     ProjectedTemporalMotionField, TemporalMotionBand, TemporalMvContext, TemporalProjectionConfig,
     TemporalProjectionSource, TipReferencePair, TrajectoryState, derive_mv_from_trajectories,
     fill_temporal_sampling_gaps, prepare_tip_field, project_mv, project_temporal_motion_field,
-    selection,
+    selection, unpack_projected,
 };
 
 std::thread_local! {
@@ -52,7 +52,7 @@ fms_structs! {
         pub(super) spare_trajectories: Option<OwnedTrajectoryFields>,
     }
     pub(super) struct ScheduledTemporalProjection {
-        pub(super) slot: usize, pub(super) source: TemporalProjectionSource, pub(super) source_layout: MotionFieldLayout,
+        pub(super) slot: usize, pub(super) source: TemporalProjectionSource,
     }
 }
 
@@ -95,8 +95,8 @@ impl TemporalBandPlan {
         pub(crate) fn len(&self) -> usize => self.layout.band_count();
         pub(crate) fn rows8(&self, index: usize) -> Range<usize> => self.layout.rows8(index);
         pub(crate) fn requirements(&self, index: usize) -> impl Iterator<Item = (usize, usize)> + '_ => self.projections.iter().flatten().enumerate().filter(move |(pos, p)| {
-            index < p.source_layout.band_count()
-                && !self.projections[..*pos].iter().flatten().any(|prev| prev.slot == p.slot && index < prev.source_layout.band_count())
+            index < p.source.layout.band_count()
+                && !self.projections[..*pos].iter().flatten().any(|prev| prev.slot == p.slot && index < prev.source.layout.band_count())
         }).map(move |(_, p)| (p.slot, index));
 
         pub(crate) fn sources_settled(&self, index: usize, fields: &[Option<crate::prediction::inter::MotionFieldHandle>]) -> bool => {
@@ -129,9 +129,9 @@ impl TemporalBandPlan {
                     let mut output = ProjectedFieldBand { cells: &mut field.cells, width8, height8: self.layout.height8(), row_base: rows.start };
                     crate::support::reusable_scratch::with_reusable_scratch(&TEMPORAL_CHUNK_LANES, |lanes| -> crate::Result<()> {
                         for (pass, p) in self.projections.iter().flatten().enumerate() {
-                            if index >= p.source_layout.band_count() { continue; }
+                            if index >= p.source.layout.band_count() { continue; }
                             let src = source_band(p.slot, index).ok_or_else(err)?;
-                            if src.layout != p.source_layout || src.row_base8 != p.source_layout.rows8(index).start { return Err(err().into()); }
+                            if src.layout != p.source.layout || src.row_base8 != p.source.layout.rows8(index).start { return Err(err().into()); }
                             let mut traj = trajectories.as_mut().map(OwnedTrajectoryBand::as_band);
                             project_temporal_motion_field(backend, lanes, &p.source, src, rows.clone(), (self.config.step, self.config.unit_size8), traj.as_mut().map(|b| (b, pass != 0)), &mut output);
                         }
@@ -201,8 +201,8 @@ impl TemporalMvView<'_> {
         pub(in super::super) fn motion_field_mv(&self, ref_frame: i8, y8: usize, x8: usize) -> Option<MotionVector> => {
             if let Some(mv) = self.trajectory_cell(usize::try_from(ref_frame).ok()?, y8, x8) { return Some(mv); }
             let dist = self.context.ref_relative_dist(ref_frame)?;
-            let cell = self.context.projected_cell(y8, x8)?;
-            cell.valid.then(|| project_mv(cell.mv(), dist, cell.ref_offset()))
+            let (mv, offset) = unpack_projected(self.context.projected_cell(y8, x8)?)?;
+            Some(project_mv(mv, dist, offset))
         };
 
         pub(in super::super) fn derive_spatial_mv(&self, dst_ref: i8, cand_ref: i8, cand_mv: MotionVector, y8: usize, x8: usize) -> Option<MotionVector> => {

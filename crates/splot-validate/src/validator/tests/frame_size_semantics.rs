@@ -20,12 +20,6 @@ pub(crate) fn mfh_backed_clk_default_size(col_inc: u32) -> Vec<u8> {
     intra_structure_tail(&mut fb, col_inc);
     annex_b_obu(CLK_HEADER, &fb.into_bytes())
 }
-pub(crate) fn mfh_backed_clk_override_size(w: u32, h: u32, col_inc: u32) -> Vec<u8> {
-    let mut fb = Bits::default();
-    tbits! { fb; bit(1), uvlc(1), raw("01"), f(0, 1), f(w - 1, 8), f(h - 1, 8), zeros(3) }
-    intra_structure_tail(&mut fb, col_inc);
-    annex_b_obu(CLK_HEADER, &fb.into_bytes())
-}
 pub(crate) fn clk_frame_until_tile_info(fb: &mut Bits, w: u32, h: u32, bits: (u32, u32)) {
     tbits! { fb; bit(1), uvlc(0), uvlc(0), raw("01"), f(0, 1), f(w - 1, bits.0), f(h - 1, bits.1), zeros(3) }
 }
@@ -72,16 +66,16 @@ fn frame_size_semantics_cases_1() {
         };
     }
     mfh_sz! {
-        [&base, &big, mfh_backed_clk_override_size(16, 16, 0)] => (true, false);
-        [&base, &ok, mfh_backed_clk_override_size(16, 16, 0)] => (false, false);
-        [&base, mfh_obu_without_frame_size(), mfh_backed_clk_override_size(16, 16, 0)] => (false, false);
+        [&base, &big, clk_size_override(true, 16, 16, 0)] => (true, false);
+        [&base, &ok, clk_size_override(true, 16, 16, 0)] => (false, false);
+        [&base, mfh_obu_without_frame_size(), clk_size_override(true, 16, 16, 0)] => (false, false);
         [&base, &big, mfh_backed_clk_default_size(1)] => (true, false);
-        [&base, mfh_backed_clk_override_size(16, 16, 0)] => (false, false);
+        [&base, clk_size_override(true, 16, 16, 0)] => (false, false);
         [&base, &ok, mfh_backed_clk_default_size(0)] => (false, false);
         [&base, mfh_backed_clk_default_size(1)] => (false, false);
         [&base, &big, frame_obu_mfh_ref(CLK_HEADER, 1)] => (true, false);
         [&base, &ok, frame_obu_mfh_ref(CLK_HEADER, 1)] => (false, false);
-        [&base, &big, mfh_backed_clk_override_size(256, 8, 1)] => (true, true);
+        [&base, &big, clk_size_override(true, 256, 8, 1)] => (true, true);
     }
 }
 

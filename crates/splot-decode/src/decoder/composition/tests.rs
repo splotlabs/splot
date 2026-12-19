@@ -4,6 +4,7 @@
 use super::*;
 
 mod registered_atlas;
+mod source_map;
 use crate::{AtlasResamplingFilter as F, DataProps, Decoder, DecoderSettings, SendStatus};
 use splot_core::headers::atlas_segment::AtlasMultistreamSegment;
 use splot_core::simd::{SimdPolicy, resolve_backend};
@@ -127,19 +128,18 @@ helpers! {
             let acc = qs.iter().enumerate().fold(16_384i32, |a, (j, &q)| a + i32::from(cur[base + j * step]) * i32::from(q));
             (acc >> 15).clamp(0, max_v) as u16
         };
-        let (mut cur, mut ch) = (src.to_vec(), sh);
-        if ch != dh {
-            let mut out = vec![0u16; sw * dh];
-            for (y, (st, qs)) in oracle_weights_q15(ch, dh, f).iter().enumerate() {
-                for x in 0..sw { out[y * sw + x] = conv(&cur, st * sw + x, sw, qs); }
+        let (mut cur, mut cw, mut ch) = (src.to_vec(), sw, sh);
+        let rows_first = dw < sw && dh > sh;
+        for rows in [rows_first, !rows_first] {
+            if rows && cw != dw {
+                let hw = oracle_weights_q15(cw, dw, f);
+                cur = (0..ch).flat_map(|y| hw.iter().map(move |(st, qs)| (y * cw + st, qs))).map(|(base, qs)| conv(&cur, base, 1, qs)).collect();
+                cw = dw;
+            } else if !rows && ch != dh {
+                let vw = oracle_weights_q15(ch, dh, f);
+                cur = vw.iter().flat_map(|(st, qs)| (0..cw).map(move |x| (st * cw + x, qs))).map(|(base, qs)| conv(&cur, base, cw, qs)).collect();
+                ch = dh;
             }
-            (cur, ch) = (out, dh);
-        }
-        if sw != dw {
-            let mut out = vec![0u16; dw * ch];
-            let hw = oracle_weights_q15(sw, dw, f);
-            for y in 0..ch { for (x, (st, qs)) in hw.iter().enumerate() { out[y * dw + x] = conv(&cur, y * sw + st, 1, qs); } }
-            cur = out;
         }
         cur
     }
@@ -180,13 +180,13 @@ test_fns! {
         for (id, d) in [(PlaneId::Y, 0), (PlaneId::U, 3), (PlaneId::V, 7)] {
             let mut dst = [99u8; 8];
             for (s, data) in [(seg(9, 2, 0, 2, 2), b), (seg(4, 0, 0, 2, 2), a)] {
-                render::paint(be, &mut dst, &mut [], &mut work, g444, id, &s, view(&data.map(|n| n + d), 2, 2), None).unwrap();
+                render::paint(be, render::CanvasBufMut::Eight(&mut dst), render::CanvasBufMut::Eight(&mut []), &mut work, g444, id, &s, PictureSamples::Eight(view(&data.map(|n| n + d), 2, 2)), None).unwrap();
             }
             assert_eq!(dst, [10, 20, 100, 110, 30, 40, 120, 130].map(|n| n + d));
         }
         let mut dst = [99u8; 8];
         for (s, data) in [(seg(4, 1, 0, 2, 2), a), (seg(9, 2, 1, 4, 2), b)] {
-            render::paint(be, &mut dst, &mut [], &mut work, g444, PlaneId::Y, &s, view(&data, 2, 2), None).unwrap();
+            render::paint(be, render::CanvasBufMut::Eight(&mut dst), render::CanvasBufMut::Eight(&mut []), &mut work, g444, PlaneId::Y, &s, PictureSamples::Eight(view(&data, 2, 2)), None).unwrap();
         }
         assert_eq!(dst, [99, 10, 20, 99, 99, 30, 100, 100]);
 
@@ -194,7 +194,7 @@ test_fns! {
         let wts = [0u8, 63, 128, 93, 255, 0, 0, 0, 0, 0];
         let g420 = geom([8, 4], [4, 2], BitDepth::Ten, PixelFormat::Yuv420);
         let alpha_in = (seg(9, 2, 0, 5, 2), PictureSamples::Eight(view(&wts, 5, 2)));
-        render::paint(be, &mut dst10, &mut tmp, &mut work, g420, PlaneId::U, &seg(4, 0, 0, 8, 4), view(&[220u16; 8], 4, 2), Some((&alpha_in.0, alpha_in.1))).unwrap();
+        render::paint(be, render::CanvasBufMut::Ten(&mut dst10), render::CanvasBufMut::Ten(&mut tmp), &mut work, g420, PlaneId::U, &seg(4, 0, 0, 8, 4), PictureSamples::Ten(view(&[220u16; 8], 4, 2)), Some((&alpha_in.0, alpha_in.1))).unwrap();
         assert_eq!(dst10, [220, 20, 120, 219, 220, 220, 220, 220]);
 
         let (mut out, src) = ([0u16; 33], (0..701u16).collect::<Vec<_>>());
@@ -290,7 +290,7 @@ test_fns! {
         for flt in [F::BILINEAR, F::LANCZOS3] {
             macro_rules! pf {
                 ($dst:expr, $rs:expr, $g:expr, $id:expr, $seg:expr, $v:expr, $al:expr, $cache:expr) => {
-                    render::paint_filtered(be, $dst, $rs, &mut ar, $g, $id, $seg, $v, $al, flt, $cache, &mut tp, &mut sc).unwrap();
+                    render::paint_filtered(be, render::CanvasBufMut::Ten($dst), render::CanvasBufMut::Ten($rs), &mut ar, $g, $id, $seg, PictureSamples::Ten($v), $al, flt, $cache, &mut tp, &mut sc).unwrap();
                 };
             }
             let mut cache = resample::PlanCache::default();

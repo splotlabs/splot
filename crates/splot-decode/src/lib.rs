@@ -78,14 +78,15 @@ mod test_support;
 #[doc(hidden)]
 mod tile;
 
-pub use bitstream::stream_plan;
+pub use bitstream::{extraction, stream_plan};
 pub use context::DecodeContext;
 use core::fmt;
 pub use decoder::{
-    AtlasComposite, AtlasCompositionError, AtlasCompositor, AtlasResamplingFilter, BaseQuantizer,
-    BaseQuantizerOrigin, CodedFrameEvent, DataProps, Decoder, DecoderSettings, FilmGrainState,
-    ObuLocation, ParseAtlasResamplingFilterError, Picture, PictureFrame, PictureProvenance,
-    PictureSamples, ResamplingFunction, SendStatus,
+    AtlasComposite, AtlasCompositionError, AtlasCompositor, AtlasResamplingFilter,
+    AtlasSampleInputs, AtlasSampleSource, AtlasSourceMap, BaseQuantizer, BaseQuantizerOrigin,
+    CodedFrameEvent, DataProps, Decoder, DecoderSettings, FilmGrainState, ObuLocation,
+    ParseAtlasResamplingFilterError, Picture, PictureFrame, PictureProvenance, PictureSamples,
+    ResamplingFunction, SendStatus,
 };
 pub use diagnostic::{
     DecodeDiagnosticDetails, DecodeDiagnosticReport, DecodeMalformedSourceDetails,

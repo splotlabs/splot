@@ -2,18 +2,16 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
-use splot_core::bitio::BitReader;
+use crate::write::test_support::assert_write_roundtrip;
 use splot_core::headers::buffer_removal_timing::{
     BufferRemovalOpTiming, parse_buffer_removal_timing,
 };
-use splot_core::span::ByteOffset;
 fn round_trip(brt: &BufferRemovalTiming) {
-    let mut writer = BitWriter::new();
-    write_buffer_removal_timing(&mut writer, brt).unwrap();
-    let bytes = writer.into_bytes();
-    let mut reader = BitReader::new(&bytes, ByteOffset::new(0));
-    let reparsed = parse_buffer_removal_timing(&mut reader).unwrap();
-    assert_eq!(&reparsed, brt);
+    assert_write_roundtrip(
+        brt,
+        write_buffer_removal_timing,
+        parse_buffer_removal_timing,
+    );
 }
 fn op(index: u8, br_time_op: Option<u32>) -> BufferRemovalOpTiming {
     BufferRemovalOpTiming {
@@ -42,57 +40,46 @@ fn ops_dependent_round_trips() {
     });
 }
 #[test]
-fn op_count_mismatch_rejects_without_writing() {
-    let brt = BufferRemovalTiming::OperatingPointSet {
-        br_ops_id: 0,
-        br_ops_cnt: 2,
-        op_times: vec![op(0, None)],
-    };
-    let mut writer = BitWriter::new();
-    let err = write_buffer_removal_timing(&mut writer, &brt).unwrap_err();
-    assert!(
-        matches!(err, WriteError::NonCanonicalBufferRemovalTiming { what } if what == "op_count"),
-        "expected op_count, got {err:?}"
-    );
-    assert_eq!(writer.bit_len(), 0);
-}
-#[test]
-fn non_canonical_op_index_rejects_without_writing() {
-    let brt = BufferRemovalTiming::OperatingPointSet {
-        br_ops_id: 0,
-        br_ops_cnt: 1,
-        op_times: vec![op(5, None)],
-    };
-    let mut writer = BitWriter::new();
-    let err = write_buffer_removal_timing(&mut writer, &brt).unwrap_err();
-    assert!(
-        matches!(err, WriteError::NonCanonicalBufferRemovalTiming { what } if what == "op_index"),
-        "expected op_index, got {err:?}"
-    );
-    assert_eq!(
-        writer.bit_len(),
-        0,
-        "scratch reject left bits in the caller's writer"
-    );
-}
-#[test]
-fn gated_br_time_op_mismatch_rejects() {
-    let brt = BufferRemovalTiming::OperatingPointSet {
-        br_ops_id: 0,
-        br_ops_cnt: 1,
-        op_times: vec![BufferRemovalOpTiming {
-            index: 0,
-            decoder_model_present: true,
-            br_time_op: None,
-        }],
-    };
-    let mut writer = BitWriter::new();
-    let err = write_buffer_removal_timing(&mut writer, &brt).unwrap_err();
-    assert!(
-        matches!(err, WriteError::NonCanonicalBufferRemovalTiming { what } if what == "op_decoder_model_flag"),
-        "expected op_decoder_model_flag, got {err:?}"
-    );
-    assert_eq!(writer.bit_len(), 0);
+fn non_canonical_ops_reject_without_writing() {
+    let cases = [
+        (
+            BufferRemovalTiming::OperatingPointSet {
+                br_ops_id: 0,
+                br_ops_cnt: 2,
+                op_times: vec![op(0, None)],
+            },
+            "op_count",
+        ),
+        (
+            BufferRemovalTiming::OperatingPointSet {
+                br_ops_id: 0,
+                br_ops_cnt: 1,
+                op_times: vec![op(5, None)],
+            },
+            "op_index",
+        ),
+        (
+            BufferRemovalTiming::OperatingPointSet {
+                br_ops_id: 0,
+                br_ops_cnt: 1,
+                op_times: vec![BufferRemovalOpTiming {
+                    index: 0,
+                    decoder_model_present: true,
+                    br_time_op: None,
+                }],
+            },
+            "op_decoder_model_flag",
+        ),
+    ];
+    for (brt, expected_what) in cases {
+        let mut writer = BitWriter::new();
+        let err = write_buffer_removal_timing(&mut writer, &brt).unwrap_err();
+        assert!(
+            matches!(err, WriteError::NonCanonicalBufferRemovalTiming { what } if what == expected_what),
+            "expected {expected_what}, got {err:?}"
+        );
+        assert_eq!(writer.bit_len(), 0);
+    }
 }
 #[test]
 fn out_of_range_br_time_rejects() {

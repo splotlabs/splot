@@ -141,8 +141,7 @@ fn clipped_residuals_surfaces_bands_and_packed_publish() {
 
     let mut ws = CurrentFrameWorkspace::<u8>::new(fi, 10).unwrap();
     let mut surf = CurrentFrameSurface::Frame(&mut ws);
-    surf.write_u16_rect_with(be, py, orig, &[20; 16], 4)
-        .unwrap();
+    surf.write_rect_with(be, py, orig, &[20; 16], 4).unwrap();
     surf.add_residual_rect_block_with(be, py, 0, 0, block(2, 2), &[5; 16])
         .unwrap();
     surf.add_constant_residual_rect_block_with(be, py, 0, 0, block(2, 2), -3)
@@ -210,8 +209,8 @@ fn clipped_residuals_surfaces_bands_and_packed_publish() {
     let f2 = w2.freeze_in_place_clamped_with_borders(false).unwrap();
     let pb = crate::PLANE_BORDER as u16;
     assert_eq!(f2.y().as_plane_ref().borders(), (pb, pb, pb));
-    assert_eq!(f2.y().as_plane_ref().samples()[0], 99);
-    assert_eq!(f2.into_plane_samples().take(py)[0], 99);
+    assert_eq!(f2.y().samples().as_ptr().addr() % 64, 0);
+    assert_eq!(f2.into_plane_samples().take(py)[48], 99);
 
     let fi288 = info(BitDepth::Ten, PixelFormat::Yuv420, 288, 16);
     for wid in [32, 64, 128, 256, 268] {

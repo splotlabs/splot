@@ -52,8 +52,12 @@ fn cfl_filters_decode_to_the_encoder_recon() {
     for chroma in CHROMAS.into_iter().filter(|chroma| !chroma.is_monochrome()) {
         for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
             for index in 1..3 {
-                let (units, recon, seq) =
-                    cfl_stream((2, chroma, bit_depth), &PRESETS[9], index, panning_frame);
+                let (units, recon, seq) = cfl_stream(
+                    (2, chroma, bit_depth),
+                    crate::test_support::tool_row(9),
+                    index,
+                    panning_frame,
+                );
                 assert_eq!(seq.intra.unwrap().cfl_ds_filter_index, index);
                 let name = format!("{chroma:?} {bit_depth:?} filter {index}");
                 assert_same_samples(&decode(&units.concat()), &recon, &name);
@@ -72,7 +76,7 @@ fn avm_decodes_cfl_filters_like_splot() {
     for (index, bit_depth) in [(1, BitDepth::Eight), (2, BitDepth::Ten)] {
         let (units, recon, _) = cfl_stream(
             (2, PixelFormat::Yuv420, bit_depth),
-            &PRESETS[9],
+            crate::test_support::tool_row(9),
             index,
             panning_frame,
         );
@@ -82,15 +86,15 @@ fn avm_decodes_cfl_filters_like_splot() {
 }
 
 /// Preset 9, fast enough for debug tests, with `set` applied.
-fn preset_with(set: fn(&mut PresetParams)) -> &'static PresetParams {
-    let mut preset = PRESETS[9];
+fn preset_with(set: impl FnOnce(&mut PresetParams)) -> &'static PresetParams {
+    let mut preset = *crate::test_support::tool_row(9);
     set(&mut preset);
     Box::leak(Box::new(preset))
 }
 
 /// Preset 9 with the MRL trials of preset 6.
 fn mrl_preset() -> &'static PresetParams {
-    preset_with(|p| p.mrl_trials = PRESETS[6].mrl_trials)
+    preset_with(|p| p.mrl_trials = crate::test_support::tool_row(6).mrl_trials)
 }
 
 /// Preset 9 with every IST set.
@@ -213,31 +217,63 @@ fn mhccp_frames_decode_to_the_encoder_recon_on_any_thread_count() {
     );
 }
 
-/// FSC streams decode to the encoder recon on any thread count.
+/// FSC, palette, integer-MV, and DIP streams decode to the encoder recon on any thread count.
 #[test]
-fn fsc_frames_decode_to_the_encoder_recon_on_any_thread_count() {
-    assert_tool_streams(
-        preset_with(|p| p.fsc = true),
-        preset_with(|p| p.fsc = false),
-        |seq| seq.transform_quant_entropy.unwrap().enable_fsc,
-    );
+fn tool_streams_decode_to_the_encoder_recon_on_any_thread_count() {
+    type Case = (fn(&mut PresetParams, bool), fn(&SequenceHeader) -> bool);
+    let cases: &[Case] = &[
+        (
+            |p, on| p.fsc = on,
+            |seq| seq.transform_quant_entropy.unwrap().enable_fsc,
+        ),
+        (
+            |p, on| p.palette = on,
+            |seq| seq.screen_content.unwrap().seq_force_screen_content_tools == 2,
+        ),
+        (
+            |p, on| p.integer_mv = on,
+            |seq| seq.screen_content.unwrap().seq_force_screen_content_tools == 2,
+        ),
+        (|p, on| p.dip = on, |seq| seq.intra.unwrap().enable_dip),
+    ];
+    for &(toggle, seq_flag) in cases {
+        assert_tool_streams(
+            preset_with(|p| toggle(p, true)),
+            preset_with(|p| toggle(p, false)),
+            seq_flag,
+        );
+    }
 }
 
-/// The key-frame search codes FSC leaves.
+/// The key-frame search codes FSC and DIP leaves.
 #[test]
-fn search_picks_fsc_leaves() {
-    let config = config(136, 72, BitDepth::Eight, 9, 90);
-    let coder = IntraFrameCoder::with_preset(&config, preset_with(|p| p.fsc = true)).unwrap();
-    let plan = crate::gop::plan(0, config.keyint);
-    let trees = search_frame(
-        &coder,
-        &plan,
-        &synthetic_frame(&config, 3),
-        config.bit_depth,
-    );
-    let fsc = |choice: &LeafChoice| choice.inter.is_none() && choice.modes.fsc;
-    let count: usize = trees.iter().map(|tree| leaves(tree, fsc)).sum();
-    assert!(count > 0);
+fn search_picks_fsc_and_dip_leaves() {
+    type Case = (BitDepth, fn(&mut PresetParams), fn(&LeafChoice) -> bool);
+    let cases: &[Case] = &[
+        (
+            BitDepth::Eight,
+            |p| p.fsc = true,
+            |choice| choice.inter.is_none() && choice.modes.fsc,
+        ),
+        (
+            BitDepth::Ten,
+            |p| p.dip = true,
+            |choice| choice.inter.is_none() && choice.modes.dip.is_some(),
+        ),
+    ];
+    for &(bit_depth, set_preset, pred) in cases {
+        let config = config(136, 72, bit_depth, 9, 90);
+        let coder = IntraFrameCoder::with_preset(&config, preset_with(set_preset)).unwrap();
+        let plan = crate::gop::plan(0, config.keyint);
+        let trees = search_frame(
+            &coder,
+            &plan,
+            &synthetic_frame(&config, 3),
+            config.bit_depth,
+        );
+        let count: usize = trees.iter().map(|tree| leaves(tree, pred)).sum();
+        assert!(count > 0);
+    }
 }
 
 /// AVM decodes the FSC key and inter frames to the encoder recon.
@@ -319,16 +355,6 @@ fn drawn_text(config: &Config, index: u32, stride: u32) -> SourceFrame {
         samples
     });
     SourceFrame::new(config, u64::from(index), planes).unwrap()
-}
-
-/// Palette streams decode to the encoder recon on any thread count.
-#[test]
-fn palette_frames_decode_to_the_encoder_recon_on_any_thread_count() {
-    assert_tool_streams(
-        preset_with(|p| p.palette = true),
-        preset_with(|p| p.palette = false),
-        |seq| seq.screen_content.unwrap().seq_force_screen_content_tools == 2,
-    );
 }
 
 /// Drawn text codes palette leaves in key frames and, over new text, in
@@ -438,7 +464,7 @@ fn source_stream(
 /// Preset 9 with local-area IntraBC on leaves down to 4x4 and SDP off (as
 /// the screen-content rows), and `intrabc_small` as `small` says.
 fn small_intrabc_preset(small: bool) -> &'static PresetParams {
-    let mut preset = PRESETS[9];
+    let mut preset = *crate::test_support::tool_row(9);
     (preset.intrabc, preset.intrabc_local, preset.intrabc_small) = (true, true, small);
     preset.sdp = false;
     preset.min_block_log2 = crate::preset::Levels::all(2);
@@ -634,23 +660,37 @@ fn subpel_intrabc_codes_fractional_vectors() {
     });
 }
 
+fn assert_avm_intrabc_cases(
+    cases: &[(PixelFormat, BitDepth)],
+    size: (u32, u32),
+    prefix: &str,
+    run: impl Fn(PixelFormat, BitDepth) -> (Vec<u8>, Vec<u8>, usize),
+) {
+    let Some(avmdec) = avm_decoder() else {
+        return;
+    };
+    for &(chroma, bit_depth) in cases {
+        let (units, recon, hits) = run(chroma, bit_depth);
+        assert!(hits > 0, "{chroma:?} {bit_depth:?}");
+        let name = format!("{prefix}-{chroma:?}");
+        let avm = avm_decode(&avmdec, &[units], size, bit_depth, &name);
+        assert!(avm == recon, "{chroma:?} {bit_depth:?}: AVM output differs");
+    }
+}
+
 /// AVM decodes the [`subpel_stream`] key frames to the encoder recon.
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_subpel_intrabc_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
-    for (chroma, bit_depth) in [
-        (PixelFormat::Yuv420, BitDepth::Eight),
-        (PixelFormat::Yuv422, BitDepth::Ten),
-    ] {
-        let (units, recon, quarter) = subpel_stream(true, (1, chroma, bit_depth));
-        assert!(quarter > 0, "{chroma:?} {bit_depth:?}");
-        let name = format!("subpel-intrabc-{chroma:?}");
-        let avm = avm_decode(&avmdec, &[units], (640, 128), bit_depth, &name);
-        assert!(avm == recon, "{chroma:?} {bit_depth:?}: AVM output differs");
-    }
+    assert_avm_intrabc_cases(
+        &[
+            (PixelFormat::Yuv420, BitDepth::Eight),
+            (PixelFormat::Yuv422, BitDepth::Ten),
+        ],
+        (640, 128),
+        "subpel-intrabc",
+        |chroma, bit_depth| subpel_stream(true, (1, chroma, bit_depth)),
+    );
 }
 
 /// [`intrabc_stream`] with IntraBC the only candidate where it has one and
@@ -718,7 +758,7 @@ fn avm_decodes_quarter_sample_intrabc_frames_like_splot() {
 /// Preset 9 with IntraBC, the local area as `local` says, and superblocks
 /// of `1 << sb_log2`.
 fn local_intrabc_preset(local: bool, sb_log2: u8) -> &'static PresetParams {
-    let mut preset = PRESETS[9];
+    let mut preset = *crate::test_support::tool_row(9);
     (preset.intrabc, preset.intrabc_local, preset.max_block_log2) = (true, local, sb_log2);
     Box::leak(Box::new(preset))
 }
@@ -836,7 +876,7 @@ fn intrabc_drl_streams_code_far_reference_vectors() {
     let tiled_core = tiled_plan
         .header(
             &tiled_coder.sequence,
-            &tiled_coder.references,
+            &tiled_coder.state.references,
             90,
             &FrameFilterParams::default(),
             crate::gop::frame_tools(
@@ -850,7 +890,7 @@ fn intrabc_drl_streams_code_far_reference_vectors() {
         let mut writer = KeyFrameTileWriter::new(
             &tiled_coder.sequence,
             &tiled_core,
-            &tiled_coder.references,
+            &tiled_coder.state.references,
             tile_index,
         )
         .unwrap();
@@ -925,7 +965,7 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     let core = key
         .header(
             &coder.sequence,
-            &coder.references,
+            &coder.state.references,
             90,
             &FrameFilterParams::default(),
             crate::gop::frame_tools(
@@ -935,7 +975,8 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
             ),
         )
         .unwrap();
-    let mut writer = KeyFrameTileWriter::new(&coder.sequence, &core, &coder.references, 0).unwrap();
+    let mut writer =
+        KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
     let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
     let sb = writer.syntax().superblock_size4() * 4;
     let source = tiled_text(&config, 0);
@@ -1248,16 +1289,6 @@ fn screen_streams_code_intrabc_leaves() {
     });
 }
 
-/// Integer-MV streams decode to the encoder recon on any thread count.
-#[test]
-fn integer_mv_frames_decode_to_the_encoder_recon_on_any_thread_count() {
-    assert_tool_streams(
-        preset_with(|p| p.integer_mv = true),
-        preset_with(|p| p.integer_mv = false),
-        |seq| seq.screen_content.unwrap().seq_force_screen_content_tools == 2,
-    );
-}
-
 /// An inter frame with `force_integer_mv` codes inter leaves whose vectors
 /// are all whole samples.
 #[test]
@@ -1312,33 +1343,6 @@ fn avm_decodes_palette_frames_like_splot() {
         let avm = avm_decode(&avmdec, &units, (136, 72), bit_depth, "palette");
         assert!(avm == recon, "palette {bit_depth:?}: AVM output differs");
     }
-}
-
-/// DIP streams decode to the encoder recon on any thread count.
-#[test]
-fn dip_frames_decode_to_the_encoder_recon_on_any_thread_count() {
-    assert_tool_streams(
-        preset_with(|p| p.dip = true),
-        preset_with(|p| p.dip = false),
-        |seq| seq.intra.unwrap().enable_dip,
-    );
-}
-
-/// The key-frame search codes DIP leaves.
-#[test]
-fn search_picks_dip_leaves() {
-    let config = config(136, 72, BitDepth::Ten, 9, 90);
-    let coder = IntraFrameCoder::with_preset(&config, preset_with(|p| p.dip = true)).unwrap();
-    let plan = crate::gop::plan(0, config.keyint);
-    let trees = search_frame(
-        &coder,
-        &plan,
-        &synthetic_frame(&config, 3),
-        config.bit_depth,
-    );
-    let dip = |choice: &LeafChoice| choice.inter.is_none() && choice.modes.dip.is_some();
-    let count: usize = trees.iter().map(|tree| leaves(tree, dip)).sum();
-    assert!(count > 0);
 }
 
 /// AVM decodes the DIP key and inter frames to the encoder recon.
@@ -1570,7 +1574,7 @@ fn tx_eob_skip_skips_zero_and_dc_blocks_and_is_thread_deterministic() {
             tx_partition_search: Levels::all(true),
             tcq_type_trellis,
             tx_eob_skip: skip,
-            ..PRESETS[9]
+            ..*crate::test_support::tool_row(9)
         }))
     };
     let stream = |threads: usize,
@@ -1698,7 +1702,7 @@ fn avm_decodes_tx_eob_skip_frames_like_splot() {
             tx_type_depth: 3,
             tx_type_model_keep: 2,
             tx_eob_skip: level,
-            ..PRESETS[9]
+            ..*crate::test_support::tool_row(9)
         }));
         assert_avm_decodes(params, &format!("tx_eob_skip_{level}_420"));
         for (chroma, bit_depth, label) in [
@@ -1723,6 +1727,10 @@ fn fast_decode_stream(
 ) -> (Vec<Vec<u8>>, Vec<u8>, SequenceHeader, Vec<FrameHeaderCore>) {
     let mut config = config(136, 72, BitDepth::Ten, 6, 220);
     config.fast_decode = fast_decode;
+    let fast_field = |field: &str| Config::FAST_DECODE.iter().any(|&(name, _)| name == field);
+    config
+        .preset_overrides
+        .retain(|(field, _)| !fast_field(field));
     config.tiles = TileLayout::Uniform {
         cols_log2: 1,
         rows_log2: 0,
@@ -1733,7 +1741,13 @@ fn fast_decode_stream(
     for index in 0..4 {
         let plan = crate::gop::plan(u64::from(index), config.keyint);
         let mut coded = coder
-            .code_frame(&panning_frame(&config, index), &plan, 220, &[])
+            .code_frame(
+                &coder.state,
+                &panning_frame(&config, index),
+                &plan,
+                220,
+                &[],
+            )
             .unwrap();
         cores.push(coded.reference.as_ref().unwrap().0.clone());
         coder.commit(&mut coded).unwrap();
@@ -1904,17 +1918,13 @@ fn morph_intrabc_frames_decode_to_the_encoder_recon() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_morph_intrabc_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
-    for (chroma, bit_depth) in [
-        (PixelFormat::Yuv420, BitDepth::Eight),
-        (PixelFormat::Yuv444, BitDepth::Ten),
-    ] {
-        let (units, recon, morph) = morph_stream((true, true), (1, chroma, bit_depth));
-        assert!(morph > 0, "{chroma:?} {bit_depth:?}");
-        let name = format!("morph-intrabc-{chroma:?}");
-        let avm = avm_decode(&avmdec, &[units], (512, 128), bit_depth, &name);
-        assert!(avm == recon, "{chroma:?} {bit_depth:?}: AVM output differs");
-    }
+    assert_avm_intrabc_cases(
+        &[
+            (PixelFormat::Yuv420, BitDepth::Eight),
+            (PixelFormat::Yuv444, BitDepth::Ten),
+        ],
+        (512, 128),
+        "morph-intrabc",
+        |chroma, bit_depth| morph_stream((true, true), (1, chroma, bit_depth)),
+    );
 }

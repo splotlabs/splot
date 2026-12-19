@@ -9,6 +9,7 @@ mod operands;
 mod prediction;
 mod residual;
 pub(crate) mod stages;
+pub(crate) mod timing;
 mod transform;
 pub use entropy::*;
 pub use filtering::*;
@@ -16,6 +17,7 @@ pub use operands::*;
 pub use prediction::*;
 pub use residual::*;
 pub use stages::{DecodeStage, StageEvidence, StageEvidenceStatus};
+pub use timing::{DecoderStage, StageTiming, StageTimingCapture, StageTimingReport};
 pub use transform::{
     BlockCoefficientDomain, BlockCoefficientMatrix, BlockCoefficientQuantization,
     BlockSecondaryTransform, BlockTransformCoefficients, BlockTransformDetails,

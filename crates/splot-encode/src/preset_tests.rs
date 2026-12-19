@@ -24,6 +24,10 @@ fn every_field_is_monotone_from_slow_to_fast() {
                 .all(|&m| m <= fast.max_block_log2)
         );
         assert!(at_most(&fast.intra_modes, &slow.intra_modes));
+        assert!(at_most(&fast.intra_gate, &slow.intra_gate));
+        assert!(at_most(&slow.chroma_fast, &fast.chroma_fast));
+        assert!(at_most(&slow.estimate_residual, &fast.estimate_residual));
+        assert!(fast.reference_layers <= slow.reference_layers);
         assert!(at_most(
             &slow.partition_early_exit,
             &fast.partition_early_exit
@@ -482,7 +486,7 @@ fn validate_rejects_unsupported_ranges() {
         (&[("fast_filter_search", "0,1,2,4")], "fast_filter_search"),
         (&[("fast_me", "4")], "fast_me"),
         (&[("fast_me", "0,1,2,4")], "fast_me"),
-        (&[("cdef_strengths", "0")], "cdef_strengths"),
+        (&[("cdef_strengths", "9")], "cdef_strengths"),
         (&[("ccso_candidates", "113")], "ccso_candidates"),
         (&[("ccso_bo_band_log2", "7")], "ccso_bo_band_log2"),
         (&[("ccso_reuse", "3")], "ccso_reuse"),
@@ -511,6 +515,25 @@ fn validate_rejects_unsupported_ranges() {
         (&[("intrabc_morph", "1"), ("bawp", "0")], "intrabc_morph"),
         (&[("intrabc_inter", "1")], "intrabc_inter"),
         (&[("layer_records", "3")], "layer_records"),
+        (
+            &[
+                ("sef_repeat", "true"),
+                ("max_tlayer_id", "2"),
+                ("bitrate_mini_gop_size", "3"),
+            ],
+            "max_tlayer_id",
+        ),
+        (
+            &[
+                ("mini_gop_size", "14"),
+                ("lookahead_frames", "16"),
+                ("implicit_output", "true"),
+                ("max_tlayer_id", "3"),
+                ("open_loop_key", "1"),
+                ("num_ref_frames", "10"),
+            ],
+            "num_ref_frames",
+        ),
         (&[("hme_depth_floor", "33")], "hme_depth_floor"),
         (&[("hme_depth_floor", "0,0,0,33")], "hme_depth_floor"),
         (&[("skip_early_breakout", "33")], "skip_early_breakout"),
@@ -527,6 +550,41 @@ fn validate_rejects_unsupported_ranges() {
             matches!(params.validate(), Err(PresetError::OutOfRange { field: f, .. }) if f == field),
             "{overrides:?}"
         );
+    }
+}
+
+#[test]
+fn accepted_slot_counts_cover_short_and_full_plans() {
+    let mut config = Config::new(64, 64);
+    config.keyint = core::num::NonZeroU32::new(65535).unwrap();
+    let mut row = PRESETS[10];
+    row.lookahead_frames = 32;
+    row.switch_frames = 3;
+    for size in 1..=32 {
+        row.mini_gop_size = size;
+        for layer in 0..=3 {
+            row.max_tlayer_id = layer;
+            for switch in 0..=2 {
+                row.switch_type = switch;
+                row.long_term_id_bits = u8::from(switch == 1);
+                for implicit in [false, true] {
+                    row.implicit_output = implicit;
+                    row.num_ref_frames = 1;
+                    while row.num_ref_frames < 16 && row.validate().is_err() {
+                        row.num_ref_frames += 1;
+                    }
+                    row.validate().unwrap();
+                    let mut planner = crate::encoder::gop_planner(&config, &row).unwrap();
+                    for _ in 0..=4 * row.switch_frames {
+                        let len = planner.next_len(usize::MAX, true).unwrap();
+                        for tail in 1..len {
+                            planner.clone().plan(tail).unwrap();
+                        }
+                        planner.plan(len).unwrap();
+                    }
+                }
+            }
+        }
     }
 }
 

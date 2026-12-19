@@ -3,14 +3,8 @@
 
 use super::*;
 use crate::write::test_bits::Bits;
+use crate::write::test_support::base_seq_4k as base_seq;
 use splot_core::headers::frame::{FrameHeaderParseStatus, FrameSize};
-fn base_seq() -> SequenceHeader {
-    let mut seq = SequenceHeader::minimal_intra(4096, 2304).expect("4096x2304 is a valid maximum");
-    let inter = seq.inter.as_mut().unwrap();
-    inter.order_hint_bits = 4;
-    inter.num_ref_frames = 8;
-    seq
-}
 fn parse(data: &[u8], obu_type: ObuType, first_pic: bool, seq: &SequenceHeader) -> FrameHeaderCore {
     parse_core_body_for_test(data, obu_type, first_pic, seq, None).unwrap()
 }
@@ -180,12 +174,14 @@ fn mfh_nonzero_round_trips() {
             .unwrap();
     assert_cores_equal(&reparsed, &core);
 }
-fn valid_core() -> (FrameHeaderCore, SequenceHeader) {
-    let seq = base_seq();
-    let data = clk_direct_reference_bits().into_bytes();
+fn valid_core_for(seq: SequenceHeader, bits: Bits) -> (FrameHeaderCore, SequenceHeader) {
+    let data = bits.into_bytes();
     let core = parse(&data, ObuType::ClosedLoopKey, true, &seq);
     assert_eq!(core.status, FrameHeaderParseStatus::IntraHeaderComplete);
     (core, seq)
+}
+fn valid_core() -> (FrameHeaderCore, SequenceHeader) {
+    valid_core_for(base_seq(), clk_direct_reference_bits())
 }
 fn assert_rejected_what(
     core: &FrameHeaderCore,
@@ -301,11 +297,7 @@ fn single_picture_clk_bits() -> Bits {
     bits
 }
 fn valid_single_picture_core() -> (FrameHeaderCore, SequenceHeader) {
-    let seq = single_picture_seq();
-    let data = single_picture_clk_bits().into_bytes();
-    let core = parse(&data, ObuType::ClosedLoopKey, true, &seq);
-    assert_eq!(core.status, FrameHeaderParseStatus::IntraHeaderComplete);
-    (core, seq)
+    valid_core_for(single_picture_seq(), single_picture_clk_bits())
 }
 #[test]
 fn reject_mismatched_inferred_frame_type() {
@@ -354,11 +346,16 @@ fn reject_mirrored_allow_intrabc_disagrees() {
     assert_rejected_what(&core, &seq, true, "allow_intrabc");
 }
 #[test]
-fn reject_forbidden_ref_long_term_id_mismatch() {
+fn reject_inferred_false_flags_when_true() {
     let (mut core, seq) = valid_core();
     assert!(!core.forbidden_ref_long_term_id);
     core.forbidden_ref_long_term_id = true;
     assert_rejected_what(&core, &seq, true, "forbidden_ref_long_term_id");
+
+    let (mut core, seq) = valid_core();
+    assert!(!core.reached_qm_reset);
+    core.reached_qm_reset = true;
+    assert_rejected_what(&core, &seq, true, "reached_qm_reset");
 }
 #[test]
 fn reject_single_picture_output_inference_disagrees() {
@@ -386,13 +383,6 @@ fn reject_stale_long_term_id_on_no_bit_arms() {
     assert_eq!(core.long_term_id, Some(-1));
     core.long_term_id = Some(0); // not the -1 sentinel
     assert_rejected_what(&core, &seq, false, "long_term_id");
-}
-#[test]
-fn reject_reached_qm_reset_true() {
-    let (mut core, seq) = valid_core();
-    assert!(!core.reached_qm_reset);
-    core.reached_qm_reset = true;
-    assert_rejected_what(&core, &seq, true, "reached_qm_reset");
 }
 #[test]
 fn reject_non_single_bridge_intra_model() {

@@ -10,13 +10,12 @@ use splot_decode::codec_shared::pipeline::general_intra::GeneralIntraReconScratc
 use splot_decode::codec_shared::prediction::intra_edge::IntraEdgeCtx;
 use splot_decode::codec_shared::residual::pipeline::{
     MAX_RESIDUAL_PLANES, ReconStep, ResidualPlanError, ResidualPlanInput, ResidualPlanePlan,
-    reconstruct_chroma_pair_or_planes,
 };
 use splot_decode::codec_shared::tile::block_context::{BlockCtx, FrameTileCtx};
 use splot_decode::codec_shared::tile_payload::{
     CoeffBlock, GeneralIntraResidualError, IntraIstSyntax, LumaCoeffBlock,
     LumaTransformTypeContext, LumaTxPartition, PositionedLumaCoeffBlock, TileBlockDecodedState,
-    luma_partition_record_fills_block, luma_transform_record_starts_in_frame,
+    TransformTool, luma_partition_record_fills_block, luma_transform_record_starts_in_frame,
     luma_transform_records_for_partition,
 };
 
@@ -53,8 +52,12 @@ impl GeneralIntraResidualPlan {
                 },
             }
         })?;
-        input.for_each_plane(block_ctx, &mut |plane| {
+        input.for_each_plan(block_ctx, &mut |mut plane| {
             plan.planes.push(plane);
+            if plane.plane_id == PlaneId::U {
+                plane.plane_id = PlaneId::V;
+                plan.planes.push(plane);
+            }
             Ok::<(), ResidualPlanError>(())
         })?;
         Ok(plan)
@@ -92,11 +95,13 @@ impl GeneralIntraResidualPlan {
     ) -> core::result::Result<(), GeneralIntraResidualError> {
         let (plane, coeffs) = self.unit_coeffs(
             (index, quant, eob),
-            LumaCoeffBlock {
-                intra_ist,
+            LumaCoeffBlock::new(
+                plane_tx_type,
+                lossless,
                 use_tcq,
-                ..LumaCoeffBlock::empty(plane_tx_type, lossless)
-            },
+                false,
+                intra_ist.map_or(TransformTool::None, TransformTool::Ist),
+            ),
         )?;
         let mut ctx = ReconStep {
             backend,
@@ -107,7 +112,7 @@ impl GeneralIntraResidualPlan {
             intra_edge,
             luma_context,
         };
-        plane.reconstruct(
+        plane.reconstruct_u16(
             &mut ctx,
             block_decoded,
             CoeffBlock::new(&coeffs, quant)?,
@@ -128,17 +133,17 @@ impl GeneralIntraResidualPlan {
         intra_edge: IntraEdgeCtx,
         luma_context: LumaTransformTypeContext,
     ) -> core::result::Result<(), GeneralIntraResidualError> {
-        let block = |unit, cctx_type| {
+        let block = |unit, tool| {
             self.unit_coeffs(
                 unit,
                 LumaCoeffBlock {
-                    cctx_type,
+                    tool,
                     ..LumaCoeffBlock::empty(plane_tx_type, false)
                 },
             )
         };
-        let (u_plane, u_coeffs) = block(u, Some(cctx_type as u8))?;
-        let (v_plane, v_coeffs) = block(v, None)?;
+        let (u_plane, u_coeffs) = block(u, TransformTool::Cctx(cctx_type as u8))?;
+        let (_, v_coeffs) = block(v, TransformTool::None)?;
         let mut ctx = ReconStep {
             backend,
             frame: self.frame,
@@ -148,11 +153,13 @@ impl GeneralIntraResidualPlan {
             intra_edge,
             luma_context,
         };
-        reconstruct_chroma_pair_or_planes(
+        u_plane.reconstruct_chroma_pair_u16(
             &mut ctx,
             block_decoded,
-            (&u_plane, CoeffBlock::new(&u_coeffs, u.1)?),
-            Some((&v_plane, CoeffBlock::new(&v_coeffs, v.1)?)),
+            [
+                CoeffBlock::new(&u_coeffs, u.1)?,
+                CoeffBlock::new(&v_coeffs, v.1)?,
+            ],
         )
     }
 
@@ -180,16 +187,13 @@ impl GeneralIntraResidualPlan {
             if !luma_transform_record_starts_in_frame(&record, frame_width, frame_height) {
                 continue;
             }
-            let mut unit = luma.transform_unit_plan(
-                self.frame,
-                &PositionedLumaCoeffBlock::new(
-                    record.x,
-                    record.y,
-                    record.tx_size,
-                    record.middle,
-                    LumaCoeffBlock::empty(0, false),
-                )?,
-            )?;
+            let mut unit = luma.transform_unit_plan(&PositionedLumaCoeffBlock::new(
+                record.x,
+                record.y,
+                record.tx_size,
+                record.middle,
+                LumaCoeffBlock::empty(0, false),
+            )?)?;
             let fills = luma_partition_record_fills_block(
                 luma.tx_fills_residual_block(),
                 count,
@@ -202,9 +206,8 @@ impl GeneralIntraResidualPlan {
                     context: "luma transform partition unit count",
                 },
             )?;
-            if !fills {
-                unit.residual_width4 = luma.residual_width4;
-                unit.residual_height4 = luma.residual_height4;
+            if fills {
+                unit.residual = unit.tx;
             }
             *slot = unit;
             unit_count += 1;
@@ -223,17 +226,12 @@ impl GeneralIntraResidualPlan {
                 units.push(*plane);
                 continue;
             }
-            for y4 in 0..plane.tx.height4() {
-                for x4 in 0..plane.tx.width4() {
-                    let (x, y) = (plane.x as usize + x4 * 4, plane.y as usize + y4 * 4);
-                    if plane.lossless_unit_starts_in_frame(self.frame, x, y) {
-                        let empty = LumaCoeffBlock::empty(0, false);
-                        let block = PositionedLumaCoeffBlock::new(x, y, TX_4X4, false, empty)?;
-                        let mut unit = plane.transform_unit_plan(self.frame, &block)?;
-                        unit.residual_width4 = plane.residual_width4;
-                        unit.residual_height4 = plane.residual_height4;
-                        units.push(unit);
-                    }
+            let (cols, rows) = plane.lossless_unit_ranges(self.frame);
+            for y in rows.step_by(4) {
+                for x in cols.clone().step_by(4) {
+                    let empty = LumaCoeffBlock::empty(0, false);
+                    let block = PositionedLumaCoeffBlock::new(x, y, TX_4X4, false, empty)?;
+                    units.push(plane.transform_unit_plan(&block)?);
                 }
             }
         }
@@ -242,29 +240,12 @@ impl GeneralIntraResidualPlan {
         Ok(())
     }
 
-    pub(super) fn publish_lossless_unit(
-        &self,
-        index: usize,
-        block_decoded: &mut TileBlockDecodedState,
-    ) -> core::result::Result<(), GeneralIntraResidualError> {
-        let unit = self.unit(index)?;
-        let sb_mask = block_decoded.sb_size4().saturating_sub(1);
-        block_decoded.set_block(
-            unit.plane_id.index(),
-            unit.rect.row4() & sb_mask,
-            unit.rect.col4() & sb_mask,
-            unit.tx.width4(),
-            unit.tx.height4(),
-        );
-        Ok(())
-    }
-
     pub(super) fn publish_unit(
         &self,
         index: usize,
         block_decoded: &mut TileBlockDecodedState,
     ) -> core::result::Result<(), GeneralIntraResidualError> {
-        self.unit(index)?.publish_luma_transform(block_decoded);
+        self.unit(index)?.publish_transform(block_decoded);
         Ok(())
     }
 
@@ -285,18 +266,18 @@ impl GeneralIntraResidualPlan {
         mut coeffs: LumaCoeffBlock,
     ) -> core::result::Result<(ResidualPlanePlan, LumaCoeffBlock), GeneralIntraResidualError> {
         let plane = self.unit(index)?;
-        let nonzero = if eob == 0 {
+        let coded = if eob == 0 {
             0
         } else {
             quant
                 .iter()
                 .rposition(|&q| q != 0)
-                .map_or(0, |last| last + 1)
+                .map_or(0, |last| (last + 1).next_multiple_of(32).min(quant.len()))
         };
         coeffs.eob = eob as u16;
         coeffs.quant_start = 0;
-        coeffs.quant_len = nonzero as u16;
-        coeffs.zero_tail = (quant.len() - nonzero) as u16;
+        coeffs.quant_len = coded as u16;
+        coeffs.zero_tail = (quant.len() - coded) as u16;
         plane.apply_reconstruction_tx_type(&mut coeffs);
         Ok((plane, coeffs))
     }

@@ -11,8 +11,8 @@ pub(crate) fn extensible_obu_tail(bits: &mut Bits) {
 pub(crate) fn global_lcr_obu(id: u32, xmap: u32, atlas: Option<u32>) -> Vec<u8> {
     bits_obu!(ext 16, 0, 0, 31; f(id, 3), f(xmap, 31), zeros(4), bit(u8::from(atlas.is_some())), zeros(9), f(atlas.unwrap_or(0), 3), f(0, 5))
 }
-pub(crate) fn global_lcr_obu_with_nonzero_reserved() -> Vec<u8> {
-    bits_obu!(ext 16, 0, 0, 31; f(1, 3), f(0b1, 31), zeros(17), f(0b1_0001, 5))
+fn global_lcr_flag_obu(dependent: u8, reserved: u32) -> Vec<u8> {
+    bits_obu!(ext 16, 0, 0, 31; f(1, 3), f(0b1, 31), zeros(3), bit(dependent), zeros(13), f(reserved, 5))
 }
 pub(crate) fn local_lcr_obu(x: u8, gid: u32, lid: u32, atlas: Option<u32>) -> Vec<u8> {
     bits_obu!(ext 16, 0, 0, x; f(gid, 3), f(lid, 3), bit(0), bit(u8::from(atlas.is_some())), f(atlas.unwrap_or(0), 3), zeros(9), align())
@@ -44,9 +44,6 @@ pub(crate) fn atlas_multistream_duplicate_stream_obu() -> Vec<u8> {
     tbits! { b; f(0, 3), uvlc(3), uvlc(0), uvlc(0), uvlc(1), bit(0) }
     push_dup_streams(&mut b);
     annex_b_obu_with_header(&layer_obu_header(17, 0, 0, 31), &b.into_bytes())
-}
-pub(crate) fn global_lcr_obu_with_dependent_flag() -> Vec<u8> {
-    bits_obu!(ext 16, 0, 0, 31; f(1, 3), f(0b1, 31), zeros(3), bit(1), zeros(18))
 }
 pub(crate) fn sequence_header_obu_with_lcr(x: u8, lcr: u32) -> Vec<u8> {
     annex_b_obu_with_header(
@@ -82,8 +79,8 @@ fn lcr_atlas_cases_1() {
     ] {
         assert_no_err(&validate_opts(data, &ext), id);
     }
-    chk!(warn "lcr/reserved-bits-nonzero"; td(), global_lcr_obu_with_nonzero_reserved());
-    chk!(warn "lcr/dependent-xlayers-flag-nonzero"; td(), global_lcr_obu_with_dependent_flag());
+    chk!(warn "lcr/reserved-bits-nonzero"; td(), global_lcr_flag_obu(0, 0b1_0001));
+    chk!(warn "lcr/dependent-xlayers-flag-nonzero"; td(), global_lcr_flag_obu(1, 0));
 }
 
 #[test]

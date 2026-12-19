@@ -83,14 +83,13 @@ fn cmvs_starts_outside() {
 }
 #[test]
 fn msdo_observer_reports_first_then_unchanged() {
-    let mut o = MsdoObserver::default();
-    assert_eq!(
-        (
-            obs(&mut o, &msdo(1, 2, 0, 1, None)),
-            obs(&mut o, &msdo(1, 2, 0, 1, None))
-        ),
-        (MsdoObservation::First, MsdoObservation::Unchanged)
-    );
+    for record in [msdo(1, 2, 0, 1, None), msdo(0, 0, 0, 0, None)] {
+        let mut o = MsdoObserver::default();
+        assert_eq!(
+            (obs(&mut o, &record), obs(&mut o, &record)),
+            (MsdoObservation::First, MsdoObservation::Unchanged)
+        );
+    }
 }
 #[test]
 fn msdo_observer_detects_each_condition_two_key_field_change() {
@@ -115,17 +114,6 @@ fn msdo_observer_detects_each_condition_two_key_field_change() {
             obs(&mut o, &msdo(1, 2, 0, 1, Some(2)))
         ),
         (MsdoObservation::First, MsdoObservation::Changed)
-    );
-}
-#[test]
-fn msdo_observer_ignores_non_key_field_changes() {
-    let mut o = MsdoObserver::default();
-    assert_eq!(
-        (
-            obs(&mut o, &msdo(0, 0, 0, 0, None)),
-            obs(&mut o, &msdo(0, 0, 0, 0, None))
-        ),
-        (MsdoObservation::First, MsdoObservation::Unchanged)
     );
 }
 #[test]
@@ -159,29 +147,15 @@ fn closure_and_layer_replacement() -> Result<(), Box<dyn std::error::Error>> {
     );
     for _ in 0..4 {
         for obu in &obus {
-            ctx.observe_obu(
-                obu,
-                &mut crate::checks::ParsedObuPayload::parse(obu),
-                &opts,
-                &mut report,
-            );
+            ctx.observe_obu(obu, &opts, &mut report);
         }
     }
     assert_eq!(ctx.hls.layers.iter().flatten().count(), 2);
     for layer in [3, 7] {
         let x = ExtendedLayerId::from_bits(layer);
-        assert_eq!(
-            ctx.hls
-                .layer(x)
-                .ok_or("missing")?
-                .sequences
-                .iter()
-                .flatten()
-                .count(),
-            1
-        );
+        assert_eq!(ctx.parser.sequences(x).count(), 1);
         let stored = ctx
-            .hls
+            .parser
             .sequence(x, SequenceHeaderId::try_new(0).ok_or("bad id")?)
             .ok_or("missing")?;
         let last = obus

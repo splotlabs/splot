@@ -177,18 +177,25 @@ impl Taps {
     }
 }
 
-static PASSES: [[(Option<&Taps>, i32, u32); NUM_PHASES]; NUM_FILTER_TYPES] = {
-    let mut table = [[(None, 0, 0); NUM_PHASES]; NUM_FILTER_TYPES];
-    let mut filter = 0;
-    while filter < NUM_FILTER_TYPES {
-        let mut phase = 0;
-        while phase < NUM_PHASES {
-            if let Some(taps) = &TAPS[filter][phase] {
-                table[filter][phase] = (Some(taps), taps.start as i32 - 3, taps.span() as u32 - 1);
-            }
-            phase += 1;
+/// The passes of one filter by phase, with the samples each reads before the first and past the last one it predicts.
+#[derive(Clone, Copy)]
+pub(super) struct Passes {
+    pub(super) taps: [Option<&'static Taps>; NUM_PHASES],
+    pub(super) reach: [[u8; NUM_PHASES]; 2],
+}
+
+pub(super) static PASSES: [Passes; NUM_FILTER_TYPES] = {
+    let (taps, reach) = ([None; NUM_PHASES], [[0; NUM_PHASES]; 2]);
+    let mut table = [Passes { taps, reach }; NUM_FILTER_TYPES];
+    let mut at = 0;
+    while at < NUM_FILTER_TYPES * NUM_PHASES {
+        let (filter, phase) = (at / NUM_PHASES, at % NUM_PHASES);
+        if let Some(taps) = &TAPS[filter][phase] {
+            table[filter].taps[phase] = Some(taps);
+            table[filter].reach[0][phase] = (3 - taps.start) as u8;
+            table[filter].reach[1][phase] = (taps.start + taps.span() - 4) as u8;
         }
-        filter += 1;
+        at += 1;
     }
     table
 };
@@ -229,7 +236,6 @@ pub(super) const fn reach(w: usize) -> usize {
 
 pub(super) const fn stage_len(rows: usize, w: usize, vertical: Option<&Taps>) -> usize {
     match vertical {
-        Some(_) if w <= 4 => rows.div_ceil(2) * 8,
         Some(_) => rows * w.next_multiple_of(8),
         None => 0,
     }
@@ -240,7 +246,7 @@ pub(super) fn stage_needed<T>(block: &Block<'_, T>) -> usize {
     stage_len(rows, block.w, block.vertical)
 }
 
-pub(super) trait Sample: super::portable::Lanes {
+pub(super) trait Sample: crate::ReconSample {
     fn with_storage<R>(slot: usize, len: usize, f: impl FnOnce(&mut [Self]) -> R) -> R;
     fn bytes<S: Simd, const PADDED: bool>(simd: S, samples: &[Self], at: usize)
     -> Option<u8x16<S>>;
@@ -318,12 +324,13 @@ impl Window {
     #[inline(always)]
     pub(super) fn of_filters(filters: [usize; 2], w: usize, h: usize, [x, y]: [i32; 2]) -> Self {
         let pass = |filter: usize, size: usize, start: i32| {
-            let (taps, offset, extent) =
-                PASSES[filter % NUM_FILTER_TYPES][((start >> 6) & SUBPEL_MASK) as usize];
+            let passes = &PASSES[filter % NUM_FILTER_TYPES];
+            let phase = ((start >> 6) & SUBPEL_MASK) as usize;
+            let (lead, tail) = (passes.reach[0][phase], passes.reach[1][phase]);
             (
-                taps,
-                (start >> SCALE_SUBPEL_BITS) + offset,
-                (size + extent as usize) as u16,
+                passes.taps[phase],
+                (start >> SCALE_SUBPEL_BITS) - i32::from(lead),
+                size as u16 + u16::from(lead) + u16::from(tail),
             )
         };
         let (horizontal, column, columns) = pass(filters[0], w, x);
@@ -682,12 +689,9 @@ pub(super) fn with_stage<R>(
     match scratch.and_then(|scratch| scratch.get_mut(..len)) {
         Some(stage) => f(stage),
         None if len == 0 => f(&mut []),
-        None if len <= PUT_STAGE => f(&mut [0; PUT_STAGE][..len]),
         None => with_subpel_intermediate(len, f),
     }
 }
-
-const PUT_STAGE: usize = 23 * 16 + 64;
 
 pub(super) fn kernels<T: Sample>(
     backend: splot_core::simd::SimdBackend,
@@ -695,12 +699,71 @@ pub(super) fn kernels<T: Sample>(
     sink: &mut Sink<'_>,
     scratch: Option<&mut [i16]>,
 ) {
-    if super::eight_bit::predict(backend, block, sink)
-        || super::sixteen_bit::predict(backend, block, sink)
+    if block.stride >= reach(block.w)
+        && (super::eight_bit::predict(backend, block, sink)
+            || super::sixteen_bit::predict(backend, block, sink)
+            || (block.w == 2 && two_columns(backend, block, sink)))
     {
         return;
     }
     portable(backend, block, sink, scratch);
+}
+
+#[inline(never)]
+fn two_columns<T: Sample>(
+    backend: splot_core::simd::SimdBackend,
+    block: &Block<'_, T>,
+    sink: &mut Sink<'_>,
+) -> bool {
+    (0..block.h).step_by(16).all(|top| {
+        let band = &Block {
+            origin: block.start(top),
+            w: 4,
+            h: (block.h - top).min(16),
+            ..*block
+        };
+        let rows = (top, band.h);
+        match sink {
+            Sink::Put { output, stride } => keep_two(output, *stride, rows, |output| {
+                kernels(backend, band, &mut Sink::Put { output, stride: 4 }, None);
+            }),
+            Sink::PutWide {
+                output,
+                stride,
+                max,
+            } => {
+                let max = *max;
+                keep_two(output, *stride, rows, |output| {
+                    let sink = &mut Sink::PutWide {
+                        output,
+                        stride: 4,
+                        max,
+                    };
+                    kernels(backend, band, sink, None);
+                })
+            }
+            _ => false,
+        }
+    })
+}
+
+fn keep_two<P: Copy + Default>(
+    output: &mut [P],
+    stride: usize,
+    (top, h): (usize, usize),
+    put: impl FnOnce(&mut [P]),
+) -> bool {
+    let mut staged = [P::default(); 64];
+    put(&mut staged[..4 * h]);
+    let Some((body, last)) = super::rows::rows_mut(output, top * stride, stride, 2, h) else {
+        return false;
+    };
+    for (row, lanes) in body.chain([last]).zip(staged.as_chunks::<4>().0) {
+        if let Some(slot) = row.first_chunk_mut::<2>() {
+            *slot = [lanes[0], lanes[1]];
+        }
+    }
+    true
 }
 
 #[cold]

@@ -241,13 +241,14 @@ impl<T: ReconSample> PlaneSamples<T> {
     }
     pub(crate) fn backing_mut_for_publication(
         &mut self,
+        lead: usize,
         origin: usize,
         len: usize,
     ) -> (NonNull<T>, usize) {
         let slice = if self.owned.capacity() == 0 {
             &mut self.rows[..]
         } else {
-            &mut self.owned[..]
+            &mut self.owned[lead..]
         };
         let total = slice.len();
         debug_assert!(origin.saturating_add(len) <= total);

@@ -21,15 +21,12 @@ helpers! {
     fn assert_ws_alloc(err: &crate::DecodeError, exp: &'static str) {
         assert!(matches!(err, crate::DecodeError::Reconstruction { source: splot_recon::ReconError::WorkspaceAllocationFailed { plane: PlaneId::Y, context } } if *context == exp));
     }
-    fn lr_block(unit_filter_index: Option<usize>, x: usize) -> WienerNsLrSourceBlock {
+    fn lr_block(unit_filter_index: Option<u32>, x: u16) -> WienerNsLrSourceBlock {
         WienerNsLrSourceBlock {
             restoration_type: LrUnitRestorationType::WienerNonsep, plane: 0, unit_row: 0, unit_col: x, unit_filter_index,
-            tile_mi_row_start: 0, tile_mi_row_end: 1, tile_mi_col_end: 4, x, y: 0, width: 1, height: 1,
+            tile_mi_row_start: 0, tile_mi_row_end: 1, tile_mi_col_end: 4, x: x.into(), y: 0, width: 1, height: 1,
             luma_start_x: x, luma_end_x: x, luma_start_y: 0, luma_end_y: 0, luma_stripe_start_y: 0, luma_stripe_end_y: 0,
         }
-    }
-    fn lr_filter(unit_col: usize) -> WienerNsLrUnitFilter {
-        WienerNsLrUnitFilter { plane: 0, unit_row: 0, unit_col, coeff_count: 18, coeffs: [0; 18] }
     }
     fn surface_storage(s: &mut splot_recon::OwnedFrameRect<u8>) -> *const u8 {
         let rect = s.luma_rect();
@@ -74,7 +71,7 @@ test_fns! {
             assert_invalid_tile_state(&inter_tile_coeff_context_error(&TileCoeffContextState::new_for_tile_chroma(r, 0..1, ChromaFormatIdc::Yuv444).unwrap_err()));
         }
         for (rr, rc) in [(1..1, 0..1), (0..usize::MAX, 0..2)] {
-            assert_invalid_tile_state(&inter_tile_segment_id_error(&TileSegmentIdState::new_for_tile(rr, rc).unwrap_err()));
+            assert_invalid_tile_state(&inter_tile_segment_id_error(&TileSegmentIdState::new_for_tile(rr, rc, None).unwrap_err()));
         }
         for e in [
             TileBlockDecodedState::new(0, 1, 1, 16, 16, 16).unwrap_err(),
@@ -84,7 +81,7 @@ test_fns! {
             TileBlockDecodedState::new(3, 1, usize::BITS as usize, 16, 16, 16).unwrap_err(),
         ] { assert_invalid_tile_state(&inter_tile_block_decoded_error(&e)); }
         assert!(TileCoeffContextState::new_for_tile_chroma(7..8, 9..10, ChromaFormatIdc::Yuv420).is_ok());
-        assert!(TileSegmentIdState::new_for_tile(7..8, 9..10).is_ok() && NeighbourMvGrid::new_for_tile(7..8, 9..10).is_ok());
+        assert!(TileSegmentIdState::new_for_tile(7..8, 9..10, None).is_ok() && NeighbourMvGrid::new_for_tile(7..8, 9..10).is_ok());
         assert!(TileBlockDecodedState::new(1, 1, 1, 1, 1, 1).is_ok() && TileBlockDecodedState::new(3, 1, 1, 32, 32, 32).is_ok());
         for e in [TileGridConstructionError::EmptyDimensions, TileGridConstructionError::ReversedDimensions, TileGridConstructionError::AreaOverflow] {
             assert_invalid_tile_state(&inter_tile_grid_error(&e, "unused"));
@@ -93,7 +90,8 @@ test_fns! {
         assert_ws_alloc(&inter_tile_coeff_context_error(&TileCoeffStateError::Allocation(alloc_err())), "inter coefficient context state");
         assert_ws_alloc(&inter_tile_segment_id_error(&TileSegmentIdStateError::Allocation { source: alloc_err() }), "inter segment id state");
 
-        let mut tile = TileTraversalStorage { active_source_blocks: vec![lr_block(Some(0), 0)], unit_filters: vec![lr_filter(0)] };
+        let lr_filter = |unit_col| WienerNsLrUnitFilter { plane: 0, unit_row: 0, unit_col, coeffs: [0; 18] };
+        let mut tile = TileTraversalStorage { active_source_blocks: vec![lr_block(Some(0), 0)], unit_filters: vec![lr_filter(0)], ..Default::default() };
         let first = (tile.active_source_blocks.as_ptr(), tile.unit_filters.as_ptr());
         let mut frame = crate::filters::wienerns_lr::FrameFilterRecords::default();
         append_lr_records(&mut frame, &mut tile).unwrap();
@@ -111,7 +109,7 @@ test_fns! {
         f2.lr_source_blocks.push(lr_block(Some(0), 0));
         f2.lr_unit_filters.push(lr_filter(0));
         let (eb, ef) = (f2.lr_source_blocks.clone(), f2.lr_unit_filters.clone());
-        let mut t2 = TileTraversalStorage { active_source_blocks: vec![lr_block(Some(0), 1), lr_block(Some(1), 2)], unit_filters: vec![lr_filter(1)] };
+        let mut t2 = TileTraversalStorage { active_source_blocks: vec![lr_block(Some(0), 1), lr_block(Some(1), 2)], unit_filters: vec![lr_filter(1)], ..Default::default() };
         let (sb, sf) = (t2.active_source_blocks.clone(), t2.unit_filters.clone());
         let err = append_lr_records(&mut f2, &mut t2).unwrap_err();
         assert_eq!((t2.active_source_blocks, t2.unit_filters, f2.lr_source_blocks, f2.lr_unit_filters), (sb, sf, eb, ef));
@@ -146,7 +144,7 @@ test_fns! {
         let pb = MvBlockContext { mi_row: 0, mi_col: 0, bw4: 8, bh4: 8, sb_h4: 16, ref_frame0: 0, ref_frame1: None, mi_rows: 16, mi_cols: 16 };
         let wm = [65_536, 1024, -1024, 65_536, 4, -8];
         res.warp_param_bank.update(0, wm);
-        let lookup = |r: &TileResolveState| find_mv_stack::find_mv_stack(&grid, &pb, MotionVector::ZERO, r.ref_mv_bank.as_ref().map(|b| (b, 8)), &r.warp_param_bank, false, splot_core::headers::sequence::DrlReorder::Disabled, false);
+        let lookup = |r: &TileResolveState| find_mv_stack::find_mv_stack(&grid, &pb, MotionVector::ZERO, r.ref_mv_bank.as_ref().map(|b| (b, 8)), (splot_core::headers::sequence::DrlReorder::Disabled, false), (None, None));
         assert!(lookup(&res).candidates().any(|mv| mv == ref0_mv));
         assert_eq!(res.warp_param_bank.find_candidate(&grid, &pb, splot_recon::IDENTITY_WARP_PARAMS, 0), wm);
         res.reset_for_tile(&seq, &core, 16..32, 0..16, 16);

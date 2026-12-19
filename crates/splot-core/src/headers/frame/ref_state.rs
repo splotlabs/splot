@@ -79,18 +79,15 @@ impl RefSlotFacts {
     pub const fn is_intra_frame(&self) -> bool {
         matches!(self.frame_type, FrameType::Key | FrameType::IntraOnly)
     }
-    /// `[RefDeltaQUAc[i], RefDeltaQVAc[i]]`.
-    pub const fn chroma_ac_deltas(&self) -> [i32; 2] {
-        [self.delta_q_u_ac, self.delta_q_v_ac]
-    }
     /// Extracts per-plane Wiener-NS frame filter class counts from parsed `lr_params`.
     pub fn lr_class_counts(lr_params: Option<&LrParams>) -> [u8; 3] {
         let mut counts = [0; 3];
-        if let Some(lr) = lr_params {
-            for (p, params) in lr.planes.iter().enumerate() {
-                if params.frame_filters_on {
-                    counts[p] = params.num_filter_classes.unwrap_or(1);
-                }
+        for (c, p) in counts
+            .iter_mut()
+            .zip(lr_params.into_iter().flat_map(|lr| &lr.planes))
+        {
+            if p.frame_filters_on {
+                *c = p.num_filter_classes.unwrap_or(1);
             }
         }
         counts
@@ -193,16 +190,13 @@ impl ReferenceHeaderState {
     /// Borrows facts for a valid slot, zero defaults for an active invalid slot, else `None`.
     #[inline]
     pub fn slot_facts_or_default(&self, idx: usize) -> Option<&RefSlotFacts> {
-        const INVALID_SLOT_FACTS: RefSlotFacts = RefSlotFacts {
+        const INVALID: RefSlotFacts = RefSlotFacts {
             immediate_output_frame: false,
             ..RefSlotFacts::minimal(0, 0, 0)
         };
-        if idx >= self.active_len() {
-            return None;
-        }
-        match &self.slots[idx] {
+        match self.slots.get(idx).filter(|_| idx < self.active_len())? {
             RefSlotState::Valid(f) => Some(f),
-            RefSlotState::Invalid => Some(&INVALID_SLOT_FACTS),
+            RefSlotState::Invalid => Some(&INVALID),
             RefSlotState::Unknown => None,
         }
     }
@@ -212,10 +206,9 @@ impl ReferenceHeaderState {
     }
     /// Returns whether `idx` is the lowest valid slot sharing `counters[idx]`.
     pub fn is_first_counter_slot(&self, idx: usize) -> bool {
-        let Some(&c) = self.counters.get(idx) else {
-            return false;
-        };
-        !(0..idx).any(|p| self.slots[p].is_valid() && self.counters[p] == c)
+        self.counters
+            .get(idx)
+            .is_some_and(|&c| !(0..idx).any(|p| self.slots[p].is_valid() && self.counters[p] == c))
     }
     /// Borrows retained Wiener-NS filter taps for `slot`, if present.
     pub fn lr_filter_taps(&self, slot: usize) -> Option<&SlotFrameFilterTaps> {
@@ -272,19 +265,21 @@ impl ReferenceHeaderState {
             self.saved_gm = Some(Arc::new(table));
         }
     }
-    /// Applies § 5.18.2 CLK reset: invalidates `0..num_ref_frames` and resets counters.
-    pub fn clk_reset(&mut self, num_ref_frames: usize) {
-        let bound = num_ref_frames.min(MAX_REF_FRAMES);
-        self.slots[..bound].fill(RefSlotState::Invalid);
-        self.slots[bound..].fill(RefSlotState::Unknown);
-        self.next_counter = 0;
-        self.num_ref_frames = bound as u8;
+    fn clear_aux(&mut self) {
         (
             self.open_loop_refresh,
             self.allowed_frames,
             self.lr_frame_filter_taps,
             self.saved_gm,
         ) = (None, None, None, None);
+    }
+    /// Applies § 5.18.2 CLK reset: invalidates `0..num_ref_frames` and resets counters.
+    pub fn clk_reset(&mut self, num_ref_frames: usize) {
+        let bound = num_ref_frames.min(MAX_REF_FRAMES);
+        self.slots[..bound].fill(RefSlotState::Invalid);
+        self.slots[bound..].fill(RefSlotState::Unknown);
+        (self.next_counter, self.num_ref_frames) = (0, bound as u8);
+        self.clear_aux();
     }
     /// Marks all active slots `Invalid` without resetting `num_ref_frames` or `next_counter`.
     pub fn invalidate_all(&mut self) {
@@ -296,12 +291,7 @@ impl ReferenceHeaderState {
     /// Poisons every slot to `Unknown`.
     pub fn poison_all(&mut self) {
         self.slots = [RefSlotState::Unknown; MAX_REF_FRAMES];
-        (
-            self.open_loop_refresh,
-            self.allowed_frames,
-            self.lr_frame_filter_taps,
-            self.saved_gm,
-        ) = (None, None, None, None);
+        self.clear_aux();
     }
     /// Advances `next_counter`, returning the value assigned before incrementing.
     pub fn advance_counter(&mut self) -> u32 {

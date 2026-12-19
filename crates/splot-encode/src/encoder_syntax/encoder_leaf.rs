@@ -35,7 +35,6 @@ use splot_decode::codec_shared::prediction::inter::block::resolve::{
     resolve_single, single_mode_mv, single_mv_stack, warp_motion,
 };
 use splot_decode::codec_shared::prediction::inter::block::syntax::effective_force_integer_mv;
-use splot_decode::codec_shared::prediction::inter::block::temporal::temporal_motion_block;
 use splot_decode::codec_shared::prediction::inter::block::{
     BLOCK_8X8, BawpParseInput, CHUNK_64_N4, H_WEDGE_ANGLES, MAX_WARP_REF_CANDIDATES, MI_SIZE,
     QUAD_WEDGE_ANGLES, SINGLE_REF_FRAME0, SIZE_GROUP_LOOKUP, TemporalPrelude,
@@ -60,13 +59,13 @@ use splot_decode::codec_shared::prediction::inter::read_mv::MvReadConfig;
 use splot_decode::codec_shared::prediction::inter::{
     BawpSyntax, FrameDecodeGeometry, InterBlock, InterIntraPrediction, InterReferenceState,
     InterResidual, InterResidualBlock, MotionFieldHandle, MotionFieldLayout, MotionVector,
-    PlacedInterBlock, ReferenceMetadata, SINGLE_MODE_GLOBALMV, SINGLE_MODE_NEARMV,
-    SINGLE_MODE_NEWMV, add_inter_residual_to_workspace, hold_reference_slot, mc,
+    PlacedInterBlock, ReferenceMetadata, RowReferences, SINGLE_MODE_GLOBALMV, SINGLE_MODE_NEARMV,
+    SINGLE_MODE_NEWMV, add_inter_residual_u16, hold_reference_slot, hold_row_references, mc,
 };
 use splot_decode::codec_shared::tile::{SbRowWindow, frame_superblock_h4};
 use splot_decode::codec_shared::tile_payload::{
     DecodeBlockFrontier, IntraIstSyntax, LumaCoeffBlock, TileBlockDecodedState, TileCdfSelector,
-    TileCoeffContextState,
+    TileCoeffContextState, TransformTool,
 };
 pub use splot_decode::encoder_syntax::Bawp;
 use splot_decode::error::{DecodeError, DecodeHeaderStateError, Result};
@@ -181,9 +180,7 @@ fn grid_edge(grid: &NeighbourMvGrid, rows: Range<usize>, cols: Range<usize>) -> 
             } else if let Some(&(_, name)) = names.iter().find(|(old, _)| *old == slot) {
                 name
             } else if let Some(mut leaf) = planes.leaves.get(slot as usize).copied() {
-                let count = (leaf.model_bits()
-                    & (LeafRecord::SPLAT0 | LeafRecord::SPLAT1 | LeafRecord::STORED_OWN))
-                    .count_ones() as usize;
+                let count = leaf.model_bits().count_ones() as usize;
                 let base = leaf.models_index();
                 let models = if count == 0 {
                     Some(&[][..])
@@ -845,18 +842,21 @@ impl EncoderInterTile {
             return Ok(mvs);
         }
         if placed.block.interintra.is_some() || placed.block.bawp.enabled {
-            prediction::reconstruct_placed_inter_block(
+            let mut scratch = core::mem::take(&mut self.interintra_scratch);
+            let predicted = prediction::reconstruct_placed_inter_block(
                 backend,
-                &mut self.interintra_scratch,
+                &mut scratch,
                 workspace,
                 &placed,
                 block_decoded,
-                (&self.ref_frame_idx, &self.ref_facts, &[None; 8]),
+                (&self.ref_frame_idx, &self.held_references(&placed.block)),
                 &self.reference,
                 self.bit_depth,
                 enable_ibp,
                 ByteOffset::new(0),
-            )?;
+            );
+            self.interintra_scratch = scratch;
+            predicted?;
             return Ok(mvs);
         }
         if refine.0 || placed.block.optflow_distances.is_some() {
@@ -867,13 +867,12 @@ impl EncoderInterTile {
             predicted?;
             return Ok(mvs);
         }
-        prediction::reconstruct_pure_inter_block(
+        prediction::reconstruct_pure_inter_block_u16(
             backend,
             &mut CurrentFrameSurface::Frame(workspace),
             &placed,
-            (&self.ref_frame_idx, &self.ref_facts, &[None; 8]),
+            (&self.ref_frame_idx, &self.held_references(&placed.block)),
             &self.reference,
-            ByteOffset::new(0),
         )?;
         Ok(mvs)
     }
@@ -887,7 +886,7 @@ impl EncoderInterTile {
         use_intrabc: bool,
         workspace: &mut CurrentFrameWorkspace<u16>,
     ) -> Result<()> {
-        add_inter_residual_to_workspace(
+        add_inter_residual_u16(
             backend,
             &mut CurrentFrameSurface::Frame(workspace),
             &residual.range(),
@@ -969,16 +968,12 @@ impl EncoderInterTile {
         placed: &PlacedInterBlock,
         motion: Option<&mc::RefinedUnits>,
     ) -> Result<()> {
-        compound_path::append_compound_temporal_motion(
+        compound_path::append_temporal_motion(
             backend,
             &mut self.tip_records,
-            &self.reference,
-            &self.ref_frame_idx,
+            &self.ref_facts,
             placed,
             motion,
-            self.mi_rows,
-            self.mi_cols,
-            self.current_order_hint,
         )
     }
 
@@ -1002,19 +997,26 @@ impl EncoderInterTile {
         units: &mut mc::RefinedUnits,
         predict: bool,
     ) -> Result<()> {
-        prediction::predict_refined_inter_block(
+        prediction::predict_refined_inter_block_u16(
             backend,
             &mut CurrentFrameSurface::Frame(workspace),
             units,
             placed,
             (use_refinemv, switchable),
             (
-                (&self.ref_frame_idx, &self.ref_facts, &[None; 8]),
+                (&self.ref_frame_idx, &self.held_references(&placed.block)),
                 &self.reference,
             ),
             predict,
-            ByteOffset::new(0),
-            |_| Ok(()),
+        )
+    }
+
+    /// The planes of the references `block` predicts from.
+    fn held_references(&self, block: &InterBlock) -> RowReferences<'_, u16> {
+        hold_row_references(
+            &self.reference,
+            (&self.ref_frame_idx, &self.ref_facts),
+            |list| list == block.ref_frame0 || Some(list) == block.ref_frame1,
         )
     }
 
@@ -1034,6 +1036,11 @@ impl EncoderInterTile {
             .clone()
             .ok_or(DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
         let mut sink = CurrentFrameSurface::Frame(workspace);
+        let held = hold_row_references(
+            &self.reference,
+            (&self.ref_frame_idx, &self.ref_facts),
+            |_| true,
+        );
         let frame = tip::TipFramePlan::new(
             sink.info(),
             &temporal,
@@ -1042,17 +1049,17 @@ impl EncoderInterTile {
             &self.ref_frame_idx,
             &self.reference,
         )?;
-        tip::predict_block(
+        let references = frame.row_references((&self.ref_frame_idx, &held), &self.reference)?;
+        tip::predict_block_u16(
             backend,
             &mut self.tip_scratch,
             &mut sink,
-            Some(records),
+            records,
             predict,
             placed,
             &frame,
             &temporal,
-            (&self.reference, &[None; 8]),
-            ByteOffset::new(0),
+            references,
         )
     }
 
@@ -1133,7 +1140,10 @@ impl EncoderInterTile {
     /// a warp block of a `force_integer_mv` frame stores its translation
     /// (§ 7.13.3.14). A global list of a compound block stores the global
     /// model, as `is_global_mv_cand` does for each list (§ 7.22).
-    pub(crate) fn temporal_records(&self) -> Vec<TemporalMotionBlock> {
+    pub(crate) fn temporal_records(
+        &self,
+        backend: splot_core::simd::SimdBackend,
+    ) -> Vec<TemporalMotionBlock> {
         if self.is_intra_frame {
             return Vec::new();
         }
@@ -1141,56 +1151,33 @@ impl EncoderInterTile {
         let mut unit_leaves: Vec<(usize, usize)> = self
             .tip_records
             .iter()
-            .map(TemporalMotionBlock::origin)
+            .map(TemporalMotionBlock::origin8)
             .collect();
         unit_leaves.sort_unstable();
-        grid_published_leaves(&self.grid)
-            .filter(|(_, refs, ..)| refs.is_none_or(|(ref_frame0, _)| ref_frame0 != TIP_REF_FRAME))
-            .filter(|((r, c, ..), ..)| unit_leaves.binary_search(&(*r, *c)).is_err())
-            .map(|((r, c, n4w, n4h), refs, mvs, splat, global)| {
-                let (ref_frame0, ref_frame1) = refs.unwrap_or((-1, None));
-                if refs.is_none() {
-                    return TemporalMotionBlock::new(
-                        r,
-                        c,
-                        n4w,
-                        n4h,
-                        self.mi_rows,
-                        self.mi_cols,
-                        self.current_order_hint,
-                        [None, None],
-                        [MotionVector::ZERO; 2],
-                        [None, None],
-                    );
+        let mut records = Vec::new();
+        for ((r, c, n4w, n4h), refs, mvs, splat, global) in grid_published_leaves(&self.grid) {
+            let rect = [r, c, n4w, n4h];
+            let Some((ref_frame0, ref_frame1)) = refs else {
+                records.push(TemporalMotionBlock::clear(rect));
+                continue;
+            };
+            if ref_frame0 == TIP_REF_FRAME || unit_leaves.binary_search(&(r >> 1, c >> 1)).is_ok() {
+                continue;
+            }
+            let global_warp = |r| global_motion_warp(&self.core, r, integer_mv, n4w, n4h);
+            let warp = match (ref_frame1, global) {
+                (None, [true, _]) => [global_warp(ref_frame0), None],
+                (None, _) if integer_mv => [None, None],
+                (Some(ref_frame1), [true, _] | [_, true]) => {
+                    [ref_frame0, ref_frame1].map(global_warp)
                 }
-                temporal_motion_block(
-                    &self.reference,
-                    &self.ref_frame_idx,
-                    r,
-                    c,
-                    n4w,
-                    n4h,
-                    self.mi_rows,
-                    self.mi_cols,
-                    self.current_order_hint,
-                    ref_frame0,
-                    ref_frame1,
-                    mvs[0],
-                    mvs[1],
-                    match (ref_frame1, global) {
-                        (None, [true, _]) => [
-                            global_motion_warp(&self.core, ref_frame0, integer_mv, n4w, n4h),
-                            None,
-                        ],
-                        (None, _) if integer_mv => [None, None],
-                        (Some(ref_frame1), [true, _] | [_, true]) => [ref_frame0, ref_frame1]
-                            .map(|r| global_motion_warp(&self.core, r, integer_mv, n4w, n4h)),
-                        _ => splat,
-                    },
-                )
-            })
-            .chain(self.tip_records.iter().copied())
-            .collect()
+                _ => splat,
+            };
+            let refs = self.ref_facts.temporal_refs([Some(ref_frame0), ref_frame1]);
+            TemporalMotionBlock::append(backend, &mut records, rect, refs, mvs, warp);
+        }
+        records.extend_from_slice(&self.tip_records);
+        records
     }
 
     /// The parse record of `motion` at `frontier` coded with `skip_txfm = skip`:
@@ -1321,9 +1308,10 @@ impl EncoderInterTile {
             .ref_facts
             .scalings(ref_frame)
             .ok_or(DecodeHeaderStateError::InvalidInterReferenceMap)?;
+        let planes = held.samples(scalings);
         let (view, _, params) = mc::plane_prediction(
             self.frame_info()?,
-            held.samples(scalings),
+            &planes,
             ReconPlaneId::Y,
             mc::McBlockRect::from_luma_rect(rect.0, rect.1, rect.2, rect.3),
             mv,
@@ -1332,7 +1320,7 @@ impl EncoderInterTile {
             0,
             ByteOffset::new(0),
         )?;
-        Ok(read(&view, &params))
+        Ok(read(view, &params))
     }
 
     /// Records the deblocking and restoration facts of a coded inter leaf.
@@ -1571,19 +1559,23 @@ impl EncoderInterResidual {
             .get(plane)
             .copied()
             .ok_or(DecodeHeaderStateError::InvalidInterResidualCoefficientState)?;
-        let nonzero = levels
+        let coded = levels
             .iter()
             .rposition(|&q| q != 0)
-            .map_or(0, |last| last + 1);
+            .map_or(0, |last| (last + 1).next_multiple_of(32).min(levels.len()));
         let start = self.coeffs.len();
         let coeffs = LumaCoeffBlock {
             eob: eob as u16,
             quant_start: start as u32,
-            quant_len: nonzero as u16,
-            zero_tail: (levels.len() - nonzero) as u16,
-            use_tcq,
-            intra_ist,
-            ..LumaCoeffBlock::empty(tx_type, lossless)
+            quant_len: coded as u16,
+            zero_tail: (levels.len() - coded) as u16,
+            ..LumaCoeffBlock::new(
+                tx_type,
+                lossless,
+                use_tcq,
+                false,
+                intra_ist.map_or(TransformTool::None, TransformTool::Ist),
+            )
         };
         push_inter_residual_block(
             &mut self.blocks,
@@ -1593,7 +1585,7 @@ impl EncoderInterResidual {
             tx_size,
             coeffs,
         )?;
-        self.coeffs.extend_from_slice(&levels[..nonzero]);
+        self.coeffs.extend_from_slice(&levels[..coded]);
         Ok(())
     }
 

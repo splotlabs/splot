@@ -6,10 +6,10 @@
 use super::*;
 use crate::bitstream::tile_payload::{
     CoeffBlock, GeneralIntraResidualError, IntraYMode, LumaTransformTypeContext,
-    SupportedChromaMode,
+    SupportedChromaMode, TransformTool,
 };
 use crate::test_support::test_backend;
-use splot_recon::{CurrentFrameSurface, IntraCardinalDirection, PixelFormat};
+use splot_recon::{IntraCardinalDirection, PixelFormat};
 
 macro_rules! t_items {
     ($($i:item)*) => { $($i)* };
@@ -17,8 +17,8 @@ macro_rules! t_items {
 
 t_items! {
 fn zero_block() -> LumaCoeffBlock { LumaCoeffBlock::empty(0, false) }
-fn target_8(plane: PlaneId, pos: (usize, usize), log2: (u32, u32)) -> IntraTarget {
-    IntraTarget::from_log2(plane, pos, log2, 0, BitDepth::Eight).unwrap()
+fn target_8(plane: PlaneId, pos: (usize, usize), log2: (u32, u32)) -> BlockTarget {
+    BlockTarget::from_log2(plane, pos, log2, 0, BitDepth::Eight).unwrap()
 }
 fn make_ws(w: usize, h: usize, sample: impl Fn(usize, usize) -> u8) -> CurrentFrameWorkspace<u8> {
     let mut ws = new_general_intra_workspace::<u8>(w, h, BitDepth::Eight, PixelFormat::Yuv420).unwrap();
@@ -34,18 +34,19 @@ fn inter_sec_tx_secondary_mrl_and_fail_atomic_edge_errors() {
     let mut quant = [0; 32 * 16];
     (quant[0], quant[33], quant[64], quant[96]) = (1, 1, 1, 2);
     let block = LumaCoeffBlock {
-        eob: 7, quant_len: quant.len() as u16, use_tcq: true,
-        intra_ist: Some(crate::bitstream::tile_payload::IntraIstSyntax { sec_tx_type: 3, most_probable_stx_set: None }),
-        ..zero_block()
+        eob: 7, quant_len: quant.len() as u16,
+        tool: TransformTool::Ist(crate::bitstream::tile_payload::IntraIstSyntax { sec_tx_type: 3, most_probable_stx_set: None }),
+        ..LumaCoeffBlock::new(0, false, true, false, TransformTool::None)
     };
     let run = |b: CoeffBlock<'_>| {
         let mut ws = make_ws(64, 16, |_, _| 42);
-        reconstruct_inter_block_residual_rect_into(&mut CurrentFrameSurface::Frame(&mut ws), b, PlaneId::Y, 0, 0, 6, 4, 215, true, true)
+        let target = BlockTarget { qindex: 215, use_tcq: true, use_ddt: true, ..target_8(PlaneId::Y, (0, 0), (6, 4)) };
+        crate::test_support::with_auto_backend!(be => add_residual_if_nonzero(be, &mut ws, b, target))
             .map(|()| ws.reconstructed_sample(PlaneId::Y, 0, 0).unwrap())
     };
     assert_eq!(run(block.view(&quant)).unwrap(), 40);
     let mut missing = block;
-    missing.intra_ist = None;
+    missing.tool = TransformTool::None;
     assert_ne!(run(missing.view(&quant)).unwrap(), 40);
 
     for (lw, lh, expected, calls) in [(2, 2, 76, 1), (2, 3, 113, 2), (3, 2, 113, 2)] {
@@ -88,7 +89,7 @@ fn fallbacks_ibp_cardinal_mrl_right_edge_and_all_modes() {
     }
 
     let mut ws = make_ws(16, 16, |_, _| 0);
-    reconstruct_general_intra_chroma_block_into(b, &mut ws, blk.view(&[]), target_8(PlaneId::U, (0, 0), (2, 2)), SupportedChromaMode::D45Follow, (0, 0), false, none).unwrap();
+    reconstruct_general_intra_chroma_block_into(b, &mut ws, blk.view(&[]), target_8(PlaneId::U, (0, 0), (2, 2)), None, SupportedChromaMode::D45Follow, (0, 0), false, none).unwrap();
     assert!((0..4).all(|r| (0..4).all(|c| ws.reconstructed_sample(PlaneId::U, c, r).unwrap() == 127)));
 
     let mut ws2 = seeded_ws(16, 16);
@@ -146,7 +147,7 @@ fn fallbacks_ibp_cardinal_mrl_right_edge_and_all_modes() {
         SupportedChromaMode::Paeth, SupportedChromaMode::D113, SupportedChromaMode::D135, SupportedChromaMode::D157,
         SupportedChromaMode::Vertical, SupportedChromaMode::Horizontal, SupportedChromaMode::D45, SupportedChromaMode::D67, SupportedChromaMode::D203,
     ] {
-        reconstruct_general_intra_chroma_block_into(b, &mut ws, blk.view(&[]), target_8(PlaneId::U, (4, 4), (2, 2)), mode, (1, 1), false, both).unwrap();
+        reconstruct_general_intra_chroma_block_into(b, &mut ws, blk.view(&[]), target_8(PlaneId::U, (4, 4), (2, 2)), None, mode, (1, 1), false, both).unwrap();
     }
 }
 }

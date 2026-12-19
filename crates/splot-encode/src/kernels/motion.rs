@@ -10,8 +10,8 @@
 //! of SADs wrap in `u32` on both paths.
 
 use fearless_simd::{
-    Bytes as _, Level, Simd, SimdBase, SimdCombine as _, SimdMask as _, SimdNarrow as _,
-    SimdSplit as _, SimdWiden as _, dispatch, u8x16, u16x16, u32x4, u64x2,
+    Bytes as _, Level, Simd, SimdBase, SimdCombine as _, SimdInt, SimdIntWiden as _, SimdMask as _,
+    SimdNarrow as _, SimdSplit as _, SimdWiden as _, dispatch, u8x16, u16x16, u32x4, u64x2,
 };
 
 use super::{load_last_u8x32, store_last};
@@ -95,6 +95,60 @@ pub(super) fn sad8x8_x4_simd(
         out.fill([u32::MAX; WAYS]);
         return;
     }
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = Level::baseline().as_avx2() {
+        use core::arch::x86_64::*;
+        fearless_simd::kernel!(
+            /// Each 128-bit half scores a separate offset. The two qwords within it score adjacent blocks.
+            #[inline]
+            fn grid(
+                t: Avx2,
+                source: (&[u8], usize),
+                reference: (&[u8], usize),
+                cols: usize,
+                out: &mut [[u32; WAYS]],
+            ) {
+                let (src, ss) = source;
+                let (refs, rs) = reference;
+                for (y, scores) in out.chunks_exact_mut(cols).enumerate() {
+                    for (x, pair) in scores.chunks_mut(2).enumerate() {
+                        let read = |row: &[u8]| {
+                            if pair.len() == 2 {
+                                __m128i::from(u8x16::from_slice(t, &row[..16]))
+                            } else {
+                                _mm_cvtsi64_si128(i64::from_le_bytes(
+                                    *row.first_chunk().unwrap_or(&[0; 8]),
+                                ))
+                            }
+                        };
+                        let mut sums = [_mm256_setzero_si256(); WAYS / 2];
+                        for row in y * 8..y * 8 + 8 {
+                            let s = _mm256_broadcastsi128_si256(read(&src[row * ss + x * 16..]));
+                            let window = &refs[row * rs + x * 16..];
+                            for (i, sum) in sums.iter_mut().enumerate() {
+                                let candidates = _mm256_set_m128i(
+                                    read(&window[i * 2 + 1..]),
+                                    read(&window[i * 2..]),
+                                );
+                                *sum = _mm256_add_epi64(*sum, _mm256_sad_epu8(s, candidates));
+                            }
+                        }
+                        for (i, sum) in sums.into_iter().enumerate() {
+                            let lo = _mm256_castsi256_si128(sum);
+                            let hi = _mm256_extracti128_si256::<1>(sum);
+                            pair[0][i * 2] = _mm_cvtsi128_si32(lo) as u32;
+                            pair[0][i * 2 + 1] = _mm_cvtsi128_si32(hi) as u32;
+                            if let Some(right) = pair.get_mut(1) {
+                                right[i * 2] = _mm_extract_epi32::<2>(lo) as u32;
+                                right[i * 2 + 1] = _mm_extract_epi32::<2>(hi) as u32;
+                            }
+                        }
+                    }
+                }
+            }
+        );
+        return grid(t, (src, src_stride), (refs, ref_stride), cols, out);
+    }
     dispatch!(Level::baseline(), simd => {
         let wide = |row: &[u8]| {
             let (lo, hi) = u8x16::from_slice(simd, &row[..16]).widen();
@@ -129,10 +183,10 @@ pub(super) fn sad8x8_x4_simd(
     });
 }
 
-/// The per-column `|d|` sums over eight rows of a strip at `(x, y)` as wide
-/// as the lanes `load` widens, one accumulator per position.
+/// Sum absolute differences by column over eight rows, once per position.
+/// Each input is a widened byte, so the signed difference fits in `i16`.
 #[inline]
-fn row_sads<S: Simd, V: SimdBase<S, Element = u16>>(
+fn row_sads<S: Simd, V: SimdInt<S, Element = u16, Unsigned = V>>(
     simd: S,
     load: impl Fn(&[u8]) -> V,
     (src, src_stride): (&[u8], usize),
@@ -145,7 +199,7 @@ fn row_sads<S: Simd, V: SimdBase<S, Element = u16>>(
         let candidates = &refs[row * ref_stride + x..];
         for (lane, acc) in acc.iter_mut().enumerate() {
             let candidate = load(&candidates[lane..]);
-            *acc += source.max(candidate) - source.min(candidate);
+            *acc += (source - candidate).cast_signed().unsigned_abs();
         }
     }
     acc
@@ -199,12 +253,30 @@ pub(super) fn keep_best_simd(sads: &[[u32; WAYS]], mv: [i16; 2], best: &mut [Mot
     dispatch!(Level::baseline(), simd => {
         for (sads, best) in sads.iter().zip(best.iter_mut()) {
             let sads = u32x4::load_array_ref(simd, sads);
-            let min = sads.reduce_min();
-            let lanes = sads.simd_eq(min).to_bitmask();
-            if min < best.sad && lanes != 0 {
+            let select = || {
+                #[cfg(target_arch="x86_64")]
+                if let Some(t) = simd.level().as_avx2() {
+                    use core::arch::x86_64::*;
+                    fearless_simd::kernel!(
+                        /// Keep the minimum broadcast so a single equality mask preserves the first lane on ties.
+                        #[inline]
+                        fn best_lane(_t: Avx2, s: __m128i) -> (u32, i16) {
+                            let m = _mm_min_epu32(s, _mm_shuffle_epi32::<0x4e>(s));
+                            let low = _mm_min_epu32(m, _mm_shuffle_epi32::<0xb1>(m));
+                            let lanes = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(s, low)));
+                            (_mm_cvtsi128_si32(low) as u32, lanes.trailing_zeros() as i16)
+                        }
+                    );
+                    return best_lane(t, sads.into());
+                }
+                let min = sads.reduce_min();
+                (min, sads.simd_eq(min).to_bitmask().trailing_zeros() as i16)
+            };
+            let (min, lane) = select();
+            if min < best.sad {
                 *best = Motion {
                     sad: min,
-                    mv: [mv[0].wrapping_add(lanes.trailing_zeros() as i16), mv[1]],
+                    mv: [mv[0].wrapping_add(lane), mv[1]],
                 };
             }
         }
@@ -231,15 +303,11 @@ pub(super) fn downscale_row_simd(top: &[u8], bottom: &[u8], out: &mut [u8]) {
     let len = out.len().min(top.len() / 2).min(bottom.len() / 2);
     let (top, bottom, out) = (&top[..2 * len], &bottom[..2 * len], &mut out[..len]);
     dispatch!(Level::baseline(), simd => {
-        let pairs = |lo: u8x16<_>, hi: u8x16<_>| {
-            let (even, odd) = lo.deinterleave(hi);
-            let ((even_lo, even_hi), (odd_lo, odd_hi)) = (even.widen(), odd.widen());
-            (even_lo + odd_lo, even_hi + odd_hi)
+        let mean = |a: u8x16<_>, b: u8x16<_>| {
+            (a.pairwise_widening_add() + b.pairwise_widening_add()) >> 2
         };
         let means = |(top_lo, top_hi), (bot_lo, bot_hi)| {
-            let ((top_lo, top_hi), (bottom_lo, bottom_hi)) =
-                (pairs(top_lo, top_hi), pairs(bot_lo, bot_hi));
-            ((top_lo + bottom_lo) >> 2).narrow((top_hi + bottom_hi) >> 2)
+            mean(top_lo, bot_lo).narrow(mean(top_hi, bot_hi))
         };
         let mut i = 0;
         while i + 16 <= len {

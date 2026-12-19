@@ -137,10 +137,10 @@ fn tf_stream_of(
         cols_log2: 1,
         rows_log2: 0,
     };
-    config.preset_overrides = sets
-        .iter()
-        .map(|&(field, value)| (field.into(), value.into()))
-        .collect();
+    config.preset_overrides.extend(
+        sets.iter()
+            .map(|&(field, value)| (field.into(), value.into())),
+    );
     let coded = Arc::default();
     let coder = SourceRecording {
         coder: IntraFrameCoder::new(&config).unwrap(),

@@ -13,7 +13,7 @@ use splot_recon::{QmFrameLevels, QuantizerDeltas};
 fn with_qm(quant_matrices: u8) -> &'static PresetParams {
     Box::leak(Box::new(PresetParams {
         quant_matrices,
-        ..*Preset::new(6).unwrap().params()
+        ..*crate::test_support::tool_row(6)
     }))
 }
 
@@ -324,7 +324,7 @@ fn builtin_as_user_pair(
     let qp = 160u16;
     let mut cfg = config(128, 64, bit_depth, 6, qp);
     cfg.chroma = chroma;
-    let mut base_preset = *Preset::new(6).unwrap().params();
+    let mut base_preset = *crate::test_support::tool_row(6);
     base_preset.min_block_log2 = Levels::all(min_block_log2);
     base_preset.tx_partition_search = Levels::all(false);
 

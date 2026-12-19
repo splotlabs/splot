@@ -3,7 +3,6 @@
 
 //! Intra (key / intra-only) frame decode through the unified block engine.
 
-use splot_core::annexb::ObuEnvelope;
 use splot_core::headers::frame::{FrameHeaderCore, InterpolationFilter};
 use splot_core::headers::sequence::SequenceHeader;
 use splot_recon::{BitDepth, CurrentFrameWorkspace, QmFrameLevels, ReconSample};
@@ -22,8 +21,8 @@ use crate::{DecodeOptions, DecodePlannedObu, Result};
 
 def_fns! {
     #[expect(clippy::too_many_arguments)]
-    pub(crate) fn walk_intra_frame[T: ReconSample](be: splot_core::simd::SimdBackend, scratch: &mut InterDecodeScratch<T>, cand: &DecodePlannedObu, bytes: crate::bitstream::byte_stream::SourceBytes<'_>, env: ObuEnvelope<'_>, core: std::sync::Arc<FrameHeaderCore>, seq: &SequenceHeader, options: &DecodeOptions, bd: BitDepth, products: &mut FrameProductWriters) -> Result<FrameWalk<T>> => {
-        let off = env.offset;
+    pub(crate) fn walk_intra_frame[T: ReconSample](be: splot_core::simd::SimdBackend, scratch: &mut InterDecodeScratch<T>, cand: &DecodePlannedObu, bytes: crate::bitstream::byte_stream::SourceBytes<'_>, core: std::sync::Arc<FrameHeaderCore>, seq: &SequenceHeader, options: &DecodeOptions, bd: BitDepth, products: &mut FrameProductWriters) -> Result<FrameWalk<T>> => {
+        let off = cand.offset();
         let err = |reason, msg| unsupported_at(reason, off, msg);
         let sz = core.frame_size.ok_or_else(|| err("frame_engine_intra_missing_frame_size", "intra frame decode requires a parsed frame size"))?;
         let geometry = FrameDecodeGeometry::new(&core, seq, bd, true)?;

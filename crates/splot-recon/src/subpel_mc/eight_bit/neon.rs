@@ -10,12 +10,12 @@
 
 use super::super::CellPlacement;
 use super::super::block::{Block, Geometry, Sink, Taps, Window, is_cell};
-use super::super::cell::{Cell, Plane, Written};
+use super::super::cell::{Cell, Plane, Shape, Written, alone, cover};
 use super::super::rows::{Average, Out, Prep, Put, rows, rows_mut, span, store_pair};
 use super::pairs;
 use crate::PlaneSlice;
 use core::arch::aarch64::*;
-use fearless_simd::{Bytes, Neon, Simd, SimdBase, SimdFrom, i8x16, i16x8, i32x4, u8x16, u64x2};
+use fearless_simd::{Bytes, Neon, SimdBase, SimdFrom, i8x16, i16x8, i32x4, u8x16, u64x2};
 
 #[derive(Clone, Copy, Default)]
 pub(in crate::subpel_mc) struct Reads {
@@ -103,39 +103,9 @@ impl ByteOut for Put<'_, u8> {
     }
 }
 
-impl ByteOut for Put<'_, u16> {
+impl ByteOut for Prep<'_, i16> {
     #[inline(always)]
-    fn bytes<const N: usize>(t: Neon, row: &mut [u16], values: uint8x16_t) {
-        let (low, high) = t.widen_u8x16(u8x16::simd_from(t, values));
-        for (at, lanes) in [low, high].into_iter().enumerate().take(N / 8) {
-            if let Some(slot) = row
-                .get_mut(8 * at..)
-                .and_then(<[u16]>::first_chunk_mut::<8>)
-            {
-                lanes.store_array(slot);
-            }
-        }
-    }
-    #[inline(always)]
-    fn bytes_pair(t: Neon, a: &mut [u16], b: &mut [u16], values: uint8x16_t) {
-        store_pair(
-            a,
-            b,
-            t.widen_u8x16(u8x16::simd_from(t, values)).0.to_array(),
-        );
-    }
-}
-
-pub(in crate::subpel_mc) trait Pred: Copy {
-    fn store<const N: usize>(t: Neon, row: &mut [Self], values: [int16x8_t; 2]);
-    fn load<const N: usize>(t: Neon, row: &[Self]) -> [int16x8_t; 2];
-    fn store_pair(t: Neon, a: &mut [Self], b: &mut [Self], values: int16x8_t);
-    fn load_pair(t: Neon, a: &[Self], b: &[Self]) -> int16x8_t;
-}
-
-impl Pred for i16 {
-    #[inline(always)]
-    fn store<const N: usize>(t: Neon, row: &mut [i16], values: [int16x8_t; 2]) {
+    fn preds<const N: usize>(t: Neon, row: &mut [i16], values: [int16x8_t; 2]) {
         if let Some(slot) = row.first_chunk_mut::<8>() {
             i16x8::<Neon>::simd_from(t, values[0]).store_array(slot);
         }
@@ -146,9 +116,17 @@ impl Pred for i16 {
         }
     }
     #[inline(always)]
-    fn load<const N: usize>(t: Neon, row: &[i16]) -> [int16x8_t; 2] {
+    fn preds_pair(t: Neon, a: &mut [i16], b: &mut [i16], values: int16x8_t) {
+        store_pair(a, b, i16x8::<Neon>::simd_from(t, values).to_array());
+    }
+}
+
+impl ByteOut for Average<'_, i16, u8> {
+    #[inline(always)]
+    fn first<const N: usize>(t: Neon, (pred0, _): &(&[i16], &mut [u8])) -> [int16x8_t; 2] {
         let lanes = |at: usize| {
-            row.get(at..)
+            pred0
+                .get(at..)
                 .and_then(<[i16]>::first_chunk::<8>)
                 .map_or(i16x8::splat(t, 0), |lanes| i16x8::load_array_ref(t, lanes))
                 .into()
@@ -156,11 +134,11 @@ impl Pred for i16 {
         [lanes(0), if N == 16 { lanes(8) } else { lanes(0) }]
     }
     #[inline(always)]
-    fn store_pair(t: Neon, a: &mut [i16], b: &mut [i16], values: int16x8_t) {
-        store_pair(a, b, i16x8::<Neon>::simd_from(t, values).to_array());
-    }
-    #[inline(always)]
-    fn load_pair(t: Neon, a: &[i16], b: &[i16]) -> int16x8_t {
+    fn first_pair(
+        t: Neon,
+        (a, _): &(&[i16], &mut [u8]),
+        (b, _): &(&[i16], &mut [u8]),
+    ) -> int16x8_t {
         let (a, b) = (a.first_chunk::<4>(), b.first_chunk::<4>());
         let lanes: [i16; 8] = core::array::from_fn(|lane| {
             let row = if lane < 4 { a } else { b };
@@ -168,83 +146,15 @@ impl Pred for i16 {
         });
         i16x8::load_array(t, lanes).into()
     }
-}
-
-impl Pred for i32 {
     #[inline(always)]
-    fn store<const N: usize>(t: Neon, row: &mut [i32], values: [int16x8_t; 2]) {
-        for (at, values) in values.into_iter().enumerate().take(N / 8) {
-            let (low, high) = t.widen_i16x8(i16x8::simd_from(t, values));
-            for (half, lanes) in [low, high].into_iter().enumerate() {
-                if let Some(slot) = row
-                    .get_mut(8 * at + 4 * half..)
-                    .and_then(<[i32]>::first_chunk_mut::<4>)
-                {
-                    lanes.store_array(slot);
-                }
-            }
-        }
-    }
-    #[inline(always)]
-    fn load<const N: usize>(t: Neon, row: &[i32]) -> [int16x8_t; 2] {
-        let lanes = |at: usize| {
-            t.narrow_i32x4(load4(t, row, at), load4(t, row, at + 4))
-                .into()
-        };
-        [lanes(0), if N == 16 { lanes(8) } else { lanes(0) }]
-    }
-    #[inline(always)]
-    fn store_pair(t: Neon, a: &mut [i32], b: &mut [i32], values: int16x8_t) {
-        let (low, high) = t.widen_i16x8(i16x8::simd_from(t, values));
-        for (row, lanes) in [a, b].into_iter().zip([low, high]) {
-            if let Some(slot) = row.first_chunk_mut::<4>() {
-                lanes.store_array(slot);
-            }
-        }
-    }
-    #[inline(always)]
-    fn load_pair(t: Neon, a: &[i32], b: &[i32]) -> int16x8_t {
-        t.narrow_i32x4(load4(t, a, 0), load4(t, b, 0)).into()
-    }
-}
-
-#[inline(always)]
-fn load4(t: Neon, values: &[i32], at: usize) -> i32x4<Neon> {
-    values
-        .get(at..)
-        .and_then(<[i32]>::first_chunk::<4>)
-        .map_or(i32x4::splat(t, 0), |lanes| i32x4::load_array_ref(t, lanes))
-}
-
-impl<P: Pred> ByteOut for Prep<'_, P> {
-    #[inline(always)]
-    fn preds<const N: usize>(t: Neon, row: &mut [P], values: [int16x8_t; 2]) {
-        P::store::<N>(t, row, values);
-    }
-    #[inline(always)]
-    fn preds_pair(t: Neon, a: &mut [P], b: &mut [P], values: int16x8_t) {
-        P::store_pair(t, a, b, values);
-    }
-}
-
-impl<P: Pred> ByteOut for Average<'_, P, u8> {
-    #[inline(always)]
-    fn first<const N: usize>(t: Neon, (pred0, _): &(&[P], &mut [u8])) -> [int16x8_t; 2] {
-        P::load::<N>(t, pred0)
-    }
-    #[inline(always)]
-    fn first_pair(t: Neon, (a, _): &(&[P], &mut [u8]), (b, _): &(&[P], &mut [u8])) -> int16x8_t {
-        P::load_pair(t, a, b)
-    }
-    #[inline(always)]
-    fn bytes<const N: usize>(t: Neon, (_, row): (&[P], &mut [u8]), values: uint8x16_t) {
+    fn bytes<const N: usize>(t: Neon, (_, row): (&[i16], &mut [u8]), values: uint8x16_t) {
         store_row::<N>(t, row, values);
     }
     #[inline(always)]
     fn bytes_pair(
         t: Neon,
-        (_, a): (&[P], &mut [u8]),
-        (_, b): (&[P], &mut [u8]),
+        (_, a): (&[i16], &mut [u8]),
+        (_, b): (&[i16], &mut [u8]),
         values: uint8x16_t,
     ) {
         store_pair(a, b, u8x16::<Neon>::simd_from(t, values).to_array());
@@ -271,14 +181,10 @@ macro_rules! strip_shapes {
 }
 
 macro_rules! pair_shapes {
-    ($key:expr, $f:ident::<$o:ident> $args:tt) => {
-        pair_shapes!(@ $key, $f $o $args, [0 0, 1 1, 2 2, 3 3, 4 4], [5 2 0, 6 2 1, 7 2 2, 8 2 3, 9 2 4])
-    };
-    (@ $key:expr, $f:ident $o:ident $args:tt, [$($k0:literal $v0:literal),*],
-        [$($k:literal $hh:literal $vv:literal),*]) => {
-        match $key {
-            $($k0 => super::mla::$f::<0, $v0, $o> $args,)*
-            $($k => $f::<$hh, $vv, $o> $args,)*
+    ($shape:expr, $four:ident, $o:ident, $args:tt, [$($v:literal),*]) => {
+        match $shape {
+            $((0, $v) => super::mla::pair_block::<0, $v, $o> $args,)*
+            $((1, $v) => super::$four::pair_block::<2, $v, $o> $args,)*
             _ => {}
         }
     };
@@ -349,6 +255,7 @@ pub(in crate::subpel_mc) struct Program<'a, 'b> {
     pub(in crate::subpel_mc) planes: [Option<ProgramPlane<'a, 'b>>; 2],
     pub(in crate::subpel_mc) geometry: [Geometry; 2],
     pub(in crate::subpel_mc) filter: usize,
+    pub(in crate::subpel_mc) frame: Option<(usize, usize)>,
     pub(in crate::subpel_mc) cells: &'a [super::super::cell::Cell],
     pub(in crate::subpel_mc) forward: i32,
 }
@@ -401,7 +308,7 @@ pub(in crate::subpel_mc) struct Programs<'a, 'b>(
 pub(in crate::subpel_mc) fn program(
     t: Neon,
     planes: &mut [Option<Plane<'_, '_, u8>>; 2],
-    (filter, size): (usize, usize),
+    &(filter, size, frame): &Shape,
     cells: &[Cell],
     (forward, _): (i32, u16),
 ) -> Written {
@@ -409,7 +316,7 @@ pub(in crate::subpel_mc) fn program(
     let Some((views, ..)) = &planes[0] else {
         return written;
     };
-    let geometry = views.each_ref().map(PlaneSlice::geometry);
+    let geometry = views.map(PlaneSlice::geometry);
     let planes = planes.each_mut().map(|plane| {
         let (views, output, stride) = plane.as_mut()?;
         Some((
@@ -422,6 +329,7 @@ pub(in crate::subpel_mc) fn program(
         planes,
         geometry,
         filter,
+        frame,
         cells,
         forward,
     };
@@ -568,21 +476,21 @@ mod mla {
     use super::*;
     use super::{mla_line as hline, mla_row as hrow, pair_sums as hpair, weights as taps};
 
-    super::kernels::kernels!("neon");
+    super::kernels::kernels!("neon", mla, pair_block);
 }
 
 mod usdot {
     use super::*;
     use super::{dot_pair_sums as hpair, dot_taps as taps, usdot_line as hline, usdot_row as hrow};
 
-    super::kernels::kernels!("neon,dotprod,i8mm");
+    super::kernels::kernels!("neon,dotprod,i8mm", sdot);
 }
 
 mod sdot {
     use super::*;
     use super::{dot_line as hline, dot_pair_sums as hpair, dot_row as hrow, dot_taps as taps};
 
-    super::kernels::kernels!("neon,dotprod");
+    super::kernels::kernels!("neon,dotprod", sdot, pair_block);
 }
 
 #[inline]

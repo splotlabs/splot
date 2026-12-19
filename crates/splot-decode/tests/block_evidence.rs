@@ -137,6 +137,43 @@ test_fns! {
         assert!(matches!(p.luma, Some(BlockLumaPrediction::Mode { mode: IntraMode::D203, direction: Some(d), dpcm: None, .. }) if d.angle_delta == 2 && d.reference_line == 1));
     }
 
+    fn stage_timing_tracks_coded_frames_across_workers_and_reports_limits() {
+        use splot_decode::block_evidence::DecoderStage;
+        for fixture in [SUBPEL, SAME_REF, fx!("syn-frame-tip-families-64x64.ivf")] {
+            let expected = base_hashes(fixture);
+            for threads in [1, 4] {
+                let (mut decoder, capture) = Decoder::new_with_stage_timing(settings(threads), 4096).unwrap();
+                let pictures = decode(&mut decoder, fixture).unwrap();
+                assert_eq!(pic_hashes(&pictures), expected);
+                let report = capture.finish();
+                assert!(report.drained && report.dropped == 0 && !report.events.is_empty());
+                for picture in &pictures {
+                    assert!(report.events.iter().any(|e| e.coded == picture.provenance().coded));
+                }
+                if fixture == SUBPEL {
+                    let stages = report.events.iter().filter(|e| e.coded.user_data == 18 && e.coded.offset.get() == 3)
+                        .map(|e| e.stage).collect::<HashSet<_>>();
+                    for stage in if threads == 1 { [DecoderStage::Walk, DecoderStage::InlineFinish] }
+                        else { [DecoderStage::Parse, DecoderStage::Commit] } {
+                        assert!(stages.contains(&stage), "{stages:?}");
+                    }
+                }
+            }
+        }
+        let (mut decoder, capture) = Decoder::new_with_stage_timing(settings(1), 1).unwrap();
+        assert_eq!(pic_hashes(&decode(&mut decoder, SUBPEL).unwrap()), base_hashes(SUBPEL));
+        decoder.flush();
+        decode(&mut decoder, SAME_REF).unwrap();
+        let report = capture.finish();
+        assert!(report.drained);
+        assert_eq!((report.events.len(), report.dropped), (1, 3));
+        let (mut decoder, capture) = Decoder::new_with_stage_timing(settings(1), 0).unwrap();
+        decoder.flush();
+        decode(&mut decoder, SUBPEL).unwrap();
+        let report = capture.finish();
+        assert!(!report.drained && report.events.is_empty() && report.dropped == 0);
+        assert!(Decoder::new_with_stage_timing(settings(1), usize::MAX).is_err());
+    }
     fn motion_ranges_cancellation_flush_and_failure_evidence() {
         for t in [1, 4] {
             let (rep, pics) = capture(SUBPEL, t, Req::new(|c| c.user_data == 18 && c.offset.get() == 3, None, 2, usize::MAX).with_kind(Kind::Blocks));

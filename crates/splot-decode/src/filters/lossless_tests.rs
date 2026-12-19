@@ -8,14 +8,13 @@ fn block(r: usize, c: usize, n4w: usize, n4h: usize, lossless: bool) -> DeblockB
     DeblockBlock {
         r: r as u16,
         c: c as u16,
-        prediction: crate::filters::deblock::DeblockPredictionUnit::new(r, c, 0),
+        prediction: crate::filters::deblock::DeblockPredictionUnit::new(r, c),
         n4w: n4w as u8,
         n4h: n4h as u8,
         tx: 0,
         sub_pu_size: None,
         qindex: 0,
-        skip: false,
-        lossless,
+        flags: DeblockBlock::flags(Some(false), lossless),
     }
 }
 

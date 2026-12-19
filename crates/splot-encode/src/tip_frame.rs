@@ -11,7 +11,7 @@ use splot_core::headers::frame::FrameHeaderCore;
 use crate::error::Result;
 use crate::frame::SourceFrame;
 use crate::gop::{FrameTools, GopFrame};
-use crate::intra_frame::{IntraFrameCoder, coding};
+use crate::intra_frame::{CodedState, IntraFrameCoder, coding};
 use crate::padded_source::PaddedSource;
 use crate::tile_writer::{KeyFrameTileWriter, TileWriterError};
 
@@ -27,7 +27,7 @@ const PROBE4: usize = 16;
 #[cold]
 #[inline(never)]
 pub(crate) fn choose_tip_hole_fill(
-    coder: &IntraFrameCoder,
+    (coder, state): (&IntraFrameCoder, &CodedState),
     source: &SourceFrame,
     plan: &GopFrame,
     qindex: u32,
@@ -35,8 +35,15 @@ pub(crate) fn choose_tip_hole_fill(
     probe_no_fill: &FrameHeaderCore,
     weight: u8,
 ) -> Result<bool> {
-    let (sse_off, sse_on) =
-        tip_hole_fill_sse(coder, source, plan, qindex, tools, probe_no_fill, weight)?;
+    let (sse_off, sse_on) = tip_hole_fill_sse(
+        (coder, state),
+        source,
+        plan,
+        qindex,
+        tools,
+        probe_no_fill,
+        weight,
+    )?;
     Ok(sse_on < sse_off)
 }
 
@@ -45,7 +52,7 @@ pub(crate) fn choose_tip_hole_fill(
 #[cold]
 #[inline(never)]
 pub(crate) fn tip_hole_fill_sse(
-    coder: &IntraFrameCoder,
+    (coder, state): (&IntraFrameCoder, &CodedState),
     source: &SourceFrame,
     plan: &GopFrame,
     qindex: u32,
@@ -57,7 +64,7 @@ pub(crate) fn tip_hole_fill_sse(
     let weights = weight..weight + 1;
     let mut padded = None;
     let off = probe_tip_sse(
-        coder,
+        (coder, state),
         source,
         probe_no_fill,
         weights.clone(),
@@ -71,12 +78,19 @@ pub(crate) fn tip_hole_fill_sse(
     }
     let probe_fill = plan.header(
         &coder.sequence,
-        &coder.references,
+        &state.references,
         qindex,
         &FrameFilterParams::default(),
         fill_tools,
     )?;
-    let on = probe_tip_sse(coder, source, &probe_fill, weights, false, &mut padded)?;
+    let on = probe_tip_sse(
+        (coder, state),
+        source,
+        &probe_fill,
+        weights,
+        false,
+        &mut padded,
+    )?;
     Ok((off[usize::from(weight)], on[usize::from(weight)]))
 }
 
@@ -86,12 +100,12 @@ pub(crate) fn tip_hole_fill_sse(
 #[cold]
 #[inline(never)]
 pub(crate) fn tip_weight(
-    coder: &IntraFrameCoder,
+    (coder, state): (&IntraFrameCoder, &CodedState),
     source: &SourceFrame,
     core: &FrameHeaderCore,
 ) -> Result<u8> {
     let mut padded = None;
-    let totals = probe_tip_sse(coder, source, core, 0..8, true, &mut padded)?;
+    let totals = probe_tip_sse((coder, state), source, core, 0..8, true, &mut padded)?;
     Ok(min_weight_index(&totals))
 }
 
@@ -99,14 +113,14 @@ pub(crate) fn tip_weight(
 #[cold]
 #[inline(never)]
 fn probe_tip_sse(
-    coder: &IntraFrameCoder,
+    (coder, state): (&IntraFrameCoder, &CodedState),
     source: &SourceFrame,
     core: &FrameHeaderCore,
     weights: core::ops::Range<u8>,
     checkerboard: bool,
     padded: &mut Option<PaddedSource>,
 ) -> Result<[u64; 8]> {
-    let initial = coder
+    let initial = state
         .references
         .frame_start(core)
         .map_err(coding("initial CDFs"))?;
@@ -116,7 +130,7 @@ fn probe_tip_sse(
         let mut writer = KeyFrameTileWriter::with_start(
             &coder.sequence,
             core,
-            &coder.references,
+            &state.references,
             &initial,
             tile,
         )

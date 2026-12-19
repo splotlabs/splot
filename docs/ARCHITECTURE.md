@@ -6,21 +6,15 @@ and CLI presentation into independently reviewable crates.
 ## Dependency Direction
 
 ```text
-splot-cli ───────┬──> splot-validate ───> splot-core ──> splot-tables
+splot-cli ───────┬──> splot-validate ───> splot-parser ──> splot-core ──> splot-tables
                  ├──> splot-decode   ───> splot-core, splot-parallel, splot-recon
                  ├──> splot-encode   ───> splot-core, splot-parallel, splot-recon, splot-decode
                  ├──> splot-parallel
                  └──> splot-core
 ```
 
-- `splot-core` depends only on `splot-tables`; `splot-parallel` and
-  `splot-tables` have no `splot-*` dependencies (`splot-tables` has zero
-  external dependencies).
-- `splot-recon` depends only on `splot-core` and `splot-tables`.
-- `splot-decode` depends only on `splot-core`, `splot-parallel`, and `splot-recon`.
-- `splot-validate` depends only on `splot-core`.
-- `splot-encode` depends only on `splot-core`, `splot-parallel`, `splot-recon`,
-  and `splot-decode` (shared CDF/context/MV helpers and differential checks).
+- `splot-core` depends only on `splot-tables`, which has no dependencies;
+  `splot-recon` depends only on both. `splot-parallel` has no `splot-*` dependencies.
 - Nothing depends on `splot-cli` or `splot-capi`; out-of-workspace `fuzz` tests
   library APIs; `xtask` is standalone. Gate: `cargo xtask check-dependency-direction`.
 
@@ -28,7 +22,8 @@ splot-cli ───────┬──> splot-validate ───> splot-core �
 
 - `splot-core`: AV2 syntax model, `BitReader`, Annex B/IVF/OBU parsers, canonical
   HLS/DPB/layer state machine, and typed parse errors.
-- `splot-validate`: thin multi-diagnostic lint layer over `splot-core`.
+- `splot-parser`: stream framing, payload facts, frame units, stream information and random access evidence, without rules or decoding.
+- `splot-validate`: thin multi-diagnostic lint layer over `splot-parser`.
 - `splot-parallel`: sole approved concurrency runtime (`WorkerPool`, `RowScheduler`).
 - `splot-tables`: generated AV2 § 9 tables, dependency-free.
 - `splot-recon`: 64-sample border-padded frame/reference storage, `PlaneSlice` /

@@ -284,7 +284,7 @@ impl EncoderInterTile {
             false,
             self.bit_depth,
         )
-        .reconstruct(backend, &[], &[], workspace)
+        .predict_u16(backend, workspace)
     }
 
     /// Publishes a coded IntraBC leaf with block vector `mv`, `morph_pred =
@@ -320,7 +320,6 @@ impl EncoderInterTile {
             NeighbourMotionValues {
                 mv: [mv, MotionVector::ZERO],
                 cwp_weight: mc::CWP_EQUAL,
-                stored_warp: None,
                 global_mv: [false, false],
                 splat_warp: [None, None],
             },

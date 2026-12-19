@@ -8,10 +8,11 @@ use super::super::CompoundOrderHint;
 use super::super::compound::{
     CompoundMode, CompoundParseInput, read_compound_mode_syntax, read_compound_reference_pair,
 };
-use super::super::find_mv_stack::TemporalMotionBlock;
+use super::super::find_mv_stack::{
+    StoredRef, TemporalMotionBlock, TemporalRecordRow, TemporalRefs,
+};
 use super::super::mv_scaling::PlaneScaling;
 use super::super::read_mv::apply_inter_mvd_sign_pair;
-use super::temporal::temporal_ref_order_hint;
 use super::warp::mvd_sign_derivation_block_scope_allowed;
 use super::*;
 use crate::bitstream::tile_payload::{TileCdfSelector, TileCdfSubset, read_row, row_at};
@@ -49,7 +50,7 @@ inter_structs! {
     #[derive(Clone, Copy, Debug)]
     pub struct FrameRefFacts {
         current_order_hint: u32, current: CompoundOrderHint, frame_size: Option<(u32, u32)>,
-        switch: bool, list_len: usize, raw_order_hints: [Option<u32>; FACT_REFS],
+        switch: bool, list_len: usize, stored_refs: [Option<StoredRef>; FACT_REFS],
         refs: [RefFact; FACT_REFS], absent: RefFact, backward: [bool; FACT_REFS],
         distance_signs: core::result::Result<[bool; 7], RefFactError>,
         furthest_future: core::result::Result<Option<i8>, i8>,
@@ -125,18 +126,20 @@ impl FrameRefFacts {
                     furthest_future = Ok(Some((oh, index as i8)));
                 }
             }
-            let raw_order_hints = core::array::from_fn(|i| {
-                ref_frame_idx.get(i).and_then(|&s| reference.header_state.slot_facts_or_default(s as usize)).map(|f| f.order_hint)
+            let stored_lists = super::super::find_mv_stack::reference_order_hints(ref_frame_idx, &reference.header_state);
+            let stored_refs = core::array::from_fn(|i| {
+                ref_frame_idx.get(i).and_then(|&s| reference.header_state.slot_facts_or_default(s as usize)).map(|f| StoredRef::new(f.order_hint, &stored_lists))
             });
             Self {
                 current_order_hint, current, frame_size, switch, list_len: ref_frame_idx.len(),
-                raw_order_hints, refs, absent: fact(usize::MAX), backward, distance_signs,
+                stored_refs, refs, absent: fact(usize::MAX), backward, distance_signs,
                 furthest_future: furthest_future.map(|b| b.map(|(_, i)| i)),
             }
         };
+        /// The references the motion of a block that predicts from `lists` is stored under.
         #[inline]
-        pub(super) fn raw_order_hint(&self, ref_frame: i8) -> Option<u32> =>
-            usize::try_from(ref_frame).ok().and_then(|i| self.raw_order_hints.get(i).copied().flatten());
+        pub fn temporal_refs(&self, lists: [Option<i8>; 2]) -> TemporalRefs =>
+            TemporalRefs::new(self.current_order_hint, lists.map(|l| usize::try_from(l?).ok().and_then(|i| self.stored_refs.get(i).copied().flatten())));
         fn error(&self, index: i8, error: RefFactError) -> crate::error::DecodeError => match error {
             RefFactError::List => DecodeReferenceStateError::ReferenceListIndexOutOfRange { index, list_len: self.list_len }.into(),
             RefFactError::Slot { slot, slot_count } => DecodeReferenceStateError::SlotOutOfRange { slot, slot_count }.into(),
@@ -206,7 +209,7 @@ inter_fns! {
         work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>, sink: &mut super::InterLeafSink<'_>,
         frontier: &DecodeBlockFrontier, block_ctx: &mut MvBlockContext, neighbour_ctx: &BlockNeighbourContext,
         leaf: (u8, u8, u32), n4w: usize, n4h: usize,
-    ) -> Result<u32> => {
+    ) -> Result<()> => {
         let super::InterLeafSink { sequence, core, params, tile_offset, .. } = *sink;
         let tile::TileWalkParams {
             tip_ref_pair, ref ref_facts, num_total_refs, num_same_ref_compound, max_drl_bits_minus_1,
@@ -368,37 +371,33 @@ inter_fns! {
         if use_optflow { Some(crate::filters::deblock::DeblockSubPuSize::square(super::super::mc::optflow_unit_size(luma_w, luma_h))) }
         else if use_refinemv { Some(crate::filters::deblock::DeblockSubPuSize::new(if luma_w < 16 { luma_w } else { 16 }, if luma_h < 16 { luma_h } else { 16 })) }
         else { None };
-    #[expect(clippy::too_many_arguments)]
-    pub fn append_compound_temporal_motion(
-        backend: splot_core::simd::SimdBackend, records: &mut Vec<TemporalMotionBlock>,
-        reference: &ReferenceMetadata, ref_frame_idx: &[u32], placed: &PlacedInterBlock,
-        motion: Option<&mc::RefinedUnits>, mi_rows: usize, mi_cols: usize, current_order_hint: u32,
+    /// Appends the § 7.22 records of `placed`: those of its refined `motion`, of the lists its wedge shows, or of its own motion.
+    pub fn append_temporal_motion(
+        backend: splot_core::simd::SimdBackend, records: &mut Vec<TemporalMotionBlock>, facts: &FrameRefFacts,
+        placed: &PlacedInterBlock, motion: Option<&mc::RefinedUnits>,
     ) -> Result<()> => {
         let block = &placed.block;
-        let Some(ref_frame1) = block.ref_frame1 else { return Err(DecodeHeaderStateError::InvalidInterBlockModeState.into()); };
-        let (mi_row, mi_col) = (placed.luma_y() / 4, placed.luma_x() / 4);
-        let uniform = motion.is_none() && block.warp_params == [None, None] && !matches!(block.compound_blend, mc::CompoundBlend::Wedge { .. });
-        let (step_w, step_h) = if uniform { (placed.luma_w().max(8), placed.luma_h().max(8)) } else { (8, 8) };
-        let (hint0, hint1) = (temporal_ref_order_hint(reference, ref_frame_idx, block.ref_frame0), temporal_ref_order_hint(reference, ref_frame_idx, ref_frame1));
-        let first = records.len();
-        for y in (0..placed.luma_h()).step_by(step_h) {
-            for x in (0..placed.luma_w()).step_by(step_w) {
-                let mvs = if let Some(motion) = motion { motion.temporal_mvs_at_luma_offset(x, y)? } else {
-                    let unit_mv = |params: Option<[i32; 6]>, mv: MotionVector| params.map_or(mv, |p| super::super::find_mv_stack::warp_sub_mv_at(p, mi_row, mi_col, mi_row + y / 4, mi_col + x / 4));
-                    [unit_mv(block.warp_params[0], block.mv), unit_mv(block.warp_params[1], block.mv1)]
-                };
-                let (order_hints, mvs) = match wedge_temporal_allowed_lists(backend, block.compound_blend, placed.luma_w(), placed.luma_h(), x, y)? {
-                    [true, false] => ([hint0, None], [mvs[0], MotionVector::ZERO]),
-                    [false, true] => ([hint1, None], [mvs[1], MotionVector::ZERO]),
-                    _ => ([hint0, hint1], mvs),
-                };
-                TemporalMotionBlock::push_merged(records, first, TemporalMotionBlock::new(
-                    mi_row + y / 4, mi_col + x / 4, (placed.luma_w() - x).min(step_w).div_ceil(4),
-                    (placed.luma_h() - y).min(step_h).div_ceil(4), mi_rows, mi_cols, current_order_hint, order_hints, mvs, [None, None],
-                ));
-            }
+        let refs = facts.temporal_refs([Some(block.ref_frame0), block.ref_frame1]);
+        let (mi_row, mi_col, width, height) = (placed.luma_y() / 4, placed.luma_x() / 4, placed.luma_w(), placed.luma_h());
+        if motion.is_none() && !matches!(block.compound_blend, mc::CompoundBlend::Wedge { .. }) {
+            TemporalMotionBlock::append(backend, records, [mi_row, mi_col, width / 4, height / 4], refs, [block.mv, block.mv1], block.warp_params);
+            return Ok(());
         }
-        Ok(())
+        splot_core::with_simd!(backend, simd => {
+            for y in (0..height).step_by(8) {
+                let mut units = TemporalRecordRow::new(records, [mi_row + y / 4, mi_col, 2]);
+                for x in (0..width).step_by(8) {
+                    let mvs = if let Some(motion) = motion { motion.temporal_mvs_at_luma_offset(x, y)? } else {
+                        [(block.warp_params[0], block.mv), (block.warp_params[1], block.mv1)].map(|(params, mv)| params.map_or(mv, |p| super::super::find_mv_stack::warp_sub_mv_at(p, mi_row, mi_col, mi_row + y / 4, mi_col + x / 4)))
+                    };
+                    let [first, second] = wedge_temporal_allowed_lists(backend, block.compound_blend, width, height, x, y)?;
+                    let refs = if first == second { refs } else { refs.only(u8::from(second)) };
+                    units.push(1, refs.cell(simd, mvs));
+                }
+                units.finish();
+            }
+            Ok(())
+        })
     };
     fn wedge_temporal_allowed_lists(backend: splot_core::simd::SimdBackend, blend: mc::CompoundBlend, luma_w: usize, luma_h: usize, x: usize, y: usize) -> Result<[bool; 2]> => match blend {
         mc::CompoundBlend::Wedge { index, sign } => wedge_dominant_lists(backend, luma_w, luma_h, (index, sign), x, y),
@@ -434,7 +433,7 @@ inter_fns! {
     pub(super) fn decode_skip_mode_inter_block(
         work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>, sink: &mut super::InterLeafSink<'_>,
         frontier: &DecodeBlockFrontier, block_ctx: &mut MvBlockContext, neighbour_ctx: &BlockNeighbourContext, leaf: (u8, u8, u32),
-    ) -> Result<u32> => {
+    ) -> Result<()> => {
         let super::InterLeafSink { sequence, core, params, tile_offset, .. } = *sink;
         let (ref_frame0, ref_frame1) = skip_mode_reference_pair(&params.ref_facts, params.num_total_refs, neighbour_ctx, params.tip_ref_pair, tile_offset)?;
         block_ctx.ref_frame0 = ref_frame0;

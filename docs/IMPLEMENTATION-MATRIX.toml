@@ -3898,12 +3898,12 @@ category = "normative"
 kind = "bitstream-semantics"
 spec_sections = ["7.3.3", "7.3.8.10"]
 sources = ["https://av2.aomedia.org/v1.0.0/index.html"]
-crate = "splot-validate"
-module = "crates/splot-validate/src/frame_unit.rs"
+crate = "splot-parser"
+module = "crates/splot-parser/src/frame_unit.rs"
 change_id = "frame-unit-segmentation"
 owner = "validator"
 risk = "high"
-notes = "FrameUnitSegmenter partitions each layer triple into output, non-output, or unknown coded frame units. It checks region order, duplicate CI, tile-group flags/types, SEF multiplicity, and suffix placement; prefix-region OBUs may begin the next unit. Output-dependent checks require resolved output flags, while type-decidable checks remain active on unknown units. CI placement in the first embedded-layer frame unit is checked independently of output class."
+notes = "FrameUnitSegmenter partitions each layer triple into output, non-output, or unknown coded frame units, and splot-validate reports its facts as diagnostics. It checks region order, duplicate CI, tile-group flags/types, SEF multiplicity, and suffix placement; prefix-region OBUs may begin the next unit. Output-dependent checks require resolved output flags, while type-decidable checks remain active on unknown units. CI placement in the first embedded-layer frame unit is checked independently of output class."
 
 [feature.status]
 mapped = "done"
@@ -3919,7 +3919,7 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = ["crates/splot-validate/src/validator/tests/frame_unit_order.rs::frame_unit_order_cases_1", "crates/splot-validate/src/validator/tests/frame_unit_order.rs::frame_unit_order_cases_2", "crates/splot-validate/src/validator/tests/frame_unit_order.rs::frame_unit_order_batch_2", "crates/splot-validate/src/validator/tests/frame_unit_order.rs::frame_unit_order_cases_4"]
-commands = ["cargo test -p splot-validate frame_unit"]
+commands = ["cargo test -p splot-validate frame_unit", "cargo test -p splot-parser"]
 fixtures = []
 diagnostics = ["frame-unit/region-order", "frame-unit/duplicate-content-interpretation", "frame-unit/first-tile-group-flag", "frame-unit/mixed-coded-frame-types", "frame-unit/sef-single-obu", "frame-unit/suffix-metadata-before-coded-frame", "frame-unit/ci-not-in-first-frame-unit"]
 
@@ -3951,7 +3951,7 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = ["crates/splot-validate/src/validator/tests/frame_unit_order.rs::frame_unit_order_cases_1"]
-commands = ["cargo test -p splot-validate frame_unit"]
+commands = ["cargo test -p splot-validate frame_unit", "cargo test -p splot-parser"]
 fixtures = []
 diagnostics = ["frame-unit/buffer-removal-timing-multiplicity"]
 
@@ -3983,7 +3983,7 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = ["crates/splot-validate/src/validator/tests/frame_unit_order.rs::frame_unit_order_cases_4", "crates/splot-validate/src/validator/tests/frame_unit_order.rs::frame_unit_order_cases_1", "crates/splot-validate/src/validator/tests/frame_unit_order.rs::frame_unit_order_batch_2"]
-commands = ["cargo test -p splot-validate frame_unit"]
+commands = ["cargo test -p splot-validate frame_unit", "cargo test -p splot-parser"]
 fixtures = []
 diagnostics = []
 
@@ -4014,8 +4014,8 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-validate/src/validator/tests/sequence_activation.rs::sequence_activation_cases_1", "crates/splot-validate/src/validator/tests/hls_syntax.rs::hls_syntax_cases_1", "crates/splot-validate/src/validator/tests/sequence_activation.rs::first_picture_in_tu_is_tracked_per_extended_layer", "crates/splot-validate/src/validator/tests/content_interpretation_timing.rs::content_interpretation_timing_cases_2", "crates/splot-validate/src/celu.rs::tests::hls_headers_out_of_order_is_flagged", "crates/splot-validate/src/celu.rs::tests::hls_headers_in_order_is_silent", "crates/splot-validate/src/celu.rs::tests::hls_header_after_frame_region_is_not_celu_in_unit_order", "crates/splot-validate/src/celu.rs::tests::descending_mlayer_frame_units_is_flagged", "crates/splot-validate/src/celu.rs::tests::padding_is_transparent_to_in_unit_order", "crates/splot-validate/src/celu.rs::tests::celu_with_no_output_unit_is_flagged", "crates/splot-validate/src/celu.rs::tests::missing_output_unit_drops_when_a_unit_output_class_is_unknown", "crates/splot-validate/src/celu.rs::tests::non_output_without_output_in_layer_is_flagged", "crates/splot-validate/src/celu.rs::tests::non_output_without_output_drops_when_layer_output_unknown", "crates/splot-validate/src/celu.rs::tests::output_units_with_different_order_hint_is_flagged", "crates/splot-validate/src/celu.rs::tests::output_order_hint_mismatch_fires_despite_a_third_unit_with_unknown_hint", "crates/splot-validate/src/celu.rs::tests::output_order_hint_no_proven_mismatch_with_unknown_hint_is_silent", "crates/splot-validate/src/celu.rs::tests::clk_and_olk_mixed_is_flagged", "crates/splot-validate/src/celu.rs::tests::clk_not_in_first_unit_of_layer_is_flagged", "crates/splot-validate/src/celu.rs::tests::clk_lowest_layer_not_key_is_flagged", "crates/splot-validate/src/celu.rs::tests::mixed_leading_and_non_leading_is_flagged", "crates/splot-validate/src/celu.rs::tests::ci_outside_first_frame_unit_is_flagged", "crates/splot-validate/src/celu.rs::tests::tip_brt_tip_yields_two_units", "crates/splot-validate/src/celu.rs::tests::decided_unit_then_ambiguous_then_decided_clk_fires_key_not_in_first_unit", "crates/splot-validate/src/celu.rs::tests::ambiguous_then_decided_clk_no_decided_earlier_unit_is_silent_on_key_rule", "crates/splot-validate/src/celu.rs::tests::ambiguous_run_with_no_output_fires_missing_output_on_decided_unit", "crates/splot-validate/src/celu.rs::tests::second_output_unit_in_layer_fires_output_slot_grammar", "crates/splot-validate/src/celu.rs::tests::decided_unit_after_output_with_intervening_ambiguous_fires_output_slot_grammar", "crates/splot-validate/src/celu.rs::tests::output_then_ambiguous_no_later_decided_unit_is_silent_on_output_slot_grammar", "crates/splot-validate/src/celu.rs::tests::non_output_after_output_in_layer_fires_output_slot_grammar", "crates/splot-validate/src/celu.rs::tests::unknown_class_after_output_in_layer_fires_output_slot_grammar", "crates/splot-validate/src/celu.rs::tests::unknown_class_earlier_unit_does_not_consume_output_slot", "crates/splot-validate/src/celu.rs::tests::non_outputs_then_output_in_layer_is_silent_on_output_slot_grammar", "crates/splot-validate/src/celu.rs::tests::header_only_celu_fires_missing_output", "crates/splot-validate/src/celu.rs::tests::padding_only_xlayer_group_is_silent", "crates/splot-validate/src/celu.rs::tests::fully_unknown_celu_is_silent", "crates/splot-validate/src/celu.rs::tests::ambiguous_undecided_class_obu_poisons_missing_output", "crates/splot-validate/src/celu.rs::tests::ambiguous_undecided_class_obu_poisons_non_output_without_output", "crates/splot-validate/src/celu.rs::tests::ambiguous_bridge_does_not_poison_missing_output", "crates/splot-validate/src/celu.rs::tests::ambiguous_bridge_does_not_poison_non_output_without_output", "crates/splot-validate/src/celu.rs::tests::ci_at_higher_mlayer_then_frame_at_lower_fires_in_unit_order", "crates/splot-validate/src/celu.rs::tests::frame_interior_at_higher_mlayer_then_frame_at_lower_fires_in_unit_order", "crates/splot-validate/src/celu.rs::tests::conformant_ascending_with_ci_heads_is_silent", "crates/splot-validate/src/celu.rs::tests::suffix_interior_same_mlayer_does_not_break_monotonicity", "crates/splot-validate/src/celu.rs::tests::olk_then_ambiguous_clk_fires_clk_olk_mixed", "crates/splot-validate/src/celu.rs::tests::leading_then_ambiguous_regular_fires_leading_frame_mix", "crates/splot-validate/src/celu.rs::tests::ambiguous_clk_indeterminate_leadingness_stays_excluded", "crates/splot-validate/src/celu.rs::tests::clk_opener_then_olk_continuation_fires_clk_olk_mixed", "crates/splot-validate/src/celu.rs::tests::leading_opener_then_regular_continuation_fires_leading_frame_mix", "crates/splot-validate/src/celu.rs::tests::doh_cross_celu_order_hint_mismatch_fires_despite_a_third_undecidable_celu", "crates/splot-validate/src/celu.rs::tests::doh_order_hint_bits_mismatch_fires_despite_an_undecidable_frame", "crates/splot-validate/src/celu.rs::tests::doh_order_hint_bits_mismatch_fires_with_undecidable_between_known", "crates/splot-validate/src/frame_unit.rs::tests::same_type_adjacent_bridge_reports_ambiguous_boundary", "crates/splot-validate/src/frame_unit.rs::tests::same_type_adjacent_bridge_keeps_type_decided_non_output_class", "crates/splot-validate/src/validator/tests/celu.rs::celu_batch_1", "crates/splot-validate/src/validator/tests/celu.rs::celu_cases_1", "crates/splot-validate/src/validator/tests/frame_unit_order.rs::frame_unit_order_batch_1", "crates/splot-validate/src/validator/tests/celu.rs::celu_cases_3", "crates/splot-validate/src/validator/tests/celu.rs::celu_batch_3"]
-commands = ["cargo test -p splot-validate sequence_activation", "cargo test -p splot-validate frame_unit::tests::same_type_adjacent_bridge_keeps_type_decided_non_output_class", "cargo test -p splot-validate frame_unit::tests::same_type_adjacent_bridge_keeps_type_decided_non_output_class", "cargo test -p splot-validate celu"]
+tests = ["crates/splot-validate/src/validator/tests/sequence_activation.rs::sequence_activation_cases_1", "crates/splot-validate/src/validator/tests/hls_syntax.rs::hls_syntax_cases_1", "crates/splot-parser/tests/parser.rs::interleaved_extended_layers_keep_separate_state", "crates/splot-validate/src/validator/tests/content_interpretation_timing.rs::content_interpretation_timing_cases_2", "crates/splot-validate/src/celu.rs::tests::hls_headers_out_of_order_is_flagged", "crates/splot-validate/src/celu.rs::tests::hls_headers_in_order_is_silent", "crates/splot-validate/src/celu.rs::tests::hls_header_after_frame_region_is_not_celu_in_unit_order", "crates/splot-validate/src/celu.rs::tests::descending_mlayer_frame_units_is_flagged", "crates/splot-validate/src/celu.rs::tests::padding_is_transparent_to_in_unit_order", "crates/splot-validate/src/celu.rs::tests::celu_with_no_output_unit_is_flagged", "crates/splot-validate/src/celu.rs::tests::missing_output_unit_drops_when_a_unit_output_class_is_unknown", "crates/splot-validate/src/celu.rs::tests::non_output_without_output_in_layer_is_flagged", "crates/splot-validate/src/celu.rs::tests::non_output_without_output_drops_when_layer_output_unknown", "crates/splot-validate/src/celu.rs::tests::output_units_with_different_order_hint_is_flagged", "crates/splot-validate/src/celu.rs::tests::output_order_hint_mismatch_fires_despite_a_third_unit_with_unknown_hint", "crates/splot-validate/src/celu.rs::tests::output_order_hint_no_proven_mismatch_with_unknown_hint_is_silent", "crates/splot-validate/src/celu.rs::tests::clk_and_olk_mixed_is_flagged", "crates/splot-validate/src/celu.rs::tests::clk_not_in_first_unit_of_layer_is_flagged", "crates/splot-validate/src/celu.rs::tests::clk_lowest_layer_not_key_is_flagged", "crates/splot-validate/src/celu.rs::tests::mixed_leading_and_non_leading_is_flagged", "crates/splot-validate/src/celu.rs::tests::ci_outside_first_frame_unit_is_flagged", "crates/splot-validate/src/celu.rs::tests::tip_brt_tip_yields_two_units", "crates/splot-validate/src/celu.rs::tests::decided_unit_then_ambiguous_then_decided_clk_fires_key_not_in_first_unit", "crates/splot-validate/src/celu.rs::tests::ambiguous_then_decided_clk_no_decided_earlier_unit_is_silent_on_key_rule", "crates/splot-validate/src/celu.rs::tests::ambiguous_run_with_no_output_fires_missing_output_on_decided_unit", "crates/splot-validate/src/celu.rs::tests::second_output_unit_in_layer_fires_output_slot_grammar", "crates/splot-validate/src/celu.rs::tests::decided_unit_after_output_with_intervening_ambiguous_fires_output_slot_grammar", "crates/splot-validate/src/celu.rs::tests::output_then_ambiguous_no_later_decided_unit_is_silent_on_output_slot_grammar", "crates/splot-validate/src/celu.rs::tests::non_output_after_output_in_layer_fires_output_slot_grammar", "crates/splot-validate/src/celu.rs::tests::unknown_class_after_output_in_layer_fires_output_slot_grammar", "crates/splot-validate/src/celu.rs::tests::unknown_class_earlier_unit_does_not_consume_output_slot", "crates/splot-validate/src/celu.rs::tests::non_outputs_then_output_in_layer_is_silent_on_output_slot_grammar", "crates/splot-validate/src/celu.rs::tests::header_only_celu_fires_missing_output", "crates/splot-validate/src/celu.rs::tests::padding_only_xlayer_group_is_silent", "crates/splot-validate/src/celu.rs::tests::fully_unknown_celu_is_silent", "crates/splot-validate/src/celu.rs::tests::ambiguous_undecided_class_obu_poisons_missing_output", "crates/splot-validate/src/celu.rs::tests::ambiguous_undecided_class_obu_poisons_non_output_without_output", "crates/splot-validate/src/celu.rs::tests::ambiguous_bridge_does_not_poison_missing_output", "crates/splot-validate/src/celu.rs::tests::ambiguous_bridge_does_not_poison_non_output_without_output", "crates/splot-validate/src/celu.rs::tests::ci_at_higher_mlayer_then_frame_at_lower_fires_in_unit_order", "crates/splot-validate/src/celu.rs::tests::frame_interior_at_higher_mlayer_then_frame_at_lower_fires_in_unit_order", "crates/splot-validate/src/celu.rs::tests::conformant_ascending_with_ci_heads_is_silent", "crates/splot-validate/src/celu.rs::tests::suffix_interior_same_mlayer_does_not_break_monotonicity", "crates/splot-validate/src/celu.rs::tests::olk_then_ambiguous_clk_fires_clk_olk_mixed", "crates/splot-validate/src/celu.rs::tests::leading_then_ambiguous_regular_fires_leading_frame_mix", "crates/splot-validate/src/celu.rs::tests::ambiguous_clk_indeterminate_leadingness_stays_excluded", "crates/splot-validate/src/celu.rs::tests::clk_opener_then_olk_continuation_fires_clk_olk_mixed", "crates/splot-validate/src/celu.rs::tests::leading_opener_then_regular_continuation_fires_leading_frame_mix", "crates/splot-validate/src/celu.rs::tests::doh_cross_celu_order_hint_mismatch_fires_despite_a_third_undecidable_celu", "crates/splot-validate/src/celu.rs::tests::doh_order_hint_bits_mismatch_fires_despite_an_undecidable_frame", "crates/splot-validate/src/celu.rs::tests::doh_order_hint_bits_mismatch_fires_with_undecidable_between_known", "crates/splot-parser/src/frame_unit.rs::tests::same_type_adjacent_bridge_reports_ambiguous_boundary", "crates/splot-parser/src/frame_unit.rs::tests::same_type_adjacent_bridge_keeps_type_decided_non_output_class", "crates/splot-validate/src/validator/tests/celu.rs::celu_batch_1", "crates/splot-validate/src/validator/tests/celu.rs::celu_cases_1", "crates/splot-validate/src/validator/tests/frame_unit_order.rs::frame_unit_order_batch_1", "crates/splot-validate/src/validator/tests/celu.rs::celu_cases_3", "crates/splot-validate/src/validator/tests/celu.rs::celu_batch_3"]
+commands = ["cargo test -p splot-validate sequence_activation", "cargo test -p splot-parser same_type_adjacent_bridge", "cargo test -p splot-validate celu"]
 fixtures = []
 diagnostics = ["hls/repeated-sequence-header-not-identical", "content-interpretation/repeated-ci-not-identical", "sequence-state/tlayer-exceeds-max", "celu/in-unit-order", "celu/missing-output-frame-unit", "celu/non-output-without-output", "celu/output-order-hint-mismatch", "celu/clk-olk-mixed", "celu/key-not-in-first-unit", "celu/lowest-layer-not-key", "celu/leading-frame-mix", "celu/content-interpretation-not-in-first-unit", "celu/content-interpretation-not-in-first-celu"]
 
@@ -4427,7 +4427,7 @@ module = "crates/splot-encode/src/encoder.rs"
 change_id = "encoder-context-state-machine"
 owner = "encoder"
 risk = "medium"
-notes = "Non-normative encoder API lifecycle. Encoder has accepting, flushed and failed states: send_frame queues owned SourceFrames checked against Config, receive_packet starts the next mini-GOP through the crate-private FrameCoder seam once the lookahead window is full (or after flush), codes it one wave per step only until a temporal unit is complete and returns one Packet per temporal unit, flush ends input, and a coding error is terminal. Encoder::cancel_token returns a CancelToken that any thread can cancel: a running send_frame or receive_packet stops at its next check (per lookahead search, frame, superblock, searched leaf and filter candidate) and returns Error::Cancelled, as does every later call; the encoder can then only be dropped, and a token that is never cancelled changes no byte. Encoder::progress returns a Progress that any thread can read: frames coded so far, each frame in coding counted by the fraction of its superblocks searched; the encoder only writes it. Encoder::new builds the frame coder for the Config; unit tests also drive the state machine through a test-double coder."
+notes = "Non-normative encoder API lifecycle. Encoder has accepting, flushed and failed states: send_frame queues owned SourceFrames checked against Config, receive_packet starts the next mini-GOP through the crate-private FrameCoder seam once the lookahead window is full (or after flush), codes it one wave per step only until a temporal unit is complete and returns one Packet per temporal unit, flush ends input, and a coding error is terminal. Encoder::cancel_token returns a CancelToken that any thread can cancel: a running send_frame or receive_packet stops at its next check (per lookahead search, frame, superblock, searched leaf and filter candidate) and returns Error::Cancelled, as does every later call; the encoder can then only be dropped, and a token that is never cancelled changes no byte. Encoder::progress returns a Progress that any thread can read: frames coded so far, each frame in coding counted by the fraction of its superblocks searched; the encoder only writes it. SourceFrame::with_key_frame requests a closed-loop key frame for that frame, and Encoder::packet_delay gives the most frames a packet waits for and the most packets that come out of input order. Encoder::new builds the frame coder for the Config; unit tests also drive the state machine through a test-double coder."
 
 [feature.status]
 mapped = "done"
@@ -4442,8 +4442,8 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-encode/src/encoder_tests.rs", "crates/splot-encode/src/cancel_tests.rs"]
-commands = ["cargo test -p splot-encode encoder --locked", "cargo test -p splot-encode cancel --locked"]
+tests = ["crates/splot-encode/src/encoder_tests.rs", "crates/splot-encode/src/cancel_tests.rs", "crates/splot-encode/tests/packet_identity.rs"]
+commands = ["cargo test -p splot-encode encoder --locked", "cargo test -p splot-encode cancel --locked", "cargo test -p splot-encode --test packet_identity --locked"]
 fixtures = []
 diagnostics = []
 [[feature]]
@@ -4810,7 +4810,7 @@ module = "crates/splot-encode/src/encoder.rs"
 change_id = "encoder-context-receive-packet"
 owner = "encoder"
 risk = "low"
-notes = "Encoder::receive_packet returns one Annex B temporal unit per output frame: the hidden frames coded since the last packet and one shown or show-existing frame, with the output pts and frame type and the FrameStats (bits, PSNR) of each coded frame. The frame coder is ENC-INTRA-KEYFRAME-DC with ENC-INTER-FRAME-HEADERS. Encoder::start_decision_trace captures a bounded trace of the decisions of selected frames: each coding of a frame with its quantizer, measured bits and buffer room, partition and mode trials with their rate, distortion and outcome, and the committed partition nodes under the identity of decoder block evidence. A capture does not change the packets."
+notes = "Encoder::receive_packet returns one Annex B temporal unit per output frame: the hidden frames coded since the last packet and one shown or show-existing frame, with the display index, the pts and the frame type of the output frame, a random access flag for a closed-loop key frame, and the FrameStats (bits, PSNR) of each coded frame. The display index identifies the input frame across reordering and reconfiguration. The frame coder is ENC-INTRA-KEYFRAME-DC with ENC-INTER-FRAME-HEADERS. Encoder::start_decision_trace captures a bounded trace of the decisions of selected frames: each coding of a frame with its quantizer, measured bits and buffer room, partition and mode trials with their rate, distortion and outcome, and the committed partition nodes under the identity of decoder block evidence. A capture does not change the packets."
 
 [feature.status]
 mapped = "done"
@@ -4825,8 +4825,8 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-encode/src/encoder_tests.rs::encodes_flat_frames_through_the_public_api", "crates/splot-cli/tests/encode_decode_roundtrip.rs::eight_bit_clip_encodes_validates_and_decodes_to_the_encoder_stats", "crates/splot-encode/tests/decision_trace.rs"]
-commands = ["cargo test -p splot-encode encoder --locked", "cargo test -p splot-cli --test encode_decode_roundtrip --locked", "cargo test -p splot-encode --test decision_trace --locked"]
+tests = ["crates/splot-encode/src/encoder_tests.rs::encodes_flat_frames_through_the_public_api", "crates/splot-cli/tests/encode_decode_roundtrip.rs::eight_bit_clip_encodes_validates_and_decodes_to_the_encoder_stats", "crates/splot-encode/tests/decision_trace.rs", "crates/splot-encode/tests/packet_identity.rs"]
+commands = ["cargo test -p splot-encode encoder --locked", "cargo test -p splot-encode --test packet_identity --locked", "cargo test -p splot-cli --test encode_decode_roundtrip --locked", "cargo test -p splot-encode --test decision_trace --locked"]
 fixtures = []
 diagnostics = []
 
@@ -5352,7 +5352,7 @@ module = "crates/splot-encode/src/encoder.rs"
 change_id = "encoder-m5-frame-waves"
 owner = "encoder"
 risk = "medium"
-notes = "Encoder strategy. gop::waves splits the coding order into waves: a wave ends after a frame that refreshes a slot, and a show-existing frame does not end one (it changes only its slot's output flag and the § 7.20 frame counter, which coding a frame does not read). The frames of a wave read the same references, so FrameCoder::encode_wave codes them on the WorkerPool through &self; commit stores each frame in the references in coding order. The rate controller gives every frame of a wave its qindex before the wave and takes the coded sizes in coding order after it. Waves come from the GOP plan only, so the stream does not depend on the thread count. Mini-GOP 4 codes waves [4] [2] [1 3]; mini-GOP 8 codes [8] [4] [2] [1 3 6] [5 7]. Paris CIF, 17 frames, preset 6: the non-reference leaf policy is BD-rate -0.31%; 4 and 8 threads encode about 1.2x faster than 1 thread with one tile."
+notes = "Encoder strategy. With PresetParams::reference_layers below the pyramid depth, the CQP and CRF controllers of the encoder overlap mini-GOPs: gop::next_wave ends a wave after the last frame that refreshes a slot, so the leaf frames of one mini-GOP code with the references of the next (mini-GOP 8 with one reference layer: [8 4] [1 2 3 5 6 7 16 12] ...). The encoder plans one mini-GOP at a time and keeps the plan of the frames that wait; the default packet delay at p6 to p10 is 15 frames, not 7. FrameCoder::encode_wave runs the frames of a wave as a DAG on the WorkerPool, and each frame starts as soon as the last frame before it that refreshes a slot is coded. That frame makes a new CodedState (references and intra cells) for the frames after it, so a frame never reads a state that the plan does not give it. WorkerPool::urgent gives the jobs of the frames that others wait for the free workers first. Other plans end a wave after each frame that refreshes a slot; a show-existing frame does not end one (it changes only its slot's output flag and the § 7.20 frame counter, which coding a frame does not read). commit stores the frames in coding order. The rate controller gives every frame of a wave its qindex before the wave and takes the coded sizes in coding order after it. Waves come from the GOP plan only, so the stream does not depend on the thread count. Mini-GOP 4 codes waves [4] [2] [1 3]; mini-GOP 8 codes [8] [4] [2] [1 3 6] [5 7]. Paris CIF, 17 frames, preset 6: the non-reference leaf policy is BD-rate -0.31%; 4 and 8 threads encode about 1.2x faster than 1 thread with one tile."
 
 [feature.status]
 mapped = "done"
@@ -5448,7 +5448,7 @@ module = "crates/splot-encode/src/preset.rs"
 change_id = "enc-p10-rows"
 owner = "encoder"
 risk = "medium"
-notes = "p10 searches less (2026-11-21, CRF against main 381da1f9d): mds0_budgets 1,1,1, inter-frame intra_modes 1, leaf_reuse 2, motion_range 8, pd_window 1 and gdf_candidates 4; 6:1:1 BD paris f30 +0.35% at 0.792x instructions, niklas f30 +4.56% at 0.615x, rush_hour_444 f60 +1.97% at 0.769x, park_joy f10 +2.84% at 0.731x. Preset accepts 0..=10 (default 6) and maps to one column of the PRESETS table, one named line per PresetParams field. Every field is monotone from slow to fast. The same table generates PresetParams::set: Config::preset_overrides (CLI --preset-set FIELD=VALUE) sets any field by name after the preset and its screen-content switch; an unknown name, a value outside the field type, or a row outside the ranges of PresetParams::validate is a typed PresetError. B6 part 1 (2026-10-31): a field may be a Levels<T>, one value per PresetContext (frame kind key/base/mid/leaf x resolution class <=480p/<=1080p/>1080p by luma area x coefficient level low/normal/high from the frame qindex, split at 128 and 192), read with Levels::at; the frame coder builds the context of each frame. intra_modes (with the old mds_inter_frame_intra as its base, mid and leaf values), tcq (the old TcqFrames), tf_frames and tf_strength (the old tf_key_* and tf_base_* fields) are per frame kind, byte-identical; --preset-set takes one value or four (key, base, mid, leaf) for them; one value (intra_modes=N) sets all four frame kinds, and the old names and tcq=Off|Base|All are gone (use tcq=1,1,0,0). Key frames search 4xN blocks (min_block_log2 key value 2) from p0 to p6 and 8xN from p7 to p10 (2026-11-20, against main 1e670dd5d, keyint 30): p6 CRF park_joy -0.91% at 1.049x instructions, paris f30 -0.67% at 1.027x, niklas -0.09% at 1.027x; flat qp park_joy +0.16% at 1.030x, paris f10 -0.86% at 1.059x, paris f30 +0.12% at 1.014x, niklas +0.16% at 1.011x; p10 key 3 CRF paris f30 -4.13% at 1.037x, niklas -4.15% at 1.063x, park_joy -1.56% at 1.086x, flat qp paris f30 -4.58% at 1.033x, niklas -2.39% at 1.038x, park_joy +0.31% at 1.086x. p7 to p9 with key 2 lose against their ladder (p8 flat qp park_joy +1.02% at 1.024x, niklas -0.55% at 1.022x). tx_partition_search, motion_range, mds0_budgets and pd_window are per frame kind too (2026-11-20, byte-identical); four mds0_budgets triples are separated by / (4,2,2/4,2,2/2,1,1/2,1,1). Frames of at most 480p search less on inter frames from p6 (2026-11-20, CRF p6 against main e5a448d57): mds0_budgets 2,1,1 on base, mid and leaf frames, pd_window 2/1/2 on base/mid/leaf, and leaf motion_range 24, intra_modes 2 and leaf_reuse 2; paris f30 -1.42% at 0.767x instructions, park_joy f10 -0.85% at 0.797x (flat qp +0.70% at 0.762x, +0.81% at 0.808x). 720p and up keep the old cells: niklas f10 lost +2.76% at 0.924x with mid pd_window 1 and +0.43% at 0.926x with the other parts."
+notes = "p6 to p10 trade compression for speed (2026-12-19, CRF 33 against main 50caea0ad, 12 threads, M2 Max, niklas 720p f33): the search prices a block from its prediction error instead of coded residuals (estimate_residual, off in lossless frames), chroma_fast and intra_gate skip chroma and intra trials, and reference_layers limits the pyramid; wall time p6 0.09x, p7 0.13x, p8 0.09x, p9 0.15x, p10 0.14x, bytes 1.35x to 1.50x, BD-rate p6 +49%, p8 +52%, p10 +109%. p10 searches less (2026-11-21, CRF against main 381da1f9d): mds0_budgets 1,1,1, inter-frame intra_modes 1, leaf_reuse 2, motion_range 8, pd_window 1 and gdf_candidates 4; 6:1:1 BD paris f30 +0.35% at 0.792x instructions, niklas f30 +4.56% at 0.615x, rush_hour_444 f60 +1.97% at 0.769x, park_joy f10 +2.84% at 0.731x. Preset accepts 0..=10 (default 6) and maps to one column of the PRESETS table, one named line per PresetParams field. Every field is monotone from slow to fast. The same table generates PresetParams::set: Config::preset_overrides (CLI --preset-set FIELD=VALUE) sets any field by name after the preset and its screen-content switch; an unknown name, a value outside the field type, or a row outside the ranges of PresetParams::validate is a typed PresetError. B6 part 1 (2026-10-31): a field may be a Levels<T>, one value per PresetContext (frame kind key/base/mid/leaf x resolution class <=480p/<=1080p/>1080p by luma area x coefficient level low/normal/high from the frame qindex, split at 128 and 192), read with Levels::at; the frame coder builds the context of each frame. intra_modes (with the old mds_inter_frame_intra as its base, mid and leaf values), tcq (the old TcqFrames), tf_frames and tf_strength (the old tf_key_* and tf_base_* fields) are per frame kind, byte-identical; --preset-set takes one value or four (key, base, mid, leaf) for them; one value (intra_modes=N) sets all four frame kinds, and the old names and tcq=Off|Base|All are gone (use tcq=1,1,0,0). Key frames search 4xN blocks (min_block_log2 key value 2) from p0 to p6 and 8xN from p7 to p10 (2026-11-20, against main 1e670dd5d, keyint 30): p6 CRF park_joy -0.91% at 1.049x instructions, paris f30 -0.67% at 1.027x, niklas -0.09% at 1.027x; flat qp park_joy +0.16% at 1.030x, paris f10 -0.86% at 1.059x, paris f30 +0.12% at 1.014x, niklas +0.16% at 1.011x; p10 key 3 CRF paris f30 -4.13% at 1.037x, niklas -4.15% at 1.063x, park_joy -1.56% at 1.086x, flat qp paris f30 -4.58% at 1.033x, niklas -2.39% at 1.038x, park_joy +0.31% at 1.086x. p7 to p9 with key 2 lose against their ladder (p8 flat qp park_joy +1.02% at 1.024x, niklas -0.55% at 1.022x). tx_partition_search, motion_range, mds0_budgets and pd_window are per frame kind too (2026-11-20, byte-identical); four mds0_budgets triples are separated by / (4,2,2/4,2,2/2,1,1/2,1,1). Frames of at most 480p search less on inter frames from p6 (2026-11-20, CRF p6 against main e5a448d57): mds0_budgets 2,1,1 on base, mid and leaf frames, pd_window 2/1/2 on base/mid/leaf, and leaf motion_range 24, intra_modes 2 and leaf_reuse 2; paris f30 -1.42% at 0.767x instructions, park_joy f10 -0.85% at 0.797x (flat qp +0.70% at 0.762x, +0.81% at 0.808x). 720p and up keep the old cells: niklas f10 lost +2.76% at 0.924x with mid pd_window 1 and +0.43% at 0.926x with the other parts."
 
 [feature.status]
 mapped = "done"
@@ -8688,7 +8688,7 @@ module = "crates/splot-cli/src/commands/inspect.rs"
 change_id = ""
 owner = "cli"
 risk = "low"
-notes = "Lists OBUs and headers with text or JSON output, including the parseable prefix before a tail error. Snapshot coverage is tracked by CONF-INSPECT-SNAPSHOTS."
+notes = "Lists OBUs and headers with text or JSON output, including the parseable prefix before a tail error. Framing, payload syntax, reference state and the active headers come from splot-parser; the command owns the JSON fields, the text and the exit code. It reads one temporal unit at a time. Snapshot coverage is tracked by CONF-INSPECT-SNAPSHOTS."
 
 [feature.status]
 mapped = "done"
@@ -8869,7 +8869,7 @@ module = "xtask/src/source_lines.rs"
 change_id = "validator-source-line-budget"
 owner = "automation"
 risk = "low"
-notes = "`check-source-lines` warns above 1000 physical Rust source lines, fails above 2500, enforces per-crate Prod/Test LOC budgets (`tools/loc/budget.toml`) and structural anti-slop lints, and emits an optional `--base` PR LOC delta summary. It runs in local and GitHub CI."
+notes = "`check-source-lines` warns above 1000 physical Rust source lines, fails above 2500, gates per-crate Prod/Test LOC on the merge base (a `Loc-Accept` commit trailer accepts growth), enforces structural anti-slop lints, and emits a `--base` LOC delta summary. It runs in local and GitHub CI."
 
 [feature.status]
 mapped = "done"
@@ -9058,7 +9058,7 @@ module = "xtask/src/main.rs"
 change_id = "ci-pipeline-speedups"
 owner = "automation"
 risk = "low"
-notes = "CI relies on all-target clippy and tests to compile the workspace, without a separate build pass. GitHub CI disables incremental compilation and caches the pinned dupehound binary."
+notes = "CI relies on all-target clippy and tests to compile the workspace, without a separate build pass. The release decoder tests and the portable x86 consumer reuse incremental compiler data from main. CI caches the pinned dupehound binary."
 
 [feature.status]
 mapped = "done"
@@ -9211,7 +9211,6 @@ fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/fsc_block.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass/geometry.rs",
     "crates/splot-recon/src/intra_directional_angle.rs",
-    "tools/comments/budget.toml",
     "tools/dupehound/budget.toml",
     "change_id:decoder-runtime-deslop/proposal.md",
     "change_id:decoder-runtime-deslop/tasks.md",
@@ -13915,7 +13914,7 @@ module = "xtask/src/comment_density.rs"
 change_id = "comment-density-ratchet"
 owner = "automation"
 risk = "low"
-notes = "check-comment-density budgets full-line Rust implementation comments under crates, xtask, and fuzz targets. It excludes SPDX, Rustdoc, generated sources, and comment-looking string contents; the current ceiling lives in tools/comments/budget.toml."
+notes = "check-comment-density budgets full-line Rust implementation comments under crates, xtask, and fuzz targets. It excludes SPDX, Rustdoc, generated sources, and comment-looking string contents; the merge base holds the ceiling and a `Loc-Accept` commit trailer accepts growth."
 
 [feature.status]
 mapped = "done"
@@ -13940,7 +13939,6 @@ commands = [
     "cargo xtask ci",
 ]
 fixtures = [
-    "tools/comments/budget.toml",
     "xtask/src/comment_density.rs",
     ".github/workflows/ci.yml",
     "AGENTS.md",
@@ -14046,7 +14044,7 @@ module = "xtask/src/doc_budget.rs"
 change_id = "doc-budget-gate"
 owner = "automation"
 risk = "low"
-notes = "check-doc-budget limits committed manual Markdown, excluding the spec mirror and designated legal/fixture notices. It rejects generated status reports and archive/status-document bypasses; status renders remain available on demand."
+notes = "check-doc-budget gates committed manual Markdown on the merge base, excluding the spec mirror and designated legal/fixture notices. It rejects generated status reports and archive/status-document bypasses; status renders remain available on demand."
 
 [feature.status]
 mapped = "done"
@@ -17339,8 +17337,8 @@ tests = [
     "crates/splot-decode/src/prediction/inter/find_mv_stack/tests.rs::block2_predicts_block0_mv_via_above_neighbour",
     "crates/splot-decode/src/prediction/inter/find_mv_stack/tests.rs::same_side_spatial_projection_survives_disabled_temporal_scan",
     "crates/splot-decode/src/prediction/inter/find_mv_stack/tests.rs::single_mv_stack_derives_tip_neighbour_for_another_reference",
-    "crates/splot-decode/src/prediction/inter/find_mv_stack/tests.rs::single_mv_storage_keeps_the_first_six_candidates",
-    "crates/splot-decode/src/prediction/inter/find_mv_stack/derived.rs::tests::derived_mv_storage_keeps_the_first_four_candidates",
+    "crates/splot-decode/src/prediction/inter/find_mv_stack/candidates.rs::tests::full_stacks_drop_new_candidates_and_still_merge_equal_ones",
+    "crates/splot-decode/src/prediction/inter/find_mv_stack/derived.rs::tests::derived_stack_prunes_an_early_duplicate_and_keeps_the_first_four",
     "crates/splot-decode/src/prediction/inter/find_mv_stack/global_motion_tests.rs::stack_index_past_the_candidates_reads_zero",
     "crates/splot-decode/src/prediction/inter/tests.rs::mvstack_fixture_decodes_two_frames",
     "crates/splot-decode/src/prediction/inter/tests.rs::mvstack_fixture_per_frame_hash_is_stable",
@@ -17791,7 +17789,7 @@ tests = [
     "crates/splot-decode/src/prediction/inter/find_mv_stack/tests.rs::compound_mv_stack_keeps_paired_vectors_cwp_and_precision_state",
     "crates/splot-decode/src/prediction/inter/find_mv_stack/tests.rs::compound_mv_stack_pairs_single_ref_spatial_neighbours_in_probe_order",
     "crates/splot-decode/src/prediction/inter/find_mv_stack/tests.rs::compound_mv_stack_projects_tip_neighbour_to_its_reference_pair",
-    "crates/splot-decode/src/prediction/inter/find_mv_stack/tests.rs::compound_mv_storage_keeps_the_first_six_candidates",
+    "crates/splot-decode/src/prediction/inter/find_mv_stack/candidates.rs::tests::full_stacks_drop_new_candidates_and_still_merge_equal_ones",
     "crates/splot-decode/src/prediction/inter/find_mv_stack/temporal.rs::tests::spatial_derivation_tip_pairs_and_projection_rules",
     "crates/splot-decode/src/prediction/inter/compound.rs::tests::compound_average_reads_global_global_mode",
     "crates/splot-decode/src/prediction/inter/compound.rs::tests::same_reference_compound_mode_mapping_is_complete",
@@ -21178,6 +21176,38 @@ fixtures = []
 diagnostics = []
 
 [[feature]]
+id = "INFRA-STREAM-PARSER"
+name = "Reusable elementary stream parser"
+category = "infrastructure"
+kind = "infrastructure"
+spec_sections = []
+sources = []
+crate = "splot-parser"
+module = "crates/splot-parser/src/lib.rs"
+change_id = "reusable-stream-parser"
+owner = "core"
+risk = "low"
+notes = "Obus iterates borrowed OBUs of one caller-supplied unit at an absolute offset, with prefix, header and payload spans and the valid prefix before an error. TuFramer finds temporal units in caller-owned input that arrives in arbitrary pieces: it keeps the scan position, never the bytes, and reports a complete length, the smallest useful input length, the end, or a typed malformed, truncated or oversized outcome. UnitReader applies the same framing to a Read source and separates IVF records from the units in them. Parser adds the payload syntax and the stream state that later OBUs refer to: sequence and multi-frame header activation, frame unit boundaries, output flags and reference slots. A caller can supply sequence headers that the stream does not carry, and can get an event for each syntax element. A malformed payload end keeps the parsed syntax, and unknown state stays explicit. StreamInfo gives the profile, level, format, size, color and timing of each embedded layer after a temporal unit, and UnitFacts names the layers where it changed. A header that no frame uses is not a change. RandomAccess names the process that a layer can start with and the objects that the frames of its temporal unit use and the unit does not contain. splot-validate takes its facts from Parser and owns the rules. All parse rules come from splot-core."
+
+[feature.status]
+mapped = "done"
+types = "done"
+parse = "done"
+validate = "not-applicable"
+write = "not-applicable"
+encode = "not-applicable"
+decode_check = "not-applicable"
+tests = "done"
+avm_diff = "not-applicable"
+perf = "not-applicable"
+
+[feature.proof]
+tests = ["crates/splot-parser/tests/examples.rs", "crates/splot-parser/tests/framing.rs", "crates/splot-parser/tests/parser.rs", "crates/splot-parser/tests/stream_info.rs"]
+commands = ["cargo test -p splot-parser"]
+fixtures = []
+diagnostics = []
+
+[[feature]]
 id = "INFRA-VALIDATE-STREAMING-READER"
 name = "Streaming Read-based validator input"
 category = "infrastructure"
@@ -21189,7 +21219,7 @@ module = "crates/splot-validate/src/validator/streaming.rs"
 change_id = "streaming-validator-input"
 owner = "cli"
 risk = "low"
-notes = "Validator::validate_reader uses TemporalUnitReader and the same per-OBU validation engine as validate_bytes, preserving deferred-diagnostic order. Properties compare arbitrary raw/IVF-prefixed input and fragmented reads. Malformed input produces reports; I/O failure or an over-cap unit produces StreamValidateError. The CLI streams files and stdin; inspect still reads an in-memory bitstream."
+notes = "ValidationSession checks units or OBUs as the application receives them, with a limit for the findings it keeps, an explicit finish and a reset. The state for rules that compare with earlier OBUs has a limit too, so that the memory and the time for each unit do not grow with the stream. Validator::validate_reader and validate_bytes read units from TemporalUnitReader into the same session, preserving deferred-diagnostic order. Properties compare arbitrary raw/IVF-prefixed input and fragmented reads. Malformed input produces reports; I/O failure or an over-cap unit produces StreamValidateError. The CLI streams files and stdin."
 
 [feature.status]
 mapped = "done"
@@ -21207,10 +21237,12 @@ perf = "not-applicable"
 tests = [
     "crates/splot-validate/src/validator/streaming.rs::tests",
     "crates/splot-validate/src/validator/streaming.rs::tests::streamed_matches_in_memory",
+    "crates/splot-validate/tests/session.rs",
     "crates/splot-cli/tests/cli.rs",
 ]
 commands = [
     "cargo test -p splot-validate --lib streaming",
+    "cargo test -p splot-validate --test session",
     "cargo test -p splot-cli --test cli",
     "cargo test -p splot-cli --test help_snapshots",
 ]

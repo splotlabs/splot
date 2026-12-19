@@ -110,25 +110,16 @@ fn resolve_without_neighbours(
     )
 }
 
-/// § 7.12.2.1: `GlobalMvs` take `FrameMvPrecision`, so the NEAR list of a
-/// `NEAR_NEWMV` block that codes a coarser `MvPrecision` keeps the
-/// quarter-sample global MV its second-DRL stack offers.
+/// § 7.12.2.1 / § 7.12.2.20: `GlobalMvs` take `FrameMvPrecision`, so both
+/// `NEAR_NEWMV` and `NEW_NEARMV` keep the quarter-sample global MV on their
+/// NEAR list when the block codes a coarser `MvPrecision`.
 #[test]
-fn near_newmv_near_list_takes_the_frame_precision_global_mv() {
-    let (mv, frame_global, block_global) = resolve_without_neighbours(CompoundMode::NearNew);
-
-    assert_ne!(frame_global[0], block_global[0]);
-    assert_eq!(mv[0], frame_global[0]);
-}
-
-/// § 7.12.2.20: the paired stack's extra-search candidate is the same
-/// frame-precision pair, so `NEW_NEARMV` keeps it on its NEAR list.
-#[test]
-fn new_nearmv_near_list_takes_the_frame_precision_global_mv() {
-    let (mv, frame_global, block_global) = resolve_without_neighbours(CompoundMode::NewNear);
-
-    assert_ne!(frame_global[1], block_global[1]);
-    assert_eq!(mv[1], frame_global[1]);
+fn compound_near_list_takes_the_frame_precision_global_mv() {
+    for (mode, near_slot) in [(CompoundMode::NearNew, 0), (CompoundMode::NewNear, 1)] {
+        let (mv, frame_global, block_global) = resolve_without_neighbours(mode);
+        assert_ne!(frame_global[near_slot], block_global[near_slot]);
+        assert_eq!(mv[near_slot], frame_global[near_slot]);
+    }
 }
 
 #[test]

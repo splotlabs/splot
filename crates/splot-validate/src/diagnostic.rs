@@ -30,7 +30,7 @@ impl fmt::Display for Severity {
 }
 
 /// A single validator finding with a stable rule id and location.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Diagnostic {
     /// Stable, machine-readable rule identifier (e.g. `"obu-header/global-xlayer-required"`).
     pub rule_id: String,
@@ -164,24 +164,6 @@ impl ValidationReport {
         msg: impl Into<String>,
     ) {
         self.push(Diagnostic::at(sev, id, sec, off, msg));
-    }
-    pub(crate) fn err(
-        &mut self,
-        id: &'static str,
-        sec: &'static str,
-        off: ByteOffset,
-        msg: impl Into<String>,
-    ) {
-        self.push_at(Severity::Error, id, sec, off, msg);
-    }
-    pub(crate) fn info(
-        &mut self,
-        id: &'static str,
-        sec: &'static str,
-        off: ByteOffset,
-        msg: impl Into<String>,
-    ) {
-        self.push_at(Severity::Info, id, sec, off, msg);
     }
     pub(crate) fn push_fmt(
         &mut self,

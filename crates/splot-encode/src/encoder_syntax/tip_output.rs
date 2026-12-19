@@ -7,14 +7,14 @@
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::span::ByteOffset;
 use splot_core::types::EmbeddedLayerId;
-use splot_recon::{DecodedFrame, FramePlaneSamples};
+use splot_recon::DecodedFrame;
 
 use super::super::intra::sequence_bit_depth;
 use super::{EncoderReferences, settled_state};
 use super::{EncoderSyntaxError, Result, rule};
 use splot_decode::codec_shared::pipeline::frame_ref_update_from_core;
 use splot_decode::codec_shared::prediction::inter::{
-    FrameDecodeGeometry, InterDecodeScratch, reconstruct_tip_output, resolve_tip_output_core,
+    FrameDecodeGeometry, block::tip, resolve_tip_output_core,
 };
 
 impl EncoderReferences {
@@ -44,18 +44,10 @@ impl EncoderReferences {
             false,
         )
         .map_err(rule("TIP output geometry"))?;
-        let frame = reconstruct_tip_output(
-            self.backend,
-            &mut InterDecodeScratch::default(),
-            FramePlaneSamples::default(),
-            &core,
-            &self.sequence,
-            &self.state,
-            geometry,
-            ByteOffset::new(0),
-        )
-        .map(|(frame, _)| frame)
-        .map_err(rule("TIP output"))?;
+        let frame =
+            tip::reconstruct_output_u16(self.backend, &self.sequence, &core, &self.state, geometry)
+                .map(|(frame, _)| frame)
+                .map_err(rule("TIP output"))?;
         Ok((core, frame))
     }
 

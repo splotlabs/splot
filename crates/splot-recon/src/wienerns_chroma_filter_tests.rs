@@ -305,6 +305,7 @@ fn check_chroma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
     let coeffs_with_luma = [
         3, -2, 5, -1, 4, -3, 2, -2, 3, -1, 1, -1, 2, -2, 1, -1, 2, -1,
     ];
+    let extremes = [i16::MAX; WIENER_NS_CHROMA_COEFFS];
     let coeffs_chroma_only = [3, -2, 5, -1, 4, -3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let mut scratch = WienerNsChromaScratch::default();
     for (sub_x, sub_y) in [(1u8, 1u8), (1, 0), (0, 0)] {
@@ -346,16 +347,14 @@ fn check_chroma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
                     };
                     wiener_ns_chroma_luma_window_with(backend, &window, &lrows, &mut scratch)
                         .unwrap();
-                    for coeffs in [&coeffs_with_luma, &coeffs_chroma_only] {
+                    for coeffs in [&coeffs_with_luma, &coeffs_chroma_only, &extremes] {
                         let params = WienerNsChromaFilter {
                             window,
                             output_stride: stride,
                             coeffs,
                         };
-                        let (mut ref_out, mut got_out) = (
-                            vec![T::default(); height * stride],
-                            vec![T::default(); height * stride],
-                        );
+                        let [mut ref_out, mut got_out] =
+                            core::array::from_fn(|_| vec![T::default(); height * stride]);
                         reference_chroma(&mut ref_out, &params, &crows, &lrows);
                         wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with(
                             backend,

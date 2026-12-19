@@ -27,6 +27,10 @@ use crate::{
 };
 
 pub(crate) trait DecodeObserver: Send + Sync {
+    #[cfg(feature = "block-evidence")]
+    fn timing(&self) -> Option<&Arc<crate::block_evidence::timing::Recorder>> {
+        None
+    }
     fn observe_coded_frame(
         &self,
         _provenance: PictureProvenance,

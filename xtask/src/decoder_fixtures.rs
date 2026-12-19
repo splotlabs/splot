@@ -10,7 +10,9 @@ use std::path::Path;
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 
-use crate::util::{ensure_dir, is_sha256_hex, load_toml, sha256_hex, write_bytes};
+use crate::util::{
+    ensure_dir, is_sha256_hex, load_toml, md_count_table, md_join_or, sha256_hex, write_bytes,
+};
 
 const MANIFEST: &str = "tests/conformance/decoder-oracle.toml";
 const TAXONOMY: &str = "tests/conformance/decoder-oracle-coverage.toml";
@@ -110,8 +112,8 @@ pub(crate) fn run_verify(root: &Path) -> Result<()> {
             let p = e.path();
             (p.extension().and_then(|x| x.to_str()) == Some("ivf"))
                 .then(|| {
-                    p.file_stem()
-                        .and_then(|s| s.to_str())
+                    p.file_stem()?
+                        .to_str()
                         .filter(|s| !ids.contains(*s))
                         .map(str::to_owned)
                 })
@@ -153,7 +155,7 @@ pub(crate) fn run_coverage(root: &Path) -> Result<()> {
         m.fixture.len(),
         tax.capability.len()
     );
-    let mut counts: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     for cap in &tax.capability {
         let fxs = by_feat.get(cap.id.as_str()).map_or(&[][..], Vec::as_slice);
         let state = if !cap.fixtureable {
@@ -164,26 +166,20 @@ pub(crate) fn run_coverage(root: &Path) -> Result<()> {
             "not covered"
         };
         *counts.entry(state).or_default() += 1;
-        let cell = if fxs.is_empty() {
-            "—".to_owned()
-        } else {
-            fxs.join("<br>")
-        };
-        let spec = if cap.spec_sections.is_empty() {
-            "—".to_owned()
-        } else {
-            cap.spec_sections.join(", ")
-        };
         let _ = writeln!(
             out,
-            "| `{}` | {} | {state} | {spec} | {cell} |",
-            cap.category, cap.name
+            "| `{}` | {} | {state} | {} | {} |",
+            cap.category,
+            cap.name,
+            md_join_or(&cap.spec_sections, ", ", "—", false),
+            md_join_or(fxs, "<br>", "—", false),
         );
     }
-    out.push_str("\n## Coverage counts\n\n| Status | Capabilities |\n|---|---:|\n");
-    for (label, count) in &counts {
-        let _ = writeln!(out, "| {label} | {count} |");
-    }
+    md_count_table(
+        &mut out,
+        "\n## Coverage counts\n\n| Status | Capabilities |\n|---|---:|\n",
+        counts,
+    );
     write_bytes(&path, out)?;
     eprintln!("decoder-fixtures coverage: wrote {COVERAGE_DOC}");
     Ok(())

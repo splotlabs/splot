@@ -7,6 +7,7 @@ use super::{
 };
 use crate::pipeline::frame_progress::PublishedFrame;
 use crate::pipeline::inflight::{FrameSlotWriter, RefFrameSlot};
+use crate::prediction::inter::reference::{HeldFrameSamples, ReferencePlanes};
 use crate::prediction::inter::{
     BawpSyntax, InterBlock, MotionVector, PlacedInterBlock, mc::CompoundBlend,
 };
@@ -130,6 +131,28 @@ test_fns! {
         assert!(TemplatePairs::default().add_above((8, 8), [&[0u16; 7][..], &[0; 8]]).is_none());
     }
 
+    fn template_reduction_masks_unused_columns_and_keeps_both_halves() {
+        use splot_core::simd::{SimdPolicy, resolve_backend};
+        let mut seed = 0xff12_83d7u32;
+        for max in [255u16, 1023] {
+            for (len, num) in (1..=16usize).map(|len| (len, 1 << len.ilog2())) {
+                let rows: [[u16; 16]; 4] = core::array::from_fn(|_| core::array::from_fn(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 16) as u16 & max
+                }));
+                let pair = |arm: usize, i: usize| (rows[2 * arm][i], rows[2 * arm + 1][i]);
+                let mut pairs = TemplatePairs::default();
+                pairs.add_above((len, num), [&rows[0], &rows[1]]).unwrap();
+                pairs.add_left((num, num), |i| Some(pair(1, i))).unwrap();
+                let expected = oracle_stats([(len, num), (num, num)], pair);
+                assert_eq!(pairs.stats(crate::test_support::test_backend()), expected);
+                if let Ok(floor) = resolve_backend(SimdPolicy::Sse2) {
+                    assert_eq!(pairs.stats(floor.backend()), expected);
+                }
+            }
+        }
+    }
+
     fn intrabc_morph_pred_adapts_available_and_edge_clipped_blocks() -> TestResult {
         for (dims, fill, edge, rect, avail, mv, checks) in [
             ((8, 8), 77u8, None, (0, 0, 4, 4), (false, false), MotionVector::ZERO, &[(0, 0, 77u8)][..]),
@@ -156,7 +179,7 @@ test_fns! {
             ((160, 160), 40, [20, 20, 20], (16, 16, 128, 128), bawp_syntax(false, true, true), &[(16, 16, 60), (143, 143, 60), (15, 15, 40)]),
         ] {
             let (mut ws, reference) = (workspace(PixelFormat::Yuv420, dims.0, dims.1, fill)?, flat_frame(PixelFormat::Yuv420, dims.0, dims.1, ref_fill)?);
-            run_bawp(&mut ws, ReferenceSamples::settled(&reference), rect, syntax)?;
+            run_bawp(&mut ws, ReferencePlanes::settled(&reference), rect, syntax)?;
             for &(x, y, expected) in checks { assert_eq!(ws.reconstructed_sample(PlaneId::Y, x, y)?, expected); }
         }
         let needed = bawp_reference_luma_rows(16, 128, 0) as usize;
@@ -165,7 +188,7 @@ test_fns! {
             let (slot, _writer) = published_reference(160, 160, rows, 20)?;
             let frame = PublishedFrame::of_slot(&slot).ok_or("published frame")?;
             let mut ws = workspace(PixelFormat::Yuv420, 160, 160, 40)?;
-            let res = run_bawp(&mut ws, ReferenceSamples::publishing(&frame), (16, 16, 128, 128), bawp_syntax(false, true, true));
+            let res = run_bawp(&mut ws, ReferencePlanes::leaked(HeldFrameSamples::Filtering(frame)), (16, 16, 128, 128), bawp_syntax(false, true, true));
             Ok((ws, res))
         };
         let (ws_ok, ok_res) = run_with_rows(needed)?;
@@ -178,7 +201,7 @@ test_fns! {
 
     fn inter_bawp_uses_full_resolution_444_chroma_geometry() -> TestResult {
         let (mut ws, reference) = (workspace(PixelFormat::Yuv444, 16, 16, 40)?, flat_frame(PixelFormat::Yuv444, 16, 16, [20; 3])?);
-        run_bawp(&mut ws, ReferenceSamples::settled(&reference), (4, 4, 8, 8), bawp_syntax(true, true, true))?;
+        run_bawp(&mut ws, ReferencePlanes::settled(&reference), (4, 4, 8, 8), bawp_syntax(true, true, true))?;
         assert_eq!((ws.reconstructed_sample(PlaneId::U, 4, 4)?, ws.reconstructed_sample(PlaneId::V, 4, 4)?, ws.reconstructed_sample(PlaneId::U, 2, 2)?), (60, 60, 40));
         Ok(())
     }

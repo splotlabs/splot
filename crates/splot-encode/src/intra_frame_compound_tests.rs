@@ -227,7 +227,7 @@ fn interintra_streams_decode_on_any_thread_count() {
         interintra: true,
         interintra_search: 1,
         tcq_type_trellis: false,
-        ..*Preset::new(6).unwrap().params()
+        ..*crate::test_support::tool_row(6)
     }));
     let stream = |threads: usize| {
         let mut config = config(136, 72, BitDepth::Ten, 6, 220);
@@ -263,7 +263,7 @@ fn interintra_preset() -> &'static PresetParams {
         interintra: true,
         interintra_search: 1,
         tcq_type_trellis: false,
-        ..*Preset::new(6).unwrap().params()
+        ..*crate::test_support::tool_row(6)
     }))
 }
 
@@ -522,7 +522,7 @@ fn compound_modes_stream(
         compound_amvd: true,
         mvd_tools,
         compound_candidates: 8,
-        ..*Preset::new(6).unwrap().params()
+        ..*crate::test_support::tool_row(6)
     }));
     let mut config = config(136, 32, BitDepth::Ten, 6, qp);
     config.tiles = TileLayout::Uniform {
@@ -580,7 +580,7 @@ fn same_ref_single_stream(qp: u16, threads: usize) -> (Vec<u8>, Vec<u8>, [usize;
         same_ref_modes: true,
         compound_skip_sad: 0,
         compound_candidates: 8,
-        ..*Preset::new(6).unwrap().params()
+        ..*crate::test_support::tool_row(6)
     }));
     let mut config = config(136, 32, BitDepth::Ten, 6, qp);
     config.tiles = TileLayout::Uniform {
@@ -671,7 +671,7 @@ fn gated_same_ref_partner_and_tiled_444() {
         compound_refs: 1,
         same_ref_modes: true,
         compound_skip_sad: 0,
-        ..*Preset::new(6).unwrap().params()
+        ..*crate::test_support::tool_row(6)
     }));
     let mut clean_cfg = config(136, 72, BitDepth::Eight, 6, 180);
     clean_cfg.threads = splot_parallel::ThreadCount::from(1);
@@ -692,7 +692,7 @@ fn gated_same_ref_partner_and_tiled_444() {
             jmvd_scales: 5,
             same_ref_modes: true,
             compound_candidates: 8,
-            ..*Preset::new(6).unwrap().params()
+            ..*crate::test_support::tool_row(6)
         }));
         let mut cfg = config(136, 32, BitDepth::Eight, 6, 150);
         cfg.chroma = PixelFormat::Yuv444;

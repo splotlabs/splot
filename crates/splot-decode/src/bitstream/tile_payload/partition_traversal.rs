@@ -43,8 +43,8 @@ pub use tree_walk::{
     GeneralIntraTreeWalkError, INTRA_REGION, LeafNeighbours, MIXED_REGION, SdpPartitionState,
     TileTraversalStorage, decode_block_frontier, decode_block_part, extended_sdp_chroma_call,
     intra_region_context, is_intra_sdp_shared_root, partition_allowed_input,
-    partition_context_inputs, should_read_extended_sdp_region_type, updated_chroma_offset,
-    valid_subsize, visit_bridge_partition_leaves,
+    partition_context_error, partition_context_inputs, should_read_extended_sdp_region_type,
+    updated_chroma_offset, valid_subsize, visit_bridge_partition_leaves,
 };
 #[cfg(test)]
 use tree_walk::{
@@ -98,6 +98,7 @@ error_enums! {
         #[error("{coordinate} coordinate underflow: {base} - {offset}")] CoordinateUnderflow { coordinate: &'static str, base: usize, offset: usize },
         #[error("{coordinate} coordinate overflow: {base} + {offset}")] CoordinateOverflow { coordinate: &'static str, base: usize, offset: usize },
         #[error("{coordinate} coordinate offset overflow: {left} * {right}")] CoordinateOffsetOverflow { coordinate: &'static str, left: usize, right: usize },
+        #[error("The loop restoration coordinate or filter index is out of range.")] LoopRestorationRange(#[from] core::num::TryFromIntError),
         #[error("loop restoration plane {plane} has invalid unit size {unit_size}")] InvalidLoopRestorationUnitSize { plane: usize, unit_size: usize },
         #[error("partition traversal selected invalid child size for {partition:?} at bSize {b_size}")] InvalidPartitionSubsize { partition: PartitionType, b_size: usize },
         #[error("partition traversal decoded invalid extended SDP region type {value}")] InvalidRegionType { value: u8 },
@@ -174,6 +175,12 @@ impl TilePartitionFrameFacts {
         }
     }
     pub_getters! {
+        "Collocated luma state for separate partition trees."
+        fn intra_facts(&self, rows: core::ops::Range<usize>, cols: core::ops::Range<usize>) -> Result<TileIntraFactsState, TileIntraFactsStateError> => {
+            let enabled = if self.frame_is_intra { self.enable_sdp } else { self.enable_extended_sdp };
+            if enabled || rows.is_empty() || cols.is_empty() { TileIntraFactsState::new_for_tile(rows, cols, self.sb_size.num_4x4_wide().max(1)) }
+            else { Ok(TileIntraFactsState::disabled()) }
+        };
         "Superblock size." #[must_use] const fn sb_size(&self) -> BlockSize => self.sb_size;
         "Frame height in 4x4 units." #[must_use] const fn mi_rows(&self) -> usize => self.mi_rows;
         "Frame width in 4x4 units." #[must_use] const fn mi_cols(&self) -> usize => self.mi_cols;

@@ -4,10 +4,10 @@
 //! AV2 § 7.13.3.29 intra mode variant mask and § 7.13.3.30 interintra blend.
 
 use super::{CurrentFramePlane, CurrentFrameWorkspace, checked_sample_block_rect};
-use crate::{IntraRectBlockSize, PlaneId, ReconSample, Result, error::ovf};
 #[cfg(target_arch = "x86_64")]
-use crate::{ReconError, intra_smooth::publish_rows};
-use fearless_simd::{Simd, i32x4, i32x8, prelude::*, u8x16, u16x8, u32x8};
+use crate::intra_smooth::publish_rows;
+use crate::{IntraRectBlockSize, PlaneId, ReconSample, Result, error::ovf};
+use fearless_simd::{Simd, i32x4, prelude::*, u8x16, u16x8, u32x4};
 use splot_core::simd::SimdBackend;
 
 #[cfg(target_arch = "x86_64")]
@@ -34,10 +34,8 @@ fn apply_bawp_avx2<T: ReconSample>(
     (st, wid): (usize, usize),
     (alpha, beta): (i16, i32),
 ) -> Result<()> {
-    let bytes = T::u8_slice_mut(rows).ok_or(ReconError::SampleTypeUnsupportedBitDepth {
-        sample_type: T::TYPE_NAME,
-        bit_depth: crate::BitDepth::Eight,
-    })?;
+    let bytes =
+        T::u8_slice_mut(rows).ok_or(crate::error::bad_depth::<T>(crate::BitDepth::Eight))?;
     bawp_u8_avx2(token, bytes, st, (wid, kind), alpha, beta);
     Ok(())
 }
@@ -74,13 +72,17 @@ fn apply_bawp_simd<S: Simd, T: ReconSample>(
     (alpha, beta, max): (i16, i32, i32),
 ) {
     let alpha = i32::from(alpha);
-    let scale4 = |v: i32x4<S>| ((v * alpha + beta) >> 8).max(0).min(max);
+    let scale = |v: i32x4<S>| ((v * alpha + beta) >> 8).max(0);
+    let scale4 = |v: [u16; 4]| {
+        let pixels = i32x4::load_array(simd, v.map(i32::from));
+        let scaled = scale(pixels).min(max);
+        scaled.to_array().map(|x| x as u16)
+    };
     let scale8 = |v: u16x8<S>| -> u16x8<S> {
         let (lo, hi) = v.widen();
-        let wide: i32x8<S> = simd.combine_u32x4(lo, hi).bitcast();
-        let scaled: u32x8<S> = ((wide * alpha + beta) >> 8).max(0).min(max).bitcast();
-        let (lo, hi) = simd.split_u32x8(scaled);
-        lo.narrow(hi)
+        let saturate = |v: u32x4<S>| scale(v.bitcast()).min(i32::from(u16::MAX)).bitcast();
+        let pixels = simd.narrow_u32x4(saturate(lo), saturate(hi));
+        pixels.min(max as u16)
     };
     if let Some(rows) = T::u8_slice_mut(rows) {
         for row in rows.chunks_mut(st) {
@@ -103,9 +105,7 @@ fn apply_bawp_simd<S: Simd, T: ReconSample>(
                 }
                 _ => {
                     for c in row.as_chunks_mut::<4>().0 {
-                        *c = scale4(i32x4::load_array(simd, c.map(i32::from)))
-                            .to_array()
-                            .map(|v| v as u8);
+                        *c = scale4(c.map(u16::from)).map(|v| v as u8);
                     }
                 }
             }
@@ -119,9 +119,7 @@ fn apply_bawp_simd<S: Simd, T: ReconSample>(
                 }
             } else {
                 for c in row.as_chunks_mut::<4>().0 {
-                    *c = scale4(i32x4::load_array(simd, c.map(i32::from)))
-                        .to_array()
-                        .map(|v| v as u16);
+                    *c = scale4(*c);
                 }
             }
         }
@@ -753,11 +751,11 @@ mod tests {
                 (1, (320, -9000)),
                 (2, (-48, 70_000)),
                 (3, (511, 3)),
+                (3, (0, 1 << 24)),
+                (3, (0, -256)),
             ] {
-                let (frame, (mut ws, mut want)) = (
-                    (bw + 3, bh + 1),
-                    mk_ws::<T>(bd, (bw + 3, bh + 1), pat, bw as u32),
-                );
+                let frame = (bw + 3, bh + 1);
+                let (mut ws, mut want) = mk_ws::<T>(bd, frame, pat, bw as u32);
                 let ok = ws
                     .apply_bawp_rect_with(
                         be,

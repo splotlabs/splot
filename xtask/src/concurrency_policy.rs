@@ -3,14 +3,13 @@
 
 //! Concurrency-policy check: `splot-parallel` is the sole concurrency crate and thread spawner.
 
-use std::collections::HashMap;
 use std::path::Path;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 
 use crate::util::{
-    load_toml, report_policy_violations, resolved_dep_name, visit_crate_sources,
-    workspace_dep_names,
+    CrateManifestInfo, SourceLine, collect_crate_manifest_info, has_word, report_policy_violations,
+    scan_source_lines, visit_crate_sources,
 };
 
 const BANNED_EXACT: &str =
@@ -34,7 +33,7 @@ const THREAD_SPAWN: &[&str] = &[
 ];
 
 fn is_banned_runtime_crate(name: &str) -> bool {
-    BANNED_EXACT.split(' ').any(|x| x == name)
+    has_word(BANNED_EXACT, name)
         || BANNED_PREFIX.split(' ').any(|p| name.starts_with(p))
         || ["threadpool", "thread-pool", "thread_pool"]
             .iter()
@@ -60,18 +59,6 @@ fn thread_spawn_needle(text: &str) -> Option<&'static str> {
                 })
                 .then_some("std::thread::{spawn/scope}")
         })
-}
-
-pub(crate) struct CrateManifestInfo {
-    pub name: String,
-    pub direct_deps: Vec<String>,
-}
-
-pub(crate) struct SourceLine<'a> {
-    pub path: &'a str,
-    pub line_no: usize,
-    pub text: &'a str,
-    pub in_test: bool,
 }
 
 fn check_dependencies(crates: &[CrateManifestInfo]) -> Vec<String> {
@@ -134,100 +121,12 @@ pub(crate) fn check_concurrency_policy(root: &Path) -> Result<()> {
     report_policy_violations("check-concurrency-policy", v)
 }
 
-pub(crate) fn collect_crate_manifest_info(root: &Path) -> Result<Vec<CrateManifestInfo>> {
-    let root_m: toml::Table = load_toml(&root.join("Cargo.toml"))?;
-    let ws_deps = workspace_dep_names(&root_m);
-    let members = root_m
-        .get("workspace")
-        .and_then(|w| w.get("members"))
-        .and_then(toml::Value::as_array)
-        .context("workspace manifest has no members array")?;
-    members
-        .iter()
-        .map(|val| {
-            let member = val.as_str().context("workspace member is not a string")?;
-            let mp = root.join(member).join("Cargo.toml");
-            let m: toml::Table = load_toml(&mp)?;
-            let name = m
-                .get("package")
-                .and_then(|p| p.get("name"))
-                .and_then(toml::Value::as_str)
-                .map(str::to_owned)
-                .with_context(|| format!("{} has no [package].name", mp.display()))?;
-            Ok(CrateManifestInfo {
-                name,
-                direct_deps: direct_dependency_names(&m, &ws_deps),
-            })
-        })
-        .collect()
-}
-
-fn direct_dependency_names(
-    manifest: &toml::Table,
-    ws_deps: &HashMap<String, String>,
-) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut collect = |parent: &toml::Table| {
-        for sec in ["dependencies", "dev-dependencies", "build-dependencies"] {
-            if let Some(t) = parent.get(sec).and_then(toml::Value::as_table) {
-                names.extend(t.iter().map(|(k, v)| resolved_dep_name(k, v, ws_deps)));
-            }
-        }
-    };
-    collect(manifest);
-    if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
-        targets
-            .values()
-            .filter_map(toml::Value::as_table)
-            .for_each(collect);
-    }
-    names.sort();
-    names.dedup();
-    names
-}
-
-pub(crate) fn scan_source_lines<'a>(path: &'a str, contents: &'a str) -> Vec<SourceLine<'a>> {
-    let test_file =
-        path.contains("/tests/") || path.ends_with("/tests.rs") || path.ends_with("_tests.rs");
-    let (mut out, mut pending, mut depth) = (Vec::new(), false, 0i32);
-    for (idx, text) in contents.lines().enumerate() {
-        let trimmed = text.trim();
-        let delta = text.matches('{').count() as i32 - text.matches('}').count() as i32;
-        let mut in_test = test_file || depth > 0;
-        if depth > 0 {
-            depth += delta;
-        } else {
-            let item = if trimmed.starts_with("#[cfg(test)]")
-                || (trimmed.starts_with("#[cfg(all(test,") && trimmed.contains("))]"))
-            {
-                pending = true;
-                trimmed
-                    .split_once(']')
-                    .map_or(trimmed, |(_, r)| r.trim_start())
-            } else {
-                trimmed
-            };
-            if pending && item.contains('{') {
-                (pending, depth, in_test) = (false, delta, true);
-            } else if item.ends_with(';') {
-                pending = false;
-            }
-        }
-        if !trimmed.starts_with("//") {
-            out.push(SourceLine {
-                path,
-                line_no: idx + 1,
-                text,
-                in_test,
-            });
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
+    use crate::util::direct_dependency_names;
 
     fn kr(name: &str, deps: &[&str]) -> CrateManifestInfo {
         CrateManifestInfo {
@@ -235,9 +134,9 @@ mod tests {
             direct_deps: deps.iter().map(|&d| d.into()).collect(),
         }
     }
-    fn ln(text: &str, in_test: bool) -> SourceLine<'_> {
+    fn ln<'a>(path: &'a str, text: &'a str, in_test: bool) -> SourceLine<'a> {
         SourceLine {
-            path: "crates/x/src/lib.rs",
+            path,
             line_no: 1,
             text,
             in_test,
@@ -254,16 +153,16 @@ mod tests {
             !is_banned_runtime_crate("futuristic")
                 && !is_banned_runtime_crate("asynchronous-codec")
         );
-        assert!(
-            check_dependencies(&[kr("splot-core", &[PARALLEL])])
-                .iter()
-                .any(|v| v.contains("runtime-free"))
-        );
-        assert!(
-            check_dependencies(&[kr("splot-validate", &[PARALLEL])])
-                .iter()
-                .any(|v| v.contains("single-threaded"))
-        );
+        for (k, needle) in [
+            ("splot-core", "runtime-free"),
+            ("splot-validate", "single-threaded"),
+        ] {
+            assert!(
+                check_dependencies(&[kr(k, &[PARALLEL])])
+                    .iter()
+                    .any(|v| v.contains(needle))
+            );
+        }
         assert!(
             check_dependencies(&[
                 kr("splot-core", &["thiserror", "serde"]),
@@ -289,13 +188,14 @@ mod tests {
 
     #[test]
     fn source_rules_and_real_repo_pass() {
+        let p = "crates/x/src/lib.rs";
         for c in [
             "use std::sync::mpsc::channel;",
             "use std::sync::{mpsc};",
             "let (tx, rx) = mpsc::sync_channel(4);",
         ] {
             assert!(
-                check_source(&[ln(c, false)])
+                check_source(&[ln(p, c, false)])
                     .iter()
                     .any(|v| v.contains("mpsc"))
             );
@@ -308,17 +208,10 @@ mod tests {
             "use std::thread::{self, spawn};",
         ] {
             assert!(
-                !check_source(&[ln(c, false)]).is_empty()
-                    && check_source(&[ln(c, true)]).is_empty()
-            );
-            assert!(
-                check_source(&[SourceLine {
-                    path: "crates/splot-parallel/src/pool.rs",
-                    line_no: 1,
-                    text: c,
-                    in_test: false
-                }])
-                .is_empty()
+                !check_source(&[ln(p, c, false)]).is_empty()
+                    && check_source(&[ln(p, c, true)]).is_empty()
+                    && check_source(&[ln("crates/splot-parallel/src/pool.rs", c, false)])
+                        .is_empty()
             );
         }
         let s = scan_source_lines(

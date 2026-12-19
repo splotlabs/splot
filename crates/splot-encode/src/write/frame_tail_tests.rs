@@ -267,47 +267,38 @@ fn intra_tail_grain_absent_round_trips() {
     tail_round_trip(&tail, input);
 }
 #[test]
-fn intra_tail_inference_true_is_rejected() {
-    let tail = FrameHeaderTail {
-        allow_warpmv_mode: true, // inferred false on the intra path
-        ..base_tail()
-    };
-    let mut writer = BitWriter::new();
-    assert!(matches!(
-        write_intra_tail(&mut writer, &tail, &base_input()),
-        Err(WriteError::NonCanonicalFrameHeader {
-            what: "intra_tail_inference"
-        })
-    ));
-    assert_eq!(writer.bit_len(), 0);
-}
-#[test]
-fn intra_tail_out_of_domain_reduced_tx_set_is_rejected() {
-    let tail = FrameHeaderTail {
-        reduced_tx_set: 4, // f(2) domain is 0..=3
-        ..base_tail()
-    };
-    let mut writer = BitWriter::new();
-    assert!(matches!(
-        write_intra_tail(&mut writer, &tail, &base_input()),
-        Err(WriteError::NonCanonicalFrameHeader {
-            what: "reduced_tx_set"
-        })
-    ));
-    assert_eq!(writer.bit_len(), 0);
-}
-#[test]
-fn intra_tail_tx_mode_mismatch_is_rejected_before_any_bit() {
-    let tail = FrameHeaderTail {
-        tx_mode: TxMode::Only4x4,
-        ..base_tail()
-    };
-    let mut writer = BitWriter::new();
-    assert!(matches!(
-        write_intra_tail(&mut writer, &tail, &base_input()),
-        Err(WriteError::NonCanonicalFrameHeader { what: "tx_mode" })
-    ));
-    assert_eq!(writer.bit_len(), 0);
+fn intra_tail_invalid_fields_are_rejected_before_any_bit() {
+    let cases = [
+        (
+            FrameHeaderTail {
+                allow_warpmv_mode: true,
+                ..base_tail()
+            },
+            "intra_tail_inference",
+        ),
+        (
+            FrameHeaderTail {
+                reduced_tx_set: 4,
+                ..base_tail()
+            },
+            "reduced_tx_set",
+        ),
+        (
+            FrameHeaderTail {
+                tx_mode: TxMode::Only4x4,
+                ..base_tail()
+            },
+            "tx_mode",
+        ),
+    ];
+    for (tail, what) in cases {
+        let mut writer = BitWriter::new();
+        assert_eq!(
+            write_intra_tail(&mut writer, &tail, &base_input()),
+            Err(WriteError::NonCanonicalFrameHeader { what })
+        );
+        assert_eq!(writer.bit_len(), 0);
+    }
 }
 #[test]
 fn intra_tail_bad_film_grain_rejects_before_any_bit() {

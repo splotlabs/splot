@@ -138,15 +138,14 @@ impl FrameCdfSubset {
             self.rows.block.coeff = DEFAULT_COEFF_CDF_ROWS[q - 1];
         }
     }
-    pub(crate) fn blend_from_saved(&mut self, saved: &Self) {
-        self.rows.blend_from_saved(&saved.rows);
+    pub(crate) fn blend(&mut self, primary: &Self, saved: &Self) {
+        self.rows.blend(&primary.rows, &saved.rows);
         #[cfg(any(debug_assertions, fuzzing))]
         assert!(
             self.rows.rows_valid(),
             "a blended CDF row left the § 8.2.6 invariants"
         );
     }
-    crate_getters! { pub(crate) fn reset_from(&mut self, source: &Self) => self.rows.clone_from(&source.rows); }
 }
 
 impl TileCdfSubset {
@@ -602,12 +601,12 @@ impl TileCdfRows {
         );
         self.block.avg_from_tile(tile_num, &tile.block, num_log2);
     }
-    fn blend_from_saved(&mut self, saved: &Self) {
-        blend_cdf_store(&mut self.store, &saved.store, &Self::BOUNDS);
-        self.block.blend_from_saved(&saved.block);
+    fn blend(&mut self, primary: &Self, saved: &Self) {
+        blend_cdf_store(&mut self.store, &primary.store, &saved.store, &Self::STATE);
+        self.block.blend(&primary.block, &saved.block);
     }
     fn scale_counts_for_frame_end_update(&mut self) {
-        scale_cdf_store(&mut self.store, &Self::BOUNDS);
+        scale_cdf_store(&mut self.store, &Self::STATE);
         self.block.scale_counts_for_frame_end_update();
     }
     #[cfg(any(debug_assertions, fuzzing, test))]

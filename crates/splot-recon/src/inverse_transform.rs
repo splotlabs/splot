@@ -9,7 +9,7 @@ use splot_tables::tables::transform_1d::{
 };
 
 use crate::math::round2_i32;
-use crate::{BitDepth, ReconError, Result};
+use crate::{BitDepth, Result};
 
 /// AV2 § 7.15.4.1 Table 7.1 kernel-based 1D inverse transform type.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,15 +37,10 @@ pub fn inverse_transform_1d(
     out: &mut [i32],
 ) -> Result<()> {
     let Some(kernel) = select_kernel(src.len(), tx_type) else {
-        return Err(ReconError::InvalidParameter {
-            context: "InvalidInverseTransformSize",
-        });
+        return Err(crate::error::param_err("InvalidInverseTransformSize"));
     };
     if out.len() != src.len() {
-        return Err(ReconError::BufferLengthMismatch {
-            expected: 0,
-            actual: 0,
-        });
+        return Err(crate::error::len_err(0, 0));
     }
     match kernel {
         Kernel1d::N4(k) => kernel_transform(src, k, false, (shift, col_tx, bit_depth), out),

@@ -82,43 +82,43 @@ impl EightBitLuma {
         let padded_width = width + 2 * WIENER_NS_LUMA_TAP_RADIUS;
         let padded_rows = height + 2 * WIENER_NS_LUMA_TAP_RADIUS;
         let len = padded_rows + GROUP_ROWS;
-        if padded_width > STAGE_STRIDE
-            || self
-                .staged
-                .try_reserve(len.saturating_sub(self.staged.len()))
-                .is_err()
-        {
+        let additional = len.saturating_sub(self.staged.len());
+        if padded_width > STAGE_STRIDE || self.staged.try_reserve(additional).is_err() {
             return false;
         }
-        if self.staged.len() < len {
+        if additional != 0 {
             self.staged.resize(len, [0; STAGE_STRIDE]);
         }
+        let dst = &mut self.staged[..padded_rows];
         if T::u8_slice(&[]).is_some() {
-            return self
-                .staged
-                .iter_mut()
-                .take(padded_rows)
-                .enumerate()
-                .all(|(index, staged)| {
-                    rows(index)
-                        .and_then(|row| row.get(..padded_width))
-                        .and_then(T::u8_slice)
-                        .is_some_and(|row| {
-                            staged[..padded_width].copy_from_slice(row); // splot-copy-ok: fixed-stride byte-lane kernel rows
-                            true
-                        })
-                });
+            fn copy_rows<'r, T: crate::ReconSample, const N: usize>(
+                dst: &mut [[u8; STAGE_STRIDE]],
+                rows: impl Fn(usize) -> Option<&'r [T]>,
+                width: usize,
+            ) -> bool {
+                let len = if N == 0 { width } else { N };
+                for (i, out) in dst.iter_mut().enumerate() {
+                    let Some(row) = rows(i).and_then(T::u8_slice).and_then(|r| r.get(..len)) else {
+                        return false;
+                    };
+                    out[..len].copy_from_slice(row); // splot-copy-ok: padded row into byte-lane scratch
+                }
+                true
+            }
+            return match padded_width {
+                40 => copy_rows::<T, 40>(dst, rows, padded_width),
+                72 => copy_rows::<T, 72>(dst, rows, padded_width),
+                136 => copy_rows::<T, 136>(dst, rows, padded_width),
+                _ => copy_rows::<T, 0>(dst, rows, padded_width),
+            };
         }
         splot_core::with_simd!(backend, simd => {
-            self.staged[..padded_rows]
-                .iter_mut()
-                .enumerate()
-                .all(|(index, staged)| {
-                    rows(index)
-                        .and_then(|row| row.get(..padded_width))
-                        .and_then(T::u16_slice)
-                        .is_some_and(|row| narrow_row_lanes(simd, &mut staged[..padded_width], row))
-                })
+            dst.iter_mut().enumerate().all(|(index, staged)| {
+                rows(index)
+                    .and_then(|row| row.get(..padded_width))
+                    .and_then(T::u16_slice)
+                    .is_some_and(|row| narrow_row_lanes(simd, &mut staged[..padded_width], row))
+            })
         })
     }
 
@@ -350,7 +350,7 @@ mod avx2 {
     }
 
     fearless_simd::kernel!(
-        #[inline]
+        #[inline(never)]
         fn uniform_weights(t: Avx2, weights: &UnitWeights) -> Weights {
             let _ = t;
             let splat =
@@ -366,7 +366,7 @@ mod avx2 {
     );
 
     fearless_simd::kernel!(
-        #[inline]
+        #[inline(never)]
         fn mixed_weights(t: Avx2, tables: &[[u8; 32]; UNITS], cells: &[u8; 8]) -> Weights {
             let classes = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(i64::from_le_bytes(*cells)));
             let patterns = [
@@ -513,7 +513,7 @@ mod avx2 {
         else {
             return 0;
         };
-        let mut x = 0;
+        let (mut x, mut held) = (0, None::<([u8; 8], Weights)>);
         while x + LANES <= width && x + REACH <= STAGE_STRIDE {
             if let Some(value) = flat.chunk_value(x / LANES) {
                 let value = u8::try_from(value).unwrap_or(u8::MAX);
@@ -529,27 +529,25 @@ mod avx2 {
                 x += LANES;
                 continue;
             }
-            let weights = match layout {
-                LumaSubclassLayout::Uniform => match luma.classes.first() {
-                    Some(class) => uniform_weights(t, class),
+            let cells = match layout {
+                LumaSubclassLayout::Uniform => &[0; 8],
+                LumaSubclassLayout::Cells { values, cols } => match values
+                    .get((first / 4) * cols + x / 4..)
+                    .and_then(<[u8]>::first_chunk::<8>)
+                {
+                    Some(cells) => cells,
                     None => break,
                 },
-                LumaSubclassLayout::Cells { values, cols } => {
-                    let Some(cells) = values
-                        .get((first / 4) * cols + x / 4..)
-                        .and_then(<[u8]>::first_chunk::<8>)
-                    else {
+            };
+            let (_, weights) = match &mut held {
+                Some(held) if held.0 == *cells => held,
+                slot if *cells == [cells[0]; 8] => {
+                    let Some(class) = luma.classes.get(usize::from(cells[0])) else {
                         break;
                     };
-                    if *cells == [cells[0]; 8] {
-                        let Some(class) = luma.classes.get(usize::from(cells[0])) else {
-                            break;
-                        };
-                        uniform_weights(t, class)
-                    } else {
-                        mixed_weights(t, &luma.tables, cells)
-                    }
+                    slot.insert((*cells, uniform_weights(t, class)))
                 }
+                slot => slot.insert((*cells, mixed_weights(t, &luma.tables, cells))),
             };
             for r in first..end {
                 let Some(rows) = group.get(r - first..).and_then(<[Row]>::first_chunk::<9>) else {
@@ -561,7 +559,7 @@ mod avx2 {
                 else {
                     return x;
                 };
-                let bytes: u8x32<Avx2> = filter_row(t, rows, x, &weights).simd_into(t);
+                let bytes: u8x32<Avx2> = filter_row(t, rows, x, weights).simd_into(t);
                 O::store32(t, bytes, target);
             }
             x += LANES;

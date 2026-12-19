@@ -58,7 +58,7 @@ fn kernel_timing_byte_warp_section() {
     let projected = project_section_center(&params).unwrap();
     let origin = interior_warp_source_origin(&reference, &params, &projected);
     let window = Window::resolve(&reference, origin, &projected, &params).unwrap();
-    let Shear {
+    let WarpShear {
         alpha,
         beta,
         gamma,
@@ -119,7 +119,7 @@ fn kernel_timing_byte_warp_put_row() {
 
     let samples = source();
     let reference = PlaneSlice::from_contiguous(&samples, 64, 64).unwrap();
-    let Shear {
+    let WarpShear {
         alpha,
         beta,
         gamma,
@@ -192,7 +192,7 @@ fn kernel_timing_avx2_clipped_byte_warp_section() {
     let projected = project_section_center(&params).unwrap();
     let origin = interior_warp_source_origin(&reference, &params, &projected);
     assert!(Window::resolve(&reference, origin, &projected, &params).is_none());
-    let Shear {
+    let WarpShear {
         alpha,
         beta,
         gamma,

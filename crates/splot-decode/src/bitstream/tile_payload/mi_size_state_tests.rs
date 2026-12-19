@@ -183,7 +183,7 @@ fn layout_allocation_updates_neighbours_palettes_and_uv_edges() {
     let sm_f = IntraFacts::luma(IntraJointMode::DC, IntraYMode::Smooth, 0, 0, dis);
     eqs! { smo.intra_neighbours(0, 0, 4, 4).smoothness() => (false, false); }
     rec(&mut smo, (0, 4), 4, Some(sm_f));
-    rec(&mut smo, (4, 0), 4, Some(IntraFacts::intrabc()));
+    rec(&mut smo, (4, 0), 4, Some(IntraFacts::NONE));
     eqs! { smo.intra_neighbours(4, 4, 4, 4).smoothness() => (true, false); }
     let mut pal = st(32, 32);
     let above = LumaPalette::from_size_symbol(Symbol::new(2), [7, 11, 19, 23, 0, 0, 0, 0]);

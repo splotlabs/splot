@@ -11,8 +11,9 @@ use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::util::{
-    collect_files, count_by, display_path, extract_rust_strings, fail_if_nonempty,
-    is_valid_feature_id, load_toml, md_escape, read_text, write_report,
+    collect_files, count_by, display_path, extract_rust_strings, fail_if_nonempty, has_word,
+    is_diagnostic_id, is_valid_feature_id, load_toml, md_count_table, md_escape, md_join_or,
+    md_table_rows, read_text, write_report,
 };
 
 const MATRIX_PATH: &str = "docs/IMPLEMENTATION-MATRIX.toml";
@@ -24,41 +25,16 @@ const SUPPORTED_MATRIX_VERSION: u32 = 1;
 const CATEGORIES: &str = "normative encoder conformance cli docs automation infrastructure";
 const KINDS: &str = "bitstream-syntax bitstream-semantics validator-check writer encoder-api encoder-tool cli conformance docs automation infrastructure";
 const RISKS: &str = "low medium high unknown";
-const CRATES: &str = "splot-core splot-parallel splot-tables splot-recon splot-decode splot-validate splot-encode splot-cli splot-capi xtask fuzz docs";
+const CRATES: &str = "splot-core splot-parallel splot-tables splot-recon splot-decode splot-parser splot-validate splot-encode splot-cli splot-capi xtask fuzz docs";
 const OWNERS: &str = "core decoder validator encoder conformance cli automation docs";
 const STATUSES: &str = "todo partial done blocked not-applicable experimental pending";
 const STAGE_NAMES: &str =
     "mapped types parse validate write encode decode_check tests avm_diff perf";
-const TABLE_COLS: &[(&str, &str)] = &[
-    ("Mapped", "mapped"),
-    ("Types", "types"),
-    ("Parse", "parse"),
-    ("Validate", "validate"),
-    ("Write", "write"),
-    ("Encode", "encode"),
-    ("DecChk", "decode_check"),
-    ("Tests", "tests"),
-    ("AVM", "avm_diff"),
-];
-const COV_COLS: &[(&str, &str)] = &[
-    ("Mapped", "mapped"),
-    ("Parse", "parse"),
-    ("Validate", "validate"),
-    ("Tests", "tests"),
-];
+const TABLE_COLS: &str = "Mapped:mapped Types:types Parse:parse Validate:validate Write:write Encode:encode DecChk:decode_check Tests:tests AVM:avm_diff";
+const COV_COLS: &str = "Mapped:mapped Parse:parse Validate:validate Tests:tests";
 const FEATURE_PREFIXES: &str = "AV2 ENC CONF CLI XTASK DOC";
 const ALLOWLISTED_TOKENS: &[&str] = &["AV2-SECTION-SLUG"];
 const DIAG_PREFIXES: &str = "obu-header/ obu-reserved/ bitstream/ trailing-bits/ byte-alignment/ sequence-header/ sequence-state/ obu-order/ ivf/ hls/ cmvs/ celu/ msdo/ mfh/ content-interpretation/ frame-header/ frame-unit/ tile-group/ tile-payload/ tile-params/ lcr/ atlas/ ops/ brt/ qm/ film-grain/ padding/ metadata/ decoder-model/ annex-a/";
-const CHAPTER_TITLES: &[(&str, &str)] = &[
-    ("2", "Terms and definitions"),
-    ("3", "Symbols and abbreviated terms"),
-    ("4", "Conventions"),
-    ("5", "Syntax structures"),
-    ("6", "Syntax structures semantics"),
-    ("7", "Decoding process"),
-    ("8", "Parsing process"),
-    ("9", "Additional tables"),
-];
 
 type MirrorEntries = BTreeMap<String, (String, String)>;
 
@@ -74,8 +50,28 @@ pub(crate) enum CoverageFormat {
     Markdown,
 }
 
+#[derive(clap::Args, Debug)]
+pub(crate) struct StatusOptions {
+    #[arg(long, value_enum, default_value_t = StatusFormat::Table)]
+    pub(crate) format: StatusFormat,
+    #[arg(long)]
+    pub(crate) category: Option<String>,
+    #[arg(long)]
+    pub(crate) kind: Option<String>,
+    #[arg(long)]
+    pub(crate) output: Option<PathBuf>,
+}
+
+#[derive(clap::Args, Debug)]
+pub(crate) struct CoverageOptions {
+    #[arg(long, value_enum, default_value_t = CoverageFormat::Text)]
+    pub(crate) format: CoverageFormat,
+    #[arg(long)]
+    pub(crate) output: Option<PathBuf>,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
-pub(crate) struct Matrix {
+struct Matrix {
     #[serde(rename = "matrix_version")]
     version: u32,
     #[serde(default)]
@@ -85,7 +81,7 @@ pub(crate) struct Matrix {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-pub(crate) struct Feature {
+struct Feature {
     id: String,
     name: String,
     category: String,
@@ -106,7 +102,7 @@ pub(crate) struct Feature {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-pub(crate) struct Proof {
+struct Proof {
     tests: Vec<String>,
     commands: Vec<String>,
     fixtures: Vec<String>,
@@ -131,20 +127,28 @@ impl Feature {
     }
 }
 
-pub(crate) fn run_feature_status(
-    root: &Path,
-    format: StatusFormat,
-    category: Option<&str>,
-    kind: Option<&str>,
-    output: Option<PathBuf>,
-) -> Result<()> {
+fn col_pairs(spec: &str) -> impl Iterator<Item = (&str, &str)> {
+    spec.split(' ').filter_map(|p| p.split_once(':'))
+}
+
+fn col_headers(spec: &str) -> String {
+    col_pairs(spec).fold(String::new(), |mut acc, (l, _)| {
+        let _ = write!(acc, " {l} |");
+        acc
+    })
+}
+
+pub(crate) fn run_feature_status(root: &Path, opts: &StatusOptions) -> Result<()> {
     let matrix: Matrix = load_toml(&root.join(MATRIX_PATH))?;
     let features: Vec<&Feature> = matrix
         .feature
         .iter()
-        .filter(|f| category.is_none_or(|c| f.category == c) && kind.is_none_or(|k| f.kind == k))
+        .filter(|f| {
+            opts.category.as_deref().is_none_or(|c| f.category == c)
+                && opts.kind.as_deref().is_none_or(|k| f.kind == k)
+        })
         .collect();
-    let rendered = match format {
+    let rendered = match opts.format {
         StatusFormat::Table => render_table(&features),
         StatusFormat::Json => {
             let val = serde_json::json!({ "matrix_version": matrix.version, "last_reviewed": matrix.last_reviewed, "count": features.len(), "feature": features });
@@ -157,8 +161,27 @@ pub(crate) fn run_feature_status(
     };
     write_report(
         &rendered,
-        output,
+        opts.output.as_deref(),
         format_args!("feature-status: wrote {} feature(s) to", features.len()),
+    )
+}
+
+pub(crate) fn run_coverage(root: &Path, opts: &CoverageOptions, writer: bool) -> Result<()> {
+    let matrix: Matrix = load_toml(&root.join(MATRIX_PATH))?;
+    let (label, report) = match (writer, opts.format) {
+        (true, CoverageFormat::Text) => ("writer-coverage", writer_coverage_text(&matrix)),
+        (true, CoverageFormat::Markdown) => ("writer-coverage", writer_coverage_markdown(&matrix)),
+        (false, CoverageFormat::Text) => ("spec-coverage", coverage_text(&matrix)),
+        (false, CoverageFormat::Markdown) => {
+            let index = std::fs::read_to_string(root.join(MIRROR_INDEX_PATH))
+                .map_or_else(|_| MirrorEntries::new(), |t| parse_mirror_index(&t));
+            ("spec-coverage", coverage_markdown(&matrix, &index))
+        }
+    };
+    write_report(
+        &report,
+        opts.output.as_deref(),
+        format_args!("{label}: wrote"),
     )
 }
 
@@ -172,12 +195,12 @@ fn abbrev(status: &str) -> &str {
 
 fn render_table(features: &[&Feature]) -> String {
     let mut header = vec!["ID", "Name", "Category", "Kind"];
-    header.extend(TABLE_COLS.iter().map(|(l, _)| *l));
+    header.extend(col_pairs(TABLE_COLS).map(|(l, _)| l));
     header.push("Module");
     let mut rows = vec![header];
     for f in features {
         let mut row: Vec<&str> = vec![&f.id, &f.name, &f.category, &f.kind];
-        row.extend(TABLE_COLS.iter().map(|(_, s)| abbrev(f.stage(s))));
+        row.extend(col_pairs(TABLE_COLS).map(|(_, s)| abbrev(f.stage(s))));
         row.push(&f.module);
         rows.push(row);
     }
@@ -186,23 +209,15 @@ fn render_table(features: &[&Feature]) -> String {
         .collect();
     let mut out = String::new();
     for (r, row) in rows.iter().enumerate() {
-        let line = row
+        let line: Vec<String> = row
             .iter()
             .enumerate()
             .map(|(i, c)| format!("{c:<w$}", w = widths[i]))
-            .collect::<Vec<_>>()
-            .join(" | ");
-        let _ = writeln!(out, "{}", line.trim_end());
+            .collect();
+        let _ = writeln!(out, "{}", line.join(" | ").trim_end());
         if r == 0 {
-            let _ = writeln!(
-                out,
-                "{}",
-                widths
-                    .iter()
-                    .map(|&w| "-".repeat(w))
-                    .collect::<Vec<_>>()
-                    .join("-+-")
-            );
+            let sep: Vec<String> = widths.iter().map(|&w| "-".repeat(w)).collect();
+            let _ = writeln!(out, "{}", sep.join("-+-"));
         }
     }
     if features.is_empty() {
@@ -213,18 +228,15 @@ fn render_table(features: &[&Feature]) -> String {
 
 fn render_markdown(matrix: &Matrix, features: &[&Feature]) -> String {
     let rev = matrix.last_reviewed.as_deref().unwrap_or("unknown");
-    let cols = TABLE_COLS.iter().fold(String::new(), |mut acc, (l, _)| {
-        let _ = write!(acc, " {l} |");
-        acc
-    });
     let mut out = format!(
-        "# Feature status\n\nGenerated from `docs/IMPLEMENTATION-MATRIX.toml` by `cargo xtask feature-status --format markdown`. Do not edit by hand.\n\n\
+        "# Feature status\n\nGenerated from `{MATRIX_PATH}` by `cargo xtask feature-status --format markdown`. Do not edit by hand.\n\n\
          Matrix version {}. Last reviewed {rev}. {} feature(s).\n\n\
          Status legend: `done` complete and proven, `partial` in progress, `todo` not started, `pending` waiting on external proof, `blocked` blocked, `exp` experimental, `n/a` not-applicable.\n\n\
-         | ID | Name | Category | Kind |{cols} Module |\n|---|---|---|---|{}---|\n",
+         | ID | Name | Category | Kind |{} Module |\n|---|---|---|---|{}---|\n",
         matrix.version,
         features.len(),
-        "---|".repeat(TABLE_COLS.len())
+        col_headers(TABLE_COLS),
+        "---|".repeat(col_pairs(TABLE_COLS).count())
     );
     for f in features {
         let _ = write!(
@@ -235,42 +247,12 @@ fn render_markdown(matrix: &Matrix, features: &[&Feature]) -> String {
             f.category,
             f.kind
         );
-        for (_, stage) in TABLE_COLS {
+        for (_, stage) in col_pairs(TABLE_COLS) {
             let _ = write!(out, " {} |", abbrev(f.stage(stage)));
         }
         let _ = writeln!(out, " `{}` |", f.module);
     }
     out
-}
-
-pub(crate) fn run_spec_coverage(
-    root: &Path,
-    format: CoverageFormat,
-    output: Option<PathBuf>,
-) -> Result<()> {
-    let matrix: Matrix = load_toml(&root.join(MATRIX_PATH))?;
-    let report = match format {
-        CoverageFormat::Text => coverage_text(&matrix),
-        CoverageFormat::Markdown => coverage_markdown(
-            &matrix,
-            &std::fs::read_to_string(root.join(MIRROR_INDEX_PATH))
-                .map_or_else(|_| MirrorEntries::new(), |t| parse_mirror_index(&t)),
-        ),
-    };
-    write_report(&report, output, "spec-coverage: wrote")
-}
-
-pub(crate) fn run_writer_coverage(
-    root: &Path,
-    format: CoverageFormat,
-    output: Option<PathBuf>,
-) -> Result<()> {
-    let matrix: Matrix = load_toml(&root.join(MATRIX_PATH))?;
-    let report = match format {
-        CoverageFormat::Text => writer_coverage_text(&matrix),
-        CoverageFormat::Markdown => writer_coverage_markdown(&matrix),
-    };
-    write_report(&report, output, "writer-coverage: wrote")
 }
 
 fn writer_rows(matrix: &Matrix) -> Vec<&Feature> {
@@ -285,13 +267,11 @@ fn writer_rows(matrix: &Matrix) -> Vec<&Feature> {
         .collect();
     rows.sort_by_cached_key(|&f| {
         let sec = f.spec_sections.first().map_or("", String::as_str);
-        (
-            sec.split('.')
-                .map(|p| p.parse().unwrap_or(u32::MAX))
-                .collect::<Vec<_>>(),
-            sec,
-            &f.id,
-        )
+        let nums: Vec<u32> = sec
+            .split('.')
+            .map(|p| p.parse().unwrap_or(u32::MAX))
+            .collect();
+        (nums, sec, &f.id)
     });
     rows
 }
@@ -309,27 +289,27 @@ fn writer_coverage_markdown(matrix: &Matrix) -> String {
     let rows = writer_rows(matrix);
     let rev = matrix.last_reviewed.as_deref().unwrap_or("unknown");
     let mut out = format!(
-        "# Writer coverage\n\nGenerated from `docs/IMPLEMENTATION-MATRIX.toml` by `cargo xtask writer-coverage --format markdown --output {WRITER_COVERAGE_DOC_PATH}`. Do not edit by hand.\n\n\
+        "# Writer coverage\n\nGenerated from `{MATRIX_PATH}` by `cargo xtask writer-coverage --format markdown --output {WRITER_COVERAGE_DOC_PATH}`. Do not edit by hand.\n\n\
          The AV2 bitstream **writer** (`splot-core::write`) surface: one row per writable `splot-core` syntax feature, plus every other `splot-core` feature with a landed writer, with its `write` maturity. The canonical status source is [IMPLEMENTATION-MATRIX.toml](./IMPLEMENTATION-MATRIX.toml).\n\n\
          Matrix version {}. Last reviewed {rev}. {} writable feature(s).\n\n\
-         `write` legend: `done` written and round-trip-proven, `partial` in progress, `todo` not written yet, `pending` waiting on external proof, `blocked` blocked, `exp` experimental.\n\n\
-         | Write status | Features |\n|---|---:|\n",
+         `write` legend: `done` written and round-trip-proven, `partial` in progress, `todo` not written yet, `pending` waiting on external proof, `blocked` blocked, `exp` experimental.\n\n",
         matrix.version,
         rows.len()
     );
-    for (status, n) in count_by(&rows, |f| f.stage("write")) {
-        let _ = writeln!(out, "| `{}` | {n} |", abbrev(status));
-    }
+    let wcounts = count_by(&rows, |f| f.stage("write"))
+        .into_iter()
+        .map(|(s, n)| (format!("`{}`", abbrev(s)), n));
+    md_count_table(
+        &mut out,
+        "| Write status | Features |\n|---|---:|\n",
+        wcounts,
+    );
     out.push_str("\n| Section | Feature | Name | Write | Module |\n|---|---|---|:-:|---|\n");
     for f in &rows {
-        let sec = if f.spec_sections.is_empty() {
-            "—".to_owned()
-        } else {
-            f.spec_sections.join(", ")
-        };
         let _ = writeln!(
             out,
-            "| {sec} | `{}` | {} | {} | `{}` |",
+            "| {} | `{}` | {} | {} | `{}` |",
+            md_join_or(&f.spec_sections, ", ", "—", false),
             f.id,
             md_escape(&f.name),
             abbrev(f.stage("write")),
@@ -342,29 +322,47 @@ fn writer_coverage_markdown(matrix: &Matrix) -> String {
 fn coverage_text(matrix: &Matrix) -> String {
     let rev = matrix.last_reviewed.as_deref().unwrap_or("unknown");
     let mut out = format!(
-        "splot implementation coverage (matrix_version {}, last reviewed {rev})\n{} feature(s) total.\n\nBy category:\n",
+        "splot implementation coverage (matrix_version {}, last reviewed {rev})\n{} feature(s) total.\n",
         matrix.version,
         matrix.feature.len()
     );
-    for (k, n) in count_by(&matrix.feature, |f| f.category.as_str()) {
-        let _ = writeln!(out, "  {k:<14} {n}");
-    }
-    out.push_str("\nBy kind:\n");
-    for (k, n) in count_by(&matrix.feature, |f| f.kind.as_str()) {
-        let _ = writeln!(out, "  {k:<20} {n}");
-    }
-    out.push_str("\nStage completion (rows with stage = done):\n");
-    for stage in STAGE_NAMES.split(' ') {
-        let _ = writeln!(
-            out,
-            "  {stage:<14} {}",
-            matrix
-                .feature
-                .iter()
-                .filter(|f| f.stage(stage) == "done")
-                .count()
-        );
-    }
+    let mut write_counts = |title: &str, w: usize, items: Vec<(&str, usize)>| {
+        let _ = writeln!(out, "\n{title}:");
+        for (k, n) in items {
+            let _ = writeln!(out, "  {k:<w$} {n}");
+        }
+    };
+    write_counts(
+        "By category",
+        14,
+        count_by(&matrix.feature, |f| f.category.as_str())
+            .into_iter()
+            .collect(),
+    );
+    write_counts(
+        "By kind",
+        20,
+        count_by(&matrix.feature, |f| f.kind.as_str())
+            .into_iter()
+            .collect(),
+    );
+    write_counts(
+        "Stage completion (rows with stage = done)",
+        14,
+        STAGE_NAMES
+            .split(' ')
+            .map(|st| {
+                (
+                    st,
+                    matrix
+                        .feature
+                        .iter()
+                        .filter(|f| f.stage(st) == "done")
+                        .count(),
+                )
+            })
+            .collect(),
+    );
     let mut by_sec: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for f in matrix.feature.iter().filter(|f| f.category == "normative") {
         for s in &f.spec_sections {
@@ -381,45 +379,44 @@ fn coverage_text(matrix: &Matrix) -> String {
         .flat_map(|f| {
             STAGE_NAMES.split(' ').filter_map(move |st| {
                 let v = f.stage(st);
-                matches!(v, "blocked" | "pending").then_some((f.id.as_str(), st, v))
+                matches!(v, "blocked" | "pending").then(|| format!("{}: {st} {v}", f.id))
             })
         })
         .collect();
-    let _ = writeln!(out, "\nBlocked / pending ({}):", bp.len());
-    for (id, st, status) in bp {
-        let _ = writeln!(out, "  - {id}: {st} {status}");
-    }
     let mp: Vec<_> = matrix
         .feature
         .iter()
         .filter(|f| f.proof_empty() && f.has_active_impl())
-        .map(|f| f.id.as_str())
+        .map(|f| f.id.clone())
         .collect();
-    let _ = writeln!(
-        out,
-        "\nRows that progressed but record no proof ({}):",
-        mp.len()
-    );
-    for id in mp {
-        let _ = writeln!(out, "  - {id}");
+    for (heading, items) in [
+        ("Blocked / pending", &bp),
+        ("Rows that progressed but record no proof", &mp),
+    ] {
+        let _ = writeln!(out, "\n{heading} ({}):", items.len());
+        for item in items {
+            let _ = writeln!(out, "  - {item}");
+        }
     }
     out
 }
 
 fn parse_mirror_index(text: &str) -> MirrorEntries {
     let mut entries = MirrorEntries::new();
-    for line in text.lines().map(str::trim).filter(|l| l.starts_with('|')) {
-        let cells: Vec<&str> = line.trim_matches('|').split('|').map(str::trim).collect();
+    for cells in md_table_rows(text) {
         if cells.len() >= 3
             && let Some(b) = cells[2].find("](")
             && let Some(e) = cells[2].rfind(')')
             && b + 2 <= e
         {
-            let lbl = cells[0].trim_matches('`').trim();
+            let lbl = cells[0].trim().trim_matches('`').trim();
             let sec = lbl.strip_prefix('§').map_or(lbl, str::trim);
             let target = &cells[2][b + 2..e];
             if !sec.is_empty() && !target.is_empty() {
-                entries.insert(sec.to_owned(), (cells[1].to_owned(), target.to_owned()));
+                entries.insert(
+                    sec.to_owned(),
+                    (cells[1].trim().to_owned(), target.to_owned()),
+                );
             }
         }
     }
@@ -445,10 +442,17 @@ fn chapter_heading(section: &str) -> String {
         return "Annexes".to_owned();
     }
     let lead = section.split('.').next().unwrap_or(section);
-    CHAPTER_TITLES.iter().find(|(k, _)| *k == lead).map_or_else(
-        || format!("Chapter {lead}"),
-        |(_, t)| format!("Chapter {lead} — {t}"),
-    )
+    match lead {
+        "2" => "Chapter 2 — Terms and definitions".into(),
+        "3" => "Chapter 3 — Symbols and abbreviated terms".into(),
+        "4" => "Chapter 4 — Conventions".into(),
+        "5" => "Chapter 5 — Syntax structures".into(),
+        "6" => "Chapter 6 — Syntax structures semantics".into(),
+        "7" => "Chapter 7 — Decoding process".into(),
+        "8" => "Chapter 8 — Parsing process".into(),
+        "9" => "Chapter 9 — Additional tables".into(),
+        _ => format!("Chapter {lead}"),
+    }
 }
 
 fn coverage_glyph(status: &str) -> &str {
@@ -479,13 +483,15 @@ fn coverage_markdown(matrix: &Matrix, index: &MirrorEntries) -> String {
     });
     without_sec.sort_by(|a, b| a.id.cmp(&b.id));
     let rev = matrix.last_reviewed.as_deref().unwrap_or("unknown");
-    let cols = COV_COLS.iter().fold(String::new(), |mut acc, (l, _)| {
-        let _ = write!(acc, " {l} |");
-        acc
-    });
-    let sep = format!("|---|---|---|{}:-:|", ":-:|".repeat(COV_COLS.len()));
+    let (cols, sep) = (
+        col_headers(COV_COLS),
+        format!(
+            "|---|---|---|{}:-:|",
+            ":-:|".repeat(col_pairs(COV_COLS).count())
+        ),
+    );
     let mut out = format!(
-        "# Spec coverage\n\nGenerated from `docs/IMPLEMENTATION-MATRIX.toml` by `cargo xtask spec-coverage --format markdown --output {COVERAGE_DOC_PATH}`. Do not edit by hand.\n\n\
+        "# Spec coverage\n\nGenerated from `{MATRIX_PATH}` by `cargo xtask spec-coverage --format markdown --output {COVERAGE_DOC_PATH}`. Do not edit by hand.\n\n\
          Matrix version {}. Last reviewed {rev}. {} feature(s); {} cite a spec section.\n\n\
          Legend: ✅ done · 🟡 partial · ⏳ pending external proof · ⛔ blocked · 🧪 experimental · — not applicable · (blank) todo.\n",
         matrix.version,
@@ -512,14 +518,15 @@ fn coverage_markdown(matrix: &Matrix, index: &MirrorEntries) -> String {
         });
         let item = index.get(sec).map_or(f.name.as_str(), |(t, _)| t.as_str());
         let _ = write!(out, "| {sec_cell} | {} | `{}` |", md_escape(item), f.id);
-        for (_, stage) in COV_COLS {
+        for (_, stage) in col_pairs(COV_COLS) {
             let _ = write!(out, " {} |", coverage_glyph(f.stage(stage)));
         }
-        if f.proof.diagnostics.is_empty() {
-            out.push_str(" — |\n");
+        let d = f.proof.diagnostics.len();
+        let _ = if d == 0 {
+            writeln!(out, " — |")
         } else {
-            let _ = writeln!(out, " {} |", f.proof.diagnostics.len());
-        }
+            writeln!(out, " {d} |")
+        };
     }
     let _ = writeln!(
         out,
@@ -547,10 +554,12 @@ pub(crate) fn run_check_feature_status(root: &Path) -> Result<()> {
             || ALLOWLISTED_TOKENS.contains(&t)
             || known.iter().any(|id| is_suffixed(t, id))
     };
-    for f in &matrix.feature {
-        if f.has_active_impl() && !root.join(&f.module).exists() {
-            problems.push(format!("{}: module `{}` does not exist", f.id, f.module));
-        }
+    for f in matrix
+        .feature
+        .iter()
+        .filter(|f| f.has_active_impl() && !root.join(&f.module).exists())
+    {
+        problems.push(format!("{}: module `{}` does not exist", f.id, f.module));
     }
     let needle = ["TODO", "(spec"].concat();
     for path in collect_files(root, &["rs", "md", "toml", "yml", "yaml"])? {
@@ -566,30 +575,27 @@ pub(crate) fn run_check_feature_status(root: &Path) -> Result<()> {
         if path.extension().and_then(|e| e.to_str()) != Some("rs") {
             continue;
         }
-        let mut from = 0;
-        while let Some(rel) = text[from..].find(&needle) {
-            let (marker, after) = (from + rel, from + rel + needle.len());
+        for (marker, _) in text.match_indices(&needle) {
             let line = text[..marker].bytes().filter(|&b| b == b'\n').count() + 1;
-            let rest = text[after..].lines().next().unwrap_or("");
-            if let Some(rem) = rest.strip_prefix(':') {
-                let id: String = rem
-                    .trim_start()
-                    .chars()
-                    .take_while(|c| u8::try_from(*c).is_ok_and(is_token_byte))
-                    .collect();
-                if id.is_empty() {
-                    problems.push(format!("{disp}:{line}: spec TODO has no feature id"));
-                } else if !token_ok(&id) {
-                    problems.push(format!(
-                        "{disp}:{line}: unknown feature id `{id}` in spec TODO"
-                    ));
-                }
-            } else {
+            let rest = text[marker + needle.len()..].lines().next().unwrap_or("");
+            let Some(rem) = rest.strip_prefix(':') else {
                 problems.push(format!(
                     "{disp}:{line}: bare spec TODO without a feature id"
                 ));
+                continue;
+            };
+            let id: String = rem
+                .trim_start()
+                .chars()
+                .take_while(|c| u8::try_from(*c).is_ok_and(is_token_byte))
+                .collect();
+            if id.is_empty() {
+                problems.push(format!("{disp}:{line}: spec TODO has no feature id"));
+            } else if !token_ok(&id) {
+                problems.push(format!(
+                    "{disp}:{line}: unknown feature id `{id}` in spec TODO"
+                ));
             }
-            from = after;
         }
     }
     let val_dir = root.join("crates/splot-validate/src");
@@ -649,24 +655,20 @@ fn check_intrinsic(matrix: &Matrix) -> Vec<String> {
             ("crate", f.krate.as_str(), CRATES),
             ("owner", f.owner.as_str(), OWNERS),
         ] {
-            if !allowed.split(' ').any(|x| x == val) {
+            if !has_word(allowed, val) {
                 problems.push(format!("{}: unknown {field} `{val}`", f.id));
             }
         }
         for stage in STAGE_NAMES.split(' ') {
             let val = f.stage(stage);
-            if !STATUSES.split(' ').any(|x| x == val) {
+            if !has_word(STATUSES, val) {
                 problems.push(format!(
                     "{}: stage `{stage}` has invalid status `{val}`",
                     f.id
                 ));
             }
         }
-        for k in f
-            .status
-            .keys()
-            .filter(|k| !STAGE_NAMES.split(' ').any(|s| s == k.as_str()))
-        {
+        for k in f.status.keys().filter(|k| !has_word(STAGE_NAMES, k)) {
             problems.push(format!("{}: unknown status stage `{k}`", f.id));
         }
         if STAGE_NAMES.split(' ').skip(2).any(|s| f.stage(s) == "done") && f.proof_empty() {
@@ -699,25 +701,14 @@ fn extract_candidate_tokens(text: &str) -> Vec<String> {
             i += 1;
         }
         let t = text[start..i].trim_matches(['.', '-']);
-        if t.contains('-')
-            && t.split('-')
-                .next()
-                .is_some_and(|p| FEATURE_PREFIXES.split(' ').any(|x| x == p))
+        if let Some((pfx, _)) = t.split_once('-')
+            && has_word(FEATURE_PREFIXES, pfx)
             && is_valid_feature_id(t)
         {
             out.push(t.to_owned());
         }
     }
     out
-}
-pub(crate) fn is_diagnostic_id(s: &str) -> bool {
-    s.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
-        && s.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'/')
-        && (s.contains('-') || s.contains('/'))
-        && !s.starts_with(['-', '/'])
-        && !s.ends_with(['-', '/'])
-        && !s.split(['/', '-']).any(str::is_empty)
 }
 
 #[cfg(test)]

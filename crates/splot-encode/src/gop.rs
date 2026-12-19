@@ -197,6 +197,19 @@ impl GopStep {
             Self::ShowExisting { display_index, .. } => Some(display_index),
         }
     }
+
+    /// The display index of the frame this step codes or outputs.
+    pub(crate) fn display_index(&self) -> u64 {
+        match *self {
+            Self::Code(GopFrame { display_index, .. })
+            | Self::ShowExisting { display_index, .. } => display_index,
+        }
+    }
+
+    /// Whether this step codes a frame that refreshes a slot.
+    pub(crate) fn refreshes(&self) -> bool {
+        matches!(self, Self::Code(frame) if frame.refresh_frame_flags != 0)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -215,6 +228,8 @@ struct Slot {
 pub(crate) struct GopPlanner {
     keyint: u64,
     mini_gop_size: u64,
+    /// [`crate::preset::PresetParams::reference_layers`].
+    reference_layers: u8,
     slots: [Option<Slot>; MAX_REF_SLOTS],
     /// `NumRefFrames`: the first slots the planner uses.
     ref_slots: usize,
@@ -284,6 +299,7 @@ impl GopPlanner {
         Self {
             keyint: u64::from(keyint.get()),
             mini_gop_size: u64::from(mini_gop_size.max(1)),
+            reference_layers: u8::MAX,
             slots: [None; MAX_REF_SLOTS],
             ref_slots: DEFAULT_REF_SLOTS,
             next_display: 0,
@@ -313,6 +329,15 @@ impl GopPlanner {
             switch_frames: 0,
             switch_kind: SwitchKind::Switch,
             switch_next: false,
+        }
+    }
+
+    /// The planner whose frames more than `reference_layers` layers below the
+    /// base refresh no slot; `u8::MAX` sets no limit.
+    pub(crate) fn with_reference_layers(self, reference_layers: u8) -> Self {
+        Self {
+            reference_layers,
+            ..self
         }
     }
 
@@ -515,6 +540,37 @@ impl GopPlanner {
         }
     }
 
+    /// Makes the last input frame, `display_index`, a closed-loop key frame,
+    /// also in place of a periodic open-loop one.
+    pub(crate) fn request_key(&mut self, display_index: u64) {
+        if self.cuts.last() != Some(&display_index) {
+            self.cuts.push(display_index);
+        }
+    }
+
+    /// The most frames that must follow an input frame before
+    /// [`Self::next_len`] plans its output, when a plan starts with
+    /// `lookahead` queued frames.
+    pub(crate) fn max_delay(&self, lookahead: u64) -> u64 {
+        let repeats = if self.sef_repeat && self.mini_gop_size > 1 {
+            (self.half_order_hint_window() << u8::from(self.repack_hidden())).min(self.keyint)
+        } else {
+            0
+        };
+        lookahead.max(repeats).max(1) - 1 + u64::from(self.repack_hidden())
+    }
+
+    /// The most outputs that come before another output in coding order and
+    /// after it in display order.
+    pub(crate) fn reorder_depth(&self) -> u32 {
+        if self.implicit_output {
+            let limit = u32::from(self.reference_layers) + 1;
+            self.mini_gop_size.ilog2().min(limit)
+        } else {
+            0
+        }
+    }
+
     /// The display index of the next key frame.
     pub(crate) fn next_key(&self) -> u64 {
         self.cuts
@@ -639,7 +695,7 @@ impl GopPlanner {
                 return Ok(());
             }
             self.flush_pending_sef(steps);
-            let keep_slot = hi + 1 == self.last_display;
+            let keep_slot = hi + 1 == self.last_display && self.advance_shown();
             let base = self.code(hi, FrameType::Inter, true, layer, keep_slot)?;
             steps.push(GopStep::Code(base));
             if self.embedded_layers > 1 {
@@ -663,6 +719,16 @@ impl GopPlanner {
             self.show_hidden(slot, hi, true, steps);
         }
         Ok(())
+    }
+
+    /// Whether the last shown frame of the mini-GOP refreshes a slot. Under a
+    /// [`Self::with_reference_layers`] limit it does so only when the next
+    /// mini-GOP could leave half the order-hint window of the newest shown
+    /// frame, whose slot no hidden frame takes (§ 5.18.2).
+    fn advance_shown(&self) -> bool {
+        let next_last = self.last_display + self.mini_gop_size;
+        self.reference_layers == u8::MAX
+            || next_last >= self.max_disp_display() + self.half_order_hint_window()
     }
 
     fn code_hidden_inter(
@@ -724,7 +790,11 @@ impl GopPlanner {
 
     /// Codes the frames between the coded frames `lo` and `hi` from `layer` on.
     fn fill(&mut self, lo: u64, hi: u64, layer: u8, steps: &mut Vec<GopStep>) -> Result<()> {
-        if hi - lo > 1 {
+        if layer > self.reference_layers {
+            for display in lo + 1..hi {
+                self.place(display - 1, display, layer, steps)?;
+            }
+        } else if hi - lo > 1 {
             let mid = lo + (hi - lo) / 2;
             self.place(lo, mid, layer, steps)?;
             self.fill(mid, hi, layer + 1, steps)?;
@@ -1008,14 +1078,18 @@ impl GopPlanner {
     }
 }
 
-/// Splits `steps` into waves: a wave ends after a frame that refreshes a slot.
-/// A show-existing frame does not end a wave: it changes only the output flag
-/// of its slot and the frame counter of the § 7.20 buffer, and coding a frame
-/// reads neither.
-pub(crate) fn waves(steps: &[GopStep]) -> impl Iterator<Item = &[GopStep]> {
-    steps.split_inclusive(
-        |step| matches!(step, GopStep::Code(frame) if frame.refresh_frame_flags != 0),
-    )
+/// The next wave of `steps`. It ends after the next frame that refreshes a slot,
+/// or with `overlap` after the last one, so that the frames after the wave wait
+/// for no other frame of `steps`. A show-existing frame does not end a wave: it
+/// changes only the output flag of its slot and the frame counter of the § 7.20
+/// buffer, and coding a frame reads neither.
+pub(crate) fn next_wave(steps: &[GopStep], overlap: bool) -> &[GopStep] {
+    let end = if overlap {
+        steps.iter().rposition(GopStep::refreshes)
+    } else {
+        steps.iter().position(GopStep::refreshes)
+    };
+    end.map_or(steps, |end| &steps[..=end])
 }
 
 /// Frame `frame_index` of an IPPP stream with key frames every `keyint` frames.

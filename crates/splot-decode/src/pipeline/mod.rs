@@ -72,9 +72,7 @@ use core::num::NonZeroUsize;
 use std::sync::Arc;
 
 use splot_core::annexb::ObuEnvelope;
-use splot_core::headers::frame::{
-    FrameHeaderCore, FrameHeaderParseStatus, ReferenceHeaderState, TxMode,
-};
+use splot_core::headers::frame::{FrameHeaderCore, ReferenceHeaderState, TxMode};
 use splot_core::headers::sequence::{BitDepthIdc, SequenceHeader};
 use splot_core::ivf::IvfHeader;
 use splot_core::span::ByteOffset;
@@ -156,7 +154,11 @@ pub(crate) const GENERAL_INTRA_MODE_SPEC_SECTION: &str = "5.20.5.3";
 pub(crate) const GENERAL_INTRA_RESIDUAL_SPEC_SECTION: &str = "5.20.7.27";
 
 #[cfg(feature = "block-evidence")]
-type OptEvidence = Option<Arc<crate::block_evidence::BlockEvidenceState>>;
+#[derive(Default)]
+struct FrameObservation {
+    blocks: Option<Arc<crate::block_evidence::BlockEvidenceState>>,
+    timer: Option<crate::block_evidence::timing::FrameTimer>,
+}
 
 type DecodedTriple = (
     inflight::PipelineFrameSlot,
@@ -288,7 +290,7 @@ pub(crate) fn decode_key_frame(
         candidate, frame_envelope, core, sequence, frame_rate, display_grain, None,
         FrameOutputEffects::empty(), crate::DataProps::default(), PictureProvenance::TEST,
         #[cfg(feature = "block-evidence")]
-        None,
+        FrameObservation::default(),
     ));
     ring.harvest_all(&mut pools);
     ring.take_failure().map_or(decoded, Err)
@@ -309,11 +311,13 @@ def_fns! {
     fn require_num_ref_frames(seq: &SequenceHeader, off: Option<ByteOffset>, msg: &'static str) -> Result<usize> =>
         seq.inter.as_ref().map(|iv| usize::from(iv.num_ref_frames)).ok_or_else(|| unsupported("missing_sequence_inter_config", off, msg));
     #[cfg(feature = "block-evidence")]
-    fn select_evidence(session: &DecodeSession, display: ObuLocation, seq_loc: ObuLocation, hdr: splot_core::obu::ObuHeader) -> OptEvidence =>
-        session.block_evidence.as_ref().and_then(|ev| ev.select(PictureProvenance::direct(display, seq_loc), hdr));
+    fn select_evidence(session: &DecodeSession, display: ObuLocation, seq_loc: ObuLocation, hdr: splot_core::obu::ObuHeader) -> FrameObservation => FrameObservation {
+        blocks: session.block_evidence.as_ref().and_then(|ev| ev.select(PictureProvenance::direct(display, seq_loc), hdr)),
+        timer: session.observer.as_ref().and_then(|obs| obs.timing()).and_then(|rec| rec.frame(display)),
+    };
     #[cfg(feature = "block-evidence")]
-    fn allow_split[X](split: Option<X>, ev: &OptEvidence) -> Option<X> =>
-        split.filter(|_| !ev.as_ref().is_some_and(|ev| ev.captures_stages()));
+    fn allow_split[X](split: Option<X>, ev: &FrameObservation) -> Option<X> =>
+        split.filter(|_| !ev.blocks.as_ref().is_some_and(|ev| ev.captures_stages()));
 
     pub(crate) fn emit_frames(
         source: &mut dyn UnitSource, options: &DecodeOptions, session: &DecodeSession, progress: OutputProgress,
@@ -356,14 +360,20 @@ def_fns! {
     fn walk_and_settle[T: SplitSample](
         backend: splot_core::simd::SimdBackend, rows: Option<&DecoderRowScheduler>, pools: &mut frame_tasks::RowPools,
         ring: &mut inflight::InflightRing, frames: &mut FrameStore, cand: &DecodePlannedObu, bytes: SourceBytes<'_>,
-        env: ObuEnvelope<'_>, core: Arc<FrameHeaderCore>, seq: &SequenceHeader, options: &DecodeOptions,
-        setup: &frame_engine::FrameSetup<'_, T>, fidx: usize, #[cfg(feature = "block-evidence")] block_ev: OptEvidence,
+        core: Arc<FrameHeaderCore>, seq: &SequenceHeader, options: &DecodeOptions,
+        reference: Option<&inter::InterReferenceState<T>>, fidx: usize, #[cfg(feature = "block-evidence")] observation: FrameObservation,
     ) -> Result<DecodedTriple> => {
         let mut writers = frames.reserve_products()?;
         #[cfg(feature = "block-evidence")]
-        { writers.block_evidence = block_ev; }
-        let walk = frame_engine::walk_frame::<T>(backend, &mut T::pools(pools).scratch, cand, bytes, env, core, seq, options, setup, T::BIT_DEPTH, &mut writers)?;
-        let slot = inflight::settle_walk_stage(backend, walk.stage, T::erase, rows, pools, ring, frames, fidx)?;
+        { writers.block_evidence = observation.blocks; }
+        #[cfg(feature = "block-evidence")]
+        let interval = observation.timer.as_ref().map(crate::block_evidence::timing::FrameTimer::start);
+        let walk = inter::walk_frame::<T>(backend, &mut T::pools(pools).scratch, cand, bytes, core, seq, options, reference, T::BIT_DEPTH, &mut writers)?;
+        #[cfg(feature = "block-evidence")]
+        if let Some((timer, start)) = interval { timer.record(start, crate::block_evidence::DecoderStage::Walk); }
+        let slot = inflight::settle_walk_stage(backend, walk.stage, T::erase, rows, pools, ring, frames, fidx,
+            #[cfg(feature = "block-evidence")] observation.timer,
+        )?;
         let products = writers.settle(walk.frame_cdfs, walk.ccso_grid, walk.segment_ids);
         Ok((slot, walk.core, products, frames.settle_motion(walk.motion_field)?))
     };
@@ -373,7 +383,7 @@ def_fns! {
         pools: &mut frame_tasks::RowPools, rows: &DecoderRowScheduler, ring: &mut inflight::InflightRing, frames: &mut FrameStore,
         options: &DecodeOptions, seq: &SequenceHeader, shared_seq: &mut Option<Arc<SequenceHeader>>, cand: &DecodePlannedObu,
         unit: &UnitBytes, core: Arc<FrameHeaderCore>, reference: inter::InterReferenceState<T>, fidx: usize,
-        #[cfg(feature = "block-evidence")] block_ev: OptEvidence,
+        #[cfg(feature = "block-evidence")] observation: FrameObservation,
     ) -> Result<DecodedTriple> => {
         let frame_tasks::SamplePools { scratch, split, .. } = T::pools(pools);
         let (slot_idx, parse_progress) = split.reserve(rows, options);
@@ -388,9 +398,10 @@ def_fns! {
         let mut writers = frames.reserve_products()?;
         if let Some(bufs) = scratch.buffers() { writers.set_segment_id_pool(Arc::clone(bufs.segment_id_cells())); }
         #[cfg(feature = "block-evidence")]
-        { writers.block_evidence = block_ev; }
+        { writers.block_evidence = observation.blocks; }
         let pubs = writers.handles();
         split.push(rows, slot_idx, reference, |reference| frame_tasks::SplitFrameInputs {
+            #[cfg(feature = "block-evidence")] timer: observation.timer,
             records, candidate: cand.clone(), core: Arc::clone(&core), sequence: shared, reference, bit_depth: T::BIT_DEPTH,
             geometry, motion: motion.clone(), parse_progress, quantizer, products: writers, unit: unit.clone(), entropy, motion_deps, finish,
         })?;
@@ -404,24 +415,24 @@ def_fns! {
         fidx: usize, bytes: SourceBytes<'_>, options: &DecodeOptions, cand: &DecodePlannedObu, env: ObuEnvelope<'_>,
         core: FrameHeaderCore, seq: &SequenceHeader, frame_rate: PipelineFrameRate, display_grain: Option<ActiveFilmGrain>,
         user_qm: Option<FrameUserQmLevels>, output_effects: FrameOutputEffects, props: crate::DataProps,
-        provenance: PictureProvenance, #[cfg(feature = "block-evidence")] block_ev: OptEvidence,
+        provenance: PictureProvenance, #[cfg(feature = "block-evidence")] observation: FrameObservation,
     ) -> Result<PipelineFrame> => {
         let _user_qm = FrameUserQmScope::install(user_qm);
         let core = frames.share_core(core)?;
         #[cfg(feature = "block-evidence")]
-        let split = allow_split(split, &block_ev);
+        let split = allow_split(split, &observation);
         let (slot, core, products, motion) = if let (Some(rows), Some((unit, shared_seq))) = (rows, split)
             && inter::splittable_inter_frame(env.header.obu_type, &core)
         {
             let _qm = FrameQmScope::install(frame_engine::intra::build_frame_qm_levels(&core));
             with_sample!(seq, T, push_split_inter::<T>(
                 pools, rows, ring, frames, options, seq, shared_seq, cand, unit, core, empty_key_reference(env.offset)?, fidx,
-                #[cfg(feature = "block-evidence")] block_ev,
+                #[cfg(feature = "block-evidence")] observation,
             )?)
         } else {
             with_sample!(seq, T, walk_and_settle::<T>(
-                backend, rows, pools, ring, frames, cand, bytes, env, core, seq, options, &frame_engine::FrameSetup::Intra, fidx,
-                #[cfg(feature = "block-evidence")] block_ev,
+                backend, rows, pools, ring, frames, cand, bytes, core, seq, options, None, fidx,
+                #[cfg(feature = "block-evidence")] observation,
             )?)
         };
         Ok(PipelineFrame::from_products(slot, products, motion, Some(core), display_grain, output_effects, frame_rate, env.header, props, provenance))
@@ -746,15 +757,15 @@ impl RunCtx<'_, '_> {
                 let layer = self.xlayers.active_mut(xlayer, env.offset)?;
                 let split = rows.filter(|_| inter::splittable_inter_frame(kind, &core));
                 #[cfg(feature = "block-evidence")]
-                let block_ev = select_evidence(self.session, display, layer.sequence_location, env.header);
+                let observation = select_evidence(self.session, display, layer.sequence_location, env.header);
                 #[cfg(feature = "block-evidence")]
-                let split = allow_split(split, &block_ev);
+                let split = allow_split(split, &observation);
                 let _user_qm = FrameUserQmScope::install(user_qm);
                 let _qm = FrameQmScope::install(frame_engine::intra::build_frame_qm_levels(&core));
                 if let Some(rows) = split {
                     push_split_inter::<T>(
                         self.pools, rows, self.ring, self.frames, self.options, &layer.sequence, &mut layer.shared_sequence,
-                        cand, &input.bytes, core, state, fidx, #[cfg(feature = "block-evidence")] block_ev,
+                        cand, &input.bytes, core, state, fidx, #[cfg(feature = "block-evidence")] observation,
                     )?
                 } else if kind.is_tip_frame() {
                     let (slot, finish, geometry, products, motion) = frame_tasks::reserve_tip_output(&core, &layer.sequence, T::BIT_DEPTH, T::erase, self.frames, self.ring, fidx)?;
@@ -763,15 +774,15 @@ impl RunCtx<'_, '_> {
                     let motion_deps = core.inter.as_ref().map_or_else(reference_buffer::RefSlots::default, |iv| state.motion_dependencies(&iv.ref_frame_idx));
                     let core_ref = Arc::clone(&core);
                     self.pools.push_tip::<T>(backend, rows, self.options, frame_tasks::TipFrameInputs {
+                        #[cfg(feature = "block-evidence")] timer: observation.timer,
                         candidate: cand.clone(), core, sequence: share_sequence(&mut layer.shared_sequence, &layer.sequence),
-                        reference: state, geometry, products, motion: motion.clone(), finish, entropy, motion_deps, offset: cand.offset(),
+                        reference: state, geometry, products, motion: motion.clone(), finish, entropy, motion_deps,
                     })?;
                     (slot, core_ref, pubs, motion)
                 } else {
-                    let setup = if core.status == FrameHeaderParseStatus::IntraHeaderComplete { frame_engine::FrameSetup::Intra } else { frame_engine::FrameSetup::Inter(&state) };
                     walk_and_settle::<T>(
-                        backend, rows, self.pools, self.ring, self.frames, cand, input.bytes.view(), env, core, &layer.sequence,
-                        self.options, &setup, fidx, #[cfg(feature = "block-evidence")] block_ev,
+                        backend, rows, self.pools, self.ring, self.frames, cand, input.bytes.view(), core, &layer.sequence,
+                        self.options, Some(&state), fidx, #[cfg(feature = "block-evidence")] observation,
                     )?
                 }
             });

@@ -183,61 +183,54 @@ mod tests {
         roundtrip_frame_size(FrameSize::new(640, 480), false, 12, 12, Some((640, 480)));
     }
     #[test]
-    fn frame_size_override_too_wide_rejected() {
-        let mut writer = BitWriter::new();
-        let err = write_frame_size(&mut writer, &FrameSize::new(4097, 1), true, 12, 12, None)
-            .unwrap_err();
-        assert_eq!(
-            err,
-            WriteError::ValueTooWide {
-                value: 4096,
-                width_bits: 12
-            }
-        );
-        assert_eq!(writer.bit_len(), 0);
-    }
-    #[test]
-    fn frame_size_overwide_height_bits_rejected_before_any_bit() {
-        let mut writer = BitWriter::new();
-        let err =
-            write_frame_size(&mut writer, &FrameSize::new(2, 2), true, 12, 33, None).unwrap_err();
-        assert_eq!(
-            err,
-            WriteError::BitWidthTooLarge {
-                requested: 33,
-                max: 32
-            }
-        );
-        assert_eq!(writer.bit_len(), 0);
-    }
-    #[test]
-    fn frame_size_zero_dimension_rejected() {
-        let mut writer = BitWriter::new();
-        let err =
-            write_frame_size(&mut writer, &FrameSize::new(0, 1), true, 12, 12, None).unwrap_err();
-        assert_eq!(
-            err,
-            WriteError::NonCanonicalFrameHeader { what: "frame_size" }
-        );
-        assert_eq!(writer.bit_len(), 0);
-    }
-    #[test]
-    fn frame_size_non_override_mismatch_rejected() {
-        let mut writer = BitWriter::new();
-        let err = write_frame_size(
-            &mut writer,
-            &FrameSize::new(640, 480),
-            false,
-            12,
-            12,
-            Some((1, 1)),
-        )
-        .unwrap_err();
-        assert_eq!(
-            err,
-            WriteError::NonCanonicalFrameHeader { what: "frame_size" }
-        );
-        assert_eq!(writer.bit_len(), 0);
+    fn frame_size_invalid_overrides_rejected_before_any_bit() {
+        let cases = [
+            (
+                FrameSize::new(4097, 1),
+                true,
+                12,
+                12,
+                None,
+                WriteError::ValueTooWide {
+                    value: 4096,
+                    width_bits: 12,
+                },
+            ),
+            (
+                FrameSize::new(2, 2),
+                true,
+                12,
+                33,
+                None,
+                WriteError::BitWidthTooLarge {
+                    requested: 33,
+                    max: 32,
+                },
+            ),
+            (
+                FrameSize::new(0, 1),
+                true,
+                12,
+                12,
+                None,
+                WriteError::NonCanonicalFrameHeader { what: "frame_size" },
+            ),
+            (
+                FrameSize::new(640, 480),
+                false,
+                12,
+                12,
+                Some((1, 1)),
+                WriteError::NonCanonicalFrameHeader { what: "frame_size" },
+            ),
+        ];
+        for (size, override_flag, wb, hb, seq_max, expected) in cases {
+            let mut writer = BitWriter::new();
+            let err =
+                write_frame_size(&mut writer, &size, override_flag, wb, hb, seq_max).unwrap_err();
+            assert_eq!(err, expected);
+            assert_eq!(writer.bit_len(), 0);
+        }
     }
     fn roundtrip_scc(allow: bool, imv: bool, seq_scc: u8, seq_imv: u8) {
         let mut writer = BitWriter::new();

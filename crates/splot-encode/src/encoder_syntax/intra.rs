@@ -832,6 +832,27 @@ impl IntraTileSyntax {
         Ok(())
     }
 
+    /// Overwrites the frame samples of `tx` with the rows of `samples`.
+    ///
+    /// # Errors
+    /// Returns [`EncoderSyntaxError`] for a block outside the planes.
+    pub fn replace_samples(
+        &mut self,
+        tx: &TransformBlock,
+        samples: &[u16],
+        stride: usize,
+    ) -> Result<()> {
+        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
+        let rect = PlaneRect::new(tx.x, tx.y, 1 << log2_w, 1 << log2_h)
+            .map_err(rule("sample overwrite"))?;
+        let backend =
+            crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
+        self.recon
+            .workspace
+            .write_rect_with(backend, plane_id(tx.plane)?, rect, samples, stride)
+            .map_err(rule("sample overwrite"))
+    }
+
     /// Reconstructs planned transform block `index` from its row-major adjusted
     /// `levels` (at most 32x32) and marks a luma block decoded.
     ///
@@ -877,14 +898,11 @@ impl IntraTileSyntax {
         self.reconstruct_with(index, &quant, eob, &coded)?;
         if let Some(leaf) = &self.recon.leaf {
             let (plan_index, decoded) = (leaf.plan_index(index)?, &mut self.recon.block_decoded);
-            if self.tools.lossless {
-                leaf.plan.publish_lossless_unit(plan_index, decoded)
-            } else if tx.plane == 0 {
-                leaf.plan.publish_unit(plan_index, decoded)
-            } else {
-                Ok(())
+            if self.tools.lossless || tx.plane == 0 {
+                leaf.plan
+                    .publish_unit(plan_index, decoded)
+                    .map_err(rule("BlockDecoded update"))?;
             }
-            .map_err(rule("BlockDecoded update"))?;
         }
         Ok(())
     }
@@ -911,6 +929,7 @@ impl IntraTileSyntax {
             tx_type: u_coded.tx_type,
             ..self.unit(v_index)?
         };
+        super::cctx::check_cctx_pair(&u, &v)?;
         let (u_eob, v_eob) = (
             super::cctx::block_eob(&u, u_levels)?,
             super::cctx::block_eob(&v, v_levels)?,
@@ -989,7 +1008,7 @@ impl IntraTileSyntax {
         let motion = self
             .inter
             .as_ref()
-            .map(|inter| inter.tile.temporal_records())
+            .map(|inter| inter.tile.temporal_records(self.backend))
             .unwrap_or_default();
         let segment_ids = self.segments.map(|segments| segments.ids);
         let frame = self.recon.workspace.freeze().map_err(rule("frame"))?;

@@ -4,13 +4,9 @@
 //! Canonical borrowed plane and frame views (`PlaneSlice`, `PlaneMut`, `FrameRef`).
 #![allow(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 
-use crate::error::{len_err, ovf, sat_u32};
+use crate::error::{len_err, ovf, sat_u32, stride_err};
 use crate::frame::validate_frame_planes;
-use crate::{
-    BitDepth, DecodedFrameInfo, Plane, PlaneId, PlaneRect, PlaneSize, ReconError, ReconSample,
-    Result,
-};
-use splot_core::simd::SimdBackend;
+use crate::{DecodedFrameInfo, Plane, PlaneId, PlaneRect, PlaneSize, ReconSample, Result};
 
 const ORIGIN_MASK: u32 = 0x00ff_ffff;
 
@@ -20,10 +16,7 @@ fn validate_plane_view(len: usize, stride: usize, vis: PlaneRect) -> Result<Plan
         .checked_add(vis.width())
         .ok_or(ovf("plane view visible row end"))?;
     if stride < row_end {
-        return Err(ReconError::StrideTooSmall {
-            stride_samples: stride,
-            storage_width: row_end,
-        });
+        return Err(stride_err(stride, row_end));
     }
     let bottom = vis
         .y()
@@ -185,34 +178,10 @@ impl<'a, T: ReconSample> PlaneSlice<'a, T> {
         "Returns the sample buffer starting at coded `(0, 0)`, including row stride padding." #[allow(clippy::inline_always)] #[inline(always)] const fn samples(&self) -> &'a [T] => self.samples;
         "Iterates over visible rows, excluding stride padding."
         fn visible_rows(&self) -> PlaneRefRows<'a, T> => { let r = self.visible_rect(); let h = self.readable_rows().saturating_sub(r.y()).min(r.height()); PlaneRefRows { samples: self.samples(), stride_samples: self.stride_samples(), visible_rect: PlaneRect::new_unchecked(r.x(), r.y(), r.width(), h), next_row: 0 } };
-        "Reads `refrow`, clamping to readable rows and storage width."
-        fn sample(&self, row: usize, col: usize) -> i32 => i32::from(self.samples()[row.min(self.readable_rows().saturating_sub(1)) * self.stride_samples() + col.min(self.width().saturating_sub(1))].to_u16());
-        "Row `row` of the view (`width()` samples), clamped like `Self::sample`."
+        "Row `row` of the view (`width()` samples), clamped to the readable rows."
         fn row(&self, row: usize) -> &'a [T] => { let s = row.min(self.readable_rows().saturating_sub(1)) * self.stride_samples(); &self.samples()[s..s + self.width()] };
         "Returns the `width()` samples of `row`, or `None` past the published prefix."
         #[must_use] fn readable_row(&self, row: usize) -> Option<&'a [T]> => (row < self.readable_rows()).then(|| self.samples().get(row * self.stride_samples()..)?.get(..self.width())).flatten();
-    }
-    /// Returns `len` samples from column `x` of each row in `rows`, or `None` if out of bounds.
-    #[must_use]
-    pub fn readable_spans<const N: usize>(
-        &self,
-        rows: [usize; N],
-        x: usize,
-        len: usize,
-    ) -> Option<[&'a [T]; N]> {
-        if x.checked_add(len)? > self.width() {
-            return None;
-        }
-        let (samples, stride) = (self.samples(), self.stride_samples());
-        let mut spans = [&samples[..0]; N];
-        for (span, row) in spans.iter_mut().zip(rows) {
-            if row >= self.readable_rows() {
-                return None;
-            }
-            let start = row * stride + x;
-            *span = samples.get(start..start + len)?;
-        }
-        Some(spans)
     }
     #[expect(clippy::inline_always)]
     #[inline(always)]
@@ -279,11 +248,11 @@ impl<'a, T: ReconSample> PlaneSlice<'a, T> {
     }
     #[inline]
     pub(crate) fn as_u8(&self) -> Option<&PlaneSlice<'a, u8>> {
-        T::planes_u8(core::array::from_ref(self))?.first()
+        T::plane_u8(self)
     }
     #[inline]
     pub(crate) fn as_u16(&self) -> Option<&PlaneSlice<'a, u16>> {
-        T::planes_u16(core::array::from_ref(self))?.first()
+        T::plane_u16(self)
     }
 }
 
@@ -341,13 +310,6 @@ impl<'a, T: ReconSample> PlaneMut<'a, T> {
         "Returns the mutable sample buffer starting at coded `(0, 0)`." #[allow(clippy::inline_always)] #[inline(always)] fn samples_mut(&mut self) -> &mut [T] => self.samples;
         "Returns `(samples, stride)` for an in-place block predictor." #[allow(clippy::inline_always)] #[inline(always)] fn prediction_target(&mut self) -> (&mut [T], usize) => (self.samples, self.layout.stride_samples as usize);
         "Borrows this plane immutably as a `PlaneSlice`." fn as_plane_ref(&self) -> PlaneSlice<'_, T> => PlaneSlice::from_parts(self.samples, self.stride_samples(), self.storage_size(), self.visible_rect());
-        "Adds `residual` to `prediction` and writes `Clip1`-clamped samples into this block target."
-        fn add_block_residual_with(&mut self, be: SimdBackend, bd: BitDepth, pred: &[T], res: &[i32]) -> Result<()> => {
-            let st = self.stride_samples();
-            let start = (self.layout.visible_y as usize) * st + (self.layout.visible_x as usize);
-            let dst = if start == 0 { &mut *self.samples } else { self.samples.get_mut(start..).unwrap_or(&mut []) };
-            crate::reconstruct::add_block_residual_into_rows_with(be, pred, res, bd, dst, st, self.layout.visible_width as usize, self.layout.visible_height as usize)
-        };
     }
 }
 
@@ -383,7 +345,7 @@ impl<'a, T: ReconSample> FrameRef<'a, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DecodedFrame, FramePlanes, OutputIndex, PixelFormat};
+    use crate::{BitDepth, DecodedFrame, FramePlanes, OutputIndex, PixelFormat, ReconError};
 
     #[test]
     fn plane_views_and_frame_ref_roundtrip_and_validate() {
@@ -422,18 +384,10 @@ mod tests {
         raw[st + 1..st + 3].copy_from_slice(&[0, 1]); // splot-copy-ok: test PlaneMut row write
         raw[2 * st + 1..2 * st + 3].copy_from_slice(&[10, 11]); // splot-copy-ok: test PlaneMut row write
         assert_eq!(rows(mv.as_plane_ref()), [&[0, 1][..], &[10, 11][..]]);
-        mv.add_block_residual_with(
-            crate::test_backend(),
-            BitDepth::Eight,
-            &[5, 6, 7, 8],
-            &[1, 2, -2, 10],
-        )
-        .unwrap();
-        assert_eq!(rows(mv.as_plane_ref()), [&[6, 8][..], &[5, 18][..]]);
         assert_eq!([buf[0], buf[1], buf[4], buf[8]], [0, 1, 10, 20]);
         assert_eq!(
             rows(PlaneSlice::from_published_strided(&buf[..8], 4, 4, 3, 2).unwrap()),
-            [&[0, 1, 2, 3][..], &[10, 6, 8, 13][..]]
+            [&[0, 1, 2, 3][..], &[10, 0, 1, 13][..]]
         );
         assert_eq!(
             PlaneSlice::from_published_padded(&[7u8, 8], 1, usize::MAX, 1, 1, 1, 0)

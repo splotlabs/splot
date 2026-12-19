@@ -4,9 +4,8 @@
 //! Project automation for the splot workspace. Run via `cargo xtask <command>`.
 
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
@@ -35,18 +34,16 @@ mod source_lines;
 mod util;
 mod zero_copy;
 
-use decoder_support::DecoderSupportFormat;
-use feature_status::{CoverageFormat, StatusFormat};
 use util::{
-    cargo_bin, collect_files, ensure_dir, fail_if_nonempty, load_toml, read_bytes, read_text,
-    rel_slash_path, run_git, sha256_hex, target_profile_dir,
+    cargo_bin, collect_crate_manifest_info, collect_files, ensure_dir, fail_if_nonempty, has_word,
+    load_toml, read_bytes, read_text, rel_slash_path, run_git, run_status, sha256_hex,
+    target_profile_dir, tool_available, tool_ok, ws_args,
 };
 
 const SPDX_LINE: &str = "// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0";
 const SPDX_COPYRIGHT_PREFIX: &str = "// SPDX-FileCopyrightText: ";
 const SPLOT_VALIDATE_COVERAGE_IGNORE_REGEX: &str =
     r"crates/splot-(core|parallel|recon|decode|encode|cli|capi)/|(^|/)xtask/|(^|/)fuzz/";
-
 const SPEC_MIRRORS: &[(&str, &str, &str)] = &[(
     "docs/spec/av2/1.0.0",
     "e9916f091e4e83446aad6b4601641c5b292e569c144c4163b26a4497573b533f",
@@ -58,20 +55,22 @@ const SPEC_MIRROR_ATTACHMENTS: &[(&str, &str, &str)] = &[(
     "c3837e1c3b333e9ed51885c642562b519e3c3ed2ab385557d296c30a29c04ca1",
 )];
 const CONVENTIONAL_TYPES: &str = "build chore ci docs feat fix perf refactor revert style test";
+const CONVENTIONAL_HINT: &str = "expected: <type>[optional scope][!]: <description>; allowed types: build chore ci docs feat fix perf refactor revert style test";
 const INTERNAL_DEP_RULES: &[(&str, &str)] = &[
     ("splot-core", "splot-tables"),
     ("splot-parallel", ""),
     ("splot-tables", ""),
     ("splot-recon", "splot-core splot-tables"),
     ("splot-decode", "splot-core splot-recon splot-parallel"),
-    ("splot-validate", "splot-core"),
+    ("splot-parser", "splot-core"),
+    ("splot-validate", "splot-core splot-parser"),
     (
         "splot-encode",
         "splot-core splot-parallel splot-recon splot-decode",
     ),
     (
         "splot-cli",
-        "splot-core splot-decode splot-validate splot-encode splot-parallel",
+        "splot-core splot-parser splot-decode splot-validate splot-encode splot-parallel",
     ),
     ("splot-capi", "splot-core splot-decode"),
     ("xtask", ""),
@@ -88,6 +87,12 @@ struct Cli {
 enum CiGroup {
     Checks,
     Tests,
+}
+
+#[derive(clap::Args, Debug)]
+struct CheckFlag {
+    #[arg(long)]
+    check: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -112,18 +117,15 @@ enum Task {
         title: String,
     },
     /// Generate the manifest of shipped build inputs.
-    ReleaseInputs {
-        #[arg(long)]
-        check: bool,
-    },
+    ReleaseInputs(CheckFlag),
     /// Verify every tracked `.rs` file starts with the SPDX license header.
     CheckLicenseHeaders,
-    /// Verify Rust source files stay within file, per-crate LOC, and structural anti-slop budgets.
+    /// Verify Rust file sizes, per-crate LOC against the base revision, and structural anti-slop rules.
     CheckSourceLines {
         #[arg(long, value_name = "REV")]
         base: Option<String>,
     },
-    /// Verify implementation comments stay within the repository comment budget.
+    /// Verify implementation comments do not grow past the base revision.
     CheckCommentDensity,
     /// Verify tracked source comments carry no banned AI-slop phrase.
     CheckAiSlop,
@@ -147,42 +149,18 @@ enum Task {
     CheckFixtures,
     /// Verify duplicate-code stays within tools/dupehound/budget.toml.
     CheckDuplication,
-    /// Verify committed manual markdown stays within the documentation budget.
+    /// Verify manual markdown honors the documentation policy and does not grow past the base revision.
     CheckDocBudget,
     /// Render the implementation matrix (docs/IMPLEMENTATION-MATRIX.toml).
-    FeatureStatus {
-        #[arg(long, value_enum, default_value_t = StatusFormat::Table)]
-        format: StatusFormat,
-        #[arg(long)]
-        category: Option<String>,
-        #[arg(long)]
-        kind: Option<String>,
-        #[arg(long)]
-        output: Option<PathBuf>,
-    },
+    FeatureStatus(feature_status::StatusOptions),
     /// Validate the implementation matrix and fail on drift.
     CheckFeatureStatus,
     /// Summarize implementation coverage from the matrix.
-    SpecCoverage {
-        #[arg(long, value_enum, default_value_t = CoverageFormat::Text)]
-        format: CoverageFormat,
-        #[arg(long)]
-        output: Option<PathBuf>,
-    },
+    SpecCoverage(feature_status::CoverageOptions),
     /// Render the writer coverage matrix.
-    WriterCoverage {
-        #[arg(long, value_enum, default_value_t = CoverageFormat::Text)]
-        format: CoverageFormat,
-        #[arg(long)]
-        output: Option<PathBuf>,
-    },
+    WriterCoverage(feature_status::CoverageOptions),
     /// Render the decoder support matrix.
-    DecoderSupport {
-        #[arg(long, value_enum, default_value_t = DecoderSupportFormat::Markdown)]
-        format: DecoderSupportFormat,
-        #[arg(long)]
-        output: Option<PathBuf>,
-    },
+    DecoderSupport(decoder_support::SupportOptions),
     /// Verify the generated decoder support status render is up to date.
     CheckDecoderSupport,
     /// Decoder-output oracle harness over the committed corpus.
@@ -191,15 +169,9 @@ enum Task {
         cmd: DecoderFixturesCmd,
     },
     /// Generate AV2 § 9 tables into `crates/splot-core/src/tables/`.
-    GenTables {
-        #[arg(long)]
-        check: bool,
-    },
+    GenTables(CheckFlag),
     /// Generate `splot explain` diagnostic registry from docs/DIAGNOSTICS.md.
-    GenExplain {
-        #[arg(long)]
-        check: bool,
-    },
+    GenExplain(CheckFlag),
     /// Validate the committed conformance corpus against its manifest.
     Conformance,
     /// Generate a local HTML coverage report (requires `cargo-llvm-cov`).
@@ -231,7 +203,7 @@ enum DecoderFixturesCmd {
 }
 
 fn main() -> Result<()> {
-    let r = workspace_root;
+    let root = workspace_root()?;
     match Cli::parse().command {
         Task::Ci {
             fast,
@@ -247,60 +219,41 @@ fn main() -> Result<()> {
             "`brew install cargo-deny` or `cargo install cargo-deny`",
         ),
         Task::CheckConventionalCommits { rev_range } => {
-            check_conventional_commits(&r()?, rev_range.as_deref())
+            check_conventional_commits(&root, rev_range.as_deref())
         }
-        Task::ReleaseInputs { check } => release_inputs::run(&r()?, check),
-        Task::CheckLicenseHeaders => check_license_headers(&r()?),
-        Task::CheckSourceLines { base } => source_lines::check_source_lines(&r()?, base.as_deref()),
-        Task::CheckCommentDensity => comment_density::check_comment_density(&r()?),
-        Task::CheckAiSlop => ai_slop::check_ai_slop(&r()?),
-        Task::CheckDependencyDirection => check_dependency_direction(&r()?),
-        Task::CheckConcurrencyPolicy => concurrency_policy::check_concurrency_policy(&r()?),
-        Task::CheckZeroCopyPolicy => zero_copy::check_zero_copy_policy(&r()?),
-        Task::CheckSimdPolicy => simd_policy::check_simd_policy(&r()?),
-        Task::CheckSpecMirror => check_spec_mirror(&r()?),
-        Task::CheckDiagnosticRegistry => diagnostic_registry::check_diagnostic_registry(&r()?),
-        Task::CheckFuzzTargets => check_fuzz_targets(&r()?),
-        Task::SeedFuzzCorpus => seed_fuzz_corpus::run_seed_fuzz_corpus(&r()?),
-        Task::CheckFixtures => fixtures::check_fixtures(&r()?),
-        Task::CheckDuplication => dupehound::check_duplication(&r()?),
-        Task::CheckDocBudget => doc_budget::check_doc_budget(&r()?),
-        Task::FeatureStatus {
-            format,
-            category,
-            kind,
-            output,
-        } => feature_status::run_feature_status(
-            &r()?,
-            format,
-            category.as_deref(),
-            kind.as_deref(),
-            output,
-        ),
-        Task::CheckFeatureStatus => feature_status::run_check_feature_status(&r()?),
-        Task::SpecCoverage { format, output } => {
-            feature_status::run_spec_coverage(&r()?, format, output)
-        }
-        Task::WriterCoverage { format, output } => {
-            feature_status::run_writer_coverage(&r()?, format, output)
-        }
-        Task::DecoderSupport { format, output } => {
-            decoder_support::run_decoder_support(&r()?, format, output)
-        }
-        Task::CheckDecoderSupport => decoder_support::run_check_decoder_support(&r()?),
-        Task::DecoderFixtures {
-            cmd: DecoderFixturesCmd::Verify,
-        } => decoder_fixtures::run_verify(&r()?),
-        Task::DecoderFixtures {
-            cmd: DecoderFixturesCmd::Coverage,
-        } => decoder_fixtures::run_coverage(&r()?),
-        Task::GenTables { check } => gen_tables::run_gen_tables(&r()?, check),
-        Task::GenExplain { check } => explain_registry::run_gen_explain(&r()?, check),
-        Task::Conformance => conformance::run_conformance(&r()?),
-        Task::Perf(opts) => perf::run_perf(&r()?, &opts),
-        Task::EncodePerf(opts) => encode_perf::run_encode_perf(&r()?, &opts),
-        Task::BdRate(opts) => bd_rate::run_bd_rate(&r()?, &opts),
-        Task::CheckBinarySize { artifact } => binary_size::check_binary_size(&r()?, artifact),
+        Task::ReleaseInputs(f) => release_inputs::run(&root, f.check),
+        Task::CheckLicenseHeaders => check_license_headers(&root),
+        Task::CheckSourceLines { base } => source_lines::check_source_lines(&root, base.as_deref()),
+        Task::CheckCommentDensity => comment_density::check_comment_density(&root),
+        Task::CheckAiSlop => ai_slop::check_ai_slop(&root),
+        Task::CheckDependencyDirection => check_dependency_direction(&root),
+        Task::CheckConcurrencyPolicy => concurrency_policy::check_concurrency_policy(&root),
+        Task::CheckZeroCopyPolicy => zero_copy::check_zero_copy_policy(&root),
+        Task::CheckSimdPolicy => simd_policy::check_simd_policy(&root),
+        Task::CheckSpecMirror => check_spec_mirror(&root),
+        Task::CheckDiagnosticRegistry => diagnostic_registry::check_diagnostic_registry(&root),
+        Task::CheckFuzzTargets => check_fuzz_targets(&root),
+        Task::SeedFuzzCorpus => seed_fuzz_corpus::run_seed_fuzz_corpus(&root),
+        Task::CheckFixtures => fixtures::check_fixtures(&root),
+        Task::CheckDuplication => dupehound::check_duplication(&root),
+        Task::CheckDocBudget => doc_budget::check_doc_budget(&root),
+        Task::FeatureStatus(opts) => feature_status::run_feature_status(&root, &opts),
+        Task::CheckFeatureStatus => feature_status::run_check_feature_status(&root),
+        Task::SpecCoverage(opts) => feature_status::run_coverage(&root, &opts, false),
+        Task::WriterCoverage(opts) => feature_status::run_coverage(&root, &opts, true),
+        Task::DecoderSupport(opts) => decoder_support::run_decoder_support(&root, &opts),
+        Task::CheckDecoderSupport => decoder_support::run_check_decoder_support(&root),
+        Task::DecoderFixtures { cmd } => match cmd {
+            DecoderFixturesCmd::Verify => decoder_fixtures::run_verify(&root),
+            DecoderFixturesCmd::Coverage => decoder_fixtures::run_coverage(&root),
+        },
+        Task::GenTables(f) => gen_tables::run_gen_tables(&root, f.check),
+        Task::GenExplain(f) => explain_registry::run_gen_explain(&root, f.check),
+        Task::Conformance => conformance::run_conformance(&root),
+        Task::Perf(opts) => perf::run_perf(&root, &opts),
+        Task::EncodePerf(opts) => encode_perf::run_encode_perf(&root, &opts),
+        Task::BdRate(opts) => bd_rate::run_bd_rate(&root, &opts),
+        Task::CheckBinarySize { artifact } => binary_size::check_binary_size(&root, artifact),
     }
 }
 
@@ -328,30 +281,28 @@ fn run_ci(fast: bool, only: Option<CiGroup>, exclude_tests: &[String]) -> Result
 }
 
 fn run_checks(fast: bool, exclude_tests: &[String]) -> Result<()> {
-    run_cargo_str("fmt --all -- --check")?;
-    run_cargo_str("clippy --workspace --all-targets --all-features --locked -- -D warnings")?;
+    for args in [
+        "fmt --all -- --check",
+        "clippy --workspace --all-targets --all-features --locked -- -D warnings",
+        "clippy --locked -p splot-decode --all-targets -- -D warnings",
+    ] {
+        run_cargo_str(args)?;
+    }
     if !fast {
         if !exclude_tests.iter().any(|p| p == "splot-decode") {
-            let mut args: Vec<String> = "test --locked -p splot-decode --features block-evidence --test block_evidence --test block_chroma_prediction_evidence --test block_transform_evidence"
-                .split_whitespace().map(str::to_owned).collect();
-            for pkg in [
-                "splot-core",
-                "splot-parallel",
-                "splot-recon",
-                "splot-decode",
-            ] {
-                args.extend([
-                    "--config".to_owned(),
-                    format!("profile.dev.package.{pkg}.opt-level=0"),
-                ]);
-            }
-            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            run_cargo(&refs)?;
+            let args: Vec<String> = "test --locked -p splot-decode --features block-evidence --test block_evidence --test block_chroma_prediction_evidence --test block_transform_evidence"
+                .split_whitespace()
+                .map(str::to_owned)
+                .chain(["splot-core", "splot-parallel", "splot-recon", "splot-decode"].into_iter().flat_map(|pkg| {
+                    ["--config".to_owned(), format!("profile.dev.package.{pkg}.opt-level=0")]
+                }))
+                .collect();
+            run_status(cargo_bin(), &[], &args)?;
         }
-        run_program(
-            &cargo_bin(),
+        run_status(
+            cargo_bin(),
             &[("RUSTDOCFLAGS", "-D warnings")],
-            &["doc", "--workspace", "--no-deps", "--locked"],
+            ["doc", "--workspace", "--no-deps", "--locked"],
         )?;
         for (bin, args, hint) in [
             (
@@ -417,34 +368,28 @@ fn check_capi_example(root: &Path, exclude: &[&str]) -> Result<()> {
         root.join("crates/splot-capi"),
         root.join("tests/conformance/vectors/valid/syn-flat-intra-64x64-minimal"),
     );
-    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let tgt = target_profile_dir(root, "debug");
+    let rpath = format!("-Wl,-rpath,{}", tgt.display());
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_owned());
-    let (src, inc, tgt, prg) = (
-        s(&cd.join("examples/decode.c")),
-        s(&cd.join("include")),
-        s(&target_profile_dir(root, "debug")),
-        s(&prog),
-    );
-    run_program(
-        &cc,
+    run_status(
+        cc,
         &[],
-        &[
-            "-std=c11",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            &src,
-            "-I",
-            &inc,
-            "-L",
-            &tgt,
-            "-lsplot_capi",
-            &format!("-Wl,-rpath,{tgt}"),
-            "-o",
-            &prg,
-        ],
+        ws_args(
+            "-std=c11 -Wall -Wextra -Werror",
+            &[
+                cd.join("examples/decode.c").as_os_str(),
+                OsStr::new("-I"),
+                cd.join("include").as_os_str(),
+                OsStr::new("-L"),
+                tgt.as_os_str(),
+                OsStr::new("-lsplot_capi"),
+                OsStr::new(&rpath),
+                OsStr::new("-o"),
+                prog.as_os_str(),
+            ],
+        ),
     )?;
-    run_program(&prg, &[], &[&s(&vec.with_extension("ivf")), &s(&out)])?;
+    run_status(&prog, &[], &[vec.with_extension("ivf"), out.clone()])?;
     let ok = read_bytes(&out)? == read_bytes(&vec.with_extension("raw"))?;
     std::fs::remove_dir_all(&scratch)?;
     if !ok {
@@ -454,43 +399,15 @@ fn check_capi_example(root: &Path, exclude: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn run_program(program: &str, envs: &[(&str, &str)], args: &[&str]) -> Result<()> {
-    let prefix = envs.iter().fold(String::new(), |mut s, (k, v)| {
-        let _ = write!(s, "{k}='{v}' ");
-        s
-    });
-    let display = format!("{prefix}{program} {}", args.join(" "));
-    eprintln!("> {display}");
-    let status = Command::new(program)
-        .args(args)
-        .envs(envs.iter().copied())
-        .status()
-        .with_context(|| format!("failed to spawn `{display}`"))?;
-    if !status.success() {
-        bail!("`{display}` failed with {status}");
-    }
-    Ok(())
-}
 fn run_cargo(args: &[&str]) -> Result<()> {
-    run_program(&cargo_bin(), &[], args)
+    run_status(cargo_bin(), &[], args)
 }
 fn run_cargo_str(args: &str) -> Result<()> {
     run_cargo(&args.split_whitespace().collect::<Vec<_>>())
 }
-pub(crate) fn tool_available(bin: &str) -> bool {
-    tool_ok(bin, &["--version"])
-}
-fn tool_ok(bin: &str, args: &[&str]) -> bool {
-    Command::new(bin)
-        .args(args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
 fn run_if_present(bin: &str, args: &str, hint: &str) -> Result<()> {
     if tool_available(bin) {
-        return run_program(bin, &[], &args.split_whitespace().collect::<Vec<_>>());
+        return run_status(bin, &[], args.split_whitespace());
     }
     eprintln!("ci: `{bin}` not installed; skipping `{bin} {args}`.\n     install: {hint}");
     Ok(())
@@ -525,10 +442,10 @@ fn run_fuzz(time: Option<u64>) -> Result<()> {
     }
     let max_time = format!("-max_total_time={}", time.unwrap_or(30));
     for target in &targets {
-        run_program(
+        run_status(
             "cargo",
             &[],
-            &[
+            [
                 "+nightly",
                 "fuzz",
                 "run",
@@ -551,7 +468,7 @@ pub(crate) fn fuzz_targets(root: &Path) -> Result<Vec<String>> {
         .into_iter()
         .filter_map(|e| {
             let p = e.path();
-            (p.extension().and_then(|x| x.to_str()) == Some("rs"))
+            (p.extension().and_then(OsStr::to_str) == Some("rs"))
                 .then(|| p.file_stem()?.to_str().map(str::to_owned))
                 .flatten()
         })
@@ -617,9 +534,7 @@ fn check_conventional_commits(root: &Path, rev_range: Option<&str>) -> Result<()
             sha.get(..7).unwrap_or(sha)
         );
     }
-    eprintln!(
-        "expected: <type>[optional scope][!]: <description>; allowed types: {CONVENTIONAL_TYPES}"
-    );
+    eprintln!("{CONVENTIONAL_HINT}");
     bail!("{} commit(s) do not use Conventional Commits", bad.len())
 }
 
@@ -628,9 +543,7 @@ fn check_conventional_title(title: &str) -> Result<()> {
         eprintln!("check-conventional-title: ok");
         return Ok(());
     }
-    eprintln!(
-        "non-conventional PR title: {title}\nexpected: <type>[optional scope][!]: <description>; allowed types: {CONVENTIONAL_TYPES}"
-    );
+    eprintln!("non-conventional PR title: {title}\n{CONVENTIONAL_HINT}");
     bail!("PR title does not use Conventional Commits")
 }
 
@@ -646,22 +559,22 @@ fn git_commit_subjects(
             bail!("revision range must not start with `-`");
         }
     }
-    let args: Vec<&str> = match rev_range {
-        Some(range) => vec!["log", "--format=%H%x09%P%x09%s", range],
-        None => vec!["log", "-1", "--format=%H%x09%P%x09%s"],
-    };
+    let args = rev_range.map_or_else(
+        || vec!["log", "-1", "--format=%H%x09%P%x09%s"],
+        |range| vec!["log", "--format=%H%x09%P%x09%s", range],
+    );
     parse_commit_subjects(&run_git(root, &args)?)
 }
 
 fn parse_commit_subjects(output: &str) -> Result<(Vec<(String, String)>, usize)> {
     let (mut commits, mut raw_count) = (Vec::new(), 0);
     for line in output.lines().filter(|l| !l.is_empty()) {
-        let Some((sha, rest)) = line.split_once('\t') else {
-            bail!("git log missing tab: {line}")
-        };
-        let Some((parents, subject)) = rest.split_once('\t') else {
-            bail!("git log missing parents: {line}")
-        };
+        let (sha, rest) = line
+            .split_once('\t')
+            .with_context(|| format!("git log missing tab: {line}"))?;
+        let (parents, subject) = rest
+            .split_once('\t')
+            .with_context(|| format!("git log missing parents: {line}"))?;
         raw_count += 1;
         if !(parents.split_whitespace().count() >= 2 && subject.starts_with("Merge ")) {
             commits.push((sha.to_owned(), subject.to_owned()));
@@ -688,7 +601,7 @@ fn is_conventional_commit_subject(subject: &str) -> bool {
         None if !ts.is_empty() && !ts.contains(')') => (ts, None),
         None => return false,
     };
-    CONVENTIONAL_TYPES.split(' ').any(|t| t == ty)
+    has_word(CONVENTIONAL_TYPES, ty)
         && scope.is_none_or(|s| {
             s.chars().all(|c| {
                 c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '/' | '.')
@@ -708,11 +621,10 @@ fn check_license_headers(root: &Path) -> Result<()> {
     let mut offenders = Vec::new();
     for path in collect_files(root, &["rs"])? {
         let text = read_text(&path)?;
-        let mut lines = text.lines();
-        if lines.next().map(str::trim_end) != Some(SPDX_LINE)
+        let mut lines = text.lines().map(str::trim_end);
+        if lines.next() != Some(SPDX_LINE)
             || !lines
                 .next()
-                .map(str::trim_end)
                 .is_some_and(|l| l.starts_with(SPDX_COPYRIGHT_PREFIX))
         {
             offenders.push(path.display().to_string());
@@ -797,14 +709,14 @@ fn verify_spec_mirror_dir(
     let sum_path = dir.join("CHECKSUMS");
     let manifest = read_text(&sum_path)?;
     let mut expected = HashMap::new();
-    for (i, line) in manifest.lines().enumerate() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Some((h, r)) = line.split_once("  ") else {
-            bail!("{}: malformed line {}", sum_path.display(), i + 1)
+    for (i, line) in manifest
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| !l.trim().is_empty())
+    {
+        let Some((h, r)) = line.split_once("  ").map(|(a, b)| (a.trim(), b.trim())) else {
+            bail!("{}: malformed line {}", sum_path.display(), i + 1);
         };
-        let (h, r) = (h.trim(), r.trim());
         if h.len() != 64 || r.is_empty() {
             bail!("{}: malformed line {}", sum_path.display(), i + 1);
         }
@@ -855,12 +767,10 @@ fn verify_spec_mirror_dir(
 
 fn check_dependency_direction(root: &Path) -> Result<()> {
     let mut violations = Vec::new();
-    for krate in concurrency_policy::collect_crate_manifest_info(root)? {
+    for krate in collect_crate_manifest_info(root)? {
         let permitted = allowed_internal_deps(&krate.name).unwrap_or("");
         for dep in krate.direct_deps {
-            if allowed_internal_deps(&dep).is_some()
-                && !permitted.split_whitespace().any(|d| d == dep)
-            {
+            if allowed_internal_deps(&dep).is_some() && !has_word(permitted, &dep) {
                 violations.push(format!(
                     "{} must not depend on internal crate {dep}",
                     krate.name

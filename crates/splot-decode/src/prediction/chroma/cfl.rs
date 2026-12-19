@@ -20,11 +20,12 @@ use super::cfl_luma::{
     cfl_predict_u16, luma_420, luma_token_for,
 };
 use crate::bitstream::tile_payload::{
-    CflMultiDirection, CflParams, CoeffBlock, GeneralIntraResidualError,
-    add_general_intra_coeff_block_residual_in_place_with,
+    BlockTarget, CflMultiDirection, CflParams, CoeffBlock, GeneralIntraResidualError,
 };
 use crate::pipeline::general_intra::GeneralIntraReconScratch;
-use crate::pipeline::reconstruct::{IntraTarget, commit_intra_prediction, predict_intra_in_frame};
+use crate::pipeline::reconstruct::{
+    add_residual_if_nonzero, commit_intra_prediction, predict_intra_in_frame,
+};
 use crate::tile::block_context::NeighbourAvailability;
 
 const MI_SIZE: usize = 4;
@@ -79,21 +80,14 @@ pred_fns! {
     fn ensure_len[T: Default + Copy](buf: &mut Vec<T>, len: usize) => { if buf.len() < len { buf.resize(len, T::default()); } };
 
     #[expect(clippy::too_many_arguments)]
-    pub(crate) fn reconstruct_general_intra_chroma_cfl_block_into[T: ReconSample](backend: SimdBackend, scratch: &mut GeneralIntraReconScratch<T>, workspace: &mut CurrentFrameWorkspace<T>, block: CoeffBlock<'_>, plane_id: PlaneId, x: usize, y: usize, log2_width: u32, log2_height: u32, qindex: u32, cfl_params: CflParams, cfl_ds_filter_index: u8, sb_mib: usize, neighbours: NeighbourAvailability, bit_depth: BitDepth) -> Res<()> => {
+    pub(crate) fn reconstruct_general_intra_chroma_cfl_into[T: ReconSample](backend: SimdBackend, scratch: &mut GeneralIntraReconScratch<T>, workspace: &mut CurrentFrameWorkspace<T>, blocks: &[(PlaneId, CoeffBlock<'_>)], x: usize, y: usize, log2_width: u32, log2_height: u32, qindex: u32, cfl_params: CflParams, cfl_ds_filter_index: u8, sb_mib: usize, neighbours: NeighbourAvailability, bit_depth: BitDepth) -> Res<()> => {
         let geometry = CflBlock::new(x, y, log2_width, log2_height, qindex, sb_mib, bit_depth)?;
-        reconstruct_cfl_planes(backend, scratch, workspace, &[(plane_id, block, neighbours)], geometry, cfl_params, cfl_ds_filter_index)
-    };
-
-    #[expect(clippy::too_many_arguments)]
-    pub(crate) fn reconstruct_general_intra_chroma_cfl_pair_into[T: ReconSample](backend: SimdBackend, scratch: &mut GeneralIntraReconScratch<T>, workspace: &mut CurrentFrameWorkspace<T>, u_block: CoeffBlock<'_>, v_block: CoeffBlock<'_>, x: usize, y: usize, log2_width: u32, log2_height: u32, qindex: u32, cfl_params: CflParams, cfl_ds_filter_index: u8, sb_mib: usize, u_neighbours: NeighbourAvailability, v_neighbours: NeighbourAvailability, bit_depth: BitDepth) -> Res<()> => {
-        let geometry = CflBlock::new(x, y, log2_width, log2_height, qindex, sb_mib, bit_depth)?;
-        let (u, v) = ((PlaneId::U, u_block, u_neighbours), (PlaneId::V, v_block, v_neighbours));
-        let mut run = |ps: &[CflPlane<'_>]| reconstruct_cfl_planes(backend, scratch, workspace, ps, geometry, cfl_params, cfl_ds_filter_index);
-        if matches!(cfl_params, CflParams::Multi { .. }) && u_neighbours != v_neighbours {
-            run(&[u])?;
-            return run(&[v]);
+        let mut run = |planes: &[CflPlane<'_>]| reconstruct_cfl_planes(backend, scratch, workspace, planes, geometry, cfl_params, cfl_ds_filter_index);
+        match *blocks {
+            [(plane_id, block)] => run(&[(plane_id, block, neighbours)]),
+            [(u_id, u), (v_id, v)] => run(&[(u_id, u, neighbours), (v_id, v, neighbours)]),
+            _ => Err(err("CfL plane count")),
         }
-        run(&[u, v])
     };
 
     fn reconstruct_cfl_planes[T: ReconSample](backend: SimdBackend, scratch: &mut GeneralIntraReconScratch<T>, workspace: &mut CurrentFrameWorkspace<T>, planes: &[CflPlane<'_>], block: CflBlock, cfl_params: CflParams, cfl_ds_filter_index: u8) -> Res<()> => {
@@ -134,7 +128,7 @@ pred_fns! {
                     .then_some(()).ok_or(MHCCP_GEOMETRY)
             })?;
             if predicted.is_some() {
-                for (pid, coeffs, _) in [u, v] { block.add_residual(backend, workspace, pid, coeffs)?; }
+                for (pid, coeffs, _) in [u, v] { add_residual_if_nonzero(backend, workspace, coeffs, block.target(pid))?; }
                 return Ok(());
             }
         }
@@ -308,16 +302,9 @@ impl CflBlock {
             Ok(Self { x, y, width: size.width(), height: size.height(), size, qindex, sb_mib, bit_depth })
         };
 
-        fn target(self, plane_id: PlaneId) -> IntraTarget => IntraTarget {
+        fn target(self, plane_id: PlaneId) -> BlockTarget => BlockTarget {
             plane_id, x: self.x, y: self.y, size: self.size, qindex: self.qindex,
-            use_tcq: false, luma_context: None, dpcm: None, bit_depth: self.bit_depth,
-        };
-
-        fn add_residual[T: ReconSample](self, backend: SimdBackend, workspace: &mut CurrentFrameWorkspace<T>, plane_id: PlaneId, coeffs: CoeffBlock<'_>) -> Res<()> => {
-            if coeffs.eob != 0 {
-                add_general_intra_coeff_block_residual_in_place_with(backend, workspace, coeffs, plane_id, self.x, self.y, self.size, self.qindex, false, None, None, self.bit_depth)?;
-            }
-            Ok(())
+            use_tcq: false, use_ddt: false, luma_context: None, dpcm: None, bit_depth: self.bit_depth,
         };
     }
 }
@@ -361,7 +348,7 @@ impl LinearCfl<'_> {
                 cfl_predict_pair(backend, models, self.luma, width, [uf.target(), vf.target()])
             })?;
             if predicted.is_none() { return Ok(false); }
-            for (pid, coeffs, _) in [u, v] { self.block.add_residual(backend, workspace, pid, coeffs)?; }
+            for (pid, coeffs, _) in [u, v] { add_residual_if_nonzero(backend, workspace, coeffs, self.block.target(pid))?; }
             Ok(true)
         };
 
@@ -374,7 +361,7 @@ impl LinearCfl<'_> {
                     let (out, stride) = frame.target();
                     cfl_predict_block(backend, model, self.luma, width, out, stride)
                 })?;
-                if predicted.is_some() { return self.block.add_residual(backend, workspace, plane_id, coeffs); }
+                if predicted.is_some() { return add_residual_if_nonzero(backend, workspace, coeffs, self.block.target(plane_id)); }
             }
             let chroma = PlaneSamples::of(workspace, plane_id)?;
             let model = self.model(plane_id, self.edges.plane_chroma_model(backend, &chroma, self.block, neighbours, self.cfl_params == CflParams::DerivedAlpha)?);

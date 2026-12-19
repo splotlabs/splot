@@ -72,6 +72,28 @@ def release_notes(changelog, version):
     return "## " + matches[0]
 
 
+def check_parser_bootstrap(sha, package):
+    # With git_only disabled for initial tag lookup, release-plz skips the parser
+    # only if Cargo forbids registry publication.
+    require(
+        package.keys() == {"name", "git_only"}
+        and package["name"] == "splot-parser"
+        and package["git_only"] is False,
+        "Keep git_only enabled for each package.",
+    )
+    root = tomllib.loads(git("show", f"{sha}:Cargo.toml"))["workspace"]
+    parser = tomllib.loads(git("show", f"{sha}:crates/splot-parser/Cargo.toml"))["package"]
+    require(
+        root["package"]["version"] == "0.10.0"
+        and "crates/splot-parser" in root["members"]
+        and root["package"].get("publish") is False
+        and parser["name"] == "splot-parser"
+        and parser.get("publish") == {"workspace": True}
+        and parser.get("version") == {"workspace": True},
+        "The v0.10.0 parser must inherit the workspace version and publish = false.",
+    )
+
+
 def check_release_config(sha):
     config = tomllib.loads(git("show", f"{sha}:release-plz.toml"))
     workspace = config["workspace"]
@@ -86,9 +108,11 @@ def check_release_config(sha):
     tagged = []
     for package in config.get("package", []):
         require(
-            package.get("git_release_enable", False) is False and package.get("git_only", True) is True,
+            package.get("git_release_enable", False) is False,
             "Disable package GitHub Releases in release-plz.",
         )
+        if package.get("git_only", True) is not True:
+            check_parser_bootstrap(sha, package)
         if package.get("git_tag_enable"):
             require(
                 package.get("git_tag_name", workspace["git_tag_name"]) == workspace["git_tag_name"],
@@ -114,9 +138,11 @@ def find_candidate():
             and pr["merged_at"]
         )
 
-    if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
+    manual = os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
+    create = not manual or os.environ.get("CREATE_MISSING_TAG") == "true"
+    if manual:
         require(re.fullmatch(r"[1-9][0-9]*", pr_number), "Enter the merged release PR number.")
-        require(re.fullmatch(f"v{VERSION}", requested_tag), "Enter the existing stable tag.")
+        require(re.fullmatch(f"v{VERSION}", requested_tag), "Enter a stable tag.")
         pr = api(f"pulls/{pr_number}")
         require(is_release_pr(pr), "Select a merged release PR from the configured App.")
         sha = pr["merge_commit_sha"]
@@ -168,7 +194,11 @@ def find_candidate():
     tag = f"v{version}"
     if requested_tag:
         require(requested_tag == tag, "The tag does not match the merged product version.")
-        check_tag(tag, sha)
+        if create:
+            require(version_at("origin/main") == version, "Recover only the current product version.")
+            check_missing_tag(tag)
+        else:
+            check_tag(tag, sha)
     check_release_config(sha)
 
     reviewed = api(f"contents/CHANGELOG.md?ref={head}")
@@ -177,9 +207,10 @@ def find_candidate():
         release_notes(git("show", f"{sha}:CHANGELOG.md"), version) == reviewed_notes,
         "The merged release notes differ from the notes in the release PR.",
     )
-    if requested_tag and verify_public_release(tag, sha, pr["number"]):
+    if not create and verify_public_release(tag, sha, pr["number"]):
         return
     check_ci(sha, pr, wait=True)
+    output("create_tag", "true" if create else "false")
     for key, value in {"sha": sha, "tag": tag, "version": version, "pr": pr["number"]}.items():
         output(key, value)
 
@@ -234,8 +265,17 @@ def tags():
     }
 
 
-def check_tag(tag, sha):
-    require(tags().get(tag) == sha, f"Tag {tag} must resolve to {sha}.")
+def check_tag(tag, sha, *, just_created=False):
+    # GitHub can acknowledge tag creation before its tag list includes the new ref.
+    for attempt in range(6 if just_created else 1):
+        if attempt:
+            print(f"Wait for GitHub to list {tag}.", flush=True)
+            time.sleep(10)
+        targets = tags()
+        if tag in targets:
+            require(targets[tag] == sha, f"Tag {tag} resolves to {targets[tag]}. Expected {sha}.")
+            return
+    raise SystemExit(f"GitHub did not list {tag}. It must resolve to {sha}. Check the tag before recovery.")
 
 
 def version_key(version):
@@ -278,18 +318,29 @@ def check_order(tag, existing_releases, *, preparing=False):
     return True
 
 
+def check_missing_tag(tag):
+    require(tag not in tags(), f"Tag {tag} already exists. Use the manual recovery workflow.")
+    existing = releases()
+    require(find_release(tag, existing) is None, f"A GitHub Release already exists for {tag}.")
+    return existing
+
+
 def create_tag(tag, sha):
-    if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch":
+    if os.environ["CREATE_TAG"] != "true":
         check_tag(tag, sha)
         return
-    require(git("rev-parse", "HEAD") == sha, "Check out the verified merge SHA.")
-    require(tag not in tags(), f"Tag {tag} already exists. Use the manual recovery workflow.")
-    check_order(tag, releases())
+    manual = os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch"
+    directory = "tag-source" if manual else "."
+    require(git("-C", directory, "rev-parse", "HEAD") == sha, "Check out the verified merge SHA.")
+    if manual:
+        require(version_at("origin/main") == tag[1:], "Recover only the current product version.")
+    check_order(tag, check_missing_tag(tag))
     result = subprocess.check_output(
         [
             os.environ["RELEASE_PLZ"], "release", "--repo-url",
             f"https://github.com/{repo()}", "-o", "json",
         ],
+        cwd=directory,
         text=True,
     )
     entries = (json.loads(result) or {}).get("releases", []) if result.strip() else []
@@ -302,7 +353,7 @@ def create_tag(tag, sha):
         all(entry["tag"] == tag and entry["version"] == tag[1:] for entry in entries),
         "The release-plz output contains a different product tag or version.",
     )
-    check_tag(tag, sha)
+    check_tag(tag, sha, just_created=True)
 
 
 def archive_names():
@@ -515,9 +566,11 @@ def publish(tag, sha, pr_number, directory):
         body = asset_record(identity, expected)
         release = api(
             "releases", "--method", "POST", "-f", f"tag_name={tag}",
-            "-f", f"target_commitish={sha}", "-f", f"name={tag}", "-f", f"body={body}",
+            "-f", f"name={tag}", "-f", f"body={body}",
             "-F", "draft=true", "-F", "prerelease=false", "-f", "make_latest=false",
         )
+        require(release["tag_name"] == tag and release["draft"], f"Check the draft for {tag}.")
+        check_tag(tag, sha)
     else:
         require(release["draft"], f"Verify the public release for {tag} with manual recovery.")
         expected = recorded_assets(tag, identity, release)

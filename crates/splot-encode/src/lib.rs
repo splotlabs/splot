@@ -34,12 +34,14 @@ pub mod cancel;
 mod cfl_filter;
 #[doc(hidden)]
 pub mod cli_driver;
+mod coded_state;
 pub mod config;
 pub mod content;
 pub mod encoder;
 #[doc(hidden)]
 pub mod encoder_syntax;
 pub mod error;
+pub mod extraction;
 pub mod frame;
 mod global_motion;
 mod global_motion_search;
@@ -93,7 +95,7 @@ pub use content::{
     ChromaSamplePosition, ContentDescription, ContentLightLevel, FrameHash, FrameMetadata,
     KeyFrameMetadata, MasteringDisplay,
 };
-pub use encoder::{Encoder, Packet, StatsSink};
+pub use encoder::{Encoder, Packet, PacketDelay, StatsSink};
 pub use error::{Error, Result};
 pub use frame::SourceFrame;
 pub use mux::{MuxOptions, MuxStream, mux_streams};

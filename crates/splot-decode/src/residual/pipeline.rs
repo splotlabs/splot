@@ -6,10 +6,9 @@
 use splot_recon::{DpcmDirection, IntraSmoothMode, PlaneId};
 
 use crate::bitstream::tile_payload::{CflParams, LumaPalette, SupportedChromaMode};
-use crate::tile::block_context::{BlockRect, TxShape};
+use crate::tile::block_context::TxShape;
 
 mod chroma_pair;
-pub use chroma_pair::reconstruct_chroma_pair_or_planes;
 mod palette;
 pub use palette::palette_color_index_context;
 mod plan;
@@ -22,10 +21,10 @@ use crate::bitstream::tile_payload::{
 };
 pub use plan::{MAX_RESIDUAL_PLANES, ResidualPlanInput};
 pub(crate) use plane_execution::{
-    ParsedGeneralIntraResidual, ResidualParseError, ResidualPlaneArena, tx_size_log2,
+    LeafResidualFacts, ResidualParseError, ResidualPlaneArena, tx_size_log2,
 };
 #[cfg(test)]
-use plane_execution::{ParsedResidualPlane, ParsedResidualPlaneKind, ParsedTransformUnit};
+use plane_execution::{ParsedResidualPlane, ParsedResidualPlaneKind};
 pub use reconstruct_dispatch::ReconStep;
 #[cfg(test)]
 use splot_core::tables::conversion::TX_WIDTH_LOG2;
@@ -43,10 +42,10 @@ pub_structs! {
     }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct ResidualPlanePlan {
-        pub plane_id: PlaneId, pub rect: BlockRect, pub tx_size: u8, pub x: u32, pub y: u32,
-        pub tx: TxShape, pub residual_width4: u16, pub residual_height4: u16,
+        pub plane_id: PlaneId, pub tx_size: u8, pub x: u16, pub y: u16,
+        pub tx: TxShape, pub residual: TxShape,
         fsc_mode: bool, txb_skip_fsc_mode: bool, zero_corners: bool, defer_reconstruction: bool,
-        tx_partitioned: bool, reconstruction_tx_type: Option<u8>, reconstruction: ResidualReconstructionPlan,
+        tx_partitioned: bool, force_idtx: bool, reconstruction: ResidualReconstructionPlan,
     }
     /// Deblock metadata recorder for residual reconstruction.
     pub struct DeblockRecorder<'a> {
@@ -109,11 +108,11 @@ impl DeblockRecorder<'_> {
             if !self.needs.any() { return; }
             let luma = crate::filters::deblock::DeblockBlock {
                 r: r as u16, c: c as u16, n4w: n4w as u8, n4h: n4h as u8, tx: luma_tx as u8,
-                skip: false, lossless: self.lossless, qindex: self.qindex,
-                prediction: crate::filters::deblock::DeblockPredictionUnit::new(self.block_r, self.block_c, luma_tx),
+                flags: crate::filters::deblock::DeblockBlock::flags(Some(eob == 0), self.lossless), qindex: self.qindex,
+                prediction: crate::filters::deblock::DeblockPredictionUnit::new(self.block_r, self.block_c),
                 sub_pu_size: None,
             };
-            self.needs.record_luma(self.blocks, self.tx_skip_records, luma, eob);
+            self.needs.record_luma(self.blocks, self.tx_skip_records, luma);
         };
     }
 }

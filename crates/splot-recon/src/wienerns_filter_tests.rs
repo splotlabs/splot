@@ -163,10 +163,20 @@ fn check_luma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
         [0; WIENER_NS_LUMA_COEFFS],
     ];
     let mut scratch = WienerNsLumaScratch::default();
-    for (width, height) in [(1, 1), (4, 4), (7, 5), (16, 8), (33, 12)] {
+    for (width, height) in [(1, 1), (4, 4), (7, 5), (16, 8), (32, 4), (33, 12)] {
+        let mut coeffs = coeffs;
+        if width == 32 {
+            coeffs[0][14..].fill(0);
+        }
         let (pw, ph, stride) = (width + 2 * R, height + 2 * R, width + 3);
         let cells: Vec<u8> = (0..width.div_ceil(4) * height.div_ceil(4))
-            .map(|idx| (idx % 3) as u8)
+            .map(|idx| {
+                if width == 32 {
+                    [0, 2, 0, 2, 0, 2, 0, 1][idx]
+                } else {
+                    (idx % 3) as u8
+                }
+            })
             .collect();
         for kind in 0..4u8 {
             let buf = pattern_plane::<T>(

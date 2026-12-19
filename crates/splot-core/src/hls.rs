@@ -168,12 +168,11 @@ pub(crate) fn parse_msdo_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
 ) -> Result<MultistreamDecoderOperation> {
     sr.in_struct("multistream_decoder_operation_obu", Some("5.6"), |sr| {
-        let num_streams_minus_2 = sr.read_bits_u8("num_streams_minus_2", 3)?;
-        let multistream_profile_idc =
-            ProfileIdc::from_bits(sr.read_bits_u8("multistream_profile_idc", 5)?);
-        let multistream_level_idx = sr.read_bits_u8("multistream_level_idx", 5)?;
-        let multistream_tier = sr.read_bits_u8("multistream_tier", 1)?;
-        let multistream_even_allocation_flag = sr.read_flag("multistream_even_allocation_flag")?;
+        sr_lets! { sr;
+            u8(3) num_streams_minus_2, u8(5) p_idc = "multistream_profile_idc",
+            u8(5) multistream_level_idx, u8(1) multistream_tier,
+            flag multistream_even_allocation_flag,
+        }
         let multistream_large_picture_idc = sr.read_opt_bits_u8(
             !multistream_even_allocation_flag,
             "multistream_large_picture_idc",
@@ -184,18 +183,22 @@ pub(crate) fn parse_msdo_with_reader<O: SyntaxObserver>(
         let count = usize::from(num_streams_minus_2) + 2;
         for (i, entry) in sub_streams.iter_mut().take(count).enumerate() {
             *entry = sr.in_loop_item("i", i, |sr| {
+                sr_lets! { sr;
+                    u8(5) sub_xlayer_id, u8(5) sub_stream_max_profile,
+                    u8(5) sub_stream_max_level, u8(1) sub_stream_max_tier,
+                }
                 Ok(SubStreamConfig {
-                    sub_xlayer_id: sr.read_bits_u8("sub_xlayer_id", 5)?,
-                    sub_stream_max_profile: sr.read_bits_u8("sub_stream_max_profile", 5)?,
-                    sub_stream_max_level: sr.read_bits_u8("sub_stream_max_level", 5)?,
-                    sub_stream_max_tier: sr.read_bits_u8("sub_stream_max_tier", 1)?,
+                    sub_xlayer_id,
+                    sub_stream_max_profile,
+                    sub_stream_max_level,
+                    sub_stream_max_tier,
                 })
             })?;
         }
         let multistream_doh_constraint_flag = sr.read_flag("multistream_doh_constraint_flag")?;
         Ok(MultistreamDecoderOperation {
             num_streams_minus_2,
-            multistream_profile_idc,
+            multistream_profile_idc: ProfileIdc::from_bits(p_idc),
             multistream_level_idx,
             multistream_tier,
             multistream_even_allocation_flag,
@@ -210,12 +213,10 @@ pub(crate) fn parse_multi_frame_header_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
 ) -> Result<MultiFrameHeader> {
     sr.in_struct("multi_frame_header_obu", Some("5.7"), |sr| {
-        let mfh_seq_header_id = sr.read_uvlc("mfh_seq_header_id")?;
-        let mfh_id_minus_1 = sr.read_uvlc("mfh_id_minus_1")?;
-        let mfh_frame_size_present_flag = sr.read_flag("mfh_frame_size_present_flag")?;
-        let mfh_frame_size = if mfh_frame_size_present_flag {
-            let width_bits = sr.read_bits_u8("mfh_frame_width_bits_minus_1", 4)? + 1;
-            let height_bits = sr.read_bits_u8("mfh_frame_height_bits_minus_1", 4)? + 1;
+        sr_lets! { sr; uvlc mfh_seq_header_id, uvlc mfh_id_minus_1, flag sz_present = "mfh_frame_size_present_flag", }
+        let mfh_frame_size = if sz_present {
+            sr_lets! { sr; u8(4) wb = "mfh_frame_width_bits_minus_1", u8(4) hb = "mfh_frame_height_bits_minus_1", }
+            let (width_bits, height_bits) = (wb + 1, hb + 1);
             Some(MfhFrameSize {
                 width_bits,
                 height_bits,
@@ -249,10 +250,12 @@ pub(crate) fn parse_multi_frame_header_with_reader<O: SyntaxObserver>(
         let mfh_seg_info_present_flag = sr.read_flag("mfh_seg_info_present_flag")?;
         let (mfh_ext_seg_flag, mfh_allow_seg_info_change, segment_info) =
             if mfh_seg_info_present_flag {
-                let ext = sr.read_flag("mfh_ext_seg_flag")?;
-                let allow = sr.read_flag("mfh_allow_seg_info_change")?;
-                let info = parse_seg_info_with_reader(sr, if ext { 16 } else { 8 })?;
-                (Some(ext), Some(allow), Some(info))
+                sr_lets! { sr; flag ext = "mfh_ext_seg_flag", flag allow = "mfh_allow_seg_info_change", }
+                (
+                    Some(ext),
+                    Some(allow),
+                    Some(parse_seg_info_with_reader(sr, if ext { 16 } else { 8 })?),
+                )
             } else {
                 sr.absents(
                     "!mfh_seg_info_present_flag",

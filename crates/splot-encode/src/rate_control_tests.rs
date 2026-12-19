@@ -406,6 +406,7 @@ fn avm_decodes_rate_controlled_streams_like_splot() {
 fn stats(frame_index: u64, qp: u16, bits: u64) -> FrameStats {
     FrameStats {
         frame_index,
+        display_index: frame_index,
         pts: frame_index,
         qp,
         bits,
@@ -706,11 +707,12 @@ fn underflows(units: &[Vec<u8>], kbps: u64, (buffer_ms, initial_ms): (u64, u64))
     late
 }
 
-/// A cap above every unit codes the CRF stream byte for byte, with no frame
-/// coded twice.
+/// A cap above every unit codes the CRF stream of the same pyramid byte for
+/// byte, with no frame coded twice.
 #[test]
 fn capped_crf_with_a_loose_cap_is_the_crf_stream() {
-    let plain = encode(RateControlMode::Crf { crf: 20 }, false);
+    let pyramid = [("reference_layers", "255")];
+    let plain = encode_overriding(RateControlMode::Crf { crf: 20 }, false, &pyramid);
     let loose = encode(capped(20, MAX_BITRATE_KBPS, (1000, 500)), false);
     assert_eq!(loose.units, plain.units);
     assert_eq!((plain.recodes, loose.recodes), (0, 0));
