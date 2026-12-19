@@ -329,6 +329,7 @@ def_fns! {
         be: splot_core::simd::SimdBackend, stage: WalkStage<T>, erase: fn(RefFrameSlot<T>) -> PipelineFrameSlot,
         rows: Option<&super::frame_tasks::DecoderRowScheduler>, pools: &mut RowPools, ring: &mut InflightRing,
         frames: &mut super::FrameStore, fidx: usize,
+        #[cfg(feature = "block-evidence")] timer: Option<crate::block_evidence::timing::FrameTimer>,
     ) -> Result<PipelineFrameSlot> => {
         let mut walked = match stage {
             WalkStage::Complete(frame) => {
@@ -342,7 +343,7 @@ def_fns! {
         };
         let ws = walked.take_workspace().ok_or(DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
         let (slot, pending) = reserve_slot(walked.info(), true, Some(ws), erase, ring, frames, fidx)?;
-        pools.push_finish(be, rows, pending, walked);
+        pools.push_finish(be, rows, pending, walked, #[cfg(feature = "block-evidence")] timer);
         Ok(slot)
     };
     pub(crate) fn reserve_pending_slot[T: SpareFramePlanes](

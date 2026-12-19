@@ -313,6 +313,11 @@ def_fns! {
             );
             #[cfg(feature = "block-evidence")]
             if let Some(evidence) = &session.block_evidence { evidence.finish(result.is_ok()); }
+            #[cfg(feature = "block-evidence")]
+            if let Some(recorder) = session.observer.as_ref().and_then(|obs| obs.timing()) {
+                let state = shared.state.lock();
+                recorder.stop(result.is_ok() && state.draining && !state.closing && !state.flushing);
+            }
             if !shared.park(result) { break; }
         }
     };
@@ -328,6 +333,17 @@ impl Decoder {
         "Takes the next picture in display order, waiting for held units.\n\n# Errors\nReturns the session error, then [`DecoderStateError::Failed`]." fn wait_picture(&mut self) -> Result<Option<Picture>> => self.poll_picture(true);
     }
     def_fns! {
+        /// Records the first session's coded frame tasks with a monotonic wall clock.
+        /// The event limit bounds storage. Use unique input tokens to identify frames.
+        ///
+        /// # Errors
+        /// Returns decoder setup errors or a storage reservation error.
+        #[cfg(feature = "block-evidence")]
+        pub fn new_with_stage_timing(settings: DecoderSettings, max_events: usize) -> Result<(Self, crate::block_evidence::StageTimingCapture)> => {
+            let (capture, observer) = crate::block_evidence::StageTimingCapture::new(max_events)?;
+            let decoder = Self::open_std(&settings, crate::ExternalAtlases::default(), Some(observer))?;
+            Ok((decoder, capture))
+        };
         /// Opens a decoder with a bounded capture for partitions and coding blocks.
         ///
         /// # Errors
