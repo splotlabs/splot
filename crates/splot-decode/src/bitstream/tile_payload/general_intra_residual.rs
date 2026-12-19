@@ -526,6 +526,12 @@ impl<'a> CoeffBlock<'a> {
         fn dense_len(self) -> usize => self.quant.len().saturating_add(usize::from(self.zero_tail));
     }
 }
+impl CoeffBlock<'static> {
+    pub(crate) const EMPTY: Self = Self {
+        block: &LumaCoeffBlock::empty(0, false),
+        quant: &[],
+    };
+}
 impl Deref for CoeffBlock<'_> {
     type Target = LumaCoeffBlock;
     fn deref(&self) -> &Self::Target {

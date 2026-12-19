@@ -132,14 +132,12 @@ fn general_intra_mode_residual_and_palette_error_taxonomy() {
     }
     for source in [
         Tcs::EmptyTileDimensions { mi_rows: 0, mi_cols: 1 },
-        Tcs::InvalidAdjustedTransformExtent { axis: "width", value: 0 },
         Tcs::ArithmeticOverflow { operation: "test", left: usize::MAX, right: 1 },
         Tcs::InvalidPlane { plane: 3 },
         Tcs::InvalidDcCategory { dc_category: 3 },
         Tcs::EmptyContextRange { axis: "columns" },
         Tcs::CoordinateOverflow { coordinate: "above", base: 1, offset: usize::MAX },
         Tcs::ContextRangeOutOfBounds { context: "above", start: 2, end: 3, len: 2 },
-        Tcs::TransformCoordinateOutOfBounds { row: 4, col: 0, height: 4, width: 4 },
         Tcs::InvalidSubsampling { axis: "x", value: 2 },
     ] {
         assert_header_state(&general_intra_residual_error(R::CoeffContextState { source }, off), &H::InvalidGeneralIntraCoefficientContextState);

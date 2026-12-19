@@ -80,40 +80,7 @@ fn block_state_and_tile_coeff_context_invariants() {
         (1, 1, [4, 0, 0, 4, 4, 4], [2, 0, 0, 2, 2, 2]),
         (1, 0, [4, 4, 0, 0, 0, 0], [2, 2, 0, 0, 0, 0]),
     ];
-    let mut blk = TransformCoeffBlockState::new(4, 3).unwrap();
-    let (stride, pad_len) = (
-        blk.level_stride(),
-        blk.level_stride() * (3 + LEVEL_GRID_PAD),
-    );
-    eqs! { (blk.width(), blk.height(), stride) => (4, 3, LEVEL_STRIDE); blk.quant_sign() => vec![0; pad_len].as_slice(); }
-    ok! { blk.level().iter().all(|&l| l == 0); blk.quant_sign.is_empty(); }
-    blk.set_level(2, 1, 7).unwrap();
-    blk.set_quant_sign(2, 1, -1).unwrap();
-    eqs! {
-        (blk.level_at(2, 1).unwrap(), blk.quant_sign_at(2, 1).unwrap()) => (7, -1);
-        (blk.level()[2 * stride + 1], blk.quant_sign()[2 * stride + 1]) => (7, -1);
-    }
-    assert!(!blk.quant_sign.is_empty());
-
-    let mut lg = TransformCoeffBlockState::new(32, 32).unwrap();
-    lg.set_level(31, 31, 5).unwrap();
-    drop(lg);
-    ok! { TransformCoeffBlockState::new(4, 4).unwrap().level().iter().all(|&l| l == 0); }
-
-    let mut fsc = TransformCoeffBlockState::new(4, 3).unwrap();
-    fsc.quant_sign.reserve(pad_len);
-    let ptr = fsc.quant_sign.as_ptr();
-    fsc.ensure_quant_sign();
-    ok! { fsc.quant_sign.as_ptr() == ptr; fsc.quant_sign == vec![0; pad_len]; }
-
-    let mut blk4 = TransformCoeffBlockState::new(4, 4).unwrap();
-    ok! {
-        matches!(TransformCoeffBlockState::new(0, 4).unwrap_err(), E::InvalidAdjustedTransformExtent { axis: "width", value: 0 });
-        matches!(TransformCoeffBlockState::new(33, 4).unwrap_err(), E::InvalidAdjustedTransformExtent { axis: "width", value: 33 });
-        matches!(blk4.level_at(4, 0).unwrap_err(), E::TransformCoordinateOutOfBounds { row: 4, col: 0, height: 4, width: 4 });
-        matches!(blk4.set_quant_sign(4, 0, 1).unwrap_err(), E::TransformCoordinateOutOfBounds { row: 4, col: 0, height: 4, width: 4 });
-        blk4.quant_sign.is_empty(); TransformCoeffBlockState::allocation(32, 32).unwrap() == 1024; TileCoeffContextState::allocation(6, 8).is_ok();
-    }
+    ok! { TileCoeffContextState::allocation(6, 8).is_ok(); }
 
     let max_mi = 2 * (((1_usize << 16) + 7) >> 3);
     for ch in CHS {

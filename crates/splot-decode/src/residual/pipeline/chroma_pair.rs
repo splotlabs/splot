@@ -6,7 +6,7 @@
 use splot_recon::{CurrentFrameSurface, PlaneId, ReconSample};
 
 use crate::bitstream::tile_payload::{
-    CoeffBlock, GeneralIntraResidualError, LumaCoeffBlock, TileBlockDecodedState,
+    CoeffBlock, GeneralIntraResidualError, TileBlockDecodedState,
     add_cctx_pair_residual_in_place_with, is_cctx_geometry_allowed, with_residual_scratch,
 };
 use crate::tile::block_context::{FrameTileCtx, TxShape, plane_subsampling};
@@ -35,12 +35,15 @@ pub fn reconstruct_chroma_pair<T: ReconSample>(
             None,
         );
     }
-    let empty = [u, v].map(|block| LumaCoeffBlock::empty(block.plane_tx_type(), block.lossless()));
-    let blocks = [
-        (PlaneId::U, CoeffBlock::new(&empty[0], &[])?),
-        (PlaneId::V, CoeffBlock::new(&empty[1], &[])?),
-    ];
-    plan.reconstruct(ctx, block_decoded, &blocks, None)?;
+    plan.reconstruct(
+        ctx,
+        block_decoded,
+        &[
+            (PlaneId::U, CoeffBlock::EMPTY),
+            (PlaneId::V, CoeffBlock::EMPTY),
+        ],
+        None,
+    )?;
     let size = plan.tx.rect_size()?;
     with_residual_scratch(|scratch| {
         add_cctx_pair_residual_in_place_with(

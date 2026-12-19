@@ -9,13 +9,12 @@ use splot_core::coefficient::{COEFF_BASE_RANGE, NUM_BASE_LEVELS};
 use splot_core::tables::conversion::{TX_SIZE_SQR, TX_SIZE_SQR_UP};
 
 use super::rollback::CdfRow;
-use super::{
-    CoeffLevels, EncoderSyntaxError, IntraTileSyntax, Result, TransformBlock, TxType, rule,
-};
+use super::{CoeffLevels, EncoderSyntaxError, IntraTileSyntax, Result, TransformBlock, TxType};
 use splot_decode::codec_shared::tile_payload::cdf::CoeffCdfSelector;
 use splot_decode::codec_shared::tile_payload::cdf::coeff_context::{
     coeff_base_bob_ctx, coeff_base_idtx_ctx, coeff_br_idtx_ctx, idtx_sign_ctx,
 };
+use splot_decode::codec_shared::tile_payload::coeff_state::LEVEL_STRIDE;
 
 /// The largest `Level` an FSC block codes before the remainder (`NUM_BASE_LEVELS
 /// + COEFF_BASE_RANGE + 1`, § 5.20.7.27).
@@ -53,12 +52,7 @@ impl IntraTileSyntax {
             },
             None => CoeffCdfSelector::BaseIdtx {
                 tx_size_ctx,
-                ctx: coeff_base_idtx_ctx(
-                    levels.state.level(),
-                    row,
-                    col,
-                    levels.state.level_stride(),
-                ),
+                ctx: coeff_base_idtx_ctx(levels.level(), row, col, LEVEL_STRIDE),
             },
         };
         self.coeff_row(selector)
@@ -76,7 +70,7 @@ impl IntraTileSyntax {
     ) -> Result<&mut [u16]> {
         let selector = CoeffCdfSelector::BrIdtx {
             tx_size_ctx: fsc_tx_size_ctx(tx.tx_size)?,
-            ctx: coeff_br_idtx_ctx(levels.state.level(), row, col, levels.state.level_stride()),
+            ctx: coeff_br_idtx_ctx(levels.level(), row, col, LEVEL_STRIDE),
         };
         self.coeff_row(selector)
     }
@@ -92,16 +86,9 @@ impl IntraTileSyntax {
         levels: &CoeffLevels,
         (row, col): (usize, usize),
     ) -> Result<&mut [u16]> {
-        let state = &levels.state;
         let selector = CoeffCdfSelector::IdtxSign {
             tx_size_ctx: fsc_tx_size_ctx(tx.tx_size)?,
-            ctx: idtx_sign_ctx(
-                state.quant_sign(),
-                state.level(),
-                row,
-                col,
-                state.level_stride(),
-            ),
+            ctx: idtx_sign_ctx(levels.quant_sign(), levels.level(), row, col, LEVEL_STRIDE),
         };
         self.coeff_row(selector)
     }
@@ -120,10 +107,11 @@ impl CoeffLevels {
     /// # Errors
     /// Returns [`EncoderSyntaxError::Rule`] outside the grid.
     pub fn set_sign(&mut self, row: usize, col: usize, negative: bool) -> Result<()> {
-        self.state.ensure_quant_sign();
-        self.state
-            .set_quant_sign(row, col, if negative { -1 } else { 1 })
-            .map_err(rule("FSC signs"))
+        let idx = self.grid_index(row, col, "FSC signs")?;
+        self.ensure_quant_sign();
+        self.quant_sign[idx] = if negative { -1 } else { 1 };
+        self.sign_end = self.sign_end.max(idx + 1);
+        Ok(())
     }
 }
 
