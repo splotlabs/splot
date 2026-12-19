@@ -17,7 +17,7 @@ gen_structs! {
     pub(super) struct DepthBufs { b8: Vec<u8>, b16: Vec<u16> }
     #[derive(Default)]
     pub(super) struct WorkerFilterScratch {
-        pub(super) ring: [DepthBufs; 3], pub(super) post_ccso: [DepthBufs; 3],
+        pub(super) ring: [DepthBufs; 3],
         pub(super) overlap: [[DepthBufs; 2]; 3], pub(super) cdef: CdefStripScratch,
         pub(super) lossless_saved: DepthBufs,
     }
@@ -45,7 +45,6 @@ impl DepthBufs {
 impl WorkerFilterScratch {
     def_fns! {
         fn is_bounded(&self) -> bool => self.ring.iter().all(DepthBufs::is_bounded)
-            && self.post_ccso.iter().all(DepthBufs::is_bounded)
             && self.overlap.iter().all(|pair| pair.iter().all(DepthBufs::is_bounded))
             && self.lossless_saved.is_bounded();
     }
