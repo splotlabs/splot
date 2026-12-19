@@ -86,7 +86,7 @@ struct ClassScratch {
 pub struct GdfTileScratch {
     source: Vec<u16>,
     class_scratch: ClassScratch,
-    run_params: Option<(RunParamsKey, Box<RunParams>)>,
+    run_params: Option<(RunParamsKey, RunParams)>,
 }
 
 enum GdfOut<'a> {
@@ -215,8 +215,8 @@ pub fn gdf_filter_run_with<'a, T: ReconSample>(
         let source = scratch.source.get_mut(offset..)?;
         let key = (run.ref_dst_idx, run.qp_idx, run.pix_scale, run.bit_depth);
         let params = match &mut scratch.run_params {
-            Some((k, p)) if *k == key => &**p,
-            slot => &*slot.insert((key, Box::new(RunParams::new(run)))).1,
+            Some((k, p)) if *k == key => &*p,
+            slot => &slot.insert((key, RunParams::new(run))).1,
         };
         let cs = &mut scratch.class_scratch;
         let buffer = |i: usize| i % buffers * area..(i % buffers + 1) * area;
