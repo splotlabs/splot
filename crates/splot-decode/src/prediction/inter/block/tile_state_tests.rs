@@ -37,10 +37,10 @@ helpers! {
         for &r in spares_r {
             let mut s = splot_recon::OwnedFrameRect::new(info, kernels, r, 0)?;
             storage.push(surface_storage(&mut s));
-            spares.shared.lock().push(s);
+            spares.give_surface(s);
         }
         for &r in rects {
-            let mut s = spares.take_surface(0, info, kernels, r)?;
+            let mut s = spares.take_surface(info, kernels, r)?;
             assert_eq!(s.luma_rect(), r);
             let addr = surface_storage(&mut s);
             let idx = storage.iter().position(|&p| p == addr).expect("reused surface");
@@ -123,11 +123,11 @@ test_fns! {
         check_shared_surfaces(info32, &stale, &r16)?;
         let eq_r = [splot_recon::PlaneRect::new(0, 0, 128, 32)?, splot_recon::PlaneRect::new(128, 0, 128, 32)?];
         let (pool, kernels) = (InterReconScratchPool::<u8>::new(1), splot_recon::KernelSelection::default());
-        let mut s0 = pool.take_surface(0, info32, kernels, eq_r[0])?;
+        let mut s0 = pool.take_surface(info32, kernels, eq_r[0])?;
         let ptr = surface_storage(&mut s0);
-        pool.give_surface(s0, 0);
+        pool.give_surface(s0);
         assert_eq!(pool.free_len(), 1);
-        let mut s1 = pool.take_surface(0, info32, kernels, eq_r[1])?;
+        let mut s1 = pool.take_surface(info32, kernels, eq_r[1])?;
         assert_eq!((s1.luma_rect(), surface_storage(&mut s1), pool.free_len()), (eq_r[1], ptr, 0));
 
         let (mut seq, core) = crate::test_support::minimal_intra_sequence_and_core();
