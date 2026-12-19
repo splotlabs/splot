@@ -86,7 +86,7 @@ gen_structs! {
         ranges: Vec<(usize, usize)>, filter_records: super::FrameFilterRecords, stripe_state: Mutex<Vec<StripeLifecycle>>, deblock_records: Mutex<Option<OwnedDeblockRecords>>, windows: Mutex<Vec<splot_recon::RetiredFramePlanes>>,
     }
     pub(crate) struct OwnedFilterSetup[T: ReconSample] { setup: FilterSetupCore, progress: Arc<FrameProgress<T>> }
-    struct StripePlan { blocks: LrBlockRanges, cdef_id: [bool; 2], in_place: [bool; 3], skip: [bool; 3] }
+    struct StripePlan { tile_edges: [bool; 2], blocks: LrBlockRanges, cdef_id: [bool; 2], in_place: [bool; 3], skip: [bool; 3] }
     pub(crate) struct OwnedFilterJob[T: ReconSample] { setup: OwnedFilterShell<T>, stripe: usize, window: FilledStripe<T> }
     pub(crate) struct OwnedFilterFinish[T: ReconSample] { pub(crate) setup: OwnedFilterShell<T> }
     pub(crate) struct OwnedFilterFrontier[T: ReconSample] {
@@ -263,7 +263,7 @@ impl<T: ReconSample> OwnedFilterFrontier<T> {
                 let setup = setup_ref(&self.setup)?;
                 let range = setup.ready_stripe(stripe, self.rows.final_luma_rows())?.ok_or_else(lr_pipeline_state_error)?;
                 let plan = setup.stripe_plan(range);
-                fringes.capture(&mut self.rows, &mut self.carry, range, setup.window_margin(), setup.window_reads, plan.skip)?;
+                fringes.capture(&mut self.rows, &mut self.carry, range, plan.tile_edges, setup.window_reads, plan.skip)?;
                 setup.run_stripe(backend, stripe, &fringes, plan, external_deblocked)?;
             }
             if let Ok(setup) = setup_ref(&self.setup) && !setup.ranges.is_empty() { setup.give_spare_planes(fringes.into_samples()); }
@@ -328,7 +328,7 @@ impl FilterSetupCore {
                 [cdef_id[1] && luma, cdef_id[1], luma && !cdef_id[1]]
             } else { [false; 3] };
             let [all, chroma, luma] = in_place;
-            StripePlan { blocks, cdef_id, in_place, skip: [all || luma, chroma, chroma] }
+            StripePlan { tile_edges: self.tile_row_fringes(range), blocks, cdef_id, in_place, skip: [all || luma, chroma, chroma] }
         };
         fn transition_stripe(&self, stripe: usize, expected: StripeLifecycle, next: StripeLifecycle) -> Result<()> => {
             let mut state = self.stripe_state.lock();
@@ -391,7 +391,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
         fn fill_window(&self, stripe: usize, frame: &mut FrontierRows<T>, carry: &mut StripeCarry<T>) -> Result<FilledStripe<T>> => {
             let range = self.ready_stripe(stripe, frame.final_luma_rows())?.ok_or_else(lr_pipeline_state_error)?;
             let (plan, mut fringes) = (self.stripe_plan(range), self.take_spare_planes().map(StripeFringes::from_samples).unwrap_or_default());
-            if let Err(error) = fringes.capture(frame, carry, range, self.window_margin(), self.window_reads, plan.skip) {
+            if let Err(error) = fringes.capture(frame, carry, range, plan.tile_edges, self.window_reads, plan.skip) {
                 self.give_spare_planes(fringes.into_samples());
                 return Err(error);
             }
@@ -447,7 +447,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             let ccso_on: [bool; 3] = core::array::from_fn(|p| ccso.is_some_and(|(_, cfg)| cfg.filters_plane(planes[p])) && !in_place[p] && target.get(planes[p]).is_some());
             with_worker_filter_scratch(|scratch| -> Result<()> {
                 let overlap_spans = if self.gdf_active || any_lr {
-                    self.compute_overlap_bands(backend, (start, end), active_lr[1] || active_lr[2], &target, fringes, lookup.as_ref(), ccso, scratch)?
+                    self.compute_overlap_bands(backend, (start, end), plan.tile_edges, active_lr[1] || active_lr[2], &target, fringes, lookup.as_ref(), ccso, scratch)?
                 } else { [[StripMeta::default(); 2]; 3] };
                 if lookup.is_some() || ccso.is_some() {
                     self.run_stripe_cdef_ccso(backend, (start, end), (cdef_id, cdef_y, cdef_uv, ccso_on), &mut target, fringes, lookup.as_ref(), ccso, scratch)?;
@@ -512,8 +512,8 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             Ok(StripMeta { width: dest.width(), stride: dest.stride(), frame_height: dest.frame_height(), origin_y: want_start, rows: want_end - want_start })
         };
         #[expect(clippy::too_many_arguments)] #[inline(never)]
-        fn compute_overlap_bands(&self, backend: SimdBackend, (start, end): (usize, usize), need_chroma: bool, target: &DirectStripeTarget<T>, fringes: &StripeFringes<T>, lookup: Option<&CdefLookup<'_>>, ccso: Option<(&CcsoUnitGrid, &CcsoFrameConfig)>, scratch: &mut WorkerFilterScratch) -> Result<[[StripMeta; 2]; 3]> => {
-            let (mut spans, [above, below]) = ([[StripMeta::default(); 2]; 3], self.tile_row_fringes((start, end)));
+        fn compute_overlap_bands(&self, backend: SimdBackend, (start, end): (usize, usize), [above, below]: [bool; 2], need_chroma: bool, target: &DirectStripeTarget<T>, fringes: &StripeFringes<T>, lookup: Option<&CdefLookup<'_>>, ccso: Option<(&CcsoUnitGrid, &CcsoFrameConfig)>, scratch: &mut WorkerFilterScratch) -> Result<[[StripMeta; 2]; 3]> => {
+            let mut spans = [[StripMeta::default(); 2]; 3];
             if !above && !below { return Ok(spans); }
             let (need_plane, frame_height) = ([true, need_chroma, need_chroma], self.ranges.last().map_or(0, |&(_, e)| e));
             let (back_start, fwd_start, fwd_end) = (start.saturating_sub(GDF_READ_RADIUS) / CDEF_STRIP_ROWS * CDEF_STRIP_ROWS, end / CDEF_STRIP_ROWS * CDEF_STRIP_ROWS, end.saturating_add(GDF_READ_RADIUS).next_multiple_of(CDEF_STRIP_ROWS).min(frame_height));
