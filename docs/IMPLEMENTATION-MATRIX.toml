@@ -22412,3 +22412,35 @@ tests = ["crates/splot-encode/src/loop_filter_tests.rs::fast_filter_search_helpe
 commands = ["cargo test -p splot-encode fast_filter_search --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode avm_decodes_fast_filter_search_frames_like_splot --locked -- --include-ignored"]
 fixtures = []
 diagnostics = []
+
+[[feature]]
+id = "ENC-FAST-HME-MOTION"
+name = "Fast hierarchical and sub-pixel motion search"
+category = "encoder"
+kind = "encoder-tool"
+spec_sections = []
+sources = []
+crate = "splot-encode"
+module = "crates/splot-encode/src/motion_search.rs"
+change_id = "encode-fast-hme-motion"
+owner = "encoder"
+risk = "low"
+notes = "PresetParams::fast_me (Levels<u8> in 0..=3, default 0 in every PRESETS row for Pass-1 byte-identity). Level 0 builds half/quarter luma pyramids and runs full-range coarse-to-fine search plus 8-neighbour sub-pel refinement. Level 1 omits coarse pyramids when motion_range <= 16 (running step-2 then step-1 cardinal diamond full-pel around seeds, or 1-step when open-loop SAD is within me_seeds * samples) and uses 4-cardinal plus 1 winning diagonal sub-pel refinement across subpel_depth. Level 2 omits coarse pyramids unconditionally and runs a 3-step small-diamond full-pel search from seeds plus 4-cardinal half-pel refinement. Level 3 omits coarse pyramids and runs a 1-step cross full-pel check plus 2 half-pel probes along the winning gradient axis."
+
+[feature.status]
+mapped = "done"
+types = "not-applicable"
+parse = "not-applicable"
+validate = "done"
+write = "not-applicable"
+encode = "done"
+decode_check = "done"
+tests = "done"
+avm_diff = "done"
+perf = "done"
+
+[feature.proof]
+tests = ["crates/splot-encode/src/motion_search.rs::tests::builds_pyramid_skips_coarse_levels_by_fast_me_and_range", "crates/splot-encode/src/motion_search.rs::tests::fast_fullpel_bounds_steps_and_gradient_axis", "crates/splot-encode/src/intra_frame_speed_tests.rs::fast_me_subpel_and_pyramid_search_paths", "crates/splot-encode/src/motion_search.rs::tests::fast_me_levels_encode_decode_deterministic", "crates/splot-encode/src/intra_frame_speed_tests.rs::fast_me_zero_matches_default_and_levels_decode_with_all_filters_on_all_threads", "crates/splot-encode/src/intra_frame_speed_tests.rs::avm_decodes_fast_me_frames_like_splot", "crates/splot-encode/src/preset_tests.rs::every_field_is_monotone_from_slow_to_fast"]
+commands = ["cargo test -p splot-encode fast_me --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode avm_decodes_fast_me_frames_like_splot --locked -- --include-ignored"]
+fixtures = []
+diagnostics = []

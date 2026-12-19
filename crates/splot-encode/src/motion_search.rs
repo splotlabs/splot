@@ -225,6 +225,24 @@ impl MotionSearch {
         &self.open_loop
     }
 
+    #[cfg(test)]
+    pub(crate) fn max_pyramid_level(&self) -> usize {
+        self.source.max_level()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn probe_fast_subpel(
+        &self,
+        syntax: &IntraTileSyntax,
+        ref_frame: usize,
+        block: (usize, usize, usize, usize),
+        mv: MotionVector,
+        pred: MotionVector,
+        vertical_axis: bool,
+    ) -> Result<MotionVector> {
+        self.fast_subpel(syntax, ref_frame, block, mv, pred, vertical_axis)
+    }
+
     /// Whether `block` skips the compound search: one reference with
     /// lookahead motion predicts its square with a mean open-loop SAD per
     /// sample of at most [`PresetParams::compound_skip_sad`] / 16.
@@ -1141,6 +1159,40 @@ mod tests {
         let (mv1, _) = l1.fast_fullpel(&l1.references[0].full, block, &[], None, zero);
         assert_eq!(mv1, (5, 0), "level 1 step-2 diamond reaches beyond 3 steps");
 
+        let confident_open = OpenLoopLeaf {
+            seeds: [Some(zero), None, None, None, None, None],
+            sad: 100,
+            samples: 256,
+        };
+        let (mv1_conf, _) = l1.fast_fullpel(
+            &l1.references[0].full,
+            block,
+            &[],
+            Some(&confident_open),
+            zero,
+        );
+        assert_eq!(
+            mv1_conf,
+            (1, 0),
+            "level 1 confident open-loop stops after 1 small-diamond step"
+        );
+        let unconfident_open = OpenLoopLeaf {
+            sad: l1.me_seeds * 256 + 1,
+            ..confident_open
+        };
+        let (mv1_unconf, _) = l1.fast_fullpel(
+            &l1.references[0].full,
+            block,
+            &[],
+            Some(&unconfident_open),
+            zero,
+        );
+        assert_eq!(
+            mv1_unconf,
+            (5, 0),
+            "level 1 unconfident open-loop runs step-2 and step-1 diamonds"
+        );
+
         let l2 = make_search(2, 8, (5, 0));
         let (mv2_unseeded, _) = l2.fast_fullpel(&l2.references[0].full, block, &[], None, zero);
         assert!(
@@ -1175,6 +1227,15 @@ mod tests {
         let (mv3_v, vert_v) = l3_v.fast_fullpel(&l3_v.references[0].full, block, &[], None, zero);
         assert!(mv3_v.0.abs() + mv3_v.1.abs() <= 1);
         assert!(vert_v, "vertical shift selects vertical gradient axis");
+
+        let l3_tie = make_search(3, 8, (0, 0));
+        let (mv3_tie, vert_tie) =
+            l3_tie.fast_fullpel(&l3_tie.references[0].full, block, &[], None, zero);
+        assert_eq!(mv3_tie, (0, 0));
+        assert!(
+            !vert_tie,
+            "unmoved level 3 selects gentler horizontal gradient axis"
+        );
 
         let l3_zero_range = make_search(3, 0, (1, 0));
         let (mv3_0, _) =
@@ -1244,6 +1305,13 @@ mod tests {
                 resize_schedule: &[],
                 overrides: &[("fast_me", "3"), ("integer_mv", "true")],
             },
+            Case {
+                label: "per_frame_kind",
+                bit_depth: BitDepth::Eight,
+                chroma: PixelFormat::Yuv420,
+                resize_schedule: &[],
+                overrides: &[("fast_me", "0,1,2,3")],
+            },
         ];
         for case in cases {
             let mut cfg = Config::new(64, 64);
@@ -1262,13 +1330,19 @@ mod tests {
             let expected: Vec<u8> = recons.into_iter().flatten().collect();
             assert_same_samples(&decode(&stream_1t), &expected, case.label);
 
-            let mut cfg_2t = cfg.clone();
-            cfg_2t.threads = splot_parallel::ThreadCount::from(2);
-            let stream_2t: Vec<u8> = encode_units(&cfg_2t, frames)
-                .into_iter()
-                .flatten()
-                .collect();
-            assert_eq!(stream_1t, stream_2t, "{}: 1T vs 2T mismatch", case.label);
+            for threads in [2, 8] {
+                let mut cfg_nt = cfg.clone();
+                cfg_nt.threads = splot_parallel::ThreadCount::from(threads);
+                let stream_nt: Vec<u8> = encode_units(&cfg_nt, frames.clone())
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                assert_eq!(
+                    stream_1t, stream_nt,
+                    "{}: 1T vs {threads}T mismatch",
+                    case.label
+                );
+            }
         }
     }
 }
