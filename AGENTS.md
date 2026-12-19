@@ -22,7 +22,7 @@ and `.github/copilot-instructions.md` point here.
 
 ## Project and Crate Boundaries
 
-`splot` is a Rust AV2 toolkit (stable Rust 1.100.0, edition 2024, resolver 3;
+`splot` is a Rust AV2 toolkit (stable Rust 1.100.1, edition 2024, resolver 3;
 fuzzing uses nightly). Before editing a crate that has its own `AGENTS.md`,
 read that file in addition to this one:
 
