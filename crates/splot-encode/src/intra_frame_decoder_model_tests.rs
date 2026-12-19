@@ -412,10 +412,12 @@ fn decoder_model_refusals() {
         }),
         ("keyint", |c| c.keyint = NonZeroU32::new(512).unwrap()),
         ("open_loop_key", |c| {
-            c.preset_overrides = vec![("open_loop_key".to_owned(), "1".to_owned())];
+            c.preset_overrides
+                .extend([("open_loop_key".to_owned(), "1".to_owned())]);
         }),
         ("sef_repeat", |c| {
-            c.preset_overrides = vec![("sef_repeat".to_owned(), "true".to_owned())];
+            c.preset_overrides
+                .extend([("sef_repeat".to_owned(), "true".to_owned())]);
         }),
     ];
     for (what, change) in changes {
@@ -448,7 +450,9 @@ fn decoder_model_refusals() {
         decode_rate.height,
         decode_rate.frame_rate,
     ) = (160, 144, (150, 1));
-    decode_rate.preset_overrides = vec![("intrabc".to_owned(), "true".to_owned())];
+    decode_rate
+        .preset_overrides
+        .extend([("intrabc".to_owned(), "true".to_owned())]);
     let mut tiles = base.clone();
     (tiles.width, tiles.height, tiles.frame_rate) = (208, 128, (150, 1));
     tiles.tiles = TileLayout::Uniform {

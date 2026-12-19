@@ -263,6 +263,28 @@ fn mini_gop_waves(mini_gop_size: u8) -> (Vec<Vec<u64>>, Vec<u64>) {
     (waves, leaves)
 }
 
+/// With a pyramid limit of 0 the frames between two bases follow in display
+/// order and refresh no slot, and a run takes the full mini-GOPs before the
+/// next key frame.
+#[test]
+fn a_reference_limit_leaves_only_bases_in_the_slots() {
+    let mut planner = GopPlanner::new(NonZeroU32::new(20).unwrap(), 4).with_reference_layers(0);
+    assert_eq!(planner.run(1, 32).unwrap(), [1]);
+    planner.plan(1).unwrap();
+    assert_eq!(planner.run(4, 31).unwrap(), [4, 4, 4, 4, 3]);
+    assert_eq!(planner.run(4, 10).unwrap(), [4; 2]);
+    let coded: Vec<(u64, bool)> = planner
+        .plan(4)
+        .unwrap()
+        .iter()
+        .filter_map(|step| match step {
+            GopStep::Code(frame) => Some((frame.display_index, frame.refresh_frame_flags != 0)),
+            GopStep::ShowExisting { .. } => None,
+        })
+        .collect();
+    assert_eq!(coded, [(4, true), (1, false), (2, false), (3, false)]);
+}
+
 #[test]
 fn leaf_frames_refresh_no_slot_and_code_in_waves() {
     let (waves, leaves) = mini_gop_waves(4);

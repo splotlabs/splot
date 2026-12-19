@@ -53,7 +53,7 @@ fn region_stream(level: u8, chroma: PixelFormat, threads: usize) -> (Vec<u8>, Ve
     let preset = PresetParams {
         sdp: true,
         extended_sdp: level,
-        ..*config.preset.params()
+        ..*crate::test_support::tool_row(config.preset.get())
     };
     let mut coder = IntraFrameCoder::with_preset(&config, &preset).unwrap();
     assert_eq!(
@@ -118,7 +118,7 @@ fn the_facade_codes_region_type_where_the_decoder_reads_it() {
     let preset = PresetParams {
         sdp: true,
         extended_sdp: 2,
-        ..*config.preset.params()
+        ..*crate::test_support::tool_row(config.preset.get())
     };
     let mut coder = IntraFrameCoder::with_preset(&config, &preset).unwrap();
     let key = crate::gop::plan(0, config.keyint);

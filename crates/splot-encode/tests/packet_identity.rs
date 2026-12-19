@@ -12,7 +12,7 @@ use splot_encode::{
     Config, Encoder, FirstPass, Packet, Preset, RateControlMode, SourceFrame, ThreadCount,
 };
 
-const FRAMES: u64 = 26;
+const FRAMES: u64 = 42;
 /// The last request is at the periodic key frame after the request before it.
 const REQUESTS: [u64; 4] = [1, 5, 6, 22];
 
@@ -22,8 +22,9 @@ fn config(width: u32, overrides: &[(&str, &str)]) -> Config {
     config.rate_control = RateControlMode::ConstantQp { qp: 60 };
     config.keyint = NonZeroU32::new(16).unwrap();
     config.threads = ThreadCount::from(1);
-    config.preset_overrides = overrides
+    config.preset_overrides = [("reference_layers", "255")]
         .iter()
+        .chain(overrides)
         .map(|&(name, value)| (name.to_owned(), value.to_owned()))
         .collect();
     config
@@ -32,7 +33,7 @@ fn config(width: u32, overrides: &[(&str, &str)]) -> Config {
 /// The luma level of input frame `index`; `repeat` makes pairs of equal frames.
 fn level(index: u64, repeat: bool) -> u8 {
     let index = if repeat { index / 2 } else { index };
-    30 + 7 * index as u8
+    30 + (7 * index % 210) as u8
 }
 
 /// A PTS that repeats and decreases.
@@ -131,6 +132,7 @@ fn packets_identify_their_frames_and_honour_requests() {
         ("bitrate_mini_gop_size", "1"),
         ("lookahead_frames", "1"),
     ][..];
+    let implicit_runs = &[("implicit_output", "true"), ("reference_layers", "1")][..];
     let low_delay_repeats = &[
         ("sef_repeat", "true"),
         ("mini_gop_size", "1"),
@@ -139,6 +141,8 @@ fn packets_identify_their_frames_and_honour_requests() {
     ][..];
     for (name, overrides, (delay, reorder)) in [
         ("default", &[][..], (7, 0)),
+        ("runs", &[("reference_layers", "0")][..], (31, 0)),
+        ("implicit runs", implicit_runs, (31, 2)),
         ("hidden", hidden, (11, 0)),
         ("implicit", implicit, (7, 3)),
         ("layers", layers, (8, 0)),
@@ -246,7 +250,7 @@ fn a_reconfiguration_continues_the_identity() {
     while let Some(packet) = encoder.receive_packet().unwrap() {
         packets.push(packet);
     }
-    assert_eq!(random_access(&packets), [0, 10, 11]);
+    assert_eq!(random_access(&packets), [0, 10, 11, 27]);
     assert_identity(&packets, false, "reconfiguration");
 }
 

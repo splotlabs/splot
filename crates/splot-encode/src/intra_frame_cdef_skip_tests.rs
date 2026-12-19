@@ -67,7 +67,7 @@ fn on_skip(core: &FrameHeaderCore) -> bool {
 /// recon and 1, 2 and 8 threads write the same bytes. Off, no frame codes it.
 #[test]
 fn cdef_on_skip_frames_decode_to_the_encoder_recon_on_any_thread_count() {
-    let base = Preset::new(9).unwrap().params();
+    let base = crate::test_support::tool_row(9);
     let on = with_cdef_on_skip(base, true);
     let (one, recon, flags) = filter_stream(1, on, on_skip);
     assert!(flags.contains(&true), "{flags:?}");
@@ -90,7 +90,7 @@ fn avm_decodes_cdef_on_skip_frames_like_splot() {
     let Some(avmdec) = avm_decoder() else {
         return;
     };
-    let on = with_cdef_on_skip(Preset::new(9).unwrap().params(), true);
+    let on = with_cdef_on_skip(crate::test_support::tool_row(9), true);
     let (units, recon, flags) = filter_stream(2, on, on_skip);
     assert!(flags.contains(&true), "{flags:?}");
     let avm = avm_decode(&avmdec, &units, (200, 136), BitDepth::Eight, "cdef-skip");
@@ -110,7 +110,7 @@ fn off_skip(core: &FrameHeaderCore) -> bool {
 #[test]
 fn cdef_on_skip_modes_decode_to_the_encoder_recon() {
     use splot_core::headers::sequence::CdefOnSkipTxfm;
-    let base = Preset::new(9).unwrap().params();
+    let base = crate::test_support::tool_row(9);
     for (mode, expected) in [(1, CdefOnSkipTxfm::AlwaysOn), (2, CdefOnSkipTxfm::Disabled)] {
         let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
             cdef_on_skip_mode: mode,
@@ -157,7 +157,7 @@ fn avm_decodes_cdef_on_skip_modes_like_splot() {
         let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
             cdef_on_skip_mode: mode,
             cdef_on_skip: mode == 1,
-            ..*Preset::new(9).unwrap().params()
+            ..*crate::test_support::tool_row(9)
         }));
         let (units, recon, _) = filter_stream(2, preset, on_skip);
         let name = format!("cdef-skip-mode{mode}");
@@ -191,7 +191,7 @@ fn assert_filter_stream_decodes(
     assert!(flags.contains(&true), "{flags:?}");
     assert_same_samples(&decode(&one.concat()), &recon, label);
     assert!(filter_stream(2, on, check).0 == one, "2 threads");
-    let (_, _, off) = filter_stream(1, Preset::new(off_preset).unwrap().params(), check);
+    let (_, _, off) = filter_stream(1, crate::test_support::tool_row(off_preset), check);
     assert!(!off.contains(&true), "{off:?}");
 }
 
@@ -267,7 +267,7 @@ fn with_full_cdef() -> &'static PresetParams {
     Box::leak(Box::new(PresetParams {
         cdef_pairs: 64,
         cdef_damping_search: true,
-        ..*Preset::new(9).unwrap().params()
+        ..*crate::test_support::tool_row(9)
     }))
 }
 
@@ -311,7 +311,7 @@ fn avm_decodes_full_cdef_search_frames_like_splot() {
 fn with_lr_sizes() -> &'static PresetParams {
     Box::leak(Box::new(PresetParams {
         lr_unit_sizes: 4,
-        ..*Preset::new(6).unwrap().params()
+        ..*crate::test_support::tool_row(6)
     }))
 }
 
@@ -338,7 +338,7 @@ fn lr_unit_size_frames_decode_to_the_encoder_recon_on_any_thread_count() {
             "{threads} threads"
         );
     }
-    let (_, _, off) = tiled_filter_stream(1, Preset::new(6).unwrap().params(), large_lr_units, 0);
+    let (_, _, off) = tiled_filter_stream(1, crate::test_support::tool_row(6), large_lr_units, 0);
     assert!(!off.contains(&true), "{off:?}");
 }
 

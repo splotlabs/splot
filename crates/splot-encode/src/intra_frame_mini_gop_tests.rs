@@ -68,7 +68,12 @@ fn p6_leaf_frames_reuse_intra_choices_and_decode_to_the_recon() {
         frame: FrameKind::Leaf,
         ..PresetContext::default()
     };
-    assert_eq!(config.preset.params().leaf_reuse.at(leaf), 2);
+    assert_eq!(
+        crate::test_support::tool_row(config.preset.get())
+            .leaf_reuse
+            .at(leaf),
+        2
+    );
     let stream = |threads| tf_stream_of(config.clone(), &[], (threads, 9), false, &ramp_frame);
     crate::mode_decision::REUSED_INTRA.set(0);
     let one = stream(1);

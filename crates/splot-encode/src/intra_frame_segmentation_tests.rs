@@ -337,7 +337,7 @@ fn ext_segmentation_exercises_skip_globalmv_temporal_ext_and_per_segment_qm() {
 
 #[test]
 fn ext_segmentation_keeps_globalmv_lambda_neutral_and_respects_chroma_changes() {
-    let mut preset = *crate::preset::Preset::new(6).unwrap().params();
+    let mut preset = *crate::test_support::tool_row(6);
     preset.segmentation = 2;
     let mut inter_header = crate::headers::EncoderSegmentation::default();
     inter_header.alt_q[0] = Some(-10);

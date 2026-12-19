@@ -260,6 +260,15 @@ impl Lambda {
     pub(crate) const fn sse_per_bit_q16(self) -> u64 {
         (self.scale_q16 as u64 * self.step_sq_q12) >> 12
     }
+
+    /// The `D + lambda * R`, in squared error, of a residual of Hadamard SATD
+    /// `satd` in a transform block of log2 size `size`: each coefficient
+    /// costs its magnitude times `sqrt(lambda)`. The SATD kernel's tiles of
+    /// side 8, or 4 in a thinner block, scale a coefficient by their side.
+    pub(crate) fn residual_estimate(self, satd: u64, size: (u32, u32)) -> u64 {
+        let tile_log2 = size.0.min(size.1).min(3);
+        (satd * self.sse_per_bit_q16().isqrt()) >> (8 + tile_log2)
+    }
 }
 
 /// Distortion and rate of a coding choice.

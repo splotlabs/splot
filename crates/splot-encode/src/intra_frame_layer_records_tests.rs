@@ -191,12 +191,16 @@ fn layer_records_streams_decode_and_match_operating_points() {
 fn layer_records_interactions_with_still_mfh_and_decoder_model() {
     let mut still = config(72, 40, BitDepth::Eight, 6, 150);
     still.single_picture = true;
-    still.preset_overrides = vec![("layer_records".to_owned(), "1".to_owned())];
+    still
+        .preset_overrides
+        .extend([("layer_records".to_owned(), "1".to_owned())]);
     assert!(matches!(
         still.validate(),
         Err(Error::SinglePictureWith { .. })
     ));
-    still.preset_overrides = vec![("layer_records".to_owned(), "2".to_owned())];
+    still
+        .preset_overrides
+        .extend([("layer_records".to_owned(), "2".to_owned())]);
     assert!(matches!(
         still.validate(),
         Err(Error::SinglePictureWith { .. })
@@ -205,7 +209,8 @@ fn layer_records_interactions_with_still_mfh_and_decoder_model() {
     let mut mfh = config(72, 40, BitDepth::Eight, 6, 150);
     mfh.multi_frame_header = true;
     mfh.keyint = core::num::NonZeroU32::new(6).unwrap();
-    mfh.preset_overrides = vec![("layer_records".to_owned(), "2".to_owned())];
+    mfh.preset_overrides
+        .extend([("layer_records".to_owned(), "2".to_owned())]);
     let (packets, expected) = carry::encoder_packets(&mfh, 12, panning_frame);
     assert_key_prefix_and_ptl(&packets, 2, 0);
     let key_types: Vec<_> = parse_annex_b_obus_partial(&packets[0].data)
@@ -238,7 +243,8 @@ fn layer_records_interactions_with_still_mfh_and_decoder_model() {
         initial_ms: 250,
     };
     dm.keyint = core::num::NonZeroU32::new(6).unwrap();
-    dm.preset_overrides = vec![("layer_records".to_owned(), "2".to_owned())];
+    dm.preset_overrides
+        .extend([("layer_records".to_owned(), "2".to_owned())]);
     let (packets, expected) = carry::encoder_packets(&dm, 12, panning_frame);
     assert_key_prefix_and_ptl(&packets, 2, 0);
     let units: Vec<u8> = packets.iter().flat_map(|p| p.data.clone()).collect();

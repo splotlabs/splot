@@ -448,10 +448,11 @@ fn with_frame_metadata(overrides: &[(&str, &str)], metadata: bool) -> Config {
     config.keyint = core::num::NonZeroU32::new(8).unwrap();
     config.frame_rate = (30000, 1001);
     config.content.timing_info = true;
-    config.preset_overrides = overrides
-        .iter()
-        .map(|&(field, value)| (field.to_owned(), value.to_owned()))
-        .collect();
+    config.preset_overrides.extend(
+        overrides
+            .iter()
+            .map(|&(field, value)| (field.to_owned(), value.to_owned())),
+    );
     if metadata {
         let frame = &mut config.frame_metadata;
         frame.timecode = true;

@@ -151,10 +151,11 @@ fn switch_types_refuse_what_they_cannot_code() {
     let validates = |overrides: &[(&str, &str)], keyint: u32| {
         let mut config = config(72, 40, BitDepth::Eight, 6, 150);
         config.keyint = core::num::NonZeroU32::new(keyint).unwrap();
-        config.preset_overrides = overrides
-            .iter()
-            .map(|&(name, value)| (name.to_owned(), value.to_owned()))
-            .collect();
+        config.preset_overrides.extend(
+            overrides
+                .iter()
+                .map(|&(name, value)| (name.to_owned(), value.to_owned())),
+        );
         config.validate().is_ok()
     };
     let ras = [
@@ -205,7 +206,9 @@ fn planned_stream(
     count: usize,
     frame: impl Fn(&Config, u32) -> SourceFrame,
 ) -> (Vec<Vec<u8>>, Vec<u8>, Vec<PlannedFrame>) {
-    let preset = config.override_preset(config.preset.params()).unwrap();
+    let preset = config
+        .override_preset(crate::test_support::tool_row(config.preset.get()))
+        .unwrap();
     let qp = match config.rate_control {
         RateControlMode::ConstantQp { qp } => qp,
         _ => 150,

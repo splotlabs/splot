@@ -583,7 +583,9 @@ fn tip_tree(
 #[test]
 fn refined_tip_units_match_the_decoder_in_a_zooming_frame() {
     let mut config = config(192, 128, BitDepth::Eight, 9, 110);
-    config.preset_overrides = vec![("tip_refinemv".into(), "true".into())];
+    config
+        .preset_overrides
+        .extend([("tip_refinemv".into(), "true".into())]);
     let leaves = each_case(0..2, |seed| {
         let (units, expected, coverage) =
             super::inter_stream_of(&config, 0x71F + seed, zooming_frame, tip_tree);
