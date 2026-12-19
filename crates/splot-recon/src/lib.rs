@@ -282,8 +282,7 @@ pub use transform_params::{
 pub use views::{FrameRef, PlaneMut, PlaneRef, PlaneRefRows, PlaneSlice};
 pub use warp_prediction::{
     ExtWarpOutput, IDENTITY_WARP_PARAMS, PreparedWarpPrediction, WARPED_BLOCK_SIZE,
-    WarpPredictBlockParams, ext_warp_predict_block_with, warp_predict_block_into_with,
-    warp_shear_is_valid,
+    WarpPredictBlockParams, WarpShear, ext_warp_predict_block_with, warp_predict_block_into_with,
 };
 pub use wide_kernels::KernelSelection;
 pub use wienerns_chroma_filter::{

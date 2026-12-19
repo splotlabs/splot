@@ -7,7 +7,7 @@ use splot_recon::{
     CellPlacement, CurrentFrameSurface, CurrentFrameWorkspace, DecodedFrameInfo, ExtWarpOutput,
     InterpolationFilter, PixelFormat, PlaneId, PlaneRect, PlaneSlice, PreparedWarpPrediction,
     ReconError, ReconSample, SubpelPredictParams, UnscaledPut, WARPED_BLOCK_SIZE,
-    WarpPredictBlockParams, ext_warp_predict_block_with, refinemv_window_centre_with,
+    WarpPredictBlockParams, WarpShear, ext_warp_predict_block_with, refinemv_window_centre_with,
     subpel_predict_block_compound_average_fast_validated_strided_into_with,
     subpel_predict_block_compound_average_strided_into_with,
     subpel_predict_block_compound_intermediate_into_with, subpel_predict_block_strided_into_with,
@@ -304,7 +304,7 @@ mc_fns! {
 
     pub(super) fn predict_compound_into[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, offset: ByteOffset) -> Result<()> => {
         if compound_mask::predict(backend, sink, block, offset)? { return Ok(()); }
-        let info = sink.info();
+        let (info, shears) = (sink.info(), block.warp_params.map(|w| w.and_then(WarpShear::new)));
         with_compound_predictions(|buffers| {
             motion_compensate_planes(sink, block.has_chroma, |sink, plane, sx, sy| {
                 if plane != PlaneId::Y && block.sub8x8_chroma {
@@ -313,7 +313,7 @@ mc_fns! {
                 let (x, y, w, h) = block.rect.plane_rect(plane, sx, sy);
                 let rect = PlaneRect::new(x, y, w, h)?;
                 write_plane(backend, sink, plane, rect, |out, stride| {
-                    predict_compound_plane_output(backend, info, block, (plane, rect, (sx, sy)), offset, buffers, (out, stride))
+                    predict_compound_plane_output(backend, info, (block, shears), (plane, rect, (sx, sy)), offset, buffers, (out, stride))
                 })
             })
         })
@@ -325,12 +325,12 @@ mc_fns! {
         rect: McBlockRect, (mv, warp_params): (MotionVector, [i32; 6]), interp: InterpolationFilter,
         (has_chroma, sub8x8_chroma): (bool, bool), offset: ByteOffset,
     ) -> Result<()> => {
-        let mut paired = false;
+        let (mut paired, shear) = (false, WarpShear::new(warp_params));
         motion_compensate_planes(sink, has_chroma, |sink, plane, sx, sy| {
             if plane != PlaneId::Y && sub8x8_chroma {
                 return predict_plane(backend, sink, reference, plane, rect, mv, interp, (sx, sy), offset);
             }
-            if !paired { paired = predict_warp_plane(backend, sink, reference, (plane, rect, (sx, sy)), warp_params, offset)?; }
+            if !paired { paired = predict_warp_plane(backend, sink, reference, (plane, rect, (sx, sy)), (warp_params, shear), offset)?; }
             Ok(())
         })
     };
@@ -374,15 +374,15 @@ mc_fns! {
         first_x: 0, first_y: 0, last_x: view.width() as i32 - 1, last_y: view.height() as i32 - 1, bit_depth,
     };
 
-    fn valid_warp['p](params: &'p WarpPredictBlockParams, [bw, bh]: [usize; 2], scaling: PlaneScaling) -> Result<Option<PreparedWarpPrediction<'p>>> => {
-        if bw < WARPED_BLOCK_SIZE || bh < WARPED_BLOCK_SIZE || scaling.is_scaled() { return Ok(None); }
-        Ok(PreparedWarpPrediction::with_valid_shear(params)?)
+    fn valid_warp['p](params: &'p WarpPredictBlockParams, [bw, bh]: [usize; 2], scaling: PlaneScaling, shear: Option<WarpShear>) -> Result<Option<PreparedWarpPrediction<'p>>> => {
+        let Some(shear) = shear.filter(|_| bw >= WARPED_BLOCK_SIZE && bh >= WARPED_BLOCK_SIZE && !scaling.is_scaled()) else { return Ok(None); };
+        Ok(Some(PreparedWarpPrediction::with_shear(params, shear)?))
     };
 
     /// Predicts `plane` of a warped block; `true` when an extended warp of U wrote V too.
     fn predict_warp_plane[T: ReconSample](
         backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, reference: ReferenceSamples<'_, T>,
-        (plane, rect, (sx, sy)): (PlaneId, McBlockRect, (u32, u32)), warp_params: [i32; 6], offset: ByteOffset,
+        (plane, rect, (sx, sy)): (PlaneId, McBlockRect, (u32, u32)), (warp_params, shear): ([i32; 6], Option<WarpShear>), offset: ByteOffset,
     ) -> Result<bool> => {
         let dst = sink.plane_storage_size(plane)?;
         let (px, py, bw, bh) = rect.plane_rect(plane, sx, sy);
@@ -390,7 +390,7 @@ mc_fns! {
         let view_of = |plane| warp_plane_view(reference, plane, (px, py, bw, bh), warp_params, (sx, sy), scaling, offset);
         let view = view_of(plane)?;
         let params = warp_block_params(view, (px, py), warp_params, (sx, sy), scaling, sink.info().bit_depth());
-        let Some(prepared) = valid_warp(&params, [bw, bh], scaling)? else {
+        let Some(prepared) = valid_warp(&params, [bw, bh], scaling, shear)? else {
             let target = PlaneRect::new(px, py, bw, bh)?;
             let bounds = ext_warp_bounds(&params, rect, plane, [bw, bh], sink.info().storage_luma_size(), scaling);
             if plane == PlaneId::U {
@@ -415,7 +415,7 @@ mc_fns! {
     };
 
     fn predict_compound_plane_output[T: ReconSample](
-        backend: SimdBackend, info: DecodedFrameInfo, block: &CompoundMcBlock<'_, T>,
+        backend: SimdBackend, info: DecodedFrameInfo, (block, shears): (&CompoundMcBlock<'_, T>, [Option<WarpShear>; 2]),
         (plane, target, (sx, sy)): (PlaneId, PlaneRect, (u32, u32)), offset: ByteOffset,
         [first, second]: &mut [Vec<i32>; 2], (samples, stride): (&mut [T], usize),
     ) -> Result<()> => {
@@ -423,10 +423,9 @@ mc_fns! {
         let (fw, fh) = (sz.width().div_ceil(1 << sx), sz.height().div_ceil(1 << sy));
         let (bw, bh) = (target.width(), target.height());
         let len = bw.checked_mul(bh).ok_or(ReconError::ArithmeticOverflow { context: "compound prediction sample count" })?;
-        let run = |r, w, mv, dst: &mut [i32]| compound_ref_intermediate(backend, info, r, (plane, block.rect, target), (w, mv, block.interp), (sx, sy), offset, dst);
+        let run = |r: usize, dst: &mut [i32]| compound_ref_intermediate(backend, info, block.references[r], (plane, block.rect, target), (block.warp_params[r], shears[r], block.mvs[r], block.interp), (sx, sy), offset, dst);
         let (pred0, pred1) = (grown(first, len), grown(second, len));
-        let s0 = run(block.references[0], block.warp_params[0], block.mvs[0], pred0)?;
-        let s1 = run(block.references[1], block.warp_params[1], block.mvs[1], pred1)?;
+        let (s0, s1) = (run(0, pred0)?, run(1, pred1)?);
         if !matches!(block.blend, CompoundBlend::Average { .. }) {
             let [_, (_, cx, cy), _] = mc_planes(info.pixel_format());
             let layout = compound_mask::PlaneLayout { plane, size: (bw, bh), sub: (sx, sy), chroma_sub: (cx, cy), scalings: [s0, s1], frame: (fw, fh) };
@@ -494,7 +493,7 @@ mc_fns! {
     fn compound_ref_intermediate[T: ReconSample](
         backend: SimdBackend, info: DecodedFrameInfo, reference: ReferenceSamples<'_, T>,
         (plane, rect, target): (PlaneId, McBlockRect, PlaneRect),
-        (warp_params, mv, interp): (Option<[i32; 6]>, MotionVector, InterpolationFilter),
+        (warp_params, shear, mv, interp): (Option<[i32; 6]>, Option<WarpShear>, MotionVector, InterpolationFilter),
         (sx, sy): (u32, u32), offset: ByteOffset, samples: &mut [i32],
     ) -> Result<PlaneScaling> => {
         let ((px, py), (bw, bh), bd) = ((target.x(), target.y()), (target.width(), target.height()), info.bit_depth());
@@ -510,7 +509,7 @@ mc_fns! {
         };
         let view = warp_plane_view(reference, plane, (px, py, bw, bh), warp, (sx, sy), scaling, offset)?;
         let params = warp_block_params(view, (px, py), warp, (sx, sy), scaling, bd);
-        if let Some(prepared) = valid_warp(&params, [bw, bh], scaling)? {
+        if let Some(prepared) = valid_warp(&params, [bw, bh], scaling, shear)? {
             prepared.predict_compound_into_with(backend, view, [px, py, bw, bh], samples)?;
         } else {
             ext_warp_predict_block_with(backend, &mut [(view, ExtWarpOutput::Compound(samples))], &params, [bw, bh], ext_warp_bounds(&params, rect, plane, [bw, bh], info.storage_luma_size(), scaling))?;

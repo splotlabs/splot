@@ -261,7 +261,7 @@ fn strided_published_vertical_only_and_u8_paths_match_oracle() {
         pred_block(&PlaneSlice::from_contiguous(&flat_s, 16, 12).unwrap(), &sp).unwrap()
     );
     let pv = PlaneSlice::from_published_strided(&[1u16, 2, 3, 4, 5, 6], 3, 3, 4, 2).unwrap();
-    assert_eq!((pv.sample(3, 2), pv.row(3)), (6, &[4, 5, 6][..]));
+    assert_eq!(pv.row(3), &[4, 5, 6][..]);
     let p12: Vec<u16> = (0..32).map(|i| if i < 16 { 1 } else { 2 }).collect();
     let p12v = PlaneSlice::from_published_strided(&p12, 16, 16, 16, 2).unwrap();
     let p12p = full_pel_params(InterpolationFilter::Bilinear, 8, 4, 0, 8, 16, 16);

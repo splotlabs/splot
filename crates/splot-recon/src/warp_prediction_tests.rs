@@ -56,8 +56,8 @@ fn sections_match_oracle() {
     let (be, mut seed, rw, rh) = (crate::test_backend(), 0x1234_5678u32, 40usize, 36usize);
     assert!(WARPED_FILTERS.len() == 449 && warped_filter_row(0).len() == WARP_FILTER_TAPS);
     assert!(
-        warp_shear_is_valid(IDENTITY_WARP_PARAMS)
-            && !warp_shear_is_valid([0, 0, 1 << 16, 1 << 16, 0, 1 << 16])
+        WarpShear::new(IDENTITY_WARP_PARAMS).is_some()
+            && WarpShear::new([0, 0, 1 << 16, 1 << 16, 0, 1 << 16]).is_none()
     );
     let models = [
         IDENTITY_WARP_PARAMS,
@@ -224,11 +224,7 @@ fn ext_warp_and_validation_match_oracle() {
     }
     let mut bs = base;
     bs.warp_params[2] = 0;
-    assert!(
-        PreparedWarpPrediction::with_valid_shear(&bs)
-            .unwrap()
-            .is_none()
-    );
+    assert!(WarpShear::new(bs.warp_params).is_none());
     let prep = PreparedWarpPrediction::new(&base).unwrap();
     let p16 = plane_from(16, 16, vec![0u8; 256]);
     let mut o8 = [0u8; 64];

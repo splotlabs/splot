@@ -91,7 +91,7 @@ impl WarpPredictBlockParams {
 #[derive(Clone, Copy, Debug)]
 pub struct PreparedWarpPrediction<'p> {
     params: &'p WarpPredictBlockParams,
-    shear: Shear,
+    shear: WarpShear,
 }
 
 impl<'p> PreparedWarpPrediction<'p> {
@@ -105,14 +105,11 @@ impl<'p> PreparedWarpPrediction<'p> {
         })
     }
 
-    /// Returns `Ok(None)` when § 7.13.3.21 setup-shear rejects the model, else `Ok(Some(setup))`.
+    /// Binds a [`WarpShear`] of `params.warp_params` to the block parameters of one plane.
     #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-    pub fn with_valid_shear(params: &'p WarpPredictBlockParams) -> Result<Option<Self>> {
-        let Ok(shear) = setup_shear(params.warp_params) else {
-            return Ok(None);
-        };
+    pub fn with_shear(params: &'p WarpPredictBlockParams, shear: WarpShear) -> Result<Self> {
         validate_params(params)?;
-        Ok(Some(Self { params, shear }))
+        Ok(Self { params, shear })
     }
 
     /// Writes one 8x8 section using the prepared affine-warp setup and `backend`.
@@ -262,7 +259,8 @@ impl<'p> PreparedWarpPrediction<'p> {
             )? {
                 return Ok(());
             }
-            for local_y in (0..height).step_by(WARPED_BLOCK_SIZE) {
+            let sections = width.div_ceil(WARPED_BLOCK_SIZE);
+            for local_y in (0..height.div_ceil(WARPED_BLOCK_SIZE)).map(|s| s * WARPED_BLOCK_SIZE) {
                 let section_h = (height - local_y).min(WARPED_BLOCK_SIZE);
                 let row = WarpPredictBlockParams {
                     block_x: x as i32,
@@ -270,24 +268,22 @@ impl<'p> PreparedWarpPrediction<'p> {
                     ..*self.params
                 };
                 let written = match output.get_mut(local_y * stride..) {
-                    Some(target) if section_h == WARPED_BLOCK_SIZE => {
-                        let sections = width / WARPED_BLOCK_SIZE;
-                        eight_bit::put_row(
-                            backend,
-                            reference,
-                            &row,
-                            &self.shear,
-                            sections,
-                            target,
-                            stride,
-                        )
-                    }
+                    Some(target) if section_h == WARPED_BLOCK_SIZE => eight_bit::put_row(
+                        backend,
+                        reference,
+                        &row,
+                        &self.shear,
+                        width / WARPED_BLOCK_SIZE,
+                        target,
+                        stride,
+                    ),
                     _ => 0,
                 };
-                for (section, local_x) in (0..width).step_by(WARPED_BLOCK_SIZE).enumerate() {
-                    if section < 64 && written >> section & 1 != 0 {
-                        continue;
-                    }
+                if written.count_ones() as usize == sections {
+                    continue;
+                }
+                for section in (0..sections).filter(|&s| s >= 64 || written >> s & 1 == 0) {
+                    let local_x = section * WARPED_BLOCK_SIZE;
                     let params = WarpPredictBlockParams {
                         block_x: (x + local_x) as i32,
                         ..row
@@ -481,12 +477,6 @@ const EXT_WARP_TAPS: usize = 6;
 const EXT_WARP_ROUND_BITS: u32 = 10;
 const MAX_REFERENCE_SCALE: i32 = 2 << REF_SCALE_SHIFT;
 const MAX_EXT_WARP_INTERMEDIATE_ROWS: usize = 64;
-
-/// Reports whether the § 7.13.3.21 setup-shear process accepts a warp model, deciding the § 7.13.3.15 `skipPred` fallback to the extended block warp.
-#[must_use]
-pub fn warp_shear_is_valid(warp_params: [i32; 6]) -> bool {
-    setup_shear(warp_params).is_ok()
-}
 
 /// Output destination for [`ext_warp_predict_block_with`].
 pub enum ExtWarpOutput<'a, T: ReconSample> {
@@ -939,7 +929,7 @@ fn warp_predict_section<S: Simd, T: ReconSample>(
     simd: S,
     reference: &PlaneSlice<'_, T>,
     params: &WarpPredictBlockParams,
-    shear: &Shear,
+    shear: &WarpShear,
     round1: u32,
     store: impl FnMut(usize, i32x8<S>) -> Result<()>,
 ) -> Result<()> {
@@ -1140,15 +1130,24 @@ fn checked_ext_warp_source(
         .ok_or(ovf(context))
 }
 
+/// The § 7.13.3.21 shear of one warp model, shared by every plane predicted with it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Shear {
+pub struct WarpShear {
     alpha: i32,
     beta: i32,
     gamma: i32,
     delta: i32,
 }
 
-fn setup_shear(w: [i32; 6]) -> Result<Shear> {
+impl WarpShear {
+    /// Returns `None` when setup-shear rejects `warp_params`, the § 7.13.3.15 `skipPred` fallback to the extended block warp.
+    #[must_use]
+    pub fn new(warp_params: [i32; 6]) -> Option<Self> {
+        setup_shear(warp_params).ok()
+    }
+}
+
+fn setup_shear(w: [i32; 6]) -> Result<WarpShear> {
     let reduce = |v: i64| {
         let c = v.clamp(
             i64::from(WARP_PARAM_CLIP_LOW),
@@ -1171,7 +1170,7 @@ fn setup_shear(w: [i32; 6]) -> Result<Shear> {
         .checked_sub(round2_signed(w_prod, div_shift))
         .and_then(|v| v.checked_sub(1 << WARPEDMODEL_PREC_BITS))
         .ok_or(ovf("block-warp delta setup"))?;
-    let shear = Shear {
+    let shear = WarpShear {
         alpha: reduce(i64::from(alpha0)),
         beta: reduce(i64::from(w[3])),
         gamma: reduce(round2_signed(v_prod, div_shift)),
@@ -1275,7 +1274,7 @@ fn build_intermediate<S: Simd>(
     simd: S,
     reference: WarpRef<'_>,
     [first_x, first_y, last_x, last_y]: [i32; 4],
-    shear: &Shear,
+    shear: &WarpShear,
     projected: &ProjectedCenter,
     row_range: core::ops::Range<usize>,
     intermediate: &mut Intermediate,
@@ -1427,7 +1426,7 @@ fn transpose_warp_taps<S: Simd>(
 #[inline]
 fn build_output<S: Simd>(
     simd: S,
-    shear: &Shear,
+    shear: &WarpShear,
     projected: &ProjectedCenter,
     intermediate: &Intermediate,
     round1: u32,
@@ -1735,8 +1734,9 @@ fn project_pair(w: &[i32; 6], sx: i32, sy: i32, context: &'static str) -> Result
 }
 
 fn warp_product(left: i32, middle: i32, right: i32, context: &'static str) -> Result<i64> {
-    i64::try_from(i128::from(left) * i128::from(middle) * i128::from(right))
-        .map_err(|_| ovf(context))
+    (i64::from(left) * i64::from(middle))
+        .checked_mul(i64::from(right))
+        .ok_or(ovf(context))
 }
 
 #[cfg(test)]

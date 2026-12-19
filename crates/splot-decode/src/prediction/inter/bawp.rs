@@ -29,7 +29,7 @@ pub_structs! {
     #[cfg_attr(test, derive(Debug, PartialEq))]
     struct TemplateStats { sum_x: i32, sum_y: i32, sum_xx: i32, sum_xy: i32, count: i32 }
     #[derive(Default)]
-    struct TemplatePairs { above: [[u16; 16]; 2], left: [[u16; 16]; 2], up: (usize, usize), count: i32 }
+    struct TemplatePairs { above: [[u16; 16]; 2], left: [i32; 4], up: (usize, usize), count: i32 }
 }
 
 struct CurrentTemplate<'a, T> {
@@ -45,18 +45,20 @@ impl TemplateStats {
         fn implicit_alpha(&self) -> i16 => {
             let unity = 1i16 << SHIFT;
             if self.count <= 0 { return unity; }
-            let (nor, der) = (self.sum_xy - self.sum_x * self.sum_y / self.count, self.sum_xx - self.sum_x * self.sum_x / self.count);
+            let (nor, der) = (self.sum_xy - self.per_sample(self.sum_x * self.sum_y), self.sum_xx - self.per_sample(self.sum_x * self.sum_x));
             if der == 0 || nor == 0 { return unity; }
             let alpha = splot_recon::math::resolve_division(nor, der, SHIFT as u8);
             if alpha == 0 { unity } else { alpha }
         };
-        fn beta(&self, alpha: i16) -> i32 => if self.count > 0 { ((self.sum_y << SHIFT) - self.sum_x * i32::from(alpha)) / self.count } else { -(1 << (SHIFT - 1)) };
+        fn beta(&self, alpha: i16) -> i32 => if self.count > 0 { self.per_sample((self.sum_y << SHIFT) - self.sum_x * i32::from(alpha)) } else { -(1 << (SHIFT - 1)) };
+        /// `value / count` truncated toward zero; every template count is a power of two.
+        fn per_sample(&self, value: i32) -> i32 => { let s = self.count.trailing_zeros(); (value + ((value >> 31) & ((1 << s) - 1))) >> s };
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 fearless_simd::kernel!(
-    /// Reduce x, y, x² and xy together. Each signed sample pair is at most 2 × 1023.
+    /// Reduce x, y, x² and xy together. Each signed sample is at most 1023.
     #[inline]
     fn reduce_template(t: Avx2, lanes: [core::arch::x86_64::__m256i; 4]) -> [i32; 4] {
         use core::arch::x86_64::*;
@@ -79,7 +81,7 @@ impl TemplatePairs {
     bw! {
         #[inline]
         fn add_above[T: ReconSample](&mut self, (len, num): (usize, usize), [reference, current]: [&[T]; 2]) -> Option<()> => {
-            let step = len.checked_div(num).filter(|&s| s > 0 && len <= 16)?;
+            let step = len.checked_shr(num.trailing_zeros()).filter(|&s| s > 0 && len <= 16 && num.is_power_of_two())?;
             for (lanes, row) in self.above.iter_mut().zip([reference, current]) {
                 if let Some(r) = T::u8_slice(row).and_then(<[u8]>::first_chunk::<16>) { *lanes = r.map(u16::from); }
                 else if let Some(r) = T::u16_slice(row).and_then(<[u16]>::first_chunk::<16>) { *lanes = *r; }
@@ -90,9 +92,11 @@ impl TemplatePairs {
             Some(())
         };
         fn add_left(&mut self, (len, num): (usize, usize), mut pair: impl FnMut(usize) -> Option<(u16, u16)>) -> Option<()> => {
-            let step = len.checked_div(num).filter(|&s| s > 0)?;
-            let [r, c] = &mut self.left;
-            for k in 0..num.min(16) { (r[k], c[k]) = pair((step >> 1) + k * step)?; }
+            let step = len.checked_shr(num.trailing_zeros()).filter(|&s| s > 0 && num.is_power_of_two())?;
+            for k in 0..num.min(16) {
+                let (x, y) = pair((step >> 1) + k * step).map(|(x, y)| (i32::from(x), i32::from(y)))?;
+                self.left = [self.left[0] + x, self.left[1] + y, self.left[2] + x * x, self.left[3] + x * y];
+            }
             self.count = self.count.checked_add(i32::try_from(num).ok()?)?;
             Some(())
         };
@@ -105,22 +109,21 @@ impl TemplatePairs {
                 let keep = lane.simd_lt(u16x16::splat(simd, len as u16))
                     & (lane & u16x16::splat(simd, step.wrapping_sub(1) as u16)).simd_eq(u16x16::splat(simd, (step >> 1) as u16));
                 let zero = u16x16::splat(simd, 0);
-                let [x, y] = [0, 1].map(|i| [keep.select(u16x16::load_array(simd, self.above[i]), zero), u16x16::load_array(simd, self.left[i])]);
-                let prod = |a: [u16x16<_>; 2], b: [u16x16<_>; 2]| {
+                let [x, y] = self.above.map(|row| keep.select(u16x16::load_array(simd, row), zero));
+                let prod = |a: u16x16<_>, b: u16x16<_>| {
                     if cfg!(target_arch = "aarch64") {
-                        let (lo, hi) = a[0].widening_mul(b[0]);
-                        let (left_lo, left_hi) = a[1].widening_mul(b[1]);
-                        return (lo + hi + left_lo + left_hi).bitcast::<fearless_simd::i32x8<_>>();
+                        let (lo, hi) = a.widening_mul(b);
+                        return (lo + hi).bitcast::<fearless_simd::i32x8<_>>();
                     }
-                    simd.pairwise_dot_product_i16x16(a[0].bitcast(), b[0].bitcast()) + simd.pairwise_dot_product_i16x16(a[1].bitcast(), b[1].bitcast())
+                    simd.pairwise_dot_product_i16x16(a.bitcast(), b.bitcast())
                 };
-                let (sx, sy, xx, xy) = (x[0] + x[1], y[0] + y[1], prod(x, x), prod(x, y));
-                let stats = |[sum_x, sum_y, sum_xx, sum_xy]: [i32; 4]| TemplateStats { sum_x, sum_y, sum_xx, sum_xy, count: self.count };
+                let (xx, xy, [lx, ly, lxx, lxy]) = (prod(x, x), prod(x, y), self.left);
+                let stats = |[sum_x, sum_y, sum_xx, sum_xy]: [i32; 4]| TemplateStats { sum_x: sum_x + lx, sum_y: sum_y + ly, sum_xx: sum_xx + lxx, sum_xy: sum_xy + lxy, count: self.count };
                 #[cfg(target_arch = "x86_64")]
                 if let Some(t) = simd.level().as_avx2() {
-                    return stats(reduce_template(t, [sx.into(), sy.into(), xx.into(), xy.into()]));
+                    return stats(reduce_template(t, [x.into(), y.into(), xx.into(), xy.into()]));
                 }
-                stats([i32::from(sx.reduce_sum()), i32::from(sy.reduce_sum()), xx.reduce_sum(), xy.reduce_sum()])
+                stats([i32::from(x.reduce_sum()), i32::from(y.reduce_sum()), xx.reduce_sum(), xy.reduce_sum()])
             })
         };
     }
@@ -135,6 +138,10 @@ impl<'a, T: ReconSample> CurrentTemplate<'a, T> {
             if num_left > 0 && x == 0 { return Ok(None); }
             let (stride, rows) = (plane.stride_samples(), plane.rows(top, y + last_row + 1)?);
             Ok(Some(Self { above: rows.get(x..).unwrap_or_default(), left: rows.get((up * stride + x).saturating_sub(1)..).unwrap_or_default(), stride, last_col, last_row }))
+        };
+        fn of_reference(view: &splot_recon::PlaneSlice<'a, T>, (x, y): (usize, usize), h: usize) -> Option<Self> => {
+            let (stride, top) = (view.stride_samples(), view.samples().get(y.checked_sub(1)? * view.stride_samples()..)?);
+            Some(Self { above: top.get(x..)?, left: top.get((stride + x).checked_sub(1)?..)?, stride, last_col: view.width().checked_sub(x + 1)?, last_row: h.min(view.readable_rows().checked_sub(y)?).checked_sub(1)? })
         };
         fn above_row['b](&'b self, len: usize, padded: &'b mut [T; 16]) -> Option<&'b [T]> => {
             if self.last_col + 1 >= len { return self.above.get(..len).map(|_| self.above); }
@@ -157,15 +164,13 @@ bw! {
     };
 
     #[inline]
-    fn collect_template_stats[T: ReconSample](backend: SimdBackend, current: &CurrentTemplate<'_, T>, (w, h, num_up, num_left): (usize, usize, usize, usize), above_ref: &[T], mut left_ref: impl FnMut(usize) -> Option<u16>) -> Option<TemplateStats> => {
+    fn collect_template_stats[T: ReconSample](backend: SimdBackend, [reference, current]: [&CurrentTemplate<'_, T>; 2], (w, h, num_up, num_left): (usize, usize, usize, usize)) -> Option<TemplateStats> => {
         let mut pairs = TemplatePairs::default();
         if num_up > 0 {
-            let mut padded = [T::default(); 16];
-            let above = current.above_row(w, &mut padded)?;
-            above_ref.get(..w)?;
-            pairs.add_above((w, num_up), [above_ref, above])?;
+            let [mut above_ref, mut above] = [[T::default(); 16]; 2];
+            pairs.add_above((w, num_up), [reference.above_row(w, &mut above_ref)?, current.above_row(w, &mut above)?])?;
         }
-        if num_left > 0 { pairs.add_left((h, num_left), |i| Some((left_ref(i)?, current.left(i)?)))?; }
+        if num_left > 0 { pairs.add_left((h, num_left), |i| Some((reference.left(i)?, current.left(i)?)))?; }
         Some(pairs.stats(backend))
     };
 
@@ -190,9 +195,7 @@ bw! {
         let Some(current) = CurrentTemplate::new(plane, (target.x(), target.y()), dims)? else { return Ok(()); };
         let (Ok(rx), Ok(ry)) = (usize::try_from(rx), usize::try_from(ry)) else { return Ok(()); };
         let Some(reference) = CurrentTemplate::new(plane, (rx, ry), dims).ok().flatten() else { return Ok(()); };
-        let mut padded = [T::default(); 16];
-        let above = reference.above_row(w, &mut padded).unwrap_or_default();
-        let Some(stats) = collect_template_stats(backend, &current, dims, above, |i| reference.left(i)) else { return Ok(()); };
+        let Some(stats) = collect_template_stats(backend, [&reference, &current], dims) else { return Ok(()); };
         let alpha = stats.implicit_alpha();
         workspace.apply_bawp_rect_with(backend, PlaneId::Y, target, alpha, stats.beta(alpha))?;
         Ok(())
@@ -212,8 +215,7 @@ bw! {
         let dims @ (w, h, _, _) = bawp_template_counts(wfc, hfc, plane == PlaneId::Y, bawp.avail_up, bawp.avail_left);
         if morph_dimensions_size(w, h).is_none() { return Ok(luma_alpha); }
         let Some(current) = CurrentTemplate::new(workspace.plane(plane)?, (px, py), dims)? else { return Ok(luma_alpha); };
-        let above = ref_samples.row(ry - 1).get(rx..).unwrap_or_default();
-        let Some(stats) = collect_template_stats(backend, &current, dims, above, |i| Some(ref_samples.sample(ry + i, rx - 1) as u16)) else { return Ok(luma_alpha); };
+        let Some(stats) = CurrentTemplate::of_reference(ref_samples, (rx, ry), h).and_then(|reference| collect_template_stats(backend, [&reference, &current], dims)) else { return Ok(luma_alpha); };
         let alpha = if plane != PlaneId::Y {
             if stats.count == 0 { 1 << SHIFT } else { luma_alpha }
         } else if bawp.explicit {
@@ -263,15 +265,15 @@ fn kernel_timing_bawp() {
         let samples = |bias: usize| core::array::from_fn(|i| ((bias + 73 * i) % (max + 1)) as u16);
         for (len, step, left, suffix) in [(16, 1, 16, ""), (8, 2, 4, "/short-step2")] {
             let count = len / step + left;
+            let left_rows: [[u16; 16]; 2] = [samples(75), samples(112)];
             let mut pairs = TemplatePairs {
                 above: [samples(0), samples(37)],
-                left: [samples(75), samples(112)],
                 up: (len, step),
-                count: count as i32,
+                count: (len / step) as i32,
+                ..TemplatePairs::default()
             };
-            for side in &mut pairs.left {
-                side[left..].fill(0);
-            }
+            let pair = |i: usize| Some((left_rows[0][i], left_rows[1][i]));
+            pairs.add_left((left, left), pair).unwrap();
             let label = format!("bawp/stats/{max}{suffix}");
             let descriptor = format!(
                 r#"{{"version":1,"operation":"bawp.template-stats","max_sample":{max},"sample_type":"u16","above_len":{len},"above_step":{step},"left_count":{left},"samples_per_call":{count},"parity":true}}"#
@@ -283,7 +285,7 @@ fn kernel_timing_bawp() {
                     pairs
                         .above
                         .iter()
-                        .chain(&pairs.left)
+                        .chain(&left_rows)
                         .flatten()
                         .flat_map(|x| x.to_le_bytes())
                         .chain(pairs.count.to_le_bytes()),
@@ -306,7 +308,7 @@ fn kernel_timing_bawp() {
                 |(), got| {
                     let expected =
                         tests::oracle_stats([(len, len / step), (left, left)], |arm, i| {
-                            let rows = if arm == 0 { &pairs.above } else { &pairs.left };
+                            let rows = if arm == 0 { &pairs.above } else { &left_rows };
                             (rows[0][i], rows[1][i])
                         });
                     assert_eq!(got, expected, "{label}");

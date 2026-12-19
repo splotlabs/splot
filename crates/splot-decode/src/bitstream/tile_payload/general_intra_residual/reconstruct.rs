@@ -265,15 +265,15 @@ fn add_secondary_residual<T: ReconSample>(
     quantizers: (u32, u32, u32),
 ) -> Res<bool> {
     let (kernels, size) = (sink.kernels(), target.size);
-    let Some(sec) = resolve_secondary_inverse_transform(
+    let resolved = resolve_secondary_inverse_transform(
         block,
         size.log2_width().into(),
         size.log2_height().into(),
         target.bit_depth,
         target.luma_context,
-    )?
-    else {
-        return Ok(false);
+    );
+    let Ok(Some(sec)) = &resolved else {
+        return resolved.map(|_| false);
     };
     let Some(dst) = sink.residual_rect_mut(target.plane_id, target.x, target.y, size)? else {
         return Ok(false);
@@ -286,7 +286,7 @@ fn add_secondary_residual<T: ReconSample>(
     Ok(fused.add_secondary_quant_with(
         backend,
         kernels,
-        (quantizers, &sec),
+        (quantizers, sec),
         quant,
         &mut sc.dequant[..size.sample_count()],
         dst,

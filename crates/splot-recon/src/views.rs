@@ -178,9 +178,7 @@ impl<'a, T: ReconSample> PlaneSlice<'a, T> {
         "Returns the sample buffer starting at coded `(0, 0)`, including row stride padding." #[allow(clippy::inline_always)] #[inline(always)] const fn samples(&self) -> &'a [T] => self.samples;
         "Iterates over visible rows, excluding stride padding."
         fn visible_rows(&self) -> PlaneRefRows<'a, T> => { let r = self.visible_rect(); let h = self.readable_rows().saturating_sub(r.y()).min(r.height()); PlaneRefRows { samples: self.samples(), stride_samples: self.stride_samples(), visible_rect: PlaneRect::new_unchecked(r.x(), r.y(), r.width(), h), next_row: 0 } };
-        "Reads `refrow`, clamping to readable rows and storage width."
-        fn sample(&self, row: usize, col: usize) -> i32 => i32::from(self.samples()[row.min(self.readable_rows().saturating_sub(1)) * self.stride_samples() + col.min(self.width().saturating_sub(1))].to_u16());
-        "Row `row` of the view (`width()` samples), clamped like `Self::sample`."
+        "Row `row` of the view (`width()` samples), clamped to the readable rows."
         fn row(&self, row: usize) -> &'a [T] => { let s = row.min(self.readable_rows().saturating_sub(1)) * self.stride_samples(); &self.samples()[s..s + self.width()] };
         "Returns the `width()` samples of `row`, or `None` past the published prefix."
         #[must_use] fn readable_row(&self, row: usize) -> Option<&'a [T]> => (row < self.readable_rows()).then(|| self.samples().get(row * self.stride_samples()..)?.get(..self.width())).flatten();

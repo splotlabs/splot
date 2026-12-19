@@ -201,9 +201,9 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     ) -> Result<bool> {
         validate_sample_type::<T>(request.bit_depth)?;
         let predicted = self.with_intra_block_frame(plane, x, y, request.size, |frame| {
-            let mut left = [T::default(); LANE_LEN];
+            let (mut left, height) = ([T::default(); LANE_LEN], request.size.height());
             let left_len = if request.left {
-                frame.left_column(&mut left[..=request.size.height()])
+                frame.left_column(&mut left[..height + usize::from(request.below_left)])
             } else {
                 0
             };
@@ -211,7 +211,6 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
             let above = if request.above { above } else { &[] };
             let width = request.size.width();
             if above.len() >= width {
-                let height = request.size.height();
                 if !prepare_left(&mut left, left_len, height, request.below_left) {
                     left[..=height].fill(above[0]);
                 }
