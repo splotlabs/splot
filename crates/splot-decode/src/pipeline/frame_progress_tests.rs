@@ -244,24 +244,23 @@ fn concurrent_stripes_reset_frontier_and_commit_bands() {
     }
 
     let (_slot, writer, pr) = pending::<u16>(4, 32, PixelFormat::Monochrome);
-    pr.begin(&[(0, 16), (16, 32)]).unwrap();
+    pr.begin(&[(0, 8), (8, 16), (16, 32)]).unwrap();
     let mut rows = pr.frontier_rows().unwrap();
     assert!(pr.frontier_rows().is_none());
-    rows.with_plane_rows_mut(PlaneId::Y, 0, 32, |samples, stride, _, _, _| {
-        for (y, row) in samples.chunks_mut(stride).enumerate() { row.fill(y as u16); }
-    }).unwrap();
+    rows.with_plane_rows_mut(PlaneId::Y, 0, 32, |samples, stride, _, _, _| for (y, row) in samples.chunks_mut(stride).enumerate() { row.fill(y as u16); }).unwrap();
     assert!(rows.publish_final_rows(32) && pr.direct_stripe(0).is_none());
-    let (mut first, mut carry) = (crate::filters::wienerns_lr::recon::StripeFringes::default(), crate::filters::wienerns_lr::recon::StripeCarry::default());
-    first.capture(&mut rows, &mut carry, (0, 16), 4, [true; 3], [false; 3]).unwrap();
+    let (mut fringes, mut carry) = (crate::filters::wienerns_lr::recon::StripeFringes::default(), crate::filters::wienerns_lr::recon::StripeCarry::default());
+    fringes.capture(&mut rows, &mut carry, (0, 8), [false; 2], [true; 3], [false; 3]).unwrap();
     assert!(fill_stripe(&pr, 0, 99));
+    fringes.capture(&mut rows, &mut carry, (8, 16), [false, true], [true; 3], [true; 3]).unwrap();
+    assert!(fill_stripe(&pr, 1, 99));
     assert!(rows.append_rows(PlaneId::Y, 12, 20, &mut splot_recon::plane_buf()).is_none());
     assert!(rows.with_plane_rows_mut(PlaneId::Y, 24, 32, |_, _, _, _, _| ()).is_none());
-    let mut second = crate::filters::wienerns_lr::recon::StripeFringes::default();
-    second.capture(&mut rows, &mut carry, (16, 32), 4, [true; 3], [false; 3]).unwrap();
-    assert_eq!((second.row(PlaneId::Y, 12), second.row(PlaneId::Y, 20)), (Some(&[12; 4][..]), None));
+    fringes.capture(&mut rows, &mut carry, (16, 32), [true, false], [true; 3], [false; 3]).unwrap();
+    assert!((6..16).all(|y| fringes.row(PlaneId::Y, y) == Some(&[y as u16; 4][..])) && fringes.row(PlaneId::Y, 20).is_none());
     assert!(pr.freeze_workspace(writer).is_err());
     drop(rows);
-    assert!(pr.direct_stripe(1).is_some());
+    assert!(pr.direct_stripe(2).is_some());
 
     let (_slot, writer, pr) = pending::<u8>(16, 64, PixelFormat::Yuv420);
     pr.begin(&[(0, 64)]).unwrap();
