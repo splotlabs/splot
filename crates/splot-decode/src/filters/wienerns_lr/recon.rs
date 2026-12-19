@@ -469,12 +469,12 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                             let y0 = plane_blocks[p].first().map_or(oy, |b| b.y).saturating_sub(rad).clamp(oy, ey);
                             (y0, plane_blocks[p].iter().map(|b| b.y + b.height).max().unwrap_or(ey).saturating_add(rad).clamp(y0, ey))
                         };
-                        copy_target_rows(dest, (y0, y1), scratch.post_ccso[p].get::<T>(), plane_id)?;
+                        copy_target_rows(dest, (y0, y1), scratch.ring[p].get::<T>(), plane_id)?;
                         pc_span[p] = (y0, y1 - y0);
                     }
                     let ([[y0, y1], [u0, u1], [v0, v1]], [[sy0, sy1], [su0, su1], [sv0, sv1]]) = (&mut scratch.overlap, overlap_spans);
                     let ov_strips = [[sy0.opt_strip(y0), sy1.opt_strip(y1)], [su0.opt_strip(u0), su1.opt_strip(u1)], [sv0.opt_strip(v0), sv1.opt_strip(v1)]];
-                    let [pc_y, pc_u, pc_v] = &mut scratch.post_ccso;
+                    let [pc_y, pc_u, pc_v] = &mut scratch.ring;
                     let (pc, [t_y, t_u, t_v]): ([&[T]; 3], _) = ([pc_y.get::<T>(), pc_u.get::<T>(), pc_v.get::<T>()], target.planes_mut());
                     let prep = |p, id, t| prep_lr_plane(p, id, t, active_lr[p], (pc[p], pc_span[p].0, pc_span[p].1), external_deblocked, fringes, ov_strips[p]);
                     let [(s0, d0), (s1, d1), (s2, d2)] = [prep(0, PlaneId::Y, t_y)?, prep(1, PlaneId::U, t_u)?, prep(2, PlaneId::V, t_v)?];
@@ -486,7 +486,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                     let y_dest = target.get_mut(PlaneId::Y).ok_or_else(lr_pipeline_state_error)?;
                     let (width, frame_height, y0, stride) = (y_dest.width(), y_dest.frame_height(), y_dest.origin_y(), y_dest.stride());
                     let height = y_dest.end_y().checked_sub(y0).ok_or_else(lr_pipeline_state_error)?;
-                    let separate_cdef = active_lr[0].then(|| (&scratch.post_ccso[0].get::<T>()[LR_EDGE_PAD..LR_EDGE_PAD + height * stride], stride));
+                    let separate_cdef = active_lr[0].then(|| (&scratch.ring[0].get::<T>()[LR_EDGE_PAD..LR_EDGE_PAD + height * stride], stride));
                     let [ov0_buf, ov1_buf] = &mut scratch.overlap[0];
                     let (ov0, ov1, ext_y) = (overlap_spans[0][0].opt_strip::<T>(ov0_buf), overlap_spans[0][1].opt_strip::<T>(ov1_buf), external_deblocked.and_then(|e| e[0]));
                     crate::filters::gdf::apply_stripe(
