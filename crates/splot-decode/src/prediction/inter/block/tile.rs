@@ -977,8 +977,7 @@ inter_fns! {
             let temporal_view = temporal_context.view();
             let shared = context.recon(tile_offset, temporal_context);
             let (row, ordered) = (&mut scratch.row_buffers, &mut scratch.ordered);
-            crate::pipeline::general_intra::swap_general_intra_scratch(ordered.general_intra_mut(), &mut workspace);
-            let result = ordered.with_installed(|scratch| {
+            ordered.with_installed(|scratch| {
                 let (mut parsed, mut reached_last) = (0, false);
                 while !reached_last && parsed < unit_count {
                     reached_last = parser.fill_next_unit(tile, &parse, row)?;
@@ -989,7 +988,7 @@ inter_fns! {
                         crate::prediction::inter::find_mv_stack::neighbour_state_tests::observe_resolved_unit(&parser.mv_grid);
                     }
                     row.filter_records.publish_into(frame_filter_records);
-                    pixel_commit::replay_recon_row::<T, true>(backend, row, &mut parsed, &mut decoded_any, params.record_motion, scratch, Some(&mut workspace), &mut block_decoded, &shared)?;
+                    pixel_commit::replay_recon_row(backend, row, &mut parsed, &mut decoded_any, params.record_motion, scratch, Some(&mut workspace), &mut block_decoded, &shared)?;
                     if params.record_motion {
                         motion_field.record_blocks(&row.temporal);
                         row.temporal.clear();
@@ -997,9 +996,7 @@ inter_fns! {
                 }
                 if !reached_last { return Err(invalid_inter_tile_scheduling_state()); }
                 Ok(())
-            });
-            crate::pipeline::general_intra::swap_general_intra_scratch(ordered.general_intra_mut(), &mut workspace);
-            result?;
+            })?;
             let (mut output, next_parse_state) = parser.into_output();
             parse_state = next_parse_state;
             if let Some((mut cdef, mut gdf, mut ccso)) = frame_filters {

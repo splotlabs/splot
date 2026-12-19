@@ -58,8 +58,6 @@ fn workspace_alloc_copy_freeze_and_validation() {
             .unwrap_err(),
         w8.copy_rect_within_plane(y, rc(0, 0, 4, 4), rc(0, 0, 2, 2))
             .unwrap_err(),
-        w8.take_intra_prediction_buffer(IntraPredictionScratchBuffer::Primary, y, 65 * 65)
-            .unwrap_err(),
         CurrentFrameWorkspace::<u8>::new(fi10, 0).unwrap_err(),
         w10.write_rect_with(b, y, rc(0, 0, 2, 2), &[0, 0, 1024, 0], 2)
             .unwrap_err(),
@@ -71,7 +69,6 @@ fn workspace_alloc_copy_freeze_and_validation() {
             ReconError::WorkspaceRectOutOfBounds { .. },
             ReconError::StrideTooSmall { .. },
             ReconError::BufferLengthMismatch { .. },
-            ReconError::InvalidBounds { .. },
             ReconError::InvalidBounds { .. },
             ReconError::SampleTypeUnsupportedBitDepth { .. },
             ReconError::SampleOutOfRange { .. },
@@ -194,13 +191,6 @@ fn clipped_residuals_surfaces_bands_and_packed_publish() {
         (Some(&[42u8; 4][..]), Some(&[42u8; 4][..]))
     );
     assert_eq!((crn.left_samples(), crn.above_samples()), (None, None));
-    let mut sc = IntraPredictionScratch::with_capacity(64);
-    let buf = sc
-        .take_buffer(IntraPredictionScratchBuffer::Primary, py, 16)
-        .unwrap();
-    assert_eq!(buf.len(), 16);
-    sc.recycle_buffer(IntraPredictionScratchBuffer::Primary, buf);
-    ws.swap_intra_prediction_scratch(&mut sc);
     let mut rec = ws.freeze_in_place_clamped().unwrap().into_plane_samples();
     let mut w2 =
         CurrentFrameWorkspace::<u8>::new_recycled_for_frame(fi, ks, &mut rec, true).unwrap();

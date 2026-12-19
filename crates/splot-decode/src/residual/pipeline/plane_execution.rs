@@ -306,13 +306,13 @@ impl ParsedResidualPlane {
                         let ResidualReconstructionPlan::Luma(RectLumaPlan::Palette { palette, use_tcq }) = plane.reconstruction else {
                             return Err(GeneralIntraResidualError::InvalidReconstructionState { context: "luma palette color map" });
                         };
-                        let be = ctx.backend;
-                        return reconstruct::with_palette_prediction(be, ctx.workspace, palette, map, |ws, pred| {
+                        let (be, qindex, luma_context) = (ctx.backend, ctx.qindex, ctx.luma_context);
+                        return reconstruct::with_palette_prediction(be, ctx.workspace, &mut ctx.scratch.intra_prediction, palette, map, |ws, pred| {
                             for unit in units {
                                 let plan = plane.transform_unit_plan(unit)?;
                                 let (offset, stride) = plane.palette_unit_origin(&plan)?;
                                 let block = CoeffBlock::new(&unit.coeffs, coeffs_arena)?;
-                                let tg = BlockTarget::from_log2(PlaneId::Y, (plan.x as usize, plan.y as usize), (plan.tx.width_log2(), plan.tx.height_log2()), ctx.qindex, ws.info().bit_depth())?.with_luma(use_tcq, Some(ctx.luma_context));
+                                let tg = BlockTarget::from_log2(PlaneId::Y, (plan.x as usize, plan.y as usize), (plan.tx.width_log2(), plan.tx.height_log2()), qindex, ws.info().bit_depth())?.with_luma(use_tcq, Some(luma_context));
                                 #[cfg(feature = "block-evidence")]
                                 reconstruct::record_pred_evidence(tg, block.eob, &pred[offset..], stride);
                                 let rect = splot_recon::PlaneRect::new(tg.x, tg.y, tg.size.width(), tg.size.height())?;

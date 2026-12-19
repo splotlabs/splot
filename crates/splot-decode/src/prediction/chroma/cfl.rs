@@ -137,10 +137,10 @@ pred_fns! {
             let predict = |out: &mut [T], stride: usize| predictor.predict_block_with(backend, linear, centre, width, out, stride).then_some(()).ok_or(MHCCP_GEOMETRY);
             let target = block.target(plane_id);
             if predict_intra_in_frame(backend, workspace, coeffs, target, predict)? { continue; }
-            cfl_prediction.clear();
-            cfl_prediction.resize(width * height, T::default());
-            predict(cfl_prediction.as_mut_slice(), width)?;
-            commit_intra_prediction(backend, workspace, coeffs, cfl_prediction, target)?;
+            let len = width * height;
+            ensure_len(cfl_prediction, len);
+            predict(&mut cfl_prediction[..len], width)?;
+            commit_intra_prediction(backend, workspace, coeffs, &cfl_prediction[..len], target)?;
         }
         Ok(())
     };

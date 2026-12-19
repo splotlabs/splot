@@ -20,7 +20,7 @@ inter_structs! {
     struct TileCommit[T: ReconSample] {
         next: usize, handed_rows: usize, sealed_rows: usize, closed_rows: usize,
         ordered: Box<deferred_recon::InterReconScratch<T>>, workspace: Option<CurrentFrameWorkspace<T>>,
-        lent: bool, intra_prediction_scratch: splot_recon::IntraPredictionScratch<T>,
+        lent: bool,
         block_decoded: TileBlockDecodedState, block_decoded_tile: Option<usize>, decoded_any: bool,
     }
     struct ScheduledFrontier[T: ReconSample] {
@@ -82,7 +82,6 @@ inter_structs! {
         reference: Option<Arc<InterReferenceState<T>>>, pub(crate) initial_cdfs: Option<Arc<FrameCdfSubset>>,
         carry: crate::filters::wienerns_lr::recon::StripeCarry<T>,
         pub(crate) recon_band: Option<CurrentFrameWorkspace<T>>,
-        intra_prediction_scratch: splot_recon::IntraPredictionScratch<T>,
     }
 }
 
@@ -196,7 +195,7 @@ impl<T: ReconSample> TileRecon<T> {
                     }
                     let shared = context.recon(tile.tile_offset, &self.temporal);
                     let row = &mut ready.row;
-                    pixel_commit::replay_recon_row::<T, false>(
+                    pixel_commit::replay_recon_row(
                         backend, row, &mut commit.next, &mut commit.decoded_any, motion_owed,
                         scratch, commit.workspace.as_mut(), &mut commit.block_decoded, &shared,
                     )?;
@@ -229,13 +228,12 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
             filters.clear();
             let carry = core::mem::take(&mut self.frontier.get_mut().carry);
             let commit = self.recon.commit.into_inner().filter(|c| c.next == self.recon.unit_count);
-            let (ordered, recon_band, intra_prediction_scratch) =
-                commit.map_or_else(Default::default, |c| (Some(c.ordered), c.workspace, c.intra_prediction_scratch));
+            let (ordered, recon_band) = commit.map_or_else(Default::default, |c| (Some(c.ordered), c.workspace));
             *reusable = ScheduledTileWorkspace {
                 payload: self.payload.into_inner().unwrap_or_default(), ordered, grids: resolve.grids,
                 resolve_states: resolve.states, batches: self.recon.batches, filters,
                 reference: Some(self.recon.reference), initial_cdfs: self.recon.initial_cdfs, carry,
-                recon_band: recon_band.or_else(|| reusable.recon_band.take()), intra_prediction_scratch,
+                recon_band: recon_band.or_else(|| reusable.recon_band.take()),
             };
         };
         pub(crate) const fn len(&self) -> usize => self.recon.batch_count;
@@ -355,9 +353,8 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
                 let sealed = sealed.as_mut().ok_or_else(invalid_inter_tile_scheduling_state)?;
                 if commit.lent {
                     let lent = commit.workspace.take().ok_or_else(invalid_inter_tile_scheduling_state)?;
-                    let scratch = sealed.return_commit_rows(lent)?;
-                    if end < height { commit.workspace = Some(sealed.lend_commit_rows(end, height, scratch)?); }
-                    else { commit.intra_prediction_scratch = scratch; }
+                    sealed.return_commit_rows(lent)?;
+                    if end < height { commit.workspace = Some(sealed.lend_commit_rows(end, height)?); }
                 } else {
                     let ws = commit.workspace.as_ref().ok_or_else(invalid_inter_tile_scheduling_state)?;
                     sealed.copy_rows_from(ws, commit.sealed_rows..end)?;
@@ -611,8 +608,7 @@ inter_fns! {
             (Some(workspace.ok_or_else(invalid_inter_tile_scheduling_state)?), false)
         } else {
             if workspace.is_some() { return Err(invalid_inter_tile_scheduling_state()); }
-            let scratch = core::mem::take(&mut reusable.intra_prediction_scratch);
-            (Some(sealed.lend_commit_rows(0, info.storage_luma_size().height(), scratch)?), true)
+            (Some(sealed.lend_commit_rows(0, info.storage_luma_size().height())?), true)
         };
         let mut carry = core::mem::take(&mut reusable.carry);
         carry.clear();
@@ -623,7 +619,6 @@ inter_fns! {
                 commit: Mutex::new(Some(TileCommit {
                     next: 0, handed_rows: 0, sealed_rows: 0, closed_rows: 0,
                     ordered: reusable.ordered.take().unwrap_or_default(), workspace, lent,
-                    intra_prediction_scratch: splot_recon::IntraPredictionScratch::new(),
                     block_decoded: TileBlockDecodedState::default(), block_decoded_tile: None, decoded_any: false,
                 })),
                 info, kernels, bounds, workers, prepass_block_decoded, motion: motion_handle, params,
@@ -799,9 +794,9 @@ mod tests {
             let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)?.backend();
             let (mut scratch, mut block_decoded, mut exp_ord, mut dec_any) = (super::deferred_recon::InterReconScratch::<u8>::default(), super::TileBlockDecodedState::default(), 0, true);
             let shared = super::deferred_recon::ReconShared::new(splot_core::span::ByteOffset::new(0), &temporal, &empty_ref, (&[], &ref_facts), &sequence, &core, false, false, splot_recon::BitDepth::Eight);
-            assert!(super::pixel_commit::replay_recon_row::<u8, false>(backend, &mut super::ReconRow::default(), &mut exp_ord, &mut dec_any, true, &mut scratch, None, &mut block_decoded, &shared).is_ok() && exp_ord == 1);
+            assert!(super::pixel_commit::replay_recon_row(backend, &mut super::ReconRow::default(), &mut exp_ord, &mut dec_any, true, &mut scratch, None, &mut block_decoded, &shared).is_ok() && exp_ord == 1);
             let mut nonempty = super::ReconRow { ordinal: 1, superblocks: vec![super::ReconSuperblock { origin: [0, 0], entries: 0..0, allow_extra_ibc_range: false, bru_inactive: false }], ..Default::default() };
-            let res = super::pixel_commit::replay_recon_row::<u8, false>(backend, &mut nonempty, &mut exp_ord, &mut dec_any, true, &mut scratch, None, &mut block_decoded, &shared);
+            let res = super::pixel_commit::replay_recon_row(backend, &mut nonempty, &mut exp_ord, &mut dec_any, true, &mut scratch, None, &mut block_decoded, &shared);
             assert!(matches!(res, Err(crate::DecodeError::HeaderState { source: crate::DecodeHeaderStateError::InvalidInterTileSchedulingState })));
             Ok(())
         }

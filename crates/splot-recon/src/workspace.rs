@@ -35,8 +35,6 @@ pub use workspace_rows::IntraBlockFrame;
 /// Raw mutable padded plane backing parts: `(backing, backing_len, coded_origin, stride, size, border)`.
 pub type PaddedPlaneMut<T> = (core::ptr::NonNull<T>, usize, usize, usize, PlaneSize, u16);
 
-const MAX_INTRA_PREDICTION_SAMPLES: usize = 64 * 64;
-
 /// Mutable current-frame reconstruction workspace owning checked plane storage.
 #[derive(Debug)]
 pub struct CurrentFrameWorkspace<T: ReconSample> {
@@ -44,48 +42,7 @@ pub struct CurrentFrameWorkspace<T: ReconSample> {
     y: CurrentFramePlane<T>,
     u: Option<CurrentFramePlane<T>>,
     v: Option<CurrentFramePlane<T>>,
-    intra_prediction_scratch: IntraPredictionScratch<T>,
     kernels: KernelSelection,
-}
-
-/// Selects one of the two reusable current-frame intra-prediction buffers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum IntraPredictionScratchBuffer {
-    /// Primary prediction storage used by every intra mode.
-    Primary,
-    /// Secondary prediction storage used while blending two predictors.
-    Secondary,
-}
-
-/// Two reusable prediction buffers owned by one reconstruction task.
-#[derive(Debug, Eq, PartialEq)]
-pub struct IntraPredictionScratch<T: ReconSample> {
-    buffers: [Vec<T>; 2],
-}
-impl<T: ReconSample> IntraPredictionScratch<T> {
-    crate::pub_getters! {
-        "Creates empty reusable prediction buffers." const fn new() -> Self => Self { buffers: [Vec::new(), Vec::new()] };
-        "Creates two reusable prediction buffers with equal initial capacity."
-        #[must_use] fn with_capacity(cap: usize) -> Self => Self { buffers: core::array::from_fn(|_| Vec::with_capacity(cap)) };
-        "Returns a prediction buffer to this scratch owner for reuse."
-        fn recycle_buffer(&mut self, slot: IntraPredictionScratchBuffer, buf: Vec<T>) => *self.buffer_mut(slot) = buf;
-        "Takes one prediction buffer of `sample_count` samples from this scratch owner."
-        fn take_buffer(&mut self, slot: IntraPredictionScratchBuffer, plane: PlaneId, count: usize) -> Result<Vec<T>> => {
-            if count > MAX_INTRA_PREDICTION_SAMPLES { return Err(bounds_err("intra prediction scratch exceeds max block")); }
-            let mut buf = mem::take(self.buffer_mut(slot));
-            if buf.capacity() < count { buf.try_reserve_exact(count - buf.len()).map_err(|_| ReconError::WorkspaceAllocationFailed { plane, context: "intra prediction scratch" })?; }
-            buf.resize(count, T::default());
-            Ok(buf)
-        };
-    }
-    fn buffer_mut(&mut self, slot: IntraPredictionScratchBuffer) -> &mut Vec<T> {
-        &mut self.buffers[usize::from(slot == IntraPredictionScratchBuffer::Secondary)]
-    }
-}
-impl<T: ReconSample> Default for IntraPredictionScratch<T> {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 #[derive(Debug)]
@@ -377,7 +334,6 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     pub(super) fn build_planes(
         info: DecodedFrameInfo,
         kernels: KernelSelection,
-        scratch: IntraPredictionScratch<T>,
         reject_mono_chroma: bool,
         mut make: impl FnMut(PlaneId, PlaneSize, PlaneRect) -> Result<CurrentFramePlane<T>>,
     ) -> Result<Self> {
@@ -399,7 +355,6 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
             y,
             u,
             v,
-            intra_prediction_scratch: scratch,
             kernels,
         })
     }
@@ -411,15 +366,9 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         extend: bool,
     ) -> Result<Self> {
         let pool = rec.pool.clone();
-        Self::build_planes(
-            info,
-            kernels,
-            IntraPredictionScratch::new(),
-            false,
-            |pl, sz, rc| {
-                CurrentFramePlane::new(pl, sz, rc, fill, rec.take(pl), pool.as_ref(), extend)
-            },
-        )
+        Self::build_planes(info, kernels, false, |pl, sz, rc| {
+            CurrentFramePlane::new(pl, sz, rc, fill, rec.take(pl), pool.as_ref(), extend)
+        })
     }
     crate::pub_getters! {
         "Creates a workspace from decoded-frame metadata and an initial fill."
@@ -452,12 +401,6 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         fn write_rect_with(&mut self, be: SimdBackend, pl: PlaneId, rc: PlaneRect, s: &[T], st: usize) -> Result<()> => CurrentFrameSurface::Frame(self).write_rect_with(be, pl, rc, s, st);
         "Writes a contiguous rectangular prediction block into `plane` using `backend`."
         fn write_rect_block_with(&mut self, be: SimdBackend, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize, s: &[T]) -> Result<()> => CurrentFrameSurface::Frame(self).write_rect_block_with(be, pl, x, y, sz, s);
-        "Takes a reusable, initialized intra-prediction buffer from this workspace."
-        fn take_intra_prediction_buffer(&mut self, slot: IntraPredictionScratchBuffer, pl: PlaneId, count: usize) -> Result<Vec<T>> => self.intra_prediction_scratch.take_buffer(slot, pl, count);
-        "Returns an intra-prediction buffer to its reusable workspace slot."
-        fn recycle_intra_prediction_buffer(&mut self, slot: IntraPredictionScratchBuffer, buf: Vec<T>) => self.intra_prediction_scratch.recycle_buffer(slot, buf);
-        "Exchanges reusable intra-prediction storage with a reconstruction task."
-        fn swap_intra_prediction_scratch(&mut self, scratch: &mut IntraPredictionScratch<T>) => mem::swap(&mut self.intra_prediction_scratch, scratch);
         "Freezes the workspace into an immutable decoded frame." fn freeze(mut self) -> Result<DecodedFrame<T>> => self.freeze_planes(true, false);
         "`Self::freeze` without the sample-range scan, for a decoder workspace." fn freeze_in_place_clamped(&mut self) -> Result<DecodedFrame<T>> => self.freeze_planes(false, false);
         "`Self::freeze_in_place_clamped` when `preextended` already populated padded borders." fn freeze_in_place_clamped_with_borders(&mut self, preextended: bool) -> Result<DecodedFrame<T>> => self.freeze_planes(false, preextended);

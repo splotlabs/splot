@@ -265,15 +265,14 @@ fn concurrent_stripes_reset_frontier_and_commit_bands() {
     let (_slot, writer, pr) = pending::<u8>(16, 64, PixelFormat::Yuv420);
     pr.begin(&[(0, 64)]).unwrap();
     let mut rows = pr.frontier_rows().unwrap();
-    let scratch = splot_recon::IntraPredictionScratch::new;
     let whole = |y, h| PlaneRect::new(0, y, 16, h).unwrap();
-    let mut band = rows.lend_commit_rows(0, 16, scratch()).unwrap();
-    assert!(rows.lend_commit_rows(16, 16, scratch()).is_err());
+    let mut band = rows.lend_commit_rows(0, 16).unwrap();
+    assert!(rows.lend_commit_rows(16, 16).is_err());
     band.fill_rect(PlaneId::Y, whole(0, 16), 1).unwrap();
     band.fill_rect(PlaneId::U, PlaneRect::new(0, 0, 8, 8).unwrap(), 1).unwrap();
     assert!(band.fill_rect(PlaneId::Y, whole(16, 1), 1).is_err());
-    let kept = rows.return_commit_rows(band).unwrap();
-    let mut band = rows.lend_commit_rows(16, 16, kept).unwrap();
+    rows.return_commit_rows(band).unwrap();
+    let mut band = rows.lend_commit_rows(16, 16).unwrap();
     assert!(rows.with_plane_rows_mut(PlaneId::Y, 0, 16, |_, _, _, _, _| ()).is_none() && rows.with_plane_rows_mut(PlaneId::U, 0, 8, |_, _, _, _, _| ()).is_none() && !rows.publish_final_rows(16));
     std::thread::scope(|s| {
         s.spawn(|| {
@@ -290,7 +289,7 @@ fn concurrent_stripes_reset_frontier_and_commit_bands() {
     rows.with_plane_rows_mut(PlaneId::Y, 0, 64, |s, st, _, _, _| seen.extend(s.chunks(st).map(|r| r[0]))).unwrap();
     assert_eq!((&seen[..14], seen[15], &seen[16..32]), (&[7; 14][..], 1, &[2; 16][..]));
     assert!(rows.publish_final_rows(16));
-    let _band = rows.lend_commit_rows(32, 16, scratch()).unwrap();
+    let _band = rows.lend_commit_rows(32, 16).unwrap();
     drop(rows);
     assert!(pr.freeze_workspace(writer).is_err());
 }
