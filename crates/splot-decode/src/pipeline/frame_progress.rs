@@ -128,7 +128,7 @@ impl<T: ReconSample> DirectPlaneTarget<T> {
             // SAFETY: disjoint checked stripes are lent once each; the whole workspace only with none leased.
             unsafe { slice::from_raw_parts_mut(self.region.samples.as_ptr(), self.region.len) }
         };
-        #[cfg(any(test, feature = "block-evidence"))]
+        #[cfg(test)]
         #[inline] pub(crate) fn row(&self, y: usize) -> Option<&[T]> => {
             let start = y.checked_sub(self.region.origin_y)?.checked_mul(self.region.stride)?;
             self.samples().get(start..start.checked_add(self.region.width)?)

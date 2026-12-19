@@ -103,6 +103,7 @@ pub(crate) fn ccso_filter_strip<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     mut dst: [Option<PlaneStripMut<'_, T>>; CCSO_PLANES],
     deblocked_y: PlaneStrip<'_, T>,
+    luma_cols: (usize, usize),
     grid: &CcsoUnitGrid,
     config: &CcsoFrameConfig,
     lossless_grid: Option<&crate::filters::lossless::LosslessBlockGrid>,
@@ -123,6 +124,7 @@ pub(crate) fn ccso_filter_strip<T: ReconSample>(
                 backend,
                 destination,
                 deblocked_y,
+                luma_cols,
                 plane,
                 prepared,
                 grid,
@@ -145,6 +147,7 @@ fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     destination: &mut PlaneStripMut<'_, D>,
     curr_luma: PlaneStrip<'_, L>,
+    (luma_x0, luma_x1): (usize, usize),
     plane: usize,
     config: &CcsoPlaneConfig,
     grid: &CcsoUnitGrid,
@@ -201,8 +204,16 @@ fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
                 luma_tile_clamp(tile_cols, mi_col, frame_max_luma_x),
             )
         };
-        let mut next = 0;
-        while next < width {
+        let (x_start, x_end) = (
+            luma_x0 >> sub_x,
+            if luma_x1 >= curr_luma.width {
+                width
+            } else {
+                (luma_x1 >> sub_x).min(width)
+            },
+        );
+        let mut next = x_start / step_w * step_w;
+        while next < x_end {
             let (x, (enabled, clamp)) = (next, unit(next));
             next = x.saturating_add(step_w);
             if !enabled {
@@ -217,7 +228,7 @@ fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
                 }
                 continue;
             }
-            while next < width && unit(next) == (true, clamp) {
+            while next < x_end && unit(next) == (true, clamp) {
                 next = next.saturating_add(step_w);
             }
             let (y_span, x_span) = (
@@ -225,7 +236,7 @@ fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
                     destination.origin_y.max(y),
                     destination_end_y.min(y.saturating_add(step_h)),
                 ),
-                (x, width.min(next)),
+                (x.max(x_start), x_end.min(next)),
             );
             let mut lossless =
                 |restore: bool, dst: &mut PlaneStripMut<'_, D>| -> Result<(), CcsoError> {

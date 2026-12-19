@@ -240,24 +240,24 @@ def_fns! {
         CdefStrengths { y_pri: p.y_pri, y_sec: p.y_sec, uv_pri: p.uv_pri, uv_sec: p.uv_sec, damping: p.damping, coeff_shift, uv_dir: CDEF_UV_DIR[sx][sy] };
     pub(crate) fn fill_cdef_units(units: &mut [Option<CdefUnitFilters>; 8], strengths: &[CdefFrameParams], coeff_shift: u32, subsampling: (usize, usize)) =>
         for (i, unit) in units.iter_mut().enumerate() { *unit = strengths.get(i).map(|&p| CdefUnitFilters::new(&cdef_strengths(p, coeff_shift, subsampling))); };
-    pub(crate) fn cdef_filter_range[T: ReconSample](backend: SimdBackend, lookup: &CdefLookup<'_>, r_range: core::ops::Range<usize>, src: SrcStrips<'_, T>, (mut dst_y, mut dst_u, mut dst_v): DstStrips<'_, T>, scratch: &mut CdefStripScratch) -> Result<(), CdefError> => {
+    pub(crate) fn cdef_filter_range[T: ReconSample](backend: SimdBackend, lookup: &CdefLookup<'_>, (r_range, c_range): (core::ops::Range<usize>, core::ops::Range<usize>), src: SrcStrips<'_, T>, (mut dst_y, mut dst_u, mut dst_v): DstStrips<'_, T>, scratch: &mut CdefStripScratch) -> Result<(), CdefError> => {
         if lookup.skip_grid.is_some_and(|g| !g.fits((lookup.mi_rows, lookup.mi_cols))) { return Err(CdefError::Geometry); }
-        let has_chroma = dst_u.is_some() && dst_v.is_some();
+        let (has_chroma, c_end) = (dst_u.is_some() && dst_v.is_some(), c_range.end.min(lookup.mi_cols));
         for r in r_range.step_by(STEP4) {
-            let (row_span, mut col_span, mut c) = (tile_span(lookup.tile_row_starts, r, lookup.mi_rows), (0, 0), 0);
-            while c < lookup.mi_cols {
+            let (row_span, mut col_span, mut c) = (tile_span(lookup.tile_row_starts, r, lookup.mi_rows), (0, 0), c_range.start);
+            while c < c_end {
                 if c >= col_span.1 { col_span = tile_span(lookup.tile_col_starts, c, lookup.mi_cols); }
                 let unit_end = (c / CDEF_UNIT_MI + 1) * CDEF_UNIT_MI;
                 let Some(strength_index) = lookup.grid.strength_for_mi(r, c)? else { c = unit_end; continue; };
                 let params = lookup.strengths.get(strength_index).copied();
-                if let Some(params) = params && unit_end <= lookup.mi_cols && flat_segment(backend, lookup, params, (r, c), (row_span, col_span), &src, has_chroma) {
+                if let Some(params) = params && c.is_multiple_of(CDEF_UNIT_MI) && unit_end <= c_end && flat_segment(backend, lookup, params, (r, c), (row_span, col_span), &src, has_chroma) {
                     c = unit_end;
                     continue;
                 }
-                while c < unit_end.min(lookup.mi_cols) {
+                while c < unit_end.min(c_end) {
                     if c >= col_span.1 { col_span = tile_span(lookup.tile_col_starts, c, lookup.mi_cols); }
                     if let Some(params) = params && let Some((from, until)) = segment_at(c, col_span, src.0.width, lookup.sub_x)
-                        && cdef_segment(backend, lookup, (params, strength_index), (r, from), c..until, (row_span, col_span), scratch, &src, (dst_y.as_mut(), dst_u.as_mut(), dst_v.as_mut()))?
+                        && cdef_segment(backend, lookup, (params, strength_index), (r, from), c..until.min(c_end), (row_span, col_span), scratch, &src, (dst_y.as_mut(), dst_u.as_mut(), dst_v.as_mut()))?
                     {
                         c = until;
                         continue;

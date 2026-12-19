@@ -138,7 +138,7 @@ fn run_case<T: ReconSample + PartialEq + core::fmt::Debug>(
                 let (cr0, cr1) = (c0.saturating_sub(2), (c1 + 2).min(ch));
                 (Some(strip(&u_src, cw, ch, cr0, cr1)), Some(strip(&v_src, cw, ch, cr0, cr1)), Some(strip_mut(&mut u_out, cw, ch, c0, c1)), Some(strip_mut(&mut v_out, cw, ch, c0, c1)))
             } else { (None, None, None, None) };
-            cdef_filter_range(backend, &lk, sy0 / MI_SIZE..sy1.div_ceil(MI_SIZE).min(mr), (strip(&y_src, w, h, ry0, ry1), su, sv), (Some(strip_mut(&mut y_out, w, h, sy0, sy1)), du, dv), &mut scratch).unwrap();
+            cdef_filter_range(backend, &lk, (sy0 / MI_SIZE..sy1.div_ceil(MI_SIZE).min(mr), 0..usize::MAX), (strip(&y_src, w, h, ry0, ry1), su, sv), (Some(strip_mut(&mut y_out, w, h, sy0, sy1)), du, dv), &mut scratch).unwrap();
         }
         assert_eq!(y_out, scalar_cdef(&y_src, (w, h), (0, 0), (mr, mc), &lk, &dirs, PlaneId::Y));
         if has_uv {

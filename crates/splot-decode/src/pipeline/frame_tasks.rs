@@ -23,7 +23,7 @@ use crate::block_evidence::{DecoderStage as TimedStage, timing::FrameTimer};
 use crate::error::DecodeError;
 use crate::filters::wienerns_lr::FrameFilterRecords;
 use crate::filters::wienerns_lr::recon::{
-    OwnedFilterFinish, OwnedFilterFrontier, OwnedFilterJob, OwnedFilterShell,
+    FilterUnit, OwnedFilterFinish, OwnedFilterFrontier, OwnedFilterJob, OwnedFilterShell,
 };
 use crate::prediction::inter::{
     self, ScheduledTileRecon, ScheduledTileWorkspace,
@@ -33,7 +33,7 @@ use crate::reference::buffer::RefSlots;
 use crate::support::decode_buffers::DecodeBuffers;
 use crate::{DecodeOptions, DecodePlannedObu, Result};
 
-type FilterJobs<T> = Mutex<Vec<Option<OwnedFilterJob<T>>>>;
+type FilterJobs<T> = Mutex<Vec<Option<FilterUnit<T>>>>;
 type MotionDeps = RefSlots<Option<inter::MotionFieldHandle>>;
 
 const PARSE: usize = 0;
@@ -465,7 +465,7 @@ impl<T: SplitSample> SplitFrameTyped for SplitFrame<T> {
             let (early, progress) = (take_opt(&self.early)?, self.finish.lock().as_ref().ok_or_else(inv_sched)?.finish.progress_handle());
             let (sched, pf) = early.prepare_scheduled(&mut self.workspace.lock(), &mut self.core.temporal.lock(), Arc::clone(&self.workers), progress)?;
             let dims = (sched.resolve_len(), sched.len(), sched.frontier_len(), sched.filter_count(), sched.resolve_ready(0));
-            self.filter_jobs.lock().resize_with(dims.3, || None);
+            self.filter_jobs.lock().reserve(dims.3);
             *self.pending_filters.lock() = Some(pf);
             self.recon.set(sched).map_err(|_| inv_sched()).map(|()| dims)
         };
@@ -492,22 +492,8 @@ impl<T: SplitSample> SplitFrameTyped for SplitFrame<T> {
             let recon = self.recon_state()?;
             let mut prog = recon.frontier(be, row)?;
             self.core.closed_rows.fetch_max(prog.handed_rows, Ordering::AcqRel);
-            let (mut published, mut out) = (0usize, Ok(()));
-            {
-                let mut jobs = self.filter_jobs.lock();
-                for flt in prog.filters.drain(..) {
-                    let st = flt.stripe();
-                    let Some(slot) = jobs.get_mut(st) else {
-                        out = Err(super::unsupported("inter_admission_filter_index", None, "scheduled filter stripe index is out of range"));
-                        break;
-                    };
-                    *slot = Some(flt);
-                    self.core.filter.publish(st);
-                    published += 1;
-                }
-            }
+            let mut published = publish_filter_units(&mut self.filter_jobs.lock(), &self.core.filter, prog.filters.drain(..));
             recon.recycle_filter_jobs(core::mem::take(&mut prog.filters));
-            out?;
             if let Some(flt) = prog.output {
                 *self.output_filter.lock() = Some(flt);
                 self.core.output_ready.store(true, Ordering::Release);
@@ -515,7 +501,7 @@ impl<T: SplitSample> SplitFrameTyped for SplitFrame<T> {
             }
             Ok(published)
         };
-        fn filter(&self, be: SimdBackend, stripe: usize) -> Result<()> => run_filter_stripe(be, &self.filter_jobs, &self.core.filter_error, stripe);
+        fn filter(&self, be: SimdBackend, unit: usize) -> Result<()> => run_filter_unit(be, (&self.filter_jobs, &self.core.filter, &self.core.wake), &self.core.filter_error, unit);
         fn output(&self) -> Result<()> => {
             if let Some(err) = self.core.filter_error.lock().take() { return Err(err); }
             let (finish, flt) = (take_opt(&self.finish)?.finish, take_opt(&self.output_filter)?);
@@ -727,18 +713,16 @@ impl<T: SplitSample> FinishFrame<T> {
             *self.finish.lock() = Some(finish);
             let frontier = walked.into_frontier(progress, self.filter_shell.lock().take())?;
             let stripes = frontier.stripes();
-            self.filter_jobs.lock().resize_with(stripes, || None);
+            self.filter_jobs.lock().reserve(stripes);
             self.filter.set_total(stripes);
             self.stages[FINISH_ADVANCE].set_rows(stripes);
             *self.frontier.lock() = Some(frontier);
             self.started.store(true, Ordering::Release);
             Ok(())
         };
-        fn advance(&self, be: SimdBackend, stripe: usize) -> Result<()> => {
+        fn advance(&self, be: SimdBackend) -> Result<usize> => {
             let job = self.frontier.lock().as_mut().ok_or_else(inv_sched)?.advance(be)?.ok_or_else(inv_sched)?;
-            *self.filter_jobs.lock().get_mut(stripe).ok_or_else(inv_sched)? = Some(job);
-            self.filter.publish(stripe);
-            Ok(())
+            Ok(publish_filter_units(&mut self.filter_jobs.lock(), &self.filter, core::iter::once(job)))
         };
         fn output(&self) -> Result<()> => {
             if let Some(err) = self.filter_error.lock().take() { return Err(err); }
@@ -755,10 +739,11 @@ impl<T: SplitSample> FinishFrame<T> {
         };
         fn run_with_backend(&self, be: SimdBackend, claim: Claim, _: usize) => {
             #[cfg(feature = "block-evidence")] let interval = self.timer.as_ref().map(FrameTimer::start);
+            let mut units = 0;
             let out = match claim.stage {
                 FINISH_INIT => self.init(),
-                FINISH_ADVANCE => self.advance(be, claim.row),
-                FINISH_FILTER => run_filter_stripe(be, &self.filter_jobs, &self.filter_error, claim.row),
+                FINISH_ADVANCE => self.advance(be).map(|n| units = n),
+                FINISH_FILTER => run_filter_unit(be, (&self.filter_jobs, &self.filter, &self.wake), &self.filter_error, claim.row),
                 _ => self.output(),
             };
             #[cfg(feature = "block-evidence")] if let Some((timer, start)) = interval { timer.record(start, match claim.stage {
@@ -769,7 +754,7 @@ impl<T: SplitSample> FinishFrame<T> {
             if let Err(err) = out { self.fail(err); return; }
             let notify = match claim.stage {
                 FINISH_INIT => 1,
-                FINISH_ADVANCE => 1 + usize::from(!self.stages[FINISH_ADVANCE].is_finished()),
+                FINISH_ADVANCE => units + usize::from(!self.stages[FINISH_ADVANCE].is_finished()),
                 FINISH_FILTER => usize::from(self.filter.is_finished() && self.stages[FINISH_ADVANCE].is_finished()),
                 _ => 0,
             };
@@ -878,10 +863,29 @@ impl RowPools {
 }
 
 def_fns! {
-    fn run_filter_stripe[T: SplitSample](be: SimdBackend, jobs: &FilterJobs<T>, error: &Mutex<Option<DecodeError>>, stripe: usize) -> Result<()> => {
-        let job = jobs.lock().get_mut(stripe).and_then(Option::take).ok_or_else(inv_sched)?;
+    /// Runs one filter unit; a whole stripe started while workers are parked is first shared with them by columns.
+    fn run_filter_unit[T: SplitSample](be: SimdBackend, (jobs, stage, wake): (&FilterJobs<T>, &StripeStage, &RowWake), error: &Mutex<Option<DecodeError>>, unit: usize) -> Result<()> => {
+        let (mut job, parked) = (jobs.lock().get_mut(unit).and_then(Option::take).ok_or_else(inv_sched)?, wake.parked_workers());
+        if parked > 0 { job = share_filter_stripe(job, parked + 1, (jobs, stage, wake)); }
         if let Err(failure) = job.run(be) { error.lock().get_or_insert(failure); }
         Ok(())
+    };
+    /// Splits a whole stripe into parts, queues all but the returned first; out of line, as inlined it cost 0.8% CPU at 4-6 threads.
+    #[inline(never)]
+    fn share_filter_stripe[T: SplitSample](job: FilterUnit<T>, parts: usize, (jobs, stage, wake): (&FilterJobs<T>, &StripeStage, &RowWake)) -> FilterUnit<T> => {
+        let FilterUnit::Whole(whole) = job else { return job; };
+        let mut queued = jobs.lock();
+        let (first, own) = (queued.len(), whole.split(parts, |part| queued.push(Some(part))));
+        let shared = queued.len() - first;
+        if shared > 0 { stage.add_total(shared); stage.publish(queued.len() - 1); drop(queued); wake.notify_many(shared); }
+        own
+    };
+    /// Queues whole-stripe filter units; returns how many were published.
+    fn publish_filter_units[T: SplitSample](units: &mut Vec<Option<FilterUnit<T>>>, stage: &StripeStage, jobs: impl Iterator<Item = OwnedFilterJob<T>>) -> usize => {
+        let first = units.len();
+        units.extend(jobs.map(|job| Some(FilterUnit::Whole(job))));
+        if units.len() > first { stage.publish(units.len() - 1); }
+        units.len() - first
     };
 }
 

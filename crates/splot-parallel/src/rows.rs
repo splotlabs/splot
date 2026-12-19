@@ -94,6 +94,13 @@ impl RowWake {
             target.wake_workers(count);
         }
     }
+
+    /// Workers parked for lack of work right now; `0` for a detached wake.
+    #[must_use]
+    #[inline]
+    pub fn parked_workers(&self) -> usize {
+        self.0.as_ref().map_or(0, |target| target.parked_workers())
+    }
 }
 
 #[derive(Default)]
@@ -146,6 +153,11 @@ impl<W: FrameWork + Clone + 'static> WakeTarget for Core<W> {
     #[inline]
     fn wake_driver(&self) {
         self.driver.wake();
+    }
+
+    #[inline]
+    fn parked_workers(&self) -> usize {
+        self.idle.parked_hint()
     }
 }
 

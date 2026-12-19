@@ -260,6 +260,7 @@ pub fn gdf_errors_with_recorder(
             backend,
             core,
             (width, height, start, stripe_h, width),
+            (0, width),
             Some((sep, cdef_stride)),
             &mut output,
             (grid.as_ref(), None),

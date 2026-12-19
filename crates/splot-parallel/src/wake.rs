@@ -84,6 +84,7 @@ impl WaitSignal {
 pub(crate) trait WakeTarget: Send + Sync {
     fn wake_workers(&self, count: usize);
     fn wake_driver(&self);
+    fn parked_workers(&self) -> usize;
 }
 
 thread_local! {
@@ -275,6 +276,12 @@ impl IdleWake {
     #[inline]
     pub(crate) fn is_shutdown(&self) -> bool {
         self.shutdown.0.load(Ordering::Acquire)
+    }
+
+    /// Parked workers at the last count update, read without taking the wake lock.
+    #[inline]
+    pub(crate) fn parked_hint(&self) -> usize {
+        unpack_counts(self.counts_mirror.0.load(Ordering::Acquire)).0
     }
 
     /// Bumps `work_epoch` and returns `(budget, in_transit)` for a pre-claiming scheduler.
