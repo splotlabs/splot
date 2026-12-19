@@ -484,7 +484,7 @@ mc_fns! {
         Ok([view(0)?, view(1)?])
     };
 
-    fn translational_compound_plane['a, T: ReconSample](info: DecodedFrameInfo, block: &CompoundMcBlock<'a, T>, plane: PlaneId, sub_x: u32, sub_y: u32, offset: ByteOffset) -> Result<TranslationalCompoundPlane<'a, T>> => {
+    #[inline(always)] fn translational_compound_plane['a, T: ReconSample](info: DecodedFrameInfo, block: &CompoundMcBlock<'a, T>, plane: PlaneId, sub_x: u32, sub_y: u32, offset: ByteOffset) -> Result<TranslationalCompoundPlane<'a, T>> => {
         let plane = compound_subpel_plane(block, plane, sub_x, sub_y, offset)?;
         let params = plane.scalings.map(|s| s.subpel_params(block.interp, plane.block_w, plane.block_h, info.bit_depth()));
         Ok(TranslationalCompoundPlane { plane, params })

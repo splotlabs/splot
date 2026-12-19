@@ -3,25 +3,13 @@
 
 //! The unscaled § 7.13.3.18 convolution on 128-bit `i16` lanes, for every sample type and block width.
 
-use super::block::{self, Block, Sample, Sink, Taps};
+use super::block::{Block, Sink, Taps};
 use super::{
     INTER_ROUND0, NUM_PHASES, NUM_TAPS, SCALE_SUBPEL_BITS, SUBPEL_FILTERS, SUBPEL_MASK,
     SubpelPredictParams, scaled_position,
 };
 use crate::PlaneSlice;
 use fearless_simd::{Simd, i16x8, i32x4, prelude::*, u8x16, u16x8};
-use splot_core::simd::SimdBackend;
-
-pub(super) fn predict_staged<T: Sample>(
-    backend: SimdBackend,
-    block: &Block<'_, T>,
-    sink: &mut Sink<'_>,
-) {
-    let len = block::stage_needed(block);
-    block::with_stage(len, None, |stage| {
-        predict(backend, block, sink, stage);
-    });
-}
 
 #[derive(Clone, Copy)]
 enum Src<'a> {
@@ -493,25 +481,6 @@ fn tap_sums<S: Simd>(
 }
 
 #[inline]
-fn tap_sums4<S: Simd>(
-    pairs: usize,
-    w: &[i16x8<S>; 8],
-    mut row: impl FnMut(usize) -> i16x8<S>,
-) -> i32x4<S> {
-    let mut sum = row(0).widening_mul(w[0]).0 + row(1).widening_mul(w[1]).0;
-    if pairs >= 2 {
-        sum += row(2).widening_mul(w[2]).0 + row(3).widening_mul(w[3]).0;
-    }
-    if pairs >= 3 {
-        sum += row(4).widening_mul(w[4]).0 + row(5).widening_mul(w[5]).0;
-    }
-    if pairs >= 4 {
-        sum += row(6).widening_mul(w[6]).0 + row(7).widening_mul(w[7]).0;
-    }
-    sum
-}
-
-#[inline]
 fn slide_ab<S: Simd>(a: i16x8<S>, b: i16x8<S>, t: usize) -> i16x8<S> {
     match t {
         0 => a,
@@ -532,22 +501,6 @@ fn horizontal_sums_ab<S: Simd>(
     weights: &[i16x8<S>; 8],
 ) -> (i32x4<S>, i32x4<S>) {
     tap_sums(pairs, weights, |t| slide_ab(a, b, t))
-}
-
-fn horizontal_sums4<S: Simd>(
-    simd: S,
-    pairs: usize,
-    source: Src<'_>,
-    start: usize,
-    weights: &[i16x8<S>; 8],
-) -> i32x4<S> {
-    let (a, b) = if pairs <= 2 {
-        let a = source.lanes(simd, start);
-        (a, a)
-    } else {
-        source.lanes16(simd, start)
-    };
-    tap_sums4(pairs, weights, |t| slide_ab(a, b, t))
 }
 
 fn round<S: Simd>(
@@ -615,19 +568,6 @@ fn horizontal<S: Simd>(simd: S, block: &RawBlock<'_>, taps: &Taps, sink: &mut Si
     let pairs = taps.count.clamp(1, 4);
     let weights = weights(simd, taps);
     let put = sink.is_put();
-    if block.w <= 4 {
-        for row in 0..block.h {
-            let sum = horizontal_sums4(simd, pairs, block.source, block.start(row), &weights);
-            let intermediate = (sum + 4) >> 3;
-            let values = if put {
-                (intermediate + 8) >> 4
-            } else {
-                intermediate
-            };
-            emit4(simd, sink, block.w, row, values);
-        }
-        return;
-    }
     for row in 0..block.h {
         let row_start = block.start(row);
         let mut a = block.source.lanes(simd, row_start);
@@ -694,21 +634,6 @@ fn vertical<S: Simd>(simd: S, block: &RawBlock<'_>, taps: &Taps, sink: &mut Sink
 fn stage_rows<S: Simd>(simd: S, block: &RawBlock<'_>, taps: &Taps, rows: usize, stage: &mut [i16]) {
     let pairs = taps.count.clamp(1, 4);
     let weights = weights(simd, taps);
-    if block.w <= 4 {
-        for r in (0..rows).step_by(2) {
-            let sums = |row: usize| {
-                (horizontal_sums4(simd, pairs, block.source, block.start(row), &weights) + 4) >> 3
-            };
-            let (sum0, sum1) = (sums(r), sums((r + 1).min(rows - 1)));
-            if let Some(slot) = stage
-                .get_mut(r * 4..)
-                .and_then(<[i16]>::first_chunk_mut::<8>)
-            {
-                sum0.narrow(sum1).store_array(slot);
-            }
-        }
-        return;
-    }
     for row in 0..rows {
         let row_start = block.start(row);
         let mut a = block.source.lanes(simd, row_start);
@@ -743,42 +668,6 @@ fn filter_stage<S: Simd>(
         Some(lanes) => i16x8::load_array_ref(simd, lanes),
         None => i16x8::splat(simd, 0),
     };
-    if w <= 4 {
-        let mut e: [i16x8<S>; 4] = core::array::from_fn(|k| {
-            if k < pairs {
-                load_stage(k * 8)
-            } else {
-                i16x8::splat(simd, 0)
-            }
-        });
-        for row in (0..h).step_by(2) {
-            let next = load_stage((row + 2 * pairs) * 4);
-            let adj = |k: usize| {
-                let hi = if k + 1 == pairs { next } else { e[k + 1] };
-                e[k].slide::<4>(hi)
-            };
-            let sums = tap_sums(pairs, &weights, |t| match t {
-                0 => e[0],
-                1 => adj(0),
-                2 => e[1],
-                3 => adj(1),
-                4 => e[2],
-                5 => adj(2),
-                6 => e[3],
-                _ => adj(3),
-            });
-            let (low, high) = round(sums, bias, shift);
-            emit4(simd, sink, w, row, low);
-            if row + 1 < h {
-                emit4(simd, sink, w, row + 1, high);
-            }
-            for k in 0..pairs - 1 {
-                e[k] = e[k + 1];
-            }
-            e[pairs - 1] = next;
-        }
-        return;
-    }
     let rows = h + 2 * pairs - 1;
     for col in (0..w).step_by(8) {
         let strip_base = col / 8 * rows * 8;
@@ -801,11 +690,6 @@ fn load4_pred0<S: Simd, P: Copy + Into<i32>>(simd: S, pred0: &[P], at: usize) ->
     let tail = pred0.get(at..).unwrap_or(&[]);
     let get = |i: usize| tail.get(i).map_or(0, |&value| value.into());
     i32x4::load_array_ref(simd, &[get(0), get(1), get(2), get(3)])
-}
-
-#[inline]
-fn emit4<S: Simd>(simd: S, sink: &mut Sink<'_>, w: usize, row: usize, low: i32x4<S>) {
-    emit(simd, sink, w, row, 0, (low, low));
 }
 
 fn blend_pair<S: Simd, P: Copy + Into<i32>>(

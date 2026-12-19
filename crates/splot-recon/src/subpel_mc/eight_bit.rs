@@ -148,7 +148,7 @@ fn predict_u8(backend: SimdBackend, block: &Block<'_, u8>, sink: &mut Sink<'_>) 
     kernel_or!(
         backend,
         predict(block, sink),
-        super::portable::predict_staged(backend, block, sink)
+        block::portable(backend, block, sink, None)
     );
 }
 
@@ -162,7 +162,7 @@ pub(super) fn put(backend: SimdBackend, block: &Block<'_, u8>, output: &mut [u8]
         kernel_or!(
             backend,
             put(block, output, stride),
-            super::portable::predict_staged(backend, block, &mut Sink::Put { output, stride })
+            block::portable(backend, block, &mut Sink::Put { output, stride }, None)
         );
         return;
     }
@@ -181,7 +181,7 @@ pub(super) fn put_pair(
             backend,
             put_pair(blocks, outputs.each_mut().map(|(o, s)| (&mut **o, *s))),
             for (block, (output, stride)) in blocks.into_iter().zip(outputs) {
-                super::portable::predict_staged(backend, block, &mut Sink::Put { output, stride });
+                block::portable(backend, block, &mut Sink::Put { output, stride }, None);
             }
         );
         return;
