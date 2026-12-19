@@ -285,7 +285,7 @@ pub struct Encoder {
     window: Vec<FramePlanInfo>,
     /// The preset's `tpl_delta_q` strength in percent.
     tpl_delta_q: u8,
-    /// Whether the mini-GOPs of the lookahead window are coded as one run.
+    /// Whether the mini-GOPs of the lookahead window are coded as one run; see [`gop_runs`].
     gop_runs: bool,
     /// The preset's `global_motion` estimator level.
     global_motion: u8,
@@ -432,7 +432,7 @@ impl Encoder {
             lookahead_frames: lookahead_frames(&config, params),
             window: Vec::new(),
             tpl_delta_q: params.tpl_delta_q,
-            gop_runs: reference_layers(&config, params) != u8::MAX,
+            gop_runs: gop_runs(&config, params, custom_rate_control),
             global_motion: params.global_motion,
             temporal_filter: [FrameKind::Key, FrameKind::Base].map(|frame| {
                 let context = PresetContext { frame, ..key };
@@ -707,7 +707,7 @@ impl Encoder {
         self.lookahead_frames = lookahead_frames(&self.config, &normal);
         self.window.clear();
         self.tpl_delta_q = normal.tpl_delta_q;
-        self.gop_runs = reference_layers(&self.config, &normal) != u8::MAX;
+        self.gop_runs = gop_runs(&self.config, &normal, self.custom_rate_control);
         self.global_motion = normal.global_motion;
         self.temporal_filter = temporal_filter;
         self.key_boost = key_boost;
@@ -1072,7 +1072,7 @@ impl Encoder {
                 .and_then(|index| originals.get(index))
         };
         let left = steps.get(*position..).unwrap_or(&[]);
-        let wave = if self.gop_runs && !self.custom_rate_control {
+        let wave = if self.gop_runs {
             left
         } else {
             gop::waves(left).next().unwrap_or(&[])
@@ -1520,6 +1520,13 @@ const fn reference_layers(config: &Config, params: &PresetParams) -> u8 {
     } else {
         u8::MAX
     }
+}
+
+/// Whether the frames of two mini-GOPs code at the same time: under a limit of
+/// [`reference_layers`], unless the result of a wave changes the next wave. It
+/// does for a custom rate controller and for [`crate::warp::WarpGate`].
+fn gop_runs(config: &Config, params: &PresetParams, custom_rate_control: bool) -> bool {
+    !custom_rate_control && params.warp == 0 && reference_layers(config, params) != u8::MAX
 }
 
 /// The frames the encoder queues before it plans: the preset's
