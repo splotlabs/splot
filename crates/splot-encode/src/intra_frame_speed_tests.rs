@@ -37,6 +37,21 @@ fn fast_rows_decode_to_the_encoder_recon_on_any_thread_count() {
     });
 }
 
+/// A key frame interval longer than the order-hint window keeps a shown frame
+/// near enough for the decoder to derive every order hint.
+#[test]
+fn fast_rows_code_more_frames_than_the_order_hint_window() {
+    each_case([6, 10], |preset| {
+        let mut config = config(32, 32, BitDepth::Eight, preset, 160);
+        config.preset_overrides.clear();
+        config.keyint = core::num::NonZeroU32::new(600).unwrap();
+        let frames = (0..530).map(|index| panning_frame(&config, index));
+        let (units, recon) = encode_frames(&config, frames);
+        assert_eq!(units.len(), 530);
+        assert_same_samples(&decode(&units.concat()), &recon, &format!("{preset}"));
+    });
+}
+
 /// A lossless stream of a fast row, whose search keeps the exact residual,
 /// decodes to its source.
 #[test]

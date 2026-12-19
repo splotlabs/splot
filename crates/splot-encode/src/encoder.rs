@@ -1486,12 +1486,13 @@ pub(crate) fn gop_planner(config: &Config, params: &PresetParams) -> Result<GopP
 }
 
 /// The mini-GOPs of a run under [`reference_layers`].
-const RUN_MINI_GOPS: usize = 4;
+const RUN_MINI_GOPS: usize = 2;
 
 /// The [`PresetParams::reference_layers`] of a stream. A bitrate controller
 /// needs the size of each mini-GOP before the next, temporal layers need the
-/// whole pyramid, and an open-loop key or a switch frame ends the references
-/// of the frames that a run codes next to it: these have no limit.
+/// whole pyramid, repeats have their own plan, and an open-loop key or a switch
+/// frame ends the references of the frames that a run codes next to it: these
+/// have no limit.
 const fn reference_layers(config: &Config, params: &PresetParams) -> u8 {
     let quality = matches!(
         config.rate_control,
@@ -1503,6 +1504,7 @@ const fn reference_layers(config: &Config, params: &PresetParams) -> u8 {
         && params.max_tlayer_id == 0
         && params.open_loop_key == 0
         && params.switch_frames == 0
+        && !params.sef_repeat
     {
         params.reference_layers
     } else {

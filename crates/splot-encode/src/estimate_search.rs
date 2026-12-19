@@ -18,23 +18,48 @@ pub(super) const GATE_MODES: [IntraMode; 5] = [
     IntraMode::Paeth,
 ];
 
-/// Codes every residual as zero and keeps the palettes of the wrapped coder.
-struct NoResidual<'a, C>(&'a mut C);
+/// Codes every residual as zero and adds up the estimated distortion of the
+/// blocks of `planes`, each the lower of its skipped and its coded cost. Later
+/// blocks predict from the source samples.
+struct NoResidual<'a, 'b> {
+    coder: &'a mut SourceResidualCoder<'b>,
+    lambda: Lambda,
+    planes: Range<usize>,
+    distortion: u64,
+    /// Whether the coded cost of a block is the lower one.
+    coded: bool,
+}
 
-impl<C: ResidualCoder> ResidualCoder for NoResidual<'_, C> {
+impl ResidualCoder for NoResidual<'_, '_> {
     fn code(
         &mut self,
         _syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
-        _prediction: &[u16],
+        prediction: &[u16],
     ) -> core::result::Result<TransformDecision, TileWriterError> {
-        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
+        let size = tx_log2(tx.tx_size)?;
+        if self.planes.contains(&tx.plane) {
+            let skipped = self.coder.source.sse(tx, prediction)?;
+            let satd = self.coder.source.satd(tx, prediction)?;
+            let coded = self.lambda.residual_estimate(satd, size);
+            self.coded |= coded < skipped;
+            self.distortion += coded.min(skipped);
+        }
         Ok(TransformDecision {
             tx_type: tx.tx_type,
             ist: tx.ist,
             cctx: 0,
-            levels: vec![0; 1 << (log2_w.min(5) + log2_h.min(5))],
+            levels: vec![0; 1 << (size.0.min(5) + size.1.min(5))],
         })
+    }
+
+    fn reconstructed(
+        &mut self,
+        syntax: &mut IntraTileSyntax,
+        tx: &TransformBlock,
+    ) -> core::result::Result<(), TileWriterError> {
+        let (source, stride) = self.coder.source.at(tx);
+        Ok(syntax.replace_samples(tx, source, stride)?)
     }
 
     fn palette_map(
@@ -42,14 +67,12 @@ impl<C: ResidualCoder> ResidualCoder for NoResidual<'_, C> {
         leaf: &LeafBlock,
         palette: &Palette,
     ) -> core::result::Result<&[u8], TileWriterError> {
-        self.0.palette_map(leaf, palette)
+        self.coder.palette_map(leaf, palette)
     }
 }
 
 impl TrialCoder<'_, '_> {
-    /// [`Self::trial`] without a residual: each transform block costs the
-    /// lower of its skipped and its estimated coded cost, and later blocks
-    /// predict from its source samples.
+    /// [`Self::trial`] with the costs of [`NoResidual`].
     pub(super) fn estimated_trial(
         &mut self,
         leaf: &LeafBlock,
@@ -58,22 +81,22 @@ impl TrialCoder<'_, '_> {
     ) -> Result<RdCost> {
         let mut sink = RateSink::adapting();
         let mut walk = Walk::trial(self.syntax, &mut sink);
-        let mut coder = NoResidual(&mut *self.coder);
+        let mut coder = NoResidual {
+            coder: &mut *self.coder,
+            lambda: self.lambda,
+            planes: planes.clone(),
+            distortion: 0,
+            coded: false,
+        };
         let blocks = walk.write_leaf(leaf, choice, &mut coder, planes.clone())?;
-        self.coded = false;
-        let mut distortion = 0;
-        for tx in blocks.iter().filter(|tx| planes.contains(&tx.plane)) {
-            self.syntax.reconstruction_into(tx, &mut self.samples)?;
-            let skipped = self.coder.source.sse(tx, &self.samples)?;
-            let satd = self.coder.source.satd(tx, &self.samples)?;
-            let coded = self.lambda.residual_estimate(satd, tx_log2(tx.tx_size)?);
-            self.coded |= coded < skipped;
-            distortion += coded.min(skipped);
-            let (source, stride) = self.coder.source.at(tx);
-            self.syntax.replace_samples(tx, source, stride)?;
+        if choice.inter.is_some() || choice.intrabc.is_some() {
+            for tx in blocks.iter().filter(|tx| planes.contains(&tx.plane)) {
+                coder.reconstructed(self.syntax, tx)?;
+            }
         }
+        self.coded = coder.coded;
         Ok(RdCost {
-            distortion,
+            distortion: coder.distortion,
             rate: sink.bits,
         })
     }

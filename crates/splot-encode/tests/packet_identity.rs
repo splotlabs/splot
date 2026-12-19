@@ -124,7 +124,11 @@ fn packets_identify_their_frames_and_honour_requests() {
     let layers = &[("max_tlayer_id", "2")][..];
     let open_loop = &[("open_loop_key", "1")][..];
     let repeats = &[("sef_repeat", "true"), ("mini_gop_size", "4")][..];
-    let implicit_repeats = &[("sef_repeat", "true"), ("implicit_output", "true")][..];
+    let implicit_repeats = &[
+        ("implicit_output", "true"),
+        ("reference_layers", "0"),
+        ("sef_repeat", "true"),
+    ][..];
     let layered_repeats = &[("sef_repeat", "true"), ("max_tlayer_id", "2")][..];
     let switches = &[("switch_frames", "1"), ("switch_type", "2")][..];
     let low_delay = &[
@@ -141,8 +145,8 @@ fn packets_identify_their_frames_and_honour_requests() {
     ][..];
     for (name, overrides, (delay, reorder)) in [
         ("default", &[][..], (7, 0)),
-        ("runs", &[("reference_layers", "0")][..], (31, 0)),
-        ("implicit runs", implicit_runs, (31, 2)),
+        ("runs", &[("reference_layers", "0")][..], (15, 0)),
+        ("implicit runs", implicit_runs, (15, 2)),
         ("hidden", hidden, (11, 0)),
         ("implicit", implicit, (7, 3)),
         ("layers", layers, (8, 0)),

@@ -705,7 +705,7 @@ impl GopPlanner {
                 return Ok(());
             }
             self.flush_pending_sef(steps);
-            let keep_slot = self.reference_layers == u8::MAX && hi + 1 == self.last_display;
+            let keep_slot = hi + 1 == self.last_display && self.advance_shown();
             let base = self.code(hi, FrameType::Inter, true, layer, keep_slot)?;
             steps.push(GopStep::Code(base));
             if self.embedded_layers > 1 {
@@ -729,6 +729,16 @@ impl GopPlanner {
             self.show_hidden(slot, hi, true, steps);
         }
         Ok(())
+    }
+
+    /// Whether the last shown frame of the mini-GOP refreshes a slot. Under a
+    /// [`Self::with_reference_layers`] limit it does so only when the next
+    /// mini-GOP could leave half the order-hint window of the newest shown
+    /// frame, whose slot no hidden frame takes (§ 5.18.2).
+    fn advance_shown(&self) -> bool {
+        let next_last = self.last_display + self.mini_gop_size;
+        self.reference_layers == u8::MAX
+            || next_last >= self.max_disp_display() + self.half_order_hint_window()
     }
 
     fn code_hidden_inter(
