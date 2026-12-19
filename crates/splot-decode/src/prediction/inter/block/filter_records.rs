@@ -26,9 +26,10 @@ impl TileFilterRecords {
             if self.needs.tx_skip && !self.needs.record_coded_skip {
                 frame.tx_skip_records.extend(self.deblock_blocks.iter().filter(|b| !b.skipped()).map(DeblockBlock::coded_skip));
             }
+            if let Some(lossless) = frame.lossless_grid.as_mut() { lossless.paint(&self.deblock_blocks, &self.chroma_deblock_blocks); }
             if let Some(d) = frame.direct_deblock_facts {
-                frame.deblock_grids.paint_direct_facts((d.mi_rows, d.mi_cols), d.luma_active, d.chroma_sub, &self.deblock_blocks, &self.chroma_deblock_blocks);
-            } else {
+                d.paint_facts(&mut frame.deblock_grids.facts, &self.deblock_blocks, &self.chroma_deblock_blocks, false);
+            } else if !frame.skip_deblock_blocks {
                 frame.deblock_blocks.extend_from_slice(&self.deblock_blocks);
                 frame.chroma_deblock_blocks.extend_from_slice(&self.chroma_deblock_blocks);
             }

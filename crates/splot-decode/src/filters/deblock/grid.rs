@@ -6,7 +6,7 @@ use super::{DeblockBlock, DeblockError};
 
 gen_structs! {
     #[derive(Default)]
-    pub(crate) struct DeblockGridStorage { pub(super) facts: [PlaneFacts; 2], pub(super) edges: [super::edges::PassEdges; 2] }
+    pub(crate) struct DeblockGridStorage { pub(crate) facts: [PlaneFacts; 2], pub(super) edges: [super::edges::PassEdges; 2] }
 }
 
 def_fns! {
@@ -32,14 +32,5 @@ impl DeblockGridStorage {
     def_fns! {
         pub(crate) fn has_storage(&self) -> bool =>
             self.facts.iter().any(PlaneFacts::has_storage) || self.edges.iter().any(super::edges::PassEdges::has_storage);
-        pub(crate) fn init_direct_facts(&mut self, mi_rows: usize, mi_cols: usize, luma_active: bool, chroma_sub: Option<(usize, usize)>) -> Result<(), DeblockError> => {
-            if luma_active { self.facts[0].reset((mi_rows, mi_cols), splot_recon::PlaneId::Y)?; }
-            if let Some((sub_x, sub_y)) = chroma_sub { self.facts[1].reset((shr_ceil(mi_rows, sub_y), shr_ceil(mi_cols, sub_x)), splot_recon::PlaneId::U)?; }
-            Ok(())
-        };
-        pub(crate) fn paint_direct_facts(&mut self, extent: (usize, usize), luma_active: bool, chroma_sub: Option<(usize, usize)>, blocks: &[DeblockBlock], chroma_blocks: &[DeblockBlock]) => {
-            if luma_active { self.facts[0].paint_records(blocks, extent, (0, 0), false); }
-            if let Some(sub) = chroma_sub { self.facts[1].paint_records(chroma_blocks, extent, sub, false); }
-        };
     }
 }

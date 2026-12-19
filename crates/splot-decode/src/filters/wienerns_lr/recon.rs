@@ -17,11 +17,11 @@ use crate::filters::{
     ccso::{CcsoError, CcsoFrameConfig, CcsoUnitGrid, ccso_filter_strip, prepare_ccso},
     cdef::{CdefFrameParams, CdefLookup, CdefSkipGrid, CdefUnitGrid, PlaneStrip, PlaneStripMut},
     deblock::{
-        ChromaDeblockRecords, DEBLOCK_PASS_1_REACH, DeblockBlock, DeblockError,
-        DeblockPredictionUnit, DeblockQuantDeltas, FrameDeblock, OwnedDeblockRecords,
+        DEBLOCK_PASS_1_REACH, DeblockBlock, DeblockError, DeblockPredictionUnit,
+        DeblockQuantDeltas, FrameDeblock, OwnedDeblockRecords,
     },
     gdf::{GDF_READ_RADIUS, GdfBlockGrid, GdfReferenceContext},
-    lossless::{LosslessBlockGrid, LosslessGridError},
+    lossless::LosslessBlockGrid,
 };
 use crate::pipeline::frame_progress::{
     DirectPlaneTarget, DirectStripeLease, DirectStripeTarget, FrameProgress, FrontierRows,
@@ -73,7 +73,7 @@ gen_structs! {
     struct FilterSinkFields {
         info: splot_recon::DecodedFrameInfo, plane_sizes: [Option<PlaneSize>; 3], bit_depth: BitDepth, #[cfg(feature = "block-evidence")] stage_capture: Option<Arc<BlockEvidenceState>>,
         cfl_ds_filter_index: u8, luma_width: usize, luma_height: usize, filter_records: super::FrameFilterRecords, cdef_grid: Option<CdefUnitGrid>, ccso_grid: Option<Arc<CcsoUnitGrid>>,
-        gdf_grid: Option<GdfBlockGrid>, tx_skip_grid: Option<super::WienerNsLrTxSkipGrid>, gdf_reference: Option<GdfReferenceContext>, lossless_grid: Option<LosslessBlockGrid>,
+        gdf_grid: Option<GdfBlockGrid>, tx_skip_grid: Option<super::WienerNsLrTxSkipGrid>, gdf_reference: Option<GdfReferenceContext>,
     }
     pub struct WienerNsLrReconSink[T: ReconSample] { workspace: Option<CurrentFrameWorkspace<T>>, fields: FilterSinkFields }
     pub(crate) struct FilterSetupCore {
@@ -111,7 +111,7 @@ impl FilterSinkFields {
         fn build_core(mut self, core: Arc<FrameHeaderCore>, disable_loopfilters_across_tiles: bool, max_sample_fits: bool) -> Result<FilterSetupCore> => {
             let ((mi_rows, mi_cols), fmt) = ((self.luma_height.div_ceil(MI_SIZE), self.luma_width.div_ceil(MI_SIZE)), self.info.pixel_format());
             let subsampling = (usize::from(fmt.subsampling_x()), usize::from(fmt.subsampling_y()));
-            if self.lossless_grid.is_none() { self.lossless_grid = lossless_grid(&core, (mi_rows, mi_cols), &self.filter_records.deblock_blocks, &self.filter_records.chroma_deblock_blocks, &mut self.filter_records.lossless_cells)?; }
+            let lossless_grid = if let Some(g) = self.filter_records.lossless_grid.take() { Some(g) } else if core.lossless_info.as_ref().is_some_and(|l| l.has_lossless_segment) { Some(LosslessBlockGrid::from_deblock_blocks_reusing((mi_rows, mi_cols), &self.filter_records.deblock_blocks, &self.filter_records.chroma_deblock_blocks, core::mem::take(&mut self.filter_records.lossless_cells))?) } else { None };
             let lr_source_blocks = core::mem::take(&mut self.filter_records.lr_source_blocks);
             #[cfg(test)] let bru_lr_pre_blocks = has_bru_lr_audit_sink().then(|| lr_source_blocks.clone());
             let lr_source_blocks = final_filters::filter_lr_source_blocks_for_bru(lr_source_blocks, self.filter_records.bru_modes.as_deref(), subsampling)?;
@@ -140,7 +140,7 @@ impl FilterSinkFields {
                 core, disable_loopfilters_across_tiles, mi_rows, mi_cols, subsampling, bit_depth: self.bit_depth, cfl_ds_filter_index: self.cfl_ds_filter_index,
                 luma_width: self.luma_width, luma_height: self.luma_height, #[cfg(feature = "block-evidence")] stage_capture: self.stage_capture,
                 cdef_grid: self.cdef_grid, cdef_skip_grid, cdef_strengths, ccso_grid: self.ccso_grid, ccso_config, gdf_grid: self.gdf_grid, tx_skip_grid: self.tx_skip_grid,
-                gdf_reference: self.gdf_reference, gdf_active, window_reads: [true; 3], cdef_units, lossless_grid: self.lossless_grid, plane_sizes: self.plane_sizes,
+                gdf_reference: self.gdf_reference, gdf_active, window_reads: [true; 3], cdef_units, lossless_grid, plane_sizes: self.plane_sizes,
                 max_sample_fits, lr_source_blocks, lr_plane_ends, lr_max_block_height, lr_unit_filters, ranges: s.ranges,
                 windows: Mutex::new(core::mem::take(&mut self.filter_records.filter_windows)), filter_records: self.filter_records, stripe_state: Mutex::new(s.lifecycles), deblock_records: Mutex::new(None),
             };
@@ -163,7 +163,7 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
                 fields: FilterSinkFields {
                     info, plane_sizes, bit_depth, cfl_ds_filter_index: 0, luma_width, luma_height,
                     filter_records: super::FrameFilterRecords::default(), #[cfg(feature = "block-evidence")] stage_capture: None,
-                    cdef_grid: None, ccso_grid: None, gdf_grid: None, tx_skip_grid: None, gdf_reference: None, lossless_grid: None,
+                    cdef_grid: None, ccso_grid: None, gdf_grid: None, tx_skip_grid: None, gdf_reference: None,
                 },
             }
         };
@@ -182,7 +182,6 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
         pub const fn set_cfl_ds_filter_index(&mut self, index: u8) => self.fields.cfl_ds_filter_index = index;
         /// Sets the GDF reference-frame context, or `None` when GDF reference guidance is absent.
         pub const fn set_gdf_reference_context(&mut self, context: Option<GdfReferenceContext>) => self.fields.gdf_reference = context;
-        pub(crate) fn set_lossless_grid(&mut self, grid: Option<LosslessBlockGrid>) => self.fields.lossless_grid = grid;
         pub(crate) fn into_owned_filter_setup_published(self, core: Arc<FrameHeaderCore>, disable_loopfilters_across_tiles: bool, progress: Arc<FrameProgress<T>>) -> Result<OwnedFilterSetup<T>> =>
             self.into_owned_filter_setup(core, disable_loopfilters_across_tiles, Some(progress));
         pub(crate) fn into_owned_filter_setup(self, core: Arc<FrameHeaderCore>, disable_loopfilters_across_tiles: bool, progress: Option<Arc<FrameProgress<T>>>) -> Result<OwnedFilterSetup<T>> => {
@@ -236,7 +235,7 @@ impl<T: ReconSample> OwnedFilterFrontier<T> {
                 });
             }
             let deblock = match setup.core.deblocking_filter_params {
-                Some(f) if f.apply_deblocking_filter != [false; 4] => FrameDeblock::prepare_owned(setup.detach_deblock_records(), setup.mi_rows, setup.mi_cols, f, setup.core.tile_info.clone(), setup.disable_loopfilters_across_tiles, deblock_quant_deltas, setup.subsampling),
+                Some(f) if f.apply_deblocking_filter != [false; 4] => FrameDeblock::prepare_owned(setup.detach_deblock_records(), setup.mi_rows, setup.mi_cols, f, setup.core.tile_info.clone(), setup.disable_loopfilters_across_tiles, deblock_quant_deltas, setup.plane_sizes[1].is_some().then_some(setup.subsampling)),
                 _ => None,
             };
             if deblock.is_none() && !rows.publish_final_rows(setup.luma_height) { return Err(lr_pipeline_state_error()); }
@@ -651,13 +650,6 @@ def_fns! {
     };
     pub(crate) fn plane_storage_sizes[T: ReconSample](workspace: &CurrentFrameWorkspace<T>) -> [Option<PlaneSize>; 3] =>
         [PlaneId::Y, PlaneId::U, PlaneId::V].map(|p| workspace.plane(p).ok().map(splot_recon::CurrentFramePlane::storage_size));
-    fn lossless_grid(core: &FrameHeaderCore, mi_size: (usize, usize), blocks: &[DeblockBlock], chroma: &ChromaDeblockRecords, cells: &mut [Vec<bool>; 2]) -> Result<Option<LosslessBlockGrid>> => {
-        if !core.lossless_info.as_ref().is_some_and(|l| l.has_lossless_segment) { return Ok(None); }
-        LosslessBlockGrid::from_deblock_blocks_reusing(mi_size, blocks, chroma, core::mem::take(cells)).map(Some).map_err(|e| match e {
-            LosslessGridError::Allocation(p) => filter_error(Some(p), "lossless block grid"),
-            LosslessGridError::Geometry => lr_pipeline_state_error(),
-        })
-    };
     fn advance_deblock_for_stripe[T: ReconSample](backend: SimdBackend, sections: Option<&mut FrameDeblock>, source: &mut FrontierRows<T>, range: &(usize, usize), margin: usize, subsampling_y: usize, bit_depth: BitDepth) -> Result<()> => {
         let needed = range.1 + (margin << subsampling_y);
         let Some(sections) = sections else { return Ok(()); };

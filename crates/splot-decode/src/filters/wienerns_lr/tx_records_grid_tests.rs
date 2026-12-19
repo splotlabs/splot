@@ -6,8 +6,7 @@ use splot_core::symbol::{CdfUpdateMode, SymbolDecoder, SymbolDecoderConfig};
 use splot_recon::ReconError;
 
 use super::super::{
-    WienerNsLrTxSkipLookup, derive_cdef_skip_grid, derive_wienerns_lr_tx_skip_grid_retention,
-    derive_wienerns_lr_tx_skip_grid_reusing,
+    WienerNsLrTxSkipLookup, derive_cdef_skip_grid, derive_wienerns_lr_tx_skip_grid_reusing,
 };
 use super::*;
 use crate::bitstream::tile_payload::{encode_symbol_sequence, make_test_work_unit};
@@ -103,35 +102,36 @@ fn tx_skip_and_cdef_skip_grids_reuse_clamp_and_reject_conflicts() {
     let small = derive_wienerns_lr_tx_skip_grid_reusing(1, 1, &[rec(0, 0, 1, 1, false, false)], vals).unwrap();
     assert_eq!((lookup(&small, 0, 0), small.into_values().capacity()), (0, cap));
 
-    let ret = derive_wienerns_lr_tx_skip_grid_retention(1, 2, &[rec(0, 0, 1, 1, true, false), rec(0, 1, 1, 1, false, false)]).unwrap();
+    let retention = |rows, cols, records: &[_]| derive_wienerns_lr_tx_skip_grid_reusing(rows, cols, records, Vec::new());
+    let ret = retention(1, 2, &[rec(0, 0, 1, 1, true, false), rec(0, 1, 1, 1, false, false)]).unwrap();
     assert_eq!((lookup(&ret, 0, 0), lookup(&ret, 0, 1)), (1, 0));
 
     let cdef = |rows, cols, records: &[WienerNsLrTxSkipTransformRecord]| derive_cdef_skip_grid(rows, cols, records, Vec::new(), None).map(|p| p.0);
     let both = |rows, cols, records: &[WienerNsLrTxSkipTransformRecord]| derive_cdef_skip_grid(rows, cols, records, Vec::new(), Some(vec![7]));
     let mixed = [rec(0, 0, 1, 2, true, false), rec(0, 2, 1, 1, false, true), rec(1, 0, 1, 3, false, true)];
-    assert_eq!(cdef(2, 3, &mixed).unwrap(), crate::filters::cdef::CdefSkipGrid::new(2, 3, vec![1, 1, 0, 0, 0, 0], None).unwrap());
+    assert_eq!(cdef(2, 3, &mixed).unwrap(), crate::filters::cdef::CdefSkipGrid::from_8x8(2, 3, vec![0, 0]).unwrap());
     let over = [rec(0, 0, 2, 2, true, false), rec(2, 0, 3, 2, false, true)];
-    assert_eq!(cdef(3, 2, &over).unwrap(), crate::filters::cdef::CdefSkipGrid::new(3, 2, vec![1, 1, 1, 1, 0, 0], None).unwrap());
+    assert_eq!(cdef(3, 2, &over).unwrap(), crate::filters::cdef::CdefSkipGrid::from_8x8(3, 2, vec![1, 0]).unwrap());
 
     let empty_only = [rec(0, 0, 1, 2, false, true)];
-    assert_eq!(cdef(1, 2, &empty_only).unwrap(), crate::filters::cdef::CdefSkipGrid::new(1, 2, vec![0, 0], None).unwrap());
-    let lr_e = derive_wienerns_lr_tx_skip_grid_retention(1, 2, &empty_only).unwrap();
+    assert_eq!(cdef(1, 2, &empty_only).unwrap(), crate::filters::cdef::CdefSkipGrid::from_8x8(1, 2, vec![0]).unwrap());
+    let lr_e = retention(1, 2, &empty_only).unwrap();
     assert_eq!((lookup(&lr_e, 0, 0), lookup(&lr_e, 0, 1)), (1, 1));
 
-    let bot = derive_wienerns_lr_tx_skip_grid_retention(4, 1, &[rec(0, 0, 2, 1, true, true), rec(2, 0, 4, 1, false, false)]).unwrap();
+    let bot = retention(4, 1, &[rec(0, 0, 2, 1, true, true), rec(2, 0, 4, 1, false, false)]).unwrap();
     assert_eq!((0..4).map(|r| lookup(&bot, r, 0)).collect::<Vec<_>>(), [1, 1, 0, 0]);
-    let right = derive_wienerns_lr_tx_skip_grid_retention(1, 2, &[rec(0, 0, 1, 4, true, true)]).unwrap();
+    let right = retention(1, 2, &[rec(0, 0, 1, 4, true, true)]).unwrap();
     assert_eq!((lookup(&right, 0, 0), lookup(&right, 0, 1)), (1, 1));
 
     let conflict = [rec(0, 0, 1, 2, true, false), rec(0, 1, 1, 1, false, false)];
     assert!(matches!(cdef(1, 2, &conflict).unwrap_err(), ReconError::InvalidBounds { context: "LrTxSkip conflicting transform records" }));
-    assert!(matches!(derive_wienerns_lr_tx_skip_grid_retention(1, 2, &conflict).unwrap_err(), ReconError::InvalidBounds { context: "LrTxSkip conflicting transform records" }));
-    assert!(matches!(derive_wienerns_lr_tx_skip_grid_retention(4, 1, &[rec(4, 0, 1, 1, true, true)]).unwrap_err(), ReconError::InvalidBounds { context: "LrTxSkip transform record bounds" }));
+    assert!(matches!(retention(1, 2, &conflict).unwrap_err(), ReconError::InvalidBounds { context: "LrTxSkip conflicting transform records" }));
+    assert!(matches!(retention(4, 1, &[rec(4, 0, 1, 1, true, true)]).unwrap_err(), ReconError::InvalidBounds { context: "LrTxSkip transform record bounds" }));
 
     for (r, c, cases) in [(2, 3, &mixed[..]), (3, 2, &over), (1, 2, &empty_only)] {
         let (grid, lr) = both(r, c, cases).unwrap();
         assert_eq!(grid, cdef(r, c, cases).unwrap());
-        assert_eq!(lr.unwrap(), derive_wienerns_lr_tx_skip_grid_retention(r, c, cases).unwrap());
+        assert_eq!(lr.unwrap(), retention(r, c, cases).unwrap());
     }
     for (skip, empty) in [(true, false), (false, false), (false, true)] {
         let cases = [rec(0, 0, 1, 2, false, true), rec(0, 1, 1, 1, skip, empty)];
@@ -142,7 +142,7 @@ fn tx_skip_and_cdef_skip_grids_reuse_clamp_and_reject_conflicts() {
 
     let split = collect((0, 0), (8, 8), (8, 8), TX_32X32, LumaTxPartition::Split).unwrap();
     let skip_recs: Vec<_> = split.iter().enumerate().map(|(i, r)| rec(r.row as u16, r.col as u16, r.rows as u8, r.cols as u8, false, i != 0)).collect();
-    let grid = derive_wienerns_lr_tx_skip_grid_retention(8, 8, &skip_recs).unwrap();
+    let grid = retention(8, 8, &skip_recs).unwrap();
     assert_eq!((0..8).map(|r| lookup(&grid, r, 0)).collect::<Vec<_>>(), [0, 0, 0, 0, 1, 1, 1, 1]);
 }
 }

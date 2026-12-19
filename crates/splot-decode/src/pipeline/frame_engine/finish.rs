@@ -47,9 +47,8 @@ pub_structs! {
 
 impl FilterSinkSetup {
     def_fns! {
-        pub(crate) fn deferred_filter_setup[T: ReconSample](self, info: DecodedFrameInfo, plane_sizes: [Option<splot_recon::PlaneSize>; 3], inputs: InterFilterInputs, lossless: Option<crate::filters::lossless::LosslessBlockGrid>, core: Arc<FrameHeaderCore>, progress: Arc<FrameProgress<T>>) -> Result<(OwnedFilterSetup<T>, DeblockQuantDeltas)> => {
-            let mut sink = WienerNsLrReconSink::for_deferred_filtering(info, plane_sizes, self.luma_width, self.luma_height, self.bit_depth);
-            sink.set_lossless_grid(lossless);
+        pub(crate) fn deferred_filter_setup[T: ReconSample](self, info: DecodedFrameInfo, plane_sizes: [Option<splot_recon::PlaneSize>; 3], inputs: InterFilterInputs, core: Arc<FrameHeaderCore>, progress: Arc<FrameProgress<T>>) -> Result<(OwnedFilterSetup<T>, DeblockQuantDeltas)> => {
+            let sink = WienerNsLrReconSink::for_deferred_filtering(info, plane_sizes, self.luma_width, self.luma_height, self.bit_depth);
             let (sink, no_tile_lf, deltas) = self.fill_sink(sink, inputs);
             Ok((sink.into_owned_filter_setup_published(core, no_tile_lf, progress)?, deltas))
         };
