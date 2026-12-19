@@ -18,6 +18,8 @@ use super::frame_engine::finish::WalkedFrame;
 use super::inflight::{PendingFinish, PipelineFrameSlot, RefFrameSlot, SpareFramePlanes};
 use crate::bitstream::byte_stream::UnitBytes;
 use crate::bitstream::tile_payload::FrameQuantizerSnapshot;
+#[cfg(feature = "block-evidence")]
+use crate::block_evidence::{DecoderStage as TimedStage, timing::FrameTimer};
 use crate::error::DecodeError;
 use crate::filters::wienerns_lr::FrameFilterRecords;
 use crate::filters::wienerns_lr::recon::{
@@ -186,6 +188,7 @@ impl GrainTask {
 
 gen_structs! {
     pub(crate) struct SplitFrameInputs[T: SplitSample] {
+        #[cfg(feature = "block-evidence")] pub(crate) timer: Option<FrameTimer>,
         pub(crate) records: FrameFilterRecords, pub(crate) candidate: DecodePlannedObu,
         pub(crate) core: Arc<FrameHeaderCore>, pub(crate) sequence: Arc<SequenceHeader>,
         pub(crate) reference: Arc<inter::InterReferenceState<T>>, pub(crate) bit_depth: BitDepth,
@@ -201,6 +204,7 @@ gen_structs! {
         reference: Arc<inter::InterReferenceState<T>>, quantizer: FrameQuantizerSnapshot,
     }
     struct SplitFrameCore {
+        #[cfg(feature = "block-evidence")] timer: Option<FrameTimer>,
         wake: RowWake, options: DecodeOptions, stages: [Stage; 7], precompute: ParallelStage,
         filter: StripeStage, tiles: ParallelStage, project: Stage, tile_jobs: OnceLock<inter::TileParseJobs>,
         filter_error: Mutex<Option<DecodeError>>,
@@ -225,6 +229,7 @@ gen_structs! {
         depth: usize, workers: Arc<inter::InterReconScratchPool<T>>, buffers: Arc<DecodeBuffers>,
     }
     pub(crate) struct TipFrameInputs[T: SplitSample] {
+        #[cfg(feature = "block-evidence")] pub(crate) timer: Option<FrameTimer>,
         pub(crate) candidate: DecodePlannedObu, pub(crate) core: Arc<FrameHeaderCore>,
         pub(crate) sequence: Arc<SequenceHeader>, pub(crate) reference: inter::InterReferenceState<T>,
         pub(crate) geometry: inter::FrameDecodeGeometry, pub(crate) products: inter::FrameProductWriters,
@@ -236,12 +241,14 @@ gen_structs! {
         reference: inter::InterReferenceState<T>, stages: inter::TipOutputStages<T>,
     }
     pub(crate) struct TipFrame[T: SplitSample] {
+        #[cfg(feature = "block-evidence")] timer: Option<FrameTimer>,
         wake: RowWake, options: DecodeOptions, inline: bool, spares: Arc<inter::TipSpares>,
         stages: [Stage; 3], bands: ParallelStage, failed: AtomicBool, inputs: Mutex<Option<TipFrameInputs<T>>>,
         entropy: inter::EntropyDependencies, motion_deps: MotionDeps, work: OnceLock<TipWork<T>>,
         motion: Mutex<Option<inter::MotionFieldHandle>>, finish: Mutex<Option<PendingFinish<T>>>,
     }
     pub(crate) struct FinishFrame[T: SplitSample] {
+        #[cfg(feature = "block-evidence")] timer: Option<FrameTimer>,
         wake: RowWake, stages: [Stage; 3], filter: StripeStage, started: AtomicBool, failed: AtomicBool,
         job: Mutex<Option<(PendingFinish<T>, WalkedFrame<T>)>>, finish: Mutex<Option<PendingFinish<T>>>,
         frontier: Mutex<Option<OwnedFilterFrontier<T>>>, filter_jobs: FilterJobs<T>,
@@ -280,6 +287,7 @@ trait SplitFrameTyped {
 impl SplitFrameCore {
     def_fns! {
         fn new(wake: RowWake, options: &DecodeOptions) -> Self => Self {
+            #[cfg(feature = "block-evidence")] timer: None,
             wake, options: *options, stages: core::array::from_fn(|_| Stage::new(0)), precompute: ParallelStage::new(), filter: StripeStage::new(), tiles: ParallelStage::new(), project: Stage::new(0),
             tile_jobs: OnceLock::new(), filter_error: Mutex::new(None), early_ready: AtomicBool::new(false), parse_done: AtomicBool::new(false), prepared: AtomicBool::new(false), attached: AtomicBool::new(false),
             resolved_batches: AtomicUsize::new(0), awaiting_units: AtomicUsize::new(0), closed_rows: AtomicUsize::new(0), output_ready: AtomicBool::new(false), failed: AtomicBool::new(false),
@@ -358,6 +366,7 @@ impl SplitFrameCore {
             loop {
                 if claim.stage == PRECOMPUTE && self.stages[COMMIT].claim(|b| b == claim.row).is_some() { self.precompute.finish(claim.row); claim.stage = COMMIT; self.wake_ready_batch(typed, claim.row + 1); }
                 let mut unlocked = 0usize;
+                #[cfg(feature = "block-evidence")] let interval = self.timer.as_ref().map(FrameTimer::start);
                 let out = match claim.stage {
                     PARSE => self.parse(typed).map(|()| true),
                     PREPARE => typed.prepare().map(|(rlen, blen, flen, fcnt, pr)| {
@@ -379,6 +388,12 @@ impl SplitFrameCore {
                     FILTER => typed.filter(be, claim.row).map(|()| true),
                     _ => typed.output().map(|()| true),
                 };
+                #[cfg(feature = "block-evidence")] if let Some((timer, start)) = interval { timer.record(start, match claim.stage {
+                    PARSE | TILE => TimedStage::Parse, PREPARE => TimedStage::Prepare, ATTACH => TimedStage::Attach,
+                    RESOLVE => TimedStage::Resolve, PROJECT => TimedStage::Project, COMMIT => TimedStage::Commit,
+                    FRONTIER => TimedStage::Frontier, PRECOMPUTE => TimedStage::Precompute,
+                    FILTER => TimedStage::Filter, _ => TimedStage::Output,
+                }); }
                 let retry = matches!(out, Ok(false));
                 match claim.stage {
                     PRECOMPUTE => self.precompute.finish(claim.row), TILE => self.tiles.finish(claim.row), PROJECT => self.project.finish(claim.row),
@@ -421,6 +436,7 @@ impl<T: SplitSample> SplitFrame<T> {
             self.core.reset_with(|| ws.producer_storage_reusable() && ws.retire_reference_handles() && { jobs.clear(); true })
         };
         fn arm(&mut self, mut inputs: SplitFrameInputs<T>) => {
+            #[cfg(feature = "block-evidence")] { self.core.timer = inputs.timer.take(); }
             self.core.arm(inputs.motion.clone(), core::mem::take(&mut inputs.entropy), core::mem::take(&mut inputs.motion_deps), Arc::clone(&inputs.parse_progress));
             *self.inputs.get_mut() = Some(inputs);
         };
@@ -574,6 +590,7 @@ impl<T: SplitSample> SplitFrames<T> {
 impl<T: SplitSample> TipFrame<T> {
     def_fns! {
         fn new(wake: RowWake, options: &DecodeOptions, spares: Arc<inter::TipSpares>) -> Self => Self {
+            #[cfg(feature = "block-evidence")] timer: None,
             wake, options: *options, inline: false, spares, stages: core::array::from_fn(|_| Stage::new(0)),
             bands: ParallelStage::new(), failed: AtomicBool::new(false), inputs: Mutex::new(None),
             entropy: inter::EntropyDependencies::default(), motion_deps: RefSlots::default(),
@@ -587,6 +604,7 @@ impl<T: SplitSample> TipFrame<T> {
             self.motion.get_mut().take(); self.finish.get_mut().take();
         };
         fn arm(&mut self, mut inputs: TipFrameInputs<T>) => {
+            #[cfg(feature = "block-evidence")] { self.timer = inputs.timer.take(); }
             self.entropy = core::mem::take(&mut inputs.entropy);
             self.motion_deps = core::mem::take(&mut inputs.motion_deps);
             *self.motion.get_mut() = Some(inputs.motion.clone());
@@ -651,10 +669,15 @@ impl<T: SplitSample> TipFrame<T> {
         fn done(&self) -> bool => self.failed.load(Ordering::Acquire) || self.stages[TIP_FINISH].is_finished();
         fn run_with_backend(&self, be: SimdBackend, mut claim: Claim, _: usize) => {
             loop {
+                #[cfg(feature = "block-evidence")] let interval = self.timer.as_ref().map(FrameTimer::start);
                 let out = match claim.stage {
                     TIP_INIT => self.init(be), TIP_PROJECT => self.project(be, claim.row),
                     TIP_BAND => self.band(be, claim.row), _ => self.finish_frame(be),
                 };
+                #[cfg(feature = "block-evidence")] if let Some((timer, start)) = interval { timer.record(start, match claim.stage {
+                    TIP_INIT => TimedStage::TipInit, TIP_PROJECT => TimedStage::Project,
+                    TIP_BAND => TimedStage::TipBand, _ => TimedStage::Output,
+                }); }
                 match claim.stage { TIP_BAND => self.bands.finish(claim.row), st => self.stages[st].finish(claim.row) }
                 if let Err(err) = out { self.fail(err); break; }
                 let next = match claim.stage { TIP_PROJECT => self.claim_band(), TIP_BAND => self.claim_finish(), _ => None };
@@ -681,6 +704,7 @@ def_fns! {
 impl<T: SplitSample> FinishFrame<T> {
     def_fns! {
         fn new(wake: RowWake) -> Self => Self {
+            #[cfg(feature = "block-evidence")] timer: None,
             wake, stages: core::array::from_fn(|_| Stage::new(0)), filter: StripeStage::new(),
             started: AtomicBool::new(false), failed: AtomicBool::new(false), job: Mutex::new(None),
             finish: Mutex::new(None), frontier: Mutex::new(None), filter_jobs: Mutex::new(Vec::new()),
@@ -692,7 +716,8 @@ impl<T: SplitSample> FinishFrame<T> {
             self.job.get_mut().take(); self.finish.get_mut().take(); self.frontier.get_mut().take();
             self.filter_jobs.get_mut().clear(); self.filter_error.get_mut().take();
         };
-        fn arm(&mut self, finish: PendingFinish<T>, walked: WalkedFrame<T>) => {
+        fn arm(&mut self, finish: PendingFinish<T>, walked: WalkedFrame<T>, #[cfg(feature = "block-evidence")] timer: Option<FrameTimer>) => {
+            #[cfg(feature = "block-evidence")] { self.timer = timer; }
             *self.job.get_mut() = Some((finish, walked));
             self.stages[FINISH_INIT].reset(1); self.stages[FINISH_OUTPUT].reset(1);
         };
@@ -729,12 +754,17 @@ impl<T: SplitSample> FinishFrame<T> {
             self.wake.notify();
         };
         fn run_with_backend(&self, be: SimdBackend, claim: Claim, _: usize) => {
+            #[cfg(feature = "block-evidence")] let interval = self.timer.as_ref().map(FrameTimer::start);
             let out = match claim.stage {
                 FINISH_INIT => self.init(),
                 FINISH_ADVANCE => self.advance(be, claim.row),
                 FINISH_FILTER => run_filter_stripe(be, &self.filter_jobs, &self.filter_error, claim.row),
                 _ => self.output(),
             };
+            #[cfg(feature = "block-evidence")] if let Some((timer, start)) = interval { timer.record(start, match claim.stage {
+                FINISH_INIT | FINISH_ADVANCE => TimedStage::Frontier,
+                FINISH_FILTER => TimedStage::Filter, _ => TimedStage::Output,
+            }); }
             if claim.stage == FINISH_FILTER { self.filter.finish(); } else { self.stages[claim.stage].finish(claim.row); }
             if let Err(err) = out { self.fail(err); return; }
             let notify = match claim.stage {
@@ -821,16 +851,18 @@ impl RowPools {
             while let Some(claim) = slot.claim_critical().or_else(|| slot.claim()) { slot.run_with_backend(be, claim, 0); }
             if slot.done() { Ok(()) } else { Err(inv_sched()) }
         };
-        pub(crate) fn push_finish[T: SplitSample](&mut self, be: SimdBackend, rows: Option<&DecoderRowScheduler>, finish: PendingFinish<T>, walked: WalkedFrame<T>) => {
+        pub(crate) fn push_finish[T: SplitSample](&mut self, be: SimdBackend, rows: Option<&DecoderRowScheduler>, finish: PendingFinish<T>, walked: WalkedFrame<T>, #[cfg(feature = "block-evidence")] timer: Option<FrameTimer>) => {
             let pools = T::pools(self);
             let Some(rows) = rows else {
+                #[cfg(feature = "block-evidence")] let interval = timer.as_ref().map(FrameTimer::start);
                 match walked.into_frontier(finish.progress_handle(), pools.inline_filter_shell.take()).and_then(|f| f.run_inline(be, None)) {
                     Ok(flt) => pools.inline_filter_shell = Some(finish.run_owned_finish(flt)),
                     Err(err) => finish.fail(err),
                 }
+                #[cfg(feature = "block-evidence")] if let Some((timer, start)) = interval { timer.record(start, TimedStage::InlineFinish); }
                 return;
             };
-            let slot = pools.finish.arm(|| FinishFrame::new(rows.wake()), FinishFrame::reset, |w| w.arm(finish, walked));
+            let slot = pools.finish.arm(|| FinishFrame::new(rows.wake()), FinishFrame::reset, |w| w.arm(finish, walked, #[cfg(feature = "block-evidence")] timer));
             rows.push(T::finish_work(slot));
         };
         pub(crate) fn drain(&mut self, rows: &DecoderRowScheduler) => {
