@@ -197,6 +197,19 @@ impl GopStep {
             Self::ShowExisting { display_index, .. } => Some(display_index),
         }
     }
+
+    /// The display index of the frame this step codes or outputs.
+    pub(crate) fn display_index(&self) -> u64 {
+        match *self {
+            Self::Code(GopFrame { display_index, .. })
+            | Self::ShowExisting { display_index, .. } => display_index,
+        }
+    }
+
+    /// Whether this step codes a frame that refreshes a slot.
+    pub(crate) fn refreshes(&self) -> bool {
+        matches!(self, Self::Code(frame) if frame.refresh_frame_flags != 0)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -563,29 +576,6 @@ impl GopPlanner {
         self.cuts
             .first()
             .map_or(self.scheduled_key, |&cut| cut.min(self.scheduled_key))
-    }
-
-    /// The mini-GOP lengths of the run that starts with the next `first`
-    /// frames: every full mini-GOP of the `queued` frames up to the next key
-    /// frame.
-    ///
-    /// # Errors
-    /// As [`Self::plan`].
-    pub(crate) fn run(&self, first: usize, queued: usize) -> Result<Vec<usize>> {
-        let mut planner = self.clone();
-        let mut lens = vec![first];
-        let mut left = queued.saturating_sub(first);
-        let key_first = planner.next_key() == planner.next_display;
-        planner.plan(first)?;
-        while !key_first
-            && planner.next_key() != planner.next_display
-            && let Some(len) = planner.next_len(left, false)
-        {
-            planner.plan(len)?;
-            lens.push(len);
-            left -= len;
-        }
-        Ok(lens)
     }
 
     /// The number of frames the next [`Self::plan`] takes from `queued` input
@@ -1088,14 +1078,18 @@ impl GopPlanner {
     }
 }
 
-/// Splits `steps` into waves: a wave ends after a frame that refreshes a slot.
-/// A show-existing frame does not end a wave: it changes only the output flag
-/// of its slot and the frame counter of the § 7.20 buffer, and coding a frame
-/// reads neither.
-pub(crate) fn waves(steps: &[GopStep]) -> impl Iterator<Item = &[GopStep]> {
-    steps.split_inclusive(
-        |step| matches!(step, GopStep::Code(frame) if frame.refresh_frame_flags != 0),
-    )
+/// The next wave of `steps`. It ends after the next frame that refreshes a slot,
+/// or with `overlap` after the last one, so that the frames after the wave wait
+/// for no other frame of `steps`. A show-existing frame does not end a wave: it
+/// changes only the output flag of its slot and the frame counter of the § 7.20
+/// buffer, and coding a frame reads neither.
+pub(crate) fn next_wave(steps: &[GopStep], overlap: bool) -> &[GopStep] {
+    let end = if overlap {
+        steps.iter().rposition(GopStep::refreshes)
+    } else {
+        steps.iter().position(GopStep::refreshes)
+    };
+    end.map_or(steps, |end| &steps[..=end])
 }
 
 /// Frame `frame_index` of an IPPP stream with key frames every `keyint` frames.

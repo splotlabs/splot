@@ -280,7 +280,7 @@ fn packs_hidden_frames_into_the_next_output_unit() -> Result<()> {
     let mut encoder = encoder(None, 6)?;
     encoder.config.keyint = core::num::NonZeroU32::new(10).unwrap_or(encoder.config.keyint);
     encoder.planner = GopPlanner::new(encoder.config.keyint, 4);
-    encoder.lookahead_frames = 4;
+    (encoder.lookahead_frames, encoder.overlap) = (4, false);
     for pts in 0..4 {
         let frame = frame(&encoder, pts)?;
         encoder.send_frame(frame)?;
