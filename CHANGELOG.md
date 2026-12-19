@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## [0.16.0](https://github.com/splotlabs/splot/compare/v0.15.0...v0.16.0) - 2026-12-19
+
+### Other
+
+- *(deps)* bump pic-scale from 0.7.15 to 0.7.17 in the cargo group ([#2590](https://github.com/splotlabs/splot/pull/2590))
+- *(decode)* decouple encoder coeff state and avoid outer tx stack zeroing ([#2592](https://github.com/splotlabs/splot/pull/2592))
+- *(decode)* drop repeated warp, BAWP and secondary-transform setup ([#2588](https://github.com/splotlabs/splot/pull/2588))
+- *(decode)* reuse the CDEF ring for restoration inputs ([#2584](https://github.com/splotlabs/splot/pull/2584))
+- *(decode)* transfer stripe fringes and limit extra rows to tile boundaries ([#2583](https://github.com/splotlabs/splot/pull/2583))
+- *(encode)* make presets 6 to 10 seven to eleven times faster ([#2591](https://github.com/splotlabs/splot/pull/2591))
+- *(recon)* skip redundant clipping and tap arithmetic in GDF ([#2587](https://github.com/splotlabs/splot/pull/2587))
+- *(recon)* keep GDF parameters in worker scratch ([#2585](https://github.com/splotlabs/splot/pull/2585))
+
 ## [0.15.0](https://github.com/splotlabs/splot/compare/v0.14.0...v0.15.0) - 2026-12-19
 
 ### Added
