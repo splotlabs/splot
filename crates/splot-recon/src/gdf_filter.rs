@@ -444,13 +444,11 @@ fn window_range<S: Simd>(
     })
 }
 
-const LANE_BITS: [u16; 16] = [
-    1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768,
-];
+const OUTER_TAPS: [usize; 4] = [0, 1, 12, 13];
 const LINEAR_RANGE: u16 = 255;
-const CLIP_RANGE: u16 = 511;
 const ROUGH: u16 = u16::MAX;
 
+#[cfg(target_arch = "x86_64")]
 #[rustfmt::skip]
 const TAP_GROUPS: [&[usize]; 8] = [
     &[0, 12], &[1, 13], &[2, 14], &[3, 15], &[4, 6, 7, 11], &[8, 10], &[9, 17], &[5, 16],
@@ -617,10 +615,10 @@ fn zero_limits(block: &GdfRunConfig) -> (i32, i32) {
 
 #[repr(C, align(32))]
 struct GdfSymParams {
-    group_bounds: [u16; 16],
+    clip_limit: u16,
     lane_alpha: [[u16; 8]; GDF_COORDS.len() / 2],
     lane_weights: [[[i16; 8]; GDF_COORDS.len() / 2]; 3],
-    clip_offsets: [[i32; 8]; 3],
+    outer_limit: u16,
     bias: [i32; 3],
     scale: i16,
     #[cfg(target_arch = "x86_64")]
@@ -655,15 +653,10 @@ impl GdfSymParams {
             table[if sum < 2 { sum ^ (class & 1) } else { sum }][k][class] * 2 * scale
         };
         Self {
-            group_bounds: core::array::from_fn(|lane| {
-                let taps = TAP_GROUPS[lane % TAP_GROUPS.len()];
-                let bound = if lane < TAP_GROUPS.len() {
-                    LINEAR_RANGE
-                } else {
-                    u16::MAX
-                };
-                taps.iter().fold(bound, |bound, &k| bound.min(alpha[k][0]))
-            }),
+            clip_limit: alpha[..GDF_COORDS.len()]
+                .iter()
+                .flatten()
+                .fold(LINEAR_RANGE, |limit, &a| limit.min(a)),
             lane_alpha: core::array::from_fn(|pair| {
                 core::array::from_fn(|lane| alpha[2 * pair + lane / 4][lane % 4])
             }),
@@ -672,14 +665,10 @@ impl GdfSymParams {
                     core::array::from_fn(|lane| weight(sum, 2 * pair + lane / 4, lane % 4))
                 })
             }),
-            clip_offsets: core::array::from_fn(|sum| {
-                core::array::from_fn(|lane| {
-                    let class = lane % 4;
-                    (0..GDF_COORDS.len()).fold(0, |offset, k| {
-                        offset + 2 * i32::from(alpha[k][class]) * i32::from(weight(sum, k, class))
-                    })
-                })
-            }),
+            outer_limit: OUTER_TAPS
+                .into_iter()
+                .flat_map(|k| alpha[k])
+                .fold(LINEAR_RANGE, u16::min),
             bias,
             scale,
             #[cfg(target_arch = "x86_64")]
@@ -763,7 +752,7 @@ impl<S: Simd> RowPairs<S> for Rough {
 
 type HalfSums<S> = [i32x8<S>; 3];
 
-fn rough_half<S: Simd, const CLIP: bool, const COMB: bool>(
+fn rough_half<S: Simd, const CLIP: bool, const COMB: bool, const OUTER: bool>(
     simd: S,
     window: &TiledWindow<'_>,
     (index, odd, start): (u8x16<S>, mask16x8<S>, usize),
@@ -815,31 +804,21 @@ fn rough_half<S: Simd, const CLIP: bool, const COMB: bool>(
                     let at = TAP_REACH + row;
                     let above = load(at - dy as usize, (TAP_REACH as isize - dx) as usize);
                     let below = load(at + dy as usize, (TAP_REACH as isize + dx) as usize);
-                    let comb = if CLIP && !COMB {
-                        let high = (*center + alpha).bitcast::<u16x8<S>>();
-                        let twice = (alpha + alpha).bitcast::<u16x8<S>>();
-                        let above = high.saturating_sub(above.bitcast::<u16x8<S>>()).min(twice);
-                        let below = high.saturating_sub(below.bitcast::<u16x8<S>>()).min(twice);
-                        (above + below).bitcast::<i16x8<S>>()
+                    let comb = if CLIP && (OUTER || !OUTER_TAPS.contains(&K)) {
+                        (above - *center).max(low).min(alpha) + (below - *center).max(low).min(alpha)
                     } else {
-                        let (above, below) = (above - *center, below - *center);
-                        let (above, below) = if CLIP {
-                            (above.max(low).min(alpha), below.max(low).min(alpha))
-                        } else {
-                            (above, below)
-                        };
-                        let comb = above + below;
-                        if COMB {
-                            comb.max(i16x8::splat(simd, -512)).min(i16x8::splat(simd, 511))
-                        } else {
-                            comb
-                        }
+                        (above + below) - (*center + *center)
+                    };
+                    let comb = if COMB {
+                        comb.max(i16x8::splat(simd, -512)).min(i16x8::splat(simd, 511))
+                    } else {
+                        comb
                     };
                     for (sum, (total, weight)) in sums.iter_mut().zip(weights).enumerate() {
                         if LANE_ZERO_WEIGHTS >> (sum * GDF_COORDS.len() + K) & 1 == 0 {
                             let (first, second) = comb.widening_mul(weight);
                             let product = simd.combine_i32x4(first, second);
-                            *total = if CLIP && !COMB { *total - product } else { *total + product };
+                            *total += product;
                         }
                     }
                 }
@@ -881,7 +860,7 @@ fn rough_rows<S: Simd>(
     window: &TiledWindow<'_>,
     mut sink: ErrorRows<'_>,
     classes: i32x8<S>,
-    (clipped, range): (u8, u16),
+    range: u16,
     block: &GdfRunConfig,
     params: &GdfSymParams,
 ) {
@@ -902,7 +881,7 @@ fn rough_rows<S: Simd>(
             index.map(|index| (index.bitcast::<u16x8<S>>() & 2).simd_ne(u16x8::splat(simd, 0)));
         let init = {
             #[inline(always)]
-            |half: usize, sums: &[i32x8<S>; 3]| -> HalfSums<S> {
+            |half: usize| -> HalfSums<S> {
                 sums.map(|sum| {
                     let (first, second) = simd.interleave_i32x8(sum, sum);
                     if half == 0 { first } else { second }
@@ -911,36 +890,28 @@ fn rough_rows<S: Simd>(
         };
         let mut pos = [[0; 16]; 2];
         macro_rules! halves {
-            ($($half:literal)*, $clip:literal, $comb:literal, $sums:expr) => {{
-                $(rough_half::<S, $clip, $comb>(
+            ($($half:literal)*, $clip:literal, $comb:literal, $outer:literal) => {{
+                $(rough_half::<S, $clip, $comb, $outer>(
                     simd,
                     window,
                     (index[$half], parity[$half], 8 * $half),
-                    &init($half, $sums),
+                    &init($half),
                     (&mut pos, params),
                 );)*
             }};
         }
-        match (clipped != 0, range > LINEAR_RANGE) {
-            _ if range == 0 => {
+        match range {
+            0 => {
                 for half in 0..2 {
-                    rough_index(simd, init(half, &sums), parity[half], params)
+                    rough_index(simd, init(half), parity[half], params)
                         .store_slice(&mut pos[0][8 * half..8 * half + 8]);
                 }
                 pos[1] = pos[0];
             }
-            (true, true) => halves!(0 1, true, true, &sums),
-            (true, false) => {
-                let offsets = ((classes & 3) * 0x0404_0404 + 0x0302_0100).bitcast::<u8x32<S>>();
-                let sums = core::array::from_fn(|sum| {
-                    let table = i32x8::from_slice(simd, &params.clip_offsets[sum]).bitcast();
-                    let offset = simd.swizzle_dyn_within_blocks_u8x32(table, offsets);
-                    sums[sum] + offset.bitcast::<i32x8<S>>()
-                });
-                halves!(0 1, true, false, &sums);
-            }
-            (false, true) => halves!(0 1, false, true, &sums),
-            (false, false) => halves!(0 1, false, false, &sums),
+            _ if range > LINEAR_RANGE => halves!(0 1, true, true, true),
+            _ if range > params.outer_limit => halves!(0 1, true, false, true),
+            _ if range > params.clip_limit => halves!(0 1, true, false, false),
+            _ => halves!(0 1, false, false, false),
         }
         sink.row(simd, 0, &pos[0], block);
         sink.row(simd, 1, &pos[1], block);
@@ -1060,25 +1031,14 @@ fn sym_rows_with<S: Simd>(
     block: &GdfRunConfig,
     params: &GdfSymParams,
 ) {
-    let range = window_range(simd, window, CLIP_RANGE, |low, high| {
+    let range = window_range(simd, window, LINEAR_RANGE, |low, high| {
         simd.reduce_max_u16x16(high) - simd.reduce_min_u16x16(low)
     });
     if params.unchanged(range, classes) {
         sink.keep(simd);
         return;
     }
-    let below = u16x16::from_slice(simd, &params.group_bounds).simd_lt(u16x16::splat(simd, range));
-    let bits = u16x16::from_slice(simd, &LANE_BITS);
-    let groups = simd.reduce_sum_u16x16(below.select(bits, u16x16::splat(simd, 0)));
-    rough_rows(
-        simd,
-        window,
-        sink,
-        classes,
-        ((groups >> 8) as u8, range),
-        block,
-        params,
-    );
+    rough_rows(simd, window, sink, classes, range, block, params);
 }
 
 struct ErrorRows<'a>([&'a mut [i8; 16]; 2], &'a [i8; 1 << 16]);
@@ -1551,11 +1511,9 @@ mod tests {
 
     #[test]
     fn gdf_run_matches_scalar_oracle_across_lane_and_tile_boundaries() {
-        let (backend, mut seed, mut scratch) = (
-            crate::test_backend(),
-            0x1234_5678u64,
-            GdfTileScratch::default(),
-        );
+        let backend = crate::test_backend();
+        let mut seed = 0x1234_5678u64;
+        let mut scratch = GdfTileScratch::default();
         let mk_bounds = |lx0, lx1, ly1, sy0, sy1| {
             LoopRestorationPlaneBounds::new(
                 PlaneId::Y,
@@ -1572,16 +1530,17 @@ mod tests {
             )
             .unwrap()
         };
-        for (bit_depth, ref_dst_idx, qp_idx, pix_scale) in [
-            (BitDepth::Eight, 0, 2, 1),
-            (BitDepth::Eight, 3, 5, 4),
-            (BitDepth::Ten, 0, 0, 2),
-            (BitDepth::Ten, 5, 4, 3),
-        ] {
-            let (max_s, shift) = (
-                bit_depth.max_sample(),
-                u32::from(10 - bit_depth.bits().min(10)),
-            );
+        let cases = [
+            (BitDepth::Eight, 1),
+            (BitDepth::Eight, 4),
+            (BitDepth::Ten, 2),
+            (BitDepth::Ten, 3),
+        ];
+        for (table, (bit_depth, pix_scale)) in (0..36).flat_map(|i| cases.map(|case| (i, case))) {
+            let (ref_dst_idx, qp_idx) = (table / 6, table % 6);
+            let max_s = bit_depth.max_sample();
+            let shift = 10 - bit_depth.bits();
+            let levels = [max_s, 32 >> shift, 255 >> shift, 256 >> shift, 260 >> shift];
             for (width, height, separate) in
                 [(6, 4, true), (16, 4, false), (34, 6, true), (274, 4, false)]
             {
@@ -1599,13 +1558,13 @@ mod tests {
                     pix_scale,
                     max_sample: i32::from(max_s),
                 };
-                for pat in 0..4u32 {
+                for pat in 0..8 {
                     let mut make = || -> Vec<u16> {
                         (0..width * (height + 4))
                             .map(|idx| match pat {
                                 0 => 0,
                                 1 => max_s,
-                                2 => [0, max_s][idx & 1],
+                                2..=6 => [0, levels[pat - 2]][idx & 1],
                                 _ => (crate::lcg_next(&mut seed) % (u64::from(max_s) + 1)) as u16,
                             })
                             .collect()
