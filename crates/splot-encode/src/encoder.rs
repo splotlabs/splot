@@ -1072,7 +1072,7 @@ impl Encoder {
                 .and_then(|index| originals.get(index))
         };
         let left = steps.get(*position..).unwrap_or(&[]);
-        let wave = if self.gop_runs {
+        let wave = if self.gop_runs && !self.custom_rate_control {
             left
         } else {
             gop::waves(left).next().unwrap_or(&[])
