@@ -53,6 +53,7 @@ fn wavefront_stream(
         };
         let mut coded = coder
             .code_frame(
+                &coder.state,
                 &super::tip::zooming_frame(&config, index),
                 &plan,
                 qp,

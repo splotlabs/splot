@@ -967,7 +967,7 @@ impl IntraFrameCoder {
         plan: &GopFrame,
         qp: u16,
     ) -> Result<CodedFrame> {
-        let mut coded = self.code_frame(source, plan, qp, &[])?;
+        let mut coded = self.code_frame(&self.state, source, plan, qp, &[])?;
         self.commit(&mut coded)?;
         Ok(coded)
     }
@@ -1707,9 +1707,16 @@ fn inter_stream_of(
     tools.2.7 = gm::random_models(seed);
     let filters = FrameFilterParams::default();
     let core = plan
-        .header(&coder.sequence, &coder.references, qindex, &filters, tools)
+        .header(
+            &coder.sequence,
+            &coder.state.references,
+            qindex,
+            &filters,
+            tools,
+        )
         .unwrap();
-    let mut writer = KeyFrameTileWriter::new(&coder.sequence, &core, &coder.references, 0).unwrap();
+    let mut writer =
+        KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
     let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
     let sb = writer.syntax().superblock_size4() * 4;
     let source = frame(config, 1);
@@ -1739,7 +1746,7 @@ fn inter_stream_of(
     let unit = plan
         .temporal_unit(
             &coder.sequence,
-            &coder.references,
+            &coder.state.references,
             (qindex, &filters, tools),
             &core,
             (&[&tile], 1),
@@ -1913,7 +1920,7 @@ fn search_frame_at(
     let core = plan
         .header(
             &coder.sequence,
-            &coder.references,
+            &coder.state.references,
             u32::from(qindex),
             &FrameFilterParams::default(),
             crate::gop::frame_tools(
@@ -1923,7 +1930,8 @@ fn search_frame_at(
             ),
         )
         .unwrap();
-    let mut writer = KeyFrameTileWriter::new(&coder.sequence, &core, &coder.references, 0).unwrap();
+    let mut writer =
+        KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
     let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
     let sb = writer.syntax().superblock_size4() * 4;
     let padded = PaddedSource::new(source, coder.chroma, mi_cols * 4 + sb, mi_rows * 4 + sb);

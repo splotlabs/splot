@@ -41,6 +41,7 @@ pub_structs! {
         pub(crate) saved_gm: (SavedGlobalMotionOrderHints, SavedGlobalMotionParams),
         pub(crate) lr_banks: [Option<&'a WienerNsFrameFilterBank>; 3],
     }
+    #[derive(Clone)]
     pub struct RuntimeReferenceBuffer {
         motion_spare: Option<Arc<SavedMotion>>, header: ReferenceHeaderState,
         frame_index: [Option<usize>; MAX_REF_FRAMES], output_done: [bool; MAX_REF_FRAMES],

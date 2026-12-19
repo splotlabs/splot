@@ -4,7 +4,7 @@
 //! Owned fork-join and wavefront-DAG worker pool ([`WorkerPool`]).
 
 use core::num::NonZeroUsize;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -19,6 +19,8 @@ use crate::wake::{IdleWake, Line, WaitOutcome, WaitSignal, on_worker_stack};
 
 thread_local! {
     static CURRENT_POOL: RefCell<Option<Weak<PoolCore>>> = const { RefCell::new(None) };
+    /// Whether the jobs this thread starts are urgent.
+    static URGENT: Cell<bool> = const { Cell::new(false) };
 }
 
 fn current_pool_core() -> Option<Arc<PoolCore>> {
@@ -45,6 +47,8 @@ enum JobKind {
 }
 
 struct PoolJob {
+    /// See [`WorkerPool::urgent`].
+    urgent: bool,
     kind: JobKind,
     task: Arc<ScopedTask>,
     /// Remaining items for `Linear`, or `queued + executing` nodes for `Dag`.
@@ -57,6 +61,7 @@ struct PoolJob {
 impl PoolJob {
     fn linear(len: usize, task: Arc<ScopedTask>, caller_core: Option<Weak<PoolCore>>) -> Arc<Self> {
         Arc::new(Self {
+            urgent: URGENT.get(),
             kind: JobKind::Linear {
                 next: Line(AtomicUsize::new(0)),
                 len,
@@ -76,6 +81,7 @@ impl PoolJob {
     ) -> Arc<Self> {
         let count = roots.len();
         Arc::new(Self {
+            urgent: URGENT.get(),
             kind: JobKind::Dag {
                 queue: Mutex::new(roots),
                 queued: AtomicUsize::new(count),
@@ -105,11 +111,17 @@ impl PoolJob {
         }
     }
 
-    /// Drains items from this job under one `ScopedTask` lease until exhausted or `jobs_epoch` changes.
+    /// Drains items from this job under one `ScopedTask` lease until exhausted, `jobs_epoch`
+    /// changes, or an urgent job waits for help.
     fn drain(&self, core: &PoolCore, seen_jobs_epoch: Option<u64>) -> bool {
         if self.is_done() {
             return false;
         }
+        WorkerPool::urgent(self.urgent, || self.drain_items(core, seen_jobs_epoch))
+    }
+
+    fn drain_items(&self, core: &PoolCore, seen_jobs_epoch: Option<u64>) -> bool {
+        let yields = || !self.urgent && core.urgent.0.load(Ordering::Relaxed) > 0;
         match &self.kind {
             JobKind::Linear { next, len } => {
                 let mut local_done = 0usize;
@@ -119,6 +131,9 @@ impl PoolJob {
                         && local_done > 0
                         && core.jobs_epoch.0.load(Ordering::Relaxed) != expected
                     {
+                        break;
+                    }
+                    if local_done > 0 && yields() {
                         break;
                     }
                     let cur = next.0.load(Ordering::Relaxed);
@@ -154,7 +169,7 @@ impl PoolJob {
                     {
                         break;
                     }
-                    if queued.load(Ordering::Acquire) == 0 {
+                    if queued.load(Ordering::Acquire) == 0 || (ran && yields()) {
                         break;
                     }
                     let Some(node) = ({
@@ -195,11 +210,29 @@ impl PoolJob {
 struct PoolCore {
     wake: Arc<IdleWake>,
     jobs_epoch: Line<AtomicU64>,
+    /// The running jobs, the urgent ones last; helpers start from the end.
     jobs: RwLock<Vec<Arc<PoolJob>>>,
+    /// The number of urgent `jobs`.
+    urgent: Line<AtomicUsize>,
     helpers: WaitSignal,
 }
 
 impl PoolCore {
+    fn drain_urgent(&self) -> bool {
+        if self.urgent.0.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let urgent: Vec<Arc<PoolJob>> = {
+            let jobs = self.jobs.read();
+            jobs.iter()
+                .rev()
+                .take_while(|job| job.urgent)
+                .cloned()
+                .collect()
+        };
+        urgent.iter().any(|job| job.drain(self, None))
+    }
+
     fn drain_any(&self) -> bool {
         let epoch = self.jobs_epoch.0.load(Ordering::Acquire);
         let first = {
@@ -305,6 +338,7 @@ impl WorkerPool {
             wake: Arc::clone(&wake),
             jobs_epoch: Line(AtomicU64::new(1)),
             jobs: RwLock::new(Vec::with_capacity(4)),
+            urgent: Line(AtomicUsize::new(0)),
             helpers: WaitSignal::default(),
         });
         let workers = wake.spawn_workers(threads.get(), "splot-worker", true, |index| {
@@ -347,7 +381,16 @@ impl WorkerPool {
             return;
         }
         let core = &self.inner.core;
-        core.jobs.write().push(Arc::clone(job));
+        {
+            let mut jobs = core.jobs.write();
+            let at = if job.urgent {
+                core.urgent.0.fetch_add(1, Ordering::Relaxed);
+                jobs.len()
+            } else {
+                jobs.partition_point(|job| !job.urgent)
+            };
+            jobs.insert(at, Arc::clone(job));
+        }
         core.jobs_epoch.0.fetch_add(1, Ordering::Release);
         let in_pool = self.is_pool_worker();
         let foreign_core = (!in_pool).then(current_pool_core).flatten();
@@ -370,13 +413,26 @@ impl WorkerPool {
         core.jobs
             .write()
             .retain(|entry| !core::ptr::eq(Arc::as_ptr(entry), ptr));
+        if job.urgent {
+            core.urgent.0.fetch_sub(1, Ordering::Relaxed);
+        }
         core.jobs_epoch.0.fetch_add(1, Ordering::Release);
         core.helpers.wake();
     }
 
+    /// Runs other items until `job` is done. The owner of an urgent job takes only urgent
+    /// items, because one item of another job can take longer than the rest of its own.
     fn help_until_done(job: &PoolJob, help_core: &PoolCore, direct: Option<&PoolJob>) {
+        let help = || {
+            direct.is_some_and(|j| j.drain(help_core, None))
+                || if job.urgent && direct.is_some() {
+                    help_core.drain_urgent()
+                } else {
+                    help_core.drain_any()
+                }
+        };
         while !job.is_done() {
-            if direct.is_some_and(|j| j.drain(help_core, None)) || help_core.drain_any() {
+            if (!job.urgent && help_core.drain_urgent()) || help() {
                 continue;
             }
             let seen = help_core.wake.epoch();
@@ -392,7 +448,7 @@ impl WorkerPool {
                     break;
                 }
             }
-            if woke || direct.is_some_and(|j| j.drain(help_core, None)) || help_core.drain_any() {
+            if woke || help() {
                 continue;
             }
             help_core.helpers.wait_once_if(|| {
@@ -401,6 +457,15 @@ impl WorkerPool {
                     && help_core.jobs_epoch.0.load(Ordering::Acquire) == seen_jobs
             });
         }
+    }
+
+    /// Runs `f` on this thread. When `urgent`, the jobs that `f` starts, and the jobs that
+    /// those start, get free workers before all other jobs. It does not change results.
+    pub fn urgent<R>(urgent: bool, f: impl FnOnce() -> R) -> R {
+        let outer = URGENT.replace(urgent);
+        let out = f();
+        URGENT.set(outer);
+        out
     }
 
     /// Runs `f` on a worker-sized stack owned by this pool.
@@ -720,6 +785,69 @@ mod tests {
             }),
             [10, 11, 12, 13]
         );
+    }
+
+    #[test]
+    fn a_worker_leaves_its_own_job_for_an_urgent_one() {
+        let p = pool(2);
+        let (both, started, done) = (Barrier::new(2), Barrier::new(2), AtomicBool::new(false));
+        let items = AtomicUsize::new(0);
+        let before = p.map_range(2, |job| {
+            started.wait();
+            if job == 0 {
+                p.map_range(1000, |_| {
+                    if !done.load(Ordering::Acquire) {
+                        std::thread::sleep(core::time::Duration::from_millis(1));
+                    }
+                    items.fetch_add(1, Ordering::Relaxed);
+                });
+                return 0;
+            }
+            while items.load(Ordering::Relaxed) == 0 {
+                std::thread::yield_now();
+            }
+            WorkerPool::urgent(true, || p.map_range(2, |_| both.wait().is_leader()));
+            done.store(true, Ordering::Release);
+            items.load(Ordering::Relaxed)
+        });
+        let items = items.into_inner();
+        assert!(before[1] < items && items == 1000, "{before:?} {items}");
+    }
+
+    #[test]
+    fn the_owner_of_an_urgent_job_takes_no_other_item() {
+        let p = pool(2);
+        let (both, started, held) = (
+            Barrier::new(2),
+            AtomicBool::new(false),
+            AtomicBool::new(false),
+        );
+        let late = p.map_range(3, |item| match item {
+            0 => {
+                let owner = std::thread::current().id();
+                WorkerPool::urgent(true, || {
+                    p.map_range(2, |_| {
+                        started.store(true, Ordering::Release);
+                        let other = std::thread::current().id() != owner;
+                        held.fetch_or(other, Ordering::AcqRel);
+                        both.wait();
+                        if other {
+                            std::thread::sleep(core::time::Duration::from_millis(20));
+                            held.store(false, Ordering::Release);
+                        }
+                    })
+                });
+                false
+            }
+            1 => {
+                while !started.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                false
+            }
+            _ => held.load(Ordering::Acquire),
+        });
+        assert_eq!(late, [false; 3]);
     }
 
     #[test]

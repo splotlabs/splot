@@ -60,13 +60,14 @@ fn in_first_inter_frame_at<R>(
     let core = plan
         .header(
             &coder.sequence,
-            &coder.references,
+            &coder.state.references,
             q,
             &FrameFilterParams::default(),
             tools,
         )
         .unwrap();
-    let mut writer = KeyFrameTileWriter::new(&coder.sequence, &core, &coder.references, 0).unwrap();
+    let mut writer =
+        KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
     let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
     let sb = writer.syntax().superblock_size4() * 4;
     let source = panning_frame(config, 1);
@@ -326,9 +327,16 @@ fn large_leaves_are_128x128_128x64_or_64x128() {
     );
     let filters = FrameFilterParams::default();
     let core = plan
-        .header(&coder.sequence, &coder.references, 110, &filters, tools)
+        .header(
+            &coder.sequence,
+            &coder.state.references,
+            110,
+            &filters,
+            tools,
+        )
         .unwrap();
-    let mut writer = KeyFrameTileWriter::new(&coder.sequence, &core, &coder.references, 0).unwrap();
+    let mut writer =
+        KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
     let (large, ext_seen) = writer
         .search_superblock(|syntax, root| {
             let (mut large, mut ext_seen, mut nodes) = (Vec::new(), false, vec![root]);

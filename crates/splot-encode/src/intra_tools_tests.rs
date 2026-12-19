@@ -876,7 +876,7 @@ fn intrabc_drl_streams_code_far_reference_vectors() {
     let tiled_core = tiled_plan
         .header(
             &tiled_coder.sequence,
-            &tiled_coder.references,
+            &tiled_coder.state.references,
             90,
             &FrameFilterParams::default(),
             crate::gop::frame_tools(
@@ -890,7 +890,7 @@ fn intrabc_drl_streams_code_far_reference_vectors() {
         let mut writer = KeyFrameTileWriter::new(
             &tiled_coder.sequence,
             &tiled_core,
-            &tiled_coder.references,
+            &tiled_coder.state.references,
             tile_index,
         )
         .unwrap();
@@ -965,7 +965,7 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     let core = key
         .header(
             &coder.sequence,
-            &coder.references,
+            &coder.state.references,
             90,
             &FrameFilterParams::default(),
             crate::gop::frame_tools(
@@ -975,7 +975,8 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
             ),
         )
         .unwrap();
-    let mut writer = KeyFrameTileWriter::new(&coder.sequence, &core, &coder.references, 0).unwrap();
+    let mut writer =
+        KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
     let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
     let sb = writer.syntax().superblock_size4() * 4;
     let source = tiled_text(&config, 0);
@@ -1740,7 +1741,13 @@ fn fast_decode_stream(
     for index in 0..4 {
         let plan = crate::gop::plan(u64::from(index), config.keyint);
         let mut coded = coder
-            .code_frame(&panning_frame(&config, index), &plan, 220, &[])
+            .code_frame(
+                &coder.state,
+                &panning_frame(&config, index),
+                &plan,
+                220,
+                &[],
+            )
             .unwrap();
         cores.push(coded.reference.as_ref().unwrap().0.clone());
         coder.commit(&mut coded).unwrap();

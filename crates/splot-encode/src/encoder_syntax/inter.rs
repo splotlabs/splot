@@ -135,6 +135,37 @@ impl EncoderReferences {
         })
     }
 
+    /// The same references, which [`Self::update`] can change on their own. The
+    /// two share the samples and tables of every frame.
+    ///
+    /// # Errors
+    /// Returns [`EncoderSyntaxError`] when the reference state does not settle.
+    pub fn fork(&self) -> Result<Self> {
+        let frames: Vec<_> = self
+            .frames
+            .iter()
+            .map(|frame| {
+                let (samples, cdfs, motion, core, ccso, segments) = frame.as_ref()?;
+                Some((
+                    samples.share(),
+                    Arc::clone(cdfs),
+                    motion.clone(),
+                    Arc::clone(core),
+                    ccso.clone(),
+                    segments.clone(),
+                ))
+            })
+            .collect();
+        Ok(Self {
+            sequence: self.sequence.clone(),
+            state: settled_state(&self.buffer, &frames)?,
+            buffer: self.buffer.clone(), // splot-copy-ok: slot metadata without samples
+            frames,
+            leading: self.leading,
+            backend: self.backend,
+        })
+    }
+
     /// Stores the coded frame `core` with its filtered reconstruction `frame`,
     /// the saved CDFs and motion field of its final `tiles`, in tile order,
     /// and its `ccso_blk` flags `ccso_blocks` (as [`apply_loop_filters`] takes

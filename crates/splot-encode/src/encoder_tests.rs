@@ -69,6 +69,7 @@ impl FakeCoder {
             frame_type: plan.frame_type,
             display_index: plan.display_index,
             reference: None,
+            next: None,
             tip_output: None,
             bru_inactive: None,
             bru_source: None,
@@ -604,6 +605,50 @@ fn custom_rate_controller_sees_show_existing_bits() -> Result<()> {
     assert_eq!(shown.len(), 2);
     assert_eq!(seen.lock().map(|seen| seen.clone()).ok(), Some(shown));
     assert!(packets.iter().flat_map(|p| &p.stats).all(|s| s.qp == 255));
+    Ok(())
+}
+
+/// Records each frame it gives a qindex, with the number of updates before.
+#[derive(Default)]
+struct Feedback {
+    updates: usize,
+    requests: Arc<Mutex<Vec<(u64, usize)>>>,
+}
+
+impl RateController for Feedback {
+    fn frame_qp(&mut self, info: &FramePlanInfo) -> u16 {
+        if let Ok(mut requests) = self.requests.lock() {
+            requests.push((info.display_index, self.updates));
+        }
+        160
+    }
+
+    fn update(&mut self, _stats: &FrameStats) {
+        self.updates += 1;
+    }
+}
+
+/// A caller's rate controller gets the result of each reference frame before
+/// it gives a qindex to a frame that reads it, at a preset that codes the
+/// frames of two mini-GOPs at the same time with its own controllers.
+#[test]
+fn custom_rate_controller_gets_each_reference_before_the_next_wave() -> Result<()> {
+    let mut config = Config::new(16, 16);
+    config.preset = Preset::new(6)?;
+    let control = Feedback::default();
+    let requests = Arc::clone(&control.requests);
+    let mut encoder = Encoder::with_rate_controller(config.clone(), Box::new(control))?;
+    for pts in 0..17 {
+        let planes = [vec![90; 256], vec![128; 64], vec![160; 64]];
+        encoder.send_frame(SourceFrame::new(&config, pts, planes)?)?;
+    }
+    encoder.flush()?;
+    drain(&mut encoder)?;
+    let requests = requests.lock().map(|seen| seen.clone()).unwrap_or_default();
+    let updates = |display| requests.iter().find(|(frame, _)| *frame == display);
+    for expected in [(8, 1), (4, 2), (1, 3), (12, 10), (9, 11)] {
+        assert_eq!(updates(expected.0), Some(&expected), "{requests:?}");
+    }
     Ok(())
 }
 

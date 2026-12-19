@@ -43,7 +43,13 @@ fn delta_q_stream(mut config: Config, threads: usize) -> (Vec<Vec<u8>>, Vec<u8>,
         let plan = crate::gop::plan(u64::from(index), config.keyint);
         let source = panning_frame(&config, index / 2);
         let mut coded = coder
-            .code_frame(&source, &plan, qp, &offsets(&config, index as usize))
+            .code_frame(
+                &coder.state,
+                &source,
+                &plan,
+                qp,
+                &offsets(&config, index as usize),
+            )
             .unwrap();
         let core = &coded.reference.as_ref().unwrap().0;
         present.push(core.delta_q_params.is_some_and(|dq| dq.delta_q_present));
@@ -105,14 +111,16 @@ fn empty_offsets_code_no_delta_q() {
     let coder = IntraFrameCoder::new(&config).unwrap();
     let plan = crate::gop::plan(0, config.keyint);
     let source = panning_frame(&config, 0);
-    let off = coder.code_frame(&source, &plan, 150, &[]).unwrap();
+    let off = coder
+        .code_frame(&coder.state, &source, &plan, 150, &[])
+        .unwrap();
     let on = coder
-        .code_frame(&source, &plan, 150, &offsets(&config, 1))
+        .code_frame(&coder.state, &source, &plan, 150, &offsets(&config, 1))
         .unwrap();
     let mut short = offsets(&config, 1);
     short.pop();
     assert!(matches!(
-        coder.code_frame(&source, &plan, 150, &short),
+        coder.code_frame(&coder.state, &source, &plan, 150, &short),
         Err(Error::Unsupported { .. })
     ));
     let present = |coded: &CodedFrame| {
