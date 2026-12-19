@@ -340,7 +340,7 @@ impl MotionSearch {
             .references
             .get(ref_frame)
             .ok_or(TileWriterError::Unsupported("reference index"))?;
-        let open_loop = (self.me_seeds > 0 || self.fast_me >= 2)
+        let open_loop = (self.me_seeds > 0)
             .then(|| self.open_loop_leaf(ref_frame, block))
             .flatten();
         if self.fast_me >= 2 || (self.fast_me == 1 && self.source.max_level() == 0) {
