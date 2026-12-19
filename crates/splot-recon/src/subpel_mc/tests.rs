@@ -192,15 +192,29 @@ fn subpel_tables_single_ref_and_scaled_match_scalar_oracle() {
         for (case, &(w, h)) in narrow.iter().flatten().enumerate() {
             let mut prm = full_pel_params(FILTERS[case % 4], w, h, 0, 0, 32, 32);
             [prm.start_x, prm.start_y] = [0; 2].map(|_| ((lcg(&mut state) % 640) as i32 - 64) << 6);
-            let mut put = vec![0u8; (w + 1) * h];
-            strided_into(crate::test_backend(), &v8, &prm, &mut put, w + 1).unwrap();
-            let want = reference_subpel(&w8, 32, 32, &prm);
-            for (row, want) in put.chunks(w + 1).zip(want.chunks(w)) {
-                assert!(row.iter().zip(want).all(|(&a, &b)| u16::from(a) == b));
+            for (pw, start_x) in [(32, prm.start_x), (4, 0)] {
+                (prm.start_x, prm.bit_depth) = (start_x, BitDepth::Eight);
+                let view = PlaneSlice::from_contiguous(&s8, pw, 1024 / pw).unwrap();
+                let mut put = vec![0u8; (w + 1) * h];
+                strided_into(crate::test_backend(), &view, &prm, &mut put, w + 1).unwrap();
+                let want = reference_subpel(&w8, pw, 1024 / pw, &prm);
+                for (row, want) in put.chunks(w + 1).zip(want.chunks(w)) {
+                    assert!(
+                        row.iter().zip(want).all(|(&a, &b)| u16::from(a) == b),
+                        "{w}x{h} pw{pw} {prm:?} {row:?} {want:?}"
+                    );
+                }
+                prm.bit_depth = BitDepth::Ten;
+                let view = PlaneSlice::from_contiguous(&s16, pw, 1024 / pw).unwrap();
+                let want = reference_subpel(&s16, pw, 1024 / pw, &prm);
+                assert_eq!(pred_block(&view, &prm).unwrap(), want);
+                let want = reference_subpel_compound(&s16, pw, 1024 / pw, &prm);
+                assert_eq!(
+                    pred_comp(&view, &prm).unwrap(),
+                    want,
+                    "PROBE {w}x{h} pw{pw}"
+                );
             }
-            prm.bit_depth = BitDepth::Ten;
-            let want = reference_subpel(&s16, 32, 32, &prm);
-            assert_eq!(pred_block(&v16, &prm).unwrap(), want);
         }
         for (w, h) in [(9, 1), (20, 3), (21, 5)] {
             let prm = SubpelPredictParams {

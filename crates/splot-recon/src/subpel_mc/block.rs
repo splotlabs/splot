@@ -699,9 +699,10 @@ pub(super) fn kernels<T: Sample>(
     sink: &mut Sink<'_>,
     scratch: Option<&mut [i16]>,
 ) {
-    if super::eight_bit::predict(backend, block, sink)
-        || super::sixteen_bit::predict(backend, block, sink)
-        || (block.w == 2 && two_columns(backend, block, sink))
+    if block.stride >= reach(block.w)
+        && (super::eight_bit::predict(backend, block, sink)
+            || super::sixteen_bit::predict(backend, block, sink)
+            || (block.w == 2 && two_columns(backend, block, sink)))
     {
         return;
     }
