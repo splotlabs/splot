@@ -298,7 +298,8 @@ pub struct Encoder {
     window: Vec<FramePlanInfo>,
     /// The preset's `tpl_delta_q` strength in percent.
     tpl_delta_q: u8,
-    /// Whether the waves of two mini-GOPs overlap; see [`MiniGop`].
+    /// Whether the waves of two mini-GOPs overlap; see [`MiniGop`]. A
+    /// custom rate controller needs the result of each wave before the next.
     overlap: bool,
     /// The [`tpl::BlockImportance::frames`] of the planned frames.
     block_costs: BTreeMap<u64, Vec<(u32, u64)>>,
@@ -449,7 +450,7 @@ impl Encoder {
             lookahead_frames: lookahead_frames(&config, params),
             window: Vec::new(),
             tpl_delta_q: params.tpl_delta_q,
-            overlap: reference_layers(&config, params) != u8::MAX,
+            overlap: !custom_rate_control && reference_layers(&config, params) != u8::MAX,
             block_costs: BTreeMap::new(),
             global_models: BTreeMap::new(),
             global_motion: params.global_motion,
@@ -728,7 +729,8 @@ impl Encoder {
         self.block_costs.clear();
         self.global_models.clear();
         self.tpl_delta_q = normal.tpl_delta_q;
-        self.overlap = reference_layers(&self.config, &normal) != u8::MAX;
+        self.overlap =
+            !self.custom_rate_control && reference_layers(&self.config, &normal) != u8::MAX;
         self.global_motion = normal.global_motion;
         self.temporal_filter = temporal_filter;
         self.key_boost = key_boost;
