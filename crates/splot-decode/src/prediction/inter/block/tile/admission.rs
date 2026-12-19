@@ -38,7 +38,7 @@ inter_structs! {
         resolve_states: Vec<TileResolveState>,
     }
     struct ScheduledResolve {
-        next: usize, chunks: Vec<ReconChunk>,
+        next: usize, chunks: Vec<ReconChunk>, tip_units: Vec<[MotionVector; 2]>,
         grids: Vec<NeighbourMvGrid>, states: Vec<TileResolveState>,
     }
     /// One superblock unit from ordered publication through pixel commit; the resolver plans its chunks.
@@ -153,8 +153,8 @@ impl<T: ReconSample> TileRecon<T> {
             Some((unit, unit.chunks.get(slot % self.chunk_slots)?))
         };
         fn gate_open(&self, plan: &ReconChunk) -> bool => row_gate::bounds_satisfied(&self.reference, &self.core, self.ref_frame_idx.as_slice(), &plan.bounds);
-        /// Whether a worker has anything to do for `plan` ahead of the commit: pixels to write or motion to record.
-        fn has_work(&self, plan: &ReconChunk) -> bool => plan.writes || (plan.inter && self.params.record_motion);
+        /// Whether a worker has anything to do for `plan` ahead of the commit: pixels to write, with the motion their prediction derives.
+        fn has_work(&self, plan: &ReconChunk) -> bool => plan.writes;
         fn chunk_ready(&self, slot: usize) -> bool => self.chunk(slot).and_then(|(_, c)| c.plan.get()).is_some_and(|plan| self.has_work(plan) && self.gate_open(plan));
         fn precompute(&self, backend: splot_core::simd::SimdBackend, slot: usize, worker: usize) -> Result<()> => {
             let (unit, chunk) = self.chunk(slot).ok_or_else(invalid_inter_tile_scheduling_state)?;
@@ -197,7 +197,7 @@ impl<T: ReconSample> TileRecon<T> {
             }
             Ok(())
         };
-        /// Publishes the surfaces of chunks helpers ran and appends every run chunk's motion; replay owes motion for the idle chunks.
+        /// Publishes the surfaces of chunks helpers ran and appends their motion; replay derives the motion of the blocks they did not reconstruct.
         fn publish_chunks(&self, index: usize, row: &mut ReconRow, workspace: Option<&mut CurrentFrameWorkspace<T>>, worker: usize) -> Result<()> => {
             let unit = self.units().get(index).ok_or_else(invalid_inter_tile_scheduling_state)?;
             let planned = *unit.planned.get().ok_or_else(invalid_inter_tile_scheduling_state)?;
@@ -211,18 +211,24 @@ impl<T: ReconSample> TileRecon<T> {
                     self.workers.give_surface(surface, worker);
                 }
                 if ran {
+                    let base = row.temporal.len();
                     row.temporal.append(&mut out.temporal);
+                    row.temporal_spans.extend(out.spans.drain(..).map(|[entry, start, end]| [entry, base + start, base + end]));
                     if let Some((at, err)) = out.error.take() && row.precompute_error.as_ref().is_none_or(|(first, _)| at < *first) { row.precompute_error = Some((at, err)); }
                 }
-                let marks = row.prepass.get_mut(plan.entries.clone()).ok_or_else(invalid_inter_tile_scheduling_state)?;
-                for (entry, mark) in row.entries[plan.entries.clone()].iter_mut().zip(marks) {
-                    if ran && *mark { entry.state = EntryState::Spent; }
-                    *mark = !ran && self.params.record_motion;
+                let ReconRow { entries, prepass, motion_holes, .. } = &mut *row;
+                let marks = prepass.get_mut(plan.entries.clone()).ok_or_else(invalid_inter_tile_scheduling_state)?;
+                let mut holes = motion_holes.iter().map(|&[_, entry]| entry).skip_while(|&entry| entry < plan.entries.start).peekable();
+                for ((index, entry), mark) in plan.entries.clone().zip(&mut entries[plan.entries.clone()]).zip(marks) {
+                    let reconstructed = ran && *mark;
+                    if reconstructed { entry.state = EntryState::Spent; }
+                    *mark = holes.next_if_eq(&index).is_some() && !reconstructed;
                 }
             }
             Ok(())
         };
-        fn commit_unit(&self, backend: splot_core::simd::SimdBackend, index: usize, stage: &splot_parallel::ParallelStage, parse_progress: &super::ParseProgress, worker: usize) -> Result<TileCommit<T>> => {
+        /// Commits unit `index`; returns whether folding its motion published a band.
+        fn commit_unit(&self, backend: splot_core::simd::SimdBackend, index: usize, stage: &splot_parallel::ParallelStage, parse_progress: &super::ParseProgress, worker: usize) -> Result<(TileCommit<T>, bool)> => {
             let mut commit = take_active_commit(&self.commit)?;
             self.run_unit_chunks(backend, index, stage, commit.workspace.as_mut(), worker)?;
             let mut ready = self.units().get(index).ok_or_else(invalid_inter_tile_scheduling_state)?.row.write().take().ok_or_else(invalid_inter_tile_scheduling_state)?;
@@ -237,22 +243,31 @@ impl<T: ReconSample> TileRecon<T> {
             self.publish_chunks(index, &mut ready, commit.workspace.as_mut(), worker)?;
             let shared = context.recon(tile.tile_offset, &self.temporal);
             let owed = core::mem::take(&mut ready.prepass);
-            let replayed = commit.ordered.with_installed(|scratch| pixel_commit::replay_recon_row::<T, false>(
+            let replayed = commit.ordered.with_installed(|scratch| pixel_commit::replay_recon_row::<T, false, true>(
                 backend, &mut ready, &mut commit.next, &mut commit.decoded_any, |i| owed.get(i).copied().unwrap_or(false),
                 scratch, commit.workspace.as_mut(), &mut commit.block_decoded, &shared,
             ));
             ready.prepass = owed;
             replayed?;
-            let trailing_unit = self.unit_count - 1;
-            if ready.ordinal < trailing_unit {
-                self.motion.commit_ordered_unit(ready.ordinal, trailing_unit, self.units_per_row, &ready.temporal)?;
-            }
+            let published = !ready.motion_holes.is_empty() && self.fold_pixel_motion(&mut ready)?;
             ready.temporal.clear();
+            ready.temporal_spans.clear();
             parse_progress.return_row_buffers(ready);
             let closed_rows = closed_frontier_rows(commit.next, self.unit_count, self.units_per_row, self.frontier_rows);
             if commit.next == self.unit_count && !commit.decoded_any { return Err(no_decoded_block_error()); }
             commit.closed_rows = closed_rows;
-            Ok(commit)
+            Ok((commit, published))
+        };
+        /// Folds the unit's motion with each block's derived records in its hole of the syntax records, keeping decode order within motion cells.
+        fn fold_pixel_motion(&self, row: &mut ReconRow) -> Result<bool> => {
+            let ReconRow { ordinal, motion, motion_holes, temporal, temporal_spans, .. } = row;
+            temporal_spans.sort_unstable_by_key(|&[entry, ..]| entry);
+            let matched = temporal_spans.len() == motion_holes.len() && motion_holes.is_sorted_by_key(|&[at, _]| at) && motion_holes.iter().zip(&*temporal_spans)
+                .all(|(&[at, entry], &[spanned, start, end])| entry == spanned && at <= motion.len() && start <= end && end <= temporal.len());
+            if !matched { self.motion.fail(); return Err(invalid_inter_tile_scheduling_state()); }
+            let syntax = |i: usize| &motion[i.checked_sub(1).map_or(0, |p| motion_holes[p][0])..motion_holes.get(i).map_or(motion.len(), |&[at, _]| at)];
+            let derived = |i: usize| temporal_spans.get(i).map(|&[_, start, end]| &temporal[start..end]);
+            self.motion.fold_unit(*ordinal, &mut (0..=motion_holes.len()).flat_map(|i| core::iter::once(syntax(i)).chain(derived(i))))
         };
     }
 }
@@ -317,7 +332,8 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         fn parse_failed(&self) -> bool => self.parse_progress.is_failed();
         pub(crate) fn project(&self, backend: splot_core::simd::SimdBackend, index: usize) -> Result<()> =>
             project_temporal_band(backend, &self.temporal_plan, &self.recon.temporal, &self.recon.reference.ref_motion_fields, index);
-        pub(crate) fn resolve(&self, index: usize) -> Result<(Range<usize>, Option<usize>)> => {
+        /// Resolves the units of band `index` it can and derives their syntax motion; returns them, the unit it awaits, and the motion bands published.
+        pub(crate) fn resolve(&self, backend: splot_core::simd::SimdBackend, index: usize) -> Result<(Range<usize>, Option<usize>, usize)> => {
             let projected_rows = self.temporal_plan.rows8(index);
             let final_band = index.saturating_add(1) == self.temporal_plan.len();
             let row_gate = RowReferenceGate::new(&self.recon.reference, &self.recon.core, self.recon.ref_frame_idx.as_slice(), self.recon.info, &self.recon.temporal);
@@ -325,6 +341,14 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
             let band_trajectories = self.recon.temporal.acquire_band_trajectories(index);
             let temporal_view = band_trajectories.view();
             let mut awaiting = None;
+            let recon = &self.recon;
+            let tip_cell = core::cell::OnceCell::new();
+            let tip_plan = || -> Result<&super::tip::TipFramePlan> {
+                if let Some(plan) = tip_cell.get() { return Ok(plan); }
+                let plan = super::tip::TipFramePlan::new(recon.info, &recon.temporal, &recon.sequence, &recon.core, recon.ref_frame_idx.as_slice(), &recon.reference)?;
+                Ok(tip_cell.get_or_init(|| plan))
+            };
+            let mut published = 0;
             let mut resolve = self.resolve.lock();
             let first = resolve.next;
             while resolve.next < self.recon.unit_count {
@@ -344,12 +368,15 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
                     slot.plan.set(plan).map_err(|_| invalid_inter_tile_scheduling_state())?;
                 }
                 unit.planned.set(planned).map_err(|_| invalid_inter_tile_scheduling_state())?;
+                let motion_unit = ready.ordinal + 1 < recon.unit_count;
+                super::chunks::record_syntax_motion(backend, ready, motion_unit && recon.params.record_motion, &recon.params.ref_facts, tip_plan, &mut resolve.tip_units, &recon.temporal)?;
+                if motion_unit && ready.motion_holes.is_empty() { published += usize::from(recon.motion.fold_unit(ready.ordinal, &mut [&ready.motion[..]].into_iter())?); }
                 resolve.next += 1;
             }
             let ready = first..resolve.next;
             drop(resolve);
             if awaiting.is_some() { band_trajectories.retain(); }
-            Ok((ready, awaiting))
+            Ok((ready, awaiting, published))
         };
         pub(crate) fn fail_temporal(&self) => {
             self.parse_progress.fail();
@@ -512,8 +539,9 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
             frontier.sealed = None;
             Ok(ScheduledFrameProgress { filters, handed_rows: 0, output: Some(crate::filters::wienerns_lr::recon::OwnedFilterFinish { setup: filter }) })
         };
-        pub(crate) fn commit(&self, backend: splot_core::simd::SimdBackend, index: usize, stage: &splot_parallel::ParallelStage, worker: usize) -> Result<usize> => {
-            let mut commit = self.recon.commit_unit(backend, index, stage, &self.parse_progress, worker)?;
+        /// Commits unit `index`; returns the frontier rows handed over and whether a motion band published.
+        pub(crate) fn commit(&self, backend: splot_core::simd::SimdBackend, index: usize, stage: &splot_parallel::ParallelStage, worker: usize) -> Result<(usize, bool)> => {
+            let (mut commit, published) = self.recon.commit_unit(backend, index, stage, &self.parse_progress, worker)?;
             if commit.closed_rows > commit.handed_rows { self.seal_committed_rows(&mut commit)?; }
             let handed = commit.handed_rows;
             let deferred = commit.closed_rows > handed;
@@ -521,8 +549,8 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
                 return Err(invalid_inter_tile_scheduling_state());
             }
             restore_active_commit(&self.recon.commit, commit)?;
-            if deferred { return Ok(handed.max(self.help_hand_over(&mut self.frontier.lock())?)); }
-            Ok(handed)
+            if deferred { return Ok((handed.max(self.help_hand_over(&mut self.frontier.lock())?), published)); }
+            Ok((handed, published))
         };
     }
 }
@@ -695,7 +723,7 @@ inter_fns! {
                 next_filter_stripe: 0, spare_filters: core::mem::take(&mut reusable.filters),
             }),
             resolve: Mutex::new(ScheduledResolve {
-                next: 0, chunks: Vec::new(), grids: resolve_grids, states: resolve_states,
+                next: 0, chunks: Vec::new(), tip_units: Vec::new(), grids: resolve_grids, states: resolve_states,
             }),
             temporal_plan, parse_progress, payload: Mutex::new(None),
         })
@@ -843,9 +871,9 @@ mod tests {
             let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)?.backend();
             let (mut scratch, mut block_decoded, mut exp_ord, mut dec_any) = (super::deferred_recon::InterReconScratch::<u8>::default(), super::TileBlockDecodedState::default(), 0, true);
             let shared = super::deferred_recon::ReconShared::new(splot_core::span::ByteOffset::new(0), &temporal, &empty_ref, (&[], &ref_facts), &sequence, &core, false, false, splot_recon::BitDepth::Eight);
-            assert!(super::pixel_commit::replay_recon_row::<u8, false>(backend, &mut super::ReconRow::default(), &mut exp_ord, &mut dec_any, |_| true, &mut scratch, None, &mut block_decoded, &shared).is_ok() && exp_ord == 1);
+            assert!(super::pixel_commit::replay_recon_row::<u8, false, true>(backend, &mut super::ReconRow::default(), &mut exp_ord, &mut dec_any, |_| true, &mut scratch, None, &mut block_decoded, &shared).is_ok() && exp_ord == 1);
             let mut nonempty = super::ReconRow { ordinal: 1, superblocks: vec![super::ReconSuperblock { origin: [0, 0], entries: 0..0, allow_extra_ibc_range: false, bru_inactive: false }], ..Default::default() };
-            let res = super::pixel_commit::replay_recon_row::<u8, false>(backend, &mut nonempty, &mut exp_ord, &mut dec_any, |_| true, &mut scratch, None, &mut block_decoded, &shared);
+            let res = super::pixel_commit::replay_recon_row::<u8, false, true>(backend, &mut nonempty, &mut exp_ord, &mut dec_any, |_| true, &mut scratch, None, &mut block_decoded, &shared);
             assert!(matches!(res, Err(crate::DecodeError::HeaderState { source: crate::DecodeHeaderStateError::InvalidInterTileSchedulingState })));
             Ok(())
         }

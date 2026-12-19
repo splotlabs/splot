@@ -11,7 +11,8 @@ use splot_recon::{BitDepth, CurrentFrameSurface, DecodedFrameInfo, PlaneId, Reco
 use super::super::find_mv_stack::{MvBlockContext, TemporalMotionBlock, TemporalMvContext};
 use super::super::mc;
 use super::super::{
-    BawpSyntax, InterIntraPrediction, InterReferenceState, InterResidualBlock, PlacedInterBlock,
+    BawpSyntax, InterIntraPrediction, InterReferenceState, InterResidualBlock, MotionVector,
+    PlacedInterBlock,
 };
 #[cfg(feature = "block-evidence")]
 use super::super::{
@@ -210,6 +211,17 @@ impl InterReconCommand {
                 clipped_rect_is_inside_band(usize::from(b.x), usize::from(b.y), w, h, ox >> sx, oy >> sy, bw >> sx, bh >> sy, storage.width(), storage.height())
             })))
         };
+        /// Appends the block's § 7.22 records when its syntax decides them; returns false when they hold vectors refined from
+        /// reference samples (§ 7.13.3.3 refinemv, § 7.13.3.12 optical flow, two-reference TIP), which only its prediction derives.
+        pub(super) fn append_syntax_motion['p](
+            &self, backend: splot_core::simd::SimdBackend, records: &mut Vec<TemporalMotionBlock>, facts: &FrameRefFacts,
+            tip_plan: impl FnOnce() -> Result<&'p tip::TipFramePlan>, unit_mvs: &mut Vec<[MotionVector; 2]>, temporal: &TemporalMvContext,
+        ) -> Result<bool> => {
+            if self.is_tip() { return tip::append_syntax_records(backend, unit_mvs, records, &self.placed, tip_plan()?, temporal); }
+            if self.refined().is_some() { return Ok(false); }
+            append_temporal_motion(backend, records, facts, &self.placed, None)?;
+            Ok(true)
+        };
         fn refined(&self) -> Option<(bool, bool)> => match self.kind {
             InterReconKind::Compound { use_refinemv, refinemv_switchable } if use_refinemv || self.placed.block.optflow_distances.is_some() => Some((use_refinemv, refinemv_switchable)),
             _ => None,
@@ -226,26 +238,24 @@ impl<T: ReconSample> InterReconScratch<T> {
             result
         };
         pub(super) fn general_intra_mut(&mut self) -> &mut crate::pipeline::general_intra::GeneralIntraReconScratch<T> => &mut self.general_intra;
-        /// Without a decoded-block map the prepass needs only the motion records.
-        pub(super) fn predict(
+        fn predict(
             &mut self, backend: splot_core::simd::SimdBackend, command: &InterReconCommand,
-            sink: &mut CurrentFrameSurface<'_, '_, T>, block_decoded: Option<&TileBlockDecodedState>,
+            sink: &mut CurrentFrameSurface<'_, '_, T>, block_decoded: &TileBlockDecodedState,
             records: Option<&mut Vec<TemporalMotionBlock>>, shared: &ReconShared<'_, T>,
         ) -> Result<()> => {
             if command.is_tip() {
                 let frame = shared.tip(sink.info())?;
-                return tip::predict_block(backend, &mut self.tip, sink, records, block_decoded.is_some(), &command.placed, frame, shared.temporal_context, frame.row_references((shared.ref_frame_idx, &shared.held), shared.reference)?, shared.tile_offset);
+                return tip::predict_block(backend, &mut self.tip, sink, records, true, &command.placed, frame, shared.temporal_context, frame.row_references((shared.ref_frame_idx, &shared.held), shared.reference)?, shared.tile_offset);
             }
             if let Some(flags) = command.refined() {
                 return super::prediction::predict_refined_inter_block(
                     backend, sink, &mut self.refined, &command.placed, flags,
                     ((shared.ref_frame_idx, &shared.held), shared.reference),
-                    block_decoded.is_some(), shared.tile_offset,
+                    true, shared.tile_offset,
                     |units| records.map_or(Ok(()), |r| append_temporal_motion(backend, r, shared.ref_facts, &command.placed, Some(units))),
                 );
             }
             if let Some(records) = records { append_temporal_motion(backend, records, shared.ref_facts, &command.placed, None)?; }
-            let Some(block_decoded) = block_decoded else { return Ok(()); };
             let lists = (shared.ref_frame_idx, &shared.held);
             match &mut *sink {
                 CurrentFrameSurface::Frame(ws) if command.placed.block.reads_current_frame() =>
@@ -260,7 +270,7 @@ impl<T: ReconSample> InterReconScratch<T> {
             records: Option<&mut Vec<TemporalMotionBlock>>, residual_blocks: &[InterResidualBlock],
             residual_coeffs: &[i32], shared: &ReconShared<'_, T>,
         ) -> Result<()> => {
-            self.predict(backend, command, sink, Some(block_decoded), records, shared)?;
+            self.predict(backend, command, sink, block_decoded, records, shared)?;
             #[cfg(feature = "block-evidence")]
             if !command.is_tip() { super::prediction::capture_inter_prediction(sink, &command.placed); }
             let Some(residual) = command.placed.block.residual.as_ref() else { return Ok(()); };

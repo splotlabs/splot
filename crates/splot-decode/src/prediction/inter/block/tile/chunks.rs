@@ -21,7 +21,7 @@ inter_structs! {
     /// One worker's results for a chunk, merged into the frame by the ordered commit.
     #[derive(Default)]
     pub(super) struct ChunkOutput[T: ReconSample] {
-        pub(super) surface: Option<splot_recon::OwnedFrameRect<T>>, pub(super) temporal: Vec<TemporalMotionBlock>,
+        pub(super) surface: Option<splot_recon::OwnedFrameRect<T>>, pub(super) temporal: Vec<TemporalMotionBlock>, pub(super) spans: Vec<[usize; 3]>,
         pub(super) error: Option<(usize, crate::DecodeError)>, pub(super) ran: bool,
     }
     #[derive(Clone, Copy)]
@@ -101,39 +101,50 @@ inter_fns! {
         });
         plan_chunks(sb.entries.clone(), luma, inter, slots, [cw, ch], prepass, chunks)
     };
-    /// Reconstructs a chunk into its own surface, or straight into `frame` when the committer runs it.
+    /// With `record`, derives the unit's § 7.22 records that follow from syntax into `row.motion`, in decode order, and marks in
+    /// `row.motion_holes` where the records of each block that needs reference samples belong; with no such block the unit's motion is complete.
+    pub(super) fn record_syntax_motion['p](
+        backend: splot_core::simd::SimdBackend, row: &mut ReconRow, record: bool, facts: &super::compound_path::FrameRefFacts,
+        tip_plan: impl Fn() -> Result<&'p super::tip::TipFramePlan>, unit_mvs: &mut Vec<[MotionVector; 2]>, temporal: &TemporalMvContext,
+    ) -> Result<()> => {
+        let ReconRow { superblocks, entries, slots, motion, motion_holes, .. } = row;
+        motion.clear();
+        motion_holes.clear();
+        let Some(sb) = superblocks.first().filter(|_| record) else { return Ok(()); };
+        for (i, entry) in entries.iter().enumerate().take(sb.entries.end).skip(sb.entries.start) {
+            let Some((resolved, placement)) = entry.inter(slots) else {
+                if let Some(clear) = entry.temporal_clear_record(sb.origin) { motion.push(clear); }
+                continue;
+            };
+            let command = deferred_recon::InterReconCommand::from_resolved(resolved, placement, entry.publication.tree_block(sb.origin));
+            if !command.append_syntax_motion(backend, motion, facts, &tip_plan, unit_mvs, temporal)? { motion_holes.push([motion.len(), i]); }
+        }
+        Ok(())
+    };
+    /// Reconstructs a chunk into its own surface, or straight into `frame` when the committer runs it,
+    /// recording the motion of the blocks whose records need their prediction.
     #[expect(clippy::too_many_arguments)]
     pub(super) fn precompute_chunk[T: ReconSample](
         backend: splot_core::simd::SimdBackend, row: &ReconRow, chunk: &ReconChunk, out: &mut ChunkOutput<T>, frame: Option<&mut CurrentFrameWorkspace<T>>,
         tile_offset: ByteOffset, scratch: &mut deferred_recon::InterReconScratch<T>, block_decoded: &TileBlockDecodedState,
         temporal: &TemporalMvContext, context: &TileDecodeContext<'_, T>,
     ) => {
-        let ChunkOutput { surface, temporal: records, error, .. } = out;
+        let ChunkOutput { surface, temporal: records, spans, error, .. } = out;
         let target = match frame { Some(frame) => Some(CurrentFrameSurface::Frame(frame)), None => surface.as_mut().map(CurrentFrameSurface::OwnedRect) };
         let (Some(sb), Some(mut target)) = (row.superblocks.first(), target) else { *error = Some((chunk.entries.start, invalid_inter_tile_scheduling_state())); return; };
         let surface = &mut target;
         let shared = context.recon(tile_offset, temporal);
-        let record_motion = context.params.record_motion;
         for (i, entry) in row.entries.iter().enumerate().take(chunk.entries.end).skip(chunk.entries.start) {
-            let Some((resolved, placement)) = entry.inter(&row.slots) else {
-                if record_motion && let Some(clear) = entry.temporal_clear_record(sb.origin) { records.push(clear); }
-                continue;
-            };
-            let prepass = row.prepass.get(i).copied().unwrap_or(false);
-            if !prepass && !record_motion { continue; }
+            let Some((resolved, placement)) = entry.inter(&row.slots).filter(|_| row.prepass.get(i).copied().unwrap_or(false)) else { continue; };
             let command = &deferred_recon::InterReconCommand::from_resolved(resolved, placement, entry.publication.tree_block(sb.origin));
-            let start = records.len();
-            let result = if prepass {
-                debug_assert!(chunk.rect.is_some_and(|r| command.prepass_write_is_contained(r, surface.info(), &row.residual_blocks)), "a chunk's leaves write only inside it");
-                scratch.reconstruct(backend, command, surface, block_decoded, record_motion.then_some(&mut *records), &row.residual_blocks, &row.residual_coeffs, &shared)
-            } else {
-                scratch.predict(backend, command, surface, None, Some(&mut *records), &shared)
-            };
-            if let Err(e) = result {
+            let (start, owed) = (records.len(), row.owes_pixel_motion(i));
+            debug_assert!(chunk.rect.is_some_and(|r| command.prepass_write_is_contained(r, surface.info(), &row.residual_blocks)), "a chunk's leaves write only inside it");
+            if let Err(e) = scratch.reconstruct(backend, command, surface, block_decoded, owed.then_some(&mut *records), &row.residual_blocks, &row.residual_coeffs, &shared) {
                 records.truncate(start);
                 *error = Some((i, e));
                 return;
             }
+            if owed { spans.push([i, start, records.len()]); }
         }
     };
 }

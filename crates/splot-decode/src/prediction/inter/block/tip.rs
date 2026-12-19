@@ -49,8 +49,7 @@ inter_structs! {
     pub(crate) struct TipOutputScratch { bands: Vec<TipBandSlot>, rows: Vec<(usize, usize)> }
     #[derive(Debug)]
     struct TipBandSlot {
-        /// The first strip of each motion band counts the strips that finished.
-        finished: AtomicUsize, rect: splot_recon::PlaneRect,
+        rect: splot_recon::PlaneRect,
         bounds: std::sync::OnceLock<super::row_gate::RowReferenceBounds>,
         work: parking_lot::Mutex<TipOutputBand>,
     }
@@ -224,9 +223,8 @@ impl<T: ReconSample> TipOutputStages<T> {
                     if let Some(slot) = output.bands.get_mut(output.rows.len()) {
                         slot.rect = rect;
                         slot.bounds.take();
-                        *slot.finished.get_mut() = 0;
                     } else {
-                        output.bands.push(TipBandSlot { finished: AtomicUsize::new(0), rect, bounds: std::sync::OnceLock::new(), work: parking_lot::Mutex::default() });
+                        output.bands.push(TipBandSlot { rect, bounds: std::sync::OnceLock::new(), work: parking_lot::Mutex::default() });
                     }
                     output.rows.push((strip_y, strip_end));
                 }
@@ -270,12 +268,8 @@ impl<T: ReconSample> TipOutputStages<T> {
                     if self.folded.fetch_add(1, Ordering::AcqRel) + 1 == self.band_count() { return Ok(field.take()); }
                 }
                 TipMotion::Scheduled { handle, .. } => {
-                    let band = index / self.parts;
-                    let first = band * self.parts;
-                    let strips = self.parts.min(self.band_count() - first);
-                    handle.fold_band(band, records)?;
-                    if self.output.bands[first].finished.fetch_add(1, Ordering::AcqRel) + 1 == strips { handle.publish_builder_band(band); }
-                    if self.folded.fetch_add(1, Ordering::AcqRel) + 1 == self.band_count() { handle.publish_whole_from_bands(); }
+                    handle.fold_unit(index, &mut [records].into_iter())?;
+                    self.folded.fetch_add(1, Ordering::AcqRel);
                 }
             }
             Ok(None)
@@ -443,6 +437,16 @@ inter_fns! {
         if let Some(records) = records { push_batch_records(backend, records, &plan, frame.refs, units.row_changes(), |i| units.stored_mvs(i))?; }
         if predict { mc::predict_tip_units(backend, sink, &block, &mut scratch.unit_mvs, units, grid, tile_offset)?; }
         Ok(())
+    };
+    /// Appends the § 7.22 records of a single-reference TIP block, whose stored vectors are its § 7.10 candidates; returns false for a
+    /// two-reference block, whose units may store vectors refined from reference samples.
+    pub(super) fn append_syntax_records(backend: splot_core::simd::SimdBackend, unit_mvs: &mut Vec<[MotionVector; 2]>, records: &mut Vec<TemporalMotionBlock>, placed: &PlacedInterBlock, frame: &TipFramePlan, temporal: &TemporalMvContext) -> Result<bool> => {
+        let plan = frame.block(placed)?;
+        if plan.plan.compound { return Ok(false); }
+        batch_candidates(unit_mvs, &plan, placed, temporal)?;
+        records.try_reserve(plan.unit_count).map_err(|_| inter_allocation!("TIP temporal records"))?;
+        push_batch_records(backend, records, &plan, frame.refs, &[], |i| unit_mvs.get(i).copied())?;
+        Ok(true)
     };
     fn push_batch_records(backend: splot_core::simd::SimdBackend, records: &mut Vec<TemporalMotionBlock>, plan: &TipBlockPlan, refs: TemporalRefs, changes: &[u32], stored_mvs: impl Fn(usize) -> Option<[MotionVector; 2]>) -> Result<()> => splot_core::with_simd!(backend, simd => {
         let (cols, size, x, y) = (plan.columns, plan.unit_size / 4, plan.batch_rect.luma_x / 4, plan.batch_rect.luma_y / 4);

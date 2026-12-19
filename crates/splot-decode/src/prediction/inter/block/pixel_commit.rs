@@ -12,8 +12,9 @@ use crate::Result;
 use crate::bitstream::tile_payload::TileBlockDecodedState;
 
 inter_fns! {
+    /// With `SPANS`, each inter entry whose motion is owed notes the `[entry, start, end]` of its records in `row.temporal_spans`.
     #[expect(clippy::too_many_arguments)]
-    pub(super) fn replay_recon_row[T: ReconSample, const INTRA_INSTALLED: bool](
+    pub(super) fn replay_recon_row[T: ReconSample, const INTRA_INSTALLED: bool, const SPANS: bool](
         backend: SimdBackend, row: &mut ReconRow, expected_ordinal: &mut usize, decoded_any: &mut bool,
         motion_owed: impl Fn(usize) -> bool, scratch: &mut deferred_recon::InterReconScratch<T>,
         mut workspace: Option<&mut CurrentFrameWorkspace<T>>, block_decoded: &mut TileBlockDecodedState,
@@ -24,7 +25,7 @@ inter_fns! {
         let result = (|| {
             *expected_ordinal = expected_ordinal.saturating_add(1);
             let mut precompute_error = row.take_precompute_error();
-            let ReconRow { superblocks, residual_coeffs, entries, slots, residual_blocks, temporal, residual_planes, .. } = row;
+            let ReconRow { superblocks, residual_coeffs, entries, slots, residual_blocks, temporal, temporal_spans, residual_planes, .. } = row;
             if !superblocks.is_empty() {
                 let workspace = workspace.as_deref_mut().ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
                 for superblock in superblocks.iter() {
@@ -52,7 +53,10 @@ inter_fns! {
                             (EntryState::Intrabc(_), Some(LeafSlot::Intrabc(cmd))) => cmd.reconstruct(backend, residual_blocks, residual_coeffs, workspace),
                             (EntryState::Inter(_, placement), Some(LeafSlot::Inter(resolved))) => {
                                 let cmd = deferred_recon::InterReconCommand::from_resolved(resolved, *placement, entry.publication.tree_block(superblock.origin));
-                                scratch.reconstruct(backend, &cmd, &mut CurrentFrameSurface::Frame(workspace), block_decoded, motion_owed.then_some(&mut *temporal), residual_blocks, residual_coeffs, shared)
+                                let start = temporal.len();
+                                let done = scratch.reconstruct(backend, &cmd, &mut CurrentFrameSurface::Frame(workspace), block_decoded, motion_owed.then_some(&mut *temporal), residual_blocks, residual_coeffs, shared);
+                                if SPANS && motion_owed { temporal_spans.push([superblock.entries.start + offset, start, temporal.len()]); }
+                                done
                             }
                             (EntryState::OutOfFrame | EntryState::Spent, _) => Ok(()),
                             _ => Err(super::invalid_inter_tile_scheduling_state()),

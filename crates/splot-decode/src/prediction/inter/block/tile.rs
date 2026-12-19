@@ -184,10 +184,16 @@ pub(crate) struct ReconRow {
     pub(super) slots: Vec<LeafSlot>,
     pub(super) residual_blocks: Vec<InterResidualBlock>,
     pub(super) temporal: Vec<TemporalMotionBlock>,
+    /// `[entry, start, end]` of the `temporal` records a scheduled block derives with its prediction.
+    pub(super) temporal_spans: Vec<[usize; 3]>,
+    /// Scheduled units: the § 7.22 records resolve derives from syntax, in decode order, and `[at, entry]` where the records of
+    /// each block that needs reference samples to derive them belong.
+    pub(super) motion: Vec<TemporalMotionBlock>,
+    pub(super) motion_holes: Vec<[usize; 2]>,
     pub(super) residual_planes: crate::residual::pipeline::ResidualPlaneArena,
     pub(super) filter_records: TileFilterRecords,
     pub(super) intrabc_end: usize,
-    /// Per entry: planning marks the entries a chunk reconstructs ahead of commit; commit reuses it to mark the entries whose motion replay records.
+    /// Per entry: planning marks the entries a chunk reconstructs ahead of commit; commit reuses it to mark the entries whose records replay derives.
     pub(super) prepass: Vec<bool>,
     precompute_error: Option<(usize, crate::DecodeError)>,
 }
@@ -596,6 +602,8 @@ impl ReconRow {
             }
             Ok(())
         };
+        /// Whether entry `index` holds a block whose records its prediction derives.
+        pub(super) fn owes_pixel_motion(&self, index: usize) -> bool => self.motion_holes.binary_search_by_key(&index, |&[_, entry]| entry).is_ok();
         pub(super) fn take_precompute_error(&mut self) -> Option<(usize, crate::DecodeError)> => self.precompute_error.take();
         pub(super) fn reserve_unit(&mut self, coefficients: usize) -> Result<()> => {
             self.residual_coeffs.try_reserve_exact(coefficients.saturating_sub(self.residual_coeffs.len())).map_err(|_| inter_allocation!("superblock row lists"))?;
@@ -934,7 +942,7 @@ inter_fns! {
                         crate::prediction::inter::find_mv_stack::neighbour_state_tests::observe_resolved_unit(&parser.mv_grid);
                     }
                     row.filter_records.publish_into(frame_filter_records);
-                    pixel_commit::replay_recon_row::<T, true>(backend, row, &mut parsed, &mut decoded_any, |_| params.record_motion, scratch, Some(&mut workspace), &mut block_decoded, &shared)?;
+                    pixel_commit::replay_recon_row::<T, true, false>(backend, row, &mut parsed, &mut decoded_any, |_| params.record_motion, scratch, Some(&mut workspace), &mut block_decoded, &shared)?;
                     if params.record_motion {
                         motion_field.record_blocks(&row.temporal);
                         row.temporal.clear();

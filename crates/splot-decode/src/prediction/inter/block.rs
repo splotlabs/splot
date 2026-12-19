@@ -944,7 +944,6 @@ pub mod residual;
 pub mod resolve;
 mod row_gate;
 pub mod syntax;
-pub mod temporal;
 mod tile;
 pub mod tip;
 pub mod warp;
