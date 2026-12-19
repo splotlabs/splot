@@ -128,19 +128,18 @@ helpers! {
             let acc = qs.iter().enumerate().fold(16_384i32, |a, (j, &q)| a + i32::from(cur[base + j * step]) * i32::from(q));
             (acc >> 15).clamp(0, max_v) as u16
         };
-        let (mut cur, mut ch) = (src.to_vec(), sh);
-        if ch != dh {
-            let mut out = vec![0u16; sw * dh];
-            for (y, (st, qs)) in oracle_weights_q15(ch, dh, f).iter().enumerate() {
-                for x in 0..sw { out[y * sw + x] = conv(&cur, st * sw + x, sw, qs); }
+        let (mut cur, mut cw, mut ch) = (src.to_vec(), sw, sh);
+        let rows_first = dw < sw && dh > sh;
+        for rows in [rows_first, !rows_first] {
+            if rows && cw != dw {
+                let hw = oracle_weights_q15(cw, dw, f);
+                cur = (0..ch).flat_map(|y| hw.iter().map(move |(st, qs)| (y * cw + st, qs))).map(|(base, qs)| conv(&cur, base, 1, qs)).collect();
+                cw = dw;
+            } else if !rows && ch != dh {
+                let vw = oracle_weights_q15(ch, dh, f);
+                cur = vw.iter().flat_map(|(st, qs)| (0..cw).map(move |x| (st * cw + x, qs))).map(|(base, qs)| conv(&cur, base, cw, qs)).collect();
+                ch = dh;
             }
-            (cur, ch) = (out, dh);
-        }
-        if sw != dw {
-            let mut out = vec![0u16; dw * ch];
-            let hw = oracle_weights_q15(sw, dw, f);
-            for y in 0..ch { for (x, (st, qs)) in hw.iter().enumerate() { out[y * dw + x] = conv(&cur, y * sw + st, 1, qs); } }
-            cur = out;
         }
         cur
     }
