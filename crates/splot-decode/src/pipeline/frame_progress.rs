@@ -475,7 +475,7 @@ impl<T: ReconSample> FrontierRows<T> {
             self.progress.frontier.store(luma_end, Ordering::Release);
             true
         };
-        pub(crate) fn lend_commit_rows(&mut self, top: usize, rows: usize, scratch: splot_recon::IntraPredictionScratch<T>) -> Result<CurrentFrameWorkspace<T>> => {
+        pub(crate) fn lend_commit_rows(&mut self, top: usize, rows: usize) -> Result<CurrentFrameWorkspace<T>> => {
             if self.commit_lease.is_some() { return Err(live_direct_lease()); }
             let bottom = top.saturating_add(rows);
             let (mut starts, mut spans) = ([usize::MAX; 3], [None, None, None]);
@@ -494,20 +494,18 @@ impl<T: ReconSample> FrontierRows<T> {
                 (unsafe { splot_recon::LentRows::lend(samples, len, Arc::clone(&lender)) }, start, stride)
             }));
             self.commit_start = starts;
-            let band = CurrentFrameWorkspace::lend_band(self.progress.info, self.progress.kernels(), planes, scratch)?;
+            let band = CurrentFrameWorkspace::lend_band(self.progress.info, self.progress.kernels(), planes)?;
             self.commit_lease = band.lent_luma_addr();
             Ok(band)
         };
         pub(crate) fn unlent_luma_rows(&self) -> usize =>
             [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().map(|p| self.commit_start[p.index()].saturating_mul(1 << self.shift(p))).min().unwrap_or(usize::MAX);
-        pub(crate) fn return_commit_rows(&mut self, mut band: CurrentFrameWorkspace<T>) -> Result<splot_recon::IntraPredictionScratch<T>> => {
+        pub(crate) fn return_commit_rows(&mut self, band: CurrentFrameWorkspace<T>) -> Result<()> => {
             if self.commit_lease.is_none() || band.lent_luma_addr() != self.commit_lease { return Err(live_direct_lease()); }
-            let mut scratch = splot_recon::IntraPredictionScratch::new();
-            band.swap_intra_prediction_scratch(&mut scratch);
             drop(band);
             self.commit_lease = None;
             self.commit_start = [usize::MAX; 3];
-            Ok(scratch)
+            Ok(())
         };
     }
 }

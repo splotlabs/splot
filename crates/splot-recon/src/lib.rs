@@ -297,9 +297,8 @@ pub use wienerns_filter::{
 };
 pub use workspace::{
     CurrentFrameIntraEdges, CurrentFramePlane, CurrentFrameRect, CurrentFrameSurface,
-    CurrentFrameWorkspace, InterIntraMode, IntraBlockFrame, IntraPredictionScratch,
-    IntraPredictionScratchBuffer, OwnedFrameRect, PaddedPlaneMut, wedge_mask_into_with,
-    wedge_mask_rows, wedge_mask_unit,
+    CurrentFrameWorkspace, InterIntraMode, IntraBlockFrame, OwnedFrameRect, PaddedPlaneMut,
+    wedge_mask_into_with, wedge_mask_rows, wedge_mask_unit,
 };
 pub use y4m::{
     Y4mChromaTag, Y4mError, Y4mFrameFormat, Y4mFrameHeader, Y4mFrameRate, Y4mResult,

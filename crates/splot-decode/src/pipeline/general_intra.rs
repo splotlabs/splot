@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use splot_recon::{CurrentFrameWorkspace, IntraPredictionScratch, PlaneId, ReconSample};
+use splot_recon::{CurrentFrameWorkspace, PlaneId, ReconSample};
 
 use super::*;
 use crate::DecodeHeaderStateError as Hse;
@@ -27,25 +27,13 @@ use crate::tile::block_context::{BlockCtx, BlockRect, FrameTileCtx, TxShape, pla
 const MI_SIZE: usize = 4;
 const ANGLE_STEP: i32 = 3;
 pub(crate) const MRL_INDEX_TO_DELTA: [i32; 4] = [0, 1, -1, 0];
-const MAX_INTRA_BLOCK_SAMPLES: usize = 128 * 128;
-const MAX_INTRA_EDGE_SAMPLES: usize = 128 + 32;
 
 gen_structs! {
     /// Reusable scratch buffers for general intra block reconstruction.
+    #[derive(Default)]
     pub struct GeneralIntraReconScratch[T: ReconSample] {
-        intra_prediction: IntraPredictionScratch<T>, pub(crate) cfl_luma_ac: Vec<i16>,
+        pub(crate) intra_prediction: [Vec<T>; 2], pub(crate) cfl_luma_ac: Vec<i16>,
         pub(crate) cfl_prediction: Vec<T>, pub(crate) mhccp_chroma: [Vec<u16>; 2],
-    }
-}
-
-impl<T: ReconSample> Default for GeneralIntraReconScratch<T> {
-    def_fns! {
-        fn default() -> Self => Self {
-            intra_prediction: IntraPredictionScratch::with_capacity(MAX_INTRA_BLOCK_SAMPLES),
-            cfl_luma_ac: Vec::with_capacity(MAX_INTRA_BLOCK_SAMPLES),
-            cfl_prediction: Vec::with_capacity(MAX_INTRA_BLOCK_SAMPLES),
-            mhccp_chroma: core::array::from_fn(|_| Vec::with_capacity(MAX_INTRA_EDGE_SAMPLES)),
-        };
     }
 }
 
@@ -113,10 +101,6 @@ impl GeneralIntraFrameTools {
 }
 
 def_fns! {
-    pub(crate) fn swap_general_intra_scratch[T: ReconSample](scratch: &mut GeneralIntraReconScratch<T>, ws: &mut CurrentFrameWorkspace<T>) => {
-        ws.swap_intra_prediction_scratch(&mut scratch.intra_prediction);
-    };
-
     /// Derive general intra chroma tool configuration from sequence and frame headers.
     pub fn general_intra_chroma_tools(seq: &SequenceHeader, core: &FrameHeaderCore) -> GeneralIntraChromaToolConfig => {
         let (sub_x, sub_y) = plane_subsampling(seq.general.chroma_format_idc, PlaneId::U);

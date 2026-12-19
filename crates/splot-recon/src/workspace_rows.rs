@@ -4,8 +4,8 @@
 //! Write-through mutable row access to one current-frame block rectangle.
 
 use super::{
-    CurrentFramePlane, CurrentFramePlaneRect, CurrentFrameRect, CurrentFrameWorkspace,
-    IntraPredictionScratch, block_rect, chroma_region, ensure_rect_in_storage,
+    CurrentFramePlane, CurrentFramePlaneRect, CurrentFrameRect, CurrentFrameWorkspace, block_rect,
+    chroma_region, ensure_rect_in_storage,
 };
 use crate::error::{bounds_err, oob, ovf};
 use crate::{
@@ -24,17 +24,14 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         fn new_recycled_for_frame(info: DecodedFrameInfo, kernels: KernelSelection, rec: &mut FramePlaneSamples<T>, extend: bool) -> Result<Self> => Self::with_planes(info, kernels, None, rec, extend);
         "Creates a band storing `luma_rows` superblock rows plus one above edge row, from row 0."
         fn new_band(info: DecodedFrameInfo, kernels: KernelSelection, luma_rows: usize, spare: Option<Self>) -> Result<Self> => {
-            let (mut spare, scratch) = match spare {
-                Some(mut sp) => { let sc = core::mem::take(&mut sp.intra_prediction_scratch); (sp.into_plane_samples(), sc) }
-                None => (FramePlaneSamples::default(), IntraPredictionScratch::new()),
-            };
+            let mut spare = spare.map(Self::into_plane_samples).unwrap_or_default();
             let chroma_rows = luma_rows.div_ceil(1 << info.pixel_format().subsampling_y());
-            Self::build_planes(info, kernels, scratch, false, |pl, sz, rc| CurrentFramePlane::band(pl, sz, rc, if pl == PlaneId::Y { luma_rows } else { chroma_rows }, spare.take(pl)))
+            Self::build_planes(info, kernels, false, |pl, sz, rc| CurrentFramePlane::band(pl, sz, rc, if pl == PlaneId::Y { luma_rows } else { chroma_rows }, spare.take(pl)))
         };
-        "Creates a band over caller-lent full-width plane rows starting at `origin_y`, keeping `scratch`."
-        fn lend_band(info: DecodedFrameInfo, kernels: KernelSelection, mut lent_planes: [Option<(LentRows<T>, usize, usize)>; 3], scratch: IntraPredictionScratch<T>) -> Result<Self> => {
+        "Creates a band over caller-lent full-width plane rows starting at `origin_y`."
+        fn lend_band(info: DecodedFrameInfo, kernels: KernelSelection, mut lent_planes: [Option<(LentRows<T>, usize, usize)>; 3]) -> Result<Self> => {
             let has_chroma = lent_planes[1].is_some() || lent_planes[2].is_some();
-            Self::build_planes(info, kernels, scratch, has_chroma, |plane, storage_size, visible_rect| {
+            Self::build_planes(info, kernels, has_chroma, |plane, storage_size, visible_rect| {
                 let Some((samples, origin_y, stride)) = lent_planes[plane.index()].take() else { return Err(ReconError::MissingChromaPlane { plane }); };
                 let end = samples.len().checked_div(stride).and_then(|rows| origin_y.checked_add(rows));
                 if samples.is_empty() || stride < storage_size.width() || !samples.len().is_multiple_of(stride) || end.is_none_or(|end_row| end_row > storage_size.height()) { return Err(oob(plane, storage_size, visible_rect)); }
