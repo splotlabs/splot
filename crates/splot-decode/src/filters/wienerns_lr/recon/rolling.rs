@@ -10,6 +10,9 @@ use crate::Result;
 use crate::filters::cdef::{CdefStripScratch, PlaneStrip, PlaneStripMut};
 use crate::pipeline::frame_progress::{DirectPlaneTarget, FrontierRows};
 
+/// Luma columns a stripe pass computes beyond the columns it keeps, covering every filter tap that reads a neighbour.
+pub(super) const SPLIT_HALO: usize = 8;
+
 const MAX_RETAINED_SCRATCH_SAMPLES: usize = 2 * 1024 * 1024;
 
 gen_structs! {
@@ -22,6 +25,8 @@ gen_structs! {
         pub(super) lossless_saved: DepthBufs,
     }
     #[derive(Default)]
+    pub(super) struct PartOutput { pub(super) planes: [DepthBufs; 3] }
+    #[derive(Default)]
     pub(crate) struct StripeCarry[T: ReconSample] { planes: [PlaneBuf<T>; 3], rows: [Option<(usize, usize)>; 3], geoms: [(usize, usize, usize); 3] }
     #[derive(Clone, Copy, Default)]
     struct FringeMeta { width: usize, stride: usize, p_start: usize, p_end: usize, win_start: usize, win_end: usize, top_rows: usize }
@@ -33,6 +38,8 @@ gen_structs! {
 
 std::thread_local! {
     static WORKER_FILTER_SCRATCH: std::cell::Cell<Option<Box<WorkerFilterScratch>>> = const { std::cell::Cell::new(None) };
+    static PART_OUTPUT: std::cell::Cell<Option<Box<PartOutput>>> = const { std::cell::Cell::new(None) };
+    static SPLIT_RING: std::cell::Cell<Option<Box<PartOutput>>> = const { std::cell::Cell::new(None) };
 }
 
 impl DepthBufs {
@@ -40,6 +47,10 @@ impl DepthBufs {
         #[inline] pub(super) fn get[T: ReconSample](&mut self) -> &mut Vec<T> => T::depth_vec(&mut self.b8, &mut self.b16);
         fn is_bounded(&self) -> bool => self.b8.capacity() <= MAX_RETAINED_SCRATCH_SAMPLES && self.b16.capacity() <= MAX_RETAINED_SCRATCH_SAMPLES;
     }
+}
+
+impl PartOutput {
+    def_fns! { fn is_bounded(&self) -> bool => self.planes.iter().all(DepthBufs::is_bounded); }
 }
 
 impl WorkerFilterScratch {
@@ -161,6 +172,16 @@ impl StripMeta {
             samples: &buf.get::<T>()[..self.rows * self.stride], width: self.width, stride: self.stride,
             frame_height: self.frame_height, origin_y: self.origin_y, rows: self.rows,
         };
+        /// The staged rows this meta names: a window of `shared` when the stripe is split, else `buf`.
+        #[inline]
+        pub(super) fn ring_strip['s, T: ReconSample](self, shared: Option<PlaneStrip<'s, T>>, buf: &'s mut DepthBufs) -> Result<PlaneStrip<'s, T>> => match shared {
+            None => Ok(self.strip(buf)),
+            Some(s) => {
+                let off = self.origin_y.checked_sub(s.origin_y).and_then(|r| r.checked_mul(s.stride)).ok_or_else(lr_pipeline_state_error)?;
+                let samples = s.samples.get(off..off + self.rows * s.stride).ok_or_else(lr_pipeline_state_error)?;
+                Ok(PlaneStrip { samples, origin_y: self.origin_y, rows: self.rows, ..s })
+            }
+        };
         #[inline]
         pub(super) fn opt_strip[T: ReconSample](self, buf: &mut DepthBufs) -> Option<PlaneStrip<'_, T>> => (self.rows > 0).then(|| self.strip(buf));
         #[inline]
@@ -182,6 +203,13 @@ def_fns! {
     };
     pub(super) fn with_worker_filter_scratch[R](f: impl FnOnce(&mut WorkerFilterScratch) -> R) -> R =>
         with_bounded_tls_scratch(&WORKER_FILTER_SCRATCH, WorkerFilterScratch::is_bounded, f);
+    pub(super) fn with_part_output[R](f: impl FnOnce(&mut PartOutput) -> R) -> R =>
+        with_bounded_tls_scratch(&PART_OUTPUT, PartOutput::is_bounded, f);
+    /// Takes this thread's spare split-stripe ring, keeping its sample counts so restaging writes no fill.
+    pub(super) fn take_split_ring[T: ReconSample]() -> [Vec<T>; 3] =>
+        with_bounded_tls_scratch(&SPLIT_RING, PartOutput::is_bounded, |o| o.planes.each_mut().map(|p| core::mem::take(p.get::<T>())));
+    pub(super) fn give_split_ring[T: ReconSample](planes: [Vec<T>; 3]) =>
+        with_bounded_tls_scratch(&SPLIT_RING, PartOutput::is_bounded, |o| for (slot, plane) in o.planes.iter_mut().zip(planes) { if plane.capacity() > slot.get::<T>().capacity() { *slot.get::<T>() = plane; } });
     #[inline]
     pub(super) fn ensure_slice['a, T: ReconSample](buf: &'a mut Vec<T>, len: usize, plane: PlaneId, context: &'static str) -> Result<&'a mut [T]> => {
         if buf.len() < len {
@@ -190,11 +218,19 @@ def_fns! {
         }
         Ok(&mut buf[..len])
     };
-    pub(super) fn stage_deblocked_rows[T: ReconSample](buf: &mut Vec<T>, (y0, y1): (usize, usize), dest: &DirectPlaneTarget<T>, plane: PlaneId, fringes: &StripeFringes<T>, context: &'static str) -> Result<()> => {
-        let (stride, rows) = (dest.stride(), y1.saturating_sub(y0));
-        let out = ensure_slice(buf, rows * stride, plane, context)?;
+    /// Copies deblocked rows `y0..y1` from `mid` and the fringes around it; `cols` limits the copy to those columns.
+    pub(super) fn stage_deblocked_rows[T: ReconSample](out: &mut [T], (y0, y1): (usize, usize), mid: PlaneStrip<'_, T>, plane: PlaneId, fringes: &StripeFringes<T>, cols: Option<(usize, usize)>) -> Result<()> => {
+        let (stride, rows) = (mid.stride, y1.saturating_sub(y0));
+        let out = out.get_mut(..rows * stride).ok_or_else(lr_pipeline_state_error)?;
         if rows == 0 { return Ok(()); }
-        let ((oy, ey), mut dst_off) = ((dest.origin_y(), dest.end_y()), 0);
+        let ((oy, ey), mut dst_off) = ((mid.origin_y, mid.end_y()), 0);
+        if let Some((c0, c1)) = cols {
+            for (y, dst) in (y0..y1).zip(out.chunks_exact_mut(stride)) {
+                let src = if (oy..ey).contains(&y) { mid.row(y) } else { fringes.row(plane, y) };
+                dst.get_mut(c0..c1).ok_or_else(lr_pipeline_state_error)?.copy_from_slice(src.and_then(|r| r.get(c0..c1)).ok_or_else(lr_pipeline_state_error)?);
+            }
+            return Ok(());
+        }
         if y0 < oy {
             let src = fringes.top_rows(plane, y0, oy.min(y1)).ok_or_else(lr_pipeline_state_error)?;
             out[dst_off..dst_off + src.len()].copy_from_slice(src);
@@ -203,7 +239,7 @@ def_fns! {
         let (mid_start, mid_end) = (y0.max(oy), y1.min(ey));
         if mid_start < mid_end {
             let (off, len) = ((mid_start - oy) * stride, (mid_end - mid_start) * stride);
-            out[dst_off..dst_off + len].copy_from_slice(dest.samples().get(off..off + len).ok_or_else(lr_pipeline_state_error)?);
+            out[dst_off..dst_off + len].copy_from_slice(mid.samples.get(off..off + len).ok_or_else(lr_pipeline_state_error)?);
             dst_off += len;
         }
         if y1 > ey {
@@ -212,22 +248,28 @@ def_fns! {
         }
         Ok(())
     };
-    pub(super) fn copy_target_rows[T: ReconSample](dest: &DirectPlaneTarget<T>, (y0, y1): (usize, usize), buf: &mut Vec<T>, plane: PlaneId) -> Result<()> => {
-        let (oy, ey, stride, width) = (dest.origin_y(), dest.end_y(), dest.stride(), dest.width());
-        if y0 < oy || y1 > ey || y0 > y1 || width == 0 || stride < width + 2 * LR_EDGE_PAD { return Err(lr_pipeline_state_error()); }
+    /// Copies rows `y0..y1` of `src` (columns `c0..c1`) into an LR source with edge padding at the frame sides.
+    pub(super) fn copy_target_rows[T: ReconSample](src: PlaneStrip<'_, T>, (y0, y1): (usize, usize), buf: &mut Vec<T>, plane: PlaneId, (c0, c1): (usize, usize)) -> Result<()> => {
+        let (oy, ey, stride, width) = (src.origin_y, src.end_y(), src.stride, src.width);
+        if y0 < oy || y1 > ey || y0 > y1 || c0 >= c1 || c1 > width || stride < width + 2 * LR_EDGE_PAD { return Err(lr_pipeline_state_error()); }
         let (len, off) = ((y1 - y0) * stride, (y0 - oy) * stride);
         let out = ensure_slice(buf, LR_EDGE_PAD + len, plane, "post-CCSO LR source")?;
-        out[LR_EDGE_PAD..].copy_from_slice(dest.samples().get(off..off + len).ok_or_else(lr_pipeline_state_error)?);
+        let rows = src.samples.get(off..off + len).ok_or_else(lr_pipeline_state_error)?;
+        if (c0, c1) == (0, width) { out[LR_EDGE_PAD..].copy_from_slice(rows); }
+        else { for (dst, row) in out[LR_EDGE_PAD..].chunks_exact_mut(stride).zip(rows.chunks_exact(stride)) { dst[c0..c1].copy_from_slice(&row[c0..c1]); } }
         for row in (LR_EDGE_PAD..out.len()).step_by(stride) {
-            let (first, last) = (out[row], out[row + width - 1]);
-            out[row - LR_EDGE_PAD..row].fill(first);
-            out[row + width..row + width + LR_EDGE_PAD].fill(last);
+            if c0 == 0 { let first = out[row]; out[row - LR_EDGE_PAD..row].fill(first); }
+            if c1 == width { let last = out[row + width - 1]; out[row + width..row + width + LR_EDGE_PAD].fill(last); }
         }
         Ok(())
     };
     #[inline]
     pub(super) fn target_strip[T: ReconSample](t: &DirectPlaneTarget<T>) -> PlaneStrip<'_, T> => PlaneStrip {
         samples: t.samples(), width: t.width(), stride: t.stride(), frame_height: t.frame_height(), origin_y: t.origin_y(), rows: t.end_y() - t.origin_y(),
+    };
+    #[inline]
+    pub(super) fn strip_view['a, T: ReconSample](s: &'a PlaneStripMut<'_, T>) -> PlaneStrip<'a, T> => PlaneStrip {
+        samples: s.samples, width: s.width, stride: s.stride, frame_height: s.frame_height, origin_y: s.origin_y, rows: s.rows,
     };
     #[inline]
     pub(super) fn target_strip_mut[T: ReconSample](t: &mut DirectPlaneTarget<T>) -> PlaneStripMut<'_, T> => {

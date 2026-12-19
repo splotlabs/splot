@@ -149,14 +149,14 @@ type LrRowsFn<'a, T> = &'a mut dyn FnMut(&[&[T]], isize, isize) -> Result<()>;
 
 impl FilterSetupCore {
     def_fns! {
-        fn for_each_luma_lr_block(&self, active: bool, y_range: Option<(usize, usize)>, blocks: &[WienerNsLrSourceBlock], on_block: LumaLrFn<'_>) -> Result<()> => {
+        fn for_each_luma_lr_block(&self, active: bool, y_range: Option<(usize, usize)>, cols: (usize, usize), blocks: &[WienerNsLrSourceBlock], on_block: LumaLrFn<'_>) -> Result<()> => {
             let err = super::lr_pipeline_state_error;
             let Some(plane) = self.core.lr_params.as_ref().and_then(|lp| lp.planes.first()).filter(|p| active && matches!(p.restoration_type, FrameRestorationType::WienerNonsep | FrameRestorationType::PcWiener | FrameRestorationType::Switchable)) else { return Ok(()); };
             let qindex = self.core.quantization_params.as_ref().ok_or(crate::error::DecodeHeaderStateError::InvalidSelectableTransformRecords)?.base_q_idx;
             let fset = pc_wiener_filter_set_index(qindex);
             let frame_coeffs = (plane.restoration_type != FrameRestorationType::PcWiener && plane.frame_filters_on).then(|| { let n = usize::from(plane.num_filter_classes.unwrap_or(1)); luma_lr_frame_coeffs(plane, n).map(|c| (c, n)) }).transpose()?;
             let (start_y, end_y) = y_range.ok_or_else(err)?;
-            for block in blocks.iter().filter_map(|b| lr_block_in_rows(b, start_y, end_y)) {
+            for block in blocks.iter().filter_map(|b| lr_block_in_rows(b, start_y, end_y)).filter_map(|b| lr_block_in_cols(&b, cols)) {
                 let unit_coeffs;
                 let kind = match block.restoration_type {
                     LrUnitRestorationType::PcWiener => LumaLrKind::PcWiener { filter_set_index: fset },
@@ -169,7 +169,7 @@ impl FilterSetupCore {
             }
             Ok(())
         };
-        fn for_each_chroma_lr_pair(&self, active: [bool; 2], ranges: [Option<(usize, usize)>; 2], plane_blocks: [&[WienerNsLrSourceBlock]; 2], on_pair: ChromaLrFn<'_>) -> Result<()> => {
+        fn for_each_chroma_lr_pair(&self, active: [bool; 2], ranges: [Option<(usize, usize)>; 2], cols: (usize, usize), plane_blocks: [&[WienerNsLrSourceBlock]; 2], on_pair: ChromaLrFn<'_>) -> Result<()> => {
             let Some(lr_params) = self.core.lr_params.as_ref() else { return Ok(()); };
             let err = super::lr_pipeline_state_error;
             let (mut u, mut v) = (ChromaLrMeta::new(active[0], lr_params.planes.get(1), plane_blocks[0], ranges[0])?, ChromaLrMeta::new(active[1], lr_params.planes.get(2), plane_blocks[1], ranges[1])?);
@@ -183,6 +183,7 @@ impl FilterSetupCore {
                 let Some(first) = u_item.as_ref().or(v_item.as_ref()).map(|(b, _)| b) else { continue; };
                 let (sub_x, sub_y) = self.subsampling;
                 let clipped = clipped_lr_source_block(first, self.luma_width.div_ceil(1 << sub_x), self.luma_height.div_ceil(1 << sub_y), self.luma_width, self.luma_height)?;
+                let Some(clipped) = lr_block_in_cols(&clipped, cols) else { continue; };
                 let bounds = crate::filters::wienerns_lr::wienerns_lr_source_block_bounds(&clipped, sub_x as u8, sub_y as u8);
                 let pos = (isize::try_from(clipped.x).map_err(|_| err())?, isize::try_from(clipped.y).map_err(|_| err())?);
                 let window = WienerNsChromaLumaWindow { x: clipped.x, y: clipped.y, width: clipped.width, height: clipped.height, bit_depth: self.bit_depth, subsampling_x: sub_x as u8, subsampling_y: sub_y as u8, luma_start_x: clipped.luma_start_x.into(), luma_end_x: clipped.luma_end_x.into(), mi_rows: self.mi_rows, cfl_ds_filter_index: self.cfl_ds_filter_index };
@@ -207,16 +208,17 @@ impl FilterSetupCore {
 
 impl<T: ReconSample> OwnedFilterSetup<T> {
     def_fns! {
-        pub(super) fn apply_lr_stripe_in_place['s](&self, backend: splot_core::simd::SimdBackend, sources: &[Option<LrPlaneSources<'s, T>>; 3], mut dst: [Option<PlaneStripMut<'_, T>>; 3], plane_blocks: [&'s [WienerNsLrSourceBlock]; 3], active_planes: [bool; 3]) -> Result<()> => {
+        /// Restores the blocks of the destination rows that fall in luma columns `cols`.
+        pub(super) fn apply_lr_stripe_in_place['s](&self, backend: splot_core::simd::SimdBackend, sources: &[Option<LrPlaneSources<'s, T>>; 3], mut dst: [Option<PlaneStripMut<'_, T>>; 3], plane_blocks: [&'s [WienerNsLrSourceBlock]; 3], active_planes: [bool; 3], cols: (usize, usize)) -> Result<()> => {
             if self.core.lr_params.is_none() { return Ok(()); }
             let (err, luma_source) = (super::lr_pipeline_state_error, sources[0].ok_or_else(super::lr_pipeline_state_error)?);
             with_lr_source_scratch(|scratch| -> Result<()> {
                 let [dst_y, dst_u, dst_v] = &mut dst;
-                self.for_each_luma_lr_block(active_planes[0], dst_y.as_ref().map(|d| (d.origin_y, d.end_y())), plane_blocks[0], &mut |block, bounds, pos, qindex, kind| {
+                self.for_each_luma_lr_block(active_planes[0], dst_y.as_ref().map(|d| (d.origin_y, d.end_y())), self.plane_cols(0, cols, usize::MAX), plane_blocks[0], &mut |block, bounds, pos, qindex, kind| {
                     self.compute_luma_lr_block(backend, block, bounds, pos, luma_source, qindex, kind, dst_y.as_mut().ok_or_else(err)?, scratch)
                 })?;
                 let c_ranges = [dst_u.as_ref().map(|d| (d.origin_y, d.end_y())), dst_v.as_ref().map(|d| (d.origin_y, d.end_y()))];
-                self.for_each_chroma_lr_pair([active_planes[1], active_planes[2]], c_ranges, [plane_blocks[1], plane_blocks[2]], &mut |clipped, bounds, pos, sub, window, pair| {
+                self.for_each_chroma_lr_pair([active_planes[1], active_planes[2]], c_ranges, self.plane_cols(1, cols, usize::MAX), [plane_blocks[1], plane_blocks[2]], &mut |clipped, bounds, pos, sub, window, pair| {
                     self.compute_chroma_lr_blocks(backend, clipped, bounds, pos, sub, window, pair, [sources[1], sources[2]], [dst_u.as_mut(), dst_v.as_mut()], luma_source, scratch)
                 })
             })
@@ -365,6 +367,11 @@ def_fns! {
     fn lr_block_in_rows(block: &WienerNsLrSourceBlock, start_y: usize, end_y: usize) -> Option<WienerNsLrSourceBlock> => {
         let (y, end) = (block.y.max(start_y), block.y.checked_add(block.height)?.min(end_y));
         (y < end).then(|| WienerNsLrSourceBlock { y, height: end - y, ..*block })
+    };
+    /// `block` clipped to columns `c0..c1`; a full-width range keeps every block unchanged.
+    fn lr_block_in_cols(block: &WienerNsLrSourceBlock, (c0, c1): (usize, usize)) -> Option<WienerNsLrSourceBlock> => {
+        let (x, end) = (block.x.max(c0), block.x.checked_add(block.width)?.min(c1));
+        (x < end || (c0, c1) == super::FULL_WIDTH).then(|| WienerNsLrSourceBlock { x, width: end - x, ..*block })
     };
     pub(super) fn lr_blocks_near_rows(blocks: &[WienerNsLrSourceBlock], start_y: usize, end_y: usize) -> core::ops::Range<usize> => {
         let end = blocks.partition_point(|b| b.y < end_y);

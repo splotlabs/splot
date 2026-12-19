@@ -94,7 +94,7 @@ impl Stage {
     }
 }
 
-/// A monotonic parallel stripe cursor: stripes `0..=stripe` are published in order and claimed concurrently.
+/// A monotonic parallel unit cursor: units `0..=unit` are published in order and claimed concurrently.
 #[derive(Debug, Default)]
 #[repr(align(128))]
 pub struct StripeStage {
@@ -121,19 +121,27 @@ impl StripeStage {
         *self.remaining.get_mut() = 0;
     }
 
-    /// Sets the total stripe count expected for this frame.
+    /// Sets the total unit count expected for this frame.
     #[inline]
     pub fn set_total(&self, total: usize) {
         self.remaining.store(total, Ordering::Release);
     }
 
-    /// Publishes stripes up through `stripe` (`0..=stripe`).
+    /// Expects `extra` more units; call before publishing them, while one counted unit is still unpublished.
     #[inline]
-    pub fn publish(&self, stripe: usize) {
-        self.published.fetch_max(stripe + 1, Ordering::Release);
+    pub fn add_total(&self, extra: usize) {
+        if extra > 0 {
+            self.remaining.fetch_add(extra, Ordering::SeqCst);
+        }
     }
 
-    /// Claims the next published stripe, or `None` when all published stripes are claimed.
+    /// Publishes units up through `unit` (`0..=unit`).
+    #[inline]
+    pub fn publish(&self, unit: usize) {
+        self.published.fetch_max(unit + 1, Ordering::Release);
+    }
+
+    /// Claims the next published unit, or `None` when all published units are claimed.
     #[inline]
     pub fn claim(&self) -> Option<usize> {
         let end = self.published.load(Ordering::Acquire);
@@ -144,20 +152,20 @@ impl StripeStage {
             .ok()
     }
 
-    /// Marks one claimed stripe finished.
+    /// Marks one claimed unit finished.
     #[inline]
     pub fn finish(&self) {
         self.remaining.fetch_sub(1, Ordering::SeqCst);
     }
 
-    /// Remaining unfinished stripes.
+    /// Remaining unfinished units.
     #[must_use]
     #[inline]
     pub fn remaining(&self) -> usize {
         self.remaining.load(Ordering::SeqCst)
     }
 
-    /// Whether every expected stripe has finished.
+    /// Whether every expected unit has finished.
     #[must_use]
     #[inline]
     pub fn is_finished(&self) -> bool {
