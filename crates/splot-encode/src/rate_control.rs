@@ -65,11 +65,14 @@ pub struct FramePlanInfo {
 /// references: [`Self::frame_qp`] for each frame of the wave in coding order,
 /// then [`Self::update`] for each frame and [`Self::update_show_existing`] for
 /// each show-existing frame, in coding order. Then the next step starts with
-/// the next `plan_window` call.
+/// the next `plan_window` call. At constant quality with the preset's
+/// `reference_layers`, the frames of a step that no frame waits for code with
+/// the next step, after its `plan_window` call.
 pub trait RateController {
     /// Receives the planned frames of the lookahead window in coding order:
     /// the frames of the next step first, then the frames planned after them,
-    /// covering at least `lookahead_frames` input frames (or the full next
+    /// covering at least `lookahead_frames` input frames with the frames that
+    /// wait from the step before (or the full next
     /// step when `sef_repeat` spans repeats past `lookahead_frames`; fewer at
     /// the end of the input). The default ignores them.
     fn plan_window(&mut self, _window: &[FramePlanInfo]) {}

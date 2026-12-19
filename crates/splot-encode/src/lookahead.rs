@@ -162,9 +162,11 @@ impl Lookahead {
         cut
     }
 
-    /// Drops the frames before `display_index`, the last coded frame, and the
-    /// open-loop motion of the frames up to it.
-    pub(crate) fn retain_from(&mut self, display_index: u64) {
+    /// Drops the frames before the last planned frame, which `next` follows,
+    /// and the open-loop motion of the frames before `first`, the first frame
+    /// that is not coded.
+    pub(crate) fn retain_from(&mut self, next: u64, first: u64) {
+        let display_index = next.saturating_sub(1);
         while self
             .frames
             .front()
@@ -175,7 +177,7 @@ impl Lookahead {
         self.motion
             .retain(|&(current, reference), _| current.min(reference) >= display_index);
         if let Some(fields) = &mut self.fields {
-            fields.retain(|&(current, _), _| current > display_index);
+            fields.retain(|&(current, _), _| current >= first);
         }
     }
 
@@ -487,7 +489,7 @@ pub(crate) mod tests {
             lookahead.push(&frame(&config, 2, 4, 1), 2),
             "a new texture is a cut"
         );
-        lookahead.retain_from(1);
+        lookahead.retain_from(2, 2);
         assert!(lookahead.intra(0).is_none() && lookahead.motion(1, 0).is_none());
         assert!(lookahead.motion(2, 1).is_some());
     }
@@ -577,7 +579,7 @@ pub(crate) mod tests {
                 fields.as_ref().map(|f| f.contains_key(&(1, 0))),
                 kept.then_some(true)
             );
-            lookahead.retain_from(1);
+            lookahead.retain_from(2, 2);
             assert!(lookahead.fields().is_none_or(|fields| fields.is_empty()));
         }
     }

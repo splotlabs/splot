@@ -148,3 +148,81 @@ fn a_wave_of_two_mini_gops_codes_as_its_frames_one_by_one() {
         assert!(units(threads, true) == one_by_one, "{threads} threads");
     });
 }
+
+/// Codes with [`IntraFrameCoder`] and records the frames of each wave.
+struct WaveRecording {
+    coder: IntraFrameCoder,
+    costs: Vec<u64>,
+    seen: Arc<std::sync::Mutex<Vec<Vec<u64>>>>,
+}
+
+impl FrameCoder for WaveRecording {
+    fn encode_wave(&self, wave: &[(&SourceFrame, GopFrame, u16)]) -> Result<Vec<CodedFrame>> {
+        let frames: Vec<u64> = wave.iter().map(|(_, plan, _)| plan.display_index).collect();
+        for frame in &frames {
+            assert!(self.costs.contains(frame), "{frame}: {:?}", self.costs);
+        }
+        self.seen.lock().unwrap().push(frames);
+        self.coder.encode_wave(wave)
+    }
+
+    fn commit(&mut self, frame: &mut CodedFrame) -> Result<()> {
+        self.coder.commit(frame)
+    }
+
+    fn start_wave(&mut self, first: &GopFrame) -> Result<()> {
+        self.coder.start_wave(first)
+    }
+
+    fn show_existing_frame(
+        &mut self,
+        slot: u32,
+        order_hint: Option<u32>,
+        flags: crate::gop::ShowExistingFlags,
+        display_index: u64,
+    ) -> Result<Vec<u8>> {
+        self.coder
+            .show_existing_frame(slot, order_hint, flags, display_index)
+    }
+
+    fn set_block_importance(&mut self, importance: crate::tpl::BlockImportance) {
+        self.costs = importance.frames.keys().copied().collect();
+        assert!(self.costs.len() <= 17, "{:?}", self.costs);
+        self.coder.set_block_importance(importance);
+    }
+}
+
+/// Under `reference_layers` the frames that no frame waits for code with the
+/// references of the next mini-GOP, up to a key frame. They keep the block
+/// importances of their own plan, and the encoder drops those of coded frames.
+#[test]
+fn mini_gops_overlap_and_keep_the_plan_of_waiting_frames() {
+    let mut config = config(160, 64, BitDepth::Eight, 8, 160);
+    config.keyint = core::num::NonZeroU32::new(25).unwrap();
+    config.preset_overrides.extend(
+        [("reference_layers", "1"), ("tpl_delta_q", "100")].map(|(k, v)| (k.into(), v.into())),
+    );
+    let waves = Arc::default();
+    let coder = WaveRecording {
+        coder: IntraFrameCoder::new(&config).unwrap(),
+        costs: Vec::new(),
+        seen: Arc::clone(&waves),
+    };
+    let mut encoder = Encoder::with_coder(config.clone(), Box::new(coder)).unwrap();
+    for index in 0..34 {
+        encoder.send_frame(pan_frame(&config, index)).unwrap();
+    }
+    encoder.flush().unwrap();
+    while encoder.receive_packet().unwrap().is_some() {}
+    let expected: [&[u64]; 8] = [
+        &[0],
+        &[8, 4],
+        &[1, 2, 3, 5, 6, 7, 16, 12],
+        &[9, 10, 11, 13, 14, 15, 24, 20],
+        &[17, 18, 19, 21, 22, 23],
+        &[25],
+        &[33, 29],
+        &[26, 27, 28, 30, 31, 32],
+    ];
+    assert_eq!(*waves.lock().unwrap(), expected);
+}

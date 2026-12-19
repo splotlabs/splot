@@ -256,23 +256,25 @@ fn mini_gop_waves(mini_gop_size: u8) -> (Vec<Vec<u64>>, Vec<u64>) {
             frame.display_index
         })
         .collect();
-    let waves = waves(&steps)
-        .map(|wave| frames(wave).iter().map(|f| f.display_index).collect())
-        .filter(|wave: &Vec<u64>| !wave.is_empty())
-        .collect();
+    let mut waves = Vec::new();
+    let mut left = steps.as_slice();
+    while !left.is_empty() {
+        let wave = next_wave(left, false);
+        left = &left[wave.len()..];
+        let coded: Vec<u64> = frames(wave).iter().map(|f| f.display_index).collect();
+        if !coded.is_empty() {
+            waves.push(coded);
+        }
+    }
     (waves, leaves)
 }
 
 /// With a pyramid limit of 0 the frames between two bases follow in display
-/// order and refresh no slot, and a run takes the full mini-GOPs before the
-/// next key frame.
+/// order and refresh no slot.
 #[test]
 fn a_reference_limit_leaves_only_bases_in_the_slots() {
     let mut planner = GopPlanner::new(NonZeroU32::new(20).unwrap(), 4).with_reference_layers(0);
-    assert_eq!(planner.run(1, 32).unwrap(), [1]);
     planner.plan(1).unwrap();
-    assert_eq!(planner.run(4, 31).unwrap(), [4, 4, 4, 4, 3]);
-    assert_eq!(planner.run(4, 10).unwrap(), [4; 2]);
     let coded: Vec<(u64, bool)> = planner
         .plan(4)
         .unwrap()
@@ -299,6 +301,46 @@ fn leaf_frames_refresh_no_slot_and_code_in_waves() {
     let (waves, leaves) = mini_gop_waves(1);
     assert_eq!(waves, [vec![1]]);
     assert!(leaves.is_empty());
+}
+
+/// With overlap, the frames that no frame waits for code with the references of
+/// the next mini-GOP, and alone when none follows.
+#[test]
+fn overlapping_waves_end_after_the_last_reference() {
+    for (layers, expected) in [
+        (
+            0,
+            [
+                &[8][..],
+                &[1, 2, 3, 4, 5, 6, 7, 16],
+                &[9, 10, 11, 12, 13, 14, 15],
+            ],
+        ),
+        (
+            1,
+            [
+                &[8, 4][..],
+                &[1, 2, 3, 5, 6, 7, 16, 12],
+                &[9, 10, 11, 13, 14, 15],
+            ],
+        ),
+    ] {
+        let mut planner =
+            GopPlanner::new(NonZeroU32::new(100).unwrap(), 8).with_reference_layers(layers);
+        planner.plan(1).unwrap();
+        let mut steps = Vec::new();
+        let mut waves = Vec::new();
+        for len in [8, 8, 0] {
+            steps.extend(planner.plan(len).unwrap());
+            let wave = next_wave(&steps, true).len();
+            let coded = steps
+                .drain(..wave)
+                .filter(|step| matches!(step, GopStep::Code(_)));
+            waves.push(coded.map(|step| step.display_index()).collect::<Vec<_>>());
+        }
+        assert!(steps.is_empty());
+        assert_eq!(waves, expected, "{layers} layers");
+    }
 }
 
 /// Each inter frame's primary reference is at or below its layer: the closest

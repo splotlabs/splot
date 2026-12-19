@@ -169,16 +169,18 @@ fn packets_identify_their_frames_and_honour_requests() {
                 (delay, reorder),
                 "{context}"
             );
-            let mut packets = Vec::new();
-            let mut longest = 0;
-            for index in 0..FRAMES {
+            let input = |index| {
                 let frame = source(&config, index, repeat);
-                let frame = if requests.contains(&index) {
+                if requests.contains(&index) {
                     frame.with_key_frame()
                 } else {
                     frame
-                };
-                encoder.send_frame(frame).unwrap();
+                }
+            };
+            let mut packets = Vec::new();
+            let mut longest = 0;
+            for index in 0..FRAMES {
+                encoder.send_frame(input(index)).unwrap();
                 while let Some(packet) = encoder.receive_packet().unwrap() {
                     longest = longest.max(index - packet.display_index);
                     packets.push(packet);
@@ -217,6 +219,19 @@ fn packets_identify_their_frames_and_honour_requests() {
                 assert!(points.contains(request), "{context}: {points:?}");
             }
             assert_identity(&packets, repeat, &context);
+
+            let mut config = config.clone();
+            config.threads = ThreadCount::from(3);
+            let mut encoder = Encoder::new(config).unwrap();
+            for index in 0..FRAMES {
+                encoder.send_frame(input(index)).unwrap();
+            }
+            encoder.flush().unwrap();
+            for packet in &packets {
+                let bulk = encoder.receive_packet().unwrap().unwrap();
+                assert!(bulk.data == packet.data, "{context}: bulk input");
+            }
+            assert!(encoder.receive_packet().unwrap().is_none(), "{context}");
         }
     }
 }
