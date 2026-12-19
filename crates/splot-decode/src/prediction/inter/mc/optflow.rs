@@ -361,8 +361,8 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         program: &mut GridProgram,
         edge: bool,
     ) -> Result<()> {
+        let unit = if RUNS { 16 } else { 8 };
         let supported = if TIP {
-            let unit = if RUNS { 16 } else { 8 };
             [(unit, unit), (unit / 2, unit), (unit / 2, unit / 2)].contains(&cell)
         } else {
             matches!(cell, (4 | 8, 4 | 8 | 16) | (16, 8 | 16))
@@ -370,31 +370,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         if !supported {
             return Err(DecodeHeaderStateError::InvalidBlockGeometry.into());
         }
-        if edge {
-            self.plane_edge([w, h], [RUNS, TIP], plane, outputs, program)
-        } else {
-            self.plane_interior::<RUNS, TIP>([w, h], plane, outputs, program)
-        }
-    }
-
-    #[inline]
-    #[expect(clippy::type_complexity)]
-    fn prepare_plane(
-        &self,
-        [w, h]: [usize; 2],
-        [runs_flag, tip, edge_flag]: [bool; 3],
-        plane: PlaneId,
-    ) -> Result<(
-        CompoundSubpelPlane<'_, T>,
-        Option<[&PlaneSlice<'_, T>; 2]>,
-        (u32, u32),
-        (usize, usize),
-        [usize; 2],
-        Option<[usize; 2]>,
-        Option<(usize, usize)>,
-    )> {
-        let unit = if runs_flag { 16 } else { 8 };
-        let sub = if tip {
+        let sub = if TIP {
             (u32::from(w < unit), u32::from(h < unit))
         } else if plane == PlaneId::Y {
             (0, 0)
@@ -402,6 +378,29 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
             let [_, (_, sub_x, sub_y), _] = super::mc_planes(self.info.pixel_format());
             (sub_x, sub_y)
         };
+        if edge {
+            self.plane_edge([w, h], (sub, TIP), plane, outputs, program)
+        } else {
+            self.plane_interior::<RUNS, TIP>(cell, sub, plane, outputs, program)
+        }
+    }
+
+    #[inline(always)]
+    #[expect(clippy::type_complexity, clippy::inline_always)]
+    fn prepare_plane(
+        &self,
+        [w, h]: [usize; 2],
+        sub: (u32, u32),
+        [tip, edge_flag]: [bool; 2],
+        plane: PlaneId,
+    ) -> Result<(
+        CompoundSubpelPlane<'_, T>,
+        Option<[&PlaneSlice<'_, T>; 2]>,
+        (usize, usize),
+        [usize; 2],
+        Option<[usize; 2]>,
+        Option<(usize, usize)>,
+    )> {
         let prediction =
             super::compound_subpel_plane(self.block, plane, sub.0, sub.1, self.offset)?;
         let (block_w, block_h) = (prediction.block_w, prediction.block_h);
@@ -452,19 +451,20 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                 (false, None) => None,
             })
             .flatten();
-        Ok((prediction, second, sub, frame, visible, area, subblock_area))
+        Ok((prediction, second, frame, visible, area, subblock_area))
     }
 
     #[inline(never)]
     fn plane_interior<const RUNS: bool, const TIP: bool>(
         &self,
-        [w, h]: [usize; 2],
+        (w, h): (usize, usize),
+        sub: (u32, u32),
         plane: PlaneId,
         mut outputs: [(&mut [T], usize); 2],
         program: &mut GridProgram,
     ) -> Result<()> {
-        let (prediction, second, sub, frame, _, area, subblock_area) =
-            self.prepare_plane([w, h], [RUNS, TIP, false], plane)?;
+        let (prediction, second, frame, _, area, subblock_area) =
+            self.prepare_plane([w, h], sub, [TIP, false], plane)?;
         let (block_w, block_h) = (prediction.block_w, prediction.block_h);
         let bit_depth = self.info.bit_depth();
         let block_candidates = self.block.mvs;
@@ -689,13 +689,13 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
     fn plane_edge(
         &self,
         [w, h]: [usize; 2],
-        [runs_flag, tip]: [bool; 2],
+        (sub, tip): ((u32, u32), bool),
         plane: PlaneId,
         mut outputs: [(&mut [T], usize); 2],
         program: &mut GridProgram,
     ) -> Result<()> {
-        let (prediction, second, sub, frame, visible, area, _) =
-            self.prepare_plane([w, h], [runs_flag, tip, true], plane)?;
+        let (prediction, second, frame, visible, area, _) =
+            self.prepare_plane([w, h], sub, [tip, true], plane)?;
         let (block_w, block_h) = (prediction.block_w, prediction.block_h);
         let bit_depth = self.info.bit_depth();
         let block_candidates = self.block.mvs;

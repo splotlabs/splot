@@ -177,6 +177,7 @@ pub fn subpel_predict_block_strided_into_with<T: ReconSample, O: ReconSample>(
             .checked_add((w as i32 - 1) << SCALE_SUBPEL_BITS)
             .is_some()
         && output_stride >= w
+        && reference.stride_samples() >= block::reach(w)
         && (h - 1)
             .checked_mul(output_stride)
             .and_then(|end| end.checked_add(w))

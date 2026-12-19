@@ -447,19 +447,38 @@ pub(super) mod avx2 {
             );
             _mm256_srli_epi16::<8>(_mm256_add_epi16(sum, bias))
         };
-        let rows = output.as_chunks_mut::<W>().0;
-        let mut write = |row: usize, top: [__m256i; 2], bottom: [__m256i; 2]| {
+        let mut top = horizontal(0)?;
+        let mut blended = |row: usize| -> Option<[__m256i; 2]> {
+            let bottom = if row == 0 { top } else { horizontal(row)? };
             let low = blend(top[0], bottom[0]);
             let high = if W == 24 {
                 blend(top[1], bottom[1])
             } else {
                 low
             };
-            let packed = _mm256_permute4x64_epi64::<0b1101_1000>(_mm256_packus_epi16(low, high));
-            let Some(slot) = rows.get_mut(row) else {
-                return;
+            top = bottom;
+            Some([low, high])
+        };
+        let pairs = W == 16;
+        let slots = output.get_mut(..(H - 1) * W)?;
+        for (index, slot) in slots.chunks_mut(if pairs { 32 } else { W }).enumerate() {
+            let [low, high] = if pairs {
+                let first = blended(2 * index)?[0];
+                [
+                    first,
+                    if slot.len() == 32 {
+                        blended(2 * index + 1)?[0]
+                    } else {
+                        first
+                    },
+                ]
+            } else {
+                blended(index)?
             };
-            if let Some(bytes) = slot.first_chunk_mut::<16>() {
+            let packed = _mm256_permute4x64_epi64::<0b1101_1000>(_mm256_packus_epi16(low, high));
+            if let Some(bytes) = slot.first_chunk_mut::<32>() {
+                u8x32::<Avx2>::simd_from(t, packed).store_array(bytes);
+            } else if let Some(bytes) = slot.first_chunk_mut::<16>() {
                 u8x16::<Avx2>::simd_from(t, _mm256_castsi256_si128(packed)).store_array(bytes);
             }
             if W == 24
@@ -467,13 +486,6 @@ pub(super) mod avx2 {
             {
                 *bytes = _mm_cvtsi128_si64(_mm256_extracti128_si256::<1>(packed)).to_le_bytes();
             }
-        };
-        let mut top = horizontal(0)?;
-        write(0, top, top);
-        for row in 1..H - 1 {
-            let bottom = horizontal(row)?;
-            write(row, top, bottom);
-            top = bottom;
         }
         Some(())
     }
