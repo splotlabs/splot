@@ -10,9 +10,6 @@ use crate::Result;
 use crate::filters::cdef::{CdefStripScratch, PlaneStrip, PlaneStripMut};
 use crate::pipeline::frame_progress::{DirectPlaneTarget, FrontierRows};
 
-/// Luma columns a stripe pass computes beyond the columns it keeps, covering every filter tap that reads a neighbour.
-pub(super) const SPLIT_HALO: usize = 8;
-
 const MAX_RETAINED_SCRATCH_SAMPLES: usize = 2 * 1024 * 1024;
 
 gen_structs! {
