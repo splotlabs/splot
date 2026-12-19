@@ -8,16 +8,19 @@ use parking_lot::{
     RwLockWriteGuard,
 };
 use splot_core::simd::SimdBackend;
-use splot_recon::{PlaneId, ReconSample};
+use splot_recon::{
+    PC_WIENER_CLASSIFY_READ_RADIUS, PC_WIENER_FILTER_TAP_RADIUS, PlaneId, ReconSample,
+    WIENER_NS_CHROMA_TAP_RADIUS, WIENER_NS_LUMA_TAP_RADIUS,
+};
 use std::sync::Arc;
 
 use super::rolling::{
-    PartOutput, SPLIT_HALO, StripMeta, ensure_slice, give_split_ring, stage_deblocked_rows,
-    take_split_ring, target_strip, with_part_output, with_worker_filter_scratch,
+    PartOutput, StripMeta, ensure_slice, give_split_ring, stage_deblocked_rows, take_split_ring,
+    target_strip, with_part_output, with_worker_filter_scratch,
 };
 use super::{
-    Cols, FilterSetupCore, OwnedFilterJob, OwnedFilterSetup, PlaneStrips, StripeIo, StripePlan,
-    lr_pipeline_state_error, setup_ref,
+    Cols, FilterSetupCore, GDF_READ_RADIUS, MI_SIZE, OwnedFilterJob, OwnedFilterSetup, PlaneStrips,
+    StripeIo, StripePlan, lr_pipeline_state_error, setup_ref,
 };
 use crate::Result;
 use crate::filters::cdef::{PlaneStrip, PlaneStripMut};
@@ -25,6 +28,27 @@ use crate::pipeline::frame_progress::{DirectStripeLease, DirectStripeTarget};
 
 /// Luma width of the column segments a split stripe is cut into: a multiple of every superblock size.
 const SPLIT_SEGMENT: usize = 256;
+/// Luma columns a part filters beyond the columns it keeps. CDEF and CCSO read only the shared deblocked
+/// ring; the filters after them read the part's own output, at most this far across the cut: luma LR taps
+/// and classification, chroma LR taps and their luma window at 4:2:0 or 4:2:2, and GDF. Rounded up to the
+/// 8-column CDEF block so chroma part edges stay on whole blocks.
+const SPLIT_HALO: usize = {
+    const fn wider(a: usize, b: usize) -> usize {
+        if a > b { a } else { b }
+    }
+    let lr_luma = wider(
+        wider(WIENER_NS_LUMA_TAP_RADIUS, PC_WIENER_FILTER_TAP_RADIUS),
+        PC_WIENER_CLASSIFY_READ_RADIUS,
+    );
+    wider(
+        wider(lr_luma, WIENER_NS_CHROMA_TAP_RADIUS << 1),
+        GDF_READ_RADIUS,
+    )
+    .next_multiple_of(2 * MI_SIZE)
+};
+const _: () = assert!(
+    SPLIT_HALO >> 1 >= WIENER_NS_CHROMA_TAP_RADIUS && SPLIT_SEGMENT.is_multiple_of(SPLIT_HALO)
+);
 
 gen_structs! {
     /// One stripe filtered by several workers, each keeping its own luma columns.

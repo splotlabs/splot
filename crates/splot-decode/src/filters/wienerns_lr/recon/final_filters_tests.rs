@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::super::{
-    OwnedFilterFrontier, StripeCarry, StripeFringes, WienerNsLrReconSink, lr_pipeline_state_error,
+    FilterUnit, OwnedFilterFrontier, StripeCarry, StripeFringes, WienerNsLrReconSink,
+    lr_pipeline_state_error,
 };
 use super::*;
 use crate::filters::bru::BruModeMap;
@@ -207,5 +208,37 @@ fn inline_mt_restored_bru_and_lr_block_helpers() {
     carry.clear();
     assert!(StripeFringes::<u8>::default().row(PlaneId::Y, 0).is_none());
     let _ = lr_pipeline_state_error();
+}
+
+#[test]
+fn split_stripes_match_whole_frame_filtering() {
+    let (w, h, rows, cols) = (768, 256, [0u32, 64], [0u32, 192]);
+    for (lr, gdf) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut core = full_core(&rows, &cols, false);
+        if !gdf { core.gdf_params = None; }
+        let core = Arc::new(core);
+        let sink = |seed| {
+            let mut sink = populate_sink(make_ws::<u8>(w, h, BitDepth::Eight, seed), (w, h), BitDepth::Eight, &core, &rows, false, None);
+            if !lr { sink.fields.filter_records.lr_source_blocks.clear(); }
+            sink
+        };
+        with_auto_backend!(backend => {
+            let whole = sink(5).into_filtered_frame(backend, Arc::clone(&core), false, DeblockQuantDeltas::default(), None).unwrap().0.unwrap();
+            for parts in [2, 3, usize::MAX] {
+                let mut fr = OwnedFilterFrontier::start(sink(5).into_owned_filter_setup(Arc::clone(&core), false, None).unwrap(), DeblockQuantDeltas::default(), None).unwrap();
+                let (mut units, mut stripes) = (Vec::new(), 0);
+                while let Some(job) = fr.advance(backend).unwrap() {
+                    stripes += 1;
+                    let own = job.split(parts, |part| units.push(part));
+                    assert!(matches!(own, FilterUnit::Part(..)));
+                    units.push(own);
+                }
+                assert_eq!(units.len(), stripes * parts.min(w / 256), "lr {lr} gdf {gdf} parts {parts}");
+                for unit in units.into_iter().rev() { unit.run(backend).unwrap(); }
+                let split = fr.finish().unwrap().finish(None).0.unwrap().0.unwrap();
+                for pl in [PlaneId::Y, PlaneId::U, PlaneId::V] { assert!(packed(whole.plane(pl).unwrap()) == packed(split.plane(pl).unwrap()), "lr {lr} gdf {gdf} parts {parts} {pl:?}"); }
+            }
+        });
+    }
 }
 }
