@@ -39,7 +39,7 @@ use splot_decode::codec_shared::tile_payload::coeff_loop::{
     derive_coeff_max_level, eob_context, visible_max_level,
 };
 use splot_decode::codec_shared::tile_payload::coeff_state::{
-    CoeffContextUpdate, LevelGrid, TileCoeffContextState, TransformCoeffBlockState,
+    CoeffContextUpdate, LEVEL_STRIDE, LevelGrid, TileCoeffContextState,
 };
 use splot_decode::codec_shared::tile_payload::general_intra_residual::{
     ZERO_QUANTIZER_DELTAS, block_recon_params, txb_skip_selector, txb_skip_tx_size_ctx,
@@ -62,6 +62,7 @@ use splot_decode::codec_shared::tile_payload::tile_frontier::minimal_partition_f
 
 mod bru;
 mod cctx;
+mod coeff_state;
 mod coeff_walk;
 mod compound;
 mod delta_q;
@@ -382,7 +383,12 @@ pub struct TransformBlock {
 /// coordinates, with the scan and the transform class its contexts read.
 #[derive(Debug)]
 pub struct CoeffLevels {
-    state: TransformCoeffBlockState,
+    width: usize,
+    height: usize,
+    level_len: usize,
+    level: Vec<u8>,
+    quant_sign: Vec<i8>,
+    sign_end: usize,
     class: TransformClass,
     scan: &'static [u16],
     hidden: bool,
@@ -398,15 +404,19 @@ impl CoeffLevels {
     /// Returns [`EncoderSyntaxError::Rule`] for an invalid extent.
     pub fn new(width: usize, height: usize, tx_type: TxType) -> Result<Self> {
         let scan = type_scan(width, height, tx_type)?;
-        TransformCoeffBlockState::new(width, height)
-            .map(|state| Self {
-                state,
-                class: tx_class(tx_type as usize),
-                scan,
-                hidden: false,
-                tcq: None,
-            })
-            .map_err(rule("coefficient grid"))
+        let (level_len, level, quant_sign, sign_end) = Self::take_buffers(height)?;
+        Ok(Self {
+            width,
+            height,
+            level_len,
+            level,
+            quant_sign,
+            sign_end,
+            class: tx_class(tx_type as usize),
+            scan,
+            hidden: false,
+            tcq: None,
+        })
     }
 
     /// A zero grid of the adjusted size and the type of `tx`.
@@ -475,17 +485,13 @@ impl CoeffLevels {
     /// Copies the levels at scan indices `scan` from `from`, or zeroes them
     /// without `from`. The grids must have one shape.
     pub fn copy_cells(&mut self, from: Option<&Self>, scan: Range<usize>) {
-        let (stride, log2_w) = (
-            self.state.level_stride(),
-            self.state.width().trailing_zeros(),
-        );
-        let level = self.state.level_mut();
+        let log2_w = self.width.trailing_zeros();
         for &pos in self.scan.get(scan).unwrap_or_default() {
             let pos = usize::from(pos);
-            let at = (pos >> log2_w) * stride + (pos & ((1 << log2_w) - 1));
-            if let Some(slot) = level.get_mut(at) {
+            let at = (pos >> log2_w) * LEVEL_STRIDE + (pos & ((1 << log2_w) - 1));
+            if let Some(slot) = self.level.get_mut(at) {
                 *slot = from
-                    .and_then(|from| from.state.level().get(at).copied())
+                    .and_then(|from| from.level().get(at).copied())
                     .unwrap_or(0);
             }
         }
@@ -497,10 +503,7 @@ impl CoeffLevels {
     #[must_use]
     pub fn context_reach(&self) -> usize {
         static REACH: std::sync::OnceLock<[[[usize; 3]; 4]; 4]> = std::sync::OnceLock::new();
-        let (log2_w, log2_h) = (
-            self.state.width().trailing_zeros(),
-            self.state.height().trailing_zeros(),
-        );
+        let (log2_w, log2_h) = (self.width.trailing_zeros(), self.height.trailing_zeros());
         let class = tx_class_index(self.class);
         let table = REACH.get_or_init(|| {
             core::array::from_fn(|w| {
@@ -519,9 +522,9 @@ impl CoeffLevels {
     /// # Errors
     /// Returns [`EncoderSyntaxError::Rule`] outside the grid.
     pub fn set(&mut self, row: usize, col: usize, level: u32) -> Result<()> {
-        self.state
-            .set_level(row, col, level.min(u32::from(u8::MAX)))
-            .map_err(rule("coefficient grid"))
+        let idx = self.grid_index(row, col, "coefficient grid")?;
+        self.level[idx] = level.min(u32::from(u8::MAX)) as u8;
+        Ok(())
     }
 
     /// Whether the coefficient at `(row, col)` is low frequency for this grid's
@@ -1315,7 +1318,7 @@ impl IntraTileSyntax {
         let context = CoeffBaseContext {
             row,
             col,
-            stride: levels.state.level_stride(),
+            stride: LEVEL_STRIDE,
             plane,
             is_lf,
             is_hidden: false,
@@ -1323,9 +1326,9 @@ impl IntraTileSyntax {
             tx_class: tx_class_index(levels.class),
         };
         let selection = if levels.hides(c) {
-            hidden_base_selection(context, levels.state.level())
+            hidden_base_selection(context, levels.level())
         } else {
-            context.select(levels.state.level())
+            context.select(levels.level())
         };
         let (base, _) = self.cdfs.rows_span();
         let tx_size = txb_skip_tx_size_ctx(tx_size);
@@ -1358,12 +1361,12 @@ impl IntraTileSyntax {
         let ctx = CoeffBrContext {
             row,
             col,
-            stride: levels.state.level_stride(),
+            stride: LEVEL_STRIDE,
             plane,
             is_lf,
             tx_class: tx_class_index(levels.class),
         }
-        .ctx(levels.state.level());
+        .ctx(levels.level());
         let (base, _) = self.cdfs.rows_span();
         let row = self
             .cdfs
