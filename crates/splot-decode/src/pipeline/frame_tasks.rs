@@ -281,7 +281,7 @@ trait SplitFrameTyped {
     fn chunk_wake(&self, stage: &ParallelStage, at: Claim, units: usize, limit: usize) -> usize;
     fn commit_ready(&self, stage: &ParallelStage, unit: usize) -> bool;
     fn claim_unit_chunk(&self, stage: &ParallelStage, slot: usize) -> Option<usize>;
-    fn commit(&self, be: SimdBackend, unit: usize, worker: usize) -> Result<usize>;
+    fn commit(&self, be: SimdBackend, unit: usize, worker: usize) -> Result<Option<usize>>;
     fn frontier(&self, be: SimdBackend, row: usize) -> Result<usize>;
     fn filter(&self, be: SimdBackend, stripe: usize) -> Result<()>;
     fn output(&self) -> Result<()>;
@@ -384,7 +384,7 @@ impl SplitFrameCore {
                     }),
                     ATTACH => take_opt(&self.deferred).and_then(|def| typed.attach(def)).map(|()| { self.attached.store(true, Ordering::SeqCst); true }),
                     RESOLVE => typed.resolve(be, claim.row).map(|(wake, done)| { unlocked = wake + usize::from(done && self.band_projectable(typed, claim.row + 1)); done }),
-                    COMMIT => typed.commit(be, claim.row, worker).map(|published| { unlocked = published; true }),
+                    COMMIT => typed.commit(be, claim.row, worker).map(|published| published.is_some_and(|n| { unlocked = n; true })),
                     FRONTIER => typed.frontier(be, claim.row).map(|n| { unlocked = n; true }),
                     PRECOMPUTE => typed.precompute(be, claim.row, worker).map(|()| true),
                     TILE => self.parse_tile(claim.row).map(|()| true),
@@ -401,9 +401,10 @@ impl SplitFrameCore {
                 let retry = matches!(out, Ok(false));
                 match claim.stage {
                     PRECOMPUTE => self.precompute.finish(claim.row), TILE => self.tiles.finish(claim.row), PROJECT => self.project.finish(claim.row),
-                    FILTER => self.filter.finish(), RESOLVE if retry => self.stages[RESOLVE].retry(claim.row), st => self.stages[st].finish(claim.row),
+                    FILTER => self.filter.finish(), RESOLVE | COMMIT if retry => self.stages[claim.stage].retry(claim.row), st => self.stages[st].finish(claim.row),
                 }
                 if let Err(err) = out { self.fail(typed, be, err); break; }
+                if retry && claim.stage == COMMIT { match self.stages[COMMIT].claim(|b| b == claim.row && typed.commit_ready(&self.precompute, b)) { Some(r) => { claim = mk_claim(COMMIT, r); continue; } None => break } }
                 if retry { let wake = unlocked + usize::from(self.resolve_ready(claim.row)); if wake > 0 { self.wake.notify_many(wake); } break; }
                 if claim.stage == ATTACH { unlocked = usize::from(self.frontier_ready(self.stages[FRONTIER].next())); }
                 else if claim.stage == PROJECT { unlocked = usize::from(self.resolve_ready(self.stages[RESOLVE].next())) + self.project.count_ready(claim.row + 1..self.stages[RESOLVE].rows(), 1, |b| typed.recon_ready(1, b)); }
@@ -495,10 +496,10 @@ impl<T: SplitSample> SplitFrameTyped for SplitFrame<T> {
         fn chunk_wake(&self, stage: &ParallelStage, at: Claim, units: usize, limit: usize) -> usize => self.recon.get().map_or(0, |r| r.ready_chunks(stage, r.wake_slots(at.stage == COMMIT, at.row), units, limit));
         fn commit_ready(&self, stage: &ParallelStage, unit: usize) -> bool => self.recon.get().is_some_and(|r| r.commit_ready(stage, unit));
         fn claim_unit_chunk(&self, stage: &ParallelStage, slot: usize) -> Option<usize> => self.recon.get()?.claim_unit_chunk(stage, slot);
-        fn commit(&self, be: SimdBackend, unit: usize, worker: usize) -> Result<usize> => {
-            let (handed, published) = self.recon_state()?.commit(be, unit, &self.core.precompute, worker)?;
+        fn commit(&self, be: SimdBackend, unit: usize, worker: usize) -> Result<Option<usize>> => {
+            let Some((handed, published)) = self.recon_state()?.commit(be, unit, &self.core.precompute, worker)? else { return Ok(None); };
             self.core.closed_rows.fetch_max(handed, Ordering::SeqCst);
-            Ok(usize::from(published))
+            Ok(Some(usize::from(published)))
         };
         fn frontier(&self, be: SimdBackend, row: usize) -> Result<usize> => {
             let recon = self.recon_state()?;

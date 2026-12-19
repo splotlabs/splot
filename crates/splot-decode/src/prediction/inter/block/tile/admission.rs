@@ -180,8 +180,8 @@ impl<T: ReconSample> TileRecon<T> {
         fn commit_ready(&self, stage: &splot_parallel::ParallelStage, index: usize) -> bool =>
             self.units().get(index).is_some_and(|unit| unit.planned.get().and_then(|&n| unit.chunks.get(..n)).is_some_and(|chunks| chunks.iter().all(|c| c.plan.get().is_some_and(|p| self.gate_open(p)))))
                 && (index * self.chunk_slots..(index + 1) * self.chunk_slots).all(|slot| stage.is_done(slot) || stage.is_pending(slot));
-        /// Runs the unit's unclaimed chunks straight into the frame one at a time, so woken helpers can take the others, then waits for theirs.
-        fn run_unit_chunks(&self, backend: splot_core::simd::SimdBackend, index: usize, stage: &splot_parallel::ParallelStage, workspace: Option<&mut CurrentFrameWorkspace<T>>, worker: usize) -> Result<()> => {
+        /// Runs the unit's unclaimed chunks straight into the frame one at a time, so woken helpers can take the others; false while one still runs.
+        fn run_unit_chunks(&self, backend: splot_core::simd::SimdBackend, index: usize, stage: &splot_parallel::ParallelStage, workspace: Option<&mut CurrentFrameWorkspace<T>>, worker: usize) -> Result<bool> => {
             let unit = self.units().get(index).ok_or_else(invalid_inter_tile_scheduling_state)?;
             let (slots, mut workspace) = (index * self.chunk_slots..(index + 1) * self.chunk_slots, workspace);
             for (slot, chunk) in slots.clone().zip(&unit.chunks) {
@@ -189,13 +189,7 @@ impl<T: ReconSample> TileRecon<T> {
                     self.run_chunk(backend, unit, chunk, Some(workspace.as_deref_mut().ok_or_else(invalid_inter_tile_scheduling_state)?), worker)?;
                 }
             }
-            for slot in slots {
-                for spin in 0u32.. {
-                    if stage.is_done(slot) { break; }
-                    if spin < 64 { std::hint::spin_loop(); } else { std::thread::yield_now(); }
-                }
-            }
-            Ok(())
+            Ok(slots.into_iter().all(|slot| stage.is_done(slot)))
         };
         /// Publishes the surfaces of chunks helpers ran and appends their motion; replay derives the motion of the blocks they did not reconstruct.
         fn publish_chunks(&self, index: usize, row: &mut ReconRow, workspace: Option<&mut CurrentFrameWorkspace<T>>, worker: usize) -> Result<()> => {
@@ -228,9 +222,12 @@ impl<T: ReconSample> TileRecon<T> {
             Ok(())
         };
         /// Commits unit `index`; returns whether folding its motion published a band.
-        fn commit_unit(&self, backend: splot_core::simd::SimdBackend, index: usize, stage: &splot_parallel::ParallelStage, parse_progress: &super::ParseProgress, worker: usize) -> Result<(TileCommit<T>, bool)> => {
+        fn commit_unit(&self, backend: splot_core::simd::SimdBackend, index: usize, stage: &splot_parallel::ParallelStage, parse_progress: &super::ParseProgress, worker: usize) -> Result<Option<(TileCommit<T>, bool)>> => {
             let mut commit = take_active_commit(&self.commit)?;
-            self.run_unit_chunks(backend, index, stage, commit.workspace.as_mut(), worker)?;
+            if !self.run_unit_chunks(backend, index, stage, commit.workspace.as_mut(), worker)? {
+                restore_active_commit(&self.commit, commit)?;
+                return Ok(None);
+            }
             let mut ready = self.units().get(index).ok_or_else(invalid_inter_tile_scheduling_state)?.row.write().take().ok_or_else(invalid_inter_tile_scheduling_state)?;
             if index != commit.next { return Err(invalid_inter_tile_scheduling_state()); }
             let context = self.params.context(&self.sequence, &self.core, &self.reference, self.ref_frame_idx.as_slice());
@@ -256,7 +253,7 @@ impl<T: ReconSample> TileRecon<T> {
             let closed_rows = closed_frontier_rows(commit.next, self.unit_count, self.units_per_row, self.frontier_rows);
             if commit.next == self.unit_count && !commit.decoded_any { return Err(no_decoded_block_error()); }
             commit.closed_rows = closed_rows;
-            Ok((commit, published))
+            Ok(Some((commit, published)))
         };
         /// Folds the unit's motion with each block's derived records in its hole of the syntax records, keeping decode order within motion cells.
         fn fold_pixel_motion(&self, row: &mut ReconRow) -> Result<bool> => {
@@ -540,8 +537,10 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
             Ok(ScheduledFrameProgress { filters, handed_rows: 0, output: Some(crate::filters::wienerns_lr::recon::OwnedFilterFinish { setup: filter }) })
         };
         /// Commits unit `index`; returns the frontier rows handed over and whether a motion band published.
-        pub(crate) fn commit(&self, backend: splot_core::simd::SimdBackend, index: usize, stage: &splot_parallel::ParallelStage, worker: usize) -> Result<(usize, bool)> => {
-            let (mut commit, published) = self.recon.commit_unit(backend, index, stage, &self.parse_progress, worker)?;
+        /// Commits unit `index`, or returns `None` when a helper running one of its chunks owes the commit;
+        /// the caller rechecks after releasing the row, as a helper that finished first found it held.
+        pub(crate) fn commit(&self, backend: splot_core::simd::SimdBackend, index: usize, stage: &splot_parallel::ParallelStage, worker: usize) -> Result<Option<(usize, bool)>> => {
+            let Some((mut commit, published)) = self.recon.commit_unit(backend, index, stage, &self.parse_progress, worker)? else { return Ok(None); };
             if commit.closed_rows > commit.handed_rows { self.seal_committed_rows(&mut commit)?; }
             let handed = commit.handed_rows;
             let deferred = commit.closed_rows > handed;
@@ -549,8 +548,8 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
                 return Err(invalid_inter_tile_scheduling_state());
             }
             restore_active_commit(&self.recon.commit, commit)?;
-            if deferred { return Ok((handed.max(self.help_hand_over(&mut self.frontier.lock())?), published)); }
-            Ok((handed, published))
+            if deferred { return Ok(Some((handed.max(self.help_hand_over(&mut self.frontier.lock())?), published))); }
+            Ok(Some((handed, published)))
         };
     }
 }
