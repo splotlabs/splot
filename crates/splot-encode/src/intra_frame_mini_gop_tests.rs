@@ -194,15 +194,39 @@ impl FrameCoder for WaveRecording {
 
 /// Under `reference_layers` the frames that no frame waits for code with the
 /// references of the next mini-GOP, up to a key frame. They keep the block
-/// importances of their own plan, and the encoder drops those of coded frames.
+/// importances of their own plan, and the encoder drops those of coded frames. A
+/// `warp` override ends a wave after each reference.
 #[test]
 fn mini_gops_overlap_and_keep_the_plan_of_waiting_frames() {
+    let expected: [&[u64]; 8] = [
+        &[0],
+        &[8, 4],
+        &[1, 2, 3, 5, 6, 7, 16, 12],
+        &[9, 10, 11, 13, 14, 15, 24, 20],
+        &[17, 18, 19, 21, 22, 23],
+        &[25],
+        &[33, 29],
+        &[26, 27, 28, 30, 31, 32],
+    ];
+    assert_eq!(coded_waves("0"), expected);
+    let warp = coded_waves("1");
+    let expected: [&[u64]; 5] = [&[0], &[8], &[4], &[1, 2, 3, 5, 6, 7], &[16]];
+    assert_eq!(warp[..5], expected, "the warp gate reads each wave");
+}
+
+/// The waves of 34 frames with a key frame at 25.
+fn coded_waves(warp: &str) -> Vec<Vec<u64>> {
     let mut config = config(160, 64, BitDepth::Eight, 8, 160);
     config.keyint = core::num::NonZeroU32::new(25).unwrap();
     config.preset_overrides.extend(
-        [("reference_layers", "1"), ("tpl_delta_q", "100")].map(|(k, v)| (k.into(), v.into())),
+        [
+            ("reference_layers", "1"),
+            ("tpl_delta_q", "100"),
+            ("warp", warp),
+        ]
+        .map(|(k, v)| (k.into(), v.into())),
     );
-    let waves = Arc::default();
+    let waves: Arc<std::sync::Mutex<Vec<Vec<u64>>>> = Arc::default();
     let coder = WaveRecording {
         coder: IntraFrameCoder::new(&config).unwrap(),
         costs: Vec::new(),
@@ -214,15 +238,5 @@ fn mini_gops_overlap_and_keep_the_plan_of_waiting_frames() {
     }
     encoder.flush().unwrap();
     while encoder.receive_packet().unwrap().is_some() {}
-    let expected: [&[u64]; 8] = [
-        &[0],
-        &[8, 4],
-        &[1, 2, 3, 5, 6, 7, 16, 12],
-        &[9, 10, 11, 13, 14, 15, 24, 20],
-        &[17, 18, 19, 21, 22, 23],
-        &[25],
-        &[33, 29],
-        &[26, 27, 28, 30, 31, 32],
-    ];
-    assert_eq!(*waves.lock().unwrap(), expected);
+    waves.lock().unwrap().clone()
 }
