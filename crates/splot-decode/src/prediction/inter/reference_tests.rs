@@ -112,11 +112,11 @@ test_fns! {
             let published = PublishedFrame::of_slot(&slot).unwrap();
             let reference = ReferencePlanes::leaked(HeldFrameSamples::Filtering(published));
             let view = reference.plane_view(PlaneId::Y, 269, OFFSET).unwrap();
-            assert_eq!(((view.width(), view.height()), view.sample(269, 271)), ((272, 272), 11));
+            assert_eq!(((view.width(), view.height()), view.row(269)[271]), ((272, 272), 11));
             if stripe == 0 {
                 assert!(reference.plane_view(PlaneId::Y, 270, OFFSET).is_err());
             } else {
-                assert_eq!(reference.plane_view(PlaneId::Y, ALL_ROWS, OFFSET).unwrap().sample(271, 271), 77);
+                assert_eq!(reference.plane_view(PlaneId::Y, ALL_ROWS, OFFSET).unwrap().row(271)[271], 77);
             }
         }
         assert_eq!(progress.published_luma_rows(), 272);
@@ -131,7 +131,7 @@ test_fns! {
         let cropped = ws.freeze().unwrap();
         let r_crop = ReferencePlanes::settled(&cropped);
         let v_crop = r_crop.plane_view(PlaneId::Y, ALL_ROWS, OFFSET).unwrap();
-        assert_eq!(((v_crop.width(), v_crop.height()), v_crop.sample(0, 0), v_crop.sample(271, 271)), ((272, 272), 31, 201));
+        assert_eq!(((v_crop.width(), v_crop.height()), v_crop.row(0)[0], v_crop.row(271)[271]), ((272, 272), 31, 201));
 
         let settled = settled_frame();
         let (slot, _writer) = published_progress(64);
@@ -140,7 +140,7 @@ test_fns! {
         let sv = ReferencePlanes::settled(&settled).plane_view(PlaneId::Y, 63, OFFSET).expect("settled view");
         let bv = banded.plane_view(PlaneId::Y, 63, OFFSET).expect("admitted read");
         assert_eq!((bv.width(), bv.height()), (sv.width(), sv.height()));
-        for row in 0..64 { for col in 0..sv.width() { assert_eq!(bv.sample(row, col), sv.sample(row, col), "({row}, {col})"); } }
+        for row in 0..64 { for col in 0..sv.width() { assert_eq!(bv.row(row)[col], sv.row(row)[col], "({row}, {col})"); } }
 
         let err = banded.plane_view(PlaneId::Y, 64, OFFSET).expect_err("unpublished row refused");
         assert!(format!("{err}").contains("published"), "unexpected diagnostic: {err}");

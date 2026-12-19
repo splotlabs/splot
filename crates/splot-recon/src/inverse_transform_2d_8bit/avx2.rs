@@ -335,7 +335,7 @@ fn row_pass<const N: usize, const H: usize, const KIND: u8>(
 
 #[inline(never)]
 #[target_feature(enable = "avx2")]
-fn row_pass_direct<const W: usize, const H: usize>(
+fn row_pass_direct<const W: usize, const H: usize, const LEVEL: bool>(
     t: Avx2,
     coeffs: &[i32],
     input: Input,
@@ -352,16 +352,17 @@ fn row_pass_direct<const W: usize, const H: usize>(
             load8(t, row, 0)
         }
     };
+    let level = |v, q| if LEVEL { input.level(v, q) } else { v };
     let (round, kernel) = (Round::new(shift), kernel.as_flattened());
     let (mut mask, mut quant) = (0, input.dc);
     for [a, b, q] in coded_pairs(pairs, rows.len()) {
         mask |= 1 << q;
         let (xa, xb) = (row_at(a), row_at(b));
         let pair = if W == 4 {
-            let x = input.level(_mm256_permute2x128_si256::<0x20>(xa, xb), quant);
+            let x = level(_mm256_permute2x128_si256::<0x20>(xa, xb), quant);
             row4_pairs(t, input.pack(x, x), kernel, round)
         } else {
-            let x = input.pack(input.level(xa, quant), input.level(xb, input.ac));
+            let x = input.pack(level(xa, quant), level(xb, input.ac));
             row8_pairs(t, _mm256_permute4x64_epi64::<0xD8>(x), kernel, round)
         };
         quant = input.ac;
@@ -1280,7 +1281,7 @@ fn rows(
 
 #[inline]
 #[target_feature(enable = "avx2")]
-fn rows_direct(
+fn rows_direct<const LEVEL: bool>(
     t: Avx2,
     shape: &InverseTransformAdd,
     coeffs: &[i32],
@@ -1296,7 +1297,7 @@ fn rows_direct(
             Pass::Fdst4 => &FDST4,
             _ => return 0,
         };
-        return row_pass_direct(t, coeffs, input, kernel, p, out);
+        return row_pass_direct::<_, _, LEVEL>(t, coeffs, input, kernel, p, out);
     }
     let kernel = match shape.passes.0 {
         Pass::Identity8 => &IDENTITY8,
@@ -1307,7 +1308,7 @@ fn rows_direct(
         Pass::Fddt8 => &FDDT8,
         _ => return 0,
     };
-    row_pass_direct(t, coeffs, input, kernel, p, out)
+    row_pass_direct::<_, _, LEVEL>(t, coeffs, input, kernel, p, out)
 }
 
 #[inline]
@@ -1370,8 +1371,10 @@ macro_rules! row_passes {
             denom_shift: 0,
         };
         let input = Input::new($dequant.as_ref().unwrap_or(&unit), $shape.rescale);
-        if w <= 8 {
-            rows_direct($t, $shape, $coeffs, input, $pairs)
+        if w <= 8 && $dequant.is_some() {
+            rows_direct::<true>($t, $shape, $coeffs, input, $pairs)
+        } else if w <= 8 {
+            rows_direct::<false>($t, $shape, $coeffs, input, $pairs)
         } else if $rows8 {
             let (coeff_rows, _) = $coeffs.as_chunks::<8>();
             let rows = Rows8 {

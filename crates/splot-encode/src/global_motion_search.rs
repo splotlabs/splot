@@ -22,7 +22,7 @@ use crate::write::BitWriter;
 use crate::write::global_motion::write_global_param;
 use splot_recon::{
     BitDepth, InterpolationFilter, PlaneSlice, SubpelPredictParams, WarpPredictBlockParams,
-    subpel_predict_block_into_with, warp_predict_block_into_with, warp_shear_is_valid,
+    WarpShear, subpel_predict_block_into_with, warp_predict_block_into_with,
 };
 
 use crate::global_motion::{
@@ -221,9 +221,7 @@ fn block_sad(
 /// The luma SAD of the decoder's block warp with `params` over the cost grid;
 /// `None` for a model whose shear the decoder refuses.
 fn warp_sad(frames: &LumaPair<'_>, params: &[i32; 6]) -> Option<u64> {
-    if !warp_shear_is_valid(*params) {
-        return None;
-    }
+    WarpShear::new(*params)?;
     let backend = crate::simd_backend()?;
     let view = PlaneSlice::from_contiguous(frames.reference, frames.width, frames.height).ok()?;
     let max = i32::from(frames.bit_depth.max_sample());

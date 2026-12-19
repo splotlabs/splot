@@ -150,7 +150,7 @@ pub(crate) fn secondary_inverse_transform_prefix_with(
         }
     }
     Ok(transform_into_with(
-        backend, kernels, &coefs, params, dequant, coded,
+        backend, kernels, &coefs, params, params.w, dequant, coded,
     ))
 }
 
@@ -177,27 +177,18 @@ pub(crate) fn secondary_inverse_transform_quant_with(
     params: &SecondaryInverseTransform,
     dequant: SecondaryOutput<'_>,
 ) -> Result<usize> {
-    let (len, output_params, dst) = match dequant {
-        SecondaryOutput::Full(dst) => (dst.len(), *params, dst),
+    let (len, w, dst) = match dequant {
+        SecondaryOutput::Full(dst) => (dst.len(), params.w, dst),
         SecondaryOutput::Rows8(rows) => {
             if params.w < 16 {
                 return Err(crate::error::param_err("SecondaryTransformInvalidShape"));
             }
-            (
-                params.w.wrapping_mul(params.h),
-                SecondaryInverseTransform { w: 8, ..*params },
-                rows.as_mut_slice(),
-            )
+            (params.w.wrapping_mul(params.h), 8, rows.as_mut_slice())
         }
     };
     let coefs = dequantized_inputs_with(backend, quant, quantizers, params, len)?;
     Ok(transform_into_with(
-        backend,
-        kernels,
-        &coefs,
-        &output_params,
-        dst,
-        0,
+        backend, kernels, &coefs, params, w, dst, 0,
     ))
 }
 
@@ -396,11 +387,11 @@ fn transform_into_with(
     kernels: KernelSelection,
     coefs: &[i32; IST_8X8_HEIGHT],
     params: &SecondaryInverseTransform,
+    w: usize,
     dequant: &mut [i32],
     coded: usize,
 ) -> usize {
     let SecondaryInverseTransform {
-        w,
         h,
         n,
         kernel,

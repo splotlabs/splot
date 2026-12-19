@@ -135,16 +135,16 @@ test_fns! {
         use splot_core::simd::{SimdPolicy, resolve_backend};
         let mut seed = 0xff12_83d7u32;
         for max in [255u16, 1023] {
-            for len in 1..=16 {
+            for (len, num) in (1..=16usize).map(|len| (len, 1 << len.ilog2())) {
                 let rows: [[u16; 16]; 4] = core::array::from_fn(|_| core::array::from_fn(|_| {
                     seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                     (seed >> 16) as u16 & max
                 }));
                 let pair = |arm: usize, i: usize| (rows[2 * arm][i], rows[2 * arm + 1][i]);
                 let mut pairs = TemplatePairs::default();
-                pairs.add_above((len, len), [&rows[0], &rows[1]]).unwrap();
-                pairs.add_left((17 - len, 17 - len), |i| Some(pair(1, i))).unwrap();
-                let expected = oracle_stats([(len, len), (17 - len, 17 - len)], pair);
+                pairs.add_above((len, num), [&rows[0], &rows[1]]).unwrap();
+                pairs.add_left((num, num), |i| Some(pair(1, i))).unwrap();
+                let expected = oracle_stats([(len, num), (num, num)], pair);
                 assert_eq!(pairs.stats(crate::test_support::test_backend()), expected);
                 if let Ok(floor) = resolve_backend(SimdPolicy::Sse2) {
                     assert_eq!(pairs.stats(floor.backend()), expected);
