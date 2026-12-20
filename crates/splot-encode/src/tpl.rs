@@ -111,54 +111,68 @@ pub(crate) struct TplOptions {
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct DpbRefs {
     slots: [Option<(u64, u8)>; 16],
+    external_anchor: Option<u64>,
+    open_loop_key: Option<u64>,
 }
 
 impl DpbRefs {
     pub(crate) fn new(coded_before: Option<u64>) -> Self {
-        let mut slots = [None; 16];
-        if let Some(d) = coded_before {
-            slots[0] = Some((d, 0));
+        Self {
+            slots: [None; 16],
+            external_anchor: coded_before,
+            open_loop_key: None,
         }
-        Self { slots }
     }
 
     pub(crate) fn next_refs(&mut self, frame: &GopFrame) -> [Option<u64>; 4] {
         let display = frame.display_index;
         if frame.frame_type == FrameType::Key && !frame.open_loop {
             self.slots = [None; 16];
+            self.external_anchor = None;
+            self.open_loop_key = None;
+        } else if let Some(k) = self.open_loop_key.filter(|&k| display > k) {
+            for slot in &mut self.slots {
+                if slot.is_some_and(|(d, _)| d < k) {
+                    *slot = None;
+                }
+            }
+            if self.external_anchor.is_some_and(|d| d < k) {
+                self.external_anchor = None;
+            }
+            self.open_loop_key = None;
         }
-        let past = self
+        let candidates = self
             .slots
             .iter()
             .flatten()
-            .filter(|&&(d, _)| d < display)
-            .map(|&(d, _)| d)
+            .copied()
+            .chain(self.external_anchor.map(|d| (d, 0u8)));
+        let past = candidates
+            .clone()
+            .filter(|&(d, _)| d < display)
+            .map(|(d, _)| d)
             .max();
-        let past_lower = self
-            .slots
-            .iter()
-            .flatten()
-            .filter(|&&(d, l)| d < display && Some(d) != past && l <= frame.layer)
-            .map(|&(d, _)| d)
+        let past_lower = candidates
+            .clone()
+            .filter(|&(d, l)| d < display && Some(d) != past && l <= frame.layer)
+            .map(|(d, _)| d)
             .max();
-        let future = self
-            .slots
-            .iter()
-            .flatten()
-            .filter(|&&(d, _)| d > display)
-            .map(|&(d, _)| d)
+        let future = candidates
+            .clone()
+            .filter(|&(d, _)| d > display)
+            .map(|(d, _)| d)
             .min();
-        let future_lower = self
-            .slots
-            .iter()
-            .flatten()
-            .filter(|&&(d, l)| d > display && Some(d) != future && l <= frame.layer)
-            .map(|&(d, _)| d)
+        let future_lower = candidates
+            .filter(|&(d, l)| d > display && Some(d) != future && l <= frame.layer)
+            .map(|(d, _)| d)
             .min();
 
         if frame.frame_type == FrameType::Key && !frame.open_loop {
             self.slots[0] = Some((display, 0));
         } else {
+            if frame.frame_type == FrameType::Key && frame.open_loop {
+                self.open_loop_key = Some(display);
+            }
             for slot in 0..16 {
                 if (frame.refresh_frame_flags & (1 << slot)) != 0 {
                     self.slots[slot] = Some((display, frame.layer));
@@ -894,5 +908,53 @@ mod tests {
             .collect();
         let f2 = g8.iter().find(|f| f.display_index == 2).unwrap();
         assert_eq!(f2.refresh_frame_flags, 0);
+    }
+
+    #[test]
+    fn external_anchor_survives_slot_zero_refresh() {
+        let mut planner = GopPlanner::new(NonZeroU32::new(100).unwrap(), 16);
+        let _ = planner.plan(1).unwrap();
+        let _ = planner.plan(16).unwrap();
+        let plan: Vec<GopFrame> = planner
+            .plan(16)
+            .unwrap()
+            .into_iter()
+            .filter_map(|s| match s {
+                GopStep::Code(f) => Some(f),
+                GopStep::ShowExisting { .. } => None,
+            })
+            .collect();
+        let mut dpb = DpbRefs::new(Some(16));
+        let mut refs_24 = [None; 4];
+        for f in &plan {
+            let r = dpb.next_refs(f);
+            if f.display_index == 24 {
+                refs_24 = r;
+            }
+        }
+        assert_eq!(refs_24[0], Some(16));
+        assert_eq!(refs_24[2], Some(32));
+    }
+
+    #[test]
+    fn open_loop_key_keeps_pre_key_refs_for_leading_frames_and_clears_after() {
+        let mut dpb = DpbRefs::new(Some(8));
+        let base = crate::gop::plan(0, NonZeroU32::new(100).unwrap());
+        let frame = |display_index, frame_type, open_loop, layer, refresh_frame_flags| GopFrame {
+            frame_index: display_index,
+            display_index,
+            frame_type,
+            open_loop,
+            layer,
+            refresh_frame_flags,
+            ..base
+        };
+        let _ = dpb.next_refs(&frame(16, FrameType::Key, true, 0, 1));
+        let leading = dpb.next_refs(&frame(12, FrameType::Inter, false, 1, 2));
+        assert_eq!(leading[0], Some(8));
+        assert_eq!(leading[2], Some(16));
+        let post_key = dpb.next_refs(&frame(20, FrameType::Inter, false, 0, 4));
+        assert_eq!(post_key[0], Some(16));
+        assert_eq!(post_key[1], None);
     }
 }

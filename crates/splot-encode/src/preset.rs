@@ -1150,7 +1150,7 @@ impl PresetParams {
     /// modes. Higher layers cannot replace lower ones, so size 13 can need
     /// more slots than 14. Restricted switches add a layer-0 plan under
     /// repacking. See `accepted_slot_counts_cover_short_and_full_plans`.
-    fn required_slots(&self, size: u8) -> u8 {
+    pub(crate) fn required_slots(&self, size: u8) -> u8 {
         let pinned = u8::from(self.switch_type == 1);
         if self.max_tlayer_id == 0 || size == 1 {
             return 1 + size.ilog2() as u8 + pinned;

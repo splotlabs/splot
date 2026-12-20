@@ -416,3 +416,21 @@ fn avm_decodes_dynamic_mini_gop_and_pyramid_qp_like_splot() {
         }
     }
 }
+
+#[test]
+fn tpl_pyramid_respects_eight_slot_limit_with_implicit_output_and_temporal_layers() {
+    let mut cfg = config(160, 64, BitDepth::Eight, 6, 140);
+    cfg.keyint = core::num::NonZeroU32::new(40).unwrap();
+    cfg.preset_overrides.extend(
+        [
+            ("mini_gop_size", "8"),
+            ("num_ref_frames", "8"),
+            ("implicit_output", "true"),
+            ("max_tlayer_id", "3"),
+            ("tpl_pyramid", "1"),
+        ]
+        .map(|(k, v)| (k.into(), v.into())),
+    );
+    let (units, recon, _) = pyramid_stream(cfg, 1, 26, 1, &pan_frame);
+    assert_same_samples(&decode(&units.concat()), &recon, "8slot_implicit_tlayer3");
+}

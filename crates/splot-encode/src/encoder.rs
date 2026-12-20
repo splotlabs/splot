@@ -1623,7 +1623,25 @@ impl Encoder {
 
 /// The coding-order planner of `config` with the preset `params`.
 pub(crate) fn gop_planner(config: &Config, params: &PresetParams) -> Result<GopPlanner> {
-    gop_planner_with_pyramid(config, params, 0)
+    gop_planner_with_pyramid(config, params, params.tpl_pyramid)
+}
+
+fn can_expand_mini_gop(
+    config: &Config,
+    params: &PresetParams,
+    base_mini_gop: u8,
+    tpl_pyramid: u8,
+) -> bool {
+    if tpl_pyramid == 0
+        || base_mini_gop <= 2
+        || config.embedded_layers > 1
+        || params.intra_only != 0
+        || params.ref_slots() < 6
+    {
+        return false;
+    }
+    let expanded = base_mini_gop.max(16);
+    (base_mini_gop..=expanded).all(|s| params.ref_slots() >= params.required_slots(s))
 }
 
 fn gop_planner_with_pyramid(
@@ -1641,11 +1659,7 @@ fn gop_planner_with_pyramid(
             _ => params.mini_gop_size,
         }
     };
-    let adapt_gop = tpl_pyramid > 0
-        && base_mini_gop > 2
-        && config.embedded_layers <= 1
-        && params.ref_slots() >= 6
-        && params.intra_only == 0;
+    let adapt_gop = can_expand_mini_gop(config, params, base_mini_gop, tpl_pyramid);
     let mini_gop_size = if adapt_gop {
         base_mini_gop.max(16)
     } else {
@@ -1723,12 +1737,11 @@ fn lookahead_frames(
         2 * usize::from(params.mini_gop_size)
     };
     let mut frames = overlap.max(usize::from(params.lookahead_frames));
-    if tpl_pyramid > 0
-        && params.mini_gop_size > 2
-        && config.embedded_layers <= 1
-        && params.ref_slots() >= 6
-        && params.intra_only == 0
-    {
+    let base_mini_gop = match config.rate_control {
+        RateControlMode::Vbr { .. } | RateControlMode::Cbr { .. } => params.bitrate_mini_gop_size,
+        _ => params.mini_gop_size,
+    };
+    if can_expand_mini_gop(config, params, base_mini_gop, tpl_pyramid) {
         frames = frames.max(if overlaps(config, params, custom_rate_control) {
             32
         } else {
