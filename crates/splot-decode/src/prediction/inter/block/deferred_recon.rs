@@ -26,7 +26,7 @@ use super::resolve::{
 };
 use super::tip::{self, TipReconstructScratch};
 use crate::Result;
-use crate::bitstream::tile_payload::{FrameQuantizerSnapshot, TileBlockDecodedState};
+use crate::bitstream::tile_payload::TileBlockDecodedState;
 #[cfg(feature = "block-evidence")]
 use crate::block_evidence::{
     BlockCompoundBlend, BlockEvidenceTree, BlockInterMode, BlockInterMotion, BlockInterPrediction,
@@ -77,7 +77,6 @@ inter_structs! {
         pub(super) temporal_context: &'a TemporalMvContext, pub(super) sequence: &'a SequenceHeader,
         pub(super) core: &'a FrameHeaderCore, pub(super) luma_use_tcq: bool,
         pub(super) residual_use_ddt: bool, pub(super) bit_depth: BitDepth,
-        pub(super) quantizer: &'a FrameQuantizerSnapshot,
         pub(super) tip: core::cell::OnceCell<tip::TipFramePlan>,
     }
 }
@@ -90,12 +89,10 @@ impl<'a, T: ReconSample> ReconShared<'a, T> {
             reference: &'a InterReferenceState<T>, (ref_frame_idx, ref_facts): (&'a [u32], &'a FrameRefFacts),
             sequence: &'a SequenceHeader, core: &'a FrameHeaderCore,
             luma_use_tcq: bool, residual_use_ddt: bool, bit_depth: BitDepth,
-            quantizer: &'a FrameQuantizerSnapshot,
         ) -> Self => Self {
             tile_offset, reference, ref_frame_idx, ref_facts,
             held: super::super::hold_row_references(reference, (ref_frame_idx, ref_facts), |_| true),
             temporal_context, sequence, core, luma_use_tcq, residual_use_ddt, bit_depth,
-            quantizer,
             tip: core::cell::OnceCell::new(),
         };
         fn tip(&self, info: DecodedFrameInfo) -> Result<&tip::TipFramePlan> => {

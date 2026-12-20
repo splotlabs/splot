@@ -686,8 +686,8 @@ inter_fns! {
     #[expect(clippy::too_many_arguments)]
     pub(in crate::prediction::inter) fn add_inter_residual_to_workspace_with[T: ReconSample](
         backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>,
-        scratch: &mut ResidualScratch, quantizer: &mut QuantizerContext,
-        residual: &InterResidual, residual_blocks: &[InterResidualBlock], residual_coeffs: &[i32],
+        scratch: &mut ResidualScratch, quantizer: &mut QuantizerContext, residual: &InterResidual,
+        residual_blocks: &[InterResidualBlock], residual_coeffs: &[i32],
         qindex: u32, luma_use_tcq: bool, use_ddt: bool, bit_depth: BitDepth,
     ) -> Result<()> => {
         let blocks = residual.blocks(residual_blocks).ok_or(DecodeHeaderStateError::InvalidInterResidualReconstruction)?;

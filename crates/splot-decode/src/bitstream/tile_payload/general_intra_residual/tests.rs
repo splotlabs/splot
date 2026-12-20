@@ -101,8 +101,10 @@ fn rec<T: splot_recon::ReconSample>(
     crate::test_support::with_auto_backend!(be => {
         ws.write_rect_block_with(be, plane_id, 0, 0, size, pred)?;
         let sink = &mut splot_recon::CurrentFrameSurface::Frame(&mut ws);
-        let mut q = QuantizerContext::from_tls();
-        with_residual_scratch(|sc| add_coeff_block_residual_with(be, sink, sc, &mut q, blk, &target))
+        let mut quantizer = super::QuantizerContext::from_tls();
+        with_residual_scratch(|sc| {
+            add_coeff_block_residual_with(be, sink, sc, &mut quantizer, blk, &target)
+        })
     })?;
     let rect = splot_recon::PlaneRect::new(0, 0, w, h)?;
     Ok(ws

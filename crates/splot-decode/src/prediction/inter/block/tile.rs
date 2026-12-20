@@ -198,9 +198,9 @@ impl TileWalkParams {
 
 impl<'a, T: ReconSample> TileDecodeContext<'a, T> {
     inter_fns! {
-        fn recon(&self, tile_offset: ByteOffset, temporal: &'a TemporalMvContext, quantizer: &'a crate::bitstream::tile_payload::FrameQuantizerSnapshot) -> deferred_recon::ReconShared<'a, T> => deferred_recon::ReconShared::new(
+        fn recon(&self, tile_offset: ByteOffset, temporal: &'a TemporalMvContext) -> deferred_recon::ReconShared<'a, T> => deferred_recon::ReconShared::new(
             tile_offset, temporal, self.reference, (self.ref_frame_idx, &self.params.ref_facts),
-            self.sequence, self.core, self.params.luma_use_tcq, self.params.residual_use_ddt, self.params.bit_depth, quantizer,
+            self.sequence, self.core, self.params.luma_use_tcq, self.params.residual_use_ddt, self.params.bit_depth,
         );
         fn parse(&self) -> TileParseContext<'a> =>
             self.params.parse_context(self.sequence, self.core, super::super::previous_segment_handle(self.core, self.reference));
@@ -798,23 +798,20 @@ inter_fns! {
         };
         luma.checked_add(chroma).ok_or_else(|| DecodeHeaderStateError::InvalidBlockGeometry.into())
     };
-    #[expect(clippy::too_many_arguments)]
     fn precompute_recon_row[T: ReconSample](
         backend: splot_core::simd::SimdBackend, ready: &mut ScheduledRow<T>, tile_offset: ByteOffset,
         (scratch, motion_blocks): (&mut deferred_recon::InterReconScratch<T>, &mut Vec<TemporalMotionBlock>),
         block_decoded: &TileBlockDecodedState, temporal: &TemporalMvContext, context: &TileDecodeContext<'_, T>,
-        quantizer: &crate::bitstream::tile_payload::FrameQuantizerSnapshot,
     ) => {
         let Some(rect) = ready.surface.as_mut() else { return; };
         let ReconRow { superblock, residual_coeffs, entries, slots, residual_blocks, precompute_error, .. } = &mut ready.row;
         let Some(superblock) = superblock.as_mut() else { return; };
         let surface = &mut CurrentFrameSurface::OwnedRect(rect);
         let info = surface.info();
-        let shared = context.recon(tile_offset, temporal, quantizer);
+        let shared = context.recon(tile_offset, temporal);
         let TileWalkParams { sb_h4, record_motion, .. } = *context.params;
         let entry_start = superblock.entries.start;
         let Some(entries) = entries.get_mut(superblock.entries.clone()) else { return; };
-        scratch.general_intra_mut().residual.quantizer.install_snapshot(quantizer);
         let mut skipped_any = false;
         for (offset, entry) in entries.iter_mut().enumerate() {
             let Some((resolved, placement)) = entry.inter(slots) else {
@@ -919,6 +916,7 @@ inter_fns! {
         let (mut decoded_any, single_tile) = (false, plan.work_units().len() == 1);
         let mut block_decoded = TileBlockDecodedState::default();
         let quantizer = crate::bitstream::tile_payload::FrameQuantizerSnapshot::capture();
+        scratch.ordered.general_intra_mut().residual.quantizer.install_snapshot(&quantizer);
         let references = reference.pixel_reference_gate(super::super::named_pixel_reference_slots(core));
         scratch.row_buffers.reserve_unit(superblock_coefficient_capacity(sb_h4, sequence.general.chroma_format_idc)?)?;
         for index in 0..plan.work_units().len() {
@@ -943,7 +941,7 @@ inter_fns! {
             resolve.reset_for_tile(sequence, core, tile_mi_rows.clone(), tile_mi_cols.clone(), sb_h4);
             references.wait()?;
             let temporal_view = temporal_context.view();
-            let shared = context.recon(tile_offset, temporal_context, &quantizer);
+            let shared = context.recon(tile_offset, temporal_context);
             let (row, superblocks, temporal, ordered) = (&mut scratch.row_buffers, &mut scratch.superblocks, &mut scratch.temporal, &mut scratch.ordered);
             superblocks.clear(); temporal.clear();
             let (mut parsed, mut reached_last) = (0, false);

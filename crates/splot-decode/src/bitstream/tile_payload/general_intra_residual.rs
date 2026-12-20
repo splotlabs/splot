@@ -312,6 +312,12 @@ impl QuantizerContext {
         self.frame_bound = false;
     }
 
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn refresh_unbound(&mut self) {
+        self.refresh_from_tls();
+    }
+
     #[inline]
     pub(crate) fn install_snapshot(&mut self, snapshot: &FrameQuantizerSnapshot) {
         if self.deltas != snapshot.deltas {
@@ -394,13 +400,13 @@ impl QuantizerContext {
             Ordering::Greater => 1,
             Ordering::Equal => 0,
         };
-        let user = (tw <= 8 && th <= 8)
-            .then(|| {
-                self.user_qm
-                    .as_ref()
-                    .and_then(|u| u[seg_level].as_ref()?.transforms[transform][pi].clone())
-            })
-            .flatten();
+        let user = if tw <= 8 && th <= 8 {
+            self.user_qm
+                .as_ref()
+                .and_then(|u| u[seg_level].as_ref()?.transforms[transform][pi].clone())
+        } else {
+            None
+        };
         Some(QmDequant {
             seg_level,
             plane_is_chroma: pi != 0,
@@ -1018,26 +1024,35 @@ fn decode_nonzero_plane_coeffs(
     let mask = usize::from(!scan_order) * (usize::from(tx.width) - 1);
     let stored = |len: usize| start_idx + ((len + mask) & !mask);
     let tx_class = splot_recon::tx_class(plane_tx_type);
+    let extent = if scan_order {
+        eob
+    } else {
+        scan_extent(tx_class, tx, eob)
+    };
+    let new_len = if use_fsc {
+        start_idx + coeff_count
+    } else {
+        stored(extent)
+    };
+    resize_zero_arena(arena, new_len, 512, "coefficient arena")?;
     #[cfg(feature = "block-evidence")]
     let coding;
     if use_fsc {
-        if let Err(err) = decode_fsc_transform_block(
-            context, cdfs, symbols, &start, lines, arena, start_idx, mask,
-        ) {
-            arena.truncate(start_idx);
-            return Err(err);
-        }
+        let qend = decode_fsc_transform_block(
+            context,
+            cdfs,
+            symbols,
+            &start,
+            lines,
+            &mut arena[start_idx..],
+        );
+        arena.truncate(stored(qend.as_ref().map_or(0, |&end| end)));
+        qend?;
         #[cfg(feature = "block-evidence")]
         {
             coding = CoefficientCoding::ForwardSkip;
         }
     } else {
-        let extent = if scan_order {
-            eob
-        } else {
-            scan_extent(tx_class, tx, eob)
-        };
-        resize_zero_arena(arena, stored(extent), 512, "coefficient arena")?;
         let ord = decode_ordinary_transform_block(
             context,
             cdfs,

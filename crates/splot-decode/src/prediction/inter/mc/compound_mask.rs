@@ -29,6 +29,16 @@ mc_structs! {
     }
 }
 
+impl Scratch {
+    pub(super) const fn new() -> Self {
+        Self {
+            preds: [Vec::new(), Vec::new()],
+            wide: [Vec::new(), Vec::new()],
+            mask: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Preds<'a> {
     Narrow([&'a [i16]; 2]),

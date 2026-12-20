@@ -27,7 +27,6 @@ inter_fns! {
         let superblocks = if sync_superblocks.is_empty() { superblock.as_slice() } else { sync_superblocks };
         if !superblocks.is_empty() {
             let workspace = workspace.ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
-            scratch.general_intra_mut().residual.quantizer.install_snapshot(shared.quantizer);
             for sb in superblocks {
                 let sb_entries = entries.get(sb.entries.clone()).ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
                 let last_reader = sb_entries.iter().rposition(|e| {

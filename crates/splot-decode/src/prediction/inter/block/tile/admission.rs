@@ -144,6 +144,7 @@ impl<T: ReconSample> TileRecon<T> {
             if ready.rows.len() != batch.range.len() || batch.bounds.get().is_none() { return Err(invalid_inter_tile_scheduling_state()); }
             let context = self.params.context(&self.sequence, &self.core, &self.reference, self.ref_frame_idx.as_slice());
             self.workers.with_scratch(worker, |scratch| {
+                scratch.general_intra_mut().residual.quantizer.install_snapshot(&self.quantizer);
                 for row in &mut ready.rows {
                     if commit.next() == index { break; }
                     if row.row.slots.is_empty() { continue; }
@@ -152,7 +153,7 @@ impl<T: ReconSample> TileRecon<T> {
                     row.surface = self.workers.take_surface(self.info, self.kernels, rect).ok();
                     let tile = self.geometry.tiles.get(row.row.tile).ok_or_else(invalid_inter_tile_scheduling_state)?;
                     let start = ready.temporal.len();
-                    precompute_recon_row(backend, row, tile.tile_offset, (scratch, &mut ready.temporal), &self.prepass_block_decoded, &self.temporal, &context, &self.quantizer);
+                    precompute_recon_row(backend, row, tile.tile_offset, (scratch, &mut ready.temporal), &self.prepass_block_decoded, &self.temporal, &context);
                     row.temporal = start..ready.temporal.len();
                 }
                 Ok::<_, crate::DecodeError>(())
@@ -166,6 +167,7 @@ impl<T: ReconSample> TileRecon<T> {
             let mut batch = core::mem::take(&mut *slot.rows.lock());
             if batch.rows.len() != slot.range.len() || slot.range.start != commit.next { return Err(invalid_inter_tile_scheduling_state()); }
             let context = self.params.context(&self.sequence, &self.core, &self.reference, self.ref_frame_idx.as_slice());
+            commit.ordered.general_intra_mut().residual.quantizer.install_snapshot(&self.quantizer);
             let trailing_unit = self.unit_count - 1;
             for mut ready in batch.rows.drain(..) {
                 let tile = self.geometry.tiles.get(ready.row.tile).ok_or_else(invalid_inter_tile_scheduling_state)?;
@@ -181,7 +183,7 @@ impl<T: ReconSample> TileRecon<T> {
                     }
                     self.workers.give_surface(surface);
                 }
-                let shared = context.recon(tile.tile_offset, &self.temporal, &self.quantizer);
+                let shared = context.recon(tile.tile_offset, &self.temporal);
                 let row = &mut ready.row;
                 let start = batch.temporal.len();
                 pixel_commit::replay_recon_row(
@@ -744,8 +746,7 @@ mod tests {
             let temporal = super::TemporalMvContext::empty();
             let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)?.backend();
             let (mut scratch, mut block_decoded, mut exp_ord, mut dec_any) = (super::deferred_recon::InterReconScratch::<u8>::default(), super::TileBlockDecodedState::default(), 0, true);
-            let quantizer = crate::bitstream::tile_payload::FrameQuantizerSnapshot::capture();
-            let shared = super::deferred_recon::ReconShared::new(splot_core::span::ByteOffset::new(0), &temporal, &empty_ref, (&[], &ref_facts), &sequence, &core, false, false, splot_recon::BitDepth::Eight, &quantizer);
+            let shared = super::deferred_recon::ReconShared::new(splot_core::span::ByteOffset::new(0), &temporal, &empty_ref, (&[], &ref_facts), &sequence, &core, false, false, splot_recon::BitDepth::Eight);
             assert!(super::pixel_commit::replay_recon_row(backend, &mut super::ReconRow::default(), &[], &mut Vec::new(), &mut exp_ord, &mut dec_any, true, &mut scratch, None, &mut block_decoded, &shared).is_ok() && exp_ord == 1);
             let mut nonempty = super::ReconRow { ordinal: 1, superblock: Some(super::ReconSuperblock { origin: [0, 0], entries: 0..0, allow_extra_ibc_range: false, bru_inactive: false }), ..Default::default() };
             let res = super::pixel_commit::replay_recon_row(backend, &mut nonempty, &[], &mut Vec::new(), &mut exp_ord, &mut dec_any, true, &mut scratch, None, &mut block_decoded, &shared);

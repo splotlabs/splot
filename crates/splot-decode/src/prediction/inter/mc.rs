@@ -176,6 +176,18 @@ mc_fns! {
 }
 
 mc_fns! {
+    pub(crate) fn with_mc_scratch[R](f: impl FnOnce(&mut McScratch) -> R) -> R => {
+        thread_local! {
+            static BOUNDARY_MC_SCRATCH: std::cell::Cell<McScratch> = const { std::cell::Cell::new(McScratch { compound_predictions: [Vec::new(), Vec::new()], samples: (Vec::new(), Vec::new()), mask: compound_mask::Scratch::new() }) };
+        }
+        BOUNDARY_MC_SCRATCH.with(|slot| {
+            let mut scratch = slot.take();
+            let res = f(&mut scratch);
+            slot.set(scratch);
+            res
+        })
+    };
+
     pub(crate) fn predict_compound_block[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, offset: ByteOffset, mc: &mut McScratch) -> Result<()> => {
         if compound_average::predict_translational_direct(backend, sink, block, offset, &mut mc.compound_predictions[0])? { return Ok(()); }
         predict_compound_into(backend, sink, block, offset, mc)
@@ -185,7 +197,7 @@ mc_fns! {
     pub(crate) fn motion_compensate_single_block_into[T: ReconSample](
         backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, reference: ReferenceSamples<'_, T>,
         rect: McBlockRect, mv: MotionVector, interp: InterpolationFilter, has_chroma: bool, offset: ByteOffset,
-    ) -> Result<()> => motion_compensate_single_block_with_scratch(backend, sink, reference, rect, mv, interp, has_chroma, offset, &mut McScratch::default());
+    ) -> Result<()> => with_mc_scratch(|mc| motion_compensate_single_block_with_scratch(backend, sink, reference, rect, mv, interp, has_chroma, offset, mc));
 
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn motion_compensate_single_block_with_scratch[T: ReconSample](
@@ -393,12 +405,22 @@ mc_fns! {
     #[expect(clippy::too_many_arguments)]
     fn predict_compound_average_into[T: ReconSample](
         backend: SimdBackend, [first, second]: [&PlaneSlice<'_, T>; 2], params: &[SubpelPredictParams; 2],
-        cwp_weight: i16, pred0_scratch: Pred0Scratch<'_>, mut intermediate_scratch: Option<&mut [i16]>,
+        cwp_weight: i16, pred0_scratch: Pred0Scratch<'_>, intermediate_scratch: Option<&mut [i16]>,
         output: &mut [T], output_stride: usize,
     ) -> splot_recon::Result<()> => {
         if subpel_predict_block_compound_average_fast_validated_strided_into_with(
             backend, first, &params[0], second, &params[1], cwp_weight, output, output_stride,
         )? { return Ok(()); }
+        predict_compound_average_slow(backend, [first, second], params, cwp_weight, pred0_scratch, intermediate_scratch, output, output_stride)
+    };
+
+    #[inline(never)]
+    #[expect(clippy::too_many_arguments)]
+    fn predict_compound_average_slow[T: ReconSample](
+        backend: SimdBackend, [first, second]: [&PlaneSlice<'_, T>; 2], params: &[SubpelPredictParams; 2],
+        cwp_weight: i16, pred0_scratch: Pred0Scratch<'_>, mut intermediate_scratch: Option<&mut [i16]>,
+        output: &mut [T], output_stride: usize,
+    ) -> splot_recon::Result<()> => {
         let n = params[0].w.checked_mul(params[0].h).ok_or(ReconError::ArithmeticOverflow { context: "compound prediction sample count" })?;
         let pred0 = match pred0_scratch {
             Pred0Scratch::Vec(buf) => grown(buf, n),

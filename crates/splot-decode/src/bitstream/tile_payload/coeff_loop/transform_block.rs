@@ -329,18 +329,6 @@ fn run<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
         TransformClass::Vertical,
     ][CLASS];
     let scan = grid_scan(tx_class, tx, input.start.eob_read())?;
-    let eob = scan.len();
-    let needed = if LUMA && input.scan_order {
-        eob
-    } else {
-        scan_extent(tx_class, tx, eob)
-    };
-    let Some(quant) = quant.get_mut(..needed) else {
-        return Err(E::QuantLength {
-            expected: needed,
-            actual: quant.len(),
-        });
-    };
     let lines = input.lines;
     let (above_dc, left_dc, levels, nonzero) = state.dc_lines_and_levels(input.plane)?;
     let block = Block {
@@ -494,6 +482,7 @@ impl LevelPass<'_, '_> {
         }
     }
 
+    #[inline]
     fn add_eob_range<const CLASS: usize, const LUMA: bool, const LF: bool>(
         &mut self,
         rows: &mut CoeffLevelRows<'_>,
@@ -870,8 +859,10 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
             mag
         } as i32;
         let output = if scan_order { scan_index } else { pos };
-        quant[output] = if sign { -magnitude } else { magnitude };
-        end = end.max(output + 1);
+        if let Some(slot) = quant.get_mut(output) {
+            *slot = if sign { -magnitude } else { magnitude };
+            end = end.max(output + 1);
+        }
     }
     symbols.end_bypass_run(run);
     let mut quant_state = quant_state.with_cul_level(level_sum);
@@ -901,8 +892,10 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
         quant_state.set_dc_sign(sign);
         quant_state.add_level(dc_quant);
         let mag = quant_state.quant_magnitude(index, dc_quant, facts.dc_q0)? as i32;
-        quant[dc_output] = if sign { -mag } else { mag };
-        end = end.max(dc_output + 1);
+        if let Some(slot) = quant.get_mut(dc_output) {
+            *slot = if sign { -mag } else { mag };
+            end = end.max(dc_output + 1);
+        }
     } else if facts.is_hidden {
         let index = eob - 1;
         let entry = CoeffScanEntry::new(0, pos, pos >> wl, pos & col_mask);
@@ -919,9 +912,11 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
         let read = read_quant.read_one(symbols, index, pos, level, max_level)?;
         quant_state.set_tcq_q0(facts.dc_q0);
         let signed_quant = quant_state.apply_entry(index, entry, sign, read)?;
-        quant[dc_output] = signed_quant;
-        if signed_quant != 0 {
-            end = end.max(dc_output + 1);
+        if let Some(slot) = quant.get_mut(dc_output) {
+            *slot = signed_quant;
+            if signed_quant != 0 {
+                end = end.max(dc_output + 1);
+            }
         }
     }
     Ok(BlockSummary {

@@ -12,7 +12,7 @@ use super::super::cdf::coeff_context::coeff_base_bob_ctx;
 use super::super::coeff_state::{
     CoeffBlockLines, CoeffLevelWords, CoeffNonzeroList, LEVEL_STRIDE, TileCoeffContextState,
 };
-use super::super::general_intra_residual::{GeneralIntraResidualError, resize_zero_arena};
+use super::super::general_intra_residual::GeneralIntraResidualError;
 use super::quant_state::{
     CoeffQuantStateAccumulator, CoeffQuantStateConfig, NonZeroCoeffQuantState,
 };
@@ -24,16 +24,13 @@ const FSC_MAX_LEVEL: u32 = NUM_BASE_LEVELS + COEFF_BASE_RANGE + 1;
 const POSITIVE_SHIFT: u32 = 26;
 const NEGATIVE_SHIFT: u32 = 29;
 
-#[expect(clippy::too_many_arguments)]
 pub(crate) fn decode_fsc_transform_block(
     state: &mut TileCoeffContextState,
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
     start: &NonZeroCoeffBlockStart,
     lines: &CoeffBlockLines,
-    arena: &mut Vec<i32>,
-    start_idx: usize,
-    mask: usize,
+    quant: &mut [i32],
 ) -> Result<usize, GeneralIntraResidualError> {
     let seg_eob = start.coeff_count();
     let scan = grid_scan(TransformClass::TwoD, start.tx(), seg_eob)?;
@@ -49,14 +46,7 @@ pub(crate) fn decode_fsc_transform_block(
         size_ctx: usize::from(start.tx().size_ctx).min(2),
     };
     let mut nonzero_len = 0;
-    let result = block.decode_levels(
-        cdfs,
-        symbols,
-        (levels, nonzero, &mut nonzero_len),
-        arena,
-        start_idx,
-        mask,
-    );
+    let result = block.decode_levels(cdfs, symbols, (levels, nonzero, &mut nonzero_len), quant);
     for &entry in nonzero.get(..nonzero_len).unwrap_or_default() {
         levels[entry_grid(entry) + LEVEL_STRIDE + 1] = 0;
     }
@@ -90,9 +80,7 @@ impl Block<'_> {
         cdfs: &mut TileCdfSubset,
         symbols: &mut SymbolDecoder<'_>,
         (levels, nonzero, nonzero_len): (&mut CoeffLevelWords, &mut CoeffNonzeroList, &mut usize),
-        arena: &mut Vec<i32>,
-        start_idx: usize,
-        mask: usize,
+        quant: &mut [i32],
     ) -> Result<(usize, NonZeroCoeffQuantState), GeneralIntraResidualError> {
         let rows = cdfs.coeff_rows_mut();
         let bob_ctx = coeff_base_bob_ctx(self.bob, self.seg_eob);
@@ -143,10 +131,7 @@ impl Block<'_> {
             lossless: false,
         });
         let nz = nonzero.get(..*nonzero_len).unwrap_or_default();
-        let end = nz.iter().fold(0usize, |m, &e| m.max(entry_pos(e) + 1));
-        let stored_end = start_idx + ((end + mask) & !mask);
-        resize_zero_arena(arena, stored_end, 512, "coefficient arena")?;
-        let quant = &mut arena[start_idx..start_idx + end];
+        let mut end = entry_pos(self.entries[0]) + 1;
         let mut level_sum = 0u32;
         for &entry in nz {
             let grid = entry_grid(entry);
@@ -174,6 +159,7 @@ impl Block<'_> {
             let sign = symbols.read_trusted(row_at(signs, ctx)) != 0;
             levels[at] = word | 1 << if sign { NEGATIVE_SHIFT } else { POSITIVE_SHIFT };
             let pos = entry_pos(entry);
+            end = end.max(pos + 1);
             let magnitude = if level < FSC_MAX_LEVEL {
                 level
             } else {
@@ -186,7 +172,9 @@ impl Block<'_> {
             }
             level_sum += magnitude;
             let mag = magnitude as i32;
-            quant[pos] = if sign { -mag } else { mag };
+            if let Some(slot) = quant.get_mut(pos) {
+                *slot = if sign { -mag } else { mag };
+            }
         }
         Ok((
             end,

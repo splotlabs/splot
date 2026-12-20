@@ -41,10 +41,10 @@ pub fn reconstruct_cctx_pair_with<T: ReconSample>(
     use_ddt: bool,
     bd: BitDepth,
 ) -> Result<[Vec<T>; 2], GeneralIntraResidualError> {
-    let mut quantizer = QuantizerContext::from_tls();
-    let setups = setup_cctx_pair(&mut quantizer, blocks, log2_size, (qindex, use_ddt, bd));
     let mut outs = preds.map(|pred| vec![T::default(); pred.len()]);
+    let mut quantizer = super::QuantizerContext::from_tls();
     with_residual_scratch(|sc| {
+        let setups = setup_cctx_pair(&mut quantizer, blocks, log2_size, (qindex, use_ddt, bd));
         let dequants = dequantize_cctx_pair(
             backend,
             blocks,
@@ -77,7 +77,7 @@ pub(crate) fn add_cctx_pair_residual_in_place_with<T: ReconSample>(
     backend: SimdBackend,
     surface: &mut CurrentFrameSurface<'_, '_, T>,
     sc: &mut super::ResidualScratch,
-    quantizer: &mut QuantizerContext,
+    quantizer: &mut super::QuantizerContext,
     blocks: [CoeffBlock<'_>; 2],
     (x, y, size): (usize, usize, IntraRectBlockSize),
     qindex: u32,

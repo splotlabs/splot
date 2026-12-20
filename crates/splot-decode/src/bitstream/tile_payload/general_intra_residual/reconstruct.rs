@@ -130,7 +130,7 @@ pub(crate) fn add_coeff_block_residual_with<T: ReconSample>(
     backend: SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
     sc: &mut ResidualScratch,
-    quantizer: &mut QuantizerContext,
+    quantizer: &mut super::QuantizerContext,
     block: CoeffBlock<'_>,
     target: &BlockTarget,
 ) -> Res<()> {
@@ -191,7 +191,7 @@ fn add_buffered_residual<T: ReconSample>(
     backend: SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
     sc: &mut ResidualScratch,
-    quantizer: &mut QuantizerContext,
+    quantizer: &mut super::QuantizerContext,
     block: CoeffBlock<'_>,
     target: &BlockTarget,
     #[cfg(feature = "block-evidence")] capture: bool,
