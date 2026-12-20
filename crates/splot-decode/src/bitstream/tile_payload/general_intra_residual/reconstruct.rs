@@ -292,7 +292,7 @@ fn add_secondary_residual<T: ReconSample>(
         kernels,
         (quantizers, sec),
         quant,
-        &mut sc.dequant[..size.sample_count()],
+        &mut sc.dequant[..size.width().min(32) * size.height().min(32)],
         dst,
         &mut sc.transform,
     )?)
@@ -309,7 +309,7 @@ fn fused_transform(
     let tx = block.plane_tx_type();
     let fused =
         InverseTransformAdd::new(tx, bs.log2_width().into(), bs.log2_height().into(), use_ddt)?;
-    let (w, h) = (bs.width(), bs.height());
+    let (w, h) = (bs.width().min(32), bs.height().min(32));
     (block.dense_len() == w * h && quantizer.block_qm_level(plane_id, tx, w, h).is_none())
         .then_some(fused)
 }

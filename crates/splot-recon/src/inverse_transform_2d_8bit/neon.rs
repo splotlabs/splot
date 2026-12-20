@@ -453,6 +453,22 @@ fn bytes(dst: &mut [u8]) -> impl Add + '_ {
 
 #[inline]
 #[target_feature(enable = "neon")]
+fn add16_u8(t: Neon, dst: &mut [u8], at: usize, lo: int16x8_t, hi: int16x8_t) {
+    let Some(out) = dst.get_mut(at..).and_then(<[u8]>::first_chunk_mut::<16>) else {
+        return;
+    };
+    let pred: uint8x16_t = u8x16::from_slice(t, out).into();
+    let p_lo = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(pred)));
+    let p_hi = vreinterpretq_s16_u16(vmovl_high_u8(pred));
+    let sum = vcombine_u8(
+        vqmovun_s16(vqaddq_s16(lo, p_lo)),
+        vqmovun_s16(vqaddq_s16(hi, p_hi)),
+    );
+    u8x16::<Neon>::simd_from(t, sum).store_array(out);
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
 fn clip_words(t: Neon, out: &mut [u16; 8], v: int16x8_t, max: uint16x8_t) {
     let sum = vminq_u16(vsqaddq_u16(u16x8::load_array_ref(t, out).into(), v), max);
     u16x8::<Neon>::simd_from(t, sum).store_array(out);
@@ -460,36 +476,47 @@ fn clip_words(t: Neon, out: &mut [u16; 8], v: int16x8_t, max: uint16x8_t) {
 
 #[inline]
 #[target_feature(enable = "neon")]
-fn words(t: Neon, dst: &mut [u16], max: uint16x8_t) -> impl Add + '_ {
-    move |at, pair, v| {
-        let Some(stride) = pair else {
-            if let Some(out) = dst.get_mut(at..).and_then(<[u16]>::first_chunk_mut::<8>) {
-                clip_words(t, out, v, max);
-            }
-            return;
-        };
-        let [a0, a1, a2, a3] = dst
-            .get(at..)
+fn add8_words(t: Neon, dst: &mut [u16], at: usize, v: int16x8_t, max: uint16x8_t) {
+    if let Some(out) = dst.get_mut(at..).and_then(<[u16]>::first_chunk_mut::<8>) {
+        clip_words(t, out, v, max);
+    }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn add4x2_words(t: Neon, dst: &mut [u16], at: usize, stride: usize, v: int16x8_t, max: uint16x8_t) {
+    let read4 = |off| {
+        dst.get(off..)
             .and_then(<[u16]>::first_chunk::<4>)
             .copied()
-            .unwrap_or([0; 4]);
-        let [b0, b1, b2, b3] = dst
-            .get(at + stride..)
-            .and_then(<[u16]>::first_chunk::<4>)
-            .copied()
-            .unwrap_or([0; 4]);
-        let pred: uint16x8_t = u16x8::load_array(t, [a0, a1, a2, a3, b0, b1, b2, b3]).into();
-        let sum = u16x8::<Neon>::simd_from(t, vminq_u16(vsqaddq_u16(pred, v), max)).to_array();
-        if let Some(out) = dst.get_mut(at..).and_then(<[u16]>::first_chunk_mut::<4>) {
-            *out = [sum[0], sum[1], sum[2], sum[3]];
-        }
-        if let Some(out) = dst
-            .get_mut(at + stride..)
-            .and_then(<[u16]>::first_chunk_mut::<4>)
-        {
-            *out = [sum[4], sum[5], sum[6], sum[7]];
+            .unwrap_or([0; 4])
+    };
+    let ([a0, a1, a2, a3], [b0, b1, b2, b3]) = (read4(at), read4(at + stride));
+    let pred: uint16x8_t = u16x8::load_array(t, [a0, a1, a2, a3, b0, b1, b2, b3]).into();
+    let sum = u16x8::<Neon>::simd_from(t, vminq_u16(vsqaddq_u16(pred, v), max)).to_array();
+    for (off, vals) in [
+        (at, [sum[0], sum[1], sum[2], sum[3]]),
+        (at + stride, [sum[4], sum[5], sum[6], sum[7]]),
+    ] {
+        if let Some(out) = dst.get_mut(off..).and_then(<[u16]>::first_chunk_mut::<4>) {
+            *out = vals;
         }
     }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn words(t: Neon, dst: &mut [u16], max: uint16x8_t) -> impl Add + '_ {
+    move |at, pair, v| match pair {
+        None => add8_words(t, dst, at, v, max),
+        Some(stride) => add4x2_words(t, dst, at, stride, v, max),
+    }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn tile_sink<'a>(t: Neon, tile: &'a mut Half) -> impl Add + 'a {
+    move |at, _pair, v| put16(t, tile, at, v)
 }
 
 #[inline]
@@ -564,7 +591,7 @@ fn transform<const WORDS: bool, D, A: Add>(
     scratch: &mut [i32; 32 * 32],
 ) -> Result<(), usize> {
     let mut add = adder(dst);
-    let (w, h) = (shape.w(), shape.h());
+    let (w, h) = (shape.adj_w(), shape.adj_h());
     let Some((inputs, rest)) = scratch
         .as_chunks_mut::<4>()
         .0
@@ -755,6 +782,191 @@ fearless_simd::kernel!(
     }
 );
 
+macro_rules! scaled_add {
+    ($t:ident, $shape:expr, $coeffs_len:expr, $tile:expr, $stride:expr, $put4:expr, $put8:expr, $put16:expr) => {{
+        let (adj_w, adj_h) = ($shape.adj_w(), $shape.adj_h());
+        let (sx, sy) = ($shape.w() / adj_w, $shape.h() / adj_h);
+        let rows_out = if matches!($shape.passes.1, Pass::Identity(_)) {
+            $coeffs_len.div_ceil(adj_w).min(adj_h)
+        } else {
+            adj_h
+        };
+        if adj_w == 4 {
+            for r in (0..rows_out).step_by(2) {
+                let (v, base) = (get16($t, $tile, r * 4), r * sy * $stride);
+                $put4(base, vcombine_s16(vget_low_s16(v), vget_low_s16(v)));
+                $put4(
+                    base + 2 * $stride,
+                    vcombine_s16(vget_high_s16(v), vget_high_s16(v)),
+                );
+            }
+        } else {
+            for r in 0..rows_out {
+                let base = r * sy * $stride;
+                for k in 0..adj_w / 8 {
+                    let v = get16($t, $tile, r * adj_w + 8 * k);
+                    if sx == 2 {
+                        let (lo, hi) = (vzip1q_s16(v, v), vzip2q_s16(v, v));
+                        $put16(base + 16 * k, lo, hi);
+                        if sy == 2 {
+                            $put16(base + $stride + 16 * k, lo, hi);
+                        }
+                    } else {
+                        $put8(base + 8 * k, v);
+                        if sy == 2 {
+                            $put8(base + $stride + 8 * k, v);
+                        }
+                    }
+                }
+            }
+        }
+    }};
+}
+
+fearless_simd::kernel!(
+    #[inline(never)]
+    pub(super) fn add_scaled(
+        t: Neon,
+        shape: InverseTransformAdd,
+        input: (&[i32], Option<FlatDequant>),
+        target: (&mut [u8], usize),
+        scratch: &mut InverseTransformAddScratch,
+    ) {
+        let (adj_w, (coeffs, dequant), [s0, s1], (dst, stride)) =
+            (shape.adj_w(), input, scratch, target);
+        let Some(tile) = s1.as_chunks_mut::<4>().0.first_chunk_mut::<128>() else {
+            return;
+        };
+        let _ = transform::<false, _, _>(
+            t,
+            shape,
+            (coeffs, adj_w, dequant),
+            (&mut *tile, adj_w),
+            |tile| tile_sink(t, tile),
+            s0,
+        );
+        scaled_add!(
+            t,
+            shape,
+            coeffs.len(),
+            tile,
+            stride,
+            |at, v| add4x2(dst, at, stride, v),
+            |at, v| add8(dst, at, v),
+            |at, lo, hi| add16_u8(t, dst, at, lo, hi)
+        );
+    }
+);
+
+fearless_simd::kernel!(
+    #[inline(never)]
+    pub(super) fn add_scaled_words(
+        t: Neon,
+        shape: InverseTransformAdd,
+        input: (&[i32], Option<FlatDequant>),
+        target: (&mut [u16], usize, BitDepth),
+        scratch: &mut InverseTransformAddScratch,
+    ) -> Result<(), usize> {
+        let (adj_w, (coeffs, dequant), [s0, s1], (dst, stride, bd)) =
+            (shape.adj_w(), input, scratch, target);
+        let Some(tile) = s0.as_chunks_mut::<4>().0.first_chunk_mut::<128>() else {
+            return Err(0);
+        };
+        transform::<true, _, _>(
+            t,
+            shape,
+            (coeffs, adj_w, dequant),
+            (&mut *tile, adj_w),
+            |tile| tile_sink(t, tile),
+            s1,
+        )?;
+        let max = vdupq_n_u16(bd.max_sample());
+        scaled_add!(
+            t,
+            shape,
+            coeffs.len(),
+            tile,
+            stride,
+            |at, v| add4x2_words(t, dst, at, stride, v, max),
+            |at, v| add8_words(t, dst, at, v, max),
+            |at, lo, hi| {
+                add8_words(t, dst, at, lo, max);
+                add8_words(t, dst, at + 8, hi, max);
+            }
+        );
+        Ok(())
+    }
+);
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn residuals(t: Neon, out: &mut [i32], bound: i32) -> impl Add + '_ {
+    let lo = vdupq_n_s16(-bound as i16);
+    let hi = vdupq_n_s16((bound - 1) as i16);
+    move |at, _pair, v| {
+        let v = vmaxq_s16(vminq_s16(v, hi), lo);
+        if let Some([a, b]) = out
+            .get_mut(at..)
+            .and_then(|s| s.as_chunks_mut::<4>().0.first_chunk_mut::<2>())
+        {
+            i32x4::<Neon>::simd_from(t, vmovl_s16(vget_low_s16(v))).store_array(a);
+            i32x4::<Neon>::simd_from(t, vmovl_high_s16(v)).store_array(b);
+        }
+    }
+}
+
+fearless_simd::kernel!(
+    #[inline(never)]
+    pub(super) fn add_residual(
+        t: Neon,
+        shape: InverseTransformAdd,
+        input: (&[i32], Option<FlatDequant>, BitDepth),
+        residual: &mut [i32],
+        scratch: &mut [i32; 32 * 32],
+    ) -> bool {
+        let ((coeffs, dequant, bit_depth), (w, h)) = (input, (shape.w(), shape.h()));
+        if coeffs.is_empty() {
+            residual.fill(0);
+            return true;
+        }
+        let bound = bounds(bit_depth).1;
+        let words = bit_depth != BitDepth::Eight;
+        macro_rules! run_res {
+            ($w:expr) => {
+                if w * h <= 32 {
+                    small::<$w>(
+                        t,
+                        shape,
+                        (coeffs, dequant),
+                        residuals(t, &mut *residual, bound),
+                        w,
+                    )
+                } else {
+                    transform::<$w, _, _>(
+                        t,
+                        shape,
+                        (coeffs, w, dequant),
+                        (&mut *residual, w),
+                        |dst| residuals(t, dst, bound),
+                        scratch,
+                    )
+                    .is_ok()
+                }
+            };
+        }
+        let ok = if words {
+            run_res!(true)
+        } else {
+            run_res!(false)
+        };
+        if ok && matches!(shape.passes.1, Pass::Identity(_)) {
+            let written = (coeffs.len().div_ceil(w).min(h) * w).min(residual.len());
+            residual[written..].fill(0);
+        }
+        ok
+    }
+);
+
 fearless_simd::kernel!(
     #[cold]
     #[inline(never)]
@@ -769,7 +981,7 @@ fearless_simd::kernel!(
         let Some(inputs) = scratch.as_chunks::<4>().0.first_chunk::<128>() else {
             return;
         };
-        let (w, shift) = (shape.w(), vdupq_n_s32(-i32::from(shape.row_shift)));
+        let (w, shift) = (shape.adj_w(), vdupq_n_s32(-i32::from(shape.row_shift)));
         let bound = bounds(bit_depth).0;
         let (low, high) = (vdupq_n_s32(-bound), vdupq_n_s32(bound - 1));
         let out = out.as_chunks_mut::<4>().0;
