@@ -799,6 +799,27 @@ impl IntraTileSyntax {
         Ok(out)
     }
 
+    /// Contiguous strided read-only view into the workspace samples for `tx`
+    /// when `tx` lies completely inside the plane storage, avoiding a copy.
+    pub(crate) fn workspace_strided(&self, tx: &TransformBlock) -> Option<(&[u16], usize)> {
+        let (log2_w, log2_h) = tx_log2(tx.tx_size).ok()?;
+        let (width, height) = (1usize << log2_w, 1usize << log2_h);
+        let plane = plane_id(tx.plane).ok()?;
+        let pl = self.recon.workspace.plane(plane).ok()?;
+        let storage = pl.storage_size();
+        if tx.x.checked_add(width)? <= storage.width()
+            && tx.y.checked_add(height)? <= storage.height()
+        {
+            let stride = pl.stride_samples();
+            let samples = pl.samples();
+            let start = tx.y.checked_mul(stride)?.checked_add(tx.x)?;
+            let end = start + (height - 1) * stride + width;
+            samples.get(start..end).map(|_| (&samples[start..], stride))
+        } else {
+            None
+        }
+    }
+
     /// [`Self::reconstruction`] into `out`, reusing its allocation.
     ///
     /// # Errors

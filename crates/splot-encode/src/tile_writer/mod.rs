@@ -15,8 +15,8 @@ pub(crate) mod filters;
 use core::ops::Range;
 
 use crate::encoder_syntax::{
-    AMVD_STEPS, EncoderReferences, EncoderSyntaxError, FrameStart, IntraTileSyntax, LeafBlock,
-    PartitionNode, RowReferences, TileEnd, TransformBlock, TxPartition, WarpModel,
+    AMVD_STEPS, CoeffLevels, EncoderReferences, EncoderSyntaxError, FrameStart, IntraTileSyntax,
+    LeafBlock, PartitionNode, RowReferences, TileEnd, TransformBlock, TxPartition, WarpModel,
 };
 use crate::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig, SymbolSink};
 use crate::write::WriteError;
@@ -98,6 +98,7 @@ pub(crate) struct KeyFrameTileWriter {
     filters: filters::TileFilters,
     /// § 5.19 `BruTileActive` of this tile in a `use_bru == 1` frame; `None` without BRU.
     bru_tile_active: Option<bool>,
+    scratch: WalkScratch,
 }
 
 impl KeyFrameTileWriter {
@@ -132,8 +133,8 @@ impl KeyFrameTileWriter {
         let config = SymbolEncoderConfig::new()
             .with_cdf_update_mode(update)
             .with_cdf_validation_mode(CdfValidationMode::Trusted)
-            .with_max_output_bytes(MAX_TILE_BYTES)
-            .with_max_operations(MAX_TILE_OPERATIONS);
+            .with_max_output_bytes(usize::MAX)
+            .with_max_operations(usize::MAX);
         #[cfg(test)]
         if tile == 0 {
             DIP_NEW.with_borrow_mut(std::collections::HashSet::clear);
@@ -148,6 +149,7 @@ impl KeyFrameTileWriter {
             written: 0,
             filters: filters::TileFilters::new(seq, core, tile)?,
             bru_tile_active: None,
+            scratch: WalkScratch::default(),
         })
     }
 
@@ -258,10 +260,12 @@ impl KeyFrameTileWriter {
             filters: Some(&mut self.filters),
             coded: false,
             row_refs,
+            scratch: core::mem::take(&mut self.scratch),
         };
-        let out = fast(&mut walk, root)?;
+        let out = fast(&mut walk, root);
+        self.scratch = walk.scratch;
         self.written += 1;
-        Ok(out)
+        out
     }
 
     fn code_superblock(
@@ -299,17 +303,24 @@ impl KeyFrameTileWriter {
                 self.filters
                     .write_lr_units(&mut self.syntax, &mut self.symbols, root)?;
             }
-            Walk {
+            let mut walk = Walk {
                 syntax: &mut self.syntax,
                 sink: &mut self.symbols,
                 filters: Some(&mut self.filters),
                 coded: false,
                 row_refs,
-            }
-            .write_node(root, &decision.tree, coder)
+                scratch: core::mem::take(&mut self.scratch),
+            };
+            let out = walk.write_node(root, &decision.tree, coder);
+            self.scratch = walk.scratch;
+            out
         } else {
             let mut sink = crate::rd::coeff_rate::RateSink::adapting();
-            Walk::trial(&mut self.syntax, &mut sink).write_node(root, &decision.tree, coder)
+            let mut walk = Walk::trial(&mut self.syntax, &mut sink);
+            walk.scratch = core::mem::take(&mut self.scratch);
+            let out = walk.write_node(root, &decision.tree, coder);
+            self.scratch = walk.scratch;
+            out
         }
     }
 
@@ -443,7 +454,7 @@ impl KeyFrameTileWriter {
         }
         let (recon, cdfs) = self.syntax.finish()?;
         Ok((
-            self.symbols.finish()?.into_bytes(),
+            finish_tile_symbols(self.symbols)?,
             recon,
             cdfs,
             self.filters.finish()?,
@@ -460,11 +471,31 @@ impl KeyFrameTileWriter {
         }
         let cdfs = self.syntax.finish_syntax_only();
         Ok((
-            self.symbols.finish()?.into_bytes(),
+            finish_tile_symbols(self.symbols)?,
             cdfs,
             self.filters.finish()?,
         ))
     }
+}
+
+fn finish_tile_symbols(symbols: SymbolEncoder) -> Result<Vec<u8>> {
+    let out = symbols.finish()?;
+    if out.operation_count() > MAX_TILE_OPERATIONS {
+        return Err(splot_core::write::WriteError::SymbolOperationLimit {
+            requested: out.operation_count(),
+            limit: MAX_TILE_OPERATIONS,
+        }
+        .into());
+    }
+    let bytes = out.into_bytes();
+    if bytes.len() > MAX_TILE_BYTES {
+        return Err(splot_core::write::WriteError::SymbolOutputTooLarge {
+            requested: bytes.len(),
+            limit: MAX_TILE_BYTES,
+        }
+        .into());
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -681,18 +712,18 @@ fn count_coded_type(prediction: InterPrediction, tile_edge: bool, references: us
     CODED_TYPES.set(counts);
 }
 
-std::thread_local! {
-    /// The prediction buffers of the leaf writers, kept across leaves and
-    /// trials (a [`Walk`] lives for one trial); a nested walk finds them empty.
-    static PREDICTIONS: core::cell::Cell<[Vec<u16>; 2]> = core::cell::Cell::default();
-    static RESIDUAL_EOBS: core::cell::Cell<Vec<usize>> = const { core::cell::Cell::new(Vec::new()) };
-    static BLOCK_LEVELS: core::cell::Cell<Vec<Vec<i32>>> = const { core::cell::Cell::new(Vec::new()) };
-}
-
 /// One syntax pass over a tile: the facade, a symbol sink, and the filter
 /// state. The final pass codes into the [`SymbolEncoder`] with the filters; an
 /// RD trial prices into a rate sink without them, because the filter syntax
 /// does not depend on the trial and the filter state does not roll back.
+#[derive(Default)]
+struct WalkScratch {
+    levels: Vec<Vec<i32>>,
+    eobs: Vec<usize>,
+    predictions: [Vec<u16>; 2],
+    coeff_grid: Option<CoeffLevels>,
+}
+
 pub(crate) struct Walk<'a, S> {
     pub(crate) syntax: &'a mut IntraTileSyntax,
     pub(crate) sink: &'a mut S,
@@ -700,17 +731,19 @@ pub(crate) struct Walk<'a, S> {
     /// Whether the walk has written a nonzero coefficient.
     pub(crate) coded: bool,
     row_refs: Option<&'a RowReferences<'a, u16>>,
+    scratch: WalkScratch,
 }
 
 impl<'a, S: SymbolSink> Walk<'a, S> {
     /// A trial pass that skips the filter syntax.
-    pub(crate) const fn trial(syntax: &'a mut IntraTileSyntax, sink: &'a mut S) -> Self {
+    pub(crate) fn trial(syntax: &'a mut IntraTileSyntax, sink: &'a mut S) -> Self {
         Self {
             syntax,
             sink,
             filters: None,
             coded: false,
             row_refs: None,
+            scratch: WalkScratch::default(),
         }
     }
 
@@ -830,6 +863,34 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
     /// color map, the luma transform partition, and the coefficients of
     /// `planes`. Only a pass over all planes publishes the leaf. An inter leaf codes every plane. Returns
     /// the leaf's transform blocks.
+    pub(crate) fn write_leaf_into(
+        &mut self,
+        leaf: &LeafBlock,
+        choice: LeafChoice,
+        coder: &mut impl ResidualCoder,
+        planes: Range<usize>,
+        blocks: &mut Vec<TransformBlock>,
+    ) -> Result<()> {
+        if let Some(modes) = choice.inter {
+            #[cfg(test)]
+            if self.filters.is_some() {
+                let cols = self.syntax.tile_ranges().1;
+                count_coded_type(
+                    modes,
+                    cols.start > 0 && leaf.col4() == cols.start,
+                    self.syntax.reference_count(),
+                );
+            }
+            if self.syntax.dpcm_allowed() {
+                self.syntax
+                    .set_leaf_lossless_tx_size(choice.lossless_tx_size);
+            }
+            return self.write_inter_leaf_into(leaf, (modes, choice.tx_partition), coder, blocks);
+        }
+        self.write_leaf(leaf, choice, coder, planes)?;
+        Ok(())
+    }
+
     pub(crate) fn write_leaf(
         &mut self,
         leaf: &LeafBlock,
@@ -911,9 +972,13 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             counts[usize::from(blocks.iter().any(|tx| tx.plane == 0 && tx.tx_size > 0))] += 1;
             LOSSLESS_FSC_CODED.set(counts);
         }
-        let mut levels = BLOCK_LEVELS.take();
-        levels.clear();
-        levels.resize_with(blocks.len(), Vec::new);
+        let mut levels = core::mem::take(&mut self.scratch.levels);
+        for v in &mut levels {
+            v.clear();
+        }
+        if levels.len() < blocks.len() {
+            levels.resize_with(blocks.len(), Vec::new);
+        }
         let mut done_arr = [false; 64];
         let mut done_vec = Vec::new();
         let done = if blocks.len() <= done_arr.len() {
@@ -922,7 +987,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             done_vec.resize(blocks.len(), false);
             &mut done_vec[..]
         };
-        let [mut prediction, mut v_prediction] = PREDICTIONS.take();
+        let [mut prediction, mut v_prediction] = core::mem::take(&mut self.scratch.predictions);
         // Luma first: the decoder reconstructs CFL chroma after the whole luma.
         for luma in [true, false] {
             for index in 0..blocks.len() {
@@ -984,7 +1049,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                 done[index] = true;
             }
         }
-        PREDICTIONS.set([prediction, v_prediction]);
+        self.scratch.predictions = [prediction, v_prediction];
         #[cfg(test)]
         if self.filters.is_some() {
             let mut stats = CODED_EXT_SEG.get();
@@ -1006,16 +1071,41 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             .code_luma_tx_partition(leaf, tx_partition, |cdf, value| {
                 coeffs::write_symbol(sink, cdf, value)
             })?;
-        let eobs = self.write_residual(&blocks, &levels, &planes)?;
+        let mut eobs = core::mem::take(&mut self.scratch.eobs);
+        eobs.resize(blocks.len(), 0);
+        let mut eob_u = 0;
+        let mut coeff_grid = self.scratch.coeff_grid.take();
+        for ((tx, lvls), eob) in blocks.iter().zip(&levels).zip(&mut eobs) {
+            if !planes.contains(&tx.plane) {
+                *eob = 0;
+                continue;
+            }
+            *eob = coeffs::write_coeffs_with_eob_in(
+                self.syntax,
+                self.sink,
+                tx,
+                lvls,
+                tx.plane == 2 && eob_u != 0,
+                None,
+                Some(&mut coeff_grid),
+            )?;
+            if tx.plane == 1 {
+                eob_u = *eob;
+            }
+            self.coded |= *eob > 0;
+        }
+        self.scratch.coeff_grid = coeff_grid;
         if planes == (0..3) {
             self.syntax.publish_intra_leaf(leaf, modes)?;
             if let Some(filters) = self.filters.as_deref_mut() {
                 filters.record_leaf(self.syntax, leaf, &blocks, &eobs)?;
             }
         }
-        RESIDUAL_EOBS.set(eobs);
-        levels.clear();
-        BLOCK_LEVELS.set(levels);
+        self.scratch.eobs = eobs;
+        for v in &mut levels {
+            v.clear();
+        }
+        self.scratch.levels = levels;
         Ok(blocks)
     }
 
@@ -1030,21 +1120,34 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         (prediction, tx_partition): (InterPrediction, TxPartition),
         coder: &mut impl ResidualCoder,
     ) -> Result<Vec<TransformBlock>> {
+        let mut blocks = Vec::with_capacity(8);
+        self.write_inter_leaf_into(leaf, (prediction, tx_partition), coder, &mut blocks)?;
+        Ok(blocks)
+    }
+
+    fn write_inter_leaf_into(
+        &mut self,
+        leaf: &LeafBlock,
+        (prediction, tx_partition): (InterPrediction, TxPartition),
+        coder: &mut impl ResidualCoder,
+        blocks: &mut Vec<TransformBlock>,
+    ) -> Result<()> {
         let prediction = snap_prediction(self.syntax, leaf, prediction)?;
-        let mut blocks = self.syntax.plan_inter_leaf_partitioned_with_refs(
+        self.syntax.plan_inter_leaf_partitioned_into_with_refs(
             leaf,
             prediction,
             tx_partition,
             self.row_refs,
+            blocks,
         )?;
-        let (levels, skip) = if self.syntax.leaf_segment_skip() {
-            (Vec::new(), true)
+        let skip = if self.syntax.leaf_segment_skip() {
+            true
         } else {
-            self.code_inter_residual(leaf, &mut blocks, coder)?
+            self.code_inter_residual_in(leaf, blocks, coder)?
         };
         #[cfg(test)]
         if self.filters.is_some() && self.syntax.dpcm_allowed() {
-            count_lossless_idtx(leaf.dimensions()?, &blocks, &levels);
+            count_lossless_idtx(leaf.dimensions()?, blocks, &self.scratch.levels);
             let fsc = blocks.iter().filter(|tx| self.syntax.uses_fsc(tx)).count();
             let mut counts = LOSSLESS_FSC_CODED.get();
             counts[2] += fsc;
@@ -1064,8 +1167,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         if let Some(filters) = self.filters.as_deref_mut() {
             filters.write_leaf_syntax(self.syntax, self.sink, leaf, skip)?;
         }
-        let mvds = self.syntax.write_inter_modes(leaf, self.sink)?;
-        self.syntax.write_mvds(&mvds, self.sink)?;
+        self.syntax.write_inter_modes_and_mvds(leaf, self.sink)?;
         self.syntax.write_interp_filter(leaf, self.sink)?;
         if !skip {
             let sink = &mut *self.sink;
@@ -1073,18 +1175,13 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                 .code_luma_tx_partition(leaf, tx_partition, |cdf, value| {
                     coeffs::write_symbol(sink, cdf, value)
                 })?;
-            RESIDUAL_EOBS.set(self.write_residual(&blocks, &levels[..blocks.len()], &(0..3))?);
+            self.write_scratch_residual_with_eobs(blocks)?;
         }
-        let mut levels = levels;
-        for v in &mut levels {
-            v.clear();
-        }
-        BLOCK_LEVELS.set(levels);
         if let Some(filters) = self.filters.as_deref_mut() {
             filters.record_inter_leaf(self.syntax, leaf, skip)?;
         }
         self.syntax.publish_inter_leaf(leaf, skip)?;
-        Ok(blocks)
+        Ok(())
     }
 
     /// Codes the IntraBC leaf `leaf` of `modes`: its residual over the copy,
@@ -1114,10 +1211,14 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         if self.filters.is_some() && modes.morph {
             MORPH_INTRABC.set(MORPH_INTRABC.get() + 1);
         }
-        let (mut levels, skip) = self.code_inter_residual(leaf, &mut blocks, coder)?;
+        let skip = self.code_inter_residual_in(leaf, &mut blocks, coder)?;
         #[cfg(test)]
         if self.filters.is_some() && self.syntax.dpcm_allowed() {
-            count_lossless_idtx(leaf.dimensions()?, &blocks, &levels[..blocks.len()]);
+            count_lossless_idtx(
+                leaf.dimensions()?,
+                &blocks,
+                &self.scratch.levels[..blocks.len()],
+            );
             count_intrabc_chroma(leaf.dimensions()?, &blocks);
         }
         #[cfg(test)]
@@ -1141,12 +1242,8 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                 .code_luma_tx_partition(leaf, tx_partition, |cdf, value| {
                     coeffs::write_symbol(sink, cdf, value)
                 })?;
-            RESIDUAL_EOBS.set(self.write_residual(&blocks, &levels[..blocks.len()], &(0..3))?);
+            self.write_scratch_residual_with_eobs(&blocks)?;
         }
-        for v in &mut levels {
-            v.clear();
-        }
-        BLOCK_LEVELS.set(levels);
         if let Some(filters) = self.filters.as_deref_mut() {
             filters.record_inter_leaf(self.syntax, leaf, skip)?;
         }
@@ -1157,22 +1254,25 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
     /// Codes each planned block of the inter or IntraBC leaf `leaf` over its
     /// prediction and adds the residual; returns the levels and whether all
     /// are zero.
-    fn code_inter_residual(
+    fn code_inter_residual_in(
         &mut self,
         leaf: &LeafBlock,
         blocks: &mut [TransformBlock],
         coder: &mut impl ResidualCoder,
-    ) -> Result<(Vec<Vec<i32>>, bool)> {
-        let mut levels = BLOCK_LEVELS.take();
+    ) -> Result<bool> {
+        let mut levels = core::mem::take(&mut self.scratch.levels);
         for v in &mut levels {
             v.clear();
         }
         if levels.len() < blocks.len() {
             levels.resize_with(blocks.len(), Vec::new);
         }
-        let [mut prediction, v_prediction] = PREDICTIONS.take();
+        let mut eobs = core::mem::take(&mut self.scratch.eobs);
+        eobs.resize(blocks.len(), 0);
+        let [mut prediction, v_prediction] = core::mem::take(&mut self.scratch.predictions);
         let dct_fast = coder.prefers_dct_only() && !self.syntax.dpcm_allowed();
         let mut any_non_dct_luma = false;
+        let mut skip = true;
         for index in 0..blocks.len() {
             let mut tx = blocks[index];
             if tx.plane > 0 && (!dct_fast || any_non_dct_luma) {
@@ -1180,59 +1280,101 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                     .syntax
                     .inter_chroma_tx_type(leaf, &blocks[..index], &tx)?;
             }
-            if coder.needs_prediction() {
-                self.syntax.reconstruction_into(&tx, &mut prediction)?;
-            }
-            let (tx_type, _, _) = if tx.plane == 0 {
-                self.code_luma_into(coder, &tx, &prediction, &mut levels[index])?
+            let mut known_eob = None;
+            let (tx_type, _, _) = if coder.needs_prediction()
+                && (tx.plane > 0
+                    || (dct_fast && !self.syntax.uses_tcq(&tx) && !self.syntax.uses_fsc(&tx)))
+                && let Some(res) = coder.code_workspace_into(self.syntax, &tx, &mut levels[index])
+            {
+                let (mut tx_type, _, _) = res?;
+                if tx.plane == 0 && !levels[index].is_empty() {
+                    let coded = TransformBlock { tx_type, ..tx };
+                    let eob = coeffs::eob(&coded, &levels[index])?;
+                    if let Some(new_type) = self.syntax.inferred_luma_tx_type(&coded, eob)?
+                        && new_type != tx_type
+                    {
+                        tx_type = new_type;
+                        if eob > 0 {
+                            let new_tx = TransformBlock {
+                                tx_type: new_type,
+                                ..tx
+                            };
+                            (tx_type, _, _) = coder
+                                .code_workspace_into(self.syntax, &new_tx, &mut levels[index])
+                                .ok_or(TileWriterError::Shape("clipped workspace"))??;
+                        } else {
+                            known_eob = Some(0);
+                        }
+                    } else {
+                        known_eob = Some(eob);
+                    }
+                }
+                (tx_type, Ist::OFF, 0)
             } else {
-                code_as_into(self.syntax, coder, &tx, &prediction, &mut levels[index])?
+                if coder.needs_prediction() {
+                    self.syntax.reconstruction_into(&tx, &mut prediction)?;
+                }
+                if tx.plane == 0 {
+                    self.code_luma_into(coder, &tx, &prediction, &mut levels[index])?
+                } else {
+                    code_as_into(self.syntax, coder, &tx, &prediction, &mut levels[index])?
+                }
             };
             if tx.plane == 0 && tx_type != TxType::DctDct {
                 any_non_dct_luma = true;
             }
             tx.tx_type = tx_type;
             blocks[index] = tx;
+            let eob = if levels[index].is_empty() {
+                0
+            } else if let Some(eob) = known_eob {
+                eob
+            } else {
+                coeffs::eob(&tx, &levels[index])?
+            };
+            eobs[index] = eob;
+            if eob > 0 {
+                skip = false;
+            }
         }
-        PREDICTIONS.set([prediction, v_prediction]);
-        let skip = levels[..blocks.len()]
-            .iter()
-            .all(|block| block.iter().all(|&level| level == 0));
+        self.scratch.predictions = [prediction, v_prediction];
         if !skip {
-            self.syntax
-                .reconstruct_inter(blocks, &levels[..blocks.len()])?;
+            self.syntax.reconstruct_inter_with_eobs(
+                blocks,
+                &levels[..blocks.len()],
+                Some(&eobs[..blocks.len()]),
+            )?;
         }
-        Ok((levels, skip))
+        self.scratch.levels = levels;
+        self.scratch.eobs = eobs;
+        Ok(skip)
     }
 
-    /// Writes the coefficients of the blocks of `planes`; returns each `eob`.
-    fn write_residual(
-        &mut self,
-        blocks: &[TransformBlock],
-        levels: &[Vec<i32>],
-        planes: &Range<usize>,
-    ) -> Result<Vec<usize>> {
+    /// Writes the residual coefficients for `blocks` using levels and eobs in `self.scratch`.
+    fn write_scratch_residual_with_eobs(&mut self, blocks: &[TransformBlock]) -> Result<()> {
+        let levels = core::mem::take(&mut self.scratch.levels);
+        let mut eobs = core::mem::take(&mut self.scratch.eobs);
+        let mut coeff_grid = self.scratch.coeff_grid.take();
         let mut eob_u = 0;
-        let mut eobs = RESIDUAL_EOBS.take();
-        eobs.resize(blocks.len(), 0);
-        for ((tx, levels), eob) in blocks.iter().zip(levels).zip(&mut eobs) {
-            if !planes.contains(&tx.plane) {
-                *eob = 0;
-                continue;
-            }
-            *eob = coeffs::write_coeffs(
+        for ((tx, lvls), eob) in blocks.iter().zip(&levels).zip(&mut eobs) {
+            *eob = coeffs::write_coeffs_with_eob_in(
                 self.syntax,
                 self.sink,
                 tx,
-                levels,
+                lvls,
                 tx.plane == 2 && eob_u != 0,
+                Some(*eob),
+                Some(&mut coeff_grid),
             )?;
             if tx.plane == 1 {
                 eob_u = *eob;
             }
             self.coded |= *eob > 0;
         }
-        Ok(eobs)
+        self.scratch.coeff_grid = coeff_grid;
+        self.scratch.levels = levels;
+        self.scratch.eobs = eobs;
+        Ok(())
     }
 
     /// The decisions of U block `u` and V block `v` of one position; a CCTX

@@ -40,7 +40,8 @@ use splot_decode::codec_shared::tile_payload::coeff_loop::{
     derive_coeff_max_level, eob_context,
 };
 use splot_decode::codec_shared::tile_payload::coeff_state::{
-    CoeffContextUpdate, LEVEL_GRID_PAD, LEVEL_STRIDE, LevelGrid, TileCoeffContextState,
+    CoeffContextUpdate, LEVEL_GRID_LEN, LEVEL_GRID_PAD, LEVEL_STRIDE, LevelGrid,
+    TileCoeffContextState,
 };
 use splot_decode::codec_shared::tile_payload::general_intra_residual::{
     ZERO_QUANTIZER_DELTAS, block_recon_params, txb_skip_selector, txb_skip_tx_size_ctx,
@@ -432,6 +433,38 @@ impl CoeffLevels {
         Self::new(1 << log2_w.min(5), 1 << log2_h.min(5), tx.tx_type)
     }
 
+    pub(crate) fn take_cached(slot: &mut Option<Self>, tx: &TransformBlock) -> Result<Self> {
+        let Some(mut grid) = slot.take() else {
+            return Self::for_block(tx);
+        };
+        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
+        let (width, height) = (1 << log2_w.min(5), 1 << log2_h.min(5));
+        grid.scan = type_scan(width, height, tx.tx_type)?;
+        grid.width = width;
+        grid.height = height;
+        grid.level_len = LEVEL_STRIDE * (height + LEVEL_GRID_PAD);
+        if grid.level.len() == LEVEL_GRID_LEN {
+            if let Some(used) = grid.level.get_mut(..grid.dirty_len) {
+                used.fill(0);
+            }
+        } else {
+            grid.level.resize(LEVEL_GRID_LEN, 0);
+        }
+        grid.dirty_len = 0;
+        grid.quant_sign.clear();
+        grid.class = tx_class(tx.tx_type as usize);
+        grid.hidden = false;
+        grid.tcq = None;
+        Ok(grid)
+    }
+
+    /// The § 7.15.4 transform class of this grid.
+    #[must_use]
+    #[inline]
+    pub const fn tx_class(&self) -> TransformClass {
+        self.class
+    }
+
     /// The § 5.20.7.30 coefficient scan, as row-major adjusted positions.
     #[must_use]
     #[inline]
@@ -537,6 +570,19 @@ impl CoeffLevels {
             }
         }
         Ok(())
+    }
+
+    /// Stores `Level[row][col]` without bounds-checking when caller already validated `(row, col)`.
+    #[inline]
+    pub(crate) fn set_in_bounds(&mut self, row: usize, col: usize, level: u32) {
+        let idx = row * LEVEL_STRIDE + col;
+        self.level[idx] = level.min(u32::from(u8::MAX)) as u8;
+        if level > 0 {
+            let row_end = (row + 1 + LEVEL_GRID_PAD) * LEVEL_STRIDE;
+            if row_end > self.dirty_len {
+                self.dirty_len = row_end.min(self.level.len());
+            }
+        }
     }
 
     /// Whether the coefficient at `(row, col)` is low frequency for this grid's
@@ -1411,6 +1457,42 @@ impl IntraTileSyntax {
                 .log(base, CdfRow::Base(selection, tx_size_ctx, quantizer), row);
         }
         Ok(row)
+    }
+
+    #[inline]
+    pub(super) fn is_recording_journal(&self) -> bool {
+        self.journal.is_recording()
+    }
+
+    #[expect(clippy::inline_always, reason = "hot path of code_coeff_levels")]
+    #[inline(always)]
+    pub(super) fn coeff_base_cdf_walk_unrecorded(
+        &mut self,
+        levels: &CoeffLevels,
+        (plane, tx_size_ctx, tx_class): (usize, usize, usize),
+        (row, col, c): (usize, usize, usize),
+        is_lf: bool,
+    ) -> Result<&mut [u16]> {
+        let context = CoeffBaseContext {
+            row,
+            col,
+            stride: LEVEL_STRIDE,
+            plane,
+            is_lf,
+            is_hidden: false,
+            c,
+            tx_class,
+        };
+        let selection = context.select(levels.level());
+        match self
+            .cdfs
+            .coeff_rows_mut()
+            .base_row(selection, tx_size_ctx, 0)
+            .map_err(rule("coeff_base row"))?
+        {
+            CoeffBaseRow::Base(row) => Ok(row.as_mut_slice()),
+            CoeffBaseRow::Lf(row) => Ok(row.as_mut_slice()),
+        }
     }
 
     pub fn coeff_base_cdf(

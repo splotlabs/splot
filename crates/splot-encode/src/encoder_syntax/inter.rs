@@ -1070,12 +1070,37 @@ impl IntraTileSyntax {
         partition: TxPartition,
         row_refs: Option<&RowReferences<'_, u16>>,
     ) -> Result<Vec<TransformBlock>> {
+        let mut blocks = Vec::with_capacity(8);
+        self.plan_inter_leaf_partitioned_into_with_refs(
+            leaf,
+            prediction,
+            partition,
+            row_refs,
+            &mut blocks,
+        )?;
+        Ok(blocks)
+    }
+
+    pub(crate) fn plan_inter_leaf_partitioned_into_with_refs(
+        &mut self,
+        leaf: &LeafBlock,
+        prediction: InterPrediction,
+        partition: TxPartition,
+        row_refs: Option<&RowReferences<'_, u16>>,
+        blocks: &mut Vec<TransformBlock>,
+    ) -> Result<()> {
         let split = self.partitioned_tx_size(leaf, partition)?;
         if !self.inter_allowed(leaf) {
             return Err(EncoderSyntaxError::Unsupported("an inter block here"));
         }
         let motion = self.motion(leaf, prediction)?;
-        self.plan_motion_leaf_with_refs(leaf, (motion, None), (partition, split), row_refs)
+        self.plan_motion_leaf_into_with_refs(
+            leaf,
+            (motion, None),
+            (partition, split),
+            row_refs,
+            blocks,
+        )
     }
 
     /// Plans the leaf `leaf` of `motion` with the luma transform split by
@@ -1094,10 +1119,29 @@ impl IntraTileSyntax {
     pub(super) fn plan_motion_leaf_with_refs(
         &mut self,
         leaf: &LeafBlock,
+        motion_and_intrabc: (EncoderMotion, Option<(MotionVector, bool)>),
+        partition_split: (TxPartition, Option<usize>),
+        row_refs: Option<&RowReferences<'_, u16>>,
+    ) -> Result<Vec<TransformBlock>> {
+        let mut blocks = Vec::with_capacity(8);
+        self.plan_motion_leaf_into_with_refs(
+            leaf,
+            motion_and_intrabc,
+            partition_split,
+            row_refs,
+            &mut blocks,
+        )?;
+        Ok(blocks)
+    }
+
+    fn plan_motion_leaf_into_with_refs(
+        &mut self,
+        leaf: &LeafBlock,
         (motion, intrabc): (EncoderMotion, Option<(MotionVector, bool)>),
         (partition, split): (TxPartition, Option<usize>),
         row_refs: Option<&RowReferences<'_, u16>>,
-    ) -> Result<Vec<TransformBlock>> {
+        blocks: &mut Vec<TransformBlock>,
+    ) -> Result<()> {
         let (mi_rows, mi_cols) = self.mi_dimensions();
         self.recon.set_leaf(None);
         self.plan_cctx(leaf);
@@ -1130,27 +1174,7 @@ impl IntraTileSyntax {
         let units = inter_residual_units(&leaf.frontier, chroma, self.tools.lossless)
             .map_err(rule("inter residual"))?;
         let (sub_x, sub_y) = chroma.subsampling();
-        let mut blocks: Vec<TransformBlock> = units
-            .into_iter()
-            .filter(|&(plane, x, y, ..)| {
-                let (sx, sy) = if plane > 0 {
-                    (sub_x, sub_y)
-                } else {
-                    (false, false)
-                };
-                x < (mi_cols * 4) >> u8::from(sx) && y < (mi_rows * 4) >> u8::from(sy)
-            })
-            .map(|(plane, x, y, tx_size, fills_block)| TransformBlock {
-                tx_type: TxType::DctDct,
-                plane,
-                x,
-                y,
-                tx_size,
-                fills_block,
-                ist: super::Ist::OFF,
-                cctx: 0,
-            })
-            .collect();
+        blocks.clear();
         if let (Some(tx_size), true) = (split, partition != TxPartition::None) {
             let records = luma_transform_records_for_partition(
                 leaf.frontier.c * 4,
@@ -1159,25 +1183,62 @@ impl IntraTileSyntax {
                 partition,
             )
             .map_err(rule("transform partition"))?;
-            let luma = records
-                .into_iter()
-                .filter(|record| record.y / 4 < mi_rows && record.x / 4 < mi_cols)
-                .map(|record| TransformBlock {
-                    tx_type: TxType::DctDct,
-                    plane: 0,
-                    x: record.x,
-                    y: record.y,
-                    tx_size: record.tx_size,
-                    fills_block: false,
-                    ist: super::Ist::OFF,
-                    cctx: 0,
-                });
-            blocks.splice(..1, luma);
+            for record in records {
+                if record.y / 4 < mi_rows && record.x / 4 < mi_cols {
+                    blocks.push(TransformBlock {
+                        tx_type: TxType::DctDct,
+                        plane: 0,
+                        x: record.x,
+                        y: record.y,
+                        tx_size: record.tx_size,
+                        fills_block: false,
+                        ist: super::Ist::OFF,
+                        cctx: 0,
+                    });
+                }
+            }
+            for (plane, x, y, tx_size, fills_block) in units {
+                if plane > 0
+                    && x < (mi_cols * 4) >> u8::from(sub_x)
+                    && y < (mi_rows * 4) >> u8::from(sub_y)
+                {
+                    blocks.push(TransformBlock {
+                        tx_type: TxType::DctDct,
+                        plane,
+                        x,
+                        y,
+                        tx_size,
+                        fills_block,
+                        ist: super::Ist::OFF,
+                        cctx: 0,
+                    });
+                }
+            }
+        } else {
+            for (plane, x, y, tx_size, fills_block) in units {
+                let (sx, sy) = if plane > 0 {
+                    (sub_x, sub_y)
+                } else {
+                    (false, false)
+                };
+                if x < (mi_cols * 4) >> u8::from(sx) && y < (mi_rows * 4) >> u8::from(sy) {
+                    blocks.push(TransformBlock {
+                        tx_type: TxType::DctDct,
+                        plane,
+                        x,
+                        y,
+                        tx_size,
+                        fills_block,
+                        ist: super::Ist::OFF,
+                        cctx: 0,
+                    });
+                }
+            }
         }
         if self.tools.lossless {
             self.lossless_tx_size_leaf = core::mem::take(&mut self.next_lossless_tx_size);
             let luma = lossless_luma_tx_size(leaf, self.lossless_tx_size_leaf)?;
-            blocks = lossless_units(&blocks, (mi_cols * 4, mi_rows * 4), (sub_x, sub_y), luma)?;
+            *blocks = lossless_units(blocks, (mi_cols * 4, mi_rows * 4), (sub_x, sub_y), luma)?;
         }
         let mut residual = core::mem::take(&mut state.residual_cache);
         residual.clear();
@@ -1195,7 +1256,7 @@ impl IntraTileSyntax {
                     self.inter_chroma_tx_type(leaf, &blocks[..index], &blocks[index])?;
             }
         }
-        Ok(blocks)
+        Ok(())
     }
 
     /// The type of chroma block `chroma` of the planned inter leaf `leaf`
@@ -1264,6 +1325,15 @@ impl IntraTileSyntax {
         blocks: &[TransformBlock],
         levels: &[Vec<i32>],
     ) -> Result<()> {
+        self.reconstruct_inter_with_eobs(blocks, levels, None)
+    }
+
+    pub(crate) fn reconstruct_inter_with_eobs(
+        &mut self,
+        blocks: &[TransformBlock],
+        levels: &[Vec<i32>],
+        known_eobs: Option<&[usize]>,
+    ) -> Result<()> {
         let segment = usize::from(self.leaf_segment());
         let any_tcq = blocks.iter().any(|tx| self.uses_tcq(tx));
         let mut tcq_levels: Vec<Vec<i32>> = Vec::new();
@@ -1290,6 +1360,8 @@ impl IntraTileSyntax {
             let empty = levels.is_empty();
             let eob = if empty {
                 0
+            } else if !use_tcq && let Some(eob) = known_eobs.and_then(|e| e.get(index).copied()) {
+                eob
             } else {
                 super::coefficient_scan(tx)?
                     .iter()
@@ -1456,6 +1528,18 @@ impl IntraTileSyntax {
         let motion = state.planned.as_ref().ok_or(NO_INTER_LEAF)?.motion;
         self.put_mode_symbols(leaf, motion, symbols)?;
         Ok(motion.coded_mvds().to_vec())
+    }
+
+    pub(crate) fn write_inter_modes_and_mvds(
+        &mut self,
+        leaf: &LeafBlock,
+        symbols: &mut impl SymbolSink,
+    ) -> Result<()> {
+        let state = self.inter_ref()?;
+        let motion = state.planned.as_ref().ok_or(NO_INTER_LEAF)?.motion;
+        self.put_mode_symbols(leaf, motion, symbols)?;
+        let mvds = motion.coded_mvds();
+        self.write_mvds(&mvds, symbols)
     }
 
     /// Prices into `symbols` the mode syntax and the motion vector difference

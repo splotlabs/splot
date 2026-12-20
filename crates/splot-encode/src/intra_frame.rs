@@ -1073,12 +1073,14 @@ impl IntraFrameCoder {
             open_loop,
         )
         .map_err(coding("motion search"))?;
+        let fast_md_level = self.preset.fast_md.at(context);
         let inter_intrabc = core.inter.as_ref().and_then(|inter| inter.allow_intrabc);
-        let bv_search =
-            (core.allow_intrabc == Some(true) || inter_intrabc == Some(true)).then(|| {
-                let (luma, stride, width, height) = padded.luma();
-                BvSearch::new(luma, stride, (width, height))
-            });
+        let bv_search = ((fast_md_level == 0 || core.allow_intrabc == Some(true))
+            && (core.allow_intrabc == Some(true) || inter_intrabc == Some(true)))
+        .then(|| {
+            let (luma, stride, width, height) = padded.luma();
+            BvSearch::new(luma, stride, (width, height))
+        });
         let (padded, motion, bv_search) = (&padded, motion.as_ref(), bv_search.as_ref());
         let (bit_depth, preset) = (self.bit_depth, &self.preset);
         let sb_cols = mi_cols.div_ceil(sb / 4);
@@ -1108,12 +1110,9 @@ impl IntraFrameCoder {
         }
         let intra = std::sync::Mutex::new(Vec::new());
         let trace = crate::trace::FrameCollector::new(self.trace.as_ref(), plan.display_index);
-        let fast_md_level = self.preset.fast_md.at(context);
         let single_pass = fast_md_level >= 2
             && self.preset.fast_partition.at(context) >= 3
-            && bru_modes.is_none()
-            && bv_search.is_none()
-            && !self.preset.palette;
+            && bru_modes.is_none();
         let may_replay =
             crate::loop_filter::may_need_tile_replay(&self.sequence, &self.preset, context, qindex);
         let mut ref_facts = None;
@@ -1923,6 +1922,16 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         TransformDecision::from_into(|levels| self.code_into(syntax, tx, prediction, levels))
     }
 
+    fn code_workspace_into(
+        &mut self,
+        syntax: &mut IntraTileSyntax,
+        tx: &TransformBlock,
+        out: &mut Vec<i32>,
+    ) -> Option<core::result::Result<(TxType, Ist, u8), TileWriterError>> {
+        syntax.workspace_strided(tx)?;
+        Some(self.code_with_pred(syntax, tx, None, out))
+    }
+
     fn code_into(
         &mut self,
         syntax: &mut IntraTileSyntax,
@@ -1930,36 +1939,7 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         prediction: &[u16],
         out: &mut Vec<i32>,
     ) -> core::result::Result<(TxType, Ist, u8), TileWriterError> {
-        let q = (self.qindex, self.bit_depth, DEADZONE_ROUNDING_Q8);
-        if self
-            .fast_zero_cache
-            .check(syntax, self.source.at(tx), prediction, tx, q)
-        {
-            out.clear();
-            return Ok((tx.tx_type, tx.ist, 0));
-        }
-        let mut scratch = core::mem::take(&mut self.scratch);
-        let [residual, coeffs, dequant] = &mut scratch;
-        syntax.set_scalar_trial(self.candidate || self.trial || self.scalar);
-        let tcq_on = syntax.uses_tcq(tx);
-        let (params, forward) = self.forward(tx, syntax, tcq_on, prediction, residual, coeffs)?;
-        let len = forward.coeff_width() * forward.coeff_height();
-        if let Some(secondary) = syntax.secondary_transform(tx)? {
-            kernels()
-                .forward_ist(&secondary_transform_layout(&secondary)?, &mut coeffs[..len])
-                .map_err(kernel)?;
-        }
-        let res = self.levels_into(
-            syntax,
-            tx,
-            (&params, &forward),
-            &coeffs[..len],
-            dequant,
-            out,
-        );
-        self.scratch = scratch;
-        res?;
-        Ok((tx.tx_type, tx.ist, 0))
+        self.code_with_pred(syntax, tx, Some(prediction), out)
     }
 
     /// Both blocks coded plainly, and in a leaf's final trial with the
@@ -2184,11 +2164,6 @@ impl SourceResidualCoder<'_> {
         }
         let dequant = &mut dequant[..len];
         let use_tcq = syntax.uses_tcq(tx);
-        let mut levels = core::mem::take(&mut self.levels_buf);
-        if levels.len() < len {
-            levels.resize(len, 0);
-        }
-        let levels_slice = &mut levels[..len];
         let mut user_4x4 = [0u8; 16];
         let block = self.rdoq_block(tx, params, forward, &mut user_4x4)?;
         let parity = syntax.parity_hiding(tx);
@@ -2196,13 +2171,24 @@ impl SourceResidualCoder<'_> {
         let every_type = self.preset.rdoq_every_type && !self.trial;
         let rdoq_type = every_type || (tx.tx_type as u8) < TxType::Idtx as u8;
         let use_rdoq = self.preset.rdoq && !self.candidate && rdoq_type && !fsc;
+        if parity.is_none() && !use_tcq && !use_rdoq {
+            let quantizer = block.quantizer(DEADZONE_ROUNDING_Q8).map_err(kernel)?;
+            out.resize(len, 0);
+            let nz = kernels()
+                .quantize(&quantizer, coeffs, &mut out[..len], dequant)
+                .map_err(kernel)?;
+            if nz == 0 {
+                out.clear();
+            }
+            return Ok(());
+        }
+        let mut levels = core::mem::take(&mut self.levels_buf);
+        if levels.len() < len {
+            levels.resize(len, 0);
+        }
+        let levels_slice = &mut levels[..len];
         let mut fast_zero = false;
-        let need_q8 = use_tcq || use_rdoq || parity.is_some();
-        let lambda_q8 = if need_q8 {
-            self.coeff_lambda_q8(tx)?
-        } else {
-            0
-        };
+        let lambda_q8 = self.coeff_lambda_q8(tx)?;
         let (rows, trellis) = &mut self.rates;
         if use_tcq {
             let mut rates = CdfCoeffRates::new(syntax, tx, rows);
@@ -2248,7 +2234,9 @@ impl SourceResidualCoder<'_> {
             fast_zero = false;
         }
         out.clear();
-        if !fast_zero && levels_slice.iter().any(|&v| v != 0) {
+        if !fast_zero
+            && ((!use_tcq && !use_rdoq && parity.is_none()) || levels_slice.iter().any(|&v| v != 0))
+        {
             out.extend_from_slice(levels_slice);
         }
         self.levels_buf = levels;
@@ -2292,10 +2280,76 @@ impl SourceResidualCoder<'_> {
         })
     }
 
+    fn code_with_pred(
+        &mut self,
+        syntax: &mut IntraTileSyntax,
+        tx: &TransformBlock,
+        prediction: Option<&[u16]>,
+        out: &mut Vec<i32>,
+    ) -> core::result::Result<(TxType, Ist, u8), TileWriterError> {
+        let fallback_stride = if prediction.is_some() {
+            1usize << tx_log2(tx.tx_size)?.0
+        } else {
+            0
+        };
+        let q = (self.qindex, self.bit_depth, DEADZONE_ROUNDING_Q8);
+        let skip = match prediction {
+            Some(p) => Some((p, fallback_stride)),
+            None => syntax.workspace_strided(tx),
+        }
+        .is_some_and(|pred| {
+            self.fast_zero_cache
+                .check_strided(syntax, self.source.at(tx), pred, tx, q)
+        });
+        if skip {
+            out.clear();
+            return Ok((tx.tx_type, tx.ist, 0));
+        }
+        let mut scratch = core::mem::take(&mut self.scratch);
+        let [residual, coeffs, dequant] = &mut scratch;
+        syntax.set_scalar_trial(self.candidate || self.trial || self.scalar);
+        let tcq_on = syntax.uses_tcq(tx);
+        let fwd = match prediction {
+            Some(p) => Some((p, fallback_stride)),
+            None => syntax.workspace_strided(tx),
+        }
+        .ok_or(TileWriterError::Shape("clipped workspace"))
+        .and_then(|pred| self.forward_strided(tx, syntax, tcq_on, pred, residual, coeffs));
+        let res = fwd.and_then(|(params, forward)| {
+            let len = forward.coeff_width() * forward.coeff_height();
+            if let Some(secondary) = syntax.secondary_transform(tx)? {
+                kernels()
+                    .forward_ist(&secondary_transform_layout(&secondary)?, &mut coeffs[..len])
+                    .map_err(kernel)?;
+            }
+            self.levels_into(
+                syntax,
+                tx,
+                (&params, &forward),
+                &coeffs[..len],
+                dequant,
+                out,
+            )
+        });
+        self.scratch = scratch;
+        res?;
+        Ok((tx.tx_type, tx.ist, 0))
+    }
+
     pub(crate) fn source_residual(
         &self,
         tx: &TransformBlock,
         prediction: &[u16],
+        residual: &mut Vec<i32>,
+    ) -> core::result::Result<(u32, u32), TileWriterError> {
+        let (log2_w, _) = tx_log2(tx.tx_size)?;
+        self.source_residual_strided(tx, (prediction, 1usize << log2_w), residual)
+    }
+
+    pub(crate) fn source_residual_strided(
+        &self,
+        tx: &TransformBlock,
+        (prediction, pred_stride): (&[u16], usize),
         residual: &mut Vec<i32>,
     ) -> core::result::Result<(u32, u32), TileWriterError> {
         let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
@@ -2305,7 +2359,14 @@ impl SourceResidualCoder<'_> {
         if residual.len() < w * h {
             residual.resize(w * h, 0);
         }
-        kernels().residual(source, stride, prediction, w, dims, &mut residual[..w * h]);
+        kernels().residual(
+            source,
+            stride,
+            prediction,
+            pred_stride,
+            dims,
+            &mut residual[..w * h],
+        );
         Ok((log2_w, log2_h))
     }
 
@@ -2319,6 +2380,19 @@ impl SourceResidualCoder<'_> {
         coeffs: &mut Vec<i32>,
     ) -> core::result::Result<(DequantBlockParams, ForwardTransform2d), TileWriterError> {
         let size = self.source_residual(tx, prediction, residual)?;
+        self.forward_residual(tx, syntax, use_tcq, size, residual, coeffs)
+    }
+
+    pub(crate) fn forward_strided(
+        &self,
+        tx: &TransformBlock,
+        syntax: &IntraTileSyntax,
+        use_tcq: bool,
+        prediction: (&[u16], usize),
+        residual: &mut Vec<i32>,
+        coeffs: &mut Vec<i32>,
+    ) -> core::result::Result<(DequantBlockParams, ForwardTransform2d), TileWriterError> {
+        let size = self.source_residual_strided(tx, prediction, residual)?;
         self.forward_residual(tx, syntax, use_tcq, size, residual, coeffs)
     }
 
@@ -2371,9 +2445,15 @@ impl SourceResidualCoder<'_> {
             ));
             return Ok((params, forward));
         }
-        kernels()
-            .forward_transform_2d(&forward, res_in, coeffs_out)
-            .map_err(kernel)?;
+        if self.fast_zero_cache.is_enabled() && forward.is_dct_dct() {
+            forward
+                .forward_fast_dct(res_in, coeffs_out)
+                .map_err(kernel)?;
+        } else {
+            kernels()
+                .forward_transform_2d(&forward, res_in, coeffs_out)
+                .map_err(kernel)?;
+        }
         Ok((params, forward))
     }
 }

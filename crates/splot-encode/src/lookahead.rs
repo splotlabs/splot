@@ -45,7 +45,7 @@ const MIN_CUT_INTRA_PER_BLOCK: u64 = 256;
 /// Downscaling by 4 starts above this many luma samples.
 const QUARTER_SCALE_ABOVE: u64 = 1920 * 1088;
 /// Minimum luma sample count for quarter-scale lookahead under `fast_md >= 2`.
-const FAST_QUARTER_SCALE_FROM: u64 = 1280 * 720;
+const FAST_QUARTER_SCALE_FROM: u64 = 352 * 288;
 
 /// The best inter prediction of one block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +72,10 @@ pub(crate) struct Lookahead {
     ranges: hme::Ranges,
     pool: Option<WorkerPool>,
     fast_analysis: bool,
+    fast_hme: bool,
+    screen_detect: bool,
+    is_screen: bool,
+    has_prev_ratio: bool,
     frames: VecDeque<Analysis>,
     motion: BTreeMap<(u64, u64), Vec<BlockMotion>>,
     /// The open-loop motion of each searched pair whose current frame is not
@@ -88,6 +92,7 @@ impl Lookahead {
     /// of `preset` on `pool` when there is one.
     pub(crate) fn new(config: &Config, preset: &PresetParams, pool: Option<WorkerPool>) -> Self {
         let fast_analysis = preset.fast_md.values().iter().any(|&v| v >= 2);
+        let fast_hme = fast_analysis && preset.mini_gop_size <= 1 && preset.lookahead_frames <= 1;
         let area = u64::from(config.width) * u64::from(config.height);
         let shift =
             if area > QUARTER_SCALE_ABOVE || (fast_analysis && area >= FAST_QUARTER_SCALE_FROM) {
@@ -103,6 +108,10 @@ impl Lookahead {
             ranges: hme::Ranges::new(preset),
             pool,
             fast_analysis,
+            fast_hme,
+            screen_detect: preset.screen_detect,
+            is_screen: false,
+            has_prev_ratio: false,
             frames: VecDeque::new(),
             motion: BTreeMap::new(),
             fields: (preset.me_seeds > 0
@@ -133,7 +142,10 @@ impl Lookahead {
     /// Analyses `frame`, the frame after the last one pushed. Returns whether
     /// it is a scene cut against that frame.
     pub(crate) fn push(&mut self, frame: &SourceFrame, display_index: u64) -> bool {
-        let (full, pyramid) = if self.fast_analysis {
+        if self.screen_detect && display_index == 0 {
+            self.is_screen = crate::screen::is_screen_content(frame);
+        }
+        let (full, pyramid) = if self.fast_hme && !self.is_screen {
             (None, Pyramid::from_source(frame))
         } else {
             let full = hme::full_level(frame);
@@ -169,8 +181,13 @@ impl Lookahead {
         let ratio = best_sum * 100 / intra_sum.max(1);
         let cut = intra_sum >= MIN_CUT_INTRA_PER_BLOCK * intra.len() as u64
             && ratio >= SCENE_CUT_PERCENT
-            && ratio >= self.last_ratio + SCENE_CUT_JUMP_PERCENT;
+            && if self.fast_analysis && !self.has_prev_ratio {
+                ratio >= 92
+            } else {
+                ratio >= self.last_ratio + SCENE_CUT_JUMP_PERCENT
+            };
         self.last_ratio = ratio;
+        self.has_prev_ratio = true;
         cut
     }
 
@@ -306,7 +323,7 @@ impl Lookahead {
         let (now, then) = (self.frame(current)?, self.frame(reference)?);
         let levels = ((fulls.0, &now.pyramid), (fulls.1, &then.pyramid));
         let distance = current.abs_diff(reference);
-        let search = if self.fast_analysis {
+        let search = if self.fast_hme && !self.is_screen {
             hme::search_fast
         } else {
             hme::search

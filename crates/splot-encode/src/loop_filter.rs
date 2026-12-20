@@ -767,6 +767,55 @@ impl Search<'_> {
         let cdef = filter.enable_cdef
             && preset.cdef_strengths > 0
             && !(self.use_fast_cdef && skip_post_cdef);
+        let will_lr = filter.enable_restoration
+            && !skip_post_cdef
+            && (!filter.lr_pc_wiener_disabled
+                || (!filter.lr_wiener_nonsep_disabled && preset.wiener_ns > 0)
+                || (!filter.lr_uv_wiener_nonsep_disabled && preset.wiener_ns > 0));
+        let gdf_cap = match self.fast_level {
+            0 => usize::from(preset.gdf_candidates),
+            1 => usize::from(preset.gdf_candidates).min(4),
+            _ if skip_post_cdef => 0,
+            _ => usize::from(preset.gdf_candidates).min(2),
+        };
+        if self.fast_level >= 3
+            && self.use_fast_cdef
+            && cdef
+            && !ccso
+            && !will_lr
+            && (!filter.enable_gdf || gdf_cap == 0)
+            && self.qindex >= 64
+        {
+            let (pri, sec) = cdef_strength_for_qindex(self.qindex, self.recon.bit_depth());
+            let has_chroma = self.recon.plane(PlaneId::U).is_some();
+            let (uv_pri, uv_sec) = if has_chroma { (pri, sec) } else { (0, 0) };
+            let set = CdefStrengthSet {
+                y_pri_strength: pri,
+                y_sec_strength: sec,
+                uv_pri_strength: uv_pri,
+                uv_sec_strength: uv_sec,
+            };
+            params.cdef_damping = cdef_damping(self.qindex, self.recon.bit_depth());
+            params.cdef_strengths = cdef_sets(&[set])?;
+            params.cdef_on_skip = matches!(filter.cdef_on_skip_txfm, CdefOnSkipTxfm::AlwaysOn);
+            syntax.cdef_indices = if params.cdef_on_skip {
+                let (rows, cols) = self.cdef_grid();
+                vec![Some(0); rows * cols]
+            } else {
+                self.recorder.single_set_cdef_indices(false)
+            };
+            let core = self.header(&params)?;
+            let frame = apply_loop_filters(
+                self.seq,
+                &core,
+                self.recorder,
+                self.recon,
+                (&syntax.cdef_indices, &[], None),
+                &[],
+            )
+            .map_err(coding("loop filters"))?;
+            return Ok((params, syntax, Some(frame)));
+        }
         let deblocked_frame = if params.deblocking == [false; 4] || !(cdef || ccso) {
             None
         } else {
@@ -1043,7 +1092,7 @@ impl Search<'_> {
         let sample_sse = |frame: &DecodedFrame<u16>| -> Vec<(u64, u64)> {
             if self.use_fast_cdef && self.fast_level >= 3 {
                 (0..units)
-                    .filter(|unit| ((unit / cols) + (unit % cols)).is_multiple_of(4))
+                    .filter(|unit| ((unit / cols) + (unit % cols)).is_multiple_of(8))
                     .map(|unit| {
                         (
                             self.sse(frame, 0, ((unit % cols) * 64, (unit / cols) * 64, 64, 64)),
@@ -1530,6 +1579,7 @@ pub(crate) fn may_need_tile_replay(
     let skip_post_cdef = fast_level >= 3 && context.frame == FrameKind::Leaf;
     let cdef = filter.enable_cdef
         && preset.cdef_strengths > 1
+        && fast_level < 3
         && !(preset.fast_md.at(context) > 0 && skip_post_cdef);
     let ccso = filter.enable_ccso && preset.ccso_candidates > 0 && !skip_post_cdef;
     let lr_luma = !filter.lr_pc_wiener_disabled
