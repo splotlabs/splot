@@ -222,7 +222,11 @@ fn idle_frames_are_passed_over_without_losing_events() {
                     };
                     gate.store(true, Ordering::Release);
                     if raise {
-                        core.raise_frame(&core.table.0.lock().live[i].tracker);
+                        let tracker = Arc::clone(&core.table.0.lock().live[i].tracker);
+                        let id = core::ptr::from_ref(&*core).addr();
+                        RUNNING.with_borrow_mut(|running| *running = Some((id, tracker)));
+                        wake.notify_many(0);
+                        RUNNING.with_borrow_mut(Option::take);
                     }
                 }
                 Cross => core.raise_cross(),
