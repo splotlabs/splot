@@ -261,13 +261,26 @@ impl Lambda {
         (self.scale_q16 as u64 * self.step_sq_q12) >> 12
     }
 
-    /// The `D + lambda * R`, in squared error, of a residual of Hadamard SATD
-    /// `satd` in a transform block of log2 size `size`: each coefficient
-    /// costs its magnitude times `sqrt(lambda)`. The SATD kernel's tiles of
-    /// side 8, or 4 in a thinner block, scale a coefficient by their side.
+    /// Estimated `D + lambda * R` of a residual with Hadamard SATD `satd`
+    /// in a block of log2 size `size`: linear up to `n * lambda`, logarithmic
+    /// (`0.5` bit/sample per doubling) above. SATD tiles of side 8 (or 4)
+    /// scale each coefficient by their side.
     pub(crate) fn residual_estimate(self, satd: u64, size: (u32, u32)) -> u64 {
         let tile_log2 = size.0.min(size.1).min(3);
-        (satd * self.sse_per_bit_q16().isqrt()) >> (8 + tile_log2)
+        let lam_q16 = u128::from(self.sse_per_bit_q16());
+        let sq_q8 = u128::from(self.sse_per_bit_q16().isqrt());
+        let lin_q16 = ((u128::from(satd) * sq_q8) >> tile_log2) << 8;
+        let n = 1u128 << (size.0 + size.1);
+        let cap_q16 = n * lam_q16;
+        if cap_q16 == 0 || lin_q16 <= cap_q16 {
+            return (lin_q16 >> 16) as u64;
+        }
+        let oct = (lin_q16 / cap_q16).ilog2();
+        let den_oct = cap_q16 << oct;
+        let frac = ((lin_q16 - den_oct) << 8) / den_oct;
+        let oct_q8 = (u128::from(oct) << 8) + frac;
+        let total_q16 = cap_q16 + ((n * lam_q16 * oct_q8) >> 9);
+        u64::try_from(total_q16 >> 16).unwrap_or(u64::MAX)
     }
 }
 

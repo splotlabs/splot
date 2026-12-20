@@ -626,3 +626,25 @@ fn the_level_walk_matches_the_per_position_walk() {
         "a width that does not divide the levels"
     );
 }
+
+#[test]
+fn residual_estimate_saturates_concavely_and_stays_monotone() {
+    let low = Lambda::from_qindex(100, BitDepth::Eight).unwrap();
+    let high = Lambda::from_qindex(160, BitDepth::Eight).unwrap();
+    let size = (3, 3);
+    assert_eq!(low.residual_estimate(0, size), 0);
+    let mut prev = 0;
+    for satd in [64, 512, 4_096, 32_768, 262_144] {
+        let est_low = low.residual_estimate(satd, size);
+        let est_high = high.residual_estimate(satd, size);
+        assert!(
+            est_low > prev,
+            "monotone in satd at {satd}: {est_low} <= {prev}"
+        );
+        assert!(est_high > est_low, "monotone in lambda at {satd}");
+        prev = est_low;
+    }
+    let a = low.residual_estimate(1 << 18, size);
+    let b = low.residual_estimate(1 << 19, size);
+    assert!(b - a < a / 4, "expected concave growth: {a} -> {b}");
+}
