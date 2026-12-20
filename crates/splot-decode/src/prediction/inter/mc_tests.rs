@@ -69,7 +69,7 @@ helpers! {
     }
     fn reset_tls() {
         COMPOUND_PREDICTION_BUFFERS.with(|s| s.set(None));
-        MC_SAMPLES_RECYCLER.with(|s| s.borrow_mut().clear());
+        MC_SAMPLE_BUFFERS.with(|s| s.set((Vec::new(), Vec::new())));
     }
     fn shifted_refs(w: usize, h: usize) -> [DecodedFrame<u8>; 2] {
         let pat = |x, y| ((x * 19 + y * 37 + x * y * 3) % 251) as u8;
@@ -286,7 +286,7 @@ test_fns! {
         let mut sc = McScratch::default();
         let use_bufs = || {
             let cp = with_cbuf(|b| { b[0].resize(64, 0); b[0].as_ptr() as usize });
-            let op = { let mut o = RecycledMcSamples::<u16>::take(); o.resize(64, 0); o.as_ptr() as usize };
+            let op = with_mc_samples::<u16, _>(|o| { o.resize(64, 0); o.as_ptr() as usize });
             [cp, op]
         };
         assert_eq!(sc.with_installed(use_bufs), sc.with_installed(use_bufs));

@@ -499,7 +499,10 @@ fn reset_grid_planes(
     Ok(())
 }
 
-fn take_spare_plane<T: Send + 'static>(plane: &mut Vec<T>, cells: usize) {
+fn take_spare_plane<T: crate::support::reusable_scratch::PooledSlot>(
+    plane: &mut Vec<T>,
+    cells: usize,
+) {
     if plane.capacity() == 0 {
         *plane = crate::support::reusable_scratch::take_pooled_vec(cells);
     }
