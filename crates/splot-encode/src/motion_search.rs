@@ -31,6 +31,7 @@ use crate::kernels::motion::{Motion, rounded_half_row};
 use crate::kernels::{BlockDims, kernels};
 use crate::preset::{PresetContext, PresetParams};
 use crate::rd::{Bits, Lambda, log2_q8};
+use crate::screen::InterHashIndex;
 use crate::tile_writer::{Result, TileWriterError};
 
 /// Coarse pyramid levels below full resolution.
@@ -137,6 +138,7 @@ pub(crate) struct MotionSearch {
     me_seeds: u32,
     compound_skip_sad: u64,
     fast_me: u8,
+    hash_index: Option<InterHashIndex>,
 }
 
 /// The open-loop view of one leaf against one reference: the vectors of its
@@ -190,6 +192,7 @@ impl MotionSearch {
         } else {
             syntax.reference_count()
         };
+        let mut ref_shift = 9u8;
         let mut references = Vec::with_capacity(ref_cap);
         for ref_frame in 0..ref_cap {
             let (base, scaled) = syntax.with_luma_subpel(
@@ -197,6 +200,7 @@ impl MotionSearch {
                 (0, 0, 8, 8),
                 (MotionVector::default(), InterpolationFilter::EightTap),
                 |view: &PlaneSlice<'_, u16>, params| {
+                    ref_shift = params.bit_depth.bits() + 1;
                     if params.step_x == SCALE_ONE
                         && params.step_y == SCALE_ONE
                         && view.width() >= vis_w
@@ -227,6 +231,17 @@ impl MotionSearch {
         } else {
             Pyramid::build(Plane::from_strided(luma, stride, width, height), false)
         };
+        let hash_index = (preset.palette && preset.fsc)
+            .then(|| {
+                let refs: Vec<_> = references.iter().map(|r| (&r.full, r.scaled)).collect();
+                InterHashIndex::build(
+                    &source.full,
+                    &refs,
+                    fast_me <= 1 && preset.min_block_log2.at(context) <= 2,
+                    ref_shift,
+                )
+            })
+            .flatten();
         Ok(Some(Self {
             references,
             source,
@@ -238,6 +253,7 @@ impl MotionSearch {
             me_seeds: u32::from(preset.me_seeds),
             compound_skip_sad: u64::from(preset.compound_skip_sad),
             fast_me,
+            hash_index,
         }))
     }
 
@@ -324,7 +340,7 @@ impl MotionSearch {
             let Some(candidate) = self.references[ref_frame].level(coarse) else {
                 continue;
             };
-            let mut positions = [(0i32, 0i32); 4];
+            let mut positions = [(0i32, 0i32); 6];
             let mut len = 0usize;
             let mut push = |mv: MotionVector| {
                 let pos = (mv.col.div_euclid(scale), mv.row.div_euclid(scale));
@@ -343,6 +359,14 @@ impl MotionSearch {
             for &mv in mvs.near.iter().take(2) {
                 push(mv);
             }
+            if let Some(index) = self.hash_index.as_ref() {
+                for &(dx, dy) in index.dominant(ref_frame).iter().take(2) {
+                    push(MotionVector {
+                        row: dy * FULL,
+                        col: dx * FULL,
+                    });
+                }
+            }
             let mut best: Option<u32> = None;
             for &(dx, dy) in &positions[..len] {
                 if let Some(pred) = candidate.block(sx + dx, sy + dy, dims.width(), dims.height()) {
@@ -353,6 +377,18 @@ impl MotionSearch {
             sads[ref_frame] = best;
         }
         select_hme_refs(&sads[..count], backward_mask, margin)
+    }
+
+    fn hash_search_cost(
+        &self,
+        ref_frame: usize,
+        block: (usize, usize, usize, usize),
+        pred: MotionVector,
+    ) -> Option<((i32, i32), u64, u32)> {
+        let index = self.hash_index.as_ref()?;
+        let reference = self.references.get(ref_frame)?;
+        let rate = |col: i32, row: i32| self.rate(MotionVector { row, col }, pred);
+        index.search(&self.source.full, &reference.full, ref_frame, block, &rate)
     }
 
     /// The vector, in `1/8` samples, that predicts the luma `block` (`left,
@@ -375,12 +411,21 @@ impl MotionSearch {
             .then(|| self.open_loop_leaf(ref_frame, block))
             .flatten();
         if self.fast_me >= 2 || (self.fast_me == 1 && self.source.max_level() == 0) {
-            let ((dx, dy), vertical_axis) =
-                self.fast_fullpel(&reference.full, block, seeds, open_loop.as_ref(), pred);
+            let ((dx, dy), vertical_axis, _, exact) = self.fast_fullpel_capped(
+                (&reference.full, Some(ref_frame)),
+                block,
+                seeds,
+                open_loop.as_ref(),
+                pred,
+                16,
+            );
             let mv = MotionVector {
                 row: dy * FULL,
                 col: dx * FULL,
             };
+            if exact {
+                return Ok(mv);
+            }
             return self.fast_subpel(syntax, ref_frame, block, mv, pred, vertical_axis);
         }
         let (left, top, width, height) = block;
@@ -486,10 +531,28 @@ impl MotionSearch {
                 consider(&mut best, 0, at_level(seed, 0));
             }
         }
+        let best_rate = self.rate(
+            MotionVector {
+                row: best.1.1 * FULL,
+                col: best.1.0 * FULL,
+            },
+            pred_mv,
+        );
+        let mut exact = best.0 <= best_rate;
+        if !exact
+            && let Some((hpos, hcost, hsad)) = self.hash_search_cost(ref_frame, block, pred_mv)
+            && hcost <= best.0
+        {
+            best = (hcost, hpos);
+            exact = hsad == 0;
+        }
         let mut mv = MotionVector {
             row: best.1.1 * FULL,
             col: best.1.0 * FULL,
         };
+        if exact {
+            return Ok(mv);
+        }
         if self.fast_me > 0 {
             return self.fast_subpel(syntax, ref_frame, block, mv, pred, false);
         }
@@ -518,6 +581,7 @@ impl MotionSearch {
     /// level 0 when coarse pyramids are omitted. Returns `((dx, dy), vertical)`
     /// where `vertical` marks the winning gradient axis for level-3 half-pel
     /// probing.
+    #[cfg(test)]
     fn fast_fullpel(
         &self,
         reference: &Plane<u16>,
@@ -526,43 +590,46 @@ impl MotionSearch {
         open_loop: Option<&OpenLoopLeaf>,
         pred: MotionVector,
     ) -> ((i32, i32), bool) {
-        let (pos, vert, _) = self.fast_fullpel_capped(reference, block, seeds, open_loop, pred, 16);
+        let (pos, vert, _, _) =
+            self.fast_fullpel_capped((reference, None), block, seeds, open_loop, pred, 16);
         (pos, vert)
     }
 
     fn fast_fullpel_capped(
         &self,
-        reference: &Plane<u16>,
+        (reference, ref_frame): (&Plane<u16>, Option<usize>),
         block: (usize, usize, usize, usize),
         seeds: &[MotionVector],
         open_loop: Option<&OpenLoopLeaf>,
         pred: MotionVector,
         seed_cap: usize,
-    ) -> ((i32, i32), bool, u64) {
+    ) -> ((i32, i32), bool, u64, bool) {
         let (left, top, width, height) = block;
         let decimate = usize::from(self.fast_me >= 3 && height >= 32);
         let Ok(dims) = BlockDims::new(width, height >> decimate) else {
-            return ((0, 0), false, u64::MAX);
+            return ((0, 0), false, u64::MAX, false);
         };
         let (sx, sy) = (left as i32, top as i32);
         let Some(src) = self.source.full.block(sx, sy, width, height) else {
-            return ((0, 0), false, u64::MAX);
+            return ((0, 0), false, u64::MAX, false);
         };
         let k = kernels();
         let (src_stride, ref_stride) = (
             self.source.full.stride << decimate,
             reference.stride << decimate,
         );
-        let score = |(dx, dy): (i32, i32)| -> Option<u64> {
+        let score_sad = |(dx, dy): (i32, i32)| -> Option<(u64, u32)> {
             let pred_block = reference.block(sx + dx, sy + dy, width, height)?;
-            let sad = u64::from(k.sad(src, src_stride, pred_block, ref_stride, dims)) << decimate;
+            let sad = k.sad(src, src_stride, pred_block, ref_stride, dims);
             let mv = MotionVector {
                 row: dy * FULL,
                 col: dx * FULL,
             };
-            Some(sad + self.rate(mv, pred))
+            Some(((u64::from(sad) << decimate) + self.rate(mv, pred), sad))
         };
+        let score = |pos: (i32, i32)| -> Option<u64> { score_sad(pos).map(|(cost, _)| cost) };
         let mut best = (u64::MAX, (0, 0));
+        let mut best_sad = u32::MAX;
         let mut seen = [(0i32, 0i32); 16];
         let mut seen_len = 0usize;
         let cap = seed_cap.min(seen.len());
@@ -580,15 +647,61 @@ impl MotionSearch {
             }
             seen[seen_len] = pos;
             seen_len += 1;
-            if let Some(cost) = score(pos)
+            if let Some((cost, sad)) = score_sad(pos)
                 && cost < best.0
             {
                 best = (cost, pos);
+                best_sad = sad;
+            }
+        }
+        if best_sad == 0 {
+            let exact = decimate == 0
+                || BlockDims::new(width, height).is_ok_and(|full_dims| {
+                    reference
+                        .block(sx + best.1.0, sy + best.1.1, width, height)
+                        .is_some_and(|p| {
+                            k.sad(src, self.source.full.stride, p, reference.stride, full_dims) == 0
+                        })
+                });
+            if exact {
+                return (best.1, false, best.0, true);
+            }
+        }
+        if let Some((hpos, hcost, hsad)) =
+            ref_frame.and_then(|r| self.hash_search_cost(r, block, pred))
+        {
+            if hsad == 0 {
+                let best_exact = decimate > 0
+                    && best.0 <= hcost
+                    && BlockDims::new(width, height).is_ok_and(|full_dims| {
+                        reference
+                            .block(sx + best.1.0, sy + best.1.1, width, height)
+                            .is_some_and(|p| {
+                                k.sad(src, self.source.full.stride, p, reference.stride, full_dims)
+                                    == 0
+                            })
+                    });
+                if best_exact {
+                    return (best.1, false, best.0, true);
+                }
+                if hcost <= best.0 || decimate > 0 {
+                    return (hpos, false, hcost, true);
+                }
+            }
+            let cand_cost = if decimate == 0 {
+                Some(hcost)
+            } else {
+                score(hpos)
+            };
+            if let Some(cost) = cand_cost
+                && cost < best.0
+            {
+                best = (cost, hpos);
             }
         }
         let limit = self.range.max(0);
         if limit == 0 {
-            return (best.1, false, best.0);
+            return (best.1, false, best.0, false);
         }
         let origin = best.1;
         let in_range = |(x, y): (i32, i32)| (x - origin.0).abs().max((y - origin.1).abs()) <= limit;
@@ -633,15 +746,15 @@ impl MotionSearch {
                     }
                     diamond(1, 2);
                 }
-                (best.1, false, best.0)
+                (best.1, false, best.0, false)
             }
             2 => {
                 diamond(1, 3);
-                (best.1, false, best.0)
+                (best.1, false, best.0, false)
             }
             _ => {
                 if best.0 <= (width * height) as u64 {
-                    return (best.1, false, best.0);
+                    return (best.1, false, best.0, false);
                 }
                 let center = best.1;
                 let mut next = best;
@@ -700,7 +813,7 @@ impl MotionSearch {
                 } else {
                     last_costs[0].min(last_costs[1]) < last_costs[2].min(last_costs[3])
                 };
-                (best.1, vertical, best.0)
+                (best.1, vertical, best.0, false)
             }
         }
     }
@@ -786,8 +899,8 @@ impl MotionSearch {
             .get(ref_frame)
             .ok_or(TileWriterError::Shape("reference frame"))?;
         let seed_cap = if self.fast_me >= 3 { 4 } else { 6 };
-        let (fullpel, vertical_axis, fullpel_cost) = self.fast_fullpel_capped(
-            &reference.full,
+        let (fullpel, vertical_axis, fullpel_cost, exact) = self.fast_fullpel_capped(
+            (&reference.full, Some(ref_frame)),
             block,
             seeds,
             open_loop.as_ref(),
@@ -798,6 +911,9 @@ impl MotionSearch {
             row: fullpel.1 * FULL,
             col: fullpel.0 * FULL,
         };
+        if exact {
+            return Ok((mv, fullpel_cost));
+        }
         if fullpel_cost != u64::MAX && (fullpel_cost * 3) / 2 > cutoff_cost {
             return Ok((mv, fullpel_cost));
         }
@@ -1900,6 +2016,7 @@ mod tests {
                 me_seeds: 4,
                 compound_skip_sad: 0,
                 fast_me,
+                hash_index: None,
             }
         };
         let block = (16, 16, 16, 16);
@@ -2094,5 +2211,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn inter_hash_index_recovers_large_shift_and_quantized_recon() {
+        let make_plane = |pad: usize, ox: usize, oy: usize, delta: i16| {
+            Plane::build(256, 192, pad, |y, row| {
+                row.fill(234);
+                if (oy + 8..oy + 16).contains(&y) {
+                    let dy = y - (oy + 8);
+                    for dx in 0..8 {
+                        let v = if (dx + dy * 2).is_multiple_of(3) {
+                            44i16
+                        } else {
+                            234i16
+                        };
+                        row[ox + 8 + dx] = (v + if (dx ^ dy) & 1 == 0 { delta } else { -delta })
+                            .clamp(0, 255) as u16;
+                    }
+                }
+            })
+        };
+        let reference = make_plane(EDGE, 16, 16, 0);
+        let source = make_plane(0, 160, 112, 0);
+        let idx = InterHashIndex::build(&source, &[(&reference, false)], true, 9).unwrap();
+        let hit = idx.search(&source, &reference, 0, (160, 112, 16, 16), &|_, _| 0);
+        assert_eq!(hit, Some(((-144, -96), 0, 0)));
+
+        let noisy_ref = make_plane(EDGE, 16, 16, 1);
+        let idx_q = InterHashIndex::build(&source, &[(&noisy_ref, false)], false, 9).unwrap();
+        let hit_q = idx_q.search(&source, &noisy_ref, 0, (160, 112, 16, 16), &|_, _| 0);
+        assert_eq!(hit_q.map(|(mv, ..)| mv), Some((-144, -96)));
     }
 }

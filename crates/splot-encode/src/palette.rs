@@ -20,6 +20,20 @@ pub(crate) struct PaletteSearch {
 }
 
 impl PaletteSearch {
+    /// Palette sizes worth RD-testing for a leaf with `distinct` unique
+    /// source luma values.
+    pub(crate) fn trial_sizes(distinct: usize) -> &'static [usize] {
+        const SMALL: [usize; 7] = [8, 7, 6, 5, 4, 3, 2];
+        const MED: [usize; 4] = [8, 6, 4, 2];
+        if !(2..=64).contains(&distinct) {
+            return &[];
+        }
+        if distinct <= 16 {
+            return &SMALL;
+        }
+        &MED
+    }
+
     /// Reads the luma source of `leaf` and counts its values; returns the
     /// number of distinct values.
     pub(crate) fn count(&mut self, source: &PaddedSource, leaf: &LeafBlock) -> Result<usize> {
@@ -48,31 +62,63 @@ impl PaletteSearch {
             return None;
         }
         let mut colors = [0u16; PALETTE_COLORS];
-        for (color, &(_, value)) in colors.iter_mut().zip(&self.runs[..size]) {
-            *color = value;
+        let (min_v, max_v) = (
+            self.sorted.first().copied().unwrap_or(0),
+            self.sorted.last().copied().unwrap_or(0),
+        );
+        let min_gap = ((max_v - min_v) / (size as u16 * 3)).max(2);
+        let mut picked = 0usize;
+        for &(_, value) in &self.runs {
+            if colors[..picked]
+                .iter()
+                .all(|&c| c.abs_diff(value) >= min_gap)
+            {
+                colors[picked] = value;
+                picked += 1;
+                if picked == size {
+                    break;
+                }
+            }
+        }
+        if picked < size {
+            for &(_, value) in &self.runs {
+                if !colors[..picked].contains(&value) {
+                    colors[picked] = value;
+                    picked += 1;
+                    if picked == size {
+                        break;
+                    }
+                }
+            }
         }
         colors[..size].sort_unstable();
         if self.runs.len() == size {
             return Some(palette(colors, size));
         }
         self.map.resize(self.block.len(), 0);
-        kernels().nearest_colours(&self.block, &colors[..size], &mut self.map);
-        let mut sums = [(0u64, 0u64, 0u64); PALETTE_COLORS];
-        for (&sample, &index) in self.block.iter().zip(&self.map) {
-            let seed = colors[usize::from(index)];
-            let sum = &mut sums[usize::from(index)];
-            *sum = (
-                sum.0 + u64::from(sample),
-                sum.1 + 1,
-                sum.2 + u64::from(sample == seed),
-            );
-        }
-        for (color, (sum, count, exact)) in colors.iter_mut().zip(sums) {
-            if exact * 2 < count {
-                *color = ((sum + count / 2) / count) as u16;
+        for _ in 0..4 {
+            let prev = colors;
+            kernels().nearest_colours(&self.block, &colors[..size], &mut self.map);
+            let mut sums = [(0u64, 0u64, 0u64); PALETTE_COLORS];
+            for (&sample, &index) in self.block.iter().zip(&self.map) {
+                let seed = colors[usize::from(index)];
+                let sum = &mut sums[usize::from(index)];
+                *sum = (
+                    sum.0 + u64::from(sample),
+                    sum.1 + 1,
+                    sum.2 + u64::from(sample == seed),
+                );
+            }
+            for (color, (sum, count, exact)) in colors.iter_mut().zip(sums) {
+                if count > 0 && exact * 2 < count {
+                    *color = ((sum + count / 2) / count) as u16;
+                }
+            }
+            colors[..size].sort_unstable();
+            if colors[..size] == prev[..size] {
+                break;
             }
         }
-        colors[..size].sort_unstable();
         let mut kept = 0;
         for index in 0..size {
             if kept == 0 || colors[index] != colors[kept - 1] {
@@ -118,5 +164,37 @@ fn palette(colors: [u16; PALETTE_COLORS], size: usize) -> Palette {
     Palette {
         size: size as u8,
         colors,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_separates_anti_aliased_shades() {
+        let mut search = PaletteSearch::default();
+        search.sorted.clear();
+        search.sorted.extend(core::iter::repeat_n(40u16, 30));
+        search.sorted.extend(core::iter::repeat_n(120u16, 20));
+        search.sorted.extend(core::iter::repeat_n(239u16, 40));
+        search.sorted.extend(core::iter::repeat_n(240u16, 500));
+        search.block.clone_from(&search.sorted);
+        search.runs = vec![(500, 240), (40, 239), (30, 40), (20, 120)];
+        let pal = search.palette(3).unwrap();
+        let colors = pal.colors();
+        assert_eq!(colors.len(), 3);
+        assert!(
+            colors.iter().any(|&c| c < 80),
+            "missing dark shade: {colors:?}"
+        );
+        assert!(
+            colors.iter().any(|&c| (80..=160).contains(&c)),
+            "missing mid shade: {colors:?}"
+        );
+        assert!(
+            colors.iter().any(|&c| c > 200),
+            "missing bright shade: {colors:?}"
+        );
     }
 }

@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 use crate::encoder_syntax::{
     ChromaMode, Dip, Dpcm, EncoderSyntaxError, INTERP_FILTERS, IntraMode, IntraModes,
-    IntraTileSyntax, JMVD_AMVD_SCALE_MODES, LeafBlock, MAX_CFL_ALPHA, Mrl, PALETTE_COLORS,
-    PartitionNode, SingleMvs, SyntaxSnapshot, TxPartition, WarpModel, tx_log2,
+    IntraTileSyntax, JMVD_AMVD_SCALE_MODES, LeafBlock, MAX_CFL_ALPHA, Mrl, PartitionNode,
+    SingleMvs, SyntaxSnapshot, TxPartition, WarpModel, tx_log2,
 };
 use splot_recon::InterpolationFilter;
 
@@ -1880,12 +1880,15 @@ impl TrialCoder<'_, '_> {
             return Ok(None);
         }
         let mut choice = self.best(leaf, luma, LUMA, start)?;
-        if self.preset.palette
-            && self.syntax.palette_allowed(leaf)
-            && self.coder.palette.count(self.coder.source, leaf)? >= 2
-        {
+        let pal_sizes = if self.preset.palette && self.syntax.palette_allowed(leaf) {
+            let distinct = self.coder.palette.count(self.coder.source, leaf)?;
+            crate::palette::PaletteSearch::trial_sizes(distinct)
+        } else {
+            &[]
+        };
+        if !pal_sizes.is_empty() {
             let mut candidates = vec![choice];
-            for size in (2..=PALETTE_COLORS).rev() {
+            for &size in pal_sizes {
                 if let Some(palette) = self.coder.palette.palette(size) {
                     let palette = LeafChoice::largest(IntraModes {
                         palette: Some(palette),

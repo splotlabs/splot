@@ -5,7 +5,573 @@
 //! distinct values in blocks that are not flat, camera content has many.
 
 use crate::frame::SourceFrame;
-use crate::kernels::kernels;
+use crate::hme::Plane;
+use crate::kernels::{BlockDims, kernels};
+
+const HASH_BUCKETS: usize = 1 << 14;
+const HASH_BUCKET_MASK: usize = HASH_BUCKETS - 1;
+const MAX_BUCKET_ENTRIES: usize = 16;
+const MAX_HASH_SUBBLOCKS: usize = 2;
+const MAX_HASH_CANDIDATES: usize = 8;
+const MAX_DOMINANT_MVS: usize = 4;
+const FULL: i32 = 8;
+
+#[derive(Clone, Copy)]
+struct HashEntry {
+    hash: u32,
+    packed_xy: u32,
+}
+
+struct DenseHashes {
+    hashes: Vec<u32>,
+    cols: usize,
+    rows: usize,
+}
+
+impl DenseHashes {
+    fn get(&self, x: usize, y: usize) -> Option<u32> {
+        (x < self.cols && y < self.rows).then(|| self.hashes[y * self.cols + x])
+    }
+}
+
+struct BlockHashTable {
+    side: usize,
+    uniform_factor: u32,
+    offsets: Vec<u32>,
+    entries: Vec<HashEntry>,
+}
+
+struct RefHashTables {
+    hash8: BlockHashTable,
+    coarse8: BlockHashTable,
+    hash4: Option<BlockHashTable>,
+    dominant: [(i32, i32); MAX_DOMINANT_MVS],
+    dominant_len: usize,
+}
+
+/// Per-frame exact and coarse block hash tables over unscaled references for
+/// screen-content inter motion search.
+pub(crate) struct InterHashIndex {
+    source8: DenseHashes,
+    source_coarse8: DenseHashes,
+    source4: Option<DenseHashes>,
+    refs: Vec<Option<RefHashTables>>,
+}
+
+#[inline]
+fn hash_bucket(hash: u32) -> usize {
+    ((hash.wrapping_mul(0x9E37_79B9) >> 18) as usize) & HASH_BUCKET_MASK
+}
+
+pub(crate) fn uniform_factor_8x8() -> u32 {
+    let ones = [1u16; 8];
+    let mut r = [0u32; 1];
+    kernels().row_hashes(&ones, &mut r);
+    let mut out = [0u32; 1];
+    kernels().column_hashes([&r; 8], &mut out);
+    out[0]
+}
+
+pub(crate) fn hash_row_4(row: &[u16], out: &mut [u32]) {
+    let count = row.len().saturating_sub(3).min(out.len());
+    for (x, dst) in out[..count].iter_mut().enumerate() {
+        let (a, b, c, d) = (
+            u32::from(row[x]),
+            u32::from(row[x + 1]),
+            u32::from(row[x + 2]),
+            u32::from(row[x + 3]),
+        );
+        *dst = a
+            .wrapping_add(b.wrapping_mul(0x9E37_79B1))
+            .wrapping_add(c.wrapping_mul(0x6C07_8965))
+            .wrapping_add(d.wrapping_mul(0x2545_F491));
+    }
+}
+
+pub(crate) fn hash_col_4(rows: [&[u32]; 4], out: &mut [u32]) {
+    let count = rows
+        .iter()
+        .map(|r| r.len())
+        .min()
+        .unwrap_or(0)
+        .min(out.len());
+    for x in 0..count {
+        out[x] = rows[0][x]
+            .wrapping_add(rows[1][x].wrapping_mul(0x85EB_CA77))
+            .wrapping_add(rows[2][x].wrapping_mul(0xC2B2_AE3D))
+            .wrapping_add(rows[3][x].wrapping_mul(0x27D4_EB2F));
+    }
+}
+
+pub(crate) fn uniform_factor_4x4() -> u32 {
+    let ones = [1u16; 4];
+    let mut r = [0u32; 1];
+    hash_row_4(&ones, &mut r);
+    let mut out = [0u32; 1];
+    hash_col_4([&r; 4], &mut out);
+    out[0]
+}
+
+fn compute_hashes(
+    plane: &Plane<u16>,
+    side: usize,
+    row_fn: impl Fn(&[u16], &mut [u32]),
+    col_fn: impl Fn(&[&[u32]], &mut [u32]),
+) -> DenseHashes {
+    let (cols, rows) = (
+        plane.width.saturating_sub(side - 1),
+        plane.height.saturating_sub(side - 1),
+    );
+    if cols == 0 || rows == 0 {
+        return DenseHashes {
+            hashes: Vec::new(),
+            cols: 0,
+            rows: 0,
+        };
+    }
+    let mut hashes = vec![0u32; cols * rows];
+    let mut ring = vec![0u32; cols * side];
+    for y in 0..plane.height {
+        let slot = (y % side) * cols;
+        row_fn(&plane.row(y)[..plane.width], &mut ring[slot..slot + cols]);
+        if y + 1 >= side {
+            let top = y + 1 - side;
+            let mut ptrs: [&[u32]; 8] = [&[]; 8];
+            for (j, ptr) in ptrs[..side].iter_mut().enumerate() {
+                let s = ((top + j) % side) * cols;
+                *ptr = &ring[s..s + cols];
+            }
+            col_fn(&ptrs[..side], &mut hashes[top * cols..][..cols]);
+        }
+    }
+    DenseHashes { hashes, cols, rows }
+}
+
+fn compute_coarse_8x8(plane: &Plane<u16>, shift: u8) -> DenseHashes {
+    let (cols, rows) = (
+        plane.width.saturating_sub(7),
+        plane.height.saturating_sub(7),
+    );
+    if cols == 0 || rows == 0 {
+        return DenseHashes {
+            hashes: Vec::new(),
+            cols: 0,
+            rows: 0,
+        };
+    }
+    let cols4 = plane.width - 3;
+    let mut hashes = vec![0u32; cols * rows];
+    let mut h4_ring = vec![0u32; cols4 * 4];
+    let mut q4_ring = vec![0u32; cols4 * 5];
+    let half = 1u32 << (shift - 1);
+    for y in 0..plane.height {
+        let row = &plane.row(y)[..plane.width];
+        let hdst = &mut h4_ring[(y % 4) * cols4..][..cols4];
+        for (x, dst) in hdst.iter_mut().enumerate() {
+            *dst = u32::from(row[x])
+                + u32::from(row[x + 1])
+                + u32::from(row[x + 2])
+                + u32::from(row[x + 3]);
+        }
+        if y >= 3 {
+            let ty4 = y - 3;
+            let r0 = &h4_ring[(ty4 % 4) * cols4..][..cols4];
+            let r1 = &h4_ring[((ty4 + 1) % 4) * cols4..][..cols4];
+            let r2 = &h4_ring[((ty4 + 2) % 4) * cols4..][..cols4];
+            let r3 = &h4_ring[((ty4 + 3) % 4) * cols4..][..cols4];
+            let qdst = &mut q4_ring[(ty4 % 5) * cols4..][..cols4];
+            for x in 0..cols4 {
+                qdst[x] = r0[x] + r1[x] + r2[x] + r3[x];
+            }
+            if ty4 >= 4 {
+                let ty = ty4 - 4;
+                let qt = &q4_ring[(ty % 5) * cols4..][..cols4];
+                let qm = &q4_ring[((ty + 2) % 5) * cols4..][..cols4];
+                let qb = &q4_ring[((ty + 4) % 5) * cols4..][..cols4];
+                let out = &mut hashes[ty * cols..][..cols];
+                for x in 0..cols {
+                    let (q00, q01, q10, q11, qmid) = (
+                        (qt[x] + half) >> shift,
+                        (qt[x + 4] + half) >> shift,
+                        (qb[x] + half) >> shift,
+                        (qb[x + 4] + half) >> shift,
+                        (qm[x + 2] + half) >> shift,
+                    );
+                    out[x] = if q00 == q01 && q00 == q10 && q00 == q11 && q00 == qmid {
+                        0
+                    } else {
+                        0x8000 | q00 | (q01 << 3) | (q10 << 6) | (q11 << 9) | (qmid << 12)
+                    };
+                }
+            }
+        }
+    }
+    DenseHashes { hashes, cols, rows }
+}
+
+impl BlockHashTable {
+    fn build(plane: &Plane<u16>, dense: &DenseHashes, side: usize, uniform_factor: u32) -> Self {
+        let mut raw_counts = vec![0u32; HASH_BUCKETS];
+        for y in 0..dense.rows {
+            let row = plane.row(y);
+            let hrow = &dense.hashes[y * dense.cols..][..dense.cols];
+            for (&h, &sample) in hrow.iter().zip(&row[..dense.cols]) {
+                if h != u32::from(sample).wrapping_mul(uniform_factor) {
+                    raw_counts[hash_bucket(h)] += 1;
+                }
+            }
+        }
+        let mut offsets = vec![0u32; HASH_BUCKETS + 1];
+        let mut total = 0u32;
+        for (b, &cnt) in raw_counts.iter().enumerate() {
+            offsets[b] = total;
+            total += cnt.min(MAX_BUCKET_ENTRIES as u32);
+        }
+        offsets[HASH_BUCKETS] = total;
+        let mut entries = vec![
+            HashEntry {
+                hash: 0,
+                packed_xy: 0
+            };
+            total as usize
+        ];
+        let (mut seen, mut written) = (vec![0u32; HASH_BUCKETS], vec![0u32; HASH_BUCKETS]);
+        for y in 0..dense.rows {
+            let row = plane.row(y);
+            let hrow = &dense.hashes[y * dense.cols..][..dense.cols];
+            for (x, (&h, &sample)) in hrow.iter().zip(&row[..dense.cols]).enumerate() {
+                if h == u32::from(sample).wrapping_mul(uniform_factor) {
+                    continue;
+                }
+                let b = hash_bucket(h);
+                let (raw, s, w) = (raw_counts[b], seen[b], written[b]);
+                seen[b] = s + 1;
+                let keep = raw <= MAX_BUCKET_ENTRIES as u32
+                    || (w < MAX_BUCKET_ENTRIES as u32
+                        && (u64::from(s) * MAX_BUCKET_ENTRIES as u64) / u64::from(raw)
+                            >= u64::from(w));
+                if keep {
+                    entries[offsets[b] as usize + w as usize] = HashEntry {
+                        hash: h,
+                        packed_xy: (x as u32) | ((y as u32) << 16),
+                    };
+                    written[b] = w + 1;
+                }
+            }
+        }
+        Self {
+            side,
+            uniform_factor,
+            offsets,
+            entries,
+        }
+    }
+
+    #[inline]
+    fn bucket(&self, hash: u32) -> &[HashEntry] {
+        let b = hash_bucket(hash);
+        &self.entries[self.offsets[b] as usize..self.offsets[b + 1] as usize]
+    }
+}
+
+fn dominant_frame_mvs(
+    source: &Plane<u16>,
+    src8: &DenseHashes,
+    src_coarse: &DenseHashes,
+    hash8: &BlockHashTable,
+    coarse8: &BlockHashTable,
+    u8x8: u32,
+) -> ([(i32, i32); MAX_DOMINANT_MVS], usize) {
+    let mut votes = [(0i32, 0i32, 0u16); 32];
+    let mut nvotes = 0usize;
+    let mut add_vote = |dx: i32, dy: i32| {
+        if (dx, dy) == (0, 0) {
+            return;
+        }
+        if let Some(slot) = votes[..nvotes].iter_mut().find(|v| v.0 == dx && v.1 == dy) {
+            slot.2 = slot.2.saturating_add(1);
+        } else if nvotes < votes.len() {
+            votes[nvotes] = (dx, dy, 1);
+            nvotes += 1;
+        }
+    };
+    for sy in (0..src8.rows).step_by(16) {
+        let row = source.row(sy);
+        for sx in (0..src8.cols).step_by(16) {
+            let h = src8.hashes[sy * src8.cols + sx];
+            let used_exact = h != u32::from(row[sx]).wrapping_mul(u8x8) && {
+                let b = hash8.bucket(h);
+                let cnt = b.iter().filter(|e| e.hash == h).count();
+                if (1..=4).contains(&cnt) {
+                    for e in b.iter().filter(|e| e.hash == h) {
+                        add_vote(
+                            (e.packed_xy & 0xFFFF) as i32 - sx as i32,
+                            (e.packed_xy >> 16) as i32 - sy as i32,
+                        );
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if !used_exact {
+                let ch = src_coarse.hashes[sy * src_coarse.cols + sx];
+                if ch != 0 {
+                    let b = coarse8.bucket(ch);
+                    let cnt = b.iter().filter(|e| e.hash == ch).count();
+                    if (1..=2).contains(&cnt) {
+                        for e in b.iter().filter(|e| e.hash == ch) {
+                            add_vote(
+                                (e.packed_xy & 0xFFFF) as i32 - sx as i32,
+                                (e.packed_xy >> 16) as i32 - sy as i32,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    votes[..nvotes].sort_unstable_by_key(|vote| core::cmp::Reverse(vote.2));
+    let mut out = [(0i32, 0i32); MAX_DOMINANT_MVS];
+    let mut len = 0usize;
+    for &(dx, dy, cnt) in &votes[..nvotes] {
+        if cnt < 2 || len >= MAX_DOMINANT_MVS {
+            break;
+        }
+        out[len] = (dx, dy);
+        len += 1;
+    }
+    (out, len)
+}
+
+impl InterHashIndex {
+    pub(crate) fn build(
+        source: &Plane<u16>,
+        references: &[(&Plane<u16>, bool)],
+        build_4x4: bool,
+        coarse_shift: u8,
+    ) -> Option<Self> {
+        let within = |p: &Plane<u16>| {
+            (8..usize::from(u16::MAX)).contains(&p.width)
+                && (8..usize::from(u16::MAX)).contains(&p.height)
+        };
+        if !within(source) {
+            return None;
+        }
+        let k = kernels();
+        let col8 = |rows: &[&[u32]], out: &mut [u32]| {
+            k.column_hashes(core::array::from_fn(|i| rows[i]), out);
+        };
+        let col4 = |rows: &[&[u32]], out: &mut [u32]| {
+            hash_col_4(core::array::from_fn(|i| rows[i]), out);
+        };
+        let (u8x8, u4x4) = (uniform_factor_8x8(), uniform_factor_4x4());
+        let source8 = compute_hashes(source, 8, |r, o| k.row_hashes(r, o), col8);
+        let source_coarse8 = compute_coarse_8x8(source, coarse_shift);
+        let source4 = build_4x4.then(|| compute_hashes(source, 4, hash_row_4, col4));
+        let refs = references
+            .iter()
+            .map(|&(ref_plane, scaled)| {
+                (!scaled && within(ref_plane)).then(|| {
+                    let d8 = compute_hashes(ref_plane, 8, |r, o| k.row_hashes(r, o), col8);
+                    let hash8 = BlockHashTable::build(ref_plane, &d8, 8, u8x8);
+                    let dc = compute_coarse_8x8(ref_plane, coarse_shift);
+                    let coarse8 = BlockHashTable::build(ref_plane, &dc, 8, 0);
+                    let hash4 = build_4x4.then(|| {
+                        let d4 = compute_hashes(ref_plane, 4, hash_row_4, col4);
+                        BlockHashTable::build(ref_plane, &d4, 4, u4x4)
+                    });
+                    let (dominant, dominant_len) = dominant_frame_mvs(
+                        source,
+                        &source8,
+                        &source_coarse8,
+                        &hash8,
+                        &coarse8,
+                        u8x8,
+                    );
+                    RefHashTables {
+                        hash8,
+                        coarse8,
+                        hash4,
+                        dominant,
+                        dominant_len,
+                    }
+                })
+            })
+            .collect();
+        Some(Self {
+            source8,
+            source_coarse8,
+            source4,
+            refs,
+        })
+    }
+
+    pub(crate) fn dominant(&self, ref_frame: usize) -> &[(i32, i32)] {
+        match self.refs.get(ref_frame).and_then(Option::as_ref) {
+            Some(rt) => &rt.dominant[..rt.dominant_len],
+            None => &[],
+        }
+    }
+
+    pub(crate) fn search(
+        &self,
+        source: &Plane<u16>,
+        ref_plane: &Plane<u16>,
+        ref_frame: usize,
+        block: (usize, usize, usize, usize),
+        rate: &impl Fn(i32, i32) -> u64,
+    ) -> Option<((i32, i32), u64, u32)> {
+        let rt = self.refs.get(ref_frame)?.as_ref()?;
+        let (left, top, width, height) = block;
+        let dims = BlockDims::new(width, height).ok()?;
+        let src_ptr = source.block(left as i32, top as i32, width, height)?;
+        let k = kernels();
+        let mut best: Option<((i32, i32), u64, u32)> = None;
+        for &(dx, dy) in &rt.dominant[..rt.dominant_len] {
+            if let Some(pred_ptr) =
+                ref_plane.block(left as i32 + dx, top as i32 + dy, width, height)
+            {
+                let sad = k.sad(src_ptr, source.stride, pred_ptr, ref_plane.stride, dims);
+                let cost = u64::from(sad) + rate(dx * FULL, dy * FULL);
+                if best.is_none_or(|(_, bc, _)| cost < bc) {
+                    best = Some(((dx, dy), cost, sad));
+                    if sad == 0 {
+                        return best;
+                    }
+                }
+            }
+        }
+        let area = (width * height) as u32;
+        if best.is_some_and(|(_, _, sad)| sad <= area) {
+            return best;
+        }
+        if width >= 8 && height >= 8 {
+            lookup_table(
+                source,
+                ref_plane,
+                &rt.hash8,
+                &self.source8,
+                block,
+                dims,
+                src_ptr,
+                rate,
+                &mut best,
+            );
+            if best.is_none_or(|(_, _, sad)| sad > area) {
+                lookup_table(
+                    source,
+                    ref_plane,
+                    &rt.coarse8,
+                    &self.source_coarse8,
+                    block,
+                    dims,
+                    src_ptr,
+                    rate,
+                    &mut best,
+                );
+            }
+        } else if let (Some(h4), Some(s4)) = (&rt.hash4, &self.source4) {
+            lookup_table(
+                source, ref_plane, h4, s4, block, dims, src_ptr, rate, &mut best,
+            );
+        }
+        best
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "hash table lookup helper")]
+fn lookup_table(
+    source: &Plane<u16>,
+    ref_plane: &Plane<u16>,
+    table: &BlockHashTable,
+    src_hashes: &DenseHashes,
+    (left, top, width, height): (usize, usize, usize, usize),
+    dims: BlockDims,
+    src_ptr: &[u16],
+    rate: &impl Fn(i32, i32) -> u64,
+    best: &mut Option<((i32, i32), u64, u32)>,
+) {
+    let side = table.side;
+    let probes = [
+        (0usize, 0usize),
+        (width - side, height - side),
+        ((width - side) / 2, (height - side) / 2),
+        (width - side, 0),
+        (0, height - side),
+        ((width - side) / 4, (height - side) / 4),
+    ];
+    let mut chosen = [(usize::MAX, 0usize, 0usize, 0u32); MAX_HASH_SUBBLOCKS];
+    let mut seen_probes = [(usize::MAX, usize::MAX); 6];
+    let mut nseen = 0usize;
+    for (ox, oy) in probes {
+        if seen_probes[..nseen].contains(&(ox, oy)) {
+            continue;
+        }
+        seen_probes[nseen] = (ox, oy);
+        nseen += 1;
+        let (sx, sy) = (left + ox, top + oy);
+        let Some(h) = src_hashes.get(sx, sy) else {
+            continue;
+        };
+        let Some(&sample) = source.row(sy).get(sx) else {
+            continue;
+        };
+        if h == u32::from(sample).wrapping_mul(table.uniform_factor) {
+            continue;
+        }
+        let matches = table.bucket(h).iter().filter(|e| e.hash == h).count();
+        if matches == 0 {
+            continue;
+        }
+        if let Some(pos) = chosen.iter().position(|&(c, ..)| matches < c) {
+            chosen.copy_within(pos..MAX_HASH_SUBBLOCKS - 1, pos + 1);
+            chosen[pos] = (matches, ox, oy, h);
+        }
+    }
+    let mut cands = [(0i32, 0i32); MAX_HASH_CANDIDATES];
+    let mut ncands = 0usize;
+    for &(matches, ox, oy, h) in &chosen {
+        if matches == usize::MAX {
+            break;
+        }
+        let (bx, by) = ((left + ox) as i32, (top + oy) as i32);
+        for entry in table.bucket(h) {
+            if entry.hash != h {
+                continue;
+            }
+            let delta = (
+                (entry.packed_xy & 0xFFFF) as i32 - bx,
+                (entry.packed_xy >> 16) as i32 - by,
+            );
+            if !cands[..ncands].contains(&delta) {
+                cands[ncands] = delta;
+                ncands += 1;
+                if ncands >= MAX_HASH_CANDIDATES {
+                    break;
+                }
+            }
+        }
+        if ncands >= MAX_HASH_CANDIDATES {
+            break;
+        }
+    }
+    let k = kernels();
+    for &(dx, dy) in &cands[..ncands] {
+        let Some(pred_ptr) = ref_plane.block(left as i32 + dx, top as i32 + dy, width, height)
+        else {
+            continue;
+        };
+        let sad = k.sad(src_ptr, source.stride, pred_ptr, ref_plane.stride, dims);
+        let cost = u64::from(sad) + rate(dx * FULL, dy * FULL);
+        if best.is_none_or(|(_, bc, _)| cost < bc) {
+            *best = Some(((dx, dy), cost, sad));
+            if sad == 0 {
+                break;
+            }
+        }
+    }
+}
 
 /// The side of the luma blocks the detector counts.
 const BLOCK: usize = 8;
