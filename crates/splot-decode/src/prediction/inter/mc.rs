@@ -401,23 +401,21 @@ mc_fns! {
             let bounds = ext_warp_bounds(&params, rect, plane, [bw, bh], sink.info().storage_luma_size(), scaling);
             if plane == PlaneId::U {
                 let other = view_of(PlaneId::V)?;
-                if (view.width(), view.height()) == (other.width(), other.height()) && let Some(outputs) = sink.chroma_rects_mut(target) {
-                    let [first, second] = outputs.map(|(output, stride)| ExtWarpOutput::Clipped { output, stride });
+                if (view.width(), view.height()) == (other.width(), other.height()) && let Some(outputs) = sink.chroma_rect_rows_mut(target) {
+                    let [first, second] = outputs.map(ExtWarpOutput::Clipped);
                     ext_warp_predict_block_with(backend, &mut [(view, first), (other, second)], &params, [bw, bh], bounds)?;
                     return Ok(true);
                 }
             }
             write_plane(backend, sink, plane, target, |output| {
-                let (output, stride) = whole_rows(output)?;
-                Ok(ext_warp_predict_block_with(backend, &mut [(view, ExtWarpOutput::Clipped { output, stride })], &params, [bw, bh], bounds)?)
+                Ok(ext_warp_predict_block_with(backend, &mut [(view, ExtWarpOutput::Clipped(output))], &params, [bw, bh], bounds)?)
             })?;
             return Ok(false);
         };
         let (vw, vh) = (bw.min(dst.width().saturating_sub(px)), bh.min(dst.height().saturating_sub(py)));
         let (bw, bh) = if vw > 0 && vh > 0 { (vw, vh) } else { (bw, bh) };
         write_plane(backend, sink, plane, PlaneRect::new(px, py, bw, bh)?, |out| {
-            let (out, stride) = whole_rows(out)?;
-            Ok(prepared.predict_clipped_into_with(backend, view, [px, py, bw, bh], out, stride)?)
+            Ok(prepared.predict_clipped_into_with(backend, view, [px, py, bw, bh], out)?)
         })?;
         Ok(false)
     };

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
+use crate::PlaneMut;
 use ext_warp_predict_block_with as ext_blk;
 use warp_predict_block_into_with as warp_blk;
 
@@ -105,7 +106,8 @@ fn sections_match_oracle() {
                 let prep = PreparedWarpPrediction::new(&prm).unwrap();
                 for (bw, bh) in [(8usize, 8usize), (16, 16), (24, 12), (12, 10)] {
                     let (st, mut out) = (bw + 3, vec![0u16; (bw + 3) * bh]);
-                    prep.predict_clipped_into_with(be, &v16, [4, 4, bw, bh], &mut out, st)
+                    let rows = PlaneMut::new(&mut out, st, bw, bh).unwrap();
+                    prep.predict_clipped_into_with(be, &v16, [4, 4, bw, bh], rows)
                         .unwrap();
                     for sy in (0..bh).step_by(8) {
                         for sx in (0..bw).step_by(8) {
@@ -133,8 +135,7 @@ fn sections_match_oracle() {
                             be,
                             &p8.as_plane_ref(),
                             [4, 4, bw, bh],
-                            &mut o8,
-                            st,
+                            PlaneMut::new(&mut o8, st, bw, bh).unwrap(),
                         )
                         .unwrap();
                         for row in 0..bh {
@@ -194,17 +195,17 @@ fn ext_warp_and_validation_match_oracle() {
                             }
                         }
                     }
-                    let (output, stride) = (&mut g16[..], st);
+                    let output = PlaneMut::new(&mut g16, st, bw, bh).unwrap();
                     let mut planes = [
-                        (&v16, ExtWarpOutput::Clipped { output, stride }),
+                        (&v16, ExtWarpOutput::Clipped(output)),
                         (&v16, ExtWarpOutput::Compound(&mut gc)),
                     ];
                     ext_blk(be, &mut planes, &prm, [bw, bh], bnd).unwrap();
                     assert_eq!((&g16, &gc), (&w16, &wc));
                     if bd == BitDepth::Eight {
                         let mut g8 = vec![0x5au8; bh * st];
-                        let (output, stride) = (&mut g8[..], st);
-                        let mut planes = [(&v8, ExtWarpOutput::Clipped { output, stride })];
+                        let output = PlaneMut::new(&mut g8, st, bw, bh).unwrap();
+                        let mut planes = [(&v8, ExtWarpOutput::Clipped(output))];
                         ext_blk(be, &mut planes, &prm, [bw, bh], bnd).unwrap();
                         assert!(g8.iter().map(|&v| u16::from(v)).eq(w16));
                     }
@@ -228,12 +229,14 @@ fn ext_warp_and_validation_match_oracle() {
     let prep = PreparedWarpPrediction::new(&base).unwrap();
     let p16 = plane_from(16, 16, vec![0u8; 256]);
     let mut o8 = [0u8; 64];
+    let short = PlaneMut::new(&mut o8, 8, 8, 7).unwrap();
     assert!(
-        prep.predict_clipped_into_with(be, &p16.as_plane_ref(), [0, 0, 8, 8], &mut o8, 4)
+        prep.predict_clipped_into_with(be, &p16.as_plane_ref(), [0, 0, 8, 8], short)
             .is_err()
     );
+    let narrow = PlaneMut::new(&mut o8, 8, 4, 8).unwrap();
     assert!(
-        prep.predict_clipped_into_with(be, &p16.as_plane_ref(), [0, 0, 8, 8], &mut o8[..63], 8)
+        prep.predict_clipped_into_with(be, &p16.as_plane_ref(), [0, 0, 8, 8], narrow)
             .is_err()
     );
     let buf: Vec<u8> = (0..768).map(|i| ((i * 7 + 3) % 251) as u8).collect();
@@ -253,11 +256,11 @@ fn ext_warp_and_validation_match_oracle() {
     let mut planes = [(&part, ExtWarpOutput::Compound(&mut [0; 24]))];
     assert!(ext_blk(be, &mut planes, &pp, [6, 4], bnd).is_err());
     let (bad_bnd, mut cl) = (|_, _| [8, 0, 7, 15], [0u8; 32]);
-    let output = &mut cl[..];
-    let mut planes = [(&part, ExtWarpOutput::Clipped { output, stride: 4 })];
+    let output = PlaneMut::new(&mut cl, 4, 4, 8).unwrap();
+    let mut planes = [(&part, ExtWarpOutput::Clipped(output))];
     assert!(ext_blk(be, &mut planes, &pp, [4, 4], bad_bnd).is_err());
     assert!(ext_blk(be, &mut planes, &pp, [8, 4], bnd).is_err());
-    let (output, stride) = (&mut cl[..16], usize::MAX);
-    let mut planes = [(&part, ExtWarpOutput::Clipped { output, stride })];
-    assert!(ext_blk(be, &mut planes, &pp, [4, 4], bnd).is_err());
+    let output = PlaneMut::new(&mut cl[..16], 4, 4, 4).unwrap();
+    let mut planes = [(&part, ExtWarpOutput::Clipped(output))];
+    assert!(ext_blk(be, &mut planes, &pp, [4, 8], bnd).is_err());
 }

@@ -7,8 +7,8 @@ use super::{
     ProjectedCenter, WARP_FILTER_CENTER, WARP_FILTER_TAPS, WARPED_FILTERS, WARPED_TAPS,
     WARPEDDIFF_PREC_BITS, WarpPredictBlockParams, WarpShear, two_tap_phase,
 };
-use crate::PlaneSlice;
 use crate::format::ReconSample;
+use crate::{PlaneMut, PlaneSlice};
 
 const fn rows(even_odd: bool) -> [[u8; WARP_FILTER_TAPS]; 512] {
     let mut table = [[0; WARP_FILTER_TAPS]; 512];
@@ -226,16 +226,16 @@ impl RowProjection {
     }
 }
 
-type Placed<'a> = (&'a RowProjection, [i32; 4], usize, usize);
+type Placed<'a> = (&'a RowProjection, [i32; 4], usize);
 
 #[inline]
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 fn sections(
     reference: &PlaneSlice<'_, u8>,
-    (projection, shear, sections, stride): Placed<'_>,
-    output: &mut [u8],
-    mut section: impl FnMut(&Window<'_>, [i32; 2], &mut [u8]),
+    (projection, shear, sections): Placed<'_>,
+    output: &mut PlaneMut<'_, u8>,
+    mut section: impl FnMut(&Window<'_>, [i32; 2], &mut PlaneMut<'_, u8>),
 ) -> u64 {
     let two_tap = shear[0] == 0 && shear[1] == 0;
     let mut written = 0;
@@ -243,10 +243,10 @@ fn sections(
         let Some((window, phases)) = projection.place_window(reference, index, two_tap) else {
             continue;
         };
-        let Some(target) = output.get_mut(8 * index..8 * index + 7 * stride + 8) else {
+        let Some(mut target) = output.sub(8 * index, 0, 8, 8) else {
             continue;
         };
-        section(&window, phases, target);
+        section(&window, phases, &mut target);
         written |= 1 << index;
     }
     written
@@ -258,8 +258,7 @@ pub(super) fn put_row<T: ReconSample>(
     params: &WarpPredictBlockParams,
     shear: &WarpShear,
     sections: usize,
-    output: &mut [T],
-    stride: usize,
+    output: PlaneMut<'_, T>,
 ) -> u64 {
     const LIMIT: i32 = 1 << 20;
     if sections > 64
@@ -268,12 +267,12 @@ pub(super) fn put_row<T: ReconSample>(
     {
         return 0;
     }
-    let (Some(reference), Some(output)) = (reference.as_u8(), T::u8_slice_mut(output)) else {
+    let (Some(reference), Some(output)) = (reference.as_u8(), output.cast::<u8>()) else {
         return 0;
     };
     let projection = RowProjection::new(reference, params);
     let shear = [shear.alpha, shear.beta, shear.gamma, shear.delta];
-    let placed = (&projection, shear, sections, stride);
+    let placed = (&projection, shear, sections);
     #[cfg(target_arch = "x86_64")]
     if let Some(token) = backend.avx2_token() {
         return avx2::put_row(token, reference, placed, output);
@@ -289,9 +288,9 @@ pub(super) fn put_row<T: ReconSample>(
 #[cfg(target_arch = "x86_64")]
 mod avx2 {
     use super::{EVEN_ODD, NATURAL, Placed, WARPEDDIFF_PREC_BITS, Window, key, sections};
-    use crate::PlaneSlice;
     use crate::gather::rows_u64;
     use crate::warp_prediction::INTER_ROUND1_NON_COMPOUND;
+    use crate::{PlaneMut, PlaneSlice};
     use core::arch::x86_64::*;
     use fearless_simd::{Avx2, SimdBase, SimdFrom, i32x8, u8x16, u8x32};
 
@@ -382,11 +381,11 @@ mod avx2 {
             t: Avx2,
             reference: &PlaneSlice<'_, u8>,
             placed: Placed<'_>,
-            output: &mut [u8],
+            output: PlaneMut<'_, u8>,
         ) -> u64 {
             const ROUND1: i32 = INTER_ROUND1_NON_COMPOUND as i32;
-            let (_, shear, _, stride) = placed;
-            sections(reference, placed, output, |window, phases, target| {
+            let (mut output, (_, shear, _)) = (output, placed);
+            sections(reference, placed, &mut output, |window, phases, target| {
                 let rows = warp_sums(t, window, shear, phases, INTER_ROUND1_NON_COMPOUND);
                 for (pair, rows) in rows.chunks_exact(2).enumerate() {
                     let words = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packs_epi32(
@@ -399,9 +398,8 @@ mod avx2 {
                         _mm_cvtsi128_si64(_mm256_extracti128_si256::<1>(bytes)),
                     ];
                     for (row, line) in (2 * pair..).zip(lines) {
-                        if let Some(slot) = target
-                            .get_mut(row * stride..)
-                            .and_then(<[u8]>::first_chunk_mut::<8>)
+                        if let Some(slot) =
+                            target.row_mut(row).and_then(<[u8]>::first_chunk_mut::<8>)
                         {
                             *slot = line.to_le_bytes();
                         }
@@ -548,9 +546,9 @@ mod neon {
     use super::{
         EVEN_ODD, NATURAL, Placed, WARPED_TAPS, WARPEDDIFF_PREC_BITS, Window, key, sections, tap,
     };
-    use crate::PlaneSlice;
     use crate::subpel_mc::dot;
     use crate::warp_prediction::{INTER_ROUND0, INTER_ROUND1_NON_COMPOUND};
+    use crate::{PlaneMut, PlaneSlice};
     use core::arch::aarch64::*;
     use fearless_simd::{Neon, SimdBase, SimdCombine, SimdInto, i16x8, i32x4, u8x16};
 
@@ -598,11 +596,11 @@ mod neon {
             t: Neon,
             reference: &PlaneSlice<'_, u8>,
             placed: Placed<'_>,
-            output: &mut [u8],
+            output: PlaneMut<'_, u8>,
         ) -> u64 {
             const ROUND1: i32 = INTER_ROUND1_NON_COMPOUND as i32;
-            let (_, shear, _, stride) = placed;
-            sections(reference, placed, output, |window, phases, target| {
+            let (mut output, (_, shear, _)) = (output, placed);
+            sections(reference, placed, &mut output, |window, phases, target| {
                 for (row, [low, high]) in dot::run(t, Sums(window, shear, phases))
                     .into_iter()
                     .enumerate()
@@ -612,10 +610,7 @@ mod neon {
                         vqrshrun_n_s32::<ROUND1>(high),
                     );
                     let line = vget_lane_u64::<0>(vreinterpret_u64_u8(vqmovn_u16(words)));
-                    if let Some(slot) = target
-                        .get_mut(row * stride..)
-                        .and_then(<[u8]>::first_chunk_mut::<8>)
-                    {
+                    if let Some(slot) = target.row_mut(row).and_then(<[u8]>::first_chunk_mut::<8>) {
                         *slot = line.to_le_bytes();
                     }
                 }

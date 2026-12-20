@@ -11,12 +11,12 @@ use fearless_simd::{
 use splot_core::simd::SimdBackend;
 use splot_core::tables::warp_filter::{EXT_WARPED_FILTERS, WARPED_FILTERS};
 
-use crate::PlaneSlice;
-use crate::error::{Result, bounds_err, len_err, ovf, param_err, stride_err};
+use crate::error::{Result, bounds_err, len_err, ovf, param_err};
 use crate::format::{BitDepth, ReconSample};
 use crate::intra_dc_math::resolve_divisor_32;
 use crate::math::round2;
 use crate::math::{round2_i32, round2_signed, round2_signed_i32};
+use crate::{PlaneMut, PlaneSlice};
 
 mod eight_bit;
 mod ext_unit;
@@ -209,32 +209,22 @@ impl<'p> PreparedWarpPrediction<'p> {
         })
     }
 
-    /// Predicts a non-compound `width` x `height` block into strided `output` using `backend`.
+    /// Predicts a non-compound `width` x `height` block into the first rows of `output` using `backend`.
     #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn predict_clipped_into_with<T: ReconSample>(
         &self,
         backend: SimdBackend,
         reference: &PlaneSlice<'_, T>,
         [x, y, width, height]: [usize; 4],
-        output: &mut [T],
-        stride: usize,
+        output: PlaneMut<'_, T>,
     ) -> Result<()> {
         crate::intra_dc_math::validate_sample_type::<T>(self.params.bit_depth)?;
         Self::check_block_pos(x, y, width, height)?;
-        if stride < width {
-            return Err(stride_err(stride, width));
-        }
-        let span = height
-            .checked_sub(1)
-            .and_then(|rows| rows.checked_mul(stride))
-            .and_then(|start| start.checked_add(width))
-            .filter(|&span| span <= output.len())
-            .ok_or(len_err(height.saturating_mul(stride), output.len()))?;
-        let output = &mut output[..span];
+        let mut output = block_rows(output, width, height)?;
         let max_sample = self.params.bit_depth.max_sample() as i16;
         let block = [x, y, width, height];
         splot_core::with_simd!(backend, simd => {
-            self.clipped_sections(backend, simd, reference, block, (output, stride), max_sample)
+            self.clipped_sections(backend, simd, reference, block, &mut output, max_sample)
         })
     }
 
@@ -245,7 +235,7 @@ impl<'p> PreparedWarpPrediction<'p> {
         simd: S,
         reference: &PlaneSlice<'_, T>,
         [x, y, width, height]: [usize; 4],
-        (output, stride): (&mut [T], usize),
+        output: &mut PlaneMut<'_, T>,
         max_sample: i16,
     ) -> Result<()> {
         splot_core::in_scope!(simd, {
@@ -254,7 +244,6 @@ impl<'p> PreparedWarpPrediction<'p> {
                 reference,
                 [x, y, width, height],
                 output,
-                stride,
                 max_sample,
             )? {
                 return Ok(());
@@ -267,7 +256,7 @@ impl<'p> PreparedWarpPrediction<'p> {
                     block_y: (y + local_y) as i32,
                     ..*self.params
                 };
-                let written = match output.get_mut(local_y * stride..) {
+                let written = match output.sub(0, local_y, width, section_h) {
                     Some(target) if section_h == WARPED_BLOCK_SIZE => eight_bit::put_row(
                         backend,
                         reference,
@@ -275,7 +264,6 @@ impl<'p> PreparedWarpPrediction<'p> {
                         &self.shear,
                         width / WARPED_BLOCK_SIZE,
                         target,
-                        stride,
                     ),
                     _ => 0,
                 };
@@ -295,9 +283,11 @@ impl<'p> PreparedWarpPrediction<'p> {
                             if row >= section_h {
                                 return Ok(());
                             }
-                            let start = (local_y + row) * stride + local_x;
                             let (low, high) = rounded.split();
-                            let target = &mut output[start..start + section_w];
+                            let target = output
+                                .row_mut(local_y + row)
+                                .and_then(|line| line.get_mut(local_x..local_x + section_w))
+                                .ok_or(len_err(local_x + section_w, width))?;
                             store_clipped_row(
                                 simd,
                                 target,
@@ -328,8 +318,7 @@ impl<'p> PreparedWarpPrediction<'p> {
         simd: S,
         reference: &PlaneSlice<'_, T>,
         [x, y, width, height]: [usize; 4],
-        output: &mut [T],
-        stride: usize,
+        output: &mut PlaneMut<'_, T>,
         max_sample: i16,
     ) -> Result<bool> {
         if self.params.warp_params[2..]
@@ -379,8 +368,7 @@ impl<'p> PreparedWarpPrediction<'p> {
                 wide,
                 strip,
                 vertical_high,
-                &mut output[col..],
-                stride,
+                (output, col),
                 max_sample,
             );
             col += 16;
@@ -393,8 +381,7 @@ impl<'p> PreparedWarpPrediction<'p> {
                 lanes,
                 strip,
                 vertical_high,
-                &mut output[col..],
-                stride,
+                (output, col),
                 max_sample,
             );
         }
@@ -402,7 +389,7 @@ impl<'p> PreparedWarpPrediction<'p> {
     }
 }
 
-#[expect(clippy::inline_always, clippy::too_many_arguments)]
+#[expect(clippy::inline_always)]
 #[inline(always)]
 fn two_tap_strip<S, T, V, const N: usize>(
     simd: S,
@@ -410,8 +397,7 @@ fn two_tap_strip<S, T, V, const N: usize>(
     load: impl Fn(&[T], usize) -> V,
     [first_col, first_row, height, high]: [usize; 4],
     vertical_high: usize,
-    output: &mut [T],
-    stride: usize,
+    (output, col): (&mut PlaneMut<'_, T>, usize),
     max_sample: i16,
 ) where
     S: Simd,
@@ -426,8 +412,12 @@ fn two_tap_strip<S, T, V, const N: usize>(
     for row in 0..height {
         let bottom = horizontal(first_row + row + 1);
         let rounded = two_tap_vertical(top, bottom, vertical_high, INTER_ROUND1_NON_COMPOUND);
-        let at = row * stride;
-        store_clipped_row(simd, &mut output[at..at + N], rounded, max_sample);
+        if let Some(target) = output
+            .row_mut(row)
+            .and_then(|line| line.get_mut(col..col + N))
+        {
+            store_clipped_row(simd, target, rounded, max_sample);
+        }
         top = bottom;
     }
 }
@@ -480,13 +470,8 @@ const MAX_EXT_WARP_INTERMEDIATE_ROWS: usize = 64;
 
 /// Output destination for [`ext_warp_predict_block_with`].
 pub enum ExtWarpOutput<'a, T: ReconSample> {
-    /// Clipped non-compound samples written into a strided plane buffer.
-    Clipped {
-        /// Destination sample slice starting at block `(0, 0)`.
-        output: &'a mut [T],
-        /// Destination row stride in samples.
-        stride: usize,
-    },
+    /// Clipped non-compound samples written into rows starting at block `(0, 0)`.
+    Clipped(PlaneMut<'a, T>),
     /// Unclipped compound intermediates written into a packed `width * height` slice.
     Compound(&'a mut [i32]),
 }
@@ -514,35 +499,44 @@ impl<'a> WarpRef<'a> {
 }
 
 enum WarpTarget<'a> {
-    ClippedU8(&'a mut [u8], usize),
-    ClippedU16(&'a mut [u16], usize),
-    Compound(&'a mut [i32]),
+    ClippedU8(PlaneMut<'a, u8>),
+    ClippedU16(PlaneMut<'a, u16>),
+    Compound(PlaneMut<'a, i32>),
 }
 
 impl<'a> WarpTarget<'a> {
     fn of<T: ReconSample>(
         target: &'a mut ExtWarpOutput<'_, T>,
         bit_depth: BitDepth,
+        [width, height]: [usize; 2],
     ) -> Result<Self> {
         match target {
-            ExtWarpOutput::Clipped { output, stride } => {
+            ExtWarpOutput::Clipped(output) => {
                 crate::intra_dc_math::validate_sample_type::<T>(bit_depth)?;
+                let output = block_rows(output.reborrow(), width, height)?;
                 let bad = param_err("extended-warp output");
                 if T::MAX_VALUE <= 255 {
-                    Ok(Self::ClippedU8(
-                        T::u8_slice_mut(output).ok_or(bad)?,
-                        *stride,
-                    ))
+                    Ok(Self::ClippedU8(output.cast().ok_or(bad)?))
                 } else {
-                    Ok(Self::ClippedU16(
-                        T::u16_slice_mut(output).ok_or(bad)?,
-                        *stride,
-                    ))
+                    Ok(Self::ClippedU16(output.cast().ok_or(bad)?))
                 }
             }
-            ExtWarpOutput::Compound(samples) => Ok(Self::Compound(samples)),
+            ExtWarpOutput::Compound(samples) => {
+                let actual = samples.len();
+                PlaneMut::new(samples, width, width, height)
+                    .map(Self::Compound)
+                    .ok_or(len_err(width.saturating_mul(height), actual))
+            }
         }
     }
+}
+
+/// The first `width` x `height` samples of `output`.
+fn block_rows<T>(output: PlaneMut<'_, T>, width: usize, height: usize) -> Result<PlaneMut<'_, T>> {
+    let actual = output.width().saturating_mul(output.height());
+    output
+        .into_sub(0, 0, width, height)
+        .ok_or(len_err(width.saturating_mul(height), actual))
 }
 
 /// AV2 § 7.13.3.20 extended block warp over all 4x4 units of a `width` x `height` block, for every plane in `planes` that shares `params`.
@@ -557,20 +551,29 @@ pub fn ext_warp_predict_block_with<T: ReconSample>(
     match planes {
         [] => ext_warp_predict_block_raw(backend, &mut [], params, size, &bounds),
         [(r0, t0)] => {
-            let mut raw = [(WarpRef::of(r0)?, WarpTarget::of(t0, params.bit_depth)?)];
+            let mut raw = [(
+                WarpRef::of(r0)?,
+                WarpTarget::of(t0, params.bit_depth, size)?,
+            )];
             ext_warp_predict_block_raw(backend, &mut raw, params, size, &bounds)
         }
         [(r0, t0), (r1, t1)] => {
             let mut raw = [
-                (WarpRef::of(r0)?, WarpTarget::of(t0, params.bit_depth)?),
-                (WarpRef::of(r1)?, WarpTarget::of(t1, params.bit_depth)?),
+                (
+                    WarpRef::of(r0)?,
+                    WarpTarget::of(t0, params.bit_depth, size)?,
+                ),
+                (
+                    WarpRef::of(r1)?,
+                    WarpTarget::of(t1, params.bit_depth, size)?,
+                ),
             ];
             ext_warp_predict_block_raw(backend, &mut raw, params, size, &bounds)
         }
         many => {
             let mut raw: Vec<_> = many
                 .iter_mut()
-                .map(|(r, t)| Ok((WarpRef::of(r)?, WarpTarget::of(t, params.bit_depth)?)))
+                .map(|(r, t)| Ok((WarpRef::of(r)?, WarpTarget::of(t, params.bit_depth, size)?)))
                 .collect::<Result<_>>()?;
             ext_warp_predict_block_raw(backend, &mut raw, params, size, &bounds)
         }
@@ -588,25 +591,6 @@ fn ext_warp_predict_block_raw(
     if !width.is_multiple_of(4) || !height.is_multiple_of(4) {
         return Err(param_err("extended-warp block size"));
     }
-    for (_, target) in &*planes {
-        let (stride, actual) = match target {
-            WarpTarget::ClippedU8(output, stride) => (*stride, output.len()),
-            WarpTarget::ClippedU16(output, stride) => (*stride, output.len()),
-            WarpTarget::Compound(samples) => (width, samples.len()),
-        };
-        if stride < width {
-            return Err(stride_err(stride, width));
-        }
-        if width > 0 && height > 0 {
-            let needed = (height - 1)
-                .checked_mul(stride)
-                .and_then(|rows| rows.checked_add(width))
-                .ok_or(ovf("extended-warp output span"))?;
-            if needed > actual {
-                return Err(len_err(needed, actual));
-            }
-        }
-    }
     let max_sample = params.bit_depth.max_sample() as i16;
     let (columns, rows) = (width / 4, height / 4);
     splot_core::with_simd!(backend, simd => {
@@ -621,13 +605,13 @@ fn ext_warp_predict_block_raw(
                     for j4 in left..(left + 2).min(columns) {
                         let unit = ext_warp_unit(&bounded, i4, j4)?;
                         for (reference, target) in &mut *planes {
-                            let (round1, stride) = match target {
-                                WarpTarget::ClippedU8(_, stride) | WarpTarget::ClippedU16(_, stride) => (INTER_ROUND1_NON_COMPOUND, *stride),
-                                WarpTarget::Compound(_) => (INTER_ROUND1_COMPOUND, width),
+                            let round1 = match target {
+                                WarpTarget::ClippedU8(_) | WarpTarget::ClippedU16(_) => INTER_ROUND1_NON_COMPOUND,
+                                WarpTarget::Compound(_) => INTER_ROUND1_COMPOUND,
                             };
                             let [rows01, rows23] =
                                 ext_warp_predict_unit_simd(simd, *reference, &bounded, unit, round1)?;
-                            let at = 4 * (i4 * stride + j4);
+                            let at = [4 * i4, 4 * j4];
                             let clip = || {
                                 [rows01, rows23].map(|pair| {
                                     let (first, second) = pair.split();
@@ -636,20 +620,20 @@ fn ext_warp_predict_block_raw(
                                 })
                             };
                             match target {
-                                WarpTarget::ClippedU8(output, _) => {
+                                WarpTarget::ClippedU8(output) => {
                                     let [top, bottom] = clip();
                                     let rows = top.narrow(bottom).to_array();
-                                    put_unit(output, at, stride, rows.as_chunks().0)?;
+                                    put_unit(output, at, rows.as_chunks().0)?;
                                 }
-                                WarpTarget::ClippedU16(output, _) => {
+                                WarpTarget::ClippedU16(output) => {
                                     let [top, bottom] = clip();
                                     let rows = top.combine(bottom).to_array();
-                                    put_unit(output, at, stride, rows.as_chunks().0)?;
+                                    put_unit(output, at, rows.as_chunks().0)?;
                                 }
                                 WarpTarget::Compound(samples) => {
                                     let rows = [rows01.to_array(), rows23.to_array()];
                                     let rows = rows.as_flattened().as_chunks().0;
-                                    put_unit(samples, at, stride, rows)?;
+                                    put_unit(samples, at, rows)?;
                                 }
                             }
                         }
@@ -663,15 +647,18 @@ fn ext_warp_predict_block_raw(
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
-fn put_unit<E: Copy>(output: &mut [E], at: usize, stride: usize, rows: &[[E; 4]]) -> Result<()> {
-    let actual = output.len();
-    let rest = output.get_mut(at..).unwrap_or_default();
-    for (row, lanes) in rows.iter().enumerate() {
-        let start = row * stride;
-        *rest
-            .get_mut(start..)
+fn put_unit<E: Copy>(
+    output: &mut PlaneMut<'_, E>,
+    [top, col]: [usize; 2],
+    rows: &[[E; 4]],
+) -> Result<()> {
+    let width = output.width();
+    for (row, lanes) in (top..).zip(rows) {
+        *output
+            .row_mut(row)
+            .and_then(|line| line.get_mut(col..))
             .and_then(<[E]>::first_chunk_mut::<4>)
-            .ok_or(len_err(at + start + 4, actual))? = *lanes;
+            .ok_or(len_err(col + 4, width))? = *lanes;
     }
     Ok(())
 }

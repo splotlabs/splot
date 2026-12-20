@@ -131,7 +131,7 @@ fn kernel_timing_byte_warp_put_row() {
     for (name, x, mask) in [("interior", 16, 3u64), ("border-prefix", 0, 2)] {
         let params = params(x, 16);
         let projection = RowProjection::new(&reference, &params);
-        let placed = (&projection, shear, 2, STRIDE);
+        let placed = (&projection, shear, 2);
         let label = format!("warp/8/sheared/put-row/{name}");
         let descriptor = format!(
             r#"{{"version":1,"parity":true,"bit_depth":8,"shape":[16,8],"source_shape":[64,64],"source_stride":64,"destination_stride":{STRIDE},"destination_offset":1,"output_guard":{GUARD},"position":[{x},16],"clip":[0,0,63,63],"model":{MODEL:?},"round_after_vertical":{INTER_ROUND1_NON_COMPOUND},"written_mask":{mask},"pixels_per_call":{}}}"#,
@@ -168,7 +168,10 @@ fn kernel_timing_byte_warp_put_row() {
             &label,
             &fixture,
             &mut output,
-            |output| native::put_row(token, black_box(&reference), placed, &mut output[1..]),
+            |output| {
+                let rows = crate::PlaneMut::new(&mut output[1..], STRIDE, 16, 8).unwrap();
+                native::put_row(token, black_box(&reference), placed, rows)
+            },
             |output, written| {
                 assert_eq!(written, mask);
                 assert_eq!(output, &expected);
