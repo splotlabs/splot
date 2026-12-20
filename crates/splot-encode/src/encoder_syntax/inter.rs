@@ -50,10 +50,12 @@ use super::encoder_leaf::{
     EncoderSingleMotion, chroma_inter_tx_type, encoder_motion_field, encoder_skip_segment_ref,
     encoder_temporal_context,
 };
+pub(crate) use splot_decode::codec_shared::prediction::inter::RowReferences;
+pub(crate) use splot_decode::codec_shared::prediction::inter::block::compound_path::FrameRefFacts;
 use splot_decode::codec_shared::prediction::inter::{
     CcsoGridHandle, FrameCdfHandle, InterIntraPrediction, InterReferenceState, MotionFieldHandle,
     SINGLE_MODE_GLOBALMV, SINGLE_MODE_NEARMV, SINGLE_MODE_NEWMV, SegmentIdMapHandle, TIP_REF_FRAME,
-    TemporalMvContext, inter_residual_units, resolve_initial_frame_cdfs,
+    TemporalMvContext, hold_row_references, inter_residual_units, resolve_initial_frame_cdfs,
 };
 use splot_decode::codec_shared::reference::buffer::RuntimeReferenceBuffer;
 
@@ -523,6 +525,29 @@ impl EncoderReferences {
     fn tile_state(&self) -> Result<InterReferenceState<u16>> {
         settled_state(&self.buffer, &self.frames)
     }
+
+    /// Holds every reference frame's planes and scaling factors once per frame.
+    pub(crate) fn hold_row_references<'a>(
+        &'a self,
+        core: &FrameHeaderCore,
+        facts_slot: &'a mut Option<FrameRefFacts>,
+    ) -> Option<RowReferences<'a, u16>> {
+        let inter = core.inter.as_ref()?;
+        if inter.ref_frame_idx.is_empty() {
+            return None;
+        }
+        let facts = facts_slot.insert(FrameRefFacts::new(
+            core,
+            &self.state,
+            &inter.ref_frame_idx,
+            inter.ref_frame_idx.len(),
+        ));
+        Some(hold_row_references(
+            &self.state,
+            (&inter.ref_frame_idx, facts),
+            |_| true,
+        ))
+    }
 }
 
 /// The § 7.23 saved CDFs of the frame `core` of `sequence` that started from
@@ -677,6 +702,7 @@ pub struct SingleMvs {
 pub(super) struct InterLeafState {
     pub(super) tile: EncoderInterTile,
     planned: Option<PlannedInter>,
+    residual_cache: EncoderInterResidual,
 }
 
 /// The inter leaf being coded.
@@ -724,6 +750,7 @@ impl InterLeafState {
             return Ok(Some(Self {
                 tile,
                 planned: None,
+                residual_cache: EncoderInterResidual::default(),
             }));
         }
         let tile = EncoderInterTile::new(
@@ -738,7 +765,16 @@ impl InterLeafState {
         Ok(Some(Self {
             tile,
             planned: None,
+            residual_cache: EncoderInterResidual::default(),
         }))
+    }
+
+    #[inline]
+    fn recycle_planned(&mut self) {
+        if let Some(mut old) = self.planned.take() {
+            old.residual.clear();
+            self.residual_cache = old.residual;
+        }
     }
 
     /// Resets tile-local inter state so a wavefront row facade can search another row.
@@ -1024,12 +1060,22 @@ impl IntraTileSyntax {
         prediction: InterPrediction,
         partition: TxPartition,
     ) -> Result<Vec<TransformBlock>> {
+        self.plan_inter_leaf_partitioned_with_refs(leaf, prediction, partition, None)
+    }
+
+    pub(crate) fn plan_inter_leaf_partitioned_with_refs(
+        &mut self,
+        leaf: &LeafBlock,
+        prediction: InterPrediction,
+        partition: TxPartition,
+        row_refs: Option<&RowReferences<'_, u16>>,
+    ) -> Result<Vec<TransformBlock>> {
         let split = self.partitioned_tx_size(leaf, partition)?;
         if !self.inter_allowed(leaf) {
             return Err(EncoderSyntaxError::Unsupported("an inter block here"));
         }
         let motion = self.motion(leaf, prediction)?;
-        self.plan_motion_leaf(leaf, (motion, None), (partition, split))
+        self.plan_motion_leaf_with_refs(leaf, (motion, None), (partition, split), row_refs)
     }
 
     /// Plans the leaf `leaf` of `motion` with the luma transform split by
@@ -1039,8 +1085,18 @@ impl IntraTileSyntax {
     pub(super) fn plan_motion_leaf(
         &mut self,
         leaf: &LeafBlock,
+        motion_and_intrabc: (EncoderMotion, Option<(MotionVector, bool)>),
+        partition_split: (TxPartition, Option<usize>),
+    ) -> Result<Vec<TransformBlock>> {
+        self.plan_motion_leaf_with_refs(leaf, motion_and_intrabc, partition_split, None)
+    }
+
+    pub(super) fn plan_motion_leaf_with_refs(
+        &mut self,
+        leaf: &LeafBlock,
         (motion, intrabc): (EncoderMotion, Option<(MotionVector, bool)>),
         (partition, split): (TxPartition, Option<usize>),
+        row_refs: Option<&RowReferences<'_, u16>>,
     ) -> Result<Vec<TransformBlock>> {
         let (mi_rows, mi_cols) = self.mi_dimensions();
         self.recon.set_leaf(None);
@@ -1049,21 +1105,26 @@ impl IntraTileSyntax {
         self.dpcm_leaf = [None; 2];
         let chroma = self.chroma;
         let state = self.inter.as_mut().ok_or(INTRA_FRAME)?;
-        state.planned = None;
+        state.recycle_planned();
         let workspace = &mut self.recon.workspace;
         let backend = self.backend;
-        let mvs = match intrabc {
-            None => state.tile.predict(
-                backend,
-                &leaf.frontier,
-                motion,
-                workspace,
-                (&self.recon.block_decoded, self.tools.enable_ibp),
-            ),
-            Some((mv, morph)) => state
-                .tile
-                .predict_intrabc(backend, &leaf.frontier, mv, morph, workspace)
-                .map(|()| [mv, MotionVector::default()]),
+        let mvs = if self.skip_pixel_recon && intrabc.is_none() {
+            state.tile.resolve_mvs_with_refs(&leaf.frontier, motion)
+        } else {
+            match intrabc {
+                None => state.tile.predict_with_refs(
+                    backend,
+                    &leaf.frontier,
+                    motion,
+                    workspace,
+                    (&self.recon.block_decoded, self.tools.enable_ibp),
+                    row_refs,
+                ),
+                Some((mv, morph)) => state
+                    .tile
+                    .predict_intrabc(backend, &leaf.frontier, mv, morph, workspace)
+                    .map(|()| [mv, MotionVector::default()]),
+            }
         }
         .map_err(rule("inter prediction"))?;
         let units = inter_residual_units(&leaf.frontier, chroma, self.tools.lossless)
@@ -1118,11 +1179,13 @@ impl IntraTileSyntax {
             let luma = lossless_luma_tx_size(leaf, self.lossless_tx_size_leaf)?;
             blocks = lossless_units(&blocks, (mi_cols * 4, mi_rows * 4), (sub_x, sub_y), luma)?;
         }
+        let mut residual = core::mem::take(&mut state.residual_cache);
+        residual.clear();
         state.planned = Some(PlannedInter {
             leaf: *leaf,
             motion,
             mvs,
-            residual: EncoderInterResidual::default(),
+            residual,
             use_intrabc: intrabc.is_some(),
             morph: intrabc.is_some_and(|(_, morph)| morph),
         });
@@ -1201,30 +1264,60 @@ impl IntraTileSyntax {
         blocks: &[TransformBlock],
         levels: &[Vec<i32>],
     ) -> Result<()> {
-        let mut residual = Vec::with_capacity(blocks.len());
-        for (tx, levels) in blocks.iter().zip(levels) {
-            residual.push((self.decoder_quant(tx, levels)?, self.uses_tcq(tx)));
-        }
         let segment = usize::from(self.leaf_segment());
+        let any_tcq = blocks.iter().any(|tx| self.uses_tcq(tx));
+        let mut tcq_levels: Vec<Vec<i32>> = Vec::new();
+        if any_tcq {
+            tcq_levels.reserve(blocks.len());
+            for (tx, levels) in blocks.iter().zip(levels) {
+                tcq_levels.push(if !levels.is_empty() && self.uses_tcq(tx) {
+                    self.decoder_quant(tx, levels)?.into_owned()
+                } else {
+                    Vec::new()
+                });
+            }
+        }
         let state = self.inter.as_mut().ok_or(INTRA_FRAME)?;
         let planned = state.planned.as_mut().ok_or(NO_INTER_LEAF)?;
         planned.residual.clear();
-        for (tx, (levels, use_tcq)) in blocks.iter().zip(residual) {
-            let eob = super::coefficient_scan(tx)?
-                .iter()
-                .rposition(|&pos| levels.get(usize::from(pos)).is_some_and(|&l| l != 0))
-                .map_or(0, |last| last + 1);
+        for (index, (tx, raw_levels)) in blocks.iter().zip(levels).enumerate() {
+            let use_tcq = any_tcq && !tcq_levels[index].is_empty();
+            let levels = if use_tcq {
+                tcq_levels[index].as_slice()
+            } else {
+                raw_levels.as_slice()
+            };
+            let empty = levels.is_empty();
+            let eob = if empty {
+                0
+            } else {
+                super::coefficient_scan(tx)?
+                    .iter()
+                    .rposition(|&pos| levels.get(usize::from(pos)).is_some_and(|&l| l != 0))
+                    .map_or(0, |last| last + 1)
+            };
+            let zero_slice;
+            let dense = if empty {
+                let (w, h) = super::tx_log2(tx.tx_size)?;
+                zero_slice = &super::intra::ZERO_LEVELS[..1 << (w.min(5) + h.min(5))];
+                zero_slice
+            } else {
+                levels
+            };
             let tx_type = if eob == 0 { TxType::DctDct } else { tx.tx_type };
             planned
                 .residual
                 .push(
                     (tx.plane, tx.x, tx.y, tx.tx_size),
-                    &levels,
+                    dense,
                     eob,
                     (tx_type as usize, use_tcq, self.tools.lossless),
                     tx.ist.syntax(true).filter(|_| eob > 0),
                 )
                 .map_err(rule("inter residual"))?;
+        }
+        if self.skip_pixel_recon {
+            return Ok(());
         }
         let _quant = self.tools.quant_scopes(segment);
         state
@@ -1650,10 +1743,12 @@ impl IntraTileSyntax {
     /// another motion vector than the plan.
     pub fn publish_inter_leaf(&mut self, leaf: &LeafBlock, skip: bool) -> Result<()> {
         let state = self.inter.as_mut().ok_or(INTRA_FRAME)?;
-        let planned = state.planned.take().ok_or(NO_INTER_LEAF)?;
+        let mut planned = state.planned.take().ok_or(NO_INTER_LEAF)?;
         if planned.leaf != *leaf {
             return Err(NO_INTER_LEAF);
         }
+        planned.residual.clear();
+        state.residual_cache = planned.residual;
         if skip {
             state
                 .tile
@@ -1728,7 +1823,7 @@ impl IntraTileSyntax {
     /// Drops the planned inter leaf.
     pub(super) fn clear_inter_plan(&mut self) {
         if let Some(inter) = &mut self.inter {
-            inter.planned = None;
+            inter.recycle_planned();
         }
     }
 
@@ -1757,7 +1852,7 @@ impl IntraTileSyntax {
     pub(super) fn inter_restore(&mut self, snapshot: &InterSnapshot) {
         if let (Some(inter), Some(checkpoint)) = (&mut self.inter, snapshot) {
             inter.tile.rollback(checkpoint);
-            inter.planned = None;
+            inter.recycle_planned();
         }
     }
 
@@ -1931,7 +2026,7 @@ impl IntraTileSyntax {
         Ok(motion)
     }
 
-    pub(super) fn inter_frame(&self) -> bool {
+    pub(crate) fn inter_frame(&self) -> bool {
         self.inter
             .as_ref()
             .is_some_and(|inter| !inter.tile.is_intra_frame())
@@ -1945,7 +2040,9 @@ impl IntraTileSyntax {
     ) -> Result<(MotionVector, bool)> {
         let state = self.inter_state()?;
         match state.planned.take() {
-            Some(planned) if planned.use_intrabc && planned.leaf == *leaf => {
+            Some(mut planned) if planned.use_intrabc && planned.leaf == *leaf => {
+                planned.residual.clear();
+                state.residual_cache = planned.residual;
                 Ok((planned.mvs[0], planned.morph))
             }
             _ => Err(NO_INTER_LEAF),

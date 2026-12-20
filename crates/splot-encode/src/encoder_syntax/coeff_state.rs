@@ -30,7 +30,7 @@ impl Drop for CoeffLevels {
         let _ = COEFF_LEVEL_BUFFERS.try_with(|slot| {
             slot.set(Some((
                 core::mem::take(&mut self.level),
-                self.level_len,
+                self.dirty_len,
                 core::mem::take(&mut self.quant_sign),
                 self.sign_end,
             )));
@@ -46,10 +46,10 @@ impl CoeffLevels {
     #[inline(always)]
     pub(super) fn take_buffers(height: usize) -> Result<(usize, Vec<u8>, Vec<i8>, usize)> {
         let level_len = LEVEL_STRIDE * (height + LEVEL_GRID_PAD);
-        let (mut level, used_len, mut quant_sign, sign_end) =
+        let (mut level, dirty_len, mut quant_sign, sign_end) =
             COEFF_LEVEL_BUFFERS.with(Cell::take).unwrap_or_default();
         if level.len() == LEVEL_GRID_LEN {
-            if let Some(used) = level.get_mut(..used_len) {
+            if let Some(used) = level.get_mut(..dirty_len) {
                 used.fill(0);
             }
         } else {

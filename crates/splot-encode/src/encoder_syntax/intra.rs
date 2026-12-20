@@ -14,8 +14,15 @@ use splot_core::headers::frame::{FrameHeaderCore, TxMode};
 use splot_core::headers::sequence::{BitDepthIdc, SequenceHeader};
 use splot_core::symbol::Symbol;
 use splot_recon::{
-    BitDepth, CurrentFrameWorkspace, DecodedFrame, DecodedFrameInfo, OutputIndex, PixelFormat,
-    PlaneId, PlaneRect, PlaneSize, QmFrameLevels, QuantizerDeltas,
+    BitDepth, CurrentFrameIntraEdges, CurrentFrameWorkspace, DecodedFrame, DecodedFrameInfo,
+    IntraCardinalDirection, IntraDcEdges, IntraDirectionalAngle, IntraDirectionalAngleEdges,
+    IntraMiddleDirectionalAngle, IntraMiddleDirectionalAngleEdges, IntraPaethEdges,
+    IntraRectBlockSize, IntraSmoothEdges, IntraSmoothMode, KernelSelection, OutputIndex,
+    PixelFormat, PlaneId, PlaneRect, PlaneSize, QmFrameLevels, QuantizerDeltas,
+    predict_intra_cardinal_directional_rect_into, predict_intra_dc_rect_value,
+    predict_intra_directional_angle_rect_into_with,
+    predict_intra_middle_directional_angle_rect_into_with, predict_intra_paeth_rect_into_with,
+    predict_intra_smooth_rect_into_with,
 };
 
 use super::intra_plan::GeneralIntraResidualPlan;
@@ -871,6 +878,19 @@ impl IntraTileSyntax {
     /// # Errors
     /// Returns [`EncoderSyntaxError`] for a level count that does not match the
     /// block, a `coded` block elsewhere, or without a planned block `index`.
+    pub(crate) fn publish_unit_only(&mut self, index: usize) -> Result<()> {
+        if let Some(leaf) = &self.recon.leaf {
+            let plan_index = leaf.plan_index(index)?;
+            let tx = leaf.units.get(index).copied().ok_or(NO_LEAF)?;
+            if self.tools.lossless || tx.plane == 0 {
+                leaf.plan
+                    .publish_unit(plan_index, &mut self.recon.block_decoded)
+                    .map_err(rule("BlockDecoded update"))?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn reconstruct_as(
         &mut self,
         index: usize,
@@ -880,7 +900,7 @@ impl IntraTileSyntax {
         let tx = self.unit(index)?;
         let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
         let (width, height) = (1usize << log2_w.min(5), 1usize << log2_h.min(5));
-        if levels.len() != width * height {
+        if !levels.is_empty() && levels.len() != width * height {
             return Err(EncoderSyntaxError::Unsupported(
                 "level count of a transform block",
             ));
@@ -890,12 +910,16 @@ impl IntraTileSyntax {
             ist: coded.ist,
             ..tx
         };
-        let eob = coefficient_scan(&coded)?
-            .iter()
-            .rposition(|&pos| levels[usize::from(pos)] != 0)
-            .map_or(0, |last| last + 1);
-        let quant = self.decoder_quant(&coded, levels)?;
-        self.reconstruct_with(index, &quant, eob, &coded)?;
+        if levels.is_empty() {
+            self.reconstruct_with(index, &ZERO_LEVELS[..width * height], 0, &coded)?;
+        } else {
+            let eob = coefficient_scan(&coded)?
+                .iter()
+                .rposition(|&pos| levels[usize::from(pos)] != 0)
+                .map_or(0, |last| last + 1);
+            let quant = self.decoder_quant(&coded, levels)?;
+            self.reconstruct_with(index, &quant, eob, &coded)?;
+        }
         if let Some(leaf) = &self.recon.leaf {
             let (plan_index, decoded) = (leaf.plan_index(index)?, &mut self.recon.block_decoded);
             if self.tools.lossless || tx.plane == 0 {
@@ -1020,6 +1044,22 @@ impl IntraTileSyntax {
                 segment_ids,
             },
         ))
+    }
+
+    /// Returns the tile's final CDFs and motion records without freezing or
+    /// validating the pixel workspace (for second-pass filter replay).
+    pub(crate) fn finish_syntax_only(self) -> TileEnd {
+        let motion = self
+            .inter
+            .as_ref()
+            .map(|inter| inter.tile.temporal_records(self.backend))
+            .unwrap_or_default();
+        let segment_ids = self.segments.map(|segments| segments.ids);
+        TileEnd {
+            cdfs: self.cdfs,
+            motion,
+            segment_ids,
+        }
     }
 
     fn reconstruct_with(
@@ -1261,7 +1301,7 @@ pub(super) const fn sequence_bit_depth(seq: &SequenceHeader) -> BitDepth {
 }
 
 /// The levels of a predicted block: every adjusted (at most 32x32) level zero.
-static ZERO_LEVELS: [i32; 1024] = [0; 1024];
+pub(super) static ZERO_LEVELS: [i32; 1024] = [0; 1024];
 
 const NO_LEAF: EncoderSyntaxError = EncoderSyntaxError::Unsupported("unplanned transform block");
 
@@ -1271,6 +1311,19 @@ const NO_LEAF: EncoderSyntaxError = EncoderSyntaxError::Unsupported("unplanned t
 /// # Errors
 /// Returns [`EncoderSyntaxError::Unsupported`] for a luma-only tool (MRL,
 /// FSC, DIP, palette) in a `CHROMA_PART` leaf.
+impl LeafBlock {
+    /// The collocated luma mode `(y_mode, angle_delta_y)` of a `CHROMA_PART` leaf.
+    pub(crate) fn chroma_part_luma(&self) -> Option<(IntraMode, i8)> {
+        match self.frontier.part() {
+            DecodeBlockPart::ChromaPart {
+                y_mode,
+                angle_delta_y,
+            } => Some((y_mode, angle_delta_y)),
+            _ => None,
+        }
+    }
+}
+
 fn part_modes(leaf: &LeafBlock, modes: IntraModes) -> Result<IntraModes> {
     let DecodeBlockPart::ChromaPart {
         y_mode,
@@ -1354,7 +1407,203 @@ fn uv_mode_symbol(y_mode: IntraMode, uv_mode: IntraMode) -> Result<u8> {
         .ok_or(EncoderSyntaxError::Unsupported("chroma mode"))
 }
 
+/// Stack-allocated luma intra border samples for fast mode scoring without
+/// planning or modifying the tile workspace.
+pub(crate) struct FastIntraEdges {
+    size: IntraRectBlockSize,
+    bit_depth: BitDepth,
+    backend: splot_core::simd::SimdBackend,
+    /// `above[0]` is `top_left`, `above[1..=w+h]` is above + extended above-right.
+    above: [u16; 129],
+    /// `left[0]` is `top_left`, `left[1..=h+w]` is left + extended below-left.
+    left: [u16; 129],
+}
+
+impl FastIntraEdges {
+    /// Writes luma intra prediction for `(y_mode, angle_delta)` into `out`,
+    /// returning `false` if this mode needs the full planned path.
+    pub(crate) fn predict_luma(
+        &self,
+        y_mode: IntraMode,
+        angle_delta: i8,
+        out: &mut Vec<u16>,
+    ) -> Result<bool> {
+        if angle_delta != 0 {
+            return Ok(false);
+        }
+        let (w, h) = (self.size.width(), self.size.height());
+        out.resize(w * h, 0);
+        match y_mode {
+            IntraMode::Dc => {
+                let dc = predict_intra_dc_rect_value(
+                    self.bit_depth,
+                    self.size,
+                    IntraDcEdges::new(Some(&self.left[1..=h]), Some(&self.above[1..=w])),
+                )
+                .map_err(rule("fast intra dc"))?;
+                out.fill(dc);
+            }
+            IntraMode::Vertical => predict_intra_cardinal_directional_rect_into(
+                self.bit_depth,
+                self.size,
+                IntraCardinalDirection::Vertical,
+                IntraDirectionalAngleEdges::above(&self.above[1..=w]),
+                out,
+                w,
+            )
+            .map_err(rule("fast intra vertical"))?,
+            IntraMode::Horizontal => predict_intra_cardinal_directional_rect_into(
+                self.bit_depth,
+                self.size,
+                IntraCardinalDirection::Horizontal,
+                IntraDirectionalAngleEdges::left(&self.left[1..=h]),
+                out,
+                w,
+            )
+            .map_err(rule("fast intra horizontal"))?,
+            IntraMode::Paeth => predict_intra_paeth_rect_into_with(
+                self.backend,
+                KernelSelection::default(),
+                self.bit_depth,
+                self.size,
+                IntraPaethEdges::new(&self.left[1..=h], &self.above[1..=w], self.above[0]),
+                out,
+                w,
+            )
+            .map_err(rule("fast intra paeth"))?,
+            IntraMode::Smooth | IntraMode::SmoothVertical | IntraMode::SmoothHorizontal => {
+                let mode = match y_mode {
+                    IntraMode::Smooth => IntraSmoothMode::Smooth,
+                    IntraMode::SmoothVertical => IntraSmoothMode::SmoothVertical,
+                    _ => IntraSmoothMode::SmoothHorizontal,
+                };
+                predict_intra_smooth_rect_into_with(
+                    self.backend,
+                    self.bit_depth,
+                    self.size,
+                    mode,
+                    IntraSmoothEdges::new(&self.left[1..=h + 1], &self.above[1..=w + 1]),
+                    out,
+                    w,
+                )
+                .map_err(rule("fast intra smooth"))?;
+            }
+            IntraMode::D45 | IntraMode::D67 | IntraMode::D203 => {
+                let angle = match y_mode {
+                    IntraMode::D45 => IntraDirectionalAngle::D45,
+                    IntraMode::D67 => IntraDirectionalAngle::D67,
+                    _ => IntraDirectionalAngle::D203,
+                };
+                let edges = if angle.uses_above_edge() {
+                    IntraDirectionalAngleEdges::above(&self.above[1..=w + h])
+                } else {
+                    IntraDirectionalAngleEdges::left(&self.left[1..=h + w])
+                };
+                predict_intra_directional_angle_rect_into_with(
+                    self.backend,
+                    self.bit_depth,
+                    self.size,
+                    angle,
+                    edges,
+                    out,
+                    w,
+                )
+                .map_err(rule("fast intra angle"))?;
+            }
+            IntraMode::D113 | IntraMode::D135 | IntraMode::D157 => {
+                let angle = match y_mode {
+                    IntraMode::D113 => IntraMiddleDirectionalAngle::D113,
+                    IntraMode::D135 => IntraMiddleDirectionalAngle::D135,
+                    _ => IntraMiddleDirectionalAngle::D157,
+                };
+                predict_intra_middle_directional_angle_rect_into_with(
+                    self.backend,
+                    self.bit_depth,
+                    self.size,
+                    angle,
+                    IntraMiddleDirectionalAngleEdges::both(&self.left[..=h], &self.above[..=w]),
+                    out,
+                    w,
+                )
+                .map_err(rule("fast intra middle"))?;
+            }
+        }
+        Ok(true)
+    }
+}
+
 impl IntraTileSyntax {
+    /// Reads interior luma border samples for fast mode evaluation without
+    /// running neighbour mode reconstruction or residual planning. Returns
+    /// `None` at tile/frame borders so those rare blocks use [`Self::plan_leaf`].
+    pub(crate) fn fast_luma_intra_edges(&self, leaf: &LeafBlock) -> Result<Option<FastIntraEdges>> {
+        if leaf.is_chroma_part() || self.tools.lossless {
+            return Ok(None);
+        }
+        let (tile_rows, tile_cols) = self.tile_ranges();
+        if leaf.frontier.r <= tile_rows.start || leaf.frontier.c <= tile_cols.start {
+            return Ok(None);
+        }
+        let (w, h) = leaf.dimensions()?;
+        let Ok(size) = IntraRectBlockSize::new(w.ilog2() as u8, h.ilog2() as u8) else {
+            return Ok(None);
+        };
+        let (x, y) = (leaf.col4() * 4, leaf.row4() * 4);
+        let ws = &self.recon.workspace;
+        let st = ws
+            .plane(PlaneId::Y)
+            .map_err(rule("fast intra plane"))?
+            .storage_size();
+        if x + w > st.width() || y + h > st.height() {
+            return Ok(None);
+        }
+        let mut dc_edges = CurrentFrameIntraEdges::default();
+        ws.intra_dc_edges_for_rect_into(PlaneId::Y, x, y, size, &mut dc_edges)
+            .map_err(rule("fast intra edges"))?;
+        let (Some(left_sl), Some(above_sl)) = (dc_edges.left_samples(), dc_edges.above_samples())
+        else {
+            return Ok(None);
+        };
+        if left_sl.len() < h || above_sl.len() < w {
+            return Ok(None);
+        }
+        let top_left = ws
+            .reconstructed_sample(PlaneId::Y, x - 1, y - 1)
+            .map_err(rule("fast intra corner"))?;
+        let mut above = [0u16; 129];
+        let mut left = [0u16; 129];
+        above[0] = top_left;
+        left[0] = top_left;
+        above[1..=w].copy_from_slice(&above_sl[..w]);
+        left[1..=h].copy_from_slice(&left_sl[..h]);
+        let tile_end_x = tile_cols.end * 4;
+        let sb_px = self.sb_size4 * 4;
+        let ar_avail = if y.is_multiple_of(sb_px) && x + w < tile_end_x {
+            (tile_end_x - (x + w)).min(h)
+        } else {
+            0
+        };
+        let mut last_above = above[w];
+        for i in 0..h {
+            let sx = x + w + i;
+            if i < ar_avail && sx < st.width() {
+                last_above = ws
+                    .reconstructed_sample(PlaneId::Y, sx, y - 1)
+                    .map_err(rule("fast intra above-right"))?;
+            }
+            above[1 + w + i] = last_above;
+        }
+        let last_left = left[h];
+        left[1 + h..=h + w].fill(last_left);
+        Ok(Some(FastIntraEdges {
+            size,
+            bit_depth: self.tools.bit_depth,
+            backend: self.backend,
+            above,
+            left,
+        }))
+    }
+
     /// The intra neighbour facts the mode syntax of `leaf` reads.
     pub(super) fn intra_neighbours(&self, leaf: &LeafBlock) -> IntraNeighbours {
         let (n4w, n4h) = leaf_size4(leaf);

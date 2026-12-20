@@ -16,13 +16,13 @@ use core::ops::Range;
 
 use crate::encoder_syntax::{
     AMVD_STEPS, EncoderReferences, EncoderSyntaxError, FrameStart, IntraTileSyntax, LeafBlock,
-    PartitionNode, TileEnd, TransformBlock, TxPartition, WarpModel,
+    PartitionNode, RowReferences, TileEnd, TransformBlock, TxPartition, WarpModel,
 };
 use crate::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig, SymbolSink};
 use crate::write::WriteError;
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::SequenceHeader;
-use splot_core::symbol::CdfUpdateMode;
+use splot_core::symbol::{CdfUpdateMode, CdfValidationMode};
 use splot_recon::{DecodedFrame, ReconError};
 
 pub(crate) use decision::{
@@ -131,6 +131,7 @@ impl KeyFrameTileWriter {
         };
         let config = SymbolEncoderConfig::new()
             .with_cdf_update_mode(update)
+            .with_cdf_validation_mode(CdfValidationMode::Trusted)
             .with_max_output_bytes(MAX_TILE_BYTES)
             .with_max_operations(MAX_TILE_OPERATIONS);
         #[cfg(test)]
@@ -206,13 +207,29 @@ impl KeyFrameTileWriter {
         self.bru_tile_active = active;
     }
 
+    /// Skips pixel prediction/reconstruction during second-pass filter replay.
+    pub(crate) const fn set_skip_pixel_recon(&mut self, skip: bool) {
+        self.syntax.set_skip_pixel_recon(skip);
+    }
+
     /// Writes the next superblock. After an error the writer state is partial; drop it.
+    #[cfg(test)]
     pub(crate) fn write_superblock(
         &mut self,
         decision: &SuperblockDecision,
         coder: &mut impl ResidualCoder,
     ) -> Result<()> {
-        self.code_superblock(decision, coder, true)
+        self.code_superblock(decision, coder, true, None)
+    }
+
+    /// [`Self::write_superblock`] reusing per-frame held reference planes.
+    pub(crate) fn write_superblock_with_refs(
+        &mut self,
+        decision: &SuperblockDecision,
+        coder: &mut impl ResidualCoder,
+        row_refs: Option<&RowReferences<'_, u16>>,
+    ) -> Result<()> {
+        self.code_superblock(decision, coder, true, row_refs)
     }
 
     /// Codes the next superblock into the facade alone: adapting rates in
@@ -222,7 +239,29 @@ impl KeyFrameTileWriter {
         decision: &SuperblockDecision,
         coder: &mut impl ResidualCoder,
     ) -> Result<()> {
-        self.code_superblock(decision, coder, false)
+        self.code_superblock(decision, coder, false, None)
+    }
+
+    /// Single-pass direct superblock write driven by `fast`.
+    pub(crate) fn write_fast_superblock<T>(
+        &mut self,
+        row_refs: Option<&RowReferences<'_, u16>>,
+        fast: impl FnOnce(&mut Walk<'_, SymbolEncoder>, PartitionNode) -> Result<T>,
+    ) -> Result<T> {
+        let root = self
+            .next_superblock_root()
+            .ok_or(TileWriterError::TileComplete)?;
+        self.syntax.begin_superblock(root);
+        let mut walk = Walk {
+            syntax: &mut self.syntax,
+            sink: &mut self.symbols,
+            filters: Some(&mut self.filters),
+            coded: false,
+            row_refs,
+        };
+        let out = fast(&mut walk, root)?;
+        self.written += 1;
+        Ok(out)
     }
 
     fn code_superblock(
@@ -230,6 +269,7 @@ impl KeyFrameTileWriter {
         decision: &SuperblockDecision,
         coder: &mut impl ResidualCoder,
         write: bool,
+        row_refs: Option<&RowReferences<'_, u16>>,
     ) -> Result<()> {
         let root = self
             .next_superblock_root()
@@ -238,7 +278,7 @@ impl KeyFrameTileWriter {
             return self.code_bru_superblock(root, decision, mode, coder, write);
         }
         self.syntax.begin_superblock(root);
-        self.walk_active_superblock(root, decision, coder, write)?;
+        self.walk_active_superblock(root, decision, coder, write, row_refs)?;
         self.written += 1;
         Ok(())
     }
@@ -249,6 +289,7 @@ impl KeyFrameTileWriter {
         decision: &SuperblockDecision,
         coder: &mut impl ResidualCoder,
         write: bool,
+        row_refs: Option<&RowReferences<'_, u16>>,
     ) -> Result<()> {
         if let Some(segment) = decision.segment {
             self.syntax.set_superblock_segment(segment)?;
@@ -263,6 +304,7 @@ impl KeyFrameTileWriter {
                 sink: &mut self.symbols,
                 filters: Some(&mut self.filters),
                 coded: false,
+                row_refs,
             }
             .write_node(root, &decision.tree, coder)
         } else {
@@ -291,7 +333,7 @@ impl KeyFrameTileWriter {
         }
         self.filters.record_bru_mode(root, mode);
         if mode == BruMode::Active {
-            self.walk_active_superblock(root, decision, coder, write)?;
+            self.walk_active_superblock(root, decision, coder, write, None)?;
         } else {
             if write && self.syntax.sdp_roots(root).is_none() {
                 self.filters
@@ -403,6 +445,22 @@ impl KeyFrameTileWriter {
         Ok((
             self.symbols.finish()?.into_bytes(),
             recon,
+            cdfs,
+            self.filters.finish()?,
+        ))
+    }
+
+    /// Finishes a second-pass filter replay tile without freezing `recon`.
+    pub(crate) fn finish_replay(self) -> Result<(Vec<u8>, TileEnd, filters::CodedFilters)> {
+        if self.written != self.superblocks {
+            return Err(TileWriterError::TileIncomplete {
+                written: self.written,
+                total: self.superblocks,
+            });
+        }
+        let cdfs = self.syntax.finish_syntax_only();
+        Ok((
+            self.symbols.finish()?.into_bytes(),
             cdfs,
             self.filters.finish()?,
         ))
@@ -641,6 +699,7 @@ pub(crate) struct Walk<'a, S> {
     filters: Option<&'a mut filters::TileFilters>,
     /// Whether the walk has written a nonzero coefficient.
     pub(crate) coded: bool,
+    row_refs: Option<&'a RowReferences<'a, u16>>,
 }
 
 impl<'a, S: SymbolSink> Walk<'a, S> {
@@ -651,7 +710,16 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             sink,
             filters: None,
             coded: false,
+            row_refs: None,
         }
+    }
+
+    /// Writes loop-restoration unit syntax for `root` when tile filters are attached.
+    pub(crate) fn write_lr_units(&mut self, root: PartitionNode) -> Result<()> {
+        if let Some(filters) = self.filters.as_deref_mut() {
+            filters.write_lr_units(self.syntax, self.sink, root)?;
+        }
+        Ok(())
     }
 
     fn write_node(
@@ -846,25 +914,38 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         let mut levels = BLOCK_LEVELS.take();
         levels.clear();
         levels.resize_with(blocks.len(), Vec::new);
+        let mut done_arr = [false; 64];
+        let mut done_vec = Vec::new();
+        let done = if blocks.len() <= done_arr.len() {
+            &mut done_arr[..blocks.len()]
+        } else {
+            done_vec.resize(blocks.len(), false);
+            &mut done_vec[..]
+        };
         let [mut prediction, mut v_prediction] = PREDICTIONS.take();
         // Luma first: the decoder reconstructs CFL chroma after the whole luma.
         for luma in [true, false] {
             for index in 0..blocks.len() {
                 let tx = blocks[index];
-                if !planes.contains(&tx.plane)
-                    || (tx.plane == 0) != luma
-                    || !levels[index].is_empty()
-                {
+                if !planes.contains(&tx.plane) || (tx.plane == 0) != luma || done[index] {
                     continue;
                 }
-                self.syntax.predict_into(index, &mut prediction)?;
+                let needs_pred = coder.needs_prediction();
+                if needs_pred {
+                    self.syntax.predict_into(index, &mut prediction)?;
+                }
                 if let Some(v_index) = chroma_partner(&blocks, &tx) {
                     let v = blocks[v_index];
-                    self.syntax.predict_into(v_index, &mut v_prediction)?;
+                    if needs_pred {
+                        self.syntax.predict_into(v_index, &mut v_prediction)?;
+                    }
                     let [u_decision, v_decision] =
                         self.code_chroma_pair(coder, [&tx, &v], [&prediction, &v_prediction])?;
                     blocks[index].cctx = u_decision.cctx;
-                    if u_decision.cctx == 0 {
+                    if self.syntax.skips_pixel_recon() {
+                        self.syntax.publish_unit_only(index)?;
+                        self.syntax.publish_unit_only(v_index)?;
+                    } else if u_decision.cctx == 0 {
                         self.syntax.reconstruct_as(index, &tx, &u_decision.levels)?;
                         self.syntax
                             .reconstruct_as(v_index, &v, &v_decision.levels)?;
@@ -878,6 +959,8 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                     coder.reconstructed(self.syntax, &v)?;
                     levels[index] = u_decision.levels;
                     levels[v_index] = v_decision.levels;
+                    done[index] = true;
+                    done[v_index] = true;
                     continue;
                 }
                 let decision = if tx.plane == 0 {
@@ -891,9 +974,14 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                     ist: decision.ist,
                     ..*tx
                 };
-                self.syntax.reconstruct_as(index, tx, &decision.levels)?;
+                if self.syntax.skips_pixel_recon() {
+                    self.syntax.publish_unit_only(index)?;
+                } else {
+                    self.syntax.reconstruct_as(index, tx, &decision.levels)?;
+                }
                 coder.reconstructed(self.syntax, tx)?;
                 levels[index] = decision.levels;
+                done[index] = true;
             }
         }
         PREDICTIONS.set([prediction, v_prediction]);
@@ -943,9 +1031,12 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         coder: &mut impl ResidualCoder,
     ) -> Result<Vec<TransformBlock>> {
         let prediction = snap_prediction(self.syntax, leaf, prediction)?;
-        let mut blocks = self
-            .syntax
-            .plan_inter_leaf_partitioned(leaf, prediction, tx_partition)?;
+        let mut blocks = self.syntax.plan_inter_leaf_partitioned_with_refs(
+            leaf,
+            prediction,
+            tx_partition,
+            self.row_refs,
+        )?;
         let (levels, skip) = if self.syntax.leaf_segment_skip() {
             (Vec::new(), true)
         } else {
@@ -982,10 +1073,12 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                 .code_luma_tx_partition(leaf, tx_partition, |cdf, value| {
                     coeffs::write_symbol(sink, cdf, value)
                 })?;
-            RESIDUAL_EOBS.set(self.write_residual(&blocks, &levels, &(0..3))?);
+            RESIDUAL_EOBS.set(self.write_residual(&blocks, &levels[..blocks.len()], &(0..3))?);
         }
         let mut levels = levels;
-        levels.clear();
+        for v in &mut levels {
+            v.clear();
+        }
         BLOCK_LEVELS.set(levels);
         if let Some(filters) = self.filters.as_deref_mut() {
             filters.record_inter_leaf(self.syntax, leaf, skip)?;
@@ -1021,10 +1114,10 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         if self.filters.is_some() && modes.morph {
             MORPH_INTRABC.set(MORPH_INTRABC.get() + 1);
         }
-        let (levels, skip) = self.code_inter_residual(leaf, &mut blocks, coder)?;
+        let (mut levels, skip) = self.code_inter_residual(leaf, &mut blocks, coder)?;
         #[cfg(test)]
         if self.filters.is_some() && self.syntax.dpcm_allowed() {
-            count_lossless_idtx(leaf.dimensions()?, &blocks, &levels);
+            count_lossless_idtx(leaf.dimensions()?, &blocks, &levels[..blocks.len()]);
             count_intrabc_chroma(leaf.dimensions()?, &blocks);
         }
         #[cfg(test)]
@@ -1048,10 +1141,11 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                 .code_luma_tx_partition(leaf, tx_partition, |cdf, value| {
                     coeffs::write_symbol(sink, cdf, value)
                 })?;
-            RESIDUAL_EOBS.set(self.write_residual(&blocks, &levels, &(0..3))?);
+            RESIDUAL_EOBS.set(self.write_residual(&blocks, &levels[..blocks.len()], &(0..3))?);
         }
-        let mut levels = levels;
-        levels.clear();
+        for v in &mut levels {
+            v.clear();
+        }
         BLOCK_LEVELS.set(levels);
         if let Some(filters) = self.filters.as_deref_mut() {
             filters.record_inter_leaf(self.syntax, leaf, skip)?;
@@ -1070,30 +1164,43 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         coder: &mut impl ResidualCoder,
     ) -> Result<(Vec<Vec<i32>>, bool)> {
         let mut levels = BLOCK_LEVELS.take();
-        levels.clear();
-        levels.resize_with(blocks.len(), Vec::new);
+        for v in &mut levels {
+            v.clear();
+        }
+        if levels.len() < blocks.len() {
+            levels.resize_with(blocks.len(), Vec::new);
+        }
         let [mut prediction, v_prediction] = PREDICTIONS.take();
+        let dct_fast = coder.prefers_dct_only() && !self.syntax.dpcm_allowed();
+        let mut any_non_dct_luma = false;
         for index in 0..blocks.len() {
             let mut tx = blocks[index];
-            if tx.plane > 0 {
+            if tx.plane > 0 && (!dct_fast || any_non_dct_luma) {
                 tx.tx_type = self
                     .syntax
                     .inter_chroma_tx_type(leaf, &blocks[..index], &tx)?;
             }
-            self.syntax.reconstruction_into(&tx, &mut prediction)?;
-            let decision = if tx.plane == 0 {
-                self.code_luma(coder, &tx, &prediction)?
+            if coder.needs_prediction() {
+                self.syntax.reconstruction_into(&tx, &mut prediction)?;
+            }
+            let (tx_type, _, _) = if tx.plane == 0 {
+                self.code_luma_into(coder, &tx, &prediction, &mut levels[index])?
             } else {
-                code_as(self.syntax, coder, &tx, &prediction)?
+                code_as_into(self.syntax, coder, &tx, &prediction, &mut levels[index])?
             };
-            tx.tx_type = decision.tx_type;
+            if tx.plane == 0 && tx_type != TxType::DctDct {
+                any_non_dct_luma = true;
+            }
+            tx.tx_type = tx_type;
             blocks[index] = tx;
-            levels[index] = decision.levels;
         }
         PREDICTIONS.set([prediction, v_prediction]);
-        let skip = levels.iter().flatten().all(|&level| level == 0);
+        let skip = levels[..blocks.len()]
+            .iter()
+            .all(|block| block.iter().all(|&level| level == 0));
         if !skip {
-            self.syntax.reconstruct_inter(blocks, &levels)?;
+            self.syntax
+                .reconstruct_inter(blocks, &levels[..blocks.len()])?;
         }
         Ok((levels, skip))
     }
@@ -1160,6 +1267,70 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         Ok(decisions)
     }
 
+    /// The decision of luma block `tx` written into `out`.
+    fn code_luma_into(
+        &mut self,
+        coder: &mut impl ResidualCoder,
+        tx: &TransformBlock,
+        prediction: &[u16],
+        out: &mut Vec<i32>,
+    ) -> Result<(TxType, Ist, u8)> {
+        let mut storage = [TxType::DctDct; _];
+        let tx_types = if coder.prefers_dct_only()
+            && self.syntax.leaf_is_inter()
+            && !self.syntax.uses_tcq(tx)
+            && !self.syntax.uses_fsc(tx)
+        {
+            &storage[..1]
+        } else {
+            self.syntax.allowed_luma_tx_types_into(tx, &mut storage)?
+        };
+        let (mut tx_type, mut ist, mut cctx) =
+            coder.code_luma_into(self.syntax, tx, prediction, tx_types, out)?;
+        if !tx_types.contains(&tx_type) {
+            return Err(TileWriterError::Unsupported(
+                "luma transform type outside the offered types",
+            ));
+        }
+        let coded = TransformBlock {
+            tx_type,
+            ist,
+            ..*tx
+        };
+        if coded.ist != Ist::OFF && !self.syntax.ist_coded(&coded, coeffs::eob(&coded, out)?)? {
+            let tx = TransformBlock {
+                ist: Ist::OFF,
+                ..coded
+            };
+            (tx_type, ist, cctx) = code_as_into(self.syntax, coder, &tx, prediction, out)?;
+        }
+        if out.is_empty() {
+            tx_type = tx.tx_type;
+            return Ok((tx_type, ist, cctx));
+        }
+        let coded = TransformBlock { tx_type, ..*tx };
+        let eob = coeffs::eob(&coded, out)?;
+        let inferred = if eob == 0 {
+            Some(tx.tx_type)
+        } else {
+            self.syntax.inferred_luma_tx_type(&coded, eob)?
+        };
+        match inferred {
+            Some(new_type) if new_type != tx_type && eob == 0 => {
+                tx_type = new_type;
+            }
+            Some(new_type) if new_type != tx_type => {
+                let tx = TransformBlock {
+                    tx_type: new_type,
+                    ..*tx
+                };
+                (tx_type, ist, cctx) = code_as_into(self.syntax, coder, &tx, prediction, out)?;
+            }
+            _ => {}
+        }
+        Ok((tx_type, ist, cctx))
+    }
+
     /// The decision of luma block `tx` in a type the decoder reads or infers
     /// for its levels.
     fn code_luma(
@@ -1168,51 +1339,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         tx: &TransformBlock,
         prediction: &[u16],
     ) -> Result<TransformDecision> {
-        let mut storage = [TxType::DctDct; _];
-        let tx_types = self.syntax.allowed_luma_tx_types_into(tx, &mut storage)?;
-        let mut decision = coder.code_luma(self.syntax, tx, prediction, tx_types)?;
-        if !tx_types.contains(&decision.tx_type) {
-            return Err(TileWriterError::Unsupported(
-                "luma transform type outside the offered types",
-            ));
-        }
-        let coded = TransformBlock {
-            tx_type: decision.tx_type,
-            ist: decision.ist,
-            ..*tx
-        };
-        if coded.ist != Ist::OFF
-            && !self
-                .syntax
-                .ist_coded(&coded, coeffs::eob(&coded, &decision.levels)?)?
-        {
-            let tx = TransformBlock {
-                ist: Ist::OFF,
-                ..coded
-            };
-            decision = code_as(self.syntax, coder, &tx, prediction)?;
-        }
-        let coded = TransformBlock {
-            tx_type: decision.tx_type,
-            ..*tx
-        };
-        let eob = coeffs::eob(&coded, &decision.levels)?;
-        let inferred = if eob == 0 {
-            Some(tx.tx_type)
-        } else {
-            self.syntax.inferred_luma_tx_type(&coded, eob)?
-        };
-        match inferred {
-            Some(tx_type) if tx_type != decision.tx_type && eob == 0 => {
-                decision.tx_type = tx_type;
-            }
-            Some(tx_type) if tx_type != decision.tx_type => {
-                let tx = TransformBlock { tx_type, ..*tx };
-                decision = code_as(self.syntax, coder, &tx, prediction)?;
-            }
-            _ => {}
-        }
-        Ok(decision)
+        TransformDecision::from_into(|levels| self.code_luma_into(coder, tx, prediction, levels))
     }
 }
 
@@ -1409,6 +1536,23 @@ pub(crate) fn bracket_mv(
         }
     }
     (out, len)
+}
+
+/// `coder.code_into(tx, out)`, checked to use `tx.tx_type`.
+fn code_as_into(
+    syntax: &mut IntraTileSyntax,
+    coder: &mut impl ResidualCoder,
+    tx: &TransformBlock,
+    prediction: &[u16],
+    out: &mut Vec<i32>,
+) -> Result<(TxType, Ist, u8)> {
+    let (tx_type, ist, cctx) = coder.code_into(syntax, tx, prediction, out)?;
+    if tx_type != tx.tx_type || ist != tx.ist || cctx != tx.cctx {
+        return Err(TileWriterError::Unsupported(
+            "transform type other than the requested one",
+        ));
+    }
+    Ok((tx_type, ist, cctx))
 }
 
 /// `coder.code(tx)`, checked to use `tx.tx_type`.

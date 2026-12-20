@@ -7,7 +7,10 @@
 
 use splot_core::coefficient::{LF_NUM_BASE_LEVELS, NUM_BASE_LEVELS};
 
-use super::{CoeffLevels, EncoderSyntaxError, IntraTileSyntax, TransformBlock, tcq_next_state};
+use super::{
+    CoeffLevels, EncoderSyntaxError, IntraTileSyntax, TransformBlock, tcq_next_state,
+    tcq_quantizer, tx_class_index, txb_skip_tx_size_ctx, visible_max_level,
+};
 
 impl IntraTileSyntax {
     /// Sends the level-pass symbols of `tx` coded as the row-major adjusted
@@ -39,6 +42,50 @@ impl IntraTileSyntax {
         let scan = scan.get(..eob).ok_or(EncoderSyntaxError::Unsupported(
             "end of block past the scan",
         ))?;
+        let tx_size_ctx = txb_skip_tx_size_ctx(tx_size);
+        let tx_class = tx_class_index(grid.class);
+        let has_tcq = grid.tcq_state().is_some();
+        if !has_tcq && !grid.hidden {
+            for (c, &pos) in scan.iter().enumerate().rev() {
+                let pos = usize::from(pos);
+                let (row, col) = (pos >> log2_w, pos & (width - 1));
+                let is_lf = grid.is_low_frequency(row, col, plane);
+                let magnitude = levels.get(pos).map_or(0, |level| level.unsigned_abs());
+                let level = magnitude.min(visible_max_level(is_lf, plane));
+                let base_levels = if is_lf {
+                    LF_NUM_BASE_LEVELS
+                } else {
+                    NUM_BASE_LEVELS
+                };
+                let base = level.min(base_levels + 1);
+                if c == eob - 1 {
+                    let row =
+                        self.coeff_base_eob_cdf(plane, tx_size, c, (log2_w, height), is_lf)?;
+                    let value =
+                        (base as usize)
+                            .checked_sub(1)
+                            .ok_or(EncoderSyntaxError::Unsupported(
+                                "zero level at the end of block",
+                            ))?;
+                    symbol(row, value)?;
+                } else {
+                    let row = self.coeff_base_cdf_walk_with_hidden(
+                        grid,
+                        (plane, tx_size_ctx, tx_class, 0),
+                        (row, col, c),
+                        is_lf,
+                        false,
+                    )?;
+                    symbol(row, base as usize)?;
+                }
+                if base > base_levels && !(is_lf && plane > 0) {
+                    let row = self.coeff_br_cdf(grid, plane, (row, col), is_lf)?;
+                    symbol(row, (level - base) as usize)?;
+                }
+                grid.set(row, col, level)?;
+            }
+            return Ok(());
+        }
         for (c, &pos) in scan.iter().enumerate().rev() {
             let pos = usize::from(pos);
             let (row, col) = (pos >> log2_w, pos & (width - 1));
@@ -62,7 +109,17 @@ impl IntraTileSyntax {
                         ))?;
                 symbol(row, value)?;
             } else {
-                let row = self.coeff_base_cdf(grid, plane, tx_size, (row, col, c), is_lf)?;
+                let quantizer = if has_tcq {
+                    grid.tcq_state().map_or(0, tcq_quantizer)
+                } else {
+                    0
+                };
+                let row = self.coeff_base_cdf_walk(
+                    grid,
+                    (plane, tx_size_ctx, tx_class, quantizer),
+                    (row, col, c),
+                    is_lf,
+                )?;
                 symbol(row, base as usize)?;
             }
             if base > base_levels && !(is_lf && plane > 0) {

@@ -257,6 +257,20 @@ impl IntraTileSyntax {
         tx: &TransformBlock,
         storage: &'b mut [TxType; 16],
     ) -> Result<&'b [TxType]> {
+        if self.planned_fsc() && !self.leaf_is_inter() {
+            storage[0] = TxType::Idtx;
+            return Ok(&storage[..1]);
+        }
+        if !self.tools.lossless && tx.plane == 0 {
+            let reduced = self.tools.reduced_tx_set;
+            let is_inter = self.leaf_is_inter();
+            let tx_set = transform_set_from_flags(reduced, false, 0, tx.tx_size, is_inter)
+                .map_err(rule("transform set"))?;
+            if dct_forced(is_inter, 0, 2, false, reduced, tx_set) {
+                storage[0] = TxType::DctDct;
+                return Ok(&storage[..1]);
+            }
+        }
         let options = self.luma_type_options(tx, 2)?;
         let offered = &mut storage[..options.len()];
         for (slot, &(kind, _)) in offered.iter_mut().zip(options.iter()) {
@@ -275,6 +289,18 @@ impl IntraTileSyntax {
         tx: &TransformBlock,
         eob: usize,
     ) -> Result<Option<TxType>> {
+        if self.planned_fsc() && !self.leaf_is_inter() {
+            return Ok(Some(TxType::Idtx));
+        }
+        if !self.tools.lossless && tx.plane == 0 {
+            let is_inter = self.leaf_is_inter();
+            let tx_set =
+                transform_set_from_flags(self.tools.reduced_tx_set, false, 0, tx.tx_size, is_inter)
+                    .map_err(rule("transform set"))?;
+            if dct_forced(is_inter, 0, eob, false, self.tools.reduced_tx_set, tx_set) {
+                return Ok(Some(TxType::DctDct));
+            }
+        }
         let options = self.luma_type_options(tx, eob)?;
         Ok(match &options[..] {
             [(tx_type, steps)] if steps.iter().all(Option::is_none) => Some(*tx_type),
@@ -282,27 +308,17 @@ impl IntraTileSyntax {
         })
     }
 
-    /// Sends the § 5.20.8.2 symbols that select `tx.tx_type` for luma block `tx`
-    /// with `eob >= 1` to `put` as `(CDF row, value)`; nothing when the type is
-    /// inferred.
-    ///
-    /// # Errors
-    /// Returns [`EncoderSyntaxError::Unsupported`] for a type the decoder does not
-    /// read or infer for `tx` and `eob`, and the first error of `put`.
     pub fn code_luma_tx_type<E: From<EncoderSyntaxError>>(
         &mut self,
         tx: &TransformBlock,
         eob: usize,
         mut put: impl FnMut(&mut [u16], usize) -> core::result::Result<(), E>,
     ) -> core::result::Result<(), E> {
-        let (_, steps) = self
-            .luma_type_options(tx, eob)?
-            .iter()
-            .copied()
-            .find(|&(tx_type, _)| tx_type == tx.tx_type)
-            .ok_or(EncoderSyntaxError::Unsupported(
-                "luma transform type for this block and eob",
-            ))?;
+        let steps =
+            self.luma_type_steps(tx, eob, tx.tx_type)?
+                .ok_or(EncoderSyntaxError::Unsupported(
+                    "luma transform type for this block and eob",
+                ))?;
         for (selector, value) in steps.into_iter().flatten() {
             put(self.tile_row(selector)?, value)?;
         }
@@ -542,6 +558,118 @@ impl IntraTileSyntax {
             return Ok(None);
         }
         Ok(Some(steps))
+    }
+
+    fn luma_type_steps(
+        &mut self,
+        tx: &TransformBlock,
+        eob: usize,
+        target: TxType,
+    ) -> Result<Option<Steps>> {
+        if self.planned_fsc() && !self.leaf_is_inter() {
+            return Ok((target == TxType::Idtx).then_some(NO_STEPS));
+        }
+        if self.tools.lossless && tx.plane == 0 {
+            return Ok(self
+                .lossless_tx_type_options(tx)?
+                .iter()
+                .copied()
+                .find(|&(t, _)| t == target)
+                .map(|(_, s)| s));
+        }
+        if tx.plane != 0 {
+            return Err(EncoderSyntaxError::Unsupported(
+                "coded transform type of a chroma block",
+            ));
+        }
+        let reduced = self.tools.reduced_tx_set;
+        let is_inter = self.leaf_is_inter();
+        let tx_set = transform_set_from_flags(reduced, false, 0, tx.tx_size, is_inter)
+            .map_err(rule("transform set"))?;
+        if dct_forced(is_inter, 0, eob, false, reduced, tx_set) {
+            return Ok((target == TxType::DctDct).then_some(NO_STEPS));
+        }
+        if is_inter {
+            let mut found = None;
+            let mut row_error = None;
+            let mut type_error = None;
+            inter_tx_type_symbols(
+                tx.tx_size,
+                tx_set,
+                eob,
+                |row| {
+                    self.arity(row).unwrap_or_else(|e| {
+                        row_error.get_or_insert(e);
+                        0
+                    })
+                },
+                |tx_type, steps| {
+                    if found.is_none()
+                        && let Ok(kind) = super::intra::tx_type_from_value(tx_type)
+                        && kind == target
+                    {
+                        match inline_steps(steps) {
+                            Ok(s) => found = Some(s),
+                            Err(e) => {
+                                type_error.get_or_insert(e);
+                            }
+                        }
+                    }
+                },
+            )
+            .map_err(rule("transform type"))?;
+            if let Some(e) = row_error.or(type_error) {
+                return Err(e);
+            }
+            return Ok(found);
+        }
+        let tx_size_sqr = tx_size_sqr(tx.tx_size)?;
+        if matches!(
+            tx_set,
+            TX_SET_WIDE_64 | TX_SET_HIGH_64 | TX_SET_WIDE_32 | TX_SET_HIGH_32
+        ) {
+            let shape = long_tx_set_shape(tx_set);
+            let row = TileCdfSelector::IntraTxTypeLong { tx_size_sqr };
+            let arity = self.arity(row)?;
+            for is_long_side_dct in [1, 0] {
+                if shape.long_side_dct_is_forced && is_long_side_dct == 0 {
+                    continue;
+                }
+                for index in 0..arity {
+                    let kind = super::intra::tx_type_from_value(long_tx_type_from_index(
+                        shape,
+                        is_long_side_dct,
+                        index,
+                    ))?;
+                    if kind == target {
+                        let long_side = (
+                            TileCdfSelector::IsLongSideDct { is_inter: 0 },
+                            is_long_side_dct,
+                        );
+                        return Ok(Some(if shape.long_side_dct_is_forced {
+                            [Some((row, index)), None, None]
+                        } else {
+                            [Some(long_side), Some((row, index)), None]
+                        }));
+                    }
+                }
+            }
+        } else {
+            let row = if tx_set == TX_SET_INTRA_2 {
+                TileCdfSelector::IntraTxTypeSet2 { tx_size_sqr }
+            } else {
+                TileCdfSelector::IntraTxTypeSet1 { tx_size_sqr }
+            };
+            let context = self.planned_luma_context()?;
+            for index in 0..self.arity(row)? {
+                let tx_type = md_idx_luma_tx_type(tx.tx_size, context, index)
+                    .map_err(rule("transform type"))?;
+                if super::intra::tx_type_from_value(tx_type)? == target {
+                    return Ok(Some([Some((row, index)), None, None]));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Every type luma block `tx` with `eob` can carry and the symbols that

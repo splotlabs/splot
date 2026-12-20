@@ -34,12 +34,13 @@ use splot_decode::codec_shared::tile_payload::coeff_loop::base_level_pass::tx_cl
 use splot_decode::codec_shared::tile_payload::coeff_loop::sign_symbol::{
     CoeffSignReadSource, CoeffSignSourceDeriveConfig, derive_coeff_sign_source,
 };
+pub(crate) use splot_decode::codec_shared::tile_payload::coeff_loop::visible_max_level;
 use splot_decode::codec_shared::tile_payload::coeff_loop::{
     CoeffMaxLevelConfig, CoeffScanEntry, TX_GEOMETRY, coeff_is_low_frequency,
-    derive_coeff_max_level, eob_context, visible_max_level,
+    derive_coeff_max_level, eob_context,
 };
 use splot_decode::codec_shared::tile_payload::coeff_state::{
-    CoeffContextUpdate, LEVEL_STRIDE, LevelGrid, TileCoeffContextState,
+    CoeffContextUpdate, LEVEL_GRID_PAD, LEVEL_STRIDE, LevelGrid, TileCoeffContextState,
 };
 use splot_decode::codec_shared::tile_payload::general_intra_residual::{
     ZERO_QUANTIZER_DELTAS, block_recon_params, txb_skip_selector, txb_skip_tx_size_ctx,
@@ -87,6 +88,7 @@ pub use bru::BruMode;
 pub use compound::{COMPOUND_MODES, CompoundTypes, JMVD_AMVD_SCALE_MODES, JMVD_SCALE_MODES};
 pub use dpcm::Dpcm;
 pub use fsc::FSC_MAX_LEVEL;
+pub(crate) use inter::RowReferences;
 pub use inter::{
     AMVD_STEPS, EncoderReferences, INTERP_FILTERS, MV_PRECISION_EIGHTH_PEL, SingleMvs,
 };
@@ -386,6 +388,7 @@ pub struct CoeffLevels {
     width: usize,
     height: usize,
     level_len: usize,
+    dirty_len: usize,
     level: Vec<u8>,
     quant_sign: Vec<i8>,
     sign_end: usize,
@@ -409,6 +412,7 @@ impl CoeffLevels {
             width,
             height,
             level_len,
+            dirty_len: 0,
             level,
             quant_sign,
             sign_end,
@@ -485,6 +489,7 @@ impl CoeffLevels {
     /// Copies the levels at scan indices `scan` from `from`, or zeroes them
     /// without `from`. The grids must have one shape.
     pub fn copy_cells(&mut self, from: Option<&Self>, scan: Range<usize>) {
+        self.dirty_len = self.level_len;
         let log2_w = self.width.trailing_zeros();
         for &pos in self.scan.get(scan).unwrap_or_default() {
             let pos = usize::from(pos);
@@ -521,9 +526,16 @@ impl CoeffLevels {
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError::Rule`] outside the grid.
+    #[inline]
     pub fn set(&mut self, row: usize, col: usize, level: u32) -> Result<()> {
         let idx = self.grid_index(row, col, "coefficient grid")?;
-        self.level[idx] = level.min(u32::from(u8::MAX)) as u8;
+        if level > 0 {
+            self.level[idx] = level.min(u32::from(u8::MAX)) as u8;
+            let row_end = (row + 1 + LEVEL_GRID_PAD) * LEVEL_STRIDE;
+            if row_end > self.dirty_len {
+                self.dirty_len = row_end.min(self.level.len());
+            }
+        }
         Ok(())
     }
 
@@ -880,6 +892,9 @@ pub struct IntraTileSyntax {
     palette_unit: Vec<u8>,
     /// The mode symbols of the last inter leaf priced or written, reused.
     mode_symbols: Vec<(TileCdfSelector, u8)>,
+    /// Skip pixel reconstruction in `Replay` pass when Pass 1 already built
+    /// the unfiltered frame and filter recorder.
+    skip_pixel_recon: bool,
 }
 
 impl IntraTileSyntax {
@@ -980,7 +995,19 @@ impl IntraTileSyntax {
             palette_map: Vec::new(),
             palette_unit: Vec::new(),
             mode_symbols: Vec::new(),
+            skip_pixel_recon: false,
         })
+    }
+
+    /// Enables or disables skipping pixel prediction/reconstruction during
+    /// second-pass filter replay.
+    pub(crate) const fn set_skip_pixel_recon(&mut self, skip: bool) {
+        self.skip_pixel_recon = skip;
+    }
+
+    /// Whether pixel reconstruction is skipped during second-pass filter replay.
+    pub(crate) const fn skips_pixel_recon(&self) -> bool {
+        self.skip_pixel_recon
     }
 
     /// The luma 4x4 rows and columns of this tile.
@@ -1235,6 +1262,7 @@ impl IntraTileSyntax {
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError::Rule`] outside the tile.
+    #[inline]
     pub fn txb_skip_cdf(&mut self, tx: &TransformBlock, eob_u_nonzero: bool) -> Result<&mut [u16]> {
         let selector = txb_skip_selector(
             &self.coeff,
@@ -1254,6 +1282,7 @@ impl IntraTileSyntax {
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError::Unsupported`] for an invalid transform size.
+    #[inline]
     pub fn eob_pt_cdf(&mut self, plane: usize, tx_size: usize) -> Result<&mut [u16]> {
         let tx = TX_GEOMETRY
             .get(tx_size)
@@ -1268,6 +1297,7 @@ impl IntraTileSyntax {
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError::Rule`] for a CDF table defect.
+    #[inline]
     pub fn eob_extra_cdf(&mut self) -> Result<&mut [u16]> {
         self.tile_row(TileCdfSelector::EobExtra {})
     }
@@ -1277,6 +1307,7 @@ impl IntraTileSyntax {
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError::Rule`] for a CDF table defect.
+    #[inline]
     pub fn coeff_base_eob_cdf(
         &mut self,
         plane: usize,
@@ -1293,13 +1324,20 @@ impl IntraTileSyntax {
             (false, true) => CoeffCdfSelector::BaseLfEob { tx_size, ctx },
             (false, false) => CoeffCdfSelector::BaseEob { tx_size, ctx },
         };
-        let (base, _) = self.cdfs.rows_span();
+        let recording = self.journal.is_recording();
+        let base = if recording {
+            self.cdfs.rows_span().0
+        } else {
+            0
+        };
         let row = self
             .cdfs
             .coeff_rows_mut()
             .row_mut(selector)
             .map_err(rule("coeff_base_eob row"))?;
-        self.journal.log(base, CdfRow::Coeff(selector), row);
+        if recording {
+            self.journal.log(base, CdfRow::Coeff(selector), row);
+        }
         Ok(row)
     }
 
@@ -1307,13 +1345,36 @@ impl IntraTileSyntax {
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError::Rule`] for a CDF table defect.
-    pub fn coeff_base_cdf(
+    #[expect(
+        clippy::inline_always,
+        reason = "measured: coefficient walk must inline CDF context lookup"
+    )]
+    #[inline(always)]
+    pub(super) fn coeff_base_cdf_walk(
         &mut self,
         levels: &CoeffLevels,
-        plane: usize,
-        tx_size: usize,
+        (plane, tx_size_ctx, tx_class, quantizer): (usize, usize, usize, usize),
         (row, col, c): (usize, usize, usize),
         is_lf: bool,
+    ) -> Result<&mut [u16]> {
+        self.coeff_base_cdf_walk_with_hidden(
+            levels,
+            (plane, tx_size_ctx, tx_class, quantizer),
+            (row, col, c),
+            is_lf,
+            levels.hides(c),
+        )
+    }
+
+    #[expect(clippy::inline_always, reason = "hot path of code_coeff_levels")]
+    #[inline(always)]
+    pub(super) fn coeff_base_cdf_walk_with_hidden(
+        &mut self,
+        levels: &CoeffLevels,
+        (plane, tx_size_ctx, tx_class, quantizer): (usize, usize, usize, usize),
+        (row, col, c): (usize, usize, usize),
+        is_lf: bool,
+        hides: bool,
     ) -> Result<&mut [u16]> {
         let context = CoeffBaseContext {
             row,
@@ -1323,34 +1384,59 @@ impl IntraTileSyntax {
             is_lf,
             is_hidden: false,
             c,
-            tx_class: tx_class_index(levels.class),
+            tx_class,
         };
-        let selection = if levels.hides(c) {
+        let selection = if hides {
             hidden_base_selection(context, levels.level())
         } else {
             context.select(levels.level())
         };
-        let (base, _) = self.cdfs.rows_span();
-        let tx_size = txb_skip_tx_size_ctx(tx_size);
-        let quantizer = levels.tcq.map_or(0, tcq_quantizer);
+        let recording = self.journal.is_recording();
+        let base = if recording {
+            self.cdfs.rows_span().0
+        } else {
+            0
+        };
         let row = match self
             .cdfs
             .coeff_rows_mut()
-            .base_row(selection, tx_size, quantizer)
+            .base_row(selection, tx_size_ctx, quantizer)
             .map_err(rule("coeff_base row"))?
         {
             CoeffBaseRow::Base(row) => row.as_mut_slice(),
             CoeffBaseRow::Lf(row) => row.as_mut_slice(),
         };
-        self.journal
-            .log(base, CdfRow::Base(selection, tx_size, quantizer), row);
+        if recording {
+            self.journal
+                .log(base, CdfRow::Base(selection, tx_size_ctx, quantizer), row);
+        }
         Ok(row)
+    }
+
+    pub fn coeff_base_cdf(
+        &mut self,
+        levels: &CoeffLevels,
+        plane: usize,
+        tx_size: usize,
+        (row, col, c): (usize, usize, usize),
+        is_lf: bool,
+    ) -> Result<&mut [u16]> {
+        let tx_size_ctx = txb_skip_tx_size_ctx(tx_size);
+        let tx_class = tx_class_index(levels.class);
+        let quantizer = levels.tcq.map_or(0, tcq_quantizer);
+        self.coeff_base_cdf_walk(
+            levels,
+            (plane, tx_size_ctx, tx_class, quantizer),
+            (row, col, c),
+            is_lf,
+        )
     }
 
     /// The `coeff_br` CDF row for the coefficient at adjusted `(row, col)`.
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError::Rule`] for a CDF table defect.
+    #[inline]
     pub fn coeff_br_cdf(
         &mut self,
         levels: &CoeffLevels,
@@ -1367,13 +1453,30 @@ impl IntraTileSyntax {
             tx_class: tx_class_index(levels.class),
         }
         .ctx(levels.level());
-        let (base, _) = self.cdfs.rows_span();
+        self.coeff_br_cdf_ctx(plane, is_lf, ctx)
+    }
+
+    #[inline]
+    pub(crate) fn coeff_br_cdf_origin(&mut self, plane: usize) -> Result<&mut [u16]> {
+        self.coeff_br_cdf_ctx(plane, true, 0)
+    }
+
+    #[inline]
+    fn coeff_br_cdf_ctx(&mut self, plane: usize, is_lf: bool, ctx: usize) -> Result<&mut [u16]> {
+        let recording = self.journal.is_recording();
+        let base = if recording {
+            self.cdfs.rows_span().0
+        } else {
+            0
+        };
         let row = self
             .cdfs
             .coeff_rows_mut()
             .br_row(plane, is_lf, ctx)
             .map_err(rule("coeff_br row"))?;
-        self.journal.log(base, CdfRow::Br(plane, is_lf, ctx), row);
+        if recording {
+            self.journal.log(base, CdfRow::Br(plane, is_lf, ctx), row);
+        }
         Ok(row)
     }
 
@@ -1382,6 +1485,7 @@ impl IntraTileSyntax {
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError::Rule`] outside the tile.
+    #[inline]
     pub fn sign_cdf(
         &mut self,
         tx: &TransformBlock,
@@ -1407,10 +1511,48 @@ impl IntraTileSyntax {
         }
     }
 
+    /// The CDF row of the DC `(0, 0)` sign for `tx` when `eob == 1` and `!hidden`.
+    #[inline]
+    pub(crate) fn sign_cdf_origin(&mut self, tx: &TransformBlock) -> Result<Option<&mut [u16]>> {
+        let plane = tx.plane;
+        let entry = CoeffScanEntry::new(0, 0, 0, 0);
+        let mut config = CoeffSignSourceDeriveConfig {
+            plane,
+            plane_type: usize::from(plane > 0),
+            tx_class: tx_class(tx.tx_type as usize),
+            is_hidden: false,
+            sum_abs1: 0,
+            above_dc: &[],
+            left_dc: &[],
+            x4: 0,
+            y4: 0,
+            w4: 0,
+            h4: 0,
+        };
+        if !matches!(
+            derive_coeff_sign_source(entry, 1, config),
+            CoeffSignReadSource::Cdf(_)
+        ) {
+            return Ok(None);
+        }
+        let [x4, y4, w4, h4] = tx_area4(tx)?;
+        let context = |error| rule("sign context")(error);
+        config.above_dc = self.coeff.above_line(plane).map_err(context)?;
+        config.left_dc = self.coeff.left_line(plane).map_err(context)?;
+        config.x4 = self.coeff.local_x4(plane, x4).map_err(context)?;
+        config.y4 = self.coeff.local_y4(plane, y4).map_err(context)?;
+        (config.w4, config.h4) = (w4, h4);
+        match derive_coeff_sign_source(entry, 1, config) {
+            CoeffSignReadSource::Cdf(selector) => self.tile_row(selector.tile_selector()).map(Some),
+            CoeffSignReadSource::None | CoeffSignReadSource::SignBit => Ok(None),
+        }
+    }
+
     /// Records `culLevel` and `dcCategory` of `tx` in the coefficient contexts.
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError::Rule`] outside the tile.
+    #[inline]
     pub fn record_coefficients(
         &mut self,
         tx: &TransformBlock,
@@ -1447,9 +1589,16 @@ impl IntraTileSyntax {
             splot_decode::codec_shared::tile_payload::cdf::TileCdfError,
         >,
     ) -> Result<&mut [u16]> {
-        let (base, _) = self.cdfs.rows_span();
+        let recording = self.journal.is_recording();
+        let base = if recording {
+            self.cdfs.rows_span().0
+        } else {
+            0
+        };
         let row = select(&mut self.cdfs).map_err(rule(context))?;
-        self.journal.log(base, key, row);
+        if recording {
+            self.journal.log(base, key, row);
+        }
         Ok(row)
     }
 

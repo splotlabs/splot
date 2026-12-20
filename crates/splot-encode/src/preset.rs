@@ -827,6 +827,8 @@ pub struct PresetParams {
     /// planes, and its distortion per luma sample is at most
     /// `(level / 64) * lambda`.
     pub skip_early_breakout: Levels<u8>,
+    /// Fast mode decision level per frame kind (`0..=2`; `0` is off).
+    pub fast_md: Levels<u8>,
     /// Psychovisual RD in percent: the trial distortion of a luma block
     /// adds its AC-energy loss (`PaddedSource::ac_loss`). `0` in every row;
     /// `Tune::Vq` sets 50.
@@ -1243,6 +1245,9 @@ impl PresetParams {
                 ranges::skip_early_breakout,
                 "",
             )?;
+        }
+        for &level in self.fast_md.values() {
+            check("fast_md", level, ranges::fast_md, "")?;
         }
         check!(subpel_depth)?;
         for &level in self.fast_me.values() {
@@ -2140,6 +2145,8 @@ preset_table! {
                                [    0,     0,     0,     0,     0,     0,     0,     4,     4,     8,     8],
                                [    0,     0,     0,     0,     0,     0,     0,     4,     4,     8,     8],
                                [    0,     0,     0,     0,     0,     0,     0,     4,     4,     8,     8]]),
+        "Fast mode decision level (0 full search, 1 fast cost selection, 2 single-pass direct coding)." [0, 2]
+        fast_md:               frames([[0; 11]; 4]),
     }
     Threading {
         "Allow parallel searches across rows and frames in a mini-GOP."

@@ -520,6 +520,8 @@ std::thread_local! {
     /// Pair-sum scratch buffer for 64-sided forward transforms, kept off the
     /// stack of common 4x4..32x32 calls.
     static PAIR_SCRATCH: core::cell::Cell<Vec<i32>> = const { core::cell::Cell::new(Vec::new()) };
+    /// Symmetric-transform scratch buffer reused across calls without zeroing.
+    static SYM_SCRATCH: core::cell::Cell<Vec<i32>> = const { core::cell::Cell::new(Vec::new()) };
 }
 
 pub(super) fn forward_simd(
@@ -536,13 +538,14 @@ pub(super) fn forward_simd(
     Ok(())
 }
 
-#[cold]
-#[inline(never)]
 fn forward_paired_simd(tx: &ForwardTransform2d, residual: &[i32], coeffs: &mut [i32]) {
     let mut scratch = PAIR_SCRATCH.take();
-    scratch.resize(tx.coeff_width() * tx.coeff_height(), 0);
-    pair_sum_simd(tx, residual, &mut scratch);
-    dispatch!(Level::baseline(), simd => forward_kernel(simd, tx, &scratch, coeffs));
+    let len = tx.coeff_width() * tx.coeff_height();
+    if scratch.len() < len {
+        scratch.resize(len, 0);
+    }
+    pair_sum_simd(tx, residual, &mut scratch[..len]);
+    dispatch!(Level::baseline(), simd => forward_kernel(simd, tx, &scratch[..len], coeffs));
     PAIR_SCRATCH.set(scratch);
 }
 
@@ -573,21 +576,40 @@ impl BlockOut {
 }
 
 #[inline]
-fn dot_pair_fixed<S: Simd, V: SimdInt<S, Element = i32>, const M: usize>(
+fn dot_fixed<S: Simd, V: SimdInt<S, Element = i32>, const N: usize, const M: usize>(
     xs: &[V; M],
-    w0: &[i32; M],
-    w1: &[i32; M],
-) -> (V, V) {
-    let mut acc0 = xs[0] * w0[0];
-    let mut acc1 = xs[0] * w1[0];
+    weights: [&[i32; M]; N],
+) -> [V; N] {
+    let mut acc_a: [V; N] = core::array::from_fn(|j| xs[0] * weights[j][0]);
+    if M >= 8 {
+        let mut acc_b: [V; N] = core::array::from_fn(|j| xs[1] * weights[j][1]);
+        let mut i = 2;
+        while i + 1 < M {
+            let xa = xs[i];
+            let xb = xs[i + 1];
+            for j in 0..N {
+                acc_a[j] += xa * weights[j][i];
+                acc_b[j] += xb * weights[j][i + 1];
+            }
+            i += 2;
+        }
+        if i < M {
+            let x = xs[i];
+            for j in 0..N {
+                acc_a[j] += x * weights[j][i];
+            }
+        }
+        return core::array::from_fn(|j| acc_a[j] + acc_b[j]);
+    }
     let mut i = 1;
     while i < M {
         let x = xs[i];
-        acc0 += x * w0[i];
-        acc1 += x * w1[i];
+        for j in 0..N {
+            acc_a[j] += x * weights[j][i];
+        }
         i += 1;
     }
-    (acc0, acc1)
+    acc_a
 }
 
 #[inline]
@@ -597,16 +619,52 @@ fn apply_fixed<S: Simd, V: SimdInt<S, Element = i32>, const M: usize>(
     out: &mut [V],
     spec: BlockOut,
 ) {
+    let rows = weights.as_chunks::<M>().0;
     let mut k = spec.base;
-    for [w0, w1] in weights.as_chunks::<M>().0.as_chunks::<2>().0 {
-        let (acc0, acc1) = dot_pair_fixed(xs, w0, w1);
-        if let Some(slot) = out.get_mut(k) {
-            *slot = (acc0 + spec.round) >> spec.shift;
+    if M <= 8 {
+        let (quads, rest) = rows.as_chunks::<4>();
+        for [w0, w1, w2, w3] in quads {
+            let [acc0, acc1, acc2, acc3] = dot_fixed(xs, [w0, w1, w2, w3]);
+            let last = k + spec.step * 3;
+            if let Some(slice) = out.get_mut(..=last) {
+                slice[k] = (acc0 + spec.round) >> spec.shift;
+                slice[k + spec.step] = (acc1 + spec.round) >> spec.shift;
+                slice[k + spec.step * 2] = (acc2 + spec.round) >> spec.shift;
+                slice[last] = (acc3 + spec.round) >> spec.shift;
+            } else {
+                if let Some(slot) = out.get_mut(k) {
+                    *slot = (acc0 + spec.round) >> spec.shift;
+                }
+                if let Some(slot) = out.get_mut(k + spec.step) {
+                    *slot = (acc1 + spec.round) >> spec.shift;
+                }
+                if let Some(slot) = out.get_mut(k + spec.step * 2) {
+                    *slot = (acc2 + spec.round) >> spec.shift;
+                }
+            }
+            k += spec.step * 4;
         }
-        if let Some(slot) = out.get_mut(k + spec.step) {
-            *slot = (acc1 + spec.round) >> spec.shift;
+        for [w0, w1] in rest.as_chunks::<2>().0 {
+            let [acc0, acc1] = dot_fixed(xs, [w0, w1]);
+            if let Some(slot) = out.get_mut(k) {
+                *slot = (acc0 + spec.round) >> spec.shift;
+            }
+            if let Some(slot) = out.get_mut(k + spec.step) {
+                *slot = (acc1 + spec.round) >> spec.shift;
+            }
+            k += spec.step * 2;
         }
-        k += spec.step * 2;
+    } else {
+        for [w0, w1] in rows.as_chunks::<2>().0 {
+            let [acc0, acc1] = dot_fixed(xs, [w0, w1]);
+            if let Some(slot) = out.get_mut(k) {
+                *slot = (acc0 + spec.round) >> spec.shift;
+            }
+            if let Some(slot) = out.get_mut(k + spec.step) {
+                *slot = (acc1 + spec.round) >> spec.shift;
+            }
+            k += spec.step * 2;
+        }
     }
 }
 
@@ -646,6 +704,11 @@ fn apply_weighted_block<S: Simd, V: SimdInt<S, Element = i32>>(
         }
         16 => {
             if let Ok(a) = <&[V; 16]>::try_from(xs) {
+                apply_fixed(a, weights, out, spec);
+            }
+        }
+        32 => {
+            if let Ok(a) = <&[V; 32]>::try_from(xs) {
                 apply_fixed(a, weights, out, spec);
             }
         }
@@ -862,7 +925,7 @@ fn run_symmetric_row<S: Simd>(
     dst: &mut [i32],
     col_diag: Option<i32>,
 ) {
-    if tx.coeff_height() == 4 {
+    if tx.coeff_height() == 4 || tx.coeff_width() >= 32 {
         row_pass_symmetric::<S, i32x4<S>, 4>(
             simd,
             tx,
@@ -954,7 +1017,7 @@ fn forward_symmetric_with_tmp<S: Simd>(
     coeffs: &mut [i32],
 ) {
     run_symmetric_row(simd, tx, input, tmp, None);
-    if tx.coeff_width() == 4 {
+    if tx.coeff_width() == 4 || tx.coeff_height() >= 32 {
         col_pass_tmp::<S, i32x4<S>, 4>(simd, tx, tmp, coeffs);
     } else {
         col_pass_tmp::<S, i32x8<S>, 8>(simd, tx, tmp, coeffs);
@@ -982,13 +1045,12 @@ fn forward_kernel<S: Simd>(simd: S, tx: &ForwardTransform2d, input: &[i32], coef
         if let MatrixPlan::Diagonal(scale) = tx.col.plan {
             return run_symmetric_row(simd, tx, input, coeffs, Some(scale));
         }
-        if w * h <= 256 {
-            let mut tmp = [0i32; 256];
-            forward_symmetric_with_tmp(simd, tx, input, &mut tmp[..w * h], coeffs);
-        } else {
-            let mut tmp = [0i32; MAX_DIM * MAX_DIM];
-            forward_symmetric_with_tmp(simd, tx, input, &mut tmp[..w * h], coeffs);
+        let mut tmp = SYM_SCRATCH.take();
+        if tmp.len() < w * h {
+            tmp.resize(MAX_DIM * MAX_DIM, 0);
         }
+        forward_symmetric_with_tmp(simd, tx, input, &mut tmp[..w * h], coeffs);
+        SYM_SCRATCH.set(tmp);
         return;
     }
     if w == 4 {

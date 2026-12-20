@@ -102,7 +102,7 @@ impl IntraTileSyntax {
         tx: &TransformBlock,
         levels: &'a [i32],
     ) -> Result<Cow<'a, [i32]>> {
-        if !self.uses_tcq(tx) {
+        if levels.is_empty() || !self.uses_tcq(tx) {
             return Ok(Cow::Borrowed(levels));
         }
         let scan = coefficient_scan(tx)?;

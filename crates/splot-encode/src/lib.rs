@@ -42,6 +42,9 @@ pub mod encoder;
 pub mod encoder_syntax;
 pub mod error;
 pub mod extraction;
+mod fast_md;
+#[cfg(test)]
+mod fast_md_tests;
 pub mod frame;
 mod global_motion;
 mod global_motion_search;

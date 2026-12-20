@@ -69,6 +69,18 @@ impl IntraTileSyntax {
         true
     }
 
+    /// The `(ref0, ref1)` reference list indices derived for skip mode at `leaf`.
+    #[must_use]
+    pub(crate) fn skip_mode_refs(&self, leaf: &LeafBlock) -> Option<(usize, usize)> {
+        let (r0, r1) = self
+            .inter
+            .as_ref()?
+            .tile
+            .skip_mode_pair(&leaf.frontier)
+            .ok()?;
+        Some((usize::try_from(r0).ok()?, usize::try_from(r1).ok()?))
+    }
+
     /// The reference pairs a compound block can code (§ 5.20.7.11).
     #[must_use]
     pub fn compound_pairs(&self) -> Vec<(usize, usize)> {

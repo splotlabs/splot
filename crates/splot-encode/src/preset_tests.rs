@@ -288,6 +288,7 @@ fn set_overrides_one_field() -> core::result::Result<(), PresetError> {
     params.set("fast_partition", "2")?;
     params.set("hme_ref_prune", "4")?;
     params.set("skip_early_breakout", "0,2,4,8")?;
+    params.set("fast_md", "0,1,2,2")?;
     let expected = PresetParams {
         gdf_candidates: 4,
         rdoq: false,
@@ -301,6 +302,7 @@ fn set_overrides_one_field() -> core::result::Result<(), PresetError> {
         fast_partition: Levels::all(2),
         hme_ref_prune: 4,
         skip_early_breakout: Levels::by_frame([0, 2, 4, 8]),
+        fast_md: Levels::by_frame([0, 1, 2, 2]),
         ..PRESETS[6]
     };
     assert_eq!(params, expected);
@@ -332,6 +334,9 @@ fn set_rejects_unknown_fields_and_bad_values() {
         ("skip_early_breakout", "256"),
         ("skip_early_breakout", "-1"),
         ("skip_early_breakout", "1,2"),
+        ("fast_md", "256"),
+        ("fast_md", "-1"),
+        ("fast_md", "1,2"),
         ("motion_range", "65536"),
         ("rdoq", "2"),
         ("full_trials", "true"),
@@ -549,6 +554,8 @@ fn validate_rejects_unsupported_ranges() {
             &[("skip_early_breakout", "0,0,0,33")],
             "skip_early_breakout",
         ),
+        (&[("fast_md", "3")], "fast_md"),
+        (&[("fast_md", "0,1,2,3")], "fast_md"),
     ] {
         let mut params = PRESETS[6];
         for (name, value) in overrides {

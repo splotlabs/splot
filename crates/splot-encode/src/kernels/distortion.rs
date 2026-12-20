@@ -12,8 +12,8 @@
 //! below `64 * 65535`, so one tile's magnitudes also sum in `u32`.
 
 use fearless_simd::{
-    Bytes as _, Level, Simd, SimdBase, SimdCombine as _, SimdFrom, SimdIntWiden as _,
-    SimdWiden as _, dispatch, i32x4, i32x8, u16x8, u16x16, u32x8, u64x2, u64x4,
+    Bytes as _, Level, Simd, SimdBase, SimdCombine as _, SimdFrom, SimdInt, SimdIntWiden as _,
+    SimdWiden as _, dispatch, i16x8, i32x4, i32x8, u16x8, u16x16, u32x8, u64x2, u64x4,
 };
 
 use super::{BlockDims, fresh_lanes, load_last_u16x16, load_u16_as_i32, pack_low_u16_8};
@@ -324,6 +324,39 @@ fn sad_rows<S: Simd>(
     pred_stride: usize,
     dims: BlockDims,
 ) -> u32 {
+    let (width, height) = (dims.width(), dims.height());
+    if src_stride >= width
+        && pred_stride >= width
+        && let (Some(src), Some(pred)) = (
+            src.get(..(height - 1) * src_stride + width),
+            pred.get(..(height - 1) * pred_stride + width),
+        )
+    {
+        if width == 8 {
+            let mut acc = u32x8::splat(simd, 0);
+            for y in 0..height {
+                let a = u16x8::from_slice(simd, &src[y * src_stride..y * src_stride + 8]);
+                let b = u16x8::from_slice(simd, &pred[y * pred_stride..y * pred_stride + 8]);
+                let (lo, hi) = (a.max(b) - a.min(b)).widen();
+                acc += lo.combine(hi);
+            }
+            return acc.reduce_sum();
+        }
+        if width.is_multiple_of(16) {
+            let mut acc = u32x8::splat(simd, 0);
+            for y in 0..height {
+                let a = &src[y * src_stride..y * src_stride + width];
+                let b = &pred[y * pred_stride..y * pred_stride + width];
+                for (ca, cb) in a.as_chunks::<16>().0.iter().zip(b.as_chunks::<16>().0) {
+                    let va = u16x16::simd_from(simd, *ca);
+                    let vb = u16x16::simd_from(simd, *cb);
+                    let (lo, hi) = (va.max(vb) - va.min(vb)).widen();
+                    acc += lo + hi;
+                }
+            }
+            return acc.reduce_sum();
+        }
+    }
     let mut acc = u32x8::splat(simd, 0);
     for_each_row_pair(src, src_stride, pred, pred_stride, dims, |a, b| {
         row_abs_diff(simd, a, b, |d| acc += d);
@@ -784,39 +817,58 @@ fn satd_kernel<S: Simd>(
             pred_stride,
         );
         total += if tile == 8 {
-            let cols = column_hadamard_8(simd, a, b);
-            #[cfg(target_arch = "x86_64")]
-            if let Some(t) = simd.level().as_avx2() {
-                use core::arch::x86_64::*;
-                fearless_simd::kernel!(
-                    /// Each 128-bit half holds one side of the final butterfly. Fold their absolute maxima into four sums.
-                    #[inline]
-                    fn horizontal8(t: Avx2, rows: [__m256i; 8]) -> u64 {
-                        let mut sum = _mm_setzero_si128();
-                        for &[x, y] in rows.as_chunks::<2>().0 {
-                            let u = _mm256_hadd_epi32(x, y);
-                            let v = _mm256_hsub_epi32(x, y);
-                            for d in [_mm256_hadd_epi32(u, v), _mm256_hsub_epi32(u, v)] {
-                                let a = _mm256_abs_epi32(d);
-                                let pair = _mm_max_epi32(
-                                    _mm256_castsi256_si128(a),
-                                    _mm256_extracti128_si256::<1>(a),
-                                );
-                                sum = _mm_add_epi32(sum, pair);
-                            }
-                        }
-                        2 * u64::from(i32x4::simd_from(t, sum).reduce_sum() as u32)
-                    }
-                );
-                total += horizontal8(t, cols.map(Into::into));
-                continue;
+            if let (Some(a), Some(b)) = (
+                a.0.get(..7 * src_stride + 8),
+                b.0.get(..7 * pred_stride + 8),
+            ) {
+                let mut bits = u16x8::splat(simd, 0);
+                let diffs_u16: [(u16x8<S>, u16x8<S>); 8] = core::array::from_fn(|i| {
+                    let va = u16x8::from_slice(simd, &a[i * src_stride..i * src_stride + 8]);
+                    let vb = u16x8::from_slice(simd, &b[i * pred_stride..i * pred_stride + 8]);
+                    bits |= va | vb;
+                    (va, vb)
+                });
+                if (bits & u16x8::splat(simd, !0xFFu16)).reduce_max() == 0 {
+                    let mut v: [i16x8<S>; 8] = diffs_u16
+                        .map(|(va, vb)| va.bitcast::<i16x8<S>>() - vb.bitcast::<i16x8<S>>());
+                    hadamard_columns(&mut v);
+                    total += row_hadamard_magnitudes_8_i16(simd, v);
+                    continue;
+                }
+                let mut cols: [i32x8<S>; 8] = diffs_u16.map(|(va, vb)| {
+                    let (alo, ahi) = va.widen();
+                    let (blo, bhi) = vb.widen();
+                    alo.combine(ahi).bitcast::<i32x8<S>>() - blo.combine(bhi).bitcast::<i32x8<S>>()
+                });
+                hadamard_columns(&mut cols);
+                row_hadamard_magnitudes(simd, cols)
+            } else {
+                let cols = column_hadamard_8(simd, a, b);
+                row_hadamard_magnitudes(simd, cols)
             }
-            row_hadamard_magnitudes(simd, cols)
         } else {
             row_hadamard_magnitudes(simd, column_hadamard_4(simd, a, b))
         };
     }
     total
+}
+
+#[inline]
+fn row_hadamard_magnitudes_8_i16<S: Simd>(simd: S, rows: [i16x8<S>; 8]) -> u64 {
+    let mut acc = u16x8::splat(simd, 0);
+    for &[mut lo, mut hi] in rows.as_chunks::<2>().0 {
+        for _ in 1..3 {
+            let (even, odd) = (lo.unzip_low(hi), lo.unzip_high(hi));
+            (lo, hi) = (even + odd, even - odd);
+        }
+        let (lo, hi) = (
+            lo.abs().bitcast::<u16x8<S>>(),
+            hi.abs().bitcast::<u16x8<S>>(),
+        );
+        acc += lo.unzip_low(hi).max(lo.unzip_high(hi));
+    }
+    let (alo, ahi) = acc.widen();
+    2 * u64::from((alo + ahi).reduce_sum())
 }
 
 /// Sum the magnitudes of the row Hadamard transforms two rows at a time.
@@ -914,7 +966,7 @@ fn short_tile_diffs<S: Simd, V: SimdBase<S, Element = i32, Array = [i32; N]>, co
 }
 
 #[inline]
-fn hadamard_columns<S: Simd, V: SimdBase<S, Element = i32>, const N: usize>(v: &mut [V; N]) {
+fn hadamard_columns<S: Simd, V: SimdInt<S>, const N: usize>(v: &mut [V; N]) {
     let mut half = 1;
     while half < N {
         for base in (0..N).step_by(2 * half) {

@@ -267,6 +267,8 @@ impl CcsoBlockMap {
 pub struct FilterRecorder {
     qindex: u32,
     subsampling: (u32, u32),
+    cdef_cols: usize,
+    cdef_coded: Vec<bool>,
     deblock_blocks: Vec<DeblockBlock>,
     chroma_blocks: ChromaDeblockRecords,
     tx_skip: Vec<WienerNsLrTxSkipTransformRecord>,
@@ -286,14 +288,43 @@ impl FilterRecorder {
             ))?
             .base_q_idx;
         let (sub_x, sub_y) = seq.general.chroma_format_idc.subsampling();
+        let frame_facts = minimal_partition_frame_facts(seq, core).map_err(rule("frame facts"))?;
+        let (cdef_rows, cdef_cols) = cdef_unit_grid((frame_facts.mi_rows(), frame_facts.mi_cols()));
         Ok(Self {
             qindex,
             subsampling: (u32::from(sub_x), u32::from(sub_y)),
+            cdef_cols,
+            cdef_coded: vec![false; cdef_rows * cdef_cols],
             deblock_blocks: Vec::new(),
             chroma_blocks: ChromaDeblockRecords::new(),
             tx_skip: Vec::new(),
             bru_modes: Vec::new(),
         })
+    }
+
+    fn mark_cdef_unit(&mut self, leaf: &LeafBlock) {
+        let r0 = leaf.row4() / CDEF_UNIT_MI;
+        let c0 = leaf.col4() / CDEF_UNIT_MI;
+        let r1 =
+            (leaf.row4() + leaf.frontier.b_size.num_4x4_high().saturating_sub(1)) / CDEF_UNIT_MI;
+        let c1 =
+            (leaf.col4() + leaf.frontier.b_size.num_4x4_wide().saturating_sub(1)) / CDEF_UNIT_MI;
+        for ru in r0..=r1 {
+            for cu in c0..=c1 {
+                if let Some(slot) = self.cdef_coded.get_mut(ru * self.cdef_cols + cu) {
+                    *slot = true;
+                }
+            }
+        }
+    }
+
+    /// The `cdef_indices` for a frame with a single CDEF strength set (`cdef_bits == 0`):
+    /// every 64x64 unit with a coded leaf (or every unit when `on_skip`) uses set `0`.
+    pub(crate) fn single_set_cdef_indices(&self, on_skip: bool) -> Vec<Option<usize>> {
+        self.cdef_coded
+            .iter()
+            .map(|&coded| (on_skip || coded).then_some(0))
+            .collect()
     }
 
     /// Records one coded leaf: `transforms` are all its transform blocks in
@@ -314,6 +345,7 @@ impl FilterRecorder {
                 "one eob per transform block",
             ));
         }
+        self.mark_cdef_unit(leaf);
         let mut recorder = splot_decode::codec_shared::residual::pipeline::DeblockRecorder {
             needs: splot_decode::codec_shared::filters::wienerns_lr::FilterRecordNeeds::ALL,
             blocks: &mut self.deblock_blocks,
@@ -345,6 +377,9 @@ impl FilterRecorder {
 
     /// Adds the records of `other`, a later tile of the same frame.
     pub fn append(&mut self, mut other: Self) {
+        for (dst, &src) in self.cdef_coded.iter_mut().zip(&other.cdef_coded) {
+            *dst |= src;
+        }
         self.deblock_blocks.append(&mut other.deblock_blocks);
         self.chroma_blocks.append(&mut other.chroma_blocks);
         self.tx_skip.append(&mut other.tx_skip);
@@ -406,6 +441,9 @@ impl FilterRecorder {
         leaf: &LeafBlock,
         skip: bool,
     ) -> Result<()> {
+        if !skip {
+            self.mark_cdef_unit(leaf);
+        }
         syntax.record_inter_filters(
             leaf,
             skip,

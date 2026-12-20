@@ -70,7 +70,7 @@ use crate::wavefront;
 /// loses at 60.
 const TCQ_LAMBDA_PERCENT: u64 = 60;
 /// Quantizer deadzone in Q8 (`128` rounds to nearest).
-const DEADZONE_ROUNDING_Q8: u32 = 96;
+pub(crate) const DEADZONE_ROUNDING_Q8: u32 = 96;
 
 /// Codes key frames and inter frames.
 pub(crate) struct IntraFrameCoder {
@@ -1108,7 +1108,31 @@ impl IntraFrameCoder {
         }
         let intra = std::sync::Mutex::new(Vec::new());
         let trace = crate::trace::FrameCollector::new(self.trace.as_ref(), plan.display_index);
+        let fast_md_level = self.preset.fast_md.at(context);
+        let single_pass = fast_md_level >= 2
+            && self.preset.fast_partition.at(context) >= 3
+            && bru_modes.is_none()
+            && bv_search.is_none()
+            && !self.preset.palette;
+        let may_replay =
+            crate::loop_filter::may_need_tile_replay(&self.sequence, &self.preset, context, qindex);
+        let mut ref_facts = None;
+        let frame_row_refs = (fast_md_level > 0)
+            .then(|| state.references.hold_row_references(&core, &mut ref_facts))
+            .flatten();
+        let frame_row_refs = frame_row_refs.as_ref();
+        let open_loop_slice = motion.map_or(&[][..], MotionSearch::open_loop);
+        let fast_inputs = crate::fast_md::FastMdInputs {
+            preset,
+            context,
+            motion,
+            open_loop: open_loop_slice,
+            reference_intra: reference_intra.as_deref(),
+            row_refs: frame_row_refs,
+            level: fast_md_level,
+        };
         let wavefront = self.preset.wavefront
+            && !single_pass
             && bv_search.is_none()
             && !self.preset.palette
             && bru_params.is_none();
@@ -1126,60 +1150,32 @@ impl IntraFrameCoder {
                 return Ok((bru::non_active_decision(mode), None));
             }
             let segment = segments.get(index).copied();
-            let (lambda, target, block_qindex) = match (sb_quant.get(index), segment) {
-                (None, None) => (lambda, None, qindex),
-                (sb, segment) => {
-                    let (offset, mut lambda_log2) = sb.map_or((0, 0), |&(o, l)| (o, i32::from(l)));
-                    let mut block_qindex = qindex;
-                    let mut target = None;
-                    if sb.is_some() {
-                        let mut want = qindex.saturating_add_signed(i32::from(offset));
-                        if wavefront {
-                            let step = 1 << self.preset.delta_q_res;
-                            let max_q = splot_recon::max_quantizer_index(bit_depth);
-                            want = want
-                                .clamp(1 + (qindex - 1) % step, max_q - (max_q - qindex) % step);
-                        }
-                        block_qindex = writer
-                            .set_superblock_qindex(want)
-                            .map_err(coding("delta-q"))?;
-                        target = Some(block_qindex);
-                    }
-                    if let Some(segment) = segment {
-                        block_qindex = writer
-                            .syntax_mut()
-                            .set_superblock_segment(segment)
-                            .map_err(coding("segment"))?;
-                        lambda_log2 += crate::segmentation::segment_lambda_log2(
-                            &self.preset,
-                            tools.0.segmentation.as_ref(),
-                            segment,
-                        );
-                    }
-                    let applied = 2 * (block_qindex as i32 - qindex as i32);
-                    let clip_slack = (1 << self.preset.delta_q_res) + 1;
-                    let per_octave = tpl::QINDEX_PER_IMPORTANCE_OCTAVE as i32;
-                    let lambda_log2 = lambda_log2.clamp(
-                        (applied - clip_slack) * 128 / per_octave,
-                        (applied + clip_slack) * 128 / per_octave,
-                    );
-                    let lambda = lambda.scaled(lambda_log2);
-                    coder.set_quantizer(block_qindex, lambda);
-                    (lambda, target, block_qindex)
-                }
-            };
+            let (lambda, target, block_qindex) = crate::fast_md::resolve_superblock_quant(
+                writer.syntax_mut(),
+                coder,
+                &self.preset,
+                tools.0.segmentation.as_ref(),
+                sb_quant.get(index).copied(),
+                segment,
+                (qindex, bit_depth, lambda),
+                wavefront,
+            )?;
             coder.trace = trace.as_ref().and_then(|trace| {
                 trace.superblock(writer.tile(), root, (block_qindex, lambda, segment))
             });
             let tree = writer
                 .search_superblock(|syntax, root| {
-                    two_pass_partition(
-                        syntax,
-                        coder,
-                        (preset, lambda),
-                        (motion, motion.map_or(&[][..], MotionSearch::open_loop)),
-                        (root, reference_intra.as_deref()),
-                    )
+                    if fast_md_level > 0 {
+                        crate::fast_md::search_superblock(syntax, coder, lambda, &fast_inputs, root)
+                    } else {
+                        two_pass_partition(
+                            syntax,
+                            coder,
+                            (preset, lambda),
+                            (motion, open_loop_slice),
+                            (root, reference_intra.as_deref()),
+                        )
+                    }
                 })
                 .map_err(coding("superblock search"))?;
             if let (Some(trace), Some(mut searched)) = (&trace, coder.trace.take()) {
@@ -1213,10 +1209,33 @@ impl IntraFrameCoder {
             coder.context = context;
             coder.opfl_refine_type = tools.2.5;
             coder.cancel = Some(&self.cancel);
+            coder.fast_zero_cache.set_enabled(fast_md_level >= 2);
             coder
         };
         let writers = writers.into_iter().enumerate().collect();
         let tiles = map_tiles(self.pool.as_ref(), writers, |(tile, mut writer)| {
+            if single_pass {
+                return crate::fast_md::code_tile_single_pass(crate::fast_md::SinglePassTile {
+                    writer,
+                    coder: new_coder(),
+                    inputs: &fast_inputs,
+                    base_lambda: lambda,
+                    qindex,
+                    bit_depth,
+                    sb,
+                    sb_cols,
+                    superblocks,
+                    sb_quant,
+                    segments: &segments,
+                    segmentation: tools.0.segmentation.as_ref(),
+                    may_replay,
+                    publishes,
+                    intra: &intra,
+                    cancel: &self.cancel,
+                    progress: &self.progress,
+                    trace: trace.as_ref(),
+                });
+            }
             if wavefront && writer.superblock_grid().0 > 1 {
                 let row_writer = || {
                     KeyFrameTileWriter::with_start(
@@ -1237,11 +1256,15 @@ impl IntraFrameCoder {
                 );
             }
             let mut coder = new_coder();
-            let mut decisions = FrameDecisions::default();
+            let mut decisions = if may_replay {
+                FrameDecisions::default()
+            } else {
+                FrameDecisions::without_replay()
+            };
             while writer.next_superblock_root().is_some() {
                 let decided = search(&mut writer, &mut coder)?;
                 decisions
-                    .write_superblock(&mut writer, decided, &mut coder)
+                    .write_superblock_with_refs(&mut writer, decided, &mut coder, frame_row_refs)
                     .map_err(coding("superblock"))?;
             }
             CodedTile::finish(writer, decisions).map_err(coding("tile finish"))
@@ -1258,7 +1281,7 @@ impl IntraFrameCoder {
         #[cfg(test)]
         let global_leaves = tiles
             .iter()
-            .map(|tile| tile.count_leaves(&tests::is_global))
+            .map(|tile| tile.global_leaves_or(&tests::is_global))
             .sum();
         let warp_leaves = tiles
             .iter()
@@ -1599,12 +1622,12 @@ pub(crate) fn codable_children(
 /// each luma transform type by rate and distortion.
 pub(crate) struct SourceResidualCoder<'a> {
     pub(crate) source: &'a PaddedSource,
-    qindex: u32,
+    pub(crate) qindex: u32,
     /// The frame is coded lossless (`base_q_idx = 0`, § 5.18.6.1).
     lossless: bool,
     pub(crate) bit_depth: BitDepth,
     preset: &'a PresetParams,
-    lambda: Lambda,
+    pub(crate) lambda: Lambda,
     /// A deadzone candidate trial, used when `full_trials` is 0 or to rank
     /// (MDS1): quantize with the deadzone and code `DCT_DCT`.
     pub(crate) candidate: bool,
@@ -1613,14 +1636,17 @@ pub(crate) struct SourceResidualCoder<'a> {
     pub(crate) trial: bool,
     /// Price TCQ blocks as plain levels ([`IntraTileSyntax::set_scalar_trial`]).
     pub(crate) scalar: bool,
+    pub(crate) fast_zero_cache: crate::fast_md::FastZeroCache,
     /// Residual, coefficient, and dequantized buffers reused across blocks.
-    scratch: [Vec<i32>; 3],
+    pub(crate) scratch: [Vec<i32>; 3],
+    /// Reused level buffer so zero-EOB blocks allocate nothing.
+    levels_buf: Vec<i32>,
     /// The U and V coefficients of a CCTX trial.
-    pair: [Vec<i32>; 2],
+    pub(crate) pair: [Vec<i32>; 2],
     /// The row costs and the trellis buffers reused across blocks.
     rates: (RowCaches, TcqScratch),
     /// The reconstruction buffers of the transform-type and CCTX costs.
-    recon: tx_choice::ReconScratch,
+    pub(crate) recon: tx_choice::ReconScratch,
     pub(crate) palette: PaletteSearch,
     /// The block hashes of the frame source, in a frame with IntraBC.
     pub(crate) intrabc: Option<&'a BvSearch>,
@@ -1660,7 +1686,9 @@ impl<'a> SourceResidualCoder<'a> {
             candidate: false,
             trial: false,
             scalar: false,
-            scratch: Default::default(),
+            fast_zero_cache: crate::fast_md::FastZeroCache::default(),
+            scratch: [vec![0; 1024], vec![0; 1024], vec![0; 1024]],
+            levels_buf: vec![0; 1024],
             pair: Default::default(),
             rates: Default::default(),
             recon: tx_choice::ReconScratch::default(),
@@ -1698,12 +1726,43 @@ thread_local! {
 }
 
 impl ResidualCoder for SourceResidualCoder<'_> {
+    fn prefers_dct_only(&self) -> bool {
+        self.fast_zero_cache
+            .prefers_dct_only(self.lossless, self.preset)
+    }
+
     fn palette_map(
         &mut self,
         leaf: &LeafBlock,
         palette: &Palette,
     ) -> core::result::Result<&[u8], TileWriterError> {
         self.palette.map(self.source, leaf, palette)
+    }
+
+    fn code_luma_into(
+        &mut self,
+        syntax: &mut IntraTileSyntax,
+        tx: &TransformBlock,
+        prediction: &[u16],
+        tx_types: &[TxType],
+        out: &mut Vec<i32>,
+    ) -> core::result::Result<(TxType, Ist, u8), TileWriterError> {
+        let plan =
+            tx_choice::plan_luma_types(self.preset, tx_types, syntax.leaf_is_inter(), self.trial);
+        if plan.direct_only(self.candidate) {
+            return self.code_into(
+                syntax,
+                &TransformBlock {
+                    tx_type: tx_types[0],
+                    ..*tx
+                },
+                prediction,
+                out,
+            );
+        }
+        let d = self.code_luma(syntax, tx, prediction, tx_types)?;
+        *out = d.levels;
+        Ok((d.tx_type, d.ist, d.cctx))
     }
 
     /// The offered type of the preset's leading `tx_types` with the lowest
@@ -1861,30 +1920,46 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         tx: &TransformBlock,
         prediction: &[u16],
     ) -> core::result::Result<TransformDecision, TileWriterError> {
+        TransformDecision::from_into(|levels| self.code_into(syntax, tx, prediction, levels))
+    }
+
+    fn code_into(
+        &mut self,
+        syntax: &mut IntraTileSyntax,
+        tx: &TransformBlock,
+        prediction: &[u16],
+        out: &mut Vec<i32>,
+    ) -> core::result::Result<(TxType, Ist, u8), TileWriterError> {
+        let q = (self.qindex, self.bit_depth, DEADZONE_ROUNDING_Q8);
+        if self
+            .fast_zero_cache
+            .check(syntax, self.source.at(tx), prediction, tx, q)
+        {
+            out.clear();
+            return Ok((tx.tx_type, tx.ist, 0));
+        }
         let mut scratch = core::mem::take(&mut self.scratch);
         let [residual, coeffs, dequant] = &mut scratch;
         syntax.set_scalar_trial(self.candidate || self.trial || self.scalar);
-        let (params, forward) = self.forward(
-            tx,
-            syntax,
-            syntax.uses_tcq(tx),
-            prediction,
-            residual,
-            coeffs,
-        )?;
+        let tcq_on = syntax.uses_tcq(tx);
+        let (params, forward) = self.forward(tx, syntax, tcq_on, prediction, residual, coeffs)?;
+        let len = forward.coeff_width() * forward.coeff_height();
         if let Some(secondary) = syntax.secondary_transform(tx)? {
             kernels()
-                .forward_ist(&secondary_transform_layout(&secondary)?, coeffs)
+                .forward_ist(&secondary_transform_layout(&secondary)?, &mut coeffs[..len])
                 .map_err(kernel)?;
         }
-        let levels = self.levels(syntax, tx, (&params, &forward), coeffs, dequant);
+        let res = self.levels_into(
+            syntax,
+            tx,
+            (&params, &forward),
+            &coeffs[..len],
+            dequant,
+            out,
+        );
         self.scratch = scratch;
-        Ok(TransformDecision {
-            tx_type: tx.tx_type,
-            ist: tx.ist,
-            cctx: 0,
-            levels: levels?,
-        })
+        res?;
+        Ok((tx.tx_type, tx.ist, 0))
     }
 
     /// Both blocks coded plainly, and in a leaf's final trial with the
@@ -1979,6 +2054,8 @@ impl SourceResidualCoder<'_> {
             self.forward(u, syntax, false, u_prediction, residual, u_coeffs)?;
         let (v_params, v_forward) =
             self.forward(v, syntax, false, v_prediction, residual, v_coeffs)?;
+        u_coeffs.truncate(u_forward.coeff_width() * u_forward.coeff_height());
+        v_coeffs.truncate(v_forward.coeff_width() * v_forward.coeff_height());
         let [uu, vv, uv] = kernels().cctx_stats(u_coeffs, v_coeffs);
         let energy = |[c, s]: [i32; 2]| {
             let (c, s) = (i128::from(c), i128::from(s));
@@ -2007,9 +2084,23 @@ impl SourceResidualCoder<'_> {
             let cctx =
                 u8::try_from(index + 1).map_err(|_| TileWriterError::Unsupported("CCTX type"))?;
             let coded = TransformBlock { cctx, ..*u };
-            let u_levels =
-                self.levels(syntax, &coded, (&u_params, &u_forward), u_coeffs, dequant)?;
-            let v_levels = self.levels(syntax, v, (&v_params, &v_forward), v_coeffs, dequant)?;
+            let (mut u_levels, mut v_levels) = (Vec::new(), Vec::new());
+            self.levels_into(
+                syntax,
+                &coded,
+                (&u_params, &u_forward),
+                u_coeffs,
+                dequant,
+                &mut u_levels,
+            )?;
+            self.levels_into(
+                syntax,
+                v,
+                (&v_params, &v_forward),
+                v_coeffs,
+                dequant,
+                &mut v_levels,
+            )?;
             out.push((u_levels, v_levels, cctx));
         }
         Ok(out)
@@ -2057,95 +2148,138 @@ impl SourceResidualCoder<'_> {
         Ok(RdCost { distortion, rate }.cost(lambda))
     }
 
-    /// The levels of the forward coefficients `coeffs` of `tx`: the
-    fn levels(
+    /// Writes the levels of the forward coefficients `coeffs` of `tx` into `out`.
+    fn levels_into(
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
         blocks: (&DequantBlockParams, &ForwardTransform2d),
         coeffs: &[i32],
         dequant: &mut Vec<i32>,
-    ) -> core::result::Result<Vec<i32>, TileWriterError> {
+        out: &mut Vec<i32>,
+    ) -> core::result::Result<(), TileWriterError> {
         if !self.lossless {
-            return self.quantize(syntax, tx, blocks, coeffs, dequant);
+            return self.quantize_into(syntax, tx, blocks, coeffs, dequant, out);
         }
         dequant.clear();
         dequant.extend(coeffs.iter().map(|&c| c * 8));
-        Ok(coeffs.to_vec())
+        out.clear();
+        out.extend_from_slice(coeffs);
+        Ok(())
     }
 
-    /// The levels of the forward coefficients `coeffs` of `tx`: TCQ, RDOQ or
-    /// the deadzone quantizer as the preset and the trial ask, with parity
-    /// hiding.
-    fn quantize(
+    /// Writes the quantized levels of `coeffs` into `out`.
+    fn quantize_into(
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
         (params, forward): (&DequantBlockParams, &ForwardTransform2d),
         coeffs: &[i32],
         dequant: &mut Vec<i32>,
-    ) -> core::result::Result<Vec<i32>, TileWriterError> {
+        out: &mut Vec<i32>,
+    ) -> core::result::Result<(), TileWriterError> {
         let len = coeffs.len();
-        dequant.resize(len, 0);
+        if dequant.len() < len {
+            dequant.resize(len, 0);
+        }
+        let dequant = &mut dequant[..len];
         let use_tcq = syntax.uses_tcq(tx);
-        let mut levels = vec![0; len];
+        let mut levels = core::mem::take(&mut self.levels_buf);
+        if levels.len() < len {
+            levels.resize(len, 0);
+        }
+        let levels_slice = &mut levels[..len];
         let mut user_4x4 = [0u8; 16];
-        let (block, lambda_q8) = self.rdoq_block(tx, params, forward, &mut user_4x4)?;
+        let block = self.rdoq_block(tx, params, forward, &mut user_4x4)?;
         let parity = syntax.parity_hiding(tx);
-        let (rows, trellis) = &mut self.rates;
         let fsc = syntax.uses_fsc(tx);
-        let mut rates = CdfCoeffRates::new(syntax, tx, rows);
         let every_type = self.preset.rdoq_every_type && !self.trial;
         let rdoq_type = every_type || (tx.tx_type as u8) < TxType::Idtx as u8;
+        let use_rdoq = self.preset.rdoq && !self.candidate && rdoq_type && !fsc;
+        let mut fast_zero = false;
+        let need_q8 = use_tcq || use_rdoq || parity.is_some();
+        let lambda_q8 = if need_q8 {
+            self.coeff_lambda_q8(tx)?
+        } else {
+            0
+        };
+        let (rows, trellis) = &mut self.rates;
         if use_tcq {
-            let lambda_q8 = lambda_q8 * TCQ_LAMBDA_PERCENT / 100;
+            let mut rates = CdfCoeffRates::new(syntax, tx, rows);
+            levels_slice.fill(0);
             tcq(
                 kernels(),
                 &block,
                 coeffs,
                 (&mut rates, trellis),
-                lambda_q8,
-                &mut levels,
+                lambda_q8 * TCQ_LAMBDA_PERCENT / 100,
+                levels_slice,
             )
             .map_err(kernel)?;
-        } else if self.preset.rdoq && !self.candidate && rdoq_type && !fsc {
+        } else if use_rdoq {
+            let mut rates = CdfCoeffRates::new(syntax, tx, rows);
+            levels_slice.fill(0);
             rdoq(
                 kernels(),
                 &block,
                 coeffs,
                 &mut rates,
                 lambda_q8,
-                &mut levels,
+                levels_slice,
                 dequant,
             )
             .map_err(kernel)?;
         } else {
             let quantizer = block.quantizer(DEADZONE_ROUNDING_Q8).map_err(kernel)?;
-            kernels()
-                .quantize(&quantizer, coeffs, &mut levels, dequant)
-                .map_err(kernel)?;
+            fast_zero = kernels()
+                .quantize(&quantizer, coeffs, levels_slice, dequant)
+                .map_err(kernel)?
+                == 0;
         }
-        let rates = (!self.candidate && !self.trial).then_some(&mut rates);
-        hide(
-            parity,
-            (&block, coeffs, lambda_q8),
-            rates,
-            (&mut levels, dequant),
-        )?;
-        Ok(levels)
+        if parity.is_some() {
+            let mut rate_owner =
+                (!self.candidate && !self.trial).then(|| CdfCoeffRates::new(syntax, tx, rows));
+            hide(
+                parity,
+                (&block, coeffs, lambda_q8),
+                rate_owner.as_mut(),
+                (levels_slice, dequant),
+            )?;
+            fast_zero = false;
+        }
+        out.clear();
+        if !fast_zero && levels_slice.iter().any(|&v| v != 0) {
+            out.extend_from_slice(levels_slice);
+        }
+        self.levels_buf = levels;
+        Ok(())
     }
 
-    /// The RDOQ view of `tx` and its coefficient lambda.
     #[inline]
-    fn rdoq_block<'a>(
+    pub(crate) fn coeff_lambda_q8(
+        &self,
+        tx: &TransformBlock,
+    ) -> core::result::Result<u64, TileWriterError> {
+        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
+        let dq = Quantizer::dq_denom_without_tcq(log2_w, log2_h);
+        Ok(self.lambda.plane_coefficient_q8(
+            tx.plane,
+            dq,
+            self.preset.chroma_lambda_pct,
+            self.source.subsampling(),
+        ))
+    }
+
+    /// The RDOQ view of `tx`.
+    #[inline]
+    pub(crate) fn rdoq_block<'a>(
         &self,
         tx: &TransformBlock,
         params: &'a DequantBlockParams,
         forward: &ForwardTransform2d,
         user_4x4: &'a mut [u8; 16],
-    ) -> core::result::Result<(RdoqBlock<'a>, u64), TileWriterError> {
-        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
-        let block = RdoqBlock {
+    ) -> core::result::Result<RdoqBlock<'a>, TileWriterError> {
+        Ok(RdoqBlock {
             dc_q2: params.dc_quant,
             ac_q2: params.ac_quant,
             dq_denom: params.dq_denom,
@@ -2155,14 +2289,10 @@ impl SourceResidualCoder<'_> {
             plane: tx.plane,
             tx_type: tx.tx_type,
             qm: user_qm::resolve_block_weights(params, user_4x4)?,
-        };
-        let (l, pct) = (self.lambda, self.preset.chroma_lambda_pct);
-        let dq = Quantizer::dq_denom_without_tcq(log2_w, log2_h);
-        let q8 = l.plane_coefficient_q8(tx.plane, dq, pct, self.source.subsampling());
-        Ok((block, q8))
+        })
     }
 
-    fn source_residual(
+    pub(crate) fn source_residual(
         &self,
         tx: &TransformBlock,
         prediction: &[u16],
@@ -2172,12 +2302,14 @@ impl SourceResidualCoder<'_> {
         let (w, h) = (1usize << log2_w, 1usize << log2_h);
         let (source, stride) = self.source.at(tx);
         let dims = BlockDims::new(w, h).map_err(kernel)?;
-        residual.resize(w * h, 0);
-        kernels().residual(source, stride, prediction, w, dims, residual);
+        if residual.len() < w * h {
+            residual.resize(w * h, 0);
+        }
+        kernels().residual(source, stride, prediction, w, dims, &mut residual[..w * h]);
         Ok((log2_w, log2_h))
     }
 
-    fn forward(
+    pub(crate) fn forward(
         &self,
         tx: &TransformBlock,
         syntax: &IntraTileSyntax,
@@ -2190,7 +2322,7 @@ impl SourceResidualCoder<'_> {
         self.forward_residual(tx, syntax, use_tcq, size, residual, coeffs)
     }
 
-    fn forward_residual(
+    pub(crate) fn forward_residual(
         &self,
         tx: &TransformBlock,
         syntax: &IntraTileSyntax,
@@ -2220,219 +2352,33 @@ impl SourceResidualCoder<'_> {
             self.bit_depth,
         )
         .map_err(kernel)?;
-        coeffs.resize(forward.coeff_width() * forward.coeff_height(), 0);
+        let len = forward.coeff_width() * forward.coeff_height();
+        let res_in = &residual[..(1usize << log2_w) * (1usize << log2_h)];
+        if coeffs.len() < len {
+            coeffs.resize(len, 0);
+        }
+        let coeffs_out = &mut coeffs[..len];
         if self.lossless && tx.tx_type == TxType::Idtx {
-            coeffs.copy_from_slice(residual);
+            coeffs_out.copy_from_slice(res_in);
             return Ok((params, forward));
         }
         if self.lossless {
-            let block = <&[i32; 16]>::try_from(residual)
+            let block = <&[i32; 16]>::try_from(res_in)
                 .map_err(|_| TileWriterError::Shape("a lossless block that is not 4x4"))?;
-            coeffs.copy_from_slice(&crate::kernels::forward_lossless_4x4(
+            coeffs_out.copy_from_slice(&crate::kernels::forward_lossless_4x4(
                 block,
                 syntax.dpcm(tx),
             ));
             return Ok((params, forward));
         }
         kernels()
-            .forward_transform_2d(&forward, residual, coeffs)
+            .forward_transform_2d(&forward, res_in, coeffs_out)
             .map_err(kernel)?;
         Ok((params, forward))
     }
-
-    /// The offered luma `types` of `tx`: the `keep` with the lowest
-    /// [`Self::model_cost`] in symbol order, then the others in symbol order.
-    fn model_order(
-        &mut self,
-        syntax: &mut IntraTileSyntax,
-        tx: &TransformBlock,
-        prediction: &[u16],
-        types: &[TxType],
-        keep: usize,
-    ) -> core::result::Result<splot_core::tile::InlineVec<TxType, 16>, TileWriterError> {
-        #[cfg(test)]
-        tx_choice::record_tx_evals(types.len());
-        let mut ranked = self.model_ranking(syntax, tx, prediction, types)?;
-        let (best, rest) = ranked.split_at_mut(keep);
-        best.sort_unstable_by_key(|&(_, index)| index);
-        rest.sort_unstable_by_key(|&(_, index)| index);
-        let mut ordered = splot_core::tile::InlineVec::empty(TxType::DctDct);
-        for &(_, index) in &ranked {
-            ordered
-                .push(types[index])
-                .ok_or(TileWriterError::Shape("more luma transform types than 16"))?;
-        }
-        Ok(ordered)
-    }
-
-    /// `(model cost, index)` of each of `types`, lowest cost first (ties in
-    /// symbol order).
-    fn model_ranking(
-        &mut self,
-        syntax: &mut IntraTileSyntax,
-        tx: &TransformBlock,
-        prediction: &[u16],
-        types: &[TxType],
-    ) -> core::result::Result<splot_core::tile::InlineVec<(u128, usize), 16>, TileWriterError> {
-        let mut ranked = splot_core::tile::InlineVec::empty((0u128, 0usize));
-        if types.is_empty() {
-            return Ok(ranked);
-        }
-        let mut scratch = core::mem::take(&mut self.scratch);
-        let mut levels = core::mem::take(&mut self.pair[0]);
-        syntax.set_scalar_trial(true);
-        let found = self
-            .source_residual(tx, prediction, &mut scratch[0])
-            .and_then(|size| {
-                for (index, &tx_type) in types.iter().enumerate() {
-                    let tx = TransformBlock { tx_type, ..*tx };
-                    let cost = self.model_cost(syntax, &tx, size, &mut scratch, &mut levels)?;
-                    ranked
-                        .push((cost.unwrap_or(u128::MAX), index))
-                        .ok_or(TileWriterError::Shape("more luma transform types than 16"))?;
-                }
-                Ok(())
-            });
-        syntax.set_scalar_trial(self.candidate || self.trial || self.scalar);
-        self.scratch = scratch;
-        self.pair[0] = levels;
-        found?;
-        ranked.sort_unstable();
-        Ok(ranked)
-    }
-
-    /// Model cost in RDOQ units for one transform of the shared residual.
-    fn model_cost(
-        &self,
-        syntax: &mut IntraTileSyntax,
-        tx: &TransformBlock,
-        size: (u32, u32),
-        [residual, coeffs, dequant]: &mut [Vec<i32>; 3],
-        levels: &mut Vec<i32>,
-    ) -> core::result::Result<Option<u128>, TileWriterError> {
-        let (params, forward) = self.forward_residual(tx, syntax, false, size, residual, coeffs)?;
-        let mut user_4x4 = [0u8; 16];
-        let (block, lambda_q8) = self.rdoq_block(tx, &params, &forward, &mut user_4x4)?;
-        let quantizer = block.quantizer(DEADZONE_ROUNDING_Q8).map_err(kernel)?;
-        levels.resize(coeffs.len(), 0);
-        dequant.resize(coeffs.len(), 0);
-        let (_, error) = kernels()
-            .quantize_error(&quantizer, coeffs, levels, dequant)
-            .map_err(kernel)?;
-        let moved = hide(
-            syntax.parity_hiding(tx),
-            (&block, coeffs, lambda_q8),
-            None::<&mut CdfCoeffRates>,
-            (levels, dequant),
-        )?;
-        let eob = eob(tx, levels)?;
-        if eob > 0
-            && syntax
-                .inferred_luma_tx_type(tx, eob)?
-                .is_some_and(|t| t != tx.tx_type)
-        {
-            return Ok(None);
-        }
-        let rate = block_rate(syntax, &mut RateSink::frozen(), tx, levels, false)?;
-        if rate == Bits::IMPOSSIBLE {
-            return Ok(None);
-        }
-        let error = u128::try_from((i128::from(error) << 16) + moved).unwrap_or(0);
-        Ok(Some(error + u128::from(lambda_q8) * u128::from(rate.0)))
-    }
-
-    /// The secondary transform of the first `sets` sets whose outputs keep the
-    /// most energy of the primary coefficients of `tx`.
-    fn ist_choice(
-        &mut self,
-        syntax: &mut IntraTileSyntax,
-        tx: &TransformBlock,
-        prediction: &[u16],
-        sets: u8,
-    ) -> core::result::Result<Ist, TileWriterError> {
-        let sets = sets.min(syntax.ist_sets(tx)?);
-        let mut scratch = core::mem::take(&mut self.scratch);
-        let [residual, coeffs, work] = &mut scratch;
-        let found = self.forward(
-            tx,
-            syntax,
-            syntax.uses_tcq(tx),
-            prediction,
-            residual,
-            coeffs,
-        );
-        let mut best = (0, Ist::OFF);
-        if found.is_ok() {
-            for set in 0..sets {
-                for sec_tx_type in 1..=3 {
-                    let ist = Ist { sec_tx_type, set };
-                    let Some(params) =
-                        syntax.secondary_transform(&TransformBlock { ist, ..*tx })?
-                    else {
-                        continue;
-                    };
-                    let layout = secondary_transform_layout(&params)?;
-                    work.clone_from(coeffs);
-                    kernels().forward_ist(&layout, work).map_err(kernel)?;
-                    let energy: u64 = layout.inputs[..layout.n]
-                        .iter()
-                        .map(|&pos| u64::from(work[usize::from(pos)].unsigned_abs()).pow(2))
-                        .sum();
-                    if energy > best.0 {
-                        best = (energy, ist);
-                    }
-                }
-            }
-        }
-        self.scratch = scratch;
-        found?;
-        Ok(best.1)
-    }
-
-    /// `D + lambda * R` of luma block `tx` coded as `levels`, from its exact
-    /// reconstruction and the frozen CDF rows; `None` when the decoder would
-    /// infer another type for the levels.
-    fn luma_cost(
-        &mut self,
-        syntax: &mut IntraTileSyntax,
-        tx: &TransformBlock,
-        prediction: &[u16],
-        levels: &[i32],
-    ) -> core::result::Result<Option<u128>, TileWriterError> {
-        let eob = eob(tx, levels)?;
-        if eob > 0
-            && syntax
-                .inferred_luma_tx_type(tx, eob)?
-                .is_some_and(|t| t != tx.tx_type)
-            || tx.ist != Ist::OFF && !syntax.ist_coded(tx, eob)?
-        {
-            return Ok(None);
-        }
-        let distortion = if eob == 0 {
-            self.source.sse(tx, prediction)?
-        } else {
-            tx_choice::reconstruct(
-                syntax,
-                prediction,
-                tx,
-                levels,
-                (self.qindex, self.bit_depth),
-                &mut self.recon,
-            )?;
-            self.source.sse(tx, &self.recon.recon)?
-        };
-        let cost = RdCost {
-            distortion,
-            rate: block_rate(syntax, &mut RateSink::frozen(), tx, levels, false)?,
-        };
-        Ok(Some(cost.cost(self.lambda)))
-    }
 }
 
-/// Moves one level of `levels` (and its `dequant`) so that the block keeps
-/// the § 5.20.7.27 hidden parity `parity`; `rates` ranks the moves, else only
-/// the scan index 0 level moves. Returns the `J` change of the move.
-fn hide<R: CoeffRates>(
+pub(crate) fn hide<R: CoeffRates>(
     parity: Option<ParityHiding>,
     (block, coeffs, lambda_q8): (&RdoqBlock<'_>, &[i32], u64),
     rates: Option<&mut R>,
@@ -2449,7 +2395,6 @@ fn hide<R: CoeffRates>(
     hide_parity(holds, moves, (levels, dequant))
 }
 
-/// Rotated U/V levels with their `cctx_type`.
 type RotatedPair = (Vec<i32>, Vec<i32>, u8);
 
 fn plane_id(plane: usize) -> core::result::Result<PlaneId, TileWriterError> {
@@ -2459,7 +2404,7 @@ fn plane_id(plane: usize) -> core::result::Result<PlaneId, TileWriterError> {
         .ok_or(TileWriterError::Unsupported("plane index"))
 }
 
-fn kernel(error: crate::kernels::KernelError) -> TileWriterError {
+pub(crate) fn kernel(error: crate::kernels::KernelError) -> TileWriterError {
     TileWriterError::Kernel(error)
 }
 
