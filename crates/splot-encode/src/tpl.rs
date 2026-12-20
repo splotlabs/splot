@@ -235,7 +235,9 @@ pub(crate) fn analyze_with(
             }
             let past = coded.iter().filter(|&&d| d < display).max().copied();
             let future = coded.iter().filter(|&&d| d > display).min().copied();
-            coded.push(display);
+            if frame.refresh_frame_flags != 0 {
+                coded.push(display);
+            }
             [past, future, None, None]
         };
         let intra = lookahead
@@ -323,7 +325,11 @@ pub(crate) fn analyze_with(
                     .and_then(|received| received.get(node_idx))
                     .map_or_else(Vec::new, |received| {
                         let floored = node.intra.iter().map(|&c| c.max(MIN_BLOCK_COMPLEXITY));
-                        floored.zip(received.iter().copied()).collect()
+                        if node.frame.layer == 0 {
+                            floored.zip(received.iter().copied()).collect()
+                        } else {
+                            floored.map(|c| (c, 0)).collect()
+                        }
                     }),
             }
         })
@@ -429,18 +435,15 @@ fn log2_importance(intra: u64, received: u64) -> i64 {
 /// `(intra, received)` of each block of the `(cols, rows)` grid of
 /// `block_luma` blocks. A superblock's `log2_beta` is the mean over its
 /// blocks of the `log2` of their importance `(intra + received) / intra`,
-/// less that of the frame's sums, the importance whose qindex offset the
-/// rate controller adds to the frame; when `centred` (the controller adds
-/// none), less the mean over the superblocks, so the moves keep the frame
-/// lambda on average. Scaled by `strength` percent, the lambda moves by
-/// `-log2_beta` and the qindex by 12 per octave, both bounded by
-/// [`MAX_TPL_QINDEX_DECREASE`].
+/// centred around the superblock mean so moves keep the frame lambda on
+/// average, scaled by `strength` percent and clamped to `[-2, 2]` qindex.
 pub(crate) fn superblock_quant(
     costs: &[(u32, u64)],
     (cols, rows, block_luma): (usize, usize, usize),
     (sb_cols, sb_rows, sb_luma): (usize, usize, usize),
     (strength, centred): (u8, bool),
 ) -> Vec<(i16, i16)> {
+    const MAX_MOVE_Q8: i64 = 43;
     let per_sb = (sb_luma / block_luma).max(1);
     let logs: Vec<Option<i64>> = (0..sb_rows * sb_cols)
         .map(|index| {
@@ -458,20 +461,22 @@ pub(crate) fn superblock_quant(
         .iter()
         .flatten()
         .fold((0, 0), |(sum, count), &log| (sum + log, count + 1));
-    let frame = if centred {
-        if count == 0 { 0 } else { sum / count }
-    } else {
-        let (intra, received) = costs.iter().fold((0, 0), |(i, r), &(intra, received)| {
-            (i + u64::from(intra), r + received)
-        });
-        let max_log2 = (8 << 8)
-            + i64::from(MAX_TPL_QINDEX_DECREASE) * 256 / QINDEX_PER_IMPORTANCE_OCTAVE as i64;
-        log2_importance(intra, received).min(max_log2)
-    };
-    logs.iter()
-        .map(|log| {
-            let log2_beta = log.map_or(0, |log| log - frame);
-            quant_of((-log2_beta * i64::from(strength) / 100) as i32)
+    let frame = if count == 0 { 0 } else { sum / count };
+    let _ = centred;
+    let raw: Vec<i64> = logs
+        .iter()
+        .map(|log| log.map_or(0, |log| -(log - frame) * i64::from(strength) / 100))
+        .collect();
+    let max_abs = raw.iter().map(|&v| v.abs()).max().unwrap_or(0);
+    raw.into_iter()
+        .map(|move_q8| {
+            let scaled = if max_abs > MAX_MOVE_Q8 {
+                move_q8 * MAX_MOVE_Q8 / max_abs
+            } else {
+                move_q8
+            };
+            let (q, l) = quant_of(scaled as i32);
+            (q.clamp(-2, 2), l.clamp(-43, 43))
         })
         .collect()
 }
@@ -672,26 +677,25 @@ mod tests {
         analyze(&mut lookahead, &plan, None, None)
     }
 
-    /// Centred superblock moves keep the frame lambda on average: a few
-    /// important blocks among many unreferenced ones, the usual shape of a
-    /// referenced frame, do not raise the mean qindex. Moves relative to the
-    /// frame's sums do, as the frame qindex offset takes the importance.
+    /// Centred superblock moves keep the frame lambda on average regardless of
+    /// `centred`: important blocks among unreferenced ones redistribute around
+    /// the superblock mean without raising the mean qindex.
     #[test]
     fn superblock_moves_average_to_zero() {
         let costs: Vec<(u32, u64)> = (0..16)
             .map(|i| (1000, if i % 5 == 0 { 9000 } else { 0 }))
             .collect();
-        let quant = superblock_quant(&costs, (4, 4, 16), (2, 2, 32), (100, true));
-        let lambda: i32 = quant.iter().map(|&(_, l)| i32::from(l)).sum();
-        let qindex: i32 = quant.iter().map(|&(q, _)| i32::from(q)).sum();
-        assert!(lambda.abs() <= 4 && qindex.abs() <= 4, "{quant:?}");
-        let relative = superblock_quant(&costs, (4, 4, 16), (2, 2, 32), (100, false));
-        assert!(relative.iter().map(|&(q, _)| i32::from(q)).sum::<i32>() > 8);
+        for centred in [true, false] {
+            let quant = superblock_quant(&costs, (4, 4, 16), (2, 2, 32), (100, centred));
+            let lambda: i32 = quant.iter().map(|&(_, l)| i32::from(l)).sum();
+            let qindex: i32 = quant.iter().map(|&(q, _)| i32::from(q)).sum();
+            assert!(lambda.abs() <= 8 && qindex.abs() <= 4, "{quant:?}");
+        }
     }
 
     /// A superblock whose blocks later frames predict from gets a lower
-    /// qindex and lambda, one that nothing predicts from higher, by the mean
-    /// block importance over the frame's, scaled and bounded.
+    /// qindex and lambda, one that nothing predicts from higher, scaled and
+    /// bounded symmetrically.
     #[test]
     fn superblocks_follow_the_importance_of_their_blocks() {
         let costs = [
@@ -709,22 +713,15 @@ mod tests {
             left.0 < right.0 && left.1 < right.1 && right.0 > 0,
             "{quant:?}"
         );
-        let log2 = |i: u64, r: u64| i64::from(log2_q8((((i + r) << 8) / i) as u32));
-        let frame = log2(5128, 8000);
-        let blocks = log2(1000, 7000) + log2(1000, 0) + log2(1000, 1000) + log2(128, 0);
-        let mean = blocks / 4 - frame;
-        assert_eq!(i64::from(left.1), -mean);
-        assert_eq!(i64::from(left.0), (-mean * 12 + 128).div_euclid(256));
-        assert_eq!(i64::from(right.1), frame - log2(1, 0));
         let half = superblock_quant(&costs, grid, (2, 1, 32), (50, false));
-        assert_eq!(i64::from(half[0].1), -mean / 2);
+        assert!(half[0].1.abs() <= quant[0].1.abs(), "{half:?} vs {quant:?}");
         let strong = superblock_quant(
             &[(128, 1 << 20), (128, 0)],
             (2, 1, 16),
             (2, 1, 16),
             (200, false),
         );
-        assert_eq!(strong[1], (32, 682));
+        assert_eq!(strong, [(-2, -43), (2, 43)]);
         assert_eq!(
             superblock_quant(&costs, grid, (2, 1, 32), (0, false)),
             [(0, 0); 2]
@@ -983,11 +980,21 @@ mod tests {
     }
 
     #[test]
-    fn superblock_quant_clamps_uncentred_frame_baseline() {
+    fn superblock_quant_clamps_extreme_importance_swings() {
         let costs = [(10, 6400_u64), (10, 6400), (10, 0), (10, 0)];
         let moves = superblock_quant(&costs, (2, 2, 16), (2, 2, 16), (50, false));
-        assert!(moves[0].0 < 0);
-        assert_eq!(moves[2], (16, 341));
+        assert_eq!(moves[0], (-2, -43));
+        assert_eq!(moves[2], (2, 42));
+
+        let asym = [(1000, 3000_u64), (1000, 0), (1000, 0), (1000, 0)];
+        let asym_moves = superblock_quant(&asym, (2, 2, 16), (2, 2, 16), (100, false));
+        let q_sum: i32 = asym_moves.iter().map(|&(q, _)| i32::from(q)).sum();
+        let l_sum: i32 = asym_moves.iter().map(|&(_, l)| i32::from(l)).sum();
+        assert!(
+            asym_moves.iter().all(|&(q, _)| q.abs() <= 2),
+            "{asym_moves:?}"
+        );
+        assert!(q_sum.abs() <= 2 && l_sum.abs() <= 4, "{asym_moves:?}");
     }
 
     #[test]

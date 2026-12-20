@@ -1812,7 +1812,9 @@ fn plan_motion_pairs(
             {
                 pairs.push((display, future));
             }
-            coded.insert(display);
+            if frame.refresh_frame_flags != 0 {
+                coded.insert(display);
+            }
         }
     }
     pairs

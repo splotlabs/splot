@@ -48,7 +48,10 @@ impl ResidualCoder for NoResidual<'_, '_> {
             } else {
                 self.chroma_lambda
             };
-            let coded = lambda.residual_estimate(satd, size);
+            let tx_overhead = (3 * lambda.sse_per_bit_q16()) >> 16;
+            let coded = lambda
+                .residual_estimate(satd, size)
+                .saturating_add(tx_overhead);
             if self.psy_rd > 0 && tx.plane == 0 {
                 skipped += self.coder.source.ac_loss(tx, prediction, self.psy_rd)?;
             }
