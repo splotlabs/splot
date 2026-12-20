@@ -277,9 +277,7 @@ impl Lambda {
         }
         let oct = (lin_q16 / cap_q16).ilog2();
         let den_oct = cap_q16 << oct;
-        let frac = ((lin_q16 - den_oct) << 8) / den_oct;
-        let oct_q8 = (u128::from(oct) << 8) + frac;
-        let total_q16 = cap_q16 + ((n * lam_q16 * oct_q8) >> 9);
+        let total_q16 = cap_q16 + ((u128::from(oct) * cap_q16 + ((lin_q16 - den_oct) >> oct)) >> 1);
         u64::try_from(total_q16 >> 16).unwrap_or(u64::MAX)
     }
 }

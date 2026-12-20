@@ -689,7 +689,7 @@ fn fast_filter_search_reduces_trials_decodes_and_is_thread_deterministic() {
         72,
         BitDepth::Eight,
         splot_recon::PixelFormat::Yuv420,
-        8,
+        6,
         170,
     );
     let (default_units, _) = encode_stream_with_counts(

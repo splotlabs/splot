@@ -634,16 +634,20 @@ fn residual_estimate_saturates_concavely_and_stays_monotone() {
     let size = (3, 3);
     assert_eq!(low.residual_estimate(0, size), 0);
     let mut prev = 0;
-    for satd in [64, 512, 4_096, 32_768, 262_144] {
+    for satd in (64..=262_144).step_by(512) {
         let est_low = low.residual_estimate(satd, size);
         let est_high = high.residual_estimate(satd, size);
         assert!(
-            est_low > prev,
-            "monotone in satd at {satd}: {est_low} <= {prev}"
+            est_low >= prev,
+            "monotone in satd at {satd}: {est_low} < {prev}"
         );
-        assert!(est_high > est_low, "monotone in lambda at {satd}");
+        assert!(est_high >= est_low, "monotone in lambda at {satd}");
         prev = est_low;
     }
+    let boundary = Lambda::from_qindex(58, BitDepth::Eight).unwrap();
+    let l12 = boundary.scaled(12).residual_estimate(1024, size);
+    let l13 = boundary.scaled(13).residual_estimate(1024, size);
+    assert!(l13 >= l12, "octave-boundary monotonicity: {l12} -> {l13}");
     let a = low.residual_estimate(1 << 18, size);
     let b = low.residual_estimate(1 << 19, size);
     assert!(b - a < a / 4, "expected concave growth: {a} -> {b}");

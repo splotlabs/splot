@@ -443,6 +443,7 @@ pub(crate) fn superblock_quant(
     (sb_cols, sb_rows, sb_luma): (usize, usize, usize),
     (strength, centred): (u8, bool),
 ) -> Vec<(i16, i16)> {
+    const MAX_MOVE_Q8: i64 = 43;
     let per_sb = (sb_luma / block_luma).max(1);
     let logs: Vec<Option<i64>> = (0..sb_rows * sb_cols)
         .map(|index| {
@@ -462,10 +463,19 @@ pub(crate) fn superblock_quant(
         .fold((0, 0), |(sum, count), &log| (sum + log, count + 1));
     let frame = if count == 0 { 0 } else { sum / count };
     let _ = centred;
-    logs.iter()
-        .map(|log| {
-            let log2_beta = log.map_or(0, |log| log - frame);
-            let (q, l) = quant_of((-log2_beta * i64::from(strength) / 100) as i32);
+    let raw: Vec<i64> = logs
+        .iter()
+        .map(|log| log.map_or(0, |log| -(log - frame) * i64::from(strength) / 100))
+        .collect();
+    let max_abs = raw.iter().map(|&v| v.abs()).max().unwrap_or(0);
+    raw.into_iter()
+        .map(|move_q8| {
+            let scaled = if max_abs > MAX_MOVE_Q8 {
+                move_q8 * MAX_MOVE_Q8 / max_abs
+            } else {
+                move_q8
+            };
+            let (q, l) = quant_of(scaled as i32);
             (q.clamp(-2, 2), l.clamp(-43, 43))
         })
         .collect()
@@ -974,7 +984,17 @@ mod tests {
         let costs = [(10, 6400_u64), (10, 6400), (10, 0), (10, 0)];
         let moves = superblock_quant(&costs, (2, 2, 16), (2, 2, 16), (50, false));
         assert_eq!(moves[0], (-2, -43));
-        assert_eq!(moves[2], (2, 43));
+        assert_eq!(moves[2], (2, 42));
+
+        let asym = [(1000, 3000_u64), (1000, 0), (1000, 0), (1000, 0)];
+        let asym_moves = superblock_quant(&asym, (2, 2, 16), (2, 2, 16), (100, false));
+        let q_sum: i32 = asym_moves.iter().map(|&(q, _)| i32::from(q)).sum();
+        let l_sum: i32 = asym_moves.iter().map(|&(_, l)| i32::from(l)).sum();
+        assert!(
+            asym_moves.iter().all(|&(q, _)| q.abs() <= 2),
+            "{asym_moves:?}"
+        );
+        assert!(q_sum.abs() <= 2 && l_sum.abs() <= 4, "{asym_moves:?}");
     }
 
     #[test]
