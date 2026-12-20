@@ -358,19 +358,26 @@ pub(in crate::subpel_mc) fn put(
 pub(in crate::subpel_mc) fn put_pair(
     t: Neon,
     blocks: [&Block<'_, u8>; 2],
-    [(first, first_stride), (second, second_stride)]: [(&mut [u8], usize); 2],
+    [(first, s0), (second, s1)]: [(&mut [u8], usize); 2],
 ) -> bool {
-    let first = &mut Put {
-        output: first,
-        stride: first_stride,
-    };
-    let second = &mut Put {
-        output: second,
-        stride: second_stride,
-    };
     dot::run(
         t,
-        Strips([Strip(blocks[0], first), Strip(blocks[1], second)]),
+        Strips([
+            Strip(
+                blocks[0],
+                &mut Put {
+                    output: first,
+                    stride: s0,
+                },
+            ),
+            Strip(
+                blocks[1],
+                &mut Put {
+                    output: second,
+                    stride: s1,
+                },
+            ),
+        ]),
     );
     true
 }
@@ -398,18 +405,12 @@ pub(in crate::subpel_mc) fn compound_fullpel(
     true
 }
 
-fearless_simd::kernel!(
+fearless_simd::kernel! {
     #[inline]
-    fn fullpel_pair(
-        t: Neon,
-        blocks: [&Block<'_, u8>; 2],
-        forward: i32,
-        output: &mut [u8],
-        stride: usize,
-    ) {
+    fn fullpel_pair(t: Neon, blocks: [&Block<'_, u8>; 2], forward: i32, output: &mut [u8], stride: usize) {
         fullpel(t, blocks, forward, output, stride);
     }
-);
+}
 
 #[inline]
 pub(in crate::subpel_mc) fn compound_strips<const P: usize>(
@@ -422,52 +423,32 @@ pub(in crate::subpel_mc) fn compound_strips<const P: usize>(
     true
 }
 
-fearless_simd::kernel!(
+fearless_simd::kernel! {
     #[inline]
-    fn mla_strips(t: Neon, block: &Block<'_, u8>, out: &mut impl ByteOut) {
-        mla::strips(t, block, out);
-    }
-);
+    fn mla_strips(t: Neon, block: &Block<'_, u8>, out: &mut impl ByteOut) { mla::strips(t, block, out); }
+}
 
-fearless_simd::kernel!(
+fearless_simd::kernel! {
     #[inline]
-    fn mla_compound(
-        t: Neon,
-        cell: bool,
-        blocks: [&Block<'_, u8>; 2],
-        forward: i32,
-        output: &mut [u8],
-        stride: usize,
-    ) {
-        if cell {
-            mla::compound_cell(t, blocks, forward, output, stride);
-        } else {
-            mla::compound_strips(t, blocks, forward, output, stride);
-        }
+    fn mla_compound(t: Neon, cell: bool, blocks: [&Block<'_, u8>; 2], forward: i32, output: &mut [u8], stride: usize) {
+        if cell { mla::compound_cell(t, blocks, forward, output, stride); }
+        else { mla::compound_strips(t, blocks, forward, output, stride); }
     }
-);
+}
 
-fearless_simd::kernel!(
+fearless_simd::kernel! {
     #[inline]
     fn mla_windows(t: Neon, job: Windows<'_, '_>) -> bool {
-        if job.1[0].w == 4 {
-            mla::windows_cell::<4>(t, job)
-        } else {
-            mla::windows_cell::<8>(t, job)
-        }
+        if job.1[0].w == 4 { mla::windows_cell::<4>(t, job) } else { mla::windows_cell::<8>(t, job) }
     }
-);
+}
 
-fearless_simd::kernel!(
+fearless_simd::kernel! {
     #[inline]
     fn mla_program(t: Neon, job: Programs<'_, '_>) {
-        *job.2 = if job.1 == 4 {
-            mla::run_program::<4>(t, job.0)
-        } else {
-            mla::run_program::<8>(t, job.0)
-        };
+        *job.2 = if job.1 == 4 { mla::run_program::<4>(t, job.0) } else { mla::run_program::<8>(t, job.0) };
     }
-);
+}
 
 pub(crate) mod dot;
 mod kernels;
@@ -686,13 +667,7 @@ fn store_cell<const W: usize>(
     } else {
         core::array::from_fn(|group| vqmovun_s16(blend(first[group], second[group], forward)))
     };
-    let at = |group: usize| {
-        if W == 4 {
-            2 * group * stride
-        } else {
-            group * stride
-        }
-    };
+    let at = |group: usize| (if W == 4 { 2 * group } else { group }) * stride;
     for (group, values) in averages.into_iter().enumerate().take(W * W / 8) {
         let Some(row) = output.get_mut(at(group)..) else {
             return;

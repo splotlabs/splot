@@ -7,7 +7,7 @@ use super::super::compound::CompoundMode;
 use super::super::find_mv_stack::{
     ALL_CANDIDATES, CompoundMvCandidate, CompoundMvStack, INTRABC_REF_FRAME, MvStack,
     NeighbourFlagSyntax, NeighbourMotionValues, OrderHintMvContext, RefMvBank, WarpParamBank,
-    compound_motion_mode, find_warp_samples, reduce_warp_model,
+    compound_motion_mode, find_independent_list_candidates, find_warp_samples, reduce_warp_model,
 };
 use super::compound_path::{
     add_mv_clamped, compound_local_warp_models, project_joint_mvd, scale_joint_projected_mvd,
@@ -123,17 +123,8 @@ impl WarpModelSource {
 impl<'a> MvResolutionState<'a> {
     inter_fns! {
         #[expect(clippy::too_many_arguments)]
-        pub fn new(
-            grid: &'a mut NeighbourMvGrid, ref_mv_bank: &'a mut Option<RefMvBank>,
-            warp_param_bank: &'a mut WarpParamBank, core: &'a FrameHeaderCore,
-            temporal: Option<&'a TemporalMvView<'a>>, order_hints: OrderHintMvContext<'a>,
-            drl_reorder: DrlReorder, max_drl_bits_minus_1: u32, frame_precision: u8,
-            tile_offset: ByteOffset, sb_h4: usize, mi_rows: usize, mi_cols: usize,
-        ) -> Self => Self {
-            #[cfg(feature = "block-evidence")] evidence: None,
-            grid, ref_mv_bank, warp_param_bank, ibc_local: None, core, temporal, order_hints,
-            drl_reorder, max_drl_bits_minus_1, frame_precision, tile_offset, sb_h4, mi_rows, mi_cols,
-        };
+        pub fn new(grid: &'a mut NeighbourMvGrid, ref_mv_bank: &'a mut Option<RefMvBank>, warp_param_bank: &'a mut WarpParamBank, core: &'a FrameHeaderCore, temporal: Option<&'a TemporalMvView<'a>>, order_hints: OrderHintMvContext<'a>, drl_reorder: DrlReorder, max_drl_bits_minus_1: u32, frame_precision: u8, tile_offset: ByteOffset, sb_h4: usize, mi_rows: usize, mi_cols: usize) -> Self =>
+            Self { #[cfg(feature = "block-evidence")] evidence: None, grid, ref_mv_bank, warp_param_bank, ibc_local: None, core, temporal, order_hints, drl_reorder, max_drl_bits_minus_1, frame_precision, tile_offset, sb_h4, mi_rows, mi_cols };
         fn bank(&self) -> Option<(&RefMvBank, usize)> => self.ref_mv_bank.as_ref().map(|b| (b, self.max_drl_bits_minus_1 as usize + 2));
     }
 }
@@ -378,10 +369,9 @@ inter_fns! {
             let c = paired(usize::from(compound.ref_mv_idx));
             return Ok(ResolvedInterBlock { mv: c.mvs, warp_params: [None, None], blend: syntax.blend.average_with_cwp_weight(c.cwp_weight) });
         }
-        let independent = |idx: [usize; 2]| [
-            single_list_stack(state, block, block.ref_frame0, global_mvs[0], compound.temporal_first[0], idx[0]).candidate(idx[0]),
-            single_list_stack(state, block, compound.ref_frame1, global_mvs[1], compound.temporal_first[1], idx[1]).candidate(idx[1]),
-        ];
+        let independent = |idx: [usize; 2]| find_independent_list_candidates(
+            state.grid, block, [block.ref_frame0, compound.ref_frame1], global_mvs, state.bank(), state.drl_reorder, compound.temporal_first, (state.temporal, Some(state.order_hints)), idx,
+        );
         let mv = if compound.is_global() { global_mvs } else { compound_mvs(syntax, compound, &paired, &independent) };
         let warp_params = if compound.local_warp {
             compound_local_warp_models(state.grid, block, compound.ref_frame1, mv[0], mv[1])?

@@ -24,6 +24,61 @@ const PAIRS: [[[i16; 16]; EXT_WARP_TAPS / 2]; PHASES] = {
     pairs
 };
 
+#[cfg(target_arch = "aarch64")]
+fn phase_taps(phase: usize) -> [i16; 8] {
+    let p = &PAIRS[phase % PHASES];
+    [p[0][0], p[0][1], p[1][0], p[1][1], p[2][0], p[2][1], 0, 0]
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon_ext {
+    use super::INTER_ROUND0;
+    use core::arch::aarch64::*;
+    use fearless_simd::{Neon, SimdBase, SimdCombine, SimdFrom, SimdInto, i16x8, i32x4};
+
+    macro_rules! dot6 {
+        ($sum:ident, $taps:ident, $f:expr) => {{
+            $sum = vmlal_laneq_s16::<0>($sum, $f(0), $taps);
+            $sum = vmlal_laneq_s16::<1>($sum, $f(1), $taps);
+            $sum = vmlal_laneq_s16::<2>($sum, $f(2), $taps);
+            $sum = vmlal_laneq_s16::<3>($sum, $f(3), $taps);
+            $sum = vmlal_laneq_s16::<4>($sum, $f(4), $taps);
+            $sum = vmlal_laneq_s16::<5>($sum, $f(5), $taps);
+        }};
+    }
+
+    fearless_simd::kernel! {
+        #[inline(always)]
+        pub(super) fn horizontal_pair(t: Neon, top: [[i16; 8]; 2], bottom: [[i16; 8]; 2], taps: &[i16; 8]) -> [i16; 8] {
+            let taps: int16x8_t = i16x8::load_array_ref(t, taps).into();
+            let row_sum = |pair: [[i16; 8]; 2]| -> int16x4_t {
+                let [a, b]: [int16x8_t; 2] = pair.map(|r| i16x8::load_array(t, r).into());
+                let (w0, w4, w1, w5) = (vget_low_s16(a), vget_high_s16(a), vget_low_s16(b), vget_high_s16(b));
+                let w = [w0, w1, vext_s16::<2>(w0, w4), vext_s16::<2>(w1, w5), w4, w5];
+                let mut sum = vdupq_n_s32(1 << (INTER_ROUND0 - 1));
+                dot6!(sum, taps, |k: usize| w[k]);
+                vqshrn_n_s32::<{ INTER_ROUND0 as i32 }>(sum)
+            };
+            i16x8::<Neon>::simd_from(t, vcombine_s16(row_sum(top), row_sum(bottom))).to_array()
+        }
+    }
+
+    fearless_simd::kernel! {
+        #[inline(always)]
+        pub(super) fn vertical(t: Neon, intermediate: [[i16; 8]; 5], taps: &[i16; 8], round1: u32) -> [[i32; 8]; 2] {
+            let taps: int16x8_t = i16x8::load_array_ref(t, taps).into();
+            let rows = intermediate.map(|r| { let v: int16x8_t = i16x8::load_array(t, r).into(); [vget_low_s16(v), vget_high_s16(v)] });
+            let (bias, shift) = (vdupq_n_s32(1 << (round1 - 1)), vdupq_n_s32(-(round1 as i32)));
+            let out: [i32x4<Neon>; 4] = core::array::from_fn(|r| {
+                let mut sum = bias;
+                dot6!(sum, taps, |k: usize| rows[(r + k) / 2][(r + k) & 1]);
+                vshlq_s32(sum, shift).simd_into(t)
+            });
+            [out[0].combine(out[1]).to_array(), out[2].combine(out[3]).to_array()]
+        }
+    }
+}
+
 /// The first pass over nine rows, two rows per vector; `load` gives a row from its first and from its second column.
 #[expect(clippy::inline_always)]
 #[inline(always)]
@@ -32,6 +87,19 @@ pub(super) fn horizontal<S: Simd>(
     phase: usize,
     load: impl Fn(usize) -> [i16x8<S>; 2],
 ) -> [i16x8<S>; 5] {
+    #[cfg(target_arch = "aarch64")]
+    if let Some(neon) = simd.level().as_neon() {
+        let taps = &phase_taps(phase);
+        return core::array::from_fn(|pair| {
+            let top = load(2 * pair).map(SimdBase::to_array);
+            let bottom = if pair < 4 {
+                load(2 * pair + 1).map(SimdBase::to_array)
+            } else {
+                top
+            };
+            i16x8::load_array(simd, neon_ext::horizontal_pair(neon, top, bottom, taps))
+        });
+    }
     let pairs = &PAIRS[phase % PHASES];
     let mut rows = [i16x8::splat(simd, 0); 5];
     for (pair, rows) in rows.iter_mut().enumerate() {
@@ -57,6 +125,16 @@ pub(super) fn vertical<S: Simd>(
     phase: usize,
     round1: u32,
 ) -> [i32x8<S>; 2] {
+    #[cfg(target_arch = "aarch64")]
+    if let Some(neon) = simd.level().as_neon() {
+        let out = neon_ext::vertical(
+            neon,
+            intermediate.map(SimdBase::to_array),
+            &phase_taps(phase),
+            round1,
+        );
+        return out.map(|row| i32x8::load_array(simd, row));
+    }
     let pairs = &PAIRS[phase % PHASES];
     let bias = i32x8::splat(simd, 1 << (round1 - 1));
     let (mut low, mut high) = (bias, bias);

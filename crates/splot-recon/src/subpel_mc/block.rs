@@ -731,17 +731,18 @@ fn two_columns<T: Sample>(
                 output,
                 stride,
                 max,
-            } => {
-                let max = *max;
-                keep_two(output, *stride, rows, |output| {
-                    let sink = &mut Sink::PutWide {
-                        output,
+            } => keep_two(output, *stride, rows, |out| {
+                kernels(
+                    backend,
+                    band,
+                    &mut Sink::PutWide {
+                        output: out,
                         stride: 4,
-                        max,
-                    };
-                    kernels(backend, band, sink, None);
-                })
-            }
+                        max: *max,
+                    },
+                    None,
+                );
+            }),
             _ => false,
         }
     })
@@ -841,14 +842,8 @@ pub(super) fn compound_emulated<T: Sample, O: ReconSample>(
     ) {
         return compound_blocks(backend, [&a, &b], clip, output, stride);
     }
-    let cell = windows.iter().all(|window| {
-        window.w == windows[0].w
-            && is_cell(
-                usize::from(window.w),
-                usize::from(window.h),
-                window.horizontal,
-                window.vertical,
-            )
+    let cell = windows.iter().all(|w| {
+        w.w == windows[0].w && is_cell(usize::from(w.w), usize::from(w.h), w.horizontal, w.vertical)
     });
     if cell
         && clamped_cell(
@@ -875,15 +870,10 @@ pub(super) fn copied<T: Sample, O: ReconSample>(
     output: &mut [O],
     stride: usize,
 ) -> bool {
-    with_block(backend, &windows[0], references[0], bounds[0], 0, |first| {
-        with_block(
-            backend,
-            &windows[1],
-            references[1],
-            bounds[1],
-            1,
-            |second| compound_blocks(backend, [first, second], clip, output, stride),
-        )
+    with_block(backend, &windows[0], references[0], bounds[0], 0, |a| {
+        with_block(backend, &windows[1], references[1], bounds[1], 1, |b| {
+            compound_blocks(backend, [a, b], clip, output, stride)
+        })
     })
     .flatten()
     .unwrap_or(false)
@@ -1029,17 +1019,7 @@ pub(super) fn two_pass<T: Sample, O: ReconSample>(
             true
         });
     }
-    with_compound_pred0(w * h, |pred0| {
-        kernels(
-            backend,
-            blocks[0],
-            &mut Sink::Prep {
-                output: pred0,
-                stride: w,
-            },
-            None,
-        );
-        let pred0 = &*pred0;
+    let two = |output: &mut [O], pred0: &[i32]| {
         let mut sink = if let Some(output) = O::u8_slice_mut(&mut *output) {
             Sink::Average {
                 pred0,
@@ -1060,5 +1040,17 @@ pub(super) fn two_pass<T: Sample, O: ReconSample>(
         };
         kernels(backend, blocks[1], &mut sink, None);
         true
+    };
+    with_compound_pred0(w * h, |pred0| {
+        kernels(
+            backend,
+            blocks[0],
+            &mut Sink::Prep {
+                output: pred0,
+                stride: w,
+            },
+            None,
+        );
+        two(output, pred0)
     })
 }

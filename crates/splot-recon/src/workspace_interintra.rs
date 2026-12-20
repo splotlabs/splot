@@ -260,6 +260,8 @@ fn wedge_mask_window(lw: usize, lh: usize, idx: usize, sign: bool) -> Result<&'s
 }
 
 crate::pub_getters! {
+    "The strided § 7.13.3.27 wedge mask slice and row stride of a `luma_width x luma_height` block."
+    fn wedge_mask_strided(lw: usize, lh: usize, idx: usize, sign: bool) -> Result<(&'static [u8], usize)> => Ok((wedge_mask_window(lw, lh, idx, sign)?, MASK_MASTER_SIZE));
     "The rows of the § 7.13.3.27 wedge mask of a `luma_width x luma_height` block."
     fn wedge_mask_rows(lw: usize, lh: usize, idx: usize, sign: bool) -> Result<impl Iterator<Item = &'static [u8]>> => Ok(wedge_mask_window(lw, lh, idx, sign)?.chunks(MASK_MASTER_SIZE).take(lh).map(move |row| row.get(..lw).unwrap_or_default()));
     "The 8x8 unit at luma `(x, y)` of the § 7.13.3.27 wedge mask of a `luma_width x luma_height` block."
