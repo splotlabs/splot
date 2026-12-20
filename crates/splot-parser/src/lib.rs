@@ -80,6 +80,7 @@ mod access;
 mod content;
 mod frame_unit;
 mod framer;
+mod hdr;
 mod info;
 mod obus;
 mod parser;
@@ -90,6 +91,7 @@ pub use access::{AccessDependency, RandomAccess, RandomAccessKind};
 pub use content::EffectiveContentInterpretation;
 pub use frame_unit::{FrameBoundary, StructureFact, StructureKind};
 pub use framer::{Framing, FramingError, TuFramer};
+pub use hdr::{HdrDeclaration, HdrMetadata, HdrOrigin, HdrStatus, HdrUncertainty};
 pub use info::StreamInfo;
 pub use obus::{Obu, Obus};
 pub use parser::{

@@ -208,6 +208,7 @@ impl LayerState {
 /// A consumer that needs only framing uses [`Obus`], which has no state and reads no payload.
 #[derive(Debug, Default)]
 pub struct Parser {
+    hdr: Option<Box<crate::hdr::HdrState>>,
     layers: [Option<Box<LayerState>>; 32],
     pictures_in_tu: XLayerSet,
     units: FrameUnitSegmenter,
@@ -228,9 +229,39 @@ impl Parser {
         Self::default()
     }
 
+    /// Creates a parser that tracks HDR declarations for each layer (AV2 § 6.16).
+    /// Each extended layer accepts up to 1024 HDR operations per temporal unit.
+    /// A malformed metadata OBU or an overflow prevents resolution until the next reset.
+    pub fn with_hdr_metadata() -> Self {
+        Self {
+            hdr: Some(Box::default()),
+            ..Self::default()
+        }
+    }
+
+    /// Returns HDR values for the last complete temporal unit, including frame-only
+    /// declarations for its last coded frame in this layer. Use [`Self::with_hdr_metadata`].
+    pub fn hdr_metadata(
+        &self,
+        x: ExtendedLayerId,
+        m: EmbeddedLayerId,
+        t: splot_core::types::TemporalLayerId,
+    ) -> crate::HdrMetadata {
+        if let Some(hdr) = &self.hdr
+            && x.get() < 31
+        {
+            return hdr.effective(x, m, t, &self.content_interpretation(x, m));
+        }
+        crate::HdrMetadata::unknown(crate::HdrUncertainty::Context)
+    }
+
     /// Forgets all state, including the headers from [`Self::provide_sequence_header`].
     pub fn reset(&mut self) {
-        *self = Self::default();
+        *self = if self.hdr.is_some() {
+            Self::with_hdr_metadata()
+        } else {
+            Self::default()
+        };
     }
 
     /// Supplies a sequence header that the stream does not carry (AV2 § 7.3.8.1).
@@ -361,6 +392,11 @@ impl Parser {
             }
             _ => {}
         }
+        if matches!(ty, ObuType::MetadataShort | ObuType::MetadataGroup)
+            && let Some(hdr) = &mut self.hdr
+        {
+            hdr.observe(obu, facts.payload.as_ref().ok());
+        }
         if ty == ObuType::ContentInterpretation {
             let layer = self.layers[usize::from(x.get())].get_or_insert_default();
             layer.content.declare(obu, facts.payload.as_ref().ok());
@@ -378,6 +414,12 @@ impl Parser {
         let mut facts = UnitFacts::default();
         self.units.flush(&mut facts.structure);
         for (x, layer) in (0..).zip(&mut self.layers) {
+            if let Some(hdr) = &mut self.hdr
+                && self.unit_offset.is_some()
+            {
+                let seq = layer.as_ref().and_then(|l| l.sequence(l.active?));
+                hdr.finish(ExtendedLayerId::from_bits(x), seq.map(|s| &s.header));
+            }
             if layer
                 .as_mut()
                 .is_some_and(|l| l.end_temporal_unit(self.external))
@@ -514,6 +556,9 @@ impl Parser {
         self.update_references(obu, first_picture_in_tu, core, boundary);
         self.note_access(obu, first_picture_in_tu, core, facts);
         self.reset_content(obu, facts);
+        if let Some(hdr) = &mut self.hdr {
+            hdr.frame(obu, boundary);
+        }
         facts.frame = Some(FrameFacts {
             first_picture_in_tu,
             boundary,
@@ -600,6 +645,9 @@ impl Parser {
             })
         });
         layer.content.reset(reset);
+        if let Some(hdr) = &mut self.hdr {
+            hdr.reset_layer(header.extended_layer_id);
+        }
     }
 
     fn frame_header<O: SyntaxObserver>(
