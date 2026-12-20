@@ -16,6 +16,8 @@ use crate::filters::wienerns_lr::{
 
 impl TileFilterRecords {
     inter_fns! {
+        pub(super) fn is_empty(&self) -> bool => self.deblock_blocks.is_empty() && self.chroma_deblock_blocks.is_empty() && self.tx_skip_records.is_empty();
+        pub(super) fn clear(&mut self) => { self.deblock_blocks.clear(); self.chroma_deblock_blocks.clear(); self.tx_skip_records.clear(); };
         #[expect(clippy::too_many_arguments)]
         pub(super) fn record_inter_leaf(&mut self, frontier: &DecodeBlockFrontier, residual: Option<&InterResidual>, sub_pu_size: Option<DeblockSubPuSize>, qindex: u32, lossless: bool, chroma_format: ChromaFormatIdc, residual_blocks: &[InterResidualBlock]) -> Result<()> => {
             if !self.needs.any() { return Ok(()); }
