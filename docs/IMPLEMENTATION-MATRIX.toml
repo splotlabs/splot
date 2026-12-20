@@ -22476,3 +22476,35 @@ tests = ["crates/splot-encode/src/fast_md_tests.rs::fast_md_zero_matches_default
 commands = ["cargo test -p splot-encode fast_md --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode fast_md --locked -- --include-ignored"]
 fixtures = []
 diagnostics = []
+
+[[feature]]
+id = "ENC-TPL-PYRAMID"
+name = "Adaptive mini-GOP sizing and DPB multi-reference TPL pyramid QP"
+category = "encoder"
+kind = "encoder-tool"
+spec_sections = []
+sources = []
+crate = "splot-encode"
+module = "crates/splot-encode/src/tpl.rs"
+change_id = "encode-rc-tpl"
+owner = "encoder"
+risk = "medium"
+notes = "PresetParams::tpl_pyramid (0..=2, default 0 across all PRESETS and SCREEN_PRESETS rows for Pass-1 byte-identity). Level 1 enables adaptive mini-GOP splitting (16->8->4 via open-loop intra/inter SATD comparison in encoder.rs), adaptive reference-layer expansion above 8 frames in gop.rs, two-mini-GOP TPL lookahead horizon with full BlockModel propagation, and DPB slot reference tracking (ignoring non-reference frames and adding distinct closest same-or-lower-layer past/future references). Level 2 also enables mini-GOP depth-scaled hierarchical pyramid QP offsets across temporal layers."
+
+[feature.status]
+mapped = "done"
+types = "not-applicable"
+parse = "not-applicable"
+validate = "done"
+write = "not-applicable"
+encode = "done"
+decode_check = "done"
+tests = "done"
+avm_diff = "done"
+perf = "done"
+
+[feature.proof]
+tests = ["crates/splot-encode/src/tpl.rs::tests::dpb_refs_ignore_non_ref_frames_and_include_lower_layer_across_gops", "crates/splot-encode/src/tpl.rs::tests::pyramid_qindex_offset_scales_with_mini_gop_depth", "crates/splot-encode/src/tpl.rs::tests::analyze_with_dpb_and_pyramid_populates_all_frames_and_orders_layers", "crates/splot-encode/src/tpl.rs::tests::adapt_ref_layers_expands_refs_only_above_eight_frames", "crates/splot-encode/src/intra_frame_mini_gop_tests.rs::dynamic_mini_gop_and_pyramid_qp_decode_to_recon_and_stay_deterministic", "crates/splot-encode/src/intra_frame_mini_gop_tests.rs::avm_decodes_dynamic_mini_gop_and_pyramid_qp_like_splot", "crates/splot-encode/src/intra_frame_delta_q_tests.rs::tpl_pyramid_superblock_delta_q_decodes_to_recon_across_threads"]
+commands = ["cargo test -p splot-encode --lib --locked -- tpl preset_tests dynamic_mini_gop tpl_pyramid_superblock_delta_q", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode --lib --locked -- avm_decodes_dynamic_mini_gop --include-ignored"]
+fixtures = []
+diagnostics = []

@@ -502,3 +502,40 @@ fn avm_decodes_plane_delta_q_streams_like_splot() {
         }
     }
 }
+
+#[test]
+fn tpl_pyramid_superblock_delta_q_decodes_to_recon_across_threads() {
+    for depth in [BitDepth::Eight, BitDepth::Ten] {
+        let mut cfg = config(128, 64, depth, 6, 140);
+        cfg.keyint = core::num::NonZeroU32::new(12).unwrap();
+        cfg.preset_overrides
+            .push(("tpl_delta_q".into(), "100".into()));
+        let run = |threads: usize| {
+            let mut c = cfg.clone();
+            c.threads = crate::ThreadCount::from(threads);
+            let coder = IntraFrameCoder::new(&c).unwrap();
+            let mut encoder =
+                Encoder::with_coder_tpl_pyramid(c.clone(), Box::new(coder), 2).unwrap();
+            let mut units = Vec::new();
+            for index in 0..18 {
+                let frame = crate::lookahead::tests::frame(&c, index, index as usize * 2, 0);
+                encoder.send_frame(frame).unwrap();
+                while let Some(pkt) = encoder.receive_packet().unwrap() {
+                    units.push(pkt.data);
+                }
+            }
+            encoder.flush().unwrap();
+            while let Some(pkt) = encoder.receive_packet().unwrap() {
+                units.push(pkt.data);
+            }
+            units
+        };
+        let one = run(1);
+        assert!(!one.is_empty());
+        let expected_bytes = 18 * (128 * 64 * 3 / 2) * if depth == BitDepth::Eight { 1 } else { 2 };
+        assert_eq!(decode(&one.concat()).len(), expected_bytes);
+        for threads in [2, 8] {
+            assert!(run(threads) == one, "{depth:?} {threads}T mismatch");
+        }
+    }
+}

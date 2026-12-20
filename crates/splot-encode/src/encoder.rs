@@ -298,6 +298,7 @@ pub struct Encoder {
     window: Vec<FramePlanInfo>,
     /// The preset's `tpl_delta_q` strength in percent.
     tpl_delta_q: u8,
+    tpl_pyramid: u8,
     /// Whether the waves of two mini-GOPs overlap; see [`overlaps`].
     overlap: bool,
     /// The [`tpl::BlockImportance::frames`] of the planned frames.
@@ -405,17 +406,27 @@ impl Encoder {
 
     #[cfg(test)]
     pub(crate) fn with_coder(config: Config, coder: Box<dyn FrameCoder + Send>) -> Result<Self> {
+        Self::with_coder_tpl_pyramid(config, coder, 0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_coder_tpl_pyramid(
+        config: Config,
+        coder: Box<dyn FrameCoder + Send>,
+        tpl_pyramid: u8,
+    ) -> Result<Self> {
         let rate_control = rate_controller(&config)?;
         let params = config.override_preset(config.preset.params())?;
         let resized = config.resized();
         let handles = (CancelToken::default(), Progress::default());
-        Self::with_parts(
+        Self::with_parts_level(
             config,
             resized,
             &params,
             coder,
             (rate_control, false),
             handles,
+            tpl_pyramid,
         )
     }
 
@@ -424,8 +435,21 @@ impl Encoder {
         resized: Option<Config>,
         params: &PresetParams,
         coder: Box<dyn FrameCoder + Send>,
+        rate_control: (Box<dyn RateController + Send>, bool),
+        handles: (CancelToken, Progress),
+    ) -> Result<Self> {
+        let level = params.tpl_pyramid;
+        Self::with_parts_level(config, resized, params, coder, rate_control, handles, level)
+    }
+
+    fn with_parts_level(
+        config: Config,
+        resized: Option<Config>,
+        params: &PresetParams,
+        coder: Box<dyn FrameCoder + Send>,
         (rate_control, custom_rate_control): (Box<dyn RateController + Send>, bool),
         (cancel, progress): (CancelToken, Progress),
+        tpl_pyramid: u8,
     ) -> Result<Self> {
         let coded = resized.as_ref().unwrap_or(&config);
         let key = PresetContext {
@@ -435,7 +459,8 @@ impl Encoder {
         };
         let mut lookahead = Lookahead::new(coded, params, coder.pool());
         lookahead.cancel = cancel.clone();
-        let planner = gop_planner(&config, params)?;
+        let planner = gop_planner_with_pyramid(&config, params, tpl_pyramid)?;
+        let la_frames = lookahead_frames(&config, params, custom_rate_control, tpl_pyramid);
         Ok(Self {
             rate_control,
             custom_rate_control,
@@ -446,9 +471,10 @@ impl Encoder {
             last_coded_original: None,
             planner,
             lookahead,
-            lookahead_frames: lookahead_frames(&config, params),
+            lookahead_frames: la_frames,
             window: Vec::new(),
             tpl_delta_q: params.tpl_delta_q,
+            tpl_pyramid,
             overlap: overlaps(&config, params, custom_rate_control),
             block_costs: BTreeMap::new(),
             global_models: BTreeMap::new(),
@@ -685,7 +711,8 @@ impl Encoder {
         coder.progress = self.progress.clone();
         let mut lookahead = Lookahead::new(coded, &normal, coder.pool());
         lookahead.cancel = self.cancel.clone();
-        let base_planner = gop_planner(&config, &normal)?;
+        let tpl_pyramid = normal.tpl_pyramid;
+        let base_planner = gop_planner_with_pyramid(&config, &normal, tpl_pyramid)?;
         let key = PresetContext {
             frame: FrameKind::Key,
             resolution: ResolutionClass::of(coded.width, coded.height),
@@ -723,7 +750,13 @@ impl Encoder {
         self.last_coded_original = None;
         self.planner = planner;
         self.lookahead = lookahead;
-        self.lookahead_frames = lookahead_frames(&self.config, &normal);
+        self.tpl_pyramid = normal.tpl_pyramid;
+        self.lookahead_frames = lookahead_frames(
+            &self.config,
+            &normal,
+            self.custom_rate_control,
+            self.tpl_pyramid,
+        );
         self.window.clear();
         self.block_costs.clear();
         self.global_models.clear();
@@ -896,23 +929,37 @@ impl Encoder {
         let window = self.lookahead_frames.saturating_sub(held);
         let mut remaining = self.pending.len().min(window.max(min_frames));
         let mut plan = Vec::new();
-        let (mut first_step, mut planned) = (None, 0);
-        while let Some(len) = planner.next_len(remaining, true) {
-            plan.extend(
-                planner
-                    .plan(len)?
-                    .into_iter()
-                    .filter_map(|step| match step {
-                        GopStep::Code(frame)
-                            if frame.mlayer == splot_core::types::EmbeddedLayerId::BASE =>
-                        {
-                            Some(frame)
-                        }
-                        _ => None,
-                    }),
-            );
+        let (mut first_step, mut planned, mut steps_count) = (None, 0, 0usize);
+        let dynamic = self.tpl_pyramid > 0;
+        let max_steps = if dynamic { 2 } else { usize::MAX };
+        while steps_count < max_steps
+            && let Some(mut len) = planner.next_len(remaining, true)
+        {
+            if planned == 0 {
+                len = len.min(min_frames).max(usize::from(min_frames > 0));
+                if len != min_frames && min_frames <= remaining {
+                    len = min_frames;
+                }
+            } else if dynamic && len > 4 && planner.next_key() != planner.next_display() {
+                len = self.choose_mini_gop_len(&planner, len);
+            }
+            let added = planner.plan(len)?;
+            let is_key = added
+                .first()
+                .is_some_and(|s| matches!(s, GopStep::Code(f) if f.frame_type == FrameType::Key));
+            plan.extend(added.into_iter().filter_map(|step| match step {
+                GopStep::Code(frame)
+                    if frame.mlayer == splot_core::types::EmbeddedLayerId::BASE =>
+                {
+                    Some(frame)
+                }
+                _ => None,
+            }));
             remaining -= len;
             planned += len;
+            if !is_key {
+                steps_count += 1;
+            }
             if planned >= min_frames {
                 first_step.get_or_insert(plan.len());
             }
@@ -920,17 +967,27 @@ impl Encoder {
         let next = self.planner.next_display();
         let first = self.coding.as_ref().map_or(next, |run| run.first);
         let coded_before = (next > self.seq_display_base).then(|| next - 1);
+        let noise = tpl::recon_noise(
+            self.qindex_estimate(),
+            self.config.bit_depth,
+            self.lookahead.block_luma(),
+        );
+        let dpb_multi_ref = self.tpl_pyramid > 0;
         let blocks = (self.tpl_delta_q > 0).then(|| tpl::BlockModel {
-            frames: first_step.unwrap_or(0) + 1,
-            noise: tpl::recon_noise(
-                self.qindex_estimate(),
-                self.config.bit_depth,
-                self.lookahead.block_luma(),
-            ),
+            frames: if dpb_multi_ref {
+                plan.len()
+            } else {
+                first_step.unwrap_or(0) + 1
+            },
+            noise,
         });
         self.lookahead
-            .prefetch_pairs(&plan_motion_pairs(&plan, coded_before));
-        let model = tpl::analyze(&mut self.lookahead, &plan, coded_before, blocks);
+            .prefetch_pairs(&plan_motion_pairs(&plan, coded_before, dpb_multi_ref));
+        let tpl_opts = tpl::TplOptions {
+            dpb_multi_ref,
+            pyramid_qp: self.tpl_pyramid >= 2,
+        };
+        let model = tpl::analyze_with(&mut self.lookahead, &plan, coded_before, blocks, tpl_opts);
         self.cancel.check()?;
         if let Some(fields) = self.lookahead.fields() {
             self.coder.set_open_loop_motion(fields);
@@ -1010,7 +1067,12 @@ impl Encoder {
     /// Plans the next `len` queued frames, the next frames of the plan, as
     /// the mini-GOP that [`Self::code_wave`] codes after the frames left in
     /// [`Self::coding`].
-    fn start_mini_gop(&mut self, len: usize) -> Result<()> {
+    fn start_mini_gop(&mut self, mut len: usize) -> Result<()> {
+        if self.tpl_pyramid > 0 && len > 4 && self.planner.next_key() != self.planner.next_display()
+        {
+            let planner = self.planner.clone();
+            len = self.choose_mini_gop_len(&planner, len);
+        }
         self.plan_window(len)?;
         let first = self.planner.next_display();
         if first == self.seq_display_base
@@ -1038,6 +1100,52 @@ impl Encoder {
             run.originals.extend(self.pending_originals.drain(..len));
         }
         Ok(())
+    }
+
+    fn choose_mini_gop_len(&mut self, planner: &GopPlanner, max_len: usize) -> usize {
+        let anchor = planner.next_display().saturating_sub(1);
+        let mut pred_stats = |curr: u64, reference: u64| -> Option<(u64, u64)> {
+            let intra = self.lookahead.intra(curr)?.to_vec();
+            let motion = self.lookahead.motion(curr, reference)?;
+            let count = intra.len().max(1) as u64;
+            let mut sum = 0u64;
+            let mut intra_wins = 0u64;
+            for (&ic, bm) in intra.iter().zip(motion) {
+                if ic <= bm.cost {
+                    intra_wins += 1;
+                }
+                sum += u64::from(ic.min(bm.cost));
+            }
+            Some((sum / count, intra_wins * 100 / count))
+        };
+        let mut len = max_len;
+        if len > 8 {
+            let half = 8u64;
+            if let (Some(top), Some(sub0), Some(sub1)) = (
+                pred_stats(anchor + len as u64, anchor),
+                pred_stats(anchor + half, anchor),
+                pred_stats(anchor + len as u64, anchor + half),
+            ) {
+                let bias = if len == 16 { 85 } else { 82 };
+                if (sub0.0 + sub1.0) * 100 < top.0 * 2 * bias || top.1 >= 35 {
+                    len = 8;
+                }
+            }
+        }
+        if len > 4 && len <= 8 {
+            let half = 4u64;
+            if let (Some(top), Some(sub0), Some(sub1)) = (
+                pred_stats(anchor + len as u64, anchor),
+                pred_stats(anchor + half, anchor),
+                pred_stats(anchor + len as u64, anchor + half),
+            ) {
+                let bias = if len == 8 { 76 } else { 82 };
+                if (sub0.0 + sub1.0) * 100 < top.0 * 2 * bias || top.1 >= 40 {
+                    len = 4;
+                }
+            }
+        }
+        len
     }
 
     /// Emits a show-existing frame step and finishes its temporal unit packet.
@@ -1515,7 +1623,15 @@ impl Encoder {
 
 /// The coding-order planner of `config` with the preset `params`.
 pub(crate) fn gop_planner(config: &Config, params: &PresetParams) -> Result<GopPlanner> {
-    let mini_gop_size = if config.embedded_layers > 1 {
+    gop_planner_with_pyramid(config, params, 0)
+}
+
+fn gop_planner_with_pyramid(
+    config: &Config,
+    params: &PresetParams,
+    tpl_pyramid: u8,
+) -> Result<GopPlanner> {
+    let base_mini_gop = if config.embedded_layers > 1 {
         1
     } else {
         match config.rate_control {
@@ -1524,6 +1640,16 @@ pub(crate) fn gop_planner(config: &Config, params: &PresetParams) -> Result<GopP
             }
             _ => params.mini_gop_size,
         }
+    };
+    let adapt_gop = tpl_pyramid > 0
+        && base_mini_gop > 2
+        && config.embedded_layers <= 1
+        && params.ref_slots() >= 6
+        && params.intra_only == 0;
+    let mini_gop_size = if adapt_gop {
+        base_mini_gop.max(16)
+    } else {
+        base_mini_gop
     };
     let switch_kind = crate::gop::SwitchKind::from_preset(params.switch_type)?;
     let max_tlayer_id = if config.single_picture {
@@ -1547,6 +1673,7 @@ pub(crate) fn gop_planner(config: &Config, params: &PresetParams) -> Result<GopP
         .with_max_tlayer_id(max_tlayer_id)
         .with_embedded_layers(config.embedded_layers)
         .with_reference_layers(reference_layers(config, params))
+        .with_adapt_ref_layers(adapt_gop)
         .with_bru(config.bru))
 }
 
@@ -1584,13 +1711,31 @@ fn overlaps(config: &Config, params: &PresetParams, custom_rate_control: bool) -
 /// The frames the encoder queues before it plans: the preset's
 /// `lookahead_frames`, and at least two mini-GOPs when their waves overlap
 /// under [`reference_layers`].
-fn lookahead_frames(config: &Config, params: &PresetParams) -> usize {
+fn lookahead_frames(
+    config: &Config,
+    params: &PresetParams,
+    custom_rate_control: bool,
+    tpl_pyramid: u8,
+) -> usize {
     let overlap = if reference_layers(config, params) == u8::MAX {
         0
     } else {
         2 * usize::from(params.mini_gop_size)
     };
-    overlap.max(usize::from(params.lookahead_frames))
+    let mut frames = overlap.max(usize::from(params.lookahead_frames));
+    if tpl_pyramid > 0
+        && params.mini_gop_size > 2
+        && config.embedded_layers <= 1
+        && params.ref_slots() >= 6
+        && params.intra_only == 0
+    {
+        frames = frames.max(if overlaps(config, params, custom_rate_control) {
+            32
+        } else {
+            24
+        });
+    }
+    frames
 }
 
 fn rate_controller(config: &Config) -> Result<Box<dyn RateController + Send>> {
@@ -1624,27 +1769,38 @@ fn plan_info(window: &[FramePlanInfo], frame: &GopFrame) -> Option<FramePlanInfo
 
 /// Collects the `(frame, reference)` open-loop motion pairs queried for `plan`
 /// in coding order.
-fn plan_motion_pairs(plan: &[GopFrame], coded_before: Option<u64>) -> Vec<(u64, u64)> {
+fn plan_motion_pairs(
+    plan: &[GopFrame],
+    coded_before: Option<u64>,
+    dpb_multi_ref: bool,
+) -> Vec<(u64, u64)> {
     let mut coded: BTreeSet<u64> = coded_before.into_iter().collect();
+    let mut dpb = tpl::DpbRefs::new(coded_before);
     let mut pairs = Vec::with_capacity(plan.len() * 2);
     for frame in plan {
-        if frame.frame_type == FrameType::Key {
-            coded.clear();
-        }
         let display = frame.display_index;
-        if let Some(&past) = coded.range(..display).next_back() {
-            pairs.push((display, past));
+        if dpb_multi_ref {
+            for reference in dpb.next_refs(frame).into_iter().flatten() {
+                pairs.push((display, reference));
+            }
+        } else {
+            if frame.frame_type == FrameType::Key {
+                coded.clear();
+            }
+            if let Some(&past) = coded.range(..display).next_back() {
+                pairs.push((display, past));
+            }
+            if let Some(&future) = coded
+                .range((
+                    core::ops::Bound::Excluded(display),
+                    core::ops::Bound::Unbounded,
+                ))
+                .next()
+            {
+                pairs.push((display, future));
+            }
+            coded.insert(display);
         }
-        if let Some(&future) = coded
-            .range((
-                core::ops::Bound::Excluded(display),
-                core::ops::Bound::Unbounded,
-            ))
-            .next()
-        {
-            pairs.push((display, future));
-        }
-        coded.insert(display);
     }
     pairs
 }
