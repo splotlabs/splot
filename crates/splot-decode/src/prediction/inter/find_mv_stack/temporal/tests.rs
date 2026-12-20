@@ -175,9 +175,9 @@ test_fns! {
     fn layout_allocation_compression_and_warp_storage() {
         assert_eq!((size_of::<TemporalMotionBlock>(), size_of::<ProjectedTemporalMotionCell>()), (14, 8));
         let max_mi = 2 * (((1_usize << 16) + 7) >> 3);
-        let (w8, h8, cells) = allocate_temporal_grid(max_mi, max_mi, (), None).unwrap();
+        let (w8, h8, cells) = allocate_temporal_grid(max_mi, max_mi, (), |_| Vec::new()).unwrap();
         assert_eq!((w8, h8, cells.len()), (8192, 8192, 8192 * 8192));
-        assert!(allocate_temporal_grid(1, usize::MAX, 0u8, None).is_none());
+        assert!(allocate_temporal_grid(1, usize::MAX, 0u8, |_| Vec::new()).is_none());
         let mut pf = ProjectedTemporalMotionField::default();
         assert!(matches!(pf.reset(2, usize::MAX), Err(crate::DecodeError::Reconstruction { source: splot_recon::ReconError::WorkspaceAllocationFailed { plane: splot_recon::PlaneId::Y, context: "inter projected temporal motion field" } })));
 

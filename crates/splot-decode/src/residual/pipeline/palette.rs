@@ -50,7 +50,7 @@ impl ResidualPlaneArena {
             let (pw, ph) = (block.width4() * 4, block.height4() * 4);
             let (start, offset) = (self.palette_maps.len(), palette_offset(self.palette_maps.len())?);
             let end = start + pw * ph;
-            self.palette_maps.resize(end, 0);
+            crate::bitstream::tile_payload::general_intra_residual::resize_zero_arena(&mut self.palette_maps, end, 512, "palette color map")?;
             read_palette_colors(self.frame, (block.col4() * 4, block.row4() * 4), (pw, ph), palette, work_unit, symbols, &mut self.palette_maps[start..end])?;
             Ok(offset)
         };

@@ -11,7 +11,7 @@ use splot_recon::{
 };
 
 use super::reference::ReferenceSamples;
-use super::{BawpSyntax, MotionVector, PlacedInterBlock};
+use super::{BawpSyntax, MotionVector, PlacedInterGeometry};
 use crate::Result;
 
 const SHIFT: u32 = 8;
@@ -174,7 +174,7 @@ bw! {
         Some(pairs.stats(backend))
     };
 
-    pub(crate) fn apply_bawp[T: ReconSample](backend: SimdBackend, workspace: &mut CurrentFrameWorkspace<T>, reference: ReferenceSamples<'_, T>, placed: &PlacedInterBlock, bawp: BawpSyntax, mv: MotionVector, tile_offset: ByteOffset) -> Result<()> => {
+    pub(crate) fn apply_bawp[T: ReconSample](backend: SimdBackend, workspace: &mut CurrentFrameWorkspace<T>, reference: ReferenceSamples<'_, T>, placed: PlacedInterGeometry, bawp: BawpSyntax, mv: MotionVector, tile_offset: ByteOffset) -> Result<()> => {
         let mut luma_alpha = 1i16 << SHIFT;
         for (plane, sx, sy) in super::mc::mc_planes(workspace.info().pixel_format()) {
             if plane != PlaneId::Y && !bawp.chroma { break; }
@@ -201,7 +201,7 @@ bw! {
         Ok(())
     };
 
-    fn apply_bawp_plane[T: ReconSample](backend: SimdBackend, workspace: &mut CurrentFrameWorkspace<T>, reference: ReferenceSamples<'_, T>, placed: &PlacedInterBlock, (bawp, mv, luma_alpha): (BawpSyntax, MotionVector, i16), (plane, sx, sy): (PlaneId, u32, u32), tile_offset: ByteOffset) -> Result<i16> => {
+    fn apply_bawp_plane[T: ReconSample](backend: SimdBackend, workspace: &mut CurrentFrameWorkspace<T>, reference: ReferenceSamples<'_, T>, placed: PlacedInterGeometry, (bawp, mv, luma_alpha): (BawpSyntax, MotionVector, i16), (plane, sx, sy): (PlaneId, u32, u32), tile_offset: ByteOffset) -> Result<i16> => {
         let (px, py, pw, ph) = (placed.luma_x() >> sx, placed.luma_y() >> sy, placed.luma_w() >> sx, placed.luma_h() >> sy);
         let last_row = (bawp_reference_luma_rows(placed.luma_y(), placed.luma_h(), mv.row) >> sy).saturating_sub(1) as i32;
         let ref_samples = reference.plane_view(plane, last_row, tile_offset)?;

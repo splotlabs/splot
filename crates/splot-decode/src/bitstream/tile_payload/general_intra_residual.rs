@@ -900,10 +900,21 @@ fn decode_nonzero_plane_coeffs(
     let scan_order = meta.tool.has_secondary();
     let mask = usize::from(!scan_order) * (usize::from(tx.width) - 1);
     let stored = |len: usize| start_idx + ((len + mask) & !mask);
+    let tx_class = splot_recon::tx_class(plane_tx_type);
+    let extent = if scan_order {
+        eob
+    } else {
+        scan_extent(tx_class, tx, eob)
+    };
+    let new_len = if use_fsc {
+        start_idx + coeff_count
+    } else {
+        stored(extent)
+    };
+    resize_zero_arena(arena, new_len, 512, "coefficient arena")?;
     #[cfg(feature = "block-evidence")]
     let coding;
     if use_fsc {
-        arena.resize(start_idx + coeff_count, 0);
         let qend = decode_fsc_transform_block(
             context,
             cdfs,
@@ -919,13 +930,6 @@ fn decode_nonzero_plane_coeffs(
             coding = CoefficientCoding::ForwardSkip;
         }
     } else {
-        let tx_class = splot_recon::tx_class(plane_tx_type);
-        let extent = if scan_order {
-            eob
-        } else {
-            scan_extent(tx_class, tx, eob)
-        };
-        arena.resize(stored(extent), 0);
         let ord = decode_ordinary_transform_block(
             context,
             cdfs,
@@ -964,6 +968,27 @@ fn decode_nonzero_plane_coeffs(
     }
     .with_span(start_idx..arena.len(), coeff_count)
     .ok_or_else(|| invalid_reconstruction_state_error("coefficient arena span"))
+}
+
+pub(crate) fn resize_zero_arena<T: Default + Copy>(
+    buf: &mut Vec<T>,
+    new_len: usize,
+    min_floor: usize,
+    context: &'static str,
+) -> Res<()> {
+    if new_len > buf.capacity() {
+        let cap = new_len
+            .checked_next_power_of_two()
+            .unwrap_or(new_len)
+            .max(min_floor);
+        let err = |_| ReconError::WorkspaceAllocationFailed {
+            plane: PlaneId::Y,
+            context,
+        };
+        buf.try_reserve_exact(cap - buf.len()).map_err(err)?;
+    }
+    buf.resize(new_len, T::default());
+    Ok(())
 }
 
 fn staged_transform_tool_lossless_base_config(

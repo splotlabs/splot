@@ -107,7 +107,7 @@ test_fns! {
         assert!(InterReconScratchPool::<u16>::default().with_scratch(0, |_| ()).is_err());
         assert!(!core::mem::needs_drop::<LeafSlot>());
         assert!(size_of::<ReconRowEntry>() <= 24);
-        assert!(size_of::<PendingIntrabcBlock>() <= size_of::<deferred_recon::InterReconCommand>().max(size_of::<intrabc::IntrabcReconCommand>()));
+        assert!(size_of::<PendingIntrabcBlock>() <= size_of::<deferred_recon::InterReconCommand<'_>>().max(size_of::<intrabc::IntrabcReconCommand>()));
     }
 
     fn parse_progress_pool_reuse_ordering_geometry_and_capacities() {
@@ -225,10 +225,8 @@ test_fns! {
             assert!(p7.reset(&b7) && p7.publication.get_mut().next_batch == 0);
             rec.tx_skip_records.push(crate::filters::wienerns_lr::WienerNsLrTxSkipTransformRecord { row: cycle, col: 0, rows: 1, cols: 1, skip_flag: false, empty: false });
             p7.reserve(1).unwrap();
-            let mut row = ReconRow { filter_records: core::mem::take(&mut rec), ..Default::default() };
-            row.filter_records.publish_into(&mut p7.publication.lock().records);
-            rec = core::mem::take(&mut row.filter_records);
-            p7.publish_row(row).unwrap();
+            rec.publish_into(&mut p7.publication.lock().records);
+            p7.publish_row(ReconRow::default()).unwrap();
             assert!(rec.tx_skip_records.is_empty() && rec.tx_skip_records.as_ptr() == rec_ptr && rec.deblock_blocks.capacity() >= 32 && rec.chroma_deblock_blocks.capacity() >= 32);
             let _r = p7.take_row(0).unwrap();
             let pub_st = p7.publication.get_mut();
@@ -242,13 +240,9 @@ test_fns! {
         first.entries.reserve_exact(1024);
         first.slots.reserve_exact(1024);
         first.residual_blocks.reserve_exact(1024);
-        first.temporal.reserve_exact(512);
-        first.filter_records.deblock_blocks.reserve_exact(512);
-        first.filter_records.chroma_deblock_blocks.reserve_exact(512);
-        first.filter_records.tx_skip_records.reserve_exact(512);
         let snap = |r: &ReconRow| (
-            (r.residual_coeffs.as_ptr(), r.entries.as_ptr(), r.slots.as_ptr(), r.residual_blocks.as_ptr(), r.temporal.as_ptr(), r.filter_records.deblock_blocks.as_ptr(), r.filter_records.chroma_deblock_blocks.as_ptr(), r.filter_records.tx_skip_records.as_ptr()),
-            (r.residual_coeffs.capacity(), r.entries.capacity(), r.slots.capacity(), r.residual_blocks.capacity(), r.temporal.capacity(), r.filter_records.deblock_blocks.capacity(), r.filter_records.chroma_deblock_blocks.capacity(), r.filter_records.tx_skip_records.capacity()),
+            (r.residual_coeffs.as_ptr(), r.entries.as_ptr(), r.slots.as_ptr(), r.residual_blocks.as_ptr()),
+            (r.residual_coeffs.capacity(), r.entries.capacity(), r.slots.capacity(), r.residual_blocks.capacity()),
         );
         let first_snap = snap(&first);
         let mut second = ReconRow::default();

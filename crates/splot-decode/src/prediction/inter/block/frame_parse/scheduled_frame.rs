@@ -44,9 +44,8 @@ mod tests {
 
         fn assert_rows_match(cont: &super::super::tile::ReconRow, step: &super::super::tile::ReconRow) {
             use super::super::tile::EntryState;
-            assert_eq!((cont.ordinal, cont.tile, cont.intrabc_end, cont.superblocks.len()), (step.ordinal, step.tile, step.intrabc_end, step.superblocks.len()));
-            assert!(cont.superblocks.len() <= 1 && step.superblocks.len() <= 1);
-            for (c, s) in cont.superblocks.iter().zip(&step.superblocks) {
+            assert_eq!((cont.ordinal, cont.tile, cont.has_intrabc, cont.superblock.is_some()), (step.ordinal, step.tile, step.has_intrabc, step.superblock.is_some()));
+            for (c, s) in cont.superblock.iter().zip(&step.superblock) {
                 assert_eq!((c.origin, &c.entries, c.allow_extra_ibc_range, c.bru_inactive), (s.origin, &s.entries, s.allow_extra_ibc_range, s.bru_inactive));
             }
             assert_eq!(cont.entries.len(), step.entries.len());
@@ -64,7 +63,18 @@ mod tests {
             for (c, s) in cont.residual_blocks.iter().zip(&step.residual_blocks) {
                 assert_eq!((c.plane, c.x, c.y, c.tx_size, c.cctx_pair_delta), (s.plane, s.x, s.y, s.tx_size, s.cctx_pair_delta));
             }
-            assert_eq!((&cont.filter_records.deblock_blocks, &cont.filter_records.chroma_deblock_blocks), (&step.filter_records.deblock_blocks, &step.filter_records.chroma_deblock_blocks));
+        }
+
+        fn assert_published_records_match(cont: &ParseProgress, step: &ParseProgress) {
+            let (mut a, mut b) = (FrameFilterRecords::default(), FrameFilterRecords::default());
+            cont.finish_records(&mut a);
+            step.finish_records(&mut b);
+            for rec in [&mut a, &mut b] {
+                rec.deblock_blocks.sort_by_key(|x| (x.r, x.c, x.n4h, x.n4w, x.tx, x.flags));
+                rec.chroma_deblock_blocks.sort_by_key(|x| (x.r, x.c, x.n4h, x.n4w, x.tx, x.flags));
+                rec.tx_skip_records.sort_by_key(|x| (x.row, x.col, x.rows, x.cols));
+            }
+            assert_eq!((&a.deblock_blocks, &a.chroma_deblock_blocks, &a.tx_skip_records), (&b.deblock_blocks, &b.chroma_deblock_blocks, &b.tx_skip_records));
         }
 
         fn key_candidate(bytes: &[u8], options: &DecodeOptions) -> Result<crate::bitstream::stream_plan::DecodePlannedObu, Box<dyn std::error::Error>> {
@@ -168,6 +178,7 @@ mod tests {
             for i in 0..unit_count {
                 assert_rows_match(&progress_cont.take_row(i).ok_or("continuous row")?, &progress_step.take_row(i).ok_or("resumed row")?);
             }
+            assert_published_records_match(&progress_cont, &progress_step);
             assert_eq!((buffers_cont.live_units(), buffers_step.live_units()), (0, 0));
             Ok(())
         }
@@ -241,6 +252,7 @@ mod tests {
             for i in 0..unit_count {
                 assert_rows_match(&progress_cont.take_row(i).ok_or("cont row")?, &progress_step.take_row(i).ok_or("step row")?);
             }
+            assert_published_records_match(&progress_cont, &progress_step);
             assert_eq!((buffers_cont.live_units(), buffers_step.live_units()), (0, 0));
             drop(jobs_cont);
             let progress = Arc::into_inner(progress_cont).ok_or("tile progress still held")?;

@@ -70,7 +70,7 @@ inter_structs! {
     pub(crate) struct TipOutputStages[T: ReconSample] {
         temporal: TemporalMvContext, output: TipOutputScratch, info: splot_recon::DecodedFrameInfo,
         progress: Arc<crate::pipeline::frame_progress::FrameProgress<T>>, motion: TipMotion,
-        folded: AtomicUsize, placed: PlacedInterBlock, parts: usize, band_w: usize, offset: ByteOffset,
+        folded: AtomicUsize, geom: PlacedInterGeometry, mv: MotionVector, parts: usize, band_w: usize, offset: ByteOffset,
     }
 }
 
@@ -130,7 +130,7 @@ impl TipFramePlan {
             let [past, future] = self.plan.lists.map(|list| super::super::row_reference(lists, reference, list));
             Ok([past?, future?])
         };
-        #[inline(always)] fn block(&self, placed: &PlacedInterBlock) -> Result<TipBlockPlan> => {
+        #[inline(always)] fn block(&self, placed: &PlacedInterGeometry) -> Result<TipBlockPlan> => {
             let unit_size = if self.output { output_prediction_unit_size(self.enable_tip_refinemv, self.plan.interpolation_filter) }
                 else { prediction_unit_size(placed.luma_w(), placed.luma_h(), self.enable_tip_refinemv) };
             let extent = |size: usize, frame: usize, at: usize| size.min(frame.saturating_sub(at).next_multiple_of(unit_size)).next_multiple_of(unit_size);
@@ -199,19 +199,13 @@ impl<T: ReconSample> TipOutputStages<T> {
             let global_mv = inter.tip_global_mv.ok_or(DecodeHeaderStateError::IncompleteTipOutput)?;
             let band_h = (if scheduled.is_some() { geometry.motion_layout().band_rows8() * 8 } else { TIP_OUTPUT_BAND_LUMA_ROWS }).min(height);
             let band_w = TIP_OUTPUT_BAND_LUMA_COLS.min(width);
-            let placed = PlacedInterBlock {
+            let geom = PlacedInterGeometry {
                 luma: [0, 0, band_w, band_h].map(|v| v as u32), chroma_luma: [0, 0, band_w, band_h].map(|v| v as u32),
                 predict_chroma: sequence.general.chroma_format_idc != ChromaFormatIdc::Monochrome,
                 sub8x8_chroma: false, interintra_chroma: false,
                 interintra_edges: [crate::pipeline::reconstruct::IntraEdgeAvailability::new(true, true); 2],
-                block: InterBlock {
-                    ref_frame0: TIP_REF_FRAME, ref_frame1: None,
-                    mv: MotionVector { row: global_mv.row, col: global_mv.col }, mv1: MotionVector::ZERO,
-                    interp: ReconInterpolationFilter::EightTapSharp, warp_params: [None, None],
-                    bawp: BawpSyntax::default(), interintra: None, compound_blend: mc::CompoundBlend::default(),
-                    optflow_distances: None, residual: None,
-                },
             };
+            let mv = MotionVector { row: global_mv.row, col: global_mv.col };
             output.rows.clear();
             let columns = if scheduled.is_some() { width.div_ceil(band_w) } else { 1 };
             let strip_h = band_h.div_ceil(columns.min(band_h / 16).max(1)).next_multiple_of(16).min(band_h);
@@ -241,7 +235,7 @@ impl<T: ReconSample> TipOutputStages<T> {
                     .ok_or(ReconError::WorkspaceAllocationFailed { plane: splot_recon::PlaneId::Y, context: "TIP-output motion field" })?;
                 TipMotion::Inline(parking_lot::Mutex::new(Some(field)))
             };
-            Ok(Self { temporal, output, info, progress, motion, folded: AtomicUsize::new(0), placed, parts, band_w, offset })
+            Ok(Self { temporal, output, info, progress, motion, folded: AtomicUsize::new(0), geom, mv, parts, band_w, offset })
         };
         pub(crate) fn band_count(&self) -> usize => self.output.rows.len();
         pub(crate) fn projected_bands(&self) -> usize => match &self.motion { TipMotion::Inline(_) => 0, TipMotion::Scheduled { plan, .. } => plan.len() };
@@ -253,7 +247,7 @@ impl<T: ReconSample> TipOutputStages<T> {
             let inter = core.inter.as_ref().ok_or(DecodeHeaderStateError::MissingInterControlRegion)?;
             let gate = super::row_gate::RowReferenceGate::new(reference, core, &inter.ref_frame_idx, self.info, &self.temporal);
             for band in self.output.bands.iter().take(self.band_count()).skip(index.saturating_mul(self.parts)).take(self.parts) {
-                let _ = band.bounds.set(gate.tip_bounds(&self.placed, band.rect));
+                let _ = band.bounds.set(gate.tip_bounds(self.geom.predict_chroma, self.mv, band.rect));
             }
             Ok(())
         };
@@ -301,9 +295,9 @@ impl<T: ReconSample> TipOutputStages<T> {
             let inter = core.inter.as_ref().ok_or(DecodeHeaderStateError::MissingInterControlRegion)?;
             band.records.clear();
             let width = self.info.storage_luma_size().width();
-            let mut placed = self.placed.clone();
-            placed.luma[1] = rect.y() as u32; placed.luma[3] = rect.height() as u32;
-            placed.chroma_luma[1] = rect.y() as u32; placed.chroma_luma[3] = rect.height() as u32;
+            let mut geom = self.geom;
+            geom.luma[1] = rect.y() as u32; geom.luma[3] = rect.height() as u32;
+            geom.chroma_luma[1] = rect.y() as u32; geom.chroma_luma[3] = rect.height() as u32;
             let frame = TipFramePlan::new(self.info, &self.temporal, sequence, core, &inter.ref_frame_idx, reference)?;
             let hold = |list| super::super::hold_reference_slot(reference, super::super::block_reference_slot(&inter.ref_frame_idx, list)?);
             let held = [hold(frame.plan.lists[0])?, hold(frame.plan.lists[1])?];
@@ -311,9 +305,9 @@ impl<T: ReconSample> TipOutputStages<T> {
             let planes = [held[0].samples(&scalings[0]), held[1].samples(&scalings[1])];
             for band_x in (rect.x()..rect.x() + rect.width()).step_by(self.band_w) {
                 let cols = self.band_w.min(width - band_x);
-                placed.luma[0] = band_x as u32; placed.luma[2] = cols as u32;
-                placed.chroma_luma[0] = band_x as u32; placed.chroma_luma[2] = cols as u32;
-                predict_block(backend, &mut band.scratch, sink, Some(&mut band.records), true, &placed, &frame, &self.temporal, planes.each_ref(), self.offset)?;
+                geom.luma[0] = band_x as u32; geom.luma[2] = cols as u32;
+                geom.chroma_luma[0] = band_x as u32; geom.chroma_luma[2] = cols as u32;
+                predict_block(backend, &mut band.scratch, sink, Some(&mut band.records), true, (geom, self.mv), &frame, &self.temporal, planes.each_ref(), self.offset)?;
             }
             Ok(())
         };
@@ -401,32 +395,32 @@ inter_fns! {
         tip_allowed_for_block_indices(frontier.chroma_offset, frontier.is_luma_part(), frontier.is_chroma_part(), frontier.b_size.index(), frontier.chroma_ref_geometry().size().index(), n4w, n4h);
     pub(crate) fn tip_allowed_for_block_indices(chroma_offset: bool, is_luma_part: bool, is_chroma_part: bool, mi_size: usize, chroma_mi_size: usize, n4w: usize, n4h: usize) -> bool =>
         !chroma_offset && !is_luma_part && !is_chroma_part && mi_size == chroma_mi_size && n4w >= 2 && n4h >= 2;
-    fn batch_candidates(unit_mvs: &mut Vec<[MotionVector; 2]>, plan: &TipBlockPlan, placed: &PlacedInterBlock, temporal: &TemporalMvContext) -> Result<()> => {
+    fn batch_candidates(unit_mvs: &mut Vec<[MotionVector; 2]>, plan: &TipBlockPlan, placed: &PlacedInterGeometry, mv: MotionVector, temporal: &TemporalMvContext) -> Result<()> => {
         unit_mvs.clear();
         unit_mvs.try_reserve_exact(plan.unit_count).map_err(|_| inter_allocation!("TIP prediction units"))?;
         let (x8, y8, step) = (placed.luma_x() / 8, placed.luma_y() / 8, plan.unit_size / 8);
         for row in 0..plan.block_h / plan.unit_size {
-            let cand = temporal.tip_candidate_row(y8 + row * step, placed.block.mv).ok_or(DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
+            let cand = temporal.tip_candidate_row(y8 + row * step, mv).ok_or(DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
             for col in 0..plan.columns {
                 unit_mvs.push(cand(x8 + col * step).ok_or(DecodeHeaderStateError::InvalidInterTemporalMotionState)?);
             }
         }
         Ok(())
     };
-    #[expect(clippy::too_many_arguments)] pub fn predict_block_u16(backend: splot_core::simd::SimdBackend, scratch: &mut TipReconstructScratch, sink: &mut CurrentFrameSurface<'_, '_, u16>, records: &mut Vec<TemporalMotionBlock>, predict: bool, placed: &PlacedInterBlock, frame: &TipFramePlan, temporal: &TemporalMvContext, references: [ReferenceSamples<'_, u16>; 2]) -> Result<()> => predict_block(backend, scratch, sink, Some(records), predict, placed, frame, temporal, references, ByteOffset::new(0));
+    #[expect(clippy::too_many_arguments)] pub fn predict_block_u16(backend: splot_core::simd::SimdBackend, scratch: &mut TipReconstructScratch, sink: &mut CurrentFrameSurface<'_, '_, u16>, records: &mut Vec<TemporalMotionBlock>, predict: bool, placed: &PlacedInterBlock, frame: &TipFramePlan, temporal: &TemporalMvContext, references: [ReferenceSamples<'_, u16>; 2]) -> Result<()> => predict_block(backend, scratch, sink, Some(records), predict, (placed.geom(), placed.block.mv), frame, temporal, references, ByteOffset::new(0));
     /// Derives one § 7.13.3.2 TIP block's units and, with `records`, every unit's § 7.22 temporal record; with `predict`, it also predicts the block into `sink`.
     #[expect(clippy::too_many_arguments)]
-    pub fn predict_block[T: ReconSample](
+    pub(super) fn predict_block[T: ReconSample](
         backend: splot_core::simd::SimdBackend, scratch: &mut TipReconstructScratch,
         sink: &mut CurrentFrameSurface<'_, '_, T>, mut records: Option<&mut Vec<TemporalMotionBlock>>,
-        predict: bool, placed: &PlacedInterBlock, frame: &TipFramePlan, temporal: &TemporalMvContext,
+        predict: bool, (geom, mv): (PlacedInterGeometry, MotionVector), frame: &TipFramePlan, temporal: &TemporalMvContext,
         references: [ReferenceSamples<'_, T>; 2], tile_offset: ByteOffset,
     ) -> Result<()> => {
-        let plan = frame.block(placed)?;
+        let plan = frame.block(&geom)?;
         if let Some(records) = records.as_deref_mut() {
             records.try_reserve(plan.unit_count).map_err(|_| inter_allocation!("TIP temporal records"))?;
         }
-        batch_candidates(&mut scratch.unit_mvs, &plan, placed, temporal)?;
+        batch_candidates(&mut scratch.unit_mvs, &plan, &geom, mv, temporal)?;
         let first = *scratch.unit_mvs.first().ok_or(ReconError::ZeroDimension { field: "TIP compound batch" })?;
         if !plan.plan.compound {
             let cands = &scratch.unit_mvs;

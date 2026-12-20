@@ -11,13 +11,13 @@ use splot_recon::{BitDepth, CurrentFrameSurface, DecodedFrameInfo, PlaneId, Reco
 use super::super::find_mv_stack::{MvBlockContext, TemporalMotionBlock, TemporalMvContext};
 use super::super::mc;
 use super::super::{
-    BawpSyntax, InterIntraPrediction, InterReferenceState, InterResidualBlock, PlacedInterBlock,
+    BawpSyntax, InterIntraPrediction, InterReferenceState, InterResidualBlock, PlacedInterRef,
 };
 #[cfg(feature = "block-evidence")]
 use super::super::{
     SINGLE_MODE_GLOBALMV, SINGLE_MODE_NEARMV, SINGLE_MODE_NEWMV, block_reference_slot,
 };
-use super::compound_path::{FrameRefFacts, append_temporal_motion};
+use super::compound_path::{FrameRefFacts, append_temporal_motion_ref};
 #[cfg(feature = "block-evidence")]
 use super::resolve::WarpModelSource;
 use super::resolve::{
@@ -60,8 +60,8 @@ inter_structs! {
     pub(super) struct ResolvedInter {
         pub(super) block: super::InterBlock, segment_id: u8, qindex: u32, pub(super) kind: InterReconKind,
     }
-    pub(super) struct InterReconCommand {
-        pub(super) placed: PlacedInterBlock, segment_id: u8, qindex: u32, kind: InterReconKind,
+    pub(super) struct InterReconCommand['a] {
+        pub(super) placed: PlacedInterRef<'a>, segment_id: u8, qindex: u32, kind: InterReconKind,
     }
     #[derive(Default)]
     #[repr(align(64))]
@@ -187,20 +187,20 @@ impl super::InterBlock {
     }
 }
 
-impl InterReconCommand {
+impl<'a> InterReconCommand<'a> {
     inter_fns! {
         #[cfg_attr(not(debug_assertions), inline(always))]
-        pub(super) fn from_resolved(resolved: &ResolvedInter, placement: super::prediction::InterPlacement, rect: (usize, usize, usize, usize)) -> Self =>
-            Self { placed: placement.place(rect, resolved.block.clone()), segment_id: resolved.segment_id, qindex: resolved.qindex, kind: resolved.kind };
+        pub(super) fn from_resolved(resolved: &'a ResolvedInter, placement: super::prediction::InterPlacement, rect: (usize, usize, usize, usize)) -> Self =>
+            Self { placed: PlacedInterRef { geom: placement.place_geom(rect), block: &resolved.block }, segment_id: resolved.segment_id, qindex: resolved.qindex, kind: resolved.kind };
         pub(super) const fn is_tip(&self) -> bool => matches!(self.kind, InterReconKind::Tip { .. });
         pub(super) fn prepass_write_is_contained(&self, sb_origin: [usize; 2], sb_h4: usize, info: DecodedFrameInfo, residual_blocks: &[InterResidualBlock]) -> bool => {
             if self.placed.block.reads_current_frame() { return false; }
-            let placed = &self.placed;
+            let placed = &self.placed.geom;
             let (Some(oy), Some(ox), Some(side)) = (sb_origin[0].checked_mul(4), sb_origin[1].checked_mul(4), sb_h4.checked_mul(4)) else { return false; };
             let luma = info.storage_luma_size();
             if !clipped_rect_is_inside_band(placed.luma_x(), placed.luma_y(), placed.luma_w(), placed.luma_h(), ox, oy, side, side, luma.width(), luma.height()) { return false; }
             if placed.predict_chroma && !clipped_rect_is_inside_band(placed.chroma_luma_x(), placed.chroma_luma_y(), placed.chroma_luma_w(), placed.chroma_luma_h(), ox, oy, side, side, luma.width(), luma.height()) { return false; }
-            placed.block.residual.as_ref().is_none_or(|res| res.blocks(residual_blocks).is_some_and(|blocks| blocks.iter().all(|b| {
+            self.placed.block.residual.as_ref().is_none_or(|res| res.blocks(residual_blocks).is_some_and(|blocks| blocks.iter().all(|b| {
                 let (sx, sy, storage) = match b.plane {
                     PlaneId::Y => (0, 0, Some(luma)),
                     PlaneId::U | PlaneId::V => { let f = info.pixel_format(); (usize::from(f.subsampling_x()), usize::from(f.subsampling_y()), f.chroma_size(luma).ok().flatten()) }
@@ -228,41 +228,41 @@ impl<T: ReconSample> InterReconScratch<T> {
         pub(super) fn general_intra_mut(&mut self) -> &mut crate::pipeline::general_intra::GeneralIntraReconScratch<T> => &mut self.general_intra;
         /// Without a decoded-block map the prepass needs only the motion records.
         pub(super) fn predict(
-            &mut self, backend: splot_core::simd::SimdBackend, command: &InterReconCommand,
+            &mut self, backend: splot_core::simd::SimdBackend, command: &InterReconCommand<'_>,
             sink: &mut CurrentFrameSurface<'_, '_, T>, block_decoded: Option<&TileBlockDecodedState>,
             records: Option<&mut Vec<TemporalMotionBlock>>, shared: &ReconShared<'_, T>,
         ) -> Result<()> => {
             if command.is_tip() {
                 let frame = shared.tip(sink.info())?;
-                return tip::predict_block(backend, &mut self.tip, sink, records, block_decoded.is_some(), &command.placed, frame, shared.temporal_context, frame.row_references((shared.ref_frame_idx, &shared.held), shared.reference)?, shared.tile_offset);
+                return tip::predict_block(backend, &mut self.tip, sink, records, block_decoded.is_some(), (command.placed.geom, command.placed.block.mv), frame, shared.temporal_context, frame.row_references((shared.ref_frame_idx, &shared.held), shared.reference)?, shared.tile_offset);
             }
             if let Some(flags) = command.refined() {
                 return super::prediction::predict_refined_inter_block(
-                    backend, sink, &mut self.refined, &command.placed, flags,
+                    backend, sink, &mut self.refined, command.placed, flags,
                     ((shared.ref_frame_idx, &shared.held), shared.reference),
                     block_decoded.is_some(), shared.tile_offset,
-                    |units| records.map_or(Ok(()), |r| append_temporal_motion(backend, r, shared.ref_facts, &command.placed, Some(units))),
+                    |units| records.map_or(Ok(()), |r| append_temporal_motion_ref(backend, r, shared.ref_facts, command.placed, Some(units))),
                 );
             }
-            if let Some(records) = records { append_temporal_motion(backend, records, shared.ref_facts, &command.placed, None)?; }
+            if let Some(records) = records { append_temporal_motion_ref(backend, records, shared.ref_facts, command.placed, None)?; }
             let Some(block_decoded) = block_decoded else { return Ok(()); };
             let lists = (shared.ref_frame_idx, &shared.held);
             match &mut *sink {
                 CurrentFrameSurface::Frame(ws) if command.placed.block.reads_current_frame() =>
-                    super::prediction::reconstruct_placed_inter_block(backend, &mut self.interintra, ws, &command.placed, block_decoded, lists, shared.reference, shared.bit_depth, super::sequence_enables_ibp(shared.sequence), shared.tile_offset),
-                surface => super::prediction::reconstruct_pure_inter_block(backend, surface, &command.placed, lists, shared.reference, shared.tile_offset),
+                    super::prediction::reconstruct_placed_inter_ref(backend, &mut self.interintra, ws, command.placed, block_decoded, lists, shared.reference, shared.bit_depth, super::sequence_enables_ibp(shared.sequence), shared.tile_offset),
+                surface => super::prediction::reconstruct_pure_inter_block(backend, surface, command.placed, lists, shared.reference, shared.tile_offset),
             }
         };
         #[expect(clippy::too_many_arguments)]
         pub(super) fn reconstruct(
-            &mut self, backend: splot_core::simd::SimdBackend, command: &InterReconCommand,
+            &mut self, backend: splot_core::simd::SimdBackend, command: &InterReconCommand<'_>,
             sink: &mut CurrentFrameSurface<'_, '_, T>, block_decoded: &TileBlockDecodedState,
             records: Option<&mut Vec<TemporalMotionBlock>>, residual_blocks: &[InterResidualBlock],
             residual_coeffs: &[i32], shared: &ReconShared<'_, T>,
         ) -> Result<()> => {
             self.predict(backend, command, sink, Some(block_decoded), records, shared)?;
             #[cfg(feature = "block-evidence")]
-            if !command.is_tip() { super::prediction::capture_inter_prediction(sink, &command.placed); }
+            if !command.is_tip() { super::prediction::capture_inter_prediction(sink, command.placed); }
             let Some(residual) = command.placed.block.residual.as_ref() else { return Ok(()); };
             let _segment_scope = FrameQmSegmentScope::install(usize::from(command.segment_id));
             super::super::add_inter_residual_to_workspace(backend, sink, residual, residual_blocks, residual_coeffs, command.qindex, shared.luma_use_tcq, shared.residual_use_ddt, shared.bit_depth)
@@ -310,20 +310,20 @@ mod tests {
     use super::{InterReconCommand, InterReconScratch};
     use crate::bitstream::tile_payload::LumaCoeffBlock;
     use crate::prediction::inter::{
-        BawpSyntax, InterBlock, InterResidual, InterResidualBlock, MotionVector, PlacedInterBlock,
-        mc,
+        BawpSyntax, InterBlock, InterResidual, InterResidualBlock, MotionVector,
+        PlacedInterGeometry, PlacedInterRef, mc,
     };
 
     #[test]
     fn inter_recon_command_is_send() {
         fn assert_send<T: Send>() {}
-        assert_send::<InterReconCommand>();
+        assert_send::<InterReconCommand<'_>>();
     }
 
     #[test]
     fn slot_command_sizes_stay_bounded() {
         assert!(size_of::<super::super::tile::LeafSlot>() <= 128);
-        assert!(size_of::<InterReconCommand>() <= 164);
+        assert!(size_of::<InterReconCommand<'_>>() <= 164);
         assert!(size_of::<super::InterBlockSyntax>() <= 104);
     }
 
@@ -344,167 +344,138 @@ mod tests {
         .expect("frame info")
     }
 
-    fn command(x: usize, y: usize, width: usize, height: usize) -> InterReconCommand {
-        InterReconCommand {
-            placed: PlacedInterBlock {
-                luma: [x, y, width, height].map(|v| v as u32),
-                chroma_luma: [x, y, width, height].map(|v| v as u32),
-                predict_chroma: false,
-                sub8x8_chroma: false,
-                interintra_chroma: false,
-                interintra_edges: [crate::pipeline::reconstruct::IntraEdgeAvailability::new(
-                    true, true,
-                ); 2],
-                block: InterBlock {
-                    ref_frame0: 0,
-                    ref_frame1: None,
-                    mv: MotionVector::ZERO,
-                    mv1: MotionVector::ZERO,
-                    interp: InterpolationFilter::EightTap,
-                    warp_params: [None, None],
-                    bawp: BawpSyntax::default(),
-                    interintra: None,
-                    compound_blend: mc::CompoundBlend::default(),
-                    optflow_distances: None,
-                    residual: None,
-                },
+    fn geom_rect(luma: [u32; 4]) -> PlacedInterGeometry {
+        PlacedInterGeometry {
+            luma,
+            chroma_luma: luma,
+            predict_chroma: false,
+            sub8x8_chroma: false,
+            interintra_chroma: false,
+            interintra_edges: [crate::pipeline::reconstruct::IntraEdgeAvailability::new(true, true);
+                2],
+        }
+    }
+
+    fn check_geom(
+        geom: PlacedInterGeometry,
+        sb: [usize; 2],
+        frame: (usize, usize, PixelFormat),
+        res: Option<InterResidual>,
+        blocks: &[InterResidualBlock],
+    ) -> bool {
+        let block = InterBlock {
+            ref_frame0: 0,
+            ref_frame1: None,
+            mv: MotionVector::ZERO,
+            mv1: MotionVector::ZERO,
+            interp: InterpolationFilter::EightTap,
+            warp_params: [None, None],
+            bawp: BawpSyntax::default(),
+            interintra: None,
+            compound_blend: mc::CompoundBlend::default(),
+            optflow_distances: None,
+            residual: res,
+        };
+        let cmd = InterReconCommand {
+            placed: PlacedInterRef {
+                geom,
+                block: &block,
             },
             segment_id: 0,
             qindex: 0,
             kind: super::InterReconKind::Single,
-        }
+        };
+        cmd.prepass_write_is_contained(sb, 16, info(frame.0, frame.1, frame.2), blocks)
     }
 
-    fn residual(
-        blocks: &mut Vec<InterResidualBlock>,
-        plane: PlaneId,
-        x: usize,
-        y: usize,
-        tx_size: usize,
-    ) -> InterResidual {
-        let start = blocks.len();
-        blocks.push(InterResidualBlock {
-            plane,
-            x: u16::try_from(x).expect("test transform x"),
-            y: u16::try_from(y).expect("test transform y"),
-            tx_size: tx_size as u8,
-            cctx_pair_delta: 0,
-            coeffs: LumaCoeffBlock::empty(0, false),
-        });
-        InterResidual::new(start..blocks.len())
-    }
-
-    fn tx_size_for(width: usize, height: usize) -> usize {
+    fn tx_size_for(w: usize, h: usize) -> usize {
         TX_WIDTH
             .iter()
             .zip(&TX_HEIGHT)
-            .position(|(&w, &h)| w == width as i32 && h == height as i32)
-            .expect("transform size")
+            .position(|(&tw, &th)| tw == w as i32 && th == h as i32)
+            .expect("tx")
+    }
+
+    fn check(r: [u32; 4], fmt: PixelFormat, res: Option<(PlaneId, u16, usize)>) -> bool {
+        let mut blocks = Vec::new();
+        let residual = res.map(|(plane, y, tx)| {
+            blocks.push(InterResidualBlock {
+                plane,
+                x: 0,
+                y,
+                tx_size: tx as u8,
+                cctx_pair_delta: 0,
+                coeffs: LumaCoeffBlock::empty(0, false),
+            });
+            InterResidual::new(0..1)
+        });
+        check_geom(geom_rect(r), [0, 0], (128, 128, fmt), residual, &blocks)
     }
 
     #[test]
     fn footprint_accepts_contained_chroma_sub8_and_partial_edge() {
-        for format in [
+        for fmt in [
             PixelFormat::Monochrome,
             PixelFormat::Yuv420,
             PixelFormat::Yuv422,
             PixelFormat::Yuv444,
         ] {
-            let mut full = command(0, 0, 64, 64);
-            full.placed.predict_chroma = format != PixelFormat::Monochrome;
-            full.placed.sub8x8_chroma = true;
-            full.placed.chroma_luma = [4, 4, 60, 60];
-            assert!(full.prepass_write_is_contained([0, 0], 16, info(128, 128, format), &[]));
+            let mut full = geom_rect([0, 0, 64, 64]);
+            full.chroma_luma = [4, 4, 60, 60];
+            full.predict_chroma = fmt != PixelFormat::Monochrome;
+            full.sub8x8_chroma = true;
+            assert!(check_geom(full, [0, 0], (128, 128, fmt), None, &[]));
         }
-
-        let edge = command(64, 64, 4, 4);
-        assert!(edge.prepass_write_is_contained(
+        assert!(check_geom(
+            geom_rect([64, 64, 4, 4]),
             [16, 16],
-            16,
-            info(65, 65, PixelFormat::Monochrome),
+            (65, 65, PixelFormat::Monochrome),
+            None,
             &[],
         ));
     }
 
     #[test]
     fn footprint_rejects_cross_sb_and_residual_bottom_by_one() {
-        let crossing = command(63, 0, 2, 8);
-        assert!(!crossing.prepass_write_is_contained(
-            [0, 0],
-            16,
-            info(128, 128, PixelFormat::Monochrome),
-            &[],
-        ));
-
-        let mut residual_crossing = command(0, 0, 64, 64);
-        let mut blocks = Vec::new();
-        residual_crossing.placed.block.residual =
-            Some(residual(&mut blocks, PlaneId::Y, 0, 63, tx_size_for(4, 4)));
-        assert!(!residual_crossing.prepass_write_is_contained(
-            [0, 0],
-            16,
-            info(128, 128, PixelFormat::Monochrome),
-            &blocks,
+        assert!(!check([63, 0, 2, 8], PixelFormat::Monochrome, None));
+        assert!(!check(
+            [0, 0, 64, 64],
+            PixelFormat::Monochrome,
+            Some((PlaneId::Y, 63, tx_size_for(4, 4)))
         ));
     }
 
     #[test]
     fn footprint_rejects_invalid_residual_tx_size() {
-        let mut command = command(0, 0, 64, 64);
-        let mut blocks = Vec::new();
-        command.placed.block.residual = Some(residual(&mut blocks, PlaneId::Y, 0, 0, usize::MAX));
-
-        assert!(!command.prepass_write_is_contained(
-            [0, 0],
-            16,
-            info(128, 128, PixelFormat::Monochrome),
-            &blocks,
+        assert!(!check(
+            [0, 0, 64, 64],
+            PixelFormat::Monochrome,
+            Some((PlaneId::Y, 0, usize::MAX))
         ));
     }
 
     #[test]
     fn footprint_checks_native_chroma_plane_bounds() {
-        for (format, plane_height) in [
+        for (fmt, h) in [
             (PixelFormat::Yuv420, 32usize),
-            (PixelFormat::Yuv422, 64usize),
-            (PixelFormat::Yuv444, 64usize),
+            (PixelFormat::Yuv422, 64),
+            (PixelFormat::Yuv444, 64),
         ] {
-            let mut blocks = Vec::new();
-            let mut exact = command(0, 0, 64, 64);
-            exact.placed.block.residual = Some(residual(
-                &mut blocks,
-                PlaneId::U,
-                0,
-                0,
-                tx_size_for(16, plane_height),
+            assert!(check(
+                [0, 0, 64, 64],
+                fmt,
+                Some((PlaneId::U, 0, tx_size_for(16, h)))
             ));
-            assert!(exact.prepass_write_is_contained([0, 0], 16, info(128, 128, format), &blocks,));
-
-            let mut crossing = command(0, 0, 64, 64);
-            crossing.placed.block.residual = Some(residual(
-                &mut blocks,
-                PlaneId::V,
-                0,
-                plane_height - 1,
-                tx_size_for(4, 4),
-            ));
-            assert!(!crossing.prepass_write_is_contained(
-                [0, 0],
-                16,
-                info(128, 128, format),
-                &blocks,
+            assert!(!check(
+                [0, 0, 64, 64],
+                fmt,
+                Some((PlaneId::V, h as u16 - 1, tx_size_for(4, 4)))
             ));
         }
-
-        let mut monochrome = command(0, 0, 64, 64);
-        let mut blocks = Vec::new();
-        monochrome.placed.block.residual =
-            Some(residual(&mut blocks, PlaneId::U, 0, 0, tx_size_for(4, 4)));
-        assert!(!monochrome.prepass_write_is_contained(
-            [0, 0],
-            16,
-            info(128, 128, PixelFormat::Monochrome),
-            &blocks,
+        assert!(!check(
+            [0, 0, 64, 64],
+            PixelFormat::Monochrome,
+            Some((PlaneId::U, 0, tx_size_for(4, 4)))
         ));
     }
 }

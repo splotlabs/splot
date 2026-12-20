@@ -102,6 +102,7 @@ inter_structs! {
         walk: TileParserWalk<GeneralIntraMultiblockCursor<S>>,
         coeff_ctx: TileCoeffContextState, luma_tx_types: InterLumaTxTypeMap,
         delta_q_state: DeltaQState, mv_grid: NeighbourMvGrid, frame: FrameTileCtx,
+        filter_records: TileFilterRecords,
         output: TileParserOutput, parser_ordinal: usize, numbering: Option<UnitNumbering>, tile: usize,
     }
     #[derive(Clone, Copy)]
@@ -126,7 +127,7 @@ inter_structs! {
         pub(super) allow_extra_ibc_range: bool, pub(super) bru_inactive: bool,
     }
     struct ScheduledRow[T: ReconSample] {
-        row: ReconRow, surface: Option<splot_recon::OwnedFrameRect<T>>, surface_written: bool,
+        row: ReconRow, surface: Option<splot_recon::OwnedFrameRect<T>>, surface_written: bool, temporal: Range<usize>,
     }
     #[cfg_attr(test, derive(Default))]
     pub(crate) struct InterReconScratchPool[T: ReconSample] {
@@ -141,14 +142,14 @@ inter_structs! {
     #[derive(Default)]
     pub(super) struct TileParseState {
         luma_tx_types: InterLumaTxTypeMap, mv_grid: NeighbourMvGrid,
-        coeff_ctx: TileCoeffContextState,
+        coeff_ctx: TileCoeffContextState, filter_records: TileFilterRecords,
         traversal: crate::bitstream::tile_payload::TileTraversalStorage,
         pub(super) spent_filters: Option<TileFilters>,
     }
     #[derive(Default)]
     pub(in crate::prediction::inter) struct TileDecodeScratch[T: ReconSample] {
         parse: TileParseState, ordered: Box<deferred_recon::InterReconScratch<T>>,
-        row_buffers: ReconRow, resolve_state: Option<Box<TileResolveState>>,
+        row_buffers: ReconRow, superblocks: Vec<ReconSuperblock>, temporal: Vec<TemporalMotionBlock>, resolve_state: Option<Box<TileResolveState>>,
     }
     pub(in crate::prediction::inter) struct ParsedTile { unit_count: usize, output: TileParserOutput }
     pub(crate) struct TileGeometry {
@@ -168,24 +169,17 @@ inter_structs! {
         buffers: Option<Arc<DecodeBuffers>>, finished: splot_parallel::WatermarkCell,
         rows: Mutex<ParsedRows>, geometry: Mutex<GeometryState>, publication: Mutex<FilterPublication>,
     }
-}
-
-#[derive(Default)]
-pub(crate) struct ReconRow {
-    #[cfg(test)]
-    owner: std::sync::Weak<DecodeBuffers>,
-    pub(super) ordinal: usize,
-    pub(super) tile: usize,
-    pub(super) superblocks: Vec<ReconSuperblock>,
-    pub(super) residual_coeffs: Vec<i32>,
-    pub(super) entries: Vec<ReconRowEntry>,
-    pub(super) slots: Vec<LeafSlot>,
-    pub(super) residual_blocks: Vec<InterResidualBlock>,
-    pub(super) temporal: Vec<TemporalMotionBlock>,
-    pub(super) residual_planes: crate::residual::pipeline::ResidualPlaneArena,
-    pub(super) filter_records: TileFilterRecords,
-    pub(super) intrabc_end: usize,
-    precompute_error: Option<(usize, crate::DecodeError)>,
+    #[derive(Default)]
+    pub(crate) struct ReconRow {
+        #[cfg(test)]
+        owner: std::sync::Weak<DecodeBuffers>,
+        pub(super) ordinal: usize, pub(super) tile: usize,
+        pub(super) superblock: Option<ReconSuperblock>,
+        pub(super) residual_coeffs: Vec<i32>, pub(super) entries: Vec<ReconRowEntry>,
+        pub(super) slots: Vec<LeafSlot>, pub(super) residual_blocks: Vec<InterResidualBlock>,
+        pub(super) residual_planes: crate::residual::pipeline::ResidualPlaneArena,
+        pub(super) has_intrabc: bool, precompute_error: Option<(usize, crate::DecodeError)>,
+    }
 }
 
 impl TileWalkParams {
@@ -336,7 +330,7 @@ impl<S> TileParser<S> {
             let walk = match self.walk { TileParserWalk::Active(w) => TileParserWalk::Active(f(w)?), TileParserWalk::Finished => TileParserWalk::Finished };
             Ok(TileParser {
                 walk, coeff_ctx: self.coeff_ctx, luma_tx_types: self.luma_tx_types, delta_q_state: self.delta_q_state,
-                mv_grid: self.mv_grid, frame: self.frame, output: self.output,
+                mv_grid: self.mv_grid, frame: self.frame, filter_records: self.filter_records, output: self.output,
                 parser_ordinal: self.parser_ordinal, numbering: self.numbering, tile: self.tile,
             })
         };
@@ -351,15 +345,8 @@ impl TileParser<splot_core::symbol::SymbolDecoderState> {
 }
 
 impl<'payload> TileParser<SymbolDecoder<'payload>> {
-    #[cfg(test)]
-    fn at_row_start(&self) -> bool {
-        match &self.walk {
-            TileParserWalk::Active(walk) => walk.at_row_start(),
-            TileParserWalk::Finished => true,
-        }
-    }
-
     inter_fns! {
+        fn at_row_start(&self) -> bool => match &self.walk { TileParserWalk::Active(w) => w.at_row_start(), TileParserWalk::Finished => true };
         pub(super) fn is_exhausted(&self) -> bool => match &self.walk { TileParserWalk::Active(w) => w.is_exhausted(), TileParserWalk::Finished => true };
         pub(super) fn suspend(self) -> TileParser<splot_core::symbol::SymbolDecoderState> => {
             let Ok(suspended) = self.map_walk::<_, core::convert::Infallible>(|w| Ok(w.suspend()));
@@ -375,8 +362,7 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
             let chroma = context.sequence.general.chroma_format_idc;
             let tile_rows = tile.mi_row_range().start as usize..(tile.mi_row_range().end as usize).min(context.params.mi_rows);
             let tile_cols = tile.mi_col_range().start as usize..(tile.mi_col_range().end as usize).min(context.params.mi_cols);
-            parse.coeff_ctx.reset_for_tile_chroma(tile_rows.clone(), tile_cols.clone(), chroma)
-                .map_err(|e| inter_tile_coeff_context_error(&e))?;
+            parse.coeff_ctx.reset_for_tile_chroma(tile_rows.clone(), tile_cols.clone(), chroma).map_err(|e| inter_tile_coeff_context_error(&e))?;
             let delta_q_state = DeltaQState::new(context.sequence, context.core)?;
             let segment_id_state = if let Some(seg) = context.core.segmentation_params.as_ref().filter(|s| s.segmentation_enabled) {
                 let prediction_rows = (seg.segmentation_update_map && seg.segmentation_temporal_update).then_some(context.params.sb_h4);
@@ -384,6 +370,7 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
             } else { TileSegmentIdState::disabled() };
             parse.mv_grid.reset_for_tile(tile_rows.clone(), tile_cols.clone(), context.params.sb_h4, grid_mode)
                 .map_err(|e| inter_tile_grid_error(&e, "inter parser MV grid"))?;
+            parse.filter_records.needs = context.params.filter_record_needs; parse.filter_records.clear();
             let walk = GeneralIntraMultiblockCursor::new(tile, tile_bytes, context.sequence, context.core, context.params.limits, core::mem::take(&mut parse.traversal))
                 .map_err(|e| map_inter_multiblock_error(GeneralIntraMultiblockError::<crate::DecodeError>::Setup(e), tile_offset))?;
             Ok(Self {
@@ -391,66 +378,59 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
                 delta_q_state, mv_grid: parse.mv_grid,
                 frame: FrameTileCtx::new(context.params.mi_cols, context.params.mi_rows, context.params.bit_depth, chroma)
                     .with_tile_bounds(tile_rows.start, tile_cols.start, tile_cols.end),
+                filter_records: parse.filter_records,
                 output: TileParserOutput { cdef_state, gdf_state, ccso_state, segment_id_state, traversal: crate::bitstream::tile_payload::TileTraversalStorage::default() },
                 parser_ordinal: 0, numbering: None, tile: tile.tile_num() as usize,
             })
         };
-        pub(super) fn fill_next_unit(&mut self, tile: &mut DecodeTileWorkUnit, context: &TileParseContext<'_>, recon_row: &mut ReconRow) -> Result<bool> => {
+        pub(super) fn fill_next_unit(&mut self, tile: &mut DecodeTileWorkUnit, context: &TileParseContext<'_>, recon_row: &mut ReconRow, mut sync_superblocks: Option<&mut Vec<ReconSuperblock>>) -> Result<bool> => {
             let tile_offset = tile.tile_byte_span().start;
             recon_row.ordinal = self.numbering.map_or(self.parser_ordinal, |n| n.ordinal(self.parser_ordinal));
             recon_row.tile = self.tile;
-            recon_row.intrabc_end = 0;
+            recon_row.superblock = None;
+            recon_row.has_intrabc = false;
             recon_row.precompute_error = None;
             self.parser_ordinal = self.parser_ordinal.saturating_add(1);
             recon_row.residual_planes.frame = self.frame;
-            recon_row.filter_records.needs = context.params.filter_record_needs;
-            let more = self.walk_leaves(tile, context, recon_row)?;
-            self.close_walk(more, tile_offset)?;
-            Ok(!more)
-        };
-        fn walk_leaves(&mut self, tile: &mut DecodeTileWorkUnit, context: &TileParseContext<'_>, row: &mut ReconRow) -> Result<bool> => {
-            let tile_offset = tile.tile_byte_span().start;
             let walk = self.walk.active_mut()?;
-            let sb_mask = walk.sb_mask();
             let mut block_context = super::BlockDecodeContext {
                 sink: super::InterLeafSink {
                     sequence: context.sequence, core: context.core, params: context.params, tile_offset,
                     coeff_ctx: &mut self.coeff_ctx, luma_tx_types: &mut self.luma_tx_types,
-                    residual_blocks: &mut row.residual_blocks, residual_arena: &mut row.residual_coeffs,
-                    mv_grid: &mut self.mv_grid, filter_records: &mut row.filter_records, slots: &mut row.slots, entries: &mut row.entries, sb_mask, sb_has_intrabc: false,
+                    residual_blocks: &mut recon_row.residual_blocks, residual_arena: &mut recon_row.residual_coeffs,
+                    mv_grid: &mut self.mv_grid, filter_records: &mut self.filter_records, slots: &mut recon_row.slots, entries: &mut recon_row.entries, sb_mask: walk.sb_mask(), sb_has_intrabc: false,
                 },
                 previous_segment_ids: context.previous_segment_ids,
                 gdf_state: &mut self.output.gdf_state, cdef_state: &mut self.output.cdef_state,
                 ccso_state: &mut self.output.ccso_state, delta_q_state: &mut self.delta_q_state,
                 segment_id_state: &mut self.output.segment_id_state,
                 #[cfg(feature = "block-evidence")] evidence_parent: None,
-                arena: &mut row.residual_planes,
+                arena: &mut recon_row.residual_planes,
             };
             let mut on_published = |_: DecodedLeafPublication, ()| {};
-            loop {
+            let more = loop {
                 block_context.sink.sb_has_intrabc = false;
                 let first = block_context.sink.entries.len();
                 let Some(origin) = walk.decode_next_superblock(tile, &mut block_context, &mut on_published)
-                    .map_err(|e| map_inter_multiblock_error(e, tile_offset))? else { return Ok(false); };
+                    .map_err(|e| map_inter_multiblock_error(e, tile_offset))? else { break false; };
                 if let Some(sb) = ReconSuperblock::new(origin, first..block_context.sink.entries.len(), walk.allow_extra_ibc_range(), walk.bru_mode() == crate::bitstream::tile_payload::BRU_INACTIVE) {
-                    row.superblocks.push(sb);
-                    if block_context.sink.sb_has_intrabc { row.intrabc_end = row.superblocks.len(); }
+                    if block_context.sink.sb_has_intrabc { recon_row.has_intrabc = true; }
+                    if let Some(sbs) = sync_superblocks.as_deref_mut() { sbs.push(sb); } else { recon_row.superblock = Some(sb); }
                 }
                 if let Some(modes) = &context.params.bru_modes { modes.set(origin[0], origin[1], walk.bru_mode()); }
-                if self.numbering.is_some() || walk.at_row_start() { return Ok(true); }
-            }
-        };
-        fn close_walk(&mut self, more: bool, tile_offset: ByteOffset) -> Result<()> => {
-            let walk = self.walk.active_mut()?;
+                if self.numbering.is_some() || walk.at_row_start() { break true; }
+            };
             if walk.window_violated() || self.mv_grid.window_violated() { return Err(invalid_inter_tile_scheduling_state()); }
-            if more { return Ok(()); }
-            let crate::bitstream::tile_payload::GeneralIntraPartitionTreeOutput { symbols, storage } = self.walk.finish()?.into_output();
-            self.output.traversal = storage;
-            finish_tile_symbols(symbols, tile_offset)
+            if !more {
+                let crate::bitstream::tile_payload::GeneralIntraPartitionTreeOutput { symbols, storage } = self.walk.finish()?.into_output();
+                self.output.traversal = storage;
+                finish_tile_symbols(symbols, tile_offset)?;
+            }
+            Ok(!more)
         };
         fn into_output(self) -> (TileParserOutput, TileParseState) => (
             self.output,
-            TileParseState { mv_grid: self.mv_grid, coeff_ctx: self.coeff_ctx, luma_tx_types: self.luma_tx_types, traversal: crate::bitstream::tile_payload::TileTraversalStorage::default(), spent_filters: None },
+            TileParseState { mv_grid: self.mv_grid, coeff_ctx: self.coeff_ctx, luma_tx_types: self.luma_tx_types, filter_records: self.filter_records, traversal: crate::bitstream::tile_payload::TileTraversalStorage::default(), spent_filters: None },
         );
         #[expect(clippy::too_many_arguments)]
         pub(super) fn scheduled(
@@ -475,9 +455,10 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
         };
         pub(super) fn parse_scheduled_unit(&mut self, tile: &mut DecodeTileWorkUnit, context: &TileParseContext<'_>, parse_progress: &ParseProgress) -> Result<bool> => {
             let mut row = parse_progress.take_row_buffers();
-            let last = self.fill_next_unit(tile, context, &mut row)?;
+            let last = self.fill_next_unit(tile, context, &mut row, None)?;
+            if self.at_row_start() && !self.filter_records.is_empty() { self.filter_records.publish_into(&mut parse_progress.publication.lock().records); }
             if last && self.numbering.is_some_and(|n| n.trailing.is_none()) {
-                if !row.superblocks.is_empty() { return Err(invalid_inter_tile_scheduling_state()); }
+                if row.superblock.is_some() { return Err(invalid_inter_tile_scheduling_state()); }
                 parse_progress.return_row_buffers(row);
             } else { parse_progress.publish_row(row)?; }
             Ok(last)
@@ -485,6 +466,7 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
         pub(super) fn finish_scheduled(self, parse_progress: &ParseProgress) -> Result<ParsedTile> => {
             if !matches!(self.walk, TileParserWalk::Finished) { return Err(invalid_inter_tile_scheduling_state()); }
             parse_progress.geometry().ok_or_else(invalid_inter_tile_scheduling_state)?;
+            debug_assert!(self.filter_records.is_empty());
             let unit_count = self.parser_ordinal;
             let (output, state) = self.into_output();
             if let Some(mut pool) = parse_progress.parse_states() { pool.states.push(state); }
@@ -504,15 +486,16 @@ impl TileResolveState {
         };
         fn resolve_unit(
             &mut self, grid: &mut NeighbourMvGrid, (sequence, core, params): (&SequenceHeader, &FrameHeaderCore, &TileWalkParams),
-            temporal_context: &TemporalMvView<'_>, local_ibc_end: usize, row: &mut ReconRow, tile_offset: ByteOffset,
+            temporal_context: &TemporalMvView<'_>, sync_superblocks: &[ReconSuperblock], row: &mut ReconRow, tile_offset: ByteOffset,
         ) -> Result<()> => {
-            if row.superblocks.is_empty() { return Ok(()); }
+            let superblocks = if sync_superblocks.is_empty() { row.superblock.as_slice() } else { sync_superblocks };
+            if superblocks.is_empty() { return Ok(()); }
             if core.frame_is_intra == Some(true) && !params.allow_intrabc && row.slots.is_empty() {
-                if row.superblocks.iter().any(|sb| row.entries.get(sb.entries.clone()).is_none()) { return Err(invalid_inter_tile_scheduling_state()); }
+                if superblocks.iter().any(|sb| row.entries.get(sb.entries.clone()).is_none()) { return Err(invalid_inter_tile_scheduling_state()); }
                 grid.resolve_new_intra_leaves();
             } else {
-                let ibc_local = if local_ibc_end > 0 { self.ibc_local.ensure_active()? } else { None };
-                resolve_parsed_leaves(row, local_ibc_end, &mut MvResolutionState {
+                let ibc_local = if params.allow_local_intrabc { self.ibc_local.ensure_active()? } else { None };
+                resolve_parsed_leaves(superblocks, &mut row.entries, &mut row.slots, row.has_intrabc, &mut MvResolutionState {
                     #[cfg(feature = "block-evidence")]
                     evidence: params.block_evidence.as_ref().and_then(|e| e.tile(row.tile)).filter(|e| e.wants_blocks()),
                     grid, ref_mv_bank: &mut self.ref_mv_bank, warp_param_bank: &mut self.warp_param_bank,
@@ -576,19 +559,18 @@ impl ReconRow {
 
     inter_fns! {
         pub(super) fn replay_flags(&mut self, grid: &mut NeighbourMvGrid, frame_precision: u8) -> Result<()> => {
-            for sb in &self.superblocks {
-                let entries = self.entries.get(sb.entries.clone()).ok_or_else(invalid_inter_tile_scheduling_state)?;
-                for entry in entries {
-                    let Some((r, c, n4w, n4h)) = entry.publication.luma_tree_block(sb.origin) else { continue; };
-                    let (syntax, stored) = match entry.slot_mut(&mut self.slots) {
-                        Some(LeafSlot::PendingInter(cmd)) => (cmd.syntax.flag_syntax(cmd.block.ref_frame0), Some(&mut cmd.leaf)),
-                        Some(LeafSlot::PendingIntrabc(b)) => (non_inter_flag_syntax(Some((b.residual.is_none(), b.info.morph_pred())), frame_precision), None),
-                        None if matches!(entry.state, EntryState::Intra(_)) => (non_inter_flag_syntax(None, frame_precision), None),
-                        _ => continue,
-                    };
-                    let leaf = grid.record_flags(r, c, n4w, n4h, syntax);
-                    if let Some(stored) = stored { *stored = leaf; }
-                }
+            let Some(sb) = &self.superblock else { return Ok(()); };
+            let entries = self.entries.get(sb.entries.clone()).ok_or_else(invalid_inter_tile_scheduling_state)?;
+            for entry in entries {
+                let Some((r, c, n4w, n4h)) = entry.publication.luma_tree_block(sb.origin) else { continue; };
+                let (syntax, stored) = match entry.slot_mut(&mut self.slots) {
+                    Some(LeafSlot::PendingInter(cmd)) => (cmd.syntax.flag_syntax(cmd.block.ref_frame0), Some(&mut cmd.leaf)),
+                    Some(LeafSlot::PendingIntrabc(b)) => (non_inter_flag_syntax(Some((b.residual.is_none(), b.info.morph_pred())), frame_precision), None),
+                    None if matches!(entry.state, EntryState::Intra(_)) => (non_inter_flag_syntax(None, frame_precision), None),
+                    _ => continue,
+                };
+                let leaf = grid.record_flags(r, c, n4w, n4h, syntax);
+                if let Some(stored) = stored { *stored = leaf; }
             }
             Ok(())
         };
@@ -797,20 +779,9 @@ inter_fns! {
         filters.append(tile_filters);
         Ok(())
     };
-    fn inter_tile_coeff_context_error(error: &TileCoeffStateError) -> crate::DecodeError => match error {
-        TileCoeffStateError::Allocation(_) => inter_allocation!("inter coefficient context state"),
-        _ => DecodeHeaderStateError::InvalidInterTileConstructionState.into(),
-    };
-    fn inter_tile_segment_id_error(error: &TileSegmentIdStateError) -> crate::DecodeError => match error {
-        TileSegmentIdStateError::Allocation { .. } => inter_allocation!("inter segment id state"),
-        TileSegmentIdStateError::EmptyDimensions { .. } | TileSegmentIdStateError::ArithmeticOverflow { .. } =>
-            DecodeHeaderStateError::InvalidInterTileConstructionState.into(),
-    };
-    fn inter_tile_block_decoded_error(error: &TileBlockDecodedStateError) -> crate::DecodeError => match error {
-        TileBlockDecodedStateError::InvalidPlanes { .. } | TileBlockDecodedStateError::EmptySuperblock
-        | TileBlockDecodedStateError::InvalidSubsampling { .. } | TileBlockDecodedStateError::Overflow =>
-            DecodeHeaderStateError::InvalidInterTileConstructionState.into(),
-    };
+    fn inter_tile_coeff_context_error(e: &TileCoeffStateError) -> crate::DecodeError => if matches!(e, TileCoeffStateError::Allocation(_)) { inter_allocation!("inter coefficient context state") } else { DecodeHeaderStateError::InvalidInterTileConstructionState.into() };
+    fn inter_tile_segment_id_error(e: &TileSegmentIdStateError) -> crate::DecodeError => if matches!(e, TileSegmentIdStateError::Allocation { .. }) { inter_allocation!("inter segment id state") } else { DecodeHeaderStateError::InvalidInterTileConstructionState.into() };
+    fn inter_tile_block_decoded_error(_: &TileBlockDecodedStateError) -> crate::DecodeError => DecodeHeaderStateError::InvalidInterTileConstructionState.into();
     fn inter_tile_grid_error(error: &TileGridConstructionError, allocation_context: &'static str) -> crate::DecodeError => match error {
         TileGridConstructionError::Allocation => splot_recon::ReconError::WorkspaceAllocationFailed { plane: PlaneId::Y, context: allocation_context }.into(),
         TileGridConstructionError::EmptyDimensions | TileGridConstructionError::ReversedDimensions | TileGridConstructionError::AreaOverflow =>
@@ -829,54 +800,49 @@ inter_fns! {
     };
     fn precompute_recon_row[T: ReconSample](
         backend: splot_core::simd::SimdBackend, ready: &mut ScheduledRow<T>, tile_offset: ByteOffset,
-        scratch: &mut deferred_recon::InterReconScratch<T>, block_decoded: &TileBlockDecodedState,
-        temporal: &TemporalMvContext, context: &TileDecodeContext<'_, T>,
+        (scratch, motion_blocks): (&mut deferred_recon::InterReconScratch<T>, &mut Vec<TemporalMotionBlock>),
+        block_decoded: &TileBlockDecodedState, temporal: &TemporalMvContext, context: &TileDecodeContext<'_, T>,
     ) => {
         let Some(rect) = ready.surface.as_mut() else { return; };
-        let row = &mut ready.row;
+        let ReconRow { superblock, residual_coeffs, entries, slots, residual_blocks, precompute_error, .. } = &mut ready.row;
+        let Some(superblock) = superblock.as_mut() else { return; };
         let surface = &mut CurrentFrameSurface::OwnedRect(rect);
         let info = surface.info();
         let shared = context.recon(tile_offset, temporal);
         let TileWalkParams { sb_h4, record_motion, .. } = *context.params;
-        'superblocks: for superblock in &mut row.superblocks {
-            let entry_start = superblock.entries.start;
-            let Some(entries) = row.entries.get_mut(superblock.entries.clone()) else { break; };
-            let mut skipped_any = false;
-            for (offset, entry) in entries.iter_mut().enumerate() {
-                let Some((resolved, placement)) = entry.inter(&row.slots) else {
-                    if record_motion
-                        && let Some(clear) = entry.temporal_clear_record(superblock.origin)
-                    {
-                        row.temporal.push(clear);
-                    }
-                    skipped_any = true;
-                    continue;
-                };
-                let command = &deferred_recon::InterReconCommand::from_resolved(resolved, placement, entry.publication.tree_block(superblock.origin));
-                let placed = &command.placed;
-                let safe = !placed.block.reads_current_frame()
-                    && (!skipped_any || (placed.luma_w() >= 8 && placed.luma_h() >= 8
-                        && [placed.chroma_luma_x(), placed.chroma_luma_y(), placed.chroma_luma_w(), placed.chroma_luma_h()]
-                            == [placed.luma_x(), placed.luma_y(), placed.luma_w(), placed.luma_h()]));
-                debug_assert!(!safe || command.prepass_write_is_contained(superblock.origin, sb_h4, info, &row.residual_blocks), "a superblock's leaves write only inside it");
-                let start = row.temporal.len();
-                let result = if safe {
-                    ready.surface_written = true;
-                    entry.state = EntryState::Spent;
-                    scratch.reconstruct(backend, command, surface, block_decoded, record_motion.then_some(&mut row.temporal), &row.residual_blocks, &row.residual_coeffs, &shared)
-                } else {
-                    skipped_any = true;
-                    if !record_motion { continue; }
-                    scratch.predict(backend, command, surface, None, Some(&mut row.temporal), &shared)
-                };
-                if let Err(error) = result {
-                    row.temporal.truncate(start);
-                    row.precompute_error.get_or_insert((entry_start + offset, error));
-                    break 'superblocks;
-                }
+        let entry_start = superblock.entries.start;
+        let Some(entries) = entries.get_mut(superblock.entries.clone()) else { return; };
+        let mut skipped_any = false;
+        for (offset, entry) in entries.iter_mut().enumerate() {
+            let Some((resolved, placement)) = entry.inter(slots) else {
+                if record_motion && let Some(clear) = entry.temporal_clear_record(superblock.origin) { motion_blocks.push(clear); }
+                skipped_any = true;
+                continue;
+            };
+            let command = &deferred_recon::InterReconCommand::from_resolved(resolved, placement, entry.publication.tree_block(superblock.origin));
+            let placed = &command.placed.geom;
+            let safe = !command.placed.block.reads_current_frame()
+                && (!skipped_any || (placed.luma_w() >= 8 && placed.luma_h() >= 8
+                    && [placed.chroma_luma_x(), placed.chroma_luma_y(), placed.chroma_luma_w(), placed.chroma_luma_h()]
+                        == [placed.luma_x(), placed.luma_y(), placed.luma_w(), placed.luma_h()]));
+            debug_assert!(!safe || command.prepass_write_is_contained(superblock.origin, sb_h4, info, residual_blocks), "a superblock's leaves write only inside it");
+            let start = motion_blocks.len();
+            let result = if safe {
+                ready.surface_written = true;
+                entry.state = EntryState::Spent;
+                scratch.reconstruct(backend, command, surface, block_decoded, record_motion.then_some(&mut *motion_blocks), residual_blocks, residual_coeffs, &shared)
+            } else {
+                skipped_any = true;
+                if !record_motion { continue; }
+                scratch.predict(backend, command, surface, None, Some(&mut *motion_blocks), &shared)
+            };
+            if let Err(error) = result {
+                motion_blocks.truncate(start);
+                precompute_error.get_or_insert((entry_start + offset, error));
+                break;
             }
-            if !skipped_any { superblock.entries.end = entry_start; }
         }
+        if !skipped_any { superblock.entries.end = entry_start; }
     };
     pub(super) fn tile_filter_states(
         (cdef, gdf, ccso): (&CdefState, &GdfState, &CcsoState), tile: &DecodeTileWorkUnit, spent: Option<TileFilters>,
@@ -974,23 +940,19 @@ inter_fns! {
             references.wait()?;
             let temporal_view = temporal_context.view();
             let shared = context.recon(tile_offset, temporal_context);
-            let (row, ordered) = (&mut scratch.row_buffers, &mut scratch.ordered);
+            let (row, superblocks, temporal, ordered) = (&mut scratch.row_buffers, &mut scratch.superblocks, &mut scratch.temporal, &mut scratch.ordered);
+            superblocks.clear(); temporal.clear();
             ordered.with_installed(|scratch| {
                 let (mut parsed, mut reached_last) = (0, false);
                 while !reached_last && parsed < unit_count {
-                    reached_last = parser.fill_next_unit(tile, &parse, row)?;
-                    let local_ibc_end = if params.allow_local_intrabc { row.superblocks.len() } else { 0 };
-                    resolve.resolve_unit(&mut parser.mv_grid, (sequence, core, params), &temporal_view, local_ibc_end, row, tile_offset)?;
+                    reached_last = parser.fill_next_unit(tile, &parse, row, Some(superblocks))?;
+                    resolve.resolve_unit(&mut parser.mv_grid, (sequence, core, params), &temporal_view, superblocks, row, tile_offset)?;
                     #[cfg(test)]
-                    if reached_last || parser.at_row_start() {
-                        crate::prediction::inter::find_mv_stack::neighbour_state_tests::observe_resolved_unit(&parser.mv_grid);
-                    }
-                    row.filter_records.publish_into(frame_filter_records);
-                    pixel_commit::replay_recon_row(backend, row, &mut parsed, &mut decoded_any, params.record_motion, scratch, Some(&mut workspace), &mut block_decoded, &shared)?;
-                    if params.record_motion {
-                        motion_field.record_blocks(&row.temporal);
-                        row.temporal.clear();
-                    }
+                    if parser.at_row_start() { crate::prediction::inter::find_mv_stack::neighbour_state_tests::observe_resolved_unit(&parser.mv_grid); }
+                    if !parser.filter_records.is_empty() { parser.filter_records.publish_into(frame_filter_records); }
+                    pixel_commit::replay_recon_row(backend, row, superblocks, temporal, &mut parsed, &mut decoded_any, params.record_motion, scratch, Some(&mut workspace), &mut block_decoded, &shared)?;
+                    superblocks.clear();
+                    if params.record_motion { motion_field.record_blocks(temporal); temporal.clear(); }
                 }
                 if !reached_last { return Err(invalid_inter_tile_scheduling_state()); }
                 Ok(())

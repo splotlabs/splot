@@ -39,8 +39,8 @@ use super::read_mv::{
 use super::{
     BawpSyntax, InterBlock, InterIntraPrediction, InterReferenceState, InterResidual,
     InterResidualBlock, MotionFieldHandle, MotionFieldLayout, MotionVector, PlacedInterBlock,
-    ReferenceMetadata, SINGLE_MODE_GLOBALMV, SINGLE_MODE_NEARMV, SINGLE_MODE_NEWMV, SPEC_MODE_INFO,
-    SegmentIdMapHandle, mc,
+    PlacedInterGeometry, PlacedInterRef, ReferenceMetadata, SINGLE_MODE_GLOBALMV,
+    SINGLE_MODE_NEARMV, SINGLE_MODE_NEWMV, SPEC_MODE_INFO, SegmentIdMapHandle, mc,
 };
 use crate::bitstream::tile_payload::{
     BlockSize, BlockSymbolTraceReadError, CoeffContextReset, DecodeBlockFrontier,
@@ -603,6 +603,11 @@ inter_fns! {
         }
         !has_past || !has_future
     };
+    fn push_leaf_slot(slots: &mut Vec<tile::LeafSlot>, slot: tile::LeafSlot) -> Result<u32> => {
+        if slots.len() == slots.capacity() { slots.try_reserve(32usize.saturating_sub(slots.len()).max(1)).map_err(|_| inter_allocation!("inter leaf slots"))?; }
+        let index = u32::try_from(slots.len()).map_err(|_| DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
+        slots.push(slot); Ok(index)
+    };
     fn store_leaf(sink: &mut InterLeafSink<'_>, frontier: &DecodeBlockFrontier, state: EntryState) =>
         sink.entries.push(tile::ReconRowEntry::new(DecodedLeafPublication::from_frontier(frontier, sink.sb_mask), state));
     fn decode_block(
@@ -674,12 +679,11 @@ inter_fns! {
                 mv_grid.record_flags(mi_row, mi_col, n4w, n4h, non_inter_flag_syntax(Some((intrabc_skip, info.morph_pred())), params.frame_mv_precision()));
                 *sb_has_intrabc = true;
                 *leaf_mode = GeneralIntraLeafMode::no_luma_mode().mark_intrabc();
-                let index = slots.len() as u32;
-                slots.push(tile::LeafSlot::PendingIntrabc(PendingIntrabcBlock {
+                let index = push_leaf_slot(slots, tile::LeafSlot::PendingIntrabc(PendingIntrabcBlock {
                     frontier: *frontier, info, residual, segment_id, qindex: block_qindex,
                     luma_use_tcq: params.luma_use_tcq, bit_depth: params.bit_depth,
                     subsampling: block_chroma_subsampling(sequence.general.chroma_format_idc), avail_up, avail_left,
-                }));
+                }))?;
                 store_leaf(sink, frontier, EntryState::Intrabc(index));
                 return Ok(());
             }
@@ -839,10 +843,9 @@ inter_fns! {
         };
         filter_records.record_inter_leaf(frontier, residual.as_ref(), sub_pu_size, block_qindex, segment_lossless.unwrap_or(false), sequence.general.chroma_format_idc, residual_blocks)?;
         let leaf = mv_grid.record_flags(frontier.r, frontier.c, n4w, n4h, syntax.flag_syntax(block.ref_frame0));
-        let index = slots.len() as u32;
-        slots.push(tile::LeafSlot::PendingInter(deferred_recon::PendingInterBlock {
+        let index = push_leaf_slot(slots, tile::LeafSlot::PendingInter(deferred_recon::PendingInterBlock {
             block, syntax, leaf, residual, segment_id, qindex: block_qindex,
-        }));
+        }))?;
         let start = (work_unit.mi_row_range().start as usize, work_unit.mi_col_range().start as usize);
         let placement = prediction::InterPlacement::new(frontier, start, sequence.general.chroma_format_idc != ChromaFormatIdc::Monochrome);
         store_leaf(sink, frontier, EntryState::Inter(index, placement));

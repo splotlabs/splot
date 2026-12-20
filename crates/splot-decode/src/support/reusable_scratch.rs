@@ -3,78 +3,71 @@
 
 //! Re-entrancy-safe access to thread-local reusable scratch storage.
 
-use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::thread::LocalKey;
 
-pub(crate) trait PooledVec: Any + Send {
-    fn is_empty_capacity(&self) -> bool;
+use crate::bitstream::tile_payload::intra_joint_modes::{CollocatedLuma, IntraFacts, LumaPalette};
+use crate::prediction::inter::find_mv_stack::{LeafRecord, StoredTemporalCell};
+
+pub(crate) trait PooledSlot: Sized + 'static {
+    fn with_pool<R>(f: impl FnOnce(&mut Vec<Vec<Self>>) -> R) -> Option<R>;
 }
-impl<T: Send + 'static> PooledVec for Vec<T> {
-    fn is_empty_capacity(&self) -> bool {
-        self.capacity() == 0
-    }
+
+macro_rules! pooled_slots {
+    ($($ty:ty),* $(,)?) => {$(
+        impl PooledSlot for $ty {
+            fn with_pool<R>(f: impl FnOnce(&mut Vec<Vec<Self>>) -> R) -> Option<R> {
+                thread_local! { static POOL: Cell<Vec<Vec<$ty>>> = const { Cell::new(Vec::new()) }; }
+                POOL.try_with(|slots| {
+                    let mut vecs = slots.take();
+                    let out = f(&mut vecs);
+                    slots.set(vecs);
+                    out
+                }).ok()
+            }
+        }
+    )*};
 }
-pub(crate) type ReusableVecs = Vec<Box<dyn PooledVec>>;
-thread_local! {
-    static POOLED_VECS: RefCell<ReusableVecs> = const { RefCell::new(Vec::new()) };
-}
-pub(crate) fn take_pooled_vec<T: Send + 'static>(cells: usize) -> Vec<T> {
-    POOLED_VECS
-        .try_with(|slots| {
-            slots
-                .borrow_mut()
-                .iter_mut()
-                .filter_map(|slot| (slot.as_mut() as &mut dyn Any).downcast_mut::<Vec<T>>())
-                .filter(|spare| spare.capacity() > 0)
-                .min_by_key(|spare| match spare.capacity() {
-                    c if c >= cells && c / 2 <= cells => (0, c),
-                    c if c < cells => (1, usize::MAX - c),
-                    c => (2, c),
-                })
-                .map(core::mem::take)
-                .unwrap_or_default()
+
+pooled_slots!(
+    u8,
+    u32,
+    [i32; 2],
+    [i32; 6],
+    StoredTemporalCell,
+    IntraFacts,
+    LumaPalette,
+    CollocatedLuma,
+    LeafRecord
+);
+
+fn pick_nearest<T>(slots: &mut Vec<Vec<T>>, cells: usize) -> Vec<T> {
+    let Some(idx) = slots
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, spare)| match spare.capacity() {
+            c if c >= cells && c / 2 <= cells => (0, c),
+            c if c < cells => (1, usize::MAX - c),
+            c => (2, c),
         })
-        .unwrap_or_default()
+        .map(|(idx, _)| idx)
+    else {
+        return Vec::new();
+    };
+    slots.swap_remove(idx)
 }
-pub(crate) fn recycle_pooled_vec<T: Send + 'static>(mut cells: Vec<T>) {
-    if cells.capacity() == 0 {
-        return;
-    }
-    cells.clear();
-    let _ = POOLED_VECS.try_with(|slots| recycle_reusable_vec(slots, &mut cells));
+
+pub(crate) fn take_pooled_vec<T: PooledSlot>(cells: usize) -> Vec<T> {
+    T::with_pool(|slots| pick_nearest(slots, cells)).unwrap_or_default()
 }
-pub(crate) fn take_reusable_vec<T: Send + 'static>(cell: &RefCell<ReusableVecs>) -> Vec<T> {
-    let mut samples = Vec::new();
-    if let Some(cached) = cell.borrow_mut().iter_mut().find_map(|slot| {
-        (slot.as_mut() as &mut dyn Any)
-            .downcast_mut::<Vec<T>>()
-            .filter(|s| s.capacity() > 0)
-    }) {
-        std::mem::swap(&mut samples, cached);
-    }
-    samples
-}
-pub(crate) fn recycle_reusable_vec<T: Send + 'static>(
-    cell: &RefCell<ReusableVecs>,
-    samples: &mut Vec<T>,
-) {
-    if samples.capacity() == 0 {
-        return;
-    }
-    let mut slots = cell.borrow_mut();
-    if let Some(cached) = slots.iter_mut().find_map(|slot| {
-        (slot.as_mut() as &mut dyn Any)
-            .downcast_mut::<Vec<T>>()
-            .filter(|s| s.capacity() == 0)
-    }) {
-        std::mem::swap(samples, cached);
-    } else if let Some(slot) = slots.iter_mut().find(|slot| slot.is_empty_capacity()) {
-        *slot = Box::new(std::mem::take(samples));
-    } else {
-        slots.push(Box::new(std::mem::take(samples)));
+
+pub(crate) fn recycle_pooled_vec<T: PooledSlot>(mut cells: Vec<T>) {
+    if cells.capacity() != 0 {
+        cells.clear();
+        let _ = T::with_pool(|slots| slots.push(cells));
     }
 }
+
 #[inline]
 pub(crate) fn with_reusable_scratch<T: Default, R>(
     scratch: &'static LocalKey<RefCell<T>>,
@@ -93,9 +86,9 @@ mod tests {
     use super::{recycle_pooled_vec, take_pooled_vec};
     fn spare_capacity(spares: &[usize], cells: usize) -> usize {
         for &capacity in spares {
-            recycle_pooled_vec(Vec::<u16>::with_capacity(capacity));
+            recycle_pooled_vec(Vec::<u8>::with_capacity(capacity));
         }
-        take_pooled_vec::<u16>(cells).capacity()
+        take_pooled_vec::<u8>(cells).capacity()
     }
     #[test]
     fn a_spare_more_than_twice_the_request_is_taken_last() {
@@ -110,19 +103,16 @@ mod tests {
         assert_eq!(pick(&[1000, 100], 600), 1000);
     }
     #[test]
-    fn drained_tombstone_slots_are_reclaimed_by_other_types() {
-        let reused_capacity = std::thread::spawn(|| {
-            for _ in 0..64 {
-                recycle_pooled_vec(Vec::<u16>::with_capacity(64));
-            }
-            for _ in 0..64 {
-                assert!(take_pooled_vec::<u16>(64).capacity() >= 64);
-            }
+    fn typed_pools_isolate_types_and_reuse_drained_slots() {
+        let ok = std::thread::spawn(|| {
+            (0..64).for_each(|_| recycle_pooled_vec(Vec::<u8>::with_capacity(64)));
+            assert_eq!(take_pooled_vec::<u32>(64).capacity(), 0);
+            (0..64).for_each(|_| assert!(take_pooled_vec::<u8>(64).capacity() >= 64));
+            assert_eq!(take_pooled_vec::<u8>(64).capacity(), 0);
+            assert_eq!(spare_capacity(&[96], 64), 96);
             recycle_pooled_vec(Vec::<u32>::with_capacity(128));
-            take_pooled_vec::<u32>(128).capacity()
-        })
-        .join()
-        .unwrap_or(0);
-        assert_eq!(reused_capacity, 128);
+            take_pooled_vec::<u32>(128).capacity() == 128
+        });
+        assert!(ok.join().unwrap_or(false));
     }
 }

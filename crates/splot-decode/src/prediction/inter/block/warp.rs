@@ -31,20 +31,6 @@ pub const WEDGE_ANGLE_DIST_TO_INDEX: [[i8; 4]; 20] = [
     [-1, 65, 66, 67],
 ];
 
-#[derive(Clone, Copy)]
-enum WarpDeltaParam {
-    Two,
-    Three,
-    Four,
-    Five,
-}
-
-impl WarpDeltaParam {
-    inter_fns! {
-        const fn index_type(self) -> usize => match self { Self::Two | Self::Five => 0, Self::Three | Self::Four => 1 };
-    }
-}
-
 inter_structs! {
     pub(super) struct ExtendWarpContext { pub(super) delta: (i32, i32), pub(super) global_warp_params: [i32; 6] }
     pub(super) struct ParsedWarpSyntax {
@@ -204,15 +190,13 @@ inter_fns! {
     };
     pub(super) fn read_warpmv_delta_syntax(cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, mv_config: MvReadConfig, tile_offset: ByteOffset) -> Result<ParsedWarpSyntax> => {
         let ref_warp_idx = read_warp_ref_idx(cdfs, symbols, MAX_WARP_REF_CANDIDATES, tile_offset)?;
-        let with_mvd = ref_warp_idx < 2 && read_warpmv_with_mvd_flag(cdfs, symbols, tile_offset)?;
+        let with_mvd = ref_warp_idx < 2 && read_sym(cdfs, symbols, TileCdfSelector::WarpWithMvd, tile_offset)? != 0;
         let mvd = if with_mvd {
             let mag = read_newmv_block_mvd_magnitude(cdfs, symbols, tile_offset, mv_config)?;
             Some(apply_inter_mvd_signs(mag, symbols, tile_offset, mv_config, false, 1)?)
         } else { None };
         Ok(ParsedWarpSyntax { source: WarpModelSource::Candidate, ref_mv_idx: 0, ref_warp_idx, mvd, precision: BlockPrecisionRecord::most_probable(mv_config.precision()) })
     };
-    fn read_warpmv_with_mvd_flag(cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, tile_offset: ByteOffset) -> Result<bool> =>
-        Ok(read_sym(cdfs, symbols, TileCdfSelector::WarpWithMvd, tile_offset)? != 0);
     fn read_warp_ref_idx(cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, max_num_warp_candidates: usize, tile_offset: ByteOffset) -> Result<usize> => {
         if max_num_warp_candidates <= 1 { return Ok(0); }
         let mut idx = 0usize;
@@ -256,11 +240,11 @@ inter_fns! {
         if !six_param && ref_warp_idx != 0 { return Ok(WarpDeltaSyntax { deltas: None, six_param }); }
         let high = read_sym(cdfs, symbols, TileCdfSelector::WarpPrecision { block_size: b_size }, tile_offset)? != 0;
         let mut deltas = [0i32; 4];
-        deltas[0] = read_warp_delta_param(cdfs, symbols, WarpDeltaParam::Two, high, tile_offset)?;
-        deltas[1] = read_warp_delta_param(cdfs, symbols, WarpDeltaParam::Three, high, tile_offset)?;
+        deltas[0] = read_warp_delta_param(cdfs, symbols, 0, high, tile_offset)?;
+        deltas[1] = read_warp_delta_param(cdfs, symbols, 1, high, tile_offset)?;
         if six_param {
-            deltas[2] = read_warp_delta_param(cdfs, symbols, WarpDeltaParam::Four, high, tile_offset)?;
-            deltas[3] = read_warp_delta_param(cdfs, symbols, WarpDeltaParam::Five, high, tile_offset)?;
+            deltas[2] = read_warp_delta_param(cdfs, symbols, 1, high, tile_offset)?;
+            deltas[3] = read_warp_delta_param(cdfs, symbols, 0, high, tile_offset)?;
         }
         Ok(WarpDeltaSyntax { deltas: Some(deltas), six_param })
     };
@@ -281,8 +265,7 @@ inter_fns! {
         set_warp_translation(&mut params, mv, block_ctx.mi_row, block_ctx.mi_col, block_ctx.bw4, block_ctx.bh4)?;
         Ok(params)
     };
-    fn read_warp_delta_param(cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, param: WarpDeltaParam, high_precision: bool, tile_offset: ByteOffset) -> Result<i32> => {
-        let index_type = param.index_type();
+    fn read_warp_delta_param(cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, index_type: usize, high_precision: bool, tile_offset: ByteOffset) -> Result<i32> => {
         let mut value = read_sym(cdfs, symbols, TileCdfSelector::WarpDeltaParamLow { index_type }, tile_offset)?;
         if high_precision && value == WARP_DELTA_NUM_SYMBOLS_LOW - 1 {
             let high = read_sym(cdfs, symbols, TileCdfSelector::WarpDeltaParamHigh { index_type }, tile_offset)?;

@@ -202,7 +202,9 @@ impl TemporalMotionField {
             Self::new_with_metadata_in(mi_rows, mi_cols, is_inter, frame_size, hints, None)
         };
         pub(crate) fn new_with_metadata_in(mi_rows: usize, mi_cols: usize, is_inter: bool, frame_size: (usize, usize), hints: &[Option<u32>], cell_pool: Option<Arc<TemporalCellPool>>) -> Option<Self> => {
-            let (width8, height8, cells) = allocate_temporal_grid(mi_rows, mi_cols, STORED_EMPTY, cell_pool.as_deref())?;
+            let (width8, height8, cells) = allocate_temporal_grid(mi_rows, mi_cols, STORED_EMPTY, |cells| {
+                cell_pool.as_deref().and_then(|p| p.lock().pop()).unwrap_or_else(|| crate::support::reusable_scratch::take_pooled_vec(cells))
+            })?;
             let mut f = Self::empty();
             (f.width8, f.height8, f.storage, f.is_inter, f.frame_size, f.cell_pool) = (width8, height8, TemporalMotionStorage::Contiguous(cells), is_inter, Some(frame_size), cell_pool);
             f.ref_order_hints.extend_within(hints.iter().copied());
@@ -273,7 +275,7 @@ impl TemporalMotionField {
     #[cfg(test)]
     pub fn new(mi_rows: usize, mi_cols: usize) -> Option<Self> {
         let (width8, height8, cells) =
-            allocate_temporal_grid(mi_rows, mi_cols, STORED_EMPTY, None)?;
+            allocate_temporal_grid(mi_rows, mi_cols, STORED_EMPTY, |_| Vec::new())?;
         let mut f = Self::empty();
         f.width8 = width8;
         f.height8 = height8;
@@ -487,7 +489,7 @@ impl ProjectedTemporalMotionField {
             mi_rows,
             mi_cols,
             ProjectedTemporalMotionCell::default(),
-            None,
+            |_| Vec::new(),
         )?;
         Some(Self {
             width8,
@@ -870,10 +872,10 @@ impl TemporalMotionRows for TemporalMotionField {
 }
 
 fms_fns! {
-    fn allocate_temporal_grid[T: Clone + Send + 'static](mi_rows: usize, mi_cols: usize, fill: T, pool: Option<&parking_lot::Mutex<Vec<Vec<T>>>>) -> Option<(usize, usize, Vec<T>)> => {
+    fn allocate_temporal_grid[T: Clone](mi_rows: usize, mi_cols: usize, fill: T, take: impl FnOnce(usize) -> Vec<T>) -> Option<(usize, usize, Vec<T>)> => {
         let (w8, h8) = (mi_cols.div_ceil(2), mi_rows.div_ceil(2));
         let cells = w8.checked_mul(h8)?;
-        let mut grid = match pool { Some(p) => p.lock().pop().unwrap_or_default(), None => crate::support::reusable_scratch::take_pooled_vec(cells) };
+        let mut grid = take(cells);
         grid.try_reserve_exact(cells).ok()?;
         grid.resize(cells, fill);
         Some((w8, h8, grid))
