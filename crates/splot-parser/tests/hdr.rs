@@ -58,7 +58,9 @@ fn source_group_override_and_reset() {
         let Effective(d) = hdr.mastering_display else {
             panic!("{hdr:?}")
         };
-        assert_eq!((c.value.max_cll, c.value.max_fall), expected);
+        assert_eq!(c.light_bounds(), [Some(expected.0), Some(expected.1)]);
+        assert_eq!(d.luminance_codes(), [Some(50), Some(10_000_000)]);
+        assert_eq!(d.chromaticities()[3], [Some(15635), Some(16450)]);
         assert_eq!(
             (c.origin.offset.get(), c.origin.size, c.origin.group_index),
             (1038, 54, Some(index))
@@ -216,4 +218,36 @@ fn global_projection_suffix_and_temporal_dependency() {
     observe(&mut p, &stream[2], 2000);
     assert_eq!(higher(&p), Absent);
     assert_eq!(query(&p, 0).content_light, base);
+}
+
+#[test]
+fn unspecified_fields_are_independent_and_retain_raw_codes() {
+    let mut units = stream();
+    let mut display = vec![28, 0x20, 0x21, 2];
+    for v in [4u16, 42000, 37000, 42001, 5, 5, 37001, 0] {
+        display.extend(v.to_be_bytes());
+    }
+    display.extend(49_999u32.to_be_bytes());
+    display.extend(1u32.to_be_bytes());
+    display.push(0x80);
+    units[0].insert(4, display);
+    units[0].insert(5, vec![8, 0x20, 0x21, 1, 0, 0, 1, 144, 0x80]);
+    let mut p = Parser::with_hdr_metadata();
+    observe(&mut p, &units[0], 0);
+    let hdr = query(&p, 0);
+    let (Effective(c), Effective(d)) = (hdr.content_light, hdr.mastering_display) else {
+        panic!("{hdr:?}")
+    };
+    assert_eq!(c.light_bounds(), [None, Some(400)]);
+    assert_eq!(d.luminance_codes(), [Some(1), None]);
+    assert_eq!(d.value.luminance_max, 49_999);
+    assert_eq!(
+        d.chromaticities(),
+        [
+            [None, Some(42000)],
+            [Some(37000), None],
+            [Some(5), Some(5)],
+            [None, None]
+        ]
+    );
 }

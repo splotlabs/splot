@@ -50,6 +50,41 @@ pub struct HdrDeclaration<V> {
     pub inherited_from: Option<M>,
 }
 
+impl HdrDeclaration<MetadataHdrCll> {
+    /// MaxCLL and MaxFALL in cd/m². Zero signals no upper bound (§ 6.16.5).
+    pub fn light_bounds(&self) -> [Option<u16>; 2] {
+        [self.value.max_cll, self.value.max_fall].map(|v| (v != 0).then_some(v))
+    }
+}
+
+impl HdrDeclaration<MetadataHdrMdcv> {
+    /// Minimum and maximum in 0.0001 cd/m² units. Unspecified codes give None (§ 6.16.6).
+    pub fn luminance_codes(&self) -> [Option<u32>; 2] {
+        let (min, max) = (self.value.luminance_min, self.value.luminance_max);
+        [
+            (1..=50_000).contains(&min).then_some(min),
+            (50_000..=100_000_000).contains(&max).then_some(max),
+        ]
+    }
+
+    /// The three primaries in stream order, then the white point, in 0.00002 units.
+    /// Each x or y coordinate can be unspecified independently (§ 6.16.6).
+    pub fn chromaticities(&self) -> [[Option<u16>; 2]; 4] {
+        let d = &self.value;
+        core::array::from_fn(|i| {
+            let (x, y) = if i == 3 {
+                (d.white_point_chromaticity_x, d.white_point_chromaticity_y)
+            } else {
+                (d.primary_chromaticity_x[i], d.primary_chromaticity_y[i])
+            };
+            [
+                (5..=37000).contains(&x).then_some(x),
+                (5..=42000).contains(&y).then_some(y),
+            ]
+        })
+    }
+}
+
 /// Why a declaration cannot establish an effective value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
