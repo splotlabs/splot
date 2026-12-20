@@ -170,3 +170,38 @@ fn metadata_semantics_batch_3() {
     assert_err_msg(&r, cll, "obu_xlayer_id 0 / obu_mlayer_id 1");
     assert_err_count(&r, cll, 1);
 }
+
+#[test]
+fn hdr_repeat_finding_locates_the_declaration_inherited_by_the_next_layer() {
+    use splot_core::types::{EmbeddedLayerId as M, ExtendedLayerId as X, TemporalLayerId as T};
+    use splot_parser::{HdrStatus, Parser};
+    let source = include_bytes!(
+        "../../../../../tests/conformance/vectors/valid/syn-mlayer2-reproducible-10bit.obu"
+    );
+    let (headers, pictures) = source.split_at(33);
+    let cll = |level| metadata_short_obu_at(0, 0x21, 1, &[3, level, 1, 144]);
+    let data = obus![headers, [3, 0x60, 0x60, 0x44], cll(232), cll(132), pictures];
+    let mut parser = Parser::with_hdr_metadata();
+    for obu in parser.obus(&data, splot_core::span::ByteOffset::new(0)) {
+        assert!(obu.is_ok());
+    }
+    parser.end_temporal_unit();
+    let hdr = parser.hdr_metadata(X::BASE, M::from_bits(1), T::BASE);
+    let HdrStatus::Effective(light) = hdr.content_light else {
+        panic!("{hdr:?}")
+    };
+    assert_eq!(
+        (
+            light.value.max_cll,
+            light.inherited_from,
+            light.origin.offset.get()
+        ),
+        (900, Some(M::BASE), 48)
+    );
+    let report = validate(&data);
+    let [error] = report.diagnostics.as_slice() else {
+        panic!("{report}")
+    };
+    assert_eq!(error.rule_id, "metadata/hdr-cll-repeat-content-differs");
+    assert_eq!(error.byte_offset, Some(light.origin.offset));
+}
