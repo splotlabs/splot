@@ -33,7 +33,6 @@ use crate::reference::buffer::RefSlots;
 use crate::support::decode_buffers::DecodeBuffers;
 use crate::{DecodeOptions, DecodePlannedObu, Result};
 
-type FilterJobs<T> = Mutex<Vec<Option<OwnedFilterJob<T>>>>;
 type MotionDeps = RefSlots<Option<inter::MotionFieldHandle>>;
 
 const PARSE: usize = 0;
@@ -187,6 +186,10 @@ impl GrainTask {
 }
 
 gen_structs! {
+    struct StripeFilterRunner[T: SplitSample] {
+        stage: StripeStage, output_ready: AtomicBool, jobs: Mutex<Vec<Option<OwnedFilterJob<T>>>>,
+        error: Mutex<Option<DecodeError>>, output: Mutex<Option<OwnedFilterFinish<T>>>, shell: Mutex<Option<OwnedFilterShell<T>>>,
+    }
     pub(crate) struct SplitFrameInputs[T: SplitSample] {
         #[cfg(feature = "block-evidence")] pub(crate) timer: Option<FrameTimer>,
         pub(crate) records: FrameFilterRecords, pub(crate) candidate: DecodePlannedObu,
@@ -206,23 +209,21 @@ gen_structs! {
     struct SplitFrameCore {
         #[cfg(feature = "block-evidence")] timer: Option<FrameTimer>,
         wake: RowWake, options: DecodeOptions, stages: [Stage; 7], precompute: ParallelStage,
-        filter: StripeStage, tiles: ParallelStage, project: Stage, tile_jobs: OnceLock<inter::TileParseJobs>,
-        filter_error: Mutex<Option<DecodeError>>,
+        tiles: ParallelStage, project: Stage, tile_jobs: OnceLock<inter::TileParseJobs>,
         early_ready: AtomicBool, parse_done: AtomicBool, prepared: AtomicBool, attached: AtomicBool,
         resolved_batches: AtomicUsize, awaiting_units: AtomicUsize, closed_rows: AtomicUsize,
-        output_ready: AtomicBool, failed: AtomicBool,
+        failed: AtomicBool,
         motion: Mutex<Option<inter::MotionFieldHandle>>, entropy: inter::EntropyDependencies,
         motion_deps: MotionDeps, parse_progress: Option<Arc<inter::ParseProgress>>,
         deferred: Mutex<Option<inter::DeferredInterWalk>>,
         temporal: Mutex<Arc<inter::TemporalMvContext>>,
     }
     pub(crate) struct SplitFrame[T: SplitSample] {
-        core: SplitFrameCore, filter_jobs: FilterJobs<T>, inputs: Mutex<Option<SplitFrameInputs<T>>>,
+        core: SplitFrameCore, filters: StripeFilterRunner<T>, inputs: Mutex<Option<SplitFrameInputs<T>>>,
         early: Mutex<Option<inter::InterWalkEarly<T>>>,
         pending_filters: Mutex<Option<inter::PendingFilterAttach<T>>>, finish: Mutex<Option<SplitFinish<T>>>,
-        output_filter: Mutex<Option<OwnedFilterFinish<T>>>, recon: OnceLock<ScheduledTileRecon<T>>,
-        workspace: Mutex<ScheduledTileWorkspace<T>>,
-        workers: Arc<inter::InterReconScratchPool<T>>, filter_shell: Mutex<Option<OwnedFilterShell<T>>>,
+        recon: OnceLock<ScheduledTileRecon<T>>, workspace: Mutex<ScheduledTileWorkspace<T>>,
+        workers: Arc<inter::InterReconScratchPool<T>>,
     }
     pub(crate) struct SplitFrames[T: SplitSample] {
         slots: Vec<Arc<SplitFrame<T>>>, parse: Vec<Arc<inter::ParseProgress>>, next: usize,
@@ -249,10 +250,9 @@ gen_structs! {
     }
     pub(crate) struct FinishFrame[T: SplitSample] {
         #[cfg(feature = "block-evidence")] timer: Option<FrameTimer>,
-        wake: RowWake, stages: [Stage; 3], filter: StripeStage, started: AtomicBool, failed: AtomicBool,
+        wake: RowWake, stages: [Stage; 3], started: AtomicBool, failed: AtomicBool,
         job: Mutex<Option<(PendingFinish<T>, WalkedFrame<T>)>>, finish: Mutex<Option<PendingFinish<T>>>,
-        frontier: Mutex<Option<OwnedFilterFrontier<T>>>, filter_jobs: FilterJobs<T>,
-        filter_error: Mutex<Option<DecodeError>>, filter_shell: Mutex<Option<OwnedFilterShell<T>>>,
+        frontier: Mutex<Option<OwnedFilterFrontier<T>>>, filters: StripeFilterRunner<T>,
     }
     pub(crate) struct WorkPool[W] { slots: Vec<Arc<W>> }
     pub(crate) struct SamplePools[T: SplitSample] {
@@ -271,7 +271,7 @@ pub_structs! {
 
 trait SplitFrameTyped {
     fn parse_start(&self) -> Result<(inter::PendingInterWalk, inter::FrameDecodeGeometry)>;
-    fn prepare(&self) -> Result<(usize, usize, usize, usize, bool)>;
+    fn prepare(&self) -> Result<(usize, usize, usize, bool)>;
     fn attach(&self, def: inter::DeferredInterWalk) -> Result<()>;
     fn resolve(&self, band: usize) -> Result<(usize, bool)>;
     fn project(&self, be: SimdBackend, band: usize) -> Result<()>;
@@ -282,23 +282,24 @@ trait SplitFrameTyped {
     fn output(&self) -> Result<()>;
     fn fail_typed(&self, be: SimdBackend, err: DecodeError);
     fn recon_ready(&self, kind: u8, idx: usize) -> bool;
+    fn filter_state(&self) -> (&StripeStage, &AtomicBool);
 }
 
 impl SplitFrameCore {
     def_fns! {
         fn new(wake: RowWake, options: &DecodeOptions) -> Self => Self {
             #[cfg(feature = "block-evidence")] timer: None,
-            wake, options: *options, stages: core::array::from_fn(|_| Stage::new(0)), precompute: ParallelStage::new(), filter: StripeStage::new(), tiles: ParallelStage::new(), project: Stage::new(0),
-            tile_jobs: OnceLock::new(), filter_error: Mutex::new(None), early_ready: AtomicBool::new(false), parse_done: AtomicBool::new(false), prepared: AtomicBool::new(false), attached: AtomicBool::new(false),
-            resolved_batches: AtomicUsize::new(0), awaiting_units: AtomicUsize::new(0), closed_rows: AtomicUsize::new(0), output_ready: AtomicBool::new(false), failed: AtomicBool::new(false),
+            wake, options: *options, stages: core::array::from_fn(|_| Stage::new(0)), precompute: ParallelStage::new(), tiles: ParallelStage::new(), project: Stage::new(0),
+            tile_jobs: OnceLock::new(), early_ready: AtomicBool::new(false), parse_done: AtomicBool::new(false), prepared: AtomicBool::new(false), attached: AtomicBool::new(false),
+            resolved_batches: AtomicUsize::new(0), awaiting_units: AtomicUsize::new(0), closed_rows: AtomicUsize::new(0), failed: AtomicBool::new(false),
             motion: Mutex::new(None), entropy: inter::EntropyDependencies::default(), motion_deps: RefSlots::default(), parse_progress: None, deferred: Mutex::new(None), temporal: Mutex::new(Arc::new(inter::TemporalMvContext::empty())),
         };
         fn reset_with(&mut self, check: impl FnOnce() -> bool) -> bool => {
             self.tile_jobs.take(); self.motion.get_mut().take(); self.entropy = inter::EntropyDependencies::default(); self.motion_deps = RefSlots::default(); self.parse_progress.take(); self.deferred.get_mut().take();
             if Arc::get_mut(self.temporal.get_mut()).is_none() || !check() { return false; }
             for stage in &mut self.stages { stage.reset(0); }
-            self.precompute.reset(); self.filter.reset(); self.tiles.reset(); self.project.reset(0); self.filter_error.get_mut().take();
-            for b in [&mut self.early_ready, &mut self.parse_done, &mut self.prepared, &mut self.attached, &mut self.output_ready, &mut self.failed] { *b.get_mut() = false; }
+            self.precompute.reset(); self.tiles.reset(); self.project.reset(0);
+            for b in [&mut self.early_ready, &mut self.parse_done, &mut self.prepared, &mut self.attached, &mut self.failed] { *b.get_mut() = false; }
             for n in [&mut self.resolved_batches, &mut self.awaiting_units, &mut self.closed_rows] { *n.get_mut() = 0; }
             true
         };
@@ -357,9 +358,10 @@ impl SplitFrameCore {
             if let Some(r) = self.stages[RESOLVE].claim(|b| self.resolve_ready(b)) { return Some(mk_claim(RESOLVE, r)); }
             if let Some(r) = self.stages[COMMIT].claim(|b| self.precompute.is_done(b)) { return Some(mk_claim(COMMIT, r)); }
             if let Some(r) = self.stages[FRONTIER].claim(|r| self.frontier_ready(r)) { return Some(mk_claim(FRONTIER, r)); }
-            if let Some(st) = self.filter.claim() { return Some(mk_claim(FILTER, st)); }
+            let (filter, output_ready) = typed.filter_state();
+            if let Some(st) = filter.claim() { return Some(mk_claim(FILTER, st)); }
             if let Some(r) = self.precompute.claim(|b| b < self.resolved_batches.load(Ordering::Acquire) && typed.recon_ready(2, b)) { return Some(mk_claim(PRECOMPUTE, r)); }
-            self.stages[OUTPUT].claim(|_| self.output_ready.load(Ordering::Acquire) && self.stages[FRONTIER].is_finished() && self.filter.is_finished()).map(|r| mk_claim(OUTPUT, r))
+            self.stages[OUTPUT].claim(|_| output_ready.load(Ordering::Acquire) && self.stages[FRONTIER].is_finished() && filter.is_finished()).map(|r| mk_claim(OUTPUT, r))
         };
         fn done(&self) -> bool => self.failed.load(Ordering::Acquire) || self.stages[OUTPUT].is_finished();
         fn run_with_backend(&self, typed: &dyn SplitFrameTyped, be: SimdBackend, mut claim: Claim, worker: usize) => {
@@ -369,9 +371,9 @@ impl SplitFrameCore {
                 #[cfg(feature = "block-evidence")] let interval = self.timer.as_ref().map(FrameTimer::start);
                 let out = match claim.stage {
                     PARSE => self.parse(typed).map(|()| true),
-                    PREPARE => typed.prepare().map(|(rlen, blen, flen, fcnt, pr)| {
+                    PREPARE => typed.prepare().map(|(rlen, blen, flen, pr)| {
                         self.stages[RESOLVE].set_rows(rlen); self.project.set_rows(rlen); self.precompute.set_rows(blen); self.stages[COMMIT].set_rows(blen);
-                        self.stages[FRONTIER].set_rows(flen); self.filter.set_total(fcnt); self.prepared.store(true, Ordering::SeqCst);
+                        self.stages[FRONTIER].set_rows(flen); self.prepared.store(true, Ordering::SeqCst);
                         unlocked = usize::from(pr) + usize::from(self.parse_done.load(Ordering::SeqCst) && self.entropy.ccso_settled()); true
                     }),
                     ATTACH => take_opt(&self.deferred).and_then(|def| typed.attach(def)).map(|()| { self.attached.store(true, Ordering::SeqCst); true }),
@@ -397,14 +399,14 @@ impl SplitFrameCore {
                 let retry = matches!(out, Ok(false));
                 match claim.stage {
                     PRECOMPUTE => self.precompute.finish(claim.row), TILE => self.tiles.finish(claim.row), PROJECT => self.project.finish(claim.row),
-                    FILTER => self.filter.finish(), RESOLVE if retry => self.stages[RESOLVE].retry(claim.row), st => self.stages[st].finish(claim.row),
+                    FILTER => typed.filter_state().0.finish(), RESOLVE if retry => self.stages[RESOLVE].retry(claim.row), st => self.stages[st].finish(claim.row),
                 }
                 if let Err(err) = out { self.fail(typed, be, err); break; }
                 if retry { let wake = unlocked + usize::from(self.resolve_ready(claim.row)); if wake > 0 { self.wake.notify_many(wake); } break; }
                 if claim.stage == ATTACH { unlocked = usize::from(self.frontier_ready(self.stages[FRONTIER].next())); }
                 else if claim.stage == PROJECT { let np = claim.row + 1; unlocked = usize::from(self.resolve_ready(self.stages[RESOLVE].next())) + usize::from(np < self.project.rows() && np <= self.stages[RESOLVE].next() + 1 && typed.recon_ready(1, np)); }
                 else if claim.stage == PRECOMPUTE { self.wake_ready_batch(typed, claim.row + 1); }
-                else if claim.stage == FILTER && self.filter.is_finished() { unlocked = usize::from(self.output_ready.load(Ordering::Acquire) && self.stages[FRONTIER].is_finished()); }
+                else if claim.stage == FILTER { let (f, out) = typed.filter_state(); if f.is_finished() { unlocked = usize::from(out.load(Ordering::Acquire) && self.stages[FRONTIER].is_finished()); } }
                 let next = match claim.stage {
                     PROJECT => self.stages[RESOLVE].claim(|b| self.resolve_ready(b)).map(|r| mk_claim(RESOLVE, r)),
                     RESOLVE => self.precompute.claim(|b| b < self.resolved_batches.load(Ordering::Acquire) && typed.recon_ready(2, b)).map(|r| mk_claim(PRECOMPUTE, r)),
@@ -423,17 +425,18 @@ impl SplitFrameCore {
 impl<T: SplitSample> SplitFrame<T> {
     def_fns! {
         fn new(wake: RowWake, options: &DecodeOptions, workers: Arc<inter::InterReconScratchPool<T>>) -> Self => Self {
-            core: SplitFrameCore::new(wake, options), filter_jobs: Mutex::new(Vec::new()),
+            core: SplitFrameCore::new(wake, options), filters: StripeFilterRunner::new(),
             inputs: Mutex::new(None), early: Mutex::new(None), pending_filters: Mutex::new(None),
-            finish: Mutex::new(None), output_filter: Mutex::new(None), recon: OnceLock::new(),
-            workspace: Mutex::new(ScheduledTileWorkspace::default()), workers, filter_shell: Mutex::new(None),
+            finish: Mutex::new(None), recon: OnceLock::new(),
+            workspace: Mutex::new(ScheduledTileWorkspace::default()), workers,
         };
         fn reset(&mut self) -> bool => {
             self.inputs.get_mut().take(); self.early.get_mut().take(); self.pending_filters.get_mut().take();
-            self.finish.get_mut().take(); self.output_filter.get_mut().take();
+            self.finish.get_mut().take();
             if let Some(recon) = self.recon.take() { recon.retire_into(self.workspace.get_mut()); }
-            let (ws, jobs) = (self.workspace.get_mut(), self.filter_jobs.get_mut());
-            self.core.reset_with(|| ws.producer_storage_reusable() && ws.retire_reference_handles() && { jobs.clear(); true })
+            self.filters.reset();
+            let ws = self.workspace.get_mut();
+            self.core.reset_with(|| ws.producer_storage_reusable() && ws.retire_reference_handles())
         };
         fn arm(&mut self, mut inputs: SplitFrameInputs<T>) => {
             #[cfg(feature = "block-evidence")] { self.core.timer = inputs.timer.take(); }
@@ -461,16 +464,16 @@ impl<T: SplitSample> SplitFrameTyped for SplitFrame<T> {
             *self.early.lock() = Some(early);
             Ok((pending, geometry))
         };
-        fn prepare(&self) -> Result<(usize, usize, usize, usize, bool)> => {
+        fn prepare(&self) -> Result<(usize, usize, usize, bool)> => {
             let (early, progress) = (take_opt(&self.early)?, self.finish.lock().as_ref().ok_or_else(inv_sched)?.finish.progress_handle());
             let (sched, pf) = early.prepare_scheduled(&mut self.workspace.lock(), &mut self.core.temporal.lock(), Arc::clone(&self.workers), progress)?;
-            let dims = (sched.resolve_len(), sched.len(), sched.frontier_len(), sched.filter_count(), sched.resolve_ready(0));
-            self.filter_jobs.lock().resize_with(dims.3, || None);
+            let dims = (sched.resolve_len(), sched.len(), sched.frontier_len(), sched.resolve_ready(0));
+            self.filters.prepare(sched.filter_count());
             *self.pending_filters.lock() = Some(pf);
             self.recon.set(sched).map_err(|_| inv_sched()).map(|()| dims)
         };
         fn attach(&self, def: inter::DeferredInterWalk) -> Result<()> => {
-            let (pf, shell) = (take_opt(&self.pending_filters)?, self.filter_shell.lock().take().unwrap_or_else(|| Arc::new(None)));
+            let (pf, shell) = (take_opt(&self.pending_filters)?, self.filters.take_shell().unwrap_or_else(|| Arc::new(None)));
             def.attach_filters(pf, self.recon_state()?, shell, self.core.entropy.reused_ccso())
         };
         fn resolve(&self, band: usize) -> Result<(usize, bool)> => {
@@ -491,38 +494,15 @@ impl<T: SplitSample> SplitFrameTyped for SplitFrame<T> {
         fn frontier(&self, be: SimdBackend, row: usize) -> Result<usize> => {
             let recon = self.recon_state()?;
             let mut prog = recon.frontier(be, row)?;
-            let (mut published, mut out) = (0usize, Ok(()));
-            {
-                let mut jobs = self.filter_jobs.lock();
-                for flt in prog.filters.drain(..) {
-                    let st = flt.stripe();
-                    let Some(slot) = jobs.get_mut(st) else {
-                        out = Err(super::unsupported("inter_admission_filter_index", None, "scheduled filter stripe index is out of range"));
-                        break;
-                    };
-                    *slot = Some(flt);
-                    self.core.filter.publish(st);
-                    published += 1;
-                }
-            }
-            recon.recycle_filter_jobs(core::mem::take(&mut prog.filters));
-            out?;
-            if let Some(flt) = prog.output {
-                *self.output_filter.lock() = Some(flt);
-                self.core.output_ready.store(true, Ordering::Release);
-                published = published.max(1);
-            }
-            Ok(published)
+            let res = self.filters.publish(prog.filters.drain(..), prog.output);
+            recon.recycle_filter_jobs(prog.filters);
+            res
         };
-        fn filter(&self, be: SimdBackend, stripe: usize) -> Result<()> => run_filter_stripe(be, &self.filter_jobs, &self.core.filter_error, stripe);
-        fn output(&self) -> Result<()> => {
-            if let Some(err) = self.core.filter_error.lock().take() { return Err(err); }
-            let (finish, flt) = (take_opt(&self.finish)?.finish, take_opt(&self.output_filter)?);
-            *self.filter_shell.lock() = Some(finish.run_owned_finish(flt));
-            Ok(())
-        };
+        fn filter(&self, be: SimdBackend, stripe: usize) -> Result<()> => self.filters.run_stripe(be, stripe);
+        fn output(&self) -> Result<()> => self.filters.finish_output(|| Ok(take_opt(&self.finish)?.finish), || Ok(None));
         fn fail_typed(&self, be: SimdBackend, err: DecodeError) => {
-            drop((self.inputs.lock().take(), self.early.lock().take(), self.pending_filters.lock().take(), self.output_filter.lock().take(), core::mem::take(&mut *self.filter_jobs.lock())));
+            drop((self.inputs.lock().take(), self.early.lock().take(), self.pending_filters.lock().take()));
+            self.filters.clear();
             if let Some(recon) = self.recon.get() { recon.fail_temporal(); }
             let Some(SplitFinish { finish, candidate, unit, core, sequence, reference, quantizer }) = self.finish.lock().take() else { return };
             if !self.core.early_ready.load(Ordering::Acquire) { return finish.fail(err); }
@@ -539,6 +519,7 @@ impl<T: SplitSample> SplitFrameTyped for SplitFrame<T> {
         fn recon_ready(&self, kind: u8, idx: usize) -> bool => match (kind, self.recon.get()) {
             (0, Some(_)) => true, (1, Some(r)) => r.resolve_ready(idx), (2, Some(r)) => r.batch_ready(idx), _ => false,
         };
+        fn filter_state(&self) -> (&StripeStage, &AtomicBool) => (&self.filters.stage, &self.filters.output_ready);
     }
 }
 
@@ -704,16 +685,14 @@ impl<T: SplitSample> FinishFrame<T> {
     def_fns! {
         fn new(wake: RowWake) -> Self => Self {
             #[cfg(feature = "block-evidence")] timer: None,
-            wake, stages: core::array::from_fn(|_| Stage::new(0)), filter: StripeStage::new(),
-            started: AtomicBool::new(false), failed: AtomicBool::new(false), job: Mutex::new(None),
-            finish: Mutex::new(None), frontier: Mutex::new(None), filter_jobs: Mutex::new(Vec::new()),
-            filter_error: Mutex::new(None), filter_shell: Mutex::new(None),
+            wake, stages: core::array::from_fn(|_| Stage::new(0)), started: AtomicBool::new(false), failed: AtomicBool::new(false),
+            job: Mutex::new(None), finish: Mutex::new(None), frontier: Mutex::new(None), filters: StripeFilterRunner::new(),
         };
         fn reset(&mut self) => {
             for st in &mut self.stages { st.reset(0); }
-            self.filter.reset(); *self.started.get_mut() = false; *self.failed.get_mut() = false;
+            *self.started.get_mut() = false; *self.failed.get_mut() = false;
             self.job.get_mut().take(); self.finish.get_mut().take(); self.frontier.get_mut().take();
-            self.filter_jobs.get_mut().clear(); self.filter_error.get_mut().take();
+            self.filters.reset();
         };
         fn arm(&mut self, finish: PendingFinish<T>, walked: WalkedFrame<T>, #[cfg(feature = "block-evidence")] timer: Option<FrameTimer>) => {
             #[cfg(feature = "block-evidence")] { self.timer = timer; }
@@ -724,31 +703,22 @@ impl<T: SplitSample> FinishFrame<T> {
             let (finish, walked) = take_opt(&self.job)?;
             let progress = finish.progress_handle();
             *self.finish.lock() = Some(finish);
-            let frontier = walked.into_frontier(progress, self.filter_shell.lock().take())?;
+            let frontier = walked.into_frontier(progress, self.filters.take_shell())?;
             let stripes = frontier.stripes();
-            self.filter_jobs.lock().resize_with(stripes, || None);
-            self.filter.set_total(stripes);
+            self.filters.prepare(stripes);
             self.stages[FINISH_ADVANCE].set_rows(stripes);
             *self.frontier.lock() = Some(frontier);
             self.started.store(true, Ordering::Release);
             Ok(())
         };
-        fn advance(&self, be: SimdBackend, stripe: usize) -> Result<()> => {
+        fn advance(&self, be: SimdBackend, _stripe: usize) -> Result<()> => {
             let job = self.frontier.lock().as_mut().ok_or_else(inv_sched)?.advance(be)?.ok_or_else(inv_sched)?;
-            *self.filter_jobs.lock().get_mut(stripe).ok_or_else(inv_sched)? = Some(job);
-            self.filter.publish(stripe);
-            Ok(())
+            self.filters.publish(Some(job), None).map(|_| ())
         };
-        fn output(&self) -> Result<()> => {
-            if let Some(err) = self.filter_error.lock().take() { return Err(err); }
-            let (finish, frontier) = (take_opt(&self.finish)?, take_opt(&self.frontier)?);
-            let shell = finish.run_owned_finish(frontier.finish()?);
-            *self.filter_shell.lock() = Some(shell);
-            Ok(())
-        };
+        fn output(&self) -> Result<()> => self.filters.finish_output(|| take_opt(&self.finish), || take_opt(&self.frontier)?.finish().map(Some));
         fn fail(&self, err: DecodeError) => {
             if self.failed.swap(true, Ordering::AcqRel) { return; }
-            self.job.lock().take(); self.frontier.lock().take();
+            self.job.lock().take(); self.frontier.lock().take(); self.filters.clear();
             if let Some(f) = self.finish.lock().take() { f.fail(err); }
             self.wake.notify();
         };
@@ -757,19 +727,19 @@ impl<T: SplitSample> FinishFrame<T> {
             let out = match claim.stage {
                 FINISH_INIT => self.init(),
                 FINISH_ADVANCE => self.advance(be, claim.row),
-                FINISH_FILTER => run_filter_stripe(be, &self.filter_jobs, &self.filter_error, claim.row),
+                FINISH_FILTER => self.filters.run_stripe(be, claim.row),
                 _ => self.output(),
             };
             #[cfg(feature = "block-evidence")] if let Some((timer, start)) = interval { timer.record(start, match claim.stage {
                 FINISH_INIT | FINISH_ADVANCE => TimedStage::Frontier,
                 FINISH_FILTER => TimedStage::Filter, _ => TimedStage::Output,
             }); }
-            if claim.stage == FINISH_FILTER { self.filter.finish(); } else { self.stages[claim.stage].finish(claim.row); }
+            if claim.stage == FINISH_FILTER { self.filters.stage.finish(); } else { self.stages[claim.stage].finish(claim.row); }
             if let Err(err) = out { self.fail(err); return; }
             let notify = match claim.stage {
                 FINISH_INIT => 1,
                 FINISH_ADVANCE => 1 + usize::from(!self.stages[FINISH_ADVANCE].is_finished()),
-                FINISH_FILTER => usize::from(self.filter.is_finished() && self.stages[FINISH_ADVANCE].is_finished()),
+                FINISH_FILTER => usize::from(self.filters.stage.is_finished() && self.stages[FINISH_ADVANCE].is_finished()),
                 _ => 0,
             };
             if notify > 0 { self.wake.notify_many(notify); }
@@ -778,8 +748,8 @@ impl<T: SplitSample> FinishFrame<T> {
             if self.failed.load(Ordering::Acquire) { return None; }
             if let Some(r) = self.stages[FINISH_INIT].claim(|_| true) { return Some(mk_claim(FINISH_INIT, r)); }
             if let Some(r) = self.stages[FINISH_ADVANCE].claim(|_| self.started.load(Ordering::Acquire)) { return Some(mk_claim(FINISH_ADVANCE, r)); }
-            if let Some(st) = self.filter.claim() { return Some(mk_claim(FINISH_FILTER, st)); }
-            self.stages[FINISH_OUTPUT].claim(|_| self.started.load(Ordering::Acquire) && self.stages[FINISH_ADVANCE].is_finished() && self.filter.is_finished()).map(|r| mk_claim(FINISH_OUTPUT, r))
+            if let Some(st) = self.filters.stage.claim() { return Some(mk_claim(FINISH_FILTER, st)); }
+            self.stages[FINISH_OUTPUT].claim(|_| self.started.load(Ordering::Acquire) && self.stages[FINISH_ADVANCE].is_finished() && self.filters.stage.is_finished()).map(|r| mk_claim(FINISH_OUTPUT, r))
         };
         fn done(&self) -> bool => self.failed.load(Ordering::Acquire) || self.stages[FINISH_OUTPUT].is_finished();
     }
@@ -876,12 +846,38 @@ impl RowPools {
     }
 }
 
-def_fns! {
-    fn run_filter_stripe[T: SplitSample](be: SimdBackend, jobs: &FilterJobs<T>, error: &Mutex<Option<DecodeError>>, stripe: usize) -> Result<()> => {
-        let job = jobs.lock().get_mut(stripe).and_then(Option::take).ok_or_else(inv_sched)?;
-        if let Err(failure) = job.run(be) { error.lock().get_or_insert(failure); }
-        Ok(())
-    };
+impl<T: SplitSample> StripeFilterRunner<T> {
+    def_fns! {
+        fn new() -> Self => Self { stage: StripeStage::new(), output_ready: AtomicBool::new(false), jobs: Mutex::new(Vec::new()), error: Mutex::new(None), output: Mutex::new(None), shell: Mutex::new(None) };
+        fn reset(&mut self) => { self.stage.reset(); *self.output_ready.get_mut() = false; self.jobs.get_mut().clear(); self.error.get_mut().take(); self.output.get_mut().take(); };
+        fn clear(&self) => { core::mem::take(&mut *self.jobs.lock()); self.output.lock().take(); self.error.lock().take(); };
+        fn prepare(&self, stripes: usize) => { self.jobs.lock().resize_with(stripes, || None); self.stage.set_total(stripes); };
+        fn take_shell(&self) -> Option<OwnedFilterShell<T>> => self.shell.lock().take();
+        fn publish(&self, batch: impl IntoIterator<Item = OwnedFilterJob<T>>, output: Option<OwnedFilterFinish<T>>) -> Result<usize> => {
+            let mut published = 0usize;
+            let mut jobs = self.jobs.lock();
+            for job in batch {
+                let st = job.stripe();
+                *jobs.get_mut(st).ok_or_else(|| super::unsupported("inter_admission_filter_index", None, "scheduled filter stripe index is out of range"))? = Some(job);
+                self.stage.publish(st);
+                published += 1;
+            }
+            drop(jobs);
+            if let Some(flt) = output { *self.output.lock() = Some(flt); self.output_ready.store(true, Ordering::Release); published = published.max(1); }
+            Ok(published)
+        };
+        fn run_stripe(&self, be: SimdBackend, stripe: usize) -> Result<()> => {
+            let job = self.jobs.lock().get_mut(stripe).and_then(Option::take).ok_or_else(inv_sched)?;
+            if let Err(failure) = job.run(be) { self.error.lock().get_or_insert(failure); }
+            Ok(())
+        };
+        fn finish_output(&self, take_finish: impl FnOnce() -> Result<PendingFinish<T>>, take_flt: impl FnOnce() -> Result<Option<OwnedFilterFinish<T>>>) -> Result<()> => {
+            if let Some(err) = self.error.lock().take() { return Err(err); }
+            let flt = take_flt()?.or_else(|| self.output.lock().take()).ok_or_else(inv_sched)?;
+            *self.shell.lock() = Some(take_finish()?.run_owned_finish(flt));
+            Ok(())
+        };
+    }
 }
 
 #[cfg(test)]

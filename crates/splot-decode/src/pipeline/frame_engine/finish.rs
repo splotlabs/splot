@@ -47,10 +47,10 @@ pub_structs! {
 
 impl FilterSinkSetup {
     def_fns! {
-        pub(crate) fn deferred_filter_setup[T: ReconSample](self, info: DecodedFrameInfo, plane_sizes: [Option<splot_recon::PlaneSize>; 3], inputs: InterFilterInputs, core: Arc<FrameHeaderCore>, progress: Arc<FrameProgress<T>>) -> Result<(OwnedFilterSetup<T>, DeblockQuantDeltas)> => {
+        pub(crate) fn deferred_filter_setup[T: ReconSample](self, info: DecodedFrameInfo, plane_sizes: [Option<splot_recon::PlaneSize>; 3], inputs: InterFilterInputs, core: Arc<FrameHeaderCore>, progress: Arc<FrameProgress<T>>) -> Result<OwnedFilterSetup<T>> => {
             let sink = WienerNsLrReconSink::for_deferred_filtering(info, plane_sizes, self.luma_width, self.luma_height, self.bit_depth);
-            let (sink, no_tile_lf, deltas) = self.fill_sink(sink, inputs);
-            Ok((sink.into_owned_filter_setup_published(core, no_tile_lf, progress)?, deltas))
+            let (sink, no_tile_lf, _) = self.fill_sink(sink, inputs);
+            sink.into_owned_filter_setup(core, no_tile_lf, Some(progress))
         };
         fn fill_sink[T: ReconSample](self, mut sink: WienerNsLrReconSink<T>, inputs: InterFilterInputs) -> (WienerNsLrReconSink<T>, bool, DeblockQuantDeltas) => {
             #[cfg(feature = "block-evidence")]
@@ -63,16 +63,14 @@ impl FilterSinkSetup {
             sink.set_cfl_ds_filter_index(self.cfl_ds_filter_index);
             (sink, self.disable_loopfilters_across_tiles, self.deblock_quant_deltas)
         };
-        pub(crate) fn walked_frame[T: ReconSample](self, ws: CurrentFrameWorkspace<T>, inputs: InterFilterInputs, core: Arc<FrameHeaderCore>) -> WalkedFrame<T> => {
-            let sink = crate::filters::wienerns_lr::recon_final_filter_sink(ws, self.luma_width, self.luma_height, self.bit_depth);
-            let (sink, disable_loopfilters_across_tiles, deblock_quant_deltas) = self.fill_sink(sink, inputs);
-            WalkedFrame { sink, core, disable_loopfilters_across_tiles, deblock_quant_deltas }
-        };
         pub(crate) fn frame_walk[T: ReconSample](self, ws: CurrentFrameWorkspace<T>, mut inputs: InterFilterInputs, core: Arc<FrameHeaderCore>, frame_cdfs: Arc<FrameCdfSubset>, segment_ids: Arc<FrameSegmentIdMap>, carries_motion: bool) -> FrameWalk<T> => {
             let ccso_grid = inputs.ccso_grid.clone();
             let derived = inputs.take_motion_field();
             let motion_field = if carries_motion { derived } else { TemporalMotionField::empty() };
-            FrameWalk { stage: WalkStage::Pending(self.walked_frame(ws, inputs, Arc::clone(&core))), core, frame_cdfs, ccso_grid, segment_ids, motion_field }
+            let sink = crate::filters::wienerns_lr::recon_final_filter_sink(ws, self.luma_width, self.luma_height, self.bit_depth);
+            let (sink, disable_loopfilters_across_tiles, deblock_quant_deltas) = self.fill_sink(sink, inputs);
+            let walked = WalkedFrame { sink, core: Arc::clone(&core), disable_loopfilters_across_tiles, deblock_quant_deltas };
+            FrameWalk { stage: WalkStage::Pending(walked), core, frame_cdfs, ccso_grid, segment_ids, motion_field }
         };
     }
 }
