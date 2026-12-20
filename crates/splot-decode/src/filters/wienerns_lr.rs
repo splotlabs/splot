@@ -91,6 +91,9 @@ impl FrameFilterRecords {
         };
         pub(crate) fn arm_frame(&mut self, mi_rows: usize, mi_cols: usize, core: &splot_core::headers::frame::FrameHeaderCore, chroma: splot_core::headers::sequence::ChromaFormatIdc, arm_direct: bool) -> Result<()> => {
             self.skip_deblock_blocks = core.deblocking_filter_params.is_none_or(|f| f.apply_deblocking_filter == [false; 4]);
+            if self.tx_skip_records.capacity() == 0 && FilterRecordNeeds::from_frame(core).tx_skip {
+                let _ = self.tx_skip_records.try_reserve(mi_rows.saturating_mul(mi_cols).div_ceil(16));
+            }
             if core.lossless_info.as_ref().is_some_and(|l| l.has_lossless_segment) {
                 self.lossless_grid = Some(crate::filters::lossless::LosslessBlockGrid::new_reusing((mi_rows, mi_cols), core::mem::take(&mut self.lossless_cells))?);
             }

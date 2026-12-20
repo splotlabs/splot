@@ -47,7 +47,7 @@ impl<'a> RowReferenceGate<'a> {
         };
         pub(super) fn include_row(&self, row: &ReconRow, bounds: &mut RowReferenceBounds) => {
             if self.ready || bounds.settle { return; }
-            for sb in &row.superblocks {
+            for sb in row.superblock.as_slice() {
                 let Some(entries) = row.entries.get(sb.entries.clone()) else { bounds.settle = true; break; };
                 for entry in entries {
                     let Some((resolved, placement)) = entry.inter(&row.slots) else { continue; };

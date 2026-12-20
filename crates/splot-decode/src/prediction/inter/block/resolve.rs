@@ -13,7 +13,7 @@ use super::compound_path::{
     add_mv_clamped, compound_local_warp_models, project_joint_mvd, scale_joint_projected_mvd,
     select_near_near_candidates,
 };
-use super::tile::{EntryState, LeafSlot, ReconRow};
+use super::tile::{EntryState, LeafSlot, ReconRowEntry, ReconSuperblock};
 use super::warp::{
     ExtendWarpContext, apply_warp_delta, extend_warp_estimation, set_warp_translation,
 };
@@ -176,18 +176,18 @@ impl ResolvedInterBlock {
 }
 
 inter_fns! {
-    pub(super) fn resolve_parsed_leaves(row: &mut ReconRow, local_ibc_end: usize, state: &mut MvResolutionState<'_>) -> Result<()> => {
-        let mut remaining = row.superblocks.as_slice();
+    pub(super) fn resolve_parsed_leaves(
+        superblocks: &[ReconSuperblock], entries: &mut [ReconRowEntry], slots: &mut [LeafSlot],
+        has_intrabc: bool, state: &mut MvResolutionState<'_>,
+    ) -> Result<()> => {
         if let Some(ibc) = state.ibc_local.as_mut() {
-            let (local, tail) = remaining.split_at_checked(local_ibc_end).ok_or_else(super::tile::invalid_inter_tile_scheduling_state)?;
-            if row.intrabc_end == 0 && state.sb_h4 == 16 {
-                for sb in local { ibc.record_non_intrabc_sb64(sb.origin[0], sb.origin[1], sb.bru_inactive); }
+            if !has_intrabc && state.sb_h4 == 16 {
+                for sb in superblocks { ibc.record_non_intrabc_sb64(sb.origin[0], sb.origin[1], sb.bru_inactive); }
             } else {
-                resolve_parsed_leaves_inner::<true>(local, &mut row.entries, &mut row.slots, state)?;
-                remaining = tail;
+                return resolve_parsed_leaves_inner::<true>(superblocks, entries, slots, state);
             }
         }
-        resolve_parsed_leaves_inner::<false>(remaining, &mut row.entries, &mut row.slots, state)
+        resolve_parsed_leaves_inner::<false>(superblocks, entries, slots, state)
     };
     fn resolve_parsed_leaves_inner[const LOCAL_IBC: bool](
         superblocks: &[super::tile::ReconSuperblock], entries: &mut [super::tile::ReconRowEntry],
