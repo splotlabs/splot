@@ -284,9 +284,11 @@ impl IdleWake {
             return (0, 0);
         }
         self.work_epoch.0.fetch_add(1, Ordering::SeqCst);
-        let (parked, _, _) = unpack_counts(self.counts_mirror.0.load(Ordering::SeqCst));
+        let (parked, in_transit, _) = unpack_counts(self.counts_mirror.0.load(Ordering::SeqCst));
         if parked == 0 {
             return (0, 0);
+        } else if count > in_transit {
+            return ((count - in_transit).min(parked), in_transit);
         }
         let mut st = self.state.0.lock();
         if st.parked == 0 {
@@ -301,13 +303,11 @@ impl IdleWake {
     }
 
     /// Unparks up to `count` parked workers directly after jobs have already been pre-claimed for them.
-    #[cold]
     pub(crate) fn unpark_direct(&self, count: usize) {
         if count == 0 {
             return;
         }
-        self.work_epoch.0.fetch_add(1, Ordering::SeqCst);
-        let (parked, _, _) = unpack_counts(self.counts_mirror.0.load(Ordering::SeqCst));
+        let (parked, _, _) = unpack_counts(self.counts_mirror.0.load(Ordering::Acquire));
         if parked == 0 {
             return;
         }

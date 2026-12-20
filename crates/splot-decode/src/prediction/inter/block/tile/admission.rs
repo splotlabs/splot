@@ -308,28 +308,26 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
             Ok(())
         };
         fn materialize_rows(&self) => {
-            let mut publication = self.parse_progress.publication.lock();
-            if publication.next_batch == self.recon.batch_count { return; }
-            'batches: while let Some(batch) = self.recon.batches().get(publication.next_batch) {
+            let mut next_batch = self.parse_progress.next_batch.lock();
+            if *next_batch == self.recon.batch_count { return; }
+            while let Some(batch) = self.recon.batches().get(*next_batch) {
                 let range = &batch.range;
                 let mut rows = batch.rows.lock();
-                while rows.rows.len() < range.len() {
-                    let Some(row) = self.parse_progress.take_row(range.start + rows.rows.len()) else { break 'batches; };
-                    rows.rows.push(ScheduledRow { row, surface: None, surface_written: false, temporal: 0..0 });
-                }
-                publication.next_batch += 1;
+                let need = range.len().saturating_sub(rows.rows.len());
+                if need > 0 { self.parse_progress.take_rows(range.start + rows.rows.len(), need, |row| rows.rows.push(ScheduledRow { row, surface: None, surface_written: false, temporal: 0..0 })); }
+                if rows.rows.len() < range.len() { break; }
+                *next_batch += 1;
                 drop(rows);
-                parking_lot::MutexGuard::bump(&mut publication);
+                parking_lot::MutexGuard::bump(&mut next_batch);
             }
-            drop(publication);
+            drop(next_batch);
             if let Some(mut frontier) = self.frontier.try_lock() && let Some(deblock) = frontier.deblock.as_mut() {
                 self.parse_progress.take_deblock_records(deblock);
             }
         };
         fn seal_committed_rows(&self, commit: &mut TileCommit<T>, closed_rows: usize) -> Result<()> => {
-            let side = self.recon.params.sb_h4.saturating_mul(4).max(1);
             let height = self.recon.info.storage_luma_size().height();
-            let end = closed_rows.saturating_mul(side).min(height);
+            let end = closed_rows.saturating_mul(self.recon.params.sb_h4.saturating_mul(4).max(1)).min(height);
             if end > commit.sealed_rows {
                 let mut frontier = self.frontier.lock();
                 let ScheduledFrontier { sealed, sealed_rows, .. } = &mut *frontier;
@@ -345,8 +343,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
                 *sealed_rows = end;
                 commit.sealed_rows = end;
             }
-            commit.closed_rows = closed_rows;
-            Ok(())
+            commit.closed_rows = closed_rows; Ok(())
         };
         pub(crate) const fn frontier_len(&self) -> usize => self.recon.frontier_rows;
         pub(crate) fn frontier(&self, backend: splot_core::simd::SimdBackend, row: usize) -> Result<ScheduledFrameProgress<T>> => {

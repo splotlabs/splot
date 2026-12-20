@@ -168,12 +168,9 @@ test_fns! {
         assert!(p5.reset(&b5));
         let mk_row = |ordinal, tile| ReconRow { ordinal, tile, ..Default::default() };
         p5.reserve(2).unwrap();
-        p5.publish_row(mk_row(0, 0)).unwrap();
-        p5.publish_row(mk_row(1, 0)).unwrap();
+        for ord in 0..2 { p5.publish_row(mk_row(ord, 0)).unwrap(); }
         let claimed = p5.take_row(0).unwrap();
-        assert!(p5.reset(&b5));
-        drop(claimed);
-        assert!(p5.take_row(1).is_none());
+        assert!(p5.reset(&b5)); drop(claimed); assert!(p5.take_row(1).is_none());
         p5.reserve(5).unwrap();
         for (ord, wm) in [(0, 1), (2, 1), (1, 3), (3, 4), (4, 5)] {
             p5.publish_row(mk_row(ord, ord % 2)).unwrap();
@@ -189,8 +186,7 @@ test_fns! {
         let (id, cap) = (Arc::as_ptr(&held), held.tiles.capacity());
         assert!(!p6.reset(&b6));
         assert_eq!(p6.geometry().unwrap().tiles[0].tile_offset, ByteOffset::new(3));
-        drop(held);
-        assert!(p6.reset(&b6) && p6.geometry().is_none());
+        drop(held); assert!(p6.reset(&b6) && p6.geometry().is_none());
         p6.publish_geometry(|g| { assert_eq!(g.tiles.capacity(), cap); g.unit_count = 4; g.tiles[0].tile_offset = ByteOffset::new(9); Ok(()) }).unwrap();
         let reused = p6.geometry().unwrap();
         assert_eq!((Arc::as_ptr(&reused), reused.tiles[0].tile_offset, reused.unit_count), (id, ByteOffset::new(9), 4));
@@ -212,29 +208,20 @@ test_fns! {
         assert!(superblock_coefficient_capacity(usize::MAX, ChromaFormatIdc::Yuv444).is_err());
 
         let (mut p7, b7, mut rec) = (ParseProgress::default(), DecodeBuffers::new(), TileFilterRecords::default());
-        rec.deblock_blocks.reserve_exact(32);
-        rec.chroma_deblock_blocks.reserve_exact(32);
-        rec.tx_skip_records.reserve_exact(32);
+        rec.deblock_blocks.reserve_exact(32); rec.chroma_deblock_blocks.reserve_exact(32); rec.tx_skip_records.reserve_exact(32);
         let rec_ptr = rec.tx_skip_records.as_ptr();
         for cycle in 0..1200 {
-            assert!(p7.reset(&b7) && p7.publication.get_mut().next_batch == 0);
+            assert!(p7.reset(&b7) && *p7.next_batch.get_mut() == 0);
             rec.tx_skip_records.push(crate::filters::wienerns_lr::WienerNsLrTxSkipTransformRecord { row: cycle, col: 0, rows: 1, cols: 1, skip_flag: false, empty: false });
-            p7.reserve(1).unwrap();
-            rec.publish_into(&mut p7.publication.lock().records);
-            p7.publish_row(ReconRow::default()).unwrap();
+            p7.reserve(1).unwrap(); rec.publish_into(&mut p7.publication.lock()); p7.publish_row(ReconRow::default()).unwrap();
             assert!(rec.tx_skip_records.is_empty() && rec.tx_skip_records.as_ptr() == rec_ptr && rec.deblock_blocks.capacity() >= 32 && rec.chroma_deblock_blocks.capacity() >= 32);
-            let _r = p7.take_row(0).unwrap();
-            let pub_st = p7.publication.get_mut();
-            pub_st.next_batch = 1;
-            assert_eq!((pub_st.records.tx_skip_records.len(), pub_st.records.tx_skip_records[0].row), (1, cycle));
+            let _r = p7.take_row(0).unwrap(); *p7.next_batch.get_mut() = 1;
+            let pub_st = p7.publication.get_mut(); assert_eq!((pub_st.tx_skip_records.len(), pub_st.tx_skip_records[0].row), (1, cycle));
         }
 
         let (b8, mut p8, mut first) = (DecodeBuffers::new(), ParseProgress::default(), ReconRow::default());
         assert!(p8.reset(&b8));
-        first.residual_coeffs.reserve_exact(16_384);
-        first.entries.reserve_exact(1024);
-        first.slots.reserve_exact(1024);
-        first.residual_blocks.reserve_exact(1024);
+        first.residual_coeffs.reserve_exact(16_384); first.entries.reserve_exact(1024); first.slots.reserve_exact(1024); first.residual_blocks.reserve_exact(1024);
         let snap = |r: &ReconRow| (
             (r.residual_coeffs.as_ptr(), r.entries.as_ptr(), r.slots.as_ptr(), r.residual_blocks.as_ptr()),
             (r.residual_coeffs.capacity(), r.entries.capacity(), r.slots.capacity(), r.residual_blocks.capacity()),

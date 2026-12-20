@@ -362,8 +362,8 @@ impl TrajectoryBand<'_> {
 
         #[inline(always)]
         fn record_slot(crowded: &mut Vec<[TrajectorySlot; 3]>, held: &mut TrajectorySlot, at: TrajectorySlot, epoch: u8) => {
-            let phase = held.in_epoch(epoch).phase();
-            if phase > TrajectorySlot::CROWDED || phase == at.phase() { *held = at.in_epoch(epoch); } else { Self::crowd(crowded, held, at, epoch); }
+            let target = at.in_epoch(epoch);
+            if ((held.0 ^ target.0) >> TrajectorySlot::PHASE_SHIFT).wrapping_sub(1) >= TrajectorySlot::CROWDED as u32 { *held = target; } else { Self::crowd(crowded, held, at, epoch); }
         };
 
         #[inline(always)]

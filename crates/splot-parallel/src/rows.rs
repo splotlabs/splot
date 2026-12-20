@@ -270,9 +270,11 @@ impl<W: FrameWork + Clone> Core<W> {
         let live = cached.as_deref()?;
         let picked = live
             .iter()
+            .filter(|entry| !entry.tracker.done.load(Ordering::Relaxed))
             .find_map(|entry| entry.work.claim_critical().map(|c| (entry, c)))
             .or_else(|| {
                 live.iter()
+                    .filter(|entry| !entry.tracker.done.load(Ordering::Relaxed))
                     .find_map(|entry| entry.work.claim().map(|c| (entry, c)))
             })?;
         let (entry, claim) = picked;
