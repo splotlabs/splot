@@ -510,9 +510,9 @@ const MAX_SSIM_TWICE_VAR_Q4: u64 = 2 * 192 * 16;
 /// The lambda move in Q8 octaves of each superblock of a `(sb_cols,
 /// sb_rows)` grid of `sb_luma` samples for SSIM: SSIM weighs the error of a
 /// block by `1 / (2 * variance + C2)`, so each 8x8 subblock takes
-/// `log2(2 * min(variance, 512) + C2)` (8-bit variance, `C2 = 58.5`, in Q4).
-/// Each superblock aggregates its subblocks using a 1:2:1 blend of octiles
-/// 3, 4, and 5, centered around the frame mean and scaled by `strength`.
+/// `log2(2 * min(variance, 192) + C2)` (8-bit variance, `C2 = 58.5`, in Q4).
+/// Each superblock aggregates its subblocks using a 1:2:1 blend of 0-based
+/// octiles 2, 3, and 4, centered around the frame mean and scaled by `strength`.
 pub(crate) fn ssim_lambda_log2(
     luma: &[u16],
     (width, height): (usize, usize),
@@ -985,14 +985,9 @@ mod tests {
     #[test]
     fn superblock_quant_clamps_uncentred_frame_baseline() {
         let costs = [(10, 6400_u64), (10, 6400), (10, 0), (10, 0)];
-        let moves = superblock_quant(&costs, (2, 2, 16), (2, 2, 16), (100, false));
+        let moves = superblock_quant(&costs, (2, 2, 16), (2, 2, 16), (50, false));
         assert!(moves[0].0 < 0);
-        assert!(moves[2].0 > 0);
-        assert!(
-            moves[2].0 <= 32,
-            "unexpected positive swing: {:?}",
-            moves[2]
-        );
+        assert_eq!(moves[2], (16, 341));
     }
 
     #[test]
