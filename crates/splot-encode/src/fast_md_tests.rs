@@ -186,7 +186,14 @@ fn avm_decodes_fast_md_frames_like_splot() {
 
 #[test]
 fn fast_md_review_fixes_regression() {
-    use crate::encoder_syntax::{CoeffLevels, TxType};
+    use crate::encoder_syntax::{
+        CoeffLevels, EncoderReferences, IntraModes, IntraTileSyntax, TxType,
+    };
+    use crate::headers::{
+        EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, KeyFrameTxParams,
+        build_encoder_sequence_header, build_key_frame_header,
+    };
+    use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
 
     let mut grid = CoeffLevels::new(4, 4, TxType::HDct).unwrap();
     grid.set(0, 0, 9).unwrap();
@@ -219,4 +226,309 @@ fn fast_md_review_fixes_regression() {
         &tx_recons.concat(),
         "tx_1d_eob1_context",
     );
+
+    let seq = build_encoder_sequence_header(&EncoderStreamParams {
+        width: 64,
+        height: 64,
+        bit_depth: BitDepthIdc::Eight,
+        chroma: ChromaFormatIdc::Yuv420,
+        sb_size: SuperblockSize::Block64x64,
+        tools: EncoderToolFlags::default(),
+    })
+    .unwrap();
+    let core = build_key_frame_header(
+        &seq,
+        96,
+        0,
+        &FrameFilterParams::default(),
+        KeyFrameTxParams::default(),
+        &FrameTiles::default(),
+    )
+    .unwrap();
+    let refs = EncoderReferences::new(&seq).unwrap();
+    let mut syntax = IntraTileSyntax::new(&seq, &core, &refs, 0).unwrap();
+    let root = syntax.superblock_root(0, 0);
+    syntax.begin_superblock(root);
+    let leaf = syntax.leaf(root).unwrap();
+    let tx = syntax.plan_leaf(&leaf, IntraModes::DC).unwrap()[0];
+    let mut empty_sink = crate::symbol_encoder::SymbolEncoder::default();
+    let mut small_grid = CoeffLevels::new(4, 4, TxType::DctDct).unwrap();
+    assert!(
+        syntax
+            .code_coeff_levels(&tx, &mut small_grid, (&[], 4, 1), |cdf, val| {
+                crate::tile_writer::coeffs::write_symbol(&mut empty_sink, cdf, val)
+            })
+            .is_err()
+    );
+    let bad_levels = [1i32; 64];
+    assert!(
+        syntax
+            .code_coeff_levels(&tx, &mut small_grid, (&bad_levels, 8, 2), |cdf, val| {
+                crate::tile_writer::coeffs::write_symbol(&mut empty_sink, cdf, val)
+            })
+            .is_err()
+    );
+}
+
+#[test]
+fn fast_dct_round_trip_matches_decoder_inverse() {
+    use crate::kernels::ForwardTransform2d;
+    use splot_recon::{
+        InverseTransform1dType, InverseTransform2d, InverseTransform2dDim,
+        inverse_transform_2d_with, transform_shift,
+    };
+
+    let dct = InverseTransform2dDim::Kernel(InverseTransform1dType::Dct);
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = |bits: u32| -> i32 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let span = (1u64 << (bits + 1)) - 1;
+        (seed % span) as i32 - ((1 << bits) - 1)
+    };
+    for lw in 2u32..=6 {
+        for lh in 2u32..=6 {
+            for bd in [BitDepth::Eight, BitDepth::Ten] {
+                let bits = u32::from(bd.bits());
+                let tx = ForwardTransform2d::new(lw, lh, dct, dct, bd).unwrap();
+                let res_len = tx.residual_len();
+                let coeff_len = tx.coeff_width() * tx.coeff_height();
+                for pattern in 0..3 {
+                    let residual: Vec<i32> = match pattern {
+                        0 => (0..res_len).map(|_| next(bits)).collect(),
+                        1 => vec![(1 << bits) - 1; res_len],
+                        _ => (0..res_len)
+                            .map(|i| {
+                                if i % 2 == 0 {
+                                    -(1 << bits) + 1
+                                } else {
+                                    (1 << bits) - 1
+                                }
+                            })
+                            .collect(),
+                    };
+                    let mut coeffs = vec![0i32; coeff_len];
+                    tx.forward_fast_dct(&residual, &mut coeffs).unwrap();
+                    let mut ref_coeffs = vec![0i32; coeff_len];
+                    crate::kernels::kernels()
+                        .forward_transform_2d(&tx, &residual, &mut ref_coeffs)
+                        .unwrap();
+                    let max_coeff_diff = coeffs
+                        .iter()
+                        .zip(&ref_coeffs)
+                        .map(|(&a, &b)| u64::from(a.abs_diff(b)))
+                        .max()
+                        .unwrap_or(0);
+                    let ref_peak = ref_coeffs
+                        .iter()
+                        .map(|c| u64::from(c.unsigned_abs()))
+                        .max()
+                        .unwrap_or(0);
+                    assert!(
+                        max_coeff_diff * 100 <= ref_peak + 1000,
+                        "shape ({lw},{lh}) bd={bits} pat={pattern}: coeff diff={max_coeff_diff} peak={ref_peak}"
+                    );
+                    let (row_shift, col_shift) = transform_shift(lw, lh).unwrap();
+                    let params = InverseTransform2d {
+                        log2_width: lw,
+                        log2_height: lh,
+                        lossless: false,
+                        row_type: dct,
+                        col_type: dct,
+                        row_shift,
+                        col_shift,
+                        bit_depth: bd,
+                    };
+                    let mut recon = vec![0i32; coeff_len];
+                    inverse_transform_2d_with(
+                        crate::test_simd_backend(),
+                        &params,
+                        &coeffs,
+                        &mut recon,
+                    )
+                    .unwrap();
+                    let (px, py) = (usize::from(lw > 5), usize::from(lh > 5));
+                    let (w, h) = (tx.coeff_width(), tx.coeff_height());
+                    let tol = match (bd, lw > 5 || lh > 5) {
+                        (BitDepth::Eight, false) => 4.0,
+                        (BitDepth::Eight, true) => 6.0,
+                        (BitDepth::Ten, false) => 16.0,
+                        (BitDepth::Ten, true) => 20.0,
+                    };
+                    let mut worst = 0.0f64;
+                    for y in 0..h {
+                        for x in 0..w {
+                            let mut sum = 0.0;
+                            for dy in 0..=py {
+                                for dx in 0..=px {
+                                    sum += f64::from(
+                                        residual[((y << py) + dy) * (w << px) + (x << px) + dx],
+                                    );
+                                }
+                            }
+                            let target = sum / f64::from(1u32 << (px + py));
+                            worst = worst.max((f64::from(recon[y * w + x]) - target).abs());
+                        }
+                    }
+                    assert!(
+                        worst <= tol,
+                        "shape ({lw},{lh}) bd={bits} pat={pattern}: worst={worst} > tol={tol}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn screen_like_frames(config: &Config, count: usize) -> Vec<SourceFrame> {
+    let sizes = config.plane_sizes().unwrap();
+    (0..count)
+        .map(|f| {
+            let planes = core::array::from_fn(|plane| {
+                let sz = sizes[plane];
+                let mut out =
+                    vec![if plane == 0 { 240u16 } else { 128u16 }; sz.width() * sz.height()];
+                if plane == 0 {
+                    for y in 0..sz.height() {
+                        for x in 0..sz.width() {
+                            let sx = x + f * 4;
+                            if (8..56).contains(&sx) && (8..40).contains(&y) && ((sx + y) % 5 == 0)
+                            {
+                                out[y * sz.width() + x] = 20;
+                            } else if x > 64 && y > 32 && (x / 8 + y / 8 + f).is_multiple_of(3) {
+                                out[y * sz.width() + x] = 180;
+                            }
+                        }
+                    }
+                }
+                out
+            });
+            SourceFrame::new(config, f as u64, planes).unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn fast_md_stage3_walk_scratch_and_screen_determinism() {
+    for (is_screen, qp) in [(false, 144), (true, 110)] {
+        let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 3, false);
+        cfg.width = 256;
+        cfg.height = 144;
+        cfg.tiles = crate::config::TileLayout::Uniform {
+            cols_log2: 1,
+            rows_log2: 1,
+        };
+        cfg.rate_control = RateControlMode::ConstantQp { qp };
+        cfg.preset_overrides.extend([
+            ("mini_gop_size".into(), "1".into()),
+            ("bitrate_mini_gop_size".into(), "1".into()),
+            ("fast_filter_search".into(), "3".into()),
+            ("cdef_strengths".into(), "4".into()),
+            ("min_block_log2".into(), "3,3,3,4".into()),
+        ]);
+        let frames = if is_screen {
+            cfg.preset_overrides.extend([
+                ("palette".into(), "true".into()),
+                ("fsc".into(), "true".into()),
+                ("intrabc".into(), "true".into()),
+            ]);
+            screen_like_frames(&cfg, 4)
+        } else {
+            moving_frames(&cfg, 4)
+        };
+        let (units_1t, recons) = encode_base_layer(&cfg, frames.clone());
+        let stream_1t = units_1t.concat();
+        assert_same_samples(
+            &decode(&stream_1t),
+            &recons.concat(),
+            if is_screen {
+                "stage3-screen"
+            } else {
+                "stage3-natural"
+            },
+        );
+        for threads in [2usize, 8] {
+            let mut cfg_nt = cfg.clone();
+            cfg_nt.threads = splot_parallel::ThreadCount::from(threads);
+            assert_eq!(
+                encode_units(&cfg_nt, frames.clone()).concat(),
+                stream_1t,
+                "stage3 mismatch for threads={threads} screen={is_screen}"
+            );
+        }
+    }
+}
+
+#[test]
+fn fast_md_stage3_level1_inter_and_cfl_decode_match() {
+    let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("1"), 2, false);
+    cfg.rate_control = RateControlMode::ConstantQp { qp: 96 };
+    cfg.preset_overrides
+        .push(("compound_candidates".into(), "2".into()));
+    let frames = moving_frames(&cfg, 4);
+    let (units, recons) = encode_base_layer(&cfg, frames);
+    assert_same_samples(
+        &decode(&units.concat()),
+        &recons.concat(),
+        "stage3-level1-cfl",
+    );
+}
+
+#[test]
+fn fast_md_stage3_fast_hme_single_frame_lookahead() {
+    let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 3, false);
+    cfg.width = 640;
+    cfg.height = 360;
+    cfg.preset_overrides.extend([
+        ("mini_gop_size".into(), "1".into()),
+        ("bitrate_mini_gop_size".into(), "1".into()),
+        ("lookahead_frames".into(), "1".into()),
+        ("fast_filter_search".into(), "3".into()),
+        ("cdef_strengths".into(), "4".into()),
+    ]);
+    let frames = moving_frames(&cfg, 3);
+    let (units_1t, recons) = encode_base_layer(&cfg, frames.clone());
+    let stream_1t = units_1t.concat();
+    assert_same_samples(&decode(&stream_1t), &recons.concat(), "stage3-fast-hme");
+    let mut cfg_2t = cfg.clone();
+    cfg_2t.threads = splot_parallel::ThreadCount::from(2);
+    assert_eq!(encode_units(&cfg_2t, frames).concat(), stream_1t);
+}
+
+#[test]
+#[ignore = "requires avmdec oracle"]
+fn avm_decodes_fast_md_stage3_and_screen_like_splot() {
+    let Some(avmdec) = avm_decoder() else {
+        return;
+    };
+    for is_screen in [false, true] {
+        let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 3, false);
+        cfg.rate_control = RateControlMode::ConstantQp { qp: 128 };
+        cfg.preset_overrides.extend([
+            ("mini_gop_size".into(), "1".into()),
+            ("bitrate_mini_gop_size".into(), "1".into()),
+            ("fast_filter_search".into(), "3".into()),
+            ("cdef_strengths".into(), "4".into()),
+            ("min_block_log2".into(), "3,3,3,4".into()),
+        ]);
+        let frames = if is_screen {
+            cfg.preset_overrides.extend([
+                ("palette".into(), "true".into()),
+                ("fsc".into(), "true".into()),
+                ("intrabc".into(), "true".into()),
+            ]);
+            screen_like_frames(&cfg, 4)
+        } else {
+            moving_frames(&cfg, 4)
+        };
+        let units = encode_units(&cfg, frames);
+        let tag = if is_screen {
+            "stage3-screen"
+        } else {
+            "stage3-natural"
+        };
+        let avm = avm_decode(&avmdec, &units, (136, 72), BitDepth::Eight, tag);
+        assert_same_samples(&avm, &decode(&units.concat()), tag);
+    }
 }

@@ -217,6 +217,18 @@ pub(crate) trait ResidualCoder {
         Ok((decision.tx_type, decision.ist, decision.cctx))
     }
 
+    /// Codes `tx` into `out` directly from `syntax`'s workspace without
+    /// copying prediction into a scratch buffer; returns `None` if unsupported
+    /// or clipped at the storage boundary.
+    fn code_workspace_into(
+        &mut self,
+        _syntax: &mut IntraTileSyntax,
+        _tx: &TransformBlock,
+        _out: &mut Vec<i32>,
+    ) -> Option<Result<(TxType, Ist, u8)>> {
+        None
+    }
+
     /// Codes luma block `tx` with one of `tx_types`, the types the block may
     /// code (`DCT_DCT` first); the default codes `tx.tx_type` through [`Self::code`].
     fn code_luma(
