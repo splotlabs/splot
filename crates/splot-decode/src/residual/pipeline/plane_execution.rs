@@ -307,7 +307,7 @@ impl ParsedResidualPlane {
                             return Err(GeneralIntraResidualError::InvalidReconstructionState { context: "luma palette color map" });
                         };
                         let (be, qindex, luma_context) = (ctx.backend, ctx.qindex, ctx.luma_context);
-                        return reconstruct::with_palette_prediction(be, ctx.workspace, &mut ctx.scratch.intra_prediction, palette, map, |ws, pred| {
+                        return reconstruct::with_palette_prediction(be, ctx.workspace, ctx.scratch, palette, map, |ws, res, pred| {
                             for unit in units {
                                 let plan = plane.transform_unit_plan(unit)?;
                                 let (offset, stride) = plane.palette_unit_origin(&plan)?;
@@ -317,7 +317,7 @@ impl ParsedResidualPlane {
                                 reconstruct::record_pred_evidence(tg, block.eob, &pred[offset..], stride);
                                 let rect = splot_recon::PlaneRect::new(tg.x, tg.y, tg.size.width(), tg.size.height())?;
                                 ws.write_rect_with(be, PlaneId::Y, rect, &pred[offset..], stride)?;
-                                reconstruct::add_residual_if_nonzero(be, ws, block, tg)?;
+                                reconstruct::add_residual_if_nonzero(be, ws, res, block, tg)?;
                                 plan.publish_transform(block_decoded);
                             }
                             Ok(())

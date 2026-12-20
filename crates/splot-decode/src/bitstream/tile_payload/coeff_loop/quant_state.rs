@@ -4,6 +4,7 @@
 //! Ordinary non-FSC coefficient quantized-state writes.
 
 use super::CoeffScanEntry;
+use crate::bitstream::tile_payload::general_intra_residual::GeneralIntraResidualError as E;
 
 const TCQ_STATES: usize = 8;
 pub const MAX_CONFORMING_QUANT_MAGNITUDE: u32 = 1 << 20;
@@ -24,16 +25,6 @@ pub_structs! {
     pub struct CoeffQuantStateAccumulator {
         is_hidden: bool, sum_abs1: u32, use_tcq: bool, lossless: bool,
         cul_level: u8, dc_category: u8, tcq_state: usize,
-    }
-}
-
-error_enums! {
-    #[derive(Debug, thiserror::Error)]
-    pub enum CoeffQuantStateWriteError {
-        #[error("coefficient quant input {index} overflowed during {operation}")]
-        QuantOverflow { index: usize, operation: &'static str },
-        #[error("coefficient quant input {index} has nonconforming magnitude {magnitude}; expected less than 1 << 20")]
-        QuantMagnitudeOutOfRange { index: usize, magnitude: u32 },
     }
 }
 
@@ -93,26 +84,21 @@ impl CoeffQuantStateAccumulator {
     /// Return the checked reconstruction magnitude.
     #[expect(clippy::inline_always, reason = "measured: per-coefficient quant step")]
     #[inline(always)]
-    pub fn quant_magnitude(
-        &self,
-        index: usize,
-        mut quant: u32,
-        tcq_q0: bool,
-    ) -> Result<u32, CoeffQuantStateWriteError> {
-        if !self.lossless && self.use_tcq && quant > 0 {
-            quant = quant
-                .checked_mul(2)
-                .and_then(|v| v.checked_sub(u32::from(tcq_q0)))
-                .ok_or(CoeffQuantStateWriteError::QuantOverflow {
-                    index,
-                    operation: "quant * 2 - q0",
-                })?;
-        }
+    pub fn quant_magnitude(&self, index: usize, mut quant: u32, tcq_q0: bool) -> Result<u32, E> {
         if quant >= MAX_CONFORMING_QUANT_MAGNITUDE {
-            return Err(CoeffQuantStateWriteError::QuantMagnitudeOutOfRange {
+            return Err(E::QuantMagnitudeOutOfRange {
                 index,
                 magnitude: quant,
             });
+        }
+        if !self.lossless && self.use_tcq && quant > 0 {
+            quant = quant * 2 - u32::from(tcq_q0);
+            if quant >= MAX_CONFORMING_QUANT_MAGNITUDE {
+                return Err(E::QuantMagnitudeOutOfRange {
+                    index,
+                    magnitude: quant,
+                });
+            }
         }
         Ok(quant)
     }
@@ -124,12 +110,12 @@ impl CoeffQuantStateAccumulator {
         entry: CoeffScanEntry,
         sign: bool,
         mut quant: u32,
-    ) -> Result<i32, CoeffQuantStateWriteError> {
+    ) -> Result<i32, E> {
         if self.is_hidden && entry.scan_index() == 0 {
             quant = quant
                 .checked_mul(2)
                 .and_then(|v| v.checked_add(self.sum_abs1))
-                .ok_or(CoeffQuantStateWriteError::QuantOverflow {
+                .ok_or(E::QuantOverflow {
                     index,
                     operation: "2 * quant + sumAbs1",
                 })?;

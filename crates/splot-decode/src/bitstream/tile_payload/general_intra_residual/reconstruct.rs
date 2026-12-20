@@ -17,9 +17,9 @@ use splot_recon::{
 
 use super::{
     ADST_ADST, CoeffBlock, D67_PRED, D157_PRED, DCT_DCT, GeneralIntraResidualError as E, H_PRED,
-    IST_4X4_HEIGHT, IST_8X8_HEIGHT, IST_8X8_HEIGHT_RED, LumaTransformTypeContext, ResidualScratch,
-    SMOOTH_H_PRED, block_qm_level, current_quantizers, directional_intra_dir,
-    intra_secondary_transform_kernel, invalid_reconstruction_state_error, resolve_block_qm,
+    IST_4X4_HEIGHT, IST_8X8_HEIGHT, IST_8X8_HEIGHT_RED, LumaTransformTypeContext, QuantizerContext,
+    ResidualScratch, SMOOTH_H_PRED, directional_intra_dir, intra_secondary_transform_kernel,
+    invalid_reconstruction_state_error,
 };
 
 type Res<T> = Result<T, E>;
@@ -130,6 +130,7 @@ pub(crate) fn add_coeff_block_residual_with<T: ReconSample>(
     backend: SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
     sc: &mut ResidualScratch,
+    quantizer: &mut QuantizerContext,
     block: CoeffBlock<'_>,
     target: &BlockTarget,
 ) -> Res<()> {
@@ -145,9 +146,9 @@ pub(crate) fn add_coeff_block_residual_with<T: ReconSample>(
     let capture = capture_residual(target.plane_id, x, y, size);
     let allow_fused = !block.lossless() && dpcm.is_none();
     if residual_capture_path!(allow_fused, !capture && allow_fused)
-        && let Some(fused) = fused_transform(block, size, plane, target.use_ddt)
+        && let Some(fused) = fused_transform(quantizer, block, size, plane, target.use_ddt)
     {
-        let (dc_q, ac_q) = current_quantizers(plane, target.qindex, bit_depth);
+        let (dc_q, ac_q) = quantizer.quantizers(plane, target.qindex, bit_depth);
         let denom = dq_denom(
             size.sample_count(),
             target.use_tcq && block.use_tcq(),
@@ -176,6 +177,7 @@ pub(crate) fn add_coeff_block_residual_with<T: ReconSample>(
         backend,
         sink,
         sc,
+        quantizer,
         block,
         target,
         #[cfg(feature = "block-evidence")]
@@ -189,6 +191,7 @@ fn add_buffered_residual<T: ReconSample>(
     backend: SimdBackend,
     sink: &mut CurrentFrameSurface<'_, '_, T>,
     sc: &mut ResidualScratch,
+    quantizer: &mut QuantizerContext,
     block: CoeffBlock<'_>,
     target: &BlockTarget,
     #[cfg(feature = "block-evidence")] capture: bool,
@@ -205,7 +208,8 @@ fn add_buffered_residual<T: ReconSample>(
     let (quant_plane, dpcm) = target.quantizer_plane_and_dpcm();
     let (lw, lh) = (size.log2_width().into(), size.log2_height().into());
     let sec = resolve_secondary_inverse_transform(block, lw, lh, bit_depth, target.luma_context)?;
-    let setup = reconstruct_block_setup(
+    let setup = reconstruct_block_setup_with(
+        quantizer,
         (qindex, quant_plane, bit_depth),
         (lw, lh, block.plane_tx_type()),
         (
@@ -296,6 +300,7 @@ fn add_secondary_residual<T: ReconSample>(
 
 #[inline]
 fn fused_transform(
+    quantizer: &QuantizerContext,
     block: CoeffBlock<'_>,
     bs: IntraRectBlockSize,
     plane_id: PlaneId,
@@ -305,7 +310,8 @@ fn fused_transform(
     let fused =
         InverseTransformAdd::new(tx, bs.log2_width().into(), bs.log2_height().into(), use_ddt)?;
     let (w, h) = (bs.width(), bs.height());
-    (block.dense_len() == w * h && block_qm_level(plane_id, tx, w, h).is_none()).then_some(fused)
+    (block.dense_len() == w * h && quantizer.block_qm_level(plane_id, tx, w, h).is_none())
+        .then_some(fused)
 }
 
 fn raster_quant<'a>(
@@ -457,15 +463,16 @@ fn dct_dc_residual(quant: i32, setup: &ReconstructBlockSetup, t: InverseTransfor
 }
 
 #[inline]
-pub(super) fn reconstruct_block_setup(
+pub(super) fn reconstruct_block_setup_with(
+    quantizer: &mut QuantizerContext,
     (qindex, plane_id, bit_depth): (u32, PlaneId, BitDepth),
     (lw, lh, tx): (u32, u32, usize),
     (use_tcq, use_ddt, lossless, dpcm): (bool, bool, bool, Option<DpcmDirection>),
 ) -> ReconstructBlockSetup {
     let (adj_w, adj_h) = (1usize << lw.min(5), 1usize << lh.min(5));
     let (adjusted, samples) = (adj_w * adj_h, (1usize << lw) * (1usize << lh));
-    let (dc_quant, ac_quant) = current_quantizers(plane_id, qindex, bit_depth);
-    let qm = resolve_block_qm(plane_id, tx, adj_w, adj_h, lw, lh);
+    let (dc_quant, ac_quant) = quantizer.quantizers(plane_id, qindex, bit_depth);
+    let qm = quantizer.resolve_block_qm(plane_id, tx, adj_w, adj_h, lw, lh);
     ReconstructBlockSetup {
         adjusted,
         samples,
@@ -490,11 +497,13 @@ mod tests {
     #[test]
     fn dct_dc_residual_matches_full_transform_for_every_shape_and_bit_depth() {
         let be = crate::test_support::test_backend();
+        let mut qctx = QuantizerContext::default();
         for bd in [BitDepth::Eight, BitDepth::Ten] {
             for lw in 2..=6 {
                 for lh in 2..=6 {
                     let n = (1usize << lw) * (1usize << lh);
-                    let s = reconstruct_block_setup(
+                    let s = reconstruct_block_setup_with(
+                        &mut qctx,
                         (220, PlaneId::Y, bd),
                         (lw, lh, DCT_DCT),
                         (true, true, false, None),

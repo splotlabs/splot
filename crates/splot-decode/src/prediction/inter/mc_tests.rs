@@ -41,10 +41,11 @@ helpers! {
     }
     fn dispatch<T: ReconSample>(sink: &mut CurrentFrameSurface<'_, '_, T>, p: &CompoundMcBlock<'_, T>, single: bool) {
         let (reference, mv, offset) = (p.references[0], p.mvs[0], ByteOffset::new(0));
+        let mut mc = McScratch::default();
         crate::test_support::with_auto_backend!(b => match p.warp_params[0] {
-            _ if !single => predict_compound_block(b, sink, p, offset),
-            Some(model) => motion_compensate_single_warp_block_into(b, sink, reference, p.rect, (mv, model), p.interp, (p.has_chroma, p.sub8x8_chroma), offset),
-            None => motion_compensate_single_block_into(b, sink, reference, p.rect, mv, p.interp, p.has_chroma, offset),
+            _ if !single => predict_compound_block(b, sink, p, offset, &mut mc),
+            Some(model) => motion_compensate_single_warp_block_into(b, sink, reference, p.rect, (mv, model), p.interp, (p.has_chroma, p.sub8x8_chroma), offset, &mut mc),
+            None => motion_compensate_single_block_with_scratch(b, sink, reference, p.rect, mv, p.interp, p.has_chroma, offset, &mut mc),
         }).expect("dispatch");
     }
     fn run<T: ReconSample>(mut ws: CurrentFrameWorkspace<T>, p: CompoundMcBlock<'_, T>) -> DecodedFrame<T> {
@@ -64,13 +65,7 @@ helpers! {
     fn eq_flat<T: ReconSample + PartialEq + std::fmt::Debug>(f: &DecodedFrame<T>, (y, u, v): (T, T, T)) {
         for (p, val) in [(P::Y, y), (P::U, u), (P::V, v)] { assert!(vis(f, p).iter().all(|&x| x == val), "{p:?}"); }
     }
-    fn with_cbuf<R>(f: impl FnOnce(&mut [Vec<i32>; 2]) -> R) -> R {
-        COMPOUND_PREDICTION_BUFFERS.with(|s| { let mut b = s.take().unwrap_or_default(); let out = f(&mut b); s.set(Some(b)); out })
-    }
-    fn reset_tls() {
-        COMPOUND_PREDICTION_BUFFERS.with(|s| s.set(None));
-        MC_SAMPLE_BUFFERS.with(|s| s.set((Vec::new(), Vec::new())));
-    }
+
     fn shifted_refs(w: usize, h: usize) -> [DecodedFrame<u8>; 2] {
         let pat = |x, y| ((x * 19 + y * 37 + x * y * 3) % 251) as u8;
         let y0 = (0..h).flat_map(|y| (0..w).map(move |x| pat(x, y))).collect();
@@ -282,40 +277,23 @@ test_fns! {
         let (st, y) = (w.plane(P::Y).unwrap().stride_samples(), w.samples(P::Y).unwrap());
         assert_eq!((&y[4 * st..4 * st + 4], &y[5 * st..5 * st + 4]), (&[1, 2, 3, 4][..], &[5, 6, 7, 8][..]));
 
-        reset_tls();
         let mut sc = McScratch::default();
-        let use_bufs = || {
-            let cp = with_cbuf(|b| { b[0].resize(64, 0); b[0].as_ptr() as usize });
-            let op = with_mc_samples::<u16, _>(|o| { o.resize(64, 0); o.as_ptr() as usize });
-            [cp, op]
-        };
-        assert_eq!(sc.with_installed(use_bufs), sc.with_installed(use_bufs));
-        let pred = |n| with_compound_primary_prediction(n, |b| { assert_eq!(b.len(), n); Ok(b.as_ptr()) }).unwrap();
-        let mut pri = McScratch::default();
-        let p1 = pri.with_installed(|| pred(64));
-        assert_eq!((p1, pri.compound_predictions[0].as_ptr(), pri.compound_predictions[1].capacity()), (pri.with_installed(|| pred(16)), p1, 0));
-
-        reset_tls();
-        let (mut outer, mut nested) = (McScratch::default(), McScratch::default());
-        outer.compound_predictions[0].push(7);
-        let pof = || with_cbuf(|b| b[0].as_ptr());
-        let (a, b) = outer.with_installed(|| (pof(), nested.with_installed(pof)));
-        assert_eq!((a, outer.compound_predictions[0].as_slice()), (b, &[7][..]));
-        MC_INSTALL_DEPTH.with(|d| assert_eq!(d.get(), 0));
-        outer.compound_predictions[0] = vec![37];
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| outer.with_installed(|| panic!("mc panic")))).is_err());
-        MC_INSTALL_DEPTH.with(|d| assert_eq!(d.get(), 0));
-        assert!(outer.with_installed(|| with_cbuf(|b| b[0].as_slice() == [37])));
-        MC_INSTALL_DEPTH.with(|d| assert_eq!(d.get(), 0));
-        reset_tls();
+        let p1 = grown(&mut sc.compound_predictions[0], 64).as_ptr();
+        assert_eq!((p1, sc.compound_predictions[0].as_ptr(), sc.compound_predictions[1].capacity()), (grown(&mut sc.compound_predictions[0], 16).as_ptr(), p1, 0));
+        let op = u16::depth_vec(&mut sc.samples.0, &mut sc.samples.1);
+        op.resize(64, 0);
+        let op_ptr = op.as_ptr();
+        let op2 = u16::depth_vec(&mut sc.samples.0, &mut sc.samples.1);
+        op2.resize(16, 0);
+        assert_eq!(op2.as_ptr(), op_ptr);
 
         let (r0, r1) = (pat_fmt(PF::Yuv420, 17, 15, 11), pat_fmt(PF::Yuv420, 17, 15, 71));
         let mut cb = comp0([&r0, &r1], rc(0, 0, 8, 8), CompoundBlend::default());
         cb.rect.chroma_luma_x = 16;
         let (mut dir, mut gen_ws) = (ws(17, 15), ws(17, 15));
-        assert!(!crate::test_support::with_auto_backend!(bk => compound_average::predict_translational_direct(bk, &mut CurrentFrameSurface::Frame(&mut dir), &cb, ByteOffset::new(0))).unwrap());
+        assert!(!crate::test_support::with_auto_backend!(bk => compound_average::predict_translational_direct(bk, &mut CurrentFrameSurface::Frame(&mut dir), &cb, ByteOffset::new(0), &mut sc.compound_predictions[0])).unwrap());
         for w in [&mut dir, &mut gen_ws] {
-            crate::test_support::with_auto_backend!(bk => predict_compound_into(bk, &mut CurrentFrameSurface::Frame(w), &cb, ByteOffset::new(0))).unwrap();
+            crate::test_support::with_auto_backend!(bk => predict_compound_into(bk, &mut CurrentFrameSurface::Frame(w), &cb, ByteOffset::new(0), &mut sc)).unwrap();
         }
         for p in PLANES { assert_eq!(dir.samples(p).unwrap(), gen_ws.samples(p).unwrap()); }
 

@@ -3,8 +3,6 @@
 
 //! Compound blocks that blend through a mask: wedge, difference weight, and implicit edge mask.
 
-use std::cell::Cell;
-
 use splot_core::simd::SimdBackend;
 use splot_core::span::ByteOffset;
 use splot_recon::{
@@ -16,21 +14,20 @@ use splot_recon::{
 
 use super::super::mv_scaling::PlaneScaling;
 use super::{
-    CompoundBlend, CompoundMcBlock, compound_average_weights_are_uniform, grown, mc_planes,
-    predict_compound_average_into, predict_plane, translational_compound_plane, write_plane,
+    CompoundBlend, CompoundMcBlock, McScratch, Pred0Scratch, compound_average_weights_are_uniform,
+    grown, mc_planes, predict_compound_average_into, predict_plane_with_samples,
+    translational_compound_plane, write_plane_with_samples,
 };
 use crate::Result;
 
 mc_structs! {
-    #[derive(Default)]
-    struct Scratch { preds: [Vec<i16>; 2], wide: [Vec<i32>; 2], mask: Vec<u8> }
+    #[derive(Debug, Default)]
+    pub(super) struct Scratch { preds: [Vec<i16>; 2], wide: [Vec<i32>; 2], pub(super) mask: Vec<u8> }
     pub(super) struct PlaneLayout {
         pub(super) plane: PlaneId, pub(super) size: (usize, usize), pub(super) sub: (u32, u32),
         pub(super) chroma_sub: (u32, u32), pub(super) scalings: [PlaneScaling; 2], pub(super) frame: (usize, usize),
     }
 }
-
-std::thread_local! { static SCRATCH: Cell<Option<Scratch>> = const { Cell::new(None) }; }
 
 #[derive(Clone, Copy)]
 enum Preds<'a> {
@@ -44,16 +41,9 @@ enum BlendOut<'a> {
 }
 
 mc_fns! {
-    fn with_scratch[R](f: impl FnOnce(&mut Scratch) -> R) -> R => {
-        let mut s = SCRATCH.take().unwrap_or_default();
-        let r = f(&mut s);
-        SCRATCH.set(Some(s));
-        r
-    };
-
-    pub(super) fn predict[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, offset: ByteOffset) -> Result<bool> => {
+    pub(super) fn predict[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, offset: ByteOffset, mc: &mut McScratch) -> Result<bool> => {
         if block.warp_params.iter().any(Option::is_some) { return Ok(false); }
-        with_scratch(|s| predict_planes(backend, sink, block, offset, s)).map(|()| true)
+        predict_planes(backend, sink, block, offset, mc).map(|()| true)
     };
 
     fn fill_intermediates[T: ReconSample, P: splot_recon::CompoundPredictor + Copy + Default](
@@ -65,14 +55,15 @@ mc_fns! {
         Ok(())
     };
 
-    fn predict_planes[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, offset: ByteOffset, scratch: &mut Scratch) -> Result<()> => {
+    fn predict_planes[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, offset: ByteOffset, mc: &mut McScratch) -> Result<()> => {
         let (info, bit_depth) = (sink.info(), sink.info().bit_depth());
         let narrow = T::u8_slice(&[]).is_some() && bit_depth == BitDepth::Eight;
         let (storage, planes) = (info.storage_luma_size(), mc_planes(info.pixel_format()));
+        let (scratch, samples, compound) = (&mut mc.mask, &mut mc.samples, &mut mc.compound_predictions[0]);
         for (plane, sx, sy) in planes {
             if plane != PlaneId::Y && !block.has_chroma { continue; }
             if plane != PlaneId::Y && block.sub8x8_chroma {
-                predict_plane(backend, sink, block.references[0], plane, block.rect, block.mvs[0], block.interp, (sx, sy), offset)?;
+                predict_plane_with_samples(backend, sink, block.references[0], plane, block.rect, block.mvs[0], block.interp, (sx, sy), offset, samples)?;
                 continue;
             }
             let tr = translational_compound_plane(info, block, plane, sx, sy, offset)?;
@@ -85,23 +76,23 @@ mc_fns! {
             if let CompoundBlend::Average { implicit_mask, cwp_weight } = block.blend
                 && compound_average_weights_are_uniform(implicit_mask, cwp_weight, w, h, tr.plane.scalings, tr.plane.scalings, layout.frame)
             {
-                write_plane(backend, sink, plane, target, |out, stride| {
-                    Ok(predict_compound_average_into(backend, tr.plane.views, &tr.params, cwp_weight, None, None, out, stride)?)
+                write_plane_with_samples(backend, sink, plane, target, samples, |out, stride| {
+                    Ok(predict_compound_average_into(backend, tr.plane.views, &tr.params, cwp_weight, Pred0Scratch::Vec(compound), None, out, stride)?)
                 })?;
                 continue;
             }
             let len = w * h;
             let preds = if narrow { fill_intermediates(backend, &tr, &mut scratch.preds, len)?; Preds::Narrow([&scratch.preds[0][..len], &scratch.preds[1][..len]]) } else { fill_intermediates(backend, &tr, &mut scratch.wide, len)?; Preds::Wide([&scratch.wide[0][..len], &scratch.wide[1][..len]]) };
             let meta = (block.blend, (block.rect.luma_w, block.rect.luma_h), block.has_chroma && !block.sub8x8_chroma);
-            write_plane(backend, sink, plane, target, |out, stride| Ok(blend_plane(backend, meta, &layout, preds, &mut scratch.mask, (blend_out(out, bit_depth)?, stride), (bit_depth, T::TYPE_NAME))?))?;
+            write_plane_with_samples(backend, sink, plane, target, samples, |out, stride| Ok(blend_plane(backend, meta, &layout, preds, &mut scratch.mask, (blend_out(out, bit_depth)?, stride), (bit_depth, T::TYPE_NAME))?))?;
         }
         Ok(())
     };
 
-    pub(super) fn blend_warp_plane[T: ReconSample](backend: SimdBackend, block: &CompoundMcBlock<'_, T>, layout: &PlaneLayout, preds: [&[i32]; 2], (output, stride): (&mut [T], usize), bit_depth: BitDepth) -> splot_recon::Result<()> => {
+    pub(super) fn blend_warp_plane[T: ReconSample](backend: SimdBackend, block: &CompoundMcBlock<'_, T>, layout: &PlaneLayout, preds: [&[i32]; 2], mask: &mut Vec<u8>, (output, stride): (&mut [T], usize), bit_depth: BitDepth) -> splot_recon::Result<()> => {
         let meta = (block.blend, (block.rect.luma_w, block.rect.luma_h), block.has_chroma && !block.sub8x8_chroma);
         let out = blend_out(output, bit_depth)?;
-        with_scratch(|s| blend_plane(backend, meta, layout, Preds::Wide(preds), &mut s.mask, (out, stride), (bit_depth, T::TYPE_NAME)))
+        blend_plane(backend, meta, layout, Preds::Wide(preds), mask, (out, stride), (bit_depth, T::TYPE_NAME))
     };
 
     #[inline]

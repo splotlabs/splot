@@ -47,6 +47,7 @@ pub(super) struct GridProgram {
     cells: CompoundCells,
     pred: Pred,
     intermediate: Intermediate,
+    samples: super::SampleBuffers,
 }
 
 impl Default for GridProgram {
@@ -55,6 +56,7 @@ impl Default for GridProgram {
             cells: CompoundCells::default(),
             pred: [[0; MAX_MOTION_GRID_SUBBLOCK_SAMPLES]; 2],
             intermediate: [0; MAX_MOTION_GRID_SUBPEL_INTERMEDIATE],
+            samples: (Vec::new(), Vec::new()),
         }
     }
 }
@@ -332,7 +334,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         let [_, (_, sub_x, sub_y), _] = super::mc_planes(self.info.pixel_format());
         if self.block.sub8x8_chroma {
             for plane in [PlaneId::U, PlaneId::V] {
-                super::predict_plane(
+                super::predict_plane_with_samples(
                     self.backend,
                     sink,
                     self.block.references[0],
@@ -342,6 +344,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                     self.block.interp,
                     (sub_x, sub_y),
                     self.offset,
+                    &mut program.samples,
                 )?;
             }
             return Ok(());
@@ -516,6 +519,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
             cells: program,
             pred,
             intermediate,
+            samples: _,
         } = program;
         program.clear();
         let cell_in = CellInputs {
@@ -942,7 +946,7 @@ fn predict_cell<T: ReconSample>(
             views,
             params,
             cell_in.cwp_weight,
-            Some(&mut pred[0]),
+            super::Pred0Scratch::Slice(&mut pred[0]),
             Some(intermediate),
             output,
             output_stride,

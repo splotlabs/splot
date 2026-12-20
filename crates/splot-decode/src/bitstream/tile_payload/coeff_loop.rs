@@ -10,13 +10,12 @@ use splot_core::tables::conversion::{
     ADJUSTED_TX_SIZE, TX_HEIGHT, TX_HEIGHT_LOG2, TX_SIZE_SQR, TX_SIZE_SQR_UP, TX_WIDTH,
     TX_WIDTH_LOG2,
 };
-use splot_recon::TransformClass;
+use splot_recon::{ReconError, TransformClass};
 
 use super::cdf::block_read::{BlockSymbolTraceReadError, read_row, row_at};
 use super::cdf::{EobPtSize, TileCdfSubset};
 use super::coeff_state::TileCoeffStateError;
-pub use quant_state::CoeffQuantStateWriteError;
-use read_quant::CoeffReadQuantError;
+use super::general_intra_residual::GeneralIntraResidualError;
 
 pub mod base_level_pass;
 pub(crate) mod fsc_block;
@@ -49,38 +48,9 @@ pub_structs! {
 }
 
 error_enums! {
-    #[derive(Debug, thiserror::Error)]
-    pub enum CoeffBaseSymbolReadError {
-        #[error("coefficient base symbol read failed: {0}")]
-        SymbolRead(#[from] BlockSymbolTraceReadError),
-    }
-    #[derive(Debug, thiserror::Error)]
-    pub enum CoeffQuantPassError {
-        #[error("coefficient quant pass read_quant failed: {0}")]
-        ReadQuant(#[from] CoeffReadQuantError),
-        #[error("coefficient quant pass write failed: {0}")]
-        QuantState(#[from] CoeffQuantStateWriteError),
-    }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum CoeffParseErrorClass {
         Allocation, Malformed { spec_section: &'static str }, EntropyState, CoefficientState,
-    }
-    #[derive(Debug, thiserror::Error)]
-    pub enum CoeffLoopContextError {
-        #[error("coefficient context state error: {0}")]
-        State(#[from] TileCoeffStateError),
-        #[error("coefficient EOB literal read failed for {syntax}: {source}")]
-        EobLiteralRead { syntax: &'static str, #[source] source: CoreError },
-        #[error("coefficient EOB point {eob_pt} is outside the supported AV2 range 1..=11")]
-        InvalidEobPoint { eob_pt: usize },
-        #[error("coefficient EOB Pt512 extra value {eob_pt_extra} is reserved by AV2")]
-        InvalidPt512EobExtra { eob_pt_extra: u32 },
-        #[error("coefficient scan walk requires nonzero EOB, got {eob}")]
-        InvalidScanWalkEob { eob: usize },
-        #[error("coefficient scan walk EOB {eob} exceeds scan length {scan_len}")]
-        ScanWalkEobOutOfRange { eob: usize, scan_len: usize },
-        #[error("coefficient FSC scan walk EOB {eob} exceeds segment EOB {seg_eob}")]
-        FscScanWalkEobOutOfRange { eob: usize, seg_eob: usize },
     }
 }
 
@@ -139,7 +109,7 @@ impl NonZeroCoeffBlockStart {
 }
 
 crate_getters! {
-    pub(crate) fn read_nonzero_coeff_block_start(cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, tx: &'static TxGeometry, plane: usize, is_inter: bool) -> Result<NonZeroCoeffBlockStart, CoeffLoopContextError> =>
+    pub(crate) fn read_nonzero_coeff_block_start(cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, tx: &'static TxGeometry, plane: usize, is_inter: bool) -> Result<NonZeroCoeffBlockStart, GeneralIntraResidualError> =>
         Ok(NonZeroCoeffBlockStart { eob_read: read_nonzero_coeff_eob(cdfs, symbols, NonZeroCoeffEobSymbolInput { size: tx.eob_size, eob_ctx: eob_context(plane, is_inter) })?, tx });
     pub fn derive_coeff_max_level(entry: CoeffScanEntry, config: CoeffMaxLevelConfig) -> u32 =>
         if config.is_hidden && entry.scan_index() == 0 { NUM_BASE_LEVELS + 1 } else { visible_max_level(coeff_is_low_frequency(entry, config.plane, config.tx_class), config.plane) };
@@ -161,61 +131,56 @@ crate_getters! {
 }
 
 pub fn classify_coeff_parse_error(
-    error: &(dyn std::error::Error + 'static),
+    error: &GeneralIntraResidualError,
     syntax_spec_section: &'static str,
 ) -> CoeffParseErrorClass {
-    let (mut source, mut section) = (Some(error), syntax_spec_section);
-    while let Some(cur) = source {
-        if cur
-            .downcast_ref::<std::collections::TryReserveError>()
-            .is_some()
-        {
-            return CoeffParseErrorClass::Allocation;
+    use GeneralIntraResidualError as E;
+    let core_class = |source: &CoreError, section: &'static str| {
+        if matches!(source, CoreError::UnexpectedEof { .. }) {
+            CoeffParseErrorClass::Malformed {
+                spec_section: section,
+            }
+        } else {
+            CoeffParseErrorClass::EntropyState
         }
-        if matches!(
-            cur.downcast_ref::<CoeffLoopContextError>(),
-            Some(CoeffLoopContextError::InvalidPt512EobExtra { .. })
-        ) || matches!(
-            cur.downcast_ref::<quant_state::CoeffQuantStateWriteError>(),
-            Some(quant_state::CoeffQuantStateWriteError::QuantMagnitudeOutOfRange { .. })
-        ) {
-            return CoeffParseErrorClass::Malformed {
+    };
+    let bst_class = |source: &BlockSymbolTraceReadError, section: &'static str| match source {
+        BlockSymbolTraceReadError::Cdf(_) => CoeffParseErrorClass::EntropyState,
+        BlockSymbolTraceReadError::Symbol(err) => core_class(err, section),
+    };
+    match error {
+        E::CoeffParseState(TileCoeffStateError::Allocation(_))
+        | E::CoeffContextState {
+            source: TileCoeffStateError::Allocation(_),
+        }
+        | E::Reconstruct {
+            source: ReconError::WorkspaceAllocationFailed { .. },
+        } => CoeffParseErrorClass::Allocation,
+        E::InvalidPt512EobExtra { .. } | E::QuantMagnitudeOutOfRange { .. } => {
+            CoeffParseErrorClass::Malformed {
                 spec_section: "6.19.7.23",
-            };
-        }
-        if let Some(rq) = cur.downcast_ref::<CoeffReadQuantError>() {
-            section = "5.20.7.28";
-            if matches!(rq, CoeffReadQuantError::OverlongGolombPrefix { .. }) {
-                return CoeffParseErrorClass::Malformed {
-                    spec_section: "6.19.7.24",
-                };
             }
         }
-        if matches!(
-            cur.downcast_ref::<BlockSymbolTraceReadError>(),
-            Some(BlockSymbolTraceReadError::Cdf(_))
-        ) {
-            return CoeffParseErrorClass::EntropyState;
-        }
-        if let Some(core_err) = cur.downcast_ref::<CoreError>() {
-            return if matches!(core_err, CoreError::UnexpectedEof { .. }) {
-                CoeffParseErrorClass::Malformed {
-                    spec_section: section,
-                }
-            } else {
-                CoeffParseErrorClass::EntropyState
-            };
-        }
-        source = cur.source();
+        E::OverlongGolombPrefix { .. } => CoeffParseErrorClass::Malformed {
+            spec_section: "6.19.7.24",
+        },
+        E::CoeffRemainderLiteralRead { source, .. } => core_class(source, "5.20.7.28"),
+        E::EobLiteralRead { source, .. }
+        | E::CoeffSignLiteralRead { source }
+        | E::PaletteLiteral { source, .. } => core_class(source, syntax_spec_section),
+        E::CoeffSymbolRead(source)
+        | E::TransformPartitionRead { source }
+        | E::TransformTypeRead { source }
+        | E::PaletteSymbolRead { source } => bst_class(source, syntax_spec_section),
+        _ => CoeffParseErrorClass::CoefficientState,
     }
-    CoeffParseErrorClass::CoefficientState
 }
 
 pub(crate) fn read_nonzero_coeff_eob(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
     input: NonZeroCoeffEobSymbolInput,
-) -> Result<usize, CoeffLoopContextError> {
+) -> Result<usize, GeneralIntraResidualError> {
     let rows = cdfs.coeff_rows_mut();
     let ctx = input.eob_ctx;
     #[cfg(feature = "block-evidence")]
@@ -248,7 +213,7 @@ pub(crate) fn read_nonzero_coeff_eob(
         };
         let extra = read_eob_literal(symbols, extra_w, "eob_pt_extra")?;
         if matches!(input.size, EobPtSize::Pt512) && extra_w != 0 && extra == 3 {
-            return Err(CoeffLoopContextError::InvalidPt512EobExtra {
+            return Err(GeneralIntraResidualError::InvalidPt512EobExtra {
                 eob_pt_extra: extra,
             });
         }
@@ -268,7 +233,7 @@ pub(crate) fn read_nonzero_coeff_eob(
     }
     let eob_extra = read_row(symbols, rows.eob_extra()) != 0;
     if eob_pt > MAX_NONZERO_EOB_PT {
-        return Err(CoeffLoopContextError::InvalidEobPoint { eob_pt });
+        return Err(GeneralIntraResidualError::InvalidEobPoint { eob_pt });
     }
     let width = eob_pt - 3;
     let bits = read_eob_literal(symbols, width as u32, "eob_extra_bit")? as usize;
@@ -284,7 +249,7 @@ fn read_eob_literal(
     symbols: &mut SymbolDecoder<'_>,
     width: u32,
     syntax: &'static str,
-) -> Result<u32, CoeffLoopContextError> {
+) -> Result<u32, GeneralIntraResidualError> {
     if width == 0 {
         return Ok(0);
     }
@@ -294,7 +259,7 @@ fn read_eob_literal(
     }
     symbols
         .read_literal(width)
-        .map_err(|source| CoeffLoopContextError::EobLiteralRead { syntax, source })
+        .map_err(|source| GeneralIntraResidualError::EobLiteralRead { syntax, source })
 }
 
 #[cfg(test)]

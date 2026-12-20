@@ -27,6 +27,7 @@ inter_fns! {
         let superblocks = if sync_superblocks.is_empty() { superblock.as_slice() } else { sync_superblocks };
         if !superblocks.is_empty() {
             let workspace = workspace.ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
+            scratch.general_intra_mut().residual.quantizer.install_snapshot(shared.quantizer);
             for sb in superblocks {
                 let sb_entries = entries.get(sb.entries.clone()).ok_or(crate::DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
                 let last_reader = sb_entries.iter().rposition(|e| {
@@ -40,7 +41,10 @@ inter_fns! {
                     if motion_owed && let Some(clear) = entry.temporal_clear_record(sb.origin) { temporal.push(clear); }
                     match (&entry.state, entry.slot(slots)) {
                         (EntryState::Intra(cmd), _) => cmd.reconstruct(backend, residual_planes, residual_coeffs, scratch.general_intra_mut(), workspace, block_decoded, shared.tile_offset),
-                        (EntryState::Intrabc(_), Some(LeafSlot::Intrabc(cmd))) => cmd.reconstruct(backend, residual_blocks, residual_coeffs, workspace),
+                        (EntryState::Intrabc(_), Some(LeafSlot::Intrabc(cmd))) => {
+                            let (mc, res) = scratch.intrabc_mut();
+                            cmd.reconstruct(backend, residual_blocks, residual_coeffs, workspace, mc, res)
+                        }
                         (EntryState::Inter(_, placement), Some(LeafSlot::Inter(resolved))) => {
                             let cmd = deferred_recon::InterReconCommand::from_resolved(resolved, *placement, entry.publication.tree_block(sb.origin));
                             scratch.reconstruct(backend, &cmd, &mut CurrentFrameSurface::Frame(workspace), block_decoded, motion_owed.then_some(&mut *temporal), residual_blocks, residual_coeffs, shared)

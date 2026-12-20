@@ -8,7 +8,7 @@ use crate::bitstream::tile_payload::general_intra_residual::wide_angle_mapping;
 
 use super::super::super::cdf::block_read::BlockSymbolTraceReadError;
 use super::super::super::cdf::{TileCdfSelector, TileCdfSubset};
-use super::CoeffOrdinaryBranchError as E;
+use crate::bitstream::tile_payload::general_intra_residual::GeneralIntraResidualError as E;
 
 const DCT_DCT: usize = 0;
 const IDTX: usize = 9;

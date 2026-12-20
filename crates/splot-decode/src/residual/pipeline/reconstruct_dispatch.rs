@@ -79,8 +79,8 @@ impl ResidualPlanePlan {
         #[inline] pub(super) fn plane_neighbours(&self, frame: FrameTileCtx, block_decoded: &TileBlockDecodedState) -> NeighbourAvailability => {
             frame.neighbours((self.x.into(), self.y.into()), self.tx, self.plane_id, Some(block_decoded))
         };
-        pub fn reconstruct_u16(&self, ctx: &mut ReconStep<'_, u16>, block_decoded: &TileBlockDecodedState, block: CoeffBlock<'_>, palette_color_map: Option<&[u8]>) -> core::result::Result<(), GeneralIntraResidualError> => self.reconstruct(ctx, block_decoded, &[(self.plane_id, block)], palette_color_map);
-        pub fn reconstruct_chroma_pair_u16(&self, ctx: &mut ReconStep<'_, u16>, block_decoded: &TileBlockDecodedState, pair: [CoeffBlock<'_>; 2]) -> core::result::Result<(), GeneralIntraResidualError> => super::chroma_pair::reconstruct_chroma_pair(ctx, block_decoded, self, pair);
+        pub fn reconstruct_u16(&self, ctx: &mut ReconStep<'_, u16>, block_decoded: &TileBlockDecodedState, block: CoeffBlock<'_>, palette_color_map: Option<&[u8]>) -> core::result::Result<(), GeneralIntraResidualError> => { ctx.scratch.residual.quantizer.refresh_from_tls(); self.reconstruct(ctx, block_decoded, &[(self.plane_id, block)], palette_color_map) };
+        pub fn reconstruct_chroma_pair_u16(&self, ctx: &mut ReconStep<'_, u16>, block_decoded: &TileBlockDecodedState, pair: [CoeffBlock<'_>; 2]) -> core::result::Result<(), GeneralIntraResidualError> => { ctx.scratch.residual.quantizer.refresh_from_tls(); super::chroma_pair::reconstruct_chroma_pair(ctx, block_decoded, self, pair) };
         /// Reconstructs `blocks`: the luma block, or the chroma blocks that share this plan.
         pub fn reconstruct[T: ReconSample](&self, ctx: &mut ReconStep<'_, T>, block_decoded: &TileBlockDecodedState, blocks: &[(PlaneId, CoeffBlock<'_>)], palette_color_map: Option<&[u8]>) -> core::result::Result<(), GeneralIntraResidualError> => {
             let Some((_, coeffs)) = blocks.first() else { return Ok(()); };
@@ -95,14 +95,14 @@ impl ResidualPlanePlan {
             let edge_f = |ie, pid, ang: u16, role, edges, ws: &CurrentFrameWorkspace<T>| unit_edge_filter_for_plane(ie, ws, pid, i32::from(ang), role, edges, px, py, width, height);
             let mid_f = |ie, pid, ang: u16, edges, ws: &CurrentFrameWorkspace<T>| unit_middle_edge_filters(ie, ws, pid, i32::from(ang), apply_ibp, edges, px, py, width, height);
             let plan = if self.tx_partitioned || matches!(self.reconstruction, Plan::ChromaDirectional { .. }) { self.unit_directional_replan(ctx.luma_context) } else { self.reconstruction };
-            let (be, ws, sc) = (ctx.backend, &mut *ctx.workspace, &mut ctx.scratch.intra_prediction);
+            let (be, ws, sc) = (ctx.backend, &mut *ctx.workspace, &mut *ctx.scratch);
             match plan {
                 Plan::Luma(Luma::Palette { palette, use_tcq }) => {
                     let map = palette_color_map.ok_or(GeneralIntraResidualError::InvalidReconstructionState { context: "luma palette color map" })?;
                     let tg = luma_tgt(use_tcq, Some(ctx.luma_context))?;
                     let expected = tg.size.sample_count();
                     if map.len() != expected { return Err(GeneralIntraResidualError::PredictionLength { expected, actual: map.len() }); }
-                    with_palette_prediction(be, ws, sc, palette, map, |ws, pred| commit_intra_prediction(be, ws, *coeffs, pred, tg))
+                    with_palette_prediction(be, ws, sc, palette, map, |ws, res, pred| commit_intra_prediction(be, ws, res, *coeffs, pred, tg))
                 }
                 Plan::Luma(Luma::Smooth { mode, use_tcq }) => {
                     let nb = self.luma_corner_neighbours(ctx.frame, block_decoded);

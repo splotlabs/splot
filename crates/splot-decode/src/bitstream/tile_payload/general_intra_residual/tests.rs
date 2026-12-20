@@ -101,7 +101,8 @@ fn rec<T: splot_recon::ReconSample>(
     crate::test_support::with_auto_backend!(be => {
         ws.write_rect_block_with(be, plane_id, 0, 0, size, pred)?;
         let sink = &mut splot_recon::CurrentFrameSurface::Frame(&mut ws);
-        with_residual_scratch(|sc| add_coeff_block_residual_with(be, sink, sc, blk, &target))
+        let mut q = QuantizerContext::from_tls();
+        with_residual_scratch(|sc| add_coeff_block_residual_with(be, sink, sc, &mut q, blk, &target))
     })?;
     let rect = splot_recon::PlaneRect::new(0, 0, w, h)?;
     Ok(ws
@@ -570,20 +571,19 @@ fn secondary_scan_prefix_fsc_tcq_cctx_qm_and_compact_tails() {
         u => [123, 122, 124, 127, 123, 120, 119, 120, 125, 123, 124, 125, 125, 123, 124, 126];
         v => [127, 127, 127, 127, 128, 131, 131, 131, 128, 129, 129, 128, 128, 129, 129, 128];
     }
-    let qm_y = |tx, n, l| resolve_block_qm(PlaneId::Y, tx, n, n, l, l);
+    let qm_of = |pl, tx, n, l| QuantizerContext::from_tls().resolve_block_qm(pl, tx, n, n, l, l);
+    let qm_y = |tx, n, l| qm_of(PlaneId::Y, tx, n, l);
     assert!(qm_y(DCT_DCT, 32, 5).is_none());
     {
         let mut le8 = [[0u8; 3]; 16];
         (le8[0], le8[3]) = ([5, 2, 6], [9, 10, 11]);
-        let qm = QmFrameLevels {
+        let _s = FrameQmScope::install(Some(QmFrameLevels {
             levels_gt8: [8, 3, 4],
             levels_le8: le8,
-        };
-        let _s = FrameQmScope::install(Some(qm));
+        }));
         let y = qm_y(DCT_DCT, 32, 5).unwrap();
-        let cv = resolve_block_qm(PlaneId::V, DCT_DCT, 8, 8, 3, 3).unwrap();
-        let off = QM_OFFSET[tx_size_index(5, 5).unwrap()] as usize;
-        eqs! { (y.seg_level, y.plane_is_chroma, y.qm_offset) => (8, false, off); (cv.seg_level, cv.plane_is_chroma) => (6, true); }
+        let cv = qm_of(PlaneId::V, DCT_DCT, 8, 3).unwrap();
+        eqs! { (y.seg_level, y.plane_is_chroma, y.qm_offset) => (8, false, QM_OFFSET[tx_size_index(5, 5).unwrap()] as usize); (cv.seg_level, cv.plane_is_chroma) => (6, true); }
         let _seg = FrameQmSegmentScope::install(3);
         ok! { qm_y(DCT_DCT, 8, 3).unwrap().seg_level == 9; qm_y(IDTX, 32, 5).is_none(); }
     }
@@ -601,11 +601,10 @@ fn secondary_scan_prefix_fsc_tcq_cctx_qm_and_compact_tails() {
         ok! { qm_y(DCT_DCT, 4, 2).unwrap().user.is_some(); qm_y(DCT_DCT, 32, 5).unwrap().user.is_none(); }
     }
     {
-        let qm = QmFrameLevels {
+        let _f = FrameQmScope::install(Some(QmFrameLevels {
             levels_gt8: [NUM_CUSTOM_QMS as u8, 0, 0],
             levels_le8: [[0; 3]; 16],
-        };
-        let _f = FrameQmScope::install(Some(qm));
+        }));
         assert!(qm_y(DCT_DCT, 32, 5).is_none());
     }
     let mut arena = Vec::new();
@@ -628,14 +627,14 @@ fn secondary_scan_prefix_fsc_tcq_cctx_qm_and_compact_tails() {
     assert!(CoeffBlock::new(&inv, &arena).is_err());
     (inv.quant_len, inv.zero_tail) = (0, u16::MAX);
     eqs! { CoeffBlock::new(&inv, &arena).unwrap().dense_len() => usize::from(u16::MAX); }
-    let dlt = |o: i32| QuantizerDeltas {
+    let dlt = |o| QuantizerDeltas {
         y_dc: o,
         u_dc: 2 * o,
         v_dc: -o,
         u_ac: 3 * o,
         v_ac: -2 * o,
     };
-    let chk_q = |pl, q, d| eqs! { current_quantizers(pl, q, BD8) => (dc_quantizer(pl, q, d, BD8), ac_quantizer(pl, q, d, BD8)); };
+    let chk_q = |pl, q, d| eqs! { QuantizerContext::from_tls().quantizers(pl, q, BD8) => (dc_quantizer(pl, q, d, BD8), ac_quantizer(pl, q, d, BD8)); };
     let _outer = FrameQuantizerDeltasScope::install(dlt(5));
     for pl in [PlaneId::Y, PlaneId::U, PlaneId::V] {
         chk_q(pl, 120, dlt(5));

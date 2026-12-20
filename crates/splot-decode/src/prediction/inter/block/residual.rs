@@ -159,7 +159,7 @@ impl InterResidualReader<'_, '_> {
         };
         fn read_tx_size(&mut self, lossless: bool) -> Result<usize> =>
             if !lossless { max_tx_size(self.frontier.b_size.index()) }
-            else { read_lossless_tx_size(self.work_unit, self.symbols, self.frontier.b_size, false, true, true).map_err(|e| residual_read_error(&e, SPEC_TX_SIZE, self.tile_offset)) };
+            else { read_lossless_tx_size(self.work_unit, self.symbols, self.frontier.b_size, false, true, true).map_err(|e| residual_tx_size_read_error(&e, self.tile_offset)) };
         fn read_luma_chunk(&mut self, partition: LumaTxPartition, tx_size: usize, (chunk_x4, chunk_y4): (usize, usize)) -> Result<()> => {
             let (frontier, (mi_rows, mi_cols)) = (self.frontier, self.frame_mi);
             let (n4w, n4h) = (frontier.b_size.num_4x4_wide(), frontier.b_size.num_4x4_high());
@@ -302,7 +302,15 @@ inter_fns! {
         let sz = chroma_ref.size();
         coeff_ctx.reset_chroma_block_context(CoeffContextReset { plane: 1, c: chroma_ref.col(), r: chroma_ref.row(), w4: sz.num_4x4_wide(), h4: sz.num_4x4_high(), sub_x: subsampling.0, sub_y: subsampling.1 }).map_err(|_| residual_geometry_error())
     };
-    fn residual_read_error(error: &(dyn std::error::Error + 'static), spec_section: &'static str, tile_offset: ByteOffset) -> crate::error::DecodeError => {
+    fn residual_tx_size_read_error(error: &crate::bitstream::tile_payload::GeneralIntraBlockModeError, tile_offset: ByteOffset) -> crate::error::DecodeError => {
+        use crate::bitstream::tile_payload::{BlockSymbolTraceReadError as Bst, GeneralIntraBlockModeError as M};
+        match error {
+            M::SymbolRead { source: Bst::Symbol(splot_core::Error::UnexpectedEof { .. }), .. } => crate::pipeline::malformed_tile_payload(tile_offset, SPEC_TX_SIZE, error),
+            M::SymbolRead { .. } => DecodeHeaderStateError::InvalidInterResidualCoefficientEntropyState.into(),
+            _ => DecodeHeaderStateError::InvalidInterResidualCoefficientState.into(),
+        }
+    };
+    fn residual_read_error(error: &crate::bitstream::tile_payload::GeneralIntraResidualError, spec_section: &'static str, tile_offset: ByteOffset) -> crate::error::DecodeError => {
         use crate::bitstream::tile_payload::CoeffParseErrorClass as C;
         match crate::bitstream::tile_payload::classify_coeff_parse_error(error, spec_section) {
             C::Allocation => inter_allocation!("inter residual coefficient parse state"),

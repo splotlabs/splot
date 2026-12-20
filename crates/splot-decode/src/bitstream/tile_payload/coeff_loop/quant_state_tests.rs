@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
-use CoeffQuantStateWriteError as E;
 
 const DC: CoeffScanEntry = CoeffScanEntry::new(0, 0, 0, 0);
 

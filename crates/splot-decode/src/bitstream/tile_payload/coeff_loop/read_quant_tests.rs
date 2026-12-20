@@ -26,7 +26,7 @@ fn enc(q: u32, c_max: u32, prefix: u32, len: u32, rem: u32) -> Vec<u8> {
     e.write_literal(rem, len).unwrap();
     e.finish().unwrap().into_bytes()
 }
-fn read1(bytes: &[u8], avg: u32, level: u32, max: u32) -> Result<u32, CoeffReadQuantError> {
+fn read1(bytes: &[u8], avg: u32, level: u32, max: u32) -> Result<u32, E> {
     let mut syms = symbol_decoder(bytes, ByteOffset::new(0), CdfUpdateMode::Enabled);
     CoeffReadQuantState::new(cfg(false, avg)).read_one(&mut syms, 0, 9, level, max)
 }
@@ -61,12 +61,12 @@ fn state_carries_hr_average_between_entries() {
 fn invalid_max_level_is_rejected() {
     let mut syms = symbol_decoder(&[0xff, 0x80], ByteOffset::new(0), CdfUpdateMode::Enabled);
     let r = CoeffReadQuantState::new(cfg(true, 0)).read_one(&mut syms, 0, 9, 0, 0);
-    ok! { matches!(r, Err(CoeffReadQuantError::InvalidMaxLevel { max_level: 0, allow_tcq: true, .. })); }
+    ok! { matches!(r, Err(E::InvalidMaxLevel { max_level: 0, allow_tcq: true, .. })); }
 }
 #[test]
 fn golomb_prefix_boundary_is_writer_backed() {
     ok! {
         read1(&enc(5, 5, 20, 22, 0), 1, 2, 2).is_ok();
-        matches!(read1(&enc(5, 5, 21, 0, 0), 1, 2, 2), Err(CoeffReadQuantError::OverlongGolombPrefix { index: 0 }));
+        matches!(read1(&enc(5, 5, 21, 0, 0), 1, 2, 2), Err(E::OverlongGolombPrefix { index: 0 }));
     }
 }

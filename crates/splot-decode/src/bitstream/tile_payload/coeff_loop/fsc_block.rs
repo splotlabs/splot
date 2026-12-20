@@ -11,14 +11,12 @@ use super::super::cdf::block_read::row_at;
 use super::super::cdf::coeff_context::coeff_base_bob_ctx;
 use super::super::coeff_state::{
     CoeffBlockLines, CoeffLevelWords, CoeffNonzeroList, LEVEL_STRIDE, TileCoeffContextState,
-    TileCoeffStateError,
 };
-use super::ordinary_pass::CoeffOrdinaryPassError;
+use super::super::general_intra_residual::{GeneralIntraResidualError, resize_zero_arena};
 use super::quant_state::{
-    CoeffQuantStateAccumulator, CoeffQuantStateConfig, CoeffQuantStateWriteError,
-    NonZeroCoeffQuantState,
+    CoeffQuantStateAccumulator, CoeffQuantStateConfig, NonZeroCoeffQuantState,
 };
-use super::read_quant::{CoeffReadQuantConfig, CoeffReadQuantError, CoeffReadQuantState};
+use super::read_quant::{CoeffReadQuantConfig, CoeffReadQuantState};
 use super::transform_block::{LEVEL_WORD, entry_grid, entry_pos, grid_scan};
 use super::{COEFF_BASE_RANGE, NUM_BASE_LEVELS, NonZeroCoeffBlockStart};
 
@@ -26,37 +24,23 @@ const FSC_MAX_LEVEL: u32 = NUM_BASE_LEVELS + COEFF_BASE_RANGE + 1;
 const POSITIVE_SHIFT: u32 = 26;
 const NEGATIVE_SHIFT: u32 = 29;
 
-error_enums! {
-    #[derive(Debug, thiserror::Error)]
-    pub enum CoeffFscBranchError {
-        #[error("coefficient FSC scan failed: {0}")]
-        Scan(#[from] CoeffOrdinaryPassError),
-        #[error("coefficient FSC state error: {0}")]
-        State(#[from] TileCoeffStateError),
-        #[error("coefficient FSC read_quant failed: {0}")]
-        ReadQuant(#[from] CoeffReadQuantError),
-        #[error("coefficient FSC quant write failed: {0}")]
-        QuantState(#[from] CoeffQuantStateWriteError),
-    }
-}
-
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn decode_fsc_transform_block(
     state: &mut TileCoeffContextState,
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
     start: &NonZeroCoeffBlockStart,
     lines: &CoeffBlockLines,
-    quant: &mut [i32],
-) -> Result<usize, CoeffFscBranchError> {
+    arena: &mut Vec<i32>,
+    start_idx: usize,
+    mask: usize,
+) -> Result<usize, GeneralIntraResidualError> {
     let seg_eob = start.coeff_count();
     let scan = grid_scan(TransformClass::TwoD, start.tx(), seg_eob)?;
     let eob = start.eob_read();
-    let bob = seg_eob.checked_sub(eob).ok_or_else(|| {
-        CoeffOrdinaryPassError::from(super::CoeffLoopContextError::FscScanWalkEobOutOfRange {
-            eob,
-            seg_eob,
-        })
-    })?;
+    let bob = seg_eob
+        .checked_sub(eob)
+        .ok_or(GeneralIntraResidualError::FscScanWalkEobOutOfRange { eob, seg_eob })?;
     let (_, _, levels, nonzero) = state.dc_lines_and_levels(0)?;
     let block = Block {
         entries: &scan[bob..],
@@ -65,7 +49,14 @@ pub(crate) fn decode_fsc_transform_block(
         size_ctx: usize::from(start.tx().size_ctx).min(2),
     };
     let mut nonzero_len = 0;
-    let result = block.decode_levels(cdfs, symbols, (levels, nonzero, &mut nonzero_len), quant);
+    let result = block.decode_levels(
+        cdfs,
+        symbols,
+        (levels, nonzero, &mut nonzero_len),
+        arena,
+        start_idx,
+        mask,
+    );
     for &entry in nonzero.get(..nonzero_len).unwrap_or_default() {
         levels[entry_grid(entry) + LEVEL_STRIDE + 1] = 0;
     }
@@ -99,8 +90,10 @@ impl Block<'_> {
         cdfs: &mut TileCdfSubset,
         symbols: &mut SymbolDecoder<'_>,
         (levels, nonzero, nonzero_len): (&mut CoeffLevelWords, &mut CoeffNonzeroList, &mut usize),
-        quant: &mut [i32],
-    ) -> Result<(usize, NonZeroCoeffQuantState), CoeffFscBranchError> {
+        arena: &mut Vec<i32>,
+        start_idx: usize,
+        mask: usize,
+    ) -> Result<(usize, NonZeroCoeffQuantState), GeneralIntraResidualError> {
         let rows = cdfs.coeff_rows_mut();
         let bob_ctx = coeff_base_bob_ctx(self.bob, self.seg_eob);
         #[cfg(feature = "block-evidence")]
@@ -149,8 +142,13 @@ impl Block<'_> {
             use_tcq: false,
             lossless: false,
         });
-        let (mut end, mut level_sum) = (0, 0u32);
-        for &entry in nonzero.get(..*nonzero_len).unwrap_or_default() {
+        let nz = nonzero.get(..*nonzero_len).unwrap_or_default();
+        let end = nz.iter().fold(0usize, |m, &e| m.max(entry_pos(e) + 1));
+        let stored_end = start_idx + ((end + mask) & !mask);
+        resize_zero_arena(arena, stored_end, 512, "coefficient arena")?;
+        let quant = &mut arena[start_idx..start_idx + end];
+        let mut level_sum = 0u32;
+        for &entry in nz {
             let grid = entry_grid(entry);
             let at = grid + LEVEL_STRIDE + 1;
             let word = levels[at];
@@ -188,10 +186,7 @@ impl Block<'_> {
             }
             level_sum += magnitude;
             let mag = magnitude as i32;
-            if let Some(slot) = quant.get_mut(pos) {
-                *slot = if sign { -mag } else { mag };
-                end = end.max(pos + 1);
-            }
+            quant[pos] = if sign { -mag } else { mag };
         }
         Ok((
             end,

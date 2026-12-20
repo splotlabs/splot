@@ -11,7 +11,6 @@ use super::super::super::cdf::{
 };
 use super::super::super::coeff_state::TileCoeffContextState;
 use super::super::super::test_support::encode_symbol_sequence_with_tail as enc;
-use super::super::read_quant::CoeffReadQuantError;
 use super::super::{EobPtSize, TX_GEOMETRY, read_nonzero_coeff_block_start};
 use super::*;
 
@@ -33,8 +32,8 @@ fn decode(
     st: &mut TileCoeffContextState,
     t: &mut TileCdfSubset,
     syms: &mut SymbolDecoder<'_>,
-    q: &mut [i32; 16],
-) -> Result<usize, CoeffFscBranchError> {
+    q: &mut Vec<i32>,
+) -> Result<usize, GeneralIntraResidualError> {
     let start = read_nonzero_coeff_block_start(t, syms, &TX_GEOMETRY[0], 0, false).unwrap();
     decode_fsc_transform_block(
         st,
@@ -43,6 +42,8 @@ fn decode(
         &start,
         &st.block_lines(0, [1, 1, 1, 1]).unwrap(),
         q,
+        0,
+        3,
     )
 }
 fn clear(st: &mut TileCoeffContextState) -> bool {
@@ -64,12 +65,12 @@ fn assert_decodes_fsc_pair(st: &mut TileCoeffContextState) {
         e.write_unary(1, 5).unwrap();
         e.write_literal(1, 1).unwrap();
     });
-    let (mut t, mut quant, mut exp) = (new_tile(), [0; 16], [0; 16]);
+    let (mut t, mut quant, mut exp) = (new_tile(), Vec::new(), [0; 16]);
     (exp[11], exp[15]) = (-9, 9);
     let mut syms = symbol_decoder(&pay, ByteOffset::new(0), CdfUpdateMode::Enabled);
     let end = decode(st, &mut t, &mut syms, &mut quant).unwrap();
     eqs! {
-        (end, quant, syms.symbol_count()) => (16, exp, 13);
+        (end, quant.as_slice(), syms.symbol_count()) => (16, &exp[..], 13);
         (st.above_level(0).unwrap()[1], st.left_level(0).unwrap()[1], st.above_dc(0).unwrap()[1]) => (4, 4, 0);
     }
     ok! { t == exp_t; syms.finish().is_ok(); clear(st); }
@@ -91,11 +92,11 @@ fn fsc_block_overlong_remainder_fails_and_leaves_the_grid_and_context_clean() {
         e.write_unary(5, 5).unwrap();
         e.write_unary(21, 21).unwrap();
     });
-    let (mut t, mut st, mut quant) = (new_tile(), ctx(), [0; 16]);
+    let (mut t, mut st, mut quant) = (new_tile(), ctx(), Vec::new());
     let before = st.clone();
     let mut syms = symbol_decoder(&pay, ByteOffset::new(0), CdfUpdateMode::Enabled);
     let res = decode(&mut st, &mut t, &mut syms, &mut quant);
-    ok! { matches!(res, Err(CoeffFscBranchError::ReadQuant(CoeffReadQuantError::OverlongGolombPrefix { index: 0 }))); }
+    ok! { matches!(res, Err(GeneralIntraResidualError::OverlongGolombPrefix { index: 0 })); }
     for p in 0..3 {
         eqs! { st.above_line(p).unwrap() => before.above_line(p).unwrap(); st.left_line(p).unwrap() => before.left_line(p).unwrap(); }
     }
@@ -105,7 +106,7 @@ fn fsc_block_overlong_remainder_fails_and_leaves_the_grid_and_context_clean() {
 #[test]
 fn fsc_block_at_payload_end_decodes_without_panicking_and_cleans_the_grid() {
     let (pay, _) = enc(&[(EOB16, 1)], |_, _| {});
-    let (mut t, mut st, mut quant) = (new_tile(), ctx(), [0; 16]);
+    let (mut t, mut st, mut quant) = (new_tile(), ctx(), Vec::new());
     let mut syms = symbol_decoder(&pay, ByteOffset::new(0), CdfUpdateMode::Enabled);
     let _ = decode(&mut st, &mut t, &mut syms, &mut quant);
     assert!(clear(&mut st));

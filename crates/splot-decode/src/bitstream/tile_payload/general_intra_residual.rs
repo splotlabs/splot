@@ -25,8 +25,7 @@ use splot_recon::{
 use super::cdf::block_context::{IntraYMode, txb_skip_ctx_luma, v_txb_skip_ctx};
 use super::cdf::block_read::{BlockSymbolTraceReadError, read_row, row_at};
 use super::cdf::{BlockCdfRows, TileCdfSelector as S};
-use super::coeff_loop::fsc_block::{CoeffFscBranchError, decode_fsc_transform_block};
-use super::coeff_loop::ordinary_pass::CoeffOrdinaryBranchError;
+use super::coeff_loop::fsc_block::decode_fsc_transform_block;
 use super::coeff_loop::ordinary_pass::geometry::{
     CoeffOrdinaryBranchTxSetBaseConfig, CoeffOrdinaryTxSizeGeometryConfig, lossless_plane_tx_type,
     read_lossless_inter_plane_tx_type, resolve_mode_to_txfm_plane_tx_type,
@@ -34,9 +33,7 @@ use super::coeff_loop::ordinary_pass::geometry::{
 use super::coeff_loop::transform_block::{
     CoeffTransformBlockInput, decode_ordinary_transform_block, scan_extent,
 };
-use super::coeff_loop::{
-    CoeffLoopContextError, TX_GEOMETRY, TxGeometry, read_nonzero_coeff_block_start,
-};
+use super::coeff_loop::{TX_GEOMETRY, TxGeometry, read_nonzero_coeff_block_start};
 use super::coeff_state::{
     CUL_LEVEL_MASK, CoeffBlockLines, TileCoeffContextState, TileCoeffStateError,
 };
@@ -177,12 +174,58 @@ error_enums! {
         CoeffSpanOutOfRange,
         #[error("general intra luma coefficient context state failed: {source}")]
         CoeffContextState { source: TileCoeffStateError },
-        #[error("general intra luma staged nonzero EOB read failed: {source}")]
-        NonZeroStart { source: CoeffLoopContextError },
-        #[error("general intra luma staged nonzero coefficient pass failed: {source}")]
-        StagedNonZeroPass { source: CoeffOrdinaryBranchError },
-        #[error("general intra luma staged FSC coefficient pass failed: {source}")]
-        StagedFscPass { source: CoeffFscBranchError },
+        #[error("coefficient context state error: {0}")]
+        CoeffParseState(#[from] TileCoeffStateError),
+        #[error("coefficient symbol read failed: {0}")]
+        CoeffSymbolRead(#[from] BlockSymbolTraceReadError),
+        #[error("coefficient EOB literal read failed for {syntax}: {source}")]
+        EobLiteralRead { syntax: &'static str, #[source] source: CoreError },
+        #[error("coefficient EOB point {eob_pt} is outside the supported AV2 range 1..=11")]
+        InvalidEobPoint { eob_pt: usize },
+        #[error("coefficient EOB Pt512 extra value {eob_pt_extra} is reserved by AV2")]
+        InvalidPt512EobExtra { eob_pt_extra: u32 },
+        #[error("coefficient scan walk requires nonzero EOB, got {eob}")]
+        InvalidScanWalkEob { eob: usize },
+        #[error("coefficient scan walk EOB {eob} exceeds scan length {scan_len}")]
+        ScanWalkEobOutOfRange { eob: usize, scan_len: usize },
+        #[error("coefficient FSC scan walk EOB {eob} exceeds segment EOB {seg_eob}")]
+        FscScanWalkEobOutOfRange { eob: usize, seg_eob: usize },
+        #[error("coefficient sign literal read failed: {source}")]
+        CoeffSignLiteralRead { #[source] source: CoreError },
+        #[error("coefficient read_quant input {index} has invalid maxLevel {max_level}")]
+        InvalidMaxLevel { index: usize, max_level: u32, allow_tcq: bool },
+        #[error("coefficient read_quant input {index} literal read failed for {syntax}: {source}")]
+        CoeffRemainderLiteralRead { index: usize, syntax: &'static str, #[source] source: CoreError },
+        #[error("coefficient read_quant input {index} has an overlong Golomb prefix")]
+        OverlongGolombPrefix { index: usize },
+        #[error("coefficient quant input {index} overflowed during {operation}")]
+        QuantOverflow { index: usize, operation: &'static str },
+        #[error("coefficient quant input {index} has nonconforming magnitude {magnitude}; expected less than 1 << 20")]
+        QuantMagnitudeOutOfRange { index: usize, magnitude: u32 },
+        #[error("coefficient quant length {quant_len} exceeds the block's {coeff_count} coefficients")]
+        QuantLenExceedsBlock { quant_len: usize, coeff_count: usize },
+        #[error("coefficient base/level config cannot enable parity hiding and TCQ together")]
+        InconsistentParityAndTcq,
+        #[error("coefficient base/level config enables parity hiding or TCQ outside their planes and classes")]
+        UnsupportedToolClass,
+        #[error("ordinary coefficient branch invalid transform size index {tx_size}")]
+        InvalidTransformSize { tx_size: usize },
+        #[error("ordinary coefficient branch invalid {table}[{tx_size}] transform-size table value {value}")]
+        InvalidTransformSizeTableValue { table: &'static str, tx_size: usize, value: i32 },
+        #[error("ordinary coefficient branch invalid UVMode {uv_mode} for Mode_To_Txfm")]
+        InvalidUvMode { uv_mode: usize },
+        #[error("ordinary coefficient branch invalid intra transform set {tx_set}")]
+        InvalidIntraTransformSet { tx_set: usize },
+        #[error("ordinary coefficient branch invalid inter transform set {tx_set}")]
+        InvalidInterTransformSet { tx_set: usize },
+        #[error("ordinary coefficient branch invalid Mode_To_Txfm[{uv_mode}] table value {value}")]
+        InvalidModeToTxfmTableValue { uv_mode: usize, value: i32 },
+        #[error("ordinary coefficient branch luma TxTypes value {tx_type} is out of range")]
+        InvalidLumaTxType { tx_type: usize },
+        #[error("ordinary coefficient branch chroma-inter TxTypes value {tx_type} is out of range")]
+        InvalidChromaInterTxType { tx_type: usize },
+        #[error("ordinary coefficient branch directional UVMode {uv_mode} angle_delta_uv {angle_delta_uv} overflowed")]
+        DirectionalAngleOverflow { uv_mode: usize, angle_delta_uv: i32 },
         #[error("general intra luma transform partition symbol read failed: {source}")]
         TransformPartitionRead { source: BlockSymbolTraceReadError },
         #[error("general intra luma transform partition table {table} has invalid index {index}")]
@@ -213,10 +256,162 @@ error_enums! {
 }
 
 pub_structs! {
-    struct FrameQuantizerTls {
-        deltas: Cell<QuantizerDeltas>, qm: Cell<Option<QmFrameLevels>>,
-        segment_id: Cell<usize>, cache: [Cell<[u32; 3]>; 3],
+    pub struct QuantizerContext {
+        deltas: QuantizerDeltas, qm: Option<QmFrameLevels>, user_qm: Option<FrameUserQmLevels>,
+        segment_id: usize, cache: [[u32; 3]; 3], frame_bound: bool,
     }
+}
+impl Default for QuantizerContext {
+    fn default() -> Self {
+        Self {
+            deltas: ZERO_QUANTIZER_DELTAS,
+            qm: None,
+            user_qm: None,
+            segment_id: 0,
+            cache: [[0; 3]; 3],
+            frame_bound: false,
+        }
+    }
+}
+#[inline]
+fn same_user_qm(a: Option<&FrameUserQmLevels>, b: Option<&FrameUserQmLevels>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+impl QuantizerContext {
+    pub(crate) fn from_tls() -> Self {
+        let mut ctx = Self::default();
+        ctx.refresh_from_tls();
+        ctx
+    }
+
+    #[inline]
+    pub(crate) const fn is_frame_bound(&self) -> bool {
+        self.frame_bound
+    }
+
+    #[inline]
+    pub(crate) fn refresh_from_tls(&mut self) {
+        let (deltas, qm, segment_id) =
+            FRAME_QUANTIZER_TLS.with(|t| (t.deltas.get(), t.qm.get(), t.segment_id.get()));
+        if self.deltas != deltas {
+            self.cache = [[0; 3]; 3];
+            self.deltas = deltas;
+        }
+        self.qm = qm;
+        self.segment_id = segment_id;
+        FRAME_USER_QM.with(|c| {
+            let borrow = c.borrow();
+            if !same_user_qm(self.user_qm.as_ref(), borrow.as_ref()) {
+                self.user_qm.clone_from(&borrow);
+            }
+        });
+        self.frame_bound = false;
+    }
+
+    #[inline]
+    pub(crate) fn install_snapshot(&mut self, snapshot: &FrameQuantizerSnapshot) {
+        if self.deltas != snapshot.deltas {
+            self.cache = [[0; 3]; 3];
+            self.deltas = snapshot.deltas;
+        }
+        self.qm = snapshot.qm;
+        if !same_user_qm(self.user_qm.as_ref(), snapshot.user_qm.as_ref()) {
+            self.user_qm.clone_from(&snapshot.user_qm);
+        }
+        self.frame_bound = true;
+    }
+
+    #[inline]
+    pub(crate) fn set_segment(&mut self, segment_id: usize) {
+        self.segment_id = segment_id;
+    }
+
+    #[inline]
+    pub(super) fn quantizers(
+        &mut self,
+        plane: PlaneId,
+        qindex: u32,
+        bit_depth: BitDepth,
+    ) -> (u32, u32) {
+        let (key, index) = (
+            qindex.wrapping_add(1) & 0xFF_FFFF | u32::from(bit_depth.bits()) << 24,
+            plane_index(plane),
+        );
+        let [cached, dc, ac] = self.cache[index];
+        if cached == key && qindex < 0xFF_FFFF {
+            return (dc, ac);
+        }
+        let (dc, ac) = (
+            dc_quantizer(plane, qindex, self.deltas, bit_depth),
+            ac_quantizer(plane, qindex, self.deltas, bit_depth),
+        );
+        self.cache[index] = [key, dc, ac];
+        (dc, ac)
+    }
+
+    #[inline]
+    pub(crate) fn block_qm_level(
+        &self,
+        plane_id: PlaneId,
+        tx: usize,
+        tw: usize,
+        th: usize,
+    ) -> Option<(usize, usize)> {
+        let levels = self.qm?;
+        if tx >= IDTX {
+            return None;
+        }
+        let pi = plane_index(plane_id);
+        let lvl = usize::from(if tw > 8 || th > 8 {
+            levels.levels_gt8[pi]
+        } else {
+            levels
+                .levels_le8
+                .get(self.segment_id)
+                .map_or(NUM_CUSTOM_QMS as u8, |l| l[pi])
+        });
+        (lvl < NUM_CUSTOM_QMS).then_some((lvl, pi))
+    }
+
+    #[inline]
+    pub(super) fn resolve_block_qm(
+        &self,
+        plane_id: PlaneId,
+        tx: usize,
+        tw: usize,
+        th: usize,
+        lw: u32,
+        lh: u32,
+    ) -> Option<QmDequant> {
+        let (seg_level, pi) = self.block_qm_level(plane_id, tx, tw, th)?;
+        let qm_offset = usize::try_from(*QM_OFFSET.get(tx_size_index(lw, lh).ok()?)?).ok()?;
+        let transform = match tw.cmp(&th) {
+            Ordering::Less => 2,
+            Ordering::Greater => 1,
+            Ordering::Equal => 0,
+        };
+        let user = (tw <= 8 && th <= 8)
+            .then(|| {
+                self.user_qm
+                    .as_ref()
+                    .and_then(|u| u[seg_level].as_ref()?.transforms[transform][pi].clone())
+            })
+            .flatten();
+        Some(QmDequant {
+            seg_level,
+            plane_is_chroma: pi != 0,
+            qm_offset,
+            user,
+        })
+    }
+}
+
+pub_structs! {
+    struct FrameQuantizerTls { deltas: Cell<QuantizerDeltas>, qm: Cell<Option<QmFrameLevels>>, segment_id: Cell<usize> }
 }
 impl FrameQuantizerTls {
     const fn new() -> Self {
@@ -224,11 +419,7 @@ impl FrameQuantizerTls {
             deltas: Cell::new(ZERO_QUANTIZER_DELTAS),
             qm: Cell::new(None),
             segment_id: Cell::new(0),
-            cache: [const { Cell::new([0; 3]) }; 3],
         }
-    }
-    fn clear_cache(&self) {
-        self.cache.iter().for_each(|s| s.set([0; 3]));
     }
 }
 thread_local! {
@@ -238,25 +429,25 @@ thread_local! {
 }
 
 macro_rules! frame_cell_scope {
-    ($name:ident, $field:ident, $value:ty $(, clear_cache: $clear:tt)?) => {
+    ($name:ident, $field:ident, $value:ty) => {
         pub struct $name($value, PhantomData<*const ()>);
         impl $name {
             #[inline]
             pub fn install(value: $value) -> Self {
-                FRAME_QUANTIZER_TLS.with(|tls| { $( let _ = $clear; tls.clear_cache(); )? Self(tls.$field.replace(value), PhantomData) })
+                FRAME_QUANTIZER_TLS.with(|tls| Self(tls.$field.replace(value), PhantomData))
             }
         }
         impl Drop for $name {
             #[inline]
             fn drop(&mut self) {
-                FRAME_QUANTIZER_TLS.with(|tls| { $( let _ = $clear; tls.clear_cache(); )? tls.$field.set(self.0); });
+                FRAME_QUANTIZER_TLS.with(|tls| tls.$field.set(self.0));
             }
         }
     };
 }
 frame_cell_scope!(FrameQmScope, qm, Option<QmFrameLevels>);
 frame_cell_scope!(FrameQmSegmentScope, segment_id, usize);
-frame_cell_scope!(FrameQuantizerDeltasScope, deltas, QuantizerDeltas, clear_cache: true);
+frame_cell_scope!(FrameQuantizerDeltasScope, deltas, QuantizerDeltas);
 
 pub struct FrameUserQmScope(Option<FrameUserQmLevels>, PhantomData<*const ()>);
 impl FrameUserQmScope {
@@ -271,7 +462,7 @@ impl Drop for FrameUserQmScope {
 crate_getters! {
     const fn plane_index(plane: PlaneId) -> usize => match plane { PlaneId::Y => 0, PlaneId::U => 1, PlaneId::V => 2 };
     #[cfg(feature = "block-evidence")]
-    pub fn evidence_dequant_params(qindex: u32, plane: PlaneId, (w, h): (usize, usize), tx: usize, use_tcq: bool, bd: BitDepth) -> DequantBlockParams => reconstruct::reconstruct_block_setup((qindex, plane, bd), (w.ilog2(), h.ilog2(), tx), (use_tcq, false, false, None)).params;
+    pub fn evidence_dequant_params(qindex: u32, plane: PlaneId, (w, h): (usize, usize), tx: usize, use_tcq: bool, bd: BitDepth) -> DequantBlockParams => reconstruct::reconstruct_block_setup_with(&mut QuantizerContext::from_tls(), (qindex, plane, bd), (w.ilog2(), h.ilog2(), tx), (use_tcq, false, false, None)).params;
     pub fn luma_partition_record_fills_block(fills: bool, count: usize, rec: LumaTransformPartitionRecord, sx: usize, sy: usize) -> bool => fills && count == 1 && rec.x == sx && rec.y == sy;
     pub fn luma_transform_record_starts_in_frame(rec: &LumaTransformPartitionRecord, fw: usize, fh: usize) -> bool => rec.x < fw && rec.y < fh;
     pub fn luma_transform_records_for_partition(sx: usize, sy: usize, tx: usize, part: LumaTxPartition) -> Res<LumaTransformPartitionUnits> => LumaTransformPartitionUnits::new(sx & !(MI_SIZE - 1), sy & !(MI_SIZE - 1), tx, part);
@@ -307,28 +498,6 @@ crate_getters! {
     pub fn txb_skip_tx_size_ctx(tx_size: usize) -> usize => TX_GEOMETRY.get(tx_size).map_or(0, |tx| usize::from(tx.size_ctx));
 }
 
-#[inline]
-pub(super) fn current_quantizers(plane: PlaneId, qindex: u32, bit_depth: BitDepth) -> (u32, u32) {
-    let (key, index) = (
-        qindex.wrapping_add(1) & 0xFF_FFFF | u32::from(bit_depth.bits()) << 24,
-        plane_index(plane),
-    );
-    FRAME_QUANTIZER_TLS.with(|tls| {
-        let slot = &tls.cache[index];
-        let [cached, dc, ac] = slot.get();
-        if cached == key && qindex < 0xFF_FFFF {
-            return (dc, ac);
-        }
-        let deltas = tls.deltas.get();
-        let (dc, ac) = (
-            dc_quantizer(plane, qindex, deltas, bit_depth),
-            ac_quantizer(plane, qindex, deltas, bit_depth),
-        );
-        slot.set([key, dc, ac]);
-        (dc, ac)
-    })
-}
-
 impl FrameQuantizerSnapshot {
     crate_getters! {
         pub(crate) fn capture() -> Self {
@@ -339,57 +508,6 @@ impl FrameQuantizerSnapshot {
             FrameQuantizerDeltasScope::install(self.deltas), FrameQmScope::install(self.qm), FrameUserQmScope::install(self.user_qm.clone()),
         );
     }
-}
-
-#[inline]
-fn block_qm_level(plane_id: PlaneId, tx: usize, tw: usize, th: usize) -> Option<(usize, usize)> {
-    FRAME_QUANTIZER_TLS.with(|tls| {
-        let levels = tls.qm.get()?;
-        if tx >= IDTX {
-            return None;
-        }
-        let pi = plane_index(plane_id);
-        let lvl = usize::from(if tw > 8 || th > 8 {
-            levels.levels_gt8[pi]
-        } else {
-            levels
-                .levels_le8
-                .get(tls.segment_id.get())
-                .map_or(NUM_CUSTOM_QMS as u8, |l| l[pi])
-        });
-        (lvl < NUM_CUSTOM_QMS).then_some((lvl, pi))
-    })
-}
-
-#[inline]
-fn resolve_block_qm(
-    plane_id: PlaneId,
-    tx: usize,
-    tw: usize,
-    th: usize,
-    lw: u32,
-    lh: u32,
-) -> Option<QmDequant> {
-    let (seg_level, pi) = block_qm_level(plane_id, tx, tw, th)?;
-    let qm_offset = usize::try_from(*QM_OFFSET.get(tx_size_index(lw, lh).ok()?)?).ok()?;
-    let transform = match tw.cmp(&th) {
-        Ordering::Less => 2,
-        Ordering::Greater => 1,
-        Ordering::Equal => 0,
-    };
-    let user = (tw <= 8 && th <= 8)
-        .then(|| {
-            FRAME_USER_QM.with(|c| {
-                c.borrow().as_ref()?[seg_level].as_ref()?.transforms[transform][pi].clone()
-            })
-        })
-        .flatten();
-    Some(QmDequant {
-        seg_level,
-        plane_is_chroma: pi != 0,
-        qm_offset,
-        user,
-    })
 }
 
 impl LumaTxPartition {
@@ -847,8 +965,7 @@ fn decode_nonzero_plane_coeffs(
     } = *site;
     let plane = block.plane;
     let geom = CoeffOrdinaryTxSizeGeometryConfig { plane, tx_size };
-    let start = read_nonzero_coeff_block_start(cdfs, symbols, tx, plane, block.is_inter)
-        .map_err(|source| E::NonZeroStart { source })?;
+    let start = read_nonzero_coeff_block_start(cdfs, symbols, tx, plane, block.is_inter)?;
     let eob = start.eob_read();
     let lossless = block
         .segment_lossless
@@ -901,35 +1018,26 @@ fn decode_nonzero_plane_coeffs(
     let mask = usize::from(!scan_order) * (usize::from(tx.width) - 1);
     let stored = |len: usize| start_idx + ((len + mask) & !mask);
     let tx_class = splot_recon::tx_class(plane_tx_type);
-    let extent = if scan_order {
-        eob
-    } else {
-        scan_extent(tx_class, tx, eob)
-    };
-    let new_len = if use_fsc {
-        start_idx + coeff_count
-    } else {
-        stored(extent)
-    };
-    resize_zero_arena(arena, new_len, 512, "coefficient arena")?;
     #[cfg(feature = "block-evidence")]
     let coding;
     if use_fsc {
-        let qend = decode_fsc_transform_block(
-            context,
-            cdfs,
-            symbols,
-            &start,
-            lines,
-            &mut arena[start_idx..],
-        );
-        arena.truncate(stored(qend.as_ref().map_or(0, |&end| end)));
-        qend.map_err(|source| E::StagedFscPass { source })?;
+        if let Err(err) = decode_fsc_transform_block(
+            context, cdfs, symbols, &start, lines, arena, start_idx, mask,
+        ) {
+            arena.truncate(start_idx);
+            return Err(err);
+        }
         #[cfg(feature = "block-evidence")]
         {
             coding = CoefficientCoding::ForwardSkip;
         }
     } else {
+        let extent = if scan_order {
+            eob
+        } else {
+            scan_extent(tx_class, tx, eob)
+        };
+        resize_zero_arena(arena, stored(extent), 512, "coefficient arena")?;
         let ord = decode_ordinary_transform_block(
             context,
             cdfs,
@@ -946,10 +1054,7 @@ fn decode_nonzero_plane_coeffs(
             },
             &mut arena[start_idx..],
         )
-        .map_err(|source| {
-            arena.truncate(start_idx);
-            E::StagedNonZeroPass { source }
-        })?;
+        .inspect_err(|_| arena.truncate(start_idx))?;
         arena.truncate(stored(ord.quant_end));
         #[cfg(feature = "block-evidence")]
         {
@@ -1026,7 +1131,6 @@ fn staged_transform_tool_plane_tx_type(
         return Ok(lossless_plane_tx_type(geom, is_inter, b));
     }
     resolve_mode_to_txfm_plane_tx_type(geom, is_inter, tx_set, b)
-        .map_err(|source| E::StagedNonZeroPass { source })
 }
 
 #[expect(clippy::inline_always, reason = "measured: once per nonzero block")]
@@ -1381,16 +1485,22 @@ pub fn transform_set_from_flags(
     })
 }
 
+impl ResidualScratch {
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn boxed() -> Box<Self> {
+        Box::new(Self {
+            dequant: [0; MAX_ADJUSTED_COEFFS],
+            dequant_pair: [0; MAX_ADJUSTED_COEFFS],
+            residual: [0; MAX_ORIGINAL_SAMPLES],
+            transform: [[0; MAX_ADJUSTED_COEFFS]; 2],
+        })
+    }
+}
+
 pub(crate) fn with_residual_scratch<R>(f: impl FnOnce(&mut ResidualScratch) -> R) -> R {
     RESIDUAL_SCRATCH.with(|cell| {
-        let mut sc = cell.take().unwrap_or_else(|| {
-            Box::new(ResidualScratch {
-                dequant: [0; MAX_ADJUSTED_COEFFS],
-                dequant_pair: [0; MAX_ADJUSTED_COEFFS],
-                residual: [0; MAX_ORIGINAL_SAMPLES],
-                transform: [[0; MAX_ADJUSTED_COEFFS]; 2],
-            })
-        });
+        let mut sc = cell.take().unwrap_or_else(ResidualScratch::boxed);
         let res = f(&mut sc);
         cell.set(Some(sc));
         res
@@ -1425,14 +1535,18 @@ pub fn block_recon_params(
     plane_id: PlaneId,
     (lw, lh): (u32, u32),
     (tx, use_tcq, use_ddt): (usize, bool, bool),
-    (bit_depth, qm, deltas, seg_id): (BitDepth, Option<QmFrameLevels>, QuantizerDeltas, usize),
+    (bit_depth, qm, deltas, segment_id): (BitDepth, Option<QmFrameLevels>, QuantizerDeltas, usize),
 ) -> Res<(DequantBlockParams, InverseTransform2dOuter)> {
-    let (_d, _q, _s) = (
-        FrameQuantizerDeltasScope::install(deltas),
-        FrameQmScope::install(qm),
-        FrameQmSegmentScope::install(seg_id),
-    );
-    let setup = reconstruct::reconstruct_block_setup(
+    let mut quantizer = QuantizerContext {
+        deltas,
+        qm,
+        user_qm: FRAME_USER_QM.with(|c| c.borrow().clone()),
+        segment_id,
+        cache: [[0; 3]; 3],
+        frame_bound: true,
+    };
+    let setup = reconstruct::reconstruct_block_setup_with(
+        &mut quantizer,
         (qindex, plane_id, bit_depth),
         (lw, lh, tx),
         (use_tcq, use_ddt, false, None),

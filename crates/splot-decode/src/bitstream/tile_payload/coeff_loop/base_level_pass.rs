@@ -6,7 +6,7 @@
 use splot_recon::TransformClass;
 
 use super::quant_state::next_tcq_state;
-use super::{COEFF_BASE_RANGE, CoeffBaseSymbolReadError, NUM_BASE_LEVELS};
+use super::{COEFF_BASE_RANGE, NUM_BASE_LEVELS};
 
 const PHTHRESH: usize = 4;
 const SUMMARY_TCQ_MASK: u32 = 0b111;
@@ -18,20 +18,6 @@ pub_structs! {
     /// Packed cross-coefficient TCQ and parity-hiding state.
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub struct CoeffBaseFirstPassSummary { packed: u32 }
-}
-
-error_enums! {
-    #[derive(Debug, thiserror::Error)]
-    pub enum CoeffBaseDerivedLevelPassError {
-        #[error("coefficient quant length {quant_len} exceeds the block's {coeff_count} coefficients")]
-        QuantLenExceedsBlock { quant_len: usize, coeff_count: usize },
-        #[error("coefficient base/level config cannot enable parity hiding and TCQ together")]
-        InconsistentParityAndTcq,
-        #[error("coefficient base/level config enables parity hiding or TCQ outside their planes and classes")]
-        UnsupportedToolClass,
-        #[error("coefficient base/level base symbol read failed: {0}")]
-        Base(#[from] CoeffBaseSymbolReadError),
-    }
 }
 
 impl CoeffBaseFirstPassSummary {
