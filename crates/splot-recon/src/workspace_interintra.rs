@@ -4,9 +4,7 @@
 //! AV2 § 7.13.3.29 intra mode variant mask and § 7.13.3.30 interintra blend.
 
 use super::{CurrentFramePlane, CurrentFrameWorkspace, checked_sample_block_rect};
-#[cfg(target_arch = "x86_64")]
-use crate::intra_smooth::publish_rows;
-use crate::{IntraRectBlockSize, PlaneId, ReconSample, Result, error::ovf};
+use crate::{IntraRectBlockSize, PlaneId, PlaneMut, ReconSample, Result, error::ovf};
 use fearless_simd::{Simd, i32x4, prelude::*, u8x16, u16x8, u32x4};
 use splot_core::simd::SimdBackend;
 
@@ -30,13 +28,13 @@ enum BawpKernel {
 fn apply_bawp_avx2<T: ReconSample>(
     token: fearless_simd::Avx2,
     kind: BawpByteRows,
-    rows: &mut [T],
-    (st, wid): (usize, usize),
+    rows: PlaneMut<'_, T>,
     (alpha, beta): (i16, i32),
 ) -> Result<()> {
-    let bytes =
-        T::u8_slice_mut(rows).ok_or(crate::error::bad_depth::<T>(crate::BitDepth::Eight))?;
-    bawp_u8_avx2(token, bytes, st, (wid, kind), alpha, beta);
+    let bytes = rows
+        .cast::<u8>()
+        .ok_or(crate::error::bad_depth::<T>(crate::BitDepth::Eight))?;
+    bawp_u8_avx2(token, bytes, kind, alpha, beta);
     Ok(())
 }
 
@@ -67,10 +65,10 @@ impl BawpKernel {
 #[inline]
 fn apply_bawp_simd<S: Simd, T: ReconSample>(
     simd: S,
-    rows: &mut [T],
-    (st, wid): (usize, usize),
+    mut rows: PlaneMut<'_, T>,
     (alpha, beta, max): (i16, i32, i32),
 ) {
+    let wid = rows.width();
     let alpha = i32::from(alpha);
     let scale = |v: i32x4<S>| ((v * alpha + beta) >> 8).max(0);
     let scale4 = |v: [u16; 4]| {
@@ -84,9 +82,8 @@ fn apply_bawp_simd<S: Simd, T: ReconSample>(
         let pixels = simd.narrow_u32x4(saturate(lo), saturate(hi));
         pixels.min(max as u16)
     };
-    if let Some(rows) = T::u8_slice_mut(rows) {
-        for row in rows.chunks_mut(st) {
-            let row = row.get_mut(..wid).unwrap_or_default();
+    if let Some(rows) = rows.reborrow().cast::<u8>() {
+        for row in rows.into_rows() {
             match wid % 16 {
                 0 => {
                     for c in row.as_chunks_mut::<16>().0 {
@@ -110,9 +107,8 @@ fn apply_bawp_simd<S: Simd, T: ReconSample>(
                 }
             }
         }
-    } else if let Some(rows) = T::u16_slice_mut(rows) {
-        for row in rows.chunks_mut(st) {
-            let row = row.get_mut(..wid).unwrap_or_default();
+    } else if let Some(rows) = rows.cast::<u16>() {
+        for row in rows.into_rows() {
             if wid.is_multiple_of(8) {
                 for c in row.as_chunks_mut::<8>().0 {
                     scale8(u16x8::load_array_ref(simd, c)).store_array(c);
@@ -288,12 +284,12 @@ macro_rules! with_bawp_kernel {
     ($kernel:expr, $apply:ident => $body:expr) => {
         match $kernel {
             BawpKernel::Generic(be) => splot_core::with_simd!(be, simd => {
-                let $apply = |rows: &mut [_], geom, params| -> crate::Result<()> { apply_bawp_simd(simd, rows, geom, params); Ok(()) };
+                let $apply = |rows: crate::PlaneMut<'_, _>, params| -> crate::Result<()> { apply_bawp_simd(simd, rows, params); Ok(()) };
                 $body
             }),
             #[cfg(target_arch = "x86_64")]
             BawpKernel::Avx2(tok, kind) => {
-                let $apply = |rows: &mut [_], geom, (alpha, beta, _)| apply_bawp_avx2(tok, kind, rows, geom, (alpha, beta));
+                let $apply = |rows: crate::PlaneMut<'_, _>, (alpha, beta, _)| apply_bawp_avx2(tok, kind, rows, (alpha, beta));
                 $body
             }
         }
@@ -328,11 +324,10 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
             let sz = target.storage_size();
             if rc.x() >= sz.width() || rc.y() >= sz.height() { return Ok(()); }
             let rc = target.clamp_rect_to_storage(rc)?;
-            let (st, wid, hgt) = (target.stride_samples(), rc.width(), rc.height());
+            let (wid, hgt) = (rc.width(), rc.height());
             if !wid.is_multiple_of(4) { return Err(ovf("bawp rectangle width")); }
-            let first = target.band_row(rc.y(), hgt)? * st + rc.x();
-            let rows = target.samples.get_mut(first..first + (hgt - 1) * st + wid).ok_or(ovf("bawp rectangle rows"))?;
-            with_bawp_kernel!(BawpKernel::select::<T>(be, wid, hgt, max), apply => apply(rows, (st, wid), (alpha, beta, max)))
+            let rows = target.rect_rows_mut(rc).ok_or(ovf("bawp rectangle rows"))?;
+            with_bawp_kernel!(BawpKernel::select::<T>(be, wid, hgt, max), apply => apply(rows, (alpha, beta, max)))
         };
     }
     fn interintra_target_rect(
@@ -358,25 +353,16 @@ impl<T: ReconSample> CurrentFramePlane<T> {
         intra: &[T],
         masks: impl Iterator<Item = (&'m [u8], u8)>,
     ) -> Result<()> {
-        let (err, st, wid, hgt) = (
-            ovf("interintra blend rows"),
-            self.stride_samples(),
-            rc.width(),
-            rc.height(),
-        );
-        let first = self.band_row(rc.y(), hgt)? * st + rc.x();
-        let rows = self
-            .samples
-            .get_mut(first..first + (hgt - 1) * st + wid)
-            .ok_or(err)?;
+        let (err, wid, hgt) = (ovf("interintra blend rows"), rc.width(), rc.height());
+        let mut rows = self.rect_rows_mut(rc).ok_or(err)?;
         let intra = intra
             .get(..(hgt - 1) * intra_st + wid)
             .filter(|_| intra_st >= wid)
             .ok_or(err)?;
-        if let (Some(rows), Some(intra)) = (T::u8_slice_mut(rows), T::u8_slice(intra)) {
-            splot_core::with_simd!(be, simd => blend_interintra_rows::<_, 16>((rows, st), (intra, intra_st), wid, masks, |row, intr, msk| blend_interintra_u8(simd, row, intr, msk)));
-        } else if let (Some(rows), Some(intra)) = (T::u16_slice_mut(rows), T::u16_slice(intra)) {
-            splot_core::with_simd!(be, simd => blend_interintra_rows::<_, 8>((rows, st), (intra, intra_st), wid, masks, |row, intr, msk| blend_interintra_u16(simd, row, intr, msk)));
+        if let (Some(rows), Some(intra)) = (rows.reborrow().cast::<u8>(), T::u8_slice(intra)) {
+            splot_core::with_simd!(be, simd => blend_interintra_rows::<_, 16>(rows, (intra, intra_st), masks, |row, intr, msk| blend_interintra_u8(simd, row, intr, msk)));
+        } else if let (Some(rows), Some(intra)) = (rows.cast::<u16>(), T::u16_slice(intra)) {
+            splot_core::with_simd!(be, simd => blend_interintra_rows::<_, 8>(rows, (intra, intra_st), masks, |row, intr, msk| blend_interintra_u16(simd, row, intr, msk)));
         }
         Ok(())
     }
@@ -384,17 +370,14 @@ impl<T: ReconSample> CurrentFramePlane<T> {
 
 #[inline]
 fn blend_interintra_rows<'m, P: Copy + Default, const N: usize>(
-    (rows, st): (&mut [P], usize),
+    rows: PlaneMut<'_, P>,
     (intra, intra_st): (&[P], usize),
-    wid: usize,
     masks: impl Iterator<Item = (&'m [u8], u8)>,
     chunk: impl Fn(&mut [P; N], &[P; N], ([u8; N], u8)),
 ) {
-    for ((row, intra), (mask, floor)) in rows.chunks_mut(st).zip(intra.chunks(intra_st)).zip(masks)
-    {
-        let (Some(row), Some(intra), Some(mask)) =
-            (row.get_mut(..wid), intra.get(..wid), mask.get(..wid))
-        else {
+    let wid = rows.width();
+    for ((row, intra), (mask, floor)) in rows.into_rows().zip(intra.chunks(intra_st)).zip(masks) {
+        let (Some(intra), Some(mask)) = (intra.get(..wid), mask.get(..wid)) else {
             return;
         };
         let ((rows, row_t), (intras, intra_t), (masks, mask_t)) = (
@@ -453,17 +436,9 @@ fn blend_interintra_u16<S: Simd>(
 #[cfg(target_arch = "x86_64")]
 fearless_simd::kernel!(
     #[inline]
-    fn bawp_u8_avx2(
-        tok: Avx2,
-        rows: &mut [u8],
-        st: usize,
-        geometry: (usize, BawpByteRows),
-        alpha: i16,
-        beta: i32,
-    ) {
+    fn bawp_u8_avx2(tok: Avx2, rows: PlaneMut<'_, u8>, kind: BawpByteRows, alpha: i16, beta: i32) {
         use core::arch::x86_64::*;
         use fearless_simd::{SimdFrom, u8x16};
-        let (wid, kind) = geometry;
         let (alpha, beta) = (
             _mm256_set1_epi32(i32::from(alpha as u16)),
             _mm256_set1_epi32(beta),
@@ -488,41 +463,41 @@ fearless_simd::kernel!(
             )
             .into()
         };
-        let mut rest = rows;
+        let mut rows = rows.into_rows();
         match kind {
             BawpByteRows::Four => {
-                while !rest.is_empty() {
-                    let lane = |idx| {
-                        rest.get(idx * st..)
-                            .and_then(<[u8]>::first_chunk::<4>)
-                            .map_or(0, |&src| i32::from_le_bytes(src))
-                    };
-                    rest = publish_rows::<u8, 4>(
-                        &scale(_mm_setr_epi32(lane(0), lane(1), lane(2), lane(3))),
-                        rest,
-                        st,
-                    );
+                while let (Some(a), Some(b), Some(c), Some(d)) =
+                    (rows.next(), rows.next(), rows.next(), rows.next())
+                {
+                    let mut group = [a, b, c, d].map(|row| row.first_chunk_mut::<4>());
+                    let lanes = group
+                        .each_ref()
+                        .map(|row| row.as_deref().map_or(0, |&src| i32::from_le_bytes(src)));
+                    let scaled = scale(_mm_setr_epi32(lanes[0], lanes[1], lanes[2], lanes[3]));
+                    for (row, lanes) in group.iter_mut().zip(scaled.as_chunks::<4>().0) {
+                        if let Some(row) = row {
+                            **row = *lanes;
+                        }
+                    }
                 }
             }
             BawpByteRows::Eight => {
-                while !rest.is_empty() {
-                    let lane = |idx| {
-                        rest.get(idx * st..)
-                            .and_then(<[u8]>::first_chunk::<8>)
-                            .map_or(0, |&src| i64::from_le_bytes(src))
-                    };
-                    rest =
-                        publish_rows::<u8, 8>(&scale(_mm_set_epi64x(lane(1), lane(0))), rest, st);
+                while let (Some(a), Some(b)) = (rows.next(), rows.next()) {
+                    let mut pair = [a, b].map(|row| row.first_chunk_mut::<8>());
+                    let lanes = pair
+                        .each_ref()
+                        .map(|row| row.as_deref().map_or(0, |&src| i64::from_le_bytes(src)));
+                    let scaled = scale(_mm_set_epi64x(lanes[1], lanes[0]));
+                    for (row, lanes) in pair.iter_mut().zip(scaled.as_chunks::<8>().0) {
+                        if let Some(row) = row {
+                            **row = *lanes;
+                        }
+                    }
                 }
             }
             BawpByteRows::Wide => {
-                for line in rest.chunks_mut(st) {
-                    for lanes in line
-                        .get_mut(..wid)
-                        .unwrap_or_default()
-                        .as_chunks_mut::<16>()
-                        .0
-                    {
+                for line in rows {
+                    for lanes in line.as_chunks_mut::<16>().0 {
                         *lanes = scale(u8x16::from_slice(tok, lanes).into());
                     }
                 }

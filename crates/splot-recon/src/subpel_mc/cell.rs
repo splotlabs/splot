@@ -271,7 +271,7 @@ impl CompoundCells {
     }
 }
 
-type CellPlane<'a, 'b, T, O> = ([&'a PlaneSlice<'b, T>; 2], &'a mut [O], usize);
+type CellPlane<'a, 'b, T, O> = ([&'a PlaneSlice<'b, T>; 2], PlaneMut<'a, O>);
 pub(super) type Plane<'a, 'b, P> = CellPlane<'a, 'b, P, P>;
 pub(super) type Written = [[u64; PROGRAM_CELLS / 64]; 2];
 
@@ -368,11 +368,11 @@ pub fn subpel_compound_cells_with<T: ReconSample, O: ReconSample>(
     let clip = (i32::from(cwp_weight), bit_depth.max_sample());
     let shape = (usize::from(interp.pass_index(size as u32)), size, frame);
     macro_rules! run_depth {
-        ($kernel:path, $as_view:ident, $as_out:ident) => {{
+        ($kernel:path, $as_view:ident, $out:ty) => {{
             let planes = planes.each_mut().map(|plane| {
-                let ([first, second], output, stride) = plane.as_mut()?;
+                let ([first, second], output) = plane.as_mut()?;
                 let views = [first.$as_view()?, second.$as_view()?];
-                (*stride >= size).then_some((views, O::$as_out(output)?, *stride))
+                Some((views, output.reborrow().cast::<$out>()?))
             });
             by_geometry(planes, |planes| {
                 program($kernel, backend, planes, &shape, cells, clip)
@@ -380,9 +380,9 @@ pub fn subpel_compound_cells_with<T: ReconSample, O: ReconSample>(
         }};
     }
     if O::u8_slice(&[]).is_some() {
-        run_depth!(super::eight_bit::program, as_u8, u8_slice_mut)
+        run_depth!(super::eight_bit::program, as_u8, u8)
     } else {
-        run_depth!(super::sixteen_bit::program, as_u16, u16_slice_mut)
+        run_depth!(super::sixteen_bit::program, as_u16, u16)
     }
 }
 
@@ -449,15 +449,10 @@ fn cell_by_cell<P: block::Sample>(
             placements.map(|(start, _)| Window::of_filters([filter; 2], size, size, start));
         let bounds = placements.map(|(_, bounds)| bounds);
         for (slot, written) in planes.iter_mut().zip(&mut written) {
-            let Some((views, output, stride)) = slot else {
+            let Some((views, output)) = slot else {
                 continue;
             };
-            let stride = *stride;
-            let at = row as usize * stride + col as usize;
-            let Some(output) = output
-                .get_mut(at..)
-                .and_then(|output| PlaneMut::new(output, stride, size, size))
-            else {
+            let Some(output) = output.sub(col as usize, row as usize, size, size) else {
                 continue;
             };
             if block::compound(backend, *views, windows, bounds, clip, output) {

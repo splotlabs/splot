@@ -271,8 +271,8 @@ pub use subpel_mc::{
     SubpelPredictParams, UnscaledPut, bilinear_area_with, cells_inside, refinemv_area_sad_with,
     refinemv_search_windows_with, refinemv_window_centre_with, subpel_compound_block_with,
     subpel_compound_cells_with, subpel_predict_bilinear_u8_with,
-    subpel_predict_block_compound_average_fast_validated_strided_into_with,
-    subpel_predict_block_compound_average_strided_into_with,
+    subpel_predict_block_compound_average_fast_validated_into_with,
+    subpel_predict_block_compound_average_into_with,
     subpel_predict_block_compound_intermediate_into_with, subpel_predict_block_into_with,
     subpel_predict_block_strided_into_with, subpel_predict_rows_into_with, subpel_put_block_with,
 };

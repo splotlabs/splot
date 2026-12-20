@@ -177,14 +177,10 @@ fn run_program<const W: usize>(
             continue;
         };
         for (plane, written) in planes.iter_mut().zip(&mut written) {
-            let Some((views, output, stride)) = plane else {
+            let Some((views, output)) = plane else {
                 continue;
             };
-            let at = row as usize * *stride + col as usize;
-            let Some(mut output) = output
-                .get_mut(at..)
-                .and_then(|output| PlaneMut::new(output, *stride, W, W))
-            else {
+            let Some(mut output) = output.sub(col as usize, row as usize, W, W) else {
                 continue;
             };
             let sources = [views[0].samples(), views[1].samples()];

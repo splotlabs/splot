@@ -174,7 +174,7 @@ fn search_windows_sads_and_bilinear_u8_match_scalar() {
 
 #[test]
 fn block_entries_and_cells_match_oracle() {
-    use subpel_predict_block_compound_average_fast_validated_strided_into_with as fast_avg;
+    use subpel_predict_block_compound_average_fast_validated_into_with as fast_avg;
     fn check_block<T: ReconSample>(bd: BitDepth) {
         let (be, max) = (crate::test_backend(), u32::from(bd.max_sample()));
         let mk = |bw: usize, bh: usize, salt: usize| -> Vec<T> {
@@ -235,7 +235,8 @@ fn block_entries_and_cells_match_oracle() {
                 ..full_pel_params(flt, 8, 8, 0, 0, 40, 32)
             };
             if comp {
-                assert!(fast_avg(be, &vy[0], &mp(0), &vy[1], &mp(1), 6, &mut want, 8).unwrap());
+                let out = super::rows(&mut want, 8, &mp(0));
+                assert!(fast_avg(be, &vy[0], &mp(0), &vy[1], &mp(1), 6, out).unwrap());
             } else {
                 put_strided(be, &vy[0], &mp(0), &mut want, 8).unwrap();
             }
@@ -483,7 +484,10 @@ fn check_reg<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth) {
                     }
                     let m = subpel_compound_cells_with(
                         crate::test_backend(),
-                        [Some(([&view; 2], &mut got, st)), None],
+                        [
+                            Some(([&view; 2], PlaneMut::new(&mut got, st, st, st).unwrap())),
+                            None,
+                        ],
                         flt,
                         (sz, frame),
                         &mut prog,

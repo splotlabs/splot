@@ -230,12 +230,8 @@ macro_rules! kernels {
                     continue;
                 };
                 for (plane, written) in planes.iter_mut().zip(&mut written) {
-                    let Some((sources, output, out_stride)) = plane else { continue };
-                    let at = row as usize * *out_stride + col as usize;
-                    let Some(mut output) = output
-                        .get_mut(at..)
-                        .and_then(|output| PlaneMut::new(output, *out_stride, W, W))
-                    else {
+                    let Some((sources, output)) = plane else { continue };
+                    let Some(mut output) = output.sub(col as usize, row as usize, W, W) else {
                         continue;
                     };
                     let [(base0, h0, v0), (base1, h1, v1)] = [first, second];
@@ -267,16 +263,14 @@ macro_rules! kernels {
             else {
                 return false;
             };
-            let fits = planes.iter().flatten().all(|(_, output, stride)| {
-                (row as usize * stride + col as usize).checked_add((W - 1) * stride + W)
-                    .is_some_and(|end| end <= output.len())
+            let fits = planes.iter().flatten().all(|(_, output)| {
+                col as usize + W <= output.width() && row as usize + W <= output.height()
             });
             if !fits {
                 return false;
             }
-            for (sources, output, out_stride) in planes.iter_mut().flatten() {
-                let at = row as usize * *out_stride + col as usize;
-                let Some(mut output) = output.get_mut(at..).and_then(|output| PlaneMut::new(output, *out_stride, W, W)) else { continue };
+            for (sources, output) in planes.iter_mut().flatten() {
+                let Some(mut output) = output.sub(col as usize, row as usize, W, W) else { continue };
                 let groups = [placed_groups::<W>(t, sources[0], first), placed_groups::<W>(t, sources[1], second)];
                 let [first, second] = cover::<_, i16x8<_>, _, W>(t, groups, alone);
                 store_cell(t, first, second, forward, &mut output);

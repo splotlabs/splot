@@ -249,7 +249,7 @@ fn place_reads<const W: usize>(
     Some((reads, clamped, horizontal, vertical))
 }
 
-pub(in crate::subpel_mc) type ProgramPlane<'a, 'b> = ([&'b [u8]; 2], &'a mut [u8], usize);
+pub(in crate::subpel_mc) type ProgramPlane<'a, 'b> = ([&'b [u8]; 2], PlaneMut<'a, u8>);
 
 pub(in crate::subpel_mc) struct Program<'a, 'b> {
     pub(in crate::subpel_mc) planes: [Option<ProgramPlane<'a, 'b>>; 2],
@@ -316,12 +316,8 @@ pub(in crate::subpel_mc) fn program(
     };
     let geometry = views.map(PlaneSlice::geometry);
     let planes = planes.each_mut().map(|plane| {
-        let (views, output, stride) = plane.as_mut()?;
-        Some((
-            [views[0].samples(), views[1].samples()],
-            &mut **output,
-            *stride,
-        ))
+        let (views, output) = plane.as_mut()?;
+        Some(([views[0].samples(), views[1].samples()], output.reborrow()))
     });
     let program = Program {
         planes,

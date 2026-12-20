@@ -89,7 +89,8 @@ fn workloads<T: ReconSample>((policy, resolved): (SimdPolicy, ResolvedBackend), 
         let measure = |label: &str, kernel, fixture: &Fixture<'_>| {
             with_bawp_kernel!(kernel, apply => {
                 check(label, fixture, [&original, &expected], span, |rows| {
-                    apply(rows, (stride, width), (alpha, beta, max)).unwrap();
+                    let rows = crate::PlaneMut::new(rows, stride, width, height).unwrap();
+                    apply(rows, (alpha, beta, max)).unwrap();
                 });
             });
         };

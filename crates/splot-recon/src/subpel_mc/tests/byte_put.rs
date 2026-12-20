@@ -360,9 +360,9 @@ fn exercise_compound<const CELL: bool>(
             (info.variant, info, false),
             (&exp, [[1, 0, 0, 0], [0; 4]]),
             |out| {
-                let mut wr = [[0; 4]; 2];
+                let (mut wr, height) = ([[0; 4]; 2], (out.len() - bw) / st + 1);
                 let pr = neon::Program {
-                    planes: [Some(([src; 2], out, st)), None],
+                    planes: [Some(([src; 2], rows(out, st, [bw, height]))), None],
                     ..prog
                 };
                 fam.run(tok, neon::Programs(pr, bw, &mut wr));

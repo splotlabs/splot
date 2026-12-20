@@ -410,12 +410,7 @@ fn run_program<const W: usize, const G: usize, const N: usize>(
             .zip(&mut written)
             .zip(a.into_iter().zip(b))
         {
-            let (_, output, stride) = &mut **plane;
-            let at = row as usize * *stride + col as usize;
-            let Some(mut output) = output
-                .get_mut(at..)
-                .and_then(|output| PlaneMut::new(output, *stride, W, W))
-            else {
+            let Some(mut output) = plane.1.sub(col as usize, row as usize, W, W) else {
                 continue;
             };
             store_average!(t, W, [a, b], forward, &mut output);

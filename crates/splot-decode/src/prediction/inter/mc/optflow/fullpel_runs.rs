@@ -19,7 +19,7 @@ mc_fns! {
         [row, subblock_w, height]: [usize; 3], (sub_x, sub_y): (u32, u32),
         (bit_depth, interp, subblock_area): (splot_recon::BitDepth, InterpolationFilter, Option<(usize, usize)>),
         (implicit_mask, cwp_weight, frame): (bool, i16, (usize, usize)),
-        output: &mut [T], output_stride: usize, mut second: Option<GridPlane<'_, '_, T>>,
+        output: &mut PlaneMut<'_, T>, mut second: Option<GridPlane<'_, '_, T>>,
     ) -> Result<[u64; 2]> => {
         let columns = (prediction.block_w / subblock_w).min(64);
         let row_cells = cells.get(row_index..row_index + columns).unwrap_or_default();
@@ -42,13 +42,14 @@ mc_fns! {
                 )
             {
                 let run_cells = ((1 << run) - 1) << start;
-                let run_plane = |[first, second]: [&PlaneSlice<'_, T>; 2], out: &mut [T], stride: usize| {
-                    subpel_predict_block_compound_average_fast_validated_strided_into_with(
-                        backend, first, &params[0], second, &params[1], cwp_weight, out, stride,
+                let run_plane = |[first, second]: [&PlaneSlice<'_, T>; 2], out: &mut PlaneMut<'_, T>| {
+                    let out = out.sub(col, row, run * subblock_w, height).ok_or(ReconError::InvalidBounds { context: "full-pel run rows" })?;
+                    subpel_predict_block_compound_average_fast_validated_into_with(
+                        backend, first, &params[0], second, &params[1], cwp_weight, out,
                     )
                 };
-                if run_plane(prediction.views, &mut output[col..], output_stride)? { merged[0] |= run_cells; }
-                if let Some((views, out, stride)) = &mut second && run_plane(*views, &mut out[col..], *stride)? {
+                if run_plane(prediction.views, output)? { merged[0] |= run_cells; }
+                if let Some((views, out)) = &mut second && run_plane(*views, out)? {
                     merged[1] |= run_cells;
                 }
             }

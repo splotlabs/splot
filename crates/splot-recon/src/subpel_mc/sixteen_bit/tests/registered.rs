@@ -347,7 +347,13 @@ fn register_cell_routes(
         Some(WEIGHT),
         |out, st| {
             program(
-                &mut [Some(([&view; 2], out, st)), None],
+                &mut [
+                    Some((
+                        [&view; 2],
+                        PlaneMut::new(out, st, st, out.len() / st).unwrap(),
+                    )),
+                    None,
+                ],
                 &key,
                 black_box(&cells),
             )

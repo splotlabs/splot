@@ -203,7 +203,7 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
             validate_write_source_with(be, pl, rc, src, src_st, dst_st, max)?;
             copy_into_rect(dst, dst_st, local, rc, (src, src_st), copy_row_samples)
         };
-        "The target `Self::with_contiguous_rect_mut` runs on, or `None` if clipped or invalid."
+        "The contiguous storage of one exact target rectangle, or `None` if clipped or invalid."
         fn rect_mut(&mut self, pl: PlaneId, rc: PlaneRect) -> Option<(&mut [T], usize)> => if let Self::Frame(w) = self { w.plane_mut(pl).ok()?.rect_mut(rc) } else { self.contiguous_rect(pl, rc).ok()? };
         "`Self::rect_mut` as rows that borrow only the rectangle."
         fn rect_rows_mut(&mut self, pl: PlaneId, rc: PlaneRect) -> Option<PlaneMut<'_, T>> => self.rect_mut(pl, rc).and_then(|(s, st)| PlaneMut::new(s, st, rc.width(), rc.height()));
@@ -291,18 +291,6 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         let rc = clamp_rect_to_storage(pl, self.plane_storage_size(pl)?, rc)?;
         let (s, st, local) = self.resolve_plane_target_mut(pl, rc)?;
         Ok((s, st, local, rc))
-    }
-    /// Runs `write` over contiguous storage for one exact target rectangle, or `Ok(None)` if clipped.
-    pub fn with_contiguous_rect_mut<R>(
-        &mut self,
-        pl: PlaneId,
-        rc: PlaneRect,
-        write: impl FnOnce(&mut [T], usize) -> Result<R>,
-    ) -> Result<Option<R>> {
-        let Some((s, st)) = self.contiguous_rect(pl, rc)? else {
-            return Ok(None);
-        };
-        write(s, st).map(Some)
     }
     #[inline]
     fn contiguous_rect(&mut self, pl: PlaneId, rc: PlaneRect) -> Result<Option<(&mut [T], usize)>> {
@@ -637,6 +625,11 @@ impl<T: ReconSample> CurrentFramePlane<T> {
         self.coded_origin - self.border as usize * (self.stride + 1)
     }
     #[inline]
+    /// The rows of `rc`, or `None` outside the stored rows.
+    fn rect_rows_mut(&mut self, rc: PlaneRect) -> Option<PlaneMut<'_, T>> {
+        let (samples, stride) = self.rect_mut(rc)?;
+        PlaneMut::new(samples, stride, rc.width(), rc.height())
+    }
     fn rect_mut(&mut self, rc: PlaneRect) -> Option<(&mut [T], usize)> {
         let (st, sz, ly) = (
             self.stride,

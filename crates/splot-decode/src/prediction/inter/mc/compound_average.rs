@@ -4,7 +4,8 @@
 use splot_core::simd::SimdBackend;
 use splot_core::span::ByteOffset;
 use splot_recon::{
-    CurrentFrameSurface, PlaneId, PlaneRect, ReconSample, UnscaledPut, subpel_compound_block_with,
+    CurrentFrameSurface, PlaneId, PlaneRect, ReconError, ReconSample, UnscaledPut,
+    subpel_compound_block_with,
 };
 
 use super::{
@@ -70,11 +71,10 @@ mc_fns! {
             translations[count] = Some((plane, target, tr));
             count += 1;
         }
-        if translations.iter().flatten().any(|(p, t, _)| sink.rect_mut(*p, *t).is_none()) { return Ok(false); }
+        if translations.iter().flatten().any(|(p, t, _)| sink.rect_rows_mut(*p, *t).is_none()) { return Ok(false); }
         for (plane, target, tr) in translations.into_iter().flatten() {
-            sink.with_contiguous_rect_mut(plane, target, |out, stride| {
-                predict_compound_average_into(backend, tr.plane.views, &tr.params, cwp_weight, None, None, out, stride)
-            })?;
+            let out = sink.rect_rows_mut(plane, target).ok_or(ReconError::InvalidBounds { context: "compound average target rows" })?;
+            predict_compound_average_into(backend, tr.plane.views, &tr.params, cwp_weight, None, None, out)?;
         }
         Ok(true)
     };

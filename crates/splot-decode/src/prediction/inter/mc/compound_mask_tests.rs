@@ -58,17 +58,17 @@ helpers! {
             Depth::Narrow => {
                 let n = preds.each_ref().map(|p| p.iter().map(|&v| v as i16).collect::<Vec<_>>());
                 let mut out = vec![0u8; len];
-                blend_mask_u8_with(b, &mut out, stride, [&n[0], &n[1]], mask, (w, h));
+                blend_mask_u8_with(b, splot_recon::PlaneMut::new(&mut out, stride, w, h).unwrap(), [&n[0], &n[1]], mask, (w, h));
                 out.into_iter().map(u16::from).collect()
             }
             Depth::WideEight => {
                 let mut out = vec![0u8; len];
-                blend_mask_wide_with(b, &mut out, stride, refs, mask, (w, h), BitDepth::Eight);
+                blend_mask_wide_with(b, splot_recon::PlaneMut::new(&mut out, stride, w, h).unwrap(), refs, mask, (w, h), BitDepth::Eight);
                 out.into_iter().map(u16::from).collect()
             }
             Depth::WideTen => {
                 let mut out = vec![0u16; len];
-                blend_mask_wide_with(b, &mut out, stride, refs, mask, (w, h), BitDepth::Ten);
+                blend_mask_wide_with(b, splot_recon::PlaneMut::new(&mut out, stride, w, h).unwrap(), refs, mask, (w, h), BitDepth::Ten);
                 out
             }
         })
@@ -80,17 +80,17 @@ helpers! {
             Depth::Narrow => {
                 let n = preds.each_ref().map(|p| p.iter().map(|&v| v as i16).collect::<Vec<_>>());
                 let mut out = vec![0u8; len];
-                blend_diff_weighted_u8_with(b, &mut out, stride, [&n[0], &n[1]], (w, h), inverse, Some(chroma));
+                blend_diff_weighted_u8_with(b, splot_recon::PlaneMut::new(&mut out, stride, w, h).unwrap(), [&n[0], &n[1]], (w, h), inverse, Some(chroma));
                 out.into_iter().map(u16::from).collect()
             }
             Depth::WideEight => {
                 let mut out = vec![0u8; len];
-                blend_diff_weighted_wide_with(b, &mut out, stride, refs, (w, h), shape, Some(chroma));
+                blend_diff_weighted_wide_with(b, splot_recon::PlaneMut::new(&mut out, stride, w, h).unwrap(), refs, (w, h), shape, Some(chroma));
                 out.into_iter().map(u16::from).collect()
             }
             Depth::WideTen => {
                 let mut out = vec![0u16; len];
-                blend_diff_weighted_wide_with(b, &mut out, stride, refs, (w, h), shape, Some(chroma));
+                blend_diff_weighted_wide_with(b, splot_recon::PlaneMut::new(&mut out, stride, w, h).unwrap(), refs, (w, h), shape, Some(chroma));
                 out
             }
         })
@@ -154,7 +154,7 @@ test_fns! {
                     let (scalings, preds) = ([sc(mv0, mv1), sc(mv1 / 3, mv0)], predictors(w * h, seed as u32, depth));
                     let blend = CompoundBlend::Average { implicit_mask: true, cwp_weight: CWP_EQUAL };
                     let mut want = vec![0u16; (h - 1) * (w + 3) + w];
-                    crate::test_support::with_auto_backend!(b => blend_compound_average::<u16>(b, &preds[0], &preds[1], depth.bit_depth(), w, h, blend, scalings[0], scalings[1], fw, fh, &mut want, w + 3)).unwrap();
+                    crate::test_support::with_auto_backend!(b => blend_compound_average::<u16>(b, &preds[0], &preds[1], depth.bit_depth(), w, h, blend, scalings[0], scalings[1], fw, fh, splot_recon::PlaneMut::new(&mut want, w + 3, w, h).unwrap())).unwrap();
                     let mut mask = vec![0; w * h];
                     implicit_mask_map(&mut mask, w, scalings, (fw, fh));
                     edge_masks += usize::from(mask.iter().any(|&m| m != 32));

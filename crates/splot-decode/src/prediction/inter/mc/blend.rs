@@ -53,35 +53,31 @@ mc_fns! {
     pub(super) fn blend_compound_average[T: ReconSample](
         backend: SimdBackend, pred0: &[i32], pred1: &[i32], bit_depth: splot_recon::BitDepth,
         w: usize, h: usize, blend: CompoundBlend, scaling0: PlaneScaling, scaling1: PlaneScaling,
-        frame_w: usize, frame_h: usize, output: &mut [T], stride: usize,
+        frame_w: usize, frame_h: usize, output: PlaneMut<'_, T>,
     ) -> splot_recon::Result<()> => {
         let sample_count = w.checked_mul(h).ok_or(ReconError::ArithmeticOverflow { context: "compound blend sample count" })?;
-        let required = h.checked_sub(1).map_or(Some(0), |rows| rows.checked_mul(stride)?.checked_add(w));
-        if stride < w || required != Some(output.len()) || pred0.len() != sample_count || pred1.len() != sample_count {
-            return Err(ReconError::BufferLengthMismatch { expected: sample_count, actual: output.len() });
-        }
+        let actual = output.width() * output.height();
+        let output = output.into_sub(0, 0, w, h).filter(|_| pred0.len() == sample_count && pred1.len() == sample_count);
+        let mut output = output.ok_or(ReconError::BufferLengthMismatch { expected: sample_count, actual })?;
         let CompoundBlend::Average { implicit_mask, cwp_weight } = blend else {
             return Err(ReconError::ArithmeticOverflow { context: "masked compound blend outside the mask kernels" });
         };
         let scalings = [scaling0, scaling1];
         if compound_average_weights_are_uniform(implicit_mask, cwp_weight, w, h, scalings, scalings, (frame_w, frame_h)) {
-            for (out, (p0, p1)) in output.chunks_mut(stride.max(1)).zip(pred0.chunks_exact(w.max(1)).zip(pred1.chunks_exact(w.max(1)))) { weighted_row(backend, p0, p1, bit_depth, cwp_weight, &mut out[..w])?; }
+            for (out, (p0, p1)) in output.rows_mut().zip(pred0.chunks_exact(w.max(1)).zip(pred1.chunks_exact(w.max(1)))) { weighted_row(backend, p0, p1, bit_depth, cwp_weight, out)?; }
             return Ok(());
         }
-        blend_nonuniform_implicit_mask(backend, pred0, pred1, (bit_depth, w), scalings.map(|s| [s.start_x, s.start_y]), (frame_w, frame_h), output, stride)
+        blend_nonuniform_implicit_mask(backend, pred0, pred1, (bit_depth, w), scalings.map(|s| [s.start_x, s.start_y]), (frame_w, frame_h), output)
     };
 
-    #[expect(clippy::too_many_arguments)]
-    pub(super) fn blend_nonuniform_implicit_mask[T: ReconSample](backend: SimdBackend, pred0: &[i32], pred1: &[i32], (bit_depth, width): (splot_recon::BitDepth, usize), starts: [[i32; 2]; 2], frame: (usize, usize), output: &mut [T], output_stride: usize) -> splot_recon::Result<()> =>
-        if let Some(out) = BlendOut::of(output) { blend_nonuniform_raw(backend, pred0, pred1, (bit_depth, width), starts, frame, out, output_stride) } else { Ok(()) };
-
-    #[expect(clippy::too_many_arguments)]
-    fn blend_nonuniform_raw(backend: SimdBackend, pred0: &[i32], pred1: &[i32], (bit_depth, width): (splot_recon::BitDepth, usize), starts: [[i32; 2]; 2], (frame_w, frame_h): (usize, usize), output: BlendOut<'_>, output_stride: usize) -> splot_recon::Result<()> => {
-        if output.len() == 0 { return Ok(()); }
-        let (blend, stride, ref_starts) = (ImplicitMaskBlend::new(bit_depth, frame_w, frame_h), output_stride.max(1), starts.map(|[x, y]| (x >> 10, y >> 10)));
-        match output {
-            BlendOut::U8(o) => for (r, ((o, p0), p1)) in o.chunks_mut(stride).zip(pred0.chunks(width)).zip(pred1.chunks(width)).enumerate() { blend.row(backend, p0, p1, ref_starts.map(|(x, y)| (x, y + r as i32)), BlendOut::U8(&mut o[..width]))?; },
-            BlendOut::U16(o) => for (r, ((o, p0), p1)) in o.chunks_mut(stride).zip(pred0.chunks(width)).zip(pred1.chunks(width)).enumerate() { blend.row(backend, p0, p1, ref_starts.map(|(x, y)| (x, y + r as i32)), BlendOut::U16(&mut o[..width]))?; },
+    pub(super) fn blend_nonuniform_implicit_mask[T: ReconSample](backend: SimdBackend, pred0: &[i32], pred1: &[i32], (bit_depth, width): (splot_recon::BitDepth, usize), starts: [[i32; 2]; 2], (frame_w, frame_h): (usize, usize), output: PlaneMut<'_, T>) -> splot_recon::Result<()> => {
+        if width == 0 { return Ok(()); }
+        let (rows, actual) = (pred0.len().min(pred1.len()) / width, output.width() * output.height());
+        let mut output = output.into_sub(0, 0, width, rows).ok_or(ReconError::BufferLengthMismatch { expected: width * rows, actual })?;
+        let (blend, ref_starts) = (ImplicitMaskBlend::new(bit_depth, frame_w, frame_h), starts.map(|[x, y]| (x >> 10, y >> 10)));
+        for (r, ((o, p0), p1)) in output.rows_mut().zip(pred0.chunks_exact(width)).zip(pred1.chunks_exact(width)).enumerate() {
+            let Some(o) = BlendOut::of(o) else { return Ok(()) };
+            blend.row(backend, p0, p1, ref_starts.map(|(x, y)| (x, y + r as i32)), o)?;
         }
         Ok(())
     };

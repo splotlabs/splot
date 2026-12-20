@@ -8,9 +8,8 @@ use splot_recon::{
     InterpolationFilter, PixelFormat, PlaneId, PlaneMut, PlaneRect, PlaneSlice,
     PreparedWarpPrediction, ReconError, ReconSample, SubpelPredictParams, UnscaledPut,
     WARPED_BLOCK_SIZE, WarpPredictBlockParams, WarpShear, ext_warp_predict_block_with,
-    refinemv_window_centre_with,
-    subpel_predict_block_compound_average_fast_validated_strided_into_with,
-    subpel_predict_block_compound_average_strided_into_with,
+    refinemv_window_centre_with, subpel_predict_block_compound_average_fast_validated_into_with,
+    subpel_predict_block_compound_average_into_with,
     subpel_predict_block_compound_intermediate_into_with, subpel_predict_block_strided_into_with,
     subpel_predict_rows_into_with, subpel_put_block_with,
 };
@@ -303,11 +302,6 @@ mc_fns! {
         Ok(sink.write_rect_with(backend, plane, rect, &staged, rect.width())?)
     };
 
-    /// The contiguous rows of a `write_plane` target, for predictors that still index by stride.
-    pub(super) fn whole_rows['a, T](output: PlaneMut<'a, T>) -> Result<(&'a mut [T], usize)> => {
-        Ok(output.into_full_rows().ok_or(ReconError::InvalidBounds { context: "whole-row prediction target" })?)
-    };
-
     pub(super) fn predict_compound_into[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, offset: ByteOffset) -> Result<()> => {
         if compound_mask::predict(backend, sink, block, offset)? { return Ok(()); }
         let (info, shears) = (sink.info(), block.warp_params.map(|w| w.and_then(WarpShear::new)));
@@ -319,7 +313,7 @@ mc_fns! {
                 let (x, y, w, h) = block.rect.plane_rect(plane, sx, sy);
                 let rect = PlaneRect::new(x, y, w, h)?;
                 write_plane(backend, sink, plane, rect, |out| {
-                    predict_compound_plane_output(backend, info, (block, shears), (plane, rect, (sx, sy)), offset, buffers, whole_rows(out)?)
+                    predict_compound_plane_output(backend, info, (block, shears), (plane, rect, (sx, sy)), offset, buffers, out)
                 })
             })
         })
@@ -423,7 +417,7 @@ mc_fns! {
     fn predict_compound_plane_output[T: ReconSample](
         backend: SimdBackend, info: DecodedFrameInfo, (block, shears): (&CompoundMcBlock<'_, T>, [Option<WarpShear>; 2]),
         (plane, target, (sx, sy)): (PlaneId, PlaneRect, (u32, u32)), offset: ByteOffset,
-        [first, second]: &mut [Vec<i32>; 2], (samples, stride): (&mut [T], usize),
+        [first, second]: &mut [Vec<i32>; 2], output: PlaneMut<'_, T>,
     ) -> Result<()> => {
         let sz = info.storage_luma_size();
         let (fw, fh) = (sz.width().div_ceil(1 << sx), sz.height().div_ceil(1 << sy));
@@ -435,25 +429,24 @@ mc_fns! {
         if !matches!(block.blend, CompoundBlend::Average { .. }) {
             let [_, (_, cx, cy), _] = mc_planes(info.pixel_format());
             let layout = compound_mask::PlaneLayout { plane, size: (bw, bh), sub: (sx, sy), chroma_sub: (cx, cy), scalings: [s0, s1], frame: (fw, fh) };
-            return Ok(compound_mask::blend_warp_plane(backend, block, &layout, [pred0, pred1], (samples, stride), info.bit_depth())?);
+            return Ok(compound_mask::blend_warp_plane(backend, block, &layout, [pred0, pred1], output, info.bit_depth())?);
         }
-        Ok(blend_compound_average::<T>(backend, pred0, pred1, info.bit_depth(), bw, bh, block.blend, s0, s1, fw, fh, samples, stride)?)
+        Ok(blend_compound_average::<T>(backend, pred0, pred1, info.bit_depth(), bw, bh, block.blend, s0, s1, fw, fh, output)?)
     };
 
     #[inline]
-    #[expect(clippy::too_many_arguments)]
     fn predict_compound_average_into[T: ReconSample](
         backend: SimdBackend, [first, second]: [&PlaneSlice<'_, T>; 2], params: &[SubpelPredictParams; 2],
         cwp_weight: i16, pred0_scratch: Option<&mut [i32]>, intermediate_scratch: Option<&mut [i16]>,
-        output: &mut [T], output_stride: usize,
+        mut output: PlaneMut<'_, T>,
     ) -> splot_recon::Result<()> => {
-        if subpel_predict_block_compound_average_fast_validated_strided_into_with(
-            backend, first, &params[0], second, &params[1], cwp_weight, output, output_stride,
+        if subpel_predict_block_compound_average_fast_validated_into_with(
+            backend, first, &params[0], second, &params[1], cwp_weight, output.reborrow(),
         )? { return Ok(()); }
         let n = params[0].w.checked_mul(params[0].h).ok_or(ReconError::ArithmeticOverflow { context: "compound prediction sample count" })?;
-        let finish = |pred0: &mut [i32], mut inter: Option<&mut [i16]>, output: &mut [T]| {
-            subpel_predict_block_compound_intermediate_into_with(backend, first, &params[0], inter.as_deref_mut(), pred0, params[0].w)?;
-            subpel_predict_block_compound_average_strided_into_with(backend, second, &params[1], pred0, cwp_weight, inter, output, output_stride)
+        let finish = |pred0: &mut [i32], mut inter: Option<&mut [i16]>, output: PlaneMut<'_, T>| {
+            subpel_predict_block_compound_intermediate_into_with(backend, first, &params[0], inter.as_deref_mut(), pred0)?;
+            subpel_predict_block_compound_average_into_with(backend, second, &params[1], pred0, cwp_weight, inter, output)
         };
         match pred0_scratch.and_then(|s| s.get_mut(..n)) {
             Some(pred0) => finish(pred0, intermediate_scratch, output),
@@ -510,7 +503,7 @@ mc_fns! {
                 None => reference.plane_view(plane, compound_last_row(scaling.start_y, scaling.step_y, bh, scaling.last_y), offset)?,
             };
             let params = scaling.subpel_params(interp, bw, bh, bd);
-            subpel_predict_block_compound_intermediate_into_with(backend, view, &params, None, samples, bw)?;
+            subpel_predict_block_compound_intermediate_into_with(backend, view, &params, None, samples)?;
             return Ok(scaling);
         };
         let view = warp_plane_view(reference, plane, (px, py, bw, bh), warp, (sx, sy), scaling, offset)?;

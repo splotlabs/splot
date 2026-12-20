@@ -176,12 +176,8 @@ pub fn subpel_predict_rows_into_with<T: ReconSample, O: ReconSample>(
     params: &SubpelPredictParams,
     output: PlaneMut<'_, O>,
 ) -> Result<()> {
-    let (w, h) = (params.w, params.h);
-    let (have, stride) = ([output.width(), output.height()], output.stride());
-    let mut output = output.into_sub(0, 0, w, h).ok_or(crate::error::len_err(
-        w.saturating_mul(h),
-        have[0] * have[1],
-    ))?;
+    let (w, h, stride) = (params.w, params.h, output.stride());
+    let mut output = block_rows(params, output)?;
     if let Some(src) = T::u8_slice(reference.samples())
         && params.bit_depth == BitDepth::Eight
         && (params.step_x, params.step_y) == (1 << SCALE_SUBPEL_BITS, 1 << SCALE_SUBPEL_BITS)
@@ -257,7 +253,21 @@ fn output_rows<'a, O>(
         .ok_or(crate::error::ovf("strided subpel output rows"))
 }
 
-/// Writes one compound intermediate predictor into strided storage using `backend`.
+/// The first `params.w` x `params.h` samples of `output`.
+fn block_rows<'a, O>(
+    params: &SubpelPredictParams,
+    output: PlaneMut<'a, O>,
+) -> Result<PlaneMut<'a, O>> {
+    let have = output.width().saturating_mul(output.height());
+    output
+        .into_sub(0, 0, params.w, params.h)
+        .ok_or(crate::error::len_err(
+            params.w.saturating_mul(params.h),
+            have,
+        ))
+}
+
+/// Writes one compound intermediate predictor into the packed `params.w` x `params.h` predictors of `output` using `backend`.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn subpel_predict_block_compound_intermediate_into_with<
     T: ReconSample,
@@ -268,17 +278,18 @@ pub fn subpel_predict_block_compound_intermediate_into_with<
     params: &SubpelPredictParams,
     scratch: Option<&mut [i16]>,
     output: &mut [P],
-    output_stride: usize,
 ) -> Result<()> {
     validate_subpel_params(params)?;
+    let (w, h, have) = (params.w, params.h, output.len());
+    let short = crate::error::len_err(w * h, have);
     let sink = match P::slice_mut(output) {
         Ok(output) => Sink::Prep {
-            output: output_rows(params, output, output_stride)?,
+            output: PlaneMut::new(output, w, w, h).ok_or(short)?,
         },
         Err(output) => {
             narrow_admitted(reference, params)?;
             Sink::PrepNarrow {
-                output: output_rows(params, output, output_stride)?,
+                output: PlaneMut::new(output, w, w, h).ok_or(short)?,
             }
         }
     };
@@ -333,12 +344,7 @@ fn narrow_admitted<T: ReconSample>(
     })
 }
 
-fn validate_compound_average<P>(
-    params: &SubpelPredictParams,
-    pred0: &[P],
-    output_len: usize,
-    output_stride: usize,
-) -> Result<()> {
+fn validate_compound_average<P>(params: &SubpelPredictParams, pred0: &[P]) -> Result<()> {
     validate_subpel_params(params)?;
     let sample_count = params
         .w
@@ -347,14 +353,13 @@ fn validate_compound_average<P>(
     if pred0.len() != sample_count {
         return Err(crate::error::len_err(sample_count, pred0.len()));
     }
-    validate_output_len(params, output_len, output_stride)
+    Ok(())
 }
 
-/// Produces and blends the second compound predictor into caller-owned strided `O` output using caller-selected `backend`.
+/// Produces and blends the second compound predictor into the first rows of `output` using caller-selected `backend`.
 #[inline]
-#[expect(clippy::too_many_arguments)]
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn subpel_predict_block_compound_average_strided_into_with<
+pub fn subpel_predict_block_compound_average_into_with<
     T: ReconSample,
     P: CompoundPredictor,
     O: ReconSample,
@@ -365,13 +370,12 @@ pub fn subpel_predict_block_compound_average_strided_into_with<
     pred0: &[P],
     cwp_weight: i16,
     scratch: Option<&mut [i16]>,
-    output: &mut [O],
-    output_stride: usize,
+    output: PlaneMut<'_, O>,
 ) -> Result<()> {
     crate::intra_dc_math::validate_sample_type::<O>(params.bit_depth)?;
-    validate_compound_average(params, pred0, output.len(), output_stride)?;
+    validate_compound_average(params, pred0)?;
     let forward = i32::from(cwp_weight);
-    let mut output = output_rows(params, output, output_stride)?;
+    let mut output = block_rows(params, output)?;
     let sink = if let Some(output) = output.reborrow().cast::<u8>() {
         match P::slice(pred0) {
             Ok(pred0) => Sink::Average {
@@ -411,8 +415,7 @@ pub fn subpel_predict_block_compound_average_strided_into_with<
 /// Fast compound dispatch for unscaled blocks using `backend`.
 #[doc(hidden)]
 #[inline]
-#[expect(clippy::too_many_arguments)]
-pub fn subpel_predict_block_compound_average_fast_validated_strided_into_with<
+pub fn subpel_predict_block_compound_average_fast_validated_into_with<
     T: ReconSample,
     O: ReconSample,
 >(
@@ -422,14 +425,13 @@ pub fn subpel_predict_block_compound_average_fast_validated_strided_into_with<
     reference1: &PlaneSlice<'_, T>,
     params1: &SubpelPredictParams,
     cwp_weight: i16,
-    output: &mut [O],
-    output_stride: usize,
+    output: PlaneMut<'_, O>,
 ) -> Result<bool> {
     crate::intra_dc_math::validate_sample_type::<O>(params0.bit_depth)?;
     if !fast_admitted(params0, params1) {
         return Ok(false);
     }
-    let output = output_rows(params0, output, output_stride)?;
+    let output = block_rows(params0, output)?;
     let windows =
         [params0, params1].map(|p| block::Window::new(p.interp, p.w, p.h, [p.start_x, p.start_y]));
     let bounds = [params0.bounds(), params1.bounds()];

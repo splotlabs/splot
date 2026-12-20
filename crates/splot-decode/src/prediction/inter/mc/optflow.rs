@@ -274,7 +274,7 @@ pub(super) fn search_windows<T: ReconSample, P: ReconSample>(
     .ok_or_else(|| crate::DecodeHeaderStateError::InvalidBlockGeometry.into())
 }
 
-type GridPlane<'a, 'b, T> = ([&'a PlaneSlice<'b, T>; 2], &'a mut [T], usize);
+type GridPlane<'a, 'b, T> = ([&'a PlaneSlice<'b, T>; 2], PlaneMut<'a, T>);
 
 pub(super) struct MotionGridPass<'a, 'b, T: ReconSample> {
     pub(super) backend: splot_core::simd::SimdBackend,
@@ -317,15 +317,11 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
     ) -> Result<()> {
         let (luma_rect, edge) = self.visible_rect(PlaneId::Y, (0, 0))?;
         let luma = sink
-            .rect_mut(PlaneId::Y, luma_rect)
+            .rect_rows_mut(PlaneId::Y, luma_rect)
             .ok_or(DecodeHeaderStateError::InvalidBlockGeometry)?;
-        self.dispatch_cell::<RUNS, TIP>(
-            luma_cell,
-            PlaneId::Y,
-            [luma, (&mut [][..], 0)],
-            program,
-            edge,
-        )?;
+        let none =
+            PlaneMut::new(&mut [], 0, 0, 0).ok_or(DecodeHeaderStateError::InvalidBlockGeometry)?;
+        self.dispatch_cell::<RUNS, TIP>(luma_cell, PlaneId::Y, [luma, none], program, edge)?;
         let Some(chroma_cell) = chroma_cell else {
             return Ok(());
         };
@@ -348,7 +344,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         }
         let (chroma_rect, edge) = self.visible_rect(PlaneId::U, (sub_x, sub_y))?;
         let chroma = sink
-            .chroma_rects_mut(chroma_rect)
+            .chroma_rect_rows_mut(chroma_rect)
             .ok_or(DecodeHeaderStateError::InvalidBlockGeometry)?;
         self.dispatch_cell::<RUNS, TIP>(chroma_cell, PlaneId::U, chroma, program, edge)
     }
@@ -357,7 +353,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         &self,
         cell @ (w, h): (usize, usize),
         plane: PlaneId,
-        outputs: [(&mut [T], usize); 2],
+        outputs: [PlaneMut<'_, T>; 2],
         program: &mut GridProgram,
         edge: bool,
     ) -> Result<()> {
@@ -460,7 +456,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         (w, h): (usize, usize),
         sub: (u32, u32),
         plane: PlaneId,
-        mut outputs: [(&mut [T], usize); 2],
+        mut outputs: [PlaneMut<'_, T>; 2],
         program: &mut GridProgram,
     ) -> Result<()> {
         let (prediction, second, frame, _, area, subblock_area) =
@@ -490,17 +486,16 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
             && let Some([params0, params1]) =
                 uniform_fullpel_params(&prediction, base, refine, sub, fullpel, weights)
         {
-            let whole = |v: Option<[&PlaneSlice<'_, T>; 2]>, (out, s): &mut (&mut [T], usize)| {
+            let whole = |v: Option<[&PlaneSlice<'_, T>; 2]>, out: &mut PlaneMut<'_, T>| {
                 v.map_or(Ok(true), |[first, second]| {
-                    subpel_predict_block_compound_average_fast_validated_strided_into_with(
+                    subpel_predict_block_compound_average_fast_validated_into_with(
                         self.backend,
                         first,
                         &params0,
                         second,
                         &params1,
                         self.cwp_weight,
-                        out,
-                        *s,
+                        out.reborrow(),
                     )
                 })
             };
@@ -525,13 +520,13 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
             frame: self.check_uniform.then_some(frame),
         };
         let run = |program: &mut CompoundCells,
-                   outputs: &mut [(&mut [T], usize); 2],
+                   outputs: &mut [PlaneMut<'_, T>; 2],
                    pred: &mut Pred,
                    intermediate: &mut Intermediate|
          -> Result<()> {
             let [first, second] = outputs;
-            let planes = [(views[0], first), (views[1], second)]
-                .map(|(v, (out, s))| Some((v?, &mut **out, *s)));
+            let planes =
+                [(views[0], first), (views[1], second)].map(|(v, out)| Some((v?, out.reborrow())));
             run_program(
                 self.backend,
                 w,
@@ -581,9 +576,8 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
             let row = cell_row * h;
             let mut merged = [0, u64::from(RUNS && luma).wrapping_neg()];
             if runs {
-                let [(first, first_stride), (second, second_stride)] = &mut outputs;
-                let second =
-                    views[1].map(|v| (v, &mut second[row * *second_stride..], *second_stride));
+                let [first, second] = &mut outputs;
+                let second = views[1].map(|v| (v, second.reborrow()));
                 let found = predict_fullpel_runs(
                     self.backend,
                     &prediction,
@@ -594,8 +588,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                     sub,
                     fullpel,
                     weights,
-                    &mut first[row * *first_stride..],
-                    *first_stride,
+                    first,
                     second,
                 )?;
                 merged = [merged[0] | found[0], merged[1] | found[1]];
@@ -660,11 +653,9 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                 let params = placements.map(|placement| {
                     unscaled_cell_params(placement, [w, h], (bit_depth, self.block.interp))
                 });
-                for ((views, (output, stride)), skip) in
-                    views.into_iter().zip(outputs.iter_mut()).zip(skip)
-                {
+                for ((views, output), skip) in views.into_iter().zip(outputs.iter_mut()).zip(skip) {
                     let (Some(views), Some(output), false) =
-                        (views, output.get_mut(row * *stride + col..), skip)
+                        (views, output.sub(col, row, w, h), skip)
                     else {
                         continue;
                     };
@@ -676,7 +667,6 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                         pred,
                         intermediate,
                         output,
-                        *stride,
                     )?;
                 }
             }
@@ -691,7 +681,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         [w, h]: [usize; 2],
         (sub, tip): ((u32, u32), bool),
         plane: PlaneId,
-        mut outputs: [(&mut [T], usize); 2],
+        mut outputs: [PlaneMut<'_, T>; 2],
         program: &mut GridProgram,
     ) -> Result<()> {
         let (prediction, second, frame, visible, area, _) =
@@ -768,8 +758,9 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                 let params = placements
                     .map(|p| unscaled_cell_params(p, [w, h], (bit_depth, self.block.interp)));
                 let clipped = col + w > visible[0] || row + h > visible[1];
-                for (v, (out, stride)) in views.into_iter().zip(outputs.iter_mut()) {
-                    let (Some(v), Some(out)) = (v, out.get_mut(row * *stride + col..)) else {
+                let size = [w.min(visible[0] - col), h.min(visible[1] - row)];
+                for (v, out) in views.into_iter().zip(outputs.iter_mut()) {
+                    let (Some(v), Some(out)) = (v, out.sub(col, row, size[0], size[1])) else {
                         continue;
                     };
                     if clipped {
@@ -779,19 +770,10 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                             &params,
                             &cell_in,
                             (pred, intermediate),
-                            ([visible[0] - col, visible[1] - row], out, *stride),
+                            out,
                         )?;
                     } else {
-                        predict_cell(
-                            self.backend,
-                            v,
-                            &params,
-                            &cell_in,
-                            pred,
-                            intermediate,
-                            out,
-                            *stride,
-                        )?;
+                        predict_cell(self.backend, v, &params, &cell_in, pred, intermediate, out)?;
                     }
                 }
             }
@@ -844,8 +826,8 @@ fn run_program<T: ReconSample>(
     let written = splot_recon::subpel_compound_cells_with(
         backend,
         planes.each_mut().map(|plane| {
-            let (views, output, stride) = plane.as_mut()?;
-            Some((*views, &mut **output, *stride))
+            let (views, output) = plane.as_mut()?;
+            Some((*views, output.reborrow()))
         }),
         cell_in.interp,
         (size, cell_in.frame),
@@ -853,7 +835,7 @@ fn run_program<T: ReconSample>(
         (cell_in.cwp_weight, cell_in.bit_depth),
     );
     for (plane, written) in planes.into_iter().zip(written) {
-        let Some((views, output, stride)) = plane.filter(|_| !program.all_in(&written)) else {
+        let Some((views, mut output)) = plane.filter(|_| !program.all_in(&written)) else {
             continue;
         };
         let stored = |index: usize| {
@@ -875,8 +857,9 @@ fn run_program<T: ReconSample>(
                 cell_in,
                 pred,
                 intermediate,
-                &mut output[row * stride + col..],
-                stride,
+                output
+                    .sub(col, row, size, size)
+                    .ok_or(DecodeHeaderStateError::InvalidBlockGeometry)?,
             )?;
         }
     }
@@ -891,32 +874,19 @@ fn predict_edge_cell<T: ReconSample>(
     params: &[SubpelPredictParams; 2],
     cell_in: &CellInputs,
     (pred, intermediate): (&mut Pred, &mut Intermediate),
-    (visible, output, stride): ([usize; 2], &mut [T], usize),
+    mut output: PlaneMut<'_, T>,
 ) -> Result<()> {
     let (w, h) = (params[0].w, params[0].h);
     let mut staged = [T::default(); MAX_MOTION_GRID_SUBBLOCK_SAMPLES];
-    predict_cell(
-        backend,
-        views,
-        params,
-        cell_in,
-        pred,
-        intermediate,
-        &mut staged,
-        w,
-    )?;
-    let width = w.min(visible[0]);
-    for (src, dst) in staged
-        .chunks_exact(w)
-        .zip(output.chunks_mut(stride))
-        .take(h.min(visible[1]))
-    {
-        dst[..width].copy_from_slice(&src[..width]);
+    let rows =
+        PlaneMut::new(&mut staged, w, w, h).ok_or(DecodeHeaderStateError::InvalidBlockGeometry)?;
+    predict_cell(backend, views, params, cell_in, pred, intermediate, rows)?;
+    for (src, dst) in staged.chunks_exact(w).zip(output.rows_mut()) {
+        dst.copy_from_slice(&src[..dst.len()]);
     }
     Ok(())
 }
 
-#[expect(clippy::too_many_arguments)]
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn predict_cell<T: ReconSample>(
@@ -926,8 +896,7 @@ fn predict_cell<T: ReconSample>(
     cell_in: &CellInputs,
     pred: &mut Pred,
     intermediate: &mut Intermediate,
-    output: &mut [T],
-    output_stride: usize,
+    output: PlaneMut<'_, T>,
 ) -> Result<()> {
     let (width, height) = (params[0].w, params[0].h);
     let starts = params
@@ -945,7 +914,6 @@ fn predict_cell<T: ReconSample>(
             Some(&mut pred[0]),
             Some(intermediate),
             output,
-            output_stride,
         )?);
     };
     let [pred0, pred1] = pred;
@@ -960,7 +928,6 @@ fn predict_cell<T: ReconSample>(
             params,
             Some(intermediate),
             &mut pred[..width * height],
-            width,
         )?;
     }
     Ok(super::blend::blend_nonuniform_implicit_mask(
@@ -971,7 +938,6 @@ fn predict_cell<T: ReconSample>(
         starts,
         frame,
         output,
-        output_stride,
     )?)
 }
 
@@ -1153,8 +1119,7 @@ mod tests {
                     (bit_depth, w),
                     scalings.map(|s| [s.start_x, s.start_y]),
                     (frame_w, frame_h),
-                    &mut output,
-                    w,
+                    PlaneMut::new(&mut output, w, w, h).unwrap(),
                 )
             })
             .unwrap();

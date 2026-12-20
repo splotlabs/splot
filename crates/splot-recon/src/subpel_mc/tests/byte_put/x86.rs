@@ -2,13 +2,13 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
-use crate::PlaneSlice;
 use crate::subpel_mc::{
     SubpelPredictParams,
     block::{self, Sink},
     eight_bit::{self, avx2},
     portable, search_window,
 };
+use crate::{PlaneMut, PlaneSlice};
 use splot_core::simd::SimdBackend;
 
 pub(super) fn cells(
@@ -147,7 +147,13 @@ pub(super) fn cells(
         |out| {
             avx2::cell::program(
                 tok,
-                &mut [Some(([&view; 2], out, st)), None],
+                &mut [
+                    Some((
+                        [&view; 2],
+                        PlaneMut::new(out, st, st, out.len() / st).unwrap(),
+                    )),
+                    None,
+                ],
                 &key,
                 black_box(&cells),
                 (FORWARD, 255),

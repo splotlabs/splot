@@ -17,7 +17,7 @@ use crate::{PlaneMut, PlaneSlice};
 use core::arch::aarch64::*;
 use fearless_simd::{Neon, SimdBase, SimdFrom, i16x8, i32x4, i32x8, u16x8};
 
-type ProgramPlane<'a, 'b> = ([&'b [u16]; 2], &'a mut [u16], usize);
+type ProgramPlane<'a, 'b> = ([&'b [u16]; 2], PlaneMut<'a, u16>);
 
 #[inline]
 pub(super) fn compound_windows(
@@ -46,12 +46,8 @@ pub(super) fn program(
     };
     let geometry = views.map(PlaneSlice::geometry);
     let mut planes = planes.each_mut().map(|plane| {
-        let (views, output, stride) = plane.as_mut()?;
-        Some((
-            [views[0].samples(), views[1].samples()],
-            &mut **output,
-            *stride,
-        ))
+        let (views, output) = plane.as_mut()?;
+        Some(([views[0].samples(), views[1].samples()], output.reborrow()))
     });
     run_cells(t, &mut planes, geometry, shape, cells, clip)
 }
@@ -258,14 +254,10 @@ fn run_program<const W: usize>(
             continue;
         };
         for (plane, written) in planes.iter_mut().zip(&mut written) {
-            let Some((sources, output, stride)) = plane else {
+            let Some((sources, output)) = plane else {
                 continue;
             };
-            let at = row as usize * *stride + col as usize;
-            let Some(mut output) = output
-                .get_mut(at..)
-                .and_then(|output| PlaneMut::new(output, *stride, W, W))
-            else {
+            let Some(mut output) = output.sub(col as usize, row as usize, W, W) else {
                 continue;
             };
             let placed = ([&a, &b], alone);
