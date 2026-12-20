@@ -15,7 +15,7 @@ const SELECTORS: &[S] = &[
     S::YModeSet, S::YModeIndex { ctx: 0 }, S::TxbSkip { plane_type: 0, tx_size: 0, ctx: 0 },
     S::UvModeCflNotAllowed { ctx: 0 }, S::IsCfl { ctx: 0 }, S::CflIndex, S::CflSign,
     S::CflAlpha { ctx: 0 }, S::CflMhccp, S::CflMhDir { size_group: 0 }, S::PaletteYMode,
-    S::IntrabcMode, S::IntrabcPrecision, S::MorphPred { ctx: 0 },
+    S::IntrabcMode, S::IntrabcPrecision, S::LosslessInterTxType, S::MorphPred { ctx: 0 },
     S::FscMode { ctx: 0, bsize_group: 0 }, S::DeltaQ, S::IsWarp { ctx: 0 }, S::WarpMv,
     S::WarpIdx { ctx: 0 }, S::WarpWithMvd, S::WarpPrecision { block_size: 5 },
     S::WarpDeltaParamLow { index_type: 0 }, S::WarpDeltaParamHigh { index_type: 1 },
@@ -54,20 +54,18 @@ fn reads_supported_block_symbol_rows() {
 }
 #[test]
 fn update_mode_controls_only_selected_block_symbol_rows() {
-    #[rustfmt::skip]
-    const UNT: S = S::DoSplit { plane_start: 0, ctx: 0 };
+    const UNT: S = S::UseGdf;
     let frame = FrameCdfSubset::from_defaults();
     for &sel in SELECTORS {
-        let mut en = frame.tile_copy();
-        let (b_sel, b_unt) = (row(&mut en, sel), row(&mut en, UNT));
-        en.read_block_symbol_trace(sel, &mut dec(CdfUpdateMode::Enabled))
-            .unwrap();
-        ok! { row(&mut en, sel) != b_sel; row(&mut en, UNT) == b_unt; }
-        let mut dis = frame.tile_copy();
-        let b_dis = row(&mut dis, sel);
-        dis.read_block_symbol_trace(sel, &mut dec(CdfUpdateMode::Disabled))
-            .unwrap();
-        eqs! { row(&mut dis, sel) => b_dis; }
+        for (mode, changed) in [
+            (CdfUpdateMode::Enabled, true),
+            (CdfUpdateMode::Disabled, false),
+        ] {
+            let mut t = frame.tile_copy();
+            let (b_sel, b_unt) = (row(&mut t, sel), row(&mut t, UNT));
+            t.read_block_symbol_trace(sel, &mut dec(mode)).unwrap();
+            ok! { (row(&mut t, sel) != b_sel) == changed; row(&mut t, UNT) == b_unt; }
+        }
     }
 }
 #[test]

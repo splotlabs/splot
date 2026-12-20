@@ -6,8 +6,8 @@ use splot_core::tables::conversion::{MODE_TO_ANGLE, MODE_TO_TXFM, TX_HEIGHT, TX_
 
 use crate::bitstream::tile_payload::general_intra_residual::wide_angle_mapping;
 
-use super::super::super::cdf::block_read::BlockSymbolTraceReadError;
-use super::super::super::cdf::{TileCdfSelector, TileCdfSubset};
+use super::super::super::cdf::TileCdfSubset;
+use super::super::super::cdf::block_read::{BlockSymbolTraceReadError, read_row};
 use crate::bitstream::tile_payload::general_intra_residual::GeneralIntraResidualError as E;
 
 const DCT_DCT: usize = 0;
@@ -34,6 +34,10 @@ pub_structs! {
     pub(crate) struct CoeffOrdinaryTxSizeGeometryConfig { pub(crate) plane: usize, pub(crate) tx_size: usize }
 }
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "preserves Result signature for external caller"
+)]
 pub(crate) fn read_lossless_inter_plane_tx_type(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
@@ -42,9 +46,7 @@ pub(crate) fn read_lossless_inter_plane_tx_type(
     if tx_size != TX_4X4 {
         return Ok(IDTX);
     }
-    let sym = cdfs
-        .read_block_symbol_trace(TileCdfSelector::LosslessInterTxType, symbols)?
-        .get();
+    let sym = read_row(symbols, cdfs.tile_rows_mut().lossless_inter_tx_type());
     Ok(if sym == 0 { DCT_DCT } else { IDTX })
 }
 

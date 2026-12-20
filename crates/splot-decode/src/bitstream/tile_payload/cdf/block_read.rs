@@ -8,8 +8,8 @@ use splot_core::symbol::{Symbol, SymbolDecoder};
 
 use super::util::tx_partition_type_array;
 use super::{
-    BlockCdfRows, CdfSelectorAxis, CoeffCdfRows, TileCdfArray, TileCdfError, TileCdfSelector,
-    TileCdfSubset,
+    BlockCdfRows, CdfSelectorAxis, CoeffCdfRows, TileCdfArray, TileCdfError, TileCdfRows,
+    TileCdfSelector, TileCdfSubset,
 };
 
 error_enums! {
@@ -108,6 +108,7 @@ impl TileCdfSubset {
                 WedgeDist1 => wedge_dist1, WedgeDist2 => wedge_dist2,
             };
             flat_tile: {
+                LosslessInterTxType => lossless_inter_tx_type,
                 BruMode => bru_mode, DeltaQ => delta_q, UseGdf => use_gdf,
                 IntrabcMode => intrabc_mode, IntrabcPrecision => intrabc_precision,
             };
@@ -213,6 +214,7 @@ impl TileCdfSubset {
     }
 
     crate_getters! {
+        pub(crate) fn tile_rows_mut(&mut self) -> &mut TileCdfRows => &mut self.rows;
         pub(crate) fn block_rows_mut(&mut self) -> &mut BlockCdfRows => &mut self.rows.block;
         pub fn coeff_rows_mut(&mut self) -> &mut CoeffCdfRows => &mut self.rows.block.coeff;
     }
