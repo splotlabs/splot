@@ -4,6 +4,13 @@
 
 ## [0.16.0](https://github.com/splotlabs/splot/compare/v0.15.0...v0.16.0) - 2026-12-20
 
+### Breaking changes in the Rust API
+
+- In `splot-encode`, `PresetParams` adds `fast_me`, `reference_layers`, `tpl_pyramid`, `fast_partition`, `intra_gate`, `chroma_fast`, `estimate_residual` and `fast_md`. Start with `let mut params = *Preset::new(speed)?.params();`. Then set your overrides. For example, use `params.fast_md = splot_encode::preset::Levels::all(0);` to disable fast mode decision at all levels.
+- In `splot-recon`, replace `warp_shear_is_valid` with `WarpShear::new(warp_params)`. Handle `None` with your fallback. Replace `PreparedWarpPrediction::with_valid_shear` with `PreparedWarpPrediction::with_shear` and pass the shear from the same parameters.
+- For `PlaneSlice::sample(row, col)`, import `splot_recon::ReconSample`. First check that `plane.width()` and `plane.readable_rows()` are positive. Use `i32::from(plane.row(row)[col.min(plane.width() - 1)].to_u16())` to keep the previous edge handling.
+- `CurrentFrameWorkspace` no longer lends or swaps intra prediction scratch buffers. Remove calls to `take_intra_prediction_buffer`, `recycle_intra_prediction_buffer` and `swap_intra_prediction_scratch`. Use a caller-owned output slice with the intra prediction functions. The types `IntraPredictionScratch` and `IntraPredictionScratchBuffer` are no longer available.
+
 ### Added
 
 - *(encode)* add adaptive mini-GOP and pyramid TPL behind tpl_pyramid ([#2606](https://github.com/splotlabs/splot/pull/2606))
@@ -36,7 +43,7 @@
 - *(encode)* refine TPL clamping, SSIM AQ octiles, and estimated psy_rd ([#2609](https://github.com/splotlabs/splot/pull/2609))
 - *(encode)* optimize fast_md=1..=2 speed, BD-rate, and screen tools ([#2608](https://github.com/splotlabs/splot/pull/2608))
 - *(encode)* overlap the mini-GOPs at presets 6 to 10 ([#2594](https://github.com/splotlabs/splot/pull/2594))
-- *(encode)* make presets 6 to 10 seven to eleven times faster ([#2591](https://github.com/splotlabs/splot/pull/2591))
+- *(encode)* trade compression efficiency for speed in presets 6 to 10 ([#2591](https://github.com/splotlabs/splot/pull/2591))
 - *(recon)* skip redundant clipping and tap arithmetic in GDF ([#2587](https://github.com/splotlabs/splot/pull/2587))
 - *(recon)* keep GDF parameters in worker scratch ([#2585](https://github.com/splotlabs/splot/pull/2585))
 
