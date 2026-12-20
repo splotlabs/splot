@@ -836,9 +836,10 @@ fn satd_kernel<S: Simd>(
                     continue;
                 }
                 let mut cols: [i32x8<S>; 8] = diffs_u16.map(|(va, vb)| {
-                    let (alo, ahi) = va.widen();
-                    let (blo, bhi) = vb.widen();
-                    alo.combine(ahi).bitcast::<i32x8<S>>() - blo.combine(bhi).bitcast::<i32x8<S>>()
+                    let (a_lo, a_hi) = va.widen();
+                    let (b_lo, b_hi) = vb.widen();
+                    a_lo.combine(a_hi).bitcast::<i32x8<S>>()
+                        - b_lo.combine(b_hi).bitcast::<i32x8<S>>()
                 });
                 hadamard_columns(&mut cols);
                 row_hadamard_magnitudes(simd, cols)
@@ -867,8 +868,8 @@ fn row_hadamard_magnitudes_8_i16<S: Simd>(simd: S, rows: [i16x8<S>; 8]) -> u64 {
         );
         acc += lo.unzip_low(hi).max(lo.unzip_high(hi));
     }
-    let (alo, ahi) = acc.widen();
-    2 * u64::from((alo + ahi).reduce_sum())
+    let (acc_lo, acc_hi) = acc.widen();
+    2 * u64::from((acc_lo + acc_hi).reduce_sum())
 }
 
 /// Sum the magnitudes of the row Hadamard transforms two rows at a time.

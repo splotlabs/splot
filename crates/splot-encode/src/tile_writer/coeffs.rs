@@ -96,14 +96,6 @@ pub(crate) fn code_coeffs(
         }
         return code_fsc_coeffs(syntax, symbols, tx, levels, eob_u_nonzero);
     }
-    if levels.is_empty() {
-        write_symbol(symbols, syntax.txb_skip_cdf(tx, eob_u_nonzero)?, 1)?;
-        return Ok(CodedCoeffs {
-            eob: 0,
-            cul_level: 0,
-            dc_category: 0,
-        });
-    }
     let scan = coefficient_scan(tx)?;
     let eob = scan_eob(scan, levels);
     if eob > 0
