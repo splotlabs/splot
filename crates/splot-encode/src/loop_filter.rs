@@ -741,7 +741,10 @@ struct Search<'a> {
     trial_counts: Option<std::sync::Arc<TrialCounts>>,
 }
 
-type CdefCandidateSse = (Vec<Vec<(u64, u64)>>, Option<DecodedFrame<u16>>);
+type CdefCandidateSse = (
+    Vec<Vec<(u64, u64)>>,
+    Option<(CdefStrengthSet, DecodedFrame<u16>)>,
+);
 type CdefResult = (
     u128,
     FrameFilterParams,
@@ -1089,7 +1092,10 @@ impl Search<'_> {
             )
             .map_err(coding("loop filters"))?;
             let sse = sample_sse(&frame);
-            Ok((sse, (keep_single && (pri, sec) != (0, 0)).then_some(frame)))
+            Ok((
+                sse,
+                (keep_single && (pri, sec) != (0, 0)).then_some((set, frame)),
+            ))
         })?;
         let mut kept = None;
         let mut sse = Vec::with_capacity(results.len());
@@ -1245,7 +1251,10 @@ impl Search<'_> {
         }
         let indices = if let Some(indices) = single_indices {
             indices
+        } else if sets.len() == 1 {
+            vec![Some(0); units]
         } else {
+            assert_eq!(eval_units, units);
             (0..units)
                 .map(|unit| {
                     let best = sets
@@ -1274,7 +1283,9 @@ impl Search<'_> {
             cdef_on_skip: on_skip,
             ..FrameFilterParams::default()
         };
-        Ok((best_total, choice, indices, kept_frame))
+        let matching_kept = kept_frame
+            .and_then(|(applied, frame)| (strengths.as_slice() == [applied]).then_some(frame));
+        Ok((best_total, choice, indices, matching_kept))
     }
 
     /// `(luma, chroma)` SSE of one 64x64 CDEF unit.

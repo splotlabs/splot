@@ -59,6 +59,7 @@ pub(crate) const NEIGHBOURS: [(i32, i32); 8] = [
 struct Pyramid {
     full: Plane<u16>,
     coarse: Option<[Plane<u16>; MAX_LEVEL]>,
+    scaled: bool,
 }
 
 impl Pyramid {
@@ -68,7 +69,18 @@ impl Pyramid {
             let quarter = half_level(&half, (EDGE >> 2) + 4);
             [half, quarter]
         });
-        Self { full, coarse }
+        Self {
+            full,
+            coarse,
+            scaled: false,
+        }
+    }
+
+    fn build_scaled(full: Plane<u16>, build_coarse: bool, scaled: bool) -> Self {
+        Self {
+            scaled,
+            ..Self::build(full, build_coarse)
+        }
     }
 
     fn level(&self, level: usize) -> Option<&Plane<u16>> {
@@ -178,7 +190,7 @@ impl MotionSearch {
         };
         let mut references = Vec::with_capacity(ref_cap);
         for ref_frame in 0..ref_cap {
-            let base = syntax.with_luma_subpel(
+            let (base, scaled) = syntax.with_luma_subpel(
                 ref_frame,
                 (0, 0, 8, 8),
                 (MotionVector::default(), InterpolationFilter::EightTap),
@@ -188,18 +200,21 @@ impl MotionSearch {
                         && view.width() >= vis_w
                         && view.height() >= vis_h
                     {
-                        Ok(Plane::build_from_rows(
-                            view.width(),
-                            view.height(),
-                            EDGE,
-                            |y| view.row(y),
+                        Ok::<_, TileWriterError>((
+                            Plane::build_from_rows(view.width(), view.height(), EDGE, |y| {
+                                view.row(y)
+                            }),
+                            false,
                         ))
                     } else {
-                        resample_scaled_reference(view, params, (vis_w, vis_h))
+                        Ok((
+                            resample_scaled_reference(view, params, (vis_w, vis_h))?,
+                            true,
+                        ))
                     }
                 },
             )??;
-            references.push(Pyramid::build(base, build_coarse));
+            references.push(Pyramid::build_scaled(base, build_coarse, scaled));
         }
         let mv_step = syntax.mv_step().unsigned_abs();
         let source = if build_coarse {
@@ -788,7 +803,7 @@ impl MotionSearch {
         let yf = mv.row.rem_euclid(8) as u32;
         let dx = mv.col.div_euclid(8);
         let dy = mv.row.div_euclid(8);
-        if let Some(reference) = self.references.get(ref_frame) {
+        if let Some(reference) = self.references.get(ref_frame).filter(|r| !r.scaled) {
             if (xf | yf) == 0 {
                 if let Some(pred_blk) =
                     reference
@@ -984,7 +999,7 @@ impl MotionSearch {
         if ((mv.row | mv.col) & 7) != 0 {
             return None;
         }
-        let reference = self.references.get(ref_frame)?;
+        let reference = self.references.get(ref_frame).filter(|r| !r.scaled)?;
         let (dx, dy) = (mv.col >> 3, mv.row >> 3);
         let src = self
             .source

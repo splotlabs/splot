@@ -142,7 +142,12 @@ pub(crate) fn code_coeffs(
     }
 
     let plane = tx.plane;
-    if eob == 1 && !hidden && !syntax.uses_tcq(tx) && scan[0] == 0 {
+    if eob == 1
+        && !hidden
+        && !syntax.uses_tcq(tx)
+        && scan[0] == 0
+        && splot_recon::tx_class(tx.tx_type as usize) == splot_recon::TransformClass::TwoD
+    {
         let raw = levels[0];
         let quant = raw.unsigned_abs();
         let max_level = crate::encoder_syntax::visible_max_level(true, plane);

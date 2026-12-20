@@ -529,8 +529,8 @@ impl CoeffLevels {
     #[inline]
     pub fn set(&mut self, row: usize, col: usize, level: u32) -> Result<()> {
         let idx = self.grid_index(row, col, "coefficient grid")?;
+        self.level[idx] = level.min(u32::from(u8::MAX)) as u8;
         if level > 0 {
-            self.level[idx] = level.min(u32::from(u8::MAX)) as u8;
             let row_end = (row + 1 + LEVEL_GRID_PAD) * LEVEL_STRIDE;
             if row_end > self.dirty_len {
                 self.dirty_len = row_end.min(self.level.len());

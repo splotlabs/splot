@@ -183,3 +183,40 @@ fn avm_decodes_fast_md_frames_like_splot() {
         }
     }
 }
+
+#[test]
+fn fast_md_review_fixes_regression() {
+    use crate::encoder_syntax::{CoeffLevels, TxType};
+
+    let mut grid = CoeffLevels::new(4, 4, TxType::HDct).unwrap();
+    grid.set(0, 0, 9).unwrap();
+    assert_eq!(grid.level()[0], 9);
+    grid.set(0, 0, 0).unwrap();
+    assert_eq!(grid.level()[0], 0);
+
+    let mut cdef_cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 3, true);
+    cdef_cfg.preset_overrides.extend([
+        ("fast_filter_search".to_owned(), "3".to_owned()),
+        ("cdef_strengths".to_owned(), "1".to_owned()),
+    ]);
+    let frames = moving_frames(&cdef_cfg, 4);
+    let (units, recons) = encode_base_layer(&cdef_cfg, frames);
+    assert_same_samples(
+        &decode(&units.concat()),
+        &recons.concat(),
+        "fast_md_cdef_sampled_single_set",
+    );
+
+    let mut tx_cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("0"), 1, false);
+    tx_cfg.preset_overrides.extend([
+        ("reduced_tx_set".to_owned(), "0".to_owned()),
+        ("tx_type_depth".to_owned(), "1".to_owned()),
+    ]);
+    let tx_frames = moving_frames(&tx_cfg, 4);
+    let (tx_units, tx_recons) = encode_base_layer(&tx_cfg, tx_frames);
+    assert_same_samples(
+        &decode(&tx_units.concat()),
+        &tx_recons.concat(),
+        "tx_1d_eob1_context",
+    );
+}

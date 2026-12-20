@@ -469,12 +469,16 @@ fn search_superblock(
         };
         let mut tree = [Motion::NONE; 85];
         for (i, &m) in half_tree[0..16].iter().enumerate() {
-            let scaled = scale(m);
-            tree[OFFSETS[1] + i] = scaled;
+            let parent = scale(m);
+            let child = Motion {
+                mv: parent.mv,
+                sad: m.sad,
+            };
+            tree[OFFSETS[1] + i] = parent;
             let (hx, hy) = (i % 4, i / 4);
             for dy in 0..2 {
                 for dx in 0..2 {
-                    tree[(2 * hy + dy) * 8 + (2 * hx + dx)] = scaled;
+                    tree[(2 * hy + dy) * 8 + (2 * hx + dx)] = child;
                 }
             }
         }

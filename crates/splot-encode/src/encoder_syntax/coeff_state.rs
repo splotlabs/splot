@@ -64,7 +64,7 @@ impl CoeffLevels {
     }
 
     #[must_use]
-    pub(super) fn level(&self) -> &LevelGrid {
+    pub(crate) fn level(&self) -> &LevelGrid {
         self.level.first_chunk().unwrap_or(&ZERO_LEVEL_GRID)
     }
 

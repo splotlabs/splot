@@ -594,8 +594,13 @@ impl SymbolEncoder {
 
     #[cold]
     #[inline(never)]
-    fn grow_settled(&mut self) {
-        let _ = self.settled.try_reserve(1024);
+    fn grow_settled(&mut self) -> WriteResult<()> {
+        self.settled
+            .try_reserve(1024)
+            .map_err(|_| WriteError::SymbolOutputTooLarge {
+                requested: self.settled.len().saturating_add(1024),
+                limit: self.config.max_output_bytes,
+            })
     }
 
     /// Checks the limits for one more write and reserves its settled bytes, so the write itself cannot fail.
@@ -603,7 +608,7 @@ impl SymbolEncoder {
     fn reserve(&mut self, additional_bits: u64, additional_operations: usize) -> WriteResult<()> {
         if self.config.max_operations == usize::MAX && self.config.max_output_bytes == usize::MAX {
             if self.settled.capacity().saturating_sub(self.settled.len()) < 4 {
-                self.grow_settled();
+                self.grow_settled()?;
             }
             self.operation_count = self.operation_count.wrapping_add(additional_operations);
             return Ok(());
