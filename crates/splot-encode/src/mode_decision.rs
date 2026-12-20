@@ -30,7 +30,7 @@ use crate::motion_search::MotionSearch;
 use crate::preset::PresetParams;
 use crate::rd::coeff_rate::RateSink;
 use crate::rd::partition::{
-    PartitionMemo, PartitionSearch, first_pass_levels, search_guided_with_memo,
+    PartitionMemo, PartitionSearch, search_guided_with_memo, select_first_pass_levels,
 };
 use crate::rd::stages::{CandidateClass, StageLimits};
 use crate::rd::{Bits, Lambda, RdCost};
@@ -1980,9 +1980,7 @@ pub(crate) fn quadrant_sse(
 }
 
 /// The partition tree of the superblock at `root`, searched with `preset`
-/// at `lambda`. With `preset.pd_window`, a superblock of an inter frame
-/// with lookahead motion `open_loop` searches only the partitions near the
-/// levels of [`first_pass_levels`]; intra frames search every partition.
+/// at `lambda`, using [`select_first_pass_levels`] for PD0 guidance.
 pub(crate) fn two_pass_partition(
     syntax: &mut IntraTileSyntax,
     coder: &mut SourceResidualCoder<'_>,
@@ -1993,18 +1991,16 @@ pub(crate) fn two_pass_partition(
     if syntax.leaf_segment_forces_globalmv() {
         return crate::segmentation::forced_globalmv_tree(syntax, root, preset);
     }
-    let levels = motion
-        .filter(|_| preset.pd_window.at(coder.context) != u8::MAX)
-        .and_then(|_| {
-            let (w, _) = root.dimensions().ok()?;
-            let depth = u32::from(coder.bit_depth.bits()) - 8;
-            first_pass_levels(
-                open_loop,
-                (root.col4() * 4, root.row4() * 4, w),
-                (lambda, depth),
-                (preset, coder.context),
-            )
-        });
+    let (luma, stride, ..) = coder.source.luma();
+    let levels = select_first_pass_levels(
+        motion.map(|_| open_loop),
+        (luma, stride),
+        root.dimensions()
+            .ok()
+            .map(|(w, _)| (root.col4() * 4, root.row4() * 4, w)),
+        (lambda, u32::from(coder.bit_depth.bits()) - 8),
+        (preset, coder.context),
+    );
     #[cfg(test)]
     PD0_PASSES.set(PD0_PASSES.get() + usize::from(levels.is_some()));
     let mut scratch = core::mem::take(&mut coder.trial_scratch);

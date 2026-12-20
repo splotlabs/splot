@@ -112,6 +112,7 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(at_most(&fast.pd_window, &slow.pd_window));
         assert!(fast.pd0_leaf_bits >= slow.pd0_leaf_bits);
         assert!(at_most(&slow.hme_depth_floor, &fast.hme_depth_floor));
+        assert!(at_most(&slow.fast_partition, &fast.fast_partition));
         assert!(fast.ref_intra_margin <= slow.ref_intra_margin);
         assert!(fast.ref_intra_refresh >= slow.ref_intra_refresh);
         assert!(fast.ccso_candidates <= slow.ccso_candidates);
@@ -284,6 +285,7 @@ fn set_overrides_one_field() -> core::result::Result<(), PresetError> {
     params.set("mds0_budgets", "4,2,2/4,2,2/2,1,1/2,1,1")?;
     params.set("pd_window", "3")?;
     params.set("hme_depth_floor", "4")?;
+    params.set("fast_partition", "2")?;
     params.set("hme_ref_prune", "4")?;
     params.set("skip_early_breakout", "0,2,4,8")?;
     let expected = PresetParams {
@@ -296,6 +298,7 @@ fn set_overrides_one_field() -> core::result::Result<(), PresetError> {
         mds0_budgets: Levels::by_frame([[4, 2, 2], [4, 2, 2], [2, 1, 1], [2, 1, 1]]),
         pd_window: Levels::all(3),
         hme_depth_floor: Levels::all(4),
+        fast_partition: Levels::all(2),
         hme_ref_prune: 4,
         skip_early_breakout: Levels::by_frame([0, 2, 4, 8]),
         ..PRESETS[6]
@@ -323,6 +326,9 @@ fn set_rejects_unknown_fields_and_bad_values() {
         ("hme_depth_floor", "256"),
         ("hme_depth_floor", "-1"),
         ("hme_depth_floor", "1,2"),
+        ("fast_partition", "256"),
+        ("fast_partition", "-1"),
+        ("fast_partition", "1,2"),
         ("skip_early_breakout", "256"),
         ("skip_early_breakout", "-1"),
         ("skip_early_breakout", "1,2"),
@@ -536,6 +542,8 @@ fn validate_rejects_unsupported_ranges() {
         ),
         (&[("hme_depth_floor", "33")], "hme_depth_floor"),
         (&[("hme_depth_floor", "0,0,0,33")], "hme_depth_floor"),
+        (&[("fast_partition", "4")], "fast_partition"),
+        (&[("fast_partition", "0,1,2,4")], "fast_partition"),
         (&[("skip_early_breakout", "33")], "skip_early_breakout"),
         (
             &[("skip_early_breakout", "0,0,0,33")],

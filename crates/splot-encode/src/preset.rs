@@ -445,6 +445,14 @@ pub struct PresetParams {
     /// spread stay below this QP-scaled threshold clamps its cell floor so the
     /// guided search does not split below that square.
     pub hme_depth_floor: Levels<u8>,
+    /// Fast partition search level, per frame kind (`0..=3`, `0` off):
+    /// `1` adds an open-loop spatial-variance first pass on frames without
+    /// lookahead motion (defaulting `pd_window == 255` to `2`) and enforces
+    /// early exit when `NONE` beats `SPLIT`; `2` also prunes non-square
+    /// `HORZ`/`VERT` partitions whenever `NONE` or `SPLIT` is codable under
+    /// first-pass guidance; `3` codes a direct single-pass open-loop quadtree
+    /// without speculative split trials.
+    pub fast_partition: Levels<u8>,
     /// Reference statistics: a leaf of an inter frame skips the intra search
     /// when no intra leaf of its primary reference covers its collocated
     /// area grown by this many 8x8 cells; `255` is off.
@@ -1297,6 +1305,9 @@ impl PresetParams {
         for &floor in self.hme_depth_floor.values() {
             check("hme_depth_floor", floor, ranges::hme_depth_floor, "")?;
         }
+        for &level in self.fast_partition.values() {
+            check("fast_partition", level, ranges::fast_partition, "")?;
+        }
         check!(delta_q_res)?;
         check!(interp_filter_search)?;
         check!(ext_partitions)?;
@@ -1736,6 +1747,8 @@ preset_table! {
         pd0_leaf_bits:         [    8,     8,     8,     8,     8,     8,     8,     8,     8,     8,     8],
         "Open-loop adaptive partition depth floor for uniform low-SAD squares during the first pass. Zero disables this check." [0, 32]
         hme_depth_floor:       frames([[    0,     0,     0,     0,     0,     0,     8,     8,     8,    12,    16]; 4]),
+        "Fast partition search level per frame kind (0 off, 1 intra variance PD0, 2 quadtree-only NSQ prune, 3 direct open-loop quadtree)." [0, 3]
+        fast_partition:        frames([[0; 11]; 4]),
         "Margin in 8x8 cells for skipping intra search based on the primary reference. Use 255 to disable this check."
         ref_intra_margin:      [    1,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
         "Margin, in sixteenths, of the best inter cost within which an inter leaf still searches intra modes. Use 255 to search every intra mode first."
