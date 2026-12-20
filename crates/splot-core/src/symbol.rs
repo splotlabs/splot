@@ -315,13 +315,7 @@ const fn adaptation_rates(n_term: i32) -> [u8; RATE_STATES] {
             0
         };
         let count = state >> CDF_COUNT_SHIFT;
-        let time_interval = if count > 31 {
-            2
-        } else if count > 15 {
-            1
-        } else {
-            0
-        };
+        let time_interval = (count > 31) as usize + (count > 15) as usize;
         let rate = 3 + time_interval as i32 + n_term + PARA_ADJUSTMENT_LIST[list][time_interval];
         rates[state] = rate as u8 | ((count < 32) as u8) << CDF_COUNT_SHIFT;
         state += 1;
@@ -434,16 +428,19 @@ fn row_search_lanes<const N: usize>(
     let row = (value, gap, below);
     if low_word_interval(N) {
         let word = |lanes: i16x8<LaneToken>| lanes.bitcast::<u64x2<LaneToken>>().as_array()[0];
-        #[cfg(any(not(target_arch = "x86_64"), target_feature = "popcnt"))]
+        #[cfg(all(target_arch = "x86_64", target_feature = "popcnt"))]
         let shift = word(token.to_vector_mask16x8(below)).count_ones();
         #[cfg(all(target_arch = "x86_64", not(target_feature = "popcnt")))]
         let shift = 16 * bits_set(below.to_bitmask() & 0xf);
+        #[cfg(target_arch = "aarch64")]
+        let shift = (((word(token.to_vector_mask16x8(below)) & 0x0010_0010_0010_0010)
+            .wrapping_mul(LANES))
+            >> 48) as u32;
         let low = word(scaled);
         let widths = ((low << 16) | u64::from(range >> 3) | 0x8000).wrapping_sub(low);
-        let cur = (low.wrapping_shr(shift) as u16) << 3;
-        let width = (widths.wrapping_shr(shift) as u16) << 3;
-        let cur = u32::from(cur);
-        return (shift >> 4, cur, cur + u32::from(width), row);
+        let cur = u32::from((low.wrapping_shr(shift) as u16) << 3);
+        let width = u32::from((widths.wrapping_shr(shift) as u16) << 3);
+        return (shift >> 4, cur, cur + width, row);
     }
     #[cfg(all(target_arch = "x86_64", target_feature = "popcnt"))]
     let above = below.to_bitmask().count_ones();
@@ -456,16 +453,35 @@ fn row_search_lanes<const N: usize>(
             .reduce_sum_i16x8(token.to_vector_mask16x8(below))
             .unsigned_abs(),
     );
-    let boundaries: u16x8<LaneToken> = (scaled << 3).bitcast();
-    let mut lanes = [range as u16; 9];
-    boundaries.store_slice(&mut lanes[1..]);
-    let symbol = above as usize & 7;
-    (
-        above & 7,
-        u32::from(lanes[symbol + 1]),
-        u32::from(lanes[symbol]),
-        row,
-    )
+    #[cfg(target_arch = "x86_64")]
+    {
+        let boundaries: u16x8<LaneToken> = (scaled << 3).bitcast();
+        let mut lanes = [range as u16; 9];
+        boundaries.store_slice(&mut lanes[1..]);
+        let symbol = above as usize & 7;
+        (
+            above & 7,
+            u32::from(lanes[symbol + 1]),
+            u32::from(lanes[symbol]),
+            row,
+        )
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let [lo, hi] = *(scaled << 3).bitcast::<u64x2<LaneToken>>().as_array();
+        let (shift, in_hi) = ((above & 3) << 4, (above & 4) != 0);
+        let (c, p) = if in_hi {
+            (hi, (hi << 16) | (lo >> 48))
+        } else {
+            (lo, (lo << 16) | u64::from(range as u16))
+        };
+        (
+            above & 7,
+            u32::from((c >> shift) as u16),
+            u32::from((p >> shift) as u16),
+            row,
+        )
+    }
 }
 
 /// `count_ones` of a lane bitmask of at most eight lanes on an x86-64 floor without `popcnt`: each nibble's count from one constant.
@@ -501,19 +517,20 @@ fn adapt_lanes<const N: usize>(
     let entry = trusted_rate::<N>(state);
     let rate = entry & RATE_BITS;
     let adapted = below.select(value - (value >> rate), value + (gap >> rate));
-    let mut count = [0u64; 2];
-    count[(N - 1) / 4] = u64::from(counted(0, entry)) << (16 * ((N - 1) % 4));
-    let used = adapted + u64x2::load_array(token, count).bitcast::<u16x8<LaneToken>>();
-    if N > 6 {
-        return used.store_slice(&mut cdf[..8]);
+    if !(5..=6).contains(&N) {
+        let count = u64::from(counted(0, entry)) << (16 * ((N - 1) % 4));
+        let lanes = if N > 6 { [0, count] } else { [count, 0] };
+        let used = adapted + u64x2::load_array(token, lanes).bitcast::<u16x8<LaneToken>>();
+        if N > 6 {
+            return used.store_slice(&mut cdf[..8]);
+        }
+        return store_row_word::<4>(cdf, used.bitcast::<u64x2<LaneToken>>().as_array()[0]);
     }
-    store_row_word::<4>(cdf, used.bitcast::<u64x2<LaneToken>>().as_array()[0]);
+    store_row_word::<4>(cdf, adapted.bitcast::<u64x2<LaneToken>>().as_array()[0]);
     if N == 6 {
-        cdf[4] = used.as_array()[4];
+        cdf[4] = adapted.as_array()[4];
     }
-    if N > 4 {
-        cdf[N - 1] = counted(state, entry);
-    }
+    cdf[N - 1] = counted(state, entry);
 }
 
 /// The [`adaptation_rates`] entry of a trusted `N`-ary row's state (§ 8.2.6), masked into the table.
@@ -539,16 +556,9 @@ const fn keep_lanes<const N: usize>() -> [u64; 256] {
     keep
 }
 
-/// The row-word lanes below a symbol, at most four.
-const LOWER_LANES: [u64; 8] = {
-    let mut lanes = [u64::MAX; 8];
-    let mut symbol = 0;
-    while symbol < 4 {
-        lanes[symbol] = (1 << (16 * symbol)) - 1;
-        symbol += 1;
-    }
-    lanes
-};
+/// Row-word lanes strictly below `symbol`, at most four, so `x86_64` masks in one load.
+#[cfg(target_arch = "x86_64")]
+const LOWER_LANES: [u64; 8] = [0, 0xffff, 0xffff_ffff, 0xffff_ffff_ffff, !0, !0, !0, !0];
 
 #[derive(Clone, Copy)]
 enum ReadPath {
@@ -562,14 +572,14 @@ impl ReadPath {
     #[inline(always)]
     #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
     fn select<const N: usize>() -> Self {
-        if (3..=6).contains(&N) && !cfg!(target_arch = "x86_64") {
-            return Self::Word;
-        }
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        if N > 2
+        if (N > 4 || (cfg!(target_arch = "x86_64") && N > 2))
             && let Some(token) = lane_token()
         {
             return Self::Lanes(token);
+        }
+        if N > 2 && N <= 4 {
+            return Self::Word;
         }
         Self::EarlyExit
     }
@@ -1032,8 +1042,9 @@ impl<'a> SymbolDecoder<'a> {
     ///
     /// # Errors
     /// Returns [`Error::UnexpectedEof`] if the bounded tile payload unexpectedly cannot supply a required coded bit.
+    #[inline]
     pub fn read_bool(&mut self) -> Result<bool> {
-        Ok(self.read_bypass_bits(1) != 0)
+        Ok(self.read_bool_raw())
     }
 
     /// Decodes an AV2 § 8.2.5 `read_literal(n)` value, returned MSB-first.
@@ -1222,6 +1233,14 @@ impl<'a> SymbolDecoder<'a> {
     #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
     #[inline(always)]
     pub fn read_bool_trusted(&mut self) -> bool {
+        let one = self.read_bool_raw();
+        self.count_symbols(1);
+        one
+    }
+
+    #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
+    #[inline(always)]
+    fn read_bool_raw(&mut self) -> bool {
         #[cfg(feature = "entropy-observation")]
         let before = self.observe_entropy.then(|| self.entropy_state());
         let scaled = self.scaled_bypass_value(1);
@@ -1229,7 +1248,6 @@ impl<'a> SymbolDecoder<'a> {
         let one = scaled < split;
         let rest = if one { scaled } else { scaled - split };
         self.advance_bypass(1, rest as u32);
-        self.count_symbols(1);
         #[cfg(feature = "entropy-observation")]
         if let Some(before) = before {
             self.observe_bypass(before, u32::from(one), 1, EntropyCoding::Bypass);
@@ -1390,7 +1408,6 @@ impl<'a> SymbolDecoder<'a> {
         }
         self.consume(cur, prev);
         if update {
-            let below = LOWER_LANES[symbol as usize & 7];
             let state = if N < 4 {
                 (word >> (16 * (N - 1))) as u16
             } else {
@@ -1402,9 +1419,14 @@ impl<'a> SymbolDecoder<'a> {
                 word.wrapping_shr(rate) & keep,
                 gap.wrapping_shr(rate) & keep,
             );
+            #[cfg(target_arch = "x86_64")]
+            let not_below = !LOWER_LANES[symbol as usize & 7];
+            #[cfg(not(target_arch = "x86_64"))]
+            let not_below =
+                [u64::MAX.wrapping_shl(16 * symbol), 0][(N > 4 && symbol >= 4) as usize];
             let adapted = word
-                .wrapping_add(grow & !below)
-                .wrapping_sub(shrink & below);
+                .wrapping_add(grow & not_below)
+                .wrapping_sub(shrink & !not_below);
             if N <= 4 {
                 let step = u64::from(counted(0, rate)) << (16 * (N - 1));
                 let adapted = adapted.wrapping_add(step);
@@ -1693,46 +1715,22 @@ pub fn validate_cdf_shape<T: CdfStorage>(
             });
         }
     }
-    let state = cdf[n - 1].to_i32();
-    let rate_index = if state < 0 {
-        state
-    } else {
-        state & RATE_INDEX_MASK
-    };
-    if !(0..PARA_ADJUSTMENT_LIST.len() as i32).contains(&rate_index) {
-        return Err(SymbolCdfErrorKind::AdaptationRateOutOfRange {
+    let shape = trusted_cdf_shape(cdf)?;
+    (0..=MAX_CDF_COUNT)
+        .contains(&shape.count)
+        .then_some(shape)
+        .ok_or(SymbolCdfErrorKind::CountOutOfRange {
             index: (n - 1) as u16,
-            value: rate_index,
-        });
-    }
-    let count = state >> CDF_COUNT_SHIFT;
-    if !(0..=MAX_CDF_COUNT).contains(&count) {
-        return Err(SymbolCdfErrorKind::CountOutOfRange {
-            index: (n - 1) as u16,
-            value: count,
-        });
-    }
-    Ok(CdfShape {
-        n,
-        rate_index: rate_index as usize,
-        count,
-    })
+            value: shape.count,
+        })
 }
 
 fn symbol_max_bits_for_len(len: usize, base: ByteOffset) -> Result<i64> {
-    let bytes = i64::try_from(len).map_err(|_| Error::InvalidSymbolDecoderState {
-        offset: base,
-        bit_offset: BitOffset::from_bits(0),
-        kind: SymbolDecoderErrorKind::PayloadTooLarge { bytes: len },
-    })?;
-    bytes
-        .checked_mul(8)
-        .and_then(|bits| bits.checked_sub(15))
-        .ok_or(Error::InvalidSymbolDecoderState {
-            offset: base,
-            bit_offset: BitOffset::from_bits(0),
-            kind: SymbolDecoderErrorKind::PayloadTooLarge { bytes: len },
-        })
+    let kind = SymbolDecoderErrorKind::PayloadTooLarge { bytes: len };
+    i64::try_from(len)
+        .ok()
+        .and_then(|b| b.checked_mul(8)?.checked_sub(15))
+        .ok_or_else(|| state_error_at(base, 0, kind))
 }
 
 #[inline]
