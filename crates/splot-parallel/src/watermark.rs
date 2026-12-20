@@ -41,7 +41,17 @@ impl WatermarkCell {
     #[inline]
     pub fn publish(&self, value: usize) {
         if self.value.fetch_max(value, Ordering::SeqCst) < value {
-            crate::wake::wake_bound_one(false);
+            crate::wake::wake_bound_one(false, false);
+        }
+    }
+
+    /// Raises the watermark like [`WatermarkCell::publish`] for a cell only its own frame's claims read.
+    ///
+    /// Published from a job of that frame, the wake passes over every other frame the row scheduler found idle.
+    #[inline]
+    pub fn publish_within_frame(&self, value: usize) {
+        if self.value.fetch_max(value, Ordering::SeqCst) < value {
+            crate::wake::wake_bound_one(false, true);
         }
     }
 }

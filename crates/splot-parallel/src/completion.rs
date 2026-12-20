@@ -46,7 +46,7 @@ impl<V> CompletionCell<V> {
     pub fn set(&self, value: V) -> Result<(), V> {
         self.value.set(value)?;
         fence(Ordering::SeqCst);
-        crate::wake::wake_bound_one(true);
+        crate::wake::wake_bound_one(true, false);
         Ok(())
     }
 
