@@ -18,6 +18,9 @@ use crate::{BitDepth, LoopRestorationPlaneBounds, LoopRestorationSource, ReconSa
 #[cfg(target_arch = "x86_64")]
 #[path = "gdf_filter/inlane.rs"]
 mod inlane;
+#[cfg(target_arch = "aarch64")]
+#[path = "gdf_filter/neon.rs"]
+mod neon;
 
 /// Vertical and horizontal sample reach read around a GDF block.
 pub const GDF_READ_RADIUS: usize = 7;
@@ -1092,7 +1095,12 @@ macro_rules! with_row_pairs {
                 let $pairs = inlane::InLane;
                 break 'selected splot_core::in_scope!($simd, $body);
             }
-            #[cfg(not(target_arch = "x86_64"))]
+            #[cfg(target_arch = "aarch64")]
+            if $target && let Some($simd) = $backend.neon_token() {
+                let $pairs = neon::NativeRough;
+                break 'selected splot_core::in_scope!($simd, $body);
+            }
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             let _ = $target;
             let $pairs = Rough;
             break 'selected splot_core::with_simd!($backend, $simd => $body);
@@ -1537,9 +1545,11 @@ mod tests {
             (BitDepth::Ten, 3),
         ];
         for (table, (bit_depth, pix_scale)) in (0..36).flat_map(|i| cases.map(|case| (i, case))) {
-            let (ref_dst_idx, qp_idx) = (table / 6, table % 6);
-            let max_s = bit_depth.max_sample();
-            let shift = 10 - bit_depth.bits();
+            let ((ref_dst_idx, qp_idx), max_s, shift) = (
+                (table / 6, table % 6),
+                bit_depth.max_sample(),
+                10 - bit_depth.bits(),
+            );
             let levels = [max_s, 32 >> shift, 255 >> shift, 256 >> shift, 260 >> shift];
             for (width, height, separate) in
                 [(6, 4, true), (16, 4, false), (34, 6, true), (274, 4, false)]
@@ -1586,17 +1596,15 @@ mod tests {
                         for bx in (0..width).step_by(2) {
                             let cls =
                                 wide_tests::scalar_class(&run, (run.x + bx, run.y + by), &sample);
-                            for ry in 0..2 {
-                                for rx in 0..2 {
-                                    let idx = (by + ry) * width + bx + rx;
-                                    want[idx] = wide_tests::scalar_eval(
-                                        &run,
-                                        (run.x + bx + rx, run.y + by + ry),
-                                        cls,
-                                        want[idx],
-                                        &sample,
-                                    );
-                                }
+                            for (ry, rx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                                let idx = (by + ry) * width + bx + rx;
+                                want[idx] = wide_tests::scalar_eval(
+                                    &run,
+                                    (run.x + bx + rx, run.y + by + ry),
+                                    cls,
+                                    want[idx],
+                                    &sample,
+                                );
                             }
                         }
                     }

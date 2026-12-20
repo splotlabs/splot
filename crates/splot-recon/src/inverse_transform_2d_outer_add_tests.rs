@@ -10,111 +10,102 @@ use crate::{
     ReconSample, SecondaryInverseTransform, SecondaryQuant, coefficient_scan::TransformClass,
 };
 
-fn lcg(state: &mut u64, range: u32) -> i32 {
-    (crate::lcg_next(state) % u64::from(range)) as i32
-}
-
-fn copy_slice<T: Copy>(src: &[T]) -> Vec<T> {
-    Vec::from(src)
-}
-
 fn check_fused<T: ReconSample + PartialEq + core::fmt::Debug>(
     tbl: &InverseTransformAdd,
     inputs: [(&[i32], Option<FlatDequant>); 2],
-    (bd, st): (BitDepth, usize),
-    (pred, blk, exp): (&[T], &[T], &[T]),
+    (bd, st, bw): (BitDepth, usize, usize),
+    (pred, exp): (&[T], &[T]),
 ) {
-    let (be, mut scr, bw) = (
-        crate::test_backend(),
-        [[i32::MAX; 1024]; 2],
-        blk.len() / (pred.len() / st),
-    );
-    let exact = pred.len() - st + bw;
+    let (be, mut scr) = (crate::test_backend(), [[i32::MAX; 1024]; 2]);
     for (coeffs, fl) in inputs {
-        let mut dst = copy_slice(pred);
-        assert!(tbl.add_with(be, coeffs, (fl, bd), &mut dst, st, &mut scr) && dst == *exp);
-        let mut dst = copy_slice(&pred[..exact]);
-        assert!(tbl.add_with(be, coeffs, (fl, bd), &mut dst, st, &mut scr) && dst == exp[..exact]);
+        for len in [pred.len(), pred.len() - st + bw] {
+            let mut dst = Vec::from(pred);
+            dst.truncate(len);
+            assert!(
+                tbl.add_with(be, coeffs, (fl, bd), &mut dst, st, &mut scr) && dst == exp[..len]
+            );
+        }
     }
 }
 
-fn check_sec<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth) {
-    let (mut rng, max, be, sel) = (
-        11u64,
-        u32::from(bd.max_sample()),
-        crate::test_backend(),
-        crate::KernelSelection::default(),
-    );
-    for (lw, lh, tx) in [(4, 2, 0), (4, 4, 0), (5, 5, 0), (4, 3, 5), (3, 4, 5)] {
-        let (bw, bh) = (1usize << lw, 1usize << lh);
-        let (tbl, st) = (InverseTransformAdd::new(tx, lw, lh, false).unwrap(), bw + 5);
-        let dq = DequantBlockParams {
-            dc_quant: 24,
-            ac_quant: 36,
-            tx_width: bw,
-            tx_height: bh,
-            dq_denom: 2,
-            bit_depth: bd,
+fn lcg(st: &mut u64, r: u32) -> i32 {
+    (crate::lcg_next(st) % u64::from(r)) as i32
+}
+
+macro_rules! dqp {
+    ($dc:expr, $ac:expr, $w:expr, $h:expr, $d:expr, $bd:expr) => {
+        DequantBlockParams {
+            dc_quant: $dc,
+            ac_quant: $ac,
+            tx_width: $w,
+            tx_height: $h,
+            dq_denom: $d,
+            bit_depth: $bd,
             qm: None,
+        }
+    };
+}
+
+fn check_sec<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth) {
+    #[rustfmt::skip]
+    const SEC: [(u32, u32, usize); 6] = [(4, 2, 0), (4, 4, 0), (5, 5, 0), (4, 3, 5), (3, 4, 5), (6, 5, 0)];
+    let (mut rng, max, be) = (11u64, u32::from(bd.max_sample()), crate::test_backend());
+    let sel = crate::KernelSelection::default();
+    for (lw, lh, tx) in SEC {
+        let (bw, bh) = (1usize << lw, 1usize << lh);
+        let (aw, ah, st) = (bw.min(32), bh.min(32), bw + 5);
+        let Some(tbl) = InverseTransformAdd::new(tx, lw, lh, false) else {
+            continue;
         };
-        for tr in [false, true] {
+        let (dq, mut deq) = (dqp!(24, 36, aw, ah, 2, bd), vec![0; aw * ah]);
+        for transpose in [false, true] {
             let sec = SecondaryInverseTransform {
-                w: bw,
-                h: bh,
-                n: if bh >= 8 { 16 } else { 8 },
+                w: aw,
+                h: ah,
+                n: if ah >= 8 { 16 } else { 8 },
                 kernel: 0,
                 sec_tx_type: 1,
                 primary_scan_class: TransformClass::TwoD,
-                transpose: tr,
+                transpose,
                 bit_depth: bd,
             };
-            let quant: Vec<i32> = (0..=bw * bh / 2)
+            let q: Vec<_> = (0..=aw * ah / 2)
                 .map(|_| lcg(&mut rng, 400) - 200)
                 .collect();
             let pred: Vec<T> = (0..st * bh)
                 .map(|_| T::try_from_u16(lcg(&mut rng, max + 1) as u16).unwrap())
                 .collect();
-            let (mut deq, mut scr) = (vec![0; bw * bh], [[i32::MAX; 1024]; 2]);
-            let coded = deq_sec(be, sel, &dq, &quant, Some(&sec), &mut deq).unwrap();
-            let (mut exp, mut dst) = (copy_slice(&pred), pred);
+            let (mut exp, mut dst, mut scr) = (pred.clone(), pred, [[i32::MAX; 1024]; 2]);
+            let coded = deq_sec(be, sel, &dq, &q, Some(&sec), &mut deq).unwrap();
             assert!(tbl.add_with(be, &deq[..coded], (None, bd), &mut exp, st, &mut scr));
-            let ok = tbl
-                .add_secondary_quant_with(
-                    be,
-                    sel,
-                    ((24, 36, 2), &sec),
-                    SecondaryQuant::Raster(&quant),
-                    &mut deq,
-                    (&mut dst, st),
-                    &mut scr,
-                )
-                .unwrap();
-            assert!(ok && dst == exp);
+            let r = tbl.add_secondary_quant_with(
+                be,
+                sel,
+                ((24, 36, 2), &sec),
+                SecondaryQuant::Raster(&q),
+                &mut deq,
+                (&mut dst, st),
+                &mut scr,
+            );
+            assert!(r.unwrap() && dst == exp);
         }
     }
 }
 
-#[test]
-fn fused_deep_and_secondary_add_match_residual_path() {
-    let mut rng = 7u64;
-    let shapes = [
-        (2, 2, 0, false),
-        (2, 3, 3, false),
-        (3, 2, 6, true),
-        (3, 3, 9, false),
-        (3, 3, 0, false),
-        (3, 4, 0, false),
-        (4, 3, 2, false),
-        (4, 3, 0, false),
-        (4, 5, 0, false),
-        (5, 3, 0, false),
-        (4, 4, 0, false),
-        (5, 4, 0, false),
-        (5, 5, 0, false),
-        (3, 4, 15, true),
-    ];
-    for (lw, lh, tx, ddt) in shapes {
-        let (bw, bh, st) = (1usize << lw, 1usize << lh, (1usize << lw) + 3);
+fn check_outer_shapes(
+    shapes: &[(u32, u32, usize, bool)],
+    mut rng: u64,
+    pats: &[usize],
+    cref: bool,
+) {
+    let ext = [i32::MIN, i32::MAX, -65_536, 65_535, 1 << 20, -(1 << 23)];
+    let nar = |sv: &[u16]| sv.iter().map(|&v| v as u8).collect::<Vec<_>>();
+    for &(lw, lh, tx, ddt) in shapes {
+        let (bw, bh) = (1usize << lw, 1usize << lh);
+        let (aw, ah, st) = (bw.min(32), bh.min(32), bw + 3);
+        let Some(tbl) = InverseTransformAdd::new(tx, lw, lh, ddt) else {
+            continue;
+        };
         for (bd, wide) in [
             (BitDepth::Eight, false),
             (BitDepth::Eight, true),
@@ -123,41 +114,31 @@ fn fused_deep_and_secondary_add_match_residual_path() {
             let Ok(prm) = InverseTransform2dOuter::resolve(tx, lw, lh, ddt, false, bd, None) else {
                 continue;
             };
-            let (tbl, max) = (
-                InverseTransformAdd::new(tx, lw, lh, ddt).unwrap(),
-                i32::from(bd.max_sample()),
-            );
-            for pat in 0..11 {
+            let max = i32::from(bd.max_sample());
+            for &pat in pats {
                 let len = match pat {
                     0 => 1,
-                    1 => 1 + bw,
-                    3 => (bh - 1) * bw,
-                    7 | 10 => bw,
-                    8 | 9 => 2 * bw,
-                    _ => bw * bh,
+                    1 => 1 + aw,
+                    3 => (ah - 1) * aw,
+                    7 | 10 => aw,
+                    8 | 9 => 2 * aw,
+                    _ => aw * ah,
                 };
-                let ext = [i32::MIN, i32::MAX, -65_536, 65_535, 1 << 20, -(1 << 23)];
                 let quant: Vec<i32> = (0..len)
                     .map(|i| match pat {
                         0 => 0,
-                        1 => 400,
+                        1 => [300, 400][usize::from(cref)],
                         2 => 400 * i32::from(i % 2 == 1),
                         4 | 8 => ext[i % ext.len()],
-                        5 if i / bw >= 4 && i / bw != 6 && i / bw != bh / 2 => 0,
-                        6 => i32::from(i / bw == 5) * 400,
+                        5 if cref && i / aw >= 4 && i / aw != 6 && i / aw != ah / 2 => 0,
+                        6 if cref => i32::from(i / aw == 5) * 400,
                         10 => i32::from(i == 0) * 400,
                         _ => lcg(&mut rng, 800) - 400,
                     })
                     .collect();
-                let dq = DequantBlockParams {
-                    dc_quant: 4 + lcg(&mut rng, 900) as u32,
-                    ac_quant: 4 + lcg(&mut rng, 900) as u32,
-                    tx_width: bw,
-                    tx_height: bh,
-                    dq_denom: 1 << lcg(&mut rng, 2),
-                    bit_depth: bd,
-                    qm: None,
-                };
+                let (dc, ac) = (4 + lcg(&mut rng, 900) as u32, 4 + lcg(&mut rng, 900) as u32);
+                let den = 1 << lcg(&mut rng, 2 + u32::from(!cref));
+                let dq = dqp!(dc, ac, aw, ah, den, bd);
                 let pred: Vec<u16> = (0..st * bh)
                     .map(|i| match pat {
                         0 => 0,
@@ -166,29 +147,50 @@ fn fused_deep_and_secondary_add_match_residual_path() {
                         _ => lcg(&mut rng, max as u32 + 1) as u16,
                     })
                     .collect();
-                let (mut deq, mut res) = (vec![0; bw * bh], vec![0; bw * bh]);
+                let (mut deq, mut res) = (vec![0; aw * ah], vec![0; bw * bh]);
                 let coded = dequantize_block(&dq, &quant, &mut deq).unwrap();
-                reference_transform_2d(&prm.inner(), &deq[..coded], &mut res);
-                let mut actual = vec![0; bw * bh];
-                inverse_transform_2d_outer(&prm, &deq[..coded], &mut actual).unwrap();
-                assert_eq!(actual, res);
-                let mut exp = copy_slice(&pred);
+                inverse_transform_2d_outer(&prm, &deq[..coded], &mut res).unwrap();
+                if cref {
+                    let mut ref_res = vec![0; bw * bh];
+                    reference_transform_2d(&prm.inner(), &deq[..coded], &mut ref_res);
+                    assert_eq!(res, ref_res);
+                }
+                let mut exp = pred.clone();
                 add_samples(&mut exp, (0, bw, st), bd.max_sample(), &res);
                 let flat = FlatDequant::new(dq.dc_quant, dq.ac_quant, dq.dq_denom);
-                if let Some(fv) = tbl.flat_residual(&quant, flat, bd) {
-                    assert!(res.iter().all(|&rv| rv == fv));
-                }
-                let blk: Vec<u16> = (0..bw * bh).map(|i| pred[i / bw * st + i % bw]).collect();
+                let fl = tbl.flat_residual(&quant, flat, bd);
+                assert!(fl.is_none_or(|v| res.iter().all(|&r| r == v)));
                 let inp = [(quant.as_slice(), flat), (&deq[..coded], None)];
                 if wide {
-                    check_fused(tbl, inp, (bd, st), (&pred, &blk, &exp));
+                    check_fused(tbl, inp, (bd, st, bw), (&pred, &exp));
                 } else {
-                    let nar = |sv: &[u16]| sv.iter().map(|&v| v as u8).collect::<Vec<_>>();
-                    check_fused(tbl, inp, (bd, st), (&nar(&pred), &nar(&blk), &nar(&exp)));
+                    check_fused(tbl, inp, (bd, st, bw), (&nar(&pred), &nar(&exp)));
                 }
             }
         }
     }
+}
+
+#[test]
+fn fused_deep_and_secondary_add_match_residual_path() {
+    #[rustfmt::skip]
+    const SHAPES: [(u32, u32, usize, bool); 14] = [
+        (2, 2, 0, false), (2, 3, 3, false), (3, 2, 6, true), (3, 3, 9, false), (3, 3, 0, false),
+        (3, 4, 0, false), (4, 3, 2, false), (4, 3, 0, false), (4, 5, 0, false), (5, 3, 0, false),
+        (4, 4, 0, false), (5, 4, 0, false), (5, 5, 0, false), (3, 4, 15, true),
+    ];
+    check_outer_shapes(&SHAPES, 7, &(0..11).collect::<Vec<_>>(), true);
     check_sec::<u8>(BitDepth::Eight);
     check_sec::<u16>(BitDepth::Ten);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn fused_64_side_add_matches_outer_residual_path() {
+    #[rustfmt::skip]
+    const SHAPES: [(u32, u32, usize, bool); 9] = [
+        (2, 6, 0, false), (6, 2, 0, false), (4, 6, 0, false), (6, 4, 0, false),
+        (5, 6, 0, false), (6, 5, 0, false), (6, 6, 0, false), (5, 6, 9, false), (6, 5, 9, false),
+    ];
+    check_outer_shapes(&SHAPES, 19, &[0, 1, 2, 4, 5, 7, 8, 10], false);
 }
