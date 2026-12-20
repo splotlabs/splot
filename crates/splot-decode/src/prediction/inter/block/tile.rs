@@ -128,14 +128,10 @@ inter_structs! {
     struct ScheduledRow[T: ReconSample] {
         row: ReconRow, surface: Option<splot_recon::OwnedFrameRect<T>>, surface_written: bool,
     }
-    #[derive(Default)]
-    struct ReconWorker[T: ReconSample] {
-        scratch: Mutex<deferred_recon::InterReconScratch<T>>,
-        surfaces: Mutex<Vec<splot_recon::OwnedFrameRect<T>>>,
-    }
     #[cfg_attr(test, derive(Default))]
     pub(crate) struct InterReconScratchPool[T: ReconSample] {
-        workers: Vec<ReconWorker<T>>, shared: Mutex<Vec<splot_recon::OwnedFrameRect<T>>>,
+        workers: Vec<Mutex<deferred_recon::InterReconScratch<T>>>,
+        surfaces: Mutex<Vec<splot_recon::OwnedFrameRect<T>>>,
     }
     #[derive(Default)]
     pub(crate) struct TileParsePool {
@@ -611,12 +607,13 @@ impl ReconRow {
 impl<T: ReconSample> InterReconScratchPool<T> {
     inter_fns! {
         pub(crate) fn new(workers: usize) -> Self => Self {
-            workers: (0..workers.max(1)).map(|_| ReconWorker::default()).collect(),
-            shared: Mutex::default(),
+            workers: (0..workers.max(1)).map(|_| Mutex::default()).collect(),
+            surfaces: Mutex::default(),
         };
-        fn worker(&self, worker: usize) -> Option<&ReconWorker<T>> => self.workers.get(worker.checked_rem(self.workers.len())?);
-        fn with_scratch[R](&self, worker: usize, f: impl FnOnce(&mut deferred_recon::InterReconScratch<T>) -> R) -> Result<R> =>
-            Ok(f(&mut self.worker(worker).ok_or_else(invalid_inter_tile_scheduling_state)?.scratch.lock()));
+        fn with_scratch[R](&self, worker: usize, f: impl FnOnce(&mut deferred_recon::InterReconScratch<T>) -> R) -> Result<R> => {
+            let slot = worker.checked_rem(self.workers.len()).and_then(|i| self.workers.get(i)).ok_or_else(invalid_inter_tile_scheduling_state)?;
+            Ok(f(&mut slot.lock()))
+        };
     }
 }
 

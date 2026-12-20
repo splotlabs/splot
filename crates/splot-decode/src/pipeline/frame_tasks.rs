@@ -276,7 +276,7 @@ trait SplitFrameTyped {
     fn resolve(&self, band: usize) -> Result<(usize, bool)>;
     fn project(&self, be: SimdBackend, band: usize) -> Result<()>;
     fn precompute(&self, be: SimdBackend, batch: usize, worker: usize) -> Result<()>;
-    fn commit(&self, be: SimdBackend, batch: usize, worker: usize) -> Result<()>;
+    fn commit(&self, be: SimdBackend, batch: usize) -> Result<()>;
     fn frontier(&self, be: SimdBackend, row: usize) -> Result<usize>;
     fn filter(&self, be: SimdBackend, stripe: usize) -> Result<()>;
     fn output(&self) -> Result<()>;
@@ -380,7 +380,7 @@ impl SplitFrameCore {
                         unlocked = ready + usize::from(done && self.stages[RESOLVE].next() + 1 < self.project.next()) + usize::from(done && cand < self.project.rows() && self.project.next() == cand && typed.recon_ready(1, cand));
                         done
                     }),
-                    COMMIT => typed.commit(be, claim.row, worker).map(|()| true),
+                    COMMIT => typed.commit(be, claim.row).map(|()| true),
                     FRONTIER => typed.frontier(be, claim.row).map(|n| { unlocked = n; true }),
                     PRECOMPUTE => typed.precompute(be, claim.row, worker).map(|()| true),
                     TILE => self.parse_tile(claim.row).map(|()| true),
@@ -483,15 +483,14 @@ impl<T: SplitSample> SplitFrameTyped for SplitFrame<T> {
         };
         fn project(&self, be: SimdBackend, band: usize) -> Result<()> => self.recon_state()?.project(be, band);
         fn precompute(&self, be: SimdBackend, batch: usize, worker: usize) -> Result<()> => self.recon_state()?.precompute(be, batch, worker, &self.core.stages[COMMIT]);
-        fn commit(&self, be: SimdBackend, batch: usize, worker: usize) -> Result<()> => {
-            let handed = self.recon_state()?.commit(be, batch, worker)?;
+        fn commit(&self, be: SimdBackend, batch: usize) -> Result<()> => {
+            let handed = self.recon_state()?.commit(be, batch)?;
             self.core.closed_rows.fetch_max(handed, Ordering::SeqCst);
             Ok(())
         };
         fn frontier(&self, be: SimdBackend, row: usize) -> Result<usize> => {
             let recon = self.recon_state()?;
             let mut prog = recon.frontier(be, row)?;
-            self.core.closed_rows.fetch_max(prog.handed_rows, Ordering::AcqRel);
             let (mut published, mut out) = (0usize, Ok(()));
             {
                 let mut jobs = self.filter_jobs.lock();
