@@ -372,13 +372,15 @@ inter_fns! {
         else if use_refinemv { Some(crate::filters::deblock::DeblockSubPuSize::new(if luma_w < 16 { luma_w } else { 16 }, if luma_h < 16 { luma_h } else { 16 })) }
         else { None };
     /// Appends the § 7.22 records of `placed`: those of its refined `motion`, of the lists its wedge shows, or of its own motion.
-    pub fn append_temporal_motion(
+    pub fn append_temporal_motion(backend: splot_core::simd::SimdBackend, records: &mut Vec<TemporalMotionBlock>, facts: &FrameRefFacts, placed: &PlacedInterBlock, motion: Option<&mc::RefinedUnits>) -> Result<()> =>
+        append_temporal_motion_ref(backend, records, facts, placed.as_ref(), motion);
+    pub(super) fn append_temporal_motion_ref(
         backend: splot_core::simd::SimdBackend, records: &mut Vec<TemporalMotionBlock>, facts: &FrameRefFacts,
-        placed: &PlacedInterBlock, motion: Option<&mc::RefinedUnits>,
+        placed: PlacedInterRef<'_>, motion: Option<&mc::RefinedUnits>,
     ) -> Result<()> => {
-        let block = &placed.block;
+        let block = placed.block;
         let refs = facts.temporal_refs([Some(block.ref_frame0), block.ref_frame1]);
-        let (mi_row, mi_col, width, height) = (placed.luma_y() / 4, placed.luma_x() / 4, placed.luma_w(), placed.luma_h());
+        let (mi_row, mi_col, width, height) = (placed.geom.luma_y() / 4, placed.geom.luma_x() / 4, placed.geom.luma_w(), placed.geom.luma_h());
         if motion.is_none() && !matches!(block.compound_blend, mc::CompoundBlend::Wedge { .. }) {
             TemporalMotionBlock::append(backend, records, [mi_row, mi_col, width / 4, height / 4], refs, [block.mv, block.mv1], block.warp_params);
             return Ok(());

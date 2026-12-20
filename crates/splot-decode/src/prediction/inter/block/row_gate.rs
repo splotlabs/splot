@@ -11,9 +11,7 @@ use super::super::find_mv_stack::{TemporalMvContext, TipReferencePair};
 use super::super::mc::{McBlockRect, mc_planes};
 use super::super::mv_scaling::PlaneScaling;
 use super::super::reference::{compound_last_row, subpel_last_row, warp_last_row};
-use super::super::{
-    InterReferenceState, MotionVector, PlacedInterBlock, named_pixel_reference_slots,
-};
+use super::super::{InterReferenceState, MotionVector, named_pixel_reference_slots};
 use super::deferred_recon::{InterReconKind, ResolvedInter};
 use super::prediction::InterPlacement;
 use super::tile::ReconRow;
@@ -68,10 +66,10 @@ impl<'a> RowReferenceGate<'a> {
                 self.note_list(bounds, ref1, block.mv1, rect, predict_chroma, ListReach { compound, warp: block.warp_params[1], bawp: 0 });
             }
         };
-        pub(super) fn tip_bounds(&self, placed: &PlacedInterBlock, band: splot_recon::PlaneRect) -> RowReferenceBounds => {
+        pub(super) fn tip_bounds(&self, predict_chroma: bool, mv: MotionVector, band: splot_recon::PlaneRect) -> RowReferenceBounds => {
             let mut bounds = RowReferenceBounds::default();
             let rect = McBlockRect::from_luma_rect(band.x(), band.y(), band.width(), band.height());
-            self.note_tip(placed.block.mv, rect, placed.predict_chroma, TIP_FIELD_CELL, &mut bounds);
+            self.note_tip(mv, rect, predict_chroma, TIP_FIELD_CELL, &mut bounds);
             bounds
         };
         fn note_tip(&self, base: MotionVector, rect: McBlockRect, predict_chroma: bool, unit: usize, bounds: &mut RowReferenceBounds) => {
