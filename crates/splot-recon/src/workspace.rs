@@ -109,14 +109,14 @@ fn slice_rect_rows<T: ReconSample>(
     Ok(PlaneSlice::from_parts(s, st, sz, local).visible_rows())
 }
 
+/// The rows of `r` in `samples`, `st` apart with `r` at local `(lx, ly)`.
 #[inline]
-fn contiguous_span<T>(
+fn rect_rows<T>(
     samples: &mut [T],
     st: usize,
-    lx: usize,
-    ly: usize,
+    (lx, ly): (usize, usize),
     r: PlaneRect,
-) -> Result<(&mut [T], usize)> {
+) -> Result<PlaneMut<'_, T>> {
     let (base, end) = ly
         .checked_mul(st)
         .and_then(|s| s.checked_add(lx))
@@ -127,9 +127,12 @@ fn contiguous_span<T>(
                     .checked_add(r.width())?,
             ))
         })
-        .ok_or(ovf("contiguous target span"))?;
+        .ok_or(ovf("target rectangle rows"))?;
     let avail = samples.len();
-    Ok((samples.get_mut(base..end).ok_or(len_err(end, avail))?, st))
+    samples
+        .get_mut(base..)
+        .and_then(|rows| PlaneMut::new(rows, st, r.width(), r.height()))
+        .ok_or(len_err(end, avail))
 }
 
 fn ensure_surface_rect(band: PlaneRect, rect: PlaneRect) -> Result<()> {
@@ -201,29 +204,23 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
             let max = self.info().bit_depth().max_sample();
             let (dst, dst_st, local, rc) = self.resolve_clipped_target_mut(pl, rc)?;
             validate_write_source_with(be, pl, rc, src, src_st, dst_st, max)?;
-            copy_into_rect(dst, dst_st, local, rc, (src, src_st), copy_row_samples)
+            copy_into_rect(rect_rows(dst, dst_st, local, rc)?, (src, src_st));
+            Ok(())
         };
-        "The contiguous storage of one exact target rectangle, or `None` if clipped or invalid."
-        fn rect_mut(&mut self, pl: PlaneId, rc: PlaneRect) -> Option<(&mut [T], usize)> => if let Self::Frame(w) = self { w.plane_mut(pl).ok()?.rect_mut(rc) } else { self.contiguous_rect(pl, rc).ok()? };
-        "`Self::rect_mut` as rows that borrow only the rectangle."
-        fn rect_rows_mut(&mut self, pl: PlaneId, rc: PlaneRect) -> Option<PlaneMut<'_, T>> => self.rect_mut(pl, rc).and_then(|(s, st)| PlaneMut::new(s, st, rc.width(), rc.height()));
-        "`Self::chroma_rects_mut` as rows that borrow only the rectangles."
+        "The rows of one exact target rectangle, or `None` if clipped or invalid."
+        fn rect_rows_mut(&mut self, pl: PlaneId, rc: PlaneRect) -> Option<PlaneMut<'_, T>> => if let Self::Frame(w) = self { w.plane_mut(pl).ok()?.rect_rows_mut(rc) } else { self.contiguous_rect(pl, rc).ok()? };
+        "The `Self::rect_rows_mut` of `rect` in both chroma planes, or `None` if either is `None`."
         fn chroma_rect_rows_mut(&mut self, rc: PlaneRect) -> Option<[PlaneMut<'_, T>; 2]> => {
-            let [(u, u_st), (v, v_st)] = self.chroma_rects_mut(rc)?;
-            Some([PlaneMut::new(u, u_st, rc.width(), rc.height())?, PlaneMut::new(v, v_st, rc.width(), rc.height())?])
+            fn plane_rows<'a, T: ReconSample>(t: &'a mut CurrentFramePlaneRect<'_, T>, rc: PlaneRect) -> Option<PlaneMut<'a, T>> {
+                ensure_surface_rect(t.rect, rc).ok()?;
+                rect_rows(t.samples, t.stride, (rc.x(), rc.y() - t.rect.y()), rc).ok()
+            }
+            let sf = match self { Self::Frame(ws) => return Some([ws.u.as_mut()?.rect_rows_mut(rc)?, ws.v.as_mut()?.rect_rows_mut(rc)?]), Self::OwnedRect(sf) => return sf.chroma_rect_rows_mut(rc), Self::Rect(sf) => sf };
+            if clamp_rect_to_storage(PlaneId::U, sf.plane(PlaneId::U).ok()?.storage_size, rc).ok()? != rc { return None; }
+            Some([plane_rows(sf.u.as_mut()?, rc)?, plane_rows(sf.v.as_mut()?, rc)?])
         };
         "Writes one contiguous rectangular prediction block using caller-selected `backend`."
         fn write_rect_block_with(&mut self, be: SimdBackend, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize, s: &[T]) -> Result<()> => self.write_rect_with(be, pl, checked_sample_block_rect(x, y, sz, s.len())?, s, sz.width());
-        "The `Self::rect_mut` targets of `rect` in both chroma planes, or `None` if either is `None`."
-        fn chroma_rects_mut(&mut self, rc: PlaneRect) -> Option<[(&mut [T], usize); 2]> => {
-            fn rect_span<'a, T: ReconSample>(t: &'a mut CurrentFramePlaneRect<'_, T>, rc: PlaneRect) -> Option<(&'a mut [T], usize)> {
-                ensure_surface_rect(t.rect, rc).ok()?;
-                contiguous_span(t.samples, t.stride, rc.x(), rc.y() - t.rect.y(), rc).ok()
-            }
-            let sf = match self { Self::Frame(ws) => return Some([ws.u.as_mut()?.rect_mut(rc)?, ws.v.as_mut()?.rect_mut(rc)?]), Self::OwnedRect(sf) => return sf.chroma_rects_mut(rc), Self::Rect(sf) => sf };
-            if clamp_rect_to_storage(PlaneId::U, sf.plane(PlaneId::U).ok()?.storage_size, rc).ok()? != rc { return None; }
-            Some([rect_span(sf.u.as_mut()?, rc)?, rect_span(sf.v.as_mut()?, rc)?])
-        };
         "Adds an adjusted-size signed residual block, duplicating 64-sample transform sides per AV2 § 7.15.4."
         fn add_adjusted_residual_rect_block_with(&mut self, be: SimdBackend, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize, res: &[i32]) -> Result<()> => {
             if sz.log2_width() < 6 && sz.log2_height() < 6 { return self.add_residual_rect_block_with(be, pl, x, y, sz, res); }
@@ -237,8 +234,7 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         "Rows of the residual block after the same checks as `add_residual_rect_block_with`, or `None` on overhang."
         #[allow(clippy::inline_always)] #[inline(always)] fn residual_rect_mut(&mut self, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize) -> Result<Option<PlaneMut<'_, T>>> => {
             let rc = block_rect(x, y, sz)?;
-            let span = if let Self::Frame(w) = self { w.plane_mut(pl)?.rect_mut(rc) } else { self.contiguous_rect(pl, rc)? };
-            Ok(span.and_then(|(s, st)| PlaneMut::new(s, st, rc.width(), rc.height())))
+            Ok(if let Self::Frame(w) = self { w.plane_mut(pl)?.rect_rows_mut(rc) } else { self.contiguous_rect(pl, rc)? })
         };
         "Adds one constant signed residual directly to a rectangular block using `backend`."
         fn add_constant_residual_rect_block_with(&mut self, be: SimdBackend, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize, res: i32) -> Result<()> => {
@@ -292,20 +288,18 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         Ok((s, st, local, rc))
     }
     #[inline]
-    fn contiguous_rect(&mut self, pl: PlaneId, rc: PlaneRect) -> Result<Option<(&mut [T], usize)>> {
+    fn contiguous_rect(&mut self, pl: PlaneId, rc: PlaneRect) -> Result<Option<PlaneMut<'_, T>>> {
         if clamp_rect_to_storage(pl, self.plane_storage_size(pl)?, rc)? != rc {
             return Ok(None);
         }
-        let (s, st, (lx, ly)) = self.resolve_plane_target_mut(pl, rc)?;
-        contiguous_span(s, st, lx, ly, rc).map(Some)
+        let (s, st, local) = self.resolve_plane_target_mut(pl, rc)?;
+        rect_rows(s, st, local, rc).map(Some)
     }
     #[inline]
     fn residual_target(&mut self, pl: PlaneId, rc: PlaneRect) -> Result<(PlaneMut<'_, T>, u16)> {
         let max = self.info().bit_depth().max_sample();
-        let (dst, st, (lx, ly), rc) = self.resolve_clipped_target_mut(pl, rc)?;
-        let (span, st) = contiguous_span(dst, st, lx, ly, rc)?;
-        let rows = PlaneMut::new(span, st, rc.width(), rc.height());
-        Ok((rows.ok_or(ovf("residual target stride"))?, max))
+        let (dst, st, local, rc) = self.resolve_clipped_target_mut(pl, rc)?;
+        Ok((rect_rows(dst, st, local, rc)?, max))
     }
     #[inline]
     fn add_residual_rows(
@@ -618,10 +612,6 @@ impl<T: ReconSample> CurrentFramePlane<T> {
     #[inline]
     /// The rows of `rc`, or `None` outside the stored rows.
     fn rect_rows_mut(&mut self, rc: PlaneRect) -> Option<PlaneMut<'_, T>> {
-        let (samples, stride) = self.rect_mut(rc)?;
-        PlaneMut::new(samples, stride, rc.width(), rc.height())
-    }
-    fn rect_mut(&mut self, rc: PlaneRect) -> Option<(&mut [T], usize)> {
         let (st, sz, ly) = (
             self.stride,
             self.storage_size,
@@ -632,11 +622,12 @@ impl<T: ReconSample> CurrentFramePlane<T> {
         {
             return None;
         }
-        let len = (rc.height() - 1) * st + rc.width();
-        Some((
-            self.samples.get_mut(ly * st + rc.x()..)?.get_mut(..len)?,
+        PlaneMut::new(
+            self.samples.get_mut(ly * st + rc.x()..)?,
             st,
-        ))
+            rc.width(),
+            rc.height(),
+        )
     }
     fn new(
         plane: PlaneId,
@@ -856,20 +847,12 @@ fn ensure_rect_in_storage(pl: PlaneId, st: PlaneSize, rc: PlaneRect) -> Result<(
 }
 
 #[inline]
-fn copy_into_rect<T, S>(
-    target: &mut [T],
-    st: usize,
-    (lx, ly): (usize, usize),
-    rc: PlaneRect,
-    (src, src_st): (&[S], usize),
-    mut copy_row: impl FnMut(&mut [T], &[S]),
-) -> Result<()> {
-    let (dst, _) = contiguous_span(target, st, lx, ly, rc)?;
-    for row in 0..rc.height() {
-        let (s, d) = (row * src_st, row * st);
-        copy_row(&mut dst[d..d + rc.width()], &src[s..s + rc.width()]);
+fn copy_into_rect<T: ReconSample>(target: PlaneMut<'_, T>, (src, src_st): (&[T], usize)) {
+    let wid = target.width();
+    for (row, dst) in target.into_rows().enumerate() {
+        let s = row * src_st;
+        copy_row_samples(dst, &src[s..s + wid]);
     }
-    Ok(())
 }
 
 #[allow(clippy::inline_always)]

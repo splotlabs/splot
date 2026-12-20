@@ -589,10 +589,9 @@ mc_fns! {
         let rows = PlaneMut::new(buf, target.width(), target.width(), target.height()).ok_or(ReconError::InvalidBounds { context: "IntraBC staged prediction rows" })?;
         subpel_predict_rows_into_with(backend, &view, &params, rows)?;
         let mut surface = CurrentFrameSurface::Frame(workspace);
-        let (dst, dst_stride) = surface.rect_mut(plane, target).ok_or(ReconError::InvalidBounds { context: "IntraBC prediction target rectangle" })?;
-        let w = target.width();
-        for (row, src_row) in buf.chunks_exact(w).enumerate() {
-            dst[row * dst_stride..row * dst_stride + w].copy_from_slice(src_row);
+        let dst = surface.rect_rows_mut(plane, target).ok_or(ReconError::InvalidBounds { context: "IntraBC prediction target rectangle" })?;
+        for (dst, src) in dst.into_rows().zip(buf.chunks_exact(target.width())) {
+            dst.copy_from_slice(src);
         }
         Ok(())
     };

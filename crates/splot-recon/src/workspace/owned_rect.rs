@@ -147,17 +147,20 @@ impl<T: ReconSample> OwnedFrameRect<T> {
         let reg = select_plane(plane, self.y, self.u, self.v())?;
         Ok((reg, &mut self.samples[reg.start..reg.end()]))
     }
-    pub(super) fn chroma_rects_mut(&mut self, rect: PlaneRect) -> Option<[(&mut [T], usize); 2]> {
+    pub(super) fn chroma_rect_rows_mut(&mut self, rect: PlaneRect) -> Option<[PlaneMut<'_, T>; 2]> {
         let u = self.u?;
         if clamp_rect_to_storage(PlaneId::U, u.storage_size, rect).ok()? != rect {
             return None;
         }
         ensure_surface_rect(u.rect, rect).ok()?;
         let (head, tail) = self.samples.split_at_mut_checked(u.end())?;
-        let (lx, ly, st) = (rect.x() - u.rect.x(), rect.y() - u.rect.y(), u.rect.width());
+        let (local, st) = (
+            (rect.x() - u.rect.x(), rect.y() - u.rect.y()),
+            u.rect.width(),
+        );
         Some([
-            contiguous_span(head.get_mut(u.start..u.end())?, st, lx, ly, rect).ok()?,
-            contiguous_span(tail.get_mut(..u.len)?, st, lx, ly, rect).ok()?,
+            rect_rows(head.get_mut(u.start..u.end())?, st, local, rect).ok()?,
+            rect_rows(tail.get_mut(..u.len)?, st, local, rect).ok()?,
         ])
     }
 }

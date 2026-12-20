@@ -63,10 +63,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
             target.stride_samples(),
             target.band_row(rc.y(), rc.height())?,
         );
-        let (samples, st) = super::contiguous_span(&mut target.samples, st, rc.x(), ly, rc)?;
-        let len = samples.len();
-        let mut view = PlaneMut::new(samples, st, rc.width(), rc.height())
-            .ok_or(crate::error::len_err(st * rc.height(), len))?;
+        let mut view = super::rect_rows(&mut target.samples, st, (rc.x(), ly), rc)?;
         write(&mut view).map(Some)
     }
     /// Runs `predict` over one block and the stored samples around it.
