@@ -255,7 +255,8 @@ fn annotate_symbol(symbols: &SymbolDecoder<'_>, selector: TileCdfSelector) {
 }
 
 /// Trusted read of a decoder-owned row in the tile's update mode.
-#[inline(never)]
+#[cfg_attr(target_arch = "x86_64", inline(never))]
+#[cfg_attr(all(not(debug_assertions), target_arch = "aarch64"), inline)]
 pub(crate) fn read_row<const L: usize>(
     symbols: &mut SymbolDecoder<'_>,
     row: &mut [u16; L],

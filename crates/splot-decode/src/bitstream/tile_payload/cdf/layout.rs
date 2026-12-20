@@ -155,6 +155,7 @@ macro_rules! cdf_rows {
             const fn span(self) -> $crate::bitstream::tile_payload::cdf::layout::RowSpan { Self::LAYOUT.spans[self as usize] }
         }
         $(#[$meta])*
+        #[repr(align(16))]
         $vis struct $name {
             store: [u16; $element::LAYOUT.len],
             $($sub_vis $sub: $sub_ty,)*

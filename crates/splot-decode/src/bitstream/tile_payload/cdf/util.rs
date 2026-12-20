@@ -20,7 +20,7 @@ crate_getters! {
     pub(crate) const fn tx_partition_type_array(reduced: bool) -> TileCdfArray => if reduced { TileCdfArray::TxPartitionTypeReduced } else { TileCdfArray::TxPartitionType };
 }
 
-fn avg_cdf_rows<const N: usize>(
+fn avg_rows<const N: usize>(
     frame: &mut [[u16; N]],
     tile: &[[u16; N]],
     tile_num: u32,
@@ -46,18 +46,13 @@ fn avg_cdf_rows<const N: usize>(
 pub(in crate::bitstream::tile_payload::cdf) fn avg_cdf_store(
     frame: &mut [u16],
     tile: &[u16],
-    bounds: &RowLenBounds,
-    tile_num: u32,
-    num_log2: u8,
+    b: &RowLenBounds,
+    tn: u32,
+    l2: u8,
 ) {
     macro_rules! go {
         ($n:literal) => {
-            avg_cdf_rows::<$n>(
-                rows_of_len_mut(frame, bounds),
-                rows_of_len(tile, bounds),
-                tile_num,
-                num_log2,
-            );
+            avg_rows::<$n>(rows_of_len_mut(frame, b), rows_of_len(tile, b), tn, l2);
         };
     }
     for_each_cdf_row_len!(go);
