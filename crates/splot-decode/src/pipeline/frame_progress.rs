@@ -11,7 +11,7 @@
 use core::num::NonZeroUsize;
 use core::ptr::NonNull;
 use core::slice;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering, fence};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
@@ -58,7 +58,7 @@ gen_structs! {
     /// One pending frame's filtered workspace and its published-row watermark.
     pub(crate) struct FrameProgress[T: ReconSample] {
         buffers: Option<Arc<DecodeBuffers>>, workspace: Mutex<Option<CurrentFrameWorkspace<T>>>,
-        layout: OnceLock<Mutex<ProgressLayout>>, border_publish: Mutex<usize>, spare_stripes: Mutex<Vec<StripeProgress>>,
+        layout: OnceLock<Mutex<ProgressLayout>>, border_publish: Mutex<usize>, border_target: AtomicUsize, spare_stripes: Mutex<Vec<StripeProgress>>,
         published_luma_rows: WatermarkCell, terminal_published: CompletionCell<()>,
         luma_height: usize, subsampling_y: usize, info: DecodedFrameInfo,
         planes: [Option<PlaneStorage<T>>; 3], frontier: AtomicUsize,
@@ -216,7 +216,7 @@ impl<T: ReconSample> FrameProgress<T> {
             let planes = plane_table(&mut ws)?;
             Ok(Self {
                 buffers: buffers.cloned(), info, planes, frontier: AtomicUsize::new(UNCLAIMED),
-                workspace: Mutex::new(Some(ws)), layout: OnceLock::new(), border_publish: Mutex::new(0),
+                workspace: Mutex::new(Some(ws)), layout: OnceLock::new(), border_publish: Mutex::new(0), border_target: AtomicUsize::new(0),
                 spare_stripes: Mutex::new(Vec::new()), published_luma_rows: WatermarkCell::new(),
                 terminal_published: CompletionCell::new(), luma_height: info.storage_luma_size().height(),
                 subsampling_y: usize::from(info.pixel_format().subsampling_y()),
@@ -226,7 +226,7 @@ impl<T: ReconSample> FrameProgress<T> {
             let (info, planes) = (ws.info(), plane_table(&mut ws)?);
             if let Some(layout) = self.layout.take() { *self.spare_stripes.get_mut() = layout.into_inner().stripes; }
             self.spare_stripes.get_mut().clear();
-            *self.border_publish.get_mut() = 0;
+            *self.border_publish.get_mut() = 0; *self.border_target.get_mut() = 0;
             self.info = info; self.planes = planes;
             *self.frontier.get_mut() = UNCLAIMED; *self.workspace.get_mut() = Some(ws);
             self.published_luma_rows.reset(); self.terminal_published.reset();
@@ -319,9 +319,19 @@ impl<T: ReconSample> FrameProgress<T> {
             if st.holds == 0 { st.leased = false; }
         };
         fn publish_rows(&self, rows: usize) => {
-            let mut ext = self.border_publish.lock();
-            if rows > *ext { self.extend_prefix_borders(*ext, rows); *ext = rows; }
-            self.published_luma_rows.publish(rows);
+            self.border_target.fetch_max(rows, Ordering::SeqCst);
+            fence(Ordering::SeqCst);
+            loop {
+                let Some(mut ext) = self.border_publish.try_lock() else { return };
+                while self.border_target.load(Ordering::Acquire) > *ext {
+                    let target = self.border_target.load(Ordering::Acquire);
+                    self.extend_prefix_borders(*ext, target);
+                    *ext = target; self.published_luma_rows.publish(target);
+                }
+                drop(ext);
+                fence(Ordering::SeqCst);
+                if self.border_target.load(Ordering::SeqCst) <= self.published_luma_rows.current() { return; }
+            }
         };
         fn extend_prefix_borders(&self, prev_luma: usize, new_luma: usize) => {
             if new_luma <= prev_luma { return; }
@@ -343,15 +353,15 @@ impl<T: ReconSample> FrameProgress<T> {
         };
         fn publish_direct(&self, stripe: usize) -> bool => {
             let Some(layout) = self.layout.get() else { return false };
-            let rows = {
+            let (prev, rows) = {
                 let mut layout = layout.lock();
                 let Some(entry) = layout.stripes.get_mut(stripe) else { return false };
                 if entry.holds != 1 { return false; }
                 entry.holds = 0; entry.leased = false;
                 layout.direct_landed += 1;
-                complete_stripe(&mut layout, stripe)
+                (prefix_rows(&layout), complete_stripe(&mut layout, stripe))
             };
-            self.publish_rows(rows);
+            if rows > prev { self.publish_rows(rows); }
             true
         };
         pub(crate) fn published_luma_rows(&self) -> usize => {
@@ -477,8 +487,7 @@ impl<T: ReconSample> FrontierRows<T> {
         };
         pub(crate) fn lend_commit_rows(&mut self, top: usize, rows: usize) -> Result<CurrentFrameWorkspace<T>> => {
             if self.commit_lease.is_some() { return Err(live_direct_lease()); }
-            let bottom = top.saturating_add(rows);
-            let (mut starts, mut spans) = ([usize::MAX; 3], [None, None, None]);
+            let (bottom, mut starts, mut spans) = (top.saturating_add(rows), [usize::MAX; 3], [None, None, None]);
             for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
                 let Some(st) = self.progress.planes[plane.index()] else { continue };
                 let sh = self.shift(plane);
@@ -495,17 +504,13 @@ impl<T: ReconSample> FrontierRows<T> {
             }));
             self.commit_start = starts;
             let band = CurrentFrameWorkspace::lend_band(self.progress.info, self.progress.kernels(), planes)?;
-            self.commit_lease = band.lent_luma_addr();
-            Ok(band)
+            self.commit_lease = band.lent_luma_addr(); Ok(band)
         };
         pub(crate) fn unlent_luma_rows(&self) -> usize =>
             [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().map(|p| self.commit_start[p.index()].saturating_mul(1 << self.shift(p))).min().unwrap_or(usize::MAX);
         pub(crate) fn return_commit_rows(&mut self, band: CurrentFrameWorkspace<T>) -> Result<()> => {
             if self.commit_lease.is_none() || band.lent_luma_addr() != self.commit_lease { return Err(live_direct_lease()); }
-            drop(band);
-            self.commit_lease = None;
-            self.commit_start = [usize::MAX; 3];
-            Ok(())
+            drop(band); self.commit_lease = None; self.commit_start = [usize::MAX; 3]; Ok(())
         };
     }
 }

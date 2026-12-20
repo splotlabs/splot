@@ -157,12 +157,12 @@ inter_structs! {
     #[derive(Default)]
     struct ParsedRows { slots: Vec<Option<ReconRow>>, prefix: usize }
     #[derive(Default)]
-    struct FilterPublication { next_batch: usize, records: crate::filters::wienerns_lr::FrameFilterRecords }
-    #[derive(Default)]
     pub(crate) struct ParseProgress {
         pub(in crate::prediction::inter) jobs: Mutex<Vec<Option<super::frame_parse::TileJobSlot>>>,
         buffers: Option<Arc<DecodeBuffers>>, finished: splot_parallel::WatermarkCell,
-        rows: Mutex<ParsedRows>, geometry: Mutex<GeometryState>, publication: Mutex<FilterPublication>,
+        rows: Mutex<ParsedRows>, geometry: Mutex<GeometryState>,
+        pub(in crate::prediction::inter::block) next_batch: Mutex<usize>,
+        publication: Mutex<crate::filters::wienerns_lr::FrameFilterRecords>,
     }
     #[derive(Default)]
     pub(crate) struct ReconRow {
@@ -432,7 +432,7 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
         pub(super) fn parse_scheduled_unit(&mut self, tile: &mut DecodeTileWorkUnit, context: &TileParseContext<'_>, parse_progress: &ParseProgress) -> Result<bool> => {
             let mut row = parse_progress.take_row_buffers();
             let last = self.fill_next_unit(tile, context, &mut row, None)?;
-            if self.at_row_start() && !self.filter_records.is_empty() { self.filter_records.publish_into(&mut parse_progress.publication.lock().records); }
+            if self.at_row_start() && !self.filter_records.is_empty() { self.filter_records.publish_into(&mut parse_progress.publication.lock()); }
             if last && self.numbering.is_some_and(|n| n.trailing.is_none()) {
                 if row.superblock.is_some() { return Err(invalid_inter_tile_scheduling_state()); }
                 parse_progress.return_row_buffers(row);
@@ -626,9 +626,8 @@ impl ParseProgress {
                 GeometryState::Unpublished => GeometryState::Unpublished,
             };
             self.finished.reset();
-            let pub_ = self.publication.get_mut();
-            pub_.next_batch = 0;
-            pub_.records.clear();
+            *self.next_batch.get_mut() = 0;
+            self.publication.get_mut().clear();
             self.buffers = Some(Arc::clone(buffers));
             true
         };
@@ -647,16 +646,23 @@ impl ParseProgress {
             self.finished.publish(finished);
             Ok(())
         };
-        pub(super) fn take_row(&self, index: usize) -> Option<ReconRow> => self.rows.lock().slots.get_mut(index).and_then(Option::take);
+        #[cfg(test)] pub(super) fn take_row(&self, index: usize) -> Option<ReconRow> => self.rows.lock().slots.get_mut(index).and_then(Option::take);
+        pub(super) fn take_rows(&self, mut index: usize, limit: usize, mut push: impl FnMut(ReconRow)) => {
+            let mut rows = self.rows.lock();
+            for _ in 0..limit {
+                let Some(row) = rows.slots.get_mut(index).and_then(Option::take) else { break };
+                push(row); index += 1;
+            }
+        };
         pub(in crate::prediction::inter) fn arm_publication_records(&self, mi_rows: usize, mi_cols: usize, core: &FrameHeaderCore, chroma: ChromaFormatIdc, cells: &mut Vec<u8>) -> Result<()> => {
-            let mut pub_ = self.publication.lock();
-            if core.lossless_info.as_ref().is_some_and(|l| l.has_lossless_segment) && cells.capacity() > pub_.records.lossless_cells.capacity() { pub_.records.lossless_cells = core::mem::take(cells); }
-            pub_.records.arm_frame(mi_rows, mi_cols, core, chroma, false)
+            let mut records = self.publication.lock();
+            if core.lossless_info.as_ref().is_some_and(|l| l.has_lossless_segment) && cells.capacity() > records.lossless_cells.capacity() { records.lossless_cells = core::mem::take(cells); }
+            records.arm_frame(mi_rows, mi_cols, core, chroma, false)
         };
         pub(super) fn take_deblock_records(&self, deblock: &mut crate::filters::deblock::FrameDeblock) =>
-            deblock.append_records(&mut self.publication.lock().records);
+            deblock.append_records(&mut self.publication.lock());
         pub(super) fn finish_records(&self, target: &mut crate::filters::wienerns_lr::FrameFilterRecords) => {
-            let records = &mut self.publication.lock().records;
+            let records = &mut *self.publication.lock();
             debug_assert!(target.tx_skip_records.is_empty());
             debug_assert!(target.deblock_blocks.is_empty() && target.chroma_deblock_blocks.is_empty());
             core::mem::swap(&mut target.tx_skip_records, &mut records.tx_skip_records);
