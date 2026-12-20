@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+## [0.16.0](https://github.com/splotlabs/splot/compare/v0.15.0...v0.16.0) - 2026-12-20
+
+### Added
+
+- *(encode)* add adaptive mini-GOP and pyramid TPL behind tpl_pyramid ([#2606](https://github.com/splotlabs/splot/pull/2606))
+- *(encode)* add fast mode decision and single-pass direct coding behind fast_md ([#2605](https://github.com/splotlabs/splot/pull/2605))
+- *(encode)* add open-loop intra PD0 and fast partition search behind fast_partition ([#2432](https://github.com/splotlabs/splot/pull/2432))
+- *(encode)* add fast_me hierarchical and sub-pel motion search ([#2597](https://github.com/splotlabs/splot/pull/2597))
+- *(parser)* trace effective HDR metadata to its source ([#2611](https://github.com/splotlabs/splot/pull/2611))
+
+### Fixed
+
+- *(encode)* wire chroma lambda and gate screen tools in estimate search ([#2601](https://github.com/splotlabs/splot/pull/2601))
+
+### Other
+
+- *(deps)* trim clap features and move to Rust 1.100.1 ([#2595](https://github.com/splotlabs/splot/pull/2595))
+- *(deps)* bump pic-scale from 0.7.15 to 0.7.17 in the cargo group ([#2590](https://github.com/splotlabs/splot/pull/2590))
+- *(decode)* streamline temporal MV projection and MV stack lookups ([#2607](https://github.com/splotlabs/splot/pull/2607))
+- *(decode)* borrow InterBlock in InterReconCommand and grow ReconRow arenas geometrically ([#2604](https://github.com/splotlabs/splot/pull/2604))
+- *(decode)* detach filter, temporal, and superblock Vecs from ReconRow ([#2603](https://github.com/splotlabs/splot/pull/2603))
+- *(decode)* replace type-erased scratch pools with concrete typed TLS slots ([#2602](https://github.com/splotlabs/splot/pull/2602))
+- *(decode)* unify stripe-filter runner across SplitFrame and FinishFrame ([#2600](https://github.com/splotlabs/splot/pull/2600))
+- *(decode)* simplify tile surface pooling and commit-frontier lock ordering ([#2599](https://github.com/splotlabs/splot/pull/2599))
+- *(decode)* compact lossless bitmask, single-pass skip grids, and unify deblock facts ([#2598](https://github.com/splotlabs/splot/pull/2598))
+- *(decode)* write MRL intra directly and drop workspace intra scratch ([#2596](https://github.com/splotlabs/splot/pull/2596))
+- *(encode)* start each frame when its references are coded ([#2593](https://github.com/splotlabs/splot/pull/2593))
+- *(decode)* decouple encoder coeff state and avoid outer tx stack zeroing ([#2592](https://github.com/splotlabs/splot/pull/2592))
+- *(decode)* drop repeated warp, BAWP and secondary-transform setup ([#2588](https://github.com/splotlabs/splot/pull/2588))
+- *(decode)* reuse the CDEF ring for restoration inputs ([#2584](https://github.com/splotlabs/splot/pull/2584))
+- *(decode)* transfer stripe fringes and limit extra rows to tile boundaries ([#2583](https://github.com/splotlabs/splot/pull/2583))
+- *(encode)* refine TPL clamping, SSIM AQ octiles, and estimated psy_rd ([#2609](https://github.com/splotlabs/splot/pull/2609))
+- *(encode)* optimize fast_md=1..=2 speed, BD-rate, and screen tools ([#2608](https://github.com/splotlabs/splot/pull/2608))
+- *(encode)* overlap the mini-GOPs at presets 6 to 10 ([#2594](https://github.com/splotlabs/splot/pull/2594))
+- *(encode)* make presets 6 to 10 seven to eleven times faster ([#2591](https://github.com/splotlabs/splot/pull/2591))
+- *(recon)* skip redundant clipping and tap arithmetic in GDF ([#2587](https://github.com/splotlabs/splot/pull/2587))
+- *(recon)* keep GDF parameters in worker scratch ([#2585](https://github.com/splotlabs/splot/pull/2585))
+
 ## [0.15.0](https://github.com/splotlabs/splot/compare/v0.14.0...v0.15.0) - 2026-12-19
 
 ### Added
