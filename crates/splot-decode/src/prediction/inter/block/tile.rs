@@ -915,6 +915,8 @@ inter_fns! {
         frame_filter_records.arm_frame(mi_rows, mi_cols, core, sequence.general.chroma_format_idc, params.filter_record_needs.deblock)?;
         let (mut decoded_any, single_tile) = (false, plan.work_units().len() == 1);
         let mut block_decoded = TileBlockDecodedState::default();
+        let quantizer = crate::bitstream::tile_payload::FrameQuantizerSnapshot::capture();
+        scratch.ordered.general_intra_mut().residual.quantizer.install_snapshot(&quantizer);
         let references = reference.pixel_reference_gate(super::super::named_pixel_reference_slots(core));
         scratch.row_buffers.reserve_unit(superblock_coefficient_capacity(sb_h4, sequence.general.chroma_format_idc)?)?;
         for index in 0..plan.work_units().len() {
@@ -942,21 +944,18 @@ inter_fns! {
             let shared = context.recon(tile_offset, temporal_context);
             let (row, superblocks, temporal, ordered) = (&mut scratch.row_buffers, &mut scratch.superblocks, &mut scratch.temporal, &mut scratch.ordered);
             superblocks.clear(); temporal.clear();
-            ordered.with_installed(|scratch| {
-                let (mut parsed, mut reached_last) = (0, false);
-                while !reached_last && parsed < unit_count {
-                    reached_last = parser.fill_next_unit(tile, &parse, row, Some(superblocks))?;
-                    resolve.resolve_unit(&mut parser.mv_grid, (sequence, core, params), &temporal_view, superblocks, row, tile_offset)?;
-                    #[cfg(test)]
-                    if parser.at_row_start() { crate::prediction::inter::find_mv_stack::neighbour_state_tests::observe_resolved_unit(&parser.mv_grid); }
-                    if !parser.filter_records.is_empty() { parser.filter_records.publish_into(frame_filter_records); }
-                    pixel_commit::replay_recon_row(backend, row, superblocks, temporal, &mut parsed, &mut decoded_any, params.record_motion, scratch, Some(&mut workspace), &mut block_decoded, &shared)?;
-                    superblocks.clear();
-                    if params.record_motion { motion_field.record_blocks(temporal); temporal.clear(); }
-                }
-                if !reached_last { return Err(invalid_inter_tile_scheduling_state()); }
-                Ok(())
-            })?;
+            let (mut parsed, mut reached_last) = (0, false);
+            while !reached_last && parsed < unit_count {
+                reached_last = parser.fill_next_unit(tile, &parse, row, Some(superblocks))?;
+                resolve.resolve_unit(&mut parser.mv_grid, (sequence, core, params), &temporal_view, superblocks, row, tile_offset)?;
+                #[cfg(test)]
+                if parser.at_row_start() { crate::prediction::inter::find_mv_stack::neighbour_state_tests::observe_resolved_unit(&parser.mv_grid); }
+                if !parser.filter_records.is_empty() { parser.filter_records.publish_into(frame_filter_records); }
+                pixel_commit::replay_recon_row(backend, row, superblocks, temporal, &mut parsed, &mut decoded_any, params.record_motion, ordered, Some(&mut workspace), &mut block_decoded, &shared)?;
+                superblocks.clear();
+                if params.record_motion { motion_field.record_blocks(temporal); temporal.clear(); }
+            }
+            if !reached_last { return Err(invalid_inter_tile_scheduling_state()); }
             let (mut output, next_parse_state) = parser.into_output();
             parse_state = next_parse_state;
             if let Some((mut cdef, mut gdf, mut ccso)) = frame_filters {

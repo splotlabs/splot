@@ -3,10 +3,12 @@
 
 use super::*;
 use crate::bitstream::tile_payload::{
-    CflMultiDirection, CflParams, CoeffLoopContextError, CoeffOrdinaryBranchError,
-    CoeffOrdinaryPassError, CoeffQuantPassError, CoeffQuantStateWriteError, CoeffReadQuantError,
-    FrameCdfSubset, GeneralIntraChromaBlockMode, GeneralIntraLumaBlockMode, IntraJointMode,
-    MrlSelection, SupportedChromaMode, TileCdfSelector, TileCoeffStateError,
+    CflMultiDirection, CflParams, FrameCdfSubset, GeneralIntraChromaBlockMode,
+    GeneralIntraLumaBlockMode, IntraJointMode, MrlSelection, SupportedChromaMode, TileCdfSelector,
+    TileCoeffStateError,
+};
+use crate::codec_shared::tile_payload::general_intra_residual::{
+    FrameQmScope, FrameQmSegmentScope,
 };
 use crate::{DecodeDiagnosticDetails, DecodeDiagnosticReport, DecodeSourceIssueKind};
 use splot_core::symbol::SymbolDecoder;
@@ -77,18 +79,17 @@ fn general_intra_mode_residual_and_palette_error_taxonomy() {
         assert_header_state(&general_intra_block_mode_error(M::SymbolRead { reason: "intra_y_mode_set", source }, off), &H::InvalidGeneralIntraModeState);
     }
 
-    let q_err = |e| R::StagedNonZeroPass { source: CoeffOrdinaryBranchError::Ordinary(CoeffOrdinaryPassError::Quant(e)) };
-    let golomb = CoeffQuantPassError::ReadQuant(CoeffReadQuantError::OverlongGolombPrefix { index: 0 });
-    let mag_oob = CoeffQuantPassError::QuantState(CoeffQuantStateWriteError::QuantMagnitudeOutOfRange { index: 0, magnitude: 1 << 20 });
-    let eob_err = CoeffLoopContextError::InvalidPt512EobExtra { eob_pt_extra: 3 };
+    let golomb = R::OverlongGolombPrefix { index: 0 };
+    let mag_oob = R::QuantMagnitudeOutOfRange { index: 0, magnitude: 1 << 20 };
+    let eob_err = R::InvalidPt512EobExtra { eob_pt_extra: 3 };
     for (f, sec, needle) in [
         (R::PaletteSymbolRead { source: Bst::Symbol(eof(src_off)) }, "5.20.8.4", eof_msg),
         (R::PaletteLiteral { reason: "palette_direction", source: eof(src_off) }, "5.20.8.4", eof_msg),
         (R::PaletteInvalidIdentityRow, "6.19.8.3", "invalid on the first row"),
         (R::InvalidTransformPartitionDimensions { width: 4, height: 1 }, "6.19.6.3", "invalid dimensions 4x1"),
-        (R::NonZeroStart { source: eob_err }, "6.19.7.23", ""),
-        (q_err(golomb), "6.19.7.24", ""),
-        (q_err(mag_oob), "6.19.7.23", ""),
+        (eob_err, "6.19.7.23", ""),
+        (golomb, "6.19.7.24", ""),
+        (mag_oob, "6.19.7.23", ""),
         (R::TransformPartitionRead { source: Bst::Symbol(eof(off)) }, "5.20.6.3", ""),
         (R::TransformTypeRead { source: Bst::Symbol(eof(off)) }, "5.20.8.2", ""),
     ] {
@@ -125,7 +126,7 @@ fn general_intra_mode_residual_and_palette_error_taxonomy() {
 
     let alloc = || Vec::<u8>::new().try_reserve(usize::MAX).unwrap_err();
     for (err, ctx) in [
-        (R::NonZeroStart { source: CoeffLoopContextError::State(Tcs::Allocation(alloc())) }, "general-intra coefficient parse state"),
+        (R::CoeffParseState(Tcs::Allocation(alloc())), "general-intra coefficient parse state"),
         (R::CoeffContextState { source: Tcs::Allocation(alloc()) }, "general-intra coefficient context state"),
     ] {
         assert!(matches!(general_intra_residual_error(err, off), DecodeError::Reconstruction { source: Re::WorkspaceAllocationFailed { plane: PlaneId::Y, context } } if context == ctx));
@@ -152,6 +153,15 @@ fn general_intra_mode_residual_and_palette_error_taxonomy() {
     assert_eq!(luma_tx_partition_context(Some(TxMode::Select), bs, false), Some(LumaTransformPartitionContext::new(bs)));
     assert_eq!(luma_tx_partition_context(Some(TxMode::Select), bs, true), None);
     assert_eq!(luma_tx_partition_context(Some(TxMode::Largest), bs, false), None);
+
+    let mut le8 = [[15u8; 3]; 16];
+    le8[1][0] = 8;
+    let (_qm, _seg) = (FrameQmScope::install(Some(splot_recon::QmFrameLevels { levels_gt8: [15; 3], levels_le8: le8 })), FrameQmSegmentScope::install(0));
+    let (mut fresh, mut ws, mut bd) = (GeneralIntraReconScratch::<u16>::default(), crate::pipeline::reconstruct::new_general_intra_workspace(32, 32, BitDepth::Ten, splot_recon::PixelFormat::Yuv420).unwrap(), tp::TileBlockDecodedState::default());
+    let ie = crate::prediction::intra_edge::IntraEdgeCtx { enable_ibp: false, enable_intra_edge_filter: false, above_smooth: false, left_smooth: false, chroma_above_smooth: false, chroma_left_smooth: false };
+    let cmd = GeneralIntraReconCommand { intra_edge: ie, plane_count: 0, segment_id: 1, plane_start: 0, qindex: 180, luma_transform_type_context: LumaTransformTypeContext::new(IntraYMode::Dc, 0) };
+    cmd.reconstruct(crate::test_support::test_backend(), &ResidualPlaneArena::default(), &[], &mut fresh, &mut ws, &mut bd, ByteOffset::new(0)).unwrap();
+    assert_eq!(fresh.residual.quantizer.block_qm_level(PlaneId::Y, 0, 8, 8), Some((8, 0)));
 }
 
 fn ctx_bd(r: usize, c: usize, w: usize, h: usize, bd: BitDepth) -> BlockCtx {

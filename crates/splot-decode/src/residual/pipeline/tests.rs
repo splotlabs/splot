@@ -316,5 +316,15 @@ fn lossless_chroma_units_publication_clipped_partition_and_tile_top_masking() {
     for plan in [Rlp::Dc { use_tcq: false }, sm_v] {
         assert_eq!(tile_top_samples(plan, 7), tile_top_samples(plan, 240));
     }
+    let (mut sc16, mut coeff, mut le8, bc10) = (GeneralIntraReconScratch::<u16>::default(), LumaCoeffBlock::empty(0, false), [[15u8; 3]; 16], bctx(0, 0, 2, 2, B10));
+    ((le8[0][0], le8[1][0]), (coeff.eob, coeff.quant_len, coeff.zero_tail)) = ((0, 15), (8, 8, 56));
+    let (_qm, p10, bd10) = (crate::codec_shared::tile_payload::general_intra_residual::FrameQmScope::install(Some(splot_recon::QmFrameLevels { levels_gt8: [15; 3], levels_le8: le8 })), y_plane_of(bc10, Rlp::Dc { use_tcq: false }), TileBlockDecodedState::default());
+    let mut run_seg = |seg| {
+        let (_s, mut ws) = (crate::codec_shared::tile_payload::general_intra_residual::FrameQmSegmentScope::install(seg), new_general_intra_workspace(32, 32, B10, PixelFormat::Yuv420).unwrap());
+        let mut step = reconstruct_dispatch::ReconStep { backend: crate::test_support::test_backend(), frame: bc10.frame(), scratch: &mut sc16, workspace: &mut ws, qindex: 180, intra_edge: IntraEdgeCtx { enable_ibp: false, enable_intra_edge_filter: false, above_smooth: false, left_smooth: false, chroma_above_smooth: false, chroma_left_smooth: false }, luma_context: LumaTransformTypeContext::new(IntraYMode::Dc, 0) };
+        p10.reconstruct_u16(&mut step, &bd10, crate::codec_shared::tile_payload::general_intra_residual::CoeffBlock::new(&coeff, &[0, 0, 0, 0, 0, 0, 0, 16]).unwrap(), None).unwrap();
+        ws.reconstructed_sample(Pl::Y, 0, 0).unwrap()
+    };
+    assert_ne!(run_seg(0), run_seg(1));
 }
 }

@@ -21,8 +21,9 @@ use crate::Result;
 use crate::bitstream::tile_payload::LumaCoeffBlock;
 use crate::bitstream::tile_payload::{
     BlockTarget, CoeffBlock, GeneralIntraResidualError, LumaPalette, LumaTransformTypeContext,
-    add_coeff_block_residual_with, with_residual_scratch,
+    add_coeff_block_residual_with,
 };
+use crate::pipeline::general_intra::{GeneralIntraReconScratch, ResidualWorkspace};
 pub(crate) use crate::prediction::chroma::cfl::reconstruct_general_intra_chroma_cfl_into;
 pub(crate) use directional::*;
 
@@ -167,9 +168,10 @@ def_fns! {
     };
 
     #[inline]
-    pub(crate) fn add_residual_if_nonzero[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, block: CoeffBlock<'_>, tg: BlockTarget) -> Res => {
+    pub(crate) fn add_residual_if_nonzero[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, residual: &mut ResidualWorkspace, block: CoeffBlock<'_>, tg: BlockTarget) -> Res => {
         if block.eob != 0 {
-            with_residual_scratch(|sc| add_coeff_block_residual_with(be, &mut sr::CurrentFrameSurface::Frame(ws), sc, block, &tg))?;
+            let (sc, quantizer) = residual.split_mut();
+            add_coeff_block_residual_with(be, &mut sr::CurrentFrameSurface::Frame(ws), sc, quantizer, block, &tg)?;
         }
         Ok(())
     };
@@ -199,7 +201,7 @@ def_fns! {
     };
 
     #[inline]
-    pub(crate) fn predict_intra_in_frame[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, block: CoeffBlock<'_>, tg: BlockTarget, predict: impl FnOnce(&mut [T], usize) -> Res) -> Res<bool> => {
+    pub(crate) fn predict_intra_in_frame[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, residual: &mut ResidualWorkspace, block: CoeffBlock<'_>, tg: BlockTarget, predict: impl FnOnce(&mut [T], usize) -> Res) -> Res<bool> => {
         let predicted = ws.with_rect_block_rows_mut(tg.plane_id, tg.x, tg.y, tg.size, |rows| {
             let (samples, stride) = rows.prediction_target();
             let res = predict(samples, stride);
@@ -208,25 +210,26 @@ def_fns! {
             res
         })?;
         if predicted.is_none() { return Ok(false); }
-        add_residual_if_nonzero(be, ws, block, tg)?;
+        add_residual_if_nonzero(be, ws, residual, block, tg)?;
         Ok(true)
     };
 
     #[cold]
-    fn predict_intra_staged[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, scratch: &mut [Vec<T>; 2], block: CoeffBlock<'_>, tg: BlockTarget, predict: &dyn Fn(&mut [T], usize) -> Res) -> Res => {
-        let pred = resize_intra_scratch(&mut scratch[0], tg.plane_id, tg.size.sample_count())?;
+    fn predict_intra_staged[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, scratch: &mut GeneralIntraReconScratch<T>, block: CoeffBlock<'_>, tg: BlockTarget, predict: &dyn Fn(&mut [T], usize) -> Res) -> Res => {
+        let GeneralIntraReconScratch { intra_prediction, residual, .. } = scratch;
+        let pred = resize_intra_scratch(&mut intra_prediction[0], tg.plane_id, tg.size.sample_count())?;
         predict(pred, tg.size.width())?;
-        commit_intra_prediction(be, ws, block, pred, tg)
+        commit_intra_prediction(be, ws, residual, block, pred, tg)
     };
     #[inline]
-    pub(crate) fn predict_intra_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, scratch: &mut [Vec<T>; 2], block: CoeffBlock<'_>, tg: BlockTarget, predict: impl Fn(&mut [T], usize) -> Res) -> Res =>
-        if predict_intra_in_frame(be, ws, block, tg, &predict)? { Ok(()) } else { predict_intra_staged(be, ws, scratch, block, tg, &predict) };
+    pub(crate) fn predict_intra_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, scratch: &mut GeneralIntraReconScratch<T>, block: CoeffBlock<'_>, tg: BlockTarget, predict: impl Fn(&mut [T], usize) -> Res) -> Res =>
+        if predict_intra_in_frame(be, ws, &mut scratch.residual, block, tg, &predict)? { Ok(()) } else { predict_intra_staged(be, ws, scratch, block, tg, &predict) };
 
-    pub(crate) fn commit_intra_prediction[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, block: CoeffBlock<'_>, pred: &[T], tg: BlockTarget) -> Res => {
+    pub(crate) fn commit_intra_prediction[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, residual: &mut ResidualWorkspace, block: CoeffBlock<'_>, pred: &[T], tg: BlockTarget) -> Res => {
         #[cfg(feature = "block-evidence")]
         record_pred_evidence(tg, block.eob, pred, tg.size.width());
         ws.write_rect_block_with(be, tg.plane_id, tg.x, tg.y, tg.size, pred)?;
-        add_residual_if_nonzero(be, ws, block, tg)
+        add_residual_if_nonzero(be, ws, residual, block, tg)
     };
 
     #[cfg(feature = "block-evidence")]
@@ -252,7 +255,7 @@ def_fns! {
         });
     };
 
-    pub(crate) fn reconstruct_dc_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, scratch: &mut [Vec<T>; 2], block: CoeffBlock<'_>, tg: BlockTarget, ibp_dc: bool, av: IntraEdgeAvailability) -> Res => {
+    pub(crate) fn reconstruct_dc_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, scratch: &mut GeneralIntraReconScratch<T>, block: CoeffBlock<'_>, tg: BlockTarget, ibp_dc: bool, av: IntraEdgeAvailability) -> Res => {
         if ws.with_intra_block_frame(tg.plane_id, tg.x, tg.y, tg.size, |frame| {
             #[cfg(feature = "block-evidence")]
             if !ibp_dc { observe_dc(frame, tg, av); }
@@ -263,7 +266,7 @@ def_fns! {
                 stages::surface_prediction(&sr::CurrentFrameSurface::Frame(ws), tg.plane_id, rect);
                 if block.eob == 0 { stages::skip_residual(tg.plane_id, Some(rect)); }
             }
-            return add_residual_if_nonzero(be, ws, block, tg);
+            return add_residual_if_nonzero(be, ws, &mut scratch.residual, block, tg);
         }
         let mut edges = sr::CurrentFrameIntraEdges::default();
         let (left, above) = load_edges(ws, tg, av, &mut edges)?;
@@ -280,18 +283,19 @@ def_fns! {
     };
 
     #[cold] #[inline(never)]
-    pub(crate) fn with_palette_prediction[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, scratch: &mut [Vec<T>; 2], palette: LumaPalette, map: &[u8], write: impl FnOnce(&mut CurrentFrameWorkspace<T>, &[T]) -> Res) -> Res => {
-        let pred = resize_intra_scratch(&mut scratch[0], PlaneId::Y, map.len())?;
+    pub(crate) fn with_palette_prediction[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, scratch: &mut GeneralIntraReconScratch<T>, palette: LumaPalette, map: &[u8], write: impl FnOnce(&mut CurrentFrameWorkspace<T>, &mut ResidualWorkspace, &[T]) -> Res) -> Res => {
+        let GeneralIntraReconScratch { intra_prediction, residual, .. } = scratch;
+        let pred = resize_intra_scratch(&mut intra_prediction[0], PlaneId::Y, map.len())?;
         let max_idx = sr::predict_intra_palette_into_with(be, ws.kernels(), &palette.colors(), map, pred)?;
         let idx = usize::from(max_idx);
         if idx >= palette.size() { return Err(GeneralIntraResidualError::PaletteColorIndex { color_index: idx, palette_size: palette.size() }); }
-        write(ws, pred)
+        write(ws, residual, pred)
     };
 
     #[expect(clippy::too_many_arguments)]
-    pub(crate) fn reconstruct_smooth_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, scratch: &mut [Vec<T>; 2], block: CoeffBlock<'_>, tg: BlockTarget, mode: IntraSmoothMode, (num4_above_right, num4_below_left): (usize, usize), av: IntraEdgeAvailability) -> Res => {
+    pub(crate) fn reconstruct_smooth_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, scratch: &mut GeneralIntraReconScratch<T>, block: CoeffBlock<'_>, tg: BlockTarget, mode: IntraSmoothMode, (num4_above_right, num4_below_left): (usize, usize), av: IntraEdgeAvailability) -> Res => {
         let frame_req = IntraSmoothFrameRequest { size: tg.size, mode, above: av.above, left: av.left, above_right: num4_above_right > 0, below_left: num4_below_left > 0, bit_depth: tg.bit_depth };
-        if ws.predict_intra_smooth_in_frame_with(be, tg.plane_id, tg.x, tg.y, frame_req)? { return add_residual_if_nonzero(be, ws, block, tg); }
+        if ws.predict_intra_smooth_in_frame_with(be, tg.plane_id, tg.x, tg.y, frame_req)? { return add_residual_if_nonzero(be, ws, &mut scratch.residual, block, tg); }
         let (available_left_samples, available_above_samples) = av.available_sample_limits();
         let req = SmoothIntraPredictionRequest { plane_id: tg.plane_id, x: tg.x, y: tg.y, block_size: tg.size, mode, available_left_samples, available_above_samples, num4_above_right, num4_below_left, bit_depth: tg.bit_depth };
         let edges = smooth_prediction_edges(ws, req)?;
@@ -337,7 +341,7 @@ def_fns! {
     };
 
     #[expect(clippy::too_many_arguments)]
-    pub(crate) fn reconstruct_luma_dip_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, scratch: &mut [Vec<T>; 2], block: CoeffBlock<'_>, tg: BlockTarget, dip_mode: u8, dip_transpose: bool, far: (usize, usize), av: IntraEdgeAvailability) -> Res => {
+    pub(crate) fn reconstruct_luma_dip_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, scratch: &mut GeneralIntraReconScratch<T>, block: CoeffBlock<'_>, tg: BlockTarget, dip_mode: u8, dip_transpose: bool, far: (usize, usize), av: IntraEdgeAvailability) -> Res => {
         let (wid, hgt) = (tg.size.width(), tg.size.height());
         let (mut above_buf, mut left_buf) = ([T::default(); MAX_DIP_EDGE_SAMPLES], [T::default(); MAX_DIP_EDGE_SAMPLES]);
         let (above_len, left_len) = (wid + (wid >> 2), hgt + (hgt >> 2));
@@ -349,7 +353,7 @@ def_fns! {
             sr::predict_intra_dip_rect_into_with(be, tg.bit_depth, tg.size, usize::from(dip_mode), dip_transpose, IntraDipEdges::new(&left_buf[..left], above, top_left), out, stride)?;
             Ok::<_, GeneralIntraResidualError>(true)
         })?;
-        if in_frame == Some(true) { return add_residual_if_nonzero(be, ws, block, tg); }
+        if in_frame == Some(true) { return add_residual_if_nonzero(be, ws, &mut scratch.residual, block, tg); }
         let (left, above, top_left) = dip_reference_edges(ws, (tg.x, tg.y), (wid, hgt), far, av, tg.bit_depth, &mut above_buf, &mut left_buf)?;
         predict_intra_block(be, ws, scratch, block, tg, |out, stride| sr::predict_intra_dip_rect_into_with(be, tg.bit_depth, tg.size, usize::from(dip_mode), dip_transpose, IntraDipEdges::new(left, above, top_left), out, stride).map_err(Into::into))
     };
@@ -399,7 +403,7 @@ def_fns! {
         Some((left_len, top_left))
     };
 
-    pub(crate) fn reconstruct_paeth_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, scratch: &mut [Vec<T>; 2], block: CoeffBlock<'_>, tg: BlockTarget, av: IntraEdgeAvailability) -> Res => {
+    pub(crate) fn reconstruct_paeth_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, scratch: &mut GeneralIntraReconScratch<T>, block: CoeffBlock<'_>, tg: BlockTarget, av: IntraEdgeAvailability) -> Res => {
         let mut edges = sr::CurrentFrameIntraEdges::default();
         let (left_src, above_src) = load_edges(ws, tg, av, &mut edges)?;
         let (mut above_synth, mut left_synth) = ([T::default(); 128], [T::default(); 128]);

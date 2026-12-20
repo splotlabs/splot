@@ -11,34 +11,18 @@ use super::super::cdf::block_read::row_at;
 use super::super::cdf::coeff_context::coeff_base_bob_ctx;
 use super::super::coeff_state::{
     CoeffBlockLines, CoeffLevelWords, CoeffNonzeroList, LEVEL_STRIDE, TileCoeffContextState,
-    TileCoeffStateError,
 };
-use super::ordinary_pass::CoeffOrdinaryPassError;
+use super::super::general_intra_residual::GeneralIntraResidualError;
 use super::quant_state::{
-    CoeffQuantStateAccumulator, CoeffQuantStateConfig, CoeffQuantStateWriteError,
-    NonZeroCoeffQuantState,
+    CoeffQuantStateAccumulator, CoeffQuantStateConfig, NonZeroCoeffQuantState,
 };
-use super::read_quant::{CoeffReadQuantConfig, CoeffReadQuantError, CoeffReadQuantState};
+use super::read_quant::{CoeffReadQuantConfig, CoeffReadQuantState};
 use super::transform_block::{LEVEL_WORD, entry_grid, entry_pos, grid_scan};
 use super::{COEFF_BASE_RANGE, NUM_BASE_LEVELS, NonZeroCoeffBlockStart};
 
 const FSC_MAX_LEVEL: u32 = NUM_BASE_LEVELS + COEFF_BASE_RANGE + 1;
 const POSITIVE_SHIFT: u32 = 26;
 const NEGATIVE_SHIFT: u32 = 29;
-
-error_enums! {
-    #[derive(Debug, thiserror::Error)]
-    pub enum CoeffFscBranchError {
-        #[error("coefficient FSC scan failed: {0}")]
-        Scan(#[from] CoeffOrdinaryPassError),
-        #[error("coefficient FSC state error: {0}")]
-        State(#[from] TileCoeffStateError),
-        #[error("coefficient FSC read_quant failed: {0}")]
-        ReadQuant(#[from] CoeffReadQuantError),
-        #[error("coefficient FSC quant write failed: {0}")]
-        QuantState(#[from] CoeffQuantStateWriteError),
-    }
-}
 
 pub(crate) fn decode_fsc_transform_block(
     state: &mut TileCoeffContextState,
@@ -47,16 +31,13 @@ pub(crate) fn decode_fsc_transform_block(
     start: &NonZeroCoeffBlockStart,
     lines: &CoeffBlockLines,
     quant: &mut [i32],
-) -> Result<usize, CoeffFscBranchError> {
+) -> Result<usize, GeneralIntraResidualError> {
     let seg_eob = start.coeff_count();
     let scan = grid_scan(TransformClass::TwoD, start.tx(), seg_eob)?;
     let eob = start.eob_read();
-    let bob = seg_eob.checked_sub(eob).ok_or_else(|| {
-        CoeffOrdinaryPassError::from(super::CoeffLoopContextError::FscScanWalkEobOutOfRange {
-            eob,
-            seg_eob,
-        })
-    })?;
+    let bob = seg_eob
+        .checked_sub(eob)
+        .ok_or(GeneralIntraResidualError::FscScanWalkEobOutOfRange { eob, seg_eob })?;
     let (_, _, levels, nonzero) = state.dc_lines_and_levels(0)?;
     let block = Block {
         entries: &scan[bob..],
@@ -100,7 +81,7 @@ impl Block<'_> {
         symbols: &mut SymbolDecoder<'_>,
         (levels, nonzero, nonzero_len): (&mut CoeffLevelWords, &mut CoeffNonzeroList, &mut usize),
         quant: &mut [i32],
-    ) -> Result<(usize, NonZeroCoeffQuantState), CoeffFscBranchError> {
+    ) -> Result<(usize, NonZeroCoeffQuantState), GeneralIntraResidualError> {
         let rows = cdfs.coeff_rows_mut();
         let bob_ctx = coeff_base_bob_ctx(self.bob, self.seg_eob);
         #[cfg(feature = "block-evidence")]
@@ -149,8 +130,10 @@ impl Block<'_> {
             use_tcq: false,
             lossless: false,
         });
-        let (mut end, mut level_sum) = (0, 0u32);
-        for &entry in nonzero.get(..*nonzero_len).unwrap_or_default() {
+        let nz = nonzero.get(..*nonzero_len).unwrap_or_default();
+        let mut end = entry_pos(self.entries[0]) + 1;
+        let mut level_sum = 0u32;
+        for &entry in nz {
             let grid = entry_grid(entry);
             let at = grid + LEVEL_STRIDE + 1;
             let word = levels[at];
@@ -176,6 +159,7 @@ impl Block<'_> {
             let sign = symbols.read_trusted(row_at(signs, ctx)) != 0;
             levels[at] = word | 1 << if sign { NEGATIVE_SHIFT } else { POSITIVE_SHIFT };
             let pos = entry_pos(entry);
+            end = end.max(pos + 1);
             let magnitude = if level < FSC_MAX_LEVEL {
                 level
             } else {
@@ -190,7 +174,6 @@ impl Block<'_> {
             let mag = magnitude as i32;
             if let Some(slot) = quant.get_mut(pos) {
                 *slot = if sign { -mag } else { mag };
-                end = end.max(pos + 1);
             }
         }
         Ok((

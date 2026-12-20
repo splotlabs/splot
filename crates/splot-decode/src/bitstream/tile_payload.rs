@@ -105,13 +105,6 @@ pub use cdf::{
     FrameCdfSubset, MvCdfSelector, PB_MV_PRECISION_CDF_ROW_LEN, TileCdfError, TileCdfPolicyInput,
     TileCdfSelector, TileCdfSubset, TileCdfWorkUnitBoundary, tile_cdf_save_policy,
 };
-#[cfg(test)]
-pub(crate) use coeff_loop::{
-    CoeffLoopContextError, CoeffQuantPassError,
-    ordinary_pass::{CoeffOrdinaryBranchError, CoeffOrdinaryPassError},
-    quant_state::CoeffQuantStateWriteError,
-    read_quant::CoeffReadQuantError,
-};
 pub(crate) use coeff_loop::{CoeffParseErrorClass, classify_coeff_parse_error};
 pub use coeff_state::{CoeffContextReset, TileCoeffContextState, TileCoeffStateError};
 #[cfg(test)]
@@ -122,14 +115,16 @@ pub(crate) use general_intra_block::{
     decode_general_intra_block_modes_with_fsc_context, decode_general_intra_chroma_block_mode,
     read_lossless_luma_tx_size, read_lossless_tx_size,
 };
+#[cfg(feature = "block-evidence")]
+pub(crate) use general_intra_residual::FrameQmSegmentScope;
 #[cfg(not(feature = "block-evidence"))]
 pub(crate) use general_intra_residual::decode_general_intra_plane_coeffs;
 #[cfg(feature = "block-evidence")]
 pub(crate) use general_intra_residual::decode_general_intra_plane_coeffs_observed as decode_general_intra_plane_coeffs;
 pub(crate) use general_intra_residual::{
-    BlockTarget, FrameQmScope, FrameQmSegmentScope, FrameQuantizerDeltasScope,
-    FrameQuantizerSnapshot, FrameUserQmLevel, FrameUserQmLevels, FrameUserQmScope,
-    LumaTransformPartitionContext, PlaneCoeffBlock, add_cctx_pair_residual_in_place_with,
+    BlockTarget, FrameQmScope, FrameQuantizerDeltasScope, FrameQuantizerSnapshot, FrameUserQmLevel,
+    FrameUserQmLevels, FrameUserQmScope, LumaTransformPartitionContext, PlaneCoeffBlock,
+    QuantizerContext, ResidualScratch, add_cctx_pair_residual_in_place_with,
     add_coeff_block_residual_with, coeff_block_site, is_cctx_geometry_allowed,
     read_intra_luma_tx_partition, read_luma_tx_partition_type, with_residual_scratch,
 };

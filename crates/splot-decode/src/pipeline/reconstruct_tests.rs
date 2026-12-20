@@ -40,8 +40,9 @@ fn inter_sec_tx_secondary_mrl_and_fail_atomic_edge_errors() {
     };
     let run = |b: CoeffBlock<'_>| {
         let mut ws = make_ws(64, 16, |_, _| 42);
+        let mut residual = ResidualWorkspace::default();
         let target = BlockTarget { qindex: 215, use_tcq: true, use_ddt: true, ..target_8(PlaneId::Y, (0, 0), (6, 4)) };
-        crate::test_support::with_auto_backend!(be => add_residual_if_nonzero(be, &mut ws, b, target))
+        crate::test_support::with_auto_backend!(be => add_residual_if_nonzero(be, &mut ws, &mut residual, b, target))
             .map(|()| ws.reconstructed_sample(PlaneId::Y, 0, 0).unwrap())
     };
     assert_eq!(run(block.view(&quant)).unwrap(), 40);
@@ -49,12 +50,14 @@ fn inter_sec_tx_secondary_mrl_and_fail_atomic_edge_errors() {
     missing.tool = TransformTool::None;
     assert_ne!(run(missing.view(&quant)).unwrap(), 40);
 
-    let mut sc = [Vec::new(), Vec::new()];
+    let mut sc_vecs = [Vec::<u8>::new(), Vec::new()];
     for (lw, lh, expected, calls) in [(2, 2, 76, 1), (2, 3, 113, 2), (3, 2, 113, 2)] {
         let (size, mut n) = (IntraRectBlockSize::new(lw, lh).unwrap(), 0);
-        let pred = crate::test_support::with_auto_backend!(b => super::build_mrl_luma_prediction(b, &mut sc, size, |sec, out| { n += 1; out.fill(if sec { 150 } else { 76 }); Ok(()) })).unwrap();
+        let pred = crate::test_support::with_auto_backend!(b => super::build_mrl_luma_prediction(b, &mut sc_vecs, size, |sec, out| { n += 1; out.fill(if sec { 150 } else { 76 }); Ok(()) })).unwrap();
         assert!(n == calls && pred.iter().all(|&s| s == expected));
     }
+
+    let mut sc = GeneralIntraReconScratch::default();
 
     let mut ws = make_ws(16, 16, |_, _| 37);
     let (before_y, before_u) = (ws.samples(PlaneId::Y).unwrap().to_vec(), ws.samples(PlaneId::U).unwrap().to_vec());
@@ -76,7 +79,7 @@ fn inter_sec_tx_secondary_mrl_and_fail_atomic_edge_errors() {
 
 #[test]
 fn fallbacks_ibp_cardinal_mrl_right_edge_and_all_modes() {
-    let (b, blk, mut sc) = (test_backend(), zero_block(), [Vec::new(), Vec::new()]);
+    let (b, blk, mut sc) = (test_backend(), zero_block(), GeneralIntraReconScratch::default());
     let (none, both) = (IntraEdgeAvailability::new(false, false), IntraEdgeAvailability::new(true, true));
     for (ang, above, exp) in [(45, true, 127u8), (203, false, 129)] {
         let mut ws = make_ws(16, 16, |_, _| 0);

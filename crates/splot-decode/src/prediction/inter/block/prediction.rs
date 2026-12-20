@@ -50,20 +50,20 @@ impl InterPlacement {
 }
 
 inter_fns! {
-    #[expect(clippy::too_many_arguments)] pub fn reconstruct_placed_inter_block[T: ReconSample](backend: splot_core::simd::SimdBackend, interintra_scratch: &mut super::interintra::InterIntraScratch<T>, workspace: &mut CurrentFrameWorkspace<T>, placed: &PlacedInterBlock, block_decoded: &TileBlockDecodedState, lists: super::super::BlockLists<'_, T>, reference: &InterReferenceState<T>, bit_depth: BitDepth, enable_ibp: bool, tile_offset: ByteOffset) -> Result<()> => reconstruct_placed_inter_ref(backend, interintra_scratch, workspace, placed.as_ref(), block_decoded, lists, reference, bit_depth, enable_ibp, tile_offset);
+    #[expect(clippy::too_many_arguments)] pub fn reconstruct_placed_inter_block[T: ReconSample](backend: splot_core::simd::SimdBackend, interintra_scratch: &mut super::interintra::InterIntraScratch<T>, workspace: &mut CurrentFrameWorkspace<T>, placed: &PlacedInterBlock, block_decoded: &TileBlockDecodedState, lists: super::super::BlockLists<'_, T>, reference: &InterReferenceState<T>, bit_depth: BitDepth, enable_ibp: bool, tile_offset: ByteOffset) -> Result<()> => super::super::mc::with_mc_scratch(|mc| reconstruct_placed_inter_ref(backend, interintra_scratch, workspace, placed.as_ref(), block_decoded, lists, reference, bit_depth, enable_ibp, tile_offset, mc));
 
     #[cold] #[inline(never)] #[expect(clippy::too_many_arguments)]
     pub(super) fn reconstruct_placed_inter_ref[T: ReconSample](
         backend: splot_core::simd::SimdBackend, interintra_scratch: &mut super::interintra::InterIntraScratch<T>,
         workspace: &mut CurrentFrameWorkspace<T>, placed: PlacedInterRef<'_>, block_decoded: &TileBlockDecodedState,
         lists: super::super::BlockLists<'_, T>, reference: &InterReferenceState<T>, bit_depth: BitDepth,
-        enable_ibp: bool, tile_offset: ByteOffset,
+        enable_ibp: bool, tile_offset: ByteOffset, mc: &mut super::super::mc::McScratch,
     ) -> Result<()> => {
         if let Some(prediction) = placed.block.interintra {
             super::predict_interintra_planes(backend, interintra_scratch, workspace, placed.geom, block_decoded, prediction.mode(), enable_ibp, bit_depth)?;
         }
         let held = super::super::hold_inter_block_references(lists, reference, placed)?;
-        held.predict_into(backend, &mut CurrentFrameSurface::Frame(workspace), placed, tile_offset)?;
+        held.predict_into(backend, &mut CurrentFrameSurface::Frame(workspace), placed, tile_offset, mc)?;
         if placed.block.bawp.enabled {
             super::super::bawp::apply_bawp(backend, workspace, held.reference0_samples(), placed.geom, placed.block.bawp, placed.block.mv, tile_offset)?;
         }
@@ -78,14 +78,14 @@ inter_fns! {
         Ok(())
     };
 
-    pub fn reconstruct_pure_inter_block_u16(backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, u16>, placed: &PlacedInterBlock, lists: super::super::BlockLists<'_, u16>, reference: &InterReferenceState<u16>) -> Result<()> => reconstruct_pure_inter_block(backend, sink, placed.as_ref(), lists, reference, ByteOffset::new(0));
+    pub fn reconstruct_pure_inter_block_u16(backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, u16>, placed: &PlacedInterBlock, lists: super::super::BlockLists<'_, u16>, reference: &InterReferenceState<u16>) -> Result<()> => super::super::mc::with_mc_scratch(|mc| reconstruct_pure_inter_block(backend, sink, placed.as_ref(), lists, reference, ByteOffset::new(0), mc));
     #[inline]
     pub(super) fn reconstruct_pure_inter_block[T: ReconSample](
         backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, placed: PlacedInterRef<'_>,
-        lists: super::super::BlockLists<'_, T>, reference: &InterReferenceState<T>, tile_offset: ByteOffset,
+        lists: super::super::BlockLists<'_, T>, reference: &InterReferenceState<T>, tile_offset: ByteOffset, mc: &mut super::super::mc::McScratch,
     ) -> Result<()> => {
         let held = super::super::hold_inter_block_references(lists, reference, placed)?;
-        held.predict_into(backend, sink, placed, tile_offset)?;
+        held.predict_into(backend, sink, placed, tile_offset, mc)?;
         #[cfg(feature = "block-evidence")]
         crate::block_evidence::stages::prediction(|selection| {
             observe_translation(selection, held.reference0_samples(), sink.info().pixel_format(), placed, lists.0, tile_offset);

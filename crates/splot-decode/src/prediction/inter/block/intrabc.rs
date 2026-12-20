@@ -7,14 +7,16 @@ use splot_recon::{
     BitDepth, CurrentFrameSurface, CurrentFrameWorkspace, PlaneId, PlaneRect, ReconSample,
 };
 
-use crate::bitstream::tile_payload::{DecodeBlockFrontier, FrameQmSegmentScope};
+use crate::Result;
+use crate::bitstream::tile_payload::DecodeBlockFrontier;
 use crate::filters::wienerns_lr::intrabc_records::{
     IntrabcBlockGeometry, IntrabcInfo, IntrabcPredictionGeometry,
     derive_intrabc_luma_prediction_geometry,
 };
 use crate::prediction::inter::mv_scaling::{PlaneScaling, derive_plane_scaling};
-use crate::prediction::inter::{InterResidual, InterResidualBlock, MotionVector, mc};
-use crate::{Result, prediction::inter::add_inter_residual_to_workspace};
+use crate::prediction::inter::{
+    InterResidual, InterResidualBlock, MotionVector, add_inter_residual_to_workspace_with, mc,
+};
 
 inter_structs! {
     pub struct IntrabcReconPrediction { luma_target: CopyRect, luma_source: IntrabcLumaSource, chroma: Option<IntrabcChromaPrediction>, morph_mv: Option<MotionVector>, morph_avail: (bool, bool) }
@@ -82,22 +84,27 @@ impl IntrabcReconPrediction {
 impl IntrabcReconCommand {
     inter_fns! {
         pub fn new(prediction: IntrabcReconPrediction, residual: Option<InterResidual>, segment_id: u8, qindex: u32, luma_use_tcq: bool, bit_depth: BitDepth) -> Self => Self { prediction, residual, segment_id, qindex, luma_use_tcq, bit_depth };
-        pub fn predict_u16(&self, backend: splot_core::simd::SimdBackend, workspace: &mut CurrentFrameWorkspace<u16>) -> Result<()> => self.reconstruct(backend, &[], &[], workspace);
-        pub fn reconstruct[T: ReconSample](&self, backend: splot_core::simd::SimdBackend, residual_blocks: &[InterResidualBlock], residual_coeffs: &[i32], workspace: &mut CurrentFrameWorkspace<T>) -> Result<()> => {
+        pub fn predict_u16(&self, backend: splot_core::simd::SimdBackend, workspace: &mut CurrentFrameWorkspace<u16>) -> Result<()> => {
+            let mut res_ws = crate::pipeline::general_intra::ResidualWorkspace::default();
+            res_ws.quantizer.refresh_from_tls();
+            mc::with_mc_scratch(|mc_sc| self.reconstruct(backend, &[], &[], workspace, mc_sc, &mut res_ws))
+        };
+        pub(super) fn reconstruct[T: ReconSample](&self, backend: splot_core::simd::SimdBackend, residual_blocks: &[InterResidualBlock], residual_coeffs: &[i32], workspace: &mut CurrentFrameWorkspace<T>, mc_scratch: &mut mc::McScratch, res_ws: &mut crate::pipeline::general_intra::ResidualWorkspace) -> Result<()> => {
             let p = &self.prediction;
             let target = p.luma_target.rect()?;
             match p.luma_source {
-                IntrabcLumaSource::Subpel(scaling) => mc::intrabc_predict_subpel_plane_into(backend, workspace, PlaneId::Y, target, scaling)?,
+                IntrabcLumaSource::Subpel(scaling) => mc::intrabc_predict_subpel_plane_into(backend, workspace, PlaneId::Y, target, scaling, mc_scratch)?,
                 IntrabcLumaSource::Copy(source) => mc::intrabc_copy_plane_into(workspace, PlaneId::Y, source.rect()?, target)?,
             }
             if let Some(mv) = p.morph_mv { crate::prediction::inter::bawp::apply_intrabc_morph_pred(backend, workspace, target, p.morph_avail, mv)?; }
             if let Some(chroma) = p.chroma {
                 let target = chroma.target.rect()?;
-                for plane in [PlaneId::U, PlaneId::V] { mc::intrabc_predict_subpel_plane_into(backend, workspace, plane, target, chroma.scaling)?; }
+                for plane in [PlaneId::U, PlaneId::V] { mc::intrabc_predict_subpel_plane_into(backend, workspace, plane, target, chroma.scaling, mc_scratch)?; }
             }
             if let Some(residual) = self.residual.as_ref() {
-                let _segment_scope = FrameQmSegmentScope::install(usize::from(self.segment_id));
-                add_inter_residual_to_workspace(backend, &mut CurrentFrameSurface::Frame(workspace), residual, residual_blocks, residual_coeffs, self.qindex, self.luma_use_tcq, false, self.bit_depth)?;
+                let (res_scratch, quantizer) = res_ws.split_mut();
+                quantizer.set_segment(usize::from(self.segment_id));
+                add_inter_residual_to_workspace_with(backend, &mut CurrentFrameSurface::Frame(workspace), res_scratch, quantizer, residual, residual_blocks, residual_coeffs, self.qindex, self.luma_use_tcq, false, self.bit_depth)?;
             }
             Ok(())
         };

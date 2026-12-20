@@ -10,16 +10,18 @@ use splot_recon::{
     inverse_transform_2d_outer_with_scratch_and_backend, reconstruct_add_residual_with,
 };
 
-use super::reconstruct::{ReconstructBlockSetup, check_dense_len, reconstruct_block_setup};
-use super::{CoeffBlock, GeneralIntraResidualError, with_residual_scratch};
+use super::reconstruct::{ReconstructBlockSetup, check_dense_len, reconstruct_block_setup_with};
+use super::{CoeffBlock, GeneralIntraResidualError, QuantizerContext, with_residual_scratch};
 
 fn setup_cctx_pair(
+    quantizer: &mut QuantizerContext,
     [u_blk, v_blk]: [CoeffBlock<'_>; 2],
     (lw, lh): (u32, u32),
     (qindex, use_ddt, bit_depth): (u32, bool, BitDepth),
 ) -> [ReconstructBlockSetup; 2] {
     [(PlaneId::U, u_blk), (PlaneId::V, v_blk)].map(|(plane, blk)| {
-        reconstruct_block_setup(
+        reconstruct_block_setup_with(
+            quantizer,
             (qindex, plane, bit_depth),
             (lw, lh, u_blk.plane_tx_type()),
             (blk.use_tcq(), use_ddt, blk.lossless(), None),
@@ -39,9 +41,10 @@ pub fn reconstruct_cctx_pair_with<T: ReconSample>(
     use_ddt: bool,
     bd: BitDepth,
 ) -> Result<[Vec<T>; 2], GeneralIntraResidualError> {
-    let setups = setup_cctx_pair(blocks, log2_size, (qindex, use_ddt, bd));
     let mut outs = preds.map(|pred| vec![T::default(); pred.len()]);
+    let mut quantizer = super::QuantizerContext::from_tls();
     with_residual_scratch(|sc| {
+        let setups = setup_cctx_pair(&mut quantizer, blocks, log2_size, (qindex, use_ddt, bd));
         let dequants = dequantize_cctx_pair(
             backend,
             blocks,
@@ -74,6 +77,7 @@ pub(crate) fn add_cctx_pair_residual_in_place_with<T: ReconSample>(
     backend: SimdBackend,
     surface: &mut CurrentFrameSurface<'_, '_, T>,
     sc: &mut super::ResidualScratch,
+    quantizer: &mut super::QuantizerContext,
     blocks: [CoeffBlock<'_>; 2],
     (x, y, size): (usize, usize, IntraRectBlockSize),
     qindex: u32,
@@ -82,6 +86,7 @@ pub(crate) fn add_cctx_pair_residual_in_place_with<T: ReconSample>(
     bd: BitDepth,
 ) -> Result<(), GeneralIntraResidualError> {
     let setups = setup_cctx_pair(
+        quantizer,
         blocks,
         (size.log2_width().into(), size.log2_height().into()),
         (qindex, use_ddt, bd),
@@ -174,8 +179,10 @@ mod tests {
     #[test]
     fn cctx_pair_rotates_and_validates_blocks() {
         let quant = [3, -7, 5, 2, -2, 5, 11, 9, 1];
+        let mut q = super::QuantizerContext::from_tls();
         let setups = [PlaneId::U, PlaneId::V].map(|plane| {
-            reconstruct_block_setup(
+            reconstruct_block_setup_with(
+                &mut q,
                 (99, plane, BitDepth::Eight),
                 (3, 3, DCT_DCT),
                 (false, false, false, None),

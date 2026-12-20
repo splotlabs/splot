@@ -144,21 +144,19 @@ impl<T: ReconSample> TileRecon<T> {
             if ready.rows.len() != batch.range.len() || batch.bounds.get().is_none() { return Err(invalid_inter_tile_scheduling_state()); }
             let context = self.params.context(&self.sequence, &self.core, &self.reference, self.ref_frame_idx.as_slice());
             self.workers.with_scratch(worker, |scratch| {
-                let _quantizer_scopes = self.quantizer.install_frame();
-                scratch.with_installed(|scratch| {
-                    for row in &mut ready.rows {
-                        if commit.next() == index { break; }
-                        if row.row.slots.is_empty() { continue; }
-                        let Some(sb) = row.row.superblock.as_ref() else { continue; };
-                        let rect = superblock_luma_rect(self.bounds, sb.origin, self.params.sb_h4)?;
-                        row.surface = self.workers.take_surface(self.info, self.kernels, rect).ok();
-                        let tile = self.geometry.tiles.get(row.row.tile).ok_or_else(invalid_inter_tile_scheduling_state)?;
-                        let start = ready.temporal.len();
-                        precompute_recon_row(backend, row, tile.tile_offset, (scratch, &mut ready.temporal), &self.prepass_block_decoded, &self.temporal, &context);
-                        row.temporal = start..ready.temporal.len();
-                    }
-                    Ok::<_, crate::DecodeError>(())
-                })
+                scratch.general_intra_mut().residual.quantizer.install_snapshot(&self.quantizer);
+                for row in &mut ready.rows {
+                    if commit.next() == index { break; }
+                    if row.row.slots.is_empty() { continue; }
+                    let Some(sb) = row.row.superblock.as_ref() else { continue; };
+                    let rect = superblock_luma_rect(self.bounds, sb.origin, self.params.sb_h4)?;
+                    row.surface = self.workers.take_surface(self.info, self.kernels, rect).ok();
+                    let tile = self.geometry.tiles.get(row.row.tile).ok_or_else(invalid_inter_tile_scheduling_state)?;
+                    let start = ready.temporal.len();
+                    precompute_recon_row(backend, row, tile.tile_offset, (scratch, &mut ready.temporal), &self.prepass_block_decoded, &self.temporal, &context);
+                    row.temporal = start..ready.temporal.len();
+                }
+                Ok::<_, crate::DecodeError>(())
             })??;
             let mut rows = batch.rows.lock();
             if !parse_progress.is_failed() { *rows = ready; }
@@ -169,38 +167,35 @@ impl<T: ReconSample> TileRecon<T> {
             let mut batch = core::mem::take(&mut *slot.rows.lock());
             if batch.rows.len() != slot.range.len() || slot.range.start != commit.next { return Err(invalid_inter_tile_scheduling_state()); }
             let context = self.params.context(&self.sequence, &self.core, &self.reference, self.ref_frame_idx.as_slice());
-            let _quantizer_scopes = self.quantizer.install_frame();
-            commit.ordered.with_installed(|scratch| -> Result<()> {
-                let trailing_unit = self.unit_count - 1;
-                for mut ready in batch.rows.drain(..) {
-                    let tile = self.geometry.tiles.get(ready.row.tile).ok_or_else(invalid_inter_tile_scheduling_state)?;
-                    if commit.block_decoded_tile != Some(ready.row.tile) {
-                        super::reset_tile_block_decoded(&mut commit.block_decoded, self.sequence.general.chroma_format_idc, &self.params, tile.mi_cols.end, tile.mi_rows.end)?;
-                        commit.block_decoded_tile = Some(ready.row.tile);
-                    }
-                    let motion_owed = self.params.record_motion && ready.surface.is_none();
-                    if let Some(surface) = ready.surface.take() {
-                        if ready.surface_written {
-                            let ws = commit.workspace.as_mut().ok_or_else(invalid_inter_tile_scheduling_state)?;
-                            surface.publish_into(ws)?;
-                        }
-                        self.workers.give_surface(surface);
-                    }
-                    let shared = context.recon(tile.tile_offset, &self.temporal);
-                    let row = &mut ready.row;
-                    let start = batch.temporal.len();
-                    pixel_commit::replay_recon_row(
-                        backend, row, &[], &mut batch.temporal, &mut commit.next, &mut commit.decoded_any, motion_owed,
-                        scratch, commit.workspace.as_mut(), &mut commit.block_decoded, &shared,
-                    )?;
-                    if row.ordinal < trailing_unit {
-                        let blocks = batch.temporal.get(if motion_owed { start..batch.temporal.len() } else { ready.temporal }).ok_or_else(invalid_inter_tile_scheduling_state)?;
-                        self.motion.commit_ordered_unit(row.ordinal, trailing_unit, self.units_per_row, blocks)?;
-                    }
-                    parse_progress.return_row_buffers(ready.row);
+            commit.ordered.general_intra_mut().residual.quantizer.install_snapshot(&self.quantizer);
+            let trailing_unit = self.unit_count - 1;
+            for mut ready in batch.rows.drain(..) {
+                let tile = self.geometry.tiles.get(ready.row.tile).ok_or_else(invalid_inter_tile_scheduling_state)?;
+                if commit.block_decoded_tile != Some(ready.row.tile) {
+                    super::reset_tile_block_decoded(&mut commit.block_decoded, self.sequence.general.chroma_format_idc, &self.params, tile.mi_cols.end, tile.mi_rows.end)?;
+                    commit.block_decoded_tile = Some(ready.row.tile);
                 }
-                Ok(())
-            })?;
+                let motion_owed = self.params.record_motion && ready.surface.is_none();
+                if let Some(surface) = ready.surface.take() {
+                    if ready.surface_written {
+                        let ws = commit.workspace.as_mut().ok_or_else(invalid_inter_tile_scheduling_state)?;
+                        surface.publish_into(ws)?;
+                    }
+                    self.workers.give_surface(surface);
+                }
+                let shared = context.recon(tile.tile_offset, &self.temporal);
+                let row = &mut ready.row;
+                let start = batch.temporal.len();
+                pixel_commit::replay_recon_row(
+                    backend, row, &[], &mut batch.temporal, &mut commit.next, &mut commit.decoded_any, motion_owed,
+                    &mut commit.ordered, commit.workspace.as_mut(), &mut commit.block_decoded, &shared,
+                )?;
+                if row.ordinal < trailing_unit {
+                    let blocks = batch.temporal.get(if motion_owed { start..batch.temporal.len() } else { ready.temporal }).ok_or_else(invalid_inter_tile_scheduling_state)?;
+                    self.motion.commit_ordered_unit(row.ordinal, trailing_unit, self.units_per_row, blocks)?;
+                }
+                parse_progress.return_row_buffers(ready.row);
+            }
             batch.temporal.clear();
             *slot.rows.lock() = batch;
             if commit.next == self.unit_count && !commit.decoded_any { return Err(no_decoded_block_error()); }

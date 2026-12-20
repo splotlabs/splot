@@ -26,7 +26,7 @@ use super::resolve::{
 };
 use super::tip::{self, TipReconstructScratch};
 use crate::Result;
-use crate::bitstream::tile_payload::{FrameQmSegmentScope, TileBlockDecodedState};
+use crate::bitstream::tile_payload::TileBlockDecodedState;
 #[cfg(feature = "block-evidence")]
 use crate::block_evidence::{
     BlockCompoundBlend, BlockEvidenceTree, BlockInterMode, BlockInterMotion, BlockInterPrediction,
@@ -219,13 +219,8 @@ impl<'a> InterReconCommand<'a> {
 
 impl<T: ReconSample> InterReconScratch<T> {
     inter_fns! {
-        pub(super) fn with_installed[R](&mut self, f: impl FnOnce(&mut InterReconScratch<T>) -> R) -> R => {
-            let mut mc = core::mem::take(&mut self.mc);
-            let result = mc.with_installed(|| f(self));
-            self.mc = mc;
-            result
-        };
         pub(super) fn general_intra_mut(&mut self) -> &mut crate::pipeline::general_intra::GeneralIntraReconScratch<T> => &mut self.general_intra;
+        pub(super) fn intrabc_mut(&mut self) -> (&mut super::super::mc::McScratch, &mut crate::pipeline::general_intra::ResidualWorkspace) => (&mut self.mc, &mut self.general_intra.residual);
         /// Without a decoded-block map the prepass needs only the motion records.
         pub(super) fn predict(
             &mut self, backend: splot_core::simd::SimdBackend, command: &InterReconCommand<'_>,
@@ -234,7 +229,7 @@ impl<T: ReconSample> InterReconScratch<T> {
         ) -> Result<()> => {
             if command.is_tip() {
                 let frame = shared.tip(sink.info())?;
-                return tip::predict_block(backend, &mut self.tip, sink, records, block_decoded.is_some(), (command.placed.geom, command.placed.block.mv), frame, shared.temporal_context, frame.row_references((shared.ref_frame_idx, &shared.held), shared.reference)?, shared.tile_offset);
+                return tip::predict_block(backend, &mut self.tip, sink, records, block_decoded.is_some(), (command.placed.geom, command.placed.block.mv), frame, shared.temporal_context, frame.row_references((shared.ref_frame_idx, &shared.held), shared.reference)?, shared.tile_offset, &mut self.mc);
             }
             if let Some(flags) = command.refined() {
                 return super::prediction::predict_refined_inter_block(
@@ -249,8 +244,8 @@ impl<T: ReconSample> InterReconScratch<T> {
             let lists = (shared.ref_frame_idx, &shared.held);
             match &mut *sink {
                 CurrentFrameSurface::Frame(ws) if command.placed.block.reads_current_frame() =>
-                    super::prediction::reconstruct_placed_inter_ref(backend, &mut self.interintra, ws, command.placed, block_decoded, lists, shared.reference, shared.bit_depth, super::sequence_enables_ibp(shared.sequence), shared.tile_offset),
-                surface => super::prediction::reconstruct_pure_inter_block(backend, surface, command.placed, lists, shared.reference, shared.tile_offset),
+                    super::prediction::reconstruct_placed_inter_ref(backend, &mut self.interintra, ws, command.placed, block_decoded, lists, shared.reference, shared.bit_depth, super::sequence_enables_ibp(shared.sequence), shared.tile_offset, &mut self.mc),
+                surface => super::prediction::reconstruct_pure_inter_block(backend, surface, command.placed, lists, shared.reference, shared.tile_offset, &mut self.mc),
             }
         };
         #[expect(clippy::too_many_arguments)]
@@ -264,8 +259,9 @@ impl<T: ReconSample> InterReconScratch<T> {
             #[cfg(feature = "block-evidence")]
             if !command.is_tip() { super::prediction::capture_inter_prediction(sink, command.placed); }
             let Some(residual) = command.placed.block.residual.as_ref() else { return Ok(()); };
-            let _segment_scope = FrameQmSegmentScope::install(usize::from(command.segment_id));
-            super::super::add_inter_residual_to_workspace(backend, sink, residual, residual_blocks, residual_coeffs, command.qindex, shared.luma_use_tcq, shared.residual_use_ddt, shared.bit_depth)
+            let (res_scratch, quantizer) = self.general_intra.residual.split_mut();
+            quantizer.set_segment(usize::from(command.segment_id));
+            super::super::add_inter_residual_to_workspace_with(backend, sink, res_scratch, quantizer, residual, residual_blocks, residual_coeffs, command.qindex, shared.luma_use_tcq, shared.residual_use_ddt, shared.bit_depth)
         };
     }
 }

@@ -28,12 +28,29 @@ const MI_SIZE: usize = 4;
 const ANGLE_STEP: i32 = 3;
 pub(crate) const MRL_INDEX_TO_DELTA: [i32; 4] = [0, 1, -1, 0];
 
+#[derive(Default)]
+pub(crate) struct ResidualWorkspace {
+    pub(crate) scratch: Option<Box<tp::ResidualScratch>>,
+    pub(crate) quantizer: tp::QuantizerContext,
+}
+
+impl ResidualWorkspace {
+    #[inline]
+    pub(crate) fn split_mut(&mut self) -> (&mut tp::ResidualScratch, &mut tp::QuantizerContext) {
+        (
+            self.scratch.get_or_insert_with(tp::ResidualScratch::boxed),
+            &mut self.quantizer,
+        )
+    }
+}
+
 gen_structs! {
     /// Reusable scratch buffers for general intra block reconstruction.
     #[derive(Default)]
     pub struct GeneralIntraReconScratch[T: ReconSample] {
         pub(crate) intra_prediction: [Vec<T>; 2], pub(crate) cfl_luma_ac: Vec<i16>,
         pub(crate) cfl_prediction: Vec<T>, pub(crate) mhccp_chroma: [Vec<u16>; 2],
+        pub(crate) residual: ResidualWorkspace,
     }
 }
 
@@ -70,7 +87,8 @@ impl GeneralIntraReconCommand {
 
         #[expect(clippy::too_many_arguments)]
         pub(crate) fn reconstruct[T: ReconSample](&self, be: splot_core::simd::SimdBackend, arena: &ResidualPlaneArena, coeffs_arena: &[i32], scratch: &mut GeneralIntraReconScratch<T>, ws: &mut CurrentFrameWorkspace<T>, block_decoded: &mut tp::TileBlockDecodedState, tile_offset: ByteOffset) -> Result<()> => {
-            let _qm_seg = tp::FrameQmSegmentScope::install(usize::from(self.segment_id));
+            if !scratch.residual.quantizer.is_frame_bound() { scratch.residual.quantizer.refresh_unbound(); }
+            scratch.residual.quantizer.set_segment(usize::from(self.segment_id));
             let step = ReconStep { backend: be, frame: arena.frame, scratch, workspace: ws, qindex: self.qindex, intra_edge: self.intra_edge, luma_context: self.luma_transform_type_context };
             arena.reconstruct(self.planes(), step, block_decoded, coeffs_arena)
                 .map_err(|err| general_intra_residual_error(err, tile_offset))
@@ -293,9 +311,8 @@ def_fns! {
         use GeneralIntraResidualError as E;
         match err {
             E::CoeffSpanOutOfRange => Hse::InvalidInterResidualReconstruction.into(),
-            err @ (E::NonZeroStart { .. } | E::StagedNonZeroPass { .. } | E::StagedFscPass { .. }) => general_intra_coeff_error(&err, off, GENERAL_INTRA_RESIDUAL_SPEC_SECTION),
-            err @ E::TransformTypeRead { .. } => general_intra_coeff_error(&err, off, "5.20.8.2"),
-            err @ (E::TransformPartitionRead { .. } | E::TransformPartitionGeometry { .. }) => general_intra_coeff_error(&err, off, "5.20.6.3"),
+            E::TransformTypeRead { .. } => general_intra_coeff_error(&err, off, "5.20.8.2"),
+            E::TransformPartitionRead { .. } | E::TransformPartitionGeometry { .. } => general_intra_coeff_error(&err, off, "5.20.6.3"),
             E::InvalidTransformPartitionDimensions { .. } => malformed_tile_payload(off, "6.19.6.3", err),
             E::CoeffContextState { source: TileCoeffStateError::Allocation(_) } => ws_alloc_err(PlaneId::Y, "general-intra coefficient context state"),
             E::CoeffContextState { .. } => Hse::InvalidGeneralIntraCoefficientContextState.into(),
@@ -307,10 +324,11 @@ def_fns! {
             E::Reconstruct { source: err @ splot_recon::ReconError::WorkspaceAllocationFailed { .. } } => err.into(),
             E::InvalidReconstructionState { .. } | E::QuantLength { .. } | E::PredictionLength { .. } | E::Reconstruct { .. } => Hse::InvalidGeneralIntraReconstructionState.into(),
             E::InvalidDirectionalEdgeState => Hse::InvalidGeneralIntraDirectionalEdgeState.into(),
+            _ => general_intra_coeff_error(&err, off, GENERAL_INTRA_RESIDUAL_SPEC_SECTION),
         }
     };
 
-    fn general_intra_coeff_error(err: &(dyn std::error::Error + 'static), off: ByteOffset, spec: &'static str) -> DecodeError => match classify_coeff_parse_error(err, spec) {
+    fn general_intra_coeff_error(err: &GeneralIntraResidualError, off: ByteOffset, spec: &'static str) -> DecodeError => match classify_coeff_parse_error(err, spec) {
         CoeffParseErrorClass::Allocation => ws_alloc_err(PlaneId::Y, "general-intra coefficient parse state"),
         CoeffParseErrorClass::Malformed { spec_section } => malformed_tile_payload(off, spec_section, err),
         CoeffParseErrorClass::EntropyState => Hse::InvalidGeneralIntraCoefficientEntropyState.into(),

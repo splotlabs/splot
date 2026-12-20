@@ -55,7 +55,7 @@ inter_structs! {
         work: parking_lot::Mutex<TipOutputBand>,
     }
     #[derive(Debug, Default)]
-    struct TipOutputBand { scratch: TipReconstructScratch, records: Vec<TemporalMotionBlock> }
+    struct TipOutputBand { scratch: TipReconstructScratch, records: Vec<TemporalMotionBlock>, mc: mc::McScratch }
     /// The frame-constant § 7.13.3.2 settings every TIP block of a frame shares.
     #[derive(Clone, Copy, Debug)]
     pub struct TipFramePlan {
@@ -307,7 +307,7 @@ impl<T: ReconSample> TipOutputStages<T> {
                 let cols = self.band_w.min(width - band_x);
                 geom.luma[0] = band_x as u32; geom.luma[2] = cols as u32;
                 geom.chroma_luma[0] = band_x as u32; geom.chroma_luma[2] = cols as u32;
-                predict_block(backend, &mut band.scratch, sink, Some(&mut band.records), true, (geom, self.mv), &frame, &self.temporal, planes.each_ref(), self.offset)?;
+                predict_block(backend, &mut band.scratch, sink, Some(&mut band.records), true, (geom, self.mv), &frame, &self.temporal, planes.each_ref(), self.offset, &mut band.mc)?;
             }
             Ok(())
         };
@@ -407,14 +407,14 @@ inter_fns! {
         }
         Ok(())
     };
-    #[expect(clippy::too_many_arguments)] pub fn predict_block_u16(backend: splot_core::simd::SimdBackend, scratch: &mut TipReconstructScratch, sink: &mut CurrentFrameSurface<'_, '_, u16>, records: &mut Vec<TemporalMotionBlock>, predict: bool, placed: &PlacedInterBlock, frame: &TipFramePlan, temporal: &TemporalMvContext, references: [ReferenceSamples<'_, u16>; 2]) -> Result<()> => predict_block(backend, scratch, sink, Some(records), predict, (placed.geom(), placed.block.mv), frame, temporal, references, ByteOffset::new(0));
+    #[expect(clippy::too_many_arguments)] pub fn predict_block_u16(backend: splot_core::simd::SimdBackend, scratch: &mut TipReconstructScratch, sink: &mut CurrentFrameSurface<'_, '_, u16>, records: &mut Vec<TemporalMotionBlock>, predict: bool, placed: &PlacedInterBlock, frame: &TipFramePlan, temporal: &TemporalMvContext, references: [ReferenceSamples<'_, u16>; 2]) -> Result<()> => mc::with_mc_scratch(|mc| predict_block(backend, scratch, sink, Some(records), predict, (placed.geom(), placed.block.mv), frame, temporal, references, ByteOffset::new(0), mc));
     /// Derives one § 7.13.3.2 TIP block's units and, with `records`, every unit's § 7.22 temporal record; with `predict`, it also predicts the block into `sink`.
     #[expect(clippy::too_many_arguments)]
     pub(super) fn predict_block[T: ReconSample](
         backend: splot_core::simd::SimdBackend, scratch: &mut TipReconstructScratch,
         sink: &mut CurrentFrameSurface<'_, '_, T>, mut records: Option<&mut Vec<TemporalMotionBlock>>,
         predict: bool, (geom, mv): (PlacedInterGeometry, MotionVector), frame: &TipFramePlan, temporal: &TemporalMvContext,
-        references: [ReferenceSamples<'_, T>; 2], tile_offset: ByteOffset,
+        references: [ReferenceSamples<'_, T>; 2], tile_offset: ByteOffset, mc: &mut mc::McScratch,
     ) -> Result<()> => {
         let plan = frame.block(&geom)?;
         if let Some(records) = records.as_deref_mut() {
@@ -427,7 +427,7 @@ inter_fns! {
             if let Some(records) = records { push_batch_records(backend, records, &plan, frame.refs, &[], |i| cands.get(i).copied())?; }
             if predict {
                 for (i, mvs) in cands.iter().enumerate() {
-                    mc::motion_compensate_single_block_into(backend, sink, references[0], plan.unit_rect(i), mvs[0], plan.plan.interpolation_filter, plan.batch_has_chroma, tile_offset)?;
+                    mc::motion_compensate_single_block_with_scratch(backend, sink, references[0], plan.unit_rect(i), mvs[0], plan.plan.interpolation_filter, plan.batch_has_chroma, tile_offset, mc)?;
                 }
             }
             return Ok(());

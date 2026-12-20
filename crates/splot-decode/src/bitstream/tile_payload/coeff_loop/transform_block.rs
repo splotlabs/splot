@@ -7,7 +7,7 @@ use splot_core::coefficient::LF_SIG_COEF_CONTEXTS_2D;
 use splot_core::symbol::SymbolDecoder;
 use splot_recon::{TransformClass, coefficient_scan_position};
 
-use super::super::cdf::block_read::{BlockSymbolTraceReadError, read_row, row_at};
+use super::super::cdf::block_read::{read_row, row_at};
 use super::super::cdf::coeff_context::{
     CHROMA_2D_PLANE_CONTEXT_OFFSET, HF_2D_CONTEXT_OFFSET, LF_2D_CONTEXT_CAP_AND_OFFSET,
     LF_SIG_COEF_CONTEXTS_2D_UV, MAX_BASE_BR_RANGE, SIG_OFFSETS, coeff_base_eob_ctx, dc_sign_ctx,
@@ -17,8 +17,8 @@ use super::super::coeff_state::{
     CoeffBlockLines, CoeffLevelWords, CoeffNonzeroList, LEVEL_STRIDE, LEVEL_WORDS_MASK,
     TileCoeffContextState, TileCoeffStateError,
 };
-use super::base_level_pass::{CoeffBaseDerivedLevelPassError, tx_class_index};
-use super::ordinary_pass::{CoeffOrdinaryBranchError, CoeffOrdinaryPassError};
+use super::super::general_intra_residual::GeneralIntraResidualError as E;
+use super::base_level_pass::tx_class_index;
 use super::quant_state::{
     CoeffQuantStateAccumulator, CoeffQuantStateConfig, NonZeroCoeffQuantState, next_tcq_state,
 };
@@ -27,8 +27,7 @@ use super::sign_symbol::{
     CoeffSignSourceDeriveConfig, derive_coeff_sign_source, read_preflighted_nonzero_coeff_sign,
 };
 use super::{
-    COEFF_BASE_RANGE, CoeffBaseSymbolReadError, CoeffLoopContextError, CoeffMaxLevelConfig,
-    CoeffQuantPassError, CoeffScanEntry, LF_NUM_BASE_LEVELS, NUM_BASE_LEVELS,
+    COEFF_BASE_RANGE, CoeffMaxLevelConfig, CoeffScanEntry, LF_NUM_BASE_LEVELS, NUM_BASE_LEVELS,
     NonZeroCoeffBlockStart, TxGeometry, derive_coeff_max_level, visible_max_level,
 };
 
@@ -185,13 +184,13 @@ pub(super) fn grid_scan(
     class: TransformClass,
     tx: &TxGeometry,
     eob: usize,
-) -> Result<&'static [u32], CoeffOrdinaryPassError> {
+) -> Result<&'static [u32], E> {
     let len = usize::from(tx.width) * usize::from(tx.height);
     if eob == 0 {
-        return Err(CoeffLoopContextError::InvalidScanWalkEob { eob }.into());
+        return Err(E::InvalidScanWalkEob { eob });
     }
     if eob > len {
-        return Err(CoeffLoopContextError::ScanWalkEobOutOfRange { eob, scan_len: len }.into());
+        return Err(E::ScanWalkEobOutOfRange { eob, scan_len: len });
     }
     let start = usize::from(tx.scan_offset);
     Ok(GRID_SCANS[tx_class_index(class)]
@@ -238,12 +237,12 @@ pub(crate) fn decode_ordinary_transform_block(
     symbols: &mut SymbolDecoder<'_>,
     mut input: CoeffTransformBlockInput<'_>,
     quant: &mut [i32],
-) -> Result<OrdinaryTransformCoefficients, CoeffOrdinaryBranchError> {
+) -> Result<OrdinaryTransformCoefficients, E> {
     use TransformClass::{Horizontal, TwoD, Vertical};
     input.parity_hiding &= !input.lossless;
     input.use_tcq &= !input.lossless;
     preflight(&input, quant.len())?;
-    let res = match (
+    match (
         input.tx_class,
         input.plane == 0,
         input.use_tcq,
@@ -273,21 +272,17 @@ pub(crate) fn decode_ordinary_transform_block(
             run::<1, false, false, false>(state, cdfs, symbols, &input, quant)
         }
         (Vertical, false, ..) => run::<2, false, false, false>(state, cdfs, symbols, &input, quant),
-    };
-    Ok(res?)
+    }
 }
 
-fn preflight(
-    input: &CoeffTransformBlockInput<'_>,
-    quant_len: usize,
-) -> Result<(), CoeffOrdinaryPassError> {
+fn preflight(input: &CoeffTransformBlockInput<'_>, quant_len: usize) -> Result<(), E> {
     if input.parity_hiding && input.use_tcq {
-        return Err(CoeffBaseDerivedLevelPassError::InconsistentParityAndTcq.into());
+        return Err(E::InconsistentParityAndTcq);
     }
     if (input.plane > 0 && (input.parity_hiding || input.use_tcq))
         || (input.use_tcq && input.tx_class != TransformClass::TwoD)
     {
-        return Err(CoeffBaseDerivedLevelPassError::UnsupportedToolClass.into());
+        return Err(E::UnsupportedToolClass);
     }
     if input.lines.plane != input.plane {
         return Err(TileCoeffStateError::InvalidPlane {
@@ -297,11 +292,10 @@ fn preflight(
     }
     let coeff_count = input.start.coeff_count();
     if quant_len > coeff_count {
-        return Err(CoeffBaseDerivedLevelPassError::QuantLenExceedsBlock {
+        return Err(E::QuantLenExceedsBlock {
             quant_len,
             coeff_count,
-        }
-        .into());
+        });
     }
     Ok(())
 }
@@ -326,7 +320,7 @@ fn run<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
     symbols: &mut SymbolDecoder<'_>,
     input: &CoeffTransformBlockInput<'_>,
     quant: &mut [i32],
-) -> Result<OrdinaryTransformCoefficients, CoeffOrdinaryPassError> {
+) -> Result<OrdinaryTransformCoefficients, E> {
     let tx = input.start.tx();
     let width_log2 = u32::from(tx.width_log2);
     let tx_class = [
@@ -357,18 +351,14 @@ fn run<const CLASS: usize, const LUMA: bool, const TCQ: bool, const PH: bool>(
         lossless: input.lossless,
     };
     let Some(&eob_entry) = scan.last() else {
-        return Err(CoeffLoopContextError::InvalidScanWalkEob { eob: 0 }.into());
+        return Err(E::InvalidScanWalkEob { eob: 0 });
     };
     let lf_end = lf_scan_end::<CLASS, LUMA>(usize::from(tx.width), usize::from(tx.height)).max(1);
     let eob_index = scan.len() - 1;
     let mut rows = cdfs
         .coeff_rows_mut()
         .level_rows(usize::from(tx.size_ctx))
-        .map_err(|e| {
-            CoeffBaseDerivedLevelPassError::from(CoeffBaseSymbolReadError::from(
-                BlockSymbolTraceReadError::from(e),
-            ))
-        })?;
+        .map_err(|e| E::CoeffSymbolRead(e.into()))?;
     let eob_ctx = coeff_base_eob_ctx(eob_index, width_log2, usize::from(tx.height));
     let eob_level = read_eob_base::<LUMA>(symbols, &mut rows, eob_ctx, eob_index < lf_end) + 1;
     let mut pass = LevelPass {
@@ -492,6 +482,7 @@ impl LevelPass<'_, '_> {
         }
     }
 
+    #[inline]
     fn add_eob_range<const CLASS: usize, const LUMA: bool, const LF: bool>(
         &mut self,
         rows: &mut CoeffLevelRows<'_>,
@@ -790,7 +781,7 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
     block: &Block<'_>,
     facts: SignFacts,
     nonzero: &[u32],
-) -> Result<BlockSummary, CoeffOrdinaryPassError> {
+) -> Result<BlockSummary, E> {
     let tx_class = [
         TransformClass::TwoD,
         TransformClass::Horizontal,
@@ -861,13 +852,9 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
         } else {
             let index = eob - scan_index - 1;
             symbols.end_bypass_run(run);
-            let read = read_quant
-                .read_remainder(symbols, index, pos, level)
-                .map_err(CoeffQuantPassError::from)?;
+            let read = read_quant.read_remainder(symbols, index, pos, level)?;
             run = symbols.bypass_run();
-            let mag = quant_state
-                .quant_magnitude(index, read, tcq_q0)
-                .map_err(CoeffQuantPassError::from)?;
+            let mag = quant_state.quant_magnitude(index, read, tcq_q0)?;
             level_sum += read;
             mag
         } as i32;
@@ -900,15 +887,11 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
         let dc_quant = if level + u32::from(TCQ) < max_lf {
             level
         } else {
-            read_quant
-                .read_remainder(symbols, index, pos, level)
-                .map_err(CoeffQuantPassError::from)?
+            read_quant.read_remainder(symbols, index, pos, level)?
         };
         quant_state.set_dc_sign(sign);
         quant_state.add_level(dc_quant);
-        let mag = quant_state
-            .quant_magnitude(index, dc_quant, facts.dc_q0)
-            .map_err(CoeffQuantPassError::from)? as i32;
+        let mag = quant_state.quant_magnitude(index, dc_quant, facts.dc_q0)? as i32;
         if let Some(slot) = quant.get_mut(dc_output) {
             *slot = if sign { -mag } else { mag };
             end = end.max(dc_output + 1);
@@ -926,13 +909,9 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
             },
         );
         let sign = read_preflighted_nonzero_coeff_sign(cdfs, symbols, source)?;
-        let read = read_quant
-            .read_one(symbols, index, pos, level, max_level)
-            .map_err(CoeffQuantPassError::from)?;
+        let read = read_quant.read_one(symbols, index, pos, level, max_level)?;
         quant_state.set_tcq_q0(facts.dc_q0);
-        let signed_quant = quant_state
-            .apply_entry(index, entry, sign, read)
-            .map_err(CoeffQuantPassError::from)?;
+        let signed_quant = quant_state.apply_entry(index, entry, sign, read)?;
         if let Some(slot) = quant.get_mut(dc_output) {
             *slot = signed_quant;
             if signed_quant != 0 {

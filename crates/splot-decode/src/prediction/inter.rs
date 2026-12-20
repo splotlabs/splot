@@ -24,8 +24,8 @@ use splot_recon::{
 use crate::bitstream::byte_stream::SourceBytes;
 use crate::bitstream::tile_payload::{
     BlockTarget, CoeffBlock, FrameCdfSubset, FrameQuantizerDeltasScope, FrameSegmentIdMap,
-    GeneralIntraResidualError, add_cctx_pair_residual_in_place_with, add_coeff_block_residual_with,
-    with_residual_scratch,
+    GeneralIntraResidualError, QuantizerContext, ResidualScratch,
+    add_cctx_pair_residual_in_place_with, add_coeff_block_residual_with, with_residual_scratch,
 };
 use crate::error::{DecodeError, DecodeHeaderStateError, DecodeReferenceStateError};
 use crate::pipeline::frame_engine::finish::{FilterSinkSetup, FrameWalk, WalkStage};
@@ -277,15 +277,15 @@ impl<'a, T: ReconSample> HeldInterBlockReferences<'a, T> {
         pub(in crate::prediction::inter) const fn reference0_samples(&self) -> reference::ReferenceSamples<'a, T> => self.references[0];
         pub(in crate::prediction::inter) fn predict_into(
             &self, backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>,
-            placed: PlacedInterRef<'_>, offset: ByteOffset,
+            placed: PlacedInterRef<'_>, offset: ByteOffset, mc: &mut mc::McScratch,
         ) -> Result<()> => {
-            if let Some(block) = self.compound_block(placed) { return mc::predict_compound_block(backend, sink, &block, offset); }
+            if let Some(block) = self.compound_block(placed) { return mc::predict_compound_block(backend, sink, &block, offset, mc); }
             let (reference, rect, block) = (self.references[0], placed.geom.motion_compensation_rect(), placed.block);
             let Some(warp_params) = block.warp_params[0] else {
-                return mc::motion_compensate_single_block_into(backend, sink, reference, rect, block.mv, block.interp, placed.geom.predict_chroma, offset);
+                return mc::motion_compensate_single_block_with_scratch(backend, sink, reference, rect, block.mv, block.interp, placed.geom.predict_chroma, offset, mc);
             };
             mc::motion_compensate_single_warp_block_into(
-                backend, sink, reference, rect, (block.mv, warp_params), block.interp, (placed.geom.predict_chroma, placed.geom.sub8x8_chroma), offset,
+                backend, sink, reference, rect, (block.mv, warp_params), block.interp, (placed.geom.predict_chroma, placed.geom.sub8x8_chroma), offset, mc,
             )
         };
         pub(in crate::prediction::inter) fn compound_block['b](&'b self, placed: PlacedInterRef<'b>) -> Option<mc::CompoundMcBlock<'b, T>> => {
@@ -674,41 +674,55 @@ inter_fns! {
         residual: &InterResidual, residual_blocks: &[InterResidualBlock], residual_coeffs: &[i32],
         qindex: u32, luma_use_tcq: bool, use_ddt: bool, bit_depth: BitDepth,
     ) -> Result<()> => {
+        if residual.blocks(residual_blocks).is_some_and(<[_]>::is_empty) { return Ok(()); }
+        let mut quantizer = QuantizerContext::from_tls();
+        with_residual_scratch(|scratch| {
+            add_inter_residual_to_workspace_with(
+                backend, sink, scratch, &mut quantizer, residual, residual_blocks, residual_coeffs,
+                qindex, luma_use_tcq, use_ddt, bit_depth,
+            )
+        })
+    };
+    #[expect(clippy::too_many_arguments)]
+    pub(in crate::prediction::inter) fn add_inter_residual_to_workspace_with[T: ReconSample](
+        backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>,
+        scratch: &mut ResidualScratch, quantizer: &mut QuantizerContext, residual: &InterResidual,
+        residual_blocks: &[InterResidualBlock], residual_coeffs: &[i32],
+        qindex: u32, luma_use_tcq: bool, use_ddt: bool, bit_depth: BitDepth,
+    ) -> Result<()> => {
         let blocks = residual.blocks(residual_blocks).ok_or(DecodeHeaderStateError::InvalidInterResidualReconstruction)?;
         if blocks.is_empty() { return Ok(()); }
         let sample_depth = sink.info().bit_depth();
-        with_residual_scratch(|scratch| {
-            for (index, block) in blocks.iter().enumerate() {
-                if block.cctx_pair_delta < 0 { continue; }
-                let pair = if block.plane == ReconPlaneId::U
-                    && let Some(kind) = block.coeffs.cctx_type().filter(|&k| k != 0)
-                {
-                    Some((inter_residual_chroma_pair(blocks, index, block).ok_or(DecodeHeaderStateError::MissingInterResidualCctxPair)?, kind))
-                } else { None };
-                let (log2_w, log2_h) = crate::residual::pipeline::tx_size_log2(usize::from(block.tx_size))
-                    .map_err(|_| DecodeHeaderStateError::InvalidInterResidualReconstruction)?;
-                if block.coeffs.eob == 0 && pair.is_none() {
-                    #[cfg(feature = "block-evidence")]
-                    crate::block_evidence::stages::skip_inter_residual(block, (log2_w, log2_h));
-                    continue;
-                }
-                let coeffs = CoeffBlock::new(&block.coeffs, residual_coeffs)
-                    .map_err(|_| DecodeHeaderStateError::InvalidInterResidualReconstruction)?;
-                let size = IntraRectBlockSize::new(log2_w as u8, log2_h as u8)?;
-                let (x, y) = (usize::from(block.x), usize::from(block.y));
-                if let Some((v, kind)) = pair {
-                    let v = CoeffBlock::new(&v.coeffs, residual_coeffs)
-                        .map_err(|_| DecodeHeaderStateError::InvalidInterResidualReconstruction)?;
-                    add_cctx_pair_residual_in_place_with(backend, sink, scratch, [coeffs, v], (x, y, size), qindex, kind, use_ddt, bit_depth)
-                } else {
-                    add_coeff_block_residual_with(backend, sink, scratch, coeffs, &BlockTarget {
-                        plane_id: block.plane, x, y, size, qindex, use_tcq: block.plane == ReconPlaneId::Y && luma_use_tcq,
-                        use_ddt, luma_context: None, dpcm: None, bit_depth: sample_depth,
-                    })
-                }.map_err(|error| inter_residual_reconstruction_error(&error))?;
+        for (index, block) in blocks.iter().enumerate() {
+            if block.cctx_pair_delta < 0 { continue; }
+            let pair = if block.plane == ReconPlaneId::U
+                && let Some(kind) = block.coeffs.cctx_type().filter(|&k| k != 0)
+            {
+                Some((inter_residual_chroma_pair(blocks, index, block).ok_or(DecodeHeaderStateError::MissingInterResidualCctxPair)?, kind))
+            } else { None };
+            let (log2_w, log2_h) = crate::residual::pipeline::tx_size_log2(usize::from(block.tx_size))
+                .map_err(|_| DecodeHeaderStateError::InvalidInterResidualReconstruction)?;
+            if block.coeffs.eob == 0 && pair.is_none() {
+                #[cfg(feature = "block-evidence")]
+                crate::block_evidence::stages::skip_inter_residual(block, (log2_w, log2_h));
+                continue;
             }
-            Ok(())
-        })
+            let coeffs = CoeffBlock::new(&block.coeffs, residual_coeffs)
+                .map_err(|_| DecodeHeaderStateError::InvalidInterResidualReconstruction)?;
+            let size = IntraRectBlockSize::new(log2_w as u8, log2_h as u8)?;
+            let (x, y) = (usize::from(block.x), usize::from(block.y));
+            if let Some((v, kind)) = pair {
+                let v = CoeffBlock::new(&v.coeffs, residual_coeffs)
+                    .map_err(|_| DecodeHeaderStateError::InvalidInterResidualReconstruction)?;
+                add_cctx_pair_residual_in_place_with(backend, sink, scratch, quantizer, [coeffs, v], (x, y, size), qindex, kind, use_ddt, bit_depth)
+            } else {
+                add_coeff_block_residual_with(backend, sink, scratch, quantizer, coeffs, &BlockTarget {
+                    plane_id: block.plane, x, y, size, qindex, use_tcq: block.plane == ReconPlaneId::Y && luma_use_tcq,
+                    use_ddt, luma_context: None, dpcm: None, bit_depth: sample_depth,
+                })
+            }.map_err(|error| inter_residual_reconstruction_error(&error))?;
+        }
+        Ok(())
     };
     fn inter_residual_reconstruction_error(error: &GeneralIntraResidualError) -> DecodeError => match error {
         GeneralIntraResidualError::Reconstruct { source } => (*source).into(),

@@ -11,7 +11,6 @@ use super::super::super::cdf::{
 };
 use super::super::super::coeff_state::TileCoeffContextState;
 use super::super::super::test_support::encode_symbol_sequence_with_tail as enc;
-use super::super::read_quant::CoeffReadQuantError;
 use super::super::{EobPtSize, TX_GEOMETRY, read_nonzero_coeff_block_start};
 use super::*;
 
@@ -34,7 +33,7 @@ fn decode(
     t: &mut TileCdfSubset,
     syms: &mut SymbolDecoder<'_>,
     q: &mut [i32; 16],
-) -> Result<usize, CoeffFscBranchError> {
+) -> Result<usize, GeneralIntraResidualError> {
     let start = read_nonzero_coeff_block_start(t, syms, &TX_GEOMETRY[0], 0, false).unwrap();
     decode_fsc_transform_block(
         st,
@@ -95,7 +94,7 @@ fn fsc_block_overlong_remainder_fails_and_leaves_the_grid_and_context_clean() {
     let before = st.clone();
     let mut syms = symbol_decoder(&pay, ByteOffset::new(0), CdfUpdateMode::Enabled);
     let res = decode(&mut st, &mut t, &mut syms, &mut quant);
-    ok! { matches!(res, Err(CoeffFscBranchError::ReadQuant(CoeffReadQuantError::OverlongGolombPrefix { index: 0 }))); }
+    ok! { matches!(res, Err(GeneralIntraResidualError::OverlongGolombPrefix { index: 0 })); }
     for p in 0..3 {
         eqs! { st.above_line(p).unwrap() => before.above_line(p).unwrap(); st.left_line(p).unwrap() => before.left_line(p).unwrap(); }
     }

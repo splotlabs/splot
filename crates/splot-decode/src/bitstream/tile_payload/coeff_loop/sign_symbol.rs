@@ -3,9 +3,10 @@
 
 //! Ordinary non-FSC coefficient sign reads.
 
-use splot_core::Error as CoreError;
 use splot_core::symbol::SymbolDecoder;
 use splot_recon::TransformClass;
+
+use crate::bitstream::tile_payload::general_intra_residual::GeneralIntraResidualError;
 
 use super::super::cdf::block_read::row_at;
 use super::super::cdf::coeff_context::dc_sign_ctx;
@@ -26,11 +27,6 @@ pub_structs! {
 error_enums! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum CoeffSignReadSource { None, Cdf(CoeffDcSignSelector), SignBit }
-    #[derive(Debug, thiserror::Error)]
-    pub enum CoeffSignReadError {
-        #[error("coefficient sign literal read failed: {source}")]
-        LiteralRead { #[source] source: CoreError },
-    }
 }
 
 impl CoeffDcSignSelector {
@@ -91,7 +87,7 @@ pub(crate) fn read_preflighted_nonzero_coeff_sign(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
     source: CoeffSignReadSource,
-) -> Result<bool, CoeffSignReadError> {
+) -> Result<bool, GeneralIntraResidualError> {
     Ok(match source {
         CoeffSignReadSource::None => false,
         CoeffSignReadSource::Cdf(sel) => {
@@ -117,7 +113,7 @@ pub(crate) fn read_preflighted_nonzero_coeff_sign(
             }
             symbols
                 .read_literal(1)
-                .map_err(|source| CoeffSignReadError::LiteralRead { source })?
+                .map_err(|source| GeneralIntraResidualError::CoeffSignLiteralRead { source })?
                 != 0
         }
     })

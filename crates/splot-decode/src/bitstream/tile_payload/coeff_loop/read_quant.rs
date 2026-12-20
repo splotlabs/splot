@@ -3,16 +3,15 @@
 
 //! Ordinary non-FSC coefficient `read_quant` syntax.
 
-use splot_core::Error as CoreError;
 use splot_core::symbol::SymbolDecoder;
+
+use crate::bitstream::tile_payload::general_intra_residual::GeneralIntraResidualError as E;
 
 const MIN_M: u32 = 1;
 const MAX_M: u32 = 6;
-const MAX_COEFF_REM_BITS: u32 = 32;
 pub const MAX_EXP_GOLOMB_PREFIX_BITS: u32 = 21;
 
-type Res<T> = Result<T, CoeffReadQuantError>;
-use CoeffReadQuantError as E;
+type Res<T> = Result<T, E>;
 
 pub_structs! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -21,20 +20,6 @@ pub_structs! {
     }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) struct CoeffReadQuantState { is_hidden: bool, allow_tcq: bool, hr_level_avg: u32 }
-}
-
-error_enums! {
-    #[derive(Debug, thiserror::Error)]
-    pub enum CoeffReadQuantError {
-        #[error("coefficient read_quant input {index} has invalid maxLevel {max_level}")]
-        InvalidMaxLevel { index: usize, max_level: u32, allow_tcq: bool },
-        #[error("coefficient read_quant input {index} literal read failed for {syntax}: {source}")]
-        LiteralRead { index: usize, syntax: &'static str, #[source] source: CoreError },
-        #[error("coefficient read_quant input {index} has an overlong Golomb prefix")]
-        OverlongGolombPrefix { index: usize },
-        #[error("coefficient read_quant input {index} overflowed during {operation}")]
-        QuantOverflow { index: usize, operation: &'static str },
-    }
 }
 
 impl CoeffReadQuantState {
@@ -78,7 +63,6 @@ impl CoeffReadQuantState {
         pos: usize,
         level: u32,
     ) -> Res<u32> {
-        let ov = |operation| E::QuantOverflow { index, operation };
         let lvl_shift = u32::from(pos == 0 && self.is_hidden);
         let pred = self.hr_level_avg >> lvl_shift;
         let m = (if pred == 0 {
@@ -87,61 +71,51 @@ impl CoeffReadQuantState {
             u32::BITS - 1 - pred.leading_zeros()
         })
         .clamp(MIN_M, MAX_M);
-        let (k, c_max) = (m + 1, (m + 4).min(6));
+        let c_max = (m + 4).min(6);
         let q = read_bypass(symbols, index, c_max, "q_length", true)?;
-
-        let (length, x_base) = if q == c_max {
-            let prefix = read_bypass(
-                symbols,
-                index,
-                MAX_EXP_GOLOMB_PREFIX_BITS,
-                "golomb_length",
-                true,
-            )?;
-            if prefix >= MAX_EXP_GOLOMB_PREFIX_BITS {
-                return Err(E::OverlongGolombPrefix { index });
-            }
-            let length = prefix
-                .checked_add(k)
-                .ok_or_else(|| ov("golomb length + k"))?;
-            let q_base = q.checked_shl(m).ok_or_else(|| ov("q << m"))?;
-            let len_base = 1u32.checked_shl(length).ok_or_else(|| ov("1 << length"))?;
-            let k_base = 1u32.checked_shl(k).ok_or_else(|| ov("1 << k"))?;
-            let diff = len_base
-                .checked_sub(k_base)
-                .ok_or_else(|| ov("1 << length - 1 << k"))?;
-            (
-                length,
-                q_base
-                    .checked_add(diff)
-                    .ok_or_else(|| ov("extended xBase"))?,
-            )
-        } else {
-            (m, q.checked_shl(m).ok_or_else(|| ov("q << m"))?)
-        };
-
-        if length > MAX_COEFF_REM_BITS {
-            return Err(ov("coeff_rem literal width"));
+        if q < c_max {
+            let rem = read_bypass(symbols, index, m, "coeff_rem", false)?;
+            let x = (q << m) + rem;
+            let sx = x << lvl_shift;
+            self.hr_level_avg = ((u64::from(sx) + u64::from(self.hr_level_avg)) >> 1) as u32;
+            return Ok(level + (x << u32::from(self.allow_tcq)));
         }
+        self.read_golomb_remainder(symbols, index, level, lvl_shift, m, q)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_golomb_remainder(
+        &mut self,
+        symbols: &mut SymbolDecoder<'_>,
+        index: usize,
+        level: u32,
+        lvl_shift: u32,
+        m: u32,
+        q: u32,
+    ) -> Res<u32> {
+        let prefix = read_bypass(
+            symbols,
+            index,
+            MAX_EXP_GOLOMB_PREFIX_BITS,
+            "golomb_length",
+            true,
+        )?;
+        if prefix >= MAX_EXP_GOLOMB_PREFIX_BITS {
+            return Err(E::OverlongGolombPrefix { index });
+        }
+        let k = m + 1;
+        let length = prefix + k;
+        let x_base = (q << m) + (1u32 << length) - (1u32 << k);
         let rem = read_bypass(symbols, index, length, "coeff_rem", false)?;
-        let x = x_base
-            .checked_add(rem)
-            .ok_or_else(|| ov("xBase + coeff_rem"))?;
-        let sx = x
-            .checked_shl(lvl_shift)
-            .ok_or_else(|| ov("x << lvlShift"))?;
-        let next_hr = sx
-            .checked_add(self.hr_level_avg)
-            .ok_or_else(|| ov("x << lvlShift + hrLevelAvg"))?
-            >> 1;
-        let q_add = x
-            .checked_shl(u32::from(self.allow_tcq))
-            .ok_or_else(|| ov("x << allowTcq"))?;
-        let quant = level
-            .checked_add(q_add)
-            .ok_or_else(|| ov("quant + x << allowTcq"))?;
-        self.hr_level_avg = next_hr;
-        Ok(quant)
+        let x = x_base + rem;
+        let sx = u64::from(x) << lvl_shift;
+        self.hr_level_avg = ((sx + u64::from(self.hr_level_avg)) >> 1) as u32;
+        let quant = u64::from(level) + (u64::from(x) << u32::from(self.allow_tcq));
+        u32::try_from(quant).map_err(|_| E::QuantOverflow {
+            index,
+            operation: "quant + x << allowTcq",
+        })
     }
 }
 
@@ -161,7 +135,7 @@ fn read_bypass(
     } else {
         symbols.read_literal(bits)
     };
-    res.map_err(|source| E::LiteralRead {
+    res.map_err(|source| E::CoeffRemainderLiteralRead {
         index,
         syntax,
         source,
