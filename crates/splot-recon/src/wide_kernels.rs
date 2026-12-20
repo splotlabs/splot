@@ -7,7 +7,7 @@
 use {crate::IntraRectBlockSize, fearless_simd::Avx512, std::sync::OnceLock};
 
 #[cfg(target_arch = "x86_64")]
-pub(crate) type PaethFn<O> = fn(IntraRectBlockSize, (&[O], &[O], u16), &mut [O], usize);
+pub(crate) type PaethFn<O> = fn(IntraRectBlockSize, (&[O], &[O], u16), crate::PlaneMut<'_, O>);
 #[cfg(target_arch = "x86_64")]
 pub(crate) type PaletteFn<O> = fn([u8; 16], Option<[u8; 16]>, &[u8], &mut [O]) -> u8;
 #[cfg(target_arch = "x86_64")]
@@ -54,8 +54,8 @@ macro_rules! wide_kernels {
 }
 
 wide_kernels! {
-    paeth_u8(size, edges, output, stride): PaethFn<u8> => crate::intra_basic::paeth_rows_wide;
-    paeth_u16(size, edges, output, stride): PaethFn<u16> => crate::intra_basic::paeth_rows_wide;
+    paeth_u8(size, edges, output): PaethFn<u8> => crate::intra_basic::paeth_rows_wide;
+    paeth_u16(size, edges, output): PaethFn<u16> => crate::intra_basic::paeth_rows_wide;
     palette_u8(low, high, map, output): PaletteFn<u8> => crate::intra::palette_lanes_wide;
     palette_u16(low, high, map, output): PaletteFn<u16> => crate::intra::palette_lanes_wide;
     ist_8x8_sums(pairs, coefs, wide): IstSumsFn => crate::secondary_transform::ist_8x8_sums_wide;

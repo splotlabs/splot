@@ -9,7 +9,7 @@ use crate::intra_dc_math::{
     DcEdgeSum, approx_divide, clip1, dc_midpoint, fill_dc_rect_into,
     predict_intra_dc_rect_value_from_sums, validate_dc_edge_sampled_sum, validate_sample_type,
 };
-use crate::{BitDepth, ReconSample, Result};
+use crate::{BitDepth, PlaneMut, ReconSample, Result};
 
 /// Computes the constant sample value for AV2 §7.13.2.11 subsampled DC prediction.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
@@ -83,10 +83,9 @@ pub fn predict_intra_dc_subsampled_rect_into<T: ReconSample>(
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     edges: IntraDcEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
+    output: PlaneMut<'_, T>,
 ) -> Result<()> {
-    fill_dc_rect_into(size, output, stride_samples, || {
+    fill_dc_rect_into(size, output, || {
         predict_intra_dc_subsampled_rect_value(bit_depth, size, edges)
     })
 }
@@ -141,15 +140,20 @@ mod tests {
             Err(ReconError::SampleOutOfRange { .. })
         ));
         let mut out = [99u8; 24];
-        into(B8, rs(2, 2), E::left(&[10u8; 4]), &mut out, 6).unwrap();
+        into(
+            B8,
+            rs(2, 2),
+            E::left(&[10u8; 4]),
+            PlaneMut::new(&mut out, 6, 6, 4).unwrap(),
+        )
+        .unwrap();
         assert!(out.chunks_exact(6).all(|r| r == [10, 10, 10, 10, 99, 99]));
-        assert!(matches!(
-            into(B8, rs(2, 2), E::left(&[1u8; 4]), &mut out[..15], 3),
-            Err(ReconError::StrideTooSmall { .. })
-        ));
-        assert!(matches!(
-            into(B8, rs(2, 2), E::left(&[1u8; 4]), &mut out[..15], 4),
-            Err(ReconError::BufferLengthMismatch { .. })
-        ));
+        for (width, height) in [(3, 5), (4, 3)] {
+            let rows = PlaneMut::new(&mut out[..15], width, width, height).unwrap();
+            assert!(matches!(
+                into(B8, rs(2, 2), E::left(&[1u8; 4]), rows),
+                Err(ReconError::BufferLengthMismatch { .. })
+            ));
+        }
     }
 }

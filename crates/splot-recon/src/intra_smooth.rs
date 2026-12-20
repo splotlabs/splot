@@ -7,12 +7,13 @@ use fearless_simd::{Simd, SimdBase, u8x16, u8x32, u16x8, u16x16};
 use splot_core::simd::SimdBackend;
 
 use crate::intra_dc_math::{
-    IntraLaneSample, validate_intra_edge_samples, validate_output_shape, validate_sample_type,
+    IntraLaneSample, block_rows, validate_intra_edge_samples, validate_sample_type,
 };
 #[cfg(test)]
 use crate::math::round2_i32;
 use crate::{
-    BitDepth, CurrentFrameWorkspace, IntraRectBlockSize, PlaneId, ReconError, ReconSample, Result,
+    BitDepth, CurrentFrameWorkspace, IntraRectBlockSize, PlaneId, PlaneMut, PlaneRowsMut,
+    ReconError, ReconSample, Result,
 };
 
 const BLEND_WEIGHT_MAX: i32 = 32;
@@ -56,34 +57,19 @@ pub fn predict_intra_smooth_rect_into_with<T: ReconSample>(
     size: IntraRectBlockSize,
     mode: IntraSmoothMode,
     edges: IntraSmoothEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
+    output: PlaneMut<'_, T>,
 ) -> Result<()> {
     validate_sample_type::<T>(bit_depth)?;
     validate_intra_edge_samples(edges.left, size.height() + 1, bit_depth)?;
     validate_intra_edge_samples(edges.above, size.width() + 1, bit_depth)?;
-    validate_output_shape(
-        size,
-        output.len(),
-        stride_samples,
-        "smooth intra prediction output buffer length",
-    )?;
+    let output = block_rows(size, output)?;
 
     debug_assert!(bit_depth.max_sample() <= MAX_LANE_SAMPLE);
     let mut lanes = [T::default(); LANE_LEN];
     let (left, above) = (edges.left_samples(), edges.above_samples());
     lanes[..size.height()].copy_from_slice(&left[..size.height()]); // splot-copy-ok: smooth left lanes
     let corners = [above[size.width()], left[size.height()]];
-    predict_edges(
-        backend,
-        size,
-        mode,
-        &lanes,
-        above,
-        corners,
-        output,
-        stride_samples,
-    );
+    predict_edges(backend, size, mode, &lanes, above, corners, output);
     Ok(())
 }
 
@@ -207,7 +193,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
             } else {
                 0
             };
-            let (above, output, stride) = frame.above_row_and_target();
+            let (above, output) = frame.above_row_and_target()?;
             let above = if request.above { above } else { &[] };
             let width = request.size.width();
             if above.len() >= width {
@@ -227,10 +213,9 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
                     above,
                     [right, left[height]],
                     output,
-                    stride,
                 );
             } else {
-                predict_smooth_fallback(backend, request, &mut left, left_len, output, stride);
+                predict_smooth_fallback(backend, request, &mut left, left_len, output);
             }
             Ok::<_, ReconError>(())
         })?;
@@ -258,8 +243,7 @@ fn predict_smooth_fallback<T: ReconSample>(
     request: IntraSmoothFrameRequest,
     left: &mut [T; LANE_LEN],
     left_len: usize,
-    output: &mut [T],
-    stride: usize,
+    output: PlaneMut<'_, T>,
 ) {
     let height = request.size.height();
     let half = 1u16 << (request.bit_depth.bits() - 1);
@@ -279,11 +263,9 @@ fn predict_smooth_fallback<T: ReconSample>(
         &fill,
         [sample, left[height]],
         output,
-        stride,
     );
 }
 
-#[expect(clippy::too_many_arguments)]
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn predict_edges<T: ReconSample>(
@@ -293,24 +275,23 @@ fn predict_edges<T: ReconSample>(
     left: &[T; LANE_LEN],
     above: &[T],
     [right, bottom]: [T; 2],
-    output: &mut [T],
-    stride: usize,
+    mut output: PlaneMut<'_, T>,
 ) {
     if let (Some(left), Some(above), Some(output)) = (
         T::u8_slice(left).and_then(|left| <&[u8; LANE_LEN]>::try_from(left).ok()),
         T::u8_slice(above),
-        T::u8_slice_mut(output),
+        output.reborrow().cast::<u8>(),
     ) {
         let block = SmoothBlockU8 {
             size,
             mode,
             corners: [right, bottom].map(|sample| sample.to_u16() as u8),
         };
-        predict_smooth_u8(backend, block, left, above, output, stride);
+        predict_smooth_u8(backend, block, left, above, output);
     } else if let (Some(left), Some(above), Some(output)) = (
         T::u16_slice(left),
         T::u16_slice(above),
-        T::u16_slice_mut(output),
+        output.cast::<u16>(),
     ) {
         predict_smooth_lanes(
             backend,
@@ -320,7 +301,6 @@ fn predict_edges<T: ReconSample>(
             above,
             [right.to_u16(), bottom.to_u16()],
             output,
-            stride,
         );
     }
 }
@@ -344,7 +324,6 @@ fn above_lanes<T: Copy>(above: &[T], width: usize, lanes: &mut [T; LANE_LEN]) {
     }
 }
 
-#[expect(clippy::too_many_arguments)]
 #[inline(never)]
 fn predict_smooth_lanes(
     backend: SimdBackend,
@@ -353,8 +332,7 @@ fn predict_smooth_lanes(
     left: &[u16],
     above: &[u16],
     corners: [u16; 2],
-    output: &mut [u16],
-    stride: usize,
+    output: PlaneMut<'_, u16>,
 ) {
     let Ok(left) = <&[u16; LANE_LEN]>::try_from(left) else {
         return;
@@ -362,7 +340,7 @@ fn predict_smooth_lanes(
     let mut top = [0; LANE_LEN];
     above_lanes(above, size.width(), &mut top);
     splot_core::with_simd!(backend, simd => {
-        smooth_lanes(simd, size, mode, [left, &top], corners, output, stride);
+        smooth_lanes(simd, size, mode, [left, &top], corners, output);
     });
 }
 
@@ -373,8 +351,7 @@ fn smooth_lanes<S: Simd, P: IntraLaneSample>(
     mode: IntraSmoothMode,
     [left, above]: [&[u16; LANE_LEN]; 2],
     [right, bottom]: [u16; 2],
-    output: &mut [P],
-    stride: usize,
+    mut output: PlaneMut<'_, P>,
 ) {
     splot_core::in_scope!(simd, {
         let (width, height) = (size.width(), size.height());
@@ -415,7 +392,7 @@ fn smooth_lanes<S: Simd, P: IntraLaneSample>(
             };
             let (top, far, s_left) = (columns(above), columns(h_far), columns(h_blend));
             let right_near = columns(h_near) * right + round_h;
-            let mut rest = &mut *output;
+            let mut out_rows = output.reborrow().into_rows();
             for row in (0..height).step_by(rows_per_group) {
                 let vertical = {
                     #[inline(always)]
@@ -438,21 +415,19 @@ fn smooth_lanes<S: Simd, P: IntraLaneSample>(
                     IntraSmoothMode::Smooth => (vertical() + horizontal() + 1) >> 1,
                 };
                 if width >= 16 {
-                    if let Some(out) = rest.get_mut(chunk..).and_then(<[P]>::first_chunk_mut) {
+                    let out = out_rows.next().and_then(|row| row.get_mut(chunk..));
+                    if let Some(out) = out.and_then(<[P]>::first_chunk_mut) {
                         P::store16(simd, value, out);
                     }
-                    rest = core::mem::take(&mut rest)
-                        .get_mut(stride..)
-                        .unwrap_or_default();
                     continue;
                 }
                 let mut lanes = [P::default(); 16];
                 P::store16(simd, value, &mut lanes);
-                rest = if width == 4 {
-                    publish_rows::<P, 4>(&lanes, rest, stride)
+                if width == 4 {
+                    publish_rows::<P, 4>(&lanes, &mut out_rows);
                 } else {
-                    publish_rows::<P, 8>(&lanes, rest, stride)
-                };
+                    publish_rows::<P, 8>(&lanes, &mut out_rows);
+                }
             }
         }
     });
@@ -483,8 +458,7 @@ fn predict_smooth_u8(
     block: SmoothBlockU8,
     left: &[u8; LANE_LEN],
     above: &[u8],
-    output: &mut [u8],
-    stride: usize,
+    output: PlaneMut<'_, u8>,
 ) {
     let SmoothBlockU8 {
         size,
@@ -497,7 +471,7 @@ fn predict_smooth_u8(
     };
     #[cfg(target_arch = "x86_64")]
     if let Some(token) = smooth_avx2_token::<u8>(backend) {
-        return smooth_u8_avx2(token, block, left, above, output, stride);
+        return smooth_u8_avx2(token, block, left, above, output);
     }
     let corners = corners.map(u16::from);
     splot_core::with_simd!(backend, simd => {
@@ -519,7 +493,7 @@ fn predict_smooth_u8(
         widen(left, &mut left_wide);
         widen(above, &mut row);
         above_lanes(&row, width, &mut top);
-        smooth_lanes(simd, size, mode, [&left_wide, &top], corners, output, stride);
+        smooth_lanes(simd, size, mode, [&left_wide, &top], corners, output);
     });
 }
 
@@ -531,8 +505,7 @@ fearless_simd::kernel!(
         block: SmoothBlockU8,
         left: &[u8; LANE_LEN],
         above: &[u8],
-        output: &mut [u8],
-        stride: usize,
+        output: PlaneMut<'_, u8>,
     ) {
         use core::arch::x86_64::{
             __m256i, _mm_cvtepu8_epi16, _mm_packus_epi16, _mm_set1_epi32, _mm_set1_epi64x,
@@ -596,6 +569,7 @@ fearless_simd::kernel!(
                 )
             }};
         }
+        let mut output = output;
         if width >= 16 {
             for chunk in (0..width.min(MAX_SMOOTH_SIDE)).step_by(16) {
                 let top = _mm256_cvtepu8_epi16(
@@ -605,11 +579,10 @@ fearless_simd::kernel!(
                 let s_left = columns!(h_blend, chunk);
                 macro_rules! run {
                     ($value:expr) => {
-                        for row in 0..height {
+                        for (row, out) in output.reborrow().into_rows().take(height).enumerate() {
                             let packed = pack!($value(row));
-                            if let Some(out) = output
-                                .get_mut(row * stride + chunk..)
-                                .and_then(<[u8]>::first_chunk_mut::<16>)
+                            if let Some(out) =
+                                out.get_mut(chunk..).and_then(<[u8]>::first_chunk_mut::<16>)
                             {
                                 packed.store_slice(out);
                             }
@@ -667,15 +640,15 @@ fearless_simd::kernel!(
         };
         macro_rules! run {
             ($value:expr) => {{
-                let mut rest = &mut *output;
+                let mut out_rows = output.into_rows();
                 let mut row = 0;
                 while row < height {
                     let lanes: [u8; 16] = pack!($value(row)).into();
-                    rest = if width == 4 {
-                        publish_rows::<u8, 4>(&lanes, rest, stride)
+                    if width == 4 {
+                        publish_rows::<u8, 4>(&lanes, &mut out_rows);
                     } else {
-                        publish_rows::<u8, 8>(&lanes, rest, stride)
-                    };
+                        publish_rows::<u8, 8>(&lanes, &mut out_rows);
+                    }
                     row += rows_per_group;
                 }
             }};
@@ -688,21 +661,14 @@ fearless_simd::kernel!(
     }
 );
 
+/// Stores the `16 / N` rows of `N` samples in `lanes` into the next rows.
 #[inline]
-pub(crate) fn publish_rows<'a, T: Copy, const N: usize>(
-    lanes: &[T; 16],
-    mut rows: &'a mut [T],
-    stride: usize,
-) -> &'a mut [T] {
-    for samples in lanes.as_chunks::<N>().0 {
-        if let Some(out) = rows.first_chunk_mut::<N>() {
+fn publish_rows<T: Copy, const N: usize>(lanes: &[T; 16], rows: &mut PlaneRowsMut<'_, T>) {
+    for (samples, out) in lanes.as_chunks::<N>().0.iter().zip(rows) {
+        if let Some(out) = out.first_chunk_mut::<N>() {
             *out = *samples;
         }
-        rows = core::mem::take(&mut rows)
-            .get_mut(stride..)
-            .unwrap_or_default();
     }
-    rows
 }
 
 #[cfg(test)]
@@ -759,6 +725,11 @@ mod tests {
     use IntraSmoothMode as SmM;
     use predict_intra_smooth_rect_into_with as smooth;
 
+    /// `[stride, height]` rows of `out`, as wide as the stride.
+    fn rows<T>(out: &mut [T], [stride, height]: [usize; 2]) -> PlaneMut<'_, T> {
+        PlaneMut::new(out, stride, stride, height).unwrap()
+    }
+
     fn rs(lw: u8, lh: u8) -> IntraRectBlockSize {
         IntraRectBlockSize::new(lw, lh).unwrap()
     }
@@ -788,7 +759,8 @@ mod tests {
             ),
         ] {
             let mut out = [99u8; 24];
-            smooth(be, B8, rs(2, 2), mode, SmE::new(&left, &above), &mut out, 6).unwrap();
+            let rows = PlaneMut::new(&mut out, 6, 6, 4).unwrap();
+            smooth(be, B8, rs(2, 2), mode, SmE::new(&left, &above), rows).unwrap();
             for row in 0..4 {
                 assert_eq!(
                     (&out[row * 6..row * 6 + 4], &out[row * 6 + 4..row * 6 + 6]),
@@ -799,7 +771,14 @@ mod tests {
         let (mut o8, mut o16) = ([9u8; 16], [0u16; 16]);
         for (lt, ab) in [(&[1u8; 4][..], &[1u8; 5][..]), (&[1; 5], &[1; 4])] {
             assert!(matches!(
-                smooth(be, B8, rs(2, 2), SmM::Smooth, SmE::new(lt, ab), &mut o8, 4),
+                smooth(
+                    be,
+                    B8,
+                    rs(2, 2),
+                    SmM::Smooth,
+                    SmE::new(lt, ab),
+                    rows(&mut o8, [4, 4])
+                ),
                 Err(ReconError::BufferLengthMismatch { .. })
             ));
         }
@@ -812,8 +791,7 @@ mod tests {
                     rs(2, 2),
                     SmM::Smooth,
                     SmE::new(&lt, &ab),
-                    &mut o16,
-                    4
+                    rows(&mut o16, [4, 4])
                 ),
                 Err(ReconError::SampleOutOfRange { .. })
             ));
@@ -836,50 +814,27 @@ mod tests {
                 rs(2, 2),
                 SmM::Smooth,
                 SmE::new(&[1u8; 5], &[1; 5]),
-                &mut o8,
-                4
+                rows(&mut o8, [4, 4])
             ),
             Err(ReconError::SampleTypeUnsupportedBitDepth {
                 sample_type: "u8",
                 bit_depth: B10
             })
         ));
-        assert!(matches!(
-            smooth(
-                be,
-                B8,
-                rs(2, 2),
-                SmM::Smooth,
-                SmE::new(&left, &above),
-                &mut o8[..15],
-                3
-            ),
-            Err(ReconError::StrideTooSmall { .. })
-        ));
-        assert!(matches!(
-            smooth(
-                be,
-                B8,
-                rs(2, 2),
-                SmM::Smooth,
-                SmE::new(&left, &above),
-                &mut o8[..15],
-                4
-            ),
-            Err(ReconError::BufferLengthMismatch { .. })
-        ));
-        assert!(matches!(
-            smooth(
-                be,
-                B8,
-                rs(6, 6),
-                SmM::Smooth,
-                SmE::new(&[1u8; 65], &[1; 65]),
-                &mut [],
-                usize::MAX
-            ),
-            Err(ReconError::ArithmeticOverflow { .. })
-        ));
+        for size in [[3, 5], [4, 3]] {
+            let narrow = rows(&mut o8[..15], size);
+            assert!(matches!(
+                smooth(
+                    be,
+                    B8,
+                    rs(2, 2),
+                    SmM::Smooth,
+                    SmE::new(&left, &above),
+                    narrow
+                ),
+                Err(ReconError::BufferLengthMismatch { .. })
+            ));
+        }
         let mut st = 0x9e37_79b9_7f4a_7c15u64;
         for bd in [B8, B10] {
             let (max, span) = (bd.max_sample(), u64::from(bd.max_sample()) + 1);
@@ -901,7 +856,8 @@ mod tests {
                     for mode in [SmM::Smooth, SmM::SmoothVertical, SmM::SmoothHorizontal] {
                         let stride = sz.width() + 3;
                         let mut act = vec![0u16; stride * sz.height()];
-                        smooth(be, bd, sz, mode, SmE::new(&lt, &ab), &mut act, stride).unwrap();
+                        let out = rows(&mut act, [stride, sz.height()]);
+                        smooth(be, bd, sz, mode, SmE::new(&lt, &ab), out).unwrap();
                         for row in 0..sz.height() {
                             for col in 0..sz.width() {
                                 assert_eq!(
@@ -924,7 +880,8 @@ mod tests {
                                 ab.iter().map(|&v| v as u8).collect(),
                             );
                             let mut nar = vec![0u8; act.len()];
-                            smooth(be, bd, sz, mode, SmE::new(&l8, &a8), &mut nar, stride).unwrap();
+                            let out = rows(&mut nar, [stride, sz.height()]);
+                            smooth(be, bd, sz, mode, SmE::new(&l8, &a8), out).unwrap();
                             assert!(nar.iter().map(|&v| u16::from(v)).eq(act.iter().copied()));
                         }
                     }

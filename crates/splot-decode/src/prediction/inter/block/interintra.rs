@@ -7,7 +7,7 @@ use splot_core::simd::SimdBackend;
 use splot_recon::{
     BitDepth, CurrentFrameWorkspace, InterIntraMode, IntraCardinalDirection, IntraDcEdges,
     IntraDirectionalAngleEdges, IntraRectBlockSize, IntraSmoothMode, PlaneId as ReconPlaneId,
-    ReconError, ReconSample, predict_intra_cardinal_directional_rect_into,
+    PlaneMut, ReconError, ReconSample, predict_intra_cardinal_directional_rect_into,
     predict_intra_dc_rect_value, predict_intra_ibp_dc_rect_into_with,
 };
 
@@ -100,13 +100,13 @@ inter_fns! {
             scratch.samples.resize(sample_end, T::default());
             let samples = &mut scratch.samples[sample_start..];
             match mode {
-                InterIntraMode::Dc if enable_ibp && !(w == 4 && h == 4) => predict_intra_ibp_dc_rect_into_with(backend, bit_depth, size, dc_edges, samples, w)?,
+                InterIntraMode::Dc if enable_ibp && !(w == 4 && h == 4) => predict_intra_ibp_dc_rect_into_with(backend, bit_depth, size, dc_edges, PlaneMut::new(samples, w, w, h).ok_or(DecodeHeaderStateError::InvalidBlockGeometry)?)?,
                 InterIntraMode::Dc => samples.fill(predict_intra_dc_rect_value(bit_depth, size, dc_edges)?),
                 InterIntraMode::Vertical | InterIntraMode::Horizontal => {
                     let vertical = mode == InterIntraMode::Vertical;
                     let edge = interintra_cardinal_edge(vertical, dc_edges, if vertical { w } else { h }, bit_depth, &mut scratch.fallback_edge)?;
                     let (dir, prep) = if vertical { (IntraCardinalDirection::Vertical, IntraDirectionalAngleEdges::above(edge)) } else { (IntraCardinalDirection::Horizontal, IntraDirectionalAngleEdges::left(edge)) };
-                    predict_intra_cardinal_directional_rect_into(bit_depth, size, dir, prep, samples, w)?;
+                    predict_intra_cardinal_directional_rect_into(bit_depth, size, dir, prep, PlaneMut::new(samples, w, w, h).ok_or(DecodeHeaderStateError::InvalidBlockGeometry)?)?;
                 }
                 InterIntraMode::Smooth => {
                     let sb_mask = block_decoded.sb_size4().saturating_sub(1);

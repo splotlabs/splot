@@ -11,7 +11,7 @@ use crate::error::{len_err, ovf};
 use crate::intra::IntraRectBlockSize;
 #[cfg(target_arch = "x86_64")]
 use crate::wide_kernels::{PaethFn, WideKernels};
-use crate::{BitDepth, PlaneId, ReconError, ReconSample, Result};
+use crate::{BitDepth, PlaneId, PlaneMut, ReconError, ReconSample, Result};
 
 pub(crate) const DIV_LUT_BITS: u8 = 7;
 const DIV_LUT_PREC_BITS: u8 = 9;
@@ -303,55 +303,39 @@ fn dense_dc_edge_sum<T: ReconSample>(samples: &[T], max: u16, every_second: bool
         .map(|narrow| crate::sample_range::sum_samples_with(backend, narrow, every_second))
 }
 
-pub(crate) fn validate_output_shape(
+/// The `size` block of `output`, refused when `output` is smaller.
+pub(crate) fn block_rows<T>(
     size: IntraRectBlockSize,
-    output_len: usize,
-    stride_samples: usize,
-    context: &'static str,
-) -> Result<usize> {
-    let width = size.width();
-    if stride_samples < width {
-        return Err(crate::error::stride_err(stride_samples, width));
-    }
-    let required = (size.height() - 1)
-        .checked_mul(stride_samples)
-        .and_then(|prefix| prefix.checked_add(width))
-        .ok_or(ovf(context))?;
-    if output_len < required {
-        return Err(len_err(required, output_len));
-    }
-    Ok(required)
+    output: PlaneMut<'_, T>,
+) -> Result<PlaneMut<'_, T>> {
+    let have = output.width().saturating_mul(output.height());
+    output
+        .into_sub(0, 0, size.width(), size.height())
+        .ok_or(len_err(size.sample_count(), have))
+}
+
+/// The rows `stride` apart of `out` that hold `width` samples, `width` capped at `stride` when there are several.
+#[cfg(test)]
+pub(crate) fn rows_fitting<T>(out: &mut [T], stride: usize, width: usize) -> PlaneMut<'_, T> {
+    let rows = out
+        .len()
+        .checked_sub(width)
+        .map_or(0, |rest| rest / stride.max(1) + 1);
+    let width = if rows > 1 { width.min(stride) } else { width };
+    PlaneMut::new(out, stride, width, rows).expect("rows that fit")
 }
 
 pub(crate) fn fill_dc_rect_into<T: ReconSample>(
     size: IntraRectBlockSize,
-    output: &mut [T],
-    stride_samples: usize,
+    output: PlaneMut<'_, T>,
     compute_sample: impl FnOnce() -> Result<T>,
 ) -> Result<()> {
-    let required = validate_output_shape(
-        size,
-        output.len(),
-        stride_samples,
-        "intra prediction output buffer length",
-    )?;
+    let output = block_rows(size, output)?;
     let sample = compute_sample()?;
-    fill_validated_output_shape(size, output, stride_samples, required, sample);
-    Ok(())
-}
-
-pub(crate) fn fill_validated_output_shape<T: ReconSample>(
-    size: IntraRectBlockSize,
-    output: &mut [T],
-    stride_samples: usize,
-    required: usize,
-    sample: T,
-) {
-    for row in 0..size.height() {
-        let start = row * stride_samples;
-        output[start..start + size.width()].fill(sample);
+    for row in output.into_rows() {
+        row.fill(sample);
     }
-    debug_assert!(required <= output.len());
+    Ok(())
 }
 
 #[inline]

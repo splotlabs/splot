@@ -70,7 +70,7 @@ helpers! {
         let models = [0, 1].map(|_| [(lcg(st) % (max as usize + 1)) as i32, (lcg(st) % 5000) as i32 - 2500, (lcg(st) % (8 * max as usize + 1)) as i32, max]);
         let mut outs = strides.map(|s| vec![T::try_from_u16(7).unwrap(); s * h]);
         let [u, v] = &mut outs;
-        crate::test_support::with_auto_backend!(backend => cfl_predict_pair(backend, models, &luma, w, [(u.as_mut_slice(), strides[0]), (v.as_mut_slice(), strides[1])])).unwrap();
+        crate::test_support::with_auto_backend!(backend => cfl_predict_pair(backend, models, &luma, w, [PlaneMut::new(u, strides[0], w, h).unwrap(), PlaneMut::new(v, strides[1], w, h).unwrap()])).unwrap();
         for ((out, m), s) in outs.iter().zip(models).zip(strides) {
             for (i, &got) in out.iter().enumerate() {
                 let exp = if i % s < w { cfl_predict(m, i32::from(luma[(i / s) * w + i % s])) as u16 } else { 7 };
@@ -120,7 +120,7 @@ test_fns! {
 }
 
 mod prediction_fixtures {
-    use super::{ReconSample, cfl_predict, cfl_predict_rows};
+    use super::{PlaneMut, ReconSample, cfl_predict, cfl_predict_rows};
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     use super::{
         cfl_native_token_pair, cfl_native_token_single, cfl_predict_pair_u8, cfl_predict_pair_u16,
@@ -132,6 +132,7 @@ mod prediction_fixtures {
     const GUARD: u16 = 165;
 
     helpers! {
+        fn rows<P>(out: &mut [P], [stride, width]: [usize; 2]) -> PlaneMut<'_, P> { let height = out.len() / stride; PlaneMut::new(out, stride, width, height).unwrap() }
         fn check<T: ReconSample, const N: usize>(label: &str, fixture: &Fixture<'_>, mut outputs: [&mut [T]; N], reference: [&[u16]; N], mut run: impl FnMut([&mut [T]; N])) {
             checked_case(
                 label, fixture, &mut outputs,
@@ -187,20 +188,20 @@ mod prediction_fixtures {
                     if !use_native {
                         splot_core::with_simd!(backend, simd => {
                             if let Some(out) = T::u16_slice_mut(&mut output) {
-                                check(label, &fixture, [out], want, |[o]| cfl_predict_rows(simd, models[0], &luma, width, o, stride));
+                                check(label, &fixture, [out], want, |[o]| cfl_predict_rows(simd, models[0], &luma, width, rows(o, [stride, width])));
                             } else {
                                 let out = T::u8_slice_mut(&mut output).unwrap();
-                                check(label, &fixture, [out], want, |[o]| cfl_predict_rows(simd, models[0], &luma, width, o, stride));
+                                check(label, &fixture, [out], want, |[o]| cfl_predict_rows(simd, models[0], &luma, width, rows(o, [stride, width])));
                             }
                         });
                     } else {
                         #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
                         if let Some(token) = selected {
                             if let Some(out) = T::u16_slice_mut(&mut output) {
-                                check(label, &fixture, [out], want, |[o]| cfl_predict_u16(token, models[0], &luma, width, o, stride));
+                                check(label, &fixture, [out], want, |[o]| cfl_predict_u16(token, models[0], &luma, width, rows(o, [stride, width])));
                             } else {
                                 let out = T::u8_slice_mut(&mut output).unwrap();
-                                check(label, &fixture, [out], want, |[o]| cfl_predict_u8(token, models[0], &luma, width, o, stride));
+                                check(label, &fixture, [out], want, |[o]| cfl_predict_u8(token, models[0], &luma, width, rows(o, [stride, width])));
                             }
                         }
                     }
@@ -209,7 +210,7 @@ mod prediction_fixtures {
                 if selected.is_some() { single(&format!("{workload}/rows"), false); }
 
                 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-                let selected_pair = cfl_native_token_pair::<T>(backend, models, luma.len(), width, luma.len() / width.max(1), [(len - 2, stride); 2]);
+                let selected_pair = cfl_native_token_pair::<T>(backend, models, luma.len(), width);
                 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
                 let selected_pair: Option<()> = None;
                 let workload = format!("cfl/pair/{max}/{shape}");
@@ -228,22 +229,22 @@ mod prediction_fixtures {
                                 check(label, &fixture, [u, v], want, |[u, v]| {
                                     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
                                     {
-                                        if let Some(t) = native_tokens[0] { cfl_predict_u16(t, models[0], &luma, width, u, stride); } else { cfl_predict_rows(simd, models[0], &luma, width, u, stride); }
-                                        if let Some(t) = native_tokens[1] { cfl_predict_u16(t, models[1], &luma, width, v, stride); } else { cfl_predict_rows(simd, models[1], &luma, width, v, stride); }
+                                        if let Some(t) = native_tokens[0] { cfl_predict_u16(t, models[0], &luma, width, rows(u, [stride, width])); } else { cfl_predict_rows(simd, models[0], &luma, width, rows(u, [stride, width])); }
+                                        if let Some(t) = native_tokens[1] { cfl_predict_u16(t, models[1], &luma, width, rows(v, [stride, width])); } else { cfl_predict_rows(simd, models[1], &luma, width, rows(v, [stride, width])); }
                                     }
                                     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-                                    { cfl_predict_rows(simd, models[0], &luma, width, u, stride); cfl_predict_rows(simd, models[1], &luma, width, v, stride); }
+                                    { cfl_predict_rows(simd, models[0], &luma, width, rows(u, [stride, width])); cfl_predict_rows(simd, models[1], &luma, width, rows(v, [stride, width])); }
                                 });
                             } else {
                                 let outs = [&mut u, &mut v].map(|o| T::u8_slice_mut(o).unwrap());
                                 check(label, &fixture, outs, want, |[u, v]| {
                                     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
                                     {
-                                        if let Some(t) = native_tokens[0] { cfl_predict_u8(t, models[0], &luma, width, u, stride); } else { cfl_predict_rows(simd, models[0], &luma, width, u, stride); }
-                                        if let Some(t) = native_tokens[1] { cfl_predict_u8(t, models[1], &luma, width, v, stride); } else { cfl_predict_rows(simd, models[1], &luma, width, v, stride); }
+                                        if let Some(t) = native_tokens[0] { cfl_predict_u8(t, models[0], &luma, width, rows(u, [stride, width])); } else { cfl_predict_rows(simd, models[0], &luma, width, rows(u, [stride, width])); }
+                                        if let Some(t) = native_tokens[1] { cfl_predict_u8(t, models[1], &luma, width, rows(v, [stride, width])); } else { cfl_predict_rows(simd, models[1], &luma, width, rows(v, [stride, width])); }
                                     }
                                     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-                                    { cfl_predict_rows(simd, models[0], &luma, width, u, stride); cfl_predict_rows(simd, models[1], &luma, width, v, stride); }
+                                    { cfl_predict_rows(simd, models[0], &luma, width, rows(u, [stride, width])); cfl_predict_rows(simd, models[1], &luma, width, rows(v, [stride, width])); }
                                 });
                             }
                         });
@@ -251,10 +252,10 @@ mod prediction_fixtures {
                         #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
                         if let Some(token) = selected_pair {
                             if let (Some(u), Some(v)) = (T::u16_slice_mut(&mut u), T::u16_slice_mut(&mut v)) {
-                                check(label, &fixture, [u, v], want, |out| cfl_predict_pair_u16(token, models, &luma, width, out, [stride; 2]));
+                                check(label, &fixture, [u, v], want, |out| cfl_predict_pair_u16(token, models, &luma, width, out.map(|o| rows(o, [stride, width]))));
                             } else {
                                 let outs = [&mut u, &mut v].map(|o| T::u8_slice_mut(o).unwrap());
-                                check(label, &fixture, outs, want, |out| cfl_predict_pair_u8(token, models, &luma, width, out, [stride; 2]));
+                                check(label, &fixture, outs, want, |out| cfl_predict_pair_u8(token, models, &luma, width, out.map(|o| rows(o, [stride, width]))));
                             }
                         }
                     }

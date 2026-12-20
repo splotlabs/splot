@@ -5,14 +5,14 @@
 
 use crate::error::ovf;
 use crate::intra_dc_math::{
-    IntraLaneSample, load_lanes, store_lanes, validate_intra_edge_samples, validate_output_shape,
+    IntraLaneSample, block_rows, load_lanes, store_lanes, validate_intra_edge_samples,
     validate_sample_type,
 };
 use fearless_simd::{
     Bytes as _, Simd, SimdBase, i16x16, i32x8, u8x16, u8x32, u16x8, u16x16, u32x8,
 };
 
-use crate::{BitDepth, IntraRectBlockSize, ReconSample, Result};
+use crate::{BitDepth, IntraRectBlockSize, PlaneMut, ReconSample, Result};
 use splot_core::simd::SimdBackend;
 
 const DIP_FEATURE_COUNT: usize = 11;
@@ -39,7 +39,6 @@ impl<'a, T: ReconSample> IntraDipEdges<'a, T> {
 }
 
 /// Writes rectangular DIP intra prediction into caller storage using `backend`.
-#[expect(clippy::too_many_arguments)]
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_dip_rect_into_with<T: ReconSample>(
     backend: SimdBackend,
@@ -48,8 +47,7 @@ pub fn predict_intra_dip_rect_into_with<T: ReconSample>(
     dip_mode: usize,
     dip_transpose: bool,
     edges: IntraDipEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
+    output: PlaneMut<'_, T>,
 ) -> Result<()> {
     validate_sample_type::<T>(bit_depth)?;
     let rows = DIP_ROW_WEIGHTS[usize::from(dip_transpose)]
@@ -59,25 +57,19 @@ pub fn predict_intra_dip_rect_into_with<T: ReconSample>(
     validate_intra_edge_samples(edges.left, extended(edges.left, size.height()), bit_depth)?;
     validate_intra_edge_samples(edges.above, extended(edges.above, size.width()), bit_depth)?;
     validate_intra_edge_samples(core::slice::from_ref(&edges.top_left), 1, bit_depth)?;
-    validate_output_shape(
-        size,
-        output.len(),
-        stride_samples,
-        "DIP intra prediction output buffer length",
-    )?;
+    let mut output = block_rows(size, output)?;
     let features = dip_features(size, edges, dip_transpose);
     let block = DipBlock {
         size,
         max: i32::from(bit_depth.max_sample()),
-        stride: stride_samples,
     };
     let err = || ovf("DIP intra prediction output shape");
     macro_rules! predict {
-        ($view:ident, $view_mut:ident) => {
+        ($view:ident, $sample:ty) => {
             if let (Some(left), Some(above), Some(output)) = (
                 T::$view(edges.left),
                 T::$view(edges.above),
-                T::$view_mut(output),
+                output.reborrow().cast::<$sample>(),
             ) {
                 return splot_core::with_simd!(backend, simd => {
                     predict_dip_samples(simd, block, &features, rows, left, above, output)
@@ -86,8 +78,8 @@ pub fn predict_intra_dip_rect_into_with<T: ReconSample>(
             }
         };
     }
-    predict!(u8_slice, u8_slice_mut);
-    predict!(u16_slice, u16_slice_mut);
+    predict!(u8_slice, u8);
+    predict!(u16_slice, u16);
     Err(err())
 }
 
@@ -95,7 +87,6 @@ pub fn predict_intra_dip_rect_into_with<T: ReconSample>(
 struct DipBlock {
     size: IntraRectBlockSize,
     max: i32,
-    stride: usize,
 }
 
 #[inline]
@@ -106,7 +97,7 @@ fn predict_dip_samples<S: Simd, P: IntraLaneSample>(
     rows: &[[[i16; 16]; DIP_FEATURE_PAIRS]; DIP_GRID_SIDE],
     left: &[P],
     above: &[P],
-    output: &mut [P],
+    output: PlaneMut<'_, P>,
 ) -> Option<()> {
     splot_core::in_scope!(simd, {
         let inputs = (features, rows, left, above);
@@ -219,9 +210,9 @@ type DipInputs<'a, P> = (
 #[inline]
 fn dip_bands<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
     simd: S,
-    DipBlock { size, max, stride }: DipBlock,
+    DipBlock { size, max }: DipBlock,
     (features, rows, left, above): DipInputs<'_, P>,
-    output: &mut [P],
+    output: PlaneMut<'_, P>,
 ) -> Option<()> {
     let height = size.height();
     let up_x = W.trailing_zeros().saturating_sub(3);
@@ -230,7 +221,7 @@ fn dip_bands<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
     let pairs: [i16x16<S>; DIP_FEATURE_PAIRS] =
         features.map(|pair| u32x8::splat(simd, pair).bitcast());
     let [w0, w1] = DIP_LERP_WEIGHTS[up_x as usize].map(|w| u16x16::from_slice(simd, &w));
-    let mut row_start = 0;
+    let mut out_rows = output.into_rows();
     let mut before = if step > 1 {
         load_lanes::<S, P, W, C>(simd, above.first_chunk::<W>()?)?
     } else {
@@ -280,13 +271,11 @@ fn dip_bands<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
                 for (lerp, delta) in lerp.iter_mut().zip(delta) {
                     *lerp += delta;
                 }
-                let row = output.get_mut(row_start..)?.first_chunk_mut::<W>()?;
-                row_start += stride;
+                let row = out_rows.next()?.first_chunk_mut::<W>()?;
                 store_lanes::<S, P, W, C>(simd, lerp.map(|v| v >> up_y), row)?;
             }
         }
-        let row = output.get_mut(row_start..)?.first_chunk_mut::<W>()?;
-        row_start += stride;
+        let row = out_rows.next()?.first_chunk_mut::<W>()?;
         store_lanes::<S, P, W, C>(simd, sampled, row)?;
         before = sampled;
     }
@@ -325,6 +314,7 @@ mod oracle;
 mod tests {
     use super::oracle::spec_dip;
     use super::*;
+    use crate::intra_dc_math::rows_fitting;
     use BitDepth::{Eight as B8, Ten as B10};
     use IntraDipEdges as DipE;
     use predict_intra_dip_rect_into_with as dip;
@@ -373,8 +363,7 @@ mod tests {
                                 mode,
                                 tr,
                                 DipE::new(&lt_t, &ab_t, tl_t),
-                                &mut out,
-                                st,
+                                rows_fitting(&mut out, st, st),
                             )
                             .unwrap();
                             let want = spec_dip((bw, bh, i32::from(max)), (mode, tr), &lt, &ab, tl);
@@ -406,8 +395,7 @@ mod tests {
             3,
             true,
             DipE::new(&lt[..8], &ab[..16], 90),
-            &mut sh,
-            16,
+            rows_fitting(&mut sh, 16, 16),
         )
         .unwrap();
         dip(
@@ -417,8 +405,7 @@ mod tests {
             3,
             true,
             DipE::new(&fl, &fa, 90),
-            &mut fu,
-            16,
+            rows_fitting(&mut fu, 16, 16),
         )
         .unwrap();
         assert_eq!(sh, fu);
@@ -430,8 +417,7 @@ mod tests {
                 DIP_MODE_COUNT,
                 false,
                 DipE::new(&[128u8; 10], &[128; 10], 128),
-                &mut [0; 64],
-                8
+                rows_fitting(&mut [0; 64], 8, 8),
             )
             .is_err()
         );
@@ -443,8 +429,7 @@ mod tests {
                 0,
                 false,
                 DipE::new(&[128u8; 7], &[128; 10], 128),
-                &mut [0; 64],
-                8
+                rows_fitting(&mut [0; 64], 8, 8),
             )
             .is_err()
         );

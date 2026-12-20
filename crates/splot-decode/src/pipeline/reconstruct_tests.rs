@@ -52,7 +52,7 @@ fn inter_sec_tx_secondary_mrl_and_fail_atomic_edge_errors() {
     for (lw, lh, expected, calls) in [(2, 2, 76, 1), (2, 3, 113, 2), (3, 2, 113, 2)] {
         let (mut ws, size, mut n) = (make_ws(16, 16, |_, _| 0), IntraRectBlockSize::new(lw, lh).unwrap(), 0);
         let pred = crate::test_support::with_auto_backend!(b => {
-            super::build_mrl_luma_prediction(b, &mut ws, size, true, |_, sec, out| { n += 1; out.fill(if sec { 150 } else { 76 }); Ok(()) })
+            super::build_mrl_luma_prediction(b, &mut ws, size, true, |_, sec, out| { n += 1; out.into_rows().for_each(|row| row.fill(if sec { 150 } else { 76 })); Ok(()) })
         }).unwrap();
         assert!(n == calls && pred.iter().all(|&s| s == expected));
     }

@@ -6,7 +6,7 @@
 use fearless_simd::{Bytes as _, Select as _, Simd, SimdBase, i16x8, i32x8, u16x8};
 use splot_core::simd::SimdBackend;
 
-use crate::{BitDepth, ReconSample};
+use crate::{BitDepth, PlaneMut, ReconSample};
 
 /// The AV2 § 7.13.6 MHCCP fixed-point precision, in bits.
 pub const MHCCP_BITS: u32 = 16;
@@ -272,7 +272,7 @@ impl MhccpPredictor {
         }
     }
 
-    /// Predicts the block of centre luma `centre` (rows `width` wide: 4 or a multiple of 8) from its `v`0` luma `linear`, both in Q3, into `out`, row `r` at `out`r * stride..`; `false`, writing nothing, when `out` or `linear` is too short or the block shape is not one MHCCP codes.
+    /// Predicts the block of centre luma `centre` (rows `width` wide: 4 or a multiple of 8) from its `v`0` luma `linear`, both in Q3, into the rows of `out`; `false`, writing nothing, when `out` is not exactly the block, `linear` is too short or the block shape is not one MHCCP codes.
     #[must_use]
     pub fn predict_block_with<T: ReconSample>(
         &self,
@@ -280,10 +280,9 @@ impl MhccpPredictor {
         linear: &[i16],
         centre: &[i16],
         width: usize,
-        out: &mut [T],
-        stride: usize,
+        out: PlaneMut<'_, T>,
     ) -> bool {
-        Self::predict_planes_with(backend, [self], linear, centre, width, [(out, stride)])
+        Self::predict_planes_with(backend, [self], linear, centre, width, [out])
     }
 
     /// `Self::predict_block_with` of the `N` planes of `predictors`, which share the block's luma, in one pass over it.
@@ -294,7 +293,7 @@ impl MhccpPredictor {
         linear: &[i16],
         centre: &[i16],
         width: usize,
-        outs: [(&mut [T], usize); N],
+        outs: [PlaneMut<'_, T>; N],
     ) -> bool {
         let height = centre.len() / width.max(1);
         if height == 0
@@ -303,27 +302,29 @@ impl MhccpPredictor {
             || linear.len() < centre.len()
             || outs
                 .iter()
-                .any(|(out, stride)| (height - 1) * stride + width > out.len())
+                .any(|out| (out.width(), out.height()) != (width, height))
         {
             return false;
         }
         let wide = predictors.iter().any(|p| !p.narrow);
-        let strides = outs.each_ref().map(|out| out.1);
         let bits = predictors.first().map_or(8, |p| p.bits);
         macro_rules! run {
-            ($slice_mut:ident) => {{
-                let outs = outs.map(|out| T::$slice_mut(out.0).unwrap_or_default());
+            ($sample:ty) => {{
+                let outs = outs.map(PlaneMut::cast::<$sample>);
+                if outs.iter().any(Option::is_none) {
+                    return false;
+                }
                 if wide {
-                    splot_core::with_simd!(backend, simd => predict_rows::<_, _, N, true>(simd, bits, predictors, linear, centre, width, outs, strides));
+                    splot_core::with_simd!(backend, simd => predict_rows::<_, _, N, true>(simd, bits, predictors, linear, centre, width, outs));
                 } else {
-                    splot_core::with_simd!(backend, simd => predict_rows::<_, _, N, false>(simd, bits, predictors, linear, centre, width, outs, strides));
+                    splot_core::with_simd!(backend, simd => predict_rows::<_, _, N, false>(simd, bits, predictors, linear, centre, width, outs));
                 }
             }};
         }
         if T::u16_slice(&[T::default()]).is_some() {
-            run!(u16_slice_mut);
+            run!(u16);
         } else {
-            run!(u8_slice_mut);
+            run!(u8);
         }
         true
     }
@@ -384,7 +385,6 @@ fn adapt_lanes<S: Simd>(simd: S, param: i32x8<S>, bits: i32, v: i32x8<S>) -> i32
     })
 }
 
-#[expect(clippy::too_many_arguments)]
 #[inline]
 fn predict_rows<S: Simd, P: PredictedSample, const N: usize, const WIDE: bool>(
     simd: S,
@@ -393,8 +393,7 @@ fn predict_rows<S: Simd, P: PredictedSample, const N: usize, const WIDE: bool>(
     linear: &[i16],
     centre: &[i16],
     width: usize,
-    mut outs: [&mut [P]; N],
-    strides: [usize; N],
+    mut outs: [Option<PlaneMut<'_, P>>; N],
 ) {
     let terms = |linear: &[i16; 8], centre: &[i16; 8]| {
         let centre = <i16 as WideLanes>::widen(simd, *centre) >> 3;
@@ -416,18 +415,23 @@ fn predict_rows<S: Simd, P: PredictedSample, const N: usize, const WIDE: bool>(
             .zip(centre.as_chunks::<8>().0);
         for (pair, (linear, centre)) in groups.enumerate() {
             let terms = terms(linear, centre);
-            for ((lanes, out), stride) in lanes.iter().zip(&mut outs).zip(strides) {
+            for (lanes, out) in lanes.iter().zip(outs.iter_mut().flatten()) {
                 let mut rows = [P::from_clipped(0); 8];
                 lanes.store8::<P, WIDE>(simd, &mut rows, terms);
-                let start = 2 * pair * stride;
-                out[start..start + 4].copy_from_slice(&rows[..4]); // splot-copy-ok: publish a 4-wide MHCCP row
-                out[start + stride..start + stride + 4].copy_from_slice(&rows[4..]); // splot-copy-ok: publish a 4-wide MHCCP row
+                for (half, row) in rows.as_chunks::<4>().0.iter().enumerate() {
+                    if let Some(out) = out.row_mut(2 * pair + half) {
+                        out.copy_from_slice(row); // splot-copy-ok: publish a 4-wide MHCCP row
+                    }
+                }
             }
         }
         return;
     }
     let rows = linear.chunks_exact(width).zip(centre.chunks_exact(width));
     for (row, (linear, centre)) in rows.enumerate() {
+        let mut out_rows = outs
+            .each_mut()
+            .map(|out| out.as_mut().and_then(|out| out.row_mut(row)));
         let groups = linear
             .as_chunks::<8>()
             .0
@@ -435,9 +439,10 @@ fn predict_rows<S: Simd, P: PredictedSample, const N: usize, const WIDE: bool>(
             .zip(centre.as_chunks::<8>().0);
         for (group, (linear, centre)) in groups.enumerate() {
             let terms = terms(linear, centre);
-            for ((lanes, out), stride) in lanes.iter().zip(&mut outs).zip(strides) {
-                let at = row * stride + 8 * group;
-                lanes.store8::<P, WIDE>(simd, &mut out[at..at + 8], terms);
+            for (lanes, out) in lanes.iter().zip(&mut out_rows) {
+                if let Some(out) = out.as_deref_mut() {
+                    lanes.store8::<P, WIDE>(simd, &mut out[8 * group..8 * group + 8], terms);
+                }
             }
         }
     }
@@ -542,6 +547,10 @@ fn ceil_log2_usize(value: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rows<T>(out: &mut [T], [stride, bw, bh]: [usize; 3]) -> PlaneMut<'_, T> {
+        PlaneMut::new(out, stride, bw, bh).unwrap()
+    }
     use crate::math::round2_i32;
 
     fn pat_val(st: &mut u64, pat: usize, idx: usize, max: u32) -> u32 {
@@ -685,11 +694,22 @@ mod tests {
                             vec![0u16; 2 * len],
                             vec![0u16; 2 * len],
                         );
-                        assert!(pred.predict_block_with(backend, &lin, &cen, bw, &mut out, stride));
+                        let (near, far) = ([stride, bw, bh], [2 * bw, bw, bh]);
+                        assert!(pred.predict_block_with(
+                            backend,
+                            &lin,
+                            &cen,
+                            bw,
+                            rows(&mut out, near)
+                        ));
                         if bits == 8 {
-                            assert!(
-                                pred.predict_block_with(backend, &lin, &cen, bw, &mut out8, stride)
-                            );
+                            assert!(pred.predict_block_with(
+                                backend,
+                                &lin,
+                                &cen,
+                                bw,
+                                rows(&mut out8, near)
+                            ));
                         }
                         assert!(MhccpPredictor::predict_planes_with(
                             backend,
@@ -697,15 +717,14 @@ mod tests {
                             &lin,
                             &cen,
                             bw,
-                            [(&mut first, stride), (&mut second, 2 * bw)]
+                            [rows(&mut first, near), rows(&mut second, far)]
                         ));
                         assert!(other.predict_block_with(
                             backend,
                             &lin,
                             &cen,
                             bw,
-                            &mut alone,
-                            2 * bw
+                            rows(&mut alone, far)
                         ));
                         assert_eq!((&first, &second), (&out, &alone));
                         for idx in 0..len {
@@ -746,8 +765,7 @@ mod tests {
                 &luma[..l],
                 &luma[..r],
                 bw,
-                &mut out[..olen],
-                st_w
+                PlaneMut::new(&mut out[..olen], st_w, st_w, olen / st_w).unwrap()
             ));
         }
         assert_eq!(out, [0; 64]);

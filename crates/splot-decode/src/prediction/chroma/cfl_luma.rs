@@ -6,6 +6,8 @@
 use super::cfl::{CFL_FILTERS_420, gathered_q3};
 #[cfg(target_arch = "aarch64")]
 pub(super) use neon::{cfl_predict_pair_u8, cfl_predict_pair_u16, cfl_predict_u8, cfl_predict_u16};
+#[cfg(target_arch = "x86_64")]
+use splot_recon::PlaneMut;
 
 #[cfg(target_arch = "x86_64")]
 pub(super) type LumaToken = fearless_simd::Avx2;
@@ -694,17 +696,14 @@ macro_rules! cfl_predict_constants {
 }
 
 macro_rules! cfl_narrow_rows {
-    ($width:literal, $luma:ident, $(($out:ident, $stride:ident, $samples:ident)),+) => {
-        $(let mut $out = &mut *$out;)+
+    ($width:literal, $luma:ident, $(($out:ident, $samples:ident)),+) => {
+        $(let mut $out = $out.into_rows();)+
         for luma in $luma.chunks_exact(16) {
             $(
                 for samples in $samples(luma).as_chunks::<$width>().0 {
-                    if let Some(out) = $out.first_chunk_mut::<$width>() {
+                    if let Some(out) = $out.next().and_then(<[_]>::first_chunk_mut::<$width>) {
                         *out = *samples;
                     }
-                    $out = core::mem::take(&mut $out)
-                        .get_mut($stride..)
-                        .unwrap_or_default();
                 }
             )+
         }
@@ -712,19 +711,19 @@ macro_rules! cfl_narrow_rows {
 }
 
 macro_rules! cfl_rows {
-    ($width:ident, $luma:ident, $(($out:ident, $stride:ident, $samples:ident)),+) => {
+    ($width:ident, $luma:ident, $(($out:ident, $samples:ident)),+) => {
         match $width {
             4 => {
-                cfl_narrow_rows!(4, $luma, $(($out, $stride, $samples)),+);
+                cfl_narrow_rows!(4, $luma, $(($out, $samples)),+);
             }
             8 => {
-                cfl_narrow_rows!(8, $luma, $(($out, $stride, $samples)),+);
+                cfl_narrow_rows!(8, $luma, $(($out, $samples)),+);
             }
             _ => {
-                $(let mut $out = &mut *$out;)+
+                $(let mut $out = $out.into_rows();)+
                 for luma in $luma.chunks_exact($width) {
                     $(
-                        let out = $out.get_mut(..$width).unwrap_or_default();
+                        let out = $out.next().unwrap_or_default();
                         for (out, luma) in out
                             .as_chunks_mut::<16>()
                             .0
@@ -733,9 +732,6 @@ macro_rules! cfl_rows {
                         {
                             *out = $samples(luma);
                         }
-                        $out = core::mem::take(&mut $out)
-                            .get_mut($stride..)
-                            .unwrap_or_default();
                     )+
                 }
             }
@@ -750,8 +746,7 @@ fearless_simd::kernel!(
         model: [i32; 4],
         luma: &[i16],
         width: usize,
-        out: &mut [u8],
-        stride: usize,
+        out: PlaneMut<'_, u8>,
     ) {
         use core::arch::x86_64::{
             __m256i, _mm_packus_epi16, _mm256_abs_epi16, _mm256_add_epi16, _mm256_castsi256_si128,
@@ -767,7 +762,7 @@ fearless_simd::kernel!(
                 _mm_packus_epi16(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
             u8x16::simd_from(token, packed).into()
         };
-        cfl_rows!(width, luma, (out, stride, samples));
+        cfl_rows!(width, luma, (out, samples));
     }
 );
 
@@ -778,8 +773,7 @@ fearless_simd::kernel!(
         model: [i32; 4],
         luma: &[i16],
         width: usize,
-        out: &mut [u16],
-        stride: usize,
+        out: PlaneMut<'_, u16>,
     ) {
         use core::arch::x86_64::{
             __m256i, _mm256_abs_epi16, _mm256_add_epi16, _mm256_max_epi16, _mm256_min_epi16,
@@ -794,7 +788,7 @@ fearless_simd::kernel!(
             let v = cfl_predict16!(token, luma, [average, sign, scale, dc]);
             u16x16::simd_from(token, _mm256_min_epi16(_mm256_max_epi16(v, zero), max)).into()
         };
-        cfl_rows!(width, luma, (out, stride, samples));
+        cfl_rows!(width, luma, (out, samples));
     }
 );
 
@@ -805,8 +799,7 @@ fearless_simd::kernel!(
         models: [[i32; 4]; 2],
         luma: &[i16],
         width: usize,
-        outs: [&mut [u8]; 2],
-        strides: [usize; 2],
+        outs: [PlaneMut<'_, u8>; 2],
     ) {
         use core::arch::x86_64::{
             __m256i, _mm_packus_epi16, _mm256_abs_epi16, _mm256_add_epi16, _mm256_castsi256_si128,
@@ -823,13 +816,8 @@ fearless_simd::kernel!(
         };
         let u_samples = |luma: &[i16]| samples(u_constants, luma);
         let v_samples = |luma: &[i16]| samples(v_constants, luma);
-        let ([u, v], [u_stride, v_stride]) = (outs, strides);
-        cfl_rows!(
-            width,
-            luma,
-            (u, u_stride, u_samples),
-            (v, v_stride, v_samples)
-        );
+        let [u, v] = outs;
+        cfl_rows!(width, luma, (u, u_samples), (v, v_samples));
     }
 );
 
@@ -840,8 +828,7 @@ fearless_simd::kernel!(
         models: [[i32; 4]; 2],
         luma: &[i16],
         width: usize,
-        outs: [&mut [u16]; 2],
-        strides: [usize; 2],
+        outs: [PlaneMut<'_, u16>; 2],
     ) {
         use core::arch::x86_64::{
             __m256i, _mm256_abs_epi16, _mm256_add_epi16, _mm256_max_epi16, _mm256_min_epi16,
@@ -858,13 +845,8 @@ fearless_simd::kernel!(
         };
         let u_samples = |luma: &[i16]| samples(u_constants, luma);
         let v_samples = |luma: &[i16]| samples(v_constants, luma);
-        let ([u, v], [u_stride, v_stride]) = (outs, strides);
-        cfl_rows!(
-            width,
-            luma,
-            (u, u_stride, u_samples),
-            (v, v_stride, v_samples)
-        );
+        let [u, v] = outs;
+        cfl_rows!(width, luma, (u, u_samples), (v, v_samples));
     }
 );
 
@@ -879,6 +861,7 @@ mod neon {
     use fearless_simd::{Neon, Simd as _, SimdBase as _, SimdFrom as _, i16x8, u8x16, u16x8};
 
     use super::{CFL_FILTERS_420, Luma420Block, tap_rows};
+    use splot_recon::PlaneMut;
 
     static WEIGHTS: [[[[[u8; 16]; 3]; 3]; 3]; 3] = {
         let mut table = [[[[[0; 16]; 3]; 3]; 3]; 3];
@@ -1073,8 +1056,7 @@ mod neon {
             model: [i32; 4],
             luma: &[i16],
             width: usize,
-            out: &mut [u8],
-            stride: usize,
+            out: PlaneMut<'_, u8>,
         ) {
             let constants = constants(model);
             let samples = |luma: &[i16]| -> [u8; 16] {
@@ -1082,7 +1064,7 @@ mod neon {
                 let high = vqmovun_s16(predict8(token, constants, &luma[8..]));
                 u8x16::simd_from(token, vcombine_u8(low, high)).into()
             };
-            cfl_rows!(width, luma, (out, stride, samples));
+            cfl_rows!(width, luma, (out, samples));
         }
     );
 
@@ -1093,8 +1075,7 @@ mod neon {
             models: [[i32; 4]; 2],
             luma: &[i16],
             width: usize,
-            outs: [&mut [u8]; 2],
-            strides: [usize; 2],
+            outs: [PlaneMut<'_, u8>; 2],
         ) {
             let [u_constants, v_constants] = models.map(|model| constants(model));
             let samples = |constants: [int16x8_t; 4], luma: &[i16]| -> [u8; 16] {
@@ -1104,13 +1085,8 @@ mod neon {
             };
             let u_samples = |luma: &[i16]| samples(u_constants, luma);
             let v_samples = |luma: &[i16]| samples(v_constants, luma);
-            let ([u, v], [u_stride, v_stride]) = (outs, strides);
-            cfl_rows!(
-                width,
-                luma,
-                (u, u_stride, u_samples),
-                (v, v_stride, v_samples)
-            );
+            let [u, v] = outs;
+            cfl_rows!(width, luma, (u, u_samples), (v, v_samples));
         }
     );
 
@@ -1121,8 +1097,7 @@ mod neon {
             models: [[i32; 4]; 2],
             luma: &[i16],
             width: usize,
-            outs: [&mut [u16]; 2],
-            strides: [usize; 2],
+            outs: [PlaneMut<'_, u16>; 2],
         ) {
             let [u_constants, v_constants] = models.map(|model| constants(model));
             let (zero, max) = (vdupq_n_s16(0), vdupq_n_s16(models[0][3] as i16));
@@ -1140,13 +1115,8 @@ mod neon {
             };
             let u_samples = |luma: &[i16]| samples(u_constants, luma);
             let v_samples = |luma: &[i16]| samples(v_constants, luma);
-            let ([u, v], [u_stride, v_stride]) = (outs, strides);
-            cfl_rows!(
-                width,
-                luma,
-                (u, u_stride, u_samples),
-                (v, v_stride, v_samples)
-            );
+            let [u, v] = outs;
+            cfl_rows!(width, luma, (u, u_samples), (v, v_samples));
         }
     );
 
@@ -1157,8 +1127,7 @@ mod neon {
             model: [i32; 4],
             luma: &[i16],
             width: usize,
-            out: &mut [u16],
-            stride: usize,
+            out: PlaneMut<'_, u16>,
         ) {
             let constants = constants(model);
             let (zero, max) = (vdupq_n_s16(0), vdupq_n_s16(model[3] as i16));
@@ -1174,7 +1143,7 @@ mod neon {
                     .combine_u16x8(clip(&luma[..8]), clip(&luma[8..]))
                     .into()
             };
-            cfl_rows!(width, luma, (out, stride, samples));
+            cfl_rows!(width, luma, (out, samples));
         }
     );
 }

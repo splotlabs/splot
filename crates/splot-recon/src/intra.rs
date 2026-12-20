@@ -12,7 +12,7 @@ use crate::intra_dc_math::{
 };
 #[cfg(target_arch = "x86_64")]
 use crate::wide_kernels::{PaletteFn, WideKernels};
-use crate::{BitDepth, ReconError, ReconSample, Result};
+use crate::{BitDepth, PlaneMut, ReconError, ReconSample, Result};
 use fearless_simd::{Bytes as _, Simd, SimdBase, u8x16, u16x8};
 #[cfg(target_arch = "x86_64")]
 use fearless_simd::{SimdCombine as _, u8x64};
@@ -102,10 +102,9 @@ pub fn predict_intra_dc_rect_into<T: ReconSample>(
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     edges: IntraDcEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
+    output: PlaneMut<'_, T>,
 ) -> Result<()> {
-    fill_dc_rect_into(size, output, stride_samples, || {
+    fill_dc_rect_into(size, output, || {
         predict_intra_dc_rect_value(bit_depth, size, edges)
     })
 }
@@ -413,8 +412,7 @@ mod tests {
             B8,
             rs(2, 3),
             DcE::left(&[1, 2, 3, 4, 5, 6, 7, 8]),
-            &mut out,
-            6,
+            PlaneMut::new(&mut out, 6, 6, 8).unwrap(),
         )
         .unwrap();
         assert!(out.chunks_exact(6).all(|r| r == [5, 5, 5, 5, 99, 99]));
@@ -437,9 +435,10 @@ mod tests {
         assert!(dc_val(B10, rs(2, 2), DcE::left(&[1u8; 4])).is_err());
         assert!(dc_val(B8, rs(2, 2), DcE::left(&[256u16, 2, 3, 4])).is_err());
         let mut short = [0u8; 15];
-        assert!(dc_into(B8, rs(2, 2), DcE::left(&[1; 4]), &mut short, 3).is_err());
-        assert!(dc_into(B8, rs(2, 2), DcE::left(&[1; 4]), &mut short, 4).is_err());
-        assert!(dc_into(B8, rs(2, 2), DcE::left(&[1u8; 4]), &mut [], usize::MAX).is_err());
+        for (width, height) in [(3, 5), (4, 3), (0, 0)] {
+            let rows = PlaneMut::new(&mut short, width.max(1), width, height).unwrap();
+            assert!(dc_into(B8, rs(2, 2), DcE::left(&[1; 4]), rows).is_err());
+        }
     }
 }
 

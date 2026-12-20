@@ -6,10 +6,8 @@
 use splot_core::simd::SimdBackend;
 
 use crate::error::{bad_depth, ovf, param_err};
-use crate::intra_dc_math::{
-    validate_intra_edge_samples, validate_output_shape, validate_sample_type,
-};
-use crate::{BitDepth, IntraRectBlockSize, ReconSample, Result};
+use crate::intra_dc_math::{block_rows, validate_intra_edge_samples, validate_sample_type};
+use crate::{BitDepth, IntraRectBlockSize, PlaneMut, ReconSample, Result};
 
 pub use crate::intra_edge_filter::filter_intra_edge_corner;
 
@@ -272,19 +270,10 @@ pub fn predict_intra_directional_angle_rect_into_with<T: ReconSample>(
     size: IntraRectBlockSize,
     angle: IntraDirectionalAngle,
     edges: IntraDirectionalAngleEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
+    output: PlaneMut<'_, T>,
 ) -> Result<()> {
-    let edge = validate_inputs(bit_depth, size, angle, edges, output.len(), stride_samples)?;
-    write_prediction(
-        backend,
-        bit_depth,
-        size,
-        angle,
-        edge,
-        output,
-        stride_samples,
-    )
+    let edge = validate_inputs(bit_depth, size, angle, edges)?;
+    write_prediction(backend, bit_depth, size, angle, edge, output)
 }
 
 /// Writes a supported middle AV2 §7.13.2.8 directional prediction into caller storage using caller-selected `backend`.
@@ -295,11 +284,9 @@ pub fn predict_intra_middle_directional_angle_rect_into_with<T: ReconSample>(
     size: IntraRectBlockSize,
     angle: IntraMiddleDirectionalAngle,
     edges: IntraMiddleDirectionalAngleEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
+    output: PlaneMut<'_, T>,
 ) -> Result<()> {
-    let [left, above] =
-        validate_middle_inputs(bit_depth, size, edges, output.len(), stride_samples)?;
+    let [left, above] = validate_middle_inputs(bit_depth, size, edges)?;
     dispatch_middle(
         backend,
         bit_depth,
@@ -309,7 +296,6 @@ pub fn predict_intra_middle_directional_angle_rect_into_with<T: ReconSample>(
         0,
         [left, above],
         output,
-        stride_samples,
     )
 }
 
@@ -321,23 +307,14 @@ pub fn predict_intra_middle_directional_angle_rect_idif_into_with<T: ReconSample
     size: IntraRectBlockSize,
     angle: IntraMiddleDirectionalAngle,
     edges: IntraMiddleDirectionalAngleIdifEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
+    output: PlaneMut<'_, T>,
 ) -> Result<()> {
     predict_intra_middle_directional_angle_rect_idif_mrl_into_with(
-        backend,
-        bit_depth,
-        size,
-        angle,
-        edges,
-        0,
-        output,
-        stride_samples,
+        backend, bit_depth, size, angle, edges, 0, output,
     )
 }
 
 /// Writes a luma IDIF middle directional prediction with AV2 §5.20.5.5 `MrlIndex` using caller-selected `backend`.
-#[expect(clippy::too_many_arguments)]
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_middle_directional_angle_rect_idif_mrl_into_with<T: ReconSample>(
     backend: SimdBackend,
@@ -346,17 +323,9 @@ pub fn predict_intra_middle_directional_angle_rect_idif_mrl_into_with<T: ReconSa
     angle: IntraMiddleDirectionalAngle,
     edges: IntraMiddleDirectionalAngleIdifMrlEdges<'_, T>,
     mrl_index: usize,
-    output: &mut [T],
-    stride_samples: usize,
+    output: PlaneMut<'_, T>,
 ) -> Result<()> {
-    let [left, above] = validate_middle_idif_mrl_inputs(
-        bit_depth,
-        size,
-        edges,
-        mrl_index,
-        output.len(),
-        stride_samples,
-    )?;
+    let [left, above] = validate_middle_idif_mrl_inputs(bit_depth, size, edges, mrl_index)?;
     dispatch_middle(
         backend,
         bit_depth,
@@ -366,7 +335,6 @@ pub fn predict_intra_middle_directional_angle_rect_idif_mrl_into_with<T: ReconSa
         mrl_index,
         [left, above],
         output,
-        stride_samples,
     )
 }
 
@@ -378,23 +346,14 @@ pub fn predict_intra_directional_angle_rect_one_sided_idif_into_with<T: ReconSam
     size: IntraRectBlockSize,
     angle: IntraDirectionalAngle,
     edges: IntraDirectionalAngleIdifEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
+    output: PlaneMut<'_, T>,
 ) -> Result<()> {
     predict_intra_directional_angle_rect_one_sided_idif_mrl_into_with(
-        backend,
-        bit_depth,
-        size,
-        angle,
-        edges,
-        0,
-        output,
-        stride_samples,
+        backend, bit_depth, size, angle, edges, 0, output,
     )
 }
 
 /// Writes a supported luma IDIF one-sided directional prediction at a §5.20.5.5 `mrl_index` using caller-selected `backend`.
-#[expect(clippy::too_many_arguments)]
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_directional_angle_rect_one_sided_idif_mrl_into_with<T: ReconSample>(
     backend: SimdBackend,
@@ -403,27 +362,10 @@ pub fn predict_intra_directional_angle_rect_one_sided_idif_mrl_into_with<T: Reco
     angle: IntraDirectionalAngle,
     edges: IntraDirectionalAngleIdifEdges<'_, T>,
     mrl_index: usize,
-    output: &mut [T],
-    stride_samples: usize,
+    output: PlaneMut<'_, T>,
 ) -> Result<()> {
-    let edge = validate_one_sided_idif_inputs(
-        bit_depth,
-        size,
-        angle,
-        edges,
-        mrl_index,
-        output.len(),
-        stride_samples,
-    )?;
-    write_one_sided_idif_prediction(
-        backend,
-        bit_depth,
-        size,
-        angle,
-        edge,
-        mrl_index,
-        (output, stride_samples),
-    )
+    let edge = validate_one_sided_idif_inputs(bit_depth, size, angle, edges, mrl_index)?;
+    write_one_sided_idif_prediction(backend, bit_depth, size, angle, edge, mrl_index, output)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -438,20 +380,8 @@ struct MiddleDirectionalAngleBranch {
     dy: u16,
 }
 
-fn validate_common<T: ReconSample>(
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    output_len: usize,
-    stride_samples: usize,
-) -> Result<()> {
-    validate_sample_type::<T>(bit_depth)?;
-    validate_output_shape(
-        size,
-        output_len,
-        stride_samples,
-        "intra prediction output buffer length",
-    )?;
-    Ok(())
+fn validate_common<T: ReconSample>(bit_depth: BitDepth) -> Result<()> {
+    validate_sample_type::<T>(bit_depth)
 }
 
 fn validate_inputs<T: ReconSample>(
@@ -459,10 +389,8 @@ fn validate_inputs<T: ReconSample>(
     size: IntraRectBlockSize,
     angle: IntraDirectionalAngle,
     edges: IntraDirectionalAngleEdges<'_, T>,
-    output_len: usize,
-    stride_samples: usize,
 ) -> Result<&[T]> {
-    validate_common::<T>(bit_depth, size, output_len, stride_samples)?;
+    validate_common::<T>(bit_depth)?;
     let edge = (if angle.uses_above_edge() {
         edges.above
     } else {
@@ -487,10 +415,8 @@ fn validate_middle_inputs<T: ReconSample>(
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     edges: IntraMiddleDirectionalAngleEdges<'_, T>,
-    output_len: usize,
-    stride_samples: usize,
 ) -> Result<[&[T]; 2]> {
-    validate_common::<T>(bit_depth, size, output_len, stride_samples)?;
+    validate_common::<T>(bit_depth)?;
     let left = edges
         .left_with_minus_one
         .ok_or(param_err("missing middle directional intra left edge"))?;
@@ -507,10 +433,8 @@ fn validate_middle_idif_mrl_inputs<T: ReconSample>(
     size: IntraRectBlockSize,
     edges: IntraMiddleDirectionalAngleIdifMrlEdges<'_, T>,
     mrl_index: usize,
-    output_len: usize,
-    stride_samples: usize,
 ) -> Result<[&[T]; 2]> {
-    validate_common::<T>(bit_depth, size, output_len, stride_samples)?;
+    validate_common::<T>(bit_depth)?;
     let left = edges
         .left_idif
         .ok_or(param_err("missing middle directional MRL IDIF left edge"))?;
@@ -547,11 +471,11 @@ fn write_prediction<T: ReconSample>(
     size: IntraRectBlockSize,
     angle: IntraDirectionalAngle,
     edge: &[T],
-    output: &mut [T],
-    stride_samples: usize,
+    output: PlaneMut<'_, T>,
 ) -> Result<()> {
+    let output = block_rows(size, output)?;
     if angle == IntraDirectionalAngle::D45 {
-        copy_diagonal(size, &edge[1..], output, stride_samples);
+        copy_diagonal(size, &edge[1..], output);
         return Ok(());
     }
     dispatch_one_sided(
@@ -563,17 +487,12 @@ fn write_prediction<T: ReconSample>(
         edge,
         0,
         output,
-        stride_samples,
     )
 }
 
-fn copy_diagonal<T: Copy>(size: IntraRectBlockSize, edge: &[T], output: &mut [T], stride: usize) {
-    for (row, window) in output
-        .chunks_mut(stride)
-        .take(size.height())
-        .zip(edge.windows(size.width()))
-    {
-        row[..size.width()].copy_from_slice(window); // splot-copy-ok: publish the projected D45 edge
+fn copy_diagonal<T: Copy>(size: IntraRectBlockSize, edge: &[T], output: PlaneMut<'_, T>) {
+    for (row, window) in output.into_rows().zip(edge.windows(size.width())) {
+        row.copy_from_slice(window); // splot-copy-ok: publish the projected D45 edge
     }
 }
 
@@ -586,31 +505,17 @@ fn dispatch_one_sided<T: ReconSample>(
     filter: lines::LineFilter,
     edge: &[T],
     mrl_index: usize,
-    output: &mut [T],
-    stride_samples: usize,
+    output: PlaneMut<'_, T>,
 ) -> Result<()> {
-    if let (Some(edge), Some(output)) = (T::u8_slice(edge), T::u8_slice_mut(output)) {
+    let mut output = output;
+    if let (Some(edge), Some(output)) = (T::u8_slice(edge), output.reborrow().cast::<u8>()) {
         return write_one_sided_lines(
-            backend,
-            bit_depth,
-            size,
-            angle,
-            filter,
-            edge,
-            mrl_index,
-            (output, stride_samples),
+            backend, bit_depth, size, angle, filter, edge, mrl_index, output,
         );
     }
-    if let (Some(edge), Some(output)) = (T::u16_slice(edge), T::u16_slice_mut(output)) {
+    if let (Some(edge), Some(output)) = (T::u16_slice(edge), output.cast::<u16>()) {
         return write_one_sided_lines(
-            backend,
-            bit_depth,
-            size,
-            angle,
-            filter,
-            edge,
-            mrl_index,
-            (output, stride_samples),
+            backend, bit_depth, size, angle, filter, edge, mrl_index, output,
         );
     }
     Err(bad_depth::<T>(bit_depth))
@@ -625,7 +530,7 @@ fn write_one_sided_lines<P: lines::LineSample>(
     filter: lines::LineFilter,
     edge: &[P],
     mrl_index: usize,
-    (output, stride_samples): (&mut [P], usize),
+    output: PlaneMut<'_, P>,
 ) -> Result<()> {
     let front = usize::from(filter == lines::LineFilter::Bilinear);
     let padded = lines::PaddedEdge::new(edge, front, bit_depth.max_sample())?;
@@ -637,7 +542,6 @@ fn write_one_sided_lines<P: lines::LineSample>(
         &padded,
         mrl_index,
         output,
-        stride_samples,
     )
 }
 
@@ -647,10 +551,8 @@ fn validate_one_sided_idif_inputs<T: ReconSample>(
     angle: IntraDirectionalAngle,
     edges: IntraDirectionalAngleIdifEdges<'_, T>,
     mrl_index: usize,
-    output_len: usize,
-    stride_samples: usize,
 ) -> Result<&[T]> {
-    validate_common::<T>(bit_depth, size, output_len, stride_samples)?;
+    validate_common::<T>(bit_depth)?;
     if edges.is_above != angle.uses_above_edge() {
         return Err(param_err("mismatched one-sided IDIF directional edge"));
     }
@@ -704,10 +606,11 @@ fn write_one_sided_idif_prediction<T: ReconSample>(
     angle: IntraDirectionalAngle,
     edge: &[T],
     mrl_index: usize,
-    (output, stride_samples): (&mut [T], usize),
+    output: PlaneMut<'_, T>,
 ) -> Result<()> {
+    let output = block_rows(size, output)?;
     if angle == IntraDirectionalAngle::D45 {
-        copy_diagonal(size, &edge[3 + mrl_index..], output, stride_samples);
+        copy_diagonal(size, &edge[3 + mrl_index..], output);
         return Ok(());
     }
     dispatch_one_sided(
@@ -719,7 +622,6 @@ fn write_one_sided_idif_prediction<T: ReconSample>(
         edge,
         mrl_index,
         output,
-        stride_samples,
     )
 }
 
@@ -732,13 +634,13 @@ fn dispatch_middle<T: ReconSample>(
     filter: lines::LineFilter,
     mrl_index: usize,
     [left, above]: [&[T]; 2],
-    output: &mut [T],
-    stride_samples: usize,
+    output: PlaneMut<'_, T>,
 ) -> Result<()> {
+    let mut output = block_rows(size, output)?;
     if let (Some(left), Some(above), Some(output)) = (
         T::u8_slice(left),
         T::u8_slice(above),
-        T::u8_slice_mut(output),
+        output.reborrow().cast::<u8>(),
     ) {
         return write_middle_lines(
             backend,
@@ -749,13 +651,12 @@ fn dispatch_middle<T: ReconSample>(
             mrl_index,
             [left, above],
             output,
-            stride_samples,
         );
     }
     if let (Some(left), Some(above), Some(output)) = (
         T::u16_slice(left),
         T::u16_slice(above),
-        T::u16_slice_mut(output),
+        output.cast::<u16>(),
     ) {
         return write_middle_lines(
             backend,
@@ -766,7 +667,6 @@ fn dispatch_middle<T: ReconSample>(
             mrl_index,
             [left, above],
             output,
-            stride_samples,
         );
     }
     Err(bad_depth::<T>(bit_depth))
@@ -781,8 +681,7 @@ fn write_middle_lines<P: lines::LineSample>(
     filter: lines::LineFilter,
     mrl_index: usize,
     [left, above]: [&[P]; 2],
-    output: &mut [P],
-    stride_samples: usize,
+    output: PlaneMut<'_, P>,
 ) -> Result<()> {
     let max = bit_depth.max_sample();
     let idif = filter == lines::LineFilter::Idif;
@@ -799,7 +698,6 @@ fn write_middle_lines<P: lines::LineSample>(
             (edge_front, front),
             max,
             output,
-            stride_samples,
         );
     }
     let (padded_left, padded_above) = (
@@ -815,7 +713,6 @@ fn write_middle_lines<P: lines::LineSample>(
         [&padded_left, &padded_above],
         [front; 2],
         output,
-        stride_samples,
     )
 }
 

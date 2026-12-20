@@ -10,9 +10,9 @@ use splot_core::simd::SimdBackend;
 
 use crate::KernelSelection;
 use crate::intra_dc_math::{
-    IntraLaneSample, validate_intra_edge_samples, validate_output_shape, validate_sample_type,
+    IntraLaneSample, block_rows, validate_intra_edge_samples, validate_sample_type,
 };
-use crate::{BitDepth, IntraRectBlockSize, ReconSample, Result};
+use crate::{BitDepth, IntraRectBlockSize, PlaneMut, ReconSample, Result};
 
 /// Caller-provided prepared edge samples for AV2 §7.13.2.2 basic prediction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -43,7 +43,6 @@ pub(crate) fn paeth_kernel(kernels: KernelSelection, size: IntraRectBlockSize) -
 }
 
 #[inline]
-#[expect(clippy::too_many_arguments)]
 fn run_paeth<O: IntraLaneSample>(
     backend: SimdBackend,
     kernels: KernelSelection,
@@ -51,18 +50,17 @@ fn run_paeth<O: IntraLaneSample>(
     left: &[O],
     above: &[O],
     top_left: u16,
-    output: &mut [O],
-    stride_samples: usize,
+    output: PlaneMut<'_, O>,
 ) {
     let selection = paeth_kernel(kernels, size);
     #[cfg(target_arch = "x86_64")]
     if let Some(wide) = selection.wide() {
-        return O::wide_paeth(wide)(size, (left, above, top_left), output, stride_samples);
+        return O::wide_paeth(wide)(size, (left, above, top_left), output);
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = selection;
     splot_core::with_simd!(backend, simd => {
-        paeth_rows(simd, size, left, above, top_left, output, stride_samples);
+        paeth_rows(simd, size, left, above, top_left, output);
     });
 }
 
@@ -74,26 +72,16 @@ pub fn predict_intra_paeth_rect_into_with<T: ReconSample>(
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     edges: IntraPaethEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
+    output: PlaneMut<'_, T>,
 ) -> Result<()> {
     macro_rules! dispatch {
-        ($slice:ident, $slice_mut:ident, $tl:expr) => {
+        ($slice:ident, $sample:ty, $tl:expr, $output:ident) => {
             if let (Some(left), Some(above), Some(output)) = (
                 T::$slice(edges.left),
                 T::$slice(edges.above),
-                T::$slice_mut(&mut *output),
+                $output.reborrow().cast::<$sample>(),
             ) {
-                run_paeth(
-                    backend,
-                    kernels,
-                    size,
-                    left,
-                    above,
-                    $tl,
-                    output,
-                    stride_samples,
-                );
+                run_paeth(backend, kernels, size, left, above, $tl, output);
                 return Ok(());
             }
         };
@@ -102,15 +90,10 @@ pub fn predict_intra_paeth_rect_into_with<T: ReconSample>(
     validate_intra_edge_samples(edges.left, size.height(), bit_depth)?;
     validate_intra_edge_samples(edges.above, size.width(), bit_depth)?;
     validate_intra_edge_samples(core::slice::from_ref(&edges.top_left), 1, bit_depth)?;
-    validate_output_shape(
-        size,
-        output.len(),
-        stride_samples,
-        "PAETH intra prediction output buffer length",
-    )?;
+    let mut output = block_rows(size, output)?;
     let tl = edges.top_left.to_u16();
-    dispatch!(u16_slice, u16_slice_mut, tl);
-    dispatch!(u8_slice, u8_slice_mut, tl);
+    dispatch!(u16_slice, u16, tl, output);
+    dispatch!(u8_slice, u8, tl, output);
     Err(crate::error::bad_depth::<T>(bit_depth))
 }
 
@@ -121,10 +104,10 @@ fn paeth_rows<S: Simd, O: IntraLaneSample>(
     left: &[O],
     above: &[O],
     top_left: u16,
-    output: &mut [O],
-    stride_samples: usize,
+    output: PlaneMut<'_, O>,
 ) {
     let (width, height) = (size.width(), size.height());
+    let mut out_rows = output.into_rows();
     let top_left = i16x16::splat(simd, top_left as i16);
     let lane = |value: O| value.to_u16() as i16;
     if width < 16 {
@@ -146,16 +129,14 @@ fn paeth_rows<S: Simd, O: IntraLaneSample>(
                 paeth_lanes(above, left, top_left).bitcast(),
                 &mut values,
             );
-            for (r, samples) in values.chunks_exact(width).enumerate() {
-                let start = (row + r) * stride_samples;
-                output[start..start + width].copy_from_slice(samples); // splot-copy-ok: publish one PAETH row
+            for (samples, out) in values.chunks_exact(width).zip(&mut out_rows) {
+                out.copy_from_slice(samples); // splot-copy-ok: publish one PAETH row
             }
         }
         return;
     }
-    for (row, &left) in left.iter().take(height).enumerate() {
+    for (&left, target) in left.iter().take(height).zip(out_rows) {
         let left = i16x16::splat(simd, lane(left));
-        let target = &mut output[row * stride_samples..row * stride_samples + width];
         for (target, above) in target
             .as_chunks_mut::<16>()
             .0
@@ -175,8 +156,7 @@ pub(crate) fn paeth_rows_wide<S: Simd, O: IntraLaneSample>(
     simd: S,
     size: IntraRectBlockSize,
     (left, above, top_left): (&[O], &[O], u16),
-    output: &mut [O],
-    stride_samples: usize,
+    output: PlaneMut<'_, O>,
 ) {
     let (width, height) = (size.width(), size.height());
     debug_assert!(width <= 64);
@@ -187,10 +167,9 @@ pub(crate) fn paeth_rows_wide<S: Simd, O: IntraLaneSample>(
         let above = u16x32::load_array_ref(simd, &above).bitcast::<i16x32<S>>();
         *column = (above, (above - top_left).abs(), above - top_left - top_left);
     }
-    for (row, &left) in left.iter().take(height).enumerate() {
+    for (&left, target) in left.iter().take(height).zip(output.into_rows()) {
         let left = i16x32::splat(simd, left.to_u16() as i16);
         let p_top = (left - top_left).abs();
-        let target = &mut output[row * stride_samples..row * stride_samples + width];
         for (target, &(above, p_left, base)) in
             target.as_chunks_mut::<32>().0.iter_mut().zip(&columns)
         {
@@ -255,8 +234,7 @@ mod tests {
             bd,
             sz,
             IntraPaethEdges::new(lt, ab, tl),
-            out,
-            st,
+            crate::intra_dc_math::rows_fitting(out, st, sz.width()),
         )
     }
 
@@ -295,7 +273,7 @@ mod tests {
         ));
         assert!(matches!(
             run(B8, rs(2, 3), (&[1; 8], &[1; 4], 1), &mut o8[..31], 3),
-            Err(ReconError::StrideTooSmall { .. })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
         assert!(matches!(
             run(B8, rs(2, 3), (&[1; 8], &[1; 4], 1), &mut o8[..31], 4),
@@ -303,7 +281,7 @@ mod tests {
         ));
         assert!(matches!(
             run(B8, rs(2, 3), (&[1u8; 8], &[1; 4], 1), &mut [], usize::MAX),
-            Err(ReconError::ArithmeticOverflow { .. })
+            Err(ReconError::BufferLengthMismatch { .. })
         ));
         let mut state = 0x2545_f491_4f6c_dd1du64;
         for bd in [B8, B10] {

@@ -3,11 +3,9 @@
 
 //! Cardinal directional intra prediction over the directional edge model.
 
-use crate::intra_dc_math::{
-    validate_intra_edge_samples, validate_output_shape, validate_sample_type,
-};
+use crate::intra_dc_math::{block_rows, validate_intra_edge_samples, validate_sample_type};
 use crate::intra_directional_angle::IntraDirectionalAngleEdges;
-use crate::{BitDepth, IntraRectBlockSize, ReconSample, Result};
+use crate::{BitDepth, IntraRectBlockSize, PlaneMut, ReconSample, Result};
 
 /// Cardinal AV2 directional intra prediction mode.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -32,16 +30,10 @@ pub fn predict_intra_cardinal_directional_rect_into<T: ReconSample>(
     size: IntraRectBlockSize,
     direction: IntraCardinalDirection,
     edges: IntraDirectionalAngleEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
+    output: PlaneMut<'_, T>,
 ) -> Result<()> {
     validate_sample_type::<T>(bit_depth)?;
-    validate_output_shape(
-        size,
-        output.len(),
-        stride_samples,
-        "cardinal directional intra prediction output buffer length",
-    )?;
+    let output = block_rows(size, output)?;
     let vertical = matches!(direction, IntraCardinalDirection::Vertical);
     let edge = if vertical {
         edges.above_samples()
@@ -57,13 +49,12 @@ pub fn predict_intra_cardinal_directional_rect_into<T: ReconSample>(
         size.height()
     };
     validate_intra_edge_samples(edge, edge_len, bit_depth)?;
-    let height = size.height();
     match size.width() {
-        4 => write_cardinal_rows::<T, 4>(vertical, edge, output, stride_samples, height),
-        8 => write_cardinal_rows::<T, 8>(vertical, edge, output, stride_samples, height),
-        16 => write_cardinal_rows::<T, 16>(vertical, edge, output, stride_samples, height),
-        32 => write_cardinal_rows::<T, 32>(vertical, edge, output, stride_samples, height),
-        _ => write_cardinal_rows::<T, 64>(vertical, edge, output, stride_samples, height),
+        4 => write_cardinal_rows::<T, 4>(vertical, edge, output),
+        8 => write_cardinal_rows::<T, 8>(vertical, edge, output),
+        16 => write_cardinal_rows::<T, 16>(vertical, edge, output),
+        32 => write_cardinal_rows::<T, 32>(vertical, edge, output),
+        _ => write_cardinal_rows::<T, 64>(vertical, edge, output),
     }
     Ok(())
 }
@@ -71,11 +62,9 @@ pub fn predict_intra_cardinal_directional_rect_into<T: ReconSample>(
 fn write_cardinal_rows<T: Copy, const N: usize>(
     vertical: bool,
     edge: &[T],
-    output: &mut [T],
-    stride: usize,
-    height: usize,
+    output: PlaneMut<'_, T>,
 ) {
-    let rows = output.chunks_mut(stride).take(height);
+    let rows = output.into_rows();
     if vertical {
         if let Some(above) = edge.first_chunk::<N>() {
             rows.filter_map(<[T]>::first_chunk_mut::<N>)
@@ -94,6 +83,7 @@ fn write_cardinal_rows<T: Copy, const N: usize>(
 mod tests {
     use super::*;
     use crate::ReconError;
+    use crate::intra_dc_math::rows_fitting;
     use BitDepth::{Eight as B8, Ten as B10};
     use IntraCardinalDirection::{Horizontal as H, Vertical as V};
     use IntraDirectionalAngleEdges as E;
@@ -103,70 +93,51 @@ mod tests {
         IntraRectBlockSize::new(lw, lh).unwrap()
     }
 
+    fn go<T: ReconSample>(
+        (bd, lh): (BitDepth, u8),
+        dir: IntraCardinalDirection,
+        edges: E<'_, T>,
+        out: &mut [T],
+        stride: usize,
+    ) -> Result<()> {
+        run(bd, rs(2, lh), dir, edges, rows_fitting(out, stride, 4))
+    }
+
     #[test]
     fn cardinal_prediction_copies_edges_with_stride_and_validates() {
         let (ab, lt) = ([10u8, 20, 30, 40], [1u8, 3, 5, 7, 9, 11, 13, 15]);
         let mut out = [0u8; 32];
-        run(B8, rs(2, 3), V, E::above(&ab), &mut out, 4).unwrap();
+        go((B8, 3), V, E::above(&ab), &mut out, 4).unwrap();
         assert!(out.chunks_exact(4).all(|row| row == ab));
-        run(B8, rs(2, 3), H, E::left(&lt), &mut out, 4).unwrap();
+        go((B8, 3), H, E::left(&lt), &mut out, 4).unwrap();
         assert!(out.chunks_exact(4).zip(lt).all(|(r, v)| r == [v; 4]));
         let mut strided = [99u8; 48];
-        run(B8, rs(2, 3), V, E::above(&ab), &mut strided, 6).unwrap();
+        go((B8, 3), V, E::above(&ab), &mut strided, 6).unwrap();
         assert!(
             strided
                 .chunks_exact(6)
                 .all(|r| r == [10, 20, 30, 40, 99, 99])
         );
-        assert!(matches!(
-            run(B8, rs(2, 2), V, E::left(&[1; 4]), &mut out[..16], 4),
-            Err(ReconError::InvalidParameter { .. })
-        ));
-        assert!(matches!(
-            run(B8, rs(2, 2), H, E::above(&[1; 4]), &mut out[..16], 4),
-            Err(ReconError::InvalidParameter { .. })
-        ));
-        assert!(matches!(
-            run(B8, rs(2, 3), V, E::above(&[1; 3]), &mut out, 4),
-            Err(ReconError::BufferLengthMismatch { .. })
-        ));
-        assert!(matches!(
-            run(B8, rs(2, 3), H, E::left(&[1; 7]), &mut out, 4),
-            Err(ReconError::BufferLengthMismatch { .. })
-        ));
+        let param = |r: Result<()>| matches!(r, Err(ReconError::InvalidParameter { .. }));
+        let length = |r: Result<()>| matches!(r, Err(ReconError::BufferLengthMismatch { .. }));
+        assert!(param(go((B8, 2), V, E::left(&[1; 4]), &mut out[..16], 4)));
+        assert!(param(go((B8, 2), H, E::above(&[1; 4]), &mut out[..16], 4)));
+        assert!(length(go((B8, 3), V, E::above(&[1; 3]), &mut out, 4)));
+        assert!(length(go((B8, 3), H, E::left(&[1; 7]), &mut out, 4)));
+        assert!(length(go((B8, 3), V, E::above(&[1; 4]), &mut out[..31], 4)));
         let mut o16 = [7u16; 32];
-        assert!(
-            matches!(
-                run(B8, rs(2, 3), V, E::above(&[1, 2, 256, 4]), &mut o16, 4),
-                Err(ReconError::SampleOutOfRange { .. })
-            ) && o16 == [7; 32]
-        );
+        let range = |r: Result<()>| matches!(r, Err(ReconError::SampleOutOfRange { .. }));
+        assert!(range(go((B8, 3), V, E::above(&[1, 2, 256, 4]), &mut o16, 4)) && o16 == [7; 32]);
+        assert!(range(go(
+            (B8, 3),
+            H,
+            E::left(&[1, 2, 256, 4, 5, 6, 7, 8]),
+            &mut o16,
+            4
+        )));
         assert!(matches!(
-            run(
-                B8,
-                rs(2, 3),
-                H,
-                E::left(&[1, 2, 256, 4, 5, 6, 7, 8]),
-                &mut o16,
-                4
-            ),
-            Err(ReconError::SampleOutOfRange { .. })
-        ));
-        assert!(matches!(
-            run(B10, rs(2, 3), H, E::left(&[1u8; 8]), &mut out, 4),
+            go((B10, 3), H, E::left(&[1u8; 8]), &mut out, 4),
             Err(ReconError::SampleTypeUnsupportedBitDepth { .. })
-        ));
-        assert!(matches!(
-            run(B8, rs(2, 3), V, E::above(&[1; 4]), &mut out[..31], 3),
-            Err(ReconError::StrideTooSmall { .. })
-        ));
-        assert!(matches!(
-            run(B8, rs(2, 3), V, E::above(&[1; 4]), &mut out[..31], 4),
-            Err(ReconError::BufferLengthMismatch { .. })
-        ));
-        assert!(matches!(
-            run(B8, rs(2, 3), V, E::above(&[1u8; 4]), &mut [], usize::MAX),
-            Err(ReconError::ArithmeticOverflow { .. })
         ));
     }
 }

@@ -6,10 +6,10 @@
 use crate::error::ovf;
 use crate::intra::{IntraDcEdges, IntraRectBlockSize};
 use crate::intra_dc_math::{
-    IntraLaneSample, load_lanes, predict_intra_dc_rect_value_from_sums, store_lanes,
-    validate_dc_edge, validate_output_shape, validate_sample_type,
+    IntraLaneSample, block_rows, load_lanes, predict_intra_dc_rect_value_from_sums, store_lanes,
+    validate_dc_edge, validate_sample_type,
 };
-use crate::{BitDepth, ReconSample, Result};
+use crate::{BitDepth, PlaneMut, ReconSample, Result};
 use fearless_simd::{Bytes, Simd, SimdBase, i16x16, u16x16, u32x8};
 use splot_core::simd::SimdBackend;
 
@@ -25,73 +25,27 @@ const IBP_INVERSE: [[u16; 16]; 5] = [
     [60, 56, 52, 49, 45, 41, 38, 34, 30, 26, 22, 19, 15, 11, 7, 4],
 ];
 
-/// Writes rectangular AV2 §7.13.2.10 DC prediction with the §7.13.2.12 IBP blend into caller storage using caller-selected `backend`.
+/// Writes rectangular AV2 §7.13.2.10 DC prediction with the §7.13.2.12 IBP blend into the first `size` samples of `pred` using caller-selected `backend`.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_ibp_dc_rect_into_with<T: ReconSample>(
     backend: SimdBackend,
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     edges: IntraDcEdges<'_, T>,
-    pred: &mut [T],
-    stride_samples: usize,
+    pred: PlaneMut<'_, T>,
 ) -> Result<()> {
     validate_sample_type::<T>(bit_depth)?;
-    validate_output_shape(
-        size,
-        pred.len(),
-        stride_samples,
-        "intra prediction output buffer length",
-    )?;
+    let pred = block_rows(size, pred)?;
     let (left, above) = (edges.left_samples(), edges.above_samples());
     let left_sum = validate_dc_edge(left, size.height(), bit_depth)?;
     let above_sum = validate_dc_edge(above, size.width(), bit_depth)?;
     let dc = predict_intra_dc_rect_value_from_sums::<T>(bit_depth, size, left_sum, above_sum)?;
-    let wide = bit_depth.max_sample() > MAX_NARROW_BLEND_SAMPLE;
-    macro_rules! predict {
-        ($view:ident, $view_mut:ident) => {
-            if let Some(pred) = T::$view_mut(pred) {
-                let edges = (left.and_then(T::$view), above.and_then(T::$view));
-                let block = IbpDcBlock {
-                    wide,
-                    size,
-                    dc: dc.to_u16(),
-                    stride: stride_samples,
-                };
-                return splot_core::with_simd!(backend, simd => ibp_dc_block(simd, block, edges, pred))
-                    .ok_or(ovf("IBP DC prediction output shape"));
-            }
-        };
-    }
-    predict!(u8_slice, u8_slice_mut);
-    predict!(u16_slice, u16_slice_mut);
-    Err(crate::error::bad_depth::<T>(bit_depth))
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct DcFrameBlock {
-    pub(crate) size: IntraRectBlockSize,
-    pub(crate) bit_depth: BitDepth,
-    pub(crate) origin: usize,
-    pub(crate) stride: usize,
-    pub(crate) left: bool,
-    pub(crate) above: bool,
-    pub(crate) ibp: bool,
-}
-
-pub(crate) fn predict_dc_in_frame_with<T: ReconSample>(
-    backend: SimdBackend,
-    samples: &mut [T],
-    block: DcFrameBlock,
-) -> Result<()> {
-    validate_sample_type::<T>(block.bit_depth)?;
-    let written = if let Some(samples) = T::u8_slice_mut(samples) {
-        splot_core::with_simd!(backend, simd => dc_frame_block(simd, block, samples))
-    } else if let Some(samples) = T::u16_slice_mut(samples) {
-        splot_core::with_simd!(backend, simd => dc_frame_block(simd, block, samples))
-    } else {
-        None
+    let block = IbpDcBlock {
+        wide: bit_depth.max_sample() > MAX_NARROW_BLEND_SAMPLE,
+        size,
+        dc: dc.to_u16(),
     };
-    written.ok_or(ovf("DC prediction frame block"))
+    with_lane_rows(backend, (left, above), pred, block).ok_or(ovf("IBP DC prediction output shape"))
 }
 
 macro_rules! dispatch_width {
@@ -106,95 +60,128 @@ macro_rules! dispatch_width {
     };
 }
 
+/// Runs `predict` over `edges` and `pred` as `u8` or `u16` lane samples.
 #[inline]
-fn dc_frame_block<S: Simd, P: IntraLaneSample>(
-    simd: S,
-    block: DcFrameBlock,
-    samples: &mut [P],
+fn with_lane_rows<T: ReconSample>(
+    backend: SimdBackend,
+    (left, above): (Option<&[T]>, Option<&[T]>),
+    mut pred: PlaneMut<'_, T>,
+    predict: impl LanePredict,
 ) -> Option<()> {
-    dispatch_width!(block.size.width(), dc_frame_rows, simd, block, (), samples)
+    if let Some(pred) = pred.reborrow().cast::<u8>() {
+        let edges = (left.and_then(T::u8_slice), above.and_then(T::u8_slice));
+        return splot_core::with_simd!(backend, simd => predict.run(simd, edges, pred));
+    }
+    let pred = pred.cast::<u16>()?;
+    let edges = (left.and_then(T::u16_slice), above.and_then(T::u16_slice));
+    splot_core::with_simd!(backend, simd => predict.run(simd, edges, pred))
 }
 
-#[inline]
-fn dc_frame_rows<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
-    simd: S,
-    DcFrameBlock {
-        size,
-        bit_depth,
-        origin,
-        stride,
-        left,
-        above,
-        ibp,
-    }: DcFrameBlock,
-    (): (),
-    samples: &mut [P],
-) -> Option<()> {
-    let height = size.height();
-    let sum = |edge: &[P]| crate::sample_range::sum_lanes(simd, edge, false);
-    let mut column = [P::default(); 64];
-    let left_slice = if left {
-        let rows = samples.get(origin.checked_sub(1)?..)?;
-        let column = column.get_mut(..height)?;
-        for (row, slot) in column.iter_mut().enumerate() {
-            *slot = *rows.get(row * stride)?;
-        }
-        Some(&*column)
-    } else {
-        None
-    };
-    let (before, target) = samples.split_at_mut_checked(origin)?;
-    let above_slice = if above {
-        Some(
-            before
-                .get(origin.checked_sub(stride)?..)?
-                .first_chunk::<W>()?
-                .as_slice(),
+/// A prediction generic over the SIMD level and the lane sample type.
+trait LanePredict: Copy {
+    fn run<S: Simd, P: IntraLaneSample>(
+        self,
+        simd: S,
+        edges: IbpDcEdges<'_, P>,
+        pred: PlaneMut<'_, P>,
+    ) -> Option<()>;
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DcFrameBlock {
+    pub(crate) size: IntraRectBlockSize,
+    pub(crate) bit_depth: BitDepth,
+    pub(crate) ibp: bool,
+}
+
+/// Predicts a DC or IBP-DC block from stored, in-range `edges` into `target` using `backend`.
+pub(crate) fn predict_dc_in_frame_with<T: ReconSample>(
+    backend: SimdBackend,
+    block: DcFrameBlock,
+    edges: (Option<&[T]>, Option<&[T]>),
+    target: PlaneMut<'_, T>,
+) -> Result<()> {
+    validate_sample_type::<T>(block.bit_depth)?;
+    let target = block_rows(block.size, target)?;
+    with_lane_rows(backend, edges, target, block).ok_or(ovf("DC prediction frame block"))
+}
+
+impl LanePredict for DcFrameBlock {
+    #[inline]
+    fn run<S: Simd, P: IntraLaneSample>(
+        self,
+        simd: S,
+        (left, above): IbpDcEdges<'_, P>,
+        target: PlaneMut<'_, P>,
+    ) -> Option<()> {
+        let Self {
+            size,
+            bit_depth,
+            ibp,
+        } = self;
+        let sum = |edge: &[P]| crate::sample_range::sum_lanes(simd, edge, false);
+        let dc = predict_intra_dc_rect_value_from_sums::<u16>(
+            bit_depth,
+            size,
+            left.map(&sum),
+            above.map(&sum),
         )
-    } else {
-        None
-    };
-    let dc = predict_intra_dc_rect_value_from_sums::<u16>(
-        bit_depth,
-        size,
-        left_slice.map(&sum),
-        above_slice.map(&sum),
-    )
-    .ok()?;
-    if !ibp {
-        let fill = [P::from_lane(dc); W];
-        for row in target.chunks_mut(stride).take(height) {
-            *row.first_chunk_mut::<W>()? = fill;
+        .ok()?;
+        if !ibp {
+            return dispatch_width!(size.width(), dc_fill_rows, simd, dc, (), target);
         }
-        return Some(());
+        let block = IbpDcBlock {
+            wide: bit_depth.max_sample() > MAX_NARROW_BLEND_SAMPLE,
+            size,
+            dc,
+        };
+        ibp_dc_block(simd, block, (left, above), target)
     }
-    let block = IbpDcBlock {
-        wide: bit_depth.max_sample() > MAX_NARROW_BLEND_SAMPLE,
-        size,
-        dc,
-        stride,
-    };
-    ibp_dc_rows::<S, P, W, C>(simd, block, (left_slice, above_slice), target)
 }
 
 const MAX_NARROW_BLEND_SAMPLE: u16 = 511;
+
+#[inline]
+fn dc_fill_rows<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
+    _simd: S,
+    dc: u16,
+    (): (),
+    target: PlaneMut<'_, P>,
+) -> Option<()> {
+    let fill = [P::from_lane(dc); W];
+    for row in target.into_rows() {
+        *row.first_chunk_mut::<W>()? = fill;
+    }
+    Some(())
+}
 
 #[derive(Clone, Copy)]
 struct IbpDcBlock {
     wide: bool,
     size: IntraRectBlockSize,
     dc: u16,
-    stride: usize,
 }
 
 type IbpDcEdges<'a, P> = (Option<&'a [P]>, Option<&'a [P]>);
+
+impl LanePredict for IbpDcBlock {
+    #[inline]
+    fn run<S: Simd, P: IntraLaneSample>(
+        self,
+        simd: S,
+        edges: IbpDcEdges<'_, P>,
+        pred: PlaneMut<'_, P>,
+    ) -> Option<()> {
+        ibp_dc_block(simd, self, edges, pred)
+    }
+}
 
 #[inline]
 fn ibp_dc_block<S: Simd, P: IntraLaneSample>(
     simd: S,
     block: IbpDcBlock,
     edges: IbpDcEdges<'_, P>,
-    pred: &mut [P],
+    pred: PlaneMut<'_, P>,
 ) -> Option<()> {
     dispatch_width!(block.size.width(), ibp_dc_rows, simd, block, edges, pred)
 }
@@ -203,14 +190,9 @@ fn ibp_dc_block<S: Simd, P: IntraLaneSample>(
 #[inline(always)]
 fn ibp_dc_rows<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
     simd: S,
-    IbpDcBlock {
-        wide,
-        size,
-        dc,
-        stride,
-    }: IbpDcBlock,
+    IbpDcBlock { wide, size, dc }: IbpDcBlock,
     (left, above): IbpDcEdges<'_, P>,
-    pred: &mut [P],
+    pred: PlaneMut<'_, P>,
 ) -> Option<()> {
     let height = size.height();
     let row_inverse = IBP_INVERSE.get(usize::from(size.log2_height()) - 2)?;
@@ -244,7 +226,7 @@ fn ibp_dc_rows<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
         let edge = u16x16::splat(simd, sample.to_u16());
         ibp_dc_lanes(simd, wide, dc_lanes, edge, column_inverse)
     };
-    let mut rows = pred.chunks_mut(stride);
+    let mut rows = pred.into_rows();
     for (row, &inverse) in row_inverse.iter().enumerate().take(above_rows) {
         let inverse = u16x16::splat(simd, inverse);
         let mut lanes = [dc_lanes; C];
@@ -352,7 +334,8 @@ mod tests {
         st: usize,
     ) -> Vec<u16> {
         let mut pred = vec![T::try_from_u16(7).unwrap(); st * sz.height()];
-        ibp_dc(crate::test_backend(), bd, sz, ed, &mut pred, st).unwrap();
+        let rows = PlaneMut::new(&mut pred, st, st, sz.height()).unwrap();
+        ibp_dc(crate::test_backend(), bd, sz, ed, rows).unwrap();
         pred.chunks(st)
             .flat_map(|row| {
                 assert!(row[sz.width()..].iter().all(|sv| sv.to_u16() == 7));
@@ -400,16 +383,16 @@ mod tests {
             }
         }
         let (s2, mut p8, mut p16) = (rs(2, 2), [9u8; 16], [9u16; 16]);
-        let err8 = |bd, ed, out: &mut [u8], st| ibp_dc(be, bd, s2, ed, out, st);
-        assert!(err8(B8, DcE::left(&[1, 2, 3]), &mut p8, 4).is_err());
-        assert!(err8(B10, DcE::above(&[1; 4]), &mut p8, 4).is_err());
-        assert!(err8(B8, DcE::above(&[1; 4]), &mut p8[..15], 3).is_err());
-        assert!(err8(B8, DcE::above(&[1; 4]), &mut p8[..15], 4).is_err());
-        assert!(err8(B8, DcE::above(&[1; 4]), &mut p8, usize::MAX).is_err());
-        assert!(ibp_dc(be, B8, s2, DcE::above(&[1u16, 2, 300, 4]), &mut p16, 4).is_err());
+        let mut err8 = |bd, ed, [w, h]: [usize; 2]| {
+            ibp_dc(be, bd, s2, ed, PlaneMut::new(&mut p8, w, w, h).unwrap())
+        };
+        assert!(err8(B8, DcE::left(&[1, 2, 3]), [4, 4]).is_err());
+        assert!(err8(B10, DcE::above(&[1; 4]), [4, 4]).is_err());
+        assert!(err8(B8, DcE::above(&[1; 4]), [3, 5]).is_err());
+        assert!(err8(B8, DcE::above(&[1; 4]), [4, 3]).is_err());
+        let p16_rows = PlaneMut::new(&mut p16, 4, 4, 4).unwrap();
+        assert!(ibp_dc(be, B8, s2, DcE::above(&[1u16, 2, 300, 4]), p16_rows).is_err());
         assert_eq!((p8, p16), ([9u8; 16], [9u16; 16]));
         assert_eq!(run::<u8>(B8, s2, DcE::none(), 4), vec![128; 16]);
-        let mut short = [9u8; 15];
-        assert!(ibp_dc(be, B8, s2, DcE::none(), &mut short, 4).is_err() && short == [9; 15]);
     }
 }

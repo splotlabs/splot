@@ -5,6 +5,7 @@ use super::{palette_kernel, *};
 use crate::intra_basic::{
     IntraPaethEdges, paeth_kernel, predict_intra_paeth_rect_into_with as paeth_into,
 };
+use crate::intra_dc_math::rows_fitting;
 use crate::intra_smooth::predict_smooth_sample;
 #[cfg(target_arch = "x86_64")]
 use crate::intra_smooth::smooth_avx2_token;
@@ -131,8 +132,7 @@ fn run<T: ReconSample>(sel @ (_, res): (SimdPolicy, ResolvedBackend), depth: Bit
                         depth,
                         size,
                         IntraPaethEdges::new(&lt, &ab, corner),
-                        out,
-                        bw,
+                        rows_fitting(out, bw, bw),
                     )
                     .unwrap();
                 },
@@ -171,7 +171,10 @@ fn run<T: ReconSample>(sel @ (_, res): (SimdPolicy, ResolvedBackend), depth: Bit
                     route,
                     input[..=bh].iter().chain(&input[bh..=bh + bw]).copied(),
                     (&rf, ()),
-                    |out| smooth_into(be, depth, size, mode, edges, out, bw).unwrap(),
+                    |out| {
+                        smooth_into(be, depth, size, mode, edges, rows_fitting(out, bw, bw))
+                            .unwrap();
+                    },
                 );
             }
         }

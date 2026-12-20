@@ -15,7 +15,7 @@ use super::{
     for_each_middle_left_run,
 };
 use crate::intra_dc_math::IntraLaneSample;
-use crate::{IntraRectBlockSize, ReconError, Result};
+use crate::{IntraRectBlockSize, PlaneMut, ReconError, Result};
 
 const PADDED_LEN: usize = 256;
 const MAX_SIDE: usize = 64;
@@ -130,8 +130,7 @@ pub(super) trait LineSample: IntraLaneSample + Default {
         width: usize,
         height: usize,
         columns: &[Self],
-        output: &mut [Self],
-        stride: usize,
+        output: PlaneMut<'_, Self>,
     );
 }
 
@@ -176,10 +175,9 @@ impl LineSample for u8 {
         width: usize,
         height: usize,
         columns: &[u8],
-        output: &mut [u8],
-        stride: usize,
+        output: PlaneMut<'_, u8>,
     ) {
-        transpose_tiles(simd, width, height, columns, output, stride);
+        transpose_tiles(simd, width, height, columns, output);
     }
 }
 
@@ -224,10 +222,9 @@ impl LineSample for u16 {
         width: usize,
         height: usize,
         columns: &[u16],
-        output: &mut [u16],
-        stride: usize,
+        output: PlaneMut<'_, u16>,
     ) {
-        transpose_tiles_u16(simd, width, height, columns, output, stride);
+        transpose_tiles_u16(simd, width, height, columns, output);
     }
 }
 
@@ -717,8 +714,7 @@ pub(super) fn write_middle_small<P: LineSample>(
     [left, above]: [&[P]; 2],
     (edge_front, front): (usize, i32),
     max: u16,
-    output: &mut [P],
-    stride: usize,
+    output: PlaneMut<'_, P>,
 ) -> Result<()> {
     let (Some(&left_last), Some(&above_last)) = (left.last(), above.last()) else {
         return Err(ReconError::ArithmeticOverflow {
@@ -737,12 +733,12 @@ pub(super) fn write_middle_small<P: LineSample>(
         max,
     };
     match (size.width(), size.height()) {
-        (4, 4) => middle_small::<P, 4, 4>(backend, request, &edges, output, stride),
-        (4, 8) => middle_small::<P, 4, 8>(backend, request, &edges, output, stride),
-        (8, 4) => middle_small::<P, 8, 4>(backend, request, &edges, output, stride),
-        (8, 8) => middle_small::<P, 8, 8>(backend, request, &edges, output, stride),
-        (4, 16) => middle_small::<P, 4, 16>(backend, request, &edges, output, stride),
-        (16, 4) => middle_small::<P, 16, 4>(backend, request, &edges, output, stride),
+        (4, 4) => middle_small::<P, 4, 4>(backend, request, &edges, output),
+        (4, 8) => middle_small::<P, 4, 8>(backend, request, &edges, output),
+        (8, 4) => middle_small::<P, 8, 4>(backend, request, &edges, output),
+        (8, 8) => middle_small::<P, 8, 8>(backend, request, &edges, output),
+        (4, 16) => middle_small::<P, 4, 16>(backend, request, &edges, output),
+        (16, 4) => middle_small::<P, 16, 4>(backend, request, &edges, output),
         _ => Err(ReconError::ArithmeticOverflow {
             context: "small middle directional block size",
         }),
@@ -795,8 +791,7 @@ fn middle_small<P: LineSample, const W: usize, const H: usize>(
     backend: SimdBackend,
     request: MiddleRequest,
     [left, above]: &[[P; SMALL_PADDED_LEN]; 2],
-    output: &mut [P],
-    stride: usize,
+    mut output: PlaneMut<'_, P>,
 ) -> Result<()> {
     let MiddleRequest {
         angle,
@@ -869,7 +864,8 @@ fn middle_small<P: LineSample, const W: usize, const H: usize>(
         }
         let mut left_values = [P::default(); 64];
         if left_columns > 0 {
-            P::transpose(simd, W, H, &columns, &mut left_values, W);
+            let rows = PlaneMut::new(&mut left_values, W, W, H).ok_or_else(overflow)?;
+            P::transpose(simd, W, H, &columns, rows);
         }
         let along: [u16; 16] = core::array::from_fn(|lane| (lane % W) as u16);
         for group in (0..W * H).step_by(16) {
@@ -886,13 +882,8 @@ fn middle_small<P: LineSample, const W: usize, const H: usize>(
             } else {
                 select_left_simd(simd, left, above, &runs, &along)
             };
-            for row in 0..16 / W {
-                if let (Some(out), Some(from)) = (
-                    output
-                        .get_mut((group / W + row) * stride..)
-                        .and_then(<[P]>::first_chunk_mut::<W>),
-                    values.get(row * W..).and_then(<[P]>::first_chunk::<W>),
-                ) {
+            for (row, from) in values.as_chunks::<W>().0.iter().enumerate() {
+                if let Some(out) = output.row_mut(group / W + row).and_then(<[P]>::first_chunk_mut::<W>) {
                     *out = *from;
                 }
             }
@@ -908,12 +899,11 @@ fn block_lines<S: Simd, P: LineSample, const L: usize>(
     edge: &PaddedEdge<P>,
     (filter, step, mrl): (LineFilter, usize, usize),
     count: usize,
-    out: &mut [P],
-    stride: usize,
+    out: PlaneMut<'_, P>,
 ) -> Result<()> {
     let lead = usize::from(filter == LineFilter::Idif);
     let mut idx = mrl * step;
-    for row in out.chunks_mut(stride).take(count) {
+    for row in out.into_rows().take(count) {
         idx += step;
         let row = row
             .first_chunk_mut::<L>()
@@ -933,7 +923,6 @@ fn block_lines<S: Simd, P: LineSample, const L: usize>(
     Ok(())
 }
 
-#[expect(clippy::too_many_arguments)]
 pub(super) fn write_one_sided<P: LineSample>(
     backend: SimdBackend,
     size: IntraRectBlockSize,
@@ -941,8 +930,7 @@ pub(super) fn write_one_sided<P: LineSample>(
     filter: LineFilter,
     edge: &PaddedEdge<P>,
     mrl_index: usize,
-    output: &mut [P],
-    stride: usize,
+    output: PlaneMut<'_, P>,
 ) -> Result<()> {
     let (width, height) = (size.width(), size.height());
     let (DirectionalAngleBranch::Above { derivative }
@@ -951,7 +939,7 @@ pub(super) fn write_one_sided<P: LineSample>(
     #[cfg(target_arch = "x86_64")]
     let avx2 = backend.avx2_token();
     splot_core::with_simd!(backend, simd => {
-        let lines = |(len, count): (usize, usize), out: &mut [P], stride: usize| {
+        let lines = |(len, count): (usize, usize), out: PlaneMut<'_, P>| {
             macro_rules! lines {
                 ($len:literal) => {
                     block_lines::<_, P, $len>(
@@ -962,7 +950,6 @@ pub(super) fn write_one_sided<P: LineSample>(
                         request,
                         count,
                         out,
-                        stride,
                     )
                 };
             }
@@ -975,11 +962,16 @@ pub(super) fn write_one_sided<P: LineSample>(
             }
         };
         if let DirectionalAngleBranch::Above { .. } = branch {
-            return lines((width, height), output, stride);
+            return lines((width, height), output);
         }
         with_columns(width * height, |columns| {
-            lines((height, width), columns, height)?;
-            P::transpose(simd, width, height, columns, output, stride);
+            let rows = PlaneMut::new(&mut *columns, height, height, width).ok_or(
+                ReconError::ArithmeticOverflow {
+                    context: "directional column rows",
+                },
+            )?;
+            lines((height, width), rows)?;
+            P::transpose(simd, width, height, columns, output);
             Ok(())
         })
     })
@@ -991,8 +983,7 @@ fn transpose_tiles<S: Simd>(
     width: usize,
     height: usize,
     columns: &[u8],
-    output: &mut [u8],
-    stride: usize,
+    mut output: PlaneMut<'_, u8>,
 ) {
     splot_core::in_scope!(simd, {
         let tile_width = if width >= 8 { 8 } else { 4 };
@@ -1025,8 +1016,10 @@ fn transpose_tiles<S: Simd>(
                 let mut store = {
                     #[inline(always)]
                     |row: usize, bytes: &[u8]| {
-                        let start = (r0 + row) * stride + c0;
-                        if let Some(out) = output.get_mut(start..start + bytes.len()) {
+                        let out = output
+                            .row_mut(r0 + row)
+                            .and_then(|out| out.get_mut(c0..c0 + bytes.len()));
+                        if let Some(out) = out {
                             out.copy_from_slice(bytes); // splot-copy-ok: publish one transposed tile row
                         }
                     }
@@ -1070,8 +1063,7 @@ fn transpose_tiles_u16<S: Simd>(
     width: usize,
     height: usize,
     columns: &[u16],
-    output: &mut [u16],
-    stride: usize,
+    mut output: PlaneMut<'_, u16>,
 ) {
     splot_core::in_scope!(simd, {
         let tile_width = if width >= 8 { 8 } else { 4 };
@@ -1098,7 +1090,7 @@ fn transpose_tiles_u16<S: Simd>(
                 }
                 for (row, values) in rows.iter().enumerate().take(tile_rows) {
                     let lanes: [u16; 8] = (*values).into();
-                    let out = output.get_mut((r0 + row) * stride + c0..);
+                    let out = output.row_mut(r0 + row).and_then(|out| out.get_mut(c0..));
                     if tile_width == 8 {
                         if let Some(out) = out.and_then(<[u16]>::first_chunk_mut::<8>) {
                             *out = lanes;
@@ -1144,8 +1136,7 @@ pub(super) fn write_middle<P: LineSample>(
     mrl_index: usize,
     [left, above]: [&PaddedEdge<P>; 2],
     [left_front, above_front]: [i32; 2],
-    output: &mut [P],
-    stride: usize,
+    mut output: PlaneMut<'_, P>,
 ) -> Result<()> {
     let branch = angle.branch();
     let (width, height) = (size.width(), size.height());
@@ -1197,21 +1188,15 @@ pub(super) fn write_middle<P: LineSample>(
                 left_columns.next_multiple_of(tile_width).min(width),
                 height,
                 columns,
-                output,
-                stride,
+                output.reborrow(),
             );
             Ok::<(), ReconError>(())
         })?;
-        for (row, &left_run) in left_runs.iter().enumerate() {
+        for (row, (&left_run, out)) in left_runs.iter().zip(output.into_rows()).enumerate() {
             let left_run = usize::from(left_run);
             if left_run < width {
                 let line = middle_line(above_idx(row) + 64 * left_run as i32, above_front)?;
-                let start = row * stride;
-                run(
-                    above,
-                    line,
-                    &mut output[start + left_run..start + width],
-                )?;
+                run(above, line, &mut out[left_run..width])?;
             }
         }
         Ok(())

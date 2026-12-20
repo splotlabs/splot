@@ -174,6 +174,7 @@ pub struct IntraBlockFrame<'a, T: ReconSample> {
     stride: usize,
     above_len: usize,
     rows_below: usize,
+    size: IntraRectBlockSize,
 }
 impl<'a, T: ReconSample> IntraBlockFrame<'a, T> {
     #[expect(clippy::inline_always)]
@@ -198,6 +199,7 @@ impl<'a, T: ReconSample> IntraBlockFrame<'a, T> {
             stride: st,
             above_len: if y > 0 { st_sz.width() - x } else { 0 },
             rows_below: st_sz.height() - y,
+            size: sz,
             samples: &mut target.samples,
         }))
     }
@@ -215,17 +217,21 @@ impl<'a, T: ReconSample> IntraBlockFrame<'a, T> {
         "Sample above and left of the block when both edges are stored."
         fn top_left(&self) -> Option<T> => (self.above_len != 0 && self.origin != self.row_start).then(|| self.samples.get(self.origin - self.stride - 1).copied()).flatten();
         "`Self::above_row` beside `Self::target`, for predictions reading above while writing."
-        fn above_row_and_target(&mut self) -> (&[T], &mut [T], usize) => { let (bef, tgt) = self.samples.split_at_mut_checked(self.origin).unwrap_or_default(); (Self::above_from(bef, self.origin, self.stride, self.above_len), tgt, self.stride) };
-        "The block's first sample onwards and the row stride, for the prediction write."
-        fn target(&mut self) -> (&mut [T], usize) => (self.samples.get_mut(self.origin..).unwrap_or_default(), self.stride);
+        fn above_row_and_target(&mut self) -> Result<(&[T], PlaneMut<'_, T>)> => {
+            let (bef, tgt) = self.samples.split_at_mut_checked(self.origin).unwrap_or_default();
+            let rows = PlaneMut::new(tgt, self.stride, self.size.width(), self.size.height()).ok_or(ovf("intra block rows"))?;
+            Ok((Self::above_from(bef, self.origin, self.stride, self.above_len), rows))
+        };
+        "The block's rows, for the prediction write."
+        fn target(&mut self) -> Result<PlaneMut<'_, T>> => self.above_row_and_target().map(|(_, rows)| rows);
         "Predicts an AV2 § 7.13.2.10 DC or IBP-DC block in place using caller-selected `backend`."
         fn predict_dc_with(&mut self, be: SimdBackend, size: IntraRectBlockSize, bit_depth: BitDepth, [left, above]: [bool; 2], ibp: bool) -> Result<()> => {
-            crate::intra_ibp_dc::predict_dc_in_frame_with(be, self.samples, crate::intra_ibp_dc::DcFrameBlock {
-                size, bit_depth, origin: self.origin, stride: self.stride,
-                left: left && self.origin != self.row_start && self.rows_below >= size.height()
-                    && size.height() * self.stride <= self.samples.len().saturating_sub(self.row_start),
-                above: above && self.above_len >= size.width(), ibp,
-            })
+            let (mut column, height) = ([T::default(); 64], size.height());
+            let left = (left && self.origin != self.row_start && self.left_column(&mut column[..height]) == height).then_some(&column[..height]);
+            let above = above && self.above_len >= size.width();
+            let (row, target) = self.above_row_and_target()?;
+            let block = crate::intra_ibp_dc::DcFrameBlock { size, bit_depth, ibp };
+            crate::intra_ibp_dc::predict_dc_in_frame_with(be, block, (left, row.get(..size.width()).filter(|_| above)), target)
         };
         "Copies the column left of the block into `out`, returning the sample count copied."
         fn left_column(&self, out: &mut [T]) -> usize => {

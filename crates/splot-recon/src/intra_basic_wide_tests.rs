@@ -18,6 +18,10 @@ fn inputs<T: ReconSample>(width: usize, max: u32) -> (Vec<T>, Vec<T>, u16) {
     )
 }
 
+fn rows<O>(out: &mut [O], [stride, width, height]: [usize; 3]) -> PlaneMut<'_, O> {
+    PlaneMut::new(out, stride, width, height).unwrap()
+}
+
 fn check<O: IntraLaneSample + PartialEq + core::fmt::Debug>(max: u32) {
     let native = native_avx512();
     for (lw, lh) in [(5u8, 3u8), (5, 6), (6, 4), (6, 6)] {
@@ -45,8 +49,8 @@ fn check<O: IntraLaneSample + PartialEq + core::fmt::Debug>(max: u32) {
             };
             let (mut narrow, mut wide) = (vec![O::default(); len], vec![O::default(); len]);
             baseline_simd!(simd => {
-                paeth_rows(simd, size, &left, &above, top_left, &mut narrow, stride);
-                paeth_rows_wide(simd, size, (&left, &above, top_left), &mut wide, stride);
+                paeth_rows(simd, size, &left, &above, top_left, rows(&mut narrow, [stride, width, height]));
+                paeth_rows_wide(simd, size, (&left, &above, top_left), rows(&mut wide, [stride, width, height]));
             });
             assert_eq!(wide, narrow, "{width}x{height} pat {pat}");
             if let Some(simd) = native {
@@ -54,8 +58,7 @@ fn check<O: IntraLaneSample + PartialEq + core::fmt::Debug>(max: u32) {
                 O::wide_paeth(WideKernels::of(simd))(
                     size,
                     (&left, &above, top_left),
-                    &mut wide,
-                    stride,
+                    rows(&mut wide, [stride, width, height]),
                 );
                 assert_eq!(wide, narrow, "native {width}x{height} pat {pat}");
             }
@@ -109,8 +112,8 @@ impl<O: IntraLaneSample + Eq + core::fmt::Debug> crate::wide_kernels::catalog::R
             let args = || black_box((size, edges, stride));
             splot_core::with_simd!(row.backend(), simd => row.compare(
                 (&format!("{width}x{height}"), &layout), input, initial,
-                |out| { let (sz, (l, a, c), st) = args(); paeth_rows(simd, sz, l, a, c, &mut out[1..], st); },
-                entry.map(|call| move |out: &mut Vec<O>| { let (sz, ed, st) = args(); call(sz, ed, &mut out[1..], st); }),
+                |out| { let (sz, (l, a, c), st) = args(); paeth_rows(simd, sz, l, a, c, rows(&mut out[1..], [st, width, height])); },
+                entry.map(|call| move |out: &mut Vec<O>| { let (sz, ed, st) = args(); call(sz, ed, rows(&mut out[1..], [st, width, height])); }),
                 |out, ()| assert_eq!(out, &expected),
             ));
         }

@@ -3,6 +3,7 @@
 
 use super::oracle::{middle_oracle, one_sided_oracle};
 use super::*;
+use crate::intra_dc_math::rows_fitting as rf;
 use crate::intra_edge_filter::{INTRA_EDGE_KERNEL, apply_intra_edge_filter_with as filter_edge};
 use BitDepth::{Eight as B8, Ten as B10};
 use IntraDirectionalAngleEdges as OneE;
@@ -76,7 +77,7 @@ fn one_sided_and_middle_bilinear_and_idif_match_oracle() {
             } else {
                 OneE::left(&edge)
             };
-            one_p(be, bd, sz, ang, mk_e, &mut out, st).unwrap();
+            one_p(be, bd, sz, ang, mk_e, rf(&mut out, st, bw)).unwrap();
             check_rows(&out, &want, bw, bh, st);
             if bd == B8 {
                 let (e8, mut o8): (Vec<u8>, _) =
@@ -86,7 +87,7 @@ fn one_sided_and_middle_bilinear_and_idif_match_oracle() {
                 } else {
                     OneE::left(&e8)
                 };
-                one_p(be, bd, sz, ang, mk8, &mut o8, st).unwrap();
+                one_p(be, bd, sz, ang, mk8, rf(&mut o8, st, bw)).unwrap();
                 check_rows(&o8, &want, bw, bh, st);
             }
             for mrl in [0usize, 2] {
@@ -102,9 +103,9 @@ fn one_sided_and_middle_bilinear_and_idif_match_oracle() {
                     OneIe::left(&ie)
                 };
                 if mrl == 0 {
-                    one_idif(be, bd, sz, ang, ed, &mut out, st).unwrap();
+                    one_idif(be, bd, sz, ang, ed, rf(&mut out, st, bw)).unwrap();
                 } else {
-                    one_mrl(be, bd, sz, ang, ed, mrl, &mut out, st).unwrap();
+                    one_mrl(be, bd, sz, ang, ed, mrl, rf(&mut out, st, bw)).unwrap();
                 }
                 check_rows(
                     &out,
@@ -132,7 +133,7 @@ fn one_sided_and_middle_bilinear_and_idif_match_oracle() {
                 middle_oracle(bd, sz, ang, &lt, &ab, false, 0),
                 vec![0u16; st * bh],
             );
-            mid_p(be, bd, sz, ang, MidE::both(&lt, &ab), &mut out, st).unwrap();
+            mid_p(be, bd, sz, ang, MidE::both(&lt, &ab), rf(&mut out, st, bw)).unwrap();
             check_rows(&out, &want, bw, bh, st);
             if bd == B8 {
                 let (l8, a8, mut o8): (Vec<u8>, Vec<u8>, _) = (
@@ -140,7 +141,7 @@ fn one_sided_and_middle_bilinear_and_idif_match_oracle() {
                     ab.iter().map(|&v| v as u8).collect(),
                     vec![0u8; st * bh],
                 );
-                mid_p(be, bd, sz, ang, MidE::both(&l8, &a8), &mut o8, st).unwrap();
+                mid_p(be, bd, sz, ang, MidE::both(&l8, &a8), rf(&mut o8, st, bw)).unwrap();
                 check_rows(&o8, &want, bw, bh, st);
             }
             for mrl in [0usize, 2] {
@@ -152,9 +153,18 @@ fn one_sided_and_middle_bilinear_and_idif_match_oracle() {
                     fill_edge(bw + mrl + 4, max, (kind + mrl + 1) % 4, &mut seed),
                 );
                 if mrl == 0 {
-                    mid_idif(be, bd, sz, ang, MidIe::both(&il, &ia), &mut out, st).unwrap();
+                    mid_idif(be, bd, sz, ang, MidIe::both(&il, &ia), rf(&mut out, st, bw)).unwrap();
                 } else {
-                    mid_mrl(be, bd, sz, ang, MidMe::both(&il, &ia), mrl, &mut out, st).unwrap();
+                    mid_mrl(
+                        be,
+                        bd,
+                        sz,
+                        ang,
+                        MidMe::both(&il, &ia),
+                        mrl,
+                        rf(&mut out, st, bw),
+                    )
+                    .unwrap();
                 }
                 check_rows(
                     &out,
@@ -196,8 +206,7 @@ fn directional_validation_and_edge_filter_invariants() {
                 s4,
                 IntraDirectionalAngle::D45,
                 ed,
-                &mut o8[..len],
-                st
+                rf(&mut o8[..len], st, 4)
             )
             .is_err()
         );
@@ -209,8 +218,7 @@ fn directional_validation_and_edge_filter_invariants() {
             s4,
             IntraDirectionalAngle::D45,
             OneE::above(&[300u16; 8]),
-            &mut o16,
-            4
+            rf(&mut o16, 4, 4)
         )
         .is_err()
     );
@@ -221,8 +229,7 @@ fn directional_validation_and_edge_filter_invariants() {
             s4,
             IntraDirectionalAngle::D203,
             OneIe::above(&[1; 12]),
-            &mut o8,
-            4
+            rf(&mut o8, 4, 4)
         )
         .is_err()
     );
@@ -233,8 +240,7 @@ fn directional_validation_and_edge_filter_invariants() {
             s4,
             IntraMiddleDirectionalAngle::D135,
             MidE::new(None, Some(&[1; 8])),
-            &mut o8,
-            4
+            rf(&mut o8, 4, 4)
         )
         .is_err()
     );
@@ -245,8 +251,7 @@ fn directional_validation_and_edge_filter_invariants() {
             s4,
             IntraMiddleDirectionalAngle::D135,
             MidE::both(&[300u16; 8], &[1; 8]),
-            &mut o16,
-            4
+            rf(&mut o16, 4, 4)
         )
         .is_err()
     );
@@ -257,8 +262,7 @@ fn directional_validation_and_edge_filter_invariants() {
             s4,
             IntraMiddleDirectionalAngle::D135,
             MidIe::both(&[1u8; 4], &[1u8; 10]),
-            &mut o8,
-            4
+            rf(&mut o8, 4, 4)
         )
         .is_err()
     );

@@ -11,7 +11,7 @@ use splot_core::simd::SimdBackend;
 use splot_recon::math::{approx_divide, resolve_division};
 use splot_recon::{
     BitDepth, CurrentFrameWorkspace, IntraRectBlockSize, MhccpEdge, MhccpPredictor, PixelFormat,
-    PlaneId, PredictedSample, ReconSample, derive_mhccp_params_with,
+    PlaneId, PlaneMut, PredictedSample, ReconSample, derive_mhccp_params_with,
 };
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -24,7 +24,7 @@ use crate::bitstream::tile_payload::{
 };
 use crate::pipeline::general_intra::GeneralIntraReconScratch;
 use crate::pipeline::reconstruct::{
-    add_residual_if_nonzero, commit_intra_prediction, predict_intra_in_frame,
+    add_residual_if_nonzero, commit_intra_prediction, packed_rows, predict_intra_in_frame,
 };
 use crate::tile::block_context::NeighbourAvailability;
 
@@ -124,7 +124,7 @@ pred_fns! {
         let ([linear, centre], _) = layout.views(cfl_luma_ac);
         if let (&[u, v], &[Some(u_m), Some(v_m)]) = (planes, &*models) && block.bit_depth == workspace.info().bit_depth() {
             let predicted = workspace.with_intra_chroma_frames(block.x, block.y, block.size, |[uf, vf]| {
-                MhccpPredictor::predict_planes_with(backend, [&u_m, &v_m], linear, centre, width, [uf.target(), vf.target()])
+                MhccpPredictor::predict_planes_with(backend, [&u_m, &v_m], linear, centre, width, [uf.target()?, vf.target()?])
                     .then_some(()).ok_or(MHCCP_GEOMETRY)
             })?;
             if predicted.is_some() {
@@ -134,12 +134,12 @@ pred_fns! {
         }
         for (&(plane_id, coeffs, _), &model) in planes.iter().zip(models.iter()) {
             let Some(predictor) = model else { return Err(err("MHCCP model")); };
-            let predict = |out: &mut [T], stride: usize| predictor.predict_block_with(backend, linear, centre, width, out, stride).then_some(()).ok_or(MHCCP_GEOMETRY);
+            let predict = |out: PlaneMut<'_, T>| predictor.predict_block_with(backend, linear, centre, width, out).then_some(()).ok_or(MHCCP_GEOMETRY);
             let target = block.target(plane_id);
             if predict_intra_in_frame(backend, workspace, coeffs, target, predict)? { continue; }
             cfl_prediction.clear();
             cfl_prediction.resize(width * height, T::default());
-            predict(cfl_prediction.as_mut_slice(), width)?;
+            predict(packed_rows(cfl_prediction, block.size)?)?;
             commit_intra_prediction(backend, workspace, coeffs, cfl_prediction, target)?;
         }
         Ok(())
@@ -179,47 +179,45 @@ pred_fns! {
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline]
-    fn cfl_native_token_pair[T: ReconSample](backend: SimdBackend, models: [[i32; 4]; 2], length: usize, width: usize, height: usize, layouts: [(usize, usize); 2]) -> Option<super::cfl_luma::LumaToken> =>
+    fn cfl_native_token_pair[T: ReconSample](backend: SimdBackend, models: [[i32; 4]; 2], length: usize, width: usize) -> Option<super::cfl_luma::LumaToken> =>
         (width > 0 && length.is_multiple_of(16) && (T::MAX_VALUE > 255 || models[0][3] == 255)
-            && models.iter().all(|m| cfl_alpha_fits_i16(m[1]))
-            && layouts.iter().all(|&(len, stride)| (height.max(1) - 1) * stride + width <= len))
+            && models.iter().all(|m| cfl_alpha_fits_i16(m[1])))
             .then(|| luma_token_for(backend)).flatten();
 
     #[inline]
-    fn cfl_predict_pair[T: ReconSample](backend: SimdBackend, models: [[i32; 4]; 2], luma: &[i16], width: usize, [(u, u_stride), (v, v_stride)]: [(&mut [T], usize); 2]) -> Res<()> => {
+    fn cfl_predict_pair[T: ReconSample](backend: SimdBackend, models: [[i32; 4]; 2], luma: &[i16], width: usize, [mut u, mut v]: [PlaneMut<'_, T>; 2]) -> Res<()> => {
         let height = luma.len() / width.max(1);
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        if let Some(token) = cfl_native_token_pair::<T>(backend, models, luma.len(), width, height, [(u.len(), u_stride), (v.len(), v_stride)]) {
-            if let (Some(u), Some(v)) = (T::u16_slice_mut(&mut *u), T::u16_slice_mut(&mut *v)) { cfl_predict_pair_u16(token, models, luma, width, [u, v], [u_stride, v_stride]); return Ok(()); }
-            if let (Some(u), Some(v)) = (T::u8_slice_mut(u), T::u8_slice_mut(v)) { cfl_predict_pair_u8(token, models, luma, width, [u, v], [u_stride, v_stride]); return Ok(()); }
+        if [&u, &v].iter().all(|out| (out.width(), out.height()) == (width, height)) && let Some(token) = cfl_native_token_pair::<T>(backend, models, luma.len(), width) {
+            if let (Some(u), Some(v)) = (u.reborrow().cast::<u16>(), v.reborrow().cast::<u16>()) { cfl_predict_pair_u16(token, models, luma, width, [u, v]); return Ok(()); }
+            if let (Some(u), Some(v)) = (u.cast::<u8>(), v.cast::<u8>()) { cfl_predict_pair_u8(token, models, luma, width, [u, v]); return Ok(()); }
             return Err(err("CfL sample storage"));
         }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        let _ = height;
-        cfl_predict_block(backend, models[0], luma, width, u, u_stride)?;
-        cfl_predict_block(backend, models[1], luma, width, v, v_stride)
+        cfl_predict_block(backend, models[0], luma, width, u)?;
+        cfl_predict_block(backend, models[1], luma, width, v)
     };
 
     #[inline]
-    fn cfl_predict_block[T: ReconSample](backend: SimdBackend, model: [i32; 4], luma: &[i16], width: usize, out: &mut [T], stride: usize) -> Res<()> => {
+    fn cfl_predict_block[T: ReconSample](backend: SimdBackend, model: [i32; 4], luma: &[i16], width: usize, mut out: PlaneMut<'_, T>) -> Res<()> => {
         let height = luma.len() / width.max(1);
         if !((width == 4 && height.is_multiple_of(2)) || (width > 0 && width.is_multiple_of(8)))
-            || (height.max(1) - 1) * stride + width > out.len()
+            || (out.width(), out.height()) != (width, height)
         { return Err(err("CfL prediction target")); }
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if let Some(token) = cfl_native_token_single::<T>(backend, model, luma.len()) {
-            if let Some(o) = T::u16_slice_mut(&mut *out) { cfl_predict_u16(token, model, luma, width, o, stride); return Ok(()); }
-            if let Some(o) = T::u8_slice_mut(&mut *out) { cfl_predict_u8(token, model, luma, width, o, stride); return Ok(()); }
+            if let Some(o) = out.reborrow().cast::<u16>() { cfl_predict_u16(token, model, luma, width, o); return Ok(()); }
+            if let Some(o) = out.reborrow().cast::<u8>() { cfl_predict_u8(token, model, luma, width, o); return Ok(()); }
         }
-        if let Some(o) = T::u16_slice_mut(out) { splot_core::with_simd!(backend, simd => cfl_predict_rows(simd, model, luma, width, o, stride)); }
-        else if model[3] <= i32::from(u8::MAX) && let Some(o) = T::u8_slice_mut(out) { splot_core::with_simd!(backend, simd => cfl_predict_rows(simd, model, luma, width, o, stride)); }
+        if let Some(o) = out.reborrow().cast::<u16>() { splot_core::with_simd!(backend, simd => cfl_predict_rows(simd, model, luma, width, o)); }
+        else if model[3] <= i32::from(u8::MAX) && let Some(o) = out.cast::<u8>() { splot_core::with_simd!(backend, simd => cfl_predict_rows(simd, model, luma, width, o)); }
         else { return Err(err("CfL sample storage")); }
         Ok(())
     };
 
     #[inline]
-    fn cfl_predict_rows[S: Simd, P: CflLaneSample](simd: S, [dc, alpha_q3, average_q3, max]: [i32; 4], luma: &[i16], width: usize, out: &mut [P], stride: usize) => {
+    fn cfl_predict_rows[S: Simd, P: CflLaneSample](simd: S, [dc, alpha_q3, average_q3, max]: [i32; 4], luma: &[i16], width: usize, out: PlaneMut<'_, P>) => {
         const LANES: usize = 8;
+        let mut out_rows = out.into_rows();
         let zero = i32x8::splat(simd, 0);
         let predict = |luma: &[i16]| {
             let (low, high) = simd.widen_i16x8(i16x8::from_slice(simd, &luma[..LANES]));
@@ -228,17 +226,16 @@ pred_fns! {
             (scaled.simd_lt(zero).select(zero - rounded, rounded) + dc).max(0).min(max)
         };
         if width == LANES / 2 && luma.len().is_multiple_of(LANES) {
-            for (pair, luma) in luma.chunks_exact(LANES).enumerate() {
+            for luma in luma.chunks_exact(LANES) {
                 let mut rows = [P::from_clipped(0); LANES];
                 P::store8(simd, &mut rows, predict(luma));
-                let start = 2 * pair * stride;
-                out[start..start + width].copy_from_slice(&rows[..width]); // splot-copy-ok: publish a 4-wide CfL row
-                out[start + stride..start + stride + width].copy_from_slice(&rows[width..]); // splot-copy-ok: publish a 4-wide CfL row
+                for (row, out) in rows.chunks_exact(width).zip(&mut out_rows) {
+                    out.copy_from_slice(row); // splot-copy-ok: publish a 4-wide CfL row
+                }
             }
             return;
         }
-        for (row, luma) in luma.chunks_exact(width).enumerate() {
-            let out = &mut out[row * stride..row * stride + width];
+        for (out, luma) in out_rows.zip(luma.chunks_exact(width)) {
             for (out, luma) in out.chunks_exact_mut(LANES).zip(luma.chunks_exact(LANES)) { P::store8(simd, out, predict(luma)); }
         }
     };
@@ -345,7 +342,7 @@ impl LinearCfl<'_> {
                 let (u_left, v_left) = columns.split_at_mut(MAX_CFL_AXIS);
                 let models = self.in_frame_models(backend, frames, [u_left, v_left], [PlaneId::U, PlaneId::V], u.2)?;
                 let [uf, vf] = frames;
-                cfl_predict_pair(backend, models, self.luma, width, [uf.target(), vf.target()])
+                cfl_predict_pair(backend, models, self.luma, width, [uf.target()?, vf.target()?])
             })?;
             if predicted.is_none() { return Ok(false); }
             for (pid, coeffs, _) in [u, v] { add_residual_if_nonzero(backend, workspace, coeffs, self.block.target(pid))?; }
@@ -358,8 +355,7 @@ impl LinearCfl<'_> {
                 let predicted = workspace.with_intra_block_frame(plane_id, x, y, size, |frame| {
                     ensure_len(staged, MAX_CFL_AXIS);
                     let [model] = self.in_frame_models(backend, core::array::from_ref(frame), [&mut staged[..MAX_CFL_AXIS]], [plane_id], neighbours)?;
-                    let (out, stride) = frame.target();
-                    cfl_predict_block(backend, model, self.luma, width, out, stride)
+                    cfl_predict_block(backend, model, self.luma, width, frame.target()?)
                 })?;
                 if predicted.is_some() { return add_residual_if_nonzero(backend, workspace, coeffs, self.block.target(plane_id)); }
             }
@@ -367,7 +363,7 @@ impl LinearCfl<'_> {
             let model = self.model(plane_id, self.edges.plane_chroma_model(backend, &chroma, self.block, neighbours, self.cfl_params == CflParams::DerivedAlpha)?);
             let len = width * height;
             ensure_len(staged, len);
-            cfl_predict_block(backend, model, self.luma, width, &mut staged[..len], width)?;
+            cfl_predict_block(backend, model, self.luma, width, packed_rows(&mut staged[..len], size)?)?;
             commit_intra_prediction(backend, workspace, coeffs, &staged[..len], self.block.target(plane_id))
         };
     }
