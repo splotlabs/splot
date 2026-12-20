@@ -48,47 +48,21 @@ macro_rules! specialize_pairs {
     };
 }
 
-fearless_simd::kernel!(
+fearless_simd::kernel! {
     #[inline]
     fn predict_lanes(t: Avx2, block: &Block<'_, u16>, sink: &mut Sink<'_>) {
         let w = block.w;
         match sink {
-            Sink::PutWide {
-                output,
-                stride,
-                max,
-            } => {
-                let stride = *stride;
-                shapes(t, block, &mut Put { output, stride }, *max);
-            }
-            Sink::Prep { output, stride } => {
-                let stride = *stride;
-                shapes(t, block, &mut Prep { output, stride }, 0);
-            }
-            Sink::AverageWide {
-                pred0,
-                forward,
-                output,
-                stride,
-                max,
-            } => {
+            Sink::PutWide { output, stride, max } => { let stride = *stride; shapes(t, block, &mut Put { output, stride }, *max); }
+            Sink::Prep { output, stride } => { let stride = *stride; shapes(t, block, &mut Prep { output, stride }, 0); }
+            Sink::AverageWide { pred0, forward, output, stride, max } => {
                 let (forward, stride) = (*forward, *stride);
-                let out = &mut Average {
-                    pred0,
-                    w,
-                    forward,
-                    output,
-                    stride,
-                };
-                shapes(t, block, out, *max);
+                shapes(t, block, &mut Average { pred0, w, forward, output, stride }, *max);
             }
-            Sink::Put { .. }
-            | Sink::Average { .. }
-            | Sink::PrepNarrow { .. }
-            | Sink::AverageNarrow { .. } => {}
+            Sink::Put { .. } | Sink::Average { .. } | Sink::PrepNarrow { .. } | Sink::AverageNarrow { .. } => {}
         }
     }
-);
+}
 
 #[inline]
 #[target_feature(enable = "avx2")]

@@ -110,13 +110,12 @@ pub(super) fn predict<T: ReconSample>(
 #[inline(never)]
 fn prep_wide(backend: SimdBackend, block: &Block<'_, u8>, output: &mut [i32]) {
     super::with_compound_pred0_narrow(block.w * block.h, |narrow| {
-        let stride = block.w;
         predict_u8(
             backend,
             block,
             &mut Sink::PrepNarrow {
                 output: &mut *narrow,
-                stride,
+                stride: block.w,
             },
         );
         splot_core::with_simd!(backend, simd => widen(simd, narrow, output));
@@ -136,8 +135,12 @@ fn widen<S: Simd>(simd: S, narrow: &[i16], output: &mut [i32]) {
         if let (Some(slot), Some(lanes)) = (output.last_chunk_mut(), narrow.last_chunk()) {
             store(slot, lanes);
         }
-        let slots = output.as_chunks_mut::<8>().0;
-        for (slot, lanes) in slots.iter_mut().zip(narrow.as_chunks::<8>().0) {
+        for (slot, lanes) in output
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip(narrow.as_chunks::<8>().0)
+        {
             store(slot, lanes);
         }
     });
@@ -180,8 +183,8 @@ pub(super) fn put_pair(
         kernel_or!(
             backend,
             put_pair(blocks, outputs.each_mut().map(|(o, s)| (&mut **o, *s))),
-            for (block, (output, stride)) in blocks.into_iter().zip(outputs) {
-                block::portable(backend, block, &mut Sink::Put { output, stride }, None);
+            for (b, (output, stride)) in blocks.into_iter().zip(outputs) {
+                block::portable(backend, b, &mut Sink::Put { output, stride }, None);
             }
         );
         return;

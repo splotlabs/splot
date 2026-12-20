@@ -484,20 +484,20 @@ fn compound_windows_emulated<T: ReconSample, O: ReconSample>(
     output: &mut [O],
     output_stride: usize,
 ) -> bool {
-    if let [Some(first), Some(second)] = references.map(PlaneSlice::as_u8) {
+    if let [Some(a), Some(b)] = references.map(PlaneSlice::as_u8) {
         block::compound_emulated(
             backend,
-            [first, second],
+            [a, b],
             windows,
             bounds,
             clip,
             output,
             output_stride,
         )
-    } else if let [Some(first), Some(second)] = references.map(PlaneSlice::as_u16) {
+    } else if let [Some(a), Some(b)] = references.map(PlaneSlice::as_u16) {
         block::compound_emulated(
             backend,
-            [first, second],
+            [a, b],
             windows,
             bounds,
             clip,
@@ -602,7 +602,6 @@ fn validate_subpel_params(params: &SubpelPredictParams) -> Result<usize> {
         last_y,
         ..
     } = *params;
-
     if w == 0 || h == 0 {
         return Err(ReconError::ZeroDimension {
             field: if w == 0 {

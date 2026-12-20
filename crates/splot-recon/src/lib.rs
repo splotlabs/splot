@@ -145,8 +145,8 @@ mod y4m;
 
 pub use atlas_blend::{AtlasAlphaRow, AtlasSample};
 pub use blend_mask::{
-    blend_diff_weighted_u8_with, blend_diff_weighted_wide_with, blend_mask_u8_with,
-    blend_mask_wide_with,
+    blend_diff_weighted_u8_with, blend_diff_weighted_wide_with, blend_mask_strided_u8_with,
+    blend_mask_strided_wide_with, blend_mask_u8_with, blend_mask_wide_with,
 };
 pub use ccso_filter::{
     CCSO_LUT_LEN, CCSO_OFFSET, CcsoLuma, CcsoProbe, CcsoRowConfig, CcsoSample, CcsoUnitPlanes,
@@ -298,7 +298,7 @@ pub use wienerns_filter::{
 pub use workspace::{
     CurrentFrameIntraEdges, CurrentFramePlane, CurrentFrameRect, CurrentFrameSurface,
     CurrentFrameWorkspace, InterIntraMode, IntraBlockFrame, OwnedFrameRect, PaddedPlaneMut,
-    wedge_mask_into_with, wedge_mask_rows, wedge_mask_unit,
+    wedge_mask_into_with, wedge_mask_rows, wedge_mask_strided, wedge_mask_unit,
 };
 pub use y4m::{
     Y4mChromaTag, Y4mError, Y4mFrameFormat, Y4mFrameHeader, Y4mFrameRate, Y4mResult,

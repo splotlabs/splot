@@ -7,9 +7,9 @@ use splot_core::simd::SimdBackend;
 use splot_core::span::ByteOffset;
 use splot_recon::{
     BitDepth, CurrentFrameSurface, PlaneId, PlaneRect, ReconError, ReconSample,
-    blend_diff_weighted_u8_with, blend_diff_weighted_wide_with, blend_mask_u8_with,
-    blend_mask_wide_with, subpel_predict_block_compound_intermediate_into_with,
-    wedge_mask_into_with,
+    blend_diff_weighted_u8_with, blend_diff_weighted_wide_with, blend_mask_strided_u8_with,
+    blend_mask_strided_wide_with, subpel_predict_block_compound_intermediate_into_with,
+    wedge_mask_into_with, wedge_mask_strided,
 };
 
 use super::super::mv_scaling::PlaneScaling;
@@ -113,27 +113,31 @@ mc_fns! {
         let ((w, h), (sx, sy)) = (layout.size, layout.sub);
         let len = w * h;
         if matches!(output, BlendOut::U8(_)) && bit_depth != BitDepth::Eight { return Err(unsupported(sample_type, bit_depth)); }
-        let (luma_diff, mask_buf) = match blend {
-            CompoundBlend::DiffWeighted { inverse } if layout.plane == PlaneId::Y => (Some(inverse), mask),
-            CompoundBlend::Wedge { index, sign } if layout.plane != PlaneId::V => { wedge_mask_into_with(backend, grown(mask, len), (w, h), luma, (index.into(), sign), (sx, sy))?; (None, mask) }
-            CompoundBlend::Average { .. } if layout.plane != PlaneId::V => { implicit_mask_map(grown(mask, len), w, layout.scalings, layout.frame); (None, mask) }
-            CompoundBlend::DiffWeighted { .. } | CompoundBlend::Wedge { .. } | CompoundBlend::Average { .. } => (None, mask),
-        };
-        if let Some(inverse) = luma_diff {
-            let cm = has_chroma.then(|| { let sub @ (cx, cy) = layout.chroma_sub; let cw = w >> cx; (grown(mask_buf, cw * (h >> cy)), cw, sub) });
-            match (preds, output) {
-                (Preds::Narrow(p), BlendOut::U8(o)) => blend_diff_weighted_u8_with(backend, o, stride, p, (w, h), inverse, cm),
-                (Preds::Wide(p), BlendOut::U8(o)) => blend_diff_weighted_wide_with(backend, o, stride, p, (w, h), (inverse, bit_depth), cm),
-                (Preds::Wide(p), BlendOut::U16(o)) => blend_diff_weighted_wide_with(backend, o, stride, p, (w, h), (inverse, bit_depth), cm),
-                (Preds::Narrow(_), BlendOut::U16(_)) => return Err(unsupported(sample_type, bit_depth)),
+        let strided_mask = match blend {
+            CompoundBlend::DiffWeighted { inverse } if layout.plane == PlaneId::Y => {
+                let cm = has_chroma.then(|| { let sub @ (cx, cy) = layout.chroma_sub; let cw = w >> cx; (grown(mask, cw * (h >> cy)), cw, sub) });
+                match (preds, output) {
+                    (Preds::Narrow(p), BlendOut::U8(o)) => blend_diff_weighted_u8_with(backend, o, stride, p, (w, h), inverse, cm),
+                    (Preds::Wide(p), BlendOut::U8(o)) => blend_diff_weighted_wide_with(backend, o, stride, p, (w, h), (inverse, bit_depth), cm),
+                    (Preds::Wide(p), BlendOut::U16(o)) => blend_diff_weighted_wide_with(backend, o, stride, p, (w, h), (inverse, bit_depth), cm),
+                    (Preds::Narrow(_), BlendOut::U16(_)) => return Err(unsupported(sample_type, bit_depth)),
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-        let mask = mask_buf.get(..len).ok_or(ReconError::BufferLengthMismatch { expected: len, actual: mask_buf.len() })?;
+            CompoundBlend::Wedge { index, sign } if layout.plane == PlaneId::Y => wedge_mask_strided(luma.0, luma.1, index.into(), sign)?,
+            _ => {
+                match blend {
+                    CompoundBlend::Wedge { index, sign } if layout.plane != PlaneId::V => wedge_mask_into_with(backend, grown(mask, len), (w, h), luma, (index.into(), sign), (sx, sy))?,
+                    CompoundBlend::Average { .. } if layout.plane != PlaneId::V => implicit_mask_map(grown(mask, len), w, layout.scalings, layout.frame),
+                    _ => {}
+                }
+                (mask.get(..len).ok_or(ReconError::BufferLengthMismatch { expected: len, actual: mask.len() })?, w)
+            }
+        };
         match (preds, output) {
-            (Preds::Narrow(p), BlendOut::U8(o)) => blend_mask_u8_with(backend, o, stride, p, mask, (w, h)),
-            (Preds::Wide(p), BlendOut::U8(o)) => blend_mask_wide_with(backend, o, stride, p, mask, (w, h), bit_depth),
-            (Preds::Wide(p), BlendOut::U16(o)) => blend_mask_wide_with(backend, o, stride, p, mask, (w, h), bit_depth),
+            (Preds::Narrow(p), BlendOut::U8(o)) => blend_mask_strided_u8_with(backend, o, stride, p, strided_mask, (w, h)),
+            (Preds::Wide(p), BlendOut::U8(o)) => blend_mask_strided_wide_with(backend, o, stride, p, strided_mask, (w, h), bit_depth),
+            (Preds::Wide(p), BlendOut::U16(o)) => blend_mask_strided_wide_with(backend, o, stride, p, strided_mask, (w, h), bit_depth),
             (Preds::Narrow(_), BlendOut::U16(_)) => return Err(unsupported(sample_type, bit_depth)),
         }
         Ok(())

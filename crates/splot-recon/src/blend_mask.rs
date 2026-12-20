@@ -3,7 +3,7 @@
 
 //! § 7.13.3.30 mask blends of two compound predictors, and the § 7.13.3.28 difference-weight mask made in the same pass: `i16` predictors into `u8` samples at eight bits, `i32` predictors into `u8` or `u16` samples at either bit depth.
 
-use fearless_simd::{Simd, i16x8, i32x4, i32x8, prelude::*, u8x16, u8x32, u16x8};
+use fearless_simd::{Simd, i16x8, i32x4, i32x8, prelude::*, u8x16, u8x32, u16x8, u64x2};
 use splot_core::simd::SimdBackend;
 
 use crate::{BitDepth, ReconSample};
@@ -13,9 +13,33 @@ fn blend_u8_simd<S: Simd>(
     simd: S,
     output: (&mut [u8], usize),
     preds: [&[i16]; 2],
-    mask: &[u8],
-    size: (usize, usize),
+    mask: (&[u8], usize),
+    size @ (w, _): (usize, usize),
 ) {
+    if w >= 16 {
+        let Some((preds, mask_slice)) = validate_mask_block(output.1, preds, mask, size) else {
+            return;
+        };
+        let chunk16 = |p0: &[i16; 16], p1: &[i16; 16], m: &[u8; 16], out: &mut [u8; 16]| {
+            let (m_lo, m_hi) = u8x16::load_array_ref(simd, m).widen();
+            if let ([a0, a1], [b0, b1]) = (p0.as_chunks::<8>().0, p1.as_chunks::<8>().0) {
+                let half = |a, b, wt: u16x8<S>| {
+                    let b = i16x8::load_array_ref(simd, b);
+                    blend_u16(b, i16x8::load_array_ref(simd, a) - b, wt.bitcast())
+                };
+                half(a0, b0, m_lo)
+                    .narrow(half(a1, b1, m_hi))
+                    .store_array(out);
+            }
+        };
+        match w {
+            16 => rows_block::<_, _, 16, 1>(output, preds, (mask_slice, mask.1), w, chunk16),
+            32 => rows_block::<_, _, 16, 2>(output, preds, (mask_slice, mask.1), w, chunk16),
+            64 => rows_block::<_, _, 16, 4>(output, preds, (mask_slice, mask.1), w, chunk16),
+            _ => rows_block::<_, _, 16, 0>(output, preds, (mask_slice, mask.1), w, chunk16),
+        }
+        return;
+    }
     mask_block(output, preds, mask, size, |p0, p1, m, out| {
         let (p0, p1) = (
             i16x8::load_array_ref(simd, p0),
@@ -25,64 +49,14 @@ fn blend_u8_simd<S: Simd>(
     });
 }
 
-#[inline]
-fn diff_u8_simd<S: Simd>(
-    simd: S,
-    output: (&mut [u8], usize),
-    preds: [&[i16]; 2],
-    size: (usize, usize),
-    inverse: bool,
-    chroma_mask: ChromaMask<'_>,
-) {
-    let flip = i16x8::splat(simd, if inverse { 64 } else { 0 });
-    diff_block(
-        simd,
-        output,
-        preds,
-        size,
-        chroma_mask,
-        #[inline(always)]
-        |p0, p1, out| narrow_weighted(simd, (p0, p1), out, flip),
-    );
-}
-
-#[inline]
-fn blend_wide_simd<S: Simd, O: WideSample>(
-    simd: S,
-    output: (&mut [O], usize),
-    preds: [&[i32]; 2],
-    mask: &[u8],
-    size: (usize, usize),
-    max: i32,
-) {
-    mask_block(output, preds, mask, size, |p0, p1, m, out| {
-        O::put(wide_blend(simd, (p0, p1), load_bytes(simd, *m), max), out);
-    });
-}
-
-#[inline]
-fn diff_wide_simd<S: Simd, O: WideSample>(
-    simd: S,
-    output: (&mut [O], usize),
-    preds: [&[i32]; 2],
-    size: (usize, usize),
-    (inverse, max, weights): (bool, i32, (i32, u32)),
-    chroma_mask: ChromaMask<'_>,
-) {
-    let flip = i16x8::splat(simd, if inverse { 64 } else { 0 });
-    diff_block(
-        simd,
-        output,
-        preds,
-        size,
-        chroma_mask,
-        #[inline(always)]
-        |p0, p1, out| {
-            let m = wide_weight(simd, (p0, p1), flip, weights);
-            O::put(wide_blend(simd, (p0, p1), m, max), out);
-            m
-        },
-    );
+macro_rules! with_wide_simd {
+    ($backend:expr, $output:expr, $simd:ident, $out:ident => $body:expr) => {
+        if let Some($out) = O::u8_slice_mut(&mut *$output) {
+            splot_core::with_simd!($backend, $simd => $body);
+        } else if let Some($out) = O::u16_slice_mut($output) {
+            splot_core::with_simd!($backend, $simd => $body);
+        }
+    };
 }
 
 const LANES: usize = 8;
@@ -99,6 +73,19 @@ pub fn blend_mask_u8_with(
     output_stride: usize,
     preds: [&[i16]; 2],
     mask: &[u8],
+    (w, h): (usize, usize),
+) {
+    blend_mask_strided_u8_with(backend, output, output_stride, preds, (mask, w), (w, h));
+}
+
+/// Blends two eight-bit compound predictors with a strided caller mask (§ 7.13.3.30).
+#[inline]
+pub fn blend_mask_strided_u8_with(
+    backend: SimdBackend,
+    output: &mut [u8],
+    output_stride: usize,
+    preds: [&[i16]; 2],
+    mask: (&[u8], usize),
     (w, h): (usize, usize),
 ) {
     splot_core::with_simd!(backend, simd => {
@@ -118,7 +105,8 @@ pub fn blend_diff_weighted_u8_with(
     chroma_mask: Option<(&mut [u8], usize, (u32, u32))>,
 ) {
     splot_core::with_simd!(backend, simd => {
-        diff_u8_simd(simd, (output, output_stride), preds, (w, h), inverse, chroma_mask);
+        let flip = i16x8::splat(simd, if inverse { 64 } else { 0 });
+        diff_block(simd, (output, output_stride), preds, (w, h), chroma_mask, #[inline(always)] |p0, p1, out| narrow_weighted(simd, (p0, p1), out, flip));
     });
 }
 
@@ -132,12 +120,33 @@ pub fn blend_mask_wide_with<O: ReconSample>(
     size: (usize, usize),
     bit_depth: BitDepth,
 ) {
+    blend_mask_strided_wide_with(
+        backend,
+        output,
+        output_stride,
+        preds,
+        (mask, size.0),
+        size,
+        bit_depth,
+    );
+}
+
+/// `blend_mask_strided_u8_with` of `i32` compound predictors at either bit depth, into `u8` or `u16` samples.
+pub fn blend_mask_strided_wide_with<O: ReconSample>(
+    backend: SimdBackend,
+    output: &mut [O],
+    output_stride: usize,
+    preds: [&[i32]; 2],
+    mask: (&[u8], usize),
+    size: (usize, usize),
+    bit_depth: BitDepth,
+) {
     let max = i32::from(bit_depth.max_sample());
-    if let Some(output) = O::u8_slice_mut(&mut *output) {
-        splot_core::with_simd!(backend, simd => blend_wide_simd(simd, (output, output_stride), preds, mask, size, max));
-    } else if let Some(output) = O::u16_slice_mut(output) {
-        splot_core::with_simd!(backend, simd => blend_wide_simd(simd, (output, output_stride), preds, mask, size, max));
-    }
+    with_wide_simd!(backend, output, simd, out => {
+        mask_block((out, output_stride), preds, mask, size, |p0, p1, m, out| {
+            WideSample::put(wide_blend(simd, (p0, p1), load_bytes(simd, *m), max), out);
+        });
+    });
 }
 
 /// `blend_diff_weighted_u8_with` of `i32` compound predictors at either bit depth, into `u8` or `u16` samples.
@@ -152,29 +161,37 @@ pub fn blend_diff_weighted_wide_with<O: ReconSample>(
 ) {
     let max = i32::from(bit_depth.max_sample());
     let diff_round = u32::from(bit_depth.bits() - 8) + 4;
-    let params = (inverse, max, (1 << (diff_round - 1), diff_round + 4));
-    if let Some(output) = O::u8_slice_mut(&mut *output) {
-        splot_core::with_simd!(backend, simd => diff_wide_simd(simd, (output, output_stride), preds, size, params, chroma_mask));
-    } else if let Some(output) = O::u16_slice_mut(output) {
-        splot_core::with_simd!(backend, simd => diff_wide_simd(simd, (output, output_stride), preds, size, params, chroma_mask));
-    }
-}
-
-fn rest<V>(buffer: &[V], start: usize) -> &[V] {
-    buffer.get(start..).unwrap_or_default()
+    let weights = (1 << (diff_round - 1), diff_round + 4);
+    with_wide_simd!(backend, output, simd, out => {
+        let flip = i16x8::splat(simd, if inverse { 64 } else { 0 });
+        diff_block(simd, (out, output_stride), preds, size, chroma_mask, #[inline(always)] |p0, p1, out| {
+            let m = wide_weight(simd, (p0, p1), flip, weights);
+            WideSample::put(wide_blend(simd, (p0, p1), m, max), out);
+            m
+        });
+    });
 }
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
-fn blend<S: Simd>(p1: i16x8<S>, diff: i16x8<S>, mask: i16x8<S>) -> [u8; LANES] {
+fn blend_u16<S: Simd>(p1: i16x8<S>, diff: i16x8<S>, mask: i16x8<S>) -> u16x8<S> {
     let simd = p1.simd;
     splot_core::in_scope!(simd, {
         let scale = i16x8::splat(simd, 64);
         let low = diff.zip_low(p1).pairwise_dot_product(mask.zip_low(scale));
         let high = diff.zip_high(p1).pairwise_dot_product(mask.zip_high(scale));
-        let value: i16x8<S> = ((low + 512) >> 10).narrow((high + 512) >> 10);
-        to_bytes(value.max(0).min(255).bitcast())
+        ((low + 512) >> 10)
+            .narrow((high + 512) >> 10)
+            .max(0)
+            .min(255)
+            .bitcast()
     })
+}
+
+#[expect(clippy::inline_always)]
+#[inline(always)]
+fn blend<S: Simd>(p1: i16x8<S>, diff: i16x8<S>, mask: i16x8<S>) -> [u8; LANES] {
+    to_bytes(blend_u16(p1, diff, mask))
 }
 
 #[inline]
@@ -231,72 +248,124 @@ impl WideSample for u16 {
 
 #[inline]
 fn load_bytes<S: Simd>(simd: S, bytes: [u8; LANES]) -> i16x8<S> {
-    let mut lanes = [0; 2 * LANES];
-    lanes[..LANES].copy_from_slice(&bytes); // splot-copy-ok: eight mask bytes into one vector
-    let (low, _) = u8x16::load_array(simd, lanes).widen();
+    let (low, _) = u64x2::splat(simd, u64::from_le_bytes(bytes))
+        .bitcast::<u8x16<S>>()
+        .widen();
     low.bitcast()
 }
 
 #[inline]
 fn to_bytes<S: Simd>(values: u16x8<S>) -> [u8; LANES] {
-    let bytes = values.narrow(values).to_array();
-    core::array::from_fn(|lane| bytes[lane])
+    values.narrow(values).bitcast::<u64x2<S>>()[0].to_le_bytes()
+}
+
+#[inline]
+fn validate_mask_block<'a, P>(
+    stride: usize,
+    preds: [&'a [P]; 2],
+    (mask, mask_stride): (&'a [u8], usize),
+    (w, h): (usize, usize),
+) -> Option<([&'a [P]; 2], &'a [u8])> {
+    if w == 0 || h == 0 || stride < w || mask_stride < w {
+        return None;
+    }
+    let mask_len = (h - 1).checked_mul(mask_stride)?.checked_add(w)?;
+    let len = w.checked_mul(h)?;
+    Some((
+        [preds[0].get(..len)?, preds[1].get(..len)?],
+        mask.get(..mask_len)?,
+    ))
+}
+
+#[inline]
+fn pad<V: Copy + Default>(tail: &[V]) -> [V; LANES] {
+    let mut lanes = [V::default(); LANES];
+    if let Some(lanes) = lanes.get_mut(..tail.len()) {
+        lanes.copy_from_slice(tail); // splot-copy-ok: narrow strided or tail row into one vector
+    }
+    lanes
 }
 
 #[inline]
 fn mask_block<P: Copy + Default, O: Copy + Default>(
     (output, stride): (&mut [O], usize),
     preds: [&[P]; 2],
-    mask: &[u8],
+    (mask, mask_stride): (&[u8], usize),
     (w, h): (usize, usize),
     chunk: impl Fn(&[P; LANES], &[P; LANES], &[u8; LANES], &mut [O; LANES]),
 ) {
-    let len = w.wrapping_mul(h);
-    let (Some(p0), Some(p1), Some(mask)) =
-        (preds[0].get(..len), preds[1].get(..len), mask.get(..len))
+    let Some((preds, mask)) = validate_mask_block(stride, preds, (mask, mask_stride), (w, h))
     else {
         return;
     };
-    if stride < w {
+    if mask_stride != w && w < LANES {
+        small_strided_rows((output, stride), preds, (mask, mask_stride), w, &chunk);
         return;
     }
-    let (output, preds) = ((output, stride), [p0, p1]);
     match w {
-        1 => small_block::<P, O, 1>(output, preds, mask, chunk),
-        2 => small_block::<P, O, 2>(output, preds, mask, chunk),
-        4 => small_block::<P, O, 4>(output, preds, mask, chunk),
-        8 => rows_block::<P, O, 1>(output, preds, mask, w, chunk),
-        16 => rows_block::<P, O, 2>(output, preds, mask, w, chunk),
-        32 => rows_block::<P, O, 4>(output, preds, mask, w, chunk),
-        9.. => rows_block::<P, O, 0>(output, preds, mask, w, chunk),
+        1 => small_block::<P, O, 1>((output, stride), preds, mask, chunk),
+        2 => small_block::<P, O, 2>((output, stride), preds, mask, chunk),
+        4 => small_block::<P, O, 4>((output, stride), preds, mask, chunk),
+        8 => rows_block::<P, O, LANES, 1>((output, stride), preds, (mask, mask_stride), w, chunk),
+        16 => rows_block::<P, O, LANES, 2>((output, stride), preds, (mask, mask_stride), w, chunk),
+        32 => rows_block::<P, O, LANES, 4>((output, stride), preds, (mask, mask_stride), w, chunk),
+        9.. => rows_block::<P, O, LANES, 0>((output, stride), preds, (mask, mask_stride), w, chunk),
         _ => {}
     }
 }
 
 #[inline]
-fn rows_block<P: Copy, O: Copy, const N: usize>(
+fn emit_row<'a, O: Copy>(output: &'a mut [O], stride: usize, values: &[O]) -> &'a mut [O] {
+    let (out, rest) = output.split_at_mut(stride.min(output.len()));
+    if let Some(out) = out.get_mut(..values.len()) {
+        out.copy_from_slice(values); // splot-copy-ok: narrow block strided or tail row
+    }
+    rest
+}
+
+#[cold]
+#[inline(never)]
+fn small_strided_rows<P: Copy + Default, O: Copy + Default>(
+    (mut output, stride): (&mut [O], usize),
+    [p0, p1]: [&[P]; 2],
+    (mask, mask_stride): (&[u8], usize),
+    w: usize,
+    chunk: &impl Fn(&[P; LANES], &[P; LANES], &[u8; LANES], &mut [O; LANES]),
+) {
+    for ((row0, row1), mrow) in p0
+        .chunks_exact(w)
+        .zip(p1.chunks_exact(w))
+        .zip(mask.chunks(mask_stride))
+    {
+        let mut values = [O::default(); LANES];
+        chunk(&pad(row0), &pad(row1), &pad(&mrow[..w]), &mut values);
+        output = emit_row(output, stride, &values[..w]);
+    }
+}
+
+#[inline]
+fn rows_block<P: Copy, O: Copy, const K: usize, const N: usize>(
     (output, stride): (&mut [O], usize),
     [p0, p1]: [&[P]; 2],
-    mask: &[u8],
+    (mask, mask_stride): (&[u8], usize),
     w: usize,
-    chunk: impl Fn(&[P; LANES], &[P; LANES], &[u8; LANES], &mut [O; LANES]),
+    chunk: impl Fn(&[P; K], &[P; K], &[u8; K], &mut [O; K]),
 ) {
-    let w = if N == 0 { w } else { LANES * N };
-    let mut output = output;
+    let w = if N == 0 { w } else { K * N };
     let rows = p0.chunks_exact(w).zip(p1.chunks_exact(w));
-    for ((row0, row1), masks) in rows.zip(mask.chunks_exact(w)) {
-        let row_len = stride.min(output.len());
-        let (out, rest) = core::mem::take(&mut output).split_at_mut(row_len);
-        output = rest;
-        let Some(out) = out.get_mut(..w) else {
-            return;
-        };
+    for (((row0, row1), masks), out) in rows
+        .zip(mask.chunks(mask_stride))
+        .zip(output.chunks_mut(stride))
+    {
+        let Some(out) = out.get_mut(..w) else { return };
+        let masks = &masks[..w];
         let chunks = row0.as_chunks().0.iter().zip(row1.as_chunks().0);
-        let outputs = masks.as_chunks().0.iter().zip(out.as_chunks_mut().0);
-        for ((p0, p1), (m, out)) in chunks.zip(outputs) {
+        for ((p0, p1), (m, out)) in
+            chunks.zip(masks.as_chunks().0.iter().zip(out.as_chunks_mut().0))
+        {
             chunk(p0, p1, m, out);
         }
-        if w % LANES != 0
+        if !w.is_multiple_of(K)
             && let (Some(p0), Some(p1), Some(m), Some(out)) = (
                 row0.last_chunk(),
                 row1.last_chunk(),
@@ -322,52 +391,15 @@ fn small_block<P: Copy + Default, O: Copy + Default, const W: usize>(
     for ((p0, p1), m) in chunks0.iter().zip(chunks1).zip(masks) {
         let mut values = [O::default(); LANES];
         chunk(p0, p1, m, &mut values);
-        output = store_rows::<O, W>((output, stride), &values, LANES / W);
+        for values in values.as_chunks::<W>().0.iter().take(LANES / W) {
+            output = emit_row(output, stride, values);
+        }
     }
     if !tail0.is_empty() {
-        small_tail((output, stride), [tail0, tail1], tail_mask, W, &chunk);
-    }
-}
-
-#[inline]
-fn store_rows<'a, O: Copy, const W: usize>(
-    (mut output, stride): (&'a mut [O], usize),
-    values: &[O; LANES],
-    count: usize,
-) -> &'a mut [O] {
-    for values in values.as_chunks::<W>().0.iter().take(count) {
-        let (out, rest) = output.split_at_mut(stride.min(output.len()));
-        output = rest;
-        if let Some(out) = out.first_chunk_mut::<W>() {
-            *out = *values;
-        }
-    }
-    output
-}
-
-#[cold]
-#[inline(never)]
-fn small_tail<P: Copy + Default, O: Copy + Default>(
-    (mut output, stride): (&mut [O], usize),
-    preds: [&[P]; 2],
-    mask: &[u8],
-    w: usize,
-    chunk: &impl Fn(&[P; LANES], &[P; LANES], &[u8; LANES], &mut [O; LANES]),
-) {
-    fn pad<V: Copy + Default>(tail: &[V]) -> [V; LANES] {
-        let mut lanes = [V::default(); LANES];
-        if let Some(lanes) = lanes.get_mut(..tail.len()) {
-            lanes.copy_from_slice(tail); // splot-copy-ok: a short last chunk into one vector
-        }
-        lanes
-    }
-    let mut values = [O::default(); LANES];
-    chunk(&pad(preds[0]), &pad(preds[1]), &pad(mask), &mut values);
-    for values in values.chunks_exact(w).take(preds[0].len() / w) {
-        let (out, rest) = output.split_at_mut(stride.min(output.len()));
-        output = rest;
-        if let Some(out) = out.get_mut(..w) {
-            out.copy_from_slice(values); // splot-copy-ok: narrow block tail row
+        let mut values = [O::default(); LANES];
+        chunk(&pad(tail0), &pad(tail1), &pad(tail_mask), &mut values);
+        for values in values.chunks_exact(W).take(tail0.len() / W) {
+            output = emit_row(output, stride, values);
         }
     }
 }
@@ -389,17 +421,11 @@ fn diff_block<S: Simd, P: Copy, O: Copy>(
     if w < LANES || stride < w || chroma.as_ref().is_some_and(|c| c.1 < (w >> c.2.0)) {
         return;
     }
-    let (output, preds) = ((output, stride), [p0, p1]);
-    match w {
-        8 => diff_rows::<S, P, O, 1>(simd, output, preds, w, chroma, weighted),
-        16 => diff_rows::<S, P, O, 2>(simd, output, preds, w, chroma, weighted),
-        32 => diff_rows::<S, P, O, 4>(simd, output, preds, w, chroma, weighted),
-        _ => diff_rows::<S, P, O, 0>(simd, output, preds, w, chroma, weighted),
-    }
+    diff_rows(simd, (output, stride), [p0, p1], w, chroma, weighted);
 }
 
 #[inline]
-fn diff_rows<S: Simd, P: Copy, O: Copy, const N: usize>(
+fn diff_rows<S: Simd, P: Copy, O: Copy>(
     simd: S,
     (output, stride): (&mut [O], usize),
     [p0, p1]: [&[P]; 2],
@@ -408,7 +434,6 @@ fn diff_rows<S: Simd, P: Copy, O: Copy, const N: usize>(
     weighted: impl Fn(&[P; LANES], &[P; LANES], &mut [O; LANES]) -> i16x8<S>,
 ) {
     splot_core::in_scope!(simd, {
-        let w = if N == 0 { w } else { LANES * N };
         let weights = {
             #[inline(always)]
             |((p0, p1), out): Chunk<'_, P, O>| weighted(p0, p1, out)
@@ -422,59 +447,52 @@ fn diff_rows<S: Simd, P: Copy, O: Copy, const N: usize>(
                 let Some(chunks) = row(row0, row1, out) else {
                     return;
                 };
-                for chunk in chunks {
-                    weights(chunk);
-                }
+                chunks.for_each(|c| {
+                    weights(c);
+                });
             }
             return;
         };
-        let masks = mask
+        let mut masks = mask
             .chunks_mut(mask_stride)
-            .map(|mask| mask.get_mut(..w >> sub.0));
-        match sub {
-            (0, 0) => {
-                for (((row0, row1), out), mask) in rows.zip(masks) {
-                    let (Some(chunks), Some(mask)) = (row(row0, row1, out), mask) else {
-                        return;
-                    };
-                    for (chunk, mask) in chunks.zip(mask.as_chunks_mut().0) {
-                        *mask = to_bytes(weights(chunk).bitcast());
+            .map(|m| m.get_mut(..w >> sub.0));
+        if matches!(sub, (0 | 1, 0)) {
+            for ((row0, row1), out) in rows {
+                let (Some(chunks), Some(mask)) = (row(row0, row1, out), masks.next().flatten())
+                else {
+                    return;
+                };
+                if sub.0 == 0 {
+                    for (c, m) in chunks.zip(mask.as_chunks_mut().0) {
+                        *m = to_bytes(weights(c).bitcast());
+                    }
+                } else {
+                    for (c, m) in chunks.zip(mask.as_chunks_mut().0) {
+                        store_quarter((weights(c).pairwise_widening_add() + 1) >> 1, m);
                     }
                 }
             }
-            (1, 0) => {
-                for (((row0, row1), out), mask) in rows.zip(masks) {
-                    let (Some(chunks), Some(mask)) = (row(row0, row1, out), mask) else {
-                        return;
-                    };
-                    for (chunk, mask) in chunks.zip(mask.as_chunks_mut().0) {
-                        let sums = weights(chunk).pairwise_widening_add();
-                        store_quarter((sums + 1) >> 1, mask);
-                    }
-                }
-            }
-            (1, 1) => {
-                let pairs = p0.chunks_exact(2 * w).zip(p1.chunks_exact(2 * w));
-                let outputs = output.chunks_mut(2 * stride);
-                for ((rows0, rows1), (out, mask)) in pairs.zip(outputs.zip(masks)) {
-                    let ((upper0, lower0), (upper1, lower1)) =
-                        (rows0.split_at(w), rows1.split_at(w));
-                    let (upper_out, lower_out) = out.split_at_mut(stride.min(out.len()));
-                    let (Some(upper), Some(lower), Some(mask)) = (
-                        row(upper0, upper1, upper_out),
-                        row(lower0, lower1, lower_out),
+        } else if sub == (1, 1) {
+            let pairs = p0.chunks_exact(2 * w).zip(p1.chunks_exact(2 * w));
+            for ((rows0, rows1), (out, mask)) in pairs.zip(output.chunks_mut(2 * stride).zip(masks))
+            {
+                let ((u0, l0), (u1, l1)) = (rows0.split_at(w), rows1.split_at(w));
+                let (uo, lo) = out.split_at_mut(stride.min(out.len()));
+                let (Some(upper), Some(lower), Some(mask)) =
+                    (row(u0, u1, uo), row(l0, l1, lo), mask)
+                else {
+                    return;
+                };
+                for ((u, l), mask) in upper.zip(lower).zip(mask.as_chunks_mut().0) {
+                    store_quarter(
+                        (weights(u).pairwise_widening_add()
+                            + weights(l).pairwise_widening_add()
+                            + 2)
+                            >> 2,
                         mask,
-                    ) else {
-                        return;
-                    };
-                    for ((upper, lower), mask) in upper.zip(lower).zip(mask.as_chunks_mut().0) {
-                        let sums = weights(upper).pairwise_widening_add()
-                            + weights(lower).pairwise_widening_add();
-                        store_quarter((sums + 2) >> 2, mask);
-                    }
+                    );
                 }
             }
-            _ => {}
         }
     });
 }
@@ -527,7 +545,12 @@ fn subsample_mask_simd<S: Simd>(
     w: usize,
     sub_y: u32,
 ) {
-    let pairs = |y: usize| rest(luma, y * stride).get(..2 * w).unwrap_or_default();
+    let pairs = |y: usize| {
+        luma.get(y * stride..)
+            .unwrap_or_default()
+            .get(..2 * w)
+            .unwrap_or_default()
+    };
     for (y, out) in mask.chunks_exact_mut(w.max(1)).enumerate() {
         let (upper, lower) = (pairs(y << sub_y), pairs((y << sub_y) + sub_y as usize));
         let ((wide_upper, upper), (wide_lower, lower)) =

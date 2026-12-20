@@ -22,10 +22,8 @@ pub(super) fn rows<T>(
     (stride, n): (NonZeroU32, u16),
     len: usize,
 ) -> Option<(ChunksExact<'_, T>, &[T])> {
-    let (stride, span) = (
-        stride.get() as usize,
-        usize::from(n) * stride.get() as usize,
-    );
+    let stride = stride.get() as usize;
+    let span = usize::from(n) * stride;
     let (body, last) = data.get(at..)?.get(..span + len)?.split_at_checked(span)?;
     Some((body.chunks_exact(stride), last))
 }
@@ -39,10 +37,8 @@ pub(crate) fn rows_mut<T>(
     n: usize,
 ) -> Option<(ChunksExactMut<'_, T>, &mut [T])> {
     let (stride, n) = span(stride, n)?;
-    let (stride, span) = (
-        stride.get() as usize,
-        usize::from(n) * stride.get() as usize,
-    );
+    let stride = stride.get() as usize;
+    let span = usize::from(n) * stride;
     let (body, last) = data
         .get_mut(at..)?
         .get_mut(..span + len)?
@@ -59,6 +55,7 @@ pub(super) fn store_pair<T: Copy, const N: usize>(a: &mut [T], b: &mut [T], lane
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline]
 pub(super) fn store_8<T: Copy>(a: &mut [T], b: Option<&mut [T]>, values: [T; 8]) {
     match (b, a.first_chunk_mut::<8>()) {
@@ -87,6 +84,13 @@ pub(super) trait Out {
 pub(super) struct Strided<'a, T, const PUT: bool> {
     pub(super) output: &'a mut [T],
     pub(super) stride: usize,
+}
+
+impl<'a, T, const PUT: bool> Strided<'a, T, PUT> {
+    #[inline(always)]
+    pub(super) const fn new(output: &'a mut [T], stride: usize) -> Self {
+        Self { output, stride }
+    }
 }
 
 pub(super) type Put<'a, T> = Strided<'a, T, true>;
@@ -119,6 +123,25 @@ pub(super) struct Average<'a, P, T> {
     pub(super) forward: i32,
     pub(super) output: &'a mut [T],
     pub(super) stride: usize,
+}
+
+impl<'a, P, T> Average<'a, P, T> {
+    #[inline(always)]
+    pub(super) const fn new(
+        pred0: &'a [P],
+        w: usize,
+        forward: i32,
+        output: &'a mut [T],
+        stride: usize,
+    ) -> Self {
+        Self {
+            pred0,
+            w,
+            forward,
+            output,
+            stride,
+        }
+    }
 }
 
 impl<P, T> Out for Average<'_, P, T> {

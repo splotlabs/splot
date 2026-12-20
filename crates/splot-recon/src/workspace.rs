@@ -28,7 +28,7 @@ mod workspace_rows;
 pub use owned_rect::OwnedFrameRect;
 pub use workspace_edges::CurrentFrameIntraEdges;
 pub use workspace_interintra::{
-    InterIntraMode, wedge_mask_into_with, wedge_mask_rows, wedge_mask_unit,
+    InterIntraMode, wedge_mask_into_with, wedge_mask_rows, wedge_mask_strided, wedge_mask_unit,
 };
 pub use workspace_rows::IntraBlockFrame;
 

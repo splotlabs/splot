@@ -979,6 +979,39 @@ pub(crate) fn find_mv_stack_upto(
     find_candidates(&scan, &[global_mv], bank, reorder, need, derive)
 }
 
+/// Resolves single-reference candidate vectors for both lists of an independent-DRL compound block from one spatial scan.
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn find_independent_list_candidates(
+    grid: &NeighbourMvGrid,
+    block: &MvBlockContext,
+    refs: [i8; 2],
+    global_mvs: [MotionVector; 2],
+    bank: Option<(&RefMvBank, usize)>,
+    drl_reorder: DrlReorder,
+    temporal_first: [bool; 2],
+    (temporal, order_hints): (Option<&TemporalMvView<'_>>, Option<OrderHintMvContext<'_>>),
+    indices: [usize; 2],
+) -> [MotionVector; 2] {
+    let scan = SpatialScan::new(grid, block, temporal);
+    core::array::from_fn(|list| {
+        let single = MvBlockContext {
+            ref_frame0: refs[list],
+            ref_frame1: None,
+            ..*block
+        };
+        let list_scan = scan.with_block(&single);
+        find_candidates(
+            &list_scan,
+            &[global_mvs[list]],
+            bank,
+            (drl_reorder, temporal_first[list]),
+            indices[list],
+            || derived_singles(&list_scan, order_hints),
+        )
+        .candidate(indices[list])
+    })
+}
+
 /// The first `need + 1` candidates of a compound block.
 pub(crate) fn find_compound_mv_stack_upto(
     grid: &NeighbourMvGrid,

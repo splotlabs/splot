@@ -20,6 +20,7 @@ const TOP_LEFT_PROBE: u16 = 0b0_0100_0000;
 const FAR_PROBES: u16 = 0b1_1000_0000;
 
 /// The leaves under the § 7.12.2 probes of `block`, in scan order.
+#[derive(Clone, Copy)]
 pub(super) struct SpatialScan<'g> {
     pub(super) grid: &'g NeighbourMvGrid,
     pub(super) block: &'g MvBlockContext,
@@ -54,6 +55,14 @@ impl<'g> SpatialScan<'g> {
             cols,
             present: enabled & resolved & (far | !FAR_PROBES),
         }
+    }
+
+    #[inline]
+    pub(super) const fn with_block<'a>(self, block: &'a MvBlockContext) -> SpatialScan<'a>
+    where
+        'g: 'a,
+    {
+        SpatialScan { block, ..self }
     }
 
     #[inline]
