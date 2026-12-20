@@ -150,20 +150,7 @@ pub fn subpel_predict_block_into_with<T: ReconSample>(
     params: &SubpelPredictParams,
     output: &mut [u16],
 ) -> Result<()> {
-    subpel_predict_block_strided_into_with(backend, reference, params, output, params.w)
-}
-
-/// Writes one single-reference prediction into row-strided `O` storage using `backend`.
-#[inline]
-#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn subpel_predict_block_strided_into_with<T: ReconSample, O: ReconSample>(
-    backend: SimdBackend,
-    reference: &PlaneSlice<'_, T>,
-    params: &SubpelPredictParams,
-    output: &mut [O],
-    output_stride: usize,
-) -> Result<()> {
-    let output = output_rows(params, output, output_stride)?;
+    let output = output_rows(params, output, params.w)?;
     subpel_predict_rows_into_with(backend, reference, params, output)
 }
 

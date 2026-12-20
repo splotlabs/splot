@@ -19,7 +19,7 @@ pub(super) fn block8<const WORDS: bool>(
     (row, col): (Pass, Pass),
     (coeffs, load): (&[i32], (Option<FlatDequant>, bool)),
     (row_shift, col_shift): (int32x4_t, int32x4_t),
-    (mut add, stride): (impl FnMut(usize, int16x8_t), usize),
+    mut add: impl FnMut(usize, int16x8_t),
 ) -> bool {
     let zero = vdupq_n_s16(0);
     let mut inputs = [zero; 8];
@@ -45,12 +45,12 @@ pub(super) fn block8<const WORDS: bool>(
     if WORDS && !(unsaturated(&[largest]) && unsaturated(&y[..coded])) {
         return false;
     }
-    let mut put = |o: usize, [lo, hi]: [int32x4_t; 2]| add(o * stride, narrow(lo, hi, col_shift));
+    let mut put = |o: usize, [lo, hi]: [int32x4_t; 2]| add(o, narrow(lo, hi, col_shift));
     let zero32 = vdupq_n_s32(0);
     match col {
         Pass::Identity(s) => {
             for (r, &y) in y.iter().enumerate().take(coded) {
-                add(r * stride, scale(y, s, col_shift));
+                add(r, scale(y, s, col_shift));
             }
         }
         Pass::Eight(k) => {

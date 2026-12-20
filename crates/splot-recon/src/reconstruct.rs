@@ -11,7 +11,7 @@ use fearless_simd::{
 use splot_core::simd::SimdBackend;
 
 use crate::intra_dc_math::validate_sample_type;
-use crate::{BitDepth, ReconError, ReconSample, Result};
+use crate::{BitDepth, PlaneMut, ReconError, ReconSample, Result};
 
 /// Applies the AV2 § 7.14.3 residual-addition step to a block of predicted samples using `backend`, writing `out`.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
@@ -86,29 +86,23 @@ fn add_residual_slice<T: ReconSample>(
     }
 }
 
-#[expect(clippy::too_many_arguments)]
+/// Adds `residual`, whose rows are `source_stride` apart, to `samples`, repeating each residual column `1 << width_shift` and row `1 << height_shift` times.
 pub(crate) fn add_residual_rows_in_place_with<T: ReconSample>(
     backend: SimdBackend,
-    samples: &mut [T],
-    base: usize,
-    stride: usize,
-    width: usize,
-    height: usize,
+    mut samples: PlaneMut<'_, T>,
     residual: &[i32],
     source_stride: usize,
-    width_shift: usize,
-    height_shift: usize,
+    (width_shift, height_shift): (usize, usize),
     max: i32,
 ) {
     macro_rules! run_rows {
         ($simd:expr, $samples:expr, $lanes:literal, $kernel:ident) => {{
             let add = |src: &[i32], dst: &mut [_]| $kernel($simd, None, src, max, dst);
-            let width = width.min(source_stride << width_shift);
+            let width = $samples.width().min(source_stride << width_shift);
             if width_shift == 0 {
-                for row in 0..height {
+                for (row, dst) in $samples.into_rows().enumerate() {
                     let src = &residual[(row >> height_shift) * source_stride..][..width];
-                    let start = base + row * stride;
-                    let dst = &mut $samples[start..start + width];
+                    let dst = &mut dst[..width];
                     match width {
                         4 => add(&src[..4], &mut dst[..4]),
                         8 if $lanes == 16 => add(&src[..8], &mut dst[..8]),
@@ -135,10 +129,9 @@ pub(crate) fn add_residual_rows_in_place_with<T: ReconSample>(
                 crate::inverse_transform_2d_outer::duplicate_columns_lanes($simd, input, &mut lanes);
                 lanes
             };
-            for row in 0..height {
+            for (row, dst) in $samples.into_rows().enumerate() {
                 let src = &residual[(row >> height_shift) * source_stride..][..source_stride];
-                let start = base + row * stride;
-                let dst = &mut $samples[start..start + width];
+                let dst = &mut dst[..width];
                 let (full, tail) = dst.as_chunks_mut::<$lanes>();
                 let mut groups = src.as_chunks::<{ $lanes / 2 }>().0.iter();
                 for (out, input) in full.iter_mut().zip(&mut groups) {
@@ -162,9 +155,9 @@ pub(crate) fn add_residual_rows_in_place_with<T: ReconSample>(
             }
         }};
     }
-    if let Some(samples) = T::u16_slice_mut(samples) {
+    if let Some(samples) = samples.reborrow().cast::<u16>() {
         splot_core::with_simd!(backend, simd => run_rows!(simd, samples, 8, add_residual_u16_lanes));
-    } else if let Some(samples) = T::u8_slice_mut(samples) {
+    } else if let Some(samples) = samples.cast::<u8>() {
         splot_core::with_simd!(backend, simd => run_rows!(simd, samples, 16, add_residual_u8_lanes));
     }
 }
@@ -278,15 +271,14 @@ fn add_residual_u8_lanes<S: Simd>(
 #[inline]
 pub(crate) fn add_constant_u8_rows_with(
     backend: SimdBackend,
-    samples: &mut [u8],
-    geometry: (usize, usize, usize, usize),
+    samples: PlaneMut<'_, u8>,
     residual: i32,
 ) {
     let mag = residual.unsigned_abs().min(255) as u8;
     let (plus, minus) = if residual < 0 { (0, mag) } else { (mag, 0) };
     splot_core::with_simd!(backend, simd => {
         let (plus, minus) = (u8x16::splat(simd, plus), u8x16::splat(simd, minus));
-        add_constant_rows::<u8, 16>(samples, geometry, |v| {
+        add_constant_rows::<u8, 16>(samples, |v| {
             let v = simd.saturating_add_u8x16(u8x16::load_array(simd, v), plus);
             simd.saturating_sub_u8x16(v, minus).into()
         });
@@ -296,8 +288,7 @@ pub(crate) fn add_constant_u8_rows_with(
 #[inline]
 pub(crate) fn add_constant_u16_rows_with(
     backend: SimdBackend,
-    samples: &mut [u16],
-    geometry: (usize, usize, usize, usize),
+    samples: PlaneMut<'_, u16>,
     residual: i32,
     max_sample: u16,
 ) {
@@ -313,7 +304,7 @@ pub(crate) fn add_constant_u16_rows_with(
             u16x8::splat(simd, minus),
             u16x8::splat(simd, max_sample),
         );
-        add_constant_rows::<u16, 8>(samples, geometry, |v| {
+        add_constant_rows::<u16, 8>(samples, |v| {
             let v = simd.saturating_add_u16x8(u16x8::load_array(simd, v), plus);
             simd.min_u16x8(simd.saturating_sub_u16x8(v, minus), max).into()
         });
@@ -322,17 +313,14 @@ pub(crate) fn add_constant_u16_rows_with(
 
 #[inline]
 fn add_constant_rows<T: Copy + Default, const LANES: usize>(
-    samples: &mut [T],
-    (base, stride, width, height): (usize, usize, usize, usize),
+    samples: PlaneMut<'_, T>,
     add: impl Fn([T; LANES]) -> [T; LANES],
 ) {
+    let width = samples.width();
     macro_rules! rows {
         ($width:expr) => {
-            for row in 0..height {
-                let Some(row) = samples
-                    .get_mut(base + row * stride..)
-                    .and_then(|r| r.get_mut(..$width))
-                else {
+            for row in samples.into_rows() {
+                let Some(row) = row.get_mut(..$width) else {
                     break;
                 };
                 let (groups, tail) = row.as_chunks_mut::<LANES>();
@@ -563,17 +551,13 @@ mod tests {
                                 *p = add(p, res[i >> shift]);
                             }
                         }
+                        let rows = PlaneMut::new(&mut dst, len, width, 2).unwrap();
                         add_residual_rows_in_place_with(
                             b,
-                            &mut dst,
-                            0,
-                            len,
-                            width,
-                            2,
+                            rows,
                             res,
                             len >> shift,
-                            shift,
-                            1,
+                            (shift, 1),
                             max,
                         );
                         assert_eq!(dst, want);
@@ -618,7 +602,8 @@ mod tests {
                 let mut e8: Vec<u16> = (0..st_w * hgt).map(|i| (i * 37 % 256) as u16).collect();
                 let mut g8: Vec<u8> = e8.iter().map(|&v| v as u8).collect();
                 apply(&mut e8, 255, res);
-                add_constant_u8_rows_with(b, &mut g8[..span], (2, st_w, wid, hgt), res);
+                let rows = PlaneMut::new(&mut g8[2..span], st_w, wid, hgt - 1).unwrap();
+                add_constant_u8_rows_with(b, rows, res);
                 assert!(g8.iter().map(|&v| u16::from(v)).eq(e8));
 
                 let mut e16: Vec<u16> = (0..st_w * hgt)
@@ -626,7 +611,8 @@ mod tests {
                     .collect();
                 let mut g16 = e16.clone();
                 apply(&mut e16, 1023, res);
-                add_constant_u16_rows_with(b, &mut g16[..span], (2, st_w, wid, hgt), res, 1023);
+                let rows = PlaneMut::new(&mut g16[2..span], st_w, wid, hgt - 1).unwrap();
+                add_constant_u16_rows_with(b, rows, res, 1023);
                 assert_eq!(g16, e16);
             }
         }

@@ -10,8 +10,8 @@ use splot_recon::{
     WARPED_BLOCK_SIZE, WarpPredictBlockParams, WarpShear, ext_warp_predict_block_with,
     refinemv_window_centre_with, subpel_predict_block_compound_average_fast_validated_into_with,
     subpel_predict_block_compound_average_into_with,
-    subpel_predict_block_compound_intermediate_into_with, subpel_predict_block_strided_into_with,
-    subpel_predict_rows_into_with, subpel_put_block_with,
+    subpel_predict_block_compound_intermediate_into_with, subpel_predict_rows_into_with,
+    subpel_put_block_with,
 };
 
 use super::MotionVector;
@@ -586,7 +586,8 @@ mc_fns! {
         let mut staged = RecycledMcSamples::<T>::take();
         let buf = grown(&mut staged, len);
         let view = PlaneSlice::from_strided(source.rows(first_row, first_row + rows)?, stride, storage.width(), rows)?;
-        subpel_predict_block_strided_into_with(backend, &view, &params, buf, target.width())?;
+        let rows = PlaneMut::new(buf, target.width(), target.width(), target.height()).ok_or(ReconError::InvalidBounds { context: "IntraBC staged prediction rows" })?;
+        subpel_predict_rows_into_with(backend, &view, &params, rows)?;
         let mut surface = CurrentFrameSurface::Frame(workspace);
         let (dst, dst_stride) = surface.rect_mut(plane, target).ok_or(ReconError::InvalidBounds { context: "IntraBC prediction target rectangle" })?;
         let w = target.width();

@@ -241,7 +241,10 @@ pub(super) fn initial_luma_prediction<T: ReconSample, const INSET: usize>(
     if splot_recon::subpel_predict_bilinear_u8_with(backend, view, &params, output, w) {
         return Ok(());
     }
-    subpel_predict_block_strided_into_with(backend, view, &params, output, w).map_err(Into::into)
+    let rows = PlaneMut::new(output, w, block[0], block[1]).ok_or(ReconError::InvalidBounds {
+        context: "initial luma prediction rows",
+    })?;
+    subpel_predict_rows_into_with(backend, view, &params, rows).map_err(Into::into)
 }
 
 /// The first column and row, in 1/16 samples, of the search window of the unit at `at`.

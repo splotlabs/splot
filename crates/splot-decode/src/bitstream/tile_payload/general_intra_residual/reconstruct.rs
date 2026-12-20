@@ -159,13 +159,12 @@ pub(crate) fn add_coeff_block_residual_with<T: ReconSample>(
                 return Ok(());
             }
         } else if let Some(flat) = FlatDequant::new(dc_q, ac_q, denom)
-            && let Some((dst, stride)) = sink.residual_rect_mut(target.plane_id, x, y, size)?
+            && let Some(dst) = sink.residual_rect_mut(target.plane_id, x, y, size)?
             && fused.add_with(
                 backend,
                 block.quant,
                 (Some(flat), bit_depth),
                 dst,
-                stride,
                 &mut sc.transform,
             )
         {

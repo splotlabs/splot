@@ -234,18 +234,17 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         };
         "Adds a contiguous signed residual block directly to reconstructed samples using `backend`."
         fn add_residual_rect_block_with(&mut self, be: SimdBackend, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize, res: &[i32]) -> Result<()> => self.add_residual_rows(be, pl, checked_sample_block_rect(x, y, sz, res.len())?, res, (sz.width(), 0, 0));
-        "Mutable residual block slice and stride after the same checks as `add_residual_rect_block_with`, or `None` on overhang."
-        #[allow(clippy::inline_always)] #[inline(always)] fn residual_rect_mut(&mut self, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize) -> Result<Option<(&mut [T], usize)>> => {
+        "Rows of the residual block after the same checks as `add_residual_rect_block_with`, or `None` on overhang."
+        #[allow(clippy::inline_always)] #[inline(always)] fn residual_rect_mut(&mut self, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize) -> Result<Option<PlaneMut<'_, T>>> => {
             let rc = block_rect(x, y, sz)?;
-            if let Self::Frame(w) = self { return Ok(w.plane_mut(pl)?.rect_mut(rc)); }
-            self.contiguous_rect(pl, rc)
+            let span = if let Self::Frame(w) = self { w.plane_mut(pl)?.rect_mut(rc) } else { self.contiguous_rect(pl, rc)? };
+            Ok(span.and_then(|(s, st)| PlaneMut::new(s, st, rc.width(), rc.height())))
         };
         "Adds one constant signed residual directly to a rectangular block using `backend`."
         fn add_constant_residual_rect_block_with(&mut self, be: SimdBackend, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize, res: i32) -> Result<()> => {
-            let (buf, st, rc, max) = self.residual_target(pl, block_rect(x, y, sz)?)?;
-            let geom = (0, st, rc.width(), rc.height());
-            if let Some(samples) = T::u8_slice_mut(buf) { crate::reconstruct::add_constant_u8_rows_with(be, samples, geom, res); }
-            else if let Some(samples) = T::u16_slice_mut(buf) { crate::reconstruct::add_constant_u16_rows_with(be, samples, geom, res, max); }
+            let (mut rows, max) = self.residual_target(pl, block_rect(x, y, sz)?)?;
+            if let Some(samples) = rows.reborrow().cast::<u8>() { crate::reconstruct::add_constant_u8_rows_with(be, samples, res); }
+            else if let Some(samples) = rows.cast::<u16>() { crate::reconstruct::add_constant_u16_rows_with(be, samples, res, max); }
             Ok(())
         };
     }
@@ -301,15 +300,12 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         contiguous_span(s, st, lx, ly, rc).map(Some)
     }
     #[inline]
-    fn residual_target(
-        &mut self,
-        pl: PlaneId,
-        rc: PlaneRect,
-    ) -> Result<(&mut [T], usize, PlaneRect, u16)> {
+    fn residual_target(&mut self, pl: PlaneId, rc: PlaneRect) -> Result<(PlaneMut<'_, T>, u16)> {
         let max = self.info().bit_depth().max_sample();
         let (dst, st, (lx, ly), rc) = self.resolve_clipped_target_mut(pl, rc)?;
         let (span, st) = contiguous_span(dst, st, lx, ly, rc)?;
-        Ok((span, st, rc, max))
+        let rows = PlaneMut::new(span, st, rc.width(), rc.height());
+        Ok((rows.ok_or(ovf("residual target stride"))?, max))
     }
     #[inline]
     fn add_residual_rows(
@@ -320,18 +316,13 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         res: &[i32],
         (src_st, ws, hs): (usize, usize, usize),
     ) -> Result<()> {
-        let (buf, st, rc, max) = self.residual_target(pl, rc)?;
+        let (rows, max) = self.residual_target(pl, rc)?;
         crate::reconstruct::add_residual_rows_in_place_with(
             be,
-            buf,
-            0,
-            st,
-            rc.width(),
-            rc.height(),
+            rows,
             res,
             src_st,
-            ws,
-            hs,
+            (ws, hs),
             i32::from(max),
         );
         Ok(())

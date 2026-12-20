@@ -12,7 +12,7 @@ use splot_tables::tables::transform_1d::{
 };
 
 use super::{FlatDequant, InverseTransformAdd, InverseTransformAddScratch, bounds, identity_scale};
-use crate::BitDepth;
+use crate::{BitDepth, PlaneMut};
 
 #[macro_use]
 mod rows;
@@ -223,9 +223,9 @@ fn unsaturated(rows: &[int16x8_t]) -> bool {
     vmaxvq_s16(largest) < i16::MAX
 }
 
-pub(super) trait Add: FnMut(usize, Option<usize>, int16x8_t) {}
+pub(super) trait Add: FnMut(usize, usize, bool, int16x8_t) {}
 
-impl<F: FnMut(usize, Option<usize>, int16x8_t)> Add for F {}
+impl<F: FnMut(usize, usize, bool, int16x8_t)> Add for F {}
 
 type Half = [[i32; 4]; 128];
 
@@ -412,27 +412,29 @@ fn scale(v: int16x8_t, scale: i16, shift: int32x4_t) -> int16x8_t {
 
 #[inline]
 #[target_feature(enable = "neon")]
-fn add8(dst: &mut [u8], at: usize, v: int16x8_t) {
-    if let Some(out) = dst.get_mut(at..).and_then(<[u8]>::first_chunk_mut::<8>) {
+fn add8(dst: &mut PlaneMut<'_, u8>, [row, col]: [usize; 2], v: int16x8_t) {
+    let out = dst.row_mut(row).and_then(|line| line.get_mut(col..));
+    if let Some(out) = out.and_then(<[u8]>::first_chunk_mut::<8>) {
         *out = add_bytes(u64::from_le_bytes(*out), v).to_le_bytes();
     }
 }
 
 #[inline]
 #[target_feature(enable = "neon")]
-fn add4x2(dst: &mut [u8], at: usize, stride: usize, v: int16x8_t) {
-    let word = |dst: &[u8], at: usize| {
-        dst.get(at..)
-            .and_then(<[u8]>::first_chunk::<4>)
-            .map_or(0, |b| u32::from_le_bytes(*b))
-    };
-    let pred = u64::from(word(dst, at)) | u64::from(word(dst, at + stride)) << 32;
-    let sum = add_bytes(pred, v);
-    for (at, half) in [(at, sum as u32), (at + stride, (sum >> 32) as u32)] {
-        if let Some(out) = dst.get_mut(at..).and_then(<[u8]>::first_chunk_mut::<4>) {
+fn add4x2(dst: &mut PlaneMut<'_, u8>, row: usize, v: int16x8_t) {
+    let pred = [row, row + 1].map(|row| quad(dst, row).map_or(0, |b| u32::from_le_bytes(*b)));
+    let sum = add_bytes(u64::from(pred[0]) | u64::from(pred[1]) << 32, v);
+    for (row, half) in [(row, sum as u32), (row + 1, (sum >> 32) as u32)] {
+        if let Some(out) = quad(dst, row) {
             *out = half.to_le_bytes();
         }
     }
+}
+
+/// The first four samples of `row`.
+#[inline]
+fn quad<'a, T>(dst: &'a mut PlaneMut<'_, T>, row: usize) -> Option<&'a mut [T; 4]> {
+    dst.row_mut(row).and_then(<[T]>::first_chunk_mut::<4>)
 }
 
 #[inline]
@@ -444,10 +446,13 @@ fn add_bytes(pred: u64, v: int16x8_t) -> u64 {
 
 #[inline]
 #[target_feature(enable = "neon")]
-fn bytes(dst: &mut [u8]) -> impl Add + '_ {
-    |at, pair, v| match pair {
-        None => add8(dst, at, v),
-        Some(stride) => add4x2(dst, at, stride, v),
+fn bytes(mut dst: PlaneMut<'_, u8>) -> impl Add + '_ {
+    move |row, col, pair, v| {
+        if pair {
+            add4x2(&mut dst, row, v);
+        } else {
+            add8(&mut dst, [row, col], v);
+        }
     }
 }
 
@@ -460,33 +465,23 @@ fn clip_words(t: Neon, out: &mut [u16; 8], v: int16x8_t, max: uint16x8_t) {
 
 #[inline]
 #[target_feature(enable = "neon")]
-fn words(t: Neon, dst: &mut [u16], max: uint16x8_t) -> impl Add + '_ {
-    move |at, pair, v| {
-        let Some(stride) = pair else {
-            if let Some(out) = dst.get_mut(at..).and_then(<[u16]>::first_chunk_mut::<8>) {
+fn words(t: Neon, mut dst: PlaneMut<'_, u16>, max: uint16x8_t) -> impl Add + '_ {
+    move |row, col, pair, v| {
+        if !pair {
+            let out = dst.row_mut(row).and_then(|line| line.get_mut(col..));
+            if let Some(out) = out.and_then(<[u16]>::first_chunk_mut::<8>) {
                 clip_words(t, out, v, max);
             }
             return;
-        };
-        let [a0, a1, a2, a3] = dst
-            .get(at..)
-            .and_then(<[u16]>::first_chunk::<4>)
-            .copied()
-            .unwrap_or([0; 4]);
-        let [b0, b1, b2, b3] = dst
-            .get(at + stride..)
-            .and_then(<[u16]>::first_chunk::<4>)
-            .copied()
-            .unwrap_or([0; 4]);
-        let pred: uint16x8_t = u16x8::load_array(t, [a0, a1, a2, a3, b0, b1, b2, b3]).into();
+        }
+        let [a, b] = [row, row + 1].map(|row| quad(&mut dst, row).map_or([0; 4], |h| *h));
+        let pred: uint16x8_t =
+            u16x8::load_array(t, [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]).into();
         let sum = u16x8::<Neon>::simd_from(t, vminq_u16(vsqaddq_u16(pred, v), max)).to_array();
-        if let Some(out) = dst.get_mut(at..).and_then(<[u16]>::first_chunk_mut::<4>) {
+        if let Some(out) = quad(&mut dst, row) {
             *out = [sum[0], sum[1], sum[2], sum[3]];
         }
-        if let Some(out) = dst
-            .get_mut(at + stride..)
-            .and_then(<[u16]>::first_chunk_mut::<4>)
-        {
+        if let Some(out) = quad(&mut dst, row + 1) {
             *out = [sum[4], sum[5], sum[6], sum[7]];
         }
     }
@@ -494,7 +489,8 @@ fn words(t: Neon, dst: &mut [u16], max: uint16x8_t) -> impl Add + '_ {
 
 #[inline]
 #[target_feature(enable = "neon")]
-fn add_constant(t: Neon, dst: &mut [u8], (w, h, stride): (usize, usize, usize), residual: i32) {
+fn add_constant(t: Neon, dst: PlaneMut<'_, u8>, residual: i32) {
+    let w = dst.width();
     let (up, down) = (
         vdupq_n_u8(residual.clamp(0, 255) as u8),
         vdupq_n_u8((-residual).clamp(0, 255) as u8),
@@ -504,7 +500,7 @@ fn add_constant(t: Neon, dst: &mut [u8], (w, h, stride): (usize, usize, usize), 
         let sum = apply(vcombine_u8(vcreate_u8(bytes), vcreate_u8(0)));
         vgetq_lane_u64::<0>(vreinterpretq_u64_u8(sum))
     };
-    for rest in dst.chunks_mut(stride.max(1)).take(h) {
+    for rest in dst.into_rows() {
         if w == 4 {
             if let Some(out) = rest.first_chunk_mut::<4>() {
                 *out = (apply8(u64::from(u32::from_le_bytes(*out))) as u32).to_le_bytes();
@@ -528,9 +524,9 @@ fearless_simd::kernel!(
         t: Neon,
         shape: InverseTransformAdd,
         coefficient: (i32, Option<FlatDequant>),
-        target: (&mut [u8], usize),
+        dst: PlaneMut<'_, u8>,
     ) {
-        let ((dc, dequant), (dst, stride)) = (coefficient, target);
+        let (dc, dequant) = coefficient;
         let x = vdupq_n_s32(dc);
         let x = match dequant {
             Some(dq) => {
@@ -549,7 +545,7 @@ fearless_simd::kernel!(
         let row = vqmovn_s32(vrshlq_s32(vmull_n_s16(x, 64), shift(shape.row_shift)));
         let col = vqmovn_s32(vrshlq_s32(vmull_n_s16(row, 64), shift(shape.col_shift)));
         let r = i32::from(vget_lane_s16::<0>(col)).clamp(-256, 255);
-        add_constant(t, dst, (shape.w(), shape.h(), stride), r);
+        add_constant(t, dst, r);
     }
 );
 
@@ -559,7 +555,7 @@ fn transform<const WORDS: bool, D, A: Add>(
     t: Neon,
     shape: InverseTransformAdd,
     (coeffs, in_w, dequant): (&[i32], usize, Option<FlatDequant>),
-    (dst, stride): (D, usize),
+    dst: D,
     adder: impl FnOnce(D) -> A,
     scratch: &mut [i32; 32 * 32],
 ) -> Result<(), usize> {
@@ -580,9 +576,9 @@ fn transform<const WORDS: bool, D, A: Add>(
     let (row, col) = shape.passes;
     let mut packed = |at: usize, v: int16x8_t| {
         if w == 4 {
-            add(at / 4 * stride, Some(stride), v);
+            add(at / 4, 0, true, v);
         } else {
-            add(at / w * stride + at % w, None, v);
+            add(at / w, at % w, false, v);
         }
     };
     if (w, h, in_w) == (8, 8, 8) {
@@ -592,7 +588,7 @@ fn transform<const WORDS: bool, D, A: Add>(
             (row, col),
             (coeffs, (dequant, shape.rescale)),
             shifts,
-            (|at, v| add(at, None, v), stride),
+            |row, v| add(row, 0, false, v),
         )
         .then_some(())
         .ok_or(0);
@@ -656,7 +652,6 @@ fn transform<const WORDS: bool, D, A: Add>(
         coded: coded.next_multiple_of(2).min(h),
         shift: col_shift,
         add,
-        stride,
     };
     col_pass(t, col, cols);
     Ok(())
@@ -669,7 +664,6 @@ fn small<const WORDS: bool>(
     shape: InverseTransformAdd,
     (coeffs, dequant): (&[i32], Option<FlatDequant>),
     mut add: impl Add,
-    stride: usize,
 ) -> bool {
     let w = shape.w();
     let passes = shape.passes;
@@ -686,21 +680,21 @@ fn small<const WORDS: bool>(
         let Some([top, bottom]) = block4x4::<WORDS>(t, passes, [x[0], x[1]], shifts) else {
             return false;
         };
-        add(0, Some(stride), top);
-        add(2 * stride, Some(stride), bottom);
+        add(0, 0, true, top);
+        add(2, 0, true, bottom);
     } else if w == 8 {
         let Some(y) = block8x4::<WORDS>(t, passes, x, shifts) else {
             return false;
         };
         for (r, y) in y.into_iter().enumerate() {
-            add(r * stride, None, y);
+            add(r, 0, false, y);
         }
     } else {
         let Some(y) = block4x8::<WORDS>(t, passes, x, shifts) else {
             return false;
         };
         for (p, y) in y.into_iter().enumerate() {
-            add(2 * p * stride, Some(stride), y);
+            add(2 * p, 0, true, y);
         }
     }
     true
@@ -712,10 +706,10 @@ fearless_simd::kernel!(
         t: Neon,
         shape: InverseTransformAdd,
         input: (&[i32], usize, Option<FlatDequant>),
-        target: (&mut [u8], usize),
+        dst: PlaneMut<'_, u8>,
         scratch: &mut [i32; 32 * 32],
     ) {
-        let _ = transform::<false, _, _>(t, shape, input, target, |dst| bytes(dst), scratch);
+        let _ = transform::<false, _, _>(t, shape, input, dst, |dst| bytes(dst), scratch);
     }
 );
 
@@ -725,10 +719,9 @@ fearless_simd::kernel!(
         t: Neon,
         shape: InverseTransformAdd,
         input: (&[i32], Option<FlatDequant>),
-        target: (&mut [u8], usize),
+        dst: PlaneMut<'_, u8>,
     ) {
-        let (dst, stride) = target;
-        small::<false>(t, shape, input, bytes(dst), stride);
+        small::<false>(t, shape, input, bytes(dst));
     }
 );
 
@@ -738,20 +731,19 @@ fearless_simd::kernel!(
         t: Neon,
         shape: InverseTransformAdd,
         input: (&[i32], usize, Option<FlatDequant>),
-        target: (&mut [u16], usize, BitDepth),
+        target: (PlaneMut<'_, u16>, BitDepth),
         scratch: &mut [i32; 32 * 32],
     ) -> Result<(), usize> {
-        let ((coeffs, in_w, dequant), (dst, stride, bit_depth)) = (input, target);
+        let ((coeffs, in_w, dequant), (dst, bit_depth)) = (input, target);
         let (w, h) = (shape.w(), shape.h());
         let max = vdupq_n_u16(bit_depth.max_sample());
         if in_w == w && w * h <= 32 {
             let add = words(t, dst, max);
-            return small::<true>(t, shape, (coeffs, dequant), add, stride)
+            return small::<true>(t, shape, (coeffs, dequant), add)
                 .then_some(())
                 .ok_or(0);
         }
-        let target = (dst, stride);
-        transform::<true, _, _>(t, shape, input, target, |dst| words(t, dst, max), scratch)
+        transform::<true, _, _>(t, shape, input, dst, |dst| words(t, dst, max), scratch)
     }
 );
 

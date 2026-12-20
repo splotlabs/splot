@@ -101,12 +101,12 @@ fn rectangular_motion<T: ReconSample>(
             bit_depth: depth,
         };
         let run = |view: &PlaneSlice<'_, T>, out: &mut [T]| {
-            let res = subpel_predict_block_strided_into_with(
+            let rows = PlaneMut::new(&mut out[offset..], dst_pitch, w, h).unwrap();
+            let res = subpel_predict_rows_into_with(
                 resolved.backend(),
                 black_box(view),
                 black_box(&params),
-                black_box(&mut out[offset..]),
-                dst_pitch,
+                black_box(rows),
             );
             black_box(out);
             res
@@ -247,8 +247,7 @@ pub(super) fn transform_adds<T: ReconSample>(
                     backend,
                     black_box(quant),
                     (Some(flat), depth),
-                    black_box(&mut *dst),
-                    w,
+                    black_box(PlaneMut::new(&mut *dst, w, w, w).unwrap()),
                     &mut scratch,
                 );
             black_box(dst);

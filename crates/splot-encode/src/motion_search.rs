@@ -19,7 +19,9 @@
 use std::cell::RefCell;
 
 use crate::encoder_syntax::{IntraTileSyntax, MotionVector};
-use splot_recon::{InterpolationFilter, PlaneSlice, subpel_predict_block_strided_into_with};
+use splot_recon::{
+    InterpolationFilter, PlaneMut, PlaneSlice, ReconError, subpel_predict_rows_into_with,
+};
 
 use std::sync::Arc;
 
@@ -636,13 +638,12 @@ fn resample_scaled_reference(
                 })?,
                 ..*base
             };
-            subpel_predict_block_strided_into_with(
-                backend,
-                view,
-                &params,
-                &mut out[y * width + x..],
-                width,
+            let rows = PlaneMut::new(&mut out[y * width + x..], width, params.w, params.h).ok_or(
+                ReconError::InvalidBounds {
+                    context: "scaled reference tile rows",
+                },
             )?;
+            subpel_predict_rows_into_with(backend, view, &params, rows)?;
         }
     }
     Ok(Plane::build(width, height, EDGE, |y, row| {
@@ -666,7 +667,12 @@ fn predict_into(
         context: "SIMD backend",
     })?;
     syntax.with_luma_subpel(ref_frame, block, motion, |view, params| {
-        subpel_predict_block_strided_into_with(backend, view, params, predicted, width)
+        let rows = PlaneMut::new(predicted, width, params.w, params.h).ok_or(
+            ReconError::InvalidBounds {
+                context: "luma prediction rows",
+            },
+        )?;
+        subpel_predict_rows_into_with(backend, view, params, rows)
     })??;
     Ok(())
 }

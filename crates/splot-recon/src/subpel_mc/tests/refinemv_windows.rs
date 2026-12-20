@@ -78,7 +78,8 @@ fn check<T: ReconSample, P: ReconSample + Into<u16>>(
     let ps = [0, 1].map(|r| planes[r].params(starts[r], sz, bd).unwrap());
     let exp: [Vec<u16>; 2] = [0, 1].map(|i| {
         let mut win = vec![0u16; sz[0] * sz[1]];
-        subpel_predict_block_strided_into_with(be, &vs[i], &ps[i], &mut win, sz[0]).unwrap();
+        let out = super::rows(&mut win, sz[0], &ps[i]);
+        subpel_predict_rows_into_with(be, &vs[i], &ps[i], out).unwrap();
         win.truncate(sz[0] * (sz[1] - 1));
         win
     });

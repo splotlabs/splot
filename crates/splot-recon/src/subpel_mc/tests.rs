@@ -6,7 +6,7 @@ use crate::error::ReconError;
 use subpel_predict_block_compound_average_fast_validated_into_with as fast_avg;
 use subpel_predict_block_compound_average_into_with as avg_into;
 use subpel_predict_block_compound_intermediate_into_with as comp_into;
-use subpel_predict_block_strided_into_with as strided_into;
+use subpel_predict_rows_into_with as rows_into;
 
 mod byte_lanes;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -18,7 +18,11 @@ mod refinemv_windows;
 mod oracle;
 
 /// The `params` block of `out`, `stride` apart.
-fn rows<'a, O>(out: &'a mut [O], stride: usize, params: &SubpelPredictParams) -> PlaneMut<'a, O> {
+pub(super) fn rows<'a, O>(
+    out: &'a mut [O],
+    stride: usize,
+    params: &SubpelPredictParams,
+) -> PlaneMut<'a, O> {
     PlaneMut::new(out, stride, params.w, params.h).unwrap()
 }
 pub(crate) use oracle::blend_compound_average_weighted_sample;
@@ -202,7 +206,8 @@ fn subpel_tables_single_ref_and_scaled_match_scalar_oracle() {
                 (prm.start_x, prm.bit_depth) = (start_x, BitDepth::Eight);
                 let view = PlaneSlice::from_contiguous(&s8, pw, 1024 / pw).unwrap();
                 let mut put = vec![0u8; (w + 1) * h];
-                strided_into(crate::test_backend(), &view, &prm, &mut put, w + 1).unwrap();
+                let out = rows(&mut put, w + 1, &prm);
+                rows_into(crate::test_backend(), &view, &prm, out).unwrap();
                 let want = reference_subpel(&w8, pw, 1024 / pw, &prm);
                 for (row, want) in put.chunks(w + 1).zip(want.chunks(w)) {
                     assert!(
@@ -313,8 +318,8 @@ fn strided_published_vertical_only_and_u8_paths_match_oracle() {
             vec![0x5au8; st * bh + 3],
             vec![0i32; bw * bh],
         );
-        strided_into(be, &uview, &prm, &mut exp, st).unwrap();
-        strided_into(be, &uview, &prm, &mut act, st).unwrap();
+        rows_into(be, &uview, &prm, rows(&mut exp, st, &prm)).unwrap();
+        rows_into(be, &uview, &prm, rows(&mut act, st, &prm)).unwrap();
         comp_into(be, &uview, &prm, None, &mut comp).unwrap();
         assert_eq!(comp, reference_subpel_compound(&wide, 80, 72, &prm));
         for row in 0..bh {
@@ -360,8 +365,11 @@ fn compound_and_validation_match_oracle() {
     ] {
         assert!(pred_block(&v16, &bad).is_err());
     }
-    assert!(strided_into(be, &v8, &p4, &mut [0u8; 32], 3).is_err());
-    assert!(strided_into(be, &v8, &p4, &mut [0u8; 15], 4).is_err());
+    for (len, width, height) in [(32, 3, 4), (15, 4, 3)] {
+        let mut out = [0u8; 32];
+        let narrow = PlaneMut::new(&mut out[..len], width, width, height).unwrap();
+        assert!(rows_into(be, &v8, &p4, narrow).is_err());
+    }
     assert!(subpel_predict_block_into_with(be, &v16, &p4, &mut [0u16; 15]).is_err());
     assert!(comp_into(be, &v16, &p4, None, &mut [0i32; 15]).is_err());
     assert!(

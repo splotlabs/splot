@@ -7,7 +7,8 @@ use crate::inverse_transform_2d_8bit::{FlatDequant, InverseTransformAdd};
 use crate::reconstruct_block::dequantize_with_secondary_and_backend as deq_sec;
 use crate::transform_reference::{add_samples, reference_transform_2d};
 use crate::{
-    ReconSample, SecondaryInverseTransform, SecondaryQuant, coefficient_scan::TransformClass,
+    PlaneMut, ReconSample, SecondaryInverseTransform, SecondaryQuant,
+    coefficient_scan::TransformClass,
 };
 
 fn lcg(state: &mut u64, range: u32) -> i32 {
@@ -29,12 +30,13 @@ fn check_fused<T: ReconSample + PartialEq + core::fmt::Debug>(
         [[i32::MAX; 1024]; 2],
         blk.len() / (pred.len() / st),
     );
-    let exact = pred.len() - st + bw;
+    let (exact, bh) = (pred.len() - st + bw, pred.len() / st);
     for (coeffs, fl) in inputs {
-        let mut dst = copy_slice(pred);
-        assert!(tbl.add_with(be, coeffs, (fl, bd), &mut dst, st, &mut scr) && dst == *exp);
-        let mut dst = copy_slice(&pred[..exact]);
-        assert!(tbl.add_with(be, coeffs, (fl, bd), &mut dst, st, &mut scr) && dst == exp[..exact]);
+        for len in [pred.len(), exact] {
+            let mut dst = copy_slice(&pred[..len]);
+            let rows = PlaneMut::new(&mut dst, st, bw, bh).unwrap();
+            assert!(tbl.add_with(be, coeffs, (fl, bd), rows, &mut scr) && dst == exp[..len]);
+        }
     }
 }
 
@@ -77,7 +79,8 @@ fn check_sec<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth) {
             let (mut deq, mut scr) = (vec![0; bw * bh], [[i32::MAX; 1024]; 2]);
             let coded = deq_sec(be, sel, &dq, &quant, Some(&sec), &mut deq).unwrap();
             let (mut exp, mut dst) = (copy_slice(&pred), pred);
-            assert!(tbl.add_with(be, &deq[..coded], (None, bd), &mut exp, st, &mut scr));
+            let rows = PlaneMut::new(&mut exp, st, bw, bh).unwrap();
+            assert!(tbl.add_with(be, &deq[..coded], (None, bd), rows, &mut scr));
             let ok = tbl
                 .add_secondary_quant_with(
                     be,
@@ -85,7 +88,7 @@ fn check_sec<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth) {
                     ((24, 36, 2), &sec),
                     SecondaryQuant::Raster(&quant),
                     &mut deq,
-                    (&mut dst, st),
+                    PlaneMut::new(&mut dst, st, bw, bh).unwrap(),
                     &mut scr,
                 )
                 .unwrap();

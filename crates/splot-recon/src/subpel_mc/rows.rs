@@ -42,27 +42,6 @@ pub(super) fn view_rows<'o, T>(
     output.sub(col, 0, len, n)?.split_last_row()
 }
 
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-pub(crate) fn rows_mut<T>(
-    data: &mut [T],
-    at: usize,
-    stride: usize,
-    len: usize,
-    n: usize,
-) -> Option<(core::slice::ChunksExactMut<'_, T>, &mut [T])> {
-    let (stride, n) = span(stride, n)?;
-    let (stride, span) = (
-        stride.get() as usize,
-        usize::from(n) * stride.get() as usize,
-    );
-    let (body, last) = data
-        .get_mut(at..)?
-        .get_mut(..span + len)?
-        .split_at_mut_checked(span)?;
-    (stride >= len).then(|| (body.chunks_exact_mut(stride), last))
-}
-
 #[inline(always)]
 pub(super) fn store_pair<T: Copy, const N: usize>(a: &mut [T], b: &mut [T], lanes: [T; N]) {
     for (row, lanes) in [a, b].into_iter().zip(lanes.as_chunks::<4>().0) {

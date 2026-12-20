@@ -103,8 +103,8 @@ pub(crate) fn add_cctx_pair_residual_in_place_with<T: ReconSample>(
         if let Some(fused) = residual_capture_path!(
             setup.fused_pre_dequant(),
             setup.fused_pre_dequant().filter(|_| !capture)
-        ) && let Some((dst, stride)) = surface.residual_rect_mut(plane, x, y, size)?
-            && fused.add_with(backend, dequant, (None, bd), dst, stride, &mut sc.transform)
+        ) && let Some(dst) = surface.residual_rect_mut(plane, x, y, size)?
+            && fused.add_with(backend, dequant, (None, bd), dst, &mut sc.transform)
         {
             continue;
         }

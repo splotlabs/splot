@@ -25,18 +25,19 @@ pub(super) fn checked_add<T: ReconSample>(
     fixture: &Fixture<'_>,
     initial: &[T],
     (bw, stride, max): (usize, usize, u16),
-    mut run_fn: impl FnMut(&mut [T]) -> bool,
+    mut run_fn: impl FnMut(PlaneMut<'_, T>) -> bool,
     residual: impl FnOnce() -> Vec<i32>,
 ) {
     let mut output = vec![T::default(); initial.len()];
     let end = output.len() - 1;
+    let rows = (end - 1 - bw) / stride + 1;
     checked_case(
         label,
         fixture,
         &mut output[..],
         |dst| {
             dst.copy_from_slice(black_box(initial)); // splot-copy-ok: restore the guarded prediction before each in-place add
-            run_fn(&mut dst[1..end])
+            run_fn(PlaneMut::new(&mut dst[1..end], stride, bw, rows).unwrap())
         },
         |dst, added| {
             assert!(added, "{label}: transform declined");
@@ -219,7 +220,10 @@ fn kernel_timing_word_recovery() {
                     tok,
                     shape,
                     (&quant, SIDE, qz),
-                    (&mut dst[1..=AREA], SIDE, depth),
+                    (
+                        PlaneMut::new(&mut dst[1..=AREA], SIDE, SIDE, SIDE).unwrap(),
+                        depth,
+                    ),
                     &mut scr[1],
                 )
                 .expect_err("the native word transform must decline");
@@ -243,7 +247,10 @@ fn kernel_timing_word_recovery() {
                         qz,
                         &quant,
                         false,
-                        (&mut dst[1..=AREA], SIDE, depth),
+                        (
+                            PlaneMut::new(&mut dst[1..=AREA], SIDE, SIDE, SIDE).unwrap(),
+                            depth
+                        ),
                         &mut scr[0]
                     ),
                     "{label}: native transform accepted"
@@ -284,16 +291,7 @@ fn kernel_timing_word_recovery() {
             &fix,
             &initial,
             (SIDE, SIDE, depth.max_sample()),
-            |buf| {
-                shape.run_add(
-                    be,
-                    tx,
-                    (black_box(&quant), SIDE, rows_done),
-                    buf,
-                    SIDE,
-                    &mut scr,
-                )
-            },
+            |buf| shape.run_add(be, tx, (black_box(&quant), SIDE, rows_done), buf, &mut scr),
             || scalar_residual(tx, &deq),
         );
     }
@@ -330,16 +328,16 @@ fn kernel_timing_direct_add() {
     let tx8 = shape.transform8(None, BitDepth::Eight);
     let tx10 = shape.transform8(None, BitDepth::Ten);
     add_workload::<u8>("shared", w8, (&gid, gsrc), |q, d, s| {
-        shape.run_add(be, tx8, (q, ADD_SIDE, false), d, ADD_SIDE, s)
+        shape.run_add(be, tx8, (q, ADD_SIDE, false), d, s)
     });
     add_workload::<u16>("shared", w10, (&gid, gsrc), |q, d, s| {
-        shape.run_add(be, tx10, (q, ADD_SIDE, false), d, ADD_SIDE, s)
+        shape.run_add(be, tx10, (q, ADD_SIDE, false), d, s)
     });
     #[cfg(target_arch = "aarch64")]
     if let Some(tok) = be.neon_token() {
         let ns = KernelSource::NativeSimd("neon");
         add_workload::<u8>("neon", w8, ("transform.neon.add", ns), |q, d, s| {
-            neon::add(tok, shape, (q, ADD_SIDE, None), (d, ADD_SIDE), &mut s[0]);
+            neon::add(tok, shape, (q, ADD_SIDE, None), d, &mut s[0]);
             true
         });
         add_workload::<u16>("neon", w10, ("transform.neon.add-words", ns), |q, d, s| {
@@ -347,7 +345,7 @@ fn kernel_timing_direct_add() {
                 tok,
                 shape,
                 (q, ADD_SIDE, None),
-                (d, ADD_SIDE, BitDepth::Ten),
+                (d, BitDepth::Ten),
                 &mut s[1],
             )
             .is_ok()
@@ -361,18 +359,7 @@ fn kernel_timing_direct_add() {
             w8,
             ("transform.avx2.transform-add", avs),
             |q, d, s| {
-                avx2::transform(
-                    tok,
-                    &shape,
-                    None,
-                    q,
-                    false,
-                    avx2::Sink::Add {
-                        dst: d,
-                        stride: ADD_SIDE,
-                    },
-                    &mut s[0],
-                );
+                avx2::transform(tok, &shape, None, q, false, avx2::Sink::Add(d), &mut s[0]);
                 true
             },
         );
@@ -381,15 +368,7 @@ fn kernel_timing_direct_add() {
             w10,
             ("transform.avx2.transform-words", avs),
             |q, d, s| {
-                avx2::transform_words(
-                    tok,
-                    &shape,
-                    None,
-                    q,
-                    false,
-                    (d, ADD_SIDE, BitDepth::Ten),
-                    &mut s[0],
-                )
+                avx2::transform_words(tok, &shape, None, q, false, (d, BitDepth::Ten), &mut s[0])
             },
         );
     }
@@ -408,7 +387,7 @@ fn add_workload<T: ReconSample>(
     name: &str,
     (shape, depth, var, coefs, bound_res, st): AddWork<'_>,
     (imp, src): (&str, KernelSource<'_>),
-    mut run_fn: impl FnMut(&[i32], &mut [T], &mut InverseTransformAddScratch) -> bool,
+    mut run_fn: impl FnMut(&[i32], PlaneMut<'_, T>, &mut InverseTransformAddScratch) -> bool,
 ) {
     let (bw, bh) = (shape.w(), shape.h());
     let (wl, label) = (
@@ -476,16 +455,16 @@ fn kernel_timing_neon_small_flat_add() {
             shape.transform8(None, bd),
         );
         add_workload::<u8>("shared", work, ("transform.run-add.neon", gs), |q, d, s| {
-            shape.run_add(be, tx, (q, shape.w(), false), d, st, s)
+            shape.run_add(be, tx, (q, shape.w(), false), d, s)
         });
         if coefs.len() == 1 {
             add_workload("neon", work, ("transform.neon.add-flat", ns), |q, d, _| {
-                neon::add_flat(tok, shape, (q[0], None), (d, st));
+                neon::add_flat(tok, shape, (q[0], None), d);
                 true
             });
         } else {
             add_workload("neon", work, ("transform.neon.add-small", ns), |q, d, _| {
-                neon::add_small(tok, shape, (q, None), (d, st));
+                neon::add_small(tok, shape, (q, None), d);
                 true
             });
         }
@@ -503,7 +482,6 @@ fn kernel_timing_neon_small_flat_add() {
                 crate::reconstruct::add_constant_u16_rows_with(
                     be,
                     d,
-                    (0, st, shape.w(), shape.h()),
                     black_box(val),
                     bd.max_sample(),
                 );

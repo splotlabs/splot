@@ -283,8 +283,8 @@ pub struct PlaneMut<'a, T> {
     stride: usize,
     width: usize,
     height: usize,
-    /// Samples borrowed whole from `first` when the view owns the samples between its rows, else 0.
-    span: usize,
+    /// Samples borrowed whole from `first` when the view owns the samples between its rows.
+    span: Option<usize>,
     rows: PhantomData<&'a mut [T]>,
 }
 unsafe impl<T: Send> Send for PlaneMut<'_, T> {} // SAFETY: owns its rows as `&mut [T]` owns its samples.
@@ -297,7 +297,7 @@ impl<'a, T> PlaneMut<'a, T> {
             .checked_sub(1)
             .map_or(Some(0), |last| last.checked_mul(stride)?.checked_add(width))?;
         (end <= samples.len() && (stride >= width || height <= 1)).then(|| Self {
-            span: samples.len(),
+            span: Some(samples.len()),
             first: NonNull::from(samples).cast(),
             stride,
             width,
@@ -308,11 +308,9 @@ impl<'a, T> PlaneMut<'a, T> {
     /// The whole borrowed slice and the stride, for a view `Self::new` made that was not narrowed.
     #[must_use]
     pub fn into_full_rows(self) -> Option<(&'a mut [T], usize)> {
-        if self.span == 0 {
-            return None;
-        }
-        // SAFETY: `span > 0` only for the unchanged view of `new`, which borrows `span` samples from `first`.
-        let rows = unsafe { core::slice::from_raw_parts_mut(self.first.as_ptr(), self.span) };
+        let span = self.span?;
+        // SAFETY: `span` is `Some` only for the unchanged view of `new`, which borrows `span` samples from `first`.
+        let rows = unsafe { core::slice::from_raw_parts_mut(self.first.as_ptr(), span) };
         Some((rows, self.stride))
     }
     /// `Self::into_full_rows` of a reborrow.
@@ -360,7 +358,7 @@ impl<'a, T> PlaneMut<'a, T> {
         Some((
             PlaneMut {
                 height: last,
-                span: 0,
+                span: None,
                 ..self
             }
             .into_rows(),
@@ -399,7 +397,7 @@ impl<'a, T> PlaneMut<'a, T> {
             stride: self.stride,
             width,
             height,
-            span: 0,
+            span: None,
             rows: PhantomData,
         })
     }

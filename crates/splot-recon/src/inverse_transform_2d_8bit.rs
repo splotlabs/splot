@@ -17,7 +17,7 @@ use crate::secondary_transform::{
     SecondaryInverseTransform, SecondaryOutput, SecondaryQuant,
     secondary_inverse_transform_quant_with,
 };
-use crate::{BitDepth, ReconSample};
+use crate::{BitDepth, PlaneMut, ReconSample};
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
@@ -157,12 +157,11 @@ fn put_out<S: Simd>(
     }
 }
 
-fn add_tile_u8<S: Simd>(simd: S, tile: &[i32], w: usize, dst: &mut [u8], stride: usize) {
-    let groups = tile.as_chunks::<4>().0;
+fn add_tile_u8<S: Simd>(simd: S, tile: &[i32], w: usize, dst: PlaneMut<'_, u8>) {
+    let (groups, mut rows) = (tile.as_chunks::<4>().0, dst.into_rows());
     if w == 4 {
-        let rows = dst.chunks_mut(2 * stride.max(2));
-        for (res, rows) in groups.iter().zip(rows) {
-            let Some((a, b)) = rows.split_at_mut_checked(stride) else {
+        for res in groups {
+            let (Some(a), Some(b)) = (rows.next(), rows.next()) else {
                 return;
             };
             let (Some(a), Some(b)) = (a.first_chunk_mut::<4>(), b.first_chunk_mut::<4>()) else {
@@ -175,28 +174,18 @@ fn add_tile_u8<S: Simd>(simd: S, tile: &[i32], w: usize, dst: &mut [u8], stride:
         }
         return;
     }
-    for (res, row) in groups
-        .chunks_exact(w / 8)
-        .zip(dst.chunks_mut(stride.max(1)))
-    {
+    for (res, row) in groups.chunks_exact(w / 8).zip(rows) {
         for (res, out) in res.iter().zip(row.as_chunks_mut::<8>().0) {
             *out = add_u8x8(simd, u64::from_le_bytes(*out), tile_group(simd, res)).to_le_bytes();
         }
     }
 }
 
-fn add_tile_u16<S: Simd>(
-    simd: S,
-    tile: &[i32],
-    w: usize,
-    (dst, stride): (&mut [u16], usize),
-    max: i16,
-) {
-    let groups = tile.as_chunks::<4>().0;
+fn add_tile_u16<S: Simd>(simd: S, tile: &[i32], w: usize, dst: PlaneMut<'_, u16>, max: i16) {
+    let (groups, mut rows) = (tile.as_chunks::<4>().0, dst.into_rows());
     if w == 4 {
-        let rows = dst.chunks_mut(2 * stride.max(2));
-        for (res, rows) in groups.iter().zip(rows) {
-            let Some((a, b)) = rows.split_at_mut_checked(stride) else {
+        for res in groups {
+            let (Some(a), Some(b)) = (rows.next(), rows.next()) else {
                 return;
             };
             let (Some(a), Some(b)) = (a.first_chunk_mut::<4>(), b.first_chunk_mut::<4>()) else {
@@ -211,15 +200,14 @@ fn add_tile_u16<S: Simd>(
         return;
     }
     if w == 8 {
-        for (res, row) in groups.iter().zip(dst.chunks_mut(stride.max(1))) {
+        for (res, row) in groups.iter().zip(rows) {
             if let Some(out) = row.first_chunk_mut::<8>() {
                 *out = add_u16x8(simd, *out, tile_group(simd, res), max);
             }
         }
         return;
     }
-    let rows = tile.chunks_exact(w / 2).zip(dst.chunks_mut(stride.max(1)));
-    for (res, row) in rows {
+    for (res, row) in tile.chunks_exact(w / 2).zip(rows) {
         let res = res.as_chunks::<8>().0;
         for (res, out) in res.iter().zip(row.as_chunks_mut::<16>().0) {
             let res: i16x16<S> = i32x8::from_slice(simd, res).bitcast();
@@ -378,7 +366,7 @@ impl InverseTransformAdd {
         1 << self.h_log2
     }
 
-    /// Adds the transform of `coeffs` at `bit_depth` to the block at the start of `dst`, whose rows are `stride` apart, using `backend`.
+    /// Adds the transform of `coeffs` at `bit_depth` to the first `w` x `h` samples of `dst`, using `backend`.
     #[expect(clippy::inline_always, reason = "measured: once per transform block")]
     #[inline(always)]
     pub fn add_with<T: ReconSample>(
@@ -386,38 +374,37 @@ impl InverseTransformAdd {
         backend: SimdBackend,
         coeffs: &[i32],
         (dequant, bit_depth): (Option<FlatDequant>, BitDepth),
-        dst: &mut [T],
-        stride: usize,
+        dst: PlaneMut<'_, T>,
         scratch: &mut InverseTransformAddScratch,
     ) -> bool {
         let (w, h) = (self.w(), self.h());
-        if !self.fits(dst.len(), stride) || coeffs.len() > w * h {
+        let Some(mut dst) = dst.into_sub(0, 0, w, h).filter(|_| coeffs.len() <= w * h) else {
             return false;
-        }
+        };
         #[cfg(target_arch = "x86_64")]
         let avx2 = backend
             .avx2_token()
             .filter(|_| coeffs.len().is_multiple_of(w));
         #[cfg(target_arch = "x86_64")]
-        if let (Some(token), Some(dst)) = (avx2, T::u16_slice_mut(&mut *dst)) {
-            let block = (dst, stride, bit_depth);
+        if let (Some(token), Some(dst)) = (avx2, dst.reborrow().cast::<u16>()) {
+            let block = (dst, bit_depth);
             if avx2::transform_words(token, self, dequant, coeffs, false, block, &mut scratch[0]) {
                 return true;
             }
         }
         #[cfg(target_arch = "aarch64")]
-        if let (Some(token), Some(words)) = (backend.neon_token(), T::u16_slice_mut(&mut *dst)) {
+        if let (Some(token), Some(mut words)) = (backend.neon_token(), dst.reborrow().cast::<u16>())
+        {
             if let Some(residual) = self.flat_residual(coeffs, dequant, bit_depth) {
                 crate::reconstruct::add_constant_u16_rows_with(
                     backend,
                     words,
-                    (0, stride, w, h),
                     residual,
                     bit_depth.max_sample(),
                 );
                 return true;
             }
-            let (input, block) = ((coeffs, w, dequant), (words, stride, bit_depth));
+            let (input, block) = ((coeffs, w, dequant), (words.reborrow(), bit_depth));
             let Err(coded) = neon::add_words(token, *self, input, block, &mut scratch[1]) else {
                 return true;
             };
@@ -425,21 +412,24 @@ impl InverseTransformAdd {
                 neon::wide_rows(token, *self, coded, scratch, bit_depth);
             }
             let t = self.transform8(dequant, bit_depth);
-            return self.run_add(backend, t, (coeffs, w, coded > 0), dst, stride, scratch);
+            return self.run_add(backend, t, (coeffs, w, coded > 0), dst, scratch);
         }
-        let Some(dst) = T::u8_slice_mut(dst).filter(|_| bit_depth == BitDepth::Eight) else {
+        let Some(bytes) = dst
+            .reborrow()
+            .cast::<u8>()
+            .filter(|_| bit_depth == BitDepth::Eight)
+        else {
             return self.run_add(
                 backend,
                 self.transform8(dequant, bit_depth),
                 (coeffs, w, false),
                 dst,
-                stride,
                 scratch,
             );
         };
         #[cfg(target_arch = "x86_64")]
         if let Some(token) = avx2 {
-            let sink = avx2::Sink::Add { dst, stride };
+            let sink = avx2::Sink::Add(bytes);
             avx2::transform(token, self, dequant, coeffs, false, sink, &mut scratch[0]);
             return true;
         }
@@ -448,16 +438,10 @@ impl InverseTransformAdd {
             match coeffs {
                 [] => {}
                 [dc, rest @ ..] if self.flat && rest.len() < w && rest.iter().all(|&c| c == 0) => {
-                    neon::add_flat(token, *self, (*dc, dequant), (dst, stride));
+                    neon::add_flat(token, *self, (*dc, dequant), bytes);
                 }
-                _ if w * h <= 32 => neon::add_small(token, *self, (coeffs, dequant), (dst, stride)),
-                _ => neon::add(
-                    token,
-                    *self,
-                    (coeffs, w, dequant),
-                    (dst, stride),
-                    &mut scratch[0],
-                ),
+                _ if w * h <= 32 => neon::add_small(token, *self, (coeffs, dequant), bytes),
+                _ => neon::add(token, *self, (coeffs, w, dequant), bytes, &mut scratch[0]),
             }
             return true;
         }
@@ -466,7 +450,6 @@ impl InverseTransformAdd {
             self.transform8(dequant, bit_depth),
             (coeffs, w, false),
             dst,
-            stride,
             scratch,
         )
     }
@@ -481,12 +464,14 @@ impl InverseTransformAdd {
         (quantizers, secondary): ((u32, u32, u32), &SecondaryInverseTransform),
         quant: SecondaryQuant<'_>,
         dequant: &mut [i32],
-        (dst, stride): (&mut [T], usize),
+        dst: PlaneMut<'_, T>,
         scratch: &mut InverseTransformAddScratch,
     ) -> crate::Result<bool> {
         let bit_depth = secondary.bit_depth;
+        let Some(mut dst) = dst.into_sub(0, 0, self.w(), self.h()) else {
+            return Ok(false);
+        };
         if self.w_log2 >= 4
-            && self.fits(dst.len(), stride)
             && let Some(rows) = dequant.first_chunk_mut::<64>()
         {
             let len = secondary_inverse_transform_quant_with(
@@ -499,18 +484,18 @@ impl InverseTransformAdd {
             )?;
             #[cfg(target_arch = "x86_64")]
             if let (Some(token), Some(dst), BitDepth::Eight) =
-                (backend.avx2_token(), T::u8_slice_mut(&mut *dst), bit_depth)
+                (backend.avx2_token(), dst.reborrow().cast::<u8>(), bit_depth)
                 && self.row != InverseTransform2dDim::Identity
             {
-                let sink = avx2::Sink::Add { dst, stride };
+                let sink = avx2::Sink::Add(dst);
                 avx2::transform(token, self, None, &rows[..len], true, sink, &mut scratch[0]);
                 return Ok(true);
             }
             #[cfg(target_arch = "x86_64")]
-            if let (Some(token), Some(dst)) = (backend.avx2_token(), T::u16_slice_mut(&mut *dst))
+            if let (Some(token), Some(dst)) = (backend.avx2_token(), dst.reborrow().cast::<u16>())
                 && self.row != InverseTransform2dDim::Identity
             {
-                let block = (dst, stride, bit_depth);
+                let block = (dst, bit_depth);
                 if avx2::transform_words(
                     token,
                     self,
@@ -524,26 +509,20 @@ impl InverseTransformAdd {
                 }
             }
             #[cfg(target_arch = "aarch64")]
-            if let (Some(token), Some(dst), BitDepth::Eight) =
-                (backend.neon_token(), T::u8_slice_mut(&mut *dst), bit_depth)
+            if let (Some(token), Some(bytes), BitDepth::Eight) =
+                (backend.neon_token(), dst.reborrow().cast::<u8>(), bit_depth)
             {
                 if len > 0 {
                     let scratch = &mut scratch[0];
-                    neon::add(
-                        token,
-                        *self,
-                        (&rows[..len], 8, None),
-                        (dst, stride),
-                        scratch,
-                    );
+                    neon::add(token, *self, (&rows[..len], 8, None), bytes, scratch);
                 }
                 return Ok(true);
             }
             let t = self.transform8(None, bit_depth);
             #[cfg(target_arch = "aarch64")]
-            if let (Some(token), Some(words)) = (backend.neon_token(), T::u16_slice_mut(&mut *dst))
+            if let (Some(token), Some(words)) = (backend.neon_token(), dst.reborrow().cast::<u16>())
             {
-                let (input, block) = ((&rows[..len], 8, None), (words, stride, bit_depth));
+                let (input, block) = ((&rows[..len], 8, None), (words, bit_depth));
                 let Err(coded) = neon::add_words(token, *self, input, block, &mut scratch[1])
                 else {
                     return Ok(true);
@@ -552,9 +531,9 @@ impl InverseTransformAdd {
                     neon::wide_rows(token, *self, coded, scratch, bit_depth);
                 }
                 let input = (&rows[..len], 8, coded > 0);
-                return Ok(self.run_add(backend, t, input, dst, stride, scratch));
+                return Ok(self.run_add(backend, t, input, dst, scratch));
             }
-            return Ok(self.run_add(backend, t, (&rows[..len], 8, false), dst, stride, scratch));
+            return Ok(self.run_add(backend, t, (&rows[..len], 8, false), dst, scratch));
         }
         let coded = secondary_inverse_transform_quant_with(
             backend,
@@ -564,14 +543,7 @@ impl InverseTransformAdd {
             secondary,
             SecondaryOutput::Full(dequant),
         )?;
-        Ok(self.add_with(
-            backend,
-            &dequant[..coded],
-            (None, bit_depth),
-            dst,
-            stride,
-            scratch,
-        ))
+        Ok(self.add_with(backend, &dequant[..coded], (None, bit_depth), dst, scratch))
     }
 
     fn run_add<T: ReconSample>(
@@ -579,20 +551,19 @@ impl InverseTransformAdd {
         backend: SimdBackend,
         t: Transform8,
         input: (&[i32], usize, bool),
-        dst: &mut [T],
-        stride: usize,
+        mut dst: PlaneMut<'_, T>,
         [rows, tile]: &mut InverseTransformAddScratch,
     ) -> bool {
         let w = self.w();
         let tile = &mut tile[..w * self.h() / 2];
-        if let Some(dst) = T::u8_slice_mut(&mut *dst) {
+        if let Some(dst) = dst.reborrow().cast::<u8>() {
             if t.bit_depth != BitDepth::Eight || !run(backend, t, input, tile, rows, false) {
                 return false;
             }
-            splot_core::with_simd!(backend, simd => add_tile_u8(simd, tile, w, dst, stride));
+            splot_core::with_simd!(backend, simd => add_tile_u8(simd, tile, w, dst));
             return true;
         }
-        let Some(dst) = T::u16_slice_mut(dst) else {
+        let Some(dst) = dst.cast::<u16>() else {
             return false;
         };
         let max = t.bit_depth.max_sample() as i16;
@@ -603,7 +574,6 @@ impl InverseTransformAdd {
             crate::reconstruct::add_constant_u16_rows_with(
                 backend,
                 dst,
-                (0, stride, w, self.h()),
                 value,
                 t.bit_depth.max_sample(),
             );
@@ -612,15 +582,8 @@ impl InverseTransformAdd {
         if !run(backend, t, input, tile, rows, false) {
             return false;
         }
-        splot_core::with_simd!(backend, simd => add_tile_u16(simd, tile, w, (dst, stride), max));
+        splot_core::with_simd!(backend, simd => add_tile_u16(simd, tile, w, dst, max));
         true
-    }
-
-    fn fits(self, len: usize, stride: usize) -> bool {
-        (self.h() - 1)
-            .checked_mul(stride)
-            .and_then(|span| span.checked_add(self.w()))
-            .is_some_and(|span| stride >= self.w() && span <= len)
     }
 
     const fn transform8(self, dequant: Option<FlatDequant>, bit_depth: BitDepth) -> Transform8 {
@@ -1389,9 +1352,9 @@ mod tests {
     fn kernel_timing_tile_sinks() {
         let (_, resolved) = crate::kernel_backend::policy_and_backend();
         splot_core::with_simd!(resolved.backend(), simd => {
-            tile_sink_case::<u8>(BitDepth::Eight, "u8", |tile, w, dst, stride, _| add_tile_u8(simd, tile, w, dst, stride));
+            tile_sink_case::<u8>(BitDepth::Eight, "u8", |tile, w, dst, _| add_tile_u8(simd, tile, w, dst));
             for depth in [BitDepth::Eight, BitDepth::Ten] {
-                tile_sink_case::<u16>(depth, "u16", |tile, w, dst, stride, max| add_tile_u16(simd, tile, w, (dst, stride), max));
+                tile_sink_case::<u16>(depth, "u16", |tile, w, dst, max| add_tile_u16(simd, tile, w, dst, max));
             }
         });
     }
@@ -1399,7 +1362,7 @@ mod tests {
     fn tile_sink_case<T: ReconSample>(
         depth: BitDepth,
         storage: &str,
-        mut run: impl FnMut(&[i32], usize, &mut [T], usize, i16),
+        mut run: impl FnMut(&[i32], usize, PlaneMut<'_, T>, i16),
     ) {
         use crate::kernel_timing::{Fixture, KernelSource, selected_case};
         use std::hint::black_box;
@@ -1439,7 +1402,7 @@ mod tests {
                 &initial,
                 (w, stride, max),
                 |dst| {
-                    run(black_box(&tile), w, dst, stride, max as i16);
+                    run(black_box(&tile), w, dst, max as i16);
                     true
                 },
                 || samples.iter().copied().map(i32::from).collect(),
@@ -1467,11 +1430,13 @@ mod tests {
                         .collect();
                     let (mut want, mut wide) = (pred.clone(), pred.clone());
                     crate::transform_reference::add_samples(&mut want, (0, w, st), max, &s);
-                    baseline_simd!(sm => add_tile_u16(sm, &tile, w, (&mut wide, st), max as i16));
+                    let rows = PlaneMut::new(&mut wide, st, w, h).unwrap();
+                    baseline_simd!(sm => add_tile_u16(sm, &tile, w, rows, max as i16));
                     assert_eq!(wide, want);
                     if max == 255 {
                         let mut narrow: Vec<u8> = pred.iter().map(|&p| p as u8).collect();
-                        baseline_simd!(sm => add_tile_u8(sm, &tile, w, &mut narrow, st));
+                        let rows = PlaneMut::new(&mut narrow, st, w, h).unwrap();
+                        baseline_simd!(sm => add_tile_u8(sm, &tile, w, rows));
                         assert!(narrow.iter().map(|&p| u16::from(p)).eq(want));
                     }
                 }
@@ -1513,7 +1478,7 @@ mod tests {
                     ((13, 29, denom), &sec),
                     SecondaryQuant::Raster(&raster),
                     &mut edq,
-                    (&mut ea, st),
+                    PlaneMut::new(&mut ea, st, w, h).unwrap(),
                     &mut sa
                 )
                 .unwrap(),
@@ -1523,7 +1488,7 @@ mod tests {
                     ((13, 29, denom), &sec),
                     SecondaryQuant::Scan(&compact),
                     &mut adq,
-                    (&mut aa, st),
+                    PlaneMut::new(&mut aa, st, w, h).unwrap(),
                     &mut sb
                 )
                 .unwrap()

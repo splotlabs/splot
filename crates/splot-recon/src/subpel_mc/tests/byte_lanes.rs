@@ -5,7 +5,7 @@ use super::*;
 use crate::PlaneMut;
 use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint, selected_case};
 use std::hint::black_box;
-use subpel_predict_block_strided_into_with as put_strided;
+use subpel_predict_rows_into_with as rows_into;
 
 const CELL_SRC_STRIDE: usize = 12;
 const CELL_SRC_ROWS: usize = 10;
@@ -96,7 +96,7 @@ fn search_windows_sads_and_bilinear_u8_match_scalar() {
             let prm = bp(5, 9, ph, [bw, bh], 0);
             let (mut exp, mut act, mut go) =
                 (vec![0u16; bw * bh], vec![0u8; bw * bh], vec![0u8; bw * bh]);
-            put_strided(be, &view, &prm, &mut exp, bw).unwrap();
+            rows_into(be, &view, &prm, super::rows(&mut exp, bw, &prm)).unwrap();
             let plane = SearchPlane::new(&view, [rw as i32 - 1, rh as i32 - 1]);
             let start = [prm.start_x >> 6, prm.start_y >> 6];
             search_window::bilinear_window_u8(be, &plane, start, [bw, bh], &mut act).unwrap();
@@ -121,7 +121,7 @@ fn search_windows_sads_and_bilinear_u8_match_scalar() {
         for sz in [[8, 8], [16, 8], [8, 16], [32, 16], [24, 6]] {
             let (st, prm) = (sz[0] + 8, bp(9, 4, (pat * 37) as i32 % 256, sz, 4));
             let (mut exp, mut act) = (vec![0x5a5au16; st * sz[1]], vec![0x5a5au16; st * sz[1]]);
-            put_strided(be, &view, &prm, &mut exp, st).unwrap();
+            rows_into(be, &view, &prm, super::rows(&mut exp, st, &prm)).unwrap();
             assert!(subpel_predict_bilinear_u8_with(
                 be, &view, &prm, &mut act, st
             ));
@@ -143,7 +143,7 @@ fn search_windows_sads_and_bilinear_u8_match_scalar() {
                 bit_depth: BitDepth::Ten,
                 ..prm
             };
-            put_strided(be, &wide_view, &prm, &mut exp, st).unwrap();
+            rows_into(be, &wide_view, &prm, super::rows(&mut exp, st, &prm)).unwrap();
             let area = &wide[4 * rw + 9..][..=sz[1] * rw + sz[0]];
             act.fill(0x5a5a);
             assert!(!bilinear_area_with(
@@ -238,7 +238,8 @@ fn block_entries_and_cells_match_oracle() {
                 let out = super::rows(&mut want, 8, &mp(0));
                 assert!(fast_avg(be, &vy[0], &mp(0), &vy[1], &mp(1), 6, out).unwrap());
             } else {
-                put_strided(be, &vy[0], &mp(0), &mut want, 8).unwrap();
+                let out = super::rows(&mut want, 8, &mp(0));
+                rows_into(be, &vy[0], &mp(0), out).unwrap();
             }
             let pl = ws.plane(crate::PlaneId::Y).unwrap();
             for (i, wv) in want.iter().enumerate() {

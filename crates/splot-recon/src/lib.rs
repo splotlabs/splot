@@ -274,7 +274,7 @@ pub use subpel_mc::{
     subpel_predict_block_compound_average_fast_validated_into_with,
     subpel_predict_block_compound_average_into_with,
     subpel_predict_block_compound_intermediate_into_with, subpel_predict_block_into_with,
-    subpel_predict_block_strided_into_with, subpel_predict_rows_into_with, subpel_put_block_with,
+    subpel_predict_rows_into_with, subpel_put_block_with,
 };
 pub use transform_params::{
     TransformPass, dpcm_direction, get_transform_1d_type, transform_shift, tx_size_index,

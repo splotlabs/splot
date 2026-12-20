@@ -18,7 +18,6 @@ pub(super) struct Columns<'a, A> {
     pub(super) coded: usize,
     pub(super) shift: int32x4_t,
     pub(super) add: A,
-    pub(super) stride: usize,
 }
 
 impl<A: Add> Columns<'_, A> {
@@ -31,13 +30,13 @@ impl<A: Add> Columns<'_, A> {
     #[inline]
     #[target_feature(enable = "neon")]
     fn put(&mut self, o: usize, c: usize, [lo, hi]: [int32x4_t; 2]) {
-        (self.add)(o * self.stride + 8 * c, None, narrow(lo, hi, self.shift));
+        (self.add)(o, 8 * c, false, narrow(lo, hi, self.shift));
     }
 
     #[inline]
     #[target_feature(enable = "neon")]
     fn put4(&mut self, o: usize, a: int32x4_t, b: int32x4_t) {
-        (self.add)(o * self.stride, Some(self.stride), narrow(a, b, self.shift));
+        (self.add)(o, 0, true, narrow(a, b, self.shift));
     }
 }
 

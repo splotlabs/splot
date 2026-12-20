@@ -9,9 +9,9 @@ use fearless_simd::{Avx2, SimdBase as _, SimdInto as _, i32x4, i32x8};
 mod tables;
 
 use super::{FlatDequant, InverseTransformAdd};
+use crate::PlaneMut;
 use crate::inverse_transform::InverseTransform1dType;
 use crate::inverse_transform_2d::InverseTransform2dDim;
-use crate::subpel_mc::rows::rows_mut;
 use tables::{
     ADST4, ADST8, ADST16, DCT4, DCT8, DCT16, DCT16_SPLIT, DCT32, DCT32_EVEN, DCT32_ODD, DDTX8,
     DDTX16, FDDT8, FDDT16, FDST4, FDST8, FDST16, IDENTITY4, IDENTITY8, INTERLEAVE,
@@ -87,7 +87,7 @@ impl Pass {
 }
 
 pub(super) enum Sink<'a> {
-    Add { dst: &'a mut [u8], stride: usize },
+    Add(PlaneMut<'a, u8>),
     Residual(&'a mut [i32]),
 }
 
@@ -760,7 +760,7 @@ const DIRECT: u8 = 2;
 struct Sinks<'a> {
     tile: &'a mut [i32; 512],
     residual: &'a mut [i32],
-    dst: (&'a mut [u8], usize),
+    dst: Option<PlaneMut<'a, u8>>,
 }
 
 struct Put<'a, const OUT: u8> {
@@ -889,7 +889,7 @@ fn col_pass<const M: usize, const HM: usize, const KIND: u8, const OUT: u8, cons
     Sinks {
         tile,
         residual,
-        dst: (dst, stride),
+        dst,
     }: Sinks<'_>,
 ) {
     let w = if W == 0 { w } else { W };
@@ -911,13 +911,15 @@ fn col_pass<const M: usize, const HM: usize, const KIND: u8, const OUT: u8, cons
         }
         col_rows::<M, HM, KIND, OUT>(t, (k, scale), &v, mask, &mut put);
     }
-    if OUT == DIRECT {
+    if OUT == DIRECT
+        && let Some(dst) = dst
+    {
         let rows = &put.rows;
         let pair = |m: usize| _mm256_packs_epi32(rows[(2 * m) % 32], rows[(2 * m + 1) % 32]);
         if w == 4 {
-            add_pairs::<4>(dst, (stride, M), pair);
+            add_pairs::<4>(dst, pair);
         } else {
-            add_pairs::<8>(dst, (stride, M), pair);
+            add_pairs::<8>(dst, pair);
         }
     }
 }
@@ -1063,12 +1065,12 @@ fn add_words(t: Avx2, out: &mut [u16], res: __m256i, max: __m256i) {
 fn add_block_words(
     t: Avx2,
     (w, h): (usize, usize),
-    (dst, stride): (&mut [u16], usize),
+    dst: PlaneMut<'_, u16>,
     max: i16,
     res: impl Fn(usize, usize) -> __m256i,
 ) {
     let max = _mm256_set1_epi16(max);
-    for (r, row) in dst.chunks_mut(stride.max(1)).take(h).enumerate() {
+    for (r, row) in dst.into_rows().take(h).enumerate() {
         for c in 0..w.div_ceil(16) {
             let Some(out) = row.get_mut(16 * c..w) else {
                 return;
@@ -1110,7 +1112,7 @@ fn add_low_dct<T>(
     shape: &InverseTransformAdd,
     pairs: &[i32; 16 * PAIR],
     mask: u32,
-    (dst, stride): (&mut [T], usize),
+    mut dst: PlaneMut<'_, T>,
     add: impl Fn(&mut [T; 16], __m256i),
 ) {
     let h = shape.h();
@@ -1133,8 +1135,8 @@ fn add_low_dct<T>(
             ]
         });
         for (r, &[k0, k1, k2]) in weights.iter().enumerate() {
-            let at = r * stride + col;
-            let Some(out) = dst.get_mut(at..).and_then(<[_]>::first_chunk_mut::<16>) else {
+            let row = dst.row_mut(r).and_then(|row| row.get_mut(col..));
+            let Some(out) = row.and_then(<[_]>::first_chunk_mut::<16>) else {
                 return;
             };
             let dot = |i: usize| {
@@ -1150,10 +1152,9 @@ fn add_low_dct<T>(
 
 #[inline(never)]
 #[target_feature(enable = "avx2")]
-fn add_tile<const W: usize>(t: Avx2, tile: &[i32; 512], h: usize, dst: &mut [u8], stride: usize) {
-    for r in 0..h.min(32) {
-        let at = r * stride;
-        let Some(row) = dst.get_mut(at..at + W) else {
+fn add_tile<const W: usize>(t: Avx2, tile: &[i32; 512], dst: PlaneMut<'_, u8>) {
+    for (r, row) in dst.into_rows().take(32).enumerate() {
+        let Some(row) = row.get_mut(..W) else {
             return;
         };
         for (half, out) in row.as_chunks_mut::<16>().0.iter_mut().enumerate() {
@@ -1197,17 +1198,10 @@ fn add_rows<const W: usize>(a: &mut [u8], b: &mut [u8], packed: __m256i) {
 
 #[inline]
 #[target_feature(enable = "avx2")]
-fn add_pairs<const W: usize>(
-    dst: &mut [u8],
-    (stride, h): (usize, usize),
-    mut pair: impl FnMut(usize) -> __m256i,
-) {
-    let Some((mut rows, last)) = rows_mut(dst, 0, stride, W, h) else {
-        return;
-    };
-    let mut last = Some(last);
+fn add_pairs<const W: usize>(dst: PlaneMut<'_, u8>, mut pair: impl FnMut(usize) -> __m256i) {
+    let (h, mut rows) = (dst.height(), dst.into_rows());
     for m in 0..h / 2 {
-        let (Some(a), Some(b)) = (rows.next(), rows.next().or_else(|| last.take())) else {
+        let (Some(a), Some(b)) = (rows.next(), rows.next()) else {
             return;
         };
         let packed = pair(m);
@@ -1222,9 +1216,9 @@ fn add_pairs<const W: usize>(
 
 #[inline(never)]
 #[target_feature(enable = "avx2")]
-fn add_flat<const W: usize>(value: i32, h: usize, (dst, stride): (&mut [u8], usize)) {
+fn add_flat<const W: usize>(value: i32, dst: PlaneMut<'_, u8>) {
     let v = _mm256_set1_epi32(value);
-    add_pairs::<W>(dst, (stride, h), |_| _mm256_packs_epi32(v, v));
+    add_pairs::<W>(dst, |_| _mm256_packs_epi32(v, v));
 }
 
 #[inline]
@@ -1400,18 +1394,19 @@ fearless_simd::kernel!(
         sink: Sink<'_>,
         scratch: &mut [i32; 32 * 32],
     ) {
-        let (w, h) = (shape.w(), shape.h());
-        let (dst, stride, residual) = match sink {
-            Sink::Add { dst, stride } => (dst, stride, None),
-            Sink::Residual(residual) => (&mut [][..], 0, Some(residual)),
+        let w = shape.w();
+        let (dst, residual) = match sink {
+            Sink::Add(dst) => (Some(dst), None),
+            Sink::Residual(residual) => (None, Some(residual)),
         };
         if w > 8
             && let Some(value) = shape.flat_residual(coeffs, dequant, crate::BitDepth::Eight)
         {
-            match residual {
-                None if w == 16 => add_flat::<16>(value, h, (dst, stride)),
-                None => add_flat::<32>(value, h, (dst, stride)),
-                Some(residual) => put_flat(t, value, residual),
+            match (residual, dst) {
+                (Some(residual), _) => put_flat(t, value, residual),
+                (None, Some(dst)) if w == 16 => add_flat::<16>(value, dst),
+                (None, Some(dst)) => add_flat::<32>(value, dst),
+                (None, None) => {}
             }
             return;
         }
@@ -1429,24 +1424,27 @@ fearless_simd::kernel!(
             return;
         };
         let Some(residual) = residual else {
+            let Some(dst) = dst else {
+                return;
+            };
             let mut sinks = Sinks {
                 tile,
                 residual: &mut [],
-                dst: (&mut [], 0),
+                dst: None,
             };
             if w <= 8 {
-                sinks.dst = (dst, stride);
+                sinks.dst = Some(dst);
                 cols::<DIRECT>(t, shape, pairs, mask, sinks);
             } else if low_dct(shape, mask) {
-                add_low_dct(t, shape, pairs, mask, (dst, stride), |out, res| {
+                add_low_dct(t, shape, pairs, mask, dst, |out, res| {
                     add_16_pixels(t, out, res);
                 });
             } else {
                 cols::<TILE>(t, shape, pairs, mask, sinks);
                 if w == 16 {
-                    add_tile::<16>(t, tile, h, dst, stride);
+                    add_tile::<16>(t, tile, dst);
                 } else {
-                    add_tile::<32>(t, tile, h, dst, stride);
+                    add_tile::<32>(t, tile, dst);
                 }
             }
             return;
@@ -1454,7 +1452,7 @@ fearless_simd::kernel!(
         let sinks = Sinks {
             tile,
             residual,
-            dst: (&mut [], 0),
+            dst: None,
         };
         cols::<RESIDUAL>(t, shape, pairs, mask, sinks);
     }
@@ -1467,15 +1465,15 @@ fearless_simd::kernel!(
         dequant: Option<FlatDequant>,
         coeffs: &[i32],
         rows8: bool,
-        block: (&mut [u16], usize, crate::BitDepth),
+        block: (PlaneMut<'_, u16>, crate::BitDepth),
         scratch: &mut [i32; 32 * 32],
     ) -> bool {
-        let (dst, stride, bit_depth) = block;
+        let (dst, bit_depth) = block;
         let (w, h) = (shape.w(), shape.h());
         let max = bit_depth.max_sample() as i16;
         if let Some(value) = shape.flat_residual(coeffs, dequant, bit_depth) {
             let flat = _mm256_set1_epi16(value as i16);
-            add_block_words(t, (w, h), (dst, stride), max, |_, _| flat);
+            add_block_words(t, (w, h), dst, max, |_, _| flat);
             return true;
         }
         if !inputs_fit(t, coeffs, dequant.as_ref()) {
@@ -1496,7 +1494,7 @@ fearless_simd::kernel!(
         }
         if low_dct(shape, mask) {
             let limit = _mm256_set1_epi16(max);
-            add_low_dct(t, shape, pairs, mask, (dst, stride), |out, res| {
+            add_low_dct(t, shape, pairs, mask, dst, |out, res| {
                 add_words(t, out, res, limit);
             });
             return true;
@@ -1504,10 +1502,10 @@ fearless_simd::kernel!(
         let sinks = Sinks {
             tile,
             residual: &mut [],
-            dst: (&mut [], 0),
+            dst: None,
         };
         cols::<TILE>(t, shape, pairs, mask, sinks);
-        add_block_words(t, (w, h.min(32)), (dst, stride), max, |r, c| {
+        add_block_words(t, (w, h.min(32)), dst, max, |r, c| {
             load8(t, tile, r * TILE_ROW + 8 * c)
         });
         true

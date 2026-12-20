@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use splot_core::headers::frame::{FrameSize, InterControl, ReferenceHeaderState};
 use splot_recon::{
-    BitDepth, InterpolationFilter, PlaneSize, PlaneSlice, SubpelPredictParams,
-    subpel_predict_block_strided_into_with,
+    BitDepth, InterpolationFilter, PlaneMut, PlaneSize, PlaneSlice, ReconError,
+    SubpelPredictParams, subpel_predict_rows_into_with,
 };
 
 use crate::config::Config;
@@ -337,15 +337,17 @@ fn resample_step(
                 last_y: narrow(from.height() as i64 - 1)?,
                 bit_depth,
             };
-            let at = y * to.width() + x;
-            subpel_predict_block_strided_into_with(
-                backend,
-                &reference,
-                &params,
-                &mut out[at..],
+            let rows = PlaneMut::new(
+                &mut out[y * to.width() + x..],
                 to.width(),
+                params.w,
+                params.h,
             )
+            .ok_or(ReconError::InvalidBounds {
+                context: "resized tile rows",
+            })
             .map_err(failed)?;
+            subpel_predict_rows_into_with(backend, &reference, &params, rows).map_err(failed)?;
         }
     }
     Ok(out)

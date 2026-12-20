@@ -276,8 +276,9 @@ fn put_emulated<T: ReconSample>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::rows;
     use super::*;
-    use subpel_predict_block_strided_into_with as put_strided;
+    use subpel_predict_rows_into_with as rows_into;
 
     #[test]
     fn single_u8_validation_and_negative_bounds_clamping() -> Result<()> {
@@ -287,13 +288,13 @@ mod tests {
         let ten = PlaneSlice::from_contiguous(&[512u16; 16], 4, 4)?;
         let (mut out, mut p10) = ([0xa5u8; 5], base);
         p10.bit_depth = BitDepth::Ten;
-        assert!(put_strided(be, &ten, &p10, &mut out, 3).is_err());
+        assert!(rows_into(be, &ten, &p10, rows(&mut out, 3, &p10)).is_err());
         let samples: Vec<u8> = (0..16).map(|v| v * 13).collect();
         let view = PlaneSlice::from_contiguous(&samples, 4, 4)?;
         for (fx, fy, lx, ly) in [(2, 0, 1, 3), (0, 2, 3, 1)] {
             let mut bad = base;
             (bad.first_x, bad.first_y, bad.last_x, bad.last_y) = (fx, fy, lx, ly);
-            assert!(put_strided(be, &view, &bad, &mut out, 3).is_err());
+            assert!(rows_into(be, &view, &bad, rows(&mut out, 3, &bad)).is_err());
         }
         assert_eq!(out, [0xa5u8; 5]);
         let mut neg = base;
@@ -306,7 +307,7 @@ mod tests {
             neg.last_y,
         ) = (-2048, -2048, -2, -2, -1, -1);
         let mut o4 = [u8::MAX; 4];
-        put_strided(be, &view, &neg, &mut o4, 2)?;
+        rows_into(be, &view, &neg, rows(&mut o4, 2, &neg))?;
         assert_eq!(o4, [samples[0]; 4]);
         let mut nf = neg;
         nf.interp = InterpolationFilter::EightTapSharp;
@@ -314,8 +315,8 @@ mod tests {
         let mut nm = nf;
         (nm.first_x, nm.first_y, nm.last_x, nm.last_y) = (0, 0, 0, 0);
         let (mut exp, mut act) = ([u16::MAX; 4], [u8::MAX; 4]);
-        put_strided(be, &view, &nm, &mut exp, 2)?;
-        put_strided(be, &view, &nf, &mut act, 2)?;
+        rows_into(be, &view, &nm, rows(&mut exp, 2, &nm))?;
+        rows_into(be, &view, &nf, rows(&mut act, 2, &nf))?;
         assert_eq!(act.map(u16::from), exp);
         Ok(())
     }
