@@ -97,7 +97,7 @@ impl FrameFilterRecords {
             if core.lossless_info.as_ref().is_some_and(|l| l.has_lossless_segment) {
                 self.lossless_grid = Some(crate::filters::lossless::LosslessBlockGrid::new_reusing((mi_rows, mi_cols), core::mem::take(&mut self.lossless_cells))?);
             }
-            if arm_direct && let Some(df) = core.deblocking_filter_params.filter(|df| !df.allow_df_sub_pu)
+            if arm_direct && let Some(df) = core.deblocking_filter_params
                 && let Some(facts) = crate::filters::deblock::DirectDeblockFacts::new(mi_rows, mi_cols, df, crate::filters::deblock::chroma_subsampling(chroma))
             {
                 if !self.deblock_grids.has_storage() && let Some(pool) = &self.buffers { self.deblock_grids = pool.take_deblock_grids(); }
