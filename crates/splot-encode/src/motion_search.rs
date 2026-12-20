@@ -671,20 +671,33 @@ impl MotionSearch {
             ref_frame.and_then(|r| self.hash_search_cost(r, block, pred))
         {
             if hsad == 0 {
-                let best_exact = decimate > 0
-                    && best.0 <= hcost
-                    && BlockDims::new(width, height).is_ok_and(|full_dims| {
+                let (full_best_cost, best_exact) = if decimate == 0 {
+                    (best.0, best_sad == 0)
+                } else if best.0 == u64::MAX {
+                    (u64::MAX, false)
+                } else {
+                    let full_sad = BlockDims::new(width, height).ok().and_then(|full_dims| {
                         reference
                             .block(sx + best.1.0, sy + best.1.1, width, height)
-                            .is_some_and(|p| {
+                            .map(|p| {
                                 k.sad(src, self.source.full.stride, p, reference.stride, full_dims)
-                                    == 0
                             })
                     });
-                if best_exact {
+                    match full_sad {
+                        Some(sad) => {
+                            let mv = MotionVector {
+                                row: best.1.1 * FULL,
+                                col: best.1.0 * FULL,
+                            };
+                            (u64::from(sad) + self.rate(mv, pred), sad == 0)
+                        }
+                        None => (u64::MAX, false),
+                    }
+                };
+                if best_exact && full_best_cost < hcost {
                     return (best.1, false, best.0, true);
                 }
-                if hcost <= best.0 || decimate > 0 {
+                if hcost <= full_best_cost {
                     return (hpos, false, hcost, true);
                 }
             }

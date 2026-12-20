@@ -627,7 +627,7 @@ fn step_search_drl(
     seed_mv: Option<[i32; 2]>,
 ) -> Option<([i32; 2], u64)> {
     let (w, h) = (rect.2 as i64, rect.3 as i64);
-    let mut seeds = [
+    let seeds = [
         (0i64, -w),
         (-h, 0),
         (0, -w * 2),
@@ -658,9 +658,7 @@ fn step_search_drl(
     for &s in &seeds {
         eval(s);
     }
-    let _ = &mut seeds;
-    let (_, mut best_mv, mut best_sse) = best?;
-    let mut best_j = best?.0;
+    let (mut best_j, mut best_mv, mut best_sse) = best?;
     if best_sse == 0 {
         return Some((best_mv, best_sse));
     }

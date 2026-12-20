@@ -163,7 +163,7 @@ fn compute_coarse_8x8(plane: &Plane<u16>, shift: u8) -> DenseHashes {
     let mut hashes = vec![0u32; cols * rows];
     let mut h4_ring = vec![0u32; cols4 * 4];
     let mut q4_ring = vec![0u32; cols4 * 5];
-    let half = 1u32 << (shift - 1);
+    let half = 1u32 << shift.saturating_sub(1);
     for y in 0..plane.height {
         let row = &plane.row(y)[..plane.width];
         let hdst = &mut h4_ring[(y % 4) * cols4..][..cols4];
@@ -191,16 +191,16 @@ fn compute_coarse_8x8(plane: &Plane<u16>, shift: u8) -> DenseHashes {
                 let out = &mut hashes[ty * cols..][..cols];
                 for x in 0..cols {
                     let (q00, q01, q10, q11, qmid) = (
-                        (qt[x] + half) >> shift,
-                        (qt[x + 4] + half) >> shift,
-                        (qb[x] + half) >> shift,
-                        (qb[x + 4] + half) >> shift,
-                        (qm[x + 2] + half) >> shift,
+                        ((qt[x] + half) >> shift).min(15),
+                        ((qt[x + 4] + half) >> shift).min(15),
+                        ((qb[x] + half) >> shift).min(15),
+                        ((qb[x + 4] + half) >> shift).min(15),
+                        ((qm[x + 2] + half) >> shift).min(15),
                     );
                     out[x] = if q00 == q01 && q00 == q10 && q00 == q11 && q00 == qmid {
                         0
                     } else {
-                        0x8000 | q00 | (q01 << 3) | (q10 << 6) | (q11 << 9) | (qmid << 12)
+                        (1 << 20) | q00 | (q01 << 4) | (q10 << 8) | (q11 << 12) | (qmid << 16)
                     };
                 }
             }
@@ -493,6 +493,9 @@ fn lookup_table(
     best: &mut Option<((i32, i32), u64, u32)>,
 ) {
     let side = table.side;
+    if width < side || height < side {
+        return;
+    }
     let probes = [
         (0usize, 0usize),
         (width - side, height - side),
@@ -757,5 +760,23 @@ mod tests {
         });
         let seq = encoded_sequence_at(noise, 0, lossy, &[]);
         assert!(seq.partition.unwrap().enable_extended_sdp);
+    }
+
+    #[test]
+    fn coarse_8x8_packs_4bit_quadrants_without_overlap() {
+        let p = Plane::build(16, 16, 0, |y, row| {
+            for (x, dst) in row.iter_mut().enumerate() {
+                *dst = match (x < 4, y < 4) {
+                    (true, true) => 255,
+                    (false, true) => 200,
+                    _ => 0,
+                };
+            }
+        });
+        let h = compute_coarse_8x8(&p, 9).get(0, 0).unwrap();
+        assert_ne!(h & (1 << 20), 0);
+        assert_eq!(h & 0xF, 8);
+        assert_eq!((h >> 4) & 0xF, 6);
+        assert_eq!((h >> 8) & 0xF, 0);
     }
 }
