@@ -233,10 +233,12 @@ impl TemporalPrelude {
         pub fn run['a](
             &self, backend: splot_core::simd::SimdBackend, temporal_context: &'a mut TemporalMvContext,
             core: &FrameHeaderCore, ref_frame_idx: &[u32], reference: &ReferenceMetadata,
-        ) -> Result<&'a mut TemporalMvContext> => frame_temporal_context(
-            backend, temporal_context, core, self.geometry.sb_h4(), self.geometry.mi_dimensions(),
-            self.current_order_hint, self.config, ref_frame_idx, reference, self.expected_tip_pair,
-        );
+        ) -> Result<&'a mut TemporalMvContext> => {
+            let ref_motion_fields = reference.resolve_motion_fields(ref_frame_idx)?;
+            temporal_context.refresh_from_references(backend, self.geometry.mi_dimensions(), self.current_order_hint, self.config, ref_frame_idx, &reference.header_state, &ref_motion_fields)?;
+            tip::prepare_motion_field(backend, temporal_context, core, self.geometry.sb_h4(), self.expected_tip_pair)?;
+            Ok(temporal_context)
+        };
         fn begin_scheduled(
             &self, temporal_context: &mut TemporalMvContext, core: &FrameHeaderCore,
             ref_frame_idx: &[u32], reference: &ReferenceMetadata,
@@ -466,18 +468,6 @@ inter_fns! {
         RefSlots::from_iter_checked(metadata).zip(RefSlots::from_iter_checked(layouts))
             .ok_or(DecodeReferenceStateError::MissingMotionFieldPublication.into())
     };
-    #[expect(clippy::too_many_arguments)]
-    fn frame_temporal_context['a](
-        backend: splot_core::simd::SimdBackend, temporal_context: &'a mut TemporalMvContext,
-        core: &FrameHeaderCore, sb_h4: usize, dimensions: (usize, usize), current_order_hint: u32,
-        temporal_config: TemporalProjectionConfig, ref_frame_idx: &[u32], reference: &ReferenceMetadata,
-        expected_tip_pair: Option<TipReferencePair>,
-    ) -> Result<&'a mut TemporalMvContext> => {
-        let ref_motion_fields = reference.resolve_motion_fields(ref_frame_idx)?;
-        temporal_context.refresh_from_references(backend, dimensions, current_order_hint, temporal_config, ref_frame_idx, &reference.header_state, &ref_motion_fields)?;
-        tip::prepare_motion_field(backend, temporal_context, core, sb_h4, expected_tip_pair)?;
-        Ok(temporal_context)
-    };
     /// AV2 § 7.12.2 TIP reference pair as the entropy pass sees it.
     pub fn derived_tip_reference_pair(core: &FrameHeaderCore, ref_order_hints: &[Option<u32>]) -> Option<TipReferencePair> => {
         if core.inter.as_ref()?.tip_frame_mode == Some(TipFrameMode::Disabled) { return None; }
@@ -512,8 +502,8 @@ inter_fns! {
         sequence: &SequenceHeader, core: &FrameHeaderCore, frontier: &DecodeBlockFrontier,
         n4w: usize, n4h: usize, skip_flag: bool, tile_offset: ByteOffset,
     ) -> Result<u8> => {
-        if !segmentation_enabled(core) { return Ok(0); }
-        let id = read_enabled_segment_id(work_unit, symbols, segment_id_state, previous_segment_ids, sequence, core, frontier, n4w, n4h, skip_flag, tile_offset)?;
+        let Some(seg) = core.segmentation_params.as_ref().filter(|s| s.segmentation_enabled) else { return Ok(0); };
+        let id = read_enabled_segment_id(work_unit, symbols, segment_id_state, previous_segment_ids, sequence, core, seg, frontier, n4w, n4h, skip_flag, tile_offset)?;
         segment_id_state.record_block(frontier.r, frontier.c, n4w, n4h, id);
         Ok(id)
     };
@@ -522,10 +512,9 @@ inter_fns! {
     fn read_enabled_segment_id(
         work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>,
         segment_id_state: &mut TileSegmentIdState, previous_segment_ids: Option<&FrameSegmentIdMap>,
-        sequence: &SequenceHeader, core: &FrameHeaderCore, frontier: &DecodeBlockFrontier,
-        n4w: usize, n4h: usize, skip_flag: bool, tile_offset: ByteOffset,
+        sequence: &SequenceHeader, core: &FrameHeaderCore, seg: &splot_core::headers::frame::SegmentationParams,
+        frontier: &DecodeBlockFrontier, n4w: usize, n4h: usize, skip_flag: bool, tile_offset: ByteOffset,
     ) -> Result<u8> => {
-        let Some(seg) = core.segmentation_params.as_ref().filter(|s| s.segmentation_enabled) else { return Ok(0); };
         let pred_seg = || previous_segment_ids.map_or(0, |m| m.block_min(frontier.r, frontier.c, n4w, n4h));
         if !seg.segmentation_update_map { return Ok(pred_seg()); }
         if skip_flag {
@@ -789,8 +778,9 @@ inter_fns! {
             }, tile_offset)?
         };
         let bawp = params.ref_facts.bawp_with_ref_distance(bawp, ref_frame0);
+        let en_interintra = core.inter.as_ref().and_then(|i| i.frame_enabled_motion_modes).is_some_and(|m| m[splot_core::headers::frame::INTERINTRA]);
         let interintra = if tip_ref || segment_forces_globalmv || bawp.enabled { None } else {
-            read_inter_intra_syntax(cdfs, symbols, core, frontier.b_size, n4w, n4h, tile_offset)?
+            read_inter_intra_syntax_enabled(cdfs, symbols, en_interintra, frontier.b_size, n4w, n4h, tile_offset)?
         };
         let use_temporal_first = !tip_ref && params.temporal_first_frame && params.ref_facts.temporal_near(ref_frame0);
         let ref_mv_idx = if single_mode == SINGLE_MODE_NEARMV || single_mode == SINGLE_MODE_NEWMV {
@@ -873,13 +863,6 @@ inter_fns! {
         frame_is_intra || is_luma_part || is_chroma_part;
     fn sequence_enables_ibp(sequence: &SequenceHeader) -> bool =>
         sequence.intra.as_ref().is_some_and(|i| i.enable_ibp);
-    fn read_inter_intra_syntax(
-        cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, core: &FrameHeaderCore,
-        b_size: BlockSize, n4w: usize, n4h: usize, tile_offset: ByteOffset,
-    ) -> Result<Option<InterIntraPrediction>> => {
-        let en = core.inter.as_ref().and_then(|i| i.frame_enabled_motion_modes).is_some_and(|m| m[splot_core::headers::frame::INTERINTRA]);
-        read_inter_intra_syntax_enabled(cdfs, symbols, en, b_size, n4w, n4h, tile_offset)
-    };
     fn read_inter_intra_syntax_enabled(
         cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, frame_enables_interintra: bool,
         b_size: BlockSize, n4w: usize, n4h: usize, tile_offset: ByteOffset,

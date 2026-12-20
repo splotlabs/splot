@@ -76,11 +76,6 @@ test_fns! {
         finish_tile_symbols(SymbolDecoder::new(&payload).unwrap(), offset).unwrap();
         assert_tile_payload_error(&finish_tile_symbols(SymbolDecoder::new(&[]).unwrap(), offset).unwrap_err(), offset);
 
-        let mut walk = TileParserWalk::Active(23);
-        assert_eq!((*walk.active_mut().unwrap(), walk.finish().unwrap()), (23, 23));
-        assert_invalid_tile_traversal(&walk.active_mut().unwrap_err());
-        assert_invalid_tile_traversal(&walk.finish().unwrap_err());
-
         let no_blk = no_decoded_block_error();
         assert_invalid_tile_traversal(&no_blk);
         assert!(crate::DecodeDiagnosticReport::from_decode_error(&no_blk).is_none());
