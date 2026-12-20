@@ -94,6 +94,7 @@ impl EncoderInterTile {
             tip_scratch: tip::TipReconstructScratch::default(),
             refined: mc::RefinedUnits::default(),
             is_intra_frame: true,
+            last_resolved: None,
         })
     }
 

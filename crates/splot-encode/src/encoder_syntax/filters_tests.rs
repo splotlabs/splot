@@ -187,6 +187,8 @@ fn check_cell_classes(bit_depth: BitDepthIdc, cdef_and_ccso: bool) {
     let recorder = FilterRecorder {
         qindex: QINDEX,
         subsampling: (1, 1),
+        cdef_cols: 0,
+        cdef_coded: Vec::new(),
         deblock_blocks: Vec::new(),
         chroma_blocks: Vec::new(),
         tx_skip,

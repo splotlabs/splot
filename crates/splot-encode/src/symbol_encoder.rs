@@ -53,6 +53,14 @@ fn split_q12<T: CdfStorage>(cdf: &[T], n: usize, symbol: usize) -> u32 {
 }
 
 #[inline]
+fn adapt_cdf_u16_unchecked<const N: usize>(cdf: &mut [u16], index: usize, state: u16) {
+    let clamped = state.min((32u16 << CDF_COUNT_SHIFT) | (state & ((1u16 << CDF_COUNT_SHIFT) - 1)));
+    let rate = trusted_rate::<N>(clamped);
+    u16::adapt_probabilities(cdf, N, rate & RATE_BITS, index);
+    cdf[N - 1] = counted(state, rate);
+}
+
+#[inline]
 fn adapt_cdf_u16_arity<const N: usize>(cdf: &mut [u16], symbol: Symbol) -> WriteResult<()> {
     let state = cdf[N - 1];
     let rate_index = usize::from(state & ((1u16 << CDF_COUNT_SHIFT) - 1));
@@ -71,10 +79,7 @@ fn adapt_cdf_u16_arity<const N: usize>(cdf: &mut [u16], symbol: Symbol) -> Write
             symbols: N,
         });
     }
-    let clamped = state.min((32u16 << CDF_COUNT_SHIFT) | (state & ((1u16 << CDF_COUNT_SHIFT) - 1)));
-    let rate = trusted_rate::<N>(clamped);
-    u16::adapt_probabilities(cdf, N, rate & RATE_BITS, index);
-    cdf[N - 1] = counted(state, rate);
+    adapt_cdf_u16_unchecked::<N>(cdf, index, state);
     Ok(())
 }
 
@@ -277,6 +282,7 @@ impl SymbolEncoder {
     ///
     /// # Errors
     /// Returns [`WriteError::BitWidthTooLarge`] when `n > 32`, [`WriteError::ValueTooWide`] when `value` does not fit in `n` bits, [`WriteError::SymbolOutputTooLarge`] if the output limit would be exceeded, or [`WriteError::SymbolOperationLimit`] if the operation limit would be exceeded.
+    #[inline]
     pub fn write_literal(&mut self, value: u32, n: u32) -> WriteResult<()> {
         if n > MAX_LITERAL_BITS {
             return Err(WriteError::BitWidthTooLarge {
@@ -348,10 +354,39 @@ impl SymbolEncoder {
         self.write_symbol_validated(cdf, symbol)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn write_trusted_err(kind: SymbolCdfErrorKind) -> WriteError {
+        WriteError::InvalidSymbolCdf { kind }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_out_of_range(symbol: u8, symbols: usize) -> WriteError {
+        WriteError::SymbolOutOfRange { symbol, symbols }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn adapt_cdf_u16_wide(cdf: &mut [u16], n: usize, sym: usize, state: u16) {
+        match n {
+            5 => adapt_cdf_u16_unchecked::<5>(cdf, sym, state),
+            6 => adapt_cdf_u16_unchecked::<6>(cdf, sym, state),
+            7 => adapt_cdf_u16_unchecked::<7>(cdf, sym, state),
+            8 => adapt_cdf_u16_unchecked::<8>(cdf, sym, state),
+            _ => {}
+        }
+    }
+
     /// Writes one AV2 § 8.2.6 symbol from a compact `u16` CDF row.
     ///
     /// # Errors
     /// In [`CdfValidationMode::Validated`], returns the same errors as [`Self::write_symbol`]. In [`CdfValidationMode::Trusted`], returns the errors documented on [`Self::write_trusted_u16`] (row length, symbol range, adaptation-rate index when updates are enabled, zero interval width, and output/operation limits).
+    #[expect(
+        clippy::inline_always,
+        reason = "measured: coefficient loops need write_symbol_u16 inlined"
+    )]
+    #[inline(always)]
     pub fn write_symbol_u16(&mut self, cdf: &mut [u16], symbol: Symbol) -> WriteResult<()> {
         if self.config.cdf_validation == CdfValidationMode::Trusted {
             return self.write_trusted_u16(cdf, symbol);
@@ -363,37 +398,47 @@ impl SymbolEncoder {
     ///
     /// # Errors
     /// Returns [`WriteError::InvalidSymbolCdf`] for an unsupported row length or adaptation-rate index (when updates are enabled), [`WriteError::SymbolOutOfRange`] for a symbol outside the row arity, [`WriteError::SymbolArithmeticRange`] for a zero interval width, or limit errors when configured bounds are exceeded.
-    #[inline]
+    #[expect(
+        clippy::inline_always,
+        reason = "measured: coefficient loops must inline trusted u16 encoding"
+    )]
+    #[inline(always)]
     pub fn write_trusted_u16(&mut self, cdf: &mut [u16], symbol: Symbol) -> WriteResult<()> {
         let len = cdf.len();
         if !(3..=9).contains(&len) {
-            return Err(WriteError::InvalidSymbolCdf {
-                kind: SymbolCdfErrorKind::UnsupportedLength { len },
-            });
+            return Err(Self::write_trusted_err(
+                SymbolCdfErrorKind::UnsupportedLength { len },
+            ));
         }
         let n = len - 1;
         let sym = usize::from(symbol.get());
         if sym >= n {
-            return Err(WriteError::SymbolOutOfRange {
-                symbol: symbol.get(),
-                symbols: n,
-            });
+            return Err(Self::write_out_of_range(symbol.get(), n));
         }
-        if self.config.cdf_update == CdfUpdateMode::Enabled {
+        let update = self.config.cdf_update == CdfUpdateMode::Enabled;
+        let state = if update {
             let state = cdf[n - 1];
             let rate_index = usize::from(state & ((1u16 << CDF_COUNT_SHIFT) - 1));
             if rate_index >= PARA_ADJUSTMENT_LIST.len() {
-                return Err(WriteError::InvalidSymbolCdf {
-                    kind: SymbolCdfErrorKind::AdaptationRateOutOfRange {
+                return Err(Self::write_trusted_err(
+                    SymbolCdfErrorKind::AdaptationRateOutOfRange {
                         index: (n - 1) as u16,
                         value: rate_index as i32,
                     },
-                });
+                ));
             }
-        }
+            state
+        } else {
+            0
+        };
         self.commit_symbol_interval(cdf, n, sym)?;
-        if self.config.cdf_update == CdfUpdateMode::Enabled {
-            adapt_cdf_u16(cdf, symbol)?;
+        if update {
+            match n {
+                2 => adapt_cdf_u16_unchecked::<2>(cdf, sym, state),
+                3 => adapt_cdf_u16_unchecked::<3>(cdf, sym, state),
+                4 => adapt_cdf_u16_unchecked::<4>(cdf, sym, state),
+                _ => Self::adapt_cdf_u16_wide(cdf, n, sym, state),
+            }
         }
         Ok(())
     }
@@ -419,7 +464,11 @@ impl SymbolEncoder {
         Ok(())
     }
 
-    #[inline]
+    #[expect(
+        clippy::inline_always,
+        reason = "measured: coefficient loops must inline interval commitment"
+    )]
+    #[inline(always)]
     fn commit_symbol_interval<T: CdfStorage>(
         &mut self,
         cdf: &[T],
@@ -483,6 +532,7 @@ impl SymbolEncoder {
         self.advance(bits);
     }
 
+    #[inline]
     fn advance(&mut self, bits: u32) {
         self.low_bits += bits;
         self.coded_bits += u64::from(bits);
@@ -492,24 +542,32 @@ impl SymbolEncoder {
     }
 
     /// Moves the top byte of `low` into `settled`, carrying into the bytes already settled. The interval never leaves `[0, 2^(15 + K))`, so the carry always stops inside `settled`.
+    #[inline]
     fn settle_byte(&mut self) {
         let shift = self.low_bits - 8;
         let byte = self.low >> shift;
         if byte > 0xff {
-            for settled in self.settled.iter_mut().rev() {
-                let (sum, overflow) = settled.overflowing_add(1);
-                *settled = sum;
-                if !overflow {
-                    break;
-                }
-            }
+            self.propagate_carry();
         }
         self.settled.push(byte as u8);
         self.low &= (1 << shift) - 1;
         self.low_bits = shift;
     }
 
+    #[cold]
+    #[inline(never)]
+    fn propagate_carry(&mut self) {
+        for settled in self.settled.iter_mut().rev() {
+            let (sum, overflow) = settled.overflowing_add(1);
+            *settled = sum;
+            if !overflow {
+                break;
+            }
+        }
+    }
+
     /// Returns the base offset `cur` and width of `target`'s interval, as the decoder search in § 8.2.6 derives them from the current range.
+    #[inline]
     fn symbol_interval<T: CdfStorage>(
         &self,
         cdf: &[T],
@@ -534,8 +592,27 @@ impl SymbolEncoder {
         Ok((cur, width))
     }
 
+    #[cold]
+    #[inline(never)]
+    fn grow_settled(&mut self) -> WriteResult<()> {
+        self.settled
+            .try_reserve(1024)
+            .map_err(|_| WriteError::SymbolOutputTooLarge {
+                requested: self.settled.len().saturating_add(1024),
+                limit: self.config.max_output_bytes,
+            })
+    }
+
     /// Checks the limits for one more write and reserves its settled bytes, so the write itself cannot fail.
+    #[inline]
     fn reserve(&mut self, additional_bits: u64, additional_operations: usize) -> WriteResult<()> {
+        if self.config.max_operations == usize::MAX && self.config.max_output_bytes == usize::MAX {
+            if self.settled.capacity().saturating_sub(self.settled.len()) < 4 {
+                self.grow_settled()?;
+            }
+            self.operation_count = self.operation_count.wrapping_add(additional_operations);
+            return Ok(());
+        }
         let limit = self.config.max_operations;
         let operations = self
             .operation_count
@@ -602,14 +679,21 @@ pub trait SymbolSink {
 }
 
 impl SymbolSink for SymbolEncoder {
+    #[expect(
+        clippy::inline_always,
+        reason = "measured: inline symbol encoding into coefficient walk"
+    )]
+    #[inline(always)]
     fn symbol(&mut self, cdf: &mut [u16], value: Symbol) -> WriteResult<()> {
         self.write_symbol_u16(cdf, value)
     }
 
+    #[inline]
     fn literal(&mut self, value: u32, bits: u32) -> WriteResult<()> {
         self.write_literal(value, bits)
     }
 
+    #[inline]
     fn unary(&mut self, value: u32, max_bits: u32) -> WriteResult<()> {
         self.write_unary(value, max_bits)
     }

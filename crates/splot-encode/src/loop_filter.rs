@@ -21,8 +21,8 @@ use std::collections::BTreeMap;
 
 use crate::encoder_syntax::{
     EncoderReferences, FilterRecorder, FrameStart, GdfFlags, IntraTileSyntax, LeafBlock, LrLayout,
-    LrUnit, LrUnitType, Palette, TileEnd, TransformBlock, apply_loop_filters, cdef_unit_grid,
-    merge_tiles,
+    LrUnit, LrUnitType, Palette, RowReferences, TileEnd, TransformBlock, apply_loop_filters,
+    cdef_unit_grid, merge_tiles,
 };
 use crate::headers::FrameFilterParams;
 use splot_core::headers::frame::{
@@ -41,8 +41,8 @@ use crate::preset::{CoeffLevel, FrameKind, PresetContext, PresetParams, Resoluti
 use crate::rd::{Bits, Lambda, RdCost, log2_q8};
 use crate::tile_writer::filters::FilterSyntax;
 use crate::tile_writer::{
-    KeyFrameTileWriter, ResidualCoder, SuperblockDecision, TileWriterError, TransformDecision,
-    TxType,
+    InterPrediction, KeyFrameTileWriter, LeafChoice, ResidualCoder, SuperblockDecision,
+    TileWriterError, TransformDecision, TxType,
 };
 
 /// `(pri, sec)` CDEF strengths in the order the search tries them.
@@ -123,18 +123,74 @@ pub(crate) struct FrameDecisions {
     superblocks: Vec<(SuperblockDecision, Option<u32>)>,
     transforms: Vec<TransformDecision>,
     palette_maps: Vec<Vec<u8>>,
+    skip_recording: bool,
+    warp_leaves: usize,
+    inter_leaves: usize,
+    #[cfg(test)]
+    global_leaves: usize,
 }
 
 impl FrameDecisions {
+    /// Decisions collector that writes pass 1 directly without keeping
+    /// superblock or transform decisions for a second-pass tile replay.
+    pub(crate) fn without_replay() -> Self {
+        Self {
+            skip_recording: true,
+            ..Self::default()
+        }
+    }
+
+    /// Records a single coded leaf's counts and optional superblock-free stats.
+    pub(crate) fn record_leaf(&mut self, choice: &LeafChoice) {
+        if let Some(inter) = choice.inter {
+            self.inter_leaves += 1;
+            if matches!(inter, InterPrediction::Warp(_)) {
+                self.warp_leaves += 1;
+            }
+        }
+        #[cfg(test)]
+        {
+            let global = match choice.inter {
+                Some(InterPrediction::Single(modes)) => {
+                    modes.mode == crate::encoder_syntax::InterMode::Global
+                }
+                Some(InterPrediction::Compound(modes)) => {
+                    modes.mode == crate::encoder_syntax::CompoundMode::GlobalGlobal
+                }
+                _ => false,
+            };
+            self.global_leaves += usize::from(global);
+        }
+    }
+
+    /// Returns a recording wrapper around `coder` and pushes `entry` into
+    /// `superblocks` when replay recording is enabled.
+    pub(crate) fn recorder<'a, C: ResidualCoder>(
+        &'a mut self,
+        coder: &'a mut C,
+    ) -> Recording<'a, C> {
+        Recording {
+            coder,
+            transforms: &mut self.transforms,
+            palette_maps: &mut self.palette_maps,
+        }
+    }
+
+    /// Appends a superblock decision and optional qindex for replay.
+    pub(crate) fn push_superblock(&mut self, entry: (SuperblockDecision, Option<u32>)) {
+        self.superblocks.push(entry);
+    }
+
     /// Writes `decision` through `writer`, which plans the superblock at
-    /// `qindex`, and keeps both with the transform decisions `coder` makes.
-    pub(crate) fn write_superblock(
+    /// `qindex`, reusing per-frame held reference planes.
+    pub(crate) fn write_superblock_with_refs(
         &mut self,
         writer: &mut KeyFrameTileWriter,
         entry: (SuperblockDecision, Option<u32>),
         coder: &mut impl ResidualCoder,
+        row_refs: Option<&RowReferences<'_, u16>>,
     ) -> core::result::Result<(), TileWriterError> {
-        self.record_superblock(writer, entry, coder, true)
+        self.record_superblock(writer, entry, coder, true, row_refs)
     }
 
     /// [`Self::write_superblock`] through [`KeyFrameTileWriter::commit_superblock`].
@@ -144,7 +200,7 @@ impl FrameDecisions {
         entry: (SuperblockDecision, Option<u32>),
         coder: &mut impl ResidualCoder,
     ) -> core::result::Result<(), TileWriterError> {
-        self.record_superblock(writer, entry, coder, false)
+        self.record_superblock(writer, entry, coder, false, None)
     }
 
     fn record_superblock(
@@ -153,14 +209,37 @@ impl FrameDecisions {
         (decision, qindex): (SuperblockDecision, Option<u32>),
         coder: &mut impl ResidualCoder,
         write: bool,
+        row_refs: Option<&RowReferences<'_, u16>>,
     ) -> core::result::Result<(), TileWriterError> {
+        if self.skip_recording && write {
+            writer.write_superblock_with_refs(&decision, coder, row_refs)?;
+            let warp = decision
+                .tree
+                .count_leaves(&|choice| matches!(choice.inter, Some(InterPrediction::Warp(_))));
+            let inter = decision.tree.count_leaves(&|choice| choice.inter.is_some());
+            self.warp_leaves += warp;
+            self.inter_leaves += inter;
+            #[cfg(test)]
+            {
+                self.global_leaves += decision.tree.count_leaves(&|choice| match choice.inter {
+                    Some(InterPrediction::Single(modes)) => {
+                        modes.mode == crate::encoder_syntax::InterMode::Global
+                    }
+                    Some(InterPrediction::Compound(modes)) => {
+                        modes.mode == crate::encoder_syntax::CompoundMode::GlobalGlobal
+                    }
+                    _ => false,
+                });
+            }
+            return Ok(());
+        }
         let mut recording = Recording {
             coder,
             transforms: &mut self.transforms,
             palette_maps: &mut self.palette_maps,
         };
         if write {
-            writer.write_superblock(&decision, &mut recording)?;
+            writer.write_superblock_with_refs(&decision, &mut recording, row_refs)?;
         } else {
             writer.commit_superblock(&decision, &mut recording)?;
         }
@@ -180,6 +259,7 @@ impl FrameDecisions {
             &committed.superblocks,
             committed.transforms.clone(),
             committed.palette_maps.clone(),
+            None,
         )?;
         self.superblocks.extend(committed.superblocks);
         self.transforms.extend(committed.transforms);
@@ -188,12 +268,17 @@ impl FrameDecisions {
     }
 
     /// Writes the kept decisions again through `writer`.
-    fn replay(self, writer: &mut KeyFrameTileWriter) -> core::result::Result<(), TileWriterError> {
+    fn replay(
+        self,
+        writer: &mut KeyFrameTileWriter,
+        row_refs: Option<&RowReferences<'_, u16>>,
+    ) -> core::result::Result<(), TileWriterError> {
         Self::write_kept(
             writer,
             &self.superblocks,
             self.transforms,
             self.palette_maps,
+            row_refs,
         )
     }
 
@@ -202,13 +287,14 @@ impl FrameDecisions {
         superblocks: &[(SuperblockDecision, Option<u32>)],
         transforms: Vec<TransformDecision>,
         palette_maps: Vec<Vec<u8>>,
+        row_refs: Option<&RowReferences<'_, u16>>,
     ) -> core::result::Result<(), TileWriterError> {
         let mut replay = Replay(transforms.into_iter(), palette_maps.into_iter(), Vec::new());
         for (decision, qindex) in superblocks {
             if let Some(qindex) = *qindex {
                 writer.set_superblock_qindex(qindex)?;
             }
-            writer.write_superblock(decision, &mut replay)?;
+            writer.write_superblock_with_refs(decision, &mut replay, row_refs)?;
         }
         if replay.0.next().is_some() || replay.1.next().is_some() {
             return Err(TileWriterError::Shape("replayed transform count"));
@@ -219,13 +305,17 @@ impl FrameDecisions {
 
 /// Forwards every transform and palette map to `coder` and keeps it for the
 /// second pass.
-struct Recording<'a, C> {
+pub(crate) struct Recording<'a, C> {
     coder: &'a mut C,
     transforms: &'a mut Vec<TransformDecision>,
     palette_maps: &'a mut Vec<Vec<u8>>,
 }
 
 impl<C: ResidualCoder> ResidualCoder for Recording<'_, C> {
+    fn needs_prediction(&self) -> bool {
+        self.coder.needs_prediction()
+    }
+
     fn palette_map(
         &mut self,
         leaf: &LeafBlock,
@@ -282,6 +372,10 @@ struct Replay(
 );
 
 impl ResidualCoder for Replay {
+    fn needs_prediction(&self) -> bool {
+        false
+    }
+
     fn palette_map(
         &mut self,
         _leaf: &LeafBlock,
@@ -312,7 +406,6 @@ pub(crate) struct CodedTile {
     recon: DecodedFrame<u16>,
     cdfs: TileEnd,
     recorder: FilterRecorder,
-    syntax: FilterSyntax,
     decisions: FrameDecisions,
 }
 
@@ -322,13 +415,12 @@ impl CodedTile {
         writer: KeyFrameTileWriter,
         decisions: FrameDecisions,
     ) -> core::result::Result<Self, TileWriterError> {
-        let (bytes, recon, cdfs, (recorder, syntax)) = writer.finish_with_filters()?;
+        let (bytes, recon, cdfs, (recorder, _)) = writer.finish_with_filters()?;
         Ok(Self {
             bytes,
             recon,
             cdfs,
             recorder,
-            syntax,
             decisions,
         })
     }
@@ -347,6 +439,9 @@ impl CodedTile {
 
     /// The warp leaves and the inter leaves of the tile.
     pub(crate) fn warp_leaves(&self) -> (usize, usize) {
+        if self.decisions.skip_recording {
+            return (self.decisions.warp_leaves, self.decisions.inter_leaves);
+        }
         (
             self.count_leaves(&|choice| {
                 matches!(
@@ -356,6 +451,15 @@ impl CodedTile {
             }),
             self.count_leaves(&|choice| choice.inter.is_some()),
         )
+    }
+
+    /// Number of global-MV leaves in this tile (tests only).
+    #[cfg(test)]
+    pub(crate) fn global_leaves_or(&self, keep: &impl Fn(&LeafChoice) -> bool) -> usize {
+        if self.decisions.skip_recording {
+            return self.decisions.global_leaves;
+        }
+        self.count_leaves(keep)
     }
 }
 
@@ -367,7 +471,6 @@ struct MergedTiles {
     cdfs: Vec<TileEnd>,
     recon: DecodedFrame<u16>,
     recorder: FilterRecorder,
-    syntax: FilterSyntax,
     decisions: Vec<FrameDecisions>,
 }
 
@@ -378,7 +481,6 @@ impl MergedTiles {
         let mut cdfs = Vec::with_capacity(tiles.len());
         let mut recons = Vec::with_capacity(tiles.len());
         let mut recorder: Option<FilterRecorder> = None;
-        let mut syntax = FilterSyntax::default();
         let mut decisions = Vec::with_capacity(tiles.len());
         for tile in tiles {
             bytes.push(tile.bytes);
@@ -387,20 +489,6 @@ impl MergedTiles {
             match recorder.as_mut() {
                 Some(recorder) => recorder.append(tile.recorder),
                 None => recorder = Some(tile.recorder),
-            }
-            if syntax.cdef_indices.is_empty() {
-                syntax.cdef_indices = tile.syntax.cdef_indices;
-            } else {
-                for (index, coded) in syntax.cdef_indices.iter_mut().zip(tile.syntax.cdef_indices) {
-                    *index = index.or(coded);
-                }
-            }
-            syntax.lr_on.extend(tile.syntax.lr_on);
-            if syntax.ccso_blocks.is_empty() {
-                syntax.ccso_blocks = tile.syntax.ccso_blocks;
-            }
-            if syntax.gdf_blocks.is_empty() {
-                syntax.gdf_blocks = tile.syntax.gdf_blocks;
             }
             decisions.push(tile.decisions);
         }
@@ -415,7 +503,6 @@ impl MergedTiles {
             recorder: recorder.ok_or(Error::Unsupported {
                 what: "a frame without tiles",
             })?,
-            syntax,
             decisions,
         })
     }
@@ -495,6 +582,7 @@ pub(crate) fn finish_frame(
     {
         contexts.push(context);
     }
+    let use_fast_cdef = preset.fast_md.at(context) > 0;
     let search = Search {
         seq,
         header,
@@ -510,11 +598,12 @@ pub(crate) fn finish_frame(
         pool,
         cancel,
         fast_level,
+        use_fast_cdef,
         is_non_ref: context.frame == FrameKind::Leaf,
         #[cfg(test)]
         trial_counts,
     };
-    let (params, syntax) = search.run(preset)?;
+    let (params, syntax, cached_recon) = search.run(preset)?;
     cancel.check()?;
     if params == FrameFilterParams::default() {
         return Ok(FilteredFrame {
@@ -527,8 +616,26 @@ pub(crate) fn finish_frame(
         });
     }
     let core = search.header(&params)?;
-    let (bytes, cdfs, recon, recorder, coded) = if fast_level >= 3 && !needs_tile_replay(&params) {
-        (bytes, cdfs, recon, recorder, FilterSyntax::default())
+    let (bytes, cdfs, recon, recorder, coded) = if !needs_tile_replay(&params) {
+        let cdef_indices = if params.cdef_strengths.len() == 1 {
+            if use_fast_cdef {
+                recorder.single_set_cdef_indices(params.cdef_on_skip)
+            } else {
+                vec![Some(0); cdef_rows * cdef_cols]
+            }
+        } else {
+            Vec::new()
+        };
+        (
+            bytes,
+            cdfs,
+            recon,
+            recorder,
+            FilterSyntax {
+                cdef_indices,
+                ..FilterSyntax::default()
+            },
+        )
     } else {
         #[cfg(test)]
         record_trial(search.trial_counts.as_ref(), |c| &c.tile_replays);
@@ -542,43 +649,64 @@ pub(crate) fn finish_frame(
                     writer.set_bru_tile_active(actives.get(tile).copied());
                 }
                 writer.set_filter_syntax(syntax.clone());
+                writer.set_skip_pixel_recon(true);
                 Ok((writer, decisions))
             })
             .collect::<core::result::Result<Vec<_>, TileWriterError>>()
             .map_err(coding("filter pass"))?;
+        let mut ref_facts = None;
+        let row_refs = refs.hold_row_references(&core, &mut ref_facts);
+        let row_refs_ref = row_refs.as_ref();
         let tiles = map_tiles(pool, writers, |(mut writer, decisions)| {
             decisions
-                .replay(&mut writer)
-                .and_then(|()| CodedTile::finish(writer, FrameDecisions::default()))
+                .replay(&mut writer, row_refs_ref)
+                .and_then(|()| writer.finish_replay())
                 .map_err(coding("filter pass"))
         })?;
-        let MergedTiles {
-            bytes,
-            cdfs,
-            recon,
-            recorder,
-            syntax: coded,
-            ..
-        } = MergedTiles::new(&core, tiles)?;
-        (bytes, cdfs, recon, recorder, coded)
+        let mut r_bytes = Vec::with_capacity(tiles.len());
+        let mut r_cdfs = Vec::with_capacity(tiles.len());
+        let mut coded = FilterSyntax::default();
+        for (tile_bytes, tile_cdfs, (_, tile_syntax)) in tiles {
+            r_bytes.push(tile_bytes);
+            r_cdfs.push(tile_cdfs);
+            if coded.cdef_indices.is_empty() {
+                coded.cdef_indices = tile_syntax.cdef_indices;
+            } else {
+                for (index, flag) in coded.cdef_indices.iter_mut().zip(tile_syntax.cdef_indices) {
+                    *index = index.or(flag);
+                }
+            }
+            coded.lr_on.extend(tile_syntax.lr_on);
+            if coded.ccso_blocks.is_empty() {
+                coded.ccso_blocks = tile_syntax.ccso_blocks;
+            }
+            if coded.gdf_blocks.is_empty() {
+                coded.gdf_blocks = tile_syntax.gdf_blocks;
+            }
+        }
+        (r_bytes, r_cdfs, recon, recorder, coded)
     };
-    let lr_on: Vec<(LrUnit, LrUnitType)> = coded.lr_on.into_iter().collect();
-    let recon = apply_loop_filters(
-        seq,
-        &core,
-        &recorder,
-        &recon,
-        (
-            &coded.cdef_indices,
-            &coded.ccso_blocks,
-            Some(GdfFlags {
-                blocks: &coded.gdf_blocks,
-                refs,
-            }),
-        ),
-        &lr_on,
-    )
-    .map_err(coding("loop filters"))?;
+    let recon = if let Some(cached) = cached_recon.filter(|_| !needs_tile_replay(&params)) {
+        cached
+    } else {
+        let lr_on: Vec<(LrUnit, LrUnitType)> = coded.lr_on.into_iter().collect();
+        apply_loop_filters(
+            seq,
+            &core,
+            &recorder,
+            &recon,
+            (
+                &coded.cdef_indices,
+                &coded.ccso_blocks,
+                Some(GdfFlags {
+                    blocks: &coded.gdf_blocks,
+                    refs,
+                }),
+            ),
+            &lr_on,
+        )
+        .map_err(coding("loop filters"))?
+    };
     Ok(FilteredFrame {
         core,
         filters: params,
@@ -607,13 +735,28 @@ struct Search<'a> {
     pool: Option<&'a WorkerPool>,
     cancel: &'a crate::cancel::CancelToken,
     fast_level: u8,
+    use_fast_cdef: bool,
     is_non_ref: bool,
     #[cfg(test)]
     trial_counts: Option<std::sync::Arc<TrialCounts>>,
 }
 
+type CdefCandidateSse = (
+    Vec<Vec<(u64, u64)>>,
+    Option<(CdefStrengthSet, DecodedFrame<u16>)>,
+);
+type CdefResult = (
+    u128,
+    FrameFilterParams,
+    Vec<Option<usize>>,
+    Option<DecodedFrame<u16>>,
+);
+
 impl Search<'_> {
-    fn run(&self, preset: &PresetParams) -> Result<(FrameFilterParams, FilterSyntax)> {
+    fn run(
+        &self,
+        preset: &PresetParams,
+    ) -> Result<(FrameFilterParams, FilterSyntax, Option<DecodedFrame<u16>>)> {
         let filter = self.seq.filter.ok_or(Error::Unsupported {
             what: "a sequence header without filter config",
         })?;
@@ -621,13 +764,17 @@ impl Search<'_> {
         let mut syntax = FilterSyntax::default();
         let skip_post_cdef = self.fast_level >= 3 && self.is_non_ref;
         let ccso = filter.enable_ccso && preset.ccso_candidates > 0 && !skip_post_cdef;
-        let cdef = filter.enable_cdef && preset.cdef_strengths > 0;
-        let deblocked = if params.deblocking == [false; 4] || !(cdef || ccso) {
+        let cdef = filter.enable_cdef
+            && preset.cdef_strengths > 0
+            && !(self.use_fast_cdef && skip_post_cdef);
+        let deblocked_frame = if params.deblocking == [false; 4] || !(cdef || ccso) {
             None
         } else {
             Some(self.filtered(&params, self.recon, &[])?)
         };
-        let deblocked = deblocked.as_ref().unwrap_or(self.recon);
+        let deblocked = deblocked_frame.as_ref().unwrap_or(self.recon);
+        let mut cached_cdef = None;
+        let mut keep_deblocked = false;
         if cdef {
             let derived = cdef_damping(self.qindex, self.recon.bit_depth());
             let dampings = (3..=6)
@@ -650,13 +797,20 @@ impl Search<'_> {
                     }
                 }
             }
-            let (_, cdef, indices) = best;
+            let (_, cdef, indices, cdef_frame) = best;
             params.cdef_damping = cdef.cdef_damping;
             params.cdef_strengths = cdef.cdef_strengths;
             params.cdef_on_skip = cdef.cdef_on_skip;
             syntax.cdef_indices = indices;
+            if params.cdef_strengths.is_empty() {
+                keep_deblocked = true;
+            } else {
+                cached_cdef = cdef_frame;
+            }
         }
         if ccso {
+            keep_deblocked = false;
+            cached_cdef = None;
             (params.ccso, syntax.ccso_blocks) = self.ccso(&params, &syntax, deblocked, preset)?;
         }
         if filter.enable_restoration && !skip_post_cdef {
@@ -706,6 +860,8 @@ impl Search<'_> {
                 )
             };
             if !lr_on.is_empty() {
+                keep_deblocked = false;
+                cached_cdef = None;
                 params = chosen;
                 syntax.lr_on = lr_on;
             }
@@ -720,10 +876,17 @@ impl Search<'_> {
             && gdf_cap > 0
             && let Some((gdf, blocks)) = self.gdf(&params, &syntax, gdf_cap)?
         {
+            keep_deblocked = false;
+            cached_cdef = None;
             params.gdf = Some(gdf);
             syntax.gdf_blocks = blocks;
         }
-        Ok((params, syntax))
+        let cached_recon = if keep_deblocked {
+            deblocked_frame
+        } else {
+            cached_cdef
+        };
+        Ok((params, syntax, cached_recon))
     }
 
     fn header(&self, params: &FrameFilterParams) -> Result<FrameHeaderCore> {
@@ -872,16 +1035,33 @@ impl Search<'_> {
         &self,
         candidates: Vec<(u8, u8)>,
         deblocked: &DecodedFrame<u16>,
-        (on_skip, damping, has_chroma, reuse_zero): (bool, u8, bool, bool),
-    ) -> Result<Vec<Vec<(u64, u64)>>> {
+        cdef_indices: &[Option<usize>],
+        (on_skip, damping, has_chroma, reuse_zero, keep_frame): (bool, u8, bool, bool, bool),
+    ) -> Result<CdefCandidateSse> {
         let (rows, cols) = self.cdef_grid();
         let units = rows * cols;
+        let sample_sse = |frame: &DecodedFrame<u16>| -> Vec<(u64, u64)> {
+            if self.use_fast_cdef && self.fast_level >= 3 {
+                (0..units)
+                    .filter(|unit| ((unit / cols) + (unit % cols)).is_multiple_of(4))
+                    .map(|unit| {
+                        (
+                            self.sse(frame, 0, ((unit % cols) * 64, (unit / cols) * 64, 64, 64)),
+                            0,
+                        )
+                    })
+                    .collect()
+            } else {
+                (0..units)
+                    .map(|unit| self.cdef_unit_sse(frame, unit / cols, unit % cols))
+                    .collect()
+            }
+        };
         let uv_strengths = |(pri, sec)| if has_chroma { (pri, sec) } else { (0, 0) };
-        map_tiles(self.pool, candidates, |(pri, sec)| {
+        let keep_single = keep_frame && candidates.len() <= 2;
+        let mut results = map_tiles(self.pool, candidates, |(pri, sec)| {
             if reuse_zero && pri == 0 && sec == 0 {
-                return Ok((0..units)
-                    .map(|unit| self.cdef_unit_sse(deblocked, unit / cols, unit % cols))
-                    .collect::<Vec<_>>());
+                return Ok((sample_sse(deblocked), None));
             }
             #[cfg(test)]
             {
@@ -901,11 +1081,31 @@ impl Search<'_> {
                 cdef_on_skip: on_skip,
                 ..FrameFilterParams::default()
             };
-            let frame = self.filtered(&params, deblocked, &[])?;
-            Ok((0..units)
-                .map(|unit| self.cdef_unit_sse(&frame, unit / cols, unit % cols))
-                .collect::<Vec<_>>())
-        })
+            let core = self.header(&params)?;
+            let frame = apply_loop_filters(
+                self.seq,
+                &core,
+                self.recorder,
+                deblocked,
+                (cdef_indices, &[], None),
+                &[],
+            )
+            .map_err(coding("loop filters"))?;
+            let sse = sample_sse(&frame);
+            Ok((
+                sse,
+                (keep_single && (pri, sec) != (0, 0)).then_some((set, frame)),
+            ))
+        })?;
+        let mut kept = None;
+        let mut sse = Vec::with_capacity(results.len());
+        for (unit_sse, frame) in results.drain(..) {
+            sse.push(unit_sse);
+            if frame.is_some() {
+                kept = frame;
+            }
+        }
+        Ok((sse, kept))
     }
 
     /// Selects up to `CDEF_REFINE_NEIGHBORS` closest unprobed pairs from
@@ -950,7 +1150,7 @@ impl Search<'_> {
         deblocked: &DecodedFrame<u16>,
         on_skip: bool,
         damping: u8,
-    ) -> Result<(u128, FrameFilterParams, Vec<Option<usize>>)> {
+    ) -> Result<CdefResult> {
         let count = match preset.cdef_pairs {
             0 => [8, 12, 16][usize::from(preset.loop_filter_search).min(2)],
             pairs => usize::from(pairs),
@@ -977,18 +1177,29 @@ impl Search<'_> {
             ),
         };
         let reuse_zero = self.fast_level > 0;
-        let mut sse = self.cdef_candidate_sse(
+        let single_indices = (self.use_fast_cdef && max_sets == 1 && !on_skip && !do_refine)
+            .then(|| self.recorder.single_set_cdef_indices(false));
+        let cdef_indices = single_indices.as_deref().unwrap_or(&self.cdef_zeros);
+        let (mut sse, kept_frame) = self.cdef_candidate_sse(
             candidates.clone(),
             deblocked,
-            (on_skip, damping, has_chroma, reuse_zero),
+            cdef_indices,
+            (
+                on_skip,
+                damping,
+                has_chroma,
+                reuse_zero,
+                max_sets == 1 && !do_refine,
+            ),
         )?;
         if do_refine {
             let refine = Self::cdef_refine_neighbors(&candidates, &sse, count);
             if !refine.is_empty() {
-                let refine_sse = self.cdef_candidate_sse(
+                let (refine_sse, _) = self.cdef_candidate_sse(
                     refine.clone(),
                     deblocked,
-                    (on_skip, damping, has_chroma, true),
+                    &self.cdef_zeros,
+                    (on_skip, damping, has_chroma, true, false),
                 )?;
                 candidates.extend(refine);
                 sse.extend(refine_sse);
@@ -1005,12 +1216,13 @@ impl Search<'_> {
                 .flat_map(|y| (0..chroma).map(move |uv| (y, uv)))
                 .collect()
         };
+        let eval_units = sse.first().map_or(units, Vec::len);
         let cost = |unit: usize, (y, uv): (usize, usize)| sse[y][unit].0 + sse[uv][unit].1;
         let mut sets: Vec<(usize, usize)> = Vec::new();
-        let mut unit_best = vec![u64::MAX; units];
+        let mut unit_best = vec![u64::MAX; eval_units];
         let mut best_total = u128::MAX;
         while sets.len() < max_sets {
-            let rate = cdef_rate(sets.len() + 1, units);
+            let rate = cdef_rate(sets.len() + 1, eval_units);
             let pick = pairs
                 .iter()
                 .filter(|pair| !sets.contains(pair))
@@ -1035,17 +1247,24 @@ impl Search<'_> {
             }
         }
         if sets.iter().all(|&(y, uv)| y == 0 && uv == 0) {
-            return Ok((best_total, FrameFilterParams::default(), Vec::new()));
+            return Ok((best_total, FrameFilterParams::default(), Vec::new(), None));
         }
-        let indices = (0..units)
-            .map(|unit| {
-                let best = sets
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|&(_, &set)| cost(unit, set));
-                Some(best.map_or(0, |(index, _)| index))
-            })
-            .collect();
+        let indices = if let Some(indices) = single_indices {
+            indices
+        } else if sets.len() == 1 {
+            vec![Some(0); units]
+        } else {
+            assert_eq!(eval_units, units);
+            (0..units)
+                .map(|unit| {
+                    let best = sets
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|&(_, &set)| cost(unit, set));
+                    Some(best.map_or(0, |(index, _)| index))
+                })
+                .collect()
+        };
         let strengths: Vec<CdefStrengthSet> = sets
             .iter()
             .map(|&(y, uv)| {
@@ -1064,7 +1283,9 @@ impl Search<'_> {
             cdef_on_skip: on_skip,
             ..FrameFilterParams::default()
         };
-        Ok((best_total, choice, indices))
+        let matching_kept = kept_frame
+            .and_then(|(applied, frame)| (strengths.as_slice() == [applied]).then_some(frame));
+        Ok((best_total, choice, indices, matching_kept))
     }
 
     /// `(luma, chroma)` SSE of one 64x64 CDEF unit.
@@ -1281,13 +1502,42 @@ pub(super) fn frame_preset_context(
 /// Whether `params` enables a filter that writes tile-level syntax or relies
 /// on per-unit skip masks collected during tile coding.
 fn needs_tile_replay(params: &FrameFilterParams) -> bool {
-    !params.cdef_strengths.is_empty()
+    params.cdef_strengths.len() > 1
         || params.ccso.iter().any(|plane| plane.ccso_planes)
         || params.lr_luma_unit_size.is_some()
         || params.lr_luma_wiener_ns.is_some()
         || params.lr_chroma_unit_size.is_some()
         || params.lr_chroma_wiener_ns.iter().any(Option::is_some)
         || params.gdf.is_some()
+}
+
+/// Conservative pre-tile check of whether any post-deblock tile-coded filter
+/// could be enabled by [`finish_frame`]. When `false`, pass 1 does not need
+/// to record superblock or transform decisions for replay.
+pub(crate) fn may_need_tile_replay(
+    seq: &SequenceHeader,
+    preset: &PresetParams,
+    context: PresetContext,
+    qindex: u32,
+) -> bool {
+    if qindex == 0 {
+        return false;
+    }
+    let Some(filter) = seq.filter else {
+        return false;
+    };
+    let fast_level = preset.fast_filter_search.at(context);
+    let skip_post_cdef = fast_level >= 3 && context.frame == FrameKind::Leaf;
+    let cdef = filter.enable_cdef
+        && preset.cdef_strengths > 1
+        && !(preset.fast_md.at(context) > 0 && skip_post_cdef);
+    let ccso = filter.enable_ccso && preset.ccso_candidates > 0 && !skip_post_cdef;
+    let lr_luma = !filter.lr_pc_wiener_disabled
+        || (!filter.lr_wiener_nonsep_disabled && preset.wiener_ns > 0);
+    let lr_chroma = !filter.lr_uv_wiener_nonsep_disabled && preset.wiener_ns > 0;
+    let lr = filter.enable_restoration && !skip_post_cdef && (lr_luma || lr_chroma);
+    let gdf = filter.enable_gdf && preset.gdf_candidates > 0 && !skip_post_cdef;
+    cdef || ccso || lr || gdf
 }
 
 /// Qindex-derived CDEF `(pri, sec)` candidate for `fast_filter_search` level 3.

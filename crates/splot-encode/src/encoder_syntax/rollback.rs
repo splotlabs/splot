@@ -145,6 +145,7 @@ pub(super) struct CdfJournal {
     stamps: Vec<u32>,
     epoch: u32,
     generation: u64,
+    recording: bool,
     #[cfg(debug_assertions)]
     snapshots: u32,
 }
@@ -158,22 +159,35 @@ impl CdfJournal {
             stamps: vec![0; cdfs.rows_span().1],
             epoch: 0,
             generation: 0,
+            recording: false,
             #[cfg(debug_assertions)]
             snapshots: 0,
         }
     }
 
+    /// Whether rollback snapshots are currently recording modified CDF rows.
+    #[inline]
+    pub(super) const fn is_recording(&self) -> bool {
+        self.recording
+    }
+
     /// The row of `key`, logged first.
     fn row<'a>(&mut self, cdfs: &'a mut TileCdfSubset, key: CdfRow) -> Result<&'a mut [u16]> {
-        let (base, _) = cdfs.rows_span();
+        let recording = self.recording;
+        let base = if recording { cdfs.rows_span().0 } else { 0 };
         let row = key.get(cdfs)?;
-        self.log(base, key, row);
+        if recording {
+            self.log(base, key, row);
+        }
         Ok(row)
     }
 
     /// Logs `row`, the row of `key` in the table at `base`, unless this epoch has.
     #[inline]
     pub(super) fn log(&mut self, base: usize, key: CdfRow, row: &[u16]) {
+        if !self.recording {
+            return;
+        }
         let slot = row.as_ptr().addr().wrapping_sub(base) / size_of::<u16>();
         if let Some(stamp) = self.stamps.get_mut(slot) {
             if *stamp == self.epoch {
@@ -190,6 +204,7 @@ impl CdfJournal {
         self.entries.clear();
         self.saved.clear();
         self.generation += 1;
+        self.recording = false;
         self.next_epoch();
     }
 
@@ -202,6 +217,7 @@ impl CdfJournal {
     }
 
     pub(super) fn mark(&mut self) -> usize {
+        self.recording = true;
         self.next_epoch();
         self.entries.len()
     }

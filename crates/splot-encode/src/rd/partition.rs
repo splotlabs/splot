@@ -318,7 +318,7 @@ impl Levels {
     }
 
     /// Minimum and maximum cell levels covered by a block at `origin` of log2 size `size`.
-    fn cell_bounds(&self, origin: (usize, usize), size: (u32, u32)) -> Option<(u8, u8)> {
+    pub(crate) fn cell_bounds(&self, origin: (usize, usize), size: (u32, u32)) -> Option<(u8, u8)> {
         let (cols, rows) = self.cell_range(origin, size)?;
         let mut range: Option<(u8, u8)> = None;
         for row in rows {
@@ -349,7 +349,7 @@ impl Levels {
 
     /// Whether a child block at `origin` of luma log2 size `(w, h)` stays at
     /// or above the open-loop depth floor of every 8x8 cell it covers.
-    fn allows_floor(&self, origin: (usize, usize), (w, h): (u32, u32)) -> bool {
+    pub(crate) fn allows_floor(&self, origin: (usize, usize), (w, h): (u32, u32)) -> bool {
         if self.floors.len() != self.cells.len() {
             return true;
         }

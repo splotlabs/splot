@@ -159,6 +159,21 @@ pub(crate) struct TransformDecision {
     pub(crate) levels: Vec<i32>,
 }
 
+impl TransformDecision {
+    pub(crate) fn from_into(
+        fill: impl FnOnce(&mut Vec<i32>) -> Result<(TxType, Ist, u8)>,
+    ) -> Result<Self> {
+        let mut levels = Vec::new();
+        let (tx_type, ist, cctx) = fill(&mut levels)?;
+        Ok(Self {
+            tx_type,
+            ist,
+            cctx,
+            levels,
+        })
+    }
+}
+
 /// Codes each transform block once the writer knows its prediction, because
 /// intra prediction reads the reconstruction of the blocks before it.
 ///
@@ -167,6 +182,19 @@ pub(crate) struct TransformDecision {
 /// another type, the writer codes the block again through [`Self::code`] with
 /// `DCT_DCT`; all-zero levels simply take `DCT_DCT`.
 pub(crate) trait ResidualCoder {
+    /// Whether this coder inspects the prediction buffer passed to [`Self::code`],
+    /// [`Self::code_luma`], and [`Self::code_chroma_pair`]. Replay coders can
+    /// return `false` to skip redundant workspace readbacks.
+    fn needs_prediction(&self) -> bool {
+        true
+    }
+
+    /// Whether this coder selects `DCT_DCT` directly without querying alternative
+    /// luma transform types when allowed.
+    fn prefers_dct_only(&self) -> bool {
+        false
+    }
+
     /// Codes `tx` with `tx.tx_type`, whose row-major prediction is
     /// `prediction`; `syntax` holds the CDF rows its coefficients will use.
     fn code(
@@ -175,6 +203,19 @@ pub(crate) trait ResidualCoder {
         tx: &TransformBlock,
         prediction: &[u16],
     ) -> Result<TransformDecision>;
+
+    /// Codes `tx` into `out`, returning `(tx_type, ist, cctx)`.
+    fn code_into(
+        &mut self,
+        syntax: &mut IntraTileSyntax,
+        tx: &TransformBlock,
+        prediction: &[u16],
+        out: &mut Vec<i32>,
+    ) -> Result<(TxType, Ist, u8)> {
+        let decision = self.code(syntax, tx, prediction)?;
+        *out = decision.levels;
+        Ok((decision.tx_type, decision.ist, decision.cctx))
+    }
 
     /// Codes luma block `tx` with one of `tx_types`, the types the block may
     /// code (`DCT_DCT` first); the default codes `tx.tx_type` through [`Self::code`].
@@ -186,6 +227,20 @@ pub(crate) trait ResidualCoder {
         _tx_types: &[TxType],
     ) -> Result<TransformDecision> {
         self.code(syntax, tx, prediction)
+    }
+
+    /// Codes luma block `tx` with one of `tx_types` into `out`, returning `(tx_type, ist, cctx)`.
+    fn code_luma_into(
+        &mut self,
+        syntax: &mut IntraTileSyntax,
+        tx: &TransformBlock,
+        prediction: &[u16],
+        tx_types: &[TxType],
+        out: &mut Vec<i32>,
+    ) -> Result<(TxType, Ist, u8)> {
+        let decision = self.code_luma(syntax, tx, prediction, tx_types)?;
+        *out = decision.levels;
+        Ok((decision.tx_type, decision.ist, decision.cctx))
     }
 
     /// Codes U block `u` and V block `v` of one position with their planned

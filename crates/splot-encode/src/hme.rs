@@ -98,6 +98,56 @@ impl<T: Copy + Default> Plane<T> {
             .then(|| &self.samples[py * self.stride + px..])
     }
 
+    /// Unpadded plane copied directly from a strided slice without redundant zero-initialization.
+    pub(crate) fn from_strided(src: &[T], src_stride: usize, width: usize, height: usize) -> Self {
+        Self::build_from_rows(width, height, 0, |y| &src[y * src_stride..][..width])
+    }
+
+    /// Builds a padded plane from per-row slices without zero-initializing the
+    /// backing buffer.
+    pub(crate) fn build_from_rows<'a>(
+        width: usize,
+        height: usize,
+        pad: usize,
+        mut row_at: impl FnMut(usize) -> &'a [T],
+    ) -> Self
+    where
+        T: 'a,
+    {
+        if width == 0 || height == 0 {
+            return Self::build(width, height, pad, |y, out| {
+                out.copy_from_slice(&row_at(y)[..width]);
+            });
+        }
+        let stride = width + 2 * pad;
+        let mut samples = Vec::with_capacity(stride * (height + 2 * pad));
+        let first = &row_at(0)[..width];
+        samples.resize(pad, first[0]);
+        samples.extend_from_slice(first);
+        samples.resize(stride, first[width - 1]);
+        for _ in 0..pad {
+            samples.extend_from_within(..stride);
+        }
+        for y in 1..height {
+            let row = &row_at(y)[..width];
+            let cur = samples.len();
+            samples.resize(cur + pad, row[0]);
+            samples.extend_from_slice(row);
+            samples.resize(cur + stride, row[width - 1]);
+        }
+        let last = (pad + height - 1) * stride;
+        for _ in 0..pad {
+            samples.extend_from_within(last..last + stride);
+        }
+        Self {
+            samples,
+            stride,
+            pad,
+            width,
+            height,
+        }
+    }
+
     /// The visible samples of row `y`.
     pub(crate) fn row(&self, y: usize) -> &[T] {
         &self.samples[(y + self.pad) * self.stride + self.pad..][..self.width]
@@ -199,6 +249,54 @@ impl Pyramid {
         }
     }
 
+    /// Builds half and quarter levels directly from `frame`'s luma without
+    /// constructing a padded full-resolution `Plane`.
+    pub(crate) fn from_source(frame: &SourceFrame) -> Self {
+        let size = frame.plane_sizes()[0];
+        let (width, height) = (size.width(), size.height());
+        let luma = &frame.planes()[0];
+        let shift = frame.bit_depth().bits() - 8;
+        let full_w = width.div_ceil(SB) * SB;
+        let full_h = height.div_ceil(SB) * SB;
+        let half = Plane::build(full_w / 2, full_h / 2, PAD / 2, |y, out| {
+            let r0 = &luma[(2 * y).min(height - 1) * width..][..width];
+            let r1 = &luma[(2 * y + 1).min(height - 1) * width..][..width];
+            let pairs = (width / 2).min(out.len());
+            if shift == 0 {
+                for x in 0..pairs {
+                    let i = 2 * x;
+                    out[x] = ((r0[i] + r0[i + 1] + r1[i] + r1[i + 1] + 2) >> 2) as u8;
+                }
+            } else {
+                for x in 0..pairs {
+                    let i = 2 * x;
+                    let sum = ((r0[i] >> shift)
+                        + (r0[i + 1] >> shift)
+                        + (r1[i] >> shift)
+                        + (r1[i + 1] >> shift)
+                        + 2)
+                        >> 2;
+                    out[x] = sum as u8;
+                }
+            }
+            for x in pairs..out.len() {
+                let x0 = (2 * x).min(width - 1);
+                let x1 = (2 * x + 1).min(width - 1);
+                let sum = ((r0[x0] >> shift)
+                    + (r0[x1] >> shift)
+                    + (r1[x0] >> shift)
+                    + (r1[x1] >> shift)
+                    + 2)
+                    >> 2;
+                out[x] = sum as u8;
+            }
+        });
+        let quarter = half.halved();
+        Self {
+            levels: [half, quarter],
+        }
+    }
+
     /// Level `level`: `1` half, `2` quarter per side. The pyramid holds no
     /// full level, so `0` clamps to half and larger values to quarter.
     pub(crate) fn level(&self, level: usize) -> &Plane {
@@ -270,15 +368,44 @@ pub(crate) fn search(
     ranges: Ranges,
     pool: Option<&WorkerPool>,
 ) -> FrameMotion {
-    let (sb_cols, sb_rows) = (current.0.width / SB, current.0.height / SB);
+    search_impl(current, reference, distance, ranges, false, pool)
+}
+
+/// Fast-preset [`search`] that shrinks coarse/half radii and probes only the
+/// inherited centre at full resolution.
+pub(crate) fn search_fast(
+    current: Levels<'_>,
+    reference: Levels<'_>,
+    distance: u64,
+    ranges: Ranges,
+    pool: Option<&WorkerPool>,
+) -> FrameMotion {
+    search_impl(current, reference, distance, ranges, true, pool)
+}
+
+fn search_impl(
+    current: Levels<'_>,
+    reference: Levels<'_>,
+    distance: u64,
+    ranges: Ranges,
+    fast: bool,
+    pool: Option<&WorkerPool>,
+) -> FrameMotion {
+    let (sb_cols, sb_rows) = if fast {
+        let half = current.1.level(1);
+        (half.width / (SB / 2), half.height / (SB / 2))
+    } else {
+        (current.0.width / SB, current.0.height / SB)
+    };
     let scale = distance.clamp(1, MAX_DISTANCE_SCALE) as i16;
+    let coarse = ranges.coarse.saturating_mul(scale);
     let ranges = Ranges {
-        coarse: ranges.coarse.saturating_mul(scale),
+        coarse: if fast { coarse.min(2) } else { coarse },
         ..ranges
     };
     let row = |sy: usize| -> Vec<Tree> {
         (0..sb_cols)
-            .map(|sx| search_superblock(current, reference, (sx, sy), ranges))
+            .map(|sx| search_superblock(current, reference, (sx, sy), ranges, fast))
             .collect()
     };
     let rows: Vec<Vec<Tree>> = match pool {
@@ -306,6 +433,7 @@ fn search_superblock(
     reference: Levels<'_>,
     (sx, sy): (usize, usize),
     ranges: Ranges,
+    fast: bool,
 ) -> Tree {
     let level = |level: usize, windows: &[([i32; 2], i32)]| {
         let mut tree = [Motion::NONE; 85];
@@ -322,9 +450,45 @@ fn search_superblock(
     };
     let doubled = |motion: Motion| motion.mv.map(|v| 2 * i32::from(v));
     let coarse = i32::from(ranges.coarse);
-    let quarter = level(2, &[([0, 0], 0), ([0, 0], coarse)])[OFFSETS[1]];
+    let quarter = if fast {
+        level(2, &[([0, 0], coarse)])[OFFSETS[1]]
+    } else {
+        level(2, &[([0, 0], 0), ([0, 0], coarse)])[OFFSETS[1]]
+    };
     let centre = doubled(quarter);
-    let half = level(1, &[(centre, 0), (centre, i32::from(REFINE))])[OFFSETS[2]];
+    let refine = i32::from(if fast { 1 } else { REFINE });
+    let half_tree = if fast {
+        level(1, &[(centre, refine)])
+    } else {
+        level(1, &[(centre, 0), (centre, refine)])
+    };
+    if fast {
+        let scale = |m: Motion| Motion {
+            mv: m.mv.map(|v| v.saturating_mul(2)),
+            sad: m.sad.saturating_mul(4),
+        };
+        let mut tree = [Motion::NONE; 85];
+        for (i, &m) in half_tree[0..16].iter().enumerate() {
+            let parent = scale(m);
+            let child = Motion {
+                mv: parent.mv,
+                sad: m.sad,
+            };
+            tree[OFFSETS[1] + i] = parent;
+            let (hx, hy) = (i % 4, i / 4);
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    tree[(2 * hy + dy) * 8 + (2 * hx + dx)] = child;
+                }
+            }
+        }
+        for (i, &m) in half_tree[OFFSETS[1]..OFFSETS[1] + 4].iter().enumerate() {
+            tree[OFFSETS[2] + i] = scale(m);
+        }
+        tree[OFFSETS[3]] = scale(half_tree[OFFSETS[2]]);
+        return tree;
+    }
+    let half = half_tree[OFFSETS[2]];
     let centre = doubled(half);
     let samples = ((SB / 2) * (SB / 2)) as u32;
     let still = centre.iter().all(|v| v.abs() <= i32::from(STILL_MV));
