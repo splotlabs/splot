@@ -555,6 +555,13 @@ impl CoeffLevels {
             [(log2_h as usize).saturating_sub(2).min(3)][class]
     }
 
+    /// The `(width, height)` extent of this grid in adjusted coordinates.
+    #[must_use]
+    #[inline]
+    pub(crate) const fn extent(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+
     /// Stores `Level[row][col]`.
     ///
     /// # Errors

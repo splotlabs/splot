@@ -45,7 +45,7 @@ impl IntraTileSyntax {
         let tx_size_ctx = txb_skip_tx_size_ctx(tx_size);
         let tx_class = tx_class_index(grid.class);
         let has_tcq = grid.tcq_state().is_some();
-        if !has_tcq && !grid.hidden {
+        if !has_tcq && !grid.hidden && !levels.is_empty() && (width, height) == grid.extent() {
             return if !self.is_recording_journal() {
                 self.code_coeff_levels_fast::<E, true>(
                     tx,

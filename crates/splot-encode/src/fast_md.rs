@@ -416,10 +416,9 @@ fn write_fast_node<S: crate::symbol_encoder::SymbolSink>(
         && let Ok((nw, nh)) = node.dimensions()
         && nw == nh
     {
-        let max_log2 = u32::from(state.inputs.preset.max_block_log2);
-        let min_log2 = u32::from(state.inputs.preset.min_block_log2.at(state.inputs.context));
-        if nw.ilog2() <= max_log2
-            && nw.ilog2() >= min_log2
+        let min_l2 = u32::from(state.inputs.preset.min_block_log2.at(state.inputs.context));
+        let max_l2 = u32::from(state.inputs.preset.max_block_log2);
+        if (min_l2..=max_l2).contains(&nw.ilog2())
             && walk.syntax.partition_options(node)?.allows(Partition::None)
             && codable_children(walk.syntax, node, Partition::None)?
             && state
@@ -833,7 +832,6 @@ fn choose_inter_leaf(
                 } else {
                     eval_single_mv_sad(syntax, 0, snapped, false)?.0
                 };
-                let prev = best;
                 consider(
                     &mut best,
                     score,
@@ -842,50 +840,6 @@ fn choose_inter_leaf(
                     LeafChoice::inter(InterPrediction::Single(new_modes)),
                     Some((0, snapped)),
                 );
-                if use_sad && let Some((prev_cost, prev_dist, _, _, Some((p_rf, p_mv)))) = prev {
-                    let new_cost = score.saturating_add(
-                        cand_rate_scale * (motion.bits_cost(Bits::whole(4)) + mvd_sad),
-                    );
-                    let hi = prev_cost.max(new_cost);
-                    let lo = prev_cost.min(new_cost);
-                    if hi.saturating_sub(lo) * 5 <= hi {
-                        let prev_satd = match motion.integer_satd(p_rf, rect, p_mv) {
-                            Some(s) => s,
-                            None => motion.prediction_satd(
-                                syntax,
-                                &[(p_rf, p_mv)],
-                                eval_filter,
-                                rect,
-                            )?,
-                        };
-                        let new_satd = match motion.integer_satd(0, rect, snapped) {
-                            Some(s) => s,
-                            None => motion.prediction_satd(
-                                syntax,
-                                &[(0, snapped)],
-                                eval_filter,
-                                rect,
-                            )?,
-                        };
-                        let prev_total = prev_satd.saturating_add(
-                            prev_cost.saturating_sub(prev_dist) / cand_rate_scale * rate_scale,
-                        );
-                        let new_total = new_satd.saturating_add(
-                            rate_scale * (motion.bits_cost(Bits::whole(4)) + mvd_sad),
-                        );
-                        if new_total < prev_total {
-                            best = Some((
-                                new_cost,
-                                score,
-                                4,
-                                LeafChoice::inter(InterPrediction::Single(new_modes)),
-                                Some((0, snapped)),
-                            ));
-                        } else {
-                            best = prev;
-                        }
-                    }
-                }
             }
         }
     }
@@ -1000,25 +954,6 @@ fn choose_inter_leaf(
         && bru_ref != Some(0)
         && bru_ref != Some(1)
         && syntax.compound_allowed(leaf);
-
-    if use_sad
-        && let Some((cost, dist, bits, choice, Some((rf, mv)))) = best
-        && ((can_intra && (dist << 1) > area.saturating_mul(6))
-            || (has_compound && (dist << 1) > area.saturating_mul(2)))
-    {
-        let satd = match motion.integer_satd(rf, rect, mv) {
-            Some(s) => s,
-            None => motion.prediction_satd(syntax, &[(rf, mv)], eval_filter, rect)?,
-        };
-        let extra = cost.saturating_sub(dist) / cand_rate_scale * rate_scale;
-        best = Some((
-            satd.saturating_add(extra),
-            satd,
-            bits,
-            choice,
-            Some((rf, mv)),
-        ));
-    }
 
     if has_compound
         && best.is_some_and(|(_, dist, ..)| {
@@ -1212,7 +1147,8 @@ fn choose_intra_leaf(
             rect,
             |[row, col]| vectors.valid(MotionVector { row, col }),
             inputs.preset.intrabc_small,
-        ) && (sse == 0 || (sse <= area * 8 && sse.saturating_mul(32) < best_satd * best_satd))
+        ) && (sse == 0
+            || (sse <= area * 8 && sse.saturating_mul(32) < best_satd.saturating_mul(best_satd)))
         {
             let bv = MotionVector { row, col };
             let drl = syntax
@@ -1509,12 +1445,21 @@ fn best_chroma_mode(
         candidates[len] = ChromaMode::CflDerived;
         len += 1;
     }
+    let mut luma_ready = leaf.chroma_part_luma().is_some();
     let mut best = (u64::MAX, ChromaMode::Intra(IntraMode::Dc));
     for &uv_mode in &candidates[..len] {
         let modes = IntraModes { uv_mode, ..base };
         let Ok(blocks) = syntax.plan_leaf(leaf, modes) else {
             continue;
         };
+        if uv_mode == ChromaMode::CflDerived && !luma_ready {
+            for (index, tx) in blocks.iter().enumerate() {
+                if tx.plane == 0 {
+                    syntax.predict_into(index, samples)?;
+                }
+            }
+            luma_ready = true;
+        }
         let mut satd = 0u64;
         for (index, tx) in blocks.iter().enumerate() {
             if tx.plane > 0 {

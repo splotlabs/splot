@@ -1141,6 +1141,9 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             blocks,
         )?;
         let skip = if self.syntax.leaf_segment_skip() {
+            for v in &mut self.scratch.levels {
+                v.clear();
+            }
             true
         } else {
             self.code_inter_residual_in(leaf, blocks, coder)?
