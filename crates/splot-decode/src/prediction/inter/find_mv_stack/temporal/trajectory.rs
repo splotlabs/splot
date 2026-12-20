@@ -29,17 +29,21 @@ fms_structs! {
     pub(super) struct PackedTrajectoryMv { row: i16, col: i16 }
     #[derive(Clone, Debug, Default, Eq, PartialEq)]
     pub(super) struct TrajectoryState {
-        pub(super) cells: Vec<PerReference<PackedTrajectoryMv>>, pub(super) scratch: OwnedTrajectoryScratch, geometry: BandGeometry,
+        pub(super) cells: Vec<PerReference<PackedTrajectoryMv>>,
+        pub(super) scratch: OwnedTrajectoryScratch, geometry: BandGeometry,
     }
     pub(super) struct TrajectoryBand['a] {
-        fields: &'a mut [PerReference<PackedTrajectoryMv>], positions: &'a mut [PerReference<TrajectorySlot>],
-        crowded: &'a mut Vec<[TrajectorySlot; 3]>, epoch: u8, pub(super) geometry: BandGeometry,
+        fields: &'a mut [PerReference<PackedTrajectoryMv>],
+        positions: &'a mut [PerReference<TrajectorySlot>], crowded: &'a mut Vec<[TrajectorySlot; 3]>,
+        epoch: u8, pub(super) geometry: BandGeometry,
     }
     pub(super) struct TrajectoryGrids['a] {
-        fields: core::slice::ChunksMut<'a, PerReference<PackedTrajectoryMv>>, band_rows: usize, next_row: usize, frame: BandGeometry,
+        fields: core::slice::ChunksMut<'a, PerReference<PackedTrajectoryMv>>,
+        band_rows: usize, next_row: usize, frame: BandGeometry,
     }
     pub(super) struct OwnedTrajectoryBand['s] {
-        fields: Vec<PerReference<PackedTrajectoryMv>>, scratch: &'s mut OwnedTrajectoryScratch, geometry: BandGeometry,
+        fields: Vec<PerReference<PackedTrajectoryMv>>,
+        scratch: &'s mut OwnedTrajectoryScratch, geometry: BandGeometry,
     }
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub(super) struct BandGeometry {
@@ -82,8 +86,9 @@ impl TrajectorySlot {
         pub(super) fn from_lane(lane: i32) -> Self => Self(lane as u32);
         fn new(phase: usize, cell: usize) -> Self => Self((phase << Self::PHASE_SHIFT | cell) as u32);
         /// Adds or removes the epoch. Without its own epoch a slot has a phase above `CROWDED`.
-        fn in_epoch(self, epoch: u8) -> Self => Self(self.0 ^ u32::from(epoch) << (Self::PHASE_SHIFT + 2));
-        fn phase(self) -> usize => (self.0 >> Self::PHASE_SHIFT) as usize;
+        pub(super) fn in_epoch(self, epoch: u8) -> Self => Self(self.0 ^ u32::from(epoch) << (Self::PHASE_SHIFT + 2));
+        pub(super) fn phase(self) -> usize => (self.0 >> Self::PHASE_SHIFT) as usize;
+        pub(super) fn is_live(self) -> bool => self.phase() <= Self::CROWDED;
         fn cell(self) -> usize => self.0 as usize & ((1 << Self::PHASE_SHIFT) - 1);
     }
 }
@@ -141,13 +146,11 @@ impl TrajectoryState {
         pub(super) fn reset(&mut self, mi_dims: (usize, usize), reference_count: usize, step: usize, unit_size8: usize) -> Option<()> => {
             let (width8, height8) = (mi_dims.1.div_ceil(2), mi_dims.0.div_ceil(2));
             self.geometry = BandGeometry::new((width8, height8), 0..height8, reference_count, step, unit_size8)?;
-            self.cells.clear();
-            self.cells.resize(self.geometry.cells, Default::default());
-            Some(())
+            reset_fields(&mut self.cells, self.geometry.cells)
         };
         pub(super) fn grids(&mut self, band_rows: usize) -> Option<(TrajectoryGrids<'_>, &mut OwnedTrajectoryScratch)> => {
-            let stride = band_rows.checked_mul(self.geometry.width8)?;
-            (band_rows != 0).then_some((TrajectoryGrids { fields: self.cells.chunks_mut(stride.max(1)), band_rows, next_row: 0, frame: self.geometry }, &mut self.scratch))
+            let stride = band_rows.checked_mul(self.geometry.width8)?.max(1);
+            (band_rows != 0).then(|| (TrajectoryGrids { fields: self.cells[..self.geometry.cells].chunks_mut(stride), band_rows, next_row: 0, frame: self.geometry }, &mut self.scratch))
         };
     }
 
@@ -161,7 +164,7 @@ impl TrajectoryState {
     ) {
         let index = temporal_grid_index(self.geometry.width8, self.geometry.height8, y8, x8);
         if reference < self.geometry.reference_count
-            && let Some(slots) = index.and_then(|index| self.cells.get_mut(index))
+            && let Some(slots) = index.and_then(|idx| self.cells.get_mut(idx))
         {
             slots[reference] = PackedTrajectoryMv::pack_mv(mv);
         }
@@ -169,26 +172,28 @@ impl TrajectoryState {
 
     #[cfg(test)]
     pub(super) fn from_fields(fields: &[TrajectoryMotionField]) -> Self {
-        let (width8, height8) = fields
-            .first()
-            .map_or((0, 0), |field| (field.width8, field.height8));
-        let mut state =
-            Self::new((height8 * 2, width8 * 2), fields.len(), 1, 1).unwrap_or_default();
-        for (reference, field) in fields.iter().enumerate() {
-            for (slots, &cell) in state.cells.iter_mut().zip(&field.cells) {
-                slots[reference] = cell;
+        let (w8, h8) = fields.first().map_or((0, 0), |f| (f.width8, f.height8));
+        let mut s = Self::new((h8 * 2, w8 * 2), fields.len(), 1, 1).unwrap_or_default();
+        for (r, f) in fields.iter().enumerate() {
+            for (slots, &c) in s.cells.iter_mut().zip(&f.cells) {
+                slots[r] = c;
             }
         }
-        state
+        s
     }
 
     #[cfg(test)]
     pub(super) fn into_fields(self) -> Vec<TrajectoryMotionField> {
         (0..self.geometry.reference_count)
-            .map(|reference| TrajectoryMotionField {
+            .map(|r| TrajectoryMotionField {
                 width8: self.geometry.width8,
                 height8: self.geometry.height8,
-                cells: self.cells.iter().map(|slots| slots[reference]).collect(),
+                cells: self
+                    .cells
+                    .iter()
+                    .take(self.geometry.cells)
+                    .map(|s| s[r])
+                    .collect(),
             })
             .collect()
     }
@@ -200,8 +205,7 @@ impl TrajectoryState {
         if fresh {
             scratch.reset(cells)?;
         }
-        let fields = grids.fields.next().unwrap_or_default();
-        Some(scratch.band(fields, grids.frame))
+        Some(scratch.band(grids.fields.next().unwrap_or_default(), grids.frame))
     }
 }
 
@@ -243,8 +247,8 @@ impl OwnedTrajectoryScratch {
             Some(())
         };
         fn band['s](&'s mut self, fields: &'s mut [PerReference<PackedTrajectoryMv>], geometry: BandGeometry) -> TrajectoryBand<'s> => {
-            let cells = geometry.cells.min(self.positions.len());
-            TrajectoryBand { fields, positions: &mut self.positions[..cells], crowded: &mut self.crowded, epoch: self.epoch, geometry }
+            let cells = geometry.cells.min(self.positions.len()).min(fields.len());
+            TrajectoryBand { fields: &mut fields[..cells], positions: &mut self.positions[..cells], crowded: &mut self.crowded, epoch: self.epoch, geometry }
         };
     }
 
@@ -338,10 +342,8 @@ impl<'s> OwnedTrajectoryBand<'s> {
             let alloc = || crate::DecodeError::from(splot_recon::ReconError::WorkspaceAllocationFailed { plane: splot_recon::PlaneId::Y, context: "inter temporal trajectory band" });
             let geometry = BandGeometry::new((width8, height8), row_base..row_base + row_count, reference_count, step, unit_size8)
                 .ok_or(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
-            let mut fields = fields.map(|mut f| core::mem::take(&mut f.cells)).unwrap_or_default();
-            fields.clear();
-            fields.try_reserve_exact(geometry.cells).map_err(|_| alloc())?;
-            fields.resize(geometry.cells, Default::default());
+            let mut fields = fields.map(|f| f.cells).unwrap_or_default();
+            reset_fields(&mut fields, geometry.cells).ok_or_else(alloc)?;
             scratch.reset(geometry.cells).ok_or_else(alloc)?;
             Ok(Self { fields, scratch, geometry })
         };
@@ -359,14 +361,18 @@ impl TrajectoryBand<'_> {
         };
 
         #[inline(always)]
+        fn record_slot(crowded: &mut Vec<[TrajectorySlot; 3]>, held: &mut TrajectorySlot, at: TrajectorySlot, epoch: u8) => {
+            let phase = held.in_epoch(epoch).phase();
+            if phase > TrajectorySlot::CROWDED || phase == at.phase() { *held = at.in_epoch(epoch); } else { Self::crowd(crowded, held, at, epoch); }
+        };
+
+        #[inline(always)]
         fn record(&mut self, reference: usize, position: usize, at: TrajectorySlot) => {
-            let Some(slots) = self.positions.get_mut(position) else { return; };
-            let held = &mut slots[reference % REFERENCE_SLOTS];
-            let phase = held.in_epoch(self.epoch).phase();
-            if phase > TrajectorySlot::CROWDED || phase == at.phase() { *held = at.in_epoch(self.epoch); } else { Self::crowd(self.crowded, held, at, self.epoch); }
+            if let Some(slots) = self.positions.get_mut(position) { Self::record_slot(self.crowded, &mut slots[reference & 7], at, self.epoch); }
         };
 
         #[cold]
+        #[inline(never)]
         fn crowd(crowded: &mut Vec<[TrajectorySlot; 3]>, held: &mut TrajectorySlot, at: TrajectorySlot, epoch: u8) => {
             let old = held.in_epoch(epoch);
             if old.phase() != TrajectorySlot::CROWDED {
@@ -393,6 +399,7 @@ impl TrajectoryBand<'_> {
         };
 
         #[cold]
+        #[inline(never)]
         fn extend_crowded(&mut self, from: usize, to: usize, held: TrajectorySlot, column: Option<usize>, delta: MotionVector) => {
             for at in self.crowded.get(held.cell()).copied().unwrap_or_default() {
                 if at.phase() < TrajectorySlot::CROWDED { self.extend(from, to, at, column, || delta); }
@@ -401,30 +408,39 @@ impl TrajectoryBand<'_> {
 
         #[inline(always)]
         fn extend(&mut self, from: usize, to: usize, at: TrajectorySlot, column: Option<usize>, delta: impl Fn() -> MotionVector) => {
-            let Some(fields) = self.fields.get_mut(at.cell()) else { return; };
-            if fields[to % REFERENCE_SLOTS].unpack().is_some() { return; }
-            let Some(mv) = fields[from % REFERENCE_SLOTS].unpack() else { return; };
-            if column.is_some_and(|x8| !self.geometry.near(x8, self.geometry.position(at.cell()).1)) { return; }
+            let cell_idx = at.cell();
+            let Some(fields) = self.fields.get_mut(cell_idx) else { return; };
+            if fields[to & 7].unpack().is_some() { return; }
+            let Some(mv) = fields[from & 7].unpack() else { return; };
+            if column.is_some_and(|x8| !self.geometry.near(x8, self.geometry.position(cell_idx).1)) { return; }
             let delta = delta();
             let mv = MotionVector { row: mv.row + delta.row, col: mv.col + delta.col };
-            let (packed, reached) = if (mv.row + 63).cast_unsigned() < 127 && (mv.col + 63).cast_unsigned() < 127 {
-                (PackedTrajectoryMv { row: mv.row as i16, col: mv.col as i16 }, Some(at.cell()))
+            if (mv.row + 63).cast_unsigned() < 127 && (mv.col + 63).cast_unsigned() < 127 {
+                fields[to & 7] = PackedTrajectoryMv { row: mv.row as i16, col: mv.col as i16 };
+                self.record(to, cell_idx, at);
             } else {
                 let packed = PackedTrajectoryMv::pack_mv(mv);
-                (packed, packed.unpack().and_then(|mv| self.geometry.reached(self.geometry.position(at.cell()), mv)))
-            };
-            fields[to % REFERENCE_SLOTS] = packed;
-            if let Some(position) = reached { self.record(to, position, at); }
+                fields[to & 7] = packed;
+                if let Some(position) = packed.unpack().and_then(|mv| self.geometry.reached(self.geometry.position(cell_idx), mv)) {
+                    self.record(to, position, at);
+                }
+            }
         };
 
         /// Starts the trajectory `at` at `position` in `source`, and at `end_position` in `end`.
         #[inline(always)]
-        pub(super) fn observe_projection_at(&mut self, source: usize, end: usize, position: usize, at: TrajectorySlot, [source_mv, end_mv]: [PackedTrajectoryMv; 2], end_position: Option<usize>) => {
+        pub(super) fn observe_projection_at[const SAME_CELL: bool](&mut self, source: usize, end: usize, position: usize, at: TrajectorySlot, [source_mv, end_mv]: [PackedTrajectoryMv; 2], end_position: Option<usize>) => {
             let Some(fields) = self.fields.get_mut(at.cell()) else { return; };
-            fields[source % REFERENCE_SLOTS] = source_mv;
-            fields[end % REFERENCE_SLOTS] = end_mv;
-            self.record(source, position, at);
-            if let Some(position) = end_position { self.record(end, position, at); }
+            (fields[source & 7], fields[end & 7]) = (source_mv, end_mv);
+            if SAME_CELL {
+                if let Some(slots) = self.positions.get_mut(position) {
+                    Self::record_slot(self.crowded, &mut slots[source & 7], at, self.epoch);
+                    if end_position.is_some() { Self::record_slot(self.crowded, &mut slots[end & 7], at, self.epoch); }
+                }
+            } else {
+                self.record(source, position, at);
+                if let Some(position) = end_position { self.record(end, position, at); }
+            }
         };
     }
 
@@ -454,18 +470,25 @@ impl TrajectoryBand<'_> {
             let reached = geometry.sampled_position((y8, x8), mv).filter(|&at| allowed(at)).and_then(|at| geometry.index(at.0, at.1));
             let at = geometry.index(pos.0, pos.1).map_or(TrajectorySlot::STALE, |cell| TrajectorySlot::new(pos.1 / geometry.unit_size8 % 3, cell));
             let mvs = [MotionVector { row: -proj.row, col: -proj.col }, super::project_tmvp_mv(mv, ro - num, ro)].map(PackedTrajectoryMv::pack_mv);
-            self.observe_projection_at(source, end.unwrap_or(SPARE_REFERENCE), self.row_cell(y8, x8), at, mvs, reached);
+            self.observe_projection_at::<false>(source, end.unwrap_or(SPARE_REFERENCE), self.row_cell(y8, x8), at, mvs, reached);
         };
     }
 }
 
-fms_fns! {
-    fn average(value: i32, count: i32) -> i32 => match count {
+fn reset_fields(cells: &mut Vec<PerReference<PackedTrajectoryMv>>, n: usize) -> Option<()> {
+    cells.clear();
+    cells.try_reserve_exact(n).ok()?;
+    cells.resize(n, Default::default());
+    Some(())
+}
+
+fn average(value: i32, count: i32) -> i32 {
+    match count {
         1 => value,
         2 => round2_signed_i32(value, 1),
         3 => round2_signed_i32(value * 85, 8),
         _ => round2_signed_i32(value, 2),
-    };
+    }
 }
 
 #[cfg(test)]
@@ -501,7 +524,7 @@ mod tests {
             let mut s5 = TrajectoryState::new((2, 2), 1, 1, 8).unwrap();
             let mut b5 = s5.whole_band().unwrap();
             let cells = b5.geometry.cells;
-            b5.observe_projection_at(0, SPARE_REFERENCE, 0, TrajectorySlot::new(0, cells), [PackedTrajectoryMv::INVALID; 2], None);
+            b5.observe_projection_at::<false>(0, SPARE_REFERENCE, 0, TrajectorySlot::new(0, cells), [PackedTrajectoryMv::INVALID; 2], None);
             assert_eq!(s5.scratch.trajectories_at(0, 0, 1), [None; 3]);
 
             let mut s6 = TrajectoryState::new((2, 2), 1, 1, 8).unwrap();

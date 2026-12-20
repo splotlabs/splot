@@ -228,6 +228,9 @@ impl<const LISTS: usize> CandidateStack<LISTS> {
     /// Index of the first candidate equal to `mvs`; the length when there is none or the pruning budget is spent.
     #[inline]
     fn find(&mut self, mvs: &[MotionVector; LISTS]) -> usize {
+        if self.len == 0 {
+            return 0;
+        }
         if self.prune_count >= MAX_PR_NUM {
             return self.len;
         }

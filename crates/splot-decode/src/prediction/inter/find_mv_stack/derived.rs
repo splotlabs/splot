@@ -51,34 +51,35 @@ pub(super) fn derived_singles(
     if ref_frame0 == TIP_REF_FRAME {
         return tip_base_mvs(scan);
     }
-    let mut derived = DerivedStack::new();
-    let mut derive = |ref_frame: i8, mv: MotionVector| {
-        if derived.entries.len() == MAX_DR_STACK_SIZE {
-            return;
-        }
-        let (row8, col8) = (block.mi_row >> 1, block.mi_col >> 1);
-        let projected = temporal
-            .and_then(|t| t.derive_spatial_mv(ref_frame0, ref_frame, mv, row8, col8))
-            .or_else(|| order_hints?.derive_spatial_mv(ref_frame0, ref_frame, mv));
-        if let Some(mv) = projected {
-            derived.push([mv]);
-        }
-    };
+    let (mut derived, row8, col8) = (DerivedStack::new(), block.mi_row >> 1, block.mi_col >> 1);
+    let derive =
+        |derived: &mut DerivedStack<[MotionVector; 1]>, ref_frame: i8, mv: MotionVector| {
+            if derived.entries.len() < MAX_DR_STACK_SIZE
+                && let Some(mv) = temporal
+                    .and_then(|t| t.derive_spatial_mv(ref_frame0, ref_frame, mv, row8, col8))
+                    .or_else(|| order_hints?.derive_spatial_mv(ref_frame0, ref_frame, mv))
+            {
+                derived.push([mv]);
+            }
+        };
     for (index, leaf, at) in scan.found() {
+        if derived.entries.len() == MAX_DR_STACK_SIZE {
+            break;
+        }
         let refs = [Some(leaf.flags.ref_frame0()), leaf.flags.ref_frame1()];
         if refs == [Some(TIP_REF_FRAME), None] {
             let tip_refs = temporal.and_then(|t| t.tip_references());
             if let (Some(tip), Some(mvs)) = (tip_refs, scan.tip_mvs(index)) {
                 for (ref_frame, mv) in [tip.past_ref, tip.future_ref].into_iter().zip(mvs) {
                     if ref_frame != ref_frame0 {
-                        derive(ref_frame, mv);
+                        derive(&mut derived, ref_frame, mv);
                     }
                 }
             }
         }
         for (list, ref_frame) in refs.into_iter().flatten().enumerate() {
             if ref_frame >= 0 && ref_frame != TIP_REF_FRAME && ref_frame != ref_frame0 {
-                derive(ref_frame, scan.grid.sub_mv(leaf, list, at));
+                derive(&mut derived, ref_frame, scan.grid.sub_mv(leaf, list, at));
             }
         }
     }
@@ -89,6 +90,9 @@ pub(super) fn derived_singles(
 fn tip_base_mvs(scan: &SpatialScan<'_>) -> FixedStack<[MotionVector; 1], MAX_DR_STACK_SIZE> {
     let mut derived = DerivedStack::new();
     for (_, leaf, at) in scan.found() {
+        if derived.entries.len() == MAX_DR_STACK_SIZE {
+            break;
+        }
         let refs = [leaf.flags.list_ref_frame(0), leaf.flags.list_ref_frame(1)];
         let mvs = scan.grid.sub_mvs(leaf, at);
         if let Some(mv) = scan.temporal.and_then(|t| t.derive_tip_base_mv(refs, mvs)) {
@@ -110,6 +114,9 @@ pub(super) fn derived_pairs(
     };
     let targets = [block.ref_frame0, ref_frame1];
     for (_, leaf, at) in scan.found() {
+        if derived.entries.len() == MAX_DR_STACK_SIZE {
+            break;
+        }
         let flags = leaf.flags;
         let refs = [Some(flags.ref_frame0()), flags.ref_frame1()];
         if !flags.is_inter() || refs[0] == Some(TIP_REF_FRAME) || refs == targets.map(Some) {

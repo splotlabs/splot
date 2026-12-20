@@ -63,7 +63,7 @@ pub(super) enum TrajectoryView<'a> {
     Band(&'a OwnedTrajectoryFields),
 }
 
-fn recycle_fields(
+pub(super) fn recycle_fields(
     buffers: Option<&DecodeBuffers>,
     spare: &mut Option<OwnedTrajectoryFields>,
     mut fields: OwnedTrajectoryFields,
@@ -243,7 +243,7 @@ impl BandTrajectoriesGuard<'_> {
 
 impl Drop for BandTrajectoriesGuard<'_> {
     fn drop(&mut self) {
-        let Some(mut t) = self.trajectories.take() else {
+        let Some(t) = self.trajectories.take() else {
             return;
         };
         if let Some(shared) = &self.context.buffers {
@@ -254,11 +254,15 @@ impl Drop for BandTrajectoriesGuard<'_> {
             .as_ref()
             .and_then(|b| b.bands.get(self.band))
         {
-            t.clear();
-            slot.spare
-                .lock()
-                .get_or_insert_with(Default::default)
-                .spare_trajectories = Some(t);
+            recycle_fields(
+                None,
+                &mut slot
+                    .spare
+                    .lock()
+                    .get_or_insert_with(Default::default)
+                    .spare_trajectories,
+                t,
+            );
         }
     }
 }

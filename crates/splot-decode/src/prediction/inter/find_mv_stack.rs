@@ -200,18 +200,9 @@ pub fn find_mode_ctx_with_tip(
     tip_ref_pair: Option<(i8, i8)>,
 ) -> ModeContext {
     let neighbours = block_neighbour_ctx(grid, block);
-    mode_ctx_from_neighbours(grid, block, tip_ref_pair, &neighbours)
-}
-
-pub(crate) fn mode_ctx_from_neighbours(
-    grid: &NeighbourMvGrid,
-    block: &MvBlockContext,
-    tip_ref_pair: Option<(i8, i8)>,
-    neighbours: &BlockNeighbourContext,
-) -> ModeContext {
     ModeContext {
-        new_mv_context: new_mv_ctx_from_neighbours(block, tip_ref_pair, neighbours),
-        ..warp_ctx_from_neighbours(grid, block, neighbours)
+        new_mv_context: new_mv_ctx_from_neighbours(block, tip_ref_pair, &neighbours),
+        ..warp_ctx_from_neighbours(grid, block, &neighbours)
     }
 }
 
@@ -546,13 +537,18 @@ pub fn warp_predicted_mv(params: [i32; 6], block: &MvBlockContext, precision: u8
     let y = block.mi_row as i32 * 4 + (block.bh4 as i32 * 4) / 2 - 1;
     let (row, col) = projected_warp_mv(params, x, y);
     let (shift, scale) = if precision == super::read_mv::MV_PRECISION_EIGHTH_PEL {
-        (WARPEDMODEL_PREC_BITS - 3, 1)
+        (WARPEDMODEL_PREC_BITS - 3, 1i64)
     } else {
-        (WARPEDMODEL_PREC_BITS - 2, 2)
+        (WARPEDMODEL_PREC_BITS - 2, 2i64)
     };
-    let row = round2_signed(row, shift) * scale;
-    let col = round2_signed(col, shift) * scale;
-    let mv = clip_and_clamp_projected_mv(block, row, col);
+    let c = |v| (round2_signed(v, shift) * scale).clamp(-0xffff, 0xffff) as i32;
+    let mv = clamp_mv(
+        block,
+        MotionVector {
+            row: c(row),
+            col: c(col),
+        },
+    );
     if precision < super::read_mv::MV_PRECISION_HALF_PEL {
         super::read_mv::lower_mv_precision(precision, mv)
     } else {
@@ -1090,7 +1086,9 @@ fn warp_corner(
     }
     let corner_mv = if flags.ref_frame0() == block.ref_frame0 {
         if flags.is_warp() {
-            warp_motion_vector_at(grid.splat(leaf, 0)?, block, mv_row + 1, mv_col + 1)
+            let (row, col) =
+                projected_warp_mv(grid.splat(leaf, 0)?, (mv_col + 1) * 4, (mv_row + 1) * 4);
+            clamp_mv(block, rounded_warp_sub_mv(row, col))
         } else {
             grid.sub_mv(leaf, 0, (mv_row, mv_col2))
         }
@@ -1170,31 +1168,6 @@ fn projected_warp_mv(params: [i32; 6], x: i32, y: i32) -> (i64, i64) {
     (
         i64::from(params[4]) * x + (i64::from(params[5]) - one) * y + i64::from(params[1]),
         (i64::from(params[2]) - one) * x + i64::from(params[3]) * y + i64::from(params[0]),
-    )
-}
-
-fn warp_motion_vector_at(
-    params: [i32; 6],
-    block: &MvBlockContext,
-    pos_row: i32,
-    pos_col: i32,
-) -> MotionVector {
-    let (row, col) = projected_warp_mv(params, pos_col * 4, pos_row * 4);
-    clip_and_clamp_projected_mv(
-        block,
-        round_warp_projection(row),
-        round_warp_projection(col),
-    )
-}
-
-fn clip_and_clamp_projected_mv(block: &MvBlockContext, row: i64, col: i64) -> MotionVector {
-    let bound = (1 << 16) - 1;
-    clamp_mv(
-        block,
-        MotionVector {
-            row: row.clamp(-bound, bound) as i32,
-            col: col.clamp(-bound, bound) as i32,
-        },
     )
 }
 

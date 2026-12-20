@@ -58,7 +58,8 @@ fms_fns! {
                     let (words, at) = (cells.as_flattened(), (y + 1) * TIP_GRID + 1);
                     for (c, count) in counts.iter_mut().enumerate() {
                         let (mv, head) = get(words, 16 * c).deinterleave(get(words, 16 * c + 8));
-                        let (valid, den) = (head >> 16, ((head << 16) >> 16).max(splat(0)).min(splat(MAX_FRAME_DISTANCE)));
+                        let valid = head >> 16;
+                        let den = ((head << 16) >> 16).max(splat(0)).min(splat(MAX_FRAME_DISTANCE));
                         let div = den.simd_eq(splat(0)).select(splat(0), (f32x8::splat(simd, 16_384.0) / den.to_float::<f32x8<S>>()).to_int::<i32x8<S>>());
                         let scale = {
                             #[inline(always)]
@@ -76,7 +77,16 @@ fms_fns! {
                 let below = (rows + 1) * TIP_GRID + 1;
                 for p in &mut planes { p[below..below + 8 * C].fill(0); }
                 let valid_count = counts.into_iter().fold(splat(0), |a, b| a + b).reduce_sum();
-                if fill_holes && valid_count != 0 && valid_count != (rows * cols) as i32 { fill_tip_holes(simd, &mut planes, rows, cols); }
+                if valid_count == 0 {
+                    let empty = if fill_holes { [0; 2] } else { [0, held] };
+                    for y in 0..urows {
+                        let cells = &mut field.cells[(by + y) * width8 + bx..(by + y) * width8 + bx + ucols];
+                        cells.fill(if STEP == 1 { empty } else { [0; 2] });
+                        if STEP > 1 && !fill_holes && y.is_multiple_of(STEP) { cells.iter_mut().step_by(STEP).for_each(|c| *c = empty); }
+                    }
+                    continue;
+                }
+                if fill_holes && valid_count != (rows * cols) as i32 { fill_tip_holes(simd, &mut planes, rows, cols); }
                 for y in 0..urows {
                     let start = (by + y) * width8 + bx;
                     let cells = &mut field.cells[start..start + ucols];
