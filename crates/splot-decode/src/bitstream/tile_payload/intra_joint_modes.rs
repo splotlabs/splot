@@ -141,14 +141,14 @@ impl<T: Copy + Default> MiGrid<T> {
     }
 }
 
-impl<T: Copy + Default + Send + 'static> MiGrid<T> {
+impl<T: Copy + Default> MiGrid<T> {
     fn new_for_tile<E>(
-        rr: Range<usize>,
-        cr: Range<usize>,
+        (rr, cr): (Range<usize>, Range<usize>),
         sb_h4: usize,
         empty: impl FnOnce(usize, usize) -> E,
         overflow: impl FnOnce(&'static str, usize, usize) -> E,
         alloc: impl FnOnce(TryReserveError) -> E,
+        take_cells: impl FnOnce(usize) -> Vec<T>,
         precheck: Result<(), E>,
     ) -> Result<Self, E> {
         let (rows, cols) = (
@@ -164,7 +164,7 @@ impl<T: Copy + Default + Send + 'static> MiGrid<T> {
             .plane_rows()
             .checked_mul(cols)
             .ok_or_else(|| overflow("mi_rows * mi_cols", rows, cols))?;
-        let mut cells = take_pooled_vec::<T>(len);
+        let mut cells = take_cells(len);
         cells.clear();
         cells.try_reserve_exact(len).map_err(alloc)?;
         cells.resize(len, T::default());
@@ -183,8 +183,7 @@ impl<T: Copy + Default + Send + 'static> MiGrid<T> {
 macro_rules! mi_grid_new_for_tile {
     ($err:ident, $rows:expr, $cols:expr, $sb_h4:expr, $precheck:expr $(,)?) => {
         MiGrid::new_for_tile(
-            $rows,
-            $cols,
+            ($rows, $cols),
             $sb_h4,
             |mi_rows, mi_cols| $err::EmptyDimensions { mi_rows, mi_cols },
             |operation, left, right| $err::ArithmeticOverflow {
@@ -193,6 +192,7 @@ macro_rules! mi_grid_new_for_tile {
                 right,
             },
             |source| $err::Allocation { source },
+            take_pooled_vec,
             $precheck,
         )
     };

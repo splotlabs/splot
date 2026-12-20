@@ -8,7 +8,7 @@ use std::ops::Range;
 
 use super::intra_joint_modes::{IntraFacts, IntraNeighbours, LumaPalette, PALETTE_MAX_SIZE};
 use super::partition_size::BlockSize;
-use crate::support::reusable_scratch::{recycle_pooled_vec, take_pooled_vec};
+use crate::support::reusable_scratch::{PooledSlot, recycle_pooled_vec, take_pooled_vec};
 
 const PLANE_COUNT: usize = 2;
 const LUMA_PLANE: usize = 0;
@@ -380,7 +380,7 @@ crate_getters! {
 
 impl Clone for TileMiSizeState {
     fn clone(&self) -> Self {
-        fn copy_line<T: Copy + Send + 'static>(src: &[T]) -> Vec<T> {
+        fn copy_line<T: Copy + PooledSlot>(src: &[T]) -> Vec<T> {
             let mut l = take_pooled_vec(src.len());
             l.extend_from_slice(src);
             l

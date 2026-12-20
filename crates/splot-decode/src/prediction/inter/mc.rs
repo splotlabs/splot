@@ -88,7 +88,7 @@ mc_structs! {
     #[derive(Default)]
     pub(crate) struct McScratch {
         compound_predictions: [Vec<i32>; 2],
-        samples: crate::support::reusable_scratch::ReusableVecs,
+        samples: (Vec<u8>, Vec<u16>),
     }
     struct McInstallGuard['a] { scratch: &'a mut McScratch, swapped: bool }
     struct CompoundSubpelPlane['a, T: ReconSample] {
@@ -159,30 +159,6 @@ impl<'a, T: ReconSample> CompoundMcBlock<'a, T> {
     }
 }
 
-struct RecycledMcSamples<T: Send + 'static>(Vec<T>);
-impl<T: Send + 'static> RecycledMcSamples<T> {
-    fn take() -> Self {
-        Self(MC_SAMPLES_RECYCLER.with(crate::support::reusable_scratch::take_reusable_vec))
-    }
-}
-impl<T: Send + 'static> std::ops::Deref for RecycledMcSamples<T> {
-    type Target = Vec<T>;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-impl<T: Send + 'static> std::ops::DerefMut for RecycledMcSamples<T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
-impl<T: Send + 'static> Drop for RecycledMcSamples<T> {
-    fn drop(&mut self) {
-        MC_SAMPLES_RECYCLER
-            .with(|c| crate::support::reusable_scratch::recycle_reusable_vec(c, &mut self.0));
-    }
-}
-
 impl Drop for McInstallGuard<'_> {
     fn drop(&mut self) {
         if self.swapped {
@@ -206,7 +182,11 @@ impl McScratch {
                 std::mem::swap(&mut active, &mut self.compound_predictions);
                 slot.set(Some(active));
             });
-            MC_SAMPLES_RECYCLER.with(|slot| std::mem::swap(&mut *slot.borrow_mut(), &mut self.samples));
+            MC_SAMPLE_BUFFERS.with(|slot| {
+                let mut active = slot.take();
+                std::mem::swap(&mut active, &mut self.samples);
+                slot.set(active);
+            });
         };
     }
 }
@@ -214,7 +194,7 @@ impl McScratch {
 std::thread_local! {
     static MC_INSTALL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static COMPOUND_PREDICTION_BUFFERS: std::cell::Cell<Option<[Vec<i32>; 2]>> = const { std::cell::Cell::new(None) };
-    static MC_SAMPLES_RECYCLER: std::cell::RefCell<crate::support::reusable_scratch::ReusableVecs> = const { std::cell::RefCell::new(Vec::new()) };
+    static MC_SAMPLE_BUFFERS: std::cell::Cell<(Vec<u8>, Vec<u16>)> = const { std::cell::Cell::new((Vec::new(), Vec::new())) };
 }
 
 mc_fns! {
@@ -295,11 +275,12 @@ mc_fns! {
     pub(super) fn write_plane[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, plane: PlaneId, rect: PlaneRect, predict: impl FnOnce(&mut [T], usize) -> Result<()>) -> Result<()> => {
         if let Some((output, stride)) = sink.rect_mut(plane, rect) { return predict(output, stride); }
         let len = rect.width().checked_mul(rect.height()).ok_or(ReconError::ArithmeticOverflow { context: "staged plane prediction sample count" })?;
-        let mut staged = RecycledMcSamples::<T>::take();
-        staged.clear();
-        staged.resize(len, T::default());
-        predict(&mut staged, rect.width())?;
-        Ok(sink.write_rect_with(backend, plane, rect, &staged, rect.width())?)
+        with_mc_samples::<T, _>(|staged| {
+            staged.clear();
+            staged.resize(len, T::default());
+            predict(staged, rect.width())?;
+            Ok(sink.write_rect_with(backend, plane, rect, staged, rect.width())?)
+        })
     };
 
     pub(super) fn predict_compound_into[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, offset: ByteOffset) -> Result<()> => {
@@ -455,6 +436,13 @@ mc_fns! {
         }
     };
 
+    fn with_mc_samples[T: ReconSample, R](predict: impl FnOnce(&mut Vec<T>) -> R) -> R => {
+        let mut buffers = MC_SAMPLE_BUFFERS.take();
+        let result = predict(T::depth_vec(&mut buffers.0, &mut buffers.1));
+        MC_SAMPLE_BUFFERS.set(buffers);
+        result
+    };
+
     fn with_compound_predictions[R](predict: impl FnOnce(&mut [Vec<i32>; 2]) -> R) -> R => {
         let mut buffers = COMPOUND_PREDICTION_BUFFERS.take().unwrap_or_default();
         let result = predict(&mut buffers);
@@ -573,8 +561,7 @@ mc_fns! {
     pub(crate) fn intrabc_predict_subpel_plane_into[T: ReconSample](
         backend: SimdBackend, workspace: &mut CurrentFrameWorkspace<T>, plane: PlaneId, target: PlaneRect, scaling: PlaneScaling,
     ) -> Result<()> => {
-        let source = workspace.plane(plane)?;
-        let (storage, stride) = (source.storage_size(), source.stride_samples());
+        let (storage, stride) = { let s = workspace.plane(plane)?; (s.storage_size(), s.stride_samples()) };
         let mut params = scaling.subpel_params(InterpolationFilter::Bilinear, target.width(), target.height(), workspace.info().bit_depth());
         let last = params.start_y.saturating_add(i32::try_from(params.h.saturating_sub(1)).unwrap_or(i32::MAX).saturating_mul(params.step_y));
         let top = (params.start_y >> 10).clamp(0, params.last_y);
@@ -584,17 +571,19 @@ mc_fns! {
         params.start_y -= top << 10;
         params.last_y = bottom - top;
         let len = target.width().checked_mul(target.height()).ok_or(ReconError::ArithmeticOverflow { context: "IntraBC prediction sample count" })?;
-        let mut staged = RecycledMcSamples::<T>::take();
-        let buf = grown(&mut staged, len);
-        let view = PlaneSlice::from_strided(source.rows(first_row, first_row + rows)?, stride, storage.width(), rows)?;
-        subpel_predict_block_strided_into_with(backend, &view, &params, buf, target.width())?;
-        let mut surface = CurrentFrameSurface::Frame(workspace);
-        let (dst, dst_stride) = surface.rect_mut(plane, target).ok_or(ReconError::InvalidBounds { context: "IntraBC prediction target rectangle" })?;
-        let w = target.width();
-        for (row, src_row) in buf.chunks_exact(w).enumerate() {
-            dst[row * dst_stride..row * dst_stride + w].copy_from_slice(src_row);
-        }
-        Ok(())
+        with_mc_samples::<T, _>(|staged| {
+            let buf = grown(staged, len);
+            let source = workspace.plane(plane)?;
+            let view = PlaneSlice::from_strided(source.rows(first_row, first_row + rows)?, stride, storage.width(), rows)?;
+            subpel_predict_block_strided_into_with(backend, &view, &params, buf, target.width())?;
+            let mut surface = CurrentFrameSurface::Frame(workspace);
+            let (dst, dst_stride) = surface.rect_mut(plane, target).ok_or(ReconError::InvalidBounds { context: "IntraBC prediction target rectangle" })?;
+            let w = target.width();
+            for (row, src_row) in buf.chunks_exact(w).enumerate() {
+                dst[row * dst_stride..row * dst_stride + w].copy_from_slice(src_row);
+            }
+            Ok(())
+        })
     };
 }
 
