@@ -633,9 +633,8 @@ impl TemporalMvContext {
                     }
                     *band.spare.get_mut() = Some(res);
                 }
-                if let Some(mut fields) = band.trajectories.get_mut().take() {
-                    if let Some(shared) = &self.buffers { shared.give_trajectory_fields(fields); }
-                    else { fields.clear(); band.spare.get_mut().get_or_insert_with(Default::default).spare_trajectories = Some(fields); }
+                if let Some(fields) = band.trajectories.get_mut().take() {
+                    band_plan::recycle_fields(self.buffers.as_deref(), &mut band.spare.get_mut().get_or_insert_with(Default::default).spare_trajectories, fields);
                 }
             }
             Some(TemporalBandPlan { projections: prepared, config, layout: target_layout, tip, tip_mode, fill_tip_holes })
@@ -994,6 +993,9 @@ fms_fns! {
     };
 
     fn run_band_projections(backend: splot_core::simd::SimdBackend, prepared: &[Option<PreparedTemporalProjection<'_>>], config: TemporalProjectionConfig, trajectories: Option<&mut TrajectoryState>, field: &mut ProjectedTemporalMotionField) -> crate::Result<()> => {
+        if prepared.iter().flatten().next().is_none() {
+            return Ok(());
+        }
         let (band_rows, mut lanes) = (projection_band_rows(field.height8, config), None);
         let mut trajectory = trajectories.and_then(|s| s.grids(band_rows));
         for mut band in field.bands(band_rows) {

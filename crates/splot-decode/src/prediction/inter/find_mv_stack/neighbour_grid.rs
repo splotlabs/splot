@@ -664,11 +664,12 @@ impl NeighbourMvGrid {
             && pc_left < self.stride
             && pc_right < self.stride
         {
-            let pr_cur = pr_top + 1;
-            let pc_cur = pc_left + 1;
-            let stride = self.stride;
-            let cells = self.planes.cells.as_slice();
-            let leaves = self.planes.leaves.as_slice();
+            let (pr_cur, pc_cur) = (pr_top + 1, pc_left + 1);
+            let (stride, cells, leaves) = (
+                self.stride,
+                self.planes.cells.as_slice(),
+                self.planes.leaves.as_slice(),
+            );
             let at = |pr: usize, pc: usize| {
                 leaves
                     .get(cells[pr * stride + pc] as usize)
@@ -953,23 +954,23 @@ impl NeighbourMvGrid {
         use_amvd: bool,
         precision: BlockPrecisionRecord,
     ) {
-        self.record_block_with_warp(
-            r,
-            c,
-            n4w,
-            n4h,
-            is_inter,
-            ref_frame0,
-            ref_frame1,
-            newmv,
-            mv,
-            skip,
-            interp_filter,
-            use_amvd,
-            MotionMode::Simple,
-            None,
+        self.record_test_leaf(
+            [r, c, n4w, n4h],
+            NeighbourFlagSyntax {
+                is_inter,
+                ref_frame0,
+                ref_frame1,
+                newmv: [newmv, false],
+                skip,
+                interp_filter,
+                use_amvd,
+                precision,
+                ..NON_INTER_FLAG_SYNTAX
+            },
+            [mv, MotionVector::ZERO],
+            CWP_EQUAL,
+            [None, None],
             false,
-            precision,
         );
     }
 
@@ -991,80 +992,24 @@ impl NeighbourMvGrid {
         warp_params: [i32; 6],
         precision: BlockPrecisionRecord,
     ) {
-        self.record_block_with_warp(
-            r,
-            c,
-            n4w,
-            n4h,
-            true,
-            ref_frame0,
-            None,
-            newmv,
-            mv,
-            skip,
-            interp_filter,
-            use_amvd,
-            motion_mode,
-            Some(warp_params),
-            false,
-            precision,
-        );
-    }
-
-    #[cfg(test)]
-    #[expect(clippy::too_many_arguments)]
-    fn record_block_with_warp(
-        &mut self,
-        r: usize,
-        c: usize,
-        n4w: usize,
-        n4h: usize,
-        is_inter: bool,
-        ref_frame0: i8,
-        ref_frame1: Option<i8>,
-        newmv: bool,
-        mv: MotionVector,
-        skip: bool,
-        interp_filter: u8,
-        use_amvd: bool,
-        motion_mode: MotionMode,
-        warp_params: Option<[i32; 6]>,
-        tip_size_16x16: bool,
-        precision: BlockPrecisionRecord,
-    ) {
-        self.record_flags(
-            r,
-            c,
-            n4w,
-            n4h,
+        let warp = (motion_mode >= MotionMode::LocalWarp).then_some(warp_params);
+        self.record_test_leaf(
+            [r, c, n4w, n4h],
             NeighbourFlagSyntax {
-                is_inter,
+                is_inter: true,
                 ref_frame0,
-                ref_frame1,
                 newmv: [newmv, false],
                 skip,
-                skip_mode: false,
-                use_amvd,
-                masked_compound: false,
-                tip_size_16x16,
-                morph_pred: false,
                 interp_filter,
+                use_amvd,
                 motion_mode,
                 precision,
+                ..NON_INTER_FLAG_SYNTAX
             },
-        );
-        let warp = warp_params.filter(|_| motion_mode >= MotionMode::LocalWarp);
-        self.record_motion(
-            r,
-            c,
-            n4w,
-            n4h,
-            NeighbourMotionValues {
-                mv: [mv, MotionVector::ZERO],
-                cwp_weight: CWP_EQUAL,
-                global_mv: [warp_params.is_some() && warp.is_none(), false],
-                splat_warp: [warp, None],
-            },
+            [mv, MotionVector::ZERO],
+            CWP_EQUAL,
+            [warp, None],
+            warp.is_none(),
         );
     }
 
@@ -1084,23 +1029,23 @@ impl NeighbourMvGrid {
         tip_size_16x16: bool,
         precision: BlockPrecisionRecord,
     ) {
-        self.record_block_with_warp(
-            r,
-            c,
-            n4w,
-            n4h,
-            true,
-            TIP_REF_FRAME,
-            None,
-            newmv,
-            mv,
-            skip,
-            interp_filter,
-            use_amvd,
-            MotionMode::Simple,
-            None,
-            tip_size_16x16,
-            precision,
+        self.record_test_leaf(
+            [r, c, n4w, n4h],
+            NeighbourFlagSyntax {
+                is_inter: true,
+                ref_frame0: TIP_REF_FRAME,
+                newmv: [newmv, false],
+                skip,
+                interp_filter,
+                use_amvd,
+                tip_size_16x16,
+                precision,
+                ..NON_INTER_FLAG_SYNTAX
+            },
+            [mv, MotionVector::ZERO],
+            CWP_EQUAL,
+            [None, None],
+            false,
         );
     }
 
@@ -1127,11 +1072,8 @@ impl NeighbourMvGrid {
         precision: BlockPrecisionRecord,
         warp_params: [Option<[i32; 6]>; 2],
     ) {
-        self.record_flags(
-            r,
-            c,
-            n4w,
-            n4h,
+        self.record_test_leaf(
+            [r, c, n4w, n4h],
             NeighbourFlagSyntax {
                 is_inter: true,
                 ref_frame0,
@@ -1141,25 +1083,41 @@ impl NeighbourMvGrid {
                 skip_mode,
                 use_amvd,
                 masked_compound,
-                tip_size_16x16: false,
-                morph_pred: false,
                 interp_filter,
                 motion_mode: compound_motion_mode(
                     warp_params[0].is_some() || warp_params[1].is_some(),
                 ),
                 precision,
+                ..NON_INTER_FLAG_SYNTAX
             },
+            [mv0, mv1],
+            cwp_weight,
+            warp_params,
+            false,
         );
+    }
+
+    #[cfg(test)]
+    fn record_test_leaf(
+        &mut self,
+        [r, c, n4w, n4h]: [usize; 4],
+        flags: NeighbourFlagSyntax,
+        mv: [MotionVector; 2],
+        cwp_weight: i16,
+        splat_warp: [Option<[i32; 6]>; 2],
+        global0: bool,
+    ) {
+        self.record_flags(r, c, n4w, n4h, flags);
         self.record_motion(
             r,
             c,
             n4w,
             n4h,
             NeighbourMotionValues {
-                mv: [mv0, mv1],
+                mv,
                 cwp_weight,
-                global_mv: [false, false],
-                splat_warp: warp_params,
+                global_mv: [global0, false],
+                splat_warp,
             },
         );
     }
@@ -1452,10 +1410,10 @@ impl NeighbourMvGrid {
         let Some(origin) = self.probe_origin(block) else {
             return self.probed_leaves_outside(block, (rows, cols, enabled));
         };
+        let (stride, leaves) = (self.stride, &self.planes.leaves);
         core::array::from_fn(|i| {
-            let offset = rows[i] as isize * self.stride as isize + cols[i] as isize;
+            let offset = rows[i] as isize * stride as isize + cols[i] as isize;
             let slot = self.planes.cells[origin.wrapping_add_signed(offset)];
-            let leaves = &self.planes.leaves;
             leaves.get(slot as usize).unwrap_or(&LeafRecord::SENTINEL)
         })
     }
@@ -1475,20 +1433,17 @@ impl NeighbourMvGrid {
         })
     }
 
-    fn model(&self, leaf: &LeafRecord, offset: usize) -> Option<[i32; 6]> {
-        let models = &self.planes.models;
-        models.get(leaf.models_index() + offset).copied()
-    }
-
     pub(super) fn splat(&self, leaf: &LeafRecord, list: usize) -> Option<[i32; 6]> {
         let bits = leaf.model_bits();
-        match list {
-            0 if bits & LeafRecord::SPLAT0 != 0 => self.model(leaf, 0),
-            1 if bits & LeafRecord::SPLAT1 != 0 => {
-                self.model(leaf, usize::from(bits & LeafRecord::SPLAT0 != 0))
-            }
-            _ => None,
-        }
+        let offset = match list {
+            0 if bits & LeafRecord::SPLAT0 != 0 => 0,
+            1 if bits & LeafRecord::SPLAT1 != 0 => usize::from(bits & LeafRecord::SPLAT0 != 0),
+            _ => return None,
+        };
+        self.planes
+            .models
+            .get(leaf.models_index() + offset)
+            .copied()
     }
 
     /// The list motion vector of `leaf` at the probed position `at`, warped when the list has a splat model.

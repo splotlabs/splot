@@ -143,8 +143,7 @@ helpers! {
             splot_core::simd::SelectedBackend::Fallback => KernelSource::Scalar,
             isa => KernelSource::GenericSimd(isa.as_str()),
         };
-        let window: Window = core::array::from_fn(|group| core::array::from_fn(|lane| core::array::from_fn(|i| (((group * LANES + lane) * 12 + i) * 197 + 31) as u8)));
-        let saved = window.as_flattened().as_flattened();
+        let saved: [u8; 768] = core::array::from_fn(|k| (k * 197 + 31) as u8);
         for step in [1, 2] {
             let label = format!("temporal/deinterleave/step{step}");
             let id = format!("temporal.deinterleave.step{step}.{}", resolved.backend().kind());
@@ -153,7 +152,7 @@ helpers! {
                 workload_id: &label, descriptor: &descriptor, input_fingerprint: fingerprint(saved.iter().copied()),
                 implementation: &id, source, requested_policy: policy, resolved_backend: resolved.name(), production_dispatch: false,
             };
-            checked_case(&label, &fixture, &mut (), |()| deinterleave(simd, black_box(&window), 0, step).unwrap(), |(), got| assert_eq!(got.map(<[u8; 16]>::from), core::array::from_fn(|i| core::array::from_fn(|lane| saved[lane * step * 6 + i])), "{label}"));
+            checked_case(&label, &fixture, &mut (), |()| deinterleave_span(simd, black_box(&saved), step).unwrap(), |(), got| assert_eq!(got.map(<[u8; 16]>::from), core::array::from_fn(|i| core::array::from_fn(|lane| saved[lane * step * 6 + i])), "{label}"));
         }
         let (bytes, factor) = (u8x16::from_slice(simd, &saved[..16]), Lanes::splat(simd, 239));
         let (id, label) = (format!("temporal.project-component.{}", resolved.backend().kind()), "temporal/project-component/16");
