@@ -648,3 +648,14 @@ fn secondary_scan_prefix_fsc_tcq_cctx_qm_and_compact_tails() {
         chk_q(pl, 120, dlt(5));
     }
 }
+
+#[test]
+fn resize_zero_arena_stays_cold_then_grows_geometrically() {
+    let mut buf = Vec::<i32>::new();
+    super::resize_zero_arena(&mut buf, 0, 512, "test").unwrap();
+    assert_eq!((buf.len(), buf.capacity()), (0, 0));
+    super::resize_zero_arena(&mut buf, 16, 512, "test").unwrap();
+    assert_eq!((buf.len(), buf.capacity()), (16, 512));
+    super::resize_zero_arena(&mut buf, 513, 512, "test").unwrap();
+    assert_eq!((buf.len(), buf.capacity()), (513, 1024));
+}

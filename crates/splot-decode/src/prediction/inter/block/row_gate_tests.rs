@@ -45,11 +45,11 @@ helpers! {
 
     fn pub_rows(frame: DecodedFrameInfo, reference: DecodedFrameInfo, block: &PlacedInterBlock, mv: MotionVector, reach: ListReach) -> Option<u32> {
         let scalings = PlaneScaling::of_reference_planes(reference, frame.coded_luma_size());
-        block_published_rows(frame, reference, &scalings, block.motion_compensation_rect(), block.predict_chroma, mv, reach)
+        block_published_rows(frame, reference, &scalings, block.geom().motion_compensation_rect(), block.predict_chroma, mv, reach)
     }
 
     fn prediction_luma_rows(frame: DecodedFrameInfo, reference: DecodedFrameInfo, block: &PlacedInterBlock, mv: MotionVector) -> u32 {
-        let (rect, rsz, fsz, mut rows) = (block.motion_compensation_rect(), reference.coded_luma_size(), frame.coded_luma_size(), 0u32);
+        let (rect, rsz, fsz, mut rows) = (block.geom().motion_compensation_rect(), reference.coded_luma_size(), frame.coded_luma_size(), 0u32);
         for (plane, sx, sy) in mc_planes(frame.pixel_format()) {
             let (px, py, w, h) = rect.plane_rect(plane, sx, sy);
             let sc = derive_plane_scaling(px as i32, py as i32, mv.row, mv.col, sx, sy, rsz.width() as i32, rsz.height() as i32, fsz.width() as i32, fsz.height() as i32)
@@ -64,10 +64,11 @@ helpers! {
     }
 
     fn warp_read_luma_rows(block: &PlacedInterBlock, warp_params: [i32; 6]) -> u32 {
+        let g = block.geom();
         let mut last = 0i64;
-        for sy in (0..block.luma_h()).step_by(WARPED_BLOCK_SIZE) {
-            for sx in (0..block.luma_w()).step_by(WARPED_BLOCK_SIZE) {
-                let (x, y) = ((block.luma_x() + sx + 4) as i64, (block.luma_y() + sy + 4) as i64);
+        for sy in (0..g.luma_h()).step_by(WARPED_BLOCK_SIZE) {
+            for sx in (0..g.luma_w()).step_by(WARPED_BLOCK_SIZE) {
+                let (x, y) = ((g.luma_x() + sx + 4) as i64, (g.luma_y() + sy + 4) as i64);
                 last = last.max(((i64::from(warp_params[4]) * x + i64::from(warp_params[5]) * y + i64::from(warp_params[1])) >> 16) + 7);
             }
         }
@@ -115,7 +116,7 @@ test_fns! {
         let lists = [Some(&past), Some(&future), None, None, None, None, None, None]
             .map(|s| s.map(|s| Some((s.info(), PlaneScaling::of_reference_planes(s.info(), frame.coded_luma_size())))));
         let gate = RowReferenceGate { lists, ready: false, frame, temporal: &temporal, tip: Some(references) };
-        let bounds = gate.tip_bounds(&placed(0, 64, 0), PlaneRect::new(0, 384, 128, 128).unwrap());
+        let bounds = gate.tip_bounds(true, MotionVector::ZERO, PlaneRect::new(0, 384, 128, 128).unwrap());
         assert_eq!(bounds.needs[1], 582);
     }
 

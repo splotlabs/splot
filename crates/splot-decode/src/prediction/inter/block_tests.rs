@@ -83,7 +83,7 @@ helpers! {
         }
     }
     fn run_interintra(scratch: &mut InterIntraScratch<u8>, workspace: &CurrentFrameWorkspace<u8>, placed: &PlacedInterBlock, bd: &TileBlockDecodedState, mode: IIM, use_edges: bool) -> crate::Result<()> {
-        crate::test_support::with_auto_backend!(backend => predict_interintra_planes(backend, scratch, workspace, placed, bd, mode, use_edges, BitDepth::Eight))
+        crate::test_support::with_auto_backend!(backend => predict_interintra_planes(backend, scratch, workspace, placed.geom(), bd, mode, use_edges, BitDepth::Eight))
     }
     fn eval_interintra(workspace: &CurrentFrameWorkspace<u8>, placed: &PlacedInterBlock, bd: &TileBlockDecodedState, mode: IIM) -> TestResult<Vec<(PlaneId, Vec<u8>)>> {
         let mut scratch = InterIntraScratch::default();
@@ -224,7 +224,7 @@ test_fns! {
         for index in [-1, 1] {
             let mut placed = placed_luma_block(0, 0, 4, 4, IIM::Dc);
             (placed.block.ref_frame0, placed.block.bawp.enabled) = (index, true);
-            assert_ref_err(&hold_inter_block_references((&[0], &[const { None }; 8]), &r_empty, &placed).err().unwrap(), &RE::ReferenceListIndexOutOfRange { index, list_len: 1 });
+            assert_ref_err(&hold_inter_block_references((&[0], &[const { None }; 8]), &r_empty, placed.as_ref()).err().unwrap(), &RE::ReferenceListIndexOutOfRange { index, list_len: 1 });
         }
         assert_ref_err(&facts.scaled(0).err().unwrap(), &RE::SlotOutOfRange { slot: 0, slot_count: 0 });
         r_empty.header_state.num_ref_frames = 1;
@@ -262,7 +262,7 @@ test_fns! {
 
         let mut off = placed_luma_block(16, 4, 8, 4, IIM::Dc);
         (off.chroma_luma, off.predict_chroma) = ([16, 0, 8, 8], true);
-        assert_eq!(off.motion_compensation_rect(), McBlockRect { luma_x: 16, luma_y: 4, luma_w: 8, luma_h: 4, chroma_luma_x: 16, chroma_luma_y: 4, chroma_luma_w: 8, chroma_luma_h: 4 });
+        assert_eq!(off.geom().motion_compensation_rect(), McBlockRect { luma_x: 16, luma_y: 4, luma_w: 8, luma_h: 4, chroma_luma_x: 16, chroma_luma_y: 4, chroma_luma_w: 8, chroma_luma_h: 4 });
         Ok(())
     }
 

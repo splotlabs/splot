@@ -197,6 +197,14 @@ inter_structs! {
         /// § 7.13.3.25 `AvailL`, which `is_inside` scopes to the current tile.
         pub avail_left: bool,
     }
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct PlacedInterGeometry {
+        pub(crate) luma: [u32; 4], pub(crate) chroma_luma: [u32; 4], pub(crate) predict_chroma: bool,
+        pub(crate) sub8x8_chroma: bool, pub(crate) interintra_chroma: bool,
+        pub(crate) interintra_edges: [crate::pipeline::reconstruct::IntraEdgeAvailability; 2],
+    }
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct PlacedInterRef['a] { pub(crate) geom: PlacedInterGeometry, pub(crate) block: &'a InterBlock }
     #[derive(Clone, Debug)]
     pub struct PlacedInterBlock {
         pub(crate) luma: [u32; 4], pub(crate) chroma_luma: [u32; 4],
@@ -269,29 +277,29 @@ impl<'a, T: ReconSample> HeldInterBlockReferences<'a, T> {
         pub(in crate::prediction::inter) const fn reference0_samples(&self) -> reference::ReferenceSamples<'a, T> => self.references[0];
         pub(in crate::prediction::inter) fn predict_into(
             &self, backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>,
-            placed: &PlacedInterBlock, offset: ByteOffset,
+            placed: PlacedInterRef<'_>, offset: ByteOffset,
         ) -> Result<()> => {
             if let Some(block) = self.compound_block(placed) { return mc::predict_compound_block(backend, sink, &block, offset); }
-            let (reference, rect, block) = (self.references[0], placed.motion_compensation_rect(), &placed.block);
+            let (reference, rect, block) = (self.references[0], placed.geom.motion_compensation_rect(), placed.block);
             let Some(warp_params) = block.warp_params[0] else {
-                return mc::motion_compensate_single_block_into(backend, sink, reference, rect, block.mv, block.interp, placed.predict_chroma, offset);
+                return mc::motion_compensate_single_block_into(backend, sink, reference, rect, block.mv, block.interp, placed.geom.predict_chroma, offset);
             };
             mc::motion_compensate_single_warp_block_into(
-                backend, sink, reference, rect, (block.mv, warp_params), block.interp, (placed.predict_chroma, placed.sub8x8_chroma), offset,
+                backend, sink, reference, rect, (block.mv, warp_params), block.interp, (placed.geom.predict_chroma, placed.geom.sub8x8_chroma), offset,
             )
         };
-        pub(in crate::prediction::inter) fn compound_block['b](&'b self, placed: &'b PlacedInterBlock) -> Option<mc::CompoundMcBlock<'b, T>> => {
-            let block = &placed.block;
+        pub(in crate::prediction::inter) fn compound_block['b](&'b self, placed: PlacedInterRef<'b>) -> Option<mc::CompoundMcBlock<'b, T>> => {
+            let block = placed.block;
             self.compound.then(|| {
-                mc::CompoundMcBlock::new(self.references, placed.motion_compensation_rect(), [block.mv, block.mv1], block.interp, block.compound_blend)
+                mc::CompoundMcBlock::new(self.references, placed.geom.motion_compensation_rect(), [block.mv, block.mv1], block.interp, block.compound_blend)
                     .with_optflow(block.optflow_distances, None).with_warp(&block.warp_params)
-                    .with_sub8x8_chroma(placed.sub8x8_chroma).with_chroma(placed.predict_chroma)
+                    .with_sub8x8_chroma(placed.geom.sub8x8_chroma).with_chroma(placed.geom.predict_chroma)
             })
         };
     }
 }
 
-impl PlacedInterBlock {
+impl PlacedInterGeometry {
     inter_fns! {
         pub(crate) const fn luma_x(&self) -> usize => self.luma[0] as usize;
         pub(crate) const fn luma_y(&self) -> usize => self.luma[1] as usize;
@@ -303,6 +311,13 @@ impl PlacedInterBlock {
         pub(crate) const fn chroma_luma_h(&self) -> usize => self.chroma_luma[3] as usize;
         pub(in crate::prediction::inter) const fn motion_compensation_rect(&self) -> mc::McBlockRect =>
             mc::McBlockRect::from_luma_rect(self.luma_x(), self.luma_y(), self.luma_w(), self.luma_h());
+    }
+}
+
+impl PlacedInterBlock {
+    inter_fns! {
+        pub(crate) const fn geom(&self) -> PlacedInterGeometry => PlacedInterGeometry { luma: self.luma, chroma_luma: self.chroma_luma, predict_chroma: self.predict_chroma, sub8x8_chroma: self.sub8x8_chroma, interintra_chroma: self.interintra_chroma, interintra_edges: self.interintra_edges };
+        pub(crate) const fn as_ref(&self) -> PlacedInterRef<'_> => PlacedInterRef { geom: self.geom(), block: &self.block };
     }
 }
 
@@ -630,7 +645,7 @@ inter_fns! {
         };
     #[inline]
     pub(in crate::prediction::inter) fn hold_inter_block_references['a, T: ReconSample](
-        lists: BlockLists<'a, T>, reference: &InterReferenceState<T>, placed: &PlacedInterBlock,
+        lists: BlockLists<'a, T>, reference: &InterReferenceState<T>, placed: PlacedInterRef<'_>,
     ) -> Result<HeldInterBlockReferences<'a, T>> => {
         let reference0 = row_reference(lists, reference, placed.block.ref_frame0)?;
         let reference1 = placed.block.ref_frame1.map_or(Ok(reference0), |list| row_reference(lists, reference, list))?;

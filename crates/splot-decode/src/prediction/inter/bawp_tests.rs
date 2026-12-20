@@ -52,7 +52,7 @@ helpers! {
                 interintra: None, compound_blend: CompoundBlend::default(), optflow_distances: None, residual: None,
             },
         };
-        crate::test_support::with_auto_backend!(b => apply_bawp(b, ws, reference, &placed, syntax, MotionVector::ZERO, splot_core::span::ByteOffset::new(0)))?;
+        crate::test_support::with_auto_backend!(b => apply_bawp(b, ws, reference, placed.geom(), syntax, MotionVector::ZERO, splot_core::span::ByteOffset::new(0)))?;
         Ok(())
     }
 

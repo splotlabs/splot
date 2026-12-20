@@ -362,8 +362,7 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
             let chroma = context.sequence.general.chroma_format_idc;
             let tile_rows = tile.mi_row_range().start as usize..(tile.mi_row_range().end as usize).min(context.params.mi_rows);
             let tile_cols = tile.mi_col_range().start as usize..(tile.mi_col_range().end as usize).min(context.params.mi_cols);
-            parse.coeff_ctx.reset_for_tile_chroma(tile_rows.clone(), tile_cols.clone(), chroma)
-                .map_err(|e| inter_tile_coeff_context_error(&e))?;
+            parse.coeff_ctx.reset_for_tile_chroma(tile_rows.clone(), tile_cols.clone(), chroma).map_err(|e| inter_tile_coeff_context_error(&e))?;
             let delta_q_state = DeltaQState::new(context.sequence, context.core)?;
             let segment_id_state = if let Some(seg) = context.core.segmentation_params.as_ref().filter(|s| s.segmentation_enabled) {
                 let prediction_rows = (seg.segmentation_update_map && seg.segmentation_temporal_update).then_some(context.params.sb_h4);
@@ -780,20 +779,9 @@ inter_fns! {
         filters.append(tile_filters);
         Ok(())
     };
-    fn inter_tile_coeff_context_error(error: &TileCoeffStateError) -> crate::DecodeError => match error {
-        TileCoeffStateError::Allocation(_) => inter_allocation!("inter coefficient context state"),
-        _ => DecodeHeaderStateError::InvalidInterTileConstructionState.into(),
-    };
-    fn inter_tile_segment_id_error(error: &TileSegmentIdStateError) -> crate::DecodeError => match error {
-        TileSegmentIdStateError::Allocation { .. } => inter_allocation!("inter segment id state"),
-        TileSegmentIdStateError::EmptyDimensions { .. } | TileSegmentIdStateError::ArithmeticOverflow { .. } =>
-            DecodeHeaderStateError::InvalidInterTileConstructionState.into(),
-    };
-    fn inter_tile_block_decoded_error(error: &TileBlockDecodedStateError) -> crate::DecodeError => match error {
-        TileBlockDecodedStateError::InvalidPlanes { .. } | TileBlockDecodedStateError::EmptySuperblock
-        | TileBlockDecodedStateError::InvalidSubsampling { .. } | TileBlockDecodedStateError::Overflow =>
-            DecodeHeaderStateError::InvalidInterTileConstructionState.into(),
-    };
+    fn inter_tile_coeff_context_error(e: &TileCoeffStateError) -> crate::DecodeError => if matches!(e, TileCoeffStateError::Allocation(_)) { inter_allocation!("inter coefficient context state") } else { DecodeHeaderStateError::InvalidInterTileConstructionState.into() };
+    fn inter_tile_segment_id_error(e: &TileSegmentIdStateError) -> crate::DecodeError => if matches!(e, TileSegmentIdStateError::Allocation { .. }) { inter_allocation!("inter segment id state") } else { DecodeHeaderStateError::InvalidInterTileConstructionState.into() };
+    fn inter_tile_block_decoded_error(_: &TileBlockDecodedStateError) -> crate::DecodeError => DecodeHeaderStateError::InvalidInterTileConstructionState.into();
     fn inter_tile_grid_error(error: &TileGridConstructionError, allocation_context: &'static str) -> crate::DecodeError => match error {
         TileGridConstructionError::Allocation => splot_recon::ReconError::WorkspaceAllocationFailed { plane: PlaneId::Y, context: allocation_context }.into(),
         TileGridConstructionError::EmptyDimensions | TileGridConstructionError::ReversedDimensions | TileGridConstructionError::AreaOverflow =>
@@ -832,8 +820,8 @@ inter_fns! {
                 continue;
             };
             let command = &deferred_recon::InterReconCommand::from_resolved(resolved, placement, entry.publication.tree_block(superblock.origin));
-            let placed = &command.placed;
-            let safe = !placed.block.reads_current_frame()
+            let placed = &command.placed.geom;
+            let safe = !command.placed.block.reads_current_frame()
                 && (!skipped_any || (placed.luma_w() >= 8 && placed.luma_h() >= 8
                     && [placed.chroma_luma_x(), placed.chroma_luma_y(), placed.chroma_luma_w(), placed.chroma_luma_h()]
                         == [placed.luma_x(), placed.luma_y(), placed.luma_w(), placed.luma_h()]));

@@ -11,7 +11,7 @@ use splot_recon::{
     predict_intra_dc_rect_value, predict_intra_ibp_dc_rect_into_with,
 };
 
-use super::super::{PlacedInterBlock, mc};
+use super::super::{PlacedInterGeometry, mc};
 use super::MI_SIZE;
 use crate::Result;
 use crate::bitstream::tile_payload::{GeneralIntraResidualError, TileBlockDecodedState};
@@ -25,19 +25,8 @@ inter_structs! {
         pub(super) plane: ReconPlaneId, pub(super) sub_x: u32, pub(super) sub_y: u32,
         pub(super) x: usize, pub(super) y: usize, pub(super) size: IntraRectBlockSize, sample_start: usize,
     }
-    #[derive(Debug)] pub struct InterIntraScratch[T] {
+    #[derive(Debug, Default)] pub struct InterIntraScratch[T] {
         planes: [Option<InterIntraPlanePrediction>; 3], plane_count: usize, samples: Vec<T>, fallback_edge: Vec<T>,
-    }
-}
-
-impl<T> Default for InterIntraScratch<T> {
-    fn default() -> Self {
-        Self {
-            planes: [None; 3],
-            plane_count: 0,
-            samples: Vec::new(),
-            fallback_edge: Vec::new(),
-        }
     }
 }
 
@@ -73,7 +62,7 @@ inter_fns! {
     #[expect(clippy::too_many_arguments)]
     pub(super) fn predict_interintra_planes[T: ReconSample](
         backend: SimdBackend, scratch: &mut InterIntraScratch<T>, workspace: &CurrentFrameWorkspace<T>,
-        placed: &PlacedInterBlock, block_decoded: &TileBlockDecodedState, mode: InterIntraMode,
+        placed: PlacedInterGeometry, block_decoded: &TileBlockDecodedState, mode: InterIntraMode,
         enable_ibp: bool, bit_depth: BitDepth,
     ) -> Result<()> => {
         scratch.reset();

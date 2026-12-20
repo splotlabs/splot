@@ -41,46 +41,47 @@ impl InterPlacement {
         };
         pub(super) fn luma((row, col, w, h): (usize, usize, usize, usize)) -> [u32; 4] => [col, row, w, h].map(|v| (v * 4) as u32);
         pub(super) fn predict_chroma(self) -> bool => self.sub8x8_chroma.is_some();
-        #[cfg_attr(not(debug_assertions), inline(always))]
-        pub(super) fn place(self, rect: (usize, usize, usize, usize), block: InterBlock) -> PlacedInterBlock => {
-            let ([x, y], [cw, ch]) = (self.chroma_mi_origin, self.chroma_mi_size);
-            let chroma_luma = [x, y, u16::from(cw), u16::from(ch)].map(|v| u32::from(v) * 4);
-            PlacedInterBlock { luma: Self::luma(rect), chroma_luma, predict_chroma: self.predict_chroma(), sub8x8_chroma: self.sub8x8_chroma == Some(true), interintra_chroma: self.interintra_chroma, interintra_edges: self.interintra_edges, block }
+        #[cfg_attr(not(debug_assertions), inline(always))] pub(super) fn place_geom(self, rect: (usize, usize, usize, usize)) -> PlacedInterGeometry => {
+            let chroma_luma = [self.chroma_mi_origin[0], self.chroma_mi_origin[1], u16::from(self.chroma_mi_size[0]), u16::from(self.chroma_mi_size[1])].map(|v| u32::from(v) * 4);
+            PlacedInterGeometry { luma: Self::luma(rect), chroma_luma, predict_chroma: self.predict_chroma(), sub8x8_chroma: self.sub8x8_chroma == Some(true), interintra_chroma: self.interintra_chroma, interintra_edges: self.interintra_edges }
         };
+        #[cfg_attr(not(debug_assertions), inline(always))] pub(super) fn place(self, rect: (usize, usize, usize, usize), block: InterBlock) -> PlacedInterBlock => { let g = self.place_geom(rect); PlacedInterBlock { luma: g.luma, chroma_luma: g.chroma_luma, predict_chroma: g.predict_chroma, sub8x8_chroma: g.sub8x8_chroma, interintra_chroma: g.interintra_chroma, interintra_edges: g.interintra_edges, block } };
     }
 }
 
 inter_fns! {
+    #[expect(clippy::too_many_arguments)] pub fn reconstruct_placed_inter_block[T: ReconSample](backend: splot_core::simd::SimdBackend, interintra_scratch: &mut super::interintra::InterIntraScratch<T>, workspace: &mut CurrentFrameWorkspace<T>, placed: &PlacedInterBlock, block_decoded: &TileBlockDecodedState, lists: super::super::BlockLists<'_, T>, reference: &InterReferenceState<T>, bit_depth: BitDepth, enable_ibp: bool, tile_offset: ByteOffset) -> Result<()> => reconstruct_placed_inter_ref(backend, interintra_scratch, workspace, placed.as_ref(), block_decoded, lists, reference, bit_depth, enable_ibp, tile_offset);
+
     #[cold] #[inline(never)] #[expect(clippy::too_many_arguments)]
-    pub fn reconstruct_placed_inter_block[T: ReconSample](
+    pub(super) fn reconstruct_placed_inter_ref[T: ReconSample](
         backend: splot_core::simd::SimdBackend, interintra_scratch: &mut super::interintra::InterIntraScratch<T>,
-        workspace: &mut CurrentFrameWorkspace<T>, placed: &PlacedInterBlock, block_decoded: &TileBlockDecodedState,
+        workspace: &mut CurrentFrameWorkspace<T>, placed: PlacedInterRef<'_>, block_decoded: &TileBlockDecodedState,
         lists: super::super::BlockLists<'_, T>, reference: &InterReferenceState<T>, bit_depth: BitDepth,
         enable_ibp: bool, tile_offset: ByteOffset,
     ) -> Result<()> => {
         if let Some(prediction) = placed.block.interintra {
-            super::predict_interintra_planes(backend, interintra_scratch, workspace, placed, block_decoded, prediction.mode(), enable_ibp, bit_depth)?;
+            super::predict_interintra_planes(backend, interintra_scratch, workspace, placed.geom, block_decoded, prediction.mode(), enable_ibp, bit_depth)?;
         }
         let held = super::super::hold_inter_block_references(lists, reference, placed)?;
         held.predict_into(backend, &mut CurrentFrameSurface::Frame(workspace), placed, tile_offset)?;
         if placed.block.bawp.enabled {
-            super::super::bawp::apply_bawp(backend, workspace, held.reference0_samples(), placed, placed.block.bawp, placed.block.mv, tile_offset)?;
+            super::super::bawp::apply_bawp(backend, workspace, held.reference0_samples(), placed.geom, placed.block.bawp, placed.block.mv, tile_offset)?;
         }
         if let Some(interintra) = placed.block.interintra {
             for (p, samples) in interintra_scratch.planes() {
                 match interintra {
                     InterIntraPrediction::SmoothMask { mode } => workspace.blend_smooth_interintra_rect_with(backend, p.plane, p.x, p.y, p.size, mode, samples),
-                    InterIntraPrediction::WedgeMask { wedge_index, .. } => workspace.blend_wedge_interintra_rect_with(backend, p.plane, p.x, p.y, p.size, placed.luma_w(), placed.luma_h(), usize::from(wedge_index), p.sub_x, p.sub_y, samples),
+                    InterIntraPrediction::WedgeMask { wedge_index, .. } => workspace.blend_wedge_interintra_rect_with(backend, p.plane, p.x, p.y, p.size, placed.geom.luma_w(), placed.geom.luma_h(), usize::from(wedge_index), p.sub_x, p.sub_y, samples),
                 }?;
             }
         }
         Ok(())
     };
 
-    pub fn reconstruct_pure_inter_block_u16(backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, u16>, placed: &PlacedInterBlock, lists: super::super::BlockLists<'_, u16>, reference: &InterReferenceState<u16>) -> Result<()> => reconstruct_pure_inter_block(backend, sink, placed, lists, reference, ByteOffset::new(0));
+    pub fn reconstruct_pure_inter_block_u16(backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, u16>, placed: &PlacedInterBlock, lists: super::super::BlockLists<'_, u16>, reference: &InterReferenceState<u16>) -> Result<()> => reconstruct_pure_inter_block(backend, sink, placed.as_ref(), lists, reference, ByteOffset::new(0));
     #[inline]
-    pub fn reconstruct_pure_inter_block[T: ReconSample](
-        backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, placed: &PlacedInterBlock,
+    pub(super) fn reconstruct_pure_inter_block[T: ReconSample](
+        backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, placed: PlacedInterRef<'_>,
         lists: super::super::BlockLists<'_, T>, reference: &InterReferenceState<T>, tile_offset: ByteOffset,
     ) -> Result<()> => {
         let held = super::super::hold_inter_block_references(lists, reference, placed)?;
@@ -95,17 +96,17 @@ inter_fns! {
     #[cfg(feature = "block-evidence")]
     fn observe_translation[T: ReconSample](
         selection: crate::block_evidence::Selection<'_>, samples: super::super::reference::ReferenceSamples<'_, T>,
-        format: splot_recon::PixelFormat, placed: &PlacedInterBlock, slots: &[u32], offset: ByteOffset,
+        format: splot_recon::PixelFormat, placed: PlacedInterRef<'_>, slots: &[u32], offset: ByteOffset,
     ) => {
         use crate::block_evidence::{BlockReference, PredictionOperand, PredictionOperation};
         let plane = selection.plane;
         if placed.block.ref_frame1.is_some() || placed.block.warp_params[0].is_some() || placed.block.bawp.enabled
-            || placed.block.interintra.is_some() || (plane != ReconPlaneId::Y && !placed.predict_chroma) || samples.scaling(plane).is_scaled()
+            || placed.block.interintra.is_some() || (plane != ReconPlaneId::Y && !placed.geom.predict_chroma) || samples.scaling(plane).is_scaled()
         { return; }
         let Ok(list_index) = u8::try_from(placed.block.ref_frame0) else { return; };
         let Some(&slot) = slots.get(usize::from(list_index)) else { return; };
         let Some((_, sub_x, sub_y)) = mc::mc_planes(format).into_iter().find(|&(id, ..)| id == plane) else { return; };
-        let Some(put) = mc::unscaled_put(placed.motion_compensation_rect(), plane, (sub_x, sub_y), placed.block.mv, samples) else { return; };
+        let Some(put) = mc::unscaled_put(placed.geom.motion_compensation_rect(), plane, (sub_x, sub_y), placed.block.mv, samples) else { return; };
         if !selection.inside(put.rect) { return; }
         let Some(filter) = put.horizontal_filter(placed.block.interp) else { return; };
         let x = filter.origin[0] + (selection.point.x() - put.rect.x()) as i32;
@@ -125,11 +126,11 @@ inter_fns! {
         );
     };
 
-    pub fn predict_refined_inter_block_u16(backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, u16>, units: &mut mc::RefinedUnits, placed: &PlacedInterBlock, refinemv: (bool, bool), refs: (super::super::BlockLists<'_, u16>, &InterReferenceState<u16>), predict: bool) -> Result<()> => predict_refined_inter_block(backend, sink, units, placed, refinemv, refs, predict, ByteOffset::new(0), |_| Ok(()));
+    pub fn predict_refined_inter_block_u16(backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, u16>, units: &mut mc::RefinedUnits, placed: &PlacedInterBlock, refinemv: (bool, bool), refs: (super::super::BlockLists<'_, u16>, &InterReferenceState<u16>), predict: bool) -> Result<()> => predict_refined_inter_block(backend, sink, units, placed.as_ref(), refinemv, refs, predict, ByteOffset::new(0), |_| Ok(()));
     #[expect(clippy::too_many_arguments)]
-    pub fn predict_refined_inter_block[T: ReconSample](
+    pub(super) fn predict_refined_inter_block[T: ReconSample](
         backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, units: &mut mc::RefinedUnits,
-        placed: &PlacedInterBlock, (use_refinemv, refinemv_switchable): (bool, bool),
+        placed: PlacedInterRef<'_>, (use_refinemv, refinemv_switchable): (bool, bool),
         (lists, reference): (super::super::BlockLists<'_, T>, &InterReferenceState<T>),
         predict: bool, tile_offset: ByteOffset, records: impl FnOnce(&mc::RefinedUnits) -> Result<()>,
     ) -> Result<()> => {
@@ -143,12 +144,12 @@ inter_fns! {
     };
 
     #[cfg(feature = "block-evidence")]
-    pub(super) fn capture_inter_prediction[T: ReconSample](sink: &CurrentFrameSurface<'_, '_, T>, placed: &PlacedInterBlock) => {
+    pub(super) fn capture_inter_prediction[T: ReconSample](sink: &CurrentFrameSurface<'_, '_, T>, placed: PlacedInterRef<'_>) => {
         use crate::block_evidence::stages;
         let Some(plane) = stages::selected_plane() else { return; };
         let (format, chroma) = (sink.info().pixel_format(), plane != ReconPlaneId::Y);
-        if chroma && !placed.predict_chroma { return; }
-        let (x, y, w, h) = placed.motion_compensation_rect().plane_rect(
+        if chroma && !placed.geom.predict_chroma { return; }
+        let (x, y, w, h) = placed.geom.motion_compensation_rect().plane_rect(
             plane, u32::from(u8::from(chroma) * format.subsampling_x()), u32::from(u8::from(chroma) * format.subsampling_y()),
         );
         if let Ok(rect) = splot_recon::PlaneRect::new(x, y, w, h) {
