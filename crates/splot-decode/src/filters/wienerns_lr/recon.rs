@@ -182,8 +182,6 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
         pub const fn set_cfl_ds_filter_index(&mut self, index: u8) => self.fields.cfl_ds_filter_index = index;
         /// Sets the GDF reference-frame context, or `None` when GDF reference guidance is absent.
         pub const fn set_gdf_reference_context(&mut self, context: Option<GdfReferenceContext>) => self.fields.gdf_reference = context;
-        pub(crate) fn into_owned_filter_setup_published(self, core: Arc<FrameHeaderCore>, disable_loopfilters_across_tiles: bool, progress: Arc<FrameProgress<T>>) -> Result<OwnedFilterSetup<T>> =>
-            self.into_owned_filter_setup(core, disable_loopfilters_across_tiles, Some(progress));
         pub(crate) fn into_owned_filter_setup(self, core: Arc<FrameHeaderCore>, disable_loopfilters_across_tiles: bool, progress: Option<Arc<FrameProgress<T>>>) -> Result<OwnedFilterSetup<T>> => {
             let fits = T::try_from_u16(self.fields.bit_depth.max_sample()).is_ok();
             let setup = self.fields.build_core(core, disable_loopfilters_across_tiles, fits)?;

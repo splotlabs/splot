@@ -184,7 +184,7 @@ impl InterFrameParse {
             }
             tile.flush_deblock_records();
             parse_progress.finish_records(&mut records);
-            let (filter_setup, _) = filter_sink_setup.deferred_filter_setup(
+            let filter_setup = filter_sink_setup.deferred_filter_setup(
                 info, plane_sizes,
                 InterFilterInputs {
                     #[cfg(feature = "block-evidence")] stage_capture: None,
