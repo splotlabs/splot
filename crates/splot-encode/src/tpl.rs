@@ -30,14 +30,14 @@ use crate::rd::log2_q8;
 
 /// The largest qindex decrease the model gives a frame.
 pub(crate) const MAX_TPL_QINDEX_DECREASE: i32 = 32;
-const MAX_PYRAMID_TPL_DECREASE: i32 = 32;
+const MAX_PYRAMID_TPL_DECREASE: i32 = 24;
 /// The qindex increase per mini-GOP layer below the top one.
 pub(crate) const LAYER_QINDEX_OFFSET: i32 = 2;
 /// The share of its importance decrease a frame keeps, in percent, by mini-
 /// GOP layer (key and base frames first); deeper layers keep the last.
 const LAYER_DECREASE_PERCENT: [i32; 4] = [100, 50, 25, 0];
 const PYRAMID_DECREASE_PERCENT: [i32; 6] = [100, 50, 25, 12, 6, 0];
-const PYRAMID_LAYER_STEP: i32 = 3;
+const PYRAMID_LAYER_STEP: i32 = 2;
 /// The smallest complexity a block adds: even a perfect prediction costs
 /// mode and vector bits.
 const MIN_BLOCK_COMPLEXITY: u32 = 128;
@@ -308,6 +308,8 @@ pub(crate) fn analyze_with(
                     node.frame.layer,
                     node.frame.refresh_frame_flags != 0,
                 )
+            } else if node.frame.frame_type == FrameType::Key {
+                key_qindex_offset(decrease)
             } else {
                 layer_qindex_offset(decrease, node.frame.layer)
             };
@@ -336,12 +338,27 @@ pub(crate) fn analyze_with(
         .collect()
 }
 
+/// Key frames anchor the entire keyint GOP rather than a single mini-GOP;
+/// when propagation persists past a single mini-GOP (`decrease > 16`), give
+/// them a deeper reduction while sparing low-propagation high-motion clips.
+fn key_qindex_offset(decrease: i32) -> i32 {
+    let extra = (decrease - 16).max(0) * 3 / 4;
+    -(decrease + extra).min(44)
+}
+
 /// The frame qindex offset of an importance `decrease` at mini-GOP `layer`.
 fn layer_qindex_offset(decrease: i32, layer: u8) -> i32 {
+    if decrease == 0 && layer == 0 {
+        return 2 * LAYER_QINDEX_OFFSET;
+    }
     let last = LAYER_DECREASE_PERCENT.len() - 1;
     let percent = LAYER_DECREASE_PERCENT[usize::from(layer).min(last)];
-    -(decrease * percent / 100).min(MAX_TPL_QINDEX_DECREASE)
-        + i32::from(layer) * LAYER_QINDEX_OFFSET
+    let max_dec = if layer == 0 {
+        24
+    } else {
+        MAX_TPL_QINDEX_DECREASE
+    };
+    -(decrease * percent / 100).min(max_dec) + i32::from(layer) * LAYER_QINDEX_OFFSET
 }
 
 fn pyramid_qindex_offset(
@@ -351,16 +368,20 @@ fn pyramid_qindex_offset(
     layer: u8,
     is_ref: bool,
 ) -> i32 {
+    if frame_type == FrameType::Key {
+        return key_qindex_offset(decrease);
+    }
     let max_dec = match mini_gop_max_layer {
-        0..=2 => 16,
-        3 => 28,
+        0..=2 => 14,
+        3 => 22,
         _ => MAX_PYRAMID_TPL_DECREASE,
     };
-    if frame_type == FrameType::Key {
-        return -decrease.min(MAX_PYRAMID_TPL_DECREASE);
-    }
     if layer == 0 {
-        return -decrease.min(max_dec);
+        return if decrease == 0 {
+            2 * LAYER_QINDEX_OFFSET
+        } else {
+            -decrease.min(max_dec)
+        };
     }
     let layer_offset =
         i32::from(layer).min(2) * PYRAMID_LAYER_STEP + i32::from(layer.saturating_sub(2));
@@ -731,8 +752,12 @@ mod tests {
     #[test]
     fn upper_layers_keep_a_shrinking_share_of_the_decrease() {
         let offsets = [0, 1, 2, 3, 5].map(|layer| layer_qindex_offset(40, layer));
-        assert_eq!(offsets, [-32, -18, -6, 6, 10]);
+        assert_eq!(offsets, [-24, -18, -6, 6, 10]);
+        assert_eq!(layer_qindex_offset(0, 0), 4);
         assert_eq!(layer_qindex_offset(0, 2), 4);
+        assert_eq!(key_qindex_offset(10), -10);
+        assert_eq!(key_qindex_offset(32), -44);
+        assert_eq!(key_qindex_offset(40), -44);
     }
 
     #[test]
@@ -843,14 +868,15 @@ mod tests {
 
     #[test]
     fn pyramid_qindex_offset_scales_with_mini_gop_depth() {
-        assert_eq!(pyramid_qindex_offset(25, 2, FrameType::Inter, 0, true), -16);
-        assert_eq!(pyramid_qindex_offset(25, 2, FrameType::Inter, 2, false), 6);
-        assert_eq!(pyramid_qindex_offset(25, 3, FrameType::Inter, 0, true), -25);
-        assert_eq!(pyramid_qindex_offset(25, 3, FrameType::Inter, 3, false), 7);
-        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 0, true), -32);
-        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 3, true), 3);
-        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 4, false), 8);
-        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Key, 0, true), -32);
+        assert_eq!(pyramid_qindex_offset(25, 2, FrameType::Inter, 0, true), -14);
+        assert_eq!(pyramid_qindex_offset(25, 2, FrameType::Inter, 2, false), 4);
+        assert_eq!(pyramid_qindex_offset(25, 3, FrameType::Inter, 0, true), -22);
+        assert_eq!(pyramid_qindex_offset(25, 3, FrameType::Inter, 3, false), 5);
+        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 0, true), -24);
+        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 3, true), 1);
+        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 4, false), 6);
+        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Key, 0, true), -44);
+        assert_eq!(pyramid_qindex_offset(0, 3, FrameType::Inter, 0, true), 4);
     }
 
     #[test]
@@ -893,7 +919,7 @@ mod tests {
         let leaf_1 = res.iter().find(|f| f.display_index == 1).unwrap();
         assert!(base_16.qindex_offset < mid_8.qindex_offset);
         assert!(mid_8.qindex_offset < leaf_1.qindex_offset);
-        assert_eq!(leaf_1.qindex_offset, 8);
+        assert_eq!(leaf_1.qindex_offset, 6);
     }
 
     #[test]
