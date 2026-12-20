@@ -6,7 +6,7 @@
 
 use crate::error::{bounds_err, len_err, oob, ovf, stride_err};
 use crate::intra_dc_math::validate_sample_type;
-use crate::plane_buf::{PlaneSamples, StridedMut};
+use crate::plane_buf::PlaneSamples;
 use crate::{
     DecodedFrame, DecodedFrameInfo, FramePlaneSamples, FramePlanes, FrameRef, IntraRectBlockSize,
     KernelSelection, PixelFormat, Plane, PlaneBuf, PlaneId, PlaneMut, PlanePool, PlaneRect,
@@ -206,11 +206,11 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         "The target `Self::with_contiguous_rect_mut` runs on, or `None` if clipped or invalid."
         fn rect_mut(&mut self, pl: PlaneId, rc: PlaneRect) -> Option<(&mut [T], usize)> => if let Self::Frame(w) = self { w.plane_mut(pl).ok()?.rect_mut(rc) } else { self.contiguous_rect(pl, rc).ok()? };
         "`Self::rect_mut` as rows that borrow only the rectangle."
-        fn rect_rows_mut(&mut self, pl: PlaneId, rc: PlaneRect) -> Option<StridedMut<'_, T>> => self.rect_mut(pl, rc).and_then(|(s, st)| StridedMut::new(s, st, rc.width(), rc.height()));
+        fn rect_rows_mut(&mut self, pl: PlaneId, rc: PlaneRect) -> Option<PlaneMut<'_, T>> => self.rect_mut(pl, rc).and_then(|(s, st)| PlaneMut::new(s, st, rc.width(), rc.height()));
         "`Self::chroma_rects_mut` as rows that borrow only the rectangles."
-        fn chroma_rect_rows_mut(&mut self, rc: PlaneRect) -> Option<[StridedMut<'_, T>; 2]> => {
+        fn chroma_rect_rows_mut(&mut self, rc: PlaneRect) -> Option<[PlaneMut<'_, T>; 2]> => {
             let [(u, u_st), (v, v_st)] = self.chroma_rects_mut(rc)?;
-            Some([StridedMut::new(u, u_st, rc.width(), rc.height())?, StridedMut::new(v, v_st, rc.width(), rc.height())?])
+            Some([PlaneMut::new(u, u_st, rc.width(), rc.height())?, PlaneMut::new(v, v_st, rc.width(), rc.height())?])
         };
         "Writes one contiguous rectangular prediction block using caller-selected `backend`."
         fn write_rect_block_with(&mut self, be: SimdBackend, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize, s: &[T]) -> Result<()> => self.write_rect_with(be, pl, checked_sample_block_rect(x, y, sz, s.len())?, s, sz.width());
@@ -437,7 +437,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         "Borrows the workspace as an immutable `FrameRef` without copying."
         fn as_frame_ref(&self) -> Result<FrameRef<'_, T>> => { let (y, u, v) = map_planes(&self.y, self.u.as_ref(), self.v.as_ref(), CurrentFramePlane::as_plane_ref)?; Ok(FrameRef::from_parts(self.info, y, u, v)) };
         "Borrows all present planes mutably as disjoint `PlaneMut` views without copying."
-        fn planes_mut(&mut self) -> Result<[Option<PlaneMut<'_, T>>; 3]> => { let (y, u, v) = map_planes(&mut self.y, self.u.as_mut(), self.v.as_mut(), |pl| { pl.ensure_whole_plane()?; Ok(PlaneMut::from_parts(&mut pl.samples, pl.stride, pl.storage_size, pl.visible_rect)) })?; Ok([Some(y), u, v]) };
+        fn planes_mut(&mut self) -> Result<[Option<PlaneMut<'_, T>>; 3]> => { let (y, u, v) = map_planes(&mut self.y, self.u.as_mut(), self.v.as_mut(), |pl| { pl.ensure_whole_plane()?; let (avail, sz) = (pl.samples.len(), pl.storage_size); PlaneMut::new(&mut pl.samples, pl.stride, sz.width(), sz.height()).ok_or(len_err(pl.stride * sz.height(), avail)) })?; Ok([Some(y), u, v]) };
         "Hands this workspace's sample buffers to the next frame that needs them."
         #[must_use] fn into_plane_samples(mut self) -> FramePlaneSamples<T> => FramePlaneSamples::new(self.y.samples.take(), self.u.as_mut().map(|p| p.samples.take()), self.v.as_mut().map(|p| p.samples.take()));
         "Returns all backing samples for `plane`, including padding if present."

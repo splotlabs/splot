@@ -5,13 +5,14 @@
 use splot_recon::BitDepth;
 use splot_recon::{
     CellPlacement, CurrentFrameSurface, CurrentFrameWorkspace, DecodedFrameInfo, ExtWarpOutput,
-    InterpolationFilter, PixelFormat, PlaneId, PlaneRect, PlaneSlice, PreparedWarpPrediction,
-    ReconError, ReconSample, SubpelPredictParams, UnscaledPut, WARPED_BLOCK_SIZE,
-    WarpPredictBlockParams, WarpShear, ext_warp_predict_block_with, refinemv_window_centre_with,
+    InterpolationFilter, PixelFormat, PlaneId, PlaneMut, PlaneRect, PlaneSlice,
+    PreparedWarpPrediction, ReconError, ReconSample, SubpelPredictParams, UnscaledPut,
+    WARPED_BLOCK_SIZE, WarpPredictBlockParams, WarpShear, ext_warp_predict_block_with,
+    refinemv_window_centre_with,
     subpel_predict_block_compound_average_fast_validated_strided_into_with,
     subpel_predict_block_compound_average_strided_into_with,
     subpel_predict_block_compound_intermediate_into_with, subpel_predict_block_strided_into_with,
-    subpel_put_block_with,
+    subpel_predict_rows_into_with, subpel_put_block_with,
 };
 
 use super::MotionVector;
@@ -292,14 +293,19 @@ mc_fns! {
     };
 
     #[inline]
-    pub(super) fn write_plane[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, plane: PlaneId, rect: PlaneRect, predict: impl FnOnce(&mut [T], usize) -> Result<()>) -> Result<()> => {
-        if let Some((output, stride)) = sink.rect_mut(plane, rect) { return predict(output, stride); }
+    pub(super) fn write_plane[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, plane: PlaneId, rect: PlaneRect, predict: impl FnOnce(PlaneMut<'_, T>) -> Result<()>) -> Result<()> => {
+        if let Some(output) = sink.rect_rows_mut(plane, rect) { return predict(output); }
         let len = rect.width().checked_mul(rect.height()).ok_or(ReconError::ArithmeticOverflow { context: "staged plane prediction sample count" })?;
         let mut staged = RecycledMcSamples::<T>::take();
         staged.clear();
         staged.resize(len, T::default());
-        predict(&mut staged, rect.width())?;
+        predict(PlaneMut::new(&mut staged, rect.width(), rect.width(), rect.height()).ok_or(ReconError::InvalidBounds { context: "staged plane prediction rows" })?)?;
         Ok(sink.write_rect_with(backend, plane, rect, &staged, rect.width())?)
+    };
+
+    /// The contiguous rows of a `write_plane` target, for predictors that still index by stride.
+    pub(super) fn whole_rows['a, T](output: PlaneMut<'a, T>) -> Result<(&'a mut [T], usize)> => {
+        Ok(output.into_full_rows().ok_or(ReconError::InvalidBounds { context: "whole-row prediction target" })?)
     };
 
     pub(super) fn predict_compound_into[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, offset: ByteOffset) -> Result<()> => {
@@ -312,8 +318,8 @@ mc_fns! {
                 }
                 let (x, y, w, h) = block.rect.plane_rect(plane, sx, sy);
                 let rect = PlaneRect::new(x, y, w, h)?;
-                write_plane(backend, sink, plane, rect, |out, stride| {
-                    predict_compound_plane_output(backend, info, (block, shears), (plane, rect, (sx, sy)), offset, buffers, (out, stride))
+                write_plane(backend, sink, plane, rect, |out| {
+                    predict_compound_plane_output(backend, info, (block, shears), (plane, rect, (sx, sy)), offset, buffers, whole_rows(out)?)
                 })
             })
         })
@@ -342,7 +348,7 @@ mc_fns! {
         plane: PlaneId, rect: McBlockRect, mv: MotionVector, interp: InterpolationFilter, (sx, sy): (u32, u32), offset: ByteOffset,
     ) -> Result<()> => {
         let (view, target, params) = plane_prediction(sink.info(), reference, plane, rect, mv, interp, sx, sy, offset)?;
-        write_plane(backend, sink, plane, target, |out, stride| Ok(subpel_predict_block_strided_into_with(backend, view, &params, out, stride)?))
+        write_plane(backend, sink, plane, target, |out| Ok(subpel_predict_rows_into_with(backend, view, &params, out)?))
     };
 
     /// Resolves a single-reference subpel plane slice, target rectangle, and parameters.
@@ -401,14 +407,16 @@ mc_fns! {
                     return Ok(true);
                 }
             }
-            write_plane(backend, sink, plane, target, |output, stride| {
+            write_plane(backend, sink, plane, target, |output| {
+                let (output, stride) = whole_rows(output)?;
                 Ok(ext_warp_predict_block_with(backend, &mut [(view, ExtWarpOutput::Clipped { output, stride })], &params, [bw, bh], bounds)?)
             })?;
             return Ok(false);
         };
         let (vw, vh) = (bw.min(dst.width().saturating_sub(px)), bh.min(dst.height().saturating_sub(py)));
         let (bw, bh) = if vw > 0 && vh > 0 { (vw, vh) } else { (bw, bh) };
-        write_plane(backend, sink, plane, PlaneRect::new(px, py, bw, bh)?, |out, stride| {
+        write_plane(backend, sink, plane, PlaneRect::new(px, py, bw, bh)?, |out| {
+            let (out, stride) = whole_rows(out)?;
             Ok(prepared.predict_clipped_into_with(backend, view, [px, py, bw, bh], out, stride)?)
         })?;
         Ok(false)

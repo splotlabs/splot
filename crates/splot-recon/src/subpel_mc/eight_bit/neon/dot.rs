@@ -388,8 +388,8 @@ impl<const CELL: bool, const P: usize> Job for Compound<'_, '_, CELL, P> {
     #[inline]
     fn mla(self, t: Neon) {
         let Compound(pairs, forward, outputs) = self;
-        for (blocks, (output, stride)) in pairs.into_iter().zip(outputs) {
-            super::mla_compound(t, CELL, blocks, forward, output, stride);
+        for (blocks, output) in pairs.into_iter().zip(outputs) {
+            super::mla_compound(t, CELL, blocks, forward, output);
         }
     }
 
@@ -397,11 +397,11 @@ impl<const CELL: bool, const P: usize> Job for Compound<'_, '_, CELL, P> {
     #[target_feature(enable = "neon,dotprod")]
     unsafe fn sdot(self, t: Neon) {
         let Compound(pairs, forward, outputs) = self;
-        for (blocks, (output, stride)) in pairs.into_iter().zip(outputs) {
+        for (blocks, output) in pairs.into_iter().zip(outputs) {
             if CELL {
-                super::sdot::compound_cell(t, blocks, forward, output, stride);
+                super::sdot::compound_cell(t, blocks, forward, output);
             } else {
-                super::sdot::compound_strips(t, blocks, forward, output, stride);
+                super::sdot::compound_strips(t, blocks, forward, output);
             }
         }
     }
@@ -410,11 +410,11 @@ impl<const CELL: bool, const P: usize> Job for Compound<'_, '_, CELL, P> {
     #[target_feature(enable = "neon,dotprod,i8mm")]
     unsafe fn usdot(self, t: Neon) {
         let Compound(pairs, forward, outputs) = self;
-        for (blocks, (output, stride)) in pairs.into_iter().zip(outputs) {
+        for (blocks, output) in pairs.into_iter().zip(outputs) {
             if CELL {
-                super::usdot::compound_cell(t, blocks, forward, output, stride);
+                super::usdot::compound_cell(t, blocks, forward, output);
             } else {
-                super::usdot::compound_strips(t, blocks, forward, output, stride);
+                super::usdot::compound_strips(t, blocks, forward, output);
             }
         }
     }
@@ -621,8 +621,7 @@ mod tests {
             let job = &Strip(
                 &block,
                 &mut Put::<u8> {
-                    output: &mut [],
-                    stride: 8,
+                    output: crate::PlaneMut::new(&mut [], 0, 0, 0).unwrap(),
                 },
             );
             for cap in [0, 1, 2] {
@@ -633,7 +632,11 @@ mod tests {
                 };
                 let mut out = [0u8; 64];
                 let (sel, info) = with_family_cap(cap, || {
-                    assert!(put(neon, &block, &mut out, 8));
+                    assert!(put(
+                        neon,
+                        &block,
+                        crate::PlaneMut::new(&mut out, 8, 8, 8).unwrap()
+                    ));
                     (run(neon, FamilyProbe(job)), family_info(job))
                 });
                 assert_eq!(
@@ -653,8 +656,7 @@ mod tests {
                     Strip(
                         &block,
                         &mut Put {
-                            output: &mut out,
-                            stride: 8,
+                            output: crate::PlaneMut::new(&mut out, 8, 8, 8).unwrap(),
                         },
                     ),
                 );

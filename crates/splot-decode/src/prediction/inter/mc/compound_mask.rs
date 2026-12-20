@@ -17,7 +17,8 @@ use splot_recon::{
 use super::super::mv_scaling::PlaneScaling;
 use super::{
     CompoundBlend, CompoundMcBlock, compound_average_weights_are_uniform, grown, mc_planes,
-    predict_compound_average_into, predict_plane, translational_compound_plane, write_plane,
+    predict_compound_average_into, predict_plane, translational_compound_plane, whole_rows,
+    write_plane,
 };
 use crate::Result;
 
@@ -85,7 +86,8 @@ mc_fns! {
             if let CompoundBlend::Average { implicit_mask, cwp_weight } = block.blend
                 && compound_average_weights_are_uniform(implicit_mask, cwp_weight, w, h, tr.plane.scalings, tr.plane.scalings, layout.frame)
             {
-                write_plane(backend, sink, plane, target, |out, stride| {
+                write_plane(backend, sink, plane, target, |out| {
+                    let (out, stride) = whole_rows(out)?;
                     Ok(predict_compound_average_into(backend, tr.plane.views, &tr.params, cwp_weight, None, None, out, stride)?)
                 })?;
                 continue;
@@ -93,7 +95,7 @@ mc_fns! {
             let len = w * h;
             let preds = if narrow { fill_intermediates(backend, &tr, &mut scratch.preds, len)?; Preds::Narrow([&scratch.preds[0][..len], &scratch.preds[1][..len]]) } else { fill_intermediates(backend, &tr, &mut scratch.wide, len)?; Preds::Wide([&scratch.wide[0][..len], &scratch.wide[1][..len]]) };
             let meta = (block.blend, (block.rect.luma_w, block.rect.luma_h), block.has_chroma && !block.sub8x8_chroma);
-            write_plane(backend, sink, plane, target, |out, stride| Ok(blend_plane(backend, meta, &layout, preds, &mut scratch.mask, (blend_out(out, bit_depth)?, stride), (bit_depth, T::TYPE_NAME))?))?;
+            write_plane(backend, sink, plane, target, |out| { let (out, stride) = whole_rows(out)?; Ok(blend_plane(backend, meta, &layout, preds, &mut scratch.mask, (blend_out(out, bit_depth)?, stride), (bit_depth, T::TYPE_NAME))?) })?;
         }
         Ok(())
     };

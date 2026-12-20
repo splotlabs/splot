@@ -6,7 +6,7 @@
 use super::super::block::{Block, Sink, Taps};
 use super::super::rows::{self, Average, Out, Prep, Put};
 use super::pairs;
-use crate::StridedMut;
+use crate::PlaneMut;
 use core::arch::x86_64::*;
 use fearless_simd::{Avx2, SimdBase, SimdFrom, i16x8, i16x16, u8x16, u8x32};
 
@@ -36,7 +36,7 @@ fn admits_put_cell(block: &Block<'_, u8>) -> bool {
     reason = "preserve direct cell call in byte put"
 )]
 #[inline(always)]
-fn put_cell(t: Avx2, block: &Block<'_, u8>, output: StridedMut<'_, u8>) -> bool {
+fn put_cell(t: Avx2, block: &Block<'_, u8>, output: PlaneMut<'_, u8>) -> bool {
     cell::put(t, block, block.w, output)
 }
 
@@ -45,7 +45,7 @@ fn put_cell(t: Avx2, block: &Block<'_, u8>, output: StridedMut<'_, u8>) -> bool 
     reason = "preserve direct strip call in byte put"
 )]
 #[inline(always)]
-fn put_strips(t: Avx2, block: &Block<'_, u8>, output: StridedMut<'_, u8>) -> bool {
+fn put_strips(t: Avx2, block: &Block<'_, u8>, output: PlaneMut<'_, u8>) -> bool {
     put_on(t, block, output);
     true
 }
@@ -58,7 +58,7 @@ pub(in crate::subpel_mc) struct BytePutEntry {
     pub(in crate::subpel_mc) required_features: &'static [&'static str],
     pub(in crate::subpel_mc) constraints: &'static str,
     pub(in crate::subpel_mc) admits: fn(&Block<'_, u8>) -> bool,
-    pub(in crate::subpel_mc) call: fn(Avx2, &Block<'_, u8>, StridedMut<'_, u8>) -> bool,
+    pub(in crate::subpel_mc) call: fn(Avx2, &Block<'_, u8>, PlaneMut<'_, u8>) -> bool,
 }
 
 macro_rules! declare_byte_put {
@@ -72,7 +72,7 @@ macro_rules! declare_byte_put {
             call: $call:expr $(,)?
         }
     ),+ $(,)?) => {
-        pub(in crate::subpel_mc) fn put(t: Avx2, block: &Block<'_, u8>, mut output: StridedMut<'_, u8>) -> bool {
+        pub(in crate::subpel_mc) fn put(t: Avx2, block: &Block<'_, u8>, mut output: PlaneMut<'_, u8>) -> bool {
             $(
                 if ($admits)(block) && ($call)(t, block, output.reborrow()) {
                     return true;
@@ -126,7 +126,7 @@ pub(in crate::subpel_mc) fn selected_byte_put(
     let mut scratch = vec![0u8; block.h * stride];
     BYTE_PUT_KERNELS.iter().find(|entry| {
         (entry.admits)(block)
-            && StridedMut::new(&mut scratch, stride, block.w, block.h)
+            && PlaneMut::new(&mut scratch, stride, block.w, block.h)
                 .is_some_and(|output| (entry.call)(t, block, output))
     })
 }
@@ -134,7 +134,7 @@ pub(in crate::subpel_mc) fn selected_byte_put(
 pub(super) fn put_pair(
     t: Avx2,
     blocks: [&Block<'_, u8>; 2],
-    outputs: [StridedMut<'_, u8>; 2],
+    outputs: [PlaneMut<'_, u8>; 2],
 ) -> bool {
     blocks
         .into_iter()
@@ -146,7 +146,7 @@ pub(super) fn compound_cell<const P: usize>(
     t: Avx2,
     pairs: [[&Block<'_, u8>; 2]; P],
     forward: i32,
-    outputs: [StridedMut<'_, u8>; P],
+    outputs: [PlaneMut<'_, u8>; P],
 ) -> bool {
     pairs.into_iter().zip(outputs).all(|(blocks, mut output)| {
         cell::compound(t, blocks, blocks[0].w, forward, output.reborrow())
@@ -158,7 +158,7 @@ pub(in crate::subpel_mc) fn compound_fullpel(
     t: Avx2,
     blocks: [&Block<'_, u8>; 2],
     forward: i32,
-    output: StridedMut<'_, u8>,
+    output: PlaneMut<'_, u8>,
 ) -> bool {
     if !fits(blocks[0]) || !fits(blocks[1]) {
         return false;
@@ -189,7 +189,7 @@ pub(super) fn compound_strips<const P: usize>(
     t: Avx2,
     pairs: [[&Block<'_, u8>; 2]; P],
     forward: i32,
-    outputs: [StridedMut<'_, u8>; P],
+    outputs: [PlaneMut<'_, u8>; P],
 ) -> bool {
     pairs
         .into_iter()
@@ -251,7 +251,7 @@ fearless_simd::kernel!(
 
 fearless_simd::kernel!(
     #[inline]
-    fn put_on(t: Avx2, block: &Block<'_, u8>, output: StridedMut<'_, u8>) {
+    fn put_on(t: Avx2, block: &Block<'_, u8>, output: PlaneMut<'_, u8>) {
         strips(t, block, &mut Put { output });
     }
 );
@@ -263,13 +263,13 @@ fearless_simd::kernel!(
         blocks: [&Block<'_, u8>; 2],
         forward: i32,
         pred0: &mut [i16],
-        output: StridedMut<'_, u8>,
+        output: PlaneMut<'_, u8>,
     ) {
         let (w, h) = (blocks[0].w, blocks[0].h);
         let Some(pred0) = pred0.get_mut(..w * h) else {
             return;
         };
-        let Some(stage) = StridedMut::new(&mut *pred0, w, w, h) else {
+        let Some(stage) = PlaneMut::new(&mut *pred0, w, w, h) else {
             return;
         };
         strips(t, blocks[0], &mut Prep { output: stage });
@@ -291,7 +291,7 @@ macro_rules! still_average {
         fearless_simd::kernel!(
             /// Stores the rounded mean of the samples of two `blocks`, at least one vector wide, in strips of that vector.
             #[inline]
-            fn $name(t: Avx2, blocks: [&Block<'_, u8>; 2], output: StridedMut<'_, u8>) {
+            fn $name(t: Avx2, blocks: [&Block<'_, u8>; 2], output: PlaneMut<'_, u8>) {
                 let mut output = output;
                 let (w, h) = (blocks[0].w, blocks[0].h);
                 let mean = |a: &[u8], b: &[u8], target: &mut [u8]| {
@@ -784,7 +784,7 @@ impl Horizontal {
 #[target_feature(enable = "avx2")]
 pub(in crate::subpel_mc) fn store_rows<const W: usize>(
     t: Avx2,
-    output: &mut StridedMut<'_, u8>,
+    output: &mut PlaneMut<'_, u8>,
     top: usize,
     values: __m256i,
 ) {
@@ -857,17 +857,13 @@ mod tests {
             win.origin([12, 12, 16, 192], [0, 0, 11, 15]).unwrap(),
         );
         let mut out = [0xa5u8; 16];
-        let view = StridedMut::new(&mut out, 4, 4, 4).unwrap();
+        let view = PlaneMut::new(&mut out, 4, 4, 4).unwrap();
         assert!(admits_put_cell(&blk) && !put_cell(token, &blk, view));
         assert_eq!(
             selected_byte_put(token, &blk, 4).map(|e| e.id),
             Some("subpel.byte-put.strips.avx2")
         );
-        assert!(put(
-            token,
-            &blk,
-            StridedMut::new(&mut out, 4, 4, 4).unwrap()
-        ));
+        assert!(put(token, &blk, PlaneMut::new(&mut out, 4, 4, 4).unwrap()));
         assert!(
             out.iter()
                 .map(|&v| u16::from(v))

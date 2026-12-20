@@ -408,8 +408,8 @@ def_fns! {
             let (unit_w, unit_h) = ((luma_unit_size >> sub_x).max(1), (luma_unit_size >> sub_y).max(1));
             let quant_delta = match plane { 1 => quant.delta_q_u_ac + base_uv_ac_delta_q, 2 => quant.delta_q_v_ac + base_uv_ac_delta_q, _ => 0 };
             let (q_thr, side) = adaptive_strength(quant.base_q_idx.saturating_add_signed(quant_delta), bit_depth);
-            let stride = view.stride_samples();
-            let mut plane_ctx = PlaneCtx::new(view.samples_mut(), stride, width, height, 0, height)?;
+            let (samples, stride) = view.full_rows_mut().ok_or(DeblockError::Workspace)?;
+            let mut plane_ctx = PlaneCtx::new(samples, stride, width, height, 0, height)?;
             let edge = |tile_edge: bool, (neg, pos): (usize, usize)| {
                 if disable_loopfilters_across_tiles && tile_edge { Ok(DeblockEdge::NONE) }
                 else { DeblockEdge::new(q_thr, side, neg, pos, false, false).ok_or(DeblockError::SampleFilter) }

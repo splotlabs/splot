@@ -142,7 +142,7 @@ fn compound_pair<T: ReconSample>(
     windows: [block::Window; 2],
     bounds: [[i32; 4]; 2],
     clip: (i32, u16),
-    [mut u_out, mut v_out]: [StridedMut<'_, T>; 2],
+    [mut u_out, mut v_out]: [PlaneMut<'_, T>; 2],
 ) -> bool {
     let filtered = windows
         .iter()
@@ -185,7 +185,7 @@ fn put_pair<T: ReconSample>(
     bounds: [i32; 4],
     views: [&PlaneSlice<'_, T>; 2],
     max: u16,
-    [mut first, mut second]: [StridedMut<'_, T>; 2],
+    [mut first, mut second]: [PlaneMut<'_, T>; 2],
 ) -> bool {
     if let (Some(u_s), Some(v_s), Some(first), Some(second)) = (
         T::u8_slice(views[0].samples()),
@@ -211,7 +211,7 @@ fn put_pair<T: ReconSample>(
 fn put_wide(
     backend: SimdBackend,
     block: &block::Block<'_, u16>,
-    output: StridedMut<'_, u16>,
+    output: PlaneMut<'_, u16>,
     max: u16,
 ) {
     block::kernels(backend, block, &mut Sink::PutWide { output, max }, None);
@@ -225,7 +225,7 @@ fn put_window<T: ReconSample>(
     bounds: [i32; 4],
     view: &PlaneSlice<'_, T>,
     max: u16,
-    mut output: StridedMut<'_, T>,
+    mut output: PlaneMut<'_, T>,
 ) -> bool {
     let in_place = window.origin(view.geometry(), bounds);
     if let (Some(origin), Some(samples), Some(output)) = (
@@ -257,7 +257,7 @@ fn put_emulated<T: ReconSample>(
     bounds: [i32; 4],
     view: &PlaneSlice<'_, T>,
     max: u16,
-    mut output: StridedMut<'_, T>,
+    mut output: PlaneMut<'_, T>,
 ) -> bool {
     if let (Some(view), Some(output)) = (view.as_u8(), output.reborrow().cast::<u8>()) {
         return block::with_block(backend, &window, view, bounds, 0, |block| {

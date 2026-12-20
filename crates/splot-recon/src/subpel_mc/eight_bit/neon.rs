@@ -11,9 +11,9 @@
 use super::super::CellPlacement;
 use super::super::block::{Block, Geometry, Sink, Taps, Window, is_cell};
 use super::super::cell::{Cell, Plane, Shape, Written, alone, cover};
-use super::super::rows::{Average, Out, Prep, Put, rows, rows_mut, span, store_pair};
+use super::super::rows::{Average, Out, Prep, Put, rows, span, store_pair, view_rows};
 use super::pairs;
-use crate::PlaneSlice;
+use crate::{PlaneMut, PlaneSlice};
 use core::arch::aarch64::*;
 use fearless_simd::{Bytes, Neon, SimdBase, SimdFrom, i8x16, i16x8, i32x4, u8x16, u64x2};
 
@@ -270,7 +270,7 @@ pub(in crate::subpel_mc) struct Strips<'a, 'b, O>(pub(in crate::subpel_mc) [Stri
 pub(in crate::subpel_mc) struct Compound<'a, 'b, const CELL: bool, const P: usize>(
     pub(in crate::subpel_mc) [[&'a Block<'b, u8>; 2]; P],
     pub(in crate::subpel_mc) i32,
-    pub(in crate::subpel_mc) [(&'a mut [u8], usize); P],
+    pub(in crate::subpel_mc) [PlaneMut<'a, u8>; P],
 );
 
 pub(in crate::subpel_mc) struct Windows<'a, 'b>(
@@ -278,8 +278,7 @@ pub(in crate::subpel_mc) struct Windows<'a, 'b>(
     pub(in crate::subpel_mc) [&'a Window; 2],
     pub(in crate::subpel_mc) [[i32; 4]; 2],
     pub(in crate::subpel_mc) i32,
-    pub(in crate::subpel_mc) &'a mut [u8],
-    pub(in crate::subpel_mc) usize,
+    pub(in crate::subpel_mc) PlaneMut<'a, u8>,
 );
 
 #[inline]
@@ -289,12 +288,11 @@ pub(in crate::subpel_mc) fn compound_windows(
     windows: &[Window; 2],
     bounds: [[i32; 4]; 2],
     forward: i32,
-    output: &mut [u8],
-    stride: usize,
+    output: PlaneMut<'_, u8>,
 ) -> bool {
     let references = views.map(|view| (view.samples(), view.geometry()));
     let windows = [&windows[0], &windows[1]];
-    let job = Windows(references, windows, bounds, forward, output, stride);
+    let job = Windows(references, windows, bounds, forward, output);
     dot::run(t, job)
 }
 
@@ -344,13 +342,8 @@ pub(in crate::subpel_mc) fn predict(t: Neon, block: &Block<'_, u8>, sink: &mut S
 }
 
 #[inline]
-pub(in crate::subpel_mc) fn put(
-    t: Neon,
-    block: &Block<'_, u8>,
-    output: &mut [u8],
-    stride: usize,
-) -> bool {
-    dot::run(t, Strip(block, &mut Put { output, stride }));
+pub(in crate::subpel_mc) fn put(t: Neon, block: &Block<'_, u8>, output: PlaneMut<'_, u8>) -> bool {
+    dot::run(t, Strip(block, &mut Put { output }));
     true
 }
 
@@ -358,16 +351,10 @@ pub(in crate::subpel_mc) fn put(
 pub(in crate::subpel_mc) fn put_pair(
     t: Neon,
     blocks: [&Block<'_, u8>; 2],
-    [(first, first_stride), (second, second_stride)]: [(&mut [u8], usize); 2],
+    [first, second]: [PlaneMut<'_, u8>; 2],
 ) -> bool {
-    let first = &mut Put {
-        output: first,
-        stride: first_stride,
-    };
-    let second = &mut Put {
-        output: second,
-        stride: second_stride,
-    };
+    let first = &mut Put { output: first };
+    let second = &mut Put { output: second };
     dot::run(
         t,
         Strips([Strip(blocks[0], first), Strip(blocks[1], second)]),
@@ -380,7 +367,7 @@ pub(in crate::subpel_mc) fn compound_cell<const P: usize>(
     t: Neon,
     pairs: [[&Block<'_, u8>; 2]; P],
     forward: i32,
-    outputs: [(&mut [u8], usize); P],
+    outputs: [PlaneMut<'_, u8>; P],
 ) -> bool {
     dot::run(t, Compound::<true, P>(pairs, forward, outputs));
     true
@@ -391,23 +378,16 @@ pub(in crate::subpel_mc) fn compound_fullpel(
     t: Neon,
     blocks: [&Block<'_, u8>; 2],
     forward: i32,
-    output: &mut [u8],
-    stride: usize,
+    output: PlaneMut<'_, u8>,
 ) -> bool {
-    fullpel_pair(t, blocks, forward, output, stride);
+    fullpel_pair(t, blocks, forward, output);
     true
 }
 
 fearless_simd::kernel!(
     #[inline]
-    fn fullpel_pair(
-        t: Neon,
-        blocks: [&Block<'_, u8>; 2],
-        forward: i32,
-        output: &mut [u8],
-        stride: usize,
-    ) {
-        fullpel(t, blocks, forward, output, stride);
+    fn fullpel_pair(t: Neon, blocks: [&Block<'_, u8>; 2], forward: i32, output: PlaneMut<'_, u8>) {
+        fullpel(t, blocks, forward, output);
     }
 );
 
@@ -416,7 +396,7 @@ pub(in crate::subpel_mc) fn compound_strips<const P: usize>(
     t: Neon,
     pairs: [[&Block<'_, u8>; 2]; P],
     forward: i32,
-    outputs: [(&mut [u8], usize); P],
+    outputs: [PlaneMut<'_, u8>; P],
 ) -> bool {
     dot::run(t, Compound::<false, P>(pairs, forward, outputs));
     true
@@ -436,13 +416,12 @@ fearless_simd::kernel!(
         cell: bool,
         blocks: [&Block<'_, u8>; 2],
         forward: i32,
-        output: &mut [u8],
-        stride: usize,
+        output: PlaneMut<'_, u8>,
     ) {
         if cell {
-            mla::compound_cell(t, blocks, forward, output, stride);
+            mla::compound_cell(t, blocks, forward, output);
         } else {
-            mla::compound_strips(t, blocks, forward, output, stride);
+            mla::compound_strips(t, blocks, forward, output);
         }
     }
 );
@@ -678,30 +657,25 @@ fn store_cell<const W: usize>(
     first: [int16x8_t; W],
     second: [int16x8_t; W],
     forward: i32,
-    output: &mut [u8],
-    stride: usize,
+    output: &mut PlaneMut<'_, u8>,
 ) {
     let averages: [uint8x8_t; W] = if forward == 8 {
         core::array::from_fn(|group| vqrshrun_n_s16::<5>(vaddq_s16(first[group], second[group])))
     } else {
         core::array::from_fn(|group| vqmovun_s16(blend(first[group], second[group], forward)))
     };
-    let at = |group: usize| {
-        if W == 4 {
-            2 * group * stride
-        } else {
-            group * stride
-        }
+    let Some(mut rows) = output.sub(0, 0, W, W).map(PlaneMut::into_rows) else {
+        return;
     };
-    for (group, values) in averages.into_iter().enumerate().take(W * W / 8) {
-        let Some(row) = output.get_mut(at(group)..) else {
+    for values in averages.into_iter().take(W * W / 8) {
+        let Some(a) = rows.next() else {
             return;
         };
         if W == 8 {
-            if let Some(slot) = row.first_chunk_mut::<8>() {
+            if let Some(slot) = a.first_chunk_mut::<8>() {
                 *slot = vget_lane_u64::<0>(vreinterpret_u64_u8(values)).to_le_bytes();
             }
-        } else if let Some((a, b)) = row.split_at_mut_checked(stride) {
+        } else if let Some(b) = rows.next() {
             store_pair(
                 a,
                 b,
@@ -721,19 +695,19 @@ fn load_u32(samples: &[u8], at: usize) -> u32 {
 
 #[inline(never)]
 #[target_feature(enable = "neon")]
-fn fullpel(t: Neon, blocks: [&Block<'_, u8>; 2], forward: i32, output: &mut [u8], stride: usize) {
+fn fullpel(t: Neon, blocks: [&Block<'_, u8>; 2], forward: i32, mut output: PlaneMut<'_, u8>) {
     let (front, back) = (vdupq_n_u8(forward as u8), vdupq_n_u8((16 - forward) as u8));
     if forward == 8 {
-        fullpel_rows(t, blocks, output, stride, |p0, p1| vrhaddq_u8(p0, p1));
+        fullpel_rows(t, blocks, &mut output, |p0, p1| vrhaddq_u8(p0, p1));
     } else if (0..=16).contains(&forward) {
-        fullpel_rows(t, blocks, output, stride, |p0, p1| {
+        fullpel_rows(t, blocks, &mut output, |p0, p1| {
             let low = vmull_u8(vget_low_u8(p0), vget_low_u8(front));
             let low = vmlal_u8(low, vget_low_u8(p1), vget_low_u8(back));
             let high = vmlal_high_u8(vmull_high_u8(p0, front), p1, back);
             vrshrn_high_n_u16::<4>(vrshrn_n_u16::<4>(low), high)
         });
     } else {
-        fullpel_rows(t, blocks, output, stride, |p0, p1| {
+        fullpel_rows(t, blocks, &mut output, |p0, p1| {
             let weigh = |p0: uint8x8_t, p1: uint8x8_t| {
                 let sum = vmulq_n_s16(widen(p0), forward as i16);
                 let sum = vmlaq_n_s16(sum, widen(p1), (16 - forward) as i16);
@@ -752,13 +726,12 @@ fn fullpel(t: Neon, blocks: [&Block<'_, u8>; 2], forward: i32, output: &mut [u8]
 fn fullpel_rows<'a>(
     t: Neon,
     blocks: [&Block<'a, u8>; 2],
-    output: &mut [u8],
-    stride: usize,
+    output: &mut PlaneMut<'_, u8>,
     average: impl Fn(uint8x16_t, uint8x16_t) -> uint8x16_t,
 ) {
     let [first, second] = blocks;
     let (w, h) = (first.w, first.h);
-    let Some((targets, target)) = rows_mut(output, 0, stride, w, h) else {
+    let Some((targets, target)) = view_rows(output, 0, w, h) else {
         return;
     };
     if w < 16 {

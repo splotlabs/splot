@@ -8,8 +8,8 @@ use super::{
     INTER_ROUND0, NUM_PHASES, NUM_TAPS, SCALE_SUBPEL_BITS, SUBPEL_FILTERS, SUBPEL_MASK,
     SubpelPredictParams, scaled_position,
 };
+use crate::PlaneMut;
 use crate::PlaneSlice;
-use crate::StridedMut;
 use fearless_simd::{Simd, i16x8, i32x4, prelude::*, u8x16, u16x8};
 
 #[derive(Clone, Copy)]
@@ -109,7 +109,7 @@ pub(super) fn compound_u16(
     forward: i32,
     max: u16,
     stage: &mut [i16],
-    mut output: StridedMut<'_, u16>,
+    mut output: PlaneMut<'_, u16>,
 ) {
     if blocks
         .iter()
@@ -132,11 +132,11 @@ pub(super) fn compound_u16_simd<S: Simd>(
     forward: i32,
     max: u16,
     stage: &mut [i16],
-    output: StridedMut<'_, u16>,
+    output: PlaneMut<'_, u16>,
 ) {
     let (w, h) = (blocks[0].w, blocks[0].h);
     let mut pred0 = [0i32; 64];
-    let Some(prep) = StridedMut::new(&mut pred0, w, w, h) else {
+    let Some(prep) = PlaneMut::new(&mut pred0, w, w, h) else {
         return;
     };
     run(simd, blocks[0], &mut Sink::Prep { output: prep }, stage);
@@ -158,7 +158,7 @@ pub(super) fn copy_compound_u16<S: Simd>(
     blocks: [&Block<'_, u16>; 2],
     forward: i32,
     max: u16,
-    output: &mut StridedMut<'_, u16>,
+    output: &mut PlaneMut<'_, u16>,
 ) {
     splot_core::in_scope!(simd, {
         let (w, h) = (blocks[0].w, blocks[0].h);
@@ -717,7 +717,7 @@ fn emit<S: Simd>(
             .bitcast::<u16x8<S>>()
     };
     let at = row * w + col;
-    let put_u8 = |output: &mut StridedMut<'_, u8>, (a, b): (i32x4<S>, i32x4<S>)| {
+    let put_u8 = |output: &mut PlaneMut<'_, u8>, (a, b): (i32x4<S>, i32x4<S>)| {
         store(
             output.row_mut(row),
             col,

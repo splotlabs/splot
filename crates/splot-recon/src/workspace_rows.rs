@@ -64,12 +64,9 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
             target.band_row(rc.y(), rc.height())?,
         );
         let (samples, st) = super::contiguous_span(&mut target.samples, st, rc.x(), ly, rc)?;
-        let mut view = PlaneMut::from_parts(
-            samples,
-            st,
-            rc.size(),
-            PlaneRect::new_unchecked(0, 0, rc.width(), rc.height()),
-        );
+        let len = samples.len();
+        let mut view = PlaneMut::new(samples, st, rc.width(), rc.height())
+            .ok_or(crate::error::len_err(st * rc.height(), len))?;
         write(&mut view).map(Some)
     }
     /// Runs `predict` over one block and the stored samples around it.
@@ -274,7 +271,7 @@ mod tests {
             );
         }
         let write = |r: &mut PlaneMut<'_, u16>| {
-            r.samples_mut().fill(9);
+            r.rows_mut().for_each(|row| row.fill(9));
             Ok::<_, ReconError>(())
         };
         assert!(matches!(
@@ -294,11 +291,12 @@ mod tests {
                 .all(|&s| s == 5)
         );
         assert_eq!(
-            w.with_rect_block_rows_mut(PlaneId::Y, 4, 4, blk(3, 2), |r| Ok::<_, ReconError>(
-                r.visible_size()
-            ))
+            w.with_rect_block_rows_mut(PlaneId::Y, 4, 4, blk(3, 2), |r| Ok::<_, ReconError>([
+                r.width(),
+                r.height()
+            ]))
             .unwrap(),
-            Some(PlaneSize::new(8, 4).unwrap())
+            Some([8, 4])
         );
     }
 

@@ -188,8 +188,7 @@ fn exercise_strips(
     let job = &neon::Strip(
         blk,
         &mut Put::<u8> {
-            output: &mut [],
-            stride: st,
+            output: crate::PlaneMut::new(&mut [], 0, 0, 0).unwrap(),
         },
     );
     let vert = blk.horizontal.is_none();
@@ -198,7 +197,7 @@ fn exercise_strips(
         "byte-put",
         (disp, family_info(job), true),
         (&bytes, true),
-        |out| neon::put(tok, black_box(blk), out, st),
+        |out| neon::put(tok, black_box(blk), rows(out, st, case.dimensions)),
     );
     if vert {
         return;
@@ -209,7 +208,8 @@ fn exercise_strips(
             (info.variant, info, false),
             (&bytes, ()),
             |output| {
-                fam.run(tok, neon::Strip(blk, &mut Put { output, stride: st }));
+                let output = rows(output, st, case.dimensions);
+                fam.run(tok, neon::Strip(blk, &mut Put { output }));
             },
         );
         if extra {
@@ -283,7 +283,11 @@ fn exercise_compound<const CELL: bool>(
     windows: [Window; 2],
 ) {
     let (blks, st, exp) = (black_box(blocks), case.stride, case.compound_pixels(preds));
-    let job = &neon::Compound::<CELL, 1>([blks], FORWARD, [(&mut [], st)]);
+    let job = &neon::Compound::<CELL, 1>(
+        [blks],
+        FORWARD,
+        [crate::PlaneMut::new(&mut [], 0, 0, 0).unwrap()],
+    );
     let op = if CELL {
         "compound-cell"
     } else {
@@ -295,15 +299,16 @@ fn exercise_compound<const CELL: bool>(
         (&exp, true),
         |out| {
             if CELL {
-                neon::compound_cell(tok, [blks], FORWARD, [(out, st)])
+                neon::compound_cell(tok, [blks], FORWARD, [rows(out, st, case.dimensions)])
             } else {
-                neon::compound_strips(tok, [blks], FORWARD, [(out, st)])
+                neon::compound_strips(tok, [blks], FORWARD, [rows(out, st, case.dimensions)])
             }
         },
     );
     for_each_registered!(job, |info, fam| {
         case.check(op, (info.variant, info, false), (&exp, ()), |out| {
-            fam.run(tok, neon::Compound::<CELL, 1>([blks], FORWARD, [(out, st)]));
+            let out = rows(out, st, case.dimensions);
+            fam.run(tok, neon::Compound::<CELL, 1>([blks], FORWARD, [out]));
         });
     });
     if !CELL {
@@ -311,7 +316,13 @@ fn exercise_compound<const CELL: bool>(
     }
     let ([bw, _], src, [px, py]) = (case.dimensions, blks[0].source, case.phase);
     let (wins, refs) = ([&windows[0], &windows[1]], [(src, GEOMETRY); 2]);
-    let wjob = &neon::Windows(refs, wins, [BOUNDS; 2], FORWARD, &mut [], st);
+    let wjob = &neon::Windows(
+        refs,
+        wins,
+        [BOUNDS; 2],
+        FORWARD,
+        crate::PlaneMut::new(&mut [], 0, 0, 0).unwrap(),
+    );
     for_each_registered!(wjob, |info, fam| {
         case.check(
             "cell-windows",
@@ -320,7 +331,13 @@ fn exercise_compound<const CELL: bool>(
             |out| {
                 fam.run(
                     tok,
-                    neon::Windows(refs, wins, [BOUNDS; 2], FORWARD, out, st),
+                    neon::Windows(
+                        refs,
+                        wins,
+                        [BOUNDS; 2],
+                        FORWARD,
+                        rows(out, st, case.dimensions),
+                    ),
                 )
             },
         );
@@ -364,20 +381,17 @@ fn exercise_pair(
 ) {
     let (st, [first, second]) = (case.stride, pixels.map(|pl| case.pixels(pl)));
     let (split, exp, [lhs, rhs]) = (first.len() - 1, [first, second].concat(), black_box(blocks));
-    let (mut e0, mut e1): ([u8; 0], [u8; 0]) = ([], []);
     let job = &neon::Strips([
         neon::Strip(
             lhs,
             &mut Put {
-                output: &mut e0,
-                stride: st,
+                output: crate::PlaneMut::new(&mut [], 0, 0, 0).unwrap(),
             },
         ),
         neon::Strip(
             rhs,
             &mut Put {
-                output: &mut e1,
-                stride: st,
+                output: crate::PlaneMut::new(&mut [], 0, 0, 0).unwrap(),
             },
         ),
     ]);
@@ -394,15 +408,13 @@ fn exercise_pair(
                         neon::Strip(
                             lhs,
                             &mut Put {
-                                output: p0,
-                                stride: st,
+                                output: rows(p0, st, case.dimensions),
                             },
                         ),
                         neon::Strip(
                             rhs,
                             &mut Put {
-                                output: &mut p1[1..],
-                                stride: st,
+                                output: rows(&mut p1[1..], st, case.dimensions),
                             },
                         ),
                     ]),
@@ -507,7 +519,14 @@ fn kernel_timing_byte_put() {
                         ("neon", "subpel.compound.fullpel.neon", false),
                         KernelSource::NativeSimd("neon"),
                         (&exp, true),
-                        |out| neon::compound_fullpel(tok, blks, forward, out, sub.stride),
+                        |out| {
+                            neon::compound_fullpel(
+                                tok,
+                                blks,
+                                forward,
+                                rows(out, sub.stride, sub.dimensions),
+                            )
+                        },
                     );
                 }
                 continue;
@@ -563,6 +582,6 @@ fn kernel_timing_byte_put() {
 }
 
 /// The `w` x `h` rows of `output`, `stride` apart.
-fn rows<T>(output: &mut [T], stride: usize, [w, h]: [usize; 2]) -> crate::StridedMut<'_, T> {
-    crate::StridedMut::new(output, stride, w, h).unwrap()
+fn rows<T>(output: &mut [T], stride: usize, [w, h]: [usize; 2]) -> crate::PlaneMut<'_, T> {
+    crate::PlaneMut::new(output, stride, w, h).unwrap()
 }

@@ -6,7 +6,7 @@
 use super::block::{self, Window};
 use super::{CellPlacement, InterpolationFilter};
 use crate::format::ReconSample;
-use crate::{PlaneSlice, StridedMut};
+use crate::{PlaneMut, PlaneSlice};
 use fearless_simd::{Simd, prelude::*, u8x16, u16x8, u32x4, u64x2};
 use splot_core::simd::SimdBackend;
 
@@ -24,7 +24,7 @@ pub(super) fn compound_at<P: block::Sample>(
     stride: usize,
 ) -> bool {
     (size == 4 || size == 8)
-        && StridedMut::new(output, stride, size, size).is_some_and(|output| {
+        && PlaneMut::new(output, stride, size, size).is_some_and(|output| {
             block::compound(
                 backend,
                 references,
@@ -43,7 +43,7 @@ fn fullpel_cell<S: Simd, const N: usize>(
     sources: [(&[u8], usize); 2],
     origins: [usize; 2],
     forward: i32,
-    output: &mut StridedMut<'_, u8>,
+    output: &mut PlaneMut<'_, u8>,
 ) {
     let load_rows = |(samples, step): (&[u8], usize), origin: usize, row: usize| -> u8x16<S> {
         let at = |lane: usize| origin + (row + lane) * step;
@@ -110,7 +110,7 @@ fn fullpel_cell_u16<S: Simd, const N: usize>(
     sources: [(&[u16], usize); 2],
     origins: [usize; 2],
     (forward, max): (i32, u16),
-    output: &mut StridedMut<'_, u16>,
+    output: &mut PlaneMut<'_, u16>,
 ) {
     let rows = |(samples, step): (&[u16], usize), origin: usize, row: usize| -> u16x8<S> {
         let at = |lane: usize| origin + (row + lane) * step;
@@ -173,7 +173,7 @@ pub(super) fn fullpel_u8(
     origins: [usize; 2],
     size: usize,
     forward: i32,
-    mut output: StridedMut<'_, u8>,
+    mut output: PlaneMut<'_, u8>,
 ) -> bool {
     let 0..=16 = forward else { return false };
     let output = &mut output;
@@ -192,7 +192,7 @@ pub(super) fn fullpel_u16(
     origins: [usize; 2],
     size: usize,
     clip: (i32, u16),
-    mut output: StridedMut<'_, u16>,
+    mut output: PlaneMut<'_, u16>,
 ) -> bool {
     let 0..=16 = clip.0 else { return false };
     splot_core::with_simd!(backend, simd => {
@@ -208,7 +208,7 @@ pub(super) fn fullpel_u16_simd<S: Simd>(
     origins: [usize; 2],
     size: usize,
     clip: (i32, u16),
-    output: &mut StridedMut<'_, u16>,
+    output: &mut PlaneMut<'_, u16>,
 ) {
     splot_core::in_scope!(simd, {
         match (size, clip.0) {
@@ -456,7 +456,7 @@ fn cell_by_cell<P: block::Sample>(
             let at = row as usize * stride + col as usize;
             let Some(output) = output
                 .get_mut(at..)
-                .and_then(|output| StridedMut::new(output, stride, size, size))
+                .and_then(|output| PlaneMut::new(output, stride, size, size))
             else {
                 continue;
             };

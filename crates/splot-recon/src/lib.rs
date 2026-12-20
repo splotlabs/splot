@@ -123,7 +123,7 @@ pub use mhccp::{
     MHCCP_BITS, MhccpEdge, MhccpPredictor, PredictedSample, derive_mhccp_params_with,
     mul_fixed32_adapt,
 };
-pub use plane_buf::{LentRows, PLANE_ALIGNMENT, PlaneBuf, RowsMut, StridedMut, plane_buf};
+pub use plane_buf::{LentRows, PLANE_ALIGNMENT, PlaneBuf, PlaneMut, PlaneRowsMut, plane_buf};
 pub use plane_pool::PlanePool;
 mod reconstruct;
 mod reconstruct_block;
@@ -274,12 +274,12 @@ pub use subpel_mc::{
     subpel_predict_block_compound_average_fast_validated_strided_into_with,
     subpel_predict_block_compound_average_strided_into_with,
     subpel_predict_block_compound_intermediate_into_with, subpel_predict_block_into_with,
-    subpel_predict_block_strided_into_with, subpel_put_block_with,
+    subpel_predict_block_strided_into_with, subpel_predict_rows_into_with, subpel_put_block_with,
 };
 pub use transform_params::{
     TransformPass, dpcm_direction, get_transform_1d_type, transform_shift, tx_size_index,
 };
-pub use views::{FrameRef, PlaneMut, PlaneRef, PlaneRefRows, PlaneSlice};
+pub use views::{FrameRef, PlaneRef, PlaneRefRows, PlaneSlice};
 pub use warp_prediction::{
     ExtWarpOutput, IDENTITY_WARP_PARAMS, PreparedWarpPrediction, WARPED_BLOCK_SIZE,
     WarpPredictBlockParams, WarpShear, ext_warp_predict_block_with, warp_predict_block_into_with,

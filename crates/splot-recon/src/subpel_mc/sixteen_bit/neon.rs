@@ -12,8 +12,8 @@ use super::super::CellPlacement;
 use super::super::block::{Block, Geometry, Sink, Taps, Window};
 use super::super::cell::{Cell, Plane, Shape, Written, alone, cover, fullpel_u16_simd};
 use super::super::eight_bit::neon::{Reads, Sums, neon_tap_sums, reads, slide, sums32};
-use super::super::rows::{self, Average, Out, Prep, Put, rows_mut};
-use crate::PlaneSlice;
+use super::super::rows::{self, Average, Out, Prep, Put, view_rows};
+use crate::{PlaneMut, PlaneSlice};
 use core::arch::aarch64::*;
 use fearless_simd::{Neon, SimdBase, SimdFrom, i16x8, i32x4, i32x8, u16x8};
 
@@ -26,12 +26,11 @@ pub(super) fn compound_windows(
     windows: &[Window; 2],
     bounds: [[i32; 4]; 2],
     clip: (i32, u16),
-    output: &mut [u16],
-    stride: usize,
+    output: PlaneMut<'_, u16>,
 ) -> bool {
     let references = views.map(|view| (view.samples(), view.geometry()));
     let windows = [&windows[0], &windows[1]];
-    windows_cell(t, references, windows, bounds, clip, output, stride)
+    windows_cell(t, references, windows, bounds, clip, output)
 }
 
 #[inline]
@@ -96,40 +95,21 @@ fearless_simd::kernel!(
     pub(super) fn predict(t: Neon, block: &Block<'_, u16>, sink: &mut Sink<'_>) {
         let w = block.w;
         match sink {
-            Sink::PutWide {
-                output,
-                stride,
-                max,
-            } => {
-                shapes(
-                    t,
-                    block,
-                    &mut Put {
-                        output,
-                        stride: *stride,
-                    },
-                    *max,
-                );
+            Sink::PutWide { output, max } => {
+                let output = output.reborrow();
+                shapes(t, block, &mut Put { output }, *max);
             }
-            Sink::Prep { output, stride } => {
-                shapes(
-                    t,
-                    block,
-                    &mut Prep {
-                        output,
-                        stride: *stride,
-                    },
-                    0,
-                );
+            Sink::Prep { output } => {
+                let output = output.reborrow();
+                shapes(t, block, &mut Prep { output }, 0);
             }
             Sink::AverageWide {
                 pred0,
                 forward,
                 output,
-                stride,
                 max,
             } => {
-                let (forward, stride) = (*forward, *stride);
+                let (forward, output) = (*forward, output.reborrow());
                 shapes(
                     t,
                     block,
@@ -138,7 +118,6 @@ fearless_simd::kernel!(
                         w,
                         forward,
                         output,
-                        stride,
                     },
                     *max,
                 );
@@ -157,9 +136,9 @@ fearless_simd::kernel!(
         t: Neon,
         blocks: [&Block<'_, u16>; 2],
         clip: (i32, u16),
-        output: &mut [u16],
-        stride: usize,
+        output: PlaneMut<'_, u16>,
     ) {
+        let mut output = output;
         let (forward, max) = (clip.0, vdupq_n_u16(clip.1));
         let reads = blocks.map(|block| Reads {
             base: block.origin,
@@ -173,9 +152,9 @@ fearless_simd::kernel!(
         ];
         let cells = [(a.source, &placed[0]), (b.source, &placed[1])];
         if a.w == 4 {
-            store_cell::<4>(t, cells, [0; 2], forward, max, output, stride);
+            store_cell::<4>(t, cells, [0; 2], forward, max, &mut output);
         } else {
-            store_cell::<8>(t, cells, [0; 2], forward, max, output, stride);
+            store_cell::<8>(t, cells, [0; 2], forward, max, &mut output);
         }
     }
 );
@@ -207,9 +186,9 @@ fearless_simd::kernel!(
         windows: [&Window; 2],
         bounds: [[i32; 4]; 2],
         clip: (i32, u16),
-        output: &mut [u16],
-        stride: usize,
+        output: PlaneMut<'_, u16>,
     ) -> bool {
+        let mut output = output;
         let max = vdupq_n_u16(clip.1);
         let sources = references.map(|(source, _)| source);
         let geometry = references.map(|(_, geometry)| geometry);
@@ -221,8 +200,7 @@ fearless_simd::kernel!(
                 ) else {
                     return false;
                 };
-                store_placed::<$w>(t, sources, ([&a, &b], [0; 2]), clip.0, max, output, stride);
-                true
+                store_placed::<$w>(t, sources, ([&a, &b], [0; 2]), clip.0, max, &mut output)
             }};
         }
         if windows[0].w == 4 {
@@ -241,19 +219,22 @@ fn store_placed<const W: usize>(
     (placed, alone): ([&Placed; 2], [u64; 2]),
     forward: i32,
     max: uint16x8_t,
-    output: &mut [u16],
-    stride: usize,
-) {
+    output: &mut PlaneMut<'_, u16>,
+) -> bool {
+    let Some(mut output) = output.sub(0, 0, W, W) else {
+        return false;
+    };
     let still = |placed: &Placed| !placed.1 && placed.2.is_none() && placed.3.is_none();
     let [a, b] = placed;
     if still(a) && still(b) && alone == [0; 2] && (0..=16).contains(&forward) {
         let sources = [(sources[0], a.0.stride), (sources[1], b.0.stride)];
         let clip = (forward, vgetq_lane_u16::<0>(max));
-        fullpel_u16_simd(t, sources, [a.0.base, b.0.base], W, clip, output, stride);
-        return;
+        fullpel_u16_simd(t, sources, [a.0.base, b.0.base], W, clip, &mut output);
+        return true;
     }
     let cells = [(sources[0], a), (sources[1], b)];
-    store_cell::<W>(t, cells, alone, forward, max, output, stride);
+    store_cell::<W>(t, cells, alone, forward, max, &mut output);
+    true
 }
 
 #[inline(never)]
@@ -281,15 +262,16 @@ fn run_program<const W: usize>(
                 continue;
             };
             let at = row as usize * *stride + col as usize;
-            let Some(output) = output
+            let Some(mut output) = output
                 .get_mut(at..)
-                .filter(|output| (W - 1) * *stride + W <= output.len())
+                .and_then(|output| PlaneMut::new(output, *stride, W, W))
             else {
                 continue;
             };
             let placed = ([&a, &b], alone);
-            store_placed::<W>(t, *sources, placed, forward, max, output, *stride);
-            written[index / 64 % 4] |= 1 << (index % 64);
+            if store_placed::<W>(t, *sources, placed, forward, max, &mut output) {
+                written[index / 64 % 4] |= 1 << (index % 64);
+            }
         }
     }
     written
@@ -493,15 +475,14 @@ fn store_cell<const W: usize>(
     alone: [u64; 2],
     forward: i32,
     max: uint16x8_t,
-    output: &mut [u16],
-    stride: usize,
+    output: &mut PlaneMut<'_, u16>,
 ) {
     if W == 4 {
         let [first, second] = cover_sums(t, [cell_of4(t, cells[0]), cell_of4(t, cells[1])], alone);
-        blend_cell::<4, 2>(t, &first, &second, forward, max, output, stride);
+        blend_cell::<4, 2>(t, &first, &second, forward, max, output);
     } else {
         let [first, second] = cover_sums(t, [cell_of8(t, cells[0]), cell_of8(t, cells[1])], alone);
-        blend_cell::<8, 8>(t, &first, &second, forward, max, output, stride);
+        blend_cell::<8, 8>(t, &first, &second, forward, max, output);
     }
 }
 
@@ -519,10 +500,9 @@ fn blend_cell<const W: usize, const G: usize>(
     second: &[Sums; W],
     forward: i32,
     max: uint16x8_t,
-    output: &mut [u16],
-    stride: usize,
+    output: &mut PlaneMut<'_, u16>,
 ) {
-    let Some((mut rows, last)) = rows_mut(output, 0, stride, W, W) else {
+    let Some((mut rows, last)) = view_rows(output, 0, W, W) else {
         return;
     };
     let mut last = Some(last);

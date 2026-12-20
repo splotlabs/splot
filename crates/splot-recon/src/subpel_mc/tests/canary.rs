@@ -5,7 +5,7 @@
 
 use super::super::block::{self, Block, Sink};
 use super::super::{NUM_FILTER_TYPES, eight_bit, portable, sixteen_bit};
-use crate::StridedMut;
+use crate::PlaneMut;
 use splot_core::simd::SimdBackend;
 
 const SRC: usize = 320;
@@ -31,7 +31,7 @@ const PHASES: [[usize; 2]; 5] = [[0, 0], [8, 8], [1, 15], [5, 0], [0, 11]];
 
 type Entry<P> = (
     &'static str,
-    fn(SimdBackend, [&Block<'_, P>; 2], StridedMut<'_, P>),
+    fn(SimdBackend, [&Block<'_, P>; 2], PlaneMut<'_, P>),
 );
 
 const BYTES: &[Entry<u8>] = &[
@@ -122,8 +122,7 @@ fn check<P: Copy + PartialEq + core::fmt::Debug>(entries: &[Entry<P>], source: &
                     };
                     let rows = h + 2 * AT[1];
                     let mut plane = vec![canary; DST * rows];
-                    let out =
-                        StridedMut::new(&mut plane[AT[1] * DST + AT[0]..], DST, w, h).unwrap();
+                    let out = PlaneMut::new(&mut plane[AT[1] * DST + AT[0]..], DST, w, h).unwrap();
                     run(be, [&first, &second], out);
                     for (at, &sample) in plane.iter().enumerate() {
                         let [x, y] = [at % DST, at / DST];

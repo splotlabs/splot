@@ -275,18 +275,21 @@ impl<T: ReconSample> PlaneSamples<T> {
 }
 impl_slice_deref!(PlaneSamples, Copy, |self| &self.rows, |self| &mut self.rows);
 
-/// `height` rows of `width` samples, `stride` samples apart, borrowed without the samples between
-/// them, so views of disjoint rectangles of one plane coexist. Every access stays inside the rows.
-pub struct StridedMut<'a, T> {
+/// Canonical exclusive view of `height` rows of `width` samples, `stride` samples apart. A view of a
+/// rectangle borrows only its rows, not the samples between them, so views of disjoint rectangles of
+/// one plane coexist. Every access stays inside the rows.
+pub struct PlaneMut<'a, T> {
     first: NonNull<T>,
     stride: usize,
     width: usize,
     height: usize,
+    /// Samples borrowed whole from `first` when the view owns the samples between its rows, else 0.
+    span: usize,
     rows: PhantomData<&'a mut [T]>,
 }
-unsafe impl<T: Send> Send for StridedMut<'_, T> {} // SAFETY: owns its rows as `&mut [T]` owns its samples.
-unsafe impl<T: Sync> Sync for StridedMut<'_, T> {} // SAFETY: `&self` reads only, as a shared `&mut [T]` does.
-impl<'a, T> StridedMut<'a, T> {
+unsafe impl<T: Send> Send for PlaneMut<'_, T> {} // SAFETY: owns its rows as `&mut [T]` owns its samples.
+unsafe impl<T: Sync> Sync for PlaneMut<'_, T> {} // SAFETY: `&self` reads only, as a shared `&mut [T]` does.
+impl<'a, T> PlaneMut<'a, T> {
     /// The `width` x `height` rows at the start of `samples`, or `None` unless they fit with `stride >= width`.
     #[must_use]
     pub fn new(samples: &'a mut [T], stride: usize, width: usize, height: usize) -> Option<Self> {
@@ -294,12 +297,28 @@ impl<'a, T> StridedMut<'a, T> {
             .checked_sub(1)
             .map_or(Some(0), |last| last.checked_mul(stride)?.checked_add(width))?;
         (end <= samples.len() && (stride >= width || height <= 1)).then(|| Self {
+            span: samples.len(),
             first: NonNull::from(samples).cast(),
             stride,
             width,
             height,
             rows: PhantomData,
         })
+    }
+    /// The whole borrowed slice and the stride, for a view `Self::new` made that was not narrowed.
+    #[must_use]
+    pub fn into_full_rows(self) -> Option<(&'a mut [T], usize)> {
+        if self.span == 0 {
+            return None;
+        }
+        // SAFETY: `span > 0` only for the unchanged view of `new`, which borrows `span` samples from `first`.
+        let rows = unsafe { core::slice::from_raw_parts_mut(self.first.as_ptr(), self.span) };
+        Some((rows, self.stride))
+    }
+    /// `Self::into_full_rows` of a reborrow.
+    #[must_use]
+    pub fn full_rows_mut(&mut self) -> Option<(&mut [T], usize)> {
+        self.reborrow().into_full_rows()
     }
     crate::pub_getters! {
         "Samples per row." #[must_use] const fn width(&self) -> usize => self.width;
@@ -317,14 +336,14 @@ impl<'a, T> StridedMut<'a, T> {
     }
     /// Each row in order.
     #[inline]
-    pub fn rows_mut(&mut self) -> RowsMut<'_, T> {
+    pub fn rows_mut(&mut self) -> PlaneRowsMut<'_, T> {
         self.reborrow().into_rows()
     }
     /// Each row in order, for the whole borrow.
     #[inline]
     #[must_use]
-    pub const fn into_rows(self) -> RowsMut<'a, T> {
-        RowsMut {
+    pub const fn into_rows(self) -> PlaneRowsMut<'a, T> {
+        PlaneRowsMut {
             rows: self,
             next: 0,
         }
@@ -332,15 +351,16 @@ impl<'a, T> StridedMut<'a, T> {
     /// The rows above the last, and the last row.
     #[inline]
     #[must_use]
-    pub fn split_last_row(self) -> Option<(RowsMut<'a, T>, &'a mut [T])> {
+    pub fn split_last_row(self) -> Option<(PlaneRowsMut<'a, T>, &'a mut [T])> {
         let last = self.height.checked_sub(1)?;
         // SAFETY: as in `row_mut`; the iterator stops above the last row, so the two never meet.
         let row = unsafe {
             core::slice::from_raw_parts_mut(self.first.as_ptr().add(last * self.stride), self.width)
         };
         Some((
-            StridedMut {
+            PlaneMut {
                 height: last,
+                span: 0,
                 ..self
             }
             .into_rows(),
@@ -350,12 +370,13 @@ impl<'a, T> StridedMut<'a, T> {
     /// A shorter-lived view of the same rows.
     #[inline]
     #[must_use]
-    pub fn reborrow(&mut self) -> StridedMut<'_, T> {
-        StridedMut {
+    pub fn reborrow(&mut self) -> PlaneMut<'_, T> {
+        PlaneMut {
             first: self.first,
             stride: self.stride,
             width: self.width,
             height: self.height,
+            span: self.span,
             rows: PhantomData,
         }
     }
@@ -378,6 +399,7 @@ impl<'a, T> StridedMut<'a, T> {
             stride: self.stride,
             width,
             height,
+            span: 0,
             rows: PhantomData,
         })
     }
@@ -390,7 +412,7 @@ impl<'a, T> StridedMut<'a, T> {
         y: usize,
         width: usize,
         height: usize,
-    ) -> Option<StridedMut<'_, T>> {
+    ) -> Option<PlaneMut<'_, T>> {
         self.reborrow().into_sub(x, y, width, height)
     }
     /// The rows as one slice when nothing lies between them.
@@ -403,25 +425,26 @@ impl<'a, T> StridedMut<'a, T> {
     }
     /// The same rows as samples of `U` when `U` is `T`.
     #[must_use]
-    pub fn cast<U: 'static>(self) -> Option<StridedMut<'a, U>>
+    pub fn cast<U: 'static>(self) -> Option<PlaneMut<'a, U>>
     where
         T: 'static,
     {
-        (core::any::TypeId::of::<T>() == core::any::TypeId::of::<U>()).then(|| StridedMut {
+        (core::any::TypeId::of::<T>() == core::any::TypeId::of::<U>()).then(|| PlaneMut {
             first: self.first.cast(),
             stride: self.stride,
             width: self.width,
             height: self.height,
+            span: self.span,
             rows: PhantomData,
         })
     }
 }
-/// The rows of a [`StridedMut`] in order, each exactly `width` samples.
-pub struct RowsMut<'a, T> {
-    rows: StridedMut<'a, T>,
+/// The rows of a [`PlaneMut`] in order, each exactly `width` samples.
+pub struct PlaneRowsMut<'a, T> {
+    rows: PlaneMut<'a, T>,
     next: usize,
 }
-impl<'a, T> Iterator for RowsMut<'a, T> {
+impl<'a, T> Iterator for PlaneRowsMut<'a, T> {
     type Item = &'a mut [T];
     #[inline]
     fn next(&mut self) -> Option<&'a mut [T]> {
@@ -443,12 +466,12 @@ impl<'a, T> Iterator for RowsMut<'a, T> {
         (left, Some(left))
     }
 }
-impl<T> ExactSizeIterator for RowsMut<'_, T> {}
-impl<T> fmt::Debug for StridedMut<'_, T> {
+impl<T> ExactSizeIterator for PlaneRowsMut<'_, T> {}
+impl<T> fmt::Debug for PlaneMut<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "StridedMut({}x{}/{})",
+            "PlaneMut({}x{}/{})",
             self.width, self.height, self.stride
         )
     }

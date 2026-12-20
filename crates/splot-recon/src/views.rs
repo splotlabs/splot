@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Canonical borrowed plane and frame views (`PlaneSlice`, `PlaneMut`, `FrameRef`).
+//! Canonical borrowed plane and frame views (`PlaneSlice`, `FrameRef`); `PlaneMut` lives in `plane_buf`.
 #![allow(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 
 use crate::error::{len_err, ovf, sat_u32, stride_err};
@@ -283,36 +283,6 @@ impl<'a, T: ReconSample> Iterator for PlaneRefRows<'a, T> {
 }
 impl<T: ReconSample> ExactSizeIterator for PlaneRefRows<'_, T> {}
 
-/// Canonical exclusive mutable view over plane or block sample storage.
-#[derive(Debug)]
-pub struct PlaneMut<'a, T: ReconSample> {
-    samples: &'a mut [T],
-    layout: PlaneViewLayout,
-}
-impl<'a, T: ReconSample> PlaneMut<'a, T> {
-    #[inline]
-    pub(crate) const fn from_parts(
-        samples: &'a mut [T],
-        stride: usize,
-        st: PlaneSize,
-        vis: PlaneRect,
-    ) -> Self {
-        Self {
-            samples,
-            layout: PlaneViewLayout::new(stride, st, vis),
-        }
-    }
-    plane_view_layout_getters!();
-    crate::pub_getters! {
-        "Borrows `samples` as an exclusive plane view." fn new(s: &'a mut [T], st: usize, vis: PlaneRect) -> Result<Self> => Ok(Self::from_parts(s, st, validate_plane_view(s.len(), st, vis)?, vis));
-        "Returns the borrowed sample buffer starting at coded `(0, 0)`." const fn samples(&self) -> &[T] => self.samples;
-        "Consumes the view, returning the sample slice from coded `(0, 0)` with `'a`." fn into_samples(self) -> &'a mut [T] => self.samples;
-        "Returns the mutable sample buffer starting at coded `(0, 0)`." #[allow(clippy::inline_always)] #[inline(always)] fn samples_mut(&mut self) -> &mut [T] => self.samples;
-        "Returns `(samples, stride)` for an in-place block predictor." #[allow(clippy::inline_always)] #[inline(always)] fn prediction_target(&mut self) -> (&mut [T], usize) => (self.samples, self.layout.stride_samples as usize);
-        "Borrows this plane immutably as a `PlaneSlice`." fn as_plane_ref(&self) -> PlaneSlice<'_, T> => PlaneSlice::from_parts(self.samples, self.stride_samples(), self.storage_size(), self.visible_rect());
-    }
-}
-
 /// Borrowed immutable view over a full decoded frame.
 #[derive(Clone, Copy, Debug)]
 pub struct FrameRef<'a, T: ReconSample> {
@@ -345,7 +315,9 @@ impl<'a, T: ReconSample> FrameRef<'a, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BitDepth, DecodedFrame, FramePlanes, OutputIndex, PixelFormat, ReconError};
+    use crate::{
+        BitDepth, DecodedFrame, FramePlanes, OutputIndex, PixelFormat, PlaneMut, ReconError,
+    };
 
     #[test]
     fn plane_views_and_frame_ref_roundtrip_and_validate() {
@@ -379,11 +351,10 @@ mod tests {
             PlaneSlice::new(&buf[..6], 3, rc(0, 0, 3, 3)),
             Err(ReconError::BufferLengthMismatch { .. })
         ));
-        let mut mv = PlaneMut::new(&mut buf, 4, rc(1, 1, 2, 2)).unwrap();
-        let (raw, st) = mv.prediction_target();
-        raw[st + 1..st + 3].copy_from_slice(&[0, 1]); // splot-copy-ok: test PlaneMut row write
-        raw[2 * st + 1..2 * st + 3].copy_from_slice(&[10, 11]); // splot-copy-ok: test PlaneMut row write
-        assert_eq!(rows(mv.as_plane_ref()), [&[0, 1][..], &[10, 11][..]]);
+        let mut mv = PlaneMut::new(&mut buf[5..], 4, 2, 2).unwrap();
+        mv.row_mut(0).unwrap().copy_from_slice(&[0, 1]); // splot-copy-ok: test PlaneMut row write
+        mv.row_mut(1).unwrap().copy_from_slice(&[10, 11]); // splot-copy-ok: test PlaneMut row write
+        assert!(mv.row_mut(2).is_none() && mv.sub(1, 0, 2, 1).is_none());
         assert_eq!([buf[0], buf[1], buf[4], buf[8]], [0, 1, 10, 20]);
         assert_eq!(
             rows(PlaneSlice::from_published_strided(&buf[..8], 4, 4, 3, 2).unwrap()),

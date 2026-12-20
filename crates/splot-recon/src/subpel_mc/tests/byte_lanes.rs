@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
-use crate::StridedMut;
+use crate::PlaneMut;
 use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint, selected_case};
 use std::hint::black_box;
 use subpel_predict_block_strided_into_with as put_strided;
@@ -315,7 +315,7 @@ fn fullpel_cells(backend: SimdBackend, fixture: Option<&Fixture<'_>>) {
                             CELL_ORIGINS,
                             size,
                             i32::from(wt),
-                            StridedMut::new(dst, CELL_DST_STRIDE, size, size).unwrap(),
+                            PlaneMut::new(dst, CELL_DST_STRIDE, size, size).unwrap(),
                         )
                     });
                 }
@@ -327,7 +327,7 @@ fn fullpel_cells(backend: SimdBackend, fixture: Option<&Fixture<'_>>) {
                             CELL_ORIGINS,
                             size,
                             (i32::from(wt), max),
-                            StridedMut::new(dst, CELL_DST_STRIDE, size, size).unwrap(),
+                            PlaneMut::new(dst, CELL_DST_STRIDE, size, size).unwrap(),
                         )
                     });
                 }
@@ -544,11 +544,11 @@ fn check_byte_lanes() {
                         ($init:expr, $st:expr, |$out:ident| $mk:expr) => {{
                             let (mut exp, mut act) = (vec![$init; os * bh], vec![$init; os * bh]);
                             {
-                                let $out = StridedMut::new(&mut exp, $st, bw, bh).unwrap();
+                                let $out = PlaneMut::new(&mut exp, $st, bw, bh).unwrap();
                                 run(false, &mut $mk);
                             }
                             {
-                                let $out = StridedMut::new(&mut act, $st, bw, bh).unwrap();
+                                let $out = PlaneMut::new(&mut act, $st, bw, bh).unwrap();
                                 run(true, &mut $mk);
                             }
                             assert_eq!(exp, act);
@@ -606,7 +606,7 @@ fn check_byte_lanes() {
                             be,
                             &blk,
                             &mut block::Sink::PrepNarrow {
-                                output: StridedMut::new(&mut first, bw, bw, bh).unwrap(),
+                                output: PlaneMut::new(&mut first, bw, bw, bh).unwrap(),
                             },
                             &mut ostg,
                         );
@@ -629,6 +629,6 @@ fn check_byte_lanes() {
     }
 }
 
-fn out_rows(stride: usize, w: usize, h: usize, output: &mut [u8]) -> StridedMut<'_, u8> {
-    StridedMut::new(output, stride, w, h).unwrap()
+fn out_rows(stride: usize, w: usize, h: usize, output: &mut [u8]) -> PlaneMut<'_, u8> {
+    PlaneMut::new(output, stride, w, h).unwrap()
 }

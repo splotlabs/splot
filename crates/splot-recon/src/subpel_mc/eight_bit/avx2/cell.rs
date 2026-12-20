@@ -9,7 +9,7 @@ use crate::subpel_mc::cell::{Cell, Plane, Shape, Written, alone, cover};
 use crate::subpel_mc::{
     BILINEAR, CellPlacement, NUM_FILTER_TYPES, NUM_PHASES, SCALE_SUBPEL_BITS, SUBPEL_MASK,
 };
-use crate::{PlaneSlice, StridedMut};
+use crate::{PlaneMut, PlaneSlice};
 use core::arch::x86_64::*;
 use fearless_simd::{Avx2, i16x16, i32x4, prelude::*, u8x16, u8x32, u32x8};
 
@@ -170,7 +170,7 @@ fn compound_blocks<const W: usize, const G: usize>(
     t: Avx2,
     blocks: [&Block<'_, u8>; 2],
     forward: i32,
-    output: &mut StridedMut<'_, u8>,
+    output: &mut PlaneMut<'_, u8>,
 ) -> Option<()> {
     let [first] = groups::<W, G, false, 1>(
         t,
@@ -197,7 +197,7 @@ fearless_simd::kernel!(
         blocks: [&Block<'_, u8>; 2],
         size: usize,
         forward: i32,
-        output: StridedMut<'_, u8>,
+        output: PlaneMut<'_, u8>,
     ) -> bool {
         let mut output = output;
         if size == 4 {
@@ -215,7 +215,7 @@ fearless_simd::kernel!(
         t: Avx2,
         block: &Block<'_, u8>,
         size: usize,
-        output: StridedMut<'_, u8>,
+        output: PlaneMut<'_, u8>,
     ) -> bool {
         let mut output = output;
         let Some(reads) = Reads::of(block, size) else {
@@ -270,7 +270,7 @@ fearless_simd::kernel!(
         windows: &[Window; 2],
         bounds: [[i32; 4]; 2],
         forward: i32,
-        output: StridedMut<'_, u8>,
+        output: PlaneMut<'_, u8>,
     ) -> bool {
         let size = usize::from(windows[0].w);
         let Some(mut output) = output
@@ -296,7 +296,7 @@ fn windows_cell<const W: usize, const G: usize>(
     windows: &[Window; 2],
     bounds: [[i32; 4]; 2],
     forward: i32,
-    output: &mut StridedMut<'_, u8>,
+    output: &mut PlaneMut<'_, u8>,
 ) -> Option<()> {
     let first = window_groups::<W, G>(t, views[0], &windows[0], bounds[0])?;
     let second = window_groups::<W, G>(t, views[1], &windows[1], bounds[1])?;
@@ -414,7 +414,7 @@ fn run_program<const W: usize, const G: usize, const N: usize>(
             let at = row as usize * *stride + col as usize;
             let Some(mut output) = output
                 .get_mut(at..)
-                .and_then(|output| StridedMut::new(output, *stride, W, W))
+                .and_then(|output| PlaneMut::new(output, *stride, W, W))
             else {
                 continue;
             };

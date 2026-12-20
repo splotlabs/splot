@@ -6,7 +6,7 @@
 #![expect(clippy::inline_always, reason = "measured strip-kernel row helpers")]
 
 use super::block::Block;
-use crate::{RowsMut, StridedMut};
+use crate::{PlaneMut, PlaneRowsMut};
 use core::num::NonZeroU32;
 use core::slice::ChunksExact;
 
@@ -34,14 +34,15 @@ pub(super) fn rows<T>(
 /// Rows `0..n` of columns `col..col + len` of `output`, the last apart.
 #[inline(always)]
 pub(super) fn view_rows<'o, T>(
-    output: &'o mut StridedMut<'_, T>,
+    output: &'o mut PlaneMut<'_, T>,
     col: usize,
     len: usize,
     n: usize,
-) -> Option<(RowsMut<'o, T>, &'o mut [T])> {
+) -> Option<(PlaneRowsMut<'o, T>, &'o mut [T])> {
     output.sub(col, 0, len, n)?.split_last_row()
 }
 
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(crate) fn rows_mut<T>(
     data: &mut [T],
@@ -97,7 +98,7 @@ pub(super) trait Out {
 }
 
 pub(super) struct Strided<'a, T, const PUT: bool> {
-    pub(super) output: StridedMut<'a, T>,
+    pub(super) output: PlaneMut<'a, T>,
 }
 
 pub(super) type Put<'a, T> = Strided<'a, T, true>;
@@ -110,7 +111,7 @@ impl<T, const PUT: bool> Out for Strided<'_, T, PUT> {
     where
         Self: 'r;
     type Rows<'r>
-        = RowsMut<'r, T>
+        = PlaneRowsMut<'r, T>
     where
         Self: 'r;
     #[inline(always)]
@@ -128,7 +129,7 @@ pub(super) struct Average<'a, P, T> {
     pub(super) pred0: &'a [P],
     pub(super) w: usize,
     pub(super) forward: i32,
-    pub(super) output: StridedMut<'a, T>,
+    pub(super) output: PlaneMut<'a, T>,
 }
 
 impl<P, T> Out for Average<'_, P, T> {
@@ -139,7 +140,7 @@ impl<P, T> Out for Average<'_, P, T> {
     where
         Self: 'r;
     type Rows<'r>
-        = core::iter::Zip<ChunksExact<'r, P>, RowsMut<'r, T>>
+        = core::iter::Zip<ChunksExact<'r, P>, PlaneRowsMut<'r, T>>
     where
         Self: 'r;
     #[inline(always)]

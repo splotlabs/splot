@@ -178,13 +178,12 @@ macro_rules! kernels {
             t: Neon,
             blocks: [&Block<'_, u8>; 2],
             forward: i32,
-            output: &mut [u8],
-            stride: usize,
+            mut output: PlaneMut<'_, u8>,
         ) {
             if blocks[0].w == 8 {
-                store_cell(t, cell_of::<8>(t, blocks[0]), cell_of::<8>(t, blocks[1]), forward, output, stride);
+                store_cell(t, cell_of::<8>(t, blocks[0]), cell_of::<8>(t, blocks[1]), forward, &mut output);
             } else {
-                store_cell(t, super::$four::cell_of::<4>(t, blocks[0]), super::$four::cell_of::<4>(t, blocks[1]), forward, output, stride);
+                store_cell(t, super::$four::cell_of::<4>(t, blocks[0]), super::$four::cell_of::<4>(t, blocks[1]), forward, &mut output);
             }
         }
 
@@ -196,13 +195,13 @@ macro_rules! kernels {
             t: Neon,
             blocks: [&Block<'_, u8>; 2],
             forward: i32,
-            output: &mut [u8],
-            stride: usize,
+            output: PlaneMut<'_, u8>,
         ) {
             let (w, h) = (blocks[0].w, blocks[0].h);
             super::super::super::with_compound_pred0_narrow(w * h, |pred0| {
-                strips(t, blocks[0], &mut Prep { output: &mut *pred0, stride: w });
-                strips(t, blocks[1], &mut Average { pred0, w, forward, output, stride });
+                let Some(staged) = PlaneMut::new(&mut *pred0, w, w, h) else { return };
+                strips(t, blocks[0], &mut Prep { output: staged });
+                strips(t, blocks[1], &mut Average { pred0, w, forward, output });
             });
         }
 
@@ -233,9 +232,9 @@ macro_rules! kernels {
                 for (plane, written) in planes.iter_mut().zip(&mut written) {
                     let Some((sources, output, out_stride)) = plane else { continue };
                     let at = row as usize * *out_stride + col as usize;
-                    let Some(output) = output
+                    let Some(mut output) = output
                         .get_mut(at..)
-                        .filter(|output| (W - 1) * *out_stride + W <= output.len())
+                        .and_then(|output| PlaneMut::new(output, *out_stride, W, W))
                     else {
                         continue;
                     };
@@ -243,7 +242,7 @@ macro_rules! kernels {
                     let groups0 = cells!(pairs(h0), pairs(v0), false, (t, sources[0], (base0, geometry[0][0]), &IN_PLACE, h0, v0));
                     let groups1 = cells!(pairs(h1), pairs(v1), false, (t, sources[1], (base1, geometry[1][0]), &IN_PLACE, h1, v1));
                     let [groups0, groups1] = cover::<_, i16x8<_>, _, W>(t, [groups0, groups1], alone);
-                    store_cell(t, groups0, groups1, forward, output, *out_stride);
+                    store_cell(t, groups0, groups1, forward, &mut output);
                     written[index / 64 % 4] |= 1 << (index % 64);
                 }
             }
@@ -277,10 +276,10 @@ macro_rules! kernels {
             }
             for (sources, output, out_stride) in planes.iter_mut().flatten() {
                 let at = row as usize * *out_stride + col as usize;
-                let Some(output) = output.get_mut(at..) else { continue };
+                let Some(mut output) = output.get_mut(at..).and_then(|output| PlaneMut::new(output, *out_stride, W, W)) else { continue };
                 let groups = [placed_groups::<W>(t, sources[0], first), placed_groups::<W>(t, sources[1], second)];
                 let [first, second] = cover::<_, i16x8<_>, _, W>(t, groups, alone);
-                store_cell(t, first, second, forward, output, *out_stride);
+                store_cell(t, first, second, forward, &mut output);
             }
             true
         }
@@ -306,16 +305,16 @@ macro_rules! kernels {
         #[inline(never)]
         #[target_feature(enable = $features)]
         pub(super) fn windows_cell<const W: usize>(t: Neon, job: Windows<'_, '_>) -> bool {
-            let Windows(references, windows, bounds, forward, output, stride) = job;
+            let Windows(references, windows, bounds, forward, output) = job;
             let placed = |index: usize| place_reads::<W>(windows[index], references[index].1, bounds[index]);
             let (Some(first), Some(second)) = (placed(0), placed(1)) else {
                 return false;
             };
-            if (W - 1) * stride + W > output.len() || stride < W {
+            let Some(mut output) = output.into_sub(0, 0, W, W) else {
                 return false;
-            }
+            };
             let groups = (placed_groups::<W>(t, references[0].0, first), placed_groups::<W>(t, references[1].0, second));
-            store_cell(t, groups.0, groups.1, forward, output, stride);
+            store_cell(t, groups.0, groups.1, forward, &mut output);
             true
         }
 

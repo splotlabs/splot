@@ -117,8 +117,8 @@ helpers! {
         DecodedFrame::try_new(info, planes).unwrap()
     }
     fn slice_band(plane: splot_recon::PlaneMut<'_, u8>, (top, bot): (usize, usize), sh: u8) -> (&mut [u8], usize) {
-        let st = plane.stride_samples();
-        (&mut plane.into_samples()[(top >> sh) * st..bot.div_ceil(1 << sh) * st], st)
+        let (samples, st) = plane.into_full_rows().unwrap();
+        (&mut samples[(top >> sh) * st..bot.div_ceil(1 << sh) * st], st)
     }
     fn band_surface(ws: &mut CurrentFrameWorkspace<u8>, luma: PlaneRect) -> splot_recon::CurrentFrameRect<'_, u8> {
         let (info, rows) = (ws.info(), (luma.y(), luma.y() + luma.height()));

@@ -195,7 +195,7 @@ def_fns! {
     #[inline]
     pub(crate) fn predict_intra_in_frame[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, block: CoeffBlock<'_>, tg: BlockTarget, predict: impl FnOnce(&mut [T], usize) -> Res) -> Res<bool> => {
         let predicted = ws.with_rect_block_rows_mut(tg.plane_id, tg.x, tg.y, tg.size, |rows| {
-            let (samples, stride) = rows.prediction_target();
+            let (samples, stride) = rows.full_rows_mut().ok_or(GeneralIntraResidualError::InvalidReconstructionState { context: "intra block rows" })?;
             let res = predict(samples, stride);
             #[cfg(feature = "block-evidence")]
             if res.is_ok() { record_pred_evidence(tg, block.eob, samples, stride); }

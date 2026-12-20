@@ -12,7 +12,7 @@ use super::super::super::rows;
 use super::{
     average, interleave, load8, madds, pair, pairs_of, round, store_u16, sums_of, weights,
 };
-use crate::{PlaneSlice, StridedMut};
+use crate::{PlaneMut, PlaneSlice};
 use core::arch::x86_64::*;
 use fearless_simd::{Avx2, i32x8};
 
@@ -84,7 +84,7 @@ fearless_simd::kernel!(
         t: Avx2,
         blocks: [&Block<'_, u16>; 2],
         clip: (i32, u16),
-        output: StridedMut<'_, u16>,
+        output: PlaneMut<'_, u16>,
     ) {
         let mut output = output;
         let [a, b] = blocks.map(|block| {
@@ -107,7 +107,7 @@ fearless_simd::kernel!(
         windows: &[Window; 2],
         bounds: [[i32; 4]; 2],
         clip: (i32, u16),
-        output: StridedMut<'_, u16>,
+        output: PlaneMut<'_, u16>,
     ) -> bool {
         let mut output = output;
         let sources = [views[0].samples(), views[1].samples()];
@@ -183,7 +183,7 @@ fn run_program<const W: usize>(
             let at = row as usize * *stride + col as usize;
             let Some(mut output) = output
                 .get_mut(at..)
-                .and_then(|output| StridedMut::new(output, *stride, W, W))
+                .and_then(|output| PlaneMut::new(output, *stride, W, W))
             else {
                 continue;
             };
@@ -203,7 +203,7 @@ fn store_cell<const W: usize>(
     sources: [&[u16]; 2],
     ([a, b], alone): ([&Placed; 2], [u64; 2]),
     (forward, max): (i32, u16),
-    output: &mut StridedMut<'_, u16>,
+    output: &mut PlaneMut<'_, u16>,
 ) -> bool {
     let Some(mut output) = output.sub(0, 0, W, W) else {
         return false;

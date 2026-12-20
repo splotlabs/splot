@@ -5,7 +5,7 @@
 
 use crate::error::{ReconError, Result};
 use crate::format::{BitDepth, ReconSample};
-use crate::plane_buf::StridedMut;
+use crate::plane_buf::PlaneMut;
 use crate::views::PlaneSlice;
 use splot_core::simd::SimdBackend;
 
@@ -163,11 +163,27 @@ pub fn subpel_predict_block_strided_into_with<T: ReconSample, O: ReconSample>(
     output: &mut [O],
     output_stride: usize,
 ) -> Result<()> {
+    let output = output_rows(params, output, output_stride)?;
+    subpel_predict_rows_into_with(backend, reference, params, output)
+}
+
+/// Writes one single-reference prediction into the first `params.w` x `params.h` samples of `output` using `backend`.
+#[inline]
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
+pub fn subpel_predict_rows_into_with<T: ReconSample, O: ReconSample>(
+    backend: SimdBackend,
+    reference: &PlaneSlice<'_, T>,
+    params: &SubpelPredictParams,
+    output: PlaneMut<'_, O>,
+) -> Result<()> {
     let (w, h) = (params.w, params.h);
-    if let (Some(src), Some(out)) = (
-        T::u8_slice(reference.samples()),
-        O::u8_slice_mut(&mut *output),
-    ) && params.bit_depth == BitDepth::Eight
+    let (have, stride) = ([output.width(), output.height()], output.stride());
+    let mut output = output.into_sub(0, 0, w, h).ok_or(crate::error::len_err(
+        w.saturating_mul(h),
+        have[0] * have[1],
+    ))?;
+    if let Some(src) = T::u8_slice(reference.samples())
+        && params.bit_depth == BitDepth::Eight
         && (params.step_x, params.step_y) == (1 << SCALE_SUBPEL_BITS, 1 << SCALE_SUBPEL_BITS)
         && (1..=MAX_BLOCK_DIM).contains(&w)
         && (1..=MAX_BLOCK_DIM).contains(&h)
@@ -177,33 +193,27 @@ pub fn subpel_predict_block_strided_into_with<T: ReconSample, O: ReconSample>(
             .start_x
             .checked_add((w as i32 - 1) << SCALE_SUBPEL_BITS)
             .is_some()
-        && output_stride >= w
+        && stride >= w
         && reference.stride_samples() >= block::reach(w)
-        && (h - 1)
-            .checked_mul(output_stride)
-            .and_then(|end| end.checked_add(w))
-            .is_some_and(|end| end <= out.len())
+        && let Some(mut out) = output.reborrow().cast::<u8>()
     {
         let window = block::Window::new(params.interp, w, h, [params.start_x, params.start_y]);
-        if let Some(mut out) = StridedMut::new(out, output_stride, w, h) {
-            if let Some(origin) = window.origin(reference.geometry(), params.bounds()) {
-                let blk = window.block(src, reference.stride_samples(), origin);
-                eight_bit::put(backend, &blk, out);
-                return Ok(());
-            }
-            if let Some(view) = reference.as_u8()
-                && block::with_block(backend, &window, view, params.bounds(), 0, |block| {
-                    eight_bit::put(backend, block, out.reborrow());
-                })
-                .is_some()
-            {
-                return Ok(());
-            }
+        if let Some(origin) = window.origin(reference.geometry(), params.bounds()) {
+            let blk = window.block(src, reference.stride_samples(), origin);
+            eight_bit::put(backend, &blk, out);
+            return Ok(());
+        }
+        if let Some(view) = reference.as_u8()
+            && block::with_block(backend, &window, view, params.bounds(), 0, |block| {
+                eight_bit::put(backend, block, out.reborrow());
+            })
+            .is_some()
+        {
+            return Ok(());
         }
     }
     crate::intra_dc_math::validate_sample_type::<O>(params.bit_depth)?;
     validate_subpel_params(params)?;
-    let mut output = output_rows(params, output, output_stride)?;
     let sink = if let Some(out) = output.reborrow().cast::<u8>() {
         Sink::Put { output: out }
     } else if let Some(out) = output.cast::<u16>() {
@@ -241,9 +251,9 @@ fn output_rows<'a, O>(
     params: &SubpelPredictParams,
     output: &'a mut [O],
     stride: usize,
-) -> Result<StridedMut<'a, O>> {
+) -> Result<PlaneMut<'a, O>> {
     validate_output_len(params, output.len(), stride)?;
-    StridedMut::new(output, stride, params.w, params.h)
+    PlaneMut::new(output, stride, params.w, params.h)
         .ok_or(crate::error::ovf("strided subpel output rows"))
 }
 
@@ -442,7 +452,7 @@ fn compound_windows<T: ReconSample, O: ReconSample>(
     windows: [block::Window; 2],
     bounds: [[i32; 4]; 2],
     clip: (i32, u16),
-    output: StridedMut<'_, O>,
+    output: PlaneMut<'_, O>,
 ) -> bool {
     if let (Some(o0), Some(o1)) = (
         windows[0].origin(references[0].geometry(), bounds[0]),
@@ -476,7 +486,7 @@ fn compound_windows_emulated<T: ReconSample, O: ReconSample>(
     windows: [block::Window; 2],
     bounds: [[i32; 4]; 2],
     clip: (i32, u16),
-    output: StridedMut<'_, O>,
+    output: PlaneMut<'_, O>,
 ) -> bool {
     if let [Some(first), Some(second)] = references.map(PlaneSlice::as_u8) {
         block::compound_emulated(backend, [first, second], windows, bounds, clip, output)

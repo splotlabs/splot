@@ -9,37 +9,37 @@ use super::{
     plane_bounded, with_compound_pred0, with_compound_pred0_narrow, with_subpel_intermediate,
 };
 use crate::format::ReconSample;
-use crate::{PlaneSlice, StridedMut};
+use crate::{PlaneMut, PlaneSlice};
 use fearless_simd::{Simd, SimdBase, i8x16, prelude::*, u8x16, u16x8};
 
 pub(super) enum Sink<'a> {
     Put {
-        output: StridedMut<'a, u8>,
+        output: PlaneMut<'a, u8>,
     },
     PutWide {
-        output: StridedMut<'a, u16>,
+        output: PlaneMut<'a, u16>,
         max: u16,
     },
     Prep {
-        output: StridedMut<'a, i32>,
+        output: PlaneMut<'a, i32>,
     },
     PrepNarrow {
-        output: StridedMut<'a, i16>,
+        output: PlaneMut<'a, i16>,
     },
     Average {
         pred0: &'a [i32],
         forward: i32,
-        output: StridedMut<'a, u8>,
+        output: PlaneMut<'a, u8>,
     },
     AverageNarrow {
         pred0: &'a [i16],
         forward: i32,
-        output: StridedMut<'a, u8>,
+        output: PlaneMut<'a, u8>,
     },
     AverageWide {
         pred0: &'a [i32],
         forward: i32,
-        output: StridedMut<'a, u16>,
+        output: PlaneMut<'a, u16>,
         max: u16,
     },
 }
@@ -723,12 +723,12 @@ fn two_columns<T: Sample>(
 }
 
 fn keep_two<P: Copy + Default>(
-    output: &mut StridedMut<'_, P>,
+    output: &mut PlaneMut<'_, P>,
     (top, h): (usize, usize),
-    put: impl FnOnce(StridedMut<'_, P>),
+    put: impl FnOnce(PlaneMut<'_, P>),
 ) -> bool {
     let mut staged = [P::default(); 64];
-    let Some(stage) = StridedMut::new(&mut staged[..4 * h], 4, 4, h) else {
+    let Some(stage) = PlaneMut::new(&mut staged[..4 * h], 4, 4, h) else {
         return false;
     };
     put(stage);
@@ -776,7 +776,7 @@ pub(super) fn compound<T: Sample, O: ReconSample>(
     windows: [Window; 2],
     bounds: [[i32; 4]; 2],
     clip: (i32, u16),
-    output: StridedMut<'_, O>,
+    output: PlaneMut<'_, O>,
 ) -> bool {
     let place = |window: &Window, view: &PlaneSlice<'_, T>, bounds: [i32; 4]| {
         window.origin(view.geometry(), bounds)
@@ -808,7 +808,7 @@ pub(super) fn compound_emulated<T: Sample, O: ReconSample>(
     windows: [Window; 2],
     bounds: [[i32; 4]; 2],
     clip: (i32, u16),
-    mut output: StridedMut<'_, O>,
+    mut output: PlaneMut<'_, O>,
 ) -> bool {
     if let (Some(a), Some(b)) = (
         windows[0].direct_padded_block(references[0], bounds[0]),
@@ -846,7 +846,7 @@ pub(super) fn copied<T: Sample, O: ReconSample>(
     windows: &[Window; 2],
     bounds: [[i32; 4]; 2],
     clip: (i32, u16),
-    output: StridedMut<'_, O>,
+    output: PlaneMut<'_, O>,
 ) -> bool {
     with_block(backend, &windows[0], references[0], bounds[0], 0, |first| {
         with_block(
@@ -868,7 +868,7 @@ fn clamped_cell<T: Sample, O: ReconSample>(
     windows: &[Window; 2],
     bounds: [[i32; 4]; 2],
     clip: (i32, u16),
-    mut output: StridedMut<'_, O>,
+    mut output: PlaneMut<'_, O>,
 ) -> bool {
     if let ([Some(first), Some(second)], Some(output)) = (
         references.map(PlaneSlice::as_u8),
@@ -892,7 +892,7 @@ pub(super) fn compound_blocks<T: Sample, O: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     blocks: [&Block<'_, T>; 2],
     (forward, max): (i32, u16),
-    mut output: StridedMut<'_, O>,
+    mut output: PlaneMut<'_, O>,
 ) -> bool {
     let (w, h) = (blocks[0].w, blocks[0].h);
     let still = blocks
@@ -958,14 +958,14 @@ pub(super) fn two_pass<T: Sample, O: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     blocks: [&Block<'_, T>; 2],
     (forward, max): (i32, u16),
-    mut output: StridedMut<'_, O>,
+    mut output: PlaneMut<'_, O>,
 ) -> bool {
     let (w, h) = (blocks[0].w, blocks[0].h);
     if T::u8_slice(blocks[0].source).is_some()
         && let Some(output) = output.reborrow().cast::<u8>()
     {
         return with_compound_pred0_narrow(w * h, |pred0| {
-            let Some(stage) = StridedMut::new(&mut *pred0, w, w, h) else {
+            let Some(stage) = PlaneMut::new(&mut *pred0, w, w, h) else {
                 return false;
             };
             kernels(
@@ -984,7 +984,7 @@ pub(super) fn two_pass<T: Sample, O: ReconSample>(
         });
     }
     with_compound_pred0(w * h, |pred0| {
-        let Some(stage) = StridedMut::new(&mut *pred0, w, w, h) else {
+        let Some(stage) = PlaneMut::new(&mut *pred0, w, w, h) else {
             return false;
         };
         kernels(backend, blocks[0], &mut Sink::Prep { output: stage }, None);

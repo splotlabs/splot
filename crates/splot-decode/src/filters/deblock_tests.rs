@@ -23,8 +23,8 @@ pub(super) fn with_plane_ctx<T: ReconSample, R>(ws: &mut CurrentFrameWorkspace<T
     let (width, height) = coded_plane_dimensions(ws, plane).unwrap();
     let mut views = ws.planes_mut().unwrap();
     let view = views[plane.index()].as_mut().unwrap();
-    let stride = view.stride_samples();
-    f(&mut PlaneCtx::new(view.samples_mut(), stride, width, height, 0, height).unwrap())
+    let (samples, stride) = view.full_rows_mut().unwrap();
+    f(&mut PlaneCtx::new(samples, stride, width, height, 0, height).unwrap())
 }
 
 fn make_ws<T: ReconSample>(width: usize, height: usize, depth: BitDepth, fmt: PixelFormat) -> CurrentFrameWorkspace<T> {

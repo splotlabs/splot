@@ -6,7 +6,7 @@
 use super::block::{self, Block, Sink, Window, is_cell};
 use super::cell::{Cell, Plane, Shape, Written};
 use crate::format::ReconSample;
-use crate::{PlaneSlice, StridedMut};
+use crate::{PlaneMut, PlaneSlice};
 use splot_core::simd::SimdBackend;
 
 #[cfg(target_arch = "x86_64")]
@@ -72,7 +72,7 @@ pub(super) fn compound(
     backend: SimdBackend,
     blocks: [&Block<'_, u16>; 2],
     clip: (i32, u16),
-    output: StridedMut<'_, u16>,
+    output: PlaneMut<'_, u16>,
 ) -> bool {
     let (w, h) = (blocks[0].w, blocks[0].h);
     let cell = |b: &Block<'_, u16>| b.w == w && b.h == h && is_cell(w, h, b.horizontal, b.vertical);
@@ -88,7 +88,7 @@ fn compound_cell(
     backend: SimdBackend,
     blocks: [&Block<'_, u16>; 2],
     clip: (i32, u16),
-    output: StridedMut<'_, u16>,
+    output: PlaneMut<'_, u16>,
 ) {
     dispatch!(backend, compound_cell(blocks, clip, output), {
         let len = blocks.map(block::stage_needed);
@@ -104,7 +104,7 @@ pub(super) fn compound_windows(
     windows: &[Window; 2],
     bounds: [[i32; 4]; 2],
     clip: (i32, u16),
-    output: StridedMut<'_, u16>,
+    output: PlaneMut<'_, u16>,
 ) -> bool {
     dispatch!(
         backend,

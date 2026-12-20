@@ -6,7 +6,7 @@
 use super::block::{self, Block, Sink, Taps, Window, is_cell};
 use super::cell::{Cell, Plane, Shape, Written};
 use crate::format::ReconSample;
-use crate::{PlaneSlice, StridedMut};
+use crate::{PlaneMut, PlaneSlice};
 use fearless_simd::{Simd, SimdBase, i16x8};
 use splot_core::simd::SimdBackend;
 
@@ -109,7 +109,7 @@ pub(super) fn predict<T: ReconSample>(
 #[inline(never)]
 fn prep_wide(backend: SimdBackend, block: &Block<'_, u8>, output: &mut [i32]) {
     super::with_compound_pred0_narrow(block.w * block.h, |narrow| {
-        let Some(stage) = StridedMut::new(&mut *narrow, block.w, block.w, block.h) else {
+        let Some(stage) = PlaneMut::new(&mut *narrow, block.w, block.w, block.h) else {
             return;
         };
         predict_u8(backend, block, &mut Sink::PrepNarrow { output: stage });
@@ -148,7 +148,7 @@ fn predict_u8(backend: SimdBackend, block: &Block<'_, u8>, sink: &mut Sink<'_>) 
 
 #[expect(clippy::inline_always, reason = "measured put hot path")]
 #[inline(always)]
-pub(super) fn put(backend: SimdBackend, block: &Block<'_, u8>, mut output: StridedMut<'_, u8>) {
+pub(super) fn put(backend: SimdBackend, block: &Block<'_, u8>, mut output: PlaneMut<'_, u8>) {
     if block.horizontal.is_none() && block.vertical.is_none() && copy(block, &mut output) {
         return;
     }
@@ -167,13 +167,13 @@ pub(super) fn put(backend: SimdBackend, block: &Block<'_, u8>, mut output: Strid
 pub(super) fn put_pair(
     backend: SimdBackend,
     blocks: [&Block<'_, u8>; 2],
-    mut outputs: [StridedMut<'_, u8>; 2],
+    mut outputs: [PlaneMut<'_, u8>; 2],
 ) {
     let filtered = blocks[0].horizontal.is_some() || blocks[0].vertical.is_some();
     if filtered && fits(blocks[0]) {
         kernel_or!(
             backend,
-            put_pair(blocks, outputs.each_mut().map(StridedMut::reborrow)),
+            put_pair(blocks, outputs.each_mut().map(PlaneMut::reborrow)),
             for (block, output) in blocks.into_iter().zip(outputs) {
                 block::portable(backend, block, &mut Sink::Put { output }, None);
             }
@@ -186,7 +186,7 @@ pub(super) fn put_pair(
 }
 
 #[inline(never)]
-fn copy(block: &Block<'_, u8>, output: &mut StridedMut<'_, u8>) -> bool {
+fn copy(block: &Block<'_, u8>, output: &mut PlaneMut<'_, u8>) -> bool {
     let (w, h) = (block.w, block.h);
     let Some(source) = block.source.get(block.origin..).filter(|source| {
         (h - 1)
@@ -266,9 +266,9 @@ fn compound_many<const P: usize>(
     backend: SimdBackend,
     pairs: [[&Block<'_, u8>; 2]; P],
     forward: i32,
-    mut outputs: [StridedMut<'_, u8>; P],
+    mut outputs: [PlaneMut<'_, u8>; P],
 ) {
-    let run_staged = |pairs: [[&Block<'_, u8>; 2]; P], outputs: [StridedMut<'_, u8>; P]| {
+    let run_staged = |pairs: [[&Block<'_, u8>; 2]; P], outputs: [PlaneMut<'_, u8>; P]| {
         for (blocks, output) in pairs.into_iter().zip(outputs) {
             let _ = block::two_pass(backend, blocks, (forward, 255), output);
         }
@@ -276,12 +276,12 @@ fn compound_many<const P: usize>(
     match path(pairs[0]) {
         Path::Cell => kernel_or!(
             backend,
-            compound_cell(pairs, forward, outputs.each_mut().map(StridedMut::reborrow)),
+            compound_cell(pairs, forward, outputs.each_mut().map(PlaneMut::reborrow)),
             run_staged(pairs, outputs)
         ),
         Path::Strips => kernel_or!(
             backend,
-            compound_strips(pairs, forward, outputs.each_mut().map(StridedMut::reborrow)),
+            compound_strips(pairs, forward, outputs.each_mut().map(PlaneMut::reborrow)),
             run_staged(pairs, outputs)
         ),
         Path::Fullpel if P == 1 => {
@@ -307,7 +307,7 @@ pub(super) fn compound(
     backend: SimdBackend,
     blocks: [&Block<'_, u8>; 2],
     forward: i32,
-    output: StridedMut<'_, u8>,
+    output: PlaneMut<'_, u8>,
 ) {
     compound_many(backend, [blocks], forward, [output]);
 }
@@ -317,7 +317,7 @@ pub(super) fn compound_pair(
     backend: SimdBackend,
     pairs: [[&Block<'_, u8>; 2]; 2],
     forward: i32,
-    outputs: [StridedMut<'_, u8>; 2],
+    outputs: [PlaneMut<'_, u8>; 2],
 ) {
     compound_many(backend, pairs, forward, outputs);
 }
@@ -328,7 +328,7 @@ pub(super) fn compound_windows(
     windows: &[Window; 2],
     bounds: [[i32; 4]; 2],
     forward: i32,
-    output: StridedMut<'_, u8>,
+    output: PlaneMut<'_, u8>,
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
     if let Some(t) = backend.avx2_token() {

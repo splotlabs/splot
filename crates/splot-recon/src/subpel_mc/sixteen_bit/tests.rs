@@ -3,7 +3,7 @@
 
 use super::super::block::{Block, Sink, TAPS, is_cell, stage_len};
 use super::super::{NUM_FILTER_TYPES, portable};
-use crate::StridedMut;
+use crate::PlaneMut;
 
 mod registered;
 
@@ -76,11 +76,11 @@ fn word_lanes_predict_and_compound_match_portable() {
                         ($init:expr, |$out:ident| $mk:expr) => {{
                             let (mut exp, mut act) = (vec![$init; st * bh], vec![$init; st * bh]);
                             {
-                                let $out = StridedMut::new(&mut exp, st, bw, bh).unwrap();
+                                let $out = PlaneMut::new(&mut exp, st, bw, bh).unwrap();
                                 run(false, &mut $mk);
                             }
                             {
-                                let $out = StridedMut::new(&mut act, st, bw, bh).unwrap();
+                                let $out = PlaneMut::new(&mut act, st, bw, bh).unwrap();
                                 run(true, &mut $mk);
                             }
                             assert_eq!(exp, act);
@@ -90,7 +90,7 @@ fn word_lanes_predict_and_compound_match_portable() {
                     eq_sink!(0xa5a5u16, |output| Sink::PutWide { output, max });
                     let p0 = eq_sink!(i32::MIN, |output| Sink::Prep { output });
                     let mut bytes = vec![0u8; st * bh];
-                    let output = StridedMut::new(&mut bytes, st, bw, bh).unwrap();
+                    let output = PlaneMut::new(&mut bytes, st, bw, bh).unwrap();
                     assert!(!super::predict(be, &blk, &mut Sink::Put { output }));
                     let pred0: Vec<i32> = (0..bw * bh)
                         .map(|i| p0[(bw * bh - 1 - i) / bw * st + (bw * bh - 1 - i) % bw])
@@ -117,9 +117,9 @@ fn word_lanes_predict_and_compound_match_portable() {
                             vec![0xa5a5; st * bh],
                             vec![0i16; stage_len(bh + 7, bw, blk.vertical)],
                         );
-                        let o0 = StridedMut::new(&mut c0, st, bw, bh).unwrap();
+                        let o0 = PlaneMut::new(&mut c0, st, bw, bh).unwrap();
                         portable::compound_u16(be, [&blk, &b1], 11, max, &mut stg, o0);
-                        let o1 = StridedMut::new(&mut c1, st, bw, bh).unwrap();
+                        let o1 = PlaneMut::new(&mut c1, st, bw, bh).unwrap();
                         let taken = super::compound(be, [&blk, &b1], (11, max), o1);
                         assert_eq!(taken, cell);
                         if taken {

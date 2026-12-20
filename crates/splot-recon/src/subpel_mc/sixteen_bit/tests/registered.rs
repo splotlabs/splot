@@ -12,7 +12,7 @@ use crate::subpel_mc::tests::{
     reference_subpel_compound,
 };
 use crate::subpel_mc::{InterpolationFilter, portable};
-use crate::{BitDepth, StridedMut, SubpelPredictParams};
+use crate::{BitDepth, PlaneMut, SubpelPredictParams};
 use std::{fmt::Debug, hint::black_box};
 
 const SIDE: usize = 64;
@@ -102,7 +102,7 @@ fn kernel_timing_word_interpolation() {
             &input,
             |vs, ws, out, st| {
                 let side = usize::from(ws[0].w);
-                let out = StridedMut::new(out, st, side, side).unwrap();
+                let out = PlaneMut::new(out, st, side, side).unwrap();
                 native::compound_windows(tok, vs, ws, [BOUNDS; 2], CLIP, out)
             },
             |pls, sh, cells| native::program(tok, pls, sh, cells, CLIP),
@@ -436,6 +436,6 @@ impl WordCase<'_> {
 }
 
 /// The `block`-sized rows of `output`, `stride` apart.
-fn rows<'a, T, S>(output: &'a mut [T], stride: usize, block: &Block<'_, S>) -> StridedMut<'a, T> {
-    StridedMut::new(output, stride, block.w, block.h).unwrap()
+fn rows<'a, T, S>(output: &'a mut [T], stride: usize, block: &Block<'_, S>) -> PlaneMut<'a, T> {
+    PlaneMut::new(output, stride, block.w, block.h).unwrap()
 }
