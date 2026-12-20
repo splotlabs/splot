@@ -30,7 +30,7 @@ impl TileFilterRecords {
             }
             if let Some(lossless) = frame.lossless_grid.as_mut() { lossless.paint(&self.deblock_blocks, &self.chroma_deblock_blocks); }
             if let Some(d) = frame.direct_deblock_facts {
-                d.paint_facts(&mut frame.deblock_grids.facts, &self.deblock_blocks, &self.chroma_deblock_blocks, false);
+                d.paint_facts(&mut frame.deblock_grids.facts, &self.deblock_blocks, &self.chroma_deblock_blocks);
             } else if !frame.skip_deblock_blocks {
                 frame.deblock_blocks.extend_from_slice(&self.deblock_blocks);
                 frame.chroma_deblock_blocks.extend_from_slice(&self.chroma_deblock_blocks);

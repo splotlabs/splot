@@ -51,7 +51,7 @@ gen_structs! {
         pub(crate) prediction: DeblockPredictionUnit, pub sub_pu_size: Option<DeblockSubPuSize>,
     }
     #[derive(Clone, Copy)]
-    pub(crate) struct DirectDeblockFacts { pub(crate) mi_rows: usize, pub(crate) mi_cols: usize, pub(crate) luma_active: bool, pub(crate) chroma_sub: Option<(usize, usize)> }
+    pub(crate) struct DirectDeblockFacts { pub(crate) mi_rows: usize, pub(crate) mi_cols: usize, pub(crate) luma_active: bool, pub(crate) chroma_sub: Option<(usize, usize)>, pub(crate) allow_df_sub_pu: bool }
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub struct DeblockQuantDeltas { u_ac: i32, v_ac: i32 }
     pub(crate) struct FrameDeblock {
@@ -141,7 +141,7 @@ impl DirectDeblockFacts {
             if filter.apply_deblocking_filter == [false; 4] { return None; }
             let luma_active = filter.apply_deblocking_filter[0] || filter.apply_deblocking_filter[1];
             let chroma_sub = chroma_subsampling.filter(|_| filter.apply_deblocking_filter[2..] != [false; 2]);
-            Some(Self { mi_rows, mi_cols, luma_active, chroma_sub })
+            Some(Self { mi_rows, mi_cols, luma_active, chroma_sub, allow_df_sub_pu: filter.allow_df_sub_pu })
         };
         pub(crate) fn init_facts(self, facts: &mut [PlaneFacts; 2]) -> Result<(), DeblockError> => {
             if self.luma_active { facts[0].reset((self.mi_rows, self.mi_cols), PlaneId::Y)?; }
@@ -150,9 +150,9 @@ impl DirectDeblockFacts {
             }
             Ok(())
         };
-        pub(crate) fn paint_facts(self, facts: &mut [PlaneFacts; 2], blocks: &[DeblockBlock], chroma: &[DeblockBlock], sub_pu: bool) => {
-            if self.luma_active { facts[0].paint_records(blocks, (self.mi_rows, self.mi_cols), (0, 0), sub_pu); }
-            if let Some(sub) = self.chroma_sub { facts[1].paint_records(chroma, (self.mi_rows, self.mi_cols), sub, sub_pu); }
+        pub(crate) fn paint_facts(self, facts: &mut [PlaneFacts; 2], blocks: &[DeblockBlock], chroma: &[DeblockBlock]) => {
+            if self.luma_active { facts[0].paint_records(blocks, (self.mi_rows, self.mi_cols), (0, 0), self.allow_df_sub_pu); }
+            if let Some(sub) = self.chroma_sub { facts[1].paint_records(chroma, (self.mi_rows, self.mi_cols), sub, self.allow_df_sub_pu); }
         };
     }
 }
@@ -256,7 +256,7 @@ impl FrameDeblock {
         pub(crate) fn append_records(&mut self, records: &mut FrameFilterRecords) => {
             let (blocks, chroma) = (&mut records.deblock_blocks, &mut records.chroma_deblock_blocks);
             if self.facts_initialized {
-                self.layout.paint_facts(&mut self.facts, blocks, chroma, self.filter.allow_df_sub_pu);
+                self.layout.paint_facts(&mut self.facts, blocks, chroma);
                 blocks.clear();
                 chroma.clear();
                 return;
@@ -268,7 +268,7 @@ impl FrameDeblock {
             let target = [self.records.blocks.len(), self.records.chroma.len()];
             if self.facts_initialized && self.laid_out == target { return Ok(()); }
             if !self.facts_initialized { self.layout.init_facts(&mut self.facts)?; self.facts_initialized = true; }
-            self.layout.paint_facts(&mut self.facts, self.records.blocks.get(self.laid_out[0]..).unwrap_or(&[]), self.records.chroma.get(self.laid_out[1]..).unwrap_or(&[]), self.filter.allow_df_sub_pu);
+            self.layout.paint_facts(&mut self.facts, self.records.blocks.get(self.laid_out[0]..).unwrap_or(&[]), self.records.chroma.get(self.laid_out[1]..).unwrap_or(&[]));
             self.laid_out = target;
             Ok(())
         };
