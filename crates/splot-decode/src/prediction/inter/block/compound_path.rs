@@ -32,12 +32,6 @@ enum RefFactError {
     Slot { slot: usize, slot_count: usize },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum MaskedCompoundType {
-    Wedge,
-    DiffWeighted,
-}
-
 inter_structs! {
     #[derive(Clone, Copy, Debug)]
     struct RefFact {
@@ -215,18 +209,17 @@ inter_fns! {
             tip_ref_pair, ref ref_facts, num_total_refs, num_same_ref_compound, max_drl_bits_minus_1,
             temporal_first_frame, enable_adaptive_mvd, frame_interpolation_filter, force_integer_mv, ..
         } = *params;
-        let facts = ref_facts;
         let opfl_refine_type = core.inter.as_ref().and_then(|i| i.opfl_refine_type).ok_or(DecodeHeaderStateError::IncompleteInterFrameTools)?;
         let enable_refinemv = sequence.inter.as_ref().ok_or(DecodeHeaderStateError::IncompleteInterFrameTools)?.enable_refinemv;
         let cdfs = work_unit.cdf_mut().tile_cdfs_mut();
-        let ref_distance_nonnegative = facts.distance_signs()?;
+        let ref_distance_nonnegative = ref_facts.distance_signs()?;
         let pair = read_compound_reference_pair(cdfs, symbols, CompoundParseInput { num_total_refs, num_same_ref_compound, ref_counts: neighbour_ctx.ref_counts(), ref_distance_nonnegative })?;
-        let compound_is_joint_ctx = facts.is_joint_context(pair)?;
+        let compound_is_joint_ctx = ref_facts.is_joint_context(pair)?;
         block_ctx.ref_frame0 = pair.0;
         block_ctx.ref_frame1 = Some(pair.1);
         let new_mv_context = new_mv_ctx_from_neighbours(block_ctx, tip_ref_pair, neighbour_ctx);
         let mut compound = read_compound_mode_syntax(cdfs, symbols, pair, new_mv_context, compound_is_joint_ctx);
-        if compound_switchable_opfl_reachable(opfl_refine_type, facts, compound, n4w, n4h)? {
+        if compound_switchable_opfl_reachable(opfl_refine_type, ref_facts, compound, n4w, n4h)? {
             compound.use_optflow = read_compound_use_optflow_syntax(cdfs, symbols, compound.y_mode);
         }
         let use_amvd = read_compound_use_amvd_syntax(cdfs, symbols, enable_adaptive_mvd, compound.y_mode, compound.use_optflow, neighbour_ctx.amvd_ctx(compound.ref_frame0), tile_offset)?;
@@ -248,13 +241,13 @@ inter_fns! {
         }
         let frame_mv_config = params.mv_config(core)?;
         let precision = read_block_mv_precision_syntax(cdfs, symbols, params.per_block_mv_precision, neighbour_ctx, frame_mv_config.precision(), compound.y_mode.has_newmv(), use_amvd)?;
-        let joint = (compound.y_mode == CompoundMode::JointNew).then(|| compound_joint_mv_projection(facts, compound.ref_frame0, compound.ref_frame1)).transpose()?;
+        let joint = (compound.y_mode == CompoundMode::JointNew).then(|| compound_joint_mv_projection(ref_facts, compound.ref_frame0, compound.ref_frame1)).transpose()?;
         let mvd = read_compound_mvd_syntax(cdfs, symbols, CompoundMvdInput {
             y_mode: compound.y_mode, use_amvd, ref_mv_idx, precision, mvd_sign_derive: params.mvd_sign_derive,
             motion_mode: if local_warp { MotionMode::LocalWarp } else { MotionMode::Simple },
         }, tile_offset)?;
         let refinemv_switchable = compound_refinemv_is_switchable(compound, opfl_refine_type);
-        let refinemv_signalled = if !local_warp && compound_refinemv_reachable(enable_refinemv, opfl_refine_type, facts, compound, n4w, n4h)? {
+        let refinemv_signalled = if !local_warp && compound_refinemv_reachable(enable_refinemv, opfl_refine_type, ref_facts, compound, n4w, n4h)? {
             if refinemv_switchable { read_compound_use_refinemv_syntax(cdfs, symbols, compound.y_mode, compound.use_optflow) } else { true }
         } else { false };
         let compound_blend_tools = CompoundBlendToolConfig::from_sequence(sequence);
@@ -264,22 +257,22 @@ inter_fns! {
             block_size_index: frontier.b_size.index(), comp_group_idx_ctx: 0,
         };
         if compound_reads_group_idx(compound_blend_tools, blend_input) {
-            blend_input.comp_group_idx_ctx = compound_group_idx_context(neighbour_ctx, facts, compound.ref_frame0, compound.ref_frame1)?;
+            blend_input.comp_group_idx_ctx = compound_group_idx_context(neighbour_ctx, ref_facts, compound.ref_frame0, compound.ref_frame1)?;
         }
         let compound_blend = read_compound_blend_syntax(cdfs, symbols, compound_blend_tools, blend_input, tile_offset)?;
         let use_refinemv = compound_refinemv_active_after_blend(refinemv_signalled, compound_blend);
-        let compound_blend = read_compound_cwp_syntax(cdfs, symbols, CompoundCwpContext { sequence, facts }, CompoundCwpInput {
+        let compound_blend = read_compound_cwp_syntax(cdfs, symbols, CompoundCwpContext { sequence, facts: ref_facts }, CompoundCwpInput {
             y_mode: compound.y_mode, jmvd_scale_mode, use_optflow: compound.use_optflow, use_refinemv,
             motion_simple: !local_warp, ref_frame0: compound.ref_frame0, ref_frame1: compound.ref_frame1, blend: compound_blend,
         })?;
         let compound_blend = compound_warp_blend(compound_blend, local_warp, compound.y_mode);
-        if compound_all_opfl_reachable(opfl_refine_type, facts, compound, n4w, n4h, compound_blend)? { compound.use_optflow = true; }
+        if compound_all_opfl_reachable(opfl_refine_type, ref_facts, compound, n4w, n4h, compound_blend)? { compound.use_optflow = true; }
         let interp = resolve_compound_interp_filter(
             cdfs, symbols, frame_interpolation_filter, compound.use_optflow || refinemv_signalled,
             compound_needs_interp_filter(n4w, n4h, compound.y_mode, local_warp),
             neighbour_ctx.interp_filter_ctx(compound.ref_frame0, true),
         )?;
-        let temporal_first = |rf| temporal_first_frame && facts.temporal_near(rf);
+        let temporal_first = |rf| temporal_first_frame && ref_facts.temporal_near(rf);
         let motion = CompoundMotionSyntax {
             y_mode: compound.y_mode, ref_frame1: compound.ref_frame1, skip_mode: false,
             use_optflow: compound.use_optflow, local_warp, ref_mv_idx: ref_mv_idx as u8,
@@ -288,7 +281,7 @@ inter_fns! {
             temporal_first: [temporal_first(compound.ref_frame0), temporal_first(compound.ref_frame1)],
             use_refinemv, refinemv_switchable,
         };
-        let optflow_distances = compound_optflow_distances(facts, compound.ref_frame0, &motion)?;
+        let optflow_distances = compound_optflow_distances(ref_facts, compound.ref_frame0, &motion)?;
         super::finish_inter_leaf(
             work_unit, symbols, sink, frontier,
             InterBlockSyntax {
@@ -599,23 +592,20 @@ inter_fns! {
         if !compound_reads_group_idx(tools, input) || read_row(symbols, row_at(cdfs.block_rows_mut().comp_group_idx(), input.comp_group_idx_ctx)) == 0 {
             return Ok(average);
         }
-        let kind = if wedge_bits(input.block_size_index) == 0 { MaskedCompoundType::DiffWeighted }
-            else if read_row(symbols, cdfs.block_rows_mut().compound_type()) == 0 { MaskedCompoundType::Wedge }
-            else { MaskedCompoundType::DiffWeighted };
-        match kind {
-            MaskedCompoundType::DiffWeighted => Ok(mc::CompoundBlend::DiffWeighted {
+        if wedge_bits(input.block_size_index) == 0 || read_row(symbols, cdfs.block_rows_mut().compound_type()) != 0 {
+            Ok(mc::CompoundBlend::DiffWeighted {
                 inverse: symbols.read_literal(1).map_err(|e| symbol_read_error(BlockSymbolTraceReadError::Symbol(e), tile_offset))? != 0,
-            }),
-            MaskedCompoundType::Wedge => Ok(mc::CompoundBlend::Wedge {
+            })
+        } else {
+            Ok(mc::CompoundBlend::Wedge {
                 index: read_wedge_mode_syntax(cdfs, symbols, tile_offset)?,
                 sign: symbols.read_bool().map_err(|e| symbol_read_error(BlockSymbolTraceReadError::Symbol(e), tile_offset))?,
-            }),
+            })
         }
     };
     /// Whether `read_compound_type` (§ 5.20.7.16) reads `comp_group_idx`.
     pub const fn compound_reads_group_idx(tools: CompoundBlendToolConfig, input: CompoundBlendInput) -> bool =>
-        !(input.use_optflow || input.joint_amvd || input.switchable_refinemv_on || !tools.masked_enabled || compound_blend_is_thin(input.n4w, input.n4h));
-    const fn compound_blend_is_thin(n4w: usize, n4h: usize) -> bool => (n4w == 1 && n4h >= 4) || (n4h == 1 && n4w >= 4);
+        !(input.use_optflow || input.joint_amvd || input.switchable_refinemv_on || !tools.masked_enabled || (input.n4w == 1 && input.n4h >= 4) || (input.n4h == 1 && input.n4w >= 4));
     pub fn wedge_bits(block_size_index: usize) -> u8 => {
         const WEDGE_BITS: [u8; 29] = [0, 0, 0, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 0, 0, 4, 4];
         WEDGE_BITS.get(block_size_index).copied().unwrap_or(0)

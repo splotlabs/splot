@@ -187,7 +187,7 @@ impl<T: ReconSample> TileRecon<T> {
                 let row = &mut ready.row;
                 let start = batch.temporal.len();
                 pixel_commit::replay_recon_row(
-                    backend, row, &[], &mut batch.temporal, &mut commit.next, &mut commit.decoded_any, motion_owed,
+                    backend, &[], row, &mut batch.temporal, &mut commit.next, &mut commit.decoded_any, motion_owed,
                     &mut commit.ordered, commit.workspace.as_mut(), &mut commit.block_decoded, &shared,
                 )?;
                 if row.ordinal < trailing_unit {
@@ -747,9 +747,9 @@ mod tests {
             let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)?.backend();
             let (mut scratch, mut block_decoded, mut exp_ord, mut dec_any) = (super::deferred_recon::InterReconScratch::<u8>::default(), super::TileBlockDecodedState::default(), 0, true);
             let shared = super::deferred_recon::ReconShared::new(splot_core::span::ByteOffset::new(0), &temporal, &empty_ref, (&[], &ref_facts), &sequence, &core, false, false, splot_recon::BitDepth::Eight);
-            assert!(super::pixel_commit::replay_recon_row(backend, &mut super::ReconRow::default(), &[], &mut Vec::new(), &mut exp_ord, &mut dec_any, true, &mut scratch, None, &mut block_decoded, &shared).is_ok() && exp_ord == 1);
+            assert!(super::pixel_commit::replay_recon_row(backend, &[], &mut super::ReconRow::default(), &mut Vec::new(), &mut exp_ord, &mut dec_any, true, &mut scratch, None, &mut block_decoded, &shared).is_ok() && exp_ord == 1);
             let mut nonempty = super::ReconRow { ordinal: 1, superblock: Some(super::ReconSuperblock { origin: [0, 0], entries: 0..0, allow_extra_ibc_range: false, bru_inactive: false }), ..Default::default() };
-            let res = super::pixel_commit::replay_recon_row(backend, &mut nonempty, &[], &mut Vec::new(), &mut exp_ord, &mut dec_any, true, &mut scratch, None, &mut block_decoded, &shared);
+            let res = super::pixel_commit::replay_recon_row(backend, &[], &mut nonempty, &mut Vec::new(), &mut exp_ord, &mut dec_any, true, &mut scratch, None, &mut block_decoded, &shared);
             assert!(matches!(res, Err(crate::DecodeError::HeaderState { source: crate::DecodeHeaderStateError::InvalidInterTileSchedulingState })));
             Ok(())
         }

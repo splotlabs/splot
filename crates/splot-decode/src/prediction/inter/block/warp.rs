@@ -284,11 +284,10 @@ inter_fns! {
         let wm0 = i128::from(mv.col) * mv_scale - (cx * (i128::from(params[2]) - one) + cy * i128::from(params[3]));
         let wm1 = i128::from(mv.row) * mv_scale - (cx * i128::from(params[4]) + cy * (i128::from(params[5]) - one));
         let high = WARPEDMODEL_TRANS_CLAMP - (1 << WARP_PARAM_REDUCE_BITS);
-        params[0] = clamp_i128_to_i32(wm0, -WARPEDMODEL_TRANS_CLAMP, high);
-        params[1] = clamp_i128_to_i32(wm1, -WARPEDMODEL_TRANS_CLAMP, high);
+        params[0] = wm0.clamp(i128::from(-WARPEDMODEL_TRANS_CLAMP), i128::from(high)) as i32;
+        params[1] = wm1.clamp(i128::from(-WARPEDMODEL_TRANS_CLAMP), i128::from(high)) as i32;
         Ok(())
     };
-    fn clamp_i128_to_i32(value: i128, low: i32, high: i32) -> i32 => value.clamp(i128::from(low), i128::from(high)) as i32;
     pub(super) fn warp_center(mi: usize, n4: usize) -> Result<i32> => {
         if n4 == 0 { return Err(warp_model_state_error()); }
         let c = mi.checked_mul(MI_SIZE).and_then(|v| v.checked_add(n4.checked_mul(2)?)).and_then(|v| v.checked_sub(1)).ok_or_else(warp_model_state_error)?;

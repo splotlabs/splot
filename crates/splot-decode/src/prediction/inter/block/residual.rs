@@ -286,13 +286,12 @@ inter_fns! {
         Ok(index)
     };
     fn residual_allocation_error() -> crate::error::DecodeError => inter_allocation!("inter residual transform-block list");
-    pub(crate) fn max_tx_size(block_size: usize) -> Result<usize> => table_value_usize(&MAX_TX_SIZE_RECT, block_size);
+    pub(crate) fn max_tx_size(block_size: usize) -> Result<usize> =>
+        usize::try_from(MAX_TX_SIZE_RECT.get(block_size).copied().ok_or_else(residual_geometry_error)?).map_err(|_| residual_geometry_error());
     pub(crate) fn fixed_inter_residual_tx_size(block_size: usize, lossless: bool) -> Result<usize> =>
         if lossless { Ok(TX_4X4) } else { max_tx_size(block_size) };
     pub(super) fn tx_shape(tx_size: usize) -> Result<crate::tile::block_context::TxShape> =>
         crate::tile::block_context::TxShape::from_tx_size(tx_size).ok_or_else(residual_geometry_error);
-    fn table_value_usize(values: &[i32], index: usize) -> Result<usize> =>
-        usize::try_from(values.get(index).copied().ok_or_else(residual_geometry_error)?).map_err(|_| residual_geometry_error());
     pub(super) fn residual_geometry_error() -> crate::error::DecodeError => DecodeHeaderStateError::InvalidInterResidualCoefficientState.into();
     /// § 5.20.4 `reset_block_context`.
     pub fn reset_inter_skip_coeff_contexts(coeff_ctx: &mut TileCoeffContextState, frontier: &DecodeBlockFrontier, n4w: usize, n4h: usize, subsampling: (u32, u32)) -> Result<()> => {
