@@ -92,8 +92,10 @@ impl Lookahead {
     /// of `preset` on `pool` when there is one.
     pub(crate) fn new(config: &Config, preset: &PresetParams, pool: Option<WorkerPool>) -> Self {
         let fast_analysis = preset.fast_md.values().iter().any(|&v| v >= 2);
-        let fast_hme = fast_analysis && preset.mini_gop_size <= 1 && preset.lookahead_frames <= 1;
         let area = u64::from(config.width) * u64::from(config.height);
+        let fast_hme = fast_analysis
+            && ((preset.mini_gop_size <= 1 && preset.lookahead_frames <= 1)
+                || (config.width >= 640 && config.height >= 480));
         let shift =
             if area > QUARTER_SCALE_ABOVE || (fast_analysis && area >= FAST_QUARTER_SCALE_FROM) {
                 2

@@ -94,6 +94,7 @@ pub(crate) fn code_coeffs(
     code_coeffs_with_eob(syntax, symbols, tx, levels, eob_u_nonzero, None, None)
 }
 
+#[inline]
 fn code_coeffs_with_eob(
     syntax: &mut IntraTileSyntax,
     symbols: &mut impl SymbolSink,
@@ -130,16 +131,13 @@ fn code_coeffs_with_eob(
     }
     let scan = coefficient_scan(tx)?;
     let eob = known_eob.unwrap_or_else(|| scan_eob(scan, levels));
-    if eob > 0
-        && !levels
-            .iter()
-            .all(|&q| q.unsigned_abs() < MAX_QUANT_MAGNITUDE)
-        && let Some(bad) = scan[..eob]
-            .iter()
-            .map(|&pos| levels[usize::from(pos)])
-            .find(|q| q.unsigned_abs() >= MAX_QUANT_MAGNITUDE)
-    {
-        return Err(TileWriterError::LevelOutOfRange(bad));
+    if eob > 0 {
+        for &pos in &scan[..eob] {
+            let q = levels[usize::from(pos)];
+            if q.unsigned_abs() >= MAX_QUANT_MAGNITUDE {
+                return Err(TileWriterError::LevelOutOfRange(q));
+            }
+        }
     }
     let mut hidden = false;
     if eob > 0

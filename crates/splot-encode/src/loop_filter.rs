@@ -582,7 +582,7 @@ pub(crate) fn finish_frame(
     {
         contexts.push(context);
     }
-    let use_fast_cdef = preset.fast_md.at(context) > 0;
+    let fast_md = preset.fast_md.at(context);
     let search = Search {
         seq,
         header,
@@ -598,7 +598,7 @@ pub(crate) fn finish_frame(
         pool,
         cancel,
         fast_level,
-        use_fast_cdef,
+        fast_md,
         is_non_ref: context.frame == FrameKind::Leaf,
         #[cfg(test)]
         trial_counts,
@@ -618,7 +618,7 @@ pub(crate) fn finish_frame(
     let core = search.header(&params)?;
     let (bytes, cdfs, recon, recorder, coded) = if !needs_tile_replay(&params) {
         let cdef_indices = if params.cdef_strengths.len() == 1 {
-            if use_fast_cdef {
+            if fast_md > 0 {
                 recorder.single_set_cdef_indices(params.cdef_on_skip)
             } else {
                 vec![Some(0); cdef_rows * cdef_cols]
@@ -735,7 +735,7 @@ struct Search<'a> {
     pool: Option<&'a WorkerPool>,
     cancel: &'a crate::cancel::CancelToken,
     fast_level: u8,
-    use_fast_cdef: bool,
+    fast_md: u8,
     is_non_ref: bool,
     #[cfg(test)]
     trial_counts: Option<std::sync::Arc<TrialCounts>>,
@@ -762,11 +762,11 @@ impl Search<'_> {
         })?;
         let mut params = self.deblocking(preset)?;
         let mut syntax = FilterSyntax::default();
-        let skip_post_cdef = self.fast_level >= 3 && self.is_non_ref;
+        let skip_post_cdef = self.fast_level >= 3 && (self.is_non_ref || self.fast_md >= 2);
         let ccso = filter.enable_ccso && preset.ccso_candidates > 0 && !skip_post_cdef;
         let cdef = filter.enable_cdef
             && preset.cdef_strengths > 0
-            && !(self.use_fast_cdef && skip_post_cdef);
+            && !(self.fast_md > 0 && self.is_non_ref && self.fast_level >= 3);
         let will_lr = filter.enable_restoration
             && !skip_post_cdef
             && (!filter.lr_pc_wiener_disabled
@@ -779,12 +779,12 @@ impl Search<'_> {
             _ => usize::from(preset.gdf_candidates).min(2),
         };
         if self.fast_level >= 3
-            && self.use_fast_cdef
+            && self.fast_md > 0
             && cdef
             && !ccso
             && !will_lr
             && (!filter.enable_gdf || gdf_cap == 0)
-            && self.qindex >= 64
+            && (self.qindex >= 64 || self.fast_md >= 2)
         {
             let (pri, sec) = cdef_strength_for_qindex(self.qindex, self.recon.bit_depth());
             let has_chroma = self.recon.plane(PlaneId::U).is_some();
@@ -1090,7 +1090,7 @@ impl Search<'_> {
         let (rows, cols) = self.cdef_grid();
         let units = rows * cols;
         let sample_sse = |frame: &DecodedFrame<u16>| -> Vec<(u64, u64)> {
-            if self.use_fast_cdef && self.fast_level >= 3 {
+            if self.fast_md > 0 && self.fast_level >= 3 {
                 (0..units)
                     .filter(|unit| ((unit / cols) + (unit % cols)).is_multiple_of(8))
                     .map(|unit| {
@@ -1226,7 +1226,7 @@ impl Search<'_> {
             ),
         };
         let reuse_zero = self.fast_level > 0;
-        let single_indices = (self.use_fast_cdef && max_sets == 1 && !on_skip && !do_refine)
+        let single_indices = (self.fast_md > 0 && max_sets == 1 && !on_skip && !do_refine)
             .then(|| self.recorder.single_set_cdef_indices(false));
         let cdef_indices = single_indices.as_deref().unwrap_or(&self.cdef_zeros);
         let (mut sse, kept_frame) = self.cdef_candidate_sse(
@@ -1576,11 +1576,12 @@ pub(crate) fn may_need_tile_replay(
         return false;
     };
     let fast_level = preset.fast_filter_search.at(context);
-    let skip_post_cdef = fast_level >= 3 && context.frame == FrameKind::Leaf;
+    let fast_md = preset.fast_md.at(context);
+    let skip_post_cdef = fast_level >= 3 && (context.frame == FrameKind::Leaf || fast_md >= 2);
     let cdef = filter.enable_cdef
         && preset.cdef_strengths > 1
         && fast_level < 3
-        && !(preset.fast_md.at(context) > 0 && skip_post_cdef);
+        && !(fast_md > 0 && skip_post_cdef);
     let ccso = filter.enable_ccso && preset.ccso_candidates > 0 && !skip_post_cdef;
     let lr_luma = !filter.lr_pc_wiener_disabled
         || (!filter.lr_wiener_nonsep_disabled && preset.wiener_ns > 0);

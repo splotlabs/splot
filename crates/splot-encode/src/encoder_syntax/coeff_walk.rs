@@ -25,6 +25,7 @@ impl IntraTileSyntax {
     /// a `width` that is not a power of two or does not divide the length of
     /// `levels`, an `eob` past the scan or a zero level at `eob - 1`, and [`EncoderSyntaxError::Rule`] for a CDF table
     /// defect or a position outside `grid`.
+    #[inline]
     pub fn code_coeff_levels<E: From<EncoderSyntaxError>>(
         &mut self,
         tx: &TransformBlock,
@@ -114,6 +115,7 @@ impl IntraTileSyntax {
         Ok(())
     }
 
+    #[inline]
     fn code_coeff_levels_fast<E: From<EncoderSyntaxError>, const UNRECORDED: bool>(
         &mut self,
         tx: &TransformBlock,
