@@ -44,7 +44,7 @@ use crate::grain;
 use crate::intrabc::BvSearch;
 use crate::kernels::rdoq::{CoeffRates, RdoqBlock, hide_parity, parity_moves, rdoq};
 use crate::kernels::tcq::{TcqScratch, tcq};
-use crate::kernels::{BlockDims, ForwardTransform2d, Quantizer, kernels};
+use crate::kernels::{ForwardTransform2d, Quantizer, kernels};
 use crate::level::removal_timing_obu;
 use crate::loop_filter::{CodedTile, FilteredFrame, FirstPass, FrameDecisions, finish_frame};
 use crate::mode_decision::two_pass_partition;
@@ -1074,12 +1074,17 @@ impl IntraFrameCoder {
         )
         .map_err(coding("motion search"))?;
         let fast_md_level = self.preset.fast_md.at(context);
-        let inter_intrabc = core.inter.as_ref().and_then(|inter| inter.allow_intrabc);
-        let bv_search = ((fast_md_level == 0 || core.allow_intrabc == Some(true))
-            && (core.allow_intrabc == Some(true) || inter_intrabc == Some(true)))
-        .then(|| {
-            let (luma, stride, width, height) = padded.luma();
-            BvSearch::new(luma, stride, (width, height))
+        let inter_ibc = core
+            .inter
+            .as_ref()
+            .is_some_and(|i| i.allow_intrabc == Some(true));
+        let want_bv = core.allow_intrabc == Some(true)
+            || (inter_ibc
+                && (fast_md_level < 2
+                    || matches!(context.frame, FrameKind::Key | FrameKind::Base)));
+        let bv_search = want_bv.then(|| {
+            let (l, s, w, h) = padded.luma();
+            BvSearch::new(l, s, (w, h))
         });
         let (padded, motion, bv_search) = (&padded, motion.as_ref(), bv_search.as_ref());
         let (bit_depth, preset) = (self.bit_depth, &self.preset);
@@ -1208,7 +1213,10 @@ impl IntraFrameCoder {
             coder.context = context;
             coder.opfl_refine_type = tools.2.5;
             coder.cancel = Some(&self.cancel);
-            coder.fast_zero_cache.set_enabled(fast_md_level >= 2);
+            coder.fast_zero_cache.configure(
+                fast_md_level >= 2,
+                context.frame == crate::preset::FrameKind::Leaf,
+            );
             coder
         };
         let writers = writers.into_iter().enumerate().collect();
@@ -1663,9 +1671,14 @@ pub(crate) struct SourceResidualCoder<'a> {
 
 impl<'a> SourceResidualCoder<'a> {
     /// Quantizes the following blocks at `qindex` and prices them with `lambda`.
-    pub(crate) const fn set_quantizer(&mut self, qindex: u32, lambda: Lambda) {
+    pub(crate) fn set_quantizer(&mut self, qindex: u32, lambda: Lambda) {
         self.qindex = qindex;
         self.lambda = lambda;
+        self.fast_zero_cache.set_lambda(
+            lambda,
+            self.preset.chroma_lambda_pct,
+            self.source.subsampling(),
+        );
     }
 
     pub(crate) fn new(
@@ -1685,7 +1698,11 @@ impl<'a> SourceResidualCoder<'a> {
             candidate: false,
             trial: false,
             scalar: false,
-            fast_zero_cache: crate::fast_md::FastZeroCache::default(),
+            fast_zero_cache: crate::fast_md::FastZeroCache::for_frame(
+                preset,
+                lambda,
+                source.subsampling(),
+            ),
             scratch: [vec![0; 1024], vec![0; 1024], vec![0; 1024]],
             levels_buf: vec![0; 1024],
             pair: Default::default(),
@@ -2170,9 +2187,16 @@ impl SourceResidualCoder<'_> {
         let fsc = syntax.uses_fsc(tx);
         let every_type = self.preset.rdoq_every_type && !self.trial;
         let rdoq_type = every_type || (tx.tx_type as u8) < TxType::Idtx as u8;
-        let use_rdoq = self.preset.rdoq && !self.candidate && rdoq_type && !fsc;
+        let use_rdoq = self.preset.rdoq
+            && !self.candidate
+            && rdoq_type
+            && !fsc
+            && !self.fast_zero_cache.is_enabled();
+        let rounding_q8 = self
+            .fast_zero_cache
+            .rounding_q8(syntax.leaf_is_inter(), self.qindex);
         if parity.is_none() && !use_tcq && !use_rdoq {
-            let quantizer = block.quantizer(DEADZONE_ROUNDING_Q8).map_err(kernel)?;
+            let quantizer = block.quantizer(rounding_q8).map_err(kernel)?;
             out.resize(len, 0);
             let nz = kernels()
                 .quantize(&quantizer, coeffs, &mut out[..len], dequant)
@@ -2216,7 +2240,7 @@ impl SourceResidualCoder<'_> {
             )
             .map_err(kernel)?;
         } else {
-            let quantizer = block.quantizer(DEADZONE_ROUNDING_Q8).map_err(kernel)?;
+            let quantizer = block.quantizer(rounding_q8).map_err(kernel)?;
             fast_zero = kernels()
                 .quantize(&quantizer, coeffs, levels_slice, dequant)
                 .map_err(kernel)?
@@ -2287,24 +2311,21 @@ impl SourceResidualCoder<'_> {
         prediction: Option<&[u16]>,
         out: &mut Vec<i32>,
     ) -> core::result::Result<(TxType, Ist, u8), TileWriterError> {
+        if self.fast_zero_cache.skip_tx_block(
+            syntax,
+            self.source,
+            prediction,
+            tx,
+            (self.qindex, self.bit_depth),
+        )? {
+            out.clear();
+            return Ok((tx.tx_type, tx.ist, 0));
+        }
         let fallback_stride = if prediction.is_some() {
             1usize << tx_log2(tx.tx_size)?.0
         } else {
             0
         };
-        let q = (self.qindex, self.bit_depth, DEADZONE_ROUNDING_Q8);
-        let skip = match prediction {
-            Some(p) => Some((p, fallback_stride)),
-            None => syntax.workspace_strided(tx),
-        }
-        .is_some_and(|pred| {
-            self.fast_zero_cache
-                .check_strided(syntax, self.source.at(tx), pred, tx, q)
-        });
-        if skip {
-            out.clear();
-            return Ok((tx.tx_type, tx.ist, 0));
-        }
         let mut scratch = core::mem::take(&mut self.scratch);
         let [residual, coeffs, dequant] = &mut scratch;
         syntax.set_scalar_trial(self.candidate || self.trial || self.scalar);
@@ -2329,45 +2350,25 @@ impl SourceResidualCoder<'_> {
                 &coeffs[..len],
                 dequant,
                 out,
-            )
+            )?;
+            self.fast_zero_cache.drop_sparse_inter(
+                syntax,
+                tx,
+                &coeffs[..len],
+                out,
+                (
+                    self.lossless,
+                    tcq_on,
+                    params.dc_quant,
+                    params.ac_quant,
+                    params.dq_denom,
+                ),
+            );
+            Ok(())
         });
         self.scratch = scratch;
         res?;
         Ok((tx.tx_type, tx.ist, 0))
-    }
-
-    pub(crate) fn source_residual(
-        &self,
-        tx: &TransformBlock,
-        prediction: &[u16],
-        residual: &mut Vec<i32>,
-    ) -> core::result::Result<(u32, u32), TileWriterError> {
-        let (log2_w, _) = tx_log2(tx.tx_size)?;
-        self.source_residual_strided(tx, (prediction, 1usize << log2_w), residual)
-    }
-
-    pub(crate) fn source_residual_strided(
-        &self,
-        tx: &TransformBlock,
-        (prediction, pred_stride): (&[u16], usize),
-        residual: &mut Vec<i32>,
-    ) -> core::result::Result<(u32, u32), TileWriterError> {
-        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
-        let (w, h) = (1usize << log2_w, 1usize << log2_h);
-        let (source, stride) = self.source.at(tx);
-        let dims = BlockDims::new(w, h).map_err(kernel)?;
-        if residual.len() < w * h {
-            residual.resize(w * h, 0);
-        }
-        kernels().residual(
-            source,
-            stride,
-            prediction,
-            pred_stride,
-            dims,
-            &mut residual[..w * h],
-        );
-        Ok((log2_w, log2_h))
     }
 
     pub(crate) fn forward(

@@ -5,6 +5,11 @@
 //! without candidate trial coding, and single-pass direct coding when combined
 //! with `fast_partition >= 3`.
 
+mod zero;
+
+use crate::mode_decision::estimate_search::EstimateResidualCoder;
+pub(crate) use zero::FastZeroCache;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -418,14 +423,18 @@ fn write_fast_node<S: crate::symbol_encoder::SymbolSink>(
     {
         let min_l2 = u32::from(state.inputs.preset.min_block_log2.at(state.inputs.context));
         let max_l2 = u32::from(state.inputs.preset.max_block_log2);
+        let max_zero_sad = if state.inputs.preset.palette || state.inputs.preset.fsc {
+            0
+        } else {
+            (nw * nh) as u64 / 4
+        };
         if (min_l2..=max_l2).contains(&nw.ilog2())
             && walk.syntax.partition_options(node)?.allows(Partition::None)
             && codable_children(walk.syntax, node, Partition::None)?
-            && state
-                .inputs
-                .motion
-                .and_then(|m| m.zero_sad((node.col4() * 4, node.row4() * 4, nw, nh)))
-                == Some(0)
+            && state.inputs.motion.is_some_and(|m| {
+                m.zero_sad((node.col4() * 4, node.row4() * 4, nw, nh))
+                    .is_some_and(|sad| sad <= max_zero_sad)
+            })
         {
             partition = Partition::None;
         }
@@ -631,14 +640,13 @@ fn choose_inter_leaf(
     samples: &mut Vec<u16>,
 ) -> crate::tile_writer::Result<(LeafChoice, RdCost, Option<u64>)> {
     type FastInterCandidate = (u64, u64, u32, LeafChoice, Option<(usize, MotionVector)>);
-    let use_sad = false;
+    let screen_tools = inputs.preset.palette || inputs.preset.fsc || coder.intrabc.is_some();
     let (_, _, w, h) = rect;
     let eval_filter = InterpolationFilter::EightTap;
     let rate_scale: u64 = if w.min(h) >= 8 { 8 } else { 4 };
-    let cand_rate_scale: u64 = if use_sad { 4 } else { rate_scale };
     let area = (w * h) as u64;
     let size = (w.ilog2(), h.ilog2());
-    let zero_mvd_pruning_bound = cand_rate_scale * motion.bits_cost(Bits::whole(5));
+    let zero_mvd_pruning_bound = rate_scale * motion.bits_cost(Bits::whole(5));
 
     let mut best: Option<FastInterCandidate> = None;
     let consider = |best: &mut Option<FastInterCandidate>,
@@ -647,33 +655,27 @@ fn choose_inter_leaf(
                     extra_sad: u64,
                     choice: LeafChoice,
                     single: Option<(usize, MotionVector)>| {
-        let rate_sad = cand_rate_scale * (motion.bits_cost(Bits::whole(bits_whole)) + extra_sad);
+        let rate_sad = rate_scale * (motion.bits_cost(Bits::whole(bits_whole)) + extra_sad);
         let cost = dist.saturating_add(rate_sad);
         if best.is_none_or(|(b_cost, ..)| cost < b_cost) {
             *best = Some((cost, dist, bits_whole, choice, single));
         }
     };
 
-    if syntax.skip_mode_allowed(leaf) {
+    if inputs.level < 2 && syntax.skip_mode_allowed(leaf) {
         let pred = InterPrediction::SkipMode { drl: 0 };
         if let Ok(mvs) = syntax.inter_mvs(leaf, pred)
             && let Some(refs) = syntax.skip_mode_refs(leaf)
         {
             let lists = [(refs.0, mvs[0]), (refs.1, mvs[1])];
-            let score = if use_sad {
-                motion
-                    .mv_sad(syntax, refs.0, rect, mvs[0])?
-                    .min(motion.mv_sad(syntax, refs.1, rect, mvs[1])?)
-            } else {
-                motion.prediction_satd(syntax, &lists, eval_filter, rect)?
-            };
+            let score = motion.prediction_satd(syntax, &lists, eval_filter, rect)?;
             let choice = LeafChoice::inter(pred);
             consider(&mut best, score, 2, 0, choice, None);
-            if score.saturating_add(cand_rate_scale * motion.bits_cost(Bits::whole(2)))
+            if score.saturating_add(rate_scale * motion.bits_cost(Bits::whole(2)))
                 <= zero_mvd_pruning_bound
             {
                 let est = rd_from_satd(lambda, score, size, 2);
-                return Ok((choice, est, (!use_sad).then_some(score)));
+                return Ok((choice, est, Some(score)));
             }
         }
     }
@@ -693,21 +695,12 @@ fn choose_inter_leaf(
                 return Ok((satd, sad));
             }
         }
-        let (satd, sad) = if use_sad {
-            let s = motion.mv_sad(syntax, ref_frame, rect, mv)?;
-            (s, s)
-        } else if want_sad {
+        let (satd, sad) = if want_sad {
             motion.single_satd_and_sad(syntax, ref_frame, mv, eval_filter, rect)?
-        } else if inputs.level >= 2 {
-            let satd = match motion.integer_satd(ref_frame, rect, mv) {
-                Some(satd) => satd,
-                None => motion.bilinear_satd(syntax, ref_frame, mv, eval_filter, rect)?,
-            };
-            (satd, u64::MAX)
         } else {
             let satd = match motion.integer_satd(ref_frame, rect, mv) {
                 Some(satd) => satd,
-                None => motion.prediction_satd(syntax, &[(ref_frame, mv)], eval_filter, rect)?,
+                None => motion.bilinear_satd(syntax, ref_frame, mv, eval_filter, rect)?,
             };
             (satd, u64::MAX)
         };
@@ -733,7 +726,6 @@ fn choose_inter_leaf(
             let modes = single_inter_modes(0, InterMode::Near, drl, MotionVector::default());
             if drl == 0
                 && inputs.level >= 2
-                && (inputs.preset.palette || inputs.preset.fsc)
                 && mv == MotionVector::default()
                 && motion.mv_sad(syntax, 0, rect, mv)? == 0
             {
@@ -757,41 +749,73 @@ fn choose_inter_leaf(
         if inputs.level >= 2
             && let Some((best_cost, best_dist, best_bits, choice, _)) = best
             && early_zero_score.is_some()
-            && (best_cost <= zero_mvd_pruning_bound / 2 || (!is_base && best_dist <= area))
+            && (best_cost <= zero_mvd_pruning_bound / 2
+                || best_dist <= area.saturating_mul(if is_base { 2 } else { 3 }))
         {
             return Ok((
                 choice,
                 rd_from_satd(lambda, best_dist, size, best_bits),
-                (!use_sad).then_some(best_dist),
+                Some(best_dist),
             ));
+        }
+        if inputs.level >= 2 && syntax.skip_mode_allowed(leaf) {
+            let pred = InterPrediction::SkipMode { drl: 0 };
+            if let Ok(mvs) = syntax.inter_mvs(leaf, pred)
+                && let Some(refs) = syntax.skip_mode_refs(leaf)
+            {
+                let s0 = motion.mv_sad(syntax, refs.0, rect, mvs[0])?;
+                let s1 = motion.mv_sad(syntax, refs.1, rect, mvs[1])?;
+                let pass_sad = best.is_none_or(|(_, d, ..)| s0.min(s1) < d);
+                if pass_sad {
+                    let lists = [(refs.0, mvs[0]), (refs.1, mvs[1])];
+                    let score = motion.prediction_satd(syntax, &lists, eval_filter, rect)?;
+                    let choice = LeafChoice::inter(pred);
+                    consider(&mut best, score, 2, 0, choice, None);
+                    if score.saturating_add(rate_scale * motion.bits_cost(Bits::whole(2)))
+                        <= zero_mvd_pruning_bound
+                    {
+                        let est = rd_from_satd(lambda, score, size, 2);
+                        return Ok((choice, est, Some(score)));
+                    }
+                }
+            }
         }
         let skip_dup_global =
             inputs.level >= 2 && mvs.near.first().is_some_and(|&n| n == mvs.global);
         if !skip_dup_global {
-            let global_modes = single_inter_modes(0, InterMode::Global, 0, MotionVector::default());
-            let (score, _) = eval_single_mv_sad(syntax, 0, mvs.global, false)?;
-            consider(
-                &mut best,
-                score,
-                4,
-                0,
-                LeafChoice::inter(InterPrediction::Single(global_modes)),
-                Some((0, mvs.global)),
-            );
-            early_zero_score = Some(early_zero_score.map_or(score, |s| s.min(score)));
+            let pass_sad = inputs.level < 2
+                || best.is_none_or(|(_, d, ..)| {
+                    motion
+                        .mv_sad(syntax, 0, rect, mvs.global)
+                        .is_ok_and(|sad| sad < d)
+                });
+            if pass_sad {
+                let global_modes =
+                    single_inter_modes(0, InterMode::Global, 0, MotionVector::default());
+                let (score, _) = eval_single_mv_sad(syntax, 0, mvs.global, false)?;
+                consider(
+                    &mut best,
+                    score,
+                    4,
+                    0,
+                    LeafChoice::inter(InterPrediction::Single(global_modes)),
+                    Some((0, mvs.global)),
+                );
+                early_zero_score = Some(early_zero_score.map_or(score, |s| s.min(score)));
+            }
         }
 
         if let Some((best_cost, best_dist, best_bits, choice, _)) = best
             && early_zero_score.is_some()
             && (best_cost <= zero_mvd_pruning_bound
                 || (inputs.level >= 2
-                    && (best_dist << u32::from(use_sad))
-                        <= area.saturating_mul(4 + u64::from(coder.qindex / 24))))
+                    && (!screen_tools || best_dist <= area.saturating_mul(3))
+                    && best_dist <= area.saturating_mul(3 + u64::from(coder.qindex / 24))))
         {
             return Ok((
                 choice,
                 rd_from_satd(lambda, best_dist, size, best_bits),
-                (!use_sad).then_some(best_dist),
+                Some(best_dist),
             ));
         }
 
@@ -805,7 +829,7 @@ fn choose_inter_leaf(
         }
         let base = mvs.new_bases.first().copied().unwrap_or_default();
         let (found, found_sad) = if inputs.level >= 2 {
-            let cutoff = best.map_or(u64::MAX, |(_, d, ..)| (d * 2) / 3);
+            let cutoff = best.map_or(u64::MAX, |(_, d, ..)| (d * 3) / 4);
             motion.search_fast_sad_cost(syntax, 0, rect, &seeds[..seed_len], base, cutoff)?
         } else {
             (
@@ -822,16 +846,12 @@ fn choose_inter_leaf(
                 && snapped == found
                 && found_sad != u64::MAX
                 && best.is_some_and(|(b_cost, ..)| {
-                    (found_sad.saturating_sub(mvd_sad)) * 3 / 4
-                        + cand_rate_scale * (motion.bits_cost(Bits::whole(4)) + mvd_sad)
+                    found_sad.saturating_sub(mvd_sad)
+                        + rate_scale * (motion.bits_cost(Bits::whole(4)) + mvd_sad)
                         >= b_cost
                 });
             if !prunable {
-                let score = if use_sad && snapped == found && found_sad != u64::MAX {
-                    found_sad.saturating_sub(mvd_sad)
-                } else {
-                    eval_single_mv_sad(syntax, 0, snapped, false)?.0
-                };
+                let score = eval_single_mv_sad(syntax, 0, snapped, false)?.0;
                 consider(
                     &mut best,
                     score,
@@ -845,15 +865,8 @@ fn choose_inter_leaf(
     }
 
     let max_extra_refs = if inputs.level >= 2 {
-        let keep_thresh = area.saturating_mul(if is_base { 10 } else { 6 });
-        if !has_future
-            && (!(inputs.preset.palette || inputs.preset.fsc)
-                || best.is_some_and(|(_, dist, ..)| (dist << u32::from(use_sad)) <= keep_thresh))
-        {
-            1
-        } else if inputs.context.frame == FrameKind::Leaf
-            || best.is_none_or(|(_, dist, ..)| (dist << u32::from(use_sad)) > keep_thresh)
-        {
+        let keep_thresh = area.saturating_mul(if is_base { 8 } else { 5 });
+        if (has_future || screen_tools) && best.is_none_or(|(_, dist, ..)| dist > keep_thresh) {
             2
         } else {
             1
@@ -861,38 +874,34 @@ fn choose_inter_leaf(
     } else {
         3
     };
-    let ref0_best_dist = best.map_or(u64::MAX, |(_, d, ..)| d);
     for ref_frame in 1..ref_count.min(max_extra_refs) {
         if bru_ref == Some(ref_frame) {
             continue;
         }
         let mvs = syntax.single_mvs(leaf, ref_frame)?;
         let ref_penalty = ref_frame as u32;
-        let mut ref_extra_won = false;
-        let mut ref_near_dist = u64::MAX;
         if let Some(&mv) = mvs.near.first() {
-            let modes = single_inter_modes(ref_frame, InterMode::Near, 0, MotionVector::default());
-            let score = eval_single_mv_sad(syntax, ref_frame, mv, false)?.0;
-            ref_near_dist = score;
-            let prev = best.map_or(u64::MAX, |(c, ..)| c);
-            consider(
-                &mut best,
-                score,
-                4 + ref_penalty,
-                0,
-                LeafChoice::inter(InterPrediction::Single(modes)),
-                Some((ref_frame, mv)),
-            );
-            ref_extra_won = best.is_some_and(|(c, ..)| c < prev);
+            let pass_sad = inputs.level < 2
+                || best.is_none_or(|(_, d, ..)| {
+                    motion
+                        .mv_sad(syntax, ref_frame, rect, mv)
+                        .is_ok_and(|sad| sad < d)
+                });
+            if pass_sad {
+                let modes =
+                    single_inter_modes(ref_frame, InterMode::Near, 0, MotionVector::default());
+                let score = eval_single_mv_sad(syntax, ref_frame, mv, false)?.0;
+                consider(
+                    &mut best,
+                    score,
+                    4 + ref_penalty,
+                    0,
+                    LeafChoice::inter(InterPrediction::Single(modes)),
+                    Some((ref_frame, mv)),
+                );
+            }
         }
-        if inputs.level == 1
-            || (has_future
-                && !is_base
-                && (ref_extra_won
-                    || (best.is_none_or(|(_, dist, ..)| {
-                        (dist << u32::from(use_sad)) > area.saturating_mul(3)
-                    }) && ref_near_dist <= ref0_best_dist.saturating_mul(2))))
-        {
+        if inputs.level == 1 {
             let mut seeds = [MotionVector::default(); 6];
             let mut seed_len = 0usize;
             for &mv in mvs.near.iter().chain(&mvs.stack) {
@@ -902,22 +911,7 @@ fn choose_inter_leaf(
                 }
             }
             let base = mvs.new_bases.first().copied().unwrap_or_default();
-            let (found, found_sad) = if inputs.level >= 2 {
-                let cutoff = best.map_or(u64::MAX, |(c, ..)| c);
-                motion.search_fast_sad_cost(
-                    syntax,
-                    ref_frame,
-                    rect,
-                    &seeds[..seed_len],
-                    base,
-                    cutoff,
-                )?
-            } else {
-                (
-                    motion.search(syntax, ref_frame, rect, &seeds[..seed_len], base)?,
-                    u64::MAX,
-                )
-            };
+            let found = motion.search(syntax, ref_frame, rect, &seeds[..seed_len], base)?;
             let snapped = snap_mv(found, base, syntax.mv_step());
             if mvs.near.first().is_none_or(|&n| snapped != n) {
                 let new_modes = single_inter_modes(ref_frame, InterMode::New, 0, snapped);
@@ -926,11 +920,7 @@ fn choose_inter_leaf(
                     .is_ok()
                 {
                     let mvd_sad = motion.rate(snapped, base);
-                    let score = if use_sad && snapped == found && found_sad != u64::MAX {
-                        found_sad.saturating_sub(mvd_sad)
-                    } else {
-                        eval_single_mv_sad(syntax, ref_frame, snapped, false)?.0
-                    };
+                    let score = eval_single_mv_sad(syntax, ref_frame, snapped, false)?.0;
                     consider(
                         &mut best,
                         score,
@@ -956,11 +946,12 @@ fn choose_inter_leaf(
         && syntax.compound_allowed(leaf);
 
     if has_compound
+        && (inputs.level < 2 || (is_base && !motion.skips_compound(rect)))
         && best.is_some_and(|(_, dist, ..)| {
             if inputs.level == 1 {
                 dist > area
             } else {
-                dist > area.saturating_mul(3)
+                dist > area.saturating_mul(12)
             }
         })
     {
@@ -992,16 +983,16 @@ fn choose_inter_leaf(
             );
         let mut try_comp = |comp: InterPrediction, bits: u32| -> crate::tile_writer::Result<()> {
             if let Ok(mvs) = syntax.inter_mvs(leaf, comp) {
-                let satd = motion.prediction_satd(
+                let dist = motion.prediction_satd(
                     syntax,
                     &[(0, mvs[0]), (1, mvs[1])],
                     eval_filter,
                     rect,
                 )?;
                 let rate_sad = rate_scale * motion.bits_cost(Bits::whole(bits));
-                let cost = satd.saturating_add(rate_sad);
+                let cost = dist.saturating_add(rate_sad);
                 if best.is_none_or(|(b_cost, ..)| cost < b_cost) {
-                    best = Some((cost, satd, bits, LeafChoice::inter(comp), None));
+                    best = Some((cost, dist, bits, LeafChoice::inter(comp), None));
                 }
             }
             Ok(())
@@ -1047,36 +1038,78 @@ fn choose_inter_leaf(
         }
     }
 
-    let intra_satd_floor = if inputs.level >= 2 {
-        area.saturating_mul(14 + u64::from(coder.qindex / 24))
+    let ibc_thresh = area.saturating_mul(if inputs.level >= 2 { 5 } else { 1 });
+    if best.is_none_or(|(_, d, ..)| d > ibc_thresh)
+        && let Some((ibc_choice, ibc_cost, ibc_sse)) = try_intrabc_leaf(
+            syntax,
+            coder,
+            inputs,
+            leaf,
+            best.map_or(u64::MAX, |(_, d, ..)| d),
+        )
+        && best.is_none_or(|(_, d, bits, ..)| {
+            ibc_sse == 0 || ibc_cost.cost(lambda) < rd_from_satd(lambda, d, size, bits).cost(lambda)
+        })
+    {
+        return Ok((ibc_choice, ibc_cost, None));
+    }
+
+    let intra_satd_floor = if screen_tools {
+        area.saturating_mul(if inputs.level >= 2 { 4 } else { 2 })
+            .max(zero_mvd_pruning_bound)
+    } else if inputs.level >= 2 {
+        area.saturating_mul(10 + u64::from(coder.qindex / 24))
             .max(zero_mvd_pruning_bound)
     } else {
         area.saturating_mul(6).max(zero_mvd_pruning_bound)
     };
     let need_intra = best.is_none_or(|(_, score, ..)| score > intra_satd_floor);
     if can_intra && need_intra {
-        let intra_modes: &[IntraMode] = if inputs.level >= 2 && w.min(h) >= 32 {
+        let intra_modes: &[IntraMode] = if inputs.level >= 2 && w.min(h) >= 32 && !screen_tools {
             &[IntraMode::Dc]
         } else if inputs.level >= 2 {
             &INTER_INTRA_MODES[..3]
         } else {
             &INTER_INTRA_MODES[..]
         };
-        let (intra_choice, intra_cost, intra_satd) =
+        let (mut intra_choice, mut intra_cost, mut intra_satd) =
             score_intra_modes(syntax, coder, lambda, leaf, intra_modes, samples)?;
+        if screen_tools
+            && (inputs.level < 2
+                || inputs.context.frame != FrameKind::Leaf
+                || intra_satd > area.saturating_mul(4))
+            && let Some(screen_satd) = maybe_pick_screen_intra(
+                syntax,
+                coder,
+                inputs,
+                leaf,
+                samples,
+                intra_satd,
+                &mut intra_choice,
+            )?
+        {
+            intra_satd = screen_satd;
+            intra_cost = rd_from_satd(lambda, intra_satd, size, 6);
+        }
         let intra_rate_sad = rate_scale * motion.bits_cost(Bits::whole(6));
         let intra_total = intra_satd.saturating_add(intra_rate_sad);
         if best.is_none_or(|(b_cost, ..)| intra_total < b_cost) {
+            if leaf.has_chroma() && intra_choice.modes.palette.is_none() {
+                intra_choice.modes.uv_mode = best_chroma_mode(
+                    syntax,
+                    coder,
+                    leaf,
+                    intra_choice.modes,
+                    inputs.level >= 2,
+                    samples,
+                )?;
+            }
             return Ok((intra_choice, intra_cost, Some(intra_satd)));
         }
     }
 
     if let Some((_, satd, bits, choice, _)) = best {
-        return Ok((
-            choice,
-            rd_from_satd(lambda, satd, size, bits),
-            (!use_sad).then_some(satd),
-        ));
+        return Ok((choice, rd_from_satd(lambda, satd, size, bits), Some(satd)));
     }
     let (choice, cost) = choose_intra_leaf(syntax, coder, lambda, inputs, leaf, samples)?;
     Ok((choice, cost, None))
@@ -1134,58 +1167,13 @@ fn choose_intra_leaf(
         }
     }
 
-    let (w, h) = leaf.dimensions()?;
-    let area = (w * h) as u64;
-    if (inputs.level < 2 || (w.min(h) >= 16 && best_satd > area))
-        && let Some(search) = coder.intrabc
-        && let Some(vectors) = syntax.intrabc_vectors(leaf)
-    {
-        let (luma, stride, ..) = coder.source.luma();
-        let rect = (leaf.col4() * 4, leaf.row4() * 4, w, h);
-        if let Some(([row, col], sse)) = search.search(
-            (luma, stride),
-            rect,
-            |[row, col]| vectors.valid(MotionVector { row, col }),
-            inputs.preset.intrabc_small,
-        ) && (sse == 0
-            || (sse <= area * 8 && sse.saturating_mul(32) < best_satd.saturating_mul(best_satd)))
-        {
-            let bv = MotionVector { row, col };
-            let drl = syntax
-                .intrabc_ref_bvs(leaf)
-                .ok()
-                .and_then(|refs| {
-                    (0..refs.len()).min_by_key(|&i| {
-                        (bv.row - refs[i].row).unsigned_abs()
-                            + (bv.col - refs[i].col).unsigned_abs()
-                    })
-                })
-                .unwrap_or(0);
-            let ibc = LeafChoice {
-                modes: IntraModes::DC,
-                tx_partition: TxPartition::None,
-                inter: None,
-                intrabc: Some(IntrabcModes {
-                    bv,
-                    drl,
-                    morph: false,
-                }),
-                dpcm: crate::encoder_syntax::Dpcm::OFF,
-                lossless_tx_size: false,
-            };
-            return Ok((
-                ibc,
-                RdCost {
-                    distortion: sse,
-                    rate: Bits::whole(8),
-                },
-            ));
-        }
+    if let Some((ibc, rd, _)) = try_intrabc_leaf(syntax, coder, inputs, leaf, best_satd) {
+        return Ok((ibc, rd));
     }
 
     maybe_pick_screen_intra(syntax, coder, inputs, leaf, samples, best_satd, &mut choice)?;
 
-    if leaf.has_chroma() && (inputs.level < 2 || !syntax.inter_frame()) {
+    if leaf.has_chroma() && choice.modes.palette.is_none() {
         choice.modes.uv_mode = best_chroma_mode(
             syntax,
             coder,
@@ -1197,6 +1185,67 @@ fn choose_intra_leaf(
     }
     cost.rate += Bits::whole(2);
     Ok((choice, cost))
+}
+
+fn try_intrabc_leaf(
+    syntax: &mut IntraTileSyntax,
+    coder: &SourceResidualCoder<'_>,
+    inputs: &FastMdInputs<'_>,
+    leaf: &LeafBlock,
+    best_satd: u64,
+) -> Option<(LeafChoice, RdCost, u64)> {
+    let search = coder.intrabc?;
+    let (w, h) = leaf.dimensions().ok()?;
+    let area = (w * h) as u64;
+    if inputs.level >= 2
+        && best_satd <= area.saturating_mul(if syntax.inter_frame() { 5 } else { 2 })
+    {
+        return None;
+    }
+    let checker = syntax.intrabc_checker(leaf)?;
+    let (luma, stride, ..) = coder.source.luma();
+    let rect = (leaf.col4() * 4, leaf.row4() * 4, w, h);
+    let ([row, col], sse) = search.search(
+        (luma, stride),
+        rect,
+        |[row, col]| checker.valid(MotionVector { row, col }),
+        inputs.preset.intrabc_small,
+    )?;
+    if !(sse == 0
+        || (sse <= area * 8 && sse.saturating_mul(32) < best_satd.saturating_mul(best_satd)))
+    {
+        return None;
+    }
+    let bv = MotionVector { row, col };
+    let drl = syntax
+        .intrabc_ref_bvs(leaf)
+        .ok()
+        .and_then(|refs| {
+            (0..refs.len()).min_by_key(|&i| {
+                (bv.row - refs[i].row).unsigned_abs() + (bv.col - refs[i].col).unsigned_abs()
+            })
+        })
+        .unwrap_or(0);
+    let ibc = LeafChoice {
+        modes: IntraModes::DC,
+        tx_partition: TxPartition::None,
+        inter: None,
+        intrabc: Some(IntrabcModes {
+            bv,
+            drl,
+            morph: false,
+        }),
+        dpcm: crate::encoder_syntax::Dpcm::OFF,
+        lossless_tx_size: false,
+    };
+    Some((
+        ibc,
+        RdCost {
+            distortion: sse,
+            rate: Bits::whole(8),
+        },
+        sse,
+    ))
 }
 
 fn maybe_pick_screen_intra(
@@ -1211,7 +1260,17 @@ fn maybe_pick_screen_intra(
     let (w, h) = leaf.dimensions()?;
     let area = (w * h) as u64;
     let mut picked_satd = None;
+    let pal_thresh = area.saturating_mul(if inputs.level >= 2 {
+        if syntax.inter_frame() { 8 } else { 3 }
+    } else {
+        0
+    });
+    let allow_pal_here = inputs.level < 2
+        || (w.max(h) <= 16
+            && best_satd > pal_thresh
+            && (!syntax.inter_frame() || inputs.context.frame != FrameKind::Leaf));
     if inputs.preset.palette
+        && allow_pal_here
         && syntax.palette_allowed(leaf)
         && let Ok(distinct) = coder.palette.count(coder.source, leaf)
         && distinct >= 2
@@ -1225,7 +1284,8 @@ fn maybe_pick_screen_intra(
                 ..IntraModes::DC
             };
             picked_satd = Some((distinct as u64) * 4);
-        } else if distinct <= 32
+        } else if (inputs.level < 2 || !syntax.inter_frame())
+            && distinct <= 32
             && best_satd > area * 3
             && let Ok(dims) = BlockDims::new(w, h)
             && syntax.fast_luma_intra_edges(leaf)?.is_some_and(|edges| {
@@ -1270,24 +1330,54 @@ fn maybe_pick_screen_intra(
             fsc: true,
             ..dct_modes
         };
-        let eval_mode = |syntax: &mut IntraTileSyntax,
-                         coder: &mut SourceResidualCoder<'_>,
-                         modes: IntraModes,
-                         samples: &mut Vec<u16>|
-         -> Option<u128> {
-            let blocks = syntax.plan_leaf(leaf, modes).ok()?;
-            let tx = blocks.first().copied().filter(|t| t.plane == 0)?;
-            syntax.predict_into(0, samples).ok()?;
-            let d = coder.code(syntax, &tx, samples).ok()?;
-            coder.luma_cost(syntax, &tx, samples, &d.levels).ok()?
-        };
-        if let (Some(c_dct), Some(c_fsc)) = (
-            eval_mode(syntax, coder, dct_modes, samples),
-            eval_mode(syntax, coder, fsc_modes, samples),
-        ) && c_fsc < c_dct
-        {
-            choice.modes = fsc_modes;
-            picked_satd = Some((best_satd * 3) / 4);
+        if inputs.level >= 2 {
+            let fast_eval = |syntax: &mut IntraTileSyntax,
+                             coder: &mut SourceResidualCoder<'_>,
+                             modes: IntraModes,
+                             samples: &mut Vec<u16>|
+             -> Option<(bool, u64)> {
+                let blocks = syntax.plan_leaf(leaf, modes).ok()?;
+                let tx = blocks.first().copied().filter(|t| t.plane == 0)?;
+                syntax.predict_into(0, samples).ok()?;
+                let d = coder.code(syntax, &tx, samples).ok()?;
+                let mut nz = 0u64;
+                let mut mag = 0u64;
+                for &v in &d.levels {
+                    if v != 0 {
+                        nz += 1;
+                        mag += u64::from(v.unsigned_abs());
+                    }
+                }
+                Some((d.levels.is_empty(), nz * 6 + mag))
+            };
+            if let Some((dct_empty, c_dct)) = fast_eval(syntax, coder, dct_modes, samples)
+                && !dct_empty
+                && let Some((_, c_fsc)) = fast_eval(syntax, coder, fsc_modes, samples)
+                && c_fsc.saturating_add(4) < c_dct
+            {
+                choice.modes = fsc_modes;
+                picked_satd = Some((best_satd * 3) / 4);
+            }
+        } else {
+            let eval_mode = |syntax: &mut IntraTileSyntax,
+                             coder: &mut SourceResidualCoder<'_>,
+                             modes: IntraModes,
+                             samples: &mut Vec<u16>|
+             -> Option<u128> {
+                let blocks = syntax.plan_leaf(leaf, modes).ok()?;
+                let tx = blocks.first().copied().filter(|t| t.plane == 0)?;
+                syntax.predict_into(0, samples).ok()?;
+                let d = coder.code(syntax, &tx, samples).ok()?;
+                coder.luma_cost(syntax, &tx, samples, &d.levels).ok()?
+            };
+            if let (Some(c_dct), Some(c_fsc)) = (
+                eval_mode(syntax, coder, dct_modes, samples),
+                eval_mode(syntax, coder, fsc_modes, samples),
+            ) && c_fsc < c_dct
+            {
+                choice.modes = fsc_modes;
+                picked_satd = Some((best_satd * 3) / 4);
+            }
         }
     }
     Ok(picked_satd)
@@ -1429,25 +1519,28 @@ fn best_chroma_mode(
     fast_chroma: bool,
     samples: &mut Vec<u16>,
 ) -> crate::tile_writer::Result<ChromaMode> {
-    if fast_chroma && base.y_mode == IntraMode::Dc {
-        return Ok(ChromaMode::Intra(IntraMode::Dc));
-    }
     let mut candidates = [ChromaMode::Intra(IntraMode::Dc); 4];
     let mut len = 1usize;
     if base.y_mode != IntraMode::Dc {
         candidates[len] = ChromaMode::Intra(base.y_mode);
         len += 1;
-    } else {
+    } else if !fast_chroma {
         candidates[len] = ChromaMode::Intra(IntraMode::Smooth);
         len += 1;
     }
-    if !fast_chroma && syntax.cfl_allowed(leaf) {
+    if syntax.cfl_allowed(leaf) {
         candidates[len] = ChromaMode::CflDerived;
         len += 1;
     }
+    let uv_area = if leaf.has_chroma() {
+        let (lw, lh) = leaf.dimensions()?;
+        ((lw >> 1) * (lh >> 1)).max(1) as u64
+    } else {
+        1
+    };
     let mut luma_ready = leaf.chroma_part_luma().is_some();
     let mut best = (u64::MAX, ChromaMode::Intra(IntraMode::Dc));
-    for &uv_mode in &candidates[..len] {
+    for (cand_idx, &uv_mode) in candidates[..len].iter().enumerate() {
         let modes = IntraModes { uv_mode, ..base };
         let Ok(blocks) = syntax.plan_leaf(leaf, modes) else {
             continue;
@@ -1469,6 +1562,9 @@ fn best_chroma_mode(
         }
         if satd < best.0 {
             best = (satd, uv_mode);
+        }
+        if fast_chroma && cand_idx == 0 && satd <= uv_area.saturating_mul(2) {
+            return Ok(uv_mode);
         }
     }
     Ok(best.1)
@@ -1677,29 +1773,27 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
         node: Self::Node,
     ) -> crate::tile_writer::Result<(RdCost, LeafChoice)> {
         let leaf = self.syntax.leaf(node)?;
-        if self.inputs.level == 1 {
-            let key = (leaf.row4(), leaf.col4(), leaf.block_size());
-            if let Some(choice) = self.leaves.get(&key).and_then(|seen| {
-                seen.iter()
-                    .find(|(block, _)| block.same_block(&leaf))
-                    .map(|&(_, choice)| choice)
-            }) {
-                let start = self.save(node, None)?;
-                match self.code_leaf(node, choice) {
-                    Ok(rd_cost) => return Ok((rd_cost, choice)),
-                    Err(
-                        TileWriterError::Unsupported(_)
-                        | TileWriterError::Syntax(
-                            crate::encoder_syntax::EncoderSyntaxError::Unsupported(_),
-                        ),
-                    ) => {
-                        self.restore(&start)?;
-                    }
-                    Err(error) => return Err(error),
+        let key = (leaf.row4(), leaf.col4(), leaf.block_size());
+        if let Some(choice) = self.leaves.get(&key).and_then(|seen| {
+            seen.iter()
+                .find(|(block, _)| block.same_block(&leaf))
+                .map(|&(_, choice)| choice)
+        }) {
+            let start = self.save(node, None)?;
+            match self.code_leaf(node, choice) {
+                Ok(rd_cost) => return Ok((rd_cost, choice)),
+                Err(
+                    TileWriterError::Unsupported(_)
+                    | TileWriterError::Syntax(
+                        crate::encoder_syntax::EncoderSyntaxError::Unsupported(_),
+                    ),
+                ) => {
+                    self.restore(&start)?;
                 }
+                Err(error) => return Err(error),
             }
         }
-        let (mut choice, cost, _) = choose_leaf(
+        let (mut choice, _, _) = choose_leaf(
             self.syntax,
             self.coder,
             self.lambda,
@@ -1708,30 +1802,25 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
             &mut self.samples,
         )?;
         self.coder.fast_zero_cache.clear_pending();
-        if self.inputs.level == 1 {
-            if let Some(prediction) = choice.inter {
-                choice.inter = Some(crate::tile_writer::snap_prediction(
-                    self.syntax,
-                    &leaf,
-                    prediction,
-                )?);
-            }
-            let prev_cand = self.coder.candidate;
-            self.coder.candidate = true;
-            let rd_cost = self.code_leaf(node, choice);
-            self.coder.candidate = prev_cand;
-            let rd_cost = rd_cost?;
-            let key = (leaf.row4(), leaf.col4(), leaf.block_size());
-            let seen = self.leaves.entry(key).or_default();
-            if let Some(entry) = seen.iter_mut().find(|(block, _)| block.same_block(&leaf)) {
-                entry.1 = choice;
-            } else {
-                seen.push((leaf, choice));
-            }
-            return Ok((rd_cost, choice));
+        if let Some(prediction) = choice.inter {
+            choice.inter = Some(crate::tile_writer::snap_prediction(
+                self.syntax,
+                &leaf,
+                prediction,
+            )?);
         }
-        self.code_leaf(node, choice)?;
-        Ok((cost, choice))
+        let prev_cand = self.coder.candidate;
+        self.coder.candidate = true;
+        let rd_cost = self.code_leaf(node, choice);
+        self.coder.candidate = prev_cand;
+        let rd_cost = rd_cost?;
+        let seen = self.leaves.entry(key).or_default();
+        if let Some(entry) = seen.iter_mut().find(|(block, _)| block.same_block(&leaf)) {
+            entry.1 = choice;
+        } else {
+            seen.push((leaf, choice));
+        }
+        Ok((rd_cost, choice))
     }
 
     fn leaf_coded(&self) -> bool {
@@ -1748,281 +1837,58 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
             return Ok(RdCost::default());
         }
         let leaf = self.syntax.leaf(node)?;
-        if self.inputs.level == 1 {
-            let prev_cand = self.coder.candidate;
-            let prev_scalar = self.coder.scalar;
-            self.coder.candidate = true;
-            self.coder.scalar = true;
-            let mut sink = RateSink::adapting();
+        let mut sink = RateSink::adapting();
+        if self.inputs.level >= 2
+            || crate::mode_decision::estimate_search::uses_estimate(
+                self.inputs.preset,
+                self.syntax,
+                self.coder,
+            )
+        {
+            let (sx, sy) = self.coder.source.subsampling();
+            let mut est = EstimateResidualCoder {
+                coder: self.coder,
+                lambda: self.lambda,
+                chroma_lambda: self
+                    .lambda
+                    .for_chroma(self.inputs.preset.chroma_lambda_pct, sx, sy),
+                psy_rd: self.inputs.preset.psy_rd,
+                planes: 0..3,
+                distortion: 0,
+                coded: false,
+            };
             let mut walk = Walk::trial(self.syntax, &mut sink);
-            let blocks = walk.write_leaf(&leaf, choice, self.coder, 0..3);
-            self.coder.candidate = prev_cand;
-            self.coder.scalar = prev_scalar;
-            let blocks = blocks?;
-            self.coded = walk.coded;
-            let mut distortion = 0;
-            for tx in &blocks {
-                self.syntax.reconstruction_into(tx, &mut self.samples)?;
-                distortion += self.coder.source.sse(tx, &self.samples)?;
+            let blocks = walk.write_leaf(&leaf, choice, &mut est, 0..3)?;
+            if choice.inter.is_some() || choice.intrabc.is_some() {
+                for tx in &blocks {
+                    crate::tile_writer::ResidualCoder::reconstructed(&mut est, self.syntax, tx)?;
+                }
             }
+            self.coded = est.coded;
             return Ok(RdCost {
-                distortion,
+                distortion: est.distortion,
                 rate: sink.bits,
             });
         }
-        if let Some(prediction) = choice.inter {
-            let prediction = crate::tile_writer::snap_prediction(self.syntax, &leaf, prediction)?;
-            self.syntax.plan_inter_leaf_partitioned_with_refs(
-                &leaf,
-                prediction,
-                choice.tx_partition,
-                self.inputs.row_refs,
-            )?;
-            self.syntax.publish_inter_leaf(&leaf, true)?;
-        } else if let Some(ibc) = choice.intrabc {
-            self.syntax
-                .plan_intrabc_leaf(&leaf, ibc, choice.tx_partition)?;
-            self.syntax.publish_intrabc_leaf(&leaf, true)?;
-        } else {
-            if let Some(palette) = &choice.modes.palette {
-                self.syntax
-                    .set_palette_map(self.coder.palette_map(&leaf, palette)?);
-            }
-            let blocks = self.syntax.plan_leaf(&leaf, choice.modes)?;
-            for index in 0..blocks.len() {
-                self.syntax.predict_into(index, &mut self.samples)?;
-            }
-            self.syntax.publish_intra_leaf(&leaf, choice.modes)?;
+        let prev_cand = self.coder.candidate;
+        let prev_scalar = self.coder.scalar;
+        self.coder.candidate = true;
+        self.coder.scalar = true;
+        let mut walk = Walk::trial(self.syntax, &mut sink);
+        let blocks = walk.write_leaf(&leaf, choice, self.coder, 0..3);
+        self.coder.candidate = prev_cand;
+        self.coder.scalar = prev_scalar;
+        let blocks = blocks?;
+        self.coded = walk.coded;
+        let mut distortion = 0;
+        for tx in &blocks {
+            self.syntax.reconstruction_into(tx, &mut self.samples)?;
+            distortion += self.coder.source.sse(tx, &self.samples)?;
         }
-        let (w, h) = leaf.dimensions()?;
         Ok(RdCost {
-            distortion: 0,
-            rate: Bits::whole(2 + u32::from(w.min(h) > 8)),
+            distortion,
+            rate: sink.bits,
         })
-    }
-}
-
-/// Cached per-(qindex, segment, ddt) zero-skip decision thresholds for
-/// `SourceResidualCoder` (`fast_md >= 2`).
-pub(crate) struct FastZeroCache {
-    enabled: bool,
-    screen: bool,
-    qindex: u32,
-    segment: u8,
-    ddt: bool,
-    valid: bool,
-    thresh: [u64; 75],
-    pending_rect: (usize, usize, usize, usize),
-    pending_luma_satd: Option<u64>,
-}
-
-impl Default for FastZeroCache {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            screen: false,
-            qindex: 0,
-            segment: 0,
-            ddt: false,
-            valid: false,
-            thresh: [u64::MAX; 75],
-            pending_rect: (0, 0, 0, 0),
-            pending_luma_satd: None,
-        }
-    }
-}
-
-impl FastZeroCache {
-    pub(crate) const fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
-    pub(crate) const fn set_enabled(&mut self, enabled: bool) {
-        self.enabled = enabled;
-    }
-
-    pub(crate) const fn set_screen(&mut self, screen: bool) {
-        self.screen = screen;
-    }
-
-    pub(crate) const fn prefers_dct_only(&self, lossless: bool, preset: &PresetParams) -> bool {
-        self.enabled
-            && !lossless
-            && crate::tx_choice::tx_type_candidates(preset) <= 1
-            && !preset.inter_ist
-    }
-
-    pub(crate) const fn set_pending_luma_satd(
-        &mut self,
-        rect: (usize, usize, usize, usize),
-        satd: Option<u64>,
-    ) {
-        self.pending_rect = rect;
-        self.pending_luma_satd = satd;
-    }
-
-    pub(crate) const fn clear_pending(&mut self) {
-        self.pending_luma_satd = None;
-    }
-
-    pub(crate) fn check_strided(
-        &mut self,
-        syntax: &IntraTileSyntax,
-        (source, stride): (&[u16], usize),
-        (prediction, pred_stride): (&[u16], usize),
-        tx: &crate::encoder_syntax::TransformBlock,
-        (qindex, bit_depth, rounding_q8): (u32, BitDepth, u32),
-    ) -> bool {
-        if !self.enabled || qindex == 0 {
-            return false;
-        }
-        if tx.tx_type != crate::encoder_syntax::TxType::DctDct {
-            return fast_zero_decision_strided(
-                syntax,
-                (source, stride),
-                (prediction, pred_stride),
-                tx,
-                (qindex, bit_depth, rounding_q8),
-            );
-        }
-        if syntax.uses_tcq(tx) || syntax.parity_hiding(tx).is_some() {
-            return false;
-        }
-        let Ok((log2_w, log2_h)) = crate::encoder_syntax::tx_log2(tx.tx_size) else {
-            return false;
-        };
-        if tx.plane >= 3 || !(2..=6).contains(&log2_w) || !(2..=6).contains(&log2_h) {
-            return false;
-        }
-        let segment = syntax.leaf_segment_id();
-        let ddt = syntax.uses_ddt();
-        if !self.valid || self.qindex != qindex || self.segment != segment || self.ddt != ddt {
-            self.qindex = qindex;
-            self.segment = segment;
-            self.ddt = ddt;
-            self.valid = true;
-            self.thresh.fill(u64::MAX);
-        }
-        let slot = tx.plane * 25 + (log2_w as usize - 2) * 5 + (log2_h as usize - 2);
-        let mut zero_thresh = self.thresh[slot];
-        if zero_thresh == u64::MAX {
-            let plane_id = [
-                splot_recon::PlaneId::Y,
-                splot_recon::PlaneId::U,
-                splot_recon::PlaneId::V,
-            ][tx.plane];
-            let Ok((params, _)) = crate::encoder_syntax::recon_params_for_segment(
-                qindex,
-                plane_id,
-                (log2_w, log2_h),
-                (tx.tx_type, false, ddt),
-                (
-                    bit_depth,
-                    syntax.quant_matrices(),
-                    syntax.quantizer_deltas(),
-                ),
-                syntax.user_quant_matrices(),
-                syntax.leaf_segment_id(),
-            ) else {
-                return false;
-            };
-            let recon1_dc = ((params.dc_quant + 4) >> 3) >> params.dq_denom.trailing_zeros();
-            let recon1_ac = ((params.ac_quant + 4) >> 3) >> params.dq_denom.trailing_zeros();
-            let recon1 = if tx.plane > 0 {
-                recon1_dc.min(recon1_ac)
-            } else {
-                recon1_ac
-            };
-            zero_thresh = u64::from(((256 - rounding_q8) * recon1).div_ceil(256));
-            self.thresh[slot] = zero_thresh;
-        }
-        let (w, h) = (1usize << log2_w, 1usize << log2_h);
-        let half_sum = (log2_w.min(5) + log2_h.min(5)) / 2;
-        if tx.plane > 0 {
-            let Ok(dims) = BlockDims::new(w, h) else {
-                return false;
-            };
-            let sad = u64::from(kernels().sad(source, stride, prediction, pred_stride, dims));
-            let shift = if self.screen { 2 } else { 0 };
-            return sad <= ((zero_thresh << half_sum) >> shift);
-        }
-        let luma_thresh = zero_thresh << half_sum.saturating_sub(1);
-        let luma_accept = if self.screen {
-            luma_thresh.saturating_mul(2)
-        } else {
-            luma_thresh.saturating_mul(5) / 2
-        };
-        if let Some(satd) = self.pending_luma_satd
-            && self.pending_rect == (tx.x, tx.y, w, h)
-        {
-            self.pending_luma_satd = None;
-            return satd <= luma_accept;
-        }
-        let Ok(dims) = BlockDims::new(w, h) else {
-            return false;
-        };
-        let sad = u64::from(kernels().sad(source, stride, prediction, pred_stride, dims));
-        sad <= luma_thresh
-    }
-}
-
-/// Fast early-zero transform check before running 2D forward transform: returns
-/// `true` when prediction SAD is below the deadzone-scaled zero threshold.
-fn fast_zero_decision_strided(
-    syntax: &IntraTileSyntax,
-    (source, stride): (&[u16], usize),
-    (prediction, pred_stride): (&[u16], usize),
-    tx: &crate::encoder_syntax::TransformBlock,
-    (qindex, bit_depth, rounding_q8): (u32, BitDepth, u32),
-) -> bool {
-    if syntax.uses_tcq(tx) || syntax.parity_hiding(tx).is_some() {
-        return false;
-    }
-    let Ok((log2_w, log2_h)) = crate::encoder_syntax::tx_log2(tx.tx_size) else {
-        return false;
-    };
-    let Some(plane_id) = [
-        splot_recon::PlaneId::Y,
-        splot_recon::PlaneId::U,
-        splot_recon::PlaneId::V,
-    ]
-    .get(tx.plane)
-    .copied() else {
-        return false;
-    };
-    let Ok((params, _)) = crate::encoder_syntax::recon_params_for_segment(
-        qindex,
-        plane_id,
-        (log2_w, log2_h),
-        (tx.tx_type, false, syntax.uses_ddt()),
-        (
-            bit_depth,
-            syntax.quant_matrices(),
-            syntax.quantizer_deltas(),
-        ),
-        syntax.user_quant_matrices(),
-        syntax.leaf_segment_id(),
-    ) else {
-        return false;
-    };
-    let (w, h) = (1usize << log2_w, 1usize << log2_h);
-    let Ok(dims) = BlockDims::new(w, h) else {
-        return false;
-    };
-    let recon1_dc = ((params.dc_quant + 4) >> 3) >> params.dq_denom.trailing_zeros();
-    let recon1_ac = ((params.ac_quant + 4) >> 3) >> params.dq_denom.trailing_zeros();
-    let recon1 = if tx.plane > 0 {
-        recon1_dc.min(recon1_ac)
-    } else {
-        recon1_ac
-    };
-    let zero_thresh = u64::from(((256 - rounding_q8) * recon1).div_ceil(256));
-    let half_sum = (log2_w.min(5) + log2_h.min(5)) / 2;
-    let sad = u64::from(kernels().sad(source, stride, prediction, pred_stride, dims));
-    if tx.plane > 0 {
-        sad <= ((zero_thresh << half_sum) >> 3)
-    } else {
-        sad <= (zero_thresh << half_sum.saturating_sub(1))
     }
 }
 
@@ -2107,7 +1973,6 @@ fn select_fast_levels(
     (preset, context): (&PresetParams, PresetContext),
 ) -> FastLevels {
     if fast_md_level >= 2
-        && !(preset.palette || preset.fsc)
         && let Some(fields) = open_loop
         && let Some((left, top, side)) = rect
         && side <= 128
@@ -2122,11 +1987,7 @@ fn select_fast_levels(
         return FastLevels::Mask(mask);
     }
     let part_lambda = if fast_md_level >= 2 && open_loop.is_none() {
-        lambda.scaled(if preset.palette || preset.fsc {
-            256
-        } else {
-            512
-        })
+        lambda.scaled(512)
     } else {
         lambda
     };

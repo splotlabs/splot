@@ -532,3 +532,105 @@ fn avm_decodes_fast_md_stage3_and_screen_like_splot() {
         assert_same_samples(&avm, &decode(&units.concat()), tag);
     }
 }
+
+#[test]
+fn fast_zero_cache_rounding_thresholds_and_chroma_quality() {
+    let mut cache = crate::fast_md::FastZeroCache::default();
+    assert_eq!(cache.rounding_q8(true, 140), 96);
+    assert_eq!(cache.rounding_q8(false, 80), 96);
+
+    cache.configure(true, false);
+    assert_eq!(cache.rounding_q8(true, 80), 84);
+    assert_eq!(cache.rounding_q8(true, 140), 68);
+    assert_eq!(cache.rounding_q8(false, 140), 80);
+
+    cache.configure(true, true);
+    assert_eq!(cache.rounding_q8(true, 140), 60);
+    cache.set_screen(true);
+    assert_eq!(cache.rounding_q8(true, 140), 80);
+
+    let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 3, false);
+    cfg.width = 128;
+    cfg.height = 64;
+    cfg.rate_control = RateControlMode::ConstantQp { qp: 80 };
+    cfg.preset_overrides.extend([
+        ("fast_filter_search".into(), "3".into()),
+        ("cdef_strengths".into(), "4".into()),
+        ("min_block_log2".into(), "3,3,3,4".into()),
+    ]);
+    let sizes = cfg.plane_sizes().unwrap();
+    let frames: Vec<SourceFrame> = (0..4usize)
+        .map(|f| {
+            let planes = core::array::from_fn(|plane| {
+                let sz = sizes[plane];
+                let mut out = vec![0u16; sz.width() * sz.height()];
+                for y in 0..sz.height() {
+                    for x in 0..sz.width() {
+                        let phase = x + f * 3 + y * 2;
+                        out[y * sz.width() + x] = match plane {
+                            0 => (40 + ((phase * 5) % 175)) as u16,
+                            1 => (48 + ((phase * 7 + y) % 150)) as u16,
+                            _ => (205u16).saturating_sub(((phase * 6 + x) % 140) as u16),
+                        };
+                    }
+                }
+                out
+            });
+            SourceFrame::new(&cfg, f as u64, planes).unwrap()
+        })
+        .collect();
+    cfg.threads = splot_parallel::ThreadCount::from(1);
+    let (units_1t, recons) = encode_base_layer(&cfg, frames.clone());
+    let stream_1t = units_1t.concat();
+    assert_same_samples(&decode(&stream_1t), &recons.concat(), "stage3-chroma");
+    let mut cfg_2t = cfg.clone();
+    cfg_2t.threads = splot_parallel::ThreadCount::from(2);
+    assert_eq!(encode_units(&cfg_2t, frames.clone()).concat(), stream_1t);
+
+    let y_len = (cfg.width * cfg.height) as usize;
+    let uv_len = y_len / 4;
+    for (f, (frame, recon)) in frames.iter().zip(&recons).enumerate() {
+        for (p, off) in [(1usize, y_len), (2usize, y_len + uv_len)] {
+            let src = &frame.planes()[p];
+            let sse: u64 = src
+                .iter()
+                .zip(&recon[off..off + uv_len])
+                .map(|(&a, &b)| i64::from(a).abs_diff(i64::from(b)).pow(2))
+                .sum();
+            let mse = sse as f64 / uv_len as f64;
+            assert!(mse < 30.0, "frame {f} plane {p} chroma MSE too high: {mse}");
+        }
+    }
+}
+
+#[test]
+fn fast_md_wavefront_high_qp_1t_2t_8t_deterministic() {
+    for fast_part in [0u8, 2] {
+        let mut cfg = fast_md_config(
+            BitDepth::Eight,
+            PixelFormat::Yuv420,
+            Some("2"),
+            fast_part,
+            false,
+        );
+        cfg.width = 256;
+        cfg.height = 256;
+        cfg.rate_control = RateControlMode::ConstantQp { qp: 128 };
+        cfg.preset_overrides
+            .push(("wavefront".into(), "true".into()));
+        cfg.threads = splot_parallel::ThreadCount::from(1);
+        let frames = moving_frames(&cfg, 4);
+        let (units_1t, recons) = encode_base_layer(&cfg, frames.clone());
+        let stream_1t = units_1t.concat();
+        assert_same_samples(&decode(&stream_1t), &recons.concat(), "wavefront-high-qp");
+        for threads in [2usize, 8] {
+            let mut cfg_nt = cfg.clone();
+            cfg_nt.threads = splot_parallel::ThreadCount::from(threads);
+            assert_eq!(
+                encode_units(&cfg_nt, frames.clone()).concat(),
+                stream_1t,
+                "wavefront fast_part={fast_part} 1T vs {threads}T mismatch"
+            );
+        }
+    }
+}

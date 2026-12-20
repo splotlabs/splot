@@ -21,18 +21,18 @@ pub(super) const GATE_MODES: [IntraMode; 5] = [
 /// Codes every residual as zero and adds up the estimated distortion of the
 /// blocks of `planes`, each the lower of its skipped and its coded cost. Later
 /// blocks predict from the source samples.
-struct NoResidual<'a, 'b> {
-    coder: &'a mut SourceResidualCoder<'b>,
-    lambda: Lambda,
-    chroma_lambda: Lambda,
-    psy_rd: u8,
-    planes: Range<usize>,
-    distortion: u64,
+pub(crate) struct EstimateResidualCoder<'a, 'b> {
+    pub(crate) coder: &'a mut SourceResidualCoder<'b>,
+    pub(crate) lambda: Lambda,
+    pub(crate) chroma_lambda: Lambda,
+    pub(crate) psy_rd: u8,
+    pub(crate) planes: Range<usize>,
+    pub(crate) distortion: u64,
     /// Whether the coded cost of a block is the lower one.
-    coded: bool,
+    pub(crate) coded: bool,
 }
 
-impl ResidualCoder for NoResidual<'_, '_> {
+impl ResidualCoder for EstimateResidualCoder<'_, '_> {
     fn code(
         &mut self,
         _syntax: &mut IntraTileSyntax,
@@ -102,7 +102,7 @@ pub(crate) fn uses_estimate(
 }
 
 impl TrialCoder<'_, '_> {
-    /// [`Self::trial`] with the costs of [`NoResidual`].
+    /// [`Self::trial`] with the costs of [`EstimateResidualCoder`].
     pub(crate) fn estimated_trial(
         &mut self,
         leaf: &LeafBlock,
@@ -112,7 +112,7 @@ impl TrialCoder<'_, '_> {
         let mut sink = RateSink::adapting();
         let mut walk = Walk::trial(self.syntax, &mut sink);
         let (sx, sy) = self.coder.source.subsampling();
-        let mut coder = NoResidual {
+        let mut coder = EstimateResidualCoder {
             coder: &mut *self.coder,
             lambda: self.lambda,
             chroma_lambda: self
