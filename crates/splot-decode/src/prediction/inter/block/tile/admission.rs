@@ -330,7 +330,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         pub(crate) fn project(&self, backend: splot_core::simd::SimdBackend, index: usize) -> Result<()> =>
             project_temporal_band(backend, &self.temporal_plan, &self.recon.temporal, &self.recon.reference.ref_motion_fields, index);
         /// Resolves the units of band `index` it can and derives their syntax motion; returns them, the unit it awaits, and the motion bands published.
-        pub(crate) fn resolve(&self, backend: splot_core::simd::SimdBackend, index: usize) -> Result<(Range<usize>, Option<usize>, usize)> => {
+        pub(crate) fn resolve(&self, backend: splot_core::simd::SimdBackend, index: usize, wake: &splot_parallel::RowWake) -> Result<(Range<usize>, Option<usize>, usize)> => {
             let projected_rows = self.temporal_plan.rows8(index);
             let final_band = index.saturating_add(1) == self.temporal_plan.len();
             let row_gate = RowReferenceGate::new(&self.recon.reference, &self.recon.core, self.recon.ref_frame_idx.as_slice(), self.recon.info, &self.recon.temporal);
@@ -365,6 +365,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
                     slot.plan.set(plan).map_err(|_| invalid_inter_tile_scheduling_state())?;
                 }
                 unit.planned.set(planned).map_err(|_| invalid_inter_tile_scheduling_state())?;
+                wake.notify_many(0);
                 let motion_unit = ready.ordinal + 1 < recon.unit_count;
                 super::chunks::record_syntax_motion(backend, ready, motion_unit && recon.params.record_motion, &recon.params.ref_facts, tip_plan, &mut resolve.tip_units, &recon.temporal)?;
                 if motion_unit && ready.motion_holes.is_empty() { published += usize::from(recon.motion.fold_unit(ready.ordinal, &mut [&ready.motion[..]].into_iter())?); }

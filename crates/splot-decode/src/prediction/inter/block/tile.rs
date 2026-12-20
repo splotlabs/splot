@@ -696,7 +696,7 @@ impl ParseProgress {
                 while slots.get(*prefix).is_some_and(Option::is_some) { *prefix += 1; }
                 *prefix
             };
-            self.finished.publish(finished);
+            self.finished.publish_within_frame(finished);
             Ok(())
         };
         pub(super) fn take_row(&self, index: usize) -> Option<ReconRow> => self.rows.lock().slots.get_mut(index).and_then(Option::take);

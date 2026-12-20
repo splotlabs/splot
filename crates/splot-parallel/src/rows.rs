@@ -9,6 +9,7 @@
 //! [`RowWake::notify_many`] without a shared pre-claim queue or per-worker snapshot locks.
 
 use core::num::NonZeroUsize;
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -79,10 +80,12 @@ impl RowWake {
     }
 
     /// Wakes one idle worker when ready work exists, and notifies a parked driver.
+    ///
+    /// Called from a job, it announces work of that job's own frame; elsewhere, of any frame.
     #[inline]
     pub fn notify(&self) {
         if let Some(target) = &self.0 {
-            target.wake_workers(1);
+            target.wake_workers(1, true);
             target.wake_driver();
         }
     }
@@ -94,11 +97,11 @@ impl RowWake {
         self.0.as_ref().map_or(0, |target| target.idle_workers())
     }
 
-    /// Claims and wakes up to `count` idle workers in one parallel batch.
+    /// Claims and wakes up to `count` idle workers in one parallel batch, announcing work as [`RowWake::notify`] does; 0 only announces.
     #[inline]
     pub fn notify_many(&self, count: usize) {
         if let Some(target) = &self.0 {
-            target.wake_workers(count);
+            target.wake_workers(count, true);
         }
     }
 }
@@ -107,6 +110,34 @@ impl RowWake {
 struct FrameTracker {
     running: AtomicUsize,
     done: AtomicBool,
+    events: Line<FrameEvents>,
+}
+
+/// Lets scans pass over a frame no event touched since a scan found both of its claims empty.
+///
+/// An event writes its state, then raises `last` (or the scheduler-wide `cross`) to a fresh
+/// ticket, then wakes. A scan stamps `idle_at` with the ticket it loaded before reading frame
+/// state, so an event it may have missed carries a newer ticket; one raised after a scanner
+/// passed the frame is followed by a wake that makes that scanner rescan instead of parking.
+#[derive(Default)]
+struct FrameEvents {
+    last: AtomicU64,
+    idle_at: AtomicU64,
+}
+
+impl FrameTracker {
+    #[inline]
+    fn is_idle(&self, cross: u64) -> bool {
+        let at = self.events.0.idle_at.load(Ordering::Acquire);
+        at != 0 && at >= cross && at >= self.events.0.last.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn mark_idle(&self, ticket: u64) {
+        if self.events.0.idle_at.load(Ordering::Relaxed) < ticket {
+            self.events.0.idle_at.store(ticket, Ordering::Release);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -127,6 +158,8 @@ struct FrameTable<W> {
 
 struct Core<W> {
     list_epoch: Line<AtomicU64>,
+    ticket: Line<AtomicU64>,
+    cross: Line<AtomicU64>,
     table: Line<Mutex<FrameTable<W>>>,
     handoff: Line<Mutex<VecDeque<ClaimedJob<W>>>>,
     handoff_len: Line<AtomicUsize>,
@@ -137,9 +170,26 @@ struct Core<W> {
     transit_hold: Mutex<()>,
 }
 
+thread_local! {
+    /// The scheduler and frame of the job this worker runs, so its wakes raise only that frame.
+    static RUNNING: RefCell<Option<(usize, Arc<FrameTracker>)>> = const { RefCell::new(None) };
+}
+
 impl<W: FrameWork + Clone + 'static> WakeTarget for Core<W> {
     #[inline]
-    fn wake_workers(&self, count: usize) {
+    fn wake_workers(&self, count: usize, own_frame: bool) {
+        let id = core::ptr::from_ref(self).addr();
+        let raised = own_frame
+            && RUNNING.with_borrow(|running| {
+                let job = running.as_ref().filter(|(core, _)| *core == id);
+                job.map(|(_, tracker)| self.raise_frame(tracker)).is_some()
+            });
+        if !raised {
+            self.raise_cross();
+        }
+        if count == 0 {
+            return;
+        }
         let (budget, in_transit) = self.idle.wake_budget(count);
         if budget == 0 {
             return;
@@ -171,6 +221,8 @@ impl<W: FrameWork + Clone> Core<W> {
     fn new(workers: usize) -> Self {
         Self {
             list_epoch: Line(AtomicU64::new(1)),
+            ticket: Line(AtomicU64::new(1)),
+            cross: Line(AtomicU64::new(0)),
             table: Line(Mutex::new(FrameTable {
                 live: Arc::new(Vec::with_capacity(workers.max(4))),
                 spare_lists: Vec::new(),
@@ -227,11 +279,26 @@ impl<W: FrameWork + Clone> Core<W> {
         }
     }
 
+    /// Raises an event any live frame may read: a wake not tied to one frame's own stages.
+    #[inline]
+    fn raise_cross(&self) {
+        let ticket = self.ticket.0.fetch_add(1, Ordering::SeqCst) + 1;
+        self.cross.0.fetch_max(ticket, Ordering::Release);
+    }
+
+    /// Raises an event only `tracker`'s frame reads, such as a finished job's own stage updates.
+    #[inline]
+    fn raise_frame(&self, tracker: &FrameTracker) {
+        let ticket = self.ticket.0.fetch_add(1, Ordering::SeqCst) + 1;
+        tracker.events.0.last.fetch_max(ticket, Ordering::Release);
+    }
+
     fn take_tracker(spares: &mut Vec<Arc<FrameTracker>>) -> Arc<FrameTracker> {
         for index in (0..spares.len()).rev() {
             if let Some(inner) = Arc::get_mut(&mut spares[index]) {
                 *inner.running.get_mut() = 0;
                 *inner.done.get_mut() = false;
+                *inner.events.0.idle_at.get_mut() = 0;
                 return spares.swap_remove(index);
             }
         }
@@ -280,12 +347,22 @@ impl<W: FrameWork + Clone> Core<W> {
             }
         }
         let live = cached.as_deref()?;
+        let ticket = self.ticket.0.load(Ordering::SeqCst);
+        let cross = self.cross.0.load(Ordering::Acquire);
         let picked = live
             .iter()
+            .filter(|entry| !entry.tracker.is_idle(cross))
             .find_map(|entry| entry.work.claim_critical().map(|c| (entry, c)))
             .or_else(|| {
                 live.iter()
-                    .find_map(|entry| entry.work.claim().map(|c| (entry, c)))
+                    .filter(|entry| !entry.tracker.is_idle(cross))
+                    .find_map(|entry| {
+                        let claim = entry.work.claim().or_else(|| entry.work.claim_critical());
+                        if claim.is_none() {
+                            entry.tracker.mark_idle(ticket);
+                        }
+                        claim.map(|c| (entry, c))
+                    })
             })?;
         let (entry, claim) = picked;
         entry.tracker.running.fetch_add(1, Ordering::Relaxed);
@@ -373,6 +450,7 @@ impl<W: FrameWork + Clone> Core<W> {
         epoch: &mut u64,
         cached: &mut Option<LiveList<W>>,
     ) {
+        self.raise_frame(&tracker);
         let done = work.done();
         if done {
             tracker.done.store(true, Ordering::Release);
@@ -436,7 +514,10 @@ impl<W: FrameWork + Clone> Core<W> {
                     let old = local_list.take();
                     self.drop_list(old);
                 }
+                let id = core::ptr::from_ref(self).addr();
+                RUNNING.with_borrow_mut(|running| *running = Some((id, Arc::clone(&tracker))));
                 execute(&work, claim, index);
+                RUNNING.with_borrow_mut(Option::take);
                 self.finish_job(work, tracker, &mut local_epoch, &mut local_list);
                 continue;
             }
@@ -476,6 +557,44 @@ impl<W: FrameWork + Clone> Core<W> {
                 }
             }
         }
+    }
+}
+
+/// How long a debug-build driver waits before checking that parked workers left no claimable work behind.
+#[cfg(debug_assertions)]
+const STALL_CHECK: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[cfg(debug_assertions)]
+impl<W: FrameWork + Clone + 'static> Core<W> {
+    /// Fails when every worker is parked while a live frame holds claimable work no wake announced:
+    /// a frame passed over as idle after an event that raised no ticket.
+    fn check_stall(&self, threads: usize) {
+        if self.idle.parked_workers() != threads || self.handoff_len.0.load(Ordering::Acquire) != 0
+        {
+            return;
+        }
+        let seen = self.idle.epoch();
+        let live = Arc::clone(&self.table.0.lock().live);
+        let found = live.iter().find_map(|entry| {
+            let claim = entry.work.claim_critical().or_else(|| entry.work.claim());
+            claim.map(|claim| (entry, claim))
+        });
+        if let Some((entry, claim)) = found {
+            std::thread::sleep(STALL_CHECK / 8);
+            debug_assert!(
+                self.idle.epoch() != seen,
+                "row scheduler stalled: every worker parked while live frame work {claim:?} was claimable and no wake announced it"
+            );
+            entry.tracker.running.fetch_add(1, Ordering::Relaxed);
+            self.handoff.0.lock().push_back((
+                entry.work.clone(),
+                claim,
+                Arc::clone(&entry.tracker),
+            ));
+            self.handoff_len.0.fetch_add(1, Ordering::Release);
+            self.idle.unpark_direct(1);
+        }
+        self.drop_list(Some(live));
     }
 }
 
@@ -558,7 +677,7 @@ impl<W: FrameWork + Clone + 'static> RowScheduler<W> {
     pub fn push(&self, frame: W) {
         bind_waker(&self.core);
         self.core.push_frame(frame);
-        self.core.wake_workers(self.workers.len());
+        self.core.wake_workers(self.workers.len(), false);
     }
 
     #[cfg(test)]
@@ -578,6 +697,13 @@ impl<W: FrameWork + Clone + 'static> RowScheduler<W> {
             return;
         }
         self.core.sweep_stale_parked();
+        #[cfg(debug_assertions)]
+        while !ready() {
+            if self.core.driver.wait_once_for(|| !ready(), STALL_CHECK) {
+                self.core.check_stall(self.workers.len());
+            }
+        }
+        #[cfg(not(debug_assertions))]
         self.core.driver.wait_while(|| !ready());
     }
 
@@ -607,290 +733,5 @@ impl<W: FrameWork + Clone + 'static> Drop for RowScheduler<W> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::WatermarkCell;
-    use std::sync::Barrier;
-    use std::time::{Duration, Instant};
-
-    fn threads(n: usize) -> NonZeroUsize {
-        NonZeroUsize::new(n).unwrap()
-    }
-
-    struct BarrierBurst {
-        stage: ParallelStage,
-        barrier: Arc<Barrier>,
-        ran: AtomicUsize,
-    }
-    impl BarrierBurst {
-        fn new(n: usize, rows: usize) -> Arc<Self> {
-            let b = Arc::new(Self {
-                stage: ParallelStage::new(),
-                barrier: Arc::new(Barrier::new(n)),
-                ran: AtomicUsize::new(0),
-            });
-            if rows > 0 {
-                b.stage.set_rows(rows);
-            }
-            b
-        }
-    }
-    impl FrameWork for BarrierBurst {
-        fn claim(&self) -> Option<Claim> {
-            self.stage
-                .claim(usize::MAX, |_| true)
-                .map(|row| Claim { stage: 0, row })
-        }
-        fn run(&self, claim: Claim, _: usize) {
-            self.barrier.wait();
-            self.ran.fetch_add(1, Ordering::AcqRel);
-            self.stage.finish(claim.row);
-        }
-        fn done(&self) -> bool {
-            self.stage.is_finished()
-        }
-    }
-
-    fn wait_parked<W: FrameWork + Clone + 'static>(sched: &RowScheduler<W>, target: usize) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while sched.parked_workers() < target && Instant::now() < deadline {
-            std::thread::yield_now();
-        }
-        assert_eq!(sched.parked_workers(), target);
-    }
-
-    struct Chain {
-        id: usize,
-        stage: Stage,
-        gate: Option<Arc<WatermarkCell>>,
-        need: fn(usize) -> usize,
-        done_rows: Arc<WatermarkCell>,
-        log: Arc<Mutex<Vec<(usize, usize)>>>,
-        fail_at: Option<usize>,
-    }
-    impl FrameWork for Chain {
-        fn claim(&self) -> Option<Claim> {
-            self.stage
-                .claim(|r| {
-                    self.gate
-                        .as_ref()
-                        .is_none_or(|g| g.current() >= (self.need)(r))
-                })
-                .map(|row| Claim { stage: 0, row })
-        }
-        fn run(&self, claim: Claim, _: usize) {
-            self.log.lock().push((self.id, claim.row));
-            self.done_rows.publish(if self.fail_at == Some(claim.row) {
-                WatermarkCell::FAILED
-            } else {
-                claim.row + 1
-            });
-            self.stage.finish(claim.row);
-        }
-        fn done(&self) -> bool {
-            self.stage.is_finished()
-        }
-    }
-    fn chain(
-        id: usize,
-        rows: usize,
-        gate: Option<Arc<WatermarkCell>>,
-        need: fn(usize) -> usize,
-        log: &Arc<Mutex<Vec<(usize, usize)>>>,
-        fail_at: Option<usize>,
-    ) -> Arc<Chain> {
-        Arc::new(Chain {
-            id,
-            stage: Stage::new(rows),
-            gate,
-            need,
-            done_rows: Arc::new(WatermarkCell::new()),
-            log: Arc::clone(log),
-            fail_at,
-        })
-    }
-
-    #[test]
-    fn tracker_reuse_and_handoff_batches() {
-        let (held, free) = (
-            Arc::new(FrameTracker::default()),
-            Arc::new(FrameTracker::default()),
-        );
-        held.done.store(true, Ordering::Relaxed);
-        let (free_ptr, held_ptr) = (Arc::as_ptr(&free), Arc::as_ptr(&held));
-        let mut spares = vec![free, Arc::clone(&held)];
-        assert!(
-            Arc::as_ptr(&Core::<Arc<BarrierBurst>>::take_tracker(&mut spares)) == free_ptr
-                && held.done.load(Ordering::Relaxed)
-        );
-        drop(held);
-        let second = Core::<Arc<BarrierBurst>>::take_tracker(&mut spares);
-        assert!(
-            Arc::as_ptr(&second) == held_ptr
-                && !second.done.load(Ordering::Relaxed)
-                && spares.is_empty()
-        );
-
-        let core = Core::new(1);
-        core.push_frame(BarrierBurst::new(1, 19));
-        core.dispatch_ready(23, 0, &mut 0, &mut None);
-        assert_eq!(core.handoff_len.0.load(Ordering::Acquire), 19);
-        for row in 0..19 {
-            assert_eq!(core.take_handoff().unwrap().1.row, row);
-        }
-        assert!(core.take_handoff().is_none());
-    }
-
-    #[test]
-    fn wake_fanout_and_overlapping_notify_many() {
-        let sched = RowScheduler::<Arc<BarrierBurst>>::new(threads(4)).unwrap();
-        for use_notify in [true, false] {
-            wait_parked(&sched, 4);
-            let burst = BarrierBurst::new(4, 4);
-            sched.push(Arc::clone(&burst));
-            if use_notify {
-                sched.wake().notify_many(4);
-            }
-            sched.wait(|| Arc::strong_count(&burst) == 1);
-            assert_eq!(burst.ran.load(Ordering::Acquire), 4);
-        }
-        wait_parked(&sched, 4);
-        let burst = BarrierBurst::new(4, 0);
-        sched.push(Arc::clone(&burst));
-        wait_parked(&sched, 4);
-        burst.stage.set_rows(4);
-        let (wake, hold) = (sched.wake(), sched.core.transit_hold.lock());
-        wake.notify_many(2);
-        assert!(sched.core.idle.in_transit_workers() == 2 && sched.parked_workers() == 2);
-        wake.notify_many(4);
-        assert!(sched.core.idle.in_transit_workers() == 4 && sched.parked_workers() == 0);
-        drop(hold);
-        sched.wait(|| Arc::strong_count(&burst) == 1);
-        assert_eq!(burst.ran.load(Ordering::Acquire), 4);
-    }
-
-    #[test]
-    fn wavefront_retires_propagates_failure_and_isolates_schedulers() {
-        let (sched, log, mut frames) = (
-            RowScheduler::new(threads(4)).unwrap(),
-            Arc::new(Mutex::new(Vec::new())),
-            Vec::<Arc<Chain>>::new(),
-        );
-        for id in 0..8 {
-            let f = chain(
-                id,
-                24,
-                frames.last().map(|p| Arc::clone(&p.done_rows)),
-                |r| (r + 2).min(24),
-                &log,
-                None,
-            );
-            sched.push(Arc::clone(&f) as Arc<dyn FrameWork>);
-            frames.push(f);
-        }
-        sched.wait(|| frames.iter().all(|f| Arc::strong_count(f) == 1));
-        assert!(log.lock().len() == 8 * 24 && sched.in_flight() == 0);
-
-        let fl = Arc::new(Mutex::new(Vec::new()));
-        let f0 = chain(0, 3, None, |_| 0, &fl, Some(1));
-        let f1 = chain(1, 3, Some(Arc::clone(&f0.done_rows)), |r| r + 2, &fl, None);
-        sched.push(Arc::clone(&f0) as Arc<dyn FrameWork>);
-        sched.push(Arc::clone(&f1) as Arc<dyn FrameWork>);
-        sched.wait(|| Arc::strong_count(&f0) == 1 && Arc::strong_count(&f1) == 1);
-        assert_eq!(f0.done_rows.current(), WatermarkCell::FAILED);
-
-        let (sa, sb) = (
-            RowScheduler::<Arc<Chain>>::new(threads(2)).unwrap(),
-            RowScheduler::<Arc<Chain>>::new(threads(2)).unwrap(),
-        );
-        let (la, lb) = (
-            Arc::new(Mutex::new(Vec::new())),
-            Arc::new(Mutex::new(Vec::new())),
-        );
-        let (ga, gb) = (
-            Arc::new(WatermarkCell::new()),
-            Arc::new(WatermarkCell::new()),
-        );
-        let (fa, fb) = (
-            chain(0, 4, Some(Arc::clone(&ga)), |r| r + 1, &la, None),
-            chain(1, 4, Some(Arc::clone(&gb)), |r| r + 1, &lb, None),
-        );
-        sa.push(Arc::clone(&fa));
-        sb.push(Arc::clone(&fb));
-        std::thread::sleep(Duration::from_millis(10));
-        for v in 1..=4 {
-            sa.wait(|| true);
-            ga.publish(v);
-            sb.wait(|| true);
-            gb.publish(v);
-        }
-        sa.wait(|| Arc::strong_count(&fa) == 1);
-        sb.wait(|| Arc::strong_count(&fb) == 1);
-        assert!(la.lock().len() == 4 && lb.lock().len() == 4);
-    }
-
-    #[test]
-    fn startup_cleanup_retirement_and_completion_wake() {
-        use std::cell::Cell;
-        struct StartOnce(Cell<Option<Arc<Mutex<()>>>>);
-        impl Clone for StartOnce {
-            fn clone(&self) -> Self {
-                Self(Cell::new(Some(self.0.take().expect("second start"))))
-            }
-        }
-        let (gate, finished) = (Arc::new(Mutex::new(())), Arc::new(AtomicBool::new(false)));
-        let (hold, first, done) = (
-            gate.lock(),
-            StartOnce(Cell::new(Some(Arc::clone(&gate)))),
-            Arc::clone(&finished),
-        );
-        assert!(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                RowScheduler::<Arc<dyn FrameWork>>::new_with(threads(2), move |w| {
-                    let slot = &first;
-                    if let Some(_g) = slot.0.take().unwrap().try_lock_for(Duration::from_secs(5)) {
-                        w.run(FrameWork::run);
-                        done.store(true, Ordering::Release);
-                    }
-                })
-            }))
-            .is_err()
-        );
-        drop(hold);
-        let dl = Instant::now() + Duration::from_secs(5);
-        while !finished.load(Ordering::Acquire) && Instant::now() < dl {
-            std::thread::yield_now();
-        }
-        assert!(finished.load(Ordering::Acquire));
-
-        let sched = RowScheduler::<Arc<Chain>>::new(threads(4)).unwrap();
-        let (wake, log) = (sched.wake(), Arc::new(Mutex::new(Vec::new())));
-        let mut ring: Vec<Arc<Chain>> = (0..2)
-            .map(|id| chain(id, 2, None, |_| 0, &log, None))
-            .collect();
-        for step in 0..256usize {
-            let slot = &mut ring[step % 2];
-            sched.wait(|| Arc::strong_count(slot) == 1);
-            *slot = chain(step, 2, None, |_| 0, &log, None);
-            sched.push(Arc::clone(slot));
-            wake.notify_many(4);
-        }
-        for slot in &ring {
-            sched.wait(|| Arc::strong_count(slot) == 1);
-        }
-        assert_eq!(sched.in_flight(), 0);
-
-        let sched2 = Arc::new(RowScheduler::<Arc<Chain>>::new(threads(2)).unwrap());
-        wait_parked(&sched2, 2);
-        let cell = Arc::new(crate::CompletionCell::<usize>::new());
-        let (sbg, cbg) = (Arc::clone(&sched2), Arc::clone(&cell));
-        let setter = std::thread::spawn(move || {
-            sbg.wait(|| true);
-            std::thread::sleep(Duration::from_millis(10));
-            assert!(cbg.set(7).is_ok());
-        });
-        sched2.wait(|| cell.is_set());
-        setter.join().unwrap();
-        assert_eq!(cell.get().copied(), Some(7));
-    }
-}
+#[path = "rows_tests.rs"]
+mod tests;

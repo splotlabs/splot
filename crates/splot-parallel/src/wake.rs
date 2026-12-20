@@ -69,6 +69,22 @@ impl WaitSignal {
         }
     }
 
+    /// Waits at most `timeout` while `should_wait` holds; returns whether the wait timed out.
+    #[cfg(debug_assertions)]
+    pub(crate) fn wait_once_for(
+        &self,
+        should_wait: impl FnOnce() -> bool,
+        timeout: std::time::Duration,
+    ) -> bool {
+        let mut lock = self.lock.lock();
+        self.parked.fetch_add(1, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        let timed_out = should_wait() && self.changed.wait_for(&mut lock, timeout).timed_out();
+        self.parked.fetch_sub(1, Ordering::Release);
+        drop(lock);
+        timed_out
+    }
+
     pub(crate) fn wait_once_if(&self, should_wait: impl FnOnce() -> bool) {
         let mut lock = self.lock.lock();
         self.parked.fetch_add(1, Ordering::SeqCst);
@@ -82,7 +98,8 @@ impl WaitSignal {
 }
 
 pub(crate) trait WakeTarget: Send + Sync {
-    fn wake_workers(&self, count: usize);
+    /// Wakes workers for work any frame may have gained, or with `own_frame` only the calling job's frame.
+    fn wake_workers(&self, count: usize, own_frame: bool);
     fn idle_workers(&self) -> usize;
     fn wake_driver(&self);
 }
@@ -568,7 +585,7 @@ impl IdleWake {
         parked.saturating_sub(in_transit)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     pub(crate) fn parked_workers(&self) -> usize {
         self.state.0.lock().parked
     }
@@ -608,7 +625,7 @@ pub(crate) fn bind_waker<T: WakeTarget + 'static>(core: &Arc<T>) {
 }
 
 #[inline]
-pub(crate) fn wake_bound_one(wake_driver: bool) {
+pub(crate) fn wake_bound_one(wake_driver: bool, own_frame: bool) {
     if LIVE_WAKES.load(Ordering::Relaxed) == 0 {
         return;
     }
@@ -617,7 +634,7 @@ pub(crate) fn wake_bound_one(wake_driver: bool) {
             if wake_driver {
                 waker.wake_driver();
             }
-            waker.wake_workers(1);
+            waker.wake_workers(1, own_frame);
         }
     });
 }

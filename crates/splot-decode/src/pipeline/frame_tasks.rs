@@ -484,7 +484,7 @@ impl<T: SplitSample> SplitFrameTyped for SplitFrame<T> {
         };
         fn resolve(&self, be: SimdBackend, band: usize) -> Result<(usize, bool)> => {
             let recon = self.recon_state()?;
-            let (units, awaiting, published) = recon.resolve(be, band)?;
+            let (units, awaiting, published) = recon.resolve(be, band, &self.core.wake)?;
             let ready = recon.admit_units(&self.core.precompute, units.clone());
             self.core.resolved_units.fetch_max(units.end, Ordering::SeqCst);
             self.core.awaiting_units.store(awaiting.unwrap_or(0), Ordering::SeqCst);
