@@ -290,6 +290,8 @@ pub(crate) struct GopPlanner {
     embedded_layers: u8,
     /// Backward reference update (`enable_bru`): inter frames update slot 0 in place.
     bru: bool,
+    adapt_ref_layers: bool,
+    active_reference_layers: u8,
 }
 
 impl GopPlanner {
@@ -326,6 +328,8 @@ impl GopPlanner {
             pending_sef: None,
             embedded_layers: 1,
             bru: false,
+            adapt_ref_layers: false,
+            active_reference_layers: u8::MAX,
             switch_frames: 0,
             switch_kind: SwitchKind::Switch,
             switch_next: false,
@@ -337,6 +341,14 @@ impl GopPlanner {
     pub(crate) fn with_reference_layers(self, reference_layers: u8) -> Self {
         Self {
             reference_layers,
+            active_reference_layers: reference_layers,
+            ..self
+        }
+    }
+
+    pub(crate) fn with_adapt_ref_layers(self, adapt_ref_layers: bool) -> Self {
+        Self {
+            adapt_ref_layers,
             ..self
         }
     }
@@ -670,6 +682,16 @@ impl GopPlanner {
                 self.plan_mini_gop_with_repeats(start, last, key_at, &mut steps)?;
             } else {
                 self.last_display = last;
+                let span = last - anchor;
+                self.active_reference_layers = if self.adapt_ref_layers
+                    && self.reference_layers > 0
+                    && self.reference_layers < u8::MAX
+                    && span > 8
+                {
+                    u8::MAX
+                } else {
+                    self.reference_layers
+                };
                 self.place(anchor, last, 0, &mut steps)?;
             }
         }
@@ -790,7 +812,7 @@ impl GopPlanner {
 
     /// Codes the frames between the coded frames `lo` and `hi` from `layer` on.
     fn fill(&mut self, lo: u64, hi: u64, layer: u8, steps: &mut Vec<GopStep>) -> Result<()> {
-        if layer > self.reference_layers {
+        if layer > self.active_reference_layers {
             for display in lo + 1..hi {
                 self.place(display - 1, display, layer, steps)?;
             }

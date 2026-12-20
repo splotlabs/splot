@@ -240,3 +240,197 @@ fn coded_waves(warp: &str) -> Vec<Vec<u64>> {
     while encoder.receive_packet().unwrap().is_some() {}
     waves.lock().unwrap().clone()
 }
+
+struct PyramidRecorder {
+    coder: IntraFrameCoder,
+    bit_depth: BitDepth,
+    recon: Arc<std::sync::Mutex<std::collections::BTreeMap<u64, Vec<u8>>>>,
+    bases: Arc<std::sync::Mutex<Vec<u64>>>,
+}
+
+impl FrameCoder for PyramidRecorder {
+    fn encode_wave(&self, wave: &[(&SourceFrame, GopFrame, u16)]) -> Result<Vec<CodedFrame>> {
+        let coded = self.coder.encode_wave(wave)?;
+        let mut bases = self.bases.lock().unwrap();
+        let mut recon = self.recon.lock().unwrap();
+        for ((_, plan, _), frame) in wave.iter().zip(&coded) {
+            if plan.layer == 0 {
+                bases.push(plan.display_index);
+            }
+            recon.insert(
+                plan.display_index,
+                raw_bytes(frame.recon.iter().map(Vec::as_slice), self.bit_depth),
+            );
+        }
+        Ok(coded)
+    }
+
+    fn commit(&mut self, frame: &mut CodedFrame) -> Result<()> {
+        self.coder.commit(frame)
+    }
+
+    fn start_wave(&mut self, first: &GopFrame) -> Result<()> {
+        self.coder.start_wave(first)
+    }
+
+    fn show_existing_frame(
+        &mut self,
+        slot: u32,
+        order_hint: Option<u32>,
+        flags: crate::gop::ShowExistingFlags,
+        display_index: u64,
+    ) -> Result<Vec<u8>> {
+        self.coder
+            .show_existing_frame(slot, order_hint, flags, display_index)
+    }
+
+    fn set_block_importance(&mut self, importance: crate::tpl::BlockImportance) {
+        self.coder.set_block_importance(importance);
+    }
+
+    fn set_global_motion(&mut self, models: crate::global_motion::GlobalModels) {
+        self.coder.set_global_motion(models);
+    }
+
+    fn wants_global_motion(&self) -> bool {
+        self.coder.wants_global_motion()
+    }
+
+    fn set_open_loop_motion(&mut self, motion: crate::lookahead::OpenLoopMotion) {
+        self.coder.set_open_loop_motion(motion);
+    }
+
+    fn pool(&self) -> Option<splot_parallel::WorkerPool> {
+        self.coder.pool()
+    }
+}
+
+fn pyramid_stream(
+    mut config: Config,
+    threads: usize,
+    count: u32,
+    tpl_pyramid: u8,
+    make: &dyn Fn(&Config, u32) -> SourceFrame,
+) -> (Vec<Vec<u8>>, Vec<u8>, Vec<u64>) {
+    config.threads = crate::ThreadCount::from(threads);
+    config
+        .preset_overrides
+        .push(("tpl_delta_q".into(), "100".into()));
+    let recon: Arc<std::sync::Mutex<std::collections::BTreeMap<u64, Vec<u8>>>> = Arc::default();
+    let bases: Arc<std::sync::Mutex<Vec<u64>>> = Arc::default();
+    let coder = PyramidRecorder {
+        coder: IntraFrameCoder::new(&config).unwrap(),
+        bit_depth: config.bit_depth,
+        recon: Arc::clone(&recon),
+        bases: Arc::clone(&bases),
+    };
+    let mut encoder =
+        Encoder::with_coder_tpl_pyramid(config.clone(), Box::new(coder), tpl_pyramid).unwrap();
+    let mut units = Vec::new();
+    for index in 0..count {
+        encoder.send_frame(make(&config, index)).unwrap();
+        while let Some(packet) = encoder.receive_packet().unwrap() {
+            units.push(packet.data);
+        }
+    }
+    encoder.flush().unwrap();
+    while let Some(packet) = encoder.receive_packet().unwrap() {
+        units.push(packet.data);
+    }
+    let recon = recon
+        .lock()
+        .unwrap()
+        .values()
+        .flat_map(|bytes| bytes.iter().copied())
+        .collect();
+    let bases = bases.lock().unwrap().clone();
+    (units, recon, bases)
+}
+
+fn mixed_motion_frame(config: &Config, index: u32) -> SourceFrame {
+    if index < 17 {
+        pan_frame(config, index)
+    } else {
+        ramp_frame(config, index)
+    }
+}
+
+#[test]
+fn dynamic_mini_gop_and_pyramid_qp_decode_to_recon_and_stay_deterministic() {
+    for level in [1u8, 2] {
+        for (preset, format, depth) in [
+            (6, PixelFormat::Yuv420, BitDepth::Eight),
+            (8, PixelFormat::Yuv444, BitDepth::Eight),
+            (6, PixelFormat::Yuv420, BitDepth::Ten),
+        ] {
+            let mut cfg = config(160, 64, depth, preset, 140);
+            cfg.chroma = format;
+            cfg.keyint = core::num::NonZeroU32::new(25).unwrap();
+            let (units, recon, bases) =
+                pyramid_stream(cfg.clone(), 1, 30, level, &mixed_motion_frame);
+            assert!(bases.contains(&25), "keyframe at 25 missing: {bases:?}");
+            assert_same_samples(
+                &decode(&units.concat()),
+                &recon,
+                &format!("lvl{level}_{format:?}"),
+            );
+            for threads in [2, 8] {
+                let (other, ..) =
+                    pyramid_stream(cfg.clone(), threads, 30, level, &mixed_motion_frame);
+                assert!(
+                    other == units,
+                    "level {level} {format:?} {depth:?} {threads}T mismatch"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_dynamic_mini_gop_and_pyramid_qp_like_splot() {
+    let Some(avmdec) = avm_decoder() else {
+        return;
+    };
+    for level in [1u8, 2] {
+        for (format, depth) in [
+            (PixelFormat::Yuv420, BitDepth::Eight),
+            (PixelFormat::Yuv444, BitDepth::Eight),
+            (PixelFormat::Yuv420, BitDepth::Ten),
+        ] {
+            let mut cfg = config(160, 64, depth, 6, 140);
+            cfg.chroma = format;
+            cfg.keyint = core::num::NonZeroU32::new(20).unwrap();
+            let (units, recon, _) = pyramid_stream(cfg, 2, 26, level, &mixed_motion_frame);
+            let avm = avm_decode(
+                &avmdec,
+                &units,
+                (160, 64),
+                depth,
+                &format!("tpl_pyramid_{level}_{format:?}_{depth:?}"),
+            );
+            assert!(
+                avm == recon,
+                "AVM output differs for level={level} {format:?} {depth:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn tpl_pyramid_respects_eight_slot_limit_with_implicit_output_and_temporal_layers() {
+    let mut cfg = config(160, 64, BitDepth::Eight, 6, 140);
+    cfg.keyint = core::num::NonZeroU32::new(40).unwrap();
+    cfg.preset_overrides.extend(
+        [
+            ("mini_gop_size", "8"),
+            ("num_ref_frames", "8"),
+            ("implicit_output", "true"),
+            ("max_tlayer_id", "3"),
+            ("tpl_pyramid", "1"),
+        ]
+        .map(|(k, v)| (k.into(), v.into())),
+    );
+    let (units, recon, _) = pyramid_stream(cfg, 1, 26, 1, &pan_frame);
+    assert_same_samples(&decode(&units.concat()), &recon, "8slot_implicit_tlayer3");
+}

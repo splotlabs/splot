@@ -209,6 +209,8 @@ pub struct PresetParams {
     /// lookahead blocks over the frame's, coded as `delta_q`. `0` is off.
     /// `100` in every row.
     pub tpl_delta_q: u8,
+    /// Adaptive mini-GOP sizing, DPB multi-ref TPL, and pyramid QP level (`0..=2`, `0` off).
+    pub tpl_pyramid: u8,
     /// SSIM adaptive quantization in percent: each superblock moves its
     /// lambda and qindex by this share of the SSIM weight of its 16x16 luma
     /// blocks against the frame (`tpl::ssim_lambda_log2`). `0` in every
@@ -1103,6 +1105,7 @@ impl PresetParams {
             tx_partition_search = Levels::all(false);
             inter_tx_split = 0;
             tpl_delta_q = 0;
+            tpl_pyramid = 0;
             ssim_aq = 0;
             segmentation = 0;
             quant_matrices = 0;
@@ -1147,7 +1150,7 @@ impl PresetParams {
     /// modes. Higher layers cannot replace lower ones, so size 13 can need
     /// more slots than 14. Restricted switches add a layer-0 plan under
     /// repacking. See `accepted_slot_counts_cover_short_and_full_plans`.
-    fn required_slots(&self, size: u8) -> u8 {
+    pub(crate) fn required_slots(&self, size: u8) -> u8 {
         let pinned = u8::from(self.switch_type == 1);
         if self.max_tlayer_id == 0 || size == 1 {
             return 1 + size.ilog2() as u8 + pinned;
@@ -1300,6 +1303,7 @@ impl PresetParams {
              § 5.4.10 codes gdf_unit_matches_sb_size with enable_gdf at BLOCK_64X64)",
         )?;
         check!(tpl_delta_q)?;
+        check!(tpl_pyramid)?;
         check!(ssim_aq)?;
         check!(segmentation)?;
         check!(psy_rd)?;
@@ -2097,6 +2101,8 @@ preset_table! {
         reference_layers:      [  255,   255,   255,   255,   255,   255,     1,     1,     1,     1,     0],
         "Block-level temporal model strength, in percent." [0, 200]
         tpl_delta_q:           [  100,   100,   100,   100,   100,   100,   100,   100,   100,   100,   100],
+        "Adaptive mini-GOP sizing, DPB multi-ref TPL, and pyramid QP level (0 off, 1 dynamic GOP + DPB TPL, 2 + pyramid QP)." [0, 2]
+        tpl_pyramid:           [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Strength of variance-based adaptive quantization, in percent." [0, 200]
         ssim_aq:               [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Enable segmentation (1: 4-seg ALT_Q; 2: ext seg, SKIP/GLOBALMV, temporal, per-seg QM). Lossless requires 0." [0, 2]

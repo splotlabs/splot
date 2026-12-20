@@ -30,11 +30,14 @@ use crate::rd::log2_q8;
 
 /// The largest qindex decrease the model gives a frame.
 pub(crate) const MAX_TPL_QINDEX_DECREASE: i32 = 32;
+const MAX_PYRAMID_TPL_DECREASE: i32 = 32;
 /// The qindex increase per mini-GOP layer below the top one.
 pub(crate) const LAYER_QINDEX_OFFSET: i32 = 2;
 /// The share of its importance decrease a frame keeps, in percent, by mini-
 /// GOP layer (key and base frames first); deeper layers keep the last.
 const LAYER_DECREASE_PERCENT: [i32; 4] = [100, 50, 25, 0];
+const PYRAMID_DECREASE_PERCENT: [i32; 6] = [100, 50, 25, 12, 6, 0];
+const PYRAMID_LAYER_STEP: i32 = 2;
 /// The smallest complexity a block adds: even a perfect prediction costs
 /// mode and vector bits.
 const MIN_BLOCK_COMPLEXITY: u32 = 128;
@@ -99,7 +102,87 @@ pub(crate) fn recon_noise(qindex: u16, bit_depth: BitDepth, block_luma: usize) -
     u32::try_from(noise).unwrap_or(u32::MAX)
 }
 
-/// A reference display index and the vector into it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct TplOptions {
+    pub(crate) dpb_multi_ref: bool,
+    pub(crate) pyramid_qp: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct DpbRefs {
+    slots: [Option<(u64, u8)>; 16],
+    external_anchor: Option<u64>,
+    open_loop_key: Option<u64>,
+}
+
+impl DpbRefs {
+    pub(crate) fn new(coded_before: Option<u64>) -> Self {
+        Self {
+            slots: [None; 16],
+            external_anchor: coded_before,
+            open_loop_key: None,
+        }
+    }
+
+    pub(crate) fn next_refs(&mut self, frame: &GopFrame) -> [Option<u64>; 4] {
+        let display = frame.display_index;
+        if frame.frame_type == FrameType::Key && !frame.open_loop {
+            self.slots = [None; 16];
+            self.external_anchor = None;
+            self.open_loop_key = None;
+        } else if let Some(k) = self.open_loop_key.filter(|&k| display > k) {
+            for slot in &mut self.slots {
+                if slot.is_some_and(|(d, _)| d < k) {
+                    *slot = None;
+                }
+            }
+            if self.external_anchor.is_some_and(|d| d < k) {
+                self.external_anchor = None;
+            }
+            self.open_loop_key = None;
+        }
+        let candidates = self
+            .slots
+            .iter()
+            .flatten()
+            .copied()
+            .chain(self.external_anchor.map(|d| (d, 0u8)));
+        let past = candidates
+            .clone()
+            .filter(|&(d, _)| d < display)
+            .map(|(d, _)| d)
+            .max();
+        let past_lower = candidates
+            .clone()
+            .filter(|&(d, l)| d < display && Some(d) != past && l <= frame.layer)
+            .map(|(d, _)| d)
+            .max();
+        let future = candidates
+            .clone()
+            .filter(|&(d, _)| d > display)
+            .map(|(d, _)| d)
+            .min();
+        let future_lower = candidates
+            .filter(|&(d, l)| d > display && Some(d) != future && l <= frame.layer)
+            .map(|(d, _)| d)
+            .min();
+
+        if frame.frame_type == FrameType::Key && !frame.open_loop {
+            self.slots[0] = Some((display, 0));
+        } else {
+            if frame.frame_type == FrameType::Key && frame.open_loop {
+                self.open_loop_key = Some(display);
+            }
+            for slot in 0..16 {
+                if (frame.refresh_frame_flags & (1 << slot)) != 0 {
+                    self.slots[slot] = Some((display, frame.layer));
+                }
+            }
+        }
+        [past, past_lower, future, future_lower]
+    }
+}
+
 type Source = (u64, (i32, i32));
 
 /// One frame's block choices.
@@ -107,8 +190,6 @@ struct Node {
     frame: GopFrame,
     intra: Vec<u32>,
     best: Vec<u32>,
-    /// The references and vectors of each block that predict better than
-    /// intra, two on a tie.
     source: Vec<[Option<Source>; 2]>,
 }
 
@@ -116,30 +197,53 @@ struct Node {
 /// order; `coded_before` is the last frame coded before the window. Returns
 /// one entry per frame of `plan`, in the same order, with block importances
 /// for the frames of `blocks_model`.
+#[cfg(test)]
 pub(crate) fn analyze(
     lookahead: &mut Lookahead,
     plan: &[GopFrame],
     coded_before: Option<u64>,
     blocks_model: Option<BlockModel>,
 ) -> Vec<TplFrame> {
+    analyze_with(
+        lookahead,
+        plan,
+        coded_before,
+        blocks_model,
+        TplOptions::default(),
+    )
+}
+
+pub(crate) fn analyze_with(
+    lookahead: &mut Lookahead,
+    plan: &[GopFrame],
+    coded_before: Option<u64>,
+    blocks_model: Option<BlockModel>,
+    options: TplOptions,
+) -> Vec<TplFrame> {
     let (cols, rows) = lookahead.grid();
     let blocks = cols * rows;
     let mut coded: Vec<u64> = coded_before.into_iter().collect();
+    let mut dpb = DpbRefs::new(coded_before);
     let mut nodes = Vec::with_capacity(plan.len());
     for frame in plan {
         let display = frame.display_index;
-        if frame.frame_type == FrameType::Key {
-            coded.clear();
-        }
-        let past = coded.iter().filter(|&&d| d < display).max().copied();
-        let future = coded.iter().filter(|&&d| d > display).min().copied();
-        coded.push(display);
+        let refs: [Option<u64>; 4] = if options.dpb_multi_ref {
+            dpb.next_refs(frame)
+        } else {
+            if frame.frame_type == FrameType::Key {
+                coded.clear();
+            }
+            let past = coded.iter().filter(|&&d| d < display).max().copied();
+            let future = coded.iter().filter(|&&d| d > display).min().copied();
+            coded.push(display);
+            [past, future, None, None]
+        };
         let intra = lookahead
             .intra(display)
             .map_or_else(|| vec![0; blocks], <[u32]>::to_vec);
         let mut best = intra.clone();
         let mut source = vec![[None; 2]; blocks];
-        for reference in past.into_iter().chain(future) {
+        for reference in refs.into_iter().flatten() {
             let Some(motion) = lookahead.motion(display, reference) else {
                 continue;
             };
@@ -166,10 +270,22 @@ pub(crate) fn analyze(
         let frames = model.frames.min(nodes.len());
         propagate(&nodes[..frames], (cols, rows), model.noise)
     });
+    let mut mini_gop_max_layer = 0u8;
     nodes
         .iter()
         .enumerate()
         .map(|(node_idx, node)| {
+            if node.frame.layer == 0 {
+                let end = nodes[node_idx + 1..]
+                    .iter()
+                    .position(|n| n.frame.layer == 0)
+                    .map_or(nodes.len(), |pos| node_idx + 1 + pos);
+                mini_gop_max_layer = nodes[node_idx..end]
+                    .iter()
+                    .map(|n| n.frame.layer)
+                    .max()
+                    .unwrap_or(0);
+            }
             let intra: u64 = node.intra.iter().map(|&c| u64::from(c)).sum();
             let floored = |costs: &[u32]| -> u64 {
                 costs
@@ -182,7 +298,17 @@ pub(crate) fn analyze(
             let octaves_q8 =
                 u64::from(log2_q8(u32::try_from(importance_q8).unwrap_or(u32::MAX))) - (8 << 8);
             let decrease = ((octaves_q8 * QINDEX_PER_IMPORTANCE_OCTAVE + 128) >> 8) as i32;
-            let offset = layer_qindex_offset(decrease, node.frame.layer);
+            let offset = if options.pyramid_qp {
+                pyramid_qindex_offset(
+                    decrease,
+                    mini_gop_max_layer,
+                    node.frame.frame_type,
+                    node.frame.layer,
+                    node.frame.refresh_frame_flags != 0,
+                )
+            } else {
+                layer_qindex_offset(decrease, node.frame.layer)
+            };
             TplFrame {
                 display_index: node.frame.display_index,
                 complexity: floored(if node.frame.frame_type == FrameType::Key {
@@ -210,6 +336,33 @@ fn layer_qindex_offset(decrease: i32, layer: u8) -> i32 {
     let percent = LAYER_DECREASE_PERCENT[usize::from(layer).min(last)];
     -(decrease * percent / 100).min(MAX_TPL_QINDEX_DECREASE)
         + i32::from(layer) * LAYER_QINDEX_OFFSET
+}
+
+fn pyramid_qindex_offset(
+    decrease: i32,
+    mini_gop_max_layer: u8,
+    frame_type: FrameType,
+    layer: u8,
+    is_ref: bool,
+) -> i32 {
+    let max_dec = match mini_gop_max_layer {
+        0..=2 => 10,
+        3 => 20,
+        _ => MAX_PYRAMID_TPL_DECREASE,
+    };
+    if frame_type == FrameType::Key {
+        return -decrease.min(MAX_PYRAMID_TPL_DECREASE);
+    }
+    if layer == 0 {
+        return -decrease.min(max_dec);
+    }
+    let non_ref_offset = if mini_gop_max_layer >= 3 { 2 } else { 0 };
+    if !is_ref {
+        return i32::from(layer) * PYRAMID_LAYER_STEP + non_ref_offset;
+    }
+    let last = PYRAMID_DECREASE_PERCENT.len() - 1;
+    let percent = PYRAMID_DECREASE_PERCENT[usize::from(layer).min(last)];
+    -(decrease * percent / 100).min(max_dec) + i32::from(layer) * PYRAMID_LAYER_STEP
 }
 
 /// The amount each block of `nodes` receives from the later nodes that
@@ -620,5 +773,188 @@ mod tests {
                 sum.wrapping_mul(u64::from(u32::MAX) - 10) / u64::from(u32::MAX)
             ]
         );
+    }
+
+    #[test]
+    fn dpb_refs_ignore_non_ref_frames_and_include_lower_layer_across_gops() {
+        let mut planner =
+            GopPlanner::new(NonZeroU32::new(100).unwrap(), 4).with_reference_layers(1);
+        let plan: Vec<GopFrame> = [1, 4, 4]
+            .into_iter()
+            .flat_map(|len| planner.plan(len).unwrap())
+            .filter_map(|step| match step {
+                GopStep::Code(frame) => Some(frame),
+                GopStep::ShowExisting { .. } => None,
+            })
+            .collect();
+        let mut dpb = DpbRefs::new(None);
+        let mut seen = Vec::new();
+        for f in &plan {
+            seen.push((f.display_index, dpb.next_refs(f)));
+        }
+        let refs_2 = seen.iter().find(|&&(d, _)| d == 2).unwrap().1;
+        assert_eq!(refs_2, [Some(0), None, Some(4), None]);
+        let refs_6 = seen.iter().find(|&&(d, _)| d == 6).unwrap().1;
+        assert_eq!(refs_6, [Some(4), Some(2), Some(8), None]);
+
+        let mut long_planner =
+            GopPlanner::new(NonZeroU32::new(100).unwrap(), 16).with_reference_layers(u8::MAX);
+        let long_plan: Vec<GopFrame> = [1, 16]
+            .into_iter()
+            .flat_map(|len| long_planner.plan(len).unwrap())
+            .filter_map(|step| match step {
+                GopStep::Code(frame) => Some(frame),
+                GopStep::ShowExisting { .. } => None,
+            })
+            .collect();
+        let mut long_dpb = DpbRefs::new(None);
+        let mut refs_11 = [None; 4];
+        for f in &long_plan {
+            let r = long_dpb.next_refs(f);
+            if f.display_index == 11 {
+                refs_11 = r;
+            }
+        }
+        assert_eq!(refs_11[0], Some(10));
+        assert_eq!(refs_11[1], Some(8));
+        assert_eq!(refs_11[2], Some(12));
+    }
+
+    #[test]
+    fn pyramid_qindex_offset_scales_with_mini_gop_depth() {
+        assert_eq!(pyramid_qindex_offset(25, 2, FrameType::Inter, 0, true), -10);
+        assert_eq!(pyramid_qindex_offset(25, 2, FrameType::Inter, 2, false), 4);
+        assert_eq!(pyramid_qindex_offset(25, 3, FrameType::Inter, 0, true), -20);
+        assert_eq!(pyramid_qindex_offset(25, 3, FrameType::Inter, 3, false), 8);
+        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 0, true), -32);
+        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 3, true), 2);
+        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 4, false), 10);
+        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Key, 0, true), -32);
+    }
+
+    #[test]
+    fn analyze_with_dpb_and_pyramid_populates_all_frames_and_orders_layers() {
+        let config = Config::new(64, 64);
+        let mut lookahead = Lookahead::new(&config, config.preset.params(), None);
+        let frames: Vec<_> = (0..17)
+            .map(|index| frame(&config, index, 2 * index as usize, 0))
+            .collect();
+        for (index, f) in (0..).zip(&frames) {
+            lookahead.push(f, index);
+        }
+        let mut planner =
+            GopPlanner::new(NonZeroU32::new(100).unwrap(), 16).with_reference_layers(u8::MAX);
+        let plan: Vec<GopFrame> = [1, 16]
+            .into_iter()
+            .flat_map(|len| planner.plan(len).unwrap())
+            .filter_map(|step| match step {
+                GopStep::Code(frame) => Some(frame),
+                GopStep::ShowExisting { .. } => None,
+            })
+            .collect();
+        let res = analyze_with(
+            &mut lookahead,
+            &plan,
+            None,
+            Some(BlockModel {
+                frames: plan.len(),
+                noise: 0,
+            }),
+            TplOptions {
+                dpb_multi_ref: true,
+                pyramid_qp: true,
+            },
+        );
+        assert_eq!(res.len(), plan.len());
+        assert!(res.iter().all(|f| !f.block_costs.is_empty()));
+        let base_16 = res.iter().find(|f| f.display_index == 16).unwrap();
+        let mid_8 = res.iter().find(|f| f.display_index == 8).unwrap();
+        let leaf_1 = res.iter().find(|f| f.display_index == 1).unwrap();
+        assert!(base_16.qindex_offset < mid_8.qindex_offset);
+        assert!(mid_8.qindex_offset < leaf_1.qindex_offset);
+        assert_eq!(leaf_1.qindex_offset, 10);
+    }
+
+    #[test]
+    fn adapt_ref_layers_expands_refs_only_above_eight_frames() {
+        let mut p16 = GopPlanner::new(NonZeroU32::new(100).unwrap(), 16)
+            .with_reference_layers(1)
+            .with_adapt_ref_layers(true);
+        let _ = p16.plan(1).unwrap();
+        let g16: Vec<GopFrame> = p16
+            .plan(16)
+            .unwrap()
+            .into_iter()
+            .filter_map(|s| match s {
+                GopStep::Code(f) => Some(f),
+                GopStep::ShowExisting { .. } => None,
+            })
+            .collect();
+        let f4 = g16.iter().find(|f| f.display_index == 4).unwrap();
+        assert_ne!(f4.refresh_frame_flags, 0);
+
+        let mut p8 = GopPlanner::new(NonZeroU32::new(100).unwrap(), 8)
+            .with_reference_layers(1)
+            .with_adapt_ref_layers(true);
+        let _ = p8.plan(1).unwrap();
+        let g8: Vec<GopFrame> = p8
+            .plan(8)
+            .unwrap()
+            .into_iter()
+            .filter_map(|s| match s {
+                GopStep::Code(f) => Some(f),
+                GopStep::ShowExisting { .. } => None,
+            })
+            .collect();
+        let f2 = g8.iter().find(|f| f.display_index == 2).unwrap();
+        assert_eq!(f2.refresh_frame_flags, 0);
+    }
+
+    #[test]
+    fn external_anchor_survives_slot_zero_refresh() {
+        let mut planner = GopPlanner::new(NonZeroU32::new(100).unwrap(), 16);
+        let _ = planner.plan(1).unwrap();
+        let _ = planner.plan(16).unwrap();
+        let plan: Vec<GopFrame> = planner
+            .plan(16)
+            .unwrap()
+            .into_iter()
+            .filter_map(|s| match s {
+                GopStep::Code(f) => Some(f),
+                GopStep::ShowExisting { .. } => None,
+            })
+            .collect();
+        let mut dpb = DpbRefs::new(Some(16));
+        let mut refs_24 = [None; 4];
+        for f in &plan {
+            let r = dpb.next_refs(f);
+            if f.display_index == 24 {
+                refs_24 = r;
+            }
+        }
+        assert_eq!(refs_24[0], Some(16));
+        assert_eq!(refs_24[2], Some(32));
+    }
+
+    #[test]
+    fn open_loop_key_keeps_pre_key_refs_for_leading_frames_and_clears_after() {
+        let mut dpb = DpbRefs::new(Some(8));
+        let base = crate::gop::plan(0, NonZeroU32::new(100).unwrap());
+        let frame = |display_index, frame_type, open_loop, layer, refresh_frame_flags| GopFrame {
+            frame_index: display_index,
+            display_index,
+            frame_type,
+            open_loop,
+            layer,
+            refresh_frame_flags,
+            ..base
+        };
+        let _ = dpb.next_refs(&frame(16, FrameType::Key, true, 0, 1));
+        let leading = dpb.next_refs(&frame(12, FrameType::Inter, false, 1, 2));
+        assert_eq!(leading[0], Some(8));
+        assert_eq!(leading[2], Some(16));
+        let post_key = dpb.next_refs(&frame(20, FrameType::Inter, false, 0, 4));
+        assert_eq!(post_key[0], Some(16));
+        assert_eq!(post_key[1], None);
     }
 }
