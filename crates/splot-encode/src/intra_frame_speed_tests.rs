@@ -258,3 +258,361 @@ fn fast_me_subpel_and_pyramid_search_paths() {
     assert_eq!(mv3_h.row, seed_mv.row, "level 3 horizontal probes col only");
     assert_eq!(mv3_h.col % 4, 0);
 }
+
+/// `NoResidual` scales chroma residual estimates with `chroma_lambda_pct` and
+/// subsampling while keeping luma invariant, and replaces every TU's
+/// reconstructed samples on multi-TU `128x128` intra blocks.
+#[test]
+fn estimated_trial_scales_chroma_lambda_and_reconstructs_multi_tu_intra() {
+    use crate::encoder_syntax::IntraModes;
+    use crate::gop::{frame_tools, plan};
+    use crate::mode_decision::TrialCoder;
+    use crate::preset::PresetContext;
+    use crate::tile_writer::LeafChoice;
+
+    for chroma in [
+        PixelFormat::Yuv420,
+        PixelFormat::Yuv422,
+        PixelFormat::Yuv444,
+    ] {
+        let mut cfg = config(128, 128, BitDepth::Eight, 6, 120);
+        cfg.chroma = chroma;
+        let frame = synthetic_frame(&cfg, 9);
+        let coder = IntraFrameCoder::new(&cfg).unwrap();
+        let key_plan = plan(0, cfg.keyint);
+        let tools = frame_tools((&coder.preset, PresetContext::default()), &coder.tiles, 120);
+        let core = key_plan
+            .header(
+                &coder.sequence,
+                &coder.state.references,
+                120,
+                &FrameFilterParams::default(),
+                tools,
+            )
+            .unwrap();
+        let mut writer =
+            KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
+        let root = writer.next_superblock_root().unwrap();
+        assert_eq!(root.dimensions().unwrap(), (128, 128));
+        writer.syntax_mut().begin_superblock(root);
+        let leaf = writer.syntax().leaf(root).unwrap();
+        let start = writer.syntax_mut().snapshot(root).unwrap();
+        let padded = PaddedSource::new(&frame, chroma, 256, 256);
+        let lambda = Lambda::from_qindex(120, cfg.bit_depth).unwrap();
+
+        let mut run = |pct: u8, planes: core::ops::Range<usize>| {
+            let preset = PresetParams {
+                chroma_lambda_pct: pct,
+                ..PRESETS[6]
+            };
+            let mut residual =
+                SourceResidualCoder::new(&padded, 120, cfg.bit_depth, &preset, lambda);
+            writer.syntax_mut().restore(&start).unwrap();
+            let mut trial =
+                TrialCoder::new(writer.syntax_mut(), &mut residual, &preset, lambda, None);
+            trial
+                .estimated_trial(&leaf, LeafChoice::DC, planes)
+                .unwrap()
+        };
+
+        let luma_60 = run(60, 0..1);
+        let luma_100 = run(100, 0..1);
+        let luma_160 = run(160, 0..1);
+        assert_eq!(
+            luma_60, luma_100,
+            "{chroma:?}: luma must ignore chroma_lambda_pct"
+        );
+        assert_eq!(
+            luma_100, luma_160,
+            "{chroma:?}: luma must ignore chroma_lambda_pct"
+        );
+
+        let chroma_60 = run(60, 1..3);
+        let chroma_100 = run(100, 1..3);
+        let chroma_160 = run(160, 1..3);
+        assert!(
+            chroma_60.distortion < chroma_100.distortion
+                && chroma_100.distortion < chroma_160.distortion,
+            "{chroma:?}: expected chroma distortion 60 < 100 < 160, got {}, {}, {}",
+            chroma_60.distortion,
+            chroma_100.distortion,
+            chroma_160.distortion
+        );
+        let all_60 = run(60, 0..3);
+        assert_eq!(all_60.distortion, luma_60.distortion + chroma_60.distortion);
+
+        let blocks = writer
+            .syntax_mut()
+            .plan_leaf(&leaf, IntraModes::DC)
+            .unwrap();
+        let luma_tus = blocks.iter().filter(|tx| tx.plane == 0).count();
+        assert_eq!(
+            luma_tus, 4,
+            "{chroma:?}: 128x128 intra must span 4 64x64 luma TUs"
+        );
+        for tx in &blocks {
+            let (log2_w, log2_h) = crate::encoder_syntax::tx_log2(tx.tx_size).unwrap();
+            let (w, h) = (1usize << log2_w, 1usize << log2_h);
+            let recon = writer.syntax().reconstruction(tx).unwrap();
+            let (source, stride) = padded.at(tx);
+            for (row, src_row) in recon.chunks_exact(w).zip(source.chunks(stride)).take(h) {
+                assert_eq!(
+                    row,
+                    &src_row[..w],
+                    "{chroma:?} plane {} at ({}, {}) was not replaced with source",
+                    tx.plane,
+                    tx.x,
+                    tx.y
+                );
+            }
+        }
+    }
+}
+
+/// `uses_estimate` enables residual estimation for normal lossy presets at `p6..=p10`
+/// and disables it for `p0..=p5`, lossless DPCM, and lossy screen tools.
+#[test]
+fn uses_estimate_gates_lossless_and_screen_tools() {
+    use crate::gop::{frame_tools, plan};
+    use crate::intrabc::BvSearch;
+    use crate::mode_decision::estimate_search::uses_estimate;
+    use crate::preset::PresetContext;
+
+    let setup = |qp: u16, preset_id: u8| {
+        let mut cfg = config(64, 64, BitDepth::Eight, preset_id, qp);
+        cfg.preset_overrides.clear();
+        if qp == 0 {
+            cfg.preset_overrides
+                .push(("lossless_dpcm".to_owned(), "true".to_owned()));
+        }
+        let frame = panning_frame(&cfg, 0);
+        let coder = IntraFrameCoder::new(&cfg).unwrap();
+        let key_plan = plan(0, cfg.keyint);
+        let mut tools = frame_tools(
+            (&coder.preset, PresetContext::default()),
+            &coder.tiles,
+            u32::from(qp),
+        );
+        if qp == 0 {
+            tools.0.tx_mode = splot_core::headers::frame::TxMode::Only4x4;
+        }
+        let core = key_plan
+            .header(
+                &coder.sequence,
+                &coder.state.references,
+                u32::from(qp),
+                &FrameFilterParams::default(),
+                tools,
+            )
+            .unwrap();
+        let writer =
+            KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
+        let padded = PaddedSource::new(&frame, cfg.chroma, 128, 128);
+        (cfg, coder.preset, writer, padded)
+    };
+
+    let (cfg, p6, writer, padded) = setup(100, 6);
+    let lambda = Lambda::from_qindex(100, cfg.bit_depth).unwrap();
+    let mut residual = SourceResidualCoder::new(&padded, 100, cfg.bit_depth, &p6, lambda);
+    assert!(uses_estimate(&p6, writer.syntax(), &residual));
+    assert!(!uses_estimate(&PRESETS[5], writer.syntax(), &residual));
+
+    let mut palette = p6;
+    palette.palette = true;
+    assert!(!uses_estimate(&palette, writer.syntax(), &residual));
+    let mut fsc = p6;
+    fsc.fsc = true;
+    assert!(!uses_estimate(&fsc, writer.syntax(), &residual));
+    let mut idtx = p6;
+    idtx.idtx_intra = true;
+    assert!(!uses_estimate(&idtx, writer.syntax(), &residual));
+
+    let (luma, stride, width, height) = padded.luma();
+    let bv = BvSearch::new(luma, stride, (width, height));
+    residual.intrabc = Some(&bv);
+    assert!(!uses_estimate(&p6, writer.syntax(), &residual));
+
+    let (_, _, lossy_writer, _) = setup(100, 6);
+    let (_, _, lossless_writer, lossless_padded) = setup(0, 6);
+    let lossless_residual = SourceResidualCoder::new(
+        &lossless_padded,
+        0,
+        BitDepth::Eight,
+        &p6,
+        Lambda::from_qindex(1, BitDepth::Eight).unwrap(),
+    );
+    assert!(uses_estimate(
+        &p6,
+        lossy_writer.syntax(),
+        &SourceResidualCoder::new(&padded, 100, BitDepth::Eight, &p6, lambda)
+    ));
+    assert!(!uses_estimate(
+        &p6,
+        lossless_writer.syntax(),
+        &lossless_residual
+    ));
+}
+
+fn drawn_screen_frames(cfg: &Config, count: usize) -> Vec<SourceFrame> {
+    let sizes = cfg.plane_sizes().unwrap();
+    let scale = cfg.bit_depth.max_sample() / 255;
+    (0..count)
+        .map(|f| {
+            let planes = core::array::from_fn(|p| {
+                let Some(&size) = sizes.get(p) else {
+                    return Vec::new();
+                };
+                let (w, h) = (size.width(), size.height());
+                (0..h)
+                    .flat_map(|y| {
+                        (0..w).map(move |x| {
+                            let sx = (x + f * 2) % w;
+                            if p == 0 {
+                                if (sx * 7 + y * 3) % 11 < 3 {
+                                    24 * scale
+                                } else {
+                                    228 * scale
+                                }
+                            } else if sx < w / 2 {
+                                110 * scale
+                            } else {
+                                146 * scale
+                            }
+                        })
+                    })
+                    .collect()
+            });
+            SourceFrame::new(cfg, f as u64, planes).unwrap()
+        })
+        .collect()
+}
+
+/// Screen content at `p6` gates off residual estimation (matching
+/// `estimate_residual=false` byte-identically), decodes to encoder recon with
+/// all loop filters and inter frames, and emits identical bytes on 1, 2, and 8
+/// threads. Likewise `p6` with `chroma_lambda_pct=60` decodes and is deterministic
+/// across 4:2:0 (8/10-bit), 4:2:2, and 4:4:4.
+#[test]
+fn p6_screen_and_chroma_lambda_decode_and_are_thread_deterministic() {
+    use crate::test_support::{encode_base_layer, encode_units, moving_frames};
+
+    for (chroma, label) in [
+        (PixelFormat::Yuv420, "screen_420"),
+        (PixelFormat::Yuv444, "screen_444"),
+    ] {
+        let mut cfg = Config::new(136, 72);
+        cfg.preset = Preset::new(6).unwrap();
+        cfg.chroma = chroma;
+        cfg.rate_control = RateControlMode::ConstantQp { qp: 120 };
+        cfg.preset_overrides = vec![
+            ("mini_gop_size".to_owned(), "4".to_owned()),
+            ("bitrate_mini_gop_size".to_owned(), "4".to_owned()),
+        ];
+        let frames = drawn_screen_frames(&cfg, 5);
+        let (units_1t, recons) = encode_base_layer(&cfg, frames.clone());
+        let stream_1t = units_1t.concat();
+        assert_same_samples(&decode(&stream_1t), &recons.concat(), label);
+
+        let mut no_est = cfg.clone();
+        no_est
+            .preset_overrides
+            .push(("estimate_residual".to_owned(), "false".to_owned()));
+        let stream_no_est = encode_units(&no_est, frames.clone()).concat();
+        assert_eq!(
+            stream_1t, stream_no_est,
+            "{label}: screen tools must bypass estimate_residual"
+        );
+
+        for threads in [2, 8] {
+            let mut cfg_nt = cfg.clone();
+            cfg_nt.threads = splot_parallel::ThreadCount::from(threads);
+            assert_eq!(
+                encode_units(&cfg_nt, frames.clone()).concat(),
+                stream_1t,
+                "{label}: 1T vs {threads}T mismatch"
+            );
+        }
+    }
+
+    for (chroma, bit_depth, label) in [
+        (PixelFormat::Yuv420, BitDepth::Eight, "420_8b"),
+        (PixelFormat::Yuv420, BitDepth::Ten, "420_10b"),
+        (PixelFormat::Yuv422, BitDepth::Eight, "422_8b"),
+        (PixelFormat::Yuv444, BitDepth::Eight, "444_8b"),
+    ] {
+        let mut cfg = Config::new(136, 72);
+        cfg.preset = Preset::new(6).unwrap();
+        cfg.chroma = chroma;
+        cfg.bit_depth = bit_depth;
+        cfg.rate_control = RateControlMode::ConstantQp { qp: 120 };
+        cfg.preset_overrides = vec![
+            ("mini_gop_size".to_owned(), "4".to_owned()),
+            ("bitrate_mini_gop_size".to_owned(), "4".to_owned()),
+            ("chroma_lambda_pct".to_owned(), "60".to_owned()),
+            ("cctx".to_owned(), "true".to_owned()),
+        ];
+        let frames = moving_frames(&cfg, 5);
+        let (units_1t, recons) = encode_base_layer(&cfg, frames.clone());
+        let stream_1t = units_1t.concat();
+        assert_same_samples(&decode(&stream_1t), &recons.concat(), label);
+        for threads in [2, 8] {
+            let mut cfg_nt = cfg.clone();
+            cfg_nt.threads = splot_parallel::ThreadCount::from(threads);
+            assert_eq!(
+                encode_units(&cfg_nt, frames.clone()).concat(),
+                stream_1t,
+                "p6 chroma_lambda_pct=60 {label}: 1T vs {threads}T mismatch"
+            );
+        }
+    }
+}
+
+/// AVM decodes `p6` `chroma_lambda_pct=60` and `p6` screen-content streams
+/// identically to `splot decode`.
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_p6_chroma_lambda_and_screen_like_splot() {
+    use crate::test_support::{encode_units, moving_frames};
+
+    let Some(avmdec) = avm_decoder() else {
+        return;
+    };
+    for (chroma, bit_depth, label) in [
+        (PixelFormat::Yuv420, BitDepth::Eight, "p6_cl60_420_8b"),
+        (PixelFormat::Yuv420, BitDepth::Ten, "p6_cl60_420_10b"),
+        (PixelFormat::Yuv444, BitDepth::Eight, "p6_cl60_444_8b"),
+    ] {
+        let mut cfg = Config::new(136, 72);
+        cfg.preset = Preset::new(6).unwrap();
+        cfg.chroma = chroma;
+        cfg.bit_depth = bit_depth;
+        cfg.rate_control = RateControlMode::ConstantQp { qp: 120 };
+        cfg.preset_overrides = vec![
+            ("mini_gop_size".to_owned(), "4".to_owned()),
+            ("bitrate_mini_gop_size".to_owned(), "4".to_owned()),
+            ("chroma_lambda_pct".to_owned(), "60".to_owned()),
+            ("cctx".to_owned(), "true".to_owned()),
+        ];
+        let frames = moving_frames(&cfg, 5);
+        let units = encode_units(&cfg, frames);
+        let avm = avm_decode(&avmdec, &units, (136, 72), bit_depth, label);
+        assert_same_samples(&avm, &decode(&units.concat()), label);
+    }
+    for (chroma, label) in [
+        (PixelFormat::Yuv420, "p6_screen_420"),
+        (PixelFormat::Yuv444, "p6_screen_444"),
+    ] {
+        let mut cfg = Config::new(136, 72);
+        cfg.preset = Preset::new(6).unwrap();
+        cfg.chroma = chroma;
+        cfg.rate_control = RateControlMode::ConstantQp { qp: 120 };
+        cfg.preset_overrides = vec![
+            ("mini_gop_size".to_owned(), "4".to_owned()),
+            ("bitrate_mini_gop_size".to_owned(), "4".to_owned()),
+        ];
+        let frames = drawn_screen_frames(&cfg, 5);
+        let units = encode_units(&cfg, frames);
+        let avm = avm_decode(&avmdec, &units, (136, 72), BitDepth::Eight, label);
+        assert_same_samples(&avm, &decode(&units.concat()), label);
+    }
+}

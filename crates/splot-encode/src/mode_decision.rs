@@ -2014,8 +2014,7 @@ pub(crate) fn two_pass_partition(
     let mut memo = core::mem::take(&mut scratch.memo);
     let mut trial = TrialCoder::with_scratch(syntax, coder, preset, lambda, motion, scratch);
     trial.reference_intra = reference_intra;
-    trial.estimate =
-        preset.estimate_residual.at(trial.coder.context) && !trial.syntax.dpcm_allowed();
+    trial.estimate = estimate_search::uses_estimate(preset, trial.syntax, trial.coder);
     let result =
         search_guided_with_memo(&mut trial, root, preset, lambda, levels.as_ref(), &mut memo);
     let mut scratch = trial.into_scratch();
@@ -2476,7 +2475,7 @@ pub(crate) use compound_search::{
     COMPOUND_DEDUP_REPLACED, SAME_REF_PARTNER_STATS, TYPED_DROPPED, TYPED_REFINED, TYPED_UNITS,
 };
 #[path = "estimate_search.rs"]
-mod estimate_search;
+pub(crate) mod estimate_search;
 #[path = "interintra_search.rs"]
 mod interintra_search;
 #[path = "tip_search.rs"]

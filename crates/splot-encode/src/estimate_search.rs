@@ -24,6 +24,7 @@ pub(super) const GATE_MODES: [IntraMode; 5] = [
 struct NoResidual<'a, 'b> {
     coder: &'a mut SourceResidualCoder<'b>,
     lambda: Lambda,
+    chroma_lambda: Lambda,
     planes: Range<usize>,
     distortion: u64,
     /// Whether the coded cost of a block is the lower one.
@@ -41,7 +42,12 @@ impl ResidualCoder for NoResidual<'_, '_> {
         if self.planes.contains(&tx.plane) {
             let skipped = self.coder.source.sse(tx, prediction)?;
             let satd = self.coder.source.satd(tx, prediction)?;
-            let coded = self.lambda.residual_estimate(satd, size);
+            let lambda = if tx.plane == 0 {
+                self.lambda
+            } else {
+                self.chroma_lambda
+            };
+            let coded = lambda.residual_estimate(satd, size);
             self.coded |= coded < skipped;
             self.distortion += coded.min(skipped);
         }
@@ -71,9 +77,26 @@ impl ResidualCoder for NoResidual<'_, '_> {
     }
 }
 
+/// Whether `two_pass_partition` estimates residual costs instead of coding
+/// residuals during search: disabled in lossless mode and when lossy screen
+/// content tools (`palette`, `fsc`, `idtx_intra`, `intrabc`) are active.
+pub(crate) fn uses_estimate(
+    preset: &PresetParams,
+    syntax: &IntraTileSyntax,
+    coder: &SourceResidualCoder<'_>,
+) -> bool {
+    preset.estimate_residual.at(coder.context)
+        && !syntax.dpcm_allowed()
+        && !preset.palette
+        && !preset.fsc
+        && !preset.idtx_intra
+        && coder.intrabc.is_none()
+        && !syntax.intrabc_local_area()
+}
+
 impl TrialCoder<'_, '_> {
     /// [`Self::trial`] with the costs of [`NoResidual`].
-    pub(super) fn estimated_trial(
+    pub(crate) fn estimated_trial(
         &mut self,
         leaf: &LeafBlock,
         choice: LeafChoice,
@@ -81,9 +104,13 @@ impl TrialCoder<'_, '_> {
     ) -> Result<RdCost> {
         let mut sink = RateSink::adapting();
         let mut walk = Walk::trial(self.syntax, &mut sink);
+        let (sx, sy) = self.coder.source.subsampling();
         let mut coder = NoResidual {
             coder: &mut *self.coder,
             lambda: self.lambda,
+            chroma_lambda: self
+                .lambda
+                .for_chroma(self.preset.chroma_lambda_pct, sx, sy),
             planes: planes.clone(),
             distortion: 0,
             coded: false,
