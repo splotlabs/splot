@@ -25,6 +25,7 @@ struct NoResidual<'a, 'b> {
     coder: &'a mut SourceResidualCoder<'b>,
     lambda: Lambda,
     chroma_lambda: Lambda,
+    psy_rd: u8,
     planes: Range<usize>,
     distortion: u64,
     /// Whether the coded cost of a block is the lower one.
@@ -40,7 +41,7 @@ impl ResidualCoder for NoResidual<'_, '_> {
     ) -> core::result::Result<TransformDecision, TileWriterError> {
         let size = tx_log2(tx.tx_size)?;
         if self.planes.contains(&tx.plane) {
-            let skipped = self.coder.source.sse(tx, prediction)?;
+            let mut skipped = self.coder.source.sse(tx, prediction)?;
             let satd = self.coder.source.satd(tx, prediction)?;
             let lambda = if tx.plane == 0 {
                 self.lambda
@@ -48,6 +49,9 @@ impl ResidualCoder for NoResidual<'_, '_> {
                 self.chroma_lambda
             };
             let coded = lambda.residual_estimate(satd, size);
+            if self.psy_rd > 0 && tx.plane == 0 {
+                skipped += self.coder.source.ac_loss(tx, prediction, self.psy_rd)?;
+            }
             self.coded |= coded < skipped;
             self.distortion += coded.min(skipped);
         }
@@ -111,6 +115,7 @@ impl TrialCoder<'_, '_> {
             chroma_lambda: self
                 .lambda
                 .for_chroma(self.preset.chroma_lambda_pct, sx, sy),
+            psy_rd: self.preset.psy_rd,
             planes: planes.clone(),
             distortion: 0,
             coded: false,

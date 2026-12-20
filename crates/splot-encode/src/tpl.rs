@@ -37,7 +37,7 @@ pub(crate) const LAYER_QINDEX_OFFSET: i32 = 2;
 /// GOP layer (key and base frames first); deeper layers keep the last.
 const LAYER_DECREASE_PERCENT: [i32; 4] = [100, 50, 25, 0];
 const PYRAMID_DECREASE_PERCENT: [i32; 6] = [100, 50, 25, 12, 6, 0];
-const PYRAMID_LAYER_STEP: i32 = 2;
+const PYRAMID_LAYER_STEP: i32 = 3;
 /// The smallest complexity a block adds: even a perfect prediction costs
 /// mode and vector bits.
 const MIN_BLOCK_COMPLEXITY: u32 = 128;
@@ -346,8 +346,8 @@ fn pyramid_qindex_offset(
     is_ref: bool,
 ) -> i32 {
     let max_dec = match mini_gop_max_layer {
-        0..=2 => 10,
-        3 => 20,
+        0..=2 => 16,
+        3 => 28,
         _ => MAX_PYRAMID_TPL_DECREASE,
     };
     if frame_type == FrameType::Key {
@@ -356,13 +356,14 @@ fn pyramid_qindex_offset(
     if layer == 0 {
         return -decrease.min(max_dec);
     }
-    let non_ref_offset = if mini_gop_max_layer >= 3 { 2 } else { 0 };
+    let layer_offset =
+        i32::from(layer).min(2) * PYRAMID_LAYER_STEP + i32::from(layer.saturating_sub(2));
     if !is_ref {
-        return i32::from(layer) * PYRAMID_LAYER_STEP + non_ref_offset;
+        return layer_offset;
     }
     let last = PYRAMID_DECREASE_PERCENT.len() - 1;
     let percent = PYRAMID_DECREASE_PERCENT[usize::from(layer).min(last)];
-    -(decrease * percent / 100).min(max_dec) + i32::from(layer) * PYRAMID_LAYER_STEP
+    -(decrease * percent / 100).min(max_dec) + layer_offset
 }
 
 /// The amount each block of `nodes` receives from the later nodes that
@@ -463,7 +464,9 @@ pub(crate) fn superblock_quant(
         let (intra, received) = costs.iter().fold((0, 0), |(i, r), &(intra, received)| {
             (i + u64::from(intra), r + received)
         });
-        log2_importance(intra, received)
+        let max_log2 = (8 << 8)
+            + i64::from(MAX_TPL_QINDEX_DECREASE) * 256 / QINDEX_PER_IMPORTANCE_OCTAVE as i64;
+        log2_importance(intra, received).min(max_log2)
     };
     logs.iter()
         .map(|log| {
@@ -499,16 +502,17 @@ pub(crate) const fn activity_segment(log2: i32) -> u8 {
 }
 
 /// The luma side of an SSIM variance block.
-const SSIM_BLOCK: usize = 16;
+const SSIM_BLOCK: usize = 8;
+/// Cap `2 * variance` in Q4 at `2 * 192 * 16` so sharp edges/text do not pull
+/// the frame mean upward and over-penalize high-contrast blocks.
+const MAX_SSIM_TWICE_VAR_Q4: u64 = 2 * 192 * 16;
 
 /// The lambda move in Q8 octaves of each superblock of a `(sb_cols,
 /// sb_rows)` grid of `sb_luma` samples for SSIM: SSIM weighs the error of a
-/// block by `1 / (2 * variance + C2)`, so a 16x16 block takes the lambda
-/// `log2(2 * variance + C2)` (8-bit variance, `C2 = (0.03 * 255)^2 = 58.5`,
-/// both in Q4), less
-/// its mean over the frame; a superblock takes `strength` percent of the
-/// mean of its blocks.
-/// Blocks that cross the frame edge count as the frame mean.
+/// block by `1 / (2 * variance + C2)`, so each 8x8 subblock takes
+/// `log2(2 * min(variance, 192) + C2)` (8-bit variance, `C2 = 58.5`, in Q4).
+/// Each superblock aggregates its subblocks using a 1:2:1 blend of 0-based
+/// octiles 2, 3, and 4, centered around the frame mean and scaled by `strength`.
 pub(crate) fn ssim_lambda_log2(
     luma: &[u16],
     (width, height): (usize, usize),
@@ -532,26 +536,46 @@ pub(crate) fn ssim_lambda_log2(
             let block = luma.get(at..).unwrap_or_default();
             let sum = u64::from(kernels().sad(block, width, &ZERO, SSIM_BLOCK, dims));
             let squares = kernels().sse(block, width, &ZERO, SSIM_BLOCK, dims);
-            let variance_q4 = ((squares * n - sum * sum) * 32 / (n * n)) >> shift;
+            let twice_var_q4 =
+                (((squares * n - sum * sum) * 32 / (n * n)) >> shift).min(MAX_SSIM_TWICE_VAR_Q4);
             i64::from(log2_q8(
-                u32::try_from(variance_q4 + 936).unwrap_or(u32::MAX),
+                u32::try_from(twice_var_q4 + 936).unwrap_or(u32::MAX),
             ))
         })
         .collect();
     if logs.is_empty() {
         return vec![0; sb_cols * sb_rows];
     }
-    let mean = logs.iter().sum::<i64>() / logs.len() as i64;
-    let per_sb = sb_luma / SSIM_BLOCK;
-    (0..sb_rows * sb_cols)
+    let per_sb = (sb_luma / SSIM_BLOCK).max(1);
+    let mut sb_vals = Vec::with_capacity(per_sb * per_sb);
+    let sb_scores: Vec<Option<i64>> = (0..sb_rows * sb_cols)
         .map(|index| {
             let (row, col) = (index / sb_cols * per_sb, index % sb_cols * per_sb);
-            let sum: i64 = (row..(row + per_sb).min(rows))
-                .flat_map(|r| (col..(col + per_sb).min(cols)).map(move |c| r * cols + c))
-                .map(|i| logs[i] - mean)
-                .sum();
-            (sum / (per_sb * per_sb) as i64 * i64::from(strength) / 100) as i32
+            sb_vals.clear();
+            for r in row..(row + per_sb).min(rows) {
+                for c in col..(col + per_sb).min(cols) {
+                    sb_vals.push(logs[r * cols + c]);
+                }
+            }
+            if sb_vals.is_empty() {
+                return None;
+            }
+            sb_vals.sort_unstable();
+            let len = sb_vals.len();
+            let o2 = sb_vals[len / 4];
+            let o3 = sb_vals[len * 3 / 8];
+            let o4 = sb_vals[(len / 2).min(len - 1)];
+            Some((o2 + 2 * o3 + o4) / 4)
         })
+        .collect();
+    let (sum, count) = sb_scores
+        .iter()
+        .flatten()
+        .fold((0i64, 0i64), |(sum, count), &v| (sum + v, count + 1));
+    let mean = if count == 0 { 0 } else { sum / count };
+    sb_scores
+        .into_iter()
+        .map(|score| score.map_or(0, |v| ((v - mean) * i64::from(strength) / 100) as i32))
         .collect()
 }
 
@@ -822,13 +846,13 @@ mod tests {
 
     #[test]
     fn pyramid_qindex_offset_scales_with_mini_gop_depth() {
-        assert_eq!(pyramid_qindex_offset(25, 2, FrameType::Inter, 0, true), -10);
-        assert_eq!(pyramid_qindex_offset(25, 2, FrameType::Inter, 2, false), 4);
-        assert_eq!(pyramid_qindex_offset(25, 3, FrameType::Inter, 0, true), -20);
-        assert_eq!(pyramid_qindex_offset(25, 3, FrameType::Inter, 3, false), 8);
+        assert_eq!(pyramid_qindex_offset(25, 2, FrameType::Inter, 0, true), -16);
+        assert_eq!(pyramid_qindex_offset(25, 2, FrameType::Inter, 2, false), 6);
+        assert_eq!(pyramid_qindex_offset(25, 3, FrameType::Inter, 0, true), -25);
+        assert_eq!(pyramid_qindex_offset(25, 3, FrameType::Inter, 3, false), 7);
         assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 0, true), -32);
-        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 3, true), 2);
-        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 4, false), 10);
+        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 3, true), 3);
+        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 4, false), 8);
         assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Key, 0, true), -32);
     }
 
@@ -872,7 +896,7 @@ mod tests {
         let leaf_1 = res.iter().find(|f| f.display_index == 1).unwrap();
         assert!(base_16.qindex_offset < mid_8.qindex_offset);
         assert!(mid_8.qindex_offset < leaf_1.qindex_offset);
-        assert_eq!(leaf_1.qindex_offset, 10);
+        assert_eq!(leaf_1.qindex_offset, 8);
     }
 
     #[test]
@@ -956,5 +980,26 @@ mod tests {
         let post_key = dpb.next_refs(&frame(20, FrameType::Inter, false, 0, 4));
         assert_eq!(post_key[0], Some(16));
         assert_eq!(post_key[1], None);
+    }
+
+    #[test]
+    fn superblock_quant_clamps_uncentred_frame_baseline() {
+        let costs = [(10, 6400_u64), (10, 6400), (10, 0), (10, 0)];
+        let moves = superblock_quant(&costs, (2, 2, 16), (2, 2, 16), (50, false));
+        assert!(moves[0].0 < 0);
+        assert_eq!(moves[2], (16, 341));
+    }
+
+    #[test]
+    fn ssim_lambda_handles_partial_edge_superblocks() {
+        let (w, h) = (160, 90);
+        let luma: Vec<u16> = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                if (x / 4 + y / 4) % 2 == 0 { 160 } else { 96 }
+            })
+            .collect();
+        let moves = ssim_lambda_log2(&luma, (w, h), BitDepth::Eight, (2, 1, 128), 45);
+        assert_eq!(moves, vec![0, 0]);
     }
 }
