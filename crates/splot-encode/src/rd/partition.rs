@@ -65,6 +65,11 @@ pub(crate) trait PartitionSearch {
     fn replays(&self, _tree: &PartitionTree) -> bool {
         true
     }
+    /// Preferred binary split (`Horz` or `Vert`) for a square screen node when
+    /// directional row/column variance clearly favors one axis.
+    fn preferred_nsq(&self, _node: Self::Node) -> Option<Partition> {
+        None
+    }
     /// The rate of the partition symbols that select `partition` at `node`.
     fn partition_rate(
         &mut self,
@@ -501,9 +506,10 @@ fn search<S: PartitionSearch>(
     }
     let mut candidates = candidates(coder, node, preset, extended)?;
     let fast_part = preset.fast_partition.at(coder.context());
+    let screen = crate::mode_decision::md_cache::screen_tools_enabled(preset);
     if let Some(levels) = levels {
         let direct = fast_part >= 2
-            && filter_fast_candidates(coder, node, levels, fast_part, &mut candidates)?;
+            && filter_fast_candidates(coder, node, levels, fast_part, screen, &mut candidates)?;
         if !direct {
             let (origin, size) = (coder.origin(node), coder.block_log2(node)?);
             let mut allowed_mask = 0u32;
@@ -600,7 +606,6 @@ fn search<S: PartitionSearch>(
             leaf = Some(choice);
             cost.rate += rate;
             let (w, h) = coder.block_log2(node)?;
-            let screen = preset.palette || preset.fsc || preset.idtx_intra || preset.intrabc;
             let exact_zero_leaf = preset.full_trials == 0
                 && (breakout > 0 || screen)
                 && !coder.leaf_coded()
@@ -928,10 +933,29 @@ fn filter_fast_candidates<S: PartitionSearch>(
     node: S::Node,
     levels: &Levels,
     fast_part: u8,
+    screen: bool,
     candidates: &mut Candidates<S::Node>,
 ) -> Result<bool, S::Error> {
+    if candidates.len() <= 1 {
+        return Ok(false);
+    }
     let (w, h) = coder.block_log2(node)?;
     let split = quadtree_split(candidates, (w, h));
+    if screen && fast_part <= 2 {
+        let split = split.or_else(|| {
+            [Partition::Split, Partition::Horz, Partition::Vert]
+                .into_iter()
+                .find(|&p| candidates.iter().any(|&(c, _)| c == p))
+        });
+        let nsq = coder.preferred_nsq(node);
+        if candidates
+            .iter()
+            .any(|&(p, _)| p == Partition::None || Some(p) == split || Some(p) == nsq)
+        {
+            candidates.retain(|&(p, _)| p == Partition::None || Some(p) == split || Some(p) == nsq);
+        }
+        return Ok(false);
+    }
     if w != h {
         if let Some(split_kind) = split {
             candidates.retain(|&(p, _)| p == split_kind);

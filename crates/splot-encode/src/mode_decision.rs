@@ -1842,6 +1842,57 @@ impl PartitionSearch for TrialCoder<'_, '_> {
         replays
     }
 
+    fn preferred_nsq(&self, node: PartitionNode) -> Option<Partition> {
+        if node.is_chroma_part() {
+            return None;
+        }
+        let (w, h) = self.block_log2(node).ok()?;
+        if w.max(h) > 6 || w.min(h) < 3 || w.abs_diff(h) > 2 {
+            return None;
+        }
+        let (x, y) = self.origin(node);
+        let (sx, sy) = (1usize << w, 1usize << h);
+        let (luma, stride, width, height) = self.coder.source.luma();
+        if x + sx > width || y + sy > height {
+            return None;
+        }
+        let mut row_sums = [0u32; 64];
+        let mut col_sums = [0u32; 64];
+        let mut total = 0u64;
+        for (r, rsum_slot) in row_sums[..sy].iter_mut().enumerate() {
+            let row = &luma[(y + r) * stride + x..(y + r) * stride + x + sx];
+            let mut rsum = 0u32;
+            for (c, &v) in row.iter().enumerate() {
+                let vu = u32::from(v);
+                rsum += vu;
+                col_sums[c] += vu;
+            }
+            *rsum_slot = rsum;
+            total += u64::from(rsum);
+        }
+        let (nx, ny) = (sx as u64, sy as u64);
+        let row_sq: u64 = row_sums[..sy]
+            .iter()
+            .map(|&s| u64::from(s) * u64::from(s))
+            .sum();
+        let col_sq: u64 = col_sums[..sx]
+            .iter()
+            .map(|&s| u64::from(s) * u64::from(s))
+            .sum();
+        let total_sq = total * total;
+        let r_var = (ny * row_sq).saturating_sub(total_sq);
+        let c_var = (nx * col_sq).saturating_sub(total_sq);
+        let area = nx * ny;
+        let min_var = area * area * 4;
+        if r_var > c_var.saturating_mul(2) && r_var > min_var {
+            Some(Partition::Horz)
+        } else if c_var > r_var.saturating_mul(2) && c_var > min_var {
+            Some(Partition::Vert)
+        } else {
+            None
+        }
+    }
+
     type Node = PartitionNode;
     type Saved = SyntaxSnapshot;
     type Error = TileWriterError;
@@ -2316,6 +2367,6 @@ mod tip_search;
 #[cfg(test)]
 pub(crate) use tip_search::TIP_NEWMV_ON_NEAR;
 #[path = "md_cache.rs"]
-mod md_cache;
+pub(crate) mod md_cache;
 #[path = "md_intra.rs"]
 mod md_intra;
