@@ -49,6 +49,13 @@ pub(super) enum Sink<'a> {
         stride: usize,
         max: u16,
     },
+    AverageWideNarrow {
+        pred0: &'a [i16],
+        forward: i32,
+        output: &'a mut [u16],
+        stride: usize,
+        max: u16,
+    },
 }
 
 #[cfg(test)]
@@ -88,12 +95,15 @@ impl Sink<'_> {
                 stride,
                 ..
             } => (output.len(), *stride, pred0.len() >= w * h),
-            Self::AverageWide {
-                pred0,
-                output,
-                stride,
-                ..
-            } => (output.len(), *stride, pred0.len() >= w * h),
+            Self::AverageWide { output, stride, .. }
+            | Self::AverageWideNarrow { output, stride, .. } => {
+                let pred_len = match self {
+                    Self::AverageWide { pred0, .. } => pred0.len(),
+                    Self::AverageWideNarrow { pred0, .. } => pred0.len(),
+                    _ => 0,
+                };
+                (output.len(), *stride, pred_len >= w * h)
+            }
         };
         pred_ok && out_len >= (h - 1) * stride + w
     }
@@ -996,8 +1006,10 @@ pub(super) fn two_pass<T: Sample, O: ReconSample>(
     stride: usize,
 ) -> bool {
     let (w, h) = (blocks[0].w, blocks[0].h);
-    if T::u8_slice(blocks[0].source).is_some()
-        && let Some(output) = O::u8_slice_mut(&mut *output)
+    if (T::u8_slice(blocks[0].source).is_some() && O::u8_slice_mut(&mut *output).is_some())
+        || (T::u16_slice(blocks[0].source).is_some()
+            && O::u16_slice_mut(&mut *output).is_some()
+            && max <= 1023)
     {
         return with_compound_pred0_narrow(w * h, |pred0| {
             kernels(
@@ -1009,11 +1021,23 @@ pub(super) fn two_pass<T: Sample, O: ReconSample>(
                 },
                 None,
             );
-            let mut sink = Sink::AverageNarrow {
-                pred0,
-                forward,
-                output,
-                stride,
+            let mut sink = if let Some(output) = O::u8_slice_mut(&mut *output) {
+                Sink::AverageNarrow {
+                    pred0,
+                    forward,
+                    output,
+                    stride,
+                }
+            } else if let Some(output) = O::u16_slice_mut(output) {
+                Sink::AverageWideNarrow {
+                    pred0,
+                    forward,
+                    output,
+                    stride,
+                    max,
+                }
+            } else {
+                return false;
             };
             kernels(backend, blocks[1], &mut sink, None);
             true

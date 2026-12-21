@@ -45,7 +45,8 @@ macro_rules! with_byte_sink {
             Sink::PutWide { .. }
             | Sink::Prep { .. }
             | Sink::Average { .. }
-            | Sink::AverageWide { .. } => {}
+            | Sink::AverageWide { .. }
+            | Sink::AverageWideNarrow { .. } => {}
         }
     }};
 }

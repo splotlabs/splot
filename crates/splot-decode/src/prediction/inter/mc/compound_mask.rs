@@ -7,9 +7,9 @@ use splot_core::simd::SimdBackend;
 use splot_core::span::ByteOffset;
 use splot_recon::{
     BitDepth, CurrentFrameSurface, PlaneId, PlaneRect, ReconError, ReconSample,
-    blend_diff_weighted_u8_with, blend_diff_weighted_wide_with, blend_mask_strided_u8_with,
-    blend_mask_strided_wide_with, subpel_predict_block_compound_intermediate_into_with,
-    wedge_mask_into_with, wedge_mask_strided,
+    blend_diff_weighted_i16_with, blend_diff_weighted_u8_with, blend_diff_weighted_wide_with,
+    blend_mask_strided_i16_with, blend_mask_strided_u8_with, blend_mask_strided_wide_with,
+    subpel_predict_block_compound_intermediate_into_with, wedge_mask_into_with, wedge_mask_strided,
 };
 
 use super::super::mv_scaling::PlaneScaling;
@@ -22,7 +22,7 @@ use crate::Result;
 
 mc_structs! {
     #[derive(Debug, Default)]
-    pub(super) struct Scratch { preds: [Vec<i16>; 2], wide: [Vec<i32>; 2], pub(super) mask: Vec<u8> }
+    pub(super) struct Scratch { pub(super) preds: [Vec<i16>; 2], wide: [Vec<i32>; 2], pub(super) mask: Vec<u8> }
     pub(super) struct PlaneLayout {
         pub(super) plane: PlaneId, pub(super) size: (usize, usize), pub(super) sub: (u32, u32),
         pub(super) chroma_sub: (u32, u32), pub(super) scalings: [PlaneScaling; 2], pub(super) frame: (usize, usize),
@@ -67,7 +67,8 @@ mc_fns! {
 
     fn predict_planes[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, offset: ByteOffset, mc: &mut McScratch) -> Result<()> => {
         let (info, bit_depth) = (sink.info(), sink.info().bit_depth());
-        let narrow = T::u8_slice(&[]).is_some() && bit_depth == BitDepth::Eight;
+        let narrow = (T::u8_slice(&[]).is_some() && bit_depth == BitDepth::Eight)
+            || (T::u16_slice(&[]).is_some() && bit_depth == BitDepth::Ten);
         let (storage, planes) = (info.storage_luma_size(), mc_planes(info.pixel_format()));
         let (scratch, samples, compound) = (&mut mc.mask, &mut mc.samples, &mut mc.compound_predictions[0]);
         for (plane, sx, sy) in planes {
@@ -87,7 +88,8 @@ mc_fns! {
                 && compound_average_weights_are_uniform(implicit_mask, cwp_weight, w, h, tr.plane.scalings, tr.plane.scalings, layout.frame)
             {
                 write_plane_with_samples(backend, sink, plane, target, samples, |out, stride| {
-                    Ok(predict_compound_average_into(backend, tr.plane.views, &tr.params, cwp_weight, Pred0Scratch::Vec(compound), None, out, stride)?)
+                    let pred0 = if narrow { Pred0Scratch::Narrow(&mut scratch.preds[0]) } else { Pred0Scratch::Vec(compound) };
+                    Ok(predict_compound_average_into(backend, tr.plane.views, &tr.params, cwp_weight, pred0, None, out, stride)?)
                 })?;
                 continue;
             }
@@ -118,9 +120,9 @@ mc_fns! {
                 let cm = has_chroma.then(|| { let sub @ (cx, cy) = layout.chroma_sub; let cw = w >> cx; (grown(mask, cw * (h >> cy)), cw, sub) });
                 match (preds, output) {
                     (Preds::Narrow(p), BlendOut::U8(o)) => blend_diff_weighted_u8_with(backend, o, stride, p, (w, h), inverse, cm),
+                    (Preds::Narrow(p), BlendOut::U16(o)) => blend_diff_weighted_i16_with(backend, o, stride, p, (w, h), (inverse, bit_depth), cm),
                     (Preds::Wide(p), BlendOut::U8(o)) => blend_diff_weighted_wide_with(backend, o, stride, p, (w, h), (inverse, bit_depth), cm),
                     (Preds::Wide(p), BlendOut::U16(o)) => blend_diff_weighted_wide_with(backend, o, stride, p, (w, h), (inverse, bit_depth), cm),
-                    (Preds::Narrow(_), BlendOut::U16(_)) => return Err(unsupported(sample_type, bit_depth)),
                 }
                 return Ok(());
             }
@@ -136,9 +138,9 @@ mc_fns! {
         };
         match (preds, output) {
             (Preds::Narrow(p), BlendOut::U8(o)) => blend_mask_strided_u8_with(backend, o, stride, p, strided_mask, (w, h)),
+            (Preds::Narrow(p), BlendOut::U16(o)) => blend_mask_strided_i16_with(backend, o, stride, p, strided_mask, (w, h), bit_depth),
             (Preds::Wide(p), BlendOut::U8(o)) => blend_mask_strided_wide_with(backend, o, stride, p, strided_mask, (w, h), bit_depth),
             (Preds::Wide(p), BlendOut::U16(o)) => blend_mask_strided_wide_with(backend, o, stride, p, strided_mask, (w, h), bit_depth),
-            (Preds::Narrow(_), BlendOut::U16(_)) => return Err(unsupported(sample_type, bit_depth)),
         }
         Ok(())
     };
