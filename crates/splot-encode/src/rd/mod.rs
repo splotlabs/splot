@@ -207,7 +207,6 @@ impl Lambda {
     }
 
     /// Scales `scale_q16` by `pct` percent (`100` returns `self` unchanged).
-    #[allow(dead_code)]
     #[must_use]
     pub(crate) const fn with_scale_pct(self, pct: u16) -> Self {
         if pct == 100 {

@@ -41,6 +41,7 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.rdoq <= slow.rdoq);
         assert!(fast.rdoq_every_type <= slow.rdoq_every_type);
         assert!(fast.chroma_lambda_pct >= slow.chroma_lambda_pct);
+        assert!(fast.lambda_pct >= slow.lambda_pct);
         assert!(fast.parity_hiding <= slow.parity_hiding);
         assert!(at_most(&fast.tcq, &slow.tcq));
         assert!(fast.tcq_search_trellis <= slow.tcq_search_trellis);
@@ -199,8 +200,10 @@ fn inter_ist_and_ddt_placement() {
 /// in p1..p10 (see `ENC-MV-CODING`).
 #[test]
 fn mvd_tools_placement() {
-    assert_eq!(PRESETS[0].mvd_tools, [false, true, true]);
-    for params in &PRESETS[1..] {
+    for params in &PRESETS[..=1] {
+        assert_eq!(params.mvd_tools, [false, true, true]);
+    }
+    for params in &PRESETS[2..] {
         assert_eq!(params.mvd_tools, [false; 3]);
     }
 }
@@ -496,6 +499,8 @@ fn validate_rejects_unsupported_ranges() {
         (&[("psy_rd", "201")], "psy_rd"),
         (&[("chroma_lambda_pct", "24")], "chroma_lambda_pct"),
         (&[("chroma_lambda_pct", "201")], "chroma_lambda_pct"),
+        (&[("lambda_pct", "24")], "lambda_pct"),
+        (&[("lambda_pct", "201")], "lambda_pct"),
         (&[("tx_eob_skip", "3")], "tx_eob_skip"),
         (&[("fast_filter_search", "4")], "fast_filter_search"),
         (&[("fast_filter_search", "0,1,2,4")], "fast_filter_search"),
