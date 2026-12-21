@@ -50,18 +50,16 @@ fn inter_sec_tx_secondary_mrl_and_fail_atomic_edge_errors() {
     missing.tool = TransformTool::None;
     assert_ne!(run(missing.view(&quant)).unwrap(), 40);
 
-    let mut sc_vecs = [Vec::<u8>::new(), Vec::new()];
-    for (lw, lh, expected, calls) in [(2, 2, 76, 1), (2, 3, 113, 2), (3, 2, 113, 2)] {
-        let (size, mut n) = (IntraRectBlockSize::new(lw, lh).unwrap(), 0);
-        let pred = crate::test_support::with_auto_backend!(b => super::build_mrl_luma_prediction(b, &mut sc_vecs, size, |sec, out| { n += 1; out.fill(if sec { 150 } else { 76 }); Ok(()) })).unwrap();
-        assert!(n == calls && pred.iter().all(|&s| s == expected));
+    let (mut sc, blk, b) = (GeneralIntraReconScratch::default(), zero_block(), test_backend());
+    for (pos, (lw, lh), blend, exp) in [((0, 0), (2, 2), false, 76), ((0, 0), (2, 3), true, 113), ((0, 0), (3, 2), true, 113), ((12, 12), (3, 3), true, 113)] {
+        let (mut ws, tg) = (make_ws(16, 16, |_, _| 5), target_8(PlaneId::Y, pos, (lw, lh)));
+        let (w, h) = (tg.size.width(), tg.size.height());
+        if blend { super::resize_intra_scratch(&mut sc.intra_prediction, PlaneId::Y, tg.size.sample_count()).unwrap().fill(150); }
+        crate::test_support::with_auto_backend!(be => super::commit_mrl_luma_block(be, &mut ws, &mut sc, blk.view(&[]), tg, blend, |out, st| { (0..h).for_each(|r| out[r * st..r * st + w].fill(76)); Ok(()) })).unwrap();
+        assert!((0..16).all(|r| (0..16).all(|c| ws.reconstructed_sample(PlaneId::Y, c, r).unwrap() == if (pos.0..pos.0 + w).contains(&c) && (pos.1..pos.1 + h).contains(&r) { exp } else { 5 })));
     }
-
-    let mut sc = GeneralIntraReconScratch::default();
-
     let mut ws = make_ws(16, 16, |_, _| 37);
     let (before_y, before_u) = (ws.samples(PlaneId::Y).unwrap().to_vec(), ws.samples(PlaneId::U).unwrap().to_vec());
-    let (blk, b) = (zero_block(), test_backend());
     let is_edge_err = |r: core::result::Result<(), GeneralIntraResidualError>| matches!(r, Err(GeneralIntraResidualError::InvalidDirectionalEdgeState));
     for (p, pos, ang, above, mrl, av) in [
         (PlaneId::Y, (4, 0), 45, true, OneSidedMrl::default(), IntraEdgeAvailability::new(true, false)),
@@ -100,8 +98,10 @@ fn fallbacks_ibp_cardinal_mrl_right_edge_and_all_modes() {
 
     let mut ws_ibp = make_ws(16, 16, |_, _| 0);
     let ibp = IbpSecondary { second_angle: 225, edge_filter: OneSidedEdgeFilter::default(), num4_far: 0 };
-    reconstruct_one_sided_ibp_luma_block(b, &mut ws_ibp, &mut sc, blk.view(&[]), target_8(PlaneId::Y, (0, 0), (3, 3)), 45, 0, OneSidedEdgeFilter::default(), ibp, none).unwrap();
-    assert!((0..8).all(|r| (0..8).all(|c| (127..=129).contains(&ws_ibp.reconstructed_sample(PlaneId::Y, c, r).unwrap()))));
+    for pos in [(0, 0), (12, 12)] {
+        reconstruct_one_sided_ibp_luma_block(b, &mut ws_ibp, &mut sc, blk.view(&[]), target_8(PlaneId::Y, pos, (3, 3)), 45, 0, OneSidedEdgeFilter::default(), ibp, none).unwrap();
+        assert!((pos.1..(pos.1 + 8).min(16)).all(|r| (pos.0..(pos.0 + 8).min(16)).all(|c| (127..=129).contains(&ws_ibp.reconstructed_sample(PlaneId::Y, c, r).unwrap()))));
+    }
 
     let mut ws_h = seeded_ws(64, 64);
     reconstruct_cardinal_block(b, &mut ws_h, &mut sc, blk.view(&[]), target_8(PlaneId::Y, (32, 0), (5, 6)), IntraCardinalDirection::Horizontal, IntraEdgeAvailability::new(false, true)).unwrap();

@@ -4,8 +4,10 @@
 //! AV2 §7.13.2.9 Intra Bilateral Prediction (IBP) angular blend.
 
 use crate::error::ovf;
-use crate::intra::IntraRectBlockSize;
-use crate::intra_dc_math::{DIV_LUT_BITS, IntraLaneSample, resolve_divisor_32, round2_u32};
+use crate::intra::{IntraRectBlockSize, for_each_strided_16};
+use crate::intra_dc_math::{
+    DIV_LUT_BITS, IntraLaneSample, resolve_divisor_32, round2_u32, validate_output_shape,
+};
 use crate::intra_directional_angle::{
     DR_INTRA_DERIVATIVE, ZONE_1_MAX, ZONE_3_INDEX_BASE, ZONE_3_MIN,
 };
@@ -109,27 +111,6 @@ fn ibp_weights(p_angle: u16) -> Result<IbpWeights> {
     Ok(weights)
 }
 
-#[inline]
-fn blend_with_backend<O: IntraLaneSample>(
-    backend: SimdBackend,
-    weights: &IbpWeights,
-    shifts: (u32, u32),
-    width: usize,
-    wide: bool,
-    primary: &mut [O],
-    second: &[O],
-) {
-    if width <= 16 {
-        splot_core::with_simd!(backend, simd => {
-            blend_rows::<_, _, 16>(simd, weights, shifts, width, wide, primary, second);
-        });
-    } else {
-        splot_core::with_simd!(backend, simd => {
-            blend_rows::<_, _, 64>(simd, weights, shifts, width, wide, primary, second);
-        });
-    }
-}
-
 /// Blends opposite-zone directional predictions in place using caller-selected `backend`.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn apply_ibp_dr_blend_rect_with<T: ReconSample>(
@@ -139,26 +120,43 @@ pub fn apply_ibp_dr_blend_rect_with<T: ReconSample>(
     primary: &mut [T],
     second: &[T],
 ) -> Result<()> {
+    apply_ibp_dr_blend_rect_strided_with(backend, size, p_angle, primary, size.width(), second)
+}
+
+/// Blends opposite-zone directional predictions in place with strided `primary` using `backend`.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
+pub fn apply_ibp_dr_blend_rect_strided_with<T: ReconSample>(
+    backend: SimdBackend,
+    size: IntraRectBlockSize,
+    p_angle: u16,
+    primary: &mut [T],
+    primary_stride: usize,
+    second: &[T],
+) -> Result<()> {
     let Some(weight_angle) = enabled_weight_angle(p_angle) else {
         return Ok(());
     };
+    let required = validate_output_shape(
+        size,
+        primary.len(),
+        primary_stride,
+        "IBP angular blend buffer too small",
+    )?;
     let (width, height) = (size.width(), size.height());
-    let needed = width
-        .checked_mul(height)
-        .ok_or(ovf("IBP angular blend buffer size"))?;
-    if primary.len() < needed || second.len() < needed {
+    let needed = size.sample_count();
+    if second.len() < needed {
         return Err(ovf("IBP angular blend buffer too small"));
     }
     let weights = &ibp_weight_table(weight_angle)?[usize::from(p_angle >= ZONE_1_MAX)];
     let shift = IBP_WEIGHT_SIZE_LOG2 + 1;
     let shifts = ((width as u32) >> shift, (height as u32) >> shift);
-    let (primary, second) = (&mut primary[..needed], &second[..needed]);
+    let (primary, second) = (&mut primary[..required], &second[..needed]);
     if let (Some(primary), Some(second)) = (T::u16_slice_mut(primary), T::u16_slice(second)) {
-        blend_with_backend(backend, weights, shifts, width, true, primary, second);
+        splot_core::with_simd!(backend, simd => blend_rows(simd, weights, shifts, width, primary_stride, true, primary, second));
         return Ok(());
     }
     if let (Some(primary), Some(second)) = (T::u8_slice_mut(primary), T::u8_slice(second)) {
-        blend_with_backend(backend, weights, shifts, width, false, primary, second);
+        splot_core::with_simd!(backend, simd => blend_rows(simd, weights, shifts, width, primary_stride, false, primary, second));
         return Ok(());
     }
     Err(ovf("IBP angular blend sample type"))
@@ -175,73 +173,51 @@ pub(crate) fn apply_ibp_dr_blend_rect<T: ReconSample>(
 }
 
 #[inline]
-fn blend_rows<S: Simd, O: IntraLaneSample, const W: usize>(
+#[expect(clippy::too_many_arguments)]
+fn blend_rows<S: Simd, O: IntraLaneSample>(
     simd: S,
     weights: &IbpWeights,
     (c_shift, r_shift): (u32, u32),
     width: usize,
+    primary_stride: usize,
     wide: bool,
     primary: &mut [O],
     second: &[O],
 ) {
-    let width_log2 = width.trailing_zeros();
     let row_weights = |row: usize| &weights[(row >> r_shift) & (IBP_WEIGHT_SIZE - 1)];
-    let mut expanded = [0u16; W];
+    let mut expanded = [0u16; 64];
     let mut expanded_row = usize::MAX;
-    for (index, (target, source)) in primary
-        .as_chunks_mut::<16>()
-        .0
-        .iter_mut()
-        .zip(second.as_chunks::<16>().0)
-        .enumerate()
-    {
-        let first = index * 16;
-        let row = first >> width_log2;
-        let weight = match width {
-            4 | 8 => {
-                fn expand<'w, const N: usize>(
-                    group: &mut [u16; 16],
-                    row: usize,
-                    row_weights: impl Fn(usize) -> &'w [u16; IBP_WEIGHT_SIZE],
-                ) {
-                    for (r, lanes) in group.as_chunks_mut::<N>().0.iter_mut().enumerate() {
-                        *lanes = row_weights(row + r)
-                            .first_chunk()
-                            .copied()
-                            .unwrap_or([0; N]);
+    for_each_strided_16(
+        simd,
+        width,
+        primary,
+        primary_stride,
+        second,
+        |row, column, a, b| {
+            let weight = match width {
+                4 | 8 => {
+                    let mut group = [0u16; 16];
+                    for (r, lanes) in group.chunks_exact_mut(width).enumerate() {
+                        lanes.copy_from_slice(&row_weights(row + r)[..width]); // splot-copy-ok: pack IBP row weights
                     }
+                    u16x16::from_slice(simd, &group)
                 }
-                let mut group = [0u16; 16];
-                if width == 4 {
-                    expand::<4>(&mut group, row, row_weights);
-                } else {
-                    expand::<8>(&mut group, row, row_weights);
-                }
-                u16x16::from_slice(simd, &group)
-            }
-            16 => u16x16::from_slice(simd, row_weights(row)),
-            _ => {
-                let weight_row = row >> r_shift;
-                if weight_row != expanded_row {
-                    let weights = row_weights(row);
-                    for (column, slot) in expanded.iter_mut().take(width).enumerate() {
-                        *slot = weights[(column >> c_shift) & (IBP_WEIGHT_SIZE - 1)];
+                16 => u16x16::from_slice(simd, row_weights(row)),
+                _ => {
+                    let weight_row = row >> r_shift;
+                    if weight_row != expanded_row {
+                        let row_w = row_weights(row);
+                        for (col, slot) in expanded.iter_mut().take(width).enumerate() {
+                            *slot = row_w[(col >> c_shift) & (IBP_WEIGHT_SIZE - 1)];
+                        }
+                        expanded_row = weight_row;
                     }
-                    expanded_row = weight_row;
+                    u16x16::from_slice(simd, &expanded[column..column + 16])
                 }
-                let column = first & (width - 1);
-                u16x16::from_slice(simd, &expanded[column..column + 16])
-            }
-        };
-        let blended = blend_ibp_lanes(
-            simd,
-            wide,
-            O::load16(simd, target),
-            O::load16(simd, source),
-            weight,
-        );
-        O::store16(simd, blended, target);
-    }
+            };
+            blend_ibp_lanes(simd, wide, a, b, weight)
+        },
+    );
 }
 
 #[cfg(test)]
