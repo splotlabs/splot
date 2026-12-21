@@ -1,0 +1,436 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+//! Intra luma, palette, FSC, transform-partition, and chroma mode selection for
+//! [`super::TrialCoder`].
+
+use super::*;
+
+impl TrialCoder<'_, '_> {
+    /// The luma shortlist: every mode without an angle delta, then the angle
+    /// deltas of the shortlisted directional modes; then the
+    /// `preset.mrl_trials` MRL lines of the [`MRL_MODES`] best directional
+    /// modes with the lowest SATD, appended so they displace no line-0 mode.
+    /// With a `gate` only the [`GATE_MODES`] are ranked, and the list is empty
+    /// when the lowest SATD exceeds the gate.
+    pub(super) fn luma_shortlist(
+        &mut self,
+        leaf: &LeafBlock,
+        gate: Option<u64>,
+        cross_gate: Option<u64>,
+    ) -> Result<Vec<LeafChoice>> {
+        let staged = md_cache::staged_md_active(self.preset, self.coder.context);
+        let screen = md_cache::screen_tools_enabled(self.preset);
+        let mut ranked = Vec::with_capacity(INTRA_MODES.len());
+        if gate.is_some() || cross_gate.is_some() {
+            let base = estimate_search::GATE_MODES
+                .iter()
+                .map(|&y_mode| IntraModes {
+                    y_mode,
+                    ..IntraModes::DC
+                });
+            self.rank(leaf, base, LUMA, &mut ranked)?;
+            ranked.sort_by_key(|&(satd, _)| satd);
+            let limit = gate.or(cross_gate);
+            if let (Some(limit), Some(&(satd, _))) = (limit, ranked.first())
+                && satd > limit
+            {
+                return Ok(Vec::new());
+            }
+            if gate.is_none() {
+                let extra = INTRA_MODES
+                    .iter()
+                    .filter(|m| !estimate_search::GATE_MODES.contains(m))
+                    .map(|&y_mode| IntraModes {
+                        y_mode,
+                        ..IntraModes::DC
+                    });
+                self.rank(leaf, extra, LUMA, &mut ranked)?;
+                ranked.sort_by_key(|&(satd, _)| satd);
+            }
+        } else {
+            let base = INTRA_MODES.iter().map(|&y_mode| IntraModes {
+                y_mode,
+                ..IntraModes::DC
+            });
+            self.rank(leaf, base, LUMA, &mut ranked)?;
+            ranked.sort_by_key(|&(satd, _)| satd);
+        }
+        if staged
+            && self.motion.is_some()
+            && let Some(limit) = gate
+            && ranked
+                .first()
+                .is_some_and(|&(satd, _)| satd * 4 > limit * 3)
+        {
+            return Ok(vec![LeafChoice::largest(ranked[0].1)]);
+        }
+        if staged && ranked.first().is_some_and(|&(satd, _)| satd == 0) {
+            return Ok(vec![LeafChoice::largest(ranked[0].1)]);
+        }
+        let budget = usize::from(self.preset.intra_modes.at(self.coder.context).max(1));
+        let max_delta_dirs = if staged { 2 } else { budget };
+        let mut directional = [IntraModes::DC; INTRA_MODES.len()];
+        let mut dir_len = 0;
+        for &(_, modes) in ranked.iter().take(budget) {
+            if modes.y_mode.is_directional() {
+                directional[dir_len] = modes;
+                dir_len += 1;
+                if dir_len == max_delta_dirs {
+                    break;
+                }
+            }
+        }
+        let delta_range = if staged && self.motion.is_some() && budget <= 2 {
+            if budget == 1 { 1 } else { 2 }
+        } else {
+            MAX_ANGLE_DELTA
+        };
+        let deltas = directional[..dir_len].iter().copied().flat_map(|modes| {
+            (-delta_range..=delta_range)
+                .filter(|&delta| delta != 0)
+                .map(move |angle_delta| IntraModes {
+                    angle_delta,
+                    ..modes
+                })
+        });
+        self.rank(leaf, deltas, LUMA, &mut ranked)?;
+        let angular = self.preset.dip.then(|| {
+            ranked
+                .iter()
+                .filter(|(_, modes)| modes.y_mode.is_directional())
+                .map(|&(satd, _)| satd)
+                .min()
+        });
+        let mut shortlist = self.shortlist(ranked);
+        if staged
+            && !self.preset.tx_partition_search.at(self.coder.context)
+            && (self.motion.is_some() || screen)
+        {
+            shortlist.truncate(4);
+        }
+        if let Some(Some(angular)) = angular {
+            shortlist.extend(self.dip_candidate(leaf, angular)?);
+        }
+        if self.preset.mrl_trials > 0 {
+            let blend = leaf.dimensions()? != (4, 4); // § 7.13.2.7 `not4x4`
+            let mut dir = [IntraModes::DC; MRL_MODES];
+            let mut dir_len = 0;
+            for choice in &shortlist {
+                if choice.modes.y_mode.is_directional() {
+                    dir[dir_len] = choice.modes;
+                    dir_len += 1;
+                    if dir_len == MRL_MODES {
+                        break;
+                    }
+                }
+            }
+            let lines = dir[..dir_len].iter().copied().flat_map(|modes| {
+                MRL_LINES
+                    .into_iter()
+                    .filter(move |mrl| blend || !mrl.secondary)
+                    .map(move |mrl| IntraModes { mrl, ..modes })
+            });
+            let mut ranked = Vec::with_capacity(dir_len * MRL_LINES.len());
+            self.rank(leaf, lines, LUMA, &mut ranked)?;
+            ranked.sort_by_key(|&(satd, _)| satd);
+            ranked.truncate(usize::from(self.preset.mrl_trials));
+            shortlist.extend(
+                ranked
+                    .into_iter()
+                    .map(|(_, modes)| LeafChoice::largest(modes)),
+            );
+        }
+        Ok(shortlist)
+    }
+
+    /// The DIP predictions of `leaf` with the lowest SATD: one, when it beats
+    /// the best angular SATD `angular`, or the preset's `dip_trials` best
+    /// when it asks for more than one.
+    fn dip_candidate(&mut self, leaf: &LeafBlock, angular: u64) -> Result<Vec<LeafChoice>> {
+        if !self.syntax.dip_allowed(leaf, IntraModes::DC) {
+            return Ok(Vec::new());
+        }
+        let modes = self.syntax.dip_modes()?;
+        let candidates = (0..modes).flat_map(|mode| {
+            [false, true].map(|transpose| IntraModes {
+                dip: Some(Dip { mode, transpose }),
+                ..IntraModes::DC
+            })
+        });
+        let mut ranked = Vec::with_capacity(usize::from(modes) * 2);
+        self.rank(leaf, candidates, LUMA, &mut ranked)?;
+        ranked.sort_by_key(|&(satd, _)| satd);
+        let trials = usize::from(self.preset.dip_trials.max(1));
+        #[cfg(test)]
+        if trials > 1 {
+            let key = (leaf.row4(), leaf.col4(), leaf.block_size());
+            let new = ranked
+                .iter()
+                .take(trials)
+                .enumerate()
+                .filter(|&(rank, &(satd, _))| rank > 0 || satd >= angular)
+                .filter_map(|(_, &(_, modes))| modes.dip.map(|dip| (key, dip)));
+            crate::tile_writer::DIP_NEW.with_borrow_mut(|set| set.extend(new));
+        }
+        if trials == 1 {
+            ranked.retain(|&(satd, _)| satd < angular);
+        }
+        Ok(ranked
+            .into_iter()
+            .take(trials)
+            .map(|(_, modes)| LeafChoice::largest(modes))
+            .collect())
+    }
+
+    /// Every chroma mode, CFL with derived alphas, CFL with the explicit
+    /// alphas of the lowest SATD per plane (alpha 0, `CFL_SIGN_ZERO`, in at
+    /// most one plane, § 5.20.7.32), and the MHCCP directions.
+    fn chroma_candidates(
+        &mut self,
+        leaf: &LeafBlock,
+        modes: IntraModes,
+    ) -> Result<Vec<IntraModes>> {
+        let with = |uv_mode| IntraModes { uv_mode, ..modes };
+        if self.preset.chroma_fast.at(self.coder.context) {
+            return Ok(self.fast_chroma(leaf, modes));
+        }
+        let mut candidates: Vec<IntraModes> = INTRA_MODES
+            .map(|mode| with(ChromaMode::Intra(mode)))
+            .to_vec();
+        if !self.syntax.cfl_allowed(leaf) {
+            return Ok(candidates);
+        }
+        candidates.push(with(ChromaMode::CflDerived));
+        let cfl = |alpha_u, alpha_v| with(ChromaMode::Cfl { alpha_u, alpha_v });
+        let mut alpha_u = (u64::MAX, 0);
+        let mut alpha_v = (u64::MAX, 0);
+        for alpha in (-MAX_CFL_ALPHA..=MAX_CFL_ALPHA).filter(|&alpha| alpha != 0) {
+            let [_, u, v] = self.plane_satd(leaf, cfl(alpha, alpha), 1..3)?;
+            alpha_u = alpha_u.min((u, alpha));
+            alpha_v = alpha_v.min((v, alpha));
+        }
+        if self.preset.cfl_zero_alpha {
+            let [_, zero_u, _] = self.plane_satd(leaf, cfl(0, alpha_v.1), 1..2)?;
+            let [_, _, zero_v] = self.plane_satd(leaf, cfl(alpha_u.1, 0), 2..3)?;
+            let gain = |zero: u64, (best, _): (u64, i8)| best.saturating_sub(zero);
+            let (gain_u, gain_v) = (gain(zero_u, alpha_u), gain(zero_v, alpha_v));
+            if gain_u > 0 && gain_u >= gain_v {
+                alpha_u.1 = 0;
+            } else if gain_v > 0 {
+                alpha_v.1 = 0;
+            }
+        }
+        candidates.push(cfl(alpha_u.1, alpha_v.1));
+        if self.preset.mhccp && self.syntax.mhccp_allowed(leaf) {
+            candidates.extend((0..3).map(|direction| with(ChromaMode::Mhccp { direction })));
+        }
+        Ok(candidates)
+    }
+
+    /// Adds to `candidates` the `V_PRED` and `H_PRED` DPCM luma (`luma`) or
+    /// chroma of `base` when the preset searches DPCM in a lossless frame.
+    fn push_dpcm(&self, candidates: &mut Vec<LeafChoice>, base: LeafChoice, luma: bool) {
+        if !self.preset.lossless_dpcm || !self.syntax.dpcm_allowed() {
+            return;
+        }
+        candidates.extend([IntraMode::Vertical, IntraMode::Horizontal].map(|mode| {
+            if luma {
+                LeafChoice {
+                    modes: IntraModes {
+                        y_mode: mode,
+                        ..base.modes
+                    },
+                    dpcm: Dpcm {
+                        y: true,
+                        ..base.dpcm
+                    },
+                    ..base
+                }
+            } else {
+                LeafChoice {
+                    modes: IntraModes {
+                        uv_mode: ChromaMode::Intra(mode),
+                        ..base.modes
+                    },
+                    dpcm: Dpcm {
+                        uv: true,
+                        ..base.dpcm
+                    },
+                    ..base
+                }
+            }
+        }));
+    }
+
+    /// The best chroma mode of the `CHROMA_PART` leaf `leaf` over its
+    /// collocated luma: the shortlist of chroma SATD, then RD trials.
+    pub(super) fn chroma_choice(
+        &mut self,
+        leaf: &LeafBlock,
+        start: &SyntaxSnapshot,
+    ) -> Result<LeafChoice> {
+        let modes = self.chroma_candidates(leaf, IntraModes::DC)?;
+        let mut ranked = Vec::new();
+        self.rank(leaf, modes, CHROMA, &mut ranked)?;
+        let mut candidates = self.shortlist(ranked);
+        self.push_dpcm(&mut candidates, LeafChoice::DC, false);
+        self.best(leaf, candidates, CHROMA, start)
+    }
+
+    /// The best intra choice of `leaf`: luma modes on luma alone, FSC
+    /// competition, palette competition, transform partitions, and chroma mode.
+    pub(super) fn intra_choice(
+        &mut self,
+        node: PartitionNode,
+        leaf: &LeafBlock,
+        start: &SyntaxSnapshot,
+        gate: Option<u64>,
+        cross_gate: Option<u64>,
+    ) -> Result<Option<LeafChoice>> {
+        let staged = md_cache::staged_md_active(self.preset, self.coder.context);
+        let screen = md_cache::screen_tools_enabled(self.preset);
+        let luma = self.luma_shortlist(leaf, gate, cross_gate)?;
+        if luma.is_empty() {
+            return Ok(None);
+        }
+        let pal_sizes = if self.preset.palette && self.syntax.palette_allowed(leaf) {
+            let distinct = self.coder.palette.count_for_depth(
+                self.coder.source,
+                leaf,
+                self.coder.bit_depth,
+            )?;
+            crate::palette::PaletteSearch::trial_sizes(distinct)
+        } else {
+            &[]
+        };
+        let prev_estimate = self.estimate;
+        if staged
+            && !prev_estimate
+            && self.preset.tcq_type_trellis
+            && self.preset.tx_type_depth >= 2
+            && !self.syntax.dpcm_allowed()
+        {
+            self.estimate = true;
+        }
+        let mut choice = {
+            let mut choice = self.best(leaf, luma, LUMA, start)?;
+            if screen {
+                self.estimate = prev_estimate;
+            }
+            if !pal_sizes.is_empty() {
+                let mut candidates = vec![choice];
+                for &size in pal_sizes {
+                    if let Some(pal) = self.coder.palette.palette(size) {
+                        let pal_choice = LeafChoice::largest(IntraModes {
+                            palette: Some(pal),
+                            ..IntraModes::DC
+                        });
+                        if !candidates.contains(&pal_choice) {
+                            candidates.push(pal_choice);
+                        }
+                    }
+                }
+                choice = self.best(leaf, candidates, LUMA, start)?;
+            }
+            if (self.preset.fsc || self.preset.idtx_intra) && self.syntax.fsc_allowed(leaf) {
+                let fsc = LeafChoice::largest(IntraModes {
+                    fsc: true,
+                    ..choice.modes
+                });
+                let mut candidates = vec![choice, fsc];
+                if self.syntax.lossless_tx_size_allowed(leaf) {
+                    candidates.push(LeafChoice {
+                        lossless_tx_size: true,
+                        ..fsc
+                    });
+                    #[cfg(test)]
+                    if FORCE_LOSSLESS_FSC.get() {
+                        candidates.retain(|c| c.lossless_tx_size);
+                    }
+                }
+                choice = self.best(leaf, candidates, LUMA, start)?;
+            }
+            choice
+        };
+        if self.preset.lossless_dpcm && self.syntax.dpcm_allowed() {
+            let mut candidates = vec![choice];
+            self.push_dpcm(&mut candidates, LeafChoice::DC, true);
+            choice = self.best(leaf, candidates, LUMA, start)?;
+        }
+        if choice.modes.palette.is_none() && self.preset.tx_partition_search.at(self.coder.context)
+        {
+            let partitions = self.syntax.luma_tx_partitions(leaf)?;
+            if staged && partitions.len() > 1 {
+                let base = LeafChoice {
+                    tx_partition: partitions[0],
+                    ..choice
+                };
+                let base_cost = self.trial_cost(leaf, base, LUMA, start)?;
+                let base_coded = self.coded;
+                self.syntax.restore(start)?;
+                if !base_coded {
+                    choice = base;
+                } else {
+                    let mut best = (base_cost, base);
+                    for &tx_partition in &partitions[1..] {
+                        let cand = LeafChoice {
+                            tx_partition,
+                            ..choice
+                        };
+                        let cost = self.trial_cost(leaf, cand, LUMA, start)?;
+                        if cost < best.0 {
+                            best = (cost, cand);
+                        }
+                    }
+                    self.syntax.restore(start)?;
+                    choice = best.1;
+                }
+            } else {
+                let candidates = partitions
+                    .into_iter()
+                    .map(|tx_partition| LeafChoice {
+                        tx_partition,
+                        ..choice
+                    })
+                    .collect();
+                choice = self.best(leaf, candidates, LUMA, start)?;
+            }
+        }
+        if leaf.has_chroma() {
+            self.coder.scalar = !self.preset.tcq_type_trellis || staged;
+            let luma = self.trial(leaf, choice, LUMA);
+            self.coder.scalar = false;
+            luma?;
+            let luma = self.save(node, None)?;
+            let modes = self.chroma_candidates(leaf, choice.modes)?;
+            let mut ranked = Vec::new();
+            self.rank(leaf, modes, CHROMA, &mut ranked)?;
+            let mut chroma: Vec<LeafChoice> = self
+                .shortlist(ranked)
+                .into_iter()
+                .map(|candidate| LeafChoice {
+                    modes: candidate.modes,
+                    ..choice
+                })
+                .collect();
+            if staged && !self.preset.chroma_fast.at(self.coder.context) {
+                chroma.truncate(if screen { 2 } else { 4 });
+            }
+            self.push_dpcm(&mut chroma, choice, false);
+            if staged
+                && screen
+                && !prev_estimate
+                && self.preset.tcq_type_trellis
+                && self.preset.tx_type_depth >= 2
+                && !self.syntax.dpcm_allowed()
+            {
+                self.estimate = true;
+            }
+            choice = self.best(leaf, chroma, CHROMA, &luma)?;
+            self.syntax.restore(start)?;
+        }
+        self.estimate = prev_estimate;
+        Ok(Some(choice))
+    }
+}
