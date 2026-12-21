@@ -176,6 +176,9 @@ impl TrialCoder<'_, '_> {
             }
             (None, None) => closed,
         };
+        if see == 0 {
+            return Ok((average, empty()));
+        }
         #[cfg(test)]
         let has_refined = refined.is_some() || switchable_optflow.is_some();
         #[cfg(test)]
@@ -226,7 +229,27 @@ impl TrialCoder<'_, '_> {
         }
         add(&mut best)?;
         let totals = (sde, see);
-        if let Some(masks) = types.wedge.then(|| wedge_masks(rect.2, rect.3)).flatten() {
+        let needs_mask = types.wedge || types.masked;
+        let run_masks = if needs_mask {
+            let mut min_err = 0i64;
+            for ((&src, &a), &b) in s.iter().zip(p0.iter()).zip(p1.iter()) {
+                let d = i64::from(src) - i64::from(a);
+                let e = i64::from(b) - i64::from(a);
+                let de_i = d * e;
+                if de_i <= 0 {
+                    min_err += d * d;
+                } else if de_i >= e * e {
+                    let d1 = d - e;
+                    min_err += d1 * d1;
+                }
+            }
+            let threshold = if cfg!(test) { closed } else { average };
+            4096 * min_err < threshold
+        } else {
+            false
+        };
+        if run_masks && let Some(masks) = types.wedge.then(|| wedge_masks(rect.2, rect.3)).flatten()
+        {
             for (index, wedge) in (0u8..).zip(masks.chunks_exact(s.len())) {
                 let moments = kernels().mask_moments(wedge, de, ee);
                 let [mde, _, mmee] = moments;
@@ -237,7 +260,7 @@ impl TrialCoder<'_, '_> {
             }
             add(&mut best)?;
         }
-        if types.masked {
+        if run_masks && types.masked {
             mask.clear();
             mask.resize(s.len(), 0);
             let shift = u32::from(self.coder.bit_depth.bits() - 8);
@@ -254,18 +277,91 @@ impl TrialCoder<'_, '_> {
     }
 }
 
+fn try_visible_decoded_average_cost(
+    source: &[u16],
+    (left, top, width, height): (usize, usize, usize, usize),
+    blocks: &[(TransformBlock, Vec<u16>)],
+) -> Option<i64> {
+    if blocks.len() == 1 {
+        let (tx, predicted) = &blocks[0];
+        let (log2_w, log2_h) = tx_log2(tx.tx_size).ok()?;
+        let (tx_w, tx_h) = (1usize << log2_w, 1usize << log2_h);
+        if tx.x == left
+            && tx.y == top
+            && tx_w == width
+            && tx_h == height
+            && predicted.len() == source.len()
+        {
+            return Some(4096 * i64::try_from(kernels().sse_row(source, predicted)).ok()?);
+        }
+        return None;
+    }
+    if width > 64 || height > 64 || !width.is_multiple_of(4) || !height.is_multiple_of(4) {
+        return None;
+    }
+    let cols4 = width / 4;
+    let rows4 = height / 4;
+    let mut seen = [0u64; 4];
+    let mut sse = 0u64;
+    for (tx, predicted) in blocks {
+        let (log2_w, log2_h) = tx_log2(tx.tx_size).ok()?;
+        let (tx_w, tx_h) = (1usize << log2_w, 1usize << log2_h);
+        let off_x = tx.x.checked_sub(left)?;
+        let off_y = tx.y.checked_sub(top)?;
+        if off_x + tx_w > width
+            || off_y + tx_h > height
+            || !off_x.is_multiple_of(4)
+            || !off_y.is_multiple_of(4)
+            || tx_w < 4
+            || tx_h < 4
+            || predicted.len() != tx_w * tx_h
+        {
+            return None;
+        }
+        for ry in (off_y / 4)..((off_y + tx_h) / 4) {
+            for rx in (off_x / 4)..((off_x + tx_w) / 4) {
+                let bit = ry * cols4 + rx;
+                let slot = &mut seen[bit / 64];
+                let mask = 1u64 << (bit % 64);
+                if (*slot & mask) != 0 {
+                    return None;
+                }
+                *slot |= mask;
+            }
+        }
+        let dims = crate::kernels::BlockDims::new(tx_w, tx_h).ok()?;
+        sse = sse.checked_add(kernels().sse(
+            &source[off_y * width + off_x..],
+            width,
+            predicted,
+            tx_w,
+            dims,
+        ))?;
+    }
+    let total4 = cols4 * rows4;
+    let covered: usize = seen.iter().map(|w| w.count_ones() as usize).sum();
+    if covered != total4 {
+        return None;
+    }
+    Some(4096 * i64::try_from(sse).ok()?)
+}
+
 /// [`blend_cost`] of the average whose visible samples are the decoder's
 /// luma prediction `blocks`: `4096·(s - d)²` there, and the closed-form
 /// `(64·s - 32·p0 - 32·p1)²` of the search predictions outside the visible
 /// `(width, height)`, where the decoder predicts nothing to compare.
-#[cold]
-#[inline(never)]
 fn decoded_average_cost(
     (s, p0, p1): (&[u16], &[u16], &[u16]),
     (left, top, width, height): (usize, usize, usize, usize),
     visible: (usize, usize),
     blocks: &[(TransformBlock, Vec<u16>)],
 ) -> Result<i64> {
+    if left + width <= visible.0
+        && top + height <= visible.1
+        && let Some(cost) = try_visible_decoded_average_cost(s, (left, top, width, height), blocks)
+    {
+        return Ok(cost);
+    }
     let outside = || TileWriterError::Shape("prediction block outside the leaf");
     let mut decoded = vec![None; width * height];
     for (tx, samples) in blocks {
@@ -305,8 +401,6 @@ fn decoded_average_cost(
 impl TrialCoder<'_, '_> {
     /// The decoder's luma prediction of `trial` when the decoder refines it
     /// with optical flow (`REFINE_ALL`), `None` otherwise.
-    #[cold]
-    #[inline(never)]
     fn refined_prediction(
         &mut self,
         leaf: &LeafBlock,
@@ -327,8 +421,6 @@ impl TrialCoder<'_, '_> {
     /// For `trial` on a `REFINE_SWITCHABLE` leaf that reads `use_optflow`, the
     /// shortlist cost (luma SATD plus mode rate) and decoder luma prediction of
     /// `use_optflow = 1`; `None` otherwise or when not codable.
-    #[cold]
-    #[inline(never)]
     pub(super) fn switchable_optflow(
         &mut self,
         leaf: &LeafBlock,
@@ -368,8 +460,6 @@ impl TrialCoder<'_, '_> {
     /// single-reference `first` by at least the exact mode and difference rate
     /// delta over single-reference `NEWMV`; `None` otherwise or without one
     /// inside the reference.
-    #[cold]
-    #[inline(never)]
     pub(super) fn same_ref_partner(
         &mut self,
         leaf: &LeafBlock,
@@ -379,6 +469,7 @@ impl TrialCoder<'_, '_> {
     ) -> Result<Option<MotionVector>> {
         let rect = leaf_rect(leaf)?;
         let mut best_single: Option<(u64, u64)> = None;
+        let mut cached_satd: Option<(MotionVector, u64)> = None;
         for drl in 0..self.syntax.drl_count() {
             let single = InterPrediction::Single(InterModes {
                 ref_frame,
@@ -398,14 +489,22 @@ impl TrialCoder<'_, '_> {
                 InterPrediction::Single(modes) => modes.mv,
                 _ => first,
             };
-            let Some(satd) = codable(motion.prediction_satd(
-                self.syntax,
-                &[(ref_frame, single_mv)],
-                InterpolationFilter::EightTap,
-                rect,
-            ))?
-            else {
-                continue;
+            let satd = if let Some((mv, s)) = cached_satd
+                && mv == single_mv
+            {
+                s
+            } else {
+                let Some(satd) = codable(motion.prediction_satd(
+                    self.syntax,
+                    &[(ref_frame, single_mv)],
+                    InterpolationFilter::EightTap,
+                    rect,
+                ))?
+                else {
+                    continue;
+                };
+                cached_satd = Some((single_mv, satd));
+                satd
             };
             let mut single_sink = RateSink::adapting();
             if codable(
@@ -524,8 +623,6 @@ impl TrialCoder<'_, '_> {
     /// both motion vectors, pricing its mode and difference syntax, and adding
     /// its two-vector average SATD; returns `None` if uncodable or if the
     /// derived pair matches `skip_mvs`.
-    #[cold]
-    #[inline(never)]
     fn eval_joint_new(
         &mut self,
         leaf: &LeafBlock,
@@ -580,8 +677,6 @@ impl TrialCoder<'_, '_> {
     /// refining the coded list's vector over `±1/2` and `±1/4` pel around the
     /// single-reference vector when a neighbour lowers joint SATD plus exact
     /// mode and difference rate.
-    #[cold]
-    #[inline(never)]
     pub(super) fn push_refined_joint_new(
         &mut self,
         leaf: &LeafBlock,
@@ -669,8 +764,6 @@ impl TrialCoder<'_, '_> {
     /// mode and difference rate: on a matching `(mvs, refs)` entry, replaces
     /// the stored mode when `trial` costs strictly fewer bits; otherwise adds
     /// it ranked by luma SATD plus mode rate.
-    #[cold]
-    #[inline(never)]
     pub(super) fn rank_compound_rate_aware(
         &mut self,
         leaf: &LeafBlock,
@@ -740,8 +833,6 @@ impl TrialCoder<'_, '_> {
 }
 
 /// Default `NEW_NEWMV` compound modes for probing optical-flow refinement.
-#[cold]
-#[inline(never)]
 fn probe_compound_modes(refs: (usize, usize), mvs: [MotionVector; 2]) -> CompoundModes {
     CompoundModes {
         refs,

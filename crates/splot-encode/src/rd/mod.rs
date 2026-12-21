@@ -14,6 +14,8 @@ use core::ops::{Add, AddAssign};
 
 use crate::encoder_syntax::dct_recon_params;
 use crate::symbol_encoder::symbol_split_q12;
+use splot_core::symbol::{CDF_PROB_SCALE, EC_PROB_SHIFT};
+use splot_core::tables::conversion::PROB_INC;
 use splot_recon::{BitDepth, PlaneId};
 
 use crate::tile_writer::Result;
@@ -121,6 +123,75 @@ pub(crate) fn symbol_cost(row: &[u16], symbol: usize) -> Bits {
     interval_cost(high, low)
 }
 
+#[inline]
+pub(crate) fn symbol_cost_zero_n<const N: usize>(row: &[u16]) -> Bits {
+    if (2..=8).contains(&N)
+        && row.len() == N + 1
+        && let Some(inc) = PROB_INC.get(N - 2)
+    {
+        let f = CDF_PROB_SCALE.saturating_sub(u32::from(row[0]));
+        let low = ((f >> EC_PROB_SHIFT) << 4) + inc[0] as u32;
+        return interval_cost(1 << INTERVAL_LOG2, low);
+    }
+    symbol_cost(row, 0)
+}
+
+#[inline]
+pub(crate) fn symbol_cost_n<const N: usize>(row: &[u16], symbol: usize) -> Bits {
+    if (2..=8).contains(&N)
+        && row.len() == N + 1
+        && let Some(inc) = PROB_INC.get(N - 2)
+    {
+        if symbol == 0 {
+            let f = CDF_PROB_SCALE.saturating_sub(u32::from(row[0]));
+            let low = ((f >> EC_PROB_SHIFT) << 4) + inc[0] as u32;
+            return interval_cost(1 << INTERVAL_LOG2, low);
+        }
+        if symbol >= N {
+            return Bits::IMPOSSIBLE;
+        }
+        let prev_f = CDF_PROB_SCALE.saturating_sub(u32::from(row[symbol - 1]));
+        let high = ((prev_f >> EC_PROB_SHIFT) << 4) + inc[symbol - 1] as u32;
+        let cur_f = if symbol == N - 1 {
+            0
+        } else {
+            CDF_PROB_SCALE.saturating_sub(u32::from(row[symbol]))
+        };
+        let low = ((cur_f >> EC_PROB_SHIFT) << 4) + inc[symbol] as u32;
+        return interval_cost(high, low);
+    }
+    symbol_cost(row, symbol)
+}
+
+/// Writes clamped costs of every symbol of a fixed-arity `S`-symbol `row` into
+/// `out`, returning `false` when `row` does not match `S`.
+#[inline]
+pub(crate) fn fill_row_costs_n<const S: usize>(
+    row: &[u16],
+    out: &mut [u32],
+    max_cost: u32,
+) -> bool {
+    if !(2..=8).contains(&S) || row.len() != S + 1 || out.len() < S {
+        return false;
+    }
+    let Some(inc) = PROB_INC.get(S - 2) else {
+        return false;
+    };
+    let mut high = 1u32 << INTERVAL_LOG2;
+    for s in 0..S {
+        let f = if s == S - 1 {
+            0
+        } else {
+            CDF_PROB_SCALE.saturating_sub(u32::from(row[s]))
+        };
+        let low = ((f >> EC_PROB_SHIFT) << 4) + inc[s] as u32;
+        let bits = interval_cost(high, low);
+        out[s] = bits.0.min(u64::from(max_cost)) as u32;
+        high = low;
+    }
+    true
+}
+
 /// [`symbol_cost`] of every symbol of `row` in symbol order, in one pass.
 pub(crate) fn row_costs(row: &[u16]) -> impl Iterator<Item = Bits> + '_ {
     (0..)
@@ -133,6 +204,7 @@ pub(crate) fn row_costs(row: &[u16]) -> impl Iterator<Item = Bits> + '_ {
 }
 
 /// The cost of the interval `high - low` of a 4096 scale.
+#[inline]
 fn interval_cost(high: u32, low: u32) -> Bits {
     let width = high.saturating_sub(low);
     match COST_Q8.get(width as usize) {
