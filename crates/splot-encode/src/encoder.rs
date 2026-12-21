@@ -298,7 +298,9 @@ pub struct Encoder {
     window: Vec<FramePlanInfo>,
     /// The preset's `tpl_delta_q` strength in percent.
     tpl_delta_q: u8,
+    lambda_pct: u8,
     tpl_pyramid: u8,
+    dynamic_mini_gop: bool,
     /// Whether the waves of two mini-GOPs overlap; see [`overlaps`].
     overlap: bool,
     /// The [`tpl::BlockImportance::frames`] of the planned frames.
@@ -406,7 +408,9 @@ impl Encoder {
 
     #[cfg(test)]
     pub(crate) fn with_coder(config: Config, coder: Box<dyn FrameCoder + Send>) -> Result<Self> {
-        Self::with_coder_tpl_pyramid(config, coder, 0)
+        let params = config.override_preset(config.preset.params())?;
+        let tpl_pyramid = effective_tpl_pyramid(&config, &params, false);
+        Self::with_coder_tpl_pyramid(config, coder, tpl_pyramid)
     }
 
     #[cfg(test)]
@@ -438,7 +442,7 @@ impl Encoder {
         rate_control: (Box<dyn RateController + Send>, bool),
         handles: (CancelToken, Progress),
     ) -> Result<Self> {
-        let level = params.tpl_pyramid;
+        let level = effective_tpl_pyramid(&config, params, rate_control.1);
         Self::with_parts_level(config, resized, params, coder, rate_control, handles, level)
     }
 
@@ -459,8 +463,10 @@ impl Encoder {
         };
         let mut lookahead = Lookahead::new(coded, params, coder.pool());
         lookahead.cancel = cancel.clone();
-        let planner = gop_planner_with_pyramid(&config, params, tpl_pyramid)?;
+        let planner = gop_planner_with_pyramid(&config, params, custom_rate_control, tpl_pyramid)?;
         let la_frames = lookahead_frames(&config, params, custom_rate_control, tpl_pyramid);
+        let dynamic_mini_gop =
+            can_adapt_mini_gop(&config, params, custom_rate_control, tpl_pyramid);
         Ok(Self {
             rate_control,
             custom_rate_control,
@@ -474,7 +480,9 @@ impl Encoder {
             lookahead_frames: la_frames,
             window: Vec::new(),
             tpl_delta_q: params.tpl_delta_q,
+            lambda_pct: params.lambda_pct,
             tpl_pyramid,
+            dynamic_mini_gop,
             overlap: overlaps(&config, params, custom_rate_control),
             block_costs: BTreeMap::new(),
             global_models: BTreeMap::new(),
@@ -711,8 +719,9 @@ impl Encoder {
         coder.progress = self.progress.clone();
         let mut lookahead = Lookahead::new(coded, &normal, coder.pool());
         lookahead.cancel = self.cancel.clone();
-        let tpl_pyramid = normal.tpl_pyramid;
-        let base_planner = gop_planner_with_pyramid(&config, &normal, tpl_pyramid)?;
+        let tpl_pyramid = effective_tpl_pyramid(&config, &normal, self.custom_rate_control);
+        let base_planner =
+            gop_planner_with_pyramid(&config, &normal, self.custom_rate_control, tpl_pyramid)?;
         let key = PresetContext {
             frame: FrameKind::Key,
             resolution: ResolutionClass::of(coded.width, coded.height),
@@ -750,7 +759,9 @@ impl Encoder {
         self.last_coded_original = None;
         self.planner = planner;
         self.lookahead = lookahead;
-        self.tpl_pyramid = normal.tpl_pyramid;
+        self.tpl_pyramid = tpl_pyramid;
+        self.dynamic_mini_gop =
+            can_adapt_mini_gop(&self.config, &normal, self.custom_rate_control, tpl_pyramid);
         self.lookahead_frames = lookahead_frames(
             &self.config,
             &normal,
@@ -761,6 +772,7 @@ impl Encoder {
         self.block_costs.clear();
         self.global_models.clear();
         self.tpl_delta_q = normal.tpl_delta_q;
+        self.lambda_pct = normal.lambda_pct;
         self.overlap = overlaps(&self.config, &normal, self.custom_rate_control);
         self.global_motion = normal.global_motion;
         self.temporal_filter = temporal_filter;
@@ -930,7 +942,7 @@ impl Encoder {
         let mut remaining = self.pending.len().min(window.max(min_frames));
         let mut plan = Vec::new();
         let (mut first_step, mut planned, mut steps_count) = (None, 0, 0usize);
-        let dynamic = self.tpl_pyramid > 0;
+        let dynamic = self.dynamic_mini_gop;
         let max_steps = if dynamic { 2 } else { usize::MAX };
         while steps_count < max_steps
             && let Some(mut len) = planner.next_len(remaining, true)
@@ -1004,7 +1016,8 @@ impl Encoder {
                 u32::from(self.qindex_estimate()),
                 self.config.bit_depth,
             )
-            .map_err(crate::intra_frame::coding("global motion lambda"))?;
+            .map_err(crate::intra_frame::coding("global motion lambda"))?
+            .with_scale_pct(u16::from(self.lambda_pct));
             let sad_per_bit = lambda.sse_per_bit_q16().isqrt();
             let models = crate::global_motion::estimate(
                 &mut self.lookahead,
@@ -1068,7 +1081,9 @@ impl Encoder {
     /// the mini-GOP that [`Self::code_wave`] codes after the frames left in
     /// [`Self::coding`].
     fn start_mini_gop(&mut self, mut len: usize) -> Result<()> {
-        if self.tpl_pyramid > 0 && len > 4 && self.planner.next_key() != self.planner.next_display()
+        if self.dynamic_mini_gop
+            && len > 4
+            && self.planner.next_key() != self.planner.next_display()
         {
             let planner = self.planner.clone();
             len = self.choose_mini_gop_len(&planner, len);
@@ -1623,21 +1638,55 @@ impl Encoder {
 
 /// The coding-order planner of `config` with the preset `params`.
 pub(crate) fn gop_planner(config: &Config, params: &PresetParams) -> Result<GopPlanner> {
-    gop_planner_with_pyramid(config, params, params.tpl_pyramid)
+    gop_planner_with_pyramid(config, params, false, params.tpl_pyramid)
+}
+
+fn base_mini_gop_size(config: &Config, params: &PresetParams) -> u8 {
+    if config.embedded_layers > 1 {
+        1
+    } else {
+        match config.rate_control {
+            RateControlMode::Vbr { .. } | RateControlMode::Cbr { .. } => {
+                params.bitrate_mini_gop_size
+            }
+            _ => params.mini_gop_size,
+        }
+    }
+}
+
+fn effective_tpl_pyramid(config: &Config, params: &PresetParams, custom_rate_control: bool) -> u8 {
+    if custom_rate_control || base_mini_gop_size(config, params) <= 2 {
+        0
+    } else {
+        params.tpl_pyramid
+    }
+}
+
+fn can_adapt_mini_gop(
+    config: &Config,
+    params: &PresetParams,
+    custom_rate_control: bool,
+    tpl_pyramid: u8,
+) -> bool {
+    !custom_rate_control
+        && tpl_pyramid > 0
+        && !config.decoder_model
+        && config.embedded_layers <= 1
+        && params.intra_only == 0
+        && params.switch_frames == 0
+        && params.max_tlayer_id == 0
+        && !params.sef_repeat
+        && params.ref_slots() >= 6
 }
 
 fn can_expand_mini_gop(
     config: &Config,
     params: &PresetParams,
     base_mini_gop: u8,
+    custom_rate_control: bool,
     tpl_pyramid: u8,
 ) -> bool {
-    if tpl_pyramid == 0
-        || base_mini_gop <= 2
-        || config.embedded_layers > 1
-        || params.intra_only != 0
-        || params.ref_slots() < 6
-    {
+    if !can_adapt_mini_gop(config, params, custom_rate_control, tpl_pyramid) || base_mini_gop <= 2 {
         return false;
     }
     let expanded = base_mini_gop.max(16);
@@ -1647,19 +1696,17 @@ fn can_expand_mini_gop(
 fn gop_planner_with_pyramid(
     config: &Config,
     params: &PresetParams,
+    custom_rate_control: bool,
     tpl_pyramid: u8,
 ) -> Result<GopPlanner> {
-    let base_mini_gop = if config.embedded_layers > 1 {
-        1
-    } else {
-        match config.rate_control {
-            RateControlMode::Vbr { .. } | RateControlMode::Cbr { .. } => {
-                params.bitrate_mini_gop_size
-            }
-            _ => params.mini_gop_size,
-        }
-    };
-    let adapt_gop = can_expand_mini_gop(config, params, base_mini_gop, tpl_pyramid);
+    let base_mini_gop = base_mini_gop_size(config, params);
+    let adapt_gop = can_expand_mini_gop(
+        config,
+        params,
+        base_mini_gop,
+        custom_rate_control,
+        tpl_pyramid,
+    );
     let mini_gop_size = if adapt_gop {
         base_mini_gop.max(16)
     } else {
@@ -1741,7 +1788,13 @@ fn lookahead_frames(
         RateControlMode::Vbr { .. } | RateControlMode::Cbr { .. } => params.bitrate_mini_gop_size,
         _ => params.mini_gop_size,
     };
-    if can_expand_mini_gop(config, params, base_mini_gop, tpl_pyramid) {
+    if can_expand_mini_gop(
+        config,
+        params,
+        base_mini_gop,
+        custom_rate_control,
+        tpl_pyramid,
+    ) {
         frames = frames.max(if overlaps(config, params, custom_rate_control) {
             32
         } else {

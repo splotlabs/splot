@@ -871,7 +871,9 @@ pub(crate) fn choose_opfl_refine_type(
     let initial = references
         .frame_start(core)
         .map_err(coding("initial CDFs"))?;
-    let lambda = Lambda::from_qindex(qindex, bit_depth).map_err(coding("lambda"))?;
+    let lambda = Lambda::from_qindex(qindex, bit_depth)
+        .map_err(coding("lambda"))?
+        .with_scale_pct(u16::from(preset.lambda_pct));
     let mut padded = None;
     let mut motion = None;
     let mut none_sse = 0u64;
