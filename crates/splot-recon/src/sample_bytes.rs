@@ -119,45 +119,18 @@ fn fill_sample_bytes_with_kernels<S: fearless_simd::Simd, T: ReconSample>(
     out: &mut [u8],
 ) {
     #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = kernels.avx512_v4()
+    if bd == BitDepth::Ten
+        && row.len() >= 1536
+        && let Some(v4) = kernels.avx512_v4()
         && let Some(words) = T::u16_slice(row)
-        && words.len() >= 32
-        && out.len() >= words.len() * bytes_per_sample(bd)
+        && out.len() >= words.len() * 2
     {
-        match bd {
-            BitDepth::Eight => crate::avx512_v4::sample_bytes_narrow(v4, words, out),
-            BitDepth::Ten => crate::avx512_v4::sample_bytes_le16(v4, words, out),
-        }
+        crate::avx512_v4::sample_bytes_le16(v4, words, out);
         return;
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = kernels;
     fill_sample_bytes_simd(simd, bd, row, out);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-pub(crate) fn narrow_u16_to_u8_v4(words: &[u16], out: &mut [u8]) {
-    use core::arch::x86_64::_mm512_cvtepi16_epi8;
-    let len = words.len().min(out.len());
-    let (wchunks, wrest) = words[..len].as_chunks::<32>();
-    let (ochunks, _) = out[..len].as_chunks_mut::<32>();
-    let n = wchunks.len().min(ochunks.len());
-    for i in 0..n {
-        let v = crate::avx512_v4::load_u16x32(&wchunks[i]);
-        crate::avx512_v4::store_u8x32(&mut ochunks[i], _mm512_cvtepi16_epi8(v));
-    }
-    if !wrest.is_empty()
-        && let (Some(src), Some(dst)) = (
-            words[..len].last_chunk::<32>(),
-            out[..len].last_chunk_mut::<32>(),
-        )
-    {
-        crate::avx512_v4::store_u8x32(
-            dst,
-            _mm512_cvtepi16_epi8(crate::avx512_v4::load_u16x32(src)),
-        );
-    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -632,7 +605,8 @@ mod tests {
             (st % bound) as u16
         };
         for len in [
-            0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 67, 96, 129, 131,
+            0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 67, 96, 129, 131, 1536, 1537, 1568,
+            1569,
         ] {
             for pat in 0..4u8 {
                 for (depth, max) in [(B8, 255u16), (B10, 1023u16)] {

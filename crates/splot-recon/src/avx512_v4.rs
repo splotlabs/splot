@@ -167,7 +167,6 @@ v4_entries! {
     fn sample_sum_u8(samples: &[u8], every_second: bool) -> u32 => crate::sample_range::sum_u8_v4;
     fn sample_sum_u16(samples: &[u16], every_second: bool) -> u32 => crate::sample_range::sum_u16_v4;
     fn sample_sum_i16(samples: &[i16], every_second: bool) -> u32 => crate::sample_range::sum_i16_v4;
-    fn sample_bytes_narrow(words: &[u16], out: &mut [u8]) => crate::sample_bytes::narrow_u16_to_u8_v4;
     fn sample_bytes_le16(words: &[u16], out: &mut [u8]) => crate::sample_bytes::le16_u16_to_bytes_v4;
     fn warp_section_u8(window: &WarpWindow<'_>, shear: [i32; 4], phases: [i32; 2], round1: u32) -> [[i32; 8]; 8] => crate::warp_prediction::avx512::section_u8_v4;
     fn warp_clipped_u8(reference: &PlaneSlice<'_, u8>, params: &WarpPredictBlockParams, projected: &ProjectedCenter, shear: [i32; 4], phases: [i32; 2], round1: u32) -> Option<[[i32; 8]; 8]> => crate::warp_prediction::avx512::clipped_u8_v4;
@@ -182,7 +181,7 @@ v4_entries! {
     fn optflow_tile_u16(preds: [&[u16]; 2], starts: [usize; 2], stride: usize, size: [usize; 2], distances: [i32; 2], downshift: u32, max: u16, quarters: bool) -> OptflowSums => crate::optflow::avx512::optflow_tile_u16_v4;
     fn average_u8(primary: &mut [u8], secondary: &[u8]) => crate::intra::average_u8_v4;
     fn average_u16(primary: &mut [u16], secondary: &[u16]) => crate::intra::average_u16_v4;
-    fn dequant_block(params: &DequantBlockParams, qm_weights: Option<&[u8]>, quant: &[i32], out: &mut [i32]) => crate::dequant_process::dequant_block_v4;
+    fn dequant_block(params: &DequantBlockParams, qm_weights: &[u8], quant: &[i32], out: &mut [i32]) => crate::dequant_process::dequant_block_v4;
     fn dequant_cctx_pair(params: [&DequantBlockParams; 2], qm_weights: [Option<&[u8]>; 2], quant: [&[i32]; 2], rotation: [i32; 2], u_out: &mut [i32], v_out: &mut [i32]) => crate::dequant_process::cctx::dequant_cctx_pair_v4;
 }
 

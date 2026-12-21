@@ -254,15 +254,15 @@ pub fn sum_samples_with_kernels<T: SummedSample>(
     #[cfg(target_arch = "x86_64")]
     if let Some(v4) = kernels.avx512_v4() {
         if let Some(bytes) = T::as_u8_slice(samples) {
-            if bytes.len() >= 64 {
+            if bytes.len() >= 768 {
                 return crate::avx512_v4::sample_sum_u8(v4, bytes, every_second);
             }
         } else if let Some(words) = T::as_u16_slice(samples) {
-            if words.len() >= 32 {
+            if words.len() >= 384 {
                 return crate::avx512_v4::sample_sum_u16(v4, words, every_second);
             }
         } else if let Some(signed) = T::as_i16_slice(samples)
-            && signed.len() >= 32
+            && signed.len() >= 384
         {
             return crate::avx512_v4::sample_sum_i16(v4, signed, every_second);
         }
@@ -821,7 +821,9 @@ mod tests {
             state as u16
         };
         let mut lengths: Vec<usize> = (0..=65).collect();
-        lengths.extend([95, 96, 97, 127, 128, 129, 131]);
+        lengths.extend([
+            95, 96, 97, 127, 128, 129, 131, 383, 384, 385, 416, 449, 767, 768, 769, 833, 834,
+        ]);
         for len in lengths {
             let cases = [
                 vec![0u16; len],

@@ -64,6 +64,7 @@ pub fn dequantize_cctx_pair_with_kernels(
     let out = [&mut u_out[..coded], &mut v_out[..coded]];
     #[cfg(target_arch = "x86_64")]
     if coded >= 32
+        && (u.qm.is_some() || v.qm.is_some())
         && (quant[0].is_empty() || quant[0].len() >= 16)
         && (quant[1].is_empty() || quant[1].len() >= 16)
         && let Some(v4) = kernels.avx512_v4()
@@ -169,7 +170,10 @@ fn cctx_dequant16_v4(
                 _mm512_setzero_si512()
             }
         } else {
-            let wc = w[start..].first_chunk::<16>().unwrap_or(&[0; 16]);
+            let wc = w
+                .get(start..)
+                .and_then(<[u8]>::first_chunk::<16>)
+                .unwrap_or(&[0; 16]);
             _mm512_cvtepu8_epi32(crate::avx512_v4::load_u8x16(wc))
         };
         super::qm_weighted_lanes_v4(base, wv)

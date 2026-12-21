@@ -401,7 +401,7 @@ pub fn average_intra_predictions_with_kernels<T: ReconSample>(
     }
     if let (Some(primary), Some(secondary)) = (T::u8_slice_mut(primary), T::u8_slice(secondary)) {
         #[cfg(target_arch = "x86_64")]
-        if primary.len() >= 64
+        if primary.len() >= 1024
             && let Some(v4) = kernels.avx512_v4()
         {
             crate::avx512_v4::average_u8(v4, primary, secondary);
@@ -419,7 +419,7 @@ pub fn average_intra_predictions_with_kernels<T: ReconSample>(
         (T::u16_slice_mut(primary), T::u16_slice(secondary))
     {
         #[cfg(target_arch = "x86_64")]
-        if primary.len() >= 32
+        if primary.len() >= 512
             && let Some(v4) = kernels.avx512_v4()
         {
             crate::avx512_v4::average_u16(v4, primary, secondary);
@@ -562,7 +562,7 @@ mod tests {
         let (be, sel) = (crate::test_backend(), KernelSelection::default());
         let colors = [3u16, 1000, 77, 512, 9, 1023, 0, 600];
         let ncolors = colors.map(|cv| cv >> 2);
-        for len in [16usize, 64, 256] {
+        for len in [16usize, 64, 256, 512, 528, 1024, 1040, 1056, 1072] {
             for pat in 0..4u8 {
                 let map: Vec<u8> = (0..len)
                     .map(|i| match pat {

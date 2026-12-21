@@ -135,27 +135,13 @@ pub fn dequantize_block_with_kernels(
 ) -> Result<usize> {
     let written = dequant_block_prefix(params, quant.len(), out.len())?;
     #[cfg(target_arch = "x86_64")]
-    if quant.len() >= 32
+    if let Some(qm) = &params.qm
+        && quant.len() >= 32
         && let Some(v4) = kernels.avx512_v4()
+        && let Some(weights) = qm.built_in_weights(quant.len())
     {
-        match &params.qm {
-            None => {
-                crate::avx512_v4::dequant_block(v4, params, None, quant, &mut out[..written]);
-                return Ok(written);
-            }
-            Some(qm) => {
-                if let Some(weights) = qm.built_in_weights(quant.len()) {
-                    crate::avx512_v4::dequant_block(
-                        v4,
-                        params,
-                        Some(weights),
-                        quant,
-                        &mut out[..written],
-                    );
-                    return Ok(written);
-                }
-            }
-        }
+        crate::avx512_v4::dequant_block(v4, params, weights, quant, &mut out[..written]);
+        return Ok(written);
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = kernels;
@@ -223,7 +209,7 @@ pub(crate) fn dequant_lanes_v4(
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 pub(crate) fn dequant_block_v4(
     params: &DequantBlockParams,
-    qm_weights: Option<&[u8]>,
+    qm_weights: &[u8],
     quant: &[i32],
     out: &mut [i32],
 ) {
@@ -254,18 +240,24 @@ pub(crate) fn dequant_block_v4(
     ];
     let first_base = crate::avx512_v4::load_i32x16(&first_arr);
     let ac_base = _mm512_set1_epi32(ac);
-    let qlen = quant.len().min(out.len());
-    let (qchunks, qtail) = quant[..qlen].as_chunks::<16>();
-    let (ochunks, _) = out[..qlen].as_chunks_mut::<16>();
-    let n = qchunks.len().min(ochunks.len());
+    let qlen = quant.len().min(out.len()).min(qm_weights.len());
+    let (Some(q_in), Some(w_in), Some(o_in)) = (
+        quant.get(..qlen),
+        qm_weights.get(..qlen),
+        out.get_mut(..qlen),
+    ) else {
+        return;
+    };
+    let (qchunks, qtail) = q_in.as_chunks::<16>();
+    let (wchunks, _) = w_in.as_chunks::<16>();
+    let (ochunks, _) = o_in.as_chunks_mut::<16>();
+    let n = qchunks.len().min(wchunks.len()).min(ochunks.len());
     for g in 0..n {
         let base = if g == 0 { first_base } else { ac_base };
-        let q2 = if let Some(w) = qm_weights {
-            let wc = w[16 * g..].first_chunk::<16>().unwrap_or(&[0; 16]);
-            qm_weighted_lanes_v4(base, _mm512_cvtepu8_epi32(crate::avx512_v4::load_u8x16(wc)))
-        } else {
-            base
-        };
+        let q2 = qm_weighted_lanes_v4(
+            base,
+            _mm512_cvtepu8_epi32(crate::avx512_v4::load_u8x16(&wchunks[g])),
+        );
         let coeff = crate::avx512_v4::load_i32x16(&qchunks[g]);
         crate::avx512_v4::store_i32x16(
             &mut ochunks[g],
@@ -273,38 +265,34 @@ pub(crate) fn dequant_block_v4(
         );
     }
     if !qtail.is_empty()
-        && let (Some(qsrc), Some(odst)) = (
-            quant[..qlen].last_chunk::<16>(),
-            out[..qlen].last_chunk_mut::<16>(),
+        && let (Some(qsrc), Some(wsrc), Some(odst)) = (
+            q_in.last_chunk::<16>(),
+            w_in.last_chunk::<16>(),
+            o_in.last_chunk_mut::<16>(),
         )
     {
         let coeff = crate::avx512_v4::load_i32x16(qsrc);
-        let q2 = if let Some(w) = qm_weights
-            && let Some(wsrc) = w.get(..qlen).and_then(<[u8]>::last_chunk::<16>)
-        {
-            qm_weighted_lanes_v4(
-                ac_base,
-                _mm512_cvtepu8_epi32(crate::avx512_v4::load_u8x16(wsrc)),
-            )
-        } else {
-            ac_base
-        };
+        let q2 = qm_weighted_lanes_v4(
+            ac_base,
+            _mm512_cvtepu8_epi32(crate::avx512_v4::load_u8x16(wsrc)),
+        );
         crate::avx512_v4::store_i32x16(odst, dequant_lanes_v4(coeff, q2, total_shift, bound));
     }
     let rem_zero = out.len().saturating_sub(qlen);
     if rem_zero > 0 {
+        debug_assert!(rem_zero < MAX_DEQUANT_DIM);
         let zero = _mm512_setzero_si512();
-        let (zchunks, ztail) = out[qlen..].as_chunks_mut::<16>();
-        for i in 0..zchunks.len() {
-            crate::avx512_v4::store_i32x16(&mut zchunks[i], zero);
+        if let Some(first) = out.get_mut(qlen..).and_then(<[i32]>::first_chunk_mut::<16>) {
+            crate::avx512_v4::store_i32x16(first, zero);
         }
-        if !ztail.is_empty() {
-            let keep = u16::MAX << (16 - ztail.len());
-            if let Some(last) = out.last_chunk_mut::<16>() {
-                let prev = crate::avx512_v4::load_i32x16(last);
-                let masked = core::arch::x86_64::_mm512_mask_mov_epi32(prev, keep, zero);
-                crate::avx512_v4::store_i32x16(last, masked);
-            }
+        let ztail = rem_zero & 15;
+        if ztail > 0
+            && let Some(last) = out.last_chunk_mut::<16>()
+        {
+            let keep = u16::MAX << (16 - ztail);
+            let prev = crate::avx512_v4::load_i32x16(last);
+            let masked = core::arch::x86_64::_mm512_mask_mov_epi32(prev, keep, zero);
+            crate::avx512_v4::store_i32x16(last, masked);
         }
     }
 }
@@ -755,7 +743,7 @@ mod tests {
                                     _ => (crate::lcg_next(&mut st) as i32) - (1 << 20),
                                 })
                                 .collect();
-                            for len in [1, 4, 7, 8, 9, samples - 5, samples] {
+                            for len in [1, 4, 7, 8, 9, 32, 33, 47, 48, 49, samples - 5, samples] {
                                 if len > samples {
                                     continue;
                                 }
@@ -776,6 +764,7 @@ mod tests {
                                     Ok(ref ev) => {
                                         assert_eq!(got.unwrap(), rows);
                                         assert_eq!(&act[..rows], &ev[..]);
+                                        assert!(act[rows..].iter().all(|&v| v == i32::MIN));
                                         #[cfg(target_arch = "x86_64")]
                                         if crate::wide_kernels::test_support::native_avx512()
                                             .is_some()
@@ -795,6 +784,7 @@ mod tests {
                                             .unwrap();
                                             assert_eq!(w512, rows);
                                             assert_eq!(&act512[..rows], &ev[..]);
+                                            assert!(act512[rows..].iter().all(|&v| v == i32::MIN));
                                         }
                                     }
                                     Err(err) => {
