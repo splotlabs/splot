@@ -479,11 +479,89 @@ impl MotionSearch {
         let open_loop = (self.me_seeds > 0)
             .then(|| self.open_loop_leaf(ref_frame, block))
             .flatten();
-        if self.fast_me >= 2 || (self.fast_me == 1 && self.source.max_level() == 0) {
+        if self.fast_me >= 2
+            || (self.fast_me == 1 && (self.source.max_level() == 0 || self.fast_md >= 1))
+            || (self.fast_me == 0 && self.fast_md >= 1)
+        {
+            let mut fast_seeds = [MotionVector::default(); 16];
+            let mut fast_seed_len = 0usize;
+            for &s in seeds {
+                if fast_seed_len < fast_seeds.len() {
+                    fast_seeds[fast_seed_len] = s;
+                    fast_seed_len += 1;
+                }
+            }
+            if self.fast_me == 0 && self.source.max_level() >= 2 {
+                let (_, _, width, height) = block;
+                let (left, top, _, _) = block;
+                let coarse = (width.min(height).ilog2().saturating_sub(2) as usize)
+                    .min(self.source.max_level());
+                let confident = open_loop
+                    .as_ref()
+                    .is_some_and(|leaf| leaf.sad <= self.me_seeds.saturating_mul(leaf.samples));
+                if coarse >= 2
+                    && !confident
+                    && let Ok(dims) = BlockDims::new(width >> coarse, height >> coarse)
+                    && let (Some(src_l), Some(ref_l)) =
+                        (self.source.level(coarse), reference.level(coarse))
+                {
+                    let (sx, sy) = ((left >> coarse) as i32, (top >> coarse) as i32);
+                    let scale = FULL << coarse;
+                    let at_coarse =
+                        |mv: MotionVector| (mv.col.div_euclid(scale), mv.row.div_euclid(scale));
+                    let mut best_c = (u64::MAX, (0i32, 0i32));
+                    let eval_c = |(dx, dy): (i32, i32)| -> Option<u64> {
+                        let s = src_l.block(sx, sy, dims.width(), dims.height())?;
+                        let p = ref_l.block(sx + dx, sy + dy, dims.width(), dims.height())?;
+                        let sad = kernels().sad(s, src_l.stride, p, ref_l.stride, dims);
+                        let mv = MotionVector {
+                            row: (dy * FULL) << coarse,
+                            col: (dx * FULL) << coarse,
+                        };
+                        Some(u64::from(sad) + self.rate(mv, pred_mv))
+                    };
+                    let open_seeds = open_loop
+                        .iter()
+                        .flat_map(|leaf| leaf.seeds.iter().flatten());
+                    for &seed in seeds
+                        .iter()
+                        .chain(&[MotionVector::default()])
+                        .chain(open_seeds)
+                    {
+                        let pos = at_coarse(seed);
+                        if let Some(c) = eval_c(pos)
+                            && c < best_c.0
+                        {
+                            best_c = (c, pos);
+                        }
+                    }
+                    let (cx, cy) = best_c.1;
+                    for dy in -1..=1 {
+                        for dx in -1..=1 {
+                            let pos = (cx + dx, cy + dy);
+                            if let Some(c) = eval_c(pos)
+                                && c < best_c.0
+                            {
+                                best_c = (c, pos);
+                            }
+                        }
+                    }
+                    let cmv = MotionVector {
+                        row: (best_c.1.1 * FULL) << coarse,
+                        col: (best_c.1.0 * FULL) << coarse,
+                    };
+                    if fast_seed_len < fast_seeds.len()
+                        && !fast_seeds[..fast_seed_len].contains(&cmv)
+                    {
+                        fast_seeds[fast_seed_len] = cmv;
+                        fast_seed_len += 1;
+                    }
+                }
+            }
             let ((dx, dy), vertical_axis, _, exact) = self.fast_fullpel_capped(
                 (&reference.full, Some(ref_frame)),
                 block,
-                seeds,
+                &fast_seeds[..fast_seed_len],
                 open_loop.as_ref(),
                 pred,
                 16,
@@ -581,6 +659,8 @@ impl MotionSearch {
             .is_some_and(|leaf| leaf.sad <= self.me_seeds.saturating_mul(leaf.samples));
         let radius = if confident {
             1
+        } else if self.fast_md >= 1 {
+            (self.range >> coarse).clamp(1, 2)
         } else {
             (self.range >> coarse).clamp(1, 32)
         };
@@ -588,11 +668,12 @@ impl MotionSearch {
         for dy in -radius..=radius {
             consider_row(&mut best, coarse, (cx, cy + dy), radius);
         }
+        let fine_radius = if self.fast_md >= 1 { 1 } else { 2 };
         for level in (0..coarse).rev() {
             let (cx, cy) = (best.1.0 * 2, best.1.1 * 2);
             best = (u64::MAX, (cx, cy));
-            for dy in -2..=2 {
-                consider_row(&mut best, level, (cx, cy + dy), 2);
+            for dy in -fine_radius..=fine_radius {
+                consider_row(&mut best, level, (cx, cy + dy), fine_radius);
             }
         }
         if coarse > 0 {
@@ -622,7 +703,7 @@ impl MotionSearch {
         if exact {
             return Ok(mv);
         }
-        if self.fast_me > 0 {
+        if self.fast_me > 0 || self.fast_md >= 1 {
             return self.fast_subpel(syntax, ref_frame, block, mv, pred, false);
         }
         if self.subpel_depth == 0 {
@@ -664,6 +745,7 @@ impl MotionSearch {
         (pos, vert)
     }
 
+    #[inline(never)]
     fn fast_fullpel_capped(
         &self,
         (reference, ref_frame): (&Plane<u16>, Option<usize>),
@@ -818,7 +900,10 @@ impl MotionSearch {
             }
         }
         let limit = self.range.max(0);
-        if limit == 0 {
+        if limit == 0
+            || (self.fast_me >= 3
+                && (u64::from(best_sad) << decimate) <= (((width * height) as u64) >> 2))
+        {
             return (best.1, false, best.0, false);
         }
         let origin = best.1;
@@ -964,7 +1049,7 @@ impl MotionSearch {
         }
         let mut best_cost = self.subpel_cost(syntax, ref_frame, block, mv, pred)?;
         let steps = [FULL / 2, FULL / 4, FULL / 8];
-        let depth = if self.fast_me == 1 {
+        let depth = if self.fast_me <= 1 {
             usize::from(self.subpel_depth).min(steps.len())
         } else {
             1
@@ -992,7 +1077,7 @@ impl MotionSearch {
                     (best_cost, mv) = (cost, candidate);
                 }
             }
-            if self.fast_me == 1 {
+            if self.fast_me <= 1 && (self.fast_md == 0 || step == FULL / 2) {
                 let diag = MotionVector {
                     row: center.row + if card[0] <= card[1] { -step } else { step },
                     col: center.col + if card[2] <= card[3] { -step } else { step },
@@ -1069,6 +1154,7 @@ impl MotionSearch {
         )
     }
 
+    #[inline(never)]
     fn fast_subpel_sad(
         &self,
         syntax: &IntraTileSyntax,
