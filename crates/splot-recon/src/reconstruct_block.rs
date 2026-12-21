@@ -6,7 +6,7 @@
 
 use splot_core::simd::SimdBackend;
 
-use crate::dequant_process::{DequantBlockParams, dequantize_block_with};
+use crate::dequant_process::{DequantBlockParams, dequantize_block_with_kernels};
 use crate::inverse_transform_2d_outer::{InverseTransform2dOuter, inverse_transform_2d_outer_with};
 use crate::reconstruct::reconstruct_add_residual_with;
 use crate::secondary_transform::{
@@ -89,7 +89,7 @@ pub fn dequantize_with_secondary_and_backend(
     dequant: &mut [i32],
 ) -> Result<usize> {
     let Some(secondary) = secondary else {
-        return dequantize_block_with(backend, params, quant, dequant);
+        return dequantize_block_with_kernels(backend, kernels, params, quant, dequant);
     };
     if params.qm.is_none()
         && (params.tx_width, params.tx_height) == (secondary.w, secondary.h)
@@ -105,7 +105,7 @@ pub fn dequantize_with_secondary_and_backend(
             SecondaryOutput::Full(dequant),
         );
     }
-    let coded = dequantize_block_with(backend, params, quant, dequant)?;
+    let coded = dequantize_block_with_kernels(backend, kernels, params, quant, dequant)?;
     secondary_inverse_transform_prefix_with(backend, kernels, dequant, coded, secondary)
 }
 

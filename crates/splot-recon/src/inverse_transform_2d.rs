@@ -7,8 +7,8 @@ use fearless_simd::{Bytes as _, Simd, SimdBase as _, i32x4, i64x2};
 use splot_core::simd::SimdBackend;
 
 use crate::inverse_transform::{InverseTransform1dType, Kernel1d, select_kernel};
-use crate::inverse_transform_2d_8bit::{Transform8, inverse_transform_2d_8bit_with};
-use crate::{BitDepth, ReconError, Result};
+use crate::inverse_transform_2d_8bit::{Transform8, inverse_transform_2d_8bit_with_kernels};
+use crate::{BitDepth, KernelSelection, ReconError, Result};
 
 const MAX_DIM: usize = 32;
 const MIN_LOG2_DIM: u32 = 2;
@@ -202,12 +202,38 @@ pub(super) fn inverse_transform_2d_with_scratch_and_backend(
     residual: &mut [i32],
     intermediate: &mut [i32; MAX_DIM * MAX_DIM],
 ) -> Result<()> {
+    inverse_transform_2d_with_scratch_and_backend_kernels(
+        backend,
+        KernelSelection::default(),
+        params,
+        dequant,
+        residual,
+        intermediate,
+    )
+}
+
+#[inline]
+pub(super) fn inverse_transform_2d_with_scratch_and_backend_kernels(
+    backend: SimdBackend,
+    kernels: KernelSelection,
+    params: &InverseTransform2d,
+    dequant: &[i32],
+    residual: &mut [i32],
+    intermediate: &mut [i32; MAX_DIM * MAX_DIM],
+) -> Result<()> {
     let (expected, stage) = prepare_inverse_transform_2d(params, dequant.len(), residual.len())?;
     let Transform2dStage::Matrix(transform) = stage else {
         splot_core::with_simd!(backend, simd => walsh_hadamard_4x4(simd, dequant, residual));
         return Ok(());
     };
-    if inverse_transform_2d_8bit_with(backend, transform, dequant, residual, intermediate) {
+    if inverse_transform_2d_8bit_with_kernels(
+        backend,
+        kernels,
+        transform,
+        dequant,
+        residual,
+        intermediate,
+    ) {
         return Ok(());
     }
     Err(ReconError::BufferLengthMismatch {

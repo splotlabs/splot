@@ -5,7 +5,7 @@ use fearless_simd::{Simd, i32x4, prelude::*};
 use splot_recon::math::round2_signed_i32;
 use splot_recon::{
     BilinearOverlapCarry, CompoundCells, OptflowScratch, OptflowSums, REFINEMV_SEARCH_AREA,
-    SearchPlane, derive_optflow_mv_deltas_into_with, optflow_unit_8x8_with,
+    SearchPlane, optflow_unit_8x8_with,
 };
 
 use super::*;
@@ -93,6 +93,7 @@ pub(super) fn tip_unit_motion_cell<T: ReconSample>(
     for ((luma, mv), prediction) in luma.iter().zip(mvs).zip(&mut predictions) {
         initial_luma_prediction::<_, 0>(
             backend,
+            splot_recon::KernelSelection::default(),
             luma,
             (at, [8, 8]),
             mv,
@@ -174,6 +175,7 @@ impl<'a, T: ReconSample> LumaReference<'a, T> {
 
 pub(super) fn initial_luma_prediction<T: ReconSample, const INSET: usize>(
     backend: splot_core::simd::SimdBackend,
+    kernels: splot_recon::KernelSelection,
     luma: &LumaReference<'_, T>,
     ([x, y], [w, h]): ([i32; 2], [usize; 2]),
     mv: MotionVector,
@@ -243,7 +245,8 @@ pub(super) fn initial_luma_prediction<T: ReconSample, const INSET: usize>(
     if splot_recon::subpel_predict_bilinear_u8_with(backend, view, &params, output, w) {
         return Ok(());
     }
-    subpel_predict_block_strided_into_with(backend, view, &params, output, w).map_err(Into::into)
+    subpel_predict_block_strided_into_with_kernels(backend, kernels, view, &params, output, w)
+        .map_err(Into::into)
 }
 
 /// The first column and row, in 1/16 samples, of the search window of the unit at `at`.
@@ -255,6 +258,7 @@ pub(super) fn search_start([x, y]: [i32; 2], candidate: MotionVector) -> [i32; 2
 
 pub(super) fn search_windows<T: ReconSample, P: ReconSample>(
     backend: splot_core::simd::SimdBackend,
+    kernels: splot_recon::KernelSelection,
     luma: &[LumaReference<'_, T>; 2],
     (at, size): ([i32; 2], [usize; 2]),
     candidates: [MotionVector; 2],
@@ -264,8 +268,9 @@ pub(super) fn search_windows<T: ReconSample, P: ReconSample>(
     let [Some(first), Some(second)] = [&luma[0].search, &luma[1].search] else {
         return Err(crate::DecodeHeaderStateError::InvalidInterBlockModeState.into());
     };
-    splot_recon::refinemv_search_windows_with(
+    splot_recon::refinemv_search_windows_with_kernels(
         backend,
+        kernels,
         [first, second],
         candidates.map(|mv| search_start(at, mv)),
         size,
@@ -317,11 +322,13 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         chroma_cell: Option<(usize, usize)>,
         program: &mut GridProgram,
     ) -> Result<()> {
+        let kernels = sink.kernels();
         let (luma_rect, edge) = self.visible_rect(PlaneId::Y, (0, 0))?;
         let luma = sink
             .rect_mut(PlaneId::Y, luma_rect)
             .ok_or(DecodeHeaderStateError::InvalidBlockGeometry)?;
         self.dispatch_cell::<RUNS, TIP>(
+            kernels,
             luma_cell,
             PlaneId::Y,
             [luma, (&mut [][..], 0)],
@@ -353,11 +360,12 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         let chroma = sink
             .chroma_rects_mut(chroma_rect)
             .ok_or(DecodeHeaderStateError::InvalidBlockGeometry)?;
-        self.dispatch_cell::<RUNS, TIP>(chroma_cell, PlaneId::U, chroma, program, edge)
+        self.dispatch_cell::<RUNS, TIP>(kernels, chroma_cell, PlaneId::U, chroma, program, edge)
     }
 
     fn dispatch_cell<const RUNS: bool, const TIP: bool>(
         &self,
+        kernels: splot_recon::KernelSelection,
         cell @ (w, h): (usize, usize),
         plane: PlaneId,
         outputs: [(&mut [T], usize); 2],
@@ -382,9 +390,9 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
             (sub_x, sub_y)
         };
         if edge {
-            self.plane_edge([w, h], (sub, TIP), plane, outputs, program)
+            self.plane_edge(kernels, [w, h], (sub, TIP), plane, outputs, program)
         } else {
-            self.plane_interior::<RUNS, TIP>(cell, sub, plane, outputs, program)
+            self.plane_interior::<RUNS, TIP>(kernels, cell, sub, plane, outputs, program)
         }
     }
 
@@ -460,6 +468,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
     #[inline(never)]
     fn plane_interior<const RUNS: bool, const TIP: bool>(
         &self,
+        kernels: splot_recon::KernelSelection,
         (w, h): (usize, usize),
         sub: (u32, u32),
         plane: PlaneId,
@@ -495,8 +504,9 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         {
             let whole = |v: Option<[&PlaneSlice<'_, T>; 2]>, (out, s): &mut (&mut [T], usize)| {
                 v.map_or(Ok(true), |[first, second]| {
-                    subpel_predict_block_compound_average_fast_validated_strided_into_with(
+                    splot_recon::subpel_predict_block_compound_average_fast_validated_strided_into_with_kernels(
                         self.backend,
+                        kernels,
                         first,
                         &params0,
                         second,
@@ -523,6 +533,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         } = program;
         program.clear();
         let cell_in = CellInputs {
+            kernels,
             bit_depth,
             interp: self.block.interp,
             cwp_weight: self.cwp_weight,
@@ -590,6 +601,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                     views[1].map(|v| (v, &mut second[row * *second_stride..], *second_stride));
                 let found = predict_fullpel_runs(
                     self.backend,
+                    kernels,
                     &prediction,
                     self.cells,
                     refine,
@@ -692,6 +704,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
     #[inline(never)]
     fn plane_edge(
         &self,
+        kernels: splot_recon::KernelSelection,
         [w, h]: [usize; 2],
         (sub, tip): ((u32, u32), bool),
         plane: PlaneId,
@@ -708,6 +721,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
             pred, intermediate, ..
         } = program;
         let cell_in = CellInputs {
+            kernels,
             bit_depth,
             interp: self.block.interp,
             cwp_weight: self.cwp_weight,
@@ -826,6 +840,7 @@ fn update_area_bounds(
 }
 
 struct CellInputs {
+    kernels: splot_recon::KernelSelection,
     bit_depth: splot_recon::BitDepth,
     interp: InterpolationFilter,
     cwp_weight: i16,
@@ -845,8 +860,9 @@ fn run_program<T: ReconSample>(
     if program.is_empty() {
         return Ok(());
     }
-    let written = splot_recon::subpel_compound_cells_with(
+    let written = splot_recon::subpel_compound_cells_with_kernels(
         backend,
+        cell_in.kernels,
         planes.each_mut().map(|plane| {
             let (views, output, stride) = plane.as_mut()?;
             Some((*views, &mut **output, *stride))
@@ -943,6 +959,7 @@ fn predict_cell<T: ReconSample>(
     else {
         return Ok(super::predict_compound_average_into(
             backend,
+            cell_in.kernels,
             views,
             params,
             cell_in.cwp_weight,
@@ -958,8 +975,9 @@ fn predict_cell<T: ReconSample>(
         .zip([&mut *pred0, &mut *pred1])
         .zip(params)
     {
-        subpel_predict_block_compound_intermediate_into_with(
+        splot_recon::subpel_predict_block_compound_intermediate_into_with_kernels(
             backend,
+            cell_in.kernels,
             view,
             params,
             Some(intermediate),

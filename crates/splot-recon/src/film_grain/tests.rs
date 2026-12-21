@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use splot_core::headers::film_grain::FilmGrainModel;
+use splot_core::headers::film_grain::{FilmGrainModel, FilmGrainScalingPoint};
 use splot_core::obu::{ParsedObu, PayloadStatus};
+use splot_core::simd::{SimdPolicy, resolve_backend};
 use splot_core::stream::{ParsedBitstream, parse_bitstream_partial};
 use splot_core::types::ObuType;
 
@@ -13,8 +14,8 @@ use super::{
     scale_lut, scaling_points_for_plane, stripe_count, stripe_row_slice,
 };
 use crate::{
-    BitDepth, DecodedFrame, DecodedFrameInfo, FramePlanes, OutputIndex, PixelFormat, Plane,
-    PlaneRect, PlaneSize, ReconSample,
+    BitDepth, DecodedFrame, DecodedFrameInfo, FramePlaneSamples, FramePlanes, KernelSelection,
+    OutputIndex, PixelFormat, Plane, PlaneRect, PlaneSize, ReconSample,
 };
 
 mod registered;
@@ -474,4 +475,103 @@ fn film_grain_matches_oracle_across_formats_depths_and_tables() {
     let mut lut = [0i32; SCALING_LUT_LEN];
     init_scaling_lut(&base.point_y, &mut lut);
     assert_eq!(scale_lut(&lut, 500, 8), lut[255]);
+}
+
+#[test]
+fn film_grain_large_stripe_matches_oracle() {
+    fn check<T: ReconSample>(
+        backend: splot_core::simd::SimdBackend,
+        selections: [KernelSelection; 2],
+        frame: &DecodedFrame<T>,
+        model: &FilmGrainModel,
+        seed: u16,
+        want: &[u16],
+        ctx: &str,
+    ) {
+        for kernels in selections {
+            let got = apply_film_grain_into_with(
+                backend,
+                kernels,
+                frame,
+                model,
+                seed,
+                FramePlaneSamples::default(),
+            )
+            .unwrap();
+            assert_eq!(output_samples(&got), want, "{ctx}");
+        }
+    }
+    let resolved = resolve_backend(SimdPolicy::Auto).unwrap();
+    let (backend, selections) = (
+        resolved.backend(),
+        [KernelSelection::default(), KernelSelection::of(resolved)],
+    );
+    let (mut rng, base) = (TestRng(0x5a17_9c31_d4e2_6b0f), film_grain_model());
+    let pt = FilmGrainScalingPoint::new;
+    let cases = [
+        (PixelFormat::Yuv420, 513, 65, false, 0u8, 0u8),
+        (PixelFormat::Yuv420, 513, 65, true, 1, 1),
+        (PixelFormat::Yuv444, 128, 65, false, 2, 2),
+        (PixelFormat::Yuv444, 129, 65, true, 3, 3),
+        (PixelFormat::Yuv420, 513, 65, false, 0, 3),
+        (PixelFormat::Yuv444, 129, 65, false, 1, 3),
+        (PixelFormat::Yuv420, 513, 65, false, 3, 2),
+        (PixelFormat::Yuv420, 513, 65, true, 2, 3),
+    ];
+    for (idx, &(fmt, width, height, from_luma, table_kind, pattern)) in cases.iter().enumerate() {
+        let mut model = base.clone();
+        (model.overlap_flag, model.film_grain_block_size) = (true, true);
+        model.chroma_scaling_from_luma = from_luma;
+        model.clip_to_restricted_range = idx & 1 != 0;
+        let pts = match table_kind {
+            0 => vec![pt(0, 0), pt(128, 255), pt(255, 12)],
+            1 => vec![pt(0, 40), pt(255, 55)],
+            2 => vec![pt(0, 96), pt(255, 96)],
+            _ => vec![pt(0, 260), pt(128, 520), pt(255, 340)],
+        };
+        let n = pts.len() as u8;
+        (model.num_y_points, model.num_cb_points, model.num_cr_points) = (n, n, n);
+        (model.point_y, model.point_cb, model.point_cr) = (pts.clone(), pts.clone(), pts);
+        let seed = rng.next() as u16;
+        let count = fmt
+            .chroma_size(PlaneSize::new(width, height).unwrap())
+            .unwrap()
+            .map_or(width * height, |cs| {
+                width * height + 2 * cs.width() * cs.height()
+            });
+        for depth in [BitDepth::Eight, BitDepth::Ten] {
+            let max_val = depth.max_sample();
+            let samples: Vec<u16> = (0..count)
+                .map(|i| match pattern {
+                    0 => 0,
+                    1 => max_val,
+                    2 => [0, max_val][i & 1],
+                    _ => (rng.next() % (u32::from(max_val) + 1)) as u16,
+                })
+                .collect();
+            let wide = frame_at_depth::<u16>(width, height, fmt, depth, &samples);
+            let want = reference_output(&wide, &model, seed);
+            check(
+                backend,
+                selections,
+                &wide,
+                &model,
+                seed,
+                &want,
+                &format!("large {idx} u16 {depth:?}"),
+            );
+            if depth == BitDepth::Eight {
+                let narrow = frame_at_depth::<u8>(width, height, fmt, depth, &samples);
+                check(
+                    backend,
+                    selections,
+                    &narrow,
+                    &model,
+                    seed,
+                    &want,
+                    &format!("large {idx} u8"),
+                );
+            }
+        }
+    }
 }

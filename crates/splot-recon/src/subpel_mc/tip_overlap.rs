@@ -156,11 +156,11 @@ pub(super) fn bilinear_blend_rows<S: Simd, T: ReconSample>(
 fn word_blend_rows<S: Simd>(top: u16x8<S>, bottom: u16x8<S>, v: u16) -> u16x8<S> {
     let simd = top.simd;
     #[cfg(target_arch = "x86_64")]
-    if simd.level().as_avx2().is_some() {
-        let delta = (bottom - top).bitcast::<i16x8<S>>();
-        let (lo, hi) = simd.widening_mul_i16x8(delta + delta, i16x8::splat(simd, (v << 11) as i16));
-        let scaled = simd.narrow_i32x4(lo >> 16, hi >> 16).bitcast::<u16x8<S>>();
-        return (top + scaled + 8) >> 4;
+    if let Some(avx2) = simd.level().as_avx2() {
+        return u16x8::load_array(
+            simd,
+            avx2_blend_rows8(avx2, top.to_array(), bottom.to_array(), v),
+        );
     }
     let weights = simd.zip_low_i16x8(
         i16x8::splat(simd, 16 - v as i16),
@@ -170,6 +170,18 @@ fn word_blend_rows<S: Simd>(top: u16x8<S>, bottom: u16x8<S>, v: u16) -> u16x8<S>
     let blend = |pair| (simd.pairwise_dot_product_i16x8(pair, weights) + 128) >> 8;
     simd.saturating_narrow_i32x4(blend(a), blend(b)).bitcast()
 }
+
+#[cfg(target_arch = "x86_64")]
+fearless_simd::kernel!(
+    #[inline]
+    fn avx2_blend_rows8(avx2: Avx2, top: [u16; 8], bottom: [u16; 8], v: u16) -> [u16; 8] {
+        use core::arch::x86_64::{_mm_mulhi_epi16, _mm_set1_epi16};
+        let [top, bottom] = [top, bottom].map(|row| u16x8::load_array(avx2, row));
+        let delta = bottom - top;
+        let scaled = _mm_mulhi_epi16((delta + delta).into(), _mm_set1_epi16((v << 11) as i16));
+        ((top + u16x8::simd_from(avx2, scaled) + 8) >> 4).to_array()
+    }
+);
 
 /// [`bilinear_blend_rows`] of sixteen ten-bit columns.
 #[expect(clippy::inline_always)]

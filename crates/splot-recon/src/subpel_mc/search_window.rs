@@ -13,6 +13,7 @@ const fn window_reach(width: usize) -> usize {
 #[inline]
 pub(super) fn bilinear_window_u8<T: ReconSample>(
     backend: SimdBackend,
+    kernels: crate::KernelSelection,
     plane: &super::SearchPlane<'_, T>,
     start: [i32; 2],
     [w, h]: [usize; 2],
@@ -24,16 +25,17 @@ pub(super) fn bilinear_window_u8<T: ReconSample>(
         let stride = plane.view.stride_samples();
         let source = T::u8_slice(plane.view.samples())?.get(y as usize * stride + x as usize..)?;
         if (h - 2) * stride + window_reach(w) <= source.len() {
-            filter_window(backend, source, stride, start, [w, h], output);
+            filter_window(backend, kernels, source, stride, start, [w, h], output);
             return Some(());
         }
     }
-    border_window(backend, plane, start, [w, h], output)
+    border_window(backend, kernels, plane, start, [w, h], output)
 }
 
 #[inline(never)]
 fn border_window<T: ReconSample>(
     backend: SimdBackend,
+    kernels: crate::KernelSelection,
     plane: &super::SearchPlane<'_, T>,
     start: [i32; 2],
     size @ [w, h]: [usize; 2],
@@ -49,7 +51,15 @@ fn border_window<T: ReconSample>(
         && let Some((source, stride, origin)) =
             view.direct_padded_border_window(x, y, w - 1, h - 1, reach, params.bounds())
     {
-        filter_window(backend, &source[origin..], stride, start, size, output);
+        filter_window(
+            backend,
+            kernels,
+            &source[origin..],
+            stride,
+            start,
+            size,
+            output,
+        );
         return Some(());
     }
     super::refinemv_window::predict_window(backend, view, &params, output)
@@ -58,12 +68,15 @@ fn border_window<T: ReconSample>(
 #[inline]
 fn filter_window(
     backend: SimdBackend,
+    kernels: crate::KernelSelection,
     source: &[u8],
     stride: usize,
     start: [i32; 2],
     [w, h]: [usize; 2],
     output: &mut [u8],
 ) {
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = kernels;
     let phases = start.map(|start| (start & SUBPEL_MASK) as u8);
     if phases == [0, 0] {
         if w == 16 {
@@ -71,6 +84,13 @@ fn filter_window(
         } else {
             copy_fullpel_rows::<24>(source, stride, h, output);
         }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if w == 16
+        && let Some(v4) = kernels.avx512_v4()
+        && crate::avx512_v4::refinemv_window_u8(v4, source, [0, stride], [w, h], phases, output)
+    {
         return;
     }
     #[cfg(target_arch = "x86_64")]
@@ -245,8 +265,21 @@ const MASK_HIGH4_16: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 2
 pub fn refinemv_area_sad_with<T: ReconSample>(
     backend: SimdBackend,
     areas: [(&[T], usize); 2],
+    size: [usize; 2],
+) -> Option<u32> {
+    refinemv_area_sad_with_kernels(backend, crate::KernelSelection::default(), areas, size)
+}
+
+/// [`refinemv_area_sad_with`] using caller-selected `kernels`.
+#[doc(hidden)]
+#[must_use]
+pub fn refinemv_area_sad_with_kernels<T: ReconSample>(
+    backend: SimdBackend,
+    kernels: crate::KernelSelection,
+    areas: [(&[T], usize); 2],
     size @ [w, h]: [usize; 2],
 ) -> Option<u32> {
+    let _ = kernels;
     if !matches!([w, h], [12 | 20, 12 | 20]) {
         return None;
     }
@@ -256,6 +289,10 @@ pub fn refinemv_area_sad_with<T: ReconSample>(
     let (first, second) = (first?, second?);
     let (Some(first), Some(second)) = (T::u8_slice(first), T::u8_slice(second)) else {
         let planes = [T::u16_slice(first)?, T::u16_slice(second)?];
+        #[cfg(target_arch = "x86_64")]
+        if let Some(avx2) = backend.avx2_token() {
+            return Some(avx2::area_sad_u16(avx2, planes, strides, size));
+        }
         return Some(splot_core::with_simd!(backend, simd => {
             generic::area_sad_u16(simd, planes, strides, size)
         }));
@@ -612,6 +649,86 @@ pub(super) mod avx2 {
                 }
             }
             _mm_cvtsi128_si64(fold(sum)) as u32
+        }
+    );
+
+    fearless_simd::kernel!(
+        #[inline]
+        pub(in crate::subpel_mc) fn area_sad_u16(
+            t: Avx2,
+            planes: [&[u16]; 2],
+            strides: [usize; 2],
+            size: [usize; 2],
+        ) -> u32 {
+            use fearless_simd::{u16x8, u16x16, u32x8};
+            let [w, h] = size;
+            let mask12: __m256i = u16x16::load_array(
+                t,
+                [
+                    u16::MAX,
+                    u16::MAX,
+                    u16::MAX,
+                    u16::MAX,
+                    u16::MAX,
+                    u16::MAX,
+                    u16::MAX,
+                    u16::MAX,
+                    u16::MAX,
+                    u16::MAX,
+                    u16::MAX,
+                    u16::MAX,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            )
+            .into();
+            let high4: __m128i =
+                u16x8::load_array(t, [0, 0, 0, 0, u16::MAX, u16::MAX, u16::MAX, u16::MAX]).into();
+            let mut acc = _mm256_setzero_si256();
+            let mut row = 0;
+            while row < h {
+                if let (Some(x), Some(y)) = (
+                    planes[0]
+                        .get(row * strides[0]..)
+                        .and_then(<[u16]>::first_chunk::<16>),
+                    planes[1]
+                        .get(row * strides[1]..)
+                        .and_then(<[u16]>::first_chunk::<16>),
+                ) {
+                    let vx: __m256i = u16x16::load_array_ref(t, x).into();
+                    let vy: __m256i = u16x16::load_array_ref(t, y).into();
+                    let mut diff =
+                        _mm256_sub_epi16(_mm256_max_epu16(vx, vy), _mm256_min_epu16(vx, vy));
+                    if w == 12 {
+                        diff = _mm256_and_si256(diff, mask12);
+                    }
+                    let lo = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(diff));
+                    let hi = _mm256_cvtepu16_epi32(_mm256_extracti128_si256::<1>(diff));
+                    acc = _mm256_add_epi32(acc, _mm256_add_epi32(lo, hi));
+                }
+                if w == 20
+                    && let (Some(x), Some(y)) = (
+                        planes[0]
+                            .get(row * strides[0] + 12..)
+                            .and_then(<[u16]>::first_chunk::<8>),
+                        planes[1]
+                            .get(row * strides[1] + 12..)
+                            .and_then(<[u16]>::first_chunk::<8>),
+                    )
+                {
+                    let vx: __m128i = u16x8::load_array_ref(t, x).into();
+                    let vy: __m128i = u16x8::load_array_ref(t, y).into();
+                    let diff = _mm_and_si128(
+                        _mm_sub_epi16(_mm_max_epu16(vx, vy), _mm_min_epu16(vx, vy)),
+                        high4,
+                    );
+                    acc = _mm256_add_epi32(acc, _mm256_cvtepu16_epi32(diff));
+                }
+                row += 2;
+            }
+            u32x8::simd_from(t, acc).to_array().into_iter().sum()
         }
     );
 

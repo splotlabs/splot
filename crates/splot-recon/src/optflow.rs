@@ -9,8 +9,11 @@ use splot_core::simd::SimdBackend;
 use crate::error::{len_err, ovf, param_err, zero_dim};
 #[cfg(test)]
 use crate::math::round2_signed_i32;
+use crate::wide_kernels::KernelSelection;
 use crate::{BitDepth, ReconSample, Result};
 
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod avx512;
 #[cfg(target_arch = "x86_64")]
 mod x86_sums;
 
@@ -97,6 +100,35 @@ pub fn derive_optflow_mv_deltas_into_with<'a, P: ReconSample>(
     distances: [i32; 2],
     scratch: &'a mut OptflowScratch,
 ) -> Result<&'a [[[i32; 2]; 2]]> {
+    derive_optflow_mv_deltas_into_with_kernels(
+        backend,
+        KernelSelection::default(),
+        preds,
+        starts,
+        stride,
+        [width, height],
+        unit_size,
+        bit_depth,
+        distances,
+        scratch,
+    )
+}
+
+/// Derives AV2 § 7.13.3.9 optical-flow deltas for each `unit_size` square using `backend` and `kernels`.
+#[expect(clippy::too_many_arguments)]
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
+pub fn derive_optflow_mv_deltas_into_with_kernels<'a, P: ReconSample>(
+    backend: SimdBackend,
+    kernels: KernelSelection,
+    preds: [&[P]; 2],
+    starts: [usize; 2],
+    stride: usize,
+    [width, height]: [usize; 2],
+    unit_size: usize,
+    bit_depth: BitDepth,
+    distances: [i32; 2],
+    scratch: &'a mut OptflowScratch,
+) -> Result<&'a [[[i32; 2]; 2]]> {
     let Some(weights) = prepare_optflow_deltas(
         preds,
         starts,
@@ -109,7 +141,7 @@ pub fn derive_optflow_mv_deltas_into_with<'a, P: ReconSample>(
         return Ok(&scratch.deltas);
     };
     let block = (preds, starts, stride, [width, height], unit_size);
-    splot_core::with_simd!(backend, simd => block_deltas(simd, block, weights, &mut scratch.deltas));
+    splot_core::with_simd!(backend, simd => block_deltas(simd, kernels, block, weights, &mut scratch.deltas));
     Ok(&scratch.deltas)
 }
 
@@ -127,6 +159,7 @@ type Tile<'a, P> = ([&'a [P]; 2], [usize; 2], usize);
 #[inline]
 fn block_deltas<S: Simd, P: ReconSample>(
     simd: S,
+    kernels: KernelSelection,
     (preds, starts, stride, [width, height], unit_size): Block<'_, P>,
     weights: Weights,
     deltas: &mut [[[i32; 2]; 2]],
@@ -138,13 +171,62 @@ fn block_deltas<S: Simd, P: ReconSample>(
         while y < height {
             let mut x = 0;
             while x < width {
-                let tile = (preds, starts.map(|start| start + y * stride + x), stride);
+                let tile_starts = starts.map(|start| start + y * stride + x);
+                let tile = (preds, tile_starts, stride);
                 let size = [width - x, height - y].map(|size| size.min(GRADIENT_UNIT));
-                let sums = match size {
-                    [16, 16] => tile_sums::<S, P, 16, 16>(simd, tile, weights),
-                    [16, _] => tile_sums::<S, P, 16, 8>(simd, tile, weights),
-                    [_, 16] => tile_sums::<S, P, 8, 16>(simd, tile, weights),
-                    _ => tile_8x8(simd, tile, weights, unit_size == 4),
+                #[cfg(target_arch = "x86_64")]
+                let sums = if let Some(v4) = kernels.avx512_v4()
+                    && (size == [16, 16] || size == [16, 8] || size == [8, 8])
+                {
+                    if let (Some(p0), Some(p1)) = (P::u8_slice(preds[0]), P::u8_slice(preds[1])) {
+                        crate::avx512_v4::optflow_tile_u8(
+                            v4,
+                            [p0, p1],
+                            tile_starts,
+                            stride,
+                            size,
+                            weights.distances,
+                            weights.downshift,
+                            unit_size == 4,
+                        )
+                    } else if let (Some(p0), Some(p1)) =
+                        (P::u16_slice(preds[0]), P::u16_slice(preds[1]))
+                    {
+                        crate::avx512_v4::optflow_tile_u16(
+                            v4,
+                            [p0, p1],
+                            tile_starts,
+                            stride,
+                            size,
+                            weights.distances,
+                            weights.downshift,
+                            weights.max,
+                            unit_size == 4,
+                        )
+                    } else {
+                        match size {
+                            [16, 16] => tile_sums::<S, P, 16, 16>(simd, tile, weights),
+                            [16, _] => tile_sums::<S, P, 16, 8>(simd, tile, weights),
+                            _ => tile_8x8(simd, tile, weights, unit_size == 4),
+                        }
+                    }
+                } else {
+                    match size {
+                        [16, 16] => tile_sums::<S, P, 16, 16>(simd, tile, weights),
+                        [16, _] => tile_sums::<S, P, 16, 8>(simd, tile, weights),
+                        [_, 16] => tile_sums::<S, P, 8, 16>(simd, tile, weights),
+                        _ => tile_8x8(simd, tile, weights, unit_size == 4),
+                    }
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let sums = {
+                    let _ = kernels;
+                    match size {
+                        [16, 16] => tile_sums::<S, P, 16, 16>(simd, tile, weights),
+                        [16, _] => tile_sums::<S, P, 16, 8>(simd, tile, weights),
+                        [_, 16] => tile_sums::<S, P, 8, 16>(simd, tile, weights),
+                        _ => tile_8x8(simd, tile, weights, unit_size == 4),
+                    }
                 };
                 if sums[3..] != [[0; 8]; 2] {
                     let solved = solve_units(simd, &sums, weights.distances);
@@ -340,19 +422,158 @@ fn row_pair<S: Simd, P: ReconSample>(simd: S, [first, second]: [&[P; 8]; 2]) -> 
 #[inline(always)]
 pub fn optflow_unit_8x8_with<P: ReconSample>(
     backend: SimdBackend,
+    units: [(&[P], usize); 2],
+    bit_depth: BitDepth,
+    distances: [i32; 2],
+    sad_threshold: Option<u32>,
+    lane: (&mut OptflowSums, usize),
+) -> bool {
+    optflow_unit_8x8_with_kernels(
+        backend,
+        KernelSelection::default(),
+        units,
+        bit_depth,
+        distances,
+        sad_threshold,
+        lane,
+    )
+}
+
+/// Writes the § 7.13.3.9 sums of an 8x8 unit using `backend` and `kernels`.
+#[doc(hidden)]
+#[expect(
+    clippy::inline_always,
+    reason = "a constant stride needs no row checks"
+)]
+#[inline(always)]
+pub fn optflow_unit_8x8_with_kernels<P: ReconSample>(
+    backend: SimdBackend,
+    kernels: KernelSelection,
     [first, second]: [(&[P], usize); 2],
     bit_depth: BitDepth,
     distances: [i32; 2],
     sad_threshold: Option<u32>,
     lane: (&mut OptflowSums, usize),
 ) -> bool {
+    let threshold = sad_threshold.unwrap_or(0);
+    #[cfg(target_arch = "x86_64")]
+    if let Some(v4) = kernels.avx512_v4()
+        && let (Some(a), Some(b)) = (P::u16_slice(first.0), P::u16_slice(second.0))
+    {
+        return crate::avx512_v4::optflow_unit_8x8_u16(
+            v4,
+            (a, first.1),
+            (b, second.1),
+            bit_depth,
+            distances,
+            threshold,
+            lane.0,
+            lane.1,
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = kernels;
+    #[cfg(target_arch = "x86_64")]
+    if let (Some(a), Some(b)) = (P::u8_slice(first.0), P::u8_slice(second.0))
+        && let Some(token) = backend.avx2_token()
+    {
+        return unit_8x8_u8_avx2(
+            token,
+            (a, first.1),
+            (b, second.1),
+            bit_depth,
+            distances,
+            threshold,
+            lane,
+        );
+    }
     splot_core::with_simd!(backend, simd => {
         let (Some(first), Some(second)) = (unit_rows(simd, first), unit_rows(simd, second)) else {
             return false;
         };
-        unit_8x8(simd, &[first, second], bit_depth, distances, sad_threshold.unwrap_or(0), lane)
+        unit_8x8(simd, &[first, second], bit_depth, distances, threshold, lane)
     })
 }
+
+#[cfg(target_arch = "x86_64")]
+fearless_simd::kernel!(
+    #[inline]
+    fn unit_8x8_u8_avx2(
+        token: Avx2,
+        first: (&[u8], usize),
+        second: (&[u8], usize),
+        bit_depth: BitDepth,
+        distances: [i32; 2],
+        threshold: u32,
+        out: (&mut OptflowSums, usize),
+    ) -> bool {
+        let (sums, lane) = out;
+        use core::arch::x86_64::{
+            __m256i, _mm_add_epi64, _mm_cvtsi128_si64, _mm_unpackhi_epi64, _mm256_add_epi64,
+            _mm256_castsi256_si128, _mm256_cvtepu8_epi16, _mm256_extracti128_si256,
+            _mm256_sad_epu8, _mm256_setr_epi64x,
+        };
+        use fearless_simd::SimdFrom;
+        let load8x8 = |samples: &[u8], stride: usize| -> Option<[__m256i; 2]> {
+            if samples.len() < 7 * stride + 8 {
+                return None;
+            }
+            let mut r = [0i64; 8];
+            for row in 0..8 {
+                let slot = samples[row * stride..].first_chunk::<8>()?;
+                r[row] = i64::from_le_bytes(*slot);
+            }
+            Some([
+                _mm256_setr_epi64x(r[0], r[1], r[2], r[3]),
+                _mm256_setr_epi64x(r[4], r[5], r[6], r[7]),
+            ])
+        };
+        let (Some([a0, a1]), Some([b0, b1])) =
+            (load8x8(first.0, first.1), load8x8(second.0, second.1))
+        else {
+            return false;
+        };
+        let downshift = u32::from(bit_depth.bits().saturating_sub(8));
+        let sad256 = _mm256_add_epi64(_mm256_sad_epu8(a0, b0), _mm256_sad_epu8(a1, b1));
+        let sad128 = _mm_add_epi64(
+            _mm256_castsi256_si128(sad256),
+            _mm256_extracti128_si256::<1>(sad256),
+        );
+        let sad =
+            _mm_cvtsi128_si64(_mm_add_epi64(sad128, _mm_unpackhi_epi64(sad128, sad128))) as u32;
+        if (sad >> downshift) < threshold {
+            return false;
+        }
+        let mut unit = [0i32; 5];
+        if sad != 0 && !distances.contains(&0) {
+            let distances = reduce_distances(distances);
+            let widen = |v: __m256i| -> [i16x16<fearless_simd::Avx2>; 2] {
+                [
+                    i16x16::simd_from(token, _mm256_cvtepu8_epi16(_mm256_castsi256_si128(v))),
+                    i16x16::simd_from(
+                        token,
+                        _mm256_cvtepu8_epi16(_mm256_extracti128_si256::<1>(v)),
+                    ),
+                ]
+            };
+            let [af0, af1] = widen(a0);
+            let [af2, af3] = widen(a1);
+            let [bf0, bf1] = widen(b0);
+            let [bf2, bf3] = widen(b1);
+            let a_arr = [af0, af1, af2, af3];
+            let b_arr = [bf0, bf1, bf2, bf3];
+            let pairs: [(i16x16<_>, i16x16<_>); 4] = core::array::from_fn(|pair| {
+                weighted_difference_row(a_arr[pair], b_arr[pair], distances, downshift)
+            });
+            let (weighted, difference) = (pairs.map(|pair| pair.0), pairs.map(|pair| pair.1));
+            unit = whole_8x8(pair_sums(token, weighted, difference));
+        }
+        for (lanes, sum) in sums.iter_mut().zip(unit) {
+            lanes[lane % 8] = sum;
+        }
+        true
+    }
+);
 
 #[expect(
     clippy::inline_always,
@@ -792,6 +1013,14 @@ mod tests {
             4 => rnd(1, i) % (max + 1),
             _ => rnd(7, i) % (max + 64),
         };
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+        let mut selections = vec![KernelSelection::default()];
+        #[cfg(target_arch = "x86_64")]
+        if let Some(_v4) = crate::wide_kernels::test_support::native_avx512() {
+            let resolved = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Avx512)
+                .expect("avx512 host");
+            selections.push(KernelSelection::of(resolved));
+        }
         let mut sc = OptflowScratch::default();
         for bd in [BitDepth::Eight, BitDepth::Ten] {
             let max = bd.max_sample();
@@ -816,19 +1045,21 @@ mod tests {
                             let want =
                                 oracle::spec_deltas([&ws[0], &ws[1]], starts, st, sz, n, bd, dist);
                             let ps = [&ws[0][..], &ws[1][..]];
-                            let got = derive_optflow_mv_deltas_into_with(
-                                b, ps, starts, st, sz, n, bd, dist, &mut sc,
-                            );
-                            assert_eq!(got.unwrap(), &want[..]);
-                            if bd == BitDepth::Eight {
-                                let bs = ws.each_ref().map(|p| {
-                                    p.iter().map(|&s| s.min(255) as u8).collect::<Vec<_>>()
-                                });
-                                let ps = [&bs[0][..], &bs[1][..]];
-                                let got = derive_optflow_mv_deltas_into_with(
-                                    b, ps, starts, st, sz, n, bd, dist, &mut sc,
+                            for &kernels in &selections {
+                                let got = derive_optflow_mv_deltas_into_with_kernels(
+                                    b, kernels, ps, starts, st, sz, n, bd, dist, &mut sc,
                                 );
                                 assert_eq!(got.unwrap(), &want[..]);
+                                if bd == BitDepth::Eight {
+                                    let bs = ws.each_ref().map(|p| {
+                                        p.iter().map(|&s| s.min(255) as u8).collect::<Vec<_>>()
+                                    });
+                                    let ps = [&bs[0][..], &bs[1][..]];
+                                    let got = derive_optflow_mv_deltas_into_with_kernels(
+                                        b, kernels, ps, starts, st, sz, n, bd, dist, &mut sc,
+                                    );
+                                    assert_eq!(got.unwrap(), &want[..]);
+                                }
                             }
                         }
                     }
@@ -850,19 +1081,25 @@ mod tests {
                     let delta = derive8(&a, &bb, bd, dist);
                     for thr in [None, Some(sad >> sh), Some((sad >> sh) + 1)] {
                         let want = thr.is_none_or(|t| (sad >> sh) >= t).then_some(delta);
-                        let mut sums = [[7; 8]; 5];
-                        let lane = (&mut sums, 3);
-                        let solve = if bd == BitDepth::Eight {
-                            let bytes =
-                                [&a, &bb].map(|p| p.iter().map(|&v| v as u8).collect::<Vec<_>>());
-                            let units = bytes.each_ref().map(|p| (&p[..], 8));
-                            optflow_unit_8x8_with(b, units, bd, dist, thr, lane)
-                        } else {
-                            let units = [(&a[..], 8), (&bb[..], 8)];
-                            optflow_unit_8x8_with(b, units, bd, dist, thr, lane)
-                        };
-                        let solved = solve_optflow_units_with(b, &sums, dist);
-                        assert_eq!(solve.then(|| optflow_unit_delta(&solved, 3)), want);
+                        for &kernels in &selections {
+                            let mut sums = [[7; 8]; 5];
+                            let lane = (&mut sums, 3);
+                            let solve = if bd == BitDepth::Eight {
+                                let bytes = [&a, &bb]
+                                    .map(|p| p.iter().map(|&v| v as u8).collect::<Vec<_>>());
+                                let units = bytes.each_ref().map(|p| (&p[..], 8));
+                                optflow_unit_8x8_with_kernels(
+                                    b, kernels, units, bd, dist, thr, lane,
+                                )
+                            } else {
+                                let units = [(&a[..], 8), (&bb[..], 8)];
+                                optflow_unit_8x8_with_kernels(
+                                    b, kernels, units, bd, dist, thr, lane,
+                                )
+                            };
+                            let solved = solve_optflow_units_with(b, &sums, dist);
+                            assert_eq!(solve.then(|| optflow_unit_delta(&solved, 3)), want);
+                        }
                     }
                 }
             }

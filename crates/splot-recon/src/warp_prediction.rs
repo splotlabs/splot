@@ -3,8 +3,6 @@
 
 //! AV2 § 7.13.3.19 block-warp and § 7.13.3.20 extended-warp prediction kernels.
 
-#[cfg(target_arch = "x86_64")]
-use fearless_simd::Avx2;
 use fearless_simd::{
     i16x8, i16x16, i32x4, i32x8, i64x2, prelude::*, u8x16, u8x32, u16x8, u16x16, u64x2,
 };
@@ -18,7 +16,11 @@ use crate::intra_dc_math::resolve_divisor_32;
 use crate::math::round2;
 use crate::math::{round2_i32, round2_signed, round2_signed_i32};
 
-mod eight_bit;
+use crate::wide_kernels::KernelSelection;
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod avx512;
+pub(crate) mod eight_bit;
 mod ext_unit;
 
 /// AV2 § 7.13.3.19 block-warp predictor side length in samples.
@@ -92,6 +94,7 @@ impl WarpPredictBlockParams {
 pub struct PreparedWarpPrediction<'p> {
     params: &'p WarpPredictBlockParams,
     shear: WarpShear,
+    kernels: KernelSelection,
 }
 
 impl<'p> PreparedWarpPrediction<'p> {
@@ -102,6 +105,7 @@ impl<'p> PreparedWarpPrediction<'p> {
         Ok(Self {
             params,
             shear: setup_shear(params.warp_params)?,
+            kernels: KernelSelection::default(),
         })
     }
 
@@ -109,7 +113,18 @@ impl<'p> PreparedWarpPrediction<'p> {
     #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn with_shear(params: &'p WarpPredictBlockParams, shear: WarpShear) -> Result<Self> {
         validate_params(params)?;
-        Ok(Self { params, shear })
+        Ok(Self {
+            params,
+            shear,
+            kernels: KernelSelection::default(),
+        })
+    }
+
+    /// Selects the wide kernel set used by this prepared warp predictor.
+    #[must_use]
+    pub const fn with_kernels(mut self, kernels: KernelSelection) -> Self {
+        self.kernels = kernels;
+        self
     }
 
     /// Writes one 8x8 section using the prepared affine-warp setup and `backend`.
@@ -137,6 +152,7 @@ impl<'p> PreparedWarpPrediction<'p> {
         splot_core::with_simd!(backend, simd => {
             warp_predict_section(
                 backend,
+                self.kernels,
                 simd,
                 reference,
                 &params,
@@ -185,6 +201,7 @@ impl<'p> PreparedWarpPrediction<'p> {
                     };
                     warp_predict_section(
                         backend,
+                        self.kernels,
                         simd,
                         reference,
                         &params,
@@ -268,15 +285,19 @@ impl<'p> PreparedWarpPrediction<'p> {
                     ..*self.params
                 };
                 let written = match output.get_mut(local_y * stride..) {
-                    Some(target) if section_h == WARPED_BLOCK_SIZE => eight_bit::put_row(
-                        backend,
-                        reference,
-                        &row,
-                        &self.shear,
-                        width / WARPED_BLOCK_SIZE,
-                        target,
-                        stride,
-                    ),
+                    Some(target) if section_h == WARPED_BLOCK_SIZE => {
+                        let count = width / WARPED_BLOCK_SIZE;
+                        eight_bit::put_row(
+                            backend,
+                            self.kernels,
+                            reference,
+                            &row,
+                            &self.shear,
+                            count,
+                            target,
+                            stride,
+                        )
+                    }
                     _ => 0,
                 };
                 if written.count_ones() as usize == sections {
@@ -309,6 +330,7 @@ impl<'p> PreparedWarpPrediction<'p> {
                     };
                     warp_predict_section(
                         backend,
+                        self.kernels,
                         simd,
                         reference,
                         &params,
@@ -923,9 +945,11 @@ pub fn warp_predict_block_into_with<T: ReconSample>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn warp_predict_section<S: Simd, T: ReconSample>(
     backend: SimdBackend,
+    kernels: KernelSelection,
     simd: S,
     reference: &PlaneSlice<'_, T>,
     params: &WarpPredictBlockParams,
@@ -935,9 +959,11 @@ fn warp_predict_section<S: Simd, T: ReconSample>(
 ) -> Result<()> {
     let projected = project_section_center(params)?;
     let origin = interior_warp_source_origin(reference, params, &projected);
-    if !(shear.alpha == 0 && shear.beta == 0 && two_tap_phase(projected.sx4).is_some())
+    let skip_full_8tap =
+        shear.alpha == 0 && shear.beta == 0 && two_tap_phase(projected.sx4).is_some();
+    if !skip_full_8tap
         && let Some(rows) = eight_bit::section(
-            backend, reference, shear, &projected, origin, params, round1,
+            backend, kernels, reference, shear, &projected, origin, params, round1,
         )
     {
         let mut store = store;
@@ -1200,7 +1226,7 @@ fn resolve_signed_divisor(d: i32) -> Result<(u32, i32)> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ProjectedCenter {
+pub(crate) struct ProjectedCenter {
     x4_int: i32,
     y4_int: i32,
     sx4: i32,
@@ -1376,7 +1402,7 @@ fn column_dot_products<S: Simd>(simd: S, quads: [i32x8<S>; WARPED_BLOCK_SIZE / 2
 #[inline(always)]
 fn hadd_blocks<S: Simd>(simd: S, a: i32x8<S>, b: i32x8<S>) -> i32x8<S> {
     if let Some(avx2) = simd.level().as_avx2() {
-        return i32x8::load_array(simd, avx2_hadd_blocks(avx2, a.to_array(), b.to_array()));
+        return avx2_hadd_blocks(avx2, a.into(), b.into()).simd_into(simd);
     }
     let pairwise = |a: i32x4<S>, b: i32x4<S>| a.unzip_low(b) + a.unzip_high(b);
     let ((a0, a1), (b0, b1)) = (a.split(), b.split());
@@ -1386,11 +1412,12 @@ fn hadd_blocks<S: Simd>(simd: S, a: i32x8<S>, b: i32x8<S>) -> i32x8<S> {
 #[cfg(target_arch = "x86_64")]
 fearless_simd::kernel!(
     #[inline(always)]
-    fn avx2_hadd_blocks(avx2: Avx2, a: [i32; 8], b: [i32; 8]) -> [i32; 8] {
-        use core::arch::x86_64::{__m256i, _mm256_hadd_epi32};
-        let a: __m256i = i32x8::load_array(avx2, a).into();
-        let b: __m256i = i32x8::load_array(avx2, b).into();
-        i32x8::<Avx2>::simd_from(avx2, _mm256_hadd_epi32(a, b)).to_array()
+    fn avx2_hadd_blocks(
+        _avx2: Avx2,
+        a: core::arch::x86_64::__m256i,
+        b: core::arch::x86_64::__m256i,
+    ) -> core::arch::x86_64::__m256i {
+        core::arch::x86_64::_mm256_hadd_epi32(a, b)
     }
 );
 
@@ -1584,8 +1611,25 @@ fn paired_column_taps<S: Simd>(
     columns: [i16x8<S>; WARPED_BLOCK_SIZE],
 ) -> [i16x16<S>; WARP_FILTER_TAPS / 2] {
     if let Some(avx2) = simd.level().as_avx2() {
-        let pairs = avx2_paired_column_taps(avx2, columns.map(SimdBase::to_array));
-        return pairs.map(|pair| i16x16::load_array(simd, pair));
+        let pairs = avx2_paired_column_taps(
+            avx2,
+            [
+                columns[0].into(),
+                columns[1].into(),
+                columns[2].into(),
+                columns[3].into(),
+                columns[4].into(),
+                columns[5].into(),
+                columns[6].into(),
+                columns[7].into(),
+            ],
+        );
+        return [
+            pairs[0].simd_into(simd),
+            pairs[1].simd_into(simd),
+            pairs[2].simd_into(simd),
+            pairs[3].simd_into(simd),
+        ];
     }
     let half = |first: usize| {
         let words = |col: usize| columns[first + col].bitcast::<i32x4<S>>();
@@ -1607,16 +1651,15 @@ fn paired_column_taps<S: Simd>(
 fearless_simd::kernel!(
     #[inline(always)]
     fn avx2_paired_column_taps(
-        avx2: Avx2,
-        columns: [[i16; WARPED_BLOCK_SIZE]; WARPED_BLOCK_SIZE],
-    ) -> [[i16; 16]; WARP_FILTER_TAPS / 2] {
+        _avx2: Avx2,
+        columns: [core::arch::x86_64::__m128i; WARPED_BLOCK_SIZE],
+    ) -> [core::arch::x86_64::__m256i; WARP_FILTER_TAPS / 2] {
         use core::arch::x86_64::{
-            __m256i, _mm256_unpackhi_epi32, _mm256_unpackhi_epi64, _mm256_unpacklo_epi32,
-            _mm256_unpacklo_epi64,
+            __m256i, _mm256_inserti128_si256, _mm256_unpackhi_epi32, _mm256_unpackhi_epi64,
+            _mm256_unpacklo_epi32, _mm256_unpacklo_epi64, _mm256_zextsi128_si256,
         };
         let half = |col: usize| -> __m256i {
-            let column = |col| i16x8::load_array(avx2, columns[col]);
-            column(col).combine(column(col + 4)).into()
+            _mm256_inserti128_si256::<1>(_mm256_zextsi128_si256(columns[col]), columns[col + 4])
         };
         let (near, far) = ((half(0), half(1)), (half(2), half(3)));
         let low = (
@@ -1633,7 +1676,6 @@ fearless_simd::kernel!(
             _mm256_unpacklo_epi64(high.0, high.1),
             _mm256_unpackhi_epi64(high.0, high.1),
         ]
-        .map(|pair| i16x16::<Avx2>::simd_from(avx2, pair).to_array())
     }
 );
 

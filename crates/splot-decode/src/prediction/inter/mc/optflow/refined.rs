@@ -94,9 +94,9 @@ mc_fns! {
             let [p0, p1] = [first, second].map(|b| super::super::grown(b, w * h));
             let at = [block.rect.luma_x, block.rect.luma_y].map(|v| v as i32);
             for ((l, mv), p) in luma.iter().zip(cands).zip([&mut *p0, &mut *p1]) {
-                initial_luma_prediction::<_, 0>(backend, l, (at, [w, h]), mv, None, p)?;
+                initial_luma_prediction::<_, 0>(backend, sink.kernels(), l, (at, [w, h]), mv, None, p)?;
             }
-            let deltas = derive_optflow_mv_deltas_into_with(backend, [&*p0, &*p1], [0; 2], w, [w, h], size, bd, distances, optflow)?;
+            let deltas = splot_recon::derive_optflow_mv_deltas_into_with_kernels(backend, sink.kernels(), [&*p0, &*p1], [0; 2], w, [w, h], size, bd, distances, optflow)?;
             cells.clear();
             cells.extend(deltas.iter().map(|&d| MotionCell::from_optflow(cands, d)));
             (*columns, *unit_size) = (w / size, size);
@@ -114,7 +114,7 @@ mc_fns! {
             for x in (0..w).step_by(uw) {
                 let (at, size) = ([block.rect.luma_x + x, block.rect.luma_y + y].map(|v| v as i32), [uw, uh]);
                 let (mvs, searched) = if block.search_refinemv {
-                    search_unit(backend, &luma, (at, size), (cands, allow_center), bytes, samples)?
+                    search_unit(backend, sink.kernels(), &luma, (at, size), (cands, allow_center), bytes, samples)?
                 } else { (cands, false) };
                 let Some(distances) = block.optflow_distances else {
                     if let Some(c) = cells.get_mut(y / uh * *columns + x / uw) { *c = MotionCell::from_refinemv(mvs); }
@@ -123,10 +123,10 @@ mc_fns! {
                 let stride = uw + 8;
                 let offs = [(mvs[0].col - cands[0].col) / 8, (mvs[0].row - cands[0].row) / 8];
                 let starts = [1, -1].map(|s| (4 + s * offs[1]) as usize * stride + (4 + s * offs[0]) as usize);
-                macro_rules! deltas_of { ($p:expr, $st:expr, $str:expr) => { derive_optflow_mv_deltas_into_with(backend, $p, $st, $str, size, 8, bd, distances, optflow)? }; }
+                macro_rules! deltas_of { ($p:expr, $st:expr, $str:expr) => { splot_recon::derive_optflow_mv_deltas_into_with_kernels(backend, sink.kernels(), $p, $st, $str, size, 8, bd, distances, optflow)? }; }
                 let deltas = if !searched {
                     for (r, p) in [&mut *p0, &mut *p1].into_iter().enumerate() {
-                        initial_luma_prediction::<_, 0>(backend, &luma[r], (at, size), mvs[r], Some((cands[r], size)), p)?;
+                        initial_luma_prediction::<_, 0>(backend, sink.kernels(), &luma[r], (at, size), mvs[r], Some((cands[r], size)), p)?;
                     }
                     deltas_of!([&*p0, &*p1], [0; 2], uw)
                 } else if T::u8_slice(&[]).is_some() {

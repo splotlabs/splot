@@ -144,7 +144,7 @@ impl DecoderWork {
 }
 
 pub_structs! {
-    struct GrainInput { source: PipelineFrameSlot, grain: super::ActiveFilmGrain, spare: Option<super::PipelineDecodedFrame> }
+    struct GrainInput { source: PipelineFrameSlot, grain: super::ActiveFilmGrain, kernels: splot_recon::KernelSelection, spare: Option<super::PipelineDecodedFrame> }
     pub(crate) struct GrainTask {
         stage: Stage, input: Mutex<Option<GrainInput>>, pool: Arc<splot_recon::PlanePool>,
         output: Mutex<Option<Result<super::PipelineDecodedFrame>>>,
@@ -155,9 +155,10 @@ impl GrainTask {
     def_fns! {
         pub(super) fn schedule(
             rows: &DecoderRowScheduler, frame: &PipelineFrame, grain: &super::ActiveFilmGrain,
+            kernels: splot_recon::KernelSelection,
             tasks: &mut Vec<Arc<Self>>, display: &mut crate::output::film_grain::DisplayStorage,
         ) -> Arc<Self> => {
-            let input = GrainInput { source: frame.frame.alias(), grain: grain.clone(), spare: display.spares.pop() };
+            let input = GrainInput { source: frame.frame.alias(), grain: grain.clone(), kernels, spare: display.spares.pop() };
             let task = if let Some(slot) = tasks.iter_mut().find(|t| Arc::strong_count(t) == 1) && let Some(task) = Arc::get_mut(slot) {
                 task.stage.reset(1);
                 *task.input.get_mut() = Some(input);
@@ -173,7 +174,7 @@ impl GrainTask {
         fn claim(&self) -> Option<Claim> => self.stage.claim(|_| self.input.lock().as_ref().is_some_and(|i| i.source.is_terminal())).map(|r| mk_claim(OUTPUT, r));
         fn run_with_backend(&self, backend: SimdBackend, claim: Claim, _: usize) => {
             let res = self.input.lock().take().ok_or_else(super::missing_display_frame)
-                .and_then(|i| i.source.ready()?.apply_grain(backend, Some(&i.grain), &self.pool, i.spare));
+                .and_then(|i| i.source.ready()?.apply_grain(backend, i.kernels, Some(&i.grain), &self.pool, i.spare));
             *self.output.lock() = Some(res);
             self.stage.finish(claim.row);
         };

@@ -28,7 +28,8 @@ mod workspace_rows;
 pub use owned_rect::OwnedFrameRect;
 pub use workspace_edges::CurrentFrameIntraEdges;
 pub use workspace_interintra::{
-    InterIntraMode, wedge_mask_into_with, wedge_mask_rows, wedge_mask_unit,
+    InterIntraMode, wedge_mask_into_with, wedge_mask_into_with_kernels, wedge_mask_rows,
+    wedge_mask_unit,
 };
 pub use workspace_rows::IntraBlockFrame;
 
@@ -155,9 +156,10 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         };
         "Writes row-strided samples into a checked target rectangle using caller-selected `backend`."
         fn write_rect_with(&mut self, be: SimdBackend, pl: PlaneId, rc: PlaneRect, src: &[T], src_st: usize) -> Result<()> => {
+            let kernels = self.kernels();
             let max = self.info().bit_depth().max_sample();
             let (dst, dst_st, local, rc) = self.resolve_clipped_target_mut(pl, rc)?;
-            validate_write_source_with(be, pl, rc, src, src_st, dst_st, max)?;
+            validate_write_source_with(be, kernels, pl, rc, src, src_st, dst_st, max)?;
             copy_into_rect(dst, dst_st, local, rc, (src, src_st), copy_row_samples)
         };
         "The target `Self::with_contiguous_rect_mut` runs on, or `None` if clipped or invalid."
@@ -192,9 +194,10 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         };
         "Adds one constant signed residual directly to a rectangular block using `backend`."
         fn add_constant_residual_rect_block_with(&mut self, be: SimdBackend, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize, res: i32) -> Result<()> => {
+            let kernels = self.kernels();
             let (buf, st, rc, max) = self.residual_target(pl, block_rect(x, y, sz)?)?;
             let geom = (0, st, rc.width(), rc.height());
-            if let Some(samples) = T::u8_slice_mut(buf) { crate::reconstruct::add_constant_u8_rows_with(be, samples, geom, res); }
+            if let Some(samples) = T::u8_slice_mut(buf) { crate::reconstruct::add_constant_u8_rows_with_kernels(be, kernels, samples, geom, res); }
             else if let Some(samples) = T::u16_slice_mut(buf) { crate::reconstruct::add_constant_u16_rows_with(be, samples, geom, res, max); }
             Ok(())
         };
@@ -883,8 +886,10 @@ fn copy_fixed_chunk<const N: usize, T: ReconSample>(dst: &mut [T], src: &[T], at
     // splot-copy-ok: a fixed chunk length folds into inline vector loads and stores.
     dst[at..at + N].copy_from_slice(&src[at..at + N]);
 }
+#[allow(clippy::too_many_arguments)]
 fn validate_write_source_with<T: ReconSample>(
     be: SimdBackend,
+    kernels: KernelSelection,
     pl: PlaneId,
     rc: PlaneRect,
     src: &[T],
@@ -910,13 +915,13 @@ fn validate_write_source_with<T: ReconSample>(
     if src_st == rc.width()
         && let Some(span) = rc.width().checked_mul(rc.height())
         && let Some(s) = src.get(..span)
-        && !crate::sample_range::samples_exceed_with(be, s, max)
+        && !crate::sample_range::samples_exceed_with_kernels(be, kernels, s, max)
     {
         return Ok(());
     }
     for row in 0..rc.height() {
         let srow = &src[row * src_st..row * src_st + rc.width()];
-        if crate::sample_range::samples_exceed_with(be, srow, max) {
+        if crate::sample_range::samples_exceed_with_kernels(be, kernels, srow, max) {
             let base = base0 + row * dst_st;
             for (col, &s) in srow.iter().enumerate() {
                 check_sample(pl, base + col, s, max)?;

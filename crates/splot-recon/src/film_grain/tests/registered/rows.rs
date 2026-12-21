@@ -144,6 +144,7 @@ pub(super) fn scaling<S: Simd, T: ReconSample + std::fmt::Debug + Eq + Into<i64>
             |dst| {
                 chroma_index_row(
                     simd,
+                    crate::KernelSelection::of(selection.1),
                     dst,
                     black_box(&src),
                     black_box(luma_slice),
@@ -215,7 +216,13 @@ pub(super) fn scaling<S: Simd, T: ReconSample + std::fmt::Debug + Eq + Into<i64>
                 &scale,
                 i16::MIN,
                 |dst| {
-                    scale_index_row(simd, dst, black_box(&index), black_box(&lut));
+                    scale_index_row(
+                        simd,
+                        crate::KernelSelection::of(selection.1),
+                        dst,
+                        black_box(&index),
+                        black_box(&lut),
+                    );
                     Ok(())
                 },
             );
@@ -258,20 +265,30 @@ pub(super) fn scaling<S: Simd, T: ReconSample + std::fmt::Debug + Eq + Into<i64>
             match (chroma, &lut.table) {
                 (false, _) => apply_case!(format_args!("luma.{table}"), |dst| add_luma_noise_row(
                     simd,
+                    crate::KernelSelection::of(selection.1),
                     dst,
                     black_box(&src),
                     black_box(&lut),
                     black_box(&noise),
                     params
                 )),
-                (true, ScaleTable::Wide { planes, tail }) => {
+                (
+                    true,
+                    ScaleTable::Wide {
+                        planes,
+                        coarse,
+                        tail,
+                    },
+                ) => {
                     apply_case!("chroma.wide-table", |dst| add_wide_scale_noise_row(
                         simd,
+                        crate::KernelSelection::of(selection.1),
                         dst,
                         black_box(&src),
                         Some(black_box(&index)),
                         black_box(&noise),
                         planes,
+                        coarse,
                         *tail,
                         depth,
                         params
@@ -279,6 +296,7 @@ pub(super) fn scaling<S: Simd, T: ReconSample + std::fmt::Debug + Eq + Into<i64>
                 }
                 (true, _) => apply_case!("chroma.noise", |dst| add_noise_row(
                     simd,
+                    crate::KernelSelection::of(selection.1),
                     dst,
                     black_box(&src),
                     black_box(&scale),
@@ -293,6 +311,7 @@ pub(super) fn scaling<S: Simd, T: ReconSample + std::fmt::Debug + Eq + Into<i64>
 #[test]
 fn row_kernels_match_scalar_oracle_across_lengths_and_tables() {
     let selection = policy_and_backend();
+    let kernels = crate::KernelSelection::of(selection.1);
     splot_core::with_simd!(selection.1.backend(), simd => {
         for len in [0, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 97, 1920] {
             scaling::<_, u8>(false, simd, selection, 8, len);
@@ -300,7 +319,7 @@ fn row_kernels_match_scalar_oracle_across_lengths_and_tables() {
             scaling::<_, u16>(false, simd, selection, 10, len);
         }
         let bad = NoiseParams { shift: 8, min: 0, max: 300, extra_bits: 0 };
-        assert!(matches!(add_noise_row(simd, &mut [0; 4], &[0u8; 4], &[1; 4], &[1; 4], bad), Err(crate::ReconError::SampleValueUnsupportedStorage { .. })));
-        assert!(matches!(chroma_index_row(simd, &mut [0; 4], &[0u8; 4], &[0u8; 6], 1, None, 8), Err(crate::ReconError::BufferLengthMismatch { .. })));
+        assert!(matches!(add_noise_row(simd, kernels, &mut [0; 4], &[0u8; 4], &[1; 4], &[1; 4], bad), Err(crate::ReconError::SampleValueUnsupportedStorage { .. })));
+        assert!(matches!(chroma_index_row(simd, kernels, &mut [0; 4], &[0u8; 4], &[0u8; 6], 1, None, 8), Err(crate::ReconError::BufferLengthMismatch { .. })));
     });
 }

@@ -4,11 +4,17 @@
 //! AV2 § 7.15.3 secondary (inverse) transform process.
 #![expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 
+#[cfg(target_arch = "x86_64")]
+use core::arch::x86_64::{
+    __m512i, _mm512_add_epi32, _mm512_castsi512_si128, _mm512_castsi512_si256,
+    _mm512_extracti32x4_epi32, _mm512_extracti32x8_epi32, _mm512_madd_epi16,
+    _mm512_maskz_permutex2var_epi32, _mm512_maskz_permutexvar_epi32, _mm512_max_epi32,
+    _mm512_min_epi32, _mm512_permutexvar_epi32, _mm512_set1_epi32, _mm512_setzero_si512,
+    _mm512_slli_epi32, _mm512_srai_epi32,
+};
 use fearless_simd::{Bytes as _, Simd, SimdBase as _, SimdIntWiden as _, i16x16, i32x8, u32x8};
 #[cfg(target_arch = "aarch64")]
 use fearless_simd::{SimdCombine as _, i16x8, i32x4};
-#[cfg(target_arch = "x86_64")]
-use fearless_simd::{i16x32, i32x16};
 
 use splot_core::simd::SimdBackend;
 use splot_tables::tables::secondary_transform::{IST_4X4_KERNEL, IST_8X8_KERNEL, STX_SCAN_MAP};
@@ -247,10 +253,8 @@ fn dequant_ist_pow2<S: Simd>(
 }
 
 #[inline]
-#[expect(clippy::too_many_arguments)]
 fn ist_8x8_simd<S: Simd>(
     simd: S,
-    kernels: KernelSelection,
     kernel: Option<&IstKernel>,
     coefs: &[i32],
     wide: bool,
@@ -261,20 +265,7 @@ fn ist_8x8_simd<S: Simd>(
     let zero = i32x8::splat(simd, 0);
     let mut sums = [zero; 6];
     let rows = if let Some(kernel) = kernel {
-        #[cfg(target_arch = "x86_64")]
-        if let Some(wide_kernels) = kernels.wide() {
-            let lanes = (wide_kernels.ist_8x8_sums)(&kernel.pairs, coefs, wide);
-            for (sum, lanes) in sums.iter_mut().zip(lanes.as_chunks::<8>().0) {
-                *sum = i32x8::from_slice(simd, lanes);
-            }
-        } else {
-            accumulate_kernel_pairs(simd, &kernel.pairs, coefs, wide, &mut sums);
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            let _ = kernels;
-            accumulate_kernel_pairs(simd, &kernel.pairs, coefs, wide, &mut sums);
-        }
+        accumulate_kernel_pairs(simd, &kernel.pairs, coefs, wide, &mut sums);
         raster_rows(simd, kernel.layout, sums.map(|s| clip(simd, s, bound)))
     } else {
         [zero; 8]
@@ -423,11 +414,32 @@ fn transform_into_with(
             .get(usize::from(transpose))
             .and_then(|sets| sets.get(kernel))
             .and_then(|set| set.get(stx));
+        #[cfg(target_arch = "x86_64")]
+        if let Some(v4) = kernels.avx512_v4() {
+            crate::avx512_v4::ist_8x8(v4, kernel, coefs, wide, bound, (w, len), dequant);
+            return len;
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = kernels;
         splot_core::with_simd!(backend, simd => {
-            ist_8x8_simd(simd, kernels, kernel, coefs, wide, bound, (w, len), dequant);
+            ist_8x8_simd(simd, kernel, coefs, wide, bound, (w, len), dequant);
         });
         return len;
     }
+    #[cfg(target_arch = "x86_64")]
+    if let Some(v4) = kernels.avx512_v4() {
+        crate::avx512_v4::ist_4x4(
+            v4,
+            (kernel, stx),
+            coefs,
+            (wide, bound, transpose),
+            (w, len),
+            dequant,
+        );
+        return len;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = kernels;
     let clipped = splot_core::with_simd!(backend, simd => {
         ist_4x4_simd(simd, kernel, stx, coefs, wide, bound)
     });
@@ -459,7 +471,7 @@ enum IstRaster {
 }
 
 #[derive(Clone, Copy)]
-struct IstKernel {
+pub(crate) struct IstKernel {
     layout: IstRaster,
     pairs: [[i16; 2 * IST_8X8_WIDTH]; IST_8X8_HEIGHT / 2],
 }
@@ -627,39 +639,275 @@ fn accumulate_kernel_pairs<S: Simd, const W2: usize, const N: usize>(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[expect(clippy::inline_always)]
-#[inline(always)]
-pub(crate) fn ist_8x8_sums_wide<S: Simd>(
-    simd: S,
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn ist_pair_ops_v4<const WIDE: bool>(a: i32, b: i32) -> (__m512i, __m512i) {
+    if WIDE {
+        (
+            _mm512_set1_epi32(((a >> 8) & 0xffff) | ((b >> 8) << 16)),
+            _mm512_set1_epi32((a & 0xff) | ((b & 0xff) << 16)),
+        )
+    } else {
+        (
+            _mm512_set1_epi32((a & 0xffff) | (b << 16)),
+            _mm512_setzero_si512(),
+        )
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn ist_madd_step_v4<const WIDE: bool>(
+    acc: __m512i,
+    weights: __m512i,
+    hi: __m512i,
+    lo: __m512i,
+) -> __m512i {
+    let term = _mm512_madd_epi16(hi, weights);
+    if WIDE {
+        _mm512_add_epi32(
+            acc,
+            _mm512_add_epi32(_mm512_slli_epi32::<8>(term), _mm512_madd_epi16(lo, weights)),
+        )
+    } else {
+        _mm512_add_epi32(acc, term)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn clip_v4(t: __m512i, bound: i32) -> __m512i {
+    let rounded = _mm512_srai_epi32::<7>(_mm512_add_epi32(
+        _mm512_add_epi32(t, _mm512_set1_epi32(1 << 6)),
+        _mm512_srai_epi32::<31>(t),
+    ));
+    _mm512_min_epi32(
+        _mm512_max_epi32(rounded, _mm512_set1_epi32(-bound)),
+        _mm512_set1_epi32(bound - 1),
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn ist_8x8_accum_v4<const WIDE: bool>(
+    pairs: &[[i16; 2 * IST_8X8_WIDTH]; IST_8X8_HEIGHT / 2],
+    coefs: &[i32],
+) -> [__m512i; 3] {
+    let (mut s0, mut s1, mut s2) = (
+        _mm512_setzero_si512(),
+        _mm512_setzero_si512(),
+        _mm512_setzero_si512(),
+    );
+    let coef_pairs = coefs.as_chunks::<2>().0;
+    let n = pairs.len().min(coef_pairs.len());
+    let (pairs, coef_pairs) = (&pairs[..n], &coef_pairs[..n]);
+    for i in 0..n {
+        let [a, b] = coef_pairs[i];
+        if a | b == 0 {
+            continue;
+        }
+        let (hi, lo) = ist_pair_ops_v4::<WIDE>(a, b);
+        let chunks = pairs[i].as_chunks::<32>().0;
+        s0 = ist_madd_step_v4::<WIDE>(s0, crate::avx512_v4::load_i16x32(&chunks[0]), hi, lo);
+        s1 = ist_madd_step_v4::<WIDE>(s1, crate::avx512_v4::load_i16x32(&chunks[1]), hi, lo);
+        s2 = ist_madd_step_v4::<WIDE>(s2, crate::avx512_v4::load_i16x32(&chunks[2]), hi, lo);
+    }
+    [s0, s1, s2]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+pub(crate) fn ist_8x8_v4(
+    kernel: Option<&IstKernel>,
+    coefs: &[i32],
+    wide: bool,
+    bound: i32,
+    (w, len): (usize, usize),
+    dequant: &mut [i32],
+) {
+    const SIX_COL_01: [i32; 16] = [0, 1, 2, 3, 4, 5, 0, 0, 6, 7, 8, 9, 10, 11, 0, 0];
+    const SIX_COL_23: [i32; 16] = [12, 13, 14, 15, 16, 17, 0, 0, 18, 19, 20, 21, 22, 23, 0, 0];
+    const SIX_COL_45: [i32; 16] = [8, 9, 10, 11, 12, 13, 0, 0, 14, 15, 16, 17, 18, 19, 0, 0];
+    const SIX_COL_67: [i32; 16] = [4, 5, 6, 7, 8, 9, 0, 0, 10, 11, 12, 13, 14, 15, 0, 0];
+    const TAPER_23: [i32; 16] = [0, 1, 2, 3, 4, 5, 6, 0, 7, 8, 9, 10, 11, 12, 13, 0];
+    const TAPER_45: [i32; 16] = [14, 15, 16, 17, 18, 19, 0, 0, 20, 21, 22, 23, 24, 25, 0, 0];
+    const TAPER_67: [i32; 16] = [10, 11, 12, 13, 0, 0, 0, 0, 14, 15, 0, 0, 0, 0, 0, 0];
+
+    let zero = _mm512_setzero_si512();
+    let [r01, r23, r45, r67] = if let Some(kernel) = kernel {
+        let [s0, s1, s2] = if wide {
+            ist_8x8_accum_v4::<true>(&kernel.pairs, coefs)
+        } else {
+            ist_8x8_accum_v4::<false>(&kernel.pairs, coefs)
+        };
+        let (c0, c1, c2) = (clip_v4(s0, bound), clip_v4(s1, bound), clip_v4(s2, bound));
+        match kernel.layout {
+            IstRaster::SixRows => [c0, c1, c2, zero],
+            IstRaster::SixColumns => [
+                _mm512_maskz_permutexvar_epi32(
+                    0x3F3F,
+                    crate::avx512_v4::load_i32x16(&SIX_COL_01),
+                    c0,
+                ),
+                _mm512_maskz_permutex2var_epi32(
+                    0x3F3F,
+                    c0,
+                    crate::avx512_v4::load_i32x16(&SIX_COL_23),
+                    c1,
+                ),
+                _mm512_maskz_permutex2var_epi32(
+                    0x3F3F,
+                    c1,
+                    crate::avx512_v4::load_i32x16(&SIX_COL_45),
+                    c2,
+                ),
+                _mm512_maskz_permutexvar_epi32(
+                    0x3F3F,
+                    crate::avx512_v4::load_i32x16(&SIX_COL_67),
+                    c2,
+                ),
+            ],
+            IstRaster::TaperedRows => [
+                c0,
+                _mm512_maskz_permutexvar_epi32(
+                    0x7F7F,
+                    crate::avx512_v4::load_i32x16(&TAPER_23),
+                    c1,
+                ),
+                _mm512_maskz_permutex2var_epi32(
+                    0x3F3F,
+                    c1,
+                    crate::avx512_v4::load_i32x16(&TAPER_45),
+                    c2,
+                ),
+                _mm512_maskz_permutexvar_epi32(
+                    0x030F,
+                    crate::avx512_v4::load_i32x16(&TAPER_67),
+                    c2,
+                ),
+            ],
+        }
+    } else {
+        [zero; 4]
+    };
+    if let (8, Some(block)) = (w, dequant.first_chunk_mut::<64>()) {
+        let dst = block.as_chunks_mut::<16>().0;
+        crate::avx512_v4::store_i32x16(&mut dst[0], r01);
+        crate::avx512_v4::store_i32x16(&mut dst[1], r23);
+        crate::avx512_v4::store_i32x16(&mut dst[2], r45);
+        crate::avx512_v4::store_i32x16(&mut dst[3], r67);
+    } else {
+        let rows = [
+            _mm512_castsi512_si256(r01),
+            _mm512_extracti32x8_epi32::<1>(r01),
+            _mm512_castsi512_si256(r23),
+            _mm512_extracti32x8_epi32::<1>(r23),
+            _mm512_castsi512_si256(r45),
+            _mm512_extracti32x8_epi32::<1>(r45),
+            _mm512_castsi512_si256(r67),
+            _mm512_extracti32x8_epi32::<1>(r67),
+        ];
+        for (r, &t) in rows.iter().enumerate() {
+            if let Some(row) = dequant
+                .get_mut(r * w..len)
+                .and_then(<[i32]>::first_chunk_mut::<8>)
+            {
+                crate::avx512_v4::store_i32x8(row, t);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn ist_4x4_accum_v4<const WIDE: bool>(
+    pairs: &[[i16; 2 * IST_4X4_WIDTH]; IST_4X4_HEIGHT / 2],
+    coefs: &[i32],
+) -> __m512i {
+    let mut sum = _mm512_setzero_si512();
+    let coef_pairs = coefs.as_chunks::<2>().0;
+    let n = pairs.len().min(coef_pairs.len());
+    let (pairs, coef_pairs) = (&pairs[..n], &coef_pairs[..n]);
+    for i in 0..n {
+        let [a, b] = coef_pairs[i];
+        if a | b == 0 {
+            continue;
+        }
+        let (hi, lo) = ist_pair_ops_v4::<WIDE>(a, b);
+        sum = ist_madd_step_v4::<WIDE>(sum, crate::avx512_v4::load_i16x32(&pairs[i]), hi, lo);
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+pub(crate) fn ist_4x4_v4(
+    (kernel, stx): (usize, usize),
+    coefs: &[i32],
+    (wide, bound, transpose): (bool, i32, bool),
+    (w, len): (usize, usize),
+    dequant: &mut [i32],
+) {
+    const TRANSPOSE_4X4: [i32; 16] = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15];
+    let sum = if let Some(pairs) = IST_4X4_PAIRS.get(kernel).and_then(|set| set.get(stx)) {
+        if wide {
+            ist_4x4_accum_v4::<true>(pairs, coefs)
+        } else {
+            ist_4x4_accum_v4::<false>(pairs, coefs)
+        }
+    } else {
+        _mm512_setzero_si512()
+    };
+    let mut out = clip_v4(sum, bound);
+    if transpose {
+        out = _mm512_permutexvar_epi32(crate::avx512_v4::load_i32x16(&TRANSPOSE_4X4), out);
+    }
+    if let (4, Some(block)) = (
+        w,
+        dequant
+            .get_mut(..len)
+            .and_then(<[i32]>::first_chunk_mut::<16>),
+    ) {
+        crate::avx512_v4::store_i32x16(block, out);
+    } else {
+        let rows = [
+            _mm512_castsi512_si128(out),
+            _mm512_extracti32x4_epi32::<1>(out),
+            _mm512_extracti32x4_epi32::<2>(out),
+            _mm512_extracti32x4_epi32::<3>(out),
+        ];
+        for (r, &src) in rows.iter().enumerate() {
+            if let Some(dst) = dequant
+                .get_mut(r * w..len)
+                .and_then(<[i32]>::first_chunk_mut::<4>)
+            {
+                crate::avx512_v4::store_i32x4(dst, src);
+            }
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+pub(crate) fn ist_8x8_sums_v4(
     pairs: &[[i16; 2 * IST_8X8_WIDTH]; IST_8X8_HEIGHT / 2],
     coefs: &[i32],
     wide: bool,
 ) -> [i32; IST_8X8_WIDTH] {
-    let operand =
-        |a: i32, b: i32| i32x16::splat(simd, (a & 0xffff) | (b << 16)).bitcast::<i16x32<S>>();
-    let mut sums = [i32x16::splat(simd, 0); IST_8X8_WIDTH / 16];
-    for (pair, &[a, b]) in pairs.iter().zip(coefs.as_chunks::<2>().0) {
-        if a | b == 0 {
-            continue;
-        }
-        let (high, low) = if wide {
-            (operand(a >> 8, b >> 8), operand(a & 0xff, b & 0xff))
-        } else {
-            (operand(a, b), operand(0, 0))
-        };
-        for (chunk, sum) in pair.as_chunks::<32>().0.iter().zip(sums.iter_mut()) {
-            let weights = i16x32::load_array_ref(simd, chunk);
-            let mut term = high.pairwise_dot_product(weights);
-            if wide {
-                term = (term << 8) + low.pairwise_dot_product(weights);
-            }
-            *sum += term;
-        }
-    }
+    let [s0, s1, s2] = if wide {
+        ist_8x8_accum_v4::<true>(pairs, coefs)
+    } else {
+        ist_8x8_accum_v4::<false>(pairs, coefs)
+    };
     let mut out = [0i32; IST_8X8_WIDTH];
-    for (sum, out) in sums.iter().zip(out.as_chunks_mut::<16>().0) {
-        sum.store_array(out);
-    }
+    let chunks = out.as_chunks_mut::<16>().0;
+    crate::avx512_v4::store_i32x16(&mut chunks[0], s0);
+    crate::avx512_v4::store_i32x16(&mut chunks[1], s1);
+    crate::avx512_v4::store_i32x16(&mut chunks[2], s2);
     out
 }
 

@@ -1245,8 +1245,14 @@ fn chroma_luma<'s>(
         mi_rows: cdef.info().storage_luma_size().height().div_ceil(4),
         cfl_ds_filter_index: input.cfl,
     };
-    let samples = wiener_ns_chroma_luma_window_with(backend, &window, &luma_rows, scratch)
-        .map_err(coding("restoration luma"))?;
+    let samples = wiener_ns_chroma_luma_window_with(
+        backend,
+        splot_recon::KernelSelection::default(),
+        &window,
+        &luma_rows,
+        scratch,
+    )
+    .map_err(coding("restoration luma"))?;
     Ok(Window {
         samples,
         width: rect.width() + 2 * CHROMA_RADIUS,

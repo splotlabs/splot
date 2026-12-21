@@ -45,6 +45,18 @@ fn check_area_sad(planes: [&[u8]; 2], stride: usize, offset: usize, size: [usize
     let portable =
         baseline_simd!(s => search_window::generic::area_sad_u16(s, wide, [stride; 2], size));
     assert_eq!((got, portable), (Some(4 * sad), 4 * sad), "wide {size:?}");
+    #[cfg(target_arch = "x86_64")]
+    if let Some(_v4) = crate::wide_kernels::test_support::native_avx512()
+        && let Ok(res) = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Avx512)
+    {
+        let got_v4 = refinemv_area_sad_with_kernels(
+            crate::test_backend(),
+            crate::KernelSelection::of(res),
+            wide.map(|area| (area, stride)),
+            size,
+        );
+        assert_eq!(got_v4, Some(4 * sad), "wide avx512 {size:?}");
+    }
 }
 
 #[test]
@@ -98,22 +110,35 @@ fn search_windows_sads_and_bilinear_u8_match_scalar() {
             put_strided(be, &view, &prm, &mut exp, bw).unwrap();
             let plane = SearchPlane::new(&view, [rw as i32 - 1, rh as i32 - 1]);
             let start = [prm.start_x >> 6, prm.start_y >> 6];
-            search_window::bilinear_window_u8(be, &plane, start, [bw, bh], &mut act).unwrap();
-            let phs = [ph as u8 % 16, ph as u8 / 16];
-            baseline_simd!(s => search_window::generic::window(s, &tex, [10 * rw + 6, rw], [bw, bh], phs, &mut go));
-            assert_eq!(go, act);
-            assert!(
-                act[..bw * (bh - 1)]
-                    .iter()
-                    .map(|&v| u16::from(v))
-                    .eq(exp[..bw * (bh - 1)].iter().copied())
-            );
-            let search_size = [bw, bh - 4];
-            for allow in [false, true] {
-                let best = super::refinemv_windows::scalar_search(pair, [bw, bh], allow, 0).0;
-                let native = refinemv_window::search_bytes(be, pair, search_size, allow);
-                let portable = baseline_simd!(s => search_window::generic::search(s, pair, search_size, allow));
-                assert_eq!((native, portable), (best, best));
+            let mut selections = vec![crate::KernelSelection::default()];
+            #[cfg(target_arch = "x86_64")]
+            if let Some(_v4) = crate::wide_kernels::test_support::native_avx512()
+                && let Ok(res) =
+                    splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Avx512)
+            {
+                selections.push(crate::KernelSelection::of(res));
+            }
+            for kernels in selections {
+                act.fill(0);
+                search_window::bilinear_window_u8(be, kernels, &plane, start, [bw, bh], &mut act)
+                    .unwrap();
+                let phs = [ph as u8 % 16, ph as u8 / 16];
+                baseline_simd!(s => search_window::generic::window(s, &tex, [10 * rw + 6, rw], [bw, bh], phs, &mut go));
+                assert_eq!(go, act);
+                assert!(
+                    act[..bw * (bh - 1)]
+                        .iter()
+                        .map(|&v| u16::from(v))
+                        .eq(exp[..bw * (bh - 1)].iter().copied())
+                );
+                let search_size = [bw, bh - 4];
+                for allow in [false, true] {
+                    let best = super::refinemv_windows::scalar_search(pair, [bw, bh], allow, 0).0;
+                    let native =
+                        refinemv_window::search_bytes(be, kernels, pair, search_size, allow);
+                    let portable = baseline_simd!(s => search_window::generic::search(s, pair, search_size, allow));
+                    assert_eq!((native, portable), (best, best));
+                }
             }
             check_area_sad([&tex; 2], rw, 7 * rw + 3, [bw - 4, bh - 4]);
         }
@@ -482,15 +507,27 @@ fn check_reg<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth) {
                         }
                         assert!(prog.push([row, col], pls));
                     }
-                    let m = subpel_compound_cells_with(
-                        crate::test_backend(),
-                        [Some(([&view; 2], &mut got, st)), None],
-                        flt,
-                        (sz, frame),
-                        &mut prog,
-                        (fwd, bd),
-                    )[0];
-                    assert_eq!((m, got), ([0xff, 0, 0, 0], want));
+                    let mut selections = vec![crate::wide_kernels::KernelSelection::default()];
+                    #[cfg(target_arch = "x86_64")]
+                    if let Some(_v4) = crate::wide_kernels::test_support::native_avx512()
+                        && let Ok(res) =
+                            splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Avx512)
+                    {
+                        selections.push(crate::wide_kernels::KernelSelection::of(res));
+                    }
+                    for kernels in selections {
+                        got.fill(T::default());
+                        let m = subpel_compound_cells_with_kernels(
+                            crate::test_backend(),
+                            kernels,
+                            [Some(([&view; 2], &mut got, st)), None],
+                            flt,
+                            (sz, frame),
+                            &mut prog,
+                            (fwd, bd),
+                        )[0];
+                        assert_eq!((m, &got), ([0xff, 0, 0, 0], &want));
+                    }
                 }
             }
         }
@@ -498,6 +535,19 @@ fn check_reg<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth) {
 }
 
 fn check_byte_lanes() {
+    let mut selections = vec![crate::wide_kernels::KernelSelection::default()];
+    #[cfg(target_arch = "x86_64")]
+    if let Some(_v4) = crate::wide_kernels::test_support::native_avx512()
+        && let Ok(res) = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Avx512)
+    {
+        selections.push(crate::wide_kernels::KernelSelection::of(res));
+    }
+    for kernels in selections {
+        check_byte_lanes_with(kernels);
+    }
+}
+
+fn check_byte_lanes_with(kernels: crate::wide_kernels::KernelSelection) {
     let (be, stride, rows) = (crate::test_backend(), 72usize, 44usize);
     let texs = [0, 1, 2, 3].map(|kind| pat_u8(stride * rows, stride, kind));
     let shapes = [
@@ -536,7 +586,7 @@ fn check_byte_lanes() {
                     ];
                     let (fits, os) = (eight_bit::fits(&blk), bw + 5);
                     let mut run = |nat: bool, sink: &mut block::Sink<'_>| {
-                        if !nat || !eight_bit::predict(be, &blk, sink) {
+                        if !nat || !eight_bit::predict(be, kernels, &blk, sink) {
                             assert!(!nat || !fits);
                             portable::predict(be, &blk, sink, &mut stg);
                         }
@@ -563,9 +613,9 @@ fn check_byte_lanes() {
                     });
                     let put_exp = eq_sink!(7u8, |output| block::Sink::Put { output, stride: os });
                     let (mut da, mut db) = (vec![7u8; os * bh], vec![7u8; os * bh]);
-                    eight_bit::put(be, &blk, &mut da, os);
+                    eight_bit::put(be, kernels, &blk, &mut da, os);
                     assert_eq!(da, put_exp);
-                    eight_bit::put_pair(be, [&blk, &blk], [(&mut da, os), (&mut db, os)]);
+                    eight_bit::put_pair(be, kernels, [&blk, &blk], [(&mut da, os), (&mut db, os)]);
                     assert_eq!((&da, &db), (&put_exp, &put_exp));
                     let oth = block::Block {
                         horizontal: taps(yp),
@@ -624,7 +674,7 @@ fn check_byte_lanes() {
                             },
                             &mut ostg,
                         );
-                        eight_bit::compound(be, [&blk, &oth], fwd, &mut f1, os);
+                        eight_bit::compound(be, kernels, [&blk, &oth], fwd, &mut f1, os);
                         assert_eq!(f0, f1);
                     }
                 }

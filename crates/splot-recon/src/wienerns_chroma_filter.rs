@@ -13,6 +13,10 @@ use crate::{BitDepth, ReconError, ReconSample, Result};
 use fearless_simd::{Simd, prelude::*, u16x16};
 use splot_core::simd::SimdBackend;
 
+#[cfg(target_arch = "x86_64")]
+#[path = "wienerns_chroma_filter_avx512.rs"]
+pub(crate) mod avx512;
+
 const WIENER_NS_PREC_BITS: u32 = 7;
 /// Number of chroma Wiener NS coefficient slots.
 pub const WIENER_NS_CHROMA_COEFFS: usize = 18;
@@ -220,6 +224,7 @@ fn band_rows<'a, T, S>(
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn wiener_ns_chroma_luma_window_with<'s, T: ReconSample>(
     backend: SimdBackend,
+    kernels: crate::KernelSelection,
     window: &WienerNsChromaLumaWindow,
     luma_rows: &[&[T]],
     scratch: &'s mut WienerNsChromaScratch,
@@ -239,12 +244,13 @@ pub fn wiener_ns_chroma_luma_window_with<'s, T: ReconSample>(
         window.bit_depth.max_sample(),
     )?;
     let rows = crate::loop_restoration::SampleRows::of(luma_rows).ok_or(len_err(shape.0, 0))?;
-    prepare_luma_ds(backend, window, (rows, shape.0), scratch)?;
+    prepare_luma_ds(backend, kernels, window, (rows, shape.0), scratch)?;
     Ok(&scratch.luma_ds)
 }
 
 fn prepare_luma_ds(
     backend: SimdBackend,
+    kernels: crate::KernelSelection,
     params: &WienerNsChromaLumaWindow,
     (rows, source_width): (crate::loop_restoration::SampleRows<'_>, usize),
     scratch: &mut WienerNsChromaScratch,
@@ -283,6 +289,7 @@ fn prepare_luma_ds(
     )?;
     downsample_luma_window(
         backend,
+        kernels,
         &mut scratch.luma_ds,
         ds_width,
         (rows, source_width),
@@ -324,6 +331,7 @@ fn validate_padded_samples<T: ReconSample>(
 
 fn downsample_luma_window(
     backend: SimdBackend,
+    kernels: crate::KernelSelection,
     output: &mut [u16],
     output_stride: usize,
     (source, source_width): (crate::loop_restoration::SampleRows<'_>, usize),
@@ -391,6 +399,25 @@ fn downsample_luma_window(
             end: raw_end.min(source_width / step).max(start),
         })
     };
+    #[cfg(target_arch = "x86_64")]
+    if clipped.is_none()
+        && mode != MODE_COPY
+        && output_stride >= 16
+        && let Some(v4) = kernels.avx512_v4()
+        && let crate::loop_restoration::SampleRows::U8(rows) = source
+        && crate::avx512_v4::wienerns_downsample_u8(
+            v4,
+            mode,
+            output,
+            output_stride,
+            rows,
+            scale_y as usize,
+        )
+    {
+        return Ok(());
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = kernels;
     macro_rules! run_modes {
         ($rows:expr) => {
             splot_core::with_simd!(backend, simd => match mode {
@@ -407,10 +434,10 @@ fn downsample_luma_window(
     }
 }
 
-const MODE_COPY: u8 = 0;
-const MODE_PICK_EVEN: u8 = 1;
-const MODE_BLEND_VERTICAL: u8 = 2;
-const MODE_BLEND_BOX: u8 = 3;
+pub(super) const MODE_COPY: u8 = 0;
+pub(super) const MODE_PICK_EVEN: u8 = 1;
+pub(super) const MODE_BLEND_VERTICAL: u8 = 2;
+pub(super) const MODE_BLEND_BOX: u8 = 3;
 
 const fn downsample_mode(subsampling_x: u8, subsampling_y: u8, filter_index: usize) -> u8 {
     match (subsampling_x, subsampling_y, filter_index) {

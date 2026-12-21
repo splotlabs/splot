@@ -71,9 +71,10 @@ mc_fns! {
             count += 1;
         }
         if translations.iter().flatten().any(|(p, t, _)| sink.rect_mut(*p, *t).is_none()) { return Ok(false); }
+        let kernels = sink.kernels();
         for (plane, target, tr) in translations.into_iter().flatten() {
             sink.with_contiguous_rect_mut(plane, target, |out, stride| {
-                predict_compound_average_into(backend, tr.plane.views, &tr.params, cwp_weight, Pred0Scratch::Vec(pred0), None, out, stride)
+                predict_compound_average_into(backend, kernels, tr.plane.views, &tr.params, cwp_weight, Pred0Scratch::Vec(pred0), None, out, stride)
             })?;
         }
         Ok(true)

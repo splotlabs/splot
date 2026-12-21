@@ -29,9 +29,9 @@ const fn rows(even_odd: bool) -> [[u8; WARP_FILTER_TAPS]; 512] {
     table
 }
 
-static EVEN_ODD: [[u8; WARP_FILTER_TAPS]; 512] = rows(true);
+pub(super) static EVEN_ODD: [[u8; WARP_FILTER_TAPS]; 512] = rows(true);
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-static NATURAL: [[u8; WARP_FILTER_TAPS]; 512] = rows(false);
+pub(super) static NATURAL: [[u8; WARP_FILTER_TAPS]; 512] = rows(false);
 
 const _: () = {
     let mut row = 0;
@@ -72,10 +72,10 @@ const _: () = {
     }
 };
 
-struct Window<'a> {
-    rows: &'a [u8],
-    column: usize,
-    stride: usize,
+pub(crate) struct Window<'a> {
+    pub(super) rows: &'a [u8],
+    pub(super) column: usize,
+    pub(super) stride: usize,
 }
 
 impl<'a> Window<'a> {
@@ -111,8 +111,10 @@ impl<'a> Window<'a> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn section<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
+    kernels: crate::wide_kernels::KernelSelection,
     reference: &PlaneSlice<'_, T>,
     shear: &WarpShear,
     projected: &ProjectedCenter,
@@ -122,6 +124,18 @@ pub(super) fn section<T: ReconSample>(
 ) -> Option<[[i32; 8]; 8]> {
     let shear = [shear.alpha, shear.beta, shear.gamma, shear.delta];
     let phases = [projected.sx4, projected.sy4];
+    #[cfg(target_arch = "x86_64")]
+    if let Some(v4) = kernels.avx512_v4() {
+        let reference = reference.as_u8()?;
+        if let Some(window) = Window::resolve(reference, origin, projected, params) {
+            return Some(crate::avx512_v4::warp_section_u8(
+                v4, &window, shear, phases, round1,
+            ));
+        }
+        return crate::avx512_v4::warp_clipped_u8(
+            v4, reference, params, projected, shear, phases, round1,
+        );
+    }
     #[cfg(target_arch = "x86_64")]
     if let Some(token) = backend.avx2_token() {
         let reference = reference.as_u8()?;
@@ -136,12 +150,14 @@ pub(super) fn section<T: ReconSample>(
         let window = Window::resolve(reference, origin, projected, params)?;
         return Some(neon::section(token, &window, shear, phases, round1));
     }
-    let _ = (backend, reference, shear, phases, origin, params, round1);
+    let _ = (
+        backend, kernels, reference, shear, phases, origin, params, round1,
+    );
     None
 }
 
 #[inline]
-fn key(phase: i32) -> u32 {
+pub(super) fn key(phase: i32) -> u32 {
     const BIAS: i32 =
         (1 << (WARPEDDIFF_PREC_BITS - 1)) + (WARP_FILTER_CENTER << WARPEDDIFF_PREC_BITS);
     (phase.wrapping_add(BIAS) as u32) << (23 - WARPEDDIFF_PREC_BITS)
@@ -153,7 +169,7 @@ fn tap(table: &[[u8; 8]; 512], key: u32) -> i64 {
     i64::from_le_bytes(table[(key >> 23) as usize])
 }
 
-struct RowProjection {
+pub(crate) struct RowProjection {
     first: [i64; 2],
     step: [i64; 2],
     sub: [u32; 2],
@@ -180,7 +196,7 @@ impl RowProjection {
         }
     }
     #[inline]
-    fn place_window<'a>(
+    pub(super) fn place_window<'a>(
         &self,
         reference: &PlaneSlice<'a, u8>,
         section: usize,
@@ -213,7 +229,7 @@ impl RowProjection {
             15,
             15,
             16,
-            self.bounds.map(|b| b as i32),
+            [first_x as i32, first_y as i32, last_x as i32, last_y as i32],
         )?;
         Some((
             Window {
@@ -252,8 +268,10 @@ fn sections(
     written
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn put_row<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
+    kernels: crate::wide_kernels::KernelSelection,
     reference: &PlaneSlice<'_, T>,
     params: &WarpPredictBlockParams,
     shear: &WarpShear,
@@ -273,6 +291,18 @@ pub(super) fn put_row<T: ReconSample>(
     };
     let projection = RowProjection::new(reference, params);
     let shear = [shear.alpha, shear.beta, shear.gamma, shear.delta];
+    #[cfg(target_arch = "x86_64")]
+    if let Some(v4) = kernels.avx512_v4() {
+        return crate::avx512_v4::warp_put_row_u8(
+            v4,
+            reference,
+            &projection,
+            shear,
+            sections,
+            stride,
+            output,
+        );
+    }
     let placed = (&projection, shear, sections, stride);
     #[cfg(target_arch = "x86_64")]
     if let Some(token) = backend.avx2_token() {
@@ -282,7 +312,7 @@ pub(super) fn put_row<T: ReconSample>(
     if let Some(token) = backend.neon_token() {
         return neon::put_row(token, reference, placed, output);
     }
-    let _ = (backend, placed, output);
+    let _ = (backend, kernels, placed, output);
     0
 }
 

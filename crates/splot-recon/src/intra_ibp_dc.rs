@@ -277,6 +277,30 @@ fn ibp_dc_rows<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
     Some(())
 }
 
+#[cfg(target_arch = "x86_64")]
+fearless_simd::kernel!(
+    #[inline]
+    fn ibp_dc_mulhrs_avx2(
+        token: Avx2,
+        dc: u16x16<fearless_simd::Avx2>,
+        edge: u16x16<fearless_simd::Avx2>,
+        inverse: u16x16<fearless_simd::Avx2>,
+    ) -> u16x16<fearless_simd::Avx2> {
+        use core::arch::x86_64::{
+            __m256i, _mm256_add_epi16, _mm256_mulhrs_epi16, _mm256_slli_epi16, _mm256_sub_epi16,
+        };
+        use fearless_simd::SimdInto;
+        let dc_v: __m256i = dc.into();
+        let edge_v: __m256i = edge.into();
+        let inv_v: __m256i = inverse.into();
+        let delta = _mm256_mulhrs_epi16(
+            _mm256_sub_epi16(edge_v, dc_v),
+            _mm256_slli_epi16::<8>(inv_v),
+        );
+        _mm256_add_epi16(dc_v, delta).simd_into(token)
+    }
+);
+
 #[inline]
 fn ibp_dc_lanes<S: Simd>(
     simd: S,
@@ -285,6 +309,19 @@ fn ibp_dc_lanes<S: Simd>(
     edge: u16x16<S>,
     inverse: u16x16<S>,
 ) -> u16x16<S> {
+    #[cfg(target_arch = "x86_64")]
+    if wide && let Some(token) = simd.level().as_avx2() {
+        let (dc_a, edge_a, inv_a): ([u16; 16], [u16; 16], [u16; 16]) =
+            (dc.into(), edge.into(), inverse.into());
+        let out: [u16; 16] = ibp_dc_mulhrs_avx2(
+            token,
+            u16x16::from_slice(token, &dc_a),
+            u16x16::from_slice(token, &edge_a),
+            u16x16::from_slice(token, &inv_a),
+        )
+        .into();
+        return u16x16::from_slice(simd, &out);
+    }
     splot_core::in_scope!(simd, {
         if wide {
             return blend_ibp_lanes(

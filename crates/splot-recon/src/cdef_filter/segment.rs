@@ -11,8 +11,8 @@ use super::*;
 #[cfg(target_arch = "x86_64")]
 use byte_filter::round_single_avx2;
 use byte_filter::{
-    QUAD_DIFFS, QUAD_REBASED, QUAD_SIGNED, cdef_filter_rows_u8_quad, cdef_filter_rows_wide8,
-    cdef_quad_diffs_fit,
+    QUAD_DIFFS, QUAD_DIFFS_I8, QUAD_REBASED, QUAD_SIGNED, cdef_filter_rows_u8_quad,
+    cdef_filter_rows_wide8, cdef_quad_diffs_fit,
 };
 #[cfg(target_arch = "x86_64")]
 use fearless_simd::Avx2;
@@ -565,17 +565,31 @@ fn pair_segment_with<S: SimdToken, Q: QuadLanes<S>>(
         .is_some();
     }
     if Q::QUAD && plan.quad_diffs {
-        return cdef_by_families!(
-            filter,
-            cdef_filter_rows_u8_quad::<S, Q, _, STRIDE, 4, 4, SPAN, AREA, QUAD_DIFFS>(
-                simd,
-                quads,
-                (pad, plan, 0, starts),
-                (out, 8)
-            ),
-            copy!()
-        )
-        .is_some();
+        return if plan.i8_diffs {
+            cdef_by_families!(
+                filter,
+                cdef_filter_rows_u8_quad::<S, Q, _, STRIDE, 4, 4, SPAN, AREA, QUAD_DIFFS_I8>(
+                    simd,
+                    quads,
+                    (pad, plan, 0, starts),
+                    (out, 8)
+                ),
+                copy!()
+            )
+            .is_some()
+        } else {
+            cdef_by_families!(
+                filter,
+                cdef_filter_rows_u8_quad::<S, Q, _, STRIDE, 4, 4, SPAN, AREA, QUAD_DIFFS>(
+                    simd,
+                    quads,
+                    (pad, plan, 0, starts),
+                    (out, 8)
+                ),
+                copy!()
+            )
+            .is_some()
+        };
     }
     cdef_filter_block_rows::<S, _, 8, false, STRIDE, 4, 4, SPAN, AREA>(simd, args, plan.i8_diffs)
         .is_some()
@@ -856,7 +870,11 @@ fn luma_segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
         };
     }
     if Q::QUAD && plan.quad_diffs {
-        return quad!(QUAD_DIFFS, 0);
+        return if plan.i8_diffs {
+            quad!(QUAD_DIFFS_I8, 0)
+        } else {
+            quad!(QUAD_DIFFS, 0)
+        };
     }
     cdef_filter_block_rows::<S, _, 8, false, STRIDE, 2, 8, SPAN, AREA>(simd, args, plan.i8_diffs)
         .is_some()

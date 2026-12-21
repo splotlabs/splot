@@ -15,14 +15,19 @@ use super::{
     for_each_middle_left_run,
 };
 use crate::intra_dc_math::IntraLaneSample;
+use crate::wide_kernels::KernelSelection;
 use crate::{IntraRectBlockSize, ReconError, Result};
 
-const PADDED_LEN: usize = 256;
+#[cfg(target_arch = "x86_64")]
+#[path = "intra_directional_lines/avx512.rs"]
+pub(crate) mod avx512;
+
+pub(crate) const PADDED_LEN: usize = 256;
 const MAX_SIDE: usize = 64;
 const OVER_READ: usize = 40;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum LineFilter {
+pub(crate) enum LineFilter {
     Idif,
     Bilinear,
 }
@@ -106,15 +111,29 @@ fn filter_u8_avx2(token: fearless_simd::Avx2, window: &[u8], taps: [i8; 4], out:
 }
 
 pub(super) trait LineSample: IntraLaneSample + Default {
+    #[allow(clippy::too_many_arguments)]
     fn filter<S: Simd>(
         simd: S,
         #[cfg(target_arch = "x86_64")] avx2: Option<fearless_simd::Avx2>,
+        kernels: KernelSelection,
         window: &[Self],
         filter: LineFilter,
         taps: [i8; 4],
         max: u16,
         out: &mut [Self],
     );
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_block_lines(
+        #[cfg(target_arch = "x86_64")] avx2: Option<fearless_simd::Avx2>,
+        kernels: KernelSelection,
+        edge: &PaddedEdge<Self>,
+        request: (LineFilter, usize, usize),
+        len: usize,
+        count: usize,
+        out: &mut [Self],
+        stride: usize,
+    ) -> bool;
 
     fn copy(window: &[Self], out: &mut [Self]);
 
@@ -127,6 +146,7 @@ pub(super) trait LineSample: IntraLaneSample + Default {
 
     fn transpose<S: Simd>(
         simd: S,
+        kernels: KernelSelection,
         width: usize,
         height: usize,
         columns: &[Self],
@@ -151,6 +171,7 @@ impl LineSample for u8 {
     fn filter<S: Simd>(
         simd: S,
         #[cfg(target_arch = "x86_64")] avx2: Option<fearless_simd::Avx2>,
+        kernels: KernelSelection,
         window: &[u8],
         _filter: LineFilter,
         taps: [i8; 4],
@@ -158,11 +179,75 @@ impl LineSample for u8 {
         out: &mut [u8],
     ) {
         #[cfg(target_arch = "x86_64")]
+        if out.len() >= 33
+            && let Some(v4) = kernels.avx512_v4()
+        {
+            crate::avx512_v4::directional_full_line_u8(v4, window, taps, out);
+            return;
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = kernels;
+        #[cfg(target_arch = "x86_64")]
         if let Some(token) = avx2 {
             filter_u8_avx2(token, window, taps, out);
             return;
         }
         line_lanes(simd, window, taps, out);
+    }
+
+    #[inline]
+    fn try_block_lines(
+        #[cfg(target_arch = "x86_64")] avx2: Option<fearless_simd::Avx2>,
+        kernels: KernelSelection,
+        edge: &PaddedEdge<u8>,
+        (filter, step, mrl): (LineFilter, usize, usize),
+        len: usize,
+        count: usize,
+        out: &mut [u8],
+        stride: usize,
+    ) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(v4) = kernels.avx512_v4()
+            && (len == 64 || (len == 32 && count >= 2 && count.is_multiple_of(2)))
+            && (count == 0 || (count - 1) * stride + len <= out.len())
+            && edge.end + len + OVER_READ <= PADDED_LEN
+        {
+            crate::avx512_v4::directional_block_u8(
+                v4,
+                &edge.samples,
+                edge.end,
+                filter,
+                step,
+                mrl,
+                len,
+                count,
+                out,
+                stride,
+            );
+            return true;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if len == 16
+            && count >= 2
+            && (count - 1) * stride + 16 <= out.len()
+            && edge.end + 16 + OVER_READ <= PADDED_LEN
+            && let Some(token) = avx2
+        {
+            block_lines_u8_16_avx2(
+                token,
+                &edge.samples,
+                edge.end,
+                filter,
+                step,
+                mrl,
+                count,
+                out,
+                stride,
+            );
+            return true;
+        }
+        let _ = (kernels, edge, filter, step, mrl, len, count, out, stride);
+        false
     }
 
     #[inline]
@@ -173,12 +258,36 @@ impl LineSample for u8 {
     #[inline]
     fn transpose<S: Simd>(
         simd: S,
+        kernels: KernelSelection,
         width: usize,
         height: usize,
         columns: &[u8],
         output: &mut [u8],
         stride: usize,
     ) {
+        #[cfg(target_arch = "x86_64")]
+        if width >= 16
+            && height >= 16
+            && width * height >= 512
+            && width.is_multiple_of(16)
+            && height.is_multiple_of(16)
+            && let Some(v4) = kernels.avx512_v4()
+        {
+            crate::avx512_v4::directional_transpose_u8(v4, width, height, columns, output, stride);
+            return;
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = kernels;
+        #[cfg(target_arch = "x86_64")]
+        if width >= 8
+            && height >= 16
+            && width.is_multiple_of(8)
+            && height.is_multiple_of(16)
+            && let Some(token) = simd.level().as_avx2()
+        {
+            transpose_tiles_u8_avx2(token, width, height, columns, output, stride);
+            return;
+        }
         transpose_tiles(simd, width, height, columns, output, stride);
     }
 }
@@ -199,6 +308,7 @@ impl LineSample for u16 {
     fn filter<S: Simd>(
         simd: S,
         #[cfg(target_arch = "x86_64")] _avx2: Option<fearless_simd::Avx2>,
+        _kernels: KernelSelection,
         window: &[u16],
         filter: LineFilter,
         taps: [i8; 4],
@@ -214,6 +324,20 @@ impl LineSample for u16 {
     }
 
     #[inline]
+    fn try_block_lines(
+        #[cfg(target_arch = "x86_64")] _avx2: Option<fearless_simd::Avx2>,
+        _kernels: KernelSelection,
+        _edge: &PaddedEdge<u16>,
+        _request: (LineFilter, usize, usize),
+        _len: usize,
+        _count: usize,
+        _out: &mut [u16],
+        _stride: usize,
+    ) -> bool {
+        false
+    }
+
+    #[inline]
     fn copy(window: &[u16], out: &mut [u16]) {
         store_chunks::<u16, 8>(out, |at| window_chunk(window, at));
     }
@@ -221,12 +345,36 @@ impl LineSample for u16 {
     #[inline]
     fn transpose<S: Simd>(
         simd: S,
+        kernels: KernelSelection,
         width: usize,
         height: usize,
         columns: &[u16],
         output: &mut [u16],
         stride: usize,
     ) {
+        #[cfg(target_arch = "x86_64")]
+        if width >= 16
+            && height >= 16
+            && width * height >= 512
+            && width.is_multiple_of(16)
+            && height.is_multiple_of(16)
+            && let Some(v4) = kernels.avx512_v4()
+        {
+            crate::avx512_v4::directional_transpose_u16(v4, width, height, columns, output, stride);
+            return;
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = kernels;
+        #[cfg(target_arch = "x86_64")]
+        if width >= 8
+            && height >= 16
+            && width.is_multiple_of(8)
+            && height.is_multiple_of(16)
+            && let Some(token) = simd.level().as_avx2()
+        {
+            transpose_tiles_u16_avx2(token, width, height, columns, output, stride);
+            return;
+        }
         transpose_tiles_u16(simd, width, height, columns, output, stride);
     }
 }
@@ -257,12 +405,14 @@ impl<P: LineSample> PaddedEdge<P> {
         })
     }
 
+    #[expect(clippy::too_many_arguments)]
     #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn line<S: Simd>(
         &self,
         simd: S,
         #[cfg(target_arch = "x86_64")] avx2: Option<fearless_simd::Avx2>,
+        kernels: KernelSelection,
         filter: LineFilter,
         first: usize,
         shift: u16,
@@ -285,6 +435,7 @@ impl<P: LineSample> PaddedEdge<P> {
             simd,
             #[cfg(target_arch = "x86_64")]
             avx2,
+            kernels,
             window,
             filter,
             taps,
@@ -662,6 +813,278 @@ fearless_simd::kernel!(
     }
 );
 
+#[cfg(target_arch = "x86_64")]
+fearless_simd::kernel!(
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn block_lines_u8_16_avx2(
+        token: Avx2,
+        edge_samples: &[u8; PADDED_LEN],
+        edge_end: usize,
+        filter: LineFilter,
+        step: usize,
+        mrl: usize,
+        count: usize,
+        out: &mut [u8],
+        stride: usize,
+    ) {
+        use core::arch::x86_64::{
+            __m128i, __m256i, _mm_set1_epi16, _mm256_adds_epi16, _mm256_castsi256_si128,
+            _mm256_extracti128_si256, _mm256_maddubs_epi16, _mm256_mulhrs_epi16,
+            _mm256_packus_epi16, _mm256_set_m128i, _mm256_set1_epi16, _mm256_unpackhi_epi8,
+            _mm256_unpacklo_epi8,
+        };
+        let lead = usize::from(filter == LineFilter::Idif);
+        let fidx = filter as usize;
+        let round = _mm256_set1_epi16(256);
+        let mut idx = mrl * step;
+        let mut r = 0;
+        while r + 2 <= count {
+            let idx0 = idx + step;
+            let idx1 = idx0 + step;
+            idx = idx1;
+            let f0 = ((idx0 >> 6) + lead).min(edge_end);
+            let f1 = ((idx1 >> 6) + lead).min(edge_end);
+            let s0 = (idx0 >> 1) & 31;
+            let s1 = (idx1 >> 1) & 31;
+            if s0 != 0 && s1 != 0 {
+                let [p01_0, p23_0] = pack_avx2_taps(TAPS[fidx][s0]);
+                let [p01_1, p23_1] = pack_avx2_taps(TAPS[fidx][s1]);
+                let t01 = _mm256_set_m128i(_mm_set1_epi16(p01_1), _mm_set1_epi16(p01_0));
+                let t23 = _mm256_set_m128i(_mm_set1_epi16(p23_1), _mm_set1_epi16(p23_0));
+                let load_pair = |tap: usize| -> __m256i {
+                    let lo: __m128i =
+                        u8x16::from_slice(token, &edge_samples[f0 + tap..f0 + tap + 16]).into();
+                    let hi: __m128i =
+                        u8x16::from_slice(token, &edge_samples[f1 + tap..f1 + tap + 16]).into();
+                    _mm256_set_m128i(hi, lo)
+                };
+                let (x0, x1, x2, x3) = (load_pair(0), load_pair(1), load_pair(2), load_pair(3));
+                let low = _mm256_adds_epi16(
+                    _mm256_maddubs_epi16(_mm256_unpacklo_epi8(x0, x1), t01),
+                    _mm256_maddubs_epi16(_mm256_unpacklo_epi8(x2, x3), t23),
+                );
+                let high = _mm256_adds_epi16(
+                    _mm256_maddubs_epi16(_mm256_unpackhi_epi8(x0, x1), t01),
+                    _mm256_maddubs_epi16(_mm256_unpackhi_epi8(x2, x3), t23),
+                );
+                let packed = _mm256_packus_epi16(
+                    _mm256_mulhrs_epi16(low, round),
+                    _mm256_mulhrs_epi16(high, round),
+                );
+                if let Some(d0) = out
+                    .get_mut(r * stride..)
+                    .and_then(<[u8]>::first_chunk_mut::<16>)
+                {
+                    *d0 = u8x16::simd_from(token, _mm256_castsi256_si128(packed)).into();
+                }
+                if let Some(d1) = out
+                    .get_mut((r + 1) * stride..)
+                    .and_then(<[u8]>::first_chunk_mut::<16>)
+                {
+                    *d1 = u8x16::simd_from(token, _mm256_extracti128_si256::<1>(packed)).into();
+                }
+            } else {
+                let pairs = [(f0, s0), (f1, s1)];
+                for k in 0..2 {
+                    let (f, s) = pairs[k];
+                    if let Some(d) = out
+                        .get_mut((r + k) * stride..)
+                        .and_then(<[u8]>::first_chunk_mut::<16>)
+                    {
+                        if s == 0 {
+                            *d = window_chunk(&edge_samples[f + 1..], 0);
+                        } else {
+                            let [p01, p23] = pack_avx2_taps(TAPS[fidx][s]);
+                            short_line_avx2(token, &edge_samples[f..], p01, p23, d);
+                        }
+                    }
+                }
+            }
+            r += 2;
+        }
+        if r < count {
+            idx += step;
+            let f = ((idx >> 6) + lead).min(edge_end);
+            let s = (idx >> 1) & 31;
+            if let Some(d) = out
+                .get_mut(r * stride..)
+                .and_then(<[u8]>::first_chunk_mut::<16>)
+            {
+                if s == 0 {
+                    *d = window_chunk(&edge_samples[f + 1..], 0);
+                } else {
+                    let [p01, p23] = pack_avx2_taps(TAPS[fidx][s]);
+                    short_line_avx2(token, &edge_samples[f..], p01, p23, d);
+                }
+            }
+        }
+    }
+);
+
+#[cfg(target_arch = "x86_64")]
+fearless_simd::kernel!(
+    #[inline]
+    fn transpose_tiles_u8_avx2(
+        token: Avx2,
+        width: usize,
+        height: usize,
+        columns: &[u8],
+        output: &mut [u8],
+        stride: usize,
+    ) {
+        use core::arch::x86_64::{
+            __m128i, __m256i, _mm_cvtsi128_si64, _mm_extract_epi64, _mm_srli_si128,
+            _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_set_m128i,
+            _mm256_unpackhi_epi16, _mm256_unpackhi_epi32, _mm256_unpacklo_epi8,
+            _mm256_unpacklo_epi16, _mm256_unpacklo_epi32,
+        };
+        let mut c0 = 0;
+        while c0 + 8 <= width {
+            let mut r0 = 0;
+            while r0 + 16 <= height {
+                let load_col = |c: usize| -> __m256i {
+                    let at = (c0 + c) * height + r0;
+                    let v: __m128i = match columns.get(at..at + 16) {
+                        Some(lanes) => u8x16::from_slice(token, lanes).into(),
+                        None => u8x16::splat(token, 0).into(),
+                    };
+                    _mm256_set_m128i(_mm_srli_si128::<8>(v), v)
+                };
+                let p0 = _mm256_unpacklo_epi8(load_col(0), load_col(1));
+                let p1 = _mm256_unpacklo_epi8(load_col(2), load_col(3));
+                let p2 = _mm256_unpacklo_epi8(load_col(4), load_col(5));
+                let p3 = _mm256_unpacklo_epi8(load_col(6), load_col(7));
+                let lo0 = _mm256_unpacklo_epi16(p0, p1);
+                let hi0 = _mm256_unpackhi_epi16(p0, p1);
+                let lo1 = _mm256_unpacklo_epi16(p2, p3);
+                let hi1 = _mm256_unpackhi_epi16(p2, p3);
+                let groups = [
+                    _mm256_unpacklo_epi32(lo0, lo1),
+                    _mm256_unpackhi_epi32(lo0, lo1),
+                    _mm256_unpacklo_epi32(hi0, hi1),
+                    _mm256_unpackhi_epi32(hi0, hi1),
+                ];
+                for g in 0..4 {
+                    let lo128 = _mm256_castsi256_si128(groups[g]);
+                    let hi128 = _mm256_extracti128_si256::<1>(groups[g]);
+                    let rows = [
+                        (r0 + 2 * g, _mm_cvtsi128_si64(lo128).to_le_bytes()),
+                        (r0 + 2 * g + 1, _mm_extract_epi64::<1>(lo128).to_le_bytes()),
+                        (r0 + 8 + 2 * g, _mm_cvtsi128_si64(hi128).to_le_bytes()),
+                        (
+                            r0 + 8 + 2 * g + 1,
+                            _mm_extract_epi64::<1>(hi128).to_le_bytes(),
+                        ),
+                    ];
+                    for &(row, bytes) in &rows {
+                        if let Some(dst) = output
+                            .get_mut(row * stride + c0..)
+                            .and_then(<[u8]>::first_chunk_mut::<8>)
+                        {
+                            *dst = bytes;
+                        }
+                    }
+                }
+                r0 += 16;
+            }
+            c0 += 8;
+        }
+    }
+);
+
+#[cfg(target_arch = "x86_64")]
+fearless_simd::kernel!(
+    #[inline]
+    fn transpose_tiles_u16_avx2(
+        token: Avx2,
+        width: usize,
+        height: usize,
+        columns: &[u16],
+        output: &mut [u16],
+        stride: usize,
+    ) {
+        use core::arch::x86_64::{
+            __m256i, _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_unpackhi_epi16,
+            _mm256_unpackhi_epi32, _mm256_unpackhi_epi64, _mm256_unpacklo_epi16,
+            _mm256_unpacklo_epi32, _mm256_unpacklo_epi64,
+        };
+        let mut c0 = 0;
+        while c0 + 8 <= width {
+            let mut r0 = 0;
+            while r0 + 16 <= height {
+                let load_col = |c: usize| -> __m256i {
+                    let at = (c0 + c) * height + r0;
+                    match columns.get(at..at + 16) {
+                        Some(lanes) => u16x16::from_slice(token, lanes).into(),
+                        None => u16x16::splat(token, 0).into(),
+                    }
+                };
+                let z = [
+                    load_col(0),
+                    load_col(1),
+                    load_col(2),
+                    load_col(3),
+                    load_col(4),
+                    load_col(5),
+                    load_col(6),
+                    load_col(7),
+                ];
+                let s1 = [
+                    _mm256_unpacklo_epi16(z[0], z[1]),
+                    _mm256_unpackhi_epi16(z[0], z[1]),
+                    _mm256_unpacklo_epi16(z[2], z[3]),
+                    _mm256_unpackhi_epi16(z[2], z[3]),
+                    _mm256_unpacklo_epi16(z[4], z[5]),
+                    _mm256_unpackhi_epi16(z[4], z[5]),
+                    _mm256_unpacklo_epi16(z[6], z[7]),
+                    _mm256_unpackhi_epi16(z[6], z[7]),
+                ];
+                let s2 = [
+                    _mm256_unpacklo_epi32(s1[0], s1[2]),
+                    _mm256_unpackhi_epi32(s1[0], s1[2]),
+                    _mm256_unpacklo_epi32(s1[1], s1[3]),
+                    _mm256_unpackhi_epi32(s1[1], s1[3]),
+                    _mm256_unpacklo_epi32(s1[4], s1[6]),
+                    _mm256_unpackhi_epi32(s1[4], s1[6]),
+                    _mm256_unpacklo_epi32(s1[5], s1[7]),
+                    _mm256_unpackhi_epi32(s1[5], s1[7]),
+                ];
+                let s3 = [
+                    _mm256_unpacklo_epi64(s2[0], s2[4]),
+                    _mm256_unpackhi_epi64(s2[0], s2[4]),
+                    _mm256_unpacklo_epi64(s2[1], s2[5]),
+                    _mm256_unpackhi_epi64(s2[1], s2[5]),
+                    _mm256_unpacklo_epi64(s2[2], s2[6]),
+                    _mm256_unpackhi_epi64(s2[2], s2[6]),
+                    _mm256_unpacklo_epi64(s2[3], s2[7]),
+                    _mm256_unpackhi_epi64(s2[3], s2[7]),
+                ];
+                for m in 0..8 {
+                    let lo: [u16; 8] =
+                        u16x8::simd_from(token, _mm256_castsi256_si128(s3[m])).into();
+                    let hi: [u16; 8] =
+                        u16x8::simd_from(token, _mm256_extracti128_si256::<1>(s3[m])).into();
+                    if let Some(dst) = output
+                        .get_mut((r0 + m) * stride + c0..)
+                        .and_then(<[u16]>::first_chunk_mut::<8>)
+                    {
+                        *dst = lo;
+                    }
+                    if let Some(dst) = output
+                        .get_mut((r0 + 8 + m) * stride + c0..)
+                        .and_then(<[u16]>::first_chunk_mut::<8>)
+                    {
+                        *dst = hi;
+                    }
+                }
+                r0 += 16;
+            }
+            c0 += 8;
+        }
+    }
+);
+
 const SMALL_PADDED_LEN: usize = 48;
 
 pub(super) struct SmallLanes<P> {
@@ -869,7 +1292,15 @@ fn middle_small<P: LineSample, const W: usize, const H: usize>(
         }
         let mut left_values = [P::default(); 64];
         if left_columns > 0 {
-            P::transpose(simd, W, H, &columns, &mut left_values, W);
+            P::transpose(
+                simd,
+                KernelSelection::default(),
+                W,
+                H,
+                &columns,
+                &mut left_values,
+                W,
+            );
         }
         let along: [u16; 16] = core::array::from_fn(|lane| (lane % W) as u16);
         for group in (0..W * H).step_by(16) {
@@ -901,16 +1332,31 @@ fn middle_small<P: LineSample, const W: usize, const H: usize>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn block_lines<S: Simd, P: LineSample, const L: usize>(
     simd: S,
     #[cfg(target_arch = "x86_64")] avx2: Option<fearless_simd::Avx2>,
+    kernels: KernelSelection,
     edge: &PaddedEdge<P>,
     (filter, step, mrl): (LineFilter, usize, usize),
     count: usize,
     out: &mut [P],
     stride: usize,
 ) -> Result<()> {
+    if P::try_block_lines(
+        #[cfg(target_arch = "x86_64")]
+        avx2,
+        kernels,
+        edge,
+        (filter, step, mrl),
+        L,
+        count,
+        out,
+        stride,
+    ) {
+        return Ok(());
+    }
     let lead = usize::from(filter == LineFilter::Idif);
     let mut idx = mrl * step;
     for row in out.chunks_mut(stride).take(count) {
@@ -924,6 +1370,7 @@ fn block_lines<S: Simd, P: LineSample, const L: usize>(
             simd,
             #[cfg(target_arch = "x86_64")]
             avx2,
+            kernels,
             filter,
             ((idx >> 6) + lead).min(edge.end),
             ((idx >> 1) & 31) as u16,
@@ -936,6 +1383,7 @@ fn block_lines<S: Simd, P: LineSample, const L: usize>(
 #[expect(clippy::too_many_arguments)]
 pub(super) fn write_one_sided<P: LineSample>(
     backend: SimdBackend,
+    kernels: KernelSelection,
     size: IntraRectBlockSize,
     branch: DirectionalAngleBranch,
     filter: LineFilter,
@@ -958,6 +1406,7 @@ pub(super) fn write_one_sided<P: LineSample>(
                         simd,
                         #[cfg(target_arch = "x86_64")]
                         avx2,
+                        kernels,
                         edge,
                         request,
                         count,
@@ -979,7 +1428,7 @@ pub(super) fn write_one_sided<P: LineSample>(
         }
         with_columns(width * height, |columns| {
             lines((height, width), columns, height)?;
-            P::transpose(simd, width, height, columns, output, stride);
+            P::transpose(simd, kernels, width, height, columns, output, stride);
             Ok(())
         })
     })
@@ -1138,6 +1587,7 @@ fn middle_line(idx: i32, front: i32) -> Result<(usize, u16)> {
 #[expect(clippy::too_many_arguments)]
 pub(super) fn write_middle<P: LineSample>(
     backend: SimdBackend,
+    kernels: KernelSelection,
     size: IntraRectBlockSize,
     angle: IntraMiddleDirectionalAngle,
     filter: LineFilter,
@@ -1157,6 +1607,7 @@ pub(super) fn write_middle<P: LineSample>(
                 simd,
                 #[cfg(target_arch = "x86_64")]
                 avx2,
+                kernels,
                 filter,
                 first,
                 shift,
@@ -1194,6 +1645,7 @@ pub(super) fn write_middle<P: LineSample>(
             let tile_width = if width >= 8 { 8 } else { 4 };
             P::transpose(
                 simd,
+                kernels,
                 left_columns.next_multiple_of(tile_width).min(width),
                 height,
                 columns,

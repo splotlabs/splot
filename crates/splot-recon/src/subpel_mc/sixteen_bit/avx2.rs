@@ -9,7 +9,7 @@ use super::super::block::{Block, Sink, Taps};
 use super::super::rows::{self, Average, Out, Prep, Put};
 pub(super) use cells::{compound_cell, compound_windows, program};
 
-mod cells;
+pub(super) mod cells;
 use core::arch::x86_64::*;
 use core::cell::Cell;
 use fearless_simd::{Avx2, Simd, SimdBase, SimdFrom, i32x4, i32x8, u8x32, u16x8, u16x16};
@@ -401,7 +401,7 @@ fn interleave(x: __m256i) -> __m256i {
     _mm256_permutevar8x32_epi32(x, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7))
 }
 
-fn eighths(taps: &Taps) -> Option<(i16, i16)> {
+pub(super) fn eighths(taps: &Taps) -> Option<(i16, i16)> {
     let (first, second) = (taps.full[0] as i16, (taps.full[0] >> 16) as i16);
     let bilinear = taps.count == 1 && first > 0 && second > 0 && first + second == 128;
     (bilinear && first % 8 == 0 && second % 8 == 0).then_some((first / 8, second / 8))

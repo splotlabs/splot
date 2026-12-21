@@ -7,7 +7,8 @@ use super::block::{self, Window};
 use super::{CellPlacement, InterpolationFilter};
 use crate::PlaneSlice;
 use crate::format::ReconSample;
-use fearless_simd::{Simd, prelude::*, u8x16, u16x8, u32x4, u64x2};
+use crate::wide_kernels::KernelSelection;
+use fearless_simd::{Simd, prelude::*, u8x16, u16x8, u16x16, u32x4, u64x2};
 use splot_core::simd::SimdBackend;
 
 #[cfg(test)]
@@ -26,6 +27,7 @@ pub(super) fn compound_at<P: block::Sample>(
     (size == 4 || size == 8)
         && block::compound(
             backend,
+            KernelSelection::default(),
             references,
             placements.map(|(start, _)| Window::new(interp, size, size, start)),
             placements.map(|(_, bounds)| bounds),
@@ -45,41 +47,17 @@ fn fullpel_cell<S: Simd, const N: usize>(
     output: &mut [u8],
     stride: usize,
 ) {
-    let load_rows = |(samples, step): (&[u8], usize), origin: usize, row: usize| -> u8x16<S> {
-        let at = |lane: usize| origin + (row + lane) * step;
-        if N == 8 {
-            let word = |at: usize| {
-                samples
-                    .get(at..)
-                    .and_then(<[u8]>::first_chunk::<8>)
-                    .map_or(0, |b| u64::from_le_bytes(*b))
-            };
-            u64x2::from_slice(simd, &[word(at(0)), word(at(1))]).bitcast()
-        } else {
-            let lanes: [u32; 4] = core::array::from_fn(|lane| {
-                samples
-                    .get(at(lane)..)
-                    .and_then(<[u8]>::first_chunk::<4>)
-                    .map_or(0, |b| u32::from_le_bytes(*b))
-            });
-            u32x4::from_slice(simd, &lanes).bitcast()
-        }
-    };
-    for row in (0..N).step_by(16 / N) {
-        let (a, b) = (
-            load_rows(sources[0], origins[0], row),
-            load_rows(sources[1], origins[1], row),
-        );
-        let (low, high) = if forward == 8 {
-            let (low, high) = simd.widening_add_u8x16(a, b);
-            ((low + 1) >> 1, (high + 1) >> 1)
-        } else {
-            let (a0, a1) = simd.widening_mul_u8x16(a, u8x16::splat(simd, forward as u8));
-            let (b0, b1) = simd.widening_mul_u8x16(b, u8x16::splat(simd, (16 - forward) as u8));
-            ((a0 + b0 + 8) >> 4, (a1 + b1 + 8) >> 4)
+    let load_pair8 = |(samples, step): (&[u8], usize), origin: usize, row: usize| -> u8x16<S> {
+        let word = |lane: usize| {
+            samples
+                .get(origin + (row + lane) * step..)
+                .and_then(<[u8]>::first_chunk::<8>)
+                .map_or(0, |b| u64::from_le_bytes(*b))
         };
-        let bytes = simd.narrow_u16x8(low, high);
-        if N == 8 {
+        u64x2::from_slice(simd, &[word(0), word(1)]).bitcast()
+    };
+    if N == 8 {
+        let store_pair = |output: &mut [u8], row: usize, bytes: u8x16<S>| {
             let words = bytes.bitcast::<u64x2<S>>();
             for lane in 0..2 {
                 if let Some(slot) = output
@@ -89,16 +67,55 @@ fn fullpel_cell<S: Simd, const N: usize>(
                     *slot = words[lane].to_le_bytes();
                 }
             }
-        } else {
-            let words = bytes.bitcast::<u32x4<S>>();
-            for lane in 0..4 {
-                if let Some(slot) = output
-                    .get_mut((row + lane) * stride..)
-                    .and_then(<[u8]>::first_chunk_mut::<4>)
-                {
-                    *slot = words[lane].to_le_bytes();
-                }
-            }
+        };
+        for row in (0..8).step_by(4) {
+            let a0 = load_pair8(sources[0], origins[0], row);
+            let a1 = load_pair8(sources[0], origins[0], row + 2);
+            let b0 = load_pair8(sources[1], origins[1], row);
+            let b1 = load_pair8(sources[1], origins[1], row + 2);
+            let (out0, out1) = if forward == 8 {
+                let a = simd.combine_u8x16(a0, a1);
+                let b = simd.combine_u8x16(b0, b1);
+                simd.split_u8x32((a | b) - ((a ^ b) >> 1))
+            } else {
+                let wf = u8x16::splat(simd, forward as u8);
+                let wb = u8x16::splat(simd, (16 - forward) as u8);
+                let blend16 = |x: u8x16<S>, y: u8x16<S>| {
+                    let (x0, x1) = simd.widening_mul_u8x16(x, wf);
+                    let (y0, y1) = simd.widening_mul_u8x16(y, wb);
+                    simd.narrow_u16x8((x0 + y0 + 8) >> 4, (x1 + y1 + 8) >> 4)
+                };
+                (blend16(a0, b0), blend16(a1, b1))
+            };
+            store_pair(output, row, out0);
+            store_pair(output, row + 2, out1);
+        }
+        return;
+    }
+    let load4 = |(samples, step): (&[u8], usize), origin: usize| -> u8x16<S> {
+        let lanes: [u32; 4] = core::array::from_fn(|lane| {
+            samples
+                .get(origin + lane * step..)
+                .and_then(<[u8]>::first_chunk::<4>)
+                .map_or(0, |b| u32::from_le_bytes(*b))
+        });
+        u32x4::from_slice(simd, &lanes).bitcast()
+    };
+    let (a, b) = (load4(sources[0], origins[0]), load4(sources[1], origins[1]));
+    let bytes = if forward == 8 {
+        (a | b) - ((a ^ b) >> 1)
+    } else {
+        let (a0, a1) = simd.widening_mul_u8x16(a, u8x16::splat(simd, forward as u8));
+        let (b0, b1) = simd.widening_mul_u8x16(b, u8x16::splat(simd, (16 - forward) as u8));
+        simd.narrow_u16x8((a0 + b0 + 8) >> 4, (a1 + b1 + 8) >> 4)
+    };
+    let words = bytes.bitcast::<u32x4<S>>();
+    for lane in 0..4 {
+        if let Some(slot) = output
+            .get_mut(lane * stride..)
+            .and_then(<[u8]>::first_chunk_mut::<4>)
+        {
+            *slot = words[lane].to_le_bytes();
         }
     }
 }
@@ -113,19 +130,56 @@ fn fullpel_cell_u16<S: Simd, const N: usize>(
     output: &mut [u16],
     stride: usize,
 ) {
-    let rows = |(samples, step): (&[u16], usize), origin: usize, row: usize| -> u16x8<S> {
-        let at = |lane: usize| origin + (row + lane) * step;
-        if N == 8 {
-            return samples
-                .get(at(0)..)
+    if N == 8 {
+        let load8 = |(samples, step): (&[u16], usize), origin: usize, row: usize| -> u16x8<S> {
+            samples
+                .get(origin + row * step..)
                 .and_then(<[u16]>::first_chunk::<8>)
                 .map_or(u16x8::splat(simd, 0), |lanes| {
                     u16x8::load_array_ref(simd, lanes)
-                });
+                })
+        };
+        let max16 = u16x16::splat(simd, max);
+        let max8 = u16x8::splat(simd, max);
+        for row in (0..8).step_by(2) {
+            let a0 = load8(sources[0], origins[0], row);
+            let a1 = load8(sources[0], origins[0], row + 1);
+            let b0 = load8(sources[1], origins[1], row);
+            let b1 = load8(sources[1], origins[1], row + 1);
+            let (out0, out1) = if forward == 8 {
+                let a = simd.combine_u16x8(a0, a1);
+                let b = simd.combine_u16x8(b0, b1);
+                simd.split_u16x16(((a | b) - ((a ^ b) >> 1)).min(max16))
+            } else {
+                let wf = u16x8::splat(simd, forward as u16);
+                let wb = u16x8::splat(simd, (16 - forward) as u16);
+                let blend8 = |x: u16x8<S>, y: u16x8<S>| {
+                    let (x0, x1) = simd.widening_mul_u16x8(x, wf);
+                    let (y0, y1) = simd.widening_mul_u16x8(y, wb);
+                    simd.narrow_u32x4((x0 + y0 + 8) >> 4, (x1 + y1 + 8) >> 4)
+                        .min(max8)
+                };
+                (blend8(a0, b0), blend8(a1, b1))
+            };
+            if let Some(slot) = output
+                .get_mut(row * stride..)
+                .and_then(<[u16]>::first_chunk_mut::<8>)
+            {
+                out0.store_array(slot);
+            }
+            if let Some(slot) = output
+                .get_mut((row + 1) * stride..)
+                .and_then(<[u16]>::first_chunk_mut::<8>)
+            {
+                out1.store_array(slot);
+            }
         }
+        return;
+    }
+    let rows = |(samples, step): (&[u16], usize), origin: usize, row: usize| -> u16x8<S> {
         let word = |lane: usize| {
             samples
-                .get(at(lane)..)
+                .get(origin + (row + lane) * step..)
                 .and_then(<[u16]>::first_chunk::<4>)
                 .map_or(0, |lanes| {
                     lanes
@@ -137,28 +191,19 @@ fn fullpel_cell_u16<S: Simd, const N: usize>(
         u64x2::from_slice(simd, &[word(0), word(1)]).bitcast()
     };
     let max = u16x8::splat(simd, max);
-    for row in (0..N).step_by(8 / N) {
+    for row in (0..4).step_by(2) {
         let (a, b) = (
             rows(sources[0], origins[0], row),
             rows(sources[1], origins[1], row),
         );
         let average = if forward == 8 {
-            (a + b + 1) >> 1
+            (a | b) - ((a ^ b) >> 1)
         } else {
             let (a0, a1) = simd.widening_mul_u16x8(a, u16x8::splat(simd, forward as u16));
             let (b0, b1) = simd.widening_mul_u16x8(b, u16x8::splat(simd, (16 - forward) as u16));
             simd.narrow_u32x4((a0 + b0 + 8) >> 4, (a1 + b1 + 8) >> 4)
         }
         .min(max);
-        if N == 8 {
-            if let Some(slot) = output
-                .get_mut(row * stride..)
-                .and_then(<[u16]>::first_chunk_mut::<8>)
-            {
-                average.store_array(slot);
-            }
-            continue;
-        }
         let lanes = average.to_array();
         for lane in 0..2 {
             if let Some(slot) = output
@@ -278,14 +323,14 @@ impl CompoundCells {
 }
 
 type CellPlane<'a, 'b, T, O> = ([&'a PlaneSlice<'b, T>; 2], &'a mut [O], usize);
-pub(super) type Plane<'a, 'b, P> = CellPlane<'a, 'b, P, P>;
-pub(super) type Written = [[u64; PROGRAM_CELLS / 64]; 2];
+pub(crate) type Plane<'a, 'b, P> = CellPlane<'a, 'b, P, P>;
+pub(crate) type Written = [[u64; PROGRAM_CELLS / 64]; 2];
 
 /// The output `row, col` and placements of a cell.
-pub(super) type Cell = ([u32; 2], [CellPlacement; 2]);
+pub(crate) type Cell = ([u32; 2], [CellPlacement; 2]);
 
 /// The filter and size of the cells of a program, and the plane size of § 7.13.3.22 implicit masks.
-pub(super) type Shape = (usize, usize, Option<(usize, usize)>);
+pub(crate) type Shape = (usize, usize, Option<(usize, usize)>);
 
 /// Whether the plane of size `frame` covers the `width, height` cells of both references at their 1/1024-sample `starts`.
 #[doc(hidden)]
@@ -362,6 +407,29 @@ where
 #[inline]
 pub fn subpel_compound_cells_with<T: ReconSample, O: ReconSample>(
     backend: SimdBackend,
+    planes: [Option<CellPlane<'_, '_, T, O>>; 2],
+    interp: InterpolationFilter,
+    size_frame: (usize, Option<(usize, usize)>),
+    cells: &mut CompoundCells,
+    weight_depth: (i16, crate::format::BitDepth),
+) -> Written {
+    subpel_compound_cells_with_kernels(
+        backend,
+        KernelSelection::default(),
+        planes,
+        interp,
+        size_frame,
+        cells,
+        weight_depth,
+    )
+}
+
+/// Runs a `CompoundCells` program of `size`-square cells into each plane using `backend` and `kernels`.
+#[doc(hidden)]
+#[inline]
+pub fn subpel_compound_cells_with_kernels<T: ReconSample, O: ReconSample>(
+    backend: SimdBackend,
+    kernels: KernelSelection,
     mut planes: [Option<CellPlane<'_, '_, T, O>>; 2],
     interp: InterpolationFilter,
     (size, frame): (usize, Option<(usize, usize)>),
@@ -381,7 +449,7 @@ pub fn subpel_compound_cells_with<T: ReconSample, O: ReconSample>(
                 (*stride >= size).then_some((views, O::$as_out(output)?, *stride))
             });
             by_geometry(planes, |planes| {
-                program($kernel, backend, planes, &shape, cells, clip)
+                program($kernel, backend, kernels, planes, &shape, cells, clip)
             })
         }};
     }
@@ -419,26 +487,37 @@ fn by_geometry<P: block::Sample>(
 fn program<P: block::Sample>(
     kernel: impl Fn(
         SimdBackend,
+        KernelSelection,
         &mut [Option<Plane<'_, '_, P>>; 2],
         &Shape,
         &[Cell],
         (i32, u16),
     ) -> Written,
     backend: SimdBackend,
+    kernels: KernelSelection,
     mut planes: [Option<Plane<'_, '_, P>>; 2],
     shape: &Shape,
     cells: &CompoundCells,
     clip: (i32, u16),
 ) -> Written {
-    let written = kernel(backend, &mut planes, shape, &cells.0, clip);
+    let written = kernel(backend, kernels, &mut planes, shape, &cells.0, clip);
     if cells.all_in(&written[0]) {
         return written;
     }
-    cell_by_cell(backend, &mut planes, *shape, &cells.0, clip, written)
+    cell_by_cell(
+        backend,
+        kernels,
+        &mut planes,
+        *shape,
+        &cells.0,
+        clip,
+        written,
+    )
 }
 
 fn cell_by_cell<P: block::Sample>(
     backend: SimdBackend,
+    kernels: KernelSelection,
     planes: &mut [Option<Plane<'_, '_, P>>; 2],
     (filter, size, frame): Shape,
     cells: &[Cell],
@@ -466,7 +545,9 @@ fn cell_by_cell<P: block::Sample>(
             else {
                 continue;
             };
-            if block::compound(backend, *views, windows, bounds, clip, output, stride) {
+            if block::compound(
+                backend, kernels, *views, windows, bounds, clip, output, stride,
+            ) {
                 written[index / 64 % 4] |= 1 << (index % 64);
             }
         }

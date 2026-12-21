@@ -10,12 +10,15 @@ use crate::intra_dc_math::{
     fill_dc_rect_into, predict_intra_dc_rect_value_from_sums, validate_dc_edge,
     validate_sample_type,
 };
-#[cfg(target_arch = "x86_64")]
-use crate::wide_kernels::{PaletteFn, WideKernels};
 use crate::{BitDepth, ReconError, ReconSample, Result};
-use fearless_simd::{Bytes as _, Simd, SimdBase, u8x16, u16x8};
 #[cfg(target_arch = "x86_64")]
-use fearless_simd::{SimdCombine as _, u8x64};
+use core::arch::x86_64::{
+    __m512i, _mm_cvtsi128_si32, _mm_max_epu8, _mm_srli_si128, _mm256_castsi256_si128,
+    _mm256_extracti128_si256, _mm256_max_epu8, _mm512_broadcast_i32x4, _mm512_castsi512_si256,
+    _mm512_extracti64x4_epi64, _mm512_max_epu8, _mm512_permutex2var_epi64, _mm512_set_epi64,
+    _mm512_setzero_si512, _mm512_shuffle_epi8, _mm512_unpackhi_epi8, _mm512_unpacklo_epi8,
+};
+use fearless_simd::{Bytes as _, Simd, SimdBase, SimdCombine as _, u8x16, u8x32, u16x8, u16x16};
 use splot_core::simd::SimdBackend;
 
 const MIN_RECT_BLOCK_LOG2: u8 = 2;
@@ -110,9 +113,15 @@ pub fn predict_intra_dc_rect_into<T: ReconSample>(
     })
 }
 
+#[cfg(test)]
 #[inline]
 pub(crate) fn palette_kernel(kernels: KernelSelection, len: usize) -> KernelSelection {
-    if len > 128 && len.is_multiple_of(64) {
+    palette_kernel_for::<u16>(kernels, len)
+}
+
+#[inline]
+fn palette_kernel_for<P: PaletteSample>(kernels: KernelSelection, len: usize) -> KernelSelection {
+    if len >= P::AVX512_MIN_LEN && len.is_multiple_of(64) {
         kernels
     } else {
         KernelSelection::default()
@@ -128,10 +137,10 @@ fn run_palette<P: PaletteSample>(
     map: &[u8],
     output: &mut [P],
 ) -> u8 {
-    let selection = palette_kernel(kernels, map.len());
+    let selection = palette_kernel_for::<P>(kernels, map.len());
     #[cfg(target_arch = "x86_64")]
-    if let Some(wide) = selection.wide() {
-        return P::wide_palette(wide)(low, high, map, output);
+    if let Some(v4) = selection.avx512_v4() {
+        return P::run_palette_v4(v4, low, high, map, output);
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = selection;
@@ -168,57 +177,82 @@ pub fn predict_intra_palette_into_with<T: ReconSample>(
 }
 
 pub(crate) trait PaletteSample: Sized {
-    fn store<S: Simd>(simd: S, low: u8x16<S>, high: Option<u8x16<S>>, out: &mut [Self; 16]);
+    const AVX512_MIN_LEN: usize;
+    fn store16<S: Simd>(simd: S, low: u8x16<S>, high: Option<u8x16<S>>, out: &mut [Self; 16]);
+    fn store32<S: Simd>(simd: S, low: u8x32<S>, high: Option<u8x32<S>>, out: &mut [Self; 32]);
     #[cfg(target_arch = "x86_64")]
-    fn store64<S: Simd>(simd: S, low: u8x64<S>, high: Option<u8x64<S>>, out: &mut [Self; 64]);
-    #[cfg(target_arch = "x86_64")]
-    fn wide_palette(kernels: &WideKernels) -> PaletteFn<Self>;
+    fn run_palette_v4(
+        v4: splot_core::simd::Avx512V4,
+        low: [u8; 16],
+        high: Option<[u8; 16]>,
+        map: &[u8],
+        output: &mut [Self],
+    ) -> u8;
 }
 
 impl PaletteSample for u8 {
+    const AVX512_MIN_LEN: usize = 2048;
+
     #[inline]
-    fn store<S: Simd>(_simd: S, low: u8x16<S>, _high: Option<u8x16<S>>, out: &mut [u8; 16]) {
+    fn store16<S: Simd>(_simd: S, low: u8x16<S>, _high: Option<u8x16<S>>, out: &mut [u8; 16]) {
         low.store_slice(out);
     }
 
     #[inline]
-    #[cfg(target_arch = "x86_64")]
-    fn store64<S: Simd>(_simd: S, low: u8x64<S>, _high: Option<u8x64<S>>, out: &mut [u8; 64]) {
+    fn store32<S: Simd>(_simd: S, low: u8x32<S>, _high: Option<u8x32<S>>, out: &mut [u8; 32]) {
         low.store_slice(out);
     }
 
     #[cfg(target_arch = "x86_64")]
     #[inline]
-    fn wide_palette(kernels: &WideKernels) -> PaletteFn<Self> {
-        kernels.palette_u8
+    fn run_palette_v4(
+        v4: splot_core::simd::Avx512V4,
+        low: [u8; 16],
+        high: Option<[u8; 16]>,
+        map: &[u8],
+        output: &mut [Self],
+    ) -> u8 {
+        crate::avx512_v4::palette_u8(v4, low, high, map, output)
     }
 }
 
 impl PaletteSample for u16 {
+    const AVX512_MIN_LEN: usize = 256;
+
     #[inline]
-    fn store<S: Simd>(simd: S, low: u8x16<S>, high: Option<u8x16<S>>, out: &mut [u16; 16]) {
+    fn store16<S: Simd>(simd: S, low: u8x16<S>, high: Option<u8x16<S>>, out: &mut [u16; 16]) {
         let high = high.unwrap_or(u8x16::splat(simd, 0));
-        let lo: [u16; 8] = simd.zip_low_u8x16(low, high).bitcast::<u16x8<S>>().into();
-        let hi: [u16; 8] = simd.zip_high_u8x16(low, high).bitcast::<u16x8<S>>().into();
-        out[..8].copy_from_slice(&lo); // splot-copy-ok: publish eight palette lanes
-        out[8..].copy_from_slice(&hi); // splot-copy-ok: publish eight palette lanes
+        let (first, second) = out.split_at_mut(8);
+        simd.zip_low_u8x16(low, high)
+            .bitcast::<u16x8<S>>()
+            .store_slice(first);
+        simd.zip_high_u8x16(low, high)
+            .bitcast::<u16x8<S>>()
+            .store_slice(second);
     }
 
     #[inline]
-    #[cfg(target_arch = "x86_64")]
-    fn store64<S: Simd>(simd: S, low: u8x64<S>, high: Option<u8x64<S>>, out: &mut [u16; 64]) {
-        let high = high.unwrap_or(u8x64::splat(simd, 0));
-        let (low0, low1) = simd.widen_u8x64(low);
-        let (high0, high1) = simd.widen_u8x64(high);
-        let (first, second) = out.split_at_mut(32);
-        (low0 | (high0 << 8)).store_slice(first);
-        (low1 | (high1 << 8)).store_slice(second);
+    fn store32<S: Simd>(simd: S, low: u8x32<S>, high: Option<u8x32<S>>, out: &mut [u16; 32]) {
+        let high = high.unwrap_or(u8x32::splat(simd, 0));
+        let (first, second) = out.split_at_mut(16);
+        simd.zip_low_u8x32(low, high)
+            .bitcast::<u16x16<S>>()
+            .store_slice(first);
+        simd.zip_high_u8x32(low, high)
+            .bitcast::<u16x16<S>>()
+            .store_slice(second);
     }
 
     #[cfg(target_arch = "x86_64")]
     #[inline]
-    fn wide_palette(kernels: &WideKernels) -> PaletteFn<Self> {
-        kernels.palette_u16
+    fn run_palette_v4(
+        v4: splot_core::simd::Avx512V4,
+        low: [u8; 16],
+        high: Option<[u8; 16]>,
+        map: &[u8],
+        output: &mut [Self],
+    ) -> u8 {
+        crate::avx512_v4::palette_u16(v4, low, high, map, output)
     }
 }
 
@@ -230,61 +264,118 @@ fn palette_lanes<S: Simd, P: PaletteSample>(
     map: &[u8],
     output: &mut [P],
 ) -> u8 {
-    let low = u8x16::from_slice(simd, &low);
-    let high = high.map(|high| u8x16::from_slice(simd, &high));
-    let mut max = u8x16::splat(simd, 0);
-    for (indices, out) in map
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .zip(output.as_chunks_mut::<16>().0)
+    let low16 = u8x16::from_slice(simd, &low);
+    let high16 = high.map(|high| u8x16::from_slice(simd, &high));
+    let low32 = low16.combine(low16);
+    let high32 = high16.map(|h| h.combine(h));
+    let (map_chunks, map_rem) = map.as_chunks::<32>();
+    let (out_chunks, out_rem) = output.as_chunks_mut::<32>();
+    let n = map_chunks.len().min(out_chunks.len());
+    let (map_chunks, out_chunks) = (&map_chunks[..n], &mut out_chunks[..n]);
+    let mut max32 = u8x32::splat(simd, 0);
+    for i in 0..n {
+        let indices = u8x32::from_slice(simd, &map_chunks[i]);
+        max32 = max32.max(indices);
+        P::store32(
+            simd,
+            simd.swizzle_dyn_within_blocks_u8x32(low32, indices),
+            high32.map(|high| simd.swizzle_dyn_within_blocks_u8x32(high, indices)),
+            &mut out_chunks[i],
+        );
+    }
+    let (m0, m1) = simd.split_u8x32(max32);
+    let mut max16 = m0.max(m1);
+    if let (Some(indices), Some(out)) =
+        (map_rem.first_chunk::<16>(), out_rem.first_chunk_mut::<16>())
     {
         let indices = u8x16::from_slice(simd, indices);
-        max = max.max(indices);
-        P::store(
+        max16 = max16.max(indices);
+        P::store16(
             simd,
-            simd.swizzle_dyn_u8x16(low, indices),
-            high.map(|high| simd.swizzle_dyn_u8x16(high, indices)),
+            simd.swizzle_dyn_u8x16(low16, indices),
+            high16.map(|high| simd.swizzle_dyn_u8x16(high, indices)),
             out,
         );
     }
-    simd.reduce_max_u8x16(max)
+    simd.reduce_max_u8x16(max16)
 }
 
 #[cfg(target_arch = "x86_64")]
-#[expect(clippy::inline_always)]
-#[inline(always)]
-pub(crate) fn palette_lanes_wide<S: Simd, P: PaletteSample>(
-    simd: S,
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn reduce_max_u8x64_v4(v: __m512i) -> u8 {
+    let v256 = _mm256_max_epu8(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64::<1>(v));
+    let v128 = _mm_max_epu8(
+        _mm256_castsi256_si128(v256),
+        _mm256_extracti128_si256::<1>(v256),
+    );
+    let v128 = _mm_max_epu8(v128, _mm_srli_si128::<8>(v128));
+    let v128 = _mm_max_epu8(v128, _mm_srli_si128::<4>(v128));
+    let v128 = _mm_max_epu8(v128, _mm_srli_si128::<2>(v128));
+    let v128 = _mm_max_epu8(v128, _mm_srli_si128::<1>(v128));
+    _mm_cvtsi128_si32(v128) as u8
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+pub(crate) fn palette_lanes_v4_u8(
+    low: [u8; 16],
+    _high: Option<[u8; 16]>,
+    map: &[u8],
+    output: &mut [u8],
+) -> u8 {
+    let low = _mm512_broadcast_i32x4(crate::avx512_v4::load_u8x16(&low));
+    let mut max = _mm512_setzero_si512();
+    let map_chunks = map.as_chunks::<64>().0;
+    let out_chunks = output.as_chunks_mut::<64>().0;
+    let n = map_chunks.len().min(out_chunks.len());
+    let (map_chunks, out_chunks) = (&map_chunks[..n], &mut out_chunks[..n]);
+    for i in 0..n {
+        let idx = crate::avx512_v4::load_u8x64(&map_chunks[i]);
+        max = _mm512_max_epu8(max, idx);
+        crate::avx512_v4::store_u8x64(&mut out_chunks[i], _mm512_shuffle_epi8(low, idx));
+    }
+    reduce_max_u8x64_v4(max)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+pub(crate) fn palette_lanes_v4_u16(
     low: [u8; 16],
     high: Option<[u8; 16]>,
     map: &[u8],
-    output: &mut [P],
+    output: &mut [u16],
 ) -> u8 {
-    let table = |bytes: [u8; 16]| {
-        let quarter = u8x16::from_slice(simd, &bytes);
-        let half = quarter.combine(quarter);
-        half.combine(half)
+    let low = _mm512_broadcast_i32x4(crate::avx512_v4::load_u8x16(&low));
+    let high = match high {
+        Some(bytes) => _mm512_broadcast_i32x4(crate::avx512_v4::load_u8x16(&bytes)),
+        None => _mm512_setzero_si512(),
     };
-    let low = table(low);
-    let high = high.map(table);
-    let mut max = u8x64::splat(simd, 0);
-    for (indices, out) in map
-        .as_chunks::<64>()
-        .0
-        .iter()
-        .zip(output.as_chunks_mut::<64>().0)
-    {
-        let indices = u8x64::load_array_ref(simd, indices);
-        max = max.max(indices);
-        P::store64(
-            simd,
-            simd.swizzle_dyn_within_blocks_u8x64(low, indices),
-            high.map(|high| simd.swizzle_dyn_within_blocks_u8x64(high, indices)),
-            out,
+    let perm0 = _mm512_set_epi64(11, 10, 3, 2, 9, 8, 1, 0);
+    let perm1 = _mm512_set_epi64(15, 14, 7, 6, 13, 12, 5, 4);
+    let mut max = _mm512_setzero_si512();
+    let map_chunks = map.as_chunks::<64>().0;
+    let out_chunks = output.as_chunks_mut::<64>().0;
+    let n = map_chunks.len().min(out_chunks.len());
+    let (map_chunks, out_chunks) = (&map_chunks[..n], &mut out_chunks[..n]);
+    for i in 0..n {
+        let idx = crate::avx512_v4::load_u8x64(&map_chunks[i]);
+        max = _mm512_max_epu8(max, idx);
+        let lo = _mm512_shuffle_epi8(low, idx);
+        let hi = _mm512_shuffle_epi8(high, idx);
+        let u_lo = _mm512_unpacklo_epi8(lo, hi);
+        let u_hi = _mm512_unpackhi_epi8(lo, hi);
+        let out_pair = out_chunks[i].as_chunks_mut::<32>().0;
+        crate::avx512_v4::store_u16x32(
+            &mut out_pair[0],
+            _mm512_permutex2var_epi64(u_lo, perm0, u_hi),
+        );
+        crate::avx512_v4::store_u16x32(
+            &mut out_pair[1],
+            _mm512_permutex2var_epi64(u_lo, perm1, u_hi),
         );
     }
-    simd.reduce_max_u8x64(max)
+    reduce_max_u8x64_v4(max)
 }
 
 /// Replaces `primary` with the rounded average `(primary + secondary + 1) >> 1` of two predictions of the same length, a multiple of 16, using `backend`.
@@ -294,18 +385,145 @@ pub fn average_intra_predictions_with<T: ReconSample>(
     primary: &mut [T],
     secondary: &[T],
 ) -> Result<()> {
+    average_intra_predictions_with_kernels(backend, KernelSelection::default(), primary, secondary)
+}
+
+/// Replaces `primary` with the rounded average `(primary + secondary + 1) >> 1` using `backend` and `kernels`.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
+pub fn average_intra_predictions_with_kernels<T: ReconSample>(
+    backend: SimdBackend,
+    kernels: KernelSelection,
+    primary: &mut [T],
+    secondary: &[T],
+) -> Result<()> {
     if primary.len() != secondary.len() || !primary.len().is_multiple_of(16) {
         return Err(len_err(primary.len(), secondary.len()));
     }
     if let (Some(primary), Some(secondary)) = (T::u8_slice_mut(primary), T::u8_slice(secondary)) {
+        #[cfg(target_arch = "x86_64")]
+        if primary.len() >= 64
+            && let Some(v4) = kernels.avx512_v4()
+        {
+            crate::avx512_v4::average_u8(v4, primary, secondary);
+            return Ok(());
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = kernels;
+        #[cfg(target_arch = "x86_64")]
+        if let Some(token) = backend.avx2_token() {
+            average_u8_avx2(token, primary, secondary);
+            return Ok(());
+        }
         splot_core::with_simd!(backend, simd => average_lanes(simd, primary, secondary));
     } else if let (Some(primary), Some(secondary)) =
         (T::u16_slice_mut(primary), T::u16_slice(secondary))
     {
+        #[cfg(target_arch = "x86_64")]
+        if primary.len() >= 32
+            && let Some(v4) = kernels.avx512_v4()
+        {
+            crate::avx512_v4::average_u16(v4, primary, secondary);
+            return Ok(());
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = kernels;
+        #[cfg(target_arch = "x86_64")]
+        if let Some(token) = backend.avx2_token() {
+            average_u16_avx2(token, primary, secondary);
+            return Ok(());
+        }
         splot_core::with_simd!(backend, simd => average_lanes(simd, primary, secondary));
     }
     Ok(())
 }
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+pub(crate) fn average_u8_v4(primary: &mut [u8], secondary: &[u8]) {
+    use core::arch::x86_64::{_mm_avg_epu8, _mm256_avg_epu8, _mm512_avg_epu8};
+    let (p64, pr) = primary.as_chunks_mut::<64>();
+    let (s64, sr) = secondary.as_chunks::<64>();
+    let n = p64.len().min(s64.len());
+    for i in 0..n {
+        let a = crate::avx512_v4::load_u8x64(&p64[i]);
+        let b = crate::avx512_v4::load_u8x64(&s64[i]);
+        crate::avx512_v4::store_u8x64(&mut p64[i], _mm512_avg_epu8(a, b));
+    }
+    let (p32, pr) = pr.as_chunks_mut::<32>();
+    let (s32, sr) = sr.as_chunks::<32>();
+    if let (Some(dst), Some(src)) = (p32.first_mut(), s32.first()) {
+        let a = crate::avx512_v4::load_u8x32(dst);
+        let b = crate::avx512_v4::load_u8x32(src);
+        crate::avx512_v4::store_u8x32(dst, _mm256_avg_epu8(a, b));
+    }
+    let (p16, _) = pr.as_chunks_mut::<16>();
+    let (s16, _) = sr.as_chunks::<16>();
+    if let (Some(dst), Some(src)) = (p16.first_mut(), s16.first()) {
+        let a = crate::avx512_v4::load_u8x16(dst);
+        let b = crate::avx512_v4::load_u8x16(src);
+        crate::avx512_v4::store_u8x16(dst, _mm_avg_epu8(a, b));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+pub(crate) fn average_u16_v4(primary: &mut [u16], secondary: &[u16]) {
+    use core::arch::x86_64::{_mm256_avg_epu16, _mm512_avg_epu16};
+    let (p32, pr) = primary.as_chunks_mut::<32>();
+    let (s32, sr) = secondary.as_chunks::<32>();
+    let n = p32.len().min(s32.len());
+    for i in 0..n {
+        let a = crate::avx512_v4::load_u16x32(&p32[i]);
+        let b = crate::avx512_v4::load_u16x32(&s32[i]);
+        crate::avx512_v4::store_u16x32(&mut p32[i], _mm512_avg_epu16(a, b));
+    }
+    let (p16, _) = pr.as_chunks_mut::<16>();
+    let (s16, _) = sr.as_chunks::<16>();
+    if let (Some(dst), Some(src)) = (p16.first_mut(), s16.first()) {
+        let a = crate::avx512_v4::load_u16x16(dst);
+        let b = crate::avx512_v4::load_u16x16(src);
+        crate::avx512_v4::store_u16x16(dst, _mm256_avg_epu16(a, b));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fearless_simd::kernel!(
+    #[inline]
+    fn average_u8_avx2(token: Avx2, primary: &mut [u8], secondary: &[u8]) {
+        use core::arch::x86_64::{_mm_avg_epu8, _mm256_avg_epu8};
+        use fearless_simd::SimdFrom;
+        let (p32, pr) = primary.as_chunks_mut::<32>();
+        let (s32, sr) = secondary.as_chunks::<32>();
+        for i in 0..p32.len().min(s32.len()) {
+            let a = u8x32::from_slice(token, &p32[i]).into();
+            let b = u8x32::from_slice(token, &s32[i]).into();
+            u8x32::simd_from(token, _mm256_avg_epu8(a, b)).store_array(&mut p32[i]);
+        }
+        let (p16, _) = pr.as_chunks_mut::<16>();
+        let (s16, _) = sr.as_chunks::<16>();
+        if let (Some(dst), Some(src)) = (p16.first_mut(), s16.first()) {
+            let a = u8x16::from_slice(token, dst).into();
+            let b = u8x16::from_slice(token, src).into();
+            u8x16::simd_from(token, _mm_avg_epu8(a, b)).store_array(dst);
+        }
+    }
+);
+
+#[cfg(target_arch = "x86_64")]
+fearless_simd::kernel!(
+    #[inline]
+    fn average_u16_avx2(token: Avx2, primary: &mut [u16], secondary: &[u16]) {
+        use core::arch::x86_64::_mm256_avg_epu16;
+        use fearless_simd::SimdFrom;
+        let (p16, _) = primary.as_chunks_mut::<16>();
+        let (s16, _) = secondary.as_chunks::<16>();
+        for i in 0..p16.len().min(s16.len()) {
+            let a = u16x16::from_slice(token, &p16[i]).into();
+            let b = u16x16::from_slice(token, &s16[i]).into();
+            u16x16::simd_from(token, _mm256_avg_epu16(a, b)).store_array(&mut p16[i]);
+        }
+    }
+);
 
 #[inline]
 fn average_lanes<S: Simd, P: IntraLaneSample>(simd: S, primary: &mut [P], secondary: &[P]) {
@@ -389,9 +607,21 @@ mod tests {
                     .zip(&o8)
                     .map(|(&a, &b)| ((u16::from(a) + u16::from(b) + 1) >> 1) as u8)
                     .collect();
+                #[cfg(target_arch = "x86_64")]
+                let (mut w16_512, mut n8_512) = (w16.clone(), n8.clone());
                 avg_pred(be, &mut w16, &oth).unwrap();
                 avg_pred(be, &mut n8, &o8).unwrap();
-                assert_eq!((w16, n8), (want, want8));
+                assert_eq!((&w16, &n8), (&want, &want8));
+                #[cfg(target_arch = "x86_64")]
+                if crate::wide_kernels::test_support::native_avx512().is_some() {
+                    let resolved =
+                        splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Avx512)
+                            .expect("avx512 host");
+                    let k512 = KernelSelection::of(resolved);
+                    average_intra_predictions_with_kernels(be, k512, &mut w16_512, &oth).unwrap();
+                    average_intra_predictions_with_kernels(be, k512, &mut n8_512, &o8).unwrap();
+                    assert_eq!((w16_512, n8_512), (want, want8));
+                }
             }
         }
         assert!(pal(be, sel, &colors, &[0; 15], &mut [0u16; 15]).is_err());

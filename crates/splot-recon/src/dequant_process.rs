@@ -15,11 +15,12 @@ use splot_tables::tables::quantizer::QUANTIZER_MATRIX;
 use crate::error::{len_err, param_err};
 use crate::intra_dc_math::round2_u32;
 use crate::sample_range::zero_padded_group;
+use crate::wide_kernels::KernelSelection;
 use crate::{BitDepth, Result};
 
-mod cctx;
+pub(crate) mod cctx;
 
-pub use cctx::{CCTX_MTX, dequantize_cctx_pair_with};
+pub use cctx::{CCTX_MTX, dequantize_cctx_pair_with, dequantize_cctx_pair_with_kernels};
 
 const MAX_DEQUANT_DIM: usize = 32;
 const QUANT_TABLE_BITS: u32 = 3;
@@ -119,9 +120,193 @@ pub fn dequantize_block_with(
     quant: &[i32],
     out: &mut [i32],
 ) -> Result<usize> {
+    dequantize_block_with_kernels(backend, KernelSelection::default(), params, quant, out)
+}
+
+/// AV2 § 7.14.4 dequantization using `backend` and `kernels`.
+#[inline]
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
+pub fn dequantize_block_with_kernels(
+    backend: SimdBackend,
+    kernels: KernelSelection,
+    params: &DequantBlockParams,
+    quant: &[i32],
+    out: &mut [i32],
+) -> Result<usize> {
     let written = dequant_block_prefix(params, quant.len(), out.len())?;
+    #[cfg(target_arch = "x86_64")]
+    if quant.len() >= 32
+        && let Some(v4) = kernels.avx512_v4()
+    {
+        match &params.qm {
+            None => {
+                crate::avx512_v4::dequant_block(v4, params, None, quant, &mut out[..written]);
+                return Ok(written);
+            }
+            Some(qm) => {
+                if let Some(weights) = qm.built_in_weights(quant.len()) {
+                    crate::avx512_v4::dequant_block(
+                        v4,
+                        params,
+                        Some(weights),
+                        quant,
+                        &mut out[..written],
+                    );
+                    return Ok(written);
+                }
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = kernels;
     splot_core::with_simd!(backend, simd => dequantize_groups(simd, params, quant, &mut out[..written]))?;
     Ok(written)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+pub(crate) fn qm_weighted_lanes_v4(
+    q: core::arch::x86_64::__m512i,
+    m: core::arch::x86_64::__m512i,
+) -> core::arch::x86_64::__m512i {
+    use core::arch::x86_64::{
+        _mm512_add_epi32, _mm512_and_si512, _mm512_cmplt_epu32_mask, _mm512_cmpneq_epu32_mask,
+        _mm512_mask_blend_epi32, _mm512_mullo_epi32, _mm512_set1_epi32, _mm512_setzero_si512,
+        _mm512_slli_epi32, _mm512_srli_epi32,
+    };
+    let high = _mm512_mullo_epi32(_mm512_srli_epi32::<16>(q), m);
+    let low_base = _mm512_mullo_epi32(_mm512_and_si512(q, _mm512_set1_epi32(0xFFFF)), m);
+    let low = _mm512_srli_epi32::<{ QM_WEIGHT_SHIFT }>(_mm512_add_epi32(
+        low_base,
+        _mm512_set1_epi32(1 << (QM_WEIGHT_SHIFT - 1)),
+    ));
+    let wide = _mm512_slli_epi32::<{ 16 - QM_WEIGHT_SHIFT }>(high);
+    let sum = _mm512_add_epi32(wide, low);
+    let over = _mm512_cmpneq_epu32_mask(
+        _mm512_srli_epi32::<{ 16 + QM_WEIGHT_SHIFT }>(high),
+        _mm512_setzero_si512(),
+    ) | _mm512_cmplt_epu32_mask(sum, wide);
+    _mm512_mask_blend_epi32(over, sum, _mm512_set1_epi32(-1))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+pub(crate) fn dequant_lanes_v4(
+    coeff: core::arch::x86_64::__m512i,
+    q2: core::arch::x86_64::__m512i,
+    total_shift: core::arch::x86_64::__m128i,
+    bound: i32,
+) -> core::arch::x86_64::__m512i {
+    use core::arch::x86_64::{
+        _mm512_abs_epi32, _mm512_add_epi32, _mm512_and_si512, _mm512_cmplt_epi32_mask,
+        _mm512_mask_sub_epi32, _mm512_max_epi32, _mm512_min_epi32, _mm512_mullo_epi32,
+        _mm512_set1_epi32, _mm512_setzero_si512, _mm512_srl_epi32,
+    };
+    let zero = _mm512_setzero_si512();
+    let mag = _mm512_abs_epi32(coeff);
+    let prod = _mm512_and_si512(_mm512_mullo_epi32(mag, q2), _mm512_set1_epi32(0x00FF_FFFF));
+    let scaled = _mm512_srl_epi32(
+        _mm512_add_epi32(prod, _mm512_set1_epi32(1 << (QUANT_TABLE_BITS - 1))),
+        total_shift,
+    );
+    let neg = _mm512_cmplt_epi32_mask(coeff, zero);
+    let signed = _mm512_mask_sub_epi32(scaled, neg, zero, scaled);
+    _mm512_min_epi32(
+        _mm512_max_epi32(signed, _mm512_set1_epi32(-bound)),
+        _mm512_set1_epi32(bound - 1),
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+pub(crate) fn dequant_block_v4(
+    params: &DequantBlockParams,
+    qm_weights: Option<&[u8]>,
+    quant: &[i32],
+    out: &mut [i32],
+) {
+    use core::arch::x86_64::{
+        _mm_cvtsi32_si128, _mm512_cvtepu8_epi32, _mm512_set1_epi32, _mm512_setzero_si512,
+    };
+    let denom_shift = params.dq_denom.max(1).trailing_zeros();
+    let total_shift = _mm_cvtsi32_si128((QUANT_TABLE_BITS + denom_shift) as i32);
+    let bound = 1i32 << (7 + u32::from(params.bit_depth.bits()));
+    let ac = params.ac_quant as i32;
+    let first_arr = [
+        params.dc_quant as i32,
+        ac,
+        ac,
+        ac,
+        ac,
+        ac,
+        ac,
+        ac,
+        ac,
+        ac,
+        ac,
+        ac,
+        ac,
+        ac,
+        ac,
+        ac,
+    ];
+    let first_base = crate::avx512_v4::load_i32x16(&first_arr);
+    let ac_base = _mm512_set1_epi32(ac);
+    let qlen = quant.len().min(out.len());
+    let (qchunks, qtail) = quant[..qlen].as_chunks::<16>();
+    let (ochunks, _) = out[..qlen].as_chunks_mut::<16>();
+    let n = qchunks.len().min(ochunks.len());
+    for g in 0..n {
+        let base = if g == 0 { first_base } else { ac_base };
+        let q2 = if let Some(w) = qm_weights {
+            let wc = w[16 * g..].first_chunk::<16>().unwrap_or(&[0; 16]);
+            qm_weighted_lanes_v4(base, _mm512_cvtepu8_epi32(crate::avx512_v4::load_u8x16(wc)))
+        } else {
+            base
+        };
+        let coeff = crate::avx512_v4::load_i32x16(&qchunks[g]);
+        crate::avx512_v4::store_i32x16(
+            &mut ochunks[g],
+            dequant_lanes_v4(coeff, q2, total_shift, bound),
+        );
+    }
+    if !qtail.is_empty()
+        && let (Some(qsrc), Some(odst)) = (
+            quant[..qlen].last_chunk::<16>(),
+            out[..qlen].last_chunk_mut::<16>(),
+        )
+    {
+        let coeff = crate::avx512_v4::load_i32x16(qsrc);
+        let q2 = if let Some(w) = qm_weights
+            && let Some(wsrc) = w.get(..qlen).and_then(<[u8]>::last_chunk::<16>)
+        {
+            qm_weighted_lanes_v4(
+                ac_base,
+                _mm512_cvtepu8_epi32(crate::avx512_v4::load_u8x16(wsrc)),
+            )
+        } else {
+            ac_base
+        };
+        crate::avx512_v4::store_i32x16(odst, dequant_lanes_v4(coeff, q2, total_shift, bound));
+    }
+    let rem_zero = out.len().saturating_sub(qlen);
+    if rem_zero > 0 {
+        let zero = _mm512_setzero_si512();
+        let (zchunks, ztail) = out[qlen..].as_chunks_mut::<16>();
+        for i in 0..zchunks.len() {
+            crate::avx512_v4::store_i32x16(&mut zchunks[i], zero);
+        }
+        if !ztail.is_empty() {
+            let keep = u16::MAX << (16 - ztail.len());
+            if let Some(last) = out.last_chunk_mut::<16>() {
+                let prev = crate::avx512_v4::load_i32x16(last);
+                let masked = core::arch::x86_64::_mm512_mask_mov_epi32(prev, keep, zero);
+                crate::avx512_v4::store_i32x16(last, masked);
+            }
+        }
+    }
 }
 
 fn dequant_block_prefix(
@@ -579,12 +764,38 @@ mod tests {
                                     v.resize(rows, 0);
                                     v
                                 });
-                                let mut act = vec![i32::MIN; rows];
-                                let got = splot_core::with_simd!(backend, simd => dequantize_groups(simd, &prm, &quant[..len], &mut act));
+                                let mut act = vec![i32::MIN; samples];
+                                let got = dequantize_block_with_kernels(
+                                    backend,
+                                    KernelSelection::default(),
+                                    &prm,
+                                    &quant[..len],
+                                    &mut act,
+                                );
                                 match exp {
-                                    Ok(ev) => {
-                                        got.unwrap();
-                                        assert_eq!(act, ev);
+                                    Ok(ref ev) => {
+                                        assert_eq!(got.unwrap(), rows);
+                                        assert_eq!(&act[..rows], &ev[..]);
+                                        #[cfg(target_arch = "x86_64")]
+                                        if crate::wide_kernels::test_support::native_avx512()
+                                            .is_some()
+                                        {
+                                            let resolved = splot_core::simd::resolve_backend(
+                                                splot_core::simd::SimdPolicy::Avx512,
+                                            )
+                                            .expect("avx512 host");
+                                            let mut act512 = vec![i32::MIN; samples];
+                                            let w512 = dequantize_block_with_kernels(
+                                                backend,
+                                                KernelSelection::of(resolved),
+                                                &prm,
+                                                &quant[..len],
+                                                &mut act512,
+                                            )
+                                            .unwrap();
+                                            assert_eq!(w512, rows);
+                                            assert_eq!(&act512[..rows], &ev[..]);
+                                        }
                                     }
                                     Err(err) => {
                                         assert_eq!(got.unwrap_err().to_string(), err.to_string());

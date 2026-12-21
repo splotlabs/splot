@@ -97,6 +97,53 @@ fn kernel_timing_word_interpolation() {
             |pls, sh, cells| native::program(tok, pls, sh, cells, CLIP),
         );
     }
+    #[cfg(target_arch = "x86_64")]
+    if let Some(v4) = resolved.avx512_v4_token() {
+        let v4fix = Fixture {
+            source: KernelSource::NativeSimd("avx512"),
+            ..fix
+        };
+        register(
+            "avx512",
+            &v4fix,
+            &input,
+            [
+                "subpel.word.predict-lanes.avx512",
+                "subpel.word.compound-cell.avx512",
+            ],
+            |blk, sk| {
+                if !crate::avx512_v4::subpel_u16_predict(v4, blk, sk)
+                    && let Some(tok) = backend.avx2_token()
+                {
+                    native::predict(tok, blk, sk);
+                }
+            },
+            |blks, out, st, _| {
+                if !crate::avx512_v4::subpel_u16_compound_cell(v4, blks, CLIP, out, st)
+                    && let Some(tok) = backend.avx2_token()
+                {
+                    native::compound_cell(tok, blks, CLIP, out, st);
+                }
+            },
+        );
+        register_cell_routes(
+            "avx512",
+            &v4fix,
+            &input,
+            |vs, ws, out, st| {
+                crate::avx512_v4::subpel_u16_compound_windows(
+                    v4,
+                    vs,
+                    ws,
+                    [BOUNDS; 2],
+                    CLIP,
+                    out,
+                    st,
+                )
+            },
+            |pls, sh, cells| crate::avx512_v4::subpel_u16_program(v4, pls, sh, cells, CLIP),
+        );
+    }
 }
 
 fn params(
