@@ -48,7 +48,7 @@ gen_structs! {
     /// Reusable scratch buffers for general intra block reconstruction.
     #[derive(Default)]
     pub struct GeneralIntraReconScratch[T: ReconSample] {
-        pub(crate) intra_prediction: [Vec<T>; 2], pub(crate) cfl_luma_ac: Vec<i16>,
+        pub(crate) intra_prediction: Vec<T>, pub(crate) cfl_luma_ac: Vec<i16>,
         pub(crate) cfl_prediction: Vec<T>, pub(crate) mhccp_chroma: [Vec<u16>; 2],
         pub(crate) residual: ResidualWorkspace,
     }

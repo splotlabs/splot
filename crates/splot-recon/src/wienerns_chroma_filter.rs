@@ -586,6 +586,12 @@ fn downsample_luma_group<S: Simd, T: LumaSimdSource + crate::ReconSample, const 
     {
         return values;
     }
+    #[cfg(target_arch = "x86_64")]
+    if MODE != MODE_COPY
+        && let Some(values) = avx2::downsample_group::<_, T, MODE>(simd, top0, top1, bot0, bot1)
+    {
+        return values;
+    }
     let a = T::widen16(simd, top0);
     if MODE == MODE_COPY {
         return a;
