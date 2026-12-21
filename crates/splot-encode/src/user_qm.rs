@@ -28,20 +28,20 @@ use crate::tile_writer::TileWriterError;
 
 /// Custom quantizer-matrix level used by `PresetParams::quant_matrices == 4`.
 ///
-/// Sits in the middle of `0..15` so blocks larger than 8x8 (which fall back to
-/// the built-in `Quantizer_Matrix[8]` table per § 7.14.4) share a gentle tilt
-/// with the user-defined `<= 8x8` matrices.
-pub(crate) const USER_QM_LEVEL: u8 = 8;
+/// Sits toward the flatter end of `0..15` so blocks larger than 8x8 (which
+/// fall back to the built-in `Quantizer_Matrix[12]` table per § 7.14.4) share
+/// a gentle tilt with the user-defined `<= 8x8` matrices.
+pub(crate) const USER_QM_LEVEL: u8 = 12;
 
 /// Radial frequency-tilt slopes at `(fx, fy) = (7, 7)` (`r^2 = 98`):
 /// `w(row, col) = 32 + round(r^2 * slope / 98)`, where `fx = col * (8 / w)`
 /// and `fy = row * (8 / h)`.
 ///
-/// Luma tilts from `32` (DC identity) to `72`; chroma tilts more gently from
-/// `32` to `56`. Every weight stays `>= 32`, preserving `q2 >= 8 * dqDenom` at
+/// Luma tilts gently from `32` (DC identity) to `44`; chroma tilts from `32`
+/// to `40`. Every weight stays `>= 32`, preserving `q2 >= 8 * dqDenom` at
 /// every lossy `qindex`.
-const LUMA_RADIAL_SLOPE: usize = 40;
-const CHROMA_RADIAL_SLOPE: usize = 24;
+const LUMA_RADIAL_SLOPE: usize = 12;
+const CHROMA_RADIAL_SLOPE: usize = 8;
 const MAX_RADIAL_R2: usize = 7 * 7 + 7 * 7;
 const BASE_WEIGHT: usize = 32;
 
@@ -118,7 +118,13 @@ impl UserQmConfig {
                 levels.push(QuantizerMatrixLevel::default_level(level));
             }
         }
-        levels.sort_by_key(|entry| entry.level);
+        for i in 1..levels.len() {
+            let mut j = i;
+            while j > 0 && levels[j - 1].level > levels[j].level {
+                levels.swap(j - 1, j);
+                j -= 1;
+            }
+        }
         let obu = QuantizerMatrixObu::new(bit_map, chroma_present, levels);
         Self::from_obu(USER_QM_LEVEL, obu)
     }
