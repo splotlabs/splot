@@ -184,7 +184,7 @@ inter_structs! {
         pub(super) mv_grid: &'a mut NeighbourMvGrid,
         filter_records: &'a mut tile::TileFilterRecords,
         slots: &'a mut Vec<tile::LeafSlot>, entries: &'a mut Vec<tile::ReconRowEntry>, sb_mask: usize,
-        pub(super) sb_has_intrabc: bool,
+        pub(super) sb_has_intrabc: bool, pub(super) sb_has_inter: bool,
     }
 }
 
@@ -717,7 +717,7 @@ inter_fns! {
         sub_pu_size: Option<crate::filters::deblock::DeblockSubPuSize>, (n4w, n4h): (usize, usize),
         (skip, segment_id, block_qindex): (u8, u8, u32),
     ) -> Result<()> => {
-        let InterLeafSink { sequence, core, params, tile_offset, ref mut coeff_ctx, ref mut luma_tx_types, ref mut residual_blocks, ref mut residual_arena, ref mut mv_grid, ref mut filter_records, ref mut slots, .. } = *sink;
+        let InterLeafSink { sequence, core, params, tile_offset, ref mut coeff_ctx, ref mut luma_tx_types, ref mut residual_blocks, ref mut residual_arena, ref mut mv_grid, ref mut filter_records, ref mut slots, ref mut sb_has_inter, .. } = *sink;
         let segment_lossless = work_unit.coeff_frame_facts().lossless_for_segment(usize::from(segment_id));
         let residual = if skip != 0 { reset_inter_skip_coeff_contexts(coeff_ctx, frontier, n4w, n4h, block_chroma_subsampling(sequence.general.chroma_format_idc))?; None } else {
             InterResidualReader {
@@ -732,6 +732,7 @@ inter_fns! {
         }))?;
         let start = (work_unit.mi_row_range().start as usize, work_unit.mi_col_range().start as usize);
         let placement = prediction::InterPlacement::new(frontier, start, sequence.general.chroma_format_idc != ChromaFormatIdc::Monochrome);
+        *sb_has_inter = true;
         store_leaf(sink, frontier, EntryState::Inter(index, placement));
         Ok(())
     };

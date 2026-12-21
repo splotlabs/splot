@@ -190,43 +190,65 @@ impl FrameDeblock {
             Ok(Some(d))
         };
         pub(crate) fn advance_source[T: ReconSample](&mut self, backend: splot_core::simd::SimdBackend, source: &mut FrontierRows<T>, mi_row_end: usize, bit_depth: BitDepth) -> Result<(), DeblockError> => {
-            let (ranges, pass_0_end, pass_1_end) = self.next_ranges(mi_row_end.min(self.layout.mi_rows));
-            if ranges.iter().any(|rows| !rows.is_empty()) { self.lay_out()?; }
-            self.run_ranges_source(backend, source, &ranges, bit_depth)?;
-            (self.next_pass_0_mi_row, self.next_pass_1_mi_row) = (pass_0_end, pass_1_end);
-            let sub_y = usize::from(source.info().pixel_format().subsampling_y());
-            source.publish_final_rows(self.final_luma_rows(sub_y)).then_some(()).ok_or(DeblockError::Workspace)
+            let fmt = source.info().pixel_format();
+            let sub_y = usize::from(fmt.subsampling_y());
+            let final_rows = self.advance_with(backend, mi_row_end, fmt, bit_depth, sub_y, |plane_id, passes, run| {
+                let Some((_, height)) = source.plane_size(plane_id) else { return Ok(()); };
+                let (start, end) = deblock_plane_row_bounds(passes, height).ok_or(DeblockError::Workspace)?;
+                source.with_plane_rows_mut(plane_id, start, end, |samples, stride, width, height, y_origin| {
+                    let mut ctx = PlaneCtx::new(samples, stride, width, height, y_origin, end - start)?;
+                    run(&mut ctx)
+                }).ok_or(DeblockError::Workspace)?
+            })?;
+            source.publish_final_rows(final_rows).then_some(()).ok_or(DeblockError::Workspace)
+        };
+        pub(crate) fn advance_source_locked[T: ReconSample](&mut self, backend: splot_core::simd::SimdBackend, source: &parking_lot::Mutex<Option<FrontierRows<T>>>, mi_row_end: usize, bit_depth: BitDepth) -> Result<(), DeblockError> => {
+            let fmt = source.lock().as_ref().ok_or(DeblockError::Workspace)?.info().pixel_format();
+            let sub_y = usize::from(fmt.subsampling_y());
+            let final_rows = self.advance_with(backend, mi_row_end, fmt, bit_depth, sub_y, |plane_id, passes, run| {
+                let (mut lease, start, end) = {
+                    let mut guard = source.lock();
+                    let rows = guard.as_mut().ok_or(DeblockError::Workspace)?;
+                    let Some((_, height)) = rows.plane_size(plane_id) else { return Ok(()); };
+                    let (start, end) = deblock_plane_row_bounds(passes, height).ok_or(DeblockError::Workspace)?;
+                    (rows.lend_deblock_rows(plane_id, start, end).ok_or(DeblockError::Workspace)?, start, end)
+                };
+                let res = PlaneCtx::new(&mut lease.samples, lease.stride, lease.width, lease.height, lease.y_origin, end - start).and_then(|mut ctx| run(&mut ctx));
+                let returned = source.lock().as_mut().is_some_and(|rows| rows.return_deblock_rows(lease));
+                res?;
+                returned.then_some(()).ok_or(DeblockError::Workspace)
+            })?;
+            source.lock().as_mut().is_some_and(|r| r.publish_final_rows(final_rows)).then_some(()).ok_or(DeblockError::Workspace)
         };
         fn next_ranges(&self, mi_row_end: usize) -> ([Range<usize>; 2], usize, usize) => {
             let pass_1_end = mi_row_end.min(self.layout.mi_rows).max(self.next_pass_1_mi_row);
             let pass_0_end = mi_row_end.saturating_add(PASS_0_LEAD_MI_ROWS).min(self.layout.mi_rows).max(self.next_pass_0_mi_row);
             ([self.next_pass_0_mi_row..pass_0_end, self.next_pass_1_mi_row..pass_1_end], pass_0_end, pass_1_end)
         };
-        fn run_ranges_source[T: ReconSample](&mut self, backend: splot_core::simd::SimdBackend, source: &mut FrontierRows<T>, ranges: &[Range<usize>; 2], bit_depth: BitDepth) -> Result<(), DeblockError> => {
-            if ranges.iter().all(Range::is_empty) { return Ok(()); }
-            let pixel_format = source.info().pixel_format();
-            let mut edges = core::mem::take(&mut self.edges);
-            let mut u_passes = [None; 2];
-            let same = |u: Option<PlanePass>, v: Option<PlanePass>| match (u, v) {
-                (Some(u), Some(v)) => (u.df_delta_q, u.quant_delta) == (v.df_delta_q, v.quant_delta),
-                (None, None) => true, _ => false,
-            };
-            let result = (0..3).try_for_each(|plane| {
-                let plane_id = [PlaneId::Y, PlaneId::U, PlaneId::V][plane];
-                if plane != 0 && !self.filter.apply_deblocking_filter[plane + 1] { return Ok(()); }
-                let passes = [0usize, 1].map(|pass| (!ranges[pass].is_empty()).then(|| PlanePass::active(plane, pass, self.filter, self.quant_deltas, bit_depth, pixel_format, &ranges[pass])).flatten());
-                if passes.iter().all(Option::is_none) { return Ok(()); }
-                let reuse = plane == 2 && same(u_passes[0], passes[0]) && same(u_passes[1], passes[1]);
-                let Some((_, height)) = source.plane_size(plane_id) else { return Ok(()); };
-                if plane == 1 { u_passes = passes; }
-                let (start, end) = deblock_plane_row_bounds(passes, height).ok_or(DeblockError::Workspace)?;
-                source.with_plane_rows_mut(plane_id, start, end, |samples, stride, width, height, y_origin| {
-                    let mut ctx = PlaneCtx::new(samples, stride, width, height, y_origin, end - start)?;
-                    self.run_plane_passes(backend, &mut ctx, &self.facts[plane.min(1)], passes, &mut edges, reuse)
-                }).ok_or(DeblockError::Workspace)?
-            });
-            self.edges = edges;
-            result
+        fn advance_with[T: ReconSample](
+            &mut self, backend: splot_core::simd::SimdBackend, mi_row_end: usize, pixel_format: splot_recon::PixelFormat, bit_depth: BitDepth, sub_y: usize,
+            mut with_plane: impl FnMut(PlaneId, [Option<PlanePass>; 2], &mut dyn FnMut(&mut PlaneCtx<'_, T>) -> Result<(), DeblockError>) -> Result<(), DeblockError>,
+        ) -> Result<usize, DeblockError> => {
+            let (ranges, pass_0_end, pass_1_end) = self.next_ranges(mi_row_end.min(self.layout.mi_rows));
+            if ranges.iter().any(|rows| !rows.is_empty()) { self.lay_out()?; }
+            if !ranges.iter().all(Range::is_empty) {
+                let mut edges = core::mem::take(&mut self.edges);
+                let mut u_passes = [None; 2];
+                let same = |u: Option<PlanePass>, v: Option<PlanePass>| match (u, v) { (Some(u), Some(v)) => (u.df_delta_q, u.quant_delta) == (v.df_delta_q, v.quant_delta), (None, None) => true, _ => false };
+                let result = (0..3).try_for_each(|plane| {
+                    let plane_id = [PlaneId::Y, PlaneId::U, PlaneId::V][plane];
+                    if plane != 0 && !self.filter.apply_deblocking_filter[plane + 1] { return Ok(()); }
+                    let passes = [0usize, 1].map(|pass| (!ranges[pass].is_empty()).then(|| PlanePass::active(plane, pass, self.filter, self.quant_deltas, bit_depth, pixel_format, &ranges[pass])).flatten());
+                    if passes.iter().all(Option::is_none) { return Ok(()); }
+                    let reuse = plane == 2 && same(u_passes[0], passes[0]) && same(u_passes[1], passes[1]);
+                    if plane == 1 { u_passes = passes; }
+                    with_plane(plane_id, passes, &mut |ctx| self.run_plane_passes(backend, ctx, &self.facts[plane.min(1)], passes, &mut edges, reuse))
+                });
+                self.edges = edges;
+                result?;
+            }
+            (self.next_pass_0_mi_row, self.next_pass_1_mi_row) = (pass_0_end, pass_1_end);
+            Ok(self.final_luma_rows(sub_y))
         };
         fn run_plane_passes[T: ReconSample](&self, backend: splot_core::simd::SimdBackend, ctx: &mut PlaneCtx<'_, T>, facts: &PlaneFacts, passes: [Option<PlanePass>; 2], edges: &mut [PassEdges; 2], reuse: bool) -> Result<(), DeblockError> => {
             for plane_pass in passes.into_iter().flatten() {

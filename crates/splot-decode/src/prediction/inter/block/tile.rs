@@ -123,7 +123,7 @@ inter_structs! {
         pub(super) allow_extra_ibc_range: bool, pub(super) bru_inactive: bool,
     }
     struct ScheduledRow[T: ReconSample] {
-        row: ReconRow, surface: Option<splot_recon::OwnedFrameRect<T>>, surface_written: bool, temporal: Range<usize>,
+        row: ReconRow, surface: Option<splot_recon::OwnedFrameRect<T>>, surface_written: bool, precomputed: bool, temporal: Range<usize>,
     }
     #[cfg_attr(test, derive(Default))]
     pub(crate) struct InterReconScratchPool[T: ReconSample] {
@@ -175,7 +175,7 @@ inter_structs! {
         pub(super) residual_coeffs: Vec<i32>, pub(super) entries: Vec<ReconRowEntry>,
         pub(super) slots: Vec<LeafSlot>, pub(super) residual_blocks: Vec<InterResidualBlock>,
         pub(super) residual_planes: crate::residual::pipeline::ResidualPlaneArena,
-        pub(super) has_intrabc: bool, precompute_error: Option<(usize, crate::DecodeError)>,
+        pub(super) has_intrabc: bool, pub(super) has_inter: bool, precompute_error: Option<(usize, crate::DecodeError)>,
     }
 }
 
@@ -367,6 +367,7 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
             recon_row.tile = self.tile;
             recon_row.superblock = None;
             recon_row.has_intrabc = false;
+            recon_row.has_inter = false;
             recon_row.precompute_error = None;
             self.parser_ordinal = self.parser_ordinal.saturating_add(1);
             recon_row.residual_planes.frame = self.frame;
@@ -377,7 +378,7 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
                     coeff_ctx: &mut self.coeff_ctx, luma_tx_types: &mut self.luma_tx_types,
                     residual_blocks: &mut recon_row.residual_blocks, residual_arena: &mut recon_row.residual_coeffs,
                     mv_grid: &mut self.mv_grid, filter_records: &mut self.filter_records, slots: &mut recon_row.slots, entries: &mut recon_row.entries, sb_mask: walk.sb_mask(),
-                    sb_has_intrabc: false,
+                    sb_has_intrabc: false, sb_has_inter: false,
                 },
                 previous_segment_ids: context.previous_segment_ids,
                 gdf_state: &mut self.output.gdf_state, cdef_state: &mut self.output.cdef_state,
@@ -389,11 +390,13 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
             let mut on_published = |_: DecodedLeafPublication, ()| {};
             let more = loop {
                 block_context.sink.sb_has_intrabc = false;
+                block_context.sink.sb_has_inter = false;
                 let first = block_context.sink.entries.len();
                 let Some(origin) = walk.decode_next_superblock(tile, &mut block_context, &mut on_published)
                     .map_err(|e| map_inter_multiblock_error(e, tile_offset))? else { break false; };
                 if let Some(sb) = ReconSuperblock::new(origin, first..block_context.sink.entries.len(), walk.allow_extra_ibc_range(), walk.bru_mode() == crate::bitstream::tile_payload::BRU_INACTIVE) {
                     if block_context.sink.sb_has_intrabc { recon_row.has_intrabc = true; }
+                    if block_context.sink.sb_has_inter { recon_row.has_inter = true; }
                     if let Some(sbs) = sync_superblocks.as_deref_mut() { sbs.push(sb); } else { recon_row.superblock = Some(sb); }
                 }
                 if let Some(modes) = &context.params.bru_modes { modes.set(origin[0], origin[1], walk.bru_mode()); }
@@ -821,20 +824,18 @@ inter_fns! {
         luma.checked_add(chroma).ok_or_else(|| DecodeHeaderStateError::InvalidBlockGeometry.into())
     };
     fn precompute_recon_row[T: ReconSample](
-        backend: splot_core::simd::SimdBackend, ready: &mut ScheduledRow<T>, tile_offset: ByteOffset,
+        backend: splot_core::simd::SimdBackend, row: &mut ReconRow, surface: &mut CurrentFrameSurface<'_, '_, T>, tile_offset: ByteOffset,
         (scratch, motion_blocks): (&mut deferred_recon::InterReconScratch<T>, &mut Vec<TemporalMotionBlock>),
-        block_decoded: &TileBlockDecodedState, temporal: &TemporalMvContext, context: &TileDecodeContext<'_, T>,
-    ) => {
-        let Some(rect) = ready.surface.as_mut() else { return; };
-        let ReconRow { superblock, residual_coeffs, entries, slots, residual_blocks, precompute_error, .. } = &mut ready.row;
-        let Some(superblock) = superblock.as_mut() else { return; };
-        let surface = &mut CurrentFrameSurface::OwnedRect(rect);
+        block_decoded: &TileBlockDecodedState, (temporal, context): (&TemporalMvContext, &TileDecodeContext<'_, T>),
+    ) -> bool => {
+        let ReconRow { superblock, residual_coeffs, entries, slots, residual_blocks, precompute_error, .. } = row;
+        let Some(superblock) = superblock.as_mut() else { return false; };
         let info = surface.info();
         let shared = context.recon(tile_offset, temporal);
         let TileWalkParams { sb_h4, record_motion, .. } = *context.params;
         let entry_start = superblock.entries.start;
-        let Some(entries) = entries.get_mut(superblock.entries.clone()) else { return; };
-        let mut skipped_any = false;
+        let Some(entries) = entries.get_mut(superblock.entries.clone()) else { return false; };
+        let (mut skipped_any, mut surface_written) = (false, false);
         for (offset, entry) in entries.iter_mut().enumerate() {
             let Some((resolved, placement)) = entry.inter(slots) else {
                 if record_motion && let Some(clear) = entry.temporal_clear_record(superblock.origin) { motion_blocks.push(clear); }
@@ -850,7 +851,7 @@ inter_fns! {
             debug_assert!(!safe || command.prepass_write_is_contained(superblock.origin, sb_h4, info, residual_blocks), "a superblock's leaves write only inside it");
             let start = motion_blocks.len();
             let result = if safe {
-                ready.surface_written = true;
+                surface_written = true;
                 entry.state = EntryState::Spent;
                 scratch.reconstruct(backend, command, surface, block_decoded, record_motion.then_some(&mut *motion_blocks), residual_blocks, residual_coeffs, &shared)
             } else {
@@ -865,6 +866,7 @@ inter_fns! {
             }
         }
         if !skipped_any { superblock.entries.end = entry_start; }
+        surface_written
     };
     pub(super) fn tile_filter_states(
         (cdef, gdf, ccso): (&CdefState, &GdfState, &CcsoState), tile: &DecodeTileWorkUnit, spent: Option<TileFilters>,
