@@ -51,7 +51,7 @@ impl ImplicitMaskBlend {
 mc_fns! {
     #[expect(clippy::too_many_arguments)]
     pub(super) fn blend_compound_average[T: ReconSample](
-        backend: SimdBackend, pred0: &[i32], pred1: &[i32], bit_depth: splot_recon::BitDepth,
+        backend: SimdBackend, kernels: KernelSelection, pred0: &[i32], pred1: &[i32], bit_depth: splot_recon::BitDepth,
         w: usize, h: usize, blend: CompoundBlend, scaling0: PlaneScaling, scaling1: PlaneScaling,
         frame_w: usize, frame_h: usize, output: &mut [T], stride: usize,
     ) -> splot_recon::Result<()> => {
@@ -65,6 +65,18 @@ mc_fns! {
         };
         let scalings = [scaling0, scaling1];
         if compound_average_weights_are_uniform(implicit_mask, cwp_weight, w, h, scalings, scalings, (frame_w, frame_h)) {
+            #[cfg(target_arch = "x86_64")]
+            if w >= 32 && kernels.has_avx512_v4() {
+                let mask = 4 * i32::from(cwp_weight);
+                let shift = 6 + INTER_POST_ROUND;
+                let max_sample = i32::from(bit_depth.max_sample());
+                if let Some(o) = T::u8_slice_mut(&mut *output) {
+                    if splot_recon::compound_blend_v4::blend_compound_uniform_u8_v4(kernels, [pred0, pred1], (w, h), (mask, shift, max_sample), (o, stride)) { return Ok(()); }
+                } else if let Some(o) = T::u16_slice_mut(&mut *output)
+                    && splot_recon::compound_blend_v4::blend_compound_uniform_u16_v4(kernels, [pred0, pred1], (w, h), (mask, shift, max_sample), (o, stride)) { return Ok(()); }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = kernels;
             for (out, (p0, p1)) in output.chunks_mut(stride.max(1)).zip(pred0.chunks_exact(w.max(1)).zip(pred1.chunks_exact(w.max(1)))) { weighted_row(backend, p0, p1, bit_depth, cwp_weight, &mut out[..w])?; }
             return Ok(());
         }

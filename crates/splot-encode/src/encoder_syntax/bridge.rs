@@ -232,9 +232,7 @@ mod tests {
                 }
             }
             ws.write_rect_with(
-                splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
-                    .unwrap()
-                    .backend(),
+                crate::test_simd_backend(),
                 plane,
                 PlaneRect::new(0, 0, pw, ph).unwrap(),
                 &samples,

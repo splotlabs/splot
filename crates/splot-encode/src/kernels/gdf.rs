@@ -9,8 +9,7 @@
 //! before it widens into `u64` lanes.
 
 use fearless_simd::{
-    Level, Simd, SimdBase as _, SimdCombine as _, SimdInt as _, SimdWiden as _, dispatch, i16x8,
-    i32x8, u64x4,
+    Simd, SimdBase as _, SimdCombine as _, SimdInt as _, SimdWiden as _, i16x8, i32x8, u64x4,
 };
 
 use super::distortion::add_squares;
@@ -68,7 +67,7 @@ pub(crate) fn scale_sse_simd(
 ) {
     let len = lr.len().min(err.len()).min(src.len());
     let rows = (&lr[..len], &err[..len], &src[..len]);
-    dispatch!(Level::baseline(), simd => {
+    super::encode_simd!(simd => {
         scale_sse_kernel(simd, rows, (shift, max), sums);
         if !len.is_multiple_of(LANES) {
             scale_sse_last(simd, rows, (shift, max), sums);

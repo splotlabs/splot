@@ -402,7 +402,7 @@ mc_fns! {
             let layout = compound_mask::PlaneLayout { plane, size: (bw, bh), sub: (sx, sy), chroma_sub: (cx, cy), scalings: [s0, s1], frame: (fw, fh) };
             return Ok(compound_mask::blend_warp_plane((backend, kernels), block, &layout, [pred0, pred1], mask, (samples, stride), info.bit_depth())?);
         }
-        Ok(blend_compound_average::<T>(backend, pred0, pred1, info.bit_depth(), bw, bh, block.blend, s0, s1, fw, fh, samples, stride)?)
+        Ok(blend_compound_average::<T>(backend, kernels, pred0, pred1, info.bit_depth(), bw, bh, block.blend, s0, s1, fw, fh, samples, stride)?)
     };
 
     #[inline]

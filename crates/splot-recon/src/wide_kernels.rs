@@ -101,6 +101,13 @@ impl KernelSelection {
         self.avx512_v4.map(WideKernels::of)
     }
 
+    /// Whether this selection enables `x86-64-v4` AVX-512 kernels.
+    #[doc(hidden)]
+    #[inline]
+    pub const fn has_avx512_v4(self) -> bool {
+        self.holds_avx512()
+    }
+
     const fn holds_avx512(self) -> bool {
         #[cfg(target_arch = "x86_64")]
         {

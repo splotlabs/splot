@@ -10,9 +10,7 @@
 //! The SIMD form classifies 16 samples at a time in `u16` lanes, as the
 //! decoder does, and adds the lanes to their classes in lane order.
 
-use fearless_simd::{
-    Bytes as _, Level, Select, Simd, SimdBase as _, dispatch, i16x8, i16x16, u16x16, u64x2,
-};
+use fearless_simd::{Bytes as _, Select, Simd, SimdBase as _, i16x8, i16x16, u16x16, u64x2};
 
 use super::{load_last_u16x8, load_last_u16x16};
 
@@ -132,7 +130,7 @@ pub(crate) fn accumulate_simd<const N: usize>(
     band_shift: u32,
     stats: &mut CcsoStats<N>,
 ) {
-    dispatch!(Level::baseline(), simd => {
+    super::encode_simd!(simd => {
         accumulate_kernel(simd, row, quant_step, band_shift, stats);
     });
 }

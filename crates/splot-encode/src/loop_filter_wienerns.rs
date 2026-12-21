@@ -1247,7 +1247,7 @@ fn chroma_luma<'s>(
     };
     let samples = wiener_ns_chroma_luma_window_with(
         backend,
-        splot_recon::KernelSelection::default(),
+        crate::kernel_selection(),
         &window,
         &luma_rows,
         scratch,

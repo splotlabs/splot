@@ -154,7 +154,8 @@ test_fns! {
                     let (scalings, preds) = ([sc(mv0, mv1), sc(mv1 / 3, mv0)], predictors(w * h, seed as u32, depth));
                     let blend = CompoundBlend::Average { implicit_mask: true, cwp_weight: CWP_EQUAL };
                     let mut want = vec![0u16; (h - 1) * (w + 3) + w];
-                    crate::test_support::with_auto_backend!(b => blend_compound_average::<u16>(b, &preds[0], &preds[1], depth.bit_depth(), w, h, blend, scalings[0], scalings[1], fw, fh, &mut want, w + 3)).unwrap();
+                    let ks = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).map_or_else(|_| splot_recon::KernelSelection::default(), splot_recon::KernelSelection::of);
+                    crate::test_support::with_auto_backend!(b => blend_compound_average::<u16>(b, ks, &preds[0], &preds[1], depth.bit_depth(), w, h, blend, scalings[0], scalings[1], fw, fh, &mut want, w + 3)).unwrap();
                     let mut mask = vec![0; w * h];
                     implicit_mask_map(&mut mask, w, scalings, (fw, fh));
                     edge_masks += usize::from(mask.iter().any(|&m| m != 32));

@@ -7,7 +7,7 @@
 
 #[cfg(target_arch = "x86_64")]
 use fearless_simd::{Avx2, SimdInto as _};
-use fearless_simd::{Level, Simd, SimdBase as _, SimdIntWiden as _, dispatch, i32x8, i64x4};
+use fearless_simd::{Level, Simd, SimdBase as _, SimdIntWiden as _, i32x8, i64x4};
 
 #[cfg(test)]
 use splot_recon::math::round2_signed_i32;
@@ -31,8 +31,8 @@ pub(crate) fn stats_scalar(u: &[i32], v: &[i32]) -> [i64; 3] {
 
 /// [`stats_scalar`] in four `i64` lanes.
 pub(crate) fn stats_simd(u: &[i32], v: &[i32]) -> [i64; 3] {
-    let products = stats_products(Level::baseline(), u.len().min(v.len()));
-    dispatch!(Level::baseline(), simd => match products {
+    let len = u.len().min(v.len());
+    super::encode_simd!(simd => match stats_products(simd.level(), len) {
         WideProducts::Generic => stats_generic(simd, u, v),
         #[cfg(target_arch = "x86_64")]
         WideProducts::Avx2(avx2) => stats_native_with_tail(simd, avx2, u, v),
@@ -161,7 +161,7 @@ pub(crate) fn rotate_scalar(u: &mut [i32], v: &mut [i32], rotation: [i32; 2]) {
 
 /// [`rotate_scalar`] in eight lanes.
 pub(crate) fn rotate_simd(u: &mut [i32], v: &mut [i32], rotation: [i32; 2]) {
-    dispatch!(Level::baseline(), simd => rotate_kernel(simd, u, v, rotation));
+    super::encode_simd!(simd => rotate_kernel(simd, u, v, rotation));
 }
 
 /// The final group ([`last_group`]) is rotated from the original

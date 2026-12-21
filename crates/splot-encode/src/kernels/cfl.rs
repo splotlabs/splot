@@ -4,8 +4,8 @@
 //! One chroma row of luma down-sampled by a § 7.13.5 CfL filter.
 
 use fearless_simd::{
-    Bytes as _, Level, Simd, SimdBase as _, SimdCombine as _, SimdFrom as _, SimdWiden as _,
-    dispatch, i32x8, u16x8, u64x2,
+    Bytes as _, Simd, SimdBase as _, SimdCombine as _, SimdFrom as _, SimdWiden as _, i32x8, u16x8,
+    u64x2,
 };
 
 use super::{copy_short, low_lanes, pack_low_u16_8, store_last};
@@ -39,7 +39,7 @@ pub(crate) fn downsample_scalar(weights: &[[i32; 3]; 3], rows: [&[u16]; 3], out:
 /// reads them clamped from a copy, and a final group overlaps the one before
 /// it.
 pub(crate) fn downsample_simd(weights: &[[i32; 3]; 3], rows: [&[u16]; 3], out: &mut [i32]) {
-    dispatch!(Level::baseline(), simd => downsample_kernel(simd, weights, rows, out));
+    super::encode_simd!(simd => downsample_kernel(simd, weights, rows, out));
 }
 
 #[inline]

@@ -12,8 +12,8 @@
 //! below `64 * 65535`, so one tile's magnitudes also sum in `u32`.
 
 use fearless_simd::{
-    Bytes as _, Level, Simd, SimdBase, SimdCombine as _, SimdFrom, SimdInt, SimdIntWiden as _,
-    SimdWiden as _, dispatch, i16x8, i32x4, i32x8, u16x8, u16x16, u32x8, u64x2, u64x4,
+    Bytes as _, Simd, SimdBase, SimdCombine as _, SimdFrom, SimdInt, SimdIntWiden as _,
+    SimdWiden as _, i16x8, i32x4, i32x8, u16x8, u16x16, u32x8, u64x2, u64x4,
 };
 
 use super::{BlockDims, fresh_lanes, load_last_u16x16, load_u16_as_i32, pack_low_u16_8};
@@ -131,13 +131,86 @@ pub(super) fn add_squares<S: Simd>(acc: &mut u64x4<S>, d: u32x8<S>) {
 
 /// [`sse_row_scalar`] in 16 lanes; a final group adds only its fresh lanes.
 pub(super) fn sse_row_simd(a: &[u16], b: &[u16]) -> u64 {
-    dispatch!(Level::baseline(), simd => sse_row_kernel(simd, a, b))
+    super::encode_simd!(simd => sse_row_kernel(simd, a, b))
 }
+
+#[cfg(target_arch = "x86_64")]
+fearless_simd::kernel!(
+    /// Sums eight `u32` lanes into `u64`.
+    #[inline]
+    fn reduce_u32x8_avx2(_t: Avx2, v: core::arch::x86_64::__m256i) -> u64 {
+        use core::arch::x86_64::*;
+        let lo = _mm256_cvtepu32_epi64(_mm256_castsi256_si128(v));
+        let hi = _mm256_cvtepu32_epi64(_mm256_extracti128_si256::<1>(v));
+        let sum = _mm256_add_epi64(lo, hi);
+        let top = _mm256_extracti128_si256::<1>(sum);
+        let pair = _mm_add_epi64(_mm256_castsi256_si128(sum), top);
+        let hi64 = _mm_unpackhi_epi64(pair, pair);
+        _mm_cvtsi128_si64(_mm_add_epi64(pair, hi64)) as u64
+    }
+);
+
+#[cfg(target_arch = "x86_64")]
+fearless_simd::kernel!(
+    /// AVX2 `vpmaddwd` SSE fast path for 8/10-bit row slices; returns `None` if any sample exceeds 1023.
+    #[inline]
+    fn sse_row_avx2_10b(t: Avx2, a: &[u16], b: &[u16]) -> Option<u64> {
+        use core::arch::x86_64::*;
+        let len = a.len();
+        let mut or_bits = _mm256_setzero_si256();
+        let mut acc32 = _mm256_setzero_si256();
+        let mut total = 0u64;
+        let mut x = 0;
+        let mut batch = 0usize;
+        while x + 16 <= len {
+            let va: __m256i = u16x16::from_slice(t, &a[x..x + 16]).into();
+            let vb: __m256i = u16x16::from_slice(t, &b[x..x + 16]).into();
+            or_bits = _mm256_or_si256(or_bits, _mm256_or_si256(va, vb));
+            let d = _mm256_sub_epi16(va, vb);
+            acc32 = _mm256_add_epi32(acc32, _mm256_madd_epi16(d, d));
+            x += 16;
+            batch += 1;
+            if batch == 16 {
+                total += reduce_u32x8_avx2(t, acc32);
+                acc32 = _mm256_setzero_si256();
+                batch = 0;
+            }
+        }
+        let fresh = len % 16;
+        if fresh != 0 {
+            let (va, vb) = if len >= 16 {
+                let at = len - 16;
+                (
+                    u16x16::from_slice(t, &a[at..len]),
+                    u16x16::from_slice(t, &b[at..len]),
+                )
+            } else {
+                (load_last_u16x16(t, a), load_last_u16x16(t, b))
+            };
+            let mask: __m256i = u16x16::load_array(t, fresh_lanes(fresh)).into();
+            let va = _mm256_and_si256(va.into(), mask);
+            let vb = _mm256_and_si256(vb.into(), mask);
+            or_bits = _mm256_or_si256(or_bits, _mm256_or_si256(va, vb));
+            let d = _mm256_sub_epi16(va, vb);
+            acc32 = _mm256_add_epi32(acc32, _mm256_madd_epi16(d, d));
+        }
+        if _mm256_testz_si256(or_bits, _mm256_set1_epi16(!0x03ffu16 as i16)) == 0 {
+            return None;
+        }
+        Some(total + reduce_u32x8_avx2(t, acc32))
+    }
+);
 
 #[inline]
 fn sse_row_kernel<S: Simd>(simd: S, a: &[u16], b: &[u16]) -> u64 {
     let len = a.len().min(b.len());
     let (a, b) = (&a[..len], &b[..len]);
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = simd.level().as_avx2()
+        && let Some(sum) = sse_row_avx2_10b(t, a, b)
+    {
+        return sum;
+    }
     let mut acc = u64x4::splat(simd, 0);
     let mut accumulate = |d: u32x8<S>| {
         #[cfg(target_arch = "x86_64")]
@@ -212,7 +285,7 @@ macro_rules! register_block_reduction {
             pred_stride: usize,
             dims: BlockDims,
         ) -> $result {
-            dispatch!(Level::baseline(), token => {
+            super::encode_simd!(token => {
                 $kernel(token, src, src_stride, pred, pred_stride, dims)
             })
         }
@@ -256,7 +329,7 @@ macro_rules! register_block_reduction {
                 kernels().$method(black_box(src), stride, black_box(pred), stride, dims)
             });
             if let Some(blocks) = packed {
-                dispatch!(Level::baseline(), token => {
+                super::encode_simd!(token => {
                     case.prepared(PACKED, || (), |()| $packed(token, *black_box(&blocks)), scalar);
                     case.bound(ROWS, || (), |()| {
                         $rows(token, black_box(src), stride, black_box(pred), stride, dims)
@@ -325,6 +398,17 @@ fn sad_rows<S: Simd>(
     dims: BlockDims,
 ) -> u32 {
     let (width, height) = (dims.width(), dims.height());
+    if let Some(sum) = splot_recon::encode_v4::distortion::sad_u16_v4(
+        crate::kernel_selection(),
+        src,
+        src_stride,
+        pred,
+        pred_stride,
+        width,
+        height,
+    ) {
+        return sum;
+    }
     if src_stride >= width
         && pred_stride >= width
         && let (Some(src), Some(pred)) = (
@@ -399,7 +483,20 @@ pub(super) fn sad_row_simd(
     dims: BlockDims,
     out: &mut [u32],
 ) {
-    dispatch!(Level::baseline(), simd => {
+    if dims.width() == 4
+        && splot_recon::encode_v4::distortion::sad_row_candidates_v4(
+            crate::kernel_selection(),
+            src,
+            src_stride,
+            pred,
+            pred_stride,
+            dims.height(),
+            out,
+        )
+    {
+        return;
+    }
+    super::encode_simd!(simd => {
         sad_row_kernel(simd, src, src_stride, pred, pred_stride, dims, out);
     });
 }
@@ -485,7 +582,7 @@ pub(super) fn register_sad_row(
         },
     );
     if admitted {
-        dispatch!(Level::baseline(), token => {
+        super::encode_simd!(token => {
             case.bound(LANES, &initial, |dst| sad_row_candidates(token, black_box(src), stride, black_box(pred), pred_stride, dims, &mut dst[..count]), scalar);
             case.bound(BLOCKS, &initial, |dst| sad_row_by_block(token, black_box(src), stride, black_box(pred), pred_stride, dims, &mut dst[..count]), scalar);
         });
@@ -544,8 +641,124 @@ fn sad_row_candidates<S: Simd>(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+fearless_simd::kernel!(
+    /// AVX2 `vpmaddwd` SSE fast path for strided 8/10-bit blocks; returns `None` if any sample exceeds 1023.
+    #[inline]
+    fn sse_rows_avx2_10b(
+        t: Avx2,
+        src: &[u16],
+        src_stride: usize,
+        pred: &[u16],
+        pred_stride: usize,
+        width: usize,
+        height: usize,
+    ) -> Option<u64> {
+        use core::arch::x86_64::*;
+        let mut or_bits = _mm256_setzero_si256();
+        let mut total = 0u64;
+        if width.is_multiple_of(16) {
+            let mut acc32 = _mm256_setzero_si256();
+            let mut batch = 0usize;
+            for y in 0..height {
+                let a = &src[y * src_stride..y * src_stride + width];
+                let b = &pred[y * pred_stride..y * pred_stride + width];
+                let mut x = 0;
+                while x + 16 <= width {
+                    let va: __m256i = u16x16::from_slice(t, &a[x..x + 16]).into();
+                    let vb: __m256i = u16x16::from_slice(t, &b[x..x + 16]).into();
+                    or_bits = _mm256_or_si256(or_bits, _mm256_or_si256(va, vb));
+                    let d = _mm256_sub_epi16(va, vb);
+                    acc32 = _mm256_add_epi32(acc32, _mm256_madd_epi16(d, d));
+                    x += 16;
+                    batch += 1;
+                    if batch == 16 {
+                        total += reduce_u32x8_avx2(t, acc32);
+                        acc32 = _mm256_setzero_si256();
+                        batch = 0;
+                    }
+                }
+            }
+            if _mm256_testz_si256(or_bits, _mm256_set1_epi16(!0x03ffu16 as i16)) == 0 {
+                return None;
+            }
+            return Some(total + reduce_u32x8_avx2(t, acc32));
+        }
+        if width == 8 {
+            let mut acc32 = _mm256_setzero_si256();
+            let mut y = 0;
+            let mut batch = 0usize;
+            while y + 2 <= height {
+                let a0: __m128i =
+                    u16x8::from_slice(t, &src[y * src_stride..y * src_stride + 8]).into();
+                let a1: __m128i =
+                    u16x8::from_slice(t, &src[(y + 1) * src_stride..(y + 1) * src_stride + 8])
+                        .into();
+                let b0: __m128i =
+                    u16x8::from_slice(t, &pred[y * pred_stride..y * pred_stride + 8]).into();
+                let b1: __m128i =
+                    u16x8::from_slice(t, &pred[(y + 1) * pred_stride..(y + 1) * pred_stride + 8])
+                        .into();
+                let va = _mm256_set_m128i(a1, a0);
+                let vb = _mm256_set_m128i(b1, b0);
+                or_bits = _mm256_or_si256(or_bits, _mm256_or_si256(va, vb));
+                let d = _mm256_sub_epi16(va, vb);
+                acc32 = _mm256_add_epi32(acc32, _mm256_madd_epi16(d, d));
+                y += 2;
+                batch += 1;
+                if batch == 16 {
+                    total += reduce_u32x8_avx2(t, acc32);
+                    acc32 = _mm256_setzero_si256();
+                    batch = 0;
+                }
+            }
+            if y < height {
+                let a0: __m128i =
+                    u16x8::from_slice(t, &src[y * src_stride..y * src_stride + 8]).into();
+                let b0: __m128i =
+                    u16x8::from_slice(t, &pred[y * pred_stride..y * pred_stride + 8]).into();
+                let va = _mm256_zextsi128_si256(a0);
+                let vb = _mm256_zextsi128_si256(b0);
+                or_bits = _mm256_or_si256(or_bits, _mm256_or_si256(va, vb));
+                let d = _mm256_sub_epi16(va, vb);
+                acc32 = _mm256_add_epi32(acc32, _mm256_madd_epi16(d, d));
+            }
+            if _mm256_testz_si256(or_bits, _mm256_set1_epi16(!0x03ffu16 as i16)) == 0 {
+                return None;
+            }
+            return Some(total + reduce_u32x8_avx2(t, acc32));
+        }
+        None
+    }
+);
+
 #[inline]
 fn sse_packed_4x4<S: Simd>(simd: S, blocks: PackedBlocks<'_>) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = simd.level().as_avx2() {
+        use core::arch::x86_64::*;
+        fearless_simd::kernel!(
+            /// Single-YMM `vpmaddwd` SSE for 4x4 8/10-bit blocks.
+            #[inline]
+            fn sse_4x4_avx2(t: Avx2, a: &[u16], b: &[u16]) -> Option<u64> {
+                let va: __m256i = u16x16::from_slice(t, a).into();
+                let vb: __m256i = u16x16::from_slice(t, b).into();
+                if _mm256_testz_si256(
+                    _mm256_or_si256(va, vb),
+                    _mm256_set1_epi16(!0x03ffu16 as i16),
+                ) == 0
+                {
+                    return None;
+                }
+                let d = _mm256_sub_epi16(va, vb);
+                Some(reduce_u32x8_avx2(t, _mm256_madd_epi16(d, d)))
+            }
+        );
+        let [a, b] = blocks.map(|rows| rows.map(|&row| row));
+        if let Some(sum) = sse_4x4_avx2(t, a.as_flattened(), b.as_flattened()) {
+            return sum;
+        }
+    }
     let (lo, hi) = diff_4x4(simd, blocks);
     let mut sum = u64x4::splat(simd, 0);
     add_squares(&mut sum, lo);
@@ -562,6 +775,21 @@ fn sse_rows<S: Simd>(
     pred_stride: usize,
     dims: BlockDims,
 ) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = simd.level().as_avx2() {
+        let (width, height) = (dims.width(), dims.height());
+        if (width == 8 || width.is_multiple_of(16))
+            && src_stride >= width
+            && pred_stride >= width
+            && let (Some(s), Some(p)) = (
+                src.get(..(height - 1) * src_stride + width),
+                pred.get(..(height - 1) * pred_stride + width),
+            )
+            && let Some(sum) = sse_rows_avx2_10b(t, s, src_stride, p, pred_stride, width, height)
+        {
+            return sum;
+        }
+    }
     let mut acc = u64x4::splat(simd, 0);
     for_each_row_pair(src, src_stride, pred, pred_stride, dims, |a, b| {
         row_abs_diff(simd, a, b, |d| add_squares(&mut acc, d));
@@ -594,7 +822,18 @@ pub(super) fn residual_simd(
     dims: BlockDims,
     out: &mut [i32],
 ) {
-    dispatch!(Level::baseline(), simd => {
+    if splot_recon::encode_v4::distortion::residual_u16_v4(
+        crate::kernel_selection(),
+        src,
+        src_stride,
+        pred,
+        pred_stride,
+        (dims.width(), dims.height()),
+        out,
+    ) {
+        return;
+    }
+    super::encode_simd!(simd => {
         residual_kernel(simd, src, src_stride, pred, pred_stride, dims, out);
     });
 }
@@ -791,10 +1030,180 @@ pub(super) fn satd_simd(
     pred_stride: usize,
     dims: BlockDims,
 ) -> u64 {
-    dispatch!(Level::baseline(), simd => {
+    if satd_tile(dims) == 8
+        && let Some(sum) = splot_recon::encode_v4::distortion::satd_8x8_block_v4(
+            crate::kernel_selection(),
+            src,
+            src_stride,
+            pred,
+            pred_stride,
+            dims.width(),
+            dims.height(),
+        )
+    {
+        return sum;
+    }
+    super::encode_simd!(simd => {
         satd_kernel(simd, src, src_stride, pred, pred_stride, dims)
     })
 }
+
+#[cfg(target_arch = "x86_64")]
+fearless_simd::kernel!(
+    /// Runs 8x8 Hadamard on two tiles packed into one YMM and returns pairwise `u32` magnitude sums.
+    #[inline]
+    fn hadamard_pair_avx2(
+        _t: Avx2,
+        v: [core::arch::x86_64::__m256i; 8],
+    ) -> core::arch::x86_64::__m256i {
+        use core::arch::x86_64::*;
+        let mut v = v;
+        let mask16 = _mm256_set1_epi32(0xffff);
+        for k in (0..8).step_by(2) {
+            let (x, y) = (v[k], v[k + 1]);
+            v[k] = _mm256_add_epi16(x, y);
+            v[k + 1] = _mm256_sub_epi16(x, y);
+        }
+        for base in (0..8).step_by(4) {
+            for k in base..base + 2 {
+                let (x, y) = (v[k], v[k + 2]);
+                v[k] = _mm256_add_epi16(x, y);
+                v[k + 2] = _mm256_sub_epi16(x, y);
+            }
+        }
+        for k in 0..4 {
+            let (x, y) = (v[k], v[k + 4]);
+            v[k] = _mm256_add_epi16(x, y);
+            v[k + 4] = _mm256_sub_epi16(x, y);
+        }
+        let t0 = _mm256_unpacklo_epi16(v[0], v[1]);
+        let t1 = _mm256_unpackhi_epi16(v[0], v[1]);
+        let t2 = _mm256_unpacklo_epi16(v[2], v[3]);
+        let t3 = _mm256_unpackhi_epi16(v[2], v[3]);
+        let t4 = _mm256_unpacklo_epi16(v[4], v[5]);
+        let t5 = _mm256_unpackhi_epi16(v[4], v[5]);
+        let t6 = _mm256_unpacklo_epi16(v[6], v[7]);
+        let t7 = _mm256_unpackhi_epi16(v[6], v[7]);
+
+        let s0 = _mm256_unpacklo_epi32(t0, t2);
+        let s1 = _mm256_unpackhi_epi32(t0, t2);
+        let s2 = _mm256_unpacklo_epi32(t1, t3);
+        let s3 = _mm256_unpackhi_epi32(t1, t3);
+        let s4 = _mm256_unpacklo_epi32(t4, t6);
+        let s5 = _mm256_unpackhi_epi32(t4, t6);
+        let s6 = _mm256_unpacklo_epi32(t5, t7);
+        let s7 = _mm256_unpackhi_epi32(t5, t7);
+
+        v[0] = _mm256_unpacklo_epi64(s0, s4);
+        v[1] = _mm256_unpackhi_epi64(s0, s4);
+        v[2] = _mm256_unpacklo_epi64(s1, s5);
+        v[3] = _mm256_unpackhi_epi64(s1, s5);
+        v[4] = _mm256_unpacklo_epi64(s2, s6);
+        v[5] = _mm256_unpackhi_epi64(s2, s6);
+        v[6] = _mm256_unpacklo_epi64(s3, s7);
+        v[7] = _mm256_unpackhi_epi64(s3, s7);
+
+        for k in (0..8).step_by(2) {
+            let (x, y) = (v[k], v[k + 1]);
+            v[k] = _mm256_add_epi16(x, y);
+            v[k + 1] = _mm256_sub_epi16(x, y);
+        }
+        for base in (0..8).step_by(4) {
+            for k in base..base + 2 {
+                let (x, y) = (v[k], v[k + 2]);
+                v[k] = _mm256_add_epi16(x, y);
+                v[k + 2] = _mm256_sub_epi16(x, y);
+            }
+        }
+        let m0 = _mm256_max_epi16(_mm256_abs_epi16(v[0]), _mm256_abs_epi16(v[4]));
+        let m1 = _mm256_max_epi16(_mm256_abs_epi16(v[1]), _mm256_abs_epi16(v[5]));
+        let m2 = _mm256_max_epi16(_mm256_abs_epi16(v[2]), _mm256_abs_epi16(v[6]));
+        let m3 = _mm256_max_epi16(_mm256_abs_epi16(v[3]), _mm256_abs_epi16(v[7]));
+        let s01 = _mm256_add_epi16(m0, m1);
+        let s23 = _mm256_add_epi16(m2, m3);
+        let sum01 = _mm256_add_epi32(_mm256_and_si256(s01, mask16), _mm256_srli_epi32::<16>(s01));
+        let sum23 = _mm256_add_epi32(_mm256_and_si256(s23, mask16), _mm256_srli_epi32::<16>(s23));
+        _mm256_add_epi32(sum01, sum23)
+    }
+);
+
+#[cfg(target_arch = "x86_64")]
+fearless_simd::kernel!(
+    /// 256-bit 2-tile 8x8 Hadamard SATD for 8/10-bit samples; returns `None` if any sample exceeds 1023.
+    #[inline]
+    fn satd_8x8_block_avx2_10b(
+        t: Avx2,
+        src: &[u16],
+        src_stride: usize,
+        pred: &[u16],
+        pred_stride: usize,
+        width: usize,
+        height: usize,
+    ) -> Option<u64> {
+        use core::arch::x86_64::*;
+        let mut or_bits = _mm256_setzero_si256();
+        let mut acc32 = _mm256_setzero_si256();
+        let zero = _mm256_setzero_si256();
+
+        if width.is_multiple_of(16) {
+            for y in (0..height).step_by(8) {
+                for x in (0..width).step_by(16) {
+                    let mut v = [zero; 8];
+                    for (i, slot) in v.iter_mut().enumerate() {
+                        let a: __m256i = u16x16::from_slice(
+                            t,
+                            &src[(y + i) * src_stride + x..(y + i) * src_stride + x + 16],
+                        )
+                        .into();
+                        let b: __m256i = u16x16::from_slice(
+                            t,
+                            &pred[(y + i) * pred_stride + x..(y + i) * pred_stride + x + 16],
+                        )
+                        .into();
+                        or_bits = _mm256_or_si256(or_bits, _mm256_or_si256(a, b));
+                        *slot = _mm256_sub_epi16(a, b);
+                    }
+                    acc32 = _mm256_add_epi32(acc32, hadamard_pair_avx2(t, v));
+                }
+            }
+        } else if width == 8 && height.is_multiple_of(16) {
+            for y in (0..height).step_by(16) {
+                let mut v = [zero; 8];
+                for (i, slot) in v.iter_mut().enumerate() {
+                    let a0: __m128i =
+                        u16x8::from_slice(t, &src[(y + i) * src_stride..(y + i) * src_stride + 8])
+                            .into();
+                    let a1: __m128i = u16x8::from_slice(
+                        t,
+                        &src[(y + 8 + i) * src_stride..(y + 8 + i) * src_stride + 8],
+                    )
+                    .into();
+                    let b0: __m128i = u16x8::from_slice(
+                        t,
+                        &pred[(y + i) * pred_stride..(y + i) * pred_stride + 8],
+                    )
+                    .into();
+                    let b1: __m128i = u16x8::from_slice(
+                        t,
+                        &pred[(y + 8 + i) * pred_stride..(y + 8 + i) * pred_stride + 8],
+                    )
+                    .into();
+                    let a = _mm256_set_m128i(a1, a0);
+                    let b = _mm256_set_m128i(b1, b0);
+                    or_bits = _mm256_or_si256(or_bits, _mm256_or_si256(a, b));
+                    *slot = _mm256_sub_epi16(a, b);
+                }
+                acc32 = _mm256_add_epi32(acc32, hadamard_pair_avx2(t, v));
+            }
+        } else {
+            return None;
+        }
+        if _mm256_testz_si256(or_bits, _mm256_set1_epi16(!0x03ffu16 as i16)) == 0 {
+            return None;
+        }
+        Some(2 * reduce_u32x8_avx2(t, acc32))
+    }
+);
 
 #[inline]
 fn satd_kernel<S: Simd>(
@@ -806,6 +1215,24 @@ fn satd_kernel<S: Simd>(
     dims: BlockDims,
 ) -> u64 {
     let tile = satd_tile(dims);
+    #[cfg(target_arch = "x86_64")]
+    if tile == 8
+        && let Some(t) = simd.level().as_avx2()
+    {
+        let (width, height) = (dims.width(), dims.height());
+        if (width.is_multiple_of(16) || (width == 8 && height.is_multiple_of(16)))
+            && src_stride >= width
+            && pred_stride >= width
+            && let (Some(s), Some(p)) = (
+                src.get(..(height - 1) * src_stride + width),
+                pred.get(..(height - 1) * pred_stride + width),
+            )
+            && let Some(sum) =
+                satd_8x8_block_avx2_10b(t, s, src_stride, p, pred_stride, width, height)
+        {
+            return sum;
+        }
+    }
     let mut total = 0u64;
     for (y, x) in tile_origins(dims, tile) {
         let a = (
@@ -828,7 +1255,7 @@ fn satd_kernel<S: Simd>(
                     bits |= va | vb;
                     (va, vb)
                 });
-                if (bits & u16x8::splat(simd, !0xFFu16)).reduce_max() == 0 {
+                if (bits & u16x8::splat(simd, !0x03FFu16)).reduce_max() == 0 {
                     let mut v: [i16x8<S>; 8] = diffs_u16
                         .map(|(va, vb)| va.bitcast::<i16x8<S>>() - vb.bitcast::<i16x8<S>>());
                     hadamard_columns(&mut v);
@@ -856,7 +1283,7 @@ fn satd_kernel<S: Simd>(
 
 #[inline]
 fn row_hadamard_magnitudes_8_i16<S: Simd>(simd: S, rows: [i16x8<S>; 8]) -> u64 {
-    let mut acc = u16x8::splat(simd, 0);
+    let mut acc = u32x8::splat(simd, 0);
     for &[mut lo, mut hi] in rows.as_chunks::<2>().0 {
         for _ in 1..3 {
             let (even, odd) = (lo.unzip_low(hi), lo.unzip_high(hi));
@@ -866,10 +1293,10 @@ fn row_hadamard_magnitudes_8_i16<S: Simd>(simd: S, rows: [i16x8<S>; 8]) -> u64 {
             lo.abs().bitcast::<u16x8<S>>(),
             hi.abs().bitcast::<u16x8<S>>(),
         );
-        acc += lo.unzip_low(hi).max(lo.unzip_high(hi));
+        let (mlo, mhi) = lo.unzip_low(hi).max(lo.unzip_high(hi)).widen();
+        acc += mlo.combine(mhi);
     }
-    let (acc_lo, acc_hi) = acc.widen();
-    2 * u64::from((acc_lo + acc_hi).reduce_sum())
+    2 * u64::from(acc.reduce_sum())
 }
 
 /// Sum the magnitudes of the row Hadamard transforms two rows at a time.

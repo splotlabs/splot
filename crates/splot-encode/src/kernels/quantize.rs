@@ -27,8 +27,8 @@
 //! at least `ceil((limit * D - 4) / q2)`. Larger inputs also reach the cap.
 
 use fearless_simd::{
-    Bytes as _, Level, Select as _, Simd, SimdBase as _, SimdCvtFloat as _, SimdCvtTruncate as _,
-    SimdInt as _, SimdIntWiden as _, SimdMask as _, dispatch, f32x8, i32x8, u32x8, u64x4,
+    Bytes as _, Select as _, Simd, SimdBase as _, SimdCvtFloat as _, SimdCvtTruncate as _,
+    SimdInt as _, SimdIntWiden as _, SimdMask as _, f32x8, i32x8, u32x8, u64x4,
 };
 
 use splot_recon::{BitDepth, qm_weighted_quantizer};
@@ -312,7 +312,7 @@ pub(super) fn quantize_simd(
 ) -> Result<usize, KernelError> {
     check_lengths(coeffs, levels, dequant)?;
     Ok(
-        dispatch!(Level::baseline(), simd => quantize_kernel::<_, false>(simd, quantizer, coeffs, levels, dequant)).0,
+        super::encode_simd!(simd => quantize_kernel::<_, false>(simd, quantizer, coeffs, levels, dequant)).0,
     )
 }
 
@@ -326,7 +326,7 @@ pub(super) fn quantize_error_simd(
 ) -> Result<(usize, u64), KernelError> {
     check_lengths(coeffs, levels, dequant)?;
     Ok(
-        dispatch!(Level::baseline(), simd => quantize_kernel::<_, true>(simd, quantizer, coeffs, levels, dequant)),
+        super::encode_simd!(simd => quantize_kernel::<_, true>(simd, quantizer, coeffs, levels, dequant)),
     )
 }
 

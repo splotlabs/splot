@@ -17,8 +17,8 @@ use splot_recon::{
     BitDepth, CurrentFrameIntraEdges, CurrentFrameWorkspace, DecodedFrame, DecodedFrameInfo,
     IntraCardinalDirection, IntraDcEdges, IntraDirectionalAngle, IntraDirectionalAngleEdges,
     IntraMiddleDirectionalAngle, IntraMiddleDirectionalAngleEdges, IntraPaethEdges,
-    IntraRectBlockSize, IntraSmoothEdges, IntraSmoothMode, KernelSelection, OutputIndex,
-    PixelFormat, PlaneId, PlaneRect, PlaneSize, QmFrameLevels, QuantizerDeltas,
+    IntraRectBlockSize, IntraSmoothEdges, IntraSmoothMode, OutputIndex, PixelFormat, PlaneId,
+    PlaneRect, PlaneSize, QmFrameLevels, QuantizerDeltas,
     predict_intra_cardinal_directional_rect_into, predict_intra_dc_rect_value,
     predict_intra_directional_angle_rect_into_with,
     predict_intra_middle_directional_angle_rect_into_with, predict_intra_paeth_rect_into_with,
@@ -1484,7 +1484,11 @@ impl FastIntraEdges {
             .map_err(rule("fast intra horizontal"))?,
             IntraMode::Paeth => predict_intra_paeth_rect_into_with(
                 self.backend,
-                KernelSelection::default(),
+                if w * h >= 1024 {
+                    crate::kernel_selection()
+                } else {
+                    splot_recon::KernelSelection::default()
+                },
                 self.bit_depth,
                 self.size,
                 IntraPaethEdges::new(&self.left[1..=h], &self.above[1..=w], self.above[0]),

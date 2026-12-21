@@ -98,11 +98,12 @@ impl<F: FnOnce() -> u64> Workload<F> {
         if !selected_case(label) {
             return;
         }
-        let policy = std::env::var("SPLOT_SIMD").unwrap_or_else(|_| String::from("auto"));
-        assert_eq!(
-            policy, "auto",
-            "The {label} fixture uses the build baseline. Select auto."
-        );
+        let requested_policy = std::env::var("SPLOT_SIMD").unwrap_or_else(|_| String::from("auto"));
+        let parsed_policy = crate::parse_simd_policy(&requested_policy).unwrap_or_else(|| {
+            panic!("Unsupported SPLOT_SIMD={requested_policy} for {label}");
+        });
+        let resolved = splot_core::simd::resolve_backend(parsed_policy)
+            .unwrap_or_else(|err| panic!("Failed to resolve SPLOT_SIMD={requested_policy}: {err}"));
         let implementation = implementation.into();
         let timing = match implementation.boundary {
             Boundary::Direct => "",
@@ -113,12 +114,23 @@ impl<F: FnOnce() -> u64> Workload<F> {
             r#"{{"version":1,"parity":true,"bit_depth":{depth},"operation":"{}","cache_mode":"repeated",{}{timing}}}"#,
             self.operation, self.fields
         );
+        let resolved_backend = if implementation.boundary == Boundary::Production
+            && !matches!(implementation.source, KernelSource::Reference)
+        {
+            if crate::kernel_selection().has_avx512_v4() {
+                resolved.name()
+            } else {
+                resolved.backend().kind().as_str()
+            }
+        } else {
+            implementation.backend
+        };
         let fixture = Fixture {
             workload_id: &id,
             descriptor: &descriptor,
             input_fingerprint: *self.input_fingerprint,
-            requested_policy: "auto",
-            resolved_backend: implementation.backend,
+            requested_policy: parsed_policy.as_str(),
+            resolved_backend,
             implementation: implementation.name,
             source: implementation.source,
             production_dispatch: implementation.boundary == Boundary::Production

@@ -261,7 +261,7 @@ test_fns! {
         let sc = derive_plane_scaling(4, 4, 0, 0, 0, 0, 64, 64, 32, 32);
         let (mut got, mut exp) = (vec![0u16; 4], vec![0u16; 4]);
         crate::test_support::with_auto_backend!(b => {
-            blend_compound_average::<u16>(b, &p0, &p1, BD::Eight, 2, 2, CompoundBlend::average_with_implicit_mask(true), sc, sc, 32, 32, &mut got, 2).unwrap();
+            blend_compound_average::<u16>(b, KernelSelection::default(), &p0, &p1, BD::Eight, 2, 2, CompoundBlend::average_with_implicit_mask(true), sc, sc, 32, 32, &mut got, 2).unwrap();
             blend::weighted_row::<u16>(b, &p0, &p1, BD::Eight, CWP_EQUAL, &mut exp).unwrap();
         });
         assert_eq!(got, exp);
@@ -404,7 +404,7 @@ helpers! {
                 let mut out = vec![T::try_from_u16(107).unwrap(); w + 2];
                 checked_case(
                     &label, &fixture, out.as_mut_slice(),
-                    |dst| blend_compound_average(backend, black_box(&left), black_box(&right), depth, w, 1, blend, first, sc, 32, 32, &mut dst[1..=w], w).unwrap(),
+                    |dst| blend_compound_average(backend, KernelSelection::of(resolved), black_box(&left), black_box(&right), depth, w, 1, blend, first, sc, 32, 32, &mut dst[1..=w], w).unwrap(),
                     |dst, ()| {
                         assert_eq!((dst[0].to_u16(), dst[w + 1].to_u16()), (107, 107));
                         for c in 0..w {

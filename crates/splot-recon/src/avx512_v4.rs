@@ -80,10 +80,12 @@ v4_stores! {
     store_u16x32(u16; 32, __m512i) = _mm512_storeu_si512;
     store_i16x32(i16; 32, __m512i) = _mm512_storeu_si512;
     store_i32x16(i32; 16, __m512i) = _mm512_storeu_si512;
+    store_u32x16(u32; 16, __m512i) = _mm512_storeu_si512;
     store_u8x32(u8; 32, __m256i) = _mm256_storeu_si256;
     store_u16x16(u16; 16, __m256i) = _mm256_storeu_si256;
     store_i16x16(i16; 16, __m256i) = _mm256_storeu_si256;
     store_i32x8(i32; 8, __m256i) = _mm256_storeu_si256;
+    store_u32x8(u32; 8, __m256i) = _mm256_storeu_si256;
     store_u8x16(u8; 16, __m128i) = _mm_storeu_si128;
     store_u16x8(u16; 8, __m128i) = _mm_storeu_si128;
     store_i32x4(i32; 4, __m128i) = _mm_storeu_si128;
@@ -183,6 +185,22 @@ v4_entries! {
     fn average_u16(primary: &mut [u16], secondary: &[u16]) => crate::intra::average_u16_v4;
     fn dequant_block(params: &DequantBlockParams, qm_weights: &[u8], quant: &[i32], out: &mut [i32]) => crate::dequant_process::dequant_block_v4;
     fn dequant_cctx_pair(params: [&DequantBlockParams; 2], qm_weights: [Option<&[u8]>; 2], quant: [&[i32]; 2], rotation: [i32; 2], u_out: &mut [i32], v_out: &mut [i32]) => crate::dequant_process::cctx::dequant_cctx_pair_v4;
+    fn tip_fill_holes(planes: &mut [[i32; 324]; 3], rows: usize, cols: usize) => crate::tip_v4::fill_tip_holes_v4_impl;
+    fn compound_blend_uniform_u8(pred0: &[i32], pred1: &[i32], w: usize, h: usize, max_sample: i32, output: &mut [u8], stride: usize) -> bool => crate::compound_blend_v4::blend_compound_uniform_u8_v4_impl;
+    fn compound_blend_uniform_u16(pred0: &[i32], pred1: &[i32], w: usize, h: usize, max_sample: i32, output: &mut [u16], stride: usize) -> bool => crate::compound_blend_v4::blend_compound_uniform_u16_v4_impl;
+    fn encode_satd_8x8_block(src: &[u16], src_stride: usize, pred: &[u16], pred_stride: usize, width: usize, height: usize) -> Option<u64> => crate::encode_v4::distortion::satd_8x8_block_v4_impl;
+    fn encode_sad_u16(src: &[u16], src_stride: usize, pred: &[u16], pred_stride: usize, width: usize, height: usize) -> Option<u32> => crate::encode_v4::distortion::sad_u16_v4_impl;
+    fn encode_residual_u16(src: &[u16], src_stride: usize, pred: &[u16], pred_stride: usize, width: usize, height: usize, out: &mut [i32]) -> bool => crate::encode_v4::distortion::residual_u16_v4_impl;
+    fn encode_sad_row_candidates(src: &[u16], src_stride: usize, pred: &[u16], pred_stride: usize, height: usize, out: &mut [u32]) -> bool => crate::encode_v4::distortion::sad_row_candidates_v4_impl;
+    fn encode_fast_bilinear_predict(pred: &[u16], pred_stride: usize, dst: &mut [u16], dims: (usize, usize), frac: (u32, u32)) -> bool => crate::encode_v4::motion::fast_bilinear_predict_v4_impl;
+    fn encode_fast_bilinear_sad(src: &[u16], src_stride: usize, pred: &[u16], pred_stride: usize, dims: (usize, usize), frac: (u32, u32), row_step: usize) -> Option<u64> => crate::encode_v4::motion::fast_bilinear_sad_v4_impl;
+    fn encode_sad8x8_x4(src: &[u8], src_stride: usize, refs: &[u8], ref_stride: usize, cols: usize, out: &mut [u32]) -> bool => crate::encode_v4::motion::sad8x8_x4_v4_impl;
+    fn encode_downscale_row(top: &[u8], bottom: &[u8], out: &mut [u8]) -> bool => crate::encode_v4::motion::downscale_row_v4_impl;
+    fn encode_pair_sum(stride: usize, out_w: usize, out_h: usize, pair_width: bool, pair_height: bool, residual: &[i32], out: &mut [i32]) -> bool => crate::encode_v4::misc::pair_sum_v4_impl;
+    fn encode_wiener_pair_features(plus: &[u16], minus: &[u16], centre: &[u16], out: &mut [i32]) => crate::encode_v4::misc::pair_features_v4_impl;
+    fn encode_wiener_differences(a: &[u16], b: &[u16], out: &mut [i32]) => crate::encode_v4::misc::differences_v4_impl;
+    fn encode_compound_diff_mask(p0: &[u16], p1: &[u16], shift: u32, out: &mut [u8]) => crate::encode_v4::misc::compound_diff_mask_v4_impl;
+    fn encode_colours_nearest_sorted(samples: &[u16], midpoints: &[u16], out: &mut [u8]) => crate::encode_v4::misc::colours_nearest_sorted_v4_impl;
 }
 
 #[cfg(test)]

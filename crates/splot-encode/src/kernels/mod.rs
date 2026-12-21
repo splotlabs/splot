@@ -13,6 +13,17 @@
 //! `splot-recon` § 7.15.4 inverse transform and § 7.14.4 dequantizer: their
 //! outputs use the scale that those decoder processes expect.
 
+macro_rules! encode_simd {
+    ($simd:ident => $body:expr) => {{
+        if let Some(__be) = crate::simd_backend() {
+            splot_core::with_simd!(__be, $simd => $body)
+        } else {
+            fearless_simd::dispatch!(fearless_simd::Level::baseline(), $simd => $body)
+        }
+    }};
+}
+pub(crate) use encode_simd;
+
 pub(crate) mod ccso;
 mod cctx;
 mod cfl;

@@ -82,9 +82,13 @@ mod blend_recon_avx512;
 mod ccso_filter;
 mod cdef_filter;
 mod coefficient_scan;
+#[doc(hidden)]
+pub mod compound_blend_v4;
 mod deblock_filter;
 mod dequant;
 mod dequant_process;
+#[doc(hidden)]
+pub mod encode_v4;
 mod error;
 mod film_grain;
 mod format;
@@ -120,6 +124,8 @@ mod plane;
 mod plane_buf;
 mod plane_pool;
 mod sample_bytes;
+#[doc(hidden)]
+pub mod tip_v4;
 #[cfg(test)]
 #[path = "inverse_transform_reference_tests.rs"]
 mod transform_reference;

@@ -18,9 +18,55 @@
 //! Licensed under PolyForm Noncommercial 1.0.0; commercial use requires a
 //! separate written license from Bartosz Tomczyk.
 
+pub(crate) fn parse_simd_policy(value: &str) -> Option<splot_core::simd::SimdPolicy> {
+    match value {
+        "auto" => Some(splot_core::simd::SimdPolicy::Auto),
+        "sse2" => Some(splot_core::simd::SimdPolicy::Sse2),
+        "avx2" => Some(splot_core::simd::SimdPolicy::Avx2),
+        "avx512" => Some(splot_core::simd::SimdPolicy::Avx512),
+        "neon" => Some(splot_core::simd::SimdPolicy::Neon),
+        _ => None,
+    }
+}
+
+#[inline]
+fn resolved_encoder_simd() -> (bool, Option<splot_core::simd::ResolvedBackend>) {
+    static RESOLVED: std::sync::OnceLock<(bool, Option<splot_core::simd::ResolvedBackend>)> =
+        std::sync::OnceLock::new();
+    *RESOLVED.get_or_init(|| {
+        let explicit = std::env::var("SPLOT_SIMD")
+            .ok()
+            .as_deref()
+            .and_then(parse_simd_policy);
+        let policy = explicit.unwrap_or(splot_core::simd::SimdPolicy::Auto);
+        let explicit_avx512 = explicit == Some(splot_core::simd::SimdPolicy::Avx512);
+        let resolved = splot_core::simd::resolve_backend(policy)
+            .ok()
+            .or_else(|| splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).ok());
+        (explicit_avx512, resolved)
+    })
+}
+
 #[inline]
 pub(crate) fn simd_backend() -> Option<splot_core::simd::SimdBackend> {
-    splot_core::simd::SimdBackend::auto()
+    resolved_encoder_simd()
+        .1
+        .map(splot_core::simd::ResolvedBackend::backend)
+}
+
+#[inline]
+pub(crate) fn kernel_selection() -> splot_recon::KernelSelection {
+    let (explicit_avx512, resolved) = resolved_encoder_simd();
+    let Some(resolved) = resolved else {
+        return splot_recon::KernelSelection::default();
+    };
+    #[cfg(target_arch = "x86_64")]
+    if explicit_avx512 || resolved.avx512_token().is_some() {
+        return splot_recon::KernelSelection::of(resolved);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (explicit_avx512, resolved);
+    splot_recon::KernelSelection::default()
 }
 
 #[cfg(test)]
