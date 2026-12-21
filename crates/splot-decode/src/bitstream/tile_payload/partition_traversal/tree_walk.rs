@@ -249,6 +249,11 @@ impl<'payload> GeneralIntraPartitionTreeCursor<SymbolDecoder<'payload>> {
         pub(crate) const fn bru_mode(&self) -> u8 => self.walker.bru_mode;
         pub(crate) const fn allow_extra_ibc_range(&self) -> bool => self.walker.allow_extra_ibc_range;
         pub(crate) const fn sb_mask(&self) -> usize => self.walker.sb_mask;
+        pub(crate) const fn next_sb_row(&self) -> usize => self.next_sb_row;
+        pub(crate) fn drain_lr_records(&mut self, blocks: &mut Vec<super::WienerNsLrSourceBlock>, filters: &mut Vec<super::WienerNsLrUnitFilter>) => {
+            blocks.append(&mut self.walker.lr_activity.active_source_blocks);
+            filters.append(&mut self.walker.lr_activity.unit_filters);
+        };
         pub(crate) fn into_output(self) -> GeneralIntraPartitionTreeOutput<'payload> {
             let TreeWalker { symbols, lr_activity, intra_facts, partition_memo, .. } = self.walker;
             intra_facts.recycle();
@@ -555,15 +560,20 @@ impl TreeWalker<SymbolDecoder<'_>> {
         mi_size_state: &TileMiSizeState,
         cdfs: &mut super::cdf::TileCdfSubset,
     ) -> Res<(P, TilePartitionCall)> {
-        read_loop_restoration_for_call(
-            *frame,
-            node,
-            self.tile_bounds,
-            cdfs,
-            &mut self.symbols,
-            &mut self.lr_activity,
-            self.limits,
-        )?;
+        if matches!(
+            frame.loop_restoration,
+            super::TilePartitionLoopRestorationState::Frame(_)
+        ) {
+            read_loop_restoration_for_call(
+                *frame,
+                node,
+                self.tile_bounds,
+                cdfs,
+                &mut self.symbols,
+                &mut self.lr_activity,
+                self.limits,
+            )?;
+        }
         let step = self.read_partition_step(frame, node, mi_size_state, cdfs)?;
         self.allow_extra_ibc_range =
             frame.sb_size.index() == BLOCK_128X128 && matches!(step.0, P::Horz | P::Split);

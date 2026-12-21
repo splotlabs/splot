@@ -493,7 +493,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
         let square = w == h && w <= 8;
         let sparse = TIP && !RUNS && square && !self.changes.is_empty();
         let base = if sparse {
-            self.cells.first().map_or(&[][..], core::slice::from_ref)
+            &self.cells[..usize::from(!self.cells.is_empty())]
         } else {
             self.cells
         };
@@ -502,23 +502,23 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
             && let Some([params0, params1]) =
                 uniform_fullpel_params(&prediction, base, refine, sub, fullpel, weights)
         {
-            let whole = |v: Option<[&PlaneSlice<'_, T>; 2]>, (out, s): &mut (&mut [T], usize)| {
-                v.map_or(Ok(true), |[first, second]| {
+            let [first, second] = &mut outputs;
+            let [ok0, ok1] = [(views[0], first), (views[1], second)].map(|(v, (out, s))| {
+                v.map_or(Ok(true), |[a, b]| {
                     splot_recon::subpel_predict_block_compound_average_fast_validated_strided_into_with_kernels(
                         self.backend,
                         kernels,
-                        first,
+                        a,
                         &params0,
-                        second,
+                        b,
                         &params1,
                         self.cwp_weight,
                         out,
                         *s,
                     )
                 })
-            };
-            let [first, second] = &mut outputs;
-            if whole(views[0], first)? && whole(views[1], second)? {
+            });
+            if ok0? && ok1? {
                 if !sparse {
                     return Ok(());
                 }
@@ -529,7 +529,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
             cells: program,
             pred,
             intermediate,
-            samples: _,
+            ..
         } = program;
         program.clear();
         let cell_in = CellInputs {
@@ -559,40 +559,58 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
             program.clear();
             Ok(())
         };
-        let place = {
-            #[inline(always)]
-            |cell, cand, unit| {
-                splot_core::with_simd!(self.backend, simd => {
-                    unscaled_cell_placements(simd, &prediction, cell, cand, unit, sub)
-                })
+        let (runs, luma, columns) = (RUNS && self.fullpel_runs, views[1].is_none(), self.columns);
+        let row_len = block_w >> w.trailing_zeros();
+        let row_count = block_h >> h.trailing_zeros();
+        if !TIP
+            && row_count > 0
+            && row_len > 0
+            && self.cells.len() < (row_count - 1) * columns + row_len
+        {
+            return Err(ReconError::ArithmeticOverflow {
+                context: "motion-grid cell lookup",
             }
-        };
+            .into());
+        }
         if filled {
-            let accepted = self.changes.iter().enumerate().all(|(y, &mask)| {
-                let mut pending = mask;
-                while pending != 0 {
-                    let x = pending.trailing_zeros() as usize;
-                    pending &= pending - 1;
-                    let index = y * self.columns + x;
-                    let (row, col) = (y * h, x * w);
-                    let unit = [col, row, w, h];
-                    let placements = place(self.cells[index], self.candidates[index], unit);
-                    if !program.push([row, col], placements) {
-                        return false;
+            let accepted = splot_core::with_simd!(self.backend, simd => {
+                self.changes.iter().enumerate().all(|(y, &mask)| {
+                    let mut pending = mask;
+                    while pending != 0 {
+                        let x = pending.trailing_zeros() as usize;
+                        pending &= pending - 1;
+                        let (row, col, idx) = (y * h, x * w, y * columns + x);
+                        let p = unscaled_cell_placements(simd, &prediction, self.cells[idx], self.candidates[idx], [col, row, w, h], sub);
+                        if !program.push([row, col], p) { return false; }
                     }
-                }
-                true
+                    true
+                })
             });
             if accepted {
                 return run(program, &mut outputs, pred, intermediate);
             }
             program.clear();
         }
+        if TIP && square && !runs {
+            splot_core::with_simd!(self.backend, simd => {
+                for cell_row in 0..row_count {
+                    let (row, row_base) = (cell_row * h, cell_row * columns);
+                    let (row_cells, row_cands) = (&self.cells[row_base..row_base + row_len], &self.candidates[row_base..row_base + row_len]);
+                    for (cell_col, (&cell, &cand)) in row_cells.iter().zip(row_cands).enumerate() {
+                        let (col, p) = (cell_col * w, unscaled_cell_placements(simd, &prediction, cell, cand, [cell_col * w, row, w, h], sub));
+                        if !program.push([row, col], p) {
+                            run(program, &mut outputs, pred, intermediate)?;
+                            program.push([row, col], p);
+                        }
+                    }
+                }
+                Ok::<(), crate::DecodeError>(())
+            })?;
+            return run(program, &mut outputs, pred, intermediate);
+        }
         let origin = [prediction.plane_x, prediction.plane_y].map(|v| (v as i32) << 4);
         let mut bounds = prediction.scalings.map(|s| [0, 0, s.last_x, s.last_y]);
-        let (runs, luma, columns) = (RUNS && self.fullpel_runs, views[1].is_none(), self.columns);
-        let row_len = block_w >> w.trailing_zeros();
-        for cell_row in 0..block_h >> h.trailing_zeros() {
+        for cell_row in 0..row_count {
             let row = cell_row * h;
             let mut merged = [0, u64::from(RUNS && luma).wrapping_neg()];
             if runs {
@@ -617,17 +635,9 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                 merged = [merged[0] | found[0], merged[1] | found[1]];
             }
             let row_base = cell_row * columns;
-            let row_cells = self.cells.get(row_base..row_base + row_len).ok_or(
-                ReconError::ArithmeticOverflow {
-                    context: "motion-grid cell lookup",
-                },
-            )?;
-            let row_candidates = if TIP {
-                self.candidates.get(row_base..row_base + row_len).ok_or(
-                    ReconError::ArithmeticOverflow {
-                        context: "motion-grid candidate lookup",
-                    },
-                )?
+            let row_cells = &self.cells[row_base..row_base + row_len];
+            let row_cands = if TIP {
+                &self.candidates[row_base..row_base + row_len]
             } else {
                 &[]
             };
@@ -655,10 +665,10 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                     continue;
                 }
                 let placements = if TIP {
-                    let Some(&cand) = row_candidates.get(cell_col) else {
-                        return Err(DecodeHeaderStateError::InvalidBlockGeometry.into());
-                    };
-                    place(cell, cand, [col, row, w, h])
+                    splot_core::with_simd!(
+                        self.backend,
+                        simd => unscaled_cell_placements(simd, &prediction, cell, row_cands[cell_col], [col, row, w, h], sub)
+                    )
                 } else {
                     let at = [
                         origin[0] + ((col as i32) << 4),
@@ -741,15 +751,6 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                     context: "motion-grid cell lookup",
                 },
             )?;
-            let row_candidates = if tip {
-                self.candidates.get(row_base..row_base + row_len).ok_or(
-                    ReconError::ArithmeticOverflow {
-                        context: "motion-grid candidate lookup",
-                    },
-                )?
-            } else {
-                &[]
-            };
             for (cell_col, &cell) in row_cells.iter().enumerate() {
                 let col = cell_col * w;
                 if col >= visible[0] {
@@ -769,12 +770,9 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
                     );
                 }
                 let placements = if tip {
-                    let Some(&cand) = row_candidates.get(cell_col) else {
-                        return Err(DecodeHeaderStateError::InvalidBlockGeometry.into());
-                    };
                     let unit = [col, row, w, h];
                     splot_core::with_simd!(self.backend, simd => {
-                        unscaled_cell_placements(simd, &prediction, cell, cand, unit, sub)
+                        unscaled_cell_placements(simd, &prediction, cell, self.candidates[row_base + cell_col], unit, sub)
                     })
                 } else {
                     let at = [

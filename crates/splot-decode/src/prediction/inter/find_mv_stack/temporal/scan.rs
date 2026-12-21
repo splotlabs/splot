@@ -90,11 +90,13 @@ impl<S: Simd> TargetTables<S> {
 
     fn folded(&self, halves: [u8x16<S>; 2], refs: u8x16<S>) -> Lanes<S> {
         let [low, high] = halves.map(|half| half.swizzle_dyn_precise(refs));
-        widen_i16(
-            self.simd,
-            low.zip_low(high).bitcast(),
-            low.zip_high(high).bitcast(),
-        )
+        let widen = |b: u8x16<S>| {
+            self.simd
+                .widen_i16x16(self.simd.combine_i16x8(b.bitcast(), b.bitcast()))
+                .0
+        };
+        self.simd
+            .combine_i32x8(widen(low.zip_low(high)), widen(low.zip_high(high)))
     }
 }
 
@@ -583,6 +585,11 @@ fn chunk_lanes<S: Simd, const TRACKED: bool>(
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn deinterleave_span<S: Simd>(simd: S, span: &[u8], step: usize) -> Option<[u8x16<S>; 3]> {
+    #[cfg(target_arch = "aarch64")]
+    if let Some(neon) = simd.level().as_neon() {
+        return neon_deinterleave(neon, span, step)
+            .map(|rows| rows.map(|r| u8x16::load_array(simd, r)));
+    }
     splot_core::in_scope!(simd, {
         if step == 1 {
             let span: &[u8; 112] = span.first_chunk()?;
@@ -610,6 +617,30 @@ fn deinterleave_span<S: Simd>(simd: S, span: &[u8], step: usize) -> Option<[u8x1
             ))
         }
     })
+}
+
+#[cfg(target_arch = "aarch64")]
+fearless_simd::kernel! {
+    #[inline(always)]
+    fn neon_deinterleave(t: Neon, span: &[u8], step: usize) -> Option<[[u8; 16]; 3]> {
+        use core::arch::aarch64::*;
+        const I1: [u8; 16] = [0, 6, 12, 18, 24, 30, 36, 42, 1, 7, 13, 19, 25, 31, 37, 43];
+        const I2: [u8; 16] = [2, 8, 14, 20, 26, 32, 38, 44, 0, 0, 0, 0, 0, 0, 0, 0];
+        const S2: [u8; 16] = [0, 12, 24, 36, 1, 13, 25, 37, 2, 14, 26, 38, 3, 15, 27, 39];
+        let tbl3 = |src: &[u8; 48], idx| { let c = src.as_chunks::<16>().0; let b = [0, 1, 2].map(|i| u8x16::load_array_ref(t, &c[i]).into()); vqtbl3q_u8(uint8x16x3_t(b[0], b[1], b[2]), idx) };
+        let arr = |v| u8x16::simd_from(t, v).to_array();
+        if step == 1 {
+            let s = span.first_chunk::<96>()?.as_chunks::<48>().0;
+            let [i1, i2] = [I1, I2].map(|i| u8x16::load_array(t, i).into());
+            let (l0, h0, l2, h2) = (tbl3(&s[0], i1), tbl3(&s[1], i1), tbl3(&s[0], i2), tbl3(&s[1], i2));
+            return Some([vcombine_u8(vget_low_u8(l0), vget_low_u8(h0)), vcombine_u8(vget_high_u8(l0), vget_high_u8(h0)), vcombine_u8(vget_low_u8(l2), vget_low_u8(h2))].map(arr));
+        }
+        let s = span.first_chunk::<192>()?.as_chunks::<48>().0;
+        let idx = u8x16::load_array(t, S2).into();
+        let c = [0, 1, 2, 3].map(|k| vreinterpretq_u32_u8(tbl3(&s[k], idx)));
+        let (f0, f1, h0, h1) = (vreinterpretq_u64_u32(vzip1q_u32(c[0], c[1])), vreinterpretq_u64_u32(vzip1q_u32(c[2], c[3])), vreinterpretq_u64_u32(vzip2q_u32(c[0], c[1])), vreinterpretq_u64_u32(vzip2q_u32(c[2], c[3])));
+        Some([vzip1q_u64(f0, f1), vzip2q_u64(f0, f1), vzip1q_u64(h0, h1)].map(|v| arr(vreinterpretq_u8_u64(v))))
+    }
 }
 
 #[inline]
@@ -640,10 +671,6 @@ fn widen_i8<S: Simd>(simd: S, bytes: u8x16<S>) -> Lanes<S> {
     let bytes = bytes.bitcast();
     let words = simd.widen_i8x32(simd.combine_i8x16(bytes, bytes)).0;
     let (low, high) = simd.split_i16x16(words);
-    widen_i16(simd, low, high)
-}
-
-fn widen_i16<S: Simd>(simd: S, low: i16x8<S>, high: i16x8<S>) -> Lanes<S> {
     let widen = |half: i16x8<S>| simd.widen_i16x16(simd.combine_i16x8(half, half)).0;
     simd.combine_i32x8(widen(low), widen(high))
 }

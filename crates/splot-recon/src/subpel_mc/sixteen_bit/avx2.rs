@@ -12,7 +12,10 @@ pub(super) use cells::{compound_cell, compound_windows, program};
 pub(super) mod cells;
 use core::arch::x86_64::*;
 use core::cell::Cell;
-use fearless_simd::{Avx2, Simd, SimdBase, SimdFrom, i32x4, i32x8, u8x32, u16x8, u16x16};
+use fearless_simd::{
+    Avx2, Simd, SimdBase, SimdCombine, SimdFrom, SimdNarrow, SimdSplit, SimdWiden, i16x8, i16x16,
+    i32x4, i32x8, u8x32, u16x8, u16x16,
+};
 
 pub(super) fn predict(t: Avx2, block: &Block<'_, u16>, sink: &mut Sink<'_>) {
     predict_lanes(t, block, sink);
@@ -48,47 +51,26 @@ macro_rules! specialize_pairs {
     };
 }
 
-fearless_simd::kernel!(
+fearless_simd::kernel! {
     #[inline]
     fn predict_lanes(t: Avx2, block: &Block<'_, u16>, sink: &mut Sink<'_>) {
         let w = block.w;
         match sink {
-            Sink::PutWide {
-                output,
-                stride,
-                max,
-            } => {
-                let stride = *stride;
-                shapes(t, block, &mut Put { output, stride }, *max);
-            }
-            Sink::Prep { output, stride } => {
-                let stride = *stride;
-                shapes(t, block, &mut Prep { output, stride }, 0);
-            }
-            Sink::AverageWide {
-                pred0,
-                forward,
-                output,
-                stride,
-                max,
-            } => {
+            Sink::PutWide { output, stride, max } => { let stride = *stride; shapes(t, block, &mut Put { output, stride }, *max); }
+            Sink::Prep { output, stride } => { let stride = *stride; shapes(t, block, &mut Prep { output, stride }, 0); }
+            Sink::PrepNarrow { output, stride } => { let stride = *stride; shapes(t, block, &mut Prep { output, stride }, 0); }
+            Sink::AverageWide { pred0, forward, output, stride, max } => {
                 let (forward, stride) = (*forward, *stride);
-                let out = &mut Average {
-                    pred0,
-                    w,
-                    forward,
-                    output,
-                    stride,
-                };
-                shapes(t, block, out, *max);
+                shapes(t, block, &mut Average { pred0, w, forward, output, stride }, *max);
             }
-            Sink::Put { .. }
-            | Sink::Average { .. }
-            | Sink::PrepNarrow { .. }
-            | Sink::AverageNarrow { .. } => {}
+            Sink::AverageWideNarrow { pred0, forward, output, stride, max } => {
+                let (forward, stride) = (*forward, *stride);
+                shapes(t, block, &mut Average { pred0, w, forward, output, stride }, *max);
+            }
+            Sink::Put { .. } | Sink::Average { .. } | Sink::AverageNarrow { .. } => {}
         }
     }
-);
+}
 
 #[inline]
 #[target_feature(enable = "avx2")]
@@ -131,12 +113,17 @@ fn shapes<O: WordOut>(t: Avx2, block: &Block<'_, u16>, out: &mut O, max: u16) {
 }
 
 trait WordOut: Out {
+    const NARROW16: bool = false;
     fn first(t: Avx2, _: &Self::Row<'_>, _: Option<&Self::Row<'_>>) -> __m256i {
         i32x8::splat(t, 0).into()
+    }
+    fn first16(t: Avx2, _: &Self::Row<'_>) -> __m256i {
+        i16x16::splat(t, 0).into()
     }
     fn words(_: Avx2, _: Self::Row<'_>, _: Option<Self::Row<'_>>, _: __m128i) {}
     fn sums(_: Avx2, _: Self::Row<'_>, _: Option<Self::Row<'_>>, _: __m256i) {}
     fn words16(_: Avx2, _: Self::Row<'_>, _: __m256i) {}
+    fn sums16(_: Avx2, _: Self::Row<'_>, _: __m256i) {}
 }
 
 #[inline(always)]
@@ -145,6 +132,7 @@ pub(super) fn store_u16(t: Avx2, a: &mut [u16], b: Option<&mut [u16]>, values: _
 }
 
 impl WordOut for Put<'_, u16> {
+    const NARROW16: bool = true;
     #[inline(always)]
     fn words(t: Avx2, a: &mut [u16], b: Option<&mut [u16]>, values: __m128i) {
         store_u16(t, a, b, values);
@@ -161,6 +149,70 @@ impl WordOut for Prep<'_, i32> {
     #[inline(always)]
     fn sums(t: Avx2, a: &mut [i32], b: Option<&mut [i32]>, sums: __m256i) {
         super::super::rows::store_8(a, b, i32x8::<Avx2>::simd_from(t, sums).to_array());
+    }
+}
+
+impl WordOut for Prep<'_, i16> {
+    const NARROW16: bool = true;
+    #[inline(always)]
+    fn sums(t: Avx2, a: &mut [i16], b: Option<&mut [i16]>, sums: __m256i) {
+        let biased =
+            i32x8::<Avx2>::simd_from(t, sums) - i32x8::splat(t, super::super::COMPOUND_BIAS_10BIT);
+        let (lo, hi) = biased.split();
+        let values = lo.narrow(hi);
+        if let Some(b) = b {
+            super::super::rows::store_pair(a, b, values.to_array());
+        } else if let Some(slot) = a.first_chunk_mut::<8>() {
+            values.store_array(slot);
+        }
+    }
+    #[inline(always)]
+    fn sums16(t: Avx2, row: &mut [i16], sums: __m256i) {
+        if let Some(slot) = row.first_chunk_mut::<16>() {
+            i16x16::<Avx2>::simd_from(t, sums).store_array(slot);
+        }
+    }
+}
+
+impl WordOut for Average<'_, i16, u16> {
+    const NARROW16: bool = true;
+    #[inline(always)]
+    fn first(t: Avx2, (a, _): &(&[i16], &mut [u16]), b: Option<&(&[i16], &mut [u16])>) -> __m256i {
+        let bias = i32x8::splat(t, super::super::COMPOUND_BIAS_10BIT);
+        let half = |lanes: Option<&[i16; 4]>| lanes.copied().unwrap_or([0; 4]);
+        let v = match b {
+            Some((b, _)) => {
+                let ([a0, a1, a2, a3], [b0, b1, b2, b3]) =
+                    (half(a.first_chunk()), half(b.first_chunk()));
+                i16x8::load_array(t, [a0, a1, a2, a3, b0, b1, b2, b3])
+            }
+            None => a
+                .first_chunk::<8>()
+                .map_or(i16x8::splat(t, 0), |l| i16x8::load_array_ref(t, l)),
+        };
+        let (lo, hi) = v.widen();
+        (lo.combine(hi) + bias).into()
+    }
+    #[inline(always)]
+    fn first16(t: Avx2, (a, _): &(&[i16], &mut [u16])) -> __m256i {
+        a.first_chunk::<16>()
+            .map_or(i16x16::splat(t, 0), |l| i16x16::load_array_ref(t, l))
+            .into()
+    }
+    #[inline(always)]
+    fn words(
+        t: Avx2,
+        (_, a): (&[i16], &mut [u16]),
+        b: Option<(&[i16], &mut [u16])>,
+        values: __m128i,
+    ) {
+        store_u16(t, a, b.map(|(_, b)| b), values);
+    }
+    #[inline(always)]
+    fn words16(t: Avx2, (_, row): (&[i16], &mut [u16]), values: __m256i) {
+        if let Some(slot) = row.first_chunk_mut::<16>() {
+            u16x16::<Avx2>::simd_from(t, values).store_array(slot);
+        }
     }
 }
 
@@ -195,6 +247,69 @@ impl WordOut for Average<'_, i32, u16> {
 #[target_feature(enable = "avx2")]
 fn round<const S: i32>(x: __m256i) -> __m256i {
     _mm256_srai_epi32::<S>(_mm256_add_epi32(x, _mm256_set1_epi32(1 << S >> 1)))
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn round_bias<const S: i32>(x: __m256i) -> __m256i {
+    let off = (1 << S >> 1) - (super::super::COMPOUND_BIAS_10BIT << S);
+    _mm256_srai_epi32::<S>(_mm256_add_epi32(x, _mm256_set1_epi32(off)))
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn emit16<O: WordOut, const PUT_OFF: i32, const PUT_S: i32, const PREP_S: i32>(
+    t: Avx2,
+    (max, avg_wts): (__m256i, __m256i),
+    row: O::Row<'_>,
+    lo32: __m256i,
+    hi32: __m256i,
+) {
+    if O::PUT {
+        let put = |x: __m256i| {
+            _mm256_srai_epi32::<PUT_S>(_mm256_add_epi32(x, _mm256_set1_epi32(PUT_OFF)))
+        };
+        O::words16(
+            t,
+            row,
+            _mm256_min_epu16(_mm256_packus_epi32(put(lo32), put(hi32)), max),
+        );
+        return;
+    }
+    let p1 = _mm256_packs_epi32(round_bias::<PREP_S>(lo32), round_bias::<PREP_S>(hi32));
+    if O::AVERAGE {
+        let p0 = O::first16(t, &row);
+        O::words16(t, row, blend_pair16(p0, p1, avg_wts, max));
+    } else {
+        O::sums16(t, row, p1);
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn blend_pair16(p0: __m256i, p1: __m256i, avg_wts: __m256i, max: __m256i) -> __m256i {
+    let bias = _mm256_set1_epi32((super::super::COMPOUND_BIAS_10BIT << 4) + 128);
+    let blend =
+        |pair| _mm256_srai_epi32::<8>(_mm256_add_epi32(_mm256_madd_epi16(pair, avg_wts), bias));
+    let (lo, hi) = (
+        blend(_mm256_unpacklo_epi16(p0, p1)),
+        blend(_mm256_unpackhi_epi16(p0, p1)),
+    );
+    _mm256_min_epu16(_mm256_packus_epi32(lo, hi), max)
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn narrow_weights<O: WordOut>(out: &O) -> Option<__m256i> {
+    if !O::NARROW16 {
+        return None;
+    }
+    if !O::AVERAGE {
+        return Some(_mm256_setzero_si256());
+    }
+    let f = out.forward();
+    let b = i16::try_from(16 - f).ok()?;
+    Some(_mm256_set1_epi32((f & 0xFFFF) | (i32::from(b) << 16)))
 }
 
 #[inline]
@@ -280,7 +395,7 @@ fn row_sums<const P: usize>(t: Avx2, row: &[u16], weights: &[__m256i; 4]) -> Opt
 
 #[inline]
 #[target_feature(enable = "avx2")]
-fn sums_of<const P: usize>(
+pub(super) fn sums_of<const P: usize>(
     (at0, at1, at8): (__m128i, __m128i, __m128i),
     weights: &[__m256i; 4],
 ) -> __m256i {
@@ -292,6 +407,41 @@ fn sums_of<const P: usize>(
         2 => _mm256_alignr_epi8::<8>(high, low),
         _ => _mm256_alignr_epi8::<12>(high, low),
     })
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn row_sums16<const P: usize>(
+    t: Avx2,
+    row: &[u16],
+    weights: &[__m256i; 4],
+) -> Option<(__m256i, __m256i)> {
+    let (a0, a8) = (load8(t, row, 0)?, load8(t, row, 8)?);
+    let v0 = _mm256_set_m128i(a8, a0);
+    if P == 1 {
+        let v1 = _mm256_set_m128i(load8(t, row, 9)?, load8(t, row, 1)?);
+        return Some((
+            _mm256_madd_epi16(_mm256_unpacklo_epi16(v0, v1), weights[0]),
+            _mm256_madd_epi16(_mm256_unpackhi_epi16(v0, v1), weights[0]),
+        ));
+    }
+    let row = row.first_chunk::<24>()?;
+    let a16 = load8(t, row, 16)?;
+    let v8 = _mm256_set_m128i(a16, a8);
+    let v1 = _mm256_alignr_epi8::<2>(v8, v0);
+    let v9 = _mm256_set_m128i(_mm_srli_si128::<2>(a16), _mm_alignr_epi8::<2>(a16, a8));
+    let slide = |lo: __m256i, hi: __m256i, p: usize| match p {
+        0 => lo,
+        1 => _mm256_alignr_epi8::<4>(hi, lo),
+        2 => _mm256_alignr_epi8::<8>(hi, lo),
+        _ => _mm256_alignr_epi8::<12>(hi, lo),
+    };
+    let even = madds!(P, weights, |p| slide(v0, v8, p));
+    let odd = madds!(P, weights, |p| slide(v1, v9, p));
+    Some((
+        _mm256_unpacklo_epi32(even, odd),
+        _mm256_unpackhi_epi32(even, odd),
+    ))
 }
 
 const WORD_PAIRS: [[u8; 32]; 2] = {
@@ -397,8 +547,23 @@ fn pairs_pair<const V: usize>(ring: &[__m256i; 4], next: __m256i, p: usize) -> _
 
 #[inline]
 #[target_feature(enable = "avx2")]
-fn interleave(x: __m256i) -> __m256i {
+pub(super) fn interleave(x: __m256i) -> __m256i {
     _mm256_permutevar8x32_epi32(x, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7))
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn ring_tap16<const V: usize>(
+    phase: usize,
+    ring: &[__m256i; 8],
+    next: __m256i,
+    k: usize,
+) -> __m256i {
+    if k + 1 < 2 * V {
+        ring[(phase + k) % (2 * V)]
+    } else {
+        next
+    }
 }
 
 pub(super) fn eighths(taps: &Taps) -> Option<(i16, i16)> {
@@ -465,8 +630,31 @@ fn bilinear<O: WordOut, const H: bool, const V: usize>(
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 fn copy<O: WordOut>(t: Avx2, block: &Block<'_, u16>, out: &mut O, max: u16) {
-    let clip = clip(out, max);
     let zero = _mm256_setzero_si256();
+    if block.w >= 16
+        && block.stride >= 16
+        && let Some(avg_wts) = narrow_weights(out)
+    {
+        let max256 = _mm256_set1_epi16(max as i16);
+        let bias = _mm256_set1_epi16(super::super::COMPOUND_BIAS_10BIT as i16);
+        let line = |row: &[u16]| Some(u16x16::load_array_ref(t, row.first_chunk::<16>()?).into());
+        let emit = |row: O::Row<'_>, v: __m256i| {
+            if O::PUT {
+                O::words16(t, row, _mm256_min_epu16(v, max256));
+                return;
+            }
+            let p1 = _mm256_sub_epi16(_mm256_slli_epi16::<4>(v), bias);
+            if O::AVERAGE {
+                let p0 = O::first16(t, &row);
+                O::words16(t, row, blend_pair16(p0, p1, avg_wts, max256));
+            } else {
+                O::sums16(t, row, p1);
+            }
+        };
+        rows::strips::<u16, _, _, O, 0>(block, out, (16, 16), zero, line, |_, _, next| next, emit);
+        return;
+    }
+    let clip = clip(out, max);
     if block.w == 4 {
         let emit = |a: O::Row<'_>, b: O::Row<'_>, x: __m256i| {
             store::<O>(t, clip, (a, Some(b)), x, _mm256_slli_epi32::<4>(x));
@@ -491,8 +679,32 @@ fn horizontal<const W: usize, const P: usize, O: WordOut>(
     out: &mut O,
     max: u16,
 ) {
-    let (weights, clip) = (weights(taps), clip(out, max));
+    let weights = weights(taps);
     let zero = _mm256_setzero_si256();
+    let reach16 = if P == 1 { 17 } else { 24 };
+    if max <= 1023
+        && W >= 8
+        && block.w >= 16
+        && block.stride >= reach16
+        && let Some(avg_wts) = narrow_weights(out)
+    {
+        let cfg = (_mm256_set1_epi16(max as i16), avg_wts);
+        let line = |row: &[u16]| row_sums16::<P>(t, row, &weights);
+        let emit = |r: O::Row<'_>, (lo, hi): (__m256i, __m256i)| {
+            emit16::<O, 68, 7, 3>(t, cfg, r, lo, hi);
+        };
+        rows::strips::<u16, _, _, O, 0>(
+            block,
+            out,
+            (16, reach16),
+            (zero, zero),
+            line,
+            |_, _, next| next,
+            emit,
+        );
+        return;
+    }
+    let clip = clip(out, max);
     let put = |x: __m256i| _mm256_srai_epi32::<7>(_mm256_add_epi32(x, _mm256_set1_epi32(68)));
     if W == 4 {
         let line = |a: &[u16], b: &[u16]| pair_sums::<P>(t, (a, b), &weights);
@@ -521,8 +733,35 @@ fn vertical<const W: usize, const P: usize, O: WordOut>(
     out: &mut O,
     max: u16,
 ) {
-    let (weights, clip) = (weights(taps), clip(out, max));
+    let weights = weights(taps);
     let zero = _mm256_setzero_si256();
+    if W >= 8
+        && block.w >= 16
+        && block.stride >= 16
+        && let Some(avg_wts) = narrow_weights(out)
+    {
+        let cfg = (_mm256_set1_epi16(max as i16), avg_wts);
+        let line = |row: &[u16]| Some(u16x16::load_array_ref(t, row.first_chunk::<16>()?).into());
+        let vertical = |phase, ring: &[__m256i; 8], next| {
+            let tap = |k: usize| ring_tap16::<P>(phase, ring, next, k);
+            (
+                madds!(P, &weights, |p| _mm256_unpacklo_epi16(
+                    tap(2 * p),
+                    tap(2 * p + 1)
+                )),
+                madds!(P, &weights, |p| _mm256_unpackhi_epi16(
+                    tap(2 * p),
+                    tap(2 * p + 1)
+                )),
+            )
+        };
+        let emit = |r: O::Row<'_>, (lo, hi): (__m256i, __m256i)| {
+            emit16::<O, 64, 7, 3>(t, cfg, r, lo, hi);
+        };
+        rows::strips::<u16, _, _, O, P>(block, out, (16, 16), zero, line, vertical, emit);
+        return;
+    }
+    let clip = clip(out, max);
     let last = Cell::new(zero);
     if W == 4 {
         let line = |a: &[u16], b: &[u16]| pair_line(&last, widen4(t, a, b));
@@ -553,8 +792,40 @@ fn two_pass<const W: usize, const H: usize, const V: usize, O: WordOut>(
     out: &mut O,
     max: u16,
 ) {
-    let (h_weights, v_weights, clip) = (weights(h_taps), weights(v_taps), clip(out, max));
+    let (h_weights, v_weights) = (weights(h_taps), weights(v_taps));
     let zero = _mm256_setzero_si256();
+    let reach16 = if H == 1 { 17 } else { 24 };
+    if max <= 1023
+        && W >= 8
+        && block.w >= 16
+        && block.stride >= reach16
+        && let Some(avg_wts) = narrow_weights(out)
+    {
+        let cfg = (_mm256_set1_epi16(max as i16), avg_wts);
+        let line = |row: &[u16]| {
+            let (lo, hi) = row_sums16::<H>(t, row, &h_weights)?;
+            Some(_mm256_packs_epi32(round::<3>(lo), round::<3>(hi)))
+        };
+        let vertical = |phase, ring: &[__m256i; 8], next| {
+            let tap = |k: usize| ring_tap16::<V>(phase, ring, next, k);
+            (
+                madds!(V, &v_weights, |p| _mm256_unpacklo_epi16(
+                    tap(2 * p),
+                    tap(2 * p + 1)
+                )),
+                madds!(V, &v_weights, |p| _mm256_unpackhi_epi16(
+                    tap(2 * p),
+                    tap(2 * p + 1)
+                )),
+            )
+        };
+        let emit = |r: O::Row<'_>, (lo, hi): (__m256i, __m256i)| {
+            emit16::<O, 1024, 11, 7>(t, cfg, r, lo, hi);
+        };
+        rows::strips::<u16, _, _, O, V>(block, out, (16, reach16), zero, line, vertical, emit);
+        return;
+    }
+    let clip = clip(out, max);
     let last = Cell::new(zero);
     if W == 4 {
         let line = |a: &[u16], b: &[u16]| {

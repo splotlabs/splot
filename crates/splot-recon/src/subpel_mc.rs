@@ -65,6 +65,8 @@ const SUBPEL_MASK: i32 = (1 << SUBPEL_BITS) - 1;
 const INTER_ROUND0: u32 = 3;
 const INTER_ROUND1_NON_COMPOUND: u32 = 11;
 const INTER_ROUND1_COMPOUND: u32 = 7;
+/// Bias subtracted from 10-bit compound intermediate predictors (`-(512 << INTER_ROUND1_COMPOUND)`) so all § 7.13.3.18 outputs fit in `i16`.
+pub const COMPOUND_BIAS_10BIT: i32 = 8192;
 const EIGHTTAP: u8 = 0;
 const EIGHTTAP_SMOOTH: u8 = 1;
 const EIGHTTAP_SHARP: u8 = 2;
@@ -323,7 +325,7 @@ pub fn subpel_predict_block_compound_intermediate_into_with_kernels<
     Ok(())
 }
 
-/// A § 7.13.3.18 compound predictor sample: `i32` at every bit depth, or `i16` for eight-bit references, whose predictors span `-5132..=9212`.
+/// A § 7.13.3.18 compound predictor sample: `i32` at every bit depth, or `i16` for eight-bit (`-5132..=9212`) and `-8192`-biased ten-bit (`-28780..=28764`) references.
 pub trait CompoundPredictor: Copy + sealed::Sealed {
     /// `Ok` of `i32` storage, `Err` of `i16` storage.
     #[doc(hidden)]
@@ -361,7 +363,9 @@ fn narrow_admitted<T: ReconSample>(
     reference: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
 ) -> Result<()> {
-    if params.bit_depth == BitDepth::Eight && reference.as_u8().is_some() {
+    if (params.bit_depth == BitDepth::Eight && reference.as_u8().is_some())
+        || (params.bit_depth == BitDepth::Ten && reference.as_u16().is_some())
+    {
         return Ok(());
     }
     Err(ReconError::SampleTypeUnsupportedBitDepth {
@@ -459,18 +463,24 @@ pub fn subpel_predict_block_compound_average_strided_into_with_kernels<
             }
         }
     } else if let Some(output) = O::u16_slice_mut(output) {
-        let Ok(pred0) = P::slice(pred0) else {
-            return Err(ReconError::SampleTypeUnsupportedBitDepth {
-                sample_type: "i16",
-                bit_depth: params.bit_depth,
-            });
-        };
-        Sink::AverageWide {
-            pred0,
-            forward,
-            output,
-            stride: output_stride,
-            max: params.bit_depth.max_sample(),
+        match P::slice(pred0) {
+            Ok(pred0) => Sink::AverageWide {
+                pred0,
+                forward,
+                output,
+                stride: output_stride,
+                max: params.bit_depth.max_sample(),
+            },
+            Err(pred0) => {
+                narrow_admitted(reference, params)?;
+                Sink::AverageWideNarrow {
+                    pred0,
+                    forward,
+                    output,
+                    stride: output_stride,
+                    max: params.bit_depth.max_sample(),
+                }
+            }
         }
     } else {
         return Err(crate::error::bad_depth::<O>(params.bit_depth));
@@ -621,22 +631,22 @@ fn compound_windows_emulated<T: ReconSample, O: ReconSample>(
     output: &mut [O],
     output_stride: usize,
 ) -> bool {
-    if let [Some(first), Some(second)] = references.map(PlaneSlice::as_u8) {
+    if let [Some(a), Some(b)] = references.map(PlaneSlice::as_u8) {
         block::compound_emulated(
             backend,
             kernels,
-            [first, second],
+            [a, b],
             windows,
             bounds,
             clip,
             output,
             output_stride,
         )
-    } else if let [Some(first), Some(second)] = references.map(PlaneSlice::as_u16) {
+    } else if let [Some(a), Some(b)] = references.map(PlaneSlice::as_u16) {
         block::compound_emulated(
             backend,
             kernels,
-            [first, second],
+            [a, b],
             windows,
             bounds,
             clip,
@@ -741,7 +751,6 @@ fn validate_subpel_params(params: &SubpelPredictParams) -> Result<usize> {
         last_y,
         ..
     } = *params;
-
     if w == 0 || h == 0 {
         return Err(ReconError::ZeroDimension {
             field: if w == 0 {

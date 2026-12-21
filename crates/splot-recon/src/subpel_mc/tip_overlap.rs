@@ -107,29 +107,25 @@ pub(super) fn bilinear_12x12_block<S: Simd, T: ReconSample, const REUSE: bool>(
 }
 
 #[cfg(target_arch = "x86_64")]
-fearless_simd::kernel!(
+fearless_simd::kernel! {
     #[inline]
     fn byte_pair(avx2: Avx2, src: &[u8; 9], weights: i16) -> [u16; 8] {
-        use core::arch::x86_64::{
-            _mm_cvtsi64_si128, _mm_maddubs_epi16, _mm_set1_epi16, _mm_unpacklo_epi8,
-        };
+        use core::arch::x86_64::{_mm_cvtsi64_si128, _mm_maddubs_epi16, _mm_set1_epi16, _mm_unpacklo_epi8};
         let load = |bytes| _mm_cvtsi64_si128(i64::from_le_bytes(bytes));
-        let left = load(src.as_chunks::<8>().0[0]);
-        let right = load(src.as_rchunks::<8>().1[0]);
-        let pairs = _mm_unpacklo_epi8(left, right);
+        let pairs = _mm_unpacklo_epi8(load(src.as_chunks::<8>().0[0]), load(src.as_rchunks::<8>().1[0]));
         u16x8::<Avx2>::simd_from(avx2, _mm_maddubs_epi16(pairs, _mm_set1_epi16(weights))).to_array()
     }
-);
+}
 
 #[cfg(target_arch = "x86_64")]
-fearless_simd::kernel!(
+fearless_simd::kernel! {
     #[inline]
     fn round_q4(avx2: Avx2, sum: [u16; 8]) -> [u16; 8] {
         use core::arch::x86_64::{_mm_mulhrs_epi16, _mm_set1_epi16};
         let x = u16x8::load_array(avx2, sum).into();
         u16x8::<Avx2>::simd_from(avx2, _mm_mulhrs_epi16(x, _mm_set1_epi16(1 << 11))).to_array()
     }
-);
+}
 
 /// `Round2(top * (16 - v) + bottom * v, 8)` of two horizontal bilinear rows of `T` samples, in 16-bit lanes.
 #[expect(clippy::inline_always)]
@@ -198,32 +194,28 @@ pub(super) fn blend_word_rows<S: Simd>(top: u16x16<S>, bottom: u16x16<S>, v: u16
 }
 
 #[cfg(target_arch = "x86_64")]
-fearless_simd::kernel!(
+fearless_simd::kernel! {
     #[inline]
     fn avx2_blend_rows(avx2: Avx2, top: [u16; 16], bottom: [u16; 16], v: u16) -> [u16; 16] {
         use core::arch::x86_64::{_mm256_mulhi_epi16, _mm256_set1_epi16};
         let [top, bottom] = [top, bottom].map(|row| u16x16::load_array(avx2, row));
         let delta = bottom - top;
-        let scaled =
-            _mm256_mulhi_epi16((delta + delta).into(), _mm256_set1_epi16((v << 11) as i16));
+        let scaled = _mm256_mulhi_epi16((delta + delta).into(), _mm256_set1_epi16((v << 11) as i16));
         ((top + u16x16::simd_from(avx2, scaled) + 8) >> 4).to_array()
     }
-);
+}
 
 #[cfg(target_arch = "aarch64")]
-fearless_simd::kernel!(
+fearless_simd::kernel! {
     #[inline(always)]
     fn neon_blend_rows(neon: Neon, top: [u16; 8], bottom: [u16; 8], v: u16) -> [u16; 8] {
-        use core::arch::aarch64::{
-            vaddq_u16, vqdmulhq_n_s16, vreinterpretq_s16_u16, vreinterpretq_u16_s16, vrshrq_n_u16,
-            vsubq_u16,
-        };
+        use core::arch::aarch64::{vaddq_u16, vqdmulhq_n_s16, vreinterpretq_s16_u16, vreinterpretq_u16_s16, vrshrq_n_u16, vsubq_u16};
         let top = u16x8::load_array(neon, top).into();
         let delta = vreinterpretq_s16_u16(vsubq_u16(u16x8::load_array(neon, bottom).into(), top));
         let scaled = vreinterpretq_u16_s16(vqdmulhq_n_s16(delta, (v << 11) as i16));
         u16x8::<Neon>::simd_from(neon, vrshrq_n_u16::<4>(vaddq_u16(top, scaled))).to_array()
     }
-);
+}
 
 #[expect(clippy::inline_always)]
 #[inline(always)]

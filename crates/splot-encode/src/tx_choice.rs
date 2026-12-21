@@ -99,6 +99,11 @@ pub(crate) fn plan_luma_types<'a>(
         0 => count,
         keep => usize::from(keep).min(count),
     };
+    let keep = if trial && preset.full_trials == 0 && preset.tcq_type_trellis && keep > 2 {
+        2
+    } else {
+        keep
+    };
     let ist_sets = if inter {
         u8::from(preset.inter_ist && !trial)
     } else {
@@ -115,7 +120,8 @@ pub(crate) fn plan_luma_types<'a>(
         ist_sets,
         ist_probe,
         ist_rd,
-        scalar_types: (keep > 1 || ist_sets > 0) && !preset.tcq_type_trellis,
+        scalar_types: (keep > 1 || ist_sets > 0)
+            && (!preset.tcq_type_trellis || (trial && preset.full_trials == 0 && count > 2)),
         eob_skip: preset.tx_eob_skip,
     }
 }

@@ -8,18 +8,23 @@ use crate::prediction::inter::mv_scaling::derive_plane_scaling;
 
 const SIDES: [usize; 6] = [8, 16, 32, 64, 128, 256];
 const SUBSAMPLINGS: [(u32, u32); 3] = [(0, 0), (1, 0), (1, 1)];
-const DEPTHS: [Depth; 3] = [Depth::Narrow, Depth::WideEight, Depth::WideTen];
+const DEPTHS: [Depth; 4] = [
+    Depth::Narrow,
+    Depth::NarrowTen,
+    Depth::WideEight,
+    Depth::WideTen,
+];
 
 macro_rules! helpers { ($($item:item)*) => { $($item)* }; }
 macro_rules! test_fns { ($(fn $n:ident() $b:block)*) => { $(#[test] fn $n() $b)* }; }
 
 helpers! {
     #[derive(Clone, Copy, Debug)]
-    enum Depth { Narrow, WideEight, WideTen }
-    impl Depth { fn bit_depth(self) -> BitDepth { if matches!(self, Self::WideTen) { BitDepth::Ten } else { BitDepth::Eight } } }
+    enum Depth { Narrow, NarrowTen, WideEight, WideTen }
+    impl Depth { fn bit_depth(self) -> BitDepth { if matches!(self, Self::NarrowTen | Self::WideTen) { BitDepth::Ten } else { BitDepth::Eight } } }
 
     fn predictors(len: usize, seed: u32, depth: Depth) -> [Vec<i32>; 2] {
-        let (low, high) = if matches!(depth, Depth::WideTen) { (-20588, 36956) } else { (-5132, 9212) };
+        let (low, high) = if matches!(depth, Depth::NarrowTen | Depth::WideTen) { (-20588, 36956) } else { (-5132, 9212) };
         let mut state = seed.wrapping_mul(2_654_435_761) | 1;
         let mut next = move || { state ^= state << 13; state ^= state >> 17; state ^= state << 5; state };
         let span = |v: u32| low + (v % (high - low + 1) as u32) as i32;
@@ -58,17 +63,23 @@ helpers! {
             Depth::Narrow => {
                 let n = preds.each_ref().map(|p| p.iter().map(|&v| v as i16).collect::<Vec<_>>());
                 let mut out = vec![0u8; len];
-                blend_mask_u8_with(b, &mut out, stride, [&n[0], &n[1]], mask, (w, h));
+                splot_recon::blend_mask_u8_with(b, &mut out, stride, [&n[0], &n[1]], mask, (w, h));
                 out.into_iter().map(u16::from).collect()
+            }
+            Depth::NarrowTen => {
+                let n = preds.each_ref().map(|p| p.iter().map(|&v| (v - splot_recon::COMPOUND_BIAS_10BIT) as i16).collect::<Vec<_>>());
+                let mut out = vec![0u16; len];
+                splot_recon::blend_mask_strided_i16_with(b, &mut out, stride, [&n[0], &n[1]], (mask, w), (w, h), BitDepth::Ten);
+                out
             }
             Depth::WideEight => {
                 let mut out = vec![0u8; len];
-                blend_mask_wide_with(b, &mut out, stride, refs, mask, (w, h), BitDepth::Eight);
+                splot_recon::blend_mask_wide_with(b, &mut out, stride, refs, mask, (w, h), BitDepth::Eight);
                 out.into_iter().map(u16::from).collect()
             }
             Depth::WideTen => {
                 let mut out = vec![0u16; len];
-                blend_mask_wide_with(b, &mut out, stride, refs, mask, (w, h), BitDepth::Ten);
+                splot_recon::blend_mask_wide_with(b, &mut out, stride, refs, mask, (w, h), BitDepth::Ten);
                 out
             }
         })
@@ -80,8 +91,14 @@ helpers! {
             Depth::Narrow => {
                 let n = preds.each_ref().map(|p| p.iter().map(|&v| v as i16).collect::<Vec<_>>());
                 let mut out = vec![0u8; len];
-                blend_diff_weighted_u8_with(b, &mut out, stride, [&n[0], &n[1]], (w, h), inverse, Some(chroma));
+                splot_recon::blend_diff_weighted_i16_with(b, &mut out, stride, [&n[0], &n[1]], (w, h), (inverse, BitDepth::Eight), Some(chroma));
                 out.into_iter().map(u16::from).collect()
+            }
+            Depth::NarrowTen => {
+                let n = preds.each_ref().map(|p| p.iter().map(|&v| (v - splot_recon::COMPOUND_BIAS_10BIT) as i16).collect::<Vec<_>>());
+                let mut out = vec![0u16; len];
+                splot_recon::blend_diff_weighted_i16_with(b, &mut out, stride, [&n[0], &n[1]], (w, h), (inverse, BitDepth::Ten), Some(chroma));
+                out
             }
             Depth::WideEight => {
                 let mut out = vec![0u8; len];
@@ -131,7 +148,7 @@ test_fns! {
             for index in 0u8..68 {
                 for sign in [false, true] {
                     for sub @ (sx, sy) in SUBSAMPLINGS {
-                        let (depth, pw, ph) = (DEPTHS[usize::from(index) % 3], w >> sx, h >> sy);
+                        let (depth, pw, ph) = (DEPTHS[usize::from(index) % DEPTHS.len()], w >> sx, h >> sy);
                         let preds = predictors(pw * ph, seed as u32 * 131 + u32::from(index), depth);
                         let mut mask = vec![0u8; pw * ph];
                         crate::test_support::with_auto_backend!(b => wedge_mask_into_with(b, &mut mask, (pw, ph), (w, h), (usize::from(index), sign), sub)).unwrap();
@@ -149,7 +166,7 @@ test_fns! {
                 let py = py.min(fh - h / 2);
                 for (&mv0, &mv1) in mvs.iter().zip(mvs.iter().rev().cycle().skip(seed % 3)) {
                     seed += 1;
-                    let depth = DEPTHS[seed % 3];
+                    let depth = DEPTHS[seed % DEPTHS.len()];
                     let sc = |r, c| derive_plane_scaling(px as i32, py as i32, r, c, 0, 0, fw as i32, fh as i32, fw as i32, fh as i32);
                     let (scalings, preds) = ([sc(mv0, mv1), sc(mv1 / 3, mv0)], predictors(w * h, seed as u32, depth));
                     let blend = CompoundBlend::Average { implicit_mask: true, cwp_weight: CWP_EQUAL };

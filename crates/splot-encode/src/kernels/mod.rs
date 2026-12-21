@@ -15,7 +15,26 @@
 
 macro_rules! encode_simd {
     ($simd:ident => $body:expr) => {{
-        if let Some(__be) = crate::simd_backend() {
+        const STATIC_BASELINE: bool = {
+            #[cfg(target_arch = "x86_64")]
+            {
+                matches!(
+                    fearless_simd::Level::baseline(),
+                    fearless_simd::Level::Avx2(_) | fearless_simd::Level::Avx512(_)
+                )
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                matches!(fearless_simd::Level::baseline(), fearless_simd::Level::Neon(_))
+            }
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            {
+                false
+            }
+        };
+        if STATIC_BASELINE {
+            fearless_simd::dispatch!(fearless_simd::Level::baseline(), $simd => $body)
+        } else if let Some(__be) = crate::simd_backend() {
             splot_core::with_simd!(__be, $simd => $body)
         } else {
             fearless_simd::dispatch!(fearless_simd::Level::baseline(), $simd => $body)
@@ -24,6 +43,7 @@ macro_rules! encode_simd {
 }
 pub(crate) use encode_simd;
 
+pub(crate) mod bilinear;
 pub(crate) mod ccso;
 mod cctx;
 mod cfl;
@@ -770,6 +790,18 @@ define_encoder_kernels! {
         residual: &[i32],
         coeffs: &mut [i32],
     ) -> Result<(), KernelError> => (forward_transform::forward_scalar, forward_transform::forward_simd);
+
+    /// Quantizes `coeffs` into `levels` without computing dequantized values.
+    /// Returns the number of non-zero levels.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::BufferLength`] if `coeffs` and `levels` differ in
+    /// length.
+    fn quantize_levels(
+        quantizer: &Quantizer,
+        coeffs: &[i32],
+        levels: &mut [i32],
+    ) -> Result<usize, KernelError> => (quantize::quantize_levels_scalar, quantize::quantize_levels_simd);
 
     /// Quantizes `coeffs` into `levels` and writes the exact § 7.14.4
     /// reconstruction of each level into `dequant`. Index 0 uses the DC

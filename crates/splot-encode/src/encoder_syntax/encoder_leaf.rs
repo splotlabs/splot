@@ -49,7 +49,7 @@ use splot_decode::codec_shared::prediction::inter::block::{
 use splot_decode::codec_shared::prediction::inter::compound::CompoundMode;
 use splot_decode::codec_shared::prediction::inter::find_mv_stack::{
     ALL_CANDIDATES, BlockNeighbourContext, BlockPrecisionRecord, INTRABC_REF_FRAME, LeafRecord,
-    ModeContext, MotionMode, MvBlockContext, NON_INTER_FLAG_SYNTAX, NeighbourFlagSyntax,
+    ModeContext, MotionMode, MvBlockContext, MvStack, NON_INTER_FLAG_SYNTAX, NeighbourFlagSyntax,
     NeighbourGridMode, NeighbourMvGrid, OrderHintMvContext, RefMvBank, TIP_REF_FRAME,
     TemporalMotionBlock, TemporalMvContext, WarpParamBank, ZERO_NEIGHBOUR_MOTION_VALUES,
     block_neighbour_ctx, find_mode_ctx, find_mode_ctx_with_tip, ref_count_ctx,
@@ -432,7 +432,12 @@ pub(crate) struct EncoderInterTile {
     /// Cached resolution for `(r, c, b_size, motion)` from `resolve_mvs_with_refs`
     /// reused by the immediately following `predict_with_refs`.
     last_resolved: Option<LastResolvedInter>,
+    /// Cached single-ref § 7.12 MV stacks for `(mi_row, mi_col, bw4, bh4, ref_frame, tip, temporal_first)`
+    /// reused across `single_mvs` (e.g. ref 0 + ref 1) and `resolve_motion` until the grid mutates.
+    last_single_stack: [Option<(SingleStackKey, MvStack)>; 2],
 }
+
+type SingleStackKey = (usize, usize, usize, usize, i8, bool, bool);
 
 type LastResolvedInter = (
     (usize, usize, (usize, usize), EncoderMotion),
@@ -573,6 +578,7 @@ impl EncoderInterTile {
             refined: mc::RefinedUnits::default(),
             is_intra_frame: false,
             last_resolved: None,
+            last_single_stack: [None, None],
         };
         tile.compound_pairs = tile.derive_compound_pairs();
         Ok(tile)
@@ -600,6 +606,11 @@ impl EncoderInterTile {
     /// `NumTotalRefs`.
     pub(crate) fn num_total_refs(&self) -> usize {
         self.ref_frame_idx.len()
+    }
+
+    /// Reference slot index for `ref_frame`.
+    pub(crate) fn ref_slot(&self, ref_frame: usize) -> Option<u32> {
+        self.ref_frame_idx.get(ref_frame).copied()
     }
 
     /// Bitmask of active references that lie after the current frame.
@@ -636,7 +647,29 @@ impl EncoderInterTile {
 
     /// Enters the superblock row holding `row`, before any leaf of it is coded.
     pub(crate) fn enter_superblock(&mut self, row: usize) {
+        self.clear_single_stack();
         self.grid.enter_sb_row(row);
+    }
+
+    #[inline]
+    fn clear_single_stack(&mut self) {
+        self.last_single_stack = [None, None];
+    }
+
+    #[inline]
+    fn take_single_stack(&mut self, key: &SingleStackKey) -> Option<MvStack> {
+        for slot in &mut self.last_single_stack {
+            if slot.as_ref().is_some_and(|(k, _)| k == key) {
+                return slot.take().map(|(_, stack)| stack);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn store_single_stack(&mut self, key: SingleStackKey, stack: MvStack) {
+        let prev = self.last_single_stack[0].take();
+        self.last_single_stack = [Some((key, stack)), prev];
     }
 
     /// Resets neighbour grids, banks, and records for a reused wavefront row facade.
@@ -646,6 +679,8 @@ impl EncoderInterTile {
         cols: core::ops::Range<usize>,
         qindex: u32,
     ) -> core::result::Result<(), &'static str> {
+        self.last_resolved = None;
+        self.clear_single_stack();
         self.grid
             .reset_for_tile(
                 rows,
@@ -695,6 +730,8 @@ impl EncoderInterTile {
 
     /// Publishes an [`Self::edge`] of another tile state.
     pub(crate) fn import_edge(&mut self, edge: &GridEdge) {
+        self.last_resolved = None;
+        self.clear_single_stack();
         grid_import_edge(&mut self.grid, edge);
     }
 
@@ -713,6 +750,7 @@ impl EncoderInterTile {
     /// Puts a [`Self::checkpoint`] back.
     pub(crate) fn rollback(&mut self, checkpoint: &EncoderInterCheckpoint) {
         self.last_resolved = None;
+        self.clear_single_stack();
         grid_rollback(&mut self.grid, &checkpoint.grid);
         self.warp_bank.clone_from(&checkpoint.warp_bank);
         self.ref_mv_bank.clone_from(&checkpoint.ref_mv_bank);
@@ -793,6 +831,17 @@ impl EncoderInterTile {
         let block = self.block(frontier, (ref_frame, None));
         let precision = BlockPrecisionRecord::most_probable(self.precision);
         let tip = ref_frame == TIP_REF_FRAME;
+        let temporal_first = !tip && self.temporal_first(ref_frame);
+        let key: SingleStackKey = (
+            block.mi_row,
+            block.mi_col,
+            block.bw4,
+            block.bh4,
+            ref_frame,
+            tip,
+            temporal_first,
+        );
+        let cached = self.take_single_stack(&key);
         let single = |mode, ref_mv_idx| {
             self.single_syntax(EncoderSingleMotion {
                 ref_frame,
@@ -808,25 +857,32 @@ impl EncoderInterTile {
             })
         };
         let global = single(SINGLE_MODE_GLOBALMV, 0);
-        let near: Vec<_> = (0..drls)
-            .map(|idx| single(SINGLE_MODE_NEARMV, idx))
-            .collect();
-        let new: Vec<_> = (0..drls)
-            .map(|idx| single(SINGLE_MODE_NEWMV, idx))
-            .collect();
-        let temporal_first = !tip && self.temporal_first(ref_frame);
-        self.with_resolution_state(&block, |state| {
-            let stack = single_mv_stack(&block, tip, temporal_first, state, ALL_CANDIDATES);
-            let mv = |single: &SingleMotionSyntax| {
-                single_mode_mv(single, &stack, (precision, false), &block, state)
-            };
-            SingleMvs {
-                global: mv(&global),
-                near: near.iter().map(mv).collect(),
-                new_bases: new.iter().map(mv).collect(),
+        let mut near0 = single(SINGLE_MODE_NEARMV, 0);
+        let mut new0 = single(SINGLE_MODE_NEWMV, 0);
+        let (result, stack) = self.with_resolution_state(&block, |state| {
+            let stack = cached.unwrap_or_else(|| {
+                single_mv_stack(&block, tip, temporal_first, state, ALL_CANDIDATES)
+            });
+            let result = SingleMvs {
+                global: single_mode_mv(&global, &stack, (precision, false), &block, state),
+                near: (0..drls)
+                    .map(|idx| {
+                        near0.ref_mv_idx = idx as u8;
+                        single_mode_mv(&near0, &stack, (precision, false), &block, state)
+                    })
+                    .collect(),
+                new_bases: (0..drls)
+                    .map(|idx| {
+                        new0.ref_mv_idx = idx as u8;
+                        single_mode_mv(&new0, &stack, (precision, false), &block, state)
+                    })
+                    .collect(),
                 stack: stack.candidates().collect(),
-            }
-        })
+            };
+            (result, stack)
+        });
+        self.store_single_stack(key, stack);
+        result
     }
 
     /// Predicts `frontier` with `motion` into `workspace` (§ 7.11.3) and
@@ -995,6 +1051,7 @@ impl EncoderInterTile {
         workspace: &mut CurrentFrameWorkspace<u16>,
     ) -> Result<[MotionVector; 2]> {
         self.last_resolved = None;
+        self.clear_single_stack();
         let (block, syntax, parsed) = self.inter_syntax(frontier, motion, skip)?;
         let leaf = self.grid.record_flags(
             block.mi_row,
@@ -1189,6 +1246,42 @@ impl EncoderInterTile {
         block: &MvBlockContext,
         syntax: &InterBlockSyntax,
     ) -> Result<ResolvedInterBlock> {
+        if let InterMotionSyntax::Single(single) = &syntax.motion
+            && single.mode != SINGLE_MODE_GLOBALMV
+        {
+            let key: SingleStackKey = (
+                block.mi_row,
+                block.mi_col,
+                block.bw4,
+                block.bh4,
+                block.ref_frame0,
+                single.tip_ref,
+                single.use_temporal_first,
+            );
+            let hit_slot = self
+                .last_single_stack
+                .iter()
+                .position(|slot| slot.as_ref().is_some_and(|(k, _)| *k == key));
+            if let Some(slot) = hit_slot
+                && let Some((_, stack)) = self.last_single_stack[slot].take()
+            {
+                let mv = self.with_resolution_state(block, |state| {
+                    single_mode_mv(
+                        single,
+                        &stack,
+                        (syntax.precision, syntax.use_amvd),
+                        block,
+                        state,
+                    )
+                });
+                self.store_single_stack(key, stack);
+                return Ok(ResolvedInterBlock {
+                    mv: [mv, MotionVector::ZERO],
+                    warp_params: [None, None],
+                    blend: syntax.blend,
+                });
+            }
+        }
         self.with_resolution_state(block, |state| match &syntax.motion {
             InterMotionSyntax::Single(single) => Ok(resolve_single(block, syntax, single, state)),
             InterMotionSyntax::Compound(compound) => {
@@ -1376,6 +1469,7 @@ impl EncoderInterTile {
         if frontier.is_chroma_part() {
             return;
         }
+        self.clear_single_stack();
         let block = self.block(frontier, (SINGLE_REF_FRAME0, None));
         self.grid.record_flags(
             block.mi_row,
@@ -1681,6 +1775,8 @@ impl EncoderInterResidual {
             .ok_or(DecodeHeaderStateError::InvalidInterResidualCoefficientState)?;
         let coded = if eob == 0 {
             0
+        } else if eob == 1 && levels[0] != 0 {
+            32.min(levels.len())
         } else {
             levels
                 .iter()

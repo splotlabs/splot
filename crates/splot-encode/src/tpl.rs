@@ -30,14 +30,14 @@ use crate::rd::log2_q8;
 
 /// The largest qindex decrease the model gives a frame.
 pub(crate) const MAX_TPL_QINDEX_DECREASE: i32 = 32;
-const MAX_PYRAMID_TPL_DECREASE: i32 = 32;
+const MAX_PYRAMID_TPL_DECREASE: i32 = 24;
 /// The qindex increase per mini-GOP layer below the top one.
 pub(crate) const LAYER_QINDEX_OFFSET: i32 = 2;
 /// The share of its importance decrease a frame keeps, in percent, by mini-
 /// GOP layer (key and base frames first); deeper layers keep the last.
 const LAYER_DECREASE_PERCENT: [i32; 4] = [100, 50, 25, 0];
 const PYRAMID_DECREASE_PERCENT: [i32; 6] = [100, 50, 25, 12, 6, 0];
-const PYRAMID_LAYER_STEP: i32 = 3;
+const PYRAMID_LAYER_STEP: i32 = 2;
 /// The smallest complexity a block adds: even a perfect prediction costs
 /// mode and vector bits.
 const MIN_BLOCK_COMPLEXITY: u32 = 128;
@@ -65,8 +65,9 @@ pub(crate) struct TplFrame {
     pub(crate) block_costs: Vec<(u32, u64)>,
 }
 
-/// The block-level pass of the model: the first `frames` frames of the plan,
-/// with inter costs raised by `noise` for a coded reference.
+/// The block-level pass of the model: propagates across the full window with
+/// inter costs raised by `noise` for a coded reference, storing block costs for
+/// the first `frames` frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BlockModel {
     pub(crate) frames: usize,
@@ -106,6 +107,7 @@ pub(crate) fn recon_noise(qindex: u16, bit_depth: BitDepth, block_luma: usize) -
 pub(crate) struct TplOptions {
     pub(crate) dpb_multi_ref: bool,
     pub(crate) pyramid_qp: bool,
+    pub(crate) base_q8: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -268,10 +270,9 @@ pub(crate) fn analyze_with(
     }
 
     let received = propagate(&nodes, (cols, rows), 0);
-    let block_received = blocks_model.map(|model| {
-        let frames = model.frames.min(nodes.len());
-        propagate(&nodes[..frames], (cols, rows), model.noise)
-    });
+    let block_received = blocks_model
+        .filter(|model| model.frames > 0)
+        .map(|model| propagate(&nodes, (cols, rows), model.noise));
     let mut mini_gop_max_layer = 0u8;
     nodes
         .iter()
@@ -300,7 +301,9 @@ pub(crate) fn analyze_with(
             let octaves_q8 =
                 u64::from(log2_q8(u32::try_from(importance_q8).unwrap_or(u32::MAX))) - (8 << 8);
             let decrease = ((octaves_q8 * QINDEX_PER_IMPORTANCE_OCTAVE + 128) >> 8) as i32;
-            let offset = if options.pyramid_qp {
+            let offset = if node.frame.frame_type == FrameType::Key {
+                key_qindex_offset_for_base(decrease, options.base_q8)
+            } else if options.pyramid_qp {
                 pyramid_qindex_offset(
                     decrease,
                     mini_gop_max_layer,
@@ -322,6 +325,7 @@ pub(crate) fn analyze_with(
                 qindex_offset: offset as i16,
                 block_costs: block_received
                     .as_ref()
+                    .filter(|_| blocks_model.is_some_and(|model| node_idx < model.frames))
                     .and_then(|received| received.get(node_idx))
                     .map_or_else(Vec::new, |received| {
                         let floored = node.intra.iter().map(|&c| c.max(MIN_BLOCK_COMPLEXITY));
@@ -336,12 +340,36 @@ pub(crate) fn analyze_with(
         .collect()
 }
 
+/// Key frames anchor the entire keyint GOP rather than a single mini-GOP;
+/// when propagation persists past a single mini-GOP (`decrease > 16`), give
+/// them a deeper reduction while sparing low-propagation high-motion clips.
+fn key_qindex_offset(decrease: i32) -> i32 {
+    let extra = (decrease - 16).max(0) * 3 / 4;
+    -(decrease + extra).min(44)
+}
+
+fn key_qindex_offset_for_base(decrease: i32, base_q8: Option<u8>) -> i32 {
+    let raw = key_qindex_offset(decrease);
+    let Some(q8) = base_q8 else {
+        return raw;
+    };
+    let cap = (i32::from(q8) * 35 / 100).clamp(26, 44);
+    raw.max(-cap)
+}
+
 /// The frame qindex offset of an importance `decrease` at mini-GOP `layer`.
 fn layer_qindex_offset(decrease: i32, layer: u8) -> i32 {
+    if decrease == 0 && layer == 0 {
+        return 2 * LAYER_QINDEX_OFFSET;
+    }
     let last = LAYER_DECREASE_PERCENT.len() - 1;
     let percent = LAYER_DECREASE_PERCENT[usize::from(layer).min(last)];
-    -(decrease * percent / 100).min(MAX_TPL_QINDEX_DECREASE)
-        + i32::from(layer) * LAYER_QINDEX_OFFSET
+    let max_dec = if layer == 0 {
+        24
+    } else {
+        MAX_TPL_QINDEX_DECREASE
+    };
+    -(decrease * percent / 100).min(max_dec) + i32::from(layer) * LAYER_QINDEX_OFFSET
 }
 
 fn pyramid_qindex_offset(
@@ -351,16 +379,20 @@ fn pyramid_qindex_offset(
     layer: u8,
     is_ref: bool,
 ) -> i32 {
+    if frame_type == FrameType::Key {
+        return key_qindex_offset(decrease);
+    }
     let max_dec = match mini_gop_max_layer {
-        0..=2 => 16,
-        3 => 28,
+        0..=2 => 14,
+        3 => 22,
         _ => MAX_PYRAMID_TPL_DECREASE,
     };
-    if frame_type == FrameType::Key {
-        return -decrease.min(MAX_PYRAMID_TPL_DECREASE);
-    }
     if layer == 0 {
-        return -decrease.min(max_dec);
+        return if decrease == 0 {
+            2 * LAYER_QINDEX_OFFSET
+        } else {
+            -decrease.min(max_dec)
+        };
     }
     let layer_offset =
         i32::from(layer).min(2) * PYRAMID_LAYER_STEP + i32::from(layer.saturating_sub(2));
@@ -377,12 +409,6 @@ fn pyramid_qindex_offset(
 /// inter cost.
 fn propagate(nodes: &[Node], (cols, rows): (usize, usize), noise: u32) -> Vec<Vec<u64>> {
     let blocks = cols * rows;
-    let mut by_display: Vec<(u64, usize)> = nodes
-        .iter()
-        .enumerate()
-        .map(|(slot, node)| (node.frame.display_index, slot))
-        .collect();
-    by_display.sort_unstable_by_key(|&(display, _)| display);
     let mut received = vec![vec![0u64; blocks]; nodes.len()];
     let mut amounts = vec![0; blocks];
     for (slot, node) in nodes.iter().enumerate().rev() {
@@ -396,10 +422,13 @@ fn propagate(nodes: &[Node], (cols, rows): (usize, usize), noise: u32) -> Vec<Ve
         for (index, sources) in node.source.iter().enumerate() {
             let count = sources.iter().flatten().count() as u64;
             for &(reference, mv) in sources.iter().flatten() {
-                let Ok(found) = by_display.binary_search_by_key(&reference, |&(d, _)| d) else {
+                let Some(found) = nodes
+                    .iter()
+                    .position(|n| n.frame.display_index == reference)
+                else {
                     continue;
                 };
-                let target = &mut received[by_display[found].1];
+                let target = &mut received[found];
                 let (col, row) = ((index % cols) as i32, (index / cols) as i32);
                 spread(target, (cols, rows), (col, row), mv, amounts[index] / count);
             }
@@ -491,6 +520,47 @@ pub(crate) fn quant_of(lambda_log2: i32) -> (i16, i16) {
     (offset as i16, lambda as i16)
 }
 
+/// Aligns per-superblock `(offset, lambda_log2)` tuples onto the `delta_q_res`
+/// step grid (`step = 1 << delta_q_res`) matching sequential differential
+/// coding, clearing `lambda_log2` whenever the final offset is `0`. Returns
+/// `false` if every superblock snaps to `0`.
+pub(crate) fn snap_delta_q_grid(quant: &mut [(i16, i16)], delta_q_res: u8) -> bool {
+    let step = 1i16 << delta_q_res;
+    let half_step = step >> 1;
+    if quant.iter().all(|&(offset, _)| offset.abs() <= half_step) {
+        return false;
+    }
+    if step > 1 {
+        let mut coded = 0i16;
+        for sb_quant in quant.iter_mut() {
+            let diff = sb_quant.0 - coded;
+            let steps = if diff.abs() <= half_step {
+                0
+            } else if diff > 0 {
+                (diff + half_step - 1) / step
+            } else {
+                -(((-diff) + half_step - 1) / step)
+            };
+            coded += steps * step;
+            if coded == 0 {
+                *sb_quant = (0, 0);
+            } else if coded != sb_quant.0 {
+                *sb_quant = quant_of(i32::from(coded) * 256 / QINDEX_PER_IMPORTANCE_OCTAVE as i32);
+            }
+        }
+        if quant.iter().all(|&(offset, _)| offset == 0) {
+            return false;
+        }
+    } else {
+        for sb_quant in quant.iter_mut() {
+            if sb_quant.0 == 0 {
+                *sb_quant = (0, 0);
+            }
+        }
+    }
+    true
+}
+
 /// The lambda move in Q8 octaves of each source-activity segment
 /// ([`crate::preset::PresetParams::segmentation`]).
 pub(crate) const SEGMENT_LAMBDA_LOG2: [i32; 4] = [-192, -64, 64, 192];
@@ -518,12 +588,14 @@ const MAX_SSIM_TWICE_VAR_Q4: u64 = 2 * 192 * 16;
 /// `log2(2 * min(variance, 192) + C2)` (8-bit variance, `C2 = 58.5`, in Q4).
 /// Each superblock aggregates its subblocks using a 1:2:1 blend of 0-based
 /// octiles 2, 3, and 4, centered around the frame mean and scaled by `strength`.
-pub(crate) fn ssim_lambda_log2(
+#[inline(never)]
+fn ssim_moves(
     luma: &[u16],
     (width, height): (usize, usize),
     bit_depth: BitDepth,
     (sb_cols, sb_rows, sb_luma): (usize, usize, usize),
     strength: u8,
+    qindex: Option<u16>,
 ) -> Vec<i32> {
     const ZERO: [u16; SSIM_BLOCK * SSIM_BLOCK] = [0; SSIM_BLOCK * SSIM_BLOCK];
     if strength == 0 {
@@ -553,7 +625,8 @@ pub(crate) fn ssim_lambda_log2(
     }
     let per_sb = (sb_luma / SSIM_BLOCK).max(1);
     let mut sb_vals = Vec::with_capacity(per_sb * per_sb);
-    let sb_scores: Vec<Option<i64>> = (0..sb_rows * sb_cols)
+    let (mut sum, mut count) = (0i64, 0i64);
+    let sb_scores: Vec<i64> = (0..sb_rows * sb_cols)
         .map(|index| {
             let (row, col) = (index / sb_cols * per_sb, index % sb_cols * per_sb);
             sb_vals.clear();
@@ -563,25 +636,67 @@ pub(crate) fn ssim_lambda_log2(
                 }
             }
             if sb_vals.is_empty() {
-                return None;
+                return i64::MIN;
             }
             sb_vals.sort_unstable();
             let len = sb_vals.len();
             let o2 = sb_vals[len / 4];
             let o3 = sb_vals[len * 3 / 8];
             let o4 = sb_vals[(len / 2).min(len - 1)];
-            Some((o2 + 2 * o3 + o4) / 4)
+            let score = (o2 + 2 * o3 + o4) / 4;
+            sum += score;
+            count += 1;
+            score
         })
         .collect();
-    let (sum, count) = sb_scores
-        .iter()
-        .flatten()
-        .fold((0i64, 0i64), |(sum, count), &v| (sum + v, count + 1));
-    let mean = if count == 0 { 0 } else { sum / count };
+    let (q_scale, pos_cap, min_count) = match qindex {
+        Some(qp) => {
+            let q8 = qp.saturating_sub(u16::from(bit_depth.bits() - 8) * 24);
+            let scale = (75 + (i64::from(q8) - 64).clamp(0, 120) * 45 / 80).min(125);
+            (scale, 36, 2)
+        }
+        None => (100, i64::MAX, 1),
+    };
+    if count < min_count {
+        return vec![0; sb_cols * sb_rows];
+    }
+    let mean = sum / count;
     sb_scores
         .into_iter()
-        .map(|score| score.map_or(0, |v| ((v - mean) * i64::from(strength) / 100) as i32))
+        .map(|v| {
+            if v == i64::MIN {
+                0
+            } else {
+                let raw = (v - mean) * i64::from(strength) * q_scale / 10_000;
+                raw.min(pos_cap) as i32
+            }
+        })
         .collect()
+}
+
+pub(crate) fn ssim_lambda_log2(
+    luma: &[u16],
+    dims: (usize, usize),
+    bit_depth: BitDepth,
+    sb_grid: (usize, usize, usize),
+    strength: u8,
+) -> Vec<i32> {
+    ssim_moves(luma, dims, bit_depth, sb_grid, strength, None)
+}
+
+/// Computes `qindex`-aware variance boost `lambda_log2` offsets per superblock.
+/// Smooth superblocks below the frame mean receive negative (quality-boosting)
+/// shifts; textured superblocks above the mean receive bounded positive shifts
+/// (`<= +36`).
+pub(crate) fn variance_boost_lambda_log2(
+    luma: &[u16],
+    dims: (usize, usize),
+    bit_depth: BitDepth,
+    sb_grid: (usize, usize, usize),
+    strength: u8,
+    qindex: u16,
+) -> Vec<i32> {
+    ssim_moves(luma, dims, bit_depth, sb_grid, strength, Some(qindex))
 }
 
 /// Adds `amount` to the blocks of `target` under block `(col, row)` moved by
@@ -731,8 +846,12 @@ mod tests {
     #[test]
     fn upper_layers_keep_a_shrinking_share_of_the_decrease() {
         let offsets = [0, 1, 2, 3, 5].map(|layer| layer_qindex_offset(40, layer));
-        assert_eq!(offsets, [-32, -18, -6, 6, 10]);
+        assert_eq!(offsets, [-24, -18, -6, 6, 10]);
+        assert_eq!(layer_qindex_offset(0, 0), 4);
         assert_eq!(layer_qindex_offset(0, 2), 4);
+        assert_eq!(key_qindex_offset(10), -10);
+        assert_eq!(key_qindex_offset(32), -44);
+        assert_eq!(key_qindex_offset(40), -44);
     }
 
     #[test]
@@ -843,14 +962,15 @@ mod tests {
 
     #[test]
     fn pyramid_qindex_offset_scales_with_mini_gop_depth() {
-        assert_eq!(pyramid_qindex_offset(25, 2, FrameType::Inter, 0, true), -16);
-        assert_eq!(pyramid_qindex_offset(25, 2, FrameType::Inter, 2, false), 6);
-        assert_eq!(pyramid_qindex_offset(25, 3, FrameType::Inter, 0, true), -25);
-        assert_eq!(pyramid_qindex_offset(25, 3, FrameType::Inter, 3, false), 7);
-        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 0, true), -32);
-        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 3, true), 3);
-        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 4, false), 8);
-        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Key, 0, true), -32);
+        assert_eq!(pyramid_qindex_offset(25, 2, FrameType::Inter, 0, true), -14);
+        assert_eq!(pyramid_qindex_offset(25, 2, FrameType::Inter, 2, false), 4);
+        assert_eq!(pyramid_qindex_offset(25, 3, FrameType::Inter, 0, true), -22);
+        assert_eq!(pyramid_qindex_offset(25, 3, FrameType::Inter, 3, false), 5);
+        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 0, true), -24);
+        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 3, true), 1);
+        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 4, false), 6);
+        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Key, 0, true), -44);
+        assert_eq!(pyramid_qindex_offset(0, 3, FrameType::Inter, 0, true), 4);
     }
 
     #[test]
@@ -884,6 +1004,7 @@ mod tests {
             TplOptions {
                 dpb_multi_ref: true,
                 pyramid_qp: true,
+                ..TplOptions::default()
             },
         );
         assert_eq!(res.len(), plan.len());
@@ -893,7 +1014,7 @@ mod tests {
         let leaf_1 = res.iter().find(|f| f.display_index == 1).unwrap();
         assert!(base_16.qindex_offset < mid_8.qindex_offset);
         assert!(mid_8.qindex_offset < leaf_1.qindex_offset);
-        assert_eq!(leaf_1.qindex_offset, 8);
+        assert_eq!(leaf_1.qindex_offset, 6);
     }
 
     #[test]
@@ -1008,5 +1129,99 @@ mod tests {
             .collect();
         let moves = ssim_lambda_log2(&luma, (w, h), BitDepth::Eight, (2, 1, 128), 45);
         assert_eq!(moves, vec![0, 0]);
+    }
+
+    #[test]
+    fn block_model_propagates_full_window_and_stores_first_frames() {
+        let config = Config::new(64, 64);
+        let mut lookahead_full = Lookahead::new(&config, config.preset.params(), None);
+        let mut lookahead_head = Lookahead::new(&config, config.preset.params(), None);
+        let frames: Vec<_> = (0..5).map(|i| frame(&config, i, 0, 0)).collect();
+        for (i, f) in (0..).zip(&frames) {
+            lookahead_full.push(f, i);
+            lookahead_head.push(f, i);
+        }
+        let mut planner = GopPlanner::new(NonZeroU32::new(100).unwrap(), 4);
+        let plan: Vec<GopFrame> = [1, 4]
+            .into_iter()
+            .flat_map(|len| planner.plan(len).unwrap())
+            .filter_map(|step| match step {
+                GopStep::Code(frame) => Some(frame),
+                GopStep::ShowExisting { .. } => None,
+            })
+            .collect();
+        let full = analyze_with(
+            &mut lookahead_full,
+            &plan,
+            None,
+            Some(BlockModel {
+                frames: plan.len(),
+                noise: 0,
+            }),
+            TplOptions::default(),
+        );
+        let head = analyze_with(
+            &mut lookahead_head,
+            &plan,
+            None,
+            Some(BlockModel {
+                frames: 2,
+                noise: 0,
+            }),
+            TplOptions::default(),
+        );
+        assert_eq!(head[0].block_costs, full[0].block_costs);
+        assert_eq!(head[1].block_costs, full[1].block_costs);
+        assert!(
+            head[0]
+                .block_costs
+                .iter()
+                .any(|&(_, received)| received > 0)
+        );
+        assert!(head[2..].iter().all(|f| f.block_costs.is_empty()));
+    }
+
+    #[test]
+    fn key_qindex_offset_for_base_caps_low_qindex() {
+        assert_eq!(key_qindex_offset_for_base(40, None), -44);
+        assert_eq!(key_qindex_offset_for_base(40, Some(80)), -28);
+        assert_eq!(key_qindex_offset_for_base(40, Some(112)), -39);
+        assert_eq!(key_qindex_offset_for_base(40, Some(160)), -44);
+        assert_eq!(key_qindex_offset_for_base(12, Some(80)), -12);
+    }
+
+    #[test]
+    fn variance_boost_scales_with_qindex_and_caps_positive_shift() {
+        let (w, h) = (64usize, 32usize);
+        let luma: Vec<u16> = (0..w * h)
+            .map(|i| {
+                let x = i % w;
+                let y = i / w;
+                if x < 32 {
+                    128
+                } else if (x + y).is_multiple_of(2) {
+                    240
+                } else {
+                    16
+                }
+            })
+            .collect();
+        let low_q = variance_boost_lambda_log2(&luma, (w, h), BitDepth::Eight, (2, 1, 32), 40, 80);
+        let high_q =
+            variance_boost_lambda_log2(&luma, (w, h), BitDepth::Eight, (2, 1, 32), 40, 160);
+        assert!(high_q[0] < low_q[0]);
+        assert!(high_q[1] <= 36 && low_q[1] <= 36);
+        let ten_bit: Vec<u16> = luma.iter().map(|&v| v << 2).collect();
+        assert_eq!(
+            variance_boost_lambda_log2(&ten_bit, (w, h), BitDepth::Ten, (2, 1, 32), 40, 160 + 48),
+            high_q
+        );
+    }
+
+    #[test]
+    fn snap_delta_q_grid_clears_zero_offset_lambda_at_step_one() {
+        let mut quant = vec![(0, 12), (-1, -18), (0, -9)];
+        assert!(snap_delta_q_grid(&mut quant, 0));
+        assert_eq!(quant, vec![(0, 0), (-1, -18), (0, 0)]);
     }
 }

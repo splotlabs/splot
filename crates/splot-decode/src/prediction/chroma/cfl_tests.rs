@@ -4,7 +4,7 @@
 use splot_recon::{DecodedFrameInfo, OutputIndex, PlaneRect, PlaneSize};
 
 use super::*;
-use crate::bitstream::tile_payload::LumaCoeffBlock;
+use crate::bitstream::tile_payload::{CflMultiDirection, LumaCoeffBlock};
 
 macro_rules! helpers { ($($item:item)*) => { $($item)* }; }
 macro_rules! test_fns { ($(fn $n:ident() $b:block)*) => { $(#[test] fn $n() $b)* }; }
@@ -17,7 +17,7 @@ helpers! {
     }
     fn zero_block() -> LumaCoeffBlock { LumaCoeffBlock::empty(0, false) }
     fn cfl_block(x: usize, y: usize, w: usize, h: usize, sb_mib: usize, bd: BitDepth) -> CflBlock {
-        CflBlock::new(x, y, w.trailing_zeros(), h.trailing_zeros(), 0, sb_mib, bd).unwrap()
+        CflBlock::from_size(x, y, IntraRectBlockSize::new(w.trailing_zeros() as u8, h.trailing_zeros() as u8).unwrap(), 0, sb_mib, bd)
     }
     fn randomise<T: ReconSample>(frame: &mut CurrentFrameWorkspace<T>, st: &mut u64, max: usize) {
         for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
@@ -80,7 +80,7 @@ helpers! {
     }
     fn recon_cfl<T: ReconSample>(frame: &mut CurrentFrameWorkspace<T>, scratch: &mut crate::pipeline::general_intra::GeneralIntraReconScratch<T>, params: CflParams, filter: u8, bd: BitDepth) {
         let blk = zero_block();
-        reconstruct_general_intra_chroma_cfl_into(crate::test_support::test_backend(), scratch, frame, &[(PlaneId::U, blk.view(&[])), (PlaneId::V, blk.view(&[]))], 8, 8, 3, 3, 0, params, filter, 16, interior(), bd).unwrap();
+        reconstruct_general_intra_chroma_cfl_into(crate::test_support::test_backend(), scratch, frame, &[(PlaneId::U, blk.view(&[])), (PlaneId::V, blk.view(&[]))], 8, 8, IntraRectBlockSize::new(3, 3).unwrap(), 0, params, filter, 16, interior(), bd).unwrap();
     }
 }
 
@@ -209,7 +209,7 @@ mod prediction_fixtures {
                 if selected.is_some() { single(&format!("{workload}/rows"), false); }
 
                 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-                let selected_pair = cfl_native_token_pair::<T>(backend, models, luma.len(), width, luma.len() / width.max(1), [(len - 2, stride); 2]);
+                let selected_pair = cfl_native_token_pair::<T>(backend, models).filter(|_| width > 0 && luma.len().is_multiple_of(16) && (height.max(1) - 1) * stride + width <= len - 2);
                 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
                 let selected_pair: Option<()> = None;
                 let workload = format!("cfl/pair/{max}/{shape}");
@@ -305,7 +305,7 @@ mod gather_fixtures {
             if !crate::kernel_timing::selected_case(&label) { return; }
             let plane = frame.plane(PlaneId::Y).unwrap();
             let input = plane.samples();
-            let luma = CflLuma::<T, F>::new(frame, input, filter).unwrap();
+            let luma = CflLuma::<T, F>::from_plane(format, plane, input, filter).unwrap();
             let (above, left, coeffs) = (y > 0, x > 0, zero_block());
             let planes = [(PlaneId::U, coeffs.view(&[]), NeighbourAvailability::new(above, left, 0, 0))];
             let len = width * (height + 1) + 8;

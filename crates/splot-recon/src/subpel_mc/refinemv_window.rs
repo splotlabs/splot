@@ -41,11 +41,12 @@ impl<'a, T: ReconSample> SearchPlane<'a, T> {
             return None;
         }
         let stride = self.view.stride_samples();
-        let samples = self
-            .view
-            .samples()
-            .get(y as usize * stride + x as usize..)?;
-        Some((samples, stride))
+        Some((
+            self.view
+                .samples()
+                .get(y as usize * stride + x as usize..)?,
+            stride,
+        ))
     }
 
     /// The parameters of the `size` window at `start`, unless the plane lacks its samples.
@@ -55,8 +56,7 @@ impl<'a, T: ReconSample> SearchPlane<'a, T> {
         size: [usize; 2],
         bit_depth: BitDepth,
     ) -> Option<SubpelPredictParams> {
-        let clip =
-            |axis: usize, offset: i32| ((start[axis] >> 4) + offset).max(0).min(self.last[axis]);
+        let clip = |axis: usize, off: i32| ((start[axis] >> 4) + off).max(0).min(self.last[axis]);
         let params = SubpelPredictParams {
             interp: InterpolationFilter::Bilinear,
             w: size[0],
@@ -306,7 +306,7 @@ pub(super) fn plan<T: ReconSample>(
     let row = |i: i32| i64::from((y0 + i).max(first_y).min(last_y)) * view.stride_samples() as i64;
     let (top, bottom) = (row(0), row(h));
     let room = view.samples().len() as i64 - i64::from(lanes) - bottom;
-    let fit = |first: i32, last: i32| -> Option<i32> {
+    let fit = |first: i32, last: i32| {
         let base = i64::from(first).min(room);
         (base > i64::from(last - lanes) && top + base >= 0).then_some(base as i32)
     };
@@ -314,8 +314,7 @@ pub(super) fn plan<T: ReconSample>(
         let near = |value: i32| (value - base).clamp(-64, 64) as i8;
         [near(x0 + 8 * group), near(first_x), near(last_x)]
     };
-    let mut loads = [[0; 2]; 3];
-    let mut taps = [[[0; 3]; 2]; 3];
+    let (mut loads, mut taps) = ([[0; 2]; 3], [[[0; 3]; 2]; 3]);
     if lanes == 16 {
         let low = fit(column(0), column(w.min(16)))?;
         let [a, lo, hi] = tap(0, low);
@@ -523,8 +522,8 @@ pub(super) mod generic {
                 core::array::from_fn(|group| lanes(simd, BYTE_TAPS, plan.taps[group][0]).bitcast());
             let weights = u8x16::load_array(
                 simd,
-                core::array::from_fn(|lane| {
-                    if lane < 8 {
+                core::array::from_fn(|l| {
+                    if l < 8 {
                         16 - h_phase as u8
                     } else {
                         h_phase as u8
@@ -537,15 +536,12 @@ pub(super) mod generic {
                         return u16x8::splat(simd, 0);
                     }
                     let bytes = super::lanes_at::<_, 16>(source, plan.at(row, group, 0))
-                        .map_or(u8x16::splat(simd, 0), |bytes| {
-                            u8x16::load_array_ref(simd, bytes)
-                        });
+                        .map_or(u8x16::splat(simd, 0), |b| u8x16::load_array_ref(simd, b));
                     #[cfg(target_arch = "x86_64")]
                     if let Some(t) = simd.level().as_avx2() {
                         use core::arch::x86_64::*;
                         use fearless_simd::SimdInto;
                         fearless_simd::kernel!(
-                            /// Interleave clamped taps before the byte dot product. The weights sum to 16, so no sum exceeds 4080.
                             #[inline]
                             fn horizontal_bytes(
                                 _t: Avx2,
@@ -557,8 +553,10 @@ pub(super) mod generic {
                                     0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15,
                                 );
                                 let input = _mm_shuffle_epi8(src, _mm_shuffle_epi8(indices, pairs));
-                                let weights = _mm_set1_epi16(((phase << 8) | (16 - phase)) as i16);
-                                _mm_maddubs_epi16(input, weights)
+                                _mm_maddubs_epi16(
+                                    input,
+                                    _mm_set1_epi16(((phase << 8) | (16 - phase)) as i16),
+                                )
                             }
                         );
                         return horizontal_bytes(t, bytes.into(), indices[group].into(), h_phase)
@@ -570,9 +568,9 @@ pub(super) mod generic {
                     left + right
                 })
             };
-            let weights = (16 - v_phase, v_phase);
-            let blend =
-                |top: u16x8<S>, bottom: u16x8<S>| (top * weights.0 + bottom * weights.1 + 128) >> 8;
+            let blend = |top: u16x8<S>, bottom: u16x8<S>| {
+                (top * (16 - v_phase) + bottom * v_phase + 128) >> 8
+            };
             rows(plan, [groups, h], horizontal, blend, output);
             return;
         }
@@ -585,15 +583,15 @@ pub(super) mod generic {
                     simd,
                     WORD_TAPS.map(|j| j + tap as i8),
                     plan.taps[group][tap],
-                );
+                )
+                .bitcast::<u8x16<S>>();
                 let odd = u8x16::load_array(simd, core::array::from_fn(|lane| (lane % 2) as u8));
-                (pairs.bitcast::<u8x16<S>>() + pairs.bitcast::<u8x16<S>>()) + odd
+                (pairs + pairs) + odd
             })
         });
         let load = |at: u32| {
-            super::lanes_at::<_, 8>(source, at).map_or(u16x8::splat(simd, 0), |lanes| {
-                u16x8::load_array_ref(simd, lanes)
-            })
+            super::lanes_at::<_, 8>(source, at)
+                .map_or(u16x8::splat(simd, 0), |l| u16x8::load_array_ref(simd, l))
         };
         let horizontal = |row: u32| -> [u16x8<S>; 3] {
             core::array::from_fn(|group| {

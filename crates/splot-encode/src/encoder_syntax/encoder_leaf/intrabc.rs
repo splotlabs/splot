@@ -95,6 +95,7 @@ impl EncoderInterTile {
             refined: mc::RefinedUnits::default(),
             is_intra_frame: true,
             last_resolved: None,
+            last_single_stack: [None, None],
         })
     }
 
@@ -296,6 +297,7 @@ impl EncoderInterTile {
         mv: MotionVector,
         (morph, skip): (bool, bool),
     ) {
+        self.clear_single_stack();
         let block = self.block(frontier, (INTRABC_REF_FRAME, None));
         self.grid.record_flags(
             block.mi_row,

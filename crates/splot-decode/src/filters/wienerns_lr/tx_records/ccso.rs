@@ -17,6 +17,8 @@ use super::{
     symbol_read_error,
 };
 
+pub(crate) type CcsoStreamInfo = (u32, [bool; 3], [bool; 3], usize, usize);
+
 gen_structs! {
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub struct CcsoState {
@@ -114,6 +116,19 @@ impl CcsoState {
             let index = self.window.index(unit_row, unit_col).ok_or_else(selectable_state_error)?;
             *self.blocks.get_mut(plane).and_then(|g| g.get_mut(index)).ok_or_else(selectable_state_error)? = value;
             Ok(())
+        };
+        pub(crate) fn stream_info(&self) -> Option<CcsoStreamInfo> => {
+            let (_, _, rows, cols) = self.window.bounds();
+            self.active.then_some((self.shift, self.plane_enabled, self.sb_reuse, rows, cols))
+        };
+        pub(crate) fn stream_unit_range(&self, parsed_mi_end: usize) -> usize => {
+            if !self.active { return 0; }
+            let (rs, _, rows, _) = self.window.bounds();
+            parsed_mi_end.div_ceil(1usize << self.shift).saturating_sub(rs).min(rows)
+        };
+        pub(crate) fn stream_row(&self, plane: usize, local_row: usize) -> Option<(usize, usize, &[u8])> => {
+            let (rs, cs, rows, cols) = self.window.bounds();
+            (self.active && !self.sb_reuse[plane] && local_row < rows).then(|| Some((rs + local_row, cs, self.blocks.get(plane)?.get(local_row * cols..(local_row + 1) * cols)?)))?
         };
         pub(crate) fn merge_tile(&mut self, tile: &Self, mi_rows: Range<usize>, mi_cols: Range<usize>) -> Result<()> => {
             if self.active != tile.active || self.shift != tile.shift || self.plane_enabled != tile.plane_enabled || self.sb_reuse != tile.sb_reuse || !self.window.is_frame() {

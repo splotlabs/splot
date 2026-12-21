@@ -50,6 +50,13 @@ pub(crate) enum Sink<'a> {
         stride: usize,
         max: u16,
     },
+    AverageWideNarrow {
+        pred0: &'a [i16],
+        forward: i32,
+        output: &'a mut [u16],
+        stride: usize,
+        max: u16,
+    },
 }
 
 #[cfg(test)]
@@ -89,12 +96,15 @@ impl Sink<'_> {
                 stride,
                 ..
             } => (output.len(), *stride, pred0.len() >= w * h),
-            Self::AverageWide {
-                pred0,
-                output,
-                stride,
-                ..
-            } => (output.len(), *stride, pred0.len() >= w * h),
+            Self::AverageWide { output, stride, .. }
+            | Self::AverageWideNarrow { output, stride, .. } => {
+                let pred_len = match self {
+                    Self::AverageWide { pred0, .. } => pred0.len(),
+                    Self::AverageWideNarrow { pred0, .. } => pred0.len(),
+                    _ => 0,
+                };
+                (output.len(), *stride, pred_len >= w * h)
+            }
         };
         pred_ok && out_len >= (h - 1) * stride + w
     }
@@ -741,17 +751,19 @@ fn two_columns<T: Sample>(
                 output,
                 stride,
                 max,
-            } => {
-                let max = *max;
-                keep_two(output, *stride, rows, |output| {
-                    let sink = &mut Sink::PutWide {
-                        output,
+            } => keep_two(output, *stride, rows, |out| {
+                kernels(
+                    backend,
+                    kernels_sel,
+                    band,
+                    &mut Sink::PutWide {
+                        output: out,
                         stride: 4,
-                        max,
-                    };
-                    kernels(backend, kernels_sel, band, sink, None);
-                })
-            }
+                        max: *max,
+                    },
+                    None,
+                );
+            }),
             _ => false,
         }
     })
@@ -871,14 +883,8 @@ pub(super) fn compound_emulated<T: Sample, O: ReconSample>(
     ) {
         return compound_blocks(backend, kernels_sel, [&a, &b], clip, output, stride);
     }
-    let cell = windows.iter().all(|window| {
-        window.w == windows[0].w
-            && is_cell(
-                usize::from(window.w),
-                usize::from(window.h),
-                window.horizontal,
-                window.vertical,
-            )
+    let cell = windows.iter().all(|w| {
+        w.w == windows[0].w && is_cell(usize::from(w.w), usize::from(w.h), w.horizontal, w.vertical)
     });
     if cell
         && clamped_cell(
@@ -917,15 +923,10 @@ pub(super) fn copied<T: Sample, O: ReconSample>(
     output: &mut [O],
     stride: usize,
 ) -> bool {
-    with_block(backend, &windows[0], references[0], bounds[0], 0, |first| {
-        with_block(
-            backend,
-            &windows[1],
-            references[1],
-            bounds[1],
-            1,
-            |second| compound_blocks(backend, kernels_sel, [first, second], clip, output, stride),
-        )
+    with_block(backend, &windows[0], references[0], bounds[0], 0, |a| {
+        with_block(backend, &windows[1], references[1], bounds[1], 1, |b| {
+            compound_blocks(backend, kernels_sel, [a, b], clip, output, stride)
+        })
     })
     .flatten()
     .unwrap_or(false)
@@ -1080,8 +1081,10 @@ pub(super) fn two_pass<T: Sample, O: ReconSample>(
     stride: usize,
 ) -> bool {
     let (w, h) = (blocks[0].w, blocks[0].h);
-    if T::u8_slice(blocks[0].source).is_some()
-        && let Some(output) = O::u8_slice_mut(&mut *output)
+    if (T::u8_slice(blocks[0].source).is_some() && O::u8_slice_mut(&mut *output).is_some())
+        || (T::u16_slice(blocks[0].source).is_some()
+            && O::u16_slice_mut(&mut *output).is_some()
+            && max <= 1023)
     {
         return with_compound_pred0_narrow(w * h, |pred0| {
             kernels(
@@ -1094,28 +1097,29 @@ pub(super) fn two_pass<T: Sample, O: ReconSample>(
                 },
                 None,
             );
-            let mut sink = Sink::AverageNarrow {
-                pred0,
-                forward,
-                output,
-                stride,
+            let mut sink = if let Some(output) = O::u8_slice_mut(&mut *output) {
+                Sink::AverageNarrow {
+                    pred0,
+                    forward,
+                    output,
+                    stride,
+                }
+            } else if let Some(output) = O::u16_slice_mut(output) {
+                Sink::AverageWideNarrow {
+                    pred0,
+                    forward,
+                    output,
+                    stride,
+                    max,
+                }
+            } else {
+                return false;
             };
             kernels(backend, kernels_sel, blocks[1], &mut sink, None);
             true
         });
     }
-    with_compound_pred0(w * h, |pred0| {
-        kernels(
-            backend,
-            kernels_sel,
-            blocks[0],
-            &mut Sink::Prep {
-                output: pred0,
-                stride: w,
-            },
-            None,
-        );
-        let pred0 = &*pred0;
+    let two = |output: &mut [O], pred0: &[i32]| {
         let mut sink = if let Some(output) = O::u8_slice_mut(&mut *output) {
             Sink::Average {
                 pred0,
@@ -1136,5 +1140,18 @@ pub(super) fn two_pass<T: Sample, O: ReconSample>(
         };
         kernels(backend, kernels_sel, blocks[1], &mut sink, None);
         true
+    };
+    with_compound_pred0(w * h, |pred0| {
+        kernels(
+            backend,
+            kernels_sel,
+            blocks[0],
+            &mut Sink::Prep {
+                output: pred0,
+                stride: w,
+            },
+            None,
+        );
+        two(output, pred0)
     })
 }

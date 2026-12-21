@@ -114,23 +114,28 @@ impl Search<'_> {
             &[(0, false), (1, false), (2, false), (3, false)]
         };
         let mut best: Option<(i128, WienerNsFrameFilterClass)> = None;
+        let coeff_len = stats.len();
+        if coeff_len > MAX_GROUPS {
+            return Ok(None);
+        }
         for &(subset, sym) in shapes {
-            let groups = tap_groups(stats.len(), chroma, subset, sym);
+            let groups = tap_groups(coeff_len, chroma, subset, sym);
             let Some(weights) = solve(stats, &groups) else {
                 continue;
             };
-            let mut coeffs = vec![0i16; stats.len()];
-            for (group, &w) in groups.iter().zip(&weights) {
+            let mut coeffs_buf = [0i16; MAX_GROUPS];
+            let coeffs = &mut coeffs_buf[..coeff_len];
+            for (group, &w) in groups.iter().zip(&weights[..groups.len()]) {
                 let (min, max) = wiener_ns_coeff_range(chroma, group[0]).unwrap_or((0, 0));
                 let value = ((w * PREC).round() as i64).clamp(i64::from(min), i64::from(max));
                 for &j in group {
                     coeffs[j] = value as i16;
                 }
             }
-            refine(stats, chroma, &groups, &mut coeffs);
-            let class = class_of(subset, sym, &coeffs)?;
+            refine(stats, chroma, &groups, coeffs);
+            let class = class_of(subset, sym, coeffs)?;
             let cost = rd(
-                predicted_delta(stats, &coeffs),
+                predicted_delta(stats, coeffs),
                 Bits::whole(bank_bits(&bank_of(&[class])?, plane, view)?),
                 self.lambda,
             );
@@ -180,16 +185,18 @@ fn group_b(stats: &WienerStats, g: &[usize]) -> f64 {
     g.iter().map(|&i| stats.b[i] as f64).sum()
 }
 
+const MAX_GROUPS: usize = super::CHROMA_COEFFS;
+
 /// The least-squares weights of `groups`, by a Cholesky factorization with
 /// a small ridge, or `None` for a singular system.
-fn solve(stats: &WienerStats, groups: &[TapGroup]) -> Option<Vec<f64>> {
+fn solve(stats: &WienerStats, groups: &[TapGroup]) -> Option<[f64; MAX_GROUPS]> {
     let n = groups.len();
     let trace: f64 = groups.iter().map(|g| group_a(stats, g, g)).sum();
-    if n == 0 || trace <= 0.0 {
+    if n == 0 || n > MAX_GROUPS || trace <= 0.0 {
         return None;
     }
     let ridge = trace / n as f64 * 1e-6;
-    let mut l = vec![0.0; n * n];
+    let mut l = [0.0f64; MAX_GROUPS * MAX_GROUPS];
     for r in 0..n {
         for c in 0..=r {
             let mut v = group_a(stats, &groups[r], &groups[c]) + if r == c { ridge } else { 0.0 };
@@ -206,7 +213,7 @@ fn solve(stats: &WienerStats, groups: &[TapGroup]) -> Option<Vec<f64>> {
             }
         }
     }
-    let mut y = vec![0.0; n];
+    let mut y = [0.0f64; MAX_GROUPS];
     for r in 0..n {
         let s: f64 = (0..r).map(|k| l[r * n + k] * y[k]).sum();
         y[r] = (group_b(stats, &groups[r]) - s) / l[r * n + r];
@@ -221,28 +228,41 @@ fn solve(stats: &WienerStats, groups: &[TapGroup]) -> Option<Vec<f64>> {
 /// Moves the value of one group by one step while that lowers the predicted
 /// squared error, within the coded ranges.
 fn refine(stats: &WienerStats, chroma: bool, groups: &[TapGroup], coeffs: &mut [i16]) {
+    let n = groups.len();
+    if n == 0 || n > MAX_GROUPS {
+        return;
+    }
+    let inv_p2 = 1.0 / (PREC * PREC);
+    let inv_p = 1.0 / PREC;
+    let mut row_a = [0.0f64; MAX_GROUPS];
+    let mut diag = [0.0f64; MAX_GROUPS];
+    let mut gb = [0.0f64; MAX_GROUPS];
+    for (index, group) in groups.iter().enumerate() {
+        row_a[index] = group
+            .iter()
+            .map(|&k| {
+                coeffs
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &c)| f64::from(c) * a_at(stats, k, j))
+                    .sum::<f64>()
+            })
+            .sum();
+        diag[index] = group_a(stats, group, group) * inv_p2;
+        gb[index] = group_b(stats, group) * inv_p;
+    }
     for _ in 0..8 * coeffs.len() {
         let mut best = (0.0, 0, 0i16);
         for (index, group) in groups.iter().enumerate() {
             let (min, max) = wiener_ns_coeff_range(chroma, group[0]).unwrap_or((0, 0));
-            let row: f64 = group
-                .iter()
-                .map(|&k| {
-                    coeffs
-                        .iter()
-                        .enumerate()
-                        .map(|(j, &c)| f64::from(c) * a_at(stats, k, j))
-                        .sum::<f64>()
-                })
-                .sum();
+            let linear = 2.0 * (row_a[index] * inv_p2 - gb[index]);
+            let base = diag[index];
             for step in [-1i16, 1] {
                 let next = coeffs[group[0]] + step;
                 if next < min || next > max {
                     continue;
                 }
-                let d = f64::from(step);
-                let change = (2.0 * d * row + d * d * group_a(stats, group, group)) / (PREC * PREC)
-                    - 2.0 * d * group_b(stats, group) / PREC;
+                let change = f64::from(step) * linear + base;
                 if change < best.0 {
                     best = (change, index, step);
                 }
@@ -251,8 +271,13 @@ fn refine(stats: &WienerStats, chroma: bool, groups: &[TapGroup], coeffs: &mut [
         if best.2 == 0 {
             return;
         }
-        for &j in &groups[best.1] {
+        let d = f64::from(best.2);
+        let chosen = &groups[best.1];
+        for &j in chosen {
             coeffs[j] += best.2;
+        }
+        for (index, group) in groups.iter().enumerate() {
+            row_a[index] += d * group_a(stats, group, chosen);
         }
     }
 }
@@ -266,12 +291,20 @@ fn predicted_delta(stats: &WienerStats, coeffs: &[i16]) -> i64 {
     }
     let mut quadratic = 0.0;
     let mut linear = 0.0;
-    for (i, &ci) in coeffs.iter().enumerate() {
-        let ci = f64::from(ci);
-        linear += ci * stats.b[i] as f64;
-        for (j, &cj) in coeffs.iter().enumerate() {
-            quadratic += ci * f64::from(cj) * a_at(stats, i, j);
+    for (i, &ci_i16) in coeffs.iter().enumerate() {
+        if ci_i16 == 0 {
+            continue;
         }
+        let ci = f64::from(ci_i16);
+        linear += ci * stats.b[i] as f64;
+        quadratic += ci * ci * a_at(stats, i, i);
+        let mut cross = 0.0;
+        for (j, &cj_i16) in coeffs[i + 1..].iter().enumerate() {
+            if cj_i16 != 0 {
+                cross += f64::from(cj_i16) * a_at(stats, i, i + 1 + j);
+            }
+        }
+        quadratic += 2.0 * ci * cross;
     }
     (quadratic / (PREC * PREC) - 2.0 * linear / PREC + stats.samples as f64 / 12.0).round() as i64
 }
@@ -291,9 +324,10 @@ fn matched_to_previous(
     mut classes: Vec<WienerNsFrameFilterClass>,
     view: &SequenceFilterConfig,
 ) -> Result<WienerNsFrameFilterBank> {
+    let mut best_bits = bank_bits(&bank_of(&classes)?, 0, view)?;
     for c in 1..classes.len() {
-        let mut best = (bank_bits(&bank_of(&classes)?, 0, view)?, classes[c]);
-        let mut matched = classes[c];
+        let prev = classes[c];
+        let mut matched = prev;
         matched.match_index = c as u8;
         if matched.coeffs == classes[c - 1].coeffs {
             matched.merged = true;
@@ -302,10 +336,11 @@ fn matched_to_previous(
         }
         classes[c] = matched;
         let bits = bank_bits(&bank_of(&classes)?, 0, view)?;
-        if bits < best.0 {
-            best = (bits, matched);
+        if bits < best_bits {
+            best_bits = bits;
+        } else {
+            classes[c] = prev;
         }
-        classes[c] = best.1;
     }
     bank_of(&classes)
 }

@@ -41,8 +41,9 @@ inter_structs! {
 }
 
 inter_fns! {
+    #[inline(always)]
     fn read_sym(cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, sel: TileCdfSelector, tile_offset: ByteOffset) -> Result<u8> =>
-        Ok(cdfs.read_block_symbol_trace(sel, symbols).map_err(|e| symbol_read_error(e, tile_offset))?.get());
+        cdfs.read_block_symbol(sel, symbols).map_err(|e| symbol_read_error(e, tile_offset));
     pub(super) fn read_warp_inter_mode_syntax(cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, force_integer_mv: bool, ctx: usize) -> Option<WarpInterMode> => {
         let rows = cdfs.block_rows_mut();
         if read_row(symbols, row_at(rows.is_warp(), ctx)) == 0 { return None; }
@@ -279,16 +280,14 @@ inter_fns! {
         if negative { -mag } else { mag }
     };
     pub(super) fn set_warp_translation(params: &mut [i32; 6], mv: MotionVector, mi_row: usize, mi_col: usize, n4w: usize, n4h: usize) -> Result<()> => {
-        let (cx, cy) = (warp_center(mi_col, n4w)? as i128, warp_center(mi_row, n4h)? as i128);
-        let (one, mv_scale) = (1i128 << WARPEDMODEL_PREC_BITS, 1i128 << (WARPEDMODEL_PREC_BITS - 3));
-        let wm0 = i128::from(mv.col) * mv_scale - (cx * (i128::from(params[2]) - one) + cy * i128::from(params[3]));
-        let wm1 = i128::from(mv.row) * mv_scale - (cx * i128::from(params[4]) + cy * (i128::from(params[5]) - one));
-        let high = WARPEDMODEL_TRANS_CLAMP - (1 << WARP_PARAM_REDUCE_BITS);
-        params[0] = clamp_i128_to_i32(wm0, -WARPEDMODEL_TRANS_CLAMP, high);
-        params[1] = clamp_i128_to_i32(wm1, -WARPEDMODEL_TRANS_CLAMP, high);
+        let (cx, cy) = (i64::from(warp_center(mi_col, n4w)?), i64::from(warp_center(mi_row, n4h)?));
+        let (one, mv_scale) = (1i64 << WARPEDMODEL_PREC_BITS, 1i64 << (WARPEDMODEL_PREC_BITS - 3));
+        let wm0 = i64::from(mv.col) * mv_scale - (cx * (i64::from(params[2]) - one) + cy * i64::from(params[3]));
+        let wm1 = i64::from(mv.row) * mv_scale - (cx * i64::from(params[4]) + cy * (i64::from(params[5]) - one));
+        let (low, high) = (-i64::from(WARPEDMODEL_TRANS_CLAMP), i64::from(WARPEDMODEL_TRANS_CLAMP - (1 << WARP_PARAM_REDUCE_BITS)));
+        (params[0], params[1]) = (wm0.clamp(low, high) as i32, wm1.clamp(low, high) as i32);
         Ok(())
     };
-    fn clamp_i128_to_i32(value: i128, low: i32, high: i32) -> i32 => value.clamp(i128::from(low), i128::from(high)) as i32;
     pub(super) fn warp_center(mi: usize, n4: usize) -> Result<i32> => {
         if n4 == 0 { return Err(warp_model_state_error()); }
         let c = mi.checked_mul(MI_SIZE).and_then(|v| v.checked_add(n4.checked_mul(2)?)).and_then(|v| v.checked_sub(1)).ok_or_else(warp_model_state_error)?;

@@ -532,3 +532,282 @@ fn avm_decodes_fast_md_stage3_and_screen_like_splot() {
         assert_same_samples(&avm, &decode(&units.concat()), tag);
     }
 }
+
+#[test]
+fn fast_zero_cache_rounding_thresholds_and_chroma_quality() {
+    let mut cache = crate::fast_md::FastZeroCache::default();
+    assert_eq!(cache.rounding_q8(true, 140), 96);
+    assert_eq!(cache.rounding_q8(false, 80), 96);
+
+    cache.configure(true, false);
+    assert_eq!(cache.rounding_q8(true, 80), 84);
+    assert_eq!(cache.rounding_q8(true, 140), 84);
+    assert_eq!(cache.rounding_q8(false, 140), 80);
+
+    cache.configure(true, true);
+    assert_eq!(cache.rounding_q8(true, 140), 80);
+    cache.set_screen(true);
+    assert_eq!(cache.rounding_q8(true, 140), 80);
+
+    let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 3, false);
+    cfg.width = 128;
+    cfg.height = 64;
+    cfg.rate_control = RateControlMode::ConstantQp { qp: 80 };
+    cfg.preset_overrides.extend([
+        ("fast_filter_search".into(), "3".into()),
+        ("cdef_strengths".into(), "4".into()),
+        ("min_block_log2".into(), "3,3,3,4".into()),
+    ]);
+    let sizes = cfg.plane_sizes().unwrap();
+    let frames: Vec<SourceFrame> = (0..4usize)
+        .map(|f| {
+            let planes = core::array::from_fn(|plane| {
+                let sz = sizes[plane];
+                let mut out = vec![0u16; sz.width() * sz.height()];
+                for y in 0..sz.height() {
+                    for x in 0..sz.width() {
+                        let phase = x + f * 3 + y * 2;
+                        out[y * sz.width() + x] = match plane {
+                            0 => (40 + ((phase * 5) % 175)) as u16,
+                            1 => (48 + ((phase * 7 + y) % 150)) as u16,
+                            _ => (205u16).saturating_sub(((phase * 6 + x) % 140) as u16),
+                        };
+                    }
+                }
+                out
+            });
+            SourceFrame::new(&cfg, f as u64, planes).unwrap()
+        })
+        .collect();
+    cfg.threads = splot_parallel::ThreadCount::from(1);
+    let (units_1t, recons) = encode_base_layer(&cfg, frames.clone());
+    let stream_1t = units_1t.concat();
+    assert_same_samples(&decode(&stream_1t), &recons.concat(), "stage3-chroma");
+    let mut cfg_2t = cfg.clone();
+    cfg_2t.threads = splot_parallel::ThreadCount::from(2);
+    assert_eq!(encode_units(&cfg_2t, frames.clone()).concat(), stream_1t);
+
+    let y_len = (cfg.width * cfg.height) as usize;
+    let uv_len = y_len / 4;
+    for (f, (frame, recon)) in frames.iter().zip(&recons).enumerate() {
+        for (p, off) in [(1usize, y_len), (2usize, y_len + uv_len)] {
+            let src = &frame.planes()[p];
+            let sse: u64 = src
+                .iter()
+                .zip(&recon[off..off + uv_len])
+                .map(|(&a, &b)| i64::from(a).abs_diff(i64::from(b)).pow(2))
+                .sum();
+            let mse = sse as f64 / uv_len as f64;
+            assert!(mse < 30.0, "frame {f} plane {p} chroma MSE too high: {mse}");
+        }
+    }
+}
+
+#[test]
+fn fast_md_wavefront_high_qp_1t_2t_8t_deterministic() {
+    for fast_part in [0u8, 2] {
+        let mut cfg = fast_md_config(
+            BitDepth::Eight,
+            PixelFormat::Yuv420,
+            Some("2"),
+            fast_part,
+            false,
+        );
+        cfg.width = 256;
+        cfg.height = 256;
+        cfg.rate_control = RateControlMode::ConstantQp { qp: 128 };
+        cfg.preset_overrides
+            .push(("wavefront".into(), "true".into()));
+        cfg.threads = splot_parallel::ThreadCount::from(1);
+        let frames = moving_frames(&cfg, 4);
+        let (units_1t, recons) = encode_base_layer(&cfg, frames.clone());
+        let stream_1t = units_1t.concat();
+        assert_same_samples(&decode(&stream_1t), &recons.concat(), "wavefront-high-qp");
+        for threads in [2usize, 8] {
+            let mut cfg_nt = cfg.clone();
+            cfg_nt.threads = splot_parallel::ThreadCount::from(threads);
+            assert_eq!(
+                encode_units(&cfg_nt, frames.clone()).concat(),
+                stream_1t,
+                "wavefront fast_part={fast_part} 1T vs {threads}T mismatch"
+            );
+        }
+    }
+}
+
+#[test]
+fn code_luma_multi_candidate_tcq_type_trellis_preserves_winner_last_eob() {
+    let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 3, false);
+    cfg.width = 128;
+    cfg.height = 128;
+    cfg.rate_control = RateControlMode::ConstantQp { qp: 140 };
+    cfg.threads = splot_parallel::ThreadCount::from(1);
+    cfg.preset_overrides.extend([
+        ("mini_gop_size".into(), "1".into()),
+        ("bitrate_mini_gop_size".into(), "1".into()),
+        ("tx_type_depth".into(), "1".into()),
+        ("reduced_tx_set".into(), "0".into()),
+        ("tx_eob_skip".into(), "0".into()),
+        ("tcq_type_trellis".into(), "true".into()),
+        ("tcq".into(), "true".into()),
+        ("rdoq".into(), "false".into()),
+        ("min_block_log2".into(), "4,4,4,6".into()),
+        ("max_block_log2".into(), "6".into()),
+    ]);
+    let frames: Vec<SourceFrame> = (0..3)
+        .map(|pts| {
+            let luma: Vec<u16> = (0..128 * 128)
+                .map(|idx| {
+                    let x = idx % 128;
+                    let y = idx / 128;
+                    let edge = if (x + pts * 5) % 17 < 4 || (y + pts * 3) % 19 < 3 {
+                        210
+                    } else {
+                        50
+                    };
+                    (edge + ((x * 7 + y * 11 + pts * 13) % 35)) as u16
+                })
+                .collect();
+            let chroma = vec![128u16; 64 * 64];
+            SourceFrame::new(&cfg, pts as u64, [luma, chroma.clone(), chroma]).unwrap()
+        })
+        .collect();
+    let (units, recons) = encode_base_layer(&cfg, frames);
+    assert_same_samples(
+        &decode(&units.concat()),
+        &recons.concat(),
+        "code_luma_multi_candidate_tcq_type_trellis",
+    );
+}
+
+#[test]
+fn fast_me_decimated_sad_does_not_zero_skip_screen_odd_row_line() {
+    let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 3, false);
+    cfg.width = 128;
+    cfg.height = 64;
+    cfg.rate_control = RateControlMode::ConstantQp { qp: 144 };
+    cfg.threads = splot_parallel::ThreadCount::from(1);
+    cfg.preset_overrides.extend([
+        ("mini_gop_size".into(), "1".into()),
+        ("bitrate_mini_gop_size".into(), "1".into()),
+        ("palette".into(), "true".into()),
+        ("fsc".into(), "true".into()),
+        ("intrabc".into(), "true".into()),
+        ("min_block_log2".into(), "4,4,4,4".into()),
+        ("max_block_log2".into(), "4".into()),
+    ]);
+    let base_luma = vec![128u16; 128 * 64];
+    let mut line_luma = base_luma.clone();
+    for x in 0..128 {
+        line_luma[17 * 128 + x] = 235;
+    }
+    let chroma = vec![128u16; 64 * 32];
+    let frames = vec![
+        SourceFrame::new(&cfg, 0, [base_luma, chroma.clone(), chroma.clone()]).unwrap(),
+        SourceFrame::new(&cfg, 1, [line_luma, chroma.clone(), chroma]).unwrap(),
+    ];
+    let (units, recons) = encode_base_layer(&cfg, frames);
+    let decoded = decode(&units.concat());
+    assert_same_samples(
+        &decoded,
+        &recons.concat(),
+        "screen_odd_row_line_decimated_sad",
+    );
+    let frame_bytes = 128 * 64 + 2 * 64 * 32;
+    let f0_y = &decoded[..128 * 64];
+    let f1_y = &decoded[frame_bytes..frame_bytes + 128 * 64];
+    let max_row17_diff = (0..128)
+        .map(|x| f1_y[17 * 128 + x].abs_diff(f0_y[17 * 128 + x]))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_row17_diff >= 20,
+        "1px odd-row screen line must not be zero-skipped by decimated mv_sad (diff={max_row17_diff})"
+    );
+}
+
+#[test]
+fn fast_md_stage3_level1_shortlist_and_compound_match() {
+    let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("1"), 2, true);
+    let (w, h) = (128usize, 96usize);
+    cfg.width = w as u32;
+    cfg.height = h as u32;
+    cfg.rate_control = RateControlMode::ConstantQp { qp: 108 };
+    cfg.preset_overrides.extend([
+        ("compound_candidates".into(), "4".into()),
+        ("compound_types".into(), "1".into()),
+        ("warp".into(), "1".into()),
+        ("estimate_residual".into(), "false".into()),
+    ]);
+    let mut frames = Vec::with_capacity(5);
+    for t in 0..5usize {
+        let mut y = vec![0u16; w * h];
+        for row in 0..h {
+            for col in 0..w {
+                let s = ((col + t * 2) * 5 + (row + t) * 7) % 180 + 32;
+                y[row * w + col] = s as u16;
+            }
+        }
+        let uv = vec![128u16; (w / 2) * (h / 2)];
+        frames.push(SourceFrame::new(&cfg, t as u64, [y, uv.clone(), uv]).unwrap());
+    }
+    let mut cfg2 = cfg.clone();
+    cfg2.threads = splot_parallel::ThreadCount::from(2);
+    let (u1, r1) = encode_base_layer(&cfg, frames.clone());
+    let (u2, r2) = encode_base_layer(&cfg2, frames);
+    assert_eq!(u1, u2, "fast_md=1 shortlist must be deterministic 1T vs 2T");
+    let decoded = decode(&u1.concat());
+    assert_same_samples(&decoded, &r1.concat(), "fast_md1_shortlist_recon");
+    assert_same_samples(&decoded, &r2.concat(), "fast_md1_shortlist_2t_recon");
+}
+
+#[test]
+fn fast_md_level2_screen_leaf_tools_deterministic() {
+    let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 3, false);
+    let (w, h) = (128usize, 96usize);
+    cfg.width = w as u32;
+    cfg.height = h as u32;
+    cfg.rate_control = RateControlMode::ConstantQp { qp: 132 };
+    cfg.preset_overrides.extend([
+        ("palette".into(), "true".into()),
+        ("fsc".into(), "true".into()),
+        ("intrabc".into(), "true".into()),
+        ("intrabc_inter".into(), "true".into()),
+        ("intrabc_local".into(), "true".into()),
+        ("min_block_log2".into(), "3,3,3,3".into()),
+    ]);
+    let base = vec![240u16; w * h];
+    let mut ui = base.clone();
+    for r in 16..48 {
+        for c in 20..88 {
+            ui[r * w + c] = if (r ^ c).trailing_zeros() >= 2 {
+                24
+            } else {
+                220
+            };
+        }
+    }
+    let mut scrolled = base.clone();
+    for r in 20..52 {
+        for c in 28..96 {
+            scrolled[r * w + c] = if ((r - 4) ^ (c - 8)).trailing_zeros() >= 2 {
+                24
+            } else {
+                220
+            };
+        }
+    }
+    let uv = vec![128u16; (w / 2) * (h / 2)];
+    let frames = vec![
+        SourceFrame::new(&cfg, 0, [base, uv.clone(), uv.clone()]).unwrap(),
+        SourceFrame::new(&cfg, 1, [ui, uv.clone(), uv.clone()]).unwrap(),
+        SourceFrame::new(&cfg, 2, [scrolled, uv.clone(), uv]).unwrap(),
+    ];
+    let mut cfg2 = cfg.clone();
+    cfg2.threads = splot_parallel::ThreadCount::from(2);
+    let (u1, r1) = encode_base_layer(&cfg, frames.clone());
+    let (u2, _) = encode_base_layer(&cfg2, frames);
+    assert_eq!(u1, u2, "fast_md=2 screen Leaf tools must match 1T vs 2T");
+    let decoded = decode(&u1.concat());
+    assert_same_samples(&decoded, &r1.concat(), "fast_md2_screen_leaf_tools");
+}

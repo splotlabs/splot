@@ -181,11 +181,8 @@ fn fullpel_cell_u16<S: Simd, const N: usize>(
             samples
                 .get(origin + (row + lane) * step..)
                 .and_then(<[u16]>::first_chunk::<4>)
-                .map_or(0, |lanes| {
-                    lanes
-                        .iter()
-                        .rev()
-                        .fold(0, |word, &lane| word << 16 | u64::from(lane))
+                .map_or(0, |l| {
+                    l.iter().rev().fold(0, |w, &v| w << 16 | u64::from(v))
                 })
         };
         u64x2::from_slice(simd, &[word(0), word(1)]).bitcast()

@@ -42,7 +42,7 @@ impl Stage {
     /// Claims the next row when no row is running and `ready(row)` holds.
     #[inline]
     pub fn claim(&self, ready: impl FnOnce(usize) -> bool) -> Option<usize> {
-        let state = self.state.load(Ordering::SeqCst);
+        let state = self.state.load(Ordering::Acquire);
         let row = state >> 1;
         if state & Self::RUNNING != 0 || row >= self.rows() || !ready(row) {
             return None;
@@ -51,8 +51,8 @@ impl Stage {
             .compare_exchange(
                 state,
                 state | Self::RUNNING,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
+                Ordering::AcqRel,
+                Ordering::Acquire,
             )
             .ok()
             .map(|_| row)
@@ -233,31 +233,28 @@ impl ParallelStage {
 
     /// Sets the row count once the frame's geometry is known. Only the first call after [`Self::reset`] counts.
     pub fn set_rows(&self, rows: usize) {
-        if self
-            .init
-            .compare_exchange(
-                STAGE_UNINIT,
-                STAGE_INITING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
+        let Ok(_) = self.init.compare_exchange(
+            STAGE_UNINIT,
+            STAGE_INITING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) else {
             return;
-        }
+        };
         self.rows.store(rows, Ordering::Relaxed);
         let words = rows.div_ceil(64);
         if rows <= INLINE_CAPACITY {
             for w in 0..words {
-                let mask = word_mask(rows, w);
-                self.claims.0.inline[w].store(mask, Ordering::Relaxed);
+                self.claims.0.inline[w].store(word_mask(rows, w), Ordering::Relaxed);
                 self.done.0.inline[w].store(0, Ordering::Relaxed);
             }
         } else {
-            let pending = (0..words)
-                .map(|w| AtomicU64::new(word_mask(rows, w)))
-                .collect();
-            let done = (0..words).map(|_| AtomicU64::new(0)).collect();
+            let (pending, done) = (
+                (0..words)
+                    .map(|w| AtomicU64::new(word_mask(rows, w)))
+                    .collect(),
+                (0..words).map(|_| AtomicU64::new(0)).collect(),
+            );
             let _ = self.overflow.set(OverflowWords { pending, done });
         }
         self.done.0.count.store(rows, Ordering::Release);
@@ -289,65 +286,69 @@ impl ParallelStage {
         }
     }
 
-    /// Claims the first pending row when `ready(row)` holds.
+    /// Claims the first pending row below `limit` when `ready(row)` holds, scanning past unready bits to avoid head-of-line blocking.
     #[inline]
-    pub fn claim(&self, ready: impl Fn(usize) -> bool) -> Option<usize> {
-        if self.claims.0.count.load(Ordering::Acquire) == 0 {
+    pub fn claim_until(&self, limit: usize, ready: impl Fn(usize) -> bool) -> Option<usize> {
+        if limit == 0 || self.claims.0.count.load(Ordering::Acquire) == 0 {
             return None;
         }
         let (pending_words, _) = self.word_slices()?;
-        for (w, word) in pending_words.iter().enumerate() {
-            loop {
-                let bits = word.load(Ordering::Acquire);
-                if bits == 0 {
-                    break;
-                }
+        for (w, word) in pending_words.iter().take(limit.div_ceil(64)).enumerate() {
+            let mut bits = word.load(Ordering::Acquire);
+            while bits != 0 {
                 let bit = bits.trailing_zeros() as usize;
                 let row = w * 64 + bit;
-                if !ready(row) {
+                if row >= limit {
                     return None;
                 }
                 let mask = 1u64 << bit;
+                if !ready(row) {
+                    bits &= !mask;
+                    continue;
+                }
                 if word.fetch_and(!mask, Ordering::AcqRel) & mask != 0 {
                     self.claims.0.count.fetch_sub(1, Ordering::AcqRel);
                     return Some(row);
                 }
+                bits = word.load(Ordering::Acquire);
             }
         }
         None
     }
 
+    /// Claims the first pending row when `ready(row)` holds, scanning past unready bits to avoid head-of-line blocking.
+    #[inline]
+    pub fn claim(&self, ready: impl Fn(usize) -> bool) -> Option<usize> {
+        self.claim_until(usize::MAX, ready)
+    }
+
+    #[inline]
+    fn word_for(&self, row: usize) -> Option<(&[AtomicU64], &[AtomicU64], usize, u64)> {
+        let slices = self
+            .word_slices()
+            .filter(|_| row < self.rows.load(Ordering::Relaxed))?;
+        Some((slices.0, slices.1, row / 64, 1u64 << (row % 64)))
+    }
+
     /// Returns a running `row` to pending so it can be claimed again.
     pub fn retry(&self, row: usize) {
-        let Some((pending_words, done_words)) = self.word_slices() else {
+        let Some((pending, done, w, mask)) = self.word_for(row) else {
             return;
         };
-        if row >= self.rows.load(Ordering::Relaxed) {
-            return;
-        }
-        let w = row / 64;
-        let mask = 1u64 << (row % 64);
-        if done_words[w].load(Ordering::Acquire) & mask != 0 {
-            return;
-        }
-        self.claims.0.count.fetch_add(1, Ordering::SeqCst);
-        if pending_words[w].fetch_or(mask, Ordering::SeqCst) & mask != 0 {
-            self.claims.0.count.fetch_sub(1, Ordering::SeqCst);
+        if done[w].load(Ordering::Acquire) & mask == 0 {
+            self.claims.0.count.fetch_add(1, Ordering::SeqCst);
+            if pending[w].fetch_or(mask, Ordering::SeqCst) & mask != 0 {
+                self.claims.0.count.fetch_sub(1, Ordering::SeqCst);
+            }
         }
     }
 
     /// Marks `row` completed.
     #[inline]
     pub fn finish(&self, row: usize) {
-        let Some((_, done_words)) = self.word_slices() else {
-            return;
-        };
-        if row >= self.rows.load(Ordering::Relaxed) {
-            return;
-        }
-        let w = row / 64;
-        let mask = 1u64 << (row % 64);
-        if done_words[w].fetch_or(mask, Ordering::SeqCst) & mask == 0 {
+        if let Some((_, done, w, mask)) = self.word_for(row)
+            && done[w].fetch_or(mask, Ordering::SeqCst) & mask == 0
+        {
             self.done.0.count.fetch_sub(1, Ordering::SeqCst);
         }
     }
@@ -356,13 +357,8 @@ impl ParallelStage {
     #[must_use]
     #[inline]
     pub fn is_done(&self, row: usize) -> bool {
-        let Some((_, done_words)) = self.word_slices() else {
-            return false;
-        };
-        if row >= self.rows.load(Ordering::Relaxed) {
-            return false;
-        }
-        done_words[row / 64].load(Ordering::SeqCst) & (1u64 << (row % 64)) != 0
+        self.word_for(row)
+            .is_some_and(|(_, done, w, mask)| done[w].load(Ordering::SeqCst) & mask != 0)
     }
 
     /// Whether every row has completed.
@@ -428,11 +424,11 @@ mod tests {
                 ps.reset();
                 continue;
             }
-            assert!(
-                !ps.is_finished()
-                    && ps.claim(|r| r != 0).is_none()
-                    && ps.claim(|_| true) == Some(0)
-            );
+            assert!(!ps.is_finished() && ps.claim(|r| r != 0) == (count > 1).then_some(1));
+            if count > 1 {
+                ps.retry(1);
+            }
+            assert_eq!(ps.claim(|_| true), Some(0));
             ps.retry(0);
             assert!(!ps.is_done(0));
             for i in 0..count {

@@ -151,6 +151,23 @@ fn rd_cost_is_exact_integer_arithmetic() {
     assert_eq!((a + b).distortion, 239);
 }
 
+/// `with_scale_pct` returns `self` at `100`, scales `scale_q16` otherwise, and
+/// clamps to at least `1`.
+#[test]
+fn lambda_with_scale_pct_scales_and_clamps() {
+    let base = Lambda::from_qindex(120, BitDepth::Eight).unwrap();
+    assert_eq!(base.with_scale_pct(100), base);
+    assert_eq!(
+        base.with_scale_pct(65).sse_per_bit_q16(),
+        (Lambda {
+            scale_q16: (base.scale_q16 as u64 * 65 / 100) as u32,
+            ..base
+        })
+        .sse_per_bit_q16()
+    );
+    assert_eq!(base.with_scale_pct(0).scale_q16, 1);
+}
+
 /// `for_chroma` is exact identity at 100% for every subsampling, attenuates
 /// deviations by chroma density (`4:2:0` full, `4:2:2` half, `4:4:4` quarter),
 /// and `plane_coefficient_q8` leaves luma untouched.

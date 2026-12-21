@@ -8,14 +8,14 @@ use splot_recon::{
 };
 
 use super::{
-    CWP_EQUAL, CompoundBlend, CompoundMcBlock, Pred0Scratch, ceil_shift,
+    CWP_EQUAL, CompoundBlend, CompoundMcBlock, McScratch, Pred0Scratch, ceil_shift,
     compound_average_weights_are_uniform, luma_view, mc_planes, predict_compound_average_into,
-    translational_compound_plane, unscaled_put,
+    unscaled_put,
 };
 use crate::Result;
 
 mc_fns! {
-    pub(super) fn predict_translational_direct[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, offset: ByteOffset, pred0: &mut Vec<i32>) -> Result<bool> => {
+    pub(super) fn predict_translational_direct[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, offset: ByteOffset, mc: &mut McScratch) -> Result<bool> => {
         let CompoundBlend::Average { implicit_mask, cwp_weight } = block.blend else { return Ok(false); };
         if block.sub8x8_chroma || block.warp_params.iter().any(Option::is_some) { return Ok(false); }
         let scaled = block.references.iter().any(|r| r.scaling(PlaneId::Y).is_scaled());
@@ -28,7 +28,7 @@ mc_fns! {
             }
         };
         if done[0] && (done[1] || !block.has_chroma) { return Ok(true); }
-        predict_planes(backend, sink, block, (implicit_mask, cwp_weight), done, offset, pred0)
+        predict_planes(backend, sink, block, (implicit_mask, cwp_weight), done, offset, mc)
     };
 
     fn predict_unscaled[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, (implicit_mask, cwp_weight): (bool, i16), offset: ByteOffset) -> Result<Option<[bool; 2]>> => {
@@ -56,26 +56,25 @@ mc_fns! {
         Ok(Some(subpel_compound_block_with(backend, sink, block.interp, cwp_weight, (views, luma), chroma)))
     };
 
-    fn predict_planes[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, (implicit_mask, cwp_weight): (bool, i16), done: [bool; 2], offset: ByteOffset, pred0: &mut Vec<i32>) -> Result<bool> => {
-        let storage = sink.info().storage_luma_size();
-        let (mut translations, mut count) = ([None, None, None], 0);
+    fn predict_planes[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, (implicit_mask, cwp_weight): (bool, i16), done: [bool; 2], offset: ByteOffset, mc: &mut McScratch) -> Result<bool> => {
+        let (storage, bit_depth) = (sink.info().storage_luma_size(), sink.info().bit_depth());
+        let (mut candidates, mut count, narrow) = ([None, None, None], 0, T::u16_slice(&[]).is_some() && bit_depth == splot_recon::BitDepth::Ten);
         for (plane, sx, sy) in mc_planes(sink.info().pixel_format()) {
             if done[usize::from(plane != PlaneId::Y)] || (plane != PlaneId::Y && !block.has_chroma) { continue; }
-            let tr = translational_compound_plane(sink.info(), block, plane, sx, sy, offset)?;
+            let (px, py, bw, bh) = block.rect.plane_rect(plane, sx, sy);
+            let scalings = [0, 1].map(|r| block.references[r].scaling(plane).with_mv(px as i32, py as i32, block.mvs[r].row, block.mvs[r].col, sx, sy));
             let frame = (storage.width().div_ceil(1 << sx), storage.height().div_ceil(1 << sy));
-            if !compound_average_weights_are_uniform(implicit_mask, cwp_weight, tr.plane.block_w, tr.plane.block_h, tr.plane.scalings, tr.plane.scalings, frame) {
-                return Ok(false);
-            }
-            let target = PlaneRect::new(tr.plane.plane_x, tr.plane.plane_y, tr.plane.block_w, tr.plane.block_h)?;
-            translations[count] = Some((plane, target, tr));
+            if !compound_average_weights_are_uniform(implicit_mask, cwp_weight, bw, bh, scalings, scalings, frame) { return Ok(false); }
+            candidates[count] = Some((plane, PlaneRect::new(px, py, bw, bh)?, scalings));
             count += 1;
         }
-        if translations.iter().flatten().any(|(p, t, _)| sink.rect_mut(*p, *t).is_none()) { return Ok(false); }
+        if candidates.iter().flatten().any(|(p, t, _)| sink.rect_mut(*p, *t).is_none()) { return Ok(false); }
         let kernels = sink.kernels();
-        for (plane, target, tr) in translations.into_iter().flatten() {
-            sink.with_contiguous_rect_mut(plane, target, |out, stride| {
-                predict_compound_average_into(backend, kernels, tr.plane.views, &tr.params, cwp_weight, Pred0Scratch::Vec(pred0), None, out, stride)
-            })?;
+        for (plane, target, scalings) in candidates.into_iter().flatten() {
+            let (views, params) = (super::compound_plane_views(block, plane, scalings, target.height(), offset)?, scalings.map(|s| s.subpel_params(block.interp, target.width(), target.height(), bit_depth)));
+            let Some((out, stride)) = sink.rect_mut(plane, target) else { return Ok(false); };
+            let pred0 = if narrow { Pred0Scratch::Narrow(&mut mc.mask.preds[0]) } else { Pred0Scratch::Vec(&mut mc.compound_predictions[0]) };
+            predict_compound_average_into(backend, kernels, views, &params, cwp_weight, pred0, None, out, stride)?;
         }
         Ok(true)
     };

@@ -87,6 +87,14 @@ impl WarpPredictBlockParams {
     const fn bounds(&self) -> [i32; 4] {
         [self.first_x, self.first_y, self.last_x, self.last_y]
     }
+
+    const fn at(&self, block_x: i32, block_y: i32) -> Self {
+        Self {
+            block_x,
+            block_y,
+            ..*self
+        }
+    }
 }
 
 /// Validated affine-warp setup reusable across the 8x8 sections of one block.
@@ -138,11 +146,7 @@ impl<'p> PreparedWarpPrediction<'p> {
         is_compound: bool,
         output: &mut [i32; WARPED_BLOCK_SIZE * WARPED_BLOCK_SIZE],
     ) -> Result<()> {
-        let params = WarpPredictBlockParams {
-            block_x,
-            block_y,
-            ..*self.params
-        };
+        let params = self.params.at(block_x, block_y);
         let round1 = if is_compound {
             INTER_ROUND1_COMPOUND
         } else {
@@ -194,11 +198,7 @@ impl<'p> PreparedWarpPrediction<'p> {
                 let section_h = (height - local_y).min(WARPED_BLOCK_SIZE);
                 for local_x in (0..width).step_by(WARPED_BLOCK_SIZE) {
                     let section_w = (width - local_x).min(WARPED_BLOCK_SIZE);
-                    let params = WarpPredictBlockParams {
-                        block_x: (x + local_x) as i32,
-                        block_y: (y + local_y) as i32,
-                        ..*self.params
-                    };
+                    let params = self.params.at((x + local_x) as i32, (y + local_y) as i32);
                     warp_predict_section(
                         backend,
                         self.kernels,
@@ -209,8 +209,7 @@ impl<'p> PreparedWarpPrediction<'p> {
                         INTER_ROUND1_COMPOUND,
                         |row, rounded| {
                             if row < section_h {
-                                let start = (local_y + row) * width + local_x;
-                                let dst = &mut output[start..start + section_w];
+                                let dst = &mut output[(local_y + row) * width + local_x..][..section_w];
                                 if let Ok(full) = <&mut [i32; WARPED_BLOCK_SIZE]>::try_from(&mut *dst) {
                                     rounded.store_array(full);
                                 } else {
@@ -248,11 +247,7 @@ impl<'p> PreparedWarpPrediction<'p> {
             .filter(|&span| span <= output.len())
             .ok_or(len_err(height.saturating_mul(stride), output.len()))?;
         let output = &mut output[..span];
-        let max_sample = self.params.bit_depth.max_sample() as i16;
-        let block = [x, y, width, height];
-        splot_core::with_simd!(backend, simd => {
-            self.clipped_sections(backend, simd, reference, block, (output, stride), max_sample)
-        })
+        splot_core::with_simd!(backend, simd => self.clipped_sections(backend, simd, reference, [x, y, width, height], (output, stride)))
     }
 
     #[inline(never)]
@@ -261,29 +256,18 @@ impl<'p> PreparedWarpPrediction<'p> {
         backend: SimdBackend,
         simd: S,
         reference: &PlaneSlice<'_, T>,
-        [x, y, width, height]: [usize; 4],
+        block: [usize; 4],
         (output, stride): (&mut [T], usize),
-        max_sample: i16,
     ) -> Result<()> {
+        let [x, y, width, height] = block;
         splot_core::in_scope!(simd, {
-            if self.translation_two_tap_into(
-                simd,
-                reference,
-                [x, y, width, height],
-                output,
-                stride,
-                max_sample,
-            )? {
+            if self.translation_two_tap_into(simd, reference, block, output, stride)? {
                 return Ok(());
             }
             let sections = width.div_ceil(WARPED_BLOCK_SIZE);
             for local_y in (0..height.div_ceil(WARPED_BLOCK_SIZE)).map(|s| s * WARPED_BLOCK_SIZE) {
                 let section_h = (height - local_y).min(WARPED_BLOCK_SIZE);
-                let row = WarpPredictBlockParams {
-                    block_x: x as i32,
-                    block_y: (y + local_y) as i32,
-                    ..*self.params
-                };
+                let row = self.params.at(x as i32, (y + local_y) as i32);
                 let written = match output.get_mut(local_y * stride..) {
                     Some(target) if section_h == WARPED_BLOCK_SIZE => {
                         let count = width / WARPED_BLOCK_SIZE;
@@ -304,43 +288,52 @@ impl<'p> PreparedWarpPrediction<'p> {
                     continue;
                 }
                 for section in (0..sections).filter(|&s| s >= 64 || written >> s & 1 == 0) {
-                    let local_x = section * WARPED_BLOCK_SIZE;
-                    let params = WarpPredictBlockParams {
-                        block_x: (x + local_x) as i32,
-                        ..row
-                    };
-                    let section_w = (width - local_x).min(WARPED_BLOCK_SIZE);
-                    let store = {
-                        #[inline(always)]
-                        |row: usize, rounded: i32x8<S>| {
-                            if row >= section_h {
-                                return Ok(());
-                            }
-                            let start = (local_y + row) * stride + local_x;
-                            let (low, high) = rounded.split();
-                            let target = &mut output[start..start + section_w];
-                            store_clipped_row(
-                                simd,
-                                target,
-                                low.saturating_narrow(high),
-                                max_sample,
-                            );
-                            Ok(())
-                        }
-                    };
-                    warp_predict_section(
-                        backend,
-                        self.kernels,
-                        simd,
-                        reference,
-                        &params,
-                        &self.shear,
-                        INTER_ROUND1_NON_COMPOUND,
-                        store,
-                    )?;
+                    let at = [section * WARPED_BLOCK_SIZE, local_y];
+                    self.clipped_section(backend, simd, reference, block, at, (output, stride))?;
                 }
             }
             Ok(())
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clipped_section<S: Simd, T: ReconSample>(
+        &self,
+        backend: SimdBackend,
+        simd: S,
+        reference: &PlaneSlice<'_, T>,
+        [x, y, width, height]: [usize; 4],
+        [local_x, local_y]: [usize; 2],
+        (output, stride): (&mut [T], usize),
+    ) -> Result<()> {
+        let params = self.params.at((x + local_x) as i32, (y + local_y) as i32);
+        let section_w = (width - local_x).min(WARPED_BLOCK_SIZE);
+        let section_h = (height - local_y).min(WARPED_BLOCK_SIZE);
+        let max_sample = self.params.bit_depth.max_sample() as i16;
+        splot_core::in_scope!(simd, {
+            warp_predict_section(
+                backend,
+                self.kernels,
+                simd,
+                reference,
+                &params,
+                &self.shear,
+                INTER_ROUND1_NON_COMPOUND,
+                |row, rounded| {
+                    if row < section_h {
+                        let start = (local_y + row) * stride + local_x;
+                        let (low, high) = rounded.split();
+                        store_clipped_row(
+                            simd,
+                            &mut output[start..start + section_w],
+                            low.saturating_narrow(high),
+                            max_sample,
+                        );
+                    }
+                    Ok(())
+                },
+            )
         })
     }
 
@@ -352,8 +345,8 @@ impl<'p> PreparedWarpPrediction<'p> {
         [x, y, width, height]: [usize; 4],
         output: &mut [T],
         stride: usize,
-        max_sample: i16,
     ) -> Result<bool> {
+        let max_sample = self.params.bit_depth.max_sample() as i16;
         if self.params.warp_params[2..]
             .iter()
             .zip(&IDENTITY_WARP_PARAMS[2..])
@@ -363,11 +356,7 @@ impl<'p> PreparedWarpPrediction<'p> {
         {
             return Ok(false);
         }
-        let projected = project_section_center(&WarpPredictBlockParams {
-            block_x: x as i32,
-            block_y: y as i32,
-            ..*self.params
-        })?;
+        let projected = project_section_center(&self.params.at(x as i32, y as i32))?;
         let (Some(high), Some(vertical_high)) =
             (two_tap_phase(projected.sx4), two_tap_phase(projected.sy4))
         else {
@@ -394,12 +383,11 @@ impl<'p> PreparedWarpPrediction<'p> {
         };
         let mut col = 0;
         while col + 16 <= width {
-            let strip = [first_col + col, first_row, height, high];
             two_tap_strip(
                 simd,
                 reference,
                 wide,
-                strip,
+                [first_col + col, first_row, height, high],
                 vertical_high,
                 &mut output[col..],
                 stride,
@@ -408,12 +396,11 @@ impl<'p> PreparedWarpPrediction<'p> {
             col += 16;
         }
         if col < width {
-            let strip = [first_col + col, first_row, height, high];
             two_tap_strip(
                 simd,
                 reference,
                 lanes,
-                strip,
+                [first_col + col, first_row, height, high],
                 vertical_high,
                 &mut output[col..],
                 stride,
@@ -846,9 +833,9 @@ fn ext_warp_predict_scaled<S: Simd>(
     round1: u32,
 ) -> Result<[i32; 16]> {
     let phase = |s: i64| -> Result<&'static [i32; EXT_WARP_TAPS]> {
-        let offset = i32::try_from(round2(s, EXT_WARP_ROUND_BITS))
+        let off = i32::try_from(round2(s, EXT_WARP_ROUND_BITS))
             .map_err(|_| ovf("scaled extended-warp filter offset"))?;
-        Ok(&EXT_WARPED_FILTERS[ext_warp_phase(offset)?])
+        Ok(&EXT_WARPED_FILTERS[ext_warp_phase(off)?])
     };
     let (ix4, iy4) = (x4 >> WARPEDMODEL_PREC_BITS, y4 >> WARPEDMODEL_PREC_BITS);
     let intermediate_height =
@@ -894,11 +881,12 @@ fn ext_warp_predict_scaled<S: Simd>(
             .enumerate()
             .take(intermediate_height)
         {
-            let row =
-                (iy4 + k as i64 - 2).clamp(i64::from(params.first_y), i64::from(params.last_y));
+            let row = (iy4 + k as i64 - 2)
+                .clamp(i64::from(params.first_y), i64::from(params.last_y))
+                as usize;
             let (low, high) = match reference {
-                WarpRef::U8(r) => clamped_span(simd, r.row(row as usize), columns),
-                WarpRef::U16(r) => clamped_span(simd, r.row(row as usize), columns),
+                WarpRef::U8(r) => clamped_span(simd, r.row(row), columns),
+                WarpRef::U16(r) => clamped_span(simd, r.row(row), columns),
             };
             let line = [low.to_array(), high.to_array(), [0; 8]];
             let dot = |l: usize| {
@@ -911,15 +899,19 @@ fn ext_warp_predict_scaled<S: Simd>(
                     i16x8::load_array(simd, horiz_taps[l]),
                 )
             };
-            let sums = fold(fold(dot(0), dot(1)), fold(dot(2), dot(3)));
-            *row_out = ((sums + (1 << (INTER_ROUND0 - 1))) >> INTER_ROUND0).to_array();
+            *row_out = ((fold(fold(dot(0), dot(1)), fold(dot(2), dot(3)))
+                + (1 << (INTER_ROUND0 - 1)))
+                >> INTER_ROUND0)
+                .to_array();
         }
         let mut out = [0i32; 16];
         for (k, out) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let mut sums = i32x4::splat(simd, 0);
-            for (row, &tap) in intermediate[rows[k]..].iter().zip(vert_taps[k]) {
-                sums += i32x4::load_array(simd, *row) * tap;
-            }
+            let sums = intermediate[rows[k]..]
+                .iter()
+                .zip(vert_taps[k])
+                .fold(i32x4::splat(simd, 0), |s, (r, &t)| {
+                    s + i32x4::load_array(simd, *r) * t
+                });
             *out = ((sums + (1i32 << (round1 - 1))) >> round1).to_array();
         }
         out
@@ -1096,8 +1088,7 @@ fn two_tap_vertical<S: Simd, V: SimdInt<S, Element = i16>>(
     } else {
         (bottom, top)
     };
-    let side = (side - main + (1 << (round1 - 1))) >> 7;
-    (main + side) >> (round1 - 7)
+    (main + ((side - main + (1 << (round1 - 1))) >> 7)) >> (round1 - 7)
 }
 
 fn interior_warp_source_origin<T: ReconSample>(
@@ -1105,11 +1096,15 @@ fn interior_warp_source_origin<T: ReconSample>(
     params: &WarpPredictBlockParams,
     projected: &ProjectedCenter,
 ) -> Option<(usize, usize)> {
-    let first_col = projected.x4_int.checked_sub(7)?;
-    let last_col = projected.x4_int.checked_add(7)?;
-    let first_row = projected.y4_int.checked_sub(7)?;
-    let last_row = projected.y4_int.checked_add(7)?;
-    let source_origin = (
+    let (first_col, last_col) = (
+        projected.x4_int.checked_sub(7)?,
+        projected.x4_int.checked_add(7)?,
+    );
+    let (first_row, last_row) = (
+        projected.y4_int.checked_sub(7)?,
+        projected.y4_int.checked_add(7)?,
+    );
+    let origin = (
         usize::try_from(first_col).ok()?,
         usize::try_from(first_row).ok()?,
     );
@@ -1117,9 +1112,9 @@ fn interior_warp_source_origin<T: ReconSample>(
         && last_col <= params.last_x
         && first_row >= params.first_y
         && last_row <= params.last_y
-        && usize::try_from(last_col).is_ok_and(|col| col + 1 < reference.width())
-        && usize::try_from(last_row).is_ok_and(|row| row < reference.readable_rows()))
-    .then_some(source_origin)
+        && (last_col as usize) + 1 < reference.width()
+        && (last_row as usize) < reference.readable_rows())
+    .then_some(origin)
 }
 
 fn validate_params(params: &WarpPredictBlockParams) -> Result<()> {
@@ -1265,13 +1260,12 @@ fn clamped_columns<S: Simd>(
 ) -> (usize, u8x32<S>) {
     let view_last = i32::try_from(width.saturating_sub(1)).unwrap_or(i32::MAX);
     let (low, high) = (first_x.min(view_last), last_x.min(view_last));
-    let span_last = i32::try_from(width.saturating_sub(16)).unwrap_or(i32::MAX);
-    let start = first_col.clamp(low, high).min(span_last);
-    let lanes = i16x16::load_array(simd, core::array::from_fn(|lane| lane as i16))
-        + first_col.saturating_sub(start).clamp(-16, 16) as i16;
-    let lanes = lanes
-        .max((low - start).max(0) as i16)
-        .min((high - start).min(15) as i16);
+    let start = first_col
+        .clamp(low, high)
+        .min(i32::try_from(width.saturating_sub(16)).unwrap_or(i32::MAX));
+    let lanes = (i16x16::load_array(simd, core::array::from_fn(|l| l as i16))
+        + first_col.saturating_sub(start).clamp(-16, 16) as i16)
+        .clamp((low - start).max(0) as i16, (high - start).min(15) as i16);
     (
         start as usize,
         (lanes * 0x0202 + 0x0100).bitcast::<u8x32<S>>(),
@@ -1410,7 +1404,7 @@ fn hadd_blocks<S: Simd>(simd: S, a: i32x8<S>, b: i32x8<S>) -> i32x8<S> {
 }
 
 #[cfg(target_arch = "x86_64")]
-fearless_simd::kernel!(
+fearless_simd::kernel! {
     #[inline(always)]
     fn avx2_hadd_blocks(
         _avx2: Avx2,
@@ -1419,7 +1413,7 @@ fearless_simd::kernel!(
     ) -> core::arch::x86_64::__m256i {
         core::arch::x86_64::_mm256_hadd_epi32(a, b)
     }
-);
+}
 
 #[cfg(not(target_arch = "x86_64"))]
 #[allow(clippy::inline_always)]
@@ -1427,27 +1421,25 @@ fearless_simd::kernel!(
 fn transpose_warp_taps<S: Simd>(
     rows: [i16x8<S>; WARPED_BLOCK_SIZE],
 ) -> [i16x8<S>; WARP_FILTER_TAPS] {
-    let words = |a: i16x8<S>, b: i16x8<S>| {
-        let (low, high) = a.bitcast::<i32x4<S>>().interleave(b.bitcast::<i32x4<S>>());
-        (low.bitcast::<i16x8<S>>(), high.bitcast::<i16x8<S>>())
-    };
-    let quads = |a: i16x8<S>, b: i16x8<S>| {
-        let (low, high) = a.bitcast::<i64x2<S>>().interleave(b.bitcast::<i64x2<S>>());
-        [low.bitcast::<i16x8<S>>(), high.bitcast::<i16x8<S>>()]
-    };
-    let ones: [(i16x8<S>, i16x8<S>); 4] =
+    let words =
+        |a: i16x8<S>, b: i16x8<S>| a.bitcast::<i32x4<S>>().interleave(b.bitcast::<i32x4<S>>());
+    let quads =
+        |a: i32x4<S>, b: i32x4<S>| a.bitcast::<i64x2<S>>().interleave(b.bitcast::<i64x2<S>>());
+    let o: [(i16x8<S>, i16x8<S>); 4] =
         core::array::from_fn(|k| rows[2 * k].interleave(rows[2 * k + 1]));
-    let pairs = [
-        words(ones[0].0, ones[1].0),
-        words(ones[0].1, ones[1].1),
-        words(ones[2].0, ones[3].0),
-        words(ones[2].1, ones[3].1),
+    let p = [
+        words(o[0].0, o[1].0),
+        words(o[0].1, o[1].1),
+        words(o[2].0, o[3].0),
+        words(o[2].1, o[3].1),
     ];
-    let [t0, t1] = quads(pairs[0].0, pairs[2].0);
-    let [t2, t3] = quads(pairs[0].1, pairs[2].1);
-    let [t4, t5] = quads(pairs[1].0, pairs[3].0);
-    let [t6, t7] = quads(pairs[1].1, pairs[3].1);
-    [t0, t1, t2, t3, t4, t5, t6, t7]
+    let (q0, q1, q2, q3) = (
+        quads(p[0].0, p[2].0),
+        quads(p[0].1, p[2].1),
+        quads(p[1].0, p[3].0),
+        quads(p[1].1, p[3].1),
+    );
+    [q0.0, q0.1, q1.0, q1.1, q2.0, q2.1, q3.0, q3.1].map(Bytes::bitcast)
 }
 
 #[inline]
@@ -1459,6 +1451,19 @@ fn build_output<S: Simd>(
     round1: u32,
     mut store: impl FnMut(usize, i32x8<S>) -> Result<()>,
 ) -> Result<()> {
+    #[cfg(target_arch = "aarch64")]
+    if shear.gamma == 0
+        && shear.delta != 0
+        && let Some(neon) = simd.level().as_neon()
+    {
+        for row in 0..WARPED_BLOCK_SIZE {
+            let taps = &WARPED_TAPS[filter_index(projected.sy4 + shear.delta * (row as i32 - 4))];
+            let sum =
+                i32x8::load_array(simd, neon_warp::uniform_rows(neon, intermediate, row, taps));
+            store(row, (sum + (1i32 << (round1 - 1))) >> round1)?;
+        }
+        return Ok(());
+    }
     let weights = |offset| {
         if shear.gamma == 0 {
             uniform_weights(simd, projected.sy4 + offset)
@@ -1532,6 +1537,44 @@ fn tap_sum<S: Simd>(rows: [i16x8<S>; WARP_FILTER_TAPS], weights: &TapWeights<S>)
             high += h;
         }
         low.combine(high)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon_warp {
+    use super::Intermediate;
+    use core::arch::aarch64::*;
+    use fearless_simd::{Neon, SimdBase, SimdCombine, SimdFrom, i16x8, i32x4};
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn to_i32x8(t: Neon, low: int32x4_t, high: int32x4_t) -> [i32; 8] {
+        i32x4::<Neon>::simd_from(t, low)
+            .combine(i32x4::<Neon>::simd_from(t, high))
+            .to_array()
+    }
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn uniform_dot(t: Neon, rows: [int16x8_t; 8], taps: &[i16; 8]) -> [i32; 8] {
+        let taps: int16x8_t = i16x8::load_array_ref(t, taps).into();
+        let (mut low, mut high) = (
+            vmull_laneq_s16::<0>(vget_low_s16(rows[0]), taps),
+            vmull_high_laneq_s16::<0>(rows[0], taps),
+        );
+        macro_rules! acc { ($($k:literal),+) => { $(
+            low = vmlal_laneq_s16::<$k>(low, vget_low_s16(rows[$k]), taps);
+            high = vmlal_high_laneq_s16::<$k>(high, rows[$k], taps);
+        )+ }; }
+        acc!(1, 2, 3, 4, 5, 6, 7);
+        to_i32x8(t, low, high)
+    }
+
+    fearless_simd::kernel! {
+        #[inline(always)]
+        pub(super) fn uniform_rows(t: Neon, intermediate: &Intermediate, row: usize, taps: &[i16; 8]) -> [i32; 8] {
+            uniform_dot(t, core::array::from_fn(|tap| intermediate.get(row + tap).map_or(vdupq_n_s16(0), |l| i16x8::load_array_ref(t, l).into())), taps)
+        }
     }
 }
 
@@ -1648,7 +1691,7 @@ fn paired_column_taps<S: Simd>(
 }
 
 #[cfg(target_arch = "x86_64")]
-fearless_simd::kernel!(
+fearless_simd::kernel! {
     #[inline(always)]
     fn avx2_paired_column_taps(
         _avx2: Avx2,
@@ -1662,14 +1705,8 @@ fearless_simd::kernel!(
             _mm256_inserti128_si256::<1>(_mm256_zextsi128_si256(columns[col]), columns[col + 4])
         };
         let (near, far) = ((half(0), half(1)), (half(2), half(3)));
-        let low = (
-            _mm256_unpacklo_epi32(near.0, near.1),
-            _mm256_unpacklo_epi32(far.0, far.1),
-        );
-        let high = (
-            _mm256_unpackhi_epi32(near.0, near.1),
-            _mm256_unpackhi_epi32(far.0, far.1),
-        );
+        let low = (_mm256_unpacklo_epi32(near.0, near.1), _mm256_unpacklo_epi32(far.0, far.1));
+        let high = (_mm256_unpackhi_epi32(near.0, near.1), _mm256_unpackhi_epi32(far.0, far.1));
         [
             _mm256_unpacklo_epi64(low.0, low.1),
             _mm256_unpackhi_epi64(low.0, low.1),
@@ -1677,7 +1714,7 @@ fearless_simd::kernel!(
             _mm256_unpackhi_epi64(high.0, high.1),
         ]
     }
-);
+}
 
 #[expect(clippy::inline_always)]
 #[inline(always)]

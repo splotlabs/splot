@@ -15,7 +15,7 @@ const CHROMA_BIT: u8 = 1 << 1;
 
 gen_structs! {
     #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct LosslessBlockGrid { mi_rows: usize, mi_cols: usize, cells: Vec<u8> }
+    pub struct LosslessBlockGrid { mi_rows: usize, mi_cols: usize, row_offset: usize, cells: Vec<u8> }
 }
 
 impl LosslessBlockGrid {
@@ -40,7 +40,12 @@ impl LosslessBlockGrid {
             cells.clear();
             cells.try_reserve_exact(count).map_err(|_| splot_recon::ReconError::WorkspaceAllocationFailed { plane: PlaneId::Y, context: "lossless block grid" })?;
             cells.resize(count, 0);
-            Ok(Self { mi_rows, mi_cols, cells })
+            Ok(Self { mi_rows, mi_cols, row_offset: 0, cells })
+        };
+        pub(crate) fn window_slice(&self, row_start: usize, row_end: usize) -> Self => {
+            let (s, e) = (row_start.min(self.mi_rows), row_end.min(self.mi_rows));
+            let cells = self.cells.get(s * self.mi_cols..e * self.mi_cols).unwrap_or(&[]).to_vec();
+            Self { mi_rows: e - s, mi_cols: self.mi_cols, row_offset: s, cells }
         };
         pub(crate) fn from_deblock_blocks_reusing((mi_rows, mi_cols): (usize, usize), luma_blocks: &[DeblockBlock], chroma_blocks: &[DeblockBlock], cells: Vec<u8>) -> Result<Self> => {
             let mut grid = Self::new_reusing((mi_rows, mi_cols), cells)?;
@@ -55,8 +60,10 @@ impl LosslessBlockGrid {
         #[inline]
         pub(crate) fn cdef_planes(&self, mi_row: usize, mi_col: usize) -> (bool, bool) => {
             let mut mask = 0u8;
-            for rr in mi_row..mi_row.saturating_add(CDEF_BLOCK_MI).min(self.mi_rows) {
-                for cc in mi_col..mi_col.saturating_add(CDEF_BLOCK_MI).min(self.mi_cols) { mask |= cell(&self.cells, self.mi_rows, self.mi_cols, rr, cc); }
+            for rr in mi_row..mi_row.saturating_add(CDEF_BLOCK_MI).min(self.row_offset + self.mi_rows) {
+                if let Some(lr) = rr.checked_sub(self.row_offset) {
+                    for cc in mi_col..mi_col.saturating_add(CDEF_BLOCK_MI) { mask |= cell(&self.cells, self.mi_rows, self.mi_cols, lr, cc); }
+                }
             }
             (mask & LUMA_BIT != 0, mask & CHROMA_BIT != 0)
         };
@@ -64,7 +71,7 @@ impl LosslessBlockGrid {
             let bit = if plane_id == PlaneId::Y { LUMA_BIT } else { CHROMA_BIT };
             let mi_col = x.checked_shl(sub_x as u32).unwrap_or(usize::MAX) / MI_SIZE;
             let mi_row = y.checked_shl(sub_y as u32).unwrap_or(usize::MAX) / MI_SIZE;
-            cell(&self.cells, self.mi_rows, self.mi_cols, mi_row, mi_col) & bit != 0
+            mi_row.checked_sub(self.row_offset).is_some_and(|lr| cell(&self.cells, self.mi_rows, self.mi_cols, lr, mi_col) & bit != 0)
         };
     }
 }

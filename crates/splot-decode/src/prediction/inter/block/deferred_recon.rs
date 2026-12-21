@@ -151,7 +151,7 @@ impl PendingInterBlock {
             })
         };
         #[cfg_attr(not(debug_assertions), inline(always))]
-        pub(super) fn resolve(&self, state: &mut MvResolutionState<'_>, (mi_row, mi_col, bw4, bh4): (usize, usize, usize, usize)) -> Result<ResolvedInter> => {
+        pub(super) fn resolve_inter(&mut self, state: &mut MvResolutionState<'_>, (mi_row, mi_col, bw4, bh4): (usize, usize, usize, usize)) -> Result<ResolvedInter> => {
             let syntax = &self.syntax;
             let ParsedInterBlock { ref_frame0, bawp, interintra, optflow_distances } = self.block;
             let (ref_frame1, kind) = match &syntax.motion {
@@ -167,7 +167,7 @@ impl PendingInterBlock {
             let block = super::InterBlock {
                 ref_frame0, ref_frame1, mv: resolved.mv[0], mv1: resolved.mv[1], interp: syntax.interp,
                 warp_params: resolved.warp_params, bawp, interintra, compound_blend: resolved.blend,
-                optflow_distances, residual: self.residual.clone(),
+                optflow_distances, residual: self.residual.take(),
             };
             #[cfg(feature = "block-evidence")]
             if let Some(evidence) = &state.evidence {

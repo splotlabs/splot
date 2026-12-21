@@ -147,8 +147,10 @@ pub(super) fn section<T: ReconSample>(
     #[cfg(target_arch = "aarch64")]
     if let Some(token) = backend.neon_token() {
         let reference = reference.as_u8()?;
-        let window = Window::resolve(reference, origin, projected, params)?;
-        return Some(neon::section(token, &window, shear, phases, round1));
+        if let Some(window) = Window::resolve(reference, origin, projected, params) {
+            return Some(neon::section(token, &window, shear, phases, round1));
+        }
+        return neon::clipped(token, reference, params, projected, shear, phases, round1);
     }
     let _ = (
         backend, kernels, reference, shear, phases, origin, params, round1,
@@ -340,80 +342,35 @@ mod avx2 {
     const SHUFFLE_A: [u8; 32] = shuffle(0);
     const SHUFFLE_B: [u8; 32] = shuffle(2);
 
-    fearless_simd::kernel!(
+    fearless_simd::kernel! {
         #[inline]
-        pub(super) fn section(
-            t: Avx2,
-            window: &Window<'_>,
-            shear: [i32; 4],
-            phases: [i32; 2],
-            round1: u32,
-        ) -> [[i32; 8]; 8] {
+        pub(super) fn section(t: Avx2, window: &Window<'_>, shear: [i32; 4], phases: [i32; 2], round1: u32) -> [[i32; 8]; 8] {
             let shift = _mm_cvtsi32_si128(round1 as i32 + 8);
             warp_sums(t, window, shear, phases, round1)
                 .map(|sum| i32x8::<Avx2>::simd_from(t, _mm256_sra_epi32(sum, shift)).to_array())
         }
-    );
+    }
 
-    fearless_simd::kernel!(
-        pub(super) fn clipped(
-            t: Avx2,
-            reference: &PlaneSlice<'_, u8>,
-            params: &super::WarpPredictBlockParams,
-            projected: &super::ProjectedCenter,
-            shear: [i32; 4],
-            phases: [i32; 2],
-            round1: u32,
-        ) -> Option<[[i32; 8]; 8]> {
+    fearless_simd::kernel! {
+        pub(super) fn clipped(t: Avx2, reference: &PlaneSlice<'_, u8>, params: &super::WarpPredictBlockParams, projected: &super::ProjectedCenter, shear: [i32; 4], phases: [i32; 2], round1: u32) -> Option<[[i32; 8]; 8]> {
             let width = reference.width();
-            if width < 16 {
-                return None;
-            }
+            if width < 16 { return None; }
             let limit = (width - 1).min(i32::MAX as usize) as i64;
-            let (lo, hi) = (
-                i64::from(params.first_x).min(limit),
-                i64::from(params.last_x).min(limit),
-            );
-            let column = i64::from(projected.x4_int) - 7;
-            let start = (column.clamp(lo, hi) as usize).min(width - 16);
-            let indices: __m128i = u8x16::load_array(
-                t,
-                core::array::from_fn(|i| ((column + i as i64).clamp(lo, hi) - start as i64) as u8),
-            )
-            .into();
+            let (lo, hi, col) = (i64::from(params.first_x).min(limit), i64::from(params.last_x).min(limit), i64::from(projected.x4_int) - 7);
+            let start = (col.clamp(lo, hi) as usize).min(width - 16);
+            let indices: __m128i = u8x16::load_array(t, core::array::from_fn(|i| ((col + i as i64).clamp(lo, hi) - start as i64) as u8)).into();
             let mut samples = [[0u8; 16]; 15];
             for (i, out) in samples.iter_mut().enumerate() {
-                let y = (i64::from(projected.y4_int) + i as i64 - 7)
-                    .clamp(i64::from(params.first_y), i64::from(params.last_y));
-                let src = reference
-                    .row(y as usize)
-                    .get(start..)?
-                    .first_chunk::<16>()?;
-                let v = _mm_shuffle_epi8(u8x16::load_array_ref(t, src).into(), indices);
-                u8x16::<Avx2>::simd_from(t, v).store_array(out);
+                let y = (i64::from(projected.y4_int) + i as i64 - 7).clamp(i64::from(params.first_y), i64::from(params.last_y));
+                u8x16::<Avx2>::simd_from(t, _mm_shuffle_epi8(u8x16::load_array_ref(t, reference.row(y as usize).get(start..)?.first_chunk::<16>()?).into(), indices)).store_array(out);
             }
-            Some(section(
-                t,
-                &Window {
-                    rows: samples.as_flattened(),
-                    column: 0,
-                    stride: 16,
-                },
-                shear,
-                phases,
-                round1,
-            ))
+            Some(section(t, &Window { rows: samples.as_flattened(), column: 0, stride: 16 }, shear, phases, round1))
         }
-    );
+    }
 
-    fearless_simd::kernel!(
+    fearless_simd::kernel! {
         #[inline]
-        pub(super) fn put_row(
-            t: Avx2,
-            reference: &PlaneSlice<'_, u8>,
-            placed: Placed<'_>,
-            output: &mut [u8],
-        ) -> u64 {
+        pub(super) fn put_row(t: Avx2, reference: &PlaneSlice<'_, u8>, placed: Placed<'_>, output: &mut [u8]) -> u64 {
             const ROUND1: i32 = INTER_ROUND1_NON_COMPOUND as i32;
             let (_, shear, _, stride) = placed;
             sections(reference, placed, output, |window, phases, target| {
@@ -424,22 +381,16 @@ mod avx2 {
                         _mm256_srai_epi32::<{ ROUND1 + 8 }>(rows[1]),
                     ));
                     let bytes = _mm256_packus_epi16(words, words);
-                    let lines = [
-                        _mm_cvtsi128_si64(_mm256_castsi256_si128(bytes)),
-                        _mm_cvtsi128_si64(_mm256_extracti128_si256::<1>(bytes)),
-                    ];
+                    let lines = [_mm_cvtsi128_si64(_mm256_castsi256_si128(bytes)), _mm_cvtsi128_si64(_mm256_extracti128_si256::<1>(bytes))];
                     for (row, line) in (2 * pair..).zip(lines) {
-                        if let Some(slot) = target
-                            .get_mut(row * stride..)
-                            .and_then(<[u8]>::first_chunk_mut::<8>)
-                        {
+                        if let Some(slot) = target.get_mut(row * stride..).and_then(<[u8]>::first_chunk_mut::<8>) {
                             *slot = line.to_le_bytes();
                         }
                     }
                 }
             })
         }
-    );
+    }
 
     #[inline]
     #[target_feature(enable = "avx2")]
@@ -582,7 +533,7 @@ mod neon {
     use crate::subpel_mc::dot;
     use crate::warp_prediction::{INTER_ROUND0, INTER_ROUND1_NON_COMPOUND};
     use core::arch::aarch64::*;
-    use fearless_simd::{Neon, SimdBase, SimdCombine, SimdInto, i16x8, i32x4, u8x16};
+    use fearless_simd::{Neon, SimdBase, SimdCombine, SimdFrom, SimdInto, i16x8, i32x4, u8x16};
 
     const fn column_pair(first: usize) -> [u8; 16] {
         let mut out = [0; 16];
@@ -602,56 +553,52 @@ mod neon {
         column_pair(6),
     ];
 
-    fearless_simd::kernel!(
+    fearless_simd::kernel! {
         #[inline]
-        pub(super) fn section(
-            t: Neon,
-            window: &Window<'_>,
-            shear: [i32; 4],
-            phases: [i32; 2],
-            round1: u32,
-        ) -> [[i32; 8]; 8] {
+        pub(super) fn section(t: Neon, window: &Window<'_>, shear: [i32; 4], phases: [i32; 2], round1: u32) -> [[i32; 8]; 8] {
             let shift = vdupq_n_s32(-(round1 as i32));
             let mut out = [[0i32; 8]; 8];
             for (out, [low, high]) in out.iter_mut().zip(dot::run(t, Sums(window, shear, phases))) {
-                let low: i32x4<Neon> = vrshlq_s32(low, shift).simd_into(t);
-                let high: i32x4<Neon> = vrshlq_s32(high, shift).simd_into(t);
-                low.combine(high).store_array(out);
+                let (lo, hi): (i32x4<Neon>, i32x4<Neon>) = (vrshlq_s32(low, shift).simd_into(t), vrshlq_s32(high, shift).simd_into(t));
+                lo.combine(hi).store_array(out);
             }
             out
         }
-    );
+    }
 
-    fearless_simd::kernel!(
+    fearless_simd::kernel! {
+        pub(super) fn clipped(t: Neon, reference: &PlaneSlice<'_, u8>, params: &super::WarpPredictBlockParams, projected: &super::ProjectedCenter, shear: [i32; 4], phases: [i32; 2], round1: u32) -> Option<[[i32; 8]; 8]> {
+            let width = reference.width();
+            if width < 16 { return None; }
+            let limit = (width - 1).min(i32::MAX as usize) as i64;
+            let (lo, hi, col) = (i64::from(params.first_x).min(limit), i64::from(params.last_x).min(limit), i64::from(projected.x4_int) - 7);
+            let start = (col.clamp(lo, hi) as usize).min(width - 16);
+            let indices: uint8x16_t = u8x16::load_array(t, core::array::from_fn(|i| ((col + i as i64).clamp(lo, hi) - start as i64) as u8)).into();
+            let mut samples = [[0u8; 16]; 15];
+            for (i, out) in samples.iter_mut().enumerate() {
+                let y = (i64::from(projected.y4_int) + i as i64 - 7).clamp(i64::from(params.first_y), i64::from(params.last_y));
+                u8x16::<Neon>::simd_from(t, vqtbl1q_u8(u8x16::load_array_ref(t, reference.row(y as usize).get(start..)?.first_chunk::<16>()?).into(), indices)).store_array(out);
+            }
+            Some(section(t, &Window { rows: samples.as_flattened(), column: 0, stride: 16 }, shear, phases, round1))
+        }
+    }
+
+    fearless_simd::kernel! {
         #[inline]
-        pub(super) fn put_row(
-            t: Neon,
-            reference: &PlaneSlice<'_, u8>,
-            placed: Placed<'_>,
-            output: &mut [u8],
-        ) -> u64 {
+        pub(super) fn put_row(t: Neon, reference: &PlaneSlice<'_, u8>, placed: Placed<'_>, output: &mut [u8]) -> u64 {
             const ROUND1: i32 = INTER_ROUND1_NON_COMPOUND as i32;
             let (_, shear, _, stride) = placed;
             sections(reference, placed, output, |window, phases, target| {
-                for (row, [low, high]) in dot::run(t, Sums(window, shear, phases))
-                    .into_iter()
-                    .enumerate()
-                {
-                    let words = vcombine_u16(
-                        vqrshrun_n_s32::<ROUND1>(low),
-                        vqrshrun_n_s32::<ROUND1>(high),
-                    );
+                for (row, [low, high]) in dot::run(t, Sums(window, shear, phases)).into_iter().enumerate() {
+                    let words = vcombine_u16(vqrshrun_n_s32::<ROUND1>(low), vqrshrun_n_s32::<ROUND1>(high));
                     let line = vget_lane_u64::<0>(vreinterpret_u64_u8(vqmovn_u16(words)));
-                    if let Some(slot) = target
-                        .get_mut(row * stride..)
-                        .and_then(<[u8]>::first_chunk_mut::<8>)
-                    {
+                    if let Some(slot) = target.get_mut(row * stride..).and_then(<[u8]>::first_chunk_mut::<8>) {
                         *slot = line.to_le_bytes();
                     }
                 }
             })
         }
-    );
+    }
 
     const fn window(first: usize) -> [u8; 16] {
         let mut out = [0; 16];
@@ -720,22 +667,12 @@ mod neon {
         }
     }
 
-    fearless_simd::kernel!(
+    fearless_simd::kernel! {
         #[inline]
-        fn mla_sums(
-            t: Neon,
-            window: &Window<'_>,
-            shear: [i32; 4],
-            phases: [i32; 2],
-        ) -> [[int32x4_t; 2]; 8] {
-            vertical(
-                t,
-                mla_rows(t, window, shear[0], shear[1], phases[0]),
-                shear,
-                phases[1],
-            )
+        fn mla_sums(t: Neon, window: &Window<'_>, shear: [i32; 4], phases: [i32; 2]) -> [[int32x4_t; 2]; 8] {
+            vertical(t, mla_rows(t, window, shear[0], shear[1], phases[0]), shear, phases[1])
         }
-    );
+    }
 
     #[inline]
     fn step(shear: i32) -> u32 {

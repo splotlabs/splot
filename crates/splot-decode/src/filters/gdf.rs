@@ -44,6 +44,11 @@ impl GdfReferenceContext {
 impl GdfBlockGrid {
     def_fns! {
         pub(crate) fn into_values(self) -> Vec<u8> => self.values;
+        pub(crate) fn write_tile_row(&mut self, row: usize, col_start: usize, src: &[u8]) => {
+            if let Some(dst) = self.values.get_mut(row * self.cols + col_start..row * self.cols + col_start + src.len()) {
+                for (d, &v) in dst.iter_mut().zip(src) { if v <= 1 { *d = v; } }
+            }
+        };
         pub fn new(block_size: usize, rows: usize, cols: usize, values: Vec<u8>) -> Option<Self> => {
             let expected = rows.checked_mul(cols)?;
             if block_size == 0 || !block_size.is_multiple_of(MI_SIZE) || rows == 0 || cols == 0 || values.len() != expected || values.iter().any(|&v| v > 1) { return None; }

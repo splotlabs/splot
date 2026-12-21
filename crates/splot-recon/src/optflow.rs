@@ -75,15 +75,15 @@ fn prepare_optflow_deltas<P: ReconSample>(
     if distances.contains(&0) {
         return Ok(None);
     }
-    let mut weights = Weights {
+    Ok(Some(Weights {
         distances: reduce_distances(distances),
-        downshift: u32::from(bit_depth.bits().saturating_sub(8)),
+        downshift: if P::u8_slice(&[]).is_some() {
+            0
+        } else {
+            u32::from(bit_depth.bits().saturating_sub(8))
+        },
         max: bit_depth.max_sample(),
-    };
-    if P::u8_slice(&[]).is_some() {
-        weights.downshift = 0;
-    }
-    Ok(Some(weights))
+    }))
 }
 
 /// Derives AV2 § 7.13.3.9 optical-flow deltas for each `unit_size` square using `backend`.
@@ -351,10 +351,10 @@ fn tile_8x8<S: Simd, P: ReconSample>(
         weighted_difference_row(first, second, weights.distances, weights.downshift)
     });
     let (weighted, difference) = (pairs.map(|pair| pair.0), pairs.map(|pair| pair.1));
-    let halves = pair_sums(simd, weighted, difference);
     if !quarters {
-        return whole_8x8(halves).map(|sum| [sum; 8]);
+        return whole_8x8_of(simd, weighted, difference).map(|sum| [sum; 8]);
     }
+    let halves = pair_sums(simd, weighted, difference);
     let mut units = [[16; 8], [16; 8], [0; 8], [0; 8], [0; 8]];
     for (half, sums) in halves.iter().enumerate() {
         for (units, &lanes) in units.iter_mut().zip(sums) {
@@ -606,13 +606,7 @@ fn unit_8x8<S: Simd>(
 ) -> bool {
     splot_core::in_scope!(simd, {
         let downshift = u32::from(bit_depth.bits().saturating_sub(8));
-        let sad = first
-            .iter()
-            .zip(second)
-            .fold(u16x16::splat(simd, 0), |sum, (&a, &b)| {
-                sum + (a - b).unsigned_abs()
-            })
-            .reduce_sum();
+        let sad = unit_sad_8x8(simd, first, second);
         if u32::from(sad) >> downshift < threshold {
             return false;
         }
@@ -622,13 +616,66 @@ fn unit_8x8<S: Simd>(
             let pairs: [(i16x16<S>, i16x16<S>); 4] = core::array::from_fn(|pair| {
                 weighted_difference_row(first[pair], second[pair], distances, downshift)
             });
-            let (weighted, difference) = (pairs.map(|pair| pair.0), pairs.map(|pair| pair.1));
-            unit = whole_8x8(pair_sums(simd, weighted, difference));
+            unit = whole_8x8_of(simd, pairs.map(|p| p.0), pairs.map(|p| p.1));
         }
         for (lanes, sum) in sums.iter_mut().zip(unit) {
             lanes[lane % 8] = sum;
         }
         true
+    })
+}
+
+#[expect(clippy::inline_always)]
+#[inline(always)]
+fn unit_sad_8x8<S: Simd>(simd: S, first: &[i16x16<S>; 4], second: &[i16x16<S>; 4]) -> u16 {
+    first
+        .iter()
+        .zip(second)
+        .fold(u16x16::splat(simd, 0), |s, (&a, &b)| {
+            s + (a - b).unsigned_abs()
+        })
+        .reduce_sum()
+}
+
+#[expect(clippy::inline_always)]
+#[inline(always)]
+fn whole_8x8_of<S: Simd>(
+    simd: S,
+    weighted: [i16x16<S>; 4],
+    difference: [i16x16<S>; 4],
+) -> [i32; 5] {
+    #[cfg(target_arch = "aarch64")]
+    if let Some(neon) = simd.level().as_neon() {
+        return neon_sums::whole_8x8(neon, &weighted, &difference);
+    }
+    whole_8x8(pair_sums(simd, weighted, difference))
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+macro_rules! rows_grads_8x8 {
+    ($w:expr) => {
+        [
+            row_8x8_gradients::<S, 0>($w),
+            row_8x8_gradients::<S, 1>($w),
+            row_8x8_gradients::<S, 2>($w),
+            row_8x8_gradients::<S, 3>($w),
+            row_8x8_gradients::<S, 4>($w),
+            row_8x8_gradients::<S, 5>($w),
+            row_8x8_gradients::<S, 6>($w),
+            row_8x8_gradients::<S, 7>($w),
+        ]
+    };
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn split_rows<S: Simd>(simd: S, pairs: &[i16x16<S>; 4]) -> [i16x8<S>; 8] {
+    let halves = pairs.map(|pair| simd.split_i16x16(pair));
+    core::array::from_fn(|r| {
+        if r & 1 == 0 {
+            halves[r / 2].0
+        } else {
+            halves[r / 2].1
+        }
     })
 }
 
@@ -642,19 +689,11 @@ fn pair_sums<S: Simd>(
     #[cfg(target_arch = "x86_64")]
     return x86_sums::sums(simd, weighted, difference);
     #[cfg(not(target_arch = "x86_64"))]
-    {
-        let rows = |pairs: [i16x16<S>; 4]| -> [i16x8<S>; 8] {
-            let halves = pairs.map(|pair| simd.split_i16x16(pair));
-            core::array::from_fn(|row| {
-                if row % 2 == 0 {
-                    halves[row / 2].0
-                } else {
-                    halves[row / 2].1
-                }
-            })
-        };
-        rows_8x8_sums(simd, &rows(weighted), &rows(difference))
-    }
+    rows_8x8_sums(
+        simd,
+        &split_rows(simd, &weighted),
+        &split_rows(simd, &difference),
+    )
 }
 
 #[expect(clippy::inline_always)]
@@ -812,16 +851,7 @@ fn rows_8x8_sums<S: Simd>(
     weighted: &[i16x8<S>; 8],
     difference: &[i16x8<S>; 8],
 ) -> [[i32x8<S>; 5]; 2] {
-    let gradients = [
-        row_8x8_gradients::<S, 0>(weighted),
-        row_8x8_gradients::<S, 1>(weighted),
-        row_8x8_gradients::<S, 2>(weighted),
-        row_8x8_gradients::<S, 3>(weighted),
-        row_8x8_gradients::<S, 4>(weighted),
-        row_8x8_gradients::<S, 5>(weighted),
-        row_8x8_gradients::<S, 6>(weighted),
-        row_8x8_gradients::<S, 7>(weighted),
-    ];
+    let gradients = rows_grads_8x8!(weighted);
     let mut halves = [[i32x8::splat(simd, 0); 5]; 2];
     let accumulate =
         |sums: &mut [i32x8<S>; 5], rows: &[(i16x8<S>, i16x8<S>)], difference: &[i16x8<S>]| {
@@ -874,6 +904,46 @@ fn accumulate_unit_sums<S: Simd>(
                 low + high
             };
             *sum += half(products[0].0, products[1].0).combine(half(products[0].1, products[1].1));
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon_sums {
+    use super::{row_8x8_gradients, split_rows};
+    use core::arch::aarch64::*;
+    use fearless_simd::{Neon, Simd, SimdBase, i16x8, i16x16};
+
+    macro_rules! mac {
+        ($s:expr, $a:expr, $b:expr) => {{
+            let (s, a, b) = ($s, $a, $b);
+            vmlal_high_s16(vmlal_s16(s, vget_low_s16(a), vget_low_s16(b)), a, b)
+        }};
+    }
+
+    #[inline]
+    pub(super) fn whole_8x8<S: Simd>(t: Neon, w: &[i16x16<S>; 4], d: &[i16x16<S>; 4]) -> [i32; 5] {
+        let simd = w[0].simd;
+        let (w, d) = (split_rows(simd, w), split_rows(simd, d));
+        let g = rows_grads_8x8!(&w);
+        whole_8x8_kernel(
+            t,
+            g.map(|(u, v)| [u.to_array(), v.to_array()]),
+            d.map(SimdBase::to_array),
+        )
+    }
+
+    fearless_simd::kernel! {
+        #[inline(always)]
+        fn whole_8x8_kernel(t: Neon, gradients: [[[i16; 8]; 2]; 8], difference: [[i16; 8]; 8]) -> [i32; 5] {
+            let mut acc = [vdupq_n_s32(0); 5];
+            for (&[u, v], &w) in gradients.iter().zip(&difference) {
+                let (u, v, w): (int16x8_t, int16x8_t, int16x8_t) = (
+                    i16x8::load_array(t, u).into(), i16x8::load_array(t, v).into(), i16x8::load_array(t, w).into(),
+                );
+                for (sum, (l, r)) in acc.iter_mut().zip([(u, u), (v, v), (u, v), (u, w), (v, w)]) { *sum = mac!(*sum, l, r); }
+            }
+            [vaddvq_s32(acc[0]) + 64, vaddvq_s32(acc[1]) + 64, vaddvq_s32(acc[2]), vaddvq_s32(acc[3]), vaddvq_s32(acc[4])]
         }
     }
 }

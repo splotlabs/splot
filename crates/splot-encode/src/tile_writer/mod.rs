@@ -139,9 +139,11 @@ impl KeyFrameTileWriter {
         if tile == 0 {
             DIP_NEW.with_borrow_mut(std::collections::HashSet::clear);
         }
+        let mut symbols = SymbolEncoder::with_config(config);
+        symbols.pre_reserve(2048);
         Ok(Self {
             syntax,
-            symbols: SymbolEncoder::with_config(config),
+            symbols,
             tile,
             origin: (rows.start, cols.start),
             sb_cols: cols.len().div_ceil(sb4),
@@ -845,8 +847,18 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         node: PartitionNode,
         partition: Partition,
     ) -> Result<()> {
+        let options = self.syntax.partition_options(node)?;
+        self.write_partition_with_options(node, options, partition)
+    }
+
+    pub(crate) fn write_partition_with_options(
+        &mut self,
+        node: PartitionNode,
+        options: crate::encoder_syntax::PartitionOptions,
+        partition: Partition,
+    ) -> Result<()> {
         self.syntax
-            .write_partition(node, partition, self.sink)
+            .write_partition_with_options(node, options, partition, self.sink)
             .map_err(|error| match error {
                 EncoderSyntaxError::Unsupported(reason) => TileWriterError::Partition {
                     partition,
@@ -979,6 +991,8 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         if levels.len() < blocks.len() {
             levels.resize_with(blocks.len(), Vec::new);
         }
+        let mut block_eobs = core::mem::take(&mut self.scratch.eobs);
+        block_eobs.resize(blocks.len(), 0);
         let mut done_arr = [false; 64];
         let mut done_vec = Vec::new();
         let done = if blocks.len() <= done_arr.len() {
@@ -1007,13 +1021,34 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                     let [u_decision, v_decision] =
                         self.code_chroma_pair(coder, [&tx, &v], [&prediction, &v_prediction])?;
                     blocks[index].cctx = u_decision.cctx;
+                    let u_eob = if u_decision.levels.is_empty() {
+                        0
+                    } else {
+                        coeffs::eob(&tx, &u_decision.levels)?
+                    };
+                    let v_eob = if v_decision.levels.is_empty() {
+                        0
+                    } else {
+                        coeffs::eob(&v, &v_decision.levels)?
+                    };
+                    block_eobs[index] = u_eob;
+                    block_eobs[v_index] = v_eob;
                     if self.syntax.skips_pixel_recon() {
                         self.syntax.publish_unit_only(index)?;
                         self.syntax.publish_unit_only(v_index)?;
                     } else if u_decision.cctx == 0 {
-                        self.syntax.reconstruct_as(index, &tx, &u_decision.levels)?;
-                        self.syntax
-                            .reconstruct_as(v_index, &v, &v_decision.levels)?;
+                        self.syntax.reconstruct_as_with_eob(
+                            index,
+                            &tx,
+                            &u_decision.levels,
+                            u_eob,
+                        )?;
+                        self.syntax.reconstruct_as_with_eob(
+                            v_index,
+                            &v,
+                            &v_decision.levels,
+                            v_eob,
+                        )?;
                     } else {
                         let levels = [u_decision.levels.as_slice(), &v_decision.levels];
                         let u = &blocks[index];
@@ -1039,8 +1074,17 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                     ist: decision.ist,
                     ..*tx
                 };
+                let eob = if decision.levels.is_empty() || self.syntax.uses_fsc(tx) {
+                    None
+                } else {
+                    Some(coeffs::eob(tx, &decision.levels)?)
+                };
+                block_eobs[index] = eob.unwrap_or(0);
                 if self.syntax.skips_pixel_recon() {
                     self.syntax.publish_unit_only(index)?;
+                } else if let Some(eob) = eob {
+                    self.syntax
+                        .reconstruct_as_with_eob(index, tx, &decision.levels, eob)?;
                 } else {
                     self.syntax.reconstruct_as(index, tx, &decision.levels)?;
                 }
@@ -1071,22 +1115,21 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             .code_luma_tx_partition(leaf, tx_partition, |cdf, value| {
                 coeffs::write_symbol(sink, cdf, value)
             })?;
-        let mut eobs = core::mem::take(&mut self.scratch.eobs);
-        eobs.resize(blocks.len(), 0);
         let mut eob_u = 0;
         let mut coeff_grid = self.scratch.coeff_grid.take();
-        for ((tx, lvls), eob) in blocks.iter().zip(&levels).zip(&mut eobs) {
+        for ((tx, lvls), eob) in blocks.iter().zip(&levels).zip(&mut block_eobs) {
             if !planes.contains(&tx.plane) {
                 *eob = 0;
                 continue;
             }
+            let known_eob = (!self.syntax.uses_fsc(tx)).then_some(*eob);
             *eob = coeffs::write_coeffs_with_eob_in(
                 self.syntax,
                 self.sink,
                 tx,
                 lvls,
                 tx.plane == 2 && eob_u != 0,
-                None,
+                known_eob,
                 Some(&mut coeff_grid),
             )?;
             if tx.plane == 1 {
@@ -1098,10 +1141,10 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         if planes == (0..3) {
             self.syntax.publish_intra_leaf(leaf, modes)?;
             if let Some(filters) = self.filters.as_deref_mut() {
-                filters.record_leaf(self.syntax, leaf, &blocks, &eobs)?;
+                filters.record_leaf(self.syntax, leaf, &blocks, &block_eobs)?;
             }
         }
-        self.scratch.eobs = eobs;
+        self.scratch.eobs = block_eobs;
         for v in &mut levels {
             v.clear();
         }
@@ -1283,16 +1326,20 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                     .syntax
                     .inter_chroma_tx_type(leaf, &blocks[..index], &tx)?;
             }
-            let mut known_eob = None;
+            let mut known_eob;
             let (tx_type, _, _) = if coder.needs_prediction()
                 && (tx.plane > 0
                     || (dct_fast && !self.syntax.uses_tcq(&tx) && !self.syntax.uses_fsc(&tx)))
                 && let Some(res) = coder.code_workspace_into(self.syntax, &tx, &mut levels[index])
             {
                 let (mut tx_type, _, _) = res?;
+                known_eob = coder.take_last_eob();
                 if tx.plane == 0 && !levels[index].is_empty() {
                     let coded = TransformBlock { tx_type, ..tx };
-                    let eob = coeffs::eob(&coded, &levels[index])?;
+                    let eob = match known_eob {
+                        Some(eob) => eob,
+                        None => coeffs::eob(&coded, &levels[index])?,
+                    };
                     if let Some(new_type) = self.syntax.inferred_luma_tx_type(&coded, eob)?
                         && new_type != tx_type
                     {
@@ -1305,6 +1352,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                             (tx_type, _, _) = coder
                                 .code_workspace_into(self.syntax, &new_tx, &mut levels[index])
                                 .ok_or(TileWriterError::Shape("clipped workspace"))??;
+                            known_eob = coder.take_last_eob();
                         } else {
                             known_eob = Some(0);
                         }
@@ -1317,11 +1365,13 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                 if coder.needs_prediction() {
                     self.syntax.reconstruction_into(&tx, &mut prediction)?;
                 }
-                if tx.plane == 0 {
+                let res = if tx.plane == 0 {
                     self.code_luma_into(coder, &tx, &prediction, &mut levels[index])?
                 } else {
                     code_as_into(self.syntax, coder, &tx, &prediction, &mut levels[index])?
-                }
+                };
+                known_eob = coder.take_last_eob();
+                res
             };
             if tx.plane == 0 && tx_type != TxType::DctDct {
                 any_non_dct_luma = true;
@@ -1528,14 +1578,24 @@ pub(crate) fn snap_prediction(
             if modes.local_warp && syntax.compound_bases(leaf, &modes).is_err() {
                 modes.local_warp = false;
             }
-            let bases = syntax.compound_bases(leaf, &modes)?;
-            for (mv, base) in modes.mvs.iter_mut().zip(bases) {
-                if let Some(base) = base {
-                    *mv = if modes.amvd {
-                        snap_amvd(*mv, base)
-                    } else {
-                        snap_mv(*mv, base, step)
-                    };
+            if modes.local_warp
+                || matches!(
+                    modes.mode,
+                    CompoundMode::NewNear
+                        | CompoundMode::NearNew
+                        | CompoundMode::NewNew
+                        | CompoundMode::JointNew
+                )
+            {
+                let bases = syntax.compound_bases(leaf, &modes)?;
+                for (mv, base) in modes.mvs.iter_mut().zip(bases) {
+                    if let Some(base) = base {
+                        *mv = if modes.amvd {
+                            snap_amvd(*mv, base)
+                        } else {
+                            snap_mv(*mv, base, step)
+                        };
+                    }
                 }
             }
             InterPrediction::Compound(modes)

@@ -81,6 +81,7 @@ pub_enums! {
 pub(super) type SampleBuffers = (Vec<u8>, Vec<u16>);
 
 pub(super) enum Pred0Scratch<'a> {
+    Narrow(&'a mut Vec<i16>),
     Vec(&'a mut Vec<i32>),
     Slice(&'a mut [i32]),
 }
@@ -190,7 +191,7 @@ mc_fns! {
     };
 
     pub(crate) fn predict_compound_block[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, offset: ByteOffset, mc: &mut McScratch) -> Result<()> => {
-        if compound_average::predict_translational_direct(backend, sink, block, offset, &mut mc.compound_predictions[0])? { return Ok(()); }
+        if compound_average::predict_translational_direct(backend, sink, block, offset, mc)? { return Ok(()); }
         predict_compound_into(backend, sink, block, offset, mc)
     };
 
@@ -426,15 +427,21 @@ mc_fns! {
         output: &mut [T], output_stride: usize,
     ) -> splot_recon::Result<()> => {
         let n = params[0].w.checked_mul(params[0].h).ok_or(ReconError::ArithmeticOverflow { context: "compound prediction sample count" })?;
-        let pred0 = match pred0_scratch {
-            Pred0Scratch::Vec(buf) => grown(buf, n),
+        macro_rules! run {
+            ($pred0:expr) => {{
+                let p0 = $pred0;
+                subpel_predict_block_compound_intermediate_into_with_kernels(backend, kernels, first, &params[0], intermediate_scratch.as_deref_mut(), p0, params[0].w)?;
+                subpel_predict_block_compound_average_strided_into_with_kernels(backend, kernels, second, &params[1], p0, cwp_weight, intermediate_scratch, output, output_stride)
+            }};
+        }
+        match pred0_scratch {
+            Pred0Scratch::Narrow(buf) => run!(grown(buf, n)),
+            Pred0Scratch::Vec(buf) => run!(grown(buf, n)),
             Pred0Scratch::Slice(buf) => {
                 let actual = buf.len();
-                buf.get_mut(..n).ok_or(ReconError::BufferLengthMismatch { expected: n, actual })?
+                run!(buf.get_mut(..n).ok_or(ReconError::BufferLengthMismatch { expected: n, actual })?)
             }
-        };
-        subpel_predict_block_compound_intermediate_into_with_kernels(backend, kernels, first, &params[0], intermediate_scratch.as_deref_mut(), pred0, params[0].w)?;
-        subpel_predict_block_compound_average_strided_into_with_kernels(backend, kernels, second, &params[1], pred0, cwp_weight, intermediate_scratch, output, output_stride)
+        }
     };
 
     #[inline(always)]

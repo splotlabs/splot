@@ -472,7 +472,7 @@ struct ClippedLumaBounds {
     reason = "keep the luma downsample inside the selected SIMD scope"
 )]
 #[inline(always)]
-fn downsample_luma_mode<S: Simd, T: LumaSimdSource, const MODE: u8>(
+fn downsample_luma_mode<S: Simd, T: LumaSimdSource + crate::ReconSample, const MODE: u8>(
     simd: S,
     output: &mut [u16],
     output_stride: usize,
@@ -546,7 +546,7 @@ fn downsample_luma_mode<S: Simd, T: LumaSimdSource, const MODE: u8>(
     Ok(())
 }
 
-fn clamped_edge_sample<S: Simd, T: LumaSimdSource, const MODE: u8>(
+fn clamped_edge_sample<S: Simd, T: LumaSimdSource + crate::ReconSample, const MODE: u8>(
     simd: S,
     top_row: &[T],
     bottom_row: &[T],
@@ -577,7 +577,7 @@ fn clamped_edge_sample<S: Simd, T: LumaSimdSource, const MODE: u8>(
     reason = "keep the luma row downsample inside the selected SIMD scope"
 )]
 #[inline(always)]
-fn downsample_luma_row<S: Simd, T: LumaSimdSource, const MODE: u8>(
+fn downsample_luma_row<S: Simd, T: LumaSimdSource + crate::ReconSample, const MODE: u8>(
     simd: S,
     output: &mut [u16],
     top: &[T],
@@ -600,13 +600,25 @@ fn downsample_luma_row<S: Simd, T: LumaSimdSource, const MODE: u8>(
     reason = "keep the 16-lane luma downsample inside the selected SIMD scope"
 )]
 #[inline(always)]
-fn downsample_luma_group<S: Simd, T: LumaSimdSource, const MODE: u8>(
+fn downsample_luma_group<S: Simd, T: LumaSimdSource + crate::ReconSample, const MODE: u8>(
     simd: S,
     top0: &[T; 16],
     top1: &[T; 16],
     bot0: &[T; 16],
     bot1: &[T; 16],
 ) -> u16x16<S> {
+    #[cfg(target_arch = "aarch64")]
+    if MODE != MODE_COPY
+        && let Some(values) = neon::downsample_group::<_, T, MODE>(simd, top0, top1, bot0, bot1)
+    {
+        return values;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if MODE != MODE_COPY
+        && let Some(values) = avx2::downsample_group::<_, T, MODE>(simd, top0, top1, bot0, bot1)
+    {
+        return values;
+    }
     let a = T::widen16(simd, top0);
     if MODE == MODE_COPY {
         return a;
@@ -631,7 +643,7 @@ fn downsample_luma_group<S: Simd, T: LumaSimdSource, const MODE: u8>(
     reason = "keep the short-row luma downsample inside the selected SIMD scope"
 )]
 #[inline(always)]
-fn downsample_luma_short<S: Simd, T: LumaSimdSource, const MODE: u8>(
+fn downsample_luma_short<S: Simd, T: LumaSimdSource + crate::ReconSample, const MODE: u8>(
     simd: S,
     output: &mut [u16],
     top: &[T],
@@ -657,7 +669,7 @@ fn downsample_luma_short<S: Simd, T: LumaSimdSource, const MODE: u8>(
     reason = "keep the luma downsample loop inside the selected SIMD scope"
 )]
 #[inline(always)]
-fn downsample_luma_simd<S: Simd, T: LumaSimdSource, const MODE: u8>(
+fn downsample_luma_simd<S: Simd, T: LumaSimdSource + crate::ReconSample, const MODE: u8>(
     simd: S,
     output: &mut [u16],
     top: &[T],
@@ -1205,12 +1217,70 @@ mod lanes8 {
 #[cfg(target_arch = "aarch64")]
 mod neon {
     use core::arch::aarch64::*;
-    use fearless_simd::{Neon, SimdBase, SimdFrom, i16x8, u8x16, u16x8};
+    use fearless_simd::{Neon, Simd, SimdBase, SimdFrom, i16x8, u8x16, u16x8};
 
     use super::{
+        LumaSimdSource, MODE_BLEND_BOX, MODE_BLEND_VERTICAL, MODE_PICK_EVEN,
         WIENER_NS_CHROMA_COEFF_SLOTS, WIENER_NS_CHROMA_COEFFS, WIENER_NS_CHROMA_TAP_RADIUS,
         WIENER_NS_CONFIG_UV, WIENER_NS_CONFIG_UV_PAIRS,
     };
+
+    #[expect(clippy::inline_always, reason = "hot NEON luma downsample group")]
+    #[inline(always)]
+    pub(super) fn downsample_group<
+        S: Simd,
+        T: LumaSimdSource + crate::ReconSample,
+        const MODE: u8,
+    >(
+        simd: S,
+        top0: &[T; 16],
+        top1: &[T; 16],
+        bot0: &[T; 16],
+        bot1: &[T; 16],
+    ) -> Option<fearless_simd::u16x16<S>> {
+        let fearless_simd::Level::Neon(t) = simd.level() else {
+            return None;
+        };
+        let chunk = |r| T::u8_slice(r).and_then(<[u8]>::first_chunk::<16>);
+        let [lo, hi] =
+            downsample_u8::<MODE>(t, chunk(top0)?, chunk(top1)?, chunk(bot0)?, chunk(bot1)?);
+        let [lo, hi] = [u16x8::simd_from(t, lo), u16x8::simd_from(t, hi)]
+            .map(|v| u16x8::load_array(simd, v.into()));
+        Some(simd.combine_u16x8(lo, hi))
+    }
+
+    fearless_simd::kernel!(
+        #[inline(always)]
+        fn downsample_u8<const MODE: u8>(
+            t: Neon,
+            top0: &[u8; 16],
+            top1: &[u8; 16],
+            bot0: &[u8; 16],
+            bot1: &[u8; 16],
+        ) -> [uint16x8_t; 2] {
+            let t0: uint8x16_t = u8x16::load_array_ref(t, top0).into();
+            let t1: uint8x16_t = u8x16::load_array_ref(t, top1).into();
+            if MODE == MODE_PICK_EVEN {
+                let even = vuzp1q_u8(t0, t1);
+                return [vmovl_u8(vget_low_u8(even)), vmovl_high_u8(even)];
+            }
+            let b0: uint8x16_t = u8x16::load_array_ref(t, bot0).into();
+            let b1: uint8x16_t = u8x16::load_array_ref(t, bot1).into();
+            if MODE == MODE_BLEND_VERTICAL {
+                let te = vuzp1q_u8(t0, t1);
+                let be = vuzp1q_u8(b0, b1);
+                return [
+                    vshrq_n_u16::<1>(vaddl_u8(vget_low_u8(te), vget_low_u8(be))),
+                    vshrq_n_u16::<1>(vaddl_high_u8(te, be)),
+                ];
+            }
+            let _ = MODE_BLEND_BOX;
+            [
+                vshrq_n_u16::<2>(vpadalq_u8(vpaddlq_u8(t0), b0)),
+                vshrq_n_u16::<2>(vpadalq_u8(vpaddlq_u8(t1), b1)),
+            ]
+        }
+    );
 
     const R: usize = WIENER_NS_CHROMA_TAP_RADIUS;
     const ROWS: usize = 2 * R + 1;

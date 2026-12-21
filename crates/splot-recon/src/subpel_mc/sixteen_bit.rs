@@ -49,7 +49,11 @@ pub(super) fn predict<T: ReconSample>(
             && fits(block)
             && matches!(
                 sink,
-                Sink::PutWide { .. } | Sink::Prep { .. } | Sink::AverageWide { .. }
+                Sink::PutWide { .. }
+                    | Sink::Prep { .. }
+                    | Sink::PrepNarrow { .. }
+                    | Sink::AverageWide { .. }
+                    | Sink::AverageWideNarrow { .. }
             )
     }) else {
         return false;

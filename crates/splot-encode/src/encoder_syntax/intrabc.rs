@@ -9,7 +9,7 @@ use core::ops::Range;
 
 use crate::symbol_encoder::SymbolSink;
 
-use super::encoder_leaf::MvdCoding;
+use super::encoder_leaf::{EncoderInterTile, MvdCoding};
 use super::{
     EncoderSyntaxError, IntraTileSyntax, LeafBlock, MotionVector, Result, TransformBlock,
     TxPartition, rule,
@@ -19,6 +19,45 @@ use splot_decode::codec_shared::prediction::inter::read_mv::{
 };
 use splot_decode::codec_shared::tile_payload::cdf::TileCdfSelector;
 use splot_decode::codec_shared::tile_payload::partition_traversal::GeneralIntraLeafMode;
+
+struct LocalRegions<'a> {
+    regions: [(usize, usize); 4],
+    len: usize,
+    tile: &'a EncoderInterTile,
+}
+
+/// On-demand block-vector validity checker without precomputing all 1,024 cells of [`LocalArea`].
+pub(crate) struct IntrabcChecker<'a> {
+    frame: BvFrame,
+    local: Option<LocalRegions<'a>>,
+    quarter: bool,
+    global: bool,
+}
+
+impl IntrabcChecker<'_> {
+    pub(crate) fn valid(&self, bv: MotionVector) -> bool {
+        let mv = [bv.row, bv.col];
+        if (bv.row | bv.col) & 7 != 0 && (!self.quarter || (bv.row | bv.col) & 1 != 0) {
+            return false;
+        }
+        if let Some(local) = &self.local
+            && let Some((row0, row1, col0, col1)) = local_bv_bounds(&self.frame, mv)
+        {
+            let chunks_ok = (row0 / CHUNK4..=row1 / CHUNK4).all(|br| {
+                (col0 / CHUNK4..=col1 / CHUNK4)
+                    .all(|bc| local.regions[..local.len].contains(&(br, bc)))
+            });
+            if chunks_ok
+                && (row0..=row1).all(|r| {
+                    (col0..=col1).all(|c| local.tile.intrabc_coded_base_col(r, c).is_some())
+                })
+            {
+                return true;
+            }
+        }
+        self.global && global_bv_valid(&self.frame, mv)
+    }
+}
 
 /// The block vectors one leaf may code, see
 /// [`IntraTileSyntax::intrabc_vectors`].
@@ -115,6 +154,47 @@ impl IntraTileSyntax {
         })
     }
 
+    pub(crate) fn intrabc_checker(&self, leaf: &LeafBlock) -> Option<IntrabcChecker<'_>> {
+        let size = leaf.dimensions().ok()?;
+        if !self.intrabc_allowed(leaf) {
+            return None;
+        }
+        let tile = &self.inter.as_ref()?.tile;
+        let geometry = leaf.frontier.chroma_ref_geometry();
+        let chroma = leaf.frontier.has_chroma.then(|| {
+            let chroma_size = geometry.size();
+            let sdp = tile
+                .sequence_header()
+                .partition
+                .is_some_and(|p| p.enable_sdp);
+            ChromaRef {
+                mi: (geometry.row(), geometry.col()),
+                size: (chroma_size.width_samples(), chroma_size.height_samples()),
+                local: !(sdp && tile.is_intra_frame()),
+            }
+        });
+        let frame = BvFrame {
+            mi: (leaf.row4(), leaf.col4()),
+            size,
+            tile: self.tile.clone(),
+            sb_size: self.sb_size4 * 4,
+            chroma,
+        };
+        let (global, local) = tile.intrabc_areas();
+        let local = local.then(|| {
+            let (regions, len) = local_regions(frame.mi, frame.sb_size, |row, col| {
+                tile.intrabc_coded_base_col(row, col)
+            });
+            LocalRegions { regions, len, tile }
+        });
+        Some(IntrabcChecker {
+            frame,
+            local,
+            quarter: !tile.force_integer_mv(),
+            global,
+        })
+    }
+
     /// The block vectors `leaf` may code, `None` when it codes no
     /// `use_intrabc`: vectors that § 6.19.7.12 `is_mv_valid` accepts, with
     /// `allow_global_intrabc` for the global area with the source in the
@@ -176,9 +256,13 @@ impl IntraTileSyntax {
         partition: TxPartition,
     ) -> Result<Vec<TransformBlock>> {
         let split = self.partitioned_tx_size(leaf, partition)?;
-        let vectors = self.intrabc_vectors(leaf);
-        let valid = vectors.as_ref().is_some_and(|vectors| {
-            vectors.valid(modes.bv) && (!modes.morph || vectors.morph_valid(modes.bv))
+        let valid = self.intrabc_checker(leaf).is_some_and(|checker| {
+            checker.valid(modes.bv)
+                && (!modes.morph
+                    || checker.valid(MotionVector {
+                        row: modes.bv.row - 8,
+                        col: modes.bv.col - 8,
+                    }))
         });
         if !valid {
             return Err(EncoderSyntaxError::Unsupported("this IntraBC vector"));
@@ -383,11 +467,55 @@ pub(super) struct ChromaRef {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct LocalArea {
     /// `(bufRow, bufCol)` and one bit per coded 4x4 cell, a `u16` per row.
-    chunks: Vec<((usize, usize), [u16; 16])>,
+    chunks: [((usize, usize), [u16; 16]); 4],
+    len: usize,
 }
 
 /// 4x4 cells per side of an `IBC_BUFFER_SIZE` (§ 3) region.
 const CHUNK4: usize = 16;
+
+fn local_regions(
+    mi: (usize, usize),
+    sb_size: usize,
+    base_col: impl Fn(usize, usize) -> Option<usize>,
+) -> ([(usize, usize); 4], usize) {
+    let cur = (mi.0 / CHUNK4, mi.1 / CHUNK4);
+    let entered = |(r, c): (usize, usize)| base_col(r * CHUNK4, c * CHUNK4) == Some(c * CHUNK4);
+    let untouched = |(r, c): (usize, usize)| {
+        (0..CHUNK4 * CHUNK4)
+            .all(|i| base_col(r * CHUNK4 + i / CHUNK4, c * CHUNK4 + i % CHUNK4).is_none())
+    };
+    let index = |(r, c): (usize, usize)| (c & 1) | ((r & 1) << 1);
+    let mut regions = [(0usize, 0usize); 4];
+    regions[0] = cur;
+    let mut len = 1usize;
+    match sb_size {
+        64 => {
+            for k in 1..=3 {
+                if let Some(col) = cur.1.checked_sub(k) {
+                    regions[len] = (cur.0, col);
+                    len += 1;
+                }
+            }
+        }
+        128 => {
+            let (top, col0) = (cur.0 & !1, cur.1 & !1);
+            let own = [col0, col0 + 1].map(|col| ((top, col), true));
+            let previous = [2, 1].map(|k| {
+                let newer = (top, col0 + (k & 1));
+                ((top, col0.wrapping_sub(k)), col0 >= k && untouched(newer))
+            });
+            for (at, ok) in own.into_iter().chain(previous) {
+                if ok && index(at) != index(cur) && entered(at) && len < regions.len() {
+                    regions[len] = at;
+                    len += 1;
+                }
+            }
+        }
+        _ => {}
+    }
+    (regions, len)
+}
 
 impl LocalArea {
     /// The buffers of the leaf at `mi` in superblocks of `sb_size` samples:
@@ -401,50 +529,50 @@ impl LocalArea {
         sb_size: usize,
         base_col: impl Fn(usize, usize) -> Option<usize>,
     ) -> Self {
-        let cur = (mi.0 / CHUNK4, mi.1 / CHUNK4);
-        let entered = |(r, c): (usize, usize)| base_col(r * CHUNK4, c * CHUNK4) == Some(c * CHUNK4);
-        let untouched = |(r, c): (usize, usize)| {
-            (0..CHUNK4 * CHUNK4)
-                .all(|i| base_col(r * CHUNK4 + i / CHUNK4, c * CHUNK4 + i % CHUNK4).is_none())
-        };
-        let index = |(r, c): (usize, usize)| (c & 1) | ((r & 1) << 1);
-        let mut regions = vec![cur];
-        match sb_size {
-            64 => regions.extend((1..=3).filter_map(|k| Some((cur.0, cur.1.checked_sub(k)?)))),
-            128 => {
-                let (top, col0) = (cur.0 & !1, cur.1 & !1);
-                let own = [col0, col0 + 1].map(|col| ((top, col), true));
-                let previous = [2, 1].map(|k| {
-                    let newer = (top, col0 + (k & 1));
-                    ((top, col0.wrapping_sub(k)), col0 >= k && untouched(newer))
-                });
-                regions.extend(own.into_iter().chain(previous).filter_map(|(at, ok)| {
-                    (ok && index(at) != index(cur) && entered(at)).then_some(at)
-                }));
-            }
-            _ => {}
+        let (regions, len) = local_regions(mi, sb_size, &base_col);
+        let mut chunks = [((0usize, 0usize), [0u16; 16]); 4];
+        for (slot, &(r, c)) in chunks[..len].iter_mut().zip(&regions[..len]) {
+            let rows = core::array::from_fn(|y| {
+                (0..CHUNK4).fold(0u16, |bits, x| {
+                    let coded = base_col(r * CHUNK4 + y, c * CHUNK4 + x).is_some();
+                    bits | (u16::from(coded) << x)
+                })
+            });
+            *slot = ((r, c), rows);
         }
-        let chunks = regions
-            .into_iter()
-            .map(|(r, c)| {
-                let rows = core::array::from_fn(|y| {
-                    (0..CHUNK4).fold(0u16, |bits, x| {
-                        let coded = base_col(r * CHUNK4 + y, c * CHUNK4 + x).is_some();
-                        bits | (u16::from(coded) << x)
-                    })
-                });
-                ((r, c), rows)
-            })
-            .collect();
-        Self { chunks }
+        Self { chunks, len }
     }
 
-    fn coded(&self, row: usize, col: usize) -> bool {
-        let at = (row / CHUNK4, col / CHUNK4);
-        self.chunks
-            .iter()
-            .find(|(chunk, _)| *chunk == at)
-            .is_some_and(|(_, rows)| rows[row % CHUNK4] >> (col % CHUNK4) & 1 == 1)
+    fn all_coded(&self, row0: usize, row1: usize, col0: usize, col1: usize) -> bool {
+        let mut r = row0;
+        while r <= row1 {
+            let br = r / CHUNK4;
+            let ry_start = r % CHUNK4;
+            let ry_end = (row1 - br * CHUNK4).min(CHUNK4 - 1);
+            let mut c = col0;
+            while c <= col1 {
+                let bc = c / CHUNK4;
+                let cx_start = c % CHUNK4;
+                let cx_end = (col1 - bc * CHUNK4).min(CHUNK4 - 1);
+                let Some((_, rows)) = self.chunks[..self.len]
+                    .iter()
+                    .find(|(at, _)| *at == (br, bc))
+                else {
+                    return false;
+                };
+                let span = cx_end - cx_start + 1;
+                let mask = (((1u32 << span) - 1) << cx_start) as u16;
+                if !rows[ry_start..=ry_end]
+                    .iter()
+                    .all(|&bits| (bits & mask) == mask)
+                {
+                    return false;
+                }
+                c = (bc + 1) * CHUNK4;
+            }
+            r = (br + 1) * CHUNK4;
+        }
+        true
     }
 }
 
@@ -458,10 +586,8 @@ impl LocalArea {
 /// `ibc_buffer_index` with the current one), the lower 64x64 regions of a
 /// previous 128x128 superblock, other superblock sizes' older regions, and
 /// sources with an uncoded inner 4x4 cell.
-pub(super) fn local_bv_valid(frame: &BvFrame, area: &LocalArea, mv: [i32; 2]) -> bool {
-    if source_edges(frame, mv).is_none() {
-        return false;
-    }
+fn local_bv_bounds(frame: &BvFrame, mv: [i32; 2]) -> Option<(usize, usize, usize, usize)> {
+    source_edges(frame, mv)?;
     let (mi, (w, h)) = match frame.chroma {
         Some(chroma) if chroma.local => (chroma.mi, chroma.size),
         _ => (frame.mi, frame.size),
@@ -476,10 +602,21 @@ pub(super) fn local_bv_valid(frame: &BvFrame, area: &LocalArea, mv: [i32; 2]) ->
             .iter()
             .any(|&(x, y)| x >= col0 && y >= row0)
     {
-        return false;
+        return None;
     }
-    let cells = |a: i64, b: i64| (a / MI_SIZE) as usize..=((b - 1) / MI_SIZE) as usize;
-    cells(top, bottom).all(|row| cells(left, right).all(|col| area.coded(row, col)))
+    Some((
+        (top / MI_SIZE) as usize,
+        ((bottom - 1) / MI_SIZE) as usize,
+        (left / MI_SIZE) as usize,
+        ((right - 1) / MI_SIZE) as usize,
+    ))
+}
+
+pub(super) fn local_bv_valid(frame: &BvFrame, area: &LocalArea, mv: [i32; 2]) -> bool {
+    let Some((r0, r1, c0, c1)) = local_bv_bounds(frame, mv) else {
+        return false;
+    };
+    area.all_coded(r0, r1, c0, c1)
 }
 
 /// The § 6.19.7.12 `[bottomBorder, rightBorder]` of `mv`: one sample below
@@ -646,7 +783,7 @@ mod tests {
             };
             coded(row, col).then_some(base)
         });
-        let chunks = area.chunks.iter().map(|&(at, _)| at).collect();
+        let chunks = area.chunks[..area.len].iter().map(|&(at, _)| at).collect();
         (area, chunks)
     }
 

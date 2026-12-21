@@ -161,22 +161,21 @@ fn local_intrabc_replays_chroma_partition_padding_in_leaf_order() {
         )
     });
 
-    resolve_parsed_leaves_inner::<true>(
-        &[tile::ReconSuperblock {
-            origin: [0, 0],
-            entries: 0..entries.len(),
-            allow_extra_ibc_range: false,
-            bru_inactive: false,
-        }],
-        &mut entries,
-        &mut [],
-        &mut state,
-    )
-    .unwrap();
-
-    assert!(ibc.is_coded(16, 0));
-    assert_eq!(ibc.buffers().cur(), (1, 0));
-    assert_eq!(ibc.buffers().stored()[1], Some((0, 1)));
+    let sb = tile::ReconSuperblock {
+        origin: [0, 0],
+        entries: 0..entries.len(),
+        allow_extra_ibc_range: false,
+        bru_inactive: false,
+    };
+    resolve_sb_leaves::<true>(&[sb], &mut entries, &mut [], &mut state).unwrap();
+    assert_eq!(
+        (
+            ibc.is_coded(16, 0),
+            ibc.buffers().cur(),
+            ibc.buffers().stored()[1]
+        ),
+        (true, (1, 0), Some((0, 1))),
+    );
 }
 
 /// § 7.12.2.1: a `TIP_FRAME` block whose `YMode` is forced to `GLOBALMV` by

@@ -378,6 +378,102 @@ pub(crate) fn palette_lanes_v4_u16(
     reduce_max_u8x64_v4(max)
 }
 
+/// Replaces `size` in strided `primary` with `(primary + secondary + 1) >> 1` using `backend`.
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
+pub fn average_intra_predictions_strided_with<T: ReconSample>(
+    backend: SimdBackend,
+    size: IntraRectBlockSize,
+    primary: &mut [T],
+    primary_stride: usize,
+    secondary: &[T],
+) -> Result<()> {
+    let required = crate::intra_dc_math::validate_output_shape(
+        size,
+        primary.len(),
+        primary_stride,
+        "intra prediction primary buffer length",
+    )?;
+    let (width, count) = (size.width(), size.sample_count());
+    if secondary.len() != count {
+        return Err(len_err(count, secondary.len()));
+    }
+    if primary_stride == width {
+        return average_intra_predictions_with(backend, &mut primary[..count], secondary);
+    }
+    let primary = &mut primary[..required];
+    if let (Some(p), Some(s)) = (T::u8_slice_mut(primary), T::u8_slice(secondary)) {
+        splot_core::with_simd!(backend, simd => for_each_strided_16(simd, width, p, primary_stride, s, |_, _, a, b| (a + b + 1) >> 1));
+    } else if let (Some(p), Some(s)) = (T::u16_slice_mut(primary), T::u16_slice(secondary)) {
+        splot_core::with_simd!(backend, simd => for_each_strided_16(simd, width, p, primary_stride, s, |_, _, a, b| (a + b + 1) >> 1));
+    }
+    Ok(())
+}
+
+#[expect(clippy::inline_always)]
+#[inline(always)]
+pub(crate) fn for_each_strided_16<S: Simd, P: IntraLaneSample>(
+    simd: S,
+    width: usize,
+    primary: &mut [P],
+    primary_stride: usize,
+    secondary: &[P],
+    mut f: impl FnMut(usize, usize, u16x16<S>, u16x16<S>) -> u16x16<S>,
+) {
+    if width >= 16 {
+        for (row, (prow, srow)) in primary
+            .chunks_mut(primary_stride)
+            .zip(secondary.chunks_exact(width))
+            .enumerate()
+        {
+            for (col_idx, (t, s)) in prow[..width]
+                .as_chunks_mut::<16>()
+                .0
+                .iter_mut()
+                .zip(srow.as_chunks::<16>().0)
+                .enumerate()
+            {
+                let out = f(row, col_idx * 16, P::load16(simd, t), P::load16(simd, s));
+                P::store16(simd, out, t);
+            }
+        }
+        return;
+    }
+    let mut prows = primary.chunks_mut(primary_stride);
+    if width == 8 {
+        for (pair_idx, s) in secondary.as_chunks::<16>().0.iter().enumerate() {
+            if let (Some(r0), Some(r1)) = (prows.next(), prows.next())
+                && let (Some(c0), Some(c1)) = (r0.first_chunk_mut::<8>(), r1.first_chunk_mut::<8>())
+            {
+                let a = simd.combine_u16x8(P::load8(simd, c0), P::load8(simd, c1));
+                let (o0, o1) = simd.split_u16x16(f(pair_idx * 2, 0, a, P::load16(simd, s)));
+                P::store8(simd, o0, c0);
+                P::store8(simd, o1, c1);
+            }
+        }
+        return;
+    }
+    let mut packed = [P::from_lane(0); 16];
+    for (quad_idx, s) in secondary.as_chunks::<16>().0.iter().enumerate() {
+        if let [Some(r0), Some(r1), Some(r2), Some(r3)] =
+            [prows.next(), prows.next(), prows.next(), prows.next()]
+            && let [Some(c0), Some(c1), Some(c2), Some(c3)] =
+                [r0, r1, r2, r3].map(|r| r.first_chunk_mut::<4>())
+            && let Some(dst) = packed.as_chunks_mut::<4>().0.first_chunk_mut::<4>()
+        {
+            *dst = [*c0, *c1, *c2, *c3];
+            let out = f(
+                quad_idx * 4,
+                0,
+                P::load16(simd, &packed),
+                P::load16(simd, s),
+            );
+            P::store16(simd, out, &mut packed);
+            let src = packed.as_chunks::<4>().0;
+            (*c0, *c1, *c2, *c3) = (src[0], src[1], src[2], src[3]);
+        }
+    }
+}
+
 /// Replaces `primary` with the rounded average `(primary + secondary + 1) >> 1` of two predictions of the same length, a multiple of 16, using `backend`.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn average_intra_predictions_with<T: ReconSample>(
@@ -548,6 +644,7 @@ mod tests {
     use super::*;
     use BitDepth::{Eight as B8, Ten as B10};
     use IntraDcEdges as DcE;
+    use average_intra_predictions_strided_with as avg_strided;
     use average_intra_predictions_with as avg_pred;
     use predict_intra_dc_rect_into as dc_into;
     use predict_intra_dc_rect_value as dc_val;
@@ -670,6 +767,62 @@ mod tests {
         assert!(dc_into(B8, rs(2, 2), DcE::left(&[1; 4]), &mut short, 3).is_err());
         assert!(dc_into(B8, rs(2, 2), DcE::left(&[1; 4]), &mut short, 4).is_err());
         assert!(dc_into(B8, rs(2, 2), DcE::left(&[1u8; 4]), &mut [], usize::MAX).is_err());
+        for (lw, lh) in [(2, 2), (2, 3), (3, 2), (3, 3), (4, 4), (5, 3), (6, 2)] {
+            let (sz, st) = (rs(lw, lh), (1usize << lw) + 5);
+            let (w, h, n) = (sz.width(), sz.height(), sz.sample_count());
+            for pat in 0..4u8 {
+                let mk = |sh: usize| -> Vec<u16> {
+                    (0..n)
+                        .map(|i| match pat {
+                            0 => 0,
+                            1 => 1023,
+                            2 => 1023 * u16::from((i + sh).is_multiple_of(2)),
+                            _ => ((i * 73 + sh * 19) % 1024) as u16,
+                        })
+                        .collect()
+                };
+                let (p16, s16) = (mk(0), mk(1));
+                let mut g16: Vec<u16> = (0..(h - 1) * st + w)
+                    .map(|i| {
+                        if i % st < w {
+                            p16[i / st * w + i % st]
+                        } else {
+                            777
+                        }
+                    })
+                    .collect();
+                avg_strided(be, sz, &mut g16, st, &s16).unwrap();
+                let (p8, s8): (Vec<u8>, Vec<u8>) = (
+                    p16.iter().map(|&v| (v >> 2) as u8).collect(),
+                    s16.iter().map(|&v| (v >> 2) as u8).collect(),
+                );
+                let mut g8: Vec<u8> = g16
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| {
+                        if i % st < w {
+                            p8[i / st * w + i % st]
+                        } else {
+                            99
+                        }
+                    })
+                    .collect();
+                avg_strided(be, sz, &mut g8, st, &s8).unwrap();
+                assert!((0..h).all(|r| {
+                    (0..w).all(|c| {
+                        g16[r * st + c] == (p16[r * w + c] + s16[r * w + c] + 1) >> 1
+                            && g8[r * st + c]
+                                == ((u16::from(p8[r * w + c]) + u16::from(s8[r * w + c]) + 1) >> 1)
+                                    as u8
+                    }) && (r + 1 == h
+                        || (g16[r * st + w..(r + 1) * st].iter().all(|&v| v == 777)
+                            && g8[r * st + w..(r + 1) * st].iter().all(|&v| v == 99)))
+                }));
+            }
+        }
+        assert!(avg_strided(be, rs(2, 2), &mut [0u8; 16], 3, &[0u8; 16]).is_err());
+        assert!(avg_strided(be, rs(2, 2), &mut [0u8; 20], 6, &[0u8; 16]).is_err());
+        assert!(avg_strided(be, rs(2, 2), &mut [0u8; 24], 6, &[0u8; 15]).is_err());
     }
 }
 

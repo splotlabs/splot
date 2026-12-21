@@ -167,11 +167,11 @@ pub(super) fn compound_fullpel(
     let still = blocks
         .iter()
         .all(|b| b.horizontal.is_none() && b.vertical.is_none());
-    if still && forward == 8 && blocks[0].w >= 16 {
+    if still && (0..=16).contains(&forward) && blocks[0].w >= 16 {
         if blocks[0].w < 32 {
-            still_average16(t, blocks, output, stride);
+            still_average16(t, blocks, forward, output, stride);
         } else {
-            still_average32(t, blocks, output, stride);
+            still_average32(t, blocks, forward, output, stride);
         }
         return true;
     }
@@ -270,12 +270,12 @@ macro_rules! shapes {
 pub(super) use shapes;
 pub(in crate::subpel_mc) mod cell;
 
-fearless_simd::kernel!(
+fearless_simd::kernel! {
     #[inline]
     pub(in crate::subpel_mc) fn predict_on(t: Avx2, block: &Block<'_, u8>, sink: &mut Sink<'_>) {
         with_byte_sink!(sink, block.w, |out| strips(t, block, out));
     }
-);
+}
 
 #[inline(never)]
 #[target_feature(enable = "avx2")]
@@ -317,7 +317,7 @@ fn put_h_rows<const H: usize>(
     true
 }
 
-fearless_simd::kernel!(
+fearless_simd::kernel! {
     #[inline]
     fn put_on(t: Avx2, block: &Block<'_, u8>, output: &mut [u8], stride: usize) {
         if block.vertical.is_none() && block.w >= 32 {
@@ -334,81 +334,73 @@ fearless_simd::kernel!(
         }
         strips(t, block, &mut Put { output, stride });
     }
-);
+}
 
-fearless_simd::kernel!(
+fearless_simd::kernel! {
     #[inline]
-    pub(in crate::subpel_mc) fn compound_on(
-        t: Avx2,
-        blocks: [&Block<'_, u8>; 2],
-        forward: i32,
-        pred0: &mut [i16],
-        output: &mut [u8],
-        stride: usize,
-    ) {
+    pub(in crate::subpel_mc) fn compound_on(t: Avx2, blocks: [&Block<'_, u8>; 2], forward: i32, pred0: &mut [i16], output: &mut [u8], stride: usize) {
         let w = blocks[0].w;
-        let Some(pred0) = pred0.get_mut(..w * blocks[0].h) else {
-            return;
-        };
-        strips(
-            t,
-            blocks[0],
-            &mut Prep {
-                output: &mut *pred0,
-                stride: w,
-            },
-        );
-        strips(
-            t,
-            blocks[1],
-            &mut Average {
-                pred0,
-                w,
-                forward,
-                output,
-                stride,
-            },
-        );
+        let Some(pred0) = pred0.get_mut(..w * blocks[0].h) else { return };
+        strips(t, blocks[0], &mut Prep { output: &mut *pred0, stride: w });
+        strips(t, blocks[1], &mut Average { pred0, w, forward, output, stride });
     }
-);
+}
 
 macro_rules! still_average {
-    ($name:ident, $n:literal, $lanes:ident, $mean:ident) => {
-        fearless_simd::kernel!(
-            /// Stores the rounded mean of the samples of two `blocks`, at least one vector wide, in strips of that vector.
+    ($name:ident, $n:literal, $lanes:ident, $mean:ident, $unp_lo:ident, $unp_hi:ident, $madd:ident, $mulhrs:ident, $pack:ident, $set1:ident) => {
+        fearless_simd::kernel! {
             #[inline]
-            fn $name(t: Avx2, blocks: [&Block<'_, u8>; 2], output: &mut [u8], stride: usize) {
+            fn $name(t: Avx2, blocks: [&Block<'_, u8>; 2], forward: i32, output: &mut [u8], stride: usize) {
                 let (w, h) = (blocks[0].w, blocks[0].h);
-                let mean = |a: &[u8], b: &[u8], target: &mut [u8]| {
-                    let (a, b) = (a.first_chunk::<$n>(), b.first_chunk::<$n>());
-                    if let (Some(a), Some(b), Some(slot)) = (a, b, target.first_chunk_mut::<$n>()) {
-                        let [a, b] = [a, b].map(|row| $lanes::load_array_ref(t, row).into());
-                        $lanes::<Avx2>::simd_from(t, $mean(a, b)).store_array(slot);
+                macro_rules! loop_rows { ($op:expr) => {
+                    for col in (0..w).step_by($n).map(|col| col.min(w - $n)) {
+                        let [first, second] = blocks.map(|b| rows::rows(b.source, b.origin + col, rows::span(b.stride, h)?, $n));
+                        let targets = rows::rows_mut(output, col, stride, $n, h);
+                        let (Some((a, la)), Some((b, lb)), Some((targets, lt))) = (first, second, targets) else { return };
+                        let apply = |a: &[u8], b: &[u8], target: &mut [u8]| {
+                            if let (Some(a), Some(b), Some(slot)) = (a.first_chunk::<$n>(), b.first_chunk::<$n>(), target.first_chunk_mut::<$n>()) {
+                                let [a, b] = [a, b].map(|row| $lanes::load_array_ref(t, row).into());
+                                $lanes::<Avx2>::simd_from(t, $op(a, b)).store_array(slot);
+                            }
+                        };
+                        for ((a, b), target) in a.zip(b).zip(targets) { apply(a, b, target); }
+                        apply(la, lb, lt);
                     }
-                };
-                for col in (0..w).step_by($n).map(|col| col.min(w - $n)) {
-                    let [first, second] = blocks.map(|block| {
-                        let span = rows::span(block.stride, h)?;
-                        rows::rows(block.source, block.origin + col, span, $n)
-                    });
-                    let targets = rows::rows_mut(output, col, stride, $n, h);
-                    let (Some((a, last_a)), Some((b, last_b)), Some((targets, target))) =
-                        (first, second, targets)
-                    else {
-                        return;
-                    };
-                    for ((a, b), target) in a.zip(b).zip(targets) {
-                        mean(a, b, target);
-                    }
-                    mean(last_a, last_b, target);
+                }; }
+                if forward == 8 { loop_rows!(|a, b| $mean(a, b)); }
+                else {
+                    let (wt, round) = ($set1(((16 - forward) << 8 | forward) as i16), $set1(1 << 11));
+                    loop_rows!(|a, b| $pack($mulhrs($madd($unp_lo(a, b), wt), round), $mulhrs($madd($unp_hi(a, b), wt), round)));
                 }
             }
-        );
+        }
     };
 }
 
-still_average!(still_average16, 16, u8x16, _mm_avg_epu8);
-still_average!(still_average32, 32, u8x32, _mm256_avg_epu8);
+still_average!(
+    still_average16,
+    16,
+    u8x16,
+    _mm_avg_epu8,
+    _mm_unpacklo_epi8,
+    _mm_unpackhi_epi8,
+    _mm_maddubs_epi16,
+    _mm_mulhrs_epi16,
+    _mm_packus_epi16,
+    _mm_set1_epi16
+);
+still_average!(
+    still_average32,
+    32,
+    u8x32,
+    _mm256_avg_epu8,
+    _mm256_unpacklo_epi8,
+    _mm256_unpackhi_epi8,
+    _mm256_maddubs_epi16,
+    _mm256_mulhrs_epi16,
+    _mm256_packus_epi16,
+    _mm256_set1_epi16
+);
 
 #[inline]
 #[target_feature(enable = "avx2")]

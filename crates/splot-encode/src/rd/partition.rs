@@ -600,9 +600,16 @@ fn search<S: PartitionSearch>(
             leaf = Some(choice);
             cost.rate += rate;
             let (w, h) = coder.block_log2(node)?;
-            ends = breakout > 0
-                && (!coder.leaf_coded() && w + h <= u32::from(area)
-                    || cheap(cost, (w, h), lambda, breakout));
+            let screen = preset.palette || preset.fsc || preset.idtx_intra || preset.intrabc;
+            let exact_zero_leaf = preset.full_trials == 0
+                && (breakout > 0 || screen)
+                && !coder.leaf_coded()
+                && cost.distortion == 0
+                && choice.modes.palette.is_none();
+            ends = exact_zero_leaf
+                || (breakout > 0
+                    && ((!coder.leaf_coded() && w + h <= u32::from(area))
+                        || cheap(cost, (w, h), lambda, breakout)));
             Some((PartitionTree::Leaf(choice), cost))
         } else {
             let nested = extended && extended_shape(*partition).is_none();

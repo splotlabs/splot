@@ -7,13 +7,13 @@ use splot_core::span::ByteOffset;
 use splot_core::symbol::SymbolDecoder;
 use std::ops::Range;
 
-use crate::bitstream::tile_payload::{DecodeBlockFrontier, DecodeTileWorkUnit, TileCdfSelector};
+#[cfg(test)]
+use crate::bitstream::tile_payload::TileCdfSelector;
+use crate::bitstream::tile_payload::{DecodeBlockFrontier, DecodeTileWorkUnit, read_row};
 use crate::error::Result;
 use crate::filters::gdf::GdfBlockGrid;
 
-use super::super::selectable_symbol_read_error;
 use super::UnitWindow;
-use crate::bitstream::tile_payload::BlockSymbolTraceReadError;
 
 gen_structs! {
     #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -49,12 +49,9 @@ impl GdfState {
         pub(crate) fn read_for_block(&mut self, work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>, frontier: &DecodeBlockFrontier, tile_offset: ByteOffset) -> Result<()> =>
             match self.unit_for(frontier) { Some(unit) => self.read_unit(work_unit, symbols, unit, tile_offset), None => Ok(()) };
         #[inline(never)]
-        fn read_unit(&mut self, work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>, (unit_row, unit_col): (usize, usize), tile_offset: ByteOffset) -> Result<()> => {
+        fn read_unit(&mut self, work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>, (unit_row, unit_col): (usize, usize), _tile_offset: ByteOffset) -> Result<()> => {
             let index = self.window.index(unit_row, unit_col).ok_or_else(gdf_state_error)?;
-            let value = work_unit.cdf_mut().tile_cdfs_mut().read_block_symbol_trace(TileCdfSelector::UseGdf, symbols).map_err(|e| match e {
-                BlockSymbolTraceReadError::Cdf(_) => gdf_state_error(),
-                BlockSymbolTraceReadError::Symbol(_) => selectable_symbol_read_error(tile_offset, "5.20.10.3"),
-            })?.get();
+            let value = read_row(symbols, work_unit.cdf_mut().tile_cdfs_mut().tile_rows_mut().use_gdf()) as u8;
             if value > 1 { return Err(gdf_state_error()); }
             self.values[index] = value;
             Ok(())
@@ -65,6 +62,17 @@ impl GdfState {
                 .then_some((frontier.r >> self.gdf_size4_shift, frontier.c >> self.gdf_size4_shift));
         pub fn units(&self) -> impl Iterator<Item = (usize, usize)> => self.window.units();
         pub const fn block_size(&self) -> usize => self.block_size;
+        pub(crate) const fn is_active(&self) -> bool => self.active;
+        pub(crate) const fn window_dims(&self) -> (usize, usize) => { let (_, _, r, c) = self.window.bounds(); (r, c) };
+        pub(crate) fn stream_unit_range(&self, parsed_mi_end: usize) -> usize => {
+            if !self.active { return 0; }
+            let (rs, _, rows, _) = self.window.bounds();
+            parsed_mi_end.div_ceil(self.block_size / 4).saturating_sub(rs).min(rows)
+        };
+        pub(crate) fn stream_row(&self, local_row: usize) -> Option<(usize, usize, &[u8])> => {
+            let (rs, cs, rows, cols) = self.window.bounds();
+            (self.active && local_row < rows).then(|| Some((rs + local_row, cs, self.values.get(local_row * cols..(local_row + 1) * cols)?)))?
+        };
         pub(crate) fn merge_tile(&mut self, tile: &Self, mi_rows: Range<usize>, mi_cols: Range<usize>) -> Result<()> => {
             if self.active != tile.active || self.block_size != tile.block_size || self.gdf_size4_mask != tile.gdf_size4_mask || self.gdf_size4_shift != tile.gdf_size4_shift || !self.window.is_frame() {
                 return Err(gdf_state_error());

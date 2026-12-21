@@ -398,6 +398,8 @@ pub struct CoeffLevels {
     hidden: bool,
     /// `tcqState` before the next level of a TCQ block.
     tcq: Option<usize>,
+    nz_pos: Vec<u16>,
+    nz_valid: bool,
 }
 
 impl CoeffLevels {
@@ -421,6 +423,8 @@ impl CoeffLevels {
             scan,
             hidden: false,
             tcq: None,
+            nz_pos: Vec::with_capacity(64),
+            nz_valid: false,
         })
     }
 
@@ -455,6 +459,8 @@ impl CoeffLevels {
         grid.class = tx_class(tx.tx_type as usize);
         grid.hidden = false;
         grid.tcq = None;
+        grid.nz_pos.clear();
+        grid.nz_valid = false;
         Ok(grid)
     }
 
@@ -580,6 +586,27 @@ impl CoeffLevels {
     }
 
     /// Stores `Level[row][col]` without bounds-checking when caller already validated `(row, col)`.
+    #[inline]
+    pub(crate) fn clear_nz(&mut self) {
+        self.nz_pos.clear();
+        self.nz_valid = true;
+    }
+
+    #[inline]
+    pub(crate) fn push_nz(&mut self, pos: u16) {
+        self.nz_pos.push(pos);
+    }
+
+    #[inline]
+    pub(crate) const fn nz_valid(&self) -> bool {
+        self.nz_valid
+    }
+
+    #[inline]
+    pub(crate) fn nz_positions(&self) -> &[u16] {
+        &self.nz_pos
+    }
+
     #[inline]
     pub(crate) fn set_in_bounds(&mut self, row: usize, col: usize, level: u32) {
         let idx = row * LEVEL_STRIDE + col;
@@ -1194,6 +1221,16 @@ impl IntraTileSyntax {
         symbols: &mut impl SymbolSink,
     ) -> Result<()> {
         let options = self.partition_options(node)?;
+        self.write_partition_with_options(node, options, partition, symbols)
+    }
+
+    pub fn write_partition_with_options(
+        &mut self,
+        node: PartitionNode,
+        options: PartitionOptions,
+        partition: Partition,
+        symbols: &mut impl SymbolSink,
+    ) -> Result<()> {
         if !options.allows(partition) {
             return Err(EncoderSyntaxError::Unsupported("partition not allowed"));
         }
@@ -1494,6 +1531,135 @@ impl IntraTileSyntax {
             .cdfs
             .coeff_rows_mut()
             .base_row(selection, tx_size_ctx, 0)
+            .map_err(rule("coeff_base row"))?
+        {
+            CoeffBaseRow::Base(row) => Ok(row.as_mut_slice()),
+            CoeffBaseRow::Lf(row) => Ok(row.as_mut_slice()),
+        }
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "measured: HF 2D luma loop fast path avoids LF branching"
+    )]
+    #[inline(always)]
+    pub(super) fn coeff_base_2d_luma_hf_row(
+        &mut self,
+        levels: &LevelGrid,
+        tx_size_ctx: usize,
+        row: usize,
+        col: usize,
+    ) -> Result<&mut [u16]> {
+        let base = row.wrapping_mul(LEVEL_STRIDE).wrapping_add(col);
+        let mag = if let Some(w) = levels.get(base..base + LEVEL_STRIDE * 2 + 1) {
+            u32::from(w[1].min(3))
+                + u32::from(w[2].min(3))
+                + u32::from(w[LEVEL_STRIDE].min(3))
+                + u32::from(w[LEVEL_STRIDE + 1].min(3))
+                + u32::from(w[LEVEL_STRIDE * 2].min(3))
+        } else {
+            let mask = LEVEL_GRID_LEN - 1;
+            let at = |offset: usize| u32::from(levels[(base & mask) + (offset & mask)].min(3));
+            at(1) + at(2) + at(LEVEL_STRIDE) + at(LEVEL_STRIDE + 1) + at(LEVEL_STRIDE * 2)
+        };
+        let diag = row + col;
+        let offset = if diag >= 8 {
+            10
+        } else if diag >= 6 {
+            5
+        } else {
+            0
+        };
+        let ctx = ((mag + 1) >> 1).min(4) as usize + offset;
+        match self
+            .cdfs
+            .coeff_rows_mut()
+            .base_row(CoeffBaseSelection::Hf { ctx }, tx_size_ctx, 0)
+            .map_err(rule("coeff_base row"))?
+        {
+            CoeffBaseRow::Base(row) => Ok(row.as_mut_slice()),
+            CoeffBaseRow::Lf(row) => Ok(row.as_mut_slice()),
+        }
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "measured: coefficient loop must inline 2D luma context derivation"
+    )]
+    #[inline(always)]
+    pub(super) fn coeff_base_2d_luma_row(
+        &mut self,
+        levels: &[u8; 4096],
+        tx_size_ctx: usize,
+        (row, col, c): (usize, usize, usize),
+        is_lf: bool,
+    ) -> Result<&mut [u16]> {
+        let base = row.wrapping_mul(LEVEL_STRIDE).wrapping_add(col);
+        let limit: u32 = if is_lf { 5 } else { 3 };
+        let at = |off: usize| -> u32 { u32::from(levels[(base + off) & 4095]).min(limit) };
+        let mag = at(1) + at(LEVEL_STRIDE) + at(LEVEL_STRIDE + 1) + at(2) + at(LEVEL_STRIDE * 2);
+        let ctx = ((mag + 1) >> 1) as usize;
+        let selection = if is_lf {
+            const LF_CAP: [usize; 3] = [8, 6, 4];
+            const LF_OFF: [usize; 3] = [0, 9, 16];
+            let bucket = if c == 0 {
+                0
+            } else if row + col < 2 {
+                1
+            } else {
+                2
+            };
+            let lf_ctx = ctx.min(LF_CAP[bucket]) + LF_OFF[bucket];
+            CoeffBaseSelection::Lf { ctx: lf_ctx }
+        } else {
+            let diag = row + col;
+            let hf_ctx = ctx.min(4)
+                + if diag < 6 {
+                    0
+                } else if diag < 8 {
+                    5
+                } else {
+                    10
+                };
+            CoeffBaseSelection::Hf { ctx: hf_ctx }
+        };
+        match self
+            .cdfs
+            .coeff_rows_mut()
+            .base_row(selection, tx_size_ctx, 0)
+            .map_err(rule("coeff_base row"))?
+        {
+            CoeffBaseRow::Base(row) => Ok(row.as_mut_slice()),
+            CoeffBaseRow::Lf(row) => Ok(row.as_mut_slice()),
+        }
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "measured: coefficient loop must inline 2D chroma context derivation"
+    )]
+    #[inline(always)]
+    pub(super) fn coeff_base_2d_chroma_row(
+        &mut self,
+        levels: &[u8; 4096],
+        (plane, row, col): (usize, usize, usize),
+        is_lf: bool,
+    ) -> Result<&mut [u16]> {
+        let base = row.wrapping_mul(LEVEL_STRIDE).wrapping_add(col);
+        let limit: u32 = if is_lf { 5 } else { 3 };
+        let at = |off: usize| -> u32 { u32::from(levels[(base + off) & 4095]).min(limit) };
+        let mag = at(1) + at(LEVEL_STRIDE) + at(LEVEL_STRIDE + 1);
+        let ctx2 = ((mag + 1) >> 1).min(3) as usize;
+        let uv_ctx = ctx2 + if plane == 1 { 0 } else { 4 };
+        let selection = if is_lf {
+            CoeffBaseSelection::LfUv { ctx: uv_ctx }
+        } else {
+            CoeffBaseSelection::Uv { ctx: uv_ctx }
+        };
+        match self
+            .cdfs
+            .coeff_rows_mut()
+            .base_row(selection, 0, 0)
             .map_err(rule("coeff_base row"))?
         {
             CoeffBaseRow::Base(row) => Ok(row.as_mut_slice()),

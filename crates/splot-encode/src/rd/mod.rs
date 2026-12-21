@@ -206,6 +206,23 @@ impl Lambda {
         }
     }
 
+    /// Scales `scale_q16` by `pct` percent (`100` returns `self` unchanged).
+    #[must_use]
+    pub(crate) const fn with_scale_pct(self, pct: u16) -> Self {
+        if pct == 100 {
+            return self;
+        }
+        let scaled = self.scale_q16 as u64 * pct as u64 / 100;
+        let scale_q16 = if scaled == 0 {
+            1
+        } else if scaled > u32::MAX as u64 {
+            u32::MAX
+        } else {
+            scaled as u32
+        };
+        Self { scale_q16, ..self }
+    }
+
     /// Subsampling-attenuated chroma multiplier: returns `self` unchanged when
     /// `chroma_lambda_pct == 100`. Otherwise attenuates the adjustment from
     /// 100% by chroma sample density (`w = 1 << (sub_x + sub_y)`): full at

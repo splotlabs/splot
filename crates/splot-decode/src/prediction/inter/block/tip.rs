@@ -76,11 +76,6 @@ inter_structs! {
 
 impl TipBlockPlan {
     inter_fns! {
-        const fn unit_rect(&self, index: usize) -> mc::McBlockRect => mc::McBlockRect::from_luma_rect(
-            self.batch_rect.luma_x + index % self.columns * self.unit_size,
-            self.batch_rect.luma_y + index / self.columns * self.unit_size,
-            self.unit_size, self.unit_size,
-        );
         fn compound_block['a, T: ReconSample](&self, references: [ReferenceSamples<'a, T>; 2], mvs: [MotionVector; 2]) -> mc::CompoundMcBlock<'a, T> => {
             let plan = &self.plan;
             mc::CompoundMcBlock::new(references, self.batch_rect, mvs, plan.interpolation_filter, plan.blend)
@@ -423,11 +418,13 @@ inter_fns! {
         batch_candidates(&mut scratch.unit_mvs, &plan, &geom, mv, temporal)?;
         let first = *scratch.unit_mvs.first().ok_or(ReconError::ZeroDimension { field: "TIP compound batch" })?;
         if !plan.plan.compound {
-            let cands = &scratch.unit_mvs;
-            if let Some(records) = records { push_batch_records(backend, records, &plan, frame.refs, &[], |i| cands.get(i).copied())?; }
+            if let Some(records) = records { push_batch_records(backend, records, &plan, frame.refs, &[], |i| scratch.unit_mvs.get(i).copied())?; }
             if predict {
-                for (i, mvs) in cands.iter().enumerate() {
-                    mc::motion_compensate_single_block_with_scratch(backend, sink, references[0], plan.unit_rect(i), mvs[0], plan.plan.interpolation_filter, plan.batch_has_chroma, tile_offset, mc)?;
+                let (bx, by, step) = (plan.batch_rect.luma_x, plan.batch_rect.luma_y, plan.unit_size);
+                for (row, row_mvs) in scratch.unit_mvs.chunks(plan.columns.max(1)).enumerate() {
+                    for (col, &[mv, _]) in row_mvs.iter().enumerate() {
+                        mc::motion_compensate_single_block_with_scratch(backend, sink, references[0], mc::McBlockRect::from_luma_rect(bx + col * step, by + row * step, step, step), mv, plan.plan.interpolation_filter, plan.batch_has_chroma, tile_offset, mc)?;
+                    }
                 }
             }
             return Ok(());

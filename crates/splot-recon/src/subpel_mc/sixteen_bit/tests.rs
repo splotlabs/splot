@@ -126,6 +126,31 @@ fn check_word_lanes(kernels: crate::wide_kernels::KernelSelection) {
                             max
                         });
                     }
+                    if max == 1023 {
+                        let p0_n =
+                            eq_sink!(i16::MIN, |output| Sink::PrepNarrow { output, stride: st });
+                        for r in 0..bh {
+                            for c in 0..bw {
+                                assert_eq!(
+                                    i32::from(p0_n[r * st + c]),
+                                    p0[r * st + c] - super::super::COMPOUND_BIAS_10BIT
+                                );
+                            }
+                        }
+                        let pred0_n: Vec<i16> = pred0
+                            .iter()
+                            .map(|&v| (v - super::super::COMPOUND_BIAS_10BIT) as i16)
+                            .collect();
+                        for fwd in [0, 8, 11, 16] {
+                            eq_sink!(0xa5a5u16, |output| Sink::AverageWideNarrow {
+                                pred0: &pred0_n,
+                                forward: fwd,
+                                output,
+                                stride: st,
+                                max
+                            });
+                        }
+                    }
                     if blk.stride == STRIDE && (bw * bh <= 64 || (bw == 32 && bh == 8)) {
                         let b1 = Block {
                             source: &pls[(pi + 1) % 4],

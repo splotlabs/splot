@@ -416,6 +416,53 @@ fn sad_rows<S: Simd>(
             pred.get(..(height - 1) * pred_stride + width),
         )
     {
+        #[cfg(target_arch = "aarch64")]
+        if width.is_multiple_of(8)
+            && let Some(t) = simd.level().as_neon()
+        {
+            use core::arch::aarch64::*;
+            fearless_simd::kernel!(
+                fn neon_sad_rows(
+                    t: Neon,
+                    src: &[u16],
+                    src_stride: usize,
+                    pred: &[u16],
+                    pred_stride: usize,
+                    dims: (usize, usize),
+                ) -> u32 {
+                    let (width, height) = dims;
+                    let mut acc0 = vdupq_n_u32(0);
+                    let mut acc1 = vdupq_n_u32(0);
+                    for (a, b) in src
+                        .chunks(src_stride)
+                        .zip(pred.chunks(pred_stride))
+                        .take(height)
+                    {
+                        let (a, b) = (&a[..width], &b[..width]);
+                        let (ac16, ar16) = a.as_chunks::<16>();
+                        let (bc16, br16) = b.as_chunks::<16>();
+                        for (ca, cb) in ac16.iter().zip(bc16) {
+                            let (a8, _) = ca.as_chunks::<8>();
+                            let (b8, _) = cb.as_chunks::<8>();
+                            let va0: uint16x8_t = u16x8::from_slice(t, &a8[0]).into();
+                            let vb0: uint16x8_t = u16x8::from_slice(t, &b8[0]).into();
+                            let va1: uint16x8_t = u16x8::from_slice(t, &a8[1]).into();
+                            let vb1: uint16x8_t = u16x8::from_slice(t, &b8[1]).into();
+                            acc0 = vpadalq_u16(acc0, vabdq_u16(va0, vb0));
+                            acc1 = vpadalq_u16(acc1, vabdq_u16(va1, vb1));
+                        }
+                        for (ca, cb) in ar16.as_chunks::<8>().0.iter().zip(br16.as_chunks::<8>().0)
+                        {
+                            let va: uint16x8_t = u16x8::from_slice(t, ca).into();
+                            let vb: uint16x8_t = u16x8::from_slice(t, cb).into();
+                            acc0 = vpadalq_u16(acc0, vabdq_u16(va, vb));
+                        }
+                    }
+                    vaddvq_u32(vaddq_u32(acc0, acc1))
+                }
+            );
+            return neon_sad_rows(t, src, src_stride, pred, pred_stride, (width, height));
+        }
         if width == 8 {
             let mut acc = u32x8::splat(simd, 0);
             for y in 0..height {
@@ -919,39 +966,41 @@ fn residual_kernel<S: Simd>(
             }
         }
         8 => {
-            let mut src_at = 0;
-            let mut pred_at = 0;
-            let mut out_at = 0;
-            for _ in 0..rows {
-                let a = load_u16_as_i32(simd, &src[src_at..src_at + 8]);
-                let b = load_u16_as_i32(simd, &pred[pred_at..pred_at + 8]);
-                (a - b).store_slice(&mut out[out_at..out_at + 8]);
-                src_at += src_stride;
-                pred_at += pred_stride;
-                out_at += 8;
+            for ((src_row, pred_row), dst_row) in src
+                .chunks(src_stride)
+                .zip(pred.chunks(pred_stride))
+                .zip(out.chunks_exact_mut(8))
+                .take(rows)
+            {
+                let a = load_u16_as_i32(simd, &src_row[..8]);
+                let b = load_u16_as_i32(simd, &pred_row[..8]);
+                (a - b).store_slice(dst_row);
             }
         }
         _ => {
-            let mut src_at = 0;
-            let mut pred_at = 0;
-            let mut out_at = 0;
-            for _ in 0..rows {
-                let (a_chunks, _) = src[src_at..src_at + width].as_chunks::<16>();
-                let (b_chunks, _) = pred[pred_at..pred_at + width].as_chunks::<16>();
-                let (dst_chunks, _) = out[out_at..out_at + width].as_chunks_mut::<16>();
-                let groups = a_chunks.len().min(b_chunks.len()).min(dst_chunks.len());
-                for i in 0..groups {
-                    let a = &a_chunks[i];
-                    let b = &b_chunks[i];
-                    let dst = &mut dst_chunks[i];
+            let groups = width / 16;
+            for ((src_row, pred_row), dst_row) in src
+                .chunks(src_stride)
+                .zip(pred.chunks(pred_stride))
+                .zip(out.chunks_exact_mut(width))
+                .take(rows)
+            {
+                let ((a_chunks, _), (b_chunks, _), (dst_chunks, _)) = (
+                    src_row[..width].as_chunks::<16>(),
+                    pred_row[..width].as_chunks::<16>(),
+                    dst_row.as_chunks_mut::<16>(),
+                );
+                for ((a, b), dst) in a_chunks
+                    .iter()
+                    .zip(b_chunks.iter())
+                    .zip(dst_chunks.iter_mut())
+                    .take(groups)
+                {
                     let lo = load_u16_as_i32(simd, &a[..8]) - load_u16_as_i32(simd, &b[..8]);
                     let hi = load_u16_as_i32(simd, &a[8..]) - load_u16_as_i32(simd, &b[8..]);
                     lo.store_slice(&mut dst[..8]);
                     hi.store_slice(&mut dst[8..]);
                 }
-                src_at += src_stride;
-                pred_at += pred_stride;
-                out_at += width;
             }
         }
     }
@@ -1249,26 +1298,18 @@ fn satd_kernel<S: Simd>(
                 b.0.get(..7 * pred_stride + 8),
             ) {
                 let mut bits = u16x8::splat(simd, 0);
-                let diffs_u16: [(u16x8<S>, u16x8<S>); 8] = core::array::from_fn(|i| {
+                let mut v: [i16x8<S>; 8] = core::array::from_fn(|i| {
                     let va = u16x8::from_slice(simd, &a[i * src_stride..i * src_stride + 8]);
                     let vb = u16x8::from_slice(simd, &b[i * pred_stride..i * pred_stride + 8]);
                     bits |= va | vb;
-                    (va, vb)
+                    va.bitcast::<i16x8<S>>() - vb.bitcast::<i16x8<S>>()
                 });
                 if (bits & u16x8::splat(simd, !0x03FFu16)).reduce_max() == 0 {
-                    let mut v: [i16x8<S>; 8] = diffs_u16
-                        .map(|(va, vb)| va.bitcast::<i16x8<S>>() - vb.bitcast::<i16x8<S>>());
                     hadamard_columns(&mut v);
                     total += row_hadamard_magnitudes_8_i16(simd, v);
                     continue;
                 }
-                let mut cols: [i32x8<S>; 8] = diffs_u16.map(|(va, vb)| {
-                    let (a_lo, a_hi) = va.widen();
-                    let (b_lo, b_hi) = vb.widen();
-                    a_lo.combine(a_hi).bitcast::<i32x8<S>>()
-                        - b_lo.combine(b_hi).bitcast::<i32x8<S>>()
-                });
-                hadamard_columns(&mut cols);
+                let cols = column_hadamard_8(simd, (a, src_stride), (b, pred_stride));
                 row_hadamard_magnitudes(simd, cols)
             } else {
                 let cols = column_hadamard_8(simd, a, b);

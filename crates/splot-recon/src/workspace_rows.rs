@@ -300,42 +300,42 @@ mod tests {
     }
 
     fn check_dc<T: ReconSample>(bd: BitDepth, st: &mut u64) {
-        let (span, mut w) = (u64::from(bd.max_sample()) + 1, ws(bd, 72, 72, T::default()));
-        for i in 0..72 * 72 {
-            w.set_reconstructed_sample(
-                PlaneId::Y,
-                i % 72,
-                i / 72,
-                T::try_from_u16((crate::lcg_next(st) % span) as u16).unwrap(),
-            )
-            .unwrap();
-        }
-        for (lw, lh) in [(2, 2), (2, 4), (3, 3), (4, 3), (5, 5), (6, 6)] {
-            let sz = blk(lw, lh);
-            for (x, y) in [(0, 0), (0, 8), (8, 0), (8, 8)] {
-                for edges in [[false, false], [true, false], [false, true], [true, true]] {
-                    for ibp in [false, true] {
-                        let stored = w.intra_dc_edges_for_rect(PlaneId::Y, x, y, sz).unwrap();
-                        let pred = spec_dc(
-                            bd,
-                            sz,
-                            crate::IntraDcEdges::new(
-                                stored.left_samples().filter(|_| edges[0]),
-                                stored.above_samples().filter(|_| edges[1]),
-                            ),
-                            ibp,
-                        );
-                        w.with_intra_block_frame(PlaneId::Y, x, y, sz, |f| {
-                            f.predict_dc_with(crate::test_backend(), sz, bd, edges, ibp)
-                        })
-                        .unwrap()
-                        .unwrap();
-                        for (i, &want) in pred.iter().enumerate() {
-                            let (px, py) = (x + i % sz.width(), y + i / sz.width());
-                            assert_eq!(
-                                w.reconstructed_sample(PlaneId::Y, px, py).unwrap().to_u16(),
-                                want
+        let (be, max) = (crate::test_backend(), bd.max_sample());
+        let (span, full) = (u64::from(max) + 1, PlaneRect::new(0, 0, 72, 72).unwrap());
+        let mut w = ws(bd, 72, 72, T::default());
+        for pat in 0..4u8 {
+            let base: Vec<T> = (0..72 * 72)
+                .map(|i| {
+                    let s = match pat {
+                        0 => 0,
+                        1 => max,
+                        2 => [max, 0][((i % 72) ^ (i / 72)) % 2],
+                        _ => (crate::lcg_next(st) % span) as u16,
+                    };
+                    T::try_from_u16(s).unwrap()
+                })
+                .collect();
+            for sz in (2..=6).flat_map(|lw| (2..=6).map(move |lh| blk(lw, lh))) {
+                for (x, y) in [(0, 0), (0, 8), (8, 0), (8, 8)] {
+                    w.write_rect_with(be, PlaneId::Y, full, &base, 72).unwrap();
+                    for edges in [[false, false], [true, false], [false, true], [true, true]] {
+                        for ibp in [false, true] {
+                            let st_e = w.intra_dc_edges_for_rect(PlaneId::Y, x, y, sz).unwrap();
+                            let edge = crate::IntraDcEdges::new(
+                                st_e.left_samples().filter(|_| edges[0]),
+                                st_e.above_samples().filter(|_| edges[1]),
                             );
+                            let pred = spec_dc(bd, sz, edge, ibp);
+                            w.with_intra_block_frame(PlaneId::Y, x, y, sz, |f| {
+                                f.predict_dc_with(be, sz, bd, edges, ibp)
+                            })
+                            .unwrap()
+                            .unwrap();
+                            for (i, &want) in pred.iter().enumerate() {
+                                let (px, py) = (x + i % sz.width(), y + i / sz.width());
+                                let got = w.reconstructed_sample(PlaneId::Y, px, py).unwrap();
+                                assert_eq!(got.to_u16(), want);
+                            }
                         }
                     }
                 }

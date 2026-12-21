@@ -132,8 +132,9 @@ fn dc_frame_rows<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
 ) -> Option<()> {
     let height = size.height();
     let sum = |edge: &[P]| crate::sample_range::sum_lanes(simd, edge, false);
-    let mut column = [P::default(); 64];
+    let mut column;
     let left_slice = if left {
+        column = [P::default(); 64];
         let rows = samples.get(origin.checked_sub(1)?..)?;
         let column = column.get_mut(..height)?;
         for (row, slot) in column.iter_mut().enumerate() {
@@ -199,8 +200,7 @@ fn ibp_dc_block<S: Simd, P: IntraLaneSample>(
     dispatch_width!(block.size.width(), ibp_dc_rows, simd, block, edges, pred)
 }
 
-#[expect(clippy::inline_always)]
-#[inline(always)]
+#[inline(never)]
 fn ibp_dc_rows<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
     simd: S,
     IbpDcBlock {

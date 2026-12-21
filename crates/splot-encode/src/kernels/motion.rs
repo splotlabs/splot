@@ -160,6 +160,112 @@ pub(super) fn sad8x8_x4_simd(
         );
         return grid(t, (src, src_stride), (refs, ref_stride), cols, out);
     }
+    #[cfg(target_arch = "aarch64")]
+    if let Some(t) = Level::new().as_neon() {
+        use core::arch::aarch64::*;
+        fearless_simd::kernel!(
+            fn neon_grid(
+                t: Neon,
+                src_plane: (&[u8], usize),
+                refs_plane: (&[u8], usize),
+                cols: usize,
+                out: &mut [[u32; WAYS]],
+            ) {
+                let (src, src_stride) = src_plane;
+                let (refs, ref_stride) = refs_plane;
+                let rows = out.len() / cols;
+                for (block_y, row_out) in out.chunks_exact_mut(cols).enumerate().take(rows) {
+                    for (pair_idx, pair) in row_out.chunks_mut(2).enumerate() {
+                        let col = pair_idx * 2;
+                        let s_base = block_y * 8 * src_stride + col * 8;
+                        let r_base = block_y * 8 * ref_stride + col * 8;
+                        if pair.len() == 2 {
+                            let mut acc0 = vdupq_n_u16(0);
+                            let mut acc1 = vdupq_n_u16(0);
+                            let mut acc2 = vdupq_n_u16(0);
+                            let mut acc3 = vdupq_n_u16(0);
+                            for dy in 0..8 {
+                                let s_row = &src[s_base + dy * src_stride..];
+                                let r_row = &refs[r_base + dy * ref_stride..];
+                                let s: uint8x16_t = u8x16::from_slice(t, &s_row[..16]).into();
+                                let r0: uint8x16_t = u8x16::from_slice(t, &r_row[..16]).into();
+                                let r3: uint8x16_t = u8x16::from_slice(t, &r_row[3..19]).into();
+                                let tail = vextq_u8::<13>(r3, r3);
+                                let r1 = vextq_u8::<1>(r0, tail);
+                                let r2 = vextq_u8::<2>(r0, tail);
+                                acc0 = vpadalq_u8(acc0, vabdq_u8(s, r0));
+                                acc1 = vpadalq_u8(acc1, vabdq_u8(s, r1));
+                                acc2 = vpadalq_u8(acc2, vabdq_u8(s, r2));
+                                acc3 = vpadalq_u8(acc3, vabdq_u8(s, r3));
+                            }
+                            let s0 = vpaddlq_u16(acc0);
+                            let s1 = vpaddlq_u16(acc1);
+                            let s2 = vpaddlq_u16(acc2);
+                            let s3 = vpaddlq_u16(acc3);
+                            let left01 = vpadd_u32(vget_low_u32(s0), vget_low_u32(s1));
+                            let left23 = vpadd_u32(vget_low_u32(s2), vget_low_u32(s3));
+                            pair[0] = [
+                                vget_lane_u32::<0>(left01),
+                                vget_lane_u32::<1>(left01),
+                                vget_lane_u32::<0>(left23),
+                                vget_lane_u32::<1>(left23),
+                            ];
+                            let right01 = vpadd_u32(vget_high_u32(s0), vget_high_u32(s1));
+                            let right23 = vpadd_u32(vget_high_u32(s2), vget_high_u32(s3));
+                            pair[1] = [
+                                vget_lane_u32::<0>(right01),
+                                vget_lane_u32::<1>(right01),
+                                vget_lane_u32::<0>(right23),
+                                vget_lane_u32::<1>(right23),
+                            ];
+                        } else {
+                            let mut acc02 = vdupq_n_u16(0);
+                            let mut acc13 = vdupq_n_u16(0);
+                            for dy in 0..8 {
+                                let s_row = &src[s_base + dy * src_stride..];
+                                let r_row = &refs[r_base + dy * ref_stride..];
+                                let s_u64 = u64::from_le_bytes(
+                                    *s_row.first_chunk::<8>().unwrap_or(&[0; 8]),
+                                );
+                                let r0_u64 = u64::from_le_bytes(
+                                    *r_row.first_chunk::<8>().unwrap_or(&[0; 8]),
+                                );
+                                let r3_u64 = u64::from_le_bytes(
+                                    *r_row[3..11].first_chunk::<8>().unwrap_or(&[0; 8]),
+                                );
+                                let r016: uint8x16_t = u64x2::load_array(t, [r0_u64, r3_u64 >> 40])
+                                    .bitcast::<u8x16<_>>()
+                                    .into();
+                                let s8 = vcreate_u8(s_u64);
+                                let s16 = vcombine_u8(s8, s8);
+                                let r02 = vcombine_u8(
+                                    vget_low_u8(r016),
+                                    vget_low_u8(vextq_u8::<2>(r016, r016)),
+                                );
+                                let r13 = vcombine_u8(
+                                    vget_low_u8(vextq_u8::<1>(r016, r016)),
+                                    vcreate_u8(r3_u64),
+                                );
+                                acc02 = vpadalq_u8(acc02, vabdq_u8(s16, r02));
+                                acc13 = vpadalq_u8(acc13, vabdq_u8(s16, r13));
+                            }
+                            let s02 = vpaddlq_u16(acc02);
+                            let s13 = vpaddlq_u16(acc13);
+                            let p02 = vpadd_u32(vget_low_u32(s02), vget_high_u32(s02));
+                            let p13 = vpadd_u32(vget_low_u32(s13), vget_high_u32(s13));
+                            pair[0] = [
+                                vget_lane_u32::<0>(p02),
+                                vget_lane_u32::<0>(p13),
+                                vget_lane_u32::<1>(p02),
+                                vget_lane_u32::<1>(p13),
+                            ];
+                        }
+                    }
+                }
+            }
+        );
+        return neon_grid(t, (src, src_stride), (refs, ref_stride), cols, out);
+    }
     super::encode_simd!(simd => {
         let wide = |row: &[u8]| {
             let (lo, hi) = u8x16::from_slice(simd, &row[..16]).widen();

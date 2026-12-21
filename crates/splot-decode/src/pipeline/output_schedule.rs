@@ -32,8 +32,7 @@ pub_structs! {
     struct PendingOutput { index: usize, grain: Option<Arc<GrainTask>> }
     pub(super) struct EmissionQueue<'a> {
         progress: OutputProgress, failed: bool, pending: VecDeque<PendingOutput>,
-        session: &'a DecodeSession, display: DisplayStorage,
-        grain_tasks: Vec<Arc<GrainTask>>, emit: &'a mut EmitFrame<'a>,
+        session: &'a DecodeSession, display: DisplayStorage, emit: &'a mut EmitFrame<'a>,
     }
     pub(super) struct OutputScheduler {
         pub(super) pending: Vec<Option<(usize, u64)>>, emitted: Vec<usize>, suppressed: Vec<usize>,
@@ -71,7 +70,7 @@ impl<'a> EmissionQueue<'a> {
     def_fns! {
         pub(super) fn new(session: &'a DecodeSession, pool: Arc<PlanePool>, progress: OutputProgress, emit: &'a mut EmitFrame<'a>) -> Self => Self {
             pending: VecDeque::new(), session, display: DisplayStorage { pool, spares: Vec::new() },
-            grain_tasks: Vec::new(), progress, failed: false, emit,
+            progress, failed: false, emit,
         };
         pub(super) fn finish_input_error(&mut self, frames: &FrameStore) -> Result<()> => {
             if !self.failed && matches!(self.progress, OutputProgress::Independent) { self.flush(frames)?; }
@@ -213,7 +212,7 @@ def_fns! {
                     (Some(grain), Some(rows)) if options.limits().max_reference_store_bytes() == crate::DecodeLimitThreshold::Unlimited => {
                         let depth = queue.session.frame_delay().get().min(rows.threads());
                         if queue.pending.len() >= depth { queue.drain(frames, depth - 1)?; }
-                        Some(GrainTask::schedule(rows, frame, grain, splot_recon::KernelSelection::of(queue.session.backend()), &mut queue.grain_tasks, &mut queue.display))
+                        Some(GrainTask::schedule(rows, frame, grain, splot_recon::KernelSelection::of(queue.session.backend()), &mut queue.display))
                     }
                     (Some(grain), _) => {
                         queue.flush(frames)?;
