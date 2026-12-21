@@ -152,6 +152,7 @@ impl IntraFrameCoder {
     }
 
     /// The stream of `config` and `preset`. A single picture codes no
+    #[cold]
     fn stream_params(
         config: &Config,
         preset: &PresetParams,
@@ -308,6 +309,8 @@ impl IntraFrameCoder {
         Self::from_presets(config, preset, screen, 0)
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn from_presets(
         config: &Config,
         preset: &PresetParams,
@@ -578,6 +581,7 @@ impl FrameCoder for IntraFrameCoder {
     /// Fixes the sequence tools for the `first` frame. A single picture
     /// infers `apply_grain = 1` (§ 5.18.10.1), so a frame without noise
     /// takes a sequence without film grain.
+    #[cold]
     fn start_sequence(&mut self, first: grain::GrainInput<'_>) -> Result<()> {
         let mut tools = self.params.tools;
         if let Some(screen) = self.screen.filter(|_| is_screen_content(first.frame)) {
@@ -668,6 +672,8 @@ impl IntraFrameCoder {
     }
 
     /// Rebuilds the sequence with `tools`; call it before the first frame.
+    #[cold]
+    #[inline(never)]
     fn set_tools(&mut self, tools: EncoderToolFlags) -> Result<()> {
         if tools != self.params.tools {
             self.params.tools = tools;
@@ -699,14 +705,9 @@ impl IntraFrameCoder {
     }
 
     /// The `(qindex offset, lambda log2 Q8)` of each superblock of `plan`
-    fn superblock_quant(
-        &self,
-        plan: &GopFrame,
-        source: &SourceFrame,
-        qindex: u16,
-    ) -> Vec<(i16, i16)> {
+    fn superblock_quant(&self, plan: &GopFrame, src: &SourceFrame, qindex: u16) -> Vec<(i16, i16)> {
         let resized =
-            crate::resize::frame_size_override(source, (self.params.width, self.params.height))
+            crate::resize::frame_size_override(src, (self.params.width, self.params.height))
                 .is_some();
         let costs = (!resized)
             .then(|| self.importance.frames.get(&plan.display_index))
@@ -714,18 +715,17 @@ impl IntraFrameCoder {
         if costs.is_none() && self.preset.ssim_aq == 0 {
             return Vec::new();
         }
-        let grid = self.superblock_grid(plan, source);
+        let grid = self.superblock_grid(plan, src);
         let imp = (self.importance.strength, self.importance.centred);
         let mut quant = costs.map_or_else(
             || vec![(0, 0); grid.0 * grid.1],
             |costs| tpl::superblock_quant(costs, self.importance.grid, grid, imp),
         );
         if self.preset.ssim_aq > 0 {
-            let size = source.plane_sizes()[0];
-            let dims = (size.width(), size.height());
+            let size = src.plane_sizes()[0];
             let boost = tpl::variance_boost_lambda_log2(
-                &source.planes()[0],
-                dims,
+                &src.planes()[0],
+                (size.width(), size.height()),
                 self.bit_depth,
                 grid,
                 self.preset.ssim_aq,

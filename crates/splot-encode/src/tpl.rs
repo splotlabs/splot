@@ -409,12 +409,6 @@ fn pyramid_qindex_offset(
 /// inter cost.
 fn propagate(nodes: &[Node], (cols, rows): (usize, usize), noise: u32) -> Vec<Vec<u64>> {
     let blocks = cols * rows;
-    let mut by_display: Vec<(u64, usize)> = nodes
-        .iter()
-        .enumerate()
-        .map(|(slot, node)| (node.frame.display_index, slot))
-        .collect();
-    by_display.sort_unstable_by_key(|&(display, _)| display);
     let mut received = vec![vec![0u64; blocks]; nodes.len()];
     let mut amounts = vec![0; blocks];
     for (slot, node) in nodes.iter().enumerate().rev() {
@@ -428,10 +422,13 @@ fn propagate(nodes: &[Node], (cols, rows): (usize, usize), noise: u32) -> Vec<Ve
         for (index, sources) in node.source.iter().enumerate() {
             let count = sources.iter().flatten().count() as u64;
             for &(reference, mv) in sources.iter().flatten() {
-                let Ok(found) = by_display.binary_search_by_key(&reference, |&(d, _)| d) else {
+                let Some(found) = nodes
+                    .iter()
+                    .position(|n| n.frame.display_index == reference)
+                else {
                     continue;
                 };
-                let target = &mut received[by_display[found].1];
+                let target = &mut received[found];
                 let (col, row) = ((index % cols) as i32, (index / cols) as i32);
                 spread(target, (cols, rows), (col, row), mv, amounts[index] / count);
             }
@@ -533,11 +530,6 @@ pub(crate) fn snap_delta_q_grid(quant: &mut [(i16, i16)], delta_q_res: u8) -> bo
     if quant.iter().all(|&(offset, _)| offset.abs() <= half_step) {
         return false;
     }
-    for sb_quant in quant.iter_mut() {
-        if sb_quant.0 == 0 {
-            *sb_quant = (0, 0);
-        }
-    }
     if step > 1 {
         let mut coded = 0i16;
         for sb_quant in quant.iter_mut() {
@@ -558,6 +550,12 @@ pub(crate) fn snap_delta_q_grid(quant: &mut [(i16, i16)], delta_q_res: u8) -> bo
         }
         if quant.iter().all(|&(offset, _)| offset == 0) {
             return false;
+        }
+    } else {
+        for sb_quant in quant.iter_mut() {
+            if sb_quant.0 == 0 {
+                *sb_quant = (0, 0);
+            }
         }
     }
     true
@@ -590,15 +588,21 @@ const MAX_SSIM_TWICE_VAR_Q4: u64 = 2 * 192 * 16;
 /// `log2(2 * min(variance, 192) + C2)` (8-bit variance, `C2 = 58.5`, in Q4).
 /// Each superblock aggregates its subblocks using a 1:2:1 blend of 0-based
 /// octiles 2, 3, and 4, centered around the frame mean and scaled by `strength`.
-fn ssim_sb_scores(
+#[inline(never)]
+fn ssim_moves(
     luma: &[u16],
     (width, height): (usize, usize),
     bit_depth: BitDepth,
     (sb_cols, sb_rows, sb_luma): (usize, usize, usize),
-) -> Vec<Option<i64>> {
+    strength: u8,
+    qindex: Option<u16>,
+) -> Vec<i32> {
     const ZERO: [u16; SSIM_BLOCK * SSIM_BLOCK] = [0; SSIM_BLOCK * SSIM_BLOCK];
+    if strength == 0 {
+        return vec![0; sb_cols * sb_rows];
+    }
     let Ok(dims) = BlockDims::new(SSIM_BLOCK, SSIM_BLOCK) else {
-        return vec![None; sb_cols * sb_rows];
+        return vec![0; sb_cols * sb_rows];
     };
     let (cols, rows) = (width / SSIM_BLOCK, height / SSIM_BLOCK);
     let shift = 2 * (bit_depth.bits() - 8);
@@ -617,11 +621,12 @@ fn ssim_sb_scores(
         })
         .collect();
     if logs.is_empty() {
-        return vec![None; sb_cols * sb_rows];
+        return vec![0; sb_cols * sb_rows];
     }
     let per_sb = (sb_luma / SSIM_BLOCK).max(1);
     let mut sb_vals = Vec::with_capacity(per_sb * per_sb);
-    (0..sb_rows * sb_cols)
+    let (mut sum, mut count) = (0i64, 0i64);
+    let sb_scores: Vec<i64> = (0..sb_rows * sb_cols)
         .map(|index| {
             let (row, col) = (index / sb_cols * per_sb, index % sb_cols * per_sb);
             sb_vals.clear();
@@ -631,43 +636,52 @@ fn ssim_sb_scores(
                 }
             }
             if sb_vals.is_empty() {
-                return None;
+                return i64::MIN;
             }
             sb_vals.sort_unstable();
             let len = sb_vals.len();
             let o2 = sb_vals[len / 4];
             let o3 = sb_vals[len * 3 / 8];
             let o4 = sb_vals[(len / 2).min(len - 1)];
-            Some((o2 + 2 * o3 + o4) / 4)
+            let score = (o2 + 2 * o3 + o4) / 4;
+            sum += score;
+            count += 1;
+            score
+        })
+        .collect();
+    let (q_scale, pos_cap, min_count) = match qindex {
+        Some(qp) => {
+            let q8 = qp.saturating_sub(u16::from(bit_depth.bits() - 8) * 24);
+            let scale = (75 + (i64::from(q8) - 64).clamp(0, 120) * 45 / 80).min(125);
+            (scale, 36, 2)
+        }
+        None => (100, i64::MAX, 1),
+    };
+    if count < min_count {
+        return vec![0; sb_cols * sb_rows];
+    }
+    let mean = sum / count;
+    sb_scores
+        .into_iter()
+        .map(|v| {
+            if v == i64::MIN {
+                0
+            } else {
+                let raw = (v - mean) * i64::from(strength) * q_scale / 10_000;
+                raw.min(pos_cap) as i32
+            }
         })
         .collect()
 }
 
 pub(crate) fn ssim_lambda_log2(
     luma: &[u16],
-    (width, height): (usize, usize),
+    dims: (usize, usize),
     bit_depth: BitDepth,
-    (sb_cols, sb_rows, sb_luma): (usize, usize, usize),
+    sb_grid: (usize, usize, usize),
     strength: u8,
 ) -> Vec<i32> {
-    if strength == 0 {
-        return vec![0; sb_cols * sb_rows];
-    }
-    let sb_scores = ssim_sb_scores(
-        luma,
-        (width, height),
-        bit_depth,
-        (sb_cols, sb_rows, sb_luma),
-    );
-    let (sum, count) = sb_scores
-        .iter()
-        .flatten()
-        .fold((0i64, 0i64), |(sum, count), &v| (sum + v, count + 1));
-    let mean = if count == 0 { 0 } else { sum / count };
-    sb_scores
-        .into_iter()
-        .map(|score| score.map_or(0, |v| ((v - mean) * i64::from(strength) / 100) as i32))
-        .collect()
+    ssim_moves(luma, dims, bit_depth, sb_grid, strength, None)
 }
 
 /// Computes `qindex`-aware variance boost `lambda_log2` offsets per superblock.
@@ -676,45 +690,13 @@ pub(crate) fn ssim_lambda_log2(
 /// (`<= +36`).
 pub(crate) fn variance_boost_lambda_log2(
     luma: &[u16],
-    (width, height): (usize, usize),
+    dims: (usize, usize),
     bit_depth: BitDepth,
-    (sb_cols, sb_rows, sb_luma): (usize, usize, usize),
+    sb_grid: (usize, usize, usize),
     strength: u8,
     qindex: u16,
 ) -> Vec<i32> {
-    if strength == 0 {
-        return vec![0; sb_cols * sb_rows];
-    }
-    let q_shift = u16::from(bit_depth.bits() - 8) * 24;
-    let q8 = qindex.saturating_sub(q_shift);
-    let q_scale = (75 + (i64::from(q8) - 64).clamp(0, 120) * 45 / 80).min(125);
-    let sb_scores = ssim_sb_scores(
-        luma,
-        (width, height),
-        bit_depth,
-        (sb_cols, sb_rows, sb_luma),
-    );
-    let (sum, count) = sb_scores
-        .iter()
-        .flatten()
-        .fold((0i64, 0i64), |(sum, count), &v| (sum + v, count + 1));
-    if count <= 1 {
-        return vec![0; sb_cols * sb_rows];
-    }
-    let mean = sum / count;
-    sb_scores
-        .into_iter()
-        .map(|score| {
-            score.map_or(0, |v| {
-                let delta = v - mean;
-                if delta < 0 {
-                    (delta * i64::from(strength) * q_scale / 10_000) as i32
-                } else {
-                    (delta * i64::from(strength) * q_scale / 10_000).min(36) as i32
-                }
-            })
-        })
-        .collect()
+    ssim_moves(luma, dims, bit_depth, sb_grid, strength, Some(qindex))
 }
 
 /// Adds `amount` to the blocks of `target` under block `(col, row)` moved by

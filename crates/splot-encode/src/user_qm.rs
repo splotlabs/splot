@@ -118,7 +118,13 @@ impl UserQmConfig {
                 levels.push(QuantizerMatrixLevel::default_level(level));
             }
         }
-        levels.sort_by_key(|entry| entry.level);
+        for i in 1..levels.len() {
+            let mut j = i;
+            while j > 0 && levels[j - 1].level > levels[j].level {
+                levels.swap(j - 1, j);
+                j -= 1;
+            }
+        }
         let obu = QuantizerMatrixObu::new(bit_map, chroma_present, levels);
         Self::from_obu(USER_QM_LEVEL, obu)
     }
