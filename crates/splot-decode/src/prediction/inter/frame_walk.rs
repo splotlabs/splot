@@ -46,6 +46,7 @@ inter_structs! {
         params: block::TileWalkParams, prelude: block::TemporalPrelude,
         motion_field: super::find_mv_stack::TemporalMotionField,
         deblock: Option<crate::filters::deblock::OwnedDeblockRecords>,
+        stream: Arc<crate::filters::wienerns_lr::recon::StreamingFilterState>,
     }
     /// The half of an inter walk that is settled before the § 8.2 pass reads its first unit, so the scheduled reconstruction can be built while the pass runs.
     pub struct InterWalkEarly[T: ReconSample] {
@@ -273,10 +274,21 @@ inter_fns! {
             records.bru_modes.clone_from(&params.bru_modes);
             block::publish_tile_geometry(&work_units, &params, &parse_progress)?;
             let (mi_rows, mi_cols) = geometry.mi_dimensions();
+            let subsampling = {
+                let (sx, sy) = sequence.general.chroma_format_idc.subsampling();
+                (usize::from(sx), usize::from(sy))
+            };
+            let (gdf_info, ccso_info) = parse_setup.filter_states.as_ref().map_or((None, None), |(_, g, c)| {
+                (g.is_active().then(|| { let (r, c) = g.window_dims(); (g.block_size(), r, c) }), c.stream_info())
+            });
+            let stream = Arc::new(crate::filters::wienerns_lr::recon::StreamingFilterState::new(
+                mi_rows, mi_cols, subsampling, &core, gdf_info, ccso_info, &mut records,
+            )?);
+            parse_progress.set_stream(Some(Arc::clone(&stream)));
             parse_progress.arm_publication_records(mi_rows, mi_cols, &core, sequence.general.chroma_format_idc, &mut records.lossless_cells)?;
-            Ok((InterFrameParser::new(parse_setup, work_units.len()), params, prelude, motion_field))
+            Ok((InterFrameParser::new(parse_setup, work_units.len()), params, prelude, motion_field, stream))
         })();
-        let (parser, params, prelude, motion_field) = match prepared {
+        let (parser, params, prelude, motion_field, stream) = match prepared {
             Ok(p) => p,
             Err(e) => { crate::bitstream::tile_payload::retire_work_units(&mut work_units, &mut payload_scratch); *payload_slot = payload_scratch; return Err(e); }
         };
@@ -284,6 +296,7 @@ inter_fns! {
         let early = InterWalkEarlyMeta {
             setup, ref_frame_idx, quantizer: quantizer.clone(), params, prelude, motion_field,
             deblock: deblock_active.then(|| crate::filters::deblock::OwnedDeblockRecords::take_from(&mut records, true)),
+            stream,
         };
         let pending = PendingInterWalk {
             unit, work_units, records, core, sequence, previous_segment_ids, parse_progress,
@@ -322,7 +335,8 @@ impl PendingInterWalk {
         };
         pub(crate) fn finish(mut self) -> Result<DeferredInterWalk> => {
             let _quantizer_scopes = self.quantizer.install_frame();
-            let parse = self.parser.finish(&mut self.work_units, self.records, &self.core, self.previous_segment_ids.as_ref(), &self.parse_progress, self.products)?;
+            let disable_across = self.sequence.filter.as_ref().is_some_and(|f| f.disable_loopfilters_across_tiles);
+            let parse = self.parser.finish(&mut self.work_units, self.records, Arc::clone(&self.core), disable_across, self.previous_segment_ids.as_ref(), &self.parse_progress, self.products)?;
             crate::bitstream::tile_payload::retire_work_units(&mut self.work_units, &mut self.payload_scratch);
             Ok(DeferredInterWalk { parse, parse_progress: self.parse_progress, payload_scratch: self.payload_scratch })
         };
@@ -398,8 +412,9 @@ impl TileParseJobs {
                     if rest_inner.completed < self.count { return Ok(TileParseOutcome::TileDone); }
                     let TileWalkRest { parser, mut work_units, records, products, mut payload_scratch, .. } = rest.take().ok_or_else(invalid)?;
                     drop(rest);
+                    let disable_across = self.sequence.filter.as_ref().is_some_and(|f| f.disable_loopfilters_across_tiles);
                     let parse = parser
-                        .finish(&mut work_units, records, &self.core, self.previous_segment_ids.as_ref(), &self.parse_progress, products)
+                        .finish(&mut work_units, records, Arc::clone(&self.core), disable_across, self.previous_segment_ids.as_ref(), &self.parse_progress, products)
                         .inspect_err(|_| self.parse_progress.jobs.lock().clear())?;
                     crate::bitstream::tile_payload::retire_work_units(&mut work_units, &mut payload_scratch);
                     Ok(TileParseOutcome::FrameDone(DeferredInterWalk {
@@ -414,13 +429,14 @@ impl TileParseJobs {
 impl DeferredInterWalk {
     inter_fns! {
         pub(crate) fn publish_products(&mut self) -> Result<()> => self.parse.publish_products();
-        pub(crate) fn attach_filters[T: ReconSample](
-            self, pending: block::PendingFilterAttach<T>, reconstruction: &block::ScheduledTileRecon<T>,
-            filter_shell: crate::filters::wienerns_lr::recon::OwnedFilterShell<T>,
+        pub(crate) fn finalize_stream(
+            self,
             reused_ccso: [Option<&crate::filters::ccso::CcsoUnitGrid>; 3],
-        ) -> Result<()> => {
-            reconstruction.restore_payload_scratch(self.payload_scratch)?;
-            self.parse.attach_filters(pending, reconstruction, &self.parse_progress, filter_shell, reused_ccso)
+        ) -> Result<crate::bitstream::tile_payload::TilePayloadScratch> => {
+            let stream = self.parse_progress.stream().ok_or_else(block::invalid_inter_tile_scheduling_state)?;
+            self.parse_progress.set_stream(None);
+            self.parse.finalize_stream(&self.parse_progress, &stream, reused_ccso)?;
+            Ok(self.payload_scratch)
         };
     }
 }
@@ -433,12 +449,12 @@ impl<T: ReconSample> InterWalkEarly<T> {
             workers: Arc<block::InterReconScratchPool<T>>,
             progress: Arc<crate::pipeline::frame_progress::FrameProgress<T>>,
         ) -> Result<(block::ScheduledTileRecon<T>, block::PendingFilterAttach<T>)> => {
-            let Self { core, motion, workspace, sequence, reference, parse_progress, meta: InterWalkEarlyMeta { setup, ref_frame_idx, quantizer, params, prelude, motion_field, deblock } } = self;
+            let Self { core, motion, workspace, sequence, reference, parse_progress, meta: InterWalkEarlyMeta { setup, ref_frame_idx, quantizer, params, prelude, motion_field, deblock, stream } } = self;
             let _quantizer_scopes = quantizer.install_frame();
             block::prepare_scheduled_recon(
                 reusable, temporal, workers, setup, progress, sequence, core, ref_frame_idx,
                 reference, workspace, motion, &parse_progress, &params, prelude, motion_field,
-                deblock,
+                deblock, stream,
             )
         };
     }

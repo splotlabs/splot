@@ -48,7 +48,7 @@ gen_structs! {
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub struct CdefUnitGrid { rows: usize, cols: usize, values: Vec<u8> }
     #[derive(Clone, Debug, Eq, PartialEq)]
-    pub(crate) struct CdefSkipGrid { rows: usize, cols: usize, skipped_8x8: Vec<u8> }
+    pub(crate) struct CdefSkipGrid { rows: usize, cols: usize, row_offset: usize, skipped_8x8: Vec<u8> }
     pub(crate) struct CdefStripScratch { pad: [u16; CDEF_PADDED_AREA], luma: CdefLumaSegment, pair: CdefPairSegment }
     #[derive(Clone, Copy)]
     pub(crate) struct CdefLookup['a] {
@@ -99,6 +99,11 @@ impl CdefUnitGrid {
             Ok(Self { rows, cols, values })
         };
         pub fn into_values(self) -> Vec<u8> => self.values;
+        pub(crate) fn write_tile_row(&mut self, row: usize, col_start: usize, src: &[u8]) => {
+            if let Some(dst) = self.values.get_mut(row * self.cols + col_start..row * self.cols + col_start + src.len()) {
+                dst.copy_from_slice(src);
+            }
+        };
         #[inline]
         fn strength_for_mi(&self, mi_row: usize, mi_col: usize) -> Result<Option<usize>, CdefError> => {
             let (r, c) = (mi_row / CDEF_UNIT_MI, mi_col / CDEF_UNIT_MI);
@@ -114,22 +119,30 @@ impl CdefSkipGrid {
         pub(crate) fn from_8x8(rows: usize, cols: usize, skipped_8x8: Vec<u8>) -> Result<Self, CdefError> => {
             if rows == 0 || cols == 0 { return Err(CdefError::Geometry); }
             validate_grid_len(rows.div_ceil(STEP4), cols.div_ceil(STEP4), skipped_8x8.len())?;
-            Ok(Self { rows, cols, skipped_8x8 })
+            Ok(Self { rows, cols, row_offset: 0, skipped_8x8 })
+        };
+        pub(crate) fn from_8x8_window(rows: usize, cols: usize, row_offset: usize, win_rows: usize, skipped_8x8: Vec<u8>) -> Result<Self, CdefError> => {
+            if rows == 0 || cols == 0 || !row_offset.is_multiple_of(STEP4) { return Err(CdefError::Geometry); }
+            validate_grid_len(win_rows.div_ceil(STEP4), cols.div_ceil(STEP4), skipped_8x8.len())?;
+            Ok(Self { rows, cols, row_offset, skipped_8x8 })
         };
         pub(crate) fn into_values(self) -> Vec<u8> => self.skipped_8x8;
         #[inline]
         fn segment_skipped(&self, mi_row: usize, mi_col: usize) -> Option<[bool; CDEF_SEGMENT_BLOCKS]> =>
             (mi_col + SEGMENT_MI <= self.cols).then(|| {
-                let start = mi_row / STEP4 * self.cols.div_ceil(STEP4) + mi_col / STEP4;
+                let start = mi_row.checked_sub(self.row_offset)? / STEP4 * self.cols.div_ceil(STEP4) + mi_col / STEP4;
                 self.skipped_8x8.get(start..)?.first_chunk::<CDEF_SEGMENT_BLOCKS>().map(|b| b.map(|s| s != 0))
             })?;
-        fn all_skipped_8x8(&self, mi_row: usize, mi_col: usize) -> Result<bool, CdefError> =>
-            self.skipped_8x8.get(mi_row / STEP4 * self.cols.div_ceil(STEP4) + mi_col / STEP4).map(|&s| s != 0).ok_or(CdefError::Geometry);
+        fn all_skipped_8x8(&self, mi_row: usize, mi_col: usize) -> Result<bool, CdefError> => {
+            let lr = mi_row.checked_sub(self.row_offset).ok_or(CdefError::Geometry)?;
+            self.skipped_8x8.get(lr / STEP4 * self.cols.div_ceil(STEP4) + mi_col / STEP4).map(|&s| s != 0).ok_or(CdefError::Geometry)
+        };
         #[inline]
         fn unit_all_skipped(&self, r_start: usize, r_end: usize, c0: usize, c_end: usize) -> Result<bool, CdefError> => {
             let (cols, (b0, b1)) = (self.cols.div_ceil(STEP4), (c0 / STEP4, c_end.div_ceil(STEP4)));
             for r in (r_start..r_end).step_by(STEP4) {
-                let row = r / STEP4 * cols;
+                let lr = r.checked_sub(self.row_offset).ok_or(CdefError::Geometry)?;
+                let row = lr / STEP4 * cols;
                 if self.skipped_8x8.get(row + b0..row + b1).ok_or(CdefError::Geometry)?.contains(&0) { return Ok(false); }
             }
             Ok(true)

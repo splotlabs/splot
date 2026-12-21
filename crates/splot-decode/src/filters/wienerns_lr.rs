@@ -7,7 +7,7 @@ use splot_recon::{LoopRestorationSourceBounds, ReconError, Result as ReconResult
 
 use crate::error::{DecodeError, Result};
 
-const WIENERNS_LR_TX_SKIP_UNWRITTEN: u8 = u8::MAX;
+pub(crate) const WIENERNS_LR_TX_SKIP_UNWRITTEN: u8 = u8::MAX;
 
 pub(crate) mod intrabc_mv_valid;
 pub mod intrabc_records;
@@ -110,7 +110,7 @@ impl FrameFilterRecords {
 }
 
 def_fns! {
-    fn lr_uses_tx_skip(core: &splot_core::headers::frame::FrameHeaderCore) -> bool => {
+    pub(crate) fn lr_uses_tx_skip(core: &splot_core::headers::frame::FrameHeaderCore) -> bool => {
         use splot_core::headers::frame::FrameRestorationType as Frt;
         core.lr_params.as_ref().and_then(|lr| lr.planes.first()).is_some_and(|p| {
             matches!(p.restoration_type, Frt::PcWiener | Frt::Switchable)
@@ -134,7 +134,7 @@ pub(crate) struct WienerNsLrTxSkipLookup {
 
 gen_structs! {
     #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct WienerNsLrTxSkipGrid { rows: usize, cols: usize, values: Vec<u8> }
+    pub struct WienerNsLrTxSkipGrid { rows: usize, cols: usize, row_offset: usize, values: Vec<u8> }
 }
 
 impl WienerNsLrTxSkipGrid {
@@ -159,9 +159,20 @@ impl WienerNsLrTxSkipGrid {
         /// Row `row` from column `col` to its end, checked to hold `len` values.
         #[inline]
         pub fn run(&self, row: usize, col: usize, len: usize) -> ReconResult<&[u8]> =>
-            col.checked_add(len).filter(|&end| row < self.rows && end <= self.cols)
-                .and_then(|_| self.values.get(row.checked_mul(self.cols)?.checked_add(col)?..row.checked_mul(self.cols)?.checked_add(self.cols)?))
+            row.checked_sub(self.row_offset).filter(|&lr| lr < self.rows && col.checked_add(len).is_some_and(|e| e <= self.cols))
+                .and_then(|lr| self.values.get(lr.checked_mul(self.cols)?.checked_add(col)?..lr.checked_mul(self.cols)?.checked_add(self.cols)?))
                 .ok_or(ReconError::InvalidBounds { context: "LrTxSkip grid lookup" });
+        pub(crate) fn window_slice(&self, row_start: usize, row_end: usize) -> Self => {
+            let (s, e) = (row_start.min(self.rows), row_end.min(self.rows));
+            let values = self.values.get(s * self.cols..e * self.cols).unwrap_or(&[]).to_vec();
+            Self { rows: e - s, cols: self.cols, row_offset: s, values }
+        };
+        pub(crate) fn from_raw(rows: usize, cols: usize, values: Vec<u8>) -> ReconResult<Self> => {
+            let expected = rows.checked_mul(cols).ok_or(ReconError::InvalidBounds { context: "LrTxSkip grid dimensions" })?;
+            if values.len() != expected { return Err(ReconError::BufferLengthMismatch { expected, actual: values.len() }); }
+            Ok(Self { rows, cols, row_offset: 0, values })
+        };
+        pub(crate) fn values_mut(&mut self) -> &mut [u8] => &mut self.values;
         pub(crate) fn into_values(self) -> Vec<u8> => self.values;
     }
 }
@@ -217,10 +228,10 @@ def_fns! {
             }
             Ok(added)
         })?;
-        Ok(WienerNsLrTxSkipGrid { rows, cols, values })
+        Ok(WienerNsLrTxSkipGrid { rows, cols, row_offset: 0, values })
     };
     #[inline(always)]
-    fn write_cdef_skip_record(b_cols: usize, (row, col, r_end, c_end): (usize, usize, usize, usize), skip_flag: bool, skipped_8x8: &mut [u8]) -> ReconResult<usize> => {
+    pub(crate) fn write_cdef_skip_record(b_cols: usize, (row, col, r_end, c_end): (usize, usize, usize, usize), skip_flag: bool, skipped_8x8: &mut [u8]) -> ReconResult<usize> => {
         let (fill, mut added) = (if skip_flag { 0xAAu8 } else { 0x55u8 }, 0usize);
         for br in row / 2..=(r_end - 1) / 2 {
             let r_mask = if br * 2 >= row { 0x0F } else { 0 } | if br * 2 + 1 < r_end { 0xF0 } else { 0 };
@@ -241,7 +252,7 @@ def_fns! {
         Ok(added)
     };
     #[inline(always)]
-    fn write_wienerns_lr_tx_skip_record(cols: usize, (row, col, r_end, c_end): (usize, usize, usize, usize), value: u8, values: &mut [u8]) -> ReconResult<usize> => {
+    pub(crate) fn write_wienerns_lr_tx_skip_record(cols: usize, (row, col, r_end, c_end): (usize, usize, usize, usize), value: u8, values: &mut [u8]) -> ReconResult<usize> => {
         let run = (row * cols + col, cols, r_end - row, c_end - col);
         match run.3 {
             1 => write_tx_skip_rows::<1>(values, run, value), 2 => write_tx_skip_rows::<2>(values, run, value),

@@ -64,6 +64,8 @@ impl<'payload> GeneralIntraMultiblockCursor<SymbolDecoder<'payload>> {
         pub(crate) fn is_exhausted(&self) -> bool => self.tree.is_exhausted();
         pub(crate) fn suspend(self) -> GeneralIntraMultiblockCursor<SymbolDecoderState> => GeneralIntraMultiblockCursor { tree: self.tree.suspend(), mi_size_state: self.mi_size_state };
         pub(crate) const fn sb_mask(&self) -> usize => self.tree.sb_mask();
+        pub(crate) const fn next_sb_row(&self) -> usize => self.tree.next_sb_row();
+        pub(crate) fn drain_lr_records(&mut self, blocks: &mut Vec<super::WienerNsLrSourceBlock>, filters: &mut Vec<super::WienerNsLrUnitFilter>) => self.tree.drain_lr_records(blocks, filters);
         pub(crate) const fn bru_mode(&self) -> u8 => self.tree.bru_mode();
         pub(crate) const fn allow_extra_ibc_range(&self) -> bool => self.tree.allow_extra_ibc_range();
         pub(crate) const fn at_row_start(&self) -> bool => self.tree.at_row_start();

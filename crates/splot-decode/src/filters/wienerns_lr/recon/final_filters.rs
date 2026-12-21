@@ -3,7 +3,9 @@
 
 //! In-place loop-restoration application over a rolling filter stripe.
 
-use super::{FilterSetupCore, LR_EDGE_PAD, MI_SIZE, OwnedFilterSetup, StripeFringes};
+use super::{
+    FilterSetupCore, LR_EDGE_PAD, MI_SIZE, OwnedFilterSetup, ResolvedGrids, StripeFringes,
+};
 use crate::Result;
 use crate::bitstream::tile_payload::{
     LrUnitRestorationType, WienerNsLrSourceBlock, WienerNsLrUnitFilter,
@@ -149,7 +151,7 @@ type LrRowsFn<'a, T> = &'a mut dyn FnMut(&[&[T]], isize, isize) -> Result<()>;
 
 impl FilterSetupCore {
     def_fns! {
-        fn for_each_luma_lr_block(&self, active: bool, y_range: Option<(usize, usize)>, blocks: &[WienerNsLrSourceBlock], on_block: LumaLrFn<'_>) -> Result<()> => {
+        fn for_each_luma_lr_block(&self, grids: &ResolvedGrids<'_>, active: bool, y_range: Option<(usize, usize)>, blocks: &[WienerNsLrSourceBlock], on_block: LumaLrFn<'_>) -> Result<()> => {
             let err = super::lr_pipeline_state_error;
             let Some(plane) = self.core.lr_params.as_ref().and_then(|lp| lp.planes.first()).filter(|p| active && matches!(p.restoration_type, FrameRestorationType::WienerNonsep | FrameRestorationType::PcWiener | FrameRestorationType::Switchable)) else { return Ok(()); };
             let qindex = self.core.quantization_params.as_ref().ok_or(crate::error::DecodeHeaderStateError::InvalidSelectableTransformRecords)?.base_q_idx;
@@ -160,7 +162,7 @@ impl FilterSetupCore {
                 let unit_coeffs;
                 let kind = match block.restoration_type {
                     LrUnitRestorationType::PcWiener => LumaLrKind::PcWiener { filter_set_index: fset },
-                    LrUnitRestorationType::WienerNonsep => if let Some((coeffs, num_classes)) = frame_coeffs.as_ref() { LumaLrKind::WienerNonsep { num_classes: *num_classes, filter_set_index: fset, coeffs } } else { unit_coeffs = [lr_unit_coeffs(&self.lr_unit_filters, &block)?]; LumaLrKind::WienerNonsep { num_classes: 1, filter_set_index: 0, coeffs: &unit_coeffs } },
+                    LrUnitRestorationType::WienerNonsep => if let Some((coeffs, num_classes)) = frame_coeffs.as_ref() { LumaLrKind::WienerNonsep { num_classes: *num_classes, filter_set_index: fset, coeffs } } else { unit_coeffs = [lr_unit_coeffs(grids.lr_unit_filters, &block)?]; LumaLrKind::WienerNonsep { num_classes: 1, filter_set_index: 0, coeffs: &unit_coeffs } },
                     LrUnitRestorationType::None => return Err(err()),
                 };
                 let clipped = clipped_lr_source_block(&block, self.luma_width, self.luma_height, self.luma_width, self.luma_height)?;
@@ -169,7 +171,7 @@ impl FilterSetupCore {
             }
             Ok(())
         };
-        fn for_each_chroma_lr_pair(&self, active: [bool; 2], ranges: [Option<(usize, usize)>; 2], plane_blocks: [&[WienerNsLrSourceBlock]; 2], on_pair: ChromaLrFn<'_>) -> Result<()> => {
+        fn for_each_chroma_lr_pair(&self, grids: &ResolvedGrids<'_>, active: [bool; 2], ranges: [Option<(usize, usize)>; 2], plane_blocks: [&[WienerNsLrSourceBlock]; 2], on_pair: ChromaLrFn<'_>) -> Result<()> => {
             let Some(lr_params) = self.core.lr_params.as_ref() else { return Ok(()); };
             let err = super::lr_pipeline_state_error;
             let (mut u, mut v) = (ChromaLrMeta::new(active[0], lr_params.planes.get(1), plane_blocks[0], ranges[0])?, ChromaLrMeta::new(active[1], lr_params.planes.get(2), plane_blocks[1], ranges[1])?);
@@ -187,7 +189,7 @@ impl FilterSetupCore {
                 let pos = (isize::try_from(clipped.x).map_err(|_| err())?, isize::try_from(clipped.y).map_err(|_| err())?);
                 let window = WienerNsChromaLumaWindow { x: clipped.x, y: clipped.y, width: clipped.width, height: clipped.height, bit_depth: self.bit_depth, subsampling_x: sub_x as u8, subsampling_y: sub_y as u8, luma_start_x: clipped.luma_start_x.into(), luma_end_x: clipped.luma_end_x.into(), mi_rows: self.mi_rows, cfl_ds_filter_index: self.cfl_ds_filter_index };
                 let coeffs = |item: Option<(WienerNsLrSourceBlock, Option<[i16; WIENER_NS_CHROMA_COEFFS]>)>, pid: PlaneId| -> Result<ChromaPairItem> {
-                    item.map(|(b, fc)| Ok((pid, match fc { Some(c) => c, None => lr_unit_coeffs(&self.lr_unit_filters, &b)? }))).transpose()
+                    item.map(|(b, fc)| Ok((pid, match fc { Some(c) => c, None => lr_unit_coeffs(grids.lr_unit_filters, &b)? }))).transpose()
                 };
                 on_pair(&clipped, &bounds, pos, (sub_x, sub_y), &window, [coeffs(u_item, PlaneId::U)?, coeffs(v_item, PlaneId::V)?])?;
             }
@@ -207,22 +209,30 @@ impl FilterSetupCore {
 
 impl<T: ReconSample> OwnedFilterSetup<T> {
     def_fns! {
-        pub(super) fn apply_lr_stripe_in_place['s](&self, backend: splot_core::simd::SimdBackend, sources: &[Option<LrPlaneSources<'s, T>>; 3], mut dst: [Option<PlaneStripMut<'_, T>>; 3], plane_blocks: [&'s [WienerNsLrSourceBlock]; 3], active_planes: [bool; 3]) -> Result<()> => {
+        pub(super) fn apply_lr_stripe_in_place['s](&self, backend: splot_core::simd::SimdBackend, grids: &ResolvedGrids<'_>, sources: &[Option<LrPlaneSources<'s, T>>; 3], mut dst: [Option<PlaneStripMut<'_, T>>; 3], plane_blocks: [&'s [WienerNsLrSourceBlock]; 3], active_planes: [bool; 3]) -> Result<()> => {
             if self.core.lr_params.is_none() { return Ok(()); }
             let (err, luma_source) = (super::lr_pipeline_state_error, sources[0].ok_or_else(super::lr_pipeline_state_error)?);
             with_lr_source_scratch(|scratch| -> Result<()> {
                 let [dst_y, dst_u, dst_v] = &mut dst;
-                self.for_each_luma_lr_block(active_planes[0], dst_y.as_ref().map(|d| (d.origin_y, d.end_y())), plane_blocks[0], &mut |block, bounds, pos, qindex, kind| {
-                    self.compute_luma_lr_block(backend, block, bounds, pos, luma_source, qindex, kind, dst_y.as_mut().ok_or_else(err)?, scratch)
-                })?;
                 let c_ranges = [dst_u.as_ref().map(|d| (d.origin_y, d.end_y())), dst_v.as_ref().map(|d| (d.origin_y, d.end_y()))];
-                self.for_each_chroma_lr_pair([active_planes[1], active_planes[2]], c_ranges, [plane_blocks[1], plane_blocks[2]], &mut |clipped, bounds, pos, sub, window, pair| {
-                    self.compute_chroma_lr_blocks(backend, clipped, bounds, pos, sub, window, pair, [sources[1], sources[2]], [dst_u.as_mut(), dst_v.as_mut()], luma_source, scratch)
+                let chroma_luma = match dst_y.as_ref() {
+                    Some(dy) if luma_source.padded.is_none() || dy.rows != luma_source.cdef.rows || dy.origin_y != luma_source.cdef.origin_y => LrPlaneSources {
+                        cdef: PlaneStrip { samples: dy.samples, width: dy.width, stride: dy.stride, frame_height: dy.frame_height, origin_y: dy.origin_y, rows: dy.rows },
+                        padded: None,
+                        ..luma_source
+                    },
+                    _ => luma_source,
+                };
+                self.for_each_chroma_lr_pair(grids, [active_planes[1], active_planes[2]], c_ranges, [plane_blocks[1], plane_blocks[2]], &mut |clipped, bounds, pos, sub, window, pair| {
+                    self.compute_chroma_lr_blocks(backend, grids, clipped, bounds, pos, sub, window, pair, [sources[1], sources[2]], [dst_u.as_mut(), dst_v.as_mut()], chroma_luma, scratch)
+                })?;
+                self.for_each_luma_lr_block(grids, active_planes[0], dst_y.as_ref().map(|d| (d.origin_y, d.end_y())), plane_blocks[0], &mut |block, bounds, pos, qindex, kind| {
+                    self.compute_luma_lr_block(backend, grids, block, bounds, pos, luma_source, qindex, kind, dst_y.as_mut().ok_or_else(err)?, scratch)
                 })
             })
         };
         #[expect(clippy::too_many_arguments)]
-        fn compute_chroma_lr_blocks['s](&self, backend: splot_core::simd::SimdBackend, clipped: &WienerNsLrSourceBlock, bounds: &LoopRestorationSourceBounds, (block_x, block_y): (isize, isize), (sub_x, sub_y): (usize, usize), window: &WienerNsChromaLumaWindow, pair: [ChromaPairItem; 2], sources: [Option<LrPlaneSources<'s, T>>; 2], mut dsts: [Option<&mut PlaneStripMut<'_, T>>; 2], luma_source: LrPlaneSources<'s, T>, scratch: &mut LrSourceScratch) -> Result<()> => {
+        fn compute_chroma_lr_blocks['s, 'l](&self, backend: splot_core::simd::SimdBackend, grids: &ResolvedGrids<'_>, clipped: &WienerNsLrSourceBlock, bounds: &LoopRestorationSourceBounds, (block_x, block_y): (isize, isize), (sub_x, sub_y): (usize, usize), window: &WienerNsChromaLumaWindow, pair: [ChromaPairItem; 2], sources: [Option<LrPlaneSources<'s, T>>; 2], mut dsts: [Option<&mut PlaneStripMut<'_, T>>; 2], luma_source: LrPlaneSources<'l, T>, scratch: &mut LrSourceScratch) -> Result<()> => {
             let (err, LrSourceScratch { primary, primary8, chroma, .. }) = (super::lr_pipeline_state_error, scratch);
             let (buf, mut luma_ds_ready) = (T::depth_vec(primary8, primary), false);
             for (i, item) in pair.into_iter().enumerate() {
@@ -235,12 +245,12 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                     luma_ds_ready = true;
                 }
                 with_lr_rows(buf, source, bounds, (block_x, block_y), (clipped.width, clipped.height), (WIENER_NS_CHROMA_TAP_RADIUS, WIENER_NS_CHROMA_TAP_RADIUS), &mut |c_rows, _, _| wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with(backend, output, &params, (c_rows, 0), chroma).map_err(|e| lr_err(e, Some(plane_id))))?;
-                self.preserve_lossless_lr_samples(plane_id, clipped, source, output, output_stride)?;
+                self.preserve_lossless_lr_samples(grids.lossless_grid, plane_id, clipped, source, output, output_stride)?;
             }
             Ok(())
         };
         #[expect(clippy::too_many_arguments)]
-        fn compute_luma_lr_block['s](&self, backend: splot_core::simd::SimdBackend, block: &WienerNsLrSourceBlock, bounds: &LoopRestorationSourceBounds, (block_x, block_y): (isize, isize), source: LrPlaneSources<'s, T>, qindex: u32, kind: LumaLrKind<'_>, post_lr: &mut PlaneStripMut<'_, T>, scratch: &mut LrSourceScratch) -> Result<()> => {
+        fn compute_luma_lr_block['s](&self, backend: splot_core::simd::SimdBackend, grids: &ResolvedGrids<'_>, block: &WienerNsLrSourceBlock, bounds: &LoopRestorationSourceBounds, (block_x, block_y): (isize, isize), source: LrPlaneSources<'s, T>, qindex: u32, kind: LumaLrKind<'_>, post_lr: &mut PlaneStripMut<'_, T>, scratch: &mut LrSourceScratch) -> Result<()> => {
             let (err, (output, output_stride)) = (super::lr_pipeline_state_error, lr_block_destination(post_lr, block)?);
             let (tap_radius, cls_args) = match kind {
                 LumaLrKind::PcWiener { filter_set_index } => (PC_WIENER_FILTER_TAP_RADIUS, Some((PC_WIENER_FULL_CLASSES, filter_set_index))),
@@ -253,7 +263,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                 for_each_lr_strip(backend, tail.rows(), pad, block.width, tap_radius, self.bit_depth.max_sample(), |x, end, flat| {
                     if flat.is_some() { return Ok(()); }
                     let (output, sub, src) = (output.get_mut(x..).ok_or_else(err)?, WienerNsLrSourceBlock { x: block.x + x, width: end - x, ..*block }, (tail, pad + x));
-                    let cell_map = cls_args.map(|(c, f)| self.luma_lr_cell_subclasses(backend, &sub, (checked, origin_x, origin_y), qindex, c, f, classify, cell_subclasses)).transpose()?;
+                    let cell_map = cls_args.map(|(c, f)| self.luma_lr_cell_subclasses(backend, grids.tx_skip_grid, &sub, (checked, origin_x, origin_y), qindex, c, f, classify, cell_subclasses)).transpose()?;
                     match kind {
                         LumaLrKind::PcWiener { filter_set_index } => pc_wiener_filter_block_padded_with(backend, output, &PcWienerFilter { width: sub.width, height: sub.height, output_stride, bit_depth: self.bit_depth, filter_set_index, subclasses: cell_map.unwrap_or(&[]) }, src),
                         LumaLrKind::WienerNonsep { coeffs, .. } => {
@@ -263,10 +273,10 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                     }.map_err(lr_window_error)
                 })
             })?;
-            self.preserve_lossless_lr_samples(PlaneId::Y, block, source, output, output_stride)
+            self.preserve_lossless_lr_samples(grids.lossless_grid, PlaneId::Y, block, source, output, output_stride)
         };
-        fn preserve_lossless_lr_samples(&self, plane_id: PlaneId, block: &WienerNsLrSourceBlock, source: LrPlaneSources<'_, T>, output: &mut [T], output_stride: usize) -> Result<()> => {
-            let Some(lossless_grid) = self.lossless_grid.as_ref() else { return Ok(()); };
+        fn preserve_lossless_lr_samples(&self, lossless_grid: Option<&crate::filters::lossless::LosslessBlockGrid>, plane_id: PlaneId, block: &WienerNsLrSourceBlock, source: LrPlaneSources<'_, T>, output: &mut [T], output_stride: usize) -> Result<()> => {
+            let Some(lossless_grid) = lossless_grid else { return Ok(()); };
             let (err, (sub_x, sub_y)) = (super::lr_pipeline_state_error, if plane_id == PlaneId::Y { (0, 0) } else { self.subsampling });
             for row in 0..block.height {
                 let y = block.y.checked_add(row).ok_or_else(err)?;
@@ -285,8 +295,8 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             Ok(())
         };
         #[expect(clippy::too_many_arguments)]
-        fn luma_lr_cell_subclasses['a](&self, backend: splot_core::simd::SimdBackend, block: &WienerNsLrSourceBlock, (window, origin_x, origin_y): (CheckedRows<'_, T>, isize, isize), qindex: u32, num_classes: usize, filter_set_index: usize, classify: &mut PcWienerClassifyScratch, cell_subclasses: &'a mut Vec<u8>) -> Result<&'a [u8]> => {
-            let tx_skip_grid = self.tx_skip_grid.as_ref().ok_or_else(super::lr_pipeline_state_error)?;
+        fn luma_lr_cell_subclasses['a](&self, backend: splot_core::simd::SimdBackend, tx_skip_grid: Option<&super::super::WienerNsLrTxSkipGrid>, block: &WienerNsLrSourceBlock, (window, origin_x, origin_y): (CheckedRows<'_, T>, isize, isize), qindex: u32, num_classes: usize, filter_set_index: usize, classify: &mut PcWienerClassifyScratch, cell_subclasses: &'a mut Vec<u8>) -> Result<&'a [u8]> => {
+            let tx_skip_grid = tx_skip_grid.ok_or_else(super::lr_pipeline_state_error)?;
             let (params, cell_cols, cell_rows, subclass_table) = self.luma_classify_setup(block, qindex, num_classes, filter_set_index)?;
             pc_wiener_classify_grid_padded_classes_into_with::<T, _>(backend, &params, cell_cols, cell_rows, (window, 0, origin_x, origin_y), |run| tx_skip_grid.run(run.row, run.col, run.len), subclass_table, classify, cell_subclasses).map_err(lr_window_error)
         };

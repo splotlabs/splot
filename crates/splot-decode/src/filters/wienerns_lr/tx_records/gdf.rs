@@ -62,6 +62,17 @@ impl GdfState {
                 .then_some((frontier.r >> self.gdf_size4_shift, frontier.c >> self.gdf_size4_shift));
         pub fn units(&self) -> impl Iterator<Item = (usize, usize)> => self.window.units();
         pub const fn block_size(&self) -> usize => self.block_size;
+        pub(crate) const fn is_active(&self) -> bool => self.active;
+        pub(crate) const fn window_dims(&self) -> (usize, usize) => { let (_, _, r, c) = self.window.bounds(); (r, c) };
+        pub(crate) fn stream_unit_range(&self, parsed_mi_end: usize) -> usize => {
+            if !self.active { return 0; }
+            let (rs, _, rows, _) = self.window.bounds();
+            parsed_mi_end.div_ceil(self.block_size / 4).saturating_sub(rs).min(rows)
+        };
+        pub(crate) fn stream_row(&self, local_row: usize) -> Option<(usize, usize, &[u8])> => {
+            let (rs, cs, rows, cols) = self.window.bounds();
+            (self.active && local_row < rows).then(|| Some((rs + local_row, cs, self.values.get(local_row * cols..(local_row + 1) * cols)?)))?
+        };
         pub(crate) fn merge_tile(&mut self, tile: &Self, mi_rows: Range<usize>, mi_cols: Range<usize>) -> Result<()> => {
             if self.active != tile.active || self.block_size != tile.block_size || self.gdf_size4_mask != tile.gdf_size4_mask || self.gdf_size4_shift != tile.gdf_size4_shift || !self.window.is_frame() {
                 return Err(gdf_state_error());

@@ -47,10 +47,11 @@ pub_structs! {
 
 impl FilterSinkSetup {
     def_fns! {
-        pub(crate) fn deferred_filter_setup[T: ReconSample](self, info: DecodedFrameInfo, plane_sizes: [Option<splot_recon::PlaneSize>; 3], inputs: InterFilterInputs, core: Arc<FrameHeaderCore>, progress: Arc<FrameProgress<T>>) -> Result<OwnedFilterSetup<T>> => {
-            let sink = WienerNsLrReconSink::for_deferred_filtering(info, plane_sizes, self.luma_width, self.luma_height, self.bit_depth);
-            let (sink, no_tile_lf, _) = self.fill_sink(sink, inputs);
-            sink.into_owned_filter_setup(core, no_tile_lf, Some(progress))
+        pub(crate) fn streamed_filter_setup[T: ReconSample](self, info: DecodedFrameInfo, plane_sizes: [Option<splot_recon::PlaneSize>; 3], core: Arc<FrameHeaderCore>, progress: Arc<FrameProgress<T>>, stream: Arc<crate::filters::wienerns_lr::recon::StreamingFilterState>) -> Result<OwnedFilterSetup<T>> => {
+            let mut sink = WienerNsLrReconSink::for_deferred_filtering(info, plane_sizes, self.luma_width, self.luma_height, self.bit_depth);
+            sink.set_gdf_reference_context(self.gdf_reference);
+            sink.set_cfl_ds_filter_index(self.cfl_ds_filter_index);
+            sink.into_streamed_filter_setup(core, self.disable_loopfilters_across_tiles, progress, stream)
         };
         fn fill_sink[T: ReconSample](self, mut sink: WienerNsLrReconSink<T>, inputs: InterFilterInputs) -> (WienerNsLrReconSink<T>, bool, DeblockQuantDeltas) => {
             #[cfg(feature = "block-evidence")]
