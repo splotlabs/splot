@@ -65,8 +65,9 @@ pub(crate) struct TplFrame {
     pub(crate) block_costs: Vec<(u32, u64)>,
 }
 
-/// The block-level pass of the model: the first `frames` frames of the plan,
-/// with inter costs raised by `noise` for a coded reference.
+/// The block-level pass of the model: propagates across the full window with
+/// inter costs raised by `noise` for a coded reference, storing block costs for
+/// the first `frames` frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BlockModel {
     pub(crate) frames: usize,
@@ -268,10 +269,9 @@ pub(crate) fn analyze_with(
     }
 
     let received = propagate(&nodes, (cols, rows), 0);
-    let block_received = blocks_model.map(|model| {
-        let frames = model.frames.min(nodes.len());
-        propagate(&nodes[..frames], (cols, rows), model.noise)
-    });
+    let block_received = blocks_model
+        .filter(|model| model.frames > 0)
+        .map(|model| propagate(&nodes, (cols, rows), model.noise));
     let mut mini_gop_max_layer = 0u8;
     nodes
         .iter()
@@ -324,6 +324,7 @@ pub(crate) fn analyze_with(
                 qindex_offset: offset as i16,
                 block_costs: block_received
                     .as_ref()
+                    .filter(|_| blocks_model.is_some_and(|model| node_idx < model.frames))
                     .and_then(|received| received.get(node_idx))
                     .map_or_else(Vec::new, |received| {
                         let floored = node.intra.iter().map(|&c| c.max(MIN_BLOCK_COMPLEXITY));
@@ -1034,5 +1035,55 @@ mod tests {
             .collect();
         let moves = ssim_lambda_log2(&luma, (w, h), BitDepth::Eight, (2, 1, 128), 45);
         assert_eq!(moves, vec![0, 0]);
+    }
+
+    #[test]
+    fn block_model_propagates_full_window_and_stores_first_frames() {
+        let config = Config::new(64, 64);
+        let mut lookahead_full = Lookahead::new(&config, config.preset.params(), None);
+        let mut lookahead_head = Lookahead::new(&config, config.preset.params(), None);
+        let frames: Vec<_> = (0..5).map(|i| frame(&config, i, 0, 0)).collect();
+        for (i, f) in (0..).zip(&frames) {
+            lookahead_full.push(f, i);
+            lookahead_head.push(f, i);
+        }
+        let mut planner = GopPlanner::new(NonZeroU32::new(100).unwrap(), 4);
+        let plan: Vec<GopFrame> = [1, 4]
+            .into_iter()
+            .flat_map(|len| planner.plan(len).unwrap())
+            .filter_map(|step| match step {
+                GopStep::Code(frame) => Some(frame),
+                GopStep::ShowExisting { .. } => None,
+            })
+            .collect();
+        let full = analyze_with(
+            &mut lookahead_full,
+            &plan,
+            None,
+            Some(BlockModel {
+                frames: plan.len(),
+                noise: 0,
+            }),
+            TplOptions::default(),
+        );
+        let head = analyze_with(
+            &mut lookahead_head,
+            &plan,
+            None,
+            Some(BlockModel {
+                frames: 2,
+                noise: 0,
+            }),
+            TplOptions::default(),
+        );
+        assert_eq!(head[0].block_costs, full[0].block_costs);
+        assert_eq!(head[1].block_costs, full[1].block_costs);
+        assert!(
+            head[0]
+                .block_costs
+                .iter()
+                .any(|&(_, received)| received > 0)
+        );
+        assert!(head[2..].iter().all(|f| f.block_costs.is_empty()));
     }
 }
