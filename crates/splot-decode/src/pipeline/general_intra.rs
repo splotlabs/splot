@@ -146,9 +146,14 @@ def_fns! {
         let edges = neighbours.edges;
         let (block_ctx, chroma_geom) = general_intra_block_ctx(frontier, leaf.arena.frame);
         let (n4w, n4h) = (block_ctx.block().width4(), block_ctx.block().height4());
-        let chroma_ref = frontier.chroma_ref_geometry();
-        let uv_edges = edges.uv_edges(chroma_ref.row(), chroma_ref.col());
-        let (chroma_above_smooth, chroma_left_smooth) = uv_edges.smoothness();
+        let (chroma_above_smooth, chroma_left_smooth, cfl_ctx) = match block_ctx.chroma_ref() {
+            Some(cref) => {
+                let uv = edges.uv_edges(cref.row4(), cref.col4());
+                let (a, l) = uv.smoothness();
+                (a, l, uv.cfl_ctx())
+            }
+            None => (false, false, 0),
+        };
         let intra_edge = |(above_smooth, left_smooth)| IntraEdgeCtx {
             enable_ibp: tools.enable_ibp, enable_intra_edge_filter: tools.enable_intra_edge_filter,
             above_smooth, left_smooth, chroma_above_smooth, chroma_left_smooth,
@@ -161,7 +166,7 @@ def_fns! {
         if let tp::DecodeBlockPart::ChromaPart { y_mode, angle_delta_y } = frontier.part() {
             let chroma = tp::decode_general_intra_chroma_block_mode(
                 leaf.work_unit, leaf.symbols, chroma_tools,
-                GeneralIntraChromaModeContext::sdp_chroma_part(frontier.cfl_allowed_in_sdp(), uv_edges.cfl_ctx()),
+                GeneralIntraChromaModeContext::sdp_chroma_part(frontier.cfl_allowed_in_sdp(), cfl_ctx),
                 y_mode, frontier.b_size, n4w, n4h,
             ).map_err(|err| general_intra_block_mode_error(err, off))?;
             let chroma_plan = chroma_plan_for_parts(chroma, y_mode, angle_delta_y, tools.cfl_ds_filter_index, tools.sb_mib);
@@ -186,7 +191,7 @@ def_fns! {
         let intra_nb = edges.intra_neighbours(frontier.r, frontier.c, n4w, n4h);
         let modes = tp::decode_general_intra_block_modes_with_fsc_context(
             leaf.work_unit, leaf.symbols, chroma_tools, edges, intra_nb,
-            tools.frame_is_intra || !frontier.is_mixed_region(), uv_edges.cfl_ctx(),
+            tools.frame_is_intra || !frontier.is_mixed_region(), cfl_ctx,
             frontier.b_size, frontier.r, frontier.c, n4w, n4h,
             (!frontier.is_luma_part()).then_some(chroma_geom).flatten(),
             u32::from(block_ctx.frame().bit_depth().bits()),
@@ -286,7 +291,7 @@ def_fns! {
         let mut deblock = DeblockRecorder {
             needs: leaf.filter_record_needs, blocks: leaf.deblock_blocks, chroma_blocks: leaf.chroma_deblock_blocks,
             tx_skip_records: leaf.tx_skip_records, block_r: blk.row4(), block_c: blk.col4(),
-            chroma_subsampling: plane_subsampling(facts.block_ctx.chroma(), PlaneId::U),
+            chroma_subsampling: if leaf.filter_record_needs.any() { plane_subsampling(facts.block_ctx.chroma(), PlaneId::U) } else { (0, 0) },
             qindex: leaf.qindex as u16, lossless: facts.segment_lossless.unwrap_or(false),
         };
         let (plane_start, plane_count) = leaf.arena.parse(
