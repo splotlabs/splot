@@ -305,7 +305,7 @@ mod gather_fixtures {
             if !crate::kernel_timing::selected_case(&label) { return; }
             let plane = frame.plane(PlaneId::Y).unwrap();
             let input = plane.samples();
-            let luma = CflLuma::<T, F>::new(frame, input, filter).unwrap();
+            let luma = CflLuma::<T, F>::from_plane(format, plane, input, filter).unwrap();
             let (above, left, coeffs) = (y > 0, x > 0, zero_block());
             let planes = [(PlaneId::U, coeffs.view(&[]), NeighbourAvailability::new(above, left, 0, 0))];
             let len = width * (height + 1) + 8;

@@ -555,15 +555,20 @@ impl TreeWalker<SymbolDecoder<'_>> {
         mi_size_state: &TileMiSizeState,
         cdfs: &mut super::cdf::TileCdfSubset,
     ) -> Res<(P, TilePartitionCall)> {
-        read_loop_restoration_for_call(
-            *frame,
-            node,
-            self.tile_bounds,
-            cdfs,
-            &mut self.symbols,
-            &mut self.lr_activity,
-            self.limits,
-        )?;
+        if matches!(
+            frame.loop_restoration,
+            super::TilePartitionLoopRestorationState::Frame(_)
+        ) {
+            read_loop_restoration_for_call(
+                *frame,
+                node,
+                self.tile_bounds,
+                cdfs,
+                &mut self.symbols,
+                &mut self.lr_activity,
+                self.limits,
+            )?;
+        }
         let step = self.read_partition_step(frame, node, mi_size_state, cdfs)?;
         self.allow_extra_ibc_range =
             frame.sb_size.index() == BLOCK_128X128 && matches!(step.0, P::Horz | P::Split);
