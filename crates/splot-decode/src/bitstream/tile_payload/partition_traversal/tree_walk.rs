@@ -249,6 +249,11 @@ impl<'payload> GeneralIntraPartitionTreeCursor<SymbolDecoder<'payload>> {
         pub(crate) const fn bru_mode(&self) -> u8 => self.walker.bru_mode;
         pub(crate) const fn allow_extra_ibc_range(&self) -> bool => self.walker.allow_extra_ibc_range;
         pub(crate) const fn sb_mask(&self) -> usize => self.walker.sb_mask;
+        pub(crate) const fn next_sb_row(&self) -> usize => self.next_sb_row;
+        pub(crate) fn drain_lr_records(&mut self, blocks: &mut Vec<super::WienerNsLrSourceBlock>, filters: &mut Vec<super::WienerNsLrUnitFilter>) => {
+            blocks.append(&mut self.walker.lr_activity.active_source_blocks);
+            filters.append(&mut self.walker.lr_activity.unit_filters);
+        };
         pub(crate) fn into_output(self) -> GeneralIntraPartitionTreeOutput<'payload> {
             let TreeWalker { symbols, lr_activity, intra_facts, partition_memo, .. } = self.walker;
             intra_facts.recycle();

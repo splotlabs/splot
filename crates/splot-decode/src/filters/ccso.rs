@@ -51,6 +51,16 @@ impl CcsoUnitGrid {
         pub const fn grid_rows(&self) -> usize => self.grid_rows;
         pub const fn grid_cols(&self) -> usize => self.grid_cols;
         pub fn plane_blocks(&self, plane: usize) -> Option<&[u8]> => self.blocks.get(plane).map(Vec::as_slice);
+        pub(crate) fn write_tile_row(&mut self, plane: usize, row: usize, col_start: usize, src: &[u8]) => {
+            if let Some(dst) = self.blocks.get_mut(plane).and_then(|b| b.get_mut(row * self.grid_cols + col_start..row * self.grid_cols + col_start + src.len())) {
+                dst.copy_from_slice(src);
+            }
+        };
+        pub(crate) fn load_plane_blocks(&mut self, plane: usize, src: &[u8]) -> Result<(), CcsoError> => {
+            let dst = self.blocks.get_mut(plane).filter(|d| d.len() == src.len()).ok_or(CcsoError::Geometry)?;
+            dst.copy_from_slice(src);
+            Ok(())
+        };
         fn block_value(&self, plane: usize, unit_row: usize, unit_col: usize) -> u8 => {
             if unit_row >= self.grid_rows || unit_col >= self.grid_cols { return 0; }
             unit_row.checked_mul(self.grid_cols).and_then(|s| self.blocks.get(plane)?.get(s.checked_add(unit_col)?)).copied().unwrap_or(0)

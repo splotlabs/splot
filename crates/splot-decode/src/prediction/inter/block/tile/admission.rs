@@ -287,13 +287,6 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
             ).map_err(|e| crate::filters::wienerns_lr::recon::deblock_prepare_error(&e))?;
             Ok(())
         };
-        pub(in crate::prediction::inter::block) fn flush_deblock_records(&self) => {
-            self.materialize_rows();
-            let mut frontier = self.frontier.lock();
-            if let Some(deblock) = frontier.deblock.as_mut() {
-                self.parse_progress.take_deblock_records(deblock);
-            }
-        };
         pub(in crate::prediction::inter::block) fn attach_filters(
             &self, filter_setup: crate::filters::wienerns_lr::recon::OwnedFilterSetup<T>,
             mut filter_shell: crate::filters::wienerns_lr::recon::OwnedFilterShell<T>,

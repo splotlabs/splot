@@ -50,9 +50,10 @@ inter_structs! {
     /// One inter frame after its entropy pass, owned so its reconstruction can run after the driver has moved on to the next frame's parse.
     pub struct InterFrameParse {
         unit_count: usize, records: crate::filters::wienerns_lr::FrameFilterRecords,
-        pub(crate) frame_cdfs: Arc<FrameCdfSubset>, cdef_grid: crate::filters::cdef::CdefUnitGrid,
+        pub(crate) frame_cdfs: Arc<FrameCdfSubset>,
         ccso_state: crate::filters::wienerns_lr::tx_records::ccso::CcsoState,
-        pub(crate) segment_ids: Arc<FrameSegmentIdMap>, gdf_grid: Option<crate::filters::gdf::GdfBlockGrid>,
+        pub(crate) segment_ids: Arc<FrameSegmentIdMap>,
+        core: Arc<FrameHeaderCore>, disable_across: bool,
         products: Option<super::super::FrameProductWriters>,
     }
     /// Resumable entropy state; input bytes are passed per parse step.
@@ -61,11 +62,12 @@ inter_structs! {
         setup: super::InterParseSetup, tiles: usize,
     }
     pub(in crate::prediction::inter) struct OpenTile { params: tile::TileWalkParams, start: TileStart }
-    /// The frame-level filter inputs a scheduled walk keeps until its § 8.2 pass has settled the grids they are built from.
+    /// The frame-level filter inputs a scheduled walk needs to attach at `ATTACH`.
     pub struct PendingFilterAttach[T: ReconSample] {
         info: splot_recon::DecodedFrameInfo, plane_sizes: [Option<splot_recon::PlaneSize>; 3],
         filter_sink_setup: crate::pipeline::frame_engine::finish::FilterSinkSetup,
         core: Arc<FrameHeaderCore>, progress: Arc<crate::pipeline::frame_progress::FrameProgress<T>>,
+        stream: Arc<crate::filters::wienerns_lr::recon::StreamingFilterState>,
     }
 }
 
@@ -102,16 +104,17 @@ impl InterFrameParser {
                 TileParseStep::Finished(p) => { self.single_parsed = Some(p); Ok(true) }
             }
         };
+        #[expect(clippy::too_many_arguments)]
         pub(crate) fn finish(
             self, work_units: &mut Vec<DecodeTileWorkUnit>, mut records: crate::filters::wienerns_lr::FrameFilterRecords,
-            core: &FrameHeaderCore, previous_segment_ids: Option<&SegmentIdMapHandle>,
+            core: Arc<FrameHeaderCore>, disable_across: bool, previous_segment_ids: Option<&SegmentIdMapHandle>,
             parse_progress: &tile::ParseProgress, mut products: super::super::FrameProductWriters,
         ) -> Result<InterFrameParse> => {
             let err = tile::invalid_inter_tile_scheduling_state;
             let super::InterParseSetup { params, filter_states, initial_frame_cdfs } = self.setup;
             records.clear();
-            let previous = final_segment_ids(core, previous_segment_ids, params.mi_rows, params.mi_cols);
-            let mut segment_ids = if previous.is_some() { None } else { products.segment_ids(params.mi_rows, params.mi_cols, super::segmentation_enabled(core))? };
+            let previous = final_segment_ids(&core, previous_segment_ids, params.mi_rows, params.mi_cols);
+            let mut segment_ids = if previous.is_some() { None } else { products.segment_ids(params.mi_rows, params.mi_cols, super::segmentation_enabled(&core))? };
             let (unit_count, cdef_state, gdf_state, ccso_state) = if self.tiles == 1 {
                 self.single_parsed.ok_or_else(err)?.finish_single_tile_filter_state(parse_progress, &mut records, segment_ids)?
             } else {
@@ -133,9 +136,10 @@ impl InterFrameParser {
             let frame_cdfs = finish_frame_cdfs(&initial_frame_cdfs, work_units, &mut products)?;
             if let Some(previous) = previous { products.inherit_segment_ids(previous)?; }
             let segment_ids = products.finish_segment_ids()?;
+            let _ = (cdef_state.into_grid()?, gdf_state.into_grid()?);
             Ok(InterFrameParse {
-                unit_count, records, frame_cdfs, cdef_grid: cdef_state.into_grid()?, ccso_state,
-                segment_ids, gdf_grid: gdf_state.into_grid()?, products: Some(products),
+                unit_count, records, frame_cdfs, ccso_state,
+                segment_ids, core, disable_across, products: Some(products),
             })
         };
     }
@@ -160,6 +164,22 @@ impl OpenTile {
     }
 }
 
+impl<T: ReconSample> PendingFilterAttach<T> {
+    inter_fns! {
+        pub(crate) fn attach_filters(
+            self,
+            tile: &tile::ScheduledTileRecon<T>,
+            filter_shell: crate::filters::wienerns_lr::recon::OwnedFilterShell<T>,
+            reused_ccso: [Option<&crate::filters::ccso::CcsoUnitGrid>; 3],
+        ) -> Result<()> => {
+            let Self { info, plane_sizes, filter_sink_setup, core, progress, stream } = self;
+            stream.load_reused_ccso(reused_ccso)?;
+            let filter_setup = filter_sink_setup.streamed_filter_setup(info, plane_sizes, core, progress, stream)?;
+            tile.attach_filters(filter_setup, filter_shell)
+        };
+    }
+}
+
 impl InterFrameParse {
     inter_fns! {
         pub(crate) fn publish_products(&mut self) -> Result<()> => {
@@ -167,32 +187,24 @@ impl InterFrameParse {
                 .settle_entropy(Arc::clone(&self.frame_cdfs), Arc::clone(&self.segment_ids));
             Ok(())
         };
-        pub(in crate::prediction::inter) fn attach_filters[T: ReconSample](
-            self, pending: PendingFilterAttach<T>, tile: &tile::ScheduledTileRecon<T>,
+        pub(in crate::prediction::inter) fn finalize_stream(
+            self,
             parse_progress: &Arc<super::tile::ParseProgress>,
-            filter_shell: crate::filters::wienerns_lr::recon::OwnedFilterShell<T>,
+            stream: &crate::filters::wienerns_lr::recon::StreamingFilterState,
             reused_ccso: [Option<&crate::filters::ccso::CcsoUnitGrid>; 3],
         ) -> Result<()> => {
-            let Self { unit_count, mut records, frame_cdfs: _, cdef_grid, mut ccso_state, segment_ids: _, gdf_grid, products } = self;
+            let Self { unit_count, mut records, frame_cdfs: _, mut ccso_state, segment_ids: _, core, disable_across, products } = self;
             let mut products = products.ok_or(DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
-            ccso_state.load_reused_blocks(reused_ccso)?;
-            let ccso_grid = products.finish_ccso(ccso_state)?;
-            products.settle_ccso(ccso_grid.clone());
-            let PendingFilterAttach { info, plane_sizes, filter_sink_setup, core, progress } = pending;
             if parse_progress.geometry().is_none_or(|g| g.unit_count != unit_count) {
                 return Err(tile::invalid_inter_tile_scheduling_state());
             }
-            tile.flush_deblock_records();
-            parse_progress.finish_records(&mut records);
-            let filter_setup = filter_sink_setup.deferred_filter_setup(
-                info, plane_sizes,
-                InterFilterInputs {
-                    #[cfg(feature = "block-evidence")] stage_capture: None,
-                    records, cdef_grid, ccso_grid, gdf_grid, motion_field: TemporalMotionField::empty(),
-                },
-                core, progress,
-            )?;
-            tile.attach_filters(filter_setup, filter_shell)
+            stream.load_reused_ccso(reused_ccso)?;
+            ccso_state.load_reused_blocks(reused_ccso)?;
+            let ccso_grid = products.finish_ccso(ccso_state)?;
+            products.settle_ccso(ccso_grid.clone());
+            parse_progress.finish_tx_records(&mut records);
+            stream.finalize(&core, disable_across, records, ccso_grid)?;
+            Ok(())
         };
     }
 }
@@ -223,6 +235,7 @@ inter_fns! {
         motion_handle: MotionFieldHandle, parse_progress: &Arc<super::tile::ParseProgress>,
         params: &tile::TileWalkParams, prelude: TemporalPrelude, motion_field: TemporalMotionField,
         deblock: Option<crate::filters::deblock::OwnedDeblockRecords>,
+        stream: Arc<crate::filters::wienerns_lr::recon::StreamingFilterState>,
     ) -> Result<(tile::ScheduledTileRecon<T>, PendingFilterAttach<T>)> => {
         let context = Arc::get_mut(temporal).ok_or(DecodeHeaderStateError::InvalidInterTileSchedulingState)?;
         if let Some(buffers) = progress.buffers() { context.set_decode_buffers(buffers); }
@@ -237,7 +250,7 @@ inter_fns! {
         if let Some(deblock) = deblock {
             tile.arm_deblock(deblock, filter_sink_setup.deblock_quant_deltas)?;
         }
-        Ok((tile, PendingFilterAttach { info, plane_sizes, filter_sink_setup, core, progress }))
+        Ok((tile, PendingFilterAttach { info, plane_sizes, filter_sink_setup, core, progress, stream }))
     };
 }
 

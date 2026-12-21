@@ -99,6 +99,7 @@ inter_structs! {
         delta_q_state: DeltaQState, mv_grid: NeighbourMvGrid, frame: FrameTileCtx,
         filter_records: TileFilterRecords,
         output: TileParserOutput, parser_ordinal: usize, numbering: Option<UnitNumbering>, tile: usize,
+        flushed_cdef: usize, flushed_gdf: usize, flushed_ccso: usize,
     }
     #[derive(Clone, Copy)]
     struct UnitNumbering {
@@ -163,6 +164,7 @@ inter_structs! {
         rows: Mutex<ParsedRows>, geometry: Mutex<GeometryState>,
         pub(in crate::prediction::inter::block) next_batch: Mutex<usize>,
         publication: Mutex<crate::filters::wienerns_lr::FrameFilterRecords>,
+        stream: Mutex<Option<Arc<crate::filters::wienerns_lr::recon::StreamingFilterState>>>,
     }
     #[derive(Default)]
     pub(crate) struct ReconRow {
@@ -306,6 +308,7 @@ impl<S> TileParser<S> {
                 walk: self.walk.map(f).transpose()?, coeff_ctx: self.coeff_ctx, luma_tx_types: self.luma_tx_types, delta_q_state: self.delta_q_state,
                 mv_grid: self.mv_grid, frame: self.frame, filter_records: self.filter_records, output: self.output,
                 parser_ordinal: self.parser_ordinal, numbering: self.numbering, tile: self.tile,
+                flushed_cdef: self.flushed_cdef, flushed_gdf: self.flushed_gdf, flushed_ccso: self.flushed_ccso,
             })
         };
     }
@@ -355,6 +358,7 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
                 filter_records: parse.filter_records,
                 output: TileParserOutput { cdef_state, gdf_state, ccso_state, segment_id_state, traversal: crate::bitstream::tile_payload::TileTraversalStorage::default() },
                 parser_ordinal: 0, numbering: None, tile: tile.tile_num() as usize,
+                flushed_cdef: 0, flushed_gdf: 0, flushed_ccso: 0,
             })
         };
         pub(super) fn fill_next_unit(&mut self, tile: &mut DecodeTileWorkUnit, context: &TileParseContext<'_>, recon_row: &mut ReconRow, mut sync_superblocks: Option<&mut Vec<ReconSuperblock>>) -> Result<bool> => {
@@ -432,12 +436,29 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
         pub(super) fn parse_scheduled_unit(&mut self, tile: &mut DecodeTileWorkUnit, context: &TileParseContext<'_>, parse_progress: &ParseProgress) -> Result<bool> => {
             let mut row = parse_progress.take_row_buffers();
             let last = self.fill_next_unit(tile, context, &mut row, None)?;
-            if self.at_row_start() && !self.filter_records.is_empty() { self.filter_records.publish_into(&mut parse_progress.publication.lock()); }
+            if self.at_row_start() {
+                if let Some(stream) = parse_progress.stream() { self.publish_stream_sb_row(tile, context, &stream)?; }
+                if !self.filter_records.is_empty() { self.filter_records.publish_into(&mut parse_progress.publication.lock()); }
+            }
             if last && self.numbering.is_some_and(|n| n.trailing.is_none()) {
                 if row.superblock.is_some() { return Err(invalid_inter_tile_scheduling_state()); }
                 parse_progress.return_row_buffers(row);
             } else { parse_progress.publish_row(row)?; }
             Ok(last)
+        };
+        fn publish_stream_sb_row(&mut self, tile: &DecodeTileWorkUnit, context: &TileParseContext<'_>, stream: &crate::filters::wienerns_lr::recon::StreamingFilterState) -> Result<()> => {
+            let parsed_mi_end = self.walk.as_ref().map_or_else(|| (tile.mi_row_range().end as usize).min(context.params.mi_rows), GeneralIntraMultiblockCursor::next_sb_row);
+            let (mut lr_blocks, mut lr_filters) = (Vec::new(), Vec::new());
+            if let Some(walk) = self.walk.as_mut() { walk.drain_lr_records(&mut lr_blocks, &mut lr_filters); }
+            else { core::mem::swap(&mut lr_blocks, &mut self.output.traversal.active_source_blocks); core::mem::swap(&mut lr_filters, &mut self.output.traversal.unit_filters); }
+            if self.filter_records.is_empty() && lr_blocks.is_empty() && lr_filters.is_empty()
+                && self.output.cdef_state.stream_unit_range(parsed_mi_end) <= self.flushed_cdef
+                && self.output.gdf_state.stream_unit_range(parsed_mi_end) <= self.flushed_gdf
+                && self.output.ccso_state.stream_unit_range(parsed_mi_end) <= self.flushed_ccso
+            {
+                return Ok(());
+            }
+            stream.publish_sb_row_states(&self.filter_records.deblock_blocks, &self.filter_records.chroma_deblock_blocks, &self.filter_records.tx_skip_records, (&self.output.cdef_state, &mut self.flushed_cdef), (&self.output.gdf_state, &mut self.flushed_gdf), (&self.output.ccso_state, &mut self.flushed_ccso), parsed_mi_end, lr_blocks, lr_filters)
         };
         pub(super) fn finish_scheduled(self, parse_progress: &ParseProgress) -> Result<ParsedTile> => {
             if self.walk.is_some() { return Err(invalid_inter_tile_scheduling_state()); }
@@ -628,6 +649,7 @@ impl ParseProgress {
             self.finished.reset();
             *self.next_batch.get_mut() = 0;
             self.publication.get_mut().clear();
+            *self.stream.get_mut() = None;
             self.buffers = Some(Arc::clone(buffers));
             true
         };
@@ -654,6 +676,10 @@ impl ParseProgress {
                 push(row); index += 1;
             }
         };
+        pub(in crate::prediction::inter) fn set_stream(&self, stream: Option<Arc<crate::filters::wienerns_lr::recon::StreamingFilterState>>) => {
+            *self.stream.lock() = stream;
+        };
+        pub(in crate::prediction::inter) fn stream(&self) -> Option<Arc<crate::filters::wienerns_lr::recon::StreamingFilterState>> => self.stream.lock().clone();
         pub(in crate::prediction::inter) fn arm_publication_records(&self, mi_rows: usize, mi_cols: usize, core: &FrameHeaderCore, chroma: ChromaFormatIdc, cells: &mut Vec<u8>) -> Result<()> => {
             let mut records = self.publication.lock();
             if core.lossless_info.as_ref().is_some_and(|l| l.has_lossless_segment) && cells.capacity() > records.lossless_cells.capacity() { records.lossless_cells = core::mem::take(cells); }
@@ -661,16 +687,10 @@ impl ParseProgress {
         };
         pub(super) fn take_deblock_records(&self, deblock: &mut crate::filters::deblock::FrameDeblock) =>
             deblock.append_records(&mut self.publication.lock());
-        pub(super) fn finish_records(&self, target: &mut crate::filters::wienerns_lr::FrameFilterRecords) => {
+        pub(in crate::prediction::inter) fn finish_tx_records(&self, target: &mut crate::filters::wienerns_lr::FrameFilterRecords) => {
             let records = &mut *self.publication.lock();
             debug_assert!(target.tx_skip_records.is_empty());
-            debug_assert!(target.deblock_blocks.is_empty() && target.chroma_deblock_blocks.is_empty());
             core::mem::swap(&mut target.tx_skip_records, &mut records.tx_skip_records);
-            target.lossless_grid = records.lossless_grid.take();
-            if !records.deblock_blocks.is_empty() || !records.chroma_deblock_blocks.is_empty() {
-                core::mem::swap(&mut target.deblock_blocks, &mut records.deblock_blocks);
-                core::mem::swap(&mut target.chroma_deblock_blocks, &mut records.chroma_deblock_blocks);
-            }
         };
         pub(super) fn reserve(&self, capacity: usize) -> Result<()> => {
             let mut rows = self.rows.lock();
@@ -719,6 +739,25 @@ impl ParseProgress {
         };
         fn parse_states(&self) -> Option<parking_lot::MutexGuard<'_, TileParsePool>> => self.buffers.as_deref().map(|s| s.parse_states.lock());
         pub(crate) fn cell(&self) -> &splot_parallel::WatermarkCell => &self.finished;
+    }
+
+    #[cfg(test)]
+    pub(super) fn finish_records(
+        &self,
+        target: &mut crate::filters::wienerns_lr::FrameFilterRecords,
+    ) {
+        let records = &mut *self.publication.lock();
+        debug_assert!(target.tx_skip_records.is_empty());
+        debug_assert!(target.deblock_blocks.is_empty() && target.chroma_deblock_blocks.is_empty());
+        core::mem::swap(&mut target.tx_skip_records, &mut records.tx_skip_records);
+        target.lossless_grid = records.lossless_grid.take();
+        if !records.deblock_blocks.is_empty() || !records.chroma_deblock_blocks.is_empty() {
+            core::mem::swap(&mut target.deblock_blocks, &mut records.deblock_blocks);
+            core::mem::swap(
+                &mut target.chroma_deblock_blocks,
+                &mut records.chroma_deblock_blocks,
+            );
+        }
     }
 }
 

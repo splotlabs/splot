@@ -49,6 +49,7 @@ gen_structs! {
 impl UnitWindow {
     def_fns! {
         const fn frame(rows: usize, cols: usize) -> Self => Self { row_start: 0, col_start: 0, rows, cols };
+        pub(crate) const fn bounds(self) -> (usize, usize, usize, usize) => (self.row_start, self.col_start, self.rows, self.cols);
         const fn is_frame(self) -> bool => self.row_start == 0 && self.col_start == 0;
         fn tile(self, mi_rows: &Range<usize>, mi_cols: &Range<usize>, unit_mi: usize) -> Self => {
             let (row_start, col_start) = (mi_rows.start / unit_mi, mi_cols.start / unit_mi);
@@ -203,6 +204,12 @@ impl CdefState {
             let value = self.values[self.window.index(row, col).ok_or_else(selectable_state_error)?];
             Ok((value != CDEF_UNIT_UNSET).then_some(usize::from(value)))
         };
+        pub(crate) fn stream_row(&self, local_row: usize) -> Option<(usize, usize, &[u8])> => {
+            let (_, col_start, rows, cols) = self.window.bounds();
+            (local_row < rows).then(|| Some((self.window.row_start + local_row, col_start, self.values.get(local_row * cols..(local_row + 1) * cols)?)))?
+        };
+        pub(crate) fn stream_unit_range(&self, parsed_mi_end: usize) -> usize =>
+            parsed_mi_end.div_ceil(CDEF_UNIT_MI).saturating_sub(self.window.row_start).min(self.window.rows);
         pub(crate) fn merge_tile(&mut self, tile: &Self, mi_rows: Range<usize>, mi_cols: Range<usize>) -> Result<()> => {
             if !self.window.is_frame() || self.sb_size4 != tile.sb_size4 || tile.window != self.window.tile(&mi_rows, &mi_cols, CDEF_UNIT_MI) {
                 return Err(selectable_state_error());
