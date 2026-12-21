@@ -5,10 +5,10 @@
 //! k-means step, and the color map of a palette leaf.
 
 use crate::encoder_syntax::{LeafBlock, PALETTE_COLORS, Palette};
-
 use crate::intra_frame::PaddedSource;
 use crate::kernels::kernels;
 use crate::tile_writer::{Result, TileWriterError};
+use splot_recon::BitDepth;
 
 /// Buffers reused across palette leaves.
 #[derive(Default)]
@@ -32,6 +32,35 @@ impl PaletteSearch {
             return &SMALL;
         }
         &MED
+    }
+
+    /// Reads the luma source of `leaf` and counts its values; returns the
+    /// number of distinct values (falling back to 8-MSB distinct count when
+    /// high-bit-depth anti-aliasing exceeds 64 exact levels).
+    pub(crate) fn count_for_depth(
+        &mut self,
+        source: &PaddedSource,
+        leaf: &LeafBlock,
+        bit_depth: BitDepth,
+    ) -> Result<usize> {
+        let exact = self.count(source, leaf)?;
+        let shift = u32::from(bit_depth.bits()).saturating_sub(8);
+        if shift == 0 || exact <= 64 {
+            return Ok(exact);
+        }
+        let mut prev = u16::MAX;
+        let mut distinct = 0usize;
+        for &v in &self.sorted {
+            let coarse = v >> shift;
+            if coarse != prev {
+                prev = coarse;
+                distinct += 1;
+                if distinct > 64 {
+                    return Ok(exact);
+                }
+            }
+        }
+        Ok(distinct.max(2))
     }
 
     /// Reads the luma source of `leaf` and counts its values; returns the
