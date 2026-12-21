@@ -288,8 +288,29 @@ fn concurrent_stripes_reset_frontier_and_commit_bands() {
     let mut seen = Vec::new();
     rows.with_plane_rows_mut(PlaneId::Y, 0, 64, |s, st, _, _, _| seen.extend(s.chunks(st).map(|r| r[0]))).unwrap();
     assert_eq!((&seen[..14], seen[15], &seen[16..32]), (&[7; 14][..], 1, &[2; 16][..]));
-    assert!(rows.publish_final_rows(16));
-    let _band = rows.lend_commit_rows(32, 16).unwrap();
+    assert!(rows.publish_final_rows(14));
+    let band2 = rows.lend_commit_rows(32, 16).unwrap();
+    rows.return_commit_rows(band2).unwrap();
+    let mut pre1 = rows.try_lend_precompute_rows(32, 16).unwrap().unwrap();
+    let mut pre2 = rows.try_lend_precompute_rows(48, 16).unwrap().unwrap();
+    assert!(rows.try_lend_precompute_rows(32, 16).unwrap().is_none() && rows.try_lend_commit_rows(32, 16).unwrap().is_none());
+    let mut cband = rows.lend_commit_rows(16, 16).unwrap();
+    assert_eq!(rows.unlent_luma_rows(), 14);
+    std::thread::scope(|s| {
+        s.spawn(|| cband.fill_rect(PlaneId::Y, whole(16, 16), 3).unwrap());
+        s.spawn(|| pre1.fill_rect(PlaneId::Y, whole(32, 16), 4).unwrap());
+        s.spawn(|| pre2.fill_rect(PlaneId::Y, whole(48, 16), 5).unwrap());
+    });
+    rows.return_commit_rows(cband).unwrap();
+    assert_eq!(rows.unlent_luma_rows(), 32);
+    rows.return_precompute_rows(pre2).unwrap();
+    assert_eq!(rows.unlent_luma_rows(), 32);
+    rows.return_precompute_rows(pre1).unwrap();
+    let pre_odd = rows.try_lend_precompute_rows(32, 1).unwrap().unwrap();
+    assert!(rows.try_lend_precompute_rows(33, 1).unwrap().is_none());
+    rows.return_precompute_rows(pre_odd).unwrap();
+    let _held = rows.try_lend_precompute_rows(48, 16).unwrap().unwrap();
+    assert!(!rows.publish_final_rows(64) && rows.publish_final_rows(47) && rows.try_lend_precompute_rows(47, 1).unwrap().is_none());
     drop(rows);
     assert!(pr.freeze_workspace(writer).is_err());
 }

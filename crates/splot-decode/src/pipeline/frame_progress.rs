@@ -63,9 +63,15 @@ gen_structs! {
         luma_height: usize, subsampling_y: usize, info: DecodedFrameInfo,
         planes: [Option<PlaneStorage<T>>; 3], frontier: AtomicUsize,
     }
+    pub(crate) struct DeblockPlaneLease[T: ReconSample] {
+        pub(crate) samples: splot_recon::LentRows<T>,
+        pub(crate) stride: usize, pub(crate) width: usize, pub(crate) height: usize, pub(crate) y_origin: usize,
+    }
     pub(crate) struct FrontierRows[T: ReconSample] {
         progress: Arc<FrameProgress<T>>, final_luma_rows: usize, released_luma_rows: usize,
-        commit_start: [usize; 3], commit_lease: Option<usize>,
+        commit_start: [usize; 3], commit_starts: [usize; 3], commit_lease: Option<usize>,
+        commit_range: Option<(usize, usize)>, precompute_leases: Vec<(usize, usize, usize)>,
+        deblock_lease: Option<(usize, PlaneId, usize, usize)>,
     }
     /// A shared borrow of one frame's published filtered prefix.
     #[derive(Clone, Copy)]
@@ -101,7 +107,10 @@ impl<T: ReconSample> Drop for DirectStripeLease<T> {
 }
 impl<T: ReconSample> Drop for FrontierRows<T> {
     fn drop(&mut self) {
-        if self.commit_lease.is_none() {
+        if self.commit_lease.is_none()
+            && self.precompute_leases.is_empty()
+            && self.deblock_lease.is_none()
+        {
             self.progress.frontier.store(RELEASED, Ordering::Release);
         }
     }
@@ -415,7 +424,11 @@ impl<T: ReconSample> FrameProgress<T> {
         };
         pub(crate) fn frontier_rows(self: &Arc<Self>) -> Option<FrontierRows<T>> => {
             self.frontier.compare_exchange(UNCLAIMED, 0, Ordering::AcqRel, Ordering::Acquire).ok()?;
-            Some(FrontierRows { progress: Arc::clone(self), final_luma_rows: 0, released_luma_rows: 0, commit_start: [usize::MAX; 3], commit_lease: None })
+            Some(FrontierRows {
+                progress: Arc::clone(self), final_luma_rows: 0, released_luma_rows: 0,
+                commit_start: [usize::MAX; 3], commit_starts: [usize::MAX; 3], commit_lease: None,
+                commit_range: None, precompute_leases: Vec::new(), deblock_lease: None,
+            })
         };
         fn frontier_live(&self) -> bool => !matches!(self.frontier.load(Ordering::Acquire), UNCLAIMED | RELEASED);
     }
@@ -436,7 +449,11 @@ impl<T: ReconSample> FrontierRows<T> {
             Some((st.samples.as_ptr().wrapping_add(sstart), send - sstart))
         };
         pub(crate) fn with_plane_rows_mut[R](&mut self, plane: PlaneId, start: usize, end: usize, f: impl FnOnce(&mut [T], usize, usize, usize, usize) -> R) -> Option<R> => {
-            if (start << self.shift(plane)) < self.final_luma_rows || end > self.commit_start[plane.index()] { return None; }
+            if (start << self.shift(plane)) < self.final_luma_rows || end > self.commit_start[plane.index()]
+                || self.deblock_lease.is_some_and(|(_, dp, ds, de)| dp == plane && start < de && ds < end)
+            {
+                return None;
+            }
             let (wid, hgt) = self.plane_size(plane)?;
             let stride = self.progress.planes[plane.index()]?.stride;
             let (samples, len) = self.span(plane, start, end)?;
@@ -464,7 +481,7 @@ impl<T: ReconSample> FrontierRows<T> {
         };
         pub(crate) fn publish_final_rows(&mut self, rows: usize) -> bool => {
             let rows = rows.min(self.progress.luma_height);
-            if rows < self.final_luma_rows || [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().any(|p| rows.div_ceil(1 << self.shift(p)) > self.commit_start[p.index()]) {
+            if self.deblock_lease.is_some() || rows < self.final_luma_rows || [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().any(|p| rows.div_ceil(1 << self.shift(p)) > self.commit_start[p.index()]) {
                 return false;
             }
             self.final_luma_rows = rows;
@@ -485,32 +502,117 @@ impl<T: ReconSample> FrontierRows<T> {
             self.progress.frontier.store(luma_end, Ordering::Release);
             true
         };
-        pub(crate) fn lend_commit_rows(&mut self, top: usize, rows: usize) -> Result<CurrentFrameWorkspace<T>> => {
-            if self.commit_lease.is_some() { return Err(live_direct_lease()); }
-            let (bottom, mut starts, mut spans) = (top.saturating_add(rows), [usize::MAX; 3], [None, None, None]);
+        fn update_commit_starts(&mut self) => {
             for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
-                let Some(st) = self.progress.planes[plane.index()] else { continue };
                 let sh = self.shift(plane);
-                let (start, end) = ((top >> sh).saturating_sub(1), bottom.div_ceil(1 << sh).min(st.height));
-                if start < self.final_luma_rows.div_ceil(1 << sh) { return Err(live_direct_lease()); }
+                let pre = self.precompute_leases.iter().map(|&(_, top, _)| top >> sh).min().unwrap_or(usize::MAX);
+                self.commit_start[plane.index()] = self.commit_starts[plane.index()].min(pre);
+            }
+        };
+        fn build_lent_band(&self, ranges: [Option<(usize, usize)>; 3]) -> Result<CurrentFrameWorkspace<T>> => {
+            let mut spans = [None, None, None];
+            for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+                let (Some(st), Some((start, end))) = (self.progress.planes[plane.index()], ranges[plane.index()]) else { continue };
                 let (samples, len) = self.span(plane, start, end).ok_or_else(live_direct_lease)?;
-                starts[plane.index()] = start;
                 spans[plane.index()] = Some((NonNull::new(samples).ok_or_else(live_direct_lease)?, len, start, st.stride));
             }
             let lender: Arc<dyn Send + Sync> = self.progress.clone();
             let planes = spans.map(|sp| sp.map(|(samples, len, start, stride)| {
-                // SAFETY: these rows are at or past `final_luma_rows` and exclusive to this frontier; `lender` keeps storage alive and live band keeps frontier claimed.
+                // SAFETY: these rows are at or past `final_luma_rows`, disjoint from all active leases, and exclusive to this frontier; `lender` keeps storage alive and live band keeps frontier claimed.
                 (unsafe { splot_recon::LentRows::lend(samples, len, Arc::clone(&lender)) }, start, stride)
             }));
-            self.commit_start = starts;
-            let band = CurrentFrameWorkspace::lend_band(self.progress.info, self.progress.kernels(), planes)?;
-            self.commit_lease = band.lent_luma_addr(); Ok(band)
+            Ok(CurrentFrameWorkspace::lend_band(self.progress.info, self.progress.kernels(), planes)?)
+        };
+        pub(crate) fn try_lend_commit_rows(&mut self, top: usize, rows: usize) -> Result<Option<CurrentFrameWorkspace<T>>> => {
+            if self.commit_lease.is_some() { return Err(live_direct_lease()); }
+            let (bottom, mut starts, mut ranges) = (top.saturating_add(rows), [usize::MAX; 3], [None, None, None]);
+            for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+                let Some(st) = self.progress.planes[plane.index()] else { continue };
+                let sh = self.shift(plane);
+                let (start, end) = ((top >> sh).saturating_sub(1), bottom.div_ceil(1 << sh).min(st.height));
+                if start < self.final_luma_rows.div_ceil(1 << sh)
+                    || self.deblock_lease.is_some_and(|(_, dp, ds, de)| dp == plane && start < de && ds < end)
+                {
+                    return Err(live_direct_lease());
+                }
+                if self.precompute_leases.iter().any(|&(_, pt, pb)| start < pb.div_ceil(1 << sh).min(st.height) && (pt >> sh) < end) {
+                    return Ok(None);
+                }
+                starts[plane.index()] = start;
+                ranges[plane.index()] = Some((start, end));
+            }
+            let band = self.build_lent_band(ranges)?;
+            self.commit_starts = starts;
+            self.commit_range = Some((top, bottom));
+            self.commit_lease = band.lent_luma_addr();
+            self.update_commit_starts();
+            Ok(Some(band))
+        };
+        pub(crate) fn lend_commit_rows(&mut self, top: usize, rows: usize) -> Result<CurrentFrameWorkspace<T>> => {
+            self.try_lend_commit_rows(top, rows)?.ok_or_else(live_direct_lease)
+        };
+        pub(crate) fn try_lend_precompute_rows(&mut self, top: usize, rows: usize) -> Result<Option<CurrentFrameWorkspace<T>>> => {
+            let bottom = top.saturating_add(rows).min(self.progress.luma_height);
+            if top >= bottom { return Ok(None); }
+            let mut ranges = [None, None, None];
+            for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+                let Some(st) = self.progress.planes[plane.index()] else { continue };
+                let sh = self.shift(plane);
+                let (start, end) = (top >> sh, bottom.div_ceil(1 << sh).min(st.height));
+                if start < self.final_luma_rows.div_ceil(1 << sh)
+                    || self.precompute_leases.iter().any(|&(_, pt, pb)| start < pb.div_ceil(1 << sh).min(st.height) && (pt >> sh) < end)
+                    || self.deblock_lease.is_some_and(|(_, dp, ds, de)| dp == plane && start < de && ds < end)
+                    || self.commit_range.filter(|_| self.commit_lease.is_some()).is_some_and(|(ct, cb)| {
+                        start < cb.div_ceil(1 << sh).min(st.height) && (ct >> sh).saturating_sub(1) < end
+                    })
+                {
+                    return Ok(None);
+                }
+                ranges[plane.index()] = Some((start, end));
+            }
+            let band = self.build_lent_band(ranges)?;
+            let addr = band.lent_luma_addr().ok_or_else(live_direct_lease)?;
+            self.precompute_leases.push((addr, top, bottom));
+            self.update_commit_starts();
+            Ok(Some(band))
         };
         pub(crate) fn unlent_luma_rows(&self) -> usize =>
             [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().map(|p| self.commit_start[p.index()].saturating_mul(1 << self.shift(p))).min().unwrap_or(usize::MAX);
         pub(crate) fn return_commit_rows(&mut self, band: CurrentFrameWorkspace<T>) -> Result<()> => {
             if self.commit_lease.is_none() || band.lent_luma_addr() != self.commit_lease { return Err(live_direct_lease()); }
-            drop(band); self.commit_lease = None; self.commit_start = [usize::MAX; 3]; Ok(())
+            drop(band);
+            self.commit_lease = None; self.commit_starts = [usize::MAX; 3]; self.commit_range = None;
+            self.update_commit_starts();
+            Ok(())
+        };
+        pub(crate) fn lend_deblock_rows(&mut self, plane: PlaneId, start: usize, end: usize) -> Option<DeblockPlaneLease<T>> => {
+            if self.deblock_lease.is_some() || (start << self.shift(plane)) < self.final_luma_rows || end > self.commit_start[plane.index()] {
+                return None;
+            }
+            let (wid, hgt) = self.plane_size(plane)?;
+            let stride = self.progress.planes[plane.index()]?.stride;
+            let (samples, len) = self.span(plane, start, end)?;
+            let samples = NonNull::new(samples)?;
+            let addr = samples.as_ptr().addr();
+            // SAFETY: rows from `final_luma_rows` up to `commit_start` are exclusive to this frontier while deblock runs; `progress` keeps storage alive.
+            let samples = unsafe { splot_recon::LentRows::lend(samples, len, Arc::clone(&self.progress) as Arc<dyn Send + Sync>) };
+            self.deblock_lease = Some((addr, plane, start, end));
+            Some(DeblockPlaneLease { samples, stride, width: wid, height: hgt, y_origin: start })
+        };
+        pub(crate) fn return_deblock_rows(&mut self, lease: DeblockPlaneLease<T>) -> bool => {
+            let Some((addr, _, _, _)) = self.deblock_lease else { return false; };
+            if lease.samples.as_ptr().addr() != addr { return false; }
+            drop(lease);
+            self.deblock_lease = None;
+            true
+        };
+        pub(crate) fn return_precompute_rows(&mut self, band: CurrentFrameWorkspace<T>) -> Result<()> => {
+            let Some(addr) = band.lent_luma_addr() else { return Err(live_direct_lease()); };
+            let Some(pos) = self.precompute_leases.iter().position(|&(a, _, _)| a == addr) else { return Err(live_direct_lease()); };
+            drop(band);
+            self.precompute_leases.swap_remove(pos);
+            self.update_commit_starts();
+            Ok(())
         };
     }
 }

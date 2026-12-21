@@ -3,9 +3,12 @@
 
 //! Admission-scheduled reconstruction state for one parsed tile.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+};
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use splot_core::headers::frame::RefIdxBuf;
 
 use super::*;
@@ -23,7 +26,6 @@ inter_structs! {
         block_decoded: TileBlockDecodedState, block_decoded_tile: Option<usize>, decoded_any: bool,
     }
     struct ScheduledFrontier[T: ReconSample] {
-        sealed: Option<crate::pipeline::frame_progress::FrontierRows<T>>, sealed_rows: usize,
         carry: crate::filters::wienerns_lr::recon::StripeCarry<T>,
         deblock: Option<crate::filters::deblock::FrameDeblock>,
         filter: Option<crate::filters::wienerns_lr::recon::OwnedFilterShell<T>>,
@@ -54,7 +56,7 @@ inter_structs! {
         pub(crate) output: Option<crate::filters::wienerns_lr::recon::OwnedFilterFinish<T>>,
     }
     struct TileRecon[T: ReconSample] {
-        batches: Vec<ReconBatch<T>>, unit_count: usize, units_per_row: usize, batch_count: usize,
+        batches: Vec<ReconBatch<T>>, unit_count: usize, units_per_row: usize, batches_per_row: usize, batch_count: usize,
         frontier_rows: usize, geometry: Arc<TileGeometry>, commit: Mutex<TileCommit<T>>,
         info: splot_recon::DecodedFrameInfo, kernels: splot_recon::KernelSelection,
         bounds: splot_recon::PlaneRect, workers: Arc<InterReconScratchPool<T>>,
@@ -67,6 +69,8 @@ inter_structs! {
     /// Owned state shared by one admission job per parsed reconstruction unit.
     pub struct ScheduledTileRecon[T: ReconSample] {
         recon: TileRecon<T>, filter_count: usize, frontier: Mutex<ScheduledFrontier<T>>,
+        frontier_rows: Mutex<Option<crate::pipeline::frame_progress::FrontierRows<T>>>,
+        frontier_wait: Condvar, sealed_rows: AtomicUsize, commit_row_end: AtomicUsize, precompute_row_mask: AtomicU64,
         resolve: Mutex<ScheduledResolve>, temporal_plan: TemporalBandPlan,
         parse_progress: Arc<super::ParseProgress>,
         payload: Mutex<Option<crate::bitstream::tile_payload::TilePayloadScratch>>,
@@ -138,26 +142,71 @@ impl<T: ReconSample> InterReconScratchPool<T> {
 impl<T: ReconSample> TileRecon<T> {
     inter_fns! {
         fn batches(&self) -> &[ReconBatch<T>] => &self.batches[..self.batch_count];
-        fn precompute(&self, backend: splot_core::simd::SimdBackend, index: usize, worker: usize, commit: &splot_parallel::Stage, parse_progress: &super::ParseProgress) -> Result<()> => {
+        fn precompute(
+            &self, backend: splot_core::simd::SimdBackend, index: usize, worker: usize, commit: &splot_parallel::Stage,
+            (frontier_rows, frontier_wait, commit_row_end, precompute_row_mask): (
+                &Mutex<Option<crate::pipeline::frame_progress::FrontierRows<T>>>, &Condvar, &AtomicUsize, &AtomicU64,
+            ),
+            parse_progress: &super::ParseProgress,
+        ) -> Result<()> => {
+            if self.core.frame_is_intra == Some(true) { return Ok(()); }
             let batch = self.batches().get(index).ok_or_else(invalid_inter_tile_scheduling_state)?;
             let mut ready = core::mem::take(&mut *batch.rows.lock());
             if ready.rows.len() != batch.range.len() || batch.bounds.get().is_none() { return Err(invalid_inter_tile_scheduling_state()); }
-            let context = self.params.context(&self.sequence, &self.core, &self.reference, self.ref_frame_idx.as_slice());
-            self.workers.with_scratch(worker, |scratch| {
-                scratch.general_intra_mut().residual.quantizer.install_snapshot(&self.quantizer);
-                for row in &mut ready.rows {
-                    if commit.next() == index { break; }
-                    if row.row.slots.is_empty() { continue; }
-                    let Some(sb) = row.row.superblock.as_ref() else { continue; };
-                    let rect = superblock_luma_rect(self.bounds, sb.origin, self.params.sb_h4)?;
-                    row.surface = self.workers.take_surface(self.info, self.kernels, rect).ok();
-                    let tile = self.geometry.tiles.get(row.row.tile).ok_or_else(invalid_inter_tile_scheduling_state)?;
-                    let start = ready.temporal.len();
-                    precompute_recon_row(backend, row, tile.tile_offset, (scratch, &mut ready.temporal), &self.prepass_block_decoded, &self.temporal, &context);
-                    row.temporal = start..ready.temporal.len();
+            let needs_precompute = ready.rows.iter().any(|r| r.row.has_inter && r.row.superblock.is_some());
+            if needs_precompute && commit.next() != index {
+                let batch_row = batch.range.start / self.units_per_row.max(1);
+                let row_bit = 1u64 << (batch_row & 63);
+                let side = self.params.sb_h4 * 4;
+                let height = self.info.storage_luma_size().height();
+                let direct_bounds = (!super::super::global_intrabc_enabled(self.core.intrabc) && commit_row_end.load(Ordering::Acquire) <= batch_row).then(|| {
+                    ready.rows.iter().filter(|r| r.row.has_inter).filter_map(|r| r.row.superblock.as_ref()).fold((usize::MAX, 0usize), |(lo, hi), sb| {
+                        let y0 = sb.origin[0] * 4;
+                        (lo.min(y0), hi.max((y0 + side).min(height)))
+                    })
+                }).filter(|&(lo, hi)| lo < hi);
+                let mut direct_ws = if let Some((y0, y1)) = direct_bounds {
+                    let ws = frontier_rows.lock().as_mut().ok_or_else(invalid_inter_tile_scheduling_state)?.try_lend_precompute_rows(y0, y1 - y0)?;
+                    if ws.is_some() { precompute_row_mask.fetch_or(row_bit, Ordering::Relaxed); }
+                    ws
+                } else {
+                    None
+                };
+                let context = self.params.context(&self.sequence, &self.core, &self.reference, self.ref_frame_idx.as_slice());
+                let res = self.workers.with_scratch(worker, |scratch| {
+                    scratch.general_intra_mut().residual.quantizer.install_snapshot(&self.quantizer);
+                    for row in &mut ready.rows {
+                        if commit.next() == index { break; }
+                        if !row.row.has_inter { continue; }
+                        let Some(sb) = row.row.superblock.as_ref() else { continue; };
+                        let tile = self.geometry.tiles.get(row.row.tile).ok_or_else(invalid_inter_tile_scheduling_state)?;
+                        if let Some(ws) = direct_ws.as_mut() {
+                            let start = ready.temporal.len();
+                            row.surface_written = precompute_recon_row(backend, &mut row.row, &mut CurrentFrameSurface::Frame(ws), tile.tile_offset, (scratch, &mut ready.temporal), &self.prepass_block_decoded, (&self.temporal, &context));
+                            row.precomputed = true;
+                            row.temporal = start..ready.temporal.len();
+                        } else {
+                            let rect = superblock_luma_rect(self.bounds, sb.origin, self.params.sb_h4)?;
+                            let mut own = self.workers.take_surface(self.info, self.kernels, rect).ok();
+                            if let Some(rect) = own.as_mut() {
+                                let start = ready.temporal.len();
+                                row.surface_written = precompute_recon_row(backend, &mut row.row, &mut CurrentFrameSurface::OwnedRect(rect), tile.tile_offset, (scratch, &mut ready.temporal), &self.prepass_block_decoded, (&self.temporal, &context));
+                                row.precomputed = true;
+                                row.temporal = start..ready.temporal.len();
+                            }
+                            row.surface = own;
+                        }
+                    }
+                    Ok::<_, crate::DecodeError>(())
+                });
+                if let Some(ws) = direct_ws.take() {
+                    precompute_row_mask.fetch_and(!row_bit, Ordering::Relaxed);
+                    let ret = frontier_rows.lock().as_mut().ok_or_else(invalid_inter_tile_scheduling_state)?.return_precompute_rows(ws);
+                    frontier_wait.notify_all();
+                    ret?;
                 }
-                Ok::<_, crate::DecodeError>(())
-            })??;
+                res??;
+            }
             let mut rows = batch.rows.lock();
             if !parse_progress.is_failed() { *rows = ready; }
             Ok(())
@@ -167,6 +216,7 @@ impl<T: ReconSample> TileRecon<T> {
             let mut batch = core::mem::take(&mut *slot.rows.lock());
             if batch.rows.len() != slot.range.len() || slot.range.start != commit.next { return Err(invalid_inter_tile_scheduling_state()); }
             let context = self.params.context(&self.sequence, &self.core, &self.reference, self.ref_frame_idx.as_slice());
+            let mut shared = context.recon(ByteOffset::new(0), &self.temporal);
             commit.ordered.general_intra_mut().residual.quantizer.install_snapshot(&self.quantizer);
             let trailing_unit = self.unit_count - 1;
             for mut ready in batch.rows.drain(..) {
@@ -175,7 +225,7 @@ impl<T: ReconSample> TileRecon<T> {
                     super::reset_tile_block_decoded(&mut commit.block_decoded, self.sequence.general.chroma_format_idc, &self.params, tile.mi_cols.end, tile.mi_rows.end)?;
                     commit.block_decoded_tile = Some(ready.row.tile);
                 }
-                let motion_owed = self.params.record_motion && ready.surface.is_none();
+                let motion_owed = self.params.record_motion && !ready.precomputed;
                 if let Some(surface) = ready.surface.take() {
                     if ready.surface_written {
                         let ws = commit.workspace.as_mut().ok_or_else(invalid_inter_tile_scheduling_state)?;
@@ -183,7 +233,7 @@ impl<T: ReconSample> TileRecon<T> {
                     }
                     self.workers.give_surface(surface);
                 }
-                let shared = context.recon(tile.tile_offset, &self.temporal);
+                shared.tile_offset = tile.tile_offset;
                 let row = &mut ready.row;
                 let start = batch.temporal.len();
                 pixel_commit::replay_recon_row(
@@ -232,8 +282,13 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
         pub(crate) fn resolve_len(&self) -> usize => self.temporal_plan.len();
         pub(crate) fn resolve_ready(&self, index: usize) -> bool =>
             self.temporal_plan.sources_settled(index, &self.recon.reference.ref_motion_fields);
+        pub(crate) fn skip_precompute(&self) -> bool => matches!(self.recon.core.frame_is_intra, Some(true));
+        pub(crate) fn precompute_row_free(&self, index: usize) -> bool => {
+            let row = index / self.recon.batches_per_row.max(1);
+            row >= self.commit_row_end.load(Ordering::Relaxed) && (self.precompute_row_mask.load(Ordering::Relaxed) & (1u64 << (row & 63))) == 0
+        };
         pub(crate) fn precompute(&self, backend: splot_core::simd::SimdBackend, index: usize, worker: usize, commit: &splot_parallel::Stage) -> Result<()> =>
-            self.recon.precompute(backend, index, worker, commit, &self.parse_progress);
+            self.recon.precompute(backend, index, worker, commit, (&self.frontier_rows, &self.frontier_wait, &self.commit_row_end, &self.precompute_row_mask), &self.parse_progress);
         pub(crate) fn batch_ready(&self, index: usize) -> bool =>
             self.recon.batches().get(index).and_then(|b| b.bounds.get()).is_some_and(|bounds| {
                 row_gate::bounds_satisfied(&self.recon.reference, &self.recon.core, self.recon.ref_frame_idx.as_slice(), bounds)
@@ -307,7 +362,7 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
                 let range = &batch.range;
                 let mut rows = batch.rows.lock();
                 let need = range.len().saturating_sub(rows.rows.len());
-                if need > 0 { self.parse_progress.take_rows(range.start + rows.rows.len(), need, |row| rows.rows.push(ScheduledRow { row, surface: None, surface_written: false, temporal: 0..0 })); }
+                if need > 0 { self.parse_progress.take_rows(range.start + rows.rows.len(), need, |row| rows.rows.push(ScheduledRow { row, surface: None, surface_written: false, precomputed: false, temporal: 0..0 })); }
                 if rows.rows.len() < range.len() { break; }
                 *next_batch += 1;
                 drop(rows);
@@ -322,18 +377,17 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
             let height = self.recon.info.storage_luma_size().height();
             let end = closed_rows.saturating_mul(self.recon.params.sb_h4.saturating_mul(4).max(1)).min(height);
             if end > commit.sealed_rows {
-                let mut frontier = self.frontier.lock();
-                let ScheduledFrontier { sealed, sealed_rows, .. } = &mut *frontier;
-                let sealed = sealed.as_mut().ok_or_else(invalid_inter_tile_scheduling_state)?;
+                let mut guard = self.frontier_rows.lock();
+                let sealed = guard.as_mut().ok_or_else(invalid_inter_tile_scheduling_state)?;
                 if commit.lent {
                     let lent = commit.workspace.take().ok_or_else(invalid_inter_tile_scheduling_state)?;
                     sealed.return_commit_rows(lent)?;
-                    if end < height { commit.workspace = Some(sealed.lend_commit_rows(end, height)?); }
+                    if self.skip_precompute() && end < height { commit.workspace = Some(sealed.lend_commit_rows(end, height)?); }
                 } else {
                     let ws = commit.workspace.as_ref().ok_or_else(invalid_inter_tile_scheduling_state)?;
                     sealed.copy_rows_from(ws, commit.sealed_rows..end)?;
                 }
-                *sealed_rows = end;
+                self.sealed_rows.store(end, Ordering::Release);
                 commit.sealed_rows = end;
             }
             commit.closed_rows = closed_rows; Ok(())
@@ -343,30 +397,35 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
             let mut frontier = self.frontier.lock();
             let terminal = row.saturating_add(1) >= self.recon.frontier_rows;
             let committed_units = row.saturating_add(1).saturating_mul(self.recon.units_per_row).min(self.recon.unit_count);
-            let ScheduledFrontier { sealed, sealed_rows, carry, deblock, filter, next_filter_stripe, spare_filters, .. } = &mut *frontier;
+            let sealed_rows = self.sealed_rows.load(Ordering::Acquire);
+            let ScheduledFrontier { carry, deblock, filter, next_filter_stripe, spare_filters } = &mut *frontier;
             let state = crate::filters::wienerns_lr::recon::lr_pipeline_state_error;
-            let rows = sealed.as_mut().ok_or_else(state)?;
             let mut filters = core::mem::take(spare_filters);
-            match deblock.as_mut() {
-                Some(deblock) => {
-                    self.parse_progress.take_deblock_records(deblock);
-                    if let Some(safe_mi_end) = safe_deblock_mi_end(committed_units, self.recon.units_per_row, self.recon.params.sb_h4, self.recon.params.mi_rows, terminal) {
-                        debug_assert!(deblock.data_reach_luma_rows(safe_mi_end.get()).min(self.recon.info.storage_luma_size().height()) <= *sealed_rows, "the frontier read a row the spine had not sealed");
-                        deblock.advance_source(backend, rows, safe_mi_end.get(), self.recon.params.bit_depth)
-                            .map_err(|e| crate::filters::wienerns_lr::recon::deblock_prepare_error(&e))?;
-                    }
+            if let Some(deblock) = deblock.as_mut() {
+                self.parse_progress.take_deblock_records(deblock);
+                if let Some(safe_mi_end) = safe_deblock_mi_end(committed_units, self.recon.units_per_row, self.recon.params.sb_h4, self.recon.params.mi_rows, terminal) {
+                    debug_assert!(deblock.data_reach_luma_rows(safe_mi_end.get()).min(self.recon.info.storage_luma_size().height()) <= sealed_rows, "the frontier read a row the spine had not sealed");
+                    deblock.advance_source_locked(backend, &self.frontier_rows, safe_mi_end.get(), self.recon.params.bit_depth)
+                        .map_err(|e| crate::filters::wienerns_lr::recon::deblock_prepare_error(&e))?;
                 }
-                None if !rows.publish_final_rows((*sealed_rows).min(rows.unlent_luma_rows())) => return Err(state()),
-                None => {}
+            } else {
+                let mut guard = self.frontier_rows.lock();
+                let rows = guard.as_mut().ok_or_else(state)?;
+                let limit = if terminal { sealed_rows } else { sealed_rows.saturating_sub(1 << usize::from(self.recon.sequence.general.chroma_format_idc.subsampling().1)) };
+                if !rows.publish_final_rows(limit.min(rows.unlent_luma_rows())) { return Err(state()); }
             }
             let Some(filter) = filter.as_ref() else {
                 if terminal { return Err(state()); }
                 return Ok(ScheduledFrameProgress { filters, output: None });
             };
             let stripes = filter.as_ref().as_ref().ok_or_else(state)?.stripe_ranges().len();
-            Self::push_ready_filter_jobs(filter, stripes, next_filter_stripe, rows, carry, &mut filters, false)?;
+            {
+                let mut guard = self.frontier_rows.lock();
+                let rows = guard.as_mut().ok_or_else(state)?;
+                Self::push_ready_filter_jobs(filter, stripes, next_filter_stripe, rows, carry, &mut filters, false)?;
+            }
             if !terminal { return Ok(ScheduledFrameProgress { filters, output: None }); }
-            Self::finish_frontier(&mut frontier, filters)
+            Self::finish_frontier(&mut frontier, &self.frontier_rows, filters)
         };
         fn push_ready_filter_jobs(
             filter: &crate::filters::wienerns_lr::recon::OwnedFilterShell<T>, stripes: usize,
@@ -390,19 +449,46 @@ impl<T: ReconSample> ScheduledTileRecon<T> {
             let mut frontier = self.frontier.lock();
             if spent.capacity() > frontier.spare_filters.capacity() { frontier.spare_filters = spent; }
         };
-        fn finish_frontier(frontier: &mut ScheduledFrontier<T>, mut filters: Vec<crate::filters::wienerns_lr::recon::OwnedFilterJob<T>>) -> Result<ScheduledFrameProgress<T>> => {
+        fn finish_frontier(frontier: &mut ScheduledFrontier<T>, frontier_rows: &Mutex<Option<crate::pipeline::frame_progress::FrontierRows<T>>>, mut filters: Vec<crate::filters::wienerns_lr::recon::OwnedFilterJob<T>>) -> Result<ScheduledFrameProgress<T>> => {
             let err = crate::filters::wienerns_lr::recon::lr_pipeline_state_error;
             let filter = frontier.filter.take().ok_or_else(err)?;
             let setup = filter.as_ref().as_ref().ok_or_else(err)?;
             if let Some(deblock) = frontier.deblock.take() { setup.restore_deblock_records(deblock.finish())?; }
-            let rows = frontier.sealed.as_mut().ok_or_else(err)?;
+            let mut guard = frontier_rows.lock();
+            let rows = guard.as_mut().ok_or_else(err)?;
             Self::push_ready_filter_jobs(&filter, setup.stripe_ranges().len(), &mut frontier.next_filter_stripe, rows, &mut frontier.carry, &mut filters, true)?;
-            frontier.sealed = None;
+            *guard = None;
             Ok(ScheduledFrameProgress { filters, output: Some(crate::filters::wienerns_lr::recon::OwnedFilterFinish { setup: filter }) })
         };
         pub(crate) fn commit(&self, backend: splot_core::simd::SimdBackend, index: usize) -> Result<usize> => {
             let mut commit = self.recon.commit.lock();
-            let closed_rows = self.recon.commit_batch(backend, index, &self.parse_progress, &mut commit)?;
+            let batch_row = self.recon.batches().get(index).ok_or_else(invalid_inter_tile_scheduling_state)?.range.start / self.recon.units_per_row.max(1);
+            self.commit_row_end.store(batch_row + 1, Ordering::Release);
+            if commit.lent && commit.workspace.is_none() {
+                let sb_h = self.recon.params.sb_h4.saturating_mul(4).max(1);
+                let height = self.recon.info.storage_luma_size().height();
+                let (y0, y1) = (batch_row.saturating_mul(sb_h).min(height), batch_row.saturating_add(1).saturating_mul(sb_h).min(height));
+                if y0 < y1 {
+                    let mut guard = self.frontier_rows.lock();
+                    loop {
+                        let fr = guard.as_mut().ok_or_else(invalid_inter_tile_scheduling_state)?;
+                        if let Some(ws) = fr.try_lend_commit_rows(y0, y1 - y0)? {
+                            commit.workspace = Some(ws);
+                            break;
+                        }
+                        self.frontier_wait.wait(&mut guard);
+                    }
+                }
+            }
+            let res = self.recon.commit_batch(backend, index, &self.parse_progress, &mut commit);
+            let closed_rows = match res {
+                Ok(c) => c,
+                Err(e) => {
+                    if commit.lent && let Some(ws) = commit.workspace.take()
+                        && let Some(fr) = self.frontier_rows.lock().as_mut() { let _ = fr.return_commit_rows(ws); }
+                    return Err(e);
+                }
+            };
             if closed_rows > commit.closed_rows { self.seal_committed_rows(&mut commit, closed_rows)?; }
             if commit.next == self.recon.unit_count && ((commit.lent && commit.workspace.is_some()) || commit.closed_rows != self.recon.frontier_rows) {
                 return Err(invalid_inter_tile_scheduling_state());
@@ -533,19 +619,25 @@ inter_fns! {
         let PreparedTileMeta { geometry, unit_count, units_per_row, quantizer, resolve_grids, prepass_block_decoded, bounds, resolve_states } =
             prepare_scheduled_tile_meta(&mut reusable.grids, &mut reusable.resolve_states, &params, &sequence, &core, info, motion_field, &motion_handle, &parse_progress)?;
         let mut batches = core::mem::take(&mut reusable.batches);
-        let batch_count = reset_batches(&mut batches, superblock_row_batches(unit_count, units_per_row, recon_batch_units(units_per_row, workers.workers.len())))?;
+        let batch_units = recon_batch_units(units_per_row, workers.workers.len());
+        let batches_per_row = units_per_row.max(1).div_ceil(batch_units.max(1));
+        let batch_count = reset_batches(&mut batches, superblock_row_batches(unit_count, units_per_row, batch_units))?;
         let mut sealed = progress.frontier_rows().ok_or_else(invalid_inter_tile_scheduling_state)?;
         let (workspace, lent) = if super::super::global_intrabc_enabled(core.intrabc) {
             (Some(workspace.ok_or_else(invalid_inter_tile_scheduling_state)?), false)
         } else {
             if workspace.is_some() { return Err(invalid_inter_tile_scheduling_state()); }
-            (Some(sealed.lend_commit_rows(0, info.storage_luma_size().height())?), true)
+            if matches!(core.frame_is_intra, Some(true)) {
+                (Some(sealed.lend_commit_rows(0, info.storage_luma_size().height())?), true)
+            } else {
+                (None, true)
+            }
         };
         let mut carry = core::mem::take(&mut reusable.carry);
         carry.clear();
         Ok(ScheduledTileRecon {
             recon: TileRecon {
-                batch_count, unit_count, units_per_row, batches,
+                batch_count, unit_count, units_per_row, batches_per_row, batches,
                 frontier_rows: unit_count.div_ceil(units_per_row.max(1)).max(1), geometry,
                 commit: Mutex::new(TileCommit {
                     next: 0, sealed_rows: 0, closed_rows: 0,
@@ -558,9 +650,11 @@ inter_fns! {
             },
             filter_count,
             frontier: Mutex::new(ScheduledFrontier {
-                sealed: Some(sealed), sealed_rows: 0, carry, deblock: None, filter: None,
+                carry, deblock: None, filter: None,
                 next_filter_stripe: 0, spare_filters: core::mem::take(&mut reusable.filters),
             }),
+            frontier_rows: Mutex::new(Some(sealed)),
+            frontier_wait: Condvar::new(), sealed_rows: AtomicUsize::new(0), commit_row_end: AtomicUsize::new(0), precompute_row_mask: AtomicU64::new(0),
             resolve: Mutex::new(ScheduledResolve {
                 next: 0, submitted_batches: 0, pending_bounds: row_gate::RowReferenceBounds::default(),
                 grids: resolve_grids, states: resolve_states,
@@ -672,7 +766,7 @@ mod tests {
                     b.bounds.set(super::row_gate::RowReferenceBounds::default()).unwrap();
                     let held = &mut b.rows.get_mut().rows;
                     assert!(held.is_empty() && held.as_ptr() == ptr && held.capacity() >= range.len());
-                    held.push(super::ScheduledRow { row: super::ReconRow::default(), surface: None, surface_written: false, temporal: 0..0 });
+                    held.push(super::ScheduledRow { row: super::ReconRow::default(), surface: None, surface_written: false, precomputed: false, temporal: 0..0 });
                 }
                 super::retire_batches(&mut batches[..count]);
             }
@@ -761,7 +855,7 @@ mod tests {
             let batch = super::ReconBatch {
                 range: 0..1,
                 rows: Mutex::new(super::BatchRows {
-                    rows: vec![super::ScheduledRow { row: super::ReconRow::default(), surface: None, surface_written: false, temporal: 0..0 }],
+                    rows: vec![super::ScheduledRow { row: super::ReconRow::default(), surface: None, surface_written: false, precomputed: false, temporal: 0..0 }],
                     temporal: Vec::new(),
                 }),
                 bounds: std::sync::OnceLock::new(),
@@ -769,7 +863,7 @@ mod tests {
             let geom = Arc::new(super::TileGeometry { mi_rows: 0..16, mi_cols: 0..16, unit_count: 1, tiles: vec![super::GeometryTile { tile_offset: super::ByteOffset::new(0), mi_rows: 0..16, mi_cols: 0..16 }] });
             let recon = super::ScheduledTileRecon {
                 recon: super::TileRecon {
-                    batches: vec![batch], unit_count: 1, units_per_row: 1, batch_count: 1, frontier_rows: 1, geometry: geom,
+                    batches: vec![batch], unit_count: 1, units_per_row: 1, batches_per_row: 1, batch_count: 1, frontier_rows: 1, geometry: geom,
                     commit: Mutex::new(TileCommit { next: 0, sealed_rows: 0, closed_rows: 0, ordered: Box::default(), workspace: Some(lent), lent: true, block_decoded: super::TileBlockDecodedState::default(), block_decoded_tile: None, decoded_any: false }),
                     info, kernels: splot_recon::KernelSelection::default(), bounds: splot_recon::PlaneRect::new(0, 0, 64, 64)?,
                     workers: Arc::new(super::InterReconScratchPool::new(1)), prepass_block_decoded: super::TileBlockDecodedState::default(),
@@ -779,7 +873,9 @@ mod tests {
                     ref_frame_idx: super::RefIdxBuf::default(), sequence: Arc::new(sequence), core: Arc::new(core), initial_cdfs: None,
                 },
                 filter_count: 0,
-                frontier: Mutex::new(super::ScheduledFrontier { sealed: Some(sealed), sealed_rows: 0, carry: crate::filters::wienerns_lr::recon::StripeCarry::default(), deblock: None, filter: None, next_filter_stripe: 0, spare_filters: Vec::new() }),
+                frontier: Mutex::new(super::ScheduledFrontier { carry: crate::filters::wienerns_lr::recon::StripeCarry::default(), deblock: None, filter: None, next_filter_stripe: 0, spare_filters: Vec::new() }),
+                frontier_rows: Mutex::new(Some(sealed)),
+                frontier_wait: parking_lot::Condvar::new(), sealed_rows: std::sync::atomic::AtomicUsize::new(0), commit_row_end: std::sync::atomic::AtomicUsize::new(0), precompute_row_mask: std::sync::atomic::AtomicU64::new(0),
                 resolve: Mutex::new(super::ScheduledResolve { next: 0, submitted_batches: 0, pending_bounds: super::row_gate::RowReferenceBounds::default(), grids: Vec::new(), states: Vec::new() }),
                 temporal_plan: tc.plan, parse_progress: Arc::new(super::super::ParseProgress::default()), payload: Mutex::new(None),
             };
