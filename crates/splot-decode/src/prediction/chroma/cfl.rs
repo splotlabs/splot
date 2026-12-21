@@ -100,10 +100,10 @@ pred_fns! {
         let Some(models) = models.get_mut(..planes.len()) else { return Err(err("CfL plane count")); };
         let (mut mhccp_layout, mut edges) = (None, CflLumaEdges::default());
         let average_q3 = {
-            let luma_plane = workspace.plane(PlaneId::Y)?;
-            let specialised = if workspace.info().pixel_format() == PixelFormat::Yuv420 { filter } else { RUNTIME_WEIGHTS };
+            let (luma_plane, pf) = (workspace.plane(PlaneId::Y)?, workspace.info().pixel_format());
+            let specialised = if pf == PixelFormat::Yuv420 { filter } else { RUNTIME_WEIGHTS };
             macro_rules! analyse {
-                ($s:expr, $f:literal) => { analyse_cfl_block(backend, workspace, &CflLuma::<_, $f>::new(workspace, $s, filter)?, planes, block, multi, &mut edges, cfl_luma_ac, mhccp_chroma, models, &mut mhccp_layout)? };
+                ($s:expr, $f:literal) => { analyse_cfl_block(backend, workspace, &CflLuma::<_, $f>::from_plane(pf, luma_plane, $s, filter)?, planes, block, multi, &mut edges, cfl_luma_ac, mhccp_chroma, models, &mut mhccp_layout)? };
                 ($s:expr) => { match specialised { 0 => analyse!($s, 0), 1 => analyse!($s, 1), 2 => analyse!($s, 2), _ => analyse!($s, 3) } };
             }
             if let Some(s) = T::u8_slice(luma_plane.samples()) { analyse!(s) }
@@ -647,8 +647,7 @@ impl MhccpLayout {
 
 impl<'a, T> PlaneSamples<'a, T> {
     pred_fns! {
-        fn new[W: ReconSample](workspace: &'a CurrentFrameWorkspace<W>, samples: &'a [T], plane_id: PlaneId) -> Res<Self> => {
-            let plane = workspace.plane(plane_id)?;
+        fn from_plane[W: ReconSample](plane: &'a splot_recon::CurrentFramePlane<W>, samples: &'a [T]) -> Res<Self> => {
             let (size, stride) = (plane.storage_size(), plane.stride_samples().max(1));
             if size.width() == 0 || size.height() == 0 { return Err(err("CfL plane size")); }
             Ok(Self { samples, origin_y: plane.origin_y(), stored_rows: samples.len() / stride, width: size.width(), stride, height: size.height() })
@@ -685,15 +684,16 @@ impl<'a, T: ReconSample> PlaneSamples<'a, T> {
             Ok(())
         };
 
-        fn of(workspace: &'a CurrentFrameWorkspace<T>, plane_id: PlaneId) -> Res<Self> =>
-            Self::new(workspace, workspace.plane(plane_id)?.samples(), plane_id);
+        fn of(workspace: &'a CurrentFrameWorkspace<T>, plane_id: PlaneId) -> Res<Self> => {
+            let plane = workspace.plane(plane_id)?;
+            Self::from_plane(plane, plane.samples())
+        };
     }
 }
 
 impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
     pred_fns! {
-        fn new[T: ReconSample](workspace: &'a CurrentFrameWorkspace<T>, samples: &'a [P], filter: usize) -> Res<Self> => {
-            let pixel_format = workspace.info().pixel_format();
+        fn from_plane[T: ReconSample](pixel_format: PixelFormat, plane: &'a splot_recon::CurrentFramePlane<T>, samples: &'a [P], filter: usize) -> Res<Self> => {
             let (sub_x, sub_y) = (usize::from(pixel_format.subsampling_x()), usize::from(pixel_format.subsampling_y()));
             let weights = match (sub_x, sub_y) {
                 (1, 1) => CFL_FILTERS_420[filter],
@@ -701,7 +701,7 @@ impl<'a, P: CflLaneSample, const F: usize> CflLuma<'a, P, F> {
                 _ => [[0; 3], [0, 8, 0], [0; 3]],
             };
             if F != RUNTIME_WEIGHTS && (sub_x, sub_y, F) != (1, 1, filter) { return Err(err("CfL filter specialisation")); }
-            Ok(Self { plane: PlaneSamples::new(workspace, samples, PlaneId::Y)?, pixel_format, sub_x, sub_y, weights })
+            Ok(Self { plane: PlaneSamples::from_plane(plane, samples)?, pixel_format, sub_x, sub_y, weights })
         };
 
         #[inline]
