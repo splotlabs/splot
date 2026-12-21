@@ -11,8 +11,10 @@
 //! exact squared error of each unit at all four scales. The flags then
 //! follow by RD.
 
+#[cfg(test)]
+use crate::encoder_syntax::apply_loop_filters;
 use crate::encoder_syntax::{
-    GdfBlockMap, GdfFlags, GdfGrid, LrUnit, LrUnitType, apply_loop_filters,
+    GdfBlockMap, GdfFlags, GdfGrid, LrUnit, LrUnitType, RestorationSources, apply_loop_restoration,
     gdf_errors_with_recorder, tile_count,
 };
 use crate::headers::{FrameFilterParams, FrameGdf};
@@ -29,7 +31,7 @@ use crate::error::{Error, Result};
 use crate::frame::SourceFrame;
 use crate::intra_frame::map_tiles;
 use crate::kernels::gdf;
-use crate::rd::{Bits, symbol_cost};
+use crate::rd::{Bits, Lambda, symbol_cost};
 
 /// The 8-bit-equivalent `base_q_idx` from which frames try
 /// `gdf_pic_scale_idx` 2 and 3 first; below the first, 1.
@@ -60,69 +62,84 @@ const HEADER_BITS: u32 = 4;
 impl Search<'_> {
     /// The GDF choice on top of `params` and `syntax`, from the first
     /// `candidates` entries of [`candidates`]; `None` keeps GDF off.
+    /// Reuses precomputed `deblocked` and optional `cdef_ccso` frames to avoid
+    /// re-running earlier filter stages.
     #[inline(never)]
     pub(super) fn gdf(
         &self,
         params: &FrameFilterParams,
         syntax: &FilterSyntax,
         count: usize,
+        deblocked: &DecodedFrame<u16>,
+        cdef_ccso: Option<&DecodedFrame<u16>>,
     ) -> Result<Option<(FrameGdf, Vec<u8>)>> {
+        let bit_depth = u32::from(self.recon.bit_depth().bits());
+        let order = candidates(self.qindex, bit_depth);
+        let chosen = &order[..count.min(order.len())];
+        let Some(&(first_qc, first_scale)) = chosen.first() else {
+            return Ok(None);
+        };
+        let first = self.header(&FrameFilterParams {
+            gdf: Some(FrameGdf {
+                qc_idx: first_qc,
+                scale_idx: first_scale,
+            }),
+            ..*params
+        })?;
+        if has_lossless_segment(&first) {
+            return Ok(None);
+        }
         let lr_on: Vec<(LrUnit, LrUnitType)> = syntax.lr_on.iter().map(|(&u, &t)| (u, t)).collect();
-        let run =
-            |params: &FrameFilterParams, (cdef, ccso): (&[Option<usize>], &[Vec<u8>]), lr_on| {
-                let core = self.header(params)?;
-                apply_loop_filters(
+        let cdef_owned = if let Some(cached) = cdef_ccso {
+            let _ = cached;
+            None
+        } else if params.cdef_strengths.is_empty() && params.ccso.iter().all(|p| !p.ccso_planes) {
+            None
+        } else {
+            let unrestored = FrameFilterParams {
+                lr_luma_unit_size: None,
+                lr_luma_wiener_ns: None,
+                lr_chroma_unit_size: None,
+                lr_chroma_wiener_ns: [None; 2],
+                ..*params
+            };
+            let core = self.header(&unrestored)?;
+            Some(
+                crate::encoder_syntax::apply_loop_filters(
                     self.seq,
                     &core,
                     self.recorder,
                     self.recon,
-                    (cdef, ccso, None),
-                    lr_on,
+                    (&syntax.cdef_indices, &syntax.ccso_blocks, None),
+                    &[],
                 )
-                .map_err(coding("loop filters"))
-            };
-        let blocks = (&syntax.cdef_indices[..], &syntax.ccso_blocks[..]);
-        let deblocked = run(
-            &FrameFilterParams {
-                deblocking: params.deblocking,
-                deblocking_delta_q: params.deblocking_delta_q,
-                deblocking_sub_pu: self.fast_level > 0 && params.deblocking_sub_pu,
-                ..FrameFilterParams::default()
-            },
-            (&[], &[]),
-            &[],
-        )?;
-        let unrestored = FrameFilterParams {
-            lr_luma_unit_size: None,
-            lr_luma_wiener_ns: None,
-            lr_chroma_unit_size: None,
-            lr_chroma_wiener_ns: [None; 2],
-            ..*params
+                .map_err(coding("loop filters"))?,
+            )
         };
-        let cdef = run(&unrestored, blocks, &[])?;
-        let off = run(params, blocks, &lr_on)?;
-        let bit_depth = u32::from(self.recon.bit_depth().bits());
-        let order = candidates(self.qindex, bit_depth);
-        let headers = order[..count.min(order.len())]
-            .iter()
-            .map(|&(qc_idx, scale_idx)| {
-                let gdf = FrameGdf { qc_idx, scale_idx };
-                Ok((
-                    gdf,
-                    self.header(&FrameFilterParams {
-                        gdf: Some(gdf),
-                        ..*params
-                    })?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let Some((_, first)) = headers
-            .first()
-            .filter(|(_, core)| !has_lossless_segment(core))
-        else {
-            return Ok(None);
+        let cdef = cdef_ccso.or(cdef_owned.as_ref()).unwrap_or(deblocked);
+        let off_owned = if lr_on.is_empty() {
+            None
+        } else {
+            let lr_core = self.header(&FrameFilterParams {
+                gdf: None,
+                ..*params
+            })?;
+            Some(
+                apply_loop_restoration(
+                    self.seq,
+                    &lr_core,
+                    self.recorder,
+                    RestorationSources {
+                        deblocked,
+                        filtered: cdef,
+                    },
+                    &lr_on,
+                )
+                .map_err(coding("loop restoration"))?,
+            )
         };
-        let grid = GdfGrid::new(self.seq, first).map_err(coding("gdf grid"))?;
+        let off = off_owned.as_ref().unwrap_or(cdef);
+        let grid = GdfGrid::new(self.seq, &first).map_err(coding("gdf grid"))?;
         let all_on = grid.map_or_else(Vec::new, |grid| vec![1u8; grid.rows * grid.cols]);
         let (source, height) = (self.source, self.recon.coded_luma_size().height());
         let (seq, refs) = (self.seq, self.refs);
@@ -131,47 +148,55 @@ impl Search<'_> {
             refs,
         };
         let mut qc_cores: Vec<(u8, FrameHeaderCore)> = Vec::new();
-        for (gdf, core) in &headers {
-            if qc_cores.iter().all(|(qc, _)| *qc != gdf.qc_idx) {
-                qc_cores.push((gdf.qc_idx, core.clone()));
+        for &(qc_idx, scale_idx) in chosen {
+            if qc_cores.iter().all(|(qc, _)| *qc != qc_idx) {
+                let core = if qc_idx == first_qc {
+                    first.clone()
+                } else {
+                    self.header(&FrameFilterParams {
+                        gdf: Some(FrameGdf { qc_idx, scale_idx }),
+                        ..*params
+                    })?
+                };
+                qc_cores.push((qc_idx, core));
             }
         }
         let shift = 12 - bit_depth;
         let max = self.recon.bit_depth().max_sample();
         let per_qc = map_tiles(self.pool, qc_cores, |(qc, core)| {
-            let (width, errors) = gdf_errors_with_recorder(
-                seq,
-                &core,
-                (&deblocked, &cdef),
-                flags,
-                Some(self.recorder),
-            )
-            .map_err(coding("gdf"))?;
+            let (width, errors) =
+                gdf_errors_with_recorder(seq, &core, (deblocked, cdef), flags, Some(self.recorder))
+                    .map_err(coding("gdf"))?;
             let sums = unit_scale_sums(
                 source,
                 (&core, grid, height),
-                (&off, &errors, width),
+                (off, &errors, width),
                 (shift, max),
             )?;
             Ok((qc, sums))
         })?;
-        let tried = headers
-            .into_iter()
-            .map(|(gdf, core)| {
+        let tried = chosen
+            .iter()
+            .map(|&(qc_idx, scale_idx)| {
+                let gdf = FrameGdf { qc_idx, scale_idx };
                 let sums = per_qc
                     .iter()
-                    .find(|(qc, _)| *qc == gdf.qc_idx)
+                    .find(|(qc, _)| *qc == qc_idx)
                     .map(|(_, sums)| sums)
                     .ok_or(Error::Unsupported {
                         what: "a GDF candidate without errors",
                     })?;
-                let scale = usize::from(gdf.scale_idx) + 1;
+                let scale = usize::from(scale_idx) + 1;
                 let deltas: Vec<i64> = sums
                     .iter()
                     .map(|sum| sum[scale] as i64 - sum[0] as i64)
                     .collect();
                 #[cfg(test)]
                 {
+                    let core = self.header(&FrameFilterParams {
+                        gdf: Some(gdf),
+                        ..*params
+                    })?;
                     let on = apply_loop_filters(
                         seq,
                         &core,
@@ -181,13 +206,13 @@ impl Search<'_> {
                         &lr_on,
                     )
                     .map_err(coding("loop filters"))?;
-                    if unit_deltas(source, (&core, grid, height), (&on, &off))? != deltas {
+                    if unit_deltas(source, (&core, grid, height), (&on, off))? != deltas {
                         return Err(Error::Unsupported {
                             what: "GDF errors that differ from the filter chain",
                         });
                     }
                 }
-                Ok((gdf, core, deltas))
+                Ok((gdf, deltas))
             })
             .collect::<Result<Vec<_>>>()?;
         let start = if grid.is_some() {
@@ -195,16 +220,31 @@ impl Search<'_> {
         } else {
             None
         };
+        let tile_units = if let Some(grid) = grid {
+            let mut tiles = Vec::with_capacity(tile_count(&first));
+            for tile in 0..tile_count(&first) {
+                let map = GdfBlockMap::new(self.seq, &first, tile).map_err(coding("gdf map"))?;
+                let indices: Vec<usize> = map
+                    .units()
+                    .into_iter()
+                    .map(|(row, col)| row * grid.cols + col)
+                    .collect();
+                tiles.push(indices);
+            }
+            tiles
+        } else {
+            Vec::new()
+        };
         let mut row = start
             .as_ref()
             .map_or_else(Vec::new, |cdf| vec![0u16; cdf.len()]);
         let mut best: Option<(i128, FrameGdf, Vec<u8>)> = None;
-        for (gdf, core, deltas) in tried {
+        for (gdf, deltas) in tried {
             #[cfg(test)]
             super::record_trial(self.trial_counts.as_ref(), |c| &c.gdf_candidates);
             let (flags, cost) = match (grid, start.as_deref()) {
-                (Some(grid), Some(start)) => {
-                    self.gdf_flags(&core, grid, &deltas, start, &mut row)?
+                (Some(_), Some(start)) => {
+                    gdf_flags(&tile_units, &deltas, start, &mut row, self.lambda)?
                 }
                 _ => (
                     Vec::new(),
@@ -219,40 +259,37 @@ impl Search<'_> {
         }
         Ok(best.map(|(_, gdf, flags)| (gdf, flags)))
     }
+}
 
-    /// Turns each unit on when its squared-error change `deltas` pays for
-    /// the `use_gdf` rate of the CDF as it adapts in coding order. Returns
-    /// the flags in raster order and their RD cost.
-    fn gdf_flags(
-        &self,
-        core: &FrameHeaderCore,
-        grid: GdfGrid,
-        deltas: &[i64],
-        start: &[u16],
-        row: &mut [u16],
-    ) -> Result<(Vec<u8>, i128)> {
-        let mut flags = vec![0u8; deltas.len()];
-        let mut cost = 0;
-        for tile in 0..tile_count(core) {
-            let map = GdfBlockMap::new(self.seq, core, tile).map_err(coding("gdf map"))?;
-            row.copy_from_slice(start);
-            for (unit_row, unit_col) in map.units() {
-                let index = unit_row * grid.cols + unit_col;
-                let delta = *deltas.get(index).ok_or(Error::Unsupported {
-                    what: "a GDF unit outside the grid",
-                })?;
-                let (off, on) = (
-                    rd(0, symbol_cost(row, 0), self.lambda),
-                    rd(delta, symbol_cost(row, 1), self.lambda),
-                );
-                let take = on < off;
-                adapt_cdf_u16(row, Symbol::new(u8::from(take))).map_err(coding("use_gdf CDF"))?;
-                flags[index] = u8::from(take);
-                cost += on.min(off);
-            }
+/// Turns each unit on when its squared-error change `deltas` pays for
+/// the `use_gdf` rate of the CDF as it adapts in coding order. Returns
+/// the flags in raster order and their RD cost.
+fn gdf_flags(
+    tile_units: &[Vec<usize>],
+    deltas: &[i64],
+    start: &[u16],
+    row: &mut [u16],
+    lambda: Lambda,
+) -> Result<(Vec<u8>, i128)> {
+    let mut flags = vec![0u8; deltas.len()];
+    let mut cost = 0;
+    for indices in tile_units {
+        row.copy_from_slice(start);
+        for &index in indices {
+            let delta = *deltas.get(index).ok_or(Error::Unsupported {
+                what: "a GDF unit outside the grid",
+            })?;
+            let (off, on) = (
+                rd(0, symbol_cost(row, 0), lambda),
+                rd(delta, symbol_cost(row, 1), lambda),
+            );
+            let take = on < off;
+            adapt_cdf_u16(row, Symbol::new(u8::from(take))).map_err(coding("use_gdf CDF"))?;
+            flags[index] = u8::from(take);
+            cost += on.min(off);
         }
-        Ok((flags, cost))
     }
+    Ok((flags, cost))
 }
 
 /// The luma squared error per unit of `grid` in raster order (one unit
