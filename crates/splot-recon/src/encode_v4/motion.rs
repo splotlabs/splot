@@ -92,7 +92,7 @@ pub fn fast_bilinear_sad_v4(
     None
 }
 
-/// 4-block / 2-block ZMM `vpsadbw` HME 8x8 x 4-offset SAD (`zmul = 0`, `cols >= 2`).
+/// 4-block / 2-block ZMM `vpsadbw` HME 8x8 x 4-offset SAD (`zmul = 0`, `cols >= 4`).
 #[inline]
 pub fn sad8x8_x4_v4(
     kernels: KernelSelection,
@@ -104,7 +104,7 @@ pub fn sad8x8_x4_v4(
     out: &mut [[u32; 4]],
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
-    if cols >= 2
+    if cols >= 4
         && !out.is_empty()
         && out.len().is_multiple_of(cols)
         && let Some(v4) = kernels.avx512_v4()
@@ -600,7 +600,7 @@ pub(crate) fn sad8x8_x4_v4_impl(
     out: &mut [u32],
 ) -> bool {
     use core::arch::x86_64::*;
-    if cols < 2 || out.is_empty() || !out.len().is_multiple_of(cols * 4) {
+    if cols < 4 || out.is_empty() || !out.len().is_multiple_of(cols * 4) {
         return false;
     }
     let rows = out.len() / (cols * 4);

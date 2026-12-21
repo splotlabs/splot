@@ -279,7 +279,7 @@ mod tests {
                 .collect();
             let mut out = vec![[0u32; 4]; cols * rows];
             let ran = motion::sad8x8_x4_v4(ks, &src, ss, &refs, rs, cols, &mut out);
-            assert_eq!(ran, expect_v4, "sad8x8_x4 {cols}x{rows}");
+            assert_eq!(ran, expect_v4 && cols >= 4, "sad8x8_x4 {cols}x{rows}");
             if ran {
                 for y in 0..rows {
                     for x in 0..cols {
