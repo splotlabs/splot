@@ -369,7 +369,7 @@ fn offsets_that_snap_to_zero_code_no_delta_q() {
             centred: false,
             frames: [(plan.display_index, costs.clone())].into(),
         });
-        let quant = coder.superblock_quant(&plan, &synthetic_frame(&config, 1));
+        let quant = coder.superblock_quant(&plan, &synthetic_frame(&config, 1), 128);
         let model = crate::tpl::superblock_quant(&costs, grid, (4, 3, 64), (strength, false));
         let snaps_to_zero = model.iter().all(|&(offset, _)| offset.abs() <= 1);
         assert_eq!(quant.is_empty(), snaps_to_zero, "{strength}: {model:?}");
@@ -536,6 +536,34 @@ fn tpl_pyramid_superblock_delta_q_decodes_to_recon_across_threads() {
         assert_eq!(decode(&one.concat()).len(), expected_bytes);
         for threads in [2, 8] {
             assert!(run(threads) == one, "{depth:?} {threads}T mismatch");
+        }
+    }
+}
+
+#[test]
+fn sub_half_step_offsets_snap_lambda_to_zero_under_step_two() {
+    let config = config(192, 64, BitDepth::Eight, 9, 150);
+    let mut coder = IntraFrameCoder::new(&config).unwrap();
+    let plan = crate::gop::plan(1, config.keyint);
+    let grid = (12, 4, 16);
+    let mut costs = vec![(1000, 500); grid.0 * grid.1];
+    for r in 0..4 {
+        for c in 0..4 {
+            costs[r * grid.0 + c] = (1000, 500_000);
+        }
+    }
+    coder.set_block_importance(crate::tpl::BlockImportance {
+        grid,
+        strength: 100,
+        centred: false,
+        frames: [(plan.display_index, costs)].into(),
+    });
+    let quant = coder.superblock_quant(&plan, &synthetic_frame(&config, 1), 128);
+    assert!(!quant.is_empty());
+    for &(offset, lambda_log2) in &quant {
+        assert_eq!(offset % 2, 0);
+        if offset == 0 {
+            assert_eq!(lambda_log2, 0);
         }
     }
 }

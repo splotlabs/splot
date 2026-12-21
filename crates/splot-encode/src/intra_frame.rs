@@ -397,7 +397,7 @@ impl FrameCoder for IntraFrameCoder {
                     &next.ok_or_else(missing)?.0
                 }
             };
-            let quant = self.superblock_quant(plan, source);
+            let quant = self.superblock_quant(plan, source, *qp);
             let mut frame = self.code_frame(state, source, plan, *qp, &quant)?;
             if plan.show_frame || plan.implicit_output {
                 let hash = self.frame_hash_obu(&frame.recon, (plan.mlayer, plan.tlayer))?;
@@ -699,7 +699,12 @@ impl IntraFrameCoder {
     }
 
     /// The `(qindex offset, lambda log2 Q8)` of each superblock of `plan`
-    fn superblock_quant(&self, plan: &GopFrame, source: &SourceFrame) -> Vec<(i16, i16)> {
+    fn superblock_quant(
+        &self,
+        plan: &GopFrame,
+        source: &SourceFrame,
+        qindex: u16,
+    ) -> Vec<(i16, i16)> {
         let resized =
             crate::resize::frame_size_override(source, (self.params.width, self.params.height))
                 .is_some();
@@ -710,35 +715,31 @@ impl IntraFrameCoder {
             return Vec::new();
         }
         let grid = self.superblock_grid(plan, source);
+        let imp = (self.importance.strength, self.importance.centred);
         let mut quant = costs.map_or_else(
             || vec![(0, 0); grid.0 * grid.1],
-            |costs| {
-                tpl::superblock_quant(
-                    costs,
-                    self.importance.grid,
-                    grid,
-                    (self.importance.strength, self.importance.centred),
-                )
-            },
+            |costs| tpl::superblock_quant(costs, self.importance.grid, grid, imp),
         );
         if self.preset.ssim_aq > 0 {
             let size = source.plane_sizes()[0];
-            let ssim = tpl::ssim_lambda_log2(
+            let dims = (size.width(), size.height());
+            let boost = tpl::variance_boost_lambda_log2(
                 &source.planes()[0],
-                (size.width(), size.height()),
+                dims,
                 self.bit_depth,
                 grid,
                 self.preset.ssim_aq,
+                qindex,
             );
-            for (sb_quant, lambda_log2) in quant.iter_mut().zip(ssim) {
+            for (sb_quant, lambda_log2) in quant.iter_mut().zip(boost) {
                 *sb_quant = tpl::quant_of(i32::from(sb_quant.1) + lambda_log2);
             }
         }
-        let half_step = (1 << self.preset.delta_q_res) >> 1;
-        if quant.iter().all(|&(offset, _)| offset.abs() <= half_step) {
-            return Vec::new();
+        if tpl::snap_delta_q_grid(&mut quant, self.preset.delta_q_res) {
+            quant
+        } else {
+            Vec::new()
         }
-        quant
     }
 
     /// The `(columns, rows, luma side)` of the superblocks of `plan` at `source`'s size.
