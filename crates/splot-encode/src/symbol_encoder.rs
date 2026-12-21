@@ -459,11 +459,7 @@ impl SymbolEncoder {
         self.write_trusted_u16_arity::<N>(cdf, symbol)
     }
 
-    #[expect(
-        clippy::inline_always,
-        reason = "hot path of fixed-arity symbol coding"
-    )]
-    #[inline(always)]
+    #[inline]
     fn write_trusted_u16_arity<const N: usize>(
         &mut self,
         cdf: &mut [u16],
@@ -496,8 +492,7 @@ impl SymbolEncoder {
         Ok(())
     }
 
-    #[expect(clippy::inline_always, reason = "hot path of symbol coding")]
-    #[inline(always)]
+    #[inline]
     fn write_trusted_u16_inner(
         &mut self,
         cdf: &mut [u16],
@@ -557,11 +552,7 @@ impl SymbolEncoder {
         Ok(())
     }
 
-    #[expect(
-        clippy::inline_always,
-        reason = "measured: coefficient loops must inline interval commitment"
-    )]
-    #[inline(always)]
+    #[inline]
     fn commit_symbol_interval<T: CdfStorage>(
         &mut self,
         cdf: &[T],
@@ -625,8 +616,7 @@ impl SymbolEncoder {
         self.advance(bits);
     }
 
-    #[expect(clippy::inline_always, reason = "hot path of symbol advance")]
-    #[inline(always)]
+    #[inline]
     fn advance(&mut self, bits: u32) {
         self.low_bits += bits;
         self.coded_bits += u64::from(bits);
@@ -639,8 +629,7 @@ impl SymbolEncoder {
     }
 
     /// Moves the top byte of `low` into `settled`, carrying into the bytes already settled. The interval never leaves `[0, 2^(15 + K))`, so the carry always stops inside `settled`.
-    #[expect(clippy::inline_always, reason = "hot path of byte settlement")]
-    #[inline(always)]
+    #[inline]
     fn settle_byte(&mut self) {
         let shift = self.low_bits - 8;
         let byte = self.low >> shift;
@@ -704,8 +693,7 @@ impl SymbolEncoder {
     }
 
     /// Checks the limits for one more write and reserves its settled bytes, so the write itself cannot fail.
-    #[expect(clippy::inline_always, reason = "hot path of symbol reserve")]
-    #[inline(always)]
+    #[inline]
     fn reserve(&mut self, additional_bits: u64, additional_operations: usize) -> WriteResult<()> {
         if self.config.max_operations == usize::MAX && self.config.max_output_bytes == usize::MAX {
             if self.settled.capacity().saturating_sub(self.settled.len()) < 4 {
