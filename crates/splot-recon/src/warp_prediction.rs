@@ -85,6 +85,14 @@ impl WarpPredictBlockParams {
     const fn bounds(&self) -> [i32; 4] {
         [self.first_x, self.first_y, self.last_x, self.last_y]
     }
+
+    const fn at(&self, block_x: i32, block_y: i32) -> Self {
+        Self {
+            block_x,
+            block_y,
+            ..*self
+        }
+    }
 }
 
 /// Validated affine-warp setup reusable across the 8x8 sections of one block.
@@ -123,11 +131,7 @@ impl<'p> PreparedWarpPrediction<'p> {
         is_compound: bool,
         output: &mut [i32; WARPED_BLOCK_SIZE * WARPED_BLOCK_SIZE],
     ) -> Result<()> {
-        let params = WarpPredictBlockParams {
-            block_x,
-            block_y,
-            ..*self.params
-        };
+        let params = self.params.at(block_x, block_y);
         let round1 = if is_compound {
             INTER_ROUND1_COMPOUND
         } else {
@@ -170,7 +174,7 @@ impl<'p> PreparedWarpPrediction<'p> {
                 let section_h = (height - local_y).min(WARPED_BLOCK_SIZE);
                 for local_x in (0..width).step_by(WARPED_BLOCK_SIZE) {
                     let section_w = (width - local_x).min(WARPED_BLOCK_SIZE);
-                    let params = WarpPredictBlockParams { block_x: (x + local_x) as i32, block_y: (y + local_y) as i32, ..*self.params };
+                    let params = self.params.at((x + local_x) as i32, (y + local_y) as i32);
                     warp_predict_section(backend, simd, reference, &params, &self.shear, INTER_ROUND1_COMPOUND, |row, rounded| {
                         if row < section_h {
                             let dst = &mut output[(local_y + row) * width + local_x..][..section_w];
@@ -210,8 +214,7 @@ impl<'p> PreparedWarpPrediction<'p> {
             .filter(|&span| span <= output.len())
             .ok_or(len_err(height.saturating_mul(stride), output.len()))?;
         let output = &mut output[..span];
-        let max_sample = self.params.bit_depth.max_sample() as i16;
-        splot_core::with_simd!(backend, simd => self.clipped_sections(backend, simd, reference, [x, y, width, height], (output, stride), max_sample))
+        splot_core::with_simd!(backend, simd => self.clipped_sections(backend, simd, reference, [x, y, width, height], (output, stride)))
     }
 
     #[inline(never)]
@@ -220,29 +223,18 @@ impl<'p> PreparedWarpPrediction<'p> {
         backend: SimdBackend,
         simd: S,
         reference: &PlaneSlice<'_, T>,
-        [x, y, width, height]: [usize; 4],
+        block: [usize; 4],
         (output, stride): (&mut [T], usize),
-        max_sample: i16,
     ) -> Result<()> {
+        let [x, y, width, height] = block;
         splot_core::in_scope!(simd, {
-            if self.translation_two_tap_into(
-                simd,
-                reference,
-                [x, y, width, height],
-                output,
-                stride,
-                max_sample,
-            )? {
+            if self.translation_two_tap_into(simd, reference, block, output, stride)? {
                 return Ok(());
             }
             let sections = width.div_ceil(WARPED_BLOCK_SIZE);
             for local_y in (0..height.div_ceil(WARPED_BLOCK_SIZE)).map(|s| s * WARPED_BLOCK_SIZE) {
                 let section_h = (height - local_y).min(WARPED_BLOCK_SIZE);
-                let row = WarpPredictBlockParams {
-                    block_x: x as i32,
-                    block_y: (y + local_y) as i32,
-                    ..*self.params
-                };
+                let row = self.params.at(x as i32, (y + local_y) as i32);
                 let written = match output.get_mut(local_y * stride..) {
                     Some(target) if section_h == WARPED_BLOCK_SIZE => eight_bit::put_row(
                         backend,
@@ -259,41 +251,51 @@ impl<'p> PreparedWarpPrediction<'p> {
                     continue;
                 }
                 for section in (0..sections).filter(|&s| s >= 64 || written >> s & 1 == 0) {
-                    let local_x = section * WARPED_BLOCK_SIZE;
-                    let params = WarpPredictBlockParams {
-                        block_x: (x + local_x) as i32,
-                        ..row
-                    };
-                    let section_w = (width - local_x).min(WARPED_BLOCK_SIZE);
-                    let store = {
-                        #[inline(always)]
-                        |row: usize, rounded: i32x8<S>| {
-                            if row >= section_h {
-                                return Ok(());
-                            }
-                            let start = (local_y + row) * stride + local_x;
-                            let (low, high) = rounded.split();
-                            store_clipped_row(
-                                simd,
-                                &mut output[start..start + section_w],
-                                low.saturating_narrow(high),
-                                max_sample,
-                            );
-                            Ok(())
-                        }
-                    };
-                    warp_predict_section(
-                        backend,
-                        simd,
-                        reference,
-                        &params,
-                        &self.shear,
-                        INTER_ROUND1_NON_COMPOUND,
-                        store,
-                    )?;
+                    let at = [section * WARPED_BLOCK_SIZE, local_y];
+                    self.clipped_section(backend, simd, reference, block, at, (output, stride))?;
                 }
             }
             Ok(())
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clipped_section<S: Simd, T: ReconSample>(
+        &self,
+        backend: SimdBackend,
+        simd: S,
+        reference: &PlaneSlice<'_, T>,
+        [x, y, width, height]: [usize; 4],
+        [local_x, local_y]: [usize; 2],
+        (output, stride): (&mut [T], usize),
+    ) -> Result<()> {
+        let params = self.params.at((x + local_x) as i32, (y + local_y) as i32);
+        let section_w = (width - local_x).min(WARPED_BLOCK_SIZE);
+        let section_h = (height - local_y).min(WARPED_BLOCK_SIZE);
+        let max_sample = self.params.bit_depth.max_sample() as i16;
+        splot_core::in_scope!(simd, {
+            warp_predict_section(
+                backend,
+                simd,
+                reference,
+                &params,
+                &self.shear,
+                INTER_ROUND1_NON_COMPOUND,
+                |row, rounded| {
+                    if row < section_h {
+                        let start = (local_y + row) * stride + local_x;
+                        let (low, high) = rounded.split();
+                        store_clipped_row(
+                            simd,
+                            &mut output[start..start + section_w],
+                            low.saturating_narrow(high),
+                            max_sample,
+                        );
+                    }
+                    Ok(())
+                },
+            )
         })
     }
 
@@ -305,8 +307,8 @@ impl<'p> PreparedWarpPrediction<'p> {
         [x, y, width, height]: [usize; 4],
         output: &mut [T],
         stride: usize,
-        max_sample: i16,
     ) -> Result<bool> {
+        let max_sample = self.params.bit_depth.max_sample() as i16;
         if self.params.warp_params[2..]
             .iter()
             .zip(&IDENTITY_WARP_PARAMS[2..])
@@ -316,11 +318,7 @@ impl<'p> PreparedWarpPrediction<'p> {
         {
             return Ok(false);
         }
-        let projected = project_section_center(&WarpPredictBlockParams {
-            block_x: x as i32,
-            block_y: y as i32,
-            ..*self.params
-        })?;
+        let projected = project_section_center(&self.params.at(x as i32, y as i32))?;
         let (Some(high), Some(vertical_high)) =
             (two_tap_phase(projected.sx4), two_tap_phase(projected.sy4))
         else {

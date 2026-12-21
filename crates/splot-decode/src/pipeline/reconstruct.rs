@@ -278,6 +278,11 @@ def_fns! {
             }
             return add_residual_if_nonzero(be, ws, &mut scratch.residual, block, tg);
         }
+        reconstruct_dc_block_fallback(be, ws, scratch, block, tg, ibp_dc, av)
+    };
+
+    #[cold] #[inline(never)]
+    fn reconstruct_dc_block_fallback[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, scratch: &mut GeneralIntraReconScratch<T>, block: CoeffBlock<'_>, tg: BlockTarget, ibp_dc: bool, av: IntraEdgeAvailability) -> Res => {
         let mut edges = sr::CurrentFrameIntraEdges::default();
         let (left, above) = load_edges(ws, tg, av, &mut edges)?;
         let dc_edges = IntraDcEdges::new(left, above);
