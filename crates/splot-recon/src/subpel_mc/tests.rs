@@ -383,6 +383,10 @@ fn compound_and_validation_match_oracle() {
             bw + 5,
         );
         let pred0_n: Vec<i16> = pred0.iter().map(|&pv| pv as i16).collect();
+        let pred0_10_n: Vec<i16> = pred0
+            .iter()
+            .map(|&pv| (pv - COMPOUND_BIAS_10BIT) as i16)
+            .collect();
         for (px, py, sx, stx, sty) in [
             (0, 0, 2, 1024, 1024),
             (5, 13, 2, 1024, 1024),
@@ -399,6 +403,19 @@ fn compound_and_validation_match_oracle() {
                 ..p4
             };
             let pred1 = reference_subpel_compound(&s16, 48, 24, &prm);
+            let mut c10_n = vec![0i16; bw * bh];
+            comp_into(be, &v16, &prm, None, &mut c10_n, bw).unwrap();
+            assert!(
+                c10_n
+                    .iter()
+                    .zip(&pred1)
+                    .all(|(&n, &w)| i32::from(n) == w - COMPOUND_BIAS_10BIT)
+            );
+            let p8_bad = SubpelPredictParams {
+                bit_depth: BitDepth::Eight,
+                ..prm
+            };
+            assert!(comp_into(be, &v16, &p8_bad, None, &mut c10_n, bw).is_err());
             let p8 = SubpelPredictParams {
                 bit_depth: BitDepth::Eight,
                 ..prm
@@ -409,18 +426,24 @@ fn compound_and_validation_match_oracle() {
                     blend_compound_average_weighted(&pred0, &pred1, BitDepth::Ten, wt).unwrap();
                 let want8 =
                     blend_compound_average_weighted(&pred0, &pred1_8, BitDepth::Eight, wt).unwrap();
-                let (mut o16, mut o8a, mut o8n) = (
+                let (mut o16, mut o16_n, mut o8a, mut o8n) = (
+                    vec![u16::MAX; st * bh + 2],
                     vec![u16::MAX; st * bh + 2],
                     vec![u8::MAX; st * bh],
                     vec![u8::MAX; st * bh],
                 );
                 avg_into(be, &v16, &prm, &pred0, wt, None, &mut o16, st).unwrap();
+                avg_into(be, &v16, &prm, &pred0_10_n, wt, None, &mut o16_n, st).unwrap();
                 avg_into(be, &v8, &p8, &pred0, wt, None, &mut o8a, st).unwrap();
                 avg_into(be, &v8, &p8, &pred0_n, wt, None, &mut o8n, st).unwrap();
                 for row in 0..bh {
                     assert_eq!(
                         &o16[row * st..row * st + bw],
                         &want[row * bw..(row + 1) * bw]
+                    );
+                    assert_eq!(
+                        &o16_n[row * st..row * st + bw],
+                        &o16[row * st..row * st + bw]
                     );
                     assert!(
                         o16[row * st + bw..(row + 1) * st]

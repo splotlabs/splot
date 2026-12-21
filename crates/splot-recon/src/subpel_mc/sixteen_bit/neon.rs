@@ -15,7 +15,7 @@ use super::super::eight_bit::neon::{Reads, Sums, neon_tap_sums, reads, slide, su
 use super::super::rows::{self, Average, Out, Prep, Put};
 use crate::PlaneSlice;
 use core::arch::aarch64::*;
-use fearless_simd::{Neon, SimdBase, SimdFrom, i16x8, i32x4, i32x8, u16x8};
+use fearless_simd::{Neon, SimdBase, SimdFrom, SimdNarrow, SimdWiden, i16x8, i32x4, i32x8, u16x8};
 
 type ProgramPlane<'a, 'b> = ([&'b [u16]; 2], &'a mut [u16], usize);
 
@@ -98,9 +98,12 @@ fearless_simd::kernel! {
         match sink {
             Sink::PutWide { output, stride, max } => shapes(t, block, &mut Put::new(output, *stride), *max),
             Sink::Prep { output, stride } => shapes(t, block, &mut Prep::new(output, *stride), 0),
+            Sink::PrepNarrow { output, stride } => shapes(t, block, &mut Prep::new(output, *stride), 0),
             Sink::AverageWide { pred0, forward, output, stride, max } =>
                 shapes(t, block, &mut Average::new(pred0, w, *forward, output, *stride), *max),
-            Sink::Put { .. } | Sink::Average { .. } | Sink::PrepNarrow { .. } | Sink::AverageNarrow { .. } => {}
+            Sink::AverageWideNarrow { pred0, forward, output, stride, max } =>
+                shapes(t, block, &mut Average::new(pred0, w, *forward, output, *stride), *max),
+            Sink::Put { .. } | Sink::Average { .. } | Sink::AverageNarrow { .. } => {}
         }
     }
 }
@@ -587,6 +590,51 @@ impl WordOut for Prep<'_, i32> {
             store(lo.first_chunk_mut(), low);
             store(hi.first_chunk_mut(), high);
         }
+    }
+}
+
+impl WordOut for Prep<'_, i16> {
+    #[inline(always)]
+    fn sums(t: Neon, a: &mut [i16], b: Option<&mut [i16]>, (low, high): Sums) {
+        let bias = i32x4::splat(t, super::super::COMPOUND_BIAS_10BIT);
+        let values = (i32x4::simd_from(t, low) - bias).narrow(i32x4::simd_from(t, high) - bias);
+        if let Some(b) = b {
+            super::super::rows::store_pair(a, b, values.to_array());
+        } else if let Some(slot) = a.first_chunk_mut::<8>() {
+            values.store_array(slot);
+        }
+    }
+}
+
+impl WordOut for Average<'_, i16, u16> {
+    #[inline(always)]
+    fn first(t: Neon, (a, _): &(&[i16], &mut [u16]), b: Option<&(&[i16], &mut [u16])>) -> Sums {
+        let bias = i32x4::splat(t, super::super::COMPOUND_BIAS_10BIT);
+        let half = |l: Option<&[i16; 4]>| {
+            let (lo, _) = l
+                .map_or(i16x8::splat(t, 0), |l| {
+                    i16x8::load_array(t, [l[0], l[1], l[2], l[3], 0, 0, 0, 0])
+                })
+                .widen();
+            (lo + bias).into()
+        };
+        if let Some((b, _)) = b {
+            return (half(a.first_chunk()), half(b.first_chunk()));
+        }
+        a.first_chunk::<8>()
+            .map_or((bias.into(), bias.into()), |c| {
+                let (lo, hi) = i16x8::load_array_ref(t, c).widen();
+                ((lo + bias).into(), (hi + bias).into())
+            })
+    }
+    #[inline(always)]
+    fn words(
+        t: Neon,
+        (_, a): (&[i16], &mut [u16]),
+        b: Option<(&[i16], &mut [u16])>,
+        v: uint16x8_t,
+    ) {
+        store_u16(t, a, b.map(|(_, b)| b), v);
     }
 }
 

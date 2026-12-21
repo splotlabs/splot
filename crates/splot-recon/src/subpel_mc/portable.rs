@@ -236,8 +236,13 @@ fn run_raw<S: Simd>(simd: S, block: &RawBlock<'_>, sink: &mut Sink<'_>, stage: &
             (None, Some(taps)) => vertical(simd, block, taps, sink),
             (Some(h_taps), Some(v_taps)) => {
                 let rows = block.h + v_taps.span() - 1;
+                let bias = if matches!(block.source, Src::U16(_)) {
+                    super::COMPOUND_BIAS_10BIT
+                } else {
+                    0
+                };
                 stage_rows(simd, block, h_taps, rows, stage);
-                filter_stage(simd, block.w, block.h, v_taps, stage, sink);
+                filter_stage(simd, block.w, block.h, v_taps, bias, stage, sink);
             }
         }
     });
@@ -391,6 +396,11 @@ fn scaled_with<S: Simd>(
             }
         }
         let round1 = sink.inter_round1();
+        let bias = if matches!(ref_samples, Src::U16(_)) {
+            super::COMPOUND_BIAS_10BIT
+        } else {
+            0
+        };
         for r in 0..h {
             let p = scaled_position(start_y & ((1 << SCALE_SUBPEL_BITS) - 1), step_y, r);
             let taps = &v_taps[((p >> 6) & SUBPEL_MASK) as usize];
@@ -405,6 +415,7 @@ fn scaled_with<S: Simd>(
                     r,
                     col,
                     round(sums, 1 << (round1 - 1), round1),
+                    bias,
                 );
             }
         }
@@ -551,12 +562,23 @@ fn copy<S: Simd>(simd: S, block: &RawBlock<'_>, sink: &mut Sink<'_>) {
         }
         return;
     }
-    let shift = if sink.is_put() { 0 } else { 4 };
+    let (shift, bias) = if sink.is_put() {
+        (0, 0)
+    } else {
+        (
+            4,
+            if matches!(block.source, Src::U16(_)) {
+                super::COMPOUND_BIAS_10BIT
+            } else {
+                0
+            },
+        )
+    };
     for row in 0..h {
         let row_start = block.start(row);
         for col in (0..w).step_by(8) {
             let (low, high) = block.source.lanes(simd, row_start + col).widen();
-            emit(simd, sink, w, row, col, (low << shift, high << shift));
+            emit(simd, sink, w, row, col, (low << shift, high << shift), bias);
         }
     }
 }
@@ -565,6 +587,11 @@ fn horizontal<S: Simd>(simd: S, block: &RawBlock<'_>, taps: &Taps, sink: &mut Si
     let pairs = taps.count.clamp(1, 4);
     let weights = weights(simd, taps);
     let put = sink.is_put();
+    let bias = if matches!(block.source, Src::U16(_)) {
+        super::COMPOUND_BIAS_10BIT
+    } else {
+        0
+    };
     for row in 0..block.h {
         let row_start = block.start(row);
         let mut a = block.source.lanes(simd, row_start);
@@ -578,7 +605,7 @@ fn horizontal<S: Simd>(simd: S, block: &RawBlock<'_>, taps: &Taps, sink: &mut Si
             } else {
                 intermediate
             };
-            emit(simd, sink, block.w, row, col, values);
+            emit(simd, sink, block.w, row, col, values, bias);
         }
     }
 }
@@ -615,6 +642,11 @@ fn vertical<S: Simd>(simd: S, block: &RawBlock<'_>, taps: &Taps, sink: &mut Sink
     let pairs = taps.count.clamp(1, 4);
     let weights = weights(simd, taps);
     let round_cfg = if sink.is_put() { (64, 7) } else { (4, 3) };
+    let bias = if matches!(block.source, Src::U16(_)) {
+        super::COMPOUND_BIAS_10BIT
+    } else {
+        0
+    };
     for col in (0..block.w).step_by(8) {
         vertical_strip(
             simd,
@@ -623,7 +655,7 @@ fn vertical<S: Simd>(simd: S, block: &RawBlock<'_>, taps: &Taps, sink: &mut Sink
             &weights,
             round_cfg,
             |row| block.source.lanes(simd, block.start(row) + col),
-            |row, values| emit(simd, sink, block.w, row, col, values),
+            |row, values| emit(simd, sink, block.w, row, col, values, bias),
         );
     }
 }
@@ -651,6 +683,7 @@ fn filter_stage<S: Simd>(
     w: usize,
     h: usize,
     taps: &Taps,
+    bias_out: i32,
     stage: &[i16],
     sink: &mut Sink<'_>,
 ) {
@@ -675,7 +708,7 @@ fn filter_stage<S: Simd>(
             &weights,
             (bias, shift),
             |row| load_stage(strip_base + row * 8),
-            |row, values| emit(simd, sink, w, row, col, values),
+            |row, values| emit(simd, sink, w, row, col, values, bias_out),
         );
     }
 }
@@ -695,8 +728,10 @@ fn blend_pair<S: Simd, P: Copy + Into<i32>>(
     at: usize,
     (low, high): (i32x4<S>, i32x4<S>),
     forward: i32,
+    bias: i32,
 ) -> (i32x4<S>, i32x4<S>) {
     let blend = |a: i32x4<S>, b: i32x4<S>| {
+        let a = a + bias;
         if forward == 8 {
             (a + b + 16) >> 5
         } else {
@@ -716,6 +751,7 @@ fn emit<S: Simd>(
     row: usize,
     col: usize,
     (low, high): (i32x4<S>, i32x4<S>),
+    bias: i32,
 ) {
     let (count, at) = ((w - col).min(8), row * w + col);
     let clip = |a: i32x4<S>, b: i32x4<S>, m: i32| {
@@ -747,7 +783,13 @@ fn emit<S: Simd>(
         ),
         Sink::Prep { output, stride } => store(output, row * *stride + col, count, pair()),
         Sink::PrepNarrow { output, stride } => {
-            store(output, row * *stride + col, count, pair().map(|v| v as i16));
+            let b = i32x4::splat(simd, bias);
+            store(
+                output,
+                row * *stride + col,
+                count,
+                (low - b).narrow(high - b).to_array(),
+            );
         }
         Sink::AverageNarrow {
             pred0,
@@ -757,7 +799,7 @@ fn emit<S: Simd>(
         } => put_u8(
             output,
             *stride,
-            blend_pair(simd, pred0, at, (low, high), *forward),
+            blend_pair(simd, pred0, at, (low, high), *forward, 0),
         ),
         Sink::Average {
             pred0,
@@ -767,7 +809,7 @@ fn emit<S: Simd>(
         } => put_u8(
             output,
             *stride,
-            blend_pair(simd, pred0, at, (low, high), *forward),
+            blend_pair(simd, pred0, at, (low, high), *forward, 0),
         ),
         Sink::AverageWide {
             pred0,
@@ -776,7 +818,29 @@ fn emit<S: Simd>(
             stride,
             max,
         } => {
-            let (a, b) = blend_pair(simd, pred0, at, (low, high), *forward);
+            let (a, b) = blend_pair(simd, pred0, at, (low, high), *forward, 0);
+            store_wide(
+                output,
+                row * *stride + col,
+                count,
+                clip(a, b, i32::from(*max)),
+            );
+        }
+        Sink::AverageWideNarrow {
+            pred0,
+            forward,
+            output,
+            stride,
+            max,
+        } => {
+            let (a, b) = blend_pair(
+                simd,
+                pred0,
+                at,
+                (low, high),
+                *forward,
+                super::COMPOUND_BIAS_10BIT,
+            );
             store_wide(
                 output,
                 row * *stride + col,
