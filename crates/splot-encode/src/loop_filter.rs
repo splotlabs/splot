@@ -1004,6 +1004,9 @@ impl Search<'_> {
         };
         let sub_pu = self.seq.inter.is_some_and(|i| i.enable_df_sub_pu)
             && self.first_pass.frame_type == Some(FrameType::Inter);
+        if self.fast_level >= 3 && self.fast_md >= 2 && self.is_non_ref {
+            return Ok(FrameFilterParams::default());
+        }
         if preset.loop_filter_search == 0 || self.fast_level >= 3 {
             return Ok(FrameFilterParams {
                 deblocking_sub_pu: sub_pu,

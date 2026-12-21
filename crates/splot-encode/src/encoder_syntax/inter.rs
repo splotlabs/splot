@@ -106,6 +106,7 @@ type SettledFrame = (
     Arc<FrameHeaderCore>,
     Option<Arc<CcsoUnitGrid>>,
     Option<Arc<FrameSegmentIdMap>>,
+    Arc<crate::motion_search::MotionRefSlotCache>,
 );
 
 impl EncoderReferences {
@@ -147,7 +148,7 @@ impl EncoderReferences {
             .frames
             .iter()
             .map(|frame| {
-                let (samples, cdfs, motion, core, ccso, segments) = frame.as_ref()?;
+                let (samples, cdfs, motion, core, ccso, segments, cache) = frame.as_ref()?;
                 Some((
                     samples.share(),
                     Arc::clone(cdfs),
@@ -155,6 +156,7 @@ impl EncoderReferences {
                     Arc::clone(core),
                     ccso.clone(),
                     segments.clone(),
+                    Arc::clone(cache),
                 ))
             })
             .collect();
@@ -239,6 +241,7 @@ impl EncoderReferences {
             Arc::new(core.clone()),
             ccso.map(Arc::new),
             segment_ids,
+            Arc::default(),
         ));
         self.buffer.update(index, &update, is_key_or_switch(core));
         self.buffer.note_frame(core.obu_type, true, &update);
@@ -311,6 +314,15 @@ impl EncoderReferences {
             self.settle()?;
         }
         Ok(())
+    }
+
+    pub(crate) fn ref_slot_cache(
+        &self,
+        slot: u32,
+    ) -> Option<Arc<crate::motion_search::MotionRefSlotCache>> {
+        let index = self.buffer.frame_index_for_slot(slot).ok()?;
+        let (_, _, _, _, _, _, cache) = self.frames.get(index)?.as_ref()?;
+        Some(Arc::clone(cache))
     }
 
     /// `RefTLayerId` of `slot` (§ 7.23); `None` outside the slots.
@@ -635,7 +647,7 @@ fn settled_state(
         .zip(metadata.ref_segment_ids.iter_mut())
         .enumerate()
     {
-        if let Some((_, _, _, header, grid, seg_map)) = settled(slot) {
+        if let Some((_, _, _, header, grid, seg_map, _)) = settled(slot) {
             *ccso = Some(Arc::clone(header));
             *blocks = Some(CcsoGridHandle::settled(grid.clone()));
             *seg_ids = seg_map
@@ -932,6 +944,11 @@ impl IntraTileSyntax {
         self.inter
             .as_ref()
             .map_or(0, |inter| inter.tile.num_total_refs())
+    }
+
+    /// Reference slot index for `ref_frame`.
+    pub(crate) fn ref_slot(&self, ref_frame: usize) -> Option<u32> {
+        self.inter.as_ref()?.tile.ref_slot(ref_frame)
     }
 
     /// Bitmask of active references that lie after the current frame; `0` in an intra frame.

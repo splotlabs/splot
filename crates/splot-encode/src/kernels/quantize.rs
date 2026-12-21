@@ -194,6 +194,45 @@ fn check_lengths(coeffs: &[i32], levels: &[i32], dequant: &[i32]) -> Result<(), 
 }
 
 #[cfg(test)]
+pub(super) fn quantize_levels_scalar(
+    quantizer: &Quantizer,
+    coeffs: &[i32],
+    levels: &mut [i32],
+) -> Result<usize, KernelError> {
+    if levels.len() != coeffs.len() {
+        return Err(KernelError::buffer_length(
+            KernelBuffer::Levels,
+            coeffs.len(),
+            levels.len(),
+        ));
+    }
+    let mut nonzero = 0;
+    for (i, (&c, level)) in coeffs.iter().zip(levels.iter_mut()).enumerate() {
+        let step = quantizer.step(i);
+        let a = c.unsigned_abs();
+        let estimate = (u64::from(a) << (3 + step.denom_shift)) / u64::from(step.q2);
+        let mut lo = estimate.min(u64::from(step.max_level)) as u32;
+        while lo < step.max_level && step.recon(lo + 1) <= a {
+            lo += 1;
+        }
+        while lo > 0 && step.recon(lo) > a {
+            lo -= 1;
+        }
+        let r_lo = step.recon(lo);
+        let up = lo < step.max_level
+            && (a - r_lo) * 256 > (256 - quantizer.rounding_q8) * (step.recon(lo + 1) - r_lo);
+        let magnitude = lo + u32::from(up);
+        *level = if c < 0 {
+            -(magnitude as i32)
+        } else {
+            magnitude as i32
+        };
+        nonzero += usize::from(magnitude != 0);
+    }
+    Ok(nonzero)
+}
+
+#[cfg(test)]
 pub(super) fn quantize_scalar(
     quantizer: &Quantizer,
     coeffs: &[i32],
@@ -304,6 +343,23 @@ impl<S: Simd> StepLanes<S> {
     }
 }
 
+pub(super) fn quantize_levels_simd(
+    quantizer: &Quantizer,
+    coeffs: &[i32],
+    levels: &mut [i32],
+) -> Result<usize, KernelError> {
+    if levels.len() != coeffs.len() {
+        return Err(KernelError::buffer_length(
+            KernelBuffer::Levels,
+            coeffs.len(),
+            levels.len(),
+        ));
+    }
+    Ok(
+        dispatch!(Level::baseline(), simd => quantize_kernel::<_, false, false>(simd, quantizer, coeffs, levels, &mut [])).0,
+    )
+}
+
 pub(super) fn quantize_simd(
     quantizer: &Quantizer,
     coeffs: &[i32],
@@ -312,7 +368,7 @@ pub(super) fn quantize_simd(
 ) -> Result<usize, KernelError> {
     check_lengths(coeffs, levels, dequant)?;
     Ok(
-        dispatch!(Level::baseline(), simd => quantize_kernel::<_, false>(simd, quantizer, coeffs, levels, dequant)).0,
+        dispatch!(Level::baseline(), simd => quantize_kernel::<_, false, true>(simd, quantizer, coeffs, levels, dequant)).0,
     )
 }
 
@@ -326,7 +382,7 @@ pub(super) fn quantize_error_simd(
 ) -> Result<(usize, u64), KernelError> {
     check_lengths(coeffs, levels, dequant)?;
     Ok(
-        dispatch!(Level::baseline(), simd => quantize_kernel::<_, true>(simd, quantizer, coeffs, levels, dequant)),
+        dispatch!(Level::baseline(), simd => quantize_kernel::<_, true, true>(simd, quantizer, coeffs, levels, dequant)),
     )
 }
 
@@ -356,7 +412,7 @@ fn add_error<S: Simd>(acc: &mut u64x4<S>, c: i32x8<S>, dq: i32x8<S>) {
 }
 
 #[inline]
-fn quantize_kernel<S: Simd, const ERROR: bool>(
+fn quantize_kernel<S: Simd, const ERROR: bool, const DEQUANT: bool>(
     simd: S,
     quantizer: &Quantizer,
     coeffs: &[i32],
@@ -365,7 +421,11 @@ fn quantize_kernel<S: Simd, const ERROR: bool>(
 ) -> (usize, u64) {
     let (c_chunks, c_tail) = coeffs.as_chunks::<LANES>();
     let (l_chunks, l_tail) = levels.as_chunks_mut::<LANES>();
-    let (d_chunks, d_tail) = dequant.as_chunks_mut::<LANES>();
+    let (d_chunks, d_tail) = if DEQUANT {
+        dequant.as_chunks_mut::<LANES>()
+    } else {
+        (&mut [][..], &mut [][..])
+    };
     let rounding = quantizer.rounding_q8;
     let unweighted = quantizer.weighted.is_none().then(|| {
         (
@@ -379,7 +439,7 @@ fn quantize_kernel<S: Simd, const ERROR: bool>(
     let mut count = 0;
     let zero = i32x8::splat(simd, 0);
     let mut error = u64x4::splat(simd, 0);
-    for (i, ((c, l), d)) in c_chunks.iter().zip(l_chunks).zip(d_chunks).enumerate() {
+    for (i, (c, l)) in c_chunks.iter().zip(l_chunks).enumerate() {
         let steps = match &unweighted {
             Some((first, _)) if i == 0 => first,
             Some((_, rest)) => rest,
@@ -390,23 +450,35 @@ fn quantize_kernel<S: Simd, const ERROR: bool>(
         };
         let c = i32x8::load_array_ref(simd, c);
         if ERROR && c.simd_eq(0).all_true() {
-            (*l, *d) = ([0; LANES], [0; LANES]);
+            *l = [0; LANES];
+            if DEQUANT {
+                d_chunks[i] = [0; LANES];
+            }
             continue;
         }
         if c.unsigned_abs().simd_lt(steps.zero_below).all_true() {
-            (*l, *d) = ([0; LANES], [0; LANES]);
+            *l = [0; LANES];
+            if DEQUANT {
+                d_chunks[i] = [0; LANES];
+            }
             if ERROR {
                 add_error(&mut error, c, zero);
             }
             continue;
         }
-        let (level, dq) = quantize_lanes(quantizer, steps, c);
-        if ERROR {
-            add_error(&mut error, c, dq);
+        if DEQUANT {
+            let (level, dq) = quantize_lanes(quantizer, steps, c);
+            if ERROR {
+                add_error(&mut error, c, dq);
+            }
+            count += level.simd_ne(0).to_bitmask().count_ones() as usize;
+            level.store_slice(l);
+            dq.store_slice(&mut d_chunks[i]);
+        } else {
+            let level = quantize_levels_lanes(quantizer, steps, c);
+            count += level.simd_ne(0).to_bitmask().count_ones() as usize;
+            level.store_slice(l);
         }
-        count += level.simd_ne(0).to_bitmask().count_ones() as usize;
-        level.store_slice(l);
-        dq.store_slice(d);
     }
     let n = c_tail.len();
     if n > 0 {
@@ -421,18 +493,54 @@ fn quantize_kernel<S: Simd, const ERROR: bool>(
         let mut c = [0; LANES];
         c[..n].copy_from_slice(c_tail);
         let c = i32x8::load_array_ref(simd, &c);
-        let (level, dq) = quantize_lanes(quantizer, steps, c);
-        if ERROR {
-            add_error(&mut error, c, dq);
+        if DEQUANT {
+            let (level, dq) = quantize_lanes(quantizer, steps, c);
+            if ERROR {
+                add_error(&mut error, c, dq);
+            }
+            count += level.simd_ne(0).to_bitmask().count_ones() as usize;
+            let (mut l, mut d) = ([0; LANES], [0; LANES]);
+            level.store_slice(&mut l);
+            dq.store_slice(&mut d);
+            l_tail.copy_from_slice(&l[..n]);
+            d_tail.copy_from_slice(&d[..n]);
+        } else {
+            let level = quantize_levels_lanes(quantizer, steps, c);
+            count += level.simd_ne(0).to_bitmask().count_ones() as usize;
+            let mut l = [0; LANES];
+            level.store_slice(&mut l);
+            l_tail.copy_from_slice(&l[..n]);
         }
-        count += level.simd_ne(0).to_bitmask().count_ones() as usize;
-        let (mut l, mut d) = ([0; LANES], [0; LANES]);
-        level.store_slice(&mut l);
-        dq.store_slice(&mut d);
-        l_tail.copy_from_slice(&l[..n]);
-        d_tail.copy_from_slice(&d[..n]);
     }
     (count, error.reduce_sum())
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "hot path of deadzone level-only quantization"
+)]
+#[inline(always)]
+fn quantize_levels_lanes<S: Simd>(
+    quantizer: &Quantizer,
+    steps: &StepLanes<S>,
+    c: i32x8<S>,
+) -> i32x8<S> {
+    let a = c.unsigned_abs();
+    let estimate =
+        u32x8::truncate_from(f32x8::float_from(a) * steps.reciprocal).min(steps.max_level);
+    let candidate = (estimate + 1).min(steps.max_level);
+    let lo = steps
+        .recon(candidate)
+        .simd_le(a)
+        .select(candidate, estimate);
+    let r_lo = steps.recon(lo);
+    let below_max = lo.simd_lt(steps.max_level);
+    let next = (lo + 1).min(steps.max_level);
+    let gap = steps.recon(next) - r_lo;
+    let distance = a.saturating_sub(r_lo).min(gap);
+    let up = below_max & (distance * 256).simd_gt(gap * (256 - quantizer.rounding_q8));
+    let magnitude = (lo + (up.to_vector().bitcast::<u32x8<S>>() & 1)).bitcast::<i32x8<S>>();
+    c.simd_lt(0).select(-magnitude, magnitude)
 }
 
 #[expect(

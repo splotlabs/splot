@@ -195,6 +195,10 @@ pub(crate) trait ResidualCoder {
         false
     }
 
+    fn take_last_eob(&mut self) -> Option<usize> {
+        None
+    }
+
     /// Codes `tx` with `tx.tx_type`, whose row-major prediction is
     /// `prediction`; `syntax` holds the CDF rows its coefficients will use.
     fn code(

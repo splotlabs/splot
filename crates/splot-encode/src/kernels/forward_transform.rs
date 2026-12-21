@@ -357,8 +357,32 @@ impl ForwardTransform2d {
         residual: &[i32],
         coeffs: &mut [i32],
     ) -> Result<(), KernelError> {
-        let mut scratch = [0i32; MAX_DIM * MAX_DIM * 2];
-        self.forward_fast_dct_with_scratch(residual, coeffs, &mut scratch)
+        if !self.dct_dct || (self.coeff_width() <= 8 && self.coeff_height() <= 8) {
+            return forward_simd(self, residual, coeffs);
+        }
+        let len = self.coeff_width() * self.coeff_height();
+        if len <= 256 {
+            let mut scratch = [0i32; 512];
+            self.forward_fast_dct_with_scratch(residual, coeffs, &mut scratch)
+        } else {
+            let mut scratch = [0i32; 2048];
+            self.forward_fast_dct_with_scratch(residual, coeffs, &mut scratch)
+        }
+    }
+
+    pub(crate) fn forward_fast_dct_in(
+        &self,
+        residual: &[i32],
+        coeffs: &mut [i32],
+        scratch: Option<&mut Vec<i32>>,
+    ) -> Result<(), KernelError> {
+        let Some(buf) = scratch else {
+            return self.forward_fast_dct(residual, coeffs);
+        };
+        if buf.len() < coeffs.len() * 2 {
+            buf.resize(coeffs.len() * 2, 0);
+        }
+        self.forward_fast_dct_with_scratch(residual, coeffs, buf)
     }
 
     pub(crate) fn forward_fast_dct_with_scratch(
@@ -1407,7 +1431,7 @@ fn forward_fast_dct_2d<S: Simd>(
     if w <= 16 && h <= 16 {
         forward_fast_dct_2d_with_tmp::<S, 16>(simd, tx, input, tmp, coeffs);
     } else {
-        forward_fast_dct_2d_with_tmp::<S, MAX_DIM>(simd, tx, input, tmp, coeffs);
+        forward_fast_dct_2d_with_tmp::<S, 32>(simd, tx, input, tmp, coeffs);
     }
 }
 

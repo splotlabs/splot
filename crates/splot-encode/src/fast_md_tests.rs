@@ -634,3 +634,94 @@ fn fast_md_wavefront_high_qp_1t_2t_8t_deterministic() {
         }
     }
 }
+
+#[test]
+fn code_luma_multi_candidate_tcq_type_trellis_preserves_winner_last_eob() {
+    let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 3, false);
+    cfg.width = 128;
+    cfg.height = 128;
+    cfg.rate_control = RateControlMode::ConstantQp { qp: 140 };
+    cfg.threads = splot_parallel::ThreadCount::from(1);
+    cfg.preset_overrides.extend([
+        ("mini_gop_size".into(), "1".into()),
+        ("bitrate_mini_gop_size".into(), "1".into()),
+        ("tx_type_depth".into(), "1".into()),
+        ("reduced_tx_set".into(), "0".into()),
+        ("tx_eob_skip".into(), "0".into()),
+        ("tcq_type_trellis".into(), "true".into()),
+        ("tcq".into(), "true".into()),
+        ("rdoq".into(), "false".into()),
+        ("min_block_log2".into(), "4,4,4,6".into()),
+        ("max_block_log2".into(), "6".into()),
+    ]);
+    let frames: Vec<SourceFrame> = (0..3)
+        .map(|pts| {
+            let luma: Vec<u16> = (0..128 * 128)
+                .map(|idx| {
+                    let x = idx % 128;
+                    let y = idx / 128;
+                    let edge = if (x + pts * 5) % 17 < 4 || (y + pts * 3) % 19 < 3 {
+                        210
+                    } else {
+                        50
+                    };
+                    (edge + ((x * 7 + y * 11 + pts * 13) % 35)) as u16
+                })
+                .collect();
+            let chroma = vec![128u16; 64 * 64];
+            SourceFrame::new(&cfg, pts as u64, [luma, chroma.clone(), chroma]).unwrap()
+        })
+        .collect();
+    let (units, recons) = encode_base_layer(&cfg, frames);
+    assert_same_samples(
+        &decode(&units.concat()),
+        &recons.concat(),
+        "code_luma_multi_candidate_tcq_type_trellis",
+    );
+}
+
+#[test]
+fn fast_me_decimated_sad_does_not_zero_skip_screen_odd_row_line() {
+    let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 3, false);
+    cfg.width = 128;
+    cfg.height = 64;
+    cfg.rate_control = RateControlMode::ConstantQp { qp: 144 };
+    cfg.threads = splot_parallel::ThreadCount::from(1);
+    cfg.preset_overrides.extend([
+        ("mini_gop_size".into(), "1".into()),
+        ("bitrate_mini_gop_size".into(), "1".into()),
+        ("palette".into(), "true".into()),
+        ("fsc".into(), "true".into()),
+        ("intrabc".into(), "true".into()),
+        ("min_block_log2".into(), "4,4,4,4".into()),
+        ("max_block_log2".into(), "4".into()),
+    ]);
+    let base_luma = vec![128u16; 128 * 64];
+    let mut line_luma = base_luma.clone();
+    for x in 0..128 {
+        line_luma[17 * 128 + x] = 235;
+    }
+    let chroma = vec![128u16; 64 * 32];
+    let frames = vec![
+        SourceFrame::new(&cfg, 0, [base_luma, chroma.clone(), chroma.clone()]).unwrap(),
+        SourceFrame::new(&cfg, 1, [line_luma, chroma.clone(), chroma]).unwrap(),
+    ];
+    let (units, recons) = encode_base_layer(&cfg, frames);
+    let decoded = decode(&units.concat());
+    assert_same_samples(
+        &decoded,
+        &recons.concat(),
+        "screen_odd_row_line_decimated_sad",
+    );
+    let frame_bytes = 128 * 64 + 2 * 64 * 32;
+    let f0_y = &decoded[..128 * 64];
+    let f1_y = &decoded[frame_bytes..frame_bytes + 128 * 64];
+    let max_row17_diff = (0..128)
+        .map(|x| f1_y[17 * 128 + x].abs_diff(f0_y[17 * 128 + x]))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_row17_diff >= 20,
+        "1px odd-row screen line must not be zero-skipped by decimated mv_sad (diff={max_row17_diff})"
+    );
+}

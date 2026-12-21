@@ -57,12 +57,13 @@ fn scan_eob(scan: &[u16], levels: &[i32]) -> usize {
     if levels.is_empty() {
         return 0;
     }
-    if levels.len() >= 16 && scan[0] == 0 && levels[1..].iter().all(|&l| l == 0) {
+    if (16..=64).contains(&levels.len()) && scan[0] == 0 && levels[1..].iter().all(|&l| l == 0) {
         return usize::from(levels[0] != 0);
     }
-    if levels.len() == scan.len() {
+    if levels.len() == scan.len() && levels.len().is_power_of_two() {
+        let mask = levels.len() - 1;
         for (i, &pos) in scan.iter().enumerate().rev() {
-            if levels.get(usize::from(pos)).copied().unwrap_or(0) != 0 {
+            if levels[usize::from(pos) & mask] != 0 {
                 return i + 1;
             }
         }
@@ -113,7 +114,7 @@ fn code_coeffs_with_eob(
         });
     }
     if levels.is_empty() {
-        write_symbol(symbols, syntax.txb_skip_cdf(tx, eob_u_nonzero)?, 1)?;
+        write_symbol_n::<2>(symbols, syntax.txb_skip_cdf(tx, eob_u_nonzero)?, 1)?;
         return Ok(CodedCoeffs {
             eob: 0,
             cul_level: 0,
@@ -131,14 +132,6 @@ fn code_coeffs_with_eob(
     }
     let scan = coefficient_scan(tx)?;
     let eob = known_eob.unwrap_or_else(|| scan_eob(scan, levels));
-    if eob > 0 {
-        for &pos in &scan[..eob] {
-            let q = levels[usize::from(pos)];
-            if q.unsigned_abs() >= MAX_QUANT_MAGNITUDE {
-                return Err(TileWriterError::LevelOutOfRange(q));
-            }
-        }
-    }
     let mut hidden = false;
     if eob > 0
         && let Some(parity) = syntax.parity_hiding(tx)
@@ -151,7 +144,7 @@ fn code_coeffs_with_eob(
         }
         hidden = true;
     }
-    write_symbol(
+    write_symbol_n::<2>(
         symbols,
         syntax.txb_skip_cdf(tx, eob_u_nonzero)?,
         usize::from(eob == 0),
@@ -179,20 +172,23 @@ fn code_coeffs_with_eob(
     {
         let raw = levels[0];
         let quant = raw.unsigned_abs();
+        if quant >= MAX_QUANT_MAGNITUDE {
+            return Err(TileWriterError::LevelOutOfRange(raw));
+        }
         let max_level = crate::encoder_syntax::visible_max_level(true, plane);
         let level = quant.min(max_level);
         let base_levels = splot_core::coefficient::LF_NUM_BASE_LEVELS;
         let base = level.min(base_levels + 1);
         let base_cdf = syntax.coeff_base_eob_cdf(plane, tx.tx_size, 0, (log2_w, height), true)?;
-        write_symbol(symbols, base_cdf, (base - 1) as usize)?;
+        write_symbol_n::<5>(symbols, base_cdf, (base - 1) as usize)?;
         if base > base_levels && plane == 0 {
             let br_cdf = syntax.coeff_br_cdf_origin(plane)?;
-            write_symbol(symbols, br_cdf, (level - base) as usize)?;
+            write_symbol_n::<4>(symbols, br_cdf, (level - base) as usize)?;
         }
         let negative = u8::from(raw < 0);
         match syntax.sign_cdf_origin(tx)? {
-            Some(cdf) => write_symbol(symbols, cdf, usize::from(negative))?,
-            None => symbols.literal(u32::from(negative), 1)?,
+            Some(cdf) => write_symbol_n::<2>(symbols, cdf, usize::from(negative))?,
+            None => symbols.literal_bit(u32::from(negative))?,
         }
         if quant >= max_level {
             write_golomb(symbols, quant - max_level, 0)?;
@@ -213,9 +209,14 @@ fn code_coeffs_with_eob(
     if tcq {
         grid.set_tcq_state(0);
     }
-    syntax.code_coeff_levels(tx, &mut grid, (levels, width, eob), |row, value| {
-        write_symbol(symbols, row, value)
-    })?;
+    if let Some(bad) = syntax.code_coeff_levels_sink_bounded::<TileWriterError>(
+        tx,
+        &mut grid,
+        (levels, width, eob),
+        symbols,
+    )? {
+        return Err(TileWriterError::LevelOutOfRange(bad));
+    }
 
     let mut cul_level = 0u32;
     let mut dc_category = 0u8;
@@ -227,29 +228,29 @@ fn code_coeffs_with_eob(
         let max_hf = crate::encoder_syntax::visible_max_level(false, plane);
         let min_max_level = max_lf.min(max_hf);
         let check_dir_sign = plane == 0 && !is_2d;
-        for &pos_u16 in scan[..eob].iter().rev() {
+        for &pos_u16 in scan[1..eob].iter().rev() {
             let pos = usize::from(pos_u16);
             let raw = levels[pos];
             if raw == 0 {
                 continue;
             }
-            let (row, col) = (pos >> log2_w, pos & width_mask);
             let quant = raw.unsigned_abs();
-            let negative = u8::from(raw < 0);
-            if pos == 0 && plane == 0 {
-                match syntax.sign_cdf_origin(tx)? {
-                    Some(cdf) => write_symbol(symbols, cdf, usize::from(negative))?,
-                    None => symbols.literal(u32::from(negative), 1)?,
-                }
-            } else if check_dir_sign && (row == 0 || col == 0) {
-                match syntax.sign_cdf(tx, &grid, (row, col))? {
-                    Some(cdf) => write_symbol(symbols, cdf, usize::from(negative))?,
-                    None => symbols.literal(u32::from(negative), 1)?,
+            let negative = usize::from(raw < 0);
+            if check_dir_sign {
+                let (row, col) = (pos >> log2_w, pos & width_mask);
+                if row == 0 || col == 0 {
+                    match syntax.sign_cdf(tx, &grid, (row, col))? {
+                        Some(cdf) => write_symbol_n::<2>(symbols, cdf, negative)?,
+                        None => symbols.literal_bit(negative as u32)?,
+                    }
+                } else {
+                    symbols.literal_bit(negative as u32)?;
                 }
             } else {
-                symbols.literal(u32::from(negative), 1)?;
+                symbols.literal_bit(negative as u32)?;
             }
             if quant >= min_max_level {
+                let (row, col) = (pos >> log2_w, pos & width_mask);
                 let max_level = if grid.is_low_frequency(row, col, plane) {
                     max_lf
                 } else {
@@ -261,8 +262,37 @@ fn code_coeffs_with_eob(
                     hr_level_avg = (x + hr_level_avg) >> 1;
                 }
             }
-            if pos == 0 {
-                dc_category = if raw < 0 { 1 } else { 2 };
+            cul_level = (cul_level + quant).min(4);
+        }
+        let dc_pos = usize::from(scan[0]);
+        let dc_raw = levels[dc_pos];
+        if dc_raw != 0 {
+            let quant = dc_raw.unsigned_abs();
+            let negative = usize::from(dc_raw < 0);
+            if dc_pos == 0 {
+                if plane == 0 {
+                    match syntax.sign_cdf_origin(tx)? {
+                        Some(cdf) => write_symbol_n::<2>(symbols, cdf, negative)?,
+                        None => symbols.literal_bit(negative as u32)?,
+                    }
+                } else {
+                    symbols.literal_bit(negative as u32)?;
+                }
+                dc_category = if dc_raw < 0 { 1 } else { 2 };
+            } else {
+                symbols.literal_bit(negative as u32)?;
+            }
+            if quant >= min_max_level {
+                let (row, col) = (dc_pos >> log2_w, dc_pos & width_mask);
+                let max_level = if grid.is_low_frequency(row, col, plane) {
+                    max_lf
+                } else {
+                    max_hf
+                };
+                if quant >= max_level {
+                    let x = quant - max_level;
+                    write_golomb(symbols, x, hr_level_avg)?;
+                }
             }
             cul_level = (cul_level + quant).min(4);
         }
@@ -286,7 +316,7 @@ fn code_coeffs_with_eob(
         let negative = u8::from(raw < 0);
         if row == 0 || col == 0 {
             match syntax.sign_cdf(tx, &grid, (row, col))? {
-                Some(cdf) => write_symbol(symbols, cdf, usize::from(negative))?,
+                Some(cdf) => write_symbol_n::<2>(symbols, cdf, usize::from(negative))?,
                 None => symbols.literal(u32::from(negative), 1)?,
             }
         } else {
@@ -327,7 +357,7 @@ fn code_fsc_coeffs(
     eob_u_nonzero: bool,
 ) -> Result<CodedCoeffs> {
     if levels.is_empty() {
-        write_symbol(symbols, syntax.txb_skip_cdf(tx, eob_u_nonzero)?, 1)?;
+        write_symbol_n::<2>(symbols, syntax.txb_skip_cdf(tx, eob_u_nonzero)?, 1)?;
         return Ok(CodedCoeffs {
             eob: 0,
             cul_level: 0,
@@ -424,7 +454,7 @@ pub(crate) fn write_eob(
     if eob_pt >= 3 {
         let offset = eob - ((1 << (eob_pt - 2)) + 1);
         let high = eob_pt - 3;
-        write_symbol(symbols, syntax.eob_extra_cdf()?, (offset >> high) & 1)?;
+        write_symbol_n::<2>(symbols, syntax.eob_extra_cdf()?, (offset >> high) & 1)?;
         let low = offset & ((1 << high) - 1);
         symbols.literal(low as u32, high as u32)?;
     }
@@ -462,5 +492,20 @@ pub(crate) fn write_symbol(
 ) -> Result<()> {
     let value = u8::try_from(value).map_err(|_| TileWriterError::Unsupported("symbol value"))?;
     symbols.symbol(cdf, Symbol::new(value))?;
+    Ok(())
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "measured: coefficient loop must inline fixed-arity symbol writes"
+)]
+#[inline(always)]
+pub(crate) fn write_symbol_n<const N: usize>(
+    symbols: &mut impl SymbolSink,
+    cdf: &mut [u16],
+    value: usize,
+) -> Result<()> {
+    let value = u8::try_from(value).map_err(|_| TileWriterError::Unsupported("symbol value"))?;
+    symbols.symbol_n::<N>(cdf, Symbol::new(value))?;
     Ok(())
 }
