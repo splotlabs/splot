@@ -21,7 +21,13 @@ fn rounded_average_simd<S: Simd>(simd: S, a: &[u16], b: &[u16], dst: &mut [u16])
         use core::arch::aarch64::*;
         use fearless_simd::SimdInto;
         fearless_simd::kernel!(
-            fn neon_rounded_average(t: Neon, a: &[u16], b: &[u16], dst: &mut [u16], n: usize) -> () {
+            fn neon_rounded_average(
+                t: Neon,
+                a: &[u16],
+                b: &[u16],
+                dst: &mut [u16],
+                n: usize,
+            ) -> () {
                 let mut x = 0;
                 while x + 8 <= n {
                     let av: uint16x8_t = u16x8::from_slice(t, &a[x..x + 8]).into();
@@ -80,9 +86,8 @@ fn fast_bilinear_predict_simd<S: Simd>(
         && pred_stride >= width + usize::from(xf != 0)
         && dst.len() >= width * height
         && let Some(t) = simd.level().as_neon()
-        && let Some(pred) = pred.get(
-            ..(height - usize::from(yf == 0)) * pred_stride + width + usize::from(xf != 0),
-        )
+        && let Some(pred) =
+            pred.get(..(height - usize::from(yf == 0)) * pred_stride + width + usize::from(xf != 0))
     {
         use core::arch::aarch64::*;
         use fearless_simd::SimdInto;
@@ -170,8 +175,12 @@ fn fast_bilinear_predict_simd<S: Simd>(
                     }
                 } else {
                     let (ix, iy) = (8 - xf, 8 - yf);
-                    let (w00, w01, w10, w11) =
-                        ((ix * iy) as u16, (xf * iy) as u16, (ix * yf) as u16, (xf * yf) as u16);
+                    let (w00, w01, w10, w11) = (
+                        (ix * iy) as u16,
+                        (xf * iy) as u16,
+                        (ix * yf) as u16,
+                        (xf * yf) as u16,
+                    );
                     for y in 0..height {
                         let p0 = &pred[y * pred_stride..];
                         let p1 = &pred[(y + 1) * pred_stride..];
@@ -184,7 +193,11 @@ fn fast_bilinear_predict_simd<S: Simd>(
                             let d: uint16x8_t = u16x8::from_slice(t, &p1[x + 1..x + 9]).into();
                             let s0 = vmlal_n_u16(
                                 vmlal_n_u16(
-                                    vmlal_n_u16(vmull_n_u16(vget_low_u16(a), w00), vget_low_u16(b), w01),
+                                    vmlal_n_u16(
+                                        vmull_n_u16(vget_low_u16(a), w00),
+                                        vget_low_u16(b),
+                                        w01,
+                                    ),
                                     vget_low_u16(c),
                                     w10,
                                 ),
@@ -193,7 +206,11 @@ fn fast_bilinear_predict_simd<S: Simd>(
                             );
                             let s1 = vmlal_n_u16(
                                 vmlal_n_u16(
-                                    vmlal_n_u16(vmull_n_u16(vget_high_u16(a), w00), vget_high_u16(b), w01),
+                                    vmlal_n_u16(
+                                        vmull_n_u16(vget_high_u16(a), w00),
+                                        vget_high_u16(b),
+                                        w01,
+                                    ),
                                     vget_high_u16(c),
                                     w10,
                                 ),
@@ -201,7 +218,8 @@ fn fast_bilinear_predict_simd<S: Simd>(
                                 w11,
                             );
                             let v: u16x8<_> =
-                                vcombine_u16(vrshrn_n_u32::<6>(s0), vrshrn_n_u32::<6>(s1)).simd_into(t);
+                                vcombine_u16(vrshrn_n_u32::<6>(s0), vrshrn_n_u32::<6>(s1))
+                                    .simd_into(t);
                             v.store_slice(&mut out[x..x + 8]);
                             x += 8;
                         }
@@ -355,7 +373,9 @@ fn fast_bilinear_sad_simd<S: Simd>(
         && let last_y = ((height - 1) / row_step) * row_step
         && let (Some(src), Some(pred)) = (
             src.get(..last_y * src_stride + width),
-            pred.get(..(last_y + usize::from(yf != 0)) * pred_stride + width + usize::from(xf != 0)),
+            pred.get(
+                ..(last_y + usize::from(yf != 0)) * pred_stride + width + usize::from(xf != 0),
+            ),
         )
     {
         use core::arch::aarch64::*;
@@ -455,8 +475,12 @@ fn fast_bilinear_sad_simd<S: Simd>(
                     }
                 } else {
                     let (ix, iy) = (8 - xf, 8 - yf);
-                    let (w00, w01, w10, w11) =
-                        ((ix * iy) as u16, (xf * iy) as u16, (ix * yf) as u16, (xf * yf) as u16);
+                    let (w00, w01, w10, w11) = (
+                        (ix * iy) as u16,
+                        (xf * iy) as u16,
+                        (ix * yf) as u16,
+                        (xf * yf) as u16,
+                    );
                     for y in (0..height).step_by(row_step) {
                         let s = &src[y * src_stride..];
                         let p0 = &pred[y * pred_stride..];
@@ -470,7 +494,11 @@ fn fast_bilinear_sad_simd<S: Simd>(
                             let d: uint16x8_t = u16x8::from_slice(t, &p1[x + 1..x + 9]).into();
                             let s0 = vmlal_n_u16(
                                 vmlal_n_u16(
-                                    vmlal_n_u16(vmull_n_u16(vget_low_u16(a), w00), vget_low_u16(b), w01),
+                                    vmlal_n_u16(
+                                        vmull_n_u16(vget_low_u16(a), w00),
+                                        vget_low_u16(b),
+                                        w01,
+                                    ),
                                     vget_low_u16(c),
                                     w10,
                                 ),
@@ -479,7 +507,11 @@ fn fast_bilinear_sad_simd<S: Simd>(
                             );
                             let s1 = vmlal_n_u16(
                                 vmlal_n_u16(
-                                    vmlal_n_u16(vmull_n_u16(vget_high_u16(a), w00), vget_high_u16(b), w01),
+                                    vmlal_n_u16(
+                                        vmull_n_u16(vget_high_u16(a), w00),
+                                        vget_high_u16(b),
+                                        w01,
+                                    ),
                                     vget_high_u16(c),
                                     w10,
                                 ),

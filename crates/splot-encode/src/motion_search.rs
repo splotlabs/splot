@@ -1062,15 +1062,16 @@ impl MotionSearch {
         } else {
             self.subpel_depth.min(2)
         };
-        let offsets: &[(i32, i32)] = if self.fast_me >= 3 && (leaf_ref || block.2.min(block.3) >= 32) {
-            if vertical_axis {
-                &CARDINAL[..2]
+        let offsets: &[(i32, i32)] =
+            if self.fast_me >= 3 && (leaf_ref || block.2.min(block.3) >= 32) {
+                if vertical_axis {
+                    &CARDINAL[..2]
+                } else {
+                    &CARDINAL[2..]
+                }
             } else {
-                &CARDINAL[2..]
-            }
-        } else {
-            &CARDINAL
-        };
+                &CARDINAL
+            };
         for depth in 0..max_depth {
             let center = mv;
             for &(dr, dc) in offsets {

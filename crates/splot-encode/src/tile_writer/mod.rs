@@ -1581,7 +1581,10 @@ pub(crate) fn snap_prediction(
             if modes.local_warp
                 || matches!(
                     modes.mode,
-                    CompoundMode::NewNear | CompoundMode::NearNew | CompoundMode::NewNew
+                    CompoundMode::NewNear
+                        | CompoundMode::NearNew
+                        | CompoundMode::NewNew
+                        | CompoundMode::JointNew
                 )
             {
                 let bases = syntax.compound_bases(leaf, &modes)?;

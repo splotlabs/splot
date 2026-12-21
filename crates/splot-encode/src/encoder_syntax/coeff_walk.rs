@@ -9,7 +9,7 @@ use splot_core::coefficient::{LF_NUM_BASE_LEVELS, NUM_BASE_LEVELS};
 use splot_core::symbol::Symbol;
 use splot_core::write::WriteError;
 
-use crate::symbol_encoder::SymbolSink;
+use crate::symbol_encoder::{FastCoeffSession, SymbolSink};
 
 use super::{
     CoeffLevels, EncoderSyntaxError, IntraTileSyntax, MAX_QUANT_MAGNITUDE, TransformBlock,
@@ -50,23 +50,15 @@ where
     E: From<EncoderSyntaxError> + From<WriteError>,
     S: SymbolSink,
 {
-    #[expect(
-        clippy::inline_always,
-        reason = "hot path of fixed-arity coefficient walk"
-    )]
-    #[inline(always)]
+    #[inline]
     fn emit<const N: usize>(&mut self, cdf: &mut [u16], value: usize) -> Result<(), E> {
         let value =
             u8::try_from(value).map_err(|_| EncoderSyntaxError::Unsupported("symbol value"))?;
-        self.0.symbol_n::<N>(cdf, Symbol::new(value))?;
+        self.0.symbol_coeff_n::<N>(cdf, Symbol::new(value))?;
         Ok(())
     }
 
-    #[expect(
-        clippy::inline_always,
-        reason = "hot path of fixed-arity zero coefficient walk"
-    )]
-    #[inline(always)]
+    #[inline]
     fn emit_zero<const N: usize>(&mut self, cdf: &mut [u16]) -> Result<(), E> {
         self.0.symbol_zero_n::<N>(cdf)?;
         Ok(())
@@ -77,6 +69,43 @@ where
         let value =
             u8::try_from(value).map_err(|_| EncoderSyntaxError::Unsupported("symbol value"))?;
         self.0.symbol(cdf, Symbol::new(value))?;
+        Ok(())
+    }
+}
+
+struct FastWalk<'a>(FastCoeffSession<'a>);
+
+impl<E> WalkSymbol<E> for FastWalk<'_>
+where
+    E: From<EncoderSyntaxError> + From<WriteError>,
+{
+    #[expect(
+        clippy::inline_always,
+        reason = "hot path of fixed-arity coefficient walk"
+    )]
+    #[inline(always)]
+    fn emit<const N: usize>(&mut self, cdf: &mut [u16], value: usize) -> Result<(), E> {
+        let value =
+            u8::try_from(value).map_err(|_| EncoderSyntaxError::Unsupported("symbol value"))?;
+        self.0.emit_n::<N>(cdf, value)?;
+        Ok(())
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "hot path of fixed-arity zero coefficient walk"
+    )]
+    #[inline(always)]
+    fn emit_zero<const N: usize>(&mut self, cdf: &mut [u16]) -> Result<(), E> {
+        self.0.emit_zero_n::<N>(cdf)?;
+        Ok(())
+    }
+
+    #[inline]
+    fn emit_dyn(&mut self, cdf: &mut [u16], value: usize) -> Result<(), E> {
+        let value =
+            u8::try_from(value).map_err(|_| EncoderSyntaxError::Unsupported("symbol value"))?;
+        self.0.emit_dyn(cdf, value)?;
         Ok(())
     }
 }
@@ -122,6 +151,18 @@ impl IntraTileSyntax {
         (levels, width, eob): (&[i32], usize, usize),
         symbols: &mut impl SymbolSink,
     ) -> Result<Option<i32>, E> {
+        if !self.is_recording_journal()
+            && grid.tcq_state().is_none()
+            && !grid.hidden
+            && let Some(session) = symbols.try_fast_coeff_session()
+        {
+            return self.code_coeff_levels_with::<E, true>(
+                tx,
+                grid,
+                (levels, width, eob),
+                FastWalk(session),
+            );
+        }
         self.code_coeff_levels_with::<E, true>(tx, grid, (levels, width, eob), SinkWalk(symbols))
     }
 
@@ -310,30 +351,35 @@ impl IntraTileSyntax {
                 levels.get(pos).copied().unwrap_or(0)
             };
             let magnitude = raw.unsigned_abs();
-            if CHECK_OOB && magnitude >= MAX_QUANT_MAGNITUDE {
-                return Ok(Some(raw));
-            }
             let cdf_row = if UNRECORDED && is_2d {
                 if plane == 0 {
                     if !is_lf {
-                        let cdf = self.coeff_base_2d_luma_hf_row(
-                            grid.level(),
-                            tx_size_ctx,
-                            row,
-                            col,
-                        )?;
+                        let cdf =
+                            self.coeff_base_2d_luma_hf_row(grid.level(), tx_size_ctx, row, col)?;
                         if magnitude == 0 {
                             walk.emit_zero::<4>(cdf)?;
                             continue;
                         }
+                        if CHECK_OOB && magnitude >= MAX_QUANT_MAGNITUDE {
+                            return Ok(Some(raw));
+                        }
                         cdf
                     } else {
+                        if CHECK_OOB && magnitude >= MAX_QUANT_MAGNITUDE {
+                            return Ok(Some(raw));
+                        }
                         self.coeff_base_2d_luma_row(grid.level(), tx_size_ctx, (row, col, c), true)?
                     }
                 } else {
+                    if CHECK_OOB && magnitude >= MAX_QUANT_MAGNITUDE {
+                        return Ok(Some(raw));
+                    }
                     self.coeff_base_2d_chroma_row(grid.level(), (plane, row, col), is_lf)?
                 }
             } else if UNRECORDED {
+                if CHECK_OOB && magnitude >= MAX_QUANT_MAGNITUDE {
+                    return Ok(Some(raw));
+                }
                 self.coeff_base_cdf_walk_unrecorded(
                     grid,
                     (plane, tx_size_ctx, tx_class),
@@ -341,6 +387,9 @@ impl IntraTileSyntax {
                     is_lf,
                 )?
             } else {
+                if CHECK_OOB && magnitude >= MAX_QUANT_MAGNITUDE {
+                    return Ok(Some(raw));
+                }
                 self.coeff_base_cdf_walk_with_hidden(
                     grid,
                     (plane, tx_size_ctx, tx_class, 0),
