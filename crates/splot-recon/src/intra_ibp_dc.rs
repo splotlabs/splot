@@ -200,7 +200,8 @@ fn ibp_dc_block<S: Simd, P: IntraLaneSample>(
     dispatch_width!(block.size.width(), ibp_dc_rows, simd, block, edges, pred)
 }
 
-#[inline(never)]
+#[expect(clippy::inline_always)]
+#[inline(always)]
 fn ibp_dc_rows<S: Simd, P: IntraLaneSample, const W: usize, const C: usize>(
     simd: S,
     IbpDcBlock {
