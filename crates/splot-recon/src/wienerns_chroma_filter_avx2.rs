@@ -5,12 +5,65 @@
 
 use core::arch::x86_64::*;
 
-use fearless_simd::{Avx2, SimdBase, SimdInto, u8x16, u16x8, u16x16};
+use fearless_simd::{Avx2, Simd, SimdBase, SimdInto, u8x16, u16x8, u16x16};
 
 use super::{
-    WIENER_NS_CHROMA_COEFF_SLOTS, WIENER_NS_CHROMA_COEFFS, WIENER_NS_CHROMA_TAP_RADIUS,
-    WIENER_NS_CONFIG_UV, WIENER_NS_CONFIG_UV_PAIRS, WIENER_NS_PREC_BITS, five_rows,
+    LumaSimdSource, MODE_BLEND_VERTICAL, MODE_PICK_EVEN, WIENER_NS_CHROMA_COEFF_SLOTS,
+    WIENER_NS_CHROMA_COEFFS, WIENER_NS_CHROMA_TAP_RADIUS, WIENER_NS_CONFIG_UV,
+    WIENER_NS_CONFIG_UV_PAIRS, WIENER_NS_PREC_BITS, five_rows,
 };
+
+#[expect(clippy::inline_always, reason = "hot AVX2 luma downsample group")]
+#[inline(always)]
+pub(super) fn downsample_group<S: Simd, T: LumaSimdSource + crate::ReconSample, const MODE: u8>(
+    simd: S,
+    top0: &[T; 16],
+    top1: &[T; 16],
+    bot0: &[T; 16],
+    bot1: &[T; 16],
+) -> Option<u16x16<S>> {
+    let fearless_simd::Level::Avx2(t) = simd.level() else {
+        return None;
+    };
+    let chunk = |r| T::u8_slice(r).and_then(<[u8]>::first_chunk::<16>);
+    let v: u16x16<Avx2> =
+        downsample_u8::<MODE>(t, chunk(top0)?, chunk(top1)?, chunk(bot0)?, chunk(bot1)?)
+            .simd_into(t);
+    Some(u16x16::load_array(simd, v.into()))
+}
+
+fearless_simd::kernel!(
+    #[inline(always)]
+    fn downsample_u8<const MODE: u8>(
+        t: Avx2,
+        top0: &[u8; 16],
+        top1: &[u8; 16],
+        bot0: &[u8; 16],
+        bot1: &[u8; 16],
+    ) -> __m256i {
+        let t256 = _mm256_set_m128i(
+            u8x16::load_array_ref(t, top1).into(),
+            u8x16::load_array_ref(t, top0).into(),
+        );
+        if MODE == MODE_PICK_EVEN {
+            return _mm256_and_si256(t256, _mm256_set1_epi16(0x00ff));
+        }
+        let b256 = _mm256_set_m128i(
+            u8x16::load_array_ref(t, bot1).into(),
+            u8x16::load_array_ref(t, bot0).into(),
+        );
+        if MODE == MODE_BLEND_VERTICAL {
+            let mask = _mm256_set1_epi16(0x00ff);
+            let te = _mm256_and_si256(t256, mask);
+            let be = _mm256_and_si256(b256, mask);
+            return _mm256_srli_epi16::<1>(_mm256_add_epi16(te, be));
+        }
+        let ones = _mm256_set1_epi8(1);
+        let t_sum = _mm256_maddubs_epi16(t256, ones);
+        let b_sum = _mm256_maddubs_epi16(b256, ones);
+        _mm256_srli_epi16::<2>(_mm256_add_epi16(t_sum, b_sum))
+    }
+);
 
 const R: usize = WIENER_NS_CHROMA_TAP_RADIUS;
 const REACH: usize = 16 + 2 * R;
