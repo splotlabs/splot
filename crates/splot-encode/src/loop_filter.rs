@@ -591,7 +591,9 @@ pub(crate) fn finish_frame(
         recorder: &recorder,
         recon: &recon,
         cdef_zeros: vec![Some(0); cdef_rows * cdef_cols],
-        lambda: Lambda::from_qindex(qindex, recon.bit_depth()).map_err(coding("lambda"))?,
+        lambda: Lambda::from_qindex(qindex, recon.bit_depth())
+            .map_err(coding("lambda"))?
+            .with_scale_pct(u16::from(preset.lambda_pct)),
         first_pass: &pass.core,
         start: &pass.start,
         refs,

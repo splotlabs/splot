@@ -44,6 +44,7 @@ use crate::tile_writer::{
     InterMode, InterModes, InterPrediction, KeyFrameTileWriter, LeafChoice, PARTITIONS, Partition,
     PartitionTree, ResidualCoder, SuperblockDecision, TileWriterError, Walk, snap_mv,
 };
+use crate::trace::PartitionOutcome;
 use crate::tx_choice;
 
 /// Intra modes ranked at `fast_md = 1` before angle-delta probing.
@@ -2153,6 +2154,29 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
             distortion,
             rate: sink.bits,
         })
+    }
+
+    fn trace_partition(
+        &mut self,
+        node: PartitionNode,
+        partition: Partition,
+        cost: Option<RdCost>,
+        outcome: PartitionOutcome,
+    ) -> Option<usize> {
+        self.coder
+            .trace
+            .as_mut()?
+            .partition_trial(node, partition, cost, self.lambda, outcome)
+    }
+
+    fn trace_selected(&mut self, trial: usize) {
+        if let Some(trace) = &mut self.coder.trace {
+            trace.select_partition(trial);
+        }
+    }
+
+    fn traces(&self) -> bool {
+        self.coder.trace.is_some()
     }
 }
 

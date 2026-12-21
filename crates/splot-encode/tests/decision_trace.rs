@@ -48,6 +48,7 @@ fn config(width: u32, height: u32, bit_depth: BitDepth) -> Config {
     let mut config = Config::new(width, height);
     config.bit_depth = bit_depth;
     config.preset = Preset::new(9).unwrap();
+    config.preset_overrides = vec![("fast_partition".to_owned(), "0".to_owned())];
     config.rate_control = RateControlMode::ConstantQp { qp: 120 };
     config
 }

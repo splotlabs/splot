@@ -22,7 +22,7 @@ use splot_recon::BitDepth;
 
 /// Values of presets 6 to 10 that keep the tools and searches those rows give
 /// up for speed, so that a test of one tool can start from a fast row.
-const TOOL_ROWS: [(&str, [&str; 5]); 27] = [
+const TOOL_ROWS: [(&str, [&str; 5]); 44] = [
     (
         "min_block_log2",
         ["2,3,3,3", "3", "3", "3,3,4,4", "3,4,4,4"],
@@ -33,6 +33,7 @@ const TOOL_ROWS: [(&str, [&str; 5]); 27] = [
         ["3,2,1,2", "2,2,1,2", "2,2,1,2", "2,2,1,2", "1"],
     ),
     ("hme_depth_floor", ["0"; 5]),
+    ("fast_partition", ["0"; 5]),
     ("intra_gate", ["255"; 5]),
     ("chroma_fast", ["false"; 5]),
     ("estimate_residual", ["false"; 5]),
@@ -40,18 +41,31 @@ const TOOL_ROWS: [(&str, [&str; 5]); 27] = [
         "intra_modes",
         ["6,3,3,2", "5,3,3,2", "4,3,3,2", "3,3,3,2", "2,1,1,1"],
     ),
+    ("mrl_trials", ["2", "0", "0", "0", "0"]),
     ("tcq", ["true,true,false,false"; 5]),
+    ("lambda_pct", ["100"; 5]),
+    ("chroma_lambda_pct", ["100"; 5]),
+    ("tx_type_depth", ["3", "1", "1", "0", "0"]),
+    ("tx_type_model_keep", ["2", "0", "0", "0", "0"]),
+    ("tx_eob_skip", ["0"; 5]),
     (
         "tx_partition_search",
         ["true", "true", "false", "false", "false"],
     ),
+    ("inter_tx_split", ["24", "0", "0", "0", "0"]),
     ("hme_range", ["8"; 5]),
     ("me_range", ["8", "8", "6", "4", "4"]),
     ("hme_ref_prune", ["0"; 5]),
+    ("newmv_ref_margin", ["255", "255", "0", "0", "0"]),
+    ("subpel_depth", ["2", "1", "1", "1", "1"]),
+    ("fast_me", ["0"; 5]),
+    ("compound_candidates", ["3", "2", "1", "1", "1"]),
+    ("drl_bits", ["3", "1", "1", "1", "1"]),
     ("tip", ["1"; 5]),
     ("opfl", ["true"; 5]),
     ("tip_refinemv", ["true"; 5]),
     ("compound_types", ["1", "1", "1", "0", "0"]),
+    ("bawp", ["true", "false", "false", "false", "false"]),
     ("fast_filter_search", ["0"; 5]),
     ("ccso_candidates", ["4", "2", "2", "1", "1"]),
     ("wiener_ns", ["2", "1", "1", "1", "1"]),
@@ -59,13 +73,48 @@ const TOOL_ROWS: [(&str, [&str; 5]); 27] = [
     ("gdf_candidates", ["16", "16", "16", "16", "4"]),
     ("cdef_strengths", ["8"; 5]),
     ("reference_layers", ["255"; 5]),
+    ("tpl_pyramid", ["0"; 5]),
     ("tf_frames", ["4,0,0,0"; 5]),
+    (
+        "mds0_budgets",
+        [
+            "4,2,2/2,1,1/2,1,1/2,1,1",
+            "4,2,2/2,1,1/2,1,1/2,1,1",
+            "4,2,2/2,1,1/2,1,1/2,1,1",
+            "4,2,2/2,1,1/2,1,1/2,1,1",
+            "1,1,1",
+        ],
+    ),
     ("light_leaf", ["255", "255", "255", "255", "2"]),
     ("skip_early_breakout", ["0"; 5]),
+    ("fast_md", ["0"; 5]),
+];
+
+/// [`TOOL_ROWS`] overrides for preset 5 so Pass-1 p5 golden tests stay decoupled
+/// from production `PRESETS[5]` ladder tuning.
+const P5_TOOL_OVERRIDES: [(&str, &str); 13] = [
+    ("min_block_log2", "2"),
+    ("fast_partition", "0"),
+    ("intra_gate", "255"),
+    ("chroma_fast", "false"),
+    ("chroma_lambda_pct", "100"),
+    ("lambda_pct", "100"),
+    ("fast_me", "0"),
+    ("compound_types", "1"),
+    ("cdef_pairs", "0"),
+    ("tpl_pyramid", "0"),
+    ("ssim_aq", "0"),
+    ("light_leaf", "255"),
+    ("fast_md", "0"),
 ];
 
 /// The [`TOOL_ROWS`] overrides of `preset`.
 pub(crate) fn tool_overrides(preset: u8) -> Vec<(String, String)> {
+    if preset == 5 {
+        return P5_TOOL_OVERRIDES
+            .map(|(field, value)| (field.to_owned(), value.to_owned()))
+            .to_vec();
+    }
     let Some(column) = usize::from(preset).checked_sub(6) else {
         return Vec::new();
     };

@@ -1053,6 +1053,7 @@ impl IntraFrameCoder {
         let sb = first.syntax().superblock_size4() * 4;
         let padded = PaddedSource::new(source, self.chroma, mi_cols * 4 + sb, mi_rows * 4 + sb);
         let lambda = Lambda::from_qindex(qindex, self.bit_depth).map_err(coding("lambda"))?;
+        let lambda = lambda.with_scale_pct(u16::from(self.preset.lambda_pct));
         let open_loop = match &core.inter {
             Some(inter) if tools.0.frame_size.is_none() && !self.open_loop.is_empty() => {
                 crate::resize::collect_unscaled_open_loop(
@@ -1402,6 +1403,7 @@ impl IntraFrameCoder {
                 what: "a TIP frame without references",
             })?;
         let lambda = Lambda::from_qindex(qindex, self.bit_depth).map_err(coding("lambda"))?;
+        let lambda = lambda.with_scale_pct(u16::from(self.preset.lambda_pct));
         let cost = |planes: &[Vec<u16>; 3], bytes: usize| {
             let distortion = planes
                 .iter()
