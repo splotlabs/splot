@@ -42,10 +42,12 @@ type MvCacheKey = (
     Option<MotionVector>,
 );
 
+type ModeCacheEntries = HashMap<(usize, usize, usize), Vec<(LeafBlock, CachedLeafModes)>>;
+
 /// Per-superblock mode decision cache for leaf modes and `NEWMV` searches.
 #[derive(Default)]
 pub(crate) struct MdModeCache {
-    entries: HashMap<(usize, usize, usize), CachedLeafModes>,
+    entries: ModeCacheEntries,
     mvs: HashMap<MvCacheKey, MotionVector>,
 }
 
@@ -94,7 +96,11 @@ impl MdModeCache {
 
     pub(crate) fn get(&self, leaf: &LeafBlock) -> Option<&[Option<LeafChoice>]> {
         let key = (leaf.row4(), leaf.col4(), leaf.block_size());
-        self.entries.get(&key).map(CachedLeafModes::as_slice)
+        self.entries.get(&key).and_then(|seen| {
+            seen.iter()
+                .find(|(block, _)| block.same_block(leaf))
+                .map(|(_, cached)| cached.as_slice())
+        })
     }
 
     pub(crate) fn record(
@@ -121,7 +127,11 @@ impl MdModeCache {
         } else if let Some(&alt) = candidates.iter().find(|&&c| c != winner) {
             cached.push(alt);
         }
-        self.entries.insert(key, cached);
+        let seen = self.entries.entry(key).or_default();
+        match seen.iter_mut().find(|(block, _)| block.same_block(leaf)) {
+            Some(entry) => entry.1 = cached,
+            None => seen.push((*leaf, cached)),
+        }
     }
 }
 

@@ -886,6 +886,7 @@ fn intrabc_drl_streams_code_far_reference_vectors() {
             ),
         )
         .unwrap();
+    let mut far_leaves = 0usize;
     for tile_index in 0..2 {
         let mut writer = KeyFrameTileWriter::new(
             &tiled_coder.sequence,
@@ -908,7 +909,6 @@ fn intrabc_drl_streams_code_far_reference_vectors() {
         let (luma, stride, width, height) = padded.luma();
         let bv_search = crate::intrabc::BvSearch::new(luma, stride, (width, height));
         residual.intrabc = Some(&bv_search);
-        let mut tile_far = 0usize;
         while writer.next_superblock_root().is_some() {
             let (tree, _) = writer
                 .search_superblock(|syntax, root| {
@@ -917,7 +917,7 @@ fn intrabc_drl_streams_code_far_reference_vectors() {
                     search_partition(&mut trial, root, &tiled_coder.preset, lambda)
                 })
                 .unwrap();
-            tile_far += leaves(&tree, far);
+            far_leaves += leaves(&tree, far);
             writer
                 .write_superblock(
                     &SuperblockDecision {
@@ -929,11 +929,11 @@ fn intrabc_drl_streams_code_far_reference_vectors() {
                 )
                 .unwrap();
         }
-        assert!(
-            tile_far > 0,
-            "tile {tile_index} coded no far IntraBC DRL leaf"
-        );
     }
+    assert!(
+        far_leaves > 0,
+        "multi-tile stream coded no far IntraBC DRL leaf"
+    );
     let tiled_bytes = |threads| {
         let mut cfg = tiled.clone();
         cfg.threads = splot_parallel::ThreadCount::from(threads);

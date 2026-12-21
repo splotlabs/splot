@@ -2173,6 +2173,8 @@ impl TrialCoder<'_, '_> {
                 if let Some(ibc) = choice.intrabc {
                     if let Some(ref vecs) = vectors
                         && vecs.valid(ibc.bv)
+                        && (!ibc.morph
+                            || (self.syntax.intrabc_morph_coded() && vecs.morph_valid(ibc.bv)))
                     {
                         candidates.push(choice);
                     }

@@ -191,7 +191,7 @@ impl BvSearch {
         prev: &[u32],
         cols: usize,
         (ax, ay): (usize, usize),
-        (max_scan, max_cand): (usize, usize),
+        (max_scan, max_cand, min_score): (usize, usize, u128),
         cost: &impl Fn(i64, i64) -> Option<([i32; 2], u64)>,
         score: &impl Fn([i32; 2], u64) -> u128,
         best: &mut Option<([i32; 2], u64, u128)>,
@@ -213,7 +213,7 @@ impl BvSearch {
             let rd = score(mv, sse);
             if best.is_none_or(|(_, _, best_rd)| rd < best_rd) {
                 *best = Some((mv, sse, rd));
-                if sse == 0 {
+                if rd <= min_score {
                     return true;
                 }
             }
@@ -264,7 +264,7 @@ impl BvSearch {
         valid: impl Fn([i32; 2]) -> bool,
         small: bool,
     ) -> Option<([i32; 2], u64)> {
-        self.search_with_score((luma, stride), (x, y, w, h), &valid, small, |_, sse| {
+        self.search_with_score((luma, stride), (x, y, w, h), &valid, small, 0, |_, sse| {
             u128::from(sse)
         })
     }
@@ -280,9 +280,19 @@ impl BvSearch {
         refs: &[MotionVector],
         lambda: Lambda,
     ) -> Option<([i32; 2], u64)> {
-        self.search_with_score((luma, stride), (x, y, w, h), &valid, small, |mv, sse| {
-            approx_bv_rd(mv, sse, refs, lambda)
-        })
+        let min_score = RdCost {
+            distortion: 0,
+            rate: Bits::whole(4),
+        }
+        .cost(lambda);
+        self.search_with_score(
+            (luma, stride),
+            (x, y, w, h),
+            &valid,
+            small,
+            min_score,
+            |mv, sse| approx_bv_rd(mv, sse, refs, lambda),
+        )
     }
 
     fn search_with_score(
@@ -291,6 +301,7 @@ impl BvSearch {
         (x, y, w, h): (usize, usize, usize, usize),
         valid: &impl Fn([i32; 2]) -> bool,
         small: bool,
+        min_score: u128,
         score: impl Fn([i32; 2], u64) -> u128,
     ) -> Option<([i32; 2], u64)> {
         let cost = |dy: i64, dx: i64| copy_cost((luma, stride), (x, y, w, h), valid, (dy, dx));
@@ -311,7 +322,7 @@ impl BvSearch {
                                 prev4,
                                 self.columns4,
                                 (ax, ay),
-                                (MAX_SCAN, MAX_CANDIDATES),
+                                (MAX_SCAN, MAX_CANDIDATES, min_score),
                                 &cost,
                                 &score,
                                 &mut best,
@@ -329,7 +340,7 @@ impl BvSearch {
                     &self.prev,
                     self.columns,
                     (ax, ay),
-                    (MAX_SCAN, MAX_CANDIDATES),
+                    (MAX_SCAN, MAX_CANDIDATES, min_score),
                     &cost,
                     &score,
                     &mut best,
@@ -337,7 +348,12 @@ impl BvSearch {
             {
                 return best.map(|(mv, sse, _)| (mv, sse));
             }
-            return Some(refine_rd(best.map(|(mv, sse, _)| (mv, sse))?, cost, score));
+            return Some(refine_rd(
+                best.map(|(mv, sse, _)| (mv, sse))?,
+                min_score,
+                cost,
+                score,
+            ));
         }
 
         if x >= self.columns || y >= self.rows {
@@ -350,7 +366,7 @@ impl BvSearch {
                 &self.prev,
                 self.columns,
                 (x, y),
-                (MAX_SCAN, MAX_CANDIDATES),
+                (MAX_SCAN, MAX_CANDIDATES, min_score),
                 &cost,
                 &score,
                 &mut best,
@@ -394,7 +410,7 @@ impl BvSearch {
                     &self.prev,
                     self.columns,
                     (ax, ay),
-                    (SUB_MAX_SCAN, SUB_MAX_CANDIDATES),
+                    (SUB_MAX_SCAN, SUB_MAX_CANDIDATES, min_score),
                     &cost,
                     &score,
                     &mut best,
@@ -408,7 +424,7 @@ impl BvSearch {
                     &self.prev,
                     self.columns,
                     (x, y),
-                    (MAX_SCAN, MAX_CANDIDATES),
+                    (MAX_SCAN, MAX_CANDIDATES, min_score),
                     &cost,
                     &score,
                     &mut best,
@@ -417,7 +433,12 @@ impl BvSearch {
                 return best.map(|(mv, sse, _)| (mv, sse));
             }
         }
-        Some(refine_rd(best.map(|(mv, sse, _)| (mv, sse))?, cost, score))
+        Some(refine_rd(
+            best.map(|(mv, sse, _)| (mv, sse))?,
+            min_score,
+            cost,
+            score,
+        ))
     }
 }
 
@@ -478,13 +499,14 @@ fn copy_cost(
 /// `best` or the lowest-score vector within [`REFINE`] samples of it.
 fn refine_rd(
     mut best: ([i32; 2], u64),
+    min_score: u128,
     cost: impl Fn(i64, i64) -> Option<([i32; 2], u64)>,
     score: impl Fn([i32; 2], u64) -> u128,
 ) -> ([i32; 2], u64) {
-    if best.1 == 0 {
+    let mut best_score = score(best.0, best.1);
+    if best_score <= min_score {
         return best;
     }
-    let mut best_score = score(best.0, best.1);
     let (row, col) = (i64::from(best.0[0] / 8), i64::from(best.0[1] / 8));
     for dy in -REFINE..=REFINE {
         for dx in -REFINE..=REFINE {
@@ -1170,5 +1192,27 @@ mod tests {
         let lambda = Lambda::from_qindex(160, BitDepth::Eight).unwrap();
         let found = search.search_rd((&img, 96), (64, 0, 16, 8), |_| true, false, &refs, lambda);
         assert_eq!(found, Some(([0, -32 * 8], 1)));
+    }
+
+    /// Prefers a lower-rate zero-SSE copy over an earlier zero-SSE copy.
+    #[test]
+    fn search_rd_prefers_lower_rate_among_multiple_zero_sse_copies() {
+        let mut img = vec![0u16; 96 * 32];
+        for r in 0..8 {
+            for c in 0..16 {
+                let v = ((r * 13 + c * 29) % 200 + 20) as u16;
+                img[r * 96 + c] = v;
+                img[r * 96 + 32 + c] = v;
+                img[r * 96 + 64 + c] = v;
+            }
+        }
+        let search = BvSearch::new(&img, 96, (96, 32));
+        let refs = [MotionVector {
+            row: 0,
+            col: -64 * 8,
+        }];
+        let lambda = Lambda::from_qindex(160, BitDepth::Eight).unwrap();
+        let found = search.search_rd((&img, 96), (64, 0, 16, 8), |_| true, false, &refs, lambda);
+        assert_eq!(found, Some(([0, -64 * 8], 0)));
     }
 }
