@@ -89,7 +89,8 @@ impl<S: Simd> TargetTables<S> {
     }
 
     fn folded(&self, halves: [u8x16<S>; 2], refs: u8x16<S>) -> Lanes<S> {
-        let [low, high] = halves.map(|half| half.swizzle_dyn_precise(refs));
+        let low = halves[0].swizzle_dyn_precise(refs);
+        let high = halves[1].swizzle_dyn_precise(refs);
         let widen = |b: u8x16<S>| {
             self.simd
                 .widen_i16x16(self.simd.combine_i16x8(b.bitcast(), b.bitcast()))
@@ -462,7 +463,8 @@ fn chunk_lanes<S: Simd, const TRACKED: bool>(
             decompress(widen_i8(simd, saved_cols)),
         ];
         let projection = [project(motion[0], factor), project(motion[1], factor)];
-        let output_mv = motion.map(|mv| (mv ^ tables.negate) - tables.negate);
+        let sign = tables.negate;
+        let output_mv = [(motion[0] ^ sign) - sign, (motion[1] ^ sign) - sign];
         lanes.ints[OUTPUT_MV][group] = packed(output_mv).into();
         if geometry.track_history {
             (lanes.ints[MV][group], lanes.ints[MV + 1][group]) =
@@ -539,11 +541,10 @@ fn chunk_lanes<S: Simd, const TRACKED: bool>(
                 lanes.ints[END_CELL][group] = end_index.into();
                 let in_band = ended & end_index.bitcast::<u32x16<S>>().simd_lt(track.cells);
                 let reverse = (end[0] & !track.unit_mask).simd_eq(y_track_unit);
-                let unit = position.map(|at| at & !track.unit_mask);
-                let window = (end[0] - unit[0])
+                let window = (end[0] - (position[0] & !track.unit_mask))
                     .bitcast::<u32x16<S>>()
                     .simd_lt(track.unit8)
-                    & (end[1] - unit[1] + track.col_offset8)
+                    & (end[1] - (position[1] & !track.unit_mask) + track.col_offset8)
                         .bitcast::<u32x16<S>>()
                         .simd_lt(track.window8);
                 bits = bits
@@ -558,16 +559,16 @@ fn chunk_lanes<S: Simd, const TRACKED: bool>(
         if TRACKED {
             lanes.bits[group] = bits.into();
             if (bits & OBSERVE).simd_ne(0).to_bitmask() != 0 {
-                let end_factor =
-                    divisor * widen_i8(simd, tables.end_numerator.swizzle_dyn_precise(refs));
+                let numerator = widen_i8(simd, tables.end_numerator.swizzle_dyn_precise(refs));
+                let factor = divisor * numerator;
                 let limited = {
                     #[inline(always)]
                     |mv: Lanes<S>| mv.max(-REFMVS_LIMIT).min(REFMVS_LIMIT)
                 };
-                let source_mv = projection.map(|mv| limited(-mv));
-                let end_mv = motion.map(|mv| limited(project(mv, end_factor)));
+                let source_mv = [limited(-projection[0]), limited(-projection[1])];
+                let end_mv = [project(motion[0], factor), project(motion[1], factor)];
                 lanes.ints[SOURCE_MV][group] = packed(source_mv).into();
-                lanes.ints[END_MV][group] = packed(end_mv).into();
+                lanes.ints[END_MV][group] = packed([limited(end_mv[0]), limited(end_mv[1])]).into();
                 let unit_column = column >> track.unit8.trailing_zeros();
                 let thirds = (unit_column * 0xaaab) >> 17;
                 let phase = unit_column - thirds - (thirds << 1);
@@ -577,9 +578,8 @@ fn chunk_lanes<S: Simd, const TRACKED: bool>(
         }
         walk |= (bits & walk_flags).simd_ne(0).to_bitmask() << (group * LANES);
     }
-    let live = u64::MAX >> (CHUNK - count.max(1));
     lanes.same_cell = all_same;
-    Some(walk & live)
+    Some(walk & (u64::MAX >> (CHUNK - count.max(1))))
 }
 
 #[expect(clippy::inline_always)]

@@ -653,17 +653,21 @@ fn chroma_index_lanes<S: Simd, L: GrainLanes>(
         });
         let (zero, max) = (i32x8::splat(simd, 0), i32x8::splat(simd, max_index));
         let pair_average = |pairs: &[L; 32]| {
-            let (low, high) = L::load32(simd, pairs);
-            let (even, odd) = low.deinterleave(high);
-            (even + odd + 1) >> 1
+            splot_core::in_scope!(simd, {
+                let (low, high) = L::load32(simd, pairs);
+                let (even, odd) = low.deinterleave(high);
+                (even + odd + 1) >> 1
+            })
         };
         let merge = |average: i16x16<S>, orig: &[L; 16]| {
             weights.map_or(average, |(weights, offset)| {
-                let (low, high) = average.interleave(L::load16(simd, orig));
-                let merge = |pairs: i16x16<S>| {
-                    ((pairs.pairwise_dot_product(weights) >> 6) + offset).clamp(zero, max)
-                };
-                merge(low).narrow(merge(high))
+                splot_core::in_scope!(simd, {
+                    let (low, high) = average.interleave(L::load16(simd, orig));
+                    let merge = |pairs: i16x16<S>| {
+                        ((pairs.pairwise_dot_product(weights) >> 6) + offset).clamp(zero, max)
+                    };
+                    merge(low).narrow(merge(high))
+                })
             })
         };
         let len = index.len().min(chroma.len());
@@ -776,15 +780,17 @@ fn add_noise_lanes<S: Simd, L: GrainLanes>(
 ) {
     splot_core::in_scope!(simd, {
         let group = |samples: &[L; 32], scale: &[i16; 32], noise: &[i16; 32]| {
-            let (orig_low, orig_high) = L::load32(simd, samples);
-            let split =
-                |values: &[i16; 32]| simd.split_i16x32(i16x32::load_array_ref(simd, values));
-            let (scale_low, scale_high) = split(scale);
-            let (noise_low, noise_high) = split(noise);
-            (
-                add_noise_vector(simd, orig_low, scale_low, noise_low, params),
-                add_noise_vector(simd, orig_high, scale_high, noise_high, params),
-            )
+            splot_core::in_scope!(simd, {
+                let (orig_low, orig_high) = L::load32(simd, samples);
+                let split =
+                    |values: &[i16; 32]| simd.split_i16x32(i16x32::load_array_ref(simd, values));
+                let (scale_low, scale_high) = split(scale);
+                let (noise_low, noise_high) = split(noise);
+                (
+                    add_noise_vector(simd, orig_low, scale_low, noise_low, params),
+                    add_noise_vector(simd, orig_high, scale_high, noise_high, params),
+                )
+            })
         };
         let len = dst.len().min(src.len()).min(scale.len()).min(noise.len());
         let (dst, src, scale, noise) = (&mut dst[..len], &src[..len], &scale[..len], &noise[..len]);

@@ -358,7 +358,7 @@ fn classify_grid_from_cache<'g>(
     let tables = (offsets_cache, lut);
     let rows_missing = || len_err(row_count, 0);
     splot_core::with_simd!(backend, simd => {
-        let build_row = |buf: &mut [u16], slot: usize, pooled_row: usize| -> Result<()> {
+        let build_row = |buf: &mut [u16], slot: usize, pooled_row: usize| -> Result<()> { splot_core::in_scope!(simd, {
             let planes = buf
                 .get_mut(3 * slot * plane_width..(3 * slot + 3) * plane_width)
                 .ok_or_else(rows_missing)?;
@@ -379,7 +379,7 @@ fn classify_grid_from_cache<'g>(
                 }
             }
             .ok_or_else(rows_missing)
-        };
+        }) };
         build_row(feature_buf, 0, 0)?;
         for (cell_row, (cells, row_sums)) in out_buf
             .chunks_mut(cell_cols)
@@ -672,12 +672,14 @@ fn second_derivative_lanes<S: Simd, T: LumaSimdSource>(
     down: &[T],
 ) -> [u16x16<S>; 3] {
     let load = |row: &[T], start: usize| -> i16x16<S> {
-        row.get(start..)
-            .and_then(<[T]>::first_chunk::<16>)
-            .map_or_else(
-                || i16x16::splat(simd, 0),
-                |lanes| T::widen16(simd, lanes).bitcast(),
-            )
+        splot_core::in_scope!(simd, {
+            row.get(start..)
+                .and_then(<[T]>::first_chunk::<16>)
+                .map_or_else(
+                    || i16x16::splat(simd, 0),
+                    |lanes| T::widen16(simd, lanes).bitcast(),
+                )
+        })
     };
     let center = load(cur, 1);
     let twice_center = center + center;

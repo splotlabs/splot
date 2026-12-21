@@ -586,15 +586,17 @@ fn solve_units<S: Simd>(simd: S, sums: &OptflowSums, distances: [i32; 2]) -> [[[
         let inverse = reciprocal(index);
         let inverse_msb = ((inverse >> 9) + 8) & !unit;
         let divide = |value: i32x8<S>| {
-            let magnitude = value.abs();
-            let reduction = (msb(magnitude) + inverse_msb - (MAX_LS_BITS as i32 - 4)).max(zero);
-            let reduced = (magnitude + ((one << reduction) >> 1)) >> reduction;
-            let shift = top + (10 - MV_REFINE_PREC_BITS as i32) - reduction;
-            let left = (-shift).max(zero).bitcast::<u32x8<S>>();
-            let right = shift.max(zero).min(31).bitcast::<u32x8<S>>();
-            let scaled = (reduced * inverse).bitcast::<u32x8<S>>() << left;
-            let half = (u32x8::splat(simd, 1) << right) >> 1;
-            signed(((scaled + half) >> right).bitcast(), value >> 31) & live
+            splot_core::in_scope!(simd, {
+                let magnitude = value.abs();
+                let reduction = (msb(magnitude) + inverse_msb - (MAX_LS_BITS as i32 - 4)).max(zero);
+                let reduced = (magnitude + ((one << reduction) >> 1)) >> reduction;
+                let shift = top + (10 - MV_REFINE_PREC_BITS as i32) - reduction;
+                let left = (-shift).max(zero).bitcast::<u32x8<S>>();
+                let right = shift.max(zero).min(31).bitcast::<u32x8<S>>();
+                let scaled = (reduced * inverse).bitcast::<u32x8<S>>() << left;
+                let half = (u32x8::splat(simd, 1) << right) >> 1;
+                signed(((scaled + half) >> right).bitcast(), value >> 31) & live
+            })
         };
         let (col, row) = (divide(suv * svw - sv2 * suw), divide(suv * suw - su2 * svw));
         distances.map(|distance| {

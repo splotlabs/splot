@@ -54,11 +54,18 @@ fn widen_u8_64<S: Simd>(simd: S, values: u8x64<S>) -> [i16x16<S>; 4] {
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
+fn flatten_pairs<S: Simd>(pairs: [(i32x8<S>, i32x8<S>); 4]) -> [i32x8<S>; 8] {
+    let [(a, b), (c, d), (e, f), (g, h)] = pairs;
+    [a, b, c, d, e, f, g, h]
+}
+
+#[expect(clippy::inline_always)]
+#[inline(always)]
 fn widen_i16_64<S: Simd>(simd: S, values: &[i16; 64]) -> [i32x8<S>; 8] {
     let parts = values.as_chunks::<16>().0;
-    let p: [(i32x8<S>, i32x8<S>); 4] =
-        core::array::from_fn(|k| i16x16::load_array_ref(simd, &parts[k]).widen());
-    core::array::from_fn(|k| if k % 2 == 0 { p[k / 2].0 } else { p[k / 2].1 })
+    flatten_pairs(core::array::from_fn(|k| {
+        i16x16::load_array_ref(simd, &parts[k]).widen()
+    }))
 }
 
 #[expect(clippy::inline_always)]
@@ -80,56 +87,36 @@ fn clamp_u16_indices_64<S: Simd>(simd: S, indices: [u16x16<S>; 4], shift: u32) -
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
-fn lookup_u16_64<S: Simd>(
+fn lookup_scale_u16_64<S: Simd>(
     simd: S,
     tables: &[u8x64<S>; 4],
+    packed: Option<&PackedScaleLut>,
     indices: [u16x16<S>; 4],
     extra_bits: u8,
 ) -> [i16x16<S>; 4] {
     let shift = u32::from(extra_bits);
     let idx = clamp_u16_indices_64(simd, indices, shift);
-    let s_u8 = lookup_256(simd, tables, idx);
+    let entry = widen_u8_64(simd, lookup_256(simd, tables, idx));
     if extra_bits == 0 {
-        return widen_u8_64(simd, s_u8);
+        return entry;
     }
-    let next_idx = simd.saturating_add_u8x64(idx, u8x64::splat(simd, 1));
-    let n_u8 = lookup_256(simd, tables, next_idx);
-    let s = widen_u8_64(simd, s_u8);
-    let n = widen_u8_64(simd, n_u8);
+    let (start, delta): ([i16x16<S>; 4], [i16x16<S>; 4]) = if let Some(packed) = packed {
+        let s_mask = i16x16::splat(simd, (1 << packed.s_bits) - 1);
+        (
+            core::array::from_fn(|k| (entry[k] & s_mask) + packed.min_s),
+            core::array::from_fn(|k| (entry[k] >> u32::from(packed.s_bits)) + packed.min_d),
+        )
+    } else {
+        let next_idx = simd.saturating_add_u8x64(idx, u8x64::splat(simd, 1));
+        let next = widen_u8_64(simd, lookup_256(simd, tables, next_idx));
+        (entry, core::array::from_fn(|k| next[k] - entry[k]))
+    };
     let mask = i16x16::splat(simd, (1 << shift) - 1);
     let round = i16x16::splat(simd, 1 << (shift - 1));
-    let interp = |i: u16x16<S>, s: i16x16<S>, n: i16x16<S>| {
-        let rem = i.bitcast::<i16x16<S>>() & mask;
-        s + (((n - s) * rem + round) >> shift)
-    };
-    core::array::from_fn(|k| interp(indices[k], s[k], n[k]))
-}
-
-#[expect(clippy::inline_always)]
-#[inline(always)]
-fn lookup_packed_u16_64<S: Simd>(
-    simd: S,
-    tables: &[u8x64<S>; 4],
-    packed: &PackedScaleLut,
-    indices: [u16x16<S>; 4],
-    extra_bits: u8,
-) -> [i16x16<S>; 4] {
-    let shift = u32::from(extra_bits);
-    let idx = clamp_u16_indices_64(simd, indices, shift);
-    let p = widen_u8_64(simd, lookup_256(simd, tables, idx));
-    let s_shift = u32::from(packed.s_bits);
-    let s_mask = i16x16::splat(simd, (1 << s_shift) - 1);
-    let min_s = i16x16::splat(simd, packed.min_s);
-    let min_d = i16x16::splat(simd, packed.min_d);
-    let rem_mask = i16x16::splat(simd, (1 << shift) - 1);
-    let round = i16x16::splat(simd, 1 << (shift - 1));
-    let unpack = |i: u16x16<S>, pk: i16x16<S>| {
-        let s = (pk & s_mask) + min_s;
-        let d = (pk >> s_shift) + min_d;
-        let rem = i.bitcast::<i16x16<S>>() & rem_mask;
-        s + ((d * rem + round) >> shift)
-    };
-    core::array::from_fn(|k| unpack(indices[k], p[k]))
+    core::array::from_fn(|k| {
+        let rem = indices[k].bitcast::<i16x16<S>>() & mask;
+        start[k] + ((delta[k] * rem + round) >> shift)
+    })
 }
 
 #[expect(clippy::inline_always)]
@@ -180,14 +167,12 @@ fn map_row_to_i16<T: Copy + Default, const N: usize>(
         return;
     }
     let (dst, src) = (&mut dst[..len], &src[..len]);
-    for chunk in 0..len / N {
-        let base = chunk * N;
-        let (Some(input), Some(output)) = (
-            src.get(base..).and_then(<[T]>::first_chunk::<N>),
-            dst.get_mut(base..).and_then(<[i16]>::first_chunk_mut::<N>),
-        ) else {
-            break;
-        };
+    for (output, input) in dst
+        .as_chunks_mut::<N>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<N>().0)
+    {
         apply(input, output);
     }
     if !len.is_multiple_of(N) {
@@ -241,14 +226,14 @@ pub(super) fn scale_index_row<S: Simd>(simd: S, scale: &mut [i16], index: &[i16]
                 scale[..len].fill(i16::from(*flat));
             }
             ScaleTable::Bytes { table, packed } => {
-                let tables = load_byte_tables(simd, packed.as_ref().map_or(table, |p| &p.bytes));
+                let packed = packed.as_ref();
+                let tables = load_byte_tables(simd, packed.map_or(table, |p| &p.bytes));
                 map_row_to_i16::<i16, 64>(scale, index, |src, dst| {
-                    let idx = load_clamped(src);
-                    let vals = match packed {
-                        Some(p) => lookup_packed_u16_64(simd, &tables, p, idx, extra_bits),
-                        None => lookup_u16_64(simd, &tables, idx, extra_bits),
-                    };
-                    store_i16_blocks(vals, dst);
+                    splot_core::in_scope!(simd, {
+                        let idx = load_clamped(src);
+                        let vals = lookup_scale_u16_64(simd, &tables, packed, idx, extra_bits);
+                        store_i16_blocks(vals, dst);
+                    })
                 });
             }
             ScaleTable::Wide { .. } => {}
@@ -268,11 +253,13 @@ fn add_flat_noise_lanes<S: Simd, L: GrainLanes>(
 ) {
     let scale = i16x16::splat(simd, i16::from(flat));
     map_row_with_noise::<L, 32>(dst, src, noise, |out, samples, grain| {
-        let (o0, o1) = L::load32(simd, samples);
-        let g = grain.as_chunks::<16>().0;
-        let r0 = add_noise_vector(simd, o0, scale, i16x16::load_array_ref(simd, &g[0]), params);
-        let r1 = add_noise_vector(simd, o1, scale, i16x16::load_array_ref(simd, &g[1]), params);
-        L::store32(r0, r1, out);
+        splot_core::in_scope!(simd, {
+            let (o0, o1) = L::load32(simd, samples);
+            let g = grain.as_chunks::<16>().0;
+            let r0 = add_noise_vector(simd, o0, scale, i16x16::load_array_ref(simd, &g[0]), params);
+            let r1 = add_noise_vector(simd, o1, scale, i16x16::load_array_ref(simd, &g[1]), params);
+            L::store32(r0, r1, out);
+        })
     });
 }
 
@@ -305,24 +292,8 @@ pub(super) fn add_luma_noise_row<S: Simd, T: ReconSample>(
                 if let (Some(dst), Some(src)) = (T::u8_slice_mut(dst), T::u8_slice(src)) {
                     add_luma_noise_u8(simd, dst, src, table, noise, params)
                 } else if let (Some(dst), Some(src)) = (T::u16_slice_mut(dst), T::u16_slice(src)) {
-                    if let Some(packed) = packed.as_ref() {
-                        validate_noise_max::<u16>(params.max)?;
-                        let tables = load_byte_tables(simd, &packed.bytes);
-                        map_row_with_noise::<u16, 64>(dst, src, noise, |out, samples, grain| {
-                            let orig = load_u16_64(simd, samples);
-                            let scale = lookup_packed_u16_64(
-                                simd,
-                                &tables,
-                                packed,
-                                orig,
-                                params.extra_bits,
-                            );
-                            apply_noise_u16_64(simd, orig, scale, grain, out, params);
-                        });
-                        Ok(())
-                    } else {
-                        add_luma_noise_u16(simd, dst, src, table, noise, params)
-                    }
+                    let packed = packed.as_ref();
+                    add_luma_noise_u16(simd, dst, src, table, packed, noise, params)
                 } else {
                     Ok(())
                 }
@@ -360,39 +331,21 @@ fn add_luma_noise_u8<S: Simd>(
         };
         let tables = load_byte_tables(simd, table);
         map_row_with_noise::<u8, 64>(dst, src, noise, |out, samples, grain| {
-            apply_luma_u8_block(simd, out, samples, grain, &tables, params);
+            splot_core::in_scope!(simd, {
+                let samples = u8x64::load_array_ref(simd, samples);
+                let scale = widen_u8_64(simd, lookup_256(simd, &tables, samples));
+                let orig = widen_u8_64(simd, samples);
+                let grain = grain.as_chunks::<16>().0;
+                let sums: [u16x16<S>; 4] = core::array::from_fn(|k| {
+                    let grain = i16x16::load_array_ref(simd, &grain[k]);
+                    add_noise_vector(simd, orig[k], scale[k], grain, params).bitcast()
+                });
+                simd.combine_u8x32(sums[0].narrow(sums[1]), sums[2].narrow(sums[3]))
+                    .store_array(out);
+            })
         });
         Ok(())
     })
-}
-
-#[expect(clippy::inline_always)]
-#[inline(always)]
-fn apply_luma_u8_block<S: Simd>(
-    simd: S,
-    dst: &mut [u8; 64],
-    src: &[u8; 64],
-    noise: &[i16; 64],
-    tables: &[u8x64<S>; 4],
-    params: NoiseParams,
-) {
-    let samples = u8x64::load_array_ref(simd, src);
-    let scale = lookup_256(simd, tables, samples);
-    let orig = widen_u8_64(simd, samples);
-    let scales = widen_u8_64(simd, scale);
-    let noise = noise.as_chunks::<16>().0;
-    let out: [u16x16<S>; 4] = core::array::from_fn(|k| {
-        add_noise_vector(
-            simd,
-            orig[k],
-            scales[k],
-            i16x16::load_array_ref(simd, &noise[k]),
-            params,
-        )
-        .bitcast()
-    });
-    simd.combine_u8x32(out[0].narrow(out[1]), out[2].narrow(out[3]))
-        .store_array(dst);
 }
 
 #[expect(clippy::inline_always)]
@@ -402,16 +355,19 @@ fn add_luma_noise_u16<S: Simd>(
     dst: &mut [u16],
     src: &[u16],
     table: &[u8; 256],
+    packed: Option<&PackedScaleLut>,
     noise: &[i16],
     params: NoiseParams,
 ) -> Result<()> {
     splot_core::in_scope!(simd, {
         validate_noise_max::<u16>(params.max)?;
-        let tables = load_byte_tables(simd, table);
+        let tables = load_byte_tables(simd, packed.map_or(table, |p| &p.bytes));
         map_row_with_noise::<u16, 64>(dst, src, noise, |out, samples, grain| {
-            let orig = load_u16_64(simd, samples);
-            let scale = lookup_u16_64(simd, &tables, orig, params.extra_bits);
-            apply_noise_u16_64(simd, orig, scale, grain, out, params);
+            splot_core::in_scope!(simd, {
+                let orig = load_u16_64(simd, samples);
+                let scale = lookup_scale_u16_64(simd, &tables, packed, orig, params.extra_bits);
+                apply_noise_u16_64(simd, orig, scale, grain, out, params);
+            })
         });
         Ok(())
     })
@@ -445,9 +401,9 @@ fn lookup_i32_64<S: Simd>(simd: S, planes: &[[u8x64<S>; 4]; 4], index: u8x64<S>)
         let ((q0, q1), (q2, q3)) = (simd.split_u8x32(lo), simd.split_u8x32(hi));
         [q0, q1, q2, q3]
     });
-    let p: [(i32x8<S>, i32x8<S>); 4] =
-        core::array::from_fn(|k| zip_i32_16(simd, qs[0][k], qs[1][k], qs[2][k], qs[3][k]));
-    core::array::from_fn(|k| if k % 2 == 0 { p[k / 2].0 } else { p[k / 2].1 })
+    flatten_pairs(core::array::from_fn(|k| {
+        zip_i32_16(simd, qs[0][k], qs[1][k], qs[2][k], qs[3][k])
+    }))
 }
 
 #[expect(clippy::inline_always, clippy::too_many_arguments)]
@@ -506,16 +462,18 @@ fn add_wide_scale_noise_lanes<S: Simd, L: GrainLanes>(
         .flatten();
     let mut base = 0usize;
     map_row_with_noise::<L, 64>(dst, src, noise, |out, samples, grain| {
-        let idx = if base + 64 <= len {
-            let slice = index.and_then(|i| i.get(base..).and_then(<[i16]>::first_chunk::<64>));
-            base += 64;
-            slice
-        } else {
-            tail_idx.as_ref()
-        };
-        apply_wide_scale_block(
-            simd, out, samples, idx, grain, &planes, tail, bit_depth, params,
-        );
+        splot_core::in_scope!(simd, {
+            let idx = if base + 64 <= len {
+                let slice = index.and_then(|i| i.get(base..).and_then(<[i16]>::first_chunk::<64>));
+                base += 64;
+                slice
+            } else {
+                tail_idx.as_ref()
+            };
+            apply_wide_scale_block(
+                simd, out, samples, idx, grain, &planes, tail, bit_depth, params,
+            );
+        })
     });
 }
 
@@ -534,17 +492,10 @@ fn apply_wide_scale_block<S: Simd, L: GrainLanes>(
 ) {
     let halves = src.as_chunks::<32>().0;
     let ((o0, o1), (o2, o3)) = (L::load32(simd, &halves[0]), L::load32(simd, &halves[1]));
-    let orig_pairs = [o0, o1, o2, o3].map(|v| {
+    let orig = flatten_pairs([o0, o1, o2, o3].map(|v| {
         let (a, b) = v.bitcast::<u16x16<S>>().widen();
-        (a.bitcast::<i32x8<S>>(), b.bitcast::<i32x8<S>>())
-    });
-    let orig: [i32x8<S>; 8] = core::array::from_fn(|k| {
-        if k % 2 == 0 {
-            orig_pairs[k / 2].0
-        } else {
-            orig_pairs[k / 2].1
-        }
-    });
+        (a.bitcast(), b.bitcast())
+    }));
     let idx_i32 = index.map_or(orig, |index| widen_i16_64(simd, index));
 
     let shift = u32::from(bit_depth - 8);
@@ -579,18 +530,9 @@ fn apply_wide_scale_block<S: Simd, L: GrainLanes>(
         i32x8::splat(simd, params.max),
         u32::from(params.shift),
     );
-    let p_round = if p_shift == 0 {
-        zero
-    } else {
-        i32x8::splat(simd, 1 << (p_shift - 1))
-    };
+    let p_round = i32x8::splat(simd, (1 << p_shift) >> 1);
     let out_u32: [u32x8<S>; 8] = core::array::from_fn(|k| {
-        let prod = scale[k] * grain[k];
-        let delta = if p_shift == 0 {
-            prod
-        } else {
-            (prod + p_round) >> p_shift
-        };
+        let delta = (scale[k] * grain[k] + p_round) >> p_shift;
         (orig[k] + delta).clamp(min_v, max_v).bitcast()
     });
     let dst = dst.as_chunks_mut::<32>().0;
