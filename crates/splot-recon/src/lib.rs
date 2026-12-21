@@ -145,8 +145,9 @@ mod y4m;
 
 pub use atlas_blend::{AtlasAlphaRow, AtlasSample};
 pub use blend_mask::{
-    blend_diff_weighted_u8_with, blend_diff_weighted_wide_with, blend_mask_strided_u8_with,
-    blend_mask_strided_wide_with, blend_mask_u8_with, blend_mask_wide_with,
+    blend_diff_weighted_i16_with, blend_diff_weighted_u8_with, blend_diff_weighted_wide_with,
+    blend_mask_strided_i16_with, blend_mask_strided_u8_with, blend_mask_strided_wide_with,
+    blend_mask_u8_with, blend_mask_wide_with,
 };
 pub use ccso_filter::{
     CCSO_LUT_LEN, CCSO_OFFSET, CcsoLuma, CcsoProbe, CcsoRowConfig, CcsoSample, CcsoUnitPlanes,
@@ -266,8 +267,8 @@ pub use secondary_transform::{
 /// Re-export of the § 9.4 `Qm_Offset[txSz]` table for decode crates.
 pub use splot_tables::tables::quantizer::QM_OFFSET;
 pub use subpel_mc::{
-    BilinearOverlapCarry, CellPlacement, CompoundCells, CompoundPredictor, HorizontalFilter,
-    InterpolationFilter, REFINEMV_NEIGHBORS, REFINEMV_SEARCH_AREA, SearchPlane,
+    BilinearOverlapCarry, COMPOUND_BIAS_10BIT, CellPlacement, CompoundCells, CompoundPredictor,
+    HorizontalFilter, InterpolationFilter, REFINEMV_NEIGHBORS, REFINEMV_SEARCH_AREA, SearchPlane,
     SubpelPredictParams, UnscaledPut, bilinear_area_with, cells_inside, refinemv_area_sad_with,
     refinemv_search_windows_with, refinemv_window_centre_with, subpel_compound_block_with,
     subpel_compound_cells_with, subpel_predict_bilinear_u8_with,

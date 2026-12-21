@@ -291,7 +291,7 @@ test_fns! {
         let mut cb = comp0([&r0, &r1], rc(0, 0, 8, 8), CompoundBlend::default());
         cb.rect.chroma_luma_x = 16;
         let (mut dir, mut gen_ws) = (ws(17, 15), ws(17, 15));
-        assert!(!crate::test_support::with_auto_backend!(bk => compound_average::predict_translational_direct(bk, &mut CurrentFrameSurface::Frame(&mut dir), &cb, ByteOffset::new(0), &mut sc.compound_predictions[0])).unwrap());
+        assert!(!crate::test_support::with_auto_backend!(bk => compound_average::predict_translational_direct(bk, &mut CurrentFrameSurface::Frame(&mut dir), &cb, ByteOffset::new(0), &mut sc)).unwrap());
         for w in [&mut dir, &mut gen_ws] {
             crate::test_support::with_auto_backend!(bk => predict_compound_into(bk, &mut CurrentFrameSurface::Frame(w), &cb, ByteOffset::new(0), &mut sc)).unwrap();
         }
