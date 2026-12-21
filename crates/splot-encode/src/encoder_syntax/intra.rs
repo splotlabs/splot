@@ -272,12 +272,18 @@ impl IntraTools {
     }
 }
 
-/// The luma modes of every § 5.20.5.5 mode index under one neighbour context:
+#[derive(Default)]
+struct YModeSlot {
+    key: Option<(bool, [IntraJointMode; 2], usize, usize)>,
+    entries: Vec<(IntraMode, i8, usize, IntraJointMode)>,
+}
+
+/// The luma modes of every § 5.20.5.5 mode index under recent neighbour contexts:
 /// `(top-left, neighbour joint modes, n4w, n4h)`.
 #[derive(Default)]
 pub(super) struct YModeTable {
-    key: Option<(bool, [IntraJointMode; 2], usize, usize)>,
-    entries: Vec<(IntraMode, i8, usize, IntraJointMode)>,
+    slots: [YModeSlot; 8],
+    clock: usize,
 }
 
 /// One leaf planned for prediction and reconstruction.
@@ -918,6 +924,26 @@ impl IntraTileSyntax {
         coded: &TransformBlock,
         levels: &[i32],
     ) -> Result<()> {
+        self.reconstruct_as_inner(index, coded, levels, None)
+    }
+
+    pub(crate) fn reconstruct_as_with_eob(
+        &mut self,
+        index: usize,
+        coded: &TransformBlock,
+        levels: &[i32],
+        eob: usize,
+    ) -> Result<()> {
+        self.reconstruct_as_inner(index, coded, levels, Some(eob))
+    }
+
+    fn reconstruct_as_inner(
+        &mut self,
+        index: usize,
+        coded: &TransformBlock,
+        levels: &[i32],
+        known_eob: Option<usize>,
+    ) -> Result<()> {
         let tx = self.unit(index)?;
         let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
         let (width, height) = (1usize << log2_w.min(5), 1usize << log2_h.min(5));
@@ -934,10 +960,13 @@ impl IntraTileSyntax {
         if levels.is_empty() {
             self.reconstruct_with(index, &ZERO_LEVELS[..width * height], 0, &coded)?;
         } else {
-            let eob = coefficient_scan(&coded)?
-                .iter()
-                .rposition(|&pos| levels[usize::from(pos)] != 0)
-                .map_or(0, |last| last + 1);
+            let eob = match known_eob {
+                Some(eob) => eob,
+                None => coefficient_scan(&coded)?
+                    .iter()
+                    .rposition(|&pos| levels[usize::from(pos)] != 0)
+                    .map_or(0, |last| last + 1),
+            };
             let quant = self.decoder_quant(&coded, levels)?;
             self.reconstruct_with(index, &quant, eob, &coded)?;
         }
@@ -1263,8 +1292,13 @@ impl IntraTileSyntax {
         let neighbours = self.intra_neighbours(leaf).joint_modes();
         let key = (top_left, neighbours, n4w, n4h);
         let table = &mut self.y_mode_table;
-        if table.key != Some(key) {
-            table.entries.clear();
+        let idx = if let Some(hit) = table.slots.iter().position(|s| s.key == Some(key)) {
+            hit
+        } else {
+            let slot = table.clock & 7;
+            table.clock = table.clock.wrapping_add(1);
+            let entry = &mut table.slots[slot];
+            entry.entries.clear();
             for index in (0..).map_while(|value| ModeIndex::try_new(value).ok()) {
                 let decoded = if top_left {
                     reconstruct_y_mode_top_left(index)
@@ -1272,7 +1306,7 @@ impl IntraTileSyntax {
                     reconstruct_y_mode_with_neighbours(index, neighbours, n4w, n4h)
                 };
                 if let Ok(decoded) = decoded {
-                    table.entries.push((
+                    entry.entries.push((
                         decoded.y_mode,
                         decoded.angle_delta_y,
                         index.value(),
@@ -1280,9 +1314,10 @@ impl IntraTileSyntax {
                     ));
                 }
             }
-            table.key = Some(key);
-        }
-        table
+            entry.key = Some(key);
+            slot
+        };
+        table.slots[idx]
             .entries
             .iter()
             .find(|&&(y_mode, delta, ..)| y_mode == modes.y_mode && delta == modes.angle_delta)

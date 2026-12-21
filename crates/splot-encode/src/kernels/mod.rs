@@ -760,6 +760,18 @@ define_encoder_kernels! {
         coeffs: &mut [i32],
     ) -> Result<(), KernelError> => (forward_transform::forward_scalar, forward_transform::forward_simd);
 
+    /// Quantizes `coeffs` into `levels` without computing dequantized values.
+    /// Returns the number of non-zero levels.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::BufferLength`] if `coeffs` and `levels` differ in
+    /// length.
+    fn quantize_levels(
+        quantizer: &Quantizer,
+        coeffs: &[i32],
+        levels: &mut [i32],
+    ) -> Result<usize, KernelError> => (quantize::quantize_levels_scalar, quantize::quantize_levels_simd);
+
     /// Quantizes `coeffs` into `levels` and writes the exact § 7.14.4
     /// reconstruction of each level into `dequant`. Index 0 uses the DC
     /// quantizer and every other index the AC quantizer. Returns the number of

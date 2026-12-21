@@ -29,6 +29,7 @@ pub(crate) struct FastZeroCache {
     chroma_sse_thresh: u64,
     luma_lambda_q16: u64,
     chroma_lambda_q16: u64,
+    last_eob: Option<usize>,
 }
 
 impl Default for FastZeroCache {
@@ -49,6 +50,7 @@ impl Default for FastZeroCache {
             chroma_sse_thresh: 0,
             luma_lambda_q16: 0,
             chroma_lambda_q16: 0,
+            last_eob: None,
         }
     }
 }
@@ -107,6 +109,24 @@ impl FastZeroCache {
 
     pub(crate) const fn clear_pending(&mut self) {
         self.pending_luma_satd = None;
+    }
+
+    pub(crate) const fn clear_last_eob(&mut self) {
+        self.last_eob = None;
+    }
+
+    pub(crate) const fn set_last_eob(&mut self, eob: Option<usize>) {
+        self.last_eob = eob;
+    }
+
+    pub(crate) const fn take_last_eob(&mut self) -> Option<usize> {
+        let eob = self.last_eob;
+        self.last_eob = None;
+        eob
+    }
+
+    pub(crate) const fn is_screen(&self) -> bool {
+        self.screen
     }
 
     pub(crate) const fn rounding_q8(&self, inter: bool, qindex: u32) -> u32 {
@@ -230,18 +250,20 @@ impl FastZeroCache {
         let area = (w * h) as u64;
         if tx.plane > 0 {
             let sad = u64::from(kernels().sad(source, stride, prediction, pred_stride, dims));
-            if sad <= ((zero_thresh << half_sum) >> 3) {
+            if self.screen {
+                return sad == 0;
+            }
+            if sad <= ((zero_thresh << half_sum) >> 2) {
                 return true;
             }
-            if qindex >= 96 && !self.screen && sad <= ((zero_thresh << half_sum) >> 2) {
-                let max_sse = ((zero_thresh << half_sum) >> 2).saturating_mul(3);
+            if qindex >= 96 && sad <= ((zero_thresh << half_sum) >> 1) {
+                let max_sse = ((zero_thresh << half_sum) >> 1).saturating_mul(3);
                 if kernels().sse(source, stride, prediction, pred_stride, dims) <= max_sse {
                     return true;
                 }
             }
             let sse_thresh = self.chroma_sse_thresh;
             return sse_thresh > 0
-                && !self.screen
                 && sad.saturating_mul(sad) <= sse_thresh.saturating_mul(area)
                 && kernels().sse(source, stride, prediction, pred_stride, dims) <= sse_thresh;
         }
@@ -250,18 +272,26 @@ impl FastZeroCache {
             && self.pending_rect == (tx.x, tx.y, w, h)
         {
             self.pending_luma_satd = None;
-            if satd <= luma_thresh {
+            if (!self.screen && satd <= luma_thresh) || satd == 0 {
                 return true;
             }
         }
         let sad = u64::from(kernels().sad(source, stride, prediction, pred_stride, dims));
+        if self.screen {
+            return sad == 0;
+        }
         if sad <= luma_thresh {
             return true;
         }
-        if qindex >= 96 && !self.screen {
+        if qindex >= 96 {
             let luma_thresh_2x = luma_thresh << 1;
             if sad <= luma_thresh_2x {
                 let max_sse = luma_thresh_2x.saturating_mul(3);
+                if kernels().sse(source, stride, prediction, pred_stride, dims) <= max_sse {
+                    return true;
+                }
+            } else if qindex >= 144 && log2_w + log2_h >= 9 && sad <= (zero_thresh << half_sum) {
+                let max_sse = zero_thresh.saturating_mul(zero_thresh) << 3;
                 if kernels().sse(source, stride, prediction, pred_stride, dims) <= max_sse {
                     return true;
                 }
@@ -269,21 +299,22 @@ impl FastZeroCache {
         }
         let sse_thresh = self.luma_sse_thresh;
         sse_thresh > 0
-            && !self.screen
             && sad.saturating_mul(sad) <= sse_thresh.saturating_mul(area)
             && kernels().sse(source, stride, prediction, pred_stride, dims) <= sse_thresh
     }
     /// Clears sparse inter blocks whose transform gain trails `lambda * rate`.
     pub(crate) fn drop_sparse_inter(
-        &self,
+        &mut self,
         syntax: &IntraTileSyntax,
         tx: &TransformBlock,
         coeffs: &[i32],
         levels: &mut Vec<i32>,
         (lossless, tcq_on, dc_quant, ac_quant, dq_denom): (bool, bool, u32, u32, u32),
     ) {
+        self.last_eob = None;
         if !self.is_enabled()
             || self.screen
+            || levels.is_empty()
             || lossless
             || tcq_on
             || !syntax.leaf_is_inter()
@@ -291,9 +322,6 @@ impl FastZeroCache {
             || syntax.parity_hiding(tx).is_some()
             || dq_denom == 0
         {
-            return;
-        }
-        if levels.iter().all(|&v| v == 0) {
             return;
         }
         let lambda_q16 = if tx.plane == 0 {
@@ -307,45 +335,86 @@ impl FastZeroCache {
         let shift = dq_denom.trailing_zeros();
         let dc_step = i64::from(((dc_quant + 4) >> 3) >> shift);
         let ac_step = i64::from(((ac_quant + 4) >> 3) >> shift);
-        let tail_floor = levels.len() / 4;
-        let tail_mult = if self.non_ref { 6 } else { 5 };
-        let tail_rate_q16 = lambda_q16.saturating_mul(tail_mult);
+        let (w, h) = (
+            tx_log2(tx.tx_size).map_or(0, |(lw, _)| 1usize << lw.min(5)),
+            tx_log2(tx.tx_size).map_or(0, |(_, lh)| 1usize << lh.min(5)),
+        );
+        let Ok(scan) = crate::encoder_syntax::type_scan(w, h, tx.tx_type) else {
+            return;
+        };
+        let mut eob = 0usize;
+        if levels.first().copied().unwrap_or(0) != 0 && levels[1..].iter().all(|&l| l == 0) {
+            eob = 1;
+        } else {
+            for (c, &pos_u16) in scan.iter().enumerate().rev() {
+                if levels[usize::from(pos_u16)] != 0 {
+                    eob = c + 1;
+                    break;
+                }
+            }
+        }
+        if eob == 0 {
+            levels.clear();
+            self.last_eob = Some(0);
+            return;
+        }
+        let tail_mult = if self.non_ref { 14 } else { 8 };
+        let tail_floor = 1;
         let dq_sq = u64::from(dq_denom).saturating_mul(u64::from(dq_denom));
-        for idx in (tail_floor..levels.len()).rev() {
-            let l = levels[idx];
+        let mut c = eob;
+        let mut new_eob = eob;
+        while c > 1 && c > tail_floor {
+            c -= 1;
+            let pos = usize::from(scan[c]);
+            let l = levels[pos];
             if l == 0 {
                 continue;
             }
             if l.abs() > 1 {
+                new_eob = c + 1;
                 break;
             }
-            let abs_c = i64::from(coeffs[idx]).abs();
-            let gain_q0 = ac_step * (2 * abs_c - ac_step);
+            let step = ac_step;
+            let abs_c = i64::from(coeffs[pos]).abs();
+            let gain_q0 = step * (2 * abs_c - step);
             let gain_q16 = (gain_q0.max(0) as u64).saturating_mul(dq_sq) << 10;
-            if gain_q16 <= tail_rate_q16 {
-                levels[idx] = 0;
+            let eff_rate_q16 = lambda_q16.saturating_mul(tail_mult);
+            if gain_q16 <= eff_rate_q16 {
+                levels[pos] = 0;
+                new_eob = c;
             } else {
+                new_eob = c + 1;
                 break;
             }
+        }
+        while new_eob > 0 && levels[usize::from(scan[new_eob - 1])] == 0 {
+            new_eob -= 1;
+        }
+        self.last_eob = Some(new_eob);
+        if new_eob > 32 {
+            return;
         }
         let mut last_nz = 0usize;
         let mut nnz = 0u64;
         let mut sum_gain_q0 = 0i64;
-        for (idx, (&c, &l)) in coeffs.iter().zip(levels.iter()).enumerate() {
+        for &pos_u16 in &scan[..new_eob] {
+            let idx = usize::from(pos_u16);
+            let l = levels[idx];
             if l == 0 {
                 continue;
             }
             nnz += 1;
-            last_nz = idx;
-            if l.abs() > 1 || nnz > 12 {
+            last_nz = last_nz.max(idx);
+            if l.abs() > 1 || nnz > 16 {
                 return;
             }
             let step = if idx == 0 { dc_step } else { ac_step };
-            let abs_c = i64::from(c).abs();
+            let abs_c = i64::from(coeffs[idx]).abs();
             sum_gain_q0 += step * (2 * abs_c - step);
         }
         if nnz == 0 {
             levels.clear();
+            self.last_eob = Some(0);
             return;
         }
         let pos_bits = if last_nz > 0 {
@@ -358,6 +427,7 @@ impl FastZeroCache {
         let sample_gain_num = (sum_gain_q0.max(0) as u64).saturating_mul(dq_sq);
         if (sample_gain_num << 10) <= rate_sse_q16 {
             levels.clear();
+            self.last_eob = Some(0);
         }
     }
 }

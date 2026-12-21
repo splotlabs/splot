@@ -1195,6 +1195,16 @@ impl IntraTileSyntax {
         symbols: &mut impl SymbolSink,
     ) -> Result<()> {
         let options = self.partition_options(node)?;
+        self.write_partition_with_options(node, options, partition, symbols)
+    }
+
+    pub fn write_partition_with_options(
+        &mut self,
+        node: PartitionNode,
+        options: PartitionOptions,
+        partition: Partition,
+        symbols: &mut impl SymbolSink,
+    ) -> Result<()> {
         if !options.allows(partition) {
             return Err(EncoderSyntaxError::Unsupported("partition not allowed"));
         }
@@ -1495,6 +1505,91 @@ impl IntraTileSyntax {
             .cdfs
             .coeff_rows_mut()
             .base_row(selection, tx_size_ctx, 0)
+            .map_err(rule("coeff_base row"))?
+        {
+            CoeffBaseRow::Base(row) => Ok(row.as_mut_slice()),
+            CoeffBaseRow::Lf(row) => Ok(row.as_mut_slice()),
+        }
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "measured: coefficient loop must inline 2D luma context derivation"
+    )]
+    #[inline(always)]
+    pub(super) fn coeff_base_2d_luma_row(
+        &mut self,
+        levels: &[u8; 4096],
+        tx_size_ctx: usize,
+        (row, col, c): (usize, usize, usize),
+        is_lf: bool,
+    ) -> Result<&mut [u16]> {
+        let base = row.wrapping_mul(LEVEL_STRIDE).wrapping_add(col);
+        let limit: u32 = if is_lf { 5 } else { 3 };
+        let at = |off: usize| -> u32 { u32::from(levels[(base + off) & 4095]).min(limit) };
+        let mag = at(1) + at(LEVEL_STRIDE) + at(LEVEL_STRIDE + 1) + at(2) + at(LEVEL_STRIDE * 2);
+        let ctx = ((mag + 1) >> 1) as usize;
+        let selection = if is_lf {
+            const LF_CAP: [usize; 3] = [8, 6, 4];
+            const LF_OFF: [usize; 3] = [0, 9, 16];
+            let bucket = if c == 0 {
+                0
+            } else if row + col < 2 {
+                1
+            } else {
+                2
+            };
+            let lf_ctx = ctx.min(LF_CAP[bucket]) + LF_OFF[bucket];
+            CoeffBaseSelection::Lf { ctx: lf_ctx }
+        } else {
+            let diag = row + col;
+            let hf_ctx = ctx.min(4)
+                + if diag < 6 {
+                    0
+                } else if diag < 8 {
+                    5
+                } else {
+                    10
+                };
+            CoeffBaseSelection::Hf { ctx: hf_ctx }
+        };
+        match self
+            .cdfs
+            .coeff_rows_mut()
+            .base_row(selection, tx_size_ctx, 0)
+            .map_err(rule("coeff_base row"))?
+        {
+            CoeffBaseRow::Base(row) => Ok(row.as_mut_slice()),
+            CoeffBaseRow::Lf(row) => Ok(row.as_mut_slice()),
+        }
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "measured: coefficient loop must inline 2D chroma context derivation"
+    )]
+    #[inline(always)]
+    pub(super) fn coeff_base_2d_chroma_row(
+        &mut self,
+        levels: &[u8; 4096],
+        (plane, row, col): (usize, usize, usize),
+        is_lf: bool,
+    ) -> Result<&mut [u16]> {
+        let base = row.wrapping_mul(LEVEL_STRIDE).wrapping_add(col);
+        let limit: u32 = if is_lf { 5 } else { 3 };
+        let at = |off: usize| -> u32 { u32::from(levels[(base + off) & 4095]).min(limit) };
+        let mag = at(1) + at(LEVEL_STRIDE) + at(LEVEL_STRIDE + 1);
+        let ctx2 = ((mag + 1) >> 1).min(3) as usize;
+        let uv_ctx = ctx2 + if plane == 1 { 0 } else { 4 };
+        let selection = if is_lf {
+            CoeffBaseSelection::LfUv { ctx: uv_ctx }
+        } else {
+            CoeffBaseSelection::Uv { ctx: uv_ctx }
+        };
+        match self
+            .cdfs
+            .coeff_rows_mut()
+            .base_row(selection, 0, 0)
             .map_err(rule("coeff_base row"))?
         {
             CoeffBaseRow::Base(row) => Ok(row.as_mut_slice()),
