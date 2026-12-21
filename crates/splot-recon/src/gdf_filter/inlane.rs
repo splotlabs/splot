@@ -158,26 +158,30 @@ const PAIR_SLOT: [usize; SYM_PAIRS.len()] = {
     slots
 };
 
-#[inline(always)]
-fn accumulate(
-    simd: Avx2,
-    sums: &mut Sums,
-    (slot, pair, negated): (usize, [i16x16<Avx2>; 2], bool),
-    params: &GdfSymParams,
-) {
-    macro_rules! add_pairs {
-        ($($pair:literal)*) => {$(if PAIR_SLOT[$pair] == slot {
-            const PAIR: usize = $pair;
-            let weights = i16x16::from_slice(simd, &params.slot.pair_weights[PAIR]);
-            let sum = &mut sums[SYM_PAIRS[PAIR].2];
-            for (sum, half) in sum.iter_mut().zip(pair) {
-                let product = simd.pairwise_dot_product_i16x16(half, weights);
-                *sum = if negated { *sum - product } else { *sum + product };
-            }
-        })*};
+kernel!(
+    #[inline]
+    fn accumulate<const SLOT: usize>(
+        t: Avx2,
+        sums: &mut Sums,
+        combs: [i16x16<Avx2>; 2],
+        linear: bool,
+        params: &GdfSymParams,
+    ) {
+        let pair = unpack_pairs(t, combs[0], combs[1]);
+        macro_rules! add_pairs {
+            ($($pair:literal)*) => {$(if const { PAIR_SLOT[$pair] == SLOT } {
+                const PAIR: usize = $pair;
+                let weights = i16x16::from_slice(t, &params.slot.pair_weights[PAIR]);
+                let sum = &mut sums[SYM_PAIRS[PAIR].2];
+                for (sum, half) in sum.iter_mut().zip(pair) {
+                    let product = t.pairwise_dot_product_i16x16(half, weights);
+                    *sum = if linear { *sum + product } else { *sum - product };
+                }
+            })*};
+        }
+        add_pairs!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14);
     }
-    add_pairs!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14);
-}
+);
 
 kernel!(
     #[inline(always)]
@@ -498,10 +502,6 @@ fn row_index<const ROW: usize, const TIER: u8, const SWAP_TRANSPOSE: bool>(
             [i32x8::splat(simd, bias[1]); 2],
             *gradient,
         ];
-        let mut add = |linear: bool, slot: usize, a: i16x16<Avx2>, b: i16x16<Avx2>| {
-            let pair = unpack_pairs(simd, a, b);
-            accumulate(simd, &mut sums, (slot, pair, !linear), params);
-        };
         unit!(0, |linear| {
             let [tap4, tap6, tap7, tap11] = if linear {
                 let comb = {
@@ -529,33 +529,33 @@ fn row_index<const ROW: usize, const TIER: u8, const SWAP_TRANSPOSE: bool>(
                     simd, window, centers, *masks, params,
                 )
             };
-            add(linear, 5, tap4, tap6);
-            add(linear, 6, tap7, tap11);
+            accumulate::<5>(simd, &mut sums, [tap4, tap6], linear, params);
+            accumulate::<6>(simd, &mut sums, [tap7, tap11], linear, params);
         });
         unit!(1, |linear| {
             let [tap0, tap12] = pair!(linear, 0, 12, transposed, SWAP_TRANSPOSE);
             let [tap1, tap13] = pair!(linear, 1, 13, transposed, SWAP_TRANSPOSE);
-            add(linear, 0, tap0, tap1);
-            add(linear, 1, tap12, tap13);
+            accumulate::<0>(simd, &mut sums, [tap0, tap1], linear, params);
+            accumulate::<1>(simd, &mut sums, [tap12, tap13], linear, params);
         });
         unit!(2, |linear| {
             let [tap2, tap14] = pair!(linear, 2, 14, transposed, SWAP_TRANSPOSE);
             let [tap3, tap15] = pair!(linear, 3, 15, transposed, SWAP_TRANSPOSE);
-            add(linear, 2, tap2, tap3);
-            add(linear, 3, tap14, tap15);
-            add(linear, 4, tap3, tap15);
+            accumulate::<2>(simd, &mut sums, [tap2, tap3], linear, params);
+            accumulate::<3>(simd, &mut sums, [tap14, tap15], linear, params);
+            accumulate::<4>(simd, &mut sums, [tap3, tap15], linear, params);
         });
         unit!(3, |linear| {
             let [tap8, tap10] = pair!(linear, 8, 10, mirrored, true);
-            add(linear, 7, tap8, tap10);
+            accumulate::<7>(simd, &mut sums, [tap8, tap10], linear, params);
         });
         unit!(4, |linear| {
             let [tap9, tap17] = pair!(linear, 9, 17, transposed, SWAP_TRANSPOSE);
-            add(linear, 8, tap9, tap17);
+            accumulate::<8>(simd, &mut sums, [tap9, tap17], linear, params);
         });
         unit!(5, |linear| {
             let [tap5, tap16] = pair!(linear, 5, 16, transposed, SWAP_TRANSPOSE);
-            add(linear, 9, tap5, tap16);
+            accumulate::<9>(simd, &mut sums, [tap5, tap16], linear, params);
         });
         error_index(simd, sums, params)
     })
