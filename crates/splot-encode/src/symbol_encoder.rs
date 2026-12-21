@@ -256,7 +256,7 @@ impl SymbolEncoder {
 
     /// Pre-reserves space for `bytes` in the settled output buffer.
     pub(crate) fn pre_reserve(&mut self, bytes: usize) {
-        self.settled.reserve(bytes);
+        let _ = self.settled.try_reserve(bytes);
     }
 
     /// Returns this encoder's configuration.
@@ -446,7 +446,9 @@ impl SymbolEncoder {
     ) -> WriteResult<()> {
         if !(2..=8).contains(&N) {
             return Err(Self::write_trusted_err(
-                SymbolCdfErrorKind::UnsupportedLength { len: N + 1 },
+                SymbolCdfErrorKind::UnsupportedLength {
+                    len: N.saturating_add(1),
+                },
             ));
         }
         if cdf.len() != N + 1 {
@@ -690,11 +692,25 @@ impl SymbolEncoder {
         Ok((cur, prev - cur))
     }
 
+    #[cold]
+    #[inline(never)]
+    fn grow_settled(&mut self) -> WriteResult<()> {
+        self.settled
+            .try_reserve(1024)
+            .map_err(|_| WriteError::SymbolOutputTooLarge {
+                requested: self.settled.len().saturating_add(1024),
+                limit: self.config.max_output_bytes,
+            })
+    }
+
     /// Checks the limits for one more write and reserves its settled bytes, so the write itself cannot fail.
     #[expect(clippy::inline_always, reason = "hot path of symbol reserve")]
     #[inline(always)]
     fn reserve(&mut self, additional_bits: u64, additional_operations: usize) -> WriteResult<()> {
         if self.config.max_operations == usize::MAX && self.config.max_output_bytes == usize::MAX {
+            if self.settled.capacity().saturating_sub(self.settled.len()) < 4 {
+                self.grow_settled()?;
+            }
             self.operation_count = self.operation_count.wrapping_add(additional_operations);
             return Ok(());
         }
