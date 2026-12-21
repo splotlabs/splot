@@ -468,44 +468,14 @@ fn write_fast_node<S: crate::symbol_encoder::SymbolSink>(
         )?;
         let (screen_cands, screen_len) = screen_buf;
         if screen_len >= 2 {
-            state.coder.fast_zero_cache.clear_pending();
-            let start = walk.syntax.snapshot(node)?;
-            let prev_cand = state.coder.candidate;
-            let prev_scalar = state.coder.scalar;
-            state.coder.candidate = true;
-            state.coder.scalar = true;
-            let mut best_rd: Option<(u128, LeafChoice)> = None;
-            for (idx, &cand) in screen_cands[..screen_len].iter().enumerate() {
-                if idx > 0 {
-                    walk.syntax.restore(&start)?;
-                }
-                let mut sink = RateSink::adapting();
-                let mut trial = Walk::trial(walk.syntax, &mut sink);
-                if let Ok(blocks) = trial.write_leaf(&leaf, cand, state.coder, 0..3) {
-                    let mut distortion = 0u64;
-                    for tx in &blocks {
-                        if walk.syntax.reconstruction_into(tx, state.samples).is_ok()
-                            && let Ok(sse) = state.coder.source.sse(tx, state.samples)
-                        {
-                            distortion += sse;
-                        }
-                    }
-                    let cost = RdCost {
-                        distortion,
-                        rate: sink.bits,
-                    }
-                    .cost(state.lambda);
-                    if best_rd.is_none_or(|(b, _)| cost < b) {
-                        best_rd = Some((cost, cand));
-                    }
-                }
-            }
-            state.coder.candidate = prev_cand;
-            state.coder.scalar = prev_scalar;
-            walk.syntax.restore(&start)?;
-            if let Some((_, best_c)) = best_rd {
-                choice = best_c;
-            }
+            choice = pick_screen_leaf_rd(
+                walk.syntax,
+                state,
+                node,
+                &leaf,
+                &screen_cands[..screen_len],
+                choice,
+            )?;
         }
         let (lw, lh) = leaf.dimensions()?;
         state
@@ -550,6 +520,53 @@ fn write_fast_node<S: crate::symbol_encoder::SymbolSink>(
 fn node_key(node: PartitionNode) -> crate::tile_writer::Result<(usize, usize, usize, usize)> {
     let (w, h) = node.dimensions()?;
     Ok((node.row4(), node.col4(), w, h))
+}
+
+#[inline(never)]
+fn pick_screen_leaf_rd(
+    syntax: &mut IntraTileSyntax,
+    state: &mut SinglePassWalk<'_, '_>,
+    node: PartitionNode,
+    leaf: &LeafBlock,
+    cands: &[LeafChoice],
+    fallback: LeafChoice,
+) -> crate::tile_writer::Result<LeafChoice> {
+    state.coder.fast_zero_cache.clear_pending();
+    let start = syntax.snapshot(node)?;
+    let prev_cand = state.coder.candidate;
+    let prev_scalar = state.coder.scalar;
+    state.coder.candidate = true;
+    state.coder.scalar = true;
+    let mut best_rd: Option<(u128, LeafChoice)> = None;
+    for (idx, &cand) in cands.iter().enumerate() {
+        if idx > 0 {
+            syntax.restore(&start)?;
+        }
+        let mut sink = RateSink::adapting();
+        let mut trial = Walk::trial(syntax, &mut sink);
+        if let Ok(blocks) = trial.write_leaf(leaf, cand, state.coder, 0..3) {
+            let mut distortion = 0u64;
+            for tx in &blocks {
+                if syntax.reconstruction_into(tx, state.samples).is_ok()
+                    && let Ok(sse) = state.coder.source.sse(tx, state.samples)
+                {
+                    distortion += sse;
+                }
+            }
+            let cost = RdCost {
+                distortion,
+                rate: sink.bits,
+            }
+            .cost(state.lambda);
+            if best_rd.is_none_or(|(b, _)| cost < b) {
+                best_rd = Some((cost, cand));
+            }
+        }
+    }
+    state.coder.candidate = prev_cand;
+    state.coder.scalar = prev_scalar;
+    syntax.restore(&start)?;
+    Ok(best_rd.map_or(fallback, |(_, best_c)| best_c))
 }
 
 /// Picks the open-loop quadtree partition at `node` under `fast_partition >= 3`.
@@ -660,6 +677,7 @@ fn pick_fast_partition(
 
 /// Picks the winning [`LeafChoice`], its estimated RD cost, and optional full-block
 /// luma SATD for `leaf` without running transform/quantize/entropy trials.
+#[inline(never)]
 pub(crate) fn choose_leaf(
     syntax: &mut IntraTileSyntax,
     coder: &mut SourceResidualCoder<'_>,
@@ -711,6 +729,7 @@ fn choose_leaf_candidates(
 /// Fast inter leaf selection: `SkipMode`, `GLOBALMV`, `NEARMV`, `NEWMV` (`ref 0`,
 /// plus secondary references when allowed), and intra gate when inter SATD is high.
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn choose_inter_leaf(
     syntax: &mut IntraTileSyntax,
     coder: &mut SourceResidualCoder<'_>,
@@ -1717,6 +1736,7 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
         Ok(Some(sink.bits))
     }
 
+    #[inline(never)]
     fn evaluate_leaf(
         &mut self,
         node: Self::Node,
@@ -1882,6 +1902,7 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
         self.coded
     }
 
+    #[inline(never)]
     fn code_leaf(
         &mut self,
         node: Self::Node,

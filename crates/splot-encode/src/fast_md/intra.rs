@@ -53,8 +53,8 @@ pub(super) const INTER_INTRA_MODES: [IntraMode; 5] = [
     IntraMode::Paeth,
 ];
 
-/// Intra leaf winner for `fast_md = 1` (staged mode decision).
-pub(super) fn intra_winner(
+#[inline(never)]
+pub(super) fn choose_intra_leaf(
     syntax: &mut IntraTileSyntax,
     coder: &mut SourceResidualCoder<'_>,
     lambda: Lambda,
@@ -62,16 +62,18 @@ pub(super) fn intra_winner(
     leaf: &LeafBlock,
     samples: &mut Vec<u16>,
 ) -> crate::tile_writer::Result<(LeafChoice, RdCost)> {
+    let fast_intra = inputs.level >= 2;
     if let Some((y_mode, angle_delta)) = leaf.chroma_part_luma() {
         let base = IntraModes {
             y_mode,
             angle_delta,
             ..IntraModes::DC
         };
-        let uv_mode = best_chroma_mode(syntax, coder, leaf, base, false, samples)?;
+        let uv_mode = best_chroma_mode(syntax, coder, leaf, base, fast_intra, samples)?;
+        let choice = LeafChoice::largest(IntraModes { uv_mode, ..base });
         let (w, h) = leaf.dimensions()?;
         return Ok((
-            LeafChoice::largest(IntraModes { uv_mode, ..base }),
+            choice,
             RdCost {
                 distortion: 0,
                 rate: Bits::whole(2 + u32::from(w.min(h) > 4)),
@@ -79,13 +81,34 @@ pub(super) fn intra_winner(
         ));
     }
 
-    let (mut choice, mut cost, mut best_satd) =
-        score_intra_modes(syntax, coder, lambda, leaf, &INTRA_MODES_L1, false, samples)?;
+    let is_key = inputs.context.frame == FrameKind::Key;
+    let screen_tools = inputs.preset.palette || inputs.preset.fsc || coder.intrabc.is_some();
+    let modes_slice: &[IntraMode] = if fast_intra {
+        &INTRA_MODES_L2
+    } else {
+        &INTRA_MODES_L1
+    };
+    let (mut choice, mut cost, mut best_satd) = score_intra_modes(
+        syntax,
+        coder,
+        lambda,
+        leaf,
+        modes_slice,
+        fast_intra,
+        samples,
+    )?;
 
-    if choice.modes.y_mode.is_directional() {
+    if (inputs.level == 1 || (fast_intra && is_key && !screen_tools))
+        && choice.modes.y_mode.is_directional()
+    {
         let base_mode = choice.modes;
+        let deltas: &[i8] = if inputs.level == 1 {
+            &[-2, -1, 1, 2]
+        } else {
+            &[-1, 1]
+        };
         let mut best_angle_satd = best_satd;
-        for delta in [-2i8, -1, 1, 2] {
+        for &delta in deltas {
             let cand = IntraModes {
                 angle_delta: delta,
                 ..base_mode
@@ -101,7 +124,7 @@ pub(super) fn intra_winner(
     }
 
     let mrl_max = inputs.preset.mrl_trials.min(2);
-    if mrl_max > 0 && choice.modes.y_mode.is_directional() {
+    if inputs.level == 1 && mrl_max > 0 && choice.modes.y_mode.is_directional() {
         let base_mode = choice.modes;
         let not_4x4 = leaf.dimensions().is_ok_and(|d| d != (4, 4));
         for index in 1..=mrl_max {
@@ -130,95 +153,14 @@ pub(super) fn intra_winner(
     maybe_pick_screen_intra(syntax, coder, inputs, leaf, samples, best_satd, &mut choice)?;
 
     if leaf.has_chroma() && choice.modes.palette.is_none() {
-        choice.modes.uv_mode = best_chroma_mode(syntax, coder, leaf, choice.modes, false, samples)?;
+        choice.modes.uv_mode =
+            best_chroma_mode(syntax, coder, leaf, choice.modes, fast_intra, samples)?;
     }
     cost.rate += Bits::whole(2);
     Ok((choice, cost))
 }
 
-/// Fast intra leaf selection (key frames or forced-intra leaves).
-pub(super) fn choose_intra_leaf(
-    syntax: &mut IntraTileSyntax,
-    coder: &mut SourceResidualCoder<'_>,
-    lambda: Lambda,
-    inputs: &FastMdInputs<'_>,
-    leaf: &LeafBlock,
-    samples: &mut Vec<u16>,
-) -> crate::tile_writer::Result<(LeafChoice, RdCost)> {
-    if let Some((y_mode, angle_delta)) = leaf.chroma_part_luma() {
-        let base = IntraModes {
-            y_mode,
-            angle_delta,
-            ..IntraModes::DC
-        };
-        let uv_mode = best_chroma_mode(syntax, coder, leaf, base, inputs.level >= 2, samples)?;
-        let choice = LeafChoice::largest(IntraModes { uv_mode, ..base });
-        let (w, h) = leaf.dimensions()?;
-        return Ok((
-            choice,
-            RdCost {
-                distortion: 0,
-                rate: Bits::whole(2 + u32::from(w.min(h) > 4)),
-            },
-        ));
-    }
-
-    let is_key = inputs.context.frame == FrameKind::Key;
-    let screen_tools = inputs.preset.palette || inputs.preset.fsc || coder.intrabc.is_some();
-    let modes_slice: &[IntraMode] = if inputs.level >= 2 {
-        &INTRA_MODES_L2
-    } else {
-        &INTRA_MODES_L1
-    };
-    let (mut choice, mut cost, best_satd) = score_intra_modes(
-        syntax,
-        coder,
-        lambda,
-        leaf,
-        modes_slice,
-        inputs.level >= 2,
-        samples,
-    )?;
-
-    if (inputs.level == 1 || (inputs.level >= 2 && is_key && !screen_tools))
-        && choice.modes.y_mode.is_directional()
-    {
-        let base_mode = choice.modes;
-        let mut best_angle_satd = u64::MAX;
-        for delta in [-1i8, 0, 1] {
-            let cand = IntraModes {
-                angle_delta: delta,
-                ..base_mode
-            };
-            if let Ok(satd) = intra_luma_satd(syntax, coder, leaf, cand, samples)
-                && satd < best_angle_satd
-            {
-                best_angle_satd = satd;
-                choice.modes = cand;
-            }
-        }
-    }
-
-    if let Some((ibc, rd, _)) = try_intrabc_leaf(syntax, coder, inputs, leaf, best_satd) {
-        return Ok((ibc, rd));
-    }
-
-    maybe_pick_screen_intra(syntax, coder, inputs, leaf, samples, best_satd, &mut choice)?;
-
-    if leaf.has_chroma() && choice.modes.palette.is_none() {
-        choice.modes.uv_mode = best_chroma_mode(
-            syntax,
-            coder,
-            leaf,
-            choice.modes,
-            inputs.level >= 2,
-            samples,
-        )?;
-    }
-    cost.rate += Bits::whole(2);
-    Ok((choice, cost))
-}
-
+#[inline(never)]
 pub(super) fn try_intrabc_leaf(
     syntax: &mut IntraTileSyntax,
     coder: &SourceResidualCoder<'_>,
@@ -284,6 +226,7 @@ pub(super) fn try_intrabc_leaf(
     ))
 }
 
+#[inline(never)]
 pub(super) fn maybe_pick_screen_intra(
     syntax: &mut IntraTileSyntax,
     coder: &mut SourceResidualCoder<'_>,
@@ -426,6 +369,7 @@ pub(super) fn maybe_pick_screen_intra(
     Ok(picked_satd)
 }
 
+#[inline(never)]
 pub(super) fn score_intra_modes(
     syntax: &mut IntraTileSyntax,
     coder: &SourceResidualCoder<'_>,
@@ -471,7 +415,13 @@ pub(super) fn score_intra_modes(
         }
         let top_k = if modes_list.len() > 5 { 2 } else { 1 }.min(rlen);
         if top_k > 0 {
-            ranked[..rlen].sort_unstable_by_key(|&(s, ..)| s);
+            for i in 1..rlen {
+                let mut pos = i;
+                while pos > 0 && ranked[pos - 1].0 > ranked[pos].0 {
+                    ranked.swap(pos - 1, pos);
+                    pos -= 1;
+                }
+            }
             for &(_, y_mode, est_bits) in &ranked[..top_k] {
                 if edges.predict_luma(y_mode, 0, samples)? {
                     let satd = kernels().satd(&luma[y * stride + x..], stride, samples, w, dims);
@@ -560,6 +510,7 @@ pub(super) fn intra_luma_satd(
     Ok(satd)
 }
 
+#[inline(never)]
 pub(super) fn best_chroma_mode(
     syntax: &mut IntraTileSyntax,
     coder: &SourceResidualCoder<'_>,

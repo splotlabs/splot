@@ -745,6 +745,7 @@ impl MotionSearch {
         (pos, vert)
     }
 
+    #[inline(never)]
     fn fast_fullpel_capped(
         &self,
         (reference, ref_frame): (&Plane<u16>, Option<usize>),
@@ -1153,6 +1154,7 @@ impl MotionSearch {
         )
     }
 
+    #[inline(never)]
     fn fast_subpel_sad(
         &self,
         syntax: &IntraTileSyntax,

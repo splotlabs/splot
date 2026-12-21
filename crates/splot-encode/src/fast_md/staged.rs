@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use splot_recon::InterpolationFilter;
 
 use super::intra::{
-    INTER_INTRA_MODES, INTRA_MODES_L1, best_chroma_mode, intra_luma_satd, intra_winner,
+    INTER_INTRA_MODES, INTRA_MODES_L1, best_chroma_mode, choose_intra_leaf, intra_luma_satd,
     maybe_pick_screen_intra, score_intra_modes, try_intrabc_leaf,
 };
 use super::{FastMdInputs, single_inter_modes};
@@ -25,7 +25,6 @@ use crate::rd::{Bits, Lambda};
 use crate::tile_writer::{InterMode, InterModes, LeafChoice, snap_mv, snap_prediction};
 
 const WEDGE_TYPES: usize = 68;
-const WEDGE_SIDES: usize = 4;
 
 #[inline]
 const fn blend_cost(dd: i64, mde: i64, mmee: i64) -> i64 {
@@ -45,7 +44,6 @@ struct CompoundScratch {
     de: Vec<i32>,
     ee: Vec<i32>,
     mask: Vec<u8>,
-    wedges: [Box<[u8]>; WEDGE_SIDES * WEDGE_SIDES],
 }
 
 thread_local! {
@@ -76,6 +74,7 @@ impl Slots {
         }
     }
 
+    #[inline(never)]
     fn update_pair(
         first: &mut Option<ScoredCandidate>,
         second: &mut Option<ScoredCandidate>,
@@ -102,6 +101,7 @@ impl Slots {
             .min_by_key(|c| c.cost)
     }
 
+    #[inline(never)]
     fn push_inter(
         slot: &mut Option<ScoredCandidate>,
         second: Option<&mut Option<ScoredCandidate>>,
@@ -126,6 +126,7 @@ impl Slots {
         (raw_cost, cost)
     }
 
+    #[inline(never)]
     fn build_shortlist(
         self,
         syntax: &mut IntraTileSyntax,
@@ -150,10 +151,21 @@ impl Slots {
             primary[primary_len] = Some(intra);
             primary_len += 1;
         }
-        primary[..primary_len].sort_unstable_by_key(|c| c.map_or(u64::MAX, |x| x.cost));
+        for i in 1..primary_len {
+            let mut j = i;
+            while j > 0
+                && primary[j - 1].map_or(u64::MAX, |x| x.cost)
+                    > primary[j].map_or(u64::MAX, |x| x.cost)
+            {
+                primary.swap(j - 1, j);
+                j -= 1;
+            }
+        }
 
         let mut secondary = [self.second_mvp, self.second_new];
-        secondary.sort_unstable_by_key(|c| c.map_or(u64::MAX, |x| x.cost));
+        if secondary[1].map_or(u64::MAX, |x| x.cost) < secondary[0].map_or(u64::MAX, |x| x.cost) {
+            secondary.swap(0, 1);
+        }
 
         let best = primary[0];
         let limit = if best.is_some_and(|b| b.satd <= (area >> 2)) {
@@ -204,6 +216,7 @@ const fn single_list(choice: LeafChoice) -> ([LeafChoice; 4], usize) {
 }
 
 /// Builds a class-diverse shortlist (`1..=4` candidates) for `fast_md = 1`.
+#[inline(never)]
 pub(super) fn choose_leaf_shortlist(
     syntax: &mut IntraTileSyntax,
     coder: &mut SourceResidualCoder<'_>,
@@ -222,11 +235,11 @@ pub(super) fn choose_leaf_shortlist(
         return inter_shortlist(syntax, coder, lambda, inputs, leaf, rect, motion, samples);
     }
 
-    let (choice, _) = intra_winner(syntax, coder, lambda, inputs, leaf, samples)?;
+    let (choice, _) = choose_intra_leaf(syntax, coder, lambda, inputs, leaf, samples)?;
     Ok(single_list(choice))
 }
 
-#[inline]
+#[inline(never)]
 fn price_inter_bits(
     syntax: &mut IntraTileSyntax,
     leaf: &LeafBlock,
@@ -241,6 +254,7 @@ fn price_inter_bits(
     }
 }
 
+#[inline(never)]
 fn luma_pred_satd(
     syntax: &mut IntraTileSyntax,
     coder: &SourceResidualCoder<'_>,
@@ -258,6 +272,7 @@ fn luma_pred_satd(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn inter_shortlist(
     syntax: &mut IntraTileSyntax,
     coder: &mut SourceResidualCoder<'_>,
@@ -770,113 +785,29 @@ fn inter_shortlist(
 
             if inputs.preset.compound_types > 0
                 && best_comp_satd > (area >> 1)
-                && let Ok(types) = syntax.compound_types(leaf, best_comp)
-                && let Ok(mvs) = syntax.inter_mvs(leaf, InterPrediction::Compound(best_comp))
-                && (types.masked || types.wedge || types.cwp.iter().flatten().nth(1).is_some())
+                && let Some(blend) = eval_compound_blend(
+                    syntax,
+                    coder,
+                    motion,
+                    leaf,
+                    rect,
+                    best_comp,
+                    fast_me == 0
+                        && inputs.preset.compound_types >= 2
+                        && best_comp_satd > area.saturating_mul(2),
+                )
             {
-                let try_wedge = inputs.preset.compound_types >= 2
-                    && fast_me == 0
-                    && best_comp_satd > area.saturating_mul(2);
-                let lists = [(best_comp.refs.0, mvs[0]), (best_comp.refs.1, mvs[1])];
-                let best_blend = COMPOUND_SCRATCH.with_borrow_mut(|scratch| {
-                    let CompoundScratch {
-                        src,
-                        p0,
-                        p1,
-                        de,
-                        ee,
-                        mask,
-                        wedges,
-                    } = scratch;
-                    motion
-                        .compound_inputs(syntax, (lists, best_comp.filter), rect, [src, p0, p1])
-                        .ok()?;
-                    de.resize(src.len(), 0);
-                    ee.resize(src.len(), 0);
-                    let [dd, sde, see] = kernels().compound_terms(
-                        src,
-                        (p0, p1),
-                        &mut de[..src.len()],
-                        &mut ee[..src.len()],
-                    );
-                    let avg_cost = blend_cost(dd, 32 * sde, 1024 * see);
-                    let mut best_blend: Option<(i64, CompoundType)> = None;
-                    let mut keep_blend = |cost: i64, blend: CompoundType| {
-                        if cost < avg_cost && best_blend.is_none_or(|(b, _)| cost < b) {
-                            best_blend = Some((cost, blend));
-                        }
-                    };
-                    for (cwp, &weight) in (0u8..).zip(types.cwp.iter().flatten()).skip(1) {
-                        let m = 4 * i64::from(weight);
-                        keep_blend(
-                            blend_cost(dd, m * sde, m * m * see),
-                            CompoundType::Average { cwp },
-                        );
-                    }
-                    if try_wedge
-                        && types.wedge
-                        && w.is_power_of_two()
-                        && h.is_power_of_two()
-                        && (8..=64).contains(&w)
-                        && (8..=64).contains(&h)
-                    {
-                        let slot = (w.trailing_zeros() as usize - 3) * WEDGE_SIDES
-                            + (h.trailing_zeros() as usize - 3);
-                        if wedges[slot].is_empty() {
-                            let mut buf = Vec::with_capacity(WEDGE_TYPES * src.len());
-                            for index in 0..WEDGE_TYPES {
-                                if let Ok(rows) = splot_recon::wedge_mask_rows(w, h, index, false) {
-                                    buf.extend(rows.flatten());
-                                }
-                            }
-                            wedges[slot] = buf.into_boxed_slice();
-                        }
-                        for (index, wedge) in (0u8..).zip(wedges[slot].chunks_exact(src.len())) {
-                            let moments =
-                                kernels().mask_moments(wedge, &de[..src.len()], &ee[..src.len()]);
-                            keep_blend(
-                                blend_cost(dd, moments[0], moments[2]),
-                                CompoundType::Wedge { index, sign: false },
-                            );
-                            keep_blend(
-                                inverse_cost(dd, (sde, see), moments),
-                                CompoundType::Wedge { index, sign: true },
-                            );
-                        }
-                    }
-                    if types.masked {
-                        mask.resize(src.len(), 0);
-                        let shift = u32::from(coder.bit_depth.bits() - 8);
-                        kernels().diff_mask(p0, p1, shift, &mut mask[..src.len()]);
-                        let moments = kernels().mask_moments(
-                            &mask[..src.len()],
-                            &de[..src.len()],
-                            &ee[..src.len()],
-                        );
-                        keep_blend(
-                            blend_cost(dd, moments[0], moments[2]),
-                            CompoundType::DiffWeighted { inverse: false },
-                        );
-                        keep_blend(
-                            inverse_cost(dd, (sde, see), moments),
-                            CompoundType::DiffWeighted { inverse: true },
-                        );
-                    }
-                    best_blend
-                });
-                if let Some((_, blend)) = best_blend {
-                    try_comp(
-                        syntax,
-                        coder,
-                        &mut slots,
-                        CompoundModes {
-                            blend,
-                            optflow: false,
-                            refinemv: false,
-                            ..best_comp
-                        },
-                    )?;
-                }
+                try_comp(
+                    syntax,
+                    coder,
+                    &mut slots,
+                    CompoundModes {
+                        blend,
+                        optflow: false,
+                        refinemv: false,
+                        ..best_comp
+                    },
+                )?;
             }
         }
     }
@@ -989,4 +920,104 @@ fn inter_shortlist(
     };
     let intra_margin_pct = 24 + u64::from(inputs.preset.intra_gate.at(inputs.context).min(16));
     Ok(slots.build_shortlist(syntax, leaf, intra_margin_pct, (area, max_keep)))
+}
+
+#[inline(never)]
+fn eval_compound_blend(
+    syntax: &mut IntraTileSyntax,
+    coder: &SourceResidualCoder<'_>,
+    motion: &MotionSearch,
+    leaf: &LeafBlock,
+    rect: (usize, usize, usize, usize),
+    best_comp: CompoundModes,
+    try_wedge: bool,
+) -> Option<CompoundType> {
+    let (_, _, w, h) = rect;
+    let types = syntax.compound_types(leaf, best_comp).ok()?;
+    if !(types.masked || types.wedge || types.cwp.iter().flatten().nth(1).is_some()) {
+        return None;
+    }
+    let mvs = syntax
+        .inter_mvs(leaf, InterPrediction::Compound(best_comp))
+        .ok()?;
+    let lists = [(best_comp.refs.0, mvs[0]), (best_comp.refs.1, mvs[1])];
+    COMPOUND_SCRATCH.with_borrow_mut(|scratch| {
+        let CompoundScratch {
+            src,
+            p0,
+            p1,
+            de,
+            ee,
+            mask,
+        } = scratch;
+        motion
+            .compound_inputs(syntax, (lists, best_comp.filter), rect, [src, p0, p1])
+            .ok()?;
+        de.resize(src.len(), 0);
+        ee.resize(src.len(), 0);
+        let [dd, sde, see] =
+            kernels().compound_terms(src, (p0, p1), &mut de[..src.len()], &mut ee[..src.len()]);
+        let avg_cost = blend_cost(dd, 32 * sde, 1024 * see);
+        let mut best_blend: Option<(i64, CompoundType)> = None;
+        let mut keep_blend = |cost: i64, blend: CompoundType| {
+            if cost < avg_cost && best_blend.is_none_or(|(b, _)| cost < b) {
+                best_blend = Some((cost, blend));
+            }
+        };
+        for (cwp, &weight) in (0u8..).zip(types.cwp.iter().flatten()).skip(1) {
+            let m = 4 * i64::from(weight);
+            keep_blend(
+                blend_cost(dd, m * sde, m * m * see),
+                CompoundType::Average { cwp },
+            );
+        }
+        if try_wedge
+            && types.wedge
+            && w.is_power_of_two()
+            && h.is_power_of_two()
+            && (8..=64).contains(&w)
+            && (8..=64).contains(&h)
+        {
+            for index in 0..WEDGE_TYPES {
+                let Ok(rows) = splot_recon::wedge_mask_rows(w, h, index, false) else {
+                    continue;
+                };
+                mask.clear();
+                mask.extend(rows.flatten());
+                if mask.len() == src.len() {
+                    let moments = kernels().mask_moments(mask, &de[..src.len()], &ee[..src.len()]);
+                    keep_blend(
+                        blend_cost(dd, moments[0], moments[2]),
+                        CompoundType::Wedge {
+                            index: index as u8,
+                            sign: false,
+                        },
+                    );
+                    keep_blend(
+                        inverse_cost(dd, (sde, see), moments),
+                        CompoundType::Wedge {
+                            index: index as u8,
+                            sign: true,
+                        },
+                    );
+                }
+            }
+        }
+        if types.masked {
+            mask.resize(src.len(), 0);
+            let shift = u32::from(coder.bit_depth.bits() - 8);
+            kernels().diff_mask(p0, p1, shift, &mut mask[..src.len()]);
+            let moments =
+                kernels().mask_moments(&mask[..src.len()], &de[..src.len()], &ee[..src.len()]);
+            keep_blend(
+                blend_cost(dd, moments[0], moments[2]),
+                CompoundType::DiffWeighted { inverse: false },
+            );
+            keep_blend(
+                inverse_cost(dd, (sde, see), moments),
+                CompoundType::DiffWeighted { inverse: true },
+            );
+        }
+        best_blend.map(|(_, b)| b)
+    })
 }
