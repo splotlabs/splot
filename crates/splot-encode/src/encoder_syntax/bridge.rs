@@ -174,6 +174,7 @@ impl EncoderReferences {
             Arc::new(core.clone()),
             None,
             segment_ids,
+            Arc::default(),
         ));
         self.buffer.update(index, &update, false);
         self.buffer.note_frame(core.obu_type, true, &update);

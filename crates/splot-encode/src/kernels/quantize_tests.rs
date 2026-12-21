@@ -259,6 +259,15 @@ fn weight_table_can_end_inside_a_vector() {
         run(&SimdKernels, &quantizer, &coefficients),
         run(&ScalarKernels, &quantizer, &coefficients)
     );
+    let mut simd_levels = vec![0; coefficients.len()];
+    let mut scalar_levels = vec![0; coefficients.len()];
+    let simd_nz = SimdKernels
+        .quantize_levels(&quantizer, &coefficients, &mut simd_levels)
+        .unwrap();
+    let scalar_nz = ScalarKernels
+        .quantize_levels(&quantizer, &coefficients, &mut scalar_levels)
+        .unwrap();
+    assert_eq!((simd_nz, simd_levels), (scalar_nz, scalar_levels));
 }
 
 /// Every tail length after zero, one and two full vectors, with asymmetric
@@ -296,11 +305,28 @@ fn simd_matches_scalar_at_every_tail_length() {
                     let coeffs: Vec<i32> = (0..len)
                         .map(|i| values[(i * 5 + shift) % values.len()])
                         .collect();
+                    let (expected_levels, expected_dequant, expected_nz) =
+                        run(&ScalarKernels, &q, &coeffs);
                     assert_eq!(
                         run(&SimdKernels, &q, &coeffs),
-                        run(&ScalarKernels, &q, &coeffs),
+                        (expected_levels.clone(), expected_dequant, expected_nz),
                         "{dc} {ac} {denom} {rounding} len={len}"
                     );
+                    let mut simd_levels = vec![0; len];
+                    let mut scalar_levels = vec![0; len];
+                    let simd_nz = SimdKernels
+                        .quantize_levels(&q, &coeffs, &mut simd_levels)
+                        .unwrap();
+                    let scalar_nz = ScalarKernels
+                        .quantize_levels(&q, &coeffs, &mut scalar_levels)
+                        .unwrap();
+                    assert_eq!(
+                        (simd_levels.clone(), simd_nz),
+                        (expected_levels, expected_nz),
+                        "levels mismatch {dc} {ac} {denom} {rounding} len={len}"
+                    );
+                    assert_eq!(scalar_nz, expected_nz);
+                    assert_eq!(scalar_levels, simd_levels);
                 }
             }
         }
