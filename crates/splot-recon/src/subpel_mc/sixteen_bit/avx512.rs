@@ -7,8 +7,8 @@ use super::super::eight_bit::avx512::alone8_v4;
 use super::avx2::cells::{Placed, Reads};
 use crate::PlaneSlice;
 use crate::avx512_v4::{
-    load_i32x8, load_i32x16, load_u16x8, load_u16x16, load_u16x32, store_i32x8, store_i32x16,
-    store_u16x8, store_u16x16, store_u16x32,
+    load_i16x16, load_i32x8, load_i32x16, load_u16x8, load_u16x16, load_u16x32, store_i16x16,
+    store_i32x8, store_i32x16, store_u16x8, store_u16x16, store_u16x32,
 };
 use crate::subpel_mc::block::{Block, Geometry, PASSES, Sink, Taps, Window};
 use crate::subpel_mc::cell::{Cell as ProgramCell, Plane, Shape, Written};
@@ -219,6 +219,18 @@ fn emit16_v4(
                 store_i32x16(slot, sums);
             }
         }
+        Sink::PrepNarrow { output, stride } => {
+            let biased = _mm512_cvtsepi32_epi16(_mm512_sub_epi32(
+                sums,
+                _mm512_set1_epi32(crate::subpel_mc::COMPOUND_BIAS_10BIT),
+            ));
+            if let Some(slot) = output
+                .get_mut(row * *stride + col..)
+                .and_then(<[i16]>::first_chunk_mut::<16>)
+            {
+                store_i16x16(slot, biased);
+            }
+        }
         Sink::AverageWide {
             pred0,
             forward,
@@ -241,7 +253,30 @@ fn emit16_v4(
                 store_u16x16(slot, clip_u16_v4(avg, _mm512_set1_epi32(i32::from(*max))));
             }
         }
-        _ => {}
+        Sink::AverageWideNarrow {
+            pred0,
+            forward,
+            output,
+            stride,
+            max,
+        } => {
+            let bias = _mm512_set1_epi32(crate::subpel_mc::COMPOUND_BIAS_10BIT);
+            let first = match pred0
+                .get(row * w + col..)
+                .and_then(<[i16]>::first_chunk::<16>)
+            {
+                Some(c) => _mm512_add_epi32(_mm512_cvtepi16_epi32(load_i16x16(c)), bias),
+                None => _mm512_setzero_si512(),
+            };
+            let avg = average_v4(first, sums, *forward);
+            if let Some(slot) = output
+                .get_mut(row * *stride + col..)
+                .and_then(<[u16]>::first_chunk_mut::<16>)
+            {
+                store_u16x16(slot, clip_u16_v4(avg, _mm512_set1_epi32(i32::from(*max))));
+            }
+        }
+        Sink::Put { .. } | Sink::Average { .. } | Sink::AverageNarrow { .. } => {}
     }
 }
 
@@ -321,7 +356,11 @@ fn emit_pair8_v4(sink: &mut Sink<'_>, row: usize, w: usize, values: __m512i, sum
                 store_u16x8(slot, _mm256_extracti128_si256::<1>(packed));
             }
         }
-        _ => {}
+        Sink::Put { .. }
+        | Sink::PrepNarrow { .. }
+        | Sink::Average { .. }
+        | Sink::AverageNarrow { .. }
+        | Sink::AverageWideNarrow { .. } => {}
     }
 }
 
@@ -763,7 +802,13 @@ pub(crate) fn predict_v4(block: &Block<'_, u16>, sink: &mut Sink<'_>) -> bool {
     if block.w >= 16 {
         return dispatch_hv!(h, v, strip16_v4, (block, sink));
     }
-    if block.w == 8 && block.h.is_multiple_of(2) {
+    if block.w == 8
+        && block.h.is_multiple_of(2)
+        && matches!(
+            sink,
+            Sink::PutWide { .. } | Sink::Prep { .. } | Sink::AverageWide { .. }
+        )
+    {
         return dispatch_hv!(h, v, pair8_v4, (block, sink));
     }
     false

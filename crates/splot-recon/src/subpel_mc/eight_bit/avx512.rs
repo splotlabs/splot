@@ -346,7 +346,11 @@ fn emit_strip32(sink: &mut Sink<'_>, row: usize, col: usize, w: usize, values: _
                 store_u8x32(slot, pack_u8_v4(average_v4(first, values, *forward)));
             }
         }
-        _ => {}
+        Sink::PutWide { .. }
+        | Sink::Prep { .. }
+        | Sink::Average { .. }
+        | Sink::AverageWide { .. }
+        | Sink::AverageWideNarrow { .. } => {}
     }
 }
 
@@ -418,7 +422,11 @@ fn emit_pair16(sink: &mut Sink<'_>, row: usize, w: usize, values: __m512i) {
                 store_u8x16(slot, _mm256_extracti128_si256::<1>(packed));
             }
         }
-        _ => {}
+        Sink::PutWide { .. }
+        | Sink::Prep { .. }
+        | Sink::Average { .. }
+        | Sink::AverageWide { .. }
+        | Sink::AverageWideNarrow { .. } => {}
     }
 }
 

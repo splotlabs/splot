@@ -992,6 +992,7 @@ pub(crate) fn inverse_transform_2d_8bit_with_kernels(
     #[cfg(target_arch = "x86_64")]
     if let Some(token) = backend.avx2_token()
         && t.bit_depth == crate::BitDepth::Eight
+        && dequant.len().is_multiple_of(t.w)
         && let Some(shape) = shape().filter(|s| s.w() == t.w && s.h() == t.h)
     {
         let sink = avx2::Sink::Residual(residual);
