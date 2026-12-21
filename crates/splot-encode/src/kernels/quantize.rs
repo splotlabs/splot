@@ -529,11 +529,11 @@ fn quantize_levels_lanes<S: Simd>(
     let estimate =
         u32x8::truncate_from(f32x8::float_from(a) * steps.reciprocal).min(steps.max_level);
     let candidate = (estimate + 1).min(steps.max_level);
-    let lo = steps
-        .recon(candidate)
-        .simd_le(a)
-        .select(candidate, estimate);
-    let r_lo = steps.recon(lo);
+    let r_est = steps.recon(estimate);
+    let r_cand = steps.recon(candidate);
+    let use_cand = r_cand.simd_le(a);
+    let lo = use_cand.select(candidate, estimate);
+    let r_lo = use_cand.select(r_cand, r_est);
     let below_max = lo.simd_lt(steps.max_level);
     let next = (lo + 1).min(steps.max_level);
     let gap = steps.recon(next) - r_lo;
@@ -557,11 +557,11 @@ fn quantize_lanes<S: Simd>(
     let estimate =
         u32x8::truncate_from(f32x8::float_from(a) * steps.reciprocal).min(steps.max_level);
     let candidate = (estimate + 1).min(steps.max_level);
-    let lo = steps
-        .recon(candidate)
-        .simd_le(a)
-        .select(candidate, estimate);
-    let r_lo = steps.recon(lo);
+    let r_est = steps.recon(estimate);
+    let r_cand = steps.recon(candidate);
+    let use_cand = r_cand.simd_le(a);
+    let lo = use_cand.select(candidate, estimate);
+    let r_lo = use_cand.select(r_cand, r_est);
     let below_max = lo.simd_lt(steps.max_level);
     let next = (lo + 1).min(steps.max_level);
     let gap = steps.recon(next) - r_lo;

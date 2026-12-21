@@ -20,12 +20,24 @@ pub(super) enum FastLevels {
 impl FastLevels {
     #[inline]
     pub(super) fn wants_split(&self, origin: (usize, usize), (w, h): (u32, u32)) -> bool {
+        self.preferred_split(origin, (w, h)).is_some()
+    }
+
+    #[inline]
+    pub(super) fn preferred_split(
+        &self,
+        origin: (usize, usize),
+        (w, h): (u32, u32),
+    ) -> Option<crate::tile_writer::Partition> {
         match self {
-            Self::None => false,
+            Self::None => None,
             Self::Full(levels) => levels
                 .cell_bounds(origin, (w, h))
-                .is_some_and(|(lo, _)| lo < (w + h) as u8),
-            Self::Mask(mask) => w == h && mask.should_split(origin.0, origin.1, 1usize << w),
+                .is_some_and(|(lo, _)| lo < (w + h) as u8)
+                .then_some(crate::tile_writer::Partition::Split),
+            Self::Mask(mask) => (w == h)
+                .then(|| mask.preferred_partition(origin.0, origin.1, 1usize << w))
+                .flatten(),
         }
     }
 
@@ -43,6 +55,8 @@ pub(super) struct FastSplitMask {
     left: usize,
     top: usize,
     splits: u128,
+    horz: u128,
+    vert: u128,
 }
 
 impl FastSplitMask {
@@ -71,14 +85,55 @@ impl FastSplitMask {
     }
 
     #[inline]
-    fn should_split(&self, x: usize, y: usize, side: usize) -> bool {
+    fn set_partition(
+        &mut self,
+        x: usize,
+        y: usize,
+        side: usize,
+        part: crate::tile_writer::Partition,
+    ) {
         if let (Some(dx), Some(dy)) = (x.checked_sub(self.left), y.checked_sub(self.top))
             && let Some(bit) = Self::bit_index(dx, dy, side)
             && bit < 128
         {
-            (self.splits & (1u128 << bit)) != 0
+            let mask = 1u128 << bit;
+            self.splits |= mask;
+            match part {
+                crate::tile_writer::Partition::Horz => self.horz |= mask,
+                crate::tile_writer::Partition::Vert => self.vert |= mask,
+                _ => {}
+            }
+        }
+    }
+
+    #[inline]
+    fn should_split(&self, x: usize, y: usize, side: usize) -> bool {
+        self.preferred_partition(x, y, side).is_some()
+    }
+
+    #[inline]
+    fn preferred_partition(
+        &self,
+        x: usize,
+        y: usize,
+        side: usize,
+    ) -> Option<crate::tile_writer::Partition> {
+        let dx = x.checked_sub(self.left)?;
+        let dy = y.checked_sub(self.top)?;
+        let bit = Self::bit_index(dx, dy, side)?;
+        if bit >= 128 {
+            return None;
+        }
+        let mask = 1u128 << bit;
+        if (self.splits & mask) == 0 {
+            return None;
+        }
+        if (self.horz & mask) != 0 {
+            Some(crate::tile_writer::Partition::Horz)
+        } else if (self.vert & mask) != 0 {
+            Some(crate::tile_writer::Partition::Vert)
         } else {
-            false
+            Some(crate::tile_writer::Partition::Split)
         }
     }
 }
@@ -135,13 +190,13 @@ fn fast_first_pass_screen_levels(
     (preset, context): (&PresetParams, PresetContext),
 ) -> Option<FastSplitMask> {
     let min_side = (1usize << preset.min_block_log2.at(context)).clamp(8, 64);
-    let min_side = if qindex >= 132 && context.frame == FrameKind::Leaf {
+    let min_side = if qindex >= 96 || context.frame == FrameKind::Leaf {
         min_side.max(16)
     } else {
         min_side
     };
     let noise = if qindex >= 132 {
-        u64::from((qindex - 112) >> 5).max(1)
+        u64::from((qindex - 112) >> 4).max(1)
     } else {
         0
     };
@@ -149,14 +204,23 @@ fn fast_first_pass_screen_levels(
         left,
         top,
         splits: 0,
+        horz: 0,
+        vert: 0,
     };
     let quarter = side.min(64);
     let mut any_split = false;
     for y in (top..top + side).step_by(quarter) {
         for x in (left..left + side).step_by(quarter) {
-            let (sad, child_split) =
-                fast_first_pass_screen_square(motion, (x, y, quarter), min_side, noise, &mut mask)?;
-            any_split |= child_split || sad > 0;
+            let sad = motion.colocated_sad((x, y, quarter, quarter))?;
+            let (_, child_split) = fast_first_pass_screen_square(
+                motion,
+                (x, y, quarter),
+                sad,
+                min_side,
+                noise,
+                &mut mask,
+            )?;
+            any_split |= child_split || sad > ((quarter * quarter) as u64 >> 1);
         }
     }
     if quarter < side && any_split {
@@ -168,38 +232,68 @@ fn fast_first_pass_screen_levels(
 fn fast_first_pass_screen_square(
     motion: &MotionSearch,
     (x, y, s): (usize, usize, usize),
+    sad: u64,
     min_side: usize,
     noise: u64,
     mask: &mut FastSplitMask,
 ) -> Option<(u64, bool)> {
-    let sad = motion.colocated_sad((x, y, s, s))?;
     let area = (s * s) as u64;
     if s <= min_side
         || s <= 8
-        || sad == 0
+        || sad <= (area >> 4)
         || (s >= 16 && noise > 0 && sad <= area.saturating_mul(noise))
     {
         return Some((sad, false));
     }
+    if s >= 32
+        && sad > area.saturating_mul(2)
+        && let Some((_, _, hsad)) = motion.hash_search_cost(
+            0,
+            (x, y, s, s),
+            crate::encoder_syntax::MotionVector::default(),
+        )
+        && u64::from(hsad) <= (area >> 1)
+    {
+        return Some((u64::from(hsad), false));
+    }
     let half = s / 2;
+    let s0 = motion.colocated_sad((x, y, half, half))?;
+    let s1 = motion.colocated_sad((x + half, y, half, half))?;
+    let s2 = motion.colocated_sad((x, y + half, half, half))?;
+    let s3 = sad.saturating_sub(s0 + s1 + s2);
+    let csads = [s0, s1, s2, s3];
     let mut min_child_sad = u64::MAX;
     let mut max_child_sad = 0u64;
     let mut child_split = false;
-    for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
-        let (csad, csplit) =
-            fast_first_pass_screen_square(motion, (x + dx, y + dy, half), min_side, noise, mask)?;
+    for (i, (dx, dy)) in [(0, 0), (half, 0), (0, half), (half, half)]
+        .into_iter()
+        .enumerate()
+    {
+        let (csad, csplit) = fast_first_pass_screen_square(
+            motion,
+            (x + dx, y + dy, half),
+            csads[i],
+            min_side,
+            noise,
+            mask,
+        )?;
         min_child_sad = min_child_sad.min(csad);
         max_child_sad = max_child_sad.max(csad);
         child_split |= csplit;
     }
-    let non_uniform = max_child_sad > min_child_sad.saturating_mul(2).saturating_add(area >> 2);
+    let noise_area = area.saturating_mul(1 + noise);
+    let non_uniform = sad > noise_area
+        && max_child_sad
+            > min_child_sad
+                .saturating_mul(3)
+                .saturating_add(noise_area >> 1);
     let split = child_split
         || non_uniform
         || sad
             > area.saturating_mul(if noise > 0 {
-                if s == 16 { 4 } else { 2 }
+                if s == 16 { 6 } else { 4 }
             } else {
-                1
+                2
             });
     if split {
         mask.set_split(x, y, s);
@@ -222,17 +316,26 @@ fn fast_first_pass_levels(
         left,
         top,
         splits: 0,
+        horz: 0,
+        vert: 0,
     };
     let quarter = side.min(64);
     let mut any_split = false;
     for y in (top..top + side).step_by(quarter) {
         for x in (left..left + side).step_by(quarter) {
-            let (_, _, uni) = fast_first_pass_square(
+            let (_, _, uni, _) = fast_first_pass_square(
                 fields,
                 (x, y, quarter),
                 min_side,
                 leaf_cost,
-                (floor_level, floor_scale, depth, qindex, screen),
+                (
+                    floor_level,
+                    floor_scale,
+                    depth,
+                    qindex,
+                    screen,
+                    context.frame,
+                ),
                 &mut mask,
             )?;
             any_split |= !uni || quarter <= min_side;
@@ -249,18 +352,20 @@ fn fast_first_pass_square(
     (x, y, s): (usize, usize, usize),
     min_side: usize,
     leaf_cost: u64,
-    floor: (u8, Option<u64>, u32, u32, bool),
+    floor: (u8, Option<u64>, u32, u32, bool, FrameKind),
     mask: &mut FastSplitMask,
-) -> Option<(u64, u64, bool)> {
+) -> Option<(u64, u64, bool, Option<[i16; 2]>)> {
     let size = s.ilog2() as usize - 3;
     let mut sad = u64::MAX;
+    let mut best_mv: Option<[i16; 2]> = None;
     for field in fields.iter().flatten() {
         let (stride, blocks) = field.blocks(size);
         let found = blocks
             .get((y / s) * stride + x / s)
             .filter(|_| x / s < stride)?;
-        if found.sad != u32::MAX {
-            sad = sad.min(u64::from(found.sad));
+        if found.sad != u32::MAX && u64::from(found.sad) < sad {
+            sad = u64::from(found.sad);
+            best_mv = Some(found.mv);
         }
     }
     let leaf = sad.checked_add(leaf_cost)?;
@@ -270,8 +375,12 @@ fn fast_first_pass_square(
         let mut min_child_sad = u64::MAX;
         let mut max_child_sad = 0u64;
         let mut all_uniform = true;
-        for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
-            let (child_cost, child_sad, child_uniform) = fast_first_pass_square(
+        let mut children = [(0u64, 0u64, None::<[i16; 2]>); 4];
+        for (i, (dx, dy)) in [(0, 0), (half, 0), (0, half), (half, half)]
+            .into_iter()
+            .enumerate()
+        {
+            let (child_cost, child_sad, child_uniform, child_mv) = fast_first_pass_square(
                 fields,
                 (x + dx, y + dy, half),
                 min_side,
@@ -279,16 +388,24 @@ fn fast_first_pass_square(
                 floor,
                 mask,
             )?;
+            children[i] = (child_cost, child_sad, child_mv);
             split = split.saturating_add(child_cost);
             min_child_sad = min_child_sad.min(child_sad);
             max_child_sad = max_child_sad.max(child_sad);
             all_uniform &= child_uniform;
         }
-        let (floor_level, floor_scale, depth, qindex, screen) = floor;
+        let (floor_level, floor_scale, depth, qindex, screen, frame_kind) = floor;
+        let is_leaf = frame_kind == FrameKind::Leaf;
+        let is_mid = frame_kind == FrameKind::Mid;
+        let half_area = (half * half) as u64;
         let flat_hq = !screen
             && qindex >= 144
             && s >= 32
-            && max_child_sad <= ((half * half) as u64).saturating_mul(u64::from(qindex / 48));
+            && max_child_sad
+                <= min_child_sad
+                    .saturating_mul(2)
+                    .saturating_add(half_area >> 1)
+            && max_child_sad <= half_area.saturating_mul(u64::from(qindex / 48));
         let floored = flat_hq
             || (all_uniform
                 && floor_scale.is_some_and(|scale| {
@@ -300,36 +417,113 @@ fn fast_first_pass_square(
                         && spread * 16
                             <= u128::from(min_child_sad) * u128::from(floor_level) + thresh
                 }));
-        let split_gain = if screen {
-            0
-        } else if s == 16 {
-            if depth >= 2 {
-                sad >> 1
-            } else if depth > 0 {
-                sad >> 2
+        if !floored && split < leaf {
+            let unsplit = |idx: usize| {
+                let (dx, dy) = [(0, 0), (half, 0), (0, half), (half, half)][idx];
+                !mask.should_split(x + dx, y + dy, half)
+            };
+            let pair_ok = |a: usize, b: usize| {
+                if !unsplit(a) || !unsplit(b) {
+                    return false;
+                }
+                let (_, sa, ma) = children[a];
+                let (_, sb, mb) = children[b];
+                let mv_ok = match (ma, mb) {
+                    (Some(va), Some(vb)) => (va[0] - vb[0]).abs() + (va[1] - vb[1]).abs() <= 4,
+                    _ => false,
+                };
+                mv_ok && sa.max(sb) <= sa.min(sb).saturating_mul(2).saturating_add(half_area)
+            };
+            let horz_ok = pair_ok(0, 1) && pair_ok(2, 3);
+            let vert_ok = pair_ok(0, 2) && pair_ok(1, 3);
+            let uniform_motion = horz_ok && vert_ok;
+            let homogeneous =
+                max_child_sad <= min_child_sad.saturating_mul(2).saturating_add(half_area);
+            let split_gain = if screen {
+                0
+            } else if uniform_motion || (homogeneous && (is_leaf || is_mid || qindex >= 112)) {
+                if s >= 64 {
+                    if qindex >= 112 {
+                        if is_leaf {
+                            sad >> 3
+                        } else if is_mid || uniform_motion {
+                            sad >> 4
+                        } else {
+                            0
+                        }
+                    } else if uniform_motion && (is_leaf || is_mid) {
+                        sad >> 4
+                    } else {
+                        0
+                    }
+                } else if s == 32 {
+                    if is_leaf {
+                        if qindex >= 112 || uniform_motion {
+                            sad >> 3
+                        } else {
+                            sad >> 4
+                        }
+                    } else if is_mid {
+                        if uniform_motion || qindex >= 120 {
+                            sad >> 2
+                        } else {
+                            sad >> 3
+                        }
+                    } else if uniform_motion {
+                        sad >> 4
+                    } else {
+                        0
+                    }
+                } else if s == 16 {
+                    if is_leaf {
+                        sad >> 2
+                    } else if is_mid {
+                        if qindex >= 96 { sad >> 2 } else { sad >> 3 }
+                    } else if qindex >= 112 || uniform_motion {
+                        sad >> 3
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                }
             } else {
-                sad >> 3
-            }
-        } else if s == 32 && depth >= 2 {
-            if max_child_sad <= min_child_sad.saturating_mul(2) {
-                sad >> 2
+                0
+            };
+            let part = if horz_ok && !vert_ok {
+                crate::tile_writer::Partition::Horz
+            } else if vert_ok && !horz_ok {
+                crate::tile_writer::Partition::Vert
             } else {
-                sad >> 3
-            }
-        } else if s == 32 && depth == 1 {
-            if max_child_sad <= min_child_sad.saturating_mul(2) {
-                sad >> 3
+                crate::tile_writer::Partition::Split
+            };
+            let gain = if !uniform_motion && !matches!(part, crate::tile_writer::Partition::Split) {
+                split_gain >> 2
             } else {
-                sad >> 4
+                split_gain
+            };
+            if split.saturating_add(gain) < leaf {
+                mask.set_partition(x, y, s, part);
+                return Some((split, sad, false, best_mv));
             }
-        } else {
-            0
-        };
-        if !floored && split.saturating_add(split_gain) < leaf {
-            mask.set_split(x, y, s);
-            return Some((split, sad, false));
         }
-        return Some((leaf, sad, floored));
+        return Some((leaf, sad, floored, best_mv));
     }
-    Some((leaf, sad, s <= min_side || s == 8))
+    Some((leaf, sad, s <= min_side || s == 8, best_mv))
+}
+
+pub(super) fn is_flat_screen_luma(
+    (luma, stride, lw, lh): (&[u16], usize, usize, usize),
+    (x0, y0, nw, nh): (usize, usize, usize, usize),
+    tol: u16,
+) -> bool {
+    if x0 + nw > lw || y0 + nh > lh {
+        return false;
+    }
+    let first = luma[y0 * stride + x0];
+    (0..nh).all(|dy| {
+        luma[(y0 + dy) * stride + x0..(y0 + dy) * stride + x0 + nw]
+            .iter()
+            .all(|&px| px.abs_diff(first) <= tol)
+    })
 }
