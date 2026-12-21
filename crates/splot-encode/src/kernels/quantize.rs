@@ -427,27 +427,112 @@ fn quantize_kernel<S: Simd, const ERROR: bool, const DEQUANT: bool>(
         (&mut [][..], &mut [][..])
     };
     let rounding = quantizer.rounding_q8;
-    let unweighted = quantizer.weighted.is_none().then(|| {
-        (
-            StepLanes::new(simd, |i| quantizer.step(i), rounding),
-            StepLanes::splat(simd, quantizer.ac, rounding),
-        )
-    });
-    let weighted =
-        |chunk: usize| StepLanes::new(simd, |i| quantizer.step(LANES * chunk + i), rounding);
-    let mut lanes;
     let mut count = 0;
     let zero = i32x8::splat(simd, 0);
     let mut error = u64x4::splat(simd, 0);
-    for (i, (c, l)) in c_chunks.iter().zip(l_chunks).enumerate() {
-        let steps = match &unweighted {
-            Some((first, _)) if i == 0 => first,
-            Some((_, rest)) => rest,
-            None => {
-                lanes = weighted(i);
-                &lanes
+    if quantizer.weighted.is_none() {
+        let ac = StepLanes::splat(simd, quantizer.ac, rounding);
+        if let (Some((c0, c_rest)), Some((l0, l_rest))) =
+            (c_chunks.split_first(), l_chunks.split_first_mut())
+        {
+            let dc = StepLanes::new(simd, |i| quantizer.step(i), rounding);
+            let c = i32x8::load_array_ref(simd, c0);
+            if ERROR && c.simd_eq(0).all_true() {
+                *l0 = [0; LANES];
+                if DEQUANT {
+                    d_chunks[0] = [0; LANES];
+                }
+            } else if c.unsigned_abs().simd_lt(dc.zero_below).all_true() {
+                *l0 = [0; LANES];
+                if DEQUANT {
+                    d_chunks[0] = [0; LANES];
+                }
+                if ERROR {
+                    add_error(&mut error, c, zero);
+                }
+            } else if DEQUANT {
+                let (level, dq) = quantize_lanes(quantizer, &dc, c);
+                if ERROR {
+                    add_error(&mut error, c, dq);
+                }
+                count += level.simd_ne(0).to_bitmask().count_ones() as usize;
+                level.store_slice(l0);
+                dq.store_slice(&mut d_chunks[0]);
+            } else {
+                let level = quantize_levels_lanes(quantizer, &dc, c);
+                count += level.simd_ne(0).to_bitmask().count_ones() as usize;
+                level.store_slice(l0);
             }
-        };
+            for (idx, (c, l)) in c_rest.iter().zip(l_rest).enumerate() {
+                let c = i32x8::load_array_ref(simd, c);
+                if ERROR && c.simd_eq(0).all_true() {
+                    *l = [0; LANES];
+                    if DEQUANT {
+                        d_chunks[idx + 1] = [0; LANES];
+                    }
+                    continue;
+                }
+                if c.unsigned_abs().simd_lt(ac.zero_below).all_true() {
+                    *l = [0; LANES];
+                    if DEQUANT {
+                        d_chunks[idx + 1] = [0; LANES];
+                    }
+                    if ERROR {
+                        add_error(&mut error, c, zero);
+                    }
+                    continue;
+                }
+                if DEQUANT {
+                    let (level, dq) = quantize_lanes(quantizer, &ac, c);
+                    if ERROR {
+                        add_error(&mut error, c, dq);
+                    }
+                    count += level.simd_ne(0).to_bitmask().count_ones() as usize;
+                    level.store_slice(l);
+                    dq.store_slice(&mut d_chunks[idx + 1]);
+                } else {
+                    let level = quantize_levels_lanes(quantizer, &ac, c);
+                    count += level.simd_ne(0).to_bitmask().count_ones() as usize;
+                    level.store_slice(l);
+                }
+            }
+        }
+        let n = c_tail.len();
+        if n > 0 {
+            let steps = if c_chunks.is_empty() {
+                &StepLanes::new(simd, |i| quantizer.step(i), rounding)
+            } else {
+                &ac
+            };
+            let mut c = [0; LANES];
+            c[..n].copy_from_slice(c_tail);
+            let c = i32x8::load_array_ref(simd, &c);
+            if DEQUANT {
+                let (level, dq) = quantize_lanes(quantizer, steps, c);
+                if ERROR {
+                    add_error(&mut error, c, dq);
+                }
+                count += level.simd_ne(0).to_bitmask().count_ones() as usize;
+                let (mut l, mut d) = ([0; LANES], [0; LANES]);
+                level.store_slice(&mut l);
+                dq.store_slice(&mut d);
+                l_tail.copy_from_slice(&l[..n]);
+                d_tail.copy_from_slice(&d[..n]);
+            } else {
+                let level = quantize_levels_lanes(quantizer, steps, c);
+                count += level.simd_ne(0).to_bitmask().count_ones() as usize;
+                let mut l = [0; LANES];
+                level.store_slice(&mut l);
+                l_tail.copy_from_slice(&l[..n]);
+            }
+        }
+        return (count, error.reduce_sum());
+    }
+    let weighted =
+        |chunk: usize| StepLanes::new(simd, |i| quantizer.step(LANES * chunk + i), rounding);
+    for (i, (c, l)) in c_chunks.iter().zip(l_chunks).enumerate() {
+        let lanes = weighted(i);
+        let steps = &lanes;
         let c = i32x8::load_array_ref(simd, c);
         if ERROR && c.simd_eq(0).all_true() {
             *l = [0; LANES];
@@ -482,14 +567,8 @@ fn quantize_kernel<S: Simd, const ERROR: bool, const DEQUANT: bool>(
     }
     let n = c_tail.len();
     if n > 0 {
-        let steps = match &unweighted {
-            Some((first, _)) if c_chunks.is_empty() => first,
-            Some((_, rest)) => rest,
-            None => {
-                lanes = weighted(c_chunks.len());
-                &lanes
-            }
-        };
+        let lanes = weighted(c_chunks.len());
+        let steps = &lanes;
         let mut c = [0; LANES];
         c[..n].copy_from_slice(c_tail);
         let c = i32x8::load_array_ref(simd, &c);
@@ -529,11 +608,11 @@ fn quantize_levels_lanes<S: Simd>(
     let estimate =
         u32x8::truncate_from(f32x8::float_from(a) * steps.reciprocal).min(steps.max_level);
     let candidate = (estimate + 1).min(steps.max_level);
-    let lo = steps
-        .recon(candidate)
-        .simd_le(a)
-        .select(candidate, estimate);
-    let r_lo = steps.recon(lo);
+    let r_est = steps.recon(estimate);
+    let r_cand = steps.recon(candidate);
+    let use_cand = r_cand.simd_le(a);
+    let lo = use_cand.select(candidate, estimate);
+    let r_lo = use_cand.select(r_cand, r_est);
     let below_max = lo.simd_lt(steps.max_level);
     let next = (lo + 1).min(steps.max_level);
     let gap = steps.recon(next) - r_lo;
@@ -557,11 +636,11 @@ fn quantize_lanes<S: Simd>(
     let estimate =
         u32x8::truncate_from(f32x8::float_from(a) * steps.reciprocal).min(steps.max_level);
     let candidate = (estimate + 1).min(steps.max_level);
-    let lo = steps
-        .recon(candidate)
-        .simd_le(a)
-        .select(candidate, estimate);
-    let r_lo = steps.recon(lo);
+    let r_est = steps.recon(estimate);
+    let r_cand = steps.recon(candidate);
+    let use_cand = r_cand.simd_le(a);
+    let lo = use_cand.select(candidate, estimate);
+    let r_lo = use_cand.select(r_cand, r_est);
     let below_max = lo.simd_lt(steps.max_level);
     let next = (lo + 1).min(steps.max_level);
     let gap = steps.recon(next) - r_lo;

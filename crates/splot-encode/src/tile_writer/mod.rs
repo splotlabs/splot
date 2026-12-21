@@ -1578,14 +1578,21 @@ pub(crate) fn snap_prediction(
             if modes.local_warp && syntax.compound_bases(leaf, &modes).is_err() {
                 modes.local_warp = false;
             }
-            let bases = syntax.compound_bases(leaf, &modes)?;
-            for (mv, base) in modes.mvs.iter_mut().zip(bases) {
-                if let Some(base) = base {
-                    *mv = if modes.amvd {
-                        snap_amvd(*mv, base)
-                    } else {
-                        snap_mv(*mv, base, step)
-                    };
+            if modes.local_warp
+                || matches!(
+                    modes.mode,
+                    CompoundMode::NewNear | CompoundMode::NearNew | CompoundMode::NewNew
+                )
+            {
+                let bases = syntax.compound_bases(leaf, &modes)?;
+                for (mv, base) in modes.mvs.iter_mut().zip(bases) {
+                    if let Some(base) = base {
+                        *mv = if modes.amvd {
+                            snap_amvd(*mv, base)
+                        } else {
+                            snap_mv(*mv, base, step)
+                        };
+                    }
                 }
             }
             InterPrediction::Compound(modes)

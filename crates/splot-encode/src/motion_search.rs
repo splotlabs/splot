@@ -23,7 +23,7 @@ use splot_recon::{InterpolationFilter, PlaneSlice, subpel_predict_block_strided_
 
 use std::sync::Arc;
 
-use fearless_simd::{Level, Simd, SimdBase, SimdCombine, SimdWiden, dispatch, u16x8, u32x4, u32x8};
+use crate::kernels::bilinear::{fast_bilinear_predict, fast_bilinear_sad, rounded_average};
 
 use crate::hme::{FrameMotion, Plane};
 use crate::intra_frame::PaddedSource;
@@ -200,15 +200,7 @@ impl MotionSearch {
         let build_coarse = builds_pyramid(fast_me, range);
         let (luma, stride, width, height) = source.luma();
         let (vis_w, vis_h) = source.visible_luma()?;
-        let ref_cap = if preset.fast_md.at(context) >= 2 {
-            if syntax.ref_backward_mask() == 0 && !(preset.palette || preset.fsc) {
-                1
-            } else {
-                syntax.reference_count().min(2)
-            }
-        } else {
-            syntax.reference_count()
-        };
+        let ref_cap = syntax.reference_count();
         let pad = if fast_me >= 3 && !build_coarse && !(preset.palette && preset.fsc) {
             usize::try_from(range + 8).unwrap_or(EDGE).min(EDGE)
         } else {
@@ -453,7 +445,7 @@ impl MotionSearch {
         select_hme_refs(&sads[..count], backward_mask, margin)
     }
 
-    fn hash_search_cost(
+    pub(crate) fn hash_search_cost(
         &self,
         ref_frame: usize,
         block: (usize, usize, usize, usize),
@@ -707,11 +699,24 @@ impl MotionSearch {
         let mut seen = [(0i32, 0i32); 16];
         let mut seen_len = 0usize;
         let cap = seed_cap.min(seen.len());
+        let open_own = open_loop.and_then(|leaf| leaf.seeds[0]);
+        let open_parent = open_loop.and_then(|leaf| leaf.seeds[1]);
+        let prioritized = [
+            seeds.first().copied(),
+            open_own,
+            Some(MotionVector::default()),
+            seeds.get(1).copied(),
+            open_parent,
+        ];
         let open_seeds = open_loop
             .iter()
-            .flat_map(|leaf| leaf.seeds.iter().flatten());
-        let zero = [MotionVector::default()];
-        for &seed in seeds.iter().chain(&zero).chain(open_seeds) {
+            .flat_map(|leaf| leaf.seeds.iter().flatten().copied());
+        for seed in prioritized
+            .into_iter()
+            .flatten()
+            .chain(seeds.iter().skip(2).copied())
+            .chain(open_seeds)
+        {
             if seen_len >= cap {
                 break;
             }
@@ -741,8 +746,11 @@ impl MotionSearch {
                 return (best.1, false, best.0, true);
             }
         }
-        if let Some((hpos, hcost, hsad)) =
-            ref_frame.and_then(|r| self.hash_search_cost(r, block, pred))
+        if (u64::from(best_sad) << decimate)
+            > (((width * height) as u64) << usize::from(width.max(height) >= 16))
+            && let Some((hpos, hcost, hsad)) = ref_frame
+                .filter(|&r| r == 0 || width.max(height) <= 32)
+                .and_then(|r| self.hash_search_cost(r, block, pred))
         {
             if hsad == 0 {
                 let (full_best_cost, best_exact) = if decimate == 0 {
@@ -840,7 +848,9 @@ impl MotionSearch {
                 (best.1, false, best.0, false)
             }
             _ => {
-                if best.0 <= (width * height) as u64 {
+                let area = (width * height) as u64;
+                let thresh = area >> if seed_cap <= 4 { 1 } else { 2 };
+                if (u64::from(best_sad) << decimate) <= thresh {
                     return (best.1, false, best.0, false);
                 }
                 let center = best.1;
@@ -987,11 +997,11 @@ impl MotionSearch {
             .ok_or(TileWriterError::Shape("reference frame"))?;
         let leaf_ref = syntax.ref_backward_mask() != 0;
         let seed_cap = if self.fast_me >= 3 && leaf_ref {
-            3
-        } else if self.fast_me >= 3 {
             4
+        } else if self.fast_me >= 3 {
+            5
         } else {
-            6
+            7
         };
         let (fullpel, vertical_axis, mut fullpel_cost, exact) = self.fast_fullpel_capped(
             (&reference.full, Some(ref_frame)),
@@ -1042,38 +1052,28 @@ impl MotionSearch {
         } else {
             self.subpel_sad_cost(syntax, ref_frame, block, mv, pred)?
         };
-        if self.subpel_depth == 0 {
-            return Ok((mv, best_cost));
-        }
-        if self.fast_me >= 3 && syntax.ref_backward_mask() != 0 {
-            let step = FULL / 2;
-            let offsets: &[(i32, i32)] = if vertical_axis {
-                &CARDINAL[..2]
-            } else {
-                &CARDINAL[2..]
-            };
-            let center = mv;
-            for &(dr, dc) in offsets {
-                let candidate = MotionVector {
-                    row: center.row + dr * step,
-                    col: center.col + dc * step,
-                };
-                let cost = self.subpel_sad_cost(syntax, ref_frame, block, candidate, pred)?;
-                if cost < best_cost {
-                    (best_cost, mv) = (cost, candidate);
-                }
-            }
+        if self.subpel_depth == 0 || (self.fast_me >= 3 && self.hash_index.is_some()) {
             return Ok((mv, best_cost));
         }
         let mut step = FULL / 2;
-        let max_depth = if self.fast_me >= 3 {
+        let leaf_ref = syntax.ref_backward_mask() != 0;
+        let max_depth = if self.fast_me >= 3 && (leaf_ref || block.2.min(block.3) >= 32) {
             1
         } else {
             self.subpel_depth.min(2)
         };
+        let offsets: &[(i32, i32)] = if self.fast_me >= 3 && (leaf_ref || block.2.min(block.3) >= 32) {
+            if vertical_axis {
+                &CARDINAL[..2]
+            } else {
+                &CARDINAL[2..]
+            }
+        } else {
+            &CARDINAL
+        };
         for depth in 0..max_depth {
             let center = mv;
-            for &(dr, dc) in &CARDINAL {
+            for &(dr, dc) in offsets {
                 let candidate = MotionVector {
                     row: center.row + dr * step,
                     col: center.col + dc * step,
@@ -1236,7 +1236,12 @@ impl MotionSearch {
         let satd = if let Some(satd) = self.integer_satd(ref_frame, block, mv) {
             satd
         } else {
-            let motion = (mv, InterpolationFilter::EightTap);
+            let filter = if self.fast_me >= 3 {
+                InterpolationFilter::Bilinear
+            } else {
+                InterpolationFilter::EightTap
+            };
+            let motion = (mv, filter);
             with_predictions(|[predicted, ..]| {
                 let n = predict_into_buf(syntax, ref_frame, block, motion, predicted)?;
                 self.satd(block, &predicted[..n])
@@ -1278,9 +1283,7 @@ impl MotionSearch {
                     if average.len() < n {
                         average.resize(n, 0);
                     }
-                    for ((&a, &b), dst) in p0[..n].iter().zip(&p1[..n]).zip(&mut average[..n]) {
-                        *dst = ((u32::from(a) + u32::from(b) + 1) >> 1) as u16;
-                    }
+                    rounded_average(&p0[..n], &p1[..n], &mut average[..n]);
                     return Ok(kernels().satd(
                         src,
                         self.source.full.stride,
@@ -1522,329 +1525,6 @@ impl MotionSearch {
             / self.mv_step;
         self.bits_cost(Bits(2 * u64::from(log2_q8(shell + 1)) + 256))
     }
-}
-
-/// Fast row-wise integer bilinear prediction into `dst` (stride = `width`).
-#[inline]
-fn fast_bilinear_predict(
-    pred: &[u16],
-    pred_stride: usize,
-    dst: &mut [u16],
-    dims: (usize, usize),
-    frac: (u32, u32),
-) {
-    dispatch!(Level::baseline(), simd => {
-        fast_bilinear_predict_simd(simd, pred, pred_stride, dst, dims, frac);
-    });
-}
-
-#[inline]
-fn fast_bilinear_predict_simd<S: Simd>(
-    simd: S,
-    pred: &[u16],
-    pred_stride: usize,
-    dst: &mut [u16],
-    (width, height): (usize, usize),
-    (xf, yf): (u32, u32),
-) {
-    let blend_row = |a: &[u16], b: &[u16], out: &mut [u16], w0: u32, w1: u32| {
-        let sw = width & !7;
-        if w0 == 4 {
-            for ((c0, c1), d) in a[..sw]
-                .chunks_exact(8)
-                .zip(b[..sw].chunks_exact(8))
-                .zip(out[..sw].chunks_exact_mut(8))
-            {
-                ((u16x8::from_slice(simd, c0) + u16x8::from_slice(simd, c1) + 1) >> 1)
-                    .store_slice(d);
-            }
-            for x in sw..width {
-                out[x] = ((u32::from(a[x]) + u32::from(b[x]) + 1) >> 1) as u16;
-            }
-        } else {
-            let (w0v, w1v) = (u16x8::splat(simd, w0 as u16), u16x8::splat(simd, w1 as u16));
-            for ((c0, c1), d) in a[..sw]
-                .chunks_exact(8)
-                .zip(b[..sw].chunks_exact(8))
-                .zip(out[..sw].chunks_exact_mut(8))
-            {
-                ((u16x8::from_slice(simd, c0) * w0v + u16x8::from_slice(simd, c1) * w1v + 4) >> 3)
-                    .store_slice(d);
-            }
-            for x in sw..width {
-                out[x] = ((u32::from(a[x]) * w0 + u32::from(b[x]) * w1 + 4) >> 3) as u16;
-            }
-        }
-    };
-    if yf == 0 {
-        for y in 0..height {
-            let p = &pred[y * pred_stride..=y * pred_stride + width];
-            let out = &mut dst[y * width..(y + 1) * width];
-            blend_row(&p[..width], &p[1..], out, 8 - xf, xf);
-        }
-    } else if xf == 0 {
-        for y in 0..height {
-            let p0 = &pred[y * pred_stride..y * pred_stride + width];
-            let p1 = &pred[(y + 1) * pred_stride..(y + 1) * pred_stride + width];
-            let out = &mut dst[y * width..(y + 1) * width];
-            blend_row(p0, p1, out, 8 - yf, yf);
-        }
-    } else if xf == 4 && yf == 4 {
-        for y in 0..height {
-            let p0 = &pred[y * pred_stride..=y * pred_stride + width];
-            let p1 = &pred[(y + 1) * pred_stride..=(y + 1) * pred_stride + width];
-            let out = &mut dst[y * width..(y + 1) * width];
-            let sw = width & !7;
-            for ((((c00, c01), c10), c11), d) in p0[..sw]
-                .chunks_exact(8)
-                .zip(p0[1..=sw].chunks_exact(8))
-                .zip(p1[..sw].chunks_exact(8))
-                .zip(p1[1..=sw].chunks_exact(8))
-                .zip(out[..sw].chunks_exact_mut(8))
-            {
-                let v00 = u16x8::from_slice(simd, c00);
-                let v01 = u16x8::from_slice(simd, c01);
-                let v10 = u16x8::from_slice(simd, c10);
-                let v11 = u16x8::from_slice(simd, c11);
-                ((v00 + v01 + v10 + v11 + 2) >> 2).store_slice(d);
-            }
-            for x in sw..width {
-                out[x] = ((u32::from(p0[x])
-                    + u32::from(p0[x + 1])
-                    + u32::from(p1[x])
-                    + u32::from(p1[x + 1])
-                    + 2)
-                    >> 2) as u16;
-            }
-        }
-    } else {
-        let (ix, iy) = (8 - xf, 8 - yf);
-        let (w00, w01, w10, w11) = (ix * iy, xf * iy, ix * yf, xf * yf);
-        let (k00, k01, k10, k11) = (
-            u16x8::splat(simd, w00 as u16),
-            u16x8::splat(simd, w01 as u16),
-            u16x8::splat(simd, w10 as u16),
-            u16x8::splat(simd, w11 as u16),
-        );
-        for y in 0..height {
-            let p0 = &pred[y * pred_stride..=y * pred_stride + width];
-            let p1 = &pred[(y + 1) * pred_stride..=(y + 1) * pred_stride + width];
-            let out = &mut dst[y * width..(y + 1) * width];
-            let mut x = 0;
-            while x + 8 <= width {
-                let s00 = u16x8::from_slice(simd, &p0[x..x + 8]);
-                let s01 = u16x8::from_slice(simd, &p0[x + 1..x + 9]);
-                let s10 = u16x8::from_slice(simd, &p1[x..x + 8]);
-                let s11 = u16x8::from_slice(simd, &p1[x + 1..x + 9]);
-                ((s00 * k00 + s01 * k01 + s10 * k10 + s11 * k11 + 32) >> 6)
-                    .store_slice(&mut out[x..x + 8]);
-                x += 8;
-            }
-            while x < width {
-                out[x] = ((u32::from(p0[x]) * w00
-                    + u32::from(p0[x + 1]) * w01
-                    + u32::from(p1[x]) * w10
-                    + u32::from(p1[x + 1]) * w11
-                    + 32)
-                    >> 6) as u16;
-                x += 1;
-            }
-        }
-    }
-}
-
-/// Fast row-wise integer bilinear SAD directly on padded `u16` planes.
-#[inline]
-fn fast_bilinear_sad(
-    src: &[u16],
-    src_stride: usize,
-    pred: &[u16],
-    pred_stride: usize,
-    dims: (usize, usize),
-    frac: (u32, u32),
-    row_step: usize,
-) -> u64 {
-    dispatch!(Level::baseline(), simd => {
-        fast_bilinear_sad_simd(simd, src, src_stride, pred, pred_stride, dims, frac, row_step)
-    })
-}
-
-#[inline]
-#[expect(clippy::too_many_arguments)]
-fn fast_bilinear_sad_simd<S: Simd>(
-    simd: S,
-    src: &[u16],
-    src_stride: usize,
-    pred: &[u16],
-    pred_stride: usize,
-    (width, height): (usize, usize),
-    (xf, yf): (u32, u32),
-    row_step: usize,
-) -> u64 {
-    let acc_diff = |acc: &mut u32x8<S>, a: u16x8<S>, b: u16x8<S>| {
-        let (lo, hi) = (a.max(b) - a.min(b)).widen();
-        *acc += lo.combine(hi);
-    };
-    let mut acc = u32x8::splat(simd, 0);
-    let mut scalar_sum = 0u64;
-    let n8 = width / 8;
-    let w8 = n8 * 8;
-    if yf == 0 {
-        if xf == 4 {
-            for y in (0..height).step_by(row_step) {
-                let s = &src[y * src_stride..y * src_stride + width];
-                let p = &pred[y * pred_stride..=y * pred_stride + width];
-                for ((sc, p0c), p1c) in s[..w8]
-                    .chunks_exact(8)
-                    .zip(p[..w8].chunks_exact(8))
-                    .zip(p[1..=w8].chunks_exact(8))
-                {
-                    let sv = u16x8::from_slice(simd, sc);
-                    let p0 = u16x8::from_slice(simd, p0c);
-                    let p1 = u16x8::from_slice(simd, p1c);
-                    acc_diff(&mut acc, sv, (p0 + p1 + 1) >> 1);
-                }
-                for x in w8..width {
-                    let interp = (u32::from(p[x]) + u32::from(p[x + 1]) + 1) >> 1;
-                    scalar_sum += u64::from(u32::from(s[x]).abs_diff(interp));
-                }
-            }
-        } else {
-            let ix = 8 - xf;
-            let (xf16, ix16) = (u16x8::splat(simd, xf as u16), u16x8::splat(simd, ix as u16));
-            for y in (0..height).step_by(row_step) {
-                let s = &src[y * src_stride..y * src_stride + width];
-                let p = &pred[y * pred_stride..=y * pred_stride + width];
-                for ((sc, p0c), p1c) in s[..w8]
-                    .chunks_exact(8)
-                    .zip(p[..w8].chunks_exact(8))
-                    .zip(p[1..=w8].chunks_exact(8))
-                {
-                    let sv = u16x8::from_slice(simd, sc);
-                    let p0 = u16x8::from_slice(simd, p0c);
-                    let p1 = u16x8::from_slice(simd, p1c);
-                    acc_diff(&mut acc, sv, (p0 * ix16 + p1 * xf16 + 4) >> 3);
-                }
-                for x in w8..width {
-                    let interp = (u32::from(p[x]) * ix + u32::from(p[x + 1]) * xf + 4) >> 3;
-                    scalar_sum += u64::from(u32::from(s[x]).abs_diff(interp));
-                }
-            }
-        }
-    } else if xf == 0 {
-        if yf == 4 {
-            for y in (0..height).step_by(row_step) {
-                let s = &src[y * src_stride..y * src_stride + width];
-                let p0 = &pred[y * pred_stride..y * pred_stride + width];
-                let p1 = &pred[(y + 1) * pred_stride..(y + 1) * pred_stride + width];
-                for ((sc, p0c), p1c) in s[..w8]
-                    .chunks_exact(8)
-                    .zip(p0[..w8].chunks_exact(8))
-                    .zip(p1[..w8].chunks_exact(8))
-                {
-                    let sv = u16x8::from_slice(simd, sc);
-                    let v0 = u16x8::from_slice(simd, p0c);
-                    let v1 = u16x8::from_slice(simd, p1c);
-                    acc_diff(&mut acc, sv, (v0 + v1 + 1) >> 1);
-                }
-                for x in w8..width {
-                    let interp = (u32::from(p0[x]) + u32::from(p1[x]) + 1) >> 1;
-                    scalar_sum += u64::from(u32::from(s[x]).abs_diff(interp));
-                }
-            }
-        } else {
-            let iy = 8 - yf;
-            let (yf16, iy16) = (u16x8::splat(simd, yf as u16), u16x8::splat(simd, iy as u16));
-            for y in (0..height).step_by(row_step) {
-                let s = &src[y * src_stride..y * src_stride + width];
-                let p0 = &pred[y * pred_stride..y * pred_stride + width];
-                let p1 = &pred[(y + 1) * pred_stride..(y + 1) * pred_stride + width];
-                for ((sc, p0c), p1c) in s[..w8]
-                    .chunks_exact(8)
-                    .zip(p0[..w8].chunks_exact(8))
-                    .zip(p1[..w8].chunks_exact(8))
-                {
-                    let sv = u16x8::from_slice(simd, sc);
-                    let v0 = u16x8::from_slice(simd, p0c);
-                    let v1 = u16x8::from_slice(simd, p1c);
-                    acc_diff(&mut acc, sv, (v0 * iy16 + v1 * yf16 + 4) >> 3);
-                }
-                for x in w8..width {
-                    let interp = (u32::from(p0[x]) * iy + u32::from(p1[x]) * yf + 4) >> 3;
-                    scalar_sum += u64::from(u32::from(s[x]).abs_diff(interp));
-                }
-            }
-        }
-    } else if xf == 4 && yf == 4 {
-        for y in (0..height).step_by(row_step) {
-            let s = &src[y * src_stride..y * src_stride + width];
-            let p0 = &pred[y * pred_stride..=y * pred_stride + width];
-            let p1 = &pred[(y + 1) * pred_stride..=(y + 1) * pred_stride + width];
-            for ((((sc, a), b), c), d) in s[..w8]
-                .chunks_exact(8)
-                .zip(p0[..w8].chunks_exact(8))
-                .zip(p0[1..=w8].chunks_exact(8))
-                .zip(p1[..w8].chunks_exact(8))
-                .zip(p1[1..=w8].chunks_exact(8))
-            {
-                let sv = u16x8::from_slice(simd, sc);
-                let v00 = u16x8::from_slice(simd, a);
-                let v01 = u16x8::from_slice(simd, b);
-                let v10 = u16x8::from_slice(simd, c);
-                let v11 = u16x8::from_slice(simd, d);
-                acc_diff(&mut acc, sv, (v00 + v01 + v10 + v11 + 2) >> 2);
-            }
-            for x in w8..width {
-                let interp = (u32::from(p0[x])
-                    + u32::from(p0[x + 1])
-                    + u32::from(p1[x])
-                    + u32::from(p1[x + 1])
-                    + 2)
-                    >> 2;
-                scalar_sum += u64::from(u32::from(s[x]).abs_diff(interp));
-            }
-        }
-    } else {
-        let (ix, iy) = (8 - xf, 8 - yf);
-        let (w00, w01, w10, w11) = (ix * iy, xf * iy, ix * yf, xf * yf);
-        let (k00, k01, k10, k11) = (
-            u32x4::splat(simd, w00),
-            u32x4::splat(simd, w01),
-            u32x4::splat(simd, w10),
-            u32x4::splat(simd, w11),
-        );
-        for y in (0..height).step_by(row_step) {
-            let s = &src[y * src_stride..y * src_stride + width];
-            let p0 = &pred[y * pred_stride..=y * pred_stride + width];
-            let p1 = &pred[(y + 1) * pred_stride..=(y + 1) * pred_stride + width];
-            for ((((sc, a), b), c), d) in s[..w8]
-                .chunks_exact(8)
-                .zip(p0[..w8].chunks_exact(8))
-                .zip(p0[1..=w8].chunks_exact(8))
-                .zip(p1[..w8].chunks_exact(8))
-                .zip(p1[1..=w8].chunks_exact(8))
-            {
-                let (slo, shi): (u32x4<S>, u32x4<S>) = u16x8::from_slice(simd, sc).widen();
-                let (a0, a1): (u32x4<S>, u32x4<S>) = u16x8::from_slice(simd, a).widen();
-                let (b0, b1): (u32x4<S>, u32x4<S>) = u16x8::from_slice(simd, b).widen();
-                let (c0, c1): (u32x4<S>, u32x4<S>) = u16x8::from_slice(simd, c).widen();
-                let (d0, d1): (u32x4<S>, u32x4<S>) = u16x8::from_slice(simd, d).widen();
-                let i0 = (a0 * k00 + b0 * k01 + c0 * k10 + d0 * k11 + 32) >> 6;
-                let i1 = (a1 * k00 + b1 * k01 + c1 * k10 + d1 * k11 + 32) >> 6;
-                acc += (slo.max(i0) - slo.min(i0)).combine(shi.max(i1) - shi.min(i1));
-            }
-            for x in w8..width {
-                let interp = (u32::from(p0[x]) * w00
-                    + u32::from(p0[x + 1]) * w01
-                    + u32::from(p1[x]) * w10
-                    + u32::from(p1[x + 1]) * w11
-                    + 32)
-                    >> 6;
-                scalar_sum += u64::from(u32::from(s[x]).abs_diff(interp));
-            }
-        }
-    }
-    (scalar_sum + u64::from(acc.reduce_sum())) * row_step as u64
 }
 
 /// The open-loop view of luma `block` in `field`: the square is the

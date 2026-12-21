@@ -1378,12 +1378,18 @@ fn forward_fast_dct_2d_with_tmp<S: Simd, const N: usize>(
     let (row_round, col_round) = (round_offset(tx.row_shift), round_offset(tx.col_shift));
     let mut row_vals = [i32x4::splat(simd, 0); N];
     let mut row_out = [i32x4::splat(simd, 0); N];
-    for (in_strip, out_strip) in input
-        .chunks_exact(4 * w)
-        .zip(tmp_slice.chunks_exact_mut(4 * w))
-    {
-        for (c, slot) in row_vals[..w].chunks_exact_mut(4).enumerate() {
-            slot.copy_from_slice(&load_block4(simd, in_strip, w, c * 4));
+    let mut y = 0;
+    while y + 4 <= h {
+        let in_strip = &input[y * w..(y + 4) * w];
+        let out_strip = &mut tmp_slice[y * w..(y + 4) * w];
+        let mut c = 0;
+        while c + 4 <= w {
+            let [v0, v1, v2, v3] = load_block4(simd, in_strip, w, c);
+            row_vals[c] = v0;
+            row_vals[c + 1] = v1;
+            row_vals[c + 2] = v2;
+            row_vals[c + 3] = v3;
+            c += 4;
         }
         fast_dct_1d(
             simd,
@@ -1394,15 +1400,23 @@ fn forward_fast_dct_2d_with_tmp<S: Simd, const N: usize>(
             tx.row_shift,
             rot,
         );
-        for (c, cols) in row_out[..w].as_chunks::<4>().0.iter().enumerate() {
-            store_block4(*cols, out_strip, w, c * 4);
+        let mut c = 0;
+        while c + 4 <= w {
+            store_block4(
+                [row_out[c], row_out[c + 1], row_out[c + 2], row_out[c + 3]],
+                out_strip,
+                w,
+                c,
+            );
+            c += 4;
         }
+        y += 4;
     }
     let mut col_vals = [i32x4::splat(simd, 0); N];
     let mut col_out = [i32x4::splat(simd, 0); N];
     for strip in (0..w).step_by(4) {
-        for (slot, row) in col_vals[..h].iter_mut().zip(tmp_slice.chunks_exact(w)) {
-            *slot = i32x4::from_slice(simd, &row[strip..strip + 4]);
+        for r in 0..h {
+            col_vals[r] = i32x4::from_slice(simd, &tmp_slice[r * w + strip..r * w + strip + 4]);
         }
         fast_dct_1d(
             simd,
@@ -1413,8 +1427,8 @@ fn forward_fast_dct_2d_with_tmp<S: Simd, const N: usize>(
             tx.col_shift,
             rot,
         );
-        for (out_row, &v) in coeffs.chunks_exact_mut(w).zip(&col_out[..h]) {
-            v.store_slice(&mut out_row[strip..strip + 4]);
+        for r in 0..h {
+            col_out[r].store_slice(&mut coeffs[r * w + strip..r * w + strip + 4]);
         }
     }
 }

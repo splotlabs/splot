@@ -18,6 +18,7 @@ use super::{
 
 trait WalkSymbol<E> {
     fn emit<const N: usize>(&mut self, cdf: &mut [u16], value: usize) -> Result<(), E>;
+    fn emit_zero<const N: usize>(&mut self, cdf: &mut [u16]) -> Result<(), E>;
     fn emit_dyn(&mut self, cdf: &mut [u16], value: usize) -> Result<(), E>;
 }
 
@@ -28,6 +29,12 @@ impl<E, F: FnMut(&mut [u16], usize) -> Result<(), E>> WalkSymbol<E> for FnWalk<F
     #[inline(always)]
     fn emit<const N: usize>(&mut self, cdf: &mut [u16], value: usize) -> Result<(), E> {
         (self.0)(cdf, value)
+    }
+
+    #[expect(clippy::inline_always, reason = "hot path of coefficient walk")]
+    #[inline(always)]
+    fn emit_zero<const N: usize>(&mut self, cdf: &mut [u16]) -> Result<(), E> {
+        (self.0)(cdf, 0)
     }
 
     #[inline]
@@ -52,6 +59,16 @@ where
         let value =
             u8::try_from(value).map_err(|_| EncoderSyntaxError::Unsupported("symbol value"))?;
         self.0.symbol_n::<N>(cdf, Symbol::new(value))?;
+        Ok(())
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "hot path of fixed-arity zero coefficient walk"
+    )]
+    #[inline(always)]
+    fn emit_zero<const N: usize>(&mut self, cdf: &mut [u16]) -> Result<(), E> {
+        self.0.symbol_zero_n::<N>(cdf)?;
         Ok(())
     }
 
@@ -235,6 +252,7 @@ impl IntraTileSyntax {
                 grid.is_low_frequency(row, col, plane)
             }
         };
+        let mut grid_clear_done = false;
         {
             let pos = usize::from(last_pos);
             let (row, col) = (pos >> log2_w, pos & width_mask);
@@ -247,6 +265,13 @@ impl IntraTileSyntax {
             let magnitude = raw.unsigned_abs();
             if CHECK_OOB && magnitude >= MAX_QUANT_MAGNITUDE {
                 return Ok(Some(raw));
+            }
+            if UNRECORDED {
+                grid.clear_nz();
+                grid_clear_done = true;
+                if !rest_scan.is_empty() {
+                    grid.push_nz(last_pos);
+                }
             }
             let level = magnitude.min(if is_lf { max_lf } else { max_hf });
             let base_levels = if is_lf {
@@ -290,7 +315,21 @@ impl IntraTileSyntax {
             }
             let cdf_row = if UNRECORDED && is_2d {
                 if plane == 0 {
-                    self.coeff_base_2d_luma_row(grid.level(), tx_size_ctx, (row, col, c), is_lf)?
+                    if !is_lf {
+                        let cdf = self.coeff_base_2d_luma_hf_row(
+                            grid.level(),
+                            tx_size_ctx,
+                            row,
+                            col,
+                        )?;
+                        if magnitude == 0 {
+                            walk.emit_zero::<4>(cdf)?;
+                            continue;
+                        }
+                        cdf
+                    } else {
+                        self.coeff_base_2d_luma_row(grid.level(), tx_size_ctx, (row, col, c), true)?
+                    }
                 } else {
                     self.coeff_base_2d_chroma_row(grid.level(), (plane, row, col), is_lf)?
                 }
@@ -312,11 +351,14 @@ impl IntraTileSyntax {
             };
             if magnitude == 0 {
                 if is_lf {
-                    walk.emit::<6>(cdf_row, 0)?;
+                    walk.emit_zero::<6>(cdf_row)?;
                 } else {
-                    walk.emit::<4>(cdf_row, 0)?;
+                    walk.emit_zero::<4>(cdf_row)?;
                 }
                 continue;
+            }
+            if grid_clear_done && c > 0 {
+                grid.push_nz(pos as u16);
             }
             let level = magnitude.min(if is_lf { max_lf } else { max_hf });
             let base_levels = if is_lf {

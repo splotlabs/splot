@@ -131,12 +131,14 @@ impl FastZeroCache {
 
     pub(crate) const fn rounding_q8(&self, inter: bool, qindex: u32) -> u32 {
         if self.enabled {
-            if qindex < 96 {
+            if self.non_ref && inter && !self.screen {
+                if qindex < 96 { 64 } else { 60 }
+            } else if qindex < 96 {
                 84
             } else if self.screen {
                 80
             } else if inter {
-                if self.non_ref { 60 } else { 68 }
+                68
             } else {
                 80
             }
@@ -173,7 +175,7 @@ impl FastZeroCache {
         tx: &TransformBlock,
         (qindex, bit_depth, rounding_q8): (u32, BitDepth, u32),
     ) -> bool {
-        if !self.enabled || qindex == 0 {
+        if !self.enabled || qindex == 0 || (!self.non_ref && (self.screen || qindex < 112)) {
             return false;
         }
         if tx.tx_type != crate::encoder_syntax::TxType::DctDct {
@@ -253,8 +255,11 @@ impl FastZeroCache {
             if self.screen {
                 return sad == 0;
             }
-            if sad <= ((zero_thresh << half_sum) >> 2) {
+            if sad <= ((zero_thresh << half_sum) >> if self.non_ref { 2 } else { 3 }) {
                 return true;
+            }
+            if !self.non_ref {
+                return false;
             }
             if qindex >= 96 && sad <= ((zero_thresh << half_sum) >> 1) {
                 let max_sse = ((zero_thresh << half_sum) >> 1).saturating_mul(3);
@@ -267,7 +272,11 @@ impl FastZeroCache {
                 && sad.saturating_mul(sad) <= sse_thresh.saturating_mul(area)
                 && kernels().sse(source, stride, prediction, pred_stride, dims) <= sse_thresh;
         }
-        let luma_thresh = zero_thresh << half_sum.saturating_sub(1);
+        let luma_thresh = if self.non_ref {
+            zero_thresh << half_sum.saturating_sub(1)
+        } else {
+            zero_thresh << half_sum.saturating_sub(2)
+        };
         if let Some(satd) = self.pending_luma_satd
             && self.pending_rect == (tx.x, tx.y, w, h)
         {
@@ -278,7 +287,8 @@ impl FastZeroCache {
         }
         let sad = u64::from(kernels().sad(source, stride, prediction, pred_stride, dims));
         if self.screen {
-            return sad == 0;
+            return sad == 0
+                || (qindex >= 120 && sad <= (zero_thresh << half_sum.saturating_sub(1)));
         }
         if sad <= luma_thresh {
             return true;

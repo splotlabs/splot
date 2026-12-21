@@ -228,11 +228,17 @@ fn code_coeffs_with_eob(
         let max_hf = crate::encoder_syntax::visible_max_level(false, plane);
         let min_max_level = max_lf.min(max_hf);
         let check_dir_sign = plane == 0 && !is_2d;
-        for &pos_u16 in scan[1..eob].iter().rev() {
+        let nz_only = grid.nz_valid();
+        let tail: &[u16] = if nz_only {
+            grid.nz_positions()
+        } else {
+            &scan[1..eob]
+        };
+        let mut step = |pos_u16: u16| -> Result<()> {
             let pos = usize::from(pos_u16);
             let raw = levels[pos];
-            if raw == 0 {
-                continue;
+            if !nz_only && raw == 0 {
+                return Ok(());
             }
             let quant = raw.unsigned_abs();
             let negative = usize::from(raw < 0);
@@ -263,6 +269,16 @@ fn code_coeffs_with_eob(
                 }
             }
             cul_level = (cul_level + quant).min(4);
+            Ok(())
+        };
+        if nz_only {
+            for &pos_u16 in tail {
+                step(pos_u16)?;
+            }
+        } else {
+            for &pos_u16 in tail.iter().rev() {
+                step(pos_u16)?;
+            }
         }
         let dc_pos = usize::from(scan[0]);
         let dc_raw = levels[dc_pos];

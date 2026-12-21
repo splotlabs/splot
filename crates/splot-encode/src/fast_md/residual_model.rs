@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+//! Fast transform-type and secondary-transform model ranking helpers.
+
+use super::*;
+use crate::tx_choice;
+
+impl SourceResidualCoder<'_> {
+    /// The offered luma `types` of `tx`: the `keep` with the lowest
+    /// [`Self::model_cost`] in symbol order, then the others in symbol order.
+    pub(crate) fn model_order(
+        &mut self,
+        syntax: &mut IntraTileSyntax,
+        tx: &TransformBlock,
+        prediction: &[u16],
+        types: &[TxType],
+        keep: usize,
+    ) -> core::result::Result<splot_core::tile::InlineVec<TxType, 16>, TileWriterError> {
+        #[cfg(test)]
+        tx_choice::record_tx_evals(types.len());
+        let mut ranked = self.model_ranking(syntax, tx, prediction, types)?;
+        let (best, rest) = ranked.split_at_mut(keep);
+        best.sort_unstable_by_key(|&(_, index)| index);
+        rest.sort_unstable_by_key(|&(_, index)| index);
+        let mut ordered = splot_core::tile::InlineVec::empty(TxType::DctDct);
+        for &(_, index) in &ranked {
+            ordered
+                .push(types[index])
+                .ok_or(TileWriterError::Shape("more luma transform types than 16"))?;
+        }
+        Ok(ordered)
+    }
+
+    /// `(model cost, index)` of each of `types`, lowest cost first (ties in
+    /// symbol order).
+    pub(crate) fn model_ranking(
+        &mut self,
+        syntax: &mut IntraTileSyntax,
+        tx: &TransformBlock,
+        prediction: &[u16],
+        types: &[TxType],
+    ) -> core::result::Result<splot_core::tile::InlineVec<(u128, usize), 16>, TileWriterError> {
+        let mut ranked = splot_core::tile::InlineVec::empty((0u128, 0usize));
+        if types.is_empty() {
+            return Ok(ranked);
+        }
+        let mut scratch = core::mem::take(&mut self.scratch);
+        let mut levels = core::mem::take(&mut self.pair[0]);
+        syntax.set_scalar_trial(true);
+        let found = self
+            .source_residual(tx, prediction, &mut scratch[0])
+            .and_then(|size| {
+                for (index, &tx_type) in types.iter().enumerate() {
+                    let tx = TransformBlock { tx_type, ..*tx };
+                    let cost = self.model_cost(syntax, &tx, size, &mut scratch, &mut levels)?;
+                    ranked
+                        .push((cost.unwrap_or(u128::MAX), index))
+                        .ok_or(TileWriterError::Shape("more luma transform types than 16"))?;
+                }
+                Ok(())
+            });
+        syntax.set_scalar_trial(self.candidate || self.trial || self.scalar);
+        self.scratch = scratch;
+        self.pair[0] = levels;
+        found?;
+        ranked.sort_unstable();
+        Ok(ranked)
+    }
+
+    /// Model cost in RDOQ units for one transform of the shared residual.
+    fn model_cost(
+        &self,
+        syntax: &mut IntraTileSyntax,
+        tx: &TransformBlock,
+        size: (u32, u32),
+        [residual, coeffs, dequant]: &mut [Vec<i32>; 3],
+        levels: &mut Vec<i32>,
+    ) -> core::result::Result<Option<u128>, TileWriterError> {
+        let (params, forward) =
+            self.forward_residual(tx, syntax, false, size, residual, (coeffs, None))?;
+        let len = forward.coeff_width() * forward.coeff_height();
+        let mut user_4x4 = [0u8; 16];
+        let block = self.rdoq_block(tx, &params, &forward, &mut user_4x4)?;
+        let lambda_q8 = self.coeff_lambda_q8(tx)?;
+        let quantizer = block.quantizer(DEADZONE_ROUNDING_Q8).map_err(kernel)?;
+        levels.resize(len, 0);
+        if dequant.len() < len {
+            dequant.resize(len, 0);
+        }
+        let dequant_slice = &mut dequant[..len];
+        let (_, error) = kernels()
+            .quantize_error(&quantizer, &coeffs[..len], levels, dequant_slice)
+            .map_err(kernel)?;
+        let parity = syntax.parity_hiding(tx);
+        let moved = hide(
+            parity,
+            (&block, &coeffs[..len], lambda_q8),
+            None::<&mut CdfCoeffRates>,
+            (levels, dequant_slice),
+        )?;
+        let eob = eob(tx, levels)?;
+        if eob > 0
+            && syntax
+                .inferred_luma_tx_type(tx, eob)?
+                .is_some_and(|t| t != tx.tx_type)
+        {
+            return Ok(None);
+        }
+        let rate = block_rate(syntax, &mut RateSink::frozen(), tx, levels, false)?;
+        if rate == Bits::IMPOSSIBLE {
+            return Ok(None);
+        }
+        let error = u128::try_from((i128::from(error) << 16) + moved).unwrap_or(0);
+        Ok(Some(error + u128::from(lambda_q8) * u128::from(rate.0)))
+    }
+
+    /// The secondary transform of the first `sets` sets whose outputs keep the
+    /// most energy of the primary coefficients of `tx`.
+    pub(crate) fn ist_choice(
+        &mut self,
+        syntax: &mut IntraTileSyntax,
+        tx: &TransformBlock,
+        prediction: &[u16],
+        sets: u8,
+    ) -> core::result::Result<Ist, TileWriterError> {
+        let sets = sets.min(syntax.ist_sets(tx)?);
+        let mut scratch = core::mem::take(&mut self.scratch);
+        let [residual, coeffs, work] = &mut scratch;
+        let found = self.forward(
+            tx,
+            syntax,
+            syntax.uses_tcq(tx),
+            prediction,
+            residual,
+            coeffs,
+        );
+        let mut best = (0, Ist::OFF);
+        if let Ok((_, forward)) = &found {
+            let len = forward.coeff_width() * forward.coeff_height();
+            if work.len() < len {
+                work.resize(len, 0);
+            }
+            for set in 0..sets {
+                for sec_tx_type in 1..=3 {
+                    let ist = Ist { sec_tx_type, set };
+                    let Some(params) =
+                        syntax.secondary_transform(&TransformBlock { ist, ..*tx })?
+                    else {
+                        continue;
+                    };
+                    let layout = secondary_transform_layout(&params)?;
+                    work[..len].copy_from_slice(&coeffs[..len]);
+                    kernels()
+                        .forward_ist(&layout, &mut work[..len])
+                        .map_err(kernel)?;
+                    let energy: u64 = layout.inputs[..layout.n]
+                        .iter()
+                        .map(|&pos| u64::from(work[usize::from(pos)].unsigned_abs()).pow(2))
+                        .sum();
+                    if energy > best.0 {
+                        best = (energy, ist);
+                    }
+                }
+            }
+        }
+        self.scratch = scratch;
+        found?;
+        Ok(best.1)
+    }
+
+    /// `D + lambda * R` of luma block `tx` coded as `levels`, from its exact
+    /// reconstruction and the frozen CDF rows; `None` when the decoder would
+    /// infer another type for the levels.
+    pub(crate) fn luma_cost(
+        &mut self,
+        syntax: &mut IntraTileSyntax,
+        tx: &TransformBlock,
+        prediction: &[u16],
+        levels: &[i32],
+    ) -> core::result::Result<Option<u128>, TileWriterError> {
+        let eob = eob(tx, levels)?;
+        if eob > 0
+            && syntax
+                .inferred_luma_tx_type(tx, eob)?
+                .is_some_and(|t| t != tx.tx_type)
+            || tx.ist != Ist::OFF && !syntax.ist_coded(tx, eob)?
+        {
+            return Ok(None);
+        }
+        let distortion = if eob == 0 {
+            self.source.sse(tx, prediction)?
+        } else {
+            tx_choice::reconstruct(
+                syntax,
+                prediction,
+                tx,
+                levels,
+                (self.qindex, self.bit_depth),
+                &mut self.recon,
+            )?;
+            self.source.sse(tx, &self.recon.recon)?
+        };
+        let cost = RdCost {
+            distortion,
+            rate: block_rate(syntax, &mut RateSink::frozen(), tx, levels, false)?,
+        };
+        Ok(Some(cost.cost(self.lambda)))
+    }
+}
