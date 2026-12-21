@@ -521,10 +521,12 @@ impl SearchTrace {
         &mut self,
         node: PartitionNode,
         partition: Partition,
-        cost: Option<(RdCost, u128)>,
+        cost: Option<RdCost>,
+        lambda: crate::rd::Lambda,
         outcome: PartitionOutcome,
     ) -> Option<usize> {
         let block = node.block_id(self.tile);
+        let cost = cost.map(|cost| (cost, cost.cost(lambda)));
         self.push(DecisionKind::PartitionTrials, block, |block| {
             DecisionEvent::Partition(PartitionTrial {
                 block,

@@ -2267,9 +2267,8 @@ impl PartitionSearch for TrialCoder<'_, '_> {
         cost: Option<RdCost>,
         outcome: PartitionOutcome,
     ) -> Option<usize> {
-        let (lambda, trace) = (self.lambda, self.coder.trace.as_mut()?);
-        let cost = cost.map(|cost| (cost, cost.cost(lambda)));
-        trace.partition_trial(node, partition, cost, outcome)
+        let trace = self.coder.trace.as_mut()?;
+        trace.partition_trial(node, partition, cost, self.lambda, outcome)
     }
 
     fn trace_selected(&mut self, trial: usize) {
