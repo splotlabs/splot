@@ -505,7 +505,8 @@ impl Search<'_> {
             .consumed_bits;
         let format = off.info().pixel_format();
         let shift = format.subsampling_x().max(format.subsampling_y());
-        let size = (base_luma_unit >> shift).max(64 >> format.subsampling_y());
+        let luma_size = best.params.lr_luma_unit_size.unwrap_or(base_luma_unit);
+        let size = (luma_size >> shift).max(64 >> format.subsampling_y());
         let base = best;
         best = self.chroma(base.clone(), input, (preset, off_bits), size)?;
         let chroma_sizes = if self.fast_level >= 2 {
