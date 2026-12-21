@@ -349,32 +349,28 @@ fn sad_rows<S: Simd>(
                     let (width, height) = dims;
                     let mut acc0 = vdupq_n_u32(0);
                     let mut acc1 = vdupq_n_u32(0);
-                    if width == 8 {
-                        for y in 0..height {
-                            let a = &src[y * src_stride..y * src_stride + 8];
-                            let b = &pred[y * pred_stride..y * pred_stride + 8];
-                            let va: uint16x8_t = u16x8::from_slice(t, a).into();
-                            let vb: uint16x8_t = u16x8::from_slice(t, b).into();
-                            acc0 = vpadalq_u16(acc0, vabdq_u16(va, vb));
-                        }
-                        return vaddvq_u32(acc0);
-                    }
-                    for y in 0..height {
-                        let a = &src[y * src_stride..y * src_stride + width];
-                        let b = &pred[y * pred_stride..y * pred_stride + width];
-                        let (a_chunks, a_rem) = a.as_chunks::<16>();
-                        let (b_chunks, b_rem) = b.as_chunks::<16>();
-                        for (a16, b16) in a_chunks.iter().zip(b_chunks) {
-                            let va0: uint16x8_t = u16x8::from_slice(t, &a16[..8]).into();
-                            let vb0: uint16x8_t = u16x8::from_slice(t, &b16[..8]).into();
-                            let va1: uint16x8_t = u16x8::from_slice(t, &a16[8..]).into();
-                            let vb1: uint16x8_t = u16x8::from_slice(t, &b16[8..]).into();
+                    for (a, b) in src
+                        .chunks(src_stride)
+                        .zip(pred.chunks(pred_stride))
+                        .take(height)
+                    {
+                        let (a, b) = (&a[..width], &b[..width]);
+                        let (ac16, ar16) = a.as_chunks::<16>();
+                        let (bc16, br16) = b.as_chunks::<16>();
+                        for (ca, cb) in ac16.iter().zip(bc16) {
+                            let (a8, _) = ca.as_chunks::<8>();
+                            let (b8, _) = cb.as_chunks::<8>();
+                            let va0: uint16x8_t = u16x8::from_slice(t, &a8[0]).into();
+                            let vb0: uint16x8_t = u16x8::from_slice(t, &b8[0]).into();
+                            let va1: uint16x8_t = u16x8::from_slice(t, &a8[1]).into();
+                            let vb1: uint16x8_t = u16x8::from_slice(t, &b8[1]).into();
                             acc0 = vpadalq_u16(acc0, vabdq_u16(va0, vb0));
                             acc1 = vpadalq_u16(acc1, vabdq_u16(va1, vb1));
                         }
-                        if a_rem.len() == 8 {
-                            let va: uint16x8_t = u16x8::from_slice(t, a_rem).into();
-                            let vb: uint16x8_t = u16x8::from_slice(t, b_rem).into();
+                        for (ca, cb) in ar16.as_chunks::<8>().0.iter().zip(br16.as_chunks::<8>().0)
+                        {
+                            let va: uint16x8_t = u16x8::from_slice(t, ca).into();
+                            let vb: uint16x8_t = u16x8::from_slice(t, cb).into();
                             acc0 = vpadalq_u16(acc0, vabdq_u16(va, vb));
                         }
                     }
@@ -731,26 +727,40 @@ fn residual_kernel<S: Simd>(
             }
         }
         8 => {
-            for y in 0..rows {
-                let a = load_u16_as_i32(simd, &src[y * src_stride..y * src_stride + 8]);
-                let b = load_u16_as_i32(simd, &pred[y * pred_stride..y * pred_stride + 8]);
-                (a - b).store_slice(&mut out[y * 8..y * 8 + 8]);
+            for ((src_row, pred_row), dst_row) in src
+                .chunks(src_stride)
+                .zip(pred.chunks(pred_stride))
+                .zip(out.chunks_exact_mut(8))
+                .take(rows)
+            {
+                let a = load_u16_as_i32(simd, &src_row[..8]);
+                let b = load_u16_as_i32(simd, &pred_row[..8]);
+                (a - b).store_slice(dst_row);
             }
         }
         _ => {
-            for y in 0..rows {
-                let src_row = &src[y * src_stride..y * src_stride + width];
-                let pred_row = &pred[y * pred_stride..y * pred_stride + width];
-                let dst_row = &mut out[y * width..y * width + width];
-                let mut x = 0;
-                while x + 16 <= width {
-                    let lo = load_u16_as_i32(simd, &src_row[x..x + 8])
-                        - load_u16_as_i32(simd, &pred_row[x..x + 8]);
-                    let hi = load_u16_as_i32(simd, &src_row[x + 8..x + 16])
-                        - load_u16_as_i32(simd, &pred_row[x + 8..x + 16]);
-                    lo.store_slice(&mut dst_row[x..x + 8]);
-                    hi.store_slice(&mut dst_row[x + 8..x + 16]);
-                    x += 16;
+            let groups = width / 16;
+            for ((src_row, pred_row), dst_row) in src
+                .chunks(src_stride)
+                .zip(pred.chunks(pred_stride))
+                .zip(out.chunks_exact_mut(width))
+                .take(rows)
+            {
+                let ((a_chunks, _), (b_chunks, _), (dst_chunks, _)) = (
+                    src_row[..width].as_chunks::<16>(),
+                    pred_row[..width].as_chunks::<16>(),
+                    dst_row.as_chunks_mut::<16>(),
+                );
+                for ((a, b), dst) in a_chunks
+                    .iter()
+                    .zip(b_chunks.iter())
+                    .zip(dst_chunks.iter_mut())
+                    .take(groups)
+                {
+                    let lo = load_u16_as_i32(simd, &a[..8]) - load_u16_as_i32(simd, &b[..8]);
+                    let hi = load_u16_as_i32(simd, &a[8..]) - load_u16_as_i32(simd, &b[8..]);
+                    lo.store_slice(&mut dst[..8]);
+                    hi.store_slice(&mut dst[8..]);
                 }
             }
         }

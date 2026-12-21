@@ -452,7 +452,9 @@ fn write_fast_node<S: crate::symbol_encoder::SymbolSink>(
         let min_l2 = u32::from(state.inputs.preset.min_block_log2.at(state.inputs.context));
         let max_l2 = u32::from(state.inputs.preset.max_block_log2);
         let screen = state.inputs.preset.palette || state.inputs.preset.fsc;
-        let max_zero_sad = if screen {
+        let max_zero_sad = if state.inputs.level < 2 {
+            Some(if screen { 0 } else { (nw * nh) as u64 / 4 })
+        } else if screen {
             Some(0)
         } else if state.coder.qindex >= 128 {
             Some((nw * nh) as u64 / 4)
@@ -462,7 +464,7 @@ fn write_fast_node<S: crate::symbol_encoder::SymbolSink>(
             None
         };
         if let Some(max_zero_sad) = max_zero_sad
-            && nw <= 64
+            && (state.inputs.level < 2 || nw <= 64)
             && (min_l2..=max_l2).contains(&nw.ilog2())
             && options.allows(Partition::None)
             && codable_children(walk.syntax, node, Partition::None)?
@@ -1275,8 +1277,9 @@ fn choose_inter_leaf(
             );
         let try_drl = inputs.level == 1
             || (is_base && best.is_some_and(|(_, dist, ..)| dist > area.saturating_mul(5)));
-        let try_comp_new =
-            is_base || best.is_some_and(|(_, dist, ..)| dist > area.saturating_mul(5));
+        let try_comp_new = inputs.level == 1
+            || is_base
+            || best.is_some_and(|(_, dist, ..)| dist > area.saturating_mul(5));
         let mut try_comp = |comp: InterPrediction, bits: u32| -> crate::tile_writer::Result<()> {
             if let Ok(mvs) = syntax.inter_mvs(leaf, comp) {
                 if inputs.level >= 2 && best_sad != u64::MAX {
@@ -1301,12 +1304,15 @@ fn choose_inter_leaf(
             Ok(())
         };
         try_comp(InterPrediction::Compound(base_comp), 4)?;
-        if is_base
-            || (inputs.level == 1
-                && ref0_mvs
-                    .as_ref()
-                    .is_none_or(|m| m.near.first().copied() != Some(m.global)))
-        {
+        if try_drl {
+            for drl in [[0, 1], [1, 0]] {
+                try_comp(
+                    InterPrediction::Compound(CompoundModes { drl, ..base_comp }),
+                    5,
+                )?;
+            }
+        }
+        if inputs.level == 1 || is_base {
             try_comp(
                 InterPrediction::Compound(CompoundModes {
                     mode: CompoundMode::GlobalGlobal,
@@ -1331,27 +1337,6 @@ fn choose_inter_leaf(
                 }),
                 6,
             )?;
-        }
-        if try_drl && let Ok(pairs) = syntax.near_near_mvs(leaf, (0, 1)) {
-            for target in [[0, 1], [1, 0]] {
-                if let Some(&(_, mvs)) = pairs.iter().find(|&&(drl, _)| drl == target) {
-                    let comp = InterPrediction::Compound(CompoundModes {
-                        drl: target,
-                        ..base_comp
-                    });
-                    let dist = motion.prediction_satd(
-                        syntax,
-                        &[(0, mvs[0]), (1, mvs[1])],
-                        eval_filter,
-                        rect,
-                    )?;
-                    let rate_sad = rate_scale * motion.bits_cost(Bits::whole(5));
-                    let cost = dist.saturating_add(rate_sad);
-                    if best.is_none_or(|(b_cost, ..)| cost < b_cost) {
-                        best = Some((cost, dist, 5, LeafChoice::inter(comp), None));
-                    }
-                }
-            }
         }
     }
 

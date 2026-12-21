@@ -131,7 +131,7 @@ impl IntraTileSyntax {
         (levels, width, eob): (&[i32], usize, usize),
         symbol: impl FnMut(&mut [u16], usize) -> Result<(), E>,
     ) -> Result<(), E> {
-        let _ = self.code_coeff_levels_with::<E, false>(
+        let _ = self.code_coeff_levels_with::<E, false, false>(
             tx,
             grid,
             (levels, width, eob),
@@ -156,18 +156,27 @@ impl IntraTileSyntax {
             && !grid.hidden
             && let Some(session) = symbols.try_fast_coeff_session()
         {
-            return self.code_coeff_levels_with::<E, true>(
+            return self.code_coeff_levels_with::<E, true, true>(
                 tx,
                 grid,
                 (levels, width, eob),
                 FastWalk(session),
             );
         }
-        self.code_coeff_levels_with::<E, true>(tx, grid, (levels, width, eob), SinkWalk(symbols))
+        self.code_coeff_levels_with::<E, true, true>(
+            tx,
+            grid,
+            (levels, width, eob),
+            SinkWalk(symbols),
+        )
     }
 
     #[inline]
-    fn code_coeff_levels_with<E: From<EncoderSyntaxError>, const CHECK_OOB: bool>(
+    fn code_coeff_levels_with<
+        E: From<EncoderSyntaxError>,
+        const CHECK_OOB: bool,
+        const RECORD_NZ: bool,
+    >(
         &mut self,
         tx: &TransformBlock,
         grid: &mut CoeffLevels,
@@ -189,7 +198,7 @@ impl IntraTileSyntax {
         let has_tcq = grid.tcq_state().is_some();
         if !has_tcq && !grid.hidden && !levels.is_empty() && (width, height) == grid.extent() {
             return if !self.is_recording_journal() {
-                self.code_coeff_levels_fast::<E, true, CHECK_OOB>(
+                self.code_coeff_levels_fast::<E, true, CHECK_OOB, RECORD_NZ>(
                     tx,
                     grid,
                     (levels, width, scan),
@@ -198,7 +207,7 @@ impl IntraTileSyntax {
                     walk,
                 )
             } else {
-                self.code_coeff_levels_fast::<E, false, CHECK_OOB>(
+                self.code_coeff_levels_fast::<E, false, CHECK_OOB, false>(
                     tx,
                     grid,
                     (levels, width, scan),
@@ -265,6 +274,7 @@ impl IntraTileSyntax {
         E: From<EncoderSyntaxError>,
         const UNRECORDED: bool,
         const CHECK_OOB: bool,
+        const RECORD_NZ: bool,
     >(
         &mut self,
         tx: &TransformBlock,
@@ -307,7 +317,7 @@ impl IntraTileSyntax {
             if CHECK_OOB && magnitude >= MAX_QUANT_MAGNITUDE {
                 return Ok(Some(raw));
             }
-            if UNRECORDED {
+            if UNRECORDED && RECORD_NZ {
                 grid.clear_nz();
                 grid_clear_done = true;
                 if !rest_scan.is_empty() {

@@ -699,30 +699,13 @@ impl MotionSearch {
         let mut seen = [(0i32, 0i32); 16];
         let mut seen_len = 0usize;
         let cap = seed_cap.min(seen.len());
-        let open_own = open_loop.and_then(|leaf| leaf.seeds[0]);
-        let open_parent = open_loop.and_then(|leaf| leaf.seeds[1]);
-        let prioritized = [
-            seeds.first().copied(),
-            open_own,
-            Some(MotionVector::default()),
-            seeds.get(1).copied(),
-            open_parent,
-        ];
-        let open_seeds = open_loop
-            .iter()
-            .flat_map(|leaf| leaf.seeds.iter().flatten().copied());
-        for seed in prioritized
-            .into_iter()
-            .flatten()
-            .chain(seeds.iter().skip(2).copied())
-            .chain(open_seeds)
-        {
+        let mut try_seed = |seed: MotionVector| -> bool {
             if seen_len >= cap {
-                break;
+                return false;
             }
             let pos = (seed.col.div_euclid(FULL), seed.row.div_euclid(FULL));
             if seen[..seen_len].contains(&pos) {
-                continue;
+                return true;
             }
             seen[seen_len] = pos;
             seen_len += 1;
@@ -731,6 +714,42 @@ impl MotionSearch {
             {
                 best = (cost, pos);
                 best_sad = sad;
+            }
+            true
+        };
+        let open_seeds = open_loop
+            .iter()
+            .flat_map(|leaf| leaf.seeds.iter().flatten().copied());
+        if self.fast_me >= 2 {
+            let open_own = open_loop.and_then(|leaf| leaf.seeds[0]);
+            let open_parent = open_loop.and_then(|leaf| leaf.seeds[1]);
+            let prioritized = [
+                seeds.first().copied(),
+                open_own,
+                Some(MotionVector::default()),
+                seeds.get(1).copied(),
+                open_parent,
+            ];
+            for seed in prioritized
+                .into_iter()
+                .flatten()
+                .chain(seeds.iter().skip(2).copied())
+                .chain(open_seeds)
+            {
+                if !try_seed(seed) {
+                    break;
+                }
+            }
+        } else {
+            for seed in seeds
+                .iter()
+                .copied()
+                .chain(core::iter::once(MotionVector::default()))
+                .chain(open_seeds)
+            {
+                if !try_seed(seed) {
+                    break;
+                }
             }
         }
         if best_sad == 0 {
@@ -746,10 +765,11 @@ impl MotionSearch {
                 return (best.1, false, best.0, true);
             }
         }
-        if (u64::from(best_sad) << decimate)
-            > (((width * height) as u64) << usize::from(width.max(height) >= 16))
+        if (self.fast_me < 2
+            || (u64::from(best_sad) << decimate)
+                > (((width * height) as u64) << usize::from(width.max(height) >= 16)))
             && let Some((hpos, hcost, hsad)) = ref_frame
-                .filter(|&r| r == 0 || width.max(height) <= 32)
+                .filter(|&r| self.fast_me < 2 || r == 0 || width.max(height) <= 32)
                 .and_then(|r| self.hash_search_cost(r, block, pred))
         {
             if hsad == 0 {
@@ -848,10 +868,16 @@ impl MotionSearch {
                 (best.1, false, best.0, false)
             }
             _ => {
-                let area = (width * height) as u64;
-                let thresh = area >> if seed_cap <= 4 { 1 } else { 2 };
-                if (u64::from(best_sad) << decimate) <= thresh {
-                    return (best.1, false, best.0, false);
+                if self.fast_me < 2 {
+                    if best.0 <= (width * height) as u64 {
+                        return (best.1, false, best.0, false);
+                    }
+                } else {
+                    let area = (width * height) as u64;
+                    let thresh = area >> if seed_cap <= 4 { 1 } else { 2 };
+                    if (u64::from(best_sad) << decimate) <= thresh {
+                        return (best.1, false, best.0, false);
+                    }
                 }
                 let center = best.1;
                 let mut next = best;
@@ -1000,8 +1026,10 @@ impl MotionSearch {
             4
         } else if self.fast_me >= 3 {
             5
-        } else {
+        } else if self.fast_me >= 2 {
             7
+        } else {
+            6
         };
         let (fullpel, vertical_axis, mut fullpel_cost, exact) = self.fast_fullpel_capped(
             (&reference.full, Some(ref_frame)),
