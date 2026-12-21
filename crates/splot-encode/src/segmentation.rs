@@ -277,9 +277,12 @@ fn assign_static_segments(
         return;
     }
     let shift = u32::from(bit_depth.bits().saturating_sub(8));
-    let q8 = (qindex >> shift).max(1);
-    let skip_thresh = u64::from((q8 / 12).max(2));
-    let globalmv_thresh = u64::from((q8 / 6).max(4));
+    let q8 = qindex.saturating_sub(shift * 24).max(1);
+    if q8 < 115 {
+        return;
+    }
+    let skip_thresh = u64::from((q8 / 64).clamp(1, 2));
+    let globalmv_thresh = u64::from((q8 / 12).clamp(4, 12));
     let (sub_x_flag, sub_y_flag) = chroma.subsampling();
     let (sub_x, sub_y) = (usize::from(sub_x_flag), usize::from(sub_y_flag));
     let has_chroma = !chroma.is_monochrome() && src_planes.len() >= 3;
