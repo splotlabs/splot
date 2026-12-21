@@ -9,7 +9,7 @@ use splot_core::coefficient::{LF_NUM_BASE_LEVELS, NUM_BASE_LEVELS};
 use splot_core::symbol::Symbol;
 use splot_core::write::WriteError;
 
-use crate::symbol_encoder::SymbolSink;
+use crate::symbol_encoder::{FastCoeffSession, SymbolSink};
 
 use super::{
     CoeffLevels, EncoderSyntaxError, IntraTileSyntax, MAX_QUANT_MAGNITUDE, TransformBlock,
@@ -18,6 +18,7 @@ use super::{
 
 trait WalkSymbol<E> {
     fn emit<const N: usize>(&mut self, cdf: &mut [u16], value: usize) -> Result<(), E>;
+    fn emit_zero<const N: usize>(&mut self, cdf: &mut [u16]) -> Result<(), E>;
     fn emit_dyn(&mut self, cdf: &mut [u16], value: usize) -> Result<(), E>;
 }
 
@@ -28,6 +29,12 @@ impl<E, F: FnMut(&mut [u16], usize) -> Result<(), E>> WalkSymbol<E> for FnWalk<F
     #[inline(always)]
     fn emit<const N: usize>(&mut self, cdf: &mut [u16], value: usize) -> Result<(), E> {
         (self.0)(cdf, value)
+    }
+
+    #[expect(clippy::inline_always, reason = "hot path of coefficient walk")]
+    #[inline(always)]
+    fn emit_zero<const N: usize>(&mut self, cdf: &mut [u16]) -> Result<(), E> {
+        (self.0)(cdf, 0)
     }
 
     #[inline]
@@ -43,15 +50,17 @@ where
     E: From<EncoderSyntaxError> + From<WriteError>,
     S: SymbolSink,
 {
-    #[expect(
-        clippy::inline_always,
-        reason = "hot path of fixed-arity coefficient walk"
-    )]
-    #[inline(always)]
+    #[inline]
     fn emit<const N: usize>(&mut self, cdf: &mut [u16], value: usize) -> Result<(), E> {
         let value =
             u8::try_from(value).map_err(|_| EncoderSyntaxError::Unsupported("symbol value"))?;
-        self.0.symbol_n::<N>(cdf, Symbol::new(value))?;
+        self.0.symbol_coeff_n::<N>(cdf, Symbol::new(value))?;
+        Ok(())
+    }
+
+    #[inline]
+    fn emit_zero<const N: usize>(&mut self, cdf: &mut [u16]) -> Result<(), E> {
+        self.0.symbol_zero_n::<N>(cdf)?;
         Ok(())
     }
 
@@ -60,6 +69,43 @@ where
         let value =
             u8::try_from(value).map_err(|_| EncoderSyntaxError::Unsupported("symbol value"))?;
         self.0.symbol(cdf, Symbol::new(value))?;
+        Ok(())
+    }
+}
+
+struct FastWalk<'a>(FastCoeffSession<'a>);
+
+impl<E> WalkSymbol<E> for FastWalk<'_>
+where
+    E: From<EncoderSyntaxError> + From<WriteError>,
+{
+    #[expect(
+        clippy::inline_always,
+        reason = "hot path of fixed-arity coefficient walk"
+    )]
+    #[inline(always)]
+    fn emit<const N: usize>(&mut self, cdf: &mut [u16], value: usize) -> Result<(), E> {
+        let value =
+            u8::try_from(value).map_err(|_| EncoderSyntaxError::Unsupported("symbol value"))?;
+        self.0.emit_n::<N>(cdf, value)?;
+        Ok(())
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "hot path of fixed-arity zero coefficient walk"
+    )]
+    #[inline(always)]
+    fn emit_zero<const N: usize>(&mut self, cdf: &mut [u16]) -> Result<(), E> {
+        self.0.emit_zero_n::<N>(cdf)?;
+        Ok(())
+    }
+
+    #[inline]
+    fn emit_dyn(&mut self, cdf: &mut [u16], value: usize) -> Result<(), E> {
+        let value =
+            u8::try_from(value).map_err(|_| EncoderSyntaxError::Unsupported("symbol value"))?;
+        self.0.emit_dyn(cdf, value)?;
         Ok(())
     }
 }
@@ -85,7 +131,7 @@ impl IntraTileSyntax {
         (levels, width, eob): (&[i32], usize, usize),
         symbol: impl FnMut(&mut [u16], usize) -> Result<(), E>,
     ) -> Result<(), E> {
-        let _ = self.code_coeff_levels_with::<E, false>(
+        let _ = self.code_coeff_levels_with::<E, false, false>(
             tx,
             grid,
             (levels, width, eob),
@@ -105,11 +151,32 @@ impl IntraTileSyntax {
         (levels, width, eob): (&[i32], usize, usize),
         symbols: &mut impl SymbolSink,
     ) -> Result<Option<i32>, E> {
-        self.code_coeff_levels_with::<E, true>(tx, grid, (levels, width, eob), SinkWalk(symbols))
+        if !self.is_recording_journal()
+            && grid.tcq_state().is_none()
+            && !grid.hidden
+            && let Some(session) = symbols.try_fast_coeff_session()
+        {
+            return self.code_coeff_levels_with::<E, true, true>(
+                tx,
+                grid,
+                (levels, width, eob),
+                FastWalk(session),
+            );
+        }
+        self.code_coeff_levels_with::<E, true, true>(
+            tx,
+            grid,
+            (levels, width, eob),
+            SinkWalk(symbols),
+        )
     }
 
     #[inline]
-    fn code_coeff_levels_with<E: From<EncoderSyntaxError>, const CHECK_OOB: bool>(
+    fn code_coeff_levels_with<
+        E: From<EncoderSyntaxError>,
+        const CHECK_OOB: bool,
+        const RECORD_NZ: bool,
+    >(
         &mut self,
         tx: &TransformBlock,
         grid: &mut CoeffLevels,
@@ -131,7 +198,7 @@ impl IntraTileSyntax {
         let has_tcq = grid.tcq_state().is_some();
         if !has_tcq && !grid.hidden && !levels.is_empty() && (width, height) == grid.extent() {
             return if !self.is_recording_journal() {
-                self.code_coeff_levels_fast::<E, true, CHECK_OOB>(
+                self.code_coeff_levels_fast::<E, true, CHECK_OOB, RECORD_NZ>(
                     tx,
                     grid,
                     (levels, width, scan),
@@ -140,7 +207,7 @@ impl IntraTileSyntax {
                     walk,
                 )
             } else {
-                self.code_coeff_levels_fast::<E, false, CHECK_OOB>(
+                self.code_coeff_levels_fast::<E, false, CHECK_OOB, false>(
                     tx,
                     grid,
                     (levels, width, scan),
@@ -207,6 +274,7 @@ impl IntraTileSyntax {
         E: From<EncoderSyntaxError>,
         const UNRECORDED: bool,
         const CHECK_OOB: bool,
+        const RECORD_NZ: bool,
     >(
         &mut self,
         tx: &TransformBlock,
@@ -235,6 +303,7 @@ impl IntraTileSyntax {
                 grid.is_low_frequency(row, col, plane)
             }
         };
+        let mut grid_clear_done = false;
         {
             let pos = usize::from(last_pos);
             let (row, col) = (pos >> log2_w, pos & width_mask);
@@ -247,6 +316,13 @@ impl IntraTileSyntax {
             let magnitude = raw.unsigned_abs();
             if CHECK_OOB && magnitude >= MAX_QUANT_MAGNITUDE {
                 return Ok(Some(raw));
+            }
+            if UNRECORDED && RECORD_NZ {
+                grid.clear_nz();
+                grid_clear_done = true;
+                if !rest_scan.is_empty() {
+                    grid.push_nz(last_pos);
+                }
             }
             let level = magnitude.min(if is_lf { max_lf } else { max_hf });
             let base_levels = if is_lf {
@@ -285,16 +361,35 @@ impl IntraTileSyntax {
                 levels.get(pos).copied().unwrap_or(0)
             };
             let magnitude = raw.unsigned_abs();
-            if CHECK_OOB && magnitude >= MAX_QUANT_MAGNITUDE {
-                return Ok(Some(raw));
-            }
             let cdf_row = if UNRECORDED && is_2d {
                 if plane == 0 {
-                    self.coeff_base_2d_luma_row(grid.level(), tx_size_ctx, (row, col, c), is_lf)?
+                    if !is_lf {
+                        let cdf =
+                            self.coeff_base_2d_luma_hf_row(grid.level(), tx_size_ctx, row, col)?;
+                        if magnitude == 0 {
+                            walk.emit_zero::<4>(cdf)?;
+                            continue;
+                        }
+                        if CHECK_OOB && magnitude >= MAX_QUANT_MAGNITUDE {
+                            return Ok(Some(raw));
+                        }
+                        cdf
+                    } else {
+                        if CHECK_OOB && magnitude >= MAX_QUANT_MAGNITUDE {
+                            return Ok(Some(raw));
+                        }
+                        self.coeff_base_2d_luma_row(grid.level(), tx_size_ctx, (row, col, c), true)?
+                    }
                 } else {
+                    if CHECK_OOB && magnitude >= MAX_QUANT_MAGNITUDE {
+                        return Ok(Some(raw));
+                    }
                     self.coeff_base_2d_chroma_row(grid.level(), (plane, row, col), is_lf)?
                 }
             } else if UNRECORDED {
+                if CHECK_OOB && magnitude >= MAX_QUANT_MAGNITUDE {
+                    return Ok(Some(raw));
+                }
                 self.coeff_base_cdf_walk_unrecorded(
                     grid,
                     (plane, tx_size_ctx, tx_class),
@@ -302,6 +397,9 @@ impl IntraTileSyntax {
                     is_lf,
                 )?
             } else {
+                if CHECK_OOB && magnitude >= MAX_QUANT_MAGNITUDE {
+                    return Ok(Some(raw));
+                }
                 self.coeff_base_cdf_walk_with_hidden(
                     grid,
                     (plane, tx_size_ctx, tx_class, 0),
@@ -312,11 +410,14 @@ impl IntraTileSyntax {
             };
             if magnitude == 0 {
                 if is_lf {
-                    walk.emit::<6>(cdf_row, 0)?;
+                    walk.emit_zero::<6>(cdf_row)?;
                 } else {
-                    walk.emit::<4>(cdf_row, 0)?;
+                    walk.emit_zero::<4>(cdf_row)?;
                 }
                 continue;
+            }
+            if grid_clear_done && c > 0 {
+                grid.push_nz(pos as u16);
             }
             let level = magnitude.min(if is_lf { max_lf } else { max_hf });
             let base_levels = if is_lf {

@@ -251,7 +251,7 @@ impl FastZeroCache {
         if tx.plane > 0 {
             let sad = u64::from(kernels().sad(source, stride, prediction, pred_stride, dims));
             if self.screen {
-                return sad == 0;
+                return sad == 0 || sad <= ((zero_thresh << half_sum) >> 3);
             }
             if sad <= ((zero_thresh << half_sum) >> 2) {
                 return true;
@@ -278,7 +278,7 @@ impl FastZeroCache {
         }
         let sad = u64::from(kernels().sad(source, stride, prediction, pred_stride, dims));
         if self.screen {
-            return sad == 0;
+            return sad == 0 || sad <= (luma_thresh >> 3);
         }
         if sad <= luma_thresh {
             return true;

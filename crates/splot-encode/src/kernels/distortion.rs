@@ -871,26 +871,18 @@ fn satd_kernel<S: Simd>(
                 b.0.get(..7 * pred_stride + 8),
             ) {
                 let mut bits = u16x8::splat(simd, 0);
-                let diffs_u16: [(u16x8<S>, u16x8<S>); 8] = core::array::from_fn(|i| {
+                let mut v: [i16x8<S>; 8] = core::array::from_fn(|i| {
                     let va = u16x8::from_slice(simd, &a[i * src_stride..i * src_stride + 8]);
                     let vb = u16x8::from_slice(simd, &b[i * pred_stride..i * pred_stride + 8]);
                     bits |= va | vb;
-                    (va, vb)
+                    va.bitcast::<i16x8<S>>() - vb.bitcast::<i16x8<S>>()
                 });
                 if (bits & u16x8::splat(simd, !0xFFu16)).reduce_max() == 0 {
-                    let mut v: [i16x8<S>; 8] = diffs_u16
-                        .map(|(va, vb)| va.bitcast::<i16x8<S>>() - vb.bitcast::<i16x8<S>>());
                     hadamard_columns(&mut v);
                     total += row_hadamard_magnitudes_8_i16(simd, v);
                     continue;
                 }
-                let mut cols: [i32x8<S>; 8] = diffs_u16.map(|(va, vb)| {
-                    let (a_lo, a_hi) = va.widen();
-                    let (b_lo, b_hi) = vb.widen();
-                    a_lo.combine(a_hi).bitcast::<i32x8<S>>()
-                        - b_lo.combine(b_hi).bitcast::<i32x8<S>>()
-                });
-                hadamard_columns(&mut cols);
+                let cols = column_hadamard_8(simd, (a, src_stride), (b, pred_stride));
                 row_hadamard_magnitudes(simd, cols)
             } else {
                 let cols = column_hadamard_8(simd, a, b);

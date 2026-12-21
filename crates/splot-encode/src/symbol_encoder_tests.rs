@@ -572,3 +572,62 @@ fn symbol_decoder_suspend_and_resume_matches_continuous_decode() {
         Err(splot_core::error::Error::InvalidSymbolDecoderState { .. })
     ));
 }
+
+#[test]
+fn fast_coeff_session_leaves_encoder_and_cdf_unchanged_on_error() {
+    let config = SymbolEncoderConfig {
+        cdf_validation: CdfValidationMode::Trusted,
+        cdf_update: CdfUpdateMode::Enabled,
+        max_output_bytes: usize::MAX,
+        max_operations: usize::MAX,
+    };
+    let mut encoder = SymbolEncoder::with_config(config);
+    let mut ok_cdf = [16_384u16, 0, 0];
+    {
+        let mut session = encoder.try_fast_coeff_session().unwrap();
+        session.emit_zero_n::<2>(&mut ok_cdf).unwrap();
+    }
+    let snapshot = |e: &SymbolEncoder| {
+        (
+            e.range,
+            e.low,
+            e.low_bits,
+            e.coded_bits,
+            e.symbol_count,
+            e.operation_count,
+            e.settled.clone(),
+        )
+    };
+    let snapshot_cdf = ok_cdf;
+    let snapshot_state = snapshot(&encoder);
+
+    let mut bad_rate_cdf = [16_384u16, 33];
+    {
+        let mut session = encoder.try_fast_coeff_session().unwrap();
+        assert!(matches!(
+            session.emit_zero_n::<2>(&mut bad_rate_cdf),
+            Err(WriteError::InvalidSymbolCdf { .. })
+        ));
+        assert!(matches!(
+            session.emit_n::<2>(&mut ok_cdf, 2),
+            Err(WriteError::SymbolOutOfRange { .. })
+        ));
+    }
+    assert_eq!(ok_cdf, snapshot_cdf);
+    assert_eq!(snapshot(&encoder), snapshot_state);
+
+    let mut degenerated_cdf = [0u16, 16_384, 0];
+    {
+        let mut session = encoder.try_fast_coeff_session().unwrap();
+        assert!(matches!(
+            session.emit_zero_n::<2>(&mut degenerated_cdf),
+            Err(WriteError::SymbolArithmeticRange)
+        ));
+        assert!(matches!(
+            session.emit_n::<2>(&mut degenerated_cdf, 0),
+            Err(WriteError::SymbolArithmeticRange)
+        ));
+    }
+    assert_eq!(degenerated_cdf, [0u16, 16_384, 0]);
+    assert_eq!(snapshot(&encoder), snapshot_state);
+}
