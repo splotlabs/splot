@@ -28,9 +28,9 @@ use crate::tile_writer::TileWriterError;
 
 /// Custom quantizer-matrix level used by `PresetParams::quant_matrices == 4`.
 ///
-/// Sits in the middle of `0..15` so blocks larger than 8x8 (which fall back to
-/// the built-in `Quantizer_Matrix[8]` table per § 7.14.4) share a gentle tilt
-/// with the user-defined `<= 8x8` matrices.
+/// Sits toward the flatter end of `0..15` so blocks larger than 8x8 (which
+/// fall back to the built-in `Quantizer_Matrix[12]` table per § 7.14.4) share
+/// a gentle tilt with the user-defined `<= 8x8` matrices.
 pub(crate) const USER_QM_LEVEL: u8 = 12;
 
 /// Radial frequency-tilt slopes at `(fx, fy) = (7, 7)` (`r^2 = 98`):

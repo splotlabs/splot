@@ -525,13 +525,18 @@ pub(crate) fn quant_of(lambda_log2: i32) -> (i16, i16) {
 
 /// Aligns per-superblock `(offset, lambda_log2)` tuples onto the `delta_q_res`
 /// step grid (`step = 1 << delta_q_res`) matching sequential differential
-/// coding, clearing `lambda_log2` on superblocks that snap to `0`. Returns
+/// coding, clearing `lambda_log2` whenever the final offset is `0`. Returns
 /// `false` if every superblock snaps to `0`.
 pub(crate) fn snap_delta_q_grid(quant: &mut [(i16, i16)], delta_q_res: u8) -> bool {
     let step = 1i16 << delta_q_res;
     let half_step = step >> 1;
     if quant.iter().all(|&(offset, _)| offset.abs() <= half_step) {
         return false;
+    }
+    for sb_quant in quant.iter_mut() {
+        if sb_quant.0 == 0 {
+            *sb_quant = (0, 0);
+        }
     }
     if step > 1 {
         let mut coded = 0i16;
@@ -666,8 +671,9 @@ pub(crate) fn ssim_lambda_log2(
 }
 
 /// Computes `qindex`-aware variance boost `lambda_log2` offsets per superblock.
-/// Only smooth superblocks below the frame mean and low-variance ceiling receive
-/// negative (quality-boosting) shifts; textured superblocks are never penalized.
+/// Smooth superblocks below the frame mean receive negative (quality-boosting)
+/// shifts; textured superblocks above the mean receive bounded positive shifts
+/// (`<= +36`).
 pub(crate) fn variance_boost_lambda_log2(
     luma: &[u16],
     (width, height): (usize, usize),
@@ -1228,5 +1234,12 @@ mod tests {
             variance_boost_lambda_log2(&ten_bit, (w, h), BitDepth::Ten, (2, 1, 32), 40, 160 + 48),
             high_q
         );
+    }
+
+    #[test]
+    fn snap_delta_q_grid_clears_zero_offset_lambda_at_step_one() {
+        let mut quant = vec![(0, 12), (-1, -18), (0, -9)];
+        assert!(snap_delta_q_grid(&mut quant, 0));
+        assert_eq!(quant, vec![(0, 0), (-1, -18), (0, 0)]);
     }
 }
