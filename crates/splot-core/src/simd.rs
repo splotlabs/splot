@@ -292,10 +292,7 @@ macro_rules! with_simd {
         }
     }};
 }
-/// Runs `$body` in the target-feature scope of `$simd`.
-///
-/// A closure or helper that the compiler keeps out of line does not inherit the scope. Wrap its body in its own
-/// `in_scope!`, or every vector operation in it becomes a call when the build targets baseline x86-64.
+/// Runs `$body` in the target-feature scope of `$simd`; a closure in it that stays out of line needs a scope of its own.
 #[macro_export]
 macro_rules! in_scope {
     ($simd:expr, $body:expr) => {{

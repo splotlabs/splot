@@ -55,8 +55,8 @@ fn widen_u8_64<S: Simd>(simd: S, values: u8x64<S>) -> [i16x16<S>; 4] {
 #[expect(clippy::inline_always)]
 #[inline(always)]
 fn flatten_pairs<S: Simd>(pairs: [(i32x8<S>, i32x8<S>); 4]) -> [i32x8<S>; 8] {
-    let [(a, b), (c, d), (e, f), (g, h)] = pairs;
-    [a, b, c, d, e, f, g, h]
+    let [(a0, a1), (b0, b1), (c0, c1), (d0, d1)] = pairs;
+    [a0, a1, b0, b1, c0, c1, d0, d1]
 }
 
 #[expect(clippy::inline_always)]
@@ -233,7 +233,7 @@ pub(super) fn scale_index_row<S: Simd>(simd: S, scale: &mut [i16], index: &[i16]
                         let idx = load_clamped(src);
                         let vals = lookup_scale_u16_64(simd, &tables, packed, idx, extra_bits);
                         store_i16_blocks(vals, dst);
-                    })
+                    });
                 });
             }
             ScaleTable::Wide { .. } => {}
@@ -259,7 +259,7 @@ fn add_flat_noise_lanes<S: Simd, L: GrainLanes>(
             let r0 = add_noise_vector(simd, o0, scale, i16x16::load_array_ref(simd, &g[0]), params);
             let r1 = add_noise_vector(simd, o1, scale, i16x16::load_array_ref(simd, &g[1]), params);
             L::store32(r0, r1, out);
-        })
+        });
     });
 }
 
@@ -342,7 +342,7 @@ fn add_luma_noise_u8<S: Simd>(
                 });
                 simd.combine_u8x32(sums[0].narrow(sums[1]), sums[2].narrow(sums[3]))
                     .store_array(out);
-            })
+            });
         });
         Ok(())
     })
@@ -367,7 +367,7 @@ fn add_luma_noise_u16<S: Simd>(
                 let orig = load_u16_64(simd, samples);
                 let scale = lookup_scale_u16_64(simd, &tables, packed, orig, params.extra_bits);
                 apply_noise_u16_64(simd, orig, scale, grain, out, params);
-            })
+            });
         });
         Ok(())
     })
@@ -473,7 +473,7 @@ fn add_wide_scale_noise_lanes<S: Simd, L: GrainLanes>(
             apply_wide_scale_block(
                 simd, out, samples, idx, grain, &planes, tail, bit_depth, params,
             );
-        })
+        });
     });
 }
 

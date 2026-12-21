@@ -868,7 +868,7 @@ pub(super) mod generic {
                     top = bottom;
                 }
             }
-        })
+        });
     }
 
     #[inline(never)]
