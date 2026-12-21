@@ -52,38 +52,38 @@ mod tests {
         ss: usize,
         pred: &[u16],
         ps: usize,
-        w: usize,
-        h: usize,
+        width: usize,
+        height: usize,
     ) -> u64 {
         let mut total = 0u64;
-        for by in (0..h).step_by(8) {
-            for bx in (0..w).step_by(8) {
-                let mut m = [[0i32; 8]; 8];
-                for y in 0..8 {
-                    for x in 0..8 {
-                        m[y][x] = i32::from(src[(by + y) * ss + bx + x])
-                            - i32::from(pred[(by + y) * ps + bx + x]);
+        for by in (0..height).step_by(8) {
+            for bx in (0..width).step_by(8) {
+                let mut mat = [[0i32; 8]; 8];
+                for dy in 0..8 {
+                    for dx in 0..8 {
+                        mat[dy][dx] = i32::from(src[(by + dy) * ss + bx + dx])
+                            - i32::from(pred[(by + dy) * ps + bx + dx]);
                     }
                 }
-                let fwht8 = |a: &mut [i32; 8]| {
+                let fwht8 = |lane: &mut [i32; 8]| {
                     for step in [1usize, 2, 4] {
                         for base in (0..8).step_by(step * 2) {
-                            for j in 0..step {
-                                let (x, y) = (a[base + j], a[base + j + step]);
-                                a[base + j] = x + y;
-                                a[base + j + step] = x - y;
+                            for idx in 0..step {
+                                let (lo, hi) = (lane[base + idx], lane[base + idx + step]);
+                                lane[base + idx] = lo + hi;
+                                lane[base + idx + step] = lo - hi;
                             }
                         }
                     }
                 };
-                for row in &mut m {
+                for row in &mut mat {
                     fwht8(row);
                 }
-                for x in 0..8 {
-                    let mut col = core::array::from_fn(|y| m[y][x]);
+                for col_idx in 0..8 {
+                    let mut col = core::array::from_fn(|row_idx| mat[row_idx][col_idx]);
                     fwht8(&mut col);
-                    for c in col {
-                        total += c.unsigned_abs() as u64;
+                    for coeff in col {
+                        total += coeff.unsigned_abs() as u64;
                     }
                 }
             }

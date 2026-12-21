@@ -408,10 +408,10 @@ pub(crate) fn colours_nearest_sorted_v4_impl(samples: &[u16], midpoints: &[u16],
         [m0, m1, m2, m3] => colours_nearest_mc(samples, &[*m0, *m1, *m2, *m3], out),
         [m0, m1, m2, m3, m4] => colours_nearest_mc(samples, &[*m0, *m1, *m2, *m3, *m4], out),
         [m0, m1, m2, m3, m4, m5] => {
-            colours_nearest_mc(samples, &[*m0, *m1, *m2, *m3, *m4, *m5], out)
+            colours_nearest_mc(samples, &[*m0, *m1, *m2, *m3, *m4, *m5], out);
         }
         [m0, m1, m2, m3, m4, m5, m6] => {
-            colours_nearest_mc(samples, &[*m0, *m1, *m2, *m3, *m4, *m5, *m6], out)
+            colours_nearest_mc(samples, &[*m0, *m1, *m2, *m3, *m4, *m5, *m6], out);
         }
         _ => {}
     }
