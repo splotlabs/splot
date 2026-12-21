@@ -627,8 +627,12 @@ fn evaluate(
             .filter_map(|(&delta, &on)| on.then_some(delta))
             .sum();
         let cost = rd(distortion, header + flag_bits, input.lambda);
+        let unchanged = flags == on || !flags.iter().any(|&f| f);
         on = flags;
         result = Some((cost, offsets));
+        if unchanged {
+            break;
+        }
     }
     let (cost, offsets) = result.unwrap_or((i128::MAX, Vec::new()));
     let ccso_offset_idx = CcsoOffsets::from_iter_checked(offsets.iter().map(|&(index, _)| index))
@@ -744,11 +748,74 @@ fn unit_row_stats(
         .map_err(coding("ccso taps"))?;
     let mut stats = vec![CcsoStats::default(); planes * ladder.len() * grid.cols];
     let mut bands = vec![CcsoStats::default(); if wide { planes * grid.cols } else { 0 }];
-    let mut gathered = [Vec::new(), Vec::new(), Vec::new()];
     let tiles = tile_starts(input);
     let x_clamps: Vec<(isize, isize)> = (0..grid.cols)
         .map(|col| luma_clamp(tiles.1, col << grid.luma_size_log2, luma_width))
         .collect();
+    let mut unique_taps: Vec<[(isize, isize); 2]> = Vec::new();
+    let tap_indices: Vec<usize> = taps
+        .iter()
+        .map(|pair| {
+            unique_taps
+                .iter()
+                .position(|existing| existing == pair)
+                .unwrap_or_else(|| {
+                    let idx = unique_taps.len();
+                    unique_taps.push(*pair);
+                    idx
+                })
+        })
+        .collect();
+    let mut center_buf = Vec::new();
+    let mut tap_bufs: Vec<[Vec<u16>; 2]> = vec![[Vec::new(), Vec::new()]; unique_taps.len()];
+    let luma_samples = luma.samples();
+    let gather_row = |dst: &mut Vec<u16>,
+                      y_luma: isize,
+                      (min_y, max_y): (isize, isize),
+                      (dx, dy): (isize, isize),
+                      (width, sub_x): (usize, usize),
+                      unit_x: &dyn Fn(usize) -> usize| {
+        let ly = (y_luma + dy).clamp(min_y, max_y) as usize;
+        dst.clear();
+        let Some(luma_row) = luma_samples.get(ly * luma_stride..ly * luma_stride + luma_width)
+        else {
+            dst.resize(width, 0);
+            return;
+        };
+        if sub_x == 0 && dx == 0 {
+            dst.extend_from_slice(&luma_row[..width]);
+            return;
+        }
+        for (col, &(min_x, max_x)) in x_clamps.iter().enumerate() {
+            let x0 = unit_x(col);
+            let x1 = unit_x(col + 1);
+            if x0 >= x1 {
+                continue;
+            }
+            if sub_x == 0 {
+                let first_in = (min_x - dx).max(x0 as isize) as usize;
+                let last_ex = (max_x + 1 - dx).min(x1 as isize).max(first_in as isize) as usize;
+                let left_fill = first_in.min(x1) - x0;
+                if left_fill > 0 {
+                    dst.resize(dst.len() + left_fill, luma_row[min_x as usize]);
+                }
+                if last_ex > first_in {
+                    let src_start = (first_in as isize + dx) as usize;
+                    let len = last_ex - first_in;
+                    dst.extend_from_slice(&luma_row[src_start..src_start + len]);
+                }
+                let right_fill = x1 - last_ex.min(x1);
+                if right_fill > 0 {
+                    dst.resize(dst.len() + right_fill, luma_row[max_x as usize]);
+                }
+            } else {
+                for x in x0..x1 {
+                    let lx = (((x << sub_x) as isize) + dx).clamp(min_x, max_x) as usize;
+                    dst.push(luma_row[lx]);
+                }
+            }
+        }
+    };
     for (plane, id) in [PlaneId::Y, PlaneId::U, PlaneId::V]
         .into_iter()
         .enumerate()
@@ -771,17 +838,32 @@ fn unit_row_stats(
         let (min_y, max_y) = luma_clamp(tiles.0, row << grid.luma_size_log2, luma_height);
         for y in top..bottom {
             let y_luma = (y << sub_y) as isize;
-            let luma_at = |dx: isize, dy: isize, x: usize| {
-                let ly = (y_luma + dy).clamp(min_y, max_y) as usize;
-                let (min_x, max_x) = x_clamps[(x << sub_x) >> grid.luma_size_log2];
-                let lx = (((x << sub_x) as isize) + dx).clamp(min_x, max_x) as usize;
-                luma.samples()
-                    .get(ly * luma_stride + lx)
-                    .copied()
-                    .unwrap_or(0)
-            };
-            gathered[0].clear();
-            gathered[0].extend((0..size.width()).map(|x| luma_at(0, 0, x)));
+            gather_row(
+                &mut center_buf,
+                y_luma,
+                (min_y, max_y),
+                (0, 0),
+                (size.width(), sub_x),
+                &unit_x,
+            );
+            for (pair, bufs) in unique_taps.iter().zip(&mut tap_bufs) {
+                gather_row(
+                    &mut bufs[0],
+                    y_luma,
+                    (min_y, max_y),
+                    pair[0],
+                    (size.width(), sub_x),
+                    &unit_x,
+                );
+                gather_row(
+                    &mut bufs[1],
+                    y_luma,
+                    (min_y, max_y),
+                    pair[1],
+                    (size.width(), sub_x),
+                    &unit_x,
+                );
+            }
             let stride = filtered.stride_samples();
             let (Some(source_row), Some(filtered_row)) = (
                 source.get(y * size.width()..(y + 1) * size.width()),
@@ -791,19 +873,18 @@ fn unit_row_stats(
             ) else {
                 return Err(missing());
             };
-            for (candidate, (&(_, scale, quant), taps)) in ladder.iter().zip(&taps).enumerate() {
-                for (tap, &(dx, dy)) in taps.iter().enumerate() {
-                    gathered[tap + 1].clear();
-                    gathered[tap + 1].extend((0..size.width()).map(|x| luma_at(dx, dy, x)));
-                }
+            for (candidate, (&(_, scale, quant), &tap_idx)) in
+                ladder.iter().zip(&tap_indices).enumerate()
+            {
+                let [tap0_buf, tap1_buf] = &tap_bufs[tap_idx];
                 let quant_step = ccso_quant_step(scale, quant);
                 let base = (plane * ladder.len() + candidate) * grid.cols;
                 for col in 0..grid.cols {
                     let span = unit_x(col)..unit_x(col + 1);
                     let samples = CcsoRow {
-                        center: &gathered[0][span.clone()],
-                        tap0: &gathered[1][span.clone()],
-                        tap1: &gathered[2][span.clone()],
+                        center: &center_buf[span.clone()],
+                        tap0: &tap0_buf[span.clone()],
+                        tap1: &tap1_buf[span.clone()],
                         source: &source_row[span.clone()],
                         filtered: &filtered_row[span],
                     };

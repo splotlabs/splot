@@ -762,7 +762,7 @@ impl Search<'_> {
         let filter = self.seq.filter.ok_or(Error::Unsupported {
             what: "a sequence header without filter config",
         })?;
-        let mut params = self.deblocking(preset)?;
+        let (mut params, mut deblocked_frame) = self.deblocking(preset)?;
         let mut syntax = FilterSyntax::default();
         let skip_post_cdef = self.fast_level >= 3 && (self.is_non_ref || self.fast_md >= 2);
         let ccso = filter.enable_ccso && preset.ccso_candidates > 0 && !skip_post_cdef;
@@ -818,11 +818,14 @@ impl Search<'_> {
             .map_err(coding("loop filters"))?;
             return Ok((params, syntax, Some(frame)));
         }
-        let deblocked_frame = if params.deblocking == [false; 4] || !(cdef || ccso) {
-            None
-        } else {
-            Some(self.filtered(&params, self.recon, &[])?)
-        };
+        let need_deblocked = params.deblocking != [false; 4]
+            && (cdef
+                || ccso
+                || (filter.enable_gdf && gdf_cap > 0)
+                || (will_lr && preset.wiener_ns > 0));
+        if deblocked_frame.is_none() && need_deblocked {
+            deblocked_frame = Some(self.filtered(&params, self.recon, &[])?);
+        }
         let deblocked = deblocked_frame.as_ref().unwrap_or(self.recon);
         let mut cached_cdef = None;
         let mut keep_deblocked = false;
@@ -860,10 +863,17 @@ impl Search<'_> {
             }
         }
         if ccso {
-            keep_deblocked = false;
-            cached_cdef = None;
-            (params.ccso, syntax.ccso_blocks) = self.ccso(&params, &syntax, deblocked, preset)?;
+            (params.ccso, syntax.ccso_blocks) =
+                self.ccso(&params, &syntax, deblocked, preset, &mut cached_cdef)?;
+            if params.ccso.iter().any(|p| p.ccso_planes) {
+                keep_deblocked = false;
+                cached_cdef = None;
+            } else if !params.cdef_strengths.is_empty() {
+                keep_deblocked = false;
+            }
         }
+        let ccso_active = params.ccso.iter().any(|p| p.ccso_planes);
+        let mut lr_modified = false;
         if filter.enable_restoration && !skip_post_cdef {
             let sb = self.seq.partition.map(|partition| partition.seq_sb_size());
             let unit = match (sb, self.first_pass.frame_is_intra == Some(true)) {
@@ -889,19 +899,43 @@ impl Search<'_> {
                 preset.lr_unit_sizes
             };
             let (chosen, lr_on) = if preset.wiener_ns > 0 {
-                let pre_cdef = (cdef || ccso).then_some(deblocked);
-                let mut best =
-                    self.restoration_rd(&candidate(unit), &syntax, (preset, pre_cdef))?;
+                let cdef_applied = !params.cdef_strengths.is_empty();
+                let pre_cdef = (cdef_applied || ccso_active).then_some(deblocked);
+                if cached_cdef.is_none() && (cdef_applied || ccso_active) {
+                    let off_core = self.header(&params)?;
+                    cached_cdef = Some(
+                        apply_loop_filters(
+                            self.seq,
+                            &off_core,
+                            self.recorder,
+                            self.recon,
+                            (&syntax.cdef_indices, &syntax.ccso_blocks, None),
+                            &[],
+                        )
+                        .map_err(coding("loop filters"))?,
+                    );
+                }
+                let off = cached_cdef.as_ref().unwrap_or(deblocked);
+                let mut pc_classes = None;
+                let mut best = self.restoration_luma_rd(
+                    &candidate(unit),
+                    (preset, pre_cdef, off),
+                    &mut pc_classes,
+                )?;
                 for size in (1..unit_sizes).map(|k| unit << k).filter(|&s| s <= 512) {
                     if wienerns::units_fit_tiles(self.first_pass, size) {
-                        let trial =
-                            self.restoration_rd(&candidate(size), &syntax, (preset, pre_cdef))?;
-                        if trial.2 < best.2 {
+                        let trial = self.restoration_luma_rd(
+                            &candidate(size),
+                            (preset, pre_cdef, off),
+                            &mut pc_classes,
+                        )?;
+                        if trial.cost < best.cost {
                             best = trial;
                         }
                     }
                 }
-                (best.0, best.1)
+                let best = self.restoration_chroma_rd(best, (preset, pre_cdef, off), unit)?;
+                (best.params, best.lr_on)
             } else if filter.lr_pc_wiener_disabled {
                 (candidate(unit), BTreeMap::new())
             } else {
@@ -911,8 +945,7 @@ impl Search<'_> {
                 )
             };
             if !lr_on.is_empty() {
-                keep_deblocked = false;
-                cached_cdef = None;
+                lr_modified = true;
                 params = chosen;
                 syntax.lr_on = lr_on;
             }
@@ -923,14 +956,22 @@ impl Search<'_> {
             _ if skip_post_cdef => 0,
             _ => usize::from(preset.gdf_candidates).min(2),
         };
+        let cdef_ccso_ref = cached_cdef
+            .as_ref()
+            .or_else(|| (params.cdef_strengths.is_empty() && !ccso_active).then_some(deblocked));
         if filter.enable_gdf
             && gdf_cap > 0
-            && let Some((gdf, blocks)) = self.gdf(&params, &syntax, gdf_cap)?
+            && let Some((gdf, blocks)) =
+                self.gdf(&params, &syntax, gdf_cap, deblocked, cdef_ccso_ref)?
         {
             keep_deblocked = false;
             cached_cdef = None;
             params.gdf = Some(gdf);
             syntax.gdf_blocks = blocks;
+        }
+        if lr_modified {
+            keep_deblocked = false;
+            cached_cdef = None;
         }
         let cached_recon = if keep_deblocked {
             deblocked_frame
@@ -998,7 +1039,10 @@ impl Search<'_> {
     /// filters prediction sub-unit edges unless that raises the summed SSE
     /// (always without the search).
     #[inline(never)]
-    fn deblocking(&self, preset: &PresetParams) -> Result<FrameFilterParams> {
+    fn deblocking(
+        &self,
+        preset: &PresetParams,
+    ) -> Result<(FrameFilterParams, Option<DecodedFrame<u16>>)> {
         let chroma = self.recon.plane(PlaneId::U).is_some();
         let on = FrameFilterParams {
             deblocking: [true, true, chroma, chroma],
@@ -1007,13 +1051,16 @@ impl Search<'_> {
         let sub_pu = self.seq.inter.is_some_and(|i| i.enable_df_sub_pu)
             && self.first_pass.frame_type == Some(FrameType::Inter);
         if self.fast_level >= 3 && self.fast_md >= 2 && self.is_non_ref {
-            return Ok(FrameFilterParams::default());
+            return Ok((FrameFilterParams::default(), None));
         }
         if preset.loop_filter_search == 0 || self.fast_level >= 3 {
-            return Ok(FrameFilterParams {
-                deblocking_sub_pu: sub_pu,
-                ..on
-            });
+            return Ok((
+                FrameFilterParams {
+                    deblocking_sub_pu: sub_pu,
+                    ..on
+                },
+                None,
+            ));
         }
         let bits = self
             .seq
@@ -1067,18 +1114,20 @@ impl Search<'_> {
             best[0].0 = luma_sse;
         }
         let mut params = params_of(planes);
+        let mut cached = None;
         if sub_pu && params.deblocking != [false; 4] {
             let on = FrameFilterParams {
                 deblocking_sub_pu: true,
                 ..params
             };
-            let sse: u64 = self
-                .plane_sse_all(&self.filtered(&on, self.recon, &[])?)
-                .iter()
-                .sum();
+            let frame = self.filtered(&on, self.recon, &[])?;
+            let sse: u64 = self.plane_sse_all(&frame).iter().sum();
             params.deblocking_sub_pu = sse <= best.iter().map(|&(sse, _)| sse).sum();
+            if params.deblocking_sub_pu {
+                cached = Some(frame);
+            }
         }
-        Ok(params)
+        Ok((params, cached))
     }
 
     /// Evaluates each CDEF `(pri, sec)` candidate on `deblocked` and returns
@@ -1277,18 +1326,38 @@ impl Search<'_> {
         let mut best_total = u128::MAX;
         while sets.len() < max_sets {
             let rate = cdef_rate(sets.len() + 1, eval_units);
-            let pick = pairs
-                .iter()
-                .filter(|pair| !sets.contains(pair))
-                .map(|&pair| {
-                    let distortion: u64 = unit_best
-                        .iter()
-                        .enumerate()
-                        .map(|(unit, &cur)| cur.min(cost(unit, pair)))
-                        .sum();
-                    (RdCost { distortion, rate }.cost(self.lambda), pair)
+            let pick = if sets.is_empty() && !tie_chroma {
+                let best_y = (0..candidates.len())
+                    .map(|y| (sse[y].iter().map(|&(y_sse, _)| y_sse).sum::<u64>(), y))
+                    .min_by_key(|&(sum, _)| sum);
+                let chroma_n = if has_chroma { candidates.len() } else { 1 };
+                let best_uv = (0..chroma_n)
+                    .map(|uv| (sse[uv].iter().map(|&(_, uv_sse)| uv_sse).sum::<u64>(), uv))
+                    .min_by_key(|&(sum, _)| sum);
+                best_y.zip(best_uv).map(|((dy, y), (duv, uv))| {
+                    (
+                        RdCost {
+                            distortion: dy + duv,
+                            rate,
+                        }
+                        .cost(self.lambda),
+                        (y, uv),
+                    )
                 })
-                .min_by_key(|&(value, _)| value);
+            } else {
+                pairs
+                    .iter()
+                    .filter(|pair| !sets.contains(pair))
+                    .map(|&pair| {
+                        let distortion: u64 = unit_best
+                            .iter()
+                            .enumerate()
+                            .map(|(unit, &cur)| cur.min(cost(unit, pair)))
+                            .sum();
+                        (RdCost { distortion, rate }.cost(self.lambda), pair)
+                    })
+                    .min_by_key(|&(value, _)| value)
+            };
             match pick {
                 Some((value, pair)) if value < best_total => {
                     best_total = value;
@@ -1354,6 +1423,8 @@ impl Search<'_> {
     }
 
     /// The CCSO choice on top of the CDEF choice of `params` and `syntax`.
+    /// Reuses `cached_cdef` when present, or caches the CDEF output inside
+    /// `cached_cdef` when CDEF is active.
     #[inline(never)]
     fn ccso(
         &self,
@@ -1361,6 +1432,7 @@ impl Search<'_> {
         syntax: &FilterSyntax,
         deblocked: &DecodedFrame<u16>,
         preset: &PresetParams,
+        cached_cdef: &mut Option<DecodedFrame<u16>>,
     ) -> Result<ccso::CcsoChoice> {
         let cdef = FrameFilterParams {
             cdef_damping: params.cdef_damping,
@@ -1368,11 +1440,9 @@ impl Search<'_> {
             cdef_on_skip: params.cdef_on_skip,
             ..FrameFilterParams::default()
         };
-        let filtered = if cdef.cdef_strengths.is_empty() {
-            None
-        } else {
+        if cached_cdef.is_none() && !cdef.cdef_strengths.is_empty() {
             let core = self.header(&cdef)?;
-            Some(
+            *cached_cdef = Some(
                 apply_loop_filters(
                     self.seq,
                     &core,
@@ -1382,8 +1452,8 @@ impl Search<'_> {
                     &[],
                 )
                 .map_err(coding("loop filters"))?,
-            )
-        };
+            );
+        }
         let core = self.header(&FrameFilterParams {
             ccso: [ccso::placeholder_plane(); 3],
             ..*params
@@ -1395,7 +1465,7 @@ impl Search<'_> {
                 core: &core,
                 start: self.start,
                 deblocked,
-                filtered: filtered.as_ref().unwrap_or(deblocked),
+                filtered: cached_cdef.as_ref().unwrap_or(deblocked),
                 source: self.source,
                 lambda: self.lambda,
                 pool: self.pool,
