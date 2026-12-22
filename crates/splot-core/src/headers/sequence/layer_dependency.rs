@@ -131,6 +131,52 @@ impl TLayerDependencyMap {
         }
     }
 }
+
+/// Computes the transitive decode temporal-layer masks required to output `output_tlayer_masks`.
+/// Higher embedded layers only reference themselves or lower layers.
+/// Each selected temporal layer enables one four-bit row in `ROWS`.
+pub fn compute_decode_tlayer_masks(
+    output_tlayer_masks: [u8; 8],
+    max_mlayer_id: EmbeddedLayerId,
+    max_tlayer_id: TemporalLayerId,
+    m_map: MLayerDependencyMap,
+    t_map: &TLayerDependencyMap,
+) -> [u8; 8] {
+    const ROWS: [u16; 16] = [
+        0x0000, 0x000f, 0x00f0, 0x00ff, 0x0f00, 0x0f0f, 0x0ff0, 0x0fff, 0xf000, 0xf00f, 0xf0f0,
+        0xf0ff, 0xff00, 0xff0f, 0xfff0, 0xffff,
+    ];
+    if (max_mlayer_id.get() | max_tlayer_id.get()) == 0 || output_tlayer_masks == [0; 8] {
+        return output_tlayer_masks;
+    }
+    let mut masks = output_tlayer_masks;
+    let valid = (2u8 << max_tlayer_id.get().min(3)) - 1;
+    for cm in (0..=usize::from(max_mlayer_id.get().min(7))).rev() {
+        let mut active = masks[cm] & valid;
+        if active == 0 {
+            continue;
+        }
+        let mut deps = m_map.0[cm] & (u8::MAX >> (7 - cm));
+        let matrix = t_map.0[cm];
+        let mut needed = 0;
+        loop {
+            let rows = matrix & ROWS[usize::from(active & 15)];
+            let packed = rows | (rows >> 8);
+            let row = (packed | (packed >> 4)) as u8 & valid;
+            active = row & !(needed | masks[cm]);
+            needed |= row;
+            if deps & (1 << cm) == 0 || active == 0 {
+                break;
+            }
+        }
+        while deps != 0 {
+            masks[deps.trailing_zeros() as usize] |= needed;
+            deps &= deps - 1;
+        }
+    }
+    masks
+}
+
 pub(super) struct DependencyMaps {
     pub(super) mlayer_dependency_present_flag: bool,
     pub(super) tlayer_dependency_present_flag: bool,

@@ -4,6 +4,7 @@
 //! Operating-point-set (OPS) availability, semantics, and layer-dependency closure (§ 6.10).
 
 use crate::headers::operating_point_set::{OperatingPointSet, OpsMlayerInfo, OpsMlayerSource};
+pub use crate::headers::sequence::layer_dependency::compute_decode_tlayer_masks;
 use crate::headers::sequence::{MLayerDependencyMap, TLayerDependencyMap};
 use crate::types::{EmbeddedLayerId, ExtendedLayerId, TemporalLayerId};
 use std::collections::BTreeMap;
@@ -317,52 +318,4 @@ pub fn tlayer_closure_violation(
             TemporalLayerId::from_bits(r),
         )
     })
-}
-/// Computes the transitive decode temporal-layer masks required to output `output_tlayer_masks`.
-pub fn compute_decode_tlayer_masks(
-    output_tlayer_masks: [u8; 8],
-    max_mlayer_id: EmbeddedLayerId,
-    max_tlayer_id: TemporalLayerId,
-    m_map: MLayerDependencyMap,
-    t_map: &TLayerDependencyMap,
-) -> [u8; 8] {
-    let (mut masks, max_m, max_t) = (
-        output_tlayer_masks,
-        max_mlayer_id.get().min(7),
-        max_tlayer_id.get().min(3),
-    );
-    loop {
-        let mut changed = false;
-        for cm in 0..=max_m {
-            let mm = masks[usize::from(cm)];
-            if mm == 0 {
-                continue;
-            }
-            let cm_id = EmbeddedLayerId::from_bits(cm);
-            for ct in 0..=max_t {
-                if (mm & (1u8 << ct)) == 0 {
-                    continue;
-                }
-                let ct_id = TemporalLayerId::from_bits(ct);
-                for rm in 0..=cm {
-                    if !m_map.depends_on(cm_id, EmbeddedLayerId::from_bits(rm)) {
-                        continue;
-                    }
-                    for rt in 0..=max_t {
-                        let bit = 1u8 << rt;
-                        if (masks[usize::from(rm)] & bit) == 0
-                            && t_map.depends_on(cm_id, ct_id, TemporalLayerId::from_bits(rt))
-                        {
-                            masks[usize::from(rm)] |= bit;
-                            changed = true;
-                        }
-                    }
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    masks
 }
