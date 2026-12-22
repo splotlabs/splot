@@ -58,6 +58,7 @@ pub struct CpuCapabilities {
     sse2: bool,
     avx2: bool,
     avx512: bool,
+    avx512_icelake: bool,
     neon: bool,
 }
 impl CpuCapabilities {
@@ -73,6 +74,10 @@ impl CpuCapabilities {
     pub const fn has_avx512(self) -> bool {
         self.avx512
     }
+    /// Whether the Ice Lake AVX-512 extensions are available too.
+    pub const fn has_avx512_icelake(self) -> bool {
+        self.avx512_icelake
+    }
     /// Whether AArch64 NEON is available.
     pub const fn has_neon(self) -> bool {
         self.neon
@@ -87,6 +92,7 @@ impl CpuCapabilities {
             sse2: sse2 && !STATIC_AVX2,
             avx2,
             avx512,
+            avx512_icelake: false,
             neon,
         }
     }
@@ -151,24 +157,35 @@ type Tokens = X86Simd;
 type Tokens = fearless_simd::Neon;
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 type Tokens = fearless_simd::Fallback;
-/// SIMD capability tokens selected once at startup and carried by value.
+/// Proof token that the host x86-64 CPU supports `x86-64-v4` base AVX-512
+/// (`avx512f`, `avx512dq`, `avx512cd`, `avx512bw`, `avx512vl`) with `x86-64-v3`.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Avx512V4(());
+#[cfg(target_arch = "x86_64")]
+type WideToken = Option<Avx512V4>;
+#[cfg(not(target_arch = "x86_64"))]
+type WideToken = Option<core::convert::Infallible>;
+/// SIMD capability tokens selected once at startup and carried by value: the level generic kernels run at, and the AVX-512 kernels beyond it.
 #[derive(Clone, Copy)]
-pub struct SimdBackend(Tokens);
+pub struct SimdBackend {
+    tokens: Tokens,
+    wide: WideToken,
+}
 impl SimdBackend {
     /// Resolves and caches the active host SIMD backend under [`SimdPolicy::Auto`].
     #[inline]
     pub fn auto() -> Option<Self> {
         static BACKEND: OnceLock<Option<SimdBackend>> = OnceLock::new();
-        *BACKEND.get_or_init(|| {
-            resolve_backend(SimdPolicy::Auto)
-                .ok()
-                .map(ResolvedBackend::backend)
-        })
+        *BACKEND.get_or_init(|| resolve_backend(SimdPolicy::Auto).ok())
     }
-    /// Observation tag of the level this backend runs.
+    /// Observation tag of the widest level this backend runs.
     pub const fn kind(self) -> SelectedBackend {
+        if self.wide.is_some() {
+            return SelectedBackend::Avx512;
+        }
         #[cfg(target_arch = "x86_64")]
-        match self.0 {
+        match self.tokens {
             X86Simd::Avx2(_) => SelectedBackend::Avx2,
             X86Simd::Sse2(_) => SelectedBackend::Sse2,
         }
@@ -181,11 +198,27 @@ impl SimdBackend {
             SelectedBackend::Fallback
         }
     }
+    /// Lowercase name matching [`SelectedBackend::as_str`].
+    pub const fn name(self) -> &'static str {
+        self.kind().as_str()
+    }
+    /// This backend without its AVX-512 kernels, for work they do not speed up.
+    #[must_use]
+    #[inline]
+    pub const fn without_avx512(self) -> Self {
+        Self { wide: None, ..self }
+    }
+    /// The `x86-64-v4` AVX-512 proof token of an AVX-512 selection.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub const fn avx512_v4(self) -> Option<Avx512V4> {
+        self.wide
+    }
     /// The `Avx2` token of an x86-64 backend that runs AVX2.
     #[cfg(target_arch = "x86_64")]
     #[inline]
     pub fn avx2_token(self) -> Option<fearless_simd::Avx2> {
-        match self.0 {
+        match self.tokens {
             X86Simd::Avx2(t) => Some(t),
             X86Simd::Sse2(_) => None,
         }
@@ -194,21 +227,21 @@ impl SimdBackend {
     #[cfg(target_arch = "aarch64")]
     #[inline]
     pub fn neon_token(self) -> Option<fearless_simd::Neon> {
-        Some(self.0)
+        Some(self.tokens)
     }
     /// The tokens [`with_simd!`] matches on.
     #[cfg(target_arch = "x86_64")]
     #[doc(hidden)]
     #[inline]
     pub fn x86_simd(self) -> X86Simd {
-        self.0
+        self.tokens
     }
     /// The token [`with_simd!`] runs its body with.
     #[cfg(not(target_arch = "x86_64"))]
     #[doc(hidden)]
     #[inline]
     pub fn token(self) -> Tokens {
-        self.0
+        self.tokens
     }
 }
 impl fmt::Debug for SimdBackend {
@@ -333,57 +366,6 @@ macro_rules! in_scope {
         }
     }};
 }
-/// Proof token that the host x86-64 CPU supports `x86-64-v4` base AVX-512
-/// (`avx512f`, `avx512dq`, `avx512cd`, `avx512bw`, `avx512vl`) with `x86-64-v3`.
-#[cfg(target_arch = "x86_64")]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Avx512V4(());
-#[cfg(target_arch = "x86_64")]
-type WideToken = Option<Avx512V4>;
-#[cfg(not(target_arch = "x86_64"))]
-type WideToken = Option<core::convert::Infallible>;
-/// Validated backend produced at session startup.
-#[derive(Clone, Copy, Debug)]
-pub struct ResolvedBackend {
-    backend: SimdBackend,
-    wide: WideToken,
-    #[cfg(target_arch = "x86_64")]
-    icelake: Option<fearless_simd::Avx512>,
-}
-impl PartialEq for ResolvedBackend {
-    fn eq(&self, other: &Self) -> bool {
-        self.kind() == other.kind()
-    }
-}
-impl Eq for ResolvedBackend {}
-impl ResolvedBackend {
-    /// Coarse backend tag for observation outside hot loops.
-    pub const fn kind(self) -> SelectedBackend {
-        if self.wide.is_some() {
-            SelectedBackend::Avx512
-        } else {
-            self.backend.kind()
-        }
-    }
-    /// Lowercase name matching [`SelectedBackend::as_str`].
-    pub const fn name(self) -> &'static str {
-        self.kind().as_str()
-    }
-    /// The level the decode pipeline's kernels run at.
-    pub const fn backend(self) -> SimdBackend {
-        self.backend
-    }
-    /// The `x86-64-v4` AVX-512 proof token of an AVX-512 selection.
-    #[cfg(target_arch = "x86_64")]
-    pub const fn avx512_v4_token(self) -> Option<Avx512V4> {
-        self.wide
-    }
-    /// The Ice Lake `fearless_simd::Avx512` token when both selected and supported.
-    #[cfg(target_arch = "x86_64")]
-    pub const fn avx512_token(self) -> Option<fearless_simd::Avx512> {
-        self.icelake
-    }
-}
 #[derive(Clone, Copy)]
 struct HostSimd {
     level: Level,
@@ -420,6 +402,7 @@ fn capabilities_from_host(host: HostSimd) -> CpuCapabilities {
         sse2: false,
         avx2: false,
         avx512: false,
+        avx512_icelake: false,
         neon: false,
     };
     #[cfg(target_arch = "x86_64")]
@@ -427,6 +410,7 @@ fn capabilities_from_host(host: HostSimd) -> CpuCapabilities {
         c.sse2 = !STATIC_AVX2 && host.level.as_sse2().is_some();
         c.avx2 = host.level.as_avx2().is_some();
         c.avx512 = host.avx512_v4.is_some();
+        c.avx512_icelake = c.avx512 && host.level.as_avx512().is_some();
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -473,7 +457,7 @@ fn select_policy_kind(
 ///
 /// # Errors
 /// Returns [`UnsupportedBackendError`] when the host CPU or build cannot satisfy `policy`.
-pub fn resolve_backend(policy: SimdPolicy) -> Result<ResolvedBackend, UnsupportedBackendError> {
+pub fn resolve_backend(policy: SimdPolicy) -> Result<SimdBackend, UnsupportedBackendError> {
     let host = cached_host();
     let capabilities = capabilities_from_host(host);
     let selected = select_policy_kind(policy, capabilities)?;
@@ -486,14 +470,10 @@ pub fn resolve_backend(policy: SimdPolicy) -> Result<ResolvedBackend, Unsupporte
         SelectedBackend::Avx2 | SelectedBackend::Avx512 => host
             .level
             .as_avx2()
-            .map(|t| ResolvedBackend {
-                backend: SimdBackend(X86Simd::Avx2(t)),
+            .map(|t| SimdBackend {
+                tokens: X86Simd::Avx2(t),
                 wide: host
                     .avx512_v4
-                    .filter(|_| selected == SelectedBackend::Avx512),
-                icelake: host
-                    .level
-                    .as_avx512()
                     .filter(|_| selected == SelectedBackend::Avx512),
             })
             .ok_or_else(err),
@@ -502,10 +482,9 @@ pub fn resolve_backend(policy: SimdPolicy) -> Result<ResolvedBackend, Unsupporte
             host.level
                 .as_sse2()
                 .zip(sse2_floor::BuildFloor::AVAILABLE)
-                .map(|t| ResolvedBackend {
-                    backend: SimdBackend(X86Simd::Sse2(Sse2Floor(t))),
+                .map(|t| SimdBackend {
+                    tokens: X86Simd::Sse2(Sse2Floor(t)),
                     wide: None,
-                    icelake: None,
                 })
                 .ok_or_else(err)
         }
@@ -516,20 +495,17 @@ pub fn resolve_backend(policy: SimdPolicy) -> Result<ResolvedBackend, Unsupporte
         SelectedBackend::Neon => host
             .level
             .as_neon()
-            .map(|t| ResolvedBackend {
-                backend: SimdBackend(t),
-                wide: None,
-            })
+            .map(|tokens| SimdBackend { tokens, wide: None })
             .ok_or_else(err),
         _ => Err(err()),
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     match selected {
-        SelectedBackend::Fallback => Ok(ResolvedBackend {
-            backend: SimdBackend(match host.level {
+        SelectedBackend::Fallback => Ok(SimdBackend {
+            tokens: match host.level {
                 Level::Fallback(t) => t,
                 _ => fearless_simd::Fallback::new(),
-            }),
+            },
             wide: None,
         }),
         _ => Err(err()),
@@ -547,15 +523,13 @@ mod tests {
             caps.has_avx512() && caps.has_avx2()
         );
         let auto = resolve_backend(SimdPolicy::Auto).expect("supported host baseline");
-        let backend = auto.backend();
-        let expected_be = match auto.kind() {
+        let base = auto.without_avx512();
+        let expected_base = match auto.kind() {
             SelectedBackend::Avx512 => SelectedBackend::Avx2,
             other => other,
         };
-        assert_eq!(
-            (backend.kind(), backend.scope(|| backend.kind())),
-            (expected_be, expected_be)
-        );
+        assert_eq!((base.kind(), auto.scope(|| base)), (expected_base, base));
+        assert_eq!(SimdBackend::auto(), Some(auto));
         #[cfg(target_arch = "x86_64")]
         {
             let avx2 = CpuCapabilities::from_flags(true, true, false, false);
@@ -606,7 +580,7 @@ mod tests {
             assert_eq!(caps.has_sse2(), Level::baseline().as_avx2().is_none());
             assert_eq!(
                 resolve_backend(SimdPolicy::Sse2)
-                    .map(ResolvedBackend::kind)
+                    .map(SimdBackend::kind)
                     .ok(),
                 caps.has_sse2().then_some(SelectedBackend::Sse2)
             );
@@ -627,23 +601,22 @@ mod tests {
             );
             assert!(resolve_backend(SimdPolicy::Neon).is_err());
             assert_eq!(
-                backend.avx2_token().is_some(),
-                backend.kind() != SelectedBackend::Sse2
+                auto.avx2_token().is_some(),
+                auto.kind() != SelectedBackend::Sse2
             );
-            assert_eq!(
-                auto.avx512_v4_token().is_some(),
-                auto.kind() == SelectedBackend::Avx512
-            );
-            assert_eq!(
-                auto.avx512_token().is_some(),
-                auto.kind() == SelectedBackend::Avx512 && cached_host().level.as_avx512().is_some()
-            );
+            for (backend, wide) in [(auto, caps.has_avx512()), (base, false)] {
+                assert_eq!(backend.avx512_v4().is_some(), wide);
+                assert_eq!(backend == base, !wide);
+            }
             if let Ok(avx2) = resolve_backend(SimdPolicy::Avx2) {
-                assert!(avx2.avx512_v4_token().is_none() && avx2.avx512_token().is_none());
+                assert_eq!(avx2, base);
+            }
+            if let Ok(wide) = resolve_backend(SimdPolicy::Avx512) {
+                assert_eq!(wide, auto);
             }
             assert_eq!(core::mem::size_of::<Avx512V4>(), 0);
             if STATIC_AVX2 {
-                assert_eq!(core::mem::size_of::<SimdBackend>(), 0);
+                assert_eq!(core::mem::size_of::<SimdBackend>(), 1);
             }
         }
         #[cfg(target_arch = "aarch64")]
@@ -668,13 +641,13 @@ mod tests {
                 caps.has_neon() && auto.kind() == SelectedBackend::Neon && auto.name() == "neon"
             );
             assert_eq!(
-                resolve_backend(SimdPolicy::Neon).map(ResolvedBackend::kind),
+                resolve_backend(SimdPolicy::Neon).map(SimdBackend::kind),
                 Ok(SelectedBackend::Neon)
             );
             for p in [SimdPolicy::Sse2, SimdPolicy::Avx2, SimdPolicy::Avx512] {
                 assert!(resolve_backend(p).is_err());
             }
-            assert!(backend.neon_token().is_some());
+            assert!(auto.neon_token().is_some());
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {

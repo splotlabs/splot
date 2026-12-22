@@ -14,7 +14,7 @@ mod matrix;
 mod transform_reference;
 
 use common::policy_and_backend;
-use splot_core::simd::{ResolvedBackend, SimdPolicy};
+use splot_core::simd::{SimdBackend, SimdPolicy};
 use splot_recon::*;
 use std::hint::black_box;
 
@@ -83,7 +83,7 @@ fn reference_outer(params: &InverseTransform2dOuter, coefs: &[i32]) -> Vec<i32> 
 }
 
 fn transforms<T: ReconSample>(
-    selection: (SimdPolicy, ResolvedBackend),
+    selection: (SimdPolicy, SimdBackend),
     depth: BitDepth,
     check_only: bool,
 ) {

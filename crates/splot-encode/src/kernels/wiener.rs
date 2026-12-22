@@ -413,7 +413,7 @@ pub(crate) fn pair_features(plus: &[u16], minus: &[u16], centre: &[u16], out: &m
         out.resize(n, 0);
     }
     if splot_recon::encode_v4::misc::pair_features_v4(
-        crate::kernel_selection(),
+        crate::simd_backend(),
         plus,
         minus,
         centre,
@@ -518,8 +518,7 @@ pub(crate) fn differences(a: &[u16], b: &[u16], out: &mut Vec<i32>) {
     if out.len() != n {
         out.resize(n, 0);
     }
-    if splot_recon::encode_v4::misc::differences_v4(crate::kernel_selection(), a, b, &mut out[..n])
-    {
+    if splot_recon::encode_v4::misc::differences_v4(crate::simd_backend(), a, b, &mut out[..n]) {
         return;
     }
     feature_rows::<Difference, 2>([a, b], out);

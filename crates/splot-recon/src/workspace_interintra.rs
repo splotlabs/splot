@@ -285,11 +285,6 @@ crate::pub_getters! {
     };
     "Writes the § 7.13.3.30 subsampled wedge mask of a `luma` block into packed `mask` using `backend`."
     fn wedge_mask_into_with(be: SimdBackend, mask: &mut [u8], (wid, hgt): (usize, usize), (lw, lh): (usize, usize), (idx, sign): (usize, bool), (sx, sy): (u32, u32)) -> Result<()> => {
-        wedge_mask_into_with_kernels(be, crate::KernelSelection::default(), mask, (wid, hgt), (lw, lh), (idx, sign), (sx, sy))
-    };
-    "Writes the § 7.13.3.30 subsampled wedge mask of a `luma` block into packed `mask` using `backend` and `kernels`."
-    #[doc(hidden)]
-    fn wedge_mask_into_with_kernels(be: SimdBackend, kernels: crate::KernelSelection, mask: &mut [u8], (wid, hgt): (usize, usize), (lw, lh): (usize, usize), (idx, sign): (usize, bool), (sx, sy): (u32, u32)) -> Result<()> => {
         let (win, sy) = (wedge_mask_window(lw, lh, idx, sign)?, if sx == 0 { 0 } else { sy });
         let fits = wid > 0 && (wid << sx) <= lw && (hgt << sy) <= lh && (sx == 0 || wid.is_multiple_of(4));
         let mask = mask.get_mut(..wid * hgt).filter(|_| fits).ok_or(ovf("wedge plane mask size"))?;
@@ -297,7 +292,7 @@ crate::pub_getters! {
             for (row, src) in mask.chunks_exact_mut(wid).zip(win.chunks(MASK_MASTER_SIZE)) {
                 row.copy_from_slice(&src[..wid]); // splot-copy-ok: wedge mask row from the master mask
             }
-        } else { crate::blend_mask::subsample_mask_with_kernels(be, kernels, win, MASK_MASTER_SIZE, mask, wid, sy); }
+        } else { crate::blend_mask::subsample_mask_with(be, win, MASK_MASTER_SIZE, mask, wid, sy); }
         Ok(())
     };
 }
@@ -322,29 +317,26 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     crate::pub_getters! {
         "Blends intra prediction over in-storage inter prediction with the § 7.13.3.29 smooth mask."
         fn blend_smooth_interintra_rect_with(&mut self, be: SimdBackend, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize, mode: InterIntraMode, intra: &[T]) -> Result<()> => {
-            let kernels = self.kernels();
             let (rc, target) = self.interintra_target_rect(pl, x, y, sz, intra.len())?;
             let wts = II_SCALED_WEIGHTS.get(usize::from(6u8.saturating_sub(sz.log2_width().max(sz.log2_height())))).ok_or(ovf("interintra mask block size"))?;
             let (base, col): (&[u8; 64], bool) = match mode { InterIntraMode::Dc => (&[32; 64], false), InterIntraMode::Vertical => (&[0; 64], true), InterIntraMode::Horizontal => (wts, false), InterIntraMode::Smooth => (wts, true) };
-            target.blend_interintra_block((be, kernels), rc, sz.width(), intra, (&base[..], 0, col.then_some(&wts[..])), wts.iter().map(move |&wt| (&base[..], if col { wt } else { 0 })))
+            target.blend_interintra_block(be, rc, sz.width(), intra, (&base[..], 0, col.then_some(&wts[..])), wts.iter().map(move |&wt| (&base[..], if col { wt } else { 0 })))
         };
         "Blends intra prediction over in-storage inter prediction with the § 7.13.3.27 wedge mask."
         fn blend_wedge_interintra_rect_with(&mut self, be: SimdBackend, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize, lw: usize, lh: usize, idx: usize, sx: u32, sy: u32, intra: &[T]) -> Result<()> => {
-            let kernels = self.kernels();
             let (rc, target) = self.interintra_target_rect(pl, x, y, sz, intra.len())?;
             let (wid, hgt) = (sz.width(), sz.height());
             if sx == 0 {
                 if wid > lw || hgt > lh { return Err(ovf("interintra wedge mask size")); }
                 let win = wedge_mask_window(lw, lh, idx, false)?;
-                return target.blend_interintra_block((be, kernels), rc, wid, intra, (win, MASK_MASTER_SIZE, None), win.chunks(MASK_MASTER_SIZE).map(|row| (row, 0)));
+                return target.blend_interintra_block(be, rc, wid, intra, (win, MASK_MASTER_SIZE, None), win.chunks(MASK_MASTER_SIZE).map(|row| (row, 0)));
             }
             let area = wid * hgt;
-            let mut run = |mask: &mut [u8]| -> Result<()> { wedge_mask_into_with_kernels(be, kernels, mask, (wid, hgt), (lw, lh), (idx, false), (sx, sy))?; target.blend_interintra_block((be, kernels), rc, wid, intra, (mask, wid, None), mask.chunks_exact(wid).map(|row| (row, 0))) };
+            let mut run = |mask: &mut [u8]| -> Result<()> { wedge_mask_into_with(be, mask, (wid, hgt), (lw, lh), (idx, false), (sx, sy))?; target.blend_interintra_block(be, rc, wid, intra, (mask, wid, None), mask.chunks_exact(wid).map(|row| (row, 0))) };
             if area <= 256 { let mut small = [0; 256]; run(&mut small[..area]) } else { let mut mask = [0; 32 * 64]; run(mask.get_mut(..area).ok_or(ovf("interintra wedge mask size"))?) }
         };
         "Applies AV2 § 7.13.3.25 BAWP `Clip1((orig * alpha + beta) >> 8)` in place over `rect`."
         fn apply_bawp_rect_with(&mut self, be: SimdBackend, pl: PlaneId, rc: crate::PlaneRect, alpha: i16, beta: i32) -> Result<()> => {
-            let kernels = self.kernels();
             let max = i32::from(self.info().bit_depth().max_sample());
             let target = self.plane_mut(pl)?;
             let sz = target.storage_size();
@@ -354,10 +346,8 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
             if !wid.is_multiple_of(4) { return Err(ovf("bawp rectangle width")); }
             let first = target.band_row(rc.y(), hgt)? * st + rc.x();
             let rows = target.samples.get_mut(first..first + (hgt - 1) * st + wid).ok_or(ovf("bawp rectangle rows"))?;
-            #[cfg(not(target_arch = "x86_64"))]
-            let _ = kernels;
             #[cfg(target_arch = "x86_64")]
-            if let Some(v4) = kernels.avx512_v4()
+            if let Some(v4) = be.avx512_v4()
                 && wid >= 16
             {
                 if max == 255
@@ -395,7 +385,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
 impl<T: ReconSample> CurrentFramePlane<T> {
     fn blend_interintra_block<'m>(
         &mut self,
-        (be, kernels): (SimdBackend, crate::KernelSelection),
+        be: SimdBackend,
         rc: crate::PlaneRect,
         intra_st: usize,
         intra: &[T],
@@ -418,10 +408,10 @@ impl<T: ReconSample> CurrentFramePlane<T> {
             .filter(|_| intra_st >= wid)
             .ok_or(err)?;
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = (kernels, raw_mask);
+        let _ = raw_mask;
         if let (Some(rows), Some(intra)) = (T::u8_slice_mut(&mut *rows), T::u8_slice(intra)) {
             #[cfg(target_arch = "x86_64")]
-            if let Some(v4) = kernels.avx512_v4()
+            if let Some(v4) = be.avx512_v4()
                 && wid >= 32
                 && wid.is_multiple_of(32)
                 && crate::avx512_v4::interintra_u8_block(
@@ -439,7 +429,7 @@ impl<T: ReconSample> CurrentFramePlane<T> {
             splot_core::with_simd!(be, simd => blend_interintra_rows::<_, 16>((rows, st), (intra, intra_st), wid, masks, |row, intr, msk| blend_interintra_u8(simd, row, intr, msk)));
         } else if let (Some(rows), Some(intra)) = (T::u16_slice_mut(rows), T::u16_slice(intra)) {
             #[cfg(target_arch = "x86_64")]
-            if let Some(v4) = kernels.avx512_v4()
+            if let Some(v4) = be.avx512_v4()
                 && wid >= 32
                 && wid.is_multiple_of(32)
                 && crate::avx512_v4::interintra_u16_block(

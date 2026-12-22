@@ -9,9 +9,9 @@ use splot_core::simd::SimdBackend;
 use splot_recon::math::round2_i32;
 use splot_recon::{
     BitDepth, CurrentFrameSurface, DequantBlockParams, DpcmDirection, FlatDequant,
-    IntraRectBlockSize, InverseTransform2dOuter, InverseTransformAdd, KernelSelection, PlaneId,
-    ReconError, ReconSample, SecondaryInverseTransform, SecondaryQuant, TransformClass,
-    coefficient_scan_slice, dequant_coefficient, dequantize_with_secondary_and_backend,
+    IntraRectBlockSize, InverseTransform2dOuter, InverseTransformAdd, PlaneId, ReconError,
+    ReconSample, SecondaryInverseTransform, SecondaryQuant, TransformClass, coefficient_scan_slice,
+    dequant_coefficient, dequantize_with_secondary_and_backend,
     secondary_inverse_transform_scan_with, tx_class,
 };
 
@@ -160,11 +160,9 @@ pub(crate) fn add_coeff_block_residual_with<T: ReconSample>(
                 return Ok(());
             }
         } else if let Some(flat) = FlatDequant::new(dc_q, ac_q, denom)
-            && let kernels = sink.kernels()
             && let Some((dst, stride)) = sink.residual_rect_mut(target.plane_id, x, y, size)?
-            && fused.add_with_kernels(
+            && fused.add_with(
                 backend,
-                kernels,
                 block.quant,
                 (Some(flat), bit_depth),
                 dst,
@@ -238,7 +236,6 @@ fn add_buffered_residual<T: ReconSample>(
     }
     let res = block_residual(
         backend,
-        sink.kernels(),
         block,
         &setup,
         sec.as_ref(),
@@ -270,7 +267,7 @@ fn add_secondary_residual<T: ReconSample>(
     fused: &InverseTransformAdd,
     quantizers: (u32, u32, u32),
 ) -> Res<bool> {
-    let (kernels, size) = (sink.kernels(), target.size);
+    let size = target.size;
     let resolved = resolve_secondary_inverse_transform(
         block,
         size.log2_width().into(),
@@ -291,7 +288,6 @@ fn add_secondary_residual<T: ReconSample>(
     };
     Ok(fused.add_secondary_quant_with(
         backend,
-        kernels,
         (quantizers, sec),
         quant,
         &mut sc.dequant[..size.width().min(32) * size.height().min(32)],
@@ -346,7 +342,6 @@ fn raster_quant<'a>(
 
 fn block_residual<'s>(
     backend: SimdBackend,
-    kernels: KernelSelection,
     block: CoeffBlock<'_>,
     setup: &ReconstructBlockSetup,
     sec: Option<&SecondaryInverseTransform>,
@@ -361,7 +356,6 @@ fn block_residual<'s>(
     {
         secondary_inverse_transform_scan_with(
             backend,
-            kernels,
             &block.quant[..block.quant.len().min(s.n)],
             (p.dc_quant, p.ac_quant, p.dq_denom),
             s,
@@ -369,7 +363,7 @@ fn block_residual<'s>(
         )?
     } else {
         let q = raster_quant(block, p, &mut sc.dequant_pair)?;
-        dequantize_with_secondary_and_backend(backend, kernels, p, q, sec, dequant)?
+        dequantize_with_secondary_and_backend(backend, p, q, sec, dequant)?
     };
     let transform = setup.transform()?;
     #[cfg(feature = "block-evidence")]
@@ -414,9 +408,8 @@ fn block_residual<'s>(
         }
     }
     let res = &mut sc.residual[..setup.adjusted];
-    splot_recon::inverse_transform_2d_outer_adjusted_with_kernels(
+    splot_recon::inverse_transform_2d_outer_adjusted_with(
         backend,
-        kernels,
         &transform,
         &dequant[..coded],
         res,

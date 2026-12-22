@@ -11,13 +11,10 @@ const ROWS: usize = 48;
 
 #[test]
 fn word_lanes_predict_and_compound_match_portable() {
-    for kernels in crate::wide_kernels::test_support::kernel_selections() {
-        check_word_lanes(kernels);
-    }
+    crate::wide_kernels::test_support::host_backends().for_each(check_word_lanes);
 }
 
-fn check_word_lanes(kernels: crate::wide_kernels::KernelSelection) {
-    let be = crate::test_backend();
+fn check_word_lanes(be: splot_core::simd::SimdBackend) {
     let maxes: &[u16] = if cfg!(target_arch = "x86_64") {
         &[1023]
     } else {
@@ -72,7 +69,7 @@ fn check_word_lanes(kernels: crate::wide_kernels::KernelSelection) {
                     );
                     let run = |nat: bool, sink: &mut Sink<'_>| {
                         let mut stg = vec![0x5a5au16 as i16; slen];
-                        if !nat || !super::predict(be, kernels, &blk, sink) {
+                        if !nat || !super::predict(be, &blk, sink) {
                             assert!(!nat || (blk.horizontal.is_none() && blk.vertical.is_none()));
                             portable::predict(be, &blk, sink, &mut stg);
                         }
@@ -100,7 +97,6 @@ fn check_word_lanes(kernels: crate::wide_kernels::KernelSelection) {
                     let p0 = eq_sink!(i32::MIN, |output| Sink::Prep { output, stride: st });
                     assert!(!super::predict(
                         be,
-                        kernels,
                         &blk,
                         &mut Sink::Put {
                             output: &mut vec![0u8; st * bh],
@@ -159,8 +155,7 @@ fn check_word_lanes(kernels: crate::wide_kernels::KernelSelection) {
                             vec![0i16; stage_len(bh + 7, bw, blk.vertical)],
                         );
                         portable::compound_u16(be, [&blk, &b1], 11, max, &mut stg, &mut c0, st);
-                        let taken =
-                            super::compound(be, kernels, [&blk, &b1], (11, max), &mut c1, st);
+                        let taken = super::compound(be, [&blk, &b1], (11, max), &mut c1, st);
                         assert_eq!(taken, cell);
                         if taken {
                             assert_eq!(c0, c1);

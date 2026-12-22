@@ -13,12 +13,21 @@ use super::{
 pub_structs! {
     /// One reference read in the selected native plane (border extension can repeat a coordinate).
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub struct PredictionOperand { pub x: usize, pub y: usize, pub value: u16 }
+    pub struct PredictionOperand {
+        /// Column after clipping to the reference.
+        pub x: usize,
+        /// Row after clipping to the reference.
+        pub y: usize,
+        pub value: u16,
+    }
     /// Inputs to the prediction stage paired with its stage output evidence.
     #[derive(Debug, Eq, PartialEq)]
     #[non_exhaustive]
     pub struct PredictionEvidence {
-        pub block: PlaneRect, pub operation: PredictionOperation,
+        /// Prediction unit in samples of the selected plane.
+        pub block: PlaneRect,
+        pub operation: PredictionOperation,
+        /// Input samples in edge or filter order.
         pub operands: Vec<PredictionOperand>,
     }
     pub(crate) struct Selection<'a> {
@@ -30,11 +39,25 @@ pub_enums! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[non_exhaustive]
     pub enum PredictionOperation {
-        DcLeft { shift: u8 },
-        DcAbove { shift: u8 },
+        /// Rounded average of the left edge (§ 7.13.2.10).
+        DcLeft {
+            /// Base-2 logarithm of the block height.
+            shift: u8,
+        },
+        /// Rounded average of the above edge (§ 7.13.2.10).
+        DcAbove {
+            /// Base-2 logarithm of the block width.
+            shift: u8,
+        },
+        /// Horizontal filter with an identity vertical pass (§ 7.13.3.18).
         Horizontal {
-            reference: BlockReference, vector: MotionVector,
-            interpolation: InterpolationFilter, filter: HorizontalFilter,
+            reference: BlockReference,
+            /// Displacement in eighths of a luma sample.
+            vector: MotionVector,
+            /// Signaled filter, before the adjustment for small blocks.
+            interpolation: InterpolationFilter,
+            /// Filter that the decoder applied to the plane.
+            filter: HorizontalFilter,
         },
     }
 }

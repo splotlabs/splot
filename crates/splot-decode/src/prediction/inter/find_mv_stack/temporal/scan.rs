@@ -949,5 +949,5 @@ mod tests {
 #[ignore = "isolated kernel timing in release mode"]
 fn kernel_timing_temporal() {
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    splot_core::with_simd!(resolved.backend(), simd => bench::components(simd, policy.as_str(), resolved));
+    splot_core::with_simd!(resolved, simd => bench::components(simd, policy.as_str(), resolved));
 }

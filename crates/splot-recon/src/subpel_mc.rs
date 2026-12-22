@@ -48,10 +48,7 @@ use filters::{NUM_FILTER_TYPES, NUM_PHASES, NUM_TAPS, SUBPEL_FILTERS};
 pub use fullpel_u8::{
     HorizontalFilter, UnscaledPut, subpel_compound_block_with, subpel_put_block_with,
 };
-pub use refinemv_window::{
-    REFINEMV_SEARCH_AREA, SearchPlane, refinemv_search_windows_with,
-    refinemv_search_windows_with_kernels,
-};
+pub use refinemv_window::{REFINEMV_SEARCH_AREA, SearchPlane, refinemv_search_windows_with};
 pub use search_window::{
     REFINEMV_NEIGHBORS, bilinear_area_with, refinemv_area_sad_with, subpel_predict_bilinear_u8_with,
 };
@@ -172,27 +169,6 @@ pub fn subpel_predict_block_strided_into_with<T: ReconSample, O: ReconSample>(
     output: &mut [O],
     output_stride: usize,
 ) -> Result<()> {
-    subpel_predict_block_strided_into_with_kernels(
-        backend,
-        crate::wide_kernels::KernelSelection::default(),
-        reference,
-        params,
-        output,
-        output_stride,
-    )
-}
-
-/// Writes one single-reference prediction into row-strided `O` storage using `backend` and `kernels`.
-#[doc(hidden)]
-#[inline]
-pub fn subpel_predict_block_strided_into_with_kernels<T: ReconSample, O: ReconSample>(
-    backend: SimdBackend,
-    kernels: crate::wide_kernels::KernelSelection,
-    reference: &PlaneSlice<'_, T>,
-    params: &SubpelPredictParams,
-    output: &mut [O],
-    output_stride: usize,
-) -> Result<()> {
     let (w, h) = (params.w, params.h);
     if let (Some(src), Some(out)) = (
         T::u8_slice(reference.samples()),
@@ -217,12 +193,12 @@ pub fn subpel_predict_block_strided_into_with_kernels<T: ReconSample, O: ReconSa
         let window = block::Window::new(params.interp, w, h, [params.start_x, params.start_y]);
         if let Some(origin) = window.origin(reference.geometry(), params.bounds()) {
             let blk = window.block(src, reference.stride_samples(), origin);
-            eight_bit::put(backend, kernels, &blk, out, output_stride);
+            eight_bit::put(backend, &blk, out, output_stride);
             return Ok(());
         }
         if let Some(view) = reference.as_u8()
             && block::with_block(backend, &window, view, params.bounds(), 0, |block| {
-                eight_bit::put(backend, kernels, block, out, output_stride);
+                eight_bit::put(backend, block, out, output_stride);
             })
             .is_some()
         {
@@ -246,7 +222,7 @@ pub fn subpel_predict_block_strided_into_with_kernels<T: ReconSample, O: ReconSa
     } else {
         return Err(crate::error::bad_depth::<O>(params.bit_depth));
     };
-    block::predict(backend, kernels, reference, params, sink, None);
+    block::predict(backend, reference, params, sink, None);
     Ok(())
 }
 
@@ -268,14 +244,13 @@ fn validate_output_len(
     Ok(())
 }
 
-/// Writes one compound intermediate predictor into strided storage using `backend` and `kernels`.
+/// Writes one compound intermediate predictor into strided storage using `backend`.
 #[doc(hidden)]
 pub fn subpel_predict_block_compound_intermediate_into_with<
     T: ReconSample,
     P: CompoundPredictor,
 >(
     backend: SimdBackend,
-    kernels: crate::wide_kernels::KernelSelection,
     reference: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
     scratch: Option<&mut [i16]>,
@@ -297,7 +272,7 @@ pub fn subpel_predict_block_compound_intermediate_into_with<
             }
         }
     };
-    block::predict(backend, kernels, reference, params, sink, scratch);
+    block::predict(backend, reference, params, sink, scratch);
     Ok(())
 }
 
@@ -367,7 +342,7 @@ fn validate_compound_average<P>(
     validate_output_len(params, output_len, output_stride)
 }
 
-/// Produces and blends the second compound predictor into caller-owned strided `O` output using `backend` and `kernels`.
+/// Produces and blends the second compound predictor into caller-owned strided `O` output using `backend`.
 #[doc(hidden)]
 #[inline]
 pub fn subpel_predict_block_compound_average_strided_into_with<
@@ -376,7 +351,6 @@ pub fn subpel_predict_block_compound_average_strided_into_with<
     O: ReconSample,
 >(
     backend: SimdBackend,
-    kernels: crate::wide_kernels::KernelSelection,
     reference: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
     pred0: &[P],
@@ -429,11 +403,11 @@ pub fn subpel_predict_block_compound_average_strided_into_with<
     } else {
         return Err(crate::error::bad_depth::<O>(params.bit_depth));
     };
-    block::predict(backend, kernels, reference, params, sink, scratch);
+    block::predict(backend, reference, params, sink, scratch);
     Ok(())
 }
 
-/// Fast compound dispatch for unscaled blocks using `backend` and `kernels`.
+/// Fast compound dispatch for unscaled blocks using `backend`.
 #[doc(hidden)]
 #[inline]
 pub fn subpel_predict_block_compound_average_fast_validated_strided_into_with<
@@ -441,7 +415,6 @@ pub fn subpel_predict_block_compound_average_fast_validated_strided_into_with<
     O: ReconSample,
 >(
     backend: SimdBackend,
-    kernels: crate::wide_kernels::KernelSelection,
     reference0: &PlaneSlice<'_, T>,
     params0: &SubpelPredictParams,
     reference1: &PlaneSlice<'_, T>,
@@ -461,7 +434,6 @@ pub fn subpel_predict_block_compound_average_fast_validated_strided_into_with<
     let clip = (i32::from(cwp_weight), params0.bit_depth.max_sample());
     Ok(compound_windows(
         backend,
-        kernels,
         [reference0, reference1],
         windows,
         bounds,
@@ -474,7 +446,6 @@ pub fn subpel_predict_block_compound_average_fast_validated_strided_into_with<
 #[inline(always)]
 fn compound_windows<T: ReconSample, O: ReconSample>(
     backend: SimdBackend,
-    kernels: crate::wide_kernels::KernelSelection,
     references: [&PlaneSlice<'_, T>; 2],
     windows: [block::Window; 2],
     bounds: [[i32; 4]; 2],
@@ -492,14 +463,7 @@ fn compound_windows<T: ReconSample, O: ReconSample>(
         ) {
             let b0 = windows[0].block(s0, references[0].stride_samples(), o0);
             let b1 = windows[1].block(s1, references[1].stride_samples(), o1);
-            return block::compound_blocks(
-                backend,
-                kernels,
-                [&b0, &b1],
-                clip,
-                output,
-                output_stride,
-            );
+            return block::compound_blocks(backend, [&b0, &b1], clip, output, output_stride);
         }
         if let (Some(s0), Some(s1)) = (
             T::u16_slice(references[0].samples()),
@@ -507,19 +471,11 @@ fn compound_windows<T: ReconSample, O: ReconSample>(
         ) {
             let b0 = windows[0].block(s0, references[0].stride_samples(), o0);
             let b1 = windows[1].block(s1, references[1].stride_samples(), o1);
-            return block::compound_blocks(
-                backend,
-                kernels,
-                [&b0, &b1],
-                clip,
-                output,
-                output_stride,
-            );
+            return block::compound_blocks(backend, [&b0, &b1], clip, output, output_stride);
         }
     }
     compound_windows_emulated(
         backend,
-        kernels,
         references,
         windows,
         bounds,
@@ -533,7 +489,6 @@ fn compound_windows<T: ReconSample, O: ReconSample>(
 #[inline(never)]
 fn compound_windows_emulated<T: ReconSample, O: ReconSample>(
     backend: SimdBackend,
-    kernels: crate::wide_kernels::KernelSelection,
     references: [&PlaneSlice<'_, T>; 2],
     windows: [block::Window; 2],
     bounds: [[i32; 4]; 2],
@@ -544,7 +499,6 @@ fn compound_windows_emulated<T: ReconSample, O: ReconSample>(
     if let [Some(a), Some(b)] = references.map(PlaneSlice::as_u8) {
         block::compound_emulated(
             backend,
-            kernels,
             [a, b],
             windows,
             bounds,
@@ -555,7 +509,6 @@ fn compound_windows_emulated<T: ReconSample, O: ReconSample>(
     } else if let [Some(a), Some(b)] = references.map(PlaneSlice::as_u16) {
         block::compound_emulated(
             backend,
-            kernels,
             [a, b],
             windows,
             bounds,

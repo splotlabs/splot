@@ -73,7 +73,7 @@ fn lane_strengths_keep_to_15_bits() {
 fn kernel_timing_strengths() {
     use crate::kernel_timing::{KernelSource, fingerprint};
     use std::hint::black_box;
-    fn cases<S: Simd>(simd: S, depth: BitDepth, resolved: splot_core::simd::ResolvedBackend) {
+    fn cases<S: Simd>(simd: S, depth: BitDepth, resolved: splot_core::simd::SimdBackend) {
         use std::sync::atomic::Ordering;
         let cache = StrengthCache::new(-6, 3, depth);
         for (name, distinct) in [("cached", 1), ("four", 4), ("distinct", 32)] {
@@ -90,13 +90,13 @@ fn kernel_timing_strengths() {
                 let mut strengths = Strengths::new(&cache);
                 if !first { strengths.last = expected_last; }
                 let route = if strengths.reuses_last(simd, curr, prev) { "last-hit" } else { "distinct" };
-                let id = format!("deblock.strengths.{route}.{}", resolved.backend().kind());
+                let id = format!("deblock.strengths.{route}.{}", resolved.without_avx512().kind());
                 let (initial, entry) = (strengths.last, &cache.values[usize::from(sides[0][0])]);
                 let packed = entry.load(Ordering::Relaxed);
                 let initial_entry = if first { 0 } else { packed };
                 let fp = fingerprint(sides.iter().flatten().flat_map(|x| x.to_le_bytes()).chain(initial.0.to_le_bytes()).chain(initial.1.iter().flat_map(|x| x.to_le_bytes())).chain(initial_entry.to_le_bytes()));
                 crate::test_support::check_kernel(
-                    &label, &descriptor, fp, (&id, KernelSource::generic(resolved.backend().kind().as_str()), false), &mut strengths,
+                    &label, &descriptor, fp, (&id, KernelSource::generic(resolved.without_avx512().kind().as_str()), false), &mut strengths,
                     |s| { if first { s.last = initial; entry.store(0, Ordering::Relaxed); } s.of(simd, black_box(curr), black_box(prev)) },
                     |s, got| { assert_eq!(got.map(SimdBase::to_array), expected, "{label}"); assert_eq!((s.last, entry.load(Ordering::Relaxed)), (expected_last, packed), "{label}"); },
                 );
@@ -104,6 +104,6 @@ fn kernel_timing_strengths() {
         }
     }
     let resolved = crate::kernel_backend::policy_and_backend().1;
-    for depth in [BitDepth::Eight, BitDepth::Ten] { splot_core::with_simd!(resolved.backend(), simd => cases(simd, depth, resolved)); }
+    for depth in [BitDepth::Eight, BitDepth::Ten] { splot_core::with_simd!(resolved, simd => cases(simd, depth, resolved)); }
 }
 }

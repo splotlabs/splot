@@ -146,7 +146,7 @@ test_fns! {
                 let expected = oracle_stats([(len, num), (num, num)], pair);
                 assert_eq!(pairs.stats(crate::test_support::test_backend()), expected);
                 if let Ok(floor) = resolve_backend(SimdPolicy::Sse2) {
-                    assert_eq!(pairs.stats(floor.backend()), expected);
+                    assert_eq!(pairs.stats(floor), expected);
                 }
             }
         }

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
-use crate::wide_kernels::test_support::native_avx512;
+use crate::wide_kernels::test_support::avx512_backend;
 use std::hint::black_box;
 
 fn inputs<T: ReconSample>(width: usize, max: u32) -> (Vec<T>, Vec<T>, u16) {
@@ -19,7 +19,7 @@ fn inputs<T: ReconSample>(width: usize, max: u32) -> (Vec<T>, Vec<T>, u16) {
 }
 
 fn check<O: IntraLaneSample + PartialEq + core::fmt::Debug>(max: u32) {
-    let Some(v4) = native_avx512() else {
+    let Some(v4) = avx512_backend().and_then(splot_core::simd::SimdBackend::avx512_v4) else {
         return;
     };
     for (lw, lh) in [(4u8, 2u8), (4, 3), (4, 4), (5, 3), (5, 6), (6, 4), (6, 6)] {

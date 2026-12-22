@@ -862,10 +862,9 @@ pub(crate) fn add_constant_u8_rows_v4(
 
 #[cfg(test)]
 mod tests {
-    use crate::KernelSelection;
     use crate::avx512_v4;
-    use crate::reconstruct::{add_constant_u8_rows_with, add_constant_u8_rows_with_kernels};
-    use crate::wide_kernels::test_support::native_avx512;
+    use crate::reconstruct::add_constant_u8_rows_with;
+    use crate::wide_kernels::test_support::avx512_backend;
     use crate::{
         BitDepth, CurrentFrameWorkspace, DecodedFrameInfo, InterIntraMode, IntraRectBlockSize,
         OutputIndex, PixelFormat, PlaneId, PlaneRect, PlaneSize,
@@ -873,22 +872,18 @@ mod tests {
 
     #[test]
     fn avx512_bawp_interintra_and_reconstruct_match_reference() {
-        let Some(v4) = native_avx512() else {
+        let Some((wide, v4)) = avx512_backend().and_then(|b| Some((b, b.avx512_v4()?))) else {
             return;
         };
-        let resolved =
-            splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Avx512).unwrap();
-        let backend = resolved.backend();
-        let k_v4 = KernelSelection::of(resolved);
-        let k_def = KernelSelection::default();
+        let base = wide.without_avx512();
 
         for (w, h) in [(32usize, 4usize), (64, 4)] {
             let stride = w + 7;
             for c in [i32::MIN, -300, -17, 0, 29, 1023, i32::MAX] {
                 let mut g8: Vec<u8> = (0..h * stride).map(|i| (i * 19) as u8).collect();
                 let mut e8 = g8.clone();
-                add_constant_u8_rows_with_kernels(backend, k_v4, &mut g8, (0, stride, w, h), c);
-                add_constant_u8_rows_with(backend, &mut e8, (0, stride, w, h), c);
+                add_constant_u8_rows_with(wide, &mut g8, (0, stride, w, h), c);
+                add_constant_u8_rows_with(base, &mut e8, (0, stride, w, h), c);
                 assert_eq!(g8, e8);
             }
         }
@@ -912,18 +907,18 @@ mod tests {
         .unwrap();
         let init8: Vec<u8> = (0..64 * 64).map(|i| ((i * 37 + 11) & 0xff) as u8).collect();
         let intra8: Vec<u8> = (0..32 * 32).map(|i| ((i * 53 + 7) & 0xff) as u8).collect();
-        let mut ws_v4 = CurrentFrameWorkspace::<u8>::new_recycled(info8, k_v4).unwrap();
-        let mut ws_def = CurrentFrameWorkspace::<u8>::new_recycled(info8, k_def).unwrap();
+        let mut ws_v4 = CurrentFrameWorkspace::<u8>::new_recycled(info8).unwrap();
+        let mut ws_def = CurrentFrameWorkspace::<u8>::new_recycled(info8).unwrap();
         ws_v4
-            .write_rect_with(backend, PlaneId::Y, rc64, &init8, 64)
+            .write_rect_with(wide, PlaneId::Y, rc64, &init8, 64)
             .unwrap();
         ws_def
-            .write_rect_with(backend, PlaneId::Y, rc64, &init8, 64)
+            .write_rect_with(base, PlaneId::Y, rc64, &init8, 64)
             .unwrap();
         let sz32 = IntraRectBlockSize::new(5, 5).unwrap();
         ws_v4
             .blend_smooth_interintra_rect_with(
-                backend,
+                wide,
                 PlaneId::Y,
                 0,
                 0,
@@ -934,7 +929,7 @@ mod tests {
             .unwrap();
         ws_def
             .blend_smooth_interintra_rect_with(
-                backend,
+                base,
                 PlaneId::Y,
                 0,
                 0,
@@ -944,10 +939,10 @@ mod tests {
             )
             .unwrap();
         ws_v4
-            .apply_bawp_rect_with(backend, PlaneId::Y, rc64, 310, -2500)
+            .apply_bawp_rect_with(wide, PlaneId::Y, rc64, 310, -2500)
             .unwrap();
         ws_def
-            .apply_bawp_rect_with(backend, PlaneId::Y, rc64, 310, -2500)
+            .apply_bawp_rect_with(base, PlaneId::Y, rc64, 310, -2500)
             .unwrap();
         assert_eq!(
             ws_v4.freeze().unwrap().plane(PlaneId::Y).unwrap().samples(),
@@ -963,17 +958,17 @@ mod tests {
             .map(|i| ((i * 73 + 13) % 1024) as u16)
             .collect();
         let intra10: Vec<u16> = (0..32 * 32).map(|i| ((i * 41 + 3) % 1024) as u16).collect();
-        let mut w10_v4 = CurrentFrameWorkspace::<u16>::new_recycled(info10, k_v4).unwrap();
-        let mut w10_def = CurrentFrameWorkspace::<u16>::new_recycled(info10, k_def).unwrap();
+        let mut w10_v4 = CurrentFrameWorkspace::<u16>::new_recycled(info10).unwrap();
+        let mut w10_def = CurrentFrameWorkspace::<u16>::new_recycled(info10).unwrap();
         w10_v4
-            .write_rect_with(backend, PlaneId::Y, rc64, &init10, 64)
+            .write_rect_with(wide, PlaneId::Y, rc64, &init10, 64)
             .unwrap();
         w10_def
-            .write_rect_with(backend, PlaneId::Y, rc64, &init10, 64)
+            .write_rect_with(base, PlaneId::Y, rc64, &init10, 64)
             .unwrap();
         w10_v4
             .blend_smooth_interintra_rect_with(
-                backend,
+                wide,
                 PlaneId::Y,
                 0,
                 0,
@@ -984,7 +979,7 @@ mod tests {
             .unwrap();
         w10_def
             .blend_smooth_interintra_rect_with(
-                backend,
+                base,
                 PlaneId::Y,
                 0,
                 0,
@@ -994,10 +989,10 @@ mod tests {
             )
             .unwrap();
         w10_v4
-            .apply_bawp_rect_with(backend, PlaneId::Y, rc64, 290, -1800)
+            .apply_bawp_rect_with(wide, PlaneId::Y, rc64, 290, -1800)
             .unwrap();
         w10_def
-            .apply_bawp_rect_with(backend, PlaneId::Y, rc64, 290, -1800)
+            .apply_bawp_rect_with(base, PlaneId::Y, rc64, 290, -1800)
             .unwrap();
         assert_eq!(
             w10_v4

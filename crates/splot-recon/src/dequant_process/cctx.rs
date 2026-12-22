@@ -9,7 +9,6 @@ use splot_core::simd::SimdBackend;
 use super::{DequantBlockParams, dequant_block_prefix, dequant_lanes, group_quantizers};
 use crate::Result;
 use crate::sample_range::zero_padded_group;
-use crate::wide_kernels::KernelSelection;
 
 const CCTX_PREC_BITS: u32 = 8;
 
@@ -31,27 +30,6 @@ pub fn dequantize_cctx_pair_with(
     params: [&DequantBlockParams; 2],
     quant: [&[i32]; 2],
     rotation: [i32; 2],
-    out: [&mut [i32]; 2],
-) -> Result<usize> {
-    dequantize_cctx_pair_with_kernels(
-        backend,
-        KernelSelection::default(),
-        params,
-        quant,
-        rotation,
-        out,
-    )
-}
-
-/// AV2 § 7.14.6 CCTX pair dequantization using `backend` and `kernels`.
-#[inline]
-#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn dequantize_cctx_pair_with_kernels(
-    backend: SimdBackend,
-    kernels: KernelSelection,
-    params: [&DequantBlockParams; 2],
-    quant: [&[i32]; 2],
-    rotation: [i32; 2],
     [u_out, v_out]: [&mut [i32]; 2],
 ) -> Result<usize> {
     let [u, v] = params;
@@ -63,7 +41,7 @@ pub fn dequantize_cctx_pair_with_kernels(
     let coded = u_coded.max(v_coded);
     let out = [&mut u_out[..coded], &mut v_out[..coded]];
     #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = kernels.avx512_v4()
+    if let Some(v4) = backend.avx512_v4()
         && coded >= 32
         && (u.qm.is_some() || v.qm.is_some())
         && (quant[0].is_empty() || quant[0].len() >= 16)
@@ -91,8 +69,6 @@ pub fn dequantize_cctx_pair_with_kernels(
             return Ok(coded);
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
     splot_core::with_simd!(backend, simd => pair_groups(simd, params, quant, rotation, out))?;
     Ok(coded)
 }
@@ -438,16 +414,11 @@ mod tests {
                                 .unwrap();
                         assert_eq!((written, &uo, &vo), (coded, &wu, &wv));
                         #[cfg(target_arch = "x86_64")]
-                        if crate::wide_kernels::test_support::native_avx512().is_some() {
-                            let resolved = splot_core::simd::resolve_backend(
-                                splot_core::simd::SimdPolicy::Avx512,
-                            )
-                            .expect("avx512 host");
+                        if let Some(wide) = crate::wide_kernels::test_support::avx512_backend() {
                             let (mut uo5, mut vo5) =
                                 (vec![i32::MAX; samples], vec![i32::MIN; samples]);
-                            let w5 = dequantize_cctx_pair_with_kernels(
-                                crate::test_backend(),
-                                KernelSelection::of(resolved),
+                            let w5 = dequantize_cctx_pair_with(
+                                wide,
                                 [&up, &vp],
                                 [&uq[..ul], &vq[..vl]],
                                 rot,

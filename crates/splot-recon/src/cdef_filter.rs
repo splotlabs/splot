@@ -1456,7 +1456,7 @@ mod tests {
     fn kernel_timing_cdef_direction() {
         use crate::kernel_timing::{Fixture, KernelSource, fingerprint};
         let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-        let backend = resolved.backend();
+        let backend = resolved.without_avx512();
         for depth in [8, 10] {
             let (coeff_shift, mut rng) = (depth - 8, 0x2545_f491);
             let mut pad: [u16; CDEF_PADDED_AREA] =
@@ -1518,7 +1518,7 @@ mod tests {
         use crate::kernel_timing::{Fixture, KernelSource, fingerprint};
         const STRIDE: usize = 13;
         let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-        let (backend, shift) = (resolved.backend(), u32::from(depth - 8));
+        let (backend, shift) = (resolved.without_avx512(), u32::from(depth - 8));
         let isa = backend.kind().as_str();
         for (boundary, width, height) in [(false, 8, 8), (true, 8, 8), (true, 5, 6)] {
             let mut rng = 0x2545_f491;

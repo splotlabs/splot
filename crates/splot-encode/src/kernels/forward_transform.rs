@@ -494,7 +494,7 @@ fn pair_sum_simd(tx: &ForwardTransform2d, residual: &[i32], out: &mut [i32]) {
     let h = tx.coeff_height();
     let stride = w << usize::from(tx.pair_width);
     if splot_recon::encode_v4::misc::pair_sum_v4(
-        crate::kernel_selection(),
+        crate::simd_backend(),
         stride,
         (w, h),
         (tx.pair_width, tx.pair_height),

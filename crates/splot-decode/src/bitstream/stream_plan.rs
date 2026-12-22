@@ -28,26 +28,69 @@ pub const DECODE_STREAM_STATE_FEATURE_ID: &str = "DECODE-STREAM-STATE-PLANNER";
 pub_enums! {
     /// Caller-selected temporal enhancement layers to decode and emit.
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-    pub enum TemporalLayerSelection { #[default] All, Target(TemporalLayerId), OutputMask(u8) }
+    pub enum TemporalLayerSelection {
+        /// Outputs every temporal layer.
+        #[default] All,
+        /// Outputs this layer and all lower ones.
+        Target(TemporalLayerId),
+        /// Outputs the layers whose bit `1 << obu_tlayer_id` is set, bits 0 to 3; at least one bit is necessary.
+        OutputMask(u8),
+    }
     /// Caller-selected embedded enhancement layers to decode and emit.
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-    pub enum EmbeddedLayerSelection { #[default] All, Target(EmbeddedLayerId), OutputMask(u8) }
+    pub enum EmbeddedLayerSelection {
+        /// Outputs every embedded layer.
+        #[default] All,
+        /// Outputs only this layer, and decodes the layers that it depends on.
+        Target(EmbeddedLayerId),
+        /// Outputs the layers whose bit `1 << obu_mlayer_id` is set, bits 0 to 7; at least one bit is necessary.
+        OutputMask(u8),
+    }
     /// Caller-selected extended enhancement layers to decode and emit.
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-    pub enum ExtendedLayerSelection { #[default] All, Target(ExtendedLayerId), OutputMask(u32) }
+    pub enum ExtendedLayerSelection {
+        /// Outputs every extended layer.
+        #[default] All,
+        /// Outputs only this layer, 0 to 30.
+        Target(ExtendedLayerId),
+        /// Outputs the layers whose bit `1 << obu_xlayer_id` is set, bits 0 to 30; at least one bit is necessary.
+        OutputMask(u32),
+    }
     /// Source issue category recorded while reading a stream.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[non_exhaustive]
     pub enum DecodeSourceIssueKind {
-        AnnexBParseError, IvfContainerError, IvfUnsupportedCodec,
-        SequenceHeaderParseError, SequenceHeaderConformanceError, FrameHeaderConformanceError,
-        ObuPayloadParseError, FrameUnitConformanceError, TilePayloadParseError,
+        /// The Annex B length-delimited framing of the OBUs is invalid.
+        AnnexBParseError,
+        /// The IVF file header or a frame record is invalid or truncated.
+        IvfContainerError,
+        /// The codec tag of the IVF file is not `AV02`.
+        IvfUnsupportedCodec,
+        /// A sequence header does not parse (§ 5.4.1).
+        SequenceHeaderParseError,
+        /// A sequence header or another sequence-level OBU, such as an operating point set, breaks a constraint.
+        SequenceHeaderConformanceError,
+        /// A frame header breaks a constraint, or exceeds a limit of the level (Annex A.4).
+        FrameHeaderConformanceError,
+        /// The payload of an OBU other than a sequence header does not parse.
+        ObuPayloadParseError,
+        /// The OBUs of a frame or temporal unit break an order, availability or semantic rule.
+        FrameUnitConformanceError,
+        /// Tile data does not decode (§ 8.2).
+        TilePayloadParseError,
     }
     /// Stable reason a parsed stream is outside the supported tier.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[non_exhaustive]
     pub enum DecodeUnsupportedReason {
-        InvalidLayerScope, NonBaseEmbeddedLayer, NonBaseExtendedLayer, MultistreamSelection,
+        /// The layer ids of an OBU are not valid for its type (§§ 6.2.2 and 6.6).
+        InvalidLayerScope,
+        /// Reserved for an embedded layer above the base layer; the decoder does not report it.
+        NonBaseEmbeddedLayer,
+        /// Reserved for an extended layer above the base layer; the decoder does not report it.
+        NonBaseExtendedLayer,
+        /// Reserved for a multistream selection; the decoder does not report it.
+        MultistreamSelection,
     }
 }
 

@@ -47,7 +47,7 @@ br_fn! {
         let reference = held.samples(&scalings);
         let info = DecodedFrameInfo::new(OutputIndex::new(output_index), rinfo.bit_depth(), rinfo.pixel_format(), luma_size, visible)?
             .with_storage_luma_size(PlaneSize::new(sw, sh)?)?;
-        let mut ws = CurrentFrameWorkspace::new_recycled(info, splot_recon::KernelSelection::default())?;
+        let mut ws = CurrentFrameWorkspace::new_recycled(info)?;
         let (pf, hc) = (rinfo.pixel_format(), !rinfo.pixel_format().is_monochrome());
         visit_bridge_rects(scalings[0].is_scaled(), partition, frame_is_intra, pf, sw, sh, &mut |rect| {
             motion_compensate_single_block_into(backend, &mut CurrentFrameSurface::Frame(&mut ws), &reference, rect, MotionVector::ZERO, InterpolationFilter::EightTapSharp, hc, offset)
@@ -167,7 +167,7 @@ mod tests {
             let held = HeldFrameSamples::Settled(&src_m);
             let scalings = PlaneScaling::of_reference_planes(held.info(), tsz);
             let info = DecodedFrameInfo::new(OutputIndex::new(5), BitDepth::Eight, PixelFormat::Yuv420, tsz, tvis)?.with_storage_luma_size(tst)?;
-            let mut single_ws = CurrentFrameWorkspace::new_recycled(info, splot_recon::KernelSelection::default())?;
+            let mut single_ws = CurrentFrameWorkspace::new_recycled(info)?;
             crate::test_support::with_auto_backend!(b => motion_compensate_single_block_into(b, &mut CurrentFrameSurface::Frame(&mut single_ws), &held.samples(&scalings), McBlockRect::from_luma_rect(0, 0, 160, 104), MotionVector::ZERO, InterpolationFilter::EightTapSharp, true, ByteOffset::new(0)))?;
             let single = single_ws.freeze()?;
             for p in [part(false, false), part(true, false)] { assert_eq!(run_recon(&src_m, p, false, (160, 100), 5)?, single); }

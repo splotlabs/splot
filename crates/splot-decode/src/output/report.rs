@@ -12,26 +12,53 @@ use crate::error::Result;
 use crate::{DecodeOptions, PictureFrame};
 
 macro_rules! pub_generic_structs {
-    ($($(#[$m:meta])* pub struct $n:ident<T> { $(pub $f:ident : $t:ty),* $(,)? })*) => {$(
+    ($($(#[$m:meta])* pub struct $n:ident<T> { $($(#[$fm:meta])* pub $f:ident : $t:ty),* $(,)? })*) => {$(
         $(#[$m])*
-        pub struct $n<T> { $(#[doc = concat!("`", stringify!($f), "`.")] pub $f: $t,)* }
+        pub struct $n<T> { $($(#[$fm])* pub $f: $t,)* }
     )*};
 }
 pub_generic_structs! {
     /// Ordered results for the raw intermediate frames of one decode.
     #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct DecodeFrameReport<T> { pub threads: NonZeroUsize, pub frames: Vec<DecodeFrameSummary<T>> }
+    pub struct DecodeFrameReport<T> {
+        /// Worker threads that the decode used.
+        pub threads: NonZeroUsize,
+        /// One summary per picture, in output order.
+        pub frames: Vec<DecodeFrameSummary<T>>,
+    }
     /// Visible geometry and layer metadata paired with a caller-defined value.
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub struct DecodeFrameSummary<T> {
-        pub output_index: u64, pub visible_luma_left: u32, pub visible_luma_top: u32,
-        pub visible_luma_width: u32, pub visible_luma_height: u32,
-        pub chroma_left: Option<u32>, pub chroma_top: Option<u32>,
-        pub chroma_width: Option<u32>, pub chroma_height: Option<u32>,
-        pub bit_depth: u8, pub pixel_format: PixelFormat,
+        /// Zero-based position of the picture in output order.
+        pub output_index: u64,
+        /// Left edge of the visible area, in luma samples.
+        pub visible_luma_left: u32,
+        /// Top edge of the visible area, in luma samples.
+        pub visible_luma_top: u32,
+        /// Width of the visible area, in luma samples.
+        pub visible_luma_width: u32,
+        /// Height of the visible area, in luma samples.
+        pub visible_luma_height: u32,
+        /// Left edge of the visible area, in chroma samples; `None` for a monochrome picture.
+        pub chroma_left: Option<u32>,
+        /// Top edge of the visible area, in chroma samples; `None` for a monochrome picture.
+        pub chroma_top: Option<u32>,
+        /// Width of the visible area, in chroma samples; `None` for a monochrome picture.
+        pub chroma_width: Option<u32>,
+        /// Height of the visible area, in chroma samples; `None` for a monochrome picture.
+        pub chroma_height: Option<u32>,
+        /// Bits per sample, 8 or 10.
+        pub bit_depth: u8,
+        /// Chroma format of the picture.
+        pub pixel_format: PixelFormat,
+        /// Extended layer of the picture.
         pub extended_layer_id: crate::ExtendedLayerId,
+        /// Embedded layer of the picture.
         pub embedded_layer_id: crate::EmbeddedLayerId,
-        pub atlas_associations: Vec<crate::AtlasAssociation>, pub value: T,
+        /// Atlases that the picture belongs to.
+        pub atlas_associations: Vec<crate::AtlasAssociation>,
+        /// What the caller's function returned for the picture.
+        pub value: T,
     }
 }
 pub(crate) fn collect<T>(

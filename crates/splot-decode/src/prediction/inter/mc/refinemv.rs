@@ -5,7 +5,7 @@ use super::optflow::{LumaReference, initial_luma_prediction, search_start, searc
 use super::*;
 use crate::prediction::inter::mv_scaling::PlaneScaling;
 use crate::prediction::inter::read_mv::{MV_LOW, MV_UPP};
-use splot_recon::{OptflowSums, optflow_unit_8x8_with_kernels};
+use splot_recon::{OptflowSums, optflow_unit_8x8_with};
 
 const REFINEMV_UNIT_SIZE: usize = 16;
 pub(super) const TIP_PREDICTION_SIZE: usize = 16;
@@ -205,15 +205,7 @@ pub(super) fn tip_fullpel_motion_cell<T: ReconSample>(
         (unit.unwrap_or_default(), stride)
     });
     let (distances, threshold) = (block.optflow_distances?, block.optflow_sad_threshold);
-    let solve = optflow_unit_8x8_with_kernels(
-        backend,
-        luma[0].kernels,
-        units,
-        bit_depth,
-        distances,
-        threshold,
-        lane,
-    );
+    let solve = optflow_unit_8x8_with(backend, units, bit_depth, distances, threshold, lane);
     Some((candidates, solve))
 }
 
@@ -241,29 +233,13 @@ pub(super) fn tip_refinemv_optflow_motion_cell<'a, T: ReconSample>(
     let ((dx, dy), solve) = if T::u8_slice(&[]).is_some() {
         let moved = search_windows(backend, luma, area, candidates, true, windows.each_mut())?;
         let units = window_units(windows, moved);
-        let solve = optflow_unit_8x8_with_kernels(
-            backend,
-            luma[0].kernels,
-            units,
-            bit_depth,
-            distances,
-            threshold,
-            lane,
-        );
+        let solve = optflow_unit_8x8_with(backend, units, bit_depth, distances, threshold, lane);
         (moved, solve)
     } else {
         let carries = carries.each_mut().map(Some);
         let moved = search_samples(backend, luma, area, candidates, true, predictions, carries)?;
         let units = window_units(predictions, moved);
-        let solve = optflow_unit_8x8_with_kernels(
-            backend,
-            luma[0].kernels,
-            units,
-            bit_depth,
-            distances,
-            threshold,
-            lane,
-        );
+        let solve = optflow_unit_8x8_with(backend, units, bit_depth, distances, threshold, lane);
         (moved, solve)
     };
     Ok(Some((refined_mvs(candidates, dx, dy), solve)))

@@ -274,33 +274,20 @@ fn add_residual_u8_lanes<S: Simd>(
 }
 
 #[inline]
-pub(crate) fn add_constant_u8_rows_with_kernels(
-    backend: SimdBackend,
-    kernels: crate::KernelSelection,
-    samples: &mut [u8],
-    geometry: (usize, usize, usize, usize),
-    residual: i32,
-) {
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
-    #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = kernels.avx512_v4()
-        && geometry.2 >= 64
-        && geometry.2.is_multiple_of(64)
-        && crate::avx512_v4::add_constant_u8_rows(v4, samples, geometry, residual)
-    {
-        return;
-    }
-    add_constant_u8_rows_with(backend, samples, geometry, residual);
-}
-
-#[inline]
 pub(crate) fn add_constant_u8_rows_with(
     backend: SimdBackend,
     samples: &mut [u8],
     geometry: (usize, usize, usize, usize),
     residual: i32,
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(v4) = backend.avx512_v4()
+        && geometry.2 >= 64
+        && geometry.2.is_multiple_of(64)
+        && crate::avx512_v4::add_constant_u8_rows(v4, samples, geometry, residual)
+    {
+        return;
+    }
     let mag = residual.unsigned_abs().min(255) as u8;
     let (plus, minus) = if residual < 0 { (0, mag) } else { (mag, 0) };
     splot_core::with_simd!(backend, simd => {
@@ -505,10 +492,10 @@ mod tests {
     #[ignore = "isolated kernel timing"]
     fn kernel_timing_clip_add_bytes() {
         use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
-        use splot_core::simd::{ResolvedBackend, SimdPolicy};
+        use splot_core::simd::{SimdBackend, SimdPolicy};
         use std::hint::black_box;
 
-        fn lanes<const N: usize>((policy, host): (SimdPolicy, ResolvedBackend)) {
+        fn lanes<const N: usize>((policy, host): (SimdPolicy, SimdBackend)) {
             let prediction: [u8; N] = std::array::from_fn(|i| (17 * i + 37) as u8);
             let residual: [i32; N] =
                 std::array::from_fn(|i| [i32::MIN, -257, -11, 0, 29, 255, 701, i32::MAX][i % 8]);
@@ -519,12 +506,12 @@ mod tests {
             let descriptor = format!(
                 r#"{{"version":1,"parity":true,"bit_depth":8,"pixels_per_call":{N},"output":"returned-array"}}"#
             );
-            splot_core::with_simd!(host.backend(), simd => {
+            splot_core::with_simd!(host, simd => {
                 {
                     let label = format!("{id}/generic");
                     let implementation = format!(
                         "residual.clip-add-u8x{N}.generic.{}",
-                        host.backend().kind()
+                        host.without_avx512().kind()
                     );
                     let fixture = Fixture {
                         workload_id: &id,
@@ -535,7 +522,7 @@ mod tests {
                         requested_policy: policy.as_str(),
                         resolved_backend: host.name(),
                         implementation: &implementation,
-                        source: KernelSource::generic(host.backend().kind().as_str()),
+                        source: KernelSource::generic(host.without_avx512().kind().as_str()),
                         production_dispatch: false,
                     };
                     checked_case(

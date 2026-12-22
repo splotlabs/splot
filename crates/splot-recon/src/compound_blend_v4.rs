@@ -3,19 +3,20 @@
 
 //! `x86-64-v4` AVX-512 equal-weight compound average blend kernels (pure L1 ZMM, zero multiplies).
 
-use crate::{KernelSelection, ReconSample};
+use crate::ReconSample;
+use splot_core::simd::SimdBackend;
 
 /// Blends equal-weight (`mask == 32`) compound `i32` predictions into a strided `u8` or `u16` output block (`w >= 32`).
 #[inline]
 pub fn blend_compound_uniform_v4<T: ReconSample>(
-    kernels: KernelSelection,
+    backend: SimdBackend,
     [pred0, pred1]: [&[i32]; 2],
     (w, h): (usize, usize),
     (mask, shift, max_sample): (i32, u32, i32),
     (output, stride): (&mut [T], usize),
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = kernels.avx512_v4()
+    if let Some(v4) = backend.avx512_v4()
         && w >= 32
         && h > 0
         && mask == 32
@@ -34,7 +35,7 @@ pub fn blend_compound_uniform_v4<T: ReconSample>(
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = (
-        kernels, pred0, pred1, w, h, mask, shift, max_sample, output, stride,
+        backend, pred0, pred1, w, h, mask, shift, max_sample, output, stride,
     );
     false
 }
@@ -201,23 +202,12 @@ pub(crate) fn blend_compound_uniform_u16_v4_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wide_kernels::test_support::host_backends;
 
     #[test]
     fn compound_blend_v4_matches_scalar() {
-        let Some(resolved) =
-            splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).ok()
-        else {
-            return;
-        };
-        let kernels = KernelSelection::of(resolved);
-        #[cfg(target_arch = "x86_64")]
-        if std::env::var_os("SPLOT_REQUIRE_AVX512").is_some() {
-            assert!(
-                kernels.avx512_v4().is_some(),
-                "SPLOT_REQUIRE_AVX512 set without Avx512V4"
-            );
-        }
-        let expect_v4 = kernels.has_avx512_v4();
+        let backend = host_backends().last().unwrap();
+        let expect_v4 = backend.kind() == splot_core::simd::SelectedBackend::Avx512;
         let mut seed = 0xDEAD_BEEF_4242_1337u64;
         for &(w, h) in &[(32, 8), (32, 32), (40, 16), (64, 32)] {
             let p0: Vec<i32> = (0..w * h)
@@ -229,7 +219,7 @@ mod tests {
             let stride = w + 5;
             let mut out8 = vec![0u8; h * stride];
             let ran8 = blend_compound_uniform_v4(
-                kernels,
+                backend,
                 [&p0, &p1],
                 (w, h),
                 (32, 10, 255),
@@ -247,7 +237,7 @@ mod tests {
             }
             let mut out16 = vec![0u16; h * stride];
             let ran16 = blend_compound_uniform_v4(
-                kernels,
+                backend,
                 [&p0, &p1],
                 (w, h),
                 (32, 10, 1023),

@@ -932,25 +932,8 @@ pub type CdefSegmentOutput<'a, T> = (
 );
 
 /// Filters the `blocks` of `segment` into `output` with the filters of `unit` using the caller's startup-selected SIMD backend `backend`; `false` when a plane was not gathered from samples of type `T`, `output` is too small, or the 8-bit kernel cannot hold a strength, which no § 5.18.7.10 value reaches.
-#[inline(never)]
+#[inline]
 pub fn cdef_filter_segment_with<T: crate::ReconSample>(
-    backend: SimdBackend,
-    segment: &CdefLumaSegment,
-    unit: &CdefUnitFilters,
-    blocks: [CdefSegmentBlock; CDEF_SEGMENT_BLOCKS],
-    fill_flat: [bool; 3],
-    output: CdefSegmentOutput<'_, T>,
-) -> bool {
-    if const { size_of::<T>() == 1 } {
-        segment_backend::<T, true>(backend, segment, unit, blocks, fill_flat, output)
-    } else {
-        segment_backend::<T, false>(backend, segment, unit, blocks, fill_flat, output)
-    }
-}
-
-/// [`segment_with`] on `backend`; `BYTES` compiles the loop for 8-bit samples.
-#[inline(never)]
-fn segment_backend<T: crate::ReconSample, const BYTES: bool>(
     backend: SimdBackend,
     segment: &CdefLumaSegment,
     unit: &CdefUnitFilters,
@@ -960,18 +943,32 @@ fn segment_backend<T: crate::ReconSample, const BYTES: bool>(
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
     if let Some(avx2) = backend.avx2_token() {
-        return splot_core::in_scope!(
-            avx2,
-            segment_with::<_, _, _, BYTES>(avx2, InLane, segment, unit, blocks, fill_flat, output)
-        );
+        return segment_scope(avx2, InLane, segment, unit, blocks, fill_flat, output);
     }
-    splot_core::with_simd!(backend, simd => segment_with::<_, _, _, BYTES>(
+    splot_core::with_simd!(backend, simd => segment_scope(
         simd, Ordered, segment, unit, blocks, fill_flat, output,
     ))
 }
 
+/// [`segment_with`] out of line, with the zero-sized tokens instead of the backend so that no argument register holds an unused value.
+#[inline(never)]
+fn segment_scope<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
+    simd: S,
+    quads: Q,
+    segment: &CdefLumaSegment,
+    unit: &CdefUnitFilters,
+    blocks: [CdefSegmentBlock; CDEF_SEGMENT_BLOCKS],
+    fill_flat: [bool; 3],
+    output: CdefSegmentOutput<'_, T>,
+) -> bool {
+    splot_core::in_scope!(
+        simd,
+        segment_with(simd, quads, segment, unit, blocks, fill_flat, output)
+    )
+}
+
 #[inline(always)]
-fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample, const BYTES: bool>(
+fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
     simd: S,
     quads: Q,
     segment: &CdefLumaSegment,
@@ -981,6 +978,7 @@ fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample, const BYTE
     ((luma_out, luma_stride), mut chroma): CdefSegmentOutput<'_, T>,
 ) -> bool {
     const WIDTH: usize = 8 * CDEF_SEGMENT_BLOCKS;
+    let eight_bit = const { size_of::<T>() == 1 };
     let fits = |len: usize, stride: usize, rows: usize, width: usize| {
         stride >= width
             && stride
@@ -1008,7 +1006,7 @@ fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample, const BYTE
         if !unit.directions || flat || !filtered {
             continue;
         }
-        let rows = if BYTES {
+        let rows = if eight_bit {
             let Some(bytes) = segment.block_bytes(block) else {
                 return false;
             };
@@ -1038,7 +1036,7 @@ fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample, const BYTE
             };
             let written = if luma_flat {
                 !fill_flat[0] || fill_rows(out, luma_stride, 8, least).is_some()
-            } else if BYTES {
+            } else if eight_bit {
                 let (Some(bytes), Some(out)) = (segment.block_bytes(block), T::u8_slice_mut(out))
                 else {
                     return false;
@@ -1069,7 +1067,7 @@ fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample, const BYTE
         let (Some(u), Some(v)) = (u.get_mut(4 * block..), v.get_mut(4 * block..)) else {
             return false;
         };
-        let written = if BYTES {
+        let written = if eight_bit {
             let (Some(bytes), Some(u), Some(v)) = (
                 pair.block_bytes(block),
                 T::u8_slice_mut(u),

@@ -14,7 +14,6 @@ macro_rules! pub_structs {
             $(#[$meta])*
             $vis struct $name $(<$($lt),+>)? {
                 $(
-                    #[doc = concat!("`", stringify!($field), "`.")]
                     $(#[$fmeta])*
                     $fvis $field: $ty,
                 )*
@@ -40,11 +39,10 @@ macro_rules! pub_enums {
             $(#[$meta])*
             $vis enum $name {
                 $(
-                    #[doc = concat!("`", stringify!($var), "`.")]
                     $(#[$vmeta])*
                     $var
                     $( ( $($tup),* ) )?
-                    $( { $( #[doc = concat!("`", stringify!($f), "`.")] $(#[$fmeta])* $f: $fty ),* } )?
+                    $( { $( $(#[$fmeta])* $f: $fty ),* } )?
                     $( = $disc )?,
                 )*
             }

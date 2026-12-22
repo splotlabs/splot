@@ -249,7 +249,7 @@ fn kernel_timing_bawp() {
     use std::hint::black_box;
 
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let backend = resolved.backend();
+    let backend = resolved.without_avx512();
     let id = format!("bawp.template-stats.{}", backend.kind());
     for max in [255, 1023] {
         let samples = |bias: usize| core::array::from_fn(|i| ((bias + 73 * i) % (max + 1)) as u16);

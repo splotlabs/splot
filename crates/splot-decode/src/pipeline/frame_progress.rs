@@ -190,7 +190,6 @@ impl<T: ReconSample> FrameProgress<T> {
         Self::from_workspace(
             CurrentFrameWorkspace::new_recycled_for_frame(
                 info,
-                splot_recon::KernelSelection::default(),
                 &mut splot_recon::FramePlaneSamples::default(),
                 true,
             )?,
@@ -208,7 +207,6 @@ impl<T: ReconSample> FrameProgress<T> {
 
     def_fns! {
         pub(crate) fn buffers(&self) -> Option<&Arc<DecodeBuffers>> => self.buffers.as_ref();
-        pub(crate) fn kernels(&self) -> splot_recon::KernelSelection => DecodeBuffers::kernels_of(self.buffers.as_ref());
         pub(crate) const fn info(&self) -> DecodedFrameInfo => self.info;
         pub(crate) fn plane_storage_sizes(&self) -> [Option<PlaneSize>; 3] => self.planes.map(|p| p.map(|s| s.size));
         pub(crate) fn from_workspace(mut ws: CurrentFrameWorkspace<T>, buffers: Option<&Arc<DecodeBuffers>>) -> Result<Self> => {
@@ -512,7 +510,7 @@ impl<T: ReconSample> FrontierRows<T> {
                 // SAFETY: these rows are at or past `final_luma_rows`, disjoint from all active leases, and exclusive to this frontier; `lender` keeps storage alive and live band keeps frontier claimed.
                 (unsafe { splot_recon::LentRows::lend(samples, len, Arc::clone(&lender)) }, start, stride)
             }));
-            Ok(CurrentFrameWorkspace::lend_band(self.progress.info, self.progress.kernels(), planes)?)
+            Ok(CurrentFrameWorkspace::lend_band(self.progress.info, planes)?)
         };
         pub(crate) fn try_lend_commit_rows(&mut self, top: usize, rows: usize) -> Result<Option<CurrentFrameWorkspace<T>>> => {
             if self.commit_lease.is_some() { return Err(live_direct_lease()); }

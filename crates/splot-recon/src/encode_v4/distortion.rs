@@ -4,14 +4,14 @@
 //! Pure-L1 `x86-64-v4` AVX-512 encoder distortion kernels (`satd`, `sad`, `residual`, `sad_row`),
 //! all `zmul = 0` so Skylake-SP stays at full AVX2 turbo frequency.
 
-use crate::KernelSelection;
+use splot_core::simd::SimdBackend;
 
 /// 4-tile 8x8 Hadamard SATD using pure L1 ZMM ops (`zmul = 0`) for 8/10-bit blocks
 /// (`width >= 32`, `width % 32 == 0`, `height % 8 == 0`); returns `None` if unsupported shape,
 /// V4 disabled, or any sample exceeds 1023.
 #[inline]
 pub fn satd_8x8_block_v4(
-    kernels: KernelSelection,
+    backend: Option<SimdBackend>,
     src: &[u16],
     src_stride: usize,
     pred: &[u16],
@@ -26,7 +26,7 @@ pub fn satd_8x8_block_v4(
         && height.is_multiple_of(8)
         && src_stride >= width
         && pred_stride >= width
-        && let Some(v4) = kernels.avx512_v4()
+        && let Some(v4) = backend.and_then(SimdBackend::avx512_v4)
     {
         return crate::avx512_v4::encode_satd_8x8_block(
             v4,
@@ -39,14 +39,14 @@ pub fn satd_8x8_block_v4(
         );
     }
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = (kernels, src, src_stride, pred, pred_stride, width, height);
+    let _ = (backend, src, src_stride, pred, pred_stride, width, height);
     None
 }
 
 /// 32-sample ZMM SAD (`zmul = 0`) for strided `u16` blocks (exact for all `u16` values).
 #[inline]
 pub fn sad_u16_v4(
-    kernels: KernelSelection,
+    backend: Option<SimdBackend>,
     src: &[u16],
     src_stride: usize,
     pred: &[u16],
@@ -58,7 +58,7 @@ pub fn sad_u16_v4(
     if ((width >= 32 && width.is_multiple_of(32)) || (width == 16 && height >= 4))
         && src_stride >= width
         && pred_stride >= width
-        && let Some(v4) = kernels.avx512_v4()
+        && let Some(v4) = backend.and_then(SimdBackend::avx512_v4)
     {
         return crate::avx512_v4::encode_sad_u16(
             v4,
@@ -71,14 +71,14 @@ pub fn sad_u16_v4(
         );
     }
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = (kernels, src, src_stride, pred, pred_stride, width, height);
+    let _ = (backend, src, src_stride, pred, pred_stride, width, height);
     None
 }
 
 /// 16-sample ZMM `u16 -> i32` residual (`src - pred`, `zmul = 0`) for strided blocks (`width >= 32`).
 #[inline]
 pub fn residual_u16_v4(
-    kernels: KernelSelection,
+    backend: Option<SimdBackend>,
     src: &[u16],
     src_stride: usize,
     pred: &[u16],
@@ -94,7 +94,7 @@ pub fn residual_u16_v4(
         && src_stride >= width
         && pred_stride >= width
         && out.len() >= width * height
-        && let Some(v4) = kernels.avx512_v4()
+        && let Some(v4) = backend.and_then(SimdBackend::avx512_v4)
     {
         return crate::avx512_v4::encode_residual_u16(
             v4,
@@ -109,7 +109,7 @@ pub fn residual_u16_v4(
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = (
-        kernels,
+        backend,
         src,
         src_stride,
         pred,
@@ -124,7 +124,7 @@ pub fn residual_u16_v4(
 /// 16-candidate-per-ZMM SAD (`zmul = 0`) for 4-wide candidate rows (`candidates >= 16`).
 #[inline]
 pub fn sad_row_candidates_v4(
-    kernels: KernelSelection,
+    backend: Option<SimdBackend>,
     src: &[u16],
     src_stride: usize,
     pred: &[u16],
@@ -137,7 +137,7 @@ pub fn sad_row_candidates_v4(
         && height > 0
         && src_stride >= 4
         && pred_stride >= out.len() + 3
-        && let Some(v4) = kernels.avx512_v4()
+        && let Some(v4) = backend.and_then(SimdBackend::avx512_v4)
     {
         return crate::avx512_v4::encode_sad_row_candidates(
             v4,
@@ -150,7 +150,7 @@ pub fn sad_row_candidates_v4(
         );
     }
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = (kernels, src, src_stride, pred, pred_stride, height, out);
+    let _ = (backend, src, src_stride, pred, pred_stride, height, out);
     false
 }
 
