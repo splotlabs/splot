@@ -619,7 +619,7 @@ impl Encoder {
         let display_index = self.planner.next_display() + self.pending.len() as u64;
         #[cfg(feature = "search-observer")]
         if let Some(study) = &mut self.study {
-            study.submit(display_index)?;
+            study.submit(display_index);
         }
         if display_index == self.seq_display_base
             && let Some(screen) = self.screen.take()
@@ -736,7 +736,7 @@ impl Encoder {
         let mut flushed = Vec::new();
         if has_frames {
             self.state = State::Flushed;
-            while let Some(packet) = self.receive_packet()? {
+            while let Some(packet) = self.next_packet()? {
                 flushed.push(packet);
             }
             self.state = State::Accepting;
@@ -774,6 +774,7 @@ impl Encoder {
         #[cfg(feature = "search-observer")]
         if let Some(study) = &mut self.study {
             study.generation += 1;
+            study.packets(&flushed);
         }
         Ok(flushed)
     }
@@ -794,6 +795,15 @@ impl Encoder {
     /// before or during the call, the coding error, after which the encoder
     /// stays failed, or [`Error::Failed`] after an earlier coding error.
     pub fn receive_packet(&mut self) -> Result<Option<Packet>> {
+        let packet = self.next_packet()?;
+        #[cfg(feature = "search-observer")]
+        if let Some(study) = &mut self.study {
+            study.packets(packet.as_slice());
+        }
+        Ok(packet)
+    }
+
+    fn next_packet(&mut self) -> Result<Option<Packet>> {
         self.cancel.check()?;
         if self.state == State::Failed {
             return Err(Error::Failed);
@@ -885,12 +895,7 @@ impl Encoder {
                 }
             }
         }
-        let packet = self.ready.pop_front();
-        #[cfg(feature = "search-observer")]
-        if let (Some(study), Some(packet)) = (&mut self.study, &packet) {
-            study.packet(packet.display_index)?;
-        }
-        Ok(packet)
+        Ok(self.ready.pop_front())
     }
 
     /// Stops the encoder after `error`; a cancelled encoder reports the cancel.
@@ -1173,7 +1178,7 @@ impl Encoder {
             .show_existing_frame(slot, order_hint, flags, display_index)?;
         #[cfg(feature = "search-observer")]
         if let Some(study) = &mut self.study {
-            study.show_existing(display_index, slot)?;
+            study.show_existing(display_index, slot);
         }
         let bits = unit.len() as u64 * 8;
         if let Some(buffer) = &mut self.buffer {
@@ -1427,7 +1432,7 @@ impl Encoder {
                         self.fit_buffer((coded_source, plan, qp), coded, later, &bridge_prefix)?;
                     #[cfg(feature = "search-observer")]
                     if let Some(study) = &mut self.study {
-                        study.attempt(plan, qp, &mut coded, false)?;
+                        study.attempt(plan, qp, &mut coded, false);
                     }
                     let frame = raw_source(plan.display_index)?;
                     let committed = FrameOutcome::Committed(CommittedFrame {
@@ -1512,7 +1517,7 @@ impl Encoder {
         while let Some(coarser) = buffer.coarser(&tries, later, self.config.bit_depth) {
             #[cfg(feature = "search-observer")]
             if let Some(study) = &mut self.study {
-                study.attempt(plan, qp, &mut coded, true)?;
+                study.attempt(plan, qp, &mut coded, true);
             }
             if let Some(capture) = &mut self.trace {
                 let attempt = |plan| FrameAttempt {

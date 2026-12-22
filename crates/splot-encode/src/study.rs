@@ -509,7 +509,9 @@ struct Source {
 }
 
 pub(crate) struct Study {
-    pub(crate) scope: Scope,
+    scope: Scope,
+    limit: usize,
+    failure: Option<&'static str>,
     pub(crate) wave: Wave,
     pub(crate) generation: u64,
     start: Instant,
@@ -543,6 +545,8 @@ impl Study {
     pub(crate) fn new(scope: Scope) -> Self {
         Self {
             scope,
+            limit: LIMIT,
+            failure: None,
             start: Instant::now(),
             wave: Wave::default(),
             generation: 0,
@@ -554,11 +558,21 @@ impl Study {
         }
     }
 
-    pub(crate) fn submit(&mut self, display: u64) -> Result<()> {
-        if self.sources.len() == LIMIT || display != self.sources.len() as u64 {
-            return Err(Error::Unsupported {
-                what: "a search report beyond its display range",
-            });
+    pub(crate) fn counters(&self) -> Option<Scope> {
+        (self.failure.is_none() && self.scope != Scope::Legacy).then_some(self.scope)
+    }
+
+    pub(crate) fn submit(&mut self, display: u64) {
+        if self.failure.is_some() {
+            return;
+        }
+        if self.sources.len() == self.limit {
+            self.failure = Some("The search report exceeded its input limit.");
+            return;
+        }
+        if display != self.sources.len() as u64 {
+            self.failure = Some("The search report received an unexpected display index.");
+            return;
         }
         self.sources.push(Source {
             generation: self.generation,
@@ -567,31 +581,43 @@ impl Study {
             show: None,
         });
         self.peak = self.peak.max(self.sources.len() - self.received);
-        Ok(())
     }
 
-    fn source(&mut self, display: u64) -> Result<&mut Source> {
-        self.sources
-            .get_mut(display as usize)
-            .ok_or(Error::Unsupported {
-                what: "a search report without the source frame",
-            })
-    }
-
-    pub(crate) fn show_existing(&mut self, display: u64, slot: u32) -> Result<()> {
-        self.source(display)?.show = Some(slot);
-        Ok(())
-    }
-
-    pub(crate) fn packet(&mut self, display: u64) -> Result<()> {
-        let ns = self.start.elapsed().as_nanos();
-        if self.source(display)?.received.replace(ns).is_some() {
-            return Err(Error::Unsupported {
-                what: "two packets for one search report source",
-            });
+    fn source(&mut self, display: u64) -> Option<&mut Source> {
+        if self.failure.is_some() {
+            return None;
         }
-        self.received += 1;
-        Ok(())
+        let source = usize::try_from(display)
+            .ok()
+            .and_then(|i| self.sources.get_mut(i));
+        if source.is_none() {
+            self.failure = Some("The search report has no matching source frame.");
+        }
+        source
+    }
+
+    pub(crate) fn show_existing(&mut self, display: u64, slot: u32) {
+        if let Some(source) = self.source(display) {
+            source.show = Some(slot);
+        }
+    }
+
+    pub(crate) fn packets(&mut self, packets: &[crate::Packet]) {
+        if packets.is_empty() || self.failure.is_some() {
+            return;
+        }
+        let ns = self.start.elapsed().as_nanos();
+        for packet in packets {
+            let Some(source) = self.source(packet.display_index) else {
+                return;
+            };
+            if source.received.is_some() {
+                self.failure = Some("The search report received two packets for one source frame.");
+                return;
+            }
+            source.received = Some(ns);
+            self.received += 1;
+        }
     }
 
     pub(crate) fn attempt(
@@ -600,17 +626,18 @@ impl Study {
         qp: u16,
         coded: &mut crate::encoder::CodedFrame,
         recoded: bool,
-    ) -> Result<()> {
-        if self.attempts.len() == LIMIT {
-            return Err(Error::Unsupported {
-                what: "more than 4096 coding attempts in one search report",
-            });
+    ) {
+        if self.failure.is_some() {
+            return;
+        }
+        if self.attempts.len() == self.limit {
+            self.failure = Some("The search report exceeded its coding attempt limit.");
+            return;
         }
         let work = coded.trace.as_mut().and_then(|trace| trace.work.take());
         if self.scope != Scope::Legacy && work.is_none() && coded.bru_inactive.is_none() {
-            return Err(Error::Unsupported {
-                what: "a search report without the coding attempt",
-            });
+            self.failure = Some("The search report has no counters for a coding attempt.");
+            return;
         }
         self.attempts.push(Attempt {
             generation: self.generation,
@@ -623,11 +650,13 @@ impl Study {
             work,
         });
         self.retry = if recoded { self.retry + 1 } else { 0 };
-        Ok(())
     }
 
     pub(crate) fn write(&self, out: &mut impl Write) -> io::Result<()> {
         let elapsed = self.start.elapsed().as_nanos();
+        if let Some(reason) = self.failure {
+            return Err(io::Error::other(reason));
+        }
         if self.received != self.sources.len() || self.retry != 0 {
             return Err(io::Error::other(
                 "Drain the encoder before you write the search report.",

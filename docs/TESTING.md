@@ -159,19 +159,19 @@ Build the measurement binary separately. Keep the unmodified release for cost an
 
 ```sh
 cargo test --locked -p splot-encode --features search-observer --lib study::tests
-cargo fast --features splot-encode/search-observer
-SPLOT_SEARCH_REPORT=observe target/release/splot encode target/auto/call.y4m --threads 1 --preset 6 --crf 30 --limit 65 -o target/auto/observed.ivf 2>target/auto/events.jsonl
+cargo fast --features splot-encode/search-observer --target-dir target/search-observer
+SPLOT_SEARCH_REPORT=observe target/search-observer/release/splot encode target/auto/call.y4m --threads 1 --preset 6 --crf 30 --limit 65 -o target/auto/observed.ivf 2>target/auto/events.jsonl
 ```
 
-Only this build reads `SPLOT_SEARCH_REPORT`. All settings use the existing encoder decisions.
+Only this build reads `SPLOT_SEARCH_REPORT`. The probes preserve encoder decisions. Request block traces separately.
 Use `legacy` for timing and plans, or `observe` for all counters. Use `candidate`, `screen`, `motion` or `budget` for one group.
-These probes do not enable a tool or change a search limit. Block traces still need an explicit request.
 
-The report goes to standard error after drain. Reject a failed command or incomplete report.
-Each session accepts up to 4096 inputs and 4096 coding attempts.
+The report goes to standard error after drain. It holds up to 4096 inputs and 4096 coding attempts.
+If either limit is exceeded, the command finishes the output and fails without a report. Reject incomplete reports.
 The run clock includes encoder creation, input, output and drain. It excludes report serialization.
 The peak queue counts submissions without a returned packet.
-Match sources by generation and display index. A nonnegative `show_slot` identifies show-existing output.
+Match sources by generation and display index. Packets returned together by `reconfigure` have one receipt time.
+A nonnegative `show_slot` identifies show-existing output.
 Match attempts by generation, coding index and retry. A retry or TIP output replaces the normal tree.
 Charge each attempt, including hidden frames. Count only `Committed` as output blocks.
 
@@ -191,7 +191,7 @@ For staged search (`fast_md = 1`), `Generated` counts proposals before class ran
 For `fast_md = 0`, `Tried` counts estimates, deadzone trials and full RD trials separately from early skip tests.
 Check `EstimateTrial`, `DeadzoneTrial`, `FullTrial`, `SkipTrial` and `SkipExit`. Keep each search path separate.
 `PaletteSearch` counts color scans. `IbcSearch` counts block vector searches. Both include attempts that return no candidate.
-`WarpReturned` counts searches that supply at least one proposal. `MotionCached` excludes fresh motion searches.
+`MotionSearch` includes unsuccessful TIP NEWMV searches. `MotionCached` counts hits. `WarpReturned` counts searches with proposals.
 Missing search counters mean zero only within the selected group. Other search groups have no measurement.
 In `screen` and `motion` reports, `Written`, `Committed` and `Replaced` include every choice category.
 

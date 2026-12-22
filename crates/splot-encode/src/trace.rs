@@ -472,14 +472,14 @@ impl FrameSpec {
         mut trace: Option<Self>,
         study: Option<&crate::study::Study>,
     ) -> Option<Self> {
-        if let Some(study) = study.filter(|study| study.scope != crate::study::Scope::Legacy) {
+        if let Some(scope) = study.and_then(crate::study::Study::counters) {
             trace
                 .get_or_insert_with(|| Self {
                     request: DecisionTraceRequest::new(0..0, 0, 0),
                     cap: 0,
                     scope: None,
                 })
-                .scope = Some(study.scope);
+                .scope = Some(scope);
         }
         trace
     }

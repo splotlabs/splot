@@ -294,19 +294,47 @@ fn screen_searches_require_permission_and_discarded_leaves_do_not_count_as_writt
     }
 }
 
-#[test]
-fn retries_charge_work_and_only_final_trees_reach_the_packets() {
+fn low_buffer() -> Config {
     let mut cfg = config();
     cfg.rate_control = RateControlMode::Cbr {
         bitrate_kbps: 20,
         buffer_ms: 100,
         initial_ms: 50,
     };
-    let (packets, study, trace) = run(&cfg, Some(Scope::Observe), 1, true);
+    cfg
+}
+
+#[test]
+fn retries_charge_work_and_only_final_trees_reach_the_packets() {
+    let (packets, study, trace) = run(&low_buffer(), Some(Scope::Observe), 1, true);
     let study = study.unwrap();
     assert!(study.attempts.iter().any(|a| a.recoded));
     assert!(study.attempts.iter().any(|a| !a.plan.show_frame));
     check_attempts(&study, &trace.unwrap(), &packets);
+}
+
+#[test]
+fn tip_vector_searches_count_even_when_the_near_vector_wins() {
+    let mut cfg = config();
+    cfg.bit_depth = crate::BitDepth::Ten;
+    cfg.rate_control = RateControlMode::ConstantQp { qp: 180 };
+    let mut searches = [0; 2];
+    for enabled in [false, true] {
+        cfg.preset_overrides = vec![
+            ("fast_md".into(), "0".into()),
+            ("tip_newmv".into(), enabled.to_string()),
+        ];
+        crate::mode_decision::TIP_NEWMV_ON_NEAR.set(0);
+        let (_, study, _) = run(&cfg, Some(Scope::Motion), 1, false);
+        searches[usize::from(enabled)] = study
+            .unwrap()
+            .attempts
+            .iter()
+            .map(|a| a.work.as_ref().unwrap().1.get(Metric::MotionSearch))
+            .sum::<u64>();
+        assert_eq!(crate::mode_decision::TIP_NEWMV_ON_NEAR.get() > 0, enabled);
+    }
+    assert!(searches[1] > searches[0], "{searches:?}");
 }
 
 #[test]
@@ -346,6 +374,13 @@ fn repeats_have_no_search_and_reconfiguration_advances_generation_after_drain() 
     while encoder.receive_packet().unwrap().is_some() {}
     let study = encoder.study.unwrap();
     assert_eq!(study.sources.len(), 5);
+    let receipt = study.sources[0].received.unwrap();
+    assert!(
+        study.sources[..4]
+            .iter()
+            .all(|s| s.received == Some(receipt))
+    );
+    assert!(receipt <= study.sources[4].sent);
     assert_eq!(study.sources.iter().filter(|s| s.show.is_some()).count(), 3);
     assert_eq!(study.attempts.len(), 2);
     for (a, id) in study.attempts.iter().zip([(0, 0), (1, 4)]) {
@@ -379,14 +414,50 @@ fn a_truncated_public_trace_does_not_stop_the_observer() {
 }
 
 #[test]
-fn incomplete_and_oversize_reports_fail() {
-    let mut study = Study::new(Scope::Observe);
-    for display in 0..LIMIT {
-        study.submit(display as u64).unwrap();
+fn a_full_report_does_not_interrupt_drain_or_the_next_sequence() {
+    let cfg = low_buffer();
+    let (expected, _, _) = run(&cfg, None, usize::MAX, false);
+    for (limit, cause) in [(9, "input limit"), (10, "coding attempt limit")] {
+        let mut encoder = Encoder::new(cfg.clone()).unwrap();
+        let mut study = Study::new(Scope::Observe);
+        study.limit = limit;
+        encoder.study = Some(study);
+        for frame in moving_frames(&cfg, 10) {
+            encoder.send_frame(frame).unwrap();
+        }
+        assert_eq!(encoder.reconfigure(cfg.clone()).unwrap(), expected);
+        encoder
+            .send_frame(moving_frames(&cfg, 1).pop().unwrap())
+            .unwrap();
+        encoder.flush().unwrap();
+        assert!(encoder.receive_packet().unwrap().is_some());
+        assert!(encoder.receive_packet().unwrap().is_none());
+        let study = encoder.study.unwrap();
+        assert!(study.sources.len() <= limit && study.attempts.len() <= limit);
+        let mut output = Vec::new();
+        let error = study.write(&mut output).unwrap_err();
+        assert!(error.to_string().contains(cause), "{error}");
+        assert!(output.is_empty());
     }
-    assert!(study.submit(LIMIT as u64).is_err());
+}
+
+#[test]
+fn reject_incomplete_or_duplicate_receipts_without_overwriting_the_first_time() {
+    let (packets, study, _) = run(&config(), Some(Scope::Legacy), 1, false);
+    let mut study = study.unwrap();
+    let original = study.sources[0].received;
+    study.packets(&packets[..1]);
+    assert_eq!(study.sources[0].received, original);
     assert!(study.write(&mut Vec::new()).is_err());
-    assert!(study.packet(LIMIT as u64).is_err());
-    study.packet(0).unwrap();
-    assert!(study.packet(0).is_err());
+    let mut missing = Study::new(Scope::Observe);
+    missing.submit(0);
+    assert!(missing.write(&mut Vec::new()).is_err());
+    missing.packets(&packets[1..2]);
+    assert!(
+        missing
+            .write(&mut Vec::new())
+            .unwrap_err()
+            .to_string()
+            .contains("source frame")
+    );
 }
