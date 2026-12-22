@@ -193,7 +193,7 @@ async def verify_parallel_samples(splot, root, streams, threads):
             group.create_task(verify_streams())
 
 
-def check(corpus, root, splot, thread_override=None, fetch=None, parallel=False, shard=(1, 1)):
+def check(corpus, root, splot, thread_override=None, fetch=None, parallel=False, shard=None):
     if corpus == "dav2d":
         entries = [
             (name, f"{suite.parent.name}/{path}", digest)
@@ -236,8 +236,9 @@ def check(corpus, root, splot, thread_override=None, fetch=None, parallel=False,
                 raise SystemExit(f"No stream in the manifest for {unknown}.")
             manifest["stream"] = [by_path[path] for path in fetch]
         listed = {stream["path"] for stream in manifest["stream"]}
-        by_size = sorted(manifest["stream"], key=lambda stream: stream["raw_bytes"], reverse=True)
-        manifest["stream"] = by_size[shard[0] - 1::shard[1]]
+        if shard:
+            by_size = sorted(manifest["stream"], key=lambda stream: stream["raw_bytes"], reverse=True)
+            manifest["stream"] = by_size[shard[0] - 1::shard[1]]
         prepare_samples(root, manifest)
         if fetch:
             print(f"Verified {len(fetch)} fetched streams.")
@@ -314,9 +315,11 @@ if __name__ == "__main__":
     parser.add_argument("--threads", type=int, default=None)
     parser.add_argument("--parallel", action="store_true",
                         help="verify multiple EwoutH streams concurrently")
-    parser.add_argument("--shard", type=parse_shard, default=(1, 1), metavar="I/N",
+    parser.add_argument("--shard", type=parse_shard, metavar="I/N",
                         help="check part I of N equal parts of the EwoutH streams")
     parser.add_argument("--fetch", action="append", metavar="PATH",
                         help="download and verify only this stream; no decode")
     args = parser.parse_args()
+    if args.shard and (args.corpus != "ewouth-av2" or args.fetch):
+        parser.error("--shard needs the ewouth-av2 corpus and excludes --fetch")
     check(args.corpus, args.root, args.splot.resolve(), args.threads, args.fetch, args.parallel, args.shard)
