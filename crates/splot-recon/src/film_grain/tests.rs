@@ -3,7 +3,6 @@
 
 use splot_core::headers::film_grain::{FilmGrainModel, FilmGrainScalingPoint};
 use splot_core::obu::{ParsedObu, PayloadStatus};
-use splot_core::simd::{SimdPolicy, resolve_backend};
 use splot_core::stream::{ParsedBitstream, parse_bitstream_partial};
 use splot_core::types::ObuType;
 
@@ -14,8 +13,8 @@ use super::{
     scale_lut, scaling_points_for_plane, stripe_count, stripe_row_slice,
 };
 use crate::{
-    BitDepth, DecodedFrame, DecodedFrameInfo, FramePlaneSamples, FramePlanes, KernelSelection,
-    OutputIndex, PixelFormat, Plane, PlaneRect, PlaneSize, ReconSample,
+    BitDepth, DecodedFrame, DecodedFrameInfo, FramePlaneSamples, FramePlanes, OutputIndex,
+    PixelFormat, Plane, PlaneRect, PlaneSize, ReconSample,
 };
 
 mod registered;
@@ -458,7 +457,6 @@ fn film_grain_matches_oracle_across_formats_depths_and_tables() {
     let ptr = first.y().samples().as_ptr();
     let second = apply_film_grain_into_with(
         crate::test_backend(),
-        crate::KernelSelection::default(),
         &frame,
         &base,
         42,
@@ -500,18 +498,15 @@ fn film_grain_rejects_scaling_above_eight_bits() {
 #[test]
 fn film_grain_large_stripe_matches_oracle() {
     fn check<T: ReconSample>(
-        backend: splot_core::simd::SimdBackend,
-        selections: [KernelSelection; 2],
         frame: &DecodedFrame<T>,
         model: &FilmGrainModel,
         seed: u16,
         want: &[u16],
         ctx: &str,
     ) {
-        for kernels in selections {
+        for backend in crate::wide_kernels::test_support::host_backends() {
             let got = apply_film_grain_into_with(
                 backend,
-                kernels,
                 frame,
                 model,
                 seed,
@@ -521,11 +516,6 @@ fn film_grain_large_stripe_matches_oracle() {
             assert_eq!(output_samples(&got), want, "{ctx}");
         }
     }
-    let resolved = resolve_backend(SimdPolicy::Auto).unwrap();
-    let (backend, selections) = (
-        resolved.backend(),
-        [KernelSelection::default(), KernelSelection::of(resolved)],
-    );
     let (mut rng, base) = (TestRng(0x5a17_9c31_d4e2_6b0f), film_grain_model());
     let pt = FilmGrainScalingPoint::new;
     let cases = [
@@ -571,8 +561,6 @@ fn film_grain_large_stripe_matches_oracle() {
             let wide = frame_at_depth::<u16>(width, height, fmt, depth, &samples);
             let want = reference_output(&wide, &model, seed);
             check(
-                backend,
-                selections,
                 &wide,
                 &model,
                 seed,
@@ -581,15 +569,7 @@ fn film_grain_large_stripe_matches_oracle() {
             );
             if depth == BitDepth::Eight {
                 let narrow = frame_at_depth::<u8>(width, height, fmt, depth, &samples);
-                check(
-                    backend,
-                    selections,
-                    &narrow,
-                    &model,
-                    seed,
-                    &want,
-                    &format!("large {idx} u8"),
-                );
+                check(&narrow, &model, seed, &want, &format!("large {idx} u8"));
             }
         }
     }

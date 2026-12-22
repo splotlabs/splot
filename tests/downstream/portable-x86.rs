@@ -54,8 +54,7 @@ fn main() {
     if expected_backend == "sse2" {
         assert!(!std::arch::is_x86_feature_detected!("sse3"));
     }
-    if let Ok(narrow) = resolve_backend(SimdPolicy::Avx2) {
-        let backend = narrow.backend();
+    if let Ok(backend) = resolve_backend(SimdPolicy::Avx2) {
         assert_eq!(backend.kind(), SelectedBackend::Avx2);
         assert!(splot_core::with_simd!(backend, _simd => backend.avx2_token().is_some()));
     }

@@ -645,7 +645,7 @@ fn kernel_timing_wedge() {
     use std::hint::black_box;
 
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let backend = resolved.backend();
+    let backend = resolved.without_avx512();
     let id = format!("wedge.dominance.mask-scan.{}", backend.kind());
     let mut seen = [false; 3];
     for index in 0..68u8 {

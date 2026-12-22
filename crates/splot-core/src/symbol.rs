@@ -1622,7 +1622,6 @@ fn offset_for_bit(base: ByteOffset, bit_position: u64) -> (ByteOffset, BitOffset
 }
 
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(not(any(test, feature = "bitstream-writer")), allow(dead_code))]
 #[doc(hidden)]
 pub struct CdfShape {
     pub n: usize,

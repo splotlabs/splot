@@ -51,7 +51,7 @@ fn time_luma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
     use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
     const R: usize = WIENER_NS_LUMA_TAP_RADIUS;
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let backend = resolved.backend();
+    let backend = resolved.without_avx512();
     for width in [16usize, 32] {
         let (padded, stride, cols) = (width + 2 * R, width + 3, width / 4);
         let input = pattern_plane::<T>(padded, padded, depth, 3, 0x9e37_79b9_7f4a_7c15);

@@ -18,6 +18,7 @@ pub_enums! {
     /// An error from the splot decode driver.
     #[derive(Debug, thiserror::Error)]
     #[non_exhaustive]
+    #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum DecodeError {
         #[error("cannot reserve frame queue storage: {source}")] QueueReservation { #[from] source: std::collections::TryReserveError },
         #[error("failed to start the decode threads: {source}")] Pool { #[from] source: splot_parallel::ParallelError },
@@ -40,6 +41,7 @@ pub_enums! {
     /// Why a [`crate::Decoder`] session refused a call.
     #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
     #[non_exhaustive]
+    #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum DecoderStateError {
         #[error("the decoder failed earlier; flush or close the decoder")] Failed,
         #[error("the decoder is draining and takes no more data")] Draining,
@@ -47,6 +49,7 @@ pub_enums! {
     /// Runtime parsed-header or derived decode-state consistency failure.
     #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
     #[non_exhaustive]
+    #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum DecodeHeaderStateError {
         #[error("internal decoder state is inconsistent: {detail}")] InvalidPipelineState { detail: &'static str },
         #[error("general-intra mode state is inconsistent")] InvalidGeneralIntraModeState,
@@ -100,6 +103,7 @@ pub_enums! {
     /// Runtime reference-frame state consistency failure.
     #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
     #[non_exhaustive]
+    #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum DecodeReferenceStateError {
         #[error("reference-list index {index} is outside the active {list_len}-entry reference map")] ReferenceListIndexOutOfRange { index: i8, list_len: usize },
         #[error("reference slot {slot} is outside the active {slot_count}-slot buffer")] SlotOutOfRange { slot: usize, slot_count: usize },
@@ -117,10 +121,18 @@ pub_enums! {
     /// Stable decode output operation that failed.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[non_exhaustive]
-    pub enum DecodeOutputOperation { SerializeY4m, WriteY4mStream, WriteRawStream }
+    pub enum DecodeOutputOperation {
+        /// Conversion of decoded frames to Y4M headers and samples.
+        SerializeY4m,
+        /// Write of Y4M bytes to the caller's writer.
+        WriteY4mStream,
+        /// Write of raw sample bytes to the caller's writer.
+        WriteRawStream,
+    }
     /// Output serialization or caller-writer failure from a decode API.
     #[derive(Debug, thiserror::Error)]
     #[non_exhaustive]
+    #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum DecodeOutputError {
         #[error("{operation} failed: {source}")] Y4m { operation: DecodeOutputOperation, #[source] source: splot_recon::Y4mError },
         #[error("{operation} failed: {reason}")] InvalidFrameSet { operation: DecodeOutputOperation, reason: &'static str },

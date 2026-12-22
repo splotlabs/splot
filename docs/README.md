@@ -15,10 +15,9 @@ rustup show active-toolchain
 cargo build --release
 ```
 
-Checkout builds target `x86-64-v3` on x86-64. At startup, Auto queries
-`fearless_simd` for Ice Lake AVX-512 (including OS register state); qualifying
-hosts run the AVX-512 kernels in `WideKernels`
-(`crates/splot-recon/src/wide_kernels.rs`) and AVX2 elsewhere. AArch64 uses NEON.
+Checkout builds target `x86-64-v3` on x86-64. At startup, Auto checks the CPU and
+the OS register state for `x86-64-v4` AVX-512. Hosts that have it run the AVX-512
+kernels, selected by `SimdBackend::avx512_v4()`, and AVX2 elsewhere. AArch64 uses NEON.
 Rust callers can request a backend via `SimdPolicy` (unavailable requests fail at
 startup); the C API uses Auto. Streaming decoders, `DecodeContext`, and deferred
 `Picture::apply_film_grain` retain their selected backend.

@@ -51,6 +51,30 @@ struct EmbState {
     slot_rep: bool,
 }
 
+/// The first two values that differ, with the offset of the second one.
+#[derive(Debug, Clone, Copy)]
+struct Mismatch {
+    first: u32,
+    found: u32,
+    offset: ByteOffset,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OutputOrderHint {
+    value: u32,
+    bits: Option<u32>,
+    offset: ByteOffset,
+}
+
+/// The first frame unit of the lowest embedded layer.
+#[derive(Debug, Clone, Copy)]
+struct LowestFrameUnit {
+    mlayer: EmbeddedLayerId,
+    is_clk: bool,
+    is_olk: bool,
+    offset: ByteOffset,
+}
+
 #[derive(Debug, Default)]
 struct CeluState {
     phase: CeluPhase,
@@ -59,15 +83,15 @@ struct CeluState {
     active_m: MLayerSet,
     max_m: Option<EmbeddedLayerId>,
     saw_frame: bool,
-    out_oh: Option<(u32, Option<u32>, ByteOffset)>,
+    out_oh: Option<OutputOrderHint>,
     oh_unk: bool,
-    oh_mis: Option<(u32, u32, ByteOffset)>,
+    oh_mis: Option<Mismatch>,
     leading: Option<bool>,
     lead_rep: bool,
     saw_clk: bool,
     saw_olk: bool,
     mix_rep: bool,
-    lowest_first: Option<(EmbeddedLayerId, bool, bool, ByteOffset)>,
+    lowest_first: Option<LowestFrameUnit>,
 }
 
 impl CeluState {
@@ -80,9 +104,9 @@ impl CeluState {
 #[derive(Debug, Default)]
 struct DohTu {
     oh_by_bits: [Option<u32>; 17],
-    oh_mis: Option<(u32, u32, ByteOffset)>,
+    oh_mis: Option<Mismatch>,
     first_bits: Option<u32>,
-    bits_mis: Option<(u32, u32, ByteOffset)>,
+    bits_mis: Option<Mismatch>,
 }
 
 #[derive(Debug, Default)]
@@ -209,16 +233,31 @@ impl CodedExtendedLayerTracker {
             Some(false) => layer.saw_non = true,
             None => layer.unk = true,
         }
-        if is_first && c.lowest_first.is_none_or(|cur| m < cur.0) {
-            c.lowest_first = Some((m, is_clk, is_olk, off));
+        if is_first && c.lowest_first.is_none_or(|cur| m < cur.mlayer) {
+            c.lowest_first = Some(LowestFrameUnit {
+                mlayer: m,
+                is_clk,
+                is_olk,
+                offset: off,
+            });
         }
         check_err!((is_clk || is_olk) && !is_first => rep, off, "celu/key-not-in-first-unit", "7.3.6"; "{} opens a frame unit that is not the first coded frame unit of its embedded layer in the coded extended layer unit; § 7.3.6 permits CLK / OLK OBUs only in each embedded layer's first frame unit", if is_clk { "OBU_CLOSED_LOOP_KEY" } else { "OBU_OPEN_LOOP_KEY" });
         if f.output == Some(true) {
             match f.order_hint {
                 Some(oh) => match c.out_oh {
-                    None => c.out_oh = Some((oh, f.order_hint_bits, off)),
-                    Some((first, _, _)) if first != oh && c.oh_mis.is_none() => {
-                        c.oh_mis = Some((first, oh, off));
+                    None => {
+                        c.out_oh = Some(OutputOrderHint {
+                            value: oh,
+                            bits: f.order_hint_bits,
+                            offset: off,
+                        });
+                    }
+                    Some(first) if first.value != oh && c.oh_mis.is_none() => {
+                        c.oh_mis = Some(Mismatch {
+                            first: first.value,
+                            found: oh,
+                            offset: off,
+                        });
                     }
                     Some(_) => {}
                 },
@@ -242,26 +281,27 @@ impl CodedExtendedLayerTracker {
         for m in bad_m.iter() {
             emit_err!(rep, c.first_off, "celu/non-output-without-output", "7.3.6"; "embedded layer {} of a coded extended layer unit has a coded non-output frame unit but no coded output frame unit; § 7.3.6 requires a coded output frame unit in each embedded layer that has a coded non-output frame unit", m.get());
         }
-        if let Some((_, is_clk, is_olk, off)) = c.lowest_first
+        if let Some(unit) = c.lowest_first
             && !(c.saw_clk && c.saw_olk)
         {
             for (saw, is_key, name, short) in [
-                (c.saw_clk, is_clk, "OBU_CLOSED_LOOP_KEY", "a CLK"),
-                (c.saw_olk, is_olk, "OBU_OPEN_LOOP_KEY", "an OLK"),
+                (c.saw_clk, unit.is_clk, "OBU_CLOSED_LOOP_KEY", "a CLK"),
+                (c.saw_olk, unit.is_olk, "OBU_OPEN_LOOP_KEY", "an OLK"),
             ] {
-                check_err!(saw && !is_key => rep, off, "celu/lowest-layer-not-key", "7.3.6"; "a coded extended layer unit contains an {name}, but the lowest embedded layer's first coded frame unit is not {short}; § 7.3.6 requires it to be {short}");
+                check_err!(saw && !is_key => rep, unit.offset, "celu/lowest-layer-not-key", "7.3.6"; "a coded extended layer unit contains an {name}, but the lowest embedded layer's first coded frame unit is not {short}; § 7.3.6 requires it to be {short}");
             }
         }
-        if let Some((first, found, off)) = c.oh_mis {
-            emit_err!(rep, off, "celu/output-order-hint-mismatch", "7.3.6"; "coded output frame units in one coded extended layer unit carry different OrderHint values ({first} and {found}); § 7.3.6 requires all coded output frame units in a coded extended layer unit to share one OrderHint");
+        if let Some(mis) = c.oh_mis {
+            emit_err!(rep, mis.offset, "celu/output-order-hint-mismatch", "7.3.6"; "coded output frame units in one coded extended layer unit carry different OrderHint values ({} and {}); § 7.3.6 requires all coded output frame units in a coded extended layer unit to share one OrderHint", mis.first, mis.found);
         }
         if !c.oh_unk
-            && let Some((oh, Some(bits), off)) = c.out_oh
+            && let Some(hint) = c.out_oh
+            && let Some(bits) = hint.bits
             && let Some(slot) = usize::try_from(bits)
                 .ok()
                 .and_then(|i| doh.oh_by_bits.get_mut(i))
         {
-            record_mismatch(slot, &mut doh.oh_mis, oh, off);
+            record_mismatch(slot, &mut doh.oh_mis, hint.value, hint.offset);
         }
     }
 
@@ -280,11 +320,11 @@ impl CodedExtendedLayerTracker {
             }
         }
         if self.doh_active {
-            if let Some((first, found, off)) = self.doh.bits_mis {
-                emit_err!(rep, off, "celu/doh-order-hint-bits-mismatch", "7.3.7"; "frame units in one temporal unit carry different OrderHintBits ({first} and {found}) while a DOH constraint flag is set; § 7.3.7 requires all frame units in a temporal unit to share one OrderHintBits");
+            if let Some(mis) = self.doh.bits_mis {
+                emit_err!(rep, mis.offset, "celu/doh-order-hint-bits-mismatch", "7.3.7"; "frame units in one temporal unit carry different OrderHintBits ({} and {}) while a DOH constraint flag is set; § 7.3.7 requires all frame units in a temporal unit to share one OrderHintBits", mis.first, mis.found);
             }
-            if let Some((first, found, off)) = self.doh.oh_mis {
-                emit_err!(rep, off, "celu/doh-order-hint-mismatch", "7.3.7"; "coded output frame units in different coded extended layer units of one temporal unit carry different OrderHint values ({first} and {found}) while a DOH constraint flag is set; § 7.3.7 / § 7.4.6 require them to share one OrderHint");
+            if let Some(mis) = self.doh.oh_mis {
+                emit_err!(rep, mis.offset, "celu/doh-order-hint-mismatch", "7.3.7"; "coded output frame units in different coded extended layer units of one temporal unit carry different OrderHint values ({} and {}) while a DOH constraint flag is set; § 7.3.7 / § 7.4.6 require them to share one OrderHint", mis.first, mis.found);
             }
         }
         self.active_x.clear();
@@ -293,15 +333,16 @@ impl CodedExtendedLayerTracker {
     }
 }
 
-fn record_mismatch(
-    first: &mut Option<u32>,
-    mis: &mut Option<(u32, u32, ByteOffset)>,
-    val: u32,
-    off: ByteOffset,
-) {
+fn record_mismatch(first: &mut Option<u32>, mis: &mut Option<Mismatch>, val: u32, off: ByteOffset) {
     match *first {
         None => *first = Some(val),
-        Some(prev) if prev != val && mis.is_none() => *mis = Some((prev, val, off)),
+        Some(prev) if prev != val && mis.is_none() => {
+            *mis = Some(Mismatch {
+                first: prev,
+                found: val,
+                offset: off,
+            });
+        }
         Some(_) => {}
     }
 }

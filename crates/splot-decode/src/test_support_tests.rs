@@ -22,9 +22,7 @@ pub(crate) fn frame_digest<T: ReconSample>(frame: &DecodedFrame<T>) -> String {
     sha256::sha256_hex(&bytes)
 }
 pub(crate) fn test_backend() -> splot_core::simd::SimdBackend {
-    splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
-        .expect("auto backend")
-        .backend()
+    splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).expect("auto backend")
 }
 macro_rules! with_auto_backend {
     ($backend:ident => $body:expr) => {{

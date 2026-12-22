@@ -9,10 +9,10 @@ use splot_fuzz::recon::{bit_depth, pixel_format, sample, samples};
 use splot_recon::*;
 
 fuzz_target!(|data: &[u8]| {
-    let Ok(resolved) = resolve_backend(SimdPolicy::Auto) else {
+    let Ok(backend) = resolve_backend(SimdPolicy::Auto) else {
         return;
     };
-    let (backend, mut input) = (resolved.backend(), FuzzInput::new(data));
+    let mut input = FuzzInput::new(data);
     let sel = input.byte();
     let bd = bit_depth(sel);
     if bd == BitDepth::Eight && sel & 2 == 0 {
@@ -97,7 +97,6 @@ fn run_case<T: ReconSample>(be: SimdBackend, input: &mut FuzzInput<'_>, bd: BitD
                 if let Some(tl) = sample::<T>(input, bd) {
                     let _ = predict_intra_paeth_rect_into_with(
                         be,
-                        KernelSelection::default(),
                         bd,
                         sz,
                         IntraPaethEdges::new(ls, as_, tl),
@@ -114,7 +113,6 @@ fn run_case<T: ReconSample>(be: SimdBackend, input: &mut FuzzInput<'_>, bd: BitD
                 ][usize::from(sel % 3)];
                 let _ = predict_intra_smooth_rect_into_with(
                     be,
-                    KernelSelection::default(),
                     bd,
                     sz,
                     m,
@@ -141,14 +139,7 @@ fn run_case<T: ReconSample>(be: SimdBackend, input: &mut FuzzInput<'_>, bd: BitD
                     IntraDirectionalAngle::D203,
                 ][usize::from(sel % 3)];
                 let _ = predict_intra_directional_angle_rect_into_with(
-                    be,
-                    KernelSelection::default(),
-                    bd,
-                    sz,
-                    ang,
-                    dir,
-                    &mut out,
-                    s,
+                    be, bd, sz, ang, dir, &mut out, s,
                 );
             }
             _ => {
@@ -162,14 +153,7 @@ fn run_case<T: ReconSample>(be: SimdBackend, input: &mut FuzzInput<'_>, bd: BitD
                     (sel & 16 != 0).then_some(as_),
                 );
                 let _ = predict_intra_middle_directional_angle_rect_into_with(
-                    be,
-                    KernelSelection::default(),
-                    bd,
-                    sz,
-                    ang,
-                    e,
-                    &mut out,
-                    s,
+                    be, bd, sz, ang, e, &mut out, s,
                 );
             }
         }

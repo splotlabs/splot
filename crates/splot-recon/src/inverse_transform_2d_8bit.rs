@@ -488,45 +488,18 @@ impl InverseTransformAdd {
         &self,
         backend: SimdBackend,
         coeffs: &[i32],
-        dequant_depth: (Option<FlatDequant>, BitDepth),
-        dst: &mut [T],
-        stride: usize,
-        scratch: &mut InverseTransformAddScratch,
-    ) -> bool {
-        self.add_with_kernels(
-            backend,
-            crate::KernelSelection::default(),
-            coeffs,
-            dequant_depth,
-            dst,
-            stride,
-            scratch,
-        )
-    }
-
-    /// Adds the transform of `coeffs` at `bit_depth` to the block at the start of `dst`, whose rows are `stride` apart, using `backend` and `kernels`.
-    #[doc(hidden)]
-    #[expect(clippy::inline_always, reason = "measured: once per transform block")]
-    #[inline(always)]
-    pub fn add_with_kernels<T: ReconSample>(
-        &self,
-        backend: SimdBackend,
-        kernels: crate::KernelSelection,
-        coeffs: &[i32],
         (dequant, bit_depth): (Option<FlatDequant>, BitDepth),
         dst: &mut [T],
         stride: usize,
         scratch: &mut InverseTransformAddScratch,
     ) -> bool {
         #[cfg(target_arch = "x86_64")]
-        if let Some(v4) = kernels.avx512_v4()
+        if let Some(v4) = backend.avx512_v4()
             && self.w_log2 >= 4
             && self.try_add_v4(v4, &(coeffs, dequant, bit_depth, stride), dst, scratch)
         {
             return true;
         }
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = kernels;
         self.add_base(backend, coeffs, (dequant, bit_depth), dst, stride, scratch)
     }
 
@@ -745,7 +718,6 @@ impl InverseTransformAdd {
     pub fn add_secondary_quant_with<T: ReconSample>(
         &self,
         backend: SimdBackend,
-        kernels: crate::KernelSelection,
         (quantizers, secondary): ((u32, u32, u32), &SecondaryInverseTransform),
         quant: SecondaryQuant<'_>,
         dequant: &mut [i32],
@@ -761,14 +733,13 @@ impl InverseTransformAdd {
         {
             let len = secondary_inverse_transform_quant_with(
                 backend,
-                kernels,
                 quant,
                 quantizers,
                 secondary,
                 SecondaryOutput::Rows8(rows),
             )?;
             #[cfg(target_arch = "x86_64")]
-            if let Some(v4) = kernels.avx512_v4()
+            if let Some(v4) = backend.avx512_v4()
                 && self.w() >= 16
                 && self.row != InverseTransform2dDim::Identity
             {
@@ -861,15 +832,13 @@ impl InverseTransformAdd {
         }
         let coded = secondary_inverse_transform_quant_with(
             backend,
-            kernels,
             quant,
             quantizers,
             secondary,
             SecondaryOutput::Full(dequant),
         )?;
-        Ok(self.add_with_kernels(
+        Ok(self.add_with(
             backend,
-            kernels,
             &dequant[..coded],
             (None, bit_depth),
             dst,
@@ -986,9 +955,8 @@ impl InverseTransformAdd {
 }
 
 #[inline]
-pub(crate) fn inverse_transform_2d_8bit_with_kernels(
+pub(crate) fn inverse_transform_2d_8bit(
     backend: SimdBackend,
-    kernels: crate::KernelSelection,
     t: Transform8,
     dequant: &[i32],
     residual: &mut [i32],
@@ -997,14 +965,12 @@ pub(crate) fn inverse_transform_2d_8bit_with_kernels(
     if residual.len() != t.w * t.h || dequant.len() > t.w * t.h {
         return false;
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
     let shape = || {
         let dims = (t.w.trailing_zeros(), t.h.trailing_zeros());
         InverseTransformAdd::of(t.row, t.col, dims, (t.row_shift, t.col_shift), t.rescale)
     };
     #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = kernels.avx512_v4()
+    if let Some(v4) = backend.avx512_v4()
         && t.w >= 16
         && let Some(shape) = shape().filter(|s| s.w() == t.w && s.h() == t.h)
         && crate::avx512_v4::itx_residual(
@@ -1723,7 +1689,7 @@ mod tests {
     #[ignore = "isolated kernel timing"]
     fn kernel_timing_tile_sinks() {
         let (_, resolved) = crate::kernel_backend::policy_and_backend();
-        splot_core::with_simd!(resolved.backend(), simd => {
+        splot_core::with_simd!(resolved, simd => {
             tile_sink_case::<u8>(BitDepth::Eight, "u8", |tile, w, dst, stride, _| add_tile_u8(simd, tile, w, dst, stride));
             for depth in [BitDepth::Eight, BitDepth::Ten] {
                 tile_sink_case::<u16>(depth, "u16", |tile, w, dst, stride, max| add_tile_u16(simd, tile, w, (dst, stride), max));
@@ -1739,7 +1705,11 @@ mod tests {
         use crate::kernel_timing::{Fixture, KernelSource, selected_case};
         use std::hint::black_box;
         let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-        let (isa, max, h) = (resolved.backend().kind().as_str(), depth.max_sample(), 4);
+        let (isa, max, h) = (
+            resolved.without_avx512().kind().as_str(),
+            depth.max_sample(),
+            4,
+        );
         for w in [4usize, 16] {
             let label = format!("transform/{}/{w}x{h}/tile-add-{storage}", depth.bits());
             if !selected_case(&label) {
@@ -1811,9 +1781,7 @@ mod tests {
                 }
             }
         }
-        let resolved =
-            splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).unwrap();
-        let (backend, kernels) = (resolved.backend(), crate::KernelSelection::of(resolved));
+        let backend = splot_core::simd::SimdBackend::auto().unwrap();
         let add = InverseTransformAdd::new(0, 4, 3, false).unwrap();
         let (w, h, st) = (add.w(), add.h(), add.w() + 5);
         let sec = SecondaryInverseTransform {
@@ -1839,7 +1807,6 @@ mod tests {
             let run_sq = |sq, dq: &mut [i32], out: &mut [u8], sc: &mut [[i32; 1024]; 2]| {
                 add.add_secondary_quant_with(
                     backend,
-                    kernels,
                     ((13, 29, denom), &sec),
                     sq,
                     dq,
@@ -1859,14 +1826,10 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn avx512_inverse_transform_matches_scalar_oracle() {
-        let Some(_v4) = crate::wide_kernels::test_support::native_avx512() else {
+        let Some(backend) = crate::wide_kernels::test_support::avx512_backend() else {
             return;
         };
-        let resolved =
-            splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Avx512).unwrap();
-        let backend = resolved.backend();
-        let kernels = crate::KernelSelection::of(resolved);
-        let fallback = crate::KernelSelection::default();
+        let fallback = backend.without_avx512();
         let flat = FlatDequant::new(192, 224, 4);
         let mut seed = 0x55aa_1234u64;
         let mut s_v4 = Box::new([[0i32; 1024]; 2]);
@@ -1907,43 +1870,40 @@ mod tests {
                     let pred8: Vec<u8> = (0..h * stride)
                         .map(|i| ((i * 37 + 19) & 0xff) as u8)
                         .collect();
-                    if scale < 3500 {
-                        let (mut got8, mut want8) = (pred8.clone(), pred8.clone());
-                        assert!(shape.add_with_kernels(
-                            backend,
-                            kernels,
-                            &coeffs,
-                            (dq_opt, BitDepth::Eight),
-                            &mut got8,
-                            stride,
-                            &mut s_v4,
-                        ));
-                        assert!(shape.add_with_kernels(
-                            backend,
-                            fallback,
-                            &coeffs,
-                            (dq_opt, BitDepth::Eight),
-                            &mut want8,
-                            stride,
-                            &mut s_ref,
-                        ));
-                        assert_eq!(got8, want8, "8-bit {w}x{h} ty={ty} ddt={ddt}");
-                    }
+                    let (mut got8, mut want8) = (pred8.clone(), pred8.clone());
+                    assert!(shape.add_with(
+                        backend,
+                        &coeffs,
+                        (dq_opt, BitDepth::Eight),
+                        &mut got8,
+                        stride,
+                        &mut s_v4,
+                    ));
+                    assert!(shape.add_with(
+                        fallback,
+                        &coeffs,
+                        (dq_opt, BitDepth::Eight),
+                        &mut want8,
+                        stride,
+                        &mut s_ref,
+                    ));
+                    assert_eq!(
+                        got8, want8,
+                        "8-bit {w}x{h} ty={ty} ddt={ddt} scale={scale} rows={rows_coded}"
+                    );
                     let pred10: Vec<u16> = (0..h * stride)
                         .map(|i| ((i * 53 + 7) % 1024) as u16)
                         .collect();
                     let (mut got10, mut want10) = (pred10.clone(), pred10.clone());
-                    assert!(shape.add_with_kernels(
+                    assert!(shape.add_with(
                         backend,
-                        kernels,
                         &coeffs,
                         (dq_opt, BitDepth::Ten),
                         &mut got10,
                         stride,
                         &mut s_v4,
                     ));
-                    assert!(shape.add_with_kernels(
-                        backend,
+                    assert!(shape.add_with(
                         fallback,
                         &coeffs,
                         (dq_opt, BitDepth::Ten),
@@ -1959,16 +1919,14 @@ mod tests {
                         for bd in [BitDepth::Eight, BitDepth::Ten] {
                             let tx = shape.transform8(None, bd);
                             let (mut r_v4, mut r_ref) = (vec![0i32; w * h], vec![0i32; w * h]);
-                            assert!(inverse_transform_2d_8bit_with_kernels(
+                            assert!(inverse_transform_2d_8bit(
                                 backend,
-                                kernels,
                                 tx,
                                 &coeffs,
                                 &mut r_v4,
                                 &mut s_v4[0],
                             ));
-                            assert!(inverse_transform_2d_8bit_with_kernels(
-                                backend,
+                            assert!(inverse_transform_2d_8bit(
                                 fallback,
                                 tx,
                                 &coeffs,
@@ -1994,16 +1952,14 @@ mod tests {
                 for bd in [BitDepth::Eight, BitDepth::Ten] {
                     let tx = shape.transform8(None, bd);
                     let (mut r_v4, mut r_ref) = (vec![0i32; w * h], vec![0i32; w * h]);
-                    assert!(inverse_transform_2d_8bit_with_kernels(
+                    assert!(inverse_transform_2d_8bit(
                         backend,
-                        kernels,
                         tx,
                         &coeffs,
                         &mut r_v4,
                         &mut s_v4[0],
                     ));
-                    assert!(inverse_transform_2d_8bit_with_kernels(
-                        backend,
+                    assert!(inverse_transform_2d_8bit(
                         fallback,
                         tx,
                         &coeffs,

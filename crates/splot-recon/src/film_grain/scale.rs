@@ -8,8 +8,8 @@ use fearless_simd::{Simd, i8x64, i16x16, prelude::*, u8x64, u16x16};
 use crate::{ReconSample, Result};
 
 use super::{
-    GrainLanes, NoiseParams, PackedScaleLut, ScaleLut, ScaleTable, add_noise_vector, last_group,
-    store_last_group, validate_noise_max,
+    GrainLanes, NoiseParams, PackedScaleLut, ScaleLut, ScaleTable, SimdBackend, add_noise_vector,
+    last_group, store_last_group, validate_noise_max,
 };
 
 #[inline(always)]
@@ -184,14 +184,14 @@ fn map_row_with_noise<T: Copy + Default, const N: usize>(
 #[inline(always)]
 pub(super) fn scale_index_row<S: Simd>(
     simd: S,
-    kernels: crate::KernelSelection,
+    backend: SimdBackend,
     scale: &mut [i16],
     index: &[i16],
     lut: &ScaleLut,
 ) {
     let extra_bits = lut.bit_depth - 8;
     #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = kernels.avx512_v4()
+    if let Some(v4) = backend.avx512_v4()
         && let ScaleTable::Bytes { table, .. } = &lut.table
         && scale.len().min(index.len()) >= 32
     {
@@ -199,7 +199,7 @@ pub(super) fn scale_index_row<S: Simd>(
         return;
     }
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
+    let _ = backend;
     splot_core::in_scope!(simd, {
         let zero = i16x16::splat(simd, 0);
         let load_clamped = |src: &[i16; 64]| {
@@ -250,7 +250,7 @@ fn add_flat_noise_lanes<S: Simd, L: GrainLanes>(
 #[inline(always)]
 pub(super) fn add_luma_noise_row<S: Simd, T: ReconSample>(
     simd: S,
-    kernels: crate::KernelSelection,
+    backend: SimdBackend,
     dst: &mut [T],
     src: &[T],
     lut: &ScaleLut,
@@ -258,7 +258,7 @@ pub(super) fn add_luma_noise_row<S: Simd, T: ReconSample>(
     params: NoiseParams,
 ) -> Result<()> {
     #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = kernels.avx512_v4() {
+    if let Some(v4) = backend.avx512_v4() {
         let len = dst.len().min(src.len()).min(noise.len());
         if len >= 32 {
             validate_noise_max::<T>(params.max)?;
@@ -272,7 +272,7 @@ pub(super) fn add_luma_noise_row<S: Simd, T: ReconSample>(
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
+    let _ = backend;
     splot_core::in_scope!(simd, {
         match &lut.table {
             ScaleTable::Flat(flat) => {

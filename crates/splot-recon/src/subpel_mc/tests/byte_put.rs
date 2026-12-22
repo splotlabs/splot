@@ -416,7 +416,7 @@ fn exercise_pair(
 fn kernel_timing_byte_put() {
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
     #[cfg(target_arch = "aarch64")]
-    let tok = resolved.backend().neon_token().unwrap();
+    let tok = resolved.neon_token().unwrap();
     let mut seed = 193;
     let input: [u8; SOURCE * SOURCE] = std::array::from_fn(|i| match i % 16 {
         0 => 0,
@@ -514,7 +514,7 @@ fn kernel_timing_byte_put() {
             let pixels = reference_subpel(&words, SOURCE, SOURCE, &params);
             #[cfg(target_arch = "x86_64")]
             if flt == InterpolationFilter::Bilinear {
-                x86::bilinear(&case, resolved.backend(), &input, &params, &pixels);
+                x86::bilinear(&case, resolved.without_avx512(), &input, &params, &pixels);
                 continue;
             }
             let preds = reference_subpel_compound(&words, SOURCE, SOURCE, &params);
@@ -534,7 +534,14 @@ fn kernel_timing_byte_put() {
                 let opreds = reference_subpel_compound(&words, SOURCE, SOURCE, &params);
                 let (blks, pair) = ([&blk, &oth], [preds.as_slice(), opreds.as_slice()]);
                 #[cfg(target_arch = "x86_64")]
-                x86::cells(&case, resolved.backend(), blks, &pixels, pair, &words);
+                x86::cells(
+                    &case,
+                    resolved.without_avx512(),
+                    blks,
+                    &pixels,
+                    pair,
+                    &words,
+                );
                 #[cfg(target_arch = "aarch64")]
                 {
                     let wins = [case.phase, [params.start_x, params.start_y]]

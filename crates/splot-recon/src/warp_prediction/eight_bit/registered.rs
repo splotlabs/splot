@@ -43,7 +43,7 @@ fn source() -> [u8; 64 * 64] {
 #[ignore = "isolated kernel timing"]
 fn kernel_timing_byte_warp_section() {
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let backend = resolved.backend();
+    let backend = resolved.without_avx512();
     #[cfg(target_arch = "aarch64")]
     let Some(token) = backend.neon_token() else {
         return;
@@ -107,7 +107,7 @@ fn kernel_timing_byte_warp_put_row() {
     const STRIDE: usize = 19;
     const GUARD: u8 = 0xa5;
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let backend = resolved.backend();
+    let backend = resolved.without_avx512();
     #[cfg(target_arch = "aarch64")]
     let Some(token) = backend.neon_token() else {
         return;
@@ -183,7 +183,7 @@ fn kernel_timing_byte_warp_put_row() {
 fn kernel_timing_avx2_clipped_byte_warp_section() {
     const CLIPPED: &str = "warp/8/sheared/compound/direct-clipped";
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let Some(token) = resolved.backend().avx2_token() else {
+    let Some(token) = resolved.avx2_token() else {
         return;
     };
     let params = params(0, 0);

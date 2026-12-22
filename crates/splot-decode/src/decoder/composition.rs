@@ -131,6 +131,7 @@ pub_enums! {
     /// A presentation error leaves all decoded pictures available to the caller.
     #[derive(Debug, thiserror::Error)]
     #[non_exhaustive]
+    #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum AtlasCompositionError {
         #[error("Select a multistream atlas with mode 3 or 4.")] UnsupportedMode,
         #[error("Use nearest-neighbor mapping. For alpha blends, query all inputs.")] UnsupportedSourceMap,

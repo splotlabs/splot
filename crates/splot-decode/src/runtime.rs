@@ -11,7 +11,12 @@ pub_structs! {
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     #[non_exhaustive]
     pub struct DecodeRuntimeConfig {
-        pub thread_count: ThreadCount, pub frame_delay: FrameDelay, pub simd_policy: SimdPolicy,
+        /// Worker threads that decode; `Auto`, the default, uses one per available logical core.
+        pub thread_count: ThreadCount,
+        /// Most frames in flight at once; `Auto`, the default, uses the thread count.
+        pub frame_delay: FrameDelay,
+        /// SIMD backend to use; the default picks the best one of the host.
+        pub simd_policy: SimdPolicy,
     }
 }
 impl DecodeRuntimeConfig {

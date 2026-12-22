@@ -88,8 +88,8 @@ fn mk_fix<'a>(
 fn kernel_timing_primary_residual() {
     let (pol, res) = crate::kernel_backend::policy_and_backend();
     let (be, isa, sel) = (
-        res.backend(),
-        res.backend().kind().as_str(),
+        res.without_avx512(),
+        res.without_avx512().kind().as_str(),
         (pol.as_str(), res.name()),
     );
     let cases = [
@@ -159,7 +159,7 @@ fn kernel_timing_primary_residual() {
             }
             #[cfg(target_arch = "x86_64")]
             if side >= 16
-                && let Some(v4) = res.avx512_v4_token()
+                && let Some(v4) = res.avx512_v4()
             {
                 let v4fix = Fixture {
                     implementation: if depth == BitDepth::Eight {
@@ -214,7 +214,7 @@ fn kernel_timing_word_recovery() {
     const SIDE: usize = 32;
     const AREA: usize = SIDE * SIDE;
     let (pol, res) = crate::kernel_backend::policy_and_backend();
-    let (be, depth) = (res.backend(), BitDepth::Ten);
+    let (be, depth) = (res.without_avx512(), BitDepth::Ten);
     let (shape, qz) = (
         *InverseTransformAdd::new(0, 5, 5, false).unwrap(),
         FlatDequant::new(192, 224, 4),
@@ -321,7 +321,7 @@ fn kernel_timing_word_recovery() {
 fn kernel_timing_direct_add() {
     let (_, res) = crate::kernel_backend::policy_and_backend();
     let (be, shape) = (
-        res.backend(),
+        res.without_avx512(),
         *InverseTransformAdd::new(0, 4, 4, false).unwrap(),
     );
     let coefs: [i32; ADD_SIDE * ADD_SIDE] = std::array::from_fn(|i| (i * 43 % 251) as i32 - 125);
@@ -474,7 +474,7 @@ fn add_workload<T: ReconSample>(
 #[ignore = "isolated kernel timing"]
 fn kernel_timing_neon_small_flat_add() {
     let (_, res) = crate::kernel_backend::policy_and_backend();
-    let be = res.backend();
+    let be = res.without_avx512();
     let Some(tok) = be.neon_token() else { return };
     let (ns, gs) = (
         KernelSource::NativeSimd("neon"),

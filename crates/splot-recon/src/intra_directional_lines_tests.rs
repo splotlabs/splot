@@ -12,7 +12,7 @@ use crate::intra_directional_angle::{
 };
 use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
 use crate::{BitDepth, IntraRectBlockSize, ReconSample};
-use splot_core::simd::{ResolvedBackend, SimdPolicy};
+use splot_core::simd::{SimdBackend, SimdPolicy};
 
 fn check<T: ReconSample>(out: &[T], exp: &[u16], guard: u16) {
     let len = exp.len();
@@ -25,8 +25,8 @@ fn check<T: ReconSample>(out: &[T], exp: &[u16], guard: u16) {
     );
 }
 
-fn lines<T: ReconSample + LineSample>((pol, res): (SimdPolicy, ResolvedBackend), depth: BitDepth) {
-    let (be, isa) = (res.backend(), res.backend().kind().as_str());
+fn lines<T: ReconSample + LineSample>((pol, res): (SimdPolicy, SimdBackend), depth: BitDepth) {
+    let (be, isa) = (res, res.without_avx512().kind().as_str());
     let (ang, size) = (
         IntraDirectionalAngle::D67,
         IntraRectBlockSize::new(5, 4).unwrap(),

@@ -6,7 +6,6 @@
 use fearless_simd::{Bytes as _, Simd, SimdBase, u16x16};
 use splot_core::simd::SimdBackend;
 
-use crate::wide_kernels::KernelSelection;
 use crate::{BitDepth, PlaneId, ReconError, ReconSample, Result};
 
 /// Source rows whose every sample `splot-recon` has checked against a bit depth, so filters that take them skip their own range scan.
@@ -60,18 +59,8 @@ pub(crate) fn samples_exceed_with<T: ReconSample>(
     samples: &[T],
     max: u16,
 ) -> bool {
-    samples_exceed_with_kernels(backend, KernelSelection::default(), samples, max)
-}
-#[inline]
-pub(crate) fn samples_exceed_with_kernels<T: ReconSample>(
-    backend: SimdBackend,
-    kernels: KernelSelection,
-    samples: &[T],
-    max: u16,
-) -> bool {
     max < T::MAX_VALUE
-        && T::u16_slice(samples)
-            .is_some_and(|s| u16_samples_exceed_with_kernels(backend, kernels, s, max))
+        && T::u16_slice(samples).is_some_and(|s| u16_samples_exceed_with(backend, s, max))
 }
 #[inline]
 pub(crate) fn u16_samples_exceed(samples: &[u16], max: u16) -> bool {
@@ -82,23 +71,12 @@ pub(crate) fn u16_samples_exceed(samples: &[u16], max: u16) -> bool {
 }
 #[inline]
 pub(crate) fn u16_samples_exceed_with(backend: SimdBackend, samples: &[u16], max: u16) -> bool {
-    u16_samples_exceed_with_kernels(backend, KernelSelection::default(), samples, max)
-}
-#[inline]
-pub(crate) fn u16_samples_exceed_with_kernels(
-    backend: SimdBackend,
-    kernels: KernelSelection,
-    samples: &[u16],
-    max: u16,
-) -> bool {
     #[cfg(target_arch = "x86_64")]
     if samples.len() >= 32
-        && let Some(v4) = kernels.avx512_v4()
+        && let Some(v4) = backend.avx512_v4()
     {
         return crate::avx512_v4::sample_peak_u16(v4, samples, max);
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
     splot_core::with_simd!(backend, simd => u16_peak_exceeds(simd, samples, max))
 }
 
@@ -350,7 +328,7 @@ mod tests {
         };
 
         let (policy, host) = crate::kernel_backend::policy_and_backend();
-        let backend = host.backend();
+        let backend = host.without_avx512();
         let depth = crate::BitDepth::Ten;
         let max = depth.max_sample();
         for len in [7, 16, 65] {
@@ -378,7 +356,7 @@ mod tests {
                     requested_policy: policy.as_str(),
                     resolved_backend: host.name(),
                     implementation: &implementation,
-                    source: KernelSource::generic(host.backend().kind().as_str()),
+                    source: KernelSource::generic(host.without_avx512().kind().as_str()),
                     production_dispatch: true,
                 };
                 checked_case(
@@ -409,8 +387,10 @@ mod tests {
                 if !selected_case(&label) {
                     continue;
                 }
-                let implementation =
-                    format!("sample.sum.{name}.{}", host.backend().kind().as_str());
+                let implementation = format!(
+                    "sample.sum.{name}.{}",
+                    host.without_avx512().kind().as_str()
+                );
                 let descriptor = format!(
                     r#"{{"version":1,"parity":true,"sample_type":"{name}","samples":{len},"pixels_per_call":{len},"every_second":{every_second}}}"#
                 );
@@ -423,7 +403,7 @@ mod tests {
                     requested_policy: policy.as_str(),
                     resolved_backend: host.name(),
                     implementation: &implementation,
-                    source: match host.backend().kind().as_str() {
+                    source: match host.without_avx512().kind().as_str() {
                         "avx2" if size_of::<T>() == 2 => KernelSource::NativeSimd("avx2"),
                         isa => KernelSource::generic(isa),
                     },
@@ -433,7 +413,7 @@ mod tests {
                     &label,
                     &fixture,
                     &mut (),
-                    |()| sum_samples_with(host.backend(), black_box(samples), every_second),
+                    |()| sum_samples_with(host.without_avx512(), black_box(samples), every_second),
                     |(), got| {
                         let want: u32 = values
                             .iter()
@@ -502,7 +482,7 @@ mod tests {
                 } else {
                     "valid"
                 },
-                host.backend().kind()
+                host.without_avx512().kind()
             );
             let descriptor = format!(
                 r#"{{"version":1,"parity":true,"bit_depth":10,"shape":[{WIDTH},3],"source_stride":{STRIDE},"padding_sample":{},"case":"{case}"}}"#,
@@ -520,7 +500,7 @@ mod tests {
                 source: if invalid.is_some() {
                     KernelSource::Composite
                 } else {
-                    KernelSource::generic(host.backend().kind().as_str())
+                    KernelSource::generic(host.without_avx512().kind().as_str())
                 },
                 production_dispatch: true,
             };
@@ -528,7 +508,7 @@ mod tests {
                 &label,
                 &fixture,
                 &mut (),
-                |()| CheckedRows::new_with(host.backend(), black_box(&rows), depth),
+                |()| CheckedRows::new_with(host.without_avx512(), black_box(&rows), depth),
                 |(), got| {
                     let first_invalid = rows
                         .iter()
@@ -551,7 +531,7 @@ mod tests {
     #[test]
     fn sums_and_peaks_match_scalar_oracle_across_lengths_and_extremes() {
         let backend = crate::test_backend();
-        let selections: Vec<_> = crate::wide_kernels::test_support::kernel_selections().collect();
+        let backends: Vec<_> = crate::wide_kernels::test_support::host_backends().collect();
         let mut state = 0x9E37_79B9_7F4A_7C15u64;
         let mut next_u16 = || {
             state ^= state << 13;
@@ -595,17 +575,15 @@ mod tests {
                     );
                 }
             }
-            for &kernels in &selections {
+            for &backend in &backends {
                 if len <= 65 || len == 129 {
                     for hot in 0..len {
                         let mut samples: Vec<u16> = cases[4].iter().map(|&v| v % 1001).collect();
-                        assert!(!u16_samples_exceed_with_kernels(
-                            backend, kernels, &samples, 1000
-                        ));
+                        assert!(!u16_samples_exceed_with(backend, &samples, 1000));
                         samples[hot] = 1001;
                         assert!(
-                            u16_samples_exceed_with_kernels(backend, kernels, &samples, 1000),
-                            "len {len} hot {hot} kernels {kernels:?}"
+                            u16_samples_exceed_with(backend, &samples, 1000),
+                            "len {len} hot {hot} {backend:?}"
                         );
                     }
                 }

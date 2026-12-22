@@ -205,8 +205,6 @@ impl<T: ReconSample> InterDecodeScratch<T> {
         pub(crate) fn buffers(&self) -> Option<&Arc<crate::support::decode_buffers::DecodeBuffers>> => self.buffers.as_ref();
         pub(crate) fn pooled_planes(&self) -> splot_recon::FramePlaneSamples<T> =>
             splot_recon::FramePlaneSamples::default().with_pool(self.buffers.as_ref().map(|b| b.planes()));
-        pub(crate) fn kernels(&self) -> splot_recon::KernelSelection =>
-            crate::support::decode_buffers::DecodeBuffers::kernels_of(self.buffers.as_ref());
         pub(crate) fn set_decode_buffers(&mut self, buffers: &Arc<crate::support::decode_buffers::DecodeBuffers>) =>
             self.buffers = Some(Arc::clone(buffers));
         pub(crate) fn recycle_frame_filter_records(&mut self, records: crate::filters::wienerns_lr::FrameFilterRecords) =>
