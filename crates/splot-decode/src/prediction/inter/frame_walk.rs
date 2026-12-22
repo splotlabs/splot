@@ -10,7 +10,7 @@ use splot_core::headers::frame::{FrameHeaderCore, FrameSize, FrameType};
 use splot_core::headers::sequence::SequenceHeader;
 use splot_recon::{
     BitDepth, CurrentFrameWorkspace, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneSize,
-    QuantizerDeltas, ReconSample,
+    ReconSample,
 };
 
 use super::*;
@@ -102,7 +102,7 @@ impl FrameDecodeGeometry {
             if core.frame_is_intra != Some(frame_is_intra) { return Err(DecodeHeaderStateError::IncompleteInterFrame.into()); }
             let frame_size = core.frame_size.ok_or(DecodeHeaderStateError::MissingFrameSize)?;
             if frame_size.width == 0 || frame_size.height == 0 { return Err(DecodeHeaderStateError::ZeroFrameSize.into()); }
-            let partition = sequence.partition.ok_or(DecodeHeaderStateError::IncompleteInterFrameTools)?;
+            let partition = sequence.partition;
             let mi = |samples: u32| usize::try_from(samples).ok()
                 .and_then(|s| s.checked_add(7)).and_then(|s| (s >> 3).checked_mul(2))
                 .ok_or(DecodeHeaderStateError::InvalidInterTileConstructionState);
@@ -185,7 +185,7 @@ inter_fns! {
         let quantization = core.quantization_params.as_ref().ok_or_else(|| {
             unsupported_at("inter_missing_base_q", offset, "minimal inter residual decode requires a parsed base_q_idx", SPEC_HEADER)
         })?;
-        let quantizer_deltas = required_inter_quantizer_deltas(sequence, quantization)?;
+        let quantizer_deltas = effective_quantizer_deltas(sequence, quantization);
         let setup = FilterSinkSetup {
             luma_width: frame_width as usize, luma_height: frame_height as usize, bit_depth,
             gdf_reference: (!intra_header).then(|| {
@@ -193,8 +193,8 @@ inter_fns! {
                     core.display_order_hint().unwrap_or(0), ref_frame_idx.as_slice(), &reference.header_state,
                 )
             }),
-            cfl_ds_filter_index: sequence.intra.as_ref().map_or(0, |i| i.cfl_ds_filter_index),
-            disable_loopfilters_across_tiles: sequence.filter.is_some_and(|f| f.disable_loopfilters_across_tiles),
+            cfl_ds_filter_index: sequence.intra.cfl_ds_filter_index,
+            disable_loopfilters_across_tiles: sequence.filter.disable_loopfilters_across_tiles,
             deblock_quant_deltas: crate::pipeline::deblock_quant_deltas(sequence, core),
         };
         Ok(InterWalkPrologue {
@@ -202,18 +202,14 @@ inter_fns! {
             facts: InterBlockFacts {
                 geometry, frame_interpolation_filter: interpolation_filter,
                 num_total_refs: num_total_refs as usize, reference_select: block_reference_select,
-                num_same_ref_compound: sequence.inter.as_ref().map_or(0, |s| s.num_same_ref_compound)
+                num_same_ref_compound: sequence.inter.num_same_ref_compound
                     .min(u8::try_from(num_total_refs).unwrap_or(u8::MAX)),
                 luma_use_tcq: core.lossless_info.as_ref().is_some_and(|l| l.allow_tcq),
-                residual_use_ddt: !intra_header && sequence.transform_quant_entropy.as_ref().is_some_and(|t| t.enable_inter_ddt),
+                residual_use_ddt: !intra_header && sequence.transform_quant_entropy.enable_inter_ddt,
             },
             ref_frame_idx, quantizer_deltas,
         })
     };
-    pub(super) fn required_inter_quantizer_deltas(
-        sequence: &SequenceHeader, quantization: &splot_core::headers::frame::QuantizationParams,
-    ) -> Result<QuantizerDeltas> =>
-        effective_quantizer_deltas(sequence, quantization).ok_or_else(|| DecodeHeaderStateError::MissingSequenceTransformQuantEntropy.into());
     /// Whether one frame's walk can run as an entropy pass now and a deferred reconstruction later.
     #[must_use]
     pub fn splittable_inter_frame(obu_type: ObuType, core: &FrameHeaderCore) -> bool => {
@@ -335,7 +331,7 @@ impl PendingInterWalk {
         };
         pub(crate) fn finish(mut self) -> Result<DeferredInterWalk> => {
             let _quantizer_scopes = self.quantizer.install_frame();
-            let disable_across = self.sequence.filter.as_ref().is_some_and(|f| f.disable_loopfilters_across_tiles);
+            let disable_across = self.sequence.filter.disable_loopfilters_across_tiles;
             let parse = self.parser.finish(&mut self.work_units, self.records, Arc::clone(&self.core), disable_across, self.previous_segment_ids.as_ref(), &self.parse_progress, self.products)?;
             crate::bitstream::tile_payload::retire_work_units(&mut self.work_units, &mut self.payload_scratch);
             Ok(DeferredInterWalk { parse, parse_progress: self.parse_progress, payload_scratch: self.payload_scratch })
@@ -412,7 +408,7 @@ impl TileParseJobs {
                     if rest_inner.completed < self.count { return Ok(TileParseOutcome::TileDone); }
                     let TileWalkRest { parser, mut work_units, records, products, mut payload_scratch, .. } = rest.take().ok_or_else(invalid)?;
                     drop(rest);
-                    let disable_across = self.sequence.filter.as_ref().is_some_and(|f| f.disable_loopfilters_across_tiles);
+                    let disable_across = self.sequence.filter.disable_loopfilters_across_tiles;
                     let parse = parser
                         .finish(&mut work_units, records, Arc::clone(&self.core), disable_across, self.previous_segment_ids.as_ref(), &self.parse_progress, products)
                         .inspect_err(|_| self.parse_progress.jobs.lock().clear())?;

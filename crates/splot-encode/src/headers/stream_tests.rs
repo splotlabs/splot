@@ -73,7 +73,7 @@ fn headers_round_trip_for_every_size_bit_depth_and_superblock() {
                 assert_eq!(seq.general.bit_depth_idc, bit_depth);
                 assert!(!seq.general.single_picture_header_flag);
                 assert!(!seq.general.still_picture);
-                assert_eq!(seq.partition.unwrap().seq_sb_size(), sb);
+                assert_eq!(seq.partition.seq_sb_size(), sb);
                 assert_eq!(reparse_sequence(&seq), seq);
 
                 let view = seq.clone();
@@ -239,17 +239,17 @@ fn every_tool_flag_reaches_the_parsed_header() {
     let mut p = params(640, 360, BitDepthIdc::Ten, SuperblockSize::Block64x64);
     p.tools = tools;
     let seq = build_encoder_sequence_header(&p).unwrap();
-    let part = seq.partition.unwrap();
+    let part = seq.partition;
     assert!(part.enable_sdp && part.enable_extended_sdp);
     assert!(part.enable_ext_partitions && part.enable_uneven_4way_partitions);
     assert!(part.reduce_pb_aspect_ratio && part.max_pb_aspect_ratio == 4);
-    let seg = seq.segment.unwrap();
+    let seg = seq.segment;
     assert!(seg.enable_ext_seg && seg.max_segments == 16);
-    let intra = seq.intra.unwrap();
+    let intra = seq.intra;
     assert!(intra.enable_dip && intra.enable_mrls && intra.enable_cfl_intra);
     assert!(intra.enable_mhccp && intra.enable_ibp && intra.enable_intra_edge_filter);
     assert_eq!(intra.cfl_ds_filter_index, 2);
-    let tq = seq.transform_quant_entropy.unwrap();
+    let tq = seq.transform_quant_entropy;
     assert!(
         tq.enable_fsc && tq.enable_idtx_intra && tq.enable_intra_ist,
         "{tq:?}"
@@ -257,7 +257,7 @@ fn every_tool_flag_reaches_the_parsed_header() {
     assert!(tq.enable_cctx && tq.enable_tcq && tq.choose_tcq_per_frame);
     assert!(tq.enable_chroma_dctonly && tq.reduced_tx_part_set);
     assert!(tq.enable_avg_cdf && tq.avg_cdf_type == 0);
-    let inter = seq.inter.unwrap();
+    let inter = seq.inter;
     assert_eq!(inter.order_hint_bits, 12);
     assert!(inter.enable_ref_frame_mvs && !inter.reduced_ref_frame_mvs_mode);
     assert!(inter.enable_refmvbank && inter.drl_reorder == DrlReorder::Constraint);
@@ -276,7 +276,7 @@ fn every_tool_flag_reaches_the_parsed_header() {
     assert_eq!(inter.long_term_frame_id_bits, 3);
     assert_eq!(inter.num_ref_frames, 5);
     assert!(inter.explicit_ref_frame_map && !seq.general.monotonic_output_order_flag);
-    let filter = seq.filter.unwrap();
+    let filter = seq.filter;
     assert!(filter.enable_cdef && filter.enable_gdf && filter.enable_restoration);
     assert!(filter.lr_pc_wiener_disabled && !filter.lr_wiener_nonsep_disabled);
     assert!(filter.lr_tools_uv_present && filter.lr_uv_wiener_nonsep_disabled);
@@ -285,10 +285,7 @@ fn every_tool_flag_reaches_the_parsed_header() {
     assert!(filter.gdf_unit_matches_sb_size);
     assert_eq!(filter.df_par_bits_minus_2, 2);
     assert!(seq.general.seq_profile_idc.is_configurable());
-    assert_eq!(
-        seq.screen_content.unwrap().seq_force_screen_content_tools,
-        2
-    );
+    assert_eq!(seq.screen_content.seq_force_screen_content_tools, 2);
     assert_eq!(reparse_sequence(&seq), seq);
 
     let view = seq.clone();
@@ -320,11 +317,11 @@ fn restriction_switches_follow_their_syntax_conditions() {
     p.chroma = ChromaFormatIdc::Monochrome;
     let seq = build_encoder_sequence_header(&p).unwrap();
     assert_eq!(reparse_sequence(&seq), seq);
-    assert_eq!(seq.partition.unwrap().max_pb_aspect_ratio, 2);
-    let filter = seq.filter.unwrap();
+    assert_eq!(seq.partition.max_pb_aspect_ratio, 2);
+    let filter = seq.filter;
     assert!(filter.enable_gdf && !filter.gdf_unit_matches_sb_size);
     assert!(!filter.enable_ccso && !filter.ccso_unit_matches_sb_size);
-    assert!(!seq.transform_quant_entropy.unwrap().enable_chroma_dctonly);
+    assert!(!seq.transform_quant_entropy.enable_chroma_dctonly);
 }
 
 /// An edge-classified CCSO plane with asymmetric offsets.
@@ -691,13 +688,13 @@ fn default_tools_are_all_off() {
         SuperblockSize::Block64x64,
     ))
     .unwrap();
-    let part = seq.partition.unwrap();
+    let part = seq.partition;
     assert!(!part.enable_sdp && !part.enable_ext_partitions);
-    let intra = seq.intra.unwrap();
+    let intra = seq.intra;
     assert!(!intra.enable_cfl_intra && !intra.enable_mrls && !intra.enable_dip);
-    let tq = seq.transform_quant_entropy.unwrap();
+    let tq = seq.transform_quant_entropy;
     assert!(!tq.enable_tcq && !tq.enable_parity_hiding && !tq.enable_fsc);
-    let filter = seq.filter.unwrap();
+    let filter = seq.filter;
     assert!(!filter.enable_cdef && !filter.enable_restoration && !filter.enable_ccso);
     assert_eq!(seq.film_grain_params_present, Some(false));
 }
@@ -1073,7 +1070,7 @@ fn wide_deblocking_offsets_parse_back() {
     let mut p = params(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
     p.tools.df_par_bits_extra = 2;
     let seq = build_encoder_sequence_header(&p).unwrap();
-    assert_eq!(seq.filter.unwrap().df_par_bits_minus_2, 3);
+    assert_eq!(seq.filter.df_par_bits_minus_2, 3);
     assert_eq!(reparse_sequence(&seq), seq);
     let view = seq.clone();
     let filters = FrameFilterParams {
@@ -1119,9 +1116,9 @@ fn explicit_slot_counts_reach_the_parsed_sequence() {
     for slots in [1, 3, 16] {
         for short in [false, true] {
             let seq = build_encoder_sequence_header(&stream(Some(slots), short)).unwrap();
-            assert_eq!(seq.inter.unwrap().num_ref_frames, slots);
+            assert_eq!(seq.inter.num_ref_frames, slots);
             let view = seq.clone();
-            assert_eq!(view.inter.unwrap().num_ref_frames, slots);
+            assert_eq!(view.inter.num_ref_frames, slots);
             let bytes = sequence_header_bits(&stream(Some(slots), short)).unwrap();
             let cut = &bytes[..bytes.len() - 1];
             let parsed = parse_sequence_header(&mut BitReader::new(cut, ByteOffset::new(0)));
@@ -1148,7 +1145,7 @@ fn key_frames_code_their_long_term_ids() {
     };
     for bits in [1, 3, 7] {
         let seq = build_encoder_sequence_header(&stream(bits)).unwrap();
-        assert_eq!(seq.inter.unwrap().long_term_frame_id_bits, bits);
+        assert_eq!(seq.inter.long_term_frame_id_bits, bits);
         let view = seq.clone();
         let key = |long_term_id_plus_1| {
             let tx = KeyFrameTxParams {
@@ -1206,7 +1203,7 @@ fn plane_delta_q_reaches_the_parsed_headers() {
             let seq = build_encoder_sequence_header(&stream(chroma, d)).unwrap();
             assert_eq!(reparse_sequence(&seq), seq);
             let view = seq.clone();
-            let quant = view.transform_quant_entropy.as_ref().unwrap();
+            let quant = &view.transform_quant_entropy;
             assert_eq!(quant.y_dc_delta_q_enabled, d[0] != 0);
             assert_eq!(quant.uv_ac_delta_q_enabled, !mono && d[1..] != [0, 0]);
             assert_eq!(quant.separate_uv_delta_q, !mono && d[1] != d[2]);
@@ -2097,7 +2094,7 @@ fn order_hint_bits_and_hidden_key_header_round_trip_and_reject_invalid() {
         p.tools.order_hint_bits = Some(bits);
         let seq = build_encoder_sequence_header(&p).unwrap();
         let view = seq.clone();
-        assert_eq!(view.inter.unwrap().order_hint_bits, bits);
+        assert_eq!(view.inter.order_hint_bits, bits);
         let max_hint = (1u32 << bits) - 1;
         let core = build_key_frame_header(
             &view,

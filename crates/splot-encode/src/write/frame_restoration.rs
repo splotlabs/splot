@@ -261,12 +261,7 @@ pub fn write_ccso_params(
     seq: &SequenceHeader,
 ) -> WriteResult<()> {
     writer.draft(|w| {
-        let filter = seq
-            .filter
-            .as_ref()
-            .ok_or(WriteError::UnwritableSequenceHeader {
-                feature: "AV2-5.4.10-SEQUENCE-FILTER-CONFIG",
-            })?;
+        let filter = &seq.filter;
         if coded_lossless || !filter.enable_ccso {
             return reject_fh(
                 params.ccso_frame_flag.is_some() || !params.planes.is_empty(),

@@ -5,7 +5,7 @@
 
 use super::segmentation::SegmentationParams;
 use crate::bitio::BitReader;
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::headers::frame::size::ceil_log2;
 use crate::headers::sequence::SequenceHeader;
 use crate::segment::{MAX_SEGMENTS, SegmentFeature};
@@ -161,12 +161,7 @@ pub(crate) fn parse_quantization_params_with_reader<O: SyntaxObserver>(
     seq: &SequenceHeader,
     tip_frame_as_output: bool,
 ) -> Result<QuantizationParams> {
-    let tq = seq
-        .transform_quant_entropy
-        .as_ref()
-        .ok_or(Error::Unimplemented {
-            feature: "AV2-5.4.8-SEQUENCE-TQ-ENTROPY-CONFIG",
-        })?;
+    let tq = &seq.transform_quant_entropy;
     sr.in_struct("quantization_params", Some("5.18.6.1"), |sr| {
         let base_q_idx = sr.read_bits("base_q_idx", if seq.bit_depth() == 8 { 8 } else { 9 })?;
         let mut p = QuantizationParams::inferred_tip(base_q_idx, 0, 0);
@@ -214,12 +209,7 @@ pub(crate) fn parse_setup_qm_params_with_reader<O: SyntaxObserver>(
     seq: &SequenceHeader,
     segmentation_enabled: bool,
 ) -> Result<SetupQmParams> {
-    let tq = seq
-        .transform_quant_entropy
-        .as_ref()
-        .ok_or(Error::Unimplemented {
-            feature: "AV2-5.4.8-SEQUENCE-TQ-ENTROPY-CONFIG",
-        })?;
+    let tq = &seq.transform_quant_entropy;
     sr.in_struct("setup_qm_params", Some("5.18.6.2"), |sr| {
         let using_qmatrix = sr.read_flag("using_qmatrix")?;
         let (mut pic_qm_num_minus_1, mut levels) = (0u8, [QmSetLevels::default(); MAX_PIC_QM_NUM]);
@@ -291,12 +281,7 @@ pub(crate) fn parse_lossless_info_with_reader<O: SyntaxObserver>(
     segmentation: &SegmentationParams,
     max_segments: u8,
 ) -> Result<LosslessInfo> {
-    let tq = seq
-        .transform_quant_entropy
-        .as_ref()
-        .ok_or(Error::Unimplemented {
-            feature: "AV2-5.4.8-SEQUENCE-TQ-ENTROPY-CONFIG",
-        })?;
+    let tq = &seq.transform_quant_entropy;
     let (mut coded_lossless, mut has_lossless_segment) = (true, false);
     let (mut lossless_array, mut seg_qm_levels) = ([false; MAX_SEGMENTS], [[0u8; 3]; MAX_SEGMENTS]);
     let deltas_non_pos = quantization.deltas_non_positive(seq, delta_q);
@@ -426,7 +411,7 @@ mod tests {
         );
         let mut mono = base_seq();
         mono.general.chroma_format_idc = ChromaFormatIdc::Monochrome;
-        let tq = mono.transform_quant_entropy.as_mut().unwrap();
+        let tq = &mut mono.transform_quant_entropy;
         (
             tq.separate_uv_delta_q,
             tq.uv_dc_delta_q_enabled,
@@ -442,11 +427,7 @@ mod tests {
             (77, 0, false)
         );
         let mut seq_dc = base_seq();
-        seq_dc
-            .transform_quant_entropy
-            .as_mut()
-            .unwrap()
-            .y_dc_delta_q_enabled = true;
+        seq_dc.transform_quant_entropy.y_dc_delta_q_enabled = true;
         assert_eq!(
             parse_bits(
                 |b| tbits! { b; f(50, 8), bit(1), su(-3, 7) },
@@ -477,7 +458,7 @@ mod tests {
             Err(Error::UnexpectedEof { .. })
         ));
         let mut seq_uv = base_seq();
-        let tq = seq_uv.transform_quant_entropy.as_mut().unwrap();
+        let tq = &mut seq_uv.transform_quant_entropy;
         (tq.uv_dc_delta_q_enabled, tq.uv_ac_delta_q_enabled) = (true, true);
         let p = parse_bits(
             |b| tbits! { b; f(40, 8), bit(1), su(2, 7), bit(1), su(-5, 7) },
@@ -493,11 +474,7 @@ mod tests {
             ),
             (2, -5, 2, -5)
         );
-        seq_uv
-            .transform_quant_entropy
-            .as_mut()
-            .unwrap()
-            .separate_uv_delta_q = true;
+        seq_uv.transform_quant_entropy.separate_uv_delta_q = true;
         let p = parse_bits(
             |b| tbits! { b; f(40, 8), raw("11"), su(1, 7), raw("01"), su(-2, 7), bit(0) },
             |r| parse_quantization_params(r, &seq_uv, false),
@@ -508,7 +485,7 @@ mod tests {
             (true, 1, -2)
         );
         let mut seq_eq = base_seq();
-        let tq = seq_eq.transform_quant_entropy.as_mut().unwrap();
+        let tq = &mut seq_eq.transform_quant_entropy;
         (
             tq.separate_uv_delta_q,
             tq.equal_ac_dc_q,
@@ -550,11 +527,7 @@ mod tests {
             }
         );
         let mut seq_sep = base_seq();
-        seq_sep
-            .transform_quant_entropy
-            .as_mut()
-            .unwrap()
-            .separate_uv_delta_q = true;
+        seq_sep.transform_quant_entropy.separate_uv_delta_q = true;
         let qm = parse_bits(|b| tbits! { b; bit(1), f(2, 2), f(1, 4), bit(1), f(2, 4), bit(0), f(3, 4), f(4, 4), f(5, 4), bit(0), f(6, 4), f(7, 4) }, |r| parse_setup_qm_params(r, &seq_sep, true)).unwrap();
         assert_eq!(
             (qm.pic_qm_num_minus_1, qm.levels[1], qm.levels[2]),
@@ -625,7 +598,7 @@ mod tests {
         .unwrap();
         assert!(info.coded_lossless && info.has_lossless_segment && !info.allow_tcq);
         let mut seq_tcq = base_seq();
-        let tq = seq_tcq.transform_quant_entropy.as_mut().unwrap();
+        let tq = &mut seq_tcq.transform_quant_entropy;
         (
             tq.enable_tcq,
             tq.choose_tcq_per_frame,

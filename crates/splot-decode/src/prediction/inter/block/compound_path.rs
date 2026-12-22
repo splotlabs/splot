@@ -189,8 +189,8 @@ impl FrameRefFacts {
 impl CompoundBlendToolConfig {
     inter_fns! {
         pub fn from_sequence(sequence: &SequenceHeader) -> Self => Self {
-            masked_enabled: sequence.inter.as_ref().is_some_and(|i| i.enable_masked_compound),
-            implicit_mask: sequence.inter.as_ref().is_some_and(|i| i.enable_imp_msk_bld),
+            masked_enabled: sequence.inter.enable_masked_compound,
+            implicit_mask: sequence.inter.enable_imp_msk_bld,
         };
     }
 }
@@ -210,7 +210,7 @@ inter_fns! {
             temporal_first_frame, enable_adaptive_mvd, frame_interpolation_filter, force_integer_mv, ..
         } = *params;
         let opfl_refine_type = core.inter.as_ref().and_then(|i| i.opfl_refine_type).ok_or(DecodeHeaderStateError::IncompleteInterFrameTools)?;
-        let enable_refinemv = sequence.inter.as_ref().ok_or(DecodeHeaderStateError::IncompleteInterFrameTools)?.enable_refinemv;
+        let enable_refinemv = sequence.inter.enable_refinemv;
         let cdfs = work_unit.cdf_mut().tile_cdfs_mut();
         let ref_distance_nonnegative = ref_facts.distance_signs()?;
         let pair = read_compound_reference_pair(cdfs, symbols, CompoundParseInput { num_total_refs, num_same_ref_compound, ref_counts: neighbour_ctx.ref_counts(), ref_distance_nonnegative })?;
@@ -611,7 +611,7 @@ inter_fns! {
         WEDGE_BITS.get(block_size_index).copied().unwrap_or(0)
     };
     fn read_compound_cwp_syntax(cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, context: CompoundCwpContext<'_>, input: CompoundCwpInput) -> Result<mc::CompoundBlend> => {
-        if !compound_cwp_signal_allowed(context.sequence.inter.as_ref().is_some_and(|i| i.enable_cwp), input) { return Ok(input.blend); }
+        if !compound_cwp_signal_allowed(context.sequence.inter.enable_cwp, input) { return Ok(input.blend); }
         let mut coding_idx = 0usize;
         for idx in 0..CWP_WEIGHTING_FACTOR[0].len() - 1 {
             let sym = read_row(symbols, row_at(cdfs.block_rows_mut().cwp_idx(), idx));

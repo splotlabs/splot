@@ -40,7 +40,7 @@ fn inspect_ivf_bru_frames(ivf_bytes: &[u8]) -> (bool, Vec<BruFrameSummary>) {
                     let seq =
                         parse_sequence_header(&mut BitReader::new(obu.payload, ByteOffset::new(0)))
                             .expect("seq");
-                    enable_bru = seq.inter.as_ref().is_some_and(|i| i.enable_bru);
+                    enable_bru = seq.inter.enable_bru;
                     ref_state = ReferenceHeaderState::empty(16);
                     seq_hdr = Some(seq);
                 }

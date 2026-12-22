@@ -19,7 +19,7 @@ fn restoration_enabled() -> SequenceFilterConfig {
 }
 fn ccso_enabled() -> SequenceHeader {
     let mut seq = base_seq();
-    seq.filter.as_mut().unwrap().enable_ccso = true;
+    seq.filter.enable_ccso = true;
     seq
 }
 fn geom(sb: SuperblockSize, chroma: ChromaFormatIdc) -> LrGeometry {

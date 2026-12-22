@@ -18,8 +18,8 @@ use crate::test_support::{MINIMAL_FIXTURE, empty_avmenc_ivf, minimal_fixture_wit
 use crate::{
     DecodeContext, DecodeDiagnosticDetails as Det, DecodeDiagnosticReport, DecodeError as E,
     DecodeLimitName, DecodeLimitThreshold as LimT, DecodeLimits, DecodeOptions as Opt,
-    DecodeOutputOperation, DecodeRuntimeConfig, DecodeSourceIssue, DecodeSourceIssueKind as IssueK, OUTPUT_ERROR_RULE_ID,
-    TemporalLayerSelection as TSel,
+    DecodeOutputOperation, DecodeRuntimeConfig, DecodeSourceIssue, DecodeSourceIssueKind as IssueK,
+    OUTPUT_ERROR_RULE_ID, TemporalLayerSelection as TSel,
 };
 
 macro_rules! vfx {

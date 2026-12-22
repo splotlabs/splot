@@ -76,7 +76,7 @@ fn quantization_params_round_trip_and_rejects() {
     b.f(300, 9);
     roundtrip(b, &seq10, false);
     let mut seq_all = base_seq();
-    let tq = seq_all.transform_quant_entropy.as_mut().unwrap();
+    let tq = &mut seq_all.transform_quant_entropy;
     tq.y_dc_delta_q_enabled = true;
     tq.uv_dc_delta_q_enabled = true;
     tq.uv_ac_delta_q_enabled = true;
@@ -96,7 +96,7 @@ fn quantization_params_round_trip_and_rejects() {
     b.su(-1, 7);
     roundtrip(b, &seq_all, false);
     let mut seq_eq = base_seq();
-    let tq = seq_eq.transform_quant_entropy.as_mut().unwrap();
+    let tq = &mut seq_eq.transform_quant_entropy;
     tq.equal_ac_dc_q = true;
     tq.uv_ac_delta_q_enabled = true;
     let mut b = Bits::default();
@@ -108,11 +108,7 @@ fn quantization_params_round_trip_and_rejects() {
     b.f(60, 8);
     roundtrip(b, &base_seq(), true);
     let mut seq_uv = base_seq();
-    seq_uv
-        .transform_quant_entropy
-        .as_mut()
-        .unwrap()
-        .uv_dc_delta_q_enabled = true;
+    seq_uv.transform_quant_entropy.uv_dc_delta_q_enabled = true;
     for (params, seq) in [
         (quant_params(256), base_seq()),
         (
@@ -146,11 +142,7 @@ fn quantization_params_round_trip_and_rejects() {
 #[test]
 fn setup_qm_delta_q_and_lossless_round_trip_and_rejects() {
     let mut seq_qm = base_seq();
-    seq_qm
-        .transform_quant_entropy
-        .as_mut()
-        .unwrap()
-        .separate_uv_delta_q = true;
+    seq_qm.transform_quant_entropy.separate_uv_delta_q = true;
     let mut qm = qm_disabled();
     let mut w = BitWriter::new();
     write_setup_qm_params(&mut w, &qm, &seq_qm, false).unwrap();
@@ -224,12 +216,7 @@ fn setup_qm_delta_q_and_lossless_round_trip_and_rejects() {
         assert!(write_delta_q_params(&mut w, &dq, base_q).is_err() && w.bit_len() == 0);
     }
     let (seq, qp, qm_off) = (base_seq(), quant_params(0), qm_disabled());
-    let seg = parse_segmentation_params(
-        &mut reader_at_zero(&[0]),
-        seq.segment.as_ref().unwrap(),
-        None,
-    )
-    .unwrap();
+    let seg = parse_segmentation_params(&mut reader_at_zero(&[0]), &seq.segment, None).unwrap();
     let dq = DeltaQParams {
         delta_q_present: false,
         delta_q_res: 0,

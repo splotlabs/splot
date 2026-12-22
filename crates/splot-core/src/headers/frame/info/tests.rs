@@ -14,7 +14,7 @@ use crate::span::ByteOffset;
 use crate::test_bits::{Bits, bits_bytes, tbits};
 fn base_seq() -> SequenceHeader {
     let mut seq = SequenceHeader::minimal_intra(4096, 2304).unwrap();
-    let ic = seq.inter.as_mut().unwrap();
+    let ic = &mut seq.inter;
     (ic.order_hint_bits, ic.num_ref_frames) = (4, 8);
     seq
 }
@@ -86,7 +86,7 @@ fn mfh_record(mfh_frame_size: Option<MfhFrameSize>, with_seg: bool) -> MultiFram
 }
 fn byte_aligned_filter_seq() -> SequenceHeader {
     let mut seq = base_seq();
-    seq.inter.as_mut().unwrap().order_hint_bits = 5;
+    seq.inter.order_hint_bits = 5;
     seq
 }
 fn intra_body_up_to_filter_cluster() -> Bits {
@@ -248,7 +248,7 @@ fn frame_header_core_eof_inside_deblocking_filter_params_preserves_facts() {
 #[test]
 fn frame_header_core_eof_inside_gdf_params_preserves_facts() {
     let mut seq = byte_aligned_filter_seq();
-    seq.filter.as_mut().unwrap().enable_gdf = true;
+    seq.filter.enable_gdf = true;
     assert_eq!(
         check_filter_eof(&seq, "111100001", 7, true, false, false).cdef_params,
         None
@@ -257,7 +257,7 @@ fn frame_header_core_eof_inside_gdf_params_preserves_facts() {
 #[test]
 fn frame_header_core_eof_inside_cdef_params_preserves_facts() {
     let mut seq = byte_aligned_filter_seq();
-    seq.filter.as_mut().unwrap().enable_cdef = true;
+    seq.filter.enable_cdef = true;
     assert_eq!(
         check_filter_eof(&seq, "111100001", 7, true, true, false).cdef_params,
         None
@@ -266,7 +266,7 @@ fn frame_header_core_eof_inside_cdef_params_preserves_facts() {
 #[test]
 fn frame_header_core_intra_tail_parses_lr_ccso_and_tail_to_completion() {
     let mut seq = byte_aligned_filter_seq();
-    let flt = seq.filter.as_mut().unwrap();
+    let flt = &mut seq.filter;
     (
         flt.enable_restoration,
         flt.lr_uv_pc_wiener_disabled,
@@ -305,7 +305,7 @@ fn frame_header_core_intra_tail_parses_lr_ccso_and_tail_to_completion() {
 #[test]
 fn frame_header_core_frame_filters_on_parses_wienerns_bank() {
     let mut seq = byte_aligned_filter_seq();
-    let flt = seq.filter.as_mut().unwrap();
+    let flt = &mut seq.filter;
     (
         flt.enable_restoration,
         flt.lr_pc_wiener_disabled,
@@ -346,7 +346,7 @@ fn frame_header_core_frame_filters_on_parses_wienerns_bank() {
 #[test]
 fn frame_header_core_eof_inside_ccso_params_preserves_facts() {
     let mut seq = byte_aligned_filter_seq();
-    seq.filter.as_mut().unwrap().enable_ccso = true;
+    seq.filter.enable_ccso = true;
     assert_eq!(
         check_filter_eof(&seq, "111100001", 7, true, true, true).ccso_params,
         None
@@ -355,7 +355,7 @@ fn frame_header_core_eof_inside_ccso_params_preserves_facts() {
 #[test]
 fn frame_header_core_eof_inside_intra_tail_preserves_cluster_facts() {
     let mut seq = byte_aligned_filter_seq();
-    seq.filter.as_mut().unwrap().enable_ccso = true;
+    seq.filter.enable_ccso = true;
     let mut b = intra_body_up_to_filter_cluster();
     b.raw("00100000");
     let keep = b.bit_len() / 8;
@@ -717,9 +717,9 @@ fn frame_header_core_mfh_segmentation_arm_reuses_mfh_feature_data() {
 #[test]
 fn frame_header_core_intra_tail_parses_full_structure_cluster() {
     let mut seq = base_seq();
-    let tq = seq.transform_quant_entropy.as_mut().unwrap();
+    let tq = &mut seq.transform_quant_entropy;
     (tq.choose_tcq_per_frame, tq.enable_parity_hiding) = (true, true);
-    let flt = seq.filter.as_mut().unwrap();
+    let flt = &mut seq.filter;
     (flt.enable_gdf, flt.enable_cdef) = (true, true);
     let (c, n) = run_clk(&seq, |b| {
         tbits! { b; uvlc(0), uvlc(0), raw("001"), f(5, 4), f(1919, 12), f(1079, 12), raw("001100"), f(1, 1), f(3, 2), f(40, 8), bit(1) }
@@ -987,8 +987,8 @@ fn frame_header_core_single_picture_bridge_reads_prefix_then_bridge_return() {
 #[test]
 fn frame_header_core_single_picture_bridge_reads_scc_and_intrabc_conditionals() {
     let mut seq = single_pic_seq();
-    seq.inter.as_mut().unwrap().enable_short_refresh_frame_flags = true;
-    let scc = seq.screen_content.as_mut().unwrap();
+    seq.inter.enable_short_refresh_frame_flags = true;
+    let scc = &mut seq.screen_content;
     (scc.seq_force_screen_content_tools, scc.seq_force_integer_mv) = (2, 2);
     let d = bits_bytes(
         |b| tbits! { b; uvlc(0), f(5, 3), raw("11"), f(5, 3), f(63, 12), f(63, 12), raw("11110") },
@@ -1327,7 +1327,7 @@ fn frame_header_core_inter_implicit_map_stops_unmodeled() {
 #[test]
 fn frame_header_core_inter_explicit_map_reaches_shared_tail() {
     let mut seq = base_seq();
-    let ic = seq.inter.as_mut().unwrap();
+    let ic = &mut seq.inter;
     (ic.explicit_ref_frame_map, ic.enable_ref_frame_mvs) = (true, true);
     let d = bits_bytes(
         |b| tbits! { b; uvlc(0), uvlc(0), raw("1000"), f(7, 4), raw("00"), f(0, 8), bit(1), f(1, 3), f(2, 3), raw("000010") },
@@ -1372,13 +1372,13 @@ fn frame_header_core_inter_explicit_map_reaches_shared_tail() {
 }
 fn minimal_inter_seq_64() -> SequenceHeader {
     let mut seq = SequenceHeader::minimal_intra(64, 64).unwrap();
-    let ic = seq.inter.as_mut().unwrap();
+    let ic = &mut seq.inter;
     (
         ic.explicit_ref_frame_map,
         ic.enable_ref_frame_mvs,
         ic.enable_df_sub_pu,
     ) = (false, true, true);
-    let tile = seq.tile.as_mut().unwrap();
+    let tile = &mut seq.tile;
     (tile.seq_tile_info_present_flag, tile.allow_tile_info_change) = (true, Some(false));
     tile.params = Some(crate::tile::TileParams {
         tile_cols: 1,
@@ -1426,7 +1426,7 @@ fn wrapped_display_order_hint_drives_implicit_reference_ranking() {
 #[test]
 fn frame_header_core_tip_output_cases() {
     let mut seq = SequenceHeader::minimal_intra(64, 64).unwrap();
-    let ic = seq.inter.as_mut().unwrap();
+    let ic = &mut seq.inter;
     (
         ic.explicit_ref_frame_map,
         ic.enable_ref_frame_mvs,
@@ -1487,7 +1487,7 @@ fn frame_header_core_tip_output_cases() {
         (i.stop, i.allow_df_sub_pu, i.tip_film_grain, n),
         (Some(InterStop::TipAsOutputReturn), None, None, 32)
     );
-    let ic2 = seq.inter.as_mut().unwrap();
+    let ic2 = &mut seq.inter;
     (ic2.enable_tip_explicit_qp, ic2.enable_df_sub_pu) = (false, false);
     seq.film_grain_params_present = Some(false);
     let (c, n) =
@@ -1566,7 +1566,7 @@ fn frame_header_core_inter_shared_tail_reads_inter_arms_with_asymmetric_values()
 #[test]
 fn frame_header_core_inter_missing_lr_reference_taps_is_a_coverage_stop() {
     let mut seq = minimal_inter_seq_64();
-    let flt = seq.filter.as_mut().unwrap();
+    let flt = &mut seq.filter;
     (
         flt.enable_restoration,
         flt.lr_pc_wiener_disabled,
@@ -1604,7 +1604,7 @@ fn frame_header_core_inter_missing_lr_reference_taps_is_a_coverage_stop() {
 #[test]
 fn frame_header_core_inter_shared_tail_segmentation_on_stops_unmodeled() {
     let mut seq = minimal_inter_seq_64();
-    seq.inter.as_mut().unwrap().explicit_ref_frame_map = true;
+    seq.inter.explicit_ref_frame_map = true;
     let d = bits_bytes(
         |b| tbits! { b; uvlc(0), uvlc(0), raw("110"), f(1, 4), raw("00"), f(0, 8), bit(1), f(1, 3), f(0, 3), raw("000010"), f(90, 8), bit(1), f(0, 8) },
     );
@@ -1682,7 +1682,7 @@ fn frame_header_core_inter_mfh_ccso_and_eof_cases() {
         (Some(InterStop::ReachedSharedTail), None, None, true)
     );
     let mut seq_ccso = minimal_inter_seq_64();
-    seq_ccso.filter.as_mut().unwrap().enable_ccso = true;
+    seq_ccso.filter.enable_ccso = true;
     let d = bits_bytes(|b| {
         minimal_inter_control_prefix(b);
         b.f(0, 16);
@@ -1710,7 +1710,7 @@ fn frame_header_core_inter_mfh_ccso_and_eof_cases() {
             && c.inter_tail.is_some()
     );
     let mut seq_exp = base_seq();
-    seq_exp.inter.as_mut().unwrap().explicit_ref_frame_map = true;
+    seq_exp.inter.explicit_ref_frame_map = true;
     let d = bits_bytes(
         |b| tbits! { b; uvlc(0), uvlc(0), raw("1000"), f(7, 4), raw("00"), f(0, 8), bit(1), f(2, 3) },
     );
@@ -1743,7 +1743,7 @@ fn frame_header_core_inter_mfh_ccso_and_eof_cases() {
 #[test]
 fn frame_header_core_ras_with_unknown_reference_state_stops_after_long_term_ids() {
     let mut seq = base_seq();
-    seq.inter.as_mut().unwrap().long_term_frame_id_bits = 4;
+    seq.inter.long_term_frame_id_bits = 4;
     let d = bits_bytes(
         |b| tbits! { b; uvlc(0), uvlc(0), bit(0), f(2, 3), f(5, 4), f(9, 4), raw("00"), f(3, 4) },
     );
@@ -1774,7 +1774,7 @@ fn frame_header_core_ras_with_unknown_reference_state_stops_after_long_term_ids(
 #[test]
 fn frame_header_core_eof_in_ref_long_term_id_loop() {
     let mut seq = base_seq();
-    seq.inter.as_mut().unwrap().long_term_frame_id_bits = 4;
+    seq.inter.long_term_frame_id_bits = 4;
     let d = bits_bytes(|b| tbits! { b; uvlc(0), uvlc(0), bit(0), f(7, 3) });
     assert!(matches!(
         parse_body(&d, ObuType::RasFrame, true, &seq),
@@ -1784,7 +1784,7 @@ fn frame_header_core_eof_in_ref_long_term_id_loop() {
 #[test]
 fn frame_header_core_long_term_id_and_olk_cases() {
     let mut seq = base_seq();
-    seq.inter.as_mut().unwrap().long_term_frame_id_bits = 4;
+    seq.inter.long_term_frame_id_bits = 4;
     let d = bits_bytes(|b| tbits! { b; uvlc(0), uvlc(0), bit(0), f(1, 3), f(15, 4) });
     assert!(
         parse_body(&d, ObuType::RasFrame, true, &seq)
@@ -1824,7 +1824,7 @@ fn frame_header_core_long_term_id_and_olk_cases() {
 #[test]
 fn display_order_hint_extends_past_the_coded_lsb_window() {
     let mut seq = base_seq();
-    seq.inter.as_mut().unwrap().order_hint_bits = 7;
+    seq.inter.order_hint_bits = 7;
     for (immediate, expected) in [(true, 136), (false, 8)] {
         let mut rs = ReferenceHeaderState::empty(1);
         let mut f = RefSlotFacts::minimal(64, 64, 118);

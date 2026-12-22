@@ -478,7 +478,7 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
 impl TileResolveState {
     inter_fns! {
         fn reset_for_tile(&mut self, sequence: &SequenceHeader, core: &FrameHeaderCore, tile_rows: Range<usize>, tile_cols: Range<usize>, sb_h4: usize) => {
-            if sequence.inter.as_ref().is_some_and(|i| i.enable_refmvbank) {
+            if sequence.inter.enable_refmvbank {
                 self.ref_mv_bank.get_or_insert_with(super::super::find_mv_stack::RefMvBank::new).reset();
             } else { self.ref_mv_bank = None; }
             self.warp_param_bank.reset();

@@ -493,7 +493,7 @@ inter_fns! {
         let bru_ref_hints = bru_inactive_frame(&core)
             .then(|| core.inter.as_ref().map(|inter| find_mv_stack::reference_order_hints(&inter.ref_frame_idx, &reference.header_state)))
             .flatten();
-        let partition = sequence.partition.ok_or(DecodeHeaderStateError::InvalidInterPartitionState)?;
+        let partition = sequence.partition;
         let frame_is_intra = core.frame_is_intra.ok_or(DecodeHeaderStateError::IncompleteInterFrame)?;
         let sb_h4 = block::frame_superblock_h4(partition.seq_sb_size(), frame_is_intra);
         let single_hint = [Some(reference_order_hint)];
@@ -528,8 +528,7 @@ inter_fns! {
         let current_base_q_idx = core.quantization_params.map_or(0, |q| q.base_q_idx);
         let current_order_hint = i32::try_from(core.display_order_hint().unwrap_or(0)).unwrap_or(i32::MAX);
         let Some(inter_ctrl) = core.inter.as_ref() else { return ResolvedCdfLoad::Default; };
-        let (enable_avg_cdf, avg_cdf_type) = sequence.transform_quant_entropy.as_ref()
-            .map_or((false, 1u8), |tq| (tq.enable_avg_cdf, tq.avg_cdf_type));
+        let (enable_avg_cdf, avg_cdf_type) = (sequence.transform_quant_entropy.enable_avg_cdf, sequence.transform_quant_entropy.avg_cdf_type);
         resolve_cdf_load(
             inter_ctrl.signal_primary_ref_frame, inter_ctrl.primary_ref_frame,
             inter_ctrl.disable_cross_frame_cdf_init, &inter_ctrl.ref_frame_idx,
@@ -593,7 +592,7 @@ inter_fns! {
     };
     pub(crate) fn reused_ccso_grids(core: &FrameHeaderCore, sequence: &SequenceHeader, reference: &ReferenceMetadata) -> [Option<CcsoGridHandle>; 3] => {
         let mut ccso_grids = [None, None, None];
-        if sequence.filter.as_ref().is_some_and(|f| f.enable_ccso)
+        if sequence.filter.enable_ccso
             && core.ccso_params.as_ref().and_then(|c| c.ccso_frame_flag) == Some(true)
             && let (Some(inter), Some(ccso)) = (core.inter.as_ref(), core.ccso_params.as_ref())
         {
@@ -856,20 +855,20 @@ inter_fns! {
             if envelope.header.obu_type.is_tip_frame() {
                 resolve_tip_output_core(&mut core, sequence, reference, envelope.offset, frame_index)?;
             } else {
-                validate_and_resolve_inter_frame_core(&mut core, sequence, reference, envelope.offset, frame_index)?;
+                validate_and_resolve_inter_frame_core(&mut core, reference, envelope.offset, frame_index)?;
             }
         }
         Ok(core)
     };
     fn validate_and_resolve_inter_frame_core(
-        core: &mut FrameHeaderCore, sequence: &SequenceHeader, reference: &ReferenceMetadata,
+        core: &mut FrameHeaderCore, reference: &ReferenceMetadata,
         offset: ByteOffset, frame_index: Option<usize>,
     ) -> Result<()> => {
         validate_inter_frame_parse(core, offset, frame_index)?;
         if core.status == FrameHeaderParseStatus::IntraHeaderComplete { return Ok(()); }
         validate_ras_reference_ids(core, reference, offset, frame_index)?;
         resolve_ccso_reference_reuse(core, reference, offset, frame_index)?;
-        validate_inter_frame_core(core, sequence)?;
+        validate_inter_frame_core(core)?;
         if bru_inactive_frame(core) { validate_bru_inactive_reference(core, reference, offset, frame_index)?; }
         if core.inter.as_ref().is_some_and(|i| matches!(i.tip_frame_mode, Some(TipFrameMode::AsRef | TipFrameMode::AsOutput))) {
             required_tip_reference_pair(core, reference, offset, frame_index)?;
@@ -936,7 +935,7 @@ inter_fns! {
         offset: ByteOffset, frame_index: Option<usize>,
     ) -> Result<()> => {
         let pair = required_tip_reference_pair(core, reference, offset, frame_index)?;
-        if core.quantization_params.is_some() || sequence.inter.as_ref().is_some_and(|i| i.enable_tip_explicit_qp) {
+        if core.quantization_params.is_some() || sequence.inter.enable_tip_explicit_qp {
             return Ok(());
         }
         let inter = core.inter.as_ref().ok_or(DecodeHeaderStateError::MissingInterControlRegion)?;
@@ -1042,7 +1041,7 @@ inter_fns! {
             _ => Ok(()),
         }
     };
-    fn validate_inter_frame_core(core: &FrameHeaderCore, sequence: &SequenceHeader) -> Result<()> => {
+    fn validate_inter_frame_core(core: &FrameHeaderCore) -> Result<()> => {
         if core.obu_type == ObuType::BridgeFrame { return validate_bridge_frame_core(core); }
         if bru_inactive_frame(core) {
             if core.status != FrameHeaderParseStatus::InterHeaderComplete || core.order_hint.is_none()
@@ -1061,7 +1060,7 @@ inter_fns! {
         if frame_size.width == 0 || frame_size.height == 0 { return Err(DecodeHeaderStateError::ZeroFrameSize.into()); }
         if core.quantization_params.is_none() || core.segmentation_params.is_none() || core.setup_qm_params.is_none()
             || core.delta_q_params.is_none() || core.lossless_info.is_none() || inter.opfl_refine_type.is_none()
-            || sequence.inter.is_none() || core.deblocking_filter_params.is_none() || core.gdf_params.is_none()
+            || core.deblocking_filter_params.is_none() || core.gdf_params.is_none()
             || core.cdef_params.is_none() || core.lr_params.is_none() || core.ccso_params.is_none()
         {
             return Err(DecodeHeaderStateError::IncompleteInterFrameTools.into());
@@ -1130,15 +1129,14 @@ inter_fns! {
         if !ok { return Err(DecodeHeaderStateError::InvalidInterReferenceMap.into()); }
         Ok(())
     };
-    pub fn effective_quantizer_deltas(sequence: &SequenceHeader, q: &QuantizationParams) -> Option<QuantizerDeltas> => {
-        sequence.transform_quant_entropy.as_ref()?;
+    pub fn effective_quantizer_deltas(sequence: &SequenceHeader, q: &QuantizationParams) -> QuantizerDeltas => {
         let c = |d| if sequence.num_planes() != 1 { d } else { 0 };
         let (uv_dc, uv_ac) = (sequence.base_uv_dc_delta_q(), sequence.base_uv_ac_delta_q());
-        Some(QuantizerDeltas {
+        QuantizerDeltas {
             y_dc: q.delta_q_y_dc + sequence.base_y_dc_delta_q(),
             u_dc: c(q.delta_q_u_dc + uv_dc), v_dc: c(q.delta_q_v_dc + uv_dc),
             u_ac: c(q.delta_q_u_ac + uv_ac), v_ac: c(q.delta_q_v_ac + uv_ac),
-        })
+        }
     };
     fn unsupported_at(reason: &'static str, byte_offset: ByteOffset, message: &'static str, spec_section: &'static str) -> DecodeError =>
         crate::pipeline::unsupported_with_spec(reason, Some(byte_offset), message, spec_section);

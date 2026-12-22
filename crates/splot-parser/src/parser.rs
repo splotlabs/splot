@@ -671,9 +671,6 @@ impl Parser {
         let mut core = init_core_from_prefix(prefix, header.obu_type, first_picture_in_tu);
         let mut reader = BitReader::new(obu.payload, obu.payload_offset());
         let parsed = reader.skip_bits(prefix_bits).and_then(|()| {
-            if !sequence.is_core_ready() {
-                return Ok(());
-            }
             parse_core_body_observed(
                 &mut reader,
                 &mut core,

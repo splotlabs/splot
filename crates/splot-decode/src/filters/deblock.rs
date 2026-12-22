@@ -183,7 +183,7 @@ impl FrameDeblock {
             let Some(filter) = core.deblocking_filter_params else { return Ok(None); };
             let Some(mut d) = Self::prepare_owned(
                 records, mi_rows, mi_cols, filter, core.tile_info.clone(),
-                sequence.filter.is_some_and(|f| f.disable_loopfilters_across_tiles),
+                sequence.filter.disable_loopfilters_across_tiles,
                 quant_deltas, chroma_subsampling(sequence.general.chroma_format_idc),
             ) else { return Ok(None); };
             if d.streamed && !d.facts_initialized { d.layout.init_facts(&mut d.facts)?; d.facts_initialized = true; }

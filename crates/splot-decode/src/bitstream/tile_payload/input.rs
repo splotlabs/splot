@@ -23,9 +23,7 @@ use super::{
     TilePayloadBoundaryError, TilePayloadBoundaryInput, TilePayloadScratch,
 };
 use crate::bitstream::byte_stream::SourceBytes;
-use crate::{
-    DecodeLimitError, DecodeLimitName, DecodeLimitOp, DecodeLimits, DecodePlannedObu,
-};
+use crate::{DecodeLimitError, DecodeLimitName, DecodeLimitOp, DecodeLimits, DecodePlannedObu};
 
 type Res<T> = Result<T, FrameCandidateTileBoundaryError>;
 use {

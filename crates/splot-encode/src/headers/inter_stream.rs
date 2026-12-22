@@ -293,7 +293,7 @@ pub fn build_inter_frame_header(
             lr_luma_unit_size: params
                 .filters
                 .lr_luma_unit_size
-                .filter(|_| seq.filter.is_some_and(|f| !f.lr_pc_wiener_disabled)), // bankless: PC-Wiener
+                .filter(|_| !seq.filter.lr_pc_wiener_disabled), // bankless: PC-Wiener
             lr_luma_wiener_ns: None,
             lr_chroma_wiener_ns: [None; 2],
             ccso: params.filters.ccso.map(|plane| CcsoPlaneParams {
@@ -1287,9 +1287,7 @@ pub fn build_tip_output_frame_header(
     params: &InterFrameParams,
     ref_frame_idx: &[u32],
 ) -> Result<EncodedFrameHeader, EncoderHeaderError> {
-    let Some(inter) = seq.inter.as_ref() else {
-        return Err(EncoderHeaderError::Incomplete);
-    };
+    let inter = &seq.inter;
     let num_total_refs = ref_frame_idx.len();
     if seq.general.single_picture_header_flag {
         return Err(EncoderHeaderError::SinglePictureView);
@@ -1369,11 +1367,7 @@ pub fn build_tip_output_frame_header(
     }
     if inter.enable_tip_explicit_qp {
         let plane = plane_quantization(seq, params.base_q_idx, params.tx);
-        let equal_ac_dc_q = seq
-            .transform_quant_entropy
-            .as_ref()
-            .ok_or(EncoderHeaderError::Incomplete)?
-            .equal_ac_dc_q;
+        let equal_ac_dc_q = seq.transform_quant_entropy.equal_ac_dc_q;
         let dc = |ac| if equal_ac_dc_q { ac } else { 0 };
         let quant = QuantizationParams {
             delta_q_y_dc: 0,
@@ -2222,17 +2216,23 @@ fn write_implicit_output(
     Ok(())
 }
 
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "every caller propagates a header error"
+)]
 fn seq_inter(
     seq: &SequenceHeader,
 ) -> Result<&splot_core::headers::sequence::SequenceInterConfig, EncoderHeaderError> {
-    seq.inter.as_ref().ok_or(EncoderHeaderError::Incomplete)
+    Ok(&seq.inter)
 }
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "every caller propagates a header error"
+)]
 fn seq_sc(
     seq: &SequenceHeader,
 ) -> Result<&splot_core::headers::sequence::SequenceSccConfig, EncoderHeaderError> {
-    seq.screen_content
-        .as_ref()
-        .ok_or(EncoderHeaderError::Incomplete)
+    Ok(&seq.screen_content)
 }
 
 fn unsupported(what: &'static str) -> EncoderHeaderError {

@@ -146,7 +146,7 @@ fn derived_boundary_single_multi_ivf_and_parser_facts() {
     .unwrap();
     eqs! { (ip.work_units()[0].tile_byte_span(), ip.resolved_tile_bytes(&ip.work_units()[0])) => (ByteSpan::new(ByteOffset::new(47), 2), Some(&[0x80, 0][..])); }
     let (fx_b, fx_e, seq, core) = parsed_fixture();
-    let tq = seq.transform_quant_entropy.as_ref().unwrap();
+    let tq = &seq.transform_quant_entropy;
     let fc = FrameCandidateTileFacts::from_frame_core(&core, tq, TileFactsKind::Intra).unwrap();
     let fp = derive(fx_b, fx_e, pos, fc, DecodeLimits::unlimited()).unwrap();
     let cf = fp.work_units()[0].coeff_frame_facts();
@@ -175,7 +175,7 @@ fn derived_boundary_rejections_limits_and_bru_gating() {
         matches!(derive(&bytes, aenv(&forged), pos, base_f, u()), Err(E::Malformed(M::CandidateEnvelopeMismatch { field: EnvelopeField::PayloadSource })));
     }
     let (_, _, seq, mut core) = parsed_fixture();
-    let tq = seq.transform_quant_entropy.unwrap();
+    let tq = seq.transform_quant_entropy;
     let mut r0 = BitReader::new(&[0xA0], ByteOffset::new(0));
     let act = parse_frame_header_core(&mut r0, &fh_inp(true, None)).unwrap();
     ok! { matches!(FrameCandidateTileFacts::from_frame_core(&act, &tq, TileFactsKind::Intra), Err(E::Unsupported { reason: U::IncompleteFrameHeader })); }

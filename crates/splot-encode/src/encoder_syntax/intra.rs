@@ -201,14 +201,10 @@ impl IntraTools {
             (None, Some(tail)) => Some((tail.tx_mode, tail.reduced_tx_set)),
             (None, None) => None,
         };
-        let (Some(intra), Some(tq), Some((tx_mode, reduced_tx_set)), true) = (
-            seq.intra,
-            seq.transform_quant_entropy,
-            tail,
-            seq.partition.is_some(),
-        ) else {
+        let Some((tx_mode, reduced_tx_set)) = tail else {
             return Err(EncoderSyntaxError::Unsupported("incomplete header"));
         };
+        let (intra, tq) = (&seq.intra, &seq.transform_quant_entropy);
         let lossless = core.lossless_info.as_ref();
         let coded_lossless = lossless.is_some_and(|info| info.coded_lossless);
         let refused = [
@@ -262,7 +258,7 @@ impl IntraTools {
             deltas: core
                 .quantization_params
                 .as_ref()
-                .and_then(|quant| {
+                .map(|quant| {
                     splot_decode::codec_shared::prediction::inter::effective_quantizer_deltas(
                         seq, quant,
                     )

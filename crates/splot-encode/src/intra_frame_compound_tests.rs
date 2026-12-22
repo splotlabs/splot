@@ -34,7 +34,7 @@ fn compound_type_streams_decode_on_any_thread_count() {
         super::carry::planned_stream_of(&config, coder, panning_frame, 200)
     };
     let (one, expected, cores, coder) = stream(1);
-    let inter = coder.sequence.inter.unwrap();
+    let inter = coder.sequence.inter;
     assert!(inter.enable_masked_compound && inter.enable_cwp && inter.enable_imp_msk_bld);
     assert!(cores.iter().any(|core| {
         core.inter_tail
@@ -61,10 +61,10 @@ fn compound_type_streams_decode_on_any_thread_count() {
 fn compound_types_off_disable_the_sequence_tools() {
     let config = config(72, 40, BitDepth::Eight, 6, 110);
     let coder = IntraFrameCoder::with_preset(&config, with_compound(0, false)).unwrap();
-    let inter = coder.sequence.inter.unwrap();
+    let inter = coder.sequence.inter;
     assert!(!inter.enable_masked_compound && !inter.enable_cwp && !inter.enable_imp_msk_bld);
     let coder = IntraFrameCoder::with_preset(&config, with_compound(1, false)).unwrap();
-    let inter = coder.sequence.inter.unwrap();
+    let inter = coder.sequence.inter;
     assert!(inter.enable_masked_compound && !inter.enable_cwp);
 }
 
@@ -242,7 +242,7 @@ fn interintra_streams_decode_on_any_thread_count() {
     crate::tile_writer::CODED_TYPES.set([0; 7]);
     crate::tile_writer::CODED_WEDGE_INTERINTRA.set(0);
     let (one, expected, cores, coder) = stream(1);
-    assert!(coder.sequence.inter.unwrap().seq_enabled_motion_modes[1]);
+    assert!(coder.sequence.inter.seq_enabled_motion_modes[1]);
     let interintra = crate::tile_writer::CODED_TYPES.get()[4];
     let wedges = crate::tile_writer::CODED_WEDGE_INTERINTRA.get();
     assert!(wedges > 0 && interintra > wedges, "{interintra} {wedges}");
@@ -357,7 +357,7 @@ fn bawp_stream(
     };
     config.threads = splot_parallel::ThreadCount::from(threads);
     let coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
-    assert!(coder.sequence.inter.unwrap().enable_bawp);
+    assert!(coder.sequence.inter.enable_bawp);
     crate::tile_writer::CODED_TYPES.set([0; 7]);
     let (units, expected, cores, _) =
         super::carry::planned_stream_frames(&config, coder, noisy_panning_frame, 200, 9);

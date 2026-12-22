@@ -62,9 +62,9 @@ fn bru_sequence(width: u32, height: u32, bru: bool, film_grain: bool) -> Sequenc
 #[test]
 fn sequence_header_enable_bru_round_trips() {
     let off = bru_sequence(128, 128, false, false);
-    assert!(!off.inter.as_ref().unwrap().enable_bru);
+    assert!(!off.inter.enable_bru);
     let on = bru_sequence(128, 128, true, false);
-    assert!(on.inter.as_ref().unwrap().enable_bru);
+    assert!(on.inter.enable_bru);
 }
 
 #[test]

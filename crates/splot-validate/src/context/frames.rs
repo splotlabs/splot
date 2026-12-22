@@ -195,7 +195,7 @@ fn frame_core_checks(
     rep: &mut Rep,
 ) -> (Option<u8>, u16) {
     let (off, ty) = (obu.offset, obu.header.obu_type);
-    check_err!(ty == ObuType::RasFrame && seq.inter.as_ref().is_some_and(|i| i.long_term_frame_id_bits == 0) => rep, off, "frame-header/ras-requires-long-term-frame-id-bits", "6.4.6"; "OBU_RAS_FRAME is present, but the active sequence header has long_term_frame_id_bits == 0");
+    check_err!(ty == ObuType::RasFrame && seq.inter.long_term_frame_id_bits == 0 => rep, off, "frame-header/ras-requires-long-term-frame-id-bits", "6.4.6"; "OBU_RAS_FRAME is present, but the active sequence header has long_term_frame_id_bits == 0");
     if matches!(ty, ObuType::Switch | ObuType::RasFrame) {
         let cur = obu.header.embedded_layer_id;
         for raw in 0..MAX_NUM_MLAYERS {
@@ -237,15 +237,14 @@ fn frame_core_checks(
     {
         emit_err!(rep, off, "frame-header/sef-trailing-bits-invalid", "6.2.3"; "the show-existing-frame OBU payload's §5.2.3 trailing_bits() is malformed: {msg}");
     }
-    if let (Some(idx), Some(si)) = (c.bridge_frame_ref_idx, seq.inter.as_ref()) {
-        check_err!(idx >= u32::from(si.num_ref_frames) => rep, off, "frame-header/bridge-ref-index-out-of-range", "6.17.2"; "bridge_frame_ref_idx {idx} must be less than NumRefFrames {}", si.num_ref_frames);
+    let num_ref_frames = seq.inter.num_ref_frames;
+    if let Some(idx) = c.bridge_frame_ref_idx {
+        check_err!(idx >= u32::from(num_ref_frames) => rep, off, "frame-header/bridge-ref-index-out-of-range", "6.17.2"; "bridge_frame_ref_idx {idx} must be less than NumRefFrames {num_ref_frames}");
     }
     if let Some(inter) = c.inter.as_ref() {
         if let Some(ntr) = inter.num_total_refs {
-            if let Some(si) = seq.inter.as_ref() {
-                let act = 7u32.min(u32::from(si.num_ref_frames));
-                check_err!(ntr > act => rep, off, "frame-header/num-total-refs-out-of-range", "6.17.2"; "num_total_refs {ntr} must be <= ActiveNumRefFrames {act} = Min(7, NumRefFrames {})", si.num_ref_frames);
-            }
+            let act = 7u32.min(u32::from(num_ref_frames));
+            check_err!(ntr > act => rep, off, "frame-header/num-total-refs-out-of-range", "6.17.2"; "num_total_refs {ntr} must be <= ActiveNumRefFrames {act} = Min(7, NumRefFrames {num_ref_frames})");
             if inter.signal_primary_ref_frame == Some(true)
                 && let Some(prf) = inter.primary_ref_frame
             {
@@ -299,10 +298,9 @@ fn frame_core_checks(
         .as_ref()
         .or_else(|| c.intra_tail.as_ref().map(|t| &t.film_grain))
         .and_then(|fg| frame_fg_ref_checks(*fg, &st.fg_avail, seq, obu, rep));
-    if let (Some(nref), Some(rf)) = (
-        seq.inter.as_ref().map(|i| u32::from(i.num_ref_frames)),
-        c.refresh_frame_flags,
-    ) && let Some(all_p1) = 1u32.checked_shl(nref)
+    let nref = u32::from(num_ref_frames);
+    if let Some(rf) = c.refresh_frame_flags
+        && let Some(all_p1) = 1u32.checked_shl(nref)
     {
         check_err!(rf >= all_p1 => rep, off, "frame-header/frame-to-refresh-out-of-range", "6.17.2"; "refresh_frame_flags {rf:#x} sets a reference slot at or beyond NumRefFrames {nref} (frame_to_refresh must be less than NumRefFrames)");
         check_err!(c.frame_type == Some(FrameType::IntraOnly) && nref > 1 && rf == all_p1 - 1 => rep, off, "frame-header/intra-only-refresh-all-slots", "6.17.2"; "an INTRA_ONLY_FRAME with NumRefFrames {nref} must not set refresh_frame_flags to all slots");

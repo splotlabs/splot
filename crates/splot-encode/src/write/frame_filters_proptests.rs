@@ -80,7 +80,7 @@ proptest! {
     ) {
         let mut seq = base_seq();
         seq.general.single_picture_header_flag = single_picture_header_flag;
-        let f = seq.filter.as_mut().unwrap();
+        let f = &mut seq.filter;
         f.enable_cdef = true; f.enable_gdf = enable_gdf; f.gdf_unit_matches_sb_size = gdf_unit_matches_sb_size; f.disable_loopfilters_across_tiles = disable_loopfilters_across_tiles;
         let geometry = GdfGeometry { sb_size, mi_cols, mi_rows, tile_cols, tile_rows, mi_col_starts: &col_starts, mi_row_starts: &row_starts };
         let packed = pack(&bits);
@@ -101,7 +101,7 @@ proptest! {
     ) {
         let mut seq = base_seq();
         seq.general.single_picture_header_flag = single_picture_header_flag;
-        let f = seq.filter.as_mut().unwrap();
+        let f = &mut seq.filter;
         f.enable_cdef = true; f.enable_gdf = enable_gdf; f.gdf_unit_matches_sb_size = gdf_unit_matches_sb_size; f.disable_loopfilters_across_tiles = disable_loopfilters_across_tiles;
         let geometry = GdfGeometry { sb_size, mi_cols, mi_rows, tile_cols, tile_rows, mi_col_starts: &[0], mi_row_starts: &[0] };
         let params = GdfParams { gdf_frame_enable, gdf_per_block, gdf_pic_qc_idx, gdf_pic_scale_idx };
@@ -119,7 +119,7 @@ proptest! {
         let mut seq = base_seq();
         seq.general.single_picture_header_flag = single_picture_header_flag;
         seq.general.chroma_format_idc = if mono { ChromaFormatIdc::Monochrome } else { ChromaFormatIdc::Yuv420 };
-        let f = seq.filter.as_mut().unwrap();
+        let f = &mut seq.filter;
         f.enable_cdef = enable_cdef; f.cdef_on_skip_txfm = cdef_on_skip_txfm;
         let packed = pack(&bits);
         if let Ok(params) = parse_cdef_params(&mut reader_at_zero(&packed), coded_lossless, &seq) {
@@ -139,7 +139,7 @@ proptest! {
         let mut seq = base_seq();
         seq.general.single_picture_header_flag = single_picture_header_flag;
         seq.general.chroma_format_idc = if mono { ChromaFormatIdc::Monochrome } else { ChromaFormatIdc::Yuv420 };
-        let f = seq.filter.as_mut().unwrap();
+        let f = &mut seq.filter;
         f.enable_cdef = enable_cdef; f.cdef_on_skip_txfm = cdef_on_skip_txfm;
         let sets: Vec<_> = sets.into_iter().map(|(y_pri_strength, y_sec_strength, uv_pri_strength, uv_sec_strength)| CdefStrengthSet { y_pri_strength, y_sec_strength, uv_pri_strength, uv_sec_strength }).collect();
         let strengths = CdefStrengthSets::from_slice(&sets[..sets.len().min(MAX_CDEF_STRENGTH_SETS)]).unwrap();

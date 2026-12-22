@@ -25,14 +25,7 @@ const GLOBAL_AFFINE_FIXTURE: &[u8] = include_bytes!(
 fn same_ref_global_global_fixture_decodes_bit_exact() {
     let (sequence, core, _) = parse_inter_core_for_validation(SAME_REF_GLOBAL_GLOBAL_FIXTURE)
         .expect("same-reference GLOBAL_GLOBALMV fixture inter header parses");
-    assert_eq!(
-        sequence
-            .inter
-            .as_ref()
-            .expect("fixture has inter sequence configuration")
-            .num_same_ref_compound,
-        2
-    );
+    assert_eq!(sequence.inter.num_same_ref_compound, 2);
     assert!(
         core.inter_tail
             .as_ref()

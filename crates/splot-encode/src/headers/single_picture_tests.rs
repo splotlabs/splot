@@ -51,15 +51,12 @@ fn single_picture_header_parses_with_its_inferred_values() {
     let general = &seq.general;
     assert!(general.single_picture_header_flag && general.still_picture);
     assert!(general.monotonic_output_order_flag && general.max_tlayer_id.get() == 0);
-    let inter = seq.inter.unwrap();
+    let inter = seq.inter;
     assert_eq!((inter.order_hint_bits, inter.num_ref_frames), (0, 2));
     assert_eq!(inter.long_term_frame_id_bits, 0);
     assert!(!inter.enable_ref_frame_mvs && inter.enable_bawp);
-    assert_eq!(
-        seq.screen_content.unwrap().seq_force_screen_content_tools,
-        2
-    );
-    let tq = seq.transform_quant_entropy.unwrap();
+    assert_eq!(seq.screen_content.seq_force_screen_content_tools, 2);
+    let tq = seq.transform_quant_entropy;
     assert!(tq.enable_tcq && !tq.choose_tcq_per_frame);
     assert!(tq.enable_avg_cdf && tq.avg_cdf_type == 1);
 

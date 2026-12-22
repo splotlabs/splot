@@ -77,7 +77,7 @@ fn check_syntax(obu: &ObuEnvelope<'_>, syntax: &ParsedObu, report: &mut Validati
     use ParsedObu as S;
     match syntax {
         S::SequenceHeader(h) => {
-            if let Some(p) = h.tile.as_ref().and_then(|t| t.params.as_ref()) {
+            if let Some(p) = h.tile.params.as_ref() {
                 sequence::check_tile_params(p, obu, report);
             }
         }

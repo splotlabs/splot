@@ -11,9 +11,7 @@ use splot_core::ivf::{IvfError, IvfHeader};
 use splot_core::span::ByteOffset;
 use splot_core::stream_reader::{ReaderError, TemporalUnitReader};
 
-use crate::bitstream::stream_plan::{
-    DecodeIvfFrameContext, check_ivf_codec, issue_from_ivf_error,
-};
+use crate::bitstream::stream_plan::{DecodeIvfFrameContext, check_ivf_codec, issue_from_ivf_error};
 use crate::error::{DecodeError, Result};
 use crate::{DecodeLimitName, DecodeLimits};
 

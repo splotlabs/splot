@@ -120,7 +120,6 @@ impl GeneralIntraChromaToolConfig {
         #[must_use] pub(crate) const fn with_enable_mrls(self, v: bool) -> Self => Self { enable_mrls: v, ..self };
         #[must_use] pub(crate) const fn with_enable_dip(self, v: bool) -> Self => Self { enable_dip: v, ..self };
         #[must_use] pub(crate) const fn with_allow_screen_content_tools(self, v: bool) -> Self => Self { allow_screen_content_tools: v, ..self };
-        #[must_use] pub(crate) const fn disabled() -> Self => Self::new(false, false);
     }
     pub_getters! { "Sets lossless flag." #[must_use] const fn with_lossless(self, lossless: bool) -> Self => Self { lossless, ..self }; }
 }

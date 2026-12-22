@@ -264,7 +264,7 @@ fn warp_streams_decode_to_the_encoder_recon() {
         let mut config = config(72, 56, bit_depth, 6, 180);
         config.chroma = chroma;
         let stream = warp_stream(&config, with_warp(|_| {}));
-        let filter = stream.coder.sequence.filter.unwrap();
+        let filter = stream.coder.sequence.filter;
         assert!(filter.enable_cdef && filter.enable_restoration && filter.enable_ccso);
         assert!(filter.enable_gdf, "{chroma:?}");
         assert!(

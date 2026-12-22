@@ -149,7 +149,7 @@ helpers! {
         let rate = pl::PipelineFrameRate::from_ivf_header(parsed.header.unwrap());
         let key_frame = pl::decode_key_frame(bytes, options, key_cand, key_env, &sequence, rate, None)?;
         let key_core = pl::parse_frame_core(key_env, &sequence)?;
-        let nrefs = usize::from(sequence.inter.as_ref().unwrap().num_ref_frames);
+        let nrefs = usize::from(sequence.inter.num_ref_frames);
         let mut ref_buf = crate::reference::buffer::RuntimeReferenceBuffer::new(nrefs)?;
         let hdr = key_env.header;
         let upd = pl::frame_ref_update_from_core(&key_core, key_env.offset, hdr.embedded_layer_id, hdr.temporal_layer_id)?;
@@ -168,7 +168,7 @@ helpers! {
         let (candidates, parsed) = (frame_candidates(bytes, &opts)?, parse_ivf_fixture(bytes, "inter"));
         let mut fx = parse_inter_fixture(bytes, &opts, &candidates, &parsed, &parsed.frames[0].obus)?;
         mutate(&mut fx.core);
-        super::validate_inter_frame_core(&fx.core, &fx.sequence)?;
+        super::validate_inter_frame_core(&fx.core)?;
         let mut products = super::FrameProductWriters::fresh().unwrap();
         let walk = crate::test_support::with_auto_backend!(backend => {
             super::walk_frame(
@@ -457,17 +457,17 @@ test_fns! {
         let (mut seq, key_core) = fixture_sequence_and_key_core(TWO_FRAME_RESIDUAL_FIXTURE);
         let mut q = key_core.quantization_params.unwrap();
         let deltas = |s: &SequenceHeader, q: &QuantizationParams| {
-            let d = super::effective_quantizer_deltas(s, q).unwrap();
+            let d = super::effective_quantizer_deltas(s, q);
             (d.y_dc, d.u_dc, d.v_dc, d.u_ac, d.v_ac)
         };
-        let tq = seq.transform_quant_entropy.as_mut().unwrap();
+        let tq = &mut seq.transform_quant_entropy;
         (tq.equal_ac_dc_q, tq.base_y_dc_delta_q, tq.base_uv_dc_delta_q, tq.base_uv_ac_delta_q) = (false, 23, 23, 23);
         (q.delta_q_y_dc, q.delta_q_u_dc, q.delta_q_u_ac, q.delta_q_v_dc, q.delta_q_v_ac) = (0, 0, 0, 0, 0);
         assert_eq!(deltas(&seq, &q), (0, 0, 0, 0, 0));
         q.delta_q_y_dc = 1;
         assert_eq!(deltas(&seq, &q).0, 1);
         q.delta_q_y_dc = 0;
-        seq.transform_quant_entropy.as_mut().unwrap().base_uv_ac_delta_q = 24;
+        seq.transform_quant_entropy.base_uv_ac_delta_q = 24;
         let d1 = deltas(&seq, &q);
         assert_eq!((d1.3, d1.4), (1, 1));
         (q.delta_q_u_ac, q.delta_q_v_ac) = (-1, -1);
@@ -475,9 +475,6 @@ test_fns! {
         seq.general.chroma_format_idc = ChromaFormatIdc::Monochrome;
         (q.delta_q_u_dc, q.delta_q_v_dc, q.delta_q_u_ac, q.delta_q_v_ac) = (5, -7, 11, -13);
         assert_eq!(deltas(&seq, &q), (0, 0, 0, 0, 0));
-        seq.transform_quant_entropy = None;
-        let err = super::frame_walk::required_inter_quantizer_deltas(&seq, &q).unwrap_err();
-        assert!(matches!(err, DecodeError::HeaderState { source: DecodeHeaderStateError::MissingSequenceTransformQuantEntropy }));
     }
     fn ten_bit_and_avm_bit_exact_inter_fixtures() {
         let cases: &[(&[u8], &[&str])] = &[
@@ -554,21 +551,21 @@ test_fns! {
         assert_eq!(ws10.rect_rows(PlaneId::Y, rect16).unwrap().next().unwrap(), [81, 80, 78, 77, 75, 75, 75, 76, 78, 80, 81, 81, 79, 76, 74, 72]);
 
         let (mut seq, mut core, off) = parse_inter_core_for_validation(TWO_FRAME_INTER_FIXTURE).unwrap();
-        seq.inter.as_mut().unwrap().enable_tip = true;
+        seq.inter.enable_tip = true;
         core.inter.as_mut().unwrap().tip_frame_mode = Some(TipFrameMode::AsRef);
         core.quantization_params.as_mut().unwrap().base_q_idx = 0;
         let ll = core.lossless_info.as_mut().unwrap();
         ll.lossless_array.fill(true);
         (ll.coded_lossless, ll.has_lossless_segment, ll.allow_tcq, ll.allow_parity_hiding) = (true, true, false, false);
-        super::validate_inter_frame_core(&core, &seq).unwrap();
+        super::validate_inter_frame_core(&core).unwrap();
         let gdf = core.gdf_params.as_mut().unwrap();
         (gdf.gdf_frame_enable, gdf.gdf_per_block, gdf.gdf_pic_qc_idx, gdf.gdf_pic_scale_idx) = (true, Some(false), Some(0), Some(0));
-        super::validate_inter_frame_core(&core, &seq).unwrap();
+        super::validate_inter_frame_core(&core).unwrap();
         let dq = core.delta_q_params.as_mut().unwrap();
         (dq.delta_q_present, dq.delta_q_res) = (true, 2);
-        super::validate_inter_frame_core(&core, &seq).unwrap();
+        super::validate_inter_frame_core(&core).unwrap();
         core.delta_q_params = None;
-        let err = super::validate_inter_frame_core(&core, &seq).unwrap_err();
+        let err = super::validate_inter_frame_core(&core).unwrap_err();
         assert!(matches!(err, DecodeError::HeaderState { source: DecodeHeaderStateError::IncompleteInterFrameTools }));
 
         for (w, h, ok) in [(1, 1, false), (1, 2, false), (2, 1, false), (1, 4, true), (4, 1, true), (2, 2, true), (16, 16, true)] {
@@ -585,7 +582,7 @@ test_fns! {
             tc.obu_type = ty;
             super::validate_tip_output_frame_core(&tc).unwrap();
         }
-        seq.inter.as_mut().unwrap().enable_tip_explicit_qp = false;
+        seq.inter.enable_tip_explicit_qp = false;
         (tc.order_hint_lsb, tc.order_hint, tc.quantization_params) = (Some(10), Some(10), None);
         tc.inter.as_mut().unwrap().ref_frame_idx = [0, 1, 2, 3].into_iter().collect();
         let mut r_tip = super::InterReferenceState::<u8>::empty().unwrap();

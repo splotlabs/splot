@@ -169,9 +169,8 @@ pub(crate) fn minimal_intra_sequence_and_core() -> (
         ByteOffset::new(0),
     ))
     .unwrap();
-    if let Some(p) = seq.partition.as_mut() {
-        (p.use_128x128_superblock, p.use_256x256_superblock) = (false, false);
-    }
+    let p = &mut seq.partition;
+    (p.use_128x128_superblock, p.use_256x256_superblock) = (false, false);
     let mut reader = BitReader::new(find(ObuType::ClosedLoopKey), ByteOffset::new(0));
     assert!(reader.read_flag().unwrap());
     let inp = FrameHeaderParseInput {

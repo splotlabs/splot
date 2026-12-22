@@ -253,7 +253,7 @@ fn reject_inferred_immediate_output_disagrees() {
 #[test]
 fn reject_refresh_flags_arm_cannot_represent() {
     let mut seq = base_seq();
-    seq.inter.as_mut().unwrap().enable_short_refresh_frame_flags = true;
+    seq.inter.enable_short_refresh_frame_flags = true;
     seq.general.max_mlayer_id = splot_core::types::EmbeddedLayerId::from_bits(1); // CLK no longer takes the inferred all-frames arm
     let mut bits = Bits::default();
     crate::write::test_bits::tbits! { bits; uvlc(0), uvlc(0) }

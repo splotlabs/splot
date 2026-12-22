@@ -47,7 +47,7 @@ fn sequence_flag(units: &[u8]) -> bool {
         .unwrap()
         .payload;
     let seq = parse_sequence_header(&mut BitReader::new(payload, ByteOffset::new(0))).unwrap();
-    seq.filter.unwrap().disable_loopfilters_across_tiles
+    seq.filter.disable_loopfilters_across_tiles
 }
 
 /// 2x2-tile streams whose filters stay inside their tile decode to the

@@ -216,11 +216,11 @@ pub_structs! {
     #[derive(Debug, Clone, PartialEq, Eq)]
     #[non_exhaustive]
     pub struct SequenceHeader {
-        pub general: SequenceHeaderGeneral, pub partition: Option<SequencePartitionConfig>,
-        pub segment: Option<SequenceSegmentConfig>, pub intra: Option<SequenceIntraConfig>,
-        pub inter: Option<SequenceInterConfig>, pub screen_content: Option<SequenceSccConfig>,
-        pub transform_quant_entropy: Option<SequenceTqEntropyConfig>,
-        pub filter: Option<SequenceFilterConfig>, pub tile: Option<SequenceTileConfig>,
+        pub general: SequenceHeaderGeneral, pub partition: SequencePartitionConfig,
+        pub segment: SequenceSegmentConfig, pub intra: SequenceIntraConfig,
+        pub inter: SequenceInterConfig, pub screen_content: SequenceSccConfig,
+        pub transform_quant_entropy: SequenceTqEntropyConfig,
+        pub filter: SequenceFilterConfig, pub tile: SequenceTileConfig,
         pub film_grain_params_present: Option<bool>, pub unimplemented_at: Option<&'static str>,
     }
     /// `timing_info()` (AV2 § 5.4.12 / § 6.4.12).
@@ -439,17 +439,6 @@ impl SequenceHeader {
     pub const fn is_fully_parsed(&self) -> bool {
         self.unimplemented_at.is_none()
     }
-    /// Returns `true` if all child configs required by frame-header core are present.
-    #[inline]
-    pub const fn is_core_ready(&self) -> bool {
-        self.partition.is_some()
-            && self.segment.is_some()
-            && self.inter.is_some()
-            && self.screen_content.is_some()
-            && self.transform_quant_entropy.is_some()
-            && self.filter.is_some()
-            && self.tile.is_some()
-    }
     /// Sample bit depth derived from `bit_depth_idc` (AV2 Table 6.3).
     #[inline]
     pub const fn bit_depth(&self) -> u8 {
@@ -474,13 +463,12 @@ impl SequenceHeader {
         if chroma && self.general.chroma_format_idc.is_monochrome() {
             return 0;
         }
-        self.transform_quant_entropy.as_ref().map_or(0, |tq| {
-            if !chroma && tq.equal_ac_dc_q {
-                0
-            } else {
-                DELTA_DCQUANT_MIN + i32::from(pick(tq))
-            }
-        })
+        let tq = &self.transform_quant_entropy;
+        if !chroma && tq.equal_ac_dc_q {
+            0
+        } else {
+            DELTA_DCQUANT_MIN + i32::from(pick(tq))
+        }
     }
     /// Derived `BaseYDcDeltaQ` (AV2 § 5.4.8).
     #[inline]
@@ -500,11 +488,7 @@ impl SequenceHeader {
     /// Derives frame `SbSize` (AV2 § 5.18.2).
     #[inline]
     pub fn frame_sb_size(&self, frame_is_intra: bool) -> SuperblockSize {
-        self.partition
-            .as_ref()
-            .map_or(SuperblockSize::Block64x64, |p| {
-                p.frame_sb_size(frame_is_intra)
-            })
+        self.partition.frame_sb_size(frame_is_intra)
     }
     /// Default frame dimensions `(max_frame_width, max_frame_height)`.
     #[inline]
@@ -557,33 +541,33 @@ impl SequenceHeader {
                     EmbeddedLayerId::BASE,
                 ),
             },
-            partition: Some(SequencePartitionConfig {
+            partition: SequencePartitionConfig {
                 use_128x128_superblock: true,
                 max_pb_aspect_ratio: 8,
                 ..SequencePartitionConfig::default()
-            }),
-            segment: Some(SequenceSegmentConfig {
+            },
+            segment: SequenceSegmentConfig {
                 max_segments: 8,
                 ..SequenceSegmentConfig::default()
-            }),
-            intra: Some(SequenceIntraConfig::default()),
-            inter: Some(SequenceInterConfig {
+            },
+            intra: SequenceIntraConfig::default(),
+            inter: SequenceInterConfig {
                 order_hint_bits: 4,
                 num_ref_frames: 8,
                 ..SequenceInterConfig::default()
-            }),
-            screen_content: Some(SequenceSccConfig {
+            },
+            screen_content: SequenceSccConfig {
                 seq_force_screen_content_tools: 0,
                 seq_force_integer_mv: 2,
-            }),
-            transform_quant_entropy: Some(SequenceTqEntropyConfig {
+            },
+            transform_quant_entropy: SequenceTqEntropyConfig {
                 base_y_dc_delta_q: 23,
                 base_uv_dc_delta_q: 23,
                 base_uv_ac_delta_q: 23,
                 ..SequenceTqEntropyConfig::default()
-            }),
-            filter: Some(SequenceFilterConfig::default()),
-            tile: Some(SequenceTileConfig::default()),
+            },
+            filter: SequenceFilterConfig::default(),
+            tile: SequenceTileConfig::default(),
             film_grain_params_present: Some(false),
             unimplemented_at: None,
         })
@@ -637,7 +621,7 @@ pub(crate) fn parse_sequence_header_with_reader<O: SyntaxObserver>(
                 seq_tier: general.seq_tier,
                 seq_level_idx: general.seq_level_idx,
             },
-            previous.and_then(|seq| seq.tile.as_ref()),
+            previous.map(|seq| &seq.tile),
         )?;
         let unimplemented_at = tile.unimplemented_at();
         let film_grain_params_present = sr.read_if(unimplemented_at.is_none(), |sr| {
@@ -645,14 +629,14 @@ pub(crate) fn parse_sequence_header_with_reader<O: SyntaxObserver>(
         })?;
         Ok(SequenceHeader {
             general,
-            partition: Some(partition),
-            segment: Some(segment),
-            intra: Some(intra),
-            inter: Some(inter),
-            screen_content: Some(screen_content),
-            transform_quant_entropy: Some(tqe),
-            filter: Some(filter),
-            tile: Some(tile),
+            partition,
+            segment,
+            intra,
+            inter,
+            screen_content,
+            transform_quant_entropy: tqe,
+            filter,
+            tile,
             film_grain_params_present,
             unimplemented_at,
         })

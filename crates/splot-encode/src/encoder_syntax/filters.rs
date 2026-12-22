@@ -796,8 +796,7 @@ pub fn apply_loop_filters(
     sink.into_filtered_frame_u16(
         backend,
         Arc::new(core.clone()),
-        seq.filter
-            .is_some_and(|filter| filter.disable_loopfilters_across_tiles),
+        seq.filter.disable_loopfilters_across_tiles,
         splot_decode::codec_shared::pipeline::deblock_quant_deltas(seq, core),
     )
     .and_then(|(filtered, _)| {
@@ -856,8 +855,7 @@ pub fn apply_loop_restoration(
     sink.into_restored_frame(
         backend,
         core.clone(),
-        seq.filter
-            .is_some_and(|filter| filter.disable_loopfilters_across_tiles),
+        seq.filter.disable_loopfilters_across_tiles,
         sources.deblocked,
     )
     .and_then(|(restored, _)| {
@@ -937,7 +935,7 @@ fn prepare_filter_sink(
     records.lr_source_blocks = lr_source_blocks;
     records.bru_modes = bru_modes;
     let ccso_grid = ccso_unit_grid(seq, core, ccso_blocks)?.map(Arc::new);
-    let cfl_ds_filter_index = seq.intra.as_ref().map_or(0, |i| i.cfl_ds_filter_index);
+    let cfl_ds_filter_index = seq.intra.cfl_ds_filter_index;
     let (gdf_grid, gdf_reference) = GdfFlags::decoder_inputs(gdf, seq, core)?;
     let mut sink = splot_decode::codec_shared::filters::wienerns_lr::recon_final_filter_sink(
         workspace,
@@ -1064,9 +1062,7 @@ pub fn pc_wiener_cell_classes(
     let (stride, storage) = (inside.stride_samples(), inside.storage_size());
     let outside_stride = outside.stride_samples();
     let (inside, outside) = (inside.samples(), outside.samples());
-    let across = seq
-        .filter
-        .is_some_and(|filter| filter.disable_loopfilters_across_tiles);
+    let across = seq.filter.disable_loopfilters_across_tiles;
     let backend = crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
     let mut scratch = splot_recon::PcWienerClassifyScratch::default();
     let mut cell_out = Vec::new();

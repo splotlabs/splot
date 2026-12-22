@@ -218,11 +218,9 @@ fn check(
         u64::from(frame.max_header_rate) * (1 + 2 * high),
     )?;
     let decode_twice = decodes_twice(preset);
-    if let (Some(inter), Some(slots)) = (
-        sequence.inter.as_ref(),
-        frame.ref_frame_slots(&sequence, decode_twice),
-    ) {
-        exceeded("NumRefFrames", u64::from(inter.num_ref_frames), slots)?;
+    if let Some(slots) = frame.ref_frame_slots(&sequence, decode_twice) {
+        let num_ref_frames = u64::from(sequence.inter.num_ref_frames);
+        exceeded("NumRefFrames", num_ref_frames, slots)?;
     }
     let kbps = match config.rate_control {
         RateControlMode::Cbr { bitrate_kbps, .. } | RateControlMode::Vbr { bitrate_kbps } => {

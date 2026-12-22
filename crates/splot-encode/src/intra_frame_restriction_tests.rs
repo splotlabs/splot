@@ -165,7 +165,7 @@ fn max_pb_aspect_ratio_limits_every_coded_block() {
     for (format, ratio) in [(YUV420, 2), (YUV444, 4)] {
         let value = ratio.to_string();
         let units = checked_stream(format, 3, &[("max_pb_aspect_ratio", &value)]);
-        let partition = sequence(&units).partition.unwrap();
+        let partition = sequence(&units).partition;
         assert!(partition.reduce_pb_aspect_ratio);
         assert_eq!(partition.max_pb_aspect_ratio, ratio as u32);
         let sizes = block_sizes(&units);
@@ -185,7 +185,7 @@ fn chroma_dct_only_codes_dct_chroma_transforms() {
     assert!(off.iter().any(|&t| t != TxType::DctDct), "{off:?}");
     for format in [YUV420, YUV444] {
         let units = checked_stream(format, 6, &[("chroma_dct_only", "1")]);
-        let tq = sequence(&units).transform_quant_entropy.unwrap();
+        let tq = sequence(&units).transform_quant_entropy;
         assert!(tq.enable_chroma_dctonly);
         let types = key_frame_types(&units, &chroma);
         assert!(!types.is_empty(), "{format:?}");
@@ -203,12 +203,7 @@ fn reduced_tx_part_set_codes_no_four_way_one_axis_split() {
     let off = one_axis_luma_splits(&stream(YUV420, 0, &[], 1).0);
     assert!(off.contains(&4), "{off:?}");
     let units = checked_stream(YUV420, 0, &[("reduced_tx_part_set", "1")]);
-    assert!(
-        sequence(&units)
-            .transform_quant_entropy
-            .unwrap()
-            .reduced_tx_part_set
-    );
+    assert!(sequence(&units).transform_quant_entropy.reduced_tx_part_set);
     let counts = one_axis_luma_splits(&units);
     assert!(!counts.is_empty());
     assert!(counts.iter().all(|&count| count <= 2), "{counts:?}");
@@ -237,7 +232,7 @@ fn reduced_tx_set_limits_the_luma_types() {
 fn unit_size_switches_reach_the_sequence_header() {
     for format in [YUV420, YUV444] {
         let units = checked_stream(format, 8, &[("ccso_unit_sb", "1"), ("gdf_unit_sb", "1")]);
-        let filter = sequence(&units).filter.unwrap();
+        let filter = sequence(&units).filter;
         assert!(filter.enable_ccso && filter.ccso_unit_matches_sb_size);
         assert!(filter.enable_gdf && filter.gdf_unit_matches_sb_size);
     }

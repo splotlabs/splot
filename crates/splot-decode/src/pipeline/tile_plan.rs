@@ -27,7 +27,7 @@ def_fns! {
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn derive_tile_plan_with['p](cand: &DecodePlannedObu, bytes: SourceBytes<'p>, seq: &SequenceHeader, core: &FrameHeaderCore, options: &DecodeOptions, kind: TileFactsKind, initial_cdfs: Option<&Arc<FrameCdfSubset>>, scratch: &mut TilePayloadScratch) -> Result<DecodeTilePayloadPlan<'p>> => {
         let env = planned_envelope(bytes, cand)?;
-        let tq = seq.transform_quant_entropy.as_ref().ok_or_else(|| unsupported_at("missing_tq_entropy_config", env.offset, "decode runtime requires sequence transform/quant/entropy config"))?;
+        let tq = &seq.transform_quant_entropy;
         let facts = FrameCandidateTileFacts::from_frame_core(core, tq, kind).map_err(|err| boundary_err(err, env.offset))?;
         let cdf = FrameCandidateCdfFacts::new(tq.enable_avg_cdf, tq.avg_cdf_type != 0);
         let mut groups = crate::bitstream::stream_plan::tile_group_continuations(bytes, cand).peekable();

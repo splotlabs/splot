@@ -34,13 +34,7 @@ pub fn write_tile_info(
         let unwritable = || WriteError::UnwritableSequenceHeader {
             feature: "AV2-5.18.7-SEGMENTATION-TILING",
         };
-        let (partition, tq, tile) = (
-            seq.partition.as_ref().ok_or_else(unwritable)?,
-            seq.transform_quant_entropy
-                .as_ref()
-                .ok_or_else(unwritable)?,
-            seq.tile.as_ref().ok_or_else(unwritable)?,
-        );
+        let (partition, tq, tile) = (&seq.partition, &seq.transform_quant_entropy, &seq.tile);
         let sb_size = seq.frame_sb_size(frame_is_intra);
         let (sb4x4, sb_shift) = (num_4x4_blocks_wide(sb_size), mi_width_log2(sb_size));
         let mi_cols = 2 * (frame_size.width.saturating_add(7) >> 3);

@@ -208,7 +208,7 @@ test_fns! {
                     seq.general.max_frame_height = FrameHeight::from_minus_1(1023);
                     seq.general.frame_width_bits = FrameDimensionBits::from_minus_1(10);
                     seq.general.frame_height_bits = FrameDimensionBits::from_minus_1(9);
-                    count = seq.inter.as_ref().unwrap().num_ref_frames;
+                    count = seq.inter.num_ref_frames;
                 });
             } else { write_obu(out, obu.header, obu.payload); }
         });

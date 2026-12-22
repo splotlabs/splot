@@ -94,11 +94,11 @@ impl TipFramePlan {
             let references = temporal.tip_references().ok_or(DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
             let (past_offset, future_offset) = (references.past_offset, references.future_offset);
             let (inter, mode, weight, opfl_refine_type) = tip_prediction_controls(core.inter.as_ref())?;
-            let tools = sequence.inter.as_ref();
-            let blend = mc::CompoundBlend::average_with_implicit_mask(tools.is_some_and(|t| t.enable_imp_msk_bld)).average_with_cwp_weight(weight);
-            let (two_references, enable_tip_refinemv, output) = (tip_uses_two_references(weight), tools.is_some_and(|t| t.enable_tip_refinemv), mode == TipFrameMode::AsOutput);
+            let tools = &sequence.inter;
+            let blend = mc::CompoundBlend::average_with_implicit_mask(tools.enable_imp_msk_bld).average_with_cwp_weight(weight);
+            let (two_references, enable_tip_refinemv, output) = (tip_uses_two_references(weight), tools.enable_tip_refinemv, mode == TipFrameMode::AsOutput);
             let unscaled = tip_references_unscaled(core.frame_type, core.frame_size, ref_frame_idx, &reference.header_state, [references.past_ref, references.future_ref]);
-            let use_refinemv = tools.is_some_and(|t| tip_uses_refinemv(output, t.enable_refinemv, t.enable_tip_refinemv, weight));
+            let use_refinemv = tip_uses_refinemv(output, tools.enable_refinemv, tools.enable_tip_refinemv, weight);
             let search_refinemv = use_refinemv && unscaled && tip_refinemv_offsets_allowed(past_offset, future_offset);
             let interpolation_filter = if output { output_interpolation_filter(inter)? } else { ReconInterpolationFilter::EightTapSharp };
             let optflow_allowed = opfl_refine_type != 0 && enable_tip_refinemv
@@ -167,13 +167,12 @@ impl<T: ReconSample> TipOutputStages<T> {
             let (width, height) = (info.storage_luma_size().width(), info.storage_luma_size().height());
             let ((mi_rows, mi_cols), sb_h4, projection_step) = (geometry.mi_dimensions(), geometry.sb_h4(), tmvp_projection_step(core));
             let current_order_hint = core.display_order_hint().ok_or(DecodeHeaderStateError::MissingDisplayOrderHint)?;
-            if sequence.partition.is_none() { return Err(DecodeHeaderStateError::IncompleteInterFrameTools.into()); }
             let config = TemporalProjectionConfig {
                 frame_size: (info.coded_luma_size().width(), info.coded_luma_size().height()),
                 step: projection_step, unit_size8: tmvp_unit_size8(projection_step, sb_h4),
-                enable_tip: sequence.inter.as_ref().is_some_and(|t| t.enable_tip),
+                enable_tip: sequence.inter.enable_tip,
                 enable_trajectory: false, // only § 7.12.2 reads TrajMv/TrajValid, and a TIP_FRAME_AS_OUTPUT frame parses no blocks
-                reduced: sequence.inter.as_ref().is_some_and(|t| t.reduced_ref_frame_mvs_mode), bru_ref: None,
+                reduced: sequence.inter.reduced_ref_frame_mvs_mode, bru_ref: None,
             };
             let hints = super::super::find_mv_stack::reference_order_hints(ref_frame_idx, &reference.header_state);
             let tip_pair = super::super::find_mv_stack::tip_reference_pair_from_hints(current_order_hint, &hints);
@@ -485,14 +484,13 @@ inter_fns! {
         let bit_depth = workspace.info().bit_depth();
         if inter.apply_deblocking_filter_tip == Some(true) {
             let quant = core.quantization_params.ok_or(DecodeHeaderStateError::IncompleteTipOutput)?;
-            if sequence.transform_quant_entropy.is_none() { return Err(DecodeHeaderStateError::MissingSequenceTransformQuantEntropy.into()); }
             let interp = output_interpolation_filter(inter)?;
-            let enable_tip_refinemv = sequence.inter.as_ref().is_some_and(|t| t.enable_tip_refinemv);
+            let enable_tip_refinemv = sequence.inter.enable_tip_refinemv;
             crate::filters::deblock::deblock_tip_frame(
                 backend, workspace, output_prediction_unit_size(enable_tip_refinemv, interp),
                 quant, sequence.base_uv_ac_delta_q(),
                 core.tile_info.as_ref().map(|t| (t.mi_col_starts.as_ref(), t.mi_row_starts.as_ref())),
-                sequence.filter.is_some_and(|f| f.disable_loopfilters_across_tiles), bit_depth,
+                sequence.filter.disable_loopfilters_across_tiles, bit_depth,
             ).map_err(|_| DecodeHeaderStateError::IncompleteTipOutput)?;
         }
         Ok(())

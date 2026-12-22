@@ -48,15 +48,8 @@ pub fn write_frame_header_core(
     first_picture_in_tu: bool,
 ) -> WriteResult<()> {
     writer.draft(|w| {
-        if !seq.is_core_ready() {
-            return Err(WriteError::UnwritableSequenceHeader {
-                feature: "AV2-5.18.2-FRAME-HEADER-INFO",
-            });
-        }
-        let inter = require(seq.inter.as_ref(), "sequence")?;
-        let scc = require(seq.screen_content.as_ref(), "sequence")?;
-        let seg = require(seq.segment.as_ref(), "sequence")?;
-        let filter = require(seq.filter.as_ref(), "sequence")?;
+        let (inter, scc) = (&seq.inter, &seq.screen_content);
+        let (seg, filter) = (&seq.segment, &seq.filter);
         let (num_ref_frames, order_hint_bits, lt_bits) = (
             u32::from(inter.num_ref_frames),
             u32::from(inter.order_hint_bits),

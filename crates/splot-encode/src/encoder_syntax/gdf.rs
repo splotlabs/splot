@@ -236,9 +236,7 @@ pub fn gdf_errors_with_recorder(
     }
     let (deblocked_y, deblocked_stride) = (deblocked.y().samples(), deblocked.y().stride_samples());
     let (cdef_y, cdef_stride) = (cdef.y().samples(), cdef.y().stride_samples());
-    let disable_across_tiles = seq
-        .filter
-        .is_some_and(|filter| filter.disable_loopfilters_across_tiles);
+    let disable_across_tiles = seq.filter.disable_loopfilters_across_tiles;
     let mut errors = vec![0i16; width * height];
     let backend = crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
     let mut output = Vec::new();

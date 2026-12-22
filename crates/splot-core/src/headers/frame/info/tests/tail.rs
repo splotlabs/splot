@@ -11,7 +11,7 @@ use crate::types::{EmbeddedLayerId, TemporalLayerId};
 fn frame_header_core_inter_mv_precision_eof_boundaries_are_truncation() {
     for (oh_bits, use_qtr, exp_bits) in [(4, None, 32), (11, Some(0), 40)] {
         let mut seq = base_seq();
-        let ic = seq.inter.as_mut().unwrap();
+        let ic = &mut seq.inter;
         (
             ic.order_hint_bits,
             ic.explicit_ref_frame_map,
@@ -107,7 +107,7 @@ fn frame_header_core_eof_activation_and_mfh_dims_cases() {
 #[test]
 fn display_order_hint_window_and_layer_filter_cases() {
     let mut seq = base_seq();
-    seq.inter.as_mut().unwrap().order_hint_bits = 7;
+    seq.inter.order_hint_bits = 7;
     let mut rs = ReferenceHeaderState::empty(1);
     rs.slots[0] = RefSlotState::Valid(RefSlotFacts::minimal(64, 64, 68));
     for (obu, ft, exp) in [

@@ -43,12 +43,7 @@ pub fn write_quantization_params(
     tip_frame_as_output: bool,
 ) -> WriteResult<()> {
     writer.draft(|w| {
-        let tq =
-            seq.transform_quant_entropy
-                .as_ref()
-                .ok_or(WriteError::UnwritableSequenceHeader {
-                    feature: "AV2-5.4.8-SEQUENCE-TQ-ENTROPY-CONFIG",
-                })?;
+        let tq = &seq.transform_quant_entropy;
         w.write_bits(params.base_q_idx, if seq.bit_depth() == 8 { 8 } else { 9 })?;
         if !tip_frame_as_output && tq.y_dc_delta_q_enabled {
             write_read_delta_q(w, params.delta_q_y_dc)?;
@@ -136,12 +131,7 @@ pub fn write_setup_qm_params(
     segmentation_enabled: bool,
 ) -> WriteResult<()> {
     writer.draft(|w| {
-        let tq =
-            seq.transform_quant_entropy
-                .as_ref()
-                .ok_or(WriteError::UnwritableSequenceHeader {
-                    feature: "AV2-5.4.8-SEQUENCE-TQ-ENTROPY-CONFIG",
-                })?;
+        let tq = &seq.transform_quant_entropy;
         w.write_flag(qm.using_qmatrix)?;
         if !qm.using_qmatrix {
             return ensure_fh(
@@ -219,12 +209,7 @@ pub fn write_lossless_info(
     max_segments: u8,
 ) -> WriteResult<()> {
     writer.draft(|w| {
-        let tq =
-            seq.transform_quant_entropy
-                .as_ref()
-                .ok_or(WriteError::UnwritableSequenceHeader {
-                    feature: "AV2-5.4.8-SEQUENCE-TQ-ENTROPY-CONFIG",
-                })?;
+        let tq = &seq.transform_quant_entropy;
         write_setup_qm_params(
             &mut BitWriter::new(),
             qm,

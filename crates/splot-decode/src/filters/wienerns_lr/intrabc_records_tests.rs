@@ -31,7 +31,7 @@ const fn mv(row: i32, col: i32) -> MotionVector { MotionVector { row, col } }
 
 fn selectable_fixture() -> (SequenceHeader, FrameHeaderCore) {
     let (mut seq, mut core) = crate::test_support::minimal_intra_sequence_and_core();
-    let inter = seq.inter.as_mut().unwrap();
+    let inter = &mut seq.inter;
     (inter.seq_max_bvp_drl_bits_minus_1, inter.enable_bawp) = (0, false);
     core.intra_tail.as_mut().unwrap().tx_mode = TxMode::Select;
     core.allow_intrabc = Some(true);
@@ -77,13 +77,13 @@ fn read_info(
     seq: &SequenceHeader, core: &FrameHeaderCore, g: IntrabcBlockGeometry, bank: &[MotionVector],
     resolve_spatial: impl Fn(usize, usize) -> Option<MotionVector>,
 ) -> Result<IntrabcInfo> {
-    let sb_h4 = crate::filters::wienerns_lr::frame_sb_size4(seq, true)?;
+    let sb_h4 = crate::filters::wienerns_lr::frame_sb_size4(seq, true);
     let blk = mv_block(g, sb_h4);
     let pending = read_pending_intrabc_info(cdfs, symbols, block_neighbour_ctx(grid, &blk).morph_pred_ctx(), seq, core, ByteOffset::new(20))?;
     let sg = IntrabcStackGeometry { mi_row: g.row, mi_col: g.col, n4w: g.n4w, n4h: g.n4h, sb_samples: (sb_h4 * MI_SIZE) as i32, frame_w: (64 * MI_SIZE) as i32, frame_h: (64 * MI_SIZE) as i32 };
     let spatial = grid.capture_spatial_intrabc_probes(&blk).resolve(resolve_spatial);
-    let drl_reorder = seq.inter.as_ref().map_or(DrlReorder::Disabled, |i| i.drl_reorder);
-    let enable_bank = seq.inter.as_ref().is_some_and(|i| i.enable_refmvbank);
+    let drl_reorder = seq.inter.drl_reorder;
+    let enable_bank = seq.inter.enable_refmvbank;
     let pred = select_intrabc_ref_mv_from_candidates(bank, sg, &spatial, enable_bank, drl_reorder, pending.ref_selection());
     Ok(resolve_pending_intrabc_info(pending, pred))
 }
@@ -92,7 +92,7 @@ fn read_info(
 fn drl_bits_force_int_mv_and_non_mixed_region_gating() {
     let (mut seq, mut core) = selectable_fixture();
     for (seq_max, expected) in [(0u32, [1u32, 2]), (1, [0, 2]), (2, [0, 1])] {
-        seq.inter.as_mut().unwrap().seq_max_bvp_drl_bits_minus_1 = seq_max;
+        seq.inter.seq_max_bvp_drl_bits_minus_1 = seq_max;
         core.intrabc.as_mut().unwrap().max_bvp_drl_bits_minus_1 = None;
         assert_eq!(max_bvp_drl_bits_minus_1(&seq, &core).unwrap(), seq_max);
         for (coded, exp) in expected.into_iter().enumerate() {
@@ -100,7 +100,7 @@ fn drl_bits_force_int_mv_and_non_mixed_region_gating() {
             assert_eq!(max_bvp_drl_bits_minus_1(&seq, &core).unwrap(), exp);
         }
     }
-    seq.inter.as_mut().unwrap().seq_max_bvp_drl_bits_minus_1 = 0;
+    seq.inter.seq_max_bvp_drl_bits_minus_1 = 0;
     core.intrabc = None;
     let mut inter = InterControl::default();
     (inter.max_bvp_drl_bits_minus_1, inter.mv_precision, inter.allow_intrabc) = (Some(1), Some(MvPrecision::QuarterPel), Some(true));
@@ -115,7 +115,7 @@ fn parser_bounds_drl_selection_and_reads_syntax_variants() {
     for max_minus_1 in 0..=2u32 {
         for expected_idx in 0..=max_minus_1 as usize + 1 {
             let (mut seq, core) = selectable_fixture();
-            seq.inter.as_mut().unwrap().seq_max_bvp_drl_bits_minus_1 = max_minus_1;
+            seq.inter.seq_max_bvp_drl_bits_minus_1 = max_minus_1;
             let mut steps = vec![(Some(TileCdfSelector::IntrabcMode), 1)];
             for bit in 0..=max_minus_1 {
                 steps.push((None, u32::from((bit as usize) < expected_idx)));
@@ -156,7 +156,7 @@ fn parser_bounds_drl_selection_and_reads_syntax_variants() {
     assert_eq!((us, syms.symbol_count()), (IntrabcUseSkip::default(), 1));
 
     let (mut mseq, mut mcore) = selectable_fixture();
-    mseq.inter.as_mut().unwrap().enable_bawp = true;
+    mseq.inter.enable_bawp = true;
     mcore.allow_screen_content_tools = Some(true);
     for morph_bit in [0u32, 1] {
         let payload = encode_steps(&[(Some(TileCdfSelector::IntrabcMode), 1), (None, 0), (Some(TileCdfSelector::MorphPred { ctx: 0 }), morph_bit)]);
@@ -169,7 +169,7 @@ fn parser_bounds_drl_selection_and_reads_syntax_variants() {
 #[test]
 fn one_pel_delta_shift_predictor_lowering_and_spatial_stack_admission() {
     let (mut seq, mut core) = selectable_fixture();
-    seq.inter.as_mut().unwrap().enable_refmvbank = true;
+    seq.inter.enable_refmvbank = true;
     core.force_integer_mv = Some(true);
     let grid = NeighbourMvGrid::new_for_tile(0..64, 0..64).unwrap();
     let mv_sel = |s| Some(TileCdfSelector::ReadMv(s));
@@ -192,7 +192,7 @@ fn one_pel_delta_shift_predictor_lowering_and_spatial_stack_admission() {
     }
 
     let (mut lseq, lcore) = large_fixture();
-    lseq.inter.as_mut().unwrap().drl_reorder = DrlReorder::Always;
+    lseq.inter.drl_reorder = DrlReorder::Always;
     let mut lgrid = NeighbourMvGrid::new_for_tile(0..64, 0..64).unwrap();
     let intrabc_flags = NeighbourFlagSyntax { is_inter: true, ref_frame0: INTRABC_REF_FRAME, ..NON_INTER_FLAG_SYNTAX };
     for (r, c) in [(23, 7), (19, 8)] {
@@ -266,9 +266,9 @@ fn luma_prediction_geometry_valid_clamped_and_rejected_cases() {
 #[test]
 fn contexts_sb_size_capping_tile_state_and_grid_cells() {
     let (mut seq, _) = large_fixture();
-    let p = seq.partition.as_mut().unwrap();
+    let p = &mut seq.partition;
     (p.use_256x256_superblock, p.use_128x128_superblock) = (true, false);
-    let (intra_sb, inter_sb) = (crate::filters::wienerns_lr::frame_sb_size4(&seq, true).unwrap(), crate::filters::wienerns_lr::frame_sb_size4(&seq, false).unwrap());
+    let (intra_sb, inter_sb) = (crate::filters::wienerns_lr::frame_sb_size4(&seq, true), crate::filters::wienerns_lr::frame_sb_size4(&seq, false));
     assert_eq!((intra_sb, inter_sb), (32, 64));
 
     let mut grid = NeighbourMvGrid::new_for_tile(0..64, 0..64).unwrap();

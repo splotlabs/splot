@@ -113,7 +113,7 @@ impl DeltaQState {
             let base_q_index = i32::try_from(base).map_err(|_| selectable_state_error())?;
             Ok(Self {
                 present, delta_q_res: delta_q.map_or(0, |p| p.delta_q_res),
-                sb_size4: frame_sb_size4(sequence, core.frame_is_intra == Some(true))?,
+                sb_size4: frame_sb_size4(sequence, core.frame_is_intra == Some(true)),
                 current_q_index: base_q_index,
                 max_q: i32::try_from(max_quantizer_index(bit_depth)).map_err(|_| selectable_state_error())?,
                 current_sb: None, read_deltas: present, base_q_index,
@@ -152,7 +152,7 @@ impl CdefState {
             window, values: window.alloc_values(values, CDEF_UNIT_UNSET, selectable_state_error, selectable_allocation_error)?, sb_size4,
         });
         pub fn new_reusing(mi_rows: usize, mi_cols: usize, sequence: &SequenceHeader, frame_is_intra: bool, values: Vec<u8>) -> Result<Self> =>
-            Self::with_window(UnitWindow::frame(mi_rows.div_ceil(CDEF_UNIT_MI), mi_cols.div_ceil(CDEF_UNIT_MI)), values, frame_sb_size4(sequence, frame_is_intra)?);
+            Self::with_window(UnitWindow::frame(mi_rows.div_ceil(CDEF_UNIT_MI), mi_cols.div_ceil(CDEF_UNIT_MI)), values, frame_sb_size4(sequence, frame_is_intra));
         #[expect(clippy::too_many_arguments, reason = "measured: a per-leaf guard")] #[inline(always)]
         pub(crate) fn read_for_block(&mut self, work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>, core: &FrameHeaderCore, frontier: &DecodeBlockFrontier, n4w: usize, n4h: usize, skip_txfm: bool, tile_offset: ByteOffset) -> Result<()> => {
             if frontier.is_chroma_part() || matches!(self.value(frontier.r / CDEF_UNIT_MI, frontier.c / CDEF_UNIT_MI), Ok(Some(_))) { return Ok(()); }

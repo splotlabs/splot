@@ -1120,7 +1120,7 @@ fn opfl_refine_type_parses_with_and_without_tip() {
             },
         };
         let seq = build_encoder_sequence_header(&stream).unwrap();
-        let inter = seq.inter.as_ref().unwrap();
+        let inter = &seq.inter;
         assert!(
             inter.enable_refinemv && inter.enable_opfl_refine == 3 && !inter.enable_tip_refinemv
         );
@@ -1174,10 +1174,7 @@ fn tip_weight_follows_tip_refinement() {
             },
         };
         let seq = build_encoder_sequence_header(&stream).unwrap();
-        assert_eq!(
-            seq.inter.as_ref().unwrap().enable_tip_refinemv,
-            tip_refinemv
-        );
+        assert_eq!(seq.inter.enable_tip_refinemv, tip_refinemv);
         let view = seq.clone();
         let mut slots = Slots::after_key(64, 64, 4);
         slots.valid[1] = true;
@@ -1479,7 +1476,7 @@ fn cdf_controls_parse_back_and_cut_headers_fail() {
 fn inter_frames_code_allow_intrabc_with_the_implied_local_area() {
     for drl in [false, true] {
         let mut seq = sequence(64, 64, BitDepthIdc::Eight, SuperblockSize::Block64x64);
-        seq.inter.as_mut().unwrap().allow_frame_max_bvp_drl_bits = drl;
+        seq.inter.allow_frame_max_bvp_drl_bits = drl;
         let view = seq.clone();
         let slots = Slots::after_key(64, 64, 0);
         let params = InterFrameParams {
@@ -1723,8 +1720,8 @@ fn short_refresh_flags_code_one_slot_or_none() {
     let seqs = [false, true].map(|short| build_encoder_sequence_header(&stream(short)).unwrap());
     let [long, short] = [0, 1].map(|i| seqs[i].clone());
     assert!(
-        !long.inter.unwrap().enable_short_refresh_frame_flags
-            && short.inter.unwrap().enable_short_refresh_frame_flags
+        !long.inter.enable_short_refresh_frame_flags
+            && short.inter.enable_short_refresh_frame_flags
     );
     let mut slots = Slots::after_key(64, 64, 4);
     slots.valid[1] = true;
@@ -1799,10 +1796,9 @@ fn sequence_tile_info_is_reused_or_coded_per_frame() {
             .map(|seq_tiles| build_encoder_sequence_header(&stream(seq_tiles)).unwrap());
         let [plain, seq] = [0, 1].map(|i| seqs[i].clone());
         assert!(
-            seq.tile.as_ref().unwrap().seq_tile_info_present_flag
-                && seq.tile.as_ref().unwrap().allow_tile_info_change == Some(allow)
+            seq.tile.seq_tile_info_present_flag && seq.tile.allow_tile_info_change == Some(allow)
         );
-        assert_eq!(seq.tile.as_ref().unwrap().params.unwrap().tile_cols, 2);
+        assert_eq!(seq.tile.params.unwrap().tile_cols, 2);
         let slots = Slots::after_key(256, 64, 0);
         let params = |cols_log2| InterFrameParams {
             base_q_idx: 90,

@@ -170,7 +170,7 @@ pub fn tip_weight_coded(
     as_output: bool,
     frame_opfl: u32,
 ) -> Option<bool> {
-    let inter = seq.inter.as_ref()?;
+    let inter = &seq.inter;
     let (past, future) = tip_ref_counts(refs, ref_frame_idx, order_hint)?;
     let opfl = if as_output {
         tip_output_opfl_refine_type(inter)
@@ -258,9 +258,7 @@ impl InterParse<'_> {
         sr: &mut SyntaxReader<'_, '_, O>,
         c: &InterControl,
     ) -> Result<Option<u32>> {
-        let Some(inter) = self.seq.inter.as_ref() else {
-            return Ok(None);
-        };
+        let inter = &self.seq.inter;
         let (n, short) = (
             u32::from(inter.num_ref_frames),
             inter.enable_short_refresh_frame_flags,
@@ -300,11 +298,7 @@ impl InterParse<'_> {
         size_ov: bool,
         c: &mut InterControl,
     ) -> Result<()> {
-        let (Some(inter), Some(scc)) = (self.seq.inter.as_ref(), self.seq.screen_content.as_ref())
-        else {
-            c.stop = Some(InterStop::UnmodeledDerivation);
-            return Ok(());
-        };
+        let (inter, scc) = (&self.seq.inter, &self.seq.screen_content);
         let (n_ref, is_tip) = (
             u32::from(inter.num_ref_frames),
             self.ctx.obu_type.is_tip_frame(),
@@ -652,7 +646,7 @@ fn derive_implicit_ref_map(
     check_res: bool,
     frame_size: Option<FrameSize>,
 ) -> Option<GetRefFrames> {
-    let inter = seq.inter.as_ref()?;
+    let inter = &seq.inter;
     let n = usize::from(inter.num_ref_frames).min(NUM_REF_FRAMES);
     let state = refs.filter(|s| !s.has_unknown_slots_below(n))?;
     let allowed =

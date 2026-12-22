@@ -82,7 +82,7 @@ proptest! {
         let pic_qm_num_minus_1 = if using_qmatrix && seg_enabled { pic_qm_num_minus_1 } else { 0 };
         let qm_num = usize::from(pic_qm_num_minus_1) + 1;
         let mut levels = [QmSetLevels::default(); MAX_PIC_QM_NUM];
-        let sep_uv = seq.transform_quant_entropy.as_ref().unwrap().separate_uv_delta_q;
+        let sep_uv = seq.transform_quant_entropy.separate_uv_delta_q;
         if using_qmatrix {
             for (slot, &(y, u, v)) in levels.iter_mut().zip(qm_levels.iter()).take(qm_num) {
                 let (qm_u, qm_v) = if seq.num_planes() <= 1 { (0, 0) } else if !sep_uv { (u, u) } else { (u, v) };

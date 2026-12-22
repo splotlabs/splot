@@ -219,7 +219,7 @@ mod tests {
             let (progress_cont, jobs_cont) = start_jobs(&buffers_cont, unit.clone(), ParseProgress::default())?;
             assert_eq!(jobs_cont.initial_chunk_units(0), Some(4));
             let mut sb128_seq = (*sequence).clone();
-            if let Some(p) = &mut sb128_seq.partition { p.use_128x128_superblock = true; }
+            sb128_seq.partition.use_128x128_superblock = true;
             let sb128_geom = FrameDecodeGeometry::new(&core, &sb128_seq, BitDepth::Eight, true)?;
             assert_eq!(sb128_geom.sb_h4(), 32);
             assert_eq!(crate::prediction::inter::frame_walk::tile_chunk_units(0..64, sb128_geom.mi_dimensions().1, sb128_geom.sb_h4()).get(), 2);

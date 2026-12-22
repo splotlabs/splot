@@ -38,9 +38,7 @@ pub(super) fn parse_show_existing_frame<O: SyntaxObserver>(
     reference_state: Option<&ReferenceHeaderState>,
     layer_ids: FrameLayerIds,
 ) -> Result<()> {
-    let Some(inter) = seq.inter.as_ref() else {
-        return stop_unsupported(core, FRAME_HEADER_INFO_FEATURE);
-    };
+    let inter = &seq.inter;
     let idx = sr.read_bits(
         "frame_to_show_map_idx",
         ceil_log2(u32::from(inter.num_ref_frames)),

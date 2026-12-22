@@ -198,7 +198,7 @@ fn large_leaves_collisions_slot_reset_and_non_intrabc_sb64() {
     assert!(slot.ensure_active().unwrap().unwrap().is_coded(0, 0));
     slot.reset_for_tile(&seq, &dis, 0..16, 0..32, 16);
     assert!(slot.ensure_active().unwrap().is_none());
-    seq.partition.as_mut().unwrap().enable_sdp = true;
+    seq.partition.enable_sdp = true;
     slot.reset_for_tile(&seq, &en, 16..48, 32..96, 32);
     let a = slot.ensure_active().unwrap().unwrap();
     assert!(!a.is_coded(0, 0) && !a.is_coded(16, 32) && a.buffers().cur() == (0, 2) && a.buffers().stored() == [None; 4]);

@@ -209,10 +209,7 @@ def_fns! {
         core.allow_screen_content_tools.or_else(|| core.inter.as_ref().and_then(|i| i.allow_screen_content_tools)).unwrap_or(false);
     #[doc(hidden)]
     pub fn deblock_quant_deltas(seq: &SequenceHeader, core: &FrameHeaderCore) -> deblock::DeblockQuantDeltas =>
-        match (core.quantization_params, seq.transform_quant_entropy) {
-            (Some(q), Some(_)) => deblock::DeblockQuantDeltas::from_frame_quant(q, seq.base_uv_ac_delta_q()),
-            _ => deblock::DeblockQuantDeltas::ZERO,
-        };
+        core.quantization_params.map_or(deblock::DeblockQuantDeltas::ZERO, |q| deblock::DeblockQuantDeltas::from_frame_quant(q, seq.base_uv_ac_delta_q()));
     fn mismatched_slot_storage(frame: &PipelineFrameSlot) -> DecodeError => match frame {
         PipelineFrameSlot::Eight(_) => unsupported("unsupported_8bit_reference_for_10bit_decode", None, "inter decode pipeline requires reference frames to match the active 10-bit storage"),
         PipelineFrameSlot::Ten(_) => unsupported("unsupported_10bit_reference_retention", None, missing_capability_message!("reference.retention bit_depth=10")),
@@ -233,7 +230,6 @@ def_fns! {
         let perr = |e: SequenceProfileError| DecodeError::MalformedSource { issue: DecodeSourceIssue::sequence_header_conformance(off, "A.2", e.to_string()) };
         validate_profile_chroma(g.seq_profile_idc, g.chroma_format_idc).map_err(perr)?;
         validate_profile_max_mlayer(g.seq_profile_idc, g.max_mlayer_id).map_err(perr)?;
-        if seq.intra.is_none() { return Err(unsupported_at("missing_sequence_intra_config", off, "decode runtime requires a fully parsed sequence intra config")); }
         Ok(())
     };
     #[doc(hidden)]

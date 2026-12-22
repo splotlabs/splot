@@ -43,7 +43,6 @@ const BRU_INACTIVE_FIXTURE: &[u8] = vec_bytes!("syn-bru-inactive-frame-128x64-q2
 const BRU_INACTIVE_REFRESH_8BIT_FIXTURE: &[u8] = vec_bytes!("syn-bru-inactive-refresh-8bit.ivf");
 const BRU_INACTIVE_REFRESH_10BIT_FIXTURE: &[u8] = vec_bytes!("syn-bru-inactive-refresh-10bit.ivf");
 
-type SeqCoreCase = (fn(&mut SequenceHeader, &mut FrameHeaderCore), HdrErr);
 type CoreCase = (fn(&mut FrameHeaderCore), HdrErr);
 type TipMut = (fn(&mut FrameHeaderCore), &'static str, usize);
 
@@ -327,24 +326,18 @@ test_fns! {
         let (ml, gi) = (geom.motion_layout(), geom.info());
         assert_eq!((geom.mi_dimensions(), (ml.width8(), ml.height8()), gi.coded_luma_size().width(), gi.storage_luma_size().width(), gi.visible_luma_rect().width()), ((14, 14), (7, 7), 51, 56, 51));
 
-        let geom_cases: [SeqCoreCase; 3] = [
-            (|_, c| c.frame_size = None, HdrErr::MissingFrameSize),
-            (|_, c| c.frame_size = Some(FrameSize::new(0, 51)), HdrErr::ZeroFrameSize),
-            (|s, _| s.partition = None, HdrErr::IncompleteInterFrameTools),
+        let geom_cases: [CoreCase; 2] = [
+            (|c| c.frame_size = None, HdrErr::MissingFrameSize),
+            (|c| c.frame_size = Some(FrameSize::new(0, 51)), HdrErr::ZeroFrameSize),
         ];
         for (mutate, expected) in geom_cases {
-            let (mut s, mut c) = (sequence.clone(), core.clone());
-            mutate(&mut s, &mut c);
-            assert_header_err(&inter::FrameDecodeGeometry::new(&c, &s, BitDepth::Eight, false).err().unwrap(), &expected);
+            let mut c = core.clone();
+            mutate(&mut c);
+            assert_header_err(&inter::FrameDecodeGeometry::new(&c, &sequence, BitDepth::Eight, false).err().unwrap(), &expected);
         }
-        let tool_cases: [fn(&mut SequenceHeader, &mut FrameHeaderCore); 2] = [
-            |_, c| c.inter.as_mut().unwrap().opfl_refine_type = None, |s, _| s.inter = None,
-        ];
-        for mutate in tool_cases {
-            let (mut s, mut c, _) = two_frame_core();
-            mutate(&mut s, &mut c);
-            assert_header_err(&inter::validate_inter_frame_core(&c, &s).unwrap_err(), &HdrErr::IncompleteInterFrameTools);
-        }
+        let (_, mut no_opfl, _) = two_frame_core();
+        no_opfl.inter.as_mut().unwrap().opfl_refine_type = None;
+        assert_header_err(&inter::validate_inter_frame_core(&no_opfl).unwrap_err(), &HdrErr::IncompleteInterFrameTools);
         let mut c_cov = core;
         c_cov.status = Status::UnsupportedUntilFeature { feature_id: "AV2-5.18.7-SEGMENTATION-TILING" };
         assert_unsupported(&inter::validate_inter_frame_parse(&c_cov, offset, Some(4)).unwrap_err(), "AV2-5.18.7-SEGMENTATION-TILING", "5.18.2");
@@ -422,7 +415,7 @@ test_fns! {
             assert_ref_err(&reference.ccso_params_for_slot(s).unwrap_err(), &RefErr::MissingCcsoParams { slot: s as usize });
         }
 
-        let (sequence, mut core, offset) = two_frame_core();
+        let (_, mut core, offset) = two_frame_core();
         let ic = core.inter.as_mut().unwrap();
         (ic.num_total_refs, ic.ref_frame_idx) = (Some(1), [0].into_iter().collect());
         let saved_ccso = core.ccso_params.clone().unwrap();
@@ -463,9 +456,9 @@ test_fns! {
         ras_core.inter.as_mut().unwrap().ref_frame_idx = [1].into_iter().collect();
         malformed_fh(&inter::validate_ras_reference_ids(&ras_core, &empty_ref(), ras_off, Some(1)).unwrap_err(), "6.17.2", Some(1), Some(ras_off), "outside the active reference map of 0 slots");
         ras_core.ccso_params.as_mut().unwrap().planes.push(ccso_reuse_plane()).unwrap();
-        assert!(matches!(inter::validate_and_resolve_inter_frame_core(&mut ras_core, &sequence, &empty_ref(), ras_off, Some(1)), Err(DecodeError::MalformedSource { .. })));
+        assert!(matches!(inter::validate_and_resolve_inter_frame_core(&mut ras_core, &empty_ref(), ras_off, Some(1)), Err(DecodeError::MalformedSource { .. })));
         ras_core.status = Status::UnsupportedUntilFeature { feature_id: "AV2-5.18.7-SEGMENTATION-TILING" };
-        assert_unsupported(&inter::validate_and_resolve_inter_frame_core(&mut ras_core, &sequence, &empty_ref(), ras_off, Some(1)).unwrap_err(), "AV2-5.18.7-SEGMENTATION-TILING", "5.18.2");
+        assert_unsupported(&inter::validate_and_resolve_inter_frame_core(&mut ras_core, &empty_ref(), ras_off, Some(1)).unwrap_err(), "AV2-5.18.7-SEGMENTATION-TILING", "5.18.2");
 
         let primary_err = decode_inter_frame_after_core_mutation(TWO_FRAME_INTER_FIXTURE, |c| {
             let i = c.inter.as_mut().unwrap();
@@ -504,8 +497,8 @@ test_fns! {
         malformed_fh(&inter::parse_inter_frame_activation(env_fg, &sef_seq, &r, true, Some(sef_fi)).unwrap_err(), "5.18.2", Some(sef_fi), Some(env_fg.offset), "show-existing frame header ends inside film_grain_config()");
 
         let (mut seq3, _) = fixture_sequence_and_key_core(SEF_FAMILIES_FIXTURE);
-        seq3.inter.as_mut().unwrap().num_ref_frames = 3;
-        let oh_bits = u32::from(seq3.inter.as_ref().unwrap().order_hint_bits);
+        seq3.inter.num_ref_frames = 3;
+        let oh_bits = u32::from(seq3.inter.order_hint_bits);
         let r3 = ref_state_slots(3);
         for derive_oh in [false, true] {
             let pb = sef_bytes(&[(3, 2), (u32::from(derive_oh), 1), (0, if derive_oh { 0 } else { oh_bits }), (1, 1)]);
@@ -515,7 +508,7 @@ test_fns! {
         }
 
         let (orig_seq, _) = fixture_sequence_and_key_core(SEF_FAMILIES_FIXTURE);
-        let r_full = ref_state_slots(usize::from(orig_seq.inter.as_ref().unwrap().num_ref_frames));
+        let r_full = ref_state_slots(usize::from(orig_seq.inter.num_ref_frames));
         let mut sef_core = inter::parse_inter_frame_activation(sef_env, &orig_seq, &r_full, true, Some(2)).unwrap();
         let mut empty_tail = sef_core.clone();
         empty_tail.sef_trailing_bits = Some(SefTrailingBits::Empty);
@@ -526,25 +519,25 @@ test_fns! {
 
     fn tip_output_and_as_ref_validation_and_runtime_errors() {
         let (mut seq, mut core, offset) = two_frame_core();
-        seq.inter.as_mut().unwrap().enable_tip_explicit_qp = false;
+        seq.inter.enable_tip_explicit_qp = false;
         (core.quantization_params, core.inter) = (None, None);
         assert_header_err(&inter::infer_tip_output_quantization(&mut core, &seq, &empty_ref(), offset, None).unwrap_err(), &HdrErr::MissingInterControlRegion);
 
         for (explicit_qp, ohs, fi) in [(false, &[10u32, 10][..], 6), (true, &[12, 13][..], 7)] {
             let (mut s, _) = fixture_sequence_and_key_core(TWO_FRAME_INTER_FIXTURE);
             let (mut c, off) = tip_output_core_for_validation();
-            s.inter.as_mut().unwrap().enable_tip_explicit_qp = explicit_qp;
+            s.inter.enable_tip_explicit_qp = explicit_qp;
             (c.order_hint_lsb, c.order_hint) = (Some(10), Some(10));
             if explicit_qp { assert!(c.quantization_params.is_some()); } else { c.quantization_params = None; }
             c.inter.as_mut().unwrap().ref_frame_idx = [0, 1].into_iter().collect();
             malformed_spec(&inter::infer_tip_output_quantization(&mut c, &s, &ref_with_ohs(ohs), off, Some(fi)).unwrap_err(), "7.10.1", Some(fi));
         }
 
-        let (seq2, mut as_ref, off2) = two_frame_core();
+        let (_, mut as_ref, off2) = two_frame_core();
         (as_ref.order_hint_lsb, as_ref.order_hint) = (Some(10), Some(10));
         let ic = as_ref.inter.as_mut().unwrap();
         (ic.tip_frame_mode, ic.ref_frame_idx, ic.num_total_refs) = (Some(TipFrameMode::AsRef), [0, 1].into_iter().collect(), Some(2));
-        malformed_spec(&inter::validate_and_resolve_inter_frame_core(&mut as_ref, &seq2, &ref_with_ohs(&[12, 13]), off2, Some(8)).unwrap_err(), "7.10.1", Some(8));
+        malformed_spec(&inter::validate_and_resolve_inter_frame_core(&mut as_ref, &ref_with_ohs(&[12, 13]), off2, Some(8)).unwrap_err(), "7.10.1", Some(8));
 
         let (mut tip_core, tip_off) = tip_output_core_for_validation();
         let tip_bad: [TipMut; 2] = [
@@ -575,16 +568,15 @@ test_fns! {
         malformed_spec(&inter::parse_validated_inter_frame_core(sp_env, &sp_seq, &empty_ref(), true, |_| panic!(), Some(sp_fi)).unwrap_err(), "6.17.2", Some(sp_fi));
 
         let (base_seq, base_core, base_off) = two_frame_core();
-        let runtime_cases: [SeqCoreCase; 4] = [
-            (|_, c| c.frame_size = None, HdrErr::MissingFrameSize),
-            (|_, c| c.inter = None, HdrErr::MissingInterControlRegion),
-            (|s, _| s.partition = None, HdrErr::IncompleteInterFrameTools),
-            (|_, c| c.order_hint = None, HdrErr::MissingDisplayOrderHint),
+        let runtime_cases: [CoreCase; 3] = [
+            (|c| c.frame_size = None, HdrErr::MissingFrameSize),
+            (|c| c.inter = None, HdrErr::MissingInterControlRegion),
+            (|c| c.order_hint = None, HdrErr::MissingDisplayOrderHint),
         ];
         for (mutate, expected) in runtime_cases {
-            let (mut s, mut c) = (base_seq.clone(), base_core.clone());
-            mutate(&mut s, &mut c);
-            let err = inter::FrameDecodeGeometry::new(&c, &s, BitDepth::Eight, false).and_then(|g| run_tip_output(&s, &c, &empty_ref(), g, base_off)).unwrap_err();
+            let mut c = base_core.clone();
+            mutate(&mut c);
+            let err = inter::FrameDecodeGeometry::new(&c, &base_seq, BitDepth::Eight, false).and_then(|g| run_tip_output(&base_seq, &c, &empty_ref(), g, base_off)).unwrap_err();
             assert_header_err(&err, &expected);
         }
         let mut mf_core = base_core;
@@ -645,7 +637,7 @@ test_fns! {
         parse_frame_header_core_observed(&mut obs_r, &obs_in, &mut obs).unwrap();
         let (oh_bit, hdr_bits) = (1 + obs.0.unwrap(), 1 + intact.consumed_bits);
         let extra = u8::try_from((8 - (hdr_bits % 8)) % 8).unwrap();
-        sequence.inter.as_mut().unwrap().order_hint_bits += extra;
+        sequence.inter.order_hint_bits += extra;
         let (mut r, mut w) = (BitReader::new(frame5_obu.payload, ByteOffset::new(0)), BitWriter::new());
         copy_bits(&mut r, &mut w, oh_bit);
         w.write_bits(0, u32::from(extra)).unwrap();
@@ -657,7 +649,7 @@ test_fns! {
         let bru_slot = inter::bru_ref_slot(&intact).unwrap() as usize;
         assert_eq!(bru_slot, 1);
         let validate = |c: &mut FrameHeaderCore, r: &inter::InterReferenceState<u8>| {
-            inter::validate_and_resolve_inter_frame_core(c, &sequence, r, frame5_obu.offset, Some(5))
+            inter::validate_and_resolve_inter_frame_core(c, r, frame5_obu.offset, Some(5))
         };
         validate(&mut intact.clone(), &reference).unwrap();
         reference.header_state.slots[bru_slot].facts_mut().unwrap().width = 64;

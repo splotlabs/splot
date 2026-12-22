@@ -77,7 +77,6 @@ pub_enums! {
         #[error("frame segmentation map dimensions must be nonzero, got {mi_rows}x{mi_cols}")] InvalidSegmentIdMapDimensions { mi_rows: usize, mi_cols: usize },
         #[error("frame segmentation map arithmetic overflow in {operation}: {left} * {right}")] SegmentIdMapSizeOverflow { operation: &'static str, left: usize, right: usize },
         #[error("inter-frame reference count and map are inconsistent")] InvalidInterReferenceMap,
-        #[error("sequence transform, quantizer, and entropy configuration is missing")] MissingSequenceTransformQuantEntropy,
         #[error("inter residual reconstruction state is inconsistent")] InvalidInterResidualReconstruction,
         #[error("inter coefficient entropy state is inconsistent")] InvalidInterResidualCoefficientEntropyState,
         #[error("inter coefficient state is inconsistent")] InvalidInterResidualCoefficientState,
