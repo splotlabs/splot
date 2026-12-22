@@ -178,7 +178,7 @@ type LayeredRecons = BTreeMap<(u64, u8), Vec<u8>>;
 
 /// Records encoder recon bytes keyed by `(display_index, mlayer_id)`.
 struct LayeredRecording {
-    coder: IntraFrameCoder,
+    coder: Box<dyn FrameCoder + Send>,
     bit_depth: BitDepth,
     recons: Arc<Mutex<LayeredRecons>>,
 }
@@ -258,12 +258,14 @@ pub(crate) fn encode_layers(
     frames: impl IntoIterator<Item = SourceFrame>,
 ) -> (Vec<Packet>, LayeredRecons) {
     let recons = Arc::default();
-    let coder = LayeredRecording {
-        coder: IntraFrameCoder::new(cfg).unwrap(),
-        bit_depth: cfg.bit_depth,
-        recons: Arc::clone(&recons),
-    };
-    let mut encoder = Encoder::with_coder(cfg.clone(), Box::new(coder)).unwrap();
+    let encoder = Encoder::new(cfg.clone()).unwrap();
+    let mut encoder = encoder.with_wrapped_coders(|coder| {
+        Box::new(LayeredRecording {
+            coder,
+            bit_depth: cfg.bit_depth,
+            recons: Arc::clone(&recons),
+        })
+    });
     let mut packets = Vec::new();
     for frame in frames {
         encoder.send_frame(frame).unwrap();

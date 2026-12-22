@@ -243,7 +243,7 @@ fn check(
         exceeded("BitRate", u64::from(kbps) * 1000, max_bitrate)?;
     }
     if config.decoder_model {
-        let decode_count = 1 + u128::from(preset.intrabc || preset.screen_detect);
+        let decode_count = 1 + u128::from(preset.intrabc);
         exceeded(
             "LumaSampleCount * DecodeCount per DecCT",
             per_second(u128::from(width * height) * decode_count),
@@ -263,11 +263,8 @@ fn check(
 
 /// Whether a frame that is not a closed-loop key frame can have
 /// `DecodeCount` 2: an open-loop key frame with IntraBC and in-loop filters.
-///
-/// shortcut: the screen-content row can turn IntraBC on after setup, so
-/// screen detection counts as IntraBC; upgrade when setup knows the row.
 fn decodes_twice(preset: &PresetParams) -> bool {
-    (preset.intrabc || preset.screen_detect) && preset.open_loop_key > 0
+    preset.intrabc && preset.open_loop_key > 0
 }
 
 /// Sets the [`Config::decoder_model`] fields of `params`: one decoding tick
