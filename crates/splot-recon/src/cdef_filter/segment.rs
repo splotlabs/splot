@@ -16,7 +16,7 @@ use byte_filter::{
 };
 #[cfg(target_arch = "x86_64")]
 use fearless_simd::Avx2;
-use fearless_simd::{i8x16, i8x32, u8x32, u64x2, u64x4};
+use fearless_simd::{i8x16, i8x32, u8x32, u64x4};
 use luma_bytes::*;
 use pair_bytes::*;
 
@@ -25,15 +25,13 @@ const LUMA_SEGMENT_AREA: usize = 8 * (CDEF_SEGMENT_BLOCKS - 1) + CDEF_SEGMENT_BL
 const PAIR_SEGMENT_AREA: usize = 8 * (CDEF_SEGMENT_BLOCKS - 1) + CDEF_PAIR_SEGMENT_BLOCK_AREA;
 const PAIR_ROWS: usize = 4 + 2 * TAP_REACH;
 const PAIR_SPAN: usize = CDEF_PAIR_SEGMENT_STRIDE / 2;
-const LUMA_BLOCK_BYTES: usize = CDEF_SEGMENT_BLOCK_AREA + 8;
-const PAIR_BLOCK_BYTES: usize = CDEF_PAIR_SEGMENT_BLOCK_AREA + 8;
 
-/// The tap rows of one luma row segment of `CDEF_SEGMENT_BLOCKS` 8x8 blocks at `CDEF_SEGMENT_STRIDE` lanes per row, and the least and greatest sample of each block's 12x12 window.
+/// The tap rows of one luma row segment of `CDEF_SEGMENT_BLOCKS` 8x8 blocks, 16-bit samples at `CDEF_SEGMENT_STRIDE` lanes per row or 8-bit samples in one window per block, and the least and greatest sample of each block's 12x12 window.
 pub struct CdefLumaSegment {
     pad: [u16; LUMA_SEGMENT_AREA],
     bytes: [u8; LUMA_BYTES_AREA],
-    has_bytes: bool,
-    has_pad: bool,
+    /// The size of the gathered samples in bytes, 0 until a gather succeeds.
+    sample_size: usize,
     ranges: [[u16; 2]; CDEF_SEGMENT_BLOCKS],
 }
 
@@ -42,23 +40,22 @@ impl Default for CdefLumaSegment {
         Self {
             pad: [0; LUMA_SEGMENT_AREA],
             bytes: [0; LUMA_BYTES_AREA],
-            has_bytes: false,
-            has_pad: true,
+            sample_size: 0,
             ranges: [[0; 2]; CDEF_SEGMENT_BLOCKS],
         }
     }
 }
 
 macro_rules! run_gather {
-    ($backend:expr, $call:ident $(::<$($g:tt),*>)? ($($arg:expr),* $(,)?)) => {{
+    ($backend:expr, $call:ident($($arg:expr),* $(,)?)) => {{
         #[cfg(target_arch = "x86_64")]
         let res = if let Some(avx2) = $backend.avx2_token() {
-            splot_core::in_scope!(avx2, $call $(::<_, _, $($g),*>)? (avx2, MinPos, $($arg),*))
+            splot_core::in_scope!(avx2, $call(avx2, MinPos, $($arg),*))
         } else {
-            splot_core::with_simd!($backend, simd => $call $(::<_, _, $($g),*>)? (simd, Reduced, $($arg),*))
+            splot_core::with_simd!($backend, simd => $call(simd, Reduced, $($arg),*))
         };
         #[cfg(not(target_arch = "x86_64"))]
-        let res = splot_core::with_simd!($backend, simd => $call $(::<_, _, $($g),*>)? (simd, Reduced, $($arg),*));
+        let res = splot_core::with_simd!($backend, simd => $call(simd, Reduced, $($arg),*));
         res
     }};
 }
@@ -66,31 +63,22 @@ macro_rules! run_gather {
 impl CdefLumaSegment {
     /// Copies the tap rows of the segment whose first block starts at column `origin.0`, row `origin.1` of `samples` using `backend`.
     #[inline]
-    pub fn gather_with<T: crate::ReconSample>(
+    pub fn gather_with(
         &mut self,
         backend: SimdBackend,
-        samples: &[T],
+        samples: &[u16],
         width: usize,
         stride: usize,
         origin: (usize, usize),
     ) -> bool {
         let ranges = run_gather!(
             backend,
-            gather_luma_with(
-                samples,
-                width,
-                stride,
-                (&mut self.pad, &mut self.bytes),
-                origin
-            )
+            gather_luma_with(samples, width, stride, &mut self.pad, origin)
         );
-        self.ranges = ranges.unwrap_or([[0, u16::MAX]; CDEF_SEGMENT_BLOCKS]);
-        self.has_bytes = ranges.is_some() && T::u8_slice(samples).is_some();
-        self.has_pad = ranges.is_some();
-        ranges.is_some()
+        self.finish::<u16>(ranges)
     }
 
-    /// Gathers 8-bit samples into the byte scratch alone using `backend`.
+    /// `gather_with` for 8-bit samples.
     #[inline]
     pub fn gather_bytes_with(
         &mut self,
@@ -104,40 +92,28 @@ impl CdefLumaSegment {
             backend,
             gather_luma_bytes_with(samples, width, stride, &mut self.bytes, origin)
         );
+        self.finish::<u8>(ranges)
+    }
+
+    #[inline]
+    fn finish<T>(&mut self, ranges: Option<[[u16; 2]; CDEF_SEGMENT_BLOCKS]>) -> bool {
         self.ranges = ranges.unwrap_or([[0, u16::MAX]; CDEF_SEGMENT_BLOCKS]);
-        self.has_bytes = ranges.is_some();
-        self.has_pad = false;
+        self.sample_size = if ranges.is_some() { size_of::<T>() } else { 0 };
         ranges.is_some()
     }
 
     #[inline]
-    fn block_bytes(&self, block: usize) -> Option<&[u8; LUMA_BLOCK_BYTES]> {
-        if !self.has_pad || !self.has_bytes || block >= CDEF_SEGMENT_BLOCKS {
-            return None;
-        }
-        self.bytes.get(8 * block..)?.first_chunk()
-    }
-
-    #[inline]
-    fn padded_block_bytes(&self, block: usize) -> Option<&[u8; LUMA_PADDED_BYTES]> {
-        if self.has_pad || !self.has_bytes || block >= CDEF_SEGMENT_BLOCKS {
+    fn block_bytes(&self, block: usize) -> Option<&[u8; LUMA_PADDED_BYTES]> {
+        if self.sample_size != size_of::<u8>() || block >= CDEF_SEGMENT_BLOCKS {
             return None;
         }
         self.bytes.get(LUMA_BYTE_BLOCK * block..)?.first_chunk()
     }
 
-    /// The scratch from the first tap-reach lane of block `block` on, or `None` when `block` is not below `CDEF_SEGMENT_BLOCKS`.
+    /// The gathered 16-bit samples from the first tap-reach lane of block `block` on, or `None` when `block` is not below `CDEF_SEGMENT_BLOCKS` or no 16-bit gather succeeded.
     #[inline]
     pub fn block(&self, block: usize) -> Option<&[u16; CDEF_SEGMENT_BLOCK_AREA]> {
-        if !self.has_pad {
-            return None;
-        }
-        self.scratch(block)
-    }
-
-    #[inline]
-    fn scratch(&self, block: usize) -> Option<&[u16; CDEF_SEGMENT_BLOCK_AREA]> {
-        if block >= CDEF_SEGMENT_BLOCKS {
+        if self.sample_size != size_of::<u16>() || block >= CDEF_SEGMENT_BLOCKS {
             return None;
         }
         self.pad.get(8 * block..)?.first_chunk()
@@ -150,12 +126,12 @@ impl CdefLumaSegment {
     }
 }
 
-/// The tap rows of one row segment of both chroma planes, interleaved as for `cdef_filter_block_chroma_pair_with` at `CDEF_PAIR_SEGMENT_STRIDE` lanes per row, and for each 4x4 block the larger of its two planes' window ranges (greatest minus least sample).
+/// The tap rows of one row segment of both chroma planes, interleaved as for `cdef_filter_block_chroma_pair_with`, 16-bit samples at `CDEF_PAIR_SEGMENT_STRIDE` lanes per row or 8-bit samples in one window per block, and for each 4x4 block the larger of its two planes' window ranges (greatest minus least sample).
 pub struct CdefPairSegment {
     pad: [u16; PAIR_SEGMENT_AREA],
     bytes: [u8; PAIR_BYTES_AREA],
-    has_bytes: bool,
-    bytes_only: bool,
+    /// The size of the gathered samples in bytes, 0 until a gather succeeds.
+    sample_size: usize,
     ranges: [u16; CDEF_SEGMENT_BLOCKS],
 }
 
@@ -164,8 +140,7 @@ impl Default for CdefPairSegment {
         Self {
             pad: [0; PAIR_SEGMENT_AREA],
             bytes: [0; PAIR_BYTES_AREA],
-            has_bytes: false,
-            bytes_only: false,
+            sample_size: 0,
             ranges: [0; CDEF_SEGMENT_BLOCKS],
         }
     }
@@ -174,57 +149,59 @@ impl Default for CdefPairSegment {
 impl CdefPairSegment {
     /// Gathers the two chroma planes `u` and `v` using `backend`.
     #[inline]
-    pub fn gather_with<T: crate::ReconSample>(
+    pub fn gather_with(
         &mut self,
         backend: SimdBackend,
-        u: &[T],
-        v: &[T],
-        width: usize,
-        stride: usize,
-        origin: (usize, usize),
-    ) -> bool {
-        self.gather_with_mode::<T, false>(backend, u, v, width, stride, origin)
-    }
-
-    #[inline]
-    fn gather_with_mode<T: crate::ReconSample, const PACKED: bool>(
-        &mut self,
-        backend: SimdBackend,
-        u: &[T],
-        v: &[T],
+        u: &[u16],
+        v: &[u16],
         width: usize,
         stride: usize,
         origin: (usize, usize),
     ) -> bool {
         let ranges = run_gather!(
             backend,
-            gather_pair_with::<T, PACKED>(
-                u,
-                v,
-                width,
-                stride,
-                (&mut self.pad, &mut self.bytes),
-                origin
-            )
+            gather_pair_with([u, v], width, stride, &mut self.pad, origin)
         );
+        self.finish::<u16>(ranges)
+    }
+
+    /// `gather_with` for 8-bit samples.
+    #[inline]
+    pub fn gather_bytes_with(
+        &mut self,
+        backend: SimdBackend,
+        u: &[u8],
+        v: &[u8],
+        width: usize,
+        stride: usize,
+        origin: (usize, usize),
+    ) -> bool {
+        let ranges = run_gather!(
+            backend,
+            gather_pair_bytes_with([u, v], width, stride, &mut self.bytes, origin)
+        );
+        self.finish::<u8>(ranges)
+    }
+
+    #[inline]
+    fn finish<T>(&mut self, ranges: Option<[u16; CDEF_SEGMENT_BLOCKS]>) -> bool {
         self.ranges = ranges.unwrap_or([u16::MAX; CDEF_SEGMENT_BLOCKS]);
-        self.has_bytes = ranges.is_some() && (PACKED || T::u8_slice(u).is_some());
-        self.bytes_only = PACKED;
+        self.sample_size = if ranges.is_some() { size_of::<T>() } else { 0 };
         ranges.is_some()
     }
 
     #[inline]
-    fn block_bytes(&self, block: usize) -> Option<&[u8; PAIR_BLOCK_BYTES]> {
-        if self.bytes_only || !self.has_bytes || block >= CDEF_SEGMENT_BLOCKS {
+    fn block_bytes(&self, block: usize) -> Option<&[u8; PAIR_PADDED_BYTES]> {
+        if self.sample_size != size_of::<u8>() || block >= CDEF_SEGMENT_BLOCKS {
             return None;
         }
-        self.bytes.get(8 * block..)?.first_chunk()
+        self.bytes.get(PAIR_BYTE_BLOCK * block..)?.first_chunk()
     }
 
     /// `CdefLumaSegment::block` for the interleaved chroma pair.
     #[inline]
     pub fn block(&self, block: usize) -> Option<&[u16; CDEF_PAIR_SEGMENT_BLOCK_AREA]> {
-        if self.bytes_only || block >= CDEF_SEGMENT_BLOCKS {
+        if self.sample_size != size_of::<u16>() || block >= CDEF_SEGMENT_BLOCKS {
             return None;
         }
         self.pad.get(8 * block..)?.first_chunk()
@@ -314,13 +291,13 @@ fn window_bounds<S: SimdToken, R: LaneBounds<S>>(
 }
 
 #[inline(always)]
-fn gather_luma_with<S: SimdToken, R: LaneBounds<S>, T: crate::ReconSample>(
+fn gather_luma_with<S: SimdToken, R: LaneBounds<S>>(
     simd: S,
     reduce: R,
-    samples: &[T],
+    samples: &[u16],
     width: usize,
     stride: usize,
-    (pad, bytes): (&mut [u16; LUMA_SEGMENT_AREA], &mut [u8; LUMA_BYTES_AREA]),
+    pad: &mut [u16; LUMA_SEGMENT_AREA],
     origin: (usize, usize),
 ) -> Option<[[u16; 2]; CDEF_SEGMENT_BLOCKS]> {
     const STARTS: [usize; 5] = [0, 8, 16, 24, CDEF_SEGMENT_STRIDE - 8];
@@ -335,22 +312,7 @@ fn gather_luma_with<S: SimdToken, R: LaneBounds<S>, T: crate::ReconSample>(
         let dst = pad
             .get_mut(row * CDEF_SEGMENT_STRIDE..)?
             .first_chunk_mut::<CDEF_SEGMENT_STRIDE>()?;
-        let chunks = if let Some(src) = T::u8_slice(src) {
-            let (head, tail) = (
-                u8x32::from_slice(simd, &src[..32]),
-                u8x32::from_slice(simd, &src[4..36]),
-            );
-            let bias = u8x32::splat(simd, 0x80);
-            let row_bytes = bytes
-                .get_mut(row * CDEF_SEGMENT_STRIDE..)?
-                .first_chunk_mut::<CDEF_SEGMENT_STRIDE>()?;
-            (head ^ bias).store_slice(&mut row_bytes[..32]);
-            (tail ^ bias).store_slice(&mut row_bytes[4..]);
-            byte_eighths(simd, head, tail)
-        } else {
-            let src = T::u16_slice(src)?;
-            STARTS.map(|start| u16x8::from_slice(simd, &src[start..start + 8]))
-        };
+        let chunks = STARTS.map(|start| u16x8::from_slice(simd, &src[start..start + 8]));
         for (chunk, (start, lanes)) in STARTS.into_iter().zip(chunks).enumerate() {
             lanes.store_slice(&mut dst[start..start + 8]);
             min[chunk] = min[chunk].min(lanes);
@@ -358,14 +320,6 @@ fn gather_luma_with<S: SimdToken, R: LaneBounds<S>, T: crate::ReconSample>(
         }
     }
     Some(segment_bounds(simd, reduce, min, max))
-}
-
-#[expect(clippy::inline_always, reason = "measured CDEF gather hot path")]
-#[inline(always)]
-fn byte_eighths<S: SimdToken>(simd: S, head: u8x32<S>, tail: u8x32<S>) -> [u16x8<S>; 5] {
-    let (first, second) = simd.widen_u8x32(head);
-    let ((a, b), (c, d)) = (simd.split_u16x16(first), simd.split_u16x16(second));
-    [a, b, c, d, simd.split_u16x16(simd.widen_u8x32(tail).1).1]
 }
 
 #[expect(clippy::inline_always, reason = "measured CDEF gather hot path")]
@@ -390,61 +344,18 @@ fn segment_bounds<S: SimdToken, R: LaneBounds<S>>(
 
 #[expect(clippy::inline_always, reason = "measured CDEF gather hot path")]
 #[inline(always)]
-#[expect(clippy::too_many_arguments)]
-fn gather_pair_with<S: SimdToken, R: LaneBounds<S>, T: crate::ReconSample, const PACKED: bool>(
+fn gather_pair_with<S: SimdToken, R: LaneBounds<S>>(
     simd: S,
     reduce: R,
-    u_samples: &[T],
-    v_samples: &[T],
+    [u_samples, v_samples]: [&[u16]; 2],
     width: usize,
     stride: usize,
-    (pad, bytes): (&mut [u16; PAIR_SEGMENT_AREA], &mut [u8; PAIR_BYTES_AREA]),
+    pad: &mut [u16; PAIR_SEGMENT_AREA],
     origin: (usize, usize),
 ) -> Option<[u16; CDEF_SEGMENT_BLOCKS]> {
     const { assert!(CDEF_SEGMENT_BLOCKS == 4 && PAIR_SPAN == 20) };
     let u_rows = reach_rows(u_samples, width, stride, origin, (PAIR_SPAN, PAIR_ROWS))?;
     let v_rows = reach_rows(v_samples, width, stride, origin, (PAIR_SPAN, PAIR_ROWS))?;
-    if let (Some(u_rows), Some(v_rows)) = (T::u8_slice(u_rows), T::u8_slice(v_rows)) {
-        let bias = u8x16::splat(simd, 0x80);
-        let mut min = [[u8x16::splat(simd, u8::MAX); 2]; 2];
-        let mut max = [[u8x16::splat(simd, 0); 2]; 2];
-        for row in 0..PAIR_ROWS {
-            let rows = [u_rows, v_rows].map(|rows| rows.get(row * stride..)?.get(..PAIR_SPAN));
-            let [Some(u_row), Some(v_row)] = rows else {
-                return None;
-            };
-            for (half, start) in [0, PAIR_SPAN - 16].into_iter().enumerate() {
-                let planes =
-                    [u_row, v_row].map(|row| u8x16::from_slice(simd, &row[start..start + 16]));
-                for plane in 0..2 {
-                    min[plane][half] = min[plane][half].min(planes[plane]);
-                    max[plane][half] = max[plane][half].max(planes[plane]);
-                }
-                let pairs = [
-                    simd.zip_low_u8x16(planes[0], planes[1]),
-                    simd.zip_high_u8x16(planes[0], planes[1]),
-                ];
-                for (index, pair) in pairs.into_iter().enumerate() {
-                    let at = if PACKED {
-                        let block = 2 * index + half;
-                        block * PAIR_BYTE_BLOCK + row * LUMA_BYTE_STRIDE
-                    } else {
-                        row * CDEF_PAIR_SEGMENT_STRIDE + 2 * start + 16 * index
-                    };
-                    (pair ^ bias).store_slice(&mut bytes[at..at + 16]);
-                    if !PACKED {
-                        widen_u8(simd, pair).store_slice(&mut pad[at..at + 16]);
-                    }
-                }
-            }
-        }
-        let chunks = |[head, tail]: [u8x16<S>; 2]| {
-            let (first, second) = simd.split_u16x16(widen_u8(simd, head));
-            [first, second, simd.split_u16x16(widen_u8(simd, tail)).1]
-        };
-        return Some(pair_ranges(simd, reduce, min.map(chunks), max.map(chunks)));
-    }
-    let (u_rows, v_rows) = (T::u16_slice(u_rows)?, T::u16_slice(v_rows)?);
     let mut min = [[u16x8::splat(simd, u16::MAX); 3]; 2];
     let mut max = [[u16x8::splat(simd, 0); 3]; 2];
     for row in 0..PAIR_ROWS {
@@ -513,18 +424,13 @@ fn pair_eighths<S: SimdToken>(simd: S, row: &[u16; PAIR_SPAN]) -> [u16x8<S>; 3] 
 fn pair_segment_with<S: SimdToken, Q: QuadLanes<S>>(
     simd: S,
     quads: Q,
-    (pad, bytes): (
-        &[u16; CDEF_PAIR_SEGMENT_BLOCK_AREA],
-        Option<&[u8; PAIR_BLOCK_BYTES]>,
-    ),
+    pad: &[u16; CDEF_PAIR_SEGMENT_BLOCK_AREA],
     range: u16,
     plan: &CdefFilterPlan,
     out: &mut [u16; CDEF_PAIR_OUTPUT],
 ) -> bool {
     const SPAN: usize = 3 * CDEF_PAIR_SEGMENT_STRIDE + 8;
     const AREA: usize = CDEF_PAIR_SEGMENT_BLOCK_AREA;
-    const SPAN8: usize = SPAN + 8;
-    const AREA8: usize = PAIR_BLOCK_BYTES;
     const STRIDE: usize = CDEF_PAIR_SEGMENT_STRIDE;
     let starts = &CDEF_PAIR_SEGMENT_TAP_STARTS;
     let filter = &plan.filter;
@@ -548,21 +454,6 @@ fn pair_segment_with<S: SimdToken, Q: QuadLanes<S>>(
         CDEF_LINEAR => return clamped!(false),
         CDEF_CLAMPED => return clamped!(true),
         _ => {}
-    }
-    if let (Some(bytes), true) = (bytes, plan.wide8) {
-        let mut rows = [0; 32];
-        return cdef_by_families!(
-            filter,
-            cdef_filter_rows_wide8::<S, Q, STRIDE, 4, 4, SPAN8, AREA8, CDEF_GENERAL>(
-                simd,
-                quads,
-                (bytes, plan, starts),
-                (&mut rows, 8)
-            ),
-            return copy!().is_some()
-        )
-        .and_then(|()| widen_rows(simd, &rows, (&mut out[..], 8)))
-        .is_some();
     }
     if Q::QUAD && plan.quad_diffs {
         return if plan.i8_diffs {
@@ -778,30 +669,17 @@ impl QuadLanes<Avx2> for InLane {
 fn luma_segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
     simd: S,
     quads: Q,
-    (pad, bytes): (
-        &[u16; CDEF_SEGMENT_BLOCK_AREA],
-        Option<&[u8; LUMA_BLOCK_BYTES]>,
-    ),
-    range: Option<[u16; 2]>,
+    pad: &[u16; CDEF_SEGMENT_BLOCK_AREA],
+    [base, max]: [u16; 2],
     plan: &CdefFilterPlan,
     (out, out_stride): (&mut [T], usize),
 ) -> bool {
     const SPAN: usize = 7 * CDEF_SEGMENT_STRIDE + 8;
     const AREA: usize = CDEF_SEGMENT_BLOCK_AREA;
-    const SPAN8: usize = SPAN + 8;
-    const AREA8: usize = LUMA_BLOCK_BYTES;
     const STRIDE: usize = CDEF_SEGMENT_STRIDE;
     let starts = &CDEF_SEGMENT_TAP_STARTS;
     let filter = &plan.filter;
     let args = (pad, 8, filter, starts, &mut *out, out_stride);
-    let Some([base, max]) = range else {
-        return cdef_filter_block_rows::<S, _, 8, false, STRIDE, 2, 8, SPAN, AREA>(
-            simd,
-            args,
-            plan.i8_diffs,
-        )
-        .is_some();
-    };
     let range = i32::from(max) - i32::from(base);
     macro_rules! copy {
         () => {
@@ -822,22 +700,6 @@ fn luma_segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
         CDEF_LINEAR => return clamped!(false),
         CDEF_CLAMPED => return clamped!(true),
         _ => {}
-    }
-    if let (Some(bytes), true) = (bytes, plan.wide8) {
-        let mut rows = [0; 64];
-        let target = T::u8_slice_mut(&mut *out).map_or((&mut rows[..], 8), |out| (out, out_stride));
-        return cdef_by_families!(
-            filter,
-            cdef_filter_rows_wide8::<S, Q, STRIDE, 2, 8, SPAN8, AREA8, CDEF_GENERAL>(
-                simd,
-                quads,
-                (bytes, plan, starts),
-                target
-            ),
-            return copy!().is_some()
-        )
-        .and_then(|()| widen_rows(simd, &rows, (out, out_stride)))
-        .is_some();
     }
     macro_rules! quad {
         ($mode:ident, $base:expr) => {
@@ -880,29 +742,25 @@ fn luma_segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
         .is_some()
 }
 
+#[expect(clippy::inline_always, reason = "measured CDEF hot path")]
 #[inline(always)]
-fn luma_wide8_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
+fn luma_wide8_with<S: SimdToken, Q: QuadLanes<S>>(
     simd: S,
     quads: Q,
-    bytes: Option<&[u8; LUMA_PADDED_BYTES]>,
+    bytes: &[u8; LUMA_PADDED_BYTES],
     range: i32,
     plan: &CdefFilterPlan,
-    (out, out_stride): (&mut [T], usize),
+    target: (&mut [u8], usize),
 ) -> bool {
-    const STRIDE: usize = LUMA_BYTE_STRIDE;
-    const SPAN8: usize = LUMA_BYTE_SPAN;
-    const AREA8: usize = LUMA_PADDED_BYTES;
-    let (Some(bytes), true) = (bytes, plan.wide8) else {
+    if !plan.wide8 {
         return false;
-    };
+    }
     let inputs = (bytes, plan, &LUMA_BYTE_STARTS);
-    let mut rows = [0; 64];
-    let target = T::u8_slice_mut(&mut *out).map_or((&mut rows[..], 8), |out| (out, out_stride));
     macro_rules! run {
         ($mode:ident) => {
             cdef_by_families!(
                 plan.filter,
-                cdef_filter_rows_wide8::<S, Q, STRIDE, 2, 8, SPAN8, AREA8, $mode>(
+                cdef_filter_rows_wide8::<S, Q, 2, 8, LUMA_BYTE_SPAN, LUMA_PADDED_BYTES, $mode>(
                     simd, quads, inputs, target
                 ),
                 return true
@@ -914,7 +772,6 @@ fn luma_wide8_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample>(
         CDEF_CLAMPED => run!(CDEF_CLAMPED),
         _ => run!(CDEF_GENERAL),
     }
-    .and_then(|()| widen_rows(simd, &rows, (out, out_stride)))
     .is_some()
 }
 
@@ -1039,7 +896,6 @@ pub struct CdefUnitFilters {
     dirs: [[usize; 8]; 2],
     luma_active: bool,
     directions: bool,
-    luma_bytes: bool,
 }
 
 impl CdefUnitFilters {
@@ -1058,13 +914,7 @@ impl CdefUnitFilters {
             dirs,
             luma_active: strengths.y_sec != 0 || pri_base != 0,
             directions: pri_base != 0 || strengths.uv_pri != 0,
-            luma_bytes: strengths.coeff_shift == 0 && luma.iter().all(|plan| plan.wide8),
         }
-    }
-
-    /// Whether every luma filter of the unit, over every variance, fits the 32-lane kernel of 8-bit samples, so that a segment gathered with `CdefLumaSegment::gather_bytes_with` filters.
-    pub fn luma_bytes_suffice(&self) -> bool {
-        self.luma_bytes
     }
 
     #[expect(clippy::inline_always, reason = "measured CDEF per-block hot path")]
@@ -1097,7 +947,7 @@ pub type CdefSegmentOutput<'a, T> = (
     Option<(&'a CdefPairSegment, [(&'a mut [T], usize); 2])>,
 );
 
-/// Variant of `cdef_filter_segment_with` using the caller's startup-selected SIMD backend `backend`.
+/// Filters the `blocks` of `segment` into `output` with the filters of `unit` using the caller's startup-selected SIMD backend `backend`; `false` when a plane was not gathered from samples of type `T`, `output` is too small, or the 8-bit kernel cannot hold a strength, which no § 5.18.7.10 value reaches.
 #[inline(never)]
 pub fn cdef_filter_segment_with<T: crate::ReconSample>(
     backend: SimdBackend,
@@ -1107,21 +957,14 @@ pub fn cdef_filter_segment_with<T: crate::ReconSample>(
     fill_flat: [bool; 3],
     output: CdefSegmentOutput<'_, T>,
 ) -> bool {
-    let bytes = !segment.has_pad
-        && size_of::<T>() == 1
-        && output
-            .1
-            .as_ref()
-            .is_none_or(|(pair, _)| pair.bytes_only && pair.has_bytes);
-    if bytes {
+    if const { size_of::<T>() == 1 } {
         segment_backend::<T, true>(backend, segment, unit, blocks, fill_flat, output)
     } else {
         segment_backend::<T, false>(backend, segment, unit, blocks, fill_flat, output)
     }
 }
 
-/// [`segment_with`] on `backend`; `BYTES` compiles the loop for a bytes-only
-/// 8-bit segment without the padded `u16` paths.
+/// [`segment_with`] on `backend`; `BYTES` compiles the loop for 8-bit samples.
 #[inline(never)]
 fn segment_backend<T: crate::ReconSample, const BYTES: bool>(
     backend: SimdBackend,
@@ -1171,7 +1014,6 @@ fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample, const BYTE
         return false;
     }
     let shift = unit.luma[0].filter.coeff_shift;
-    let padded = !BYTES && segment.has_pad;
     let has_chroma = chroma.is_some();
     // All searches run first: they overlap, and no filter waits for its tap offsets.
     let mut directions = [(0, 0); CDEF_SEGMENT_BLOCKS];
@@ -1182,16 +1024,18 @@ fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample, const BYTE
         if !unit.directions || flat || !filtered {
             continue;
         }
-        directions[block] = if let (true, Some(luma)) = (padded, segment.scratch(block)) {
-            quads.direction(
-                simd,
-                cdef_direction_input::<_, CDEF_SEGMENT_STRIDE, _>(simd, luma, shift),
-            )
-        } else if let Some(bytes) = segment.padded_block_bytes(block) {
-            quads.direction(simd, direction_byte_rows(simd, bytes))
+        let rows = if BYTES {
+            let Some(bytes) = segment.block_bytes(block) else {
+                return false;
+            };
+            direction_byte_rows(simd, bytes)
         } else {
-            return false;
+            let Some(luma) = segment.block(block) else {
+                return false;
+            };
+            cdef_direction_input::<_, CDEF_SEGMENT_STRIDE, _>(simd, luma, shift)
         };
+        directions[block] = quads.direction(simd, rows);
     }
     for (block, filters) in blocks.into_iter().enumerate() {
         let chroma_block = chroma.as_mut().filter(|_| filters.chroma);
@@ -1201,14 +1045,7 @@ fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample, const BYTE
         let Some([least, greatest]) = segment.range(block) else {
             return false;
         };
-        let packed = segment.padded_block_bytes(block);
-        let luma = match (BYTES, segment.scratch(block)) {
-            (true, _) => None,
-            (false, Some(luma)) => Some(luma),
-            (false, None) => return false,
-        };
-        let use_range = filters.luma && unit.luma_active;
-        let luma_flat = use_range && least == greatest;
+        let luma_flat = filters.luma && unit.luma_active && least == greatest;
         let (y_dir, var) = directions[block];
         let [y_plan, uv_plan] = unit.block(y_dir, var);
         if filters.luma && (y_plan.filter.pri_str != 0 || y_plan.filter.sec_str != 0) {
@@ -1217,18 +1054,19 @@ fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample, const BYTE
             };
             let written = if luma_flat {
                 !fill_flat[0] || fill_rows(out, luma_stride, 8, least).is_some()
-            } else if let (true, Some(luma)) = (padded, luma) {
-                luma_segment_with(
-                    simd,
-                    quads,
-                    (luma, segment.block_bytes(block)),
-                    Some([least, greatest]),
-                    &y_plan,
-                    (out, luma_stride),
-                )
-            } else {
+            } else if BYTES {
+                let (Some(bytes), Some(out)) = (segment.block_bytes(block), T::u8_slice_mut(out))
+                else {
+                    return false;
+                };
                 let range = i32::from(greatest) - i32::from(least);
-                luma_wide8_with(simd, quads, packed, range, &y_plan, (out, luma_stride))
+                luma_wide8_with(simd, quads, bytes, range, &y_plan, (out, luma_stride))
+            } else {
+                let Some(luma) = segment.block(block) else {
+                    return false;
+                };
+                let target = (out, luma_stride);
+                luma_segment_with(simd, quads, luma, [least, greatest], &y_plan, target)
             };
             if !written {
                 return false;
@@ -1247,7 +1085,14 @@ fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample, const BYTE
         let (Some(u), Some(v)) = (u.get_mut(4 * block..), v.get_mut(4 * block..)) else {
             return false;
         };
-        let written = if let Some(bytes) = pair.padded_block_bytes(block) {
+        let written = if BYTES {
+            let (Some(bytes), Some(u), Some(v)) = (
+                pair.block_bytes(block),
+                T::u8_slice_mut(u),
+                T::u8_slice_mut(v),
+            ) else {
+                return false;
+            };
             filter_byte_pair(
                 simd,
                 quads,
@@ -1258,7 +1103,7 @@ fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample, const BYTE
                 [(u, *u_stride), (v, *v_stride)],
             )
         } else {
-            let (false, Some(pad)) = (BYTES, pair.block(block)) else {
+            let Some(pad) = pair.block(block) else {
                 return false;
             };
             if range == 0 {
@@ -1266,14 +1111,8 @@ fn segment_with<S: SimdToken, Q: QuadLanes<S>, T: crate::ReconSample, const BYTE
                     && (!fill_flat[2] || fill_rows(v, *v_stride, 4, pad[1]).is_some())
             } else {
                 let mut output = [0u16; CDEF_PAIR_OUTPUT];
-                pair_segment_with(
-                    simd,
-                    quads,
-                    (pad, pair.block_bytes(block)),
-                    range,
-                    &uv_plan,
-                    &mut output,
-                ) && publish_pair(simd, &output, [(u, *u_stride), (v, *v_stride)]).is_some()
+                pair_segment_with(simd, quads, pad, range, &uv_plan, &mut output)
+                    && publish_pair(simd, &output, [(u, *u_stride), (v, *v_stride)]).is_some()
             }
         };
         if !written {
@@ -1347,24 +1186,6 @@ fn store_lanes<S: SimdToken, T: crate::ReconSample>(
         stride,
         [0, 1, 2, 3],
     )
-}
-
-/// Writes 8-sample rows filtered as bytes into 16-bit storage; 8-bit storage already holds them.
-#[expect(clippy::inline_always, reason = "measured CDEF hot path")]
-#[inline(always)]
-fn widen_rows<S: SimdToken, T: crate::ReconSample>(
-    simd: S,
-    rows: &[u8],
-    (out, stride): (&mut [T], usize),
-) -> Option<()> {
-    if let Some(out) = T::u16_slice_mut(out) {
-        let stride = (8..=(1 << 24)).contains(&stride).then_some(stride)?;
-        for (row, &src) in rows.as_chunks::<8>().0.iter().enumerate() {
-            let (wide, _) = simd.widen_u8x16(u64x2::splat(simd, u64::from_ne_bytes(src)).bitcast());
-            wide.store_slice(out.get_mut(row * stride..)?.get_mut(..8)?);
-        }
-    }
-    Some(())
 }
 
 #[expect(clippy::inline_always, reason = "measured CDEF hot path")]

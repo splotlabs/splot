@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Padded byte windows for the bytes-only luma segment.
+//! Byte windows of the 8-bit luma segment.
 
 use super::*;
 
@@ -55,6 +55,14 @@ pub(super) fn gather_luma_bytes_with<S: SimdToken, R: LaneBounds<S>>(
     }
     let chunks = |[head, tail]: [u8x32<S>; 2]| byte_eighths(simd, head, tail);
     Some(segment_bounds(simd, reduce, chunks(min), chunks(max)))
+}
+
+#[expect(clippy::inline_always, reason = "measured CDEF gather hot path")]
+#[inline(always)]
+fn byte_eighths<S: SimdToken>(simd: S, head: u8x32<S>, tail: u8x32<S>) -> [u16x8<S>; 5] {
+    let (first, second) = simd.widen_u8x32(head);
+    let ((a, b), (c, d)) = (simd.split_u16x16(first), simd.split_u16x16(second));
+    [a, b, c, d, simd.split_u16x16(simd.widen_u8x32(tail).1).1]
 }
 
 #[expect(clippy::inline_always, reason = "measured CDEF direction hot path")]

@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Padded byte windows for native 8-bit chroma pairs.
+//! Byte windows of the 8-bit chroma pair segment.
 
 use super::*;
 
 pub(super) const PAIR_BYTE_BLOCK: usize = PAIR_ROWS * LUMA_BYTE_STRIDE;
 const PAIR_BYTE_SPAN: usize = 2 * LUMA_BYTE_STRIDE + 32;
-const PAIR_PADDED_BYTES: usize = u8::MAX as usize + PAIR_BYTE_SPAN;
+pub(super) const PAIR_PADDED_BYTES: usize = u8::MAX as usize + PAIR_BYTE_SPAN;
 pub(super) const PAIR_BYTES_AREA: usize =
     (CDEF_SEGMENT_BLOCKS - 1) * PAIR_BYTE_BLOCK + PAIR_PADDED_BYTES;
 const PAIR_BYTE_STARTS: CdefTapStarts = cdef_tap_starts(
@@ -15,48 +15,61 @@ const PAIR_BYTE_STARTS: CdefTapStarts = cdef_tap_starts(
     2 * LUMA_BYTE_STRIDE + 2 * TAP_REACH,
 );
 
-impl CdefUnitFilters {
-    /// Whether `CdefPairSegment::gather_bytes_with` suffices for the unit's chroma filter.
-    pub fn chroma_bytes_suffice(&self) -> bool {
-        self.chroma.filter.coeff_shift == 0 && self.chroma.wide8
-    }
-}
-
-impl CdefPairSegment {
-    /// Gathers the chroma pair as bytes for `cdef_filter_segment_with` using `backend`.
-    #[inline]
-    pub fn gather_bytes_with(
-        &mut self,
-        backend: SimdBackend,
-        u: &[u8],
-        v: &[u8],
-        width: usize,
-        stride: usize,
-        origin: (usize, usize),
-    ) -> bool {
-        self.gather_with_mode::<u8, true>(backend, u, v, width, stride, origin)
-    }
-
-    #[inline]
-    pub(super) fn padded_block_bytes(&self, block: usize) -> Option<&[u8; PAIR_PADDED_BYTES]> {
-        if !self.bytes_only || !self.has_bytes || block >= CDEF_SEGMENT_BLOCKS {
+#[expect(clippy::inline_always, reason = "measured CDEF gather hot path")]
+#[inline(always)]
+pub(super) fn gather_pair_bytes_with<S: SimdToken, R: LaneBounds<S>>(
+    simd: S,
+    reduce: R,
+    [u_samples, v_samples]: [&[u8]; 2],
+    width: usize,
+    stride: usize,
+    bytes: &mut [u8; PAIR_BYTES_AREA],
+    origin: (usize, usize),
+) -> Option<[u16; CDEF_SEGMENT_BLOCKS]> {
+    const { assert!(CDEF_SEGMENT_BLOCKS == 4 && PAIR_SPAN == 20) };
+    let u_rows = reach_rows(u_samples, width, stride, origin, (PAIR_SPAN, PAIR_ROWS))?;
+    let v_rows = reach_rows(v_samples, width, stride, origin, (PAIR_SPAN, PAIR_ROWS))?;
+    let bias = u8x16::splat(simd, 0x80);
+    let mut min = [[u8x16::splat(simd, u8::MAX); 2]; 2];
+    let mut max = [[u8x16::splat(simd, 0); 2]; 2];
+    for row in 0..PAIR_ROWS {
+        let rows = [u_rows, v_rows].map(|rows| rows.get(row * stride..)?.get(..PAIR_SPAN));
+        let [Some(u_row), Some(v_row)] = rows else {
             return None;
+        };
+        for (half, start) in [0, PAIR_SPAN - 16].into_iter().enumerate() {
+            let planes = [u_row, v_row].map(|row| u8x16::from_slice(simd, &row[start..start + 16]));
+            for plane in 0..2 {
+                min[plane][half] = min[plane][half].min(planes[plane]);
+                max[plane][half] = max[plane][half].max(planes[plane]);
+            }
+            let pairs = [
+                simd.zip_low_u8x16(planes[0], planes[1]),
+                simd.zip_high_u8x16(planes[0], planes[1]),
+            ];
+            for (index, pair) in pairs.into_iter().enumerate() {
+                let at = (2 * index + half) * PAIR_BYTE_BLOCK + row * LUMA_BYTE_STRIDE;
+                (pair ^ bias).store_slice(&mut bytes[at..at + 16]);
+            }
         }
-        self.bytes.get(PAIR_BYTE_BLOCK * block..)?.first_chunk()
     }
+    let chunks = |[head, tail]: [u8x16<S>; 2]| {
+        let (first, second) = simd.split_u16x16(widen_u8(simd, head));
+        [first, second, simd.split_u16x16(widen_u8(simd, tail)).1]
+    };
+    Some(pair_ranges(simd, reduce, min.map(chunks), max.map(chunks)))
 }
 
 #[inline(always)]
-pub(super) fn filter_byte_pair<S: SimdToken, Q: QuadLanes<S>, T: ReconSample>(
+pub(super) fn filter_byte_pair<S: SimdToken, Q: QuadLanes<S>>(
     simd: S,
     quads: Q,
     bytes: &[u8; PAIR_PADDED_BYTES],
     range: u16,
     plan: &CdefFilterPlan,
     fill_flat: [bool; 3],
-    planes: [(&mut [T], usize); 2],
+    planes: [(&mut [u8], usize); 2],
 ) -> bool {
-    const STRIDE: usize = LUMA_BYTE_STRIDE;
     const SPAN: usize = PAIR_BYTE_SPAN;
     const AREA: usize = PAIR_PADDED_BYTES;
     let [(u, u_stride), (v, v_stride)] = planes;
@@ -74,7 +87,7 @@ pub(super) fn filter_byte_pair<S: SimdToken, Q: QuadLanes<S>, T: ReconSample>(
         ($mode:ident) => {
             cdef_by_families!(
                 plan.filter,
-                cdef_filter_rows_wide8::<S, Q, STRIDE, 4, 4, SPAN, AREA, $mode>(
+                cdef_filter_rows_wide8::<S, Q, 4, 4, SPAN, AREA, $mode>(
                     simd,
                     quads,
                     inputs,
@@ -95,13 +108,6 @@ pub(super) fn filter_byte_pair<S: SimdToken, Q: QuadLanes<S>, T: ReconSample>(
     let (a, b) = simd.split_u8x32(u8x32::from_slice(simd, &output));
     let u_lanes = simd.unzip_low_u8x16(a, b).to_array();
     let v_lanes = simd.unzip_high_u8x16(a, b).to_array();
-    if let (Some(u), Some(v)) = (T::u8_slice_mut(u), T::u8_slice_mut(v)) {
-        store_quad(u_lanes, u, u_stride, Q::ROWS).is_some()
-            && store_quad(v_lanes, v, v_stride, Q::ROWS).is_some()
-    } else if let (Some(u), Some(v)) = (T::u16_slice_mut(u), T::u16_slice_mut(v)) {
-        store_quad(u_lanes.map(u16::from), u, u_stride, Q::ROWS).is_some()
-            && store_quad(v_lanes.map(u16::from), v, v_stride, Q::ROWS).is_some()
-    } else {
-        false
-    }
+    store_quad(u_lanes, u, u_stride, Q::ROWS).is_some()
+        && store_quad(v_lanes, v, v_stride, Q::ROWS).is_some()
 }

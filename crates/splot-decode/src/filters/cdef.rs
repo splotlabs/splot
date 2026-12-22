@@ -336,18 +336,14 @@ def_fns! {
         if luma_used {
             let lo = (left + CDEF_TAP_REACH, top + CDEF_TAP_REACH - y_plane.origin_y);
             let ok = if let Some(y) = S::u16_slice(y_plane.samples) { scratch.luma.gather_with(backend, y, y_plane.width, y_plane.stride, lo) }
-                else if let Some(y) = S::u8_slice(y_plane.samples) {
-                    if unit.luma_bytes_suffice() { scratch.luma.gather_bytes_with(backend, y, y_plane.width, y_plane.stride, lo) }
-                    else { scratch.luma.gather_with(backend, y, y_plane.width, y_plane.stride, lo) }
-                } else { false };
+                else if let Some(y) = S::u8_slice(y_plane.samples) { scratch.luma.gather_bytes_with(backend, y, y_plane.width, y_plane.stride, lo) }
+                else { false };
             ok.then_some(()).ok_or(CdefError::Workspace)?;
         }
         if let Some((u, v, cw, cs, co)) = chroma {
             let ok = if let (Some(u), Some(v)) = (S::u16_slice(u), S::u16_slice(v)) { scratch.pair.gather_with(backend, u, v, cw, cs, co) }
-                else if let (Some(u), Some(v)) = (S::u8_slice(u), S::u8_slice(v)) {
-                    if unit.chroma_bytes_suffice() { scratch.pair.gather_bytes_with(backend, u, v, cw, cs, co) }
-                    else { scratch.pair.gather_with(backend, u, v, cw, cs, co) }
-                } else { false };
+                else if let (Some(u), Some(v)) = (S::u8_slice(u), S::u8_slice(v)) { scratch.pair.gather_bytes_with(backend, u, v, cw, cs, co) }
+                else { false };
             ok.then_some(()).ok_or(CdefError::Workspace)?;
         }
         let (x0, y0) = origin;
