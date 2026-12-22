@@ -11,7 +11,7 @@ use splot_core::symbol::Symbol;
 
 use super::encoder_leaf::MvdCoding;
 use super::inter::{MV_PRECISION_EIGHTH_PEL, MotionVector};
-use super::{CdfJournal, CdfRow, EncoderSyntaxError, IntraTileSyntax, Result, rule};
+use super::{CdfJournal, EncoderSyntaxError, IntraTileSyntax, Result, rule};
 use splot_decode::codec_shared::prediction::inter::read_mv::{
     AMVD_INDEX_TO_MVD, MvReadConfig, MvSymbols, apply_inter_mvd_sign_pair, apply_inter_mvd_signs,
     read_newmv_amvd_block_mvd, read_newmv_block_mvd_magnitude_with_config, shell_set0_classes,
@@ -257,7 +257,7 @@ pub(super) fn write_mvds_with(
             MvStep::Symbol(selector, value) => {
                 let selector = TileCdfSelector::ReadMv(selector);
                 let row = cdfs.encoder_row_mut(selector).map_err(rule("CDF row"))?;
-                journal.log(base, CdfRow::Tile(selector), row);
+                journal.log(base, row);
                 sink.symbol(row, Symbol::new(value))
             }
             MvStep::Literal(value, bits) => sink.literal(value, bits),

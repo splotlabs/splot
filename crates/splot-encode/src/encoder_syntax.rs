@@ -97,7 +97,7 @@ pub use intra::{Dip, IntraModes, Mrl};
 pub use intrabc::{IntrabcModes, IntrabcVectors};
 pub use palette::{PALETTE_COLORS, Palette};
 pub use parity::ParityHiding;
-use rollback::{CdfJournal, CdfRow};
+use rollback::CdfJournal;
 pub use rollback::{SuperblockEdge, SyntaxSnapshot};
 pub use splot_decode::codec_shared::prediction::chroma::cfl::{CFL_FILTERS_420, CFL_FILTERS_422};
 pub use splot_decode::encoder_syntax::{
@@ -275,7 +275,7 @@ impl<S: SymbolSink> PartitionSymbols for PartitionWriter<'_, S> {
         let row = cdfs
             .encoder_row_mut(selector)
             .map_err(PartitionDecisionError::from)?;
-        self.journal.log(base, CdfRow::Tile(selector), row);
+        self.journal.log(base, row);
         self.sink
             .symbol(row, Symbol::new(u8::from(value)))
             .map_err(rule("partition"))?;
@@ -1426,7 +1426,7 @@ impl IntraTileSyntax {
             .row_mut(selector)
             .map_err(rule("coeff_base_eob row"))?;
         if recording {
-            self.journal.log(base, CdfRow::Coeff(selector), row);
+            self.journal.log(base, row);
         }
         Ok(row)
     }
@@ -1497,8 +1497,7 @@ impl IntraTileSyntax {
             CoeffBaseRow::Lf(row) => row.as_mut_slice(),
         };
         if recording {
-            self.journal
-                .log(base, CdfRow::Base(selection, tx_size_ctx, quantizer), row);
+            self.journal.log(base, row);
         }
         Ok(row)
     }
@@ -1730,7 +1729,7 @@ impl IntraTileSyntax {
             .br_row(plane, is_lf, ctx)
             .map_err(rule("coeff_br row"))?;
         if recording {
-            self.journal.log(base, CdfRow::Br(plane, is_lf, ctx), row);
+            self.journal.log(base, row);
         }
         Ok(row)
     }
@@ -1835,7 +1834,6 @@ impl IntraTileSyntax {
     #[inline]
     fn logged_row(
         &mut self,
-        key: CdfRow,
         context: &'static str,
         select: impl FnOnce(
             &mut TileCdfSubset,
@@ -1852,16 +1850,14 @@ impl IntraTileSyntax {
         };
         let row = select(&mut self.cdfs).map_err(rule(context))?;
         if recording {
-            self.journal.log(base, key, row);
+            self.journal.log(base, row);
         }
         Ok(row)
     }
 
     #[inline]
     fn tile_row(&mut self, selector: TileCdfSelector) -> Result<&mut [u16]> {
-        self.logged_row(CdfRow::Tile(selector), "CDF row", |cdfs| {
-            cdfs.encoder_row_mut(selector)
-        })
+        self.logged_row("CDF row", |cdfs| cdfs.encoder_row_mut(selector))
     }
 }
 

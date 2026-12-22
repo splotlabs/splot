@@ -23,10 +23,7 @@ use super::intra::Recon;
 use super::{EncoderSyntaxError, IntraTileSyntax, PartitionNode, Result, rule};
 use splot_decode::codec_shared::tile::SB_ROW_WINDOW_ABOVE_ROWS;
 use splot_decode::codec_shared::tile_payload::block_decoded_state::TileBlockDecodedState;
-use splot_decode::codec_shared::tile_payload::cdf::coeff_context::CoeffBaseSelection;
-use splot_decode::codec_shared::tile_payload::cdf::{
-    CoeffBaseRow, CoeffCdfSelector, TileCdfSelector, TileCdfSubset,
-};
+use splot_decode::codec_shared::tile_payload::cdf::TileCdfSubset;
 use splot_decode::codec_shared::tile_payload::intra_joint_modes::{
     CollocatedLuma, IntraFacts, LumaPalette,
 };
@@ -59,40 +56,11 @@ fn restore_block_decoded_rows(
     }
 }
 
-/// A CDF row of the tile, by the accessor that reaches it.
-#[derive(Clone, Copy, Debug)]
-pub(super) enum CdfRow {
-    Tile(TileCdfSelector),
-    Coeff(CoeffCdfSelector),
-    Base(CoeffBaseSelection, usize, usize),
-    Br(usize, bool, usize),
-}
+/// The offset and the length of a row in the table of the tile CDFs.
+type RowSpan = (usize, usize);
 
-impl CdfRow {
-    fn get(self, cdfs: &mut TileCdfSubset) -> Result<&mut [u16]> {
-        match self {
-            Self::Tile(selector) => cdfs.encoder_row_mut(selector).map_err(rule("CDF row")),
-            Self::Coeff(selector) => cdfs
-                .coeff_rows_mut()
-                .row_mut(selector)
-                .map_err(rule("coeff_base_eob row")),
-            Self::Base(selection, tx_size, quantizer) => Ok(
-                match cdfs
-                    .coeff_rows_mut()
-                    .base_row(selection, tx_size, quantizer)
-                    .map_err(rule("coeff_base row"))?
-                {
-                    CoeffBaseRow::Base(row) => row.as_mut_slice(),
-                    CoeffBaseRow::Lf(row) => row.as_mut_slice(),
-                },
-            ),
-            Self::Br(plane, is_lf, ctx) => cdfs
-                .coeff_rows_mut()
-                .br_row(plane, is_lf, ctx)
-                .map(<[u16; _]>::as_mut_slice)
-                .map_err(rule("coeff_br row")),
-        }
-    }
+fn row_at(cdfs: &mut TileCdfSubset, (offset, len): RowSpan) -> Result<&mut [u16]> {
+    cdfs.encoder_row_at(offset, len).ok_or(STALE)
 }
 
 /// The contents each CDF row had when a trial first reached it after the
@@ -102,7 +70,7 @@ impl CdfRow {
 /// the journal past any live mark holds each row reached since then with its
 /// contents at the mark as the oldest entry.
 pub(super) struct CdfJournal {
-    entries: Vec<(CdfRow, usize)>,
+    entries: Vec<RowSpan>,
     saved: Vec<u16>,
     stamps: Vec<u32>,
     epoch: u32,
@@ -133,20 +101,9 @@ impl CdfJournal {
         self.recording
     }
 
-    /// The row of `key`, logged first.
-    fn row<'a>(&mut self, cdfs: &'a mut TileCdfSubset, key: CdfRow) -> Result<&'a mut [u16]> {
-        let recording = self.recording;
-        let base = if recording { cdfs.rows_span().0 } else { 0 };
-        let row = key.get(cdfs)?;
-        if recording {
-            self.log(base, key, row);
-        }
-        Ok(row)
-    }
-
-    /// Logs `row`, the row of `key` in the table at `base`, unless this epoch has.
+    /// Logs `row` of the table at `base`, unless this epoch has.
     #[inline]
-    pub(super) fn log(&mut self, base: usize, key: CdfRow, row: &[u16]) {
+    pub(super) fn log(&mut self, base: usize, row: &[u16]) {
         if !self.recording {
             return;
         }
@@ -157,7 +114,7 @@ impl CdfJournal {
             }
             *stamp = self.epoch;
         }
-        self.entries.push((key, self.saved.len()));
+        self.entries.push((slot, row.len()));
         self.saved.extend_from_slice(row);
     }
 
@@ -186,11 +143,11 @@ impl CdfJournal {
 
     pub(super) fn rollback(&mut self, cdfs: &mut TileCdfSubset, mark: usize) -> Result<()> {
         while self.entries.len() > mark {
-            let Some((key, start)) = self.entries.pop() else {
+            let Some(span) = self.entries.pop() else {
                 break;
             };
-            let row = key.get(cdfs)?;
-            row.copy_from_slice(self.saved.get(start..start + row.len()).ok_or(STALE)?);
+            let start = self.saved.len().checked_sub(span.1).ok_or(STALE)?;
+            row_at(cdfs, span)?.copy_from_slice(&self.saved[start..]);
             self.saved.truncate(start);
         }
         self.next_epoch();
@@ -202,32 +159,34 @@ impl CdfJournal {
         &mut self,
         cdfs: &mut TileCdfSubset,
         mark: usize,
-        (keys, rows): (&mut Vec<CdfRow>, &mut Vec<u16>),
+        (spans, rows): (&mut Vec<RowSpan>, &mut Vec<u16>),
     ) -> Result<()> {
         self.next_epoch();
-        let (base, _) = cdfs.rows_span();
-        for index in mark..self.entries.len() {
-            let key = self.entries[index].0;
-            let row = key.get(cdfs)?;
-            let slot = row.as_ptr().addr().wrapping_sub(base) / size_of::<u16>();
-            if let Some(stamp) = self.stamps.get_mut(slot) {
+        for &span in self.entries.iter().skip(mark) {
+            if let Some(stamp) = self.stamps.get_mut(span.0) {
                 if *stamp == self.epoch {
                     continue;
                 }
                 *stamp = self.epoch;
             }
-            keys.push(key);
-            rows.extend_from_slice(row);
+            spans.push(span);
+            rows.extend_from_slice(row_at(cdfs, span)?);
         }
         self.next_epoch();
         Ok(())
     }
 
     /// Writes rows from [`Self::rows_since`] back, logging each.
-    fn replay(&mut self, cdfs: &mut TileCdfSubset, keys: &[CdfRow], rows: &[u16]) -> Result<()> {
-        let mut rows = rows;
-        for &key in keys {
-            let row = self.row(cdfs, key)?;
+    fn replay(
+        &mut self,
+        cdfs: &mut TileCdfSubset,
+        spans: &[RowSpan],
+        mut rows: &[u16],
+    ) -> Result<()> {
+        let (base, _) = cdfs.rows_span();
+        for &span in spans {
+            let row = row_at(cdfs, span)?;
+            self.log(base, row);
             let (saved, rest) = rows.split_at_checked(row.len()).ok_or(STALE)?;
             row.copy_from_slice(saved);
             rows = rest;
@@ -285,7 +244,7 @@ struct Samples {
 /// for its deepest nesting.
 #[derive(Default)]
 struct Buffers {
-    keys: Vec<CdfRow>,
+    spans: Vec<RowSpan>,
     rows: Vec<u16>,
     cells: Cells,
     palettes: Vec<LumaPalette>,
@@ -303,7 +262,7 @@ impl Buffers {
     }
 
     fn clear(&mut self) {
-        self.keys.clear();
+        self.spans.clear();
         self.rows.clear();
         self.cells.bytes.clear();
         self.cells.intra_facts.clear();
@@ -413,7 +372,7 @@ impl IntraTileSyntax {
     ) -> Result<SyntaxSnapshot> {
         self.check_live(start)?;
         let mut buffers = Buffers::take();
-        let forward = (&mut buffers.keys, &mut buffers.rows);
+        let forward = (&mut buffers.spans, &mut buffers.rows);
         self.journal
             .rows_since(&mut self.cdfs, start.mark, forward)?;
         self.save(node, start.mark, buffers, Some(start))
@@ -428,7 +387,7 @@ impl IntraTileSyntax {
         self.journal.rollback(&mut self.cdfs, snapshot.mark)?;
         let saved = &snapshot.buffers;
         self.journal
-            .replay(&mut self.cdfs, &saved.keys, &saved.rows)?;
+            .replay(&mut self.cdfs, &saved.spans, &saved.rows)?;
         if !self.visit_cells(&snapshot.rows, &snapshot.cols, None, &saved.cells) {
             return Err(STALE);
         }
