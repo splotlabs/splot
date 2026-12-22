@@ -234,14 +234,26 @@ mod tests {
 
     #[test]
     fn palette_prunes_empty_clusters() {
-        let mut search = PaletteSearch::default();
-        search.block.clear();
-        search.block.extend(core::iter::repeat_n(20u16, 32));
-        search.block.extend(core::iter::repeat_n(230u16, 32));
+        let mut search = PaletteSearch {
+            runs: vec![
+                (4, 63),
+                (3, 59),
+                (2, 20),
+                (2, 38),
+                (2, 41),
+                (2, 60),
+                (1, 24),
+            ],
+            ..PaletteSearch::default()
+        };
+        for &(count, value) in &search.runs {
+            search
+                .block
+                .extend(core::iter::repeat_n(value, count as usize));
+        }
         search.sorted.clone_from(&search.block);
         search.sorted.sort_unstable();
-        search.runs = vec![(32, 20), (32, 230)];
-        let pal = search.palette(2).unwrap();
-        assert_eq!(pal.colors(), &[20, 230]);
+        let pal = search.palette(3).unwrap();
+        assert_eq!(pal.colors(), &[32, 61], "54 has no nearest sample");
     }
 }
