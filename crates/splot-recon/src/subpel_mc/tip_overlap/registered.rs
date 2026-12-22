@@ -17,11 +17,7 @@ fn kernel_timing_tip_word_blend() {
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
     let backend = resolved.without_avx512();
     let isa = backend.kind().as_str();
-    let generic = if isa == "avx2" {
-        format!("tip.word-blend.doubling-multiply-high.{isa}")
-    } else {
-        format!("tip.word-blend.pairwise-dot.{isa}")
-    };
+    let generic = format!("tip.word-blend.multiply-high.{isa}");
     let fixture = Fixture {
         workload_id: "tip/10/blend-prepared-rows/direct",
         descriptor: r#"{"version":1,"parity":true,"bit_depth":10,"shape":[8,1],"phase":11,"input":"two-q4-rows","pixels_per_call":8}"#,
@@ -42,7 +38,7 @@ fn kernel_timing_tip_word_blend() {
     splot_core::with_simd!(backend, simd => {
         checked_case("tip/10/blend-prepared-rows/direct-generic", &fixture, &mut (), |()| {
             let [top, bottom] = black_box(ROWS).map(|row| u16x8::load_array(simd, row));
-            word_blend_rows(top, bottom, black_box(PHASE)).to_array()
+            blend_words8(top, bottom, black_box(PHASE)).to_array()
         }, check);
     });
     #[cfg(target_arch = "aarch64")]

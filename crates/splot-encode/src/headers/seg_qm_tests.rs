@@ -605,9 +605,9 @@ fn encode_quantizer_matrix_obu_round_trips_compact_3plane_and_monochrome() {
             .filter(|f| f.name == name && f.value == SyntaxValue::Bool(true))
             .count()
     };
-    assert_eq!(count_true("symmetric"), 2);
-    assert_eq!(count_true("is_transpose_of_8x4"), 2);
-    assert_eq!(count_true("copy_from_previous_plane"), 3);
+    assert_eq!(count_true("qm_8x8_is_symmetric"), 2);
+    assert_eq!(count_true("qm_4x8_is_transpose_of_8x4"), 2);
+    assert_eq!(count_true("qm_copy_from_previous_plane"), 3);
     let mut long_w = BitWriter::new();
     write_quantizer_matrix(&mut long_w, &model).unwrap();
     assert!(env.payload.len() < long_w.into_bytes().len());

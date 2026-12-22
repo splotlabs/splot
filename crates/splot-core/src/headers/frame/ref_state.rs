@@ -9,7 +9,7 @@ use super::global_motion::{
 };
 use super::info::{FrameHeaderCore, FrameType};
 use super::inter::TipFrameMode;
-use super::restoration::{LrParams, SlotFrameFilterTaps};
+use super::restoration::{CcsoParams, LrParams, SlotFrameFilterTaps};
 use crate::headers::sequence::{MAX_NUM_MLAYERS, MAX_REF_FRAMES, MLayerPresenceMap};
 use crate::types::{EmbeddedLayerId, ObuType};
 use std::sync::Arc;
@@ -38,6 +38,8 @@ pub_structs! {
         pub long_term_id: Option<u32>,
         /// Classes with saved Wiener filters for Y, U and V; 0 for no filter.
         pub lr_frame_filter_class_counts: [u8; 3],
+        /// `SavedCcsoPlanes` for Y, U and V.
+        pub ccso_planes: [bool; 3],
         pub mlayer_id: u8, pub tlayer_id: u8, pub num_total_refs: u32,
     }
     /// Canonical per-extended-layer § 7.23 reference-frame header state.
@@ -89,6 +91,7 @@ impl RefSlotFacts {
             frame_type: FrameType::Key,
             long_term_id: None,
             lr_frame_filter_class_counts: [0; 3],
+            ccso_planes: [false; 3],
             mlayer_id: 0,
             tlayer_id: 0,
             num_total_refs: IDENTITY_GLOBAL_MOTION.0,
@@ -118,6 +121,21 @@ impl RefSlotFacts {
             }
         }
         Some(counts)
+    }
+    /// The plane whose saved Wiener filters `plane` copies: its own, or the other chroma plane (AV2 § 5.18.7.11).
+    ///
+    /// Returns `None` when `RefFrameFiltersOn` is 0 for them.
+    pub fn lr_filter_plane(&self, plane: usize) -> Option<usize> {
+        let other = *[0, 2, 1].get(plane)?;
+        let counts = &self.lr_frame_filter_class_counts;
+        [plane, other].into_iter().find(|&p| counts[p] > 0)
+    }
+    /// `ccso_planes` for Y, U and V, all `false` without CCSO parameters.
+    pub fn saved_ccso_planes(ccso: Option<&CcsoParams>) -> [bool; 3] {
+        std::array::from_fn(|plane| {
+            ccso.and_then(|c| c.planes.get(plane))
+                .is_some_and(|p| p.ccso_planes)
+        })
     }
 }
 impl RefSlotState {

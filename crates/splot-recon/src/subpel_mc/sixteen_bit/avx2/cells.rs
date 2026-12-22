@@ -6,7 +6,7 @@
 use super::super::super::CellPlacement;
 use super::super::super::block::{Block, Geometry, Taps, Window};
 use super::super::super::cell::{
-    Cell as ProgramCell, Plane, Shape, Written, alone, cover, fullpel_u16_simd,
+    Cell as ProgramCell, Plane, Shape, Written, alone, cover, fullpel_simd,
 };
 use super::super::super::rows;
 use super::{
@@ -218,7 +218,7 @@ fn store_cell<const W: usize>(
     if still(a) && still(b) && alone == [0; 2] && (0..=16).contains(&forward) {
         let sources = [(sources[0], a.0.stride), (sources[1], b.0.stride)];
         let origins = [a.0.base, b.0.base];
-        fullpel_u16_simd(t, sources, origins, W, (forward, max), output, stride);
+        fullpel_simd(t, sources, origins, W, (forward, max), output, stride);
         return true;
     }
     let (Some(first), Some(second)) = (

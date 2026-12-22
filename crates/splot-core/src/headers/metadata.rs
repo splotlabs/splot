@@ -412,27 +412,27 @@ fn parse_metadata_payload<O: SyntaxObserver>(
     use MetadataPayload as P;
     Ok(match metadata_type {
         MetadataType::ItutT35 => P::ItutT35(parse_itut_t35(sr, payload_size)?),
-        MetadataType::HdrCll => P::HdrCll(sr.in_struct("metadata_hdr_cll", Some("5.17.1"), |sr| {
+        MetadataType::HdrCll => P::HdrCll(sr.in_struct("metadata_hdr_cll", Some("5.17.5"), |sr| {
             sr_lets! { sr; u16(16) max_cll, u16(16) max_fall, }
             Ok(MetadataHdrCll { max_cll, max_fall })
         })?),
         MetadataType::HdrMdcv => P::HdrMdcv(parse_hdr_mdcv(sr)?),
         MetadataType::Timecode => P::Timecode(parse_timecode(sr)?),
         MetadataType::BandingHints => P::BandingHints(parse_banding_hints(sr)?),
-        MetadataType::IccProfile => {
-            emit_opaque_bytes(sr, "icc_profile_byte", payload_size);
-            P::IccProfile(MetadataIccProfile { payload_len: payload_size })
-        }
-        MetadataType::ScanType => P::ScanType(sr.in_struct("metadata_scan_type", Some("5.17.1"), |sr| {
+        MetadataType::IccProfile => P::IccProfile(sr.in_struct("metadata_icc_profile", Some("5.17.9"), |sr| {
+            emit_opaque_bytes(sr, "icc_profile_data_payload_bytes", payload_size);
+            Ok(MetadataIccProfile { payload_len: payload_size })
+        })?),
+        MetadataType::ScanType => P::ScanType(sr.in_struct("metadata_scan_type", Some("5.17.10"), |sr| {
             sr_lets! { sr; u8(5) mps_pic_struct_type, u8(2) mps_source_scan_type_idc, flag mps_duplicate_flag, }
             Ok(MetadataScanType { mps_pic_struct_type, mps_source_scan_type_idc, mps_duplicate_flag })
         })?),
-        MetadataType::TemporalPointInfo => P::TemporalPointInfo(MetadataTemporalPointInfo {
-            frame_presentation_time: sr.read_leb128("frame_presentation_time")?,
-        }),
+        MetadataType::TemporalPointInfo => P::TemporalPointInfo(sr.in_struct("metadata_temporal_point_info", Some("5.17.11"), |sr| {
+            Ok(MetadataTemporalPointInfo { frame_presentation_time: sr.read_leb128("frame_presentation_time")? })
+        })?),
         MetadataType::DecodedFrameHash => P::DecodedFrameHash(parse_decoded_frame_hash(sr)?),
         MetadataType::UserDataUnregistered => P::UserDataUnregistered(
-            sr.in_struct("metadata_user_data_unregistered", Some("5.17.1"), |sr| {
+            sr.in_struct("metadata_user_data_unregistered", Some("5.17.13"), |sr| {
                 let uuid_iso_iec_11578 = read_hash16(sr, "uuid_iso_iec_11578")?;
                 let payload_len = payload_size.saturating_sub(16);
                 emit_opaque_bytes(sr, "user_data_payload_byte", payload_len);
@@ -440,7 +440,7 @@ fn parse_metadata_payload<O: SyntaxObserver>(
             })?,
         ),
         MetadataType::Reserved(_) => {
-            emit_opaque_bytes(sr, "metadata_unknown_payload", payload_size);
+            emit_opaque_bytes(sr, "metadata_unit_remaining_bit", payload_size);
             P::UnknownRaw(MetadataUnknownRaw { raw_len: payload_size })
         }
     })
@@ -463,7 +463,7 @@ fn emit_opaque_bytes<O: SyntaxObserver>(
         });
 }
 fn parse_hdr_mdcv<O: SyntaxObserver>(sr: &mut SyntaxReader<'_, '_, O>) -> Result<MetadataHdrMdcv> {
-    sr.in_struct("metadata_hdr_mdcv", Some("5.17.1"), |sr| {
+    sr.in_struct("metadata_hdr_mdcv", Some("5.17.6"), |sr| {
         let (mut primary_chromaticity_x, mut primary_chromaticity_y) = ([0u16; 3], [0u16; 3]);
         for i in 0..3 {
             sr.in_loop_item("i", i, |sr| {
@@ -486,7 +486,7 @@ fn parse_itut_t35<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     payload_size: usize,
 ) -> Result<MetadataItutT35> {
-    sr.in_struct("metadata_itut_t35", Some("5.17.1"), |sr| {
+    sr.in_struct("metadata_itut_t35", Some("5.17.4"), |sr| {
         let itu_t_t35_country_code = sr.read_bits_u8("itu_t_t35_country_code", 8)?;
         let ext = sr.read_opt_bits_u8(
             itu_t_t35_country_code == 0xFF,
@@ -504,7 +504,7 @@ fn parse_itut_t35<O: SyntaxObserver>(
     })
 }
 fn parse_timecode<O: SyntaxObserver>(sr: &mut SyntaxReader<'_, '_, O>) -> Result<MetadataTimecode> {
-    sr.in_struct("metadata_timecode", Some("5.17.1"), |sr| {
+    sr.in_struct("metadata_timecode", Some("5.17.7"), |sr| {
         sr_lets! { sr;
             u8(5) counting_type, flag full_timestamp_flag, flag discontinuity_flag,
             flag cnt_dropped_flag, u16(9) n_frames,
@@ -543,10 +543,10 @@ fn parse_timecode<O: SyntaxObserver>(sr: &mut SyntaxReader<'_, '_, O>) -> Result
 fn parse_decoded_frame_hash<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
 ) -> Result<MetadataDecodedFrameHash> {
-    sr.in_struct("metadata_decoded_frame_hash", Some("5.17.1"), |sr| {
+    sr.in_struct("metadata_decoded_frame_hash", Some("5.17.12"), |sr| {
         sr_lets! { sr;
             u8(4) hash_type, flag per_plane, flag has_grain, flag is_monochrome,
-            u8(1) reserved = "reserved_zero_1bit",
+            u8(1) reserved,
         }
         let (plane_hashes, frame_hash) = if per_plane {
             let n = if is_monochrome { 1 } else { 3 };
@@ -579,7 +579,7 @@ fn read_hash16<O: SyntaxObserver>(
 fn parse_banding_hints<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
 ) -> Result<MetadataBandingHints> {
-    sr.in_struct("metadata_banding_hints", Some("5.17.1"), |sr| {
+    sr.in_struct("metadata_banding_hints", Some("5.17.8"), |sr| {
         sr_lets! { sr; flag coding_banding_present_flag, flag source_banding_present_flag, }
         let has_hints = coding_banding_present_flag && sr.read_flag("banding_hints_flag")?;
         let hints = sr.read_if(has_hints, parse_banding_hints_detail)?;
@@ -641,8 +641,9 @@ fn parse_band_units<O: SyntaxObserver>(sr: &mut SyntaxReader<'_, '_, O>) -> Resu
     for r in 0..rows {
         sr.in_loop_item("row", r, |sr| {
             for c in 0..cols {
-                let flag =
-                    sr.in_loop_item("col", c, |sr| sr.read_flag("banding_in_band_unit_present"))?;
+                let flag = sr.in_loop_item("col", c, |sr| {
+                    sr.read_flag("banding_in_band_unit_present_flag")
+                })?;
                 present.push(flag);
             }
             Ok(())

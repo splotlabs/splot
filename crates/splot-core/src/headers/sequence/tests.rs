@@ -2,6 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
+use crate::hls_state::ops::{
+    compute_decode_tlayer_masks, mlayer_closure_violation, tlayer_closure_violation,
+};
 use crate::test_bits::{Bits, bits_bytes, parse_bits, reader_at_zero, tbits};
 fn ml(v: u8) -> EmbeddedLayerId {
     EmbeddedLayerId::from_bits(v)
@@ -221,15 +224,11 @@ fn dependency_maps_default_fill_when_flags_absent() {
 fn mlayer_dependency_override_bit_order() {
     let h = parse_gen_deps(0, 2, "101110");
     assert!(h.mlayer_dependency_present_flag && !h.tlayer_dependency_present_flag);
-    for (c, r, ok) in [
-        (1, 1, false),
-        (1, 0, true),
-        (2, 2, true),
-        (2, 1, true),
-        (2, 0, false),
-        (0, 0, true),
-    ] {
-        assert_eq!(h.mlayer_dependency_map.depends_on(ml(c), ml(r)), ok);
+    for (c, row) in [1, 1, 6].into_iter().enumerate() {
+        for r in 0..3 {
+            let flag = h.mlayer_dependency_map.depends_on(ml(c as u8), ml(r));
+            assert_eq!(flag, row & (1 << r) != 0);
+        }
     }
     assert!(h.tlayer_dependency_map.depends_on(ml(2), tl(0), tl(0)));
 }
@@ -242,8 +241,14 @@ fn mlayer_presence_map_closes_transitive_dependency() {
         }
         assert!(dep.depends_on(ml(step), ml(0)));
         assert!(!dep.depends_on(ml(step), ml(step)));
+        assert_eq!(mlayer_closure_violation(128, dep), Some((7, 7 - step)));
+        let t = TLayerDependencyMap::default_for(tl(3), ml(7));
+        let out = [0, 0, 0, 0, 0, 0, 0, 8];
+        let got = compute_decode_tlayer_masks(out, ml(7), tl(3), dep, &t);
         let presence = dep.presence_map();
         for c in 0..8 {
+            let below = c < 7 && c % step == 7 % step;
+            assert_eq!(got[c as usize], if below { 15 } else { out[c as usize] });
             for r in 0..8 {
                 let reachable = c >= r && r % step == c % step;
                 assert_eq!(presence.is_present(ml(c), ml(r)), reachable);
@@ -262,25 +267,26 @@ fn mlayer_presence_map_closes_transitive_dependency() {
     );
 }
 #[test]
-fn tlayer_dependency_row0_replication() {
-    let h = parse_gen_deps(1, 1, "01010");
-    assert!(h.tlayer_dependency_present_flag && !h.multi_tlayer_dependency_map_present_flag);
-    for (mi, r, ok) in [
-        (0, 1, true),
-        (0, 0, false),
-        (1, 1, true),
-        (1, 0, false),
-        (2, 1, false),
-    ] {
-        assert_eq!(h.tlayer_dependency_map.depends_on(ml(mi), tl(1), tl(r)), ok);
-    }
-}
-#[test]
-fn tlayer_dependency_multi_rows_signaled() {
-    let h = parse_gen_deps(1, 1, "0111001");
-    assert!(h.tlayer_dependency_present_flag && h.multi_tlayer_dependency_map_present_flag);
-    for (mi, r, ok) in [(0, 1, true), (0, 0, false), (1, 1, false), (1, 0, true)] {
-        assert_eq!(h.tlayer_dependency_map.depends_on(ml(mi), tl(1), tl(r)), ok);
+fn temporal_planes_are_inherited_or_signaled() {
+    for (bits, multi, expected) in [("01010", false, [2, 130]), ("0111001", true, [1, 131])] {
+        let h = parse_gen_deps(1, 1, bits);
+        assert!(h.tlayer_dependency_present_flag);
+        assert_eq!(h.multi_tlayer_dependency_map_present_flag, multi);
+        let t = h.tlayer_dependency_map;
+        for i in 0..3 {
+            let target = u8::from(!multi || i == 0);
+            for r in 0..=1 {
+                let flag = t.depends_on(ml(i), tl(1), tl(r));
+                assert_eq!(flag, i < 2 && r == target);
+            }
+        }
+        let out = [0, 130, 0, 0, 0, 0, 0, 0];
+        let mask = compute_decode_tlayer_masks(out, ml(1), tl(1), h.mlayer_dependency_map, &t);
+        assert_eq!(mask[..2], expected);
+        assert_eq!(
+            tlayer_closure_violation(1, 130, &t),
+            multi.then_some((1, 0))
+        );
     }
 }
 #[test]
@@ -292,15 +298,9 @@ fn single_picture_header_collapses_maps() {
             && !h.tlayer_dependency_present_flag
             && !h.multi_tlayer_dependency_map_present_flag
     );
-    let (m, t) = (h.mlayer_dependency_map, h.tlayer_dependency_map);
-    assert!(
-        m.depends_on(ml(0), ml(0)) && !m.depends_on(ml(1), ml(0)) && !m.depends_on(ml(1), ml(1))
-    );
-    assert!(
-        t.depends_on(ml(0), tl(0), tl(0))
-            && !t.depends_on(ml(0), tl(1), tl(0))
-            && !t.depends_on(ml(1), tl(0), tl(0))
-    );
+    let m = MLayerDependencyMap::default_for(ml(0));
+    let t = TLayerDependencyMap::default_for(tl(0), ml(0));
+    assert_eq!((h.mlayer_dependency_map, h.tlayer_dependency_map), (m, t));
 }
 #[test]
 fn dependency_map_truncation_reports_eof() {
