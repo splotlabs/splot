@@ -152,31 +152,30 @@ impl<T: Copy + Default> Plane<T> {
     pub(crate) fn row(&self, y: usize) -> &[T] {
         &self.samples[(y + self.pad) * self.stride + self.pad..][..self.width]
     }
+
+    pub(crate) fn halved(&self, pad: usize, reduce: impl Fn(&[T], &[T], &mut [T])) -> Self {
+        Self::build(
+            self.width.div_ceil(2),
+            self.height.div_ceil(2),
+            pad,
+            |y, out| {
+                reduce(
+                    self.row(2 * y),
+                    self.row((2 * y + 1).min(self.height - 1)),
+                    out,
+                );
+            },
+        )
+    }
 }
 
 impl Plane {
-    /// The plane of 2x2 means of `self`.
-    fn halved(&self) -> Self {
-        Self::build(self.width / 2, self.height / 2, self.pad / 2, |y, out| {
-            kernels().downscale_row(self.row(2 * y), self.row(2 * y + 1), out);
-        })
-    }
-
     /// The sample at `(x, y)`, clamped to the padded plane.
     pub(crate) fn sample(&self, x: i32, y: i32) -> u8 {
         let clamp =
             |v: i32, extent: usize| (v + self.pad as i32).clamp(0, extent as i32 - 1) as usize;
         let (x, y) = (clamp(x, self.stride), clamp(y, self.height + 2 * self.pad));
         self.samples[y * self.stride + x]
-    }
-
-    /// The 8x8 block at `(x, y)` as `u16` rows of 8, for the distortion
-    /// kernels; `None` when it leaves the padded plane.
-    pub(crate) fn block8(&self, x: i32, y: i32) -> Option<[u16; 64]> {
-        let block = self.block(x, y, 8, 8)?;
-        Some(core::array::from_fn(|i| {
-            u16::from(block[i / 8 * self.stride + i % 8])
-        }))
     }
 }
 
@@ -240,11 +239,7 @@ pub(crate) struct Pyramid {
 impl Pyramid {
     /// The levels below `full`.
     pub(crate) fn new(full: &Plane) -> Self {
-        let half = full.halved();
-        let quarter = half.halved();
-        Self {
-            levels: [half, quarter],
-        }
+        Self::from_half(full.halved(PAD / 2, |a, b, out| kernels().downscale_row(a, b, out)))
     }
 
     /// Builds half and quarter levels directly from `frame`'s luma without
@@ -261,7 +256,11 @@ impl Pyramid {
             let r1 = &luma[(2 * y + 1).min(height - 1) * width..][..width];
             half_luma_row(r0, r1, shift, out);
         });
-        let quarter = half.halved();
+        Self::from_half(half)
+    }
+
+    fn from_half(half: Plane) -> Self {
+        let quarter = half.halved(PAD / 4, |a, b, out| kernels().downscale_row(a, b, out));
         Self {
             levels: [half, quarter],
         }
@@ -675,7 +674,7 @@ pub(crate) mod tests {
         assert_eq!(u16::from(half.sample(1, 2)), (mean + 2) / 4);
         assert_eq!(full.sample(-200, 3), full.sample(0, 3));
         assert_eq!(full.sample(127 + 9, 70), full.sample(127, 63));
-        assert!(full.block8(-128, -128).is_some() && full.block8(-129, 0).is_none());
+        assert!(full.block(-128, -128, 8, 8).is_some() && full.block(-129, 0, 8, 8).is_none());
     }
 
     /// A 10-bit frame drops its two low bits: with different low bits in

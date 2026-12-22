@@ -1,18 +1,15 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Motion search kernels. The open-loop search uses 8-bit planes for block
-//! SADs and comparisons at four horizontal positions. The closed-loop search
-//! halves 8-bit and 10-bit luma planes with rounded 2×2 means.
-//!
-//! The SIMD forms keep one SAD lane per position. An 8x8 SAD of `u8` samples
-//! is at most `64 * 255`, so a `u16` row accumulator cannot overflow; sums
-//! of SADs wrap in `u32` on both paths.
+//! Motion search on 8-bit analysis planes and 8/10-bit closed-loop luma.
+//! The maximum 8x8 SAD is 64 × 1023 = 65_472. Larger HME blocks sum in u32.
 
 use fearless_simd::{
     Bytes as _, Simd, SimdBase, SimdCombine as _, SimdInt, SimdIntWiden as _, SimdMask as _,
-    SimdNarrow as _, SimdSplit, SimdWiden as _, u8x16, u8x32, u16x16, u32x4, u64x2,
+    SimdNarrow as _, SimdSplit, SimdWiden as _, u8x16, u8x32, u16x8, u16x16, u32x4, u64x2,
 };
+
+use splot_recon::ReconSample;
 
 use super::{load_last_u8x32, store_last};
 
@@ -271,20 +268,14 @@ pub(super) fn sad8x8_x4_simd(
             let (lo, hi) = u8x16::from_slice(simd, &row[..16]).widen();
             lo.combine(hi)
         };
-        let narrow = |row: &[u8]| {
-            u64x2::load_array(
-                simd,
-                [u64::from_le_bytes(*row.first_chunk::<8>().unwrap_or(&[0; 8])), 0],
-            )
-            .bitcast::<u8x16<_>>()
-            .widen()
-            .0
-        };
+        let source = (src, src_stride);
+        let reference = (refs, ref_stride);
+        let offsets = [0, 1, 2, 3];
         for block_row in 0..rows {
             let y = block_row * 8;
             let mut col = 0;
             while col + 2 <= cols {
-                let acc = row_sads(simd, wide, (src, src_stride), (refs, ref_stride), (col * 8, y));
+                let acc = row_sads(simd, wide, source, reference, (col * 8, y), offsets);
                 let index = block_row * cols + col;
                 let halves = acc.map(u16x16::split);
                 out[index] = halves.map(|(lo, _)| u32::from(lo.reduce_sum()));
@@ -293,29 +284,56 @@ pub(super) fn sad8x8_x4_simd(
             }
             if col < cols {
                 let strip = (col * 8, y);
-                let acc = row_sads(simd, narrow, (src, src_stride), (refs, ref_stride), strip);
+                let acc = row_sads(simd, |r| load8(simd, r), source, reference, strip, offsets);
                 out[block_row * cols + col] = acc.map(|acc| u32::from(acc.reduce_sum()));
             }
         }
     });
 }
 
-/// Sum absolute differences by column over eight rows, once per position.
-/// Each input is a widened byte, so the signed difference fits in `i16`.
 #[inline]
-fn row_sads<S: Simd, V: SimdInt<S, Element = u16, Unsigned = V>>(
+pub(super) fn load8<S: Simd, T: ReconSample>(simd: S, row: &[T]) -> u16x8<S> {
+    if let Some(words) = T::u16_slice(row) {
+        return u16x8::from_slice(simd, &words[..8]);
+    }
+    let bytes = T::u8_slice(row)
+        .and_then(|r| r.first_chunk())
+        .copied()
+        .unwrap_or_default();
+    u64x2::load_array(simd, [u64::from_le_bytes(bytes), 0])
+        .bitcast::<u8x16<_>>()
+        .widen()
+        .0
+}
+
+/// SADs for complete 8×8 motion blocks at horizontal sample offsets.
+#[inline]
+pub(crate) fn sad8x8<T: ReconSample, const N: usize>(
+    source: (&[T], usize),
+    reference: (&[T], usize),
+    offsets: [usize; N],
+) -> [u32; N] {
+    super::encode_simd!(simd => {
+        row_sads(simd, |r| load8(simd, r), source, reference, (0, 0), offsets)
+            .map(|acc| u32::from(acc.reduce_sum()))
+    })
+}
+
+#[inline]
+fn row_sads<S: Simd, T, V: SimdInt<S, Element = u16, Unsigned = V>, const N: usize>(
     simd: S,
-    load: impl Fn(&[u8]) -> V,
-    (src, src_stride): (&[u8], usize),
-    (refs, ref_stride): (&[u8], usize),
+    load: impl Fn(&[T]) -> V,
+    (src, src_stride): (&[T], usize),
+    (refs, ref_stride): (&[T], usize),
     (x, y): (usize, usize),
-) -> [V; WAYS] {
-    let mut acc = [V::splat(simd, 0); WAYS];
+    offsets: [usize; N],
+) -> [V; N] {
+    let mut acc = [V::splat(simd, 0); N];
     for row in y..y + 8 {
         let source = load(&src[row * src_stride + x..]);
         let candidates = &refs[row * ref_stride + x..];
-        for (lane, acc) in acc.iter_mut().enumerate() {
-            let candidate = load(&candidates[lane..]);
+        for (offset, acc) in offsets.into_iter().zip(&mut acc) {
+            let candidate = load(&candidates[offset..]);
             *acc += (source - candidate).cast_signed().unsigned_abs();
         }
     }
@@ -539,6 +557,16 @@ mod tests {
             let (mut scalar, mut simd) = (vec![[1; WAYS]; cols * rows], vec![[2; WAYS]; cols * rows]);
             sad8x8_x4_scalar((&src, src_stride), (&refs, ref_stride), cols, &mut scalar);
             sad8x8_x4_simd((&src, src_stride), (&refs, ref_stride), cols, &mut simd);
+            if short == 0 {
+                let single = sad8x8((&src, src_stride), (&refs, ref_stride), [0]);
+                prop_assert_eq!(single, [scalar[0][0]]);
+                let high = |v: &[u8]| v.iter().map(|&x| u16::from(x) * 4).collect::<Vec<_>>();
+                let (s, r) = (high(&src), high(&refs));
+                let (a, b) = ((s.as_slice(), src_stride), (r.as_slice(), ref_stride));
+                let [left, centre, right, _] = scalar[0].map(|sad| sad * 4);
+                prop_assert_eq!(sad8x8(a, b, [0, 2]), [left, right]);
+                prop_assert_eq!(sad8x8(a, b, [0, 1, 2]), [left, centre, right]);
+            }
             prop_assert_eq!(&scalar, &simd);
             prop_assert_eq!(short > 0, scalar.iter().all(|sads| *sads == [u32::MAX; WAYS]));
         }
@@ -594,6 +622,12 @@ mod tests {
             downscale_row_simd(&top, &bottom, &mut simd);
             prop_assert_eq!(scalar, simd);
         }
+    }
+
+    #[test]
+    fn maximum_motion_sad_fits() {
+        let sads = sad8x8((&[0u16; 64], 8), (&[1023; 80], 10), [0, 2]);
+        assert_eq!(sads, [64 * 1023; 2]);
     }
 
     #[test]
