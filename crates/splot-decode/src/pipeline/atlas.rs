@@ -24,13 +24,31 @@ pub(super) type GlobalRecord = (u64, ByteOffset, Arc<LcrGlobalInfo>);
 pub_structs! {
     /// An immutable atlas description and its position in the input.
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct AtlasLayout { pub offset: ByteOffset, pub external: bool, pub atlas: AtlasSegment }
+    pub struct AtlasLayout {
+        /// Offset of the atlas OBU header, in the stream or in the source given to [`ExternalAtlases::insert`].
+        pub offset: ByteOffset,
+        /// The caller supplied the OBU through [`ExternalAtlases`].
+        pub external: bool,
+        /// Parsed segment labels and geometry (§ 5.9).
+        pub atlas: AtlasSegment,
+    }
     /// The association between one decoded picture and one scoped atlas.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct AtlasAssociation {
-        pub scope: ExtendedLayerId, pub atlas_id: u8, pub lcr_offset: Option<ByteOffset>,
-        pub segment_id: Option<u8>, segment_index: Option<usize>,
-        pub priority_order: Option<u8>, pub rendering_method: Option<u8>,
+        /// Extended layer that owns the atlas id; 31 is the global scope.
+        pub scope: ExtendedLayerId,
+        /// Id of the atlas in `scope`.
+        pub atlas_id: u8,
+        /// Offset of the layer configuration record that names the atlas; `None` for a multistream association.
+        pub lcr_offset: Option<ByteOffset>,
+        /// Label of the segment that shows the picture; `None` when the stream assigns none.
+        pub segment_id: Option<u8>,
+        segment_index: Option<usize>,
+        /// `lcr_priority_order` (§ 6.8), where a lower value renders first; `None` without a record.
+        pub priority_order: Option<u8>,
+        /// `lcr_rendering_method` (§ 6.8), how the picture blends with earlier ones; `None` without a record.
+        pub rendering_method: Option<u8>,
+        /// Layout in effect for the picture; `None` when no OBU has supplied it.
         pub layout: Option<Arc<AtlasLayout>>,
     }
     /// Caller-supplied atlas OBUs for a new decode or a random access point.

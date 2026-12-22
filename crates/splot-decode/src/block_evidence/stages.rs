@@ -49,12 +49,25 @@ pub_enums! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[non_exhaustive]
     pub enum DecodeStage {
-        Prediction, Residual, Reconstruction, Deblock, Cdef, Ccso, Restoration, Gdf, Reference,
+        Prediction, Residual,
+        /// Samples before the in-loop filters.
+        Reconstruction,
+        Deblock, Cdef, Ccso, Restoration, Gdf,
+        /// Final reference samples, before film grain.
+        Reference,
     }
     /// Whether the decoder executed and captured this stage.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[non_exhaustive]
-    pub enum StageEvidenceStatus { Applied, Skipped, Unsupported, Uncaptured }
+    pub enum StageEvidenceStatus {
+        Applied,
+        /// The decoder bypassed the stage in the whole region.
+        Skipped,
+        /// The decode path has no capture for the stage.
+        Unsupported,
+        /// The capture does not cover the region.
+        Uncaptured,
+    }
 }
 const STAGES: [D; 9] = [
     D::Prediction,
@@ -73,8 +86,13 @@ pub_structs! {
     #[non_exhaustive]
     pub struct StageEvidence {
         pub stage: DecodeStage, pub status: StageEvidenceStatus, pub plane: PlaneId,
-        pub plane_extent: PlaneRect, pub region: Option<PlaneRect>,
-        pub bit_depth: BitDepth, pub samples: Vec<i32>,
+        /// Visible rectangle of the plane, in its own samples.
+        pub plane_extent: PlaneRect,
+        /// Captured rectangle, in samples of the plane; `None` when there are no samples.
+        pub region: Option<PlaneRect>,
+        pub bit_depth: BitDepth,
+        /// Samples of `region` in raster order; only residual samples can be negative.
+        pub samples: Vec<i32>,
     }
     #[derive(Default)]
     struct StageBuffer { samples: Vec<i32>, covered: usize, skipped: bool, applied: bool }

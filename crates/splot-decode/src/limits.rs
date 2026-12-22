@@ -79,18 +79,36 @@ pub_enums! {
     /// Unit used by a decode resource limit.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[non_exhaustive]
-    pub enum DecodeLimitUnit { Bytes, Count, LumaSamples }
+    pub enum DecodeLimitUnit {
+        /// Bytes of input or storage.
+        Bytes,
+        /// A number of items, such as OBUs, frames or tiles.
+        Count,
+        /// Luma samples, for a width, a height or an area.
+        LumaSamples,
+    }
     /// Configured threshold for a decode resource limit.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[non_exhaustive]
-    pub enum DecodeLimitThreshold { Unlimited, Max(u64) }
+    pub enum DecodeLimitThreshold {
+        /// No maximum, the default.
+        Unlimited,
+        /// The largest accepted value, in the unit of the limit.
+        Max(u64),
+    }
     /// Checked arithmetic operation used to derive a decode resource value.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[non_exhaustive]
-    pub enum DecodeLimitOp { Add, Mul }
+    pub enum DecodeLimitOp {
+        /// Checked addition.
+        Add,
+        /// Checked multiplication.
+        Mul,
+    }
     /// Typed local failure from a decode resource limit helper.
     #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
     #[non_exhaustive]
+    #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum DecodeLimitError {
         #[error("decode limit {} exceeded: actual {} {} is greater than {}", .check.name(), .check.actual(), .check.unit(), .check.threshold())]
         LimitExceeded { check: DecodeLimitCheck },

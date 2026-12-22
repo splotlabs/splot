@@ -57,30 +57,64 @@ pub_structs! {
     #[derive(Clone, Copy, Debug, Default)]
     #[non_exhaustive]
     pub struct DecoderSettings {
-        pub threads: ThreadCount, pub frame_delay: FrameDelay, pub limits: DecodeLimits,
-        pub skip_film_grain: bool, pub simd_policy: SimdPolicy,
+        /// Worker threads that decode; `Auto`, the default, uses one per available logical core.
+        pub threads: ThreadCount,
+        /// Most frames in flight, and most queued units (at least two); `Auto`, the default, is the thread count.
+        pub frame_delay: FrameDelay,
+        /// Resource limits for the whole session; unlimited by default.
+        pub limits: DecodeLimits,
+        /// Leaves film grain out, for [`Picture::apply_film_grain`] to add later; `false` by default.
+        pub skip_film_grain: bool,
+        /// SIMD backend to use; [`Decoder::new`] fails when the host lacks the requested one.
+        pub simd_policy: SimdPolicy,
+        /// Temporal layers to decode and output; all by default.
         pub temporal_layer_selection: TemporalLayerSelection,
+        /// Embedded layers to decode and output; all by default.
         pub embedded_layer_selection: EmbeddedLayerSelection,
+        /// Extended layers to decode and output; all by default.
         pub extended_layer_selection: ExtendedLayerSelection,
+        /// Operating point to decode (§ 6.10), instead of an explicit layer selection; none by default.
         pub operating_point_selection: OperatingPointSelection,
     }
     /// Caller data attached to one temporal unit and propagated to its pictures.
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     #[non_exhaustive]
-    pub struct DataProps { pub pts: i64, pub duration: i64, pub user_data: u64 }
+    pub struct DataProps {
+        /// Presentation timestamp in the caller's time base; the decoder does not interpret it.
+        pub pts: i64,
+        /// Duration in the caller's time base; the decoder does not interpret it.
+        pub duration: i64,
+        /// Opaque caller value that also identifies the unit in [`ObuLocation::user_data`].
+        pub user_data: u64,
+    }
     /// The location of an OBU in a temporal unit submitted with [`Decoder::send_data`].
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[non_exhaustive]
-    pub struct ObuLocation { pub user_data: u64, pub offset: ByteOffset }
+    pub struct ObuLocation {
+        /// [`DataProps::user_data`] of the temporal unit that contains the OBU.
+        pub user_data: u64,
+        /// Bytes from the start of the temporal unit to the OBU header, after its length prefix.
+        pub offset: ByteOffset,
+    }
     /// The coded frame's base quantizer index and its source.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[non_exhaustive]
-    pub struct BaseQuantizer { pub index: u32, pub origin: BaseQuantizerOrigin }
+    pub struct BaseQuantizer {
+        /// `base_q_idx` of the frame, before segment and block deltas.
+        pub index: u32,
+        /// How the decoder obtained `index`.
+        pub origin: BaseQuantizerOrigin,
+    }
     /// The AV2 input locations for a decoded picture.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[non_exhaustive]
     pub struct PictureProvenance {
-        pub coded: ObuLocation, pub display: ObuLocation, pub sequence_header: ObuLocation,
+        /// Frame OBU that coded the samples; the first tile group for a frame in several OBUs.
+        pub coded: ObuLocation,
+        /// Frame OBU that caused the output; differs from `coded` only for a show-existing-frame OBU.
+        pub display: ObuLocation,
+        /// Sequence header that was active when the coded frame was decoded.
+        pub sequence_header: ObuLocation,
     }
     /// A decoded picture.
     #[derive(Debug)]
@@ -116,25 +150,60 @@ pub_enums! {
     /// Where a coded frame obtains its base quantizer index.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[non_exhaustive]
-    pub enum BaseQuantizerOrigin { Signaled, Derived, Inherited }
+    pub enum BaseQuantizerOrigin {
+        /// The frame header codes the index in `quantization_params()` (§ 5.18.6.1).
+        Signaled,
+        /// The decoder averages the indices of the two TIP references (§ 5.18.2).
+        Derived,
+        /// The decoder copies the index of the bridge reference or of the inactive BRU reference (§ 5.18.2).
+        Inherited,
+    }
     /// A coded frame or one of its continuation OBUs admitted by the decoder.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[non_exhaustive]
     pub enum CodedFrameEvent {
+        /// The decoder admitted a coded frame, which need not produce a picture.
         #[non_exhaustive] Frame {
-            coded: ObuLocation, sequence_header: ObuLocation,
-            extended_layer_id: ExtendedLayerId, embedded_layer_id: EmbeddedLayerId,
-            temporal_layer_id: TemporalLayerId, base_quantizer: Option<BaseQuantizer>,
+            /// First OBU of the frame, equal to [`PictureProvenance::coded`] of its picture.
+            coded: ObuLocation,
+            /// Active sequence header of the frame.
+            sequence_header: ObuLocation,
+            /// Extended layer from the header of the `coded` OBU.
+            extended_layer_id: ExtendedLayerId,
+            /// Embedded layer from the header of the `coded` OBU.
+            embedded_layer_id: EmbeddedLayerId,
+            /// Temporal layer from the header of the `coded` OBU.
+            temporal_layer_id: TemporalLayerId,
+            /// Base quantizer of the frame; `None` when its header has no quantization parameters.
+            base_quantizer: Option<BaseQuantizer>,
         },
-        #[non_exhaustive] Continuation { coded: ObuLocation, obu: ObuLocation },
+        /// A further tile group of a frame that an earlier [`Self::Frame`] reported.
+        #[non_exhaustive] Continuation {
+            /// First OBU of the frame, equal to `coded` of its [`Self::Frame`].
+            coded: ObuLocation,
+            /// The OBU that continues the frame.
+            obu: ObuLocation,
+        },
     }
     /// What [`Decoder::send_data`] did with a temporal unit.
     #[must_use]
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub enum SendStatus { Accepted, Full }
+    pub enum SendStatus {
+        /// The decoder took the unit; it ignores an empty one.
+        Accepted,
+        /// The input queue is full and took nothing: call [`Decoder::get_picture`], then send the same unit again.
+        Full,
+    }
     /// Film-grain state of a decoded [`Picture`] (AV2 § 7.21.1 / § 7.21.7).
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-    pub enum FilmGrainState { #[default] None, Pending, Applied }
+    pub enum FilmGrainState {
+        /// The stream signals no film grain for the picture.
+        #[default] None,
+        /// The stream signals film grain, and the samples do not have it yet.
+        Pending,
+        /// The samples include the signaled film grain.
+        Applied,
+    }
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     enum Settle { #[default] Idle, Requested, Running, Done }
     #[derive(Debug, Default)]

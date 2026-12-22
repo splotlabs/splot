@@ -16,27 +16,43 @@ pub_enums! {
     /// The coefficient domain before inverse transforms.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[non_exhaustive]
-    pub enum BlockCoefficientDomain { Plane, CrossComponent { mode: u8 } }
+    pub enum BlockCoefficientDomain {
+        /// Coefficients of the plane of the transform.
+        Plane,
+        /// One component of a cross-component transform of U and V.
+        CrossComponent {
+            /// `cctx_type` of the pair, not zero.
+            mode: u8,
+        },
+    }
 }
 pub_structs! {
     /// A transform unit's identity within a captured coded frame.
     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     #[non_exhaustive]
     pub struct BlockTransformId {
-        pub block: BlockEvidenceId, pub plane: PlaneId, pub coded: PlaneRect,
+        pub block: BlockEvidenceId, pub plane: PlaneId,
+        /// Transform rectangle in samples of `plane`.
+        pub coded: PlaneRect,
     }
     /// Geometry observed in the residual parser.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[non_exhaustive]
     pub struct BlockTransformEvidence {
-        pub id: BlockTransformId, pub luma_coded: PlaneRect,
+        pub id: BlockTransformId,
+        /// Transform rectangle in luma samples.
+        pub luma_coded: PlaneRect,
+        /// Facts of a transform selected by id; `None` in other captures.
         pub details: Option<BlockTransformDetails>,
     }
     /// Transform facts recorded for a selected unit.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[non_exhaustive]
     pub struct BlockTransformDetails {
-        pub has_coefficients: bool, pub plane_tx_type: Option<TxType>, pub lossless: bool,
+        pub has_coefficients: bool,
+        /// `PlaneTxType`; `None` without coefficients.
+        pub plane_tx_type: Option<TxType>,
+        pub lossless: bool,
     }
     /// The quantization matrix selected by AV2 § 7.14.4.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,26 +62,53 @@ pub_structs! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[non_exhaustive]
     pub struct BlockCoefficientQuantization {
-        pub qindex: u32, pub dc_quant: u32, pub ac_quant: u32,
-        pub denominator: u32, pub bit_depth: BitDepth,
+        /// Quantizer index of the block, before the adjustments for each plane.
+        pub qindex: u32,
+        /// DC quantizer (§ 7.14.2) in eighths, before the matrix weight.
+        pub dc_quant: u32,
+        /// AC quantizer (§ 7.14.2) in eighths, before the matrix weight.
+        pub ac_quant: u32,
+        /// Divisor of the dequantized value (§ 7.14.4).
+        pub denominator: u32,
+        pub bit_depth: BitDepth,
         pub matrix: Option<BlockCoefficientMatrix>,
     }
     /// The signaled secondary transform syntax for a luma transform.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[non_exhaustive]
     pub struct BlockSecondaryTransform {
-        pub sec_tx_type: u8, pub most_probable_stx_set: Option<u8>,
+        /// `sec_tx_type`; 0 selects no secondary transform.
+        pub sec_tx_type: u8,
+        /// `most_probable_stx_set`; `None` when the block does not code it.
+        pub most_probable_stx_set: Option<u8>,
     }
     /// Exact signed coefficient grids from one selected transform.
     #[derive(Debug, Eq, PartialEq)]
     #[non_exhaustive]
     pub struct BlockTransformCoefficients {
-        pub id: BlockTransformId, pub width: usize, pub height: usize,
-        pub quantized: Vec<i32>, pub dequantized: Vec<i32>, pub scan: Option<&'static [u16]>,
-        pub eob: usize, pub domain: BlockCoefficientDomain,
+        pub id: BlockTransformId,
+        /// Grid width in coefficients, at most 32.
+        pub width: usize,
+        /// Grid height in coefficients, at most 32.
+        pub height: usize,
+        /// Decoded `Quant` values, where `y * width + x` is the index.
+        pub quantized: Vec<i32>,
+        /// `Dequant` values (§ 7.14.4) before the inverse transforms, with the index of `quantized`.
+        pub dequantized: Vec<i32>,
+        /// Grid index of each scan position; `None` without coefficients.
+        pub scan: Option<&'static [u16]>,
+        /// Number of coded scan positions: the first ones, or the last ones with `forward_scan`.
+        pub eob: usize,
+        pub domain: BlockCoefficientDomain,
+        /// Inputs of the dequantization; `None` without coefficients.
         pub quantization: Option<BlockCoefficientQuantization>,
-        pub use_tcq: bool, pub secondary: Option<BlockSecondaryTransform>,
-        pub forward_scan: bool, pub dc_parity_hidden: bool,
+        /// The block uses trellis-coded quantization.
+        pub use_tcq: bool,
+        pub secondary: Option<BlockSecondaryTransform>,
+        /// The block uses forward skip coding.
+        pub forward_scan: bool,
+        /// The parser derived the parity of the DC level from the other levels.
+        pub dc_parity_hidden: bool,
     }
     pub(crate) struct TransformCoefficientContext<'a> {
         pub(crate) arena: &'a [i32], pub(crate) qindex: u32,
