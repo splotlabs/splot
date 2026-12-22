@@ -565,6 +565,7 @@ impl Parser {
         core: Option<&FrameHeaderCore>,
         facts: &ObuFacts<'_>,
     ) {
+        use AccessDependency::{LayerConfigurationRecord, MultiFrameHeader, SequenceHeader};
         let (x, ty) = (obu.header.extended_layer_id, obu.header.obu_type);
         if x.is_global() || ty.is_leading_frame() || facts.is_later_tile_group() {
             return;
@@ -575,30 +576,24 @@ impl Parser {
             ObuType::RasFrame => Some(RandomAccessKind::RasFrame),
             _ => None,
         };
-        let mut used = Vec::new();
-        if let Some(prefix) = facts
+        let mfh = facts
             .frame_header_prefix()
             .filter(|p| !p.cur_mfh_id.is_zero() && p.cur_mfh_id.in_range())
-        {
-            used.push(AccessDependency::MultiFrameHeader(prefix.cur_mfh_id.get()));
-        }
+            .map(|p| MultiFrameHeader(p.cur_mfh_id.get()));
+        let (mut sequence, mut record) = (None, None);
         match facts.sequence {
             Some(SequenceReference::Available(id)) => {
-                if let Some(stored) = self.sequence(x, id) {
-                    if stored.offset.is_some() {
-                        used.push(AccessDependency::SequenceHeader(u32::from(id.get())));
-                    }
-                    let record = Some(stored.header.general.seq_lcr_id.get());
-                    let record = record.filter(|&id| id != 0);
-                    used.extend(record.map(AccessDependency::LayerConfigurationRecord));
+                if let Some(seq) = self.sequence(x, id) {
+                    sequence = seq.offset.map(|_| SequenceHeader(u32::from(id.get())));
+                    let lcr = seq.header.general.seq_lcr_id.get();
+                    record = (lcr != 0).then_some(LayerConfigurationRecord(lcr));
                 }
             }
-            Some(SequenceReference::Unavailable(id)) => {
-                used.push(AccessDependency::SequenceHeader(id));
-            }
+            Some(SequenceReference::Unavailable(id)) => sequence = Some(SequenceHeader(id)),
             _ => {}
         }
-        self.access.note_frame(x, kind, used, core);
+        self.access
+            .note_frame(x, kind, [mfh, sequence, record], core);
     }
 
     /// Records the frame that initializes the content interpretation (AV2 § 7.3.8.11): a CLK, an
