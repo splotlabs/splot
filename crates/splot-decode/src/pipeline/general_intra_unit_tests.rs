@@ -121,8 +121,6 @@ fn general_intra_mode_residual_and_palette_error_taxonomy() {
     }
 
     assert_header_state(&general_intra_residual_plan_error(ResidualPlanError::InvalidGeometry), &H::InvalidBlockGeometry);
-    let plan_alloc = general_intra_residual_plan_error(ResidualPlanError::Allocation { plane: PlaneId::U });
-    assert!(matches!(plan_alloc, DecodeError::Reconstruction { source: Re::WorkspaceAllocationFailed { plane: PlaneId::U, context: "general-intra residual plan" } }));
 
     let alloc = || Vec::<u8>::new().try_reserve(usize::MAX).unwrap_err();
     for (err, ctx) in [

@@ -306,7 +306,6 @@ def_fns! {
         matches!(err, splot_core::Error::InvalidSymbolCdf { .. } | splot_core::Error::InvalidSymbolDecoderState { .. });
     fn general_intra_residual_plan_error(err: ResidualPlanError) -> DecodeError => match err {
         ResidualPlanError::InvalidGeometry => Hse::InvalidBlockGeometry.into(),
-        ResidualPlanError::Allocation { plane } => ws_alloc_err(plane, "general-intra residual plan"),
     };
 
     fn general_intra_residual_error(err: GeneralIntraResidualError, off: ByteOffset) -> DecodeError => {

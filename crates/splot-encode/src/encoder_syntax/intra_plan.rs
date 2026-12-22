@@ -9,7 +9,7 @@ use splot_recon::{CurrentFrameWorkspace, PlaneId};
 use splot_decode::codec_shared::pipeline::general_intra::GeneralIntraReconScratch;
 use splot_decode::codec_shared::prediction::intra_edge::IntraEdgeCtx;
 use splot_decode::codec_shared::residual::pipeline::{
-    MAX_RESIDUAL_PLANES, ReconStep, ResidualPlanError, ResidualPlanInput, ResidualPlanePlan,
+    ReconStep, ResidualPlanError, ResidualPlanInput, ResidualPlanePlan,
 };
 use splot_decode::codec_shared::tile::block_context::{BlockCtx, FrameTileCtx};
 use splot_decode::codec_shared::tile_payload::{
@@ -20,6 +20,17 @@ use splot_decode::codec_shared::tile_payload::{
 };
 
 const TX_4X4: usize = 0;
+/// Transform units of the largest block: three planes of its sixteen 64x64 chunks.
+const MAX_RESIDUAL_PLANES: usize = 16 * 3;
+
+/// Why a block has no residual plan.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum CollectPlanError {
+    #[error(transparent)]
+    Plan(#[from] ResidualPlanError),
+    #[error("failed to allocate general-intra residual plan storage for the {plane:?} plane")]
+    Allocation { plane: PlaneId },
+}
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) struct GeneralIntraResidualPlan {
@@ -43,9 +54,9 @@ impl GeneralIntraResidualPlan {
         spare: Option<Self>,
         block_ctx: BlockCtx,
         input: ResidualPlanInput,
-    ) -> Result<Self, ResidualPlanError> {
+    ) -> Result<Self, CollectPlanError> {
         let mut plan = Self::take(spare, MAX_RESIDUAL_PLANES, block_ctx.frame()).map_err(|_| {
-            ResidualPlanError::Allocation {
+            CollectPlanError::Allocation {
                 plane: match input {
                     ResidualPlanInput::Rect { .. } => PlaneId::Y,
                     ResidualPlanInput::Chroma { .. } => PlaneId::U,

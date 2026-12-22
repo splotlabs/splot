@@ -41,7 +41,7 @@ impl FrameStart {
     pub fn use_gdf_cdf(&self) -> Result<Vec<u16>> {
         let mut cdfs = self.cdfs.tile_copy();
         let row = cdfs
-            .encoder_row_mut(TileCdfSelector::UseGdf)
+            .row_mut(TileCdfSelector::UseGdf)
             .map_err(rule("CDF row"))?;
         Ok(row.to_vec())
     }

@@ -18808,7 +18808,7 @@ sources = [
     "docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-20-7-27",
 ]
 crate = "splot-decode"
-module = "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/base_level_pass.rs"
+module = "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/transform_block.rs"
 change_id = "coeff-level-state-write"
 owner = "decoder"
 risk = "medium"
@@ -18831,7 +18831,7 @@ tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pas
 commands = ["cargo test -p splot-decode coeff_loop --locked", "cargo test -p splot-decode general_intra_residual --locked", "cargo xtask check-feature-status"]
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs",
-    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/base_level_pass.rs",
+    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/transform_block.rs",
 ]
 diagnostics = ["decode/unsupported-feature"]
 
@@ -19175,7 +19175,7 @@ sources = [
     "docs/spec/av2/1.0.0/09-additional-tables/09-03-default-cdf-tables.md#s-9-3",
 ]
 crate = "splot-decode"
-module = "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/base_level_pass.rs"
+module = "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/transform_block.rs"
 change_id = "coeff-base-derived-level-pass"
 owner = "decoder"
 risk = "medium"
@@ -19198,7 +19198,7 @@ tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pas
 commands = ["cargo test -p splot-decode coeff_loop --locked", "cargo test -p splot-decode general_intra_residual --locked", "cargo xtask check-feature-status"]
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs",
-    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/base_level_pass.rs",
+    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/transform_block.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/quant_state.rs",
     "crates/splot-decode/src/bitstream/tile_payload/cdf/coeff_context.rs",
     "crates/splot-decode/src/bitstream/tile_payload/cdf/coeff_rows.rs",
@@ -19245,7 +19245,7 @@ fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/cdf.rs",
     "crates/splot-decode/src/bitstream/tile_payload/cdf/coeff_rows.rs",
     "crates/splot-decode/src/bitstream/tile_payload/cdf/tests.rs",
-    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/base_level_pass.rs",
+    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/transform_block.rs",
 ]
 diagnostics = ["decode/unsupported-feature"]
 
@@ -19285,7 +19285,7 @@ commands = ["cargo test -p splot-decode coeff_loop --locked", "cargo test -p spl
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass.rs",
-    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/base_level_pass.rs",
+    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/transform_block.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/quant_state.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/read_quant.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/sign_symbol.rs",
@@ -19331,7 +19331,7 @@ commands = ["cargo test -p splot-decode coeff_loop --locked", "cargo test -p spl
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass.rs",
     "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs",
-    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/base_level_pass.rs",
+    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/transform_block.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/quant_state.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/read_quant.rs",
@@ -19376,7 +19376,7 @@ commands = ["cargo test -p splot-decode coeff_loop --locked", "cargo test -p spl
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass.rs",
     "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs",
-    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/base_level_pass.rs",
+    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/transform_block.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/quant_state.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/read_quant.rs",
@@ -19420,7 +19420,7 @@ commands = ["cargo test -p splot-decode coeff_loop --locked", "cargo test -p spl
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass.rs",
     "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs",
-    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/base_level_pass.rs",
+    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/transform_block.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/quant_state.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_state.rs",
@@ -19464,7 +19464,7 @@ commands = ["cargo test -p splot-decode coeff_loop --locked", "cargo test -p spl
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass.rs",
     "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs",
-    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/base_level_pass.rs",
+    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/transform_block.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/quant_state.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/sign_symbol.rs",

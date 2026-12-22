@@ -48,11 +48,11 @@ use splot_decode::codec_shared::tile_payload::cdf::block_context::{
     uv_mode_ctx,
 };
 use splot_decode::codec_shared::tile_payload::general_intra_block::{
-    CFL_DERIVED_ALPHA, CFL_EXPLICIT, CHROMA_MODE_COUNT, CflMultiDirection, CflParams,
-    FIRST_MODE_COUNT, GeneralIntraBlockModes, GeneralIntraChromaBlockMode,
-    GeneralIntraChromaToolConfig, GeneralIntraLumaBlockMode, SECOND_MODE_COUNT, UV_MODE_IDX_BITS,
-    Y_SECOND_MODE_BITS, cfl_allowed_for_chroma_mode, cfl_alpha_u_ctx, cfl_alpha_v_ctx,
-    cfl_mh_dir_size_group, mhccp_allowed_for_chroma_mode,
+    CFL_EXPLICIT, CHROMA_MODE_COUNT, CflMultiDirection, CflParams, FIRST_MODE_COUNT,
+    GeneralIntraBlockModes, GeneralIntraChromaBlockMode, GeneralIntraChromaToolConfig,
+    GeneralIntraLumaBlockMode, SECOND_MODE_COUNT, UV_MODE_IDX_BITS, Y_SECOND_MODE_BITS,
+    cfl_allowed_for_chroma_mode, cfl_alpha_u_ctx, cfl_alpha_v_ctx, cfl_mh_dir_size_group,
+    mhccp_allowed_for_chroma_mode,
 };
 use splot_decode::codec_shared::tile_payload::general_intra_block::{
     INTER_FSC_MODE_CONTEXT, allow_fsc_intra, dip_mode_info_allowed, fsc_bsize_group,
@@ -67,6 +67,9 @@ use splot_decode::codec_shared::tile_payload::partition_traversal::{
 };
 
 pub use splot_decode::encoder_syntax::{ChromaMode, MAX_CFL_ALPHA, TxType};
+
+/// `cfl_index` value `CFL_DERIVED_ALPHA` (§ 6.19.7.25 Table 6.26).
+const CFL_DERIVED_ALPHA: u8 = 1;
 
 /// The prediction modes of one leaf.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
