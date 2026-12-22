@@ -43,8 +43,8 @@ pub fn predict_intra_ibp_dc_rect_into_with<T: ReconSample>(
         "intra prediction output buffer length",
     )?;
     let (left, above) = (edges.left_samples(), edges.above_samples());
-    let left_sum = validate_dc_edge(left, size.height(), bit_depth)?;
-    let above_sum = validate_dc_edge(above, size.width(), bit_depth)?;
+    let left_sum = validate_dc_edge(backend, left, size.height(), bit_depth)?;
+    let above_sum = validate_dc_edge(backend, above, size.width(), bit_depth)?;
     let dc = predict_intra_dc_rect_value_from_sums::<T>(bit_depth, size, left_sum, above_sum)?;
     let wide = bit_depth.max_sample() > MAX_NARROW_BLEND_SAMPLE;
     macro_rules! predict {

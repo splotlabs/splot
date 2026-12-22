@@ -9,6 +9,7 @@ use crate::{
     BitDepth, FrameRef, OutputIndex, PixelFormat, Plane, PlaneBuf, PlaneId, PlanePool, PlaneRect,
     PlaneSize, ReconError, ReconSample, Result,
 };
+use splot_core::simd::SimdBackend;
 use std::sync::Arc;
 
 /// Decoded output frame metadata shared by all planes.
@@ -143,7 +144,7 @@ impl<T: ReconSample> DecodedFrame<T> {
     pub(crate) fn validate(
         info: DecodedFrameInfo,
         planes: &FramePlanes<T>,
-        scan: bool,
+        scan: Option<SimdBackend>,
     ) -> Result<()> {
         validate_sample_type::<T>(info.bit_depth)?;
         let chroma_sto = info.pixel_format.chroma_size(info.storage_luma_size)?;
@@ -157,9 +158,14 @@ impl<T: ReconSample> DecodedFrame<T> {
             let Some(act) = planes.plane(plane) else {
                 return Ok(());
             };
-            if scan {
-                validate_plane_samples(plane, act, max)?;
+            if let Some(backend) = scan {
+                validate_plane_samples(backend, plane, act, max)?;
             }
+            #[cfg(any(debug_assertions, fuzzing))]
+            assert!(
+                scan.is_some() || act.samples().iter().all(|s| s.to_u16() <= max),
+                "a decoder writer stored a sample above the bit depth"
+            );
             let exp = if plane == PlaneId::Y {
                 Some(info.storage_luma_size)
             } else {
@@ -178,7 +184,7 @@ impl<T: ReconSample> DecodedFrame<T> {
         })
     }
     crate::pub_getters! {
-        "Creates a decoded output frame after validating AV2-derived invariants." fn try_new(info: DecodedFrameInfo, planes: FramePlanes<T>) -> Result<Self> => { Self::validate(info, &planes, true)?; Ok(Self { info, planes }) };
+        "Creates a decoded output frame after validating AV2-derived invariants, scanning the samples using `backend`." fn try_new(backend: SimdBackend, info: DecodedFrameInfo, planes: FramePlanes<T>) -> Result<Self> => { Self::validate(info, &planes, Some(backend))?; Ok(Self { info, planes }) };
         "Hands this frame's sample buffers to the frame that replaces it." #[must_use] fn into_plane_samples(self) -> FramePlaneSamples<T> => { let FramePlanes { y, u, v } = self.planes; FramePlaneSamples::new(y.into_samples(), u.map(Plane::into_samples), v.map(Plane::into_samples)) };
         "Borrows the whole frame as an immutable `FrameRef` without copying." fn as_frame_ref(&self) -> FrameRef<'_, T> => FrameRef::from_parts(self.info, self.planes.y().as_plane_ref(), self.planes.u().map(Plane::as_plane_ref), self.planes.v().map(Plane::as_plane_ref));
         "Returns the decoded output frame metadata." const fn info(&self) -> DecodedFrameInfo => self.info;
@@ -245,12 +251,13 @@ fn validate_crop_alignment(fmt: PixelFormat, rect: PlaneRect) -> Result<()> {
 }
 
 fn validate_plane_samples<T: ReconSample>(
+    backend: SimdBackend,
     plane: PlaneId,
     samples: &Plane<T>,
     max: u16,
 ) -> Result<()> {
     let vals = samples.samples();
-    if !crate::sample_range::samples_exceed(vals, max) {
+    if !crate::sample_range::samples_exceed_with(backend, vals, max) {
         return Ok(());
     }
     let (sample_index, value) = vals
@@ -288,7 +295,7 @@ mod tests {
         use BitDepth::{Eight as B8, Ten as B10};
         use PixelFormat::{Monochrome as Mono, Yuv420, Yuv422, Yuv444};
 
-        let mono = DecodedFrame::try_new(
+        let mono = crate::test_frame(
             info(B8, Mono, 4, 2),
             FramePlanes::new(pl(4, 2, 7u8), None, None),
         )
@@ -297,7 +304,7 @@ mod tests {
         assert!(mono.u().is_none() && mono.v().is_none());
         let yi = DecodedFrameInfo::new(OutputIndex::new(3), B8, Yuv420, sz(5, 3), rc(0, 0, 5, 3))
             .unwrap();
-        let yuv = DecodedFrame::try_new(
+        let yuv = crate::test_frame(
             yi,
             FramePlanes::new(pl(5, 3, 10u8), Some(pl(3, 2, 20u8)), Some(pl(3, 2, 30u8))),
         )
@@ -319,7 +326,7 @@ mod tests {
                 let st = if mismatch == Some(id) { vis } else { vis * 2 };
                 Plane::from_vec(sz(st, st), st, rc(0, 0, vis, vis), vec![0u8; st * st]).unwrap()
             };
-            let res = DecodedFrame::try_new(
+            let res = crate::test_frame(
                 si,
                 FramePlanes::new(mk(PlaneId::Y), Some(mk(PlaneId::U)), Some(mk(PlaneId::V))),
             );
@@ -331,22 +338,22 @@ mod tests {
             }
         }
         let errs = [
-            DecodedFrame::try_new(
+            crate::test_frame(
                 info(B8, Mono, 4, 2),
                 FramePlanes::new(pl(4, 2, 0u8), Some(pl(2, 1, 0u8)), None),
             )
             .unwrap_err(),
-            DecodedFrame::try_new(
+            crate::test_frame(
                 info(B8, Yuv444, 2, 2),
                 FramePlanes::new(pl(2, 2, 0u8), None, Some(pl(2, 2, 0u8))),
             )
             .unwrap_err(),
-            DecodedFrame::try_new(
+            crate::test_frame(
                 info(B8, Mono, 4, 4),
                 FramePlanes::new(pl(4, 3, 0u8), None, None),
             )
             .unwrap_err(),
-            DecodedFrame::try_new(
+            crate::test_frame(
                 info(B8, Yuv422, 5, 3),
                 FramePlanes::new(pl(5, 3, 0u8), Some(pl(2, 3, 0u8)), Some(pl(3, 3, 0u8))),
             )
@@ -355,12 +362,12 @@ mod tests {
                 .unwrap_err(),
             DecodedFrameInfo::new(OutputIndex::new(0), B8, Yuv420, sz(6, 4), rc(1, 0, 4, 4))
                 .unwrap_err(),
-            DecodedFrame::try_new(
+            crate::test_frame(
                 info(B10, Mono, 2, 2),
                 FramePlanes::new(pl(2, 2, 0u8), None, None),
             )
             .unwrap_err(),
-            DecodedFrame::try_new(
+            crate::test_frame(
                 info(B10, Mono, 2, 2),
                 FramePlanes::new(pl(2, 2, 1024u16), None, None),
             )

@@ -6,7 +6,7 @@
 use core::num::NonZeroUsize;
 use std::io::Read;
 
-use splot_core::simd::SelectedBackend;
+use splot_core::simd::{SelectedBackend, SimdBackend};
 
 use crate::DecodeOptions;
 use crate::bitstream::byte_stream::{ReaderUnits, UnitSource};
@@ -65,6 +65,7 @@ impl DecodeContext {
     }
     pub_getters! {
         "The concrete SIMD backend selected when this context opened." #[must_use] const fn selected_backend(&self) -> SelectedBackend => self.session.backend().kind();
+        "The SIMD backend this context runs, for the output functions that take one." #[must_use] const fn simd_backend(&self) -> SimdBackend => self.session.backend();
         "The resolved, non-zero requested frame-pipelining policy." #[must_use] fn frame_delay(&self) -> NonZeroUsize => self.session.frame_delay();
         "The runtime (non-bitstream) configuration." #[must_use] fn runtime(&self) -> &DecodeRuntimeConfig => &self.runtime;
         "The resolved, non-zero thread count." #[must_use] fn threads(&self) -> NonZeroUsize => self.threads;

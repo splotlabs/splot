@@ -18,7 +18,7 @@ pub(crate) mod sha256;
 
 pub(crate) fn frame_digest<T: ReconSample>(frame: &DecodedFrame<T>) -> String {
     let mut bytes = Vec::new();
-    frame.write_raw(&mut bytes).unwrap();
+    frame.write_raw(test_backend(), &mut bytes).unwrap();
     sha256::sha256_hex(&bytes)
 }
 pub(crate) fn test_backend() -> splot_core::simd::SimdBackend {
@@ -95,7 +95,7 @@ pub(crate) fn decoded_frame(w: usize, h: usize) -> DecodedFrame<u8> {
     )
     .unwrap();
     let y = Plane::from_vec(sz, w, rc, vec![0; w * h]).unwrap();
-    DecodedFrame::try_new(info, FramePlanes::new(y, None, None)).unwrap()
+    DecodedFrame::try_new(test_backend(), info, FramePlanes::new(y, None, None)).unwrap()
 }
 pub(crate) fn packed<T: ReconSample>(plane: &Plane<T>) -> Vec<T> {
     let w = plane.storage_size().width();

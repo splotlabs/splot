@@ -5,9 +5,9 @@
 
 use super::*;
 use crate::encoder::{Encoder, Packet};
+use crate::grain::apply_film_grain;
 use splot_core::types::ObuType;
 use splot_decode::{DataProps, Decoder, DecoderSettings, Picture, PictureSamples, SendStatus};
-use splot_recon::apply_film_grain;
 
 /// [`synthetic_frame`] with seeded noise of about 4 8-bit samples on every
 /// sample, so the grain model has points.

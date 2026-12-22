@@ -139,7 +139,7 @@ fn frame(
             )
             .unwrap();
     }
-    workspace.freeze().unwrap()
+    workspace.freeze(crate::test_simd_backend()).unwrap()
 }
 
 /// `MiCols * MI_SIZE` (or `MiRows * MI_SIZE`) of a frame `size` samples wide

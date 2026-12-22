@@ -32,6 +32,8 @@ mod denoise;
 #[path = "grain_slots.rs"]
 mod slots;
 
+#[cfg(test)]
+pub(crate) use ar::apply_film_grain;
 pub(crate) use denoise::denoise_frame as denoise;
 pub(crate) use slots::GrainSession;
 

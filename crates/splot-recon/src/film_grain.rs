@@ -30,25 +30,7 @@ struct ActiveFilmGrain<'a> {
     grain_seed: u16,
 }
 
-/// Applies AV2 § 7.21.7 display film grain to a decoded frame using the runtime-selected SIMD backend.
-#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn apply_film_grain<T: ReconSample>(
-    frame: &DecodedFrame<T>,
-    model: &FilmGrainModel,
-    grain_seed: u16,
-) -> Result<DecodedFrame<T>> {
-    let resolved = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
-        .map_err(|_| ovf("film grain SIMD backend"))?;
-    apply_film_grain_into_with(
-        resolved,
-        frame,
-        model,
-        grain_seed,
-        FramePlaneSamples::default(),
-    )
-}
-
-/// `apply_film_grain` using the caller's startup-selected static SIMD backend `backend`.
+/// Applies AV2 § 7.21.7 display film grain to a decoded frame using `backend`, writing into the buffers of `spare`.
 #[inline(never)]
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn apply_film_grain_into_with<T: ReconSample>(
@@ -158,6 +140,7 @@ fn apply_film_grain_simd<S: Simd, T: ReconSample>(
     let cs = pixel_format.chroma_size(visible.size())?;
     let chroma = |dst| cs.map(|s| to_plane(s.width(), s.height(), dst)).transpose();
     DecodedFrame::try_new(
+        backend,
         info,
         FramePlanes::new(to_plane(width, height, y)?, chroma(u)?, chroma(v)?),
     )

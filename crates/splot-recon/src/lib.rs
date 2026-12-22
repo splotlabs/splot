@@ -46,16 +46,21 @@ macro_rules! pub_getters {
 }
 pub(crate) use pub_getters;
 
-/// Resolves the active host SIMD backend for callers that do not pass one explicitly, without AVX-512: the session they run in may have excluded it.
-#[inline]
-pub(crate) fn auto_backend() -> Option<splot_core::simd::SimdBackend> {
-    splot_core::simd::SimdBackend::auto().map(splot_core::simd::SimdBackend::without_avx512)
+/// The best backend of the host without AVX-512.
+#[cfg(test)]
+pub(crate) fn test_backend() -> splot_core::simd::SimdBackend {
+    splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
+        .expect("supported host SIMD backend")
+        .without_avx512()
 }
 
+/// A decoded frame checked on [`test_backend`].
 #[cfg(test)]
-#[inline]
-pub(crate) fn test_backend() -> splot_core::simd::SimdBackend {
-    auto_backend().expect("supported host SIMD backend")
+pub(crate) fn test_frame<T: ReconSample>(
+    info: DecodedFrameInfo,
+    planes: FramePlanes<T>,
+) -> Result<DecodedFrame<T>> {
+    DecodedFrame::try_new(test_backend(), info, planes)
 }
 
 /// Advances the shared test LCG and returns its top 31 bits.
@@ -206,7 +211,7 @@ pub use dequant_process::{
     dequantize_block_with, dequantize_cctx_pair_with, qm_weighted_quantizer,
 };
 pub use error::{ErrorRect, ErrorSize, ReconError, Result};
-pub use film_grain::{apply_film_grain, apply_film_grain_into_with};
+pub use film_grain::apply_film_grain_into_with;
 pub use format::{BitDepth, PixelFormat, PlaneId, ReconSample};
 pub use frame::{
     DecodedFrame, DecodedFrameInfo, FramePlaneSamples, FramePlanes, RetiredFramePlanes,

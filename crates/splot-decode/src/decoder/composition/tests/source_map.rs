@@ -106,7 +106,7 @@ fn alpha_inputs_match_avm_samples_across_layout_changes() {
             let inputs = [&pair[1], &pair[0]];
             let (canvas, map) = comp.compose_with_inputs(layout, pts, &inputs).unwrap();
             let mut raw = Vec::new();
-            canvas.write_raw(&mut raw).unwrap();
+            canvas.write_raw(pair[0].simd_backend(), &mut raw).unwrap();
             assert_eq!(raw, expected);
             assert!(map.inputs(U, 1, 0).unwrap().next().is_none());
             assert_eq!(map.background(U), sample(canvas.plane(U).unwrap(), 1, 0));
