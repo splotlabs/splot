@@ -27,7 +27,7 @@ use splot_core::{
         tile_group::{
             FrameHeaderCopyOutcome, RecordedFrameHeaderBits, TileFramingDefect, TileGroupLayout,
             TileGroupStructureOutcome, check_tile_group_framing, parse_frame_header_copy,
-            parse_tile_group_structure,
+            parse_tile_group_structure_with_bru,
         },
     },
     hls::{MAX_MFH_NUM, MultiFrameHeader, MultiFrameHeaderRecord, MultistreamDecoderOperation},

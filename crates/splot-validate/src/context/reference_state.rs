@@ -8,14 +8,16 @@ use super::*;
 pub(super) fn tile_group_structure_checks(
     obu: &Env<'_>,
     reader: &mut BitReader<'_>,
-    layout: TileGroupLayout,
-    tsb: Option<u32>,
+    (layout, tsb, use_bru): TileGroupFacts,
     is_first: bool,
     rep: &mut Rep,
 ) {
     use TileFramingDefect as D;
     let (off, num_tiles) = (obu.offset, layout.num_tiles);
-    let Ok(st) = parse_tile_group_structure(reader, layout, obu.payload.len() as u64) else {
+    let mut actives = Vec::new();
+    let actives = use_bru.then_some(&mut actives);
+    let size = obu.payload.len() as u64;
+    let Ok(st) = parse_tile_group_structure_with_bru(reader, layout, size, actives) else {
         emit_err!(rep, off, "tile-group/byte-alignment-zero-bit", "6.2.4"; "the §5.19 tile_group_obu() byte_alignment() padding contains a non-zero zero_bit (§6.2.4 requires every alignment bit to be 0)");
         return;
     };
