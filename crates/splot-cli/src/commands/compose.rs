@@ -221,6 +221,7 @@ impl CompositeOutput {
         self.retained_bytes += bytes;
         group.bytes += bytes;
         group.received |= layer_bit;
+        let backend = picture.simd_backend();
         group.pictures.push(picture);
         while self
             .pending
@@ -233,7 +234,7 @@ impl CompositeOutput {
             let pics: Vec<_> = g.pictures.iter().collect();
             self.compositor
                 .compose(&g.layout, g.pts, &pics)?
-                .write_raw(writer)?;
+                .write_raw(backend, writer)?;
             self.retained_bytes -= g.bytes;
             self.completed[(g.unit % REORDER_WINDOW as u64) as usize] = Some(g.unit);
         }

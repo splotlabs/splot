@@ -9,6 +9,7 @@ use crate::{
     AtlasComposite, AtlasCompositor, AtlasLayout, BitDepth, DecodeLimits, Picture, PictureSamples,
     PlaneId,
 };
+use splot_recon::write_visible_plane;
 use std::hint::black_box;
 
 fn compose(
@@ -72,10 +73,10 @@ fn kernel_timing_atlas_compositor() {
             {
                 match pl {
                     PictureSamples::Eight(v) => {
-                        splot_recon::write_visible_plane(BitDepth::Eight, v, &mut input).unwrap();
+                        write_visible_plane(resolved, BitDepth::Eight, v, &mut input).unwrap();
                     }
                     PictureSamples::Ten(v) => {
-                        splot_recon::write_visible_plane(BitDepth::Ten, v, &mut input).unwrap();
+                        write_visible_plane(resolved, BitDepth::Ten, v, &mut input).unwrap();
                     }
                 }
             }
@@ -101,7 +102,7 @@ fn kernel_timing_atlas_compositor() {
             let mut raw = Vec::new();
             compose(&mut comp, &groups, |o| {
                 assert_eq!((o.width(), o.height(), o.bit_depth()), (144, 64, depth));
-                o.write_raw(&mut raw).unwrap();
+                o.write_raw(resolved, &mut raw).unwrap();
             });
             assert_eq!(
                 raw.len(),

@@ -1205,7 +1205,7 @@ pub fn merge_tiles(
             ),
         )?;
     }
-    workspace.freeze().map_err(rule("frame"))
+    workspace.freeze(backend).map_err(rule("frame"))
 }
 
 /// Copies the samples of `frame` over the luma rectangle `(x, y, width,

@@ -316,15 +316,15 @@ impl<'a> AtlasComposite<'a> {
         "Borrows one canvas plane." fn plane(&self, plane: PlaneId) -> Option<PictureSamples<'a>> => self.planes.get(plane.index()).copied();
     }
     def_fns! {
-        /// Writes the Y, U, and V samples (10-bit as little-endian words).
+        /// Writes the Y, U, and V samples (10-bit as little-endian words) using `backend`.
         ///
         /// # Errors
         /// Returns the error from the writer.
-        pub fn write_raw(&self, writer: &mut dyn io::Write) -> io::Result<()> => {
+        pub fn write_raw(&self, backend: SimdBackend, writer: &mut dyn io::Write) -> io::Result<()> => {
             for plane in self.planes {
                 match plane {
-                    PictureSamples::Eight(v) => splot_recon::write_visible_plane(BitDepth::Eight, v, writer)?,
-                    PictureSamples::Ten(v) => splot_recon::write_visible_plane(BitDepth::Ten, v, writer)?,
+                    PictureSamples::Eight(v) => splot_recon::write_visible_plane(backend, BitDepth::Eight, v, writer)?,
+                    PictureSamples::Ten(v) => splot_recon::write_visible_plane(backend, BitDepth::Ten, v, writer)?,
                 }
             }
             Ok(())

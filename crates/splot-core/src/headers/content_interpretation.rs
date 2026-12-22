@@ -2,6 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 content interpretation OBU syntax model (AV2 v1.0.0 § 5.15).
+#![expect(
+    missing_docs,
+    reason = "the names without a description are the `ci_*` syntax elements of § 5.15"
+)]
 
 use crate::error::Result;
 use crate::headers::sequence::{TimingInfo, parse_timing_info_with_reader};
@@ -32,22 +36,35 @@ pub_structs! {
     /// `ci_color_description_present_flag` payload (AV2 § 5.15).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct ColorDescription {
-        pub color_description_idc: u32, pub primaries: Option<ColorPrimariesTriple>,
+        pub color_description_idc: u32,
+        /// Code points; `None` when `color_description_idc` selects a preset.
+        pub primaries: Option<ColorPrimariesTriple>,
         pub full_range_flag: bool,
     }
     /// Derived color information for AV2 § 6.14 comparisons.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct DerivedColorInfo { pub code_points: ColorPrimariesTriple, pub full_range: bool }
+    pub struct DerivedColorInfo {
+        /// Signaled values, or those of the preset (Table 6.13); 2 is unspecified.
+        pub code_points: ColorPrimariesTriple,
+        /// `ci_full_range_flag`, or 0 when it is not signaled.
+        pub full_range: bool,
+    }
     /// `ci_chroma_sample_position_present_flag` payload (AV2 § 5.15).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct ChromaSamplePosition { pub top: u32, pub bottom: u32 }
+    pub struct ChromaSamplePosition {
+        pub top: u32,
+        /// Position in the bottom field; equal to `top` when it is not signaled.
+        pub bottom: u32,
+    }
     /// Explicit sample aspect ratio when `ci_aspect_ratio_idc == 255` (AV2 § 5.15).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct ExtendedSampleAspectRatio { pub sar_width: u32, pub sar_height: u32 }
     /// `ci_aspect_ratio_info_present_flag` payload (AV2 § 5.15).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct AspectRatioInfo {
-        pub aspect_ratio_idc: u8, pub extended_sar: Option<ExtendedSampleAspectRatio>,
+        pub aspect_ratio_idc: u8,
+        /// Width and height of a sample; `None` when `aspect_ratio_idc` selects a preset.
+        pub extended_sar: Option<ExtendedSampleAspectRatio>,
     }
     /// Parsed `content_interpretation_obu()` syntax (AV2 § 5.15).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]

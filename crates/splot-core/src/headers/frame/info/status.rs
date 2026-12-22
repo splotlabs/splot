@@ -8,18 +8,46 @@ pub_enums! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[non_exhaustive]
     pub enum FrameHeaderParseStatus {
-        ActivationFieldsOnly, ShowExistingFrameComplete, IntraHeaderComplete, InterHeaderComplete,
-        StoppedInsideFilterParams, StoppedInsideIntraTail, StoppedInsideShowExistingFrame,
-        StoppedInsideInterControl, UnsupportedUntilFeature { feature_id: &'static str },
+        /// Only the fields before the sequence header activation are parsed.
+        ActivationFieldsOnly,
+        /// The header shows an existing frame and is complete.
+        ShowExistingFrameComplete,
+        /// The header of an intra frame is complete.
+        IntraHeaderComplete,
+        /// The header of an inter frame is complete.
+        InterHeaderComplete,
+        /// The data ends in the loop filter parameters of an intra frame.
+        StoppedInsideFilterParams,
+        /// The data ends after the CCSO parameters of an intra frame.
+        StoppedInsideIntraTail,
+        /// The data ends in the film grain syntax of a shown existing frame.
+        StoppedInsideShowExistingFrame,
+        /// The data ends in the header of an inter frame.
+        StoppedInsideInterControl,
+        /// The parser stopped at syntax or state that is not available.
+        UnsupportedUntilFeature {
+            /// Feature ID of the missing part.
+            feature_id: &'static str,
+        },
     }
     /// `FrameType` for the paths the core parser derives (AV2 § 5.18.2).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[non_exhaustive]
+    #[expect(missing_docs, reason = "the variants are the `FrameType` values of § 5.18.2")]
     pub enum FrameType { Key, Inter, IntraOnly, Switch }
     /// How a show-existing-frame OBU's `trailing_bits()` boundary resolved (§ 5.2.1 / § 5.2.3).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[non_exhaustive]
-    pub enum SefTrailingBits { Valid, Empty, MissingOneBit, ZeroBitNotZero }
+    pub enum SefTrailingBits {
+        /// A 1 bit and then only 0 bits.
+        Valid,
+        /// No bits are left.
+        Empty,
+        /// The first bit is not 1.
+        MissingOneBit,
+        /// A bit after the first one is not 0.
+        ZeroBitNotZero,
+    }
 }
 enum_labels! {
     /// Returns a stable snake-case label for tools and JSON output.

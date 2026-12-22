@@ -8,7 +8,12 @@ use crate::span::ByteOffset;
 pub_structs! {
     /// Decoded LEB128 value and byte count.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct Leb128 { pub value: u32, pub bytes_read: u8 }
+    pub struct Leb128 {
+        /// Decoded integer.
+        pub value: u32,
+        /// Length of the code, 1 to 8 bytes.
+        pub bytes_read: u8,
+    }
 }
 /// Reads a LEB128 value from `input` starting at `start` (AV2 § 4.11.6).
 ///

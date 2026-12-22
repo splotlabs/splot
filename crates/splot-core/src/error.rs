@@ -8,6 +8,7 @@ use thiserror::Error;
 error_enums! {
     /// Specific ways a LEB128 value can violate AV2 § 4.11.6.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+    #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum Leb128ErrorKind {
         #[error("start offset overflows usize")] StartOffsetOverflow,
         #[error("value exceeds (1 << 32) - 1")] ValueOverflow,
@@ -15,18 +16,21 @@ error_enums! {
     }
     /// Specific ways an `ns(n)` or subexp descriptor can fail.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+    #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum NsErrorKind {
         #[error("n must be greater than 0")] ZeroDomain,
         #[error("decoded subexp value does not fit in i64")] SubexpOverflow,
     }
     /// Specific ways an `rg(n)` descriptor can violate AV2 § 4.11.10.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+    #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum RgErrorKind {
         #[error("rg(n) prefix must terminate within 32 bits")] PrefixTooLong,
         #[error("decoded value does not fit in u32")] ValueOverflow,
     }
     /// Specific ways `trailing_bits(nbBits)` can violate AV2 § 6.2.3.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+    #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum TrailingBitsErrorKind {
         #[error("nbBits must be greater than zero")] Empty,
         #[error("trailing_one_bit must be equal to 1")] MissingOneBit,
@@ -34,11 +38,13 @@ error_enums! {
     }
     /// Specific ways `byte_alignment()` can violate AV2 § 6.2.4.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+    #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum ByteAlignmentErrorKind {
         #[error("zero_bit must be equal to 0")] ZeroBitNotZero,
     }
     /// Specific locally decidable `sequence_header_obu()` violations (AV2 § 6.4.1).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+    #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum SequenceHeaderErrorKind {
         #[error("seq_header_id must be less than MAX_SEQ_NUM")] SeqHeaderIdOutOfRange,
         #[error("chroma_format_idc must be less than or equal to 3")] ChromaFormatOutOfRange,
@@ -55,11 +61,13 @@ error_enums! {
     }
     /// Structural violations of `layer_config_record_obu()` (AV2 § 5.8 / § 6.8).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+    #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum LayerConfigRecordErrorKind {
         #[error("lcr_global_payload parsed content exceeds the declared lcr_data_size * 8 bits")] PayloadSizeOverflow,
     }
     /// Structural violations of `atlas_segment_info_obu()` (AV2 § 5.9 / § 6.9).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+    #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum AtlasSegmentErrorKind {
         #[error("ats_atlas_segment_mode_idc must be less than or equal to 4")] ModeOutOfRange,
         #[error("Multistream atlas modes require obu_xlayer_id equal to GLOBAL_XLAYER_ID")] MultistreamRequiresGlobalXlayer,
@@ -69,12 +77,14 @@ error_enums! {
     }
     /// Structural violations of `padding_obu()` (AV2 § 5.16 / § 6.15).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+    #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum PaddingErrorKind {
         #[error("a non-empty padding OBU payload must contain at least one non-zero byte")] AllZeroPayload,
         #[error("padding OBU trailing_bits() must start with trailing_one_bit followed by zeros")] InvalidTrailingBits,
     }
     /// Locally decidable violations of AV2 § 6.17.9 global-motion state.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+    #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum GlobalMotionErrorKind {
         #[error("global-motion reference count must fit REFS_PER_FRAME and ref_frame_idx")] ReferenceCountOutOfRange,
         #[error("global-motion reference slot must exist in the modeled reference state")] ReferenceSlotOutOfRange,
@@ -84,6 +94,7 @@ error_enums! {
     }
     /// Caller-supplied CDF row violations for AV2 § 8.2.6 symbol decoding.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+    #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum SymbolCdfErrorKind {
         #[error("CDF length {len} is not supported; expected 3..=9")] UnsupportedLength { len: usize },
         #[error("CDF cumulative entry {index} has value {value}, expected 1..=32767")] ProbabilityOutOfRange { index: u16, value: i32 },
@@ -93,6 +104,7 @@ error_enums! {
     }
     /// Symbol decoder state violations for AV2 § 8.2.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+    #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum SymbolDecoderErrorKind {
         #[error("tile payload of {bytes} byte(s) is too large for SymbolMaxBits")] PayloadTooLarge { bytes: usize },
         #[error("read_literal({requested}) exceeds the {max}-bit return width")] LiteralWidthTooLarge { requested: u32, max: u32 },
@@ -106,12 +118,14 @@ error_enums! {
     }
     /// Conformance violations of `tile_params()` (AV2 § 6.17.7.2).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+    #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum TileParamsErrorKind {
         #[error("TileCols must be less than or equal to MAX_TILE_COLS")] TileColsOutOfRange,
         #[error("TileRows must be less than or equal to MAX_TILE_ROWS")] TileRowsOutOfRange,
     }
     /// Structural violations of metadata OBUs (AV2 § 5.17 / § 6.16).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+    #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum MetadataErrorKind {
         #[error("metadata unit payload size is too small for the parsed content")] UnitPayloadUnderflow,
         #[error("metadata_unit_cnt_minus_1 must be less than 16383")] GroupUnitCountTooLarge,
@@ -120,6 +134,7 @@ error_enums! {
     /// Errors produced while parsing AV2 bitstreams.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
     #[non_exhaustive]
+    #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum Error {
         #[error("unimplemented AV2 feature: {feature}")] Unimplemented { feature: &'static str },
         #[error("cannot read {requested} bits (maximum is {max})")] BitWidthTooLarge { requested: u32, max: u32 },

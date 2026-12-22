@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use splot_core::simd::SimdBackend;
 use splot_recon::{
     BitDepth, PlaneId, PlaneRect, coefficient_scan_slice, dequantize_block_with, tx_class,
 };
@@ -158,6 +159,7 @@ impl DecodedTransformUnit<'_> {
     }
     pub(super) fn capture_coefficients(
         &self,
+        backend: SimdBackend,
         id: BlockTransformId,
         ctx: &TransformCoefficientContext<'_>,
     ) -> Result<BlockTransformCoefficients, S> {
@@ -198,8 +200,6 @@ impl DecodedTransformUnit<'_> {
                 block.use_tcq(),
                 ctx.bit_depth,
             );
-            let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
-                .map_err(unavail)?;
             dequantize_block_with(backend, &params, &quantized, &mut dequantized)
                 .map_err(unavail)?;
             quantization = Some(BlockCoefficientQuantization {

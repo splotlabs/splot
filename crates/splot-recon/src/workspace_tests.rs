@@ -39,7 +39,7 @@ fn workspace_alloc_copy_freeze_and_validation() {
     ws.copy_rect_within_plane(y, rc(4, 4, 4, 4), rc(6, 6, 4, 4))
         .unwrap();
     assert_eq!((sample(&ws, 6, 6), sample(&ws, 9, 9)), (100, 115));
-    let frame = ws.freeze().unwrap();
+    let frame = ws.freeze(crate::test_backend()).unwrap();
     assert_eq!(
         (frame.y().storage_size(), frame.u().unwrap().storage_size()),
         (sz(16, 16), sz(8, 8))

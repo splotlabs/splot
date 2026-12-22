@@ -227,7 +227,7 @@ mod tests {
             )
             .unwrap();
         }
-        ws.freeze().unwrap()
+        ws.freeze(crate::test_simd_backend()).unwrap()
     }
 
     #[test]

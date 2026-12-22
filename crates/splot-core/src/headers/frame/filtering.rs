@@ -23,12 +23,14 @@ const fn block_width(sb_size: SuperblockSize) -> u32 {
 pub_structs! {
     /// Parsed `deblocking_filter_params()` (AV2 § 5.18.5.2).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[expect(missing_docs, reason = "the fields are syntax elements of § 5.18.5.2")]
     pub struct DeblockingFilterParams {
         pub allow_df_sub_pu: bool, pub apply_deblocking_filter: [bool; 4],
         pub df_delta_q_present: [bool; 4], pub df_delta_q: [i32; 4],
     }
     /// Parsed `gdf_params()` (AV2 § 5.18.7.9).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+    #[expect(missing_docs, reason = "the fields are syntax elements of § 5.18.7.9")]
     pub struct GdfParams {
         pub gdf_frame_enable: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -41,34 +43,59 @@ pub_structs! {
     /// One strength set parsed in `cdef_params()` (AV2 § 5.18.7.10).
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
     pub struct CdefStrengthSet {
-        pub y_pri_strength: u8, pub y_sec_strength: u8,
-        pub uv_pri_strength: u8, pub uv_sec_strength: u8,
+        /// `cdef_y_pri_strength`, 0 to 15.
+        pub y_pri_strength: u8,
+        /// `cdef_y_sec_strength`: 0, 1, 2 or 4.
+        pub y_sec_strength: u8,
+        /// `cdef_uv_pri_strength`, 0 to 15; 0 without chroma.
+        pub uv_pri_strength: u8,
+        /// `cdef_uv_sec_strength`: 0, 1, 2 or 4; 0 without chroma.
+        pub uv_sec_strength: u8,
     }
     /// Parsed `cdef_params()` (AV2 § 5.18.7.10).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+    #[expect(missing_docs, reason = "the other fields are syntax elements of § 5.18.7.10")]
     pub struct CdefParams {
         pub cdef_frame_enable: bool,
+        /// `cdef_damping_minus_3 + 3`.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub cdef_damping: Option<u8>,
+        /// `cdef_strengths_minus_1 + 1`: number of entries in `strengths`.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub cdef_strengths: Option<u8>,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub cdef_on_skip_txfm_frame_enable: Option<bool>,
+        /// Strength sets that the blocks select from.
         #[serde(skip_serializing_if = "CdefStrengthSets::is_empty")]
         pub strengths: CdefStrengthSets,
     }
     /// Geometry inputs for `gdf_params()` (AV2 § 5.18.7.9).
     #[derive(Debug, Clone, Copy)]
     pub struct GdfGeometry<'a> {
-        pub sb_size: SuperblockSize, pub mi_cols: u32, pub mi_rows: u32,
-        pub tile_cols: u32, pub tile_rows: u32,
-        pub mi_col_starts: &'a [u32], pub mi_row_starts: &'a [u32],
+        /// Superblock size of the frame.
+        pub sb_size: SuperblockSize,
+        /// `MiCols`: frame width in units of 4x4 luma samples.
+        pub mi_cols: u32,
+        /// `MiRows`: frame height in units of 4x4 luma samples.
+        pub mi_rows: u32,
+        /// Number of tile columns; `mi_col_starts` can have more entries.
+        pub tile_cols: u32,
+        /// Number of tile rows; `mi_row_starts` can have more entries.
+        pub tile_rows: u32,
+        /// `MiColStarts`: first column of each tile column.
+        pub mi_col_starts: &'a [u32],
+        /// `MiRowStarts`: first row of each tile row.
+        pub mi_row_starts: &'a [u32],
     }
 }
 pub_enums! {
     /// Frame-level interpolation filter selected by `read_interpolation_filter()` (AV2 § 5.18.5.1).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[non_exhaustive]
+    #[expect(
+        missing_docs,
+        reason = "the variants are the values of `interpolation_filter` in § 5.18.5.1"
+    )]
     pub enum InterpolationFilter { Eighttap, EighttapSmooth, EighttapSharp, Bilinear, Switchable }
 }
 impl DeblockingFilterParams {

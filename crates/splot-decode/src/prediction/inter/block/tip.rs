@@ -644,7 +644,7 @@ mod tests {
         }
 
         fn tip_compound_borrow_and_optflow_sad_gate() -> Res {
-            let reference = tip_workspace()?.freeze()?;
+            let reference = tip_workspace()?.freeze(crate::test_support::test_backend())?;
             let tip = TipReferencePlan {
                 lists: [0, 0], compound: true, interpolation_filter: InterpolationFilter::EightTapSharp, blend: mc::CompoundBlend::default(),
                 optflow_distances: Some([1, -1]), use_refinemv: false, search_refinemv: false, optflow_sad_threshold: Some(6),

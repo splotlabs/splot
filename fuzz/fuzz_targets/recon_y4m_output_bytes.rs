@@ -3,7 +3,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use splot_fuzz::recon::{FrameModel, bit_depth, pixel_format};
+use splot_fuzz::recon::{FrameModel, backend, bit_depth, pixel_format};
 use splot_fuzz::{FailAfterBytes, FuzzInput};
 use splot_recon::{BitDepth, PixelFormat, ReconSample, Y4mFrameRate, Y4mWriter};
 
@@ -35,11 +35,11 @@ fn run_y4m<T: ReconSample>(input: &mut FuzzInput<'_>, bd: BitDepth, pf: PixelFor
             let Ok(mut wr) = Y4mWriter::from_frame(&mut bytes, &first, rate) else {
                 return;
             };
-            let _ = wr.write_frame(&first);
+            let _ = wr.write_frame(backend(), &first);
             let extra = input.bounded(2);
             for i in 1..=extra {
                 if let Some(f) = m0.build::<T>(i as u8) {
-                    let _ = wr.write_frame(&f);
+                    let _ = wr.write_frame(backend(), &f);
                 }
             }
             if mode & 2 != 0 {
@@ -52,7 +52,7 @@ fn run_y4m<T: ReconSample>(input: &mut FuzzInput<'_>, bd: BitDepth, pf: PixelFor
                 if let Some(f) = FrameModel::new(input, bd, alt, extra as u64 + 1, false)
                     .and_then(|m| m.build::<T>(0))
                 {
-                    let _ = wr.write_frame(&f);
+                    let _ = wr.write_frame(backend(), &f);
                 }
             }
             let _ = wr.flush();
@@ -61,7 +61,7 @@ fn run_y4m<T: ReconSample>(input: &mut FuzzInput<'_>, bd: BitDepth, pf: PixelFor
     } else if let Ok(mut wr) =
         Y4mWriter::from_frame(FailAfterBytes::new(input.bounded(128)), &first, rate)
     {
-        let _ = wr.write_frame(&first);
+        let _ = wr.write_frame(backend(), &first);
         let _ = wr.flush();
     }
 }

@@ -16,6 +16,7 @@ const SEG_LVL_ALT_Q: usize = 0;
 pub_structs! {
     /// Parsed `quantization_params()` (AV2 § 5.18.6.1).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+    #[expect(missing_docs, reason = "the fields are syntax elements and variables of § 5.18.6.1")]
     pub struct QuantizationParams {
         pub base_q_idx: u32, pub delta_q_y_dc: i32, pub delta_q_u_dc: i32,
         pub delta_q_u_ac: i32, pub delta_q_v_dc: i32, pub delta_q_v_ac: i32,
@@ -23,22 +24,32 @@ pub_structs! {
     }
     /// One quantizer-matrix level set `(qm_y, qm_u, qm_v)` (AV2 § 5.18.6.2).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+    #[expect(missing_docs, reason = "the fields are syntax elements of § 5.18.6.2")]
     pub struct QmSetLevels { pub qm_y: u8, pub qm_u: u8, pub qm_v: u8 }
     /// Parsed `setup_qm_params()` (AV2 § 5.18.6.2).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[expect(missing_docs, reason = "the other fields are syntax elements of § 5.18.6.2")]
     pub struct SetupQmParams {
         pub using_qmatrix: bool, pub pic_qm_num_minus_1: u8,
+        /// Levels for each set; those after `pic_qm_num_minus_1` are 0.
         pub levels: [QmSetLevels; MAX_PIC_QM_NUM],
     }
     /// Parsed `delta_q_params()` (AV2 § 5.18.7.8).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+    #[expect(missing_docs, reason = "the fields are syntax elements of § 5.18.7.8")]
     pub struct DeltaQParams { pub delta_q_present: bool, pub delta_q_res: u8 }
     /// § 5.18.2 per-segment lossless/QM derivation and `allow_tcq` / `allow_parity_hiding`.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[non_exhaustive]
+    #[expect(
+        missing_docs,
+        reason = "the other fields are syntax elements and variables of § 5.18.2"
+    )]
     pub struct LosslessInfo {
         pub lossless_array: [bool; MAX_SEGMENTS], pub coded_lossless: bool,
-        pub has_lossless_segment: bool, pub seg_qm_levels: [[u8; 3]; MAX_SEGMENTS],
+        pub has_lossless_segment: bool,
+        /// `SegQMLevel` for Y, U and V of each segment; 15 in a lossless segment.
+        pub seg_qm_levels: [[u8; 3]; MAX_SEGMENTS],
         pub allow_tcq: bool, pub allow_parity_hiding: bool,
     }
 }

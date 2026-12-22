@@ -11,7 +11,12 @@ pub_enums! {
     /// Detected input container format.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
-    pub enum BitstreamFormat { AnnexB, Ivf }
+    pub enum BitstreamFormat {
+        /// OBUs, each with a length prefix, without a container.
+        AnnexB,
+        /// IVF file with Annex B data in each frame.
+        Ivf,
+    }
 }
 /// Parsed input in either supported container format.
 #[derive(Debug)]
@@ -35,13 +40,24 @@ pub_structs! {
     /// Parsed IVF container with each frame payload parsed as Annex B.
     #[derive(Debug)]
     pub struct ParsedIvfBitstream<'a> {
-        pub header: Option<IvfHeader>, pub frames: Vec<ParsedIvfFrame<'a>>,
-        pub warnings: Vec<IvfWarning>, pub error: Option<IvfError>,
+        /// File header; `None` when it did not parse.
+        pub header: Option<IvfHeader>,
+        /// Frames before the first container error.
+        pub frames: Vec<ParsedIvfFrame<'a>>,
+        /// Container problems that did not stop the parse.
+        pub warnings: Vec<IvfWarning>,
+        /// Container problem that stopped the parse.
+        pub error: Option<IvfError>,
     }
     /// One IVF frame plus the result of parsing its payload as Annex B.
     #[derive(Debug)]
     pub struct ParsedIvfFrame<'a> {
-        pub frame: IvfFrame<'a>, pub obus: Vec<ObuEnvelope<'a>>, pub error: Option<Error>,
+        /// IVF frame record.
+        pub frame: IvfFrame<'a>,
+        /// OBUs before the first error in the payload.
+        pub obus: Vec<ObuEnvelope<'a>>,
+        /// Annex B problem that stopped the parse of the payload.
+        pub error: Option<Error>,
     }
 }
 /// Parses `input` as IVF when it starts with `DKIF`, otherwise as raw Annex B.
