@@ -9,15 +9,21 @@ use crate::encoder_syntax::{
     IST_SETS, IntraTileSyntax, Ist, TransformBlock, TxType, recon_params_for_segment, tx_log2,
 };
 use crate::headers::KeyFrameTxParams;
+use crate::intra_frame::SourceResidualCoder;
 use splot_core::headers::frame::TxMode;
 use splot_core::tile::InlineVec;
 use splot_recon::{
     BitDepth, KernelSelection, PlaneId,
     reconstruct_transform_block_residual_with_secondary_and_backend,
 };
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::preset::{PresetContext, PresetParams};
-use crate::tile_writer::{Result, TileWriterError, coeffs::adjusted_log2};
+use crate::tile_writer::{
+    ResidualCoder, Result, TileWriterError, TransformDecision,
+    coeffs::{adjusted_log2, eob},
+};
 
 /// The frame-header transform choices of `preset` in `context`: `TX_MODE_SELECT` when it
 /// searches transform partitions, and every intra type (`reduced_tx_set = 0`)
@@ -127,9 +133,13 @@ pub(crate) fn plan_luma_types<'a>(
 }
 
 impl LumaTypePlan<'_> {
-    /// Whether the block codes only `tx_types[0]` without a type or IST search.
-    pub(crate) const fn direct_only(&self, candidate: bool) -> bool {
-        candidate || (self.offered.len() == 1 && self.ist_sets == 0)
+    /// `tx` with the first offered type where the block codes that type
+    /// without a type or IST search.
+    pub(crate) fn direct(&self, candidate: bool, tx: &TransformBlock) -> Option<TransformBlock> {
+        (candidate || (self.offered.len() == 1 && self.ist_sets == 0)).then(|| TransformBlock {
+            tx_type: self.offered[0],
+            ..*tx
+        })
     }
 
     /// Whether `DCT_DCT` should be probed first for residual-guided early exit.
@@ -142,6 +152,78 @@ impl LumaTypePlan<'_> {
 /// `level`: `0` never, `1` when `eob == 0`, `2` when `eob <= 1`.
 pub(crate) const fn tx_eob_skip_accepts(level: u8, eob: usize) -> bool {
     eob < level as usize
+}
+
+/// The types that the search of a superblock chose for its luma blocks, by
+/// [`SourceResidualCoder::type_key`].
+pub(crate) type TypeMemo = HashMap<u64, (TxType, Ist)>;
+
+impl SourceResidualCoder<'_> {
+    /// The hash of what the type search of `tx` with `plan` reads, except the
+    /// rates and the coefficient contexts; `None` in a coder without a memo.
+    /// A mode trial and a final coding keep their own types.
+    pub(crate) fn type_key(
+        &self,
+        syntax: &IntraTileSyntax,
+        (tx, prediction): (&TransformBlock, &[u16]),
+        plan: &LumaTypePlan<'_>,
+    ) -> Option<u64> {
+        self.types.as_ref().map(|_| {
+            let mut key = DefaultHasher::new();
+            (tx.x, tx.y, tx.tx_size, self.qindex).hash(&mut key);
+            (syntax.leaf_is_inter(), self.trial).hash(&mut key);
+            (plan.keep, plan.ist_sets).hash(&mut key);
+            plan.offered.iter().for_each(|&t| key.write_u8(t as u8));
+            prediction.hash(&mut key);
+            key.finish()
+        })
+    }
+
+    /// `tx` coded with the type of `key` in the memo; `None` without one or
+    /// where the block does not code that type.
+    pub(crate) fn code_known_type(
+        &mut self,
+        syntax: &mut IntraTileSyntax,
+        (tx, prediction): (&TransformBlock, &[u16]),
+        (key, plan): (Option<u64>, &LumaTypePlan<'_>),
+    ) -> Result<Option<TransformDecision>> {
+        let known = key.and_then(|key| self.types.as_ref()?.get(&key));
+        let Some(&(tx_type, ist)) = known else {
+            return Ok(None);
+        };
+        let tx = TransformBlock {
+            tx_type,
+            ist,
+            ..*tx
+        };
+        if ist != Ist::OFF && !syntax.ist_coded(&tx, plan.ist_probe)? {
+            return Ok(None);
+        }
+        let decision = self.code(syntax, &tx, prediction)?;
+        let coded = codes_type(syntax, &tx, eob(&tx, &decision.levels)?)?;
+        #[cfg(test)]
+        TYPE_MEMO_HITS.set(TYPE_MEMO_HITS.get() + usize::from(coded));
+        Ok(coded.then_some(decision))
+    }
+
+    /// Keeps the type of `tx` for `key`.
+    pub(crate) fn remember_type(&mut self, key: Option<u64>, tx: &TransformBlock) {
+        if let (Some(types), Some(key)) = (&mut self.types, key) {
+            types.insert(key, (tx.tx_type, tx.ist));
+        }
+    }
+}
+
+/// Whether the decoder reads the type and the secondary transform of luma
+/// block `tx` with `eob`, or infers the same type.
+pub(crate) fn codes_type(
+    syntax: &mut IntraTileSyntax,
+    tx: &TransformBlock,
+    eob: usize,
+) -> Result<bool> {
+    let inferred = syntax.inferred_luma_tx_type(tx, eob)?;
+    Ok((eob == 0 || inferred.is_none_or(|t| t == tx.tx_type))
+        && (tx.ist == Ist::OFF || syntax.ist_coded(tx, eob)?))
 }
 
 /// The secondary transforms of every `most_probable_stx_set`: three
@@ -177,6 +259,8 @@ thread_local! {
     pub(crate) static TX_EOB_SKIPS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     /// Luma transform-type evaluations executed by `code_luma` and `model_order` (tests only).
     pub(crate) static TX_TYPE_EVALS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    /// Luma blocks that code the type of an earlier search of their block (tests only).
+    pub(crate) static TYPE_MEMO_HITS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

@@ -614,7 +614,7 @@ fn type_model_ranks_the_exact_winner_first_on_constructed_blocks() {
             |top: usize| ranks.iter().filter(|r| r.0 < top).count() * 100 / ranks.len().max(1);
         let (all, two) = ranks.iter().fold((0, 0), |(a, t), r| (a + r.1, t + r.2));
         let loss = (two - all) * 1000 / all.max(1);
-        assert!(ranks.len() > 250, "{name}: {} searches", ranks.len());
+        assert!(ranks.len() > 100, "{name}: {} searches", ranks.len());
         assert!(
             share(1) >= if name == "dc" { 90 } else { 30 },
             "{name}: first {}%",

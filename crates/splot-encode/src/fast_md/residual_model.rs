@@ -180,12 +180,7 @@ impl SourceResidualCoder<'_> {
         levels: &[i32],
     ) -> core::result::Result<Option<u128>, TileWriterError> {
         let eob = eob(tx, levels)?;
-        if eob > 0
-            && syntax
-                .inferred_luma_tx_type(tx, eob)?
-                .is_some_and(|t| t != tx.tx_type)
-            || tx.ist != Ist::OFF && !syntax.ist_coded(tx, eob)?
-        {
+        if !tx_choice::codes_type(syntax, tx, eob)? {
             return Ok(None);
         }
         let distortion = if eob == 0 {

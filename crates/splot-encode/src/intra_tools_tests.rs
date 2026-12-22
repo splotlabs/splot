@@ -1608,6 +1608,7 @@ fn tx_eob_skip_skips_zero_and_dc_blocks_and_is_thread_deterministic() {
     assert_eq!(tx_choice::TX_EOB_SKIPS.get(), 0);
     let base_evals = tx_choice::TX_TYPE_EVALS.get();
     assert!(base_evals > 0);
+    assert!(tx_choice::TYPE_MEMO_HITS.get() > 0);
     assert_same_samples(&decode(&base_units.concat()), &base_recon, "tx_eob_skip=0");
 
     let scalar_baseline = params_for(0, 0, false);
