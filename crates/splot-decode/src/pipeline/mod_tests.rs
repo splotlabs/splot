@@ -91,6 +91,14 @@ fn output_adapters_and_bitstream_fixtures_enforce_pipeline_contracts() {
     let rep = ctx.decode_frame_report_bytes(DEFAULT_QM, opts, picture_digest).unwrap();
     assert_eq!((rep.frames.len(), rep.frames[0].value.as_str()), (1, DEFAULT_QM_DIGEST));
 
+    let ParsedBitstream::Ivf(ivf) = parse_bitstream_partial(MULTI_TG) else { panic!("expected IVF"); };
+    let groups = ivf.frames[0].frame.payload;
+    let last = groups.len() - annexb_obus(groups).last().unwrap().size as usize - 1;
+    let digest = |bytes: &[u8]| ctx.decode_frame_report_bytes(bytes, opts, picture_digest).map(|rep| rep.frames[0].value.clone());
+    let split = |obu: &[u8]| [&groups[..last], obu, &groups[last..]].concat();
+    assert_eq!(digest(&split(&[2, ObuType::Padding.raw() << 2, 0x80])).unwrap(), digest(groups).unwrap());
+    assert_eq!(refusal(digest(&split(&[5, 0x20, 0xa2, 9, 0, 0x80]))), Some((false, "output_effect_suffix_order")));
+
     let empty = empty_avmenc_ivf();
     assert!(decode_frames_from_plan(&empty, &opts).unwrap().is_empty());
 
