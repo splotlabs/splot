@@ -74,7 +74,6 @@ fn check_cell_classes(bit_depth: BitDepthIdc, cdef_and_ccso: bool) {
         WienerNsFrameFilterClass {
             match_index: 0,
             merged: false,
-            ref_bank: 0,
             subset: Some(0),
             wiener_ns_uv_sym: false,
             coeffs: WienerNsCoeffs::from_iter_checked(coeffs).unwrap(),

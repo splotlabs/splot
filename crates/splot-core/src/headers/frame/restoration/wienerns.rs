@@ -60,8 +60,6 @@ pub_structs! {
         pub match_index: u8,
         /// `merged_param`: the coefficients are those of the prediction.
         pub merged: bool,
-        /// Always 0.
-        pub ref_bank: u8,
         /// `wiener_ns_length`: selects the coefficients that are signaled; `None` with `merged`.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub subset: Option<u8>,
@@ -192,7 +190,6 @@ pub(super) fn parse_frame_wiener_ns_filter<O: SyntaxObserver>(
                 Ok(WienerNsFrameFilterClass {
                     match_index: match_indices[c] as u8,
                     merged: merged[c],
-                    ref_bank: 0,
                     subset,
                     wiener_ns_uv_sym: uv_sym,
                     coeffs,
@@ -604,7 +601,7 @@ mod tests {
         assert!(
             bank.classes
                 .iter()
-                .all(|c| c.merged && c.ref_bank == 0 && c.coeffs.as_ref() == [0; 16])
+                .all(|c| c.merged && c.coeffs.as_ref() == [0; 16])
         );
     }
     #[test]

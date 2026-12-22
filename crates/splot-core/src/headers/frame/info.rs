@@ -89,8 +89,6 @@ pub_structs! {
         pub obu_type: ObuType,
         /// How far the parser got.
         pub status: FrameHeaderParseStatus,
-        /// Always `true`: a copy of a frame header is not parsed again.
-        pub is_first: bool,
         /// Closed-loop or open-loop key frame.
         pub is_key_frame: bool,
         pub is_regular: bool,
@@ -386,7 +384,7 @@ pub fn init_core_from_prefix(
         ($($f:ident),* $(,)?) => {
             FrameHeaderCore {
                 obu_type, status: FrameHeaderParseStatus::ActivationFieldsOnly,
-                is_first: p.is_first, is_key_frame: p.is_key_frame, is_regular: p.is_regular,
+                is_key_frame: p.is_key_frame, is_regular: p.is_regular,
                 is_bridge: p.is_bridge,
                 starts_cvs: obu_type == ObuType::ClosedLoopKey && first_picture_in_tu,
                 cur_mfh_id: p.cur_mfh_id,
