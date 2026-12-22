@@ -32,9 +32,14 @@ pub_structs! {
     /// Parsed § 5.18.2 inter-tail coding-mode arms after `ccso_params()`.
     #[derive(Debug, Clone, PartialEq, Eq)]
     #[non_exhaustive]
+    #[expect(
+        missing_docs,
+        reason = "the other fields are syntax elements and variables of § 5.18.2"
+    )]
     pub struct InterTail {
         pub tx_mode: TxMode, pub reference_select: bool, pub skip_mode_present: bool,
         pub allow_bawp: bool, pub allow_warpmv_mode: bool, pub reduced_tx_set: u8,
+        /// `global_motion_params()` (§ 5.18.9.1).
         pub global_motion: GlobalMotionParams,
     }
 }

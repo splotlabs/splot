@@ -103,13 +103,32 @@ impl EmbeddedLayerCount {
 pub_enums! {
     /// `seq_tier` (AV2 § 5.4.1 / § 6.4.1).
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-    pub enum Tier { #[default] Main, High }
+    pub enum Tier {
+        /// Value 0.
+        #[default] Main,
+        /// Value 1, with higher bitrate limits.
+        High,
+    }
     /// `chroma_format_idc` values from AV2 Table 6.2.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-    pub enum ChromaFormatIdc { Yuv420, Monochrome, Yuv444, Yuv422 }
+    pub enum ChromaFormatIdc {
+        /// Value 0.
+        Yuv420,
+        /// Value 1: luma only.
+        Monochrome,
+        /// Value 2.
+        Yuv444,
+        /// Value 3.
+        Yuv422,
+    }
     /// `bit_depth_idc` values from AV2 Table 6.3.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-    pub enum BitDepthIdc { Ten, Eight }
+    pub enum BitDepthIdc {
+        /// Value 0: 10 bits for each sample.
+        Ten,
+        /// Value 1: 8 bits for each sample.
+        Eight,
+    }
 }
 impl Tier {
     /// Creates a tier from the 1-bit `seq_tier` field.
@@ -190,41 +209,82 @@ define_frame_dim!(
 pub_structs! {
     /// Cropping window offsets of a sequence header (§ 5.4.1) or `lcr_rep_info()` (§ 5.8.7).
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-    pub struct CroppingWindow { pub left: u32, pub right: u32, pub top: u32, pub bottom: u32 }
+    pub struct CroppingWindow {
+        /// Columns to remove at the left edge.
+        pub left: u32,
+        /// Columns to remove at the right edge.
+        pub right: u32,
+        /// Rows to remove at the top edge.
+        pub top: u32,
+        /// Rows to remove at the bottom edge.
+        pub bottom: u32,
+    }
     /// Parsed general sequence-header fields through AV2 § 5.4.1 dependency maps.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[non_exhaustive]
+    #[expect(missing_docs, reason = "the other fields are syntax elements of § 5.4.1")]
     pub struct SequenceHeaderGeneral {
         pub seq_header_id: SequenceHeaderId, pub seq_profile_idc: ProfileIdc,
         pub single_picture_header_flag: bool, pub seq_level_idx: LevelIdx, pub seq_tier: Tier,
         pub chroma_format_idc: ChromaFormatIdc, pub bit_depth_idc: BitDepthIdc,
         pub seq_lcr_id: LcrId, pub still_picture: bool, pub max_tlayer_id: TemporalLayerId,
-        pub max_mlayer_id: EmbeddedLayerId, pub seq_max_mlayer_count: EmbeddedLayerCount,
-        pub monotonic_output_order_flag: bool, pub frame_width_bits: FrameDimensionBits,
-        pub frame_height_bits: FrameDimensionBits, pub max_frame_width: FrameWidth,
-        pub max_frame_height: FrameHeight, pub seq_cropping_window_present_flag: bool,
-        pub cropping_window: CroppingWindow, pub seq_initial_display_delay_minus_1: Option<u8>,
+        pub max_mlayer_id: EmbeddedLayerId,
+        /// `SeqMaxMlayerCnt`.
+        pub seq_max_mlayer_count: EmbeddedLayerCount,
+        pub monotonic_output_order_flag: bool,
+        /// `frame_width_bits_minus_1 + 1`.
+        pub frame_width_bits: FrameDimensionBits,
+        /// `frame_height_bits_minus_1 + 1`.
+        pub frame_height_bits: FrameDimensionBits,
+        /// `max_frame_width_minus_1 + 1` in luma samples.
+        pub max_frame_width: FrameWidth,
+        /// `max_frame_height_minus_1 + 1` in luma samples.
+        pub max_frame_height: FrameHeight,
+        pub seq_cropping_window_present_flag: bool,
+        /// Offsets of the window; 0 without `seq_cropping_window_present_flag`.
+        pub cropping_window: CroppingWindow,
+        pub seq_initial_display_delay_minus_1: Option<u8>,
         pub decoder_model_info_present_flag: bool, pub num_units_in_decoding_tick: Option<u32>,
         pub seq_decoder_model_info_present_flag: bool,
+        /// `None` without `seq_decoder_model_info_present_flag`.
         pub decoder_model_info: Option<SequenceDecoderModelInfo>,
         pub mlayer_dependency_present_flag: bool, pub tlayer_dependency_present_flag: bool,
         pub multi_tlayer_dependency_map_present_flag: bool,
+        /// `MLayerDependencyMap`: embedded layers that each embedded layer depends on.
         pub mlayer_dependency_map: MLayerDependencyMap,
+        /// `TLayerDependencyMap`: temporal layers that each temporal layer depends on.
         pub tlayer_dependency_map: TLayerDependencyMap,
     }
     /// Full `sequence_header_obu()` model (AV2 § 5.4.1).
     #[derive(Debug, Clone, PartialEq, Eq)]
     #[non_exhaustive]
     pub struct SequenceHeader {
-        pub general: SequenceHeaderGeneral, pub partition: SequencePartitionConfig,
-        pub segment: SequenceSegmentConfig, pub intra: SequenceIntraConfig,
-        pub inter: SequenceInterConfig, pub screen_content: SequenceSccConfig,
+        /// Fields before the tool configurations (§ 5.4.1).
+        pub general: SequenceHeaderGeneral,
+        /// Superblock size and partitions (§ 5.4.3).
+        pub partition: SequencePartitionConfig,
+        /// Segmentation (§ 5.4.4).
+        pub segment: SequenceSegmentConfig,
+        /// Intra prediction (§ 5.4.5).
+        pub intra: SequenceIntraConfig,
+        /// Inter prediction and reference frames (§ 5.4.6).
+        pub inter: SequenceInterConfig,
+        /// Screen content tools (§ 5.4.7).
+        pub screen_content: SequenceSccConfig,
+        /// Transforms, quantizers and CDFs (§ 5.4.8).
         pub transform_quant_entropy: SequenceTqEntropyConfig,
-        pub filter: SequenceFilterConfig, pub tile: SequenceTileConfig,
-        pub film_grain_params_present: Option<bool>, pub unimplemented_at: Option<&'static str>,
+        /// Loop filters (§ 5.4.10).
+        pub filter: SequenceFilterConfig,
+        /// Default tile layout (§ 5.4.2).
+        pub tile: SequenceTileConfig,
+        /// `film_grain_params_present`; `None` when the parser stopped before it.
+        pub film_grain_params_present: Option<bool>,
+        /// Feature ID where the parser stopped; `None` for a complete parse.
+        pub unimplemented_at: Option<&'static str>,
     }
     /// `timing_info()` (AV2 § 5.4.12 / § 6.4.12).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[expect(missing_docs, reason = "the fields are syntax elements of § 5.4.12")]
     pub struct TimingInfo {
         pub num_units_in_display_tick: u32, pub time_scale: u32,
         pub equal_picture_interval: bool, pub num_ticks_per_picture_minus_1: Option<u32>,

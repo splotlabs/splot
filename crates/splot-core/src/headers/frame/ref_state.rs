@@ -22,29 +22,56 @@ pub const IDENTITY_GLOBAL_MOTION: (u32, SavedGlobalMotionOrderHints, SavedGlobal
 pub_structs! {
     /// Modeled § 7.23 header facts stored in one valid reference slot.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[expect(
+        missing_docs,
+        reason = "the other fields are the values that § 7.23 saves for each reference frame"
+    )]
     pub struct RefSlotFacts {
-        pub order_hint: u32, pub order_hint_lsb: u32, pub width: u32, pub height: u32,
-        pub base_q_idx: u32, pub delta_q_u_ac: i32, pub delta_q_v_ac: i32,
-        pub implicit_output_frame: bool, pub immediate_output_frame: bool,
-        pub frame_type: FrameType, pub long_term_id: Option<u32>,
-        pub lr_frame_filter_class_counts: [u8; 3], pub mlayer_id: u8,
-        pub tlayer_id: u8, pub num_total_refs: u32,
+        /// `RefOrderHint`; [`RESTRICTED_ORDER_HINT`] after a restricted switch frame.
+        pub order_hint: u32,
+        /// `RefOrderHintLsbs`.
+        pub order_hint_lsb: u32,
+        pub width: u32, pub height: u32, pub base_q_idx: u32, pub delta_q_u_ac: i32,
+        pub delta_q_v_ac: i32, pub implicit_output_frame: bool, pub immediate_output_frame: bool,
+        pub frame_type: FrameType,
+        /// `RefLongTermId`; `None` for no ID.
+        pub long_term_id: Option<u32>,
+        /// Classes with saved Wiener filters for Y, U and V; 0 for no filter.
+        pub lr_frame_filter_class_counts: [u8; 3],
+        pub mlayer_id: u8, pub tlayer_id: u8, pub num_total_refs: u32,
     }
     /// Canonical per-extended-layer § 7.23 reference-frame header state.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct ReferenceHeaderState {
-        pub slots: [RefSlotState; MAX_REF_FRAMES], pub counters: [u32; MAX_REF_FRAMES],
-        pub next_counter: u32, pub num_ref_frames: u8,
+        /// State of each slot; those from `num_ref_frames` up are not used.
+        pub slots: [RefSlotState; MAX_REF_FRAMES],
+        /// `RefCounter`: equal for slots that the same frame refreshed.
+        pub counters: [u32; MAX_REF_FRAMES],
+        /// Counter value for the next frame.
+        pub next_counter: u32,
+        /// `NumRefFrames`: number of slots that the sequence uses.
+        pub num_ref_frames: u8,
+        /// Slots that an open-loop key frame and its temporal unit refreshed, for each embedded layer.
         pub open_loop_refresh: Option<[u32; MAX_NUM_MLAYERS]>,
+        /// `allowedFrames`: slots that the frame can refer to; `None` for all.
         pub allowed_frames: Option<u32>,
+        /// Saved Wiener filters of each slot; `None` when no slot has any.
         pub lr_frame_filter_taps: Option<Arc<[SlotFrameFilterTaps]>>,
+        /// `SavedOrderHints` and `SavedGmParams` of each slot; `None` when all are the identity.
         pub saved_gm: Option<Arc<[(SavedGlobalMotionOrderHints, SavedGlobalMotionParams); MAX_REF_FRAMES]>>,
     }
 }
 pub_enums! {
     /// One reference-frame slot's modeled § 7.23 validity and facts.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum RefSlotState { Unknown, Invalid, Valid(RefSlotFacts) }
+    pub enum RefSlotState {
+        /// The contents are not known, for example because the stream started later.
+        Unknown,
+        /// The slot has no reference frame: `RefValid` is 0.
+        Invalid,
+        /// The slot has a reference frame with these values.
+        Valid(RefSlotFacts),
+    }
 }
 impl RefSlotFacts {
     /// Constructs minimal valid slot facts for `width x height` at `order_hint`.

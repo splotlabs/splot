@@ -14,10 +14,24 @@ use crate::syntax::{NoopObserver, SyntaxObserver};
 pub_structs! {
     /// One length-delimited OBU from an Annex B bitstream.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct ObuEnvelope<'a> { pub offset: ByteOffset, pub size: u32, pub header: ObuHeader, pub payload: &'a [u8] }
+    pub struct ObuEnvelope<'a> {
+        /// Position of the first OBU header byte, after the length prefix.
+        pub offset: ByteOffset,
+        /// OBU length in bytes from the prefix: header and payload.
+        pub size: u32,
+        /// Parsed OBU header.
+        pub header: ObuHeader,
+        /// Bytes after the OBU header.
+        pub payload: &'a [u8],
+    }
     /// Partial Annex B parse result.
     #[derive(Debug)]
-    pub struct PartialParse<'a> { pub obus: Vec<ObuEnvelope<'a>>, pub error: Option<Error> }
+    pub struct PartialParse<'a> {
+        /// OBUs before the first error.
+        pub obus: Vec<ObuEnvelope<'a>>,
+        /// Problem that stopped the parse; `None` when the parse reached the end.
+        pub error: Option<Error>,
+    }
 }
 impl<'a> ObuEnvelope<'a> {
     /// Absolute byte offset where this OBU's payload begins.
