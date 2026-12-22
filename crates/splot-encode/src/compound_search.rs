@@ -230,6 +230,7 @@ impl TrialCoder<'_, '_> {
         add(&mut best)?;
         let totals = (sde, see);
         let needs_mask = types.wedge || types.masked;
+        // Each sample's best weight in 0..=1 bounds the cost of every mask from below.
         let run_masks = if needs_mask {
             let mut min_err = 0i64;
             for ((&src, &a), &b) in s.iter().zip(p0.iter()).zip(p1.iter()) {
@@ -243,8 +244,7 @@ impl TrialCoder<'_, '_> {
                     min_err += d1 * d1;
                 }
             }
-            let threshold = if cfg!(test) { closed } else { average };
-            4096 * min_err < threshold
+            4096 * min_err < average
         } else {
             false
         };
