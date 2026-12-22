@@ -22,6 +22,8 @@ use crate::motion_search::MotionSearch;
 use crate::preset::FrameKind;
 use crate::rd::coeff_rate::RateSink;
 use crate::rd::{Bits, Lambda};
+#[cfg(feature = "search-observer")]
+use crate::study::{Metric, Stage};
 use crate::tile_writer::{InterMode, InterModes, LeafChoice, snap_mv, snap_prediction};
 
 const WEDGE_TYPES: usize = 68;
@@ -103,6 +105,7 @@ impl Slots {
 
     #[inline(never)]
     fn push_inter(
+        #[cfg(feature = "search-observer")] work: &crate::study::Worker,
         slot: &mut Option<ScoredCandidate>,
         second: Option<&mut Option<ScoredCandidate>>,
         (syntax, motion, leaf, rate_scale): (&mut IntraTileSyntax, &MotionSearch, &LeafBlock, u64),
@@ -110,6 +113,8 @@ impl Slots {
         satd: u64,
         fallback_bits: u32,
     ) -> (u64, u64) {
+        #[cfg(feature = "search-observer")]
+        work.choice(Stage::Generated, LeafChoice::inter(pred));
         let bits = price_inter_bits(syntax, leaf, pred, fallback_bits);
         let rate_cost = motion.bits_cost(bits);
         let raw_cost = satd.saturating_add(rate_cost);
@@ -129,6 +134,7 @@ impl Slots {
     #[inline(never)]
     fn build_shortlist(
         self,
+        #[cfg(feature = "search-observer")] work: &crate::study::Worker,
         syntax: &mut IntraTileSyntax,
         leaf: &LeafBlock,
         intra_margin_pct: u64,
@@ -150,6 +156,15 @@ impl Slots {
         {
             primary[primary_len] = Some(intra);
             primary_len += 1;
+        }
+        #[cfg(feature = "search-observer")]
+        if self.best_intra.is_some()
+            && !primary[..primary_len]
+                .iter()
+                .flatten()
+                .any(|c| c.choice.inter.is_none())
+        {
+            work.add(Metric::Margin, 1);
         }
         for i in 1..primary_len {
             let mut j = i;
@@ -176,35 +191,67 @@ impl Slots {
         let cost_cap = best.map_or(u64::MAX, |b| b.cost.saturating_mul(5) / 4);
         let mut out = [LeafChoice::DC; 4];
         let mut kept = 0usize;
+        #[cfg(feature = "search-observer")]
+        let mut remaining = primary_len + secondary.iter().flatten().count();
         for cand in primary[..primary_len]
             .iter()
             .chain(secondary.iter())
             .flatten()
         {
             if kept >= limit {
+                #[cfg(feature = "search-observer")]
+                if kept > 1 {
+                    work.add(Metric::CapacityBlocks, 1);
+                }
+                #[cfg(feature = "search-observer")]
+                work.add(
+                    if limit == 1 {
+                        Metric::SatdLimit
+                    } else {
+                        Metric::Capacity
+                    },
+                    remaining,
+                );
                 break;
+            }
+            #[cfg(feature = "search-observer")]
+            {
+                remaining -= 1;
             }
             let keep_uncond = kept == 0
                 || cand.choice.inter.is_none()
                 || matches!(cand.choice.inter, Some(InterPrediction::SkipMode { .. }));
             if !keep_uncond && cand.cost > cost_cap {
+                #[cfg(feature = "search-observer")]
+                work.add(Metric::CostCap, 1);
                 continue;
             }
             let mut choice = cand.choice;
             if let Some(pred) = choice.inter {
                 let Ok(snapped) = snap_prediction(syntax, leaf, pred) else {
+                    #[cfg(feature = "search-observer")]
+                    work.add(Metric::SnapFailed, 1);
                     continue;
                 };
                 choice.inter = Some(snapped);
             }
-            if !out[..kept].contains(&choice) {
-                out[kept] = choice;
-                kept += 1;
+            if out[..kept].contains(&choice) {
+                #[cfg(feature = "search-observer")]
+                work.add(Metric::Duplicate, 1);
+                continue;
             }
+            out[kept] = choice;
+            kept += 1;
         }
         if kept == 0 {
+            #[cfg(feature = "search-observer")]
+            work.choice(Stage::Generated, LeafChoice::DC);
             out[0] = LeafChoice::DC;
             kept = 1;
+        }
+        #[cfg(feature = "search-observer")]
+        if kept > 1 {
+            work.add(Metric::Multiple, 1);
         }
         (out, kept)
     }
@@ -231,11 +278,22 @@ pub(super) fn choose_leaf_shortlist(
         && syntax.inter_allowed(leaf)
         && (inputs.preset.large_inter || w.max(h) <= 64);
 
+    #[cfg(feature = "search-observer")]
+    coder.work.block(
+        syntax,
+        leaf,
+        inputs.preset.palette,
+        inter_ok && inputs.motion.is_some(),
+    );
     if inter_ok && let Some(motion) = inputs.motion {
+        #[cfg(feature = "search-observer")]
+        coder.work.add(Metric::InterShortlist, 1);
         return inter_shortlist(syntax, coder, lambda, inputs, leaf, rect, motion, samples);
     }
 
     let (choice, _) = choose_intra_leaf(syntax, coder, lambda, inputs, leaf, samples)?;
+    #[cfg(feature = "search-observer")]
+    coder.work.choice(Stage::Generated, choice);
     Ok(single_list(choice))
 }
 
@@ -322,6 +380,8 @@ fn inter_shortlist(
                 rect,
             )?;
             Slots::push_inter(
+                #[cfg(feature = "search-observer")]
+                &coder.work,
                 &mut slots.best_mvp,
                 Some(&mut slots.second_mvp),
                 (syntax, motion, leaf, rate_scale),
@@ -330,6 +390,8 @@ fn inter_shortlist(
                 2 + drl as u32,
             );
             if satd == 0 {
+                #[cfg(feature = "search-observer")]
+                coder.work.add(Metric::ZeroSatd, 1);
                 return Ok(single_list(LeafChoice::inter(pred)));
             }
         }
@@ -407,6 +469,8 @@ fn inter_shortlist(
             let modes = single_inter_modes(rf, InterMode::Near, drl, MotionVector::default());
             let pred = InterPrediction::Single(modes);
             let (raw_cost, cost) = Slots::push_inter(
+                #[cfg(feature = "search-observer")]
+                &coder.work,
                 &mut slots.best_mvp,
                 Some(&mut slots.second_mvp),
                 (syntax, motion, leaf, rate_scale),
@@ -419,6 +483,8 @@ fn inter_shortlist(
                 best_single = Some((rf, modes, raw_cost, cost));
             }
             if satd == 0 && rf == 0 && drl == 0 {
+                #[cfg(feature = "search-observer")]
+                coder.work.add(Metric::ZeroSatd, 1);
                 return Ok(single_list(LeafChoice::inter(pred)));
             }
         }
@@ -428,6 +494,8 @@ fn inter_shortlist(
             let modes = single_inter_modes(rf, InterMode::Global, 0, MotionVector::default());
             let pred = InterPrediction::Single(modes);
             let (raw_cost, cost) = Slots::push_inter(
+                #[cfg(feature = "search-observer")]
+                &coder.work,
                 &mut slots.best_mvp,
                 Some(&mut slots.second_mvp),
                 (syntax, motion, leaf, rate_scale),
@@ -452,6 +520,15 @@ fn inter_shortlist(
                 best_ref_sad > best_sad0.saturating_mul(4).saturating_add(area)
             };
         if !allowed_new || (rf >= 1 && sad_bad) {
+            #[cfg(feature = "search-observer")]
+            coder.work.add(
+                if allowed_new {
+                    Metric::SadGate
+                } else {
+                    Metric::RefMask
+                },
+                1,
+            );
             continue;
         }
 
@@ -464,6 +541,8 @@ fn inter_shortlist(
             }
         }
         let search_base = mvs.new_bases.first().copied().unwrap_or_default();
+        #[cfg(feature = "search-observer")]
+        coder.work.add(Metric::MotionSearch, 1);
         let found = motion.search(syntax, rf, rect, &seeds[..seed_len], search_base)?;
         let mv_step = syntax.mv_step();
 
@@ -496,6 +575,13 @@ fn inter_shortlist(
             }
             let dup =
                 snapped == mvs.global || mvs.near.iter().take(near_limit).any(|&n| n == snapped);
+            #[cfg(feature = "search-observer")]
+            {
+                coder.work.choice(Stage::Generated, LeafChoice::inter(pred));
+                if dup {
+                    coder.work.add(Metric::Duplicate, 1);
+                }
+            }
             if !dup {
                 Slots::update_pair(
                     &mut slots.best_new,
@@ -518,6 +604,8 @@ fn inter_shortlist(
             let pred = InterPrediction::Single(modes);
             if let Ok(satd) = motion.prediction_satd(syntax, &[(tip_rf, mv)], eval_filter, rect) {
                 Slots::push_inter(
+                    #[cfg(feature = "search-observer")]
+                    &coder.work,
                     &mut slots.best_mvp,
                     None,
                     (syntax, motion, leaf, rate_scale),
@@ -533,6 +621,8 @@ fn inter_shortlist(
             motion.prediction_satd(syntax, &[(tip_rf, tip_mvs.global)], eval_filter, rect)
         {
             Slots::push_inter(
+                #[cfg(feature = "search-observer")]
+                &coder.work,
                 &mut slots.best_mvp,
                 None,
                 (syntax, motion, leaf, rate_scale),
@@ -552,11 +642,17 @@ fn inter_shortlist(
                 .get(rf)
                 .and_then(|x| *x)
                 .map_or(modes.mv, |(m, _)| m);
+            #[cfg(feature = "search-observer")]
+            coder.work.add(Metric::WarpSearch, 1);
             if let Ok(warps) = crate::warp::search(syntax, motion, leaf, (rf, warp_mv, raw_cost), 1)
                 && let Some(&(_, wpred)) = warps.first()
                 && let Some(satd) = luma_pred_satd(syntax, coder, leaf, wpred)?
             {
+                #[cfg(feature = "search-observer")]
+                coder.work.add(Metric::WarpReturned, 1);
                 Slots::push_inter(
+                    #[cfg(feature = "search-observer")]
+                    &coder.work,
                     &mut slots.best_new,
                     Some(&mut slots.second_new),
                     (syntax, motion, leaf, rate_scale),
@@ -586,6 +682,8 @@ fn inter_shortlist(
                 let pred = InterPrediction::Single(cand_modes);
                 if let Some(satd) = luma_pred_satd(syntax, coder, leaf, pred)? {
                     Slots::push_inter(
+                        #[cfg(feature = "search-observer")]
+                        &coder.work,
                         &mut slots.best_new,
                         Some(&mut slots.second_new),
                         (syntax, motion, leaf, rate_scale),
@@ -653,6 +751,8 @@ fn inter_shortlist(
                     rect,
                 )?;
                 Slots::push_inter(
+                    #[cfg(feature = "search-observer")]
+                    &coder.work,
                     &mut slots.best_comp,
                     None,
                     (syntax, motion, leaf, rate_scale),
@@ -748,6 +848,8 @@ fn inter_shortlist(
                 let pred = InterPrediction::Compound(cand);
                 if let Some(satd) = luma_pred_satd(syntax, coder, leaf, pred)? {
                     Slots::push_inter(
+                        #[cfg(feature = "search-observer")]
+                        &coder.work,
                         &mut slots.best_comp,
                         None,
                         (syntax, motion, leaf, rate_scale),
@@ -824,6 +926,8 @@ fn inter_shortlist(
         )
     {
         let ibc_cost = ibc_sse.saturating_add(rate_scale * motion.bits_cost(Bits::whole(8)));
+        #[cfg(feature = "search-observer")]
+        coder.work.choice(Stage::Generated, ibc_choice);
         Slots::update(
             &mut slots.best_intra,
             ScoredCandidate {
@@ -901,6 +1005,8 @@ fn inter_shortlist(
             )?;
         }
         let intra_cost = intra_satd.saturating_add(rate_scale * motion.bits_cost(Bits::whole(6)));
+        #[cfg(feature = "search-observer")]
+        coder.work.choice(Stage::Generated, intra_choice);
         Slots::update(
             &mut slots.best_intra,
             ScoredCandidate {
@@ -919,7 +1025,14 @@ fn inter_shortlist(
         4
     };
     let intra_margin_pct = 24 + u64::from(inputs.preset.intra_gate.at(inputs.context).min(16));
-    Ok(slots.build_shortlist(syntax, leaf, intra_margin_pct, (area, max_keep)))
+    Ok(slots.build_shortlist(
+        #[cfg(feature = "search-observer")]
+        &coder.work,
+        syntax,
+        leaf,
+        intra_margin_pct,
+        (area, max_keep),
+    ))
 }
 
 #[inline(never)]

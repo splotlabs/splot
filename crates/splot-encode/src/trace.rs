@@ -460,8 +460,29 @@ pub enum CommittedData {
 #[derive(Clone, Debug)]
 pub(crate) struct FrameSpec {
     request: DecisionTraceRequest,
+    #[cfg(feature = "search-observer")]
+    pub(crate) scope: Option<crate::study::Scope>,
     /// The events the capture has room for.
     cap: usize,
+}
+
+#[cfg(feature = "search-observer")]
+impl FrameSpec {
+    pub(crate) fn observing(
+        mut trace: Option<Self>,
+        study: Option<&crate::study::Study>,
+    ) -> Option<Self> {
+        if let Some(study) = study.filter(|study| study.scope != crate::study::Scope::Legacy) {
+            trace
+                .get_or_insert_with(|| Self {
+                    request: DecisionTraceRequest::new(0..0, 0, 0),
+                    cap: 0,
+                    scope: None,
+                })
+                .scope = Some(study.scope);
+        }
+        trace
+    }
 }
 
 /// The block events of one superblock search.
@@ -668,6 +689,8 @@ fn overlaps(a: PlaneRect, b: PlaneRect) -> bool {
 /// The block events of one coding of a frame.
 #[derive(Debug, Default)]
 pub(crate) struct FrameTrace {
+    #[cfg(feature = "search-observer")]
+    pub(crate) work: Option<Box<(crate::study::Setup, crate::study::Counts)>>,
     events: Vec<DecisionEvent>,
     /// The block events of the coding, stored or not.
     seen: u64,
@@ -804,6 +827,8 @@ impl Capture {
     /// What the frame coder collects for the next frames; `None` after a stop.
     pub(crate) fn spec(&self) -> Option<FrameSpec> {
         self.stop.is_none().then(|| FrameSpec {
+            #[cfg(feature = "search-observer")]
+            scope: None,
             request: self.request.clone(),
             cap: self.request.limit() - self.events.len(),
         })

@@ -792,6 +792,8 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         match tree {
             PartitionTree::Leaf(choice) => {
                 let leaf = self.syntax.leaf(node)?;
+                #[cfg(feature = "search-observer")]
+                coder.written(*choice);
                 self.write_leaf(&leaf, *choice, coder, 0..3).map(drop)
             }
             PartitionTree::Split { kind, children } => {
@@ -817,6 +819,8 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                     self.write_node(call, child, coder)?;
                 }
                 let leaf = self.syntax.leaf(chroma_node)?;
+                #[cfg(feature = "search-observer")]
+                coder.written(*chroma);
                 self.write_leaf(&leaf, *chroma, coder, 0..3).map(drop)
             }
             PartitionTree::Sdp { .. } => Err(TileWriterError::Shape("SDP tree")),

@@ -1032,18 +1032,13 @@ impl IntraFrameCoder {
             .frame_start(&core)
             .map_err(coding("initial CDFs"))?;
         let initial = user_qm::attach_frame_start(user_qm, start);
+        let new_writer = |tile| {
+            KeyFrameTileWriter::with_start(&self.sequence, &core, &state.references, &initial, tile)
+                .map_err(coding("tile setup"))
+        };
         let mut writers = (0..tile_count(&core))
-            .map(|tile| {
-                KeyFrameTileWriter::with_start(
-                    &self.sequence,
-                    &core,
-                    &state.references,
-                    &initial,
-                    tile,
-                )
-            })
-            .collect::<core::result::Result<Vec<_>, _>>()
-            .map_err(coding("tile setup"))?;
+            .map(new_writer)
+            .collect::<Result<Vec<_>>>()?;
         let bru_tile_active = bru_modes
             .as_ref()
             .map(|(modes, cols)| bru::apply_bru_tile_actives(&mut writers, modes, *cols));
@@ -1067,6 +1062,8 @@ impl IntraFrameCoder {
             }
             _ => Vec::new(),
         };
+        #[cfg(feature = "search-observer")]
+        let clock = crate::study::FrameWork::clock(self.trace.as_ref());
         let motion = MotionSearch::new_cached(
             first.syntax(),
             &padded,
@@ -1088,6 +1085,8 @@ impl IntraFrameCoder {
             let (l, s, w, h) = padded.luma();
             BvSearch::new(l, s, (w, h))
         });
+        #[cfg(feature = "search-observer")]
+        let setup_ns = clock.map_or(0, |time| time.elapsed().as_nanos());
         let (padded, motion, bv_search) = (&padded, motion.as_ref(), bv_search.as_ref());
         let (bit_depth, preset) = (self.bit_depth, &self.preset);
         let sb_cols = mi_cols.div_ceil(sb / 4);
@@ -1209,12 +1208,31 @@ impl IntraFrameCoder {
                 target,
             ))
         };
+        #[cfg(feature = "search-observer")]
+        let work = crate::study::FrameWork::start(self.trace.as_ref(), || {
+            let count = writers
+                .iter()
+                .filter(|w| wavefront && w.superblock_grid().0 > 1)
+                .count();
+            crate::study::Setup::new(
+                &core,
+                plan.primary_slot,
+                &fast_inputs,
+                (want_bv, setup_ns),
+                single_pass,
+                count,
+            )
+        });
         let new_coder = || {
             let mut coder = SourceResidualCoder::new(padded, qindex, bit_depth, preset, lambda);
             coder.intrabc = bv_search;
             coder.context = context;
             coder.opfl_refine_type = tools.2.5;
             coder.cancel = Some(&self.cancel);
+            #[cfg(feature = "search-observer")]
+            {
+                coder.work = crate::study::Worker::new(work.clone());
+            }
             coder.fast_zero_cache.configure(
                 fast_md_level >= 2,
                 context.frame == crate::preset::FrameKind::Leaf,
@@ -1246,16 +1264,7 @@ impl IntraFrameCoder {
                 });
             }
             if wavefront && writer.superblock_grid().0 > 1 {
-                let row_writer = || {
-                    KeyFrameTileWriter::with_start(
-                        &self.sequence,
-                        &core,
-                        &state.references,
-                        &initial,
-                        tile,
-                    )
-                    .map_err(coding("tile setup"))
-                };
+                let row_writer = || new_writer(tile);
                 return wavefront::code_tile(
                     self.pool.as_ref(),
                     writer,
@@ -1357,27 +1366,29 @@ impl IntraFrameCoder {
             #[cfg(test)]
             global_leaves,
         };
-        match tools.2.3 {
+        let coded = match tools.2.3 {
             Some(tip)
                 if self.params.tools.tip_output
                     && plan.refresh_frame_flags == 0
                     && plan.show_frame =>
             {
-                Ok(self
-                    .tip_output_frame(
-                        state,
-                        source,
-                        plan,
-                        (qindex, tip, film_grain, tools.0.frame_size),
-                        &grain_obu,
-                        &coded,
-                    )
-                    .ok()
-                    .flatten()
-                    .unwrap_or(coded))
+                self.tip_output_frame(
+                    state,
+                    source,
+                    plan,
+                    (qindex, tip, film_grain, tools.0.frame_size),
+                    &grain_obu,
+                    &coded,
+                )
+                .ok()
+                .flatten()
+                .unwrap_or(coded)
             }
-            _ => Ok(coded),
-        }
+            _ => coded,
+        };
+        #[cfg(feature = "search-observer")]
+        let coded = crate::study::FrameWork::finish(work, coded)?;
+        Ok(coded)
     }
 
     /// The frame `plan`, coded normally at `qindex` with TIP choice `tip`
@@ -1468,32 +1479,32 @@ impl IntraFrameCoder {
                 (core, temporal_unit, recon),
             ))
         };
+        let finish = |(tip, _, (core, temporal_unit, recon)): (u128, _, (_, Vec<u8>, _))| {
+            let normal = cost(&coded.recon, coded.temporal_unit.len());
+            Ok(
+                (tip * 100 <= normal * u128::from(self.preset.tip_output)).then(|| CodedFrame {
+                    film_grain_model: false,
+                    temporal_unit,
+                    recon,
+                    frame_type: plan.frame_type,
+                    display_index: plan.display_index,
+                    reference: None,
+                    next: None,
+                    tip_output: Some(core),
+                    bru_inactive: None,
+                    bru_source: None,
+                    warp: None,
+                    intra_cells: None,
+                    trace: None,
+                    #[cfg(test)]
+                    global_leaves: 0,
+                }),
+            )
+        };
         let zero = TipGlobalMv::default();
         #[cfg(test)]
-        if let Some(choice) = TIP_OUTPUT_FORCED.get() {
-            let (tip_cost, _, (core, temporal_unit, recon)) =
-                trial((choice.0, choice.1, choice.2, tip.hole_fill))?;
-            let normal = cost(&coded.recon, coded.temporal_unit.len());
-            return Ok(
-                (tip_cost * 100 <= normal * u128::from(self.preset.tip_output)).then(|| {
-                    CodedFrame {
-                        film_grain_model: false,
-                        temporal_unit,
-                        recon,
-                        frame_type: plan.frame_type,
-                        display_index: plan.display_index,
-                        reference: None,
-                        next: None,
-                        tip_output: Some(core),
-                        bru_inactive: None,
-                        bru_source: None,
-                        warp: None,
-                        intra_cells: None,
-                        trace: None,
-                        global_leaves: 0,
-                    }
-                }),
-            );
+        if let Some((mv, filter, deblock)) = TIP_OUTPUT_FORCED.get() {
+            return finish(trial((mv, filter, deblock, tip.hole_fill))?);
         }
         let initial_hole_fill = !self.preset.tip_hole_fill_choose && tip.hole_fill;
         let mut best = trial((zero, None, false, initial_hole_fill))?;
@@ -1540,27 +1551,7 @@ impl IntraFrameCoder {
                 keep(&mut best, trial((mv, filter, true, hole_fill))?);
             }
         }
-        let (tip, _, (core, temporal_unit, recon)) = best;
-        let normal = cost(&coded.recon, coded.temporal_unit.len());
-        Ok(
-            (tip * 100 <= normal * u128::from(self.preset.tip_output)).then(|| CodedFrame {
-                film_grain_model: false,
-                temporal_unit,
-                recon,
-                frame_type: plan.frame_type,
-                display_index: plan.display_index,
-                reference: None,
-                next: None,
-                tip_output: Some(core),
-                bru_inactive: None,
-                bru_source: None,
-                warp: None,
-                intra_cells: None,
-                trace: None,
-                #[cfg(test)]
-                global_leaves: 0,
-            }),
-        )
+        finish(best)
     }
 }
 
@@ -1668,6 +1659,8 @@ pub(crate) struct SourceResidualCoder<'a> {
     pub(crate) cancel: Option<&'a crate::cancel::CancelToken>,
     /// The decision trace of the superblock in search.
     pub(crate) trace: Option<crate::trace::SearchTrace>,
+    #[cfg(feature = "search-observer")]
+    pub(crate) work: crate::study::Worker,
     /// Per-superblock scratch buffers reused across [`two_pass_partition`] calls.
     pub(crate) trial_scratch: crate::mode_decision::TrialScratch,
 }
@@ -1721,6 +1714,8 @@ impl<'a> SourceResidualCoder<'a> {
             },
             cancel: None,
             trace: None,
+            #[cfg(feature = "search-observer")]
+            work: crate::study::Worker::default(),
             trial_scratch: crate::mode_decision::TrialScratch::default(),
         }
     }
@@ -1745,6 +1740,11 @@ thread_local! {
 }
 
 impl ResidualCoder for SourceResidualCoder<'_> {
+    #[cfg(feature = "search-observer")]
+    fn written(&self, choice: crate::tile_writer::LeafChoice) {
+        self.work.choice(crate::study::Stage::Written, choice);
+    }
+
     fn prefers_dct_only(&self) -> bool {
         self.fast_zero_cache
             .prefers_dct_only(self.lossless, self.preset)

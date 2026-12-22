@@ -34,6 +34,8 @@ use crate::rd::partition::{
 };
 use crate::rd::stages::{CandidateClass, StageLimits};
 use crate::rd::{Bits, Lambda, RdCost};
+#[cfg(feature = "search-observer")]
+use crate::study::{Metric, Stage};
 use crate::tile_writer::{
     CompoundMode, CompoundModes, CompoundType, INTRA_MODES, InterMode, InterModes, InterPrediction,
     LeafChoice, MotionVector, PARTITIONS, Partition, PartitionTree, Result, TileWriterError, Walk,
@@ -336,6 +338,10 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         planes: Range<usize>,
         start: &SyntaxSnapshot,
     ) -> Result<(Option<u128>, LeafChoice)> {
+        #[cfg(feature = "search-observer")]
+        for &choice in &candidates {
+            self.coder.work.choice(Stage::Generated, choice);
+        }
         if let [only] = candidates.as_slice() {
             return Ok((None, *only));
         }
@@ -371,6 +377,8 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         let traced = self.coder.trace.as_ref().map_or(0, SearchTrace::len);
         let mut winner = 0;
         for (index, choice) in candidates.into_iter().enumerate() {
+            #[cfg(feature = "search-observer")]
+            self.coder.work.choice(Stage::Shortlisted, choice);
             let j = self.staged_trial_cost(leaf, choice, planes.clone(), start, candidate)?;
             if best.is_none_or(|(best_j, _)| j < best_j) {
                 best = Some((j, choice));
@@ -451,7 +459,13 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         self.syntax.restore(start)?;
         self.coder.candidate = candidate;
         self.coder.trial = true;
+        #[cfg(feature = "search-observer")]
+        self.coder.work.choice(Stage::Tried, choice);
         let cost = self.trial(leaf, choice, planes.clone());
+        #[cfg(feature = "search-observer")]
+        if cost.is_ok() {
+            self.coder.work.choice(Stage::Scored, choice);
+        }
         (self.coder.candidate, self.coder.trial) = (false, false);
         self.syntax.set_scalar_trial(false);
         let cost = cost?;
@@ -563,6 +577,8 @@ impl TrialCoder<'_, '_> {
             {
                 cached
             } else {
+                #[cfg(feature = "search-observer")]
+                self.coder.work.add(Metric::MotionSearch, 1);
                 let searched_mv =
                     motion.search(self.syntax, ref_frame, leaf_rect(leaf)?, &seeds, pred)?;
                 if use_mv_cache {
@@ -1990,6 +2006,8 @@ impl PartitionSearch for TrialCoder<'_, '_> {
                 Ok(cost) => {
                     #[cfg(test)]
                     REUSED_INTRA.set(REUSED_INTRA.get() + usize::from(choice.inter.is_none()));
+                    #[cfg(feature = "search-observer")]
+                    self.coder.work.add(Metric::Reused, 1);
                     return Ok((cost, choice));
                 }
                 Err(
@@ -2002,6 +2020,8 @@ impl PartitionSearch for TrialCoder<'_, '_> {
             }
         }
         let found = self.search_leaf(node)?;
+        #[cfg(feature = "search-observer")]
+        self.coder.work.choice(Stage::Selected, found.1);
         if reuse > 0 {
             let seen = self.leaves.entry(key).or_default();
             match seen.iter_mut().find(|(block, _)| block.same_block(&leaf)) {
@@ -2075,6 +2095,8 @@ impl PartitionSearch for TrialCoder<'_, '_> {
         cost: Option<RdCost>,
         outcome: PartitionOutcome,
     ) -> Option<usize> {
+        #[cfg(feature = "search-observer")]
+        self.coder.work.partition(outcome);
         let trace = self.coder.trace.as_mut()?;
         trace.partition_trial(node, partition, cost, self.lambda, outcome)
     }
@@ -2086,6 +2108,10 @@ impl PartitionSearch for TrialCoder<'_, '_> {
     }
 
     fn traces(&self) -> bool {
+        #[cfg(feature = "search-observer")]
+        if self.coder.work.active() {
+            return true;
+        }
         self.coder.trace.is_some()
     }
 }
@@ -2193,6 +2219,13 @@ impl TrialCoder<'_, '_> {
         self.scored.clear();
         let (w, h) = leaf.dimensions()?;
         let inter = self.syntax.inter_allowed(&leaf) && (self.preset.large_inter || w.max(h) <= 64);
+        #[cfg(feature = "search-observer")]
+        self.coder.work.block(
+            self.syntax,
+            &leaf,
+            self.preset.palette,
+            inter && self.motion.is_some(),
+        );
         if inter {
             let level = self.preset.skip_early_breakout.at(self.coder.context);
             if level > 0

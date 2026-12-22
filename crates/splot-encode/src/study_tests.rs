@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+use super::*;
+use crate::test_support::{decode, moving_frames};
+use crate::trace::{
+    CommittedData, DecisionEvent, DecisionTrace, DecisionTraceStatus, FrameOutcome,
+};
+use crate::{
+    Config, DecisionKind, DecisionTraceRequest, Encoder, FrameHash, Packet, Preset,
+    RateControlMode, ThreadCount,
+};
+
+fn config() -> Config {
+    let mut config = Config::new(72, 40);
+    config.preset = Preset::new(6).unwrap();
+    config.rate_control = RateControlMode::Crf { crf: 30 };
+    config.frame_metadata.decoded_frame_hash = Some(FrameHash::PerPlane);
+    config.threads = ThreadCount::from(1_usize);
+    config
+}
+
+fn run(
+    cfg: &Config,
+    scope: Option<Scope>,
+    batch: usize,
+    trace: bool,
+) -> (Vec<Packet>, Option<Study>, Option<DecisionTrace>) {
+    let mut encoder = Encoder::new(cfg.clone()).unwrap();
+    encoder.study = scope.map(Study::new);
+    if trace {
+        encoder.start_decision_trace(
+            DecisionTraceRequest::new(0..u64::MAX, usize::MAX, usize::MAX)
+                .with_kind(DecisionKind::CommittedBlocks)
+                .with_kind(DecisionKind::PartitionTrials)
+                .with_kind(DecisionKind::ModeTrials),
+        );
+    }
+    let mut packets = Vec::new();
+    let mut drain = |encoder: &mut Encoder| {
+        while let Some(packet) = encoder.receive_packet().unwrap() {
+            packets.push(packet);
+        }
+    };
+    for (i, source) in moving_frames(cfg, 10).into_iter().enumerate() {
+        encoder.send_frame(source).unwrap();
+        if (i + 1) % batch == 0 {
+            drain(&mut encoder);
+        }
+    }
+    encoder.flush().unwrap();
+    drain(&mut encoder);
+    let trace = encoder.take_decision_trace();
+    (packets, encoder.study, trace)
+}
+
+fn check_attempts(study: &Study, trace: &DecisionTrace, packets: &[Packet]) {
+    assert_eq!(trace.status, DecisionTraceStatus::Complete);
+    let mut attempts = study.attempts.iter();
+    let mut reported = 0;
+    let mut committed = 0;
+    let mut written = 0;
+    for event in &trace.events {
+        match event {
+            DecisionEvent::Frame(frame) => {
+                let a = attempts.next().unwrap();
+                assert_eq!(
+                    (a.plan.frame_index, a.plan.display_index),
+                    (frame.plan.frame_index, frame.plan.display_index)
+                );
+                assert_eq!(
+                    (a.retry as u64, u32::from(a.qp)),
+                    (u64::from(frame.attempt), frame.qindex)
+                );
+                assert_eq!(a.recoded, frame.outcome == FrameOutcome::Recoded);
+                let leaves = a.work.as_ref().unwrap().1.choices[Stage::Written as usize]
+                    .iter()
+                    .sum::<u64>();
+                assert!(leaves > 0);
+                if let FrameOutcome::Committed(c) = frame.outcome {
+                    assert_eq!(a.tip, c.tip_output);
+                    committed += 1;
+                    if !a.tip {
+                        reported += leaves;
+                    }
+                }
+            }
+            DecisionEvent::Committed(node) if matches!(node.data, CommittedData::Block(_)) => {
+                written += 1;
+            }
+            _ => {}
+        }
+    }
+    assert!(attempts.next().is_none());
+    assert_eq!(reported, written);
+    assert_eq!(
+        committed,
+        packets.iter().map(|p| p.stats.len()).sum::<usize>()
+    );
+    let mut rows = Vec::new();
+    study.write(&mut rows).unwrap();
+    assert_eq!(
+        rows.split_inclusive(|&byte| byte == b'\n').count(),
+        1 + packets.len() + study.attempts.len()
+    );
+}
+
+#[test]
+fn observation_preserves_packets_hashes_and_trace_on_different_schedules() {
+    let mut cfg = config();
+    let (expected, _, trace) = run(&cfg, None, 1, true);
+    let bytes = |packets: &[Packet]| {
+        packets
+            .iter()
+            .flat_map(|p| p.data.iter().copied())
+            .collect::<Vec<_>>()
+    };
+    let samples = decode(&bytes(&expected));
+    for (scope, threads, batch, capture) in [
+        (Scope::Legacy, 1, 16, false),
+        (Scope::Observe, 1, 3, false),
+        (Scope::Observe, 10, 1, true),
+        (Scope::Candidate, 2, 2, true),
+        (Scope::Screen, 1, 1, false),
+        (Scope::Motion, 2, 4, true),
+        (Scope::Budget, 4, 16, false),
+    ] {
+        cfg.threads = ThreadCount::from(threads as usize);
+        let (actual, study, events) = run(&cfg, Some(scope), batch, capture);
+        assert!(expected == actual, "{scope:?} {threads}");
+        assert!(samples == decode(&bytes(&actual)));
+        let study = study.unwrap();
+        assert_eq!(study.received, 10);
+        if scope == Scope::Legacy {
+            assert!(study.attempts.iter().all(|a| a.work.is_none()));
+            continue;
+        }
+        if capture {
+            assert_eq!(trace, events);
+        }
+        check_attempts(&study, trace.as_ref().unwrap(), &actual);
+        let seen = |metric: Metric| {
+            study.attempts.iter().any(|a| {
+                a.work.as_ref().unwrap().1.events[metric as usize].is_some_and(|(_, n)| n > 0)
+            })
+        };
+        assert_eq!(
+            seen(Metric::InterShortlist),
+            matches!(scope, Scope::Observe | Scope::Candidate)
+        );
+        assert_eq!(
+            seen(Metric::MotionSearch),
+            matches!(scope, Scope::Observe | Scope::Motion)
+        );
+        assert_eq!(
+            seen(Metric::PartitionTrial),
+            matches!(scope, Scope::Observe | Scope::Budget)
+        );
+    }
+}
+
+#[test]
+fn screen_searches_require_permission_and_discarded_leaves_do_not_count_as_written() {
+    let mut cfg = config();
+    for palette in [false, true] {
+        cfg.preset_overrides = vec![("palette".into(), palette.to_string())];
+        let (_, study, _) = run(&cfg, Some(Scope::Observe), 3, false);
+        let study = study.unwrap();
+        let mut eligible = 0;
+        let mut searched = 0;
+        let mut selected = 0;
+        let mut written = 0;
+        for attempt in &study.attempts {
+            let (setup, counts) = attempt.work.as_deref().unwrap();
+            let trials = counts.get(Metric::PaletteSearch);
+            if trials > 0 {
+                assert!(setup.screen && setup.palette);
+            }
+            eligible += counts.get(Metric::ScreenEligible);
+            searched += trials;
+            selected += counts.choices[Stage::Selected as usize].iter().sum::<u64>();
+            written += counts.choices[Stage::Written as usize].iter().sum::<u64>();
+        }
+        assert_eq!(searched > 0, palette);
+        assert!(eligible >= searched);
+        assert!(selected > written && written > 0);
+    }
+}
+
+#[test]
+fn retries_charge_work_and_only_final_trees_reach_the_packets() {
+    let mut cfg = config();
+    cfg.rate_control = RateControlMode::Cbr {
+        bitrate_kbps: 20,
+        buffer_ms: 100,
+        initial_ms: 50,
+    };
+    let (packets, study, trace) = run(&cfg, Some(Scope::Observe), 1, true);
+    let study = study.unwrap();
+    assert!(study.attempts.iter().any(|a| a.recoded));
+    assert!(study.attempts.iter().any(|a| !a.plan.show_frame));
+    check_attempts(&study, &trace.unwrap(), &packets);
+}
+
+#[test]
+fn tip_replaces_the_normal_tree() {
+    let mut cfg = config();
+    cfg.bit_depth = crate::BitDepth::Ten;
+    cfg.rate_control = RateControlMode::ConstantQp { qp: 250 };
+    cfg.preset_overrides = vec![
+        ("tip_output".to_owned(), "200".to_owned()),
+        ("tip_refinemv".to_owned(), "false".to_owned()),
+    ];
+    let (packets, study, trace) = run(&cfg, Some(Scope::Observe), 1, true);
+    let study = study.unwrap();
+    assert!(study.attempts.iter().any(|a| a.tip));
+    check_attempts(&study, &trace.unwrap(), &packets);
+}
+
+#[test]
+fn repeats_have_no_search_and_reconfiguration_advances_generation_after_drain() {
+    let mut cfg = config();
+    cfg.preset_overrides
+        .push(("sef_repeat".to_owned(), "true".to_owned()));
+    let mut encoder = Encoder::new(cfg.clone()).unwrap();
+    encoder.study = Some(Study::new(Scope::Observe));
+    let first_frame = |cfg: &Config| moving_frames(cfg, 1).pop().unwrap();
+    for _ in 0..4 {
+        encoder.send_frame(first_frame(&cfg)).unwrap();
+    }
+    cfg.width = 80;
+    let drained = encoder.reconfigure(cfg.clone()).unwrap();
+    assert_eq!(drained.len(), 4);
+    encoder.send_frame(first_frame(&cfg)).unwrap();
+    encoder.flush().unwrap();
+    while encoder.receive_packet().unwrap().is_some() {}
+    let study = encoder.study.unwrap();
+    assert_eq!(study.sources.len(), 5);
+    assert_eq!(study.sources.iter().filter(|s| s.show.is_some()).count(), 3);
+    assert_eq!(study.attempts.len(), 2);
+    for (a, id) in study.attempts.iter().zip([(0, 0), (1, 4)]) {
+        assert_eq!((a.generation, a.plan.display_index), id);
+    }
+}
+
+#[test]
+fn a_truncated_public_trace_does_not_stop_the_observer() {
+    let cfg = config();
+    let mut encoder = Encoder::new(cfg.clone()).unwrap();
+    encoder.study = Some(Study::new(Scope::Observe));
+    encoder.start_decision_trace(
+        DecisionTraceRequest::new(0..10, 1, usize::MAX).with_kind(DecisionKind::CommittedBlocks),
+    );
+    for frame in moving_frames(&cfg, 10) {
+        encoder.send_frame(frame).unwrap();
+    }
+    encoder.flush().unwrap();
+    while encoder.receive_packet().unwrap().is_some() {}
+    assert!(matches!(
+        encoder.take_decision_trace().unwrap().status,
+        DecisionTraceStatus::Partial(_)
+    ));
+    let study = encoder.study.unwrap();
+    assert_eq!(study.attempts.len(), 10);
+    assert!(study.attempts.iter().all(|a| a.work.is_some()));
+}
+
+#[test]
+fn incomplete_and_oversize_reports_fail() {
+    let mut study = Study::new(Scope::Observe);
+    for display in 0..LIMIT {
+        study.submit(display as u64).unwrap();
+    }
+    assert!(study.submit(LIMIT as u64).is_err());
+    assert!(study.write(&mut Vec::new()).is_err());
+    assert!(study.packet(LIMIT as u64).is_err());
+    study.packet(0).unwrap();
+    assert!(study.packet(0).is_err());
+}

@@ -340,6 +340,8 @@ pub struct Encoder {
     seq_display_base: u64,
     /// The decision capture in progress.
     trace: Option<Capture>,
+    #[cfg(feature = "search-observer")]
+    pub(crate) study: Option<crate::study::Study>,
 }
 
 impl fmt::Debug for Encoder {
@@ -515,6 +517,8 @@ impl Encoder {
             seq_header_id: 0,
             seq_display_base: 0,
             trace: None,
+            #[cfg(feature = "search-observer")]
+            study: None,
         })
     }
 
@@ -617,6 +621,10 @@ impl Encoder {
                 (frame, None)
             };
         let display_index = self.planner.next_display() + self.pending.len() as u64;
+        #[cfg(feature = "search-observer")]
+        if let Some(study) = &mut self.study {
+            study.submit(display_index)?;
+        }
         if self.lookahead.push(&frame, display_index) {
             self.planner.force_key(display_index);
         }
@@ -791,6 +799,10 @@ impl Encoder {
         self.ready.clear();
         self.seq_header_id = next_seq_id;
         self.seq_display_base = next_display;
+        #[cfg(feature = "search-observer")]
+        if let Some(study) = &mut self.study {
+            study.generation += 1;
+        }
         Ok(flushed)
     }
 
@@ -901,7 +913,12 @@ impl Encoder {
                 }
             }
         }
-        Ok(self.ready.pop_front())
+        let packet = self.ready.pop_front();
+        #[cfg(feature = "search-observer")]
+        if let (Some(study), Some(packet)) = (&mut self.study, &packet) {
+            study.packet(packet.display_index)?;
+        }
+        Ok(packet)
     }
 
     /// Stops the encoder after `error`; a cancelled encoder reports the cancel.
@@ -1182,6 +1199,10 @@ impl Encoder {
         let unit = self
             .coder
             .show_existing_frame(slot, order_hint, flags, display_index)?;
+        #[cfg(feature = "search-observer")]
+        if let Some(study) = &mut self.study {
+            study.show_existing(display_index, slot)?;
+        }
         let bits = unit.len() as u64 * 8;
         if let Some(buffer) = &mut self.buffer {
             buffer.add(bits);
@@ -1354,8 +1375,10 @@ impl Encoder {
         if let Some((_, first, _)) = jobs.first() {
             self.coder.start_wave(first)?;
         }
-        self.coder
-            .set_decision_trace(self.trace.as_ref().and_then(Capture::spec));
+        let trace = self.trace.as_ref().and_then(Capture::spec);
+        #[cfg(feature = "search-observer")]
+        let trace = FrameSpec::observing(trace, self.study.as_ref());
+        self.coder.set_decision_trace(trace);
         let mut parallel_coded = if self.config.bridge_frames {
             None
         } else {
@@ -1412,8 +1435,28 @@ impl Encoder {
                         );
                     }
                     let room = self.buffer.as_ref().map(|buffer| buffer.room(later));
+                    #[cfg(feature = "search-observer")]
+                    if let Some(study) = &mut self.study {
+                        study.wave = crate::study::Wave {
+                            index: jobs[0].1.frame_index,
+                            jobs: if self.config.bridge_frames {
+                                1
+                            } else {
+                                jobs.len()
+                            },
+                            overlap: self.overlap,
+                            horizon: self.lookahead_frames,
+                            window: self.window.len(),
+                            tpl: self.tpl_pyramid,
+                            filtered: filtered[next_job - 1].is_some(),
+                        };
+                    }
                     let (qp, mut coded) =
                         self.fit_buffer((coded_source, plan, qp), coded, later, &bridge_prefix)?;
+                    #[cfg(feature = "search-observer")]
+                    if let Some(study) = &mut self.study {
+                        study.attempt(plan, qp, &mut coded, false)?;
+                    }
                     let frame = raw_source(plan.display_index)?;
                     let committed = FrameOutcome::Committed(CommittedFrame {
                         frame_type: coded.frame_type,
@@ -1495,6 +1538,10 @@ impl Encoder {
         };
         let mut tries = vec![(qp, coded.temporal_unit.len() as u64 * 8)];
         while let Some(coarser) = buffer.coarser(&tries, later, self.config.bit_depth) {
+            #[cfg(feature = "search-observer")]
+            if let Some(study) = &mut self.study {
+                study.attempt(plan, qp, &mut coded, true)?;
+            }
             if let Some(capture) = &mut self.trace {
                 let attempt = |plan| FrameAttempt {
                     plan,
@@ -1506,7 +1553,10 @@ impl Encoder {
                     outcome: FrameOutcome::Recoded,
                 };
                 capture.frame(plan_info(&self.window, &plan).map(attempt), None);
-                self.coder.set_decision_trace(capture.spec());
+                let trace = capture.spec();
+                #[cfg(feature = "search-observer")]
+                let trace = FrameSpec::observing(trace, self.study.as_ref());
+                self.coder.set_decision_trace(trace);
             }
             qp = coarser;
             self.progress.rewind_frame(self.frames_coded);
