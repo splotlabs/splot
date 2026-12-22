@@ -147,20 +147,19 @@ impl Default for CdefPairSegment {
 }
 
 impl CdefPairSegment {
-    /// Gathers the two chroma planes `u` and `v` using `backend`.
+    /// Gathers the U and V `planes` using `backend`.
     #[inline]
     pub fn gather_with(
         &mut self,
         backend: SimdBackend,
-        u: &[u16],
-        v: &[u16],
+        planes: [&[u16]; 2],
         width: usize,
         stride: usize,
         origin: (usize, usize),
     ) -> bool {
         let ranges = run_gather!(
             backend,
-            gather_pair_with([u, v], width, stride, &mut self.pad, origin)
+            gather_pair_with(planes, width, stride, &mut self.pad, origin)
         );
         self.finish::<u16>(ranges)
     }
@@ -170,15 +169,14 @@ impl CdefPairSegment {
     pub fn gather_bytes_with(
         &mut self,
         backend: SimdBackend,
-        u: &[u8],
-        v: &[u8],
+        planes: [&[u8]; 2],
         width: usize,
         stride: usize,
         origin: (usize, usize),
     ) -> bool {
         let ranges = run_gather!(
             backend,
-            gather_pair_bytes_with([u, v], width, stride, &mut self.bytes, origin)
+            gather_pair_bytes_with(planes, width, stride, &mut self.bytes, origin)
         );
         self.finish::<u8>(ranges)
     }
