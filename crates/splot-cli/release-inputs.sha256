@@ -2,9 +2,9 @@
 a9a3e09a88515f120ed24972ce7daba0612ebbe225ec235aadb015bbe4fc2dc8  Cargo.toml (workspace compiler settings)
 97dbf15b0cecb67c296c28ba7e3a7cc27c026dede36004fcbbf066cba7a377e5  Cargo.toml (release profile)
 88ed96735730e85bd6dc5bee1794ab1b4ee903054a81f39f2bb09bfa22a29262  rust-toolchain.toml (channel)
-683fe7366de251e86e288908d337e58385415d11f844b75e55b40ee5a0cd96cb  Cargo (locked product dependencies and features for x86_64-unknown-linux-gnu)
-683fe7366de251e86e288908d337e58385415d11f844b75e55b40ee5a0cd96cb  Cargo (locked product dependencies and features for aarch64-apple-darwin)
-bd4e6a06d8e173b47ecbf6a48e6dad0c7f12cda6d237e4c9639a4fba70fcf86d  Cargo (locked product dependencies and features for x86_64-pc-windows-msvc)
+61348cd4b991034541b429f68b4723bcf3d233e201a59b21859e2c35484c5b43  Cargo (locked product dependencies and features for x86_64-unknown-linux-gnu)
+61348cd4b991034541b429f68b4723bcf3d233e201a59b21859e2c35484c5b43  Cargo (locked product dependencies and features for aarch64-apple-darwin)
+b0e1180d28a77202e376413438f9fcb2d4c948e4eb3f60d960eb309592a6c2f7  Cargo (locked product dependencies and features for x86_64-pc-windows-msvc)
 d75c65992690f9682818131f4c0713d0af2c8033a130a7d06a9b293ce490b158  LICENSE.md
-dcb933386e9b96b0de823e4365ded64b8be35190cd81609cea7b1f8be07f69e4  docs/references/THIRD-PARTY-NOTICES.md
+5f31487086c231a872bdb8d7b6c010cc606c10b49a99ecf91ccd018d24e0ffbb  docs/references/THIRD-PARTY-NOTICES.md
 be473bdf655c740a9658f0c81510f54e63dd9a71f08e6ef273847d5b20981ee4  scripts/release/bundle.py
