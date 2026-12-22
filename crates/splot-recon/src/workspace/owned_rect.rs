@@ -37,7 +37,6 @@ impl OwnedFramePlaneRect {
 /// Caller-owned Y/U/V storage for one rectangular current-frame region.
 pub struct OwnedFrameRect<T: ReconSample> {
     info: DecodedFrameInfo,
-    kernels: KernelSelection,
     samples: Vec<T>,
     y: OwnedFramePlaneRect,
     u: Option<OwnedFramePlaneRect>,
@@ -46,7 +45,6 @@ impl<T: ReconSample + fmt::Debug> fmt::Debug for OwnedFrameRect<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OwnedFrameRect")
             .field("info", &self.info)
-            .field("kernels", &self.kernels)
             .field("samples", &&self.samples[..self.active_len()])
             .field("y", &self.y)
             .field("u", &self.u)
@@ -57,7 +55,6 @@ impl<T: ReconSample + fmt::Debug> fmt::Debug for OwnedFrameRect<T> {
 impl<T: ReconSample + PartialEq> PartialEq for OwnedFrameRect<T> {
     fn eq(&self, o: &Self) -> bool {
         self.info == o.info
-            && self.kernels == o.kernels
             && self.y == o.y
             && self.u == o.u
             && self.samples[..self.active_len()] == o.samples[..o.active_len()]
@@ -103,13 +100,12 @@ impl<T: ReconSample> OwnedFrameRect<T> {
         Ok(())
     }
     crate::pub_getters! {
-        "Allocates one tightly packed rectangular reconstruction target for a decode that selected `kernels`."
-        fn new(info: DecodedFrameInfo, kernels: KernelSelection, luma: PlaneRect, fill: T) -> Result<Self> => { let (y, u) = Self::regions(info, luma)?; let mut r = Self { info, kernels, samples: Vec::new(), y, u }; r.grow(r.active_len(), fill)?; Ok(r) };
+        "Allocates one tightly packed rectangular reconstruction target."
+        fn new(info: DecodedFrameInfo, luma: PlaneRect, fill: T) -> Result<Self> => { let (y, u) = Self::regions(info, luma)?; let mut r = Self { info, samples: Vec::new(), y, u }; r.grow(r.active_len(), fill)?; Ok(r) };
         "Returns the decoded-frame metadata for this rectangle." const fn info(&self) -> DecodedFrameInfo => self.info;
-        "The kernels of the decode this rectangle reconstructs for." const fn kernels(&self) -> KernelSelection => self.kernels;
         "Returns the luma rectangle in global frame coordinates." const fn luma_rect(&self) -> PlaneRect => self.y.rect;
         "Reuses storage for a new rectangle; write or fill active samples before reading."
-        fn reshape(&mut self, info: DecodedFrameInfo, kernels: KernelSelection, luma: PlaneRect) -> Result<()> => { let (y, u) = Self::regions(info, luma)?; self.grow(Self::sample_count(y, u), T::default())?; (self.info, self.kernels, self.y, self.u) = (info, kernels, y, u); Ok(()) };
+        fn reshape(&mut self, info: DecodedFrameInfo, luma: PlaneRect) -> Result<()> => { let (y, u) = Self::regions(info, luma)?; self.grow(Self::sample_count(y, u), T::default())?; (self.info, self.y, self.u) = (info, y, u); Ok(()) };
         "Resets every active sample while retaining the rectangle's allocation."
         fn fill(&mut self, sample: T) => { let active = self.active_len(); self.samples[..active].fill(sample); };
         "Publishes this completed rectangle into its matching frame workspace."

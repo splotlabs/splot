@@ -30,7 +30,7 @@ pub(crate) fn restore_slot<T>(
 pub_structs! {
     #[derive(Default)]
     pub(crate) struct DecodeBuffers {
-        kernels: splot_recon::KernelSelection, planes: Arc<splot_recon::PlanePool>,
+        planes: Arc<splot_recon::PlanePool>,
         units: Mutex<Vec<ReconRow>>, pub(crate) parse_states: Mutex<TileParsePool>,
         pub(crate) filter_windows: Mutex<Vec<splot_recon::RetiredFramePlanes>>,
         walk_temporal: Mutex<Option<TemporalMvContext>>,
@@ -56,22 +56,10 @@ macro_rules! inline_pool_fns {
     )*};
 }
 impl DecodeBuffers {
-    #[cfg(test)]
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
-    pub(crate) fn with_kernels(kernels: splot_recon::KernelSelection) -> Arc<Self> {
-        Arc::new(Self {
-            kernels,
-            ..Self::default()
-        })
-    }
-    #[inline]
-    pub(crate) fn kernels_of(buffers: Option<&Arc<Self>>) -> splot_recon::KernelSelection {
-        buffers.map(|b| b.kernels).unwrap_or_default()
-    }
     inline_pool_fns! {
-        kernels(&self) -> splot_recon::KernelSelection => self.kernels;
         planes(&self) -> &Arc<splot_recon::PlanePool> => &self.planes;
         take_unit_buffers(&self) -> Option<ReconRow> => self.units.lock().pop();
         take_trajectory_scratch(&self) -> OwnedTrajectoryScratch => self.trajectory_scratch.lock().pop().unwrap_or_default();

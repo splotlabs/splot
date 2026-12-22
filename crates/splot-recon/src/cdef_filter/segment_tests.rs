@@ -381,7 +381,7 @@ fn time_cdef_pair<T: crate::ReconSample>(depth: u8) {
     use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
     const STRIDE: usize = 7;
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let (backend, shift) = (resolved.backend(), u32::from(depth - 8));
+    let (backend, shift) = (resolved.without_avx512(), u32::from(depth - 8));
     let isa = backend.kind().as_str();
     let [u_p, v_p] = [31, 71].map(|seed| noise(64, seed, |val| (val >> (32 - depth)) as u16));
     let pad: [u16; CDEF_PADDED_AREA] = core::array::from_fn(|idx| {
@@ -468,12 +468,12 @@ fn kernel_timing_cdef_segment() {
 
 fn time_cdef_segment<T: crate::ReconSample, const PACKED: bool>(
     policy: splot_core::simd::SimdPolicy,
-    resolved: splot_core::simd::ResolvedBackend,
+    resolved: splot_core::simd::SimdBackend,
     depth: u8,
     spread: u16,
 ) {
     use crate::kernel_timing::{Fixture, fingerprint};
-    let backend = resolved.backend();
+    let backend = resolved.without_avx512();
     let base = ((1u16 << depth) - 1 - spread) / 2;
     let words = [0x1234, 0x5678, 0x9abc].map(|seed| {
         noise(48 * 14, seed, |val| {
@@ -611,14 +611,17 @@ fn time_cdef_segment<T: crate::ReconSample, const PACKED: bool>(
 
 fn time_cdef_gather<T: crate::ReconSample, const PACKED: bool>(
     policy: splot_core::simd::SimdPolicy,
-    resolved: splot_core::simd::ResolvedBackend,
+    resolved: splot_core::simd::SimdBackend,
     [yp, up, vp]: [&[T]; 3],
     depth: u8,
     spread: u16,
     hash: u64,
 ) {
     use crate::kernel_timing::Fixture;
-    let (backend, packing) = (resolved.backend(), if PACKED { "packed" } else { "padded" });
+    let (backend, packing) = (
+        resolved.without_avx512(),
+        if PACKED { "packed" } else { "padded" },
+    );
     let ey: [u16; LUMA_SEGMENT_AREA] = core::array::from_fn(|idx| {
         if idx < 36 * 12 {
             yp[(idx / 36 + 1) * 48 + 2 + idx % 36].to_u16()

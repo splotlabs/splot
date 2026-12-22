@@ -6,13 +6,13 @@ use crate::film_grain::{GrainTemplates, blend_noise_row, fill_stripe, generate_g
 use crate::kernel_backend::policy_and_backend;
 use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint, selected_case};
 use fearless_simd::Simd;
-use splot_core::simd::{ResolvedBackend, SimdPolicy};
+use splot_core::simd::{SimdBackend, SimdPolicy};
 use std::hint::black_box;
 
 mod rows;
 
 const SEED: u16 = 0xa53d;
-type Selection = (SimdPolicy, ResolvedBackend);
+type Selection = (SimdPolicy, SimdBackend);
 
 struct Work {
     id: String,
@@ -127,7 +127,10 @@ fn templates<S: Simd>(simd: S, selection: Selection, depth: u8) {
                 ),
             );
             let work = Work::new(label.clone(), depth, &layout, input);
-            let route = format!("film-grain.template.{}", selection.1.backend().kind());
+            let route = format!(
+                "film-grain.template.{}",
+                selection.1.without_avx512().kind()
+            );
             checked_case(
                 &label,
                 &work.fixture(selection, (&route, KernelSource::Composite)),
@@ -204,7 +207,7 @@ fn stripes<S: Simd>(simd: S, selection: Selection, depth: u8) {
             ),
         );
         let work = Work::new(label.clone(), depth, &layout, input);
-        let route = format!("film-grain.stripe.{}", selection.1.backend().kind());
+        let route = format!("film-grain.stripe.{}", selection.1.without_avx512().kind());
         let run = |out: &mut Stripe| {
             fill_stripe(
                 simd,
@@ -262,21 +265,21 @@ fn stripes<S: Simd>(simd: S, selection: Selection, depth: u8) {
             r#""shape":[65,1],"weights":[27,17],"output_offset":1,"guard":-32768,"mutable_state":"overwrite","pixels_per_call":65"#,
             input,
         );
-        let route = format!("film-grain.blend.{}", selection.1.backend().kind());
+        let route = format!("film-grain.blend.{}", selection.1.without_avx512().kind());
         rows::guarded(
             true,
             &work,
             selection,
             (
                 &route,
-                KernelSource::generic(selection.1.backend().kind().as_str()),
+                KernelSource::generic(selection.1.without_avx512().kind().as_str()),
             ),
             &want,
             i16::MIN,
             |dst| {
                 blend_noise_row(
                     simd,
-                    crate::KernelSelection::of(selection.1),
+                    selection.1,
                     dst,
                     black_box(&old),
                     black_box(&new),
@@ -293,7 +296,7 @@ fn stripes<S: Simd>(simd: S, selection: Selection, depth: u8) {
 #[ignore = "isolated kernel timing"]
 fn kernel_timing_film_grain() {
     let selection = policy_and_backend();
-    splot_core::with_simd!(selection.1.backend(), simd => {
+    splot_core::with_simd!(selection.1, simd => {
         for depth in [8, 10] {
             templates(simd, selection, depth);
             stripes(simd, selection, depth);

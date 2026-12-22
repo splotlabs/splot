@@ -15,12 +15,11 @@ use splot_tables::tables::quantizer::QUANTIZER_MATRIX;
 use crate::error::{len_err, param_err};
 use crate::intra_dc_math::round2_u32;
 use crate::sample_range::zero_padded_group;
-use crate::wide_kernels::KernelSelection;
 use crate::{BitDepth, Result};
 
 pub(crate) mod cctx;
 
-pub use cctx::{CCTX_MTX, dequantize_cctx_pair_with, dequantize_cctx_pair_with_kernels};
+pub use cctx::{CCTX_MTX, dequantize_cctx_pair_with};
 
 const MAX_DEQUANT_DIM: usize = 32;
 const QUANT_TABLE_BITS: u32 = 3;
@@ -120,22 +119,9 @@ pub fn dequantize_block_with(
     quant: &[i32],
     out: &mut [i32],
 ) -> Result<usize> {
-    dequantize_block_with_kernels(backend, KernelSelection::default(), params, quant, out)
-}
-
-/// AV2 § 7.14.4 dequantization using `backend` and `kernels`.
-#[inline]
-#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn dequantize_block_with_kernels(
-    backend: SimdBackend,
-    kernels: KernelSelection,
-    params: &DequantBlockParams,
-    quant: &[i32],
-    out: &mut [i32],
-) -> Result<usize> {
     let written = dequant_block_prefix(params, quant.len(), out.len())?;
     #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = kernels.avx512_v4()
+    if let Some(v4) = backend.avx512_v4()
         && quant.len() >= 32
         && let Some(qm) = &params.qm
         && let Some(weights) = qm.built_in_weights(quant.len())
@@ -143,8 +129,6 @@ pub fn dequantize_block_with_kernels(
         crate::avx512_v4::dequant_block(v4, params, weights, quant, &mut out[..written]);
         return Ok(written);
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
     splot_core::with_simd!(backend, simd => dequantize_groups(simd, params, quant, &mut out[..written]))?;
     Ok(written)
 }
@@ -673,12 +657,14 @@ mod tests {
 
     #[test]
     fn lane_groups_match_the_per_coefficient_reference() {
-        let selected = crate::kernel_backend::policy_and_backend().1.backend();
+        let selected = crate::kernel_backend::policy_and_backend()
+            .1
+            .without_avx512();
         let mut backends = vec![selected];
         if let Ok(sse2) = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Sse2)
-            && sse2.backend() != selected
+            && sse2 != selected
         {
-            backends.push(sse2.backend());
+            backends.push(sse2);
         }
         for backend in backends {
             let mut st = 0x2545_f491_4f6c_dd1du64;
@@ -750,30 +736,20 @@ mod tests {
                                     v
                                 });
                                 let mut act = vec![i32::MIN; samples];
-                                let got = dequantize_block_with_kernels(
-                                    backend,
-                                    KernelSelection::default(),
-                                    &prm,
-                                    &quant[..len],
-                                    &mut act,
-                                );
+                                let got =
+                                    dequantize_block_with(backend, &prm, &quant[..len], &mut act);
                                 match exp {
                                     Ok(ref ev) => {
                                         assert_eq!(got.unwrap(), rows);
                                         assert_eq!(&act[..rows], &ev[..]);
                                         assert!(act[rows..].iter().all(|&v| v == i32::MIN));
                                         #[cfg(target_arch = "x86_64")]
-                                        if crate::wide_kernels::test_support::native_avx512()
-                                            .is_some()
+                                        if let Some(wide) =
+                                            crate::wide_kernels::test_support::avx512_backend()
                                         {
-                                            let resolved = splot_core::simd::resolve_backend(
-                                                splot_core::simd::SimdPolicy::Avx512,
-                                            )
-                                            .expect("avx512 host");
                                             let mut act512 = vec![i32::MIN; samples];
-                                            let w512 = dequantize_block_with_kernels(
-                                                backend,
-                                                KernelSelection::of(resolved),
+                                            let w512 = dequantize_block_with(
+                                                wide,
                                                 &prm,
                                                 &quant[..len],
                                                 &mut act512,

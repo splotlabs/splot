@@ -31,21 +31,8 @@ pub(crate) fn reduce_add_u32x16(v: core::arch::x86_64::__m512i) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::KernelSelection;
-
-    fn test_kernels() -> Option<KernelSelection> {
-        let resolved =
-            splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).ok()?;
-        let ks = KernelSelection::of(resolved);
-        #[cfg(target_arch = "x86_64")]
-        if std::env::var_os("SPLOT_REQUIRE_AVX512").is_some() {
-            assert!(
-                ks.avx512_v4().is_some(),
-                "SPLOT_REQUIRE_AVX512 set without Avx512V4"
-            );
-        }
-        Some(ks)
-    }
+    use crate::wide_kernels::test_support::host_backends;
+    use splot_core::simd::SelectedBackend;
 
     fn hadamard8_scalar(
         src: &[u16],
@@ -93,10 +80,8 @@ mod tests {
 
     #[test]
     fn encode_v4_distortion_kernels_match_scalar() {
-        let Some(ks) = test_kernels() else {
-            return;
-        };
-        let expect_v4 = ks.has_avx512_v4();
+        let be = host_backends().last();
+        let expect_v4 = be.is_some_and(|be| be.kind() == SelectedBackend::Avx512);
         let mut seed = 0x51a7_c0de_1234_9999u64;
 
         for &(w, h) in &[(16, 4), (16, 7), (16, 16), (32, 8), (32, 32), (64, 16)] {
@@ -107,7 +92,7 @@ mod tests {
             let pred: Vec<u16> = (0..h * stride)
                 .map(|_| (crate::lcg_next(&mut seed) % 1024) as u16)
                 .collect();
-            let got_sad = distortion::sad_u16_v4(ks, &src, stride, &pred, stride, w, h);
+            let got_sad = distortion::sad_u16_v4(be, &src, stride, &pred, stride, w, h);
             assert_eq!(got_sad.is_some(), expect_v4, "sad {w}x{h}");
             if let Some(got_sad) = got_sad {
                 let mut exp = 0u32;
@@ -121,7 +106,7 @@ mod tests {
             if w >= 32 {
                 let mut res = vec![0i32; w * h];
                 let ran =
-                    distortion::residual_u16_v4(ks, &src, stride, &pred, stride, (w, h), &mut res);
+                    distortion::residual_u16_v4(be, &src, stride, &pred, stride, (w, h), &mut res);
                 assert_eq!(ran, expect_v4, "residual {w}x{h}");
                 if ran {
                     for y in 0..h {
@@ -135,7 +120,7 @@ mod tests {
                 }
                 if h.is_multiple_of(8) {
                     let got_satd =
-                        distortion::satd_8x8_block_v4(ks, &src, stride, &pred, stride, w, h);
+                        distortion::satd_8x8_block_v4(be, &src, stride, &pred, stride, w, h);
                     assert_eq!(got_satd.is_some(), expect_v4, "satd {w}x{h}");
                     if let Some(got_satd) = got_satd {
                         assert_eq!(
@@ -150,12 +135,12 @@ mod tests {
 
         let hi_src = vec![65535u16; 32 * 8];
         let hi_pred = vec![0u16; 32 * 8];
-        let got_hi_sad = distortion::sad_u16_v4(ks, &hi_src, 32, &hi_pred, 32, 32, 8);
+        let got_hi_sad = distortion::sad_u16_v4(be, &hi_src, 32, &hi_pred, 32, 32, 8);
         assert_eq!(got_hi_sad.is_some(), expect_v4);
         if let Some(sad) = got_hi_sad {
             assert_eq!(sad, 65535 * 32 * 8);
         }
-        assert!(distortion::satd_8x8_block_v4(ks, &hi_src, 32, &hi_pred, 32, 32, 8).is_none());
+        assert!(distortion::satd_8x8_block_v4(be, &hi_src, 32, &hi_pred, 32, 32, 8).is_none());
 
         for &(h, count) in &[(4usize, 16usize), (8, 23), (8, 32), (16, 47)] {
             let ss = 7;
@@ -167,7 +152,7 @@ mod tests {
                 .map(|_| (crate::lcg_next(&mut seed) % 1024) as u16)
                 .collect();
             let mut out = vec![0u32; count];
-            let ran = distortion::sad_row_candidates_v4(ks, &src, ss, &pred, ps, h, &mut out);
+            let ran = distortion::sad_row_candidates_v4(be, &src, ss, &pred, ps, h, &mut out);
             assert_eq!(ran, expect_v4, "sad_row_candidates {h}x{count}");
             if ran {
                 for k in 0..count {
@@ -185,10 +170,8 @@ mod tests {
 
     #[test]
     fn encode_v4_motion_kernels_match_scalar() {
-        let Some(ks) = test_kernels() else {
-            return;
-        };
-        let expect_v4 = ks.has_avx512_v4();
+        let be = host_backends().last();
+        let expect_v4 = be.is_some_and(|be| be.kind() == SelectedBackend::Avx512);
         let mut seed = 0x2468_ace0_1357_9bdfu64;
 
         for &(w, h) in &[(16usize, 4usize), (16, 16), (32, 16), (32, 32), (64, 16)] {
@@ -202,7 +185,7 @@ mod tests {
                 .collect();
             for &frac in &[(4u32, 0u32), (0, 4), (4, 4)] {
                 let mut dst = vec![0u16; w * h];
-                let ran = motion::fast_bilinear_predict_v4(ks, &pred, ps, &mut dst, (w, h), frac);
+                let ran = motion::fast_bilinear_predict_v4(be, &pred, ps, &mut dst, (w, h), frac);
                 assert_eq!(ran, expect_v4, "fb_predict {w}x{h} {frac:?}");
                 if ran {
                     for y in 0..h {
@@ -230,7 +213,7 @@ mod tests {
                 if w >= 32 {
                     for &step in &[1usize, 2] {
                         let got = motion::fast_bilinear_sad_v4(
-                            ks,
+                            be,
                             (&src, ss),
                             (&pred, ps),
                             (w, h),
@@ -278,7 +261,7 @@ mod tests {
                 .map(|_| crate::lcg_next(&mut seed) as u8)
                 .collect();
             let mut out = vec![[0u32; 4]; cols * rows];
-            let ran = motion::sad8x8_x4_v4(ks, &src, ss, &refs, rs, cols, &mut out);
+            let ran = motion::sad8x8_x4_v4(be, &src, ss, &refs, rs, cols, &mut out);
             assert_eq!(ran, expect_v4 && cols >= 4, "sad8x8_x4 {cols}x{rows}");
             if ran {
                 for y in 0..rows {
@@ -302,10 +285,8 @@ mod tests {
 
     #[test]
     fn encode_v4_misc_kernels_match_scalar() {
-        let Some(ks) = test_kernels() else {
-            return;
-        };
-        let expect_v4 = ks.has_avx512_v4();
+        let be = host_backends().last();
+        let expect_v4 = be.is_some_and(|be| be.kind() == SelectedBackend::Avx512);
         let mut seed = 0xfeed_face_cafe_0123u64;
 
         for &(out_h, ph) in &[(16usize, false), (32, false), (16, true), (32, true)] {
@@ -314,7 +295,7 @@ mod tests {
                 .map(|_| ((crate::lcg_next(&mut seed) % 4096) as i32) - 2048)
                 .collect();
             let mut out = vec![0i32; 32 * out_h];
-            let ran = misc::pair_sum_v4(ks, 64, (32, out_h), (true, ph), &residual, &mut out);
+            let ran = misc::pair_sum_v4(be, 64, (32, out_h), (true, ph), &residual, &mut out);
             assert_eq!(ran, expect_v4, "pair_sum h={out_h} ph={ph}");
             if ran {
                 for y in 0..out_h {
@@ -345,7 +326,7 @@ mod tests {
                 .collect();
             for &shift in &[0u32, 2, 4, 16] {
                 let mut dm = vec![0u8; len];
-                let ran_dm = misc::compound_diff_mask_v4(ks, &p0, &p1, shift, &mut dm);
+                let ran_dm = misc::compound_diff_mask_v4(be, &p0, &p1, shift, &mut dm);
                 assert_eq!(ran_dm, expect_v4, "diff_mask len={len} shift={shift}");
                 if ran_dm {
                     let eff = shift.saturating_add(4);
@@ -361,7 +342,7 @@ mod tests {
                 }
             }
             let mut pf = vec![0i32; len];
-            let ran_pf = misc::pair_features_v4(ks, &p0, &p1, &c, &mut pf);
+            let ran_pf = misc::pair_features_v4(be, &p0, &p1, &c, &mut pf);
             assert_eq!(ran_pf, expect_v4, "pair_features len={len}");
             if ran_pf {
                 for i in 0..len {
@@ -381,7 +362,7 @@ mod tests {
                 .map(|_| (crate::lcg_next(&mut seed) % 1024) as u16)
                 .collect();
             let mut df = vec![0i32; len];
-            let ran_df = misc::differences_v4(ks, &a, &b, &mut df);
+            let ran_df = misc::differences_v4(be, &a, &b, &mut df);
             assert_eq!(ran_df, expect_v4, "differences len={len}");
             if ran_df {
                 for i in 0..len {
@@ -404,7 +385,7 @@ mod tests {
                     }
                 }
                 let mut out = vec![0u8; len];
-                let ran = misc::colours_nearest_sorted_v4(ks, &samples, &mids, &mut out);
+                let ran = misc::colours_nearest_sorted_v4(be, &samples, &mids, &mut out);
                 assert_eq!(ran, expect_v4, "colours len={len} mc={mc}");
                 if ran {
                     for i in 0..len {

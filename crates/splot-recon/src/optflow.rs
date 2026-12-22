@@ -9,7 +9,6 @@ use splot_core::simd::SimdBackend;
 use crate::error::{len_err, ovf, param_err, zero_dim};
 #[cfg(test)]
 use crate::math::round2_signed_i32;
-use crate::wide_kernels::KernelSelection;
 use crate::{BitDepth, ReconSample, Result};
 
 #[cfg(target_arch = "x86_64")]
@@ -86,11 +85,10 @@ fn prepare_optflow_deltas<P: ReconSample>(
     }))
 }
 
-/// Derives AV2 § 7.13.3.9 optical-flow deltas for each `unit_size` square using `backend` and `kernels`.
+/// Derives AV2 § 7.13.3.9 optical-flow deltas for each `unit_size` square using `backend`.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn derive_optflow_mv_deltas_into_with<'a, P: ReconSample>(
     backend: SimdBackend,
-    kernels: KernelSelection,
     preds: [&[P]; 2],
     starts: [usize; 2],
     stride: usize,
@@ -112,7 +110,7 @@ pub fn derive_optflow_mv_deltas_into_with<'a, P: ReconSample>(
         return Ok(&scratch.deltas);
     };
     let block = (preds, starts, stride, [width, height], unit_size);
-    splot_core::with_simd!(backend, simd => block_deltas(simd, kernels, block, weights, &mut scratch.deltas));
+    splot_core::with_simd!(backend, simd => block_deltas(simd, backend, block, weights, &mut scratch.deltas));
     Ok(&scratch.deltas)
 }
 
@@ -131,40 +129,40 @@ type Tile<'a, P> = ([&'a [P]; 2], [usize; 2], usize);
 #[inline(never)]
 fn block_deltas_v4<S: Simd, P: ReconSample>(
     simd: S,
-    kernels: KernelSelection,
+    backend: SimdBackend,
     block: Block<'_, P>,
     weights: Weights,
     deltas: &mut [[[i32; 2]; 2]],
 ) {
-    block_deltas_impl::<S, P, true>(simd, kernels, block, weights, deltas);
+    block_deltas_impl::<S, P, true>(simd, backend, block, weights, deltas);
 }
 
 #[inline]
 fn block_deltas<S: Simd, P: ReconSample>(
     simd: S,
-    kernels: KernelSelection,
+    backend: SimdBackend,
     block: Block<'_, P>,
     weights: Weights,
     deltas: &mut [[[i32; 2]; 2]],
 ) {
     #[cfg(target_arch = "x86_64")]
-    if kernels.has_avx512_v4() {
-        block_deltas_v4(simd, kernels, block, weights, deltas);
+    if backend.avx512_v4().is_some() {
+        block_deltas_v4(simd, backend, block, weights, deltas);
         return;
     }
-    block_deltas_impl::<S, P, false>(simd, kernels, block, weights, deltas);
+    block_deltas_impl::<S, P, false>(simd, backend, block, weights, deltas);
 }
 
 #[inline]
 fn block_deltas_impl<S: Simd, P: ReconSample, const USE_V4: bool>(
     simd: S,
-    kernels: KernelSelection,
+    backend: SimdBackend,
     (preds, starts, stride, [width, height], unit_size): Block<'_, P>,
     weights: Weights,
     deltas: &mut [[[i32; 2]; 2]],
 ) {
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
+    let _ = backend;
     splot_core::in_scope!(simd, {
         let shift = unit_size.trailing_zeros();
         let columns = width >> shift;
@@ -177,7 +175,7 @@ fn block_deltas_impl<S: Simd, P: ReconSample, const USE_V4: bool>(
                 let size = [width - x, height - y].map(|size| size.min(GRADIENT_UNIT));
                 #[cfg(target_arch = "x86_64")]
                 let sums = if USE_V4
-                    && let Some(v4) = kernels.avx512_v4()
+                    && let Some(v4) = backend.avx512_v4()
                     && (size == [16, 16] || size == [16, 8] || size == [8, 8])
                 {
                     if let (Some(p0), Some(p1)) = (P::u8_slice(preds[0]), P::u8_slice(preds[1])) {
@@ -415,33 +413,6 @@ fn row_pair<S: Simd, P: ReconSample>(simd: S, [first, second]: [&[P; 8]; 2]) -> 
 #[inline(always)]
 pub fn optflow_unit_8x8_with<P: ReconSample>(
     backend: SimdBackend,
-    units: [(&[P], usize); 2],
-    bit_depth: BitDepth,
-    distances: [i32; 2],
-    sad_threshold: Option<u32>,
-    lane: (&mut OptflowSums, usize),
-) -> bool {
-    optflow_unit_8x8_with_kernels(
-        backend,
-        KernelSelection::default(),
-        units,
-        bit_depth,
-        distances,
-        sad_threshold,
-        lane,
-    )
-}
-
-/// Writes the § 7.13.3.9 sums of an 8x8 unit using `backend` and `kernels`.
-#[doc(hidden)]
-#[expect(
-    clippy::inline_always,
-    reason = "a constant stride needs no row checks"
-)]
-#[inline(always)]
-pub fn optflow_unit_8x8_with_kernels<P: ReconSample>(
-    backend: SimdBackend,
-    kernels: KernelSelection,
     [first, second]: [(&[P], usize); 2],
     bit_depth: BitDepth,
     distances: [i32; 2],
@@ -450,7 +421,7 @@ pub fn optflow_unit_8x8_with_kernels<P: ReconSample>(
 ) -> bool {
     let threshold = sad_threshold.unwrap_or(0);
     #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = kernels.avx512_v4()
+    if let Some(v4) = backend.avx512_v4()
         && let (Some(a), Some(b)) = (P::u16_slice(first.0), P::u16_slice(second.0))
     {
         return crate::avx512_v4::optflow_unit_8x8_u16(
@@ -464,8 +435,6 @@ pub fn optflow_unit_8x8_with_kernels<P: ReconSample>(
             lane.1,
         );
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
     splot_core::with_simd!(backend, simd => {
         let (Some(first), Some(second)) = (unit_rows(simd, first), unit_rows(simd, second)) else {
             return false;
@@ -905,7 +874,6 @@ mod tests {
         let mut sc = OptflowScratch::default();
         derive_optflow_mv_deltas_into_with(
             crate::test_backend(),
-            KernelSelection::default(),
             [p0, p1],
             [0; 2],
             8,
@@ -970,7 +938,7 @@ mod tests {
             4 => rnd(1, i) % (max + 1),
             _ => rnd(7, i) % (max + 64),
         };
-        let selections: Vec<_> = crate::wide_kernels::test_support::kernel_selections().collect();
+        let backends: Vec<_> = crate::wide_kernels::test_support::host_backends().collect();
         let mut sc = OptflowScratch::default();
         for bd in [BitDepth::Eight, BitDepth::Ten] {
             let max = bd.max_sample();
@@ -995,9 +963,9 @@ mod tests {
                             let want =
                                 oracle::spec_deltas([&ws[0], &ws[1]], starts, st, sz, n, bd, dist);
                             let ps = [&ws[0][..], &ws[1][..]];
-                            for &kernels in &selections {
+                            for &b in &backends {
                                 let got = derive_optflow_mv_deltas_into_with(
-                                    b, kernels, ps, starts, st, sz, n, bd, dist, &mut sc,
+                                    b, ps, starts, st, sz, n, bd, dist, &mut sc,
                                 );
                                 assert_eq!(got.unwrap(), &want[..]);
                                 if bd == BitDepth::Eight {
@@ -1006,7 +974,7 @@ mod tests {
                                     });
                                     let ps = [&bs[0][..], &bs[1][..]];
                                     let got = derive_optflow_mv_deltas_into_with(
-                                        b, kernels, ps, starts, st, sz, n, bd, dist, &mut sc,
+                                        b, ps, starts, st, sz, n, bd, dist, &mut sc,
                                     );
                                     assert_eq!(got.unwrap(), &want[..]);
                                 }
@@ -1031,21 +999,17 @@ mod tests {
                     let delta = derive8(&a, &bb, bd, dist);
                     for thr in [None, Some(sad >> sh), Some((sad >> sh) + 1)] {
                         let want = thr.is_none_or(|t| (sad >> sh) >= t).then_some(delta);
-                        for &kernels in &selections {
+                        for &b in &backends {
                             let mut sums = [[7; 8]; 5];
                             let lane = (&mut sums, 3);
                             let solve = if bd == BitDepth::Eight {
                                 let bytes = [&a, &bb]
                                     .map(|p| p.iter().map(|&v| v as u8).collect::<Vec<_>>());
                                 let units = bytes.each_ref().map(|p| (&p[..], 8));
-                                optflow_unit_8x8_with_kernels(
-                                    b, kernels, units, bd, dist, thr, lane,
-                                )
+                                optflow_unit_8x8_with(b, units, bd, dist, thr, lane)
                             } else {
                                 let units = [(&a[..], 8), (&bb[..], 8)];
-                                optflow_unit_8x8_with_kernels(
-                                    b, kernels, units, bd, dist, thr, lane,
-                                )
+                                optflow_unit_8x8_with(b, units, bd, dist, thr, lane)
                             };
                             let solved = solve_optflow_units_with(b, &sums, dist);
                             assert_eq!(solve.then(|| optflow_unit_delta(&solved, 3)), want);
@@ -1090,7 +1054,6 @@ mod tests {
         ] {
             let res = derive_optflow_mv_deltas_into_with(
                 b,
-                KernelSelection::default(),
                 [p0, &p[..]],
                 [0; 2],
                 st,

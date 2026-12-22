@@ -31,7 +31,10 @@ const CLIP: (i32, u16) = (WEIGHT as i32, MAX);
 #[ignore = "isolated kernel timing"]
 fn kernel_timing_word_interpolation() {
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let (backend, isa) = (resolved.backend(), resolved.backend().kind().as_str());
+    let (backend, isa) = (
+        resolved.without_avx512(),
+        resolved.without_avx512().kind().as_str(),
+    );
     let mut seed = SEED;
     let input: [u16; SIDE * SIDE] = std::array::from_fn(|i| {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -98,7 +101,7 @@ fn kernel_timing_word_interpolation() {
         );
     }
     #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = resolved.avx512_v4_token() {
+    if let Some(v4) = resolved.avx512_v4() {
         let v4fix = Fixture {
             source: KernelSource::NativeSimd("avx512"),
             ..fix

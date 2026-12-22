@@ -636,8 +636,7 @@ impl TemporalMvContext {
             self.field.cell(y8, x8)
         };
         pub(crate) fn prepare_tip(&mut self, backend: splot_core::simd::SimdBackend, refs: TipReferencePair, step: usize, unit: usize, fill_holes: bool) -> crate::Result<()> => {
-            let kernels = crate::support::decode_buffers::DecodeBuffers::kernels_of(self.buffers.as_ref());
-            prepare_tip_field(backend, kernels, &mut self.field, refs, step.clamp(1, 2), unit, fill_holes)?;
+            prepare_tip_field(backend, &mut self.field, refs, step.clamp(1, 2), unit, fill_holes)?;
             self.tip = Some(tip_projection(refs));
             Ok(())
         };

@@ -308,7 +308,7 @@ fn kernel_timing_output_words() {
                 } else {
                     "little-endian"
                 },
-                host.backend().kind().as_str()
+                host.without_avx512().kind().as_str()
             );
             let fixture = Fixture {
                 workload_id: &label,
@@ -319,7 +319,7 @@ fn kernel_timing_output_words() {
                 requested_policy: policy.as_str(),
                 resolved_backend: host.name(),
                 implementation: &implementation,
-                source: KernelSource::generic(host.backend().kind().as_str()),
+                source: KernelSource::generic(host.without_avx512().kind().as_str()),
                 production_dispatch: false,
             };
             let check = |got: &[u8], ()| {
@@ -339,7 +339,7 @@ fn kernel_timing_output_words() {
                 }
                 assert_eq!(got, expected);
             };
-            splot_core::with_simd!(host.backend(), simd => checked_case(
+            splot_core::with_simd!(host, simd => checked_case(
                 &label, &fixture, out.as_mut_slice(),
                 |output| {
                     for (src, dst) in source.chunks_exact(stride).zip(output.chunks_exact_mut(pitch)) {

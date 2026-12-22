@@ -117,10 +117,10 @@ impl<F: FnOnce() -> u64> Workload<F> {
         let resolved_backend = if implementation.boundary == Boundary::Production
             && !matches!(implementation.source, KernelSource::Reference)
         {
-            if crate::kernel_selection().has_avx512_v4() {
+            if crate::test_simd_backend().kind() == splot_core::simd::SelectedBackend::Avx512 {
                 resolved.name()
             } else {
-                resolved.backend().kind().as_str()
+                resolved.without_avx512().name()
             }
         } else {
             implementation.backend

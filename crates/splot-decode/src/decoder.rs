@@ -86,7 +86,7 @@ pub_structs! {
     #[derive(Debug)]
     pub struct Picture {
         samples: Option<PipelineDecodedFrame>, pending_grain: Option<ActiveFilmGrain>,
-        meta: PictureMeta, backend: SimdBackend, kernels: splot_recon::KernelSelection,
+        meta: PictureMeta, backend: SimdBackend,
     }
     #[derive(Clone, Debug)]
     struct PictureMeta {
@@ -208,7 +208,7 @@ pub enum PictureSamples<'a> {
 }
 impl Picture {
     def_fns! {
-        fn new(frame: &PipelineFrame, samples: PipelineDecodedFrame, backend: SimdBackend, kernels: splot_recon::KernelSelection, pool: &Arc<PlanePool>, options: &DecodeOptions) -> Self => {
+        fn new(frame: &PipelineFrame, samples: PipelineDecodedFrame, backend: SimdBackend, pool: &Arc<PlanePool>, options: &DecodeOptions) -> Self => {
             let grain = frame.output_grain(options);
             let md = &frame.output_effects.metadata;
             let meta = PictureMeta {
@@ -221,17 +221,17 @@ impl Picture {
                 extended_layer_id: frame.extended_layer_id, embedded_layer_id: frame.embedded_layer_id,
                 temporal_layer_id: frame.temporal_layer_id,
             };
-            Self { samples: Some(samples), pending_grain: grain.is_none().then(|| frame.display_grain.clone()).flatten(), meta, backend, kernels }
+            Self { samples: Some(samples), pending_grain: grain.is_none().then(|| frame.display_grain.clone()).flatten(), meta, backend }
         };
         /// This picture with the film grain of AV2 § 7.21.7 applied.
         ///
         /// # Errors
         /// Returns [`DecodeError::Reconstruction`] when synthesis fails.
         pub fn apply_film_grain(&self) -> Result<Self> => {
-            let samples = self.samples.as_ref().map(|s| s.apply_grain(self.backend, self.kernels, self.pending_grain.as_ref(), &self.meta.pool, None)).transpose()?;
+            let samples = self.samples.as_ref().map(|s| s.apply_grain(self.backend, self.pending_grain.as_ref(), &self.meta.pool, None)).transpose()?;
             let mut meta = self.meta.clone();
             if let Some(s) = &samples { meta.info = s.info(); }
-            Ok(Self { samples, pending_grain: None, meta, backend: self.backend, kernels: self.kernels })
+            Ok(Self { samples, pending_grain: None, meta, backend: self.backend })
         };
     }
     pub_getters! {
@@ -307,7 +307,7 @@ def_fns! {
             let result = crate::pipeline::emit_frames(
                 &mut units, options, session, crate::pipeline::OutputProgress::Independent, |_| Ok(()),
                 |frame, samples, display| {
-                    shared.push_picture(Picture::new(frame, samples, session.backend().backend(), splot_recon::KernelSelection::of(session.backend()), &display.pool, options));
+                    shared.push_picture(Picture::new(frame, samples, session.backend(), &display.pool, options));
                     Ok(())
                 },
             );

@@ -399,7 +399,7 @@ fn sad_rows<S: Simd>(
 ) -> u32 {
     let (width, height) = (dims.width(), dims.height());
     if let Some(sum) = splot_recon::encode_v4::distortion::sad_u16_v4(
-        crate::kernel_selection(),
+        crate::simd_backend(),
         src,
         src_stride,
         pred,
@@ -532,7 +532,7 @@ pub(super) fn sad_row_simd(
 ) {
     if dims.width() == 4
         && splot_recon::encode_v4::distortion::sad_row_candidates_v4(
-            crate::kernel_selection(),
+            crate::simd_backend(),
             src,
             src_stride,
             pred,
@@ -870,7 +870,7 @@ pub(super) fn residual_simd(
     out: &mut [i32],
 ) {
     if splot_recon::encode_v4::distortion::residual_u16_v4(
-        crate::kernel_selection(),
+        crate::simd_backend(),
         src,
         src_stride,
         pred,
@@ -1081,7 +1081,7 @@ pub(super) fn satd_simd(
 ) -> u64 {
     if satd_tile(dims) == 8
         && let Some(sum) = splot_recon::encode_v4::distortion::satd_8x8_block_v4(
-            crate::kernel_selection(),
+            crate::simd_backend(),
             src,
             src_stride,
             pred,

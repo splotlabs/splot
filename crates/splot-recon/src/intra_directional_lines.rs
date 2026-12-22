@@ -15,7 +15,6 @@ use super::{
     for_each_middle_left_run,
 };
 use crate::intra_dc_math::IntraLaneSample;
-use crate::wide_kernels::KernelSelection;
 use crate::{IntraRectBlockSize, ReconError, Result};
 
 #[cfg(target_arch = "x86_64")]
@@ -118,7 +117,7 @@ pub(super) trait LineSample: IntraLaneSample + Default {
     fn filter<S: Simd>(
         simd: S,
         #[cfg(target_arch = "x86_64")] avx2: Option<fearless_simd::Avx2>,
-        kernels: KernelSelection,
+        backend: SimdBackend,
         window: &[Self],
         filter: LineFilter,
         taps: [i8; 4],
@@ -128,7 +127,7 @@ pub(super) trait LineSample: IntraLaneSample + Default {
 
     fn try_block_lines(
         #[cfg(target_arch = "x86_64")] avx2: Option<fearless_simd::Avx2>,
-        kernels: KernelSelection,
+        backend: SimdBackend,
         edge: &PaddedEdge<Self>,
         request: (LineFilter, usize, usize),
         len: usize,
@@ -148,7 +147,7 @@ pub(super) trait LineSample: IntraLaneSample + Default {
 
     fn transpose<S: Simd>(
         simd: S,
-        kernels: KernelSelection,
+        backend: SimdBackend,
         width: usize,
         height: usize,
         columns: &[Self],
@@ -172,7 +171,7 @@ impl LineSample for u8 {
     fn filter<S: Simd>(
         simd: S,
         #[cfg(target_arch = "x86_64")] avx2: Option<fearless_simd::Avx2>,
-        kernels: KernelSelection,
+        backend: SimdBackend,
         window: &[u8],
         _filter: LineFilter,
         taps: [i8; 4],
@@ -180,14 +179,14 @@ impl LineSample for u8 {
         out: &mut [u8],
     ) {
         #[cfg(target_arch = "x86_64")]
-        if let Some(v4) = kernels.avx512_v4()
+        if let Some(v4) = backend.avx512_v4()
             && out.len() >= 33
         {
             crate::avx512_v4::directional_full_line_u8(v4, window, taps, out);
             return;
         }
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = kernels;
+        let _ = backend;
         #[cfg(target_arch = "x86_64")]
         if let Some(token) = avx2 {
             filter_u8_avx2(token, window, taps, out);
@@ -199,7 +198,7 @@ impl LineSample for u8 {
     #[inline]
     fn try_block_lines(
         #[cfg(target_arch = "x86_64")] avx2: Option<fearless_simd::Avx2>,
-        kernels: KernelSelection,
+        backend: SimdBackend,
         edge: &PaddedEdge<u8>,
         (filter, step, mrl): (LineFilter, usize, usize),
         len: usize,
@@ -208,7 +207,7 @@ impl LineSample for u8 {
         stride: usize,
     ) -> bool {
         #[cfg(target_arch = "x86_64")]
-        if let Some(v4) = kernels.avx512_v4()
+        if let Some(v4) = backend.avx512_v4()
             && (len == 64 || (len == 32 && count >= 2 && count.is_multiple_of(2)))
             && (count == 0 || (count - 1) * stride + len <= out.len())
             && edge.end + len + OVER_READ <= PADDED_LEN
@@ -247,7 +246,7 @@ impl LineSample for u8 {
             );
             return true;
         }
-        let _ = (kernels, edge, filter, step, mrl, len, count, out, stride);
+        let _ = (backend, edge, filter, step, mrl, len, count, out, stride);
         false
     }
 
@@ -259,7 +258,7 @@ impl LineSample for u8 {
     #[inline]
     fn transpose<S: Simd>(
         simd: S,
-        kernels: KernelSelection,
+        backend: SimdBackend,
         width: usize,
         height: usize,
         columns: &[u8],
@@ -267,7 +266,7 @@ impl LineSample for u8 {
         stride: usize,
     ) {
         #[cfg(target_arch = "x86_64")]
-        if let Some(v4) = kernels.avx512_v4()
+        if let Some(v4) = backend.avx512_v4()
             && width >= 16
             && height >= 16
             && width * height >= 512
@@ -278,7 +277,7 @@ impl LineSample for u8 {
             return;
         }
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = kernels;
+        let _ = backend;
         #[cfg(target_arch = "x86_64")]
         if width >= 8
             && height >= 16
@@ -308,7 +307,7 @@ impl LineSample for u16 {
     fn filter<S: Simd>(
         simd: S,
         #[cfg(target_arch = "x86_64")] _avx2: Option<fearless_simd::Avx2>,
-        _kernels: KernelSelection,
+        _backend: SimdBackend,
         window: &[u16],
         filter: LineFilter,
         taps: [i8; 4],
@@ -326,7 +325,7 @@ impl LineSample for u16 {
     #[inline]
     fn try_block_lines(
         #[cfg(target_arch = "x86_64")] _avx2: Option<fearless_simd::Avx2>,
-        _kernels: KernelSelection,
+        _backend: SimdBackend,
         _edge: &PaddedEdge<u16>,
         _request: (LineFilter, usize, usize),
         _len: usize,
@@ -345,7 +344,7 @@ impl LineSample for u16 {
     #[inline]
     fn transpose<S: Simd>(
         simd: S,
-        kernels: KernelSelection,
+        backend: SimdBackend,
         width: usize,
         height: usize,
         columns: &[u16],
@@ -353,7 +352,7 @@ impl LineSample for u16 {
         stride: usize,
     ) {
         #[cfg(target_arch = "x86_64")]
-        if let Some(v4) = kernels.avx512_v4()
+        if let Some(v4) = backend.avx512_v4()
             && width >= 16
             && height >= 16
             && width * height >= 512
@@ -364,7 +363,7 @@ impl LineSample for u16 {
             return;
         }
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = kernels;
+        let _ = backend;
         #[cfg(target_arch = "x86_64")]
         if width >= 8
             && height >= 16
@@ -410,7 +409,7 @@ impl<P: LineSample> PaddedEdge<P> {
         &self,
         simd: S,
         #[cfg(target_arch = "x86_64")] avx2: Option<fearless_simd::Avx2>,
-        kernels: KernelSelection,
+        backend: SimdBackend,
         filter: LineFilter,
         first: usize,
         shift: u16,
@@ -433,7 +432,7 @@ impl<P: LineSample> PaddedEdge<P> {
             simd,
             #[cfg(target_arch = "x86_64")]
             avx2,
-            kernels,
+            backend,
             window,
             filter,
             taps,
@@ -1286,7 +1285,7 @@ fn middle_small<P: LineSample, const W: usize, const H: usize>(
         if left_columns > 0 {
             P::transpose(
                 simd,
-                KernelSelection::default(),
+                backend.without_avx512(),
                 W,
                 H,
                 &columns,
@@ -1328,7 +1327,7 @@ fn middle_small<P: LineSample, const W: usize, const H: usize>(
 fn block_lines<S: Simd, P: LineSample, const L: usize>(
     simd: S,
     #[cfg(target_arch = "x86_64")] avx2: Option<fearless_simd::Avx2>,
-    kernels: KernelSelection,
+    backend: SimdBackend,
     edge: &PaddedEdge<P>,
     (filter, step, mrl): (LineFilter, usize, usize),
     count: usize,
@@ -1339,7 +1338,7 @@ fn block_lines<S: Simd, P: LineSample, const L: usize>(
         && P::try_block_lines(
             #[cfg(target_arch = "x86_64")]
             avx2,
-            kernels,
+            backend,
             edge,
             (filter, step, mrl),
             L,
@@ -1350,10 +1349,10 @@ fn block_lines<S: Simd, P: LineSample, const L: usize>(
     {
         return Ok(());
     }
-    let line_kernels = if L >= 33 {
-        kernels
+    let line_backend = if L >= 33 {
+        backend
     } else {
-        KernelSelection::default()
+        backend.without_avx512()
     };
     let lead = usize::from(filter == LineFilter::Idif);
     let mut idx = mrl * step;
@@ -1368,7 +1367,7 @@ fn block_lines<S: Simd, P: LineSample, const L: usize>(
             simd,
             #[cfg(target_arch = "x86_64")]
             avx2,
-            line_kernels,
+            line_backend,
             filter,
             ((idx >> 6) + lead).min(edge.end),
             ((idx >> 1) & 31) as u16,
@@ -1380,7 +1379,6 @@ fn block_lines<S: Simd, P: LineSample, const L: usize>(
 
 pub(super) fn write_one_sided<P: LineSample>(
     backend: SimdBackend,
-    kernels: KernelSelection,
     size: IntraRectBlockSize,
     branch: DirectionalAngleBranch,
     filter: LineFilter,
@@ -1403,7 +1401,7 @@ pub(super) fn write_one_sided<P: LineSample>(
                         simd,
                         #[cfg(target_arch = "x86_64")]
                         avx2,
-                        kernels,
+                        backend,
                         edge,
                         request,
                         count,
@@ -1425,7 +1423,7 @@ pub(super) fn write_one_sided<P: LineSample>(
         }
         with_columns(width * height, |columns| {
             lines((height, width), columns, height)?;
-            P::transpose(simd, kernels, width, height, columns, output, stride);
+            P::transpose(simd, backend, width, height, columns, output, stride);
             Ok(())
         })
     })
@@ -1583,7 +1581,6 @@ fn middle_line(idx: i32, front: i32) -> Result<(usize, u16)> {
 
 pub(super) fn write_middle<P: LineSample>(
     backend: SimdBackend,
-    kernels: KernelSelection,
     size: IntraRectBlockSize,
     angle: IntraMiddleDirectionalAngle,
     filter: LineFilter,
@@ -1598,17 +1595,17 @@ pub(super) fn write_middle<P: LineSample>(
     #[cfg(target_arch = "x86_64")]
     let avx2 = backend.avx2_token();
     splot_core::with_simd!(backend, simd => {
-        let line_kernels = if width > 32 || height > 32 {
-            kernels
+        let line_backend = if width > 32 || height > 32 {
+            backend
         } else {
-            KernelSelection::default()
+            backend.without_avx512()
         };
         let run = |edge: &PaddedEdge<P>, (first, shift): (usize, u16), out: &mut [P]| {
             edge.line(
                 simd,
                 #[cfg(target_arch = "x86_64")]
                 avx2,
-                line_kernels,
+                line_backend,
                 filter,
                 first,
                 shift,
@@ -1646,7 +1643,7 @@ pub(super) fn write_middle<P: LineSample>(
             let tile_width = if width >= 8 { 8 } else { 4 };
             P::transpose(
                 simd,
-                kernels,
+                backend,
                 left_columns.next_multiple_of(tile_width).min(width),
                 height,
                 columns,

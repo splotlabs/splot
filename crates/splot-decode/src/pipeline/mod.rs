@@ -296,11 +296,10 @@ pub(crate) fn decode_key_frame(
 }
 
 def_fns! {
-    pub(crate) fn row_scheduler(threads: NonZeroUsize, backend: splot_core::simd::ResolvedBackend) -> Result<Option<Arc<DecoderRowScheduler>>> => {
+    pub(crate) fn row_scheduler(threads: NonZeroUsize, backend: splot_core::simd::SimdBackend) -> Result<Option<Arc<DecoderRowScheduler>>> => {
         if threads.get() <= 1 { return Ok(None); }
-        let be = backend.backend();
         Ok(Some(Arc::new(DecoderRowScheduler::new_with(threads, move |wl| {
-            wl.run(|work, claim, worker| splot_core::in_scope!(be, work.run_with_backend(be, claim, worker)));
+            wl.run(|work, claim, worker| splot_core::in_scope!(backend, work.run_with_backend(backend, claim, worker)));
         })?)))
     };
     fn share_sequence(cached: &mut Option<Arc<SequenceHeader>>, seq: &SequenceHeader) -> Arc<SequenceHeader> =>
@@ -710,7 +709,7 @@ impl RunCtx<'_, '_> {
             layer.scheduler.prepare_for_frame(kind, first_in_tu, self.newly);
             if self.charge_batch()? { return Ok(true); }
             self.xlayers.active_mut(xlayer)?.reference.prepare_for_frame(kind, first_in_tu);
-            let (fidx, rows, backend) = (self.frames.len(), self.session.rows(), self.session.backend().backend());
+            let (fidx, rows, backend) = (self.frames.len(), self.session.rows(), self.session.backend());
             let (slot, core, products, motion) = with_sample_bit_depth!(bd, T, {
                 let layer = self.xlayers.active_mut(xlayer)?;
                 let mut state = layer.reference.state::<T>(self.frames)?;
@@ -874,7 +873,7 @@ impl RunCtx<'_, '_> {
             let frame = {
                 let layer = self.xlayers.active_mut(xlayer)?;
                 decode_key_frame_with_effects(
-                    self.session.rows(), self.session.backend().backend(), self.pools, self.ring, self.frames,
+                    self.session.rows(), self.session.backend(), self.pools, self.ring, self.frames,
                     Some((&input.bytes, &mut layer.shared_sequence)), fidx, input.bytes.view(), self.options, cand, env,
                     core.clone(), &layer.sequence, frame_rate, grain, user_qm, effects, input.props,
                     PictureProvenance::direct(display, seq_loc),

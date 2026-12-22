@@ -301,7 +301,7 @@ def_fns! {
     pub(crate) fn with_palette_prediction[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, scratch: &mut GeneralIntraReconScratch<T>, palette: LumaPalette, map: &[u8], write: impl FnOnce(&mut CurrentFrameWorkspace<T>, &mut ResidualWorkspace, &[T]) -> Res) -> Res => {
         let GeneralIntraReconScratch { intra_prediction, residual, .. } = scratch;
         let pred = resize_intra_scratch(intra_prediction, PlaneId::Y, map.len())?;
-        let max_idx = sr::predict_intra_palette_into_with(be, ws.kernels(), &palette.colors(), map, pred)?;
+        let max_idx = sr::predict_intra_palette_into_with(be, &palette.colors(), map, pred)?;
         let idx = usize::from(max_idx);
         if idx >= palette.size() { return Err(GeneralIntraResidualError::PaletteColorIndex { color_index: idx, palette_size: palette.size() }); }
         write(ws, residual, pred)
@@ -313,18 +313,17 @@ def_fns! {
         let (available_left_samples, available_above_samples) = av.available_sample_limits();
         let req = SmoothIntraPredictionRequest { plane_id: tg.plane_id, x: tg.x, y: tg.y, block_size: tg.size, mode, available_left_samples, available_above_samples, num4_above_right, num4_below_left, bit_depth: tg.bit_depth };
         let edges = smooth_prediction_edges(ws, req)?;
-        let kernels = ws.kernels();
-        predict_intra_block(be, ws, scratch, block, tg, |out, stride| predict_smooth_from_edges(be, kernels, req, &edges, out, stride))
+        predict_intra_block(be, ws, scratch, block, tg, |out, stride| predict_smooth_from_edges(be, req, &edges, out, stride))
     };
 
     pub(crate) fn predict_intra_smooth_over_available_edges_into[T: ReconSample](be: SimdBackend, ws: &CurrentFrameWorkspace<T>, req: SmoothIntraPredictionRequest, pred: &mut [T]) -> Res => {
         let edges = smooth_prediction_edges(ws, req)?;
-        predict_smooth_from_edges(be, ws.kernels(), req, &edges, pred, req.block_size.width())
+        predict_smooth_from_edges(be, req, &edges, pred, req.block_size.width())
     };
 
-    fn predict_smooth_from_edges[T: ReconSample](be: SimdBackend, kernels: sr::KernelSelection, req: SmoothIntraPredictionRequest, [left_edge, above_edge]: &[[T; SMOOTH_EDGE_CAPACITY]; 2], out: &mut [T], stride: usize) -> Res => {
+    fn predict_smooth_from_edges[T: ReconSample](be: SimdBackend, req: SmoothIntraPredictionRequest, [left_edge, above_edge]: &[[T; SMOOTH_EDGE_CAPACITY]; 2], out: &mut [T], stride: usize) -> Res => {
         let sz = req.block_size;
-        sr::predict_intra_smooth_rect_into_with(be, kernels, req.bit_depth, sz, req.mode, IntraSmoothEdges::new(&left_edge[..=sz.height()], &above_edge[..=sz.width()]), out, stride)?;
+        sr::predict_intra_smooth_rect_into_with(be, req.bit_depth, sz, req.mode, IntraSmoothEdges::new(&left_edge[..=sz.height()], &above_edge[..=sz.width()]), out, stride)?;
         Ok(())
     };
 
@@ -430,8 +429,7 @@ def_fns! {
             (Some(edge), None) | (None, Some(edge)) => edge.first().copied().unwrap_or_else(|| noneighbour_corner(tg.bit_depth)),
             (None, None) => noneighbour_corner(tg.bit_depth),
         };
-        let kernels = ws.kernels();
-        predict_intra_block(be, ws, scratch, block, tg, |out, stride| sr::predict_intra_paeth_rect_into_with(be, kernels, tg.bit_depth, tg.size, IntraPaethEdges::new(left, above, top_left), out, stride).map_err(Into::into))
+        predict_intra_block(be, ws, scratch, block, tg, |out, stride| sr::predict_intra_paeth_rect_into_with(be, tg.bit_depth, tg.size, IntraPaethEdges::new(left, above, top_left), out, stride).map_err(Into::into))
     };
 }
 

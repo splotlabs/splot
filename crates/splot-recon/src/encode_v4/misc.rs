@@ -4,12 +4,12 @@
 //! Pure-L1 `x86-64-v4` AVX-512 encoder row/block kernels (`zmul = 0`):
 //! `pair_sum`, Wiener `pair_features`/`differences`, `compound_diff_mask`, and sorted palette.
 
-use crate::KernelSelection;
+use splot_core::simd::SimdBackend;
 
 /// Reduces 64-wide residual blocks by pairwise summing (`zmul = 0`, `pair_width`, `out_w == 32`).
 #[inline]
 pub fn pair_sum_v4(
-    kernels: KernelSelection,
+    backend: Option<SimdBackend>,
     stride: usize,
     dims: (usize, usize),
     pairs: (bool, bool),
@@ -24,7 +24,7 @@ pub fn pair_sum_v4(
         && stride == 64
         && out_h > 0
         && out.len() >= out_w * out_h
-        && let Some(v4) = kernels.avx512_v4()
+        && let Some(v4) = backend.and_then(SimdBackend::avx512_v4)
     {
         return crate::avx512_v4::encode_pair_sum(
             v4,
@@ -39,7 +39,7 @@ pub fn pair_sum_v4(
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = (
-        kernels,
+        backend,
         stride,
         out_w,
         out_h,
@@ -54,19 +54,19 @@ pub fn pair_sum_v4(
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn v4_for_slices(
-    kernels: KernelSelection,
+    backend: Option<SimdBackend>,
     min_len: usize,
     len: usize,
     srcs: &[&[u16]],
 ) -> Option<splot_core::simd::Avx512V4> {
-    let v4 = kernels.avx512_v4()?;
+    let v4 = backend.and_then(SimdBackend::avx512_v4)?;
     (len >= min_len && srcs.iter().all(|s| s.len() >= len)).then_some(v4)
 }
 
 /// Computes `plus + minus - 2 * centre` (`zmul = 0`, `len >= 128`) in 16-lane ZMM registers.
 #[inline]
 pub fn pair_features_v4(
-    kernels: KernelSelection,
+    backend: Option<SimdBackend>,
     plus: &[u16],
     minus: &[u16],
     centre: &[u16],
@@ -74,35 +74,35 @@ pub fn pair_features_v4(
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        v4_for_slices(kernels, 128, out.len(), &[plus, minus, centre]).is_some_and(|v4| {
+        v4_for_slices(backend, 128, out.len(), &[plus, minus, centre]).is_some_and(|v4| {
             crate::avx512_v4::encode_wiener_pair_features(v4, plus, minus, centre, out);
             true
         })
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (kernels, plus, minus, centre, out);
+        let _ = (backend, plus, minus, centre, out);
         false
     }
 }
 
 /// Computes `a - b` (`zmul = 0`, `len >= 64`) in 16-lane ZMM registers.
 #[inline]
-pub fn differences_v4(kernels: KernelSelection, a: &[u16], b: &[u16], out: &mut [i32]) -> bool {
+pub fn differences_v4(backend: Option<SimdBackend>, a: &[u16], b: &[u16], out: &mut [i32]) -> bool {
     #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = v4_for_slices(kernels, 64, out.len(), &[a, b]) {
+    if let Some(v4) = v4_for_slices(backend, 64, out.len(), &[a, b]) {
         crate::avx512_v4::encode_wiener_differences(v4, a, b, out);
         return true;
     }
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = (kernels, a, b, out);
+    let _ = (backend, a, b, out);
     false
 }
 
 /// Pure-L1 compound difference mask (`zmul = 0`, `len >= 128`).
 #[inline]
 pub fn compound_diff_mask_v4(
-    kernels: KernelSelection,
+    backend: Option<SimdBackend>,
     p0: &[u16],
     p1: &[u16],
     shift: u32,
@@ -110,20 +110,20 @@ pub fn compound_diff_mask_v4(
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
     if p0.len().min(p1.len()).min(out.len()) >= 128
-        && let Some(v4) = kernels.avx512_v4()
+        && let Some(v4) = backend.and_then(SimdBackend::avx512_v4)
     {
         crate::avx512_v4::encode_compound_diff_mask(v4, p0, p1, shift, out);
         return true;
     }
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = (kernels, p0, p1, shift, out);
+    let _ = (backend, p0, p1, shift, out);
     false
 }
 
 /// Pure-L1 sorted-palette midpoint classification (`zmul = 0`, `len >= 64`).
 #[inline]
 pub fn colours_nearest_sorted_v4(
-    kernels: KernelSelection,
+    backend: Option<SimdBackend>,
     samples: &[u16],
     midpoints: &[u16],
     out: &mut [u8],
@@ -132,13 +132,13 @@ pub fn colours_nearest_sorted_v4(
     if samples.len().min(out.len()) >= 64
         && !midpoints.is_empty()
         && midpoints.len() <= 7
-        && let Some(v4) = kernels.avx512_v4()
+        && let Some(v4) = backend.and_then(SimdBackend::avx512_v4)
     {
         crate::avx512_v4::encode_colours_nearest_sorted(v4, samples, midpoints, out);
         return true;
     }
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = (kernels, samples, midpoints, out);
+    let _ = (backend, samples, midpoints, out);
     false
 }
 

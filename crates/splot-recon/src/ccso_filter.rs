@@ -130,7 +130,6 @@ impl CcsoProbe {
 )]
 pub fn ccso_filter_unit_observed_with<D: ReconSample, L: ReconSample>(
     backend: SimdBackend,
-    kernels: crate::KernelSelection,
     planes: &mut CcsoUnitPlanes<'_, D, L>,
     y_range: (usize, usize),
     x_range: (usize, usize),
@@ -144,7 +143,6 @@ pub fn ccso_filter_unit_observed_with<D: ReconSample, L: ReconSample>(
     let Some(probe) = probe else {
         return ccso_filter_unit_with(
             backend,
-            kernels,
             planes,
             y_range,
             x_range,
@@ -157,7 +155,7 @@ pub fn ccso_filter_unit_observed_with<D: ReconSample, L: ReconSample>(
     };
     probe.sample = None;
     let bounds = (y_range, x_range, luma_y_clamp, tile_clamp, sub_y, bo_only);
-    let valid = filter_unit::<_, _, true>(backend, kernels, planes, bounds, config, Some(probe));
+    let valid = filter_unit::<_, _, true>(backend, planes, bounds, config, Some(probe));
     if !valid {
         probe.sample = None;
     }
@@ -170,7 +168,6 @@ pub fn ccso_filter_unit_observed_with<D: ReconSample, L: ReconSample>(
 #[inline(never)]
 pub fn ccso_filter_unit_with<D: ReconSample, L: ReconSample>(
     backend: SimdBackend,
-    kernels: crate::KernelSelection,
     planes: &mut CcsoUnitPlanes<'_, D, L>,
     y_range: (usize, usize),
     x_range: (usize, usize),
@@ -181,7 +178,7 @@ pub fn ccso_filter_unit_with<D: ReconSample, L: ReconSample>(
     config: &CcsoRowConfig,
 ) -> bool {
     let bounds = (y_range, x_range, luma_y_clamp, tile_clamp, sub_y, bo_only);
-    filter_unit::<_, _, false>(backend, kernels, planes, bounds, config, None)
+    filter_unit::<_, _, false>(backend, planes, bounds, config, None)
 }
 
 #[expect(
@@ -191,7 +188,6 @@ pub fn ccso_filter_unit_with<D: ReconSample, L: ReconSample>(
 #[inline(always)]
 fn filter_unit<D: ReconSample, L: ReconSample, const OBSERVE: bool>(
     backend: SimdBackend,
-    kernels: crate::KernelSelection,
     planes: &mut CcsoUnitPlanes<'_, D, L>,
     bounds: CcsoUnitBounds,
     config: &CcsoRowConfig,
@@ -219,7 +215,7 @@ fn filter_unit<D: ReconSample, L: ReconSample, const OBSERVE: bool>(
     }
     #[cfg(target_arch = "x86_64")]
     if !OBSERVE
-        && let Some(v4) = kernels.avx512_v4()
+        && let Some(v4) = backend.avx512_v4()
         && config.sub_x <= 1
     {
         let (sub_x, (min, max), sub_y, bo_only) = (config.sub_x, tile_clamp, bounds.4, bounds.5);
@@ -266,8 +262,7 @@ fn filter_unit<D: ReconSample, L: ReconSample, const OBSERVE: bool>(
             if v4_end > first {
                 let left_ok = first == x_range.0
                     || filter_unit::<D, L, false>(
-                        backend,
-                        crate::KernelSelection::default(),
+                        backend.without_avx512(),
                         planes,
                         (
                             y_range,
@@ -282,8 +277,7 @@ fn filter_unit<D: ReconSample, L: ReconSample, const OBSERVE: bool>(
                     );
                 let right_ok = v4_end == x_range.1
                     || filter_unit::<D, L, false>(
-                        backend,
-                        crate::KernelSelection::default(),
+                        backend.without_avx512(),
                         planes,
                         (
                             y_range,
@@ -300,8 +294,6 @@ fn filter_unit<D: ReconSample, L: ReconSample, const OBSERVE: bool>(
             }
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
     splot_core::with_simd!(backend, simd => match config.sub_x {
         0 => ccso_unit_lanes::<_, D, L, 0, 32, OBSERVE>(simd, planes, bounds, config, probe),
         1 => ccso_unit_lanes::<_, D, L, 1, 64, OBSERVE>(simd, planes, bounds, config, probe),
@@ -730,7 +722,6 @@ mod tests {
                 let mut run = |probe: &mut CcsoProbe, clamp| {
                     ccso_filter_unit_observed_with(
                         crate::test_backend(),
-                        crate::KernelSelection::default(),
                         &mut CcsoUnitPlanes {
                             dst: &mut output,
                             dst_geom: (65, 65, 0),
@@ -780,7 +771,7 @@ mod tests {
 
     #[test]
     fn ccso_simd_matches_scalar_oracle_across_lane_boundaries() {
-        let (backend, mut seed) = (crate::test_backend(), 0x51a7_c0de_u64);
+        let mut seed = 0x51a7_c0de_u64;
         let offsets = [
             [(0, -1), (0, 1)],
             [(-1, 0), (1, 0)],
@@ -869,18 +860,13 @@ mod tests {
                                             &cfg,
                                         );
                                     }
-                                    let auto_k = crate::KernelSelection::of(
-                                        splot_core::simd::resolve_backend(
-                                            splot_core::simd::SimdPolicy::Auto,
-                                        )
-                                        .unwrap(),
-                                    );
-                                    for kernels in [crate::KernelSelection::default(), auto_k] {
+                                    for backend in
+                                        crate::wide_kernels::test_support::host_backends()
+                                    {
                                         macro_rules! call {
                                             ($dst:expr, $luma:expr, $lw:expr, $tc:expr, $bo:expr) => {
                                                 ccso_filter_unit_with(
                                                     backend,
-                                                    kernels,
                                                     &mut CcsoUnitPlanes {
                                                         dst: $dst,
                                                         dst_geom: (width, width, 1),

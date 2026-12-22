@@ -9,7 +9,7 @@ use std::hint::black_box;
 #[ignore = "isolated kernel timing"]
 fn kernel_timing_idtx_prefix() {
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let backend = resolved.backend();
+    let backend = resolved.without_avx512();
     let isa = backend.kind().as_str();
     let guard = i32::MIN;
     for (w, h) in [(4, 8), (16, 8)] {

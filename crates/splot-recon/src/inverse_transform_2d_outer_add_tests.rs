@@ -50,7 +50,6 @@ fn check_sec<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth) {
     #[rustfmt::skip]
     const SEC: [(u32, u32, usize); 6] = [(4, 2, 0), (4, 4, 0), (5, 5, 0), (4, 3, 5), (3, 4, 5), (6, 5, 0)];
     let (mut rng, max, be) = (11u64, u32::from(bd.max_sample()), crate::test_backend());
-    let sel = crate::KernelSelection::default();
     for (lw, lh, tx) in SEC {
         let (bw, bh) = (1usize << lw, 1usize << lh);
         let (aw, ah, st) = (bw.min(32), bh.min(32), bw + 5);
@@ -76,11 +75,10 @@ fn check_sec<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth) {
                 .map(|_| T::try_from_u16(lcg(&mut rng, max + 1) as u16).unwrap())
                 .collect();
             let (mut exp, mut dst, mut scr) = (pred.clone(), pred, [[i32::MAX; 1024]; 2]);
-            let coded = deq_sec(be, sel, &dq, &q, Some(&sec), &mut deq).unwrap();
+            let coded = deq_sec(be, &dq, &q, Some(&sec), &mut deq).unwrap();
             assert!(tbl.add_with(be, &deq[..coded], (None, bd), &mut exp, st, &mut scr));
             let r = tbl.add_secondary_quant_with(
                 be,
-                sel,
                 ((24, 36, 2), &sec),
                 SecondaryQuant::Raster(&q),
                 &mut deq,

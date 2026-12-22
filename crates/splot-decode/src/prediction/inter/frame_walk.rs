@@ -223,10 +223,10 @@ inter_fns! {
     };
     fn scheduled_recon_band[T: ReconSample](
         intrabc: Option<splot_core::headers::frame::IntrabcParams>, info: DecodedFrameInfo,
-        kernels: splot_recon::KernelSelection, spare: &mut Option<CurrentFrameWorkspace<T>>,
+        spare: &mut Option<CurrentFrameWorkspace<T>>,
     ) -> Result<Option<CurrentFrameWorkspace<T>>> => {
         if !block::global_intrabc_enabled(intrabc) { return Ok(None); }
-        Ok(Some(CurrentFrameWorkspace::new_band(info, kernels, info.storage_luma_size().height(), spare.take())?))
+        Ok(Some(CurrentFrameWorkspace::new_band(info, info.storage_luma_size().height(), spare.take())?))
     };
 }
 
@@ -303,7 +303,7 @@ impl<T: ReconSample> InterFrameStart<'_, T> {
         pub(crate) fn run(self, unit: UnitBytes, reusable: &mut block::ScheduledTileWorkspace<T>) -> Result<(InterWalkEarly<T>, PendingInterWalk)> => {
             let Self { records, candidate, core, sequence, options, reference, bit_depth, geometry, motion, parse_progress, quantizer, products } = self;
             let (meta, pending) = start_inter_frame_walk(records, candidate, Arc::clone(&core), Arc::clone(&sequence), options, &reference, bit_depth, geometry, motion.clone(), Arc::clone(&parse_progress), quantizer, products, unit, &mut reusable.payload, &mut reusable.initial_cdfs)?;
-            let workspace = match scheduled_recon_band(core.intrabc, geometry.info(), parse_progress.kernels(), &mut reusable.recon_band) {
+            let workspace = match scheduled_recon_band(core.intrabc, geometry.info(), &mut reusable.recon_band) {
                 Ok(ws) => ws,
                 Err(e) => { let PendingInterWalk { mut work_units, mut payload_scratch, .. } = pending; crate::bitstream::tile_payload::retire_work_units(&mut work_units, &mut payload_scratch); reusable.payload = payload_scratch; return Err(e); }
             };
@@ -456,7 +456,7 @@ impl<T: ReconSample> InterWalkEarly<T> {
 mod tests {
     use super::*;
     use splot_core::headers::frame::IntrabcParams;
-    use splot_recon::{KernelSelection, PlaneRect};
+    use splot_recon::PlaneRect;
 
     #[test]
     fn non_global_intrabc_scheduled_inter_skips_band_workspace_allocation() {
@@ -478,32 +478,27 @@ mod tests {
             max_bvp_drl_bits_minus_1: None,
         };
         assert!(
-            scheduled_recon_band(None, info, KernelSelection::default(), &mut spare)
+            scheduled_recon_band(None, info, &mut spare)
                 .expect("none intrabc")
                 .is_none()
         );
         assert!(
-            scheduled_recon_band(
-                Some(local_only),
-                info,
-                KernelSelection::default(),
-                &mut spare
-            )
-            .expect("local intrabc")
-            .is_none()
+            scheduled_recon_band(Some(local_only), info, &mut spare)
+                .expect("local intrabc")
+                .is_none()
         );
 
         let global = IntrabcParams {
             allow_global_intrabc: Some(true),
             ..local_only
         };
-        let band = scheduled_recon_band(Some(global), info, KernelSelection::default(), &mut spare)
+        let band = scheduled_recon_band(Some(global), info, &mut spare)
             .expect("global intrabc")
             .expect("global intrabc allocates full band");
         assert_eq!(band.info(), info);
         spare = Some(band);
         assert!(
-            scheduled_recon_band(None, info, KernelSelection::default(), &mut spare)
+            scheduled_recon_band(None, info, &mut spare)
                 .expect("borrowed rows")
                 .is_none()
         );

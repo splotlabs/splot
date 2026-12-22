@@ -3,7 +3,6 @@
 
 //! DC, palette and prediction-average intra primitives.
 
-use crate::KernelSelection;
 use crate::error::len_err;
 use crate::intra_dc_math::IntraLaneSample;
 use crate::intra_dc_math::{
@@ -100,43 +99,39 @@ pub fn predict_intra_dc_rect_value<T: ReconSample>(
 
 #[cfg(test)]
 #[inline]
-pub(crate) fn palette_kernel(kernels: KernelSelection, len: usize) -> KernelSelection {
-    palette_kernel_for::<u16>(kernels, len)
+pub(crate) fn palette_kernel(backend: SimdBackend, len: usize) -> SimdBackend {
+    palette_kernel_for::<u16>(backend, len)
 }
 
 #[inline]
-fn palette_kernel_for<P: PaletteSample>(kernels: KernelSelection, len: usize) -> KernelSelection {
+fn palette_kernel_for<P: PaletteSample>(backend: SimdBackend, len: usize) -> SimdBackend {
     if len >= P::AVX512_MIN_LEN && len.is_multiple_of(64) {
-        kernels
+        backend
     } else {
-        KernelSelection::default()
+        backend.without_avx512()
     }
 }
 
 #[inline]
 fn run_palette<P: PaletteSample>(
     backend: SimdBackend,
-    kernels: KernelSelection,
     low: [u8; 16],
     high: Option<[u8; 16]>,
     map: &[u8],
     output: &mut [P],
 ) -> u8 {
-    let selection = palette_kernel_for::<P>(kernels, map.len());
+    let backend = palette_kernel_for::<P>(backend, map.len());
     #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = selection.avx512_v4() {
+    if let Some(v4) = backend.avx512_v4() {
         return P::run_palette_v4(v4, low, high, map, output);
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = selection;
     splot_core::with_simd!(backend, simd => palette_lanes(simd, low, high, map, output))
 }
 
-/// Writes the § 7.11.4 palette prediction `output`i` = colors[map`i`]` using caller-selected `backend` and `kernels`, returning the largest color index.
+/// Writes the § 7.11.4 palette prediction `output`i` = colors[map`i`]` using caller-selected `backend`, returning the largest color index.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_palette_into_with<T: ReconSample>(
     backend: SimdBackend,
-    kernels: KernelSelection,
     colors: &[u16; 8],
     map: &[u8],
     output: &mut [T],
@@ -149,10 +144,10 @@ pub fn predict_intra_palette_into_with<T: ReconSample>(
     };
     let (low, high) = (byte(0), byte(8));
     if let Some(output) = T::u8_slice_mut(output) {
-        return Ok(run_palette(backend, kernels, low, None, map, output));
+        return Ok(run_palette(backend, low, None, map, output));
     }
     if let Some(output) = T::u16_slice_mut(output) {
-        return Ok(run_palette(backend, kernels, low, Some(high), map, output));
+        return Ok(run_palette(backend, low, Some(high), map, output));
     }
     Err(ReconError::SampleValueUnsupportedStorage {
         sample_type: T::TYPE_NAME,
@@ -475,7 +470,7 @@ mod tests {
 
     #[test]
     fn block_sizes_and_dc_predictions_cover_shapes_edges_and_errors() {
-        let (be, sel) = (crate::test_backend(), KernelSelection::default());
+        let be = crate::test_backend();
         let colors = [3u16, 1000, 77, 512, 9, 1023, 0, 600];
         let ncolors = colors.map(|cv| cv >> 2);
         for len in [16usize, 64, 256, 512, 528, 1024, 1040, 1056, 1072] {
@@ -490,10 +485,10 @@ mod tests {
                     .collect();
                 let (mut w16, mut n8) = (vec![0u16; len], vec![0u8; len]);
                 assert_eq!(
-                    pal(be, sel, &colors, &map, &mut w16).unwrap(),
+                    pal(be, &colors, &map, &mut w16).unwrap(),
                     if pat == 0 { 0 } else { 5 }
                 );
-                pal(be, sel, &ncolors, &map, &mut n8).unwrap();
+                pal(be, &ncolors, &map, &mut n8).unwrap();
                 assert!(
                     w16.iter()
                         .zip(&map)
@@ -506,7 +501,7 @@ mod tests {
                 );
             }
         }
-        assert!(pal(be, sel, &colors, &[0; 15], &mut [0u16; 15]).is_err());
+        assert!(pal(be, &colors, &[0; 15], &mut [0u16; 15]).is_err());
         assert_eq!(
             (
                 rs(2, 2).sample_count(),
