@@ -135,7 +135,6 @@ fixtures = [
     "tests/conformance/vectors/valid/syn-lossless-nondc-luma-paeth-intra-64x64-10bit.ivf",
     "tests/conformance/vectors/valid/syn-lossless-cardinal-y-v-intra-64x64-10bit.ivf",
     "tests/conformance/decoder-oracle.toml",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = ["decode/unsupported-feature"]
 
@@ -189,7 +188,6 @@ fixtures = [
     "tests/conformance/vectors/valid/syn-lossless-nondc-chroma-v-intra-64x64-10bit.ivf",
     "tests/conformance/vectors/valid/syn-lossless-sdp-nondc-chroma-v-intra-64x64-10bit.ivf",
     "tests/conformance/decoder-oracle.toml",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = ["decode/unsupported-feature"]
 
@@ -243,7 +241,6 @@ commands = [
 fixtures = [
     "tests/conformance/vectors/valid/syn-lossless-fsc-d135-intra-32x32-10bit.ivf",
     "tests/conformance/decoder-oracle.toml",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = ["decode/unsupported-feature"]
 
@@ -372,7 +369,6 @@ commands = [
 fixtures = [
     "tests/conformance/vectors/valid/syn-txpart-d135-intra-64x64-q100.ivf",
     "tests/conformance/vectors/valid/syn-reduced-txpart-d135-intra-64x64-q160.ivf",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = ["decode/malformed-source"]
 
@@ -470,7 +466,6 @@ fixtures = [
     "crates/splot-cli/tests/decode_sequence_transition_cli.rs",
     "tests/conformance/vectors/valid/syn-2seq-compatible-intra-64x64.obu",
     "tests/conformance/vectors/valid/syn-2seq-crop-intra-64x64.obu",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = ["decode/unsupported-feature", "decode/malformed-source", "decode/resource-limit", "decode/output-error"]
 
@@ -523,7 +518,6 @@ commands = [
 ]
 fixtures = [
     "tests/conformance/vectors/valid/syn-rect-noedge-d113follow-chroma-64x64-q7.ivf",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = []
 
@@ -578,7 +572,6 @@ commands = [
 fixtures = [
     "tests/conformance/vectors/valid/syn-rect-chroma-chunks-444-intra-128x64-q80.ivf",
     "tests/conformance/vectors/valid/syn-4frame-sb256-offframe-chunk-inter-264x136-q100.ivf",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = ["decode/malformed-source"]
 
@@ -637,7 +630,6 @@ commands = [
 ]
 fixtures = [
     "tests/conformance/vectors/valid/syn-2frame-inter-444-64x64-q128.ivf",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = []
 
@@ -1129,7 +1121,7 @@ perf = "not-applicable"
 [feature.proof]
 tests = ["crates/splot-core/src/ivf.rs::tests", "crates/splot-core/src/stream.rs::tests", "crates/splot-validate/src/validator/tests/mod.rs", "crates/splot-cli/tests/cli.rs", "crates/splot-decode/src/output/raw_tests.rs::advisory_ivf_metadata_and_empty_record_preserve_raw_output", "crates/splot-decode/src/output/raw_tests.rs::empty_ivf_record_is_charged_to_the_record_limit", "crates/splot-decode/src/output/raw_tests.rs::non_av2_ivf_codec_is_a_typed_source_rejection", "crates/splot-decode/src/output/raw_tests.rs::trailing_partial_ivf_header_preserves_complete_frame_output", "crates/splot-decode/src/output/raw_tests.rs::truncated_ivf_payload_fails_before_raw_output"]
 commands = ["cargo test -p splot-core ivf --locked", "cargo test -p splot-core stream --locked", "cargo test -p splot-validate ivf --locked", "cargo test -p splot-cli ivf --locked", "cargo test -p splot-decode advisory_ivf_metadata_and_empty_record_preserve_raw_output --locked", "cargo xtask decoder-fixtures verify"]
-fixtures = ["tests/conformance/vectors/valid/syn-ivf-advisory-empty-record-64x64.ivf", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-ivf-advisory-empty-record-64x64"]
+fixtures = ["tests/conformance/vectors/valid/syn-ivf-advisory-empty-record-64x64.ivf"]
 diagnostics = [
     "ivf/invalid-header-length",
     "ivf/invalid-signature",
@@ -1246,7 +1238,6 @@ commands = [
 ]
 fixtures = [
     "tests/conformance/vectors/valid/syn-2frame-reserved-obu-64x64.ivf",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = ["obu-reserved/all-zero-payload", "obu-header/reserved-obu-type"]
 
@@ -11951,7 +11942,6 @@ fixtures = [
     "tests/conformance/vectors/valid/syn-flat-intra-64x64-minimal.ivf",
     "tests/conformance/vectors/valid/syn-empty-avmenc-64x64.ivf",
     "tests/conformance/manifest.toml",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = ["decode/unsupported-feature", "decode/resource-limit", "decode/malformed-source"]
 
@@ -12322,7 +12312,6 @@ commands = [
 ]
 fixtures = [
     "tests/conformance/vectors/valid/syn-2frame-lr-switchable-unit-wienerns-128x64-q100.ivf",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
     "crates/splot-decode/src/bitstream/tile_payload/cdf.rs",
     "crates/splot-decode/src/bitstream/tile_payload/partition_traversal.rs",
     "crates/splot-decode/src/pipeline/mod.rs",
@@ -12934,7 +12923,6 @@ fixtures = [
     "tests/conformance/vectors/invalid/syn-intrabc-chroma-offset-local-edge-512x128.ivf",
     "tests/conformance/vectors/valid/syn-intrabc-sdp-luma-local-edge-512x128.ivf",
     "tests/conformance/vectors/valid/syn-2frame-reduced-txpart-inter-64x64-q160.ivf",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
     "local decoder mission fixture",
     "crates/splot-cli/tests/decode_cli.rs",
     "crates/splot-decode/src/filters/wienerns_lr/tx_records.rs",
@@ -13628,7 +13616,6 @@ fixtures = [
     "tests/conformance/vectors/valid/syn-2seq-compatible-intra-64x64.obu",
     "tests/conformance/vectors/valid/syn-empty-avmenc-64x64.ivf",
     "tests/conformance/manifest.toml",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = ["decode/unsupported-feature", "decode/resource-limit", "decode/malformed-source", "decode/output-error"]
 
@@ -13709,7 +13696,6 @@ fixtures = [
     "tests/conformance/vectors/valid/syn-empty-avmenc-64x64.ivf",
     "tests/conformance/vectors/valid/syn-ivf-advisory-empty-record-64x64.ivf",
     "tests/conformance/manifest.toml",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = ["decode/unsupported-feature", "decode/resource-limit", "decode/malformed-source", "decode/output-error"]
 
@@ -15300,7 +15286,6 @@ commands = [
 ]
 fixtures = [
     "tests/conformance/vectors/valid/syn-crop-intra-64x64-q80.ivf",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = []
 
@@ -21558,7 +21543,6 @@ commands = [
 ]
 fixtures = [
     "tests/conformance/vectors/valid/syn-gdf-per-block-intra-128x128-q120.ivf",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = ["decode/unsupported-feature"]
 
@@ -21609,7 +21593,6 @@ commands = [
 ]
 fixtures = [
     "tests/conformance/vectors/valid/syn-4tile-gdf-intra-128x128-q120.ivf",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = []
 
@@ -21670,7 +21653,6 @@ commands = [
 ]
 fixtures = [
     "tests/conformance/vectors/valid/syn-2frame-refscale-inter-64x64-51x51-q80.ivf",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = ["decode/malformed-source"]
 
@@ -21743,7 +21725,6 @@ fixtures = [
     "tests/conformance/vectors/valid/syn-output-metadata-group-64x64.ivf",
     "tests/conformance/vectors/valid/syn-output-metadata-short-prefix-suffix-64x64.ivf",
     "tests/conformance/vectors/valid/syn-output-user-qm-64x64.ivf",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = ["decode/malformed-source", "decode/unsupported-feature"]
 
@@ -21801,7 +21782,6 @@ fixtures = [
     "tests/conformance/vectors/valid/syn-2frame-global-translation-64x64-q80.ivf",
     "tests/conformance/vectors/valid/syn-2frame-global-rotzoom-64x64-q80.ivf",
     "tests/conformance/vectors/valid/syn-2frame-global-affine-64x64-q80.ivf",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = ["decode/malformed-source", "decode/unsupported-feature"]
 
