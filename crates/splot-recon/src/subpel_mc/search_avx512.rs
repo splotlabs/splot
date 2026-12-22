@@ -7,23 +7,7 @@ use core::arch::x86_64::*;
 
 use crate::avx512_v4::{load_u8x16, load_u8x16_at, load_u8x32, store_u8x16, store_u8x32};
 
-const PAIRS_16: [u8; 32] = super::search_window::avx2::pairs(0, 0, 15);
-
-const SHIFTS_16: [[u8; 32]; 5] = {
-    let mut out = [[0x80; 32]; 5];
-    let mut s = 0;
-    while s < 5 {
-        let mut lane = 0;
-        while lane < 32 {
-            if lane % 16 < 12 {
-                out[s][lane] = (s + lane % 16) as u8;
-            }
-            lane += 1;
-        }
-        s += 1;
-    }
-    out
-};
+use super::search_window::avx2::{PAIRS_16, SHIFTS};
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
@@ -94,11 +78,11 @@ fn search16_v4<const SAD_H: usize, const AREA: usize>(
         return (0, 0);
     };
     let shifts = [
-        _mm512_broadcast_i64x4(load_u8x32(&SHIFTS_16[0])),
-        _mm512_broadcast_i64x4(load_u8x32(&SHIFTS_16[1])),
-        _mm512_broadcast_i64x4(load_u8x32(&SHIFTS_16[2])),
-        _mm512_broadcast_i64x4(load_u8x32(&SHIFTS_16[3])),
-        _mm512_broadcast_i64x4(load_u8x32(&SHIFTS_16[4])),
+        _mm512_broadcast_i64x4(load_u8x32(&SHIFTS[0])),
+        _mm512_broadcast_i64x4(load_u8x32(&SHIFTS[1])),
+        _mm512_broadcast_i64x4(load_u8x32(&SHIFTS[2])),
+        _mm512_broadcast_i64x4(load_u8x32(&SHIFTS[3])),
+        _mm512_broadcast_i64x4(load_u8x32(&SHIFTS[4])),
     ];
     let centre_a = load_rows4_16::<SAD_H, AREA>(first, 0);
     let centre_b = load_rows4_16::<SAD_H, AREA>(second, 0);

@@ -31,7 +31,7 @@ fn check_area_sad(planes: [&[u8]; 2], stride: usize, offset: usize, size: [usize
     let row = |y| (y * stride..y * stride + size[0]).map(diff).sum::<u32>();
     let sad: u32 = (0..size[1]).step_by(2).map(row).sum();
     let got = refinemv_area_sad_with(crate::test_backend(), areas, size);
-    let portable = baseline_simd!(s => search_window::generic::area_sad(s, planes, [0, offset], [stride; 2], size));
+    let portable = baseline_simd!(s => search_window::generic::area_sad(s, areas.map(|(p, _)| p), [stride; 2], size));
     assert_eq!((got, portable), (Some(sad), sad), "{size:?}");
     for scale in [4u16, 257] {
         let [a, b] =
