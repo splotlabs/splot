@@ -347,13 +347,23 @@ fn rate_controlled_streams_do_not_depend_on_the_thread_count() {
     assert!(streams[2] != streams[0], "the cap does not bind");
 }
 
-/// VBR meets three targets within 3% over 60 frames of a 96x64 pan, key
-/// frames every 30.
+/// VBR meets its targets within 3% over 60 frames of a pan, key frames every
+/// 30: with the full lookahead analysis (preset 9), and with the fast one
+/// (preset 10) at half and, from 352x288, at quarter scale.
 #[test]
 fn vbr_meets_targets_within_three_percent() {
-    each_case([40, 100, 250], |target| {
-        let mut config = Config::new(96, 64);
-        config.preset = Preset::new(9).unwrap();
+    let small = (96, 64);
+    let cases = [
+        (9, small, 40),
+        (9, small, 100),
+        (9, small, 250),
+        (10, small, 40),
+        (10, small, 250),
+        (10, (352, 288), 400),
+    ];
+    each_case(cases, |(preset, (width, height), target)| {
+        let mut config = Config::new(width, height);
+        config.preset = Preset::new(preset).unwrap();
         config.rate_control = RateControlMode::Vbr {
             bitrate_kbps: target,
         };
@@ -375,7 +385,7 @@ fn vbr_meets_targets_within_three_percent() {
         let budget = u64::from(target) * 2000;
         assert!(
             bits.abs_diff(budget) * 100 <= budget * 3,
-            "{target}: {bits} bits"
+            "preset {preset}, {width}x{height}, {target}: {bits} bits"
         );
     });
 }
@@ -539,9 +549,12 @@ fn extreme_inputs_do_not_overflow() {
 /// later key frames: they get about the qindex they get without it.
 #[test]
 fn a_black_first_frame_keeps_key_frame_qindex_sane() {
-    for mode in &cases()[1..] {
+    for (mode, fast_md) in cases()[1..]
+        .iter()
+        .flat_map(|mode| [(mode, "1"), (mode, "2")])
+    {
         let key_qps = |black_first| {
-            let stream = encode(*mode, black_first);
+            let stream = encode_overriding(*mode, black_first, &[("fast_md", fast_md)]);
             stream
                 .stats
                 .iter()
@@ -550,14 +563,14 @@ fn a_black_first_frame_keeps_key_frame_qindex_sane() {
                 .collect::<Vec<u16>>()
         };
         let reference = key_qps(false);
-        assert_eq!(reference.len(), 1, "{mode:?}");
+        assert_eq!(reference.len(), 1, "{mode:?} fast_md {fast_md}");
         let black = key_qps(true);
         assert!(
             black.iter().all(|&qp| qp <= reference[0] + 16)
                 && black
                     .last()
                     .is_some_and(|qp| qp.abs_diff(reference[0]) <= 16),
-            "{mode:?}: {black:?} vs {reference:?}"
+            "{mode:?} fast_md {fast_md}: {black:?} vs {reference:?}"
         );
     }
 }
