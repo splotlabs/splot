@@ -1122,7 +1122,9 @@ impl Config {
         let resized = self.resized();
         let coded = resized.as_ref().unwrap_or(self);
         check_frame_setup(coded, &normal)?;
-        check_frame_setup(coded, &screen)?;
+        if normal.screen_detect {
+            check_frame_setup(coded, &screen)?;
+        }
         let base = self.preset.params();
         Ok(ResolvedConfig {
             coded_width: coded.width,
