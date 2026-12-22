@@ -93,7 +93,6 @@ pub(super) fn tip_unit_motion_cell<T: ReconSample>(
     for ((luma, mv), prediction) in luma.iter().zip(mvs).zip(&mut predictions) {
         initial_luma_prediction::<_, 0>(
             backend,
-            splot_recon::KernelSelection::default(),
             luma,
             (at, [8, 8]),
             mv,
@@ -129,12 +128,14 @@ pub(super) struct LumaReference<'a, T: ReconSample> {
     samples: ReferenceSamples<'a, T>,
     pub(super) search: Option<SearchPlane<'a, T>>,
     bit_depth: splot_recon::BitDepth,
+    pub(super) kernels: splot_recon::KernelSelection,
     offset: ByteOffset,
 }
 
 impl<'a, T: ReconSample> LumaReference<'a, T> {
     pub(super) fn new(
         info: DecodedFrameInfo,
+        kernels: splot_recon::KernelSelection,
         samples: ReferenceSamples<'a, T>,
         offset: ByteOffset,
     ) -> Self {
@@ -146,18 +147,20 @@ impl<'a, T: ReconSample> LumaReference<'a, T> {
                 .filter(|_| !scaling.is_scaled())
                 .map(|view| SearchPlane::new(view, [scaling.last_x, scaling.last_y])),
             bit_depth: info.bit_depth(),
+            kernels,
             offset,
         }
     }
 
     pub(super) fn pair(
         info: DecodedFrameInfo,
+        kernels: splot_recon::KernelSelection,
         block: &CompoundMcBlock<'a, T>,
         offset: ByteOffset,
     ) -> [Self; 2] {
         block
             .references
-            .map(|samples| Self::new(info, samples, offset))
+            .map(|samples| Self::new(info, kernels, samples, offset))
     }
 
     pub(super) const fn bit_depth(&self) -> splot_recon::BitDepth {
@@ -175,7 +178,6 @@ impl<'a, T: ReconSample> LumaReference<'a, T> {
 
 pub(super) fn initial_luma_prediction<T: ReconSample, const INSET: usize>(
     backend: splot_core::simd::SimdBackend,
-    kernels: splot_recon::KernelSelection,
     luma: &LumaReference<'_, T>,
     ([x, y], [w, h]): ([i32; 2], [usize; 2]),
     mv: MotionVector,
@@ -245,7 +247,7 @@ pub(super) fn initial_luma_prediction<T: ReconSample, const INSET: usize>(
     if splot_recon::subpel_predict_bilinear_u8_with(backend, view, &params, output, w) {
         return Ok(());
     }
-    subpel_predict_block_strided_into_with_kernels(backend, kernels, view, &params, output, w)
+    subpel_predict_block_strided_into_with_kernels(backend, luma.kernels, view, &params, output, w)
         .map_err(Into::into)
 }
 
@@ -258,7 +260,6 @@ pub(super) fn search_start([x, y]: [i32; 2], candidate: MotionVector) -> [i32; 2
 
 pub(super) fn search_windows<T: ReconSample, P: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    kernels: splot_recon::KernelSelection,
     luma: &[LumaReference<'_, T>; 2],
     (at, size): ([i32; 2], [usize; 2]),
     candidates: [MotionVector; 2],
@@ -270,7 +271,7 @@ pub(super) fn search_windows<T: ReconSample, P: ReconSample>(
     };
     splot_recon::refinemv_search_windows_with_kernels(
         backend,
-        kernels,
+        luma[0].kernels,
         [first, second],
         candidates.map(|mv| search_start(at, mv)),
         size,

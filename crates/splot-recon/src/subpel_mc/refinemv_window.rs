@@ -144,18 +144,8 @@ pub fn refinemv_search_windows_with_kernels<T: ReconSample, P: ReconSample>(
             P::u8_slice_mut(&mut second[..]),
         )
     {
-        return search_windows_u8_v4(
-            backend,
-            v4,
-            planes[0],
-            planes[1],
-            starts[0],
-            starts[1],
-            size,
-            allow_center,
-            a,
-            b,
-        );
+        let mut wins = [a, b];
+        return search_windows_u8_v4(backend, v4, &planes, &starts, size, allow_center, &mut wins);
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = kernels;
@@ -252,34 +242,29 @@ pub(super) fn search_bytes(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[cold]
 #[inline(never)]
-#[expect(clippy::too_many_arguments)]
 fn search_windows_u8_v4<T: ReconSample>(
     backend: SimdBackend,
     v4: splot_core::simd::Avx512V4,
-    p0: &SearchPlane<'_, T>,
-    p1: &SearchPlane<'_, T>,
-    s0: [i32; 2],
-    s1: [i32; 2],
+    planes: &[&SearchPlane<'_, T>; 2],
+    starts: &[[i32; 2]; 2],
     size: [usize; 2],
     allow_center: bool,
-    a: &mut [u8],
-    b: &mut [u8],
+    windows: &mut [&mut [u8]; 2],
 ) -> Option<(i32, i32)> {
-    search_window::bilinear_window_u8_v4(backend, v4, p0, s0, size, a)?;
-    search_window::bilinear_window_u8_v4(backend, v4, p1, s1, size, b)?;
+    search_window::bilinear_window_u8_v4(backend, v4, planes[0], starts[0], size, windows[0])?;
+    search_window::bilinear_window_u8_v4(backend, v4, planes[1], starts[1], size, windows[1])?;
     Some(search_bytes_v4(
         backend,
         v4,
-        [a, b],
+        [windows[0], windows[1]],
         [size[0], size[1] - 4],
         allow_center,
     ))
 }
 
 #[cfg(target_arch = "x86_64")]
-#[inline(never)]
+#[inline]
 pub(super) fn search_bytes_v4(
     backend: SimdBackend,
     v4: splot_core::simd::Avx512V4,

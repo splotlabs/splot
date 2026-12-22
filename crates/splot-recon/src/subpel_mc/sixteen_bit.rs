@@ -92,7 +92,7 @@ fn predict_u16(
 
 pub(super) fn compound(
     backend: SimdBackend,
-    kernels: KernelSelection,
+    _kernels: KernelSelection,
     blocks: [&Block<'_, u16>; 2],
     clip: (i32, u16),
     output: &mut [u16],
@@ -103,29 +103,18 @@ pub(super) fn compound(
     if !(cell(blocks[0]) && cell(blocks[1])) {
         return false;
     }
-    compound_cell(backend, kernels, blocks, clip, output, stride);
+    compound_cell(backend, blocks, clip, output, stride);
     true
 }
 
 #[inline]
 fn compound_cell(
     backend: SimdBackend,
-    kernels: KernelSelection,
     blocks: [&Block<'_, u16>; 2],
     clip: (i32, u16),
     output: &mut [u16],
     stride: usize,
 ) {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = kernels.avx512_v4()
-        && blocks[0].w == 8
-        && blocks[0].h == 8
-        && crate::avx512_v4::subpel_u16_compound_cell(v4, blocks, clip, output, stride)
-    {
-        return;
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
     dispatch!(backend, compound_cell(blocks, clip, output, stride), {
         let len = blocks.map(block::stage_needed);
         block::with_stage(len[0].max(len[1]), None, |stage| {
@@ -145,16 +134,6 @@ pub(super) fn compound_windows(
     output: &mut [u16],
     stride: usize,
 ) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = kernels.avx512_v4()
-        && windows[0].w == 8
-        && windows[0].h == 8
-        && crate::avx512_v4::subpel_u16_compound_windows(
-            v4, views, windows, bounds, clip, output, stride,
-        )
-    {
-        return true;
-    }
     dispatch!(
         backend,
         compound_windows(views, windows, bounds, clip, output, stride),
@@ -166,20 +145,12 @@ pub(super) fn compound_windows(
 
 pub(super) fn program(
     backend: SimdBackend,
-    kernels: KernelSelection,
+    _kernels: KernelSelection,
     planes: &mut [Option<Plane<'_, '_, u16>>; 2],
     shape: &Shape,
     cells: &[Cell],
     clip: (i32, u16),
 ) -> Written {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = kernels.avx512_v4()
-        && shape.1 == 8
-    {
-        return crate::avx512_v4::subpel_u16_program(v4, planes, shape, cells, clip);
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
     dispatch!(backend, program(planes, shape, cells, clip), {
         let _ = (backend, planes, shape, cells, clip);
         [[0; 4]; 2]

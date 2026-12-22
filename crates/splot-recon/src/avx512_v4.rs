@@ -88,7 +88,6 @@ v4_stores! {
     store_i32x8(i32; 8, __m256i) = _mm256_storeu_si256;
     store_u32x8(u32; 8, __m256i) = _mm256_storeu_si256;
     store_u8x16(u8; 16, __m128i) = _mm_storeu_si128;
-    store_u16x8(u16; 8, __m128i) = _mm_storeu_si128;
     store_i32x4(i32; 4, __m128i) = _mm_storeu_si128;
 }
 
@@ -164,7 +163,6 @@ macro_rules! v4_entries {
     ($($(#[$meta:meta])* fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? => $target:path;)*) => {
         $(
             $(#[$meta])*
-            #[cold]
             #[inline(never)]
             #[allow(clippy::too_many_arguments)]
             pub(crate) fn $name(_proof: Avx512V4, $($arg: $ty),*) $(-> $ret)? {
@@ -188,9 +186,6 @@ v4_entries! {
     fn subpel_u8_program(planes: &mut [Option<Plane<'_, '_, u8>>; 2], shape: &Shape, cells: &[Cell], clip: (i32, u16)) -> Written => crate::subpel_mc::eight_bit::avx512::program_v4;
     fn subpel_u8_still_average64(blocks: [&Block<'_, u8>; 2], output: &mut [u8], stride: usize) => crate::subpel_mc::eight_bit::avx512::still_average64_v4;
     fn subpel_u16_predict(block: &Block<'_, u16>, sink: &mut Sink<'_>) -> bool => crate::subpel_mc::sixteen_bit::avx512::predict_v4;
-    fn subpel_u16_compound_cell(blocks: [&Block<'_, u16>; 2], clip: (i32, u16), output: &mut [u16], stride: usize) -> bool => crate::subpel_mc::sixteen_bit::avx512::compound_cell_v4;
-    fn subpel_u16_compound_windows(views: [&PlaneSlice<'_, u16>; 2], windows: &[Window; 2], bounds: [[i32; 4]; 2], clip: (i32, u16), output: &mut [u16], stride: usize) -> bool => crate::subpel_mc::sixteen_bit::avx512::compound_windows_v4;
-    fn subpel_u16_program(planes: &mut [Option<Plane<'_, '_, u16>>; 2], shape: &Shape, cells: &[Cell], clip: (i32, u16)) -> Written => crate::subpel_mc::sixteen_bit::avx512::program_v4;
     fn itx_u8(shape: &InverseTransformAdd, dequant: Option<FlatDequant>, coeffs: &[i32], rows8: bool, dst: &mut [u8], stride: usize, scratch: &mut [i32; 32 * 32]) -> bool => crate::inverse_transform_2d_8bit::avx512::transform_u8_v4;
     fn itx_residual(shape: &InverseTransformAdd, dequant: Option<FlatDequant>, coeffs: &[i32], bit_depth: BitDepth, residual: &mut [i32], scratch: &mut [i32; 32 * 32]) -> bool => crate::inverse_transform_2d_8bit::avx512::transform_residual_v4;
     fn itx_words(shape: &InverseTransformAdd, dequant: Option<FlatDequant>, coeffs: &[i32], rows8: bool, block: (&mut [u16], usize, BitDepth), scratch: &mut [i32; 32 * 32]) -> bool => crate::inverse_transform_2d_8bit::avx512::transform_words_v4;

@@ -31,7 +31,7 @@ pub(super) fn bilinear_window_u8<T: ReconSample>(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[inline(never)]
+#[inline]
 pub(super) fn bilinear_window_u8_v4<T: ReconSample>(
     backend: SimdBackend,
     v4: splot_core::simd::Avx512V4,
@@ -40,20 +40,23 @@ pub(super) fn bilinear_window_u8_v4<T: ReconSample>(
     size @ [w, h]: [usize; 2],
     output: &mut [u8],
 ) -> Option<()> {
-    let phases = start.map(|s| (s & SUBPEL_MASK) as u8);
-    if w == 16 && phases != [0, 0] {
-        let [x, y] = start.map(|s| (s >> 4) + 1);
-        if x >= 0 && y >= 0 && x + 15 <= plane.end[0] && y + h as i32 - 1 <= plane.end[1] {
-            let stride = plane.view.stride_samples();
-            let src = T::u8_slice(plane.view.samples())?.get(y as usize * stride + x as usize..)?;
-            if (h - 2) * stride + 16 <= src.len()
+    let [x, y] = start.map(|s| (s >> 4) + 1);
+    if x >= 0 && y >= 0 && x + w as i32 - 1 <= plane.end[0] && y + h as i32 - 1 <= plane.end[1] {
+        let stride = plane.view.stride_samples();
+        let src = T::u8_slice(plane.view.samples())?.get(y as usize * stride + x as usize..)?;
+        if (h - 2) * stride + window_reach(w) <= src.len() {
+            let phases = start.map(|s| (s & SUBPEL_MASK) as u8);
+            if w == 16
+                && phases != [0, 0]
                 && crate::avx512_v4::refinemv_window_u8(v4, src, [0, stride], size, phases, output)
             {
                 return Some(());
             }
+            filter_window(backend, src, stride, start, size, output);
+            return Some(());
         }
     }
-    bilinear_window_u8(backend, plane, start, size, output)
+    border_window(backend, plane, start, size, output)
 }
 
 #[inline(never)]

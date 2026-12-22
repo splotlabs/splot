@@ -83,7 +83,6 @@ pub(super) const SEARCH_AREA: usize = (REFINEMV_UNIT_SIZE + 8) * (REFINEMV_UNIT_
 
 pub(super) fn search_unit<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    kernels: splot_recon::KernelSelection,
     luma: &[LumaReference<'_, T>; 2],
     (at, size): ([i32; 2], [usize; 2]),
     (candidates, allow_center): ([MotionVector; 2], bool),
@@ -103,7 +102,6 @@ pub(super) fn search_unit<T: ReconSample>(
     let (dx, dy) = if T::u8_slice(&[]).is_some() {
         search_windows(
             backend,
-            kernels,
             luma,
             area,
             candidates,
@@ -114,7 +112,6 @@ pub(super) fn search_unit<T: ReconSample>(
         let carries = [None, None];
         search_samples(
             backend,
-            kernels,
             luma,
             area,
             candidates,
@@ -188,7 +185,6 @@ pub(super) fn centre_ends_search<T: ReconSample>(
 #[inline]
 pub(super) fn tip_fullpel_motion_cell<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    kernels: splot_recon::KernelSelection,
     block: &CompoundMcBlock<'_, T>,
     (at, candidates): ([i32; 2], [MotionVector; 2]),
     luma: &[LumaReference<'_, T>; 2],
@@ -210,15 +206,19 @@ pub(super) fn tip_fullpel_motion_cell<T: ReconSample>(
     });
     let (distances, threshold) = (block.optflow_distances?, block.optflow_sad_threshold);
     let solve = optflow_unit_8x8_with_kernels(
-        backend, kernels, units, bit_depth, distances, threshold, lane,
+        backend,
+        luma[0].kernels,
+        units,
+        bit_depth,
+        distances,
+        threshold,
+        lane,
     );
     Some((candidates, solve))
 }
 
-#[expect(clippy::too_many_arguments)]
 pub(super) fn tip_refinemv_optflow_motion_cell<'a, T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    kernels: splot_recon::KernelSelection,
     block: &CompoundMcBlock<'_, T>,
     (at, candidates): ([i32; 2], [MotionVector; 2]),
     search: &mut TipSearchScratch,
@@ -239,35 +239,30 @@ pub(super) fn tip_refinemv_optflow_motion_cell<'a, T: ReconSample>(
     let (threshold, bit_depth) = (block.optflow_sad_threshold, luma[0].bit_depth());
     let area = (at, [TIP_PREDICTION_SIZE; 2]);
     let ((dx, dy), solve) = if T::u8_slice(&[]).is_some() {
-        let moved = search_windows(
-            backend,
-            kernels,
-            luma,
-            area,
-            candidates,
-            true,
-            windows.each_mut(),
-        )?;
+        let moved = search_windows(backend, luma, area, candidates, true, windows.each_mut())?;
         let units = window_units(windows, moved);
         let solve = optflow_unit_8x8_with_kernels(
-            backend, kernels, units, bit_depth, distances, threshold, lane,
+            backend,
+            luma[0].kernels,
+            units,
+            bit_depth,
+            distances,
+            threshold,
+            lane,
         );
         (moved, solve)
     } else {
         let carries = carries.each_mut().map(Some);
-        let moved = search_samples(
-            backend,
-            kernels,
-            luma,
-            area,
-            candidates,
-            true,
-            predictions,
-            carries,
-        )?;
+        let moved = search_samples(backend, luma, area, candidates, true, predictions, carries)?;
         let units = window_units(predictions, moved);
         let solve = optflow_unit_8x8_with_kernels(
-            backend, kernels, units, bit_depth, distances, threshold, lane,
+            backend,
+            luma[0].kernels,
+            units,
+            bit_depth,
+            distances,
+            threshold,
+            lane,
         );
         (moved, solve)
     };
@@ -289,11 +284,9 @@ const fn unit_start(dx: i32, dy: i32) -> usize {
 }
 
 #[expect(clippy::inline_always, reason = "TIP units have one size")]
-#[expect(clippy::too_many_arguments)]
 #[inline(always)]
 fn search_samples<'a, T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    kernels: splot_recon::KernelSelection,
     luma: &[LumaReference<'a, T>; 2],
     area @ (at, size): ([i32; 2], [usize; 2]),
     candidates: [MotionVector; 2],
@@ -321,12 +314,11 @@ fn search_samples<'a, T: ReconSample>(
                 col: candidate.col - SEARCH_PADDING,
             };
             let bounds = Some((candidate, unit));
-            initial_luma_prediction::<_, 2>(backend, kernels, luma, area, start, bounds, samples)?;
+            initial_luma_prediction::<_, 2>(backend, luma, area, start, bounds, samples)?;
         }
     }
     search_windows(
         backend,
-        kernels,
         luma,
         area,
         candidates,

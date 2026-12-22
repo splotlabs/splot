@@ -70,10 +70,10 @@ helpers! {
             let mut unit = block;
             (unit.rect, unit.mvs, unit.has_chroma) = (urect(i), mvs[i], false);
             let at = [unit.rect.luma_x, unit.rect.luma_y].map(|v| v as i32);
-            let luma = LumaReference::pair(sink.info(), &unit, offset);
+            let luma = LumaReference::pair(sink.info(), splot_recon::KernelSelection::default(), &unit, offset);
             crate::test_support::with_auto_backend!(b => {
                 let mut sums = OptflowSums::default();
-                let found = super::super::refinemv::tip_refinemv_optflow_motion_cell(b, splot_recon::KernelSelection::default(), &unit, (at, mvs[i]), &mut super::super::TipSearchScratch::default(), &luma, &mut Default::default(), (&mut sums, 0)).unwrap();
+                let found = super::super::refinemv::tip_refinemv_optflow_motion_cell(b, &unit, (at, mvs[i]), &mut super::super::TipSearchScratch::default(), &luma, &mut Default::default(), (&mut sums, 0)).unwrap();
                 let (mvs, solve) = found.unwrap_or_else(|| tip_unit_motion_cell(b, &unit, (at, mvs[i]), &luma, (&mut sums, 0)).unwrap());
                 let solved = splot_recon::solve_optflow_units_with(b, &sums, [1, -1]);
                 if solve { MotionCell::from_optflow(mvs, splot_recon::optflow_unit_delta(&solved, 0)) } else { MotionCell::from_refinemv(mvs) }
@@ -136,11 +136,11 @@ test_fns! {
                     let block = comp_block(&refs, McBlockRect::from_luma_rect(x, y, unit, unit), cands, InterpolationFilter::EightTap, CompoundBlend::default());
                     let (at, size) = ([x as i32, y as i32], [unit; 2]);
                     let area = (at, [unit + 8; 2]);
-                    let luma = LumaReference::pair(info, &block, ByteOffset::new(0));
+                    let luma = LumaReference::pair(info, splot_recon::KernelSelection::default(), &block, ByteOffset::new(0));
                     let ends = fullpel_areas(&luma, at, size, cands, CENTRE_MARGIN)
                         .map(|areas| crate::test_support::with_auto_backend!(b => centre_ends_search(b, areas, size, BitDepth::Eight)));
                     let mut windows = [[0u8; 24 * 24]; 2];
-                    crate::test_support::with_auto_backend!(b => search_windows(b, splot_recon::KernelSelection::default(), &luma, area, cands, true, windows.each_mut())).unwrap();
+                    crate::test_support::with_auto_backend!(b => search_windows(b, &luma, area, cands, true, windows.each_mut())).unwrap();
                     if cands.iter().any(|v| (v.row | v.col) & 7 != 0) { assert_eq!(ends, None); continue; }
                     let Some(ends) = ends else { continue };
                     let (stride, sad_h) = (unit + 8, unit + 4);

@@ -520,16 +520,11 @@ impl InverseTransformAdd {
         scratch: &mut InverseTransformAddScratch,
     ) -> bool {
         #[cfg(target_arch = "x86_64")]
-        if let Some(v4) = kernels.avx512_v4() {
-            return self.add_v4(
-                backend,
-                v4,
-                coeffs,
-                (dequant, bit_depth),
-                dst,
-                stride,
-                scratch,
-            );
+        if let Some(v4) = kernels.avx512_v4()
+            && self.w_log2 >= 4
+            && self.try_add_v4(v4, &(coeffs, dequant, bit_depth, stride), dst, scratch)
+        {
+            return true;
         }
         #[cfg(not(target_arch = "x86_64"))]
         let _ = kernels;
@@ -537,54 +532,45 @@ impl InverseTransformAdd {
     }
 
     #[cfg(target_arch = "x86_64")]
-    #[cold]
     #[inline(never)]
-    #[expect(clippy::too_many_arguments)]
-    fn add_v4<T: ReconSample>(
+    fn try_add_v4<T: ReconSample>(
         &self,
-        backend: SimdBackend,
         v4: splot_core::simd::Avx512V4,
-        coeffs: &[i32],
-        (dequant, bit_depth): (Option<FlatDequant>, BitDepth),
+        &(coeffs, dequant, bit_depth, stride): &(&[i32], Option<FlatDequant>, BitDepth, usize),
         dst: &mut [T],
-        stride: usize,
         scratch: &mut InverseTransformAddScratch,
     ) -> bool {
         let (w, h) = (self.w(), self.h());
-        if !self.fits(dst.len(), stride) || coeffs.len() > w * h {
+        if !self.fits(dst.len(), stride) || coeffs.len() > w * h || !coeffs.len().is_multiple_of(w)
+        {
             return false;
         }
-        if w >= 16 && coeffs.len().is_multiple_of(w) {
-            if let Some(dst_u16) = T::u16_slice_mut(&mut *dst)
-                && crate::avx512_v4::itx_words(
-                    v4,
-                    self,
-                    dequant,
-                    coeffs,
-                    false,
-                    (dst_u16, stride, bit_depth),
-                    &mut scratch[0],
-                )
-            {
-                return true;
-            }
-            if bit_depth == BitDepth::Eight
-                && let Some(dst_u8) = T::u8_slice_mut(&mut *dst)
-                && crate::avx512_v4::itx_u8(
-                    v4,
-                    self,
-                    dequant,
-                    coeffs,
-                    false,
-                    dst_u8,
-                    stride,
-                    &mut scratch[0],
-                )
-            {
-                return true;
-            }
+        if let Some(dst_u16) = T::u16_slice_mut(&mut *dst) {
+            return crate::avx512_v4::itx_words(
+                v4,
+                self,
+                dequant,
+                coeffs,
+                false,
+                (dst_u16, stride, bit_depth),
+                &mut scratch[0],
+            );
         }
-        self.add_base(backend, coeffs, (dequant, bit_depth), dst, stride, scratch)
+        if bit_depth == BitDepth::Eight
+            && let Some(dst_u8) = T::u8_slice_mut(&mut *dst)
+        {
+            return crate::avx512_v4::itx_u8(
+                v4,
+                self,
+                dequant,
+                coeffs,
+                false,
+                dst_u8,
+                stride,
+                &mut scratch[0],
+            );
+        }
+        false
     }
 
     #[expect(

@@ -48,10 +48,10 @@ helpers! {
         let block = unit_block(references, McBlockRect::from_luma_rect(16, y, 8, 8), mvs, c);
         let [mut fast_sums, mut full_sums] = [OptflowSums::default(); 2];
         let (fast, full) = crate::test_support::with_auto_backend!(backend => {
-            let luma = LumaReference::pair(sink.info(), &block, offset);
-            let fast = tip_fullpel_motion_cell(backend, splot_recon::KernelSelection::default(), &block, (at, mvs), &luma, (&mut fast_sums, 0));
+            let luma = LumaReference::pair(sink.info(), splot_recon::KernelSelection::default(), &block, offset);
+            let fast = tip_fullpel_motion_cell(backend, &block, (at, mvs), &luma, (&mut fast_sums, 0));
             let full = if block.search_refinemv && search_range_allowed(mvs) {
-                tip_refinemv_optflow_motion_cell(backend, splot_recon::KernelSelection::default(), &block, (at, mvs), &mut TipSearchScratch::default(), &luma, &mut Default::default(), (&mut full_sums, 0)).unwrap().unwrap()
+                tip_refinemv_optflow_motion_cell(backend, &block, (at, mvs), &mut TipSearchScratch::default(), &luma, &mut Default::default(), (&mut full_sums, 0)).unwrap().unwrap()
             } else {
                 super::super::optflow::tip_unit_motion_cell(backend, &block, (at, mvs), &luma, (&mut full_sums, 0)).unwrap()
             };
@@ -113,10 +113,10 @@ helpers! {
         for r in &[reference::<T>(bd, &[]), ramp::<T>(bd, 3)] {
             for (x, y, v) in [(16, 8, mv(3, 5)), (0, 0, mv(-9, -13)), (40, 24, mv(7, -1)), (8, 16, mv(-44, 60)), (24, 16, mv(0, 0))] {
                 let (block, area, mut whole, mut centre) = (([x, y], [24; 2]), Some((v, [16; 2])), [0u16; 576], [u16::MAX; 576]);
-                let luma = LumaReference::new(sink.info(), ReferencePlanes::settled(r), ByteOffset::new(0));
+                let luma = LumaReference::new(sink.info(), splot_recon::KernelSelection::default(), ReferencePlanes::settled(r), ByteOffset::new(0));
                 crate::test_support::with_auto_backend!(backend => {
-                    super::super::optflow::initial_luma_prediction::<_, 0>(backend, splot_recon::KernelSelection::default(), &luma, block, v, area, &mut whole).unwrap();
-                    super::super::optflow::initial_luma_prediction::<_, 2>(backend, splot_recon::KernelSelection::default(), &luma, block, v, area, &mut centre).unwrap();
+                    super::super::optflow::initial_luma_prediction::<_, 0>(backend, &luma, block, v, area, &mut whole).unwrap();
+                    super::super::optflow::initial_luma_prediction::<_, 2>(backend, &luma, block, v, area, &mut centre).unwrap();
                 });
                 for (i, (&w, &c)) in whole.iter().zip(&centre).enumerate() {
                     let inside = (2..22).contains(&(i / 24)) && (2..22).contains(&(i % 24));
@@ -139,14 +139,14 @@ test_fns! {
         let sink = CurrentFrameSurface::Frame(&mut ws);
         let (past, still) = ([16, 16], [mv(0, 0); 2]);
         let block = unit_block([r; 2], McBlockRect::from_luma_rect(16, 8, 8, 8), still, case(0, 0, false, true, Some(6), true));
-        let luma = LumaReference::pair(sink.info(), &block, ByteOffset::new(0));
+        let luma = LumaReference::pair(sink.info(), splot_recon::KernelSelection::default(), &block, ByteOffset::new(0));
         for mvs in [[mv(8, 0); 2], [mv(0, 0), mv(8, 0)]] {
-            assert_eq!(crate::test_support::with_auto_backend!(b => tip_fullpel_motion_cell(b, splot_recon::KernelSelection::default(), &block, (past, mvs), &luma, (&mut OptflowSums::default(), 0))), None);
+            assert_eq!(crate::test_support::with_auto_backend!(b => tip_fullpel_motion_cell(b, &block, (past, mvs), &luma, (&mut OptflowSums::default(), 0))), None);
         }
         let info = ws.info();
         let predict = |y: i32| {
-            let (luma, mut out) = (LumaReference::new(info, r, ByteOffset::new(0)), [0u16; 64]);
-            crate::test_support::with_auto_backend!(b => super::super::optflow::initial_luma_prediction::<_, 0>(b, splot_recon::KernelSelection::default(), &luma, ([16, y], [8; 2]), mv(3, 5), None, &mut out))
+            let (luma, mut out) = (LumaReference::new(info, splot_recon::KernelSelection::default(), r, ByteOffset::new(0)), [0u16; 64]);
+            crate::test_support::with_auto_backend!(b => super::super::optflow::initial_luma_prediction::<_, 0>(b, &luma, ([16, y], [8; 2]), mv(3, 5), None, &mut out))
         };
         assert!(predict(8).is_ok() && predict(24).is_err());
     }

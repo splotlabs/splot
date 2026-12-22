@@ -160,25 +160,10 @@ fn widen<S: Simd>(simd: S, narrow: &[i16], output: &mut [i32]) {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[cold]
-#[inline(never)]
-fn predict_u8_v4(
-    backend: SimdBackend,
-    v4: splot_core::simd::Avx512V4,
-    block: &Block<'_, u8>,
-    sink: &mut Sink<'_>,
-) {
-    if ((block.w >= 32 && block.horizontal.is_some() && block.vertical.is_some())
-        || (block.w >= 64 && (block.horizontal.is_some() || block.vertical.is_some())))
-        && crate::avx512_v4::subpel_u8_predict(v4, block, sink)
-    {
-        return;
-    }
-    kernel_or!(
-        backend,
-        predict(block, sink),
-        block::portable(backend, block, sink, None)
-    );
+#[inline]
+const fn v4_single_eligible(block: &Block<'_, u8>) -> bool {
+    (block.w >= 32 && block.horizontal.is_some() && block.vertical.is_some())
+        || (block.w >= 64 && (block.horizontal.is_some() || block.vertical.is_some()))
 }
 
 #[inline]
@@ -189,8 +174,11 @@ fn predict_u8(
     sink: &mut Sink<'_>,
 ) {
     #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = kernels.avx512_v4() {
-        return predict_u8_v4(backend, v4, block, sink);
+    if let Some(v4) = kernels.avx512_v4()
+        && v4_single_eligible(block)
+        && crate::avx512_v4::subpel_u8_predict(v4, block, sink)
+    {
+        return;
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = kernels;
@@ -198,29 +186,6 @@ fn predict_u8(
         backend,
         predict(block, sink),
         block::portable(backend, block, sink, None)
-    );
-}
-
-#[cfg(target_arch = "x86_64")]
-#[cold]
-#[inline(never)]
-fn put_u8_v4(
-    backend: SimdBackend,
-    v4: splot_core::simd::Avx512V4,
-    block: &Block<'_, u8>,
-    output: &mut [u8],
-    stride: usize,
-) {
-    if ((block.w >= 32 && block.horizontal.is_some() && block.vertical.is_some())
-        || (block.w >= 64 && (block.horizontal.is_some() || block.vertical.is_some())))
-        && crate::avx512_v4::subpel_u8_put(v4, block, output, stride)
-    {
-        return;
-    }
-    kernel_or!(
-        backend,
-        put(block, output, stride),
-        block::portable(backend, block, &mut Sink::Put { output, stride }, None)
     );
 }
 
@@ -238,8 +203,11 @@ pub(super) fn put(
     }
     if fits(block) {
         #[cfg(target_arch = "x86_64")]
-        if let Some(v4) = kernels.avx512_v4() {
-            return put_u8_v4(backend, v4, block, output, stride);
+        if let Some(v4) = kernels.avx512_v4()
+            && v4_single_eligible(block)
+            && crate::avx512_v4::subpel_u8_put(v4, block, output, stride)
+        {
+            return;
         }
         kernel_or!(
             backend,
@@ -258,31 +226,19 @@ pub(super) fn put(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[cold]
 #[inline(never)]
-fn put_pair_v4(
-    backend: SimdBackend,
+fn try_put_pair_v4(
     v4: splot_core::simd::Avx512V4,
     blocks: [&Block<'_, u8>; 2],
-    mut outputs: [(&mut [u8], usize); 2],
-) {
-    if blocks[0].w >= 32
+    outputs: &mut [(&mut [u8], usize); 2],
+) -> bool {
+    blocks[0].w >= 32
         && blocks[0].horizontal.is_some()
         && blocks[0].vertical.is_some()
         && blocks[1].horizontal.is_some()
         && blocks[1].vertical.is_some()
         && crate::avx512_v4::subpel_u8_put(v4, blocks[0], outputs[0].0, outputs[0].1)
         && crate::avx512_v4::subpel_u8_put(v4, blocks[1], outputs[1].0, outputs[1].1)
-    {
-        return;
-    }
-    kernel_or!(
-        backend,
-        put_pair(blocks, outputs.each_mut().map(|(o, s)| (&mut **o, *s))),
-        for (b, (output, stride)) in blocks.into_iter().zip(outputs) {
-            block::portable(backend, b, &mut Sink::Put { output, stride }, None);
-        }
-    );
 }
 
 #[inline]
@@ -295,8 +251,11 @@ pub(super) fn put_pair(
     let filtered = blocks[0].horizontal.is_some() || blocks[0].vertical.is_some();
     if filtered && fits(blocks[0]) {
         #[cfg(target_arch = "x86_64")]
-        if let Some(v4) = kernels.avx512_v4() {
-            return put_pair_v4(backend, v4, blocks, outputs);
+        if let Some(v4) = kernels.avx512_v4()
+            && blocks[0].w >= 32
+            && try_put_pair_v4(v4, blocks, &mut outputs)
+        {
+            return;
         }
         kernel_or!(
             backend,
@@ -448,19 +407,15 @@ fn compound_many_base<const P: usize>(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[cold]
 #[inline(never)]
-fn compound_many_v4<const P: usize>(
-    backend: SimdBackend,
-    kernels: KernelSelection,
+fn try_compound_many_v4<const P: usize>(
     v4: splot_core::simd::Avx512V4,
     pairs: [[&Block<'_, u8>; 2]; P],
     forward: i32,
-    mut outputs: [(&mut [u8], usize); P],
-) {
+    outputs: &mut [(&mut [u8], usize); P],
+) -> bool {
     match path(pairs[0]) {
         Path::Cell if pairs[0][0].w == 8 && pairs[0][0].h == 8 => {
-            let mut ok = true;
             for i in 0..P {
                 if !crate::avx512_v4::subpel_u8_compound_cell(
                     v4,
@@ -469,13 +424,10 @@ fn compound_many_v4<const P: usize>(
                     outputs[i].0,
                     outputs[i].1,
                 ) {
-                    ok = false;
-                    break;
+                    return false;
                 }
             }
-            if ok {
-                return;
-            }
+            true
         }
         Path::Strips
             if pairs[0][0].w >= 32
@@ -513,17 +465,14 @@ fn compound_many_v4<const P: usize>(
                     }
                 }
             });
-            if ok {
-                return;
-            }
+            ok
         }
         Path::Fullpel if P == 1 && forward == 8 && pairs[0][0].w >= 64 => {
             crate::avx512_v4::subpel_u8_still_average64(v4, pairs[0], outputs[0].0, outputs[0].1);
-            return;
+            true
         }
-        _ => {}
+        _ => false,
     }
-    compound_many_base(backend, kernels, pairs, forward, outputs);
 }
 
 #[expect(clippy::inline_always, reason = "measured compound hot path")]
@@ -533,13 +482,18 @@ fn compound_many<const P: usize>(
     kernels: KernelSelection,
     pairs: [[&Block<'_, u8>; 2]; P],
     forward: i32,
-    outputs: [(&mut [u8], usize); P],
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))] mut outputs: [(&mut [u8], usize);
+        P],
 ) {
     #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = kernels.avx512_v4() {
-        return compound_many_v4(backend, kernels, v4, pairs, forward, outputs);
+    if let Some(v4) = kernels.avx512_v4()
+        && try_compound_many_v4(v4, pairs, forward, &mut outputs)
+    {
+        return;
     }
-    compound_many_base(backend, kernels, pairs, forward, outputs);
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = kernels;
+    compound_many_base(backend, KernelSelection::default(), pairs, forward, outputs);
 }
 
 pub(super) fn compound(
@@ -591,34 +545,6 @@ fn compound_windows_base(
     )
 }
 
-#[cfg(target_arch = "x86_64")]
-#[cold]
-#[inline(never)]
-#[expect(clippy::too_many_arguments)]
-fn compound_windows_v4(
-    backend: SimdBackend,
-    kernels: KernelSelection,
-    v4: splot_core::simd::Avx512V4,
-    views: [&PlaneSlice<'_, u8>; 2],
-    windows: &[Window; 2],
-    bounds: [[i32; 4]; 2],
-    forward: i32,
-    output: &mut [u8],
-    stride: usize,
-) -> bool {
-    if windows[0].w == 8
-        && windows[0].h == 8
-        && crate::avx512_v4::subpel_u8_compound_windows(
-            v4, views, windows, bounds, forward, output, stride,
-        )
-    {
-        return true;
-    }
-    compound_windows_base(
-        backend, kernels, views, windows, bounds, forward, output, stride,
-    )
-}
-
 #[expect(clippy::too_many_arguments)]
 pub(super) fn compound_windows(
     backend: SimdBackend,
@@ -631,13 +557,26 @@ pub(super) fn compound_windows(
     stride: usize,
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = kernels.avx512_v4() {
-        return compound_windows_v4(
-            backend, kernels, v4, views, windows, bounds, forward, output, stride,
-        );
+    if let Some(v4) = kernels.avx512_v4()
+        && windows[0].w == 8
+        && windows[0].h == 8
+        && crate::avx512_v4::subpel_u8_compound_windows(
+            v4, views, windows, bounds, forward, output, stride,
+        )
+    {
+        return true;
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = kernels;
     compound_windows_base(
-        backend, kernels, views, windows, bounds, forward, output, stride,
+        backend,
+        KernelSelection::default(),
+        views,
+        windows,
+        bounds,
+        forward,
+        output,
+        stride,
     )
 }
 

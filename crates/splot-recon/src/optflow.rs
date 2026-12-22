@@ -157,7 +157,6 @@ type Block<'a, P> = ([&'a [P]; 2], [usize; 2], usize, [usize; 2], usize);
 type Tile<'a, P> = ([&'a [P]; 2], [usize; 2], usize);
 
 #[cfg(target_arch = "x86_64")]
-#[cold]
 #[inline(never)]
 fn block_deltas_v4<S: Simd, P: ReconSample>(
     simd: S,

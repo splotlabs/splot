@@ -874,10 +874,7 @@ fn window_origin8_v4(
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-pub(crate) fn alone8_v4(
-    placements: &[CellPlacement; 2],
-    frame: Option<(usize, usize)>,
-) -> [u64; 2] {
+fn alone8_v4(placements: &[CellPlacement; 2], frame: Option<(usize, usize)>) -> [u64; 2] {
     let Some((fw, fh)) = frame else {
         return [0; 2];
     };

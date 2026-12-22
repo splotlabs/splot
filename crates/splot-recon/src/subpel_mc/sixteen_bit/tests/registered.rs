@@ -119,29 +119,10 @@ fn kernel_timing_word_interpolation() {
                 }
             },
             |blks, out, st, _| {
-                if !crate::avx512_v4::subpel_u16_compound_cell(v4, blks, CLIP, out, st)
-                    && let Some(tok) = backend.avx2_token()
-                {
+                if let Some(tok) = backend.avx2_token() {
                     native::compound_cell(tok, blks, CLIP, out, st);
                 }
             },
-        );
-        register_cell_routes(
-            "avx512",
-            &v4fix,
-            &input,
-            |vs, ws, out, st| {
-                crate::avx512_v4::subpel_u16_compound_windows(
-                    v4,
-                    vs,
-                    ws,
-                    [BOUNDS; 2],
-                    CLIP,
-                    out,
-                    st,
-                )
-            },
-            |pls, sh, cells| crate::avx512_v4::subpel_u16_program(v4, pls, sh, cells, CLIP),
         );
     }
 }

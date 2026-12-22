@@ -1344,19 +1344,26 @@ fn block_lines<S: Simd, P: LineSample, const L: usize>(
     out: &mut [P],
     stride: usize,
 ) -> Result<()> {
-    if P::try_block_lines(
-        #[cfg(target_arch = "x86_64")]
-        avx2,
-        kernels,
-        edge,
-        (filter, step, mrl),
-        L,
-        count,
-        out,
-        stride,
-    ) {
+    if L >= 16
+        && P::try_block_lines(
+            #[cfg(target_arch = "x86_64")]
+            avx2,
+            kernels,
+            edge,
+            (filter, step, mrl),
+            L,
+            count,
+            out,
+            stride,
+        )
+    {
         return Ok(());
     }
+    let line_kernels = if L >= 33 {
+        kernels
+    } else {
+        KernelSelection::default()
+    };
     let lead = usize::from(filter == LineFilter::Idif);
     let mut idx = mrl * step;
     for row in out.chunks_mut(stride).take(count) {
@@ -1370,7 +1377,7 @@ fn block_lines<S: Simd, P: LineSample, const L: usize>(
             simd,
             #[cfg(target_arch = "x86_64")]
             avx2,
-            kernels,
+            line_kernels,
             filter,
             ((idx >> 6) + lead).min(edge.end),
             ((idx >> 1) & 31) as u16,
@@ -1602,12 +1609,17 @@ pub(super) fn write_middle<P: LineSample>(
     #[cfg(target_arch = "x86_64")]
     let avx2 = backend.avx2_token();
     splot_core::with_simd!(backend, simd => {
+        let line_kernels = if width > 32 || height > 32 {
+            kernels
+        } else {
+            KernelSelection::default()
+        };
         let run = |edge: &PaddedEdge<P>, (first, shift): (usize, u16), out: &mut [P]| {
             edge.line(
                 simd,
                 #[cfg(target_arch = "x86_64")]
                 avx2,
-                kernels,
+                line_kernels,
                 filter,
                 first,
                 shift,
