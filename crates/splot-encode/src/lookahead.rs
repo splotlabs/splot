@@ -23,7 +23,7 @@ use crate::config::Config;
 use crate::frame::SourceFrame;
 use crate::hme::{self, FrameMotion, Plane, Pyramid};
 use crate::kernels::motion::{Motion, sad8x8};
-use crate::kernels::{intra_costs8x8, kernels, satd8x8};
+use crate::kernels::{intra_costs8x8, satd8x8};
 use crate::preset::PresetParams;
 
 /// The open-loop motion of `(frame, reference)` pairs of display indices.
@@ -177,33 +177,28 @@ impl Lookahead {
         let Some(previous) = display_index.checked_sub(1) else {
             return false;
         };
-        let ratio = if self.fast_analysis && display_index > 1 {
-            let Some(ratio) = self.fast_scene_cut_ratio(display_index, previous) else {
+        let (intra_sum, best_sum) = if self.fast_analysis && display_index > 1 {
+            let Some(costs) = self.fast_scene_cut_costs(display_index, previous) else {
                 return false;
             };
-            ratio
+            costs
         } else {
-            let Some(searched) = self.search_pair((display_index, previous)) else {
+            let pair = (display_index, previous);
+            let Some(searched) = self.search_pair(pair) else {
                 return false;
             };
-            self.keep((display_index, previous), searched);
-            let (Some(intra), Some(motion)) = (
-                self.intra(display_index),
-                self.motion.get(&(display_index, previous)),
-            ) else {
+            let Some(intra) = self.intra(display_index) else {
                 return false;
             };
-            let intra_sum: u64 = intra.iter().map(|&cost| u64::from(cost)).sum();
-            let best_sum: u64 = intra
-                .iter()
-                .zip(motion)
-                .map(|(&intra, inter)| u64::from(intra.min(inter.cost)))
-                .sum();
-            best_sum * 100 / intra_sum.max(1)
+            let (mut sum, mut best) = (0u64, 0u64);
+            for (&cost, inter) in intra.iter().zip(&searched.1) {
+                sum += u64::from(cost);
+                best += u64::from(cost.min(inter.cost));
+            }
+            self.keep(pair, searched);
+            (sum, best)
         };
-        let intra_sum: u64 = self
-            .intra(display_index)
-            .map_or(0, |intra| intra.iter().map(|&c| u64::from(c)).sum());
+        let ratio = best_sum * 100 / intra_sum.max(1);
         let cut = intra_sum >= MIN_CUT_INTRA_PER_BLOCK * (self.cols * self.rows) as u64
             && ratio >= SCENE_CUT_PERCENT
             && if self.fast_analysis && !self.has_prev_ratio {
@@ -216,8 +211,9 @@ impl Lookahead {
         cut
     }
 
-    /// Coarse scene-cut ratio at the analysis pyramid level without running full HME.
-    fn fast_scene_cut_ratio(&self, current: u64, previous: u64) -> Option<u64> {
+    /// Coarse scene-cut costs without full HME. Pyramid padding covers the
+    /// entire ±4 window even for the last partial analysis block.
+    fn fast_scene_cut_costs(&self, current: u64, previous: u64) -> Option<(u64, u64)> {
         let (now, then) = (self.frame(current)?, self.frame(previous)?);
         let level = self.shift as usize;
         let (cur_p, ref_p) = (now.pyramid.level(level), then.pyramid.level(level));
@@ -225,40 +221,32 @@ impl Lookahead {
         if intra.is_empty() {
             return None;
         }
-        let radius = 4i32;
         let mut intra_sum = 0u64;
         let mut best_sum = 0u64;
-        let kernels = kernels();
         for row in 0..self.rows {
             for col in 0..self.cols {
-                let intra_cost = u64::from(intra[row * self.cols + col]);
-                intra_sum += intra_cost;
-                let (x, y) = ((col * BLOCK) as i32, (row * BLOCK) as i32);
-                let mut best_sad = u32::MAX;
-                if let Some(src) = cur_p.block(x, y, BLOCK, BLOCK) {
-                    let mut sads = [[0u32; 4]];
-                    for dy in [-radius, -2, 0, 2, radius] {
-                        for gx in [-radius, 0, radius] {
-                            let gx = if gx == radius { 1 } else { gx };
-                            if let Some(cand) = ref_p.block(x + gx, y + dy, BLOCK + 3, BLOCK) {
-                                kernels.sad8x8_x4(
-                                    (src, cur_p.stride),
-                                    (cand, ref_p.stride),
-                                    1,
-                                    &mut sads,
-                                );
-                                best_sad = best_sad.min(
-                                    sads[0][0].min(sads[0][1]).min(sads[0][2]).min(sads[0][3]),
-                                );
-                            }
-                        }
-                    }
+                let intra_cost = intra[row * self.cols + col];
+                if intra_cost == 0 {
+                    continue;
                 }
-                let scaled_sad = u64::from(best_sad).saturating_add(u64::from(best_sad) >> 2);
-                best_sum += intra_cost.min(scaled_sad);
+                intra_sum += u64::from(intra_cost);
+                let (x, y) = ((col * BLOCK) as i32, (row * BLOCK) as i32);
+                let src = cur_p.block(x, y, BLOCK, BLOCK)?;
+                let window = ref_p.block(x - 4, y - 4, BLOCK + 8, BLOCK + 8)?;
+                let (ss, rs) = (cur_p.stride, ref_p.stride);
+                let centre = &window[4 * rs + 4..];
+                if (0..BLOCK).all(|r| src[r * ss..][..BLOCK] == centre[r * rs..][..BLOCK]) {
+                    continue;
+                }
+                let offsets = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+                let best_sad = [0, 2, 4, 6, 8]
+                    .into_iter()
+                    .flat_map(|dy| sad8x8((src, ss), (&window[dy * rs..], rs), offsets))
+                    .min()?;
+                best_sum += u64::from(intra_cost.min(fast_cost(best_sad)));
             }
         }
-        Some(best_sum * 100 / intra_sum.max(1))
+        Some((intra_sum, best_sum))
     }
 
     /// Drops the frames before the last planned frame, which `next` follows,
@@ -457,7 +445,7 @@ impl Lookahead {
                     intra_costs8x8((source, plane.stride), above, left, self.fast_analysis);
                 let best = dc.min(vertical).min(horizontal);
                 let cost = if self.fast_analysis {
-                    best + (best >> 2)
+                    fast_cost(best)
                 } else {
                     best
                 };
@@ -485,15 +473,24 @@ impl Lookahead {
             for col in 0..self.cols {
                 let at = ((col * BLOCK) as i32, (row * BLOCK) as i32);
                 let parent = blocks.get(row * stride + col);
+                let samples = |[x, y]: [i32; 2]| {
+                    let src = planes.0.block(at.0, at.1, BLOCK, BLOCK)?;
+                    let pred = planes.1.block(at.0 + x, at.1 + y, BLOCK, BLOCK)?;
+                    Some(((src, planes.0.stride), (pred, planes.1.stride)))
+                };
                 let chosen = if self.fast_analysis {
-                    parent.filter(|f| f.sad != u32::MAX).map(scaled)
+                    parent
+                        .filter(|f| f.sad != u32::MAX)
+                        .map(scaled)
+                        .and_then(|mv| {
+                            let (a, b) = samples(mv)?;
+                            Some((fast_cost(sad8x8(a, b, [0])[0]), mv))
+                        })
                 } else {
                     let sub =
                         |i: usize| sub_blocks.get((2 * row + i / 2) * sub_stride + 2 * col + i % 2);
                     let found = [parent].into_iter().chain((0..4).map(sub));
-                    let left = (col > 0)
-                        .then(|| out[out.len() - 1].mv)
-                        .map(|(x, y)| [x, y]);
+                    let left = out.last().map(|b| [b.mv.0, b.mv.1]);
                     let (mut centres, mut count) = ([[0; 2]; 6], 0);
                     for centre in found.flatten().map(scaled).chain(left) {
                         if !centres[..count].contains(&centre) {
@@ -501,38 +498,24 @@ impl Lookahead {
                             count += 1;
                         }
                     }
-                    centres[..count]
-                        .iter()
-                        .filter_map(|&centre| hme::best_near(planes, at, centre))
-                        .min_by_key(|&(sad, _)| sad)
-                        .map(|(_, mv)| mv)
+                    hme::best_near(planes, at, &centres[..count]).and_then(|(sad, mv)| {
+                        if sad == 0 {
+                            return Some((0, mv));
+                        }
+                        let (a, b) = samples(mv)?;
+                        Some((u32::try_from(satd8x8(a, b)).unwrap_or(u32::MAX), mv))
+                    })
                 };
-                let cost = chosen.and_then(|mv| {
-                    let src = planes.0.block(at.0, at.1, BLOCK, BLOCK)?;
-                    let pred = planes.1.block(at.0 + mv[0], at.1 + mv[1], BLOCK, BLOCK)?;
-                    let (a, b) = ((src, planes.0.stride), (pred, planes.1.stride));
-                    let cost = if self.fast_analysis {
-                        let [sad] = sad8x8(a, b, [0]);
-                        sad + (sad >> 2)
-                    } else {
-                        u32::try_from(satd8x8(a, b)).unwrap_or(u32::MAX)
-                    };
-                    Some((cost, mv))
-                });
-                out.push(cost.map_or(
-                    BlockMotion {
-                        cost: u32::MAX,
-                        mv: (0, 0),
-                    },
-                    |(cost, mv)| BlockMotion {
-                        cost,
-                        mv: (mv[0], mv[1]),
-                    },
-                ));
+                let (cost, [x, y]) = chosen.unwrap_or((u32::MAX, [0, 0]));
+                out.push(BlockMotion { cost, mv: (x, y) });
             }
             out
         })
     }
+}
+
+fn fast_cost(sad: u32) -> u32 {
+    sad + (sad >> 2)
 }
 
 /// Maps `items` in input order, using `pool` when there is one and more than
@@ -579,19 +562,16 @@ pub(crate) mod tests {
         let mut lookahead = Lookahead::new(&config, config.preset.params(), None);
         assert_eq!(lookahead.grid(), (6, 4));
         assert!(!lookahead.push(&frame(&config, 0, 0, 0), 0));
-        assert!(
-            !lookahead.push(&frame(&config, 1, 4, 0), 1),
-            "a pan is no cut"
-        );
+        assert!(!lookahead.push(&frame(&config, 1, 4, 0), 1));
+        let costs = lookahead.fast_scene_cut_costs(1, 0).unwrap();
         let motion = lookahead.motion(1, 0).unwrap();
         assert!(
             motion.iter().filter(|block| block.mv == (-2, 0)).count() >= 18,
             "{motion:?}"
         );
-        assert!(
-            lookahead.push(&frame(&config, 2, 4, 1), 2),
-            "a new texture is a cut"
-        );
+        assert!(lookahead.push(&frame(&config, 2, 4, 1), 2));
+        let (intra, inter) = lookahead.fast_scene_cut_costs(2, 1).unwrap();
+        assert!(inter * costs.0 > costs.1 * intra);
         lookahead.retain_from(2, 2);
         assert!(lookahead.intra(0).is_none() && lookahead.motion(1, 0).is_none());
         assert!(lookahead.motion(2, 1).is_some());
@@ -637,6 +617,8 @@ pub(crate) mod tests {
         lookahead.push(&frame(&config, 0, 0, 0), 0);
         lookahead.push(&frame(&config, 1, 1, 0), 1);
         assert_eq!(lookahead.grid(), (1, 1));
+        let cost = u64::from(lookahead.intra(1).unwrap()[0]);
+        assert_eq!(lookahead.fast_scene_cut_costs(1, 1), Some((cost, 0)));
         let motion = lookahead.motion(1, 0).unwrap();
         assert!(motion.len() == 1 && motion[0].cost < u32::MAX, "{motion:?}");
     }
