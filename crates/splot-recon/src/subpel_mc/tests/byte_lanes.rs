@@ -283,7 +283,7 @@ fn block_entries_and_cells_match_oracle() {
         &mut [0u8; 256],
         16
     ));
-    fullpel_cells(crate::test_backend(), None);
+    host_backends().for_each(|be| fullpel_cells(be, None));
 }
 
 #[test]
@@ -306,64 +306,62 @@ fn kernel_timing_fullpel_cells() {
 
 fn fullpel_cells(backend: SimdBackend, fixture: Option<&Fixture<'_>>) {
     let reg = fixture.map(|base| (base, backend.kind().as_str()));
-    let wts: &[i16] = if fixture.is_some() {
-        &[8, 11]
-    } else {
-        &[-5, 0, 8, 11, 16, 40]
-    };
+    let mut seed = 0x9E37_79B9;
     for depth in [BitDepth::Eight, BitDepth::Ten] {
         let max = depth.max_sample();
-        let words = [1, 4].map(|salt| {
-            std::array::from_fn(|i| match (i * 7 + salt) % 5 {
-                0 => 0,
-                1 => max,
-                _ => ((i * 37 + salt * 101) % (usize::from(max) + 1)) as u16,
-            })
-        });
-        let bytes = words.map(|plane| plane.map(|v| v as u8));
-        for size in [4, 8] {
-            for &wt in wts {
-                if depth == BitDepth::Eight {
-                    check_fullpel_cell((depth, size, wt), &bytes, 0xa5, reg, |src, dst| {
-                        cell::fullpel_u8(
-                            backend,
-                            src,
-                            CELL_ORIGINS,
-                            size,
-                            i32::from(wt),
-                            dst,
-                            CELL_DST_STRIDE,
-                        )
-                    });
-                }
-                if depth == BitDepth::Ten || fixture.is_none() {
-                    check_fullpel_cell((depth, size, wt), &words, 0xabcd, reg, |src, dst| {
-                        cell::fullpel_u16(
-                            backend,
-                            src,
-                            CELL_ORIGINS,
-                            size,
-                            (i32::from(wt), max),
-                            dst,
-                            CELL_DST_STRIDE,
-                        )
-                    });
+        for kind in 0..if reg.is_some() { 1 } else { 4 } {
+            let words = [1, 4].map(|salt| {
+                std::array::from_fn(|i| match kind {
+                    1 => u16::MAX * u16::from((i + salt) % 2 == 0),
+                    2 => crate::lcg_next(&mut seed) as u16 & max,
+                    3 => crate::lcg_next(&mut seed) as u16,
+                    _ => match (i * 7 + salt) % 5 {
+                        0 => 0,
+                        1 => max,
+                        _ => ((i * 37 + salt * 101) % (usize::from(max) + 1)) as u16,
+                    },
+                })
+            });
+            let bytes = words.map(|plane| plane.map(|v| v as u8));
+            for size in [4, 8] {
+                for weight in (-1..=17).chain([-5, 40]) {
+                    if reg.is_some() && !matches!(weight, 8 | 11) {
+                        continue;
+                    }
+                    let key = (depth, size, weight);
+                    if depth == BitDepth::Eight {
+                        check_fullpel_cell(backend, key, &bytes, 0xa5, reg);
+                    }
+                    if depth == BitDepth::Ten || reg.is_none() {
+                        check_fullpel_cell(backend, key, &words, 0xabcd, reg);
+                    }
                 }
             }
         }
     }
 }
 
-fn check_fullpel_cell<T: Copy + Into<u16>>(
+fn check_fullpel_cell<T: crate::intra_dc_math::IntraLaneSample + Into<u16>>(
+    backend: SimdBackend,
     (depth, size, weight): (BitDepth, usize, i16),
     input: &[[T; CELL_SRC_STRIDE * CELL_SRC_ROWS]; 2],
     guard: T,
     reg: Option<(&Fixture<'_>, &str)>,
-    mut call: impl FnMut([(&[T], usize); 2], &mut [T]) -> bool,
 ) {
     let srcs = input.each_ref().map(|pl| (&pl[..], CELL_SRC_STRIDE));
+    let clip = (i32::from(weight), depth.max_sample());
     let mut dst = vec![guard; CELL_DST_STRIDE * size + 2];
-    let mut run = |out: &mut [T]| call(black_box(srcs), &mut out[1..]);
+    let run = |out: &mut [T]| {
+        cell::fullpel(
+            backend,
+            black_box(srcs),
+            CELL_ORIGINS,
+            size,
+            clip,
+            &mut out[1..],
+            CELL_DST_STRIDE,
+        )
+    };
     let check = |out: &[T], stored: bool| {
         let valid = (0..=16).contains(&weight);
         assert_eq!((stored, out[0].into()), (valid, guard.into()));

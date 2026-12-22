@@ -10,7 +10,7 @@
 
 use super::super::CellPlacement;
 use super::super::block::{Block, Geometry, Sink, Taps, Window};
-use super::super::cell::{Cell, Plane, Shape, Written, alone, cover, fullpel_u16_simd};
+use super::super::cell::{Cell, Plane, Shape, Written, alone, cover, fullpel_simd};
 use super::super::eight_bit::neon::{Reads, Sums, neon_tap_sums, reads, slide, sums32};
 use super::super::rows::{self, Average, Out, Prep, Put};
 use crate::PlaneSlice;
@@ -163,7 +163,7 @@ fn store_placed<const W: usize>(
     if still(a) && still(b) && alone == [0; 2] && (0..=16).contains(&forward) {
         let sources = [(sources[0], a.0.stride), (sources[1], b.0.stride)];
         let clip = (forward, vgetq_lane_u16::<0>(max));
-        fullpel_u16_simd(t, sources, [a.0.base, b.0.base], W, clip, output, stride);
+        fullpel_simd(t, sources, [a.0.base, b.0.base], W, clip, output, stride);
         return;
     }
     let cells = [(sources[0], a), (sources[1], b)];
