@@ -359,18 +359,10 @@ fn copy_temporal_frame_filter(
     let Some(facts) = state.valid_facts(slot) else {
         return;
     };
-    let counts = facts.lr_frame_filter_class_counts;
-    let ref_plane = if counts.get(plane).copied().unwrap_or(0) > 0 {
-        plane
-    } else if plane == 1 || plane == 2 {
-        3 - plane
-    } else {
+    let Some(ref_plane) = facts.lr_filter_plane(plane) else {
         return;
     };
-    let class_count = counts.get(ref_plane).copied().unwrap_or(0);
-    if class_count == 0 {
-        return;
-    }
+    let class_count = facts.lr_frame_filter_class_counts[ref_plane];
     if plane == 0 {
         pp.num_filter_classes = Some(class_count);
     }
