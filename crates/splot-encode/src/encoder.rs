@@ -6,7 +6,7 @@
 //! order, which outputs the frames in send order. A call codes only as far as
 //! its packet needs, and [`Encoder::progress`] reports how far a call has come.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
 use crate::encoder_syntax::{FrameStart, TileEnd};
@@ -970,8 +970,6 @@ impl Encoder {
             },
             noise,
         });
-        self.lookahead
-            .prefetch_pairs(&plan_motion_pairs(&plan, coded_before, dpb_multi_ref));
         let extra_q = u16::from(self.config.bit_depth.bits() - 8) * 24;
         let base_q8 = self.base_qindex_estimate().saturating_sub(extra_q).min(255) as u8;
         let tpl_opts = tpl::TplOptions {
@@ -1929,46 +1927,6 @@ fn plan_info(window: &[FramePlanInfo], frame: &GopFrame) -> Option<FramePlanInfo
         .iter()
         .find(|info| info.display_index == frame.display_index)
         .copied()
-}
-
-/// Collects the `(frame, reference)` open-loop motion pairs queried for `plan`
-/// in coding order.
-fn plan_motion_pairs(
-    plan: &[GopFrame],
-    coded_before: Option<u64>,
-    dpb_multi_ref: bool,
-) -> Vec<(u64, u64)> {
-    let mut coded: BTreeSet<u64> = coded_before.into_iter().collect();
-    let mut dpb = tpl::DpbRefs::new(coded_before);
-    let mut pairs = Vec::with_capacity(plan.len() * 2);
-    for frame in plan {
-        let display = frame.display_index;
-        if dpb_multi_ref {
-            for reference in dpb.next_refs(frame).into_iter().flatten() {
-                pairs.push((display, reference));
-            }
-        } else {
-            if frame.frame_type == FrameType::Key {
-                coded.clear();
-            }
-            if let Some(&past) = coded.range(..display).next_back() {
-                pairs.push((display, past));
-            }
-            if let Some(&future) = coded
-                .range((
-                    core::ops::Bound::Excluded(display),
-                    core::ops::Bound::Unbounded,
-                ))
-                .next()
-            {
-                pairs.push((display, future));
-            }
-            if frame.refresh_frame_flags != 0 {
-                coded.insert(display);
-            }
-        }
-    }
-    pairs
 }
 
 /// The hidden and the shown frames coded after `steps[0]` in its temporal
