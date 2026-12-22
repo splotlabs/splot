@@ -292,7 +292,7 @@ pub(super) fn sad8x8_x4_simd(
 }
 
 #[inline]
-fn load8<S: Simd, T: ReconSample>(simd: S, row: &[T]) -> u16x8<S> {
+pub(super) fn load8<S: Simd, T: ReconSample>(simd: S, row: &[T]) -> u16x8<S> {
     if let Some(words) = T::u16_slice(row) {
         return u16x8::from_slice(simd, &words[..8]);
     }
