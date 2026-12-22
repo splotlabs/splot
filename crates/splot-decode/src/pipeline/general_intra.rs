@@ -87,7 +87,6 @@ impl GeneralIntraReconCommand {
 
         #[expect(clippy::too_many_arguments)]
         pub(crate) fn reconstruct[T: ReconSample](&self, be: splot_core::simd::SimdBackend, arena: &ResidualPlaneArena, coeffs_arena: &[i32], scratch: &mut GeneralIntraReconScratch<T>, ws: &mut CurrentFrameWorkspace<T>, block_decoded: &mut tp::TileBlockDecodedState, tile_offset: ByteOffset) -> Result<()> => {
-            if !scratch.residual.quantizer.is_frame_bound() { scratch.residual.quantizer.refresh_unbound(); }
             scratch.residual.quantizer.set_segment(usize::from(self.segment_id));
             let step = ReconStep { backend: be, frame: arena.frame, scratch, workspace: ws, qindex: self.qindex, intra_edge: self.intra_edge, luma_context: self.luma_transform_type_context };
             arena.reconstruct(self.planes(), step, block_decoded, coeffs_arena)

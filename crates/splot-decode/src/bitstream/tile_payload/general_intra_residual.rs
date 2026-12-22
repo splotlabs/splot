@@ -258,7 +258,7 @@ error_enums! {
 pub_structs! {
     pub struct QuantizerContext {
         deltas: QuantizerDeltas, qm: Option<QmFrameLevels>, user_qm: Option<FrameUserQmLevels>,
-        segment_id: usize, cache: [[u32; 3]; 3], frame_bound: bool,
+        segment_id: usize, cache: [[u32; 3]; 3],
     }
 }
 impl Default for QuantizerContext {
@@ -269,7 +269,6 @@ impl Default for QuantizerContext {
             user_qm: None,
             segment_id: 0,
             cache: [[0; 3]; 3],
-            frame_bound: false,
         }
     }
 }
@@ -289,11 +288,6 @@ impl QuantizerContext {
     }
 
     #[inline]
-    pub(crate) const fn is_frame_bound(&self) -> bool {
-        self.frame_bound
-    }
-
-    #[inline]
     pub(crate) fn refresh_from_tls(&mut self) {
         let (deltas, qm, segment_id) =
             FRAME_QUANTIZER_TLS.with(|t| (t.deltas.get(), t.qm.get(), t.segment_id.get()));
@@ -309,13 +303,6 @@ impl QuantizerContext {
                 self.user_qm.clone_from(&borrow);
             }
         });
-        self.frame_bound = false;
-    }
-
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn refresh_unbound(&mut self) {
-        self.refresh_from_tls();
     }
 
     #[inline]
@@ -328,7 +315,6 @@ impl QuantizerContext {
         if !same_user_qm(self.user_qm.as_ref(), snapshot.user_qm.as_ref()) {
             self.user_qm.clone_from(&snapshot.user_qm);
         }
-        self.frame_bound = true;
     }
 
     #[inline]
@@ -1558,7 +1544,6 @@ pub fn block_recon_params(
         user_qm: FRAME_USER_QM.with(|c| c.borrow().clone()),
         segment_id,
         cache: [[0; 3]; 3],
-        frame_bound: true,
     };
     let setup = reconstruct::reconstruct_block_setup_with(
         &mut quantizer,
