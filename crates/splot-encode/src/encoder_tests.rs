@@ -273,6 +273,52 @@ fn codes_frames_in_order_with_stats() -> Result<()> {
     Ok(())
 }
 
+/// The first frame selects one row for the planner, the lookahead, the
+/// sequence tools and the frame coder: a stream that selects a row is the
+/// stream of an encoder that has only this row.
+#[test]
+fn the_first_frame_selects_one_row_for_the_sequence() -> Result<()> {
+    let mut config = Config::new(64, 64);
+    config.preset = Preset::new(10)?;
+    let [natural, screen] = config.validated_presets(|_, _| {})?;
+    let screen = PresetParams {
+        mini_gop_size: 4,
+        bitrate_mini_gop_size: 1,
+        lookahead_frames: 4,
+        reference_layers: u8::MAX,
+        tf_frames: crate::preset::Levels::all(2),
+        tcq: crate::preset::Levels::all(true),
+        ..screen
+    };
+    let stream = |rows: &[PresetParams; 2], text: bool| -> Result<_> {
+        let rate_control = rate_controller(&config)?;
+        let mut encoder = Encoder::open(config.clone(), rows, rate_control, false)?;
+        let mut delays = vec![encoder.packet_delay()];
+        for pts in 0..9 {
+            let luma = (0..64 * 64).map(|i| match (i % 64 + 2 * pts, i / 64) {
+                (x, y) if text => 20 + 210 * u16::from((x * 7 + y * 3) % 11 < 3),
+                (x, y) => 60 + ((x * 37 + y * 91 + x * y * 13) % 97) as u16,
+            });
+            let planes = [luma.collect(), vec![128; 32 * 32], vec![128; 32 * 32]];
+            encoder.send_frame(SourceFrame::new(&config, pts as u64, planes)?)?;
+        }
+        delays.push(encoder.packet_delay());
+        encoder.flush()?;
+        Ok((drain(&mut encoder)?, delays))
+    };
+    let rows = [natural, screen];
+    let (packets, delays) = stream(&rows, true)?;
+    let (screen_packets, screen_delays) = stream(&[screen; 2], true)?;
+    assert_eq!(packets, screen_packets);
+    assert_eq!(delays[1], screen_delays[1]);
+    let (packets, delays) = stream(&rows, false)?;
+    let (natural_packets, natural_delays) = stream(&[natural; 2], false)?;
+    assert_eq!(packets, natural_packets);
+    assert_eq!(delays, natural_delays);
+    assert!(natural_delays[1].frames > screen_delays[1].frames);
+    Ok(())
+}
+
 /// A mini-GOP of 4 waits for its frames and packs hidden frames with the
 /// next output: coding order 4 2 1 [2] 3 [4], with 4 and 2 hidden in slots 1 and 2.
 #[test]
@@ -280,7 +326,7 @@ fn packs_hidden_frames_into_the_next_output_unit() -> Result<()> {
     let mut encoder = encoder(None, 6)?;
     encoder.config.keyint = core::num::NonZeroU32::new(10).unwrap_or(encoder.config.keyint);
     encoder.planner = GopPlanner::new(encoder.config.keyint, 4);
-    (encoder.lookahead_frames, encoder.overlap) = (4, false);
+    (encoder.row.lookahead_frames, encoder.row.overlap) = (4, false);
     for pts in 0..4 {
         let frame = frame(&encoder, pts)?;
         encoder.send_frame(frame)?;

@@ -35,11 +35,28 @@ fn blocks() -> impl Strategy<Value = (BlockDims, usize, Vec<u16>, usize, Vec<u16
 
 proptest! {
     #[test]
-    fn lookahead_satd_matches_scalar(sa in 8usize..128, sb in 8usize..128, seed in any::<u32>()) {
+    fn lookahead_costs_match_scalar(
+        sa in 8usize..=128, sb in 8usize..=128, seed in any::<u32>(),
+        (above, left) in any::<([u8; 8], [u8; 8])>(),
+    ) {
         let (a, b) = (test_samples(7 * sa + 8, 8, seed), test_samples(7 * sb + 8, 8, !seed));
         let bytes = |v: &[u16]| v.iter().map(|&x| x as u8).collect::<Vec<_>>();
-        let satd = super::satd8x8((&bytes(&a), sa), (&bytes(&b), sb));
-        prop_assert_eq!(satd, ScalarKernels.satd(&a, sa, &b, sb, BlockDims::SQUARE_8));
+        let src = bytes(&a);
+        let satd = super::satd8x8((&src, sa), (&bytes(&b), sb));
+        let dims = BlockDims::SQUARE_8;
+        prop_assert_eq!(satd, ScalarKernels.satd(&a, sa, &b, sb, dims));
+
+        let sum = above.iter().chain(&left).map(|&x| u16::from(x)).sum::<u16>();
+        let dc = (sum + 8) / 16;
+        let sad = super::intra_costs8x8((&src, sa), above, left, true);
+        let satd = super::intra_costs8x8((&src, sa), above, left, false);
+        for mode in 0..3 {
+            let pred: [u16; 64] = core::array::from_fn(|i| {
+                [dc, u16::from(above[i % 8]), u16::from(left[i / 8])][mode]
+            });
+            prop_assert_eq!(sad[mode], ScalarKernels.sad(&a, sa, &pred, 8, dims));
+            prop_assert_eq!(u64::from(satd[mode]), ScalarKernels.satd(&a, sa, &pred, 8, dims));
+        }
     }
 
     #[test]
@@ -144,6 +161,10 @@ fn residual_matches_scalar_across_widths_and_extremes() {
 
 #[test]
 fn constant_difference_values() {
+    for fast in [false, true] {
+        let intra = super::intra_costs8x8((&[255; 64], 8), [0; 8], [0; 8], fast);
+        assert_eq!(intra, [64 * 255; 3]);
+    }
     for (w, h) in [(4, 4), (8, 8), (16, 4), (128, 128), (256, 256)] {
         let dims = BlockDims::new(w, h).unwrap();
         let a = vec![300u16; w * h];
@@ -164,10 +185,8 @@ fn constant_difference_values() {
 #[test]
 fn satd_of_one_hadamard_basis_is_one_coefficient() {
     let dims = BlockDims::new(4, 4).unwrap();
-    let a: Vec<u16> = (0..16)
-        .map(|i| if (i % 4) % 2 == 0 { 110 } else { 90 })
-        .collect();
-    let b = vec![100u16; 16];
+    let a = [110, 90].repeat(8);
+    let b = [100u16; 16];
     assert_eq!(ScalarKernels.satd(&a, 4, &b, 4, dims), 160);
     assert_eq!(SimdKernels.satd(&a, 4, &b, 4, dims), 160);
 }

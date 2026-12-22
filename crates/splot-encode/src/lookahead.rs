@@ -22,8 +22,8 @@ use splot_parallel::WorkerPool;
 use crate::config::Config;
 use crate::frame::SourceFrame;
 use crate::hme::{self, FrameMotion, Plane, Pyramid};
-use crate::kernels::motion::{Motion, intra_sads8x8, sad8x8};
-use crate::kernels::{kernels, satd8x8};
+use crate::kernels::motion::{Motion, sad8x8};
+use crate::kernels::{intra_costs8x8, kernels, satd8x8};
 use crate::preset::PresetParams;
 
 /// The open-loop motion of `(frame, reference)` pairs of display indices.
@@ -73,8 +73,8 @@ pub(crate) struct Lookahead {
     pool: Option<WorkerPool>,
     fast_analysis: bool,
     fast_hme: bool,
-    screen_detect: bool,
-    is_screen: bool,
+    /// Whether the row is for screen content; fast analysis then searches less.
+    pub(crate) is_screen: bool,
     has_prev_ratio: bool,
     frames: VecDeque<Analysis>,
     motion: BTreeMap<(u64, u64), Vec<BlockMotion>>,
@@ -119,7 +119,6 @@ impl Lookahead {
             pool,
             fast_analysis,
             fast_hme,
-            screen_detect: preset.screen_detect,
             is_screen: false,
             has_prev_ratio: false,
             frames: VecDeque::new(),
@@ -152,9 +151,6 @@ impl Lookahead {
     /// Analyses `frame`, the frame after the last one pushed. Returns whether
     /// it is a scene cut against that frame.
     pub(crate) fn push(&mut self, frame: &SourceFrame, display_index: u64) -> bool {
-        if self.screen_detect && display_index == 0 {
-            self.is_screen = crate::screen::is_screen_content(frame);
-        }
         let (full, pyramid) = if self.fast_hme || (self.is_screen && self.fast_analysis) {
             (None, Pyramid::from_source(frame))
         } else {
@@ -448,19 +444,13 @@ impl Lookahead {
                     .copied()
                     .unwrap_or_else(|| core::array::from_fn(|i| plane.sample(x + i as i32, y - 1)));
                 let left: [u8; BLOCK] = core::array::from_fn(|i| plane.sample(x - 1, y + i as i32));
-                let sum: u16 = above.iter().chain(&left).map(|&s| u16::from(s)).sum();
-                let dc = ((sum + BLOCK as u16) / (2 * BLOCK as u16)) as u8;
-                let src = (source, plane.stride);
+                let [dc, vertical, horizontal] =
+                    intra_costs8x8((source, plane.stride), above, left, self.fast_analysis);
+                let best = dc.min(vertical).min(horizontal);
                 let cost = if self.fast_analysis {
-                    let [dc, vertical, horizontal] = intra_sads8x8(src, dc, above, left);
-                    let sad = dc.min(vertical).min(horizontal);
-                    sad + (sad >> 2)
+                    best + (best >> 2)
                 } else {
-                    let satd = |pred: &[u8]| satd8x8(src, (pred, BLOCK));
-                    let dc = satd(&[dc; BLOCK * BLOCK]);
-                    let vertical = satd([above; BLOCK].as_flattened());
-                    let horizontal = satd(left.map(|l| [l; BLOCK]).as_flattened());
-                    u32::try_from(dc.min(vertical).min(horizontal)).unwrap_or(u32::MAX)
+                    best
                 };
                 costs.push(cost);
             }

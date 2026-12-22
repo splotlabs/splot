@@ -113,7 +113,6 @@ fn effective_rows_match_the_frame_coder() -> Result<()> {
         let resolved = config.resolve()?;
         let coder = IntraFrameCoder::new(&config.coded())?;
         assert_eq!(resolved.normal.params, coder.preset);
-        assert_eq!(resolved.screen.as_ref().map(|row| row.params), coder.screen);
         assert_eq!((resolved.coded_width, resolved.coded_height), (640, 360));
         assert_eq!(resolved.resolution, ResolutionClass::Sd);
 
