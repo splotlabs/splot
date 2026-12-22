@@ -189,18 +189,18 @@ mc_fns! {
         })
     };
 
-    pub(crate) fn predict_compound_block[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, offset: ByteOffset, mc: &mut McScratch) -> Result<()> => {
+    pub(crate) fn predict_compound_block[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, T>, block: &CompoundMcBlock<'_, T>, offset: ByteOffset, mc: &mut McScratch) -> Result<()> => {
         if compound_average::predict_translational_direct(backend, sink, block, offset, mc)? { return Ok(()); }
         predict_compound_into(backend, sink, block, offset, mc)
     };
 
     pub(crate) fn motion_compensate_single_block_into[T: ReconSample](
-        backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, reference: ReferenceSamples<'_, T>,
+        backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, T>, reference: ReferenceSamples<'_, T>,
         rect: McBlockRect, mv: MotionVector, interp: InterpolationFilter, has_chroma: bool, offset: ByteOffset,
     ) -> Result<()> => with_mc_scratch(|mc| motion_compensate_single_block_with_scratch(backend, sink, reference, rect, mv, interp, has_chroma, offset, mc));
 
     pub(crate) fn motion_compensate_single_block_with_scratch[T: ReconSample](
-        backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, reference: ReferenceSamples<'_, T>,
+        backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, T>, reference: ReferenceSamples<'_, T>,
         rect: McBlockRect, mv: MotionVector, interp: InterpolationFilter, has_chroma: bool, offset: ByteOffset, mc: &mut McScratch,
     ) -> Result<()> => {
         let info = sink.info();
@@ -244,7 +244,7 @@ mc_fns! {
         reference.plane_view(PlaneId::Y, last_row, offset)
     };
 
-    fn motion_compensate_planes[T: ReconSample](sink: &mut CurrentFrameSurface<'_, '_, T>, has_chroma: bool, mut predict: impl FnMut(&mut CurrentFrameSurface<'_, '_, T>, PlaneId, u32, u32) -> Result<()>) -> Result<()> => {
+    fn motion_compensate_planes[T: ReconSample](sink: &mut CurrentFrameSurface<'_, T>, has_chroma: bool, mut predict: impl FnMut(&mut CurrentFrameSurface<'_, T>, PlaneId, u32, u32) -> Result<()>) -> Result<()> => {
         for (plane, sx, sy) in mc_planes(sink.info().pixel_format()) {
             if plane == PlaneId::Y || has_chroma { predict(sink, plane, sx, sy)?; }
         }
@@ -258,7 +258,7 @@ mc_fns! {
     };
 
     #[inline]
-    pub(super) fn write_plane_with_samples[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, plane: PlaneId, rect: PlaneRect, samples: &mut SampleBuffers, predict: impl FnOnce(&mut [T], usize) -> Result<()>) -> Result<()> => {
+    pub(super) fn write_plane_with_samples[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, T>, plane: PlaneId, rect: PlaneRect, samples: &mut SampleBuffers, predict: impl FnOnce(&mut [T], usize) -> Result<()>) -> Result<()> => {
         if let Some((output, stride)) = sink.rect_mut(plane, rect) { return predict(output, stride); }
         let len = rect.width().checked_mul(rect.height()).ok_or(ReconError::ArithmeticOverflow { context: "staged plane prediction sample count" })?;
         let staged = T::depth_vec(&mut samples.0, &mut samples.1);
@@ -268,7 +268,7 @@ mc_fns! {
         Ok(sink.write_rect_with(backend, plane, rect, staged, rect.width())?)
     };
 
-    pub(super) fn predict_compound_into[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, offset: ByteOffset, mc: &mut McScratch) -> Result<()> => {
+    pub(super) fn predict_compound_into[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, T>, block: &CompoundMcBlock<'_, T>, offset: ByteOffset, mc: &mut McScratch) -> Result<()> => {
         if compound_mask::predict(backend, sink, block, offset, mc)? { return Ok(()); }
         let (info, shears) = (sink.info(), block.warp_params.map(|w| w.and_then(WarpShear::new)));
         let (buffers, samples, mask) = (&mut mc.compound_predictions, &mut mc.samples, &mut mc.mask.mask);
@@ -285,7 +285,7 @@ mc_fns! {
     };
 
     pub(crate) fn motion_compensate_single_warp_block_into[T: ReconSample](
-        backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, reference: ReferenceSamples<'_, T>,
+        backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, T>, reference: ReferenceSamples<'_, T>,
         rect: McBlockRect, (mv, warp_params): (MotionVector, [i32; 6]), interp: InterpolationFilter,
         (has_chroma, sub8x8_chroma): (bool, bool), offset: ByteOffset, mc: &mut McScratch,
     ) -> Result<()> => {
@@ -301,7 +301,7 @@ mc_fns! {
 
     #[inline]
     pub(super) fn predict_plane_with_samples[T: ReconSample](
-        backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, reference: ReferenceSamples<'_, T>,
+        backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, T>, reference: ReferenceSamples<'_, T>,
         plane: PlaneId, rect: McBlockRect, mv: MotionVector, interp: InterpolationFilter, (sx, sy): (u32, u32), offset: ByteOffset, samples: &mut SampleBuffers,
     ) -> Result<()> => {
         let (view, target, params) = plane_prediction(sink.info(), reference, plane, rect, mv, interp, sx, sy, offset)?;
@@ -343,7 +343,7 @@ mc_fns! {
 
     /// Predicts `plane` of a warped block; `true` when an extended warp of U wrote V too.
     fn predict_warp_plane[T: ReconSample](
-        backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, reference: ReferenceSamples<'_, T>,
+        backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, T>, reference: ReferenceSamples<'_, T>,
         (plane, rect, (sx, sy)): (PlaneId, McBlockRect, (u32, u32)), (warp_params, shear): ([i32; 6], Option<WarpShear>), offset: ByteOffset,
         samples: &mut SampleBuffers,
     ) -> Result<bool> => {

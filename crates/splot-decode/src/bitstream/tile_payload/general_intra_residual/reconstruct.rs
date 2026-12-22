@@ -128,7 +128,7 @@ pub fn resolve_secondary_inverse_transform(
 #[inline]
 pub(crate) fn add_coeff_block_residual_with<T: ReconSample>(
     backend: SimdBackend,
-    sink: &mut CurrentFrameSurface<'_, '_, T>,
+    sink: &mut CurrentFrameSurface<'_, T>,
     sc: &mut ResidualScratch,
     quantizer: &mut super::QuantizerContext,
     block: CoeffBlock<'_>,
@@ -189,7 +189,7 @@ pub(crate) fn add_coeff_block_residual_with<T: ReconSample>(
 #[inline(never)]
 fn add_buffered_residual<T: ReconSample>(
     backend: SimdBackend,
-    sink: &mut CurrentFrameSurface<'_, '_, T>,
+    sink: &mut CurrentFrameSurface<'_, T>,
     sc: &mut ResidualScratch,
     quantizer: &mut super::QuantizerContext,
     block: CoeffBlock<'_>,
@@ -260,7 +260,7 @@ crate_getters! {
 #[inline(never)]
 fn add_secondary_residual<T: ReconSample>(
     backend: SimdBackend,
-    sink: &mut CurrentFrameSurface<'_, '_, T>,
+    sink: &mut CurrentFrameSurface<'_, T>,
     sc: &mut ResidualScratch,
     block: CoeffBlock<'_>,
     target: &BlockTarget,

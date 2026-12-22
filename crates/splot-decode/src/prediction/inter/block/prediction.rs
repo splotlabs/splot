@@ -78,10 +78,10 @@ inter_fns! {
         Ok(())
     };
 
-    pub fn reconstruct_pure_inter_block_u16(backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, u16>, placed: &PlacedInterBlock, lists: super::super::BlockLists<'_, u16>, reference: &InterReferenceState<u16>) -> Result<()> => super::super::mc::with_mc_scratch(|mc| reconstruct_pure_inter_block(backend, sink, placed.as_ref(), lists, reference, ByteOffset::new(0), mc));
+    pub fn reconstruct_pure_inter_block_u16(backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, u16>, placed: &PlacedInterBlock, lists: super::super::BlockLists<'_, u16>, reference: &InterReferenceState<u16>) -> Result<()> => super::super::mc::with_mc_scratch(|mc| reconstruct_pure_inter_block(backend, sink, placed.as_ref(), lists, reference, ByteOffset::new(0), mc));
     #[inline]
     pub(super) fn reconstruct_pure_inter_block[T: ReconSample](
-        backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, placed: PlacedInterRef<'_>,
+        backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, T>, placed: PlacedInterRef<'_>,
         lists: super::super::BlockLists<'_, T>, reference: &InterReferenceState<T>, tile_offset: ByteOffset, mc: &mut super::super::mc::McScratch,
     ) -> Result<()> => {
         let held = super::super::hold_inter_block_references(lists, reference, placed)?;
@@ -126,9 +126,9 @@ inter_fns! {
         );
     };
 
-    pub fn predict_refined_inter_block_u16(backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, u16>, units: &mut mc::RefinedUnits, placed: &PlacedInterBlock, refinemv: (bool, bool), refs: (super::super::BlockLists<'_, u16>, &InterReferenceState<u16>), predict: bool) -> Result<()> => predict_refined_inter_block(backend, sink, units, placed.as_ref(), refinemv, refs, predict, ByteOffset::new(0), |_| Ok(()));
+    pub fn predict_refined_inter_block_u16(backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, u16>, units: &mut mc::RefinedUnits, placed: &PlacedInterBlock, refinemv: (bool, bool), refs: (super::super::BlockLists<'_, u16>, &InterReferenceState<u16>), predict: bool) -> Result<()> => predict_refined_inter_block(backend, sink, units, placed.as_ref(), refinemv, refs, predict, ByteOffset::new(0), |_| Ok(()));
     pub(super) fn predict_refined_inter_block[T: ReconSample](
-        backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, units: &mut mc::RefinedUnits,
+        backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, T>, units: &mut mc::RefinedUnits,
         placed: PlacedInterRef<'_>, (use_refinemv, refinemv_switchable): (bool, bool),
         (lists, reference): (super::super::BlockLists<'_, T>, &InterReferenceState<T>),
         predict: bool, tile_offset: ByteOffset, records: impl FnOnce(&mc::RefinedUnits) -> Result<()>,
@@ -143,7 +143,7 @@ inter_fns! {
     };
 
     #[cfg(feature = "block-evidence")]
-    pub(super) fn capture_inter_prediction[T: ReconSample](sink: &CurrentFrameSurface<'_, '_, T>, placed: PlacedInterRef<'_>) => {
+    pub(super) fn capture_inter_prediction[T: ReconSample](sink: &CurrentFrameSurface<'_, T>, placed: PlacedInterRef<'_>) => {
         use crate::block_evidence::stages;
         let Some(plane) = stages::selected_plane() else { return; };
         let (format, chroma) = (sink.info().pixel_format(), plane != ReconPlaneId::Y);

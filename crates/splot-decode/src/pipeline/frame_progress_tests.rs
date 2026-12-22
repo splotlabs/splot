@@ -83,7 +83,11 @@ fn detached_direct_targets_and_cross_thread_handoff() {
     assert!(!lease.submit() && progress.direct_stripe(0).is_none());
     assert!(progress.freeze_workspace(writer).is_err() && slot.ready().is_err());
     drop(plane);
-    assert!(progress.direct_stripe(0).is_some());
+    let alone = progress.direct_stripe(0).unwrap().with_band(|band| {
+        band.fill_rect(PlaneId::Y, PlaneRect::new(0, 0, 8, 4)?, 5)?;
+        Ok(progress.direct_stripe(0).is_none())
+    });
+    assert!(alone.unwrap() && progress.direct_stripe(0).is_some());
 
     let (slot, _writer, p2) = pending::<u16>(8, 4, PixelFormat::Monochrome);
     p2.begin(&[(0, 4)]).unwrap();
@@ -273,6 +277,7 @@ fn concurrent_stripes_reset_frontier_and_commit_bands() {
     assert!(band.fill_rect(PlaneId::Y, whole(16, 1), 1).is_err());
     rows.return_commit_rows(band).unwrap();
     let mut band = rows.lend_commit_rows(16, 16).unwrap();
+    assert!(band.fill_rect(PlaneId::Y, whole(14, 1), 1).is_err());
     assert!(rows.with_plane_rows_mut(PlaneId::Y, 0, 16, |_, _, _, _, _| ()).is_none() && rows.with_plane_rows_mut(PlaneId::U, 0, 8, |_, _, _, _, _| ()).is_none() && !rows.publish_final_rows(16));
     std::thread::scope(|s| {
         s.spawn(|| {

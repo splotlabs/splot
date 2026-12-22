@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
+use crate::pipeline::frame_progress::FrameProgress;
 use crate::prediction::inter::mv_scaling::derive_plane_scaling;
 use crate::prediction::inter::reference::ReferencePlanes;
 use BitDepth as BD;
@@ -39,7 +40,7 @@ helpers! {
     fn comp0<T: ReconSample>(rs: [&DecodedFrame<T>; 2], b: McBlockRect, bl: CompoundBlend) -> CompoundMcBlock<'_, T> {
         comp(rs, b, [Z; 2], IF::EightTap, bl)
     }
-    fn dispatch<T: ReconSample>(sink: &mut CurrentFrameSurface<'_, '_, T>, p: &CompoundMcBlock<'_, T>, single: bool) {
+    fn dispatch<T: ReconSample>(sink: &mut CurrentFrameSurface<'_, T>, p: &CompoundMcBlock<'_, T>, single: bool) {
         let (reference, mv, offset) = (p.references[0], p.mvs[0], ByteOffset::new(0));
         let mut mc = McScratch::default();
         crate::test_support::with_auto_backend!(b => match p.warp_params[0] {
@@ -73,7 +74,7 @@ helpers! {
         let c = vec![128; w.div_ceil(2) * h.div_ceil(2)];
         [frame_for(BD::Eight, PF::Yuv420, w, h, y0, c.clone(), c.clone()), frame_for(BD::Eight, PF::Yuv420, w, h, y1, c.clone(), c)]
     }
-    fn refined<T: ReconSample>(sink: &CurrentFrameSurface<'_, '_, T>, c: CompoundMcBlock<'_, T>) -> RefinedUnits {
+    fn refined<T: ReconSample>(sink: &CurrentFrameSurface<'_, T>, c: CompoundMcBlock<'_, T>) -> RefinedUnits {
         let mut u = RefinedUnits::default();
         crate::test_support::with_auto_backend!(b => refine_block_units(b, sink, &c, &mut u, ByteOffset::new(0))).expect("refined");
         u
@@ -110,17 +111,6 @@ helpers! {
             FramePlanes::new(mk(lsz, width, lrc, py), Some(mk(csz, cw, crc, pu)), Some(mk(csz, cw, crc, pv)))
         };
         DecodedFrame::try_new(info, planes).unwrap()
-    }
-    fn slice_band(plane: splot_recon::PlaneMut<'_, u8>, (top, bot): (usize, usize), sh: u8) -> (&mut [u8], usize) {
-        let st = plane.stride_samples();
-        (&mut plane.into_samples()[(top >> sh) * st..bot.div_ceil(1 << sh) * st], st)
-    }
-    fn band_surface(ws: &mut CurrentFrameWorkspace<u8>, luma: PlaneRect) -> splot_recon::CurrentFrameRect<'_, u8> {
-        let (info, rows) = (ws.info(), (luma.y(), luma.y() + luma.height()));
-        let sh = info.pixel_format().subsampling_y();
-        let [py, pu, pv] = ws.planes_mut().unwrap();
-        let ps = [Some(slice_band(py.unwrap(), rows, 0)), pu.map(|p| slice_band(p, rows, sh)), pv.map(|p| slice_band(p, rows, sh))];
-        splot_recon::CurrentFrameRect::from_bands(info, luma, ps).unwrap()
     }
     fn check_weighted_row<T: ReconSample>(bd: BD) {
         for width in [1usize, 3, 4, 6, 8, 17, 24] {
@@ -210,17 +200,16 @@ test_fns! {
         let (width, height) = (17, 15);
         for fmt in [PF::Yuv420, PF::Yuv422, PF::Yuv444] {
             let rf = pat_fmt(fmt, width, height, 23);
-            for (rect, motion, interp) in [(rc(0, 0, width, height), Z, IF::EightTap), (rc(0, 1, width, height - 1), mv(5, -3), IF::EightTapSharp)] {
+            for (rect, motion, interp) in [(rc(0, 0, width, height), Z, IF::EightTap), (rc(0, 2, width, height - 2), mv(5, -3), IF::EightTapSharp)] {
                 let blk = sgl(&rf, rect, motion, interp);
-                let (mut direct, mut staged) = (ws_fmt(fmt, width, height), ws_fmt(fmt, width, height));
-                let lr = PlaneRect::new(rect.luma_x, rect.luma_y, rect.luma_w, rect.luma_h).unwrap();
-                {
-                    let mut surf = band_surface(&mut staged, lr);
-                    for mut sink in [CurrentFrameSurface::Frame(&mut direct), CurrentFrameSurface::Rect(&mut surf)] {
-                        dispatch(&mut sink, &blk, true);
-                    }
-                }
-                eq_planes(&direct.freeze().unwrap(), &staged.freeze().unwrap());
+                let mut direct = ws_fmt(fmt, width, height);
+                dispatch(&mut CurrentFrameSurface::Frame(&mut direct), &blk, true);
+                let staged = std::sync::Arc::new(FrameProgress::from_workspace(ws_fmt(fmt, width, height), None).unwrap());
+                let rows = [(0, rect.luma_y), (rect.luma_y, height)];
+                let rows = if rect.luma_y == 0 { &rows[1..] } else { &rows[..] };
+                staged.begin(rows).unwrap();
+                staged.direct_stripe(rows.len() - 1).unwrap().with_band(|band| { dispatch(&mut CurrentFrameSurface::Frame(band), &blk, true); Ok(()) }).unwrap();
+                eq_planes(&direct.freeze().unwrap(), &std::sync::Arc::into_inner(staged).unwrap().freeze().unwrap());
             }
         }
     }
