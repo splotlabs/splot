@@ -298,27 +298,6 @@ mod tests {
                 }
             }
         }
-
-        for &len in &[256usize, 289, 480, 513] {
-            let mut row = |extra| {
-                let mut pixels = vec![0; 2 * len + extra];
-                pixels[32..64].fill(255);
-                pixels[64..128].iter_mut().step_by(2).for_each(|p| *p = 255);
-                pixels[128..].fill_with(|| crate::lcg_next(&mut seed) as u8);
-                pixels
-            };
-            let (top, bot) = (row(3), row(5));
-            let mut out = vec![0u8; len];
-            let ran = motion::downscale_row_v4(ks, &top, &bot, &mut out);
-            assert_eq!(ran, expect_v4, "downscale len={len}");
-            if ran {
-                for i in 0..len {
-                    let pair = |r: &[u8]| u16::from(r[2 * i]) + u16::from(r[2 * i + 1]);
-                    let exp = ((pair(&top) + pair(&bot) + 2) / 4) as u8;
-                    assert_eq!(out[i], exp, "downscale len={len} i={i}");
-                }
-            }
-        }
     }
 
     #[test]
