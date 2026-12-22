@@ -46,6 +46,9 @@ const MIN_CUT_INTRA_PER_BLOCK: u64 = 256;
 const QUARTER_SCALE_ABOVE: u64 = 1920 * 1088;
 /// Minimum luma sample count for quarter-scale lookahead under `fast_md >= 2`.
 const FAST_QUARTER_SCALE_FROM: u64 = 352 * 288;
+/// The SATD of a block per unit of its fast cost at the same scale: the
+/// medians of five clips are 4.1 to 8.0, and the median of these is 6.
+const SATD_PER_FAST_COST: u64 = 6;
 
 /// The best inter prediction of one block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +70,9 @@ struct Analysis {
 /// Analysed frames and the open-loop motion of frame pairs, by display index.
 pub(crate) struct Lookahead {
     shift: u32,
+    /// The blocks of the full analysis that one block covers, and the SATD
+    /// the full analysis measures in them per unit of the block's cost.
+    pub(crate) full_units: (u64, u64),
     cols: usize,
     rows: usize,
     ranges: hme::Ranges,
@@ -96,12 +102,14 @@ impl Lookahead {
         let fast_hme = fast_analysis
             && ((preset.mini_gop_size <= 1 && preset.lookahead_frames <= 1)
                 || (config.width >= 640 && config.height >= 480));
-        let shift =
-            if area > QUARTER_SCALE_ABOVE || (fast_analysis && area >= FAST_QUARTER_SCALE_FROM) {
-                2
-            } else {
-                1
-            };
+        let full_shift = if area > QUARTER_SCALE_ABOVE { 2 } else { 1 };
+        let shift = if fast_analysis && area >= FAST_QUARTER_SCALE_FROM {
+            2
+        } else {
+            full_shift
+        };
+        let covered = 1 << (2 * (shift - full_shift));
+        let satd = if fast_analysis { SATD_PER_FAST_COST } else { 1 };
         let side = |luma: u32| (luma as usize).div_ceil(BLOCK << shift);
         let ranges = if fast_analysis {
             let mut fast_preset = *preset;
@@ -113,6 +121,7 @@ impl Lookahead {
         };
         Self {
             shift,
+            full_units: (covered, covered * satd),
             cols: side(config.width),
             rows: side(config.height),
             ranges,

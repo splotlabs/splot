@@ -52,8 +52,8 @@ const RECON_NOISE_PERCENT: u64 = 50;
 pub(crate) struct TplFrame {
     /// Zero-based input (display) index.
     pub(crate) display_index: u64,
-    /// Sum of the blocks' best costs, intra costs in a key frame, each at
-    /// least [`MIN_BLOCK_COMPLEXITY`].
+    /// Sum of the blocks' best costs, intra costs in a key frame, in the
+    /// SATD of the full analysis, each at least [`MIN_BLOCK_COMPLEXITY`].
     pub(crate) complexity: u64,
     /// The complexity of a frame whose blocks all cost the minimum.
     pub(crate) min_complexity: u64,
@@ -224,6 +224,8 @@ pub(crate) fn analyze_with(
 ) -> Vec<TplFrame> {
     let (cols, rows) = lookahead.grid();
     let blocks = cols * rows;
+    let (covered, satd) = lookahead.full_units;
+    let floor = covered * u64::from(MIN_BLOCK_COMPLEXITY);
     let mut coded: Vec<u64> = coded_before.into_iter().collect();
     let mut dpb = DpbRefs::new(coded_before);
     let mut nodes = Vec::with_capacity(plan.len());
@@ -293,7 +295,7 @@ pub(crate) fn analyze_with(
             let floored = |costs: &[u32]| -> u64 {
                 costs
                     .iter()
-                    .map(|&c| u64::from(c.max(MIN_BLOCK_COMPLEXITY)))
+                    .map(|&c| (u64::from(c) * satd).max(floor))
                     .sum()
             };
             let gained: u64 = received[node_idx].iter().sum();
@@ -321,7 +323,7 @@ pub(crate) fn analyze_with(
                 } else {
                     &node.best
                 }),
-                min_complexity: blocks as u64 * u64::from(MIN_BLOCK_COMPLEXITY),
+                min_complexity: blocks as u64 * floor,
                 qindex_offset: offset as i16,
                 block_costs: block_received
                     .as_ref()
@@ -745,6 +747,37 @@ mod tests {
             })
             .collect();
         analyze(&mut lookahead, &plan, None, None)
+    }
+
+    /// The fast analysis gives the rate control the unit of the full one, at
+    /// half and at quarter scale, and a black frame stays flat.
+    #[test]
+    fn fast_and_full_analysis_share_one_complexity_unit() {
+        for (width, height) in [(96, 64), (352, 288)] {
+            let config = Config::new(width, height);
+            let complexity = |fast_md: &str, black: bool| {
+                let mut row = *config.preset.params();
+                row.set("fast_md", fast_md).unwrap();
+                let mut lookahead = Lookahead::new(&config, &row, None);
+                let mut source = frame(&config, 0, 0, 0);
+                if black {
+                    let planes = source.planes().clone().map(|plane| vec![16; plane.len()]);
+                    source = crate::frame::SourceFrame::new(&config, 0, planes).unwrap();
+                }
+                lookahead.push(&source, 0);
+                let plan = [crate::gop::plan(0, NonZeroU32::new(100).unwrap())];
+                let model = analyze(&mut lookahead, &plan, None, None);
+                (model[0].complexity, model[0].min_complexity)
+            };
+            let ((full, full_min), (fast, fast_min)) =
+                (complexity("1", false), complexity("2", false));
+            assert_eq!(full_min, fast_min, "{width}x{height}");
+            assert!(
+                fast > full / 2 && fast < full * 2,
+                "{width}x{height}: {fast} vs {full}"
+            );
+            assert_eq!(complexity("2", true), (fast_min, fast_min));
+        }
     }
 
     /// Centred superblock moves keep the frame lambda on average regardless of
