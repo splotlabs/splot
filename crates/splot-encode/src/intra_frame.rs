@@ -1639,7 +1639,8 @@ pub(crate) struct SourceResidualCoder<'a> {
     pub(crate) pair: [Vec<i32>; 2],
     /// The row costs and the trellis buffers reused across blocks.
     rates: (RowCaches, TcqScratch),
-    /// The memo of the current superblock, in a coder that searches trees.
+    /// The memo of the current superblock, in a coder that searches trees and
+    /// transform partitions.
     pub(crate) types: Option<tx_choice::TypeMemo>,
     /// The reconstruction buffers of the transform-type and CCTX costs.
     pub(crate) recon: tx_choice::ReconScratch,

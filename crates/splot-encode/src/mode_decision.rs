@@ -1767,7 +1767,9 @@ pub(crate) fn two_pass_partition(
     scratch.scored.clear();
     scratch.leaves.clear();
     scratch.modes.clear();
-    coder.types.get_or_insert_default().clear();
+    if preset.tx_partition_search.at(coder.context) {
+        coder.types.get_or_insert_default().clear();
+    }
     let mut memo = core::mem::take(&mut scratch.memo);
     let mut trial = TrialCoder::with_scratch(syntax, coder, preset, lambda, motion, scratch);
     trial.reference_intra = reference_intra;
