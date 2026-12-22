@@ -22,7 +22,7 @@ use splot_parallel::WorkerPool;
 use crate::config::Config;
 use crate::frame::SourceFrame;
 use crate::hme::{self, FrameMotion, Plane, Pyramid};
-use crate::kernels::motion::{Motion, sad8x8};
+use crate::kernels::motion::{Motion, intra_sads8x8, sad8x8};
 use crate::kernels::{kernels, satd8x8};
 use crate::preset::PresetParams;
 
@@ -436,7 +436,6 @@ impl Lookahead {
     fn intra_costs(&self, plane: &Plane) -> Vec<u32> {
         self.map_rows(|row| {
             let mut costs = Vec::with_capacity(self.cols);
-            let mut prediction = [0u8; BLOCK * BLOCK];
             for col in 0..self.cols {
                 let (x, y) = ((col * BLOCK) as i32, (row * BLOCK) as i32);
                 let Some(source) = plane.block(x, y, BLOCK, BLOCK) else {
@@ -451,42 +450,19 @@ impl Lookahead {
                 let left: [u8; BLOCK] = core::array::from_fn(|i| plane.sample(x - 1, y + i as i32));
                 let sum: u16 = above.iter().chain(&left).map(|&s| u16::from(s)).sum();
                 let dc = ((sum + BLOCK as u16) / (2 * BLOCK as u16)) as u8;
-                let best = if self.fast_analysis {
-                    let (mut sad_dc, mut sad_v, mut sad_h) = (0u64, 0u64, 0u64);
-                    for (row, l) in source.chunks(plane.stride).zip(left) {
-                        for (&s, top) in row.iter().zip(above) {
-                            sad_dc += u64::from(s.abs_diff(dc));
-                            sad_v += u64::from(s.abs_diff(top));
-                            sad_h += u64::from(s.abs_diff(l));
-                        }
-                    }
-                    sad_dc.min(sad_v).min(sad_h)
+                let src = (source, plane.stride);
+                let cost = if self.fast_analysis {
+                    let [dc, vertical, horizontal] = intra_sads8x8(src, dc, above, left);
+                    let sad = dc.min(vertical).min(horizontal);
+                    sad + (sad >> 2)
                 } else {
-                    let mut best = u64::MAX;
-                    for mode in 0..3 {
-                        match mode {
-                            0 => prediction.fill(dc),
-                            1 => {
-                                for dst in prediction.chunks_exact_mut(BLOCK) {
-                                    dst.copy_from_slice(&above);
-                                }
-                            }
-                            _ => {
-                                for (dst, &s) in prediction.chunks_exact_mut(BLOCK).zip(&left) {
-                                    dst.fill(s);
-                                }
-                            }
-                        }
-                        best = best.min(satd8x8((source, plane.stride), (&prediction, BLOCK)));
-                    }
-                    best
+                    let satd = |pred: &[u8]| satd8x8(src, (pred, BLOCK));
+                    let dc = satd(&[dc; BLOCK * BLOCK]);
+                    let vertical = satd([above; BLOCK].as_flattened());
+                    let horizontal = satd(left.map(|l| [l; BLOCK]).as_flattened());
+                    u32::try_from(dc.min(vertical).min(horizontal)).unwrap_or(u32::MAX)
                 };
-                let final_cost = if self.fast_analysis {
-                    best.saturating_add(best >> 2)
-                } else {
-                    best
-                };
-                costs.push(u32::try_from(final_cost).unwrap_or(u32::MAX));
+                costs.push(cost);
             }
             costs
         })
@@ -742,7 +718,7 @@ pub(crate) mod tests {
             (8, 0),
             (8, 99),
         ];
-        let run = |threads: usize| {
+        let setup = |threads: usize| {
             let pool = (threads > 1).then(|| {
                 WorkerPool::new(splot_parallel::ThreadCount::from_count_or_auto(threads)).unwrap()
             });
@@ -752,6 +728,10 @@ pub(crate) mod tests {
             }
             assert!(!lookahead.motion.contains_key(&(8, 0)));
             assert!(lookahead.kept_motion((8, 0)).is_none());
+            lookahead
+        };
+        let run = |threads: usize| {
+            let mut lookahead = setup(threads);
             let worker_hits = AtomicUsize::new(0);
             lookahead.prefetch_pairs_with(&pairs, |la, pair| {
                 if std::thread::current()
@@ -763,50 +743,32 @@ pub(crate) mod tests {
                 la.search_pair(pair)
             });
             let hits = worker_hits.load(Ordering::Relaxed);
-            if threads > 1 {
-                assert!(
-                    hits > 0,
-                    "expected worker-pool execution for threads={threads}"
-                );
-            } else {
-                assert_eq!(hits, 0);
-            }
+            assert_eq!(
+                hits > 0,
+                threads > 1,
+                "worker-pool execution for threads={threads}"
+            );
             assert!(
                 lookahead.motion.contains_key(&(8, 0)) && lookahead.kept_motion((8, 0)).is_some(),
                 "prefetch_pairs must populate both motion and fields caches"
             );
-            let blocks: Vec<((u64, u64), Vec<BlockMotion>)> = pairs
+            pairs
                 .iter()
                 .copied()
                 .filter(|&(_, r)| r < 9)
-                .map(|(c, r)| ((c, r), lookahead.motion(c, r).unwrap().to_vec()))
-                .collect();
-            let fields: Vec<_> = pairs
-                .iter()
-                .copied()
-                .filter(|&(_, r)| r < 9)
-                .map(|pair| {
-                    let field = lookahead.kept_motion(pair).unwrap();
+                .map(|(c, r)| {
+                    let blocks = lookahead.motion(c, r).unwrap().to_vec();
+                    let field = lookahead.kept_motion((c, r)).unwrap();
                     let levels: Vec<_> = (0..4).map(|size| field.blocks(size).1.to_vec()).collect();
-                    (pair, levels)
+                    ((c, r), blocks, levels)
                 })
-                .collect();
-            (blocks, fields)
+                .collect::<Vec<_>>()
         };
         let baseline = run(1);
         assert_eq!(run(2), baseline);
         assert_eq!(run(8), baseline);
 
-        let mut direct = Lookahead::new(
-            &config,
-            config.preset.params(),
-            Some(WorkerPool::new(splot_parallel::ThreadCount::from_count_or_auto(2)).unwrap()),
-        );
-        for (index, src) in frames.iter().enumerate() {
-            direct.push(src, index as u64);
-        }
-        assert!(!direct.motion.contains_key(&(8, 0)));
-        assert!(direct.kept_motion((8, 0)).is_none());
+        let mut direct = setup(2);
         direct.prefetch_pairs(&pairs);
         assert!(direct.motion.contains_key(&(8, 0)) && direct.kept_motion((8, 0)).is_some());
 
