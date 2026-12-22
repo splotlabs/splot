@@ -11,7 +11,7 @@
 
 use fearless_simd::{
     Bytes as _, Simd, SimdBase, SimdCombine as _, SimdInt, SimdIntWiden as _, SimdMask as _,
-    SimdNarrow as _, SimdSplit as _, SimdWiden as _, u8x16, u16x8, u16x16, u32x4, u64x2,
+    SimdNarrow as _, SimdSplit as _, SimdWiden as _, u8x16, u8x32, u16x16, u32x4, u64x2,
 };
 
 use super::{load_last_u8x32, store_last};
@@ -418,69 +418,23 @@ pub(super) fn downscale_row_scalar(top: &[u8], bottom: &[u8], out: &mut [u8]) {
 pub(super) fn downscale_row_simd(top: &[u8], bottom: &[u8], out: &mut [u8]) {
     let len = out.len().min(top.len() / 2).min(bottom.len() / 2);
     let (top, bottom, out) = (&top[..2 * len], &bottom[..2 * len], &mut out[..len]);
-    if splot_recon::encode_v4::motion::downscale_row_v4(crate::kernel_selection(), top, bottom, out)
-    {
-        return;
-    }
-    #[cfg(target_arch = "x86_64")]
-    if len >= 16
-        && let Some(t) = crate::simd_backend().and_then(splot_core::simd::SimdBackend::avx2_token)
-    {
-        use core::arch::x86_64::*;
-        use fearless_simd::{SimdFrom as _, u8x32};
-        fearless_simd::kernel!(
-            /// 256-bit `vpmaddubsw` 2x2 downscale producing 16 bytes per iteration.
-            #[inline]
-            fn downscale_avx2(t: Avx2, top: &[u8], bottom: &[u8], out: &mut [u8]) {
-                let len = out.len();
-                let ones = _mm256_set1_epi8(1);
-                let mut group = |i: usize| {
-                    let pairs = |row: &[u8]| {
-                        let v = u8x32::from_slice(t, &row[2 * i..2 * i + 32]);
-                        _mm256_maddubs_epi16(v.into(), ones)
-                    };
-                    let sum = _mm256_add_epi16(pairs(top), pairs(bottom));
-                    let avg = _mm256_srli_epi16::<2>(_mm256_add_epi16(sum, _mm256_set1_epi16(2)));
-                    let packed = _mm256_packus_epi16(avg, avg);
-                    let ordered = _mm256_permute4x64_epi64::<0xd8>(packed);
-                    u8x16::simd_from(t, _mm256_castsi256_si128(ordered))
-                        .store_slice(&mut out[i..i + 16]);
-                };
-                for i in (0..=len - 16).step_by(16) {
-                    group(i);
-                }
-                if !len.is_multiple_of(16) {
-                    group(len - 16);
-                }
-            }
-        );
-        return downscale_avx2(t, top, bottom, out);
-    }
     super::encode_simd!(simd => {
-        let means = |(top_lo, top_hi), (bot_lo, bot_hi)| {
-            box_mean(top_lo, bot_lo).narrow(box_mean(top_hi, bot_hi))
-        };
-        let mut i = 0;
-        while i + 16 <= len {
-            let load = |row: &[u8]| {
-                (
-                    u8x16::from_slice(simd, &row[2 * i..2 * i + 16]),
-                    u8x16::from_slice(simd, &row[2 * i + 16..2 * i + 32]),
-                )
-            };
-            means(load(top), load(bottom)).store_slice(&mut out[i..i + 16]);
-            i += 16;
+        let rows = top.chunks_exact(32).zip(bottom.chunks_exact(32));
+        for ((a, b), dst) in rows.zip(out.chunks_exact_mut(16)) {
+            box_mean(u8x32::from_slice(simd, a), u8x32::from_slice(simd, b)).store_slice(dst);
         }
         if !len.is_multiple_of(16) {
-            let lanes = means(load_last_u8x32(simd, top), load_last_u8x32(simd, bottom));
+            let lanes = box_mean(load_last_u8x32(simd, top), load_last_u8x32(simd, bottom));
             store_last(out, &lanes.into());
         }
     });
 }
 
 #[inline]
-fn box_mean<S: Simd>(a: u8x16<S>, b: u8x16<S>) -> u16x8<S> {
-    (a.pairwise_widening_add() + b.pairwise_widening_add() + 2) >> 2
+fn box_mean<S: Simd>(top: u8x32<S>, bottom: u8x32<S>) -> u8x16<S> {
+    let sum = top.pairwise_widening_add() + bottom.pairwise_widening_add();
+    let (lo, hi) = ((sum + 2) >> 2).split();
+    lo.narrow(hi)
 }
 
 #[inline]
@@ -513,9 +467,11 @@ pub(crate) fn luma_row(row: &[u16], shift: u32, out: &mut [u8]) {
 pub(crate) fn half_luma_row(top: &[u16], bottom: &[u16], shift: u32, out: &mut [u8]) {
     debug_assert!(out.len().is_multiple_of(16));
     super::encode_simd!(simd => {
-        let mean = |x| box_mean(luma16(simd, top, x, shift), luma16(simd, bottom, x, shift));
+        let load = |row: &[u16], x| {
+            luma16(simd, row, x, shift).combine(luma16(simd, row, x + 16, shift))
+        };
         for (i, dst) in out.chunks_exact_mut(16).enumerate() {
-            mean(32 * i).narrow(mean(32 * i + 16)).store_slice(dst);
+            box_mean(load(top, 32 * i), load(bottom, 32 * i)).store_slice(dst);
         }
     });
 }
@@ -657,12 +613,18 @@ mod tests {
 
     #[test]
     fn downscale_matches_scalar_at_every_tail_length() {
-        for len in tail_lengths(16).into_iter().chain([256, 257, 289]) {
+        for len in tail_lengths(16).chain([256, 257, 289, 480, 513]) {
             let row = |seed| -> Vec<u8> {
-                test_samples(2 * len + 1, 8, seed)
-                    .iter()
-                    .map(|&x| x as u8)
-                    .collect()
+                let mut pixels: Vec<_> = test_samples(2 * len + 1, 8, seed)
+                    .into_iter()
+                    .map(|x| x as u8)
+                    .collect();
+                if len >= 256 {
+                    pixels[..32].fill(0);
+                    pixels[32..64].fill(255);
+                    pixels[64..128].copy_from_slice(&[0, 255].repeat(32));
+                }
+                pixels
             };
             let (top, bottom) = (row(1), row(2));
             let (mut scalar, mut simd) = (vec![9; len + GUARDS], vec![9; len + GUARDS]);
