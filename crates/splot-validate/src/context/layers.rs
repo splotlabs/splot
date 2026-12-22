@@ -533,7 +533,7 @@ impl ValidatorContext {
                             rep,
                         );
                     } else if ptu == tu && !ops.xlayer_id.is_global() {
-                        self.cvs.pending.push((ops.xlayer_id, false, diag, None));
+                        self.cvs.defer(ops.xlayer_id, false, diag, None, 0);
                     }
                 } else {
                     rep.push(ops_delay_diag(false, key, prev, sum, obu.offset));

@@ -206,25 +206,29 @@ fn max_pic_per_sec(t: TimingInfo) -> u64 {
 fn targets_cvs(t: Option<&HdrAssociation>, scope: XId, x: XId) -> bool {
     t.map_or(scope.is_global() || scope == x, |a| a.touches_xlayer(x))
 }
-fn emit_scan_ci(
-    cvs: &mut CvsTracker,
+fn add_scan_ci(
+    found: &mut Conflicts,
     (val, req): (u8, u8),
     (est, bad): (u8, bool),
     (cx, cm, moff, coff, at): (XId, MId, Off, Off, Off),
-    (dx, dtu): (XId, u64),
-    rep: &mut Rep,
+    (dx, same_tu): (XId, bool),
 ) -> bool {
     let (m1, m2) = (est != 0 && est != req, matches!(val, 7 | 8) && bad);
     if m1 {
-        defer_err!(cvs, dx, dtu, rep, at, "metadata/scan-type-ci-scan-type-mismatch", "6.16.10"; "mps_pic_struct_type {val} (scan-type metadata at byte {moff}) requires ci_scan_type_idc equal to {req} per Table 6.18, but the content interpretation for obu_xlayer_id {} / obu_mlayer_id {} (at byte {coff}) establishes ci_scan_type_idc {est} within the coded video sequence", cx.get(), cm.get());
+        found.add(dx, same_tu, "metadata/scan-type-ci-scan-type-mismatch", |id| diag_err!(at, id, "6.16.10"; "mps_pic_struct_type {val} (scan-type metadata at byte {moff}) requires ci_scan_type_idc equal to {req} per Table 6.18, but the content interpretation for obu_xlayer_id {} / obu_mlayer_id {} (at byte {coff}) establishes ci_scan_type_idc {est} within the coded video sequence", cx.get(), cm.get()));
     }
     if m2 {
-        defer_err!(cvs, dx, dtu, rep, at, "metadata/scan-type-equal-picture-interval-required", "6.16.10"; "mps_pic_struct_type {val} (scan-type metadata at byte {moff}) requires equal_picture_interval equal to 1 per Table 6.18, but the content interpretation timing_info() for obu_xlayer_id {} / obu_mlayer_id {} (at byte {coff}) signals equal_picture_interval 0", cx.get(), cm.get());
+        found.add(dx, same_tu, "metadata/scan-type-equal-picture-interval-required", |id| diag_err!(at, id, "6.16.10"; "mps_pic_struct_type {val} (scan-type metadata at byte {moff}) requires equal_picture_interval equal to 1 per Table 6.18, but the content interpretation timing_info() for obu_xlayer_id {} / obu_mlayer_id {} (at byte {coff}) signals equal_picture_interval 0", cx.get(), cm.get()));
     }
     m1 || m2
 }
-fn tc_n_frames_diag(nf: u16, max: u64, cx: XId, cm: MId, coff: Off, moff: Off) -> Diagnostic {
-    diag_err!(moff, "metadata/timecode-n-frames-exceeds-rate", "6.16.7"; "n_frames {nf} (timecode metadata at byte {moff}) must be less than maxPicPerSecond {max} = ceil(time_scale / TicksPerPicture), which the content interpretation timing_info() for obu_xlayer_id {} / obu_mlayer_id {} (at byte {coff}) establishes with ci_timing_info_present_flag 1", cx.get(), cm.get())
+fn add_tc_n_frames(
+    found: &mut Conflicts,
+    (nf, max): (u16, u64),
+    (cx, cm, coff, moff): (XId, MId, Off, Off),
+    same_tu: bool,
+) {
+    found.add(cx, same_tu, "metadata/timecode-n-frames-exceeds-rate", |id| diag_err!(moff, id, "6.16.7"; "n_frames {nf} (timecode metadata at byte {moff}) must be less than maxPicPerSecond {max} = ceil(time_scale / TicksPerPicture), which the content interpretation timing_info() for obu_xlayer_id {} / obu_mlayer_id {} (at byte {coff}) establishes with ci_timing_info_present_flag 1", cx.get(), cm.get()));
 }
 
 impl ValidatorContext {
@@ -513,10 +517,19 @@ impl ValidatorContext {
         };
         if let HdrAssociation::Masks(masks) = assoc {
             let suf = metadata_is_suffix(obu) == Some(true);
-            let (mut eager, mut defer) = (Vec::new(), Vec::new());
+            let build = |late: &[(XId, MId)]| {
+                let list = late
+                    .iter()
+                    .map(|(x, m)| format!("obu_xlayer_id {} / obu_mlayer_id {}", x.get(), m.get()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                diag_err!(off, first_rule, sec; "{name} metadata first establishes content for embedded layer(s) {list} after that embedded layer's first coded picture of the coded video sequence; it shall be indicated at the first coded picture")
+            };
+            let mut eager = Vec::new();
             for (xi, &mask) in masks.iter().enumerate() {
                 let Ok(xu) = u8::try_from(xi) else { continue };
                 let xl = XId::from_bits(xu);
+                let mut late = Vec::new();
                 for ml in MLayerSet::from_mask(mask).iter() {
                     if self
                         .hdr_base
@@ -533,34 +546,27 @@ impl ValidatorContext {
                             eager.push((xl, ml));
                         }
                     } else {
-                        defer.push(((xl, ml), seen));
+                        late.push((xl, ml));
                     }
                 }
+                if !late.is_empty() {
+                    self.cvs.defer(xl, true, build(&late), None, 0);
+                }
             }
-            let build = |late: &[(XId, MId)]| {
-                let list = late
-                    .iter()
-                    .map(|(x, m)| format!("obu_xlayer_id {} / obu_mlayer_id {}", x.get(), m.get()))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                diag_err!(off, first_rule, sec; "{name} metadata first establishes content for embedded layer(s) {list} after that embedded layer's first coded picture of the coded video sequence; it shall be indicated at the first coded picture")
-            };
             if !eager.is_empty() {
                 rep.push(build(&eager));
             }
-            for (pair, seen) in defer {
-                self.cvs
-                    .defer_or_emit(pair.0, seen, build(std::slice::from_ref(&pair)), rep);
-            }
         }
+        let mut found = Conflicts::default();
         for r in &self.hdr_base {
             if r.1 == mdcv
                 && r.2 != *payload
                 && let Some(inter) = r.0.intersect(&assoc)
             {
-                defer_err!(self.cvs, inter.scope(), r.4, rep, off, rep_rule, sec; "{name} metadata associated with {} is repeated within the coded video sequence with different content (previous copy at byte {})", inter.describe(), r.3);
+                found.add(inter.scope(), r.4 == tu, rep_rule, |id| diag_err!(off, id, sec; "{name} metadata associated with {} is repeated within the coded video sequence with different content (previous copy at byte {})", inter.describe(), r.3));
             }
         }
+        found.report(&mut self.cvs, rep);
         if let Some(r) = self
             .hdr_base
             .iter_mut()
@@ -589,24 +595,24 @@ impl ValidatorContext {
                 defer_err!(self.cvs, key, base.2, rep, off, "metadata/scan-type-pic-struct-group-inconsistent", "6.16.10"; "mps_pic_struct_type {val} falls into Table 6.18 group {{{gdesc}}} but mps_pic_struct_type {} (at byte {}) established group {{{bdesc}}}; only one group is allowed for all pictures in the coded video sequence", base.0, base.1);
             }
         }
-        let mut eager = [0u8; 32];
+        let (mut eager, mut found) = ([0u8; 32], Conflicts::default());
         for (&(cx, cm), r) in &self.cis {
             let ep = self.ci_rap_tu[usize::from(cx.get())].unwrap_or(0);
             if (sk.is_global() || cx == sk)
                 && r.2 >= ep
-                && emit_scan_ci(
-                    &mut self.cvs,
+                && add_scan_ci(
+                    &mut found,
                     (val, req),
                     scan_decisive(&r.0),
                     (cx, cm, off, r.1, off),
-                    (cx, r.2),
-                    rep,
+                    (cx, r.2 == tu),
                 )
                 && r.2 == tu
             {
                 eager[usize::from(cx.get())] |= 1u8 << cm.get();
             }
         }
+        found.report(&mut self.cvs, rep);
         let scope = &mut self.scan_scopes[usize::from(sk.get())];
         push_recent(scope, 1, (val, off, tu, eager));
     }
@@ -630,23 +636,24 @@ impl ValidatorContext {
         } else {
             &[cx, GLOBAL_XLAYER_ID]
         };
+        let mut found = Conflicts::default();
         for &sk in keys {
             for o in &self.scan_scopes[usize::from(sk.get())] {
                 if o.2 >= ep
                     && !(repair && (o.3[usize::from(cx.get())] & (1u8 << cm.get())) != 0)
                     && let Some((req, _)) = pic_struct_group(o.0)
                 {
-                    emit_scan_ci(
-                        &mut self.cvs,
+                    add_scan_ci(
+                        &mut found,
                         (o.0, req),
                         dec,
                         (cx, cm, o.1, coff, coff),
-                        (sk, o.2),
-                        rep,
+                        (sk, o.2 == self.cvs.tu_index),
                     );
                 }
             }
         }
+        found.report(&mut self.cvs, rep);
     }
 
     pub(super) fn flush_scan_scope(&mut self, sk: XId, keep_from: u64, rep: &mut Rep) {
@@ -692,7 +699,7 @@ impl ValidatorContext {
                 Some(_) => self.tc_pend.push((sx, tgt, d)),
             }
         }
-        let mut eager = [0u8; 32];
+        let (mut eager, mut found) = ([0u8; 32], Conflicts::default());
         for (&(cx, cm), r) in &self.cis {
             let ep = self.ci_rap_tu[usize::from(cx.get())].unwrap_or(0);
             if tgt.as_ref().is_some_and(|a| a.includes_pair(cx, cm))
@@ -704,15 +711,12 @@ impl ValidatorContext {
                     if r.2 == tu {
                         eager[usize::from(cx.get())] |= 1u8 << cm.get();
                     }
-                    self.cvs.defer_or_emit(
-                        cx,
-                        r.2,
-                        tc_n_frames_diag(tc.n_frames, max, cx, cm, r.1, off),
-                        rep,
-                    );
+                    let target = (cx, cm, r.1, off);
+                    add_tc_n_frames(&mut found, (tc.n_frames, max), target, r.2 == tu);
                 }
             }
         }
+        found.report(&mut self.cvs, rep);
         let observed = (tc.n_frames, off, tu, sx, tgt, eager);
         push_recent(&mut self.tc_obs, 0, observed);
     }
@@ -731,20 +735,18 @@ impl ValidatorContext {
             max_pic_per_sec(ti),
             self.ci_rap_tu[usize::from(cx.get())].unwrap_or(0),
         );
+        let mut found = Conflicts::default();
         for &(nf, moff, obs_tu, _, ref tgt, ref eager) in &self.tc_obs {
             if obs_tu >= ep
                 && !(repair && (eager[usize::from(cx.get())] & (1u8 << cm.get())) != 0)
                 && u64::from(nf) >= max
                 && tgt.as_ref().is_some_and(|a| a.includes_pair(cx, cm))
             {
-                self.cvs.defer_or_emit(
-                    cx,
-                    obs_tu,
-                    tc_n_frames_diag(nf, max, cx, cm, coff, moff),
-                    rep,
-                );
+                let same_tu = obs_tu == self.cvs.tu_index;
+                add_tc_n_frames(&mut found, (nf, max), (cx, cm, coff, moff), same_tu);
             }
         }
+        found.report(&mut self.cvs, rep);
     }
 
     pub(super) fn prune_tc_and_emit_pending(&mut self, x: XId, keep_from: u64, rep: &mut Rep) {
