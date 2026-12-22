@@ -356,7 +356,6 @@ fn reconstruct_prefix(
     }
     Ok(FrameHeaderPrefix {
         obu_type: core.obu_type,
-        is_first: core.is_first,
         is_key_frame: core.is_key_frame,
         is_bridge: core.is_bridge,
         is_regular: core.is_regular,

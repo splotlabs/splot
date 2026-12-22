@@ -63,8 +63,6 @@ pub_enums! {
         AsRef,
         /// `TIP_FRAME_AS_OUTPUT`: the interpolated frame is the decoded frame.
         AsOutput,
-        /// Undefined value, which the parser does not return.
-        Other(u8),
     }
     /// Why the inter control-region parse stopped (coverage stop, never truncation).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,7 +84,7 @@ enum_labels! {
     /// Returns a stable snake-case label.
     MvPrecision.label { Self::OnePel => "one_pel", Self::HalfPel => "half_pel", Self::QuarterPel => "quarter_pel", Self::EighthPel => "eighth_pel" }
     /// Returns a stable snake-case label.
-    TipFrameMode.label { Self::Disabled => "disabled", Self::AsRef => "as_ref", Self::AsOutput => "as_output", Self::Other(_) => "other" }
+    TipFrameMode.label { Self::Disabled => "disabled", Self::AsRef => "as_ref", Self::AsOutput => "as_output" }
     /// Returns a stable snake-case label.
     InterStop.label {
         Self::UnmodeledDerivation => "unmodeled_derivation", Self::PoisonedReferenceState => "poisoned_reference_state",
