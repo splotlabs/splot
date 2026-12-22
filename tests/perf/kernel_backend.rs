@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use splot_core::simd::{ResolvedBackend, SimdPolicy, resolve_backend};
+use splot_core::simd::{SimdBackend, SimdPolicy, resolve_backend};
 
-fn resolve_policy(name: &str) -> (SimdPolicy, ResolvedBackend) {
+fn resolve_policy(name: &str) -> (SimdPolicy, SimdBackend) {
     let policy = match name {
         "auto" => SimdPolicy::Auto,
         "sse2" => SimdPolicy::Sse2,
@@ -16,7 +16,7 @@ fn resolve_policy(name: &str) -> (SimdPolicy, ResolvedBackend) {
     (policy, backend)
 }
 
-pub(super) fn policy_and_backend() -> (SimdPolicy, ResolvedBackend) {
+pub(super) fn policy_and_backend() -> (SimdPolicy, SimdBackend) {
     let policy = std::env::var("SPLOT_SIMD").unwrap_or_else(|_| "auto".to_owned());
     let resolved = resolve_policy(&policy);
     if std::env::var_os("SPLOT_KERNEL_JSON").is_none() {

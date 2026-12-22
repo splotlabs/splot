@@ -37,13 +37,7 @@ pub(super) fn cells(
             KernelSource::generic(isa),
             (&exp, ()),
             |out| {
-                eight_bit::put(
-                    backend,
-                    crate::wide_kernels::KernelSelection::default(),
-                    black_box(first),
-                    out,
-                    st,
-                );
+                eight_bit::put(backend, black_box(first), out, st);
             },
         );
         return;
@@ -157,7 +151,8 @@ pub(super) fn cells(
             )
         },
     );
-    if let Some(v4) = crate::wide_kernels::test_support::native_avx512()
+    if let Some(v4) = crate::wide_kernels::test_support::avx512_backend()
+        .and_then(splot_core::simd::SimdBackend::avx512_v4)
         && bw == 8
     {
         let src512 = KernelSource::NativeSimd("avx512");

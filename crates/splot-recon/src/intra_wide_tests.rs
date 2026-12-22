@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
-use crate::wide_kernels::test_support::native_avx512;
+use crate::wide_kernels::test_support::avx512_backend;
 use std::hint::black_box;
 
 const COLORS: [u16; 8] = [3, 1000, 77, 512, 9, 1023, 0, 600];
@@ -20,7 +20,7 @@ fn map(len: usize, colors: usize) -> Vec<u8> {
 fn check<P: PaletteSample + crate::ReconSample + Default + Clone + PartialEq + core::fmt::Debug>(
     wide_samples: bool,
 ) {
-    let native = native_avx512();
+    let native = avx512_backend().and_then(splot_core::simd::SimdBackend::avx512_v4);
     let (low, high) = tables(&COLORS);
     let high = wide_samples.then_some(high);
     for (len, colors) in [

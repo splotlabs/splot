@@ -83,7 +83,7 @@ fn check<T: ReconSample, P: ReconSample + Into<u16>>(
         win
     });
     let (shift, pair) = (u32::from(bd.bits() - 8), [&exp[0][..], &exp[1][..]]);
-    for kernels in crate::wide_kernels::test_support::kernel_selections() {
+    for be in crate::wide_kernels::test_support::host_backends() {
         for allow in [false, true] {
             let (off, hit) = scalar_search(pair, sz, allow, shift);
             let ctr = allow && P::u16_slice(&[]).is_some() && hit;
@@ -97,9 +97,8 @@ fn check<T: ReconSample, P: ReconSample + Into<u16>>(
                 }
             }
             assert_eq!(
-                refinemv_search_windows_with_kernels(
+                refinemv_search_windows_with(
                     be,
-                    kernels,
                     planes.each_ref(),
                     starts,
                     sz,
@@ -210,9 +209,9 @@ fn refinemv_windows_match_oracle_extremes_and_rejections() {
 fn kernel_timing_refinemv_bytes() {
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
     let (be, sel, isa) = (
-        resolved.backend(),
+        resolved.without_avx512(),
         (policy.as_str(), resolved.name()),
-        resolved.backend().kind().as_str(),
+        resolved.without_avx512().kind().as_str(),
     );
     splot_core::with_simd!(be, simd => byte_cases(sel, ("generic", &format!("generic.{isa}"), KernelSource::generic(isa)), simd, search_window::generic::window, search_window::generic::search));
     #[cfg(target_arch = "aarch64")]
@@ -236,7 +235,7 @@ fn kernel_timing_refinemv_bytes() {
         );
     }
     #[cfg(target_arch = "x86_64")]
-    if let (Some(v4), Some(tok)) = (resolved.avx512_v4_token(), be.avx2_token()) {
+    if let (Some(v4), Some(tok)) = (resolved.avx512_v4(), be.avx2_token()) {
         byte_cases(
             sel,
             ("avx512", "avx512", KernelSource::NativeSimd("avx512")),
@@ -390,9 +389,9 @@ fn check_window<T: ReconSample>(
 fn kernel_timing_refinemv_planned_windows() {
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
     let (be, sel, isa) = (
-        resolved.backend(),
+        resolved.without_avx512(),
         (policy.as_str(), resolved.name()),
-        resolved.backend().kind().as_str(),
+        resolved.without_avx512().kind().as_str(),
     );
     let body = format!("generic.{isa}");
     splot_core::with_simd!(be, simd => {

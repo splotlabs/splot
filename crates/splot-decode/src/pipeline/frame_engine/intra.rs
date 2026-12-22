@@ -28,7 +28,7 @@ def_fns! {
         let tile_size = plan.work_units().iter().map(DecodeTileWorkUnit::tile_size).max().ok_or_else(|| invariant("an intra frame has no tile work unit"))?;
         ensure_runtime_limits(options.limits(), sz.width, sz.height, tile_size, bd, seq.general.chroma_format_idc)?;
         let mut recycled = scratch.pooled_planes();
-        let ws = CurrentFrameWorkspace::<T>::new_recycled_for_frame(geometry.info(), scratch.kernels(), &mut recycled, core.refresh_frame_flags != Some(0))?; // § 7.11 writes every coded sample before any read
+        let ws = CurrentFrameWorkspace::<T>::new_recycled_for_frame(geometry.info(), &mut recycled, core.refresh_frame_flags != Some(0))?; // § 7.11 writes every coded sample before any read
         let reference = InterReferenceState::<T>::empty()?;
         let _qd_scope = FrameQuantizerDeltasScope::install(qdeltas);
         let _qm_scope = FrameQmScope::install(build_frame_qm_levels(&core));

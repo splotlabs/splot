@@ -16,8 +16,6 @@ use crate::intra_dc_math::resolve_divisor_32;
 use crate::math::round2;
 use crate::math::{round2_i32, round2_signed, round2_signed_i32};
 
-use crate::wide_kernels::KernelSelection;
-
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod avx512;
 pub(crate) mod eight_bit;
@@ -102,7 +100,6 @@ impl WarpPredictBlockParams {
 pub struct PreparedWarpPrediction<'p> {
     params: &'p WarpPredictBlockParams,
     shear: WarpShear,
-    kernels: KernelSelection,
 }
 
 impl<'p> PreparedWarpPrediction<'p> {
@@ -113,7 +110,6 @@ impl<'p> PreparedWarpPrediction<'p> {
         Ok(Self {
             params,
             shear: setup_shear(params.warp_params)?,
-            kernels: KernelSelection::default(),
         })
     }
 
@@ -121,18 +117,7 @@ impl<'p> PreparedWarpPrediction<'p> {
     #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn with_shear(params: &'p WarpPredictBlockParams, shear: WarpShear) -> Result<Self> {
         validate_params(params)?;
-        Ok(Self {
-            params,
-            shear,
-            kernels: KernelSelection::default(),
-        })
-    }
-
-    /// Selects the wide kernel set used by this prepared warp predictor.
-    #[must_use]
-    pub const fn with_kernels(mut self, kernels: KernelSelection) -> Self {
-        self.kernels = kernels;
-        self
+        Ok(Self { params, shear })
     }
 
     /// Writes one 8x8 section using the prepared affine-warp setup and `backend`.
@@ -156,7 +141,6 @@ impl<'p> PreparedWarpPrediction<'p> {
         splot_core::with_simd!(backend, simd => {
             warp_predict_section(
                 backend,
-                self.kernels,
                 simd,
                 reference,
                 &params,
@@ -201,7 +185,6 @@ impl<'p> PreparedWarpPrediction<'p> {
                     let params = self.params.at((x + local_x) as i32, (y + local_y) as i32);
                     warp_predict_section(
                         backend,
-                        self.kernels,
                         simd,
                         reference,
                         &params,
@@ -273,7 +256,6 @@ impl<'p> PreparedWarpPrediction<'p> {
                         let count = width / WARPED_BLOCK_SIZE;
                         eight_bit::put_row(
                             backend,
-                            self.kernels,
                             reference,
                             &row,
                             &self.shear,
@@ -314,7 +296,6 @@ impl<'p> PreparedWarpPrediction<'p> {
         splot_core::in_scope!(simd, {
             warp_predict_section(
                 backend,
-                self.kernels,
                 simd,
                 reference,
                 &params,
@@ -939,7 +920,6 @@ pub fn warp_predict_block_into_with<T: ReconSample>(
 #[inline]
 fn warp_predict_section<S: Simd, T: ReconSample>(
     backend: SimdBackend,
-    kernels: KernelSelection,
     simd: S,
     reference: &PlaneSlice<'_, T>,
     params: &WarpPredictBlockParams,
@@ -953,7 +933,7 @@ fn warp_predict_section<S: Simd, T: ReconSample>(
         shear.alpha == 0 && shear.beta == 0 && two_tap_phase(projected.sx4).is_some();
     if !skip_full_8tap
         && let Some(rows) = eight_bit::section(
-            backend, kernels, reference, shear, &projected, origin, params, round1,
+            backend, reference, shear, &projected, origin, params, round1,
         )
     {
         let mut store = store;

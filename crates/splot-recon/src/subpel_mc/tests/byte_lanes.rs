@@ -109,7 +109,9 @@ fn search_windows_sads_and_bilinear_u8_match_scalar() {
                     .eq(exp[..bw * (bh - 1)].iter().copied())
             );
             #[cfg(target_arch = "x86_64")]
-            if let Some(v4) = crate::wide_kernels::test_support::native_avx512() {
+            if let Some(v4) = crate::wide_kernels::test_support::avx512_backend()
+                .and_then(splot_core::simd::SimdBackend::avx512_v4)
+            {
                 act.fill(0);
                 search_window::bilinear_window_u8_v4(be, v4, &plane, start, [bw, bh], &mut act)
                     .unwrap();
@@ -122,7 +124,9 @@ fn search_windows_sads_and_bilinear_u8_match_scalar() {
                 let portable = baseline_simd!(s => search_window::generic::search(s, pair, search_size, allow));
                 assert_eq!((native, portable), (best, best));
                 #[cfg(target_arch = "x86_64")]
-                if let Some(v4) = crate::wide_kernels::test_support::native_avx512() {
+                if let Some(v4) = crate::wide_kernels::test_support::avx512_backend()
+                    .and_then(splot_core::simd::SimdBackend::avx512_v4)
+                {
                     let v4_best =
                         refinemv_window::search_bytes_v4(be, v4, pair, search_size, allow);
                     assert_eq!(v4_best, best);
@@ -247,20 +251,7 @@ fn block_entries_and_cells_match_oracle() {
                 ..full_pel_params(flt, 8, 8, 0, 0, 40, 32)
             };
             if comp {
-                assert!(
-                    fast_avg(
-                        be,
-                        KernelSelection::default(),
-                        &vy[0],
-                        &mp(0),
-                        &vy[1],
-                        &mp(1),
-                        6,
-                        &mut want,
-                        8
-                    )
-                    .unwrap()
-                );
+                assert!(fast_avg(be, &vy[0], &mp(0), &vy[1], &mp(1), 6, &mut want, 8).unwrap());
             } else {
                 put_strided(be, &vy[0], &mp(0), &mut want, 8).unwrap();
             }
@@ -299,7 +290,7 @@ fn block_entries_and_cells_match_oracle() {
 #[ignore = "isolated kernel timing"]
 fn kernel_timing_fullpel_cells() {
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let backend = resolved.backend();
+    let backend = resolved.without_avx512();
     let fixture = Fixture {
         workload_id: "",
         descriptor: "",
@@ -508,11 +499,10 @@ fn check_reg<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth) {
                         }
                         assert!(prog.push([row, col], pls));
                     }
-                    for kernels in crate::wide_kernels::test_support::kernel_selections() {
+                    for be in crate::wide_kernels::test_support::host_backends() {
                         got.fill(T::default());
                         let m = subpel_compound_cells_with(
-                            crate::test_backend(),
-                            kernels,
+                            be,
                             [Some(([&view; 2], &mut got, st)), None],
                             flt,
                             (sz, frame),
@@ -528,13 +518,11 @@ fn check_reg<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth) {
 }
 
 fn check_byte_lanes() {
-    for kernels in crate::wide_kernels::test_support::kernel_selections() {
-        check_byte_lanes_with(kernels);
-    }
+    crate::wide_kernels::test_support::host_backends().for_each(check_byte_lanes_with);
 }
 
-fn check_byte_lanes_with(kernels: crate::wide_kernels::KernelSelection) {
-    let (be, stride, rows) = (crate::test_backend(), 152usize, 44usize);
+fn check_byte_lanes_with(be: SimdBackend) {
+    let (stride, rows) = (152usize, 44usize);
     let texs = [0, 1, 2, 3].map(|kind| pat_u8(stride * rows, stride, kind));
     let shapes = [
         (4, 2),
@@ -575,7 +563,7 @@ fn check_byte_lanes_with(kernels: crate::wide_kernels::KernelSelection) {
                     ];
                     let (fits, os) = (eight_bit::fits(&blk), bw + 5);
                     let mut run = |nat: bool, sink: &mut block::Sink<'_>| {
-                        if !nat || !eight_bit::predict(be, kernels, &blk, sink) {
+                        if !nat || !eight_bit::predict(be, &blk, sink) {
                             assert!(!nat || !fits);
                             portable::predict(be, &blk, sink, &mut stg);
                         }
@@ -602,9 +590,9 @@ fn check_byte_lanes_with(kernels: crate::wide_kernels::KernelSelection) {
                     });
                     let put_exp = eq_sink!(7u8, |output| block::Sink::Put { output, stride: os });
                     let (mut da, mut db) = (vec![7u8; os * bh], vec![7u8; os * bh]);
-                    eight_bit::put(be, kernels, &blk, &mut da, os);
+                    eight_bit::put(be, &blk, &mut da, os);
                     assert_eq!(da, put_exp);
-                    eight_bit::put_pair(be, kernels, [&blk, &blk], [(&mut da, os), (&mut db, os)]);
+                    eight_bit::put_pair(be, [&blk, &blk], [(&mut da, os), (&mut db, os)]);
                     assert_eq!((&da, &db), (&put_exp, &put_exp));
                     let oth = block::Block {
                         horizontal: taps(yp),
@@ -663,7 +651,7 @@ fn check_byte_lanes_with(kernels: crate::wide_kernels::KernelSelection) {
                             },
                             &mut ostg,
                         );
-                        eight_bit::compound(be, kernels, [&blk, &oth], fwd, &mut f1, os);
+                        eight_bit::compound(be, [&blk, &oth], fwd, &mut f1, os);
                         assert_eq!(f0, f1);
                     }
                 }

@@ -14,7 +14,7 @@ fn pool() -> Arc<crate::support::decode_buffers::DecodeBuffers> { crate::support
 fn nz(v: usize) -> NonZeroUsize { NonZeroUsize::new(v).unwrap() }
 fn next_luma(ring: &InflightRing, info: DecodedFrameInfo) -> *const u8 {
     let mut planes = splot_recon::FramePlaneSamples::default().with_pool(Some(ring.buffers.planes()));
-    splot_recon::CurrentFrameWorkspace::<u8>::new_recycled_for_frame(info, ring.buffers.kernels(), &mut planes, false).unwrap().samples(splot_recon::PlaneId::Y).unwrap().as_ptr()
+    splot_recon::CurrentFrameWorkspace::<u8>::new_recycled_for_frame(info, &mut planes, false).unwrap().samples(splot_recon::PlaneId::Y).unwrap().as_ptr()
 }
 fn pending_entry(ring: &mut InflightRing, frame_index: usize) -> (FrameSlotWriter<u8>, FinishReportWriter) {
     let (slot, writer) = RefFrameSlot::pending(decoded_frame(4, 4).info()).unwrap();
@@ -190,7 +190,7 @@ fn report_and_slot_reuse_preserve_storage_identity() {
 
     let (buffers, info, mut planes) = (pool(), decoded_frame(8, 8).info(), splot_recon::FramePlaneSamples::default());
     let ws = |p: &mut splot_recon::FramePlaneSamples<u8>| {
-        splot_recon::CurrentFrameWorkspace::new_recycled_for_frame(info, splot_recon::KernelSelection::default(), p, false).unwrap()
+        splot_recon::CurrentFrameWorkspace::new_recycled_for_frame(info, p, false).unwrap()
     };
     let (mut slot, writer) = RefFrameSlot::<u8>::pending_recycled(ws(&mut planes), Some(&buffers)).unwrap();
     let (cell, prog) = (Arc::as_ptr(&slot.cell), Arc::as_ptr(slot.progress.as_ref().unwrap()));

@@ -26,7 +26,7 @@ helpers! {
 
     fn project_field(source: &TemporalMotionField, prepared: &TemporalProjectionSource) {
         let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-        let backend = resolved.backend();
+        let backend = resolved.without_avx512();
         let input_digest = fingerprint((0..HEIGHT).flat_map(|y| source.row(y).unwrap().as_flattened().iter().copied()));
         let initial = || (ProjectedTemporalMotionField::new(DIMENSIONS.0, DIMENSIONS.1).unwrap(), TrajectoryState::new(DIMENSIONS, 4, 1, 8).unwrap());
         for (tracked, reset, name) in [
@@ -95,7 +95,7 @@ helpers! {
         }
     }
 
-    fn chunk_case<S: Simd, const TRACKED: bool>(simd: S, prepared: &TemporalProjectionSource, step: usize, count: usize, policy: &str, resolved: splot_core::simd::ResolvedBackend) {
+    fn chunk_case<S: Simd, const TRACKED: bool>(simd: S, prepared: &TemporalProjectionSource, step: usize, count: usize, policy: &str, resolved: splot_core::simd::SimdBackend) {
         let tracked = TRACKED;
         let label = format!("temporal/chunk/step{step}/tracked={tracked}{}", if count == CHUNK { "" } else { "/partial" });
         let band = BandGeometry::new((WIDTH, HEIGHT), 0..HEIGHT, 4, step, 8).unwrap();
@@ -103,7 +103,7 @@ helpers! {
         let tables = TargetTables::new(simd, prepared, if tracked { 4 } else { 0 });
         let mut stored: Vec<_> = (0..count * step).map(|i| cell(i).store()).collect();
         if count != CHUNK { (stored[0][1], stored[step][2]) = (127, 128); }
-        let id = format!("temporal.chunk.tracked-{tracked}.step{step}.{}", resolved.backend().kind());
+        let id = format!("temporal.chunk.tracked-{tracked}.step{step}.{}", resolved.without_avx512().kind());
         let descriptor = format!(r#"{{"version":1,"operation":"temporal.chunk","step":{step},"unit":8,"origin":[32,8],"frame":[128,16],"tracked":{tracked},"samples_per_call":{count},"parity":true}}"#);
         let fixture = Fixture {
             workload_id: &label, descriptor: &descriptor, input_fingerprint: fingerprint(stored.as_flattened().iter().copied()),
@@ -130,7 +130,7 @@ helpers! {
         let (policy, resolved) = crate::kernel_backend::policy_and_backend();
         for step in [1, 2] {
             for count in [CHUNK, 13] {
-                splot_core::with_simd!(resolved.backend(), simd => {
+                splot_core::with_simd!(resolved, simd => {
                     chunk_case::<_, true>(simd, &prepared, step, count, policy.as_str(), resolved);
                     chunk_case::<_, false>(simd, &prepared, step, count, policy.as_str(), resolved);
                 });
@@ -138,15 +138,15 @@ helpers! {
         }
     }
 
-    pub(super) fn components<S: Simd>(simd: S, policy: &str, resolved: splot_core::simd::ResolvedBackend) {
-        let source = match resolved.backend().kind() {
+    pub(super) fn components<S: Simd>(simd: S, policy: &str, resolved: splot_core::simd::SimdBackend) {
+        let source = match resolved.without_avx512().kind() {
             splot_core::simd::SelectedBackend::Fallback => KernelSource::Scalar,
             isa => KernelSource::GenericSimd(isa.as_str()),
         };
         let saved: [u8; 768] = core::array::from_fn(|k| (k * 197 + 31) as u8);
         for step in [1, 2] {
             let label = format!("temporal/deinterleave/step{step}");
-            let id = format!("temporal.deinterleave.step{step}.{}", resolved.backend().kind());
+            let id = format!("temporal.deinterleave.step{step}.{}", resolved.without_avx512().kind());
             let descriptor = format!(r#"{{"version":1,"operation":"temporal.deinterleave","step":{step},"group":0,"cell_bytes":6,"samples_per_call":16,"parity":true}}"#);
             let fixture = Fixture {
                 workload_id: &label, descriptor: &descriptor, input_fingerprint: fingerprint(saved.iter().copied()),
@@ -155,7 +155,7 @@ helpers! {
             checked_case(&label, &fixture, &mut (), |()| deinterleave_span(simd, black_box(&saved), step).unwrap(), |(), got| assert_eq!(got.map(<[u8; 16]>::from), core::array::from_fn(|i| core::array::from_fn(|lane| saved[lane * step * 6 + i])), "{label}"));
         }
         let (bytes, factor) = (u8x16::from_slice(simd, &saved[..16]), Lanes::splat(simd, 239));
-        let (id, label) = (format!("temporal.project-component.{}", resolved.backend().kind()), "temporal/project-component/16");
+        let (id, label) = (format!("temporal.project-component.{}", resolved.without_avx512().kind()), "temporal/project-component/16");
         let fixture = Fixture {
             workload_id: label,
             descriptor: r#"{"version":1,"operation":"temporal.project-component","factor":239,"samples_per_call":16,"parity":true}"#,

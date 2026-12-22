@@ -21,7 +21,7 @@ use splot_tables::tables::secondary_transform::{IST_4X4_KERNEL, IST_8X8_KERNEL, 
 
 use crate::coefficient_scan::TransformClass;
 use crate::error::len_err;
-use crate::{BitDepth, KernelSelection, Result};
+use crate::{BitDepth, Result};
 
 const IST_4X4_HEIGHT: usize = 8;
 const IST_4X4_WIDTH: usize = 16;
@@ -128,22 +128,20 @@ pub fn secondary_transform_layout(
     })
 }
 
-/// Applies the AV2 § 7.15.3 secondary inverse transform to `dequant` using caller-selected `backend` and the wider kernels of `kernels`.
+/// Applies the AV2 § 7.15.3 secondary inverse transform to `dequant` using caller-selected `backend`.
 #[inline]
 pub fn secondary_inverse_transform_with(
     backend: SimdBackend,
-    kernels: KernelSelection,
     dequant: &mut [i32],
     params: &SecondaryInverseTransform,
 ) -> Result<()> {
     let coded = dequant.len();
-    secondary_inverse_transform_prefix_with(backend, kernels, dequant, coded, params).map(|_| ())
+    secondary_inverse_transform_prefix_with(backend, dequant, coded, params).map(|_| ())
 }
 
 #[inline]
 pub(crate) fn secondary_inverse_transform_prefix_with(
     backend: SimdBackend,
-    kernels: KernelSelection,
     dequant: &mut [i32],
     coded: usize,
     params: &SecondaryInverseTransform,
@@ -156,7 +154,7 @@ pub(crate) fn secondary_inverse_transform_prefix_with(
         }
     }
     Ok(transform_into_with(
-        backend, kernels, &coefs, params, params.w, dequant, coded,
+        backend, &coefs, params, params.w, dequant, coded,
     ))
 }
 
@@ -177,7 +175,6 @@ pub(crate) enum SecondaryOutput<'a> {
 #[inline]
 pub(crate) fn secondary_inverse_transform_quant_with(
     backend: SimdBackend,
-    kernels: KernelSelection,
     quant: SecondaryQuant<'_>,
     quantizers: (u32, u32, u32),
     params: &SecondaryInverseTransform,
@@ -193,16 +190,13 @@ pub(crate) fn secondary_inverse_transform_quant_with(
         }
     };
     let coefs = dequantized_inputs_with(backend, quant, quantizers, params, len)?;
-    Ok(transform_into_with(
-        backend, kernels, &coefs, params, w, dst, 0,
-    ))
+    Ok(transform_into_with(backend, &coefs, params, w, dst, 0))
 }
 
 /// Applies flat dequantization and the secondary inverse transform to a primary-scan prefix.
 #[inline]
 pub fn secondary_inverse_transform_scan_with(
     backend: SimdBackend,
-    kernels: KernelSelection,
     quant: &[i32],
     quantizers: (u32, u32, u32),
     params: &SecondaryInverseTransform,
@@ -210,7 +204,6 @@ pub fn secondary_inverse_transform_scan_with(
 ) -> Result<usize> {
     secondary_inverse_transform_quant_with(
         backend,
-        kernels,
         SecondaryQuant::Scan(quant),
         quantizers,
         params,
@@ -375,7 +368,6 @@ fn validated(
 
 fn transform_into_with(
     backend: SimdBackend,
-    kernels: KernelSelection,
     coefs: &[i32; IST_8X8_HEIGHT],
     params: &SecondaryInverseTransform,
     w: usize,
@@ -415,19 +407,17 @@ fn transform_into_with(
             .and_then(|sets| sets.get(kernel))
             .and_then(|set| set.get(stx));
         #[cfg(target_arch = "x86_64")]
-        if let Some(v4) = kernels.avx512_v4() {
+        if let Some(v4) = backend.avx512_v4() {
             crate::avx512_v4::ist_8x8(v4, kernel, coefs, wide, bound, (w, len), dequant);
             return len;
         }
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = kernels;
         splot_core::with_simd!(backend, simd => {
             ist_8x8_simd(simd, kernel, coefs, wide, bound, (w, len), dequant);
         });
         return len;
     }
     #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = kernels.avx512_v4() {
+    if let Some(v4) = backend.avx512_v4() {
         crate::avx512_v4::ist_4x4(
             v4,
             (kernel, stx),
@@ -438,8 +428,6 @@ fn transform_into_with(
         );
         return len;
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
     let clipped = splot_core::with_simd!(backend, simd => {
         ist_4x4_simd(simd, kernel, stx, coefs, wide, bound)
     });
@@ -950,12 +938,7 @@ mod tests {
         }
     }
     fn run_ist(dequant: &mut [i32], p: &SecondaryInverseTransform) -> Result<()> {
-        secondary_inverse_transform_with(
-            crate::test_backend(),
-            KernelSelection::default(),
-            dequant,
-            p,
-        )
+        secondary_inverse_transform_with(crate::test_backend(), dequant, p)
     }
     fn check_ref<const N: usize>(base: [i32; N], p: &SecondaryInverseTransform) {
         let mut scan = [0u16; N];
@@ -1061,12 +1044,7 @@ mod tests {
             ));
         }
         assert_eq!(blk, [0; 16]);
-        let resolved =
-            splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).unwrap();
-        let pairs = [
-            (crate::test_backend(), KernelSelection::default()),
-            (resolved.backend(), KernelSelection::of(resolved)),
-        ];
+        let backends = [crate::test_backend(), SimdBackend::auto().unwrap()];
         for (bw, bh, cnt, krn, tr) in [
             (4, 4, 8, 0, false),
             (8, 8, 24, 3, true),
@@ -1078,15 +1056,14 @@ mod tests {
                 .map(|idx| (idx as i32 * 19) - 100)
                 .collect();
             let (coded, qz) = ((bw * bh).min(bw * 2), (96, 144, 2));
-            let res = pairs.map(|(be, ks)| {
+            let res = backends.map(|be| {
                 let (mut full, mut pref, mut qout, mut r8) =
                     (init.clone(), init.clone(), vec![0; bw * bh], [0; 64]);
-                secondary_inverse_transform_with(be, ks, &mut full, &par).unwrap();
-                let pl = secondary_inverse_transform_prefix_with(be, ks, &mut pref, coded, &par)
-                    .unwrap();
+                secondary_inverse_transform_with(be, &mut full, &par).unwrap();
+                let pl =
+                    secondary_inverse_transform_prefix_with(be, &mut pref, coded, &par).unwrap();
                 let ql = secondary_inverse_transform_quant_with(
                     be,
-                    ks,
                     SecondaryQuant::Raster(&quant),
                     qz,
                     &par,
@@ -1096,7 +1073,6 @@ mod tests {
                 let rl = if bw >= 16 {
                     secondary_inverse_transform_quant_with(
                         be,
-                        ks,
                         SecondaryQuant::Raster(&quant),
                         qz,
                         &par,
@@ -1111,8 +1087,7 @@ mod tests {
             assert_eq!(res[0], res[1]);
             assert!(matches!(
                 secondary_inverse_transform_quant_with(
-                    pairs[1].0,
-                    pairs[1].1,
+                    backends[1],
                     SecondaryQuant::Raster(&quant),
                     (96, 144, 3),
                     &par,

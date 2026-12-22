@@ -12,8 +12,7 @@ use crate::headers::KeyFrameTxParams;
 use splot_core::headers::frame::TxMode;
 use splot_core::tile::InlineVec;
 use splot_recon::{
-    BitDepth, KernelSelection, PlaneId,
-    reconstruct_transform_block_residual_with_secondary_and_backend,
+    BitDepth, PlaneId, reconstruct_transform_block_residual_with_secondary_and_backend,
 };
 
 use crate::preset::{PresetContext, PresetParams};
@@ -245,7 +244,6 @@ pub(crate) fn reconstruct(
     })?;
     reconstruct_transform_block_residual_with_secondary_and_backend(
         backend,
-        KernelSelection::default(),
         prediction,
         &syntax.decoder_quant(tx, levels)?,
         &params,

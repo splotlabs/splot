@@ -113,7 +113,6 @@ impl<'a> Window<'a> {
 
 pub(super) fn section<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    kernels: crate::wide_kernels::KernelSelection,
     reference: &PlaneSlice<'_, T>,
     shear: &WarpShear,
     projected: &ProjectedCenter,
@@ -124,7 +123,7 @@ pub(super) fn section<T: ReconSample>(
     let shear = [shear.alpha, shear.beta, shear.gamma, shear.delta];
     let phases = [projected.sx4, projected.sy4];
     #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = kernels.avx512_v4() {
+    if let Some(v4) = backend.avx512_v4() {
         let reference = reference.as_u8()?;
         if let Some(window) = Window::resolve(reference, origin, projected, params) {
             return Some(crate::avx512_v4::warp_section_u8(
@@ -151,9 +150,7 @@ pub(super) fn section<T: ReconSample>(
         }
         return neon::clipped(token, reference, params, projected, shear, phases, round1);
     }
-    let _ = (
-        backend, kernels, reference, shear, phases, origin, params, round1,
-    );
+    let _ = (backend, reference, shear, phases, origin, params, round1);
     None
 }
 
@@ -271,7 +268,6 @@ fn sections(
 
 pub(super) fn put_row<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    kernels: crate::wide_kernels::KernelSelection,
     reference: &PlaneSlice<'_, T>,
     params: &WarpPredictBlockParams,
     shear: &WarpShear,
@@ -292,7 +288,7 @@ pub(super) fn put_row<T: ReconSample>(
     let projection = RowProjection::new(reference, params);
     let shear = [shear.alpha, shear.beta, shear.gamma, shear.delta];
     #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = kernels.avx512_v4() {
+    if let Some(v4) = backend.avx512_v4() {
         return crate::avx512_v4::warp_put_row_u8(
             v4,
             reference,
@@ -312,7 +308,7 @@ pub(super) fn put_row<T: ReconSample>(
     if let Some(token) = backend.neon_token() {
         return neon::put_row(token, reference, placed, output);
     }
-    let _ = (backend, kernels, placed, output);
+    let _ = (backend, placed, output);
     0
 }
 

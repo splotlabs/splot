@@ -275,7 +275,7 @@ impl<T: ReconSample> TipOutputStages<T> {
             let mut target = lease.take_target().ok_or(DecodeHeaderStateError::InvalidInterTipPredictionState)?;
             let mut planes = { use splot_recon::PlaneId::{U, V, Y}; [Y, U, V].map(|p| target.take(p)) };
             let [y, u, v] = planes.each_mut().map(|p| p.as_mut().map(|p| { let s = p.stride(); (p.samples_mut(), s) }));
-            let mut surface = splot_recon::CurrentFrameRect::from_bands(self.info, self.progress.kernels(), rect, [y, u, v])?;
+            let mut surface = splot_recon::CurrentFrameRect::from_bands(self.info, rect, [y, u, v])?;
             let mut sink = CurrentFrameSurface::Rect(&mut surface);
             self.predict_band(backend, &mut band, rect, &mut sink, sequence, core, reference)?;
             self.fold(index, &band.records)
@@ -455,7 +455,7 @@ inter_fns! {
         let mut lease = crate::support::decode_buffers::DecodeBuffers::lend_temporal(decode_scratch.buffers.as_deref());
         let spares = (core::mem::take(&mut decode_scratch.tip_output), core::mem::replace(&mut lease.temporal, TemporalMvContext::empty()));
         let progress = Arc::new(crate::pipeline::frame_progress::FrameProgress::from_workspace(
-            CurrentFrameWorkspace::<T>::new_recycled_for_frame(geometry.info(), decode_scratch.kernels(), &mut recycled, core.refresh_frame_flags != Some(0))?,
+            CurrentFrameWorkspace::<T>::new_recycled_for_frame(geometry.info(), &mut recycled, core.refresh_frame_flags != Some(0))?,
             decode_scratch.buffers.as_ref(),
         )?);
         let stages = TipOutputStages::init(backend, Some(spares), Arc::clone(&progress), sequence, core, reference, geometry, offset, None)?;

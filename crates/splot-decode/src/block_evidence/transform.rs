@@ -199,8 +199,7 @@ impl DecodedTransformUnit<'_> {
                 ctx.bit_depth,
             );
             let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
-                .map_err(unavail)?
-                .backend();
+                .map_err(unavail)?;
             dequantize_block_with(backend, &params, &quantized, &mut dequantized)
                 .map_err(unavail)?;
             quantization = Some(BlockCoefficientQuantization {

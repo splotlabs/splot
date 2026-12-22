@@ -175,7 +175,6 @@ mod tests {
             }
             secondary_inverse_transform_with(
                 crate::test_simd_backend(),
-                crate::kernel_selection(),
                 &mut coeffs,
                 &params,
             )

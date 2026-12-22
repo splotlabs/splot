@@ -127,7 +127,7 @@ mod prediction_fixtures {
         cfl_predict_u8, cfl_predict_u16,
     };
     use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
-    use splot_core::simd::{ResolvedBackend, SimdPolicy};
+    use splot_core::simd::{SimdBackend, SimdPolicy};
 
     const GUARD: u16 = 165;
 
@@ -142,11 +142,11 @@ mod prediction_fixtures {
                 },
             );
         }
-        fn mk_fix<'a>((policy, resolved): (SimdPolicy, ResolvedBackend), workload_id: &'a str, descriptor: &'a str, input_fingerprint: u64, implementation: &'a str, source: KernelSource<'a>) -> Fixture<'a> {
+        fn mk_fix<'a>((policy, resolved): (SimdPolicy, SimdBackend), workload_id: &'a str, descriptor: &'a str, input_fingerprint: u64, implementation: &'a str, source: KernelSource<'a>) -> Fixture<'a> {
             Fixture { workload_id, descriptor, input_fingerprint, requested_policy: policy.as_str(), resolved_backend: resolved.name(), implementation, source, production_dispatch: false }
         }
-        pub(super) fn run<T: ReconSample>(selection: (SimdPolicy, ResolvedBackend), max: i32) {
-            let (backend, sample_type) = (selection.1.backend(), T::TYPE_NAME);
+        pub(super) fn run<T: ReconSample>(selection: (SimdPolicy, SimdBackend), max: i32) {
+            let (backend, sample_type) = (selection.1.without_avx512(), T::TYPE_NAME);
             let isa = backend.kind().as_str();
             for (width, height, alpha_mode) in [(4, 4, ""), (8, 8, ""), (16, 16, ""), (32, 32, ""), (64, 64, ""), (4, 2, "/short"), (8, 4, "/wide-alpha")] {
                 let alphas = if alpha_mode == "/wide-alpha" { [2301, -2733] } else { [61, -73] };
@@ -270,7 +270,7 @@ mod gather_fixtures {
     use super::*;
     use crate::kernel_timing::{KernelSource, fingerprint};
     use crate::test_support::check_kernel;
-    use splot_core::simd::{ResolvedBackend, SimdPolicy};
+    use splot_core::simd::{SimdBackend, SimdPolicy};
 
     const GUARD: i16 = -12345;
 
@@ -298,7 +298,7 @@ mod gather_fixtures {
                 }
             }
         }
-        fn gather<T: ReconSample + CflLaneSample, const F: usize>((_, resolved): (SimdPolicy, ResolvedBackend), frame: &CurrentFrameWorkspace<T>, block: CflBlock, filter: usize, suffix: &str) {
+        fn gather<T: ReconSample + CflLaneSample, const F: usize>((_, resolved): (SimdPolicy, SimdBackend), frame: &CurrentFrameWorkspace<T>, block: CflBlock, filter: usize, suffix: &str) {
             let CflBlock { x, y, width, height, bit_depth, .. } = block;
             let format = frame.info().pixel_format();
             let label = format!("cfl/luma/{bit_depth:?}/{format:?}/filter{filter}{suffix}");
@@ -310,7 +310,7 @@ mod gather_fixtures {
             let planes = [(PlaneId::U, coeffs.view(&[]), NeighbourAvailability::new(above, left, 0, 0))];
             let len = width * (height + 1) + 8;
             let descriptor = format!(r#"{{"version":1,"parity":true,"operation":"cfl-luma-gather","timed_work":"gather-pipeline","pixel_format":"{format:?}","filter":{filter},"bit_depth":{},"sample_bytes":{},"source_shape":[{},{}],"source_stride":{},"coordinates":[{x},{y}],"shape":[{width},{height}],"above":{above},"left":{left},"scratch_len":{len},"guard":{GUARD},"sb_mib":{}}}"#, bit_depth.bits(), size_of::<T>(), plane.storage_size().width(), plane.storage_size().height(), plane.stride_samples(), block.sb_mib);
-            let backend = resolved.backend();
+            let backend = resolved.without_avx512();
             let fp = fingerprint(descriptor.bytes().chain(input.iter().flat_map(|s| s.to_u16().to_le_bytes())));
             let mut state = (CflLumaEdges { above: [GUARD; MAX_CFL_AXIS], left: [GUARD; MAX_CFL_AXIS] }, vec![GUARD; len]);
             splot_core::with_simd!(backend, simd => check_kernel(
@@ -360,7 +360,7 @@ mod gather_fixtures {
             assert!(ac[start + width * height..].iter().all(|&s| s == GUARD));
         }
         pub(super) fn model_case<T: ReconSample>(depth: BitDepth) {
-            let (backend, mask) = (crate::kernel_backend::policy_and_backend().1.backend(), depth.max_sample());
+            let (backend, mask) = (crate::kernel_backend::policy_and_backend().1.without_avx512(), depth.max_sample());
             let line = |seed: u16| -> [T; 16] { core::array::from_fn(|i| T::try_from_u16((seed + 37 * i as u16) & mask).unwrap()) };
             let (u, v) = (line(7), line(173));
             let mut edges = CflLumaEdges::default();

@@ -9,8 +9,8 @@ use crate::intra_dc_math::validate_sample_type;
 use crate::plane_buf::PlaneSamples;
 use crate::{
     DecodedFrame, DecodedFrameInfo, FramePlaneSamples, FramePlanes, FrameRef, IntraRectBlockSize,
-    KernelSelection, PixelFormat, Plane, PlaneBuf, PlaneId, PlaneMut, PlanePool, PlaneRect,
-    PlaneRefRows, PlaneSize, PlaneSlice, ReconError, ReconSample, Result,
+    PixelFormat, Plane, PlaneBuf, PlaneId, PlaneMut, PlanePool, PlaneRect, PlaneRefRows, PlaneSize,
+    PlaneSlice, ReconError, ReconSample, Result,
 };
 use core::{mem, ops::Range};
 use splot_core::simd::SimdBackend;
@@ -28,8 +28,7 @@ mod workspace_rows;
 pub use owned_rect::OwnedFrameRect;
 pub use workspace_edges::CurrentFrameIntraEdges;
 pub use workspace_interintra::{
-    InterIntraMode, wedge_mask_into_with, wedge_mask_into_with_kernels, wedge_mask_rows,
-    wedge_mask_strided, wedge_mask_unit,
+    InterIntraMode, wedge_mask_into_with, wedge_mask_rows, wedge_mask_strided, wedge_mask_unit,
 };
 pub use workspace_rows::IntraBlockFrame;
 
@@ -43,7 +42,6 @@ pub struct CurrentFrameWorkspace<T: ReconSample> {
     y: CurrentFramePlane<T>,
     u: Option<CurrentFramePlane<T>>,
     v: Option<CurrentFramePlane<T>>,
-    kernels: KernelSelection,
 }
 
 #[derive(Debug)]
@@ -112,7 +110,6 @@ fn ensure_surface_rect(band: PlaneRect, rect: PlaneRect) -> Result<()> {
 #[derive(Debug)]
 pub struct CurrentFrameRect<'a, T: ReconSample> {
     info: DecodedFrameInfo,
-    kernels: KernelSelection,
     y: CurrentFramePlaneRect<'a, T>,
     u: Option<CurrentFramePlaneRect<'a, T>>,
     v: Option<CurrentFramePlaneRect<'a, T>>,
@@ -144,8 +141,6 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
     crate::pub_getters! {
         "Returns the decoded-frame metadata for this target."
         fn info(&self) -> DecodedFrameInfo => match self { Self::Frame(w) => w.info(), Self::Rect(r) => r.info(), Self::OwnedRect(r) => r.info() };
-        "The kernels of the decode this target reconstructs for."
-        fn kernels(&self) -> KernelSelection => match self { Self::Frame(w) => w.kernels(), Self::Rect(r) => r.kernels, Self::OwnedRect(r) => r.kernels() };
         "Returns the complete frame-plane storage size."
         fn plane_storage_size(&self, plane: PlaneId) -> Result<PlaneSize> => match self { Self::Frame(w) => Ok(w.plane(plane)?.storage_size()), Self::Rect(r) => Ok(r.plane(plane)?.storage_size), Self::OwnedRect(r) => r.plane_storage_size(plane) };
         "Iterates over a checked target-local rectangle using global coordinates."
@@ -156,10 +151,9 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         };
         "Writes row-strided samples into a checked target rectangle using caller-selected `backend`."
         fn write_rect_with(&mut self, be: SimdBackend, pl: PlaneId, rc: PlaneRect, src: &[T], src_st: usize) -> Result<()> => {
-            let kernels = self.kernels();
             let max = self.info().bit_depth().max_sample();
             let (dst, dst_st, local, rc) = self.resolve_clipped_target_mut(pl, rc)?;
-            validate_write_source_with(be, kernels, pl, rc, src, src_st, dst_st, max)?;
+            validate_write_source_with(be, pl, rc, src, src_st, dst_st, max)?;
             copy_into_rect(dst, dst_st, local, rc, (src, src_st), copy_row_samples)
         };
         "The target `Self::with_contiguous_rect_mut` runs on, or `None` if clipped or invalid."
@@ -194,10 +188,9 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         };
         "Adds one constant signed residual directly to a rectangular block using `backend`."
         fn add_constant_residual_rect_block_with(&mut self, be: SimdBackend, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize, res: i32) -> Result<()> => {
-            let kernels = self.kernels();
             let (buf, st, rc, max) = self.residual_target(pl, block_rect(x, y, sz)?)?;
             let geom = (0, st, rc.width(), rc.height());
-            if let Some(samples) = T::u8_slice_mut(buf) { crate::reconstruct::add_constant_u8_rows_with_kernels(be, kernels, samples, geom, res); }
+            if let Some(samples) = T::u8_slice_mut(buf) { crate::reconstruct::add_constant_u8_rows_with(be, samples, geom, res); }
             else if let Some(samples) = T::u16_slice_mut(buf) { crate::reconstruct::add_constant_u16_rows_with(be, samples, geom, res, max); }
             Ok(())
         };
@@ -335,7 +328,6 @@ pub(crate) fn chroma_region(
 impl<T: ReconSample> CurrentFrameWorkspace<T> {
     pub(super) fn build_planes(
         info: DecodedFrameInfo,
-        kernels: KernelSelection,
         reject_mono_chroma: bool,
         mut make: impl FnMut(PlaneId, PlaneSize, PlaneRect) -> Result<CurrentFramePlane<T>>,
     ) -> Result<Self> {
@@ -352,30 +344,22 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
                 Some(make(PlaneId::V, sz, rc)?),
             ),
         };
-        Ok(Self {
-            info,
-            y,
-            u,
-            v,
-            kernels,
-        })
+        Ok(Self { info, y, u, v })
     }
     pub(super) fn with_planes(
         info: DecodedFrameInfo,
-        kernels: KernelSelection,
         fill: Option<T>,
         rec: &mut FramePlaneSamples<T>,
         extend: bool,
     ) -> Result<Self> {
         let pool = rec.pool.clone();
-        Self::build_planes(info, kernels, false, |pl, sz, rc| {
+        Self::build_planes(info, false, |pl, sz, rc| {
             CurrentFramePlane::new(pl, sz, rc, fill, rec.take(pl), pool.as_ref(), extend)
         })
     }
     crate::pub_getters! {
         "Creates a workspace from decoded-frame metadata and an initial fill."
-        fn new(info: DecodedFrameInfo, fill: T) -> Result<Self> => { check_sample(PlaneId::Y, 0, fill, info.bit_depth().max_sample())?; Self::with_planes(info, KernelSelection::default(), Some(fill), &mut FramePlaneSamples::default(), true) };
-        "The kernels the decoder of this frame selected." #[must_use] fn kernels(&self) -> KernelSelection => self.kernels;
+        fn new(info: DecodedFrameInfo, fill: T) -> Result<Self> => { check_sample(PlaneId::Y, 0, fill, info.bit_depth().max_sample())?; Self::with_planes(info, Some(fill), &mut FramePlaneSamples::default(), true) };
         "Returns the decoded-frame metadata used to construct the workspace." const fn info(&self) -> DecodedFrameInfo => self.info;
         "Returns an immutable workspace plane by identifier." fn plane(&self, plane: PlaneId) -> Result<&CurrentFramePlane<T>> => select_plane(plane, &self.y, self.u.as_ref(), self.v.as_ref());
         "Borrows the workspace as an immutable `FrameRef` without copying."
@@ -887,7 +871,6 @@ fn copy_fixed_chunk<const N: usize, T: ReconSample>(dst: &mut [T], src: &[T], at
 }
 fn validate_write_source_with<T: ReconSample>(
     be: SimdBackend,
-    kernels: KernelSelection,
     pl: PlaneId,
     rc: PlaneRect,
     src: &[T],
@@ -913,13 +896,13 @@ fn validate_write_source_with<T: ReconSample>(
     if src_st == rc.width()
         && let Some(span) = rc.width().checked_mul(rc.height())
         && let Some(s) = src.get(..span)
-        && !crate::sample_range::samples_exceed_with_kernels(be, kernels, s, max)
+        && !crate::sample_range::samples_exceed_with(be, s, max)
     {
         return Ok(());
     }
     for row in 0..rc.height() {
         let srow = &src[row * src_st..row * src_st + rc.width()];
-        if crate::sample_range::samples_exceed_with_kernels(be, kernels, srow, max) {
+        if crate::sample_range::samples_exceed_with(be, srow, max) {
             let base = base0 + row * dst_st;
             for (col, &s) in srow.iter().enumerate() {
                 check_sample(pl, base + col, s, max)?;
