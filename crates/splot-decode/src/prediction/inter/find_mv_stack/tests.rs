@@ -277,7 +277,7 @@ test_fns! {
     fn tile_coords_contexts_and_neighbour_rules() {
         let mut tile = NeighbourMvGrid::new_for_tile(4..8, 8..12).unwrap();
         record_single(&mut tile, (5, 9, 2, 2), 0, false, mv(4, 8), false);
-        assert_eq!((tile.get(5, 9).map(|c| c.motion.mv), tile.get(6, 10).map(|c| c.motion.base_r), tile.get(3, 9), tile.get(5, 7)), (Some(mv(4, 8)), Some(5), None, None));
+        assert_eq!((tile.probe(5, 9).map(|leaf| leaf.mv), tile.probe(6, 10).map(|leaf| leaf.base_r), tile.probe(3, 9).is_none(), tile.probe(5, 7).is_none()), (Some(mv(4, 8)), Some(5), true, true));
 
         let (empty, b0, b1, b3) = (empty_grid(), block_at(0, 0), block_at(0, N4_32), block_at(N4_32, N4_32));
         let (m0, n0, s0) = (find_mode_ctx(&empty, &b0), block_neighbour_ctx(&empty, &b0), stack_for(&empty, &b0));
@@ -393,7 +393,7 @@ test_fns! {
         let mut g_seed = NeighbourMvGrid::new_for_tile(0..32, 16..32).unwrap();
         record_single(&mut g_seed, (15, 16, 2, 1), 0, false, mv(4, -12), false);
         let mut visited = Vec::new();
-        seed_walk_from_row_above(&g_seed, 16, 16, 16, |cell| visited.push(cell.motion.mv));
+        seed_walk_from_row_above(&g_seed, 16, 16, 16, |leaf| visited.push(leaf.mv));
         assert_eq!(visited, [mv(4, -12)]);
 
         let mut g_col = empty_grid();
@@ -421,9 +421,9 @@ test_fns! {
         let mut g_cw = empty_grid();
         let (m0, m1) = ([320, -640, 65_536 + 256, -128, 192, 65_536 - 320], [-960, 480, 65_536 - 512, 96, -64, 65_536 + 448]);
         CompRec { rect: (0, 0, 2, 2), newmv: [true, true], mvs: [mv(4, -8), mv(-12, 16)], warp: [Some(m0), Some(m1)], ..CompRec::default() }.record(&mut g_cw);
-        let cell = g_cw.get(1, 1).unwrap();
-        assert!(cell.flags.is_local_warp());
-        assert_eq!((cell.motion.warp_params(), cell.motion.sub_mv, cell.motion.sub_mv1), (Some(m0), warp_sub_mv_at(m0, 0, 0, 1, 1), warp_sub_mv_at(m1, 0, 0, 1, 1)));
+        let leaf = g_cw.probe(1, 1).unwrap();
+        assert!(leaf.flags.is_local_warp());
+        assert_eq!((g_cw.splat(leaf, 0), g_cw.sub_mvs(leaf, (1, 1))), (Some(m0), [m0, m1].map(|m| warp_sub_mv_at(m, 0, 0, 1, 1))));
         let mut cwbank = WarpParamBank::new();
         cwbank.reset_for_leaf(&g_cw, 2, 0, 2);
         let (mut l0, mut l1) = (WarpParamStack::new(), WarpParamStack::new());
@@ -477,7 +477,7 @@ test_fns! {
                 for reorder in [DrlReorder::Disabled, DrlReorder::Constraint, DrlReorder::Always] {
                     for limit in [1, 3, MAX_REF_MV_STACK_SIZE] {
                         let b = Some((&bank, limit));
-                        let single = |need| find_mv_stack_upto(&grid, &block, mk(5), b, (reorder, false), (None, None), need).entries();
+                        let single = |need| find_mv_stack_upto(&grid, &block, mk(5), b, (reorder, false), (None, OrderHintMvContext::new(0, &[], 0)), need).entries();
                         let compound = |need| find_compound_mv_stack_upto(&grid, &pair, [mk(5), mk(-5)], b, reorder, None, need).entries();
                         let (full, full_pair) = (single(ALL_CANDIDATES), compound(ALL_CANDIDATES));
                         for need in 0..MAX_REF_MV_STACK_SIZE {

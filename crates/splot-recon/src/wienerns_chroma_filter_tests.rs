@@ -310,11 +310,14 @@ fn check_chroma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
         3, -2, 5, -1, 4, -3, 2, -2, 3, -1, 1, -1, 2, -2, 1, -1, 2, -1,
     ];
     let extremes = [i16::MAX; WIENER_NS_CHROMA_COEFFS];
+    let four_luma_taps = [
+        2740, 2740, 2740, 2740, 2740, 2740, 8192, 8192, 8192, 8192, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
     let coeffs_chroma_only = [3, -2, 5, -1, 4, -3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let mut scratch = WienerNsChromaScratch::default();
     for (sub_x, sub_y) in [(1u8, 1u8), (1, 0), (0, 0)] {
         for ds_idx in 0..=3u8 {
-            for (width, height) in [(1, 1), (4, 4), (7, 5), (17, 9), (28, 2), (29, 3)] {
+            for (width, height) in [(1, 1), (4, 4), (7, 5), (13, 3), (17, 9), (28, 2), (29, 3)] {
                 let (cpw, cph, stride) = (width + 2 * R, height + 2 * R, width + 3);
                 let (lpw, lph) = (cpw << sub_x, cph << sub_y);
                 for kind in 0..4u8 {
@@ -362,7 +365,12 @@ fn check_chroma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
                             &mut scratch,
                         )
                         .unwrap();
-                        for coeffs in [&coeffs_with_luma, &coeffs_chroma_only, &extremes] {
+                        for coeffs in [
+                            &coeffs_with_luma,
+                            &coeffs_chroma_only,
+                            &four_luma_taps,
+                            &extremes,
+                        ] {
                             let params = WienerNsChromaFilter {
                                 window,
                                 output_stride: stride,

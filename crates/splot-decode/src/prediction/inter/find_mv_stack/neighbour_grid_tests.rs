@@ -59,24 +59,25 @@ test_fns! {
         let mut g_glob = leaf_grid(MotionMode::Simple);
         g_glob.record_motion(0, 0, 4, 4, NeighbourMotionValues { mv: [mv0, MotionVector::ZERO], cwp_weight: CWP_EQUAL, global_mv: [true, false], splat_warp: [None, None] });
         for (r, c) in [(0, 0), (0, 3), (3, 0), (3, 3)] {
-            let cell = g_glob.get(r, c).unwrap();
-            assert_eq!((cell.motion.warp_params(), cell.motion.is_global_mv(0), cell.motion.sub_mv), (None, true, mv0));
+            let leaf = g_glob.probe(r, c).unwrap();
+            assert_eq!((g_glob.splat(leaf, 0), leaf.is_global_mv(0), g_glob.sub_mv(leaf, 0, (r, c))), (None, true, mv0));
         }
 
         let mut g_warp = leaf_grid(MotionMode::LocalWarp);
         g_warp.record_motion(0, 0, 4, 4, NeighbourMotionValues { mv: [mv0, MotionVector::ZERO], cwp_weight: CWP_EQUAL, global_mv: [false, false], splat_warp: [Some(model), None] });
-        assert_eq!(g_warp.get(3, 3).unwrap().motion.sub_mv, warp_sub_mv_at(model, 0, 0, 3, 3));
-        assert_ne!(g_warp.get(0, 0).unwrap().motion.sub_mv, g_warp.get(3, 3).unwrap().motion.sub_mv);
+        let [near, far] = [(0, 0), (3, 3)].map(|at| g_warp.sub_mv(g_warp.probe(at.0, at.1).unwrap(), 0, at));
+        assert_eq!(far, warp_sub_mv_at(model, 0, 0, 3, 3));
+        assert_ne!(near, far);
 
         let mv_pair = [mv0, MotionVector { row: 12, col: -8 }];
         let values = NeighbourMotionValues { mv: mv_pair, cwp_weight: CWP_EQUAL, global_mv: [false, true], splat_warp: [None, Some(model)] };
         let mut g_list = leaf_grid(MotionMode::Simple);
         g_list.record_motion(0, 0, 2, 2, values);
-        assert!(g_list.flags_at(1, 1).is_some() && g_list.get(1, 1).is_none());
+        assert!(g_list.flags_at(1, 1).is_some() && g_list.probe(1, 1).is_none());
         g_list.record_motion(0, 0, 4, 4, values);
-        assert_eq!(g_list.splat_models(g_list.probe(3, 3).unwrap()), [None, Some(model)]);
-        let cell = g_list.get(3, 3).unwrap();
-        assert_eq!((cell.motion.warp_params(), cell.motion.is_global_mv(0), cell.motion.is_global_mv(1), cell.motion.sub_mv, cell.motion.sub_mv1), (None, false, true, mv_pair[0], warp_sub_mv_at(model, 0, 0, 3, 3)));
+        let leaf = g_list.probe(3, 3).unwrap();
+        assert_eq!((g_list.splat_models(leaf), leaf.is_global_mv(0), leaf.is_global_mv(1)), ([None, Some(model)], false, true));
+        assert_eq!(g_list.sub_mvs(leaf, (3, 3)), [mv_pair[0], warp_sub_mv_at(model, 0, 0, 3, 3)]);
 
         let inter0 = inter_flags(0, None, MotionMode::Simple, false);
         let mut win = grid_for(0..12, 0..2, 4, NeighbourGridMode::Motion);
@@ -92,7 +93,7 @@ test_fns! {
         for sb_row in [8, 16, 24, 32] {
             sent.enter_sb_row(sb_row);
             for col in [4, 6] { sent.record_flags(sb_row, col, 2, 8, NON_INTER_FLAG_SYNTAX); }
-            assert!(sent.get(sb_row as i32, 4).is_none());
+            assert!(sent.probe(sb_row as i32, 4).is_none());
             sent.resolve_new_intra_leaves();
             for r in -2..44 {
                 if r < sb_row as i32 - 4 && r >= 8 { continue; }
@@ -100,7 +101,7 @@ test_fns! {
                     let in_leaf = r >= sb_row as i32 && r < (sb_row + 8) as i32 && (4..8).contains(&c);
                     let in_prev = sb_row > 8 && r >= (sb_row - 4) as i32 && r < sb_row as i32 && (4..8).contains(&c);
                     assert_eq!(sent.flags_at(r, c).is_some(), in_leaf || in_prev, "({r}, {c}) in row {sb_row}");
-                    assert_eq!(sent.get(r, c).map(|cell| cell.motion.mv), (in_leaf || in_prev).then_some(MotionVector::ZERO));
+                    assert_eq!(sent.probe(r, c).map(|leaf| leaf.mv), (in_leaf || in_prev).then_some(MotionVector::ZERO));
                 }
             }
         }
@@ -175,8 +176,8 @@ test_fns! {
         grid.record_leaf_motion(plain_leaf, 0, 2, 2, 2, NeighbourMotionValues { mv: [MotionVector { row: -12, col: 16 }, MotionVector::ZERO], ..ZERO_NEIGHBOUR_MOTION_VALUES });
         let stored_warp_leaf = grid.planes.leaves[warp_leaf as usize];
         assert_eq!((stored_warp_leaf.models_index(), grid.splat_models(&stored_warp_leaf), grid.probe(0, 0).and_then(|p| grid.splat(p, 0))), (65_540, [Some(warp), None], Some(warp)));
-        let plain = grid.get(0, 2).expect("non-warp leaf must resolve");
-        assert_eq!((plain.motion.mv, grid.planes.leaves[plain_leaf as usize].models_index()), (MotionVector { row: -12, col: 16 }, 0));
+        let plain = grid.probe(0, 2).expect("non-warp leaf must resolve");
+        assert_eq!((plain.mv, grid.planes.leaves[plain_leaf as usize].models_index()), (MotionVector { row: -12, col: 16 }, 0));
     }
 
     fn motion_mode_compaction_jump_and_tile_reset() {
@@ -206,12 +207,12 @@ test_fns! {
                 let (exp_c0, exp_c1) = (model0((sb - 1) * 10 + 3), model1((sb - 1) * 10 + 4));
                 for rr in pb + 4..pb + 8 {
                     for cc in [0i32, 3, 7] {
-                        let (p, c) = (grid.probe(rr as i32, cc).unwrap(), grid.get(rr as i32, cc).unwrap());
-                        assert_eq!((grid.splat(p, 0), grid.sub_mv(p, 0, (rr as i32, cc)), c.motion.mv, c.motion.warp_params()), (Some(exp_sm), warp_sub_mv_at(exp_sm, pb + 2, 0, rr, cc as usize), exp_smv, Some(exp_sm)));
+                        let p = grid.probe(rr as i32, cc).unwrap();
+                        assert_eq!((grid.splat(p, 0), grid.sub_mv(p, 0, (rr as i32, cc)), p.mv), (Some(exp_sm), warp_sub_mv_at(exp_sm, pb + 2, 0, rr, cc as usize), exp_smv));
                     }
                     for cc in [8i32, 11, 15] {
-                        let (p, c) = (grid.probe(rr as i32, cc).unwrap(), grid.get(rr as i32, cc).unwrap());
-                        assert_eq!((grid.splat(p, 0), grid.sub_mvs(p, (rr as i32, cc)), c.motion.cwp_weight, c.motion.warp_params()), (Some(exp_c0), [exp_c0, exp_c1].map(|m| warp_sub_mv_at(m, pb + 4, 8, rr, cc as usize)), 24, Some(exp_c0)));
+                        let p = grid.probe(rr as i32, cc).unwrap();
+                        assert_eq!((grid.splat(p, 0), grid.sub_mvs(p, (rr as i32, cc)), p.cwp_weight()), (Some(exp_c0), [exp_c0, exp_c1].map(|m| warp_sub_mv_at(m, pb + 4, 8, rr, cc as usize)), 24));
                     }
                 }
             }
