@@ -120,7 +120,7 @@ fn grain_present_round_trips() {
     bits.bit(0);
     let data = bits.into_bytes();
     let core = assert_roundtrip(&data, ObuType::ClosedLoopKey, true, &seq);
-    assert!(!core.intra_tail.as_ref().unwrap().film_grain.apply_grain);
+    assert!(!core.film_grain.unwrap().apply_grain);
 }
 #[test]
 fn multi_tile_round_trips() {
@@ -416,14 +416,6 @@ fn reject_stale_inter_control() {
     assert_rejected_what(&core, &seq, true, "inter");
 }
 #[test]
-fn reject_stale_sef_film_grain() {
-    let (mut core, seq) = valid_core();
-    assert!(core.sef_film_grain.is_none());
-    let grain = core.intra_tail.as_ref().unwrap().film_grain;
-    core.sef_film_grain = Some(grain);
-    assert_rejected_what(&core, &seq, true, "sef_film_grain");
-}
-#[test]
 fn reject_stale_sef_trailing_bits() {
     let (mut core, seq) = valid_core();
     assert!(core.sef_trailing_bits.is_none());
@@ -456,7 +448,6 @@ fn single_picture_sef_round_trips() {
     assert_eq!(core.frame_type, Some(FrameType::Key));
     assert_eq!(core.show_existing_frame, Some(false));
     assert_eq!(core.immediate_output_frame, Some(true));
-    assert_eq!(core.sef_film_grain, None);
     assert_eq!(core.frame_to_show_map_idx, None);
 }
 #[test]

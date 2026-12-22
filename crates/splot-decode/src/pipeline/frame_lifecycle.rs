@@ -11,7 +11,7 @@ use splot_core::headers::film_grain::{
     FilmGrainModel, FilmGrainSlotUpdate, MAX_FILM_GRAIN, parse_film_grain_updates,
 };
 use splot_core::headers::frame::{
-    FilmGrainConfig, FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus, FrameType,
+    FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus, FrameType,
     ReferenceHeaderState, parse_frame_header_core,
 };
 use splot_core::headers::sequence::{
@@ -28,13 +28,12 @@ use splot_recon::DecodedFrame;
 use splot_recon::{PlaneRect, ReconError, SharedFrame};
 
 use super::inflight::{PipelineFrameSlot, RefFrameSlot};
-use super::{unsupported, unsupported_at, unsupported_feature_at};
+use super::{invariant, nonconforming, unparsable, unsupported_at};
 use crate::bitstream::stream_plan::DecodeSourceIssue;
-use crate::error::{DecodeError, Result};
+use crate::error::{DecodeError, DecodeHeaderStateError, Result};
 use crate::filters::deblock;
 use crate::prediction::inter;
 use crate::reference::buffer as reference_buffer;
-use crate::support::missing_capability_message;
 
 pub_enums! {
     #[derive(Debug)]
@@ -57,7 +56,7 @@ pub_structs! {
     }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) struct PipelineFrameRate { pub(crate) numerator: u32, pub(crate) denominator: u32 }
-    struct FilmGrainSlot { model: Arc<FilmGrainModel>, embedded_layer_id: EmbeddedLayerId, temporal_layer_id: TemporalLayerId }
+    struct FilmGrainSlot { model: Arc<FilmGrainModel>, chroma_idc: u32, embedded_layer_id: EmbeddedLayerId, temporal_layer_id: TemporalLayerId }
     #[derive(Default)]
     pub(super) struct FilmGrainSlots {
         updates: Vec<FilmGrainSlotUpdate>, retired: Vec<Arc<FilmGrainModel>>,
@@ -80,7 +79,6 @@ impl PipelineFrameRate {
 
 impl PipelineFrame {
     def_fns! {
-        #[expect(clippy::too_many_arguments)]
         pub(super) fn from_products(
             frame: PipelineFrameSlot, products: inter::FrameProducts, motion_field: inter::MotionFieldHandle,
             ccso_header: Option<Arc<FrameHeaderCore>>, display_grain: Option<ActiveFilmGrain>,
@@ -95,11 +93,10 @@ impl PipelineFrame {
                 temporal_layer_id: header.temporal_layer_id, props, provenance,
             }
         };
-        pub(crate) fn slot_eight(&self) -> Result<RefFrameSlot<u8>> => self.frame.eight().ok_or_else(|| mismatched_slot_storage(&self.frame));
-        pub(crate) fn slot_ten(&self) -> Result<RefFrameSlot<u16>> => self.frame.ten().ok_or_else(|| mismatched_slot_storage(&self.frame));
+        pub(crate) fn slot_eight(&self) -> Result<RefFrameSlot<u8>> => self.frame.eight().ok_or_else(mismatched_slot_storage);
+        pub(crate) fn slot_ten(&self) -> Result<RefFrameSlot<u16>> => self.frame.ten().ok_or_else(mismatched_slot_storage);
         pub(crate) fn byte_len(&self) -> Result<usize> => Ok(splot_recon::visible_byte_len(self.frame.info())?);
         pub(crate) fn output_grain(&self, options: &crate::DecodeOptions) -> Option<&ActiveFilmGrain> => self.display_grain.as_ref().filter(|_| !options.skip_film_grain());
-        pub(crate) fn validate_output_effects(&self) -> Result<()> => self.output_effects.validate_for_output();
         pub(crate) fn ready_frame(&self) -> Result<PipelineDecodedFrame> => self.frame.ready();
         #[cfg(feature = "block-evidence")]
         pub(crate) fn wait_ready_frame(&self) -> Result<PipelineDecodedFrame> => self.frame.wait_ready();
@@ -140,17 +137,14 @@ impl FilmGrainSlots {
         pub(super) fn update_from_obu(&mut self, env: ObuEnvelope<'_>, seq: &SequenceHeader) -> Result<()> => {
             super::output_effects::OutputEffectState::check_layer_bounds(env, seq, "film grain OBU", true)?;
             let mut reader = BitReader::new(env.payload, env.payload_offset());
-            let updates = parse_film_grain_updates(&mut reader, &mut self.updates).map_err(|_| {
-                unsupported_feature_at("film_grain_obu_parse", env.offset, "runtime film-grain synthesis requires a fully parseable film_grain_obu", "5.14")
-            })?;
+            let (chroma_idc, updates) = parse_film_grain_updates(&mut reader, &mut self.updates).map_err(|e| unparsable(env.offset, "5.14", e))?;
             for upd in updates {
                 let slot = self.models[usize::from(upd.slot)].get_or_insert_with(|| FilmGrainSlot {
-                    model: self.retired.pop().unwrap_or_default(),
+                    model: self.retired.pop().unwrap_or_default(), chroma_idc,
                     embedded_layer_id: env.header.embedded_layer_id,
                     temporal_layer_id: env.header.temporal_layer_id,
                 });
-                slot.embedded_layer_id = env.header.embedded_layer_id;
-                slot.temporal_layer_id = env.header.temporal_layer_id;
+                (slot.chroma_idc, slot.embedded_layer_id, slot.temporal_layer_id) = (chroma_idc, env.header.embedded_layer_id, env.header.temporal_layer_id);
                 if *slot.model == upd.model { continue; }
                 if Arc::strong_count(&slot.model) > 1 && let Some(sp) = self.retired.iter_mut().find(|m| Arc::strong_count(m) == 1) {
                     core::mem::swap(sp, &mut slot.model);
@@ -161,18 +155,19 @@ impl FilmGrainSlots {
             Ok(())
         };
         pub(super) fn active_for_core(&self, env: ObuEnvelope<'_>, core: &FrameHeaderCore, seq: &SequenceHeader, off: ByteOffset) -> Result<Option<ActiveFilmGrain>> => {
-            let Some(cfg) = film_grain_config_for_core(core).filter(|c| c.apply_grain) else { return Ok(None) };
-            let err = |reason, msg, spec| unsupported_feature_at(reason, off, msg, spec);
-            let fgm_id = cfg.fgm_id.ok_or_else(|| err("film_grain_config_missing_fgm_id", "apply_grain frames must carry fgm_id for load_grain_model", "5.18.10.1"))?;
-            let grain_seed = cfg.grain_seed.ok_or_else(|| err("film_grain_config_missing_seed", "apply_grain frames must carry grain_seed for film-grain synthesis", "5.18.10.1"))?;
+            let Some(cfg) = core.film_grain.filter(|c| c.apply_grain) else { return Ok(None) };
+            let (Some(fgm_id), Some(grain_seed)) = (cfg.fgm_id, cfg.grain_seed) else { return Err(invariant("a parsed film_grain_config() with apply_grain lacks fgm_id or grain_seed")); };
             let slot = self.models.get(usize::from(fgm_id)).and_then(Option::as_ref)
-                .ok_or_else(|| err("film_grain_model_unavailable", "apply_grain references an fgm_id whose model slot is unavailable", "6.17.10.1"))?;
+                .ok_or_else(|| nonconforming("film_grain_model_unavailable", off, "apply_grain references an fgm_id whose model slot is unavailable", "6.17.10.1"))?;
+            let reject = |msg| Err(DecodeError::MalformedSource { issue: DecodeSourceIssue::frame_header_conformance(off, None, "6.17.10.1", msg) });
             if !seq.general.mlayer_dependency_map.depends_on(env.header.embedded_layer_id, slot.embedded_layer_id)
                 || !seq.general.tlayer_dependency_map.depends_on(env.header.embedded_layer_id, env.header.temporal_layer_id, slot.temporal_layer_id)
             {
-                return Err(DecodeError::MalformedSource {
-                    issue: DecodeSourceIssue::frame_header_conformance(off, None, "6.17.10.1", format!("film grain model fgm_id {fgm_id} violates active layer dependency maps")),
-                });
+                return reject(format!("film grain model fgm_id {fgm_id} violates active layer dependency maps"));
+            }
+            let chroma = u32::from(seq.general.chroma_format_idc.get());
+            if slot.chroma_idc != chroma {
+                return reject(format!("film grain model fgm_id {fgm_id} has fgm_chroma_idc {}, but chroma_format_idc is {chroma}", slot.chroma_idc));
             }
             Ok(Some(ActiveFilmGrain { model: slot.model.clone(), grain_seed }))
         };
@@ -213,13 +208,8 @@ def_fns! {
             (Some(q), Some(_)) => deblock::DeblockQuantDeltas::from_frame_quant(q, seq.base_uv_ac_delta_q()),
             _ => deblock::DeblockQuantDeltas::ZERO,
         };
-    fn mismatched_slot_storage(frame: &PipelineFrameSlot) -> DecodeError => match frame {
-        PipelineFrameSlot::Eight(_) => unsupported("unsupported_8bit_reference_for_10bit_decode", None, "inter decode pipeline requires reference frames to match the active 10-bit storage"),
-        PipelineFrameSlot::Ten(_) => unsupported("unsupported_10bit_reference_retention", None, missing_capability_message!("reference.retention bit_depth=10")),
-    };
-    fn film_grain_config_for_core(core: &FrameHeaderCore) -> Option<FilmGrainConfig> => core.intra_tail.as_ref().map(|t| t.film_grain)
-        .or(core.sef_film_grain).or_else(|| core.inter.as_ref().and_then(|i| i.tip_film_grain))
-        .or(core.bridge_film_grain).or_else(|| core.inter_tail.as_ref().map(|t| t.film_grain));
+    fn mismatched_slot_storage() -> DecodeError =>
+        nonconforming("reference_bit_depth_mismatch", None, "a reference frame has another bit depth than the active sequence header", "7.3.6");
     pub(crate) fn parse_sequence(env: ObuEnvelope<'_>) -> Result<SequenceHeader> => parse_sequence_reusing(env, None);
     pub(super) fn parse_sequence_reusing(env: ObuEnvelope<'_>, prev: Option<&SequenceHeader>) -> Result<SequenceHeader> => {
         let mut reader = BitReader::new(env.payload, env.payload_offset());
@@ -233,7 +223,7 @@ def_fns! {
         let perr = |e: SequenceProfileError| DecodeError::MalformedSource { issue: DecodeSourceIssue::sequence_header_conformance(off, "A.2", e.to_string()) };
         validate_profile_chroma(g.seq_profile_idc, g.chroma_format_idc).map_err(perr)?;
         validate_profile_max_mlayer(g.seq_profile_idc, g.max_mlayer_id).map_err(perr)?;
-        if seq.intra.is_none() { return Err(unsupported_at("missing_sequence_intra_config", off, "decode runtime requires a fully parsed sequence intra config")); }
+        if seq.intra.is_none() { return Err(invariant("a parsed sequence header has no intra config")); }
         Ok(())
     };
     #[doc(hidden)]
@@ -269,29 +259,29 @@ def_fns! {
     ) -> Result<FrameHeaderCore> => {
         super::output_effects::OutputEffectState::check_layer_bounds(env, seq, "frame OBU", true)?;
         let mut reader = BitReader::new(env.payload, env.payload_offset());
-        if reader.read_bit().map_err(|_| unsupported_at("tile_group_prefix_parse", env.offset, "decode runtime requires a parseable first tile-group prefix"))? == 0 {
-            return Err(unsupported_at("non_first_tile_group", env.offset, "decode runtime requires the frame header in the first tile group"));
+        if reader.read_bit().map_err(|e| unparsable(env.offset, "5.19", e))? == 0 {
+            return Err(nonconforming("non_first_tile_group", env.offset, "a coded frame must begin with is_first_tile_group equal to 1", "7.3.3"));
         }
         let input = FrameHeaderParseInput {
             obu_type: env.header.obu_type, obu_mlayer_id: env.header.embedded_layer_id,
             obu_tlayer_id: env.header.temporal_layer_id, first_picture_in_tu,
             active_sequence: Some(seq), mfh_record, reference_state,
         };
-        parse_frame_header_core(&mut reader, &input).map_err(|_| unsupported_at("frame_header_parse", env.offset, "decode runtime requires a fully parseable closed-loop-key frame header"))
+        parse_frame_header_core(&mut reader, &input).map_err(|e| unparsable(env.offset, "5.18.2", e))
     };
     /// AV2 § 5.18.2 `keyFrame` (from the OBU type, not `FrameType`) or `FrameType == SWITCH_FRAME`; consumed by the § 7.23 `RefValid` update.
     #[doc(hidden)]
     pub fn is_key_or_switch(core: &FrameHeaderCore) -> bool => core.is_key_frame || core.frame_type == Some(FrameType::Switch);
     #[doc(hidden)]
     pub fn frame_ref_update_from_core(
-        core: &FrameHeaderCore, off: ByteOffset, mlayer: EmbeddedLayerId, tlayer: TemporalLayerId,
+        core: &FrameHeaderCore, mlayer: EmbeddedLayerId, tlayer: TemporalLayerId,
     ) -> Result<reference_buffer::FrameRefUpdate<'_>> => {
-        let req = |reason, msg| unsupported_at(reason, off, msg);
-        let refresh_frame_flags = core.refresh_frame_flags.ok_or_else(|| req("missing_refresh_frame_flags", "multi-frame decode requires a parsed refresh_frame_flags for the §7.23 update"))?;
-        let sz = core.frame_size.ok_or_else(|| req("missing_frame_size_for_ref_update", "multi-frame decode requires a parsed frame size for the §7.23 update"))?;
-        let quant = core.quantization_params.ok_or_else(|| req("missing_base_q_for_ref_update", "multi-frame decode requires a parsed base_q_idx for the §7.23 update"))?;
-        let order_hint = core.display_order_hint().ok_or_else(|| req("missing_order_hint_for_ref_update", "the § 7.23 reference update requires a derived OrderHint"))?;
-        let order_hint_lsb = core.order_hint_lsb.ok_or_else(|| req("missing_order_hint_lsb_for_ref_update", "the § 7.23 reference update requires OrderHintLsbs"))?;
+        let missing = |detail| move || invariant(detail);
+        let refresh_frame_flags = core.refresh_frame_flags.ok_or_else(missing("the reference update has no refresh_frame_flags"))?;
+        let sz = core.frame_size.ok_or(DecodeHeaderStateError::MissingFrameSize)?;
+        let quant = core.quantization_params.ok_or_else(missing("the reference update has no quantizer"))?;
+        let order_hint = core.display_order_hint().ok_or(DecodeHeaderStateError::MissingDisplayOrderHint)?;
+        let order_hint_lsb = core.order_hint_lsb.ok_or_else(missing("the reference update has no OrderHintLsbs"))?;
         let (num_total_refs, saved_oh, saved_gm_params) = core.saved_global_motion_state();
         let (mut lr_counts, mut lr_banks) = ([0; 3], [None; 3]);
         if let Some(lr) = &core.lr_params {
@@ -317,10 +307,10 @@ def_fns! {
             saved_gm: (saved_oh, saved_gm_params), lr_banks,
         })
     };
-    pub(super) fn ensure_intra_header_complete(core: &FrameHeaderCore, off: ByteOffset) -> Result<()> =>
-        if core.status != FrameHeaderParseStatus::IntraHeaderComplete {
-            Err(unsupported_at("incomplete_frame_header", off, "decode runtime requires a complete intra frame header"))
-        } else { Ok(()) };
+    pub(super) fn ensure_intra_header_complete(core: &FrameHeaderCore, off: ByteOffset) -> Result<()> => {
+        inter::validate_frame_header_parse_status(core, off, None, "intra-frame OBU payload ends inside mandatory frame_header_info() syntax", "intra-frame header requires unsupported parser coverage")?;
+        if core.status == FrameHeaderParseStatus::IntraHeaderComplete { Ok(()) } else { Err(invariant("an intra frame has no complete intra frame header")) }
+    };
 }
 
 #[cfg(test)]
@@ -396,8 +386,10 @@ mod sequence_profile_tests {
         assert!(matches!(
             ensure_intra_header_complete(&core, ByteOffset::new(74)),
             Err(DecodeError::UnsupportedFeature { unsupported })
-                if unsupported.reason() == "incomplete_frame_header" && unsupported.spec_section() == "7.1" && unsupported.byte_offset() == Some(ByteOffset::new(74))
+                if unsupported.reason() == "AV2-5.18-FRAME-HEADER" && unsupported.spec_section() == "5.18.2" && unsupported.byte_offset() == Some(ByteOffset::new(74))
         ));
+        core.status = FrameHeaderParseStatus::StoppedInsideIntraTail;
+        assert!(matches!(ensure_intra_header_complete(&core, ByteOffset::new(74)), Err(DecodeError::MalformedSource { .. })));
     }
     }
 }
@@ -467,6 +459,14 @@ mod film_grain_layer_tests {
         drop(third);
         slots.update_from_obu(obu, &seq).unwrap();
         assert_eq!(Arc::as_ptr(&snap(&slots).model), addr);
+
+        let mut other = seq.clone();
+        other.general.chroma_format_idc = splot_core::headers::sequence::ChromaFormatIdc::Yuv444;
+        assert!(matches!(
+            slots.active_for_core(obu, &core, &other, obu.offset),
+            Err(DecodeError::MalformedSource { issue })
+                if issue.kind() == DecodeSourceIssueKind::FrameHeaderConformanceError && issue.spec_section() == Some("6.17.10.1") && issue.message().contains("fgm_chroma_idc 0")
+        ));
 
         let sparse_obu_bytes: &[u8] = include_bytes!("../../../../tests/conformance/vectors/valid/syn-tlayer4-sparse-dependencies.obu");
         let sparse_obu = parse_annex_b_obus(sparse_obu_bytes).unwrap().into_iter().find(|o| o.header.obu_type == ObuType::SequenceHeader).unwrap();

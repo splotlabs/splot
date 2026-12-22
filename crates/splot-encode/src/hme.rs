@@ -4,7 +4,7 @@
 //! Open-loop hierarchical motion estimation on source frames.
 //!
 //! Each frame's luma, reduced to 8 bits, has a full-resolution level and two
-//! 2x2-mean levels (half and quarter per side, rounded down), each covering
+//! rounded 2x2-mean levels (half and quarter per side), each covering
 //! whole 64x64 superblocks and padded by replicated samples. The lookahead
 //! keeps the two small levels and builds the full level from the source
 //! frame for each search. The motion of a frame against another is searched
@@ -23,7 +23,7 @@ use splot_parallel::WorkerPool;
 
 use crate::frame::SourceFrame;
 use crate::kernels::kernels;
-use crate::kernels::motion::{Motion, WAYS};
+use crate::kernels::motion::{Motion, WAYS, half_luma_row, luma_row};
 use crate::preset::PresetParams;
 
 /// The side of a superblock, the unit of the search, in full samples.
@@ -152,31 +152,30 @@ impl<T: Copy + Default> Plane<T> {
     pub(crate) fn row(&self, y: usize) -> &[T] {
         &self.samples[(y + self.pad) * self.stride + self.pad..][..self.width]
     }
+
+    pub(crate) fn halved(&self, pad: usize, reduce: impl Fn(&[T], &[T], &mut [T])) -> Self {
+        Self::build(
+            self.width.div_ceil(2),
+            self.height.div_ceil(2),
+            pad,
+            |y, out| {
+                reduce(
+                    self.row(2 * y),
+                    self.row((2 * y + 1).min(self.height - 1)),
+                    out,
+                );
+            },
+        )
+    }
 }
 
 impl Plane {
-    /// The plane of 2x2 means of `self`.
-    fn halved(&self) -> Self {
-        Self::build(self.width / 2, self.height / 2, self.pad / 2, |y, out| {
-            kernels().downscale_row(self.row(2 * y), self.row(2 * y + 1), out);
-        })
-    }
-
     /// The sample at `(x, y)`, clamped to the padded plane.
     pub(crate) fn sample(&self, x: i32, y: i32) -> u8 {
         let clamp =
             |v: i32, extent: usize| (v + self.pad as i32).clamp(0, extent as i32 - 1) as usize;
         let (x, y) = (clamp(x, self.stride), clamp(y, self.height + 2 * self.pad));
         self.samples[y * self.stride + x]
-    }
-
-    /// The 8x8 block at `(x, y)` as `u16` rows of 8, for the distortion
-    /// kernels; `None` when it leaves the padded plane.
-    pub(crate) fn block8(&self, x: i32, y: i32) -> Option<[u16; 64]> {
-        let block = self.block(x, y, 8, 8)?;
-        Some(core::array::from_fn(|i| {
-            u16::from(block[i / 8 * self.stride + i % 8])
-        }))
     }
 }
 
@@ -218,16 +217,14 @@ pub(crate) fn full_level(frame: &SourceFrame) -> Plane {
     let size = frame.plane_sizes()[0];
     let (width, height) = (size.width(), size.height());
     let luma = &frame.planes()[0];
-    let shift = frame.bit_depth().bits() - 8;
+    let shift = u32::from(frame.bit_depth().bits() - 8);
     Plane::build(
         width.div_ceil(SB) * SB,
         height.div_ceil(SB) * SB,
         PAD,
         |y, out| {
             let row = &luma[y.min(height - 1) * width..][..width];
-            for (x, out) in out.iter_mut().enumerate() {
-                *out = (row[x.min(width - 1)] >> shift) as u8;
-            }
+            luma_row(row, shift, out);
         },
     )
 }
@@ -242,11 +239,7 @@ pub(crate) struct Pyramid {
 impl Pyramid {
     /// The levels below `full`.
     pub(crate) fn new(full: &Plane) -> Self {
-        let half = full.halved();
-        let quarter = half.halved();
-        Self {
-            levels: [half, quarter],
-        }
+        Self::from_half(full.halved(PAD / 2, |a, b, out| kernels().downscale_row(a, b, out)))
     }
 
     /// Builds half and quarter levels directly from `frame`'s luma without
@@ -255,43 +248,19 @@ impl Pyramid {
         let size = frame.plane_sizes()[0];
         let (width, height) = (size.width(), size.height());
         let luma = &frame.planes()[0];
-        let shift = frame.bit_depth().bits() - 8;
+        let shift = u32::from(frame.bit_depth().bits() - 8);
         let full_w = width.div_ceil(SB) * SB;
         let full_h = height.div_ceil(SB) * SB;
         let half = Plane::build(full_w / 2, full_h / 2, PAD / 2, |y, out| {
             let r0 = &luma[(2 * y).min(height - 1) * width..][..width];
             let r1 = &luma[(2 * y + 1).min(height - 1) * width..][..width];
-            let pairs = (width / 2).min(out.len());
-            if shift == 0 {
-                for x in 0..pairs {
-                    let i = 2 * x;
-                    out[x] = ((r0[i] + r0[i + 1] + r1[i] + r1[i + 1] + 2) >> 2) as u8;
-                }
-            } else {
-                for x in 0..pairs {
-                    let i = 2 * x;
-                    let sum = ((r0[i] >> shift)
-                        + (r0[i + 1] >> shift)
-                        + (r1[i] >> shift)
-                        + (r1[i + 1] >> shift)
-                        + 2)
-                        >> 2;
-                    out[x] = sum as u8;
-                }
-            }
-            for x in pairs..out.len() {
-                let x0 = (2 * x).min(width - 1);
-                let x1 = (2 * x + 1).min(width - 1);
-                let sum = ((r0[x0] >> shift)
-                    + (r0[x1] >> shift)
-                    + (r1[x0] >> shift)
-                    + (r1[x1] >> shift)
-                    + 2)
-                    >> 2;
-                out[x] = sum as u8;
-            }
+            half_luma_row(r0, r1, shift, out);
         });
-        let quarter = half.halved();
+        Self::from_half(half)
+    }
+
+    fn from_half(half: Plane) -> Self {
+        let quarter = half.halved(PAD / 4, |a, b, out| kernels().downscale_row(a, b, out));
         Self {
             levels: [half, quarter],
         }
@@ -702,17 +671,17 @@ pub(crate) mod tests {
         let mean = (0..4)
             .map(|i| u16::from(full.sample(2 + i % 2, 4 + i / 2)))
             .sum::<u16>();
-        assert_eq!(u16::from(half.sample(1, 2)), mean / 4);
+        assert_eq!(u16::from(half.sample(1, 2)), (mean + 2) / 4);
         assert_eq!(full.sample(-200, 3), full.sample(0, 3));
         assert_eq!(full.sample(127 + 9, 70), full.sample(127, 63));
-        assert!(full.block8(-128, -128).is_some() && full.block8(-129, 0).is_none());
+        assert!(full.block(-128, -128, 8, 8).is_some() && full.block(-129, 0, 8, 8).is_none());
     }
 
     /// A 10-bit frame drops its two low bits: with different low bits in
     /// every sample it gives the levels of the 8-bit frame.
     #[test]
     fn ten_bit_frames_shift_to_eight_bits() {
-        let eight = Config::new(72, 40);
+        let eight = Config::new(71, 39);
         let mut ten = eight.clone();
         ten.bit_depth = BitDepth::Ten;
         let source = frame(&eight, 0, 0, 0);
@@ -724,11 +693,15 @@ pub(crate) mod tests {
                 .map(|(i, &v)| (v << 2) | (i as u16 * 7 % 4))
                 .collect()
         });
-        let ten = levels(&SourceFrame::new(&ten, 0, planes).unwrap());
+        let high = SourceFrame::new(&ten, 0, planes).unwrap();
+        let ten = levels(&high);
         let eight = levels(&source);
+        let direct = [Pyramid::from_source(&source), Pyramid::from_source(&high)];
         assert_eq!(ten.0.samples, eight.0.samples);
         for level in 1..=2 {
-            assert_eq!(ten.1.level(level).samples, eight.1.level(level).samples);
+            for pyramid in [&ten.1, &direct[0], &direct[1]] {
+                assert_eq!(pyramid.level(level).samples, eight.1.level(level).samples);
+            }
         }
         assert!(
             eight.0.samples.iter().any(|&s| s > 63),

@@ -71,7 +71,6 @@ fn mv_block(g: IntrabcBlockGeometry, sb_h4: usize) -> MvBlockContext {
     MvBlockContext { mi_row: g.row, mi_col: g.col, bw4: g.n4w, bh4: g.n4h, sb_h4, ref_frame0: INTRABC_REF_FRAME, ref_frame1: None, mi_rows: 64, mi_cols: 64 }
 }
 
-#[expect(clippy::too_many_arguments)]
 fn read_info(
     cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, grid: &NeighbourMvGrid,
     seq: &SequenceHeader, core: &FrameHeaderCore, g: IntrabcBlockGeometry, bank: &[MotionVector],

@@ -723,7 +723,6 @@ pub fn luma_tx_partition_allows(ctx: LumaTransformPartitionContext) -> Res<Optio
     Ok((ah || av).then_some((ah, av)))
 }
 
-#[expect(clippy::too_many_arguments)]
 pub(crate) fn read_luma_tx_partition_type(
     cdfs: &mut TileCdfSubset,
     symbols: &mut SymbolDecoder<'_>,
@@ -905,7 +904,6 @@ pub(crate) fn decode_general_intra_plane_coeffs(
     )
 }
 
-#[expect(clippy::too_many_arguments)]
 #[inline]
 pub fn txb_skip_selector(
     context: &TileCoeffContextState,

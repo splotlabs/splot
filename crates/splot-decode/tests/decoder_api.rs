@@ -3,7 +3,7 @@
 
 //! Streaming `Decoder` tests compare pictures with the raw batch output.
 
-#![expect(clippy::unwrap_used, clippy::panic)]
+#![expect(clippy::unwrap_used, clippy::panic, reason = "fails the test")]
 
 mod common;
 

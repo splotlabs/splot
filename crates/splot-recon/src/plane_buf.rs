@@ -95,7 +95,7 @@ impl<T: ReconSample> PlaneBuf<T> {
                 if ptr.is_null() {
                     return Err(false);
                 }
-                #[expect(clippy::cast_ptr_alignment)]
+                #[expect(clippy::cast_ptr_alignment, reason = "allocated with this alignment")]
                 let raw = core::ptr::slice_from_raw_parts_mut(ptr.cast::<Block>(), blocks); // SAFETY: ptr came from alloc_zeroed(layout); splot-copy-ok: adopt zeroed allocation
                 self.blocks = Box::from_raw(raw).into_vec();
                 return Err(true);

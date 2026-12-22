@@ -11,7 +11,6 @@ use splot_recon::{
 macro_rules! t_items { ($($i:item)*) => { $($i)* }; }
 
 t_items! {
-#[expect(clippy::too_many_arguments)]
 fn apply_tip_filter_edge<T: ReconSample>(
     ctx: &mut PlaneCtx<'_, T>, x: usize, y: usize, dx: usize, dy: usize, lanes: usize,
     q_thr: i32, side: i32, (max_neg, max_pos): (usize, usize), bit_depth: BitDepth,

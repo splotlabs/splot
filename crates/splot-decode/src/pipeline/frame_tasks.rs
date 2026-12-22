@@ -649,10 +649,11 @@ impl<T: SplitSample> TipFrame<T> {
             w.stages.project(be, idx, &w.core, &w.reference)
         };
         fn finish_frame(&self, be: SimdBackend) -> Result<()> => {
-            let (w, finish) = (self.work()?, take_opt(&self.finish)?);
+            let w = self.work()?;
             w.stages.check_complete()?;
             if let Some(m) = self.motion.lock().take() { m.fail(); }
-            finish.freeze_written(|ws| inter::deblock_tip_output(be, ws, &w.sequence, &w.core))
+            take_opt(&self.finish)?.freeze_written(|ws| inter::deblock_tip_output(be, ws, &w.sequence, &w.core));
+            Ok(())
         };
         fn claim_band(&self) -> Option<Claim> => {
             let w = self.work.get()?;
@@ -888,7 +889,7 @@ impl<T: SplitSample> StripeFilterRunner<T> {
             let mut jobs = self.jobs.lock();
             for job in batch {
                 let st = job.stripe();
-                *jobs.get_mut(st).ok_or_else(|| super::unsupported("inter_admission_filter_index", None, "scheduled filter stripe index is out of range"))? = Some(job);
+                *jobs.get_mut(st).ok_or_else(|| super::invariant("a scheduled filter stripe index is out of range"))? = Some(job);
                 self.stage.publish(st);
                 published += 1;
             }

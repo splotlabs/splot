@@ -563,7 +563,7 @@ pub(super) struct PackedScaleLut {
     pub(super) s_bits: u8,
 }
 
-#[expect(clippy::large_enum_variant)]
+#[expect(clippy::large_enum_variant, reason = "a few values for each frame")]
 pub(super) enum ScaleTable {
     Flat(u8),
     Bytes {
@@ -643,7 +643,6 @@ impl ScaleLut {
     }
 }
 
-#[expect(clippy::too_many_arguments)]
 fn chroma_index_row<S: Simd, T: ReconSample>(
     simd: S,
     kernels: crate::KernelSelection,
@@ -856,7 +855,6 @@ fn validate_noise_max<T: ReconSample>(max: i32) -> Result<()> {
     Ok(())
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn add_noise_row<S: Simd, T: ReconSample>(
     simd: S,
@@ -890,7 +888,6 @@ fn add_noise_row<S: Simd, T: ReconSample>(
     Ok(())
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn add_noise_vector<S, V>(simd: S, orig: V, scale: V, noise: V, params: NoiseParams) -> V
 where
@@ -911,7 +908,6 @@ where
     )
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn add_noise_lanes<S: Simd, L: GrainLanes>(
     simd: S,
@@ -1113,7 +1109,6 @@ fn stripe_row_slice(stripe: &[i16], stripe_width: usize, row: usize, width: usiz
     &stripe[row * stripe_width..row * stripe_width + width]
 }
 
-#[expect(clippy::too_many_arguments)]
 fn fill_stripe<S: Simd>(
     simd: S,
     stripe: &mut Stripe,
@@ -1158,7 +1153,6 @@ fn fill_stripe<S: Simd>(
     }
 }
 
-#[expect(clippy::too_many_arguments)]
 fn fill_stripe_plane<S: Simd>(
     simd: S,
     stripe: &mut Stripe,

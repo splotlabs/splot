@@ -3,7 +3,7 @@
 
 //! End-to-end `splot decode` CLI contract tests.
 
-#![expect(clippy::unwrap_used, clippy::expect_used)]
+#![expect(clippy::unwrap_used, clippy::expect_used, reason = "fails the test")]
 
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -223,15 +223,45 @@ fn decode_null_output_format_discards_supported_frame() {
     assert!(out.status.code() == Some(0) && out.stdout.is_empty() && out.stderr.is_empty());
 }
 #[test]
-fn decode_null_output_format_with_output_path_does_not_touch_file() {
-    let out_p = Tmp::input("null", b"null output sentinel");
+fn decode_hash_and_null_reject_an_output_path() {
     let v = conformance_vector("syn-flat-intra-64x64-minimal.ivf");
-    let out = run_flags(
-        &["decode", v.to_str().unwrap(), "-o", out_p.s()],
-        "--output-format null",
-    );
-    assert!(out.status.code() == Some(0) && out.stdout.is_empty() && out.stderr.is_empty());
-    assert_eq!(out_p.read(), b"null output sentinel");
+    let out_p = Tmp::input("output", b"output sentinel");
+    for flags in ["--output-format hash", "--output-format null"] {
+        for output in [out_p.s(), "-"] {
+            let out = run_flags(&["decode", v.to_str().unwrap(), "-o", output], flags);
+            assert!(out.status.code() == Some(2) && out.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&out.stderr)
+                    .contains("-o cannot be used with hash or null")
+            );
+        }
+    }
+    assert_eq!(out_p.read(), b"output sentinel");
+}
+#[cfg(unix)]
+#[test]
+fn decode_writes_through_a_symlink_and_keeps_the_file_mode() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let (dir, other) = (Tmp::dir("symlink"), Tmp::dir("symlink-target"));
+    let v = conformance_vector("syn-flat-intra-64x64-minimal.ivf");
+    let (link, target) = (dir.join("out.raw"), other.join("target.raw"));
+    std::fs::write(&target, b"old").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+    symlink(&target, &link).unwrap();
+    let decode = || {
+        run_flags(
+            &["decode", v.to_str().unwrap(), "-o", link.to_str().unwrap()],
+            "--output-format raw",
+        )
+    };
+    assert_eq!(decode().status.code(), Some(0));
+    let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+    assert!(link.is_symlink() && mode & 0o7777 == 0o640);
+    assert_eq!(std::fs::read(&target).unwrap().len(), 64 * 64 * 3 / 2);
+    assert!(read_dir_names(&dir).len() == 1 && read_dir_names(&other).len() == 1);
+    std::fs::remove_file(&target).unwrap();
+    assert_eq!(decode().status.code(), Some(1));
+    assert!(link.is_symlink() && read_dir_names(&other).is_empty());
 }
 #[test]
 fn decode_null_output_format_reports_its_diagnostic_mode() {
@@ -395,30 +425,6 @@ fn decode_hash_json_success_creates_no_implicit_output_file() {
     assert!(out.status.code() == Some(0) && read_dir_names(&cwd).is_empty());
 }
 #[test]
-fn decode_hash_json_success_leaves_existing_output_path_untouched() {
-    let (dir, v) = (
-        Tmp::dir("minimal-hash-output"),
-        conformance_vector("syn-flat-intra-64x64-minimal.ivf"),
-    );
-    let output = dir.join("hash.json");
-    std::fs::write(&output, b"existing hash output sentinel").unwrap();
-    let before = read_dir_names(&dir);
-    let out = splot(&[
-        "decode",
-        "--json",
-        "--output-format",
-        "hash",
-        v.to_str().unwrap(),
-        "-o",
-        output.to_str().unwrap(),
-    ]);
-    assert!(
-        out.status.code() == Some(0)
-            && std::fs::read(&output).unwrap() == b"existing hash output sentinel"
-    );
-    assert_eq!(read_dir_names(&dir), before);
-}
-#[test]
 fn decode_hash_json_success_hashes_are_thread_deterministic() {
     let inp = conformance_vector("syn-flat-intra-64x64-minimal.ivf");
     let [one, auto, fixed] = ["1", "auto", "2"].map(|t| decode_hash_json(&inp, t, "auto"));
@@ -503,23 +509,6 @@ fn decode_invalid_output_format_is_usage_error() {
             && out.stdout.is_empty()
             && !String::from_utf8_lossy(&out.stderr).contains("decode/unsupported-feature")
     );
-}
-#[test]
-fn decode_hash_output_format_with_output_path_does_not_touch_file() {
-    let (inp, out_p) = (
-        Tmp::input("av2", PLANABLE_CLOSED_LOOP_KEY),
-        Tmp::input("hashes", b"hash output sentinel"),
-    );
-    let out = splot(&[
-        "decode",
-        "--output-format",
-        "hash",
-        inp.s(),
-        "-o",
-        out_p.s(),
-    ]);
-    assert!(out.status.code() == Some(1) && out_p.read() == b"hash output sentinel");
-    assert!(String::from_utf8_lossy(&out.stderr).contains("decode/unsupported-feature"));
 }
 #[test]
 fn decode_without_output_selection_is_usage_error() {

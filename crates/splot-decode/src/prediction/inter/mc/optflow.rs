@@ -398,7 +398,11 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
     }
 
     #[inline(always)]
-    #[expect(clippy::type_complexity, clippy::inline_always)]
+    #[expect(
+        clippy::type_complexity,
+        clippy::inline_always,
+        reason = "callers take it apart at once"
+    )]
     fn prepare_plane(
         &self,
         [w, h]: [usize; 2],
@@ -935,8 +939,7 @@ fn predict_edge_cell<T: ReconSample>(
     Ok(())
 }
 
-#[expect(clippy::too_many_arguments)]
-#[expect(clippy::inline_always)]
+#[expect(clippy::inline_always, reason = "runs for each refined cell")]
 #[inline(always)]
 fn predict_cell<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
@@ -997,7 +1000,10 @@ fn predict_cell<T: ReconSample>(
 }
 
 /// Both references' placements of the unscaled unit `[col, row, width, height]` of the plane.
-#[expect(clippy::inline_always)]
+#[expect(
+    clippy::inline_always,
+    reason = "needs the target features of the caller"
+)]
 #[inline(always)]
 fn unscaled_cell_placements<S: Simd, T: ReconSample>(
     simd: S,
@@ -1032,7 +1038,7 @@ fn unscaled_cell_placements<S: Simd, T: ReconSample>(
     })
 }
 
-#[expect(clippy::inline_always)]
+#[expect(clippy::inline_always, reason = "runs for each refined cell")]
 #[inline(always)]
 fn unscaled_cell_start(
     [x16, y16]: [i32; 2],
@@ -1046,7 +1052,7 @@ fn unscaled_cell_start(
     [((x16 + col) << 6) + 32, ((y16 + row) << 6) + 32]
 }
 
-#[expect(clippy::inline_always)]
+#[expect(clippy::inline_always, reason = "runs for each refined cell")]
 #[inline(always)]
 fn unscaled_cell_params(
     ([start_x, start_y], [first_x, first_y, last_x, last_y]): CellPlacement,

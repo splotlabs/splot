@@ -5,8 +5,8 @@
 use libfuzzer_sys::fuzz_target;
 use splot_decode::{DecodeError, DecodeOutputOperation};
 use splot_fuzz::decode_runtime::{
-    FAILING_WRITER_FLAG, MINIMAL_EXPECTED_RAW, MINIMAL_FIXTURE, MINIMAL_LUMA_BYTES,
-    MINIMAL_LUMA_SAMPLE, MINIMAL_PAYLOAD_BYTES, prepare,
+    FAILING_WRITER_FLAG, MAX_OUTPUT_BYTES, MINIMAL_EXPECTED_RAW, MINIMAL_FIXTURE,
+    MINIMAL_LUMA_BYTES, MINIMAL_LUMA_SAMPLE, MINIMAL_PAYLOAD_BYTES, prepare,
 };
 use splot_fuzz::{BoundedCaptureWriter, FailAfterBytes};
 
@@ -16,7 +16,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     if flags & FAILING_WRITER_FLAG == 0 {
-        let mut wr = BoundedCaptureWriter::new(8 * 1024);
+        let mut wr = BoundedCaptureWriter::new(MAX_OUTPUT_BYTES);
         if ctx.decode_raw_bytes(bitstream, options, &mut wr).is_ok() && bitstream == MINIMAL_FIXTURE
         {
             let bytes = wr.bytes();

@@ -30,7 +30,6 @@ fn setup_cctx_pair(
 }
 
 /// Reconstructs the U and V blocks of one CCTX pair over their row-major `preds`.
-#[expect(clippy::too_many_arguments)]
 pub fn reconstruct_cctx_pair_with<T: ReconSample>(
     backend: SimdBackend,
     blocks: [CoeffBlock<'_>; 2],
@@ -73,7 +72,6 @@ pub fn reconstruct_cctx_pair_with<T: ReconSample>(
     Ok(outs)
 }
 
-#[expect(clippy::too_many_arguments)]
 pub(crate) fn add_cctx_pair_residual_in_place_with<T: ReconSample>(
     backend: SimdBackend,
     surface: &mut CurrentFrameSurface<'_, '_, T>,

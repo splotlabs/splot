@@ -234,7 +234,6 @@ impl<'a, T> Block<'a, T> {
         }
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn start(&self, row: usize) -> usize {
         self.origin + row * self.stride
@@ -324,14 +323,12 @@ pub(crate) struct Window {
 pub(super) type Geometry = [usize; 4];
 
 impl Window {
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn new(interp: InterpolationFilter, w: usize, h: usize, [x, y]: [i32; 2]) -> Self {
         let filters = [interp.pass_index(w as u32), interp.pass_index(h as u32)];
         Self::of_filters(filters.map(usize::from), w, h, [x, y])
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn of_filters(filters: [usize; 2], w: usize, h: usize, [x, y]: [i32; 2]) -> Self {
         let pass = |filter: usize, size: usize, start: i32| {
@@ -358,7 +355,6 @@ impl Window {
         }
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn origin(
         &self,
@@ -395,7 +391,6 @@ impl Window {
         Some(self.block(source, stride, origin))
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn block<'a, T>(
         &self,
@@ -447,7 +442,6 @@ impl Window {
         Some(self.block(storage, stride, 0))
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn emulate_chunks<S: Simd, T: Sample, const PADDED: bool>(
         &self,
@@ -490,7 +484,6 @@ impl Window {
         }
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn copy_rows<S: Simd, T: Sample, const C: usize, const PADDED: bool>(
         &self,
@@ -536,7 +529,6 @@ impl Window {
 
     #[cold]
     #[inline(never)]
-    #[expect(clippy::too_many_arguments)]
     fn copy_rows_wide<S: Simd, T: Sample, const PADDED: bool>(
         &self,
         simd: S,
@@ -591,7 +583,6 @@ impl Window {
         Some(())
     }
 }
-#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(super) fn with_block<T: Sample, Res>(
     backend: splot_core::simd::SimdBackend,
@@ -638,7 +629,6 @@ pub(super) fn predict<T: ReconSample>(
     mut sink: Sink<'_>,
     scratch: Option<&mut [i16]>,
 ) {
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn dispatch_scaled<S: Sample>(
         backend: splot_core::simd::SimdBackend,
@@ -801,7 +791,6 @@ pub(super) fn portable<T: Sample>(
     });
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(super) fn is_cell(
     w: usize,
@@ -813,9 +802,7 @@ pub(super) fn is_cell(
     w == h && (w == 8 || (w == 4 && small(horizontal) && small(vertical)))
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
-#[expect(clippy::too_many_arguments)]
 pub(super) fn compound<T: Sample, O: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     kernels_sel: KernelSelection,
@@ -866,7 +853,6 @@ pub(super) fn compound<T: Sample, O: ReconSample>(
 
 #[cold]
 #[inline(never)]
-#[expect(clippy::too_many_arguments)]
 pub(super) fn compound_emulated<T: Sample, O: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     kernels_sel: KernelSelection,
@@ -912,7 +898,6 @@ pub(super) fn compound_emulated<T: Sample, O: ReconSample>(
     )
 }
 
-#[expect(clippy::too_many_arguments)]
 pub(super) fn copied<T: Sample, O: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     kernels_sel: KernelSelection,
@@ -932,7 +917,6 @@ pub(super) fn copied<T: Sample, O: ReconSample>(
     .unwrap_or(false)
 }
 
-#[expect(clippy::too_many_arguments)]
 fn clamped_cell<T: Sample, O: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     kernels_sel: KernelSelection,
@@ -978,7 +962,6 @@ fn clamped_cell<T: Sample, O: ReconSample>(
     false
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(super) fn compound_blocks<T: Sample, O: ReconSample>(
     backend: splot_core::simd::SimdBackend,

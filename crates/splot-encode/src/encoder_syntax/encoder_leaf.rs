@@ -1169,7 +1169,7 @@ impl EncoderInterTile {
         self.predict_refined_with_refs(backend, placed, flags, workspace, units, predict, None)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "borrows the state in parts")]
     fn predict_refined_with_refs(
         &self,
         backend: splot_core::simd::SimdBackend,

@@ -3,8 +3,8 @@
 #
 # Install: `lefthook install`  (lefthook is an external binary, not a cargo dep)
 #
-# Hooks are intentionally fast: pre-commit is fmt + typos only; the full
-# `cargo xtask ci` gate runs on pre-push.
+# Hooks are intentionally fast: pre-commit is fmt + typos only; pre-push runs
+# `cargo xtask ci --fast`. CI runs the full gate.
 pre-commit:
   parallel: true
   commands:
@@ -16,9 +16,10 @@ pre-commit:
 commit-msg:
   commands:
     conventional-title:
+      skip: merge
       run: subject=$(head -n1 {1}); cargo xtask check-conventional-title "$subject"
 
 pre-push:
   commands:
     gate:
-      run: cargo xtask ci
+      run: cargo xtask ci --fast

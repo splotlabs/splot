@@ -3,7 +3,7 @@
 
 //! Multi-extended-layer decode isolation, selection, streaming, resource-budget, and conformance tests.
 
-#![expect(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "fails the test")]
 
 mod common;
 #[path = "extended_layers/regenerated.rs"]
@@ -199,7 +199,7 @@ test_fns! {
         leading.extend_from_slice(ISO);
         for lay in [3, 7] {
             let err = report_with(1, 1, &leading, &xopt(xtgt(lay))).unwrap_err();
-            assert!(matches!(err, E::UnsupportedFeature { unsupported: u } if u.reason() == "unexpected_leading_obu_after_key" && u.byte_offset() == Some(off)));
+            assert!(matches!(err, E::MalformedSource { issue } if issue.rule_id() == Some("unexpected_leading_obu_after_key") && issue.offset() == Some(off)));
         }
 
         for inv in [xtgt(31), XSel::OutputMask(0), XSel::OutputMask(1u32 << 31)] {

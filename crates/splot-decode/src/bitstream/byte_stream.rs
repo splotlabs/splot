@@ -127,12 +127,12 @@ impl<R: Read + Send> UnitSource for ReaderUnits<R> {
             loop {
                 let idx = free_buffer(buffers, self.last_unit_len);
                 let buffer = &mut buffers[idx];
-                let storage = Arc::get_mut(buffer).ok_or_else(|| crate::pipeline::unsupported("shared_input_buffer", None, "internal invariant violation: selected input buffer is still shared"))?;
+                let storage = Arc::get_mut(buffer).ok_or_else(|| crate::pipeline::invariant("the selected input buffer is still shared"))?;
                 let Some(unit) = self.units.next_temporal_unit_into(storage).map_err(|e| self.reader_error(e))? else {
                     self.ensure_fourcc()?;
                     self.ensure_input()?;
                     if !self.yielded && self.units.ivf_header().is_none() {
-                        return Err(crate::pipeline::unsupported("empty_annex_b_input", None, "decode runtime requires at least one Annex B OBU"));
+                        return Err(crate::pipeline::nonconforming("empty_annex_b_input", None, "the input has no OBU", "7.3.1"));
                     }
                     return Ok(None);
                 };

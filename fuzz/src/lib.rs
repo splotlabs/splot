@@ -314,7 +314,13 @@ pub mod decode_runtime {
 
     pub const FIXTURE_MODE_FLAG: u8 = 0b1000_0000;
     pub const FAILING_WRITER_FLAG: u8 = 0b0100_0000;
+    /// Selects the frame pipeline, which needs more than one thread.
+    pub const PIPELINED_FLAG: u8 = 0b0010_0000;
     pub const MAX_RAW_INPUT_BYTES: usize = 4096;
+    /// Frames of one execution. A motion field from an earlier inter frame needs three.
+    pub const MAX_FRAMES: u64 = 4;
+    const MAX_FRAME_BYTES: u64 = 256 * 256 * 3;
+    pub const MAX_OUTPUT_BYTES: usize = (MAX_FRAMES * MAX_FRAME_BYTES) as usize;
     pub const MINIMAL_LUMA_BYTES: usize = 64 * 64;
     pub const MINIMAL_PAYLOAD_BYTES: usize = MINIMAL_LUMA_BYTES + 32 * 32 * 2;
     pub const MINIMAL_LUMA_SAMPLE: u8 = 128;
@@ -323,12 +329,14 @@ pub mod decode_runtime {
     pub const MINIMAL_EXPECTED_RAW: &[u8] =
         include_bytes!("../../tests/conformance/vectors/valid/syn-flat-intra-64x64-minimal.raw");
 
-    static CONTEXT: OnceLock<Option<DecodeContext>> = OnceLock::new();
+    static CONTEXTS: [OnceLock<Option<DecodeContext>>; 2] = [const { OnceLock::new() }; 2];
 
-    pub fn context() -> Option<&'static DecodeContext> {
-        CONTEXT
+    pub fn context(flags: u8) -> Option<&'static DecodeContext> {
+        let pipelined = usize::from(flags & PIPELINED_FLAG != 0);
+        CONTEXTS[pipelined]
             .get_or_init(|| {
-                DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize))).ok()
+                let threads = ThreadCount::from([1usize, 3][pipelined]);
+                DecodeContext::new(DecodeRuntimeConfig::new(threads)).ok()
             })
             .as_ref()
     }
@@ -349,17 +357,17 @@ pub mod decode_runtime {
             .with_max_input_bytes(m(input_len.max(MINIMAL_FIXTURE.len()).max(1) as u64))
             .with_max_obus(m(4 + s * 4))
             .with_max_ivf_frame_records(m(1 + s))
-            .with_max_frames_to_decode(m(1))
-            .with_max_output_frames(m(1))
+            .with_max_frames_to_decode(m(s.min(MAX_FRAMES)))
+            .with_max_output_frames(m(s.min(MAX_FRAMES)))
             .with_max_frame_width(m(256))
             .with_max_frame_height(m(256))
             .with_max_luma_samples_per_frame(m(256 * 256))
-            .with_max_decoded_frame_bytes(m(256 * 256 * 3))
+            .with_max_decoded_frame_bytes(m(MAX_FRAME_BYTES))
             .with_max_reference_slots(m(8))
-            .with_max_reference_store_bytes(m(256 * 256 * 3 * 8))
+            .with_max_reference_store_bytes(m(MAX_FRAME_BYTES * 8))
             .with_max_tile_count(m(1 + s))
             .with_max_tile_partition_steps(m(64 + s * 32))
-            .with_max_tile_payload_bytes(m(128 + s * 64))
+            .with_max_tile_payload_bytes(m(s * 256))
             .with_max_loop_restoration_source_reads(m((64 + s * 32) * 16))
     }
     pub fn prepare<'a>(
@@ -372,8 +380,8 @@ pub mod decode_runtime {
         &'a [u8],
         DecodeOptions,
     )> {
-        let ctx = context()?;
         let (flags, payload) = data.split_first().map_or((0, &[][..]), |(f, p)| (*f, p));
+        let ctx = context(flags)?;
         let bitstream = if flags & FIXTURE_MODE_FLAG == 0 {
             &payload[..payload.len().min(MAX_RAW_INPUT_BYTES)]
         } else {

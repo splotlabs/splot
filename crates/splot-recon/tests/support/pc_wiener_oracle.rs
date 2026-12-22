@@ -106,7 +106,7 @@ fn scalar_qval_tx_skip_offsets(
     })
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "the inputs of AV2 § 7.20.4")]
 fn scalar_classify_cell<T: ReconSample>(
     rows: &[&[T]],
     origin: isize,

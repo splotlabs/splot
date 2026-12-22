@@ -97,7 +97,6 @@ const SPEC_FRAME_HEADER_INFO_SEMANTICS: &str = "6.17.2";
 const SPEC_TILE_GROUP: &str = "5.19";
 const SPEC_MODE_INFO: &str = "5.20.7.6";
 const SPEC_MV: &str = "7.11";
-const SPEC_MC: &str = "7.13.3.18";
 const SPEC_TIP_TEMPORAL_SCALE: &str = "7.10.1";
 const ROW_LISTS: usize = 8;
 const _: () = assert!(ReferenceSlot::MAX_SLOTS <= u16::BITS as usize);
@@ -422,7 +421,6 @@ inter_fns! {
         products.segment_ids(mi_rows, mi_cols, false)?;
         Ok((frame_cdfs, products.finish_segment_ids()?))
     };
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn walk_frame[T: ReconSample](
         backend: splot_core::simd::SimdBackend, scratch: &mut InterDecodeScratch<T>,
         candidate: &DecodePlannedObu, bytes: SourceBytes<'_>,
@@ -474,7 +472,6 @@ inter_fns! {
         let frame_cdfs = resolve_initial_frame_cdfs(core, sequence, reference, Some(candidate), candidate.offset())?;
         publish_empty_products(products, &frame_cdfs, geometry.mi_dimensions())
     };
-    #[expect(clippy::too_many_arguments)]
     fn decode_bridge_frame[T: ReconSample](
         backend: splot_core::simd::SimdBackend, candidate: &DecodePlannedObu,
         core: Arc<FrameHeaderCore>, sequence: &SequenceHeader,
@@ -667,8 +664,7 @@ inter_fns! {
         let (sa, sb) = (a.relative_dist(cur), b.relative_dist(cur));
         usize::from((sa < 0 && sb < 0) || (sa > 0 && sb > 0) || sa.abs() != sb.abs() || a.is_restricted() != b.is_restricted())
     };
-    #[expect(clippy::too_many_arguments)] pub fn add_inter_residual_u16(backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, u16>, residual: &InterResidual, residual_blocks: &[InterResidualBlock], residual_coeffs: &[i32], qindex: u32, luma_use_tcq: bool, use_ddt: bool, bit_depth: BitDepth) -> Result<()> => add_inter_residual_to_workspace(backend, sink, residual, residual_blocks, residual_coeffs, qindex, luma_use_tcq, use_ddt, bit_depth);
-    #[expect(clippy::too_many_arguments)]
+    pub fn add_inter_residual_u16(backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, u16>, residual: &InterResidual, residual_blocks: &[InterResidualBlock], residual_coeffs: &[i32], qindex: u32, luma_use_tcq: bool, use_ddt: bool, bit_depth: BitDepth) -> Result<()> => add_inter_residual_to_workspace(backend, sink, residual, residual_blocks, residual_coeffs, qindex, luma_use_tcq, use_ddt, bit_depth);
     pub fn add_inter_residual_to_workspace[T: ReconSample](
         backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>,
         residual: &InterResidual, residual_blocks: &[InterResidualBlock], residual_coeffs: &[i32],
@@ -683,7 +679,6 @@ inter_fns! {
             )
         })
     };
-    #[expect(clippy::too_many_arguments)]
     pub(in crate::prediction::inter) fn add_inter_residual_to_workspace_with[T: ReconSample](
         backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>,
         scratch: &mut ResidualScratch, quantizer: &mut QuantizerContext, residual: &InterResidual,
@@ -896,7 +891,7 @@ inter_fns! {
             && core.show_existing_frame == Some(true) && core.frame_to_show_map_idx.is_some()
             && core.order_hint.is_some() && core.refresh_frame_flags == Some(0)
             && core.immediate_output_frame == Some(true) && core.implicit_output_frame == Some(false)
-            && core.sef_film_grain.is_some() && core.sef_trailing_bits == Some(SefTrailingBits::Valid);
+            && core.film_grain.is_some() && core.sef_trailing_bits == Some(SefTrailingBits::Valid);
         if !complete { return Err(DecodeHeaderStateError::IncompleteShowExistingFrame.into()); }
         Ok(())
     };
@@ -1031,7 +1026,7 @@ inter_fns! {
         }
         Ok(())
     };
-    fn validate_frame_header_parse_status(
+    pub(crate) fn validate_frame_header_parse_status(
         core: &FrameHeaderCore, offset: ByteOffset, frame_index: Option<usize>,
         truncated_message: &'static str, unsupported_message: &'static str,
     ) -> Result<()> => {
@@ -1047,7 +1042,7 @@ inter_fns! {
         if core.obu_type == ObuType::BridgeFrame { return validate_bridge_frame_core(core); }
         if bru_inactive_frame(core) {
             if core.status != FrameHeaderParseStatus::InterHeaderComplete || core.order_hint.is_none()
-                || core.quantization_params.is_none() || core.bridge_film_grain.is_none()
+                || core.quantization_params.is_none() || core.film_grain.is_none()
                 || core.frame_size.is_none_or(|s| s.width == 0 || s.height == 0) || bru_ref_slot(core).is_none()
             {
                 return Err(DecodeHeaderStateError::IncompleteInterFrame.into());
@@ -1121,7 +1116,7 @@ inter_fns! {
         if core.order_hint.is_none() { return Err(DecodeHeaderStateError::MissingDisplayOrderHint.into()); }
         let s = core.frame_size.ok_or(DecodeHeaderStateError::MissingFrameSize)?;
         if s.width == 0 || s.height == 0 { return Err(DecodeHeaderStateError::ZeroFrameSize.into()); }
-        if core.tile_info.is_none() || core.quantization_params.is_none() || core.bridge_film_grain.is_none() {
+        if core.tile_info.is_none() || core.quantization_params.is_none() || core.film_grain.is_none() {
             return Err(DecodeHeaderStateError::IncompleteInterFrameTools.into());
         }
         let inter = core.inter.as_ref().ok_or(DecodeHeaderStateError::MissingInterControlRegion)?;

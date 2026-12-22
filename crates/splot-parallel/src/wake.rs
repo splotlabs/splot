@@ -302,12 +302,16 @@ impl IdleWake {
         ((count - st.in_transit).min(st.parked), st.in_transit)
     }
 
-    /// Unparks up to `count` parked workers directly after jobs have already been pre-claimed for them.
+    /// Signals `count` jobs that were just pre-claimed and queued, and unparks up to that many parked workers.
+    ///
+    /// The bump must follow the queueing: a worker that scanned before it and is about to park
+    /// then sees either the new epoch or itself counted as parked here.
     pub(crate) fn unpark_direct(&self, count: usize) {
         if count == 0 {
             return;
         }
-        let (parked, _, _) = unpack_counts(self.counts_mirror.0.load(Ordering::Acquire));
+        self.work_epoch.0.fetch_add(1, Ordering::SeqCst);
+        let (parked, _, _) = unpack_counts(self.counts_mirror.0.load(Ordering::SeqCst));
         if parked == 0 {
             return;
         }

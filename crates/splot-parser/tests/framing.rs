@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Framing through the public API, as an external crate uses it.
-#![expect(clippy::unwrap_used, clippy::panic)]
+#![expect(clippy::unwrap_used, clippy::panic, reason = "fails the test")]
 
 use proptest::prelude::*;
 use splot_parser::splot_core::error::Error;

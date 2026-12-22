@@ -17,7 +17,7 @@ pub(crate) struct ExplainArgs {
     #[arg(value_name = "RULE_ID")]
     rule_id: Option<String>,
     /// List every known rule id instead of describing one.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "rule_id")]
     list: bool,
     /// Emit the output as JSON.
     #[arg(long)]

@@ -257,7 +257,10 @@ fn walsh_hadamard_4x4<S: Simd>(simd: S, dequant: &[i32], residual: &mut [i32]) {
     }
 }
 
-#[expect(clippy::many_single_char_names)]
+#[expect(
+    clippy::many_single_char_names,
+    reason = "the variables of AV2 § 7.15.2.2"
+)]
 #[inline]
 fn walsh_hadamard_lanes<S: Simd>(simd: S, src: [i32x4<S>; 4], shift: u32) -> [i32x4<S>; 4] {
     let bound = 1 << 17;

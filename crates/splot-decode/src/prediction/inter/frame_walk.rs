@@ -88,7 +88,7 @@ inter_structs! {
 }
 
 /// Outcome of one scheduled tile parse step.
-#[expect(clippy::large_enum_variant)]
+#[expect(clippy::large_enum_variant, reason = "callers take it apart at once")]
 pub enum TileParseOutcome {
     Paused,
     TileDone,
@@ -150,7 +150,6 @@ impl FrameDecodeGeometry {
 }
 
 inter_fns! {
-    #[expect(clippy::too_many_arguments)]
     pub(super) fn derive_inter_walk_prologue['payload](
         candidate: &DecodePlannedObu, bytes: SourceBytes<'payload>, core: &FrameHeaderCore,
         sequence: &SequenceHeader, options: &DecodeOptions, reference: &ReferenceMetadata,
@@ -182,9 +181,7 @@ inter_fns! {
         let tile_plan = crate::pipeline::derive_tile_plan_with(candidate, bytes, sequence, core, options, kind, Some(&initial_cdfs), payload_scratch)?;
         let tile_size = tile_plan.work_units().iter().map(DecodeTileWorkUnit::tile_size).fold(0, u64::max);
         ensure_runtime_limits(options.limits(), frame_width, frame_height, tile_size, bit_depth, sequence.general.chroma_format_idc)?;
-        let quantization = core.quantization_params.as_ref().ok_or_else(|| {
-            unsupported_at("inter_missing_base_q", offset, "minimal inter residual decode requires a parsed base_q_idx", SPEC_HEADER)
-        })?;
+        let quantization = core.quantization_params.as_ref().ok_or(DecodeHeaderStateError::IncompleteInterFrame)?;
         let quantizer_deltas = required_inter_quantizer_deltas(sequence, quantization)?;
         let setup = FilterSinkSetup {
             luma_width: frame_width as usize, luma_height: frame_height as usize, bit_depth,
@@ -238,7 +235,6 @@ inter_fns! {
 }
 
 inter_fns! {
-    #[expect(clippy::too_many_arguments)]
     fn start_inter_frame_walk(
         mut records: FrameFilterRecords, candidate: DecodePlannedObu, core: Arc<FrameHeaderCore>,
         sequence: Arc<SequenceHeader>, options: &DecodeOptions, reference: &ReferenceMetadata,

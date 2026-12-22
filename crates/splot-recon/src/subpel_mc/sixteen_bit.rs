@@ -123,7 +123,6 @@ fn compound_cell(
     });
 }
 
-#[expect(clippy::too_many_arguments)]
 pub(super) fn compound_windows(
     backend: SimdBackend,
     kernels: KernelSelection,

@@ -64,7 +64,6 @@ impl LoopRestorationPlaneBounds {
     }
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(crate) fn row_slice<'a, T>(
     rows: &'a [&'a [T]],

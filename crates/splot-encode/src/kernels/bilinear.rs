@@ -406,7 +406,7 @@ pub(crate) fn fast_bilinear_sad(
 }
 
 #[inline]
-#[expect(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "two planes, a size and a phase")]
 fn fast_bilinear_sad_simd<S: Simd>(
     simd: S,
     src: &[u16],

@@ -85,7 +85,6 @@ impl GeneralIntraReconCommand {
         #[cfg(feature = "block-evidence")] pub(crate) const fn segment_id(&self) -> u8 => self.segment_id;
         #[cfg(feature = "block-evidence")] pub(crate) const fn qindex(&self) -> u32 => self.qindex;
 
-        #[expect(clippy::too_many_arguments)]
         pub(crate) fn reconstruct[T: ReconSample](&self, be: splot_core::simd::SimdBackend, arena: &ResidualPlaneArena, coeffs_arena: &[i32], scratch: &mut GeneralIntraReconScratch<T>, ws: &mut CurrentFrameWorkspace<T>, block_decoded: &mut tp::TileBlockDecodedState, tile_offset: ByteOffset) -> Result<()> => {
             if !scratch.residual.quantizer.is_frame_bound() { scratch.residual.quantizer.refresh_unbound(); }
             scratch.residual.quantizer.set_segment(usize::from(self.segment_id));

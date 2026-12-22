@@ -10,30 +10,26 @@ use splot_recon::{BitDepth, CurrentFrameWorkspace, QmFrameLevels, ReconSample};
 use crate::bitstream::tile_payload::{DecodeTileWorkUnit, FrameQmScope, FrameQuantizerDeltasScope};
 use crate::pipeline::frame_engine::finish::{FilterSinkSetup, FrameWalk};
 use crate::pipeline::{
-    TileFactsKind, deblock_quant_deltas, derive_tile_plan_with, ensure_runtime_limits,
-    unsupported_at,
+    TileFactsKind, deblock_quant_deltas, derive_tile_plan_with, ensure_runtime_limits, invariant,
 };
 use crate::prediction::inter::{
     FrameDecodeGeometry, FrameProductWriters, InterBlockDecodeOutput, InterBlockFacts,
-    InterDecodeScratch, decode_inter_blocks, effective_quantizer_deltas,
+    InterDecodeScratch, InterReferenceState, decode_inter_blocks, effective_quantizer_deltas,
 };
-use crate::{DecodeOptions, DecodePlannedObu, Result};
+use crate::{DecodeHeaderStateError, DecodeOptions, DecodePlannedObu, Result};
 
 def_fns! {
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn walk_intra_frame[T: ReconSample](be: splot_core::simd::SimdBackend, scratch: &mut InterDecodeScratch<T>, cand: &DecodePlannedObu, bytes: crate::bitstream::byte_stream::SourceBytes<'_>, core: std::sync::Arc<FrameHeaderCore>, seq: &SequenceHeader, options: &DecodeOptions, bd: BitDepth, products: &mut FrameProductWriters) -> Result<FrameWalk<T>> => {
-        let off = cand.offset();
-        let err = |reason, msg| unsupported_at(reason, off, msg);
-        let sz = core.frame_size.ok_or_else(|| err("frame_engine_intra_missing_frame_size", "intra frame decode requires a parsed frame size"))?;
+        let sz = core.frame_size.ok_or(DecodeHeaderStateError::MissingFrameSize)?;
         let geometry = FrameDecodeGeometry::new(&core, seq, bd, true)?;
-        let quant = core.quantization_params.ok_or_else(|| err("frame_engine_intra_missing_base_q", "intra frame decode requires a parsed base_q_idx"))?;
-        let qdeltas = effective_quantizer_deltas(seq, &quant).ok_or_else(|| err("frame_engine_intra_missing_sequence_quant", "intra frame decode requires parsed sequence quantizer offsets"))?;
+        let quant = core.quantization_params.ok_or_else(|| invariant("a complete intra frame header has no quantizer"))?;
+        let qdeltas = effective_quantizer_deltas(seq, &quant).ok_or(DecodeHeaderStateError::MissingSequenceTransformQuantEntropy)?;
         let plan = derive_tile_plan_with(cand, bytes, seq, &core, options, TileFactsKind::Intra, None, &mut scratch.payload)?;
-        let tile_size = plan.work_units().iter().map(DecodeTileWorkUnit::tile_size).max().ok_or_else(|| err("frame_engine_intra_tile_work_units", "intra frame decode requires at least one tile work unit"))?;
+        let tile_size = plan.work_units().iter().map(DecodeTileWorkUnit::tile_size).max().ok_or_else(|| invariant("an intra frame has no tile work unit"))?;
         ensure_runtime_limits(options.limits(), sz.width, sz.height, tile_size, bd, seq.general.chroma_format_idc)?;
         let mut recycled = scratch.pooled_planes();
         let ws = CurrentFrameWorkspace::<T>::new_recycled_for_frame(geometry.info(), scratch.kernels(), &mut recycled, core.refresh_frame_flags != Some(0))?; // § 7.11 writes every coded sample before any read
-        let reference = super::super::empty_key_reference::<T>(off)?;
+        let reference = InterReferenceState::<T>::empty()?;
         let _qd_scope = FrameQuantizerDeltasScope::install(qdeltas);
         let _qm_scope = FrameQmScope::install(build_frame_qm_levels(&core));
         let facts = InterBlockFacts {

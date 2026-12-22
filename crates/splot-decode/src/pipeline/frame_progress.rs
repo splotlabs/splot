@@ -15,12 +15,12 @@ use core::sync::atomic::{AtomicUsize, Ordering, fence};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
-use splot_parallel::{CompletionCell, WatermarkCell};
+use splot_parallel::{AbortOnUnwind, CompletionCell, WatermarkCell};
 use splot_recon::{CurrentFrameWorkspace, DecodedFrameInfo, PlaneId, PlaneSize, ReconSample};
 
 use super::inflight::{FrameSlotWriter, RefFrameSlot};
 use crate::error::{DecodeError, Result};
-use crate::pipeline::unsupported;
+use crate::pipeline::invariant;
 use crate::support::decode_buffers::DecodeBuffers;
 
 const UNCLAIMED: usize = usize::MAX;
@@ -83,15 +83,6 @@ gen_structs! {
 unsafe impl<T: ReconSample> Send for PlaneStorage<T> {} // SAFETY: FrameProgress synchronizes disjoint stripe and published slice access.
 unsafe impl<T: ReconSample> Sync for PlaneStorage<T> {} // SAFETY: FrameProgress synchronizes disjoint stripe and published slice access.
 unsafe impl<T: Send> Send for DirectPlaneRegion<T> {} // SAFETY: FrameProgress synchronizes disjoint stripe and published slice access.
-
-struct AbortOnUnwind;
-impl Drop for AbortOnUnwind {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            std::process::abort();
-        }
-    }
-}
 
 impl<T: ReconSample> Drop for DirectPlaneTarget<T> {
     fn drop(&mut self) {
@@ -657,9 +648,9 @@ def_fns! {
         prefix_rows(layout)
     };
     #[inline] fn taken_workspace() -> DecodeError =>
-        unsupported("decoded_frame_progress_taken", None, "internal invariant violation: a pending frame's filtered workspace was read after the freeze took it");
+        invariant("a pending frame's filtered workspace was read after the freeze took it");
     #[inline] fn live_direct_lease() -> DecodeError =>
-        unsupported("decoded_frame_progress_live_direct_lease", None, "internal invariant violation: a pending frame froze while a filter stripe still owned its direct destination");
+        invariant("a pending frame froze while a filter stripe still owned its direct destination");
 }
 
 #[cfg(test)]

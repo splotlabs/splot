@@ -3,7 +3,7 @@
 
 //! End-to-end `splot decode` Y4M output tests.
 
-#![expect(clippy::expect_used)]
+#![expect(clippy::expect_used, reason = "fails the test")]
 
 mod common;
 use common::{

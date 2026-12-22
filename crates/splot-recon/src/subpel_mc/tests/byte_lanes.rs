@@ -533,7 +533,7 @@ fn check_byte_lanes() {
 }
 
 fn check_byte_lanes_with(kernels: crate::wide_kernels::KernelSelection) {
-    let (be, stride, rows) = (crate::test_backend(), 72usize, 44usize);
+    let (be, stride, rows) = (crate::test_backend(), 152usize, 44usize);
     let texs = [0, 1, 2, 3].map(|kind| pat_u8(stride * rows, stride, kind));
     let shapes = [
         (4, 2),
@@ -545,6 +545,9 @@ fn check_byte_lanes_with(kernels: crate::wide_kernels::KernelSelection) {
         (20, 8),
         (32, 8),
         (48, 6),
+        (64, 4),
+        (80, 3),
+        (128, 2),
     ];
     let phases = [[0, 0], [8, 8], [1, 15], [13, 4], [5, 0], [0, 11]];
     for source in &texs {

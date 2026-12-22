@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-#![allow(dead_code)]
-#![expect(clippy::unwrap_used)]
+#![allow(dead_code, reason = "each test crate uses a part of these helpers")]
+#![expect(clippy::unwrap_used, reason = "fails the test")]
 
 mod sha256;
 
@@ -121,6 +121,7 @@ items! {
     pub(crate) fn assert_unsup(err: &DecodeError, reason: &str) {
         assert!(matches!(err, DecodeError::UnsupportedFeature { unsupported: u } if u.reason() == reason), "{err:?}");
     }
+    pub(crate) fn assert_rule(err: DecodeError, rule: &str) { assert_eq!(malformed_issue(err).rule_id(), Some(rule)); }
     pub(crate) fn assert_mal_sec(err: DecodeError, sec: &str) { assert_eq!(malformed_issue(err).spec_section(), Some(sec)); }
     pub(crate) fn drain_err(dec: &mut Decoder) -> Option<DecodeError> {
         dec.drain();

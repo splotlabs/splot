@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Stream configuration and random access evidence, as an external crate uses them.
-#![expect(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "fails the test")]
 
 mod common;
 
@@ -248,6 +248,18 @@ fn random_access_distinguishes_missing_external_and_unreadable_headers() {
         (&malformed.missing[..], malformed.is_sufficient()),
         (&[][..], None)
     );
+}
+
+#[test]
+fn an_out_of_range_multi_frame_header_id_is_not_a_missing_object() {
+    let mut unit = units("syn-2seq-crop-intra-64x64.obu")[1].clone();
+    let first = ObuType::ClosedLoopKey.raw() << 2;
+    for id in 255..511u32 {
+        let first_tile_group_and_uvlc = (1 << 31) | ((id + 1) << 14);
+        unit.push([&[5, first][..], &first_tile_group_and_uvlc.to_be_bytes()].concat());
+    }
+    let access = &observe(&mut Parser::new(), &unit).0[0];
+    assert_eq!((&access.missing[..], access.complete), (&[][..], false));
 }
 
 #[test]

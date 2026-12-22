@@ -129,6 +129,7 @@ error_enums! {
         #[error("invalid ns(n) at byte {offset}.{bit_offset}: {kind}")] InvalidNs { offset: ByteOffset, bit_offset: BitOffset, kind: NsErrorKind },
         #[error("invalid rg(n) at byte {offset}.{bit_offset}: {kind}")] InvalidRg { offset: ByteOffset, bit_offset: BitOffset, kind: RgErrorKind },
         #[error("invalid quantizer matrix at byte {offset}.{bit_offset}: quant_delta {quant_delta} must be in -128..=127")] InvalidQuantizerMatrix { offset: ByteOffset, bit_offset: BitOffset, quant_delta: i32 },
+        #[error("invalid qm_index at byte {offset}.{bit_offset}: {qm_index} must be less than or equal to pic_qm_num_minus_1 ({pic_qm_num_minus_1})")] InvalidQmIndex { offset: ByteOffset, bit_offset: BitOffset, qm_index: u8, pic_qm_num_minus_1: u8 },
         #[error("invalid OBU header at byte {offset}: start offset overflows usize")] InvalidObuHeader { offset: ByteOffset },
         #[error("invalid trailing_bits() at byte {offset}.{bit_offset}: {kind}")] InvalidTrailingBits { offset: ByteOffset, bit_offset: BitOffset, kind: TrailingBitsErrorKind },
         #[error("invalid byte_alignment() at byte {offset}.{bit_offset}: {kind}")] InvalidByteAlignment { offset: ByteOffset, bit_offset: BitOffset, kind: ByteAlignmentErrorKind },
@@ -159,8 +160,8 @@ impl Error {
         }
         match_offsets!(
             pair: [
-                InvalidUvlc, InvalidNs, InvalidRg, InvalidQuantizerMatrix, InvalidTrailingBits,
-                InvalidByteAlignment, InvalidSequenceHeader, InvalidTileParams, InvalidGlobalMotion,
+                InvalidUvlc, InvalidNs, InvalidRg, InvalidQuantizerMatrix, InvalidQmIndex,
+                InvalidTrailingBits, InvalidByteAlignment, InvalidSequenceHeader, InvalidTileParams, InvalidGlobalMotion,
                 InvalidObuExtension, InvalidLayerConfigRecord, InvalidAtlasSegment, InvalidPadding,
                 InvalidMetadata, InvalidSymbolCdf, InvalidSymbolDecoderState
             ],

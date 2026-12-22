@@ -3,7 +3,7 @@
 
 //! Golden default and header-only text output (CONF-CLI-SNAPSHOT-COVERAGE).
 
-#![expect(clippy::expect_used)]
+#![expect(clippy::expect_used, reason = "fails the test")]
 
 mod common;
 

@@ -179,10 +179,7 @@ fn bridge_frame_in_place_and_overwrite_round_trip_with_exact_bits() {
             .unwrap()
             .uniform_spacing
     );
-    assert_eq!(
-        header.core.bridge_film_grain.map(|fg| fg.apply_grain),
-        Some(false)
-    );
+    assert_eq!(header.core.film_grain.map(|fg| fg.apply_grain), Some(false));
     let inter = header.core.inter.as_ref().unwrap();
     assert_eq!(inter.bridge_frame_overwrite_flag, Some(false));
     assert_eq!(inter.num_total_refs, Some(1));

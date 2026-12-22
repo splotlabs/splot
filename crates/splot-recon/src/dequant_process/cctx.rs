@@ -184,7 +184,6 @@ fn cctx_dequant16_v4(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 pub(crate) fn dequant_cctx_pair_v4(
     [u_params, v_params]: [&DequantBlockParams; 2],

@@ -76,9 +76,13 @@ pub(crate) fn annex_b_obu(header: u8, payload: &[u8]) -> Vec<u8> {
 }
 pub(crate) fn annex_b_obu_with_header(header: &[u8], payload: &[u8]) -> Vec<u8> {
     let size = payload.len() + header.len();
-    assert!(u8::try_from(size).is_ok());
-    let mut data = Vec::with_capacity(size + 1);
-    data.push(size as u8);
+    assert!(size < 1 << 14);
+    let mut data = Vec::with_capacity(size + 2);
+    if size < 1 << 7 {
+        data.push(size as u8);
+    } else {
+        data.extend([size as u8 | 0x80, (size >> 7) as u8]);
+    }
     data.extend_from_slice(header);
     data.extend_from_slice(payload);
     data

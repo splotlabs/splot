@@ -4,7 +4,7 @@
 //! End-to-end encoder oracle: `splot encode` codes a 4:2:0, 4:2:2 or 4:4:4
 
 #![cfg(not(coverage))]
-#![expect(clippy::unwrap_used, clippy::expect_used)]
+#![expect(clippy::unwrap_used, clippy::expect_used, reason = "fails the test")]
 
 mod common;
 use common::{Tmp, run_flags, run_flags_ok, splot_ok};

@@ -9,8 +9,9 @@ use anyhow::{Context as _, Result};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::util::{enforce_budget as check_budget, load_toml, run_checked, tool_available};
+use crate::util::{enforce_budget as check_budget, load_toml, require_tools, run_checked};
 
+pub(crate) const DUPEHOUND: (&str, &str) = ("dupehound", "`cargo install dupehound`");
 const BUDGET_PATH: &str = "tools/dupehound/budget.toml";
 
 #[derive(Deserialize)]
@@ -20,12 +21,7 @@ struct Budget {
 }
 
 pub(crate) fn check_duplication(root: &Path) -> Result<()> {
-    if !tool_available("dupehound") {
-        eprintln!(
-            "ci: `dupehound` not installed; skipping `dupehound scan`.\n     install: `cargo install dupehound`"
-        );
-        return Ok(());
-    }
+    require_tools(&[DUPEHOUND])?;
     let budget: Budget = load_toml(&root.join(BUDGET_PATH))?;
     for (excl, unit, key, ceiling) in [
         (
@@ -67,9 +63,16 @@ fn scan_deletable_lines(root: &Path, exclude_tests: bool) -> Result<u64> {
     let out = run_checked("dupehound", None, &[], &args)?;
     let v: Value =
         serde_json::from_slice(&out.stdout).with_context(|| format!("parse JSON from `{disp}`"))?;
-    v["score"]["deletable_lines"]
-        .as_u64()
-        .context("missing score.deletable_lines")
+    let count = |table: &str, key: &str| {
+        v[table][key]
+            .as_u64()
+            .with_context(|| format!("missing {table}.{key}"))
+    };
+    eprintln!(
+        "check-duplication: compared {} functions; those in macro calls are not seen",
+        count("stats", "functions")?
+    );
+    count("score", "deletable_lines")
 }
 
 fn enforce_kind(unit: &str, key: &str, actual: u64, ceiling: u64) -> Result<String> {

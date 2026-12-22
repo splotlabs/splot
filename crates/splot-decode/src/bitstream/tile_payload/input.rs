@@ -116,7 +116,6 @@ impl TileFactsKind {
 impl EnvelopeField {
     crate_getters! {
         const fn name(self) -> &'static str => match self { Self::PayloadSource => "payload_source", Self::Offset => "offset", Self::Size => "size", Self::Header => "header", Self::PayloadLen => "payload_len", Self::Payload => "payload", Self::IvfFrame => "ivf_frame" };
-        pub(crate) const fn reason(self) -> &'static str => match self { Self::PayloadSource => "payload_source_mismatch", Self::Offset => "candidate_offset_mismatch", Self::Size => "candidate_size_mismatch", Self::Header => "candidate_header_mismatch", Self::PayloadLen => "candidate_payload_len_mismatch", Self::Payload => "candidate_payload_mismatch", Self::IvfFrame => "ivf_frame_mismatch" };
     }
 }
 
@@ -196,7 +195,6 @@ impl<'a> FrameCandidateTileFacts<'a> {
     }
 
     #[cfg(test)]
-    #[expect(clippy::too_many_arguments)]
     pub(crate) const fn new_for_test(
         obu_type: ObuType,
         frame_is_intra: bool,
