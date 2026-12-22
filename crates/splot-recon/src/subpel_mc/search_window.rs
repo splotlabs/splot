@@ -303,35 +303,48 @@ pub fn refinemv_area_sad_with<T: ReconSample>(
     if let Some(neon) = backend.neon_token() {
         return Some(neon::area_sad(neon, planes, strides, size));
     }
-    Some(
-        splot_core::with_simd!(backend, simd => generic::area_sad(simd, planes, [0; 2], strides, size)),
-    )
+    Some(splot_core::with_simd!(backend, simd => generic::area_sad(simd, planes, strides, size)))
 }
 
+/// A neighbour and its reflection start at offsets summing to twice the centre offset.
 #[expect(clippy::inline_always, reason = "per refine-MV unit search")]
 #[inline(always)]
-fn best_offset(
-    center: impl FnOnce() -> u32,
-    neighbours: impl FnOnce() -> [u32; 24],
-    threshold: u32,
-    allow_center: bool,
+fn best_offset<const STRIDE: usize>(
+    centre: Option<u32>,
+    sad: impl Fn([usize; 2]) -> u32,
+    h: usize,
 ) -> (i32, i32) {
-    let mut best = (0, 0);
-    let mut best_sad = u32::MAX;
-    if allow_center {
-        let center = center();
-        best_sad = center - (center >> 3);
-        if best_sad < threshold {
-            return best;
+    let mut best = REFINEMV_NEIGHBORS.len();
+    let mut best_sad = centre.map_or(u32::MAX, |value| value - (value >> 3));
+    if best_sad < (2 * (STRIDE - 4) * h) as u32 {
+        return (0, 0);
+    }
+    let starts = const {
+        assert!(4 * STRIDE + 4 <= u8::MAX as usize);
+        let mut starts = [0u8; REFINEMV_NEIGHBORS.len()];
+        let mut k = 0;
+        while k < starts.len() {
+            let (dy, dx) = REFINEMV_NEIGHBORS[k];
+            starts[k] = ((2 + dy) as usize * STRIDE + (2 + dx) as usize) as u8;
+            k += 1;
+        }
+        starts
+    };
+    for (i, &at) in starts.iter().enumerate() {
+        let a = usize::from(at);
+        let cost = sad([a, 4 * STRIDE + 4 - a]);
+        if cost == 0 {
+            best = i;
+            break;
+        }
+        if cost < best_sad {
+            best_sad = cost;
+            best = i;
         }
     }
-    for ((dy, dx), sad) in REFINEMV_NEIGHBORS.into_iter().zip(neighbours()) {
-        if sad < best_sad {
-            best_sad = sad;
-            best = (dx, dy);
-        }
-    }
-    best
+    REFINEMV_NEIGHBORS
+        .get(best)
+        .map_or((0, 0), |&(dy, dx)| (dx, dy))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -341,7 +354,7 @@ pub(super) mod avx2 {
 
     use crate::subpel_mc::refinemv_window::lanes_at;
 
-    pub(in crate::subpel_mc) const fn pairs(first: usize, base: usize, m: usize) -> [u8; 32] {
+    const fn pairs(first: usize, base: usize, m: usize) -> [u8; 32] {
         let mut out = [0u8; 32];
         let mut lane = 0;
         while lane < 16 {
@@ -356,7 +369,7 @@ pub(super) mod avx2 {
         out
     }
 
-    const PAIRS_16: [u8; 32] = pairs(0, 0, 15);
+    pub(in crate::subpel_mc) const PAIRS_16: [u8; 32] = pairs(0, 0, 15);
     const PAIRS_24_LOW: [u8; 32] = pairs(0, 0, 23);
     const PAIRS_24_HIGH: [u8; 32] = pairs(16, 15, 23);
 
@@ -372,7 +385,7 @@ pub(super) mod avx2 {
 
     const MASK_20: [u8; 32] = row_mask(20);
 
-    const SHIFTS: [[u8; 32]; 5] = {
+    pub(in crate::subpel_mc) const SHIFTS: [[u8; 32]; 5] = {
         let mut out = [[0x80; 32]; 5];
         let mut s = 0;
         while s < 5 {
@@ -731,15 +744,10 @@ pub(super) mod avx2 {
             return (0, 0);
         };
         let mask: __m256i = u8x32::load_array(t, MASK_20).into();
-        let sad = |dy: i32, dx: i32| {
-            let start = |dy: i32, dx: i32| ((2 + dy) * STRIDE as i32 + 2 + dx) as usize;
+        let sad = |[a, b]: [usize; 2]| {
             let (Some(left), Some(right)) = (
-                first
-                    .get(start(dy, dx)..)
-                    .and_then(<[u8]>::first_chunk::<SPAN>),
-                second
-                    .get(start(-dy, -dx)..)
-                    .and_then(<[u8]>::first_chunk::<SPAN>),
+                first.get(a..).and_then(<[u8]>::first_chunk::<SPAN>),
+                second.get(b..).and_then(<[u8]>::first_chunk::<SPAN>),
             ) else {
                 return u32::MAX;
             };
@@ -755,12 +763,7 @@ pub(super) mod avx2 {
             }
             _mm_cvtsi128_si64(fold(sum)) as u32
         };
-        super::best_offset(
-            || sad(0, 0),
-            || super::REFINEMV_NEIGHBORS.map(|(dy, dx)| sad(dy, dx)),
-            (2 * (STRIDE - 4) * SAD_H) as u32,
-            allow_center,
-        )
+        super::best_offset::<STRIDE>(allow_center.then(|| sad([2 * STRIDE + 2; 2])), sad, SAD_H)
     }
 }
 
@@ -902,29 +905,47 @@ pub(super) mod generic {
         });
     }
 
-    #[inline(never)]
+    #[inline]
     pub(in crate::subpel_mc) fn search<S: Simd>(
         simd: S,
-        [first, second]: [&[u8]; 2],
-        [stride, sad_h]: [usize; 2],
+        windows: [&[u8]; 2],
+        geometry: [usize; 2],
         allow_center: bool,
     ) -> (i32, i32) {
-        let sad = |dy: i32, dx: i32| {
-            let start = |dy: i32, dx: i32| ((2 + dy) * stride as i32 + 2 + dx) as usize;
-            area_sad(
-                simd,
-                [first, second],
-                [start(dy, dx), start(-dy, -dx)],
-                [stride; 2],
-                [stride - 4, sad_h],
-            )
+        match geometry {
+            [16, 12] => scan::<_, 16, 12>(simd, windows, allow_center),
+            [16, _] => scan::<_, 16, 20>(simd, windows, allow_center),
+            [_, 12] => scan::<_, 24, 12>(simd, windows, allow_center),
+            _ => scan::<_, 24, 20>(simd, windows, allow_center),
+        }
+    }
+
+    #[expect(
+        clippy::inline_always,
+        reason = "fold the fixed SAD span into the search loop"
+    )]
+    #[inline(always)]
+    fn scan<S: Simd, const W: usize, const H: usize>(
+        simd: S,
+        [first, second]: [&[u8]; 2],
+        allow_center: bool,
+    ) -> (i32, i32) {
+        if first.len() < W * (H + 4) || second.len() < W * (H + 4) {
+            return (0, 0);
+        }
+        let span = (H - 2) * W + if W == 16 { 16 } else { 20 };
+        let sad = {
+            #[inline(always)]
+            |[a, b]: [usize; 2]| {
+                area_sad(
+                    simd,
+                    [&first[a..a + span], &second[b..b + span]],
+                    [W; 2],
+                    [W - 4, H],
+                )
+            }
         };
-        super::best_offset(
-            || sad(0, 0),
-            || super::REFINEMV_NEIGHBORS.map(|(dy, dx)| sad(dy, dx)),
-            (2 * (stride - 4) * sad_h) as u32,
-            allow_center,
-        )
+        super::best_offset::<W>(allow_center.then(|| sad([2 * W + 2; 2])), sad, H)
     }
 
     #[expect(clippy::inline_always, reason = "per refine-MV unit search")]
@@ -955,7 +976,7 @@ pub(super) mod generic {
     fn sad_u16<S: Simd, const STRIDE: usize, const SAD_H: usize, const AREA: usize>(
         simd: S,
         [first, second]: [&[u16; AREA]; 2],
-        (dy, dx): (i32, i32),
+        [a, b]: [usize; 2],
     ) -> u32 {
         let span = const {
             assert!(
@@ -968,8 +989,6 @@ pub(super) mod generic {
             span
         };
         let high = u16x8::load_array(simd, [0, 0, 0, 0, u16::MAX, u16::MAX, u16::MAX, u16::MAX]);
-        let start = |dy: i32, dx: i32| ((2 + dy) * STRIDE as i32 + 2 + dx) as usize;
-        let (a, b) = (start(dy, dx), start(-dy, -dx));
         let (a, b) = (&first[a..a + span], &second[b..b + span]);
         let mut head = u16x16::splat(simd, 0);
         let mut tail = u16x8::splat(simd, 0);
@@ -1017,22 +1036,11 @@ pub(super) mod generic {
         else {
             return (0, 0);
         };
-        let sad = {
+        super::best_offset::<STRIDE>(
+            centre,
             #[inline(always)]
-            |offset| sad_u16::<S, STRIDE, SAD_H, AREA>(simd, [first, second], offset) >> shift
-        };
-        super::best_offset(
-            #[inline(always)]
-            || centre.unwrap_or_default(),
-            #[inline(always)]
-            || {
-                splot_core::simd::lanes_from_fn(
-                    #[inline(always)]
-                    |k| sad(super::REFINEMV_NEIGHBORS[k]),
-                )
-            },
-            (2 * (STRIDE - 4) * SAD_H) as u32,
-            centre.is_some(),
+            |start| sad_u16::<S, STRIDE, SAD_H, AREA>(simd, [first, second], start) >> shift,
+            SAD_H,
         )
     }
 
@@ -1062,7 +1070,7 @@ pub(super) mod generic {
         Some(sad_u16::<S, STRIDE, SAD_H, AREA>(
             simd,
             [first.first_chunk::<AREA>()?, second.first_chunk::<AREA>()?],
-            (0, 0),
+            [2 * STRIDE + 2; 2],
         ))
     }
 
@@ -1105,7 +1113,6 @@ pub(super) mod generic {
     pub(in crate::subpel_mc) fn area_sad<S: Simd>(
         simd: S,
         planes: [&[u8]; 2],
-        starts: [usize; 2],
         strides: [usize; 2],
         [w, h]: [usize; 2],
     ) -> u32 {
@@ -1114,9 +1121,8 @@ pub(super) mod generic {
             u8x16::load_array(simd, super::MASK_HIGH4_16),
             u8x16::splat(simd, u8::MAX),
         );
-        let samples = |row: usize, at: usize| {
-            [0, 1].map(|k| load(simd, planes[k], starts[k] + row * strides[k] + at))
-        };
+        let samples =
+            |row: usize, at: usize| [0, 1].map(|k| load(simd, planes[k], row * strides[k] + at));
         #[cfg(target_arch = "x86_64")]
         if let fearless_simd::Level::Sse2(t) = simd.level() {
             let mut sum = u64x2::splat(simd, 0);
@@ -1334,12 +1340,7 @@ pub(super) mod neon {
             return (0, 0);
         };
         let low = vreinterpretq_u16_u8(u8x16::load_array(t, super::MASK_12_16).into());
-        let sad = |dy: i32, dx: i32| -> u32 {
-            let start = |dy: i32, dx: i32| ((2 + dy) * STRIDE as i32 + 2 + dx) as usize;
-            let (a, b) = (start(dy, dx), start(-dy, -dx));
-            if STRIDE == 16 && (a > 4 * STRIDE + 4 || b > 4 * STRIDE + 4) {
-                return u32::MAX;
-            }
+        let sad = |[a, b]: [usize; 2]| -> u32 {
             let diff = |at: usize| {
                 vabdq_u8(
                     load(t, first, a + at).into(),
@@ -1360,11 +1361,6 @@ pub(super) mod neon {
                 vaddq_u16(sum, vbicq_u16(tail, low))
             })
         };
-        super::best_offset(
-            || sad(0, 0),
-            || super::REFINEMV_NEIGHBORS.map(|(dy, dx)| sad(dy, dx)),
-            (2 * (STRIDE - 4) * SAD_H) as u32,
-            allow_center,
-        )
+        super::best_offset::<STRIDE>(allow_center.then(|| sad([2 * STRIDE + 2; 2])), sad, SAD_H)
     }
 }
