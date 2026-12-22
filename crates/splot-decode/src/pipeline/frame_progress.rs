@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicUsize, Ordering, fence};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
-use splot_parallel::{CompletionCell, WatermarkCell};
+use splot_parallel::{AbortOnUnwind, CompletionCell, WatermarkCell};
 use splot_recon::{CurrentFrameWorkspace, DecodedFrameInfo, PlaneId, PlaneSize, ReconSample};
 
 use super::inflight::{FrameSlotWriter, RefFrameSlot};
@@ -83,15 +83,6 @@ gen_structs! {
 unsafe impl<T: ReconSample> Send for PlaneStorage<T> {} // SAFETY: FrameProgress synchronizes disjoint stripe and published slice access.
 unsafe impl<T: ReconSample> Sync for PlaneStorage<T> {} // SAFETY: FrameProgress synchronizes disjoint stripe and published slice access.
 unsafe impl<T: Send> Send for DirectPlaneRegion<T> {} // SAFETY: FrameProgress synchronizes disjoint stripe and published slice access.
-
-struct AbortOnUnwind;
-impl Drop for AbortOnUnwind {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            std::process::abort();
-        }
-    }
-}
 
 impl<T: ReconSample> Drop for DirectPlaneTarget<T> {
     fn drop(&mut self) {
