@@ -244,7 +244,10 @@ jobs:
       - *checkout
       - uses: $/.github/actions/setup-rust
 
+      # Level 3 doubles the build time. The sample decodes check a level 3 build.
       - run: cargo test -p splot-decode --profile ci-release --lib --locked
+        env:
+          CARGO_PROFILE_CI_RELEASE_OPT_LEVEL: 2
 
   # One optimized CLI for the sample decodes and the encoder clips.
   build-cli:
@@ -472,7 +475,12 @@ jobs:
         env:
           RUSTFLAGS: -C target-cpu=x86-64-v3
           CARGO_BUILD_FINGERPRINT: content
-        run: cargo +nightly fuzz build -Z checksum-freshness --no-default-features --features "$FEATURES" --codegen-units 16 --disable-branch-folding=false --target x86_64-unknown-linux-gnu
+        run: |
+          # The encoder targets do not decode.
+          if [[ "$FEATURES" == encode ]]; then
+            echo 'profile.release.package.splot-decode.opt-level = 0' >> "$HOME/.cargo/config.toml"
+          fi
+          cargo +nightly fuzz build -Z checksum-freshness --no-default-features --features "$FEATURES" --codegen-units 16 --disable-branch-folding=false --target x86_64-unknown-linux-gnu
 
       - name: Collect the instrumented binaries
         working-directory: fuzz/target/x86_64-unknown-linux-gnu/release
