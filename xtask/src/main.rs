@@ -86,6 +86,7 @@ struct Cli {
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 enum CiGroup {
     Checks,
+    Evidence,
     Tests,
 }
 
@@ -258,10 +259,14 @@ fn main() -> Result<()> {
 }
 
 fn run_ci(fast: bool, only: Option<CiGroup>, exclude_tests: &[String]) -> Result<()> {
-    if only != Some(CiGroup::Tests) {
-        run_checks(fast, exclude_tests)?;
+    let runs = |group| only.is_none_or(|only| only == group);
+    if runs(CiGroup::Checks) {
+        run_checks(fast)?;
     }
-    if !fast && only != Some(CiGroup::Checks) {
+    if !fast && runs(CiGroup::Evidence) && !exclude_tests.iter().any(|p| p == "splot-decode") {
+        run_block_evidence()?;
+    }
+    if !fast && runs(CiGroup::Tests) {
         let ex: Vec<_> = exclude_tests
             .iter()
             .flat_map(|p| ["--exclude", p.as_str()])
@@ -280,7 +285,17 @@ fn run_ci(fast: bool, only: Option<CiGroup>, exclude_tests: &[String]) -> Result
     Ok(())
 }
 
-fn run_checks(fast: bool, exclude_tests: &[String]) -> Result<()> {
+fn run_block_evidence() -> Result<()> {
+    let args = "test --locked -p splot-decode --features block-evidence --test block_evidence --test block_chroma_prediction_evidence --test block_transform_evidence"
+        .split_whitespace()
+        .map(str::to_owned)
+        .chain(["core", "parallel", "recon", "decode"].into_iter().flat_map(|pkg| {
+            ["--config".to_owned(), format!("profile.dev.package.splot-{pkg}.opt-level=0")]
+        }));
+    run_status(cargo_bin(), &[], args)
+}
+
+fn run_checks(fast: bool) -> Result<()> {
     for args in [
         "fmt --all -- --check",
         "clippy --workspace --all-targets --all-features --locked -- -D warnings",
@@ -289,16 +304,6 @@ fn run_checks(fast: bool, exclude_tests: &[String]) -> Result<()> {
         run_cargo_str(args)?;
     }
     if !fast {
-        if !exclude_tests.iter().any(|p| p == "splot-decode") {
-            let args: Vec<String> = "test --locked -p splot-decode --features block-evidence --test block_evidence --test block_chroma_prediction_evidence --test block_transform_evidence"
-                .split_whitespace()
-                .map(str::to_owned)
-                .chain(["splot-core", "splot-parallel", "splot-recon", "splot-decode"].into_iter().flat_map(|pkg| {
-                    ["--config".to_owned(), format!("profile.dev.package.{pkg}.opt-level=0")]
-                }))
-                .collect();
-            run_status(cargo_bin(), &[], &args)?;
-        }
         run_status(
             cargo_bin(),
             &[("RUSTDOCFLAGS", "-D warnings")],

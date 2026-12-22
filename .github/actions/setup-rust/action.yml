@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 name: Set up Rust
-description: Install Rust and reuse incremental builds.
+description: Install Rust and reuse dependency builds.
 inputs:
   components:
     description: Additional rustup components, separated by commas
@@ -13,12 +13,12 @@ inputs:
   variant:
     description: Build configuration within a matrix job
     default: ""
-  # Cargo puts each crate's outputs under build/<crate>. For workspace
-  # crates, keep only the incremental data that rustc checks against source.
+  # Cargo puts each crate's outputs under build/<crate>. Workspace crates are
+  # not cached: a checkout changes their timestamps, so Cargo builds them again.
   # Name the crate directories: the cache saves a matched directory with all
   # its files, and an exclusion below it has no effect.
   paths:
-    description: Downloaded crates, dependency builds and incremental data
+    description: Downloaded crates and dependency builds
     default: |
       ~/.cargo/registry/cache
       ~/.cargo/registry/index
@@ -26,7 +26,6 @@ inputs:
       target/*/debug/build/*
       !target/**/build/splot-*
       !target/**/build/xtask
-      target/**/incremental
 runs:
   using: composite
   steps:
@@ -51,7 +50,9 @@ runs:
             git rev-parse HEAD:fuzz/Cargo.lock
           fi
         } | sha256sum)
-        # On a source edit, restore the last compatible build and let rustc check its inputs.
+        # Incremental builds use more and smaller codegen units, and a clean build is faster.
+        echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+        # On a source edit, restore the last compatible build and let Cargo check its inputs.
         sources=$(git ls-tree HEAD -- crates xtask tests/downstream fuzz | sha256sum)
         prefix="cargo-$RUNNER_OS-$RUNNER_ARCH-$GITHUB_JOB-${VARIANT//,/-}-${tools%% *}-"
         echo "key=$prefix${sources%% *}" >> "$GITHUB_OUTPUT"

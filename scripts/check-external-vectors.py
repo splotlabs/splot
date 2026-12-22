@@ -45,16 +45,14 @@ def download(url, partial, deadline):
             raise OSError(f"expected {length} bytes, received {file.tell()}")
 
 
-def prepare_sample(root, source, stream):
+def prepare_sample(root, manifest, stream):
     path = root / stream["path"]
     expected = stream["input_sha256"]
     if path.exists():
         verify_input(path, expected)
         return
-    if "release" not in stream:
-        raise SystemExit(f"{path.name}: the input file is missing.")
-
-    url = f"{source}/releases/download/{stream['release']}/{stream['path']}"
+    source = f"releases/download/{stream['release']}" if "release" in stream else f"raw/{manifest['revision']}/samples"
+    url = f"{manifest['source']}/{source}/{stream['path']}"
     print(f"{path.name}: starting download.", flush=True)
     deadline = time.monotonic() + DOWNLOAD_TIMEOUT_SECONDS
     for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
@@ -80,7 +78,7 @@ def prepare_sample(root, source, stream):
 def prepare_samples(root, manifest):
     pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
     try:
-        jobs = [pool.submit(prepare_sample, root, manifest["source"], stream) for stream in manifest["stream"]]
+        jobs = [pool.submit(prepare_sample, root, manifest, stream) for stream in manifest["stream"]]
         for job in concurrent.futures.as_completed(jobs):
             job.result()
     finally:
@@ -195,7 +193,7 @@ async def verify_parallel_samples(splot, root, streams, threads):
             group.create_task(verify_streams())
 
 
-def check(corpus, root, splot, thread_override=None, fetch=None, parallel=False):
+def check(corpus, root, splot, thread_override=None, fetch=None, parallel=False, shard=None):
     if corpus == "dav2d":
         entries = [
             (name, f"{suite.parent.name}/{path}", digest)
@@ -213,6 +211,7 @@ def check(corpus, root, splot, thread_override=None, fetch=None, parallel=False)
             )
             for _, path, digest in entries
         ]
+        listed = {path for _, path, _ in entries}
         names = [name for name, _, _ in entries]
         if len(names) != len(set(names)):
             raise SystemExit("The upstream AVM manifest contains duplicate test names.")
@@ -229,13 +228,17 @@ def check(corpus, root, splot, thread_override=None, fetch=None, parallel=False)
             revision = subprocess.check_output(["git", "-C", root, "rev-parse", "HEAD"], text=True).strip()
             if revision != manifest["revision"]:
                 raise SystemExit(f"The sample revision differs: expected {manifest['revision']}, got {revision}.")
-        if (root / "samples").is_dir():
+        if not fetch and (root / "samples").is_dir():
             root = root / "samples"
         if fetch:
-            by_path = {s["path"]: s for s in manifest["stream"] if "release" in s}
+            by_path = {s["path"]: s for s in manifest["stream"]}
             if unknown := sorted(set(fetch) - by_path.keys()):
-                raise SystemExit(f"No release stream in the manifest for {unknown}.")
+                raise SystemExit(f"No stream in the manifest for {unknown}.")
             manifest["stream"] = [by_path[path] for path in fetch]
+        listed = {stream["path"] for stream in manifest["stream"]}
+        if shard:
+            by_size = sorted(manifest["stream"], key=lambda stream: stream["raw_bytes"], reverse=True)
+            manifest["stream"] = by_size[shard[0] - 1::shard[1]]
         prepare_samples(root, manifest)
         if fetch:
             print(f"Verified {len(fetch)} fetched streams.")
@@ -253,7 +256,7 @@ def check(corpus, root, splot, thread_override=None, fetch=None, parallel=False)
     if not paths or len(paths) != len(set(paths)):
         raise SystemExit("The corpus manifest is empty or contains duplicate paths.")
     present = {path.relative_to(root).as_posix() for path in root.rglob(extension)}
-    missing, unlisted = sorted(set(paths) - present), sorted(present - set(paths))
+    missing, unlisted = sorted(set(paths) - present), sorted(present - listed)
     if missing or unlisted:
         raise SystemExit(f"The corpus files differ from the manifest: missing={missing}, unlisted={unlisted}.")
 
@@ -297,6 +300,13 @@ def check(corpus, root, splot, thread_override=None, fetch=None, parallel=False)
         print(f"Verified all {verified} {corpus} streams.")
 
 
+def parse_shard(value):
+    index, count = (int(part) for part in value.split("/"))
+    if not 1 <= index <= count:
+        raise ValueError(value)
+    return index, count
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("corpus", choices=["dav2d", "ewouth-av2"])
@@ -305,7 +315,11 @@ if __name__ == "__main__":
     parser.add_argument("--threads", type=int, default=None)
     parser.add_argument("--parallel", action="store_true",
                         help="verify multiple EwoutH streams concurrently")
+    parser.add_argument("--shard", type=parse_shard, metavar="I/N",
+                        help="check part I of N equal parts of the EwoutH streams")
     parser.add_argument("--fetch", action="append", metavar="PATH",
-                        help="download and verify only this release stream; no decode")
+                        help="download this stream to ROOT and verify it; no decode")
     args = parser.parse_args()
-    check(args.corpus, args.root, args.splot.resolve(), args.threads, args.fetch, args.parallel)
+    if args.shard and (args.corpus != "ewouth-av2" or args.fetch):
+        parser.error("--shard needs the ewouth-av2 corpus and excludes --fetch")
+    check(args.corpus, args.root, args.splot.resolve(), args.threads, args.fetch, args.parallel, args.shard)

@@ -291,28 +291,6 @@ fn multi_frame_header_clips_validate_and_decode() {
     round_trip(8, YUV420, "--qp 90 --multi-frame-header");
 }
 #[test]
-#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
-fn avm_decodes_annexb_output_like_the_ivf_output() {
-    let avmdec = std::env::var_os("SPLOT_AVM_DECODER").expect("set SPLOT_AVM_DECODER");
-    let (inp, streams, raws) = (
-        y4m8(FRAMES),
-        [Tmp::out("ivf"), Tmp::out("obu")],
-        [Tmp::out("yuv"), Tmp::out("yuv")],
-    );
-    for ((stream, raw), fmt) in streams.iter().zip(&raws).zip(["ivf", "annexb"]) {
-        enc(&inp, stream, &format!("--qp 90 --output-format {fmt}"));
-        assert!(
-            std::process::Command::new(&avmdec)
-                .args(["--rawvideo", "-o", raw.s(), stream.s()])
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
-    let frames = raws[0].read();
-    assert!(frames.len() == FRAMES * frame_bytes(WIDTH, HEIGHT) && raws[1].read() == frames);
-}
-#[test]
 fn annexb_output_is_the_ivf_payloads_without_the_container() {
     let (inp, ivf) = (y4m8(FRAMES), Tmp::out("ivf"));
     enc(&inp, &ivf, "--qp 90");

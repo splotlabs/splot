@@ -13,17 +13,17 @@ views come from `cargo xtask spec-coverage`,
 - A diagnostic claim is valid only when the emitted `rule_id` is registered in
   `docs/DIAGNOSTICS.md` and source/registry drift checks pass.
 - Decoder support claims are recorded in `docs/DECODER-SUPPORT-MATRIX.toml`.
-- Decoder output claims can be backed by the committed AVM oracle manifest
-  `tests/conformance/decoder-oracle.toml`; CI runs only `splot` against the
-  committed hashes and never invokes AVM.
+- Decoder output claims can be backed by the AVM hashes in
+  `tests/conformance/decoder-oracle.toml`.
+- Encoder output claims need AVM, because `splot encode` and `decode` share code.
 - Local reference evidence is metadata in `docs/LOCAL-REFERENCE-EVIDENCE.toml`;
   it does not run external tools and does not by itself prove runtime decode.
 
 ## AVM Boundary
 
-AVM is the AV2 reference oracle. It may be used locally to generate streams or
-oracle hashes. It is not vendored or required by CI. The committed local
-comparison harness is opt-in; CI compares splot output with recorded hashes.
+AVM is the AV2 reference oracle. It is not vendored. Local runs generate streams
+and oracle hashes. CI decodes encoder streams with a pinned `avmdec`. A rule that
+AVM does not check needs a `splot validate` rule.
 
 [Fixture recipes](../tools/decoder-fixtures/generate.py) record the AVM revision,
 source and output hashes, and any instrumentation needed for regeneration.

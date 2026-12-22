@@ -37,7 +37,7 @@ core = []
 validate = ["dep:splot-validate"]
 recon = ["dep:splot-recon"]
 decode = ["dep:splot-decode", "dep:splot-parallel"]
-encode = ["decode", "dep:splot-encode"]
+encode = ["dep:splot-encode", "dep:splot-decode", "dep:splot-parallel"]
 
 [[bin]]
 name = "parse_obu"
@@ -191,6 +191,8 @@ test = false
 doc = false
 bench = false
 
+# Instrumented builds take twice as long with local LTO and level 3.
 [profile.release]
-incremental = true
 debug = 1
+lto = "off"
+opt-level = 2
