@@ -14,8 +14,13 @@ const SEG_LVL_SKIP: usize = 1;
 pub_structs! {
     /// Parsed `segmentation_params()` (AV2 § 5.18.7.1).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[expect(
+        missing_docs,
+        reason = "the other fields are syntax elements and variables of § 5.18.7.1"
+    )]
     pub struct SegmentationParams {
         pub segmentation_enabled: bool, pub reuse_seg_info: bool,
+        /// `FeatureEnabled` and `FeatureData` for each segment.
         pub features: [[SegmentFeature; SEG_LVL_MAX]; MAX_SEGMENTS],
         pub segmentation_update_map: bool, pub segmentation_temporal_update: bool,
         pub seg_id_pre_skip: bool, pub last_active_seg_id: u8,

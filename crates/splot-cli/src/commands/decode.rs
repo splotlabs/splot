@@ -245,13 +245,11 @@ fn render_text_diagnostic(
         )?,
         DecodeDiagnosticDetails::ResourceLimit(x) => writeln!(
             err,
-            "detail_kind: resource_limit\nlimit_name: {}\nlimit: {}\nactual: {}\nunit: {}\nbyte_offset: {}\nbit_offset: {}",
+            "detail_kind: resource_limit\nlimit_name: {}\nlimit: {}\nactual: {}\nunit: {}",
             x.limit_name,
             OptD(x.limit),
             OptD(x.actual),
-            x.unit,
-            OptD(x.byte_offset),
-            OptD(x.bit_offset)
+            x.unit
         )?,
         DecodeDiagnosticDetails::UnsupportedStructure(x) => writeln!(
             err,
@@ -290,7 +288,6 @@ impl Serialize for DecodeDiagnosticJson<'_> {
                 ser_kv!(m; "detail_kind" => "resource_limit", "limit_name" => x.limit_name);
                 ser_opt!(m; "limit" => x.limit, "actual" => x.actual);
                 ser_kv!(m; "unit" => x.unit);
-                ser_opt!(m; "byte_offset" => x.byte_offset, "bit_offset" => x.bit_offset);
             }
             DecodeDiagnosticDetails::UnsupportedStructure(x) => {
                 ser_kv!(m; "detail_kind" => "unsupported_structure", "unsupported_reason" => x.unsupported_reason, "obu_type" => x.obu_type, "byte_offset" => x.byte_offset);

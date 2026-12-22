@@ -7,22 +7,57 @@ use super::msdo::MsdoObservation;
 pub_enums! {
     /// Three-state § 7.3.2 CMVS membership.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-    pub enum CmvsState { #[default] Outside, Inside, Unknown }
+    pub enum CmvsState {
+        /// The temporal unit is not in a CMVS.
+        #[default] Outside,
+        /// The temporal unit is in a CMVS.
+        Inside,
+        /// The unit has a closed-loop key frame and a global LCR but no MSDO, so the state cannot be decided.
+        Unknown,
+    }
     /// Action on the active CMVS window lower bound.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum CmvsWindowAction { Open, Keep, Close }
+    pub enum CmvsWindowAction {
+        /// The window starts at the completed temporal unit.
+        Open,
+        /// The window keeps its start.
+        Keep,
+        /// The window has no start any more.
+        Close,
+    }
     /// Disposition for § 6.4.1 cross-layer monotonic-output-order checks.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum MonotonicVerdict { Skip, EmitNow, Defer }
+    pub enum MonotonicVerdict {
+        /// Do not check: the temporal unit is not in a CMVS, or this is not known.
+        Skip,
+        /// Check now: a closed-loop key frame of this temporal unit already confirms the CMVS.
+        EmitNow,
+        /// Check when the temporal unit is complete, because its CMVS state can still change.
+        Defer,
+    }
 }
 pub_structs! {
     /// Per-temporal-unit facts accumulated for § 7.3.2 CMVS transitions.
     #[derive(Debug, Default, Clone, Copy)]
-    pub struct CmvsTuFacts { pub has_clk: bool, pub msdo: Option<MsdoObservation>, pub global_lcr_present: bool }
+    pub struct CmvsTuFacts {
+        /// The unit contains a closed-loop key frame.
+        pub has_clk: bool,
+        /// Result for the last MSDO of the unit; `None` when it has no MSDO.
+        pub msdo: Option<MsdoObservation>,
+        /// The unit contains an LCR with `obu_xlayer_id` 31.
+        pub global_lcr_present: bool,
+    }
     /// Facts of a just-completed temporal unit for boundary-set checks.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct CmvsCompletedFacts {
-        pub was_inside_before: bool, pub has_clk: bool, pub msdo_present: bool, pub global_lcr_present: bool,
+        /// The state was [`CmvsState::Inside`] before this unit changed it.
+        pub was_inside_before: bool,
+        /// The unit contained a closed-loop key frame.
+        pub has_clk: bool,
+        /// The unit contained an MSDO.
+        pub msdo_present: bool,
+        /// The unit contained an LCR with `obu_xlayer_id` 31.
+        pub global_lcr_present: bool,
     }
 }
 /// Generic § 7.3.2 CMVS begin/end tracker with optional deferred payload `D`.

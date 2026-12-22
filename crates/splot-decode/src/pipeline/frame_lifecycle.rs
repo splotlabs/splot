@@ -278,14 +278,14 @@ def_fns! {
         let quant = core.quantization_params.ok_or_else(missing("the reference update has no quantizer"))?;
         let order_hint = core.display_order_hint().ok_or(DecodeHeaderStateError::MissingDisplayOrderHint)?;
         let order_hint_lsb = core.order_hint_lsb.ok_or_else(missing("the reference update has no OrderHintLsbs"))?;
+        let frame_type = core.frame_type.ok_or_else(missing("the reference update has no FrameType"))?;
         let (num_total_refs, saved_oh, saved_gm_params) = core.saved_global_motion_state();
         let (mut lr_counts, mut lr_banks) = ([0; 3], [None; 3]);
         if let Some(lr) = &core.lr_params {
             for (p, params) in lr.planes.iter().enumerate() {
                 if params.frame_filters_on {
-                    let bank = params.frame_filter_bank.as_ref();
-                    lr_banks[p] = bank;
-                    lr_counts[p] = bank.map_or_else(|| params.num_filter_classes.unwrap_or(1), |b| b.classes.len() as u8);
+                    let bank = params.frame_filter_bank.as_ref().ok_or_else(missing("the reference update has no frame filter bank"))?;
+                    (lr_counts[p], lr_banks[p]) = (bank.classes.len() as u8, Some(bank));
                 }
             }
         }
@@ -296,7 +296,7 @@ def_fns! {
                 base_q_idx: quant.base_q_idx, delta_q_u_ac: quant.delta_q_u_ac, delta_q_v_ac: quant.delta_q_v_ac,
                 implicit_output_frame: core.implicit_output_frame == Some(true),
                 immediate_output_frame: core.immediate_output_frame == Some(true),
-                frame_type: core.frame_type.unwrap_or(FrameType::Key),
+                frame_type,
                 long_term_id: core.long_term_id.and_then(|id| u32::try_from(id).ok()),
                 lr_frame_filter_class_counts: lr_counts, mlayer_id: mlayer.get(), tlayer_id: tlayer.get(), num_total_refs,
             },

@@ -127,11 +127,6 @@ impl FrameWork for DecoderWork {
             Self::Tip8(f) => f.claim_critical(), Self::Tip16(f) => f.claim_critical(),
             Self::Finish8(_) | Self::Finish16(_) | Self::Grain(_) => None,
         };
-        fn run(&self, claim: Claim, worker: usize) => {
-            if let Ok(res) = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto) {
-                self.run_with_backend(res, claim, worker);
-            }
-        };
         fn done(&self) -> bool => delegate_work!(self, frame => frame.done());
     }
 }
@@ -933,7 +928,8 @@ mod tests {
         pools.retire_idle();
         assert!(pinned.is_sole_handle());
 
-        let rows = DecoderRowScheduler::new(core::num::NonZeroUsize::MIN).expect("rows");
+        let idle_rows = || DecoderRowScheduler::new(core::num::NonZeroUsize::MIN, |worker| worker.run(|_, _, _| {})).expect("rows");
+        let rows = idle_rows();
         let (mut pools, options) = (RowPools::new(2, 1, &DecodeBuffers::new()), DecodeOptions::default());
         let (index, first) = u8::pools(&mut pools).split.reserve(&rows, &options);
         assert_eq!(index, 0);
@@ -972,7 +968,7 @@ mod tests {
         rows.wait(|| Arc::strong_count(&frame) == 1);
         assert!(frame.done() && frame.failed.load(Ordering::Acquire));
 
-        let (rows, mut pools) = (DecoderRowScheduler::new(core::num::NonZeroUsize::MIN).expect("rows"), RowPools::new(2, 2, &DecodeBuffers::new()));
+        let (rows, mut pools) = (idle_rows(), RowPools::new(2, 2, &DecodeBuffers::new()));
         assert!(pools.eight.is_none() && pools.ten.is_none());
         pools.retire_idle();
         pools.drain(&rows);

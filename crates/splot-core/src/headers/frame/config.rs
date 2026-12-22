@@ -18,6 +18,7 @@ pub_structs! {
     }
     /// Fields read by `intrabc_params()` (AV2 § 5.18.3.4).
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    #[expect(missing_docs, reason = "the fields are syntax elements of § 5.18.3.4")]
     pub struct IntrabcParams {
         pub allow_intrabc: bool, pub allow_global_intrabc: Option<bool>,
         pub allow_local_intrabc: Option<bool>, pub change_bvp_drl: Option<bool>,

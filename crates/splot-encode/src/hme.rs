@@ -23,7 +23,7 @@ use splot_parallel::WorkerPool;
 
 use crate::frame::SourceFrame;
 use crate::kernels::kernels;
-use crate::kernels::motion::{Motion, WAYS, half_luma_row, luma_row};
+use crate::kernels::motion::{Motion, WAYS, half_luma_row, luma_row, sad8x8};
 use crate::preset::PresetParams;
 
 /// The side of a superblock, the unit of the search, in full samples.
@@ -179,36 +179,38 @@ impl Plane {
     }
 }
 
-/// The lowest SAD of the 8x8 block of `current` at `(x, y)` against
-/// `reference` within one sample of `centre`, and its vector; `centre` wins
-/// a tie, then the vectors in `[0, -1, 1]` order by row and column. `None`
-/// when no position fits the padded planes.
+/// The minimum 8x8 SAD over the 3×3 neighbourhood of each centre. Ties
+/// favour the first centre, then rows and columns in `[0, -1, 1]` order.
+/// Keep the four-position search bound for candidates at the padded edge.
 pub(crate) fn best_near(
     (current, reference): (&Plane, &Plane),
     (x, y): (i32, i32),
-    centre: [i32; 2],
+    centres: &[[i32; 2]],
 ) -> Option<(u32, [i32; 2])> {
     let source = current.block(x, y, 8, 8)?;
-    let mut best: Option<(u32, [i32; 2])> = None;
-    for dy in [0, -1, 1] {
-        let (left, top) = (x + centre[0] - 1, y + centre[1] + dy);
-        let Some(candidate) = reference.block(left, top, 8 + WAYS - 1, 8) else {
-            continue;
-        };
-        let mut sads = [[0; WAYS]];
-        kernels().sad8x8_x4(
-            (source, current.stride),
-            (candidate, reference.stride),
-            1,
-            &mut sads,
-        );
-        for (lane, dx) in [(1, 0), (0, -1), (2, 1)] {
-            if best.is_none_or(|(sad, _)| sads[0][lane] < sad) {
-                best = Some((sads[0][lane], [centre[0] + dx, centre[1] + dy]));
+    let mut best = (u32::MAX, [0; 2]);
+    for &[cx, cy] in centres {
+        for dy in [0, -1, 1] {
+            let (left, top) = (x + cx - 1, y + cy + dy);
+            let Some(candidate) = reference.block(left, top, 8 + WAYS - 1, 8) else {
+                continue;
+            };
+            let values = sad8x8(
+                (source, current.stride),
+                (candidate, reference.stride),
+                [1, 0, 2],
+            );
+            for (sad, dx) in values.into_iter().zip([0, -1, 1]) {
+                if sad < best.0 {
+                    best = (sad, [cx + dx, cy + dy]);
+                    if sad == 0 {
+                        return Some(best);
+                    }
+                }
             }
         }
     }
-    best
+    (best.0 != u32::MAX).then_some(best)
 }
 
 /// The full-resolution level of `frame`'s luma, shifted down to 8 bits and
@@ -714,22 +716,21 @@ pub(crate) mod tests {
     #[test]
     fn frames_smaller_than_a_block_search_one_superblock() {
         let config = Config::new(5, 3);
-        let frames = [
-            levels(&frame(&config, 1, 1, 0)),
-            levels(&frame(&config, 0, 0, 0)),
-        ];
+        let frames = [1, 0].map(|i| levels(&frame(&config, i, i as usize, 0)));
         let full = &frames[0].0;
         assert_eq!((full.width, full.height), (64, 64));
         assert_eq!(full.sample(63, 63), full.sample(4, 2));
         assert_eq!(full.sample(-1, -1), full.sample(0, 0));
+        let x = (full.stride - full.pad - 10) as i32;
+        let pick = |dx| best_near((full, full), (x, 32), &[[dx, 0], [-1, 0]]);
+        assert_eq!(pick(0), Some((0, [0, 0])));
+        assert_eq!(pick(1), Some((0, [-1, 0])));
         let motion = search_pair(&frames, 1, Ranges::new(&PRESETS[6]), None);
         for size in 0..4 {
             let (cols, blocks) = motion.blocks(size);
             assert_eq!((cols, blocks.len()), (8 >> size, 64 >> (2 * size)));
-            assert!(
-                blocks.iter().all(|m| m.sad != Motion::NONE.sad),
-                "size {size}"
-            );
+            let valid = blocks.iter().all(|m| m.sad != Motion::NONE.sad);
+            assert!(valid, "size {size}");
         }
     }
 }

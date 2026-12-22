@@ -85,12 +85,6 @@ pub_enums! {
     pub enum DecodeUnsupportedReason {
         /// The layer ids of an OBU are not valid for its type (§§ 6.2.2 and 6.6).
         InvalidLayerScope,
-        /// Reserved for an embedded layer above the base layer; the decoder does not report it.
-        NonBaseEmbeddedLayer,
-        /// Reserved for an extended layer above the base layer; the decoder does not report it.
-        NonBaseExtendedLayer,
-        /// Reserved for a multistream selection; the decoder does not report it.
-        MultistreamSelection,
     }
 }
 
@@ -385,10 +379,7 @@ macro_rules! impl_reason_labels {
     };
 }
 
-impl_reason_labels!(pub DecodeUnsupportedReason {
-    InvalidLayerScope => "invalid_layer_scope", NonBaseEmbeddedLayer => "non_base_embedded_layer",
-    NonBaseExtendedLayer => "non_base_extended_layer", MultistreamSelection => "multistream_selection",
-});
+impl_reason_labels!(pub DecodeUnsupportedReason { InvalidLayerScope => "invalid_layer_scope" });
 impl_reason_labels!(pub DecodeSourceIssueKind {
     AnnexBParseError => "annex_b_parse_error", IvfContainerError => "ivf_container_error",
     IvfUnsupportedCodec => "ivf_unsupported_codec", SequenceHeaderParseError => "sequence_header_parse_error",

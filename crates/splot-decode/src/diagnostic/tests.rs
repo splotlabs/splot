@@ -27,7 +27,6 @@ fn resource_limit_report_has_measured_values() {
     };
     assert_eq!(d.limit_name, Lim::MaxObus.as_str());
     assert_eq!((d.limit, d.actual, d.unit), (Some(0), Some(1), "count"));
-    assert_eq!((d.byte_offset, d.bit_offset), (None, None));
 }
 
 #[test]
