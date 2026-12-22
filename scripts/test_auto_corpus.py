@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import tomllib
 import unittest
+from unittest.mock import patch
 
 import auto_corpus as corpus
 
@@ -43,9 +44,22 @@ class CorpusTest(unittest.TestCase):
             root = Path(temp) / "missing"
             with self.assertRaisesRegex(ValueError, "sealed"):
                 corpus.prepare(manifest, "final", root, None, [])
+            self.assertFalse(root.exists())
             with self.assertRaisesRegex(ValueError, "outside"):
                 corpus.prepare(manifest, "train", root, None, [next(iter(manifest["final"]))])
             self.assertEqual(list(root.iterdir()), [])
+
+    def test_seal_prevents_reads_of_a_valid_cached_input(self):
+        manifest = corpus.catalog()
+        manifest["limits"]["status"] = "provisional"
+        data = b"YUV4MPEG2 W2 H2 F30:1 Ip C420jpeg\n" + (b"FRAME\n" + corpus.solid(2, 2, 16)) * manifest["frames"]
+        manifest["final"] = {"cached": {"sha256": hashlib.sha256(data).hexdigest()}}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "cached.y4m").write_bytes(data)
+            with patch.object(Path, "open", side_effect=AssertionError("Read a sealed input.")):
+                with self.assertRaisesRegex(ValueError, "sealed"):
+                    corpus.prepare(manifest, "final", root, None, ["cached"])
 
     def test_full_generator_and_cache_reject_corruption(self):
         manifest = corpus.catalog()
