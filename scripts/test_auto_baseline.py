@@ -65,7 +65,13 @@ class Records(unittest.TestCase):
         timing = read(rows)
         self.assertEqual((timing["first_packet_ns"], timing["p50_ns"], timing["p99_ns"]), (80, 90, 92))
         self.assertEqual(timing["retries"], 1)
-        for index, change in [(1, dict(submit_ns=81)), (3, dict(show_slot=-1)), (4, dict(Committed=[1])),
+        timed = read([*rows[:-1], dict(tip, motion_setup_ns=500)])
+        self.assertEqual(timing["work_sha256"], timed["work_sha256"])
+        changed = read([*rows[:-1], dict(tip, MotionSearch=1)])
+        self.assertEqual(timing["plan_sha256"], changed["plan_sha256"])
+        self.assertNotEqual(timing["work_sha256"], changed["work_sha256"])
+        for index, change in [(1, dict(submit_ns=81)), (2, dict(packet_ns=70)), (3, dict(submit_ns=29)),
+                              (2, dict(show_slot=1)), (3, dict(show_slot=-1)), (4, dict(Committed=[1])),
                               (5, dict(display=1)), (5, dict(retry=2)), (6, dict(coding=0)),
                               (6, dict(generation=1)), (7, dict(Replaced=[0])), (7, dict(shown=False))]:
             invalid = rows.copy()
@@ -125,7 +131,6 @@ class Protocol(unittest.TestCase):
         self.assertEqual(baseline.conditions([linux]), [])
         hot = dict(linux, thermal_throttle={"package_throttle_count": 1})
         self.assertEqual(baseline.conditions([linux, hot]), ["thermal"])
-
 
     def test_control_noise_and_drift_do_not_rely_on_the_candidate(self):
         def summary(anchors):

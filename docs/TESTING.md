@@ -171,7 +171,7 @@ On Linux, report peak live bytes separately. RSS does not measure live allocatio
 
 The two anchors use the same unmodified release. Process time includes startup, report output and process exit.
 The probe also times encoder creation through drain. Its legacy mode supplies stock-policy latencies and retry counts.
-The runner checks packet equality by preset. It checks each distinct reconstruction against AVM.
+The runner checks packets, plans and repeated search counts by preset. It compares each distinct reconstruction with AVM.
 A separate encode carries reconstruction hashes for fatal verification. Its metadata does not affect the timed bitrate.
 Inspect `summary.json` and the raw records. Check for other activity throughout the batch.
 Use `--repeat 1` and a new directory for the one permitted repeat. Keep both sets of records.

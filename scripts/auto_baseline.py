@@ -173,16 +173,20 @@ def events(path, frames):
                                      "overlap", "horizon", "window", "tpl", "filtered")])
     repeats = {(r["generation"], r["display"]) for r in sources if r["show_slot"] >= 0}
     hidden = {(r["generation"], r["display"]) for r in trials if not r["shown"] and not r["recoded"]}
-    if retry or expected != committed | repeats or not hidden <= repeats or not trials:
+    if retry or expected != committed | repeats or committed & repeats != hidden or not trials:
         raise ValueError("The encoder did not finish every input.")
     latencies = sorted(r["packet_ns"] - r["submit_ns"] for r in sources)
-    if (latencies[0] < 0 or run["wall_ns"] <= 0 or min(r["submit_ns"] for r in sources) < 0
-            or max(r["packet_ns"] for r in sources) > run["wall_ns"]):
+    if (latencies[0] < 0 or run["wall_ns"] <= 0 or sources[0]["submit_ns"] < 0
+            or sources[-1]["packet_ns"] > run["wall_ns"]
+            or any(a[k] > b[k] for a, b in zip(sources, sources[1:]) for k in ("submit_ns", "packet_ns"))):
         raise ValueError("The packet timestamps are inconsistent.")
     timing = dict(wall_ns=run["wall_ns"], first_packet_ns=min(r["packet_ns"] for r in sources),
                   p50_ns=latencies[math.ceil(0.50 * frames) - 1], p99_ns=latencies[math.ceil(0.99 * frames) - 1],
                   peak_queue=run["peak_queue"], retries=sum(r["recoded"] for r in trials),
                   fps=frames * 1e9 / run["wall_ns"], plan_sha256=hashlib.sha256(compact(graph).encode()).hexdigest())
+    if run["mode"] == "Observe":
+        work = [{k: v for k, v in r.items() if k != "motion_setup_ns"} for r in trials]
+        timing["work_sha256"] = hashlib.sha256(compact(work).encode()).hexdigest()
     return timing, rows
 
 
@@ -431,8 +435,9 @@ def batch(args, manifest, binaries, host, work, samples, frames):
                     timing, rows = events(log, count)
                     if rows[0]["mode"].lower() != mode:
                         raise ValueError("The search report has the wrong mode.")
-                    if plans.setdefault(preset, timing["plan_sha256"]) != timing["plan_sha256"]:
-                        raise ValueError(f"The frame plan changed at P{preset}.")
+                    for field in ("plan_sha256", "work_sha256"):
+                        if field in timing and plans.setdefault((preset, field), timing[field]) != timing[field]:
+                            raise ValueError(f"The {field} value changed at P{preset}.")
                     record.update(timing, simd=rows[0]["simd"])
                     if timing["wall_ns"] > record["process_ns"]:
                         raise ValueError("The reported wall time exceeds the process time.")
