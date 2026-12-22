@@ -82,10 +82,7 @@ pub fn build_bridge_frame_header(
     refs: &ReferenceHeaderState,
     params: &BridgeFrameParams,
 ) -> Result<EncodedFrameHeader, EncoderHeaderError> {
-    if !seq.is_core_ready() {
-        return Err(EncoderHeaderError::Incomplete);
-    }
-    let inter = seq.inter.as_ref().ok_or(EncoderHeaderError::Incomplete)?;
+    let inter = &seq.inter;
     let num_ref_frames = u32::from(inter.num_ref_frames);
     if seq.general.single_picture_header_flag {
         return Err(EncoderHeaderError::SinglePictureView);

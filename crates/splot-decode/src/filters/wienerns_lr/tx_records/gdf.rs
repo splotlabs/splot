@@ -33,7 +33,7 @@ impl GdfState {
             Self::new_reusing(mi_rows, mi_cols, sequence, core, &mut Vec::new());
         pub(crate) fn new_reusing(mi_rows: usize, mi_cols: usize, sequence: &SequenceHeader, core: &FrameHeaderCore, spare: &mut Vec<u8>) -> Result<Self> => {
             if !core.gdf_params.as_ref().is_some_and(|g| g.gdf_frame_enable && g.gdf_per_block == Some(true)) { return Ok(Self::default()); }
-            let (filter, partition, tile) = (sequence.filter.as_ref().ok_or_else(gdf_state_error)?, sequence.partition.as_ref().ok_or_else(gdf_state_error)?, core.tile_info.as_ref().ok_or_else(gdf_state_error)?);
+            let (filter, partition, tile) = (&sequence.filter, &sequence.partition, core.tile_info.as_ref().ok_or_else(gdf_state_error)?);
             let sb_size = partition.frame_sb_size(core.frame_is_intra.ok_or_else(gdf_state_error)?);
             let geometry = GdfGeometry {
                 sb_size, mi_cols: u32::try_from(mi_cols).map_err(|_| gdf_state_error())?, mi_rows: u32::try_from(mi_rows).map_err(|_| gdf_state_error())?,

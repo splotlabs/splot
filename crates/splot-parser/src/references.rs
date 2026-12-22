@@ -131,11 +131,7 @@ impl Parser {
             .active_sequence(obu.header.extended_layer_id)
             .map(|s| &s.header);
         let clk_num_ref_frames = (core.starts_cvs && obu.header.obu_type == ObuType::ClosedLoopKey)
-            .then(|| {
-                sequence
-                    .and_then(|s| s.inter.as_ref())
-                    .map_or(MAX_REF_FRAMES, |i| usize::from(i.num_ref_frames))
-            });
+            .then(|| sequence.map_or(MAX_REF_FRAMES, |s| usize::from(s.inter.num_ref_frames)));
         let switch_layers = (frame_type == FrameType::Switch
             && core.restricted_prediction_switch == Some(true))
         .then_some(sequence)

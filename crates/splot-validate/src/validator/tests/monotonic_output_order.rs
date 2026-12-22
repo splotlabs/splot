@@ -42,15 +42,7 @@ fn monotonic_output_order_cases_1() {
             [td(), annex_b_obu(0x50, &msdo_payload(0)), seq_header_obu_monotonic(0, 0, true), annex_b_obu(0x04, &seq_header_payload_monotonic(1, false)), f(4, 0, 0), td(), f(4, 1, 1)] => false,
             [td(), annex_b_obu(0x50, &msdo_payload(0)), seq_header_obu_monotonic(0, 0, true), seq_header_obu_monotonic(1, 2, false), seq_header_obu_monotonic(1, 1, true), annex_b_obu(0x10, &[]), td(), f(7, 0, 0), f(7, 1, 1)] => false;
     }
-    assert_no_err(
-        &validate_opts(&cmvs_stream(true, false, true), &ext_hls_seq(0)),
-        MONO_RULE,
-    );
-    assert_err_sec(
-        &validate_opts(&cmvs_stream(true, false, true), &ext_hls_empty()),
-        MONO_RULE,
-        "6.4.1",
-    );
+    check_sec(&cmvs_stream(true, false, true), MONO_RULE, "6.4.1");
 }
 
 #[test]

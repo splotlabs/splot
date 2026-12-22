@@ -108,7 +108,7 @@ fn plans_shapes_bounds_and_invariants() {
     let make = |at, w4, h4| collect_planes(ctx_full((at, at, w4, h4), (at + w4, at + h4), B8, ChromaFormatIdc::Yuv444), dc_rect());
     assert_eq!(make(16383, 1, 1).unwrap()[0].x, 65532);
     assert_eq!(make(16384, 1, 1), Err(ResidualPlanError::InvalidGeometry));
-    assert_eq!(make(0, 64, 64).unwrap().len(), MAX_RESIDUAL_PLANES / 3 * 2);
+    assert_eq!(make(0, 64, 64).unwrap().len(), 32);
     assert!(TxShape::from_luma_4x4(65, 64).is_none());
     assert_eq!(make(0, 128, 64), Err(ResidualPlanError::InvalidGeometry));
 
@@ -152,7 +152,7 @@ fn deblock_recorder_and_chroma_ref_and_chunk_ordering() {
     }
 
     let c444 = ctx_full((0, 0, 64, 64), (64, 64), B10, ChromaFormatIdc::Yuv444);
-    assert_eq!(dc_planes(c444, Some(cfl), false, false).iter().filter(|p| p.defer_reconstruction).count(), MAX_RESIDUAL_PLANES / 3);
+    assert_eq!(dc_planes(c444, Some(cfl), false, false).iter().filter(|p| p.defer_reconstruction).count(), 16);
     let order: Vec<_> = dc_planes(c444, None, false, false).iter().map(|p| (p.x / 64, p.y / 64)).collect();
     assert_eq!(order, [(0, 0), (1, 0), (0, 1), (1, 1), (2, 0), (3, 0), (2, 1), (3, 1), (0, 2), (1, 2), (0, 3), (1, 3), (2, 2), (3, 2), (2, 3), (3, 3)]);
 

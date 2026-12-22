@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Plan-only AV2 stream traversal over already parsed `splot-core` structures.
+//! Layer selection and frame-candidate traversal over already parsed `splot-core` structures.
 
 use core::fmt;
 
@@ -10,10 +10,9 @@ use splot_core::bitio::BitReader;
 use splot_core::headers::sequence::{
     MLayerDependencyMap, TLayerDependencyMap, parse_sequence_header_general,
 };
-use splot_core::ivf::{IvfError, IvfHeader, IvfWarning};
+use splot_core::ivf::{IvfError, IvfHeader};
 use splot_core::obu::ObuHeader;
 use splot_core::span::ByteOffset;
-use splot_core::stream::BitstreamFormat;
 use splot_core::types::{
     EmbeddedLayerId, ExtendedLayerId, GLOBAL_XLAYER_ID, ObuType, TemporalLayerId,
 };
@@ -36,25 +35,15 @@ pub_enums! {
     /// Caller-selected extended enhancement layers to decode and emit.
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub enum ExtendedLayerSelection { #[default] All, Target(ExtendedLayerId), OutputMask(u32) }
-    /// Source kind for a planned OBU.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    #[non_exhaustive]
-    pub enum DecodeObuSourceKind { AnnexB, Ivf }
-    /// Role assigned to an accepted planned OBU.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    #[non_exhaustive]
-    pub enum DecodePlannedObuRole {
-        Global, UnselectedLayer, SelectedLayerState, FrameCandidate, FrameContinuation, InterFrameCandidate,
-    }
-    /// Source issue category recorded by the parsed stream planner.
+    /// Source issue category recorded while reading a stream.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[non_exhaustive]
     pub enum DecodeSourceIssueKind {
-        AnnexBParseError, IvfContainerError, IvfFramePayloadError, IvfWarning, IvfUnsupportedCodec,
+        AnnexBParseError, IvfContainerError, IvfUnsupportedCodec,
         SequenceHeaderParseError, SequenceHeaderConformanceError, FrameHeaderConformanceError,
         ObuPayloadParseError, FrameUnitConformanceError, TilePayloadParseError,
     }
-    /// Stable reason a parsed stream is outside the planner tier.
+    /// Stable reason a parsed stream is outside the supported tier.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[non_exhaustive]
     pub enum DecodeUnsupportedReason {
@@ -77,30 +66,17 @@ pub_structs! {
     }
     #[derive(Clone, Debug)]
     pub(crate) struct ActiveLayerFilter {
-        selection: DecodeLayerSelection, changed: bool, layers: LayerFilters, ops: Option<Box<OperatingPointTracker>>,
+        extended_selection: ExtendedLayerSelection, changed: bool, layers: LayerFilters, ops: Option<Box<OperatingPointTracker>>,
     }
-    /// The decoded layer selection.
+    /// IVF frame context for an OBU read from an IVF payload.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub struct DecodeLayerSelection {
-        temporal_layer_id: TemporalLayerId, embedded_layer_id: EmbeddedLayerId, extended_layer_id: ExtendedLayerId,
-        temporal_selection: TemporalLayerSelection, embedded_selection: EmbeddedLayerSelection, extended_selection: ExtendedLayerSelection,
+    pub(crate) struct DecodeIvfFrameContext {
+        index: usize, payload_offset: ByteOffset, payload_size: u32,
     }
-    /// Deterministic plan over accepted parsed-stream OBU metadata.
+    /// A frame candidate, or a tile group that continues one.
     #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct DecodeStreamPlan {
-        format: BitstreamFormat, selected_layer: DecodeLayerSelection, input_len_bytes: u64,
-        obus: Vec<DecodePlannedObu>, obu_count: u64, frame_candidate_count: u64, source_warnings: Vec<DecodeSourceIssue>,
-    }
-    /// IVF frame context for an OBU planned from an IVF payload.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub struct DecodeIvfFrameContext {
-        frame_index: usize, frame_payload_offset: ByteOffset, frame_payload_size: u32, pts: u64,
-    }
-    /// One accepted OBU in a parsed stream plan.
-    #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct DecodePlannedObu {
-        index: u64, source_kind: DecodeObuSourceKind, ivf_frame: Option<DecodeIvfFrameContext>,
-        offset: ByteOffset, size: u32, payload_len: u64, header: ObuHeader, role: DecodePlannedObuRole,
+    pub(crate) struct DecodePlannedObu {
+        ivf_frame: Option<DecodeIvfFrameContext>, offset: ByteOffset, size: u32, payload_len: u64, header: ObuHeader,
     }
     /// Source, container, or runtime bitstream issue observed while decoding.
     #[derive(Clone, Debug, Eq, PartialEq)]
@@ -108,17 +84,11 @@ pub_structs! {
         kind: DecodeSourceIssueKind, rule_id: Option<&'static str>, spec_section: Option<&'static str>,
         offset: Option<ByteOffset>, frame_index: Option<usize>, message: String,
     }
-    /// Unsupported structure metadata for plan-only stream traversal.
+    /// Unsupported structure metadata for stream traversal.
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub struct DecodeUnsupportedStructure {
         reason: DecodeUnsupportedReason, obu_type: ObuType, offset: ByteOffset,
         spec_section: &'static str, message: &'static str,
-    }
-    pub(super) struct PlanBuilder {
-        format: BitstreamFormat, first_selected_xlayer: Option<ExtendedLayerId>, layer_filter: ActiveLayerFilter,
-        input_len_bytes: u64, limits: crate::DecodeLimits, obus: Vec<DecodePlannedObu>,
-        traversed_obu_count: u64, frame_candidate_count: u64, saw_any_frame: bool,
-        first_unsupported: Option<DecodeUnsupportedStructure>,
     }
     /// Classifies each OBU only when the decoder reaches it.
     pub(crate) struct CandidateScan {
@@ -243,13 +213,13 @@ impl ActiveLayerFilter {
             let (temporal, embedded, op) = (options.temporal_layer_selection(), options.embedded_layer_selection(), options.operating_point_selection());
             Self {
                 changed: false,
-                selection: DecodeLayerSelection::BASE.with_temporal_selection(temporal).with_embedded_selection(embedded).with_extended_selection(options.extended_layer_selection()),
+                extended_selection: options.extended_layer_selection(),
                 layers: LayerFilters { default: LayerDependencyFilter::new(temporal, embedded), first: None, rest: Vec::new() },
                 ops: (!op.is_none()).then(|| Box::new(OperatingPointTracker::from_valid_selection(op))),
             }
         };
-        pub(crate) const fn extended_filtering_disabled(&self) -> bool => matches!(self.selection.extended_selection, ExtendedLayerSelection::All) && self.ops.is_none();
-        pub(crate) fn is_xlayer_selected(&self, xlayer: ExtendedLayerId) -> bool => self.ops.as_ref().map_or_else(|| self.selection.extended_selection.is_xlayer_selected(xlayer), |ops| ops.is_xlayer_selected(xlayer));
+        pub(crate) const fn extended_filtering_disabled(&self) -> bool => matches!(self.extended_selection, ExtendedLayerSelection::All) && self.ops.is_none();
+        pub(crate) fn is_xlayer_selected(&self, xlayer: ExtendedLayerId) -> bool => self.ops.as_ref().map_or_else(|| self.extended_selection.is_xlayer_selected(xlayer), |ops| ops.is_xlayer_selected(xlayer));
         pub(crate) fn observe_envelope(&mut self, env: ObuEnvelope<'_>) -> Result<()> => {
             if OperatingPointTracker::accepts(&env) && let Some(ops) = &mut self.ops {
                 ops.apply_obu(env)?;
@@ -295,94 +265,30 @@ impl ActiveLayerFilter {
     }
 }
 
-impl Default for DecodeLayerSelection {
-    fn default() -> Self {
-        Self {
-            temporal_selection: TemporalLayerSelection::All,
-            embedded_selection: EmbeddedLayerSelection::All,
-            extended_selection: ExtendedLayerSelection::All,
-            ..Self::BASE
-        }
-    }
-}
-
-impl DecodeLayerSelection {
-    /// The base layer: temporal 0, embedded 0, extended 0.
-    pub const BASE: Self = Self {
-        temporal_layer_id: TemporalLayerId::from_bits(0),
-        embedded_layer_id: EmbeddedLayerId::from_bits(0),
-        extended_layer_id: ExtendedLayerId::from_bits(0),
-        temporal_selection: TemporalLayerSelection::BASE_ONLY,
-        embedded_selection: EmbeddedLayerSelection::BASE_ONLY,
-        extended_selection: ExtendedLayerSelection::Target(ExtendedLayerId::from_bits(0)),
-    };
-    pub_getters! {
-        "Returns the planner's base-layer selection." #[must_use] const fn base() -> Self => Self::BASE;
-        "Selected temporal layer id." #[must_use] const fn temporal_layer_id(self) -> TemporalLayerId => self.temporal_layer_id;
-        "Configured temporal-layer selection policy." #[must_use] const fn temporal_selection(self) -> TemporalLayerSelection => self.temporal_selection;
-        "Selected embedded layer id." #[must_use] const fn embedded_layer_id(self) -> EmbeddedLayerId => self.embedded_layer_id;
-        "Configured embedded-layer selection policy." #[must_use] const fn embedded_selection(self) -> EmbeddedLayerSelection => self.embedded_selection;
-        "Selected extended layer id." #[must_use] const fn extended_layer_id(self) -> ExtendedLayerId => self.extended_layer_id;
-        "Configured extended-layer selection policy." #[must_use] const fn extended_selection(self) -> ExtendedLayerSelection => self.extended_selection;
-        "Returns a copy with the configured temporal-layer selection policy." #[must_use] const fn with_temporal_selection(mut self, s: TemporalLayerSelection) -> Self => { self.temporal_selection = s; self.temporal_layer_id = match s { TemporalLayerSelection::Target(t) => t, _ => TemporalLayerId::BASE }; self };
-        "Returns a copy with the configured embedded-layer selection policy." #[must_use] const fn with_embedded_selection(mut self, s: EmbeddedLayerSelection) -> Self => { self.embedded_selection = s; self.embedded_layer_id = match s { EmbeddedLayerSelection::Target(t) => t, _ => EmbeddedLayerId::BASE }; self };
-        "Returns a copy with the configured extended-layer selection policy." #[must_use] const fn with_extended_selection(mut self, s: ExtendedLayerSelection) -> Self => { self.extended_selection = s; self };
-    }
-}
-
-impl DecodeStreamPlan {
-    pub_getters! {
-        "Source container format." #[must_use] const fn format(&self) -> BitstreamFormat => self.format;
-        "Selected layer." #[must_use] const fn selected_layer(&self) -> DecodeLayerSelection => self.selected_layer;
-        "Caller-supplied input length in bytes." #[must_use] const fn input_len_bytes(&self) -> u64 => self.input_len_bytes;
-        "Count of planned OBUs." #[must_use] const fn obu_count(&self) -> u64 => self.obu_count;
-        "Count of accepted frame candidates." #[must_use] const fn frame_candidate_count(&self) -> u64 => self.frame_candidate_count;
-        "Planned OBUs in deterministic source order." fn obus(&self) -> core::slice::Iter<'_, DecodePlannedObu> => self.obus.iter();
-        "Non-fatal source/container warnings carried into the plan." #[must_use] fn source_warnings(&self) -> &[DecodeSourceIssue] => &self.source_warnings;
-    }
-    /// Accepted frame candidates of any kind (key or inter), in deterministic source order.
-    #[cfg(test)]
-    pub fn frame_candidates_all(&self) -> impl Iterator<Item = &DecodePlannedObu> {
-        self.obus.iter().filter(|obu| obu.role.is_frame_candidate())
-    }
-}
-
 impl DecodeIvfFrameContext {
     fn_items! {
-        pub(crate) const fn new(frame_index: usize, frame_payload_offset: ByteOffset, frame_payload_size: u32, pts: u64) -> Self => Self { frame_index, frame_payload_offset, frame_payload_size, pts };
+        pub(crate) const fn new(index: usize, payload_offset: ByteOffset, payload_size: u32) -> Self => Self { index, payload_offset, payload_size };
     }
     pub_getters! {
-        "Zero-based IVF frame index." #[must_use] const fn frame_index(self) -> usize => self.frame_index;
-        "Absolute offset of the IVF frame payload." #[must_use] const fn frame_payload_offset(self) -> ByteOffset => self.frame_payload_offset;
-        "Declared IVF frame payload size." #[must_use] const fn frame_payload_size(self) -> u32 => self.frame_payload_size;
-        "IVF presentation timestamp metadata." #[must_use] const fn pts(self) -> u64 => self.pts;
-    }
-}
-
-impl DecodePlannedObuRole {
-    pub_getters! {
-        "Whether this role is a frame candidate (key or inter) decoded into an output frame."
-        #[must_use] const fn is_frame_candidate(self) -> bool => matches!(self, Self::FrameCandidate | Self::InterFrameCandidate);
-        "Whether this role carries tile data for an already-open coded frame."
-        #[must_use] const fn is_frame_continuation(self) -> bool => matches!(self, Self::FrameContinuation);
+        "Zero-based IVF frame index." #[must_use] const fn frame_index(self) -> usize => self.index;
+        "Absolute offset of the IVF frame payload." #[must_use] const fn frame_payload_offset(self) -> ByteOffset => self.payload_offset;
+        "Declared IVF frame payload size." #[must_use] const fn frame_payload_size(self) -> u32 => self.payload_size;
     }
 }
 
 impl DecodePlannedObu {
     fn_items! {
-        const fn new(index: u64, source_kind: DecodeObuSourceKind, ivf_frame: Option<DecodeIvfFrameContext>, env: ObuEnvelope<'_>, role: DecodePlannedObuRole) -> Self => Self { index, source_kind, ivf_frame, offset: env.offset, size: env.size, payload_len: env.payload.len() as u64, header: env.header, role };
+        const fn new(ivf_frame: Option<DecodeIvfFrameContext>, env: ObuEnvelope<'_>) -> Self => Self { ivf_frame, offset: env.offset, size: env.size, payload_len: env.payload.len() as u64, header: env.header };
+        pub(crate) fn ivf_frame_index(&self) -> Option<usize> => self.ivf_frame.map(DecodeIvfFrameContext::frame_index);
         fn end(&self) -> u64 => self.offset.get().saturating_add(u64::from(self.size));
     }
     pub_getters! {
-        "Zero-based OBU index in the plan." #[must_use] const fn index(&self) -> u64 => self.index;
-        "Source kind for this OBU." #[must_use] const fn source_kind(&self) -> DecodeObuSourceKind => self.source_kind;
         "IVF context when the OBU came from an IVF frame payload." #[must_use] const fn ivf_frame(&self) -> Option<DecodeIvfFrameContext> => self.ivf_frame;
         "Absolute byte offset of the OBU header." #[must_use] const fn offset(&self) -> ByteOffset => self.offset;
         "Declared OBU size in bytes, including the OBU header." #[must_use] const fn size(&self) -> u32 => self.size;
         "OBU payload length in bytes." #[must_use] const fn payload_len(&self) -> u64 => self.payload_len;
         "Parsed OBU header." #[must_use] const fn header(&self) -> ObuHeader => self.header;
         "Parsed OBU type." #[must_use] const fn obu_type(&self) -> ObuType => self.header.obu_type;
-        "Planner role for this OBU." #[must_use] const fn role(&self) -> DecodePlannedObuRole => self.role;
     }
 }
 
@@ -442,7 +348,6 @@ impl_reason_labels!(pub DecodeUnsupportedReason {
 });
 impl_reason_labels!(pub DecodeSourceIssueKind {
     AnnexBParseError => "annex_b_parse_error", IvfContainerError => "ivf_container_error",
-    IvfFramePayloadError => "ivf_frame_payload_error", IvfWarning => "ivf_warning",
     IvfUnsupportedCodec => "ivf_unsupported_codec", SequenceHeaderParseError => "sequence_header_parse_error",
     SequenceHeaderConformanceError => "sequence_header_conformance_error", FrameHeaderConformanceError => "frame_header_conformance_error",
     ObuPayloadParseError => "obu_payload_parse_error", FrameUnitConformanceError => "frame_unit_conformance_error",
@@ -457,7 +362,7 @@ impl_display_as_str!(DecodeSourceIssueKind, DecodeUnsupportedReason);
 impl DecodeUnsupportedStructure {
     pub_getters! {
         "Stable decoder diagnostic rule id for diagnostic adaptation." #[must_use] const fn rule_id(&self) -> &'static str => UNSUPPORTED_FEATURE_RULE_ID;
-        "Feature ID that owns this unsupported planner result." #[must_use] const fn feature_id(&self) -> &'static str => DECODE_STREAM_STATE_FEATURE_ID;
+        "Feature ID that owns this unsupported result." #[must_use] const fn feature_id(&self) -> &'static str => DECODE_STREAM_STATE_FEATURE_ID;
         "Stable unsupported reason." #[must_use] const fn reason(&self) -> DecodeUnsupportedReason => self.reason;
         "OBU type that triggered the unsupported result." #[must_use] const fn obu_type(&self) -> ObuType => self.obu_type;
         "OBU byte offset that triggered the unsupported result." #[must_use] const fn offset(&self) -> ByteOffset => self.offset;
@@ -479,75 +384,6 @@ impl fmt::Display for DecodeUnsupportedStructure {
     }
 }
 
-impl PlanBuilder {
-    fn_items! {
-        pub(super) fn new(format: BitstreamFormat, input_len_bytes: u64, options: &DecodeOptions) -> Result<Self> => {
-            options.validate_selections()?;
-            let limits = options.limits();
-            limits.ensure(DecodeLimitName::MaxInputBytes, input_len_bytes)?;
-            Ok(Self { format, first_selected_xlayer: None, layer_filter: ActiveLayerFilter::from_options(options), input_len_bytes, limits, obus: Vec::new(), traversed_obu_count: 0, frame_candidate_count: 0, saw_any_frame: false, first_unsupported: None })
-        };
-        pub(super) fn read_obus(&mut self, bytes: &[u8], frame: Option<DecodeIvfFrameContext>, roles: &mut Vec<DecodePlannedObuRole>) -> Result<Option<splot_core::Error>> => {
-            let base = frame.map_or(ByteOffset::new(0), DecodeIvfFrameContext::frame_payload_offset);
-            let mut cursor = AnnexBObuCursor::new(bytes, base);
-            while cursor.has_remaining() {
-                self.traversed_obu_count = self.traversed_obu_count.saturating_add(1);
-                self.ensure_limit(DecodeLimitName::MaxObus, self.traversed_obu_count)?;
-                match cursor.next_obu() {
-                    Ok(Some(obu)) => if let Some(role) = self.classify(obu)? { roles.push(role); },
-                    Ok(None) => break,
-                    Err(err) => return Ok(Some(err)),
-                }
-            }
-            if self.first_unsupported.is_none() {
-                let src = match self.format { BitstreamFormat::AnnexB => DecodeObuSourceKind::AnnexB, BitstreamFormat::Ivf => DecodeObuSourceKind::Ivf };
-                let mut cursor = AnnexBObuCursor::new(bytes, base);
-                for role in roles.drain(..) {
-                    match cursor.next_obu() {
-                        Ok(Some(obu)) => self.obus.push(DecodePlannedObu::new(self.obus.len() as u64, src, frame, obu, role)),
-                        Ok(None) => break,
-                        Err(err) => return Ok(Some(err)),
-                    }
-                }
-            } else {
-                roles.clear();
-            }
-            Ok(None)
-        };
-        fn ensure_limit(&mut self, name: DecodeLimitName, count: u64) -> Result<()> => {
-            if let Err(source) = self.limits.ensure(name, count) {
-                return Err(self.first_unsupported.take().map_or_else(|| source.into(), |unsupported| DecodeError::UnsupportedStructure { unsupported }));
-            }
-            Ok(())
-        };
-        fn classify(&mut self, env: ObuEnvelope<'_>) -> Result<Option<DecodePlannedObuRole>> => {
-            self.saw_any_frame |= is_coded_frame_obu(env.header.obu_type);
-            let role = match classify_obu(env, &mut self.layer_filter) {
-                Ok(role) => role,
-                Err(DecodeError::UnsupportedStructure { unsupported }) => { self.first_unsupported.get_or_insert(unsupported); return Ok(None); }
-                Err(err) => return Err(err),
-            };
-            let xl = env.header.extended_layer_id;
-            if self.first_selected_xlayer.is_none() && xl != GLOBAL_XLAYER_ID && self.layer_filter.is_xlayer_selected(xl) { self.first_selected_xlayer = Some(xl); }
-            if role.is_frame_candidate() {
-                self.frame_candidate_count = self.frame_candidate_count.saturating_add(1);
-                self.ensure_limit(DecodeLimitName::MaxFramesToDecode, self.frame_candidate_count)?;
-            }
-            Ok(self.first_unsupported.is_none().then_some(role))
-        };
-        pub(super) fn finish(self, warnings: &[IvfWarning]) -> Result<DecodeStreamPlan> => {
-            if let Some(unsupported) = self.first_unsupported { return Err(DecodeError::UnsupportedStructure { unsupported }); }
-            self.layer_filter.ensure_operating_point_at_eof(self.saw_any_frame, ByteOffset::new(self.input_len_bytes))?;
-            Ok(DecodeStreamPlan {
-                format: self.format,
-                selected_layer: DecodeLayerSelection { extended_layer_id: self.first_selected_xlayer.unwrap_or(DecodeLayerSelection::BASE.extended_layer_id), ..self.layer_filter.selection },
-                input_len_bytes: self.input_len_bytes, obu_count: self.obus.len() as u64, obus: self.obus,
-                frame_candidate_count: self.frame_candidate_count, source_warnings: warnings.iter().map(issue_from_ivf_warning).collect(),
-            })
-        };
-    }
-}
-
 impl CandidateScan {
     fn_items! {
         pub(crate) fn new(options: &DecodeOptions) -> Self => Self { index: 0, frames: 0, saw_any_frame: false, layer_filter: ActiveLayerFilter::from_options(options) };
@@ -558,15 +394,14 @@ impl CandidateScan {
             self.layer_filter.changed = false;
             for env in obus {
                 let env = env?;
-                let role = classify_obu(env, &mut self.layer_filter)?;
+                let is_candidate = is_frame_candidate(env, &mut self.layer_filter)?;
                 self.saw_any_frame |= is_coded_frame_obu(env.header.obu_type);
                 self.index += 1;
                 limits.ensure(DecodeLimitName::MaxObus, self.index)?;
-                if role.is_frame_candidate() {
+                if is_candidate {
                     self.frames += 1;
                     limits.ensure(DecodeLimitName::MaxFramesToDecode, self.frames)?;
-                    let src = if ivf_frame.is_some() { DecodeObuSourceKind::Ivf } else { DecodeObuSourceKind::AnnexB };
-                    return Ok(Some(DecodePlannedObu::new(self.index - 1, src, ivf_frame, env, role)));
+                    return Ok(Some(DecodePlannedObu::new(ivf_frame, env)));
                 }
             }
             Ok(None)
@@ -578,58 +413,43 @@ fn_items! {
     pub(crate) const fn is_coded_frame_obu(kind: ObuType) -> bool => kind.is_regular_frame() || kind.is_leading_frame() || matches!(kind, ObuType::ClosedLoopKey);
     /// A tile group continues an open frame when its first payload bit is zero (§ 5.19).
     pub(crate) fn is_tile_group_continuation(env: &ObuEnvelope<'_>) -> bool => env.header.obu_type.is_tile_group() && env.payload.first().is_some_and(|b| b & 0x80 == 0);
-    pub(super) fn payload_error(frame: Option<usize>, error: &splot_core::Error) -> DecodeError => DecodeError::MalformedSource {
-        issue: issue_from_core_error(if frame.is_some() { DecodeSourceIssueKind::IvfFramePayloadError } else { DecodeSourceIssueKind::AnnexBParseError }, frame, error),
-    };
-    fn classify_obu(env: ObuEnvelope<'_>, layer_filter: &mut ActiveLayerFilter) -> Result<DecodePlannedObuRole> => {
+    /// Applies one OBU to the layer state and reports whether it starts a frame of a selected layer.
+    fn is_frame_candidate(env: ObuEnvelope<'_>, layer_filter: &mut ActiveLayerFilter) -> Result<bool> => {
         let (h, ty) = (env.header, env.header.obu_type);
-        if ty.is_reserved() { return Ok(DecodePlannedObuRole::Global); }
+        if ty.is_reserved() { return Ok(false); }
         let bad = |spec_section, message| Err(DecodeError::UnsupportedStructure { unsupported: DecodeUnsupportedStructure { reason: DecodeUnsupportedReason::InvalidLayerScope, obu_type: ty, offset: env.offset, spec_section, message } });
         if ty.requires_global_xlayer() && h.extended_layer_id != GLOBAL_XLAYER_ID { return bad("6.2.2", "this OBU type must use the AV2 global extended layer id"); }
         if h.extended_layer_id == GLOBAL_XLAYER_ID && !ty.permits_global_xlayer() { return bad("6.2.2", "this OBU type is not permitted to use the AV2 global extended layer id"); }
         if ty == ObuType::Msdo && (h.temporal_layer_id != TemporalLayerId::BASE || h.embedded_layer_id != EmbeddedLayerId::BASE) { return bad("6.6", "OBU_MSDO must use obu_tlayer_id == 0 and obu_mlayer_id == 0"); }
-        if ty == ObuType::TemporalDelimiter { return Ok(DecodePlannedObuRole::Global); }
+        if ty == ObuType::TemporalDelimiter { return Ok(false); }
         layer_filter.observe_envelope(env)?;
-        if is_coded_frame_obu(ty) { layer_filter.check_operating_point_for_frame(h.extended_layer_id, env.offset)?; }
-        if !layer_filter.is_obu_selected(h) { return Ok(DecodePlannedObuRole::UnselectedLayer); }
-        Ok(match ty {
-            ObuType::Padding | ObuType::Msdo => DecodePlannedObuRole::Global,
-            _ if is_tile_group_continuation(&env) => DecodePlannedObuRole::FrameContinuation,
-            ObuType::ClosedLoopKey | ObuType::OpenLoopKey => DecodePlannedObuRole::FrameCandidate,
-            t if is_coded_frame_obu(t) => DecodePlannedObuRole::InterFrameCandidate,
-            ObuType::OperatingPointSet | ObuType::LayerConfigurationRecord | ObuType::AtlasSegment if h.extended_layer_id == GLOBAL_XLAYER_ID => DecodePlannedObuRole::Global,
-            _ => DecodePlannedObuRole::SelectedLayerState,
-        })
+        if !is_coded_frame_obu(ty) { return Ok(false); }
+        layer_filter.check_operating_point_for_frame(h.extended_layer_id, env.offset)?;
+        Ok(layer_filter.is_obu_selected(h) && !is_tile_group_continuation(&env))
     };
     /// The tile-group OBUs in `bytes` that continue `candidate`'s coded frame, skipping padding, up to the end of its IVF frame record.
     pub(crate) fn tile_group_continuations<'a>(bytes: SourceBytes<'a>, candidate: &DecodePlannedObu) -> impl Iterator<Item = (DecodePlannedObu, ObuEnvelope<'a>)> => {
-        let end = candidate.ivf_frame.map_or(bytes.end(), |f| f.frame_payload_offset.get().saturating_add(u64::from(f.frame_payload_size)).min(bytes.end()));
+        let end = candidate.ivf_frame.map_or(bytes.end(), |f| f.payload_offset.get().saturating_add(u64::from(f.payload_size)).min(bytes.end()));
         let from = candidate.end();
         let mut cursor = AnnexBObuCursor::new(bytes.get(from, end).unwrap_or_default(), ByteOffset::new(from));
         core::iter::from_fn(move || cursor.next_obu().ok().flatten())
-            .enumerate()
-            .filter(|(_, env)| env.header.obu_type != ObuType::Padding)
-            .take_while(move |(_, env)| {
+            .filter(|env| env.header.obu_type != ObuType::Padding)
+            .take_while(move |env| {
                 let (h, ch) = (env.header, candidate.header);
                 h.obu_type == ch.obu_type && h.temporal_layer_id == ch.temporal_layer_id && h.embedded_layer_id == ch.embedded_layer_id && h.extended_layer_id == ch.extended_layer_id && is_tile_group_continuation(env)
             })
-            .map(move |(off, env)| (DecodePlannedObu::new(candidate.index + 1 + off as u64, candidate.source_kind, candidate.ivf_frame, env, DecodePlannedObuRole::FrameContinuation), env))
+            .map(move |env| (DecodePlannedObu::new(candidate.ivf_frame, env), env))
     };
     pub(crate) fn issue_from_core_error(kind: DecodeSourceIssueKind, frame: Option<usize>, error: &splot_core::Error) -> DecodeSourceIssue => DecodeSourceIssue::new(kind, None, None, error.byte_offset(), frame, error.to_string());
     pub(crate) fn issue_from_ivf_error(error: &IvfError) -> DecodeSourceIssue => {
         let frame = match error { IvfError::TruncatedFrameHeader { frame_index, .. } | IvfError::TruncatedFramePayload { frame_index, .. } => Some(*frame_index), _ => None };
         DecodeSourceIssue::new(DecodeSourceIssueKind::IvfContainerError, Some(error.rule_id()), None, Some(error.offset()), frame, error.to_string())
     };
-    fn issue_from_ivf_warning(warning: &IvfWarning) -> DecodeSourceIssue => {
-        let frame = match warning { IvfWarning::TrailingPartialFrameHeader { frame_index, .. } => Some(*frame_index), _ => None };
-        DecodeSourceIssue::new(DecodeSourceIssueKind::IvfWarning, Some(warning.rule_id()), None, Some(warning.offset()), frame, warning.to_string())
-    };
     pub(super) fn check_ivf_codec(header: IvfHeader) -> Result<()> => {
         let [b0, b1, b2, b3] = header.fourcc;
         if header.fourcc == *b"AV02" { return Ok(()); }
         Err(DecodeError::MalformedSource { issue: DecodeSourceIssue::new(DecodeSourceIssueKind::IvfUnsupportedCodec, Some("decode/unsupported-ivf-codec"), None, Some(ByteOffset::new(8)), None, format!("IVF codec fourcc 0x{b0:02X}{b1:02X}{b2:02X}{b3:02X} is not AV02")) })
     };
-    pub(super) fn ivf_frame_context(frame: splot_core::ivf::IvfFrame<'_>) -> DecodeIvfFrameContext => DecodeIvfFrameContext::new(frame.index, frame.payload_offset, frame.size, frame.pts);
 }
 
 #[cfg(test)]

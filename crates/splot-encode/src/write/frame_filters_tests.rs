@@ -26,7 +26,7 @@ fn single_tile_geometry(mi_cols: u32, mi_rows: u32) -> GdfGeometry<'static> {
 }
 fn base_filter() -> SequenceHeader {
     let mut seq = base_seq();
-    let f = seq.filter.as_mut().unwrap();
+    let f = &mut seq.filter;
     f.enable_cdef = true;
     f.enable_gdf = true;
     f.cdef_on_skip_txfm = CdefOnSkipTxfm::Adaptive;

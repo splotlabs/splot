@@ -86,10 +86,7 @@ impl Segments {
                 "segmentation with lossless segment",
             ));
         }
-        let enable_ext_seg = seq.segment.as_ref().is_some_and(|s| s.enable_ext_seg);
-        if seq.transform_quant_entropy.is_none() {
-            return Err(EncoderSyntaxError::Unsupported("missing quantizer config"));
-        }
+        let enable_ext_seg = seq.segment.enable_ext_seg;
         let prediction_rows = params.segmentation_temporal_update.then_some(tile.0.len());
         Ok(Some(Self {
             params,

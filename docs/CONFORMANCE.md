@@ -16,8 +16,6 @@ views come from `cargo xtask spec-coverage`,
 - Decoder output claims can be backed by the AVM hashes in
   `tests/conformance/decoder-oracle.toml`.
 - Encoder output claims need AVM, because `splot encode` and `decode` share code.
-- Local reference evidence is metadata in `docs/LOCAL-REFERENCE-EVIDENCE.toml`;
-  it does not run external tools and does not by itself prove runtime decode.
 
 ## AVM Boundary
 
@@ -145,10 +143,9 @@ The recipe encodes each component from its own deterministic I420 input.
 It uses the earlier streams for descriptor bytes and resend positions.
 It compares the decoded components with full and selected multiplexed
 output and checks Splot at 1, 3, and 12 threads. The original vectors remain
-in the corpus. The [reference evidence](LOCAL-REFERENCE-EVIDENCE.toml) records
-the source hashes, descriptor offsets, and decoded output hashes. AVM inspection
-confirmed real inter references in all ten components. In the OPS fixture,
-every temporal-layer 1 picture references temporal-layer 0.
+in the corpus. AVM inspection confirmed real inter references in all ten
+components. In the OPS fixture, every temporal-layer 1 picture references
+temporal-layer 0.
 
 ## Public Vectors
 

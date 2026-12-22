@@ -154,7 +154,7 @@ fn still_with_256_superblocks_codes_gdf_off_per_block() {
     ]);
     let (unit, recon, core) = still_unit(&config, true);
     let coder = IntraFrameCoder::new(&config).unwrap();
-    let partition = coder.sequence.partition.unwrap();
+    let partition = coder.sequence.partition;
     assert_eq!(
         partition.seq_sb_size(),
         splot_core::headers::sequence::SuperblockSize::Block256x256

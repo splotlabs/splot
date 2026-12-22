@@ -510,7 +510,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
             let [first, second] = &mut outputs;
             let [ok0, ok1] = [(views[0], first), (views[1], second)].map(|(v, (out, s))| {
                 v.map_or(Ok(true), |[a, b]| {
-                    splot_recon::subpel_predict_block_compound_average_fast_validated_strided_into_with_kernels(
+                    splot_recon::subpel_predict_block_compound_average_fast_validated_strided_into_with(
                         self.backend,
                         kernels,
                         a,
@@ -863,7 +863,7 @@ fn run_program<T: ReconSample>(
     if program.is_empty() {
         return Ok(());
     }
-    let written = splot_recon::subpel_compound_cells_with_kernels(
+    let written = splot_recon::subpel_compound_cells_with(
         backend,
         cell_in.kernels,
         planes.each_mut().map(|plane| {
@@ -977,7 +977,7 @@ fn predict_cell<T: ReconSample>(
         .zip([&mut *pred0, &mut *pred1])
         .zip(params)
     {
-        splot_recon::subpel_predict_block_compound_intermediate_into_with_kernels(
+        splot_recon::subpel_predict_block_compound_intermediate_into_with(
             backend,
             cell_in.kernels,
             view,

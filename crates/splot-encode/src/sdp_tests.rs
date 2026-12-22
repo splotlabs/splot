@@ -51,7 +51,7 @@ fn sdp_stream(case: SdpCase, threads: usize, chroma: u8) -> (Vec<Vec<u8>>, Vec<u
         ..*params
     };
     let mut coder = IntraFrameCoder::with_preset(&config, &preset).unwrap();
-    assert!(coder.sequence.partition.unwrap().enable_sdp);
+    assert!(coder.sequence.partition.enable_sdp);
     let sb = if preset.max_block_log2 >= 7 { 128 } else { 64 };
     let superblocks = (width.div_ceil(sb) * height.div_ceil(sb)) as usize;
     let (mut units, mut recon, mut tools, mut free) = (Vec::new(), Vec::new(), [false; 7], 0);
@@ -227,7 +227,7 @@ fn sdp_search_codes_chroma_trees_that_merge_luma_nodes() {
     assert!(merged > 0, "no chroma tree merged a luma node");
     let off = PresetParams { sdp: false, ..sdp };
     let coder = IntraFrameCoder::with_preset(&config, &off).unwrap();
-    assert!(!coder.sequence.partition.unwrap().enable_sdp);
+    assert!(!coder.sequence.partition.enable_sdp);
     for tree in search_frame(&coder, &key, &source, config.bit_depth) {
         let mut roots = Vec::new();
         collect_sdp(&tree, &mut roots);

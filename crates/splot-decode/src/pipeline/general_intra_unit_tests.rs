@@ -121,8 +121,6 @@ fn general_intra_mode_residual_and_palette_error_taxonomy() {
     }
 
     assert_header_state(&general_intra_residual_plan_error(ResidualPlanError::InvalidGeometry), &H::InvalidBlockGeometry);
-    let plan_alloc = general_intra_residual_plan_error(ResidualPlanError::Allocation { plane: PlaneId::U });
-    assert!(matches!(plan_alloc, DecodeError::Reconstruction { source: Re::WorkspaceAllocationFailed { plane: PlaneId::U, context: "general-intra residual plan" } }));
 
     let alloc = || Vec::<u8>::new().try_reserve(usize::MAX).unwrap_err();
     for (err, ctx) in [
@@ -158,6 +156,7 @@ fn general_intra_mode_residual_and_palette_error_taxonomy() {
     le8[1][0] = 8;
     let (_qm, _seg) = (FrameQmScope::install(Some(splot_recon::QmFrameLevels { levels_gt8: [15; 3], levels_le8: le8 })), FrameQmSegmentScope::install(0));
     let (mut fresh, mut ws, mut bd) = (GeneralIntraReconScratch::<u16>::default(), crate::pipeline::reconstruct::new_general_intra_workspace(32, 32, BitDepth::Ten, splot_recon::PixelFormat::Yuv420).unwrap(), tp::TileBlockDecodedState::default());
+    fresh.residual.quantizer.install_snapshot(&tp::FrameQuantizerSnapshot::capture());
     let ie = crate::prediction::intra_edge::IntraEdgeCtx { enable_ibp: false, enable_intra_edge_filter: false, above_smooth: false, left_smooth: false, chroma_above_smooth: false, chroma_left_smooth: false };
     let cmd = GeneralIntraReconCommand { intra_edge: ie, plane_count: 0, segment_id: 1, plane_start: 0, qindex: 180, luma_transform_type_context: LumaTransformTypeContext::new(IntraYMode::Dc, 0) };
     cmd.reconstruct(crate::test_support::test_backend(), &ResidualPlaneArena::default(), &[], &mut fresh, &mut ws, &mut bd, ByteOffset::new(0)).unwrap();

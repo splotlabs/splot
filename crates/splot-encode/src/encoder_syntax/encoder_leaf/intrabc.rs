@@ -36,20 +36,13 @@ impl EncoderInterTile {
         (rows, cols): (core::ops::Range<usize>, core::ops::Range<usize>),
         (qindex, bit_depth): (u32, BitDepth),
     ) -> core::result::Result<Self, &'static str> {
-        let seq_inter = sequence
-            .inter
-            .as_ref()
-            .ok_or("incomplete sequence header")?;
+        let seq_inter = &sequence.inter;
         let size = core.frame_size.ok_or("incomplete intra frame header")?;
         let (mi_rows, mi_cols) = (
             (size.height as usize).div_ceil(8) * 2,
             (size.width as usize).div_ceil(8) * 2,
         );
-        let sb_size = sequence.partition.as_ref().map_or(
-            SuperblockSize::Block64x64,
-            SequencePartitionConfig::seq_sb_size,
-        );
-        let sb_h4 = frame_superblock_h4(sb_size, true);
+        let sb_h4 = frame_superblock_h4(sequence.partition.seq_sb_size(), true);
         let tile_start = (rows.start, cols.start);
         let mut grid = NeighbourMvGrid::default();
         grid.reset_for_tile(

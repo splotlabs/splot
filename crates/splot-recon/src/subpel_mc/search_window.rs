@@ -273,21 +273,8 @@ const MASK_HIGH4_16: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 2
 pub fn refinemv_area_sad_with<T: ReconSample>(
     backend: SimdBackend,
     areas: [(&[T], usize); 2],
-    size: [usize; 2],
-) -> Option<u32> {
-    refinemv_area_sad_with_kernels(backend, crate::KernelSelection::default(), areas, size)
-}
-
-/// [`refinemv_area_sad_with`] using caller-selected `kernels`.
-#[doc(hidden)]
-#[must_use]
-pub fn refinemv_area_sad_with_kernels<T: ReconSample>(
-    backend: SimdBackend,
-    kernels: crate::KernelSelection,
-    areas: [(&[T], usize); 2],
     size @ [w, h]: [usize; 2],
 ) -> Option<u32> {
-    let _ = kernels;
     if !matches!([w, h], [12 | 20, 12 | 20]) {
         return None;
     }

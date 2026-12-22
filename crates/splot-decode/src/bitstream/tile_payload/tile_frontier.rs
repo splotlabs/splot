@@ -121,9 +121,7 @@ pub fn minimal_partition_frame_facts(
     seq: &SequenceHeader,
     core: &FrameHeaderCore,
 ) -> Res<TilePartitionFrameFacts> {
-    let part = seq.partition.ok_or(E::MissingFact {
-        fact: "sequence.partition",
-    })?;
+    let part = seq.partition;
     let is_intra = core.frame_is_intra.ok_or(E::MissingFact {
         fact: "frame_is_intra",
     })?;
@@ -145,9 +143,7 @@ pub fn minimal_partition_frame_facts(
     let chroma = seq.general.chroma_format_idc;
     let num_planes = if chroma.is_monochrome() { 1 } else { 3 };
     let (sub_x, sub_y) = chroma.subsampling();
-    let filter = seq.filter.ok_or(E::MissingFact {
-        fact: "sequence.filter",
-    })?;
+    let filter = seq.filter;
     let lr = core
         .lr_params
         .as_ref()

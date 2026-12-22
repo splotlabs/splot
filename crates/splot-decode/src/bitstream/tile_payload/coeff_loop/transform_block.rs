@@ -18,7 +18,6 @@ use super::super::coeff_state::{
     TileCoeffContextState, TileCoeffStateError,
 };
 use super::super::general_intra_residual::GeneralIntraResidualError as E;
-use super::base_level_pass::tx_class_index;
 use super::quant_state::{
     CoeffQuantStateAccumulator, CoeffQuantStateConfig, NonZeroCoeffQuantState, next_tcq_state,
 };
@@ -28,7 +27,7 @@ use super::sign_symbol::{
 };
 use super::{
     COEFF_BASE_RANGE, CoeffMaxLevelConfig, CoeffScanEntry, LF_NUM_BASE_LEVELS, NUM_BASE_LEVELS,
-    NonZeroCoeffBlockStart, TxGeometry, derive_coeff_max_level, visible_max_level,
+    NonZeroCoeffBlockStart, TxGeometry, derive_coeff_max_level, tx_class_index, visible_max_level,
 };
 
 const PHTHRESH: u32 = 4;

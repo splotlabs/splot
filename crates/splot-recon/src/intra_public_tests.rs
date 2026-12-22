@@ -171,7 +171,19 @@ fn run<T: ReconSample>(sel @ (_, res): (SimdPolicy, ResolvedBackend), depth: Bit
                     route,
                     input[..=bh].iter().chain(&input[bh..=bh + bw]).copied(),
                     (&rf, ()),
-                    |out| smooth_into(be, depth, size, mode, edges, out, bw).unwrap(),
+                    |out| {
+                        smooth_into(
+                            be,
+                            KernelSelection::default(),
+                            depth,
+                            size,
+                            mode,
+                            edges,
+                            out,
+                            bw,
+                        )
+                        .unwrap();
+                    },
                 );
             }
         }

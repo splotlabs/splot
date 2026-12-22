@@ -191,7 +191,7 @@ impl FrameLevelLimits {
         if sequence.general.still_picture {
             return None;
         }
-        let count = sequence.inter.as_ref()?.num_ref_frames;
+        let count = sequence.inter.num_ref_frames;
         let reserve = frame.is_some_and(|f| {
             (sequence.general.max_mlayer_id.get() != 0 || f.obu_type != ObuType::ClosedLoopKey)
                 && requires_second_decode(f)
@@ -274,7 +274,7 @@ mod tests {
             },
         )
         .unwrap();
-        seq.inter.as_mut().unwrap().num_ref_frames = 8;
+        seq.inter.num_ref_frames = 8;
         let mut limits = level_limits(0).unwrap();
         limits.max_pic_size = u64::from(seq.general.max_frame_width.get())
             * u64::from(seq.general.max_frame_height.get());

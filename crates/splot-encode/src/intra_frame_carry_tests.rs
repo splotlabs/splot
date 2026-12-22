@@ -108,7 +108,7 @@ fn inter_frames_start_from_the_primary_reference_cdfs() {
         let coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
         let (units, expected, cores, coder) =
             planned_stream_frames(&config, coder, panning_frame, 110, 9);
-        let tq = coder.sequence.transform_quant_entropy.unwrap();
+        let tq = coder.sequence.transform_quant_entropy;
         assert_eq!(tq.enable_avg_cdf, carry);
         let inter: Vec<_> = cores
             .iter()
@@ -318,7 +318,7 @@ fn sequence_tile_info_streams_decode_alike_on_any_thread_count() {
             planned_stream_of(&config, coder, panning_frame, 150)
         };
         let (units, expected, cores, coder) = stream(1);
-        let tile = coder.sequence.tile.unwrap();
+        let tile = coder.sequence.tile;
         assert!(tile.seq_tile_info_present_flag);
         assert_eq!(tile.allow_tile_info_change, Some(mode > 1));
         let name = format!("mode {mode} sb {}", params.max_block_log2);
@@ -355,7 +355,7 @@ fn explicit_reference_map_streams_decode_alike_on_any_thread_count() {
             planned_stream_of(&config, coder, panning_frame, 150)
         };
         let (units, expected, cores, coder) = stream(1);
-        assert!(coder.sequence.inter.unwrap().explicit_ref_frame_map);
+        assert!(coder.sequence.inter.explicit_ref_frame_map);
         for inter in cores.iter().filter_map(|core| core.inter.as_ref()) {
             let refs = inter.num_total_refs.unwrap();
             assert_eq!(inter.explicit_ref_frame_map, Some(explicit_refs > 1));
@@ -584,7 +584,7 @@ fn key_frames_cycle_their_long_term_ids() {
         planned_stream_frames(&config, coder, panning_frame, 150, 9)
     };
     let (units, expected, cores, coder) = stream(1);
-    assert_eq!(coder.sequence.inter.unwrap().long_term_frame_id_bits, 2);
+    assert_eq!(coder.sequence.inter.long_term_frame_id_bits, 2);
     let ids: Vec<Option<i32>> = cores
         .iter()
         .filter(|core| core.frame_type == Some(splot_core::headers::frame::FrameType::Key))

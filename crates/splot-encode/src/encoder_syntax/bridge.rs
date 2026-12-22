@@ -59,12 +59,7 @@ impl EncoderReferences {
                 "bridge frame size outside reference scaling bounds",
             ));
         }
-        let partition = self
-            .sequence
-            .partition
-            .ok_or(EncoderSyntaxError::Unsupported(
-                "missing sequence partition config",
-            ))?;
+        let partition = self.sequence.partition;
         let frame_is_intra = core
             .frame_is_intra
             .ok_or(EncoderSyntaxError::Unsupported("missing frame_is_intra"))?;
@@ -123,18 +118,9 @@ impl EncoderReferences {
             resolve_initial_frame_cdfs(core, &self.sequence, &self.state, None, ByteOffset::new(0))
                 .map_err(rule("bridge CDFs"))?;
         let stores_motion = core.refresh_frame_flags.is_some_and(|flags| flags != 0)
-            && self
-                .sequence
-                .inter
-                .as_ref()
-                .is_some_and(|inter| inter.enable_ref_frame_mvs);
+            && self.sequence.inter.enable_ref_frame_mvs;
         let motion = if stores_motion {
-            let partition = self
-                .sequence
-                .partition
-                .ok_or(EncoderSyntaxError::Unsupported(
-                    "missing sequence partition config",
-                ))?;
+            let partition = self.sequence.partition;
             let frame_is_intra = core
                 .frame_is_intra
                 .ok_or(EncoderSyntaxError::Unsupported("missing frame_is_intra"))?;

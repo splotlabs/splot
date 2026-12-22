@@ -67,7 +67,7 @@ inter_fns! {
     pub fn effective_force_integer_mv(core: &FrameHeaderCore) -> bool => core.force_integer_mv.or_else(|| core.inter.as_ref().and_then(|i| i.force_integer_mv)).unwrap_or(false);
     pub fn frame_mv_precision(core: &FrameHeaderCore) -> Result<u8> => if core.frame_is_intra == Some(true) { Ok(0) } else { Ok(inter_mv_read_config(core)?.precision()) };
     /// Whether the frame codes a per-block MV precision (§ 5.20.7.6).
-    pub fn use_per_block_mv_precision(sequence: &SequenceHeader, core: &FrameHeaderCore) -> bool => sequence.inter.as_ref().is_some_and(|i| i.enable_flex_mvres) && !effective_force_integer_mv(core);
+    pub fn use_per_block_mv_precision(sequence: &SequenceHeader, core: &FrameHeaderCore) -> bool => sequence.inter.enable_flex_mvres && !effective_force_integer_mv(core);
     pub(super) fn read_block_mv_precision_syntax(cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, per_block_precision: bool, neighbour_ctx: &BlockNeighbourContext, frame_precision: u8, block_has_newmv: bool, is_adaptive_mvd: bool) -> Result<BlockPrecisionRecord> => block_mv_precision_with(per_block_precision, neighbour_ctx, frame_precision, (block_has_newmv, is_adaptive_mvd), &mut TileModeSymbols { cdfs, symbols });
     /// The § 5.20.7.6 block motion vector precision for a block coding `(block_has_newmv, is_adaptive_mvd)`.
     pub fn block_mv_precision_with(per_block_precision: bool, neighbour_ctx: &BlockNeighbourContext, frame_precision: u8, (block_has_newmv, is_adaptive_mvd): (bool, bool), symbols: &mut impl InterModeSymbols) -> Result<BlockPrecisionRecord> => {

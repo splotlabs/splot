@@ -4,7 +4,6 @@
 use splot_recon::SharedFrame;
 
 use super::*;
-use crate::DecodeContext;
 use crate::error::DecodeError;
 use crate::pipeline::frame_engine::finish::{WalkStage, finish_walked_frame};
 
@@ -16,7 +15,7 @@ macro_rules! t_items { ($($i:item)*) => { $($i)* }; }
 t_items! {
 fn decode_intra_fixture_with_core(mutate: impl FnOnce(&mut FrameHeaderCore)) -> crate::Result<SharedFrame<u8>> {
     let options = DecodeOptions::default();
-    let candidate = DecodeContext::plan_bytes(Q80_FIXTURE, options).expect("plan").frame_candidates_all().next().expect("candidate").clone();
+    let candidate = crate::test_support::frame_candidates(Q80_FIXTURE, &options).expect("candidates").remove(0);
     let (sequence, mut core) = crate::prediction::inter::test_support::fixture_sequence_and_key_core(Q80_FIXTURE);
     mutate(&mut core);
     let mut products = crate::prediction::inter::FrameProductWriters::fresh().expect("fresh product writers");

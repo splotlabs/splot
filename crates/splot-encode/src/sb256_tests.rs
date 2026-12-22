@@ -51,7 +51,7 @@ fn sb256_stream(case: Sb256Case, threads: usize) -> (Vec<Vec<u8>>, Vec<u8>) {
     };
     config.threads = splot_parallel::ThreadCount::from(threads);
     let mut coder = IntraFrameCoder::with_preset(&config, &SB256).unwrap();
-    let sb_size = coder.sequence.partition.unwrap().seq_sb_size();
+    let sb_size = coder.sequence.partition.seq_sb_size();
     assert_eq!(sb_size, SuperblockSize::Block256x256);
     let (mut units, mut recon) = (Vec::new(), Vec::new());
     for index in 0..4 {
@@ -121,7 +121,7 @@ fn sb256_search_codes_256_wide_inter_leaves() {
         },
     ] {
         let coder = IntraFrameCoder::with_preset(&config, &preset).unwrap();
-        let sb_size = coder.sequence.partition.unwrap().seq_sb_size();
+        let sb_size = coder.sequence.partition.seq_sb_size();
         assert_eq!(sb_size, SuperblockSize::Block128x128);
     }
 }

@@ -86,7 +86,6 @@ impl GeneralIntraReconCommand {
         #[cfg(feature = "block-evidence")] pub(crate) const fn qindex(&self) -> u32 => self.qindex;
 
         pub(crate) fn reconstruct[T: ReconSample](&self, be: splot_core::simd::SimdBackend, arena: &ResidualPlaneArena, coeffs_arena: &[i32], scratch: &mut GeneralIntraReconScratch<T>, ws: &mut CurrentFrameWorkspace<T>, block_decoded: &mut tp::TileBlockDecodedState, tile_offset: ByteOffset) -> Result<()> => {
-            if !scratch.residual.quantizer.is_frame_bound() { scratch.residual.quantizer.refresh_unbound(); }
             scratch.residual.quantizer.set_segment(usize::from(self.segment_id));
             let step = ReconStep { backend: be, frame: arena.frame, scratch, workspace: ws, qindex: self.qindex, intra_edge: self.intra_edge, luma_context: self.luma_transform_type_context };
             arena.reconstruct(self.planes(), step, block_decoded, coeffs_arena)
@@ -104,13 +103,12 @@ impl GeneralIntraFrameTools {
     def_fns! {
         pub(crate) fn new(seq: &SequenceHeader, core: &FrameHeaderCore) -> Self => {
             let frame_is_intra = core.frame_is_intra == Some(true);
-            let intra = seq.intra.as_ref();
             Self {
                 chroma_tools: general_intra_chroma_tools(seq, core), frame_is_intra,
-                enable_ibp: intra.is_some_and(|cfg| cfg.enable_ibp),
-                enable_intra_edge_filter: intra.is_some_and(|cfg| cfg.enable_intra_edge_filter),
+                enable_ibp: seq.intra.enable_ibp,
+                enable_intra_edge_filter: seq.intra.enable_intra_edge_filter,
                 cfl_ds_filter_index: sequence_cfl_ds_filter_index(seq),
-                sb_mib: seq.partition.as_ref().map_or(16, |part| crate::tile::frame_superblock_h4(part.seq_sb_size(), frame_is_intra)),
+                sb_mib: crate::tile::frame_superblock_h4(seq.partition.seq_sb_size(), frame_is_intra),
                 tx_mode: core.intra_tail.as_ref().map(|t| t.tx_mode).or_else(|| core.inter_tail.as_ref().map(|t| t.tx_mode)),
             }
         };
@@ -121,18 +119,16 @@ def_fns! {
     /// Derive general intra chroma tool configuration from sequence and frame headers.
     pub fn general_intra_chroma_tools(seq: &SequenceHeader, core: &FrameHeaderCore) -> GeneralIntraChromaToolConfig => {
         let (sub_x, sub_y) = plane_subsampling(seq.general.chroma_format_idc, PlaneId::U);
-        seq.intra.as_ref().map_or(GeneralIntraChromaToolConfig::disabled(), |intra| {
-            GeneralIntraChromaToolConfig::new(intra.enable_cfl_intra, intra.enable_mhccp)
-                .with_enable_mrls(intra.enable_mrls).with_enable_dip(intra.enable_dip)
-        })
+        GeneralIntraChromaToolConfig::new(seq.intra.enable_cfl_intra, seq.intra.enable_mhccp)
+        .with_enable_mrls(seq.intra.enable_mrls).with_enable_dip(seq.intra.enable_dip)
         .with_chroma_subsampling(sub_x, sub_y)
-        .with_enable_idtx_intra(seq.transform_quant_entropy.is_some_and(|tq| tq.enable_idtx_intra))
+        .with_enable_idtx_intra(seq.transform_quant_entropy.enable_idtx_intra)
         .with_allow_screen_content_tools(effective_allow_screen_content_tools(core))
     };
 
-    /// Return the sequence CfL downsampling filter index (0 when absent).
+    /// Return the sequence CfL downsampling filter index.
     pub fn sequence_cfl_ds_filter_index(seq: &SequenceHeader) -> u8 =>
-        seq.intra.as_ref().map_or(0, |intra| intra.cfl_ds_filter_index);
+        seq.intra.cfl_ds_filter_index;
 
     #[inline(never)]
     pub(crate) fn decode_one_general_intra_block(
@@ -308,7 +304,6 @@ def_fns! {
         matches!(err, splot_core::Error::InvalidSymbolCdf { .. } | splot_core::Error::InvalidSymbolDecoderState { .. });
     fn general_intra_residual_plan_error(err: ResidualPlanError) -> DecodeError => match err {
         ResidualPlanError::InvalidGeometry => Hse::InvalidBlockGeometry.into(),
-        ResidualPlanError::Allocation { plane } => ws_alloc_err(plane, "general-intra residual plan"),
     };
 
     fn general_intra_residual_error(err: GeneralIntraResidualError, off: ByteOffset) -> DecodeError => {

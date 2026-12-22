@@ -72,8 +72,8 @@ fn reparse_inter(
 fn ext_seg_16_segments_and_per_segment_qm_round_trip_key_and_inter() {
     for chroma in [ChromaFormatIdc::Yuv420, ChromaFormatIdc::Monochrome] {
         let (seq, view) = base_stream(true, chroma);
-        assert!(seq.segment.unwrap().enable_ext_seg);
-        assert_eq!(seq.segment.unwrap().max_segments, 16);
+        assert!(seq.segment.enable_ext_seg);
+        assert_eq!(seq.segment.max_segments, 16);
 
         let mut alt_q = [None; MAX_SEGMENTS];
         for (i, slot) in alt_q.iter_mut().enumerate().take(12) {
@@ -284,7 +284,7 @@ fn invalid_ext_seg_temporal_and_segment_qm_headers_are_rejected() {
         base_q_idx: 100,
         order_hint: 1,
         primary_slot: None,
-        refresh_frame_flags: ((1 << ras_view.inter.unwrap().num_ref_frames) - 1) & !1,
+        refresh_frame_flags: ((1 << ras_view.inter.num_ref_frames) - 1) & !1,
         show_frame: true,
         switch: Some(SwitchFrameParams::Ras { long_term_id: 3 }),
         tx: KeyFrameTxParams {

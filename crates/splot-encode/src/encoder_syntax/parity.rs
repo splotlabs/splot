@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The § 5.20.7.27 parity hiding of a transform block, derived by the
-//! decoder's own first coefficient pass.
+//! The § 5.20.7.27 parity hiding of a transform block.
 
-use super::{IntraTileSyntax, Result, TransformBlock, TxType, tx_log2};
-use splot_decode::codec_shared::tile_payload::coeff_loop::base_level_pass::CoeffBaseFirstPassSummary;
-use splot_decode::codec_shared::tile_payload::coeff_loop::{
-    CoeffScanEntry, coeff_is_low_frequency, visible_max_level,
-};
+use super::{IntraTileSyntax, Result, TransformBlock, TxType};
+use splot_core::coefficient::{COEFF_BASE_RANGE, NUM_BASE_LEVELS};
+
+/// Nonzero levels after scan index 0 that hide a parity (§ 5.20.7.27).
+const PHTHRESH: usize = 4;
 
 /// A luma block that may hide the parity of its scan index 0 level
 /// (`parityHiding` of § 5.20.7.27).
@@ -31,9 +30,9 @@ impl ParityHiding {
     /// `Some(sumAbs1)` when the row-major adjusted `levels` make the block
     /// hide the parity of its scan index 0 level (`isHidden`): that level's
     /// magnitude must then have the parity `sumAbs1`, and the block codes
-    /// half of it. `None` when the block hides nothing. The decoder's summary
-    /// is a parity and a count over the nonzero levels after scan index 0, so
-    /// a raster walk gives its result.
+    /// half of it. `None` when the block hides nothing. The rule counts and
+    /// adds the nonzero levels after scan index 0 in any order, so this walks
+    /// them in raster order.
     ///
     /// # Errors
     /// Returns [`super::EncoderSyntaxError`] for an invalid transform size or
@@ -41,24 +40,20 @@ impl ParityHiding {
     pub fn sum_abs1(&self, levels: &[i32]) -> Result<Option<u32>> {
         const SHORT: super::EncoderSyntaxError =
             super::EncoderSyntaxError::Unsupported("levels shorter than the block");
-        let (log2_w, _) = tx_log2(self.tx.tx_size)?;
-        let log2_w = log2_w.min(5);
         let scan = super::coefficient_scan(&self.tx)?;
-        let tx_class = splot_recon::tx_class(self.tx.tx_type as usize);
         let first = scan.first().map_or(0, |&pos| usize::from(pos));
-        let mut summary = CoeffBaseFirstPassSummary::default();
+        let (mut nonzero, mut parity) = (0, 0);
         for (pos, &level) in levels.get(..scan.len()).ok_or(SHORT)?.iter().enumerate() {
             if level == 0 || pos == first {
                 continue;
             }
-            let entry = CoeffScanEntry::new(1, pos, pos >> log2_w, pos & ((1 << log2_w) - 1));
-            let max = visible_max_level(coeff_is_low_frequency(entry, 0, tx_class), 0);
-            summary.update_after_level::<false, true>(
-                entry.scan_index(),
-                level.unsigned_abs().min(max),
-            );
+            nonzero += 1;
+            parity ^= level
+                .unsigned_abs()
+                .min(NUM_BASE_LEVELS + COEFF_BASE_RANGE + 1)
+                & 1;
         }
-        Ok(summary.is_hidden().then_some(summary.sum_abs1()))
+        Ok((nonzero >= PHTHRESH).then_some(parity))
     }
 
     /// Whether `levels` keep the rule: they hide no parity, or the one their
@@ -81,8 +76,8 @@ impl ParityHiding {
 
 #[cfg(test)]
 mod tests {
-    use super::CoeffScanEntry;
     use crate::encoder_syntax::{CoeffLevels, TxType};
+    use splot_decode::codec_shared::tile_payload::coeff_loop::CoeffScanEntry;
     use splot_decode::codec_shared::tile_payload::coeff_loop::sign_symbol::{
         CoeffSignReadSource, derive_coeff_sign_source,
     };

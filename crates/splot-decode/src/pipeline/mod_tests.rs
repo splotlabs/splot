@@ -2,9 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
-use crate::bitstream::byte_stream::{SourceBytes, UnitSource, plan_byte_stream, runtime_obus};
-use crate::test_support::empty_avmenc_ivf;
+use crate::bitstream::byte_stream::{SourceBytes, UnitSource, runtime_obus};
 use crate::test_support::sha256::picture_digest;
+use crate::test_support::{empty_avmenc_ivf, frame_candidates};
 use crate::{DecodeContext, DecodeRuntimeConfig};
 use splot_core::bitio::BitReader;
 use splot_core::headers::tile_group::RecordedFrameHeaderBits;
@@ -82,7 +82,7 @@ fn output_adapters_and_bitstream_fixtures_enforce_pipeline_contracts() {
     let y4m = |bytes| { let mut out = Vec::new(); ctx.decode_y4m_bytes(bytes, opts, &mut out).map(|()| out) };
     assert_eq!(y4m(&bytes).unwrap(), y4m(OUTPUT_CI).unwrap());
 
-    assert_eq!(DecodeContext::plan_bytes(MULTI_TG, opts).unwrap().frame_candidate_count(), 1);
+    assert_eq!(frame_candidates(MULTI_TG, &opts).unwrap().len(), 1);
     let PipelineDecodedFrame::Eight(f) = decode_frame_from_plan(MULTI_TG, &opts).unwrap() else { panic!("expected 8-bit"); };
     let y = crate::test_support::packed(f.y());
     assert!(y.len() == 128 * 64 && y.iter().all(|&s| s == 126));
@@ -92,8 +92,6 @@ fn output_adapters_and_bitstream_fixtures_enforce_pipeline_contracts() {
     assert_eq!((rep.frames.len(), rep.frames[0].value.as_str()), (1, DEFAULT_QM_DIGEST));
 
     let empty = empty_avmenc_ivf();
-    let plan = DecodeContext::plan_bytes(&empty, opts).unwrap();
-    assert_eq!((plan.obu_count(), plan.frame_candidate_count()), (0, 0));
     assert!(decode_frames_from_plan(&empty, &opts).unwrap().is_empty());
 
     let ParsedBitstream::Ivf(ivf) = parse_bitstream_partial(DEFAULT_QM) else { panic!("expected IVF"); };
@@ -156,7 +154,6 @@ fn obu_limits_reserved_filtering_and_frame_unit_ordering() {
 
     let payload = [&[0x02, 0x00, 0x80][..], &[0x01, OBU_TD], &[0x02, OBU_RES26, 0x80], &[0x01, OBU_SEQ], &[0x01, OBU_CLK]].concat();
     let opts = DecodeOptions::default();
-    assert_eq!(plan_byte_stream(&payload, &opts).unwrap().obu_count(), 5);
     let mut obus = Vec::new();
     runtime_obus(unit_obus(SourceBytes::from(payload.as_slice())), &mut obus).unwrap();
     assert!(obus.len() == 3 && obus.iter().all(|o| !o.header.obu_type.is_reserved()));
@@ -164,7 +161,6 @@ fn obu_limits_reserved_filtering_and_frame_unit_ordering() {
     let mut ivf_bytes = Vec::new();
     write_ivf_header(&mut ivf_bytes, &IvfHeader::new(*b"AV02", 16, 16, 24, 1, 1)).unwrap();
     write_ivf_frame(&mut ivf_bytes, 0, &payload).unwrap();
-    assert_eq!(plan_byte_stream(&ivf_bytes, &opts).unwrap().obu_count(), 5);
     let mut src = crate::bitstream::byte_stream::ReaderUnits::new(ivf_bytes.as_slice(), opts.limits());
     let unit = src.next_unit(&mut Vec::new()).unwrap().unwrap();
     obus.clear();
