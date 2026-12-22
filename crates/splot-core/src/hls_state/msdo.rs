@@ -13,49 +13,152 @@ use crate::types::GLOBAL_XLAYER_ID;
 pub_structs! {
     /// Per-substream § 6.6 PTL ceiling.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-    pub struct SubStreamCeiling { pub max_profile: u8, pub max_level: u8, pub max_tier: u8 }
+    pub struct SubStreamCeiling {
+        /// Smallest `sub_stream_max_profile` that the MSDO lists for the layer.
+        pub max_profile: u8,
+        /// Smallest `sub_stream_max_level` that the MSDO lists for the layer.
+        pub max_level: u8,
+        /// Smallest `sub_stream_max_tier` that the MSDO lists for the layer.
+        pub max_tier: u8,
+    }
     /// The six § 7.3.2 condition-2 CMVS key fields of an `OBU_MSDO`.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[expect(missing_docs, reason = "the fields are the multistream syntax elements of § 5.6")]
     pub struct MsdoKeyFields {
         pub profile_idc: u8, pub level_idx: u8, pub tier: u8,
         pub num_streams_minus_2: u8, pub even_allocation_flag: bool, pub large_picture_idc: Option<u8>,
     }
     /// Tracks the last-seen [`MsdoKeyFields`] across temporal units.
     #[derive(Debug, Default, Clone, Copy)]
-    pub struct MsdoObserver { pub last: Option<MsdoKeyFields> }
+    pub struct MsdoObserver {
+        /// Key fields of the previous MSDO; `None` before the first one.
+        pub last: Option<MsdoKeyFields>,
+    }
     /// Active validated MSDO state with precomputed per-xlayer ceilings.
     #[derive(Debug, Clone)]
     pub struct ActiveMsdo {
-        pub msdo: MultistreamDecoderOperation, pub payload: Vec<u8>, pub key_fields: MsdoKeyFields,
-        pub ceilings: [Option<SubStreamCeiling>; 32], pub ceiling_mask: u32,
+        /// Parsed syntax of the OBU.
+        pub msdo: MultistreamDecoderOperation,
+        /// OBU payload bytes, for the § 7.3.8.2 check that a later MSDO repeats them.
+        pub payload: Vec<u8>,
+        /// Fields of `msdo` that start a new CMVS when they change.
+        pub key_fields: MsdoKeyFields,
+        /// Limits for each `obu_xlayer_id`; `None` for a layer that the MSDO does not list.
+        pub ceilings: [Option<SubStreamCeiling>; 32],
+        /// Bit `1 << obu_xlayer_id` is set for each entry in `ceilings`.
+        pub ceiling_mask: u32,
     }
 }
 pub_enums! {
     /// Outcome of observing an MSDO relative to the previous MSDO (§ 7.3.2).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum MsdoObservation { First, Unchanged, Changed }
+    pub enum MsdoObservation {
+        /// No MSDO came before this one.
+        First,
+        /// All key fields are equal to those of the previous MSDO.
+        Unchanged,
+        /// At least one key field is different from the previous MSDO.
+        Changed,
+    }
     /// Typed § 6.6 / Annex A field violation on a parsed `OBU_MSDO`.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum MsdoViolation {
-        NumStreamsOutOfRange(u8), ReservedProfile(u8), ReservedLevel(u8),
-        LargePictureOutOfRange, SubXLayerReserved(u8),
-        SubProfileInvalid { profile: u8, max_profile: u8 },
+        /// `num_streams_minus_2` is more than 2.
+        NumStreamsOutOfRange(u8),
+        /// `multistream_profile_idc` is a reserved value, 5 to 30.
+        ReservedProfile(u8),
+        /// `multistream_level_idx` is a reserved value, 22 to 30.
+        ReservedLevel(u8),
+        /// With uneven allocation, `multistream_large_picture_idc` does not name one of the streams.
+        LargePictureOutOfRange,
+        /// `sub_xlayer_id` is 31, the global layer.
+        SubXLayerReserved(u8),
+        /// The profile of a sub-stream is reserved, or more than the multistream profile.
+        SubProfileInvalid {
+            /// `sub_stream_max_profile`.
+            profile: u8,
+            /// `multistream_profile_idc`.
+            max_profile: u8,
+        },
     }
     /// Which § 6.8.2 sub-stream PTL field disagreed between MSDO and global LCR.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum SubStreamPtlField { Profile, Level, Tier }
+    pub enum SubStreamPtlField {
+        /// `sub_stream_max_profile` against `lcr_seq_profile_idc`.
+        Profile,
+        /// `sub_stream_max_level` against `lcr_max_level_idx`.
+        Level,
+        /// `sub_stream_max_tier` against `lcr_tier_flag`.
+        Tier,
+    }
     /// Typed § 6.8.2 MSDO <-> global LCR agreement violation.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum MsdoLcrViolation {
-        StreamCountMismatch { msdo_count: u32, lcr_count: u32 },
-        SubXLayerNotInLcr { sub_xlayer_id: u8 },
-        DohFlagMismatch { msdo: bool, lcr: bool },
-        AggregateConfigProfileMismatch { profile_idc: u8, config_idc: u8 },
-        AggregateInteropMismatch { iop: u8, max_interop: u8 },
-        AggregateLevelMismatch { msdo: u8, lcr: u8 },
-        AggregateTierMismatch { msdo: u8, lcr: bool },
-        SubStreamPtlMissing { sub_xlayer_id: u8 },
-        SubStreamPtlMismatch { sub_index: usize, sub_xlayer_id: u8, field: SubStreamPtlField, msdo: u8, lcr: u8 },
+        /// The two OBUs do not declare the same number of extended layers.
+        StreamCountMismatch {
+            /// `num_streams_minus_2 + 2`.
+            msdo_count: u32,
+            /// Number of bits set in `lcr_xlayer_map`.
+            lcr_count: u32,
+        },
+        /// An extended layer of the MSDO has no bit in `lcr_xlayer_map`.
+        SubXLayerNotInLcr {
+            /// `sub_xlayer_id` of the MSDO entry.
+            sub_xlayer_id: u8,
+        },
+        /// The constraint flags for the display order hint are different.
+        DohFlagMismatch {
+            /// `multistream_doh_constraint_flag`.
+            msdo: bool,
+            /// `lcr_doh_constraint_flag`.
+            lcr: bool,
+        },
+        /// The multistream profile is not permitted in the configuration of the LCR (Table A.6).
+        AggregateConfigProfileMismatch {
+            /// `multistream_profile_idc`.
+            profile_idc: u8,
+            /// `lcr_config_idc`.
+            config_idc: u8,
+        },
+        /// The multistream profile needs a different interoperability point than the LCR declares.
+        AggregateInteropMismatch {
+            /// Interoperability point of `multistream_profile_idc` (Table A.1).
+            iop: u8,
+            /// `lcr_max_interop`.
+            max_interop: u8,
+        },
+        /// The levels for all streams together are different.
+        AggregateLevelMismatch {
+            /// `multistream_level_idx`.
+            msdo: u8,
+            /// `lcr_aggregate_level_idx`.
+            lcr: u8,
+        },
+        /// The tiers for all streams together are different.
+        AggregateTierMismatch {
+            /// `multistream_tier`.
+            msdo: u8,
+            /// `lcr_max_tier_flag`.
+            lcr: bool,
+        },
+        /// The LCR has no `lcr_seq_profile_tier_level_info()` for an extended layer of the MSDO.
+        SubStreamPtlMissing {
+            /// `sub_xlayer_id` of the MSDO entry.
+            sub_xlayer_id: u8,
+        },
+        /// The profile, level or tier of one extended layer is different.
+        SubStreamPtlMismatch {
+            /// Position of the entry in the MSDO, from 0.
+            sub_index: usize,
+            /// `sub_xlayer_id` of the MSDO entry.
+            sub_xlayer_id: u8,
+            /// The syntax element that is different.
+            field: SubStreamPtlField,
+            /// Value of `field` in the MSDO.
+            msdo: u8,
+            /// Value of `field` in the LCR.
+            lcr: u8,
+        },
     }
 }
 impl MsdoKeyFields {

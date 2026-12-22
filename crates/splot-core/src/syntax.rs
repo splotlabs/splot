@@ -15,65 +15,197 @@ pub_enums! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
     #[non_exhaustive]
     pub enum SyntaxDescriptor {
-        F(u32), Uvlc, Svlc, Leb128, Su(u32), Ns(u32), Rg(u32), Tu(u32), Subexp, Bytes(usize),
+        /// `f(n)`: n bits, unsigned.
+        F(u32),
+        /// `uvlc()`: unsigned variable-length code.
+        Uvlc,
+        /// `svlc()`: signed variable-length code.
+        Svlc,
+        /// `leb128()`: little-endian groups of 7 bits.
+        Leb128,
+        /// `su(n)`: n bits, signed.
+        Su(u32),
+        /// `ns(n)`: unsigned value less than n.
+        Ns(u32),
+        /// `rg(n)`: Rice-Golomb code with an n-bit remainder.
+        Rg(u32),
+        /// `tu(mx)`: truncated unary code with maximum mx.
+        Tu(u32),
+        /// Subexponential code relative to a reference value.
+        Subexp,
+        /// Run of this many raw bytes.
+        Bytes(usize),
     }
     /// Raw value of an observed or inferred AV2 syntax element.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
     #[non_exhaustive]
     pub enum SyntaxValue {
-        Bool(bool), Unsigned(u64), Signed(i64), Bytes { len: usize },
+        /// One-bit flag.
+        Bool(bool),
+        /// Unsigned integer.
+        Unsigned(u64),
+        /// Signed integer.
+        Signed(i64),
+        /// Raw bytes; only the length is kept.
+        Bytes {
+            /// Length in bytes.
+            len: usize,
+        },
     }
     /// Nesting scope entered during syntax parsing.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     #[non_exhaustive]
     pub enum ScopeKind {
-        Structure { name: &'static str, spec_section: Option<&'static str> },
-        LoopItem { name: &'static str, index: usize },
-        Condition { condition: &'static str, taken: bool },
+        /// Syntax structure, such as `tile_info()`.
+        Structure {
+            /// Name in the specification, without the parentheses.
+            name: &'static str,
+            /// Section number, such as `5.18.7.2`.
+            spec_section: Option<&'static str>,
+        },
+        /// One iteration of a loop.
+        LoopItem {
+            /// Name of the loop variable or item.
+            name: &'static str,
+            /// Value of the loop variable.
+            index: usize,
+        },
+        /// Branch that depends on an expression.
+        Condition {
+            /// The expression.
+            condition: &'static str,
+            /// Its value.
+            taken: bool,
+        },
     }
     /// Owned, serializable form of [`ScopeKind`] stored in a [`SyntaxTrace`].
     #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
     #[non_exhaustive]
     pub enum RecordedScope {
-        Structure { name: Cow<'static, str>, spec_section: Option<Cow<'static, str>> },
-        LoopItem { name: Cow<'static, str>, index: usize },
-        Condition { condition: Cow<'static, str>, taken: bool },
+        /// Syntax structure, such as `tile_info()`.
+        Structure {
+            /// Name in the specification, without the parentheses.
+            name: Cow<'static, str>,
+            /// Section number, such as `5.18.7.2`.
+            spec_section: Option<Cow<'static, str>>,
+        },
+        /// One iteration of a loop.
+        LoopItem {
+            /// Name of the loop variable or item.
+            name: Cow<'static, str>,
+            /// Value of the loop variable.
+            index: usize,
+        },
+        /// Branch that depends on an expression.
+        Condition {
+            /// The expression.
+            condition: Cow<'static, str>,
+            /// Its value.
+            taken: bool,
+        },
     }
     /// One event in a recorded [`SyntaxTrace`].
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[non_exhaustive]
     pub enum SyntaxEvent {
-        EnterScope(RecordedScope), ExitScope, FieldRead(RecordedFieldRead), FieldAbsent(RecordedFieldAbsent),
+        /// Start of a scope; later events are in it until its `ExitScope`.
+        EnterScope(RecordedScope),
+        /// End of the scope that started last.
+        ExitScope,
+        /// Syntax element that is in the bitstream.
+        FieldRead(RecordedFieldRead),
+        /// Syntax element that is not in the bitstream.
+        FieldAbsent(RecordedFieldAbsent),
     }
 }
 pub_structs! {
     /// A syntax field read directly from the bitstream.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-    pub struct SyntaxFieldRead { pub name: &'static str, pub descriptor: SyntaxDescriptor, pub value: SyntaxValue, pub span: BitSpan }
+    pub struct SyntaxFieldRead {
+        /// Name in the specification.
+        pub name: &'static str,
+        /// Descriptor that decoded the element.
+        pub descriptor: SyntaxDescriptor,
+        /// Value before any offset or clip that the semantics add.
+        pub value: SyntaxValue,
+        /// Bits of the element, relative to the start of the OBU payload.
+        pub span: BitSpan,
+    }
     /// Owned, serializable form of [`SyntaxFieldRead`] stored in a [`SyntaxTrace`].
     #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-    pub struct RecordedFieldRead { pub name: Cow<'static, str>, pub descriptor: SyntaxDescriptor, pub value: SyntaxValue, pub span: BitSpan }
+    pub struct RecordedFieldRead {
+        /// Name in the specification.
+        pub name: Cow<'static, str>,
+        /// Descriptor that decoded the element.
+        pub descriptor: SyntaxDescriptor,
+        /// Value before any offset or clip that the semantics add.
+        pub value: SyntaxValue,
+        /// Bits of the element, relative to the start of the OBU payload.
+        pub span: BitSpan,
+    }
     /// A syntax field absent from the bitstream because of a syntax condition.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-    pub struct SyntaxFieldAbsent { pub name: &'static str, pub condition: &'static str, pub inferred: Option<SyntaxValue> }
+    pub struct SyntaxFieldAbsent {
+        /// Name in the specification.
+        pub name: &'static str,
+        /// Expression that is the reason for the absence.
+        pub condition: &'static str,
+        /// Value that the specification gives to the absent element, if any.
+        pub inferred: Option<SyntaxValue>,
+    }
     /// Owned, serializable form of [`SyntaxFieldAbsent`] stored in a [`SyntaxTrace`].
     #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-    pub struct RecordedFieldAbsent { pub name: Cow<'static, str>, pub condition: Cow<'static, str>, pub inferred: Option<SyntaxValue> }
+    pub struct RecordedFieldAbsent {
+        /// Name in the specification.
+        pub name: Cow<'static, str>,
+        /// Expression that is the reason for the absence.
+        pub condition: Cow<'static, str>,
+        /// Value that the specification gives to the absent element, if any.
+        pub inferred: Option<SyntaxValue>,
+    }
     /// A parse error reported with its exact OBU-payload-relative bit position.
     #[derive(Debug)]
-    pub struct SyntaxErrorRef<'a> { pub bit_offset: u64, pub field: Option<&'static str>, pub error: &'a Error }
+    pub struct SyntaxErrorRef<'a> {
+        /// Position of the failure, relative to the start of the OBU payload.
+        pub bit_offset: u64,
+        /// Element that failed; `None` when no single element is the cause.
+        pub field: Option<&'static str>,
+        /// The parse error.
+        pub error: &'a Error,
+    }
     /// Owned, serializable form of [`SyntaxErrorRef`] stored in a [`SyntaxTrace`].
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct RecordedSyntaxError { pub bit_offset: u64, pub field: Option<Cow<'static, str>>, pub message: String }
+    pub struct RecordedSyntaxError {
+        /// Position of the failure, relative to the start of the OBU payload.
+        pub bit_offset: u64,
+        /// Element that failed; `None` when no single element is the cause.
+        pub field: Option<Cow<'static, str>>,
+        /// Text of the parse error.
+        pub message: String,
+    }
     /// Caller-configured bounds on recorded syntax output for hostile input.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct SyntaxLimits { pub max_elements: usize, pub max_depth: usize }
+    pub struct SyntaxLimits {
+        /// Maximum number of recorded scopes and fields.
+        pub max_elements: usize,
+        /// Maximum nesting of recorded scopes.
+        pub max_depth: usize,
+    }
     /// Bounded, serializable trace collected by [`SyntaxRecorder`].
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct SyntaxTrace {
-        pub events: Vec<SyntaxEvent>, pub error: Option<RecordedSyntaxError>,
-        pub elements_truncated: bool, pub depth_truncated: bool,
-        pub total_observed: usize, pub max_depth_reached: usize,
+        /// Recorded events in bitstream order.
+        pub events: Vec<SyntaxEvent>,
+        /// Error that ended the parse, if any.
+        pub error: Option<RecordedSyntaxError>,
+        /// Events are missing because of `max_elements`.
+        pub elements_truncated: bool,
+        /// Events are missing because of `max_depth`.
+        pub depth_truncated: bool,
+        /// Number of scopes and fields, also those that are not recorded.
+        pub total_observed: usize,
+        /// Deepest nesting, also when it is not recorded.
+        pub max_depth_reached: usize,
     }
 }
 impl fmt::Display for SyntaxDescriptor {

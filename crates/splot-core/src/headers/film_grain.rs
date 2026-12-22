@@ -17,28 +17,61 @@ pub_structs! {
     /// Parsed `film_grain_obu()` syntax (AV2 § 5.14).
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct FilmGrainObu {
-        pub update_flags: u8, pub chroma_idc: u32, pub sub_x: bool, pub sub_y: bool,
-        pub monochrome: bool, pub models: Vec<FilmGrainSlotUpdate>,
+        /// `fgm_update_flags`: bit `1 << slot` is set for each entry in `models`.
+        pub update_flags: u8,
+        /// `fgm_chroma_idc`: chroma format, with the values of `chroma_format_idc`.
+        pub chroma_idc: u32,
+        /// `subX`: chroma has half the horizontal resolution, or the format is monochrome.
+        pub sub_x: bool,
+        /// `subY`: chroma has half the vertical resolution, or the format is monochrome.
+        pub sub_y: bool,
+        /// The format has no chroma planes.
+        pub monochrome: bool,
+        /// New models in the order of their slots.
+        pub models: Vec<FilmGrainSlotUpdate>,
     }
     /// One updated film grain model slot within a `film_grain_obu()` (AV2 § 5.14).
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct FilmGrainSlotUpdate { pub slot: u8, pub model: FilmGrainModel }
+    pub struct FilmGrainSlotUpdate {
+        /// `fgm_id` that selects the model in a frame header, 0 to 7.
+        pub slot: u8,
+        /// Parameters that replace those of the slot.
+        pub model: FilmGrainModel,
+    }
     /// One scaling-function point: `(value, scaling)` (AV2 § 5.18.10.2).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[non_exhaustive]
-    pub struct FilmGrainScalingPoint { pub value: u32, pub scaling: u32 }
+    pub struct FilmGrainScalingPoint {
+        /// Sample value: the sum of the signaled increments.
+        pub value: u32,
+        /// Strength of the grain at `value`.
+        pub scaling: u32,
+    }
     /// Parsed `film_grain_model()` syntax (AV2 § 5.18.10.2).
     #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    #[expect(missing_docs, reason = "the other fields are syntax elements of § 5.18.10.2")]
     pub struct FilmGrainModel {
         pub chroma_scaling_from_luma: bool, pub num_y_points: u8,
-        pub point_y: Vec<FilmGrainScalingPoint>, pub num_cb_points: u8,
-        pub point_cb: Vec<FilmGrainScalingPoint>, pub num_cr_points: u8,
-        pub point_cr: Vec<FilmGrainScalingPoint>, pub grain_scaling_minus_8: u8,
-        pub ar_coeff_lag: u8, pub ar_coeffs_y: Vec<i32>, pub ar_coeffs_cb: Vec<i32>,
-        pub ar_coeffs_cr: Vec<i32>, pub ar_coeff_shift_minus_6: u8, pub grain_scale_shift: u8,
-        pub cb_mult: Option<u8>, pub cb_luma_mult: Option<u8>, pub cb_offset: Option<u16>,
-        pub cr_mult: Option<u8>, pub cr_luma_mult: Option<u8>, pub cr_offset: Option<u16>,
-        pub overlap_flag: bool, pub clip_to_restricted_range: bool, pub mc_identity: bool,
+        /// Points of the luma function, in the order of their values.
+        pub point_y: Vec<FilmGrainScalingPoint>,
+        pub num_cb_points: u8,
+        /// Points of the Cb function, in the order of their values.
+        pub point_cb: Vec<FilmGrainScalingPoint>,
+        pub num_cr_points: u8,
+        /// Points of the Cr function, in the order of their values.
+        pub point_cr: Vec<FilmGrainScalingPoint>,
+        pub grain_scaling_minus_8: u8, pub ar_coeff_lag: u8,
+        /// Signed luma coefficients, after the subtraction of the offset.
+        pub ar_coeffs_y: Vec<i32>,
+        /// Signed Cb coefficients, after the subtraction of the offset.
+        pub ar_coeffs_cb: Vec<i32>,
+        /// Signed Cr coefficients, after the subtraction of the offset.
+        pub ar_coeffs_cr: Vec<i32>,
+        pub ar_coeff_shift_minus_6: u8, pub grain_scale_shift: u8, pub cb_mult: Option<u8>,
+        pub cb_luma_mult: Option<u8>, pub cb_offset: Option<u16>, pub cr_mult: Option<u8>,
+        pub cr_luma_mult: Option<u8>, pub cr_offset: Option<u16>, pub overlap_flag: bool,
+        pub clip_to_restricted_range: bool,
+        pub mc_identity: bool,
         pub film_grain_block_size: bool,
     }
 }
@@ -92,7 +125,7 @@ fn read_updates<O: SyntaxObserver>(
 ) -> Result<(u8, u32)> {
     sr.in_struct("film_grain_obu", Some("5.14"), |sr| {
         let flags = sr.read_bits_u8("fgm_update_flags", 8)?;
-        let chroma_idc = sr.read_uvlc("fgm_chroma_format_idc")?;
+        let chroma_idc = sr.read_uvlc("fgm_chroma_idc")?;
         let count = flags.count_ones() as usize;
         if models.len() < count {
             models.resize_with(count, || FilmGrainSlotUpdate {
@@ -144,14 +177,14 @@ fn read_ar_coeffs<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     coeffs: &mut Vec<i32>,
     present: bool,
-    coeff_name: &'static str,
+    (bits_name, coeff_name): (&'static str, &'static str),
     count: usize,
 ) -> Result<()> {
     coeffs.clear();
     if !present {
         return Ok(());
     }
-    let bits_coef = sr.read_bits("bits_per_coeff_minus_5", 2)? + 5;
+    let bits_coef = sr.read_bits(bits_name, 2)? + 5;
     let midpoint = 1i32 << (bits_coef - 1);
     coeffs.reserve_exact(count);
     for i in 0..count {
@@ -178,7 +211,7 @@ fn parse_film_grain_model<O: SyntaxObserver>(
             sr,
             &mut m.point_y,
             "num_y_points",
-            "point_y_value_increment",
+            "point_y_value",
             "point_y_scaling",
         )?;
         if monochrome || m.chroma_scaling_from_luma {
@@ -194,14 +227,14 @@ fn parse_film_grain_model<O: SyntaxObserver>(
                 sr,
                 &mut m.point_cb,
                 "num_cb_points",
-                "point_cb_value_increment",
+                "point_cb_value",
                 "point_cb_scaling",
             )?;
             m.num_cr_points = read_scaling_points(
                 sr,
                 &mut m.point_cr,
                 "num_cr_points",
-                "point_cr_value_increment",
+                "point_cr_value",
                 "point_cr_scaling",
             )?;
         }
@@ -214,21 +247,21 @@ fn parse_film_grain_model<O: SyntaxObserver>(
             sr,
             &mut m.ar_coeffs_y,
             m.num_y_points > 0,
-            "ar_coeffs_y_plus_128",
+            ("bits_per_ar_coeff_y_minus_5", "ar_coeffs_y"),
             luma,
         )?;
         read_ar_coeffs(
             sr,
             &mut m.ar_coeffs_cb,
             m.chroma_scaling_from_luma || m.num_cb_points > 0,
-            "ar_coeffs_cb_plus_128",
+            ("bits_per_ar_coeff_cb_minus_5", "ar_coeffs_cb"),
             chroma,
         )?;
         read_ar_coeffs(
             sr,
             &mut m.ar_coeffs_cr,
             m.chroma_scaling_from_luma || m.num_cr_points > 0,
-            "ar_coeffs_cr_plus_128",
+            ("bits_per_ar_coeff_cr_minus_5", "ar_coeffs_cr"),
             chroma,
         )?;
         sr_u8!(sr, m.ar_coeff_shift_minus_6, 2);
@@ -256,13 +289,12 @@ fn parse_film_grain_model<O: SyntaxObserver>(
             ["cr_mult", "cr_luma_mult", "cr_offset"],
         )?;
         sr_flags!(sr, m; overlap_flag, clip_to_restricted_range);
-        sr_flag_or!(
-            sr,
-            m.mc_identity,
+        m.mc_identity = sr.read_flag_or(
             m.clip_to_restricted_range,
+            "fg_mc_identity",
             "!clip_to_restricted_range",
-            false
-        );
+            false,
+        )?;
         sr_flags!(sr, m; film_grain_block_size);
         Ok(())
     })

@@ -648,7 +648,7 @@ fn mux_two_and_three_streams_decode_exact_and_compose() {
                     .compose(layout, frame_idx as i64, &[p_a, p_b])
                     .unwrap();
                 let mut composed = Vec::new();
-                canvas.write_raw(&mut composed).unwrap();
+                canvas.write_raw(p_a.simd_backend(), &mut composed).unwrap();
                 assert_eq!(composed.len(), 144 * 64 * 3 / 2);
                 let raw_a = picture_raw(p_a);
                 let raw_b = picture_raw(p_b);

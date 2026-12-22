@@ -896,7 +896,12 @@ impl IntraFrameCoder {
                 max_size,
             );
         }
-        tools.2.6 &= self.warp_gate.allows(plan.layer);
+        tools.2.6 &= if self.preset.warp > 1 {
+            self.warp_gate.allows(plan.layer)
+        } else {
+            self.preset.global_motion == 0
+                || crate::global_motion::turns(&self.global_models, plan.display_index)
+        };
         tools.0.delta_q_res = (!sb_quant.is_empty()).then_some(self.preset.delta_q_res);
         let segments = if self.preset.segmentation > 0 {
             crate::segmentation::configure_frame(

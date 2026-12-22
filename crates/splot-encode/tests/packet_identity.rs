@@ -62,7 +62,8 @@ fn decode(packets: &[Packet]) -> Vec<(u64, Vec<u8>)> {
         while let Some(picture) = decoder.get_picture().unwrap() {
             let mut samples = Vec::new();
             let frame = picture.decoded_frame().unwrap();
-            frame.for_each_visible_byte_chunk(|chunk| samples.extend_from_slice(chunk));
+            frame
+                .for_each_visible_byte_chunk(picture.simd_backend(), |chunk| samples.extend(chunk));
             pictures.push((picture.props().user_data, samples));
         }
     }

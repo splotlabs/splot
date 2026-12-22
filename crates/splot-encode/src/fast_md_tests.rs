@@ -253,21 +253,44 @@ fn fast_md_review_fixes_regression() {
     let tx = syntax.plan_leaf(&leaf, IntraModes::DC).unwrap()[0];
     let mut empty_sink = crate::symbol_encoder::SymbolEncoder::default();
     let mut small_grid = CoeffLevels::new(4, 4, TxType::DctDct).unwrap();
-    assert!(
-        syntax
-            .code_coeff_levels(&tx, &mut small_grid, (&[], 4, 1), |cdf, val| {
-                crate::tile_writer::coeffs::write_symbol(&mut empty_sink, cdf, val)
-            })
-            .is_err()
-    );
-    let bad_levels = [1i32; 64];
-    assert!(
-        syntax
-            .code_coeff_levels(&tx, &mut small_grid, (&bad_levels, 8, 2), |cdf, val| {
-                crate::tile_writer::coeffs::write_symbol(&mut empty_sink, cdf, val)
-            })
-            .is_err()
-    );
+    for input in [(&[][..], 4, 1), (&[1; 64][..], 8, 2)] {
+        assert!(
+            syntax
+                .code_coeff_levels(&tx, &mut small_grid, input, |cdf, val| {
+                    crate::tile_writer::coeffs::write_symbol(&mut empty_sink, cdf, val)
+                })
+                .is_err()
+        );
+    }
+    let mut cache = crate::fast_md::FastZeroCache::default();
+    cache.configure(true, false);
+    let pred = (&[0; 19][..], 5);
+    for screen in [false, true, false] {
+        cache.set_screen(screen);
+        for (plane, tx_type, limit) in [
+            (0, TxType::DctDct, if screen { 13 } else { 108 }),
+            (1, TxType::DctDct, if screen { 27 } else { 54 }),
+            (1, TxType::HDct, 27),
+            (0, TxType::HDct, 108),
+            (2, TxType::DctDct, if screen { 27 } else { 54 }),
+        ] {
+            let tx = crate::encoder_syntax::TransformBlock {
+                tx_size: 0,
+                plane,
+                tx_type,
+                ..tx
+            };
+            for delta in [limit, limit + 1] {
+                let mut src = [0; 16];
+                src[0] = delta;
+                let q = (96, BitDepth::Eight, 80);
+                assert_eq!(
+                    cache.check_strided(&syntax, (&src, 4), pred, &tx, q),
+                    delta == limit
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -409,6 +432,26 @@ fn screen_like_frames(config: &Config, count: usize) -> Vec<SourceFrame> {
         .collect()
 }
 
+fn stage3_frames(cfg: &mut Config, is_screen: bool) -> (Vec<SourceFrame>, &'static str) {
+    cfg.preset_overrides.extend([
+        ("mini_gop_size".into(), "1".into()),
+        ("bitrate_mini_gop_size".into(), "1".into()),
+        ("fast_filter_search".into(), "3".into()),
+        ("cdef_strengths".into(), "4".into()),
+        ("min_block_log2".into(), "3,3,3,4".into()),
+    ]);
+    if is_screen {
+        cfg.preset_overrides.extend([
+            ("palette".into(), "true".into()),
+            ("fsc".into(), "true".into()),
+            ("intrabc".into(), "true".into()),
+        ]);
+        (screen_like_frames(cfg, 4), "stage3-screen")
+    } else {
+        (moving_frames(cfg, 4), "stage3-natural")
+    }
+}
+
 #[test]
 fn fast_md_stage3_walk_scratch_and_screen_determinism() {
     for (is_screen, qp) in [(false, 144), (true, 110)] {
@@ -420,34 +463,10 @@ fn fast_md_stage3_walk_scratch_and_screen_determinism() {
             rows_log2: 1,
         };
         cfg.rate_control = RateControlMode::ConstantQp { qp };
-        cfg.preset_overrides.extend([
-            ("mini_gop_size".into(), "1".into()),
-            ("bitrate_mini_gop_size".into(), "1".into()),
-            ("fast_filter_search".into(), "3".into()),
-            ("cdef_strengths".into(), "4".into()),
-            ("min_block_log2".into(), "3,3,3,4".into()),
-        ]);
-        let frames = if is_screen {
-            cfg.preset_overrides.extend([
-                ("palette".into(), "true".into()),
-                ("fsc".into(), "true".into()),
-                ("intrabc".into(), "true".into()),
-            ]);
-            screen_like_frames(&cfg, 4)
-        } else {
-            moving_frames(&cfg, 4)
-        };
+        let (frames, tag) = stage3_frames(&mut cfg, is_screen);
         let (units_1t, recons) = encode_base_layer(&cfg, frames.clone());
         let stream_1t = units_1t.concat();
-        assert_same_samples(
-            &decode(&stream_1t),
-            &recons.concat(),
-            if is_screen {
-                "stage3-screen"
-            } else {
-                "stage3-natural"
-            },
-        );
+        assert_same_samples(&decode(&stream_1t), &recons.concat(), tag);
         for threads in [2usize, 8] {
             let mut cfg_nt = cfg.clone();
             cfg_nt.threads = splot_parallel::ThreadCount::from(threads);
@@ -505,29 +524,8 @@ fn avm_decodes_fast_md_stage3_and_screen_like_splot() {
     for is_screen in [false, true] {
         let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 3, false);
         cfg.rate_control = RateControlMode::ConstantQp { qp: 128 };
-        cfg.preset_overrides.extend([
-            ("mini_gop_size".into(), "1".into()),
-            ("bitrate_mini_gop_size".into(), "1".into()),
-            ("fast_filter_search".into(), "3".into()),
-            ("cdef_strengths".into(), "4".into()),
-            ("min_block_log2".into(), "3,3,3,4".into()),
-        ]);
-        let frames = if is_screen {
-            cfg.preset_overrides.extend([
-                ("palette".into(), "true".into()),
-                ("fsc".into(), "true".into()),
-                ("intrabc".into(), "true".into()),
-            ]);
-            screen_like_frames(&cfg, 4)
-        } else {
-            moving_frames(&cfg, 4)
-        };
+        let (frames, tag) = stage3_frames(&mut cfg, is_screen);
         let units = encode_units(&cfg, frames);
-        let tag = if is_screen {
-            "stage3-screen"
-        } else {
-            "stage3-natural"
-        };
         let avm = avm_decode(&avmdec, &units, (136, 72), BitDepth::Eight, tag);
         assert_same_samples(&avm, &decode(&units.concat()), tag);
     }

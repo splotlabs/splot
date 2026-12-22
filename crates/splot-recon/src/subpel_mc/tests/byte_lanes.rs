@@ -25,32 +25,37 @@ fn pat_u8(len: usize, width: usize, kind: usize) -> Vec<u8> {
 }
 
 fn check_area_sad(planes: [&[u8]; 2], stride: usize, offset: usize, size: [usize; 2]) {
-    let [width, height] = size;
-    let mut sad = 0;
-    for row in (0..height).step_by(2) {
-        for i in row * stride..row * stride + width {
-            sad += u32::from(planes[0][i].abs_diff(planes[1][offset + i]));
+    use search_window::generic::area_sad_u16 as words;
+    let areas = [(planes[0], stride), (&planes[1][offset..], stride)];
+    let diff = |i: usize| u32::from(planes[0][i].abs_diff(planes[1][i + offset]));
+    let row = |y| (y * stride..y * stride + size[0]).map(diff).sum::<u32>();
+    let sad: u32 = (0..size[1]).step_by(2).map(row).sum();
+    let got = refinemv_area_sad_with(crate::test_backend(), areas, size);
+    let portable = baseline_simd!(s => search_window::generic::area_sad(s, areas.map(|(p, _)| p), [stride; 2], size));
+    assert_eq!((got, portable), (Some(sad), sad), "{size:?}");
+    for scale in [4u16, 257] {
+        let [a, b] =
+            areas.map(|(p, _)| p.iter().map(|&x| u16::from(x) * scale).collect::<Vec<_>>());
+        let wide = [&a[..], &b[..]];
+        let expected = Some(sad * u32::from(scale));
+        let portable = baseline_simd!(s => match size {
+            [12, h] => words::<_, 16>(s, wide, [stride; 2], h),
+            [_, h] => words::<_, 20>(s, wide, [stride; 2], h),
+        });
+        assert_eq!(portable, expected);
+        if scale == 4 {
+            let areas = wide.map(|s| (s, stride));
+            for be in crate::wide_kernels::test_support::host_backends() {
+                assert_eq!(refinemv_area_sad_with(be, areas, size), expected);
+            }
         }
     }
-    let areas = [(planes[0], stride), (&planes[1][offset..], stride)];
-    let got = refinemv_area_sad_with(crate::test_backend(), areas, size);
-    let portable = baseline_simd!(s => search_window::generic::area_sad(s, planes, [0, offset], [stride; 2], size));
-    assert_eq!((got, portable), (Some(sad), sad), "{size:?}");
-    let [first, second] = planes.map(|plane| {
-        let wide = plane.iter().map(|&sample| 4 * u16::from(sample) + 3);
-        wide.collect::<Vec<_>>()
-    });
-    let wide = [&first[..], &second[offset..]];
-    let got = refinemv_area_sad_with(crate::test_backend(), wide.map(|area| (area, stride)), size);
-    let portable =
-        baseline_simd!(s => search_window::generic::area_sad_u16(s, wide, [stride; 2], size));
-    assert_eq!((got, portable), (Some(4 * sad), 4 * sad), "wide {size:?}");
 }
 
 #[test]
 fn area_sad_matches_scalar_and_rejects_missing_samples() {
     const LEN: usize = 24 * 22;
-    let mut seed = 0x00a2_2429;
+    let (be, mut seed) = (crate::test_backend(), 0x00a2_2429);
     let mut random = || std::array::from_fn::<_, LEN, _>(|_| crate::lcg_next(&mut seed) as u8);
     let (a, b) = (random(), random());
     let edges = pat_u8(LEN, 24, 2);
@@ -59,17 +64,12 @@ fn area_sad_matches_scalar_and_rejects_missing_samples() {
         check_area_sad([&edges; 2], 24, 1, size);
         check_area_sad([&[0; LEN], &[255; LEN]], 24, 0, size);
         let end = (size[1] - 2) * 24 + size[0].max(16);
-        let sad = |end: usize| {
-            refinemv_area_sad_with(crate::test_backend(), [(&a[..end], 24), (&b, 24)], size)
-        };
+        let sad = |end| refinemv_area_sad_with(be, [(&a[..end], 24), (&b, 24)], size);
         assert!(sad(end).is_some() && sad(end - 1).is_none());
     }
     for size in [[16, 12], [12, 6], [20, 22]] {
         let areas = [(&a[..], 24), (&b[..], 24)];
-        assert_eq!(
-            refinemv_area_sad_with(crate::test_backend(), areas, size),
-            None
-        );
+        assert_eq!(refinemv_area_sad_with(be, areas, size), None);
     }
 }
 
@@ -283,7 +283,7 @@ fn block_entries_and_cells_match_oracle() {
         &mut [0u8; 256],
         16
     ));
-    fullpel_cells(crate::test_backend(), None);
+    host_backends().for_each(|be| fullpel_cells(be, None));
 }
 
 #[test]
@@ -306,64 +306,62 @@ fn kernel_timing_fullpel_cells() {
 
 fn fullpel_cells(backend: SimdBackend, fixture: Option<&Fixture<'_>>) {
     let reg = fixture.map(|base| (base, backend.kind().as_str()));
-    let wts: &[i16] = if fixture.is_some() {
-        &[8, 11]
-    } else {
-        &[-5, 0, 8, 11, 16, 40]
-    };
+    let mut seed = 0x9E37_79B9;
     for depth in [BitDepth::Eight, BitDepth::Ten] {
         let max = depth.max_sample();
-        let words = [1, 4].map(|salt| {
-            std::array::from_fn(|i| match (i * 7 + salt) % 5 {
-                0 => 0,
-                1 => max,
-                _ => ((i * 37 + salt * 101) % (usize::from(max) + 1)) as u16,
-            })
-        });
-        let bytes = words.map(|plane| plane.map(|v| v as u8));
-        for size in [4, 8] {
-            for &wt in wts {
-                if depth == BitDepth::Eight {
-                    check_fullpel_cell((depth, size, wt), &bytes, 0xa5, reg, |src, dst| {
-                        cell::fullpel_u8(
-                            backend,
-                            src,
-                            CELL_ORIGINS,
-                            size,
-                            i32::from(wt),
-                            dst,
-                            CELL_DST_STRIDE,
-                        )
-                    });
-                }
-                if depth == BitDepth::Ten || fixture.is_none() {
-                    check_fullpel_cell((depth, size, wt), &words, 0xabcd, reg, |src, dst| {
-                        cell::fullpel_u16(
-                            backend,
-                            src,
-                            CELL_ORIGINS,
-                            size,
-                            (i32::from(wt), max),
-                            dst,
-                            CELL_DST_STRIDE,
-                        )
-                    });
+        for kind in 0..if reg.is_some() { 1 } else { 4 } {
+            let words = [1, 4].map(|salt| {
+                std::array::from_fn(|i| match kind {
+                    1 => u16::MAX * u16::from((i + salt) % 2 == 0),
+                    2 => crate::lcg_next(&mut seed) as u16 & max,
+                    3 => crate::lcg_next(&mut seed) as u16,
+                    _ => match (i * 7 + salt) % 5 {
+                        0 => 0,
+                        1 => max,
+                        _ => ((i * 37 + salt * 101) % (usize::from(max) + 1)) as u16,
+                    },
+                })
+            });
+            let bytes = words.map(|plane| plane.map(|v| v as u8));
+            for size in [4, 8] {
+                for weight in (-1..=17).chain([-5, 40]) {
+                    if reg.is_some() && !matches!(weight, 8 | 11) {
+                        continue;
+                    }
+                    let key = (depth, size, weight);
+                    if depth == BitDepth::Eight {
+                        check_fullpel_cell(backend, key, &bytes, 0xa5, reg);
+                    }
+                    if depth == BitDepth::Ten || reg.is_none() {
+                        check_fullpel_cell(backend, key, &words, 0xabcd, reg);
+                    }
                 }
             }
         }
     }
 }
 
-fn check_fullpel_cell<T: Copy + Into<u16>>(
+fn check_fullpel_cell<T: crate::intra_dc_math::IntraLaneSample + Into<u16>>(
+    backend: SimdBackend,
     (depth, size, weight): (BitDepth, usize, i16),
     input: &[[T; CELL_SRC_STRIDE * CELL_SRC_ROWS]; 2],
     guard: T,
     reg: Option<(&Fixture<'_>, &str)>,
-    mut call: impl FnMut([(&[T], usize); 2], &mut [T]) -> bool,
 ) {
     let srcs = input.each_ref().map(|pl| (&pl[..], CELL_SRC_STRIDE));
+    let clip = (i32::from(weight), depth.max_sample());
     let mut dst = vec![guard; CELL_DST_STRIDE * size + 2];
-    let mut run = |out: &mut [T]| call(black_box(srcs), &mut out[1..]);
+    let run = |out: &mut [T]| {
+        cell::fullpel(
+            backend,
+            black_box(srcs),
+            CELL_ORIGINS,
+            size,
+            clip,
+            &mut out[1..],
+            CELL_DST_STRIDE,
+        )
+    };
     let check = |out: &[T], stored: bool| {
         let valid = (0..=16).contains(&weight);
         assert_eq!((stored, out[0].into()), (valid, guard.into()));

@@ -42,12 +42,15 @@ pub_enums! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[non_exhaustive]
     pub enum FramePayloadPrefix {
+        /// Prefix of `tile_group_obu()` (§ 5.19).
         TileGroup(TileGroupHeaderPrefix),
+        /// Prefix of a frame header without tile data (§ 5.18.1).
         FrameHeader(FrameHeaderPrefix),
     }
     /// Parsed OBU payload syntax modeled by `splot-core`.
     #[derive(Debug, Clone, PartialEq, Eq)]
     #[non_exhaustive]
+    #[expect(missing_docs, reason = "the variants are the OBU types of § 5.2.1")]
     pub enum ParsedObu {
         TemporalDelimiter,
         SequenceHeader(Box<SequenceHeader>),
@@ -69,11 +72,17 @@ pub_structs! {
     /// Parsed AV2 OBU header (AV2 v1.0.0 § 5.2.2).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     pub struct ObuHeader {
+        /// `obu_header_extension_flag`: the second header byte is present.
         pub has_header_extension: bool,
+        /// Type from the 5-bit `obu_type` field.
         pub obu_type: ObuType,
+        /// `obu_tlayer_id`.
         pub temporal_layer_id: TemporalLayerId,
+        /// `obu_mlayer_id`; 0 without the extension.
         pub embedded_layer_id: EmbeddedLayerId,
+        /// `obu_xlayer_id`; without the extension, 31 for an MSDO or a temporal delimiter, or 0.
         pub extended_layer_id: ExtendedLayerId,
+        /// Length of this header, 1 or 2.
         pub header_size_bytes: u8,
     }
 }
@@ -241,7 +250,9 @@ pub(crate) fn parse_obu_payload<'a, O: SyntaxObserver>(
             }));
         }
         t if t.is_frame_bearing() => {
-            let prefix = parse_frame_header_prefix_with_reader(&mut sr, t, first_picture_in_tu)?;
+            let prefix = sr.in_struct("frame_header_info", Some("5.18.2"), |sr| {
+                parse_frame_header_prefix_with_reader(sr, t, first_picture_in_tu)
+            })?;
             return Ok(ObuPayload::without_tail(PayloadStatus::PrefixParsed {
                 prefix: FramePayloadPrefix::FrameHeader(prefix),
                 blocked_on: BLOCKED_ON_ACTIVE_SEQUENCE_HEADER_STATE,

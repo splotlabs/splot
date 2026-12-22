@@ -3,10 +3,7 @@
 
 //! AV2 § 7.20.5 guided detail filter (GDF) SIMD kernels and column-tile runner.
 
-use fearless_simd::{
-    Simd, SimdIntWiden, i8x16, i8x32, i16x8, i16x16, i32x8, mask16x8, prelude::*, u8x16, u8x32,
-    u16x8, u16x16,
-};
+use fearless_simd::{Simd, i8x16, i8x32, i16x16, i32x8, prelude::*, u8x16, u8x32, u16x16};
 use splot_core::simd::SimdBackend;
 use splot_core::tables::loop_restoration::{
     GDF_ALPHA, GDF_BIAS, GDF_INTER_ERROR, GDF_INTRA_ERROR, GDF_WEIGHT,
@@ -15,7 +12,7 @@ use splot_core::tables::loop_restoration::{
 use crate::math::round2_signed_i32;
 use crate::{BitDepth, LoopRestorationPlaneBounds, LoopRestorationSource, ReconSample};
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(not(target_arch = "aarch64"), test))]
 #[path = "gdf_filter/inlane.rs"]
 mod inlane;
 #[cfg(target_arch = "aarch64")]
@@ -71,9 +68,10 @@ pub struct GdfRunConfig {
 
 type RunParamsKey = (usize, usize, i32, BitDepth);
 
+/// Each lane pair holds two directions for one 2×2 square, V/H or the diagonals.
 #[derive(Clone, Default)]
 #[repr(align(64))]
-struct GradChunk([[u16; 16]; 4]);
+struct GradChunk([[i16; 16]; 2]);
 
 #[derive(Default)]
 struct ClassScratch {
@@ -179,7 +177,7 @@ pub fn gdf_filter_run_with<'a, T: ReconSample>(
         let tiles = run.width.div_ceil(TILE_COLS);
         let ahead = usize::from(separate_cdef.is_none());
         let (buffers, tile_w) = ((1 + ahead).min(tiles), TILE_COLS.min(run.width));
-        let grads = 2 * ((tile_w >> 1).div_ceil(8) + 1);
+        let grads = tile_w.div_ceil(16) + 1;
         let errs = 2 * tile_w.next_multiple_of(16);
         if !grow_scratch(&mut scratch.source, buffers * area + ALIGN_PADDING)
             || !grow_scratch(&mut scratch.class_scratch.grads, grads)
@@ -352,9 +350,9 @@ fn fill_tile<S: ReconSample>(
     }))
 }
 
-struct TiledWindow<'a>(&'a [u16; TILE_SPAN]);
+struct TiledWindow<'a, const N: usize = TILE_SPAN>(&'a [u16; N]);
 
-impl TiledWindow<'_> {
+impl<const N: usize> TiledWindow<'_, N> {
     #[inline(always)]
     fn row(&self, index: usize) -> &[u16; 28] {
         self.0
@@ -419,11 +417,10 @@ fn window_range<S: Simd>(
     })
 }
 
-const OUTER_TAPS: [usize; 4] = [0, 1, 12, 13];
 const LINEAR_RANGE: u16 = 255;
 const ROUGH: u16 = u16::MAX;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(not(target_arch = "aarch64"),test))]
 #[rustfmt::skip]
 const TAP_GROUPS: [&[usize]; 8] = [
     &[0, 12], &[1, 13], &[2, 14], &[3, 15], &[4, 6, 7, 11], &[8, 10], &[9, 17], &[5, 16],
@@ -590,13 +587,11 @@ fn zero_limits(block: &GdfRunConfig) -> (i32, i32) {
 
 #[repr(C, align(32))]
 struct GdfSymParams {
-    clip_limit: u16,
-    lane_alpha: [[u16; 8]; GDF_COORDS.len() / 2],
-    lane_weights: [[[i16; 8]; GDF_COORDS.len() / 2]; 3],
-    outer_limit: u16,
+    #[cfg(target_arch = "aarch64")]
+    neon: neon::LaneParams,
     bias: [i32; 3],
     scale: i16,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(not(target_arch = "aarch64"), test))]
     slot: inlane::SlotParams,
     zero_range: i32,
     zero_gradient: i32,
@@ -615,8 +610,6 @@ impl GdfSymParams {
     }
 
     fn new(block: &GdfRunConfig) -> Self {
-        let alpha = &GDF_ALPHA[block.ref_dst_idx][block.qp_idx];
-        let table = &GDF_WEIGHT[block.ref_dst_idx][block.qp_idx];
         let scale: i16 = if block.ref_dst_idx == GDF_INTRA_REF_DST {
             8
         } else {
@@ -624,60 +617,18 @@ impl GdfSymParams {
         };
         let bias = GDF_BIAS[block.ref_dst_idx][block.qp_idx];
         let (zero_range, zero_gradient) = zero_limits(block);
-        let weight = |sum: usize, k: usize, class: usize| {
-            table[if sum < 2 { sum ^ (class & 1) } else { sum }][k][class] * 2 * scale
-        };
         Self {
-            clip_limit: alpha[..GDF_COORDS.len()]
-                .iter()
-                .flatten()
-                .fold(LINEAR_RANGE, |limit, &a| limit.min(a)),
-            lane_alpha: core::array::from_fn(|pair| {
-                core::array::from_fn(|lane| alpha[2 * pair + lane / 4][lane % 4])
-            }),
-            lane_weights: core::array::from_fn(|sum| {
-                core::array::from_fn(|pair| {
-                    core::array::from_fn(|lane| weight(sum, 2 * pair + lane / 4, lane % 4))
-                })
-            }),
-            outer_limit: OUTER_TAPS
-                .into_iter()
-                .flat_map(|k| alpha[k])
-                .fold(LINEAR_RANGE, u16::min),
+            #[cfg(target_arch = "aarch64")]
+            neon: neon::LaneParams::new(block, scale),
             bias,
             scale,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(not(target_arch = "aarch64"), test))]
             slot: inlane::SlotParams::new(block, scale),
             zero_range,
             zero_gradient,
         }
     }
 }
-
-const LANE_ZERO_WEIGHTS: u64 = {
-    let mut mask = 0;
-    let mut bit = 0;
-    while bit < 3 * GDF_COORDS.len() {
-        let (sum, k) = (bit / GDF_COORDS.len(), bit % GDF_COORDS.len());
-        let mut zero = true;
-        let mut table = 0;
-        while table < GDF_WEIGHT.len() * GDF_WEIGHT[0].len() {
-            let weights = &GDF_WEIGHT[table / GDF_WEIGHT[0].len()][table % GDF_WEIGHT[0].len()];
-            let mut class = 0;
-            while class < 4 {
-                let row = if sum < 2 { sum ^ (class & 1) } else { sum };
-                zero &= weights[row][k][class] == 0;
-                class += 1;
-            }
-            table += 1;
-        }
-        if zero {
-            mask |= 1 << bit;
-        }
-        bit += 1;
-    }
-    mask
-};
 
 trait RowPairs<S: Simd>: Copy {
     #[cfg(test)]
@@ -694,201 +645,6 @@ trait RowPairs<S: Simd>: Copy {
         classes: i32x8<S>,
         block_params: (&GdfRunConfig, &GdfSymParams),
     );
-}
-
-#[derive(Clone, Copy)]
-struct Rough;
-
-impl<S: Simd> RowPairs<S> for Rough {
-    #[cfg(test)]
-    fn registration(
-        self,
-        isa: splot_core::simd::SelectedBackend,
-    ) -> (String, crate::kernel_timing::KernelSource<'static>) {
-        (
-            format!("gdf.fearless.{isa}"),
-            crate::kernel_timing::KernelSource::generic(isa.as_str()),
-        )
-    }
-
-    #[inline(always)]
-    fn rows(
-        self,
-        simd: S,
-        window: &TiledWindow<'_>,
-        sink: ErrorRows<'_>,
-        classes: i32x8<S>,
-        (block, params): (&GdfRunConfig, &GdfSymParams),
-    ) {
-        sym_rows_with(simd, window, sink, classes, block, params);
-    }
-}
-
-type HalfSums<S> = [i32x8<S>; 3];
-
-fn rough_half<S: Simd, const CLIP: bool, const COMB: bool, const OUTER: bool>(
-    simd: S,
-    window: &TiledWindow<'_>,
-    (index, odd, start): (u8x16<S>, mask16x8<S>, usize),
-    init: &HalfSums<S>,
-    (pos, params): (&mut [[u16; 16]; 2], &GdfSymParams),
-) {
-    splot_core::in_scope!(simd, {
-        let half = &window.0[start..start + TILE_SPAN - 8];
-        let mut sums = [*init, *init];
-        let load = {
-            #[inline(always)]
-            |row: usize, col: usize| -> i16x8<S> {
-                let at = row * TILE_STRIDE + col;
-                u16x8::from_slice(simd, &half[at..at + 8]).bitcast()
-            }
-        };
-        let lookup = {
-            #[inline(always)]
-            |table: &[u16; 8], odd: bool| -> i16x8<S> {
-                let table = u16x8::from_slice(simd, table).bitcast::<u8x16<S>>();
-                let index = if odd { index + 8 } else { index };
-                simd.swizzle_dyn_within_blocks_u8x16(table, index).bitcast()
-            }
-        };
-        let lookup_weight = {
-            #[inline(always)]
-            |table: &[i16; 8], odd: bool| -> i16x8<S> {
-                let table = i16x8::from_slice(simd, table).bitcast::<u8x16<S>>();
-                let index = if odd { index + 8 } else { index };
-                simd.swizzle_dyn_within_blocks_u8x16(table, index).bitcast()
-            }
-        };
-        let centers = [load(TAP_REACH, TAP_REACH), load(TAP_REACH + 1, TAP_REACH)];
-        let zero = i16x8::splat(simd, 0);
-        macro_rules! taps {
-            ($($k:literal)*) => {$({
-                const K: usize = $k;
-                let (dy, dx) = GDF_COORDS[K];
-                let alpha = lookup(&params.lane_alpha[K / 2], K & 1 != 0);
-                let low = zero - alpha;
-                let weights: [i16x8<S>; 3] = core::array::from_fn(|sum| {
-                    if LANE_ZERO_WEIGHTS >> (sum * GDF_COORDS.len() + K) & 1 == 0 {
-                        lookup_weight(&params.lane_weights[sum][K / 2], K & 1 != 0)
-                    } else {
-                        zero
-                    }
-                });
-                for (row, (center, sums)) in centers.iter().zip(&mut sums).enumerate() {
-                    let at = TAP_REACH + row;
-                    let above = load(at - dy as usize, (TAP_REACH as isize - dx) as usize);
-                    let below = load(at + dy as usize, (TAP_REACH as isize + dx) as usize);
-                    let comb = if CLIP && (OUTER || !OUTER_TAPS.contains(&K)) {
-                        (above - *center).max(low).min(alpha) + (below - *center).max(low).min(alpha)
-                    } else {
-                        (above + below) - (*center + *center)
-                    };
-                    let comb = if COMB {
-                        comb.max(i16x8::splat(simd, -512)).min(i16x8::splat(simd, 511))
-                    } else {
-                        comb
-                    };
-                    for (sum, (total, weight)) in sums.iter_mut().zip(weights).enumerate() {
-                        if LANE_ZERO_WEIGHTS >> (sum * GDF_COORDS.len() + K) & 1 == 0 {
-                            let (first, second) = comb.widening_mul(weight);
-                            let product = simd.combine_i32x4(first, second);
-                            *total += product;
-                        }
-                    }
-                }
-            })*};
-        }
-        taps!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17);
-        for (sums, pos) in sums.into_iter().zip(pos) {
-            rough_index(simd, sums, odd, params).store_slice(&mut pos[start..start + 8]);
-        }
-    });
-}
-
-#[inline(always)]
-fn rough_index<S: Simd>(
-    simd: S,
-    sums: HalfSums<S>,
-    odd: mask16x8<S>,
-    params: &GdfSymParams,
-) -> u16x8<S> {
-    let scale = params.scale;
-    let [first, second, third] = sums.map(|sum| {
-        let rounded = (sum + (sum >> 31) + (1 << 15)).bitcast::<i16x16<S>>();
-        let (low, high) = simd.split_i16x16(rounded);
-        simd.unzip_high_i16x8(low, high)
-            .clamp(i16x8::splat(simd, -scale), i16x8::splat(simd, scale - 1))
-    });
-    let (first, second) = (odd.select(second, first), odd.select(first, second));
-    let radix = 2 * scale;
-    let offset = (scale * radix + scale) * radix + scale;
-    ((first * radix + second) * radix + third + offset).bitcast()
-}
-
-const HALF_INDEX: [u8; 16] = [0, 1, 0, 1, 4, 5, 4, 5, 8, 9, 8, 9, 12, 13, 12, 13];
-
-#[inline(never)]
-fn rough_rows<S: Simd>(
-    simd: S,
-    window: &TiledWindow<'_>,
-    mut sink: ErrorRows<'_>,
-    classes: i32x8<S>,
-    range: u16,
-    block: &GdfRunConfig,
-    params: &GdfSymParams,
-) {
-    splot_core::in_scope!(simd, {
-        let factor = 2 * i32::from(params.scale);
-        let odd = (classes & 1).simd_ne(i32x8::splat(simd, 0));
-        let [b0, b1, b2] = params.bias.map(|bias| i32x8::splat(simd, bias * factor));
-        let sums = [
-            odd.select(b1, b0),
-            odd.select(b0, b1),
-            (classes >> 2) * factor + b2,
-        ];
-        let class = (classes & 3) * 0x202 + 0x100;
-        let (low, high) = simd.split_u8x32(class.bitcast::<u8x32<S>>());
-        let pattern = u8x16::from_slice(simd, &HALF_INDEX);
-        let index = [low, high].map(|blocks| simd.swizzle_dyn_within_blocks_u8x16(blocks, pattern));
-        let parity =
-            index.map(|index| (index.bitcast::<u16x8<S>>() & 2).simd_ne(u16x8::splat(simd, 0)));
-        let init = {
-            #[inline(always)]
-            |half: usize| -> HalfSums<S> {
-                sums.map(|sum| {
-                    let (first, second) = simd.interleave_i32x8(sum, sum);
-                    if half == 0 { first } else { second }
-                })
-            }
-        };
-        let mut pos = [[0; 16]; 2];
-        macro_rules! halves {
-            ($($half:literal)*, $clip:literal, $comb:literal, $outer:literal) => {{
-                $(rough_half::<S, $clip, $comb, $outer>(
-                    simd,
-                    window,
-                    (index[$half], parity[$half], 8 * $half),
-                    &init($half),
-                    (&mut pos, params),
-                );)*
-            }};
-        }
-        match range {
-            0 => {
-                for half in 0..2 {
-                    rough_index(simd, init(half), parity[half], params)
-                        .store_slice(&mut pos[0][8 * half..8 * half + 8]);
-                }
-                pos[1] = pos[0];
-            }
-            _ if range > LINEAR_RANGE => halves!(0 1, true, true, true),
-            _ if range > params.outer_limit => halves!(0 1, true, false, true),
-            _ if range > params.clip_limit => halves!(0 1, true, false, false),
-            _ => halves!(0 1, false, false, false),
-        }
-        sink.row(simd, 0, &pos[0], block);
-        sink.row(simd, 1, &pos[1], block);
-    });
 }
 
 #[inline(always)]
@@ -988,25 +744,6 @@ impl GdfSample for u8 {
     }
 }
 
-#[inline(always)]
-fn sym_rows_with<S: Simd>(
-    simd: S,
-    window: &TiledWindow<'_>,
-    mut sink: ErrorRows<'_>,
-    classes: i32x8<S>,
-    block: &GdfRunConfig,
-    params: &GdfSymParams,
-) {
-    let range = window_range(simd, window, LINEAR_RANGE, |low, high| {
-        simd.reduce_max_u16x16(high) - simd.reduce_min_u16x16(low)
-    });
-    if params.unchanged(range, classes) {
-        sink.keep(simd);
-        return;
-    }
-    rough_rows(simd, window, sink, classes, range, block, params);
-}
-
 struct ErrorRows<'a>([&'a mut [i8; 16]; 2], &'a [i8; 1 << 16]);
 
 impl ErrorRows<'_> {
@@ -1048,26 +785,10 @@ impl ErrorRows<'_> {
     }
 }
 
-macro_rules! with_row_pairs {
-    ($backend:expr, $target:expr, |$simd:ident, $pairs:ident| $body:expr) => {
-        'selected: {
-            #[cfg(target_arch = "x86_64")]
-            if $target && let Some($simd) = $backend.avx2_token() {
-                let $pairs = inlane::InLane;
-                break 'selected splot_core::in_scope!($simd, $body);
-            }
-            #[cfg(target_arch = "aarch64")]
-            if $target && let Some($simd) = $backend.neon_token() {
-                let $pairs = neon::NativeRough;
-                break 'selected splot_core::in_scope!($simd, $body);
-            }
-            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-            let _ = $target;
-            let $pairs = Rough;
-            break 'selected splot_core::with_simd!($backend, $simd => $body);
-        }
-    };
-}
+#[cfg(target_arch = "aarch64")]
+const TARGET_ROWS: neon::NativeRough = neon::NativeRough;
+#[cfg(not(target_arch = "aarch64"))]
+const TARGET_ROWS: inlane::InLane<true> = inlane::InLane;
 
 #[cfg(test)]
 fn eval_window_rows<S: Simd, P: RowPairs<S>, O: GdfSample>(
@@ -1145,69 +866,62 @@ fn gradients<S: Simd>(simd: S, rows: [&[u16; 18]; 3]) -> [i16x16<S>; 4] {
 }
 
 #[inline(always)]
-fn tiled_gradient_sources(rows: &[[u16; TILE_STRIDE]; 4]) -> impl Iterator<Item = [&[u16; 18]; 4]> {
+fn pair_gradients<S: Simd>(
+    simd: S,
+    rows: &[[u16; TILE_STRIDE]; 4],
+    chunk: usize,
+) -> [i16x16<S>; 2] {
     const START: usize = TAP_REACH - 2;
     const _: () = assert!(START + TILE_COLS + 18 <= TILE_STRIDE);
-    let [a, b, c, d] = rows
-        .each_ref()
-        .map(|row| row[START..].array_windows::<18>().step_by(16));
-    a.zip(b.zip(c.zip(d))).map(|(a, (b, (c, d)))| [a, b, c, d])
-}
-
-#[inline(always)]
-fn pair_gradients<S: Simd>(simd: S, chunks: [&[u16; 18]; 4]) -> [i16x16<S>; 4] {
-    let [a, b, c, d] = chunks;
+    let start = START + 16 * chunk;
+    let [a, b, c, d] = rows.each_ref().map(|row| {
+        row.get(start..)
+            .and_then(<[u16]>::first_chunk::<18>)
+            .unwrap_or(&[0; 18])
+    });
     let first = gradients(simd, [a, b, c]);
     let second = gradients(simd, [b, c, d]);
-    core::array::from_fn(|i| first[i] + second[i])
-}
-
-#[inline(always)]
-fn store_gradients<S: Simd>(grad: [i16x16<S>; 4], out: &mut GradChunk) {
-    for (dir, out) in grad.into_iter().zip(&mut out.0) {
-        dir.bitcast::<u16x16<S>>().store_array(out);
-    }
+    core::array::from_fn(|pair| {
+        let d = 2 * pair;
+        let (a, b) = (first[d] + second[d], first[d + 1] + second[d + 1]);
+        let (a, b) = (a.pairwise_dot_product(1), b.pairwise_dot_product(1));
+        let (low, high) = if cfg!(target_endian = "little") {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        ((low & 0xffff) | (high << 16)).bitcast()
+    })
 }
 
 #[inline(never)]
 fn classify_tiled_gradient_row<S: Simd>(
     simd: S,
     rows: &[[u16; TILE_STRIDE]; 4],
-    current: &mut [GradChunk],
-    previous: &[GradChunk],
+    grads: &mut [GradChunk],
     classes: &mut [[i32; 8]],
     tables: &[[i16; 16]; 4],
 ) -> Option<()> {
-    const START: usize = TAP_REACH - 2;
-    const _: () = assert!(START + TILE_COLS + 18 <= TILE_STRIDE);
     if classes.len() > TILE_COLS / 16 {
         return None;
     }
     splot_core::in_scope!(simd, {
         let scan = {
             #[inline(always)]
-            |chunk: usize, out: &mut GradChunk, previous: &GradChunk| {
-                let start = START + 16 * chunk;
-                let rows = rows.each_ref().map(|row| {
-                    row.get(start..)
-                        .and_then(<[u16]>::first_chunk::<18>)
-                        .unwrap_or(&[0; 18])
-                });
-                let grad = pair_gradients(simd, rows);
-                store_gradients(grad, out);
-                splot_core::simd::lanes_from_fn(
+            |chunk: usize, state: &mut GradChunk| {
+                let grad = pair_gradients(simd, rows, chunk);
+                let sum = splot_core::simd::lanes_from_fn(
                     #[inline(always)]
-                    |d| grad[d] + u16x16::from_slice(simd, &previous.0[d]).bitcast::<i16x16<S>>(),
-                )
+                    |d| grad[d] + i16x16::from_slice(simd, &state.0[d]),
+                );
+                state.0 = grad.map(SimdBase::to_array);
+                sum
             }
         };
-        let (first, current) = current.split_first_mut()?;
-        let (prior, previous) = previous.split_first()?;
-        let mut sum = scan(0, first, prior);
-        for (i, ((classes, current), previous)) in
-            classes.iter_mut().zip(current).zip(previous).enumerate()
-        {
-            let next = scan(i + 1, current, previous);
+        let (first, grads) = grads.split_first_mut()?;
+        let mut sum = scan(0, first);
+        for (i, (classes, grad)) in classes.iter_mut().zip(grads).enumerate() {
+            let next = scan(i + 1, grad);
             *classes = classify_chunk(simd, sum, next, tables).to_array();
             sum = next;
         }
@@ -1218,32 +932,32 @@ fn classify_tiled_gradient_row<S: Simd>(
 #[inline(always)]
 fn classify_chunk<S: Simd>(
     simd: S,
-    sums: [i16x16<S>; 4],
-    next: [i16x16<S>; 4],
+    sums: [i16x16<S>; 2],
+    next: [i16x16<S>; 2],
     tables: &[[i16; 16]; 4],
 ) -> i32x8<S> {
-    let columns =
-        |d: usize| splot_core::in_scope!(simd, sums[d] + simd.slide_i16x16::<2>(sums[d], next[d]));
-    let pair = |d: usize, class_bit: i16| {
+    let pair = |d: usize| {
         splot_core::in_scope!(simd, {
-            let (a, b) = (columns(d), columns(d + 1));
-            let strengths = simd.unzip_low_i16x16(a, b) + simd.unzip_high_i16x16(a, b);
-            let (a, b) = simd.split_i16x16(strengths);
-            let index = a
-                .simd_le(b)
-                .select(i16x8::splat(simd, class_bit), i16x8::splat(simd, 0));
-            let packed = simd.combine_i16x8(a.zip_low(b), a.zip_high(b)) >> 4;
-            let clipped = packed.min(i16x16::from_slice(simd, &tables[d]));
+            let strengths = sums[d] + simd.slide_i16x16::<2>(sums[d], next[d]);
+            let signs = i16x16::splat(simd, 1).zip_low(i16x16::splat(simd, -1));
+            let cmp = strengths.pairwise_dot_product(signs);
+            let index = cmp
+                .simd_le(0)
+                .select(i32x8::splat(simd, 1 << d), i32x8::splat(simd, 0));
+            let packed = strengths >> 4;
+            let clipped = packed.min(i16x16::from_slice(simd, &tables[2 * d]));
             (
                 index,
-                simd.pairwise_dot_product_i16x16(clipped, i16x16::from_slice(simd, &tables[d + 1])),
+                simd.pairwise_dot_product_i16x16(
+                    clipped,
+                    i16x16::from_slice(simd, &tables[2 * d + 1]),
+                ),
             )
         })
     };
-    let (first, bias0) = pair(0, 1);
-    let (second, bias1) = pair(2, 2);
-    let (low, high) = (first | second).widen();
-    let index = simd.combine_i32x4(low, high);
+    let (first, bias0) = pair(0);
+    let (second, bias1) = pair(1);
+    let index = first | second;
     ((bias0 + bias1) << 2) | index
 }
 
@@ -1284,8 +998,8 @@ fn filter_run(
     output: &mut GdfOut<'_>,
     scratch: &mut ClassScratch,
 ) -> Option<()> {
-    with_row_pairs!(backend, true, |simd, pairs| filter_run_with(
-        simd, pairs, source, run, output, scratch,
+    splot_core::with_simd!(backend, simd => filter_run_with(
+        simd, TARGET_ROWS, source, run, output, scratch,
     ))
 }
 
@@ -1306,9 +1020,7 @@ fn filter_run_with<S: Simd, P: RowPairs<S>>(
         .as_chunks::<TILE_STRIDE>()
         .0
         .get(..block.height.checked_add(2 * TAP_REACH)?)?;
-    let chunks = (run >> 1).div_ceil(8) + 1;
-    let (first, second) = scratch.grads.get_mut(..2 * chunks)?.split_at_mut(chunks);
-    let mut buffers = [first, second];
+    let grads = scratch.grads.get_mut(..run.div_ceil(16) + 1)?;
     let error_row = run.next_multiple_of(16);
     let (top_errors, bottom_errors) = scratch
         .errors
@@ -1326,23 +1038,16 @@ fn filter_run_with<S: Simd, P: RowPairs<S>>(
     }
     let table = scratch.table.first_chunk()?;
     let rows = source.get(TAP_REACH - 2..)?.first_chunk()?;
-    for (source, out) in tiled_gradient_sources(rows).zip(&mut *buffers[0]) {
-        store_gradients(pair_gradients(simd, source), out);
+    for (i, out) in grads.iter_mut().enumerate() {
+        out.0 = pair_gradients(simd, rows, i).map(SimdBase::to_array);
     }
     let chunk_classes = scratch.classes.get_mut(..run.div_ceil(16))?;
     let full = run / 16 * 16;
     for (row_pair, rows) in source.array_windows::<WINDOW_ROWS>().step_by(2).enumerate() {
-        let [first, second] = &mut buffers;
-        let (current, previous) = if row_pair & 1 == 0 {
-            (second, first)
-        } else {
-            (first, second)
-        };
         classify_tiled_gradient_row(
             simd,
             rows[TAP_REACH..].first_chunk()?,
-            current,
-            previous,
+            grads,
             chunk_classes,
             &params.classes,
         )?;
@@ -1428,12 +1133,11 @@ fn with_bound_rows(
             );
         });
     }
-    with_row_pairs!(backend, target, |simd, pairs| bind(
-        simd,
-        pairs,
-        backend.kind(),
-        measure
-    ));
+    splot_core::with_simd!(backend, simd => if target {
+        bind(simd, TARGET_ROWS, backend.kind(), measure);
+    } else {
+        bind(simd, inlane::InLane::<false>, backend.kind(), measure);
+    });
 }
 
 #[cfg(test)]
@@ -1447,9 +1151,7 @@ mod tests {
 
     fn check_run<T: ReconSample>(
         backend: SimdBackend,
-        bounds: &LoopRestorationPlaneBounds,
-        run: &GdfRunConfig,
-        separate: bool,
+        (bounds, run, separate): (&LoopRestorationPlaneBounds, &GdfRunConfig, bool),
         (deb, cdf, base): (&[T], &[T], &[T]),
         want: &[u16],
         scratch: &mut GdfTileScratch,
@@ -1478,6 +1180,9 @@ mod tests {
     #[test]
     fn gdf_run_matches_scalar_oracle_across_lane_and_tile_boundaries() {
         let backend = crate::test_backend();
+        let floor = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Sse2)
+            .ok()
+            .filter(|&floor| floor != backend);
         let mut seed = 0x1234_5678u64;
         let mut scratch = GdfTileScratch::default();
         let mk_bounds = |lx0, lx1, ly1, sy0, sy1| {
@@ -1509,9 +1214,14 @@ mod tests {
                 10 - bit_depth.bits(),
             );
             let levels = [max_s, 32 >> shift, 255 >> shift, 256 >> shift, 260 >> shift];
-            for (width, height, separate) in
-                [(6, 4, true), (16, 4, false), (34, 6, true), (274, 4, false)]
-            {
+            for (width, height, separate) in [
+                (2, 2, true),
+                (6, 4, true),
+                (16, 4, false),
+                (34, 6, true),
+                (256, 2, true),
+                (274, 4, false),
+            ] {
                 let bounds = mk_bounds(0, width - 1, height + 3, 2, height + 1);
                 let run = GdfRunConfig {
                     x: 0,
@@ -1566,27 +1276,15 @@ mod tests {
                             }
                         }
                     }
-                    check_run(
-                        backend,
-                        &bounds,
-                        &run,
-                        separate,
-                        (&deblocked, &cdef, &base),
-                        &want,
-                        &mut scratch,
-                    );
-                    if bit_depth == BitDepth::Eight {
-                        let to8 = |s: &[u16]| s.iter().map(|&v| v as u8).collect::<Vec<_>>();
-                        let (d8, c8, b8) = (to8(&deblocked), to8(&cdef), to8(&base));
-                        check_run(
-                            backend,
-                            &bounds,
-                            &run,
-                            separate,
-                            (&d8, &c8, &b8),
-                            &want,
-                            &mut scratch,
-                        );
+                    let cfg = (&bounds, &run, separate);
+                    let inputs = (&deblocked[..], &cdef[..], &base[..]);
+                    for be in core::iter::once(backend).chain(floor) {
+                        check_run(be, cfg, inputs, &want, &mut scratch);
+                        if bit_depth == BitDepth::Eight {
+                            let [a, b, c] = [inputs.0, inputs.1, inputs.2]
+                                .map(|s| s.iter().map(|&v| v as u8).collect::<Vec<_>>());
+                            check_run(be, cfg, (&a, &b, &c), &want, &mut scratch);
+                        }
                     }
                     if bit_depth == BitDepth::Eight && !separate && pat == 0 && width == 16 {
                         let bad_run = GdfRunConfig {

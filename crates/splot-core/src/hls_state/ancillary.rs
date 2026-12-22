@@ -25,43 +25,108 @@ pub type MetadataLayers = [u8; 31];
 pub_enums! {
     /// Persistence scope of a metadata unit (`muh_persistence_idc`; AV2 § 6.16.3).
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub enum MetadataPersistence { Global, Basic, No, Enhanced, Reserved }
+    pub enum MetadataPersistence {
+        /// 0: stays until another global unit of the same type replaces it.
+        Global,
+        /// 1: stays until a unit of the same type for the same layers replaces it, or until a cancel.
+        Basic,
+        /// 2: applies only to the current frame.
+        No,
+        /// 3: handled like `Basic`; the syntax also permits updates without full replacement.
+        Enhanced,
+        /// 4 to 7: the unit is not kept.
+        Reserved,
+    }
     /// Parsed metadata store or cancel action from an `OBU_METADATA_*`.
     #[derive(Clone, Debug)]
     pub enum MetadataAction {
+        /// Removes the units of this type that are not global.
         Cancel(MetadataType),
-        Store { persistence: MetadataPersistence, layers: MetadataLayers, unit: MetadataUnit },
+        /// Keeps a unit.
+        Store {
+            /// How long the unit applies.
+            persistence: MetadataPersistence,
+            /// Embedded layers that the unit applies to, for each extended layer.
+            layers: MetadataLayers,
+            /// The parsed unit.
+            unit: MetadataUnit,
+        },
     }
     /// Violation detected when observing an `OBU_QUANTIZATION_MATRIX` (§ 6.12).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum QmObserveViolation {
+        /// A second OBU with `qm_bit_map` 0 came before the next coded frame.
         DuplicateResetBetweenFrames,
-        DuplicateLevelBetweenFrames { overlap_mask: u16 },
+        /// A second OBU for the same level came before the next coded frame.
+        DuplicateLevelBetweenFrames {
+            /// Bit `1 << level` is set for each repeated level.
+            overlap_mask: u16,
+        },
     }
     /// Violation detected when checking a frame's `setup_qm_params()` references (§ 6.17.6.2).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum FrameQmViolation {
-        LevelUnavailable { level: usize },
-        PlaneCountMismatch { level: usize, recorded: u8, expected: u8 },
-        MlayerDependencyMissing { level: usize, qm_mlayer: u8 },
-        TlayerDependencyMissing { level: usize, qm_tlayer: u8 },
+        /// The frame uses a level that no OBU supplied.
+        LevelUnavailable {
+            /// Level that the frame uses, 0 to 14.
+            level: usize,
+        },
+        /// The OBU supplied the level for a different number of planes.
+        PlaneCountMismatch {
+            /// Level that the frame uses, 0 to 14.
+            level: usize,
+            /// Planes that the OBU supplied, 1 or 3.
+            recorded: u8,
+            /// `NumPlanes` of the sequence.
+            expected: u8,
+        },
+        /// The embedded layer of the frame does not depend on that of the OBU.
+        MlayerDependencyMissing {
+            /// Level that the frame uses, 0 to 14.
+            level: usize,
+            /// `obu_mlayer_id` of the OBU.
+            qm_mlayer: u8,
+        },
+        /// The temporal layer of the frame does not depend on that of the OBU.
+        TlayerDependencyMissing {
+            /// Level that the frame uses, 0 to 14.
+            level: usize,
+            /// `obu_tlayer_id` of the OBU.
+            qm_tlayer: u8,
+        },
     }
     /// Failure reason when resolving a frame's referenced multi-frame header (§ 7.3.8.7).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum MfhResolveError { Unavailable, SequenceMismatch, LayerDependency }
+    pub enum MfhResolveError {
+        /// No multi-frame header with the ID that the frame uses was received.
+        Unavailable,
+        /// `mfh_seq_header_id` is not the ID of the active sequence header.
+        SequenceMismatch,
+        /// The layers of the frame do not depend on those of the multi-frame header.
+        LayerDependency,
+    }
 }
 pub_structs! {
     /// One retained metadata item inside [`MetadataScopeStore`].
     #[derive(Clone, Debug)]
     pub struct ActiveMetadata {
-        pub unit: MetadataUnit, pub persistence: MetadataPersistence, pub layers: MetadataLayers,
+        /// The parsed unit.
+        pub unit: MetadataUnit,
+        /// How long the unit applies.
+        pub persistence: MetadataPersistence,
+        /// Embedded layers that the unit applies to, for each extended layer.
+        pub layers: MetadataLayers,
+        /// Temporal unit that contained the unit.
         pub tu_index: u64,
     }
     /// Per-xlayer content-interpretation state with § 6.14 constancy and § 7.3.8.11 inheritance.
     #[derive(Clone, Debug, Default)]
     pub struct ContentInterpretationState {
+        /// Content interpretation in force for each `obu_mlayer_id`.
         pub active: [Option<ContentInterpretation>; 8],
+        /// Content interpretation from the current temporal unit for each `obu_mlayer_id`.
         pub in_current_tu: [Option<ContentInterpretation>; 8],
+        /// Layer dependencies and first temporal unit of the CVS; `None` when no layer can inherit.
         pub inheritance: Option<(MLayerPresenceMap, u64)>,
     }
 }

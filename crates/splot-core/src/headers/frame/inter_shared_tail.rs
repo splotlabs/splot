@@ -32,9 +32,14 @@ pub_structs! {
     /// Parsed § 5.18.2 inter-tail coding-mode arms after `ccso_params()`.
     #[derive(Debug, Clone, PartialEq, Eq)]
     #[non_exhaustive]
+    #[expect(
+        missing_docs,
+        reason = "the other fields are syntax elements and variables of § 5.18.2"
+    )]
     pub struct InterTail {
         pub tx_mode: TxMode, pub reference_select: bool, pub skip_mode_present: bool,
         pub allow_bawp: bool, pub allow_warpmv_mode: bool, pub reduced_tx_set: u8,
+        /// `global_motion_params()` (§ 5.18.9.1).
         pub global_motion: GlobalMotionParams,
     }
 }
@@ -202,13 +207,18 @@ fn parse_inter_tail_arms<O: SyntaxObserver>(
 ) -> Result<()> {
     let inter = &seq.inter;
     let tx_mode = read_tx_mode_with_reader(sr, coded_lossless)?;
-    let reference_select = sr.read_flag("reference_select")?;
-    let skip_mode_present = sr.read_flag_or(
-        frame_type != FrameType::Switch,
-        "skip_mode_present",
-        "FrameType == SWITCH_FRAME",
-        false,
-    )?;
+    let reference_select = sr.in_struct("frame_reference_mode", Some("5.18.8.3"), |sr| {
+        sr.read_flag("reference_select")
+    })?;
+    let skip_mode_present = sr.in_struct("skip_mode_params", Some("5.18.8.2"), |sr| {
+        let allowed = frame_type != FrameType::Switch;
+        sr.read_flag_or(
+            allowed,
+            "skip_mode_present",
+            "FrameType == SWITCH_FRAME",
+            false,
+        )
+    })?;
     let allow_bawp = sr.read_flag_or(inter.enable_bawp, "allow_bawp", "!enable_bawp", false)?;
     let delta_warp = control
         .frame_enabled_motion_modes

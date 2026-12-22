@@ -55,7 +55,16 @@ pub fn ccso_quant_step(scale_idx: u8, quant_idx: u8) -> u16 {
 pub_enums! {
     /// `FrameRestorationType[plane]` (AV2 § 5.18.7.11).
     #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum FrameRestorationType { #[default] None, PcWiener, WienerNonsep, Switchable }
+    pub enum FrameRestorationType {
+        /// `RESTORE_NONE`: no filter.
+        #[default] None,
+        /// `RESTORE_PC_WIENER`: fixed filters that the sample classes select.
+        PcWiener,
+        /// `RESTORE_WIENER_NONSEP`: filters with signaled coefficients.
+        WienerNonsep,
+        /// `RESTORE_SWITCHABLE`: each restoration unit selects its type.
+        Switchable,
+    }
 }
 enum_labels! {
     /// Returns a stable snake-case label.
@@ -82,23 +91,41 @@ impl FrameRestorationType {
 pub_structs! {
     /// Frame geometry inputs for `lr_params()` (§ 5.18.7.11).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct LrGeometry { pub sb_size: SuperblockSize, pub subsampling_x: u8, pub subsampling_y: u8 }
+    pub struct LrGeometry {
+        /// Superblock size of the frame.
+        pub sb_size: SuperblockSize,
+        /// 1 when chroma has half the horizontal resolution, or 0.
+        pub subsampling_x: u8,
+        /// 1 when chroma has half the vertical resolution, or 0.
+        pub subsampling_y: u8,
+    }
     /// One plane's parsed `lr_params()` state (AV2 § 5.18.7.11).
     #[derive(Debug, Default, Clone, PartialEq, Eq)]
     pub struct LrPlaneParams {
-        pub restoration_type: FrameRestorationType, pub frame_filters_on: bool,
-        pub num_filter_classes: Option<u8>, pub frame_filter_bank: Option<WienerNsFrameFilterBank>,
+        /// Filter types that the units of the plane can use.
+        pub restoration_type: FrameRestorationType,
+        /// The frame header supplies filters for all units of the plane.
+        pub frame_filters_on: bool,
+        /// `NumFilterClasses`; `None` for chroma or without frame filters.
+        pub num_filter_classes: Option<u8>,
+        /// Signaled or copied filters; `None` when they are not available.
+        pub frame_filter_bank: Option<WienerNsFrameFilterBank>,
+        /// Index in `ref_frame_idx` of the frame that supplies the filters; `None` for signaled filters.
         pub rst_ref_pic_idx: Option<u8>,
     }
     /// Parsed `lr_params()` (AV2 § 5.18.7.11).
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct LrParams {
+        /// `UsesLr`: at least one plane uses restoration.
         pub uses_lr: bool,
+        /// One entry for each plane; empty when the sequence or a lossless frame disables restoration.
         pub planes: crate::tile::InlineVec<LrPlaneParams, MAX_LR_PLANES>,
+        /// `LoopRestorationSize` for Y, U and V in samples.
         pub loop_restoration_size: [u32; 3],
     }
     /// One plane's parsed `ccso_params()` state (AV2 § 5.18.7.12).
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    #[expect(missing_docs, reason = "the fields are syntax elements of § 5.18.7.12")]
     pub struct CcsoPlaneParams {
         pub ccso_planes: bool, pub reuse_ccso: bool, pub sb_reuse_ccso: bool,
         pub ccso_ref_idx: Option<u32>, pub ccso_bo_only: Option<bool>,
@@ -109,7 +136,9 @@ pub_structs! {
     /// Parsed `ccso_params()` (AV2 § 5.18.7.12).
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct CcsoParams {
+        /// `None` when the sequence or a lossless frame disables CCSO.
         pub ccso_frame_flag: Option<bool>,
+        /// One entry for each plane; empty when CCSO is off.
         pub planes: crate::tile::InlineVec<CcsoPlaneParams, MAX_CCSO_PLANES>,
     }
 }
@@ -269,9 +298,9 @@ pub(crate) fn parse_lr_params_for_inter_with_reader<O: SyntaxObserver>(
                 >> read_lr_size_shift(
                     sr,
                     geometry.sb_size,
-                    "lr_use_half_size",
-                    "lr_use_max_size",
-                    "lr_use_quarter_size",
+                    "lr_luma_use_half_size",
+                    "lr_luma_use_max_size",
+                    "lr_luma_use_quarter_size",
                 )?;
         }
         if uses_chroma_lr {
@@ -279,9 +308,9 @@ pub(crate) fn parse_lr_params_for_inter_with_reader<O: SyntaxObserver>(
                 >> read_lr_size_shift(
                     sr,
                     geometry.sb_size,
-                    "lr_uv_use_half_size",
-                    "lr_uv_use_max_size",
-                    "lr_uv_use_quarter_size",
+                    "lr_chroma_use_half_size",
+                    "lr_chroma_use_max_size",
+                    "lr_chroma_use_quarter_size",
                 )?;
         }
         lr_size[2] = lr_size[1];
@@ -330,18 +359,10 @@ fn copy_temporal_frame_filter(
     let Some(facts) = state.valid_facts(slot) else {
         return;
     };
-    let counts = facts.lr_frame_filter_class_counts;
-    let ref_plane = if counts.get(plane).copied().unwrap_or(0) > 0 {
-        plane
-    } else if plane == 1 || plane == 2 {
-        3 - plane
-    } else {
+    let Some(ref_plane) = facts.lr_filter_plane(plane) else {
         return;
     };
-    let class_count = counts.get(ref_plane).copied().unwrap_or(0);
-    if class_count == 0 {
-        return;
-    }
+    let class_count = facts.lr_frame_filter_class_counts[ref_plane];
     if plane == 0 {
         pp.num_filter_classes = Some(class_count);
     }

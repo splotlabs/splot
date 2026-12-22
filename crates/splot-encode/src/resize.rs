@@ -136,8 +136,7 @@ pub(crate) fn fill_unscaled_global_models(
     {
         *model = pair
             .filter(|_| ref_slot_matches_size(refs, slot, max_size))
-            .and_then(|pair| models.get(&pair))
-            .copied();
+            .and_then(|pair| models.get(&pair)?.model);
     }
 }
 

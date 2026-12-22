@@ -9,7 +9,7 @@ use super::global_motion::{
 };
 use super::info::{FrameHeaderCore, FrameType};
 use super::inter::TipFrameMode;
-use super::restoration::{LrParams, SlotFrameFilterTaps};
+use super::restoration::{CcsoParams, LrParams, SlotFrameFilterTaps};
 use crate::headers::sequence::{MAX_NUM_MLAYERS, MAX_REF_FRAMES, MLayerPresenceMap};
 use crate::types::{EmbeddedLayerId, ObuType};
 use std::sync::Arc;
@@ -22,29 +22,58 @@ pub const IDENTITY_GLOBAL_MOTION: (u32, SavedGlobalMotionOrderHints, SavedGlobal
 pub_structs! {
     /// Modeled § 7.23 header facts stored in one valid reference slot.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[expect(
+        missing_docs,
+        reason = "the other fields are the values that § 7.23 saves for each reference frame"
+    )]
     pub struct RefSlotFacts {
-        pub order_hint: u32, pub order_hint_lsb: u32, pub width: u32, pub height: u32,
-        pub base_q_idx: u32, pub delta_q_u_ac: i32, pub delta_q_v_ac: i32,
-        pub implicit_output_frame: bool, pub immediate_output_frame: bool,
-        pub frame_type: FrameType, pub long_term_id: Option<u32>,
-        pub lr_frame_filter_class_counts: [u8; 3], pub mlayer_id: u8,
-        pub tlayer_id: u8, pub num_total_refs: u32,
+        /// `RefOrderHint`; [`RESTRICTED_ORDER_HINT`] after a restricted switch frame.
+        pub order_hint: u32,
+        /// `RefOrderHintLsbs`.
+        pub order_hint_lsb: u32,
+        pub width: u32, pub height: u32, pub base_q_idx: u32, pub delta_q_u_ac: i32,
+        pub delta_q_v_ac: i32, pub implicit_output_frame: bool, pub immediate_output_frame: bool,
+        pub frame_type: FrameType,
+        /// `RefLongTermId`; `None` for no ID.
+        pub long_term_id: Option<u32>,
+        /// Classes with saved Wiener filters for Y, U and V; 0 for no filter.
+        pub lr_frame_filter_class_counts: [u8; 3],
+        /// `SavedCcsoPlanes` for Y, U and V.
+        pub ccso_planes: [bool; 3],
+        pub mlayer_id: u8, pub tlayer_id: u8, pub num_total_refs: u32,
     }
     /// Canonical per-extended-layer § 7.23 reference-frame header state.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct ReferenceHeaderState {
-        pub slots: [RefSlotState; MAX_REF_FRAMES], pub counters: [u32; MAX_REF_FRAMES],
-        pub next_counter: u32, pub num_ref_frames: u8,
+        /// State of each slot; those from `num_ref_frames` up are not used.
+        pub slots: [RefSlotState; MAX_REF_FRAMES],
+        /// `RefCounter`: equal for slots that the same frame refreshed.
+        pub counters: [u32; MAX_REF_FRAMES],
+        /// Counter value for the next frame.
+        pub next_counter: u32,
+        /// `NumRefFrames`: number of slots that the sequence uses.
+        pub num_ref_frames: u8,
+        /// Slots that an open-loop key frame and its temporal unit refreshed, for each embedded layer.
         pub open_loop_refresh: Option<[u32; MAX_NUM_MLAYERS]>,
+        /// `allowedFrames`: slots that the frame can refer to; `None` for all.
         pub allowed_frames: Option<u32>,
+        /// Saved Wiener filters of each slot; `None` when no slot has any.
         pub lr_frame_filter_taps: Option<Arc<[SlotFrameFilterTaps]>>,
+        /// `SavedOrderHints` and `SavedGmParams` of each slot; `None` when all are the identity.
         pub saved_gm: Option<Arc<[(SavedGlobalMotionOrderHints, SavedGlobalMotionParams); MAX_REF_FRAMES]>>,
     }
 }
 pub_enums! {
     /// One reference-frame slot's modeled § 7.23 validity and facts.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum RefSlotState { Unknown, Invalid, Valid(RefSlotFacts) }
+    pub enum RefSlotState {
+        /// The contents are not known, for example because the stream started later.
+        Unknown,
+        /// The slot has no reference frame: `RefValid` is 0.
+        Invalid,
+        /// The slot has a reference frame with these values.
+        Valid(RefSlotFacts),
+    }
 }
 impl RefSlotFacts {
     /// Constructs minimal valid slot facts for `width x height` at `order_hint`.
@@ -62,6 +91,7 @@ impl RefSlotFacts {
             frame_type: FrameType::Key,
             long_term_id: None,
             lr_frame_filter_class_counts: [0; 3],
+            ccso_planes: [false; 3],
             mlayer_id: 0,
             tlayer_id: 0,
             num_total_refs: IDENTITY_GLOBAL_MOTION.0,
@@ -80,17 +110,32 @@ impl RefSlotFacts {
         matches!(self.frame_type, FrameType::Key | FrameType::IntraOnly)
     }
     /// Extracts per-plane Wiener-NS frame filter class counts from parsed `lr_params`.
-    pub fn lr_class_counts(lr_params: Option<&LrParams>) -> [u8; 3] {
+    ///
+    /// Returns `None` when luma copies its filters from a reference with an unknown class count.
+    pub fn lr_class_counts(lr_params: Option<&LrParams>) -> Option<[u8; 3]> {
         let mut counts = [0; 3];
-        for (c, p) in counts
-            .iter_mut()
-            .zip(lr_params.into_iter().flat_map(|lr| &lr.planes))
-        {
+        let planes = lr_params.into_iter().flat_map(|lr| &lr.planes);
+        for (plane, (c, p)) in counts.iter_mut().zip(planes).enumerate() {
             if p.frame_filters_on {
-                *c = p.num_filter_classes.unwrap_or(1);
+                *c = if plane == 0 { p.num_filter_classes? } else { 1 };
             }
         }
-        counts
+        Some(counts)
+    }
+    /// The plane whose saved Wiener filters `plane` copies: its own, or the other chroma plane (AV2 § 5.18.7.11).
+    ///
+    /// Returns `None` when `RefFrameFiltersOn` is 0 for them.
+    pub fn lr_filter_plane(&self, plane: usize) -> Option<usize> {
+        let other = *[0, 2, 1].get(plane)?;
+        let counts = &self.lr_frame_filter_class_counts;
+        [plane, other].into_iter().find(|&p| counts[p] > 0)
+    }
+    /// `ccso_planes` for Y, U and V, all `false` without CCSO parameters.
+    pub fn saved_ccso_planes(ccso: Option<&CcsoParams>) -> [bool; 3] {
+        std::array::from_fn(|plane| {
+            ccso.and_then(|c| c.planes.get(plane))
+                .is_some_and(|p| p.ccso_planes)
+        })
     }
 }
 impl RefSlotState {

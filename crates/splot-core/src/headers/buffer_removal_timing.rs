@@ -10,15 +10,32 @@ pub_enums! {
     #[derive(Debug, Clone, PartialEq, Eq)]
     #[non_exhaustive]
     pub enum BufferRemovalTiming {
-        ExtendedLayer { br_time: u32 },
-        OperatingPointSet { br_ops_id: u8, br_ops_cnt: u8, op_times: Vec<BufferRemovalOpTiming> },
+        /// One time for the extended layer of the OBU: `br_ops_dependent_flag` is 0.
+        ExtendedLayer {
+            /// Removal time in decoding clock ticks.
+            br_time: u32,
+        },
+        /// Times for the operating points of a set: `br_ops_dependent_flag` is 1.
+        OperatingPointSet {
+            /// `ops_id` of the set.
+            br_ops_id: u8,
+            /// Number of operating points in the set.
+            br_ops_cnt: u8,
+            /// One entry for each operating point.
+            op_times: Vec<BufferRemovalOpTiming>,
+        },
     }
 }
 pub_structs! {
     /// Per-operating-point entry of an OPS-dependent buffer removal timing OBU (AV2 § 5.12).
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct BufferRemovalOpTiming {
-        pub index: u8, pub decoder_model_present: bool, pub br_time_op: Option<u32>,
+        /// Index of the operating point in the set.
+        pub index: u8,
+        /// `br_decoder_model_present_op_flag`.
+        pub decoder_model_present: bool,
+        /// Removal time in decoding clock ticks; `None` without a decoder model.
+        pub br_time_op: Option<u32>,
     }
 }
 impl BufferRemovalTiming {
@@ -64,11 +81,11 @@ pub(crate) fn parse_buffer_removal_timing_with_reader<O: SyntaxObserver>(
             let br_ops_id = sr.read_bits_u8("br_ops_id", 4)?;
             let br_ops_cnt = sr.read_bits_u8("br_ops_cnt", 3)?;
             let op_times = sr.read_loop_vec("op", usize::from(br_ops_cnt), |sr, idx| {
-                let decoder_model_present = sr.read_flag("br_decoder_model_present_flag")?;
+                let decoder_model_present = sr.read_flag("br_decoder_model_present_op_flag")?;
                 let br_time_op = if decoder_model_present {
                     Some(sr.read_rg("br_time_op", 4)?)
                 } else {
-                    sr.absent("br_time_op", "!br_decoder_model_present_flag");
+                    sr.absent("br_time_op", "!br_decoder_model_present_op_flag");
                     None
                 };
                 Ok(BufferRemovalOpTiming {

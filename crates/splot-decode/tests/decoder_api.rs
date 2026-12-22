@@ -178,10 +178,10 @@ helpers! {
 
 test_fns! {
     fn borrowed_frames_and_film_grain_api() {
-        fn wr<T: ReconSample>(fr: &DecodedFrame<T>, raw: &mut Vec<u8>, y4m: &mut Y4mWriter<Vec<u8>>) -> String {
+        fn wr<T: ReconSample>(be: splot_decode::SimdBackend, fr: &DecodedFrame<T>, raw: &mut Vec<u8>, y4m: &mut Y4mWriter<Vec<u8>>) -> String {
             let start = raw.len();
-            fr.write_raw(raw).unwrap();
-            y4m.write_frame(fr).unwrap();
+            fr.write_raw(be, raw).unwrap();
+            y4m.write_frame(be, fr).unwrap();
             common::sha256_hex(&raw[start..])
         }
         let ps = |w, h| PlaneSize::new(w, h).unwrap();
@@ -193,8 +193,8 @@ test_fns! {
             let mut y4m = Y4mWriter::new(Vec::new(), Y4mStreamHeader::new(fmt, rate)).unwrap();
             let mut raw = Vec::new();
             let hashes: Vec<_> = pics.iter().map(|p| match p.decoded_frame().unwrap() {
-                PictureFrame::Eight(f) => wr(f, &mut raw, &mut y4m),
-                PictureFrame::Ten(f) => wr(f, &mut raw, &mut y4m),
+                PictureFrame::Eight(f) => wr(p.simd_backend(), f, &mut raw, &mut y4m),
+                PictureFrame::Ten(f) => wr(p.simd_backend(), f, &mut raw, &mut y4m),
             }).collect();
             assert_eq!(raw, batch_raw_opt(fx, &opts));
             let mut exp_y4m = Vec::new();
@@ -218,7 +218,7 @@ test_fns! {
         assert_eq!(f10.y().samples().as_ptr() as usize, luma_storage(&pics[0]));
         let mut buf = [0; 64];
         let mut y4m = Y4mWriter::from_frame(buf.as_mut_slice(), f10, Y4mFrameRate::new(30, 1).unwrap()).unwrap();
-        assert!(matches!(y4m.write_frame(f10), Err(Y4mError::Io { source }) if source.kind() == std::io::ErrorKind::WriteZero));
+        assert!(matches!(y4m.write_frame(pics[0].simd_backend(), f10), Err(Y4mError::Io { source }) if source.kind() == std::io::ErrorKind::WriteZero));
         assert_eq!(y4m.frames_written(), 0);
 
         let (fg_u, grained) = (units(FILM_GRAIN), batch_raw(FILM_GRAIN));

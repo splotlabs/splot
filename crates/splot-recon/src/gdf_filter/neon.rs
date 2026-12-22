@@ -7,10 +7,74 @@ use core::arch::aarch64::*;
 
 use fearless_simd::{Neon, Simd, i32x8, kernel, prelude::*, u8x16, u16x8, u16x16};
 
+use splot_core::tables::loop_restoration::{GDF_ALPHA, GDF_WEIGHT};
+
 use super::{
-    ErrorRows, GDF_COORDS, GdfRunConfig, GdfSymParams, HalfSums, LANE_ZERO_WEIGHTS, LINEAR_RANGE,
-    OUTER_TAPS, RowPairs, TAP_REACH, TILE_SPAN, TILE_STRIDE, TiledWindow, window_range,
+    ErrorRows, GDF_COORDS, GdfRunConfig, GdfSymParams, LINEAR_RANGE, RowPairs, TAP_REACH,
+    TILE_SPAN, TILE_STRIDE, TiledWindow, window_range,
 };
+
+const OUTER_TAPS: [usize; 4] = [0, 1, 12, 13];
+type HalfSums<S> = [i32x8<S>; 3];
+const LANE_ZERO_WEIGHTS: u64 = {
+    let mut mask = 0;
+    let mut bit = 0;
+    while bit < 3 * GDF_COORDS.len() {
+        let (sum, k) = (bit / GDF_COORDS.len(), bit % GDF_COORDS.len());
+        let mut zero = true;
+        let mut table = 0;
+        while table < GDF_WEIGHT.len() * GDF_WEIGHT[0].len() {
+            let weights = &GDF_WEIGHT[table / GDF_WEIGHT[0].len()][table % GDF_WEIGHT[0].len()];
+            let mut class = 0;
+            while class < 4 {
+                let row = if sum < 2 { sum ^ (class & 1) } else { sum };
+                zero &= weights[row][k][class] == 0;
+                class += 1;
+            }
+            table += 1;
+        }
+        if zero {
+            mask |= 1 << bit;
+        }
+        bit += 1;
+    }
+    mask
+};
+
+pub(super) struct LaneParams {
+    clip_limit: u16,
+    lane_alpha: [[u16; 8]; GDF_COORDS.len() / 2],
+    lane_weights: [[[i16; 8]; GDF_COORDS.len() / 2]; 3],
+    outer_limit: u16,
+}
+
+impl LaneParams {
+    pub(super) fn new(block: &GdfRunConfig, scale: i16) -> Self {
+        let alpha = &GDF_ALPHA[block.ref_dst_idx][block.qp_idx];
+        let table = &GDF_WEIGHT[block.ref_dst_idx][block.qp_idx];
+        let weight = |sum: usize, k: usize, class: usize| {
+            table[if sum < 2 { sum ^ (class & 1) } else { sum }][k][class] * 2 * scale
+        };
+        Self {
+            clip_limit: alpha[..GDF_COORDS.len()]
+                .iter()
+                .flatten()
+                .fold(LINEAR_RANGE, |limit, &a| limit.min(a)),
+            lane_alpha: core::array::from_fn(|pair| {
+                core::array::from_fn(|lane| alpha[2 * pair + lane / 4][lane % 4])
+            }),
+            lane_weights: core::array::from_fn(|sum| {
+                core::array::from_fn(|pair| {
+                    core::array::from_fn(|lane| weight(sum, 2 * pair + lane / 4, lane % 4))
+                })
+            }),
+            outer_limit: OUTER_TAPS
+                .into_iter()
+                .flat_map(|k| alpha[k])
+                .fold(LINEAR_RANGE, u16::min),
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct NativeRough;
@@ -126,7 +190,7 @@ fn rough_half_neon<const CLIP: bool, const COMB: bool, const OUTER: bool>(
             let do_clip = CLIP && (OUTER || !OUTER_TAPS.contains(&K));
             let (dy, dx) = GDF_COORDS[K];
             let (alpha, low) = if do_clip {
-                let a = lookup_u16(&params.lane_alpha[K / 2], K & 1 != 0);
+                let a = lookup_u16(&params.neon.lane_alpha[K / 2], K & 1 != 0);
                 (a, vsubq_s16(zero, a))
             } else {
                 (zero, zero)
@@ -134,7 +198,7 @@ fn rough_half_neon<const CLIP: bool, const COMB: bool, const OUTER: bool>(
             macro_rules! w_slot {
                 ($s:literal) => {
                     if LANE_ZERO_WEIGHTS >> ($s * GDF_COORDS.len() + K) & 1 == 0 {
-                        lookup_i16(&params.lane_weights[$s][K / 2], K & 1 != 0)
+                        lookup_i16(&params.neon.lane_weights[$s][K / 2], K & 1 != 0)
                     } else {
                         zero
                     }
@@ -284,8 +348,8 @@ kernel!(
                 [[p0, p1], [p0, p1]]
             }
             _ if range > LINEAR_RANGE => halves!(true, true, true),
-            _ if range > params.outer_limit => halves!(true, false, true),
-            _ if range > params.clip_limit => halves!(true, false, false),
+            _ if range > params.neon.outer_limit => halves!(true, false, true),
+            _ if range > params.neon.clip_limit => halves!(true, false, false),
             _ => halves!(false, false, false),
         };
         let table = sink.1;

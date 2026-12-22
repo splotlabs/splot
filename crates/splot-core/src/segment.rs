@@ -16,10 +16,20 @@ const SEGMENTATION_FEATURE_MAX: [i32; SEG_LVL_MAX] = [MAXQ_BITS, 0, 0];
 pub_structs! {
     /// One segment feature `(enabled, data)` pair (AV2 § 5.4.9).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct SegmentFeature { pub enabled: bool, pub data: i32 }
+    pub struct SegmentFeature {
+        /// `feature_enabled`: the feature applies to the segment.
+        pub enabled: bool,
+        /// `feature_value`, clipped to the range of the feature; 0 when the feature is off.
+        pub data: i32,
+    }
     /// Parsed `seg_info(numSegments)` (AV2 § 5.4.9).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct SegmentInfo { pub num_segments: u8, pub features: [[SegmentFeature; SEG_LVL_MAX]; MAX_SEGMENTS] }
+    pub struct SegmentInfo {
+        /// `numSegments`, 8 or 16.
+        pub num_segments: u8,
+        /// Features for each segment; those from `num_segments` up are off.
+        pub features: [[SegmentFeature; SEG_LVL_MAX]; MAX_SEGMENTS],
+    }
 }
 impl SegmentFeature {
     /// A disabled feature with zero data.

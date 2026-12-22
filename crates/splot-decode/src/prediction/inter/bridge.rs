@@ -52,7 +52,7 @@ br_fn! {
         visit_bridge_rects(scalings[0].is_scaled(), partition, frame_is_intra, pf, sw, sh, &mut |rect| {
             motion_compensate_single_block_into(backend, &mut CurrentFrameSurface::Frame(&mut ws), &reference, rect, MotionVector::ZERO, InterpolationFilter::EightTapSharp, hc, offset)
         })?;
-        Ok(ws.freeze()?)
+        Ok(ws.freeze(backend)?)
     }
     #[cold] #[inline(never)]
     fn visit_bridge_rects(is_scaled: bool, partition: SequencePartitionConfig, frame_is_intra: bool, pf: PixelFormat, sw: usize, sh: usize, on_rect: &mut dyn FnMut(McBlockRect) -> Result<()>) -> Result<()> {
@@ -118,7 +118,7 @@ mod tests {
                 let samples: Vec<T> = (0..ph).flat_map(|y| (0..pw).map(move |x| T::try_from_u16(((x * mx + y * my + bias) % mo) as u16).unwrap())).collect();
                 ws.write_rect_with(crate::test_support::test_backend(), plane, PlaneRect::new(0, 0, pw, ph)?, &samples, pw)?;
             }
-            Ok(ws.freeze()?)
+            Ok(ws.freeze(crate::test_support::test_backend())?)
         }
 
         fn pat8(w: usize, h: usize, pf: PixelFormat) -> Result<DecodedFrame<u8>> { patterned_frame(BitDepth::Eight, w, h, pf, (7, 11, 251, [13, 71, 157])) }
@@ -133,7 +133,7 @@ mod tests {
                 let samples: Vec<u8> = (0..side * side).map(|i| (i % 251) as u8).collect();
                 source.write_rect_with(crate::test_support::test_backend(), plane, PlaneRect::new(0, 0, side, side)?, &samples, side)?;
             }
-            let (source, p) = (source.freeze()?, part(true, false));
+            let (source, p) = (source.freeze(crate::test_support::test_backend())?, part(true, false));
             let bridge = run_recon(&source, p, false, (10, 14), 1)?;
             assert_eq!((bridge.coded_luma_size(), bridge.info().storage_luma_size(), bridge.info().visible_luma_rect()), (info.coded_luma_size(), info.storage_luma_size(), info.visible_luma_rect()));
             for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] { assert_eq!(bridge.plane(plane), source.plane(plane)); }
@@ -143,7 +143,7 @@ mod tests {
 
         fn bridge_reconstruction_scaling_tiling_and_sb_boundaries() -> Result<()> {
             let (sz, rect) = (PlaneSize::new(4, 4)?, PlaneRect::new(0, 0, 4, 4)?);
-            let src4 = DecodedFrame::try_new(DecodedFrameInfo::new(OutputIndex::new(7), BitDepth::Eight, PixelFormat::Monochrome, sz, rect)?, FramePlanes::new(Plane::from_vec(sz, 4, rect, (0..16).collect::<Vec<u8>>())?, None, None))?;
+            let src4 = DecodedFrame::try_new(crate::test_support::test_backend(), DecodedFrameInfo::new(OutputIndex::new(7), BitDepth::Eight, PixelFormat::Monochrome, sz, rect)?, FramePlanes::new(Plane::from_vec(sz, 4, rect, (0..16).collect::<Vec<u8>>())?, None, None))?;
             let br4 = run_recon(&src4, part(false, false), false, (2, 3), 11)?;
             assert_eq!((br4.output_index(), br4.coded_luma_size()), (OutputIndex::new(11), PlaneSize::new(2, 3)?));
             assert_ne!(br4.y().visible_rows().flatten().copied().collect::<Vec<_>>(), &[0, 1, 4, 5, 8, 9]);
@@ -169,7 +169,7 @@ mod tests {
             let info = DecodedFrameInfo::new(OutputIndex::new(5), BitDepth::Eight, PixelFormat::Yuv420, tsz, tvis)?.with_storage_luma_size(tst)?;
             let mut single_ws = CurrentFrameWorkspace::new_recycled(info)?;
             crate::test_support::with_auto_backend!(b => motion_compensate_single_block_into(b, &mut CurrentFrameSurface::Frame(&mut single_ws), &held.samples(&scalings), McBlockRect::from_luma_rect(0, 0, 160, 104), MotionVector::ZERO, InterpolationFilter::EightTapSharp, true, ByteOffset::new(0)))?;
-            let single = single_ws.freeze()?;
+            let single = single_ws.freeze(crate::test_support::test_backend())?;
             for p in [part(false, false), part(true, false)] { assert_eq!(run_recon(&src_m, p, false, (160, 100), 5)?, single); }
 
             let src_sb = pat8(352, 240, PixelFormat::Yuv420)?;

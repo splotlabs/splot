@@ -2,6 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 atlas segment info OBU syntax model (AV2 v1.0.0 § 5.9).
+#![expect(
+    missing_docs,
+    reason = "the names without a description are the `ats_*` syntax elements and modes of § 5.9"
+)]
 
 use crate::bitio::BitReader;
 use crate::error::{AtlasSegmentErrorKind, Error, Result};
@@ -47,8 +51,13 @@ pub_structs! {
     /// Parsed `atlas_segment_info_obu()` syntax (AV2 § 5.9).
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct AtlasSegment {
-        pub atlas_segment_id: u8, pub mode: AtlasSegmentMode, pub num_segments: u32,
-        pub mode_info: AtlasModeInfo, pub label: AtlasLabelSegmentInfo,
+        pub atlas_segment_id: u8, pub mode: AtlasSegmentMode,
+        /// `numSegments`: 1 to 256.
+        pub num_segments: u32,
+        /// Syntax that depends on `mode`.
+        pub mode_info: AtlasModeInfo,
+        /// Segment IDs.
+        pub label: AtlasLabelSegmentInfo,
     }
     /// `SINGLE_ATLAS` nominal dimensions (AV2 § 5.9).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,21 +65,35 @@ pub_structs! {
     /// `ats_enhanced_atlas_info(xAId)` (AV2 § 5.9.2).
     #[derive(Debug, Clone, PartialEq, Eq)]
     #[non_exhaustive]
-    pub struct AtlasEnhancedInfo { pub region: AtlasRegionInfo, pub mapping: AtlasRegionToSegmentMapping }
+    pub struct AtlasEnhancedInfo {
+        /// Grid of regions.
+        pub region: AtlasRegionInfo,
+        /// Regions that each segment covers.
+        pub mapping: AtlasRegionToSegmentMapping,
+    }
     /// `ats_region_info(xAId)` (AV2 § 5.9.2.1).
     #[derive(Debug, Clone, PartialEq, Eq)]
     #[non_exhaustive]
     pub struct AtlasRegionInfo {
         pub num_region_columns_minus_1: u32, pub num_region_rows_minus_1: u32,
-        pub uniform_spacing: bool, pub column_widths_minus_1: Vec<u32>,
-        pub row_heights_minus_1: Vec<u32>, pub region_width_minus_1: Option<u32>,
-        pub region_height_minus_1: Option<u32>, pub num_regions_in_atlas: u32,
+        pub uniform_spacing: bool,
+        /// `ats_column_width_minus_1` for each column; empty with uniform spacing.
+        pub column_widths_minus_1: Vec<u32>,
+        /// `ats_row_height_minus_1` for each row; empty with uniform spacing.
+        pub row_heights_minus_1: Vec<u32>,
+        /// Size of all regions; `None` without uniform spacing.
+        pub region_width_minus_1: Option<u32>,
+        /// Size of all regions; `None` without uniform spacing.
+        pub region_height_minus_1: Option<u32>,
+        /// Number of columns multiplied by the number of rows.
+        pub num_regions_in_atlas: u32,
     }
     /// `ats_region_to_segment_mapping(xAId)` (AV2 § 5.9.2.2).
     #[derive(Debug, Clone, PartialEq, Eq)]
     #[non_exhaustive]
     pub struct AtlasRegionToSegmentMapping {
         pub single_region_per_atlas_segment: bool, pub num_atlas_segments_minus_1: u32,
+        /// Rectangle for each segment; empty when each region is one segment.
         pub segments: Vec<AtlasSegmentRegion>,
     }
     /// Region rectangle in `ats_region_to_segment_mapping()` (AV2 § 5.9.2.2).
@@ -84,7 +107,9 @@ pub_structs! {
     #[non_exhaustive]
     pub struct AtlasBasicInfo {
         pub stream_id_present: bool, pub width: u32, pub height: u32,
-        pub num_atlas_segments_minus_1: u32, pub segments: Vec<AtlasBasicSegment>,
+        pub num_atlas_segments_minus_1: u32,
+        /// One entry for each segment.
+        pub segments: Vec<AtlasBasicSegment>,
     }
     /// Segment of `ats_basic_info()` (AV2 § 5.9.5).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,7 +121,11 @@ pub_structs! {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct AtlasMultistreamInfo {
         pub width: u32, pub height: u32, pub num_atlas_segments_minus_1: u32,
-        pub alpha_segments_present: Option<bool>, pub background: Option<(u8, u8, u8)>,
+        /// `None` in the mode without alpha.
+        pub alpha_segments_present: Option<bool>,
+        /// Red, green and blue of the background; `None` when it is not signaled.
+        pub background: Option<(u8, u8, u8)>,
+        /// One entry for each segment.
         pub segments: Vec<AtlasMultistreamSegment>,
     }
     /// Segment of `ats_multistream_info()` (AV2 § 5.9.3 / § 5.9.4).
@@ -107,7 +136,11 @@ pub_structs! {
     }
     /// `ats_label_segment_info(xlayerId, xAId, numSegments)` (AV2 § 5.9.1).
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct AtlasLabelSegmentInfo { pub signaled_atlas_segment_ids: bool, pub segment_ids: Vec<u8> }
+    pub struct AtlasLabelSegmentInfo {
+        pub signaled_atlas_segment_ids: bool,
+        /// `ats_atlas_segment_id` for each segment; its index when the IDs are not signaled.
+        pub segment_ids: Vec<u8>,
+    }
 }
 /// Parses `atlas_segment_info_obu()` (AV2 § 5.9).
 ///
@@ -155,7 +188,7 @@ pub(crate) fn parse_atlas_segment_with_reader<O: SyntaxObserver>(
 ) -> Result<AtlasSegment> {
     use AtlasSegmentErrorKind as K;
     sr.in_struct("atlas_segment_info_obu", Some("5.9"), |sr| {
-        let atlas_segment_id = sr.read_bits_u8("ats_atlas_segment_id", 3)?;
+        let atlas_segment_id = sr.read_bits_u8("atlas_segment_id", 3)?;
         let pos = sr.pos();
         let mode_idc = sr.read_uvlc("ats_atlas_segment_mode_idc")?;
         let mode = match AtlasSegmentMode::from_idc(mode_idc) {
@@ -215,13 +248,13 @@ fn parse_ats_label_segment_info<O: SyntaxObserver>(
     num_segments: u32,
 ) -> Result<AtlasLabelSegmentInfo> {
     sr.in_struct("ats_label_segment_info", Some("5.9.1"), |sr| {
-        let signaled = sr.read_flag("ats_signaled_atlas_segment_ids")?;
+        let signaled = sr.read_flag("ats_signaled_atlas_segment_ids_flag")?;
         let segment_ids = sr.read_loop_vec("i", num_segments as usize, |sr, i| {
             sr.read_bits_u8_or(
                 signaled,
-                "ats_segment_id",
+                "ats_atlas_segment_id",
                 8,
-                "!ats_signaled_atlas_segment_ids",
+                "!ats_signaled_atlas_segment_ids_flag",
                 u8::try_from(i).unwrap_or(u8::MAX),
             )
         })?;
@@ -328,8 +361,8 @@ fn parse_ats_basic_info<O: SyntaxObserver>(
 ) -> Result<(AtlasBasicInfo, u32)> {
     sr.in_struct("ats_basic_info", Some("5.9.5"), |sr| {
         sr_lets! { sr;
-            flag stream_id_present = "ats_basic_stream_id_present_flag",
-            uvlc width = "ats_basic_width", uvlc height = "ats_basic_height",
+            flag stream_id_present = "ats_stream_id_present",
+            uvlc width = "ats_width", uvlc height = "ats_height",
         }
         let m1 = read_segment_count_minus_1(sr, "ats_num_atlas_segments_minus_1")?;
         let mut seen = 0;
@@ -337,12 +370,12 @@ fn parse_ats_basic_info<O: SyntaxObserver>(
             let input_stream_id = if stream_id_present {
                 Some(read_input_stream_id(sr, "ats_input_stream_id", &mut seen)?)
             } else {
-                sr.absent("ats_input_stream_id", "!ats_basic_stream_id_present_flag");
+                sr.absent("ats_input_stream_id", "!ats_stream_id_present");
                 None
             };
             sr_lets! { sr;
-                uvlc top_left_pos_x = "ats_top_left_pos_x", uvlc top_left_pos_y = "ats_top_left_pos_y",
-                uvlc width = "ats_width", uvlc height = "ats_height",
+                uvlc top_left_pos_x = "ats_segment_top_left_pos_x", uvlc top_left_pos_y = "ats_segment_top_left_pos_y",
+                uvlc width = "ats_segment_width", uvlc height = "ats_segment_height",
             }
             Ok(AtlasBasicSegment { input_stream_id, top_left_pos_x, top_left_pos_y, width, height })
         })?;
@@ -367,13 +400,13 @@ fn parse_ats_multistream_info<O: SyntaxObserver>(
         let background = sr.read_rgb_u8(
             bg_present,
             "!ats_msi_background_info_present_flag",
-            ["ats_msi_background_r", "ats_msi_background_g", "ats_msi_background_b"],
+            ["ats_msi_background_red_value", "ats_msi_background_green_value", "ats_msi_background_blue_value"],
         )?;
         let mut seen = 0;
         let segments = sr.read_loop_vec("i", (m1 + 1) as usize, |sr, i| {
             let input_stream_id = read_input_stream_id(sr, "ats_msi_input_stream_id", &mut seen)?;
             sr_lets! { sr;
-                uvlc top_left_pos_x = "ats_msi_top_left_pos_x", uvlc top_left_pos_y = "ats_msi_top_left_pos_y",
+                uvlc top_left_pos_x = "ats_msi_segment_top_left_pos_x", uvlc top_left_pos_y = "ats_msi_segment_top_left_pos_y",
                 uvlc width = "ats_msi_segment_width", uvlc height = "ats_msi_segment_height",
             }
             let alpha_segment_flag = if alpha_segments_present == Some(true) && i != m1 as usize {

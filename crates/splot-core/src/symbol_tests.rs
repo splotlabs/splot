@@ -204,15 +204,9 @@ fn read_symbol_thresholds_updates_validation_and_arities() {
         ([0xFF, 0xFF], 3),
     ] {
         let mut row = cdf4;
+        let mut decoder = SymbolDecoder::with_config(&data, disabled).unwrap();
         assert_eq!(
-            (
-                SymbolDecoder::with_config(&data, disabled)
-                    .unwrap()
-                    .read_symbol(&mut row)
-                    .unwrap()
-                    .get(),
-                row
-            ),
+            (decoder.read_symbol(&mut row).unwrap().get(), row),
             (expected, cdf4)
         );
     }
@@ -237,15 +231,9 @@ fn read_symbol_thresholds_updates_validation_and_arities() {
     );
     assert_eq!(row, [7936, 15_872, 23_808, 1 << CDF_COUNT_SHIFT, 0]);
     let mut bin_dis = [16_384, 0, 0];
+    let mut d = SymbolDecoder::with_config(&[0x80, 0x00], disabled).unwrap();
     assert_eq!(
-        (
-            SymbolDecoder::with_config(&[0x80, 0x00], disabled)
-                .unwrap()
-                .read_symbol(&mut bin_dis)
-                .unwrap()
-                .get(),
-            bin_dis
-        ),
+        (d.read_symbol(&mut bin_dis).unwrap().get(), bin_dis),
         (1, [16_384, 0, 0])
     );
     let mut capped = [16_384, 32 << CDF_COUNT_SHIFT, 0];
@@ -331,16 +319,26 @@ fn read_symbol_thresholds_updates_validation_and_arities() {
         }
         for (buf, exp) in [([0x00, 0x00], 0usize), ([0xFF, 0xFF], n - 1)] {
             let mut r = row.clone();
-            assert_eq!(
-                (
-                    SymbolDecoder::with_config(&buf, disabled)
-                        .unwrap()
-                        .read_symbol(&mut r)
-                        .unwrap()
-                        .get() as usize,
-                    r
-                ),
-                (exp, row.clone())
+            let mut d = SymbolDecoder::with_config(&buf, disabled).unwrap();
+            assert_eq!(d.read_symbol(&mut r).unwrap().get() as usize, exp);
+            assert_eq!(r, row);
+        }
+        let data: [u8; 512] = core::array::from_fn(|i| (i * 117 + ((i * i) >> 3)) as u8);
+        let mut narrow: Vec<_> = row.iter().map(|&v| v as u16).collect();
+        let mut scalar = SymbolDecoder::new(&data).unwrap();
+        let config =
+            SymbolDecoderConfig::new().with_cdf_validation_mode(CdfValidationMode::Trusted);
+        let mut trusted = SymbolDecoder::with_config(&data, config).unwrap();
+        for _ in 0..512 {
+            let sym = u32::from(scalar.read_symbol(&mut row).unwrap().get());
+            assert_eq!(trusted.read_trusted_row(&mut narrow), Some(sym));
+            assert_eq!(trusted.checkpoint(), scalar.checkpoint());
+            assert!(
+                narrow
+                    .iter()
+                    .copied()
+                    .map(i32::from)
+                    .eq(row.iter().copied())
             );
         }
     }

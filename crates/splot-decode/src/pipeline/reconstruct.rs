@@ -290,7 +290,7 @@ def_fns! {
         predict_intra_block(be, ws, scratch, block, tg, |out, stride| {
             if ibp_dc { sr::predict_intra_ibp_dc_rect_into_with(be, tg.bit_depth, tg.size, dc_edges, out, stride)?; }
             else {
-                let dc = sr::predict_intra_dc_rect_value(tg.bit_depth, tg.size, dc_edges)?;
+                let dc = sr::predict_intra_dc_rect_value(be, tg.bit_depth, tg.size, dc_edges)?;
                 for row in out.chunks_mut(stride) { let len = wid.min(row.len()); row[..len].fill(dc); }
             }
             Ok(())

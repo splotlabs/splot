@@ -379,3 +379,23 @@ fn tip_ref_pair_validation_and_truncation_safety() {
     splot_core::write::write_annexb_obu(&mut w, &tip_obu.header, &tip_obu.payload[..2]).unwrap();
     chk!(both "frame-header/truncated-frame-header", "frame-header/tip-ref-pair-ineligible-frame-type"; prefix.into_bytes(), w.into_bytes());
 }
+
+#[test]
+fn reused_filter_parameters_must_exist_in_the_reference() {
+    const CCSO: &str = "frame-header/ccso-ref-not-reusable";
+    macro_rules! flipped_bits {
+        ($($file:literal, $bit:literal, $rule:expr, $defect:literal;)+) => {$({
+            let mut stream = include_bytes!(concat!("../../../../../tests/conformance/vectors/valid/", $file)).to_vec();
+            check_ok(&stream, $rule);
+            stream[$bit / 8] ^= 0x80 >> ($bit % 8);
+            check_msg(&stream, $rule, $defect);
+        })+};
+    }
+    flipped_bits! {
+        "syn-warp-global-mono-176x144-q160.ivf", 11618, "frame-header/lr-ref-without-frame-filters", "RefFrameFiltersOn";
+        "syn-2frame-ccso-reuse-inter-64x64-10bit.ivf", 623, CCSO, "SavedCcsoPlanes";
+        "syn-intrabc-inter-local-128x64.ivf", 28843, CCSO, "NumTotalRefs";
+        "syn-5frame-restricted-switch-temporal-mv-176x144.ivf", 65319, CCSO, "RESTRICTED_OH";
+        "syn-scaled-lowdelay-420-10bit-200x150-q200.ivf", 4449, CCSO, "MiRows";
+    }
+}

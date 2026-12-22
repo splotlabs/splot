@@ -812,6 +812,51 @@ fn local_intrabc_streams_decode_to_the_encoder_recon_on_any_thread_count() {
     }
 }
 
+/// Noise that repeats only in the lower part of the last 128x128 superblock
+/// column: it copies the samples 64 rows above and 64 columns to the left,
+/// the top-right 64x64 region of the superblock before.
+fn copied_last_column(config: &Config, index: u32) -> SourceFrame {
+    let max = config.bit_depth.max_sample();
+    let last = (config.width - 1) / 128 * 128;
+    let luma = |x: u32, y: u32| {
+        let copied = y >= 64 && x >= last;
+        let (x, y) = if copied { (x - 64, y - 64) } else { (x, y) };
+        let noise = (y << 16 | x).wrapping_mul(0x9E37_79B1);
+        let ink = (noise ^ (noise >> 15)).wrapping_mul(0x85EB_CA6B) >> 31 == 1;
+        if ink { max / 8 } else { max / 8 * 7 }
+    };
+    let sizes = config.plane_sizes().unwrap();
+    let planes = core::array::from_fn(|plane| {
+        let samples = 0..(sizes[plane].width() * sizes[plane].height()) as u32;
+        let luma = |i: u32| luma(i % config.width, i / config.width);
+        samples
+            .map(|i| if plane == 0 { luma(i) } else { max / 2 })
+            .collect()
+    });
+    SourceFrame::new(config, u64::from(index), planes).unwrap()
+}
+
+/// Right of a last superblock column of at most 64 samples, a 64x64 region
+/// outside the frame takes an IntraBC buffer (§ 6.19.7.12). In 4:2:2, which
+/// cannot split 128x128 into 64x128 blocks, it does so before the lower
+/// leaves: they must not copy from the region it replaced, in one tile and in
+/// the last of two tile columns. 4:2:0 codes them first and keeps the copies.
+#[test]
+fn local_intrabc_streams_decode_when_the_last_superblock_is_cut() {
+    let preset = local_intrabc_preset(true, 7);
+    for (width, tiles_log2) in [(160, 0), (192, 0), (416, 1)] {
+        let sizes = [PixelFormat::Yuv422, PixelFormat::Yuv420].map(|chroma| {
+            let case = (2, chroma, BitDepth::Eight);
+            let source = (width, copied_last_column as _, tiles_log2);
+            let (units, recon) = source_stream(case, preset, source);
+            let name = format!("{chroma:?} {width} wide, tiles_log2 {tiles_log2}");
+            assert_same_samples(&decode(&units), &recon, &name);
+            units.len()
+        });
+        assert!(sizes[1] < sizes[0], "{width} wide: {sizes:?}");
+    }
+}
+
 /// AVM decodes local-area IntraBC key frames to the encoder recon.
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]

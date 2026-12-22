@@ -4,6 +4,7 @@
 //! Operating-point-set (OPS) availability, semantics, and layer-dependency closure (§ 6.10).
 
 use crate::headers::operating_point_set::{OperatingPointSet, OpsMlayerInfo, OpsMlayerSource};
+pub use crate::headers::sequence::layer_dependency::compute_decode_tlayer_masks;
 use crate::headers::sequence::{MLayerDependencyMap, TLayerDependencyMap};
 use crate::types::{EmbeddedLayerId, ExtendedLayerId, TemporalLayerId};
 use std::collections::BTreeMap;
@@ -17,17 +18,66 @@ pub_enums! {
     /// Typed § 6.10 operating-point-set conformance violation.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum OpsViolation {
-        LocalReservedBits { xlayer_id: u8, bits: u8 },
-        ReservedMlayerInfoIdc { ops_id: u8 },
-        PayloadSizeMismatch { ops_id: u8, payload_index: u8, declared: u32, computed: u32 },
-        PtlReservedBits { ops_id: u8, payload_index: u8, xlayer_id: u8, bits: u8 },
-        InheritedOpIndexOutOfRange { ops_id: u8, payload_index: u8, xlayer_id: u8, ref_ops_id: u8, ref_op_index: u8 },
+        /// `ops_reserved_2bits` of an OPS for one extended layer is not 0.
+        LocalReservedBits {
+            /// `obu_xlayer_id` of the OPS.
+            xlayer_id: u8,
+            /// Value of `ops_reserved_2bits`.
+            bits: u8,
+        },
+        /// `ops_mlayer_info_idc` is the reserved value 3.
+        ReservedMlayerInfoIdc {
+            /// `ops_id` of the set.
+            ops_id: u8,
+        },
+        /// `ops_data_size` is not the size of the operating point that follows it.
+        PayloadSizeMismatch {
+            /// `ops_id` of the set.
+            ops_id: u8,
+            /// Index of the operating point in the set.
+            payload_index: u8,
+            /// `ops_data_size`, in bytes.
+            declared: u32,
+            /// Bytes that the parsed syntax uses.
+            computed: u32,
+        },
+        /// `ops_ptl_reserved_2bits` is not 0.
+        PtlReservedBits {
+            /// `ops_id` of the set.
+            ops_id: u8,
+            /// Index of the operating point in the set.
+            payload_index: u8,
+            /// Extended layer that the profile, tier and level are for.
+            xlayer_id: u8,
+            /// Value of `ops_ptl_reserved_2bits`.
+            bits: u8,
+        },
+        /// The layer data refers to an operating point that is not available.
+        InheritedOpIndexOutOfRange {
+            /// `ops_id` of the set that contains the reference.
+            ops_id: u8,
+            /// Index of the operating point that contains the reference.
+            payload_index: u8,
+            /// Extended layer that the reference is for.
+            xlayer_id: u8,
+            /// `ops_embedded_ops_id`.
+            ref_ops_id: u8,
+            /// `ops_embedded_op_index`; an earlier point in the same set, or less than `ops_cnt` of another set.
+            ref_op_index: u8,
+        },
     }
 }
 pub_structs! {
     /// One explicitly signalled `ops_mlayer_info()` entry of an active OPS (§ 5.11.5).
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct OpsExplicitEntry { pub payload_index: u8, pub xlayer_id: ExtendedLayerId, pub info: OpsMlayerInfo }
+    pub struct OpsExplicitEntry {
+        /// Index of the operating point in the set.
+        pub payload_index: u8,
+        /// Extended layer that `info` is for.
+        pub xlayer_id: ExtendedLayerId,
+        /// Embedded and temporal layers of the operating point.
+        pub info: OpsMlayerInfo,
+    }
 }
 /// Collects all explicitly signalled `ops_mlayer_info()` entries of `ops`.
 pub fn ops_explicit_entries(ops: &OperatingPointSet) -> Vec<OpsExplicitEntry> {
@@ -268,52 +318,4 @@ pub fn tlayer_closure_violation(
             TemporalLayerId::from_bits(r),
         )
     })
-}
-/// Computes the transitive decode temporal-layer masks required to output `output_tlayer_masks`.
-pub fn compute_decode_tlayer_masks(
-    output_tlayer_masks: [u8; 8],
-    max_mlayer_id: EmbeddedLayerId,
-    max_tlayer_id: TemporalLayerId,
-    m_map: MLayerDependencyMap,
-    t_map: &TLayerDependencyMap,
-) -> [u8; 8] {
-    let (mut masks, max_m, max_t) = (
-        output_tlayer_masks,
-        max_mlayer_id.get().min(7),
-        max_tlayer_id.get().min(3),
-    );
-    loop {
-        let mut changed = false;
-        for cm in 0..=max_m {
-            let mm = masks[usize::from(cm)];
-            if mm == 0 {
-                continue;
-            }
-            let cm_id = EmbeddedLayerId::from_bits(cm);
-            for ct in 0..=max_t {
-                if (mm & (1u8 << ct)) == 0 {
-                    continue;
-                }
-                let ct_id = TemporalLayerId::from_bits(ct);
-                for rm in 0..=cm {
-                    if !m_map.depends_on(cm_id, EmbeddedLayerId::from_bits(rm)) {
-                        continue;
-                    }
-                    for rt in 0..=max_t {
-                        let bit = 1u8 << rt;
-                        if (masks[usize::from(rm)] & bit) == 0
-                            && t_map.depends_on(cm_id, ct_id, TemporalLayerId::from_bits(rt))
-                        {
-                            masks[usize::from(rm)] |= bit;
-                            changed = true;
-                        }
-                    }
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    masks
 }

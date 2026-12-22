@@ -20,72 +20,47 @@ use fearless_simd::{Bytes, Select, SimdBase, SimdInt, i16x8, mask16x8, u16x8, u6
 #[cfg(feature = "entropy-observation")]
 pub use observation::*;
 
-/// The token of the lane reads, from the build floor: AVX2 where the floor has every feature of `fearless_simd`'s AVX2 level, SSE2 on any other x86-64 floor, NEON on AArch64.
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "avx2",
-    target_feature = "bmi1",
-    target_feature = "bmi2",
-    target_feature = "cmpxchg16b",
-    target_feature = "f16c",
-    target_feature = "fma",
-    target_feature = "fxsr",
-    target_feature = "lzcnt",
-    target_feature = "movbe",
-    target_feature = "popcnt",
-    target_feature = "xsave"
-))]
+/// The AVX2 build floor requires every feature of the corresponding fearless_simd level.
+#[cfg(target_arch = "x86_64")]
 mod lanes {
-    use fearless_simd::{Avx2, Level, SimdBase, SimdInto, i16x8};
-    pub(super) type Token = Avx2;
+    use fearless_simd::{Bytes, Level, SimdBase, SimdIntWiden, i16x8};
 
-    #[allow(clippy::inline_always, reason = "measured symbol-decode hot path")]
-    #[inline(always)]
-    pub(super) fn token() -> Option<Token> {
-        Level::baseline().as_avx2()
-    }
-    fearless_simd::kernel!(
-        /// `(range7 * b) >> 16` in each lane, the signed high half of the product (`pmulhw`).
-        #[inline]
-        pub(super) fn mul_high(token: Avx2, range7: u16, b: i16x8<Avx2>) -> i16x8<Avx2> {
-            let a = i16x8::splat(token, range7 as i16);
-            core::arch::x86_64::_mm_mulhi_epi16(a.into(), b.into()).simd_into(token)
+    cfg_select! {
+        all(
+            target_feature = "avx2",
+            target_feature = "bmi1",
+            target_feature = "bmi2",
+            target_feature = "cmpxchg16b",
+            target_feature = "f16c",
+            target_feature = "fma",
+            target_feature = "fxsr",
+            target_feature = "lzcnt",
+            target_feature = "movbe",
+            target_feature = "popcnt",
+            target_feature = "xsave"
+        ) => {
+            pub(super) type Token = fearless_simd::Avx2;
+            #[inline]
+            pub(super) fn token() -> Option<Token> {
+                Level::baseline().as_avx2()
+            }
         }
-    );
-}
-#[cfg(all(
-    target_arch = "x86_64",
-    not(all(
-        target_feature = "avx2",
-        target_feature = "bmi1",
-        target_feature = "bmi2",
-        target_feature = "cmpxchg16b",
-        target_feature = "f16c",
-        target_feature = "fma",
-        target_feature = "fxsr",
-        target_feature = "lzcnt",
-        target_feature = "movbe",
-        target_feature = "popcnt",
-        target_feature = "xsave"
-    ))
-))]
-mod lanes {
-    use fearless_simd::{Level, SimdBase, SimdInto, Sse2, i16x8};
-    pub(super) type Token = Sse2;
+        _ => {
+            pub(super) type Token = fearless_simd::Sse2;
+            #[inline]
+            pub(super) fn token() -> Option<Token> {
+                Level::baseline().as_sse2()
+            }
+        }
+    }
 
-    #[allow(clippy::inline_always, reason = "measured symbol-decode hot path")]
-    #[inline(always)]
-    pub(super) fn token() -> Option<Token> {
-        Level::baseline().as_sse2()
+    /// The odd halfwords of the widened products are their signed high halves on x86.
+    #[inline]
+    pub(super) fn mul_high(token: Token, range7: u16, b: i16x8<Token>) -> i16x8<Token> {
+        let (lo, hi) = b.widening_mul(i16x8::splat(token, range7 as i16));
+        lo.bitcast::<i16x8<Token>>()
+            .unzip_high(hi.bitcast::<i16x8<Token>>())
     }
-    fearless_simd::kernel!(
-        /// `(range7 * b) >> 16` in each lane, the signed high half of the product (`pmulhw`).
-        #[inline]
-        pub(super) fn mul_high(token: Sse2, range7: u16, b: i16x8<Sse2>) -> i16x8<Sse2> {
-            let a = i16x8::splat(token, range7 as i16);
-            core::arch::x86_64::_mm_mulhi_epi16(a.into(), b.into()).simd_into(token)
-        }
-    );
 }
 #[cfg(target_arch = "aarch64")]
 mod lanes {
@@ -130,16 +105,7 @@ pub const MAX_SYMBOLS: usize = 8;
 pub const MAX_LITERAL_BITS: u32 = 32;
 pub(crate) const MAX_CDF_COUNT: i32 = 32;
 /// A const copy of the static table, so per-arity reads fold to immediates in the crates that instantiate the generic decode.
-const PROB_INC_U32: [[u32; 8]; 7] = [
-    [8, 0, 0, 0, 0, 0, 0, 0],
-    [10, 5, 0, 0, 0, 0, 0, 0],
-    [12, 8, 4, 0, 0, 0, 0, 0],
-    [12, 9, 6, 3, 0, 0, 0, 0],
-    [13, 10, 8, 5, 2, 0, 0, 0],
-    [13, 11, 9, 6, 4, 2, 0, 0],
-    [14, 12, 10, 8, 6, 4, 2, 0],
-];
-
+const PROB_INC: [[i32; MAX_SYMBOLS]; MAX_SYMBOLS - 1] = crate::tables::conversion::PROB_INC;
 #[doc(hidden)]
 pub trait CdfStorage: Copy {
     fn to_i32(self) -> i32;
@@ -364,7 +330,7 @@ const fn prob_inc_lanes<const N: usize>() -> [u16; 8] {
     let mut lanes = [0u16; 8];
     let mut i = 0;
     while i < 8 {
-        lanes[i] = (PROB_INC_U32[N - 2][i] << 2) as u16;
+        lanes[i] = (PROB_INC[N - 2][i] << 2) as u16;
         i += 1;
     }
     lanes
@@ -383,7 +349,7 @@ fn early_exit_search<T: CdfStorage, const N: usize>(
     let mut prev = range_hi;
     for symbol in 0..N - 1 {
         let f = CDF_PROB_SCALE.wrapping_sub(cdf[symbol].to_u32());
-        let pp = ((f >> (EC_PROB_SHIFT - 4)) & 0x1ff0) | PROB_INC_U32[N - 2][symbol];
+        let pp = ((f >> (EC_PROB_SHIFT - 4)) & 0x1ff0) | PROB_INC[N - 2][symbol] as u32;
         let cur = r12.wrapping_mul(pp) & 0xfff8_0000;
         if value >= cur {
             return (symbol, cur, prev);
@@ -907,7 +873,7 @@ impl<'a> SymbolDecoder<'a> {
         self.observe_entropy
     }
 
-    /// Replaces the caller's scope tag for subsequent captured reads.
+    /// Replaces the [`EntropySymbol::scope_tag`] of subsequent captured reads.
     #[cfg(feature = "entropy-observation")]
     pub fn replace_entropy_scope_tag(&self, tag: Option<[u32; 4]>) -> Option<[u32; 4]> {
         self.observer
@@ -1378,7 +1344,10 @@ impl<'a> SymbolDecoder<'a> {
                 u64::from(low) | u64::from(high) << 32
             };
             let pp = (gap >> (16 * first + 3)) & pair(0x1ff0, 0x1ff0)
-                | pair(PROB_INC_U32[N - 2][first], PROB_INC_U32[N - 2][first + 2]);
+                | pair(
+                    PROB_INC[N - 2][first] as u32,
+                    PROB_INC[N - 2][first + 2] as u32,
+                );
             let products = pp.wrapping_mul(u64::from(r12)) & pair(0xfff8_0000, 0xfff8_0000);
             boundaries[first] = products as u32;
             boundaries[first + 2] = (products >> 32) as u32;

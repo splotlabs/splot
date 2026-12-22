@@ -2,6 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 metadata OBU syntax model (AV2 v1.0.0 § 5.17 / § 6.16).
+#![expect(
+    missing_docs,
+    reason = "the names without a description are syntax elements of § 5.17 and metadata types of Table 6.17"
+)]
 
 use crate::bitio::BitReader;
 use crate::error::{Error, MetadataErrorKind, Result};
@@ -14,8 +18,10 @@ pub_enums! {
     /// AV2 `metadata_type` (AV2 § 6.16, Table 6.17).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum MetadataType {
-        HdrCll, HdrMdcv, ItutT35, Timecode, DecodedFrameHash, BandingHints,
-        IccProfile, ScanType, TemporalPointInfo, UserDataUnregistered, Reserved(u32),
+        HdrCll, HdrMdcv, ItutT35, Timecode, DecodedFrameHash, BandingHints, IccProfile, ScanType,
+        TemporalPointInfo, UserDataUnregistered,
+        /// Value 0, or 11 and more, which Table 6.17 reserves.
+        Reserved(u32),
     }
     /// Typed metadata payload (AV2 § 5.17.4-§ 5.17.13), selected by `metadata_type`.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,7 +31,9 @@ pub_enums! {
         Timecode(MetadataTimecode), DecodedFrameHash(MetadataDecodedFrameHash),
         BandingHints(MetadataBandingHints), IccProfile(MetadataIccProfile),
         ScanType(MetadataScanType), TemporalPointInfo(MetadataTemporalPointInfo),
-        UserDataUnregistered(MetadataUserDataUnregistered), UnknownRaw(MetadataUnknownRaw),
+        UserDataUnregistered(MetadataUserDataUnregistered),
+        /// Payload of a type without a parser.
+        UnknownRaw(MetadataUnknownRaw),
     }
 }
 macro_rules! impl_metadata_type_table {
@@ -84,8 +92,8 @@ pub_structs! {
     /// `metadata_itut_t35()` payload (AV2 § 5.17.4).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct MetadataItutT35 {
-        pub itu_t_t35_country_code: u8,
-        pub itu_t_t35_country_code_extension_byte: Option<u8>,
+        pub itu_t_t35_country_code: u8, pub itu_t_t35_country_code_extension_byte: Option<u8>,
+        /// Bytes after the country code, which are not kept.
         pub payload_len: usize,
     }
     /// `metadata_timecode()` payload (AV2 § 5.17.7).
@@ -108,19 +116,31 @@ pub_structs! {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct MetadataDecodedFrameHash {
         pub hash_type: u8, pub per_plane: bool, pub has_grain: bool, pub is_monochrome: bool,
-        pub reserved: u8, pub plane_hashes: Vec<[u8; 16]>, pub frame_hash: Option<[u8; 16]>,
+        pub reserved: u8,
+        /// One hash for each plane; empty without `per_plane`.
+        pub plane_hashes: Vec<[u8; 16]>,
+        /// Hash of all planes together; `None` with `per_plane`.
+        pub frame_hash: Option<[u8; 16]>,
     }
     /// `metadata_icc_profile()` payload (AV2 § 5.17.9).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct MetadataIccProfile { pub payload_len: usize }
+    pub struct MetadataIccProfile {
+        /// Bytes of the profile, which are not kept.
+        pub payload_len: usize,
+    }
     /// `metadata_user_data_unregistered()` payload (AV2 § 5.17.13).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct MetadataUserDataUnregistered {
-        pub uuid_iso_iec_11578: [u8; 16], pub payload_len: usize,
+        pub uuid_iso_iec_11578: [u8; 16],
+        /// Bytes after the UUID, which are not kept.
+        pub payload_len: usize,
     }
     /// Reserved / unknown / private metadata payload (§ 6.16.1 NOTE).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct MetadataUnknownRaw { pub raw_len: usize }
+    pub struct MetadataUnknownRaw {
+        /// Bytes of the payload, which are not kept.
+        pub raw_len: usize,
+    }
     /// Per-component banding entry inside `metadata_banding_hints()` (AV2 § 5.17.8).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct BandingComponent {
@@ -138,31 +158,45 @@ pub_structs! {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct BandUnits {
         pub num_band_units_rows_minus_1: u8, pub num_band_units_cols_minus_1: u8,
-        pub varying_size: Option<VaryingBandUnits>, pub banding_in_band_unit_present: Vec<bool>,
+        /// Size of each row and column; `None` without `varying_size_band_units_flag`.
+        pub varying_size: Option<VaryingBandUnits>,
+        /// One flag for each band unit, row by row.
+        pub banding_in_band_unit_present: Vec<bool>,
     }
     /// `banding_hints_flag` payload of `metadata_banding_hints()` (AV2 § 5.17.8).
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct BandingHintsDetail {
-        pub three_color_components_flag: bool, pub components: Vec<BandingComponent>,
+        pub three_color_components_flag: bool,
+        /// One entry for luma, or three with `three_color_components_flag`.
+        pub components: Vec<BandingComponent>,
+        /// `None` without `band_units_information_present_flag`.
         pub band_units: Option<BandUnits>,
     }
     /// `metadata_banding_hints()` payload (AV2 § 5.17.8).
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct MetadataBandingHints {
         pub coding_banding_present_flag: bool, pub source_banding_present_flag: bool,
+        /// `None` without `banding_hints_flag`.
         pub hints: Option<BandingHintsDetail>,
     }
     /// Parsed `metadata_unit(metadataPayloadSize)` (AV2 § 5.17.1).
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct MetadataUnit {
-        pub metadata_type: MetadataType, pub payload_size: usize, pub payload: MetadataPayload,
+        pub metadata_type: MetadataType,
+        /// `metadataPayloadSize` in bytes.
+        pub payload_size: usize,
+        /// Syntax that depends on `metadata_type`.
+        pub payload: MetadataPayload,
     }
     /// Parsed `metadata_short_obu(obuPayloadSize)` (AV2 § 5.17.2).
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct MetadataShortObu {
         pub metadata_is_suffix: bool, pub muh_layer_idc: u8, pub muh_cancel_flag: bool,
         pub muh_persistence_idc: u8, pub metadata_type: MetadataType,
-        pub metadata_type_leb128_bytes: u8, pub unit: Option<MetadataUnit>,
+        /// Length of the `metadata_type` code in bytes.
+        pub metadata_type_leb128_bytes: u8,
+        /// `None` with `muh_cancel_flag`.
+        pub unit: Option<MetadataUnit>,
     }
     /// Parsed metadata group unit header plus its `metadata_unit()` (AV2 § 5.17.3).
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -171,14 +205,20 @@ pub_structs! {
         pub muh_payload_size: Option<u32>, pub muh_layer_idc: Option<u8>,
         pub muh_persistence_idc: Option<u8>, pub muh_priority: Option<u8>,
         pub muh_reserved_zero_2bits: Option<u8>, pub muh_xlayer_map: Option<u32>,
-        pub muh_mlayer_maps: Vec<u8>, pub header_extension_len: usize,
+        /// One entry for each bit set in `muh_xlayer_map`, or one for a local OBU.
+        pub muh_mlayer_maps: Vec<u8>,
+        /// Bytes at the end of the unit header, which the parser skips.
+        pub header_extension_len: usize,
+        /// `None` with `muh_cancel_flag`.
         pub unit: Option<MetadataUnit>,
     }
     /// Parsed `metadata_group_obu()` (AV2 § 5.17.3).
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct MetadataGroupObu {
         pub metadata_is_suffix: bool, pub metadata_necessity_idc: u8,
-        pub metadata_application_id: u8, pub units: Vec<MetadataGroupUnit>,
+        pub metadata_application_id: u8,
+        /// Units in bitstream order.
+        pub units: Vec<MetadataGroupUnit>,
     }
 }
 noop_parsers! {
@@ -372,27 +412,27 @@ fn parse_metadata_payload<O: SyntaxObserver>(
     use MetadataPayload as P;
     Ok(match metadata_type {
         MetadataType::ItutT35 => P::ItutT35(parse_itut_t35(sr, payload_size)?),
-        MetadataType::HdrCll => P::HdrCll(sr.in_struct("metadata_hdr_cll", Some("5.17.1"), |sr| {
+        MetadataType::HdrCll => P::HdrCll(sr.in_struct("metadata_hdr_cll", Some("5.17.5"), |sr| {
             sr_lets! { sr; u16(16) max_cll, u16(16) max_fall, }
             Ok(MetadataHdrCll { max_cll, max_fall })
         })?),
         MetadataType::HdrMdcv => P::HdrMdcv(parse_hdr_mdcv(sr)?),
         MetadataType::Timecode => P::Timecode(parse_timecode(sr)?),
         MetadataType::BandingHints => P::BandingHints(parse_banding_hints(sr)?),
-        MetadataType::IccProfile => {
-            emit_opaque_bytes(sr, "icc_profile_byte", payload_size);
-            P::IccProfile(MetadataIccProfile { payload_len: payload_size })
-        }
-        MetadataType::ScanType => P::ScanType(sr.in_struct("metadata_scan_type", Some("5.17.1"), |sr| {
+        MetadataType::IccProfile => P::IccProfile(sr.in_struct("metadata_icc_profile", Some("5.17.9"), |sr| {
+            emit_opaque_bytes(sr, "icc_profile_data_payload_bytes", payload_size);
+            Ok(MetadataIccProfile { payload_len: payload_size })
+        })?),
+        MetadataType::ScanType => P::ScanType(sr.in_struct("metadata_scan_type", Some("5.17.10"), |sr| {
             sr_lets! { sr; u8(5) mps_pic_struct_type, u8(2) mps_source_scan_type_idc, flag mps_duplicate_flag, }
             Ok(MetadataScanType { mps_pic_struct_type, mps_source_scan_type_idc, mps_duplicate_flag })
         })?),
-        MetadataType::TemporalPointInfo => P::TemporalPointInfo(MetadataTemporalPointInfo {
-            frame_presentation_time: sr.read_leb128("frame_presentation_time")?,
-        }),
+        MetadataType::TemporalPointInfo => P::TemporalPointInfo(sr.in_struct("metadata_temporal_point_info", Some("5.17.11"), |sr| {
+            Ok(MetadataTemporalPointInfo { frame_presentation_time: sr.read_leb128("frame_presentation_time")? })
+        })?),
         MetadataType::DecodedFrameHash => P::DecodedFrameHash(parse_decoded_frame_hash(sr)?),
         MetadataType::UserDataUnregistered => P::UserDataUnregistered(
-            sr.in_struct("metadata_user_data_unregistered", Some("5.17.1"), |sr| {
+            sr.in_struct("metadata_user_data_unregistered", Some("5.17.13"), |sr| {
                 let uuid_iso_iec_11578 = read_hash16(sr, "uuid_iso_iec_11578")?;
                 let payload_len = payload_size.saturating_sub(16);
                 emit_opaque_bytes(sr, "user_data_payload_byte", payload_len);
@@ -400,7 +440,7 @@ fn parse_metadata_payload<O: SyntaxObserver>(
             })?,
         ),
         MetadataType::Reserved(_) => {
-            emit_opaque_bytes(sr, "metadata_unknown_payload", payload_size);
+            emit_opaque_bytes(sr, "metadata_unit_remaining_bit", payload_size);
             P::UnknownRaw(MetadataUnknownRaw { raw_len: payload_size })
         }
     })
@@ -423,7 +463,7 @@ fn emit_opaque_bytes<O: SyntaxObserver>(
         });
 }
 fn parse_hdr_mdcv<O: SyntaxObserver>(sr: &mut SyntaxReader<'_, '_, O>) -> Result<MetadataHdrMdcv> {
-    sr.in_struct("metadata_hdr_mdcv", Some("5.17.1"), |sr| {
+    sr.in_struct("metadata_hdr_mdcv", Some("5.17.6"), |sr| {
         let (mut primary_chromaticity_x, mut primary_chromaticity_y) = ([0u16; 3], [0u16; 3]);
         for i in 0..3 {
             sr.in_loop_item("i", i, |sr| {
@@ -446,7 +486,7 @@ fn parse_itut_t35<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     payload_size: usize,
 ) -> Result<MetadataItutT35> {
-    sr.in_struct("metadata_itut_t35", Some("5.17.1"), |sr| {
+    sr.in_struct("metadata_itut_t35", Some("5.17.4"), |sr| {
         let itu_t_t35_country_code = sr.read_bits_u8("itu_t_t35_country_code", 8)?;
         let ext = sr.read_opt_bits_u8(
             itu_t_t35_country_code == 0xFF,
@@ -464,7 +504,7 @@ fn parse_itut_t35<O: SyntaxObserver>(
     })
 }
 fn parse_timecode<O: SyntaxObserver>(sr: &mut SyntaxReader<'_, '_, O>) -> Result<MetadataTimecode> {
-    sr.in_struct("metadata_timecode", Some("5.17.1"), |sr| {
+    sr.in_struct("metadata_timecode", Some("5.17.7"), |sr| {
         sr_lets! { sr;
             u8(5) counting_type, flag full_timestamp_flag, flag discontinuity_flag,
             flag cnt_dropped_flag, u16(9) n_frames,
@@ -503,10 +543,10 @@ fn parse_timecode<O: SyntaxObserver>(sr: &mut SyntaxReader<'_, '_, O>) -> Result
 fn parse_decoded_frame_hash<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
 ) -> Result<MetadataDecodedFrameHash> {
-    sr.in_struct("metadata_decoded_frame_hash", Some("5.17.1"), |sr| {
+    sr.in_struct("metadata_decoded_frame_hash", Some("5.17.12"), |sr| {
         sr_lets! { sr;
             u8(4) hash_type, flag per_plane, flag has_grain, flag is_monochrome,
-            u8(1) reserved = "reserved_zero_1bit",
+            u8(1) reserved,
         }
         let (plane_hashes, frame_hash) = if per_plane {
             let n = if is_monochrome { 1 } else { 3 };
@@ -539,7 +579,7 @@ fn read_hash16<O: SyntaxObserver>(
 fn parse_banding_hints<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
 ) -> Result<MetadataBandingHints> {
-    sr.in_struct("metadata_banding_hints", Some("5.17.1"), |sr| {
+    sr.in_struct("metadata_banding_hints", Some("5.17.8"), |sr| {
         sr_lets! { sr; flag coding_banding_present_flag, flag source_banding_present_flag, }
         let has_hints = coding_banding_present_flag && sr.read_flag("banding_hints_flag")?;
         let hints = sr.read_if(has_hints, parse_banding_hints_detail)?;
@@ -601,8 +641,9 @@ fn parse_band_units<O: SyntaxObserver>(sr: &mut SyntaxReader<'_, '_, O>) -> Resu
     for r in 0..rows {
         sr.in_loop_item("row", r, |sr| {
             for c in 0..cols {
-                let flag =
-                    sr.in_loop_item("col", c, |sr| sr.read_flag("banding_in_band_unit_present"))?;
+                let flag = sr.in_loop_item("col", c, |sr| {
+                    sr.read_flag("banding_in_band_unit_present_flag")
+                })?;
                 present.push(flag);
             }
             Ok(())
