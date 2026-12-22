@@ -11,8 +11,8 @@ use crate::symbol_encoder::SymbolSink;
 
 use super::encoder_leaf::{EncoderInterTile, MvdCoding};
 use super::{
-    EncoderSyntaxError, IntraTileSyntax, LeafBlock, MotionVector, Result, TransformBlock,
-    TxPartition, rule,
+    EncoderSyntaxError, IntraTileSyntax, LeafBlock, MotionVector, Partition, Result,
+    TransformBlock, TxPartition, rule,
 };
 use splot_decode::codec_shared::prediction::inter::read_mv::{
     MV_PRECISION_ONE_PEL, MV_PRECISION_QUARTER_PEL, MvReadConfig,
@@ -149,6 +149,20 @@ impl IntraTileSyntax {
         })
     }
 
+    /// Whether a 64x64 region right of the tile took its IntraBC buffer before
+    /// the leaf at `row`, `col` in the lower half of a superblock. The implied
+    /// vertical split codes both left regions first; a chroma format without a
+    /// 64x128 chroma block does not allow it (§ 5.20.3.2).
+    fn outside_region_first(&self, (row, col): (usize, usize)) -> Result<bool> {
+        let (top, left) = (row / self.sb_size4, col / self.sb_size4);
+        let (top, left) = (top * self.sb_size4, left * self.sb_size4);
+        if row - top < CHUNK4 || left + CHUNK4 < self.tile.1.end {
+            return Ok(false);
+        }
+        let options = self.partition_options(self.superblock_root(top, left))?;
+        Ok(options.unread() != Some(Partition::Vert))
+    }
+
     pub(crate) fn intrabc_checker(&self, leaf: &LeafBlock) -> Option<IntrabcChecker<'_>> {
         let size = leaf.dimensions().ok()?;
         if !self.intrabc_allowed(leaf) {
@@ -173,10 +187,10 @@ impl IntraTileSyntax {
             chroma,
         };
         let (global, local) = tile.intrabc_areas();
+        let outside_first = local && self.outside_region_first(frame.mi).ok()?;
         let local = local.then(|| {
-            let (regions, len) = local_regions(frame.mi, frame.sb_size, |row, col| {
-                tile.intrabc_coded_base_col(row, col)
-            });
+            let coded = |row, col| tile.intrabc_coded_base_col(row, col);
+            let (regions, len) = local_regions(frame.mi, frame.sb_size, outside_first, coded);
             LocalRegions { regions, len, tile }
         });
         Some(IntrabcChecker {
@@ -218,10 +232,10 @@ impl IntraTileSyntax {
             chroma,
         };
         let (global, local) = tile.intrabc_areas();
+        let outside_first = local && self.outside_region_first(frame.mi).ok()?;
         let area = local.then(|| {
-            LocalArea::new(frame.mi, frame.sb_size, |row, col| {
-                tile.intrabc_coded_base_col(row, col)
-            })
+            let coded = |row, col| tile.intrabc_coded_base_col(row, col);
+            LocalArea::new(frame.mi, frame.sb_size, outside_first, coded)
         });
         Some(IntrabcVectors(
             frame,
@@ -466,6 +480,7 @@ const CHUNK4: usize = 16;
 fn local_regions(
     mi: (usize, usize),
     sb_size: usize,
+    outside_first: bool,
     base_col: impl Fn(usize, usize) -> Option<usize>,
 ) -> ([(usize, usize); 4], usize) {
     let cur = (mi.0 / CHUNK4, mi.1 / CHUNK4);
@@ -492,7 +507,8 @@ fn local_regions(
             let own = [col0, col0 + 1].map(|col| ((top, col), true));
             let previous = [2, 1].map(|k| {
                 let newer = (top, col0 + (k & 1));
-                ((top, col0.wrapping_sub(k)), col0 >= k && untouched(newer))
+                let kept = col0 >= k && !(outside_first && k == 1) && untouched(newer);
+                ((top, col0.wrapping_sub(k)), kept)
             });
             for (at, ok) in own.into_iter().chain(previous) {
                 if ok && index(at) != index(cur) && entered(at) && len < regions.len() {
@@ -511,14 +527,16 @@ impl LocalArea {
     /// its own 64x64 region; with 64x64 superblocks the three to its left;
     /// with 128x128 superblocks the top regions of the current and the
     /// previous superblock that a leaf entered (`update_ibc_buffers`) and no
-    /// later region of their `ibc_buffer_index` replaced. `base_col` gives
+    /// later region of their `ibc_buffer_index` replaced; `outside_first`, a
+    /// region right of the tile replaced the top-right one. `base_col` gives
     /// the base column of the coded block of a 4x4 cell, `None` uncoded.
     pub(super) fn new(
         mi: (usize, usize),
         sb_size: usize,
+        outside_first: bool,
         base_col: impl Fn(usize, usize) -> Option<usize>,
     ) -> Self {
-        let (regions, len) = local_regions(mi, sb_size, &base_col);
+        let (regions, len) = local_regions(mi, sb_size, outside_first, &base_col);
         let mut chunks = [((0usize, 0usize), [0u16; 16]); 4];
         for (slot, &(r, c)) in chunks[..len].iter_mut().zip(&regions[..len]) {
             let rows = core::array::from_fn(|y| {
@@ -765,7 +783,7 @@ mod tests {
         coded: impl Fn(usize, usize) -> bool,
         wide: Option<(usize, usize)>,
     ) -> (LocalArea, Vec<(usize, usize)>) {
-        let area = LocalArea::new(mi, sb_size, |row, col| {
+        let area = LocalArea::new(mi, sb_size, false, |row, col| {
             let base = match wide {
                 Some((r, c)) if row / 16 == r && col / 32 == c / 2 => c * 16,
                 _ => col / 16 * 16,
@@ -830,7 +848,8 @@ mod tests {
     /// a superblock copies from the top-right region of the previous one,
     /// whose buffer no newer region replaced; in the lower-left region after
     /// a vertical split it also copies from its own top-left region, not
-    /// from the previous top-left one that region replaced. A region that a
+    /// from the previous top-left one that region replaced, nor from the
+    /// top-right one if a region outside the tile replaced it. A region that a
     /// 128x64 block covers is not entered and stays out.
     #[test]
     fn local_regions_of_128_superblocks_follow_the_buffer_index() {
@@ -840,6 +859,9 @@ mod tests {
         let vertical = |row: usize, col: usize| before(row, col) || (row < 64 && col < 80);
         let (_, chunks) = regions((48, 64), 128, vertical, None);
         assert_eq!(chunks, [(3, 4), (2, 4), (2, 3)]);
+        let column = |row: usize, col: usize| vertical(row, col).then_some(col / 16 * 16);
+        let (at, len) = local_regions((48, 64), 128, true, column);
+        assert_eq!(at[..len], [(3, 4), (2, 4)]);
         let wide = |row: usize, col: usize| before(row, col) || row < 48;
         let (_, chunks) = regions((48, 64), 128, wide, Some((2, 4)));
         assert_eq!(chunks, [(3, 4), (2, 4)]);
