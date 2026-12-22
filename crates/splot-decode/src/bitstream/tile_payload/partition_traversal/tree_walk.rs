@@ -3,8 +3,6 @@
 
 //! AV2 § 5.20.3.1 partition-tree syntax walk.
 
-use splot_core::symbol::SymbolDecoderState;
-
 use super::lr_records::{WienerNsLrSourceBlock, WienerNsLrUnitActivity, WienerNsLrUnitFilter};
 use super::lr_syntax::read_loop_restoration_for_call;
 use super::state_publication::{DecodedLeafPublication, publish_intra_leaf_state};
@@ -14,10 +12,9 @@ use super::{
     DecodeLimitName, DecodeLimits, DecodeTileWorkUnit, GeneralIntraLeafMode, PartitionAllowedInput,
     PartitionContextInput, PartitionDecisionMemo, PartitionTreeType as T, PartitionType as P,
     ROOT_HAS_CHROMA, SquareSplitContextInput, SymbolDecoder, TileIntraFactsState, TileMiSizeState,
-    TileMiSizeStateError, TilePartitionBounds, TilePartitionCall, TilePartitionFrameFacts,
+    TilePartitionBounds, TilePartitionCall, TilePartitionFrameFacts,
     TilePartitionTraversalError as E, call_in_frame, checked_mul, child_calls, child_calls_into,
     derive_memo_facts, ensure_supported_traversal_frame, h_partition_midsize, partition_subsize,
-    symbol_decoder_for_work_unit,
 };
 
 const INTER_SDP_MAX_BLOCK_SIZE: usize = 64;
@@ -55,9 +52,6 @@ pub_structs! {
     /// Neighbour state read by leaf mode syntax.
     #[derive(Clone, Copy)]
     pub struct LeafNeighbours<'a> { pub(crate) edges: &'a TileMiSizeState, pub(crate) collocated: &'a TileIntraFactsState }
-    pub struct GeneralIntraPartitionTreeOutput<'payload> {
-        pub(crate) symbols: SymbolDecoder<'payload>, pub(crate) storage: TileTraversalStorage,
-    }
     /// Tile-slot storage lent to partition traversal and returned after record merging.
     #[derive(Default)]
     pub struct TileTraversalStorage {
@@ -98,16 +92,16 @@ pub fn decode_block_part(
 }
 
 /// Parser-owned superblock-row boundary for `INFRA-DECODE-PARALLEL-STAGES`.
-pub struct GeneralIntraPartitionTreeCursor<S> {
+pub struct GeneralIntraPartitionTreeCursor {
     frame: TilePartitionFrameFacts,
-    walker: TreeWalker<S>,
+    walker: TreeWalker,
+    mi_size_state: TileMiSizeState,
     sb_size4: usize,
     next_sb_row: usize,
     next_sb_col: usize,
 }
 
-struct TreeWalker<S> {
-    symbols: S,
+struct TreeWalker {
     lr_activity: WienerNsLrUnitActivity,
     tile_bounds: TilePartitionBounds,
     intra_facts: TileIntraFactsState,
@@ -186,8 +180,9 @@ where
     leaf
 }
 
-struct LeafHooks<'h, L, P> {
+struct LeafHooks<'h, 'payload, L, P> {
     work_unit: &'h mut DecodeTileWorkUnit,
+    symbols: &'h mut SymbolDecoder<'payload>,
     mi_size_state: &'h mut TileMiSizeState,
     on_leaf: &'h mut L,
     on_published: &'h mut P,
@@ -195,55 +190,9 @@ struct LeafHooks<'h, L, P> {
     evidence_parent: Option<TilePartitionCall>,
 }
 
-impl<S> TreeWalker<S> {
-    fn map_symbols<U, Err>(
-        self,
-        f: impl FnOnce(S) -> Result<U, Err>,
-    ) -> Result<TreeWalker<U>, Err> {
-        Ok(TreeWalker {
-            symbols: f(self.symbols)?,
-            lr_activity: self.lr_activity,
-            tile_bounds: self.tile_bounds,
-            intra_facts: self.intra_facts,
-            sb_mask: self.sb_mask,
-            sb_inside_frame: self.sb_inside_frame,
-            limits: self.limits,
-            step_count: self.step_count,
-            step_max: self.step_max,
-            sdp_state: self.sdp_state,
-            partition_memo: self.partition_memo,
-            chroma_ref: self.chroma_ref,
-            bru_mode: self.bru_mode,
-            allow_extra_ibc_range: self.allow_extra_ibc_range,
-        })
-    }
-}
-
-impl<S> GeneralIntraPartitionTreeCursor<S> {
-    fn map_symbols<U, Err>(
-        self,
-        f: impl FnOnce(S) -> Result<U, Err>,
-    ) -> Result<GeneralIntraPartitionTreeCursor<U>, Err> {
-        Ok(GeneralIntraPartitionTreeCursor {
-            frame: self.frame,
-            walker: self.walker.map_symbols(f)?,
-            sb_size4: self.sb_size4,
-            next_sb_row: self.next_sb_row,
-            next_sb_col: self.next_sb_col,
-        })
-    }
-}
-
-impl GeneralIntraPartitionTreeCursor<SymbolDecoderState> {
-    crate_getters! { pub(crate) fn resume(self, tile_bytes: &[u8]) -> Res<GeneralIntraPartitionTreeCursor<SymbolDecoder<'_>>> => self.map_symbols(|s| s.into_decoder(tile_bytes)).map_err(E::from); }
-}
-
-impl<'payload> GeneralIntraPartitionTreeCursor<SymbolDecoder<'payload>> {
+impl GeneralIntraPartitionTreeCursor {
     crate_getters! {
         pub(crate) fn is_exhausted(&self) -> bool => self.next_sb_row >= self.walker.tile_bounds.mi_row_end.min(self.frame.mi_rows);
-        pub(crate) fn suspend(self) -> GeneralIntraPartitionTreeCursor<SymbolDecoderState> {
-            let Ok(s) = self.map_symbols::<_, core::convert::Infallible>(|s| Ok(s.into_state())); s
-        }
         pub(crate) fn window_violated(&self) -> bool => self.walker.intra_facts.window_violated();
         pub(crate) const fn at_row_start(&self) -> bool => self.next_sb_col == self.walker.tile_bounds.mi_col_start;
         pub(crate) const fn bru_mode(&self) -> u8 => self.walker.bru_mode;
@@ -254,22 +203,20 @@ impl<'payload> GeneralIntraPartitionTreeCursor<SymbolDecoder<'payload>> {
             blocks.append(&mut self.walker.lr_activity.active_source_blocks);
             filters.append(&mut self.walker.lr_activity.unit_filters);
         };
-        pub(crate) fn into_output(self) -> GeneralIntraPartitionTreeOutput<'payload> {
-            let TreeWalker { symbols, lr_activity, intra_facts, partition_memo, .. } = self.walker;
+        pub(crate) fn into_storage(self) -> TileTraversalStorage {
+            let TreeWalker { lr_activity, intra_facts, partition_memo, .. } = self.walker;
             intra_facts.recycle();
-            GeneralIntraPartitionTreeOutput { symbols, storage: TileTraversalStorage { active_source_blocks: lr_activity.active_source_blocks, unit_filters: lr_activity.unit_filters, partition_memo: Some(partition_memo) } }
+            TileTraversalStorage { active_source_blocks: lr_activity.active_source_blocks, unit_filters: lr_activity.unit_filters, partition_memo: Some(partition_memo) }
         }
     }
 
-    pub(crate) fn new_with_bytes(
+    pub(crate) fn new(
         wu: &DecodeTileWorkUnit,
-        tile_bytes: &'payload [u8],
         frame: TilePartitionFrameFacts,
         limits: DecodeLimits,
         mut storage: TileTraversalStorage,
     ) -> Res<Self> {
         ensure_supported_traversal_frame(frame)?;
-        let symbols = symbol_decoder_for_work_unit(wu, tile_bytes)?;
         storage.active_source_blocks.clear();
         storage.unit_filters.clear();
         let root = TilePartitionCall::root(0, 0, frame.sb_size, ROOT_HAS_CHROMA);
@@ -286,6 +233,8 @@ impl<'payload> GeneralIntraPartitionTreeCursor<SymbolDecoder<'payload>> {
         let tile_cols =
             wu.mi_col_range().start as usize..(wu.mi_col_range().end as usize).min(frame.mi_cols);
         let sb_size4 = frame.sb_size.num_4x4_wide().max(1);
+        let mi_size_state =
+            TileMiSizeState::new_for_tile(tile_rows.clone(), tile_cols.clone(), frame.sb_size)?;
         let intra_facts = frame.intra_facts(tile_rows, tile_cols)?;
         let step_max = limits
             .threshold(DecodeLimitName::MaxTilePartitionSteps)
@@ -294,7 +243,6 @@ impl<'payload> GeneralIntraPartitionTreeCursor<SymbolDecoder<'payload>> {
         Ok(Self {
             frame,
             walker: TreeWalker {
-                symbols,
                 lr_activity,
                 tile_bounds,
                 intra_facts,
@@ -309,16 +257,17 @@ impl<'payload> GeneralIntraPartitionTreeCursor<SymbolDecoder<'payload>> {
                 bru_mode: BRU_ACTIVE,
                 allow_extra_ibc_range: false,
             },
+            mi_size_state,
             sb_size4,
             next_sb_row: wu.mi_row_range().start as usize,
             next_sb_col: tile_bounds.mi_col_start,
         })
     }
 
-    pub(crate) fn decode_next_superblock_with_publication<L, Cb>(
+    pub(crate) fn decode_next_superblock<'payload, L, Cb>(
         &mut self,
         work_unit: &mut DecodeTileWorkUnit,
-        mi_size_state: &mut TileMiSizeState,
+        symbols: &mut SymbolDecoder<'payload>,
         on_leaf: &mut L,
         on_published: &mut Cb,
     ) -> Result<Option<[usize; 2]>, GeneralIntraTreeWalkError<L::Error>>
@@ -332,21 +281,22 @@ impl<'payload> GeneralIntraPartitionTreeCursor<SymbolDecoder<'payload>> {
         }
         let (sb_row, sb_col) = (self.next_sb_row, self.next_sb_col);
         if sb_col == tb.mi_col_start {
-            mi_size_state.enter_sb_row();
+            self.mi_size_state.enter_sb_row();
         }
-        mi_size_state
+        self.mi_size_state
             .check_extent(sb_row, sb_col, self.sb_size4, self.sb_size4)
-            .map_err(GeneralIntraTreeWalkError::MiSize)?;
+            .map_err(E::from)?;
         let mut hooks = LeafHooks {
             work_unit,
-            mi_size_state,
+            symbols,
+            mi_size_state: &mut self.mi_size_state,
             on_leaf,
             on_published,
             #[cfg(feature = "block-evidence")]
             evidence_parent: None,
         };
         if hooks.work_unit.bru_tile_active().is_some() {
-            self.walker.bru_mode = superblock_bru_mode(hooks.work_unit, &mut self.walker.symbols)
+            self.walker.bru_mode = superblock_bru_mode(hooks.work_unit, hooks.symbols)
                 .map_err(GeneralIntraTreeWalkError::Traversal)?;
         }
         let [sb_h, sb_w] = self.frame.sb_size.num_4x4();
@@ -374,8 +324,8 @@ impl<Err> From<E> for WalkError<Err> {
 
 fn walk_call<'payload, L, Cb>(
     frame: &TilePartitionFrameFacts,
-    walker: &mut TreeWalker<SymbolDecoder<'payload>>,
-    hooks: &mut LeafHooks<'_, L, Cb>,
+    walker: &mut TreeWalker,
+    hooks: &mut LeafHooks<'_, 'payload, L, Cb>,
     call: TilePartitionCall,
 ) -> Result<(), WalkError<L::Error>>
 where
@@ -423,9 +373,15 @@ where
         }
         let cdfs = hooks.work_unit.cdf_mut().tile_cdfs_mut();
         let (part, mut call) = if call.b_size == frame.sb_size {
-            walker.read_root_partition_step(frame, call, hooks.mi_size_state, cdfs)?
+            walker.read_root_partition_step(
+                frame,
+                call,
+                hooks.mi_size_state,
+                cdfs,
+                hooks.symbols,
+            )?
         } else {
-            walker.read_partition_step(frame, call, hooks.mi_size_state, cdfs)?
+            walker.read_partition_step(frame, call, hooks.mi_size_state, cdfs, hooks.symbols)?
         };
         if part != P::None {
             let sub = valid_subsize(part, call.b_size)?;
@@ -436,7 +392,7 @@ where
                 part,
                 walker.bru_mode == BRU_ACTIVE,
                 hooks.work_unit.cdf_mut().tile_cdfs_mut(),
-                &mut walker.symbols,
+                hooks.symbols,
             )?;
             #[cfg(feature = "block-evidence")]
             let prev_parent = hooks.evidence_parent;
@@ -492,7 +448,7 @@ where
         .on_leaf
         .decode_leaf(
             hooks.work_unit,
-            &mut walker.symbols,
+            hooks.symbols,
             &frontier,
             LeafNeighbours {
                 edges: hooks.mi_size_state,
@@ -518,8 +474,8 @@ where
 #[inline(never)]
 fn walk_detached<'payload, L, Cb>(
     frame: &TilePartitionFrameFacts,
-    walker: &mut TreeWalker<SymbolDecoder<'payload>>,
-    hooks: &mut LeafHooks<'_, L, Cb>,
+    walker: &mut TreeWalker,
+    hooks: &mut LeafHooks<'_, 'payload, L, Cb>,
     call: TilePartitionCall,
     chroma_ref: ChromaRefGeometry,
 ) -> Result<(), WalkError<L::Error>>
@@ -551,7 +507,7 @@ fn visit_partition_children<S: ChildCallSink>(
     Ok(using_ext.then(|| extended_sdp_chroma_call(call)))
 }
 
-impl TreeWalker<SymbolDecoder<'_>> {
+impl TreeWalker {
     #[inline(never)]
     fn read_root_partition_step(
         &mut self,
@@ -559,6 +515,7 @@ impl TreeWalker<SymbolDecoder<'_>> {
         node: TilePartitionCall,
         mi_size_state: &TileMiSizeState,
         cdfs: &mut super::cdf::TileCdfSubset,
+        symbols: &mut SymbolDecoder<'_>,
     ) -> Res<(P, TilePartitionCall)> {
         if matches!(
             frame.loop_restoration,
@@ -569,12 +526,12 @@ impl TreeWalker<SymbolDecoder<'_>> {
                 node,
                 self.tile_bounds,
                 cdfs,
-                &mut self.symbols,
+                symbols,
                 &mut self.lr_activity,
                 self.limits,
             )?;
         }
-        let step = self.read_partition_step(frame, node, mi_size_state, cdfs)?;
+        let step = self.read_partition_step(frame, node, mi_size_state, cdfs, symbols)?;
         self.allow_extra_ibc_range =
             frame.sb_size.index() == BLOCK_128X128 && matches!(step.0, P::Horz | P::Split);
         Ok(step)
@@ -591,6 +548,7 @@ impl TreeWalker<SymbolDecoder<'_>> {
         node: TilePartitionCall,
         mi_size_state: &TileMiSizeState,
         cdfs: &mut super::cdf::TileCdfSubset,
+        symbols: &mut SymbolDecoder<'_>,
     ) -> Res<(P, TilePartitionCall)> {
         let facts = match self.sdp_state.forced_chroma_partition(frame, node) {
             None => self.partition_memo.1.facts_at(
@@ -617,7 +575,7 @@ impl TreeWalker<SymbolDecoder<'_>> {
             super::partition::read_partition_symbols(
                 facts.read_partition_decision_input(pc, sc),
                 cdfs,
-                &mut self.symbols,
+                symbols,
             )?
         };
         let cfl = self.sdp_state.record_partition(frame, node, part);
@@ -692,8 +650,6 @@ fn visit_bridge_partition_node(
 pub enum GeneralIntraTreeWalkError<Err = !> {
     #[error("partition tree walk traversal failed: {0}")]
     Traversal(#[from] E),
-    #[error("partition tree walk MI-size update failed: {0}")]
-    MiSize(TileMiSizeStateError),
     #[error("partition tree walk leaf-block decode failed")]
     Leaf(Err),
 }
@@ -887,7 +843,7 @@ pub fn updated_chroma_offset(
 mod row_cursor_tests {
     use super::super::{
         IntraJointMode, IntraYMode, MrlSelection, PartitionFeatureFlags,
-        TilePartitionLoopRestorationState,
+        TilePartitionLoopRestorationState, symbol_decoder_for_work_unit,
     };
     use super::*;
     use crate::bitstream::tile_payload::{
@@ -910,9 +866,6 @@ mod row_cursor_tests {
         )
         .unwrap()
     }
-    fn parser_states(f: TilePartitionFrameFacts) -> TileMiSizeState {
-        TileMiSizeState::new_for_tile(0..f.mi_rows, 0..f.mi_cols, f.sb_size).unwrap()
-    }
     fn leaf_mode() -> GeneralIntraLeafMode {
         let m = MrlSelection::Disabled;
         GeneralIntraLeafMode::luma(IntraJointMode::DC, IntraYMode::Dc, 0, 0, m).with_uv(0)
@@ -922,16 +875,14 @@ mod row_cursor_tests {
         p: &'p [u8],
         f: TilePartitionFrameFacts,
         s: TileTraversalStorage,
-    ) -> GeneralIntraPartitionTreeCursor<SymbolDecoder<'p>> {
-        GeneralIntraPartitionTreeCursor::new_with_bytes(w, p, f, DecodeLimits::DEFAULT, s).unwrap()
+    ) -> (SymbolDecoder<'p>, GeneralIntraPartitionTreeCursor) {
+        let cursor = GeneralIntraPartitionTreeCursor::new(w, f, DecodeLimits::DEFAULT, s);
+        (symbol_decoder_for_work_unit(w, p).unwrap(), cursor.unwrap())
     }
     fn run_sdp_sb(luma_leaf: GeneralIntraLeafMode) -> (Vec<DecodeBlockPart>, usize) {
         let (p, f) = ([0_u8; 32], mk_frame(BLOCK_64X64, true));
         let mut w = make_test_work_unit(&p, CdfUpdateMode::Enabled);
-        let (mut st, mut cur) = (
-            parser_states(f),
-            mk_cur(&w, &p, f, TileTraversalStorage::default()),
-        );
+        let (mut syms, mut cur) = mk_cur(&w, &p, f, TileTraversalStorage::default());
         let (mut parts, mut pub_n) = (Vec::new(), 0);
         let mut cb = leaf_fn(|_, _, fr, _| {
             parts.push(fr.part());
@@ -942,7 +893,7 @@ mod row_cursor_tests {
             };
             Ok::<_, !>((l, ()))
         });
-        cur.decode_next_superblock_with_publication(&mut w, &mut st, &mut cb, &mut |_, ()| {
+        cur.decode_next_superblock(&mut w, &mut syms, &mut cb, &mut |_, ()| {
             pub_n += 1;
         })
         .unwrap();
@@ -967,20 +918,16 @@ mod row_cursor_tests {
     fn failed_sdp_luma_leaf_neither_publishes_mode_nor_reaches_chroma() {
         let (p, f) = ([0_u8; 32], mk_frame(BLOCK_64X64, true));
         let mut w = make_test_work_unit(&p, CdfUpdateMode::Enabled);
-        let (mut st, mut cur) = (
-            parser_states(f),
-            mk_cur(&w, &p, f, TileTraversalStorage::default()),
-        );
+        let (mut syms, mut cur) = mk_cur(&w, &p, f, TileTraversalStorage::default());
         let (mut calls, mut pub_n) = (0, 0);
         let mut cb = leaf_fn(|_, _, fr, _| {
             calls += 1;
             assert!(fr.is_luma_part());
             Err::<(GeneralIntraLeafMode, ()), _>("luma decode failed")
         });
-        let r =
-            cur.decode_next_superblock_with_publication(&mut w, &mut st, &mut cb, &mut |_, ()| {
-                pub_n += 1;
-            });
+        let r = cur.decode_next_superblock(&mut w, &mut syms, &mut cb, &mut |_, ()| {
+            pub_n += 1;
+        });
         ok! { matches!(r, Err(GeneralIntraTreeWalkError::Leaf(_))); }
         eqs! { (calls, pub_n, cur.walker.intra_facts.y_mode_facts_at(0, 0)) => (1, 0, None); }
     }
@@ -993,20 +940,11 @@ mod row_cursor_tests {
             let mut facts = facts;
             facts.features = PartitionFeatureFlags::new(tile & 2 == 0, true);
             let mut wu = make_test_work_unit(&pay, CdfUpdateMode::Enabled);
-            let (mut st, mut sbs, mut cur) = (
-                parser_states(facts),
-                Vec::new(),
-                mk_cur(&wu, &pay, facts, stor),
-            );
+            let (mut sbs, (mut syms, mut cur)) = (Vec::new(), mk_cur(&wu, &pay, facts, stor));
             assert!(cur.walker.intra_facts.grid_mut().cell(0, 0).is_none());
             let mut ok_leaf = leaf_fn(|_, _, _, _| Ok::<_, !>((leaf_mode(), ())));
             while let Some(sb) = cur
-                .decode_next_superblock_with_publication(
-                    &mut wu,
-                    &mut st,
-                    &mut ok_leaf,
-                    &mut |_, ()| {},
-                )
+                .decode_next_superblock(&mut wu, &mut syms, &mut ok_leaf, &mut |_, ()| {})
                 .unwrap()
             {
                 sbs.push(sb);
@@ -1017,14 +955,11 @@ mod row_cursor_tests {
                 let input = partition_allowed_input(call, &facts, None).unwrap();
                 eqs! { cur.walker.partition_memo.1.facts(input).unwrap() => partition_decision_facts(input).unwrap().0; }
             }
-            stor = cur.into_output().storage;
+            stor = cur.into_storage();
         }
 
         let mut wu = make_test_work_unit(&pay, CdfUpdateMode::Enabled);
-        let (mut st, mut cur) = (
-            parser_states(facts),
-            mk_cur(&wu, &pay, facts, TileTraversalStorage::default()),
-        );
+        let (mut syms, mut cur) = mk_cur(&wu, &pay, facts, TileTraversalStorage::default());
         let (mut calls, mut pubd) = (0, Vec::new());
         let res = loop {
             let mut cb = leaf_fn(|_, _, _, _| {
@@ -1035,12 +970,8 @@ mod row_cursor_tests {
                     Ok((leaf_mode(), calls))
                 }
             });
-            let step = cur.decode_next_superblock_with_publication(
-                &mut wu,
-                &mut st,
-                &mut cb,
-                &mut |_, cmd| pubd.push(cmd),
-            );
+            let step = cur
+                .decode_next_superblock(&mut wu, &mut syms, &mut cb, &mut |_, cmd| pubd.push(cmd));
             if !matches!(step, Ok(Some(_))) {
                 break step;
             }

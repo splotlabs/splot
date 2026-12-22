@@ -35,8 +35,8 @@ fn gdf_state_inactive_unvisited_read_and_tile_merge() {
 #[test]
 fn multi_block_bru_leaf_gdf_and_ccso_reads_stay_entropy_synchronized() {
     use crate::bitstream::tile_payload::{
-        DecodeBlockFrontier, DecodeTileWorkUnit, GeneralIntraLeafMode, GeneralIntraMultiblockCursor,
-        LeafDecoder, LeafNeighbours, TileTraversalStorage,
+        DecodeBlockFrontier, DecodeTileWorkUnit, GeneralIntraLeafMode, GeneralIntraPartitionTreeCursor,
+        LeafDecoder, LeafNeighbours, TileTraversalStorage, symbol_decoder_for_work_unit,
     };
     use crate::filters::wienerns_lr::tx_records::ccso::CcsoState;
     use crate::prediction::inter::test_support::fixture_sequence_and_key_core;
@@ -88,19 +88,19 @@ fn multi_block_bru_leaf_gdf_and_ccso_reads_stay_entropy_synchronized() {
     let init_cdf = wu.cdf_mut().tile_cdfs_mut().with_row_mut(TileCdfSelector::UseGdf, |r| [r[0], r[1]]).unwrap();
     let gdf = GdfState::new(32, 32, &sequence, &core).unwrap().for_tile(0..32, 0..32, None).unwrap();
     let ccso = CcsoState::active(4, [true, false, false], [false; super::super::CCSO_PLANES], (2, 2, 4), std::array::from_fn(|_| Vec::new())).unwrap();
-    let mut cursor = GeneralIntraMultiblockCursor::new(&wu, &payload, &sequence, &core, crate::DecodeLimits::DEFAULT, TileTraversalStorage::default()).unwrap();
+    let mut symbols = symbol_decoder_for_work_unit(&wu, &payload).unwrap();
+    let mut cursor = GeneralIntraPartitionTreeCursor::for_tile(&wu, &sequence, &core, crate::DecodeLimits::DEFAULT, TileTraversalStorage::default()).unwrap();
     let (mut dec, mut on_pub) = (SyncDecoder { gdf, ccso, visited: Vec::new() }, |_, ()| {});
 
-    assert_eq!(cursor.decode_next_superblock(&mut wu, &mut dec, &mut on_pub).unwrap(), Some([0, 0]));
+    assert_eq!(cursor.decode_next_superblock(&mut wu, &mut symbols, &mut dec, &mut on_pub).unwrap(), Some([0, 0]));
     assert_ne!(wu.cdf_mut().tile_cdfs_mut().with_row_mut(TileCdfSelector::UseGdf, |r| [r[0], r[1]]).unwrap(), init_cdf);
     for expected in [Some([0, 16]), Some([16, 0]), Some([16, 16]), None] {
-        assert_eq!(cursor.decode_next_superblock(&mut wu, &mut dec, &mut on_pub).unwrap(), expected);
+        assert_eq!(cursor.decode_next_superblock(&mut wu, &mut symbols, &mut dec, &mut on_pub).unwrap(), expected);
     }
     assert_eq!(dec.visited, [false, true, false, true]);
     assert_eq!(dec.gdf.into_grid().unwrap().unwrap(), crate::filters::gdf::GdfBlockGrid::new(64, 2, 2, vec![1, 0, 1, 1]).unwrap());
     assert_eq!([dec.ccso.block_value(0, 0, 0), dec.ccso.block_value(0, 0, 1), dec.ccso.block_value(0, 1, 0), dec.ccso.block_value(0, 1, 1)], [1, 0, 1, 1]);
-    let out = cursor.into_output();
-    assert_eq!(out.symbols.symbol_count(), 14);
-    out.symbols.exit_symbol().unwrap();
+    assert_eq!(symbols.symbol_count(), 14);
+    symbols.exit_symbol().unwrap();
 }
 }
