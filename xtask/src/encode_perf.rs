@@ -5,13 +5,14 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::conformance::build_splot_binary;
 use crate::perf;
 use crate::util::{
     ensure_dir, load_toml, os_args, read_bytes, read_text, run_checked, run_cmd, sha256_hex,
@@ -144,13 +145,19 @@ pub(crate) struct EncodePerfOptions {
     pub(crate) parallel: bool,
     #[arg(long, default_value_t = 3)]
     pub(crate) runs: usize,
+    /// Release binary to use without a build.
+    #[arg(long)]
+    pub(crate) head_bin: Option<PathBuf>,
 }
 
 /// Runs the encoder speed harness.
 pub(crate) fn run_encode_perf(root: &Path, options: &EncodePerfOptions) -> Result<()> {
     let work = root.join("target/encode-perf");
     ensure_dir(&work)?;
-    let splot = crate::conformance::build_splot_binary(root, &["--release"])?;
+    let splot = options
+        .head_bin
+        .clone()
+        .map_or_else(|| build_splot_binary(root, &["--release"]), Ok)?;
     if options.coverage {
         return run_coverage(&splot, &work);
     }

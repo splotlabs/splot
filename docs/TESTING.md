@@ -7,12 +7,12 @@
    never panics.
 3. CLI integration tests: exit codes, JSON/text rendering, `inspect`, `validate`,
    `explain`, and narrow `decode` output behavior.
-4. Conformance corpus: committed validator vectors under `tests/conformance/`,
-   with no AVM dependency in CI.
+4. Conformance corpus: committed validator vectors under `tests/conformance/`.
 5. Decoder-output oracle: `tests/conformance/decoder-oracle.toml` stores AVM raw
-   output hashes, but CI runs only `splot` against the committed hashes.
-6. Local differential testing: AVM is the oracle, but live AVM runs are local and
-   opt-in.
+   output hashes. CI compares `splot` output with the committed hashes.
+6. Encoder differential testing: CI decodes encoder streams with a pinned
+   `avmdec`. The `avm_*` tests of `splot-encode` cover each coding tool.
+   `scripts/check-encoder-avm.py` encodes natural and screen clips with the CLI.
 7. External streams: CI fetches upstream dav2d test data (HEAD) and pinned EwoutH/AV2 samples.
    `scripts/check-external-vectors.py` checks complete decoded output against
    recorded hashes. `tests/conformance/ewouth-av2.toml` records AVM SHA-256

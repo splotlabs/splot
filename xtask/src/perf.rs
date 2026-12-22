@@ -10,6 +10,7 @@ use std::process::{Command, Output, Stdio};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 
+use crate::conformance::build_splot_binary;
 use crate::util::{
     ensure_dir, os_args, run_checked, run_git, run_status, trailer_values, write_bytes, ws_args,
 };
@@ -50,6 +51,9 @@ pub(crate) struct PerfOptions {
     pub(crate) base: String,
     #[arg(long)]
     pub(crate) base_bin: Option<PathBuf>,
+    /// Release head binary to use without a build.
+    #[arg(long)]
+    pub(crate) head_bin: Option<PathBuf>,
     #[arg(long, default_value = "target/perf-streams")]
     pub(crate) streams: PathBuf,
     #[arg(long)]
@@ -98,7 +102,10 @@ pub(crate) fn run_perf(root: &Path, options: &PerfOptions) -> Result<()> {
         .collect::<Result<_>>()?;
     let streams = root.join(&options.streams);
     fetch_streams(root, &streams)?;
-    let head = crate::conformance::build_splot_binary(root, &["--release"])?;
+    let head = options
+        .head_bin
+        .clone()
+        .map_or_else(|| build_splot_binary(root, &["--release"]), Ok)?;
     let base = build_base(root, &base_sha, options.base_bin.as_deref())?;
     if base.canonicalize()? == head.canonicalize()? {
         bail!(
@@ -190,7 +197,7 @@ fn build_base(root: &Path, sha: &str, cached: Option<&Path>) -> Result<PathBuf> 
         let t = tree.to_string_lossy();
         run_git(root, &["worktree", "add", "--quiet", "--detach", &t, sha])?;
     }
-    crate::conformance::build_splot_binary(&tree, &["--release", "--target-dir", "../target"])
+    build_splot_binary(&tree, &["--release", "--target-dir", "../target"])
 }
 
 fn allowed_cpus() -> Result<Vec<usize>> {

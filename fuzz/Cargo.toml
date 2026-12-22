@@ -37,7 +37,7 @@ core = []
 validate = ["dep:splot-validate"]
 recon = ["dep:splot-recon"]
 decode = ["dep:splot-decode", "dep:splot-parallel"]
-encode = ["decode", "dep:splot-encode"]
+encode = ["dep:splot-encode", "dep:splot-decode", "dep:splot-parallel"]
 
 [[bin]]
 name = "parse_obu"
@@ -192,5 +192,4 @@ doc = false
 bench = false
 
 [profile.release]
-incremental = true
 debug = 1

@@ -7750,28 +7750,31 @@ kind = "conformance"
 spec_sections = []
 sources = ["https://github.com/AOMediaCodec/avm"]
 crate = "xtask"
-module = "xtask/src/conformance.rs"
+module = "scripts/check-encoder-avm.py"
 change_id = "avm-differential-harness"
 owner = "conformance"
 risk = "high"
-notes = "AVM is a local oracle and fixture generator, not a vendored build/CI dependency. Committed conformance tests consume recorded streams and expected outcomes without invoking AVM. An opt-in mission-stream harness invokes avmdec and compares full decoded output with splot, reporting the first differing frame, plane, and sample."
+notes = "AVM is an oracle and fixture generator, not a vendored dependency. CI builds a pinned avmdec and decodes encoder streams with it: the avm_* tests of splot-encode for each coding tool, and scripts/check-encoder-avm.py for natural and screen clips encoded by the CLI, where avmdec also verifies the frame hash of every encoder reconstruction. Committed decoder conformance tests consume recorded streams and expected outcomes without invoking AVM. An opt-in mission-stream harness invokes avmdec and compares full decoded output with splot, reporting the first differing frame, plane, and sample."
 
 [feature.status]
-mapped = "partial"
+mapped = "done"
 types = "not-applicable"
 parse = "not-applicable"
 validate = "not-applicable"
 write = "not-applicable"
 encode = "not-applicable"
 decode_check = "not-applicable"
-tests = "not-applicable"
-avm_diff = "pending"
+tests = "done"
+avm_diff = "done"
 perf = "not-applicable"
 
 [feature.proof]
 tests = []
-commands = []
-fixtures = []
+commands = [
+    "python3 scripts/check-encoder-avm.py .work/ewouth-av2 --avmdec avmdec",
+    "SPLOT_AVM_DECODER=avmdec cargo test -p splot-encode --lib --locked -- avm --ignored",
+]
+fixtures = ["tests/conformance/ewouth-av2.toml"]
 diagnostics = []
 
 [[feature]]

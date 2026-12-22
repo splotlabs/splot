@@ -104,9 +104,27 @@ jobs:
           EOF
       # The decoder test build takes longer than its tests. Keep the hot
       # reconstruction kernels optimized. The release job tests optimized decode.
-      - run: |
-          echo 'profile.dev.package.splot-decode.opt-level = 0' >> "$HOME/.cargo/config.toml"
-          cargo xtask ci --only tests --exclude-tests splot-encode --exclude-tests splot-cli
+      - &unoptimized-decoder
+        name: Build the decoder without optimization
+        run: echo 'profile.dev.package.splot-decode.opt-level = 0' >> "$HOME/.cargo/config.toml"
+      - run: cargo xtask ci --only tests --exclude-tests splot-decode --exclude-tests splot-encode --exclude-tests splot-cli
+
+  test-decode:
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - uses: $/.github/actions/setup-rust
+      - *test-profile
+      - *unoptimized-decoder
+      - run: cargo test -p splot-decode --all-targets --locked
+      - run: cargo test -p splot-decode --doc --locked
+
+  block-evidence:
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - uses: $/.github/actions/setup-rust
+      - run: cargo xtask ci --only evidence
 
   # The generic x86-64 build: no `target-cpu` floor, so the SSE2 lanes and the
   # below-floor scope branches that `ci`'s x86-64-v3 build never compiles get
@@ -114,25 +132,31 @@ jobs:
   # test's forced SSE2 and AVX2 policies. Each kernel builds for both levels.
   generic-x86:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        check:
+          - clippy --workspace --all-targets --all-features --locked -- -D warnings
+          - test --locked -p splot-core -p splot-recon -p splot-decode --lib
+          - test --locked -p splot-decode --test simd_backend_parity
     env:
       RUSTFLAGS: -C target-cpu=x86-64 -C link-arg=-Wl,-z,pack-relative-relocs
+      CHECK: ${{ matrix.check }}
     steps:
       - *checkout
       - uses: $/.github/actions/setup-rust
         with:
           components: clippy
-
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+          variant: ${{ strategy.job-index }}
 
       - *test-profile
-      - name: Test
-        run: >-
-          cargo test --locked -p splot-core -p splot-recon -p splot-decode --lib --test simd_backend_parity
-          --config 'profile.dev.package.splot-core.opt-level=0'
-          --config 'profile.dev.package.splot-parallel.opt-level=0'
-          --config 'profile.dev.package.splot-recon.opt-level=0'
-          --config 'profile.dev.package.splot-decode.opt-level=0'
+      - name: Run cargo
+        run: |
+          for package in core parallel recon decode; do
+            echo "profile.dev.package.splot-$package.opt-level = 0" >> "$HOME/.cargo/config.toml"
+          done
+          read -r -a check <<< "$CHECK"
+          cargo "${check[@]}"
 
   # CLI tests select different decoder features from the encoder tests.
   test-cli:
@@ -145,36 +169,27 @@ jobs:
 
   build-encoder-tests:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        profile: [test, ci-release]
     steps:
       - *checkout
       - uses: $/.github/actions/setup-rust
         with:
-          variant: ${{ matrix.profile }}
+          variant: test
 
       - *test-profile
       - name: Build encoder tests
-        env:
-          PROFILE: ${{ matrix.profile }}
         shell: bash
         run: |
-          targets=--all-targets
-          if [[ "$PROFILE" == ci-release ]]; then targets=--lib; fi
           mkdir "$RUNNER_TEMP/tests"
-          cargo test -p splot-encode --locked "$targets" --profile "$PROFILE" --no-run --message-format=json-render-diagnostics |
+          cargo test -p splot-encode --locked --all-targets --no-run --message-format=json-render-diagnostics |
             jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable) | .executable' |
             xargs -r -d '\n' cp -t "$RUNNER_TEMP/tests"
 
       - name: Test encoder documentation
-        if: matrix.profile == 'test'
         run: cargo test -p splot-encode --doc --locked
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: encoder-${{ matrix.profile }}
+          name: encoder-tests
           path: ${{ runner.temp }}/tests
           if-no-files-found: error
           retention-days: 1
@@ -191,7 +206,7 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: encoder-test
+          name: encoder-tests
           path: ${{ runner.temp }}/tests
 
       - &encoder-shard
@@ -230,7 +245,8 @@ jobs:
 
       - run: cargo test -p splot-decode --profile ci-release --lib --locked
 
-  build-sample-decoder:
+  # One optimized CLI for the sample decodes and the encoder clips.
+  build-cli:
     runs-on: ubuntu-latest
     steps:
       - *checkout
@@ -238,23 +254,24 @@ jobs:
       - run: cargo build --profile ci-release -p splot-cli --locked
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: sample-decoder
+          name: splot-cli
           path: target/ci-release/splot
           if-no-files-found: error
           retention-days: 1
 
   ewouth-av2-samples:
-    needs: build-sample-decoder
+    needs: build-cli
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         threads: [1, 7]
+        shard: [1/2, 2/2]
     steps:
       - *checkout
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: sample-decoder
+          name: splot-cli
           path: target/ci-release
 
       - name: Clone pinned AV2 samples
@@ -269,9 +286,10 @@ jobs:
         env:
           TEST_DATA_DIR: ${{ runner.temp }}/ewouth-av2
           THREADS: ${{ matrix.threads }}
+          SHARD: ${{ matrix.shard }}
         run: |
           chmod +x target/ci-release/splot
-          python3 scripts/check-external-vectors.py ewouth-av2 "$TEST_DATA_DIR" --splot target/ci-release/splot --parallel --threads "$THREADS"
+          python3 scripts/check-external-vectors.py ewouth-av2 "$TEST_DATA_DIR" --splot target/ci-release/splot --parallel --threads "$THREADS" --shard "$SHARD"
 
   # Build the oracle once, in parallel with the encoder tests.
   build-avmdec:
@@ -324,7 +342,7 @@ jobs:
       - *checkout
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: encoder-ci-release
+          name: encoder-tests
           path: ${{ runner.temp }}/tests
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -335,6 +353,27 @@ jobs:
           chmod +x "$RUNNER_TEMP/avmdec"
           echo "SPLOT_AVM_DECODER=$RUNNER_TEMP/avmdec" >> "$GITHUB_ENV"
       - *encoder-shard
+
+  # Agreement of our encoder and decoder is not proof, because they share code.
+  encoder-avm-clips:
+    needs: [build-cli, build-avmdec]
+    runs-on: ubuntu-latest
+    steps:
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: splot-cli
+          path: ${{ runner.temp }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: avmdec
+          path: ${{ runner.temp }}
+
+      - name: Encode natural and screen clips and decode them with AVM
+        run: |
+          chmod +x "$RUNNER_TEMP/splot" "$RUNNER_TEMP/avmdec"
+          python3 scripts/check-encoder-avm.py "$RUNNER_TEMP/samples" --splot "$RUNNER_TEMP/splot" --avmdec "$RUNNER_TEMP/avmdec"
 
   # Advisories are informational because the database changes independently of PRs.
   supply-chain:
@@ -370,7 +409,7 @@ jobs:
         run: |
           python3 - <<'PYTHON' >> "$GITHUB_OUTPUT"
           import json, sys, tomllib
-          group_of = {("core",): "core,validate", ("validate",): "core,validate", ("recon",): "recon", ("decode",): "decode,encode", ("encode",): "decode,encode"}
+          group_of = {("core",): "core,validate", ("validate",): "core,validate", ("recon",): "recon", ("decode",): "decode", ("encode",): "encode"}
           with open("fuzz/Cargo.toml", "rb") as f:
               bins = tomllib.load(f)["bin"]
           groups = {}
@@ -535,25 +574,52 @@ jobs:
         with:
           tool: cargo-llvm-cov
 
-      - name: Measure validator and table coverage on PRs
-        if: github.event_name == 'pull_request'
-        run: cargo llvm-cov -p splot-validate -p splot-tables --all-features --locked --no-report
-
-      - name: Coverage (workspace summary + lcov)
-        if: github.ref == 'refs/heads/main'
-        run: |
-          cargo llvm-cov --workspace --exclude splot-encode --all-features --locked --no-report
-          cargo llvm-cov report --summary-only
-          cargo llvm-cov report --lcov --output-path lcov.info
       # Keep the exclusion in sync with SPLOT_VALIDATE_COVERAGE_IGNORE_REGEX in xtask.
       - name: Gate validator and table line coverage (>= 90%)
-        run: cargo llvm-cov report --fail-under-lines 90 --ignore-filename-regex 'crates/splot-(core|parallel|recon|decode|encode|cli|capi)/|(^|/)xtask/|(^|/)fuzz/'
+        run: |
+          cargo llvm-cov -p splot-validate -p splot-tables --all-features --locked --no-report
+          cargo llvm-cov report --fail-under-lines 90 --ignore-filename-regex 'crates/splot-(core|parallel|recon|decode|encode|cli|capi)/|(^|/)xtask/|(^|/)fuzz/'
 
-      - name: Upload lcov artifact
-        if: github.ref == 'refs/heads/main'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+  # Coverage reports of main, one for each group of test packages.
+  coverage-report:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: decode
+            packages: --package splot-decode
+          - group: cli
+            packages: --package splot-cli
+          - group: other
+            packages: --workspace --exclude splot-decode --exclude splot-encode --exclude splot-cli
+    steps:
+      - *checkout
+      - uses: $/.github/actions/setup-rust
         with:
-          name: coverage-lcov
+          components: llvm-tools-preview
+          variant: ${{ matrix.group }}
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: cargo-llvm-cov
+
+      - *test-profile
+      - *unoptimized-decoder
+      - name: Measure coverage (summary + lcov)
+        env:
+          PACKAGES: ${{ matrix.packages }}
+        run: |
+          read -r -a packages <<< "$PACKAGES"
+          cargo llvm-cov "${packages[@]}" --all-features --locked --no-report
+          cargo llvm-cov report --summary-only
+          cargo llvm-cov report --lcov --output-path lcov.info
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-lcov-${{ matrix.group }}
           path: lcov.info
           if-no-files-found: warn
 
@@ -564,17 +630,13 @@ jobs:
       - uses: $/.github/actions/setup-rust
       - run: cargo xtask check-binary-size --artifact capi
 
-  perf:
+  release-cli:
     runs-on: ubuntu-latest
-    env:
-      DYNAMORIO_TAG: release_11.3.0-1
-      DYNAMORIO_ASSET: DynamoRIO-Linux-11.3.0.tar.gz
-      DYNAMORIO_SHA256: ae02049df5c4daeb82d4087aaa0d38bf58cdd26b38fb6042dccf27cbc32ceed9
     steps:
-      - *full-checkout
+      - *checkout
       - uses: $/.github/actions/setup-rust
 
-      # The gates below reuse the release CLI built by the size check.
+      # The steps and jobs below reuse this release CLI.
       - name: Build the release CLI and check its size
         run: cargo xtask check-binary-size --artifact cli
 
@@ -585,6 +647,77 @@ jobs:
           git clone --depth 1 https://code.videolan.org/videolan/dav2d-test-data.git "$TEST_DATA_DIR"
           echo "dav2d-test-data HEAD: $(git -C "$TEST_DATA_DIR" rev-parse HEAD)"
           python3 scripts/check-external-vectors.py dav2d "$TEST_DATA_DIR"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perf-head
+          path: target/release/splot
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Keep the head binary as the next base
+        if: github.event_name == 'push'
+        run: mkdir -p ~/perf-bin && cp target/release/splot ~/perf-bin/splot
+
+      - name: Save the head binary
+        if: github.event_name == 'push'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/perf-bin/splot
+          key: perf-splot-${{ github.sha }}
+
+  # The first parent, from the cache of its own run or built beside the head.
+  release-cli-base:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Check out the perf base commit
+        id: perf-base
+        run: |
+          git checkout --quiet --detach HEAD^1
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the base splot binary
+        id: base-binary
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/perf-bin/splot
+          key: perf-splot-${{ steps.perf-base.outputs.sha }}
+
+      - if: steps.base-binary.outputs.cache-hit != 'true'
+        uses: $/.github/actions/setup-rust
+      - name: Build the base splot binary
+        if: steps.base-binary.outputs.cache-hit != 'true'
+        run: |
+          cargo build --release -p splot-cli --locked
+          mkdir -p ~/perf-bin && cp target/release/splot ~/perf-bin/splot
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perf-base
+          path: ~/perf-bin/splot
+          if-no-files-found: error
+          retention-days: 1
+
+  perf:
+    needs: [release-cli, release-cli-base]
+    runs-on: ubuntu-latest
+    env:
+      DYNAMORIO_TAG: release_11.3.0-1
+      DYNAMORIO_ASSET: DynamoRIO-Linux-11.3.0.tar.gz
+      DYNAMORIO_SHA256: ae02049df5c4daeb82d4087aaa0d38bf58cdd26b38fb6042dccf27cbc32ceed9
+    steps:
+      - *full-checkout
+      - uses: $/.github/actions/setup-rust
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: perf-*
+          path: ${{ runner.temp }}
 
       - name: Cache DynamoRIO release
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -604,48 +737,23 @@ jobs:
           tar -xzf "$archive" -C "$RUNNER_TEMP/dynamorio" --strip-components=1
           echo "DYNAMORIO_HOME=$RUNNER_TEMP/dynamorio" >> "$GITHUB_ENV"
 
-      - name: Resolve the perf base commit
-        id: perf-base
-        run: |
-          echo "sha=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
-          # Exercise the cold cache path when a PR changes the perf build.
-          if [ "$GITHUB_EVENT_NAME" = pull_request ] &&
-             ! git diff --quiet HEAD^1 HEAD -- xtask/src/perf.rs xtask/src/conformance.rs; then
-            echo "cold=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Restore the base splot binary
-        if: steps.perf-base.outputs.cold != 'true'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/perf-bin/splot
-          key: perf-splot-${{ steps.perf-base.outputs.sha }}
-
       # Decode uses the first allowed CPU. The three encoder samples use the last three.
       - name: Check decode and encode instruction counts
         run: |
+          head="$RUNNER_TEMP/perf-head/splot"
+          base="$RUNNER_TEMP/perf-base/splot"
+          chmod +x "$head" "$base"
           if [ "$GITHUB_EVENT_NAME" = push ]; then set -- --report-only; fi
-          cargo xtask perf --base HEAD^1 --base-bin ~/perf-bin/splot "$@" &
+          cargo xtask perf --base HEAD^1 --base-bin "$base" --head-bin "$head" "$@" &
           decode=$!
           if (( $(nproc) < 4 )); then
             wait "$decode"
-            cargo xtask encode-perf --runs 1 --parallel
+            cargo xtask encode-perf --runs 1 --parallel --head-bin "$head"
           else
-            cargo xtask encode-perf --runs 1 --parallel &
+            cargo xtask encode-perf --runs 1 --parallel --head-bin "$head" &
             encode=$!
             status=0
             wait "$decode" || status=1
             wait "$encode" || status=1
             exit "$status"
           fi
-
-      - name: Keep the head binary as the next base
-        if: github.event_name == 'push'
-        run: mkdir -p ~/perf-bin && rm -f ~/perf-bin/splot && cp target/release/splot ~/perf-bin/splot
-
-      - name: Save the head binary
-        if: github.event_name == 'push'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/perf-bin/splot
-          key: perf-splot-${{ github.sha }}
