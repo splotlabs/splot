@@ -63,11 +63,11 @@ pub fn dequantize_cctx_pair_with_kernels(
     let coded = u_coded.max(v_coded);
     let out = [&mut u_out[..coded], &mut v_out[..coded]];
     #[cfg(target_arch = "x86_64")]
-    if coded >= 32
+    if let Some(v4) = kernels.avx512_v4()
+        && coded >= 32
         && (u.qm.is_some() || v.qm.is_some())
         && (quant[0].is_empty() || quant[0].len() >= 16)
         && (quant[1].is_empty() || quant[1].len() >= 16)
-        && let Some(v4) = kernels.avx512_v4()
     {
         let u_qm = match &u.qm {
             None => Some(None),

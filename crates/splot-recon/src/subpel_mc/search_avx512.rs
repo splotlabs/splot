@@ -5,24 +5,9 @@
 
 use core::arch::x86_64::*;
 
-use crate::avx512_v4::{load_u8x16, load_u8x32, store_u8x16, store_u8x32};
+use crate::avx512_v4::{load_u8x16, load_u8x16_at, load_u8x32, store_u8x16, store_u8x32};
 
-const fn pairs_table(first: usize, base: usize, m: usize) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    let mut lane = 0;
-    while lane < 16 {
-        let column = first + lane;
-        let left = if column == 0 { 0 } else { column - 1 };
-        let left = if left > m - 1 { m - 1 } else { left };
-        let right = if column > m - 1 { m - 1 } else { column };
-        out[2 * lane] = (left - base) as u8;
-        out[2 * lane + 1] = (right - base) as u8;
-        lane += 1;
-    }
-    out
-}
-
-const PAIRS_16: [u8; 32] = pairs_table(0, 0, 15);
+const PAIRS_16: [u8; 32] = super::search_window::avx2::pairs(0, 0, 15);
 
 const SHIFTS_16: [[u8; 32]; 5] = {
     let mut out = [[0x80; 32]; 5];
@@ -39,15 +24,6 @@ const SHIFTS_16: [[u8; 32]; 5] = {
     }
     out
 };
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn load_u8x16_at(src: &[u8], at: usize) -> __m128i {
-    match src.get(at..).and_then(<[u8]>::first_chunk::<16>) {
-        Some(c) => load_u8x16(c),
-        None => _mm_setzero_si128(),
-    }
-}
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]

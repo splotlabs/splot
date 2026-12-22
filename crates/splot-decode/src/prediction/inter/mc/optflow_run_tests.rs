@@ -138,7 +138,7 @@ test_fns! {
                     let area = (at, [unit + 8; 2]);
                     let luma = LumaReference::pair(info, &block, ByteOffset::new(0));
                     let ends = fullpel_areas(&luma, at, size, cands, CENTRE_MARGIN)
-                        .map(|areas| crate::test_support::with_auto_backend!(b => centre_ends_search(b, splot_recon::KernelSelection::default(), areas, size, BitDepth::Eight)));
+                        .map(|areas| crate::test_support::with_auto_backend!(b => centre_ends_search(b, areas, size, BitDepth::Eight)));
                     let mut windows = [[0u8; 24 * 24]; 2];
                     crate::test_support::with_auto_backend!(b => search_windows(b, splot_recon::KernelSelection::default(), &luma, area, cands, true, windows.each_mut())).unwrap();
                     if cands.iter().any(|v| (v.row | v.col) & 7 != 0) { assert_eq!(ends, None); continue; }

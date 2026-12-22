@@ -357,8 +357,8 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
             #[cfg(not(target_arch = "x86_64"))]
             let _ = kernels;
             #[cfg(target_arch = "x86_64")]
-            if wid >= 16
-                && let Some(v4) = kernels.avx512_v4()
+            if let Some(v4) = kernels.avx512_v4()
+                && wid >= 16
             {
                 if max == 255
                     && wid >= 32

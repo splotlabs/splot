@@ -95,7 +95,7 @@ pub(super) fn search_unit<T: ReconSample>(
     }
     if allow_center
         && let Some(areas) = fullpel_areas(luma, at, size, candidates, CENTRE_MARGIN)
-        && centre_ends_search(backend, kernels, areas, size, luma[0].bit_depth())
+        && centre_ends_search(backend, areas, size, luma[0].bit_depth())
     {
         return Ok((candidates, false));
     }
@@ -173,18 +173,15 @@ pub(super) fn fullpel_areas<'a, T: ReconSample>(
 #[inline]
 pub(super) fn centre_ends_search<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    kernels: splot_recon::KernelSelection,
     areas: [(&[T], usize); 2],
     size: [usize; 2],
     bit_depth: splot_recon::BitDepth,
 ) -> bool {
     let [w, h] = size.map(|extent| extent + 2 * CENTRE_MARGIN);
-    splot_recon::refinemv_area_sad_with_kernels(backend, kernels, areas, [w, h]).is_some_and(
-        |sad| {
-            let sad = sad >> bit_depth.bits().saturating_sub(8);
-            sad - (sad >> 3) < (2 * w * h) as u32
-        },
-    )
+    splot_recon::refinemv_area_sad_with(backend, areas, [w, h]).is_some_and(|sad| {
+        let sad = sad >> bit_depth.bits().saturating_sub(8);
+        sad - (sad >> 3) < (2 * w * h) as u32
+    })
 }
 
 /// The refined motion of an 8x8 TIP unit whose full-sample candidates the search keeps, or `None` when it has to run.
@@ -204,7 +201,7 @@ pub(super) fn tip_fullpel_motion_cell<T: ReconSample>(
         fullpel_areas(luma, at, size, candidates, margin)?,
         luma[0].bit_depth(),
     );
-    if searched && !centre_ends_search(backend, kernels, areas, size, bit_depth) {
+    if searched && !centre_ends_search(backend, areas, size, bit_depth) {
         return None;
     }
     let units = areas.map(|(samples, stride)| {

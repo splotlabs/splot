@@ -19,8 +19,9 @@ use super::tables::{
 use super::{FlatDequant, InverseTransformAdd};
 use crate::BitDepth;
 use crate::avx512_v4::{
-    load_i32x8, load_i32x16, load_u8x16, load_u8x32, load_u16x16, load_u16x32, load_u32x8,
-    load_u32x16, store_i32x8, store_i32x16, store_u8x16, store_u8x32, store_u16x16, store_u16x32,
+    load_i32x8_at as load_i32x8_or_zero, load_i32x16, load_i32x16_at as load_i32x16_or_zero,
+    load_u8x16, load_u8x32, load_u16x16, load_u16x32, load_u32x8, load_u32x16, store_i32x8_at,
+    store_i32x16_at, store_u8x16, store_u8x32, store_u16x16, store_u16x32,
 };
 
 const IDENTITY: u8 = 0;
@@ -46,40 +47,6 @@ static DCT32_ODD_HI: [[i32; 8]; 16] = {
     }
     out
 };
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn load_i32x16_or_zero(s: &[i32], at: usize) -> __m512i {
-    match s.get(at..).and_then(<[i32]>::first_chunk::<16>) {
-        Some(c) => load_i32x16(c),
-        None => _mm512_setzero_si512(),
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn load_i32x8_or_zero(s: &[i32], at: usize) -> __m256i {
-    match s.get(at..).and_then(<[i32]>::first_chunk::<8>) {
-        Some(c) => load_i32x8(c),
-        None => _mm256_setzero_si256(),
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn store_i32x16_at(s: &mut [i32], at: usize, v: __m512i) {
-    if let Some(out) = s.get_mut(at..).and_then(<[i32]>::first_chunk_mut::<16>) {
-        store_i32x16(out, v);
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn store_i32x8_at(s: &mut [i32], at: usize, v: __m256i) {
-    if let Some(out) = s.get_mut(at..).and_then(<[i32]>::first_chunk_mut::<8>) {
-        store_i32x8(out, v);
-    }
-}
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
@@ -633,6 +600,23 @@ fn butterfly_v4<const H: usize, const M: usize>(
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn dct_stage_v4<const H: usize, const M: usize, const P: usize>(
+    even: &[__m512i; H],
+    v: &[__m512i],
+    mask: u32,
+    k: &[[u32; H]; P],
+) -> [__m512i; M] {
+    let odd = products_v4(
+        v.get(P..).unwrap_or_default(),
+        mask >> P,
+        k,
+        _mm512_setzero_si512(),
+    );
+    butterfly_v4::<H, M>(even, &odd)
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn dct4_v4(v: &[__m512i], mask: u32, rnd: __m512i) -> [__m512i; 4] {
     let even = if !v.is_empty() && (mask & 1) != 0 {
         [
@@ -642,39 +626,19 @@ fn dct4_v4(v: &[__m512i], mask: u32, rnd: __m512i) -> [__m512i; 4] {
     } else {
         [rnd; 2]
     };
-    let odd = products_v4(
-        v.get(1..).unwrap_or_default(),
-        mask >> 1,
-        &ODD4,
-        _mm512_setzero_si512(),
-    );
-    butterfly_v4::<2, 4>(&even, &odd)
+    dct_stage_v4(&even, v, mask, &ODD4)
 }
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn dct8_v4(v: &[__m512i], mask: u32, rnd: __m512i) -> [__m512i; 8] {
-    let even = dct4_v4(v, mask, rnd);
-    let odd = products_v4(
-        v.get(2..).unwrap_or_default(),
-        mask >> 2,
-        &ODD8,
-        _mm512_setzero_si512(),
-    );
-    butterfly_v4::<4, 8>(&even, &odd)
+    dct_stage_v4(&dct4_v4(v, mask, rnd), v, mask, &ODD8)
 }
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn dct16_v4(v: &[__m512i], mask: u32, rnd: __m512i) -> [__m512i; 16] {
-    let even = dct8_v4(v, mask, rnd);
-    let odd = products_v4(
-        v.get(4..).unwrap_or_default(),
-        mask >> 4,
-        &ODD16,
-        _mm512_setzero_si512(),
-    );
-    butterfly_v4::<8, 16>(&even, &odd)
+    dct_stage_v4(&dct8_v4(v, mask, rnd), v, mask, &ODD16)
 }
 
 #[inline]

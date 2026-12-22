@@ -4,45 +4,40 @@
 //! `x86-64-v4` AVX-512 dual-row 8-bit § 7.13.3.19 warped-motion kernels.
 
 use core::arch::x86_64::{
-    __m128i, __m256i, __m512i, _mm_cvtsi32_si128, _mm_cvtsi128_si64, _mm_extract_epi64,
-    _mm_setzero_si128, _mm_shuffle_epi8, _mm256_add_epi32, _mm256_broadcastsi128_si256,
-    _mm256_extract_epi32, _mm256_mullo_epi32, _mm256_set1_epi32, _mm256_set1_epi64x,
-    _mm256_setr_epi32, _mm256_srli_epi32, _mm512_add_epi32, _mm512_castps_si512,
-    _mm512_castsi256_si512, _mm512_castsi512_ps, _mm512_castsi512_si256, _mm512_cvtusepi32_epi8,
-    _mm512_extracti64x4_epi64, _mm512_inserti64x4, _mm512_madd_epi16, _mm512_maddubs_epi16,
-    _mm512_mask_mov_epi16, _mm512_max_epi32, _mm512_set1_epi16, _mm512_set1_epi32,
-    _mm512_setzero_si512, _mm512_shuffle_epi8, _mm512_shuffle_i64x2, _mm512_shuffle_ps,
-    _mm512_sra_epi32, _mm512_srai_epi32, _mm512_srli_epi32, _mm512_unpackhi_epi8,
-    _mm512_unpackhi_epi16, _mm512_unpacklo_epi8, _mm512_unpacklo_epi16,
+    __m256i, __m512i, _mm_cvtsi32_si128, _mm_cvtsi128_si64, _mm_extract_epi64, _mm_shuffle_epi8,
+    _mm256_add_epi32, _mm256_broadcastsi128_si256, _mm256_extract_epi32, _mm256_mullo_epi32,
+    _mm256_set1_epi32, _mm256_set1_epi64x, _mm256_setr_epi32, _mm256_srli_epi32, _mm512_add_epi32,
+    _mm512_castps_si512, _mm512_castsi256_si512, _mm512_castsi512_ps, _mm512_castsi512_si256,
+    _mm512_cvtusepi32_epi8, _mm512_extracti64x4_epi64, _mm512_inserti64x4, _mm512_madd_epi16,
+    _mm512_maddubs_epi16, _mm512_mask_mov_epi16, _mm512_max_epi32, _mm512_set1_epi16,
+    _mm512_set1_epi32, _mm512_setzero_si512, _mm512_shuffle_epi8, _mm512_shuffle_i64x2,
+    _mm512_shuffle_ps, _mm512_sra_epi32, _mm512_srai_epi32, _mm512_srli_epi32,
+    _mm512_unpackhi_epi8, _mm512_unpackhi_epi16, _mm512_unpacklo_epi8, _mm512_unpacklo_epi16,
 };
 
+use super::eight_bit::avx2::{shared_shear, shuffle};
 use super::eight_bit::{EVEN_ODD, NATURAL, RowProjection, Window, key};
 use super::{
     INTER_ROUND1_NON_COMPOUND, ProjectedCenter, WARPEDDIFF_PREC_BITS, WarpPredictBlockParams,
 };
 use crate::PlaneSlice;
-use crate::avx512_v4::{gather_u64x8, load_u8x16, load_u8x64, store_i32x8, store_u8x16};
+use crate::avx512_v4::{
+    gather_u64x8, load_u8x16, load_u8x16_at as load_row_u8_v4, load_u8x64, store_i32x8, store_u8x16,
+};
 
-const fn shuffle_u8(first: usize) -> [u8; 64] {
+const fn dup32(half: [u8; 32]) -> [u8; 64] {
     let mut out = [0u8; 64];
     let mut i = 0;
-    while i < 64 {
-        let lane = i & 31;
-        let column = first + (lane / 16) * 4 + (lane % 16) / 8;
-        let tap = lane % 8;
-        out[i] = (column + (tap % 4) * 2 + tap / 4) as u8;
+    while i < 32 {
+        out[i] = half[i];
+        out[i + 32] = half[i];
         i += 1;
     }
     out
 }
 
-const SHUFFLE_A_512: [u8; 64] = shuffle_u8(0);
-const SHUFFLE_B_512: [u8; 64] = shuffle_u8(2);
-
-#[inline]
-const fn shared_shear(shear: i32) -> bool {
-    7 * shear.unsigned_abs() < 1 << WARPEDDIFF_PREC_BITS
-}
+const SHUFFLE_A_512: [u8; 64] = dup32(shuffle(0));
+const SHUFFLE_B_512: [u8; 64] = dup32(shuffle(2));
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
@@ -105,15 +100,6 @@ fn unpack_natural_weights_v4(near: __m512i, far: __m512i) -> [__m512i; 4] {
         _mm512_unpacklo_epi8(zero, far2),
         _mm512_unpackhi_epi8(zero, far2),
     ]
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn load_row_u8_v4(rows: &[u8], at: usize) -> __m128i {
-    match rows.get(at..).and_then(<[u8]>::first_chunk::<16>) {
-        Some(bytes) => load_u8x16(bytes),
-        None => _mm_setzero_si128(),
-    }
 }
 
 #[inline]
@@ -215,15 +201,35 @@ fn warp_sums_u8_v4(
     [sx4, sy4]: [i32; 2],
     round1: u32,
 ) -> [__m512i; 4] {
-    let pairs = if shared_shear(alpha) {
-        horizontal_u8_v4::<true>(window, alpha, beta, sx4)
-    } else {
-        horizontal_u8_v4::<false>(window, alpha, beta, sx4)
-    };
-    if shared_shear(gamma) {
-        vertical_v4::<true>(&pairs, gamma, delta, sy4, round1)
-    } else {
-        vertical_v4::<false>(&pairs, gamma, delta, sy4, round1)
+    match (shared_shear(alpha), shared_shear(gamma)) {
+        (true, true) => vertical_v4::<true>(
+            &horizontal_u8_v4::<true>(window, alpha, beta, sx4),
+            gamma,
+            delta,
+            sy4,
+            round1,
+        ),
+        (true, false) => vertical_v4::<false>(
+            &horizontal_u8_v4::<true>(window, alpha, beta, sx4),
+            gamma,
+            delta,
+            sy4,
+            round1,
+        ),
+        (false, true) => vertical_v4::<true>(
+            &horizontal_u8_v4::<false>(window, alpha, beta, sx4),
+            gamma,
+            delta,
+            sy4,
+            round1,
+        ),
+        (false, false) => vertical_v4::<false>(
+            &horizontal_u8_v4::<false>(window, alpha, beta, sx4),
+            gamma,
+            delta,
+            sy4,
+            round1,
+        ),
     }
 }
 

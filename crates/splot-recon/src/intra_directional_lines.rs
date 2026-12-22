@@ -179,8 +179,8 @@ impl LineSample for u8 {
         out: &mut [u8],
     ) {
         #[cfg(target_arch = "x86_64")]
-        if out.len() >= 33
-            && let Some(v4) = kernels.avx512_v4()
+        if let Some(v4) = kernels.avx512_v4()
+            && out.len() >= 33
         {
             crate::avx512_v4::directional_full_line_u8(v4, window, taps, out);
             return;
@@ -266,12 +266,12 @@ impl LineSample for u8 {
         stride: usize,
     ) {
         #[cfg(target_arch = "x86_64")]
-        if width >= 16
+        if let Some(v4) = kernels.avx512_v4()
+            && width >= 16
             && height >= 16
             && width * height >= 512
             && width.is_multiple_of(16)
             && height.is_multiple_of(16)
-            && let Some(v4) = kernels.avx512_v4()
         {
             crate::avx512_v4::directional_transpose_u8(v4, width, height, columns, output, stride);
             return;
@@ -353,12 +353,12 @@ impl LineSample for u16 {
         stride: usize,
     ) {
         #[cfg(target_arch = "x86_64")]
-        if width >= 16
+        if let Some(v4) = kernels.avx512_v4()
+            && width >= 16
             && height >= 16
             && width * height >= 512
             && width.is_multiple_of(16)
             && height.is_multiple_of(16)
-            && let Some(v4) = kernels.avx512_v4()
         {
             crate::avx512_v4::directional_transpose_u16(v4, width, height, columns, output, stride);
             return;

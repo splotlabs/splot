@@ -319,7 +319,7 @@ pub(super) fn put_row<T: ReconSample>(
 }
 
 #[cfg(target_arch = "x86_64")]
-mod avx2 {
+pub(super) mod avx2 {
     use super::{EVEN_ODD, NATURAL, Placed, WARPEDDIFF_PREC_BITS, Window, key, sections};
     use crate::PlaneSlice;
     use crate::gather::rows_u64;
@@ -327,7 +327,7 @@ mod avx2 {
     use core::arch::x86_64::*;
     use fearless_simd::{Avx2, SimdBase, SimdFrom, i32x8, u8x16, u8x32};
 
-    const fn shuffle(first: usize) -> [u8; 32] {
+    pub(in crate::warp_prediction) const fn shuffle(first: usize) -> [u8; 32] {
         let mut out = [0; 32];
         let mut lane = 0;
         while lane < 32 {
@@ -420,7 +420,7 @@ mod avx2 {
     }
 
     #[inline]
-    const fn shared_shear(shear: i32) -> bool {
+    pub(in crate::warp_prediction) const fn shared_shear(shear: i32) -> bool {
         7 * shear.unsigned_abs() < 1 << WARPEDDIFF_PREC_BITS
     }
 

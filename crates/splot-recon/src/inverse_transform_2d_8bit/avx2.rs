@@ -305,6 +305,8 @@ pub(super) fn coded_pairs(pairs: &RowPairs, coded: usize) -> impl Iterator<Item 
         .take_while(move |&[a, ..]| a < coded)
 }
 
+const SATURATED: u32 = u32::MAX;
+
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 fn row_pass<const N: usize, const H: usize, const KIND: u8, const CHECK_SAT: bool>(
@@ -314,7 +316,7 @@ fn row_pass<const N: usize, const H: usize, const KIND: u8, const CHECK_SAT: boo
     (shift, scale): (u32, i32),
     kernel: &[[u32; N]; H],
     scratch: &mut [i32],
-) -> Option<u32> {
+) -> u32 {
     let round = Round::new(shift);
     let mut mask = 0;
     for [a, b, q] in coded_pairs(pairs, rows.coded) {
@@ -331,17 +333,31 @@ fn row_pass<const N: usize, const H: usize, const KIND: u8, const CHECK_SAT: boo
                 let vb = round.apply(_mm256_mullo_epi32(_mm256_cvtepi16_epi32(xb), scale));
                 let packed = pair_columns(t, va, vb, &INTERLEAVE);
                 if CHECK_SAT && is_saturated_i16(packed) {
-                    return None;
+                    return SATURATED;
                 }
                 store8(t, out, 8 * c, packed);
             }
             !is_zero(any)
         } else {
-            row_wide::<N, H, CHECK_SAT>(t, rows, (a, b), kernel, KIND == SPLIT, round, out)?
+            let mut sat = false;
+            let w = row_wide::<N, H, CHECK_SAT>(
+                t,
+                rows,
+                (a, b),
+                kernel,
+                KIND == SPLIT,
+                round,
+                out,
+                &mut sat,
+            );
+            if CHECK_SAT && sat {
+                return SATURATED;
+            }
+            w
         };
         mask |= u32::from(written) << q;
     }
-    Some(mask)
+    mask
 }
 
 #[inline(never)]
@@ -353,7 +369,7 @@ fn row_pass_direct<const W: usize, const H: usize, const LEVEL: bool, const CHEC
     kernel: &[[u32; W]; H],
     (pairs, shift): (&RowPairs, u32),
     out: &mut [i32; 16 * PAIR],
-) -> Option<u32> {
+) -> u32 {
     let rows = coeffs.as_chunks::<W>().0;
     let row_at = |r: usize| {
         let row = rows.get(r).unwrap_or(&[0; W]);
@@ -377,12 +393,12 @@ fn row_pass_direct<const W: usize, const H: usize, const LEVEL: bool, const CHEC
             row8_pairs(t, _mm256_permute4x64_epi64::<0xD8>(x), kernel, round)
         };
         if CHECK_SAT && is_saturated_i16(pair) {
-            return None;
+            return SATURATED;
         }
         quant = input.ac;
         store8(t, out, q * PAIR, pair);
     }
-    Some(mask)
+    mask
 }
 
 #[inline]
@@ -423,10 +439,7 @@ fn row8_pairs(t: Avx2, x: __m256i, k: &[u32], round: Round) -> __m256i {
 
 #[inline]
 #[target_feature(enable = "avx2")]
-#[expect(
-    clippy::many_single_char_names,
-    reason = "rows a and b and transform lanes, as in § 7.15.4.1"
-)]
+#[expect(clippy::too_many_arguments)]
 fn row_wide<const N: usize, const H: usize, const CHECK_SAT: bool>(
     t: Avx2,
     rows: Staged<'_, N>,
@@ -435,118 +448,88 @@ fn row_wide<const N: usize, const H: usize, const CHECK_SAT: bool>(
     split: bool,
     round: Round,
     out: &mut [i32],
-) -> Option<bool> {
+    sat: &mut bool,
+) -> bool {
     let chunks = N / 8;
-    let zero = _mm256_setzero_si256();
-    let mut xa = [zero; 2];
-    let mut xb = [zero; 2];
+    let mut inputs = [[0u32; 16]; 2];
     let mut nonzero = 0u32;
-    let order = if N == 32 {
-        &TWO_LEVEL_ORDER
-    } else {
-        &SPLIT_ORDER
-    };
-    let shuf = bytes(t, order);
-    for j in 0..(N / 16) {
-        let mut va = rows.x16(t, a, 16 * j);
-        let mut vb = rows.x16(t, b, 16 * j);
-        if split {
-            va = _mm256_shuffle_epi8(va, shuf);
-            vb = _mm256_shuffle_epi8(vb, shuf);
+    for (r, inputs) in [a, b].into_iter().zip(&mut inputs) {
+        for (j, chunk) in inputs
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .take(N / 16)
+            .enumerate()
+        {
+            let mut x = rows.x16(t, r, 16 * j);
+            if split {
+                let order = if N == 32 {
+                    &TWO_LEVEL_ORDER
+                } else {
+                    &SPLIT_ORDER
+                };
+                x = _mm256_shuffle_epi8(x, bytes(t, order));
+            }
+            let zero = _mm256_cmpeq_epi32(x, _mm256_setzero_si256());
+            nonzero |= (!_mm256_movemask_ps(_mm256_castsi256_ps(zero)) as u32 & 0xff) << (8 * j);
+            let x: fearless_simd::u32x8<Avx2> = x.simd_into(t);
+            x.store_array(chunk);
         }
-        let za = _mm256_cmpeq_epi32(va, zero);
-        let zb = _mm256_cmpeq_epi32(vb, zero);
-        let ma = (!_mm256_movemask_ps(_mm256_castsi256_ps(za)) as u32) & 0xff;
-        let mb = (!_mm256_movemask_ps(_mm256_castsi256_ps(zb)) as u32) & 0xff;
-        nonzero |= (ma | mb) << (8 * j);
-        xa[j] = va;
-        xb[j] = vb;
     }
     if nonzero == 0 {
-        return Some(false);
+        return false;
     }
     let used = (u32::BITS - nonzero.leading_zeros()).div_ceil(2) as usize;
-    let lane_dup = |v: __m256i, hi: bool| {
-        if hi {
-            _mm256_permute2x128_si256::<0x11>(v, v)
-        } else {
-            _mm256_permute2x128_si256::<0x00>(v, v)
-        }
-    };
+    let [xa, xb] = &inputs;
     if split && N == 32 {
-        let madd = |acc, x: __m256i, k: &[u32; 8]| {
-            _mm256_add_epi32(acc, _mm256_madd_epi16(x, weights(t, k)))
+        let splat = |p: u32| _mm256_set1_epi32(p as i32);
+        let madd = |acc, x: u32, k: &[u32; 8]| {
+            _mm256_add_epi32(acc, _mm256_madd_epi16(splat(x), weights(t, k)))
         };
+        let zero = _mm256_setzero_si256();
         let mut sums = [[round.rnd, zero, zero, zero]; 2];
-        let groups = used.div_ceil(2);
-        for g in 0..groups {
-            let [ke, ko] = &DCT32_EVEN[g];
-            let [a0, b0] = &DCT32_ODD[2 * g];
-            let [a1, b1] = &DCT32_ODD[2 * g + 1];
-            let ga = lane_dup(xa[g / 2], g % 2 == 1);
-            let gb = lane_dup(xb[g / 2], g % 2 == 1);
-            for (sum, gv) in sums.iter_mut().zip([ga, gb]) {
-                let e = _mm256_shuffle_epi32::<0x00>(gv);
-                let o = _mm256_shuffle_epi32::<0x55>(gv);
-                let p = _mm256_shuffle_epi32::<0xAA>(gv);
-                let q = _mm256_shuffle_epi32::<0xFF>(gv);
+        let groups = xa
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(xb.as_chunks::<4>().0)
+            .zip(DCT32_EVEN.iter().zip(DCT32_ODD.as_chunks::<2>().0))
+            .take(used.div_ceil(2));
+        for ((xa, xb), ([ke, ko], [[a0, b0], [a1, b1]])) in groups {
+            for (sum, &[e, o, p, q]) in sums.iter_mut().zip([xa, xb]) {
                 sum[0] = madd(sum[0], e, ke);
                 sum[1] = madd(sum[1], o, ko);
                 sum[2] = madd(madd(sum[2], p, a0), q, a1);
                 sum[3] = madd(madd(sum[3], p, b0), q, b1);
             }
         }
-        let [a_out, b_out] = sums.map(|[ee, eo, oa, ob]| two_level(ee, eo, (oa, ob), round));
-        if put_row_pairs::<N, CHECK_SAT>(t, (&a_out, &b_out), 0b1010, out) {
-            return None;
+        let [a, b] = sums.map(|[ee, eo, oa, ob]| two_level(ee, eo, (oa, ob), round));
+        if put_row_pairs::<N, CHECK_SAT>(t, (&a, &b), 0b1010, out) {
+            *sat = true;
         }
-        return Some(true);
+        return true;
     }
+    let steps = xa
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(xb.as_chunks::<2>().0)
+        .zip(kernel.as_chunks::<2>().0)
+        .take(used);
+    let splat = |p: u32| _mm256_set1_epi32(p as i32);
     let shift = |v| _mm256_sra_epi32(v, round.shift);
-    let (mut ya, mut yb) = ([zero; 4], [zero; 4]);
-    let groups = used.div_ceil(2);
+    let (mut ya, mut yb) = ([_mm256_setzero_si256(); 4], [_mm256_setzero_si256(); 4]);
     if split {
-        let (mut even, mut odd) = ([[round.rnd; 2]; 2], [[zero; 2]; 2]);
-        for g in 0..groups {
-            let ga = lane_dup(xa[g / 2], g % 2 == 1);
-            let gb = lane_dup(xb[g / 2], g % 2 == 1);
-            let s0 = 2 * g;
-            let (a0, a1) = (
-                _mm256_shuffle_epi32::<0x00>(ga),
-                _mm256_shuffle_epi32::<0x55>(ga),
-            );
-            let (b0, b1) = (
-                _mm256_shuffle_epi32::<0x00>(gb),
-                _mm256_shuffle_epi32::<0x55>(gb),
-            );
-            let (k0, k1) = (&kernel[2 * s0], &kernel[2 * s0 + 1]);
+        let (mut even, mut odd) = ([[round.rnd; 2]; 2], [[_mm256_setzero_si256(); 2]; 2]);
+        for ((&[a0, a1], &[b0, b1]), [k0, k1]) in steps {
+            let (a0, a1, b0, b1) = (splat(a0), splat(a1), splat(b0), splat(b1));
             for c in 0..chunks / 2 {
-                let w0 = weights(t, k0.get(8 * c..).unwrap_or_default());
-                let w1 = weights(t, k1.get(8 * c..).unwrap_or_default());
+                let at = |k: &[u32; N]| weights(t, k.get(8 * c..).unwrap_or_default());
+                let (w0, w1) = (at(k0), at(k1));
                 even[0][c] = _mm256_add_epi32(even[0][c], _mm256_madd_epi16(a0, w0));
                 odd[0][c] = _mm256_add_epi32(odd[0][c], _mm256_madd_epi16(a1, w1));
                 even[1][c] = _mm256_add_epi32(even[1][c], _mm256_madd_epi16(b0, w0));
                 odd[1][c] = _mm256_add_epi32(odd[1][c], _mm256_madd_epi16(b1, w1));
-            }
-            let s1 = 2 * g + 1;
-            if s1 < used {
-                let (a0, a1) = (
-                    _mm256_shuffle_epi32::<0xAA>(ga),
-                    _mm256_shuffle_epi32::<0xFF>(ga),
-                );
-                let (b0, b1) = (
-                    _mm256_shuffle_epi32::<0xAA>(gb),
-                    _mm256_shuffle_epi32::<0xFF>(gb),
-                );
-                let (k0, k1) = (&kernel[2 * s1], &kernel[2 * s1 + 1]);
-                for c in 0..chunks / 2 {
-                    let w0 = weights(t, k0.get(8 * c..).unwrap_or_default());
-                    let w1 = weights(t, k1.get(8 * c..).unwrap_or_default());
-                    even[0][c] = _mm256_add_epi32(even[0][c], _mm256_madd_epi16(a0, w0));
-                    odd[0][c] = _mm256_add_epi32(odd[0][c], _mm256_madd_epi16(a1, w1));
-                    even[1][c] = _mm256_add_epi32(even[1][c], _mm256_madd_epi16(b0, w0));
-                    odd[1][c] = _mm256_add_epi32(odd[1][c], _mm256_madd_epi16(b1, w1));
-                }
             }
         }
         for (y, (even, odd)) in [&mut ya, &mut yb].into_iter().zip(even.iter().zip(&odd)) {
@@ -557,54 +540,15 @@ fn row_wide<const N: usize, const H: usize, const CHECK_SAT: bool>(
         }
     } else {
         let mut sums = [[round.rnd; 4]; 2];
-        for g in 0..groups {
-            let ga = lane_dup(xa[g / 2], g % 2 == 1);
-            let gb = lane_dup(xb[g / 2], g % 2 == 1);
-            let s0 = 2 * g;
-            let (a0, a1) = (
-                _mm256_shuffle_epi32::<0x00>(ga),
-                _mm256_shuffle_epi32::<0x55>(ga),
-            );
-            let (b0, b1) = (
-                _mm256_shuffle_epi32::<0x00>(gb),
-                _mm256_shuffle_epi32::<0x55>(gb),
-            );
-            let (k0, k1) = (&kernel[2 * s0], &kernel[2 * s0 + 1]);
+        for ((&[a0, a1], &[b0, b1]), [k0, k1]) in steps {
+            let (a0, a1, b0, b1) = (splat(a0), splat(a1), splat(b0), splat(b1));
             for c in 0..chunks {
-                let w0 = weights(t, k0.get(8 * c..).unwrap_or_default());
-                let w1 = weights(t, k1.get(8 * c..).unwrap_or_default());
-                sums[0][c] = _mm256_add_epi32(
-                    sums[0][c],
-                    _mm256_add_epi32(_mm256_madd_epi16(a0, w0), _mm256_madd_epi16(a1, w1)),
-                );
-                sums[1][c] = _mm256_add_epi32(
-                    sums[1][c],
-                    _mm256_add_epi32(_mm256_madd_epi16(b0, w0), _mm256_madd_epi16(b1, w1)),
-                );
-            }
-            let s1 = 2 * g + 1;
-            if s1 < used {
-                let (a0, a1) = (
-                    _mm256_shuffle_epi32::<0xAA>(ga),
-                    _mm256_shuffle_epi32::<0xFF>(ga),
-                );
-                let (b0, b1) = (
-                    _mm256_shuffle_epi32::<0xAA>(gb),
-                    _mm256_shuffle_epi32::<0xFF>(gb),
-                );
-                let (k0, k1) = (&kernel[2 * s1], &kernel[2 * s1 + 1]);
-                for c in 0..chunks {
-                    let w0 = weights(t, k0.get(8 * c..).unwrap_or_default());
-                    let w1 = weights(t, k1.get(8 * c..).unwrap_or_default());
-                    sums[0][c] = _mm256_add_epi32(
-                        sums[0][c],
-                        _mm256_add_epi32(_mm256_madd_epi16(a0, w0), _mm256_madd_epi16(a1, w1)),
-                    );
-                    sums[1][c] = _mm256_add_epi32(
-                        sums[1][c],
-                        _mm256_add_epi32(_mm256_madd_epi16(b0, w0), _mm256_madd_epi16(b1, w1)),
-                    );
-                }
+                let at = |k: &[u32; N]| weights(t, k.get(8 * c..).unwrap_or_default());
+                let (w0, w1) = (at(k0), at(k1));
+                let sa = _mm256_add_epi32(_mm256_madd_epi16(a0, w0), _mm256_madd_epi16(a1, w1));
+                let sb = _mm256_add_epi32(_mm256_madd_epi16(b0, w0), _mm256_madd_epi16(b1, w1));
+                sums[0][c] = _mm256_add_epi32(sums[0][c], sa);
+                sums[1][c] = _mm256_add_epi32(sums[1][c], sb);
             }
         }
         for (y, sums) in [&mut ya, &mut yb].into_iter().zip(&sums) {
@@ -614,9 +558,9 @@ fn row_wide<const N: usize, const H: usize, const CHECK_SAT: bool>(
         }
     }
     if put_row_pairs::<N, CHECK_SAT>(t, (&ya, &yb), if split { 0b10 } else { 0 }, out) {
-        return None;
+        *sat = true;
     }
-    Some(true)
+    true
 }
 
 #[inline]
@@ -683,7 +627,7 @@ fn row_pass8<const N: usize, const H: usize, const KIND: u8, const CHECK_SAT: bo
     (pairs, shift): (&RowPairs, u32),
     kernel: &[[u32; N]; H],
     scratch: &mut [i32],
-) -> Option<u32> {
+) -> u32 {
     let round = Round::new(shift);
     let chunks = N / 8;
     let k = |p: usize, c: usize| weights(t, kernel[p].get(8 * c..).unwrap_or_default());
@@ -754,11 +698,11 @@ fn row_pass8<const N: usize, const H: usize, const KIND: u8, const CHECK_SAT: bo
             _ => 0,
         };
         if put_row_pairs::<N, CHECK_SAT>(t, (&ya, &yb), reversed, out) {
-            return None;
+            return SATURATED;
         }
         mask |= 1 << q;
     }
-    Some(mask)
+    mask
 }
 
 #[inline]
@@ -768,7 +712,7 @@ fn rows8_pass<const CHECK_SAT: bool>(
     shape: &InverseTransformAdd,
     rows: Rows8<'_>,
     scratch: &mut [i32],
-) -> Option<u32> {
+) -> u32 {
     let p = (pairs_of(shape), u32::from(shape.row_shift));
     match shape.passes.0 {
         Pass::Dct16 => row_pass8::<16, 8, SPLIT, CHECK_SAT>(t, rows, p, &DCT16_SPLIT, scratch),
@@ -777,7 +721,7 @@ fn rows8_pass<const CHECK_SAT: bool>(
         Pass::Ddtx16 => row_pass8::<16, 8, DENSE, CHECK_SAT>(t, rows, p, &DDTX16, scratch),
         Pass::Fddt16 => row_pass8::<16, 8, DENSE, CHECK_SAT>(t, rows, p, &FDDT16, scratch),
         Pass::Dct32 => row_pass8::<32, 16, SPLIT, CHECK_SAT>(t, rows, p, &DCT32, scratch),
-        _ => Some(0),
+        _ => 0,
     }
 }
 
@@ -1341,7 +1285,7 @@ fn rows<const CHECK_SAT: bool>(
     staged: &[i32],
     coded: usize,
     scratch: &mut [i32],
-) -> Option<u32> {
+) -> u32 {
     let p = (pairs_of(shape), u32::from(shape.row_shift));
     macro_rules! pass {
         ($n:literal, $h:literal, $kind:expr, $k:expr, $scale:expr) => {
@@ -1367,7 +1311,7 @@ fn rows<const CHECK_SAT: bool>(
         Pass::Ddtx16 => pass!(16, 8, DENSE, &DDTX16, 0),
         Pass::Fddt16 => pass!(16, 8, DENSE, &FDDT16, 0),
         Pass::Dct32 => pass!(32, 16, SPLIT, &DCT32, 0),
-        _ => Some(0),
+        _ => 0,
     }
 }
 
@@ -1379,7 +1323,7 @@ fn rows_direct<const LEVEL: bool, const CHECK_SAT: bool>(
     coeffs: &[i32],
     input: Input,
     out: &mut [i32; 16 * PAIR],
-) -> Option<u32> {
+) -> u32 {
     let p = (pairs_of(shape), u32::from(shape.row_shift));
     if shape.w() == 4 {
         let kernel = match shape.passes.0 {
@@ -1387,7 +1331,7 @@ fn rows_direct<const LEVEL: bool, const CHECK_SAT: bool>(
             Pass::Dct4 => &DCT4,
             Pass::Adst4 => &ADST4,
             Pass::Fdst4 => &FDST4,
-            _ => return Some(0),
+            _ => return 0,
         };
         return row_pass_direct::<_, _, LEVEL, CHECK_SAT>(t, coeffs, input, kernel, p, out);
     }
@@ -1398,7 +1342,7 @@ fn rows_direct<const LEVEL: bool, const CHECK_SAT: bool>(
         Pass::Fdst8 => &FDST8,
         Pass::Ddtx8 => &DDTX8,
         Pass::Fddt8 => &FDDT8,
-        _ => return Some(0),
+        _ => return 0,
     };
     row_pass_direct::<_, _, LEVEL, CHECK_SAT>(t, coeffs, input, kernel, p, out)
 }
@@ -1510,7 +1454,7 @@ fearless_simd::kernel!(
         let Some((pairs, staged)) = scratch.split_first_chunk_mut::<{ 16 * 32 }>() else {
             return;
         };
-        let mask = row_passes!(t, shape, dequant, coeffs, rows8, pairs, staged, false).unwrap_or(0);
+        let mask = row_passes!(t, shape, dequant, coeffs, rows8, pairs, staged, false);
         if mask == 0 {
             if let Some(residual) = residual {
                 residual.fill(0);
@@ -1576,9 +1520,10 @@ fearless_simd::kernel!(
         let Some((pairs, staged)) = scratch.split_first_chunk_mut::<{ 16 * 32 }>() else {
             return false;
         };
-        let Some(mask) = row_passes!(t, shape, dequant, coeffs, rows8, pairs, staged, true) else {
+        let mask = row_passes!(t, shape, dequant, coeffs, rows8, pairs, staged, true);
+        if mask == SATURATED {
             return false;
-        };
+        }
         if mask == 0 {
             return true;
         }

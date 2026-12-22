@@ -135,9 +135,9 @@ pub fn dequantize_block_with_kernels(
 ) -> Result<usize> {
     let written = dequant_block_prefix(params, quant.len(), out.len())?;
     #[cfg(target_arch = "x86_64")]
-    if let Some(qm) = &params.qm
+    if let Some(v4) = kernels.avx512_v4()
         && quant.len() >= 32
-        && let Some(v4) = kernels.avx512_v4()
+        && let Some(qm) = &params.qm
         && let Some(weights) = qm.built_in_weights(quant.len())
     {
         crate::avx512_v4::dequant_block(v4, params, weights, quant, &mut out[..written]);

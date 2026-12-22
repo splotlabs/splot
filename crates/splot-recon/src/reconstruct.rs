@@ -286,9 +286,9 @@ pub(crate) fn add_constant_u8_rows_with_kernels(
     #[cfg(not(target_arch = "x86_64"))]
     let _ = kernels;
     #[cfg(target_arch = "x86_64")]
-    if geometry.2 >= 64
+    if let Some(v4) = kernels.avx512_v4()
+        && geometry.2 >= 64
         && geometry.2.is_multiple_of(64)
-        && let Some(v4) = kernels.avx512_v4()
         && crate::avx512_v4::add_constant_u8_rows(v4, samples, geometry, residual)
     {
         return;

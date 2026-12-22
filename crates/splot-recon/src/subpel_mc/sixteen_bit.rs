@@ -75,8 +75,8 @@ fn predict_u16(
         return;
     }
     #[cfg(target_arch = "x86_64")]
-    if block.w >= 16
-        && let Some(v4) = kernels.avx512_v4()
+    if let Some(v4) = kernels.avx512_v4()
+        && block.w >= 16
         && crate::avx512_v4::subpel_u16_predict(v4, block, sink)
     {
         return;
@@ -117,9 +117,9 @@ fn compound_cell(
     stride: usize,
 ) {
     #[cfg(target_arch = "x86_64")]
-    if blocks[0].w == 8
+    if let Some(v4) = kernels.avx512_v4()
+        && blocks[0].w == 8
         && blocks[0].h == 8
-        && let Some(v4) = kernels.avx512_v4()
         && crate::avx512_v4::subpel_u16_compound_cell(v4, blocks, clip, output, stride)
     {
         return;
@@ -146,9 +146,9 @@ pub(super) fn compound_windows(
     stride: usize,
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
-    if windows[0].w == 8
+    if let Some(v4) = kernels.avx512_v4()
+        && windows[0].w == 8
         && windows[0].h == 8
-        && let Some(v4) = kernels.avx512_v4()
         && crate::avx512_v4::subpel_u16_compound_windows(
             v4, views, windows, bounds, clip, output, stride,
         )

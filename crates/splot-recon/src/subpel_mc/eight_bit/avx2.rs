@@ -277,61 +277,9 @@ fearless_simd::kernel! {
     }
 }
 
-#[inline(never)]
-#[target_feature(enable = "avx2")]
-fn put_h_rows<const H: usize>(
-    t: Avx2,
-    block: &Block<'_, u8>,
-    output: &mut [u8],
-    out_stride: usize,
-) -> bool {
-    let (w, h, stride) = (block.w, block.h, block.stride);
-    if w < 32 || h == 0 || stride < 24 || out_stride < w {
-        return false;
-    }
-    let Some(src) = block.source.get(block.origin..) else {
-        return false;
-    };
-    if src.len() < (h - 1) * stride + (w - 16) + 24 || output.len() < (h - 1) * out_stride + w {
-        return false;
-    }
-    let filter = Horizontal::new::<16, H>(t, block.horizontal.unwrap_or(&SKIPPED));
-    for row in 0..h {
-        let s_base = row * stride;
-        let d_base = row * out_stride;
-        let mut col = 0;
-        while col < w {
-            let c = col.min(w - 16);
-            let Some(chunk) = src.get(s_base + c..).and_then(<[u8]>::first_chunk::<24>) else {
-                return false;
-            };
-            let low = load16(t, chunk.first_chunk::<16>().unwrap_or(&[0; 16]));
-            let high = load16(t, chunk[8..].first_chunk::<16>().unwrap_or(&[0; 16]));
-            let values = horizontal_value::<0>(true, filter.sums::<H>(_mm256_set_m128i(high, low)));
-            if let Some(dst) = output.get_mut(d_base + c..) {
-                bytes16(t, dst, values);
-            }
-            col += 16;
-        }
-    }
-    true
-}
-
 fearless_simd::kernel! {
     #[inline]
     fn put_on(t: Avx2, block: &Block<'_, u8>, output: &mut [u8], stride: usize) {
-        if block.vertical.is_none() && block.w >= 32 {
-            let ok = match pairs(block.horizontal) {
-                1 => put_h_rows::<1>(t, block, output, stride),
-                2 => put_h_rows::<2>(t, block, output, stride),
-                3 => put_h_rows::<3>(t, block, output, stride),
-                4 => put_h_rows::<4>(t, block, output, stride),
-                _ => false,
-            };
-            if ok {
-                return;
-            }
-        }
         strips(t, block, &mut Put { output, stride });
     }
 }

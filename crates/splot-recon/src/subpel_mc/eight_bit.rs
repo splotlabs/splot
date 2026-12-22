@@ -159,6 +159,28 @@ fn widen<S: Simd>(simd: S, narrow: &[i16], output: &mut [i32]) {
     });
 }
 
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn predict_u8_v4(
+    backend: SimdBackend,
+    v4: splot_core::simd::Avx512V4,
+    block: &Block<'_, u8>,
+    sink: &mut Sink<'_>,
+) {
+    if ((block.w >= 32 && block.horizontal.is_some() && block.vertical.is_some())
+        || (block.w >= 64 && (block.horizontal.is_some() || block.vertical.is_some())))
+        && crate::avx512_v4::subpel_u8_predict(v4, block, sink)
+    {
+        return;
+    }
+    kernel_or!(
+        backend,
+        predict(block, sink),
+        block::portable(backend, block, sink, None)
+    );
+}
+
 #[inline]
 fn predict_u8(
     backend: SimdBackend,
@@ -167,12 +189,8 @@ fn predict_u8(
     sink: &mut Sink<'_>,
 ) {
     #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = kernels.avx512_v4()
-        && ((block.w >= 32 && block.horizontal.is_some() && block.vertical.is_some())
-            || (block.w >= 64 && (block.horizontal.is_some() || block.vertical.is_some())))
-        && crate::avx512_v4::subpel_u8_predict(v4, block, sink)
-    {
-        return;
+    if let Some(v4) = kernels.avx512_v4() {
+        return predict_u8_v4(backend, v4, block, sink);
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = kernels;
@@ -180,6 +198,29 @@ fn predict_u8(
         backend,
         predict(block, sink),
         block::portable(backend, block, sink, None)
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn put_u8_v4(
+    backend: SimdBackend,
+    v4: splot_core::simd::Avx512V4,
+    block: &Block<'_, u8>,
+    output: &mut [u8],
+    stride: usize,
+) {
+    if ((block.w >= 32 && block.horizontal.is_some() && block.vertical.is_some())
+        || (block.w >= 64 && (block.horizontal.is_some() || block.vertical.is_some())))
+        && crate::avx512_v4::subpel_u8_put(v4, block, output, stride)
+    {
+        return;
+    }
+    kernel_or!(
+        backend,
+        put(block, output, stride),
+        block::portable(backend, block, &mut Sink::Put { output, stride }, None)
     );
 }
 
@@ -197,12 +238,8 @@ pub(super) fn put(
     }
     if fits(block) {
         #[cfg(target_arch = "x86_64")]
-        if let Some(v4) = kernels.avx512_v4()
-            && ((block.w >= 32 && block.horizontal.is_some() && block.vertical.is_some())
-                || (block.w >= 64 && (block.horizontal.is_some() || block.vertical.is_some())))
-            && crate::avx512_v4::subpel_u8_put(v4, block, output, stride)
-        {
-            return;
+        if let Some(v4) = kernels.avx512_v4() {
+            return put_u8_v4(backend, v4, block, output, stride);
         }
         kernel_or!(
             backend,
@@ -220,6 +257,34 @@ pub(super) fn put(
     );
 }
 
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn put_pair_v4(
+    backend: SimdBackend,
+    v4: splot_core::simd::Avx512V4,
+    blocks: [&Block<'_, u8>; 2],
+    mut outputs: [(&mut [u8], usize); 2],
+) {
+    if blocks[0].w >= 32
+        && blocks[0].horizontal.is_some()
+        && blocks[0].vertical.is_some()
+        && blocks[1].horizontal.is_some()
+        && blocks[1].vertical.is_some()
+        && crate::avx512_v4::subpel_u8_put(v4, blocks[0], outputs[0].0, outputs[0].1)
+        && crate::avx512_v4::subpel_u8_put(v4, blocks[1], outputs[1].0, outputs[1].1)
+    {
+        return;
+    }
+    kernel_or!(
+        backend,
+        put_pair(blocks, outputs.each_mut().map(|(o, s)| (&mut **o, *s))),
+        for (b, (output, stride)) in blocks.into_iter().zip(outputs) {
+            block::portable(backend, b, &mut Sink::Put { output, stride }, None);
+        }
+    );
+}
+
 #[inline]
 pub(super) fn put_pair(
     backend: SimdBackend,
@@ -230,16 +295,8 @@ pub(super) fn put_pair(
     let filtered = blocks[0].horizontal.is_some() || blocks[0].vertical.is_some();
     if filtered && fits(blocks[0]) {
         #[cfg(target_arch = "x86_64")]
-        if let Some(v4) = kernels.avx512_v4()
-            && blocks[0].w >= 32
-            && blocks[0].horizontal.is_some()
-            && blocks[0].vertical.is_some()
-            && blocks[1].horizontal.is_some()
-            && blocks[1].vertical.is_some()
-            && crate::avx512_v4::subpel_u8_put(v4, blocks[0], outputs[0].0, outputs[0].1)
-            && crate::avx512_v4::subpel_u8_put(v4, blocks[1], outputs[1].0, outputs[1].1)
-        {
-            return;
+        if let Some(v4) = kernels.avx512_v4() {
+            return put_pair_v4(backend, v4, blocks, outputs);
         }
         kernel_or!(
             backend,
@@ -335,7 +392,7 @@ fn path(blocks: [&Block<'_, u8>; 2]) -> Path {
 
 #[expect(clippy::inline_always, reason = "measured compound hot path")]
 #[inline(always)]
-fn compound_many<const P: usize>(
+fn compound_many_base<const P: usize>(
     backend: SimdBackend,
     kernels: KernelSelection,
     pairs: [[&Block<'_, u8>; 2]; P],
@@ -349,28 +406,6 @@ fn compound_many<const P: usize>(
     };
     match path(pairs[0]) {
         Path::Cell => {
-            #[cfg(target_arch = "x86_64")]
-            if let Some(v4) = kernels.avx512_v4()
-                && pairs[0][0].w == 8
-                && pairs[0][0].h == 8
-            {
-                let mut ok = true;
-                for i in 0..P {
-                    if !crate::avx512_v4::subpel_u8_compound_cell(
-                        v4,
-                        pairs[i],
-                        forward,
-                        outputs[i].0,
-                        outputs[i].1,
-                    ) {
-                        ok = false;
-                        break;
-                    }
-                }
-                if ok {
-                    return;
-                }
-            }
             kernel_or!(
                 backend,
                 compound_cell(
@@ -382,47 +417,6 @@ fn compound_many<const P: usize>(
             );
         }
         Path::Strips => {
-            #[cfg(target_arch = "x86_64")]
-            if pairs[0][0].w >= 32
-                && pairs[0][0].horizontal.is_some()
-                && pairs[0][0].vertical.is_some()
-                && pairs[0][1].horizontal.is_some()
-                && pairs[0][1].vertical.is_some()
-                && let Some(v4) = kernels.avx512_v4()
-            {
-                let (w, h) = (pairs[0][0].w, pairs[0][0].h);
-                let mut ok = true;
-                super::with_compound_pred0_narrow(w * h, |pred0| {
-                    for i in 0..P {
-                        let p0_ok = crate::avx512_v4::subpel_u8_predict(
-                            v4,
-                            pairs[i][0],
-                            &mut Sink::PrepNarrow {
-                                output: pred0,
-                                stride: w,
-                            },
-                        );
-                        let p1_ok = p0_ok
-                            && crate::avx512_v4::subpel_u8_predict(
-                                v4,
-                                pairs[i][1],
-                                &mut Sink::AverageNarrow {
-                                    pred0,
-                                    forward,
-                                    output: outputs[i].0,
-                                    stride: outputs[i].1,
-                                },
-                            );
-                        if !p1_ok {
-                            ok = false;
-                            break;
-                        }
-                    }
-                });
-                if ok {
-                    return;
-                }
-            }
             kernel_or!(
                 backend,
                 compound_strips(
@@ -435,14 +429,6 @@ fn compound_many<const P: usize>(
         }
         Path::Fullpel if P == 1 => {
             let (output, stride) = (&mut *outputs[0].0, outputs[0].1);
-            #[cfg(target_arch = "x86_64")]
-            if let Some(v4) = kernels.avx512_v4()
-                && forward == 8
-                && pairs[0][0].w >= 64
-            {
-                crate::avx512_v4::subpel_u8_still_average64(v4, pairs[0], output, stride);
-                return;
-            }
             kernel_or!(
                 backend,
                 compound_fullpel(pairs[0], forward, output, stride),
@@ -459,6 +445,101 @@ fn compound_many<const P: usize>(
         }
         Path::Staged => run_staged(pairs, outputs),
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn compound_many_v4<const P: usize>(
+    backend: SimdBackend,
+    kernels: KernelSelection,
+    v4: splot_core::simd::Avx512V4,
+    pairs: [[&Block<'_, u8>; 2]; P],
+    forward: i32,
+    mut outputs: [(&mut [u8], usize); P],
+) {
+    match path(pairs[0]) {
+        Path::Cell if pairs[0][0].w == 8 && pairs[0][0].h == 8 => {
+            let mut ok = true;
+            for i in 0..P {
+                if !crate::avx512_v4::subpel_u8_compound_cell(
+                    v4,
+                    pairs[i],
+                    forward,
+                    outputs[i].0,
+                    outputs[i].1,
+                ) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return;
+            }
+        }
+        Path::Strips
+            if pairs[0][0].w >= 32
+                && pairs[0][0].horizontal.is_some()
+                && pairs[0][0].vertical.is_some()
+                && pairs[0][1].horizontal.is_some()
+                && pairs[0][1].vertical.is_some() =>
+        {
+            let (w, h) = (pairs[0][0].w, pairs[0][0].h);
+            let mut ok = true;
+            super::with_compound_pred0_narrow(w * h, |pred0| {
+                for i in 0..P {
+                    let p0_ok = crate::avx512_v4::subpel_u8_predict(
+                        v4,
+                        pairs[i][0],
+                        &mut Sink::PrepNarrow {
+                            output: pred0,
+                            stride: w,
+                        },
+                    );
+                    let p1_ok = p0_ok
+                        && crate::avx512_v4::subpel_u8_predict(
+                            v4,
+                            pairs[i][1],
+                            &mut Sink::AverageNarrow {
+                                pred0,
+                                forward,
+                                output: outputs[i].0,
+                                stride: outputs[i].1,
+                            },
+                        );
+                    if !p1_ok {
+                        ok = false;
+                        break;
+                    }
+                }
+            });
+            if ok {
+                return;
+            }
+        }
+        Path::Fullpel if P == 1 && forward == 8 && pairs[0][0].w >= 64 => {
+            crate::avx512_v4::subpel_u8_still_average64(v4, pairs[0], outputs[0].0, outputs[0].1);
+            return;
+        }
+        _ => {}
+    }
+    compound_many_base(backend, kernels, pairs, forward, outputs);
+}
+
+#[expect(clippy::inline_always, reason = "measured compound hot path")]
+#[inline(always)]
+fn compound_many<const P: usize>(
+    backend: SimdBackend,
+    kernels: KernelSelection,
+    pairs: [[&Block<'_, u8>; 2]; P],
+    forward: i32,
+    outputs: [(&mut [u8], usize); P],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(v4) = kernels.avx512_v4() {
+        return compound_many_v4(backend, kernels, v4, pairs, forward, outputs);
+    }
+    compound_many_base(backend, kernels, pairs, forward, outputs);
 }
 
 pub(super) fn compound(
@@ -483,6 +564,61 @@ pub(super) fn compound_pair(
     compound_many(backend, kernels, pairs, forward, outputs);
 }
 
+#[expect(clippy::inline_always, reason = "inlined AVX2 hot path")]
+#[expect(clippy::too_many_arguments)]
+#[inline(always)]
+fn compound_windows_base(
+    backend: SimdBackend,
+    kernels: KernelSelection,
+    views: [&PlaneSlice<'_, u8>; 2],
+    windows: &[Window; 2],
+    bounds: [[i32; 4]; 2],
+    forward: i32,
+    output: &mut [u8],
+    stride: usize,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = backend.avx2_token() {
+        return avx2::cell::compound_windows(t, views, windows, bounds, forward, output, stride);
+    }
+    #[cfg(target_arch = "aarch64")]
+    if let Some(t) = backend.neon_token() {
+        return neon::compound_windows(t, views, windows, bounds, forward, output, stride);
+    }
+    let clip = (forward, u16::from(u8::MAX));
+    block::copied(
+        backend, kernels, views, windows, bounds, clip, output, stride,
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+#[expect(clippy::too_many_arguments)]
+fn compound_windows_v4(
+    backend: SimdBackend,
+    kernels: KernelSelection,
+    v4: splot_core::simd::Avx512V4,
+    views: [&PlaneSlice<'_, u8>; 2],
+    windows: &[Window; 2],
+    bounds: [[i32; 4]; 2],
+    forward: i32,
+    output: &mut [u8],
+    stride: usize,
+) -> bool {
+    if windows[0].w == 8
+        && windows[0].h == 8
+        && crate::avx512_v4::subpel_u8_compound_windows(
+            v4, views, windows, bounds, forward, output, stride,
+        )
+    {
+        return true;
+    }
+    compound_windows_base(
+        backend, kernels, views, windows, bounds, forward, output, stride,
+    )
+}
+
 #[expect(clippy::too_many_arguments)]
 pub(super) fn compound_windows(
     backend: SimdBackend,
@@ -495,26 +631,13 @@ pub(super) fn compound_windows(
     stride: usize,
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
-    if windows[0].w == 8
-        && windows[0].h == 8
-        && let Some(v4) = kernels.avx512_v4()
-        && crate::avx512_v4::subpel_u8_compound_windows(
-            v4, views, windows, bounds, forward, output, stride,
-        )
-    {
-        return true;
+    if let Some(v4) = kernels.avx512_v4() {
+        return compound_windows_v4(
+            backend, kernels, v4, views, windows, bounds, forward, output, stride,
+        );
     }
-    #[cfg(target_arch = "x86_64")]
-    if let Some(t) = backend.avx2_token() {
-        return avx2::cell::compound_windows(t, views, windows, bounds, forward, output, stride);
-    }
-    #[cfg(target_arch = "aarch64")]
-    if let Some(t) = backend.neon_token() {
-        return neon::compound_windows(t, views, windows, bounds, forward, output, stride);
-    }
-    let clip = (forward, u16::from(u8::MAX));
-    block::copied(
-        backend, kernels, views, windows, bounds, clip, output, stride,
+    compound_windows_base(
+        backend, kernels, views, windows, bounds, forward, output, stride,
     )
 }
 

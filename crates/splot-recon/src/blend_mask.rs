@@ -131,8 +131,8 @@ pub fn blend_mask_u8_with_kernels(
     #[cfg(not(target_arch = "x86_64"))]
     let _ = kernels;
     #[cfg(target_arch = "x86_64")]
-    if w >= 32
-        && let Some(v4) = kernels.avx512_v4()
+    if let Some(v4) = kernels.avx512_v4()
+        && w >= 32
         && crate::avx512_v4::blend_mask_u8(v4, output, output_stride, preds, mask, (w, h))
     {
         return;
@@ -215,9 +215,9 @@ pub fn blend_diff_weighted_u8_with_kernels(
     #[cfg(not(target_arch = "x86_64"))]
     let _ = kernels;
     #[cfg(target_arch = "x86_64")]
-    if w >= 32
+    if let Some(v4) = kernels.avx512_v4()
+        && w >= 32
         && w.is_multiple_of(32)
-        && let Some(v4) = kernels.avx512_v4()
         && crate::avx512_v4::blend_diff_weighted_u8(
             v4,
             output,
@@ -314,8 +314,8 @@ pub fn blend_mask_wide_with_kernels<O: ReconSample>(
     #[cfg(not(target_arch = "x86_64"))]
     let _ = kernels;
     #[cfg(target_arch = "x86_64")]
-    if size.0 >= 16
-        && let Some(v4) = kernels.avx512_v4()
+    if let Some(v4) = kernels.avx512_v4()
+        && size.0 >= 16
         && let Some(out) = O::u16_slice_mut(&mut *output)
         && crate::avx512_v4::blend_mask_wide_u16(
             v4,
@@ -399,9 +399,9 @@ pub fn blend_diff_weighted_wide_with_kernels<O: ReconSample>(
     let diff_round = u32::from(bit_depth.bits() - 8) + 4;
     let weights = (1 << (diff_round - 1), diff_round + 4);
     #[cfg(target_arch = "x86_64")]
-    if size.0 >= 16
+    if let Some(v4) = kernels.avx512_v4()
+        && size.0 >= 16
         && size.0.is_multiple_of(16)
-        && let Some(v4) = kernels.avx512_v4()
         && let Some(out) = O::u16_slice_mut(&mut *output)
         && crate::avx512_v4::blend_diff_weighted_wide_u16(
             v4,
@@ -818,9 +818,9 @@ pub(crate) fn subsample_mask_with_kernels(
     #[cfg(not(target_arch = "x86_64"))]
     let _ = kernels;
     #[cfg(target_arch = "x86_64")]
-    if w >= 32
+    if let Some(v4) = kernels.avx512_v4()
+        && w >= 32
         && w.is_multiple_of(32)
-        && let Some(v4) = kernels.avx512_v4()
         && crate::avx512_v4::subsample_mask(v4, luma, stride, mask, w, sub_y)
     {
         return;

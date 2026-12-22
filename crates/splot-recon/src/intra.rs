@@ -497,8 +497,8 @@ pub fn average_intra_predictions_with_kernels<T: ReconSample>(
     }
     if let (Some(primary), Some(secondary)) = (T::u8_slice_mut(primary), T::u8_slice(secondary)) {
         #[cfg(target_arch = "x86_64")]
-        if primary.len() >= 1024
-            && let Some(v4) = kernels.avx512_v4()
+        if let Some(v4) = kernels.avx512_v4()
+            && primary.len() >= 1024
         {
             crate::avx512_v4::average_u8(v4, primary, secondary);
             return Ok(());
@@ -515,8 +515,8 @@ pub fn average_intra_predictions_with_kernels<T: ReconSample>(
         (T::u16_slice_mut(primary), T::u16_slice(secondary))
     {
         #[cfg(target_arch = "x86_64")]
-        if primary.len() >= 512
-            && let Some(v4) = kernels.avx512_v4()
+        if let Some(v4) = kernels.avx512_v4()
+            && primary.len() >= 512
         {
             crate::avx512_v4::average_u16(v4, primary, secondary);
             return Ok(());
@@ -534,52 +534,107 @@ pub fn average_intra_predictions_with_kernels<T: ReconSample>(
 }
 
 #[cfg(target_arch = "x86_64")]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-pub(crate) fn average_u8_v4(primary: &mut [u8], secondary: &[u8]) {
-    use core::arch::x86_64::{_mm_avg_epu8, _mm256_avg_epu8, _mm512_avg_epu8};
-    let (p64, pr) = primary.as_chunks_mut::<64>();
-    let (s64, sr) = secondary.as_chunks::<64>();
-    let n = p64.len().min(s64.len());
-    for i in 0..n {
-        let a = crate::avx512_v4::load_u8x64(&p64[i]);
-        let b = crate::avx512_v4::load_u8x64(&s64[i]);
-        crate::avx512_v4::store_u8x64(&mut p64[i], _mm512_avg_epu8(a, b));
+fn average_v4<const IS_U8: bool>(p8: &mut [u8], s8: &[u8], p16: &mut [u16], s16: &[u16]) {
+    use core::arch::x86_64::{
+        _mm_avg_epu8, _mm256_avg_epu8, _mm256_avg_epu16, _mm512_avg_epu8, _mm512_avg_epu16,
+    };
+    let len = if IS_U8 {
+        p8.len().min(s8.len())
+    } else {
+        p16.len().min(s16.len())
+    };
+    let stride64 = if IS_U8 { 64 } else { 32 };
+    let stride32 = if IS_U8 { 32 } else { 16 };
+    let mut at = 0;
+    while at + stride64 <= len {
+        if IS_U8 {
+            let (Some(d), Some(s)) = (
+                p8[at..].first_chunk_mut::<64>(),
+                s8[at..].first_chunk::<64>(),
+            ) else {
+                break;
+            };
+            crate::avx512_v4::store_u8x64(
+                d,
+                _mm512_avg_epu8(
+                    crate::avx512_v4::load_u8x64(d),
+                    crate::avx512_v4::load_u8x64(s),
+                ),
+            );
+        } else {
+            let (Some(d), Some(s)) = (
+                p16[at..].first_chunk_mut::<32>(),
+                s16[at..].first_chunk::<32>(),
+            ) else {
+                break;
+            };
+            crate::avx512_v4::store_u16x32(
+                d,
+                _mm512_avg_epu16(
+                    crate::avx512_v4::load_u16x32(d),
+                    crate::avx512_v4::load_u16x32(s),
+                ),
+            );
+        }
+        at += stride64;
     }
-    let (p32, pr) = pr.as_chunks_mut::<32>();
-    let (s32, sr) = sr.as_chunks::<32>();
-    if let (Some(dst), Some(src)) = (p32.first_mut(), s32.first()) {
-        let a = crate::avx512_v4::load_u8x32(dst);
-        let b = crate::avx512_v4::load_u8x32(src);
-        crate::avx512_v4::store_u8x32(dst, _mm256_avg_epu8(a, b));
+    if at + stride32 <= len {
+        if IS_U8 {
+            if let (Some(d), Some(s)) = (
+                p8[at..].first_chunk_mut::<32>(),
+                s8[at..].first_chunk::<32>(),
+            ) {
+                crate::avx512_v4::store_u8x32(
+                    d,
+                    _mm256_avg_epu8(
+                        crate::avx512_v4::load_u8x32(d),
+                        crate::avx512_v4::load_u8x32(s),
+                    ),
+                );
+            }
+        } else if let (Some(d), Some(s)) = (
+            p16[at..].first_chunk_mut::<16>(),
+            s16[at..].first_chunk::<16>(),
+        ) {
+            crate::avx512_v4::store_u16x16(
+                d,
+                _mm256_avg_epu16(
+                    crate::avx512_v4::load_u16x16(d),
+                    crate::avx512_v4::load_u16x16(s),
+                ),
+            );
+        }
+        at += stride32;
     }
-    let (p16, _) = pr.as_chunks_mut::<16>();
-    let (s16, _) = sr.as_chunks::<16>();
-    if let (Some(dst), Some(src)) = (p16.first_mut(), s16.first()) {
-        let a = crate::avx512_v4::load_u8x16(dst);
-        let b = crate::avx512_v4::load_u8x16(src);
-        crate::avx512_v4::store_u8x16(dst, _mm_avg_epu8(a, b));
+    if IS_U8
+        && at + 16 <= len
+        && let (Some(d), Some(s)) = (
+            p8[at..].first_chunk_mut::<16>(),
+            s8[at..].first_chunk::<16>(),
+        )
+    {
+        crate::avx512_v4::store_u8x16(
+            d,
+            _mm_avg_epu8(
+                crate::avx512_v4::load_u8x16(d),
+                crate::avx512_v4::load_u8x16(s),
+            ),
+        );
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+pub(crate) fn average_u8_v4(primary: &mut [u8], secondary: &[u8]) {
+    average_v4::<true>(primary, secondary, &mut [], &[]);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 pub(crate) fn average_u16_v4(primary: &mut [u16], secondary: &[u16]) {
-    use core::arch::x86_64::{_mm256_avg_epu16, _mm512_avg_epu16};
-    let (p32, pr) = primary.as_chunks_mut::<32>();
-    let (s32, sr) = secondary.as_chunks::<32>();
-    let n = p32.len().min(s32.len());
-    for i in 0..n {
-        let a = crate::avx512_v4::load_u16x32(&p32[i]);
-        let b = crate::avx512_v4::load_u16x32(&s32[i]);
-        crate::avx512_v4::store_u16x32(&mut p32[i], _mm512_avg_epu16(a, b));
-    }
-    let (p16, _) = pr.as_chunks_mut::<16>();
-    let (s16, _) = sr.as_chunks::<16>();
-    if let (Some(dst), Some(src)) = (p16.first_mut(), s16.first()) {
-        let a = crate::avx512_v4::load_u16x16(dst);
-        let b = crate::avx512_v4::load_u16x16(src);
-        crate::avx512_v4::store_u16x16(dst, _mm256_avg_epu16(a, b));
-    }
+    average_v4::<false>(&mut [], &[], primary, secondary);
 }
 
 #[cfg(target_arch = "x86_64")]

@@ -219,36 +219,16 @@ fn paeth_store32_u8(dst: &mut [u8; 32], val: __m512i) {
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn paeth_store16_pair_u8(output: &mut [u8], row0: usize, stride: usize, val: __m512i) {
     let packed = _mm512_cvtepi16_epi8(val);
-    if let Some(dst) = output
-        .get_mut(row0..)
-        .and_then(<[u8]>::first_chunk_mut::<16>)
-    {
-        crate::avx512_v4::store_u8x16(dst, _mm256_castsi256_si128(packed));
-    }
-    if let Some(dst) = output
-        .get_mut(row0 + stride..)
-        .and_then(<[u8]>::first_chunk_mut::<16>)
-    {
-        crate::avx512_v4::store_u8x16(dst, _mm256_extracti128_si256::<1>(packed));
-    }
+    crate::avx512_v4::store_u8x16_at(output, row0, _mm256_castsi256_si128(packed));
+    crate::avx512_v4::store_u8x16_at(output, row0 + stride, _mm256_extracti128_si256::<1>(packed));
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn paeth_store16_pair_u16(output: &mut [u16], row0: usize, stride: usize, val: __m512i) {
-    if let Some(dst) = output
-        .get_mut(row0..)
-        .and_then(<[u16]>::first_chunk_mut::<16>)
-    {
-        crate::avx512_v4::store_u16x16(dst, _mm512_castsi512_si256(val));
-    }
-    if let Some(dst) = output
-        .get_mut(row0 + stride..)
-        .and_then(<[u16]>::first_chunk_mut::<16>)
-    {
-        crate::avx512_v4::store_u16x16(dst, _mm512_extracti64x4_epi64::<1>(val));
-    }
+    crate::avx512_v4::store_u16x16_at(output, row0, _mm512_castsi512_si256(val));
+    crate::avx512_v4::store_u16x16_at(output, row0 + stride, _mm512_extracti64x4_epi64::<1>(val));
 }
 
 #[cfg(target_arch = "x86_64")]

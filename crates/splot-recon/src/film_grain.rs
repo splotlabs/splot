@@ -341,8 +341,8 @@ fn synthesize<S: Simd, T: ReconSample>(
                     extra_bits: bit_depth - 8,
                 };
                 #[cfg(target_arch = "x86_64")]
-                if plane_width >= 128
-                    && let Some(v4) = kernels.avx512_v4()
+                if let Some(v4) = kernels.avx512_v4()
+                    && plane_width >= 128
                 {
                     let row_start = luma_num << stripe_shift;
                     let rows =

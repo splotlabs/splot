@@ -4,11 +4,10 @@
 //! `x86-64-v4` AVX-512 directional intra 8-bit wide line and 16x16 transpose kernels.
 
 use core::arch::x86_64::{
-    __m128i, __m256i, __m512i, _mm_set1_epi16, _mm256_adds_epi16, _mm256_maddubs_epi16,
-    _mm256_mulhrs_epi16, _mm256_packus_epi16, _mm256_set1_epi16, _mm256_unpackhi_epi8,
-    _mm256_unpacklo_epi8, _mm512_adds_epi16, _mm512_castsi128_si512, _mm512_castsi256_si512,
-    _mm512_castsi512_si128, _mm512_castsi512_si256, _mm512_extracti32x4_epi32,
-    _mm512_extracti64x4_epi64, _mm512_inserti32x4, _mm512_inserti64x4, _mm512_maddubs_epi16,
+    __m256i, __m512i, _mm256_adds_epi16, _mm256_maddubs_epi16, _mm256_mulhrs_epi16,
+    _mm256_packus_epi16, _mm256_set1_epi16, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
+    _mm512_adds_epi16, _mm512_castsi256_si512, _mm512_castsi512_si128, _mm512_castsi512_si256,
+    _mm512_extracti32x4_epi32, _mm512_extracti64x4_epi64, _mm512_inserti64x4, _mm512_maddubs_epi16,
     _mm512_mulhrs_epi16, _mm512_packus_epi16, _mm512_permutexvar_epi32, _mm512_set1_epi16,
     _mm512_setzero_si512, _mm512_shuffle_i64x2, _mm512_unpackhi_epi8, _mm512_unpackhi_epi16,
     _mm512_unpackhi_epi32, _mm512_unpackhi_epi64, _mm512_unpacklo_epi8, _mm512_unpacklo_epi16,
@@ -17,8 +16,8 @@ use core::arch::x86_64::{
 
 use super::{LineFilter, PADDED_LEN, TAPS, pack_avx2_taps};
 use crate::avx512_v4::{
-    load_i32x16, load_u8x16, load_u8x32, load_u8x64, load_u16x16, store_u8x16, store_u8x32,
-    store_u8x64, store_u16x16,
+    load_i32x16, load_u8x16_at, load_u8x32_at, load_u8x64_at, load_u16x16_at,
+    pack_i128x4 as pack_four_128, store_u8x16, store_u8x32, store_u8x64, store_u16x16,
 };
 
 const TRANSPOSE_U8_PERM: [i32; 16] = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15];
@@ -70,50 +69,6 @@ fn filter_u8x32_in_v4(window: &[u8], pair01: i16, pair23: i16) -> __m256i {
         _mm256_mulhrs_epi16(low, round),
         _mm256_mulhrs_epi16(high, round),
     )
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn load_u8x64_at(samples: &[u8], at: usize) -> __m512i {
-    match samples.get(at..).and_then(<[u8]>::first_chunk::<64>) {
-        Some(chunk) => load_u8x64(chunk),
-        None => _mm512_setzero_si512(),
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn load_u8x32_at(samples: &[u8], at: usize) -> __m256i {
-    match samples.get(at..).and_then(<[u8]>::first_chunk::<32>) {
-        Some(chunk) => load_u8x32(chunk),
-        None => _mm256_set1_epi16(0),
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn load_u8x16_at(samples: &[u8], at: usize) -> __m128i {
-    match samples.get(at..).and_then(<[u8]>::first_chunk::<16>) {
-        Some(chunk) => load_u8x16(chunk),
-        None => _mm_set1_epi16(0),
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn load_u16x16_at(samples: &[u16], at: usize) -> __m256i {
-    match samples.get(at..).and_then(<[u16]>::first_chunk::<16>) {
-        Some(chunk) => load_u16x16(chunk),
-        None => _mm256_set1_epi16(0),
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn pack_four_128(r0: __m128i, r1: __m128i, r2: __m128i, r3: __m128i) -> __m512i {
-    let z = _mm512_inserti32x4::<1>(_mm512_castsi128_si512(r0), r1);
-    let z = _mm512_inserti32x4::<2>(z, r2);
-    _mm512_inserti32x4::<3>(z, r3)
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]

@@ -46,20 +46,19 @@ impl Horizontal512 {
     #[inline]
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
     fn sums<const P: usize>(&self, bytes: __m512i) -> __m512i {
-        let mut sums = _mm512_maddubs_epi16(
-            _mm512_shuffle_epi8(bytes, self.shuffles[0]),
-            self.weights[0],
-        );
-        for pair in 1..P {
-            sums = _mm512_add_epi16(
-                sums,
-                _mm512_maddubs_epi16(
-                    _mm512_shuffle_epi8(bytes, self.shuffles[pair]),
-                    self.weights[pair],
-                ),
+        let mut acc = _mm512_setzero_si512();
+        for pair in 0..P {
+            let term = _mm512_maddubs_epi16(
+                _mm512_shuffle_epi8(bytes, self.shuffles[pair]),
+                self.weights[pair],
             );
+            acc = if pair == 0 {
+                term
+            } else {
+                _mm512_add_epi16(acc, term)
+            };
         }
-        sums
+        acc
     }
 }
 
@@ -81,10 +80,9 @@ fn weights_v4<const P: usize>(taps: Option<&Taps>) -> ([__m512i; 4], [__m512i; 4
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn horizontal_value_v4<const V: usize>(put: bool, sums: __m512i) -> __m512i {
-    if V == 0 && put {
-        _mm512_srai_epi16::<6>(_mm512_add_epi16(sums, _mm512_set1_epi16(34)))
-    } else {
-        _mm512_mulhrs_epi16(sums, _mm512_set1_epi16(1 << 13))
+    match (V, put) {
+        (0, true) => _mm512_srai_epi16::<6>(_mm512_add_epi16(sums, _mm512_set1_epi16(34))),
+        _ => _mm512_mulhrs_epi16(sums, _mm512_set1_epi16(1 << 13)),
     }
 }
 
@@ -98,17 +96,22 @@ fn round_pack_v4<const S1: u32>(low: __m512i, high: __m512i) -> __m512i {
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn average_v4(first: __m512i, second: __m512i, forward: i32) -> __m512i {
-    if forward == 8 {
-        return _mm512_mulhrs_epi16(_mm512_add_epi16(first, second), _mm512_set1_epi16(1 << 10));
+    match forward {
+        8 => _mm512_mulhrs_epi16(_mm512_add_epi16(first, second), _mm512_set1_epi16(1 << 10)),
+        w => {
+            let weights = _mm512_set1_epi32((w & 0xffff) | ((16 - w) << 16));
+            let bias = _mm512_set1_epi32(1 << 7);
+            let lo = _mm512_srai_epi32::<8>(_mm512_add_epi32(
+                _mm512_madd_epi16(_mm512_unpacklo_epi16(first, second), weights),
+                bias,
+            ));
+            let hi = _mm512_srai_epi32::<8>(_mm512_add_epi32(
+                _mm512_madd_epi16(_mm512_unpackhi_epi16(first, second), weights),
+                bias,
+            ));
+            _mm512_packs_epi32(lo, hi)
+        }
     }
-    let weights = _mm512_set1_epi32((forward & 0xffff) | ((16 - forward) << 16));
-    let bias = _mm512_set1_epi32(1 << 7);
-    let low = _mm512_madd_epi16(_mm512_unpacklo_epi16(first, second), weights);
-    let high = _mm512_madd_epi16(_mm512_unpackhi_epi16(first, second), weights);
-    _mm512_packs_epi32(
-        _mm512_srai_epi32::<8>(_mm512_add_epi32(low, bias)),
-        _mm512_srai_epi32::<8>(_mm512_add_epi32(high, bias)),
-    )
 }
 
 #[inline]
@@ -176,13 +179,10 @@ fn load_pair16<const H: usize, const V: usize>(
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn tap_strip<const V: usize>(ring: &[__m512i; 8], next: __m512i, k: usize) -> __m512i {
-    if k + 1 < 2 * V { ring[k] } else { next }
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn tap_pair16<const V: usize>(ring: &[__m512i; 4], next: __m512i, k: usize) -> __m512i {
+fn tap_v4<const V: usize, const PAIR: bool>(ring: &[__m512i], next: __m512i, k: usize) -> __m512i {
+    if !PAIR {
+        return if k + 1 < 2 * V { ring[k] } else { next };
+    }
     let even = if k / 2 < V { ring[k / 2] } else { next };
     if k.is_multiple_of(2) {
         even
@@ -194,65 +194,11 @@ fn tap_pair16<const V: usize>(ring: &[__m512i; 4], next: __m512i, k: usize) -> _
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn vertical_strip<const H: usize, const V: usize>(
+fn vertical_v4<const H: usize, const V: usize, const PAIR: bool>(
     put: bool,
     bytes: &[__m512i; 4],
     words: &[__m512i; 4],
-    ring: &[__m512i; 8],
-    next: __m512i,
-) -> __m512i {
-    if V == 0 {
-        return if H > 0 || put {
-            next
-        } else {
-            _mm512_slli_epi16::<4>(next)
-        };
-    }
-    if H == 0 {
-        let mut sums = _mm512_maddubs_epi16(
-            _mm512_unpacklo_epi8(tap_strip::<V>(ring, next, 0), tap_strip::<V>(ring, next, 1)),
-            bytes[0],
-        );
-        for p in 1..V {
-            let pairs = _mm512_unpacklo_epi8(
-                tap_strip::<V>(ring, next, 2 * p),
-                tap_strip::<V>(ring, next, 2 * p + 1),
-            );
-            sums = _mm512_add_epi16(sums, _mm512_maddubs_epi16(pairs, bytes[p]));
-        }
-        return _mm512_mulhrs_epi16(sums, _mm512_set1_epi16(if put { 1 << 9 } else { 1 << 13 }));
-    }
-    let (a0, b0) = (tap_strip::<V>(ring, next, 0), tap_strip::<V>(ring, next, 1));
-    let mut low = _mm512_madd_epi16(_mm512_unpacklo_epi16(a0, b0), words[0]);
-    let mut high = _mm512_madd_epi16(_mm512_unpackhi_epi16(a0, b0), words[0]);
-    for p in 1..V {
-        let (a, b) = (
-            tap_strip::<V>(ring, next, 2 * p),
-            tap_strip::<V>(ring, next, 2 * p + 1),
-        );
-        low = _mm512_add_epi32(
-            low,
-            _mm512_madd_epi16(_mm512_unpacklo_epi16(a, b), words[p]),
-        );
-        high = _mm512_add_epi32(
-            high,
-            _mm512_madd_epi16(_mm512_unpackhi_epi16(a, b), words[p]),
-        );
-    }
-    if put {
-        round_pack_v4::<9>(low, high)
-    } else {
-        round_pack_v4::<5>(low, high)
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn vertical_pair16<const H: usize, const V: usize>(
-    put: bool,
-    bytes: &[__m512i; 4],
-    words: &[__m512i; 4],
-    ring: &[__m512i; 4],
+    ring: &[__m512i],
     next: __m512i,
 ) -> __m512i {
     if V == 0 {
@@ -265,30 +211,30 @@ fn vertical_pair16<const H: usize, const V: usize>(
     if H == 0 {
         let mut sums = _mm512_maddubs_epi16(
             _mm512_unpacklo_epi8(
-                tap_pair16::<V>(ring, next, 0),
-                tap_pair16::<V>(ring, next, 1),
+                tap_v4::<V, PAIR>(ring, next, 0),
+                tap_v4::<V, PAIR>(ring, next, 1),
             ),
             bytes[0],
         );
         for p in 1..V {
             let pairs = _mm512_unpacklo_epi8(
-                tap_pair16::<V>(ring, next, 2 * p),
-                tap_pair16::<V>(ring, next, 2 * p + 1),
+                tap_v4::<V, PAIR>(ring, next, 2 * p),
+                tap_v4::<V, PAIR>(ring, next, 2 * p + 1),
             );
             sums = _mm512_add_epi16(sums, _mm512_maddubs_epi16(pairs, bytes[p]));
         }
         return _mm512_mulhrs_epi16(sums, _mm512_set1_epi16(if put { 1 << 9 } else { 1 << 13 }));
     }
     let (a0, b0) = (
-        tap_pair16::<V>(ring, next, 0),
-        tap_pair16::<V>(ring, next, 1),
+        tap_v4::<V, PAIR>(ring, next, 0),
+        tap_v4::<V, PAIR>(ring, next, 1),
     );
     let mut low = _mm512_madd_epi16(_mm512_unpacklo_epi16(a0, b0), words[0]);
     let mut high = _mm512_madd_epi16(_mm512_unpackhi_epi16(a0, b0), words[0]);
     for p in 1..V {
         let (a, b) = (
-            tap_pair16::<V>(ring, next, 2 * p),
-            tap_pair16::<V>(ring, next, 2 * p + 1),
+            tap_v4::<V, PAIR>(ring, next, 2 * p),
+            tap_v4::<V, PAIR>(ring, next, 2 * p + 1),
         );
         low = _mm512_add_epi32(
             low,
@@ -460,8 +406,13 @@ fn strip32_v4<const H: usize, const V: usize>(block: &Block<'_, u8>, sink: &mut 
                 else {
                     return false;
                 };
-                let values =
-                    vertical_strip::<H, V>(put, &bytes, &words, &[_mm512_setzero_si512(); 8], next);
+                let values = vertical_v4::<H, V, false>(
+                    put,
+                    &bytes,
+                    &words,
+                    &[_mm512_setzero_si512(); 8],
+                    next,
+                );
                 emit_strip32(sink, row, c, w, values);
                 col += 32;
             }
@@ -489,7 +440,7 @@ fn strip32_v4<const H: usize, const V: usize>(block: &Block<'_, u8>, sink: &mut 
                 ) else {
                     return false;
                 };
-                let values = vertical_strip::<H, V>(put, &bytes, &words, &ring, next);
+                let values = vertical_v4::<H, V, false>(put, &bytes, &words, &ring, next);
                 emit_strip32(sink, row, c, w, values);
                 if 2 * V > 2 {
                     ring[0] = ring[1];
@@ -550,7 +501,7 @@ fn pair16_v4<const H: usize, const V: usize>(block: &Block<'_, u8>, sink: &mut S
                 return false;
             };
             let values =
-                vertical_pair16::<H, V>(put, &bytes, &words, &[_mm512_setzero_si512(); 4], next);
+                vertical_v4::<H, V, true>(put, &bytes, &words, &[_mm512_setzero_si512(); 4], next);
             emit_pair16(sink, r, w, values);
         }
         return true;
@@ -581,7 +532,7 @@ fn pair16_v4<const H: usize, const V: usize>(block: &Block<'_, u8>, sink: &mut S
         ) else {
             return false;
         };
-        let values = vertical_pair16::<H, V>(put, &bytes, &words, &ring, next);
+        let values = vertical_v4::<H, V, true>(put, &bytes, &words, &ring, next);
         emit_pair16(sink, 2 * pair, w, values);
         if V > 1 {
             ring[0] = ring[1];

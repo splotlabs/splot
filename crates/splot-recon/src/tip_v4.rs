@@ -19,11 +19,11 @@ pub fn fill_tip_holes_v4(
     cols: usize,
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
-    if rows > 0
+    if let Some(v4) = kernels.avx512_v4()
+        && rows > 0
         && rows <= 16
         && cols > 0
         && cols <= 16
-        && let Some(v4) = kernels.avx512_v4()
     {
         crate::avx512_v4::tip_fill_holes(v4, planes, rows, cols);
         return true;

@@ -110,34 +110,34 @@ fn search_windows_sads_and_bilinear_u8_match_scalar() {
             put_strided(be, &view, &prm, &mut exp, bw).unwrap();
             let plane = SearchPlane::new(&view, [rw as i32 - 1, rh as i32 - 1]);
             let start = [prm.start_x >> 6, prm.start_y >> 6];
-            let mut selections = vec![crate::KernelSelection::default()];
+            search_window::bilinear_window_u8(be, &plane, start, [bw, bh], &mut act).unwrap();
+            let phs = [ph as u8 % 16, ph as u8 / 16];
+            baseline_simd!(s => search_window::generic::window(s, &tex, [10 * rw + 6, rw], [bw, bh], phs, &mut go));
+            assert_eq!(go, act);
+            assert!(
+                act[..bw * (bh - 1)]
+                    .iter()
+                    .map(|&v| u16::from(v))
+                    .eq(exp[..bw * (bh - 1)].iter().copied())
+            );
             #[cfg(target_arch = "x86_64")]
-            if let Some(_v4) = crate::wide_kernels::test_support::native_avx512()
-                && let Ok(res) =
-                    splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Avx512)
-            {
-                selections.push(crate::KernelSelection::of(res));
-            }
-            for kernels in selections {
+            if let Some(v4) = crate::wide_kernels::test_support::native_avx512() {
                 act.fill(0);
-                search_window::bilinear_window_u8(be, kernels, &plane, start, [bw, bh], &mut act)
+                search_window::bilinear_window_u8_v4(be, v4, &plane, start, [bw, bh], &mut act)
                     .unwrap();
-                let phs = [ph as u8 % 16, ph as u8 / 16];
-                baseline_simd!(s => search_window::generic::window(s, &tex, [10 * rw + 6, rw], [bw, bh], phs, &mut go));
                 assert_eq!(go, act);
-                assert!(
-                    act[..bw * (bh - 1)]
-                        .iter()
-                        .map(|&v| u16::from(v))
-                        .eq(exp[..bw * (bh - 1)].iter().copied())
-                );
-                let search_size = [bw, bh - 4];
-                for allow in [false, true] {
-                    let best = super::refinemv_windows::scalar_search(pair, [bw, bh], allow, 0).0;
-                    let native =
-                        refinemv_window::search_bytes(be, kernels, pair, search_size, allow);
-                    let portable = baseline_simd!(s => search_window::generic::search(s, pair, search_size, allow));
-                    assert_eq!((native, portable), (best, best));
+            }
+            let search_size = [bw, bh - 4];
+            for allow in [false, true] {
+                let best = super::refinemv_windows::scalar_search(pair, [bw, bh], allow, 0).0;
+                let native = refinemv_window::search_bytes(be, pair, search_size, allow);
+                let portable = baseline_simd!(s => search_window::generic::search(s, pair, search_size, allow));
+                assert_eq!((native, portable), (best, best));
+                #[cfg(target_arch = "x86_64")]
+                if let Some(v4) = crate::wide_kernels::test_support::native_avx512() {
+                    let v4_best =
+                        refinemv_window::search_bytes_v4(be, v4, pair, search_size, allow);
+                    assert_eq!(v4_best, best);
                 }
             }
             check_area_sad([&tex; 2], rw, 7 * rw + 3, [bw - 4, bh - 4]);

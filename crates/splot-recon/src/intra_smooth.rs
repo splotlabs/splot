@@ -400,8 +400,8 @@ fn predict_smooth_lanes(
     };
     #[cfg(target_arch = "x86_64")]
     if let Some(above_slice) = above.get(..size.width()) {
-        if size.width() >= 32
-            && let Some(v4) = kernels.avx512_v4()
+        if let Some(v4) = kernels.avx512_v4()
+            && size.width() >= 32
         {
             crate::avx512_v4::smooth_u16(
                 v4,

@@ -5,6 +5,7 @@
 
 use super::super::eight_bit::avx512::alone8_v4;
 use super::avx2::cells::{Placed, Reads};
+use super::avx2::eighths;
 use crate::PlaneSlice;
 use crate::avx512_v4::{
     load_i16x16, load_i32x8, load_i32x16, load_u16x8, load_u16x16, load_u16x32, store_i16x16,
@@ -34,11 +35,13 @@ fn round_v4<const S: u32>(x: __m512i) -> __m512i {
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn average_v4(first: __m512i, sums: __m512i, forward: i32) -> __m512i {
-    if forward == 8 {
-        return round_v4::<5>(_mm512_add_epi32(first, sums));
+    match forward {
+        8 => round_v4::<5>(_mm512_add_epi32(first, sums)),
+        w => round_v4::<8>(_mm512_add_epi32(
+            _mm512_slli_epi32::<4>(sums),
+            _mm512_mullo_epi32(_mm512_sub_epi32(first, sums), _mm512_set1_epi32(w)),
+        )),
     }
-    let delta = _mm512_mullo_epi32(_mm512_sub_epi32(first, sums), _mm512_set1_epi32(forward));
-    round_v4::<8>(_mm512_add_epi32(_mm512_slli_epi32::<4>(sums), delta))
 }
 
 #[inline]
@@ -769,14 +772,14 @@ pub(crate) fn predict_v4(block: &Block<'_, u16>, sink: &mut Sink<'_>) -> bool {
         && block.stride > 32
     {
         let (h_ok, hv) = match block.horizontal {
-            Some(t) => match eighths_v4(t) {
+            Some(t) => match eighths(t) {
                 Some(x) => (true, Some(x)),
                 None => (false, None),
             },
             None => (true, None),
         };
         let (v_ok, vv) = match block.vertical {
-            Some(t) => match eighths_v4(t) {
+            Some(t) => match eighths(t) {
                 Some(x) => (true, Some(x)),
                 None => (false, None),
             },
@@ -1139,14 +1142,6 @@ fn store_cell8_v4(
         }
     }
     true
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn eighths_v4(taps: &Taps) -> Option<(i16, i16)> {
-    let (first, second) = (taps.full[0] as i16, (taps.full[0] >> 16) as i16);
-    let bilinear = taps.count == 1 && first > 0 && second > 0 && first + second == 128;
-    (bilinear && first % 8 == 0 && second % 8 == 0).then_some((first / 8, second / 8))
 }
 
 #[inline]

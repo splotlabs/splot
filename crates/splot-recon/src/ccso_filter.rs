@@ -220,8 +220,8 @@ fn filter_unit<D: ReconSample, L: ReconSample, const OBSERVE: bool>(
     }
     #[cfg(target_arch = "x86_64")]
     if !OBSERVE
-        && config.sub_x <= 1
         && let Some(v4) = kernels.avx512_v4()
+        && config.sub_x <= 1
     {
         let (sub_x, (min, max), sub_y, bo_only) = (config.sub_x, tile_clamp, bounds.4, bounds.5);
         let radius = if bo_only {

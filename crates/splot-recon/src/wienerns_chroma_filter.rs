@@ -400,10 +400,10 @@ fn downsample_luma_window(
         })
     };
     #[cfg(target_arch = "x86_64")]
-    if clipped.is_none()
+    if let Some(v4) = kernels.avx512_v4()
+        && clipped.is_none()
         && mode != MODE_COPY
         && output_stride >= 16
-        && let Some(v4) = kernels.avx512_v4()
         && let crate::loop_restoration::SampleRows::U8(rows) = source
         && crate::avx512_v4::wienerns_downsample_u8(
             v4,

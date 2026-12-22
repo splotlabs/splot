@@ -13,7 +13,6 @@ const fn window_reach(width: usize) -> usize {
 #[inline]
 pub(super) fn bilinear_window_u8<T: ReconSample>(
     backend: SimdBackend,
-    kernels: crate::KernelSelection,
     plane: &super::SearchPlane<'_, T>,
     start: [i32; 2],
     [w, h]: [usize; 2],
@@ -24,17 +23,42 @@ pub(super) fn bilinear_window_u8<T: ReconSample>(
         let stride = plane.view.stride_samples();
         let source = T::u8_slice(plane.view.samples())?.get(y as usize * stride + x as usize..)?;
         if (h - 2) * stride + window_reach(w) <= source.len() {
-            filter_window(backend, kernels, source, stride, start, [w, h], output);
+            filter_window(backend, source, stride, start, [w, h], output);
             return Some(());
         }
     }
-    border_window(backend, kernels, plane, start, [w, h], output)
+    border_window(backend, plane, start, [w, h], output)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+pub(super) fn bilinear_window_u8_v4<T: ReconSample>(
+    backend: SimdBackend,
+    v4: splot_core::simd::Avx512V4,
+    plane: &super::SearchPlane<'_, T>,
+    start: [i32; 2],
+    size @ [w, h]: [usize; 2],
+    output: &mut [u8],
+) -> Option<()> {
+    let phases = start.map(|s| (s & SUBPEL_MASK) as u8);
+    if w == 16 && phases != [0, 0] {
+        let [x, y] = start.map(|s| (s >> 4) + 1);
+        if x >= 0 && y >= 0 && x + 15 <= plane.end[0] && y + h as i32 - 1 <= plane.end[1] {
+            let stride = plane.view.stride_samples();
+            let src = T::u8_slice(plane.view.samples())?.get(y as usize * stride + x as usize..)?;
+            if (h - 2) * stride + 16 <= src.len()
+                && crate::avx512_v4::refinemv_window_u8(v4, src, [0, stride], size, phases, output)
+            {
+                return Some(());
+            }
+        }
+    }
+    bilinear_window_u8(backend, plane, start, size, output)
 }
 
 #[inline(never)]
 fn border_window<T: ReconSample>(
     backend: SimdBackend,
-    kernels: crate::KernelSelection,
     plane: &super::SearchPlane<'_, T>,
     start: [i32; 2],
     size @ [w, h]: [usize; 2],
@@ -50,15 +74,7 @@ fn border_window<T: ReconSample>(
         && let Some((source, stride, origin)) =
             view.direct_padded_border_window(x, y, w - 1, h - 1, reach, params.bounds())
     {
-        filter_window(
-            backend,
-            kernels,
-            &source[origin..],
-            stride,
-            start,
-            size,
-            output,
-        );
+        filter_window(backend, &source[origin..], stride, start, size, output);
         return Some(());
     }
     super::refinemv_window::predict_window(backend, view, &params, output)
@@ -67,15 +83,12 @@ fn border_window<T: ReconSample>(
 #[inline]
 fn filter_window(
     backend: SimdBackend,
-    kernels: crate::KernelSelection,
     source: &[u8],
     stride: usize,
     start: [i32; 2],
     [w, h]: [usize; 2],
     output: &mut [u8],
 ) {
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
     let phases = start.map(|start| (start & SUBPEL_MASK) as u8);
     if phases == [0, 0] {
         if w == 16 {
@@ -83,13 +96,6 @@ fn filter_window(
         } else {
             copy_fullpel_rows::<24>(source, stride, h, output);
         }
-        return;
-    }
-    #[cfg(target_arch = "x86_64")]
-    if w == 16
-        && let Some(v4) = kernels.avx512_v4()
-        && crate::avx512_v4::refinemv_window_u8(v4, source, [0, stride], [w, h], phases, output)
-    {
         return;
     }
     #[cfg(target_arch = "x86_64")]
@@ -343,7 +349,7 @@ pub(super) mod avx2 {
 
     use crate::subpel_mc::refinemv_window::lanes_at;
 
-    const fn pairs(first: usize, base: usize, m: usize) -> [u8; 32] {
+    pub(in crate::subpel_mc) const fn pairs(first: usize, base: usize, m: usize) -> [u8; 32] {
         let mut out = [0u8; 32];
         let mut lane = 0;
         while lane < 16 {

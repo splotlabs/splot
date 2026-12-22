@@ -9,10 +9,11 @@
 )]
 
 use core::arch::x86_64::{
-    __m128i, __m256i, __m512i, _mm_loadu_si128, _mm_storeu_si128, _mm256_and_si256,
-    _mm256_loadu_si256, _mm256_set1_epi32, _mm256_storeu_si256, _mm512_i32gather_epi32,
-    _mm512_i32gather_epi64, _mm512_loadu_si512, _mm512_min_epu32, _mm512_set1_epi32,
-    _mm512_storeu_si512,
+    __m128i, __m256i, __m512i, _mm_loadu_si128, _mm_setzero_si128, _mm_storeu_si128,
+    _mm256_and_si256, _mm256_loadu_si256, _mm256_set1_epi32, _mm256_setzero_si256,
+    _mm256_storeu_si256, _mm512_castsi128_si512, _mm512_i32gather_epi32, _mm512_i32gather_epi64,
+    _mm512_inserti32x4, _mm512_loadu_si512, _mm512_min_epu32, _mm512_set1_epi32,
+    _mm512_setzero_si512, _mm512_storeu_si512,
 };
 
 use splot_core::simd::Avx512V4;
@@ -91,6 +92,59 @@ v4_stores! {
     store_i32x4(i32; 4, __m128i) = _mm_storeu_si128;
 }
 
+macro_rules! v4_loads_at {
+    ($($name:ident($ty:ty; $n:literal) -> $vec:ty = $load:ident, $zero:ident;)*) => {
+        $(
+            #[inline]
+            #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+            pub(crate) fn $name(src: &[$ty], at: usize) -> $vec {
+                match src.get(at..).and_then(<[$ty]>::first_chunk::<$n>) {
+                    Some(c) => $load(c),
+                    None => $zero(),
+                }
+            }
+        )*
+    };
+}
+
+macro_rules! v4_stores_at {
+    ($($name:ident($ty:ty; $n:literal, $vec:ty) = $store:ident;)*) => {
+        $(
+            #[inline]
+            #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+            pub(crate) fn $name(dst: &mut [$ty], at: usize, val: $vec) {
+                if let Some(out) = dst.get_mut(at..).and_then(<[$ty]>::first_chunk_mut::<$n>) {
+                    $store(out, val);
+                }
+            }
+        )*
+    };
+}
+
+v4_loads_at! {
+    load_u8x64_at(u8; 64) -> __m512i = load_u8x64, _mm512_setzero_si512;
+    load_u8x32_at(u8; 32) -> __m256i = load_u8x32, _mm256_setzero_si256;
+    load_u8x16_at(u8; 16) -> __m128i = load_u8x16, _mm_setzero_si128;
+    load_u16x16_at(u16; 16) -> __m256i = load_u16x16, _mm256_setzero_si256;
+    load_i32x16_at(i32; 16) -> __m512i = load_i32x16, _mm512_setzero_si512;
+    load_i32x8_at(i32; 8) -> __m256i = load_i32x8, _mm256_setzero_si256;
+}
+
+v4_stores_at! {
+    store_u8x16_at(u8; 16, __m128i) = store_u8x16;
+    store_u16x16_at(u16; 16, __m256i) = store_u16x16;
+    store_i32x16_at(i32; 16, __m512i) = store_i32x16;
+    store_i32x8_at(i32; 8, __m256i) = store_i32x8;
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+pub(crate) fn pack_i128x4(r0: __m128i, r1: __m128i, r2: __m128i, r3: __m128i) -> __m512i {
+    let z = _mm512_inserti32x4::<1>(_mm512_castsi128_si512(r0), r1);
+    let z = _mm512_inserti32x4::<2>(z, r2);
+    _mm512_inserti32x4::<3>(z, r3)
+}
+
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 pub(crate) fn gather_i32x16(table: &[i32; SCALING_LUT_LEN], idx: __m512i) -> __m512i {
@@ -110,7 +164,8 @@ macro_rules! v4_entries {
     ($($(#[$meta:meta])* fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? => $target:path;)*) => {
         $(
             $(#[$meta])*
-            #[inline]
+            #[cold]
+            #[inline(never)]
             #[allow(clippy::too_many_arguments)]
             pub(crate) fn $name(_proof: Avx512V4, $($arg: $ty),*) $(-> $ret)? {
                 unsafe { $target($($arg),*) } // SAFETY: `_proof` proves x86-64-v4 support and target is a safe target_feature fn.

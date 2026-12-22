@@ -51,6 +51,18 @@ pub fn pair_sum_v4(
     false
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn v4_for_slices(
+    kernels: KernelSelection,
+    min_len: usize,
+    len: usize,
+    srcs: &[&[u16]],
+) -> Option<splot_core::simd::Avx512V4> {
+    let v4 = kernels.avx512_v4()?;
+    (len >= min_len && srcs.iter().all(|s| s.len() >= len)).then_some(v4)
+}
+
 /// Computes `plus + minus - 2 * centre` (`zmul = 0`, `len >= 128`) in 16-lane ZMM registers.
 #[inline]
 pub fn pair_features_v4(
@@ -61,29 +73,24 @@ pub fn pair_features_v4(
     out: &mut [i32],
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
-    if out.len() >= 128
-        && plus.len() >= out.len()
-        && minus.len() >= out.len()
-        && centre.len() >= out.len()
-        && let Some(v4) = kernels.avx512_v4()
     {
-        crate::avx512_v4::encode_wiener_pair_features(v4, plus, minus, centre, out);
-        return true;
+        v4_for_slices(kernels, 128, out.len(), &[plus, minus, centre]).is_some_and(|v4| {
+            crate::avx512_v4::encode_wiener_pair_features(v4, plus, minus, centre, out);
+            true
+        })
     }
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = (kernels, plus, minus, centre, out);
-    false
+    {
+        let _ = (kernels, plus, minus, centre, out);
+        false
+    }
 }
 
 /// Computes `a - b` (`zmul = 0`, `len >= 64`) in 16-lane ZMM registers.
 #[inline]
 pub fn differences_v4(kernels: KernelSelection, a: &[u16], b: &[u16], out: &mut [i32]) -> bool {
     #[cfg(target_arch = "x86_64")]
-    if out.len() >= 64
-        && a.len() >= out.len()
-        && b.len() >= out.len()
-        && let Some(v4) = kernels.avx512_v4()
-    {
+    if let Some(v4) = v4_for_slices(kernels, 64, out.len(), &[a, b]) {
         crate::avx512_v4::encode_wiener_differences(v4, a, b, out);
         return true;
     }

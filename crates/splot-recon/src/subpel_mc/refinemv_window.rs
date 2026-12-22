@@ -88,18 +88,36 @@ pub fn refinemv_search_windows_with<T: ReconSample, P: ReconSample>(
     size: [usize; 2],
     allow_center: bool,
     bit_depth: BitDepth,
-    windows: [&mut [P; REFINEMV_SEARCH_AREA]; 2],
+    [first, second]: [&mut [P; REFINEMV_SEARCH_AREA]; 2],
 ) -> Option<(i32, i32)> {
-    refinemv_search_windows_with_kernels(
-        backend,
-        crate::KernelSelection::default(),
-        planes,
-        starts,
-        size,
-        allow_center,
-        bit_depth,
-        windows,
-    )
+    if !matches!(size, [16 | 24, 16 | 24])
+        || (P::u8_slice(&[]).is_some() && bit_depth != BitDepth::Eight)
+    {
+        return None;
+    }
+    let geometry = [size[0], size[1] - 4];
+    if let (Some(a), Some(b)) = (
+        P::u8_slice_mut(&mut first[..]),
+        P::u8_slice_mut(&mut second[..]),
+    ) {
+        search_window::bilinear_window_u8(backend, planes[0], starts[0], size, a)?;
+        search_window::bilinear_window_u8(backend, planes[1], starts[1], size, b)?;
+        return Some(search_bytes(backend, [a, b], geometry, allow_center));
+    }
+    let shift = u32::from(bit_depth.bits().saturating_sub(8));
+    let mut centre = None;
+    if allow_center {
+        let words = [P::u16_slice(&first[..])?, P::u16_slice(&second[..])?];
+        let sad = centre_sad(backend, words, geometry)? >> shift;
+        if sad - (sad >> 3) < (2 * (geometry[0] - 4) * geometry[1]) as u32 {
+            return Some((0, 0));
+        }
+        centre = Some(sad);
+    }
+    predict_words(backend, planes[0], starts[0], size, bit_depth, first)?;
+    predict_words(backend, planes[1], starts[1], size, bit_depth, second)?;
+    let words = [P::u16_slice(&first[..])?, P::u16_slice(&second[..])?];
+    Some(search_words(backend, words, geometry, centre, shift))
 }
 
 /// [`refinemv_search_windows_with`] using caller-selected `kernels`.
@@ -117,52 +135,44 @@ pub fn refinemv_search_windows_with_kernels<T: ReconSample, P: ReconSample>(
     bit_depth: BitDepth,
     [first, second]: [&mut [P; REFINEMV_SEARCH_AREA]; 2],
 ) -> Option<(i32, i32)> {
-    if !matches!(size, [16 | 24, 16 | 24])
-        || (P::u8_slice(&[]).is_some() && bit_depth != BitDepth::Eight)
+    #[cfg(target_arch = "x86_64")]
+    if let Some(v4) = kernels.avx512_v4()
+        && matches!(size, [16 | 24, 16 | 24])
+        && bit_depth == BitDepth::Eight
+        && let (Some(a), Some(b)) = (
+            P::u8_slice_mut(&mut first[..]),
+            P::u8_slice_mut(&mut second[..]),
+        )
     {
-        return None;
-    }
-    let geometry = [size[0], size[1] - 4];
-    if let (Some(a), Some(b)) = (
-        P::u8_slice_mut(&mut first[..]),
-        P::u8_slice_mut(&mut second[..]),
-    ) {
-        search_window::bilinear_window_u8(backend, kernels, planes[0], starts[0], size, a)?;
-        search_window::bilinear_window_u8(backend, kernels, planes[1], starts[1], size, b)?;
-        return Some(search_bytes(
+        return search_windows_u8_v4(
             backend,
-            kernels,
-            [a, b],
-            geometry,
+            v4,
+            planes[0],
+            planes[1],
+            starts[0],
+            starts[1],
+            size,
             allow_center,
-        ));
+            a,
+            b,
+        );
     }
-    let shift = u32::from(bit_depth.bits().saturating_sub(8));
-    let mut centre = None;
-    if allow_center {
-        let words = [P::u16_slice(&first[..])?, P::u16_slice(&second[..])?];
-        let sad = centre_sad(backend, kernels, words, geometry)? >> shift;
-        if sad - (sad >> 3) < (2 * (geometry[0] - 4) * geometry[1]) as u32 {
-            return Some((0, 0));
-        }
-        centre = Some(sad);
-    }
-    predict_words(
-        backend, kernels, planes[0], starts[0], size, bit_depth, first,
-    )?;
-    predict_words(
-        backend, kernels, planes[1], starts[1], size, bit_depth, second,
-    )?;
-    let words = [P::u16_slice(&first[..])?, P::u16_slice(&second[..])?];
-    Some(search_words(
-        backend, kernels, words, geometry, centre, shift,
-    ))
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = kernels;
+    refinemv_search_windows_with(
+        backend,
+        planes,
+        starts,
+        size,
+        allow_center,
+        bit_depth,
+        [first, second],
+    )
 }
 
 #[inline(never)]
 fn predict_words<T: ReconSample, P: ReconSample>(
     backend: SimdBackend,
-    _kernels: crate::KernelSelection,
     plane: &SearchPlane<'_, T>,
     start: [i32; 2],
     size: [usize; 2],
@@ -197,12 +207,7 @@ fn predict_words<T: ReconSample, P: ReconSample>(
     predict_window(backend, plane.view, &params, window)
 }
 
-fn centre_sad(
-    backend: SimdBackend,
-    _kernels: crate::KernelSelection,
-    windows: [&[u16]; 2],
-    geometry: [usize; 2],
-) -> Option<u32> {
+fn centre_sad(backend: SimdBackend, windows: [&[u16]; 2], geometry: [usize; 2]) -> Option<u32> {
     splot_core::with_simd!(backend, simd => match geometry {
         [16, 12] => search_window::generic::centre_sad::<_, 16, 12, 256>(simd, windows),
         [16, _] => search_window::generic::centre_sad::<_, 16, 20, 384>(simd, windows),
@@ -213,7 +218,6 @@ fn centre_sad(
 
 fn search_words(
     backend: SimdBackend,
-    _kernels: crate::KernelSelection,
     windows: [&[u16]; 2],
     geometry: [usize; 2],
     centre: Option<u32>,
@@ -229,19 +233,10 @@ fn search_words(
 
 pub(super) fn search_bytes(
     backend: SimdBackend,
-    kernels: crate::KernelSelection,
     windows: [&[u8]; 2],
     geometry: [usize; 2],
     allow_center: bool,
 ) -> (i32, i32) {
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
-    #[cfg(target_arch = "x86_64")]
-    if geometry[0] == 16
-        && let Some(v4) = kernels.avx512_v4()
-    {
-        return crate::avx512_v4::refinemv_search_bytes(v4, windows, geometry, allow_center);
-    }
     #[cfg(target_arch = "x86_64")]
     if let Some(t) = backend.avx2_token() {
         return search_window::avx2::search(t, windows, geometry, allow_center);
@@ -254,6 +249,48 @@ pub(super) fn search_bytes(
         backend,
         simd => search_window::generic::search(simd, windows, geometry, allow_center)
     )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+#[expect(clippy::too_many_arguments)]
+fn search_windows_u8_v4<T: ReconSample>(
+    backend: SimdBackend,
+    v4: splot_core::simd::Avx512V4,
+    p0: &SearchPlane<'_, T>,
+    p1: &SearchPlane<'_, T>,
+    s0: [i32; 2],
+    s1: [i32; 2],
+    size: [usize; 2],
+    allow_center: bool,
+    a: &mut [u8],
+    b: &mut [u8],
+) -> Option<(i32, i32)> {
+    search_window::bilinear_window_u8_v4(backend, v4, p0, s0, size, a)?;
+    search_window::bilinear_window_u8_v4(backend, v4, p1, s1, size, b)?;
+    Some(search_bytes_v4(
+        backend,
+        v4,
+        [a, b],
+        [size[0], size[1] - 4],
+        allow_center,
+    ))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+pub(super) fn search_bytes_v4(
+    backend: SimdBackend,
+    v4: splot_core::simd::Avx512V4,
+    windows: [&[u8]; 2],
+    geometry: [usize; 2],
+    allow_center: bool,
+) -> (i32, i32) {
+    if geometry[0] == 16 {
+        return crate::avx512_v4::refinemv_search_bytes(v4, windows, geometry, allow_center);
+    }
+    search_bytes(backend, windows, geometry, allow_center)
 }
 
 #[derive(Clone, Copy, Debug)]

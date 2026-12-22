@@ -11,14 +11,16 @@ use core::arch::x86_64::{
     _mm512_castsi512_si256, _mm512_cmpgt_epi16_mask, _mm512_cvtepu8_epi16,
     _mm512_extracti64x4_epi64, _mm512_inserti32x4, _mm512_inserti64x4, _mm512_madd_epi16,
     _mm512_mask_srli_epi16, _mm512_mask_sub_epi16, _mm512_max_epi16, _mm512_min_epi16,
-    _mm512_min_epu16, _mm512_mullo_epi16, _mm512_permutexvar_epi16, _mm512_set1_epi16,
-    _mm512_setzero_si512, _mm512_shuffle_epi8, _mm512_shuffle_i64x2, _mm512_sra_epi16,
-    _mm512_srai_epi16, _mm512_srli_epi16, _mm512_sub_epi16,
+    _mm512_min_epu16, _mm512_mullo_epi16, _mm512_permutexvar_epi16, _mm512_reduce_add_epi32,
+    _mm512_set1_epi16, _mm512_setzero_si512, _mm512_shuffle_epi8, _mm512_shuffle_i64x2,
+    _mm512_sra_epi16, _mm512_srai_epi16, _mm512_srli_epi16, _mm512_sub_epi16,
 };
 
 use super::OptflowSums;
 use crate::BitDepth;
-use crate::avx512_v4::{load_i16x32, load_u8x16, load_u8x64, load_u16x8, load_u16x16};
+use crate::avx512_v4::{
+    load_i16x32, load_u8x16, load_u8x64, load_u16x8, load_u16x16, pack_i128x4 as pack4_128,
+};
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
@@ -69,19 +71,6 @@ const NEXT_16: [i16; 32] = perm_shift_16(1);
 const NEXT2_16: [i16; 32] = perm_shift_16(2);
 const PREV_16: [i16; 32] = perm_shift_16(-1);
 const PREV2_16: [i16; 32] = perm_shift_16(-2);
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn reduce_sum_i32x16(v: __m512i) -> i32 {
-    let s256 = _mm256_add_epi32(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64::<1>(v));
-    let s128 = _mm_add_epi32(
-        _mm256_castsi256_si128(s256),
-        _mm256_extracti128_si256::<1>(s256),
-    );
-    let s64 = _mm_add_epi32(s128, _mm_shuffle_epi32::<0x4E>(s128));
-    let s32 = _mm_add_epi32(s64, _mm_shuffle_epi32::<0xB1>(s64));
-    _mm_cvtsi128_si32(s32)
-}
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
@@ -207,14 +196,6 @@ fn load_8x8_u8_zmm(samples: &[u8], stride: usize) -> Option<__m512i> {
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn pack4_128(r0: __m128i, r1: __m128i, r2: __m128i, r3: __m128i) -> __m512i {
-    let z = _mm512_inserti32x4::<1>(_mm512_castsi128_si512(r0), r1);
-    let z = _mm512_inserti32x4::<2>(z, r2);
-    _mm512_inserti32x4::<3>(z, r3)
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn load_8x8_u16_pair_zmm(samples: &[u16], stride: usize) -> Option<(__m512i, __m512i)> {
     if samples.len() < 7 * stride + 8 {
         return None;
@@ -251,7 +232,7 @@ pub(crate) fn optflow_unit_8x8_u16_v4(
         _mm512_abs_epi16(_mm512_sub_epi16(a_top, b_top)),
         _mm512_abs_epi16(_mm512_sub_epi16(a_bot, b_bot)),
     );
-    let sad = reduce_sum_i32x16(_mm512_madd_epi16(diff_sum, _mm512_set1_epi16(1))) as u32;
+    let sad = _mm512_reduce_add_epi32(_mm512_madd_epi16(diff_sum, _mm512_set1_epi16(1))) as u32;
     if (sad >> downshift) < threshold {
         return false;
     }
@@ -262,8 +243,8 @@ pub(crate) fn optflow_unit_8x8_u16_v4(
         let (w_bot, d_bot) = weighted_difference_v4(a_bot, b_bot, dist, downshift);
         let [top_s, bot_s] = sums_8x8_halves_v4(w_top, w_bot, d_top, d_bot);
         for s in 0..5 {
-            unit[s] =
-                reduce_sum_i32x16(_mm512_add_epi32(top_s[s], bot_s[s])) + i32::from(s < 2) * 64;
+            unit[s] = _mm512_reduce_add_epi32(_mm512_add_epi32(top_s[s], bot_s[s]))
+                + i32::from(s < 2) * 64;
         }
     }
     let slot = lane % 8;
@@ -286,7 +267,8 @@ fn tile_8x8_finish_v4(
     if !quarters {
         let mut out = [[0i32; 8]; 5];
         for s in 0..5 {
-            let v = reduce_sum_i32x16(_mm512_add_epi32(top_s[s], bot_s[s])) + i32::from(s < 2) * 64;
+            let v = _mm512_reduce_add_epi32(_mm512_add_epi32(top_s[s], bot_s[s]))
+                + i32::from(s < 2) * 64;
             out[s] = [v; 8];
         }
         return out;
