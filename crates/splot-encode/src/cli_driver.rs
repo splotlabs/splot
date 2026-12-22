@@ -616,8 +616,10 @@ pub fn run(req: &CliEncodeRequest) -> Result<(), String> {
     }
     #[cfg(feature = "search-observer")]
     if let Some(study) = &encoder.study {
+        let mut report = BufWriter::new(io::stderr().lock());
         study
-            .write(&mut io::stderr().lock())
+            .write(&mut report)
+            .and_then(|()| report.flush())
             .map_err(|error| error.to_string())?;
     }
     Ok(())

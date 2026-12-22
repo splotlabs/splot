@@ -583,8 +583,11 @@ impl Study {
         }
         write!(
             out,
-            r#"{{"event":"run","mode":"{:?}","wall_ns":{},"peak_queue":{},"frames":{}"#,
+            r#"{{"event":"run","mode":"{:?}","simd":"{}","wall_ns":{},"peak_queue":{},"frames":{}"#,
             self.scope,
+            crate::resolved_encoder_simd()
+                .1
+                .map_or("none", splot_core::simd::ResolvedBackend::name),
             elapsed,
             self.peak,
             self.sources.len()
