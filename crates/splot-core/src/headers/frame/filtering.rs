@@ -208,7 +208,7 @@ pub(crate) fn parse_deblocking_filter_params_with_reader<O: SyntaxObserver>(
     read_allow_df_sub_pu: bool,
     mfh: Option<&MultiFrameHeaderRecord>,
 ) -> Result<DeblockingFilterParams> {
-    sr.in_struct("deblocking_filter_params", Some("5.18.7.5"), |sr| {
+    sr.in_struct("deblocking_filter_params", Some("5.18.5.2"), |sr| {
         if coded_lossless {
             sr.inferred_bool("allow_df_sub_pu", "CodedLossless", false);
             return Ok(DeblockingFilterParams::new([false; 4], [false; 4], [0; 4]));
@@ -422,14 +422,14 @@ pub(crate) fn parse_cdef_params_with_reader<O: SyntaxObserver>(
             let set = sr.in_loop_item("i", i, |sr| {
                 let (y_pri_strength, y_sec_strength) = read_cdef_strength(
                     sr,
-                    "cdef_y_pri_strength_zero",
+                    "cdef_y_pri_zero",
                     "cdef_y_pri_strength",
                     "cdef_y_sec_strength",
                 )?;
                 let (uv_pri_strength, uv_sec_strength) = if num_planes > 1 {
                     read_cdef_strength(
                         sr,
-                        "cdef_uv_pri_strength_zero",
+                        "cdef_uv_pri_zero",
                         "cdef_uv_pri_strength",
                         "cdef_uv_sec_strength",
                     )?
@@ -461,7 +461,7 @@ fn read_cdef_strength<O: SyntaxObserver>(
     sec_name: &'static str,
 ) -> Result<(u8, u8)> {
     let zero = sr.read_flag(pri_zero)?;
-    let pri = sr.read_bits_u8_or(!zero, pri_name, 4, "pri_strength_zero", 0)?;
+    let pri = sr.read_bits_u8_or(!zero, pri_name, 4, pri_zero, 0)?;
     let sec = sr.read_bits_u8(sec_name, 2)?;
     Ok((pri, if sec == 3 { 4 } else { sec }))
 }
