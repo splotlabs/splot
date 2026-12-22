@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Compact table-driven tests for [`CurrentFrameWorkspace`], [`CurrentFrameRect`],
+//! Compact table-driven tests for [`CurrentFrameWorkspace`],
 //! [`OwnedFrameRect`], and [`CurrentFrameSurface`].
 
 use super::*;
@@ -118,17 +118,13 @@ fn clipped_residuals_surfaces_bands_and_packed_publish() {
     let orig = rc(0, 0, 4, 4);
     let mut owned = OwnedFrameRect::<u8>::new(fi, orig, 7).unwrap();
     for rect in [rc(20, 0, 4, 4), rc(0, 20, 4, 4)] {
-        let e1 = owned.reshape(fi, rect);
-        let e2 = CurrentFrameRect::<u8>::from_bands(fi, rect, [None, None, None]).map(drop);
-        for err in [e1, e2] {
-            assert!(matches!(
-                err,
-                Err(ReconError::WorkspaceRectOutOfBounds {
-                    plane: PlaneId::Y,
-                    ..
-                })
-            ));
-        }
+        assert!(matches!(
+            owned.reshape(fi, rect),
+            Err(ReconError::WorkspaceRectOutOfBounds {
+                plane: PlaneId::Y,
+                ..
+            })
+        ));
         assert_eq!(owned.luma_rect(), orig);
     }
 
@@ -150,6 +146,10 @@ fn clipped_residuals_surfaces_bands_and_packed_publish() {
         surf.rect_rows(py, rc(0, 0, 4, 1)).unwrap().next(),
         Some(&[60u8; 4][..])
     );
+    assert!(matches!(
+        surf.write_rect_with(be, py, rc(8, 8, 4, 4), &[1; 16], 4),
+        Err(ReconError::InvalidBounds { .. })
+    ));
     owned.publish_into(&mut ws).unwrap();
     owned.reshape(fi, rc(8, 8, 8, 8)).unwrap();
     owned.fill(99);
@@ -157,21 +157,15 @@ fn clipped_residuals_surfaces_bands_and_packed_publish() {
     assert_eq!(ws.reconstructed_sample(py, 0, 0).unwrap(), 60);
     assert_eq!(ws.reconstructed_sample(py, 8, 8).unwrap(), 99);
 
-    let (mut yb, mut ub, mut vb) = (vec![0u8; 128], vec![0u8; 32], vec![0u8; 32]);
-    let bands = [
-        Some((&mut yb[..], 16)),
-        Some((&mut ub[..], 8)),
-        Some((&mut vb[..], 8)),
-    ];
-    let mut rt = CurrentFrameRect::from_bands(fi, rc(0, 8, 16, 8), bands).unwrap();
-    let mut surf = CurrentFrameSurface::Rect(&mut rt);
-    surf.write_rect_with(be, py, rc(0, 8, 4, 4), &[33; 16], 4)
+    let mut band = CurrentFrameWorkspace::<u8>::new_band(fi, 7, None).unwrap();
+    let mut surf = CurrentFrameSurface::Frame(&mut band);
+    surf.write_rect_with(be, py, rc(0, 4, 4, 4), &[33; 16], 4)
         .unwrap();
     assert!(matches!(
-        surf.write_rect_with(be, py, orig, &[1; 16], 4),
-        Err(ReconError::InvalidBounds { .. })
+        surf.write_rect_with(be, py, rc(0, 8, 4, 4), &[1; 16], 4),
+        Err(ReconError::WorkspaceRectOutOfBounds { .. })
     ));
-    assert_eq!(yb[0], 33);
+    assert_eq!(band.reconstructed_sample(py, 0, 4).unwrap(), 33);
 
     assert!(
         CurrentFrameWorkspace::<u8>::new_band(fi, 8, None)

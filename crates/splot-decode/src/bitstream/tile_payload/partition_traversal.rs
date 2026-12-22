@@ -39,12 +39,12 @@ pub use state_publication::{DecodedLeafPublication, publish_intra_leaf_state};
 pub(crate) use tree_walk::LeafDecoder;
 use tree_walk::extended_sdp_allowed_for_child;
 pub use tree_walk::{
-    BRU_ACTIVE, BRU_INACTIVE, GeneralIntraPartitionTreeCursor, GeneralIntraPartitionTreeOutput,
-    GeneralIntraTreeWalkError, INTRA_REGION, LeafNeighbours, MIXED_REGION, SdpPartitionState,
-    TileTraversalStorage, decode_block_frontier, decode_block_part, extended_sdp_chroma_call,
-    intra_region_context, is_intra_sdp_shared_root, partition_allowed_input,
-    partition_context_error, partition_context_inputs, should_read_extended_sdp_region_type,
-    updated_chroma_offset, valid_subsize, visit_bridge_partition_leaves,
+    BRU_ACTIVE, BRU_INACTIVE, GeneralIntraPartitionTreeCursor, GeneralIntraTreeWalkError,
+    INTRA_REGION, LeafNeighbours, MIXED_REGION, SdpPartitionState, TileTraversalStorage,
+    decode_block_frontier, decode_block_part, extended_sdp_chroma_call, intra_region_context,
+    is_intra_sdp_shared_root, partition_allowed_input, partition_context_error,
+    partition_context_inputs, should_read_extended_sdp_region_type, updated_chroma_offset,
+    valid_subsize, visit_bridge_partition_leaves,
 };
 #[cfg(test)]
 use tree_walk::{
@@ -88,6 +88,7 @@ error_enums! {
         #[error("partition traversal rejected by resource limit: {0}")] Limit(#[from] DecodeLimitError),
         #[error("partition traversal block-decoded state failed: {0}")] BlockDecoded(#[from] super::block_decoded_state::TileBlockDecodedStateError),
         #[error("partition traversal intra mode facts state failed: {0}")] IntraFactsState(#[from] TileIntraFactsStateError),
+        #[error("partition traversal MI-size state failed: {0}")] MiSizeState(#[from] TileMiSizeStateError),
         #[error("partition traversal size lookup failed: {0}")] Size(#[from] PartitionSizeError),
         #[error("partition traversal allowed-set derivation failed: {0}")] Allowed(#[from] PartitionAllowedError),
         #[error("partition traversal decision failed: {0}")] Decision(#[from] PartitionDecisionError),
@@ -319,7 +320,7 @@ crate_getters! {
     #[cfg(test)] pub(crate) fn checked_scaled_add(coord: &'static str, base: usize, scale: usize, val: usize) -> Res<usize> => checked_add(coord, base, checked_mul(coord, scale, val)?);
 }
 
-fn symbol_decoder_for_work_unit<'p>(
+pub(crate) fn symbol_decoder_for_work_unit<'p>(
     wu: &DecodeTileWorkUnit,
     tile_bytes: &'p [u8],
 ) -> Res<SymbolDecoder<'p>> {

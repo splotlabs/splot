@@ -3,11 +3,8 @@
 
 //! Write-through mutable row access to one current-frame block rectangle.
 
-use super::{
-    CurrentFramePlane, CurrentFramePlaneRect, CurrentFrameRect, CurrentFrameWorkspace, block_rect,
-    chroma_region, ensure_rect_in_storage,
-};
-use crate::error::{bounds_err, oob, ovf};
+use super::{CurrentFramePlane, CurrentFrameWorkspace, block_rect};
+use crate::error::{oob, ovf};
 use crate::{
     BitDepth, DecodedFrameInfo, FramePlaneSamples, IntraRectBlockSize, LentRows, PlaneBuf, PlaneId,
     PlaneMut, PlaneRect, PlaneSize, ReconError, ReconSample, Result,
@@ -103,23 +100,6 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
             (Some(u), Some(v)) => predict(&mut [u, v]).map(Some),
             _ => Ok(None),
         }
-    }
-}
-
-impl<'storage, T: ReconSample> CurrentFrameRect<'storage, T> {
-    crate::pub_getters! {
-        "Builds a rectangle over caller-held full-width plane bands `(samples, stride)`."
-        fn from_bands(info: DecodedFrameInfo, luma_rect: PlaneRect, [y, u, v]: [Option<(&'storage mut [T], usize)>; 3]) -> Result<Self> => {
-            let (luma, chroma) = (info.storage_luma_size(), chroma_region(info, luma_rect)?);
-            let band = |plane, storage_size: PlaneSize, rect: PlaneRect, (samples, stride): (&'storage mut [T], usize)| {
-                ensure_rect_in_storage(plane, storage_size, rect)?;
-                let fits = rect.x() == 0 && rect.width() == storage_size.width() && stride >= rect.width() && rect.height().checked_mul(stride) == Some(samples.len());
-                fits.then_some(CurrentFramePlaneRect { plane, storage_size, rect, stride, samples }).ok_or(bounds_err("current-frame rectangle surface is not a full-width band"))
-            };
-            let y = band(PlaneId::Y, luma, luma_rect, y.ok_or_else(|| oob(PlaneId::Y, luma, luma_rect))?)?;
-            let (u, v) = match (chroma, u, v) { (None, None, None) => (None, None), (Some((sz, rc)), Some(u), Some(v)) => (Some(band(PlaneId::U, sz, rc, u)?), Some(band(PlaneId::V, sz, rc, v)?)), _ => return Err(oob(PlaneId::U, luma, luma_rect)) };
-            Ok(Self { info, y, u, v })
-        };
     }
 }
 

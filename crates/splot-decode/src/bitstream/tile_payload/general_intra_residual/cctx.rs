@@ -73,7 +73,7 @@ pub fn reconstruct_cctx_pair_with<T: ReconSample>(
 
 pub(crate) fn add_cctx_pair_residual_in_place_with<T: ReconSample>(
     backend: SimdBackend,
-    surface: &mut CurrentFrameSurface<'_, '_, T>,
+    surface: &mut CurrentFrameSurface<'_, T>,
     sc: &mut super::ResidualScratch,
     quantizer: &mut super::QuantizerContext,
     blocks: [CoeffBlock<'_>; 2],

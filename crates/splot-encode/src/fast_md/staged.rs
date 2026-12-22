@@ -18,6 +18,7 @@ use crate::encoder_syntax::{
 };
 use crate::intra_frame::SourceResidualCoder;
 use crate::kernels::{BlockDims, kernels};
+use crate::mode_decision::codable;
 use crate::motion_search::MotionSearch;
 use crate::preset::FrameKind;
 use crate::rd::coeff_rate::RateSink;
@@ -109,8 +110,8 @@ impl Slots {
         pred: InterPrediction,
         satd: u64,
         fallback_bits: u32,
-    ) -> (u64, u64) {
-        let bits = price_inter_bits(syntax, leaf, pred, fallback_bits);
+    ) -> crate::tile_writer::Result<(u64, u64)> {
+        let bits = price_inter_bits(syntax, leaf, pred, fallback_bits)?;
         let rate_cost = motion.bits_cost(bits);
         let raw_cost = satd.saturating_add(rate_cost);
         let cost = satd.saturating_add(rate_scale * rate_cost);
@@ -123,7 +124,7 @@ impl Slots {
             Some(sec) => Self::update_pair(slot, sec, cand),
             None => Self::update(slot, cand),
         }
-        (raw_cost, cost)
+        Ok((raw_cost, cost))
     }
 
     #[inline(never)]
@@ -133,7 +134,7 @@ impl Slots {
         leaf: &LeafBlock,
         intra_margin_pct: u64,
         (area, max_keep): (u64, usize),
-    ) -> ([LeafChoice; 4], usize) {
+    ) -> crate::tile_writer::Result<([LeafChoice; 4], usize)> {
         let mut primary = [None; 4];
         let mut primary_len = 0usize;
         for cand in [self.best_mvp, self.best_new, self.best_comp]
@@ -192,7 +193,7 @@ impl Slots {
             }
             let mut choice = cand.choice;
             if let Some(pred) = choice.inter {
-                let Ok(snapped) = snap_prediction(syntax, leaf, pred) else {
+                let Some(snapped) = codable(snap_prediction(syntax, leaf, pred))? else {
                     continue;
                 };
                 choice.inter = Some(snapped);
@@ -206,7 +207,7 @@ impl Slots {
             out[0] = LeafChoice::DC;
             kept = 1;
         }
-        (out, kept)
+        Ok((out, kept))
     }
 }
 
@@ -245,13 +246,13 @@ fn price_inter_bits(
     leaf: &LeafBlock,
     pred: InterPrediction,
     fallback_bits: u32,
-) -> Bits {
+) -> crate::tile_writer::Result<Bits> {
     let mut sink = RateSink::adapting();
-    if syntax.price_inter_modes(leaf, pred, &mut sink).is_ok() {
-        sink.bits
-    } else {
-        Bits::whole(fallback_bits)
-    }
+    let priced = syntax.price_inter_modes(leaf, pred, &mut sink);
+    Ok(match codable(priced.map_err(Into::into))? {
+        Some(()) => sink.bits,
+        None => Bits::whole(fallback_bits),
+    })
 }
 
 #[inline(never)]
@@ -261,7 +262,7 @@ fn luma_pred_satd(
     leaf: &LeafBlock,
     pred: InterPrediction,
 ) -> crate::tile_writer::Result<Option<u64>> {
-    let Ok(blocks) = syntax.luma_prediction(leaf, pred) else {
+    let Some(blocks) = codable(syntax.luma_prediction(leaf, pred).map_err(Into::into))? else {
         return Ok(None);
     };
     let mut satd = 0u64;
@@ -312,7 +313,7 @@ fn inter_shortlist(
         let skip_cap = syntax.drl_count().min(if estimate_res { 2 } else { 3 });
         for drl in 0..skip_cap {
             let pred = InterPrediction::SkipMode { drl };
-            let Ok(mvs) = syntax.inter_mvs(leaf, pred) else {
+            let Some(mvs) = codable(syntax.inter_mvs(leaf, pred).map_err(Into::into))? else {
                 continue;
             };
             let satd = motion.prediction_satd(
@@ -328,18 +329,13 @@ fn inter_shortlist(
                 pred,
                 satd,
                 2 + drl as u32,
-            );
+            )?;
             if satd == 0 {
                 return Ok(single_list(LeafChoice::inter(pred)));
             }
         }
     }
 
-    let tip_ref = if inputs.preset.tip > 0 && syntax.tip_allowed(leaf)? {
-        Some(ref_count)
-    } else {
-        None
-    };
     let max_refs = ref_count.min(3);
     let mut all_mvs_buf = Vec::with_capacity(max_refs);
     for rf in 0..max_refs {
@@ -413,7 +409,7 @@ fn inter_shortlist(
                 pred,
                 satd,
                 3 + drl as u32 + rf as u32,
-            );
+            )?;
             best_single_satd = best_single_satd.min(satd);
             if best_single.is_none_or(|(.., bc)| cost < bc) {
                 best_single = Some((rf, modes, raw_cost, cost));
@@ -434,7 +430,7 @@ fn inter_shortlist(
                 pred,
                 satd,
                 4 + rf as u32,
-            );
+            )?;
             best_single_satd = best_single_satd.min(satd);
             if best_single.is_none_or(|(.., bc)| cost < bc) {
                 best_single = Some((rf, modes, raw_cost, cost));
@@ -472,9 +468,8 @@ fn inter_shortlist(
             let snapped = snap_mv(found, base, mv_step);
             let modes = single_inter_modes(rf, InterMode::New, drl, snapped);
             let mut sink = RateSink::adapting();
-            if syntax
-                .price_single_modes(leaf, (modes, base), &mut sink)
-                .is_ok()
+            let priced = syntax.price_single_modes(leaf, (modes, base), &mut sink);
+            if codable(priced.map_err(Into::into))?.is_some()
                 && best_new_bits.is_none_or(|(b, ..)| sink.bits < b)
             {
                 best_new_bits = Some((sink.bits, drl, snapped));
@@ -484,7 +479,7 @@ fn inter_shortlist(
             let modes = single_inter_modes(rf, InterMode::New, drl, snapped);
             let pred = InterPrediction::Single(modes);
             let satd = eval_single_satd(syntax, rf, snapped)?;
-            let bits = price_inter_bits(syntax, leaf, pred, 5 + rf as u32);
+            let bits = price_inter_bits(syntax, leaf, pred, 5 + rf as u32)?;
             let raw_cost = satd.saturating_add(motion.bits_cost(bits));
             let cost = satd.saturating_add(rate_scale * motion.bits_cost(bits));
             best_single_satd = best_single_satd.min(satd);
@@ -510,36 +505,22 @@ fn inter_shortlist(
         }
     }
 
-    if let Some(tip_rf) = tip_ref
-        && let Ok(tip_mvs) = syntax.single_mvs(leaf, tip_rf)
-    {
-        for (drl, &mv) in tip_mvs.near.iter().take(drl_cap.min(2)).enumerate() {
-            let modes = single_inter_modes(tip_rf, InterMode::Near, drl, MotionVector::default());
+    if inputs.preset.tip > 0 && syntax.tip_allowed(leaf)? {
+        let tip = syntax.single_mvs(leaf, ref_count)?;
+        for drl in 0..tip.near.len().min(drl_cap).min(2) {
+            let modes =
+                single_inter_modes(ref_count, InterMode::Near, drl, MotionVector::default());
             let pred = InterPrediction::Single(modes);
-            if let Ok(satd) = motion.prediction_satd(syntax, &[(tip_rf, mv)], eval_filter, rect) {
+            if let Some(satd) = luma_pred_satd(syntax, coder, leaf, pred)? {
                 Slots::push_inter(
                     &mut slots.best_mvp,
-                    None,
+                    Some(&mut slots.second_mvp),
                     (syntax, motion, leaf, rate_scale),
                     pred,
                     satd,
                     4 + drl as u32,
-                );
+                )?;
             }
-        }
-        let gmodes = single_inter_modes(tip_rf, InterMode::Global, 0, MotionVector::default());
-        let gpred = InterPrediction::Single(gmodes);
-        if let Ok(satd) =
-            motion.prediction_satd(syntax, &[(tip_rf, tip_mvs.global)], eval_filter, rect)
-        {
-            Slots::push_inter(
-                &mut slots.best_mvp,
-                None,
-                (syntax, motion, leaf, rate_scale),
-                gpred,
-                satd,
-                4,
-            );
         }
     }
 
@@ -552,8 +533,8 @@ fn inter_shortlist(
                 .get(rf)
                 .and_then(|x| *x)
                 .map_or(modes.mv, |(m, _)| m);
-            if let Ok(warps) = crate::warp::search(syntax, motion, leaf, (rf, warp_mv, raw_cost), 1)
-                && let Some(&(_, wpred)) = warps.first()
+            let warps = crate::warp::search(syntax, motion, leaf, (rf, warp_mv, raw_cost), 1)?;
+            if let Some(&(_, wpred)) = warps.first()
                 && let Some(satd) = luma_pred_satd(syntax, coder, leaf, wpred)?
             {
                 Slots::push_inter(
@@ -563,10 +544,12 @@ fn inter_shortlist(
                     wpred,
                     satd,
                     6,
-                );
+                )?;
             }
         }
-        if inputs.preset.bawp && syntax.bawp_reads(leaf, modes).unwrap_or(false) {
+        if inputs.preset.bawp
+            && codable(syntax.bawp_reads(leaf, modes).map_err(Into::into))?.unwrap_or(false)
+        {
             let scales: &[Option<bool>] = if fast_me == 0 {
                 &[None, Some(true), Some(false)]
             } else {
@@ -580,7 +563,8 @@ fn inter_shortlist(
                     }),
                     ..modes
                 };
-                if !syntax.bawp_fits(leaf, cand_modes).unwrap_or(false) {
+                let fits = syntax.bawp_fits(leaf, cand_modes);
+                if !codable(fits.map_err(Into::into))?.unwrap_or(false) {
                     continue;
                 }
                 let pred = InterPrediction::Single(cand_modes);
@@ -592,7 +576,7 @@ fn inter_shortlist(
                         pred,
                         satd,
                         6,
-                    );
+                    )?;
                 }
             }
         }
@@ -659,28 +643,26 @@ fn inter_shortlist(
                     pred,
                     satd,
                     6,
-                );
+                )?;
                 Ok(())
             };
 
-            if let Ok(nn) = syntax.near_near_mvs(leaf, (r0, r1)) {
-                let mut tested = 0usize;
-                let max_drl_sum = if estimate_res { 1 } else { 2 };
-                for (drl, mvs) in nn {
-                    if drl[0] >= 2 || drl[1] >= 2 || drl[0] + drl[1] > max_drl_sum {
-                        continue;
-                    }
-                    if tested >= 4 {
-                        break;
-                    }
-                    let s0 = motion.mv_sad(syntax, r0, rect, mvs[0])?;
-                    let s1 = motion.mv_sad(syntax, r1, rect, mvs[1])?;
-                    if s0.min(s1) > ref_sad_cap {
-                        continue;
-                    }
-                    tested += 1;
-                    score_comp(syntax, &mut slots, CompoundModes { drl, ..base_comp }, mvs)?;
+            let mut tested = 0usize;
+            let max_drl_sum = if estimate_res { 1 } else { 2 };
+            for (drl, mvs) in syntax.near_near_mvs(leaf, (r0, r1))? {
+                if drl[0] >= 2 || drl[1] >= 2 || drl[0] + drl[1] > max_drl_sum {
+                    continue;
                 }
+                if tested >= 4 {
+                    break;
+                }
+                let s0 = motion.mv_sad(syntax, r0, rect, mvs[0])?;
+                let s1 = motion.mv_sad(syntax, r1, rect, mvs[1])?;
+                if s0.min(s1) > ref_sad_cap {
+                    continue;
+                }
+                tested += 1;
+                score_comp(syntax, &mut slots, CompoundModes { drl, ..base_comp }, mvs)?;
             }
 
             if r0 == 0 && r1 == 1 {
@@ -688,7 +670,8 @@ fn inter_shortlist(
                     mode: CompoundMode::GlobalGlobal,
                     ..base_comp
                 };
-                if let Ok(mvs) = syntax.inter_mvs(leaf, InterPrediction::Compound(gg)) {
+                let mvs = syntax.inter_mvs(leaf, InterPrediction::Compound(gg));
+                if let Some(mvs) = codable(mvs.map_err(Into::into))? {
                     score_comp(syntax, &mut slots, gg, mvs)?;
                 }
             }
@@ -723,7 +706,8 @@ fn inter_shortlist(
                         mvs,
                         ..base_comp
                     };
-                    if let Ok(resolved) = syntax.inter_mvs(leaf, InterPrediction::Compound(c)) {
+                    let mvs = syntax.inter_mvs(leaf, InterPrediction::Compound(c));
+                    if let Some(resolved) = codable(mvs.map_err(Into::into))? {
                         score_comp(syntax, &mut slots, c, resolved)?;
                     }
                 }
@@ -754,12 +738,16 @@ fn inter_shortlist(
                         pred,
                         satd,
                         7,
-                    );
+                    )?;
                 }
                 Ok(())
             };
             if (inputs.preset.opfl || inputs.preset.refinemv)
-                && let Ok((reads_opfl, reads_rmv, _)) = syntax.compound_refinements(leaf, best_comp)
+                && let Some((reads_opfl, reads_rmv, _)) = codable(
+                    syntax
+                        .compound_refinements(leaf, best_comp)
+                        .map_err(Into::into),
+                )?
             {
                 for (ok, cand) in [
                     (
@@ -795,7 +783,7 @@ fn inter_shortlist(
                     fast_me == 0
                         && inputs.preset.compound_types >= 2
                         && best_comp_satd > area.saturating_mul(2),
-                )
+                )?
             {
                 try_comp(
                     syntax,
@@ -869,7 +857,7 @@ fn inter_shortlist(
                     angle_delta: delta,
                     ..base_mode
                 };
-                if let Ok(s) = intra_luma_satd(syntax, coder, leaf, cand, samples)
+                if let Some(s) = codable(intra_luma_satd(syntax, coder, leaf, cand, samples))?
                     && s < intra_satd
                 {
                     intra_satd = s;
@@ -919,7 +907,7 @@ fn inter_shortlist(
         4
     };
     let intra_margin_pct = 24 + u64::from(inputs.preset.intra_gate.at(inputs.context).min(16));
-    Ok(slots.build_shortlist(syntax, leaf, intra_margin_pct, (area, max_keep)))
+    slots.build_shortlist(syntax, leaf, intra_margin_pct, (area, max_keep))
 }
 
 #[inline(never)]
@@ -931,15 +919,19 @@ fn eval_compound_blend(
     rect: (usize, usize, usize, usize),
     best_comp: CompoundModes,
     try_wedge: bool,
-) -> Option<CompoundType> {
+) -> crate::tile_writer::Result<Option<CompoundType>> {
     let (_, _, w, h) = rect;
-    let types = syntax.compound_types(leaf, best_comp).ok()?;
+    let types = syntax.compound_types(leaf, best_comp);
+    let Some(types) = codable(types.map_err(Into::into))? else {
+        return Ok(None);
+    };
     if !(types.masked || types.wedge || types.cwp.iter().flatten().nth(1).is_some()) {
-        return None;
+        return Ok(None);
     }
-    let mvs = syntax
-        .inter_mvs(leaf, InterPrediction::Compound(best_comp))
-        .ok()?;
+    let mvs = syntax.inter_mvs(leaf, InterPrediction::Compound(best_comp));
+    let Some(mvs) = codable(mvs.map_err(Into::into))? else {
+        return Ok(None);
+    };
     let lists = [(best_comp.refs.0, mvs[0]), (best_comp.refs.1, mvs[1])];
     COMPOUND_SCRATCH.with_borrow_mut(|scratch| {
         let CompoundScratch {
@@ -950,9 +942,7 @@ fn eval_compound_blend(
             ee,
             mask,
         } = scratch;
-        motion
-            .compound_inputs(syntax, (lists, best_comp.filter), rect, [src, p0, p1])
-            .ok()?;
+        motion.compound_inputs(syntax, (lists, best_comp.filter), rect, [src, p0, p1])?;
         de.resize(src.len(), 0);
         ee.resize(src.len(), 0);
         let [dd, sde, see] =
@@ -979,11 +969,8 @@ fn eval_compound_blend(
             && (8..=64).contains(&h)
         {
             for index in 0..WEDGE_TYPES {
-                let Ok(rows) = splot_recon::wedge_mask_rows(w, h, index, false) else {
-                    continue;
-                };
                 mask.clear();
-                mask.extend(rows.flatten());
+                mask.extend(splot_recon::wedge_mask_rows(w, h, index, false)?.flatten());
                 if mask.len() == src.len() {
                     let moments = kernels().mask_moments(mask, &de[..src.len()], &ee[..src.len()]);
                     keep_blend(
@@ -1018,6 +1005,6 @@ fn eval_compound_blend(
                 CompoundType::DiffWeighted { inverse: true },
             );
         }
-        best_blend.map(|(_, b)| b)
+        Ok(best_blend.map(|(_, b)| b))
     })
 }
