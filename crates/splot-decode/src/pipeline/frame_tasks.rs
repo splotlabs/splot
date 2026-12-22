@@ -649,10 +649,11 @@ impl<T: SplitSample> TipFrame<T> {
             w.stages.project(be, idx, &w.core, &w.reference)
         };
         fn finish_frame(&self, be: SimdBackend) -> Result<()> => {
-            let (w, finish) = (self.work()?, take_opt(&self.finish)?);
+            let w = self.work()?;
             w.stages.check_complete()?;
             if let Some(m) = self.motion.lock().take() { m.fail(); }
-            finish.freeze_written(|ws| inter::deblock_tip_output(be, ws, &w.sequence, &w.core))
+            take_opt(&self.finish)?.freeze_written(|ws| inter::deblock_tip_output(be, ws, &w.sequence, &w.core));
+            Ok(())
         };
         fn claim_band(&self) -> Option<Claim> => {
             let w = self.work.get()?;

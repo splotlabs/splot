@@ -304,13 +304,11 @@ impl InflightRing {
 impl<T: ReconSample + Send + 'static> PendingFinish<T> {
     def_fns! {
         pub(crate) fn progress_handle(&self) -> Arc<FrameProgress<T>> => self.writer.progress_handle();
-        pub(crate) fn freeze_written(self, pass: impl FnOnce(&mut CurrentFrameWorkspace<T>) -> Result<()>) -> Result<()> => {
-            let Self { writer, report } = self;
+        pub(crate) fn freeze_written(self, pass: impl FnOnce(&mut CurrentFrameWorkspace<T>) -> Result<()>) => {
+            let Self { writer, mut report } = self;
             let progress = writer.progress_handle();
-            progress.with_unpublished_workspace(pass)??;
-            progress.freeze_workspace(writer)?;
-            drop(report);
-            Ok(())
+            let out = progress.with_unpublished_workspace(pass).flatten().and_then(|()| progress.freeze_workspace(writer));
+            if let Err(err) = out { report.outcome.error = Some(Box::new(move |_| err)); }
         };
         pub(crate) fn run_owned_finish(self, flt: crate::filters::wienerns_lr::recon::OwnedFilterFinish<T>) -> crate::filters::wienerns_lr::recon::OwnedFilterShell<T> => {
             let Self { writer, mut report } = self;
