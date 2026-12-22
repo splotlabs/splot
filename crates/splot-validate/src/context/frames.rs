@@ -231,7 +231,14 @@ fn frame_core_checks(
             );
             return (None, 0);
         }
-        Err(_) => return (None, 0),
+        Err(Error::Unimplemented { .. } | Error::UnexpectedEof { .. }) => return (None, 0),
+        Err(e) => {
+            rep.push(
+                syntax_error_diagnostic(e)
+                    .unwrap_or_else(|| payload_parse_error_diagnostic(e, "5.18.2")),
+            );
+            return (None, 0);
+        }
     };
     check_err!(c.status.is_truncated_in_modeled_region() => rep, off, "frame-header/truncated-frame-header", "6.2.1"; "the OBU payload ends inside the frame header before mandatory frame_header_info() syntax (§5.18.2) could be read (parse stopped: {}); the §6.2.1 OBU payload must contain every mandatory frame-header syntax element", c.status.label());
     if let Some(msg) = c

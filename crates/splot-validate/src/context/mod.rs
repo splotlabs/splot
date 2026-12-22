@@ -47,6 +47,7 @@ use splot_parser::{
 };
 
 use crate::celu::{CeluFrame, CeluRole, CodedExtendedLayerTracker};
+use crate::checks::{payload_parse_error_diagnostic, syntax_error_diagnostic};
 use crate::diagnostic::{
     Diagnostic, ValidationReport, check_bit, check_err, check_warn, diag_err, emit_bit, emit_err,
     emit_warn, match_err,

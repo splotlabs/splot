@@ -3561,7 +3561,7 @@ commands = [
     "cargo test -p splot-validate",
 ]
 fixtures = ["tests/fixtures/frame-header-core.av2"]
-diagnostics = ["frame-header/qm-plane-count-mismatch", "frame-header/qm-level-unavailable", "frame-header/qm-mlayer-dependency-missing", "frame-header/qm-tlayer-dependency-missing"]
+diagnostics = ["frame-header/qm-plane-count-mismatch", "frame-header/qm-level-unavailable", "frame-header/qm-mlayer-dependency-missing", "frame-header/qm-tlayer-dependency-missing", "frame-header/qm-index-out-of-range"]
 
 [[feature]]
 id = "AV2-5.18.7-SEGMENTATION-TILING"
