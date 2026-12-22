@@ -65,20 +65,22 @@ def decode_source(splot, samples, work, sample):
     return (source.stat().st_size - header) // frames - len("FRAME\n")
 
 
-def check_case(splot, avmdec, source, frame_bytes, work, frames, flags):
-    stream, ours, avm = work / "stream", work / "splot.yuv", work / "avm.yuv"
-    start = time.monotonic()
-    run(splot, "encode", source, "-o", stream, "--limit", frames, "--threads", 1, "--frame-hash", "frame",
-        *flags.split())
-    encoded = time.monotonic() - start
-    run(splot, "validate", "--strict", stream)
-    run(avmdec, "--verify=fatal", "--rawvideo", "-o", avm, stream)
-    run(splot, "decode", "--threads", 1, "--output-format", "raw", "-o", ours, stream)
-    if avm.stat().st_size != frames * frame_bytes:
-        raise RuntimeError(f"AVM wrote {avm.stat().st_size} bytes, expected {frames} frames of {frame_bytes}")
-    if not filecmp.cmp(avm, ours, shallow=False):
-        raise RuntimeError("the output of `splot decode` differs from AVM")
-    return f"{stream.stat().st_size} bytes, encode {encoded:.1f} s, total {time.monotonic() - start:.1f} s"
+def check_case(splot, avmdec, work, sizes, sample, frames, flags):
+    with tempfile.TemporaryDirectory(dir=work) as case:
+        stream, ours, avm = (pathlib.Path(case, name) for name in ("stream", "splot.yuv", "avm.yuv"))
+        start = time.monotonic()
+        run(splot, "encode", work / f"{sample}.y4m", "-o", stream, "--limit", frames, "--threads", 1,
+            "--frame-hash", "frame", *flags.split())
+        encoded = time.monotonic() - start
+        run(splot, "validate", "--strict", stream)
+        run(avmdec, "--verify=fatal", "--rawvideo", "-o", avm, stream)
+        run(splot, "decode", "--threads", 1, "--output-format", "raw", "-o", ours, stream)
+        size, expected = avm.stat().st_size, frames * sizes[sample]
+        if size != expected:
+            raise RuntimeError(f"AVM wrote {size} bytes, expected {expected} for {frames} frames")
+        if not filecmp.cmp(avm, ours, shallow=False):
+            raise RuntimeError("the output of `splot decode` differs from AVM")
+        return f"{stream.stat().st_size} bytes, encode {encoded:.1f} s, total {time.monotonic() - start:.1f} s"
 
 
 def main():
@@ -98,13 +100,7 @@ def main():
             concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
         work = pathlib.Path(temp)
         sizes = dict(zip(names, pool.map(lambda name: decode_source(splot, args.samples, work, name), names)))
-
-        def check(sample, frames, flags):
-            with tempfile.TemporaryDirectory(dir=work) as case:
-                return check_case(splot, avmdec, work / f"{sample}.y4m", sizes[sample], pathlib.Path(case),
-                                  frames, flags)
-
-        jobs = {pool.submit(check, *case): case for case in CASES}
+        jobs = {pool.submit(check_case, splot, avmdec, work, sizes, *case): case for case in CASES}
         for job in concurrent.futures.as_completed(jobs):
             sample, frames, flags = jobs[job]
             try:
