@@ -51,12 +51,12 @@ pub(super) fn parse_show_existing_frame<O: SyntaxObserver>(
             sr,
             core,
             seq,
-            inter.order_hint_bits,
+            ("sef_order_hint", inter.order_hint_bits),
             reference_state,
             layer_ids,
         )?;
     } else if let Ok(i) = usize::try_from(idx) {
-        sr.absent("order_hint_lsb", "derive_sef_order_hint");
+        sr.absent("sef_order_hint", "derive_sef_order_hint");
         core.order_hint = reference_state
             .and_then(|s| s.slot_facts_or_default(i))
             .map(|f| f.order_hint);
