@@ -33,12 +33,13 @@ pub(super) fn gather_pair_bytes_with<S: SimdToken, R: LaneBounds<S>>(
     let mut min = [[u8x16::splat(simd, u8::MAX); 2]; 2];
     let mut max = [[u8x16::splat(simd, 0); 2]; 2];
     for row in 0..PAIR_ROWS {
-        let rows = [u_rows, v_rows].map(|rows| rows.get(row * stride..)?.get(..PAIR_SPAN));
-        let [Some(u_row), Some(v_row)] = rows else {
-            return None;
-        };
+        let u_row = u_rows.get(row * stride..)?.first_chunk::<PAIR_SPAN>()?;
+        let v_row = v_rows.get(row * stride..)?.first_chunk::<PAIR_SPAN>()?;
         for (half, start) in [0, PAIR_SPAN - 16].into_iter().enumerate() {
-            let planes = [u_row, v_row].map(|row| u8x16::from_slice(simd, &row[start..start + 16]));
+            let planes = [
+                u8x16::from_slice(simd, &u_row[start..start + 16]),
+                u8x16::from_slice(simd, &v_row[start..start + 16]),
+            ];
             for plane in 0..2 {
                 min[plane][half] = min[plane][half].min(planes[plane]);
                 max[plane][half] = max[plane][half].max(planes[plane]);
