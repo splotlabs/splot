@@ -129,6 +129,7 @@ struct Counting {
     recons: Arc<Mutex<BTreeMap<u64, Vec<u8>>>>,
     global_frames: Arc<Mutex<(usize, usize, usize)>>,
     tip_outputs: Arc<Mutex<std::collections::BTreeSet<u64>>>,
+    warp_frames: Arc<Mutex<Vec<(bool, usize)>>>,
 }
 
 impl FrameCoder for Counting {
@@ -140,6 +141,10 @@ impl FrameCoder for Counting {
                 .lock()
                 .unwrap()
                 .insert(plan.display_index, recon);
+            if let Some(used) = frame.warp {
+                let mut frames = self.warp_frames.lock().unwrap();
+                frames.push((used.enabled, used.leaves.0));
+            }
             if frame.tip_output.is_some() {
                 self.tip_outputs.lock().unwrap().insert(plan.display_index);
             }
@@ -219,6 +224,8 @@ struct EstimatedStream {
     recons: BTreeMap<u64, Vec<u8>>,
     counts: (usize, usize, usize),
     tip_outputs: std::collections::BTreeSet<u64>,
+    /// Whether each inter frame codes warp, and its warp leaves.
+    warp_frames: Vec<(bool, usize)>,
 }
 
 /// [`estimated_stream`] with extra `preset_overrides` appended.
@@ -228,18 +235,26 @@ fn estimated_stream_with(
     threads: usize,
     extra: &[(&str, &str)],
 ) -> (Vec<u8>, Vec<u8>, (usize, usize, usize)) {
-    let stream = estimated_stream_frames(case, global_motion, threads, extra);
+    let stream = estimated_stream_frames(
+        case,
+        global_motion,
+        threads,
+        extra,
+        super::warp::zooming_frame,
+    );
     let expected = stream.recons.into_values().flatten().collect();
     (stream.units, expected, stream.counts)
 }
 
-/// [`estimated_stream_with`] keeping each displayed frame's reconstruction by
-/// display index and the display indices coded as `TIP_FRAME_AS_OUTPUT`.
+/// [`estimated_stream_with`] of the frames of `source`, keeping each displayed
+/// frame's reconstruction by display index and the display indices coded as
+/// `TIP_FRAME_AS_OUTPUT`.
 fn estimated_stream_frames(
     (width, height, preset, qp): (u32, u32, u8, u16),
     (level, predict): (u8, bool),
     threads: usize,
     extra: &[(&str, &str)],
+    source: fn(&Config, u32) -> SourceFrame,
 ) -> EstimatedStream {
     let mut config = config(width, height, BitDepth::Eight, preset, qp);
     config.preset_overrides.extend([
@@ -252,12 +267,14 @@ fn estimated_stream_frames(
         .extend(extra.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())));
     config.threads = splot_parallel::ThreadCount::from(threads);
     let (recons, global_frames, tip_outputs) = (Arc::default(), Arc::default(), Arc::default());
+    let warp_frames = Arc::default();
     let coder = Counting {
         coder: IntraFrameCoder::new(&config).unwrap(),
         bit_depth: config.bit_depth,
         recons: Arc::clone(&recons),
         global_frames: Arc::clone(&global_frames),
         tip_outputs: Arc::clone(&tip_outputs),
+        warp_frames: Arc::clone(&warp_frames),
     };
     let mut encoder = Encoder::with_coder(config.clone(), Box::new(coder)).unwrap();
     let mut units = Vec::new();
@@ -265,9 +282,7 @@ fn estimated_stream_frames(
         if index == 8 {
             encoder.flush().unwrap();
         } else {
-            encoder
-                .send_frame(super::warp::zooming_frame(&config, index))
-                .unwrap();
+            encoder.send_frame(source(&config, index)).unwrap();
         }
         while let Some(packet) = encoder.receive_packet().unwrap() {
             units.extend(packet.data);
@@ -276,11 +291,30 @@ fn estimated_stream_frames(
     let recons = recons.lock().unwrap().clone();
     let counts = *global_frames.lock().unwrap();
     let tip_outputs = tip_outputs.lock().unwrap().clone();
+    let warp_frames = warp_frames.lock().unwrap().clone();
     EstimatedStream {
         units,
         recons,
         counts,
         tip_outputs,
+        warp_frames,
+    }
+}
+
+/// `warp = 1` with `global_motion = 1` codes warp in no frame of a pan, and
+/// codes warp leaves in frames that zoom and turn.
+#[test]
+fn warp_is_coded_only_where_the_content_turns() {
+    for warps in [false, true] {
+        let source = [parallax_pan_frame, super::warp::zooming_frame][usize::from(warps)];
+        let case = (160, 96, 6, 120);
+        let stream = estimated_stream_frames(case, (1, false), 1, &[("warp", "1")], source);
+        let frames = &stream.warp_frames;
+        assert!(!frames.is_empty(), "{warps}: no inter frame");
+        assert_eq!(frames.iter().any(|&(on, _)| on), warps, "{frames:?}");
+        assert_eq!(frames.iter().any(|&(_, n)| n > 0), warps, "{frames:?}");
+        let expected: Vec<u8> = stream.recons.into_values().flatten().collect();
+        assert_same_samples(&decode(&stream.units), &expected, &format!("{warps}"));
     }
 }
 
@@ -372,8 +406,8 @@ fn global_motion_predict_changes_only_the_parameter_bits() {
 #[test]
 fn global_motion_predict_can_keep_normal_frame_over_tip_output() {
     let case = (160, 96, 6, 120);
-    let plain = estimated_stream_frames(case, (2, false), 1, &[]);
-    let predict = estimated_stream_frames(case, (2, true), 1, &[]);
+    let plain = estimated_stream_frames(case, (2, false), 1, &[], super::warp::zooming_frame);
+    let predict = estimated_stream_frames(case, (2, true), 1, &[], super::warp::zooming_frame);
     assert_eq!(plain.counts, (6, 16, 0));
     assert_eq!(predict.counts, (7, 20, 6));
     let switched: Vec<u64> = plain
@@ -466,7 +500,7 @@ fn avm_decodes_estimated_global_motion_like_splot() {
 
 /// Textured frame panning horizontally with vertical foreground strips moving
 /// faster than the background so no single global warp yields a profitable gain.
-fn parallax_pan_frame(config: &Config, index: u64) -> SourceFrame {
+fn parallax_pan_frame(config: &Config, index: u32) -> SourceFrame {
     let (w, h) = (config.width as usize, config.height as usize);
     let sample = |x: f64, y: f64| -> u16 {
         let wave = |t: f64, p: f64| (t.rem_euclid(p) - p / 2.0).abs();
@@ -475,18 +509,14 @@ fn parallax_pan_frame(config: &Config, index: u64) -> SourceFrame {
     let mut y_plane = vec![0u16; w * h];
     for y in 0..h {
         for x in 0..w {
-            let shift = if (x / 32) % 2 == 1 {
-                index as f64 * 4.0
-            } else {
-                index as f64 * 1.5
-            };
+            let shift = f64::from(index) * if (x / 32) % 2 == 1 { 4.0 } else { 1.5 };
             y_plane[y * w + x] = sample(x as f64 + shift, y as f64);
         }
     }
     let uv_len = (w / 2) * (h / 2);
     SourceFrame::new(
         config,
-        index,
+        u64::from(index),
         [y_plane, vec![128; uv_len], vec![128; uv_len]],
     )
     .unwrap()
@@ -499,37 +529,11 @@ fn parallax_pan_frame(config: &Config, index: u64) -> SourceFrame {
 #[test]
 fn quarter_sample_estimator_rejects_unprofitable_pan_stream() {
     let encode_pan = |level: u8, threads: usize| {
-        let mut cfg = config(160, 96, BitDepth::Eight, 6, 120);
-        cfg.preset_overrides.extend([
-            ("global_motion".to_owned(), level.to_string()),
-            ("global_motion_predict".to_owned(), (level > 0).to_string()),
-            ("short_refresh".to_owned(), "false".to_owned()),
-            ("tip_output".to_owned(), "0".to_owned()),
-        ]);
-        cfg.threads = splot_parallel::ThreadCount::from(threads);
-        let (recons, global_frames, tip_outputs) = (Arc::default(), Arc::default(), Arc::default());
-        let coder = Counting {
-            coder: IntraFrameCoder::new(&cfg).unwrap(),
-            bit_depth: cfg.bit_depth,
-            recons: Arc::clone(&recons),
-            global_frames: Arc::clone(&global_frames),
-            tip_outputs: Arc::clone(&tip_outputs),
-        };
-        let mut encoder = Encoder::with_coder(cfg.clone(), Box::new(coder)).unwrap();
-        let mut units = Vec::new();
-        for index in 0..=10 {
-            if index == 10 {
-                encoder.flush().unwrap();
-            } else {
-                encoder.send_frame(parallax_pan_frame(&cfg, index)).unwrap();
-            }
-            while let Some(packet) = encoder.receive_packet().unwrap() {
-                units.extend(packet.data);
-            }
-        }
-        let expected: Vec<u8> = recons.lock().unwrap().values().flatten().copied().collect();
-        let counts = *global_frames.lock().unwrap();
-        (units, expected, counts)
+        let (case, tip) = ((160, 96, 6, 120), [("tip_output", "0")]);
+        let stream =
+            estimated_stream_frames(case, (level, level > 0), threads, &tip, parallax_pan_frame);
+        let expected: Vec<u8> = stream.recons.into_values().flatten().collect();
+        (stream.units, expected, stream.counts)
     };
     let (_, baseline_recon, _) = encode_pan(0, 1);
     let (units, expected, counts) = encode_pan(2, 1);

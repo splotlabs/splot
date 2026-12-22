@@ -25,9 +25,24 @@ use crate::gop::GopFrame;
 use crate::lookahead::{BLOCK, BlockMotion, Lookahead, Sources};
 use crate::rate_control::FrameType;
 
-/// The `ROTZOOM` `gm_params` of each `(frame, reference)` pair of display
-/// indices that has a global model.
-pub(crate) type GlobalModels = BTreeMap<(u64, u64), [i32; 6]>;
+/// The motion of the `(frame, reference)` pairs of display indices that have a
+/// global model or turn.
+pub(crate) type GlobalModels = BTreeMap<(u64, u64), PairMotion>;
+
+/// The motion of the content between a frame and a reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PairMotion {
+    /// The `ROTZOOM` `gm_params` of the global model.
+    pub(crate) model: Option<[i32; 6]>,
+    /// Whether the content turns or zooms, with or without a model.
+    turns: bool,
+}
+
+/// Whether the content of frame `display` turns or zooms against a reference.
+pub(crate) fn turns(models: &GlobalModels, display: u64) -> bool {
+    let mut pairs = models.range((display, 0)..=(display, u64::MAX));
+    pairs.any(|(_, pair)| pair.turns)
+}
 
 /// RANSAC hypotheses per pair of frames.
 const ITERATIONS: usize = 64;
@@ -38,6 +53,11 @@ pub(crate) const MIN_INLIER_PERCENT: usize = 50;
 /// The least corner motion, in luma samples, of the zoom and rotation of a
 /// kept model.
 pub(crate) const MIN_CORNER_SAMPLES: f64 = 1.0;
+/// The least pairs that a turn or zoom fits, in percent of those that the best
+/// translation fits: a 720p camera pan measures at most 135, turning and
+/// zooming video at least 150 in 54 of 58 frames. A corner motion below
+/// [`INLIER_SAMPLES`] does not count, as few vectors reach any share by chance.
+const MIN_TURN_PERCENT: usize = 150;
 /// The pairs a frame needs before any model is trusted.
 pub(crate) const MIN_PAIRS: usize = 16;
 /// The intra SATD below which a block is too flat for its vector to count.
@@ -100,15 +120,16 @@ pub(crate) fn estimate(
                     bit_depth: now.bit_depth(),
                 };
                 let seed = display ^ reference.rotate_left(32);
-                let found = crate::global_motion_search::estimate(
+                let model = crate::global_motion_search::estimate(
                     &frames,
                     (&motion, &intra),
                     ((cols, rows), block),
                     sad_per_bit,
                     seed,
                 );
-                if let Some(model) = found {
-                    models.insert((display, reference), model);
+                if model.is_some() {
+                    let turns = true;
+                    models.insert((display, reference), PairMotion { model, turns });
                 }
                 continue;
             }
@@ -166,38 +187,51 @@ pub(super) type Model = [f64; 6];
 /// `Default_Warp_Params`.
 pub(super) const IDENTITY: [i32; 6] = [0, 0, 1 << 16, 0, 0, 1 << 16];
 
-/// The `gm_params` that RANSAC over `pairs` of a `(width, height)` frame
-/// finds, if any; `seed` makes the sampling deterministic.
-fn fit(pairs: Vec<Pair>, (width, height): (f64, f64), seed: u64) -> Option<[i32; 6]> {
+/// The [`GlobalModels`] entry that RANSAC over `pairs` of a `(width, height)`
+/// frame finds, if any; `seed` makes the sampling deterministic.
+fn fit(pairs: Vec<Pair>, (width, height): (f64, f64), seed: u64) -> Option<PairMotion> {
+    let total = pairs.len();
+    let shift = |[x, y, u, v]: Pair| Some([1.0, 0.0, 0.0, 1.0, u - x, v - y]);
+    let mut next = sampler(seed);
+    let shifted = select_inliers(
+        pairs.clone(),
+        1,
+        ITERATIONS,
+        |pairs| [shift(pairs[next(pairs.len())]), None],
+        INLIER_SAMPLES,
+    )?;
     let mut next = sampler(seed);
     let inliers = select_inliers(
         pairs,
+        1,
         ITERATIONS,
         |pairs| {
             let (i, j) = (next(pairs.len()), next(pairs.len()));
-            let [x, y, u, v] = pairs[i];
-            [
-                Some([1.0, 0.0, 0.0, 1.0, u - x, v - y]),
-                two_point(pairs[i], pairs[j]),
-            ]
+            [shift(pairs[i]), two_point(pairs[i], pairs[j])]
         },
         INLIER_SAMPLES,
     )?;
     let model = least_squares(&inliers)?;
-    if linear_motion(model, width, height) < MIN_CORNER_SAMPLES {
-        return None;
-    }
-    quantize(model).filter(|params| *params != IDENTITY)
+    let corner = linear_motion(model, width, height);
+    let model = (inliers.len() * 100 >= total * MIN_INLIER_PERCENT && corner >= MIN_CORNER_SAMPLES)
+        .then(|| quantize(model))
+        .flatten()
+        .filter(|params| *params != IDENTITY);
+    let turns = inliers.len() >= MIN_PAIRS
+        && corner >= INLIER_SAMPLES
+        && inliers.len() * 100 >= shifted.len() * MIN_TURN_PERCENT;
+    (model.is_some() || turns).then_some(PairMotion { model, turns })
 }
 
 pub(super) fn linear_motion([a, b, c, d, ..]: Model, w: f64, h: f64) -> f64 {
     ((a - 1.0).abs() * w + b.abs() * h).max(c.abs() * w + (d - 1.0).abs() * h) / 2.0
 }
 
-/// Keeps the first highest-scoring hypothesis if it covers the required share.
+/// Keeps the first highest-scoring hypothesis if it covers `required` pairs.
 /// Counting misses in small groups bounds the extra work after a loss becomes certain.
 pub(super) fn select_inliers(
     mut pairs: Vec<Pair>,
+    required: usize,
     iterations: usize,
     mut sample: impl FnMut(&[Pair]) -> [Option<Model>; 2],
     radius: f64,
@@ -211,7 +245,6 @@ pub(super) fn select_inliers(
         eu * eu + ev * ev <= radius * radius
     };
     let mut best = None;
-    let required = (pairs.len() * MIN_INLIER_PERCENT).div_ceil(100);
     let mut fewest_misses = pairs.len() - required + 1;
     let (groups, tail) = pairs.as_chunks::<8>();
     'hypothesis: for model in (0..iterations).flat_map(|_| sample(&pairs)).flatten() {
@@ -320,7 +353,7 @@ mod tests {
                 })
                 .collect();
             let expected = pairs.iter().copied().step_by(2).collect::<Vec<_>>();
-            let selected = select_inliers(pairs, 1, |_| models, INLIER_SAMPLES);
+            let selected = select_inliers(pairs, 1, 1, |_| models, INLIER_SAMPLES);
             assert_eq!(selected, Some(expected));
         }
     }
@@ -340,7 +373,7 @@ mod tests {
                 pairs.push([x, y, (u + shift).round(), (v - shift).round()]);
             }
         }
-        let params = fit(pairs, (256.0, 192.0), 7).unwrap();
+        let params = fit(pairs, (256.0, 192.0), 7).unwrap().model.unwrap();
         let step = |value: f64| (value * PREC / 64.0).round() as i32 * 64;
         assert!(
             (params[2] - (1 << 16) - step(a - 1.0)).abs() <= 64,
@@ -384,5 +417,49 @@ mod tests {
             None,
             "a pan is a translational vector"
         );
+    }
+
+    /// Full-sample vectors of still, panning, turning and zooming content: a pan
+    /// with a near lower half and a slight turn have a model but do not turn, and
+    /// a turn shows without a model when scattered vectors leave it less than
+    /// half of the pairs.
+    #[test]
+    fn turns_and_zooms_differ_from_pans() {
+        let still = [1.0, 0.0, 0.0, 0.0];
+        let pan = [1.0, 0.0, 9.0, -4.0];
+        let turn = [1.0, 1.0 / 64.0, -2.25, 2.75];
+        let zoom = [1.0 - 1.0 / 64.0, 0.0, 2.75, 2.25];
+        for (motion, near, scattered, model, turns) in [
+            (still, 0.0, 0, false, false),
+            (still, 0.0, 6, false, false),
+            (pan, 0.0, 0, false, false),
+            (pan, 0.0, 6, false, false),
+            (pan, 3.0, 0, true, false),
+            (turn, 0.0, 0, true, true),
+            (turn, 0.0, 6, false, true),
+            (zoom, 0.0, 0, true, true),
+            (zoom, 0.0, 6, false, true),
+            ([1.0, 1.0 / 140.0, 0.0, 0.0], 0.0, 0, true, false),
+        ] {
+            let [a, c, tx, ty] = motion;
+            let pairs = (0..396).map(|i| {
+                let (x, y) = (
+                    f64::from(i % 22) * 16.0 + 8.0,
+                    f64::from(i / 22) * 16.0 + 8.0,
+                );
+                let far = f64::from(u8::from(i * 7 % 10 < scattered)) * 4.0;
+                let (dx, dy) = (f64::from(i * 37 % 23) + 2.0, f64::from(i * 11 % 19) + 2.0);
+                let near = f64::from(u8::from(i >= 198)) * near;
+                let (u, v) = (a * x + c * y + tx + near, a * y - c * x + ty);
+                [x, y, (u + far * dx).round(), (v - far * dy).round()]
+            });
+            let found = fit(pairs.collect(), (352.0, 288.0), 3);
+            let shown = found.map_or((false, false), |pair| (pair.model.is_some(), pair.turns));
+            assert_eq!(
+                shown,
+                (model, turns),
+                "{motion:?} {near} {scattered}: {found:?}"
+            );
+        }
     }
 }
