@@ -9,9 +9,24 @@ use splot_core::annexb::AnnexBObuCursor;
 
 use super::*;
 
+/// The payload fingerprint of a sequence header and the temporal unit of its latest copy.
+#[derive(Debug)]
+pub(super) struct SequenceFingerprint {
+    pub(super) fingerprint: u64,
+    pub(super) tu: u64,
+}
+
+/// The embedded layers of one extended layer in the current CVS.
+#[derive(Debug, Default, Clone, Copy)]
+struct CvsMlayers {
+    seen: MLayerSet,
+    first_tu: Option<u64>,
+    reported: bool,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct DistinctMlayerTracker {
-    per_x: [Option<(MLayerSet, Option<u64>, bool)>; 32],
+    per_x: [Option<CvsMlayers>; 32],
     per_x_tu: [MLayerSet; 32],
     tu_x: XLayerSet,
 }
@@ -20,8 +35,12 @@ impl DistinctMlayerTracker {
     pub(super) fn reset_cvs(&mut self, x: ExtendedLayerId, tu: u64) {
         let i = usize::from(x.get());
         let seen = self.per_x_tu[i];
-        let rep = self.per_x[i].is_some_and(|s| s.2 && s.1 == Some(tu));
-        self.per_x[i] = (!seen.is_empty()).then_some((seen, Some(tu), rep));
+        let reported = self.per_x[i].is_some_and(|s| s.reported && s.first_tu == Some(tu));
+        self.per_x[i] = (!seen.is_empty()).then_some(CvsMlayers {
+            seen,
+            first_tu: Some(tu),
+            reported,
+        });
     }
     pub(super) fn advance_tu(&mut self) {
         for x in core::mem::take(&mut self.tu_x).iter() {
@@ -38,15 +57,15 @@ impl DistinctMlayerTracker {
         self.tu_x.insert(x);
         self.per_x_tu[i].insert(m);
         let st = self.per_x[i].get_or_insert_default();
-        if st.2 {
+        if st.reported {
             return None;
         }
-        let ftu = *st.1.get_or_insert(tu);
-        st.0.insert(m).then_some((st.0.len(), ftu))
+        let ftu = *st.first_tu.get_or_insert(tu);
+        st.seen.insert(m).then_some((st.seen.len(), ftu))
     }
     pub(super) fn current(&self, x: ExtendedLayerId) -> Option<(usize, u64)> {
         let s = self.per_x[usize::from(x.get())].as_ref()?;
-        (!s.2 && !s.0.is_empty()).then_some((s.0.len(), s.1?))
+        (!s.reported && !s.seen.is_empty()).then_some((s.seen.len(), s.first_tu?))
     }
 }
 
@@ -201,11 +220,11 @@ impl ValidatorContext {
                 .records_for(x)
                 .chain(self.ops.records_for(GLOBAL_XLAYER_ID))
             {
-                for e in r.3.iter().filter(|e| e.xlayer_id == x) {
+                for e in r.entries.iter().filter(|e| e.xlayer_id == x) {
                     Self::check_ops_entry(
                         &mut self.dep_once,
-                        r.2.unwrap_or(off),
-                        r.0,
+                        r.offset.unwrap_or(off),
+                        r.ops_id,
                         e,
                         id,
                         &g,
@@ -235,11 +254,12 @@ impl ValidatorContext {
             .note_resend(RapHlsKey::Seq(x, u32::from(sid.get())), x);
         self.check_seq_lcr_ref(obu, ng.seq_lcr_id.get(), rep);
         self.note_seq_lcr_rap_ref(obu, ng.seq_lcr_id.get());
-        let (fp, tu) = (payload_fingerprint(obu.payload), self.cvs.tu_index);
-        if let Some((sfp, stu)) = self.seq_fps.insert((x, sid), (fp, tu))
-            && sfp != fp
+        let (fingerprint, tu) = (payload_fingerprint(obu.payload), self.cvs.tu_index);
+        let copy = SequenceFingerprint { fingerprint, tu };
+        if let Some(prev) = self.seq_fps.insert((x, sid), copy)
+            && prev.fingerprint != fingerprint
         {
-            defer_err!(self.cvs, x, stu, rep, off, "hls/repeated-sequence-header-not-identical", "7.3.6"; "activated sequence header seq_header_id {} for obu_xlayer_id {} is repeated with different payload bytes", sid.get(), x.get());
+            defer_err!(self.cvs, x, prev.tu, rep, off, "hls/repeated-sequence-header-not-identical", "7.3.6"; "activated sequence header seq_header_id {} for obu_xlayer_id {} is repeated with different payload bytes", sid.get(), x.get());
         }
         self.snapshot_lcr_assoc(x, sid, ng.seq_lcr_id.get());
         if replaced.map(|s| &s.header.general).is_some_and(|o| {
@@ -248,7 +268,7 @@ impl ValidatorContext {
                 || o.seq_lcr_id != ng.seq_lcr_id
         }) {
             let changed = seq_tag(x, sid);
-            self.dep_once.retain(|key| key.0 != changed);
+            self.dep_once.retain(|check| check.sequence != changed);
         }
         if self.parser.active_sequence_id(x) == Some(sid) {
             self.on_seq_activation(x, off, rep);
@@ -332,7 +352,7 @@ impl ValidatorContext {
         self.cvs.defer_or_emit(x, ftu, d, rep);
         self.dist_m.per_x[usize::from(x.get())]
             .get_or_insert_default()
-            .2 = true;
+            .reported = true;
     }
 
     pub(super) fn note_iop_activation(&mut self, x: ExtendedLayerId, off: ByteOffset) {
@@ -345,9 +365,9 @@ impl ValidatorContext {
         let gcnt = self
             .lcr_assoc
             .get(&(x, sid))
-            .filter(|a| a.0)
-            .and_then(|a| a.3.as_ref())
-            .map(|r| (r.0.xlayer_map & 0x7FFF_FFFF).count_ones());
+            .filter(|a| a.is_global)
+            .and_then(|a| a.global.as_ref())
+            .map(|r| (r.info.xlayer_map & 0x7FFF_FFFF).count_ones());
         let p = &mut self.iop.pending;
         (p.max_emb, p.anchor) = (
             p.max_emb.max(u32::from(g.seq_max_mlayer_count.get())),
@@ -490,7 +510,12 @@ impl ValidatorContext {
                     ops.xlayer_id,
                     ops.ops_id,
                     false,
-                    Some((ops.ops_id, ops.ops_cnt, None, ops_explicit_entries(ops))),
+                    Some(OpsRecord {
+                        ops_id: ops.ops_id,
+                        ops_cnt: ops.ops_cnt,
+                        offset: None,
+                        entries: ops_explicit_entries(ops),
+                    }),
                 );
             }
         }
@@ -597,7 +622,7 @@ impl FrameAllocations {
 pub(super) struct LayerHls {
     pub(super) qm: QuantizerMatrixState,
     pub(super) fg_updated: u8,
-    pub(super) fg_avail: [Option<FgmSlot>; MAX_FILM_GRAIN],
+    pub(super) fg_avail: [Option<FilmGrainSlot>; MAX_FILM_GRAIN],
 }
 
 #[derive(Debug, Default)]

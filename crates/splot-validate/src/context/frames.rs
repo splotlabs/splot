@@ -5,9 +5,21 @@
 
 use super::*;
 
-pub(super) type FhCopyRec = (bool, RecordedFrameHeaderBits, TileGroupFacts);
-/// The tile layout, `TileSizeBytes` and `use_bru` of a frame.
-pub(super) type TileGroupFacts = (TileGroupLayout, Option<u32>, bool);
+/// The frame header in the first tile group of a frame unit.
+#[derive(Debug)]
+pub(super) struct FirstFrameHeader {
+    /// The record belongs to the open frame unit.
+    is_current: bool,
+    bits: RecordedFrameHeaderBits,
+    tiles: TileGroupFacts,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TileGroupFacts {
+    pub(super) layout: TileGroupLayout,
+    pub(super) tile_size_bytes: Option<u32>,
+    pub(super) use_bru: bool,
+}
 
 /// The facts for the tile groups of a frame with a complete header. A frame with `bru_inactive`
 /// has only trailing bits after its header.
@@ -19,7 +31,11 @@ fn tile_group_facts(core: &FrameHeaderCore) -> Option<TileGroupFacts> {
         return None;
     }
     let tiles = core.tile_info.as_ref()?;
-    Some((tiles.into(), tiles.tile_size_bytes, use_bru == Some(true)))
+    Some(TileGroupFacts {
+        layout: tiles.into(),
+        tile_size_bytes: tiles.tile_size_bytes,
+        use_bru: use_bru == Some(true),
+    })
 }
 
 impl ValidatorContext {
@@ -59,9 +75,10 @@ impl ValidatorContext {
                 && let ExternalHlsMode::Objects(objs) = &opt.external_hls
                 && let Some(ext) = objs.sequences.get(&(x, sid))
             {
-                self.seq_fps
-                    .entry((x, sid))
-                    .or_insert((ext.fingerprint, self.cvs.tu_index));
+                self.seq_fps.entry((x, sid)).or_insert(SequenceFingerprint {
+                    fingerprint: ext.fingerprint,
+                    tu: self.cvs.tu_index,
+                });
             }
             self.confirmed_limits[xi] = Some((
                 act.header.general.max_tlayer_id,
@@ -127,7 +144,7 @@ impl ValidatorContext {
                     .as_deref_mut()
                     .and_then(|l| l[m][t].as_mut())
                 {
-                    s.0 = false;
+                    s.is_current = false;
                 }
                 if b == FrameBoundary::OpensNewUnit
                     && is_tg
@@ -145,7 +162,7 @@ impl ValidatorContext {
                     && let Some(rec) = self.fh_copy[xi]
                         .as_deref()
                         .and_then(|l| l[m][t].as_ref())
-                        .filter(|r| r.0)
+                        .filter(|r| r.is_current)
                 {
                     check_fh_copy(obu, rec, rep);
                 }
@@ -156,7 +173,9 @@ impl ValidatorContext {
     pub(super) fn clear_fh_copy_records(&mut self) {
         for x in core::mem::take(&mut self.fh_copy_x).iter() {
             if let Some(l) = self.fh_copy[usize::from(x.get())].as_deref_mut() {
-                l.iter_mut().flatten().flatten().for_each(|s| s.0 = false);
+                for s in l.iter_mut().flatten().flatten() {
+                    s.is_current = false;
+                }
             }
         }
     }
@@ -320,21 +339,21 @@ fn frame_core_checks(
     (fg_slot, qm_mask)
 }
 
-fn check_fh_copy(obu: &ObuEnvelope<'_>, rec: &FhCopyRec, rep: &mut ValidationReport) {
+fn check_fh_copy(obu: &ObuEnvelope<'_>, rec: &FirstFrameHeader, rep: &mut ValidationReport) {
     let mut r = BitReader::new(obu.payload, obu.payload_offset());
     if r.read_bit().ok() != Some(0) {
         return;
     }
     if opt_or!(r.read_bit().ok()) == 0 {
-        tile_group_structure_checks(obu, &mut r, rec.2, false, rep);
+        tile_group_structure_checks(obu, &mut r, rec.tiles, false, rep);
         return;
     }
     let (sb, sbit, nb) = (
         r.byte_offset(),
         u64::from(r.bit_offset().get()),
-        rec.1.num_frame_header_bits(),
+        rec.bits.num_frame_header_bits(),
     );
-    let out = parse_frame_header_copy(&mut r, &rec.1);
+    let out = parse_frame_header_copy(&mut r, &rec.bits);
     match out {
         FrameHeaderCopyOutcome::Mismatch { mismatch_bit: mb } => {
             let abs = sbit.saturating_add(mb);
@@ -355,34 +374,34 @@ fn check_fh_copy(obu: &ObuEnvelope<'_>, rec: &FhCopyRec, rep: &mut ValidationRep
     ) {
         let mut sr = BitReader::new(obu.payload, obu.payload_offset());
         if sr.skip_bits(2u64.saturating_add(nb)).is_ok() {
-            tile_group_structure_checks(obu, &mut sr, rec.2, false, rep);
+            tile_group_structure_checks(obu, &mut sr, rec.tiles, false, rep);
         }
     }
 }
 
 fn record_first_fh(
-    slot: &mut Option<FhCopyRec>,
+    slot: &mut Option<FirstFrameHeader>,
     obu: &ObuEnvelope<'_>,
     core: Option<&FrameHeaderCore>,
 ) -> bool {
     let c = opt_or!(core => false);
-    let facts = opt_or!(tile_group_facts(c) => false);
+    let tiles = opt_or!(tile_group_facts(c) => false);
     let mut r = BitReader::new(obu.payload, obu.payload_offset());
     if r.read_bit().ok() != Some(1) {
         return false;
     }
     if let Some(ex) = slot.as_mut() {
-        ex.0 = ex.1.record_into(&mut r, c.consumed_bits).is_ok();
-        if !ex.0 {
+        ex.is_current = ex.bits.record_into(&mut r, c.consumed_bits).is_ok();
+        if !ex.is_current {
             return false;
         }
-        ex.2 = facts;
+        ex.tiles = tiles;
     } else {
-        *slot = Some((
-            true,
-            opt_or!(RecordedFrameHeaderBits::record(&mut r, c.consumed_bits).ok() => false),
-            facts,
-        ));
+        *slot = Some(FirstFrameHeader {
+            is_current: true,
+            bits: opt_or!(RecordedFrameHeaderBits::record(&mut r, c.consumed_bits).ok() => false),
+            tiles,
+        });
     }
     true
 }

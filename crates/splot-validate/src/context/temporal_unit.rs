@@ -390,12 +390,13 @@ impl ValidatorContext {
         self.cvs.start_cvs(x, rep);
         let tu = self.cvs.tu_index;
         let ci_st = self.ci_first_celu[usize::from(x.get())].get_or_insert_default();
-        if ci_st.0 != Some(tu) {
-            *ci_st = (Some(tu), MLayerSet::default(), MLayerSet::default());
+        if ci_st.tu != Some(tu) {
+            *ci_st = FirstCeluCi::default();
+            ci_st.tu = Some(tu);
         }
         for (k, base) in &mut self.ops_delay {
-            if (k.0 == x || k.0.is_global()) && base.2 == tu {
-                base.1.0 = self.cvs.gen_epoch(k.0);
+            if (k.xlayer == x || k.xlayer.is_global()) && base.tu == tu {
+                base.scope.cvs_epoch = self.cvs.gen_epoch(k.xlayer);
             }
         }
         self.flush_scan_scope(x, tu, rep);
@@ -404,11 +405,11 @@ impl ValidatorContext {
         }
         self.prune_tc_and_emit_pending(x, tu, rep);
         self.seq_fps
-            .retain(|(kx, _), &mut (_, rtu)| !(*kx == x || kx.is_global()) || rtu >= tu);
+            .retain(|(kx, _), r| !(*kx == x || kx.is_global()) || r.tu >= tu);
         self.cis
-            .retain(|(kx, _), r| !(*kx == x || kx.is_global()) || r.2 >= tu);
+            .retain(|(kx, _), r| !(*kx == x || kx.is_global()) || r.tu >= tu);
         self.hdr_base
-            .retain(|r| !r.0.touches_xlayer(x) || r.4 >= tu);
+            .retain(|r| !r.association.touches_xlayer(x) || r.tu >= tu);
         self.emb_first_pic[usize::from(x.get())] = [None; 8];
         self.dist_m.reset_cvs(x, tu);
     }
@@ -495,11 +496,21 @@ impl ReplayState {
 /// The temporal units with a random access point, and whether they have leading frames.
 type RapHistory = BTreeMap<u64, bool>;
 
+/// A use of an HLS object by an OBU of `layer`.
+#[derive(Debug)]
+struct HlsReference {
+    key: RapHlsKey,
+    layer: ExtendedLayerId,
+    /// The layers that sent the object before the use in the temporal unit.
+    senders: XLayerSet,
+    offset: ByteOffset,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct RapReplayTracker {
     objects: BTreeMap<RapHlsKey, ReplayState>,
     resent: BTreeMap<RapHlsKey, XLayerSet>,
-    pending: Vec<(RapHlsKey, ExtendedLayerId, XLayerSet, ByteOffset)>,
+    pending: Vec<HlsReference>,
     pub(super) cur_rap: XLayerSet,
     pub(super) cur_leading: XLayerSet,
     history: [RapHistory; 32],
@@ -519,8 +530,12 @@ impl RapReplayTracker {
         self.resent.entry(k).or_default().insert(x);
     }
     pub(super) fn note_ref(&mut self, k: RapHlsKey, x: ExtendedLayerId, off: ByteOffset) {
-        self.pending
-            .push((k, x, self.resent.get(&k).copied().unwrap_or_default(), off));
+        self.pending.push(HlsReference {
+            key: k,
+            layer: x,
+            senders: self.resent.get(&k).copied().unwrap_or_default(),
+            offset: off,
+        });
     }
     /// Whether a decoder that starts at `rap_tu` gets an object that `senders` send in unit `tu`.
     fn visible(&self, (tu, senders, lead): (u64, XLayerSet, bool), rap_tu: u64) -> bool {
@@ -576,7 +591,8 @@ impl RapReplayTracker {
             add(&mut self.history_any);
             layers.for_each(|x| add(&mut self.history[x]));
         }
-        for (key, layer, senders, off) in core::mem::take(&mut self.pending) {
+        for reference in core::mem::take(&mut self.pending) {
+            let (key, layer, senders) = (reference.key, reference.layer, reference.senders);
             if senders.contains(layer) || senders.contains(GLOBAL_XLAYER_ID) {
                 continue;
             }
@@ -597,7 +613,7 @@ impl RapReplayTracker {
                 if rap_suppressed(key, &opt.external_hls) {
                     continue;
                 }
-                rap_match! { key => rep, off, rap_tu;
+                rap_match! { key => rep, reference.offset, rap_tu;
                     K::Seq(x, id) => "sequence header", "7.3.8.6", ("seq_header_id {id} for obu_xlayer_id {}", x.get());
                     K::Mfh(x, id) => "multi-frame header", "7.3.8.7", ("mfhId {id} for obu_xlayer_id {}", x.get());
                     K::Ops(x, id) => "operating point set", "7.3.8.5", ("ops_id {id} for obu_xlayer_id {x}");
