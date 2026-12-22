@@ -74,7 +74,7 @@ pub(crate) fn parse_film_grain_with_reader<O: SyntaxObserver>(
         models,
     })
 }
-/// Reads the complete OBU before the decoder publishes any slot.
+/// Reads the complete OBU before the decoder publishes any slot, and returns `fgm_chroma_idc`.
 ///
 /// # Errors
 /// Returns the same errors as [`parse_film_grain`]. On error, discard `storage`.
@@ -82,9 +82,9 @@ pub(crate) fn parse_film_grain_with_reader<O: SyntaxObserver>(
 pub fn parse_film_grain_updates<'a>(
     reader: &mut BitReader<'_>,
     storage: &'a mut Vec<FilmGrainSlotUpdate>,
-) -> Result<&'a mut [FilmGrainSlotUpdate]> {
-    let (flags, _) = SyntaxReader::with_noop(reader, |sr| read_updates(sr, storage))?;
-    Ok(&mut storage[..flags.count_ones() as usize])
+) -> Result<(u32, &'a mut [FilmGrainSlotUpdate])> {
+    let (flags, chroma_idc) = SyntaxReader::with_noop(reader, |sr| read_updates(sr, storage))?;
+    Ok((chroma_idc, &mut storage[..flags.count_ones() as usize]))
 }
 fn read_updates<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
@@ -331,10 +331,12 @@ mod tests {
             |b| tbits! { b; f(4, 8), uvlc(CHROMA_FORMAT_400), f(0, 4), f(0, 2), f(0, 2), f(0, 2), f(0, 2), raw("0000") },
         );
         assert!(parse_film_grain_updates(&mut reader_at_zero(&bytes[..2]), &mut storage).is_err());
-        let updates = parse_film_grain_updates(&mut reader_at_zero(&bytes), &mut storage).unwrap();
+        let (chroma_idc, updates) =
+            parse_film_grain_updates(&mut reader_at_zero(&bytes), &mut storage).unwrap();
         assert_eq!(
-            (&*updates, updates[0].slot, &updates[0].model),
+            (chroma_idc, &*updates, updates[0].slot, &updates[0].model),
             (
+                CHROMA_FORMAT_400,
                 parse_film_grain(&mut reader_at_zero(&bytes))
                     .unwrap()
                     .models
