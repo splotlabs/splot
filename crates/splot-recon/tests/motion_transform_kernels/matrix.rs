@@ -136,10 +136,15 @@ fn rectangular_motion<T: ReconSample>(
                 .chain(&outputs)
                 .flat_map(|b| b.iter().flat_map(|v| v.to_u16().to_le_bytes())),
         );
+        let ran = if w < 32 {
+            resolved.without_avx512()
+        } else {
+            resolved
+        };
         let imp = format!(
             "subpel.horizontal-bilinear-{scope}.{}.{}",
             T::TYPE_NAME,
-            resolved.kind()
+            ran.kind()
         );
         let mut index = 0;
         run_or_measure(

@@ -397,7 +397,12 @@ fn kernel_timing_tip_prepare() {
                             "tip/prepare-with-reset/step{step}/unit{unit}/holes={holes}{suffix}"
                         )
                     };
-                    let route = format!("tip.prepare.step{step}.unit{unit}.{}", backend.kind());
+                    let ran = if holes {
+                        backend
+                    } else {
+                        backend.without_avx512()
+                    };
+                    let route = format!("tip.prepare.step{step}.unit{unit}.{}", ran.kind());
                     let descriptor = format!(
                         r#"{{"version":1,"operation":"tip.prepare","shape":[{width},{height}],"step":{step},"unit":{unit},"holes":{holes},"reset_only":{reset},"ref_offset":4,"samples_per_call":{},"parity":true}}"#,
                         width * height

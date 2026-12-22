@@ -59,7 +59,12 @@ pub(super) fn scaling<S: Simd, T: ReconSample + std::fmt::Debug + Eq + Into<i64>
     depth: u8,
     len: usize,
 ) {
-    let (max_val, storage, kind) = ((1 << depth) - 1, T::TYPE_NAME, selection.1.kind());
+    let ran = if len < 32 {
+        selection.1.without_avx512()
+    } else {
+        selection.1
+    };
+    let (max_val, storage, kind) = ((1 << depth) - 1, T::TYPE_NAME, ran.kind());
     let params = NoiseParams {
         shift: 8,
         min: 0,

@@ -393,7 +393,7 @@ helpers! {
                 let first = PlaneScaling { start_x: org << 10, ..sc };
                 let blend = CompoundBlend::Average { implicit_mask: true, cwp_weight: wt };
                 let label = format!("compound/blend/{pat}/{depth:?}/{w}x1");
-                let route = format!("compound.blend.{pat}.{shape}.{}.{}", T::TYPE_NAME, backend.kind());
+                let route = format!("compound.blend.{pat}.{shape}.{}.{}", T::TYPE_NAME, backend.without_avx512().kind());
                 let desc = format!(r#"{{"version":1,"operation":"compound.blend","sample_type":"{}","bit_depth":{},"shape":[{w},1],"frame":[32,32],"first_x":{org},"second_x":0,"cwp_weight":{wt},"pixels_per_call":{w},"parity":true}}"#, T::TYPE_NAME, depth.bits());
                 let fp = fingerprint(left.iter().chain(&right).flat_map(|x| x.to_le_bytes()).chain(org.to_le_bytes()).chain(wt.to_le_bytes()));
                 let fixture = Fixture {
