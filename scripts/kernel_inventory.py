@@ -157,7 +157,7 @@ def _parse_wide_kernels(root):
     path = root / _WIDE_KERNELS
     body = _extract_macro_body(path.read_text(encoding="utf-8"), "wide_kernels")
     entries = []
-    for field in re.findall(r"^\s*([a-z0-9_]+)\s*\([^)]*\)\s*:", body, re.MULTILINE):
+    for field in re.findall(r"^\s*([a-z0-9_]+)\s*(?:\([^)]*\))?\s*:", body, re.MULTILINE):
         entries.append({
             "family": "wide_kernels",
             "operation": f"wide.{field}",

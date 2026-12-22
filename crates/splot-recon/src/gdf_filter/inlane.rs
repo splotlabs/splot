@@ -326,10 +326,14 @@ fn linear_comb<S: Simd, const TAP: usize, const ROW: usize>(
     ) - center2
 }
 
+const T_NONE: u8 = 0;
+const T_ALL: u8 = 1;
+const T_MIXED: u8 = 2;
+
 type Masks<S> = [u16x16<S>; 2];
 #[expect(clippy::inline_always)]
 #[inline(always)]
-fn paired_combs<S: Simd, const K: usize, const T: usize, const ROW: usize, const SWAP: bool>(
+fn paired_combs<S: Simd, const K: usize, const T: usize, const ROW: usize, const SWAP: u8>(
     simd: S,
     window: &TiledWindow<'_>,
     centers: Centers<S>,
@@ -338,15 +342,15 @@ fn paired_combs<S: Simd, const K: usize, const T: usize, const ROW: usize, const
 ) -> [i16x16<S>; 2] {
     let (above, below) = tap_diffs::<S, K, ROW>(simd, window, centers);
     let (t_above, t_below) = tap_diffs::<S, T, ROW>(simd, window, centers);
-    let (above, t_above) = if SWAP {
-        swap(above, t_above, select)
-    } else {
-        (above, t_above)
+    let (above, t_above) = match SWAP {
+        T_NONE => (above, t_above),
+        T_ALL => (t_above, above),
+        _ => swap(above, t_above, select),
     };
-    let (below, t_below) = if SWAP {
-        swap(below, t_below, select)
-    } else {
-        (below, t_below)
+    let (below, t_below) = match SWAP {
+        T_NONE => (below, t_below),
+        T_ALL => (t_below, below),
+        _ => swap(below, t_below, select),
     };
     [
         clipped_sum(simd, above, below, &params.slot.bounds[K]),
@@ -363,7 +367,7 @@ fn cycle_combs<
     const C: usize,
     const D: usize,
     const ROW: usize,
-    const SWAP_TRANSPOSE: bool,
+    const TRANSPOSE: u8,
 >(
     simd: S,
     window: &TiledWindow<'_>,
@@ -379,12 +383,14 @@ fn cycle_combs<
         #[inline(always)]
         |a: u16x16<S>, b: u16x16<S>, c: u16x16<S>, d: u16x16<S>| {
             let ((ab0, ab1), (cd0, cd1)) = (swap(a, b, mirrored), swap(c, d, mirrored));
-            if SWAP_TRANSPOSE {
-                let ((first, third), (second, fourth)) =
-                    (swap(ab0, cd0, transposed), swap(ab1, cd1, transposed));
-                [first, second, third, fourth]
-            } else {
-                [ab0, ab1, cd0, cd1]
+            match TRANSPOSE {
+                T_NONE => [ab0, ab1, cd0, cd1],
+                T_ALL => [cd0, cd1, ab0, ab1],
+                _ => {
+                    let ((first, third), (second, fourth)) =
+                        (swap(ab0, cd0, transposed), swap(ab1, cd1, transposed));
+                    [first, second, third, fourth]
+                }
             }
         }
     };
@@ -455,7 +461,7 @@ fn error_index(simd: Avx2, sums: Sums, params: &GdfSymParams) -> [u16; 16] {
 }
 
 #[inline(never)]
-fn row_index<const ROW: usize, const TIER: u8, const SWAP_TRANSPOSE: bool>(
+fn row_index<const ROW: usize, const TIER: u8, const TRANSPOSE: u8>(
     simd: Avx2,
     window: &TiledWindow<'_>,
     masks: &Masks<Avx2>,
@@ -485,7 +491,11 @@ fn row_index<const ROW: usize, const TIER: u8, const SWAP_TRANSPOSE: bool>(
                 if $linear {
                     let k = linear_comb::<Avx2, $k, ROW>(simd, window, center2);
                     let t = linear_comb::<Avx2, $t, ROW>(simd, window, center2);
-                    let (k, t) = if $swap { swap(k, t, $select) } else { (k, t) };
+                    let (k, t) = match $swap {
+                        T_NONE => (k, t),
+                        T_ALL => (t, k),
+                        _ => swap(k, t, $select),
+                    };
                     [k.bitcast(), t.bitcast()]
                 } else {
                     paired_combs::<Avx2, $k, $t, ROW, $swap>(simd, window, centers, $select, params)
@@ -518,14 +528,14 @@ fn row_index<const ROW: usize, const TIER: u8, const SWAP_TRANSPOSE: bool>(
                     linear_comb::<Avx2, 11, ROW>(simd, window, center2),
                     mirrored,
                 );
-                let ((first, third), (second, fourth)) = if SWAP_TRANSPOSE {
-                    (swap(a, c, transposed), swap(b, d, transposed))
-                } else {
-                    ((a, c), (b, d))
+                let ((first, third), (second, fourth)) = match TRANSPOSE {
+                    T_NONE => ((a, c), (b, d)),
+                    T_ALL => ((c, a), (d, b)),
+                    _ => (swap(a, c, transposed), swap(b, d, transposed)),
                 };
                 [comb(first), comb(second), comb(third), comb(fourth)]
             } else {
-                cycle_combs::<Avx2, 4, 6, 7, 11, ROW, SWAP_TRANSPOSE>(
+                cycle_combs::<Avx2, 4, 6, 7, 11, ROW, TRANSPOSE>(
                     simd, window, centers, *masks, params,
                 )
             };
@@ -533,28 +543,28 @@ fn row_index<const ROW: usize, const TIER: u8, const SWAP_TRANSPOSE: bool>(
             add(linear, 6, tap7, tap11);
         });
         unit!(1, |linear| {
-            let [tap0, tap12] = pair!(linear, 0, 12, transposed, SWAP_TRANSPOSE);
-            let [tap1, tap13] = pair!(linear, 1, 13, transposed, SWAP_TRANSPOSE);
+            let [tap0, tap12] = pair!(linear, 0, 12, transposed, TRANSPOSE);
+            let [tap1, tap13] = pair!(linear, 1, 13, transposed, TRANSPOSE);
             add(linear, 0, tap0, tap1);
             add(linear, 1, tap12, tap13);
         });
         unit!(2, |linear| {
-            let [tap2, tap14] = pair!(linear, 2, 14, transposed, SWAP_TRANSPOSE);
-            let [tap3, tap15] = pair!(linear, 3, 15, transposed, SWAP_TRANSPOSE);
+            let [tap2, tap14] = pair!(linear, 2, 14, transposed, TRANSPOSE);
+            let [tap3, tap15] = pair!(linear, 3, 15, transposed, TRANSPOSE);
             add(linear, 2, tap2, tap3);
             add(linear, 3, tap14, tap15);
             add(linear, 4, tap3, tap15);
         });
         unit!(3, |linear| {
-            let [tap8, tap10] = pair!(linear, 8, 10, mirrored, true);
+            let [tap8, tap10] = pair!(linear, 8, 10, mirrored, T_MIXED);
             add(linear, 7, tap8, tap10);
         });
         unit!(4, |linear| {
-            let [tap9, tap17] = pair!(linear, 9, 17, transposed, SWAP_TRANSPOSE);
+            let [tap9, tap17] = pair!(linear, 9, 17, transposed, TRANSPOSE);
             add(linear, 8, tap9, tap17);
         });
         unit!(5, |linear| {
-            let [tap5, tap16] = pair!(linear, 5, 16, transposed, SWAP_TRANSPOSE);
+            let [tap5, tap16] = pair!(linear, 5, 16, transposed, TRANSPOSE);
             add(linear, 9, tap5, tap16);
         });
         error_index(simd, sums, params)
@@ -595,22 +605,31 @@ fn slot_rows_with(
     let masks = [31, 30].map(|shift| (classes << shift >> 31).bitcast::<u16x16<Avx2>>());
     let clipped = params.slot.mixed_groups;
     macro_rules! rows {
-        ($tier:ident, $swap_transpose:literal) => {{
-            let pos = row_index::<0, $tier, $swap_transpose>(
-                simd, window, &masks, &gradient, clipped, params,
-            );
+        ($tier:ident, $transpose:ident) => {{
+            let pos =
+                row_index::<0, $tier, $transpose>(simd, window, &masks, &gradient, clipped, params);
             sink.row(simd, 0, &pos, block);
-            let pos = row_index::<1, $tier, $swap_transpose>(
-                simd, window, &masks, &gradient, clipped, params,
-            );
+            let pos =
+                row_index::<1, $tier, $transpose>(simd, window, &masks, &gradient, clipped, params);
             sink.row(simd, 1, &pos, block);
         }};
     }
-    match (range == ROUGH, masks[0].simd_eq(0).all_true()) {
-        (false, _) if range <= params.slot.linear_bound => rows!(LINEAR, true),
-        (false, true) => rows!(MIXED, false),
-        (false, false) => rows!(MIXED, true),
-        (true, true) => rows!(CLIPPED, false),
-        (true, false) => rows!(CLIPPED, true),
+    let transpose = if masks[0].simd_eq(0).all_true() {
+        T_NONE
+    } else if masks[0].simd_eq(u16::MAX).all_true() {
+        T_ALL
+    } else {
+        T_MIXED
+    };
+    match (range == ROUGH, transpose) {
+        (false, T_NONE) if range <= params.slot.linear_bound => rows!(LINEAR, T_NONE),
+        (false, T_ALL) if range <= params.slot.linear_bound => rows!(LINEAR, T_ALL),
+        (false, _) if range <= params.slot.linear_bound => rows!(LINEAR, T_MIXED),
+        (false, T_NONE) => rows!(MIXED, T_NONE),
+        (false, T_ALL) => rows!(MIXED, T_ALL),
+        (false, _) => rows!(MIXED, T_MIXED),
+        (true, T_NONE) => rows!(CLIPPED, T_NONE),
+        (true, T_ALL) => rows!(CLIPPED, T_ALL),
+        (true, _) => rows!(CLIPPED, T_MIXED),
     }
 }

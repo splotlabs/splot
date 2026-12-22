@@ -83,7 +83,7 @@ impl RefinedUnits {
 mc_fns! {
     pub(crate) fn refine_block_units[T: ReconSample](backend: SimdBackend, sink: &CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, units: &mut RefinedUnits, offset: ByteOffset) -> Result<()> => {
         let ((w, h), cands, bd) = ((block.rect.luma_w, block.rect.luma_h), block.mvs, sink.info().bit_depth());
-        let luma = LumaReference::pair(sink.info(), block, offset);
+        let luma = LumaReference::pair(sink.info(), sink.kernels(), block, offset);
         if luma.iter().any(|l| l.scaling().is_scaled()) || w == 0 || h == 0 {
             return Err(DecodeHeaderStateError::InvalidInterBlockModeState.into());
         }
@@ -96,7 +96,7 @@ mc_fns! {
             for ((l, mv), p) in luma.iter().zip(cands).zip([&mut *p0, &mut *p1]) {
                 initial_luma_prediction::<_, 0>(backend, l, (at, [w, h]), mv, None, p)?;
             }
-            let deltas = derive_optflow_mv_deltas_into_with(backend, [&*p0, &*p1], [0; 2], w, [w, h], size, bd, distances, optflow)?;
+            let deltas = splot_recon::derive_optflow_mv_deltas_into_with_kernels(backend, sink.kernels(), [&*p0, &*p1], [0; 2], w, [w, h], size, bd, distances, optflow)?;
             cells.clear();
             cells.extend(deltas.iter().map(|&d| MotionCell::from_optflow(cands, d)));
             (*columns, *unit_size) = (w / size, size);
@@ -123,7 +123,7 @@ mc_fns! {
                 let stride = uw + 8;
                 let offs = [(mvs[0].col - cands[0].col) / 8, (mvs[0].row - cands[0].row) / 8];
                 let starts = [1, -1].map(|s| (4 + s * offs[1]) as usize * stride + (4 + s * offs[0]) as usize);
-                macro_rules! deltas_of { ($p:expr, $st:expr, $str:expr) => { derive_optflow_mv_deltas_into_with(backend, $p, $st, $str, size, 8, bd, distances, optflow)? }; }
+                macro_rules! deltas_of { ($p:expr, $st:expr, $str:expr) => { splot_recon::derive_optflow_mv_deltas_into_with_kernels(backend, sink.kernels(), $p, $st, $str, size, 8, bd, distances, optflow)? }; }
                 let deltas = if !searched {
                     for (r, p) in [&mut *p0, &mut *p1].into_iter().enumerate() {
                         initial_luma_prediction::<_, 0>(backend, &luma[r], (at, size), mvs[r], Some((cands[r], size)), p)?;

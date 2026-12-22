@@ -10,8 +10,8 @@
 //! of SADs wrap in `u32` on both paths.
 
 use fearless_simd::{
-    Bytes as _, Level, Simd, SimdBase, SimdCombine as _, SimdInt, SimdIntWiden as _, SimdMask as _,
-    SimdNarrow as _, SimdSplit as _, SimdWiden as _, dispatch, u8x16, u16x16, u32x4, u64x2,
+    Bytes as _, Simd, SimdBase, SimdCombine as _, SimdInt, SimdIntWiden as _, SimdMask as _,
+    SimdNarrow as _, SimdSplit as _, SimdWiden as _, u8x16, u16x16, u32x4, u64x2,
 };
 
 use super::{load_last_u8x32, store_last};
@@ -95,8 +95,19 @@ pub(super) fn sad8x8_x4_simd(
         out.fill([u32::MAX; WAYS]);
         return;
     }
+    if splot_recon::encode_v4::motion::sad8x8_x4_v4(
+        crate::kernel_selection(),
+        src,
+        src_stride,
+        refs,
+        ref_stride,
+        cols,
+        out,
+    ) {
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
-    if let Some(t) = Level::baseline().as_avx2() {
+    if let Some(t) = crate::simd_backend().and_then(splot_core::simd::SimdBackend::avx2_token) {
         use core::arch::x86_64::*;
         fearless_simd::kernel!(
             /// Each 128-bit half scores a separate offset. The two qwords within it score adjacent blocks.
@@ -255,7 +266,7 @@ pub(super) fn sad8x8_x4_simd(
         );
         return neon_grid(t, (src, src_stride), (refs, ref_stride), cols, out);
     }
-    dispatch!(Level::baseline(), simd => {
+    super::encode_simd!(simd => {
         let wide = |row: &[u8]| {
             let (lo, hi) = u8x16::from_slice(simd, &row[..16]).widen();
             lo.combine(hi)
@@ -329,7 +340,7 @@ pub(super) fn sad_quads_scalar(input: &[[u32; WAYS]], cols: usize, out: &mut [[u
 /// [`sad_quads_scalar`] in [`WAYS`] `u32` lanes.
 pub(super) fn sad_quads_simd(input: &[[u32; WAYS]], cols: usize, out: &mut [[u32; WAYS]]) {
     let (half_cols, half_rows) = (cols / 2, input.len() / cols.max(1) / 2);
-    dispatch!(Level::baseline(), simd => {
+    super::encode_simd!(simd => {
         let load = |i: usize| u32x4::load_array_ref(simd, &input[i]);
         for (index, sum) in out.iter_mut().enumerate().take(half_cols * half_rows) {
             let at = index / half_cols * 2 * cols + index % half_cols * 2;
@@ -356,7 +367,7 @@ pub(super) fn keep_best_scalar(sads: &[[u32; WAYS]], mv: [i16; 2], best: &mut [M
 
 /// [`keep_best_scalar`] with a lane minimum per block.
 pub(super) fn keep_best_simd(sads: &[[u32; WAYS]], mv: [i16; 2], best: &mut [Motion]) {
-    dispatch!(Level::baseline(), simd => {
+    super::encode_simd!(simd => {
         for (sads, best) in sads.iter().zip(best.iter_mut()) {
             let sads = u32x4::load_array_ref(simd, sads);
             let select = || {
@@ -408,7 +419,56 @@ pub(super) fn downscale_row_scalar(top: &[u8], bottom: &[u8], out: &mut [u8]) {
 pub(super) fn downscale_row_simd(top: &[u8], bottom: &[u8], out: &mut [u8]) {
     let len = out.len().min(top.len() / 2).min(bottom.len() / 2);
     let (top, bottom, out) = (&top[..2 * len], &bottom[..2 * len], &mut out[..len]);
-    dispatch!(Level::baseline(), simd => {
+    if splot_recon::encode_v4::motion::downscale_row_v4(crate::kernel_selection(), top, bottom, out)
+    {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if len >= 16
+        && let Some(t) = crate::simd_backend().and_then(splot_core::simd::SimdBackend::avx2_token)
+    {
+        use core::arch::x86_64::*;
+        use fearless_simd::{SimdFrom as _, u8x32};
+        fearless_simd::kernel!(
+            /// 256-bit `vpmaddubsw` 2x2 downscale producing 16 bytes per iteration.
+            #[inline]
+            fn downscale_avx2(t: Avx2, top: &[u8], bottom: &[u8], out: &mut [u8]) {
+                let len = out.len();
+                let ones = _mm256_set1_epi8(1);
+                let mut i = 0;
+                while i + 16 <= len {
+                    let t0: __m256i = u8x32::from_slice(t, &top[2 * i..2 * i + 32]).into();
+                    let b0: __m256i = u8x32::from_slice(t, &bottom[2 * i..2 * i + 32]).into();
+                    let sum = _mm256_add_epi16(
+                        _mm256_maddubs_epi16(t0, ones),
+                        _mm256_maddubs_epi16(b0, ones),
+                    );
+                    let shifted = _mm256_srli_epi16::<2>(sum);
+                    let packed = _mm256_packus_epi16(shifted, shifted);
+                    let ordered = _mm256_permute4x64_epi64::<0xd8>(packed);
+                    u8x16::simd_from(t, _mm256_castsi256_si128(ordered))
+                        .store_slice(&mut out[i..i + 16]);
+                    i += 16;
+                }
+                if !len.is_multiple_of(16) {
+                    let at = len - 16;
+                    let t0: __m256i = u8x32::from_slice(t, &top[2 * at..2 * len]).into();
+                    let b0: __m256i = u8x32::from_slice(t, &bottom[2 * at..2 * len]).into();
+                    let sum = _mm256_add_epi16(
+                        _mm256_maddubs_epi16(t0, ones),
+                        _mm256_maddubs_epi16(b0, ones),
+                    );
+                    let shifted = _mm256_srli_epi16::<2>(sum);
+                    let packed = _mm256_packus_epi16(shifted, shifted);
+                    let ordered = _mm256_permute4x64_epi64::<0xd8>(packed);
+                    u8x16::simd_from(t, _mm256_castsi256_si128(ordered))
+                        .store_slice(&mut out[at..len]);
+                }
+            }
+        );
+        return downscale_avx2(t, top, bottom, out);
+    }
+    super::encode_simd!(simd => {
         let mean = |a: u8x16<_>, b: u8x16<_>| {
             (a.pairwise_widening_add() + b.pairwise_widening_add()) >> 2
         };
@@ -436,7 +496,7 @@ pub(super) fn downscale_row_simd(top: &[u8], bottom: &[u8], out: &mut [u8]) {
 /// Rounded 2×2 means for closed-loop motion search. Each input sample is at
 /// most 1023. Repeat the last column when the width is odd.
 pub(crate) fn rounded_half_row(top: &[u16], bottom: &[u16], out: &mut [u16]) {
-    dispatch!(Level::baseline(), simd => {
+    super::encode_simd!(simd => {
         for ((a, b), dst) in top.chunks(16).zip(bottom.chunks(16)).zip(out.chunks_mut(8)) {
             let pairs = |row: &[u16]| {
                 let lanes = if row.len() == 16 {
@@ -472,12 +532,12 @@ mod tests {
     }
 
     proptest! {
-        /// Different source and reference samples and strides, every grid
-        /// shape up to 3x3, and a source or reference slice one sample short
-        /// of the grid.
+        /// Different source and reference samples and strides, grids up to
+        /// 5x3 (covering 4-block V4 lanes), and a source or reference slice one
+        /// sample short of the grid.
         #[test]
         fn sads_match_scalar(
-            (cols, rows, src_stride, ref_stride) in (1usize..4, 1usize..4, 0usize..5, 0usize..9),
+            (cols, rows, src_stride, ref_stride) in (1usize..6, 1usize..4, 0usize..5, 0usize..9),
             seed in samples(4096),
             short in 0u8..3,
         ) {
@@ -577,7 +637,7 @@ mod tests {
 
     #[test]
     fn downscale_matches_scalar_at_every_tail_length() {
-        for len in tail_lengths(16) {
+        for len in tail_lengths(16).into_iter().chain([256, 257, 289]) {
             let row = |seed| -> Vec<u8> {
                 test_samples(2 * len + 1, 8, seed)
                     .iter()

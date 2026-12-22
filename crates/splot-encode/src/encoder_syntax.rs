@@ -16,7 +16,7 @@ use core::ops::Range;
 use crate::symbol_encoder::SymbolSink;
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::{ChromaFormatIdc, SequenceHeader};
-use splot_core::simd::{SimdBackend, SimdPolicy, resolve_backend};
+use splot_core::simd::SimdBackend;
 use splot_core::symbol::Symbol;
 use splot_recon::{
     BitDepth, DequantBlockParams, InverseTransform2dOuter, PlaneId, QmFrameLevels, QuantizerDeltas,
@@ -1037,9 +1037,8 @@ impl IntraTileSyntax {
             base_q_idx,
             start.prev_segment_ids.clone(),
         )?;
-        let backend = resolve_backend(SimdPolicy::Auto)
-            .map_err(|_| EncoderSyntaxError::Unsupported("SIMD backend"))?
-            .backend();
+        let backend =
+            crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
         let mut coeff = TileCoeffContextState::default();
         coeff
             .reset_for_tile_chroma(rows.clone(), cols.clone(), chroma)

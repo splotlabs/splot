@@ -541,11 +541,11 @@ fn fast_zero_cache_rounding_thresholds_and_chroma_quality() {
 
     cache.configure(true, false);
     assert_eq!(cache.rounding_q8(true, 80), 84);
-    assert_eq!(cache.rounding_q8(true, 140), 68);
+    assert_eq!(cache.rounding_q8(true, 140), 84);
     assert_eq!(cache.rounding_q8(false, 140), 80);
 
     cache.configure(true, true);
-    assert_eq!(cache.rounding_q8(true, 140), 60);
+    assert_eq!(cache.rounding_q8(true, 140), 80);
     cache.set_screen(true);
     assert_eq!(cache.rounding_q8(true, 140), 80);
 
@@ -724,4 +724,90 @@ fn fast_me_decimated_sad_does_not_zero_skip_screen_odd_row_line() {
         max_row17_diff >= 20,
         "1px odd-row screen line must not be zero-skipped by decimated mv_sad (diff={max_row17_diff})"
     );
+}
+
+#[test]
+fn fast_md_stage3_level1_shortlist_and_compound_match() {
+    let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("1"), 2, true);
+    let (w, h) = (128usize, 96usize);
+    cfg.width = w as u32;
+    cfg.height = h as u32;
+    cfg.rate_control = RateControlMode::ConstantQp { qp: 108 };
+    cfg.preset_overrides.extend([
+        ("compound_candidates".into(), "4".into()),
+        ("compound_types".into(), "1".into()),
+        ("warp".into(), "1".into()),
+        ("estimate_residual".into(), "false".into()),
+    ]);
+    let mut frames = Vec::with_capacity(5);
+    for t in 0..5usize {
+        let mut y = vec![0u16; w * h];
+        for row in 0..h {
+            for col in 0..w {
+                let s = ((col + t * 2) * 5 + (row + t) * 7) % 180 + 32;
+                y[row * w + col] = s as u16;
+            }
+        }
+        let uv = vec![128u16; (w / 2) * (h / 2)];
+        frames.push(SourceFrame::new(&cfg, t as u64, [y, uv.clone(), uv]).unwrap());
+    }
+    let mut cfg2 = cfg.clone();
+    cfg2.threads = splot_parallel::ThreadCount::from(2);
+    let (u1, r1) = encode_base_layer(&cfg, frames.clone());
+    let (u2, r2) = encode_base_layer(&cfg2, frames);
+    assert_eq!(u1, u2, "fast_md=1 shortlist must be deterministic 1T vs 2T");
+    let decoded = decode(&u1.concat());
+    assert_same_samples(&decoded, &r1.concat(), "fast_md1_shortlist_recon");
+    assert_same_samples(&decoded, &r2.concat(), "fast_md1_shortlist_2t_recon");
+}
+
+#[test]
+fn fast_md_level2_screen_leaf_tools_deterministic() {
+    let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 3, false);
+    let (w, h) = (128usize, 96usize);
+    cfg.width = w as u32;
+    cfg.height = h as u32;
+    cfg.rate_control = RateControlMode::ConstantQp { qp: 132 };
+    cfg.preset_overrides.extend([
+        ("palette".into(), "true".into()),
+        ("fsc".into(), "true".into()),
+        ("intrabc".into(), "true".into()),
+        ("intrabc_inter".into(), "true".into()),
+        ("intrabc_local".into(), "true".into()),
+        ("min_block_log2".into(), "3,3,3,3".into()),
+    ]);
+    let base = vec![240u16; w * h];
+    let mut ui = base.clone();
+    for r in 16..48 {
+        for c in 20..88 {
+            ui[r * w + c] = if (r ^ c).trailing_zeros() >= 2 {
+                24
+            } else {
+                220
+            };
+        }
+    }
+    let mut scrolled = base.clone();
+    for r in 20..52 {
+        for c in 28..96 {
+            scrolled[r * w + c] = if ((r - 4) ^ (c - 8)).trailing_zeros() >= 2 {
+                24
+            } else {
+                220
+            };
+        }
+    }
+    let uv = vec![128u16; (w / 2) * (h / 2)];
+    let frames = vec![
+        SourceFrame::new(&cfg, 0, [base, uv.clone(), uv.clone()]).unwrap(),
+        SourceFrame::new(&cfg, 1, [ui, uv.clone(), uv.clone()]).unwrap(),
+        SourceFrame::new(&cfg, 2, [scrolled, uv.clone(), uv]).unwrap(),
+    ];
+    let mut cfg2 = cfg.clone();
+    cfg2.threads = splot_parallel::ThreadCount::from(2);
+    let (u1, r1) = encode_base_layer(&cfg, frames.clone());
+    let (u2, _) = encode_base_layer(&cfg2, frames);
+    assert_eq!(u1, u2, "fast_md=2 screen Leaf tools must match 1T vs 2T");
+    let decoded = decode(&u1.concat());
+    assert_same_samples(&decoded, &r1.concat(), "fast_md2_screen_leaf_tools");
 }

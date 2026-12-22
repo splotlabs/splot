@@ -910,9 +910,7 @@ fn prepare_filter_sink(
     let cdef_grid =
         splot_decode::codec_shared::filters::cdef::CdefUnitGrid::new(rows, cols, cdef_indices)
             .map_err(rule("cdef_idx grid"))?;
-    let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
-        .map_err(|_| EncoderSyntaxError::Unsupported("SIMD backend"))?
-        .backend();
+    let backend = crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
     let mut workspace = CurrentFrameWorkspace::new(frame.info(), 0).map_err(rule("workspace"))?;
     copy_luma_rect(
         backend,
@@ -1069,9 +1067,7 @@ pub fn pc_wiener_cell_classes(
     let across = seq
         .filter
         .is_some_and(|filter| filter.disable_loopfilters_across_tiles);
-    let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
-        .map_err(|_| EncoderSyntaxError::Unsupported("SIMD backend"))?
-        .backend();
+    let backend = crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
     let mut scratch = splot_recon::PcWienerClassifyScratch::default();
     let mut cell_out = Vec::new();
     let mut window = Vec::new();
@@ -1199,9 +1195,7 @@ pub fn merge_tiles(
         .first()
         .filter(|_| tiles.len() == tile_count(core))
         .ok_or(EncoderSyntaxError::Unsupported("one frame per tile"))?;
-    let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
-        .map_err(|_| EncoderSyntaxError::Unsupported("SIMD backend"))?
-        .backend();
+    let backend = crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
     let mut workspace = CurrentFrameWorkspace::new(first.info(), 0).map_err(rule("workspace"))?;
     for (tile, frame) in tiles.iter().enumerate() {
         let (rows, cols) = tile_ranges(core, tile)?;

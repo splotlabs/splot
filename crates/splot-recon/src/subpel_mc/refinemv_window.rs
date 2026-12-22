@@ -120,6 +120,46 @@ pub fn refinemv_search_windows_with<T: ReconSample, P: ReconSample>(
     Some(search_words(backend, words, geometry, centre, shift))
 }
 
+/// [`refinemv_search_windows_with`] using caller-selected `kernels`.
+#[doc(hidden)]
+#[must_use]
+#[expect(clippy::too_many_arguments)]
+#[inline]
+pub fn refinemv_search_windows_with_kernels<T: ReconSample, P: ReconSample>(
+    backend: SimdBackend,
+    kernels: crate::KernelSelection,
+    planes: [&SearchPlane<'_, T>; 2],
+    starts: [[i32; 2]; 2],
+    size: [usize; 2],
+    allow_center: bool,
+    bit_depth: BitDepth,
+    [first, second]: [&mut [P; REFINEMV_SEARCH_AREA]; 2],
+) -> Option<(i32, i32)> {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(v4) = kernels.avx512_v4()
+        && matches!(size, [16 | 24, 16 | 24])
+        && bit_depth == BitDepth::Eight
+        && let (Some(a), Some(b)) = (
+            P::u8_slice_mut(&mut first[..]),
+            P::u8_slice_mut(&mut second[..]),
+        )
+    {
+        let mut wins = [a, b];
+        return search_windows_u8_v4(backend, v4, &planes, &starts, size, allow_center, &mut wins);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = kernels;
+    refinemv_search_windows_with(
+        backend,
+        planes,
+        starts,
+        size,
+        allow_center,
+        bit_depth,
+        [first, second],
+    )
+}
+
 #[inline(never)]
 fn predict_words<T: ReconSample, P: ReconSample>(
     backend: SimdBackend,
@@ -199,6 +239,43 @@ pub(super) fn search_bytes(
         backend,
         simd => search_window::generic::search(simd, windows, geometry, allow_center)
     )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn search_windows_u8_v4<T: ReconSample>(
+    backend: SimdBackend,
+    v4: splot_core::simd::Avx512V4,
+    planes: &[&SearchPlane<'_, T>; 2],
+    starts: &[[i32; 2]; 2],
+    size: [usize; 2],
+    allow_center: bool,
+    windows: &mut [&mut [u8]; 2],
+) -> Option<(i32, i32)> {
+    search_window::bilinear_window_u8_v4(backend, v4, planes[0], starts[0], size, windows[0])?;
+    search_window::bilinear_window_u8_v4(backend, v4, planes[1], starts[1], size, windows[1])?;
+    Some(search_bytes_v4(
+        backend,
+        v4,
+        [windows[0], windows[1]],
+        [size[0], size[1] - 4],
+        allow_center,
+    ))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(super) fn search_bytes_v4(
+    backend: SimdBackend,
+    v4: splot_core::simd::Avx512V4,
+    windows: [&[u8]; 2],
+    geometry: [usize; 2],
+    allow_center: bool,
+) -> (i32, i32) {
+    if geometry[0] == 16 {
+        return crate::avx512_v4::refinemv_search_bytes(v4, windows, geometry, allow_center);
+    }
+    search_bytes(backend, windows, geometry, allow_center)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -295,10 +372,146 @@ pub(super) fn predict_window<T: ReconSample, P: ReconSample>(
     window: &mut [P],
 ) -> Option<()> {
     let (plan, size) = (&plan(view, params)?, [params.w, params.h]);
+    #[cfg(target_arch = "x86_64")]
+    if let Some(tok) = backend.avx2_token()
+        && let (Some(src), Some(dst)) =
+            (T::u16_slice(view.samples()), P::u16_slice_mut(&mut *window))
+    {
+        avx2::window_u16(tok, src, plan, size, dst);
+        return Some(());
+    }
     splot_core::with_simd!(backend, simd => {
         generic::window(simd, view.samples(), plan, size, window);
     });
     Some(())
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use core::arch::x86_64::*;
+
+    use fearless_simd::{SimdBase as _, SimdFrom as _, u8x16, u16x8, u16x16};
+
+    use super::{Plan, lanes_at};
+
+    #[inline]
+    fn word_shuf(tap: i8, [a, lo, hi]: [i8; 3]) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        let mut lane = 0;
+        while lane < 8 {
+            let idx = ((lane as i8) + tap + a).clamp(lo, hi) as u8;
+            out[2 * lane] = 2 * idx;
+            out[2 * lane + 1] = 2 * idx + 1;
+            lane += 1;
+        }
+        out
+    }
+
+    fearless_simd::kernel!(
+        #[inline(never)]
+        pub(super) fn window_u16(
+            tok: Avx2,
+            source: &[u16],
+            plan: &Plan,
+            size: [usize; 2],
+            output: &mut [u16],
+        ) {
+            let [w, h] = size;
+            let [h_phase, v_phase] = plan.phases.map(u16::from);
+            let lw = _mm256_set1_epi16((16 - h_phase) as i16);
+            let rw = _mm256_set1_epi16(h_phase as i16);
+            let vw = _mm256_set1_epi16((v_phase << 11) as i16);
+            let c8 = _mm256_set1_epi16(8);
+            let shuf01_l = _mm256_set_m128i(
+                u8x16::load_array(tok, word_shuf(0, plan.taps[1][0])).into(),
+                u8x16::load_array(tok, word_shuf(0, plan.taps[0][0])).into(),
+            );
+            let shuf01_r = _mm256_set_m128i(
+                u8x16::load_array(tok, word_shuf(1, plan.taps[1][1])).into(),
+                u8x16::load_array(tok, word_shuf(1, plan.taps[0][1])).into(),
+            );
+            let load8 = |at: u32| -> __m128i {
+                lanes_at::<u16, 8>(source, at).map_or(_mm_setzero_si128(), |c| {
+                    u16x8::load_array_ref(tok, c).into()
+                })
+            };
+            let horiz16 = |row: u32| -> __m256i {
+                let l = _mm256_shuffle_epi8(
+                    _mm256_set_m128i(load8(plan.at(row, 1, 0)), load8(plan.at(row, 0, 0))),
+                    shuf01_l,
+                );
+                let r = _mm256_shuffle_epi8(
+                    _mm256_set_m128i(load8(plan.at(row, 1, 1)), load8(plan.at(row, 0, 1))),
+                    shuf01_r,
+                );
+                _mm256_add_epi16(_mm256_mullo_epi16(l, lw), _mm256_mullo_epi16(r, rw))
+            };
+            let blend16 = |top: __m256i, bot: __m256i| -> __m256i {
+                let delta = _mm256_sub_epi16(bot, top);
+                let scaled = _mm256_mulhi_epi16(_mm256_add_epi16(delta, delta), vw);
+                _mm256_srli_epi16::<4>(_mm256_add_epi16(_mm256_add_epi16(top, scaled), c8))
+            };
+            let mut src_row = plan.first_row();
+            let mut top01 = horiz16(src_row);
+            if w == 16 {
+                for row in 0..h - 1 {
+                    let next = plan.next_row(src_row, row + 1);
+                    let bot01 = if next == src_row {
+                        top01
+                    } else {
+                        horiz16(next)
+                    };
+                    if let Some(slot) = output
+                        .get_mut(row * 16..)
+                        .and_then(<[u16]>::first_chunk_mut::<16>)
+                    {
+                        u16x16::simd_from(tok, blend16(top01, bot01)).store_array(slot);
+                    }
+                    src_row = next;
+                    top01 = bot01;
+                }
+                return;
+            }
+            let lw128 = _mm256_castsi256_si128(lw);
+            let rw128 = _mm256_castsi256_si128(rw);
+            let vw128 = _mm256_castsi256_si128(vw);
+            let c8_128 = _mm256_castsi256_si128(c8);
+            let shuf2_l: __m128i = u8x16::load_array(tok, word_shuf(0, plan.taps[2][0])).into();
+            let shuf2_r: __m128i = u8x16::load_array(tok, word_shuf(1, plan.taps[2][1])).into();
+            let horiz8 = |row: u32| -> __m128i {
+                let l = _mm_shuffle_epi8(load8(plan.at(row, 2, 0)), shuf2_l);
+                let r = _mm_shuffle_epi8(load8(plan.at(row, 2, 1)), shuf2_r);
+                _mm_add_epi16(_mm_mullo_epi16(l, lw128), _mm_mullo_epi16(r, rw128))
+            };
+            let mut top2 = horiz8(src_row);
+            for row in 0..h - 1 {
+                let next = plan.next_row(src_row, row + 1);
+                let (bot01, bot2) = if next == src_row {
+                    (top01, top2)
+                } else {
+                    (horiz16(next), horiz8(next))
+                };
+                if let Some(slot) = output
+                    .get_mut(row * 24..)
+                    .and_then(<[u16]>::first_chunk_mut::<16>)
+                {
+                    u16x16::simd_from(tok, blend16(top01, bot01)).store_array(slot);
+                }
+                let d2 = _mm_sub_epi16(bot2, top2);
+                let s2 = _mm_mulhi_epi16(_mm_add_epi16(d2, d2), vw128);
+                let b2 = _mm_srli_epi16::<4>(_mm_add_epi16(_mm_add_epi16(top2, s2), c8_128));
+                if let Some(slot) = output
+                    .get_mut(row * 24 + 16..)
+                    .and_then(<[u16]>::first_chunk_mut::<8>)
+                {
+                    u16x8::simd_from(tok, b2).store_array(slot);
+                }
+                src_row = next;
+                top01 = bot01;
+                top2 = bot2;
+            }
+        }
+    );
 }
 
 pub(super) mod generic {

@@ -6,9 +6,7 @@
 //! row and the primary coefficients `x` at the layout's output positions; the
 //! outputs go to the input positions and every other coefficient is zero.
 
-use fearless_simd::{
-    Level, SimdBase as _, SimdCombine as _, SimdWiden as _, dispatch, i8x16, i32x8,
-};
+use fearless_simd::{SimdBase as _, SimdCombine as _, SimdWiden as _, i8x16, i32x8};
 
 use splot_recon::SecondaryTransformLayout;
 use splot_recon::math::round2_signed_i32;
@@ -81,7 +79,7 @@ pub(crate) fn forward_simd(
     let x = gather(layout, coeffs)?;
     let x = &x[..layout.width];
     let mut sums = [0; 32];
-    dispatch!(Level::baseline(), simd => {
+    super::encode_simd!(simd => {
         for (sum, row) in sums
             .iter_mut()
             .zip(layout.kernel.chunks_exact(layout.width))
@@ -105,8 +103,8 @@ pub(crate) fn forward_simd(
 mod tests {
     use proptest::prelude::*;
     use splot_recon::{
-        BitDepth, KernelSelection, SecondaryInverseTransform, TransformClass,
-        secondary_inverse_transform_with, secondary_transform_layout,
+        BitDepth, SecondaryInverseTransform, TransformClass, secondary_inverse_transform_with,
+        secondary_transform_layout,
     };
 
     use super::*;
@@ -177,7 +175,7 @@ mod tests {
             }
             secondary_inverse_transform_with(
                 crate::test_simd_backend(),
-                KernelSelection::default(),
+                crate::kernel_selection(),
                 &mut coeffs,
                 &params,
             )

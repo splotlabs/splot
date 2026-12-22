@@ -4,7 +4,7 @@
 //! AV2 Annex D.5 alpha blending within the intersection of texture and alpha rows.
 #![allow(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 
-use fearless_simd::{Simd, prelude::*, u8x16, u16x8, u32x4, u32x8};
+use fearless_simd::{Simd, prelude::*, u8x16, u16x8, u16x16, u32x4, u32x8};
 use splot_core::simd::SimdBackend;
 
 use crate::error::{len_err, ovf};
@@ -92,8 +92,16 @@ impl<T: IntraLaneSample> AtlasSample for T {
             let first_num = u64::from(first) * u64::from(src_w);
             let (mut idx, mut phase) = (first_num / wid, first_num % wid);
             if width == src_w && step == 2 {
-                for (grp, dst) in out.chunks_mut(8).enumerate() {
-                    let s = first as usize + grp * 16;
+                let (chunks16, rest) = out.as_chunks_mut::<16>();
+                for i in 0..chunks16.len() {
+                    let s = first as usize + i * 32;
+                    let lo = load16(simd, &source[s..]);
+                    let hi = load16(simd, source.get(s + 16..).unwrap_or(&[]));
+                    T::store16(simd, simd.unzip_low_u16x16(lo, hi), &mut chunks16[i]);
+                }
+                let base = first as usize + chunks16.len() * 32;
+                for (grp, dst) in rest.chunks_mut(8).enumerate() {
+                    let s = base + grp * 16;
                     let lo = load(simd, &source[s..]);
                     let hi = load(simd, source.get(s + 8..).unwrap_or(&[]));
                     store(simd, simd.unzip_low_u16x8(lo, hi), dst);
@@ -177,6 +185,82 @@ fn load<S: Simd, T: IntraLaneSample>(simd: S, src: &[T]) -> u16x8<S> {
     T::load8(simd, &padded)
 }
 
+fn load16<S: Simd, T: IntraLaneSample>(simd: S, src: &[T]) -> u16x16<S> {
+    if let Some(full) = src.first_chunk::<16>() {
+        return T::load16(simd, full);
+    }
+    let mut padded = [T::default(); 16];
+    let n = src.len().min(16);
+    padded[..n].copy_from_slice(&src[..n]); // splot-copy-ok: pad a partial SIMD load
+    T::load16(simd, &padded)
+}
+
+#[cfg(target_arch = "x86_64")]
+fearless_simd::kernel!(
+    /// Blends 16 10-bit/mixed samples via 256-bit `vpmulld` + `vpackusdw`.
+    #[inline]
+    fn blend_wide16_avx2(
+        t: Avx2,
+        bg: u16x16<fearless_simd::Avx2>,
+        fg: u16x16<fearless_simd::Avx2>,
+        wts: u16x16<fearless_simd::Avx2>,
+        depth: u32,
+    ) -> u16x16<fearless_simd::Avx2> {
+        use core::arch::x86_64::{
+            __m256i, _mm256_add_epi32, _mm256_castsi256_si128, _mm256_cvtepu16_epi32,
+            _mm256_extracti128_si256, _mm256_mullo_epi32, _mm256_packus_epi32,
+            _mm256_permute4x64_epi64, _mm256_set1_epi32, _mm256_slli_epi32, _mm256_srli_epi32,
+            _mm256_sub_epi32,
+        };
+        use fearless_simd::SimdInto;
+        let bg_v: __m256i = bg.into();
+        let fg_v: __m256i = fg.into();
+        let w_v: __m256i = wts.into();
+        let bg_lo = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(bg_v));
+        let fg_lo = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(fg_v));
+        let w_lo = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(w_v));
+        let bg_hi = _mm256_cvtepu16_epi32(_mm256_extracti128_si256::<1>(bg_v));
+        let fg_hi = _mm256_cvtepu16_epi32(_mm256_extracti128_si256::<1>(fg_v));
+        let w_hi = _mm256_cvtepu16_epi32(_mm256_extracti128_si256::<1>(w_v));
+        let (res_lo, res_hi) = if depth == 8 {
+            let bias = _mm256_set1_epi32(128);
+            let lo = _mm256_srli_epi32::<8>(_mm256_add_epi32(
+                _mm256_add_epi32(
+                    _mm256_slli_epi32::<8>(bg_lo),
+                    _mm256_mullo_epi32(_mm256_sub_epi32(fg_lo, bg_lo), w_lo),
+                ),
+                bias,
+            ));
+            let hi = _mm256_srli_epi32::<8>(_mm256_add_epi32(
+                _mm256_add_epi32(
+                    _mm256_slli_epi32::<8>(bg_hi),
+                    _mm256_mullo_epi32(_mm256_sub_epi32(fg_hi, bg_hi), w_hi),
+                ),
+                bias,
+            ));
+            (lo, hi)
+        } else {
+            let bias = _mm256_set1_epi32(512);
+            let lo = _mm256_srli_epi32::<10>(_mm256_add_epi32(
+                _mm256_add_epi32(
+                    _mm256_slli_epi32::<10>(bg_lo),
+                    _mm256_mullo_epi32(_mm256_sub_epi32(fg_lo, bg_lo), w_lo),
+                ),
+                bias,
+            ));
+            let hi = _mm256_srli_epi32::<10>(_mm256_add_epi32(
+                _mm256_add_epi32(
+                    _mm256_slli_epi32::<10>(bg_hi),
+                    _mm256_mullo_epi32(_mm256_sub_epi32(fg_hi, bg_hi), w_hi),
+                ),
+                bias,
+            ));
+            (lo, hi)
+        };
+        _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(res_lo, res_hi)).simd_into(t)
+    }
+);
+
 fn blend<S: Simd, T: IntraLaneSample, A: IntraLaneSample>(
     simd: S,
     canvas: &mut [T],
@@ -187,10 +271,56 @@ fn blend<S: Simd, T: IntraLaneSample, A: IntraLaneSample>(
     splot_core::in_scope!(simd, {
         let alpha_max = 1 << depth;
         let bias = u32x4::splat(simd, alpha_max / 2);
-        for ((out, fg), mask) in canvas
+        let (out16, out_rest) = canvas.as_chunks_mut::<16>();
+        let (fg16, fg_rest) = texture.as_chunks::<16>();
+        let (al16, al_rest) = alpha.as_chunks::<16>();
+        let n16 = out16.len().min(fg16.len()).min(al16.len());
+        if T::MAX_VALUE == 255 && A::MAX_VALUE == 255 {
+            let half = u16x16::splat(simd, 128);
+            for i in 0..n16 {
+                let wts = A::load16(simd, &al16[i]);
+                let bg = T::load16(simd, &out16[i]);
+                let front = T::load16(simd, &fg16[i]);
+                let res = ((bg << 8) + (front - bg) * wts + half) >> 8;
+                T::store16(simd, res, &mut out16[i]);
+            }
+        } else {
+            #[cfg(target_arch = "x86_64")]
+            let handled = if let Some(t) = simd.level().as_avx2() {
+                for i in 0..n16 {
+                    let wts = A::load16(t, &al16[i]);
+                    let bg = T::load16(t, &out16[i]);
+                    let front = T::load16(t, &fg16[i]);
+                    let res = blend_wide16_avx2(t, bg, front, wts, depth);
+                    T::store16(t, res, &mut out16[i]);
+                }
+                true
+            } else {
+                false
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let handled = false;
+            if !handled {
+                let amax16 = u16x8::splat(simd, alpha_max as u16);
+                for i in 0..n16 {
+                    for half in 0..2 {
+                        let off = half * 8;
+                        let wts = load(simd, &al16[i][off..off + 8]);
+                        let bg = load(simd, &out16[i][off..off + 8]);
+                        let front = load(simd, &fg16[i][off..off + 8]);
+                        let (bg_lo, bg_hi) = bg.widening_mul(amax16 - wts);
+                        let (fg_lo, fg_hi) = front.widening_mul(wts);
+                        let res = ((bg_lo + fg_lo + bias) >> depth)
+                            .narrow((bg_hi + fg_hi + bias) >> depth);
+                        store(simd, res, &mut out16[i][off..off + 8]);
+                    }
+                }
+            }
+        }
+        for ((out, fg), mask) in out_rest
             .chunks_mut(8)
-            .zip(texture.chunks(8))
-            .zip(alpha.chunks(8))
+            .zip(fg_rest.chunks(8))
+            .zip(al_rest.chunks(8))
         {
             let (wts, bg, front) = (load(simd, mask), load(simd, out), load(simd, fg));
             let res = if T::MAX_VALUE == 255 && A::MAX_VALUE == 255 {

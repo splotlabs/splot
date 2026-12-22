@@ -4,7 +4,7 @@
 //! Hashes of 8x8 sample blocks at every position: a polynomial hash of each
 //! eight-sample row run, then of eight row hashes down a column.
 
-use fearless_simd::{Level, Simd, SimdBase as _, dispatch, u32x8};
+use fearless_simd::{Simd, SimdBase as _, u32x8};
 
 use super::{last_group, load_last_u32x8, load_u16_as_u32, store_last};
 
@@ -63,7 +63,7 @@ pub(crate) fn row_hashes_scalar(row: &[u16], out: &mut [u32]) {
 
 /// [`row_hashes_scalar`] over eight positions per step.
 pub(crate) fn row_hashes_simd(row: &[u16], out: &mut [u32]) {
-    dispatch!(Level::baseline(), simd => row_hashes_kernel(simd, row, out));
+    super::encode_simd!(simd => row_hashes_kernel(simd, row, out));
 }
 
 /// The samples the hashes of one group of positions read.
@@ -111,7 +111,7 @@ pub(crate) fn column_hashes_scalar(rows: [&[u32]; HASH_SIDE], out: &mut [u32]) {
 
 /// [`column_hashes_scalar`] over eight positions per step.
 pub(crate) fn column_hashes_simd(rows: [&[u32]; HASH_SIDE], out: &mut [u32]) {
-    dispatch!(Level::baseline(), simd => column_hashes_kernel(simd, rows, out));
+    super::encode_simd!(simd => column_hashes_kernel(simd, rows, out));
 }
 
 #[inline]

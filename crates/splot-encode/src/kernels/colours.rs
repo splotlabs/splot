@@ -6,8 +6,8 @@
 //! each sample.
 
 use fearless_simd::{
-    Bytes as _, Level, Select as _, Simd, SimdBase as _, SimdMask as _, SimdNarrow as _,
-    SimdSplit as _, dispatch, i8x32, mask8x32, mask16x16, u8x16, u16x16,
+    Bytes as _, Select as _, Simd, SimdBase as _, SimdMask as _, SimdNarrow as _, SimdSplit as _,
+    i8x32, mask8x32, mask16x16, u8x16, u16x16,
 };
 
 use super::{fresh_lanes, load_last_u16x16, store_last};
@@ -36,7 +36,7 @@ pub(crate) fn colours_scalar(block: &[u16], limit: usize) -> (usize, u16) {
 /// [`colours_scalar`] in a single 16-lane pass for both range and distinct
 /// values.
 pub(crate) fn colours_simd(block: &[u16], limit: usize) -> (usize, u16) {
-    dispatch!(Level::baseline(), simd => colours_kernel(simd, block, limit))
+    super::encode_simd!(simd => colours_kernel(simd, block, limit))
 }
 
 /// Bit `2 * i` and `2 * i + 1` mirror lane `i` of a 16-lane mask so a byte
@@ -176,7 +176,7 @@ pub(crate) fn nearest_scalar(samples: &[u16], colors: &[u16], out: &mut [u8]) {
 /// palette passes its one midpoint as a one-element array, which fixes the
 /// comparison count of each vector group.
 pub(crate) fn nearest_simd(samples: &[u16], colors: &[u16], out: &mut [u8]) {
-    dispatch!(Level::baseline(), simd => nearest_kernel(simd, samples, colors, out));
+    super::encode_simd!(simd => nearest_kernel(simd, samples, colors, out));
 }
 
 #[inline]
@@ -198,9 +198,25 @@ fn nearest_kernel<S: Simd>(simd: S, samples: &[u16], colors: &[u16], out: &mut [
         None
     };
     match mids {
-        Some(PaletteMidpoints::Pair(mid)) => map_sorted_palette(simd, samples, out, [mid]),
+        Some(PaletteMidpoints::Pair(mid)) => {
+            if !splot_recon::encode_v4::misc::colours_nearest_sorted_v4(
+                crate::kernel_selection(),
+                samples,
+                &[mid],
+                out,
+            ) {
+                map_sorted_palette(simd, samples, out, [mid]);
+            }
+        }
         Some(PaletteMidpoints::Sorted { mids, count }) => {
-            map_sorted_palette(simd, samples, out, &mids[..count]);
+            if !splot_recon::encode_v4::misc::colours_nearest_sorted_v4(
+                crate::kernel_selection(),
+                samples,
+                &mids[..count],
+                out,
+            ) {
+                map_sorted_palette(simd, samples, out, &mids[..count]);
+            }
         }
         None => nearest_distances(simd, samples, first, &colors[1..], out),
     }
@@ -236,7 +252,7 @@ pub(super) fn register_nearest(
         kernels().nearest_colours(black_box(values), black_box(palette), &mut dst[..n]);
     });
     if let Some(mids) = mids {
-        dispatch!(Level::baseline(), token => {
+        super::encode_simd!(token => {
             match mids {
                 PaletteMidpoints::Pair(mid) => case.prepared(PAIR, &initial,
                     |dst| map_sorted_palette(token, black_box(values), &mut dst[..n], black_box([mid])), scalar),

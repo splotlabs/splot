@@ -9,6 +9,7 @@ use splot_core::simd::SimdBackend;
 use super::{DequantBlockParams, dequant_block_prefix, dequant_lanes, group_quantizers};
 use crate::Result;
 use crate::sample_range::zero_padded_group;
+use crate::wide_kernels::KernelSelection;
 
 const CCTX_PREC_BITS: u32 = 8;
 
@@ -30,6 +31,27 @@ pub fn dequantize_cctx_pair_with(
     params: [&DequantBlockParams; 2],
     quant: [&[i32]; 2],
     rotation: [i32; 2],
+    out: [&mut [i32]; 2],
+) -> Result<usize> {
+    dequantize_cctx_pair_with_kernels(
+        backend,
+        KernelSelection::default(),
+        params,
+        quant,
+        rotation,
+        out,
+    )
+}
+
+/// AV2 § 7.14.6 CCTX pair dequantization using `backend` and `kernels`.
+#[inline]
+#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
+pub fn dequantize_cctx_pair_with_kernels(
+    backend: SimdBackend,
+    kernels: KernelSelection,
+    params: [&DequantBlockParams; 2],
+    quant: [&[i32]; 2],
+    rotation: [i32; 2],
     [u_out, v_out]: [&mut [i32]; 2],
 ) -> Result<usize> {
     let [u, v] = params;
@@ -40,8 +62,205 @@ pub fn dequantize_cctx_pair_with(
     let v_coded = dequant_block_prefix(v, quant[1].len(), v_out.len())?;
     let coded = u_coded.max(v_coded);
     let out = [&mut u_out[..coded], &mut v_out[..coded]];
+    #[cfg(target_arch = "x86_64")]
+    if let Some(v4) = kernels.avx512_v4()
+        && coded >= 32
+        && (u.qm.is_some() || v.qm.is_some())
+        && (quant[0].is_empty() || quant[0].len() >= 16)
+        && (quant[1].is_empty() || quant[1].len() >= 16)
+    {
+        let u_qm = match &u.qm {
+            None => Some(None),
+            Some(qm) => qm.built_in_weights(quant[0].len()).map(Some),
+        };
+        let v_qm = match &v.qm {
+            None => Some(None),
+            Some(qm) => qm.built_in_weights(quant[1].len()).map(Some),
+        };
+        if let (Some(u_w), Some(v_w)) = (u_qm, v_qm) {
+            let [u_slice, v_slice] = out;
+            crate::avx512_v4::dequant_cctx_pair(
+                v4,
+                params,
+                [u_w, v_w],
+                quant,
+                rotation,
+                u_slice,
+                v_slice,
+            );
+            return Ok(coded);
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = kernels;
     splot_core::with_simd!(backend, simd => pair_groups(simd, params, quant, rotation, out))?;
     Ok(coded)
+}
+
+#[cfg(target_arch = "x86_64")]
+const IOTA_16: [i32; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn cctx_dequant16_v4(
+    params: &DequantBlockParams,
+    qm_weights: Option<&[u8]>,
+    quant: &[i32],
+    start: usize,
+    total_shift: core::arch::x86_64::__m128i,
+    bound: i32,
+) -> core::arch::x86_64::__m512i {
+    use core::arch::x86_64::{
+        _mm512_add_epi32, _mm512_cvtepu8_epi32, _mm512_maskz_permutexvar_epi32, _mm512_set1_epi32,
+        _mm512_setzero_si512,
+    };
+    if start >= quant.len() {
+        return _mm512_setzero_si512();
+    }
+    let rem = quant.len() - start;
+    let (coeff, tail_perm) = if rem >= 16 {
+        let chunk = quant[start..].first_chunk::<16>().unwrap_or(&[0; 16]);
+        (crate::avx512_v4::load_i32x16(chunk), None)
+    } else if let Some(last) = quant.last_chunk::<16>() {
+        let shift = (16 - rem) as i32;
+        let idx = _mm512_add_epi32(
+            crate::avx512_v4::load_i32x16(&IOTA_16),
+            _mm512_set1_epi32(shift),
+        );
+        let mask = (1u16 << rem) - 1;
+        let raw = crate::avx512_v4::load_i32x16(last);
+        (
+            _mm512_maskz_permutexvar_epi32(mask, idx, raw),
+            Some((mask, idx)),
+        )
+    } else {
+        return _mm512_setzero_si512();
+    };
+    let ac = params.ac_quant as i32;
+    let base = if start == 0 {
+        let first_arr = [
+            params.dc_quant as i32,
+            ac,
+            ac,
+            ac,
+            ac,
+            ac,
+            ac,
+            ac,
+            ac,
+            ac,
+            ac,
+            ac,
+            ac,
+            ac,
+            ac,
+            ac,
+        ];
+        crate::avx512_v4::load_i32x16(&first_arr)
+    } else {
+        _mm512_set1_epi32(ac)
+    };
+    let q2 = if let Some(w) = qm_weights {
+        let wv = if let Some((mask, idx)) = tail_perm {
+            if let Some(last) = w.get(..quant.len()).and_then(<[u8]>::last_chunk::<16>) {
+                let raw = _mm512_cvtepu8_epi32(crate::avx512_v4::load_u8x16(last));
+                _mm512_maskz_permutexvar_epi32(mask, idx, raw)
+            } else {
+                _mm512_setzero_si512()
+            }
+        } else {
+            let wc = w
+                .get(start..)
+                .and_then(<[u8]>::first_chunk::<16>)
+                .unwrap_or(&[0; 16]);
+            _mm512_cvtepu8_epi32(crate::avx512_v4::load_u8x16(wc))
+        };
+        super::qm_weighted_lanes_v4(base, wv)
+    } else {
+        base
+    };
+    super::dequant_lanes_v4(coeff, q2, total_shift, bound)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+pub(crate) fn dequant_cctx_pair_v4(
+    [u_params, v_params]: [&DequantBlockParams; 2],
+    [u_qm, v_qm]: [Option<&[u8]>; 2],
+    [u_quant, v_quant]: [&[i32]; 2],
+    [cos, sin]: [i32; 2],
+    u_out: &mut [i32],
+    v_out: &mut [i32],
+) {
+    use core::arch::x86_64::{
+        _mm_cvtsi32_si128, _mm512_add_epi32, _mm512_max_epi32, _mm512_min_epi32,
+        _mm512_mullo_epi32, _mm512_set1_epi32, _mm512_srai_epi32, _mm512_sub_epi32,
+    };
+    let u_bound = clamp_bound(u_params);
+    let v_bound = clamp_bound(v_params);
+    let u_shift = _mm_cvtsi32_si128(
+        (super::QUANT_TABLE_BITS + u_params.dq_denom.max(1).trailing_zeros()) as i32,
+    );
+    let v_shift = _mm_cvtsi32_si128(
+        (super::QUANT_TABLE_BITS + v_params.dq_denom.max(1).trailing_zeros()) as i32,
+    );
+    let cos_v = _mm512_set1_epi32(cos);
+    let sin_v = _mm512_set1_epi32(sin);
+    let half = _mm512_set1_epi32(1 << (CCTX_PREC_BITS - 1));
+    let u_lo = _mm512_set1_epi32(-u_bound);
+    let u_hi = _mm512_set1_epi32(u_bound - 1);
+    let v_lo = _mm512_set1_epi32(-v_bound);
+    let v_hi = _mm512_set1_epi32(v_bound - 1);
+    let coded = u_out.len().min(v_out.len());
+    let (u_chunks, u_rem) = u_out[..coded].as_chunks_mut::<16>();
+    let (v_chunks, _) = v_out[..coded].as_chunks_mut::<16>();
+    let n = u_chunks.len().min(v_chunks.len());
+    for g in 0..n {
+        let u = cctx_dequant16_v4(u_params, u_qm, u_quant, 16 * g, u_shift, u_bound);
+        let v = cctx_dequant16_v4(v_params, v_qm, v_quant, 16 * g, v_shift, v_bound);
+        let ru_sum = _mm512_sub_epi32(_mm512_mullo_epi32(u, cos_v), _mm512_mullo_epi32(v, sin_v));
+        let rv_sum = _mm512_add_epi32(_mm512_mullo_epi32(u, sin_v), _mm512_mullo_epi32(v, cos_v));
+        let ru = _mm512_srai_epi32::<{ CCTX_PREC_BITS }>(_mm512_add_epi32(
+            _mm512_add_epi32(ru_sum, _mm512_srai_epi32::<31>(ru_sum)),
+            half,
+        ));
+        let rv = _mm512_srai_epi32::<{ CCTX_PREC_BITS }>(_mm512_add_epi32(
+            _mm512_add_epi32(rv_sum, _mm512_srai_epi32::<31>(rv_sum)),
+            half,
+        ));
+        crate::avx512_v4::store_i32x16(
+            &mut u_chunks[g],
+            _mm512_min_epi32(_mm512_max_epi32(ru, u_lo), u_hi),
+        );
+        crate::avx512_v4::store_i32x16(
+            &mut v_chunks[g],
+            _mm512_min_epi32(_mm512_max_epi32(rv, v_lo), v_hi),
+        );
+    }
+    if !u_rem.is_empty()
+        && let (Some(u_last), Some(v_last)) = (
+            u_out[..coded].last_chunk_mut::<16>(),
+            v_out[..coded].last_chunk_mut::<16>(),
+        )
+    {
+        let tail_start = coded - 16;
+        let u = cctx_dequant16_v4(u_params, u_qm, u_quant, tail_start, u_shift, u_bound);
+        let v = cctx_dequant16_v4(v_params, v_qm, v_quant, tail_start, v_shift, v_bound);
+        let ru_sum = _mm512_sub_epi32(_mm512_mullo_epi32(u, cos_v), _mm512_mullo_epi32(v, sin_v));
+        let rv_sum = _mm512_add_epi32(_mm512_mullo_epi32(u, sin_v), _mm512_mullo_epi32(v, cos_v));
+        let ru = _mm512_srai_epi32::<{ CCTX_PREC_BITS }>(_mm512_add_epi32(
+            _mm512_add_epi32(ru_sum, _mm512_srai_epi32::<31>(ru_sum)),
+            half,
+        ));
+        let rv = _mm512_srai_epi32::<{ CCTX_PREC_BITS }>(_mm512_add_epi32(
+            _mm512_add_epi32(rv_sum, _mm512_srai_epi32::<31>(rv_sum)),
+            half,
+        ));
+        crate::avx512_v4::store_i32x16(u_last, _mm512_min_epi32(_mm512_max_epi32(ru, u_lo), u_hi));
+        crate::avx512_v4::store_i32x16(v_last, _mm512_min_epi32(_mm512_max_epi32(rv, v_lo), v_hi));
+    }
 }
 
 #[inline]
@@ -218,7 +437,26 @@ mod tests {
                         let written =
                             pair([&up, &vp], [&uq[..ul], &vq[..vl]], rot, [&mut uo, &mut vo])
                                 .unwrap();
-                        assert_eq!((written, uo, vo), (coded, wu, wv));
+                        assert_eq!((written, &uo, &vo), (coded, &wu, &wv));
+                        #[cfg(target_arch = "x86_64")]
+                        if crate::wide_kernels::test_support::native_avx512().is_some() {
+                            let resolved = splot_core::simd::resolve_backend(
+                                splot_core::simd::SimdPolicy::Avx512,
+                            )
+                            .expect("avx512 host");
+                            let (mut uo5, mut vo5) =
+                                (vec![i32::MAX; samples], vec![i32::MIN; samples]);
+                            let w5 = dequantize_cctx_pair_with_kernels(
+                                crate::test_backend(),
+                                KernelSelection::of(resolved),
+                                [&up, &vp],
+                                [&uq[..ul], &vq[..vl]],
+                                rot,
+                                [&mut uo5, &mut vo5],
+                            )
+                            .unwrap();
+                            assert_eq!((w5, uo5, vo5), (coded, wu, wv));
+                        }
                     }
                 }
             }

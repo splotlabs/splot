@@ -19,8 +19,8 @@
 //! and keeps the survivors.
 
 use fearless_simd::{
-    Bytes as _, Level, MaskNarrow as _, Select as _, Simd, SimdBase as _, SimdCombine as _,
-    SimdInt as _, SimdMask as _, SimdSplit as _, dispatch, mask8x16, mask16x8, u8x16, u32x8, u64x8,
+    Bytes as _, MaskNarrow as _, Select as _, Simd, SimdBase as _, SimdCombine as _, SimdInt as _,
+    SimdMask as _, SimdSplit as _, mask8x16, mask16x8, u8x16, u32x8, u64x8,
 };
 
 use crate::encoder_syntax::MAX_QUANT_MAGNITUDE;
@@ -112,7 +112,7 @@ pub(crate) fn step_scalar(prev: &[u64; TCQ_STATES], b: &Branches, lambda: u64) -
 /// Adds the branch metrics of `b` to the path costs `prev` of every state and
 /// keeps the cheaper branch into each next state (the first on a tie).
 pub(crate) fn step_simd(prev: &[u64; TCQ_STATES], b: &Branches, lambda: u64) -> Survivors {
-    dispatch!(Level::baseline(), simd => step_kernel(simd, prev, b, lambda))
+    super::encode_simd!(simd => step_kernel(simd, prev, b, lambda))
 }
 
 /// Reorders the eight even-parity and eight odd-parity branch lanes into the

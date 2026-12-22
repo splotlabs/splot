@@ -53,6 +53,7 @@ impl<S: SimdToken> CdefConstrainWide<S> {
 pub(super) const QUAD_REBASED: u8 = 0;
 pub(super) const QUAD_SIGNED: u8 = 1;
 pub(super) const QUAD_DIFFS: u8 = 2;
+pub(super) const QUAD_DIFFS_I8: u8 = 3;
 
 pub(super) fn cdef_quad_diffs_fit(filter: &CdefBlockFilter) -> bool {
     filter.sec_str < 32 && cdef_diffs_fit(filter, 255)
@@ -108,7 +109,7 @@ pub(super) fn cdef_filter_rows_u8_quad<
             let mut reach = [i8x32::splat(simd, 0); 2];
             macro_rules! tap {
                 ($view:expr, $constrain:expr) => {{
-                    if MODE == QUAD_DIFFS {
+                    if MODE == QUAD_DIFFS || MODE == QUAD_DIFFS_I8 {
                         let diff = |half: usize| {
                             let tap =
                                 cdef_row_pair::<S, STRIDE, SPAN>(simd, $view, first + 2 * half)?;
@@ -116,11 +117,16 @@ pub(super) fn cdef_filter_rows_u8_quad<
                         };
                         let diffs = [diff(0)?, diff(1)?];
                         let diff = quads.narrow(simd, diffs);
-                        let magnitude = quads.pack(simd, diffs.map(|diff| diff.abs().bitcast()));
                         if PRI && SEC {
                             reach = [reach[0].min(diff), reach[1].max(diff)];
                         }
-                        $constrain.apply_magnitude(simd, quads, diff, magnitude)
+                        if MODE == QUAD_DIFFS_I8 {
+                            $constrain.apply_diff(simd, quads, diff)
+                        } else {
+                            let magnitude =
+                                quads.pack(simd, diffs.map(|diff| diff.abs().bitcast()));
+                            $constrain.apply_magnitude(simd, quads, diff, magnitude)
+                        }
                     } else {
                         let tap = quad($view)?;
                         if PRI && SEC {
@@ -163,7 +169,7 @@ pub(super) fn cdef_filter_rows_u8_quad<
             }
             let mut offset = [cdef_round(sum[0]), cdef_round(sum[1])];
             if PRI && SEC {
-                let [below, above] = if MODE == QUAD_DIFFS {
+                let [below, above] = if MODE == QUAD_DIFFS || MODE == QUAD_DIFFS_I8 {
                     reach
                 } else {
                     let limit = u8x32::splat(simd, 127);

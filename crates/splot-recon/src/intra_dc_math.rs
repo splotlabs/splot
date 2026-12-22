@@ -9,8 +9,6 @@ use fearless_simd::{Bytes as _, Simd, SimdBase, u8x16, u16x8, u16x16};
 
 use crate::error::{len_err, ovf};
 use crate::intra::IntraRectBlockSize;
-#[cfg(target_arch = "x86_64")]
-use crate::wide_kernels::{PaethFn, WideKernels};
 use crate::{BitDepth, PlaneId, ReconError, ReconSample, Result};
 
 pub(crate) const DIV_LUT_BITS: u8 = 7;
@@ -71,7 +69,13 @@ pub(crate) trait IntraLaneSample: ReconSample + crate::SummedSample {
     fn store8<S: Simd>(simd: S, values: u16x8<S>, output: &mut [Self; 8]);
 
     #[cfg(target_arch = "x86_64")]
-    fn wide_paeth(kernels: &WideKernels) -> PaethFn<Self>;
+    fn run_paeth_v4(
+        v4: splot_core::simd::Avx512V4,
+        size: IntraRectBlockSize,
+        edges: (&[Self], &[Self], u16),
+        output: &mut [Self],
+        stride_samples: usize,
+    );
 }
 
 impl IntraLaneSample for u16 {
@@ -109,8 +113,14 @@ impl IntraLaneSample for u16 {
 
     #[cfg(target_arch = "x86_64")]
     #[inline]
-    fn wide_paeth(kernels: &WideKernels) -> PaethFn<Self> {
-        kernels.paeth_u16
+    fn run_paeth_v4(
+        v4: splot_core::simd::Avx512V4,
+        size: IntraRectBlockSize,
+        edges: (&[Self], &[Self], u16),
+        output: &mut [Self],
+        stride_samples: usize,
+    ) {
+        crate::avx512_v4::paeth_u16(v4, size, edges, output, stride_samples);
     }
 }
 
@@ -151,8 +161,14 @@ impl IntraLaneSample for u8 {
 
     #[cfg(target_arch = "x86_64")]
     #[inline]
-    fn wide_paeth(kernels: &WideKernels) -> PaethFn<Self> {
-        kernels.paeth_u8
+    fn run_paeth_v4(
+        v4: splot_core::simd::Avx512V4,
+        size: IntraRectBlockSize,
+        edges: (&[Self], &[Self], u16),
+        output: &mut [Self],
+        stride_samples: usize,
+    ) {
+        crate::avx512_v4::paeth_u8(v4, size, edges, output, stride_samples);
     }
 }
 

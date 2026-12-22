@@ -12,8 +12,8 @@ pub(crate) trait RegisteredFixture: Sized {
 }
 
 pub(crate) struct Row {
-    pub(super) selection: Selection,
-    pub(super) field: &'static str,
+    pub(crate) selection: Selection,
+    pub(crate) field: &'static str,
 }
 
 impl Row {

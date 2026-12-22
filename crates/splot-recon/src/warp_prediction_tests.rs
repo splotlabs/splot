@@ -54,6 +54,14 @@ fn warp_sections_clipped_blocks_and_models_match_oracle() {
 
 fn sections_match_oracle() {
     let (be, mut seed, rw, rh) = (crate::test_backend(), 0x1234_5678u32, 40usize, 36usize);
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+    let mut selections = vec![KernelSelection::default()];
+    #[cfg(target_arch = "x86_64")]
+    if let Some(_v4) = crate::wide_kernels::test_support::native_avx512() {
+        let resolved = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Avx512)
+            .expect("avx512 host");
+        selections.push(KernelSelection::of(resolved));
+    }
     assert!(WARPED_FILTERS.len() == 449 && warped_filter_row(0).len() == WARP_FILTER_TAPS);
     assert!(
         WarpShear::new(IDENTITY_WARP_PARAMS).is_some()
@@ -82,68 +90,78 @@ fn sections_match_oracle() {
             for (mi, &model) in models.iter().enumerate() {
                 let sh = setup_shear(model).unwrap();
                 let shear = [sh.alpha, sh.beta, sh.gamma, sh.delta];
-                for (bx, by) in [(0, 0), (8, 8), (32, 28)] {
-                    let mut prm = wp(bx, by, rw as i32, rh as i32, bd);
-                    prm.warp_params = model;
-                    let cmp = mi % 2 == 1;
-                    let r1 = if cmp {
-                        INTER_ROUND1_COMPOUND
-                    } else {
-                        INTER_ROUND1_NON_COMPOUND
-                    };
-                    let want = oracle::section_with_shear(&v16, &prm, r1, shear);
-                    let mut got = [0; 64];
-                    warp_blk(be, &v16, &prm, cmp, &mut got).unwrap();
-                    assert_eq!(got, want);
-                    if let Some(p8) = &p8 {
-                        warp_blk(be, &p8.as_plane_ref(), &prm, cmp, &mut got).unwrap();
+                for &kernels in &selections {
+                    for (bx, by) in [(0, 0), (8, 8), (32, 28)] {
+                        let mut prm = wp(bx, by, rw as i32, rh as i32, bd);
+                        prm.warp_params = model;
+                        let cmp = mi % 2 == 1;
+                        let r1 = if cmp {
+                            INTER_ROUND1_COMPOUND
+                        } else {
+                            INTER_ROUND1_NON_COMPOUND
+                        };
+                        let want = oracle::section_with_shear(&v16, &prm, r1, shear);
+                        let prep = PreparedWarpPrediction::new(&prm)
+                            .unwrap()
+                            .with_kernels(kernels);
+                        let mut got = [0; 64];
+                        prep.predict_block_into_with(be, &v16, bx, by, cmp, &mut got)
+                            .unwrap();
                         assert_eq!(got, want);
-                    }
-                }
-                let mut prm = wp(4, 4, rw as i32, rh as i32, bd);
-                prm.warp_params = model;
-                let prep = PreparedWarpPrediction::new(&prm).unwrap();
-                for (bw, bh) in [(8usize, 8usize), (16, 16), (24, 12), (12, 10)] {
-                    let (st, mut out) = (bw + 3, vec![0u16; (bw + 3) * bh]);
-                    prep.predict_clipped_into_with(be, &v16, [4, 4, bw, bh], &mut out, st)
-                        .unwrap();
-                    for sy in (0..bh).step_by(8) {
-                        for sx in (0..bw).step_by(8) {
-                            let mut sp = prm;
-                            (sp.block_x, sp.block_y) = ((4 + sx) as i32, (4 + sy) as i32);
-                            let want = oracle::section_with_shear(
-                                &v16,
-                                &sp,
-                                INTER_ROUND1_NON_COMPOUND,
-                                shear,
-                            );
-                            for row in 0..(bh - sy).min(8) {
-                                for col in 0..(bw - sx).min(8) {
-                                    assert_eq!(
-                                        out[(sy + row) * st + sx + col],
-                                        want[row * 8 + col].clamp(0, i32::from(max)) as u16
-                                    );
-                                }
-                            }
+                        if let Some(p8) = &p8 {
+                            prep.predict_block_into_with(
+                                be,
+                                &p8.as_plane_ref(),
+                                bx,
+                                by,
+                                cmp,
+                                &mut got,
+                            )
+                            .unwrap();
+                            assert_eq!(got, want);
                         }
                     }
-                    if let Some(p8) = &p8 {
-                        let mut o8 = vec![0u8; st * bh];
-                        prep.predict_clipped_into_with(
-                            be,
-                            &p8.as_plane_ref(),
-                            [4, 4, bw, bh],
-                            &mut o8,
-                            st,
-                        )
-                        .unwrap();
-                        for row in 0..bh {
-                            assert!(
-                                o8[row * st..][..bw]
-                                    .iter()
-                                    .map(|&v| u16::from(v))
-                                    .eq(out[row * st..][..bw].iter().copied())
-                            );
+                    let mut prm = wp(4, 4, rw as i32, rh as i32, bd);
+                    prm.warp_params = model;
+                    let prep = PreparedWarpPrediction::new(&prm)
+                        .unwrap()
+                        .with_kernels(kernels);
+                    for (bw, bh) in [(8usize, 8usize), (16, 16), (24, 12), (12, 10)] {
+                        let (st, mut out) = (bw + 3, vec![0u16; (bw + 3) * bh]);
+                        prep.predict_clipped_into_with(be, &v16, [4, 4, bw, bh], &mut out, st)
+                            .unwrap();
+                        let mut out8 = p8.as_ref().map(|_| vec![0u8; st * bh]);
+                        if let (Some(p8), Some(o8)) = (&p8, &mut out8) {
+                            prep.predict_clipped_into_with(
+                                be,
+                                &p8.as_plane_ref(),
+                                [4, 4, bw, bh],
+                                o8,
+                                st,
+                            )
+                            .unwrap();
+                        }
+                        for sy in (0..bh).step_by(8) {
+                            for sx in (0..bw).step_by(8) {
+                                let mut sp = prm;
+                                (sp.block_x, sp.block_y) = ((4 + sx) as i32, (4 + sy) as i32);
+                                let want = oracle::section_with_shear(
+                                    &v16,
+                                    &sp,
+                                    INTER_ROUND1_NON_COMPOUND,
+                                    shear,
+                                );
+                                for row in 0..(bh - sy).min(8) {
+                                    for col in 0..(bw - sx).min(8) {
+                                        let exp =
+                                            want[row * 8 + col].clamp(0, i32::from(max)) as u16;
+                                        assert_eq!(out[(sy + row) * st + sx + col], exp);
+                                        if let Some(o8) = &out8 {
+                                            assert_eq!(o8[(sy + row) * st + sx + col], exp as u8);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

@@ -136,7 +136,7 @@ impl FastZeroCache {
             } else if self.screen {
                 80
             } else if inter {
-                if self.non_ref { 60 } else { 68 }
+                if self.non_ref { 80 } else { 84 }
             } else {
                 80
             }

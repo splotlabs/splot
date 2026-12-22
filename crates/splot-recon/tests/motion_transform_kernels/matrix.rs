@@ -100,9 +100,11 @@ fn rectangular_motion<T: ReconSample>(
             last_y: src_h as i32 - 1,
             bit_depth: depth,
         };
+        let kernels = KernelSelection::of(resolved);
         let run = |view: &PlaneSlice<'_, T>, out: &mut [T]| {
-            let res = subpel_predict_block_strided_into_with(
+            let res = subpel_predict_block_strided_into_with_kernels(
                 resolved.backend(),
+                kernels,
                 black_box(view),
                 black_box(&params),
                 black_box(&mut out[offset..]),
@@ -238,13 +240,15 @@ pub(super) fn transform_adds<T: ReconSample>(
         };
         let reset_in_call = copy_only || !quant.is_empty();
         dst[..prediction.len()].copy_from_slice(prediction);
+        let kernels = KernelSelection::of(resolved);
         let mut run = |dst: &mut [T]| {
             if reset_in_call {
                 dst[..prediction.len()].copy_from_slice(black_box(prediction));
             }
             let added = copy_only
-                || add.add_with(
+                || add.add_with_kernels(
                     backend,
+                    kernels,
                     black_box(quant),
                     (Some(flat), depth),
                     black_box(&mut *dst),
