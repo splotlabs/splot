@@ -710,13 +710,13 @@ impl IntraFrameCoder {
         );
         if self.preset.ssim_aq > 0 {
             let size = src.plane_sizes()[0];
-            let boost = tpl::variance_boost_lambda_log2(
+            let boost = tpl::ssim_lambda_log2(
                 &src.planes()[0],
                 (size.width(), size.height()),
                 self.bit_depth,
                 grid,
                 self.preset.ssim_aq,
-                qindex,
+                Some(qindex),
             );
             for (sb_quant, lambda_log2) in quant.iter_mut().zip(boost) {
                 *sb_quant = tpl::quant_of(i32::from(sb_quant.1) + lambda_log2);
