@@ -107,6 +107,10 @@ jobs:
       - &unoptimized-decoder
         name: Build the decoder without optimization
         run: echo 'profile.dev.package.splot-decode.opt-level = 0' >> "$HOME/.cargo/config.toml"
+      # The tests of splot-recon build for minutes with optimization and run for seconds
+      # without it. The sample decodes check the optimized kernels.
+      - name: Build the reconstruction kernels without optimization
+        run: echo 'profile.dev.package.splot-recon.opt-level = 0' >> "$HOME/.cargo/config.toml"
       - run: cargo xtask ci --only tests --exclude-tests splot-decode --exclude-tests splot-encode --exclude-tests splot-cli
 
   test-decode:
@@ -604,6 +608,9 @@ jobs:
 
       - *test-profile
       - *unoptimized-decoder
+      - name: Build the reconstruction kernels without optimization
+        if: matrix.group == 'other'
+        run: echo 'profile.dev.package.splot-recon.opt-level = 0' >> "$HOME/.cargo/config.toml"
       - name: Measure coverage (summary + lcov)
         env:
           PACKAGES: ${{ matrix.packages }}
