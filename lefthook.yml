@@ -16,6 +16,7 @@ pre-commit:
 commit-msg:
   commands:
     conventional-title:
+      skip: merge
       run: subject=$(head -n1 {1}); cargo xtask check-conventional-title "$subject"
 
 pre-push:
