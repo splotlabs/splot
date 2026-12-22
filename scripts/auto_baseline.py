@@ -113,6 +113,7 @@ def measure(args, host, log, mode=None, cwd=None, monitor=False):
     env.pop("SPLOT_SEARCH_REPORT", None)
     if mode:
         env["SPLOT_SEARCH_REPORT"] = mode
+    tool = Path(args[0]).name
     if "affinity" in host:
         args = ["taskset", "--cpu-list", ",".join(map(str, host["affinity"])), *args]
     with log.open("wb") as stream, ThreadPoolExecutor(max_workers=1) as pool:
@@ -130,7 +131,7 @@ def measure(args, host, log, mode=None, cwd=None, monitor=False):
             finally:
                 stop.set()
     if child.returncode:
-        raise RuntimeError(f"{Path(args[0]).name} failed. Read {log}.")
+        raise RuntimeError(f"{tool} failed. Read {log.name} in the output directory.")
     rss = usage.ru_maxrss * (1 if host.get("system") == "Darwin" else 1024)
     cost = dict(process_ns=elapsed, peak_rss_bytes=rss, cpu_ns=round((usage.ru_utime + usage.ru_stime) * 1e9))
     if readings is not None:

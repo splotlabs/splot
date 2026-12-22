@@ -35,7 +35,8 @@ class Records(unittest.TestCase):
         args = Namespace(case="observer", input="call", media=media, threads=1, crf=30, repeat=0, profile=False)
         binaries = dict.fromkeys(("before", "after", "probe"), tool.resolve())
         samples = io.StringIO()
-        with patch.object(baseline, "snapshot", return_value={}), self.assertRaises(RuntimeError):
+        with (patch.object(baseline, "snapshot", return_value={}),
+              self.assertRaisesRegex(RuntimeError, r"Read encode\.log in the output directory\.")):
             baseline.batch(args, baseline.corpus.catalog(), binaries, {}, self.path, samples, io.StringIO(), io.StringIO())
         sample = json.loads(samples.getvalue())
         self.assertEqual(sample["status"], "failed")
