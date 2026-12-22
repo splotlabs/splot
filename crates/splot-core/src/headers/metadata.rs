@@ -8,6 +8,8 @@ use crate::error::{Error, MetadataErrorKind, Result};
 use crate::syntax::{SyntaxDescriptor, SyntaxObserver, SyntaxReader, SyntaxValue};
 use crate::types::ExtendedLayerId;
 const LAYER_VALUES: u8 = 3;
+/// `metadata_type` and the byte with `muh_header_size` (AV2 § 5.17.3).
+const MIN_GROUP_UNIT_BYTES: usize = 2;
 pub_enums! {
     /// AV2 `metadata_type` (AV2 § 6.16, Table 6.17).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,7 +252,16 @@ pub(crate) fn parse_metadata_group_with_reader<O: SyntaxObserver>(
             let err = metadata_error(sr.reader(), MetadataErrorKind::GroupUnitCountTooLarge);
             return sr.fail(count_start, Some("metadata_unit_cnt_minus_1"), err);
         }
-        let units = sr.read_loop_vec("unit", (cnt_m1 + 1) as usize, |sr, _| {
+        let count = (cnt_m1 + 1) as usize;
+        let remaining = (sr.reader().remaining_bits() / 8) as usize;
+        if count * MIN_GROUP_UNIT_BYTES > remaining {
+            let err = Error::UnexpectedEof {
+                offset: sr.byte_offset(),
+                needed: count * MIN_GROUP_UNIT_BYTES - remaining,
+            };
+            return sr.fail(count_start, Some("metadata_unit_cnt_minus_1"), err);
+        }
+        let units = sr.read_loop_vec("unit", count, |sr, _| {
             parse_metadata_group_unit(sr, obu_xlayer_id)
         })?;
         Ok(MetadataGroupObu {
@@ -934,6 +945,13 @@ mod tests {
         assert!(matches!(
             parse_metadata_group(&mut reader_at_zero(&[]), ExtendedLayerId::from_bits(0)),
             Err(Error::UnexpectedEof { .. })
+        ));
+        assert!(matches!(
+            parse_metadata_group(
+                &mut reader_at_zero(&[0x00, 0xFE, 0x7F, 4, 1, 0x80]),
+                ExtendedLayerId::from_bits(0)
+            ),
+            Err(Error::UnexpectedEof { needed: 32_763, .. })
         ));
     }
 }
