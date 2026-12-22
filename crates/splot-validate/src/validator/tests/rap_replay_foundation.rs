@@ -64,7 +64,6 @@ fn rap_replay_foundation_cases_1() {
     );
     chk!(cnt RAP_RULE, 1; td_and_seq(3), td(), fref(CLK_HEADER, 3), fref(REGULAR_TILE_GROUP_HEADER, 3));
     chk!(cnt RAP_RULE, 2; td_and_seq(3), td(), fref(CLK_HEADER, 3), td(), fref(CLK_HEADER, 3));
-    chk!(opt ext_hls_seq(3), ok RAP_RULE; td_and_seq(3), td(), fref(CLK_HEADER, 3));
     chk!(msg RAP_RULE, "multi-frame header"; td_and_seq(0), multi_frame_header_obu(0), td(), frame_obu_mfh_ref(CLK_HEADER, 1));
     chk!(msg RAP_RULE, "seq_header_id 3"; td(), seq_obu_layer(3, 1), td(), flayer(4, 1, 3));
     rap_sec!(["operating point set", "ops_id 0 for obu_xlayer_id 31"], Some("brt/unavailable-operating-point-set"); td(), global_ops_obu(false, 0, 2), seq_obu(3), td(), seq_obu(3), fref(CLK_HEADER, 3), brt_dependent_obu(31, 0, 2));
@@ -91,17 +90,6 @@ fn rap_replay_foundation_batch_2() {
     chk!(ok RAP_RULE; td(), g5(), s35(), seq_obu_layer(9, 3), td(), seq_obu_layer(9, 3), flayer(4, 3, 9), td(), g5(), flayer(7, 3, 9), td(), s35());
     rap_sec!(["local atlas segment", "atlas_segment_id 2 for obu_xlayer_id 3"], Some("atlas/local-atlas-unavailable"); td(), atlas_obu(3, 2), local_lcr_obu(3, 0, 1, Some(2)), td(), local_lcr_obu(3, 0, 1, Some(2)), flayer(4, 3, 0));
     chk!(ok RAP_RULE; td(), atlas_obu(3, 2), local_lcr_obu(3, 0, 1, Some(2)), td(), atlas_obu(3, 2), local_lcr_obu(3, 0, 1, Some(2)), flayer(4, 3, 0));
-    let opts = ValidationOptions {
-        external_hls: crate::options::ExternalHlsMode::Provided(
-            crate::options::ExternalHlsSet::new().with_operating_point_set(31, 0),
-        ),
-    };
-    assert_err_msg(
-        &validate_opts(&obus![td_and_seq(3), td(), fref(CLK_HEADER, 3)], &opts),
-        RAP_RULE,
-        "seq_header_id 3",
-    );
-
     let fg_seq = annex_b_obu(
         0x04,
         &frame_core_seq_payload(FrameCoreSeq {
@@ -130,10 +118,6 @@ fn rap_replay_foundation_batch_2() {
     ]);
     assert_err(&ru, "frame-header/film-grain-model-unavailable");
     assert!(!has_rap(&ru, "film grain model"), "{ru}");
-    assert!(!has_rap(
-        &validate_opts(&fg_only, &ext_hls_seq(0)),
-        "film grain model"
-    ));
 }
 
 pub(crate) fn clk_intra_frame_applying_grain(fgm_id: u8) -> Vec<u8> {
@@ -175,16 +159,4 @@ fn rap_replay_qm_level_only_before_rap_is_flagged() {
     ]);
     assert_err(&ru, "frame-header/qm-level-unavailable");
     assert!(!has_rap(&ru, "quantizer matrix level"), "{ru}");
-    let d = obus![
-        td_and_frame_core_seq(qseq),
-        qm_default_level_obu_chroma(0),
-        td(),
-        ras_frame_confirmed_reset(),
-        td(),
-        intra_only_frame_with_qm_reference(0)
-    ];
-    assert!(!has_rap(
-        &validate_opts(&d, &ext_hls_seq(0)),
-        "quantizer matrix level"
-    ));
 }

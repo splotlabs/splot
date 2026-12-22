@@ -6,7 +6,7 @@
 use super::*;
 use crate::{ExternalHlsError, ExternalHlsMode, ExternalHlsObjects};
 
-fn ext_opts(bytes: &[u8]) -> ValidationOptions {
+pub(super) fn ext_opts(bytes: &[u8]) -> ValidationOptions {
     ValidationOptions {
         external_hls: ExternalHlsMode::Objects(ExternalHlsObjects::from_annex_b(bytes).unwrap()),
     }

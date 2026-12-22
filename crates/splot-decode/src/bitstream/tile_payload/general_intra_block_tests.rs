@@ -172,7 +172,7 @@ fn luma_modes_mrl_fsc_palette_dip_and_truncations() {
         (&[(YM0, 0), (YMI0, 7), (S::YModeOffset { ctx: 0 }, 0)], None),
         (&[(YM0, 1)], Some(Y_SECOND_MODE_BITS)),
     ];
-    let (td, r0, r4) = (Tools::disabled(), (0, 0, SB, SB), (0, 0, 4, 4));
+    let (td, r0, r4) = (Tools::new(false, false), (0, 0, SB, SB), (0, 0, 4, 4));
     let (ee, mut s0) = (empty_edges(), at_start(&PAYLOAD));
     let m = dec_modes_at(&PAYLOAD, &mut s0, td, &ee, B64, r0, Some((SB, SB)));
     eqs! { m.y_mode => IntraYMode::Dc; m.intra_joint_mode => IntraJointMode::DC; }
@@ -320,12 +320,12 @@ fn chroma_cfl_mhccp_dpcm_and_lossless_tx_size() {
     allow_chk! { cfl_allowed_for_non_lossless;
         t_cfl => [16, 16 => true; 32, 32 => true; 33, 32 => false; 32, 33 => false];
         c444 => [16, 16 => true; 17, 16 => false]; c422 => [32, 16 => true; 32, 17 => false];
-        Tools::disabled() => [16, 16 => false];
+        Tools::new(false, false) => [16, 16 => false];
     }
     allow_chk! { mhccp_allowed_for_chroma_mode;
         t_mh => [4, 4 => true; 16, 16 => true; 2, 2 => false; 17, 16 => false];
         m444 => [2, 2 => true; 1, 1 => false; 8, 8 => true; 9, 8 => false];
-        m422 => [2, 2 => true; 16, 8 => true; 16, 9 => false]; Tools::disabled() => [4, 4 => false];
+        m422 => [2, 2 => true; 16, 8 => true; 16, 9 => false]; Tools::new(false, false) => [4, 4 => false];
     }
     let p_cfl = encs! { ISCFL0 => 1; S::CflIndex => 1 };
     let (res, cnt) = dec_chroma(&p_cfl, t_cfl, c0(), B64, (SB, SB));
@@ -366,7 +366,7 @@ fn chroma_cfl_mhccp_dpcm_and_lossless_tx_size() {
             enc.write_literal(u32::from(uv_idx), UV_MODE_IDX_BITS)
                 .unwrap();
         });
-        let (res, cnt) = dec_chroma(&pay, Tools::disabled(), c0(), B64, (SB, SB));
+        let (res, cnt) = dec_chroma(&pay, Tools::new(false, false), c0(), B64, (SB, SB));
         ok! { matches!(res.unwrap_err(), GeneralIntraBlockModeError::InvalidUvMode { uv_mode } if uv_mode == CHROMA_MODE_COUNT - 1 + uv_idx); cnt == 4; }
     }
     let ll420 = Tools::new(true, true).with_lossless(true);

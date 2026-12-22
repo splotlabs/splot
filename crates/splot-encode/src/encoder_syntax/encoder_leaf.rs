@@ -16,9 +16,7 @@ use std::sync::Arc;
 
 use splot_core::headers::frame::InterpolationFilter as FrameInterpolationFilter;
 use splot_core::headers::frame::{FrameHeaderCore, FrameType, TipFrameMode};
-use splot_core::headers::sequence::{
-    ChromaFormatIdc, DrlReorder, SequenceHeader, SequencePartitionConfig, SuperblockSize,
-};
+use splot_core::headers::sequence::{ChromaFormatIdc, DrlReorder, SequenceHeader};
 use splot_core::span::ByteOffset;
 use splot_recon::PlaneId as ReconPlaneId;
 use splot_recon::{
@@ -467,13 +465,10 @@ impl EncoderInterTile {
         (rows, cols): (core::ops::Range<usize>, core::ops::Range<usize>),
         (qindex, bit_depth): (u32, BitDepth),
     ) -> core::result::Result<Self, &'static str> {
-        let (Some(inter), Some(tail), Some(seq_inter)) = (
-            core.inter.as_ref(),
-            core.inter_tail.as_ref(),
-            sequence.inter.as_ref(),
-        ) else {
+        let (Some(inter), Some(tail)) = (core.inter.as_ref(), core.inter_tail.as_ref()) else {
             return Err("incomplete inter frame header");
         };
+        let seq_inter = &sequence.inter;
         let refused = [
             (
                 !matches!(
@@ -503,13 +498,7 @@ impl EncoderInterTile {
         if ref_frame_idx.is_empty() || inter.num_total_refs != Some(ref_frame_idx.len() as u32) {
             return Err("an inter frame without references");
         }
-        let sb_h4 = frame_superblock_h4(
-            sequence.partition.as_ref().map_or(
-                SuperblockSize::Block64x64,
-                SequencePartitionConfig::seq_sb_size,
-            ),
-            false,
-        );
+        let sb_h4 = frame_superblock_h4(sequence.partition.seq_sb_size(), false);
         let mut grid = NeighbourMvGrid::default();
         let size = core.frame_size.ok_or("incomplete inter frame header")?;
         let (mi_rows, mi_cols) = (
@@ -1061,10 +1050,7 @@ impl EncoderInterTile {
             &residual.coeffs,
             self.qindex,
             true,
-            self.sequence
-                .transform_quant_entropy
-                .is_some_and(|tq| tq.enable_inter_ddt)
-                && !use_intrabc,
+            self.sequence.transform_quant_entropy.enable_inter_ddt && !use_intrabc,
             self.bit_depth,
         )
     }
@@ -1148,10 +1134,7 @@ impl EncoderInterTile {
 
     /// Whether the sequence enables `enable_tip_refinemv`.
     fn tip_refinemv(&self) -> bool {
-        self.sequence
-            .inter
-            .as_ref()
-            .is_some_and(|inter| inter.enable_tip_refinemv)
+        self.sequence.inter.enable_tip_refinemv
     }
 
     /// The decoder's refined motion of the compound block `placed` with

@@ -1,25 +1,19 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Bounded stream planning for raw Annex B and IVF inputs, and the forward-only temporal-unit source the decode loop reads them through.
+//! The bounded, forward-only temporal-unit source through which the decode loop reads raw Annex B and IVF inputs.
 
 use std::io::{Read, Take};
 use std::sync::Arc;
 
 use splot_core::annexb::{AnnexBObuCursor, ObuEnvelope};
-use splot_core::ivf::{
-    IvfError, IvfFrameCursor, IvfFrameRead, IvfHeader, is_ivf, parse_ivf_header,
-};
+use splot_core::ivf::{IvfError, IvfHeader};
 use splot_core::span::ByteOffset;
-use splot_core::stream::BitstreamFormat;
 use splot_core::stream_reader::{ReaderError, TemporalUnitReader};
 
-use crate::bitstream::stream_plan::{
-    DecodeIvfFrameContext, DecodeStreamPlan, PlanBuilder, check_ivf_codec, issue_from_ivf_error,
-    ivf_frame_context, payload_error,
-};
+use crate::bitstream::stream_plan::{DecodeIvfFrameContext, check_ivf_codec, issue_from_ivf_error};
 use crate::error::{DecodeError, Result};
-use crate::{DecodeLimitName, DecodeLimits, DecodeOptions};
+use crate::{DecodeLimitName, DecodeLimits};
 
 pub_structs! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -155,7 +149,7 @@ bs_fns! {
         if let Some(pts) = pts {
             limits.ensure(DecodeLimitName::MaxIvfFrameRecords, index as u64 + 1)?;
             if unit_len == 0 { return Ok(None); }
-            (props, ivf_frame) = (props.with_pts(pts.cast_signed()), Some(DecodeIvfFrameContext::new(index, unit_offset, unit_len as u32, pts)));
+            (props, ivf_frame) = (props.with_pts(pts.cast_signed()), Some(DecodeIvfFrameContext::new(index, unit_offset, unit_len as u32)));
         }
         let out = SourceUnit { bytes: UnitBytes::new(Arc::clone(&buffers[idx]), unit_offset.get()), ivf_frame, props };
         *last_len = unit_len;
@@ -166,36 +160,6 @@ bs_fns! {
     fn clear_if_unique(slot: &mut Arc<Vec<u8>>) => { if let Some(buf) = Arc::get_mut(slot) { *buf = Vec::new(); } };
     fn oversize_threshold(len: usize) -> usize => len.max(16 * 1024).saturating_mul(4);
     pub(crate) fn recycle<'b>(mut obus: Vec<ObuEnvelope<'_>>) -> Vec<ObuEnvelope<'b>> => { obus.clear(); obus.into_iter().map_while(|_| None).collect() };
-    pub(crate) fn plan_byte_stream(bytes: &[u8], options: &DecodeOptions) -> Result<DecodeStreamPlan> => {
-        let len = bytes.len() as u64;
-        if !is_ivf(bytes) {
-            let mut b = PlanBuilder::new(BitstreamFormat::AnnexB, len, options)?;
-            if let Some(e) = b.read_obus(bytes, None, &mut Vec::new())? { return Err(payload_error(None, &e)); }
-            return b.finish(&[]);
-        }
-        let mut b = PlanBuilder::new(BitstreamFormat::Ivf, len, options)?;
-        let header = parse_ivf_header(bytes).map_err(|e| ivf_malformed(&e))?;
-        let mut cursor = IvfFrameCursor::new(bytes, header);
-        let (mut warning, mut roles) = (None, Vec::new());
-        loop {
-            let frame = match cursor.next_frame_record() {
-                Ok(IvfFrameRead::Frame(frame)) => frame,
-                Ok(IvfFrameRead::Warning(found)) => { warning = Some(found); break; }
-                Ok(IvfFrameRead::End) => break,
-                Err(err) => {
-                    if let IvfError::TruncatedFramePayload { frame_index, .. } = err { options.limits().ensure(DecodeLimitName::MaxIvfFrameRecords, frame_index as u64 + 1)?; }
-                    return Err(ivf_malformed(&err));
-                }
-            };
-            options.limits().ensure(DecodeLimitName::MaxIvfFrameRecords, frame.index as u64 + 1)?;
-            if let Some(e) = b.read_obus(frame.payload, Some(ivf_frame_context(frame)), &mut roles)? {
-                check_ivf_codec(header)?;
-                return Err(payload_error(Some(frame.index), &e));
-            }
-        }
-        check_ivf_codec(header)?;
-        b.finish(warning.as_slice())
-    };
     pub(crate) fn fill_buffer(buffers: &mut Vec<Arc<Vec<u8>>>, bytes: &[u8]) -> Arc<Vec<u8>> => {
         let idx = free_buffer(buffers, bytes.len());
         if let Some(stored) = Arc::get_mut(&mut buffers[idx]) { stored.clear(); stored.extend_from_slice(bytes); }

@@ -324,7 +324,7 @@ def_fns! {
 
     fn predict_smooth_from_edges[T: ReconSample](be: SimdBackend, kernels: sr::KernelSelection, req: SmoothIntraPredictionRequest, [left_edge, above_edge]: &[[T; SMOOTH_EDGE_CAPACITY]; 2], out: &mut [T], stride: usize) -> Res => {
         let sz = req.block_size;
-        sr::predict_intra_smooth_rect_into_with_kernels(be, kernels, req.bit_depth, sz, req.mode, IntraSmoothEdges::new(&left_edge[..=sz.height()], &above_edge[..=sz.width()]), out, stride)?;
+        sr::predict_intra_smooth_rect_into_with(be, kernels, req.bit_depth, sz, req.mode, IntraSmoothEdges::new(&left_edge[..=sz.height()], &above_edge[..=sz.width()]), out, stride)?;
         Ok(())
     };
 

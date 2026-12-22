@@ -453,9 +453,7 @@ fn parse_ccso_params_with_references<O: SyntaxObserver>(
     seq: &SequenceHeader,
     inter_num_ref_frames: Option<u32>,
 ) -> Result<CcsoParams> {
-    let filter = seq.filter.as_ref().ok_or(Error::Unimplemented {
-        feature: "AV2-5.4.10-SEQUENCE-FILTER-CONFIG",
-    })?;
+    let filter = &seq.filter;
     let num_planes = seq.num_planes();
     sr.in_struct("ccso_params", Some("5.18.7.12"), |sr| {
         if coded_lossless || !filter.enable_ccso {
@@ -814,9 +812,9 @@ mod tests {
     #[test]
     fn ccso_unit_cases() {
         let mut seq = base_seq();
-        seq.filter.as_mut().unwrap().enable_ccso = true;
+        seq.filter.enable_ccso = true;
         let mut no_ccso = seq.clone();
-        no_ccso.filter.as_mut().unwrap().enable_ccso = false;
+        no_ccso.filter.enable_ccso = false;
         let mut sp = seq.clone();
         sp.general.single_picture_header_flag = true;
         assert_eq!(
@@ -949,7 +947,7 @@ mod proptests {
             let mut seq = base_seq();
             seq.general.single_picture_header_flag = sp;
             seq.general.chroma_format_idc = chroma;
-            seq.filter.as_mut().unwrap().enable_ccso = enable_ccso;
+            seq.filter.enable_ccso = enable_ccso;
             let _ = parse_ccso_params(&mut reader_at_zero(&data), lossless, &seq);
         }
     }

@@ -64,7 +64,7 @@ fn ccso_stream_tiles(
         recon.extend(recon_bytes(&coded, config.bit_depth));
         units.push(coded.temporal_unit);
     }
-    let enabled = coder.sequence.filter.unwrap().enable_ccso;
+    let enabled = coder.sequence.filter.enable_ccso;
     (units, recon, flags, enabled)
 }
 

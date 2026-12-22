@@ -45,10 +45,6 @@ impl DistinctMlayerTracker {
     }
 }
 
-pub(super) fn ext_declares_seq(opt: &Opt) -> bool {
-    matches!(&opt.external_hls, ExternalHlsMode::Provided(s) if s.declares_any_sequence_header())
-}
-
 pub(super) fn annex_a_fp(g: &SequenceHeaderGeneral) -> u64 {
     u64::from_le_bytes([
         g.seq_profile_idc.get(),
@@ -168,7 +164,7 @@ impl ValidatorContext {
             .flatten()
     }
 
-    pub(super) fn on_seq_activation(&mut self, x: XId, off: Off, opt: &Opt, rep: &mut Rep) {
+    pub(super) fn on_seq_activation(&mut self, x: XId, off: Off, rep: &mut Rep) {
         if let Some((sid, g)) = self.confirmed_activation_for(x)
             && let Some(soff) = self.parser.sequence(x, sid).and_then(|s| s.offset)
             && self.once.insert((
@@ -181,10 +177,7 @@ impl ValidatorContext {
         {
             check_seq_value_space(&g, soff, rep);
         }
-        self.check_activated_lcr(x, opt, rep);
-        if ext_declares_seq(opt) {
-            return;
-        }
+        self.check_activated_lcr(x, rep);
         if let Some((id, g)) = self.agreement_activation_for(x) {
             for r in self
                 .ops
@@ -204,8 +197,8 @@ impl ValidatorContext {
                 }
             }
         }
-        self.check_substream_max(x, opt, rep);
-        self.note_iop_activation(x, off, opt);
+        self.check_substream_max(x, rep);
+        self.note_iop_activation(x, off);
     }
 
     pub(super) fn observe_sequence_header(
@@ -213,7 +206,6 @@ impl ValidatorContext {
         obu: &Env<'_>,
         seq: &SequenceHeader,
         replaced: Option<&StoredSequenceHeader>,
-        opt: &Opt,
         rep: &mut Rep,
     ) {
         let (ng, sid, x, off) = (
@@ -224,7 +216,7 @@ impl ValidatorContext {
         );
         self.rap
             .note_resend(RapHlsKey::Seq(x, u32::from(sid.get())), x);
-        self.check_seq_lcr_ref(obu, ng.seq_lcr_id.get(), opt, rep);
+        self.check_seq_lcr_ref(obu, ng.seq_lcr_id.get(), rep);
         self.note_seq_lcr_rap_ref(obu, ng.seq_lcr_id.get());
         let (fp, tu) = (payload_fingerprint(obu.payload), self.cvs.tu_index);
         if let Some((sfp, stu)) = self.seq_fps.insert((x, sid), (fp, tu))
@@ -242,16 +234,14 @@ impl ValidatorContext {
             self.dep_once.retain(|key| key.0 != changed);
         }
         if self.parser.active_sequence_id(x) == Some(sid) {
-            self.on_seq_activation(x, off, opt, rep);
-            self.check_monotonic_order(x, off, opt, rep);
-            if !ext_declares_seq(opt) {
-                self.retro_distinct_m(x, off.saturating_add(1), rep);
-            }
+            self.on_seq_activation(x, off, rep);
+            self.check_monotonic_order(x, off, rep);
+            self.retro_distinct_m(x, off.saturating_add(1), rep);
         }
     }
 
-    pub(super) fn validate_active_sequence_limits(&self, obu: &Env<'_>, opt: &Opt, rep: &mut Rep) {
-        if !requires_active_sequence(obu) || ext_declares_seq(opt) {
+    pub(super) fn validate_active_sequence_limits(&self, obu: &Env<'_>, rep: &mut Rep) {
+        if !requires_active_sequence(obu) {
             return;
         }
         let (x, off) = (obu.header.extended_layer_id, obu.offset);
@@ -270,10 +260,9 @@ impl ValidatorContext {
         check_bit!(obu.header.embedded_layer_id > max_m => rep, off.saturating_add(1), BitOffset::from_bits(0), "sequence-state/mlayer-exceeds-max", "6.2.2"; "obu_mlayer_id {} exceeds active sequence max_mlayer_id {}", obu.header.embedded_layer_id.get(), max_m.get());
     }
 
-    pub(super) fn count_distinct_mlayer(&mut self, obu: &Env<'_>, opt: &Opt, rep: &mut Rep) {
+    pub(super) fn count_distinct_mlayer(&mut self, obu: &Env<'_>, rep: &mut Rep) {
         let x = obu.header.extended_layer_id;
         if !x.is_global()
-            && !ext_declares_seq(opt)
             && let Some((cnt, ftu)) =
                 self.dist_m
                     .observe(x, obu.header.embedded_layer_id, self.cvs.tu_index)
@@ -309,10 +298,7 @@ impl ValidatorContext {
             .2 = true;
     }
 
-    pub(super) fn note_iop_activation(&mut self, x: XId, off: Off, opt: &Opt) {
-        if opt.has_external_hls() {
-            return;
-        }
+    pub(super) fn note_iop_activation(&mut self, x: XId, off: Off) {
         let (sid, g) = opt_or!(self.confirmed_activation_for(x));
         let anchor = self
             .parser
@@ -338,7 +324,7 @@ impl ValidatorContext {
         }
     }
 
-    pub(super) fn commit_iop_pending(&mut self, tu: u64, eos: bool, opt: &Opt, rep: &mut Rep) {
+    pub(super) fn commit_iop_pending(&mut self, tu: u64, eos: bool, rep: &mut Rep) {
         let flush = self.iop.pending.has_clk
             && self
                 .iop
@@ -346,10 +332,7 @@ impl ValidatorContext {
                 .as_ref()
                 .and_then(|w| w.cvs_start_tu)
                 .is_some_and(|s| s != tu);
-        if flush
-            && let Some(w) = self.iop.window.take()
-            && !opt.has_external_hls()
-        {
+        if flush && let Some(w) = self.iop.window.take() {
             Self::eval_iop(&w, rep);
         }
         let p = core::mem::take(&mut self.iop.pending);
@@ -372,10 +355,7 @@ impl ValidatorContext {
         if p.has_clk {
             w.cvs_start_tu.get_or_insert(tu);
         }
-        if eos
-            && let Some(w) = self.iop.window.take()
-            && !opt.has_external_hls()
-        {
+        if eos && let Some(w) = self.iop.window.take() {
             Self::eval_iop(&w, rep);
         }
     }
@@ -606,7 +586,7 @@ impl HlsAvailabilityStore {
 }
 
 /// A parser that has the sequence headers of the options.
-pub(super) fn external_parser(opt: &Opt) -> Parser {
+fn external_parser(opt: &Opt) -> Parser {
     let mut parser = Parser::new();
     if let ExternalHlsMode::Objects(objs) = &opt.external_hls {
         for (&(x, _), h) in &objs.sequences {
@@ -618,9 +598,6 @@ pub(super) fn external_parser(opt: &Opt) -> Parser {
 
 /// Reports a reference to a sequence header that is not in-band or in the supplied objects.
 pub(super) fn report_unavailable_sequence(obu: &Env<'_>, id: u32, opt: &Opt, rep: &mut Rep) {
-    if matches!(&opt.external_hls, ExternalHlsMode::Provided(set) if set.has_sequence_header(id)) {
-        return;
-    }
     let dis = matches!(opt.external_hls, ExternalHlsMode::Disabled);
     let note = if dis {
         " (external HLS is disabled)"

@@ -83,7 +83,6 @@ struct Row {
     status: Option<String>,
     self_contained_tests: Option<Vec<String>>,
     diagnostics: Option<Vec<String>>,
-    local_reference_evidence: Option<Vec<String>>,
     notes: Option<String>,
 }
 
@@ -173,10 +172,6 @@ fn validate_matrix(root: &Path, m: &Matrix) -> Result<()> {
             ("spec_sections", r.spec_sections.as_deref()),
             ("self_contained_tests", r.self_contained_tests.as_deref()),
             ("diagnostics", r.diagnostics.as_deref()),
-            (
-                "local_reference_evidence",
-                r.local_reference_evidence.as_deref(),
-            ),
         ] {
             let Some(vals) = opt else {
                 probs.push(format!("{lbl}: missing `{f}`"));
@@ -230,7 +225,7 @@ fn render_markdown(m: &Matrix) -> String {
             .into_iter()
             .map(|(t, c)| (format!("`{}`", md_escape(t)), c)),
     );
-    out.push_str("\n## Rows\n\n| ID | Name | Feature | Tier | Status | Spec Sections | Tests | Diagnostics | Local Evidence | Module |\n|---|---|---|---|---|---|---|---|---|---|\n");
+    out.push_str("\n## Rows\n\n| ID | Name | Feature | Tier | Status | Spec Sections | Tests | Diagnostics | Module |\n|---|---|---|---|---|---|---|---|---|\n");
     let cell = |v: &[String]| md_join_or(v, "<br>", "none", true);
     for r in &m.row {
         let fid = opt_str(r.feature_id.as_ref());
@@ -241,7 +236,7 @@ fn render_markdown(m: &Matrix) -> String {
         };
         let _ = writeln!(
             out,
-            "| `{}` | {} | {feat} | `{}` | `{}` | {} | {} | {} | {} | `{}` |",
+            "| `{}` | {} | {feat} | `{}` | `{}` | {} | {} | {} | `{}` |",
             md_escape(opt_str(r.id.as_ref())),
             md_escape(opt_str(r.name.as_ref())),
             md_escape(opt_str(r.tier.as_ref())),
@@ -249,7 +244,6 @@ fn render_markdown(m: &Matrix) -> String {
             cell(r.spec_sections.as_deref().unwrap_or(&[])),
             cell(r.self_contained_tests.as_deref().unwrap_or(&[])),
             cell(r.diagnostics.as_deref().unwrap_or(&[])),
-            cell(r.local_reference_evidence.as_deref().unwrap_or(&[])),
             md_escape(opt_str(r.decode_module.as_ref()))
         );
     }
@@ -269,12 +263,11 @@ mod tests {
 id = \"dec-b-row\"\nname = \"B row\"\nfeature_id = \"\"\nspec_sections = [\"7.1\"]\n\
 parser_source = \"crates/splot-core/src/stream.rs\"\ndecode_module = \"crates/splot-decode/src/context.rs\"\n\
 tier = \"tier-0\"\nstatus = \"todo\"\nself_contained_tests = []\ndiagnostics = [\"decode/unsupported\"]\n\
-local_reference_evidence = [\"AVM commit f6f0b9c89 raw hash metadata\"]\nnotes = \"planned\"\n[[row]]\n\
+notes = \"planned\"\n[[row]]\n\
 id = \"dec-a-row\"\nname = \"A row\"\nfeature_id = \"DEC-A-ROW\"\nspec_sections = []\n\
 parser_source = \"crates/splot-core/src/obu.rs\"\ndecode_module = \"crates/splot-decode/src/context.rs\"\n\
 tier = \"tier-1\"\nstatus = \"supported\"\nself_contained_tests = [\"tests/conformance/vectors/valid/syn-key-intra-64x64.ivf\"]\n\
-diagnostics = []\n\
-local_reference_evidence = []\nnotes = \"done\"\n";
+diagnostics = []\nnotes = \"done\"\n";
 
     #[test]
     fn valid_and_invalid_matrices() -> Result<()> {
@@ -294,7 +287,7 @@ local_reference_evidence = []\nnotes = \"done\"\n";
         assert!(md.find("`dec-b-row`").unwrap() < md.find("`dec-a-row`").unwrap());
         let (t, ev, dm, lr) = (
             "\"tests/conformance/vectors/valid/syn-key-intra-64x64.ivf\"",
-            "\"AVM commit f6f0b9c89 raw hash metadata\"",
+            "\"decode/unsupported\"",
             "\"crates/splot-decode/src/context.rs\"",
             "\"2026-06-13\"",
         );

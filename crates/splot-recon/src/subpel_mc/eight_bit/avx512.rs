@@ -8,8 +8,7 @@ use super::avx2::{LANE_SHUFFLES, SKIPPED, shapes};
 use super::pairs;
 use crate::PlaneSlice;
 use crate::avx512_v4::{
-    load_i16x16, load_i16x32, load_u8x16, load_u8x32, load_u8x64, store_i16x16, store_i16x32,
-    store_u8x16, store_u8x32, store_u8x64,
+    load_i16x32, load_u8x16, load_u8x32, load_u8x64, store_i16x32, store_u8x32, store_u8x64,
 };
 use crate::subpel_mc::block::{Block, Geometry, PASSES, Passes, Sink, Taps, Window};
 use crate::subpel_mc::cell::{Cell, Plane, Shape, Written};
@@ -146,55 +145,7 @@ fn load_strip32<const H: usize, const V: usize>(
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn load_pair16<const H: usize, const V: usize>(
-    put: bool,
-    row_a: &[u8],
-    row_b: &[u8],
-    filter: &Horizontal512,
-    perm_v: __m512i,
-) -> Option<__m512i> {
-    if H == 0 {
-        let a = load_u8x16(row_a.first_chunk::<16>()?);
-        let b = load_u8x16(row_b.first_chunk::<16>()?);
-        let raw = _mm256_set_m128i(b, a);
-        return Some(if V == 0 {
-            _mm512_cvtepu8_epi16(raw)
-        } else {
-            _mm512_permutexvar_epi64(perm_v, _mm512_castsi256_si512(raw))
-        });
-    }
-    let ca = row_a.first_chunk::<24>()?;
-    let cb = row_b.first_chunk::<24>()?;
-    let lo = _mm256_set_m128i(
-        load_u8x16(ca[8..].first_chunk::<16>()?),
-        load_u8x16(ca.first_chunk::<16>()?),
-    );
-    let hi = _mm256_set_m128i(
-        load_u8x16(cb[8..].first_chunk::<16>()?),
-        load_u8x16(cb.first_chunk::<16>()?),
-    );
-    let bytes = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi);
-    Some(horizontal_value_v4::<V>(put, filter.sums::<H>(bytes)))
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn tap_v4<const V: usize, const PAIR: bool>(ring: &[__m512i], next: __m512i, k: usize) -> __m512i {
-    if !PAIR {
-        return if k + 1 < 2 * V { ring[k] } else { next };
-    }
-    let even = if k / 2 < V { ring[k / 2] } else { next };
-    if k.is_multiple_of(2) {
-        even
-    } else {
-        let odd = if k / 2 + 1 < V { ring[k / 2 + 1] } else { next };
-        _mm512_shuffle_i64x2::<0x4E>(even, odd)
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn vertical_v4<const H: usize, const V: usize, const PAIR: bool>(
+fn vertical_v4<const H: usize, const V: usize>(
     put: bool,
     bytes: &[__m512i; 4],
     words: &[__m512i; 4],
@@ -208,34 +159,20 @@ fn vertical_v4<const H: usize, const V: usize, const PAIR: bool>(
             _mm512_slli_epi16::<4>(next)
         };
     }
+    let tap = |k: usize| if k + 1 < 2 * V { ring[k] } else { next };
     if H == 0 {
-        let mut sums = _mm512_maddubs_epi16(
-            _mm512_unpacklo_epi8(
-                tap_v4::<V, PAIR>(ring, next, 0),
-                tap_v4::<V, PAIR>(ring, next, 1),
-            ),
-            bytes[0],
-        );
+        let mut sums = _mm512_maddubs_epi16(_mm512_unpacklo_epi8(tap(0), tap(1)), bytes[0]);
         for p in 1..V {
-            let pairs = _mm512_unpacklo_epi8(
-                tap_v4::<V, PAIR>(ring, next, 2 * p),
-                tap_v4::<V, PAIR>(ring, next, 2 * p + 1),
-            );
+            let pairs = _mm512_unpacklo_epi8(tap(2 * p), tap(2 * p + 1));
             sums = _mm512_add_epi16(sums, _mm512_maddubs_epi16(pairs, bytes[p]));
         }
         return _mm512_mulhrs_epi16(sums, _mm512_set1_epi16(if put { 1 << 9 } else { 1 << 13 }));
     }
-    let (a0, b0) = (
-        tap_v4::<V, PAIR>(ring, next, 0),
-        tap_v4::<V, PAIR>(ring, next, 1),
-    );
+    let (a0, b0) = (tap(0), tap(1));
     let mut low = _mm512_madd_epi16(_mm512_unpacklo_epi16(a0, b0), words[0]);
     let mut high = _mm512_madd_epi16(_mm512_unpackhi_epi16(a0, b0), words[0]);
     for p in 1..V {
-        let (a, b) = (
-            tap_v4::<V, PAIR>(ring, next, 2 * p),
-            tap_v4::<V, PAIR>(ring, next, 2 * p + 1),
-        );
+        let (a, b) = (tap(2 * p), tap(2 * p + 1));
         low = _mm512_add_epi32(
             low,
             _mm512_madd_epi16(_mm512_unpacklo_epi16(a, b), words[p]),
@@ -300,82 +237,6 @@ fn emit_strip32(sink: &mut Sink<'_>, row: usize, col: usize, w: usize, values: _
     }
 }
 
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn emit_pair16(sink: &mut Sink<'_>, row: usize, w: usize, values: __m512i) {
-    match sink {
-        Sink::Put { output, stride } => {
-            let packed = pack_u8_v4(values);
-            let s = *stride;
-            if let Some(slot) = output
-                .get_mut(row * s..)
-                .and_then(<[u8]>::first_chunk_mut::<16>)
-            {
-                store_u8x16(slot, _mm256_castsi256_si128(packed));
-            }
-            if let Some(slot) = output
-                .get_mut((row + 1) * s..)
-                .and_then(<[u8]>::first_chunk_mut::<16>)
-            {
-                store_u8x16(slot, _mm256_extracti128_si256::<1>(packed));
-            }
-        }
-        Sink::PrepNarrow { output, stride } => {
-            let s = *stride;
-            if let Some(slot) = output
-                .get_mut(row * s..)
-                .and_then(<[i16]>::first_chunk_mut::<16>)
-            {
-                store_i16x16(slot, _mm512_castsi512_si256(values));
-            }
-            if let Some(slot) = output
-                .get_mut((row + 1) * s..)
-                .and_then(<[i16]>::first_chunk_mut::<16>)
-            {
-                store_i16x16(slot, _mm512_extracti64x4_epi64::<1>(values));
-            }
-        }
-        Sink::AverageNarrow {
-            pred0,
-            forward,
-            output,
-            stride,
-        } => {
-            let lo = match pred0.get(row * w..).and_then(<[i16]>::first_chunk::<16>) {
-                Some(c) => load_i16x16(c),
-                None => _mm256_setzero_si256(),
-            };
-            let hi = match pred0
-                .get((row + 1) * w..)
-                .and_then(<[i16]>::first_chunk::<16>)
-            {
-                Some(c) => load_i16x16(c),
-                None => _mm256_setzero_si256(),
-            };
-            let first = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi);
-            let packed = pack_u8_v4(average_v4(first, values, *forward));
-            let s = *stride;
-            if let Some(slot) = output
-                .get_mut(row * s..)
-                .and_then(<[u8]>::first_chunk_mut::<16>)
-            {
-                store_u8x16(slot, _mm256_castsi256_si128(packed));
-            }
-            if let Some(slot) = output
-                .get_mut((row + 1) * s..)
-                .and_then(<[u8]>::first_chunk_mut::<16>)
-            {
-                store_u8x16(slot, _mm256_extracti128_si256::<1>(packed));
-            }
-        }
-        Sink::PutWide { .. }
-        | Sink::Prep { .. }
-        | Sink::Average { .. }
-        | Sink::AverageWide { .. }
-        | Sink::AverageWideNarrow { .. } => {}
-    }
-}
-
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn strip32_v4<const H: usize, const V: usize>(block: &Block<'_, u8>, sink: &mut Sink<'_>) -> bool {
@@ -406,13 +267,8 @@ fn strip32_v4<const H: usize, const V: usize>(block: &Block<'_, u8>, sink: &mut 
                 else {
                     return false;
                 };
-                let values = vertical_v4::<H, V, false>(
-                    put,
-                    &bytes,
-                    &words,
-                    &[_mm512_setzero_si512(); 8],
-                    next,
-                );
+                let values =
+                    vertical_v4::<H, V>(put, &bytes, &words, &[_mm512_setzero_si512(); 8], next);
                 emit_strip32(sink, row, c, w, values);
                 col += 32;
             }
@@ -440,7 +296,7 @@ fn strip32_v4<const H: usize, const V: usize>(block: &Block<'_, u8>, sink: &mut 
                 ) else {
                     return false;
                 };
-                let values = vertical_v4::<H, V, false>(put, &bytes, &words, &ring, next);
+                let values = vertical_v4::<H, V>(put, &bytes, &words, &ring, next);
                 emit_strip32(sink, row, c, w, values);
                 if 2 * V > 2 {
                     ring[0] = ring[1];
@@ -468,86 +324,6 @@ fn strip32_v4<const H: usize, const V: usize>(block: &Block<'_, u8>, sink: &mut 
     true
 }
 
-#[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn pair16_v4<const H: usize, const V: usize>(block: &Block<'_, u8>, sink: &mut Sink<'_>) -> bool {
-    let (w, h, stride) = (block.w, block.h, block.stride);
-    let reach = if H > 0 { 24 } else { 16 };
-    let in_rows = if V > 0 { h + 2 * V - 1 } else { h };
-    if w != 16 || h == 0 || !h.is_multiple_of(2) || stride < reach {
-        return false;
-    }
-    let Some(src) = block.source.get(block.origin..) else {
-        return false;
-    };
-    let needed = (in_rows - 1) * stride + reach;
-    if src.len() < needed {
-        return false;
-    }
-    let put = matches!(sink, Sink::Put { .. } | Sink::PutWide { .. });
-    let filter = Horizontal512::new::<H>(block.horizontal.unwrap_or(&SKIPPED));
-    let (bytes, words) = weights_v4::<V>(block.vertical);
-    let perm_v = _mm512_setr_epi64(0, 0, 1, 1, 2, 2, 3, 3);
-    if V == 0 {
-        for pair in 0..(h / 2) {
-            let r = 2 * pair;
-            let Some(next) = load_pair16::<H, V>(
-                put,
-                &src[r * stride..],
-                &src[(r + 1) * stride..],
-                &filter,
-                perm_v,
-            ) else {
-                return false;
-            };
-            let values =
-                vertical_v4::<H, V, true>(put, &bytes, &words, &[_mm512_setzero_si512(); 4], next);
-            emit_pair16(sink, r, w, values);
-        }
-        return true;
-    }
-    let mut ring = [_mm512_setzero_si512(); 4];
-    for k in 0..V {
-        let Some(v) = load_pair16::<H, V>(
-            put,
-            &src[(2 * k) * stride..],
-            &src[(2 * k + 1) * stride..],
-            &filter,
-            perm_v,
-        ) else {
-            return false;
-        };
-        ring[k] = v;
-    }
-    let pairs_count = h / 2;
-    for pair in 0..pairs_count {
-        let r0 = 2 * (pair + V);
-        let r1 = (r0 + 1).min(in_rows - 1);
-        let Some(next) = load_pair16::<H, V>(
-            put,
-            &src[r0 * stride..],
-            &src[r1 * stride..],
-            &filter,
-            perm_v,
-        ) else {
-            return false;
-        };
-        let values = vertical_v4::<H, V, true>(put, &bytes, &words, &ring, next);
-        emit_pair16(sink, 2 * pair, w, values);
-        if V > 1 {
-            ring[0] = ring[1];
-        }
-        if V > 2 {
-            ring[1] = ring[2];
-        }
-        if V > 3 {
-            ring[2] = ring[3];
-        }
-        ring[V - 1] = next;
-    }
-    true
-}
-
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 pub(crate) fn predict_v4(block: &Block<'_, u8>, sink: &mut Sink<'_>) -> bool {
     let key = 5 * pairs(block.horizontal) + pairs(block.vertical);
@@ -559,24 +335,12 @@ pub(crate) fn predict_v4(block: &Block<'_, u8>, sink: &mut Sink<'_>) -> bool {
         }
         return shapes!(key, 4, 4, run32, false);
     }
-    if block.w == 16 && block.h.is_multiple_of(2) {
-        macro_rules! run16 {
-            ($h:literal, $v:literal) => {
-                pair16_v4::<$h, $v>(block, sink)
-            };
-        }
-        return shapes!(key, 4, 4, run16, false);
-    }
     false
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 pub(crate) fn put_v4(block: &Block<'_, u8>, output: &mut [u8], stride: usize) -> bool {
-    if block.w == 8 && block.h == 8 && (block.horizontal.is_some() || block.vertical.is_some()) {
-        return put_cell8_v4(block, output, stride);
-    }
-    let mut sink = Sink::Put { output, stride };
-    predict_v4(block, &mut sink)
+    predict_v4(block, &mut Sink::Put { output, stride })
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
@@ -696,7 +460,7 @@ fn rows_of_v4<'a, const C: bool>(
 
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn predict_cell8<const H: usize, const V: usize, const PUT: bool, const C: bool>(
+fn predict_cell8<const H: usize, const V: usize, const C: bool>(
     source: &[u8],
     reads: &Reads,
     (horizontal, vertical): (&Taps, &Taps),
@@ -731,13 +495,13 @@ fn predict_cell8<const H: usize, const V: usize, const PUT: bool, const C: bool>
             raw
         };
         lines[group] = if H > 0 {
-            horizontal_value_v4::<V>(PUT, filter.sums::<H>(bytes))
+            horizontal_value_v4::<V>(false, filter.sums::<H>(bytes))
         } else {
             _mm512_unpacklo_epi8(bytes, zero)
         };
     }
     if V == 0 {
-        return if H > 0 || PUT {
+        return if H > 0 {
             [lines[0], lines[1]]
         } else {
             [
@@ -751,11 +515,7 @@ fn predict_cell8<const H: usize, const V: usize, const PUT: bool, const C: bool>
     for pair in 0..4 {
         weights[pair] = _mm512_set1_epi32(vertical.words[pair.min(limit)]);
     }
-    let bias = _mm512_set1_epi32(match (H > 0, PUT) {
-        (true, true) => 1 << 9,
-        (true, false) | (false, true) => 1 << 5,
-        (false, false) => 1 << 1,
-    });
+    let bias = _mm512_set1_epi32(if H > 0 { 1 << 5 } else { 1 << 1 });
     let mut sums0 = [bias; 2];
     let mut sums1 = [bias; 2];
     for pair_row in 0..(V + 2) {
@@ -775,30 +535,24 @@ fn predict_cell8<const H: usize, const V: usize, const PUT: bool, const C: bool>
         }
     }
     [
-        pack_cell8_v4::<H, PUT>(sums0[0], sums0[1]),
-        pack_cell8_v4::<H, PUT>(sums1[0], sums1[1]),
+        pack_cell8_v4::<H>(sums0[0], sums0[1]),
+        pack_cell8_v4::<H>(sums1[0], sums1[1]),
     ]
 }
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn pack_cell8_v4<const H: usize, const PUT: bool>(low: __m512i, high: __m512i) -> __m512i {
-    match (H > 0, PUT) {
-        (true, true) => {
-            _mm512_packs_epi32(_mm512_srai_epi32::<10>(low), _mm512_srai_epi32::<10>(high))
-        }
-        (true, false) | (false, true) => {
-            _mm512_packs_epi32(_mm512_srai_epi32::<6>(low), _mm512_srai_epi32::<6>(high))
-        }
-        (false, false) => {
-            _mm512_packs_epi32(_mm512_srai_epi32::<2>(low), _mm512_srai_epi32::<2>(high))
-        }
+fn pack_cell8_v4<const H: usize>(low: __m512i, high: __m512i) -> __m512i {
+    if H > 0 {
+        _mm512_packs_epi32(_mm512_srai_epi32::<6>(low), _mm512_srai_epi32::<6>(high))
+    } else {
+        _mm512_packs_epi32(_mm512_srai_epi32::<2>(low), _mm512_srai_epi32::<2>(high))
     }
 }
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn groups8_v4<const PUT: bool>(
+fn groups8_v4(
     source: &[u8],
     reads: &Reads,
     horizontal: Option<&Taps>,
@@ -808,10 +562,10 @@ fn groups8_v4<const PUT: bool>(
     let key = 5 * taps.0.count + taps.1.count;
     macro_rules! cell {
         ($h:literal, $v:literal) => {
-            if !PUT && reads.rows.is_some() {
-                predict_cell8::<$h, $v, PUT, true>(source, reads, taps)
+            if reads.rows.is_some() {
+                predict_cell8::<$h, $v, true>(source, reads, taps)
             } else {
-                predict_cell8::<$h, $v, PUT, false>(source, reads, taps)
+                predict_cell8::<$h, $v, false>(source, reads, taps)
             }
         };
     }
@@ -907,18 +661,6 @@ fn alone8_v4(placements: &[CellPlacement; 2], frame: Option<(usize, usize)>) -> 
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn put_cell8_v4(block: &Block<'_, u8>, output: &mut [u8], stride: usize) -> bool {
-    let Some(reads) = reads_of8_v4(block) else {
-        return false;
-    };
-    let groups = groups8_v4::<true>(block.source, &reads, block.horizontal, block.vertical);
-    store_four_rows8(output, 0, stride, groups[0]);
-    store_four_rows8(output, 4 * stride, stride, groups[1]);
-    true
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn store_average8_v4(
     first: [__m512i; 2],
     second: [__m512i; 2],
@@ -948,13 +690,13 @@ pub(crate) fn compound_cell_v4(
     let (Some(r0), Some(r1)) = (reads_of8_v4(blocks[0]), reads_of8_v4(blocks[1])) else {
         return false;
     };
-    let first = groups8_v4::<false>(
+    let first = groups8_v4(
         blocks[0].source,
         &r0,
         blocks[0].horizontal,
         blocks[0].vertical,
     );
-    let second = groups8_v4::<false>(
+    let second = groups8_v4(
         blocks[1].source,
         &r1,
         blocks[1].horizontal,
@@ -1011,7 +753,7 @@ fn window_groups8_v4(
         Some(base) => reads_in_place_v4(base as u32, stride),
         None => clamped_v4([window.column, window.row], &geometry, bounds, stride)?,
     };
-    Some(groups8_v4::<false>(
+    Some(groups8_v4(
         view.samples(),
         &reads,
         window.horizontal,
@@ -1138,8 +880,8 @@ pub(crate) fn program_v4(
             let (Some(r0), Some(r1)) = (first_reads, second_reads) else {
                 continue;
             };
-            let mut a = groups8_v4::<false>(src0, &r0, windows[0].0[0], windows[0].0[1]);
-            let mut b = groups8_v4::<false>(src1, &r1, windows[1].0[0], windows[1].0[1]);
+            let mut a = groups8_v4(src0, &r0, windows[0].0[0], windows[0].0[1]);
+            let mut b = groups8_v4(src1, &r1, windows[1].0[0], windows[1].0[1]);
             if windows[0].2.is_none() || windows[1].2.is_none() {
                 let mask = alone8_v4(&placements, frame);
                 if mask != [0; 2] {

@@ -120,7 +120,6 @@ fn content_interpretation_timing_cases_2() {
         "content-interpretation/chroma-sample-position-out-of-range" => [&base0, content_interpretation_chroma_obu(6, 0)] => true, [&base0, content_interpretation_chroma_obu(5, 0)] => false;
         "content-interpretation/aspect-ratio-idc-out-of-range" => [&base0, content_interpretation_aspect_obu(17)] => true, [&base0, content_interpretation_extended_sar_obu(16, 9)] => false;
     }
-    assert_no_err(&validate_opts(&not_first, &ext_hls_empty()), first_celu);
     let r = validate(&obus![td(), &s, content_interpretation_obu(0, 0b10, None)]);
     assert_warn(&r, "content-interpretation/reserved-bits-nonzero");
     assert!(conformant_apart_from_header_only_celu(&r), "{r}");

@@ -163,7 +163,7 @@ fn get_disp_order_hint(
     refs: Option<&ReferenceHeaderState>,
     layers: FrameLayerIds,
 ) -> Option<u32> {
-    let bits = u32::from(seq.inter.as_ref()?.order_hint_bits);
+    let bits = u32::from(seq.inter.order_hint_bits);
     if obu == ObuType::ClosedLoopKey
         || (ft == Some(FrameType::Switch) && rsw == Some(true))
         || bits == 0
@@ -313,7 +313,7 @@ pub(crate) fn parse_frame_header_core_with_reader<O: SyntaxObserver>(
             Some(input.first_picture_in_tu),
         )?;
         let mut core = init_core_from_prefix(&pfx, input.obu_type, input.first_picture_in_tu);
-        if let Some(seq) = input.active_sequence.filter(|s| s.is_core_ready()) {
+        if let Some(seq) = input.active_sequence {
             let mfh = (!core.cur_mfh_id.is_zero())
                 .then_some(input.mfh_record)
                 .flatten();
@@ -445,9 +445,7 @@ impl CoreCtx<'_> {
         sr: &mut SyntaxReader<'_, '_, O>,
         core: &mut FrameHeaderCore,
     ) -> Result<()> {
-        let Some(inter) = self.seq.inter.as_ref() else {
-            return Ok(());
-        };
+        let inter = &self.seq.inter;
         let (n_ref, lt_bits, obu) = (
             u32::from(inter.num_ref_frames),
             u32::from(inter.long_term_frame_id_bits),
@@ -543,9 +541,7 @@ impl CoreCtx<'_> {
         core: &mut FrameHeaderCore,
         ft: FrameType,
     ) -> Result<()> {
-        let Some(inter) = self.seq.inter.as_ref() else {
-            return stop_fhi(core);
-        };
+        let inter = &self.seq.inter;
         let (mut c, mut tail_ran) = (InterControl::default(), false);
         let res = (|| -> Result<()> {
             let ov = sr.read_flag_or(
@@ -605,7 +601,7 @@ impl CoreCtx<'_> {
         }
         let state = self.refs.filter(|s| !s.has_unknown_active_slots())?;
         let mut mask = 0u32;
-        for i in 0..usize::from(self.seq.inter.as_ref()?.num_ref_frames) {
+        for i in 0..usize::from(self.seq.inter.num_ref_frames) {
             if state
                 .valid_facts(i)
                 .and_then(|f| f.long_term_id)
@@ -622,9 +618,7 @@ impl CoreCtx<'_> {
         core: &mut FrameHeaderCore,
         c: &mut InterControl,
     ) -> Result<()> {
-        let Some(inter) = self.seq.inter.as_ref() else {
-            return stop_fhi(core);
-        };
+        let inter = &self.seq.inter;
         if inter.enable_tip_explicit_qp {
             core.quantization_params =
                 Some(parse_quantization_params_with_reader(sr, self.seq, true)?);
@@ -736,10 +730,7 @@ impl CoreCtx<'_> {
         core: &mut FrameHeaderCore,
         bridge_idx: u32,
     ) -> Result<()> {
-        let (Some(inter), Some(scc)) = (self.seq.inter.as_ref(), self.seq.screen_content.as_ref())
-        else {
-            return stop_fhi(core);
-        };
+        let (inter, scc) = (&self.seq.inter, &self.seq.screen_content);
         let (mut c, mut tail_ran) = (InterControl::default(), false);
         let res = (|| -> Result<()> {
             let ov = sr.read_flag("bridge_frame_overwrite_flag")?;
@@ -800,10 +791,7 @@ impl CoreCtx<'_> {
         core: &mut FrameHeaderCore,
         single_picture: bool,
     ) -> Result<()> {
-        let (Some(inter), Some(scc)) = (self.seq.inter.as_ref(), self.seq.screen_content.as_ref())
-        else {
-            return stop_fhi(core);
-        };
+        let (inter, scc) = (&self.seq.inter, &self.seq.screen_content);
         let ft = core.frame_type.unwrap_or(FrameType::Key);
         let ov = sr.read_flag_or(
             !single_picture,
@@ -850,9 +838,7 @@ impl CoreCtx<'_> {
         if !parse_shared_pre_lr_filters(sr, core, self.seq, self.mfh, cl, true, false)? {
             return Ok(());
         }
-        let Some(flt) = self.seq.filter.as_ref() else {
-            return stop_fhi(core);
-        };
+        let flt = &self.seq.filter;
         let geom = LrGeometry::new(
             self.seq.frame_sb_size(true),
             self.seq.general.chroma_format_idc,
@@ -937,7 +923,7 @@ pub(super) fn parse_shared_quant_stage<O: SyntaxObserver>(
         &SequenceSegmentConfig,
     ) -> Result<Option<SegmentationParams>>,
 ) -> Result<Option<bool>> {
-    let (Some(seg), Some(fs)) = (seq.segment.as_ref(), core.frame_size) else {
+    let Some(fs) = core.frame_size else {
         stop_fhi(core)?;
         return Ok(None);
     };
@@ -955,6 +941,7 @@ pub(super) fn parse_shared_quant_stage<O: SyntaxObserver>(
         stop_fhi(core)?;
         return Ok(None);
     }
+    let seg = &seq.segment;
     let Some(s) = parse_seg(sr, seg)? else {
         stop_fhi(core)?;
         return Ok(None);
@@ -980,10 +967,7 @@ pub(super) fn parse_shared_pre_lr_filters<O: SyntaxObserver>(
     intra: bool,
     read_allow_df_sub_pu: bool,
 ) -> Result<bool> {
-    let Some(flt) = seq.filter.as_ref() else {
-        stop_fhi(core)?;
-        return Ok(false);
-    };
+    let flt = &seq.filter;
     core.deblocking_filter_params = Some(parse_deblocking_filter_params_with_reader(
         sr,
         cl,
@@ -1006,9 +990,7 @@ fn read_refresh_frame_flags<O: SyntaxObserver>(
     obu: ObuType,
     ft: FrameType,
 ) -> Result<u32> {
-    let inter = seq.inter.as_ref().ok_or(Error::Unimplemented {
-        feature: FRAME_HEADER_INFO_FEATURE,
-    })?;
+    let inter = &seq.inter;
     let n = u32::from(inter.num_ref_frames);
     if ft == FrameType::Key {
         if obu == ObuType::ClosedLoopKey && seq.general.max_mlayer_id.get() == 0 {

@@ -6,6 +6,7 @@ use splot_core::headers::frame::GmType;
 use super::tests::{decode_fixture, frame_hashes, parse_inter_core_for_validation};
 use crate::DecodeOptions;
 use crate::error::DecodeError;
+use crate::pipeline::decode_frames_from_plan;
 
 const SAME_REF_GLOBAL_GLOBAL_FIXTURE: &[u8] = include_bytes!(
     "../../../../../tests/conformance/vectors/valid/syn-2frame-same-ref-global-global-64x64-q80.ivf"
@@ -24,14 +25,7 @@ const GLOBAL_AFFINE_FIXTURE: &[u8] = include_bytes!(
 fn same_ref_global_global_fixture_decodes_bit_exact() {
     let (sequence, core, _) = parse_inter_core_for_validation(SAME_REF_GLOBAL_GLOBAL_FIXTURE)
         .expect("same-reference GLOBAL_GLOBALMV fixture inter header parses");
-    assert_eq!(
-        sequence
-            .inter
-            .as_ref()
-            .expect("fixture has inter sequence configuration")
-            .num_same_ref_compound,
-        2
-    );
+    assert_eq!(sequence.inter.num_same_ref_compound, 2);
     assert!(
         core.inter_tail
             .as_ref()
@@ -54,7 +48,7 @@ fn same_ref_global_global_fixture_decodes_bit_exact() {
 #[test]
 fn same_ref_global_global_fixture_rejects_truncated_payload() {
     let truncated = &SAME_REF_GLOBAL_GLOBAL_FIXTURE[..SAME_REF_GLOBAL_GLOBAL_FIXTURE.len() - 1];
-    let error = crate::DecodeContext::plan_bytes(truncated, DecodeOptions::default())
+    let error = decode_frames_from_plan(truncated, &DecodeOptions::default())
         .expect_err("truncating the coded compound block must fail closed");
     assert!(matches!(error, DecodeError::MalformedSource { .. }));
 }

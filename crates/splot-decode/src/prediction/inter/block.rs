@@ -292,7 +292,7 @@ inter_fns! {
         let motion_layout = motion_field.layout();
         let cdef_state = CdefState::new_reusing(mi_rows, mi_cols, sequence, frame_is_intra, core::mem::take(&mut records.cdef_grid_values))?;
         let gdf_state = GdfState::new_reusing(mi_rows, mi_cols, sequence, core, &mut records.gdf_grid_values)?;
-        let ccso_active = sequence.filter.as_ref().is_some_and(|f| f.enable_ccso)
+        let ccso_active = sequence.filter.enable_ccso
             && core.ccso_params.as_ref().and_then(|c| c.ccso_frame_flag).unwrap_or(false);
         let ccso_state = CcsoState::new(mi_rows, mi_cols, sequence, core, first_tile_offset, products.take_ccso_blocks(ccso_active)?)?;
         let mv_config = if frame_is_intra { None } else { Some(inter_mv_read_config(core)?) };
@@ -303,7 +303,7 @@ inter_fns! {
             limits: options.limits(), mi_rows, mi_cols, sb_h4, max_drl_bits_minus_1,
             frame_interpolation_filter,
             num_total_refs, reference_select, num_same_ref_compound, luma_use_tcq, residual_use_ddt, bit_depth,
-            enable_adaptive_mvd: sequence.inter.as_ref().is_some_and(|i| i.enable_adaptive_mvd),
+            enable_adaptive_mvd: sequence.inter.enable_adaptive_mvd,
             allow_bawp: core.inter_tail.as_ref().is_some_and(|t| t.allow_bawp),
             allow_warpmv_mode: core.inter_tail.as_ref().is_some_and(|t| t.allow_warpmv_mode),
             allow_intrabc: crate::filters::wienerns_lr::intrabc_records::frame_allows_intrabc(core),
@@ -397,13 +397,13 @@ inter_fns! {
     };
     /// The § 7.9 projection settings of frame `core` of `sequence` with `geometry`.
     pub fn temporal_projection_config(sequence: &SequenceHeader, core: &FrameHeaderCore, geometry: super::FrameDecodeGeometry) -> TemporalProjectionConfig => {
-        let (step, tools, size) = (tip::tmvp_projection_step(core), sequence.inter.as_ref(), geometry.info().coded_luma_size());
+        let (step, tools, size) = (tip::tmvp_projection_step(core), &sequence.inter, geometry.info().coded_luma_size());
         TemporalProjectionConfig {
             frame_size: (size.width(), size.height()), step,
             unit_size8: tip::tmvp_unit_size8(step, geometry.sb_h4()),
-            enable_tip: tools.is_some_and(|t| t.enable_tip),
-            enable_trajectory: tools.is_some_and(|t| t.enable_mv_traj),
-            reduced: tools.is_some_and(|t| t.reduced_ref_frame_mvs_mode),
+            enable_tip: tools.enable_tip,
+            enable_trajectory: tools.enable_mv_traj,
+            reduced: tools.reduced_ref_frame_mvs_mode,
             bru_ref: core.inter.as_ref().filter(|i| i.use_bru == Some(true)).and_then(|i| usize::try_from(i.bru_ref?).ok()),
         }
     };
@@ -431,7 +431,7 @@ inter_fns! {
         let (pred, ctx) = segment_id_state.predictor_and_ctx(r, c, avail_u, avail_l);
         if skip_flag && !core.lossless_info.as_ref().is_some_and(|l| l.has_lossless_segment) { return Ok(pred); }
         let cdfs = work_unit.cdf_mut().tile_cdfs_mut();
-        let ext = if sequence.segment.as_ref().is_some_and(|s| s.enable_ext_seg) { cdfs.read_block_symbol_trace(TileCdfSelector::SegIdExtFlag { ctx }, symbols).map_err(|e| symbol_read_error(e, tile_offset))?.get() != 0 } else { false };
+        let ext = if sequence.segment.enable_ext_seg { cdfs.read_block_symbol_trace(TileCdfSelector::SegIdExtFlag { ctx }, symbols).map_err(|e| symbol_read_error(e, tile_offset))?.get() != 0 } else { false };
         let raw = cdfs.read_block_symbol_trace(TileCdfSelector::SegmentId { ctx, ext }, symbols).map_err(|e| symbol_read_error(e, tile_offset))?.get();
         let seg_id = neg_deinterleave(i32::from(raw) + if ext { 8 } else { 0 }, i32::from(pred), i32::from(seg.last_active_seg_id) + 1);
         validate_segment_id(seg_id, seg.last_active_seg_id, tile_offset)
@@ -485,12 +485,11 @@ inter_fns! {
         (r > tile_mi_row_start, c > tile_mi_col_start);
     fn segment_block_qindex(sequence: &SequenceHeader, core: &FrameHeaderCore, segment_id: usize, current_qindex: u32) -> u32 => {
         let Some(seg) = core.segmentation_params.as_ref().filter(|s| s.segmentation_enabled) else { return current_qindex; };
-        if sequence.transform_quant_entropy.is_none() { return current_qindex; }
         get_qindex(sequence, current_qindex, seg, segment_id)
     };
     /// AV2 § 6.4 `drl_reorder` mode this sequence signals.
     pub fn sequence_drl_reorder(sequence: &SequenceHeader) -> DrlReorder =>
-        sequence.inter.as_ref().map_or(DrlReorder::Disabled, |i| i.drl_reorder);
+        sequence.inter.drl_reorder;
     /// Whether AV2 § 6.8 `use_ref_frame_mvs` admits temporal § 7.12 candidates.
     pub fn frame_uses_temporal_mvs(core: &FrameHeaderCore) -> bool =>
         core.inter.as_ref().and_then(|i| i.use_ref_frame_mvs) == Some(true);
@@ -693,7 +692,7 @@ inter_fns! {
         let interp = if tip_ref { ReconInterpolationFilter::EightTapSharp } else {
             resolve_interp_filter(cdfs, symbols, params.frame_interpolation_filter, single_inter_needs_interp_filter(n4w, n4h, single_mode), neighbour_ctx.interp_filter_ctx(ref_frame0, false))?
         };
-        let tip_uses_16x16_units = tip_ref && tip::reference_uses_16x16_units(n4w, n4h, sequence.inter.as_ref().is_some_and(|t| t.enable_tip_refinemv));
+        let tip_uses_16x16_units = tip_ref && tip::reference_uses_16x16_units(n4w, n4h, sequence.inter.enable_tip_refinemv);
         finish_inter_leaf(
             work_unit, symbols, sink, frontier,
             InterBlockSyntax {
@@ -751,7 +750,7 @@ inter_fns! {
     const fn leaf_uses_general_intra(frame_is_intra: bool, is_luma_part: bool, is_chroma_part: bool) -> bool =>
         frame_is_intra || is_luma_part || is_chroma_part;
     fn sequence_enables_ibp(sequence: &SequenceHeader) -> bool =>
-        sequence.intra.as_ref().is_some_and(|i| i.enable_ibp);
+        sequence.intra.enable_ibp;
     fn read_inter_intra_syntax_enabled(
         cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, frame_enables_interintra: bool,
         b_size: BlockSize, n4w: usize, n4h: usize, tile_offset: ByteOffset,

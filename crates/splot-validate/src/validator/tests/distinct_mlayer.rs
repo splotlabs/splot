@@ -10,7 +10,6 @@ const MULTI_RULE: &str = "hls/multiple-active-sequence-headers";
 
 #[test]
 fn distinct_mlayer_batch_1() {
-    use crate::options::{ExternalHlsMode, ExternalHlsSet, ValidationOptions};
     let (s1, s2, s01) = (
         annex_b_obu(0x04, &seq_header_payload_seqmaxcnt_one()),
         annex_b_obu(0x04, &seq_header_payload_seqmaxcnt_two()),
@@ -54,24 +53,7 @@ fn distinct_mlayer_batch_1() {
             [td(), &s_id0, &s_id1, fr(7, 0, 0, 1)] => false,
             [td(), &s_id0, fr(7, 0, 0, 0), &s_id1] => false;
     }
-    let ext0 = ext_hls_seq(0);
-    for data in [obus![td(), &s1, fr(7, 1, 0, 0)], pre_x0, pre_x1] {
-        assert_no_err(&validate_opts(&data, &ext0), MAX_RULE);
-    }
-    let two = two_activation_stream();
-    check_sec(&two, MULTI_RULE, "7.3.6");
-    assert_no_err(&validate_opts(&two, &ext0), MULTI_RULE);
-    for opts in [
-        ext_hls_empty(),
-        ValidationOptions {
-            external_hls: ExternalHlsMode::Provided(
-                ExternalHlsSet::new().with_operating_point_set(0, 0),
-            ),
-        },
-        ext_hls_seq(16),
-    ] {
-        assert_err_sec(&validate_opts(&two, &opts), MULTI_RULE, "7.3.6");
-    }
+    check_sec(&two_activation_stream(), MULTI_RULE, "7.3.6");
 }
 
 pub(crate) fn two_activation_stream() -> Vec<u8> {

@@ -113,19 +113,12 @@ enum GdfRowSource<'a, T> {
     External(&'a [T]),
 }
 
-enum GdfTileRows<'a, T> {
-    Fast {
-        fringes: &'a [GdfRowSource<'a, T>; 2 * TAP_REACH],
-        separate_cdef: Option<(&'a [T], usize)>,
-    },
-    Full(&'a [GdfRowSource<'a, T>]),
-}
-
 /// Filters one contiguous horizontal GDF run over `output` (rows `run.y..run.y + run.height`,
 /// stride `run.base_stride`). When `separate_cdef` is `Some((samples, stride))`, post-CDEF/CCSO
 /// rows inside `run.y..run.y + run.height` are read from it; otherwise they are read directly
 /// from `output` one 256-column tile ahead of in-place writes. `external_row` supplies deblocked
 /// (`CurrFrame`) rows and any `CdefFrame` rows outside `run.y..run.y + run.height`.
+/// Returns `false` unless every row of the run is a `CdefFrame` row of `bounds`.
 pub fn gdf_filter_run_with<'a, T: ReconSample>(
     backend: SimdBackend,
     bounds: &LoopRestorationPlaneBounds,
@@ -157,13 +150,7 @@ pub fn gdf_filter_run_with<'a, T: ReconSample>(
             }
             *p = Some((at.source, at.y));
             if at.source == LoopRestorationSource::CdefFrame && (run.y..end_y).contains(&at.y) {
-                return Some(match separate_cdef {
-                    Some((sep, s)) => {
-                        let off = (at.y - run.y).checked_mul(s)?;
-                        GdfRowSource::External(sep.get(off..off.checked_add(run.frame_width)?)?)
-                    }
-                    None => GdfRowSource::InRun((at.y - run.y).checked_mul(run.base_stride)?),
-                });
+                return Some(GdfRowSource::InRun(at.y - run.y));
             }
             Some(GdfRowSource::External(
                 external_row(at.source, at.y).filter(|r| r.len() == run.frame_width)?,
@@ -173,31 +160,21 @@ pub fn gdf_filter_run_with<'a, T: ReconSample>(
             bounds.sample(left as isize, y0_i),
             bounds.sample(left as isize, end_y.saturating_sub(1) as isize),
         );
-        let mut fringes = [const { GdfRowSource::RepeatPrev }; 2 * TAP_REACH];
-        let mut heap_sources = Vec::new();
-        let mut prev = None;
-        let tile_rows = if run.height > 0
-            && (a.source, a.y) == (LoopRestorationSource::CdefFrame, run.y)
-            && (b.source, b.y) == (LoopRestorationSource::CdefFrame, end_y - 1)
+        if run.height == 0
+            || (a.source, a.y) != (LoopRestorationSource::CdefFrame, run.y)
+            || (b.source, b.y) != (LoopRestorationSource::CdefFrame, end_y - 1)
         {
-            for (t, slot) in fringes[..TAP_REACH].iter_mut().enumerate() {
-                *slot = resolve(origin_y + t as isize, &mut prev)?;
-            }
-            prev = Some((LoopRestorationSource::CdefFrame, end_y - 1));
-            for (b, slot) in fringes[TAP_REACH..].iter_mut().enumerate() {
-                *slot = resolve(end_y as isize + b as isize, &mut prev)?;
-            }
-            GdfTileRows::Fast {
-                fringes: &fringes,
-                separate_cdef,
-            }
-        } else {
-            heap_sources.try_reserve_exact(rows).ok()?;
-            for r in 0..rows {
-                heap_sources.push(resolve(origin_y + r as isize, &mut prev)?);
-            }
-            GdfTileRows::Full(&heap_sources)
-        };
+            return None;
+        }
+        let mut fringes = [const { GdfRowSource::RepeatPrev }; 2 * TAP_REACH];
+        let mut prev = None;
+        for (t, slot) in fringes[..TAP_REACH].iter_mut().enumerate() {
+            *slot = resolve(origin_y + t as isize, &mut prev)?;
+        }
+        prev = Some((LoopRestorationSource::CdefFrame, end_y - 1));
+        for (b, slot) in fringes[TAP_REACH..].iter_mut().enumerate() {
+            *slot = resolve(end_y as isize + b as isize, &mut prev)?;
+        }
 
         let tiles = run.width.div_ceil(TILE_COLS);
         let ahead = usize::from(separate_cdef.is_none());
@@ -227,7 +204,15 @@ pub fn gdf_filter_run_with<'a, T: ReconSample>(
             let first = if index == 0 { 0 } else { index + ahead };
             for staged in first..=(index + ahead).min(tiles - 1) {
                 let buf = source.get_mut(buffer(staged))?;
-                fill_tile(backend, buf, staged, (left, right), run, &tile_rows, output)?;
+                fill_tile(
+                    backend,
+                    buf,
+                    staged,
+                    (left, right),
+                    run,
+                    &fringes,
+                    separate_cdef.unwrap_or((&*output, run.base_stride)),
+                )?;
             }
             let tile = GdfRunConfig {
                 x: run.x + index * TILE_COLS,
@@ -271,8 +256,8 @@ fn fill_tile<S: ReconSample>(
     tile: usize,
     (left, right): (usize, usize),
     block: &GdfRunConfig,
-    tile_rows: &GdfTileRows<'_, S>,
-    output: &[S],
+    fringes: &[GdfRowSource<'_, S>; 2 * TAP_REACH],
+    (cdef, stride): (&[S], usize),
 ) -> Option<()> {
     let skipped = tile.checked_mul(TILE_COLS)?;
     let cols = block.width.saturating_sub(skipped).min(TILE_COLS);
@@ -341,39 +326,27 @@ fn fill_tile<S: ReconSample>(
                         return Some(());
                     }
                     GdfRowSource::External(slice) => slice,
-                    GdfRowSource::InRun(off) => {
-                        output.get(off..off.checked_add(block.frame_width)?)?
+                    GdfRowSource::InRun(run_row) => {
+                        let off = run_row.checked_mul(stride)?;
+                        cdef.get(off..off.checked_add(block.frame_width)?)?
                     }
                 };
                 copy_row(samples, row, row_samples.get(mid_start..mid_start + mid)?)
             }
         };
-        match *tile_rows {
-            GdfTileRows::Fast {
-                fringes,
-                separate_cdef,
-            } => {
-                for (r, kind) in fringes[..TAP_REACH].iter().enumerate() {
-                    copy_src(samples, r, kind)?;
-                }
-                let (buf, stride) = separate_cdef.unwrap_or((output, block.base_stride));
-                if mid_start + mid > stride {
-                    return None;
-                }
-                let need = (block.height - 1).checked_mul(stride)?.checked_add(mid_start + mid)?;
-                let win = buf.get(mid_start..need)?;
-                for r in 0..block.height {
-                    copy_row(samples, TAP_REACH + r, &win[r * stride..r * stride + mid])?;
-                }
-                for (b, kind) in fringes[TAP_REACH..].iter().enumerate() {
-                    copy_src(samples, TAP_REACH + block.height + b, kind)?;
-                }
-            }
-            GdfTileRows::Full(row_sources) => {
-                for (row, kind) in row_sources.iter().enumerate() {
-                    copy_src(samples, row, kind)?;
-                }
-            }
+        for (r, kind) in fringes[..TAP_REACH].iter().enumerate() {
+            copy_src(samples, r, kind)?;
+        }
+        if mid_start + mid > stride {
+            return None;
+        }
+        let need = (block.height - 1).checked_mul(stride)?.checked_add(mid_start + mid)?;
+        let win = cdef.get(mid_start..need)?;
+        for r in 0..block.height {
+            copy_row(samples, TAP_REACH + r, &win[r * stride..r * stride + mid])?;
+        }
+        for (b, kind) in fringes[TAP_REACH..].iter().enumerate() {
+            copy_src(samples, TAP_REACH + block.height + b, kind)?;
         }
         Some(())
     }))
@@ -1622,20 +1595,24 @@ mod tests {
                             width: 2,
                             height: 2,
                             frame_width: 16,
-                            base_stride: 7,
                             ..run
                         };
-                        let bad_bounds = mk_bounds(6, 7, 3, 1, 2);
-                        let mut bad_out = vec![0u16; 15];
-                        assert!(!gdf_filter_run_with(
-                            backend,
-                            &bad_bounds,
-                            &bad_run,
-                            None,
-                            &mut bad_out,
-                            &mut scratch,
-                            |_, _| Some(&deblocked[..16]),
-                        ));
+                        for (stripe, stride) in [((1, 2), 7), ((1, 1), 16), ((2, 2), 16)] {
+                            let bad_bounds = mk_bounds(6, 7, 3, stripe.0, stripe.1);
+                            let bad_run = GdfRunConfig {
+                                base_stride: stride,
+                                ..bad_run
+                            };
+                            assert!(!gdf_filter_run_with(
+                                backend,
+                                &bad_bounds,
+                                &bad_run,
+                                None,
+                                &mut [0u16; 48],
+                                &mut scratch,
+                                |_, _| Some(&deblocked[..16]),
+                            ));
+                        }
                     }
                 }
             }

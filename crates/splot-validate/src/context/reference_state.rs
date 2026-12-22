@@ -104,8 +104,7 @@ impl ValidatorContext {
             order_hint: core.and_then(|c| c.order_hint_lsb),
             order_hint_bits: core
                 .and_then(|_| self.active_sequence(obu.header.extended_layer_id))
-                .and_then(|s| s.inter.as_ref())
-                .map(|i| u32::from(i.order_hint_bits)),
+                .map(|s| u32::from(s.inter.order_hint_bits)),
         }
     }
 

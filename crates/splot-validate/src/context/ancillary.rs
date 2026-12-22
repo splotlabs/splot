@@ -17,38 +17,33 @@ pub(super) fn frame_qm_ref_checks(
     qm: &SetupQmParams,
     seq: &SequenceHeader,
     st: &QuantizerMatrixState,
-    opt: &Opt,
     obu: &Env<'_>,
     rep: &mut Rep,
 ) -> u16 {
     use FrameQmViolation as V;
-    let (dec, fm, ft, off) = (
-        !opt.has_external_hls(),
+    let (fm, ft, off) = (
         obu.header.embedded_layer_id,
         obu.header.temporal_layer_id,
         obu.offset,
     );
-    let mask = st.check_frame_qm_refs(qm, seq, fm, ft, dec, |v| {
+    st.check_frame_qm_refs(qm, seq, fm, ft, true, |v| {
         match_err! { v => rep, off;
             V::LevelUnavailable { level } => "frame-header/qm-level-unavailable", "7.3.8.9", ("setup_qm_params() has using_qmatrix == 1 and references custom quantizer matrix level {level}, but no quantizer matrix OBU has made that level available (§7.3.8.9: the referenced QM levels must be available, by inclusion of a QM OBU or external means)");
             V::PlaneCountMismatch { level, recorded, expected } => "frame-header/qm-plane-count-mismatch", "6.17.6.2", ("setup_qm_params() references custom quantizer matrix level {level}, whose recorded QmNumPlanes {recorded} differs from the active sequence's NumPlanes {expected}");
-            V::MlayerDependencyMissing { level, qm_mlayer } if dec => "frame-header/qm-mlayer-dependency-missing", "6.17.6.2", ("setup_qm_params() at obu_mlayer_id {m} references custom quantizer matrix level {level} defined at embedded layer {qm_mlayer}, but the active sequence header's MLayerDependencyMap[{m}][{qm_mlayer}] is 0 (§ 6.17.6.2)", m = fm.get());
-            V::TlayerDependencyMissing { level, qm_tlayer } if dec => "frame-header/qm-tlayer-dependency-missing", "6.17.6.2", ("setup_qm_params() at obu_tlayer_id {t} references custom quantizer matrix level {level} defined at temporal layer {qm_tlayer}, but the active sequence header's TLayerDependencyMap[{m}][{t}][{qm_tlayer}] is 0 (§ 6.17.6.2)", t = ft.get(), m = fm.get());
-            _;
+            V::MlayerDependencyMissing { level, qm_mlayer } => "frame-header/qm-mlayer-dependency-missing", "6.17.6.2", ("setup_qm_params() at obu_mlayer_id {m} references custom quantizer matrix level {level} defined at embedded layer {qm_mlayer}, but the active sequence header's MLayerDependencyMap[{m}][{qm_mlayer}] is 0 (§ 6.17.6.2)", m = fm.get());
+            V::TlayerDependencyMissing { level, qm_tlayer } => "frame-header/qm-tlayer-dependency-missing", "6.17.6.2", ("setup_qm_params() at obu_tlayer_id {t} references custom quantizer matrix level {level} defined at temporal layer {qm_tlayer}, but the active sequence header's TLayerDependencyMap[{m}][{t}][{qm_tlayer}] is 0 (§ 6.17.6.2)", t = ft.get(), m = fm.get());
         }
-    });
-    if dec { mask } else { 0 }
+    })
 }
 
 pub(super) fn frame_fg_ref_checks(
     fg: splot_core::headers::frame::FilmGrainConfig,
     avail: &[Option<FgmSlot>; MAX_FILM_GRAIN],
     seq: &SequenceHeader,
-    opt: &Opt,
     obu: &Env<'_>,
     rep: &mut Rep,
 ) -> Option<u8> {
-    if !fg.apply_grain || opt.has_external_hls() {
+    if !fg.apply_grain {
         return None;
     }
     let id = fg.fgm_id?;
@@ -435,17 +430,13 @@ impl ValidatorContext {
         }
     }
 
-    pub(super) fn resolve_ci_first_celu(&mut self, tu: u64, opt: &Opt, rep: &mut Rep) {
+    pub(super) fn resolve_ci_first_celu(&mut self, tu: u64, rep: &mut Rep) {
         if self.ci_in_tu_x.is_empty() {
             return;
         }
-        let ext = opt.has_external_hls();
         for x in core::mem::take(&mut self.ci_in_tu_x).iter() {
             let xi = usize::from(x.get());
             let row = core::mem::take(&mut self.ci_in_tu[xi]);
-            if ext {
-                continue;
-            }
             for (m, off) in row.into_iter().enumerate() {
                 let (Some(off), Ok(mu)) = (off, u8::try_from(m)) else {
                     continue;

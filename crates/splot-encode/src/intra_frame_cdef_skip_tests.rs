@@ -125,7 +125,7 @@ fn cdef_on_skip_modes_decode_to_the_encoder_recon() {
         }));
         let coder =
             IntraFrameCoder::with_preset(&config(200, 136, BitDepth::Eight, 9, 200), preset);
-        let filter = coder.unwrap().sequence.filter.unwrap();
+        let filter = coder.unwrap().sequence.filter;
         assert_eq!(filter.cdef_on_skip_txfm, expected);
         let (one, recon, on) = filter_stream(1, preset, on_skip);
         let (_, _, off) = filter_stream(1, preset, off_skip);

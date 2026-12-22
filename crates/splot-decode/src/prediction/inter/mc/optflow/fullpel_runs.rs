@@ -42,7 +42,7 @@ mc_fns! {
             {
                 let run_cells = ((1 << run) - 1) << start;
                 let run_plane = |[first, second]: [&PlaneSlice<'_, T>; 2], out: &mut [T], stride: usize| {
-                    splot_recon::subpel_predict_block_compound_average_fast_validated_strided_into_with_kernels(
+                    splot_recon::subpel_predict_block_compound_average_fast_validated_strided_into_with(
                         backend, kernels, first, &params[0], second, &params[1], cwp_weight, out, stride,
                     )
                 };

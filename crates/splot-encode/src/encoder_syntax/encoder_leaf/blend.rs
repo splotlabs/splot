@@ -118,11 +118,7 @@ impl EncoderInterTile {
         } else {
             None
         };
-        let cwp_enabled = self
-            .sequence
-            .inter
-            .as_ref()
-            .is_some_and(|inter| inter.enable_cwp);
+        let cwp_enabled = self.sequence.inter.enable_cwp;
         let cwp = CompoundCwpInput {
             y_mode: compound.y_mode,
             jmvd_scale_mode: compound.jmvd_scale_mode,

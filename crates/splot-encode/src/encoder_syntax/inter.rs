@@ -115,13 +115,7 @@ impl EncoderReferences {
     /// # Errors
     /// Returns [`EncoderSyntaxError`] for an incomplete sequence header.
     pub fn new(seq: &SequenceHeader) -> Result<Self> {
-        let slots = seq
-            .inter
-            .as_ref()
-            .ok_or(EncoderSyntaxError::Unsupported(
-                "incomplete sequence header",
-            ))?
-            .num_ref_frames;
+        let slots = seq.inter.num_ref_frames;
         let buffer =
             RuntimeReferenceBuffer::new(usize::from(slots)).map_err(rule("reference buffer"))?;
         let state = settled_state(&buffer, &[])?;
@@ -196,11 +190,7 @@ impl EncoderReferences {
         let cdfs = Arc::new(saved_cdfs(&self.sequence, core, initial, tiles)?);
         let ccso = super::filters::ccso_unit_grid(&self.sequence, core, ccso_blocks)?;
         let stores_motion = core.refresh_frame_flags.is_some_and(|flags| flags != 0)
-            && self
-                .sequence
-                .inter
-                .as_ref()
-                .is_some_and(|inter| inter.enable_ref_frame_mvs);
+            && self.sequence.inter.enable_ref_frame_mvs;
         let motion = stores_motion
             .then(|| {
                 encoder_motion_field(
@@ -573,17 +563,12 @@ fn saved_cdfs(
         .tile_info
         .as_ref()
         .ok_or(EncoderSyntaxError::Unsupported("missing tile info"))?;
-    let (enable_avg_cdf, avg_cdf_type) = sequence
-        .transform_quant_entropy
-        .as_ref()
-        .map_or((false, false), |tq| {
-            (tq.enable_avg_cdf, tq.avg_cdf_type != 0)
-        });
+    let tq = &sequence.transform_quant_entropy;
     let input = TileCdfPolicyInput::new(
         info.tile_cols,
         info.tile_rows,
-        enable_avg_cdf,
-        avg_cdf_type,
+        tq.enable_avg_cdf,
+        tq.avg_cdf_type != 0,
         info.context_update_tile_id,
     );
     if tiles.len() != super::tile_count(core) {

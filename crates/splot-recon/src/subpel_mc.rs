@@ -41,9 +41,7 @@ mod search_window;
 pub(crate) mod sixteen_bit;
 mod tip_overlap;
 use block::Sink;
-pub use cell::{
-    CompoundCells, cells_inside, subpel_compound_cells_with, subpel_compound_cells_with_kernels,
-};
+pub use cell::{CompoundCells, cells_inside, subpel_compound_cells_with};
 #[cfg(target_arch = "aarch64")]
 pub(crate) use eight_bit::neon::dot;
 use filters::{NUM_FILTER_TYPES, NUM_PHASES, NUM_TAPS, SUBPEL_FILTERS};
@@ -55,8 +53,7 @@ pub use refinemv_window::{
     refinemv_search_windows_with_kernels,
 };
 pub use search_window::{
-    REFINEMV_NEIGHBORS, bilinear_area_with, refinemv_area_sad_with, refinemv_area_sad_with_kernels,
-    subpel_predict_bilinear_u8_with,
+    REFINEMV_NEIGHBORS, bilinear_area_with, refinemv_area_sad_with, subpel_predict_bilinear_u8_with,
 };
 pub use tip_overlap::{BilinearOverlapCarry, refinemv_window_centre_with};
 
@@ -271,33 +268,9 @@ fn validate_output_len(
     Ok(())
 }
 
-/// Writes one compound intermediate predictor into strided storage using `backend`.
-#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn subpel_predict_block_compound_intermediate_into_with<
-    T: ReconSample,
-    P: CompoundPredictor,
->(
-    backend: SimdBackend,
-    reference: &PlaneSlice<'_, T>,
-    params: &SubpelPredictParams,
-    scratch: Option<&mut [i16]>,
-    output: &mut [P],
-    output_stride: usize,
-) -> Result<()> {
-    subpel_predict_block_compound_intermediate_into_with_kernels(
-        backend,
-        crate::wide_kernels::KernelSelection::default(),
-        reference,
-        params,
-        scratch,
-        output,
-        output_stride,
-    )
-}
-
 /// Writes one compound intermediate predictor into strided storage using `backend` and `kernels`.
 #[doc(hidden)]
-pub fn subpel_predict_block_compound_intermediate_into_with_kernels<
+pub fn subpel_predict_block_compound_intermediate_into_with<
     T: ReconSample,
     P: CompoundPredictor,
 >(
@@ -394,40 +367,10 @@ fn validate_compound_average<P>(
     validate_output_len(params, output_len, output_stride)
 }
 
-/// Produces and blends the second compound predictor into caller-owned strided `O` output using caller-selected `backend`.
-#[inline]
-#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn subpel_predict_block_compound_average_strided_into_with<
-    T: ReconSample,
-    P: CompoundPredictor,
-    O: ReconSample,
->(
-    backend: SimdBackend,
-    reference: &PlaneSlice<'_, T>,
-    params: &SubpelPredictParams,
-    pred0: &[P],
-    cwp_weight: i16,
-    scratch: Option<&mut [i16]>,
-    output: &mut [O],
-    output_stride: usize,
-) -> Result<()> {
-    subpel_predict_block_compound_average_strided_into_with_kernels(
-        backend,
-        crate::wide_kernels::KernelSelection::default(),
-        reference,
-        params,
-        pred0,
-        cwp_weight,
-        scratch,
-        output,
-        output_stride,
-    )
-}
-
 /// Produces and blends the second compound predictor into caller-owned strided `O` output using `backend` and `kernels`.
 #[doc(hidden)]
 #[inline]
-pub fn subpel_predict_block_compound_average_strided_into_with_kernels<
+pub fn subpel_predict_block_compound_average_strided_into_with<
     T: ReconSample,
     P: CompoundPredictor,
     O: ReconSample,
@@ -490,39 +433,10 @@ pub fn subpel_predict_block_compound_average_strided_into_with_kernels<
     Ok(())
 }
 
-/// Fast compound dispatch for unscaled blocks using `backend`.
-#[doc(hidden)]
-#[inline]
-pub fn subpel_predict_block_compound_average_fast_validated_strided_into_with<
-    T: ReconSample,
-    O: ReconSample,
->(
-    backend: SimdBackend,
-    reference0: &PlaneSlice<'_, T>,
-    params0: &SubpelPredictParams,
-    reference1: &PlaneSlice<'_, T>,
-    params1: &SubpelPredictParams,
-    cwp_weight: i16,
-    output: &mut [O],
-    output_stride: usize,
-) -> Result<bool> {
-    subpel_predict_block_compound_average_fast_validated_strided_into_with_kernels(
-        backend,
-        crate::wide_kernels::KernelSelection::default(),
-        reference0,
-        params0,
-        reference1,
-        params1,
-        cwp_weight,
-        output,
-        output_stride,
-    )
-}
-
 /// Fast compound dispatch for unscaled blocks using `backend` and `kernels`.
 #[doc(hidden)]
 #[inline]
-pub fn subpel_predict_block_compound_average_fast_validated_strided_into_with_kernels<
+pub fn subpel_predict_block_compound_average_fast_validated_strided_into_with<
     T: ReconSample,
     O: ReconSample,
 >(

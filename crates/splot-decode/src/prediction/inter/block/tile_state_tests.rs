@@ -131,7 +131,7 @@ test_fns! {
         assert_eq!((s1.luma_rect(), surface_storage(&mut s1), pool.free_len()), (eq_r[1], ptr, 0));
 
         let (mut seq, core) = crate::test_support::minimal_intra_sequence_and_core();
-        seq.inter.as_mut().unwrap().enable_refmvbank = true;
+        seq.inter.enable_refmvbank = true;
         let mut res = TileResolveState::default();
         res.reset_for_tile(&seq, &core, 0..16, 0..16, 16);
         let bank = res.ref_mv_bank.as_mut().unwrap();
@@ -150,10 +150,10 @@ test_fns! {
         res.reset_for_tile(&seq, &core, 16..32, 0..16, 16);
         assert!(!lookup(&res).candidates().any(|mv| mv == ref0_mv) && res.ref_mv_bank.as_ref().unwrap().intrabc_candidates().is_empty());
         assert_eq!(res.warp_param_bank.find_candidate(&grid, &pb, splot_recon::IDENTITY_WARP_PARAMS, 0), splot_recon::IDENTITY_WARP_PARAMS);
-        seq.inter.as_mut().unwrap().enable_refmvbank = false;
+        seq.inter.enable_refmvbank = false;
         res.reset_for_tile(&seq, &core, 0..16, 0..16, 16);
         assert!(res.ref_mv_bank.is_none());
-        seq.inter.as_mut().unwrap().enable_refmvbank = true;
+        seq.inter.enable_refmvbank = true;
         res.reset_for_tile(&seq, &core, 0..16, 0..16, 16);
         assert!(res.ref_mv_bank.as_ref().unwrap().intrabc_candidates().is_empty());
         Ok(())

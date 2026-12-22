@@ -202,22 +202,6 @@ fn lcr_msdo_cmvs_cases_2() {
             check_sec(&d, "lcr/doh-constraint-required", "6.8.2");
         }
     }
-    assert!(
-        !validate_opts(
-            &lcr_msdo_stream(
-                true,
-                1,
-                0b111,
-                None,
-                None,
-                false,
-                msdo_obu_configured(31, false, SUB01)
-            ),
-            &ext_hls_seq(0)
-        )
-        .errors()
-        .any(|e| e.rule_id.starts_with("lcr/msdo-"))
-    );
     msdo_chk!(no_msdo; td(), msdo_obu_configured(0, false, SUB01), glcr(1, 0b11, false), sq(0, 0, true, 1), clk_x(0, 0), sq(1, 1, true, 1), clk_x(1, 1), td(), msdo_obu_configured(31, false, &[(0, 0, 0, 0), (1, 0, 0, 0), (2, 0, 0, 0)]), sq(0, 0, true, 1), clk_x(0, 0), sq(1, 1, true, 1), clk_x(1, 1), td());
     let mk = |md| {
         obus![

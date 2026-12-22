@@ -48,7 +48,7 @@ fn tip_frames_reach_the_headers_and_the_decoder() {
             for tip in [2, 1, 0] {
                 let (units, expected, cores, coder) =
                     super::carry::planned_stream(&config, with_tip(tip));
-                assert_eq!(coder.sequence.inter.unwrap().enable_tip, tip > 0);
+                assert_eq!(coder.sequence.inter.enable_tip, tip > 0);
                 let weights: Vec<_> = cores
                     .iter()
                     .filter_map(|core| core.inter.as_ref())
@@ -307,7 +307,7 @@ fn tip_output_frames_decode_to_the_encoder_recon() {
                 IntraFrameCoder::with_preset(&config, with_tip_output(1, tip_output)).unwrap();
             let (units, expected, cores, coder) =
                 super::carry::planned_stream_of(&config, coder, panning_frame, 250);
-            let inter = coder.sequence.inter.unwrap();
+            let inter = coder.sequence.inter;
             assert_eq!(inter.enable_tip_output, tip_output > 0);
             let outputs: Vec<_> = cores
                 .iter()
@@ -338,7 +338,7 @@ fn tip_output_frames_decode_with_df_sub_pu() {
     let coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
     let (units, expected, cores, coder) =
         super::carry::planned_stream_of(&config, coder, panning_frame, 250);
-    let inter = coder.sequence.inter.unwrap();
+    let inter = coder.sequence.inter;
     assert!(inter.enable_df_sub_pu && !inter.enable_tip_explicit_qp);
     let outputs: Vec<_> = cores
         .iter()
@@ -403,7 +403,7 @@ fn refined_tip_streams_decode_to_the_encoder_recon() {
                 let coder = IntraFrameCoder::with_preset(&config, with_tip_refinement()).unwrap();
                 let (units, expected, cores, coder) =
                     super::carry::planned_stream_of(&config, coder, panning_frame, qp);
-                assert!(coder.sequence.inter.unwrap().enable_tip_refinemv);
+                assert!(coder.sequence.inter.enable_tip_refinemv);
                 let tips: Vec<_> = cores
                     .iter()
                     .filter_map(|core| core.inter.as_ref())
@@ -470,7 +470,7 @@ fn avm_decodes_refined_tip_output_chroma_like_splot() {
         let coder = IntraFrameCoder::with_preset(&config, with_tip_refinement()).unwrap();
         let (units, expected, cores, coder) =
             super::carry::planned_stream_of(&config, coder, zooming_frame, 250);
-        assert!(coder.sequence.inter.unwrap().enable_tip_refinemv);
+        assert!(coder.sequence.inter.enable_tip_refinemv);
         let refined_outputs: Vec<usize> = cores
             .iter()
             .filter(|core| {
@@ -737,7 +737,7 @@ fn hole_fill_stream(threads: usize) -> (Vec<u8>, Vec<u8>, Vec<FrameHeaderCore>, 
 #[test]
 fn hole_fill_streams_decode_to_the_encoder_recon_on_any_thread_count() {
     let (one, expected, cores, coder) = hole_fill_stream(1);
-    assert!(coder.sequence.inter.unwrap().enable_tip_hole_fill);
+    assert!(coder.sequence.inter.enable_tip_hole_fill);
     let filled: Vec<_> = cores
         .iter()
         .filter_map(|core| core.inter.as_ref())
@@ -930,7 +930,7 @@ fn tip_output_options_decode_to_the_encoder_recon_on_any_thread_count() {
         ),
     ] {
         let (one, expected, cores, coder) = tip_output_options_stream(1, 0, Some(forced));
-        assert!(coder.sequence.inter.unwrap().enable_tip_explicit_qp);
+        assert!(coder.sequence.inter.enable_tip_explicit_qp);
         let outputs: Vec<_> = cores
             .iter()
             .filter(|core| core.obu_type == splot_core::types::ObuType::RegularTip)
@@ -992,13 +992,7 @@ fn short_refresh_streams_decode_to_the_encoder_recon_on_any_thread_count() {
         super::carry::planned_stream_of(&config, coder, panning_frame, 250)
     };
     let (units, expected, cores, coder) = stream(true, 1);
-    assert!(
-        coder
-            .sequence
-            .inter
-            .unwrap()
-            .enable_short_refresh_frame_flags
-    );
+    assert!(coder.sequence.inter.enable_short_refresh_frame_flags);
     let refreshed: Vec<u32> = cores
         .iter()
         .filter(|core| core.frame_type != Some(splot_core::headers::frame::FrameType::Key))
@@ -1124,7 +1118,7 @@ fn tip_hole_fill_choose_selects_per_frame_and_decodes_on_any_thread_count() {
     }));
     let (one, expected, cores, coder) =
         hole_fill_choose_stream(1, PixelFormat::Yuv420, BitDepth::Eight, preset);
-    assert!(coder.sequence.inter.unwrap().enable_tip_hole_fill);
+    assert!(coder.sequence.inter.enable_tip_hole_fill);
     let decisions = tip_hole_fill_decisions(&cores);
     assert!(
         decisions.iter().any(|&(_, fill)| fill == Some(false)),
@@ -1292,7 +1286,7 @@ fn tip_hole_fill_choose_covers_weight_search_and_444_10bit() {
     }));
     let (units, expected, cores, coder) =
         hole_fill_choose_stream(1, PixelFormat::Yuv420, BitDepth::Eight, weight_and_choose);
-    assert!(coder.sequence.inter.unwrap().enable_tip_hole_fill);
+    assert!(coder.sequence.inter.enable_tip_hole_fill);
     let tip_inter: Vec<_> = cores
         .iter()
         .filter_map(|core| core.inter.as_ref())
@@ -1330,7 +1324,7 @@ fn tip_hole_fill_choose_covers_weight_search_and_444_10bit() {
     }));
     let (units_444, expected_444, cores_444, coder_444) =
         hole_fill_choose_stream(1, PixelFormat::Yuv444, BitDepth::Ten, search_444);
-    assert!(coder_444.sequence.inter.unwrap().enable_tip_hole_fill);
+    assert!(coder_444.sequence.inter.enable_tip_hole_fill);
     let decisions_444 = tip_hole_fill_decisions(&cores_444);
     assert!(
         decisions_444.iter().any(|&(_, fill)| fill == Some(false))

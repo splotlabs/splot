@@ -145,12 +145,7 @@ impl IntraTileSyntax {
         self.inter.as_ref().is_some_and(|inter| {
             inter.tile.is_intra_frame()
                 && inter.tile.frame_header().allow_screen_content_tools == Some(true)
-                && inter
-                    .tile
-                    .sequence_header()
-                    .inter
-                    .as_ref()
-                    .is_some_and(|inter| inter.enable_bawp)
+                && inter.tile.sequence_header().inter.enable_bawp
         })
     }
 
@@ -163,10 +158,7 @@ impl IntraTileSyntax {
         let geometry = leaf.frontier.chroma_ref_geometry();
         let chroma = leaf.frontier.has_chroma.then(|| {
             let chroma_size = geometry.size();
-            let sdp = tile
-                .sequence_header()
-                .partition
-                .is_some_and(|p| p.enable_sdp);
+            let sdp = tile.sequence_header().partition.enable_sdp;
             ChromaRef {
                 mi: (geometry.row(), geometry.col()),
                 size: (chroma_size.width_samples(), chroma_size.height_samples()),
@@ -211,10 +203,7 @@ impl IntraTileSyntax {
         let geometry = leaf.frontier.chroma_ref_geometry();
         let chroma = leaf.frontier.has_chroma.then(|| {
             let chroma_size = geometry.size();
-            let sdp = tile
-                .sequence_header()
-                .partition
-                .is_some_and(|p| p.enable_sdp);
+            let sdp = tile.sequence_header().partition.enable_sdp;
             ChromaRef {
                 mi: (geometry.row(), geometry.col()),
                 size: (chroma_size.width_samples(), chroma_size.height_samples()),

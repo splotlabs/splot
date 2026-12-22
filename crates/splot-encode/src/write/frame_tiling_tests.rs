@@ -64,7 +64,7 @@ fn tile_info_explicit_and_reuse_round_trip() {
     );
     assert_round_trip(&multi, &seq, FrameSize::new(256, 256), false, false);
     let mut reuse_seq = base_seq();
-    let tile = reuse_seq.tile.as_mut().unwrap();
+    let tile = &mut reuse_seq.tile;
     tile.seq_tile_info_present_flag = true;
     tile.allow_tile_info_change = Some(true);
     tile.params = Some(uniform_2x2_seq_params());

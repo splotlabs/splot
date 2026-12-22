@@ -9,14 +9,13 @@ use crate::bitstream::tile_payload::SupportedChromaMode;
 use crate::tile::block_context::{BlockCtx, BlockRect, PlaneBlock, TxShape};
 
 use super::{
-    CHROMA_PLANES, CHUNK_64_N4, RectChromaPlan, RectLumaPlan, ResidualPlanError, ResidualPlanePlan,
+    CHUNK_64_N4, RectChromaPlan, RectLumaPlan, ResidualPlanError, ResidualPlanePlan,
     ResidualReconstructionPlan,
 };
 
 const MAX_RESIDUAL_BLOCK_AXIS_N4: usize = 64;
 const MAX_RESIDUAL_CHUNKS: usize =
     (MAX_RESIDUAL_BLOCK_AXIS_N4 / CHUNK_64_N4) * (MAX_RESIDUAL_BLOCK_AXIS_N4 / CHUNK_64_N4);
-pub const MAX_RESIDUAL_PLANES: usize = MAX_RESIDUAL_CHUNKS * (1 + CHROMA_PLANES.len());
 
 pub_enums! {
     pub enum ResidualPlanInput {
