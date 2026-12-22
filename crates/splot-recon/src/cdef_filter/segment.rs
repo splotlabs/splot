@@ -165,7 +165,7 @@ impl CdefPairSegment {
     }
 
     /// `gather_with` for 8-bit samples.
-    #[inline]
+    #[inline(never)]
     pub fn gather_bytes_with(
         &mut self,
         backend: SimdBackend,
