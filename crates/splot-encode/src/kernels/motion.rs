@@ -11,7 +11,7 @@
 
 use fearless_simd::{
     Bytes as _, Simd, SimdBase, SimdCombine as _, SimdInt, SimdIntWiden as _, SimdMask as _,
-    SimdNarrow as _, SimdSplit as _, SimdWiden as _, u8x16, u8x32, u16x16, u32x4, u64x2,
+    SimdNarrow as _, SimdSplit, SimdWiden as _, u8x16, u8x32, u16x16, u32x4, u64x2,
 };
 
 use super::{load_last_u8x32, store_last};
@@ -403,13 +403,10 @@ pub(super) fn keep_best_simd(sads: &[[u32; WAYS]], mv: [i16; 2], best: &mut [Mot
 /// Rounded 2×2 means for the columns all three slices hold.
 #[cfg(test)]
 pub(super) fn downscale_row_scalar(top: &[u8], bottom: &[u8], out: &mut [u8]) {
-    let len = out.len().min(top.len() / 2).min(bottom.len() / 2);
-    for (i, out) in out.iter_mut().enumerate().take(len) {
-        let sum: u16 = [top[2 * i], top[2 * i + 1], bottom[2 * i], bottom[2 * i + 1]]
-            .iter()
-            .map(|&s| u16::from(s))
-            .sum();
-        *out = ((sum + 2) / 4) as u8;
+    let rows = top.chunks_exact(2).zip(bottom.chunks_exact(2));
+    for ((a, b), dst) in rows.zip(out) {
+        let sum: u16 = a.iter().chain(b).copied().map(u16::from).sum();
+        *dst = ((sum + 2) / 4) as u8;
     }
 }
 
@@ -421,19 +418,36 @@ pub(super) fn downscale_row_simd(top: &[u8], bottom: &[u8], out: &mut [u8]) {
     super::encode_simd!(simd => {
         let rows = top.chunks_exact(32).zip(bottom.chunks_exact(32));
         for ((a, b), dst) in rows.zip(out.chunks_exact_mut(16)) {
-            box_mean(u8x32::from_slice(simd, a), u8x32::from_slice(simd, b)).store_slice(dst);
+            box_mean_u8(u8x32::from_slice(simd, a), u8x32::from_slice(simd, b)).store_slice(dst);
         }
         if !len.is_multiple_of(16) {
-            let lanes = box_mean(load_last_u8x32(simd, top), load_last_u8x32(simd, bottom));
+            let lanes = box_mean_u8(load_last_u8x32(simd, top), load_last_u8x32(simd, bottom));
             store_last(out, &lanes.into());
         }
     });
 }
 
 #[inline]
-fn box_mean<S: Simd>(top: u8x32<S>, bottom: u8x32<S>) -> u8x16<S> {
-    let sum = top.pairwise_widening_add() + bottom.pairwise_widening_add();
-    let (lo, hi) = ((sum + 2) >> 2).split();
+fn box_mean<S: Simd, V: SimdSplit<S>, A: SimdInt<S, Element = u16>>(
+    top: V,
+    bottom: V,
+    add: impl Fn(V::Split, V::Split) -> A,
+) -> A {
+    let pairs = |row: V| {
+        let (lo, hi) = row.split();
+        let (even, odd) = lo.deinterleave(hi);
+        add(even, odd)
+    };
+    (pairs(top) + pairs(bottom) + 2) >> 2
+}
+
+#[inline]
+fn box_mean_u8<S: Simd>(top: u8x32<S>, bottom: u8x32<S>) -> u8x16<S> {
+    let (lo, hi) = box_mean(top, bottom, |even, odd| {
+        let (lo, hi) = even.widening_add(odd);
+        lo.combine(hi)
+    })
+    .split();
     lo.narrow(hi)
 }
 
@@ -471,7 +485,7 @@ pub(crate) fn half_luma_row(top: &[u16], bottom: &[u16], shift: u32, out: &mut [
             luma16(simd, row, x, shift).combine(luma16(simd, row, x + 16, shift))
         };
         for (i, dst) in out.chunks_exact_mut(16).enumerate() {
-            box_mean(load(top, 32 * i), load(bottom, 32 * i)).store_slice(dst);
+            box_mean_u8(load(top, 32 * i), load(bottom, 32 * i)).store_slice(dst);
         }
     });
 }
@@ -481,12 +495,7 @@ pub(crate) fn half_luma_row(top: &[u16], bottom: &[u16], shift: u32, out: &mut [
 pub(crate) fn rounded_half_row(top: &[u16], bottom: &[u16], out: &mut [u16]) {
     super::encode_simd!(simd => {
         for ((a, b), dst) in top.chunks(16).zip(bottom.chunks(16)).zip(out.chunks_mut(8)) {
-            let pairs = |row: &[u16]| {
-                let (lo, hi) = load_extended(simd, row, 0).split();
-                let (even, odd) = lo.deinterleave(hi);
-                even + odd
-            };
-            let means = (pairs(a) + pairs(b) + 2) >> 2;
+            let means = box_mean(load_extended(simd, a, 0), load_extended(simd, b, 0), |x, y| x + y);
             if dst.len() == 8 {
                 means.store_slice(dst);
             } else {
@@ -638,23 +647,14 @@ mod tests {
     #[test]
     fn rounded_half_matches_scalar_at_lane_boundaries() {
         for len in 1..=49 {
-            let cases: [(&str, Vec<u16>, Vec<u16>); 4] = [
+            let random = |seed: u32| test_samples(len, 10, seed + len as u32);
+            let alt: Vec<_> = (0..len).map(|i| (i % 2) as u16 * 1023).collect();
+            let inverse = alt.iter().map(|&x| 1023 - x).collect();
+            let cases = [
                 ("zero", vec![0; len], vec![0; len]),
                 ("max", vec![1023; len], vec![1023; len]),
-                (
-                    "alt",
-                    (0..len)
-                        .map(|i| if i % 2 == 0 { 0 } else { 1023 })
-                        .collect(),
-                    (0..len)
-                        .map(|i| if i % 2 == 0 { 1023 } else { 0 })
-                        .collect(),
-                ),
-                (
-                    "rand",
-                    test_samples(len, 10, 11 + len as u32),
-                    test_samples(len, 10, 29 + len as u32),
-                ),
+                ("alt", alt, inverse),
+                ("rand", random(11), random(29)),
             ];
             for (name, top, bottom) in cases {
                 let mut out = vec![77; len.div_ceil(2)];
