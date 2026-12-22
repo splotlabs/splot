@@ -51,10 +51,6 @@ pub_structs! {
         pub actual: Option<u64>,
         /// Unit label of `limit` and `actual`: `bytes`, `count` or `luma_samples`.
         pub unit: &'static str,
-        /// Byte offset of the cause in the source; `None` in every report that the decoder builds.
-        pub byte_offset: Option<u64>,
-        /// Bit offset inside the byte at `byte_offset`; `None` in every report that the decoder builds.
-        pub bit_offset: Option<u64>,
     }
     /// Details for structure-level `decode/unsupported-feature`.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -129,7 +125,6 @@ impl DecodeDiagnosticReport {
                         D::ResourceLimit(DecodeResourceLimitDetails {
                             limit_name: name.as_str(), limit: check.and_then(|c| c.threshold().max_value()),
                             actual: source.actual(), unit: check.map_or_else(|| name.unit().as_str(), |c| c.unit().as_str()),
-                            byte_offset: None, bit_offset: None,
                         }),
                     )
                 }

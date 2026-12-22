@@ -862,6 +862,7 @@ inter_fns! {
         validate_inter_frame_parse(core, offset, frame_index)?;
         if core.status == FrameHeaderParseStatus::IntraHeaderComplete { return Ok(()); }
         validate_ras_reference_ids(core, reference, offset, frame_index)?;
+        validate_copied_frame_filters(core, offset, frame_index)?;
         resolve_ccso_reference_reuse(core, reference, offset, frame_index)?;
         validate_inter_frame_core(core)?;
         if bru_inactive_frame(core) { validate_bru_inactive_reference(core, reference, offset, frame_index)?; }
@@ -965,6 +966,17 @@ inter_fns! {
                 offset, frame_index, SPEC_FRAME_HEADER_INFO_SEMANTICS,
                 "TIP-frame OBU did not compute TipFrameMode == TIP_FRAME_AS_OUTPUT".to_owned(),
             ));
+        }
+        Ok(())
+    };
+    fn validate_copied_frame_filters(core: &FrameHeaderCore, offset: ByteOffset, frame_index: Option<usize>) -> Result<()> => {
+        for (index, plane) in core.lr_params.iter().flat_map(|lr| &lr.planes).enumerate() {
+            if let Some(reference) = plane.rst_ref_pic_idx.filter(|_| plane.frame_filter_bank.is_none()) {
+                return Err(malformed_frame_header(
+                    offset, frame_index, "6.17.7.7",
+                    format!("rst_ref_pic_idx {reference} of plane {index} selects a reference without frame filters; RefFrameFiltersOn must equal 1"),
+                ));
+            }
         }
         Ok(())
     };
