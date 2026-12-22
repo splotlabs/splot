@@ -600,7 +600,7 @@ impl KernelError {
 }
 
 /// A block size accepted by the distortion kernels: width and height are each
-/// a power of two in `4..=128`.
+/// a power of two in `4..=256`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct BlockDims {
     width: usize,
