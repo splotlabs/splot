@@ -159,6 +159,24 @@ impl TileCdfSubset {
         "Copies every row of `other` in place." fn copy_from(&mut self, other: &Self) => self.rows.clone_from(&other.rows);
         "Address and `u16` length of the row table." fn rows_span(&self) -> (usize, usize) => (core::ptr::from_ref::<TileCdfRows>(&self.rows).addr(), size_of::<TileCdfRows>() / size_of::<u16>());
     }
+    /// The `len` entries at `offset` of the row table of [`Self::rows_span`];
+    /// `None` when they do not lie in one store of rows.
+    #[inline]
+    pub fn encoder_row_at(&mut self, offset: usize, len: usize) -> Option<&mut [u16]> {
+        let (base, _) = self.rows_span();
+        let TileCdfRows { store, block } = &mut *self.rows;
+        let stores: [&mut [u16]; 4] = [
+            &mut block.coeff.store,
+            &mut block.store,
+            &mut block.read_mv.store,
+            store,
+        ];
+        stores.into_iter().find_map(|store| {
+            let first = store.as_ptr().addr().checked_sub(base)? / size_of::<u16>();
+            let start = offset.checked_sub(first)?;
+            store.get_mut(start..start.checked_add(len)?)
+        })
+    }
     /// Averages every row 3:1 with `other`.
     #[inline]
     pub fn blend_three_to_one(&mut self, other: &Self) {

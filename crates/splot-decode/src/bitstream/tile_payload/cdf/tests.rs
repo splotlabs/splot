@@ -206,6 +206,37 @@ fn selected_row_hands_off_to_symbol_decoder_update_modes() {
     }
 }
 #[test]
+fn encoder_row_at_finds_each_row_by_its_offset() {
+    let mut tile = def_tile();
+    let (base, entries) = tile.rows_span();
+    let selectors = [
+        S::DeltaQ,
+        S::Intrabc { ctx: 1 },
+        S::CctxType,
+        S::ReadMv(MvCdfSelector::JointShellSet { mv_ctx: 1 }),
+    ];
+    let mut spans: Vec<_> = selectors
+        .iter()
+        .map(|&sel| {
+            let row = tile.encoder_row_mut(sel).unwrap();
+            (row.as_ptr().addr(), row.len())
+        })
+        .collect();
+    let row = tile
+        .coeff_rows_mut()
+        .row_mut(C::BaseEobUv { ctx: 1 })
+        .unwrap();
+    spans.push((row.as_ptr().addr(), row.len()));
+    for (address, len) in spans {
+        let row = tile.encoder_row_at((address - base) / 2, len).unwrap();
+        assert_eq!((row.as_ptr().addr(), row.len()), (address, len));
+    }
+    for (offset, len) in [(0, entries + 1), (entries, 1), (usize::MAX, 2)] {
+        assert_eq!(tile.encoder_row_at(offset, len), None);
+    }
+}
+
+#[test]
 fn saved_copy_and_average_are_exact_for_supported_subset() {
     #[rustfmt::skip]
     const AVG: TileCdfSavePolicy = TileCdfSavePolicy { num_log2: 2, copy_cdf: false, avg_cdf: true };

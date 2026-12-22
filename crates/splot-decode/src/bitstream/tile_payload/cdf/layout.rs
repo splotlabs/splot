@@ -157,7 +157,7 @@ macro_rules! cdf_rows {
         $(#[$meta])*
         #[repr(align(16))]
         $vis struct $name {
-            store: [u16; $element::LAYOUT.len],
+            pub(in crate::bitstream::tile_payload::cdf) store: [u16; $element::LAYOUT.len],
             $($sub_vis $sub: $sub_ty,)*
         }
         impl $name {
