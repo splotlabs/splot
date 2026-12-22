@@ -73,8 +73,8 @@ pub(crate) struct Lookahead {
     pool: Option<WorkerPool>,
     fast_analysis: bool,
     fast_hme: bool,
-    screen_detect: bool,
-    is_screen: bool,
+    /// Whether the row is for screen content; fast analysis then searches less.
+    pub(crate) is_screen: bool,
     has_prev_ratio: bool,
     frames: VecDeque<Analysis>,
     motion: BTreeMap<(u64, u64), Vec<BlockMotion>>,
@@ -119,7 +119,6 @@ impl Lookahead {
             pool,
             fast_analysis,
             fast_hme,
-            screen_detect: preset.screen_detect,
             is_screen: false,
             has_prev_ratio: false,
             frames: VecDeque::new(),
@@ -152,9 +151,6 @@ impl Lookahead {
     /// Analyses `frame`, the frame after the last one pushed. Returns whether
     /// it is a scene cut against that frame.
     pub(crate) fn push(&mut self, frame: &SourceFrame, display_index: u64) -> bool {
-        if self.screen_detect && display_index == 0 {
-            self.is_screen = crate::screen::is_screen_content(frame);
-        }
         let (full, pyramid) = if self.fast_hme || (self.is_screen && self.fast_analysis) {
             (None, Pyramid::from_source(frame))
         } else {

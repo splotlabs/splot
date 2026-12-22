@@ -148,14 +148,9 @@ fn encode_single_segment_with_recon(
     pts_start: u64,
     count: u64,
 ) -> (Vec<Packet>, Vec<Vec<u8>>) {
-    let [normal, screen] = cfg.validated_presets(|_, _| {}).unwrap();
-    let coder = IntraFrameCoder::from_presets(
-        cfg,
-        &normal,
-        normal.screen_detect.then_some(&screen),
-        seq_header_id,
-    )
-    .unwrap();
+    let [normal, _] = cfg.validated_presets(|_, _| {}).unwrap();
+    let pool = crate::intra_frame::worker_pool(cfg).unwrap();
+    let coder = IntraFrameCoder::from_preset(cfg, &normal, pool, seq_header_id).unwrap();
     let recons = Arc::new(Mutex::new(BTreeMap::new()));
     let recording = RecordingCoder {
         coder,
