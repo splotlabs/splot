@@ -146,14 +146,14 @@ helpers! {
                 for c in grid.origin_col..grid.origin_col + grid.mi_cols {
                     let (ri, ci) = (r as i32, c as i32);
                     plane.add((grid.flags_at(ri, ci).map(flags), grid.base_c_at(ri, ci)));
-                    let cell = grid.get(ri, ci);
-                    plane.add(cell.map(|cell| {
-                        let m = cell.motion;
-                        (flags(cell.flags), [m.mv, m.mv1, m.sub_mv, m.sub_mv1], m.warp_params(), [m.is_global_mv(0), m.is_global_mv(1)], m.cwp_weight, [m.base_r, m.base_c, u32::from(m.bw4), u32::from(m.bh4)])
+                    let leaf = grid.probe(ri, ci);
+                    plane.add(leaf.map(|l| {
+                        let [sub_mv, sub_mv1] = grid.sub_mvs(l, (ri, ci));
+                        (flags(l.flags), [l.mv, l.mv1, sub_mv, sub_mv1], grid.splat(l, 0), [0, 1].map(|list| l.is_global_mv(list)), l.cwp_weight(), [u32::from(l.base_r), u32::from(l.base_c), u32::from(l.bw4()), u32::from(l.bh4())])
                     }));
-                    plane.add(grid.probe(ri, ci).map(|l| (flags(l.flags), l.base_c, l.cwp_weight(), grid.splat(l, 0), grid.sub_mvs(l, (ri, ci)), [0, 1].map(|list| l.is_global_mv(list)))));
-                    if let Some(cell) = cell.filter(|cell| r >= top && (cell.motion.base_r, cell.motion.base_c) == (r as u32, c as u32)) {
-                        let f = cell.flags;
+                    plane.add(leaf.map(|l| (flags(l.flags), l.base_c, l.cwp_weight(), grid.splat(l, 0), grid.sub_mvs(l, (ri, ci)), [0, 1].map(|list| l.is_global_mv(list)))));
+                    if let Some(leaf) = leaf.filter(|leaf| r >= top && (usize::from(leaf.base_r), usize::from(leaf.base_c)) == (r, c)) {
+                        let f = leaf.flags;
                         self.counts[if !f.is_inter() { 4 } else if f.ref_frame0() == super::INTRABC_REF_FRAME { 9 } else if f.ref_frame0() == super::TIP_REF_FRAME { 7 } else if f.ref_frame1().is_some() { 6 } else if f.is_warp() { 8 } else { 5 }] += 1;
                     }
                 }
