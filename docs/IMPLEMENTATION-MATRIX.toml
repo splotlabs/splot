@@ -1137,7 +1137,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/sequence.rs", "crates/splot-validate/src/validator/tests/mod.rs", "crates/splot-cli/tests/cli.rs"]
+tests = ["crates/splot-core/src/headers/sequence.rs", "crates/splot-validate/src/validator/tests/mod.rs", "crates/splot-cli/tests/cli.rs", "crates/splot-encode/src/write/seq_tile_tests.rs", "crates/splot-encode/src/write/seq_tile_proptests.rs"]
 fixtures = ["tests/fixtures/conformant.av2", "tests/fixtures/seq-header-tile-params.av2"]
 diagnostics = ["hls/repeated-sequence-header-not-identical"]
 
@@ -1168,7 +1168,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/sequence.rs", "crates/splot-core/src/headers/sequence/tests.rs", "crates/splot-validate/src/checks/syntax_error.rs", "crates/splot-validate/src/validator/tests/mod.rs"]
+tests = ["crates/splot-core/src/headers/sequence.rs", "crates/splot-core/src/headers/sequence/tests.rs", "crates/splot-validate/src/checks/syntax_error.rs", "crates/splot-validate/src/validator/tests/mod.rs", "crates/splot-encode/src/write/seq_header.rs"]
 fixtures = ["tests/fixtures/conformant.av2"]
 diagnostics = ["sequence-header/seq-header-id-out-of-range", "sequence-header/chroma-format-out-of-range", "sequence-header/bit-depth-out-of-range", "sequence-header/seq-max-mlayer-count-out-of-range", "sequence-header/crop-left-out-of-range", "sequence-header/timing-num-units-zero"]
 
@@ -1199,7 +1199,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/sequence.rs", "crates/splot-core/src/headers/sequence/tests.rs", "crates/splot-core/src/tile.rs", "crates/splot-validate/src/validator/tests/mod.rs", "crates/splot-cli/tests/cli.rs"]
+tests = ["crates/splot-core/src/headers/sequence.rs", "crates/splot-core/src/headers/sequence/tests.rs", "crates/splot-core/src/tile.rs", "crates/splot-validate/src/validator/tests/mod.rs", "crates/splot-cli/tests/cli.rs", "crates/splot-encode/src/write/seq_tile_tests.rs", "crates/splot-encode/src/write/seq_tile_proptests.rs"]
 fixtures = ["tests/fixtures/seq-header-tile-params.av2"]
 diagnostics = ["tile-params/tile-cols-out-of-range", "tile-params/tile-rows-out-of-range", "tile-params/nonuniform-cols-do-not-cover-frame", "tile-params/nonuniform-rows-do-not-cover-frame"]
 
@@ -1230,7 +1230,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/sequence.rs", "crates/splot-decode/src/prediction/inter/block_tests.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
+tests = ["crates/splot-core/src/headers/sequence.rs", "crates/splot-decode/src/prediction/inter/block_tests.rs", "crates/splot-cli/tests/decoder_oracle.rs", "crates/splot-encode/src/write/seq_config_tests.rs"]
 fixtures = ["tests/fixtures/conformant.av2", "tests/conformance/vectors/valid/syn-sb256-intra-129x16-q180.ivf"]
 diagnostics = []
 
@@ -1261,7 +1261,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/sequence.rs", "crates/splot-core/src/segment.rs"]
+tests = ["crates/splot-core/src/headers/sequence.rs", "crates/splot-core/src/segment.rs", "crates/splot-encode/src/write/seq_config_tests.rs"]
 fixtures = []
 diagnostics = []
 
@@ -1292,7 +1292,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/sequence.rs"]
+tests = ["crates/splot-core/src/headers/sequence.rs", "crates/splot-encode/src/write/seq_config_tests.rs"]
 fixtures = ["tests/fixtures/conformant.av2"]
 diagnostics = []
 
@@ -1323,7 +1323,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/sequence.rs", "crates/splot-validate/src/validator/tests/frame_header_core.rs"]
+tests = ["crates/splot-core/src/headers/sequence.rs", "crates/splot-validate/src/validator/tests/frame_header_core.rs", "crates/splot-encode/src/write/seq_config_tests.rs"]
 fixtures = ["tests/fixtures/conformant.av2"]
 diagnostics = ["frame-header/ras-requires-long-term-frame-id-bits"]
 
@@ -1354,7 +1354,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/sequence.rs"]
+tests = ["crates/splot-core/src/headers/sequence.rs", "crates/splot-encode/src/write/seq_config_tests.rs"]
 fixtures = ["tests/fixtures/conformant.av2"]
 diagnostics = []
 
@@ -1385,7 +1385,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/sequence.rs"]
+tests = ["crates/splot-core/src/headers/sequence.rs", "crates/splot-encode/src/write/seq_config_tests.rs"]
 fixtures = ["tests/fixtures/conformant.av2"]
 diagnostics = []
 
@@ -1416,7 +1416,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/segment.rs"]
+tests = ["crates/splot-core/src/segment.rs", "crates/splot-encode/src/write/segment.rs"]
 fixtures = []
 diagnostics = []
 
@@ -1447,7 +1447,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/sequence.rs"]
+tests = ["crates/splot-core/src/headers/sequence.rs", "crates/splot-encode/src/write/seq_tile_tests.rs", "crates/splot-encode/src/write/seq_tile_proptests.rs"]
 fixtures = ["tests/fixtures/conformant.av2"]
 diagnostics = []
 
@@ -1540,7 +1540,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/sequence/tests.rs", "crates/splot-validate/src/validator/tests/sequence_state.rs"]
+tests = ["crates/splot-core/src/headers/sequence/tests.rs", "crates/splot-validate/src/validator/tests/sequence_state.rs", "crates/splot-encode/src/write/seq_header.rs"]
 fixtures = []
 diagnostics = []
 
@@ -1664,7 +1664,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/hls.rs", "crates/splot-encode/src/write/dispatch_tests.rs", "crates/splot-validate/src/validator/tests/hls_syntax.rs", "crates/splot-validate/src/validator/tests/msdo_substream.rs"]
+tests = ["crates/splot-core/src/hls.rs", "crates/splot-encode/src/write/dispatch_tests.rs", "crates/splot-validate/src/validator/tests/hls_syntax.rs", "crates/splot-validate/src/validator/tests/msdo_substream.rs", "crates/splot-encode/src/write/msdo_tests.rs"]
 fixtures = []
 diagnostics = ["msdo/non-global-layer-id", "msdo/too-many-streams", "msdo/profile-below-substream-max", "annex-a/profile-reserved", "msdo/substream-profile-exceeds-max", "msdo/substream-level-exceeds-max", "msdo/substream-tier-exceeds-max", "msdo/doh-constraint-required", "msdo/non-rap-not-identical"]
 
@@ -1726,7 +1726,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/layer_config_record.rs", "crates/splot-validate/src/validator/tests/lcr_atlas.rs"]
+tests = ["crates/splot-core/src/headers/layer_config_record.rs", "crates/splot-validate/src/validator/tests/lcr_atlas.rs", "crates/splot-encode/src/write/layer_config_record_tests.rs"]
 fixtures = []
 diagnostics = ["lcr/reserved-bits-nonzero", "lcr/payload-size-overflow", "lcr/global-id-out-of-range", "lcr/xlayer-map-empty", "lcr/local-id-zero", "lcr/dependent-xlayers-flag-nonzero", "lcr/global-lcr-unavailable", "lcr/global-xlayer-map-missing-xlayer", "hls/unavailable-layer-configuration-record", "lcr/mlayer-dependency-missing", "lcr/tlayer-dependency-missing"]
 
@@ -1757,7 +1757,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/layer_config_record.rs", "crates/splot-validate/src/validator/tests/lcr_msdo_cmvs.rs"]
+tests = ["crates/splot-core/src/headers/layer_config_record.rs", "crates/splot-validate/src/validator/tests/lcr_msdo_cmvs.rs", "crates/splot-encode/src/write/layer_config_record_tests.rs"]
 fixtures = []
 diagnostics = ["lcr/global-reference-mismatch", "lcr/msdo-stream-count-mismatch", "lcr/msdo-sub-xlayer-not-in-lcr", "lcr/msdo-aggregate-mismatch", "lcr/msdo-substream-ptl-mismatch", "lcr/msdo-doh-flag-mismatch", "lcr/doh-constraint-required"]
 
@@ -1788,7 +1788,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/layer_config_record.rs", "crates/splot-validate/src/validator/tests/lcr_atlas.rs"]
+tests = ["crates/splot-core/src/headers/layer_config_record.rs", "crates/splot-validate/src/validator/tests/lcr_atlas.rs", "crates/splot-encode/src/write/layer_config_record_tests.rs"]
 fixtures = []
 diagnostics = ["lcr/local-id-zero", "lcr/reserved-bits-nonzero"]
 
@@ -1823,6 +1823,7 @@ tests = [
     "crates/splot-core/src/headers/layer_config_record.rs",
     "crates/splot-validate/src/validator/tests/lcr_atlas.rs",
     "crates/splot-core/src/level.rs",
+    "crates/splot-encode/src/write/layer_config_record_tests.rs",
 ]
 fixtures = []
 diagnostics = []
@@ -1854,7 +1855,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/layer_config_record.rs", "crates/splot-validate/src/validator/tests/lcr_ptl.rs"]
+tests = ["crates/splot-core/src/headers/layer_config_record.rs", "crates/splot-validate/src/validator/tests/lcr_ptl.rs", "crates/splot-encode/src/write/layer_config_record_tests.rs"]
 fixtures = []
 diagnostics = ["lcr/ptl-profile-exceeds-max", "lcr/ptl-level-exceeds-max", "lcr/ptl-tier-exceeds-max", "lcr/ptl-mlayer-count-exceeds-max"]
 
@@ -1885,7 +1886,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/layer_config_record.rs"]
+tests = ["crates/splot-core/src/headers/layer_config_record.rs", "crates/splot-encode/src/write/layer_config_record_tests.rs"]
 fixtures = []
 diagnostics = ["lcr/payload-size-overflow"]
 
@@ -1916,7 +1917,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/layer_config_record.rs"]
+tests = ["crates/splot-core/src/headers/layer_config_record.rs", "crates/splot-encode/src/write/layer_config_record_tests.rs"]
 fixtures = []
 diagnostics = ["bitstream/parse-error", "obu-header/extension-flag-not-zero", "trailing-bits/empty", "trailing-bits/missing-one-bit", "trailing-bits/zero-bit-not-zero"]
 
@@ -1947,7 +1948,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/layer_config_record.rs", "crates/splot-validate/src/validator/tests/lcr_rep_info.rs"]
+tests = ["crates/splot-core/src/headers/layer_config_record.rs", "crates/splot-validate/src/validator/tests/lcr_rep_info.rs", "crates/splot-encode/src/write/layer_config_record_tests.rs"]
 fixtures = []
 diagnostics = ["lcr/rep-info-mismatch"]
 
@@ -1978,7 +1979,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/layer_config_record.rs", "crates/splot-validate/src/validator/tests/layer_dependency_core.rs"]
+tests = ["crates/splot-core/src/headers/layer_config_record.rs", "crates/splot-validate/src/validator/tests/layer_dependency_core.rs", "crates/splot-encode/src/write/layer_config_record_tests.rs"]
 fixtures = []
 diagnostics = ["lcr/max-expected-dims-exceed-sequence-max"]
 
@@ -2009,7 +2010,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/layer_config_record.rs"]
+tests = ["crates/splot-core/src/headers/layer_config_record.rs", "crates/splot-encode/src/write/layer_config_record_tests.rs"]
 fixtures = []
 diagnostics = ["bitstream/parse-error", "obu-header/extension-flag-not-zero", "trailing-bits/empty", "trailing-bits/missing-one-bit", "trailing-bits/zero-bit-not-zero"]
 
@@ -2105,7 +2106,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/atlas_segment.rs"]
+tests = ["crates/splot-core/src/headers/atlas_segment.rs", "crates/splot-encode/src/write/atlas_segment_tests.rs"]
 fixtures = []
 diagnostics = ["atlas/region-dimension-out-of-range", "atlas/segment-count-out-of-range"]
 
@@ -2136,7 +2137,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/atlas_segment.rs", "crates/splot-validate/src/validator/tests/lcr_atlas.rs"]
+tests = ["crates/splot-core/src/headers/atlas_segment.rs", "crates/splot-validate/src/validator/tests/lcr_atlas.rs", "crates/splot-encode/src/write/atlas_segment_tests.rs"]
 fixtures = []
 diagnostics = ["atlas/segment-count-out-of-range"]
 
@@ -2167,7 +2168,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/atlas_segment.rs"]
+tests = ["crates/splot-core/src/headers/atlas_segment.rs", "crates/splot-encode/src/write/atlas_segment_tests.rs"]
 fixtures = []
 diagnostics = ["atlas/segment-count-out-of-range"]
 
@@ -2198,7 +2199,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/atlas_segment.rs", "crates/splot-validate/src/validator/tests/lcr_atlas.rs"]
+tests = ["crates/splot-core/src/headers/atlas_segment.rs", "crates/splot-validate/src/validator/tests/lcr_atlas.rs", "crates/splot-encode/src/write/atlas_segment_tests.rs"]
 fixtures = []
 diagnostics = ["atlas/segment-count-out-of-range", "atlas/duplicate-input-stream-id"]
 
@@ -2508,7 +2509,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/quantizer_matrix.rs", "crates/splot-encode/src/write/quantizer_matrix_tests.rs", "crates/splot-encode/src/write/dispatch_roundtrip_tests.rs", "crates/splot-encode/src/write/roundtrip_tests.rs", "crates/splot-validate/src/validator/tests/qm_film_grain.rs", "crates/splot-validate/src/validator/tests/frame_unit_metadata.rs", "crates/splot-validate/src/validator/tests/frame_tile_qm.rs"]
+tests = ["crates/splot-core/src/headers/quantizer_matrix.rs", "crates/splot-encode/src/write/quantizer_matrix_tests.rs", "crates/splot-encode/src/write/dispatch_roundtrip_tests.rs", "crates/splot-encode/src/write/roundtrip_tests.rs", "crates/splot-validate/src/validator/tests/qm_film_grain.rs", "crates/splot-validate/src/validator/tests/frame_unit_metadata.rs", "crates/splot-validate/src/validator/tests/frame_tile_qm.rs", "crates/splot-core/src/obu.rs"]
 fixtures = ["tests/fixtures/quantizer-matrix.av2"]
 diagnostics = ["qm/duplicate-reset-between-frames", "qm/duplicate-level-between-frames", "qm/quant-delta-out-of-range"]
 
@@ -2539,7 +2540,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/film_grain.rs", "crates/splot-validate/src/validator/tests/qm_film_grain.rs", "crates/splot-validate/src/validator/tests/frame_unit_metadata.rs"]
+tests = ["crates/splot-core/src/headers/film_grain.rs", "crates/splot-validate/src/validator/tests/qm_film_grain.rs", "crates/splot-validate/src/validator/tests/frame_unit_metadata.rs", "crates/splot-core/src/obu.rs"]
 fixtures = ["tests/fixtures/film-grain.av2"]
 diagnostics = ["film-grain/update-flags-zero", "film-grain/chroma-idc-out-of-range", "film-grain/duplicate-slot-in-coded-frame-unit", "film-grain/scaling-points-out-of-range", "film-grain/scaling-point-not-increasing", "film-grain/chroma-points-not-paired"]
 
@@ -3287,6 +3288,7 @@ tests = [
     "crates/splot-core/src/headers/frame/filtering.rs",
     "crates/splot-core/src/headers/frame/info/tests.rs",
     "crates/splot-encode/src/write/frame_filters_proptests.rs",
+    "crates/splot-encode/src/write/frame_filters_tests.rs",
 ]
 fixtures = ["tests/fixtures/frame-header-core.av2", "tests/fixtures/frame-header-core-mfh.av2"]
 diagnostics = []
@@ -3371,6 +3373,8 @@ tests = [
     "crates/splot-encode/src/write/frame_segmentation_proptests.rs",
     "crates/splot-encode/src/write/frame_filters_proptests.rs",
     "crates/splot-encode/src/write/frame_restoration_proptests.rs",
+    "crates/splot-encode/src/write/frame_filters_tests.rs",
+    "crates/splot-encode/src/write/frame_restoration_tests.rs",
 ]
 fixtures = ["tests/fixtures/frame-header-core.av2", "tests/fixtures/frame-header-core-mfh.av2"]
 diagnostics = [
@@ -3408,7 +3412,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/tile.rs", "crates/splot-encode/src/write/frame_tiling_tests.rs", "crates/splot-encode/src/write/frame_tiling_proptests.rs", "crates/splot-validate/src/validator/tests/mod.rs"]
+tests = ["crates/splot-core/src/tile.rs", "crates/splot-encode/src/write/frame_tiling_tests.rs", "crates/splot-encode/src/write/frame_tiling_proptests.rs", "crates/splot-validate/src/validator/tests/mod.rs", "crates/splot-encode/src/write/seq_tile_tests.rs"]
 fixtures = ["tests/fixtures/seq-header-tile-params.av2"]
 diagnostics = ["tile-params/tile-cols-out-of-range", "tile-params/tile-rows-out-of-range", "tile-params/nonuniform-cols-do-not-cover-frame", "tile-params/nonuniform-rows-do-not-cover-frame"]
 
@@ -3470,7 +3474,7 @@ avm_diff = "done"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/frame/tail.rs", "crates/splot-core/src/headers/frame/global_motion.rs", "crates/splot-decode/src/reference/buffer_tests.rs", "crates/splot-decode/src/prediction/inter/global_motion_tests.rs"]
+tests = ["crates/splot-core/src/headers/frame/tail.rs", "crates/splot-core/src/headers/frame/global_motion.rs", "crates/splot-decode/src/reference/buffer_tests.rs", "crates/splot-decode/src/prediction/inter/global_motion_tests.rs", "crates/splot-decode/src/prediction/inter/tests.rs", "crates/splot-encode/src/write/frame_tail_tests.rs"]
 fixtures = ["tests/fixtures/frame-header-core.av2", "tests/conformance/vectors/valid/syn-2frame-global-translation-64x64-q80.ivf", "tests/conformance/vectors/valid/syn-2frame-global-rotzoom-64x64-q80.ivf", "tests/conformance/vectors/valid/syn-2frame-global-affine-64x64-q80.ivf"]
 diagnostics = []
 
@@ -3780,7 +3784,7 @@ avm_diff = "pending"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-validate/src/validator/tests/public_api.rs", "crates/splot-validate/src/validator/tests/hls_syntax.rs", "crates/splot-validate/src/validator/tests/sequence_state.rs", "crates/splot-validate/src/validator/tests/frame_unit_order.rs", "crates/splot-validate/src/validator/tests/celu.rs"]
+tests = ["crates/splot-validate/src/validator/tests/public_api.rs", "crates/splot-validate/src/validator/tests/hls_syntax.rs", "crates/splot-validate/src/validator/tests/sequence_state.rs", "crates/splot-validate/src/validator/tests/frame_unit_order.rs", "crates/splot-validate/src/validator/tests/celu.rs", "crates/splot-validate/src/celu/tests.rs"]
 fixtures = []
 diagnostics = ["obu-order/duplicate-temporal-delimiter", "obu-order/temporal-unit-missing-delimiter", "obu-order/temporal-unit-without-coded-layer", "obu-order/xlayer-order-not-ascending", "obu-order/global-hls-after-metadata-suffix", "obu-order/non-global-hls-before-coded-layer", "celu/doh-order-hint-mismatch", "celu/doh-order-hint-bits-mismatch"]
 
@@ -4746,7 +4750,7 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-encode/src/config/tests.rs"]
+tests = ["crates/splot-encode/src/config/tests.rs", "xtask/src/main.rs"]
 fixtures = []
 diagnostics = []
 [[feature]]
@@ -4993,7 +4997,7 @@ avm_diff = "done"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-encode/src/intra_frame_filter_tiles_tests.rs", "crates/splot-encode/src/loop_filter_tests.rs"]
+tests = ["crates/splot-encode/src/intra_frame_filter_tiles_tests.rs", "crates/splot-encode/src/loop_filter_tests.rs", "crates/splot-encode/src/loop_filter_wienerns_tests.rs"]
 fixtures = []
 diagnostics = []
 
@@ -5117,7 +5121,7 @@ avm_diff = "not-applicable"
 perf = "done"
 
 [feature.proof]
-tests = ["xtask/src/encode_perf.rs"]
+tests = ["xtask/src/encode_perf.rs", "xtask/src/bd_rate.rs"]
 fixtures = []
 diagnostics = []
 
@@ -7037,7 +7041,7 @@ avm_diff = "done"
 perf = "partial"
 
 [feature.proof]
-tests = ["crates/splot-encode/src/intra_frame_wavefront_tests.rs", "crates/splot-encode/src/wavefront.rs", "crates/splot-parallel/src/pool.rs", "crates/splot-encode/src/preset_tests.rs"]
+tests = ["crates/splot-encode/src/intra_frame_wavefront_tests.rs", "crates/splot-encode/src/wavefront.rs", "crates/splot-parallel/src/pool.rs", "crates/splot-encode/src/preset_tests.rs", "crates/splot-decode/src/prediction/inter/find_mv_stack/neighbour_grid_tests.rs"]
 fixtures = []
 diagnostics = []
 
@@ -7463,6 +7467,7 @@ tests = [
     "crates/splot-decode/src/prediction/inter/reference_tests.rs",
     "crates/splot-decode/src/prediction/inter/mv_scaling_tests.rs",
     "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs",
+    "crates/splot-decode/src/residual/pipeline/tests.rs",
 ]
 fixtures = ["tests/conformance/ewouth-av2.toml"]
 diagnostics = []
@@ -8478,6 +8483,7 @@ perf = "not-applicable"
 [feature.proof]
 tests = [
     "crates/splot-tables/tests/tables_spot.rs",
+    "xtask/src/gen_tables.rs",
 ]
 fixtures = [
     "crates/splot-tables/Cargo.toml",
@@ -9332,6 +9338,7 @@ perf = "not-applicable"
 [feature.proof]
 tests = [
     "crates/splot-recon/src/workspace_tests.rs",
+    "crates/splot-recon/src/intra_dc_subsampled.rs",
 ]
 fixtures = [
     "crates/splot-recon/src/intra_dc_subsampled.rs",
@@ -10249,6 +10256,7 @@ perf = "not-applicable"
 [feature.proof]
 tests = [
     "crates/splot-recon/src/wienerns_flat.rs",
+    "crates/splot-recon/src/wienerns_filter_tests.rs",
 ]
 fixtures = [
     "crates/splot-recon/src/wienerns_filter.rs",
@@ -11717,6 +11725,7 @@ tests = [
     "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs",
     "crates/splot-decode/src/pipeline/general_intra_tests.rs",
     "crates/splot-cli/tests/decoder_oracle.rs",
+    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop_tests.rs",
 ]
 fixtures = [
     "tests/conformance/vectors/invalid/syn-intrabc-morph-offset-dv-512x128.ivf",
@@ -11912,6 +11921,7 @@ perf = "not-applicable"
 [feature.proof]
 tests = [
     "crates/splot-decode/src/prediction/chroma/cfl_tests.rs",
+    "crates/splot-recon/src/mhccp.rs",
 ]
 fixtures = []
 diagnostics = []
@@ -12046,6 +12056,7 @@ tests = [
     "crates/splot-decode/src/bitstream/tile_payload/cdf/tests.rs",
     "crates/splot-decode/src/bitstream/tile_payload/general_intra_block_tests.rs",
     "crates/splot-decode/src/pipeline/reconstruct_tests.rs",
+    "crates/splot-decode/src/bitstream/tile_payload/intra_joint_modes_tests.rs",
 ]
 fixtures = [
     "crates/splot-cli/tests/decode_cli.rs",
@@ -12246,6 +12257,7 @@ perf = "not-applicable"
 [feature.proof]
 tests = [
     "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs",
+    "crates/splot-recon/src/dequant_process/cctx.rs",
 ]
 fixtures = []
 diagnostics = []
@@ -13306,6 +13318,7 @@ tests = [
     "crates/splot-decode/src/bitstream/tile_payload/tests.rs",
     "crates/splot-decode/src/bitstream/tile_payload/cdf/block_context_tests.rs",
     "crates/splot-decode/src/bitstream/tile_payload/cdf/coeff_context_tests.rs",
+    "crates/splot-decode/src/bitstream/tile_payload/intra_joint_modes_tests.rs",
 ]
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload.rs",
@@ -13824,6 +13837,7 @@ perf = "not-applicable"
 tests = [
     "crates/splot-decode/src/bitstream/tile_payload/general_intra_block_tests.rs",
     "crates/splot-decode/src/bitstream/tile_payload/cdf/tests.rs",
+    "crates/splot-decode/src/bitstream/tile_payload/intra_joint_modes_tests.rs",
 ]
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/cdf.rs",
@@ -14103,6 +14117,7 @@ tests = [
     "crates/splot-decode/src/pipeline/general_intra_tests.rs",
     "crates/splot-decode/src/tile/block_context_tests.rs",
     "crates/splot-decode/src/bitstream/tile_payload/block_decoded_state_tests.rs",
+    "crates/splot-decode/src/bitstream/tile_payload/tests.rs",
 ]
 fixtures = [
     "tests/conformance/vectors/valid/syn-shsplit-intra-64x64-q80.ivf",
@@ -14285,6 +14300,7 @@ perf = "not-applicable"
 tests = [
     "crates/splot-decode/src/pipeline/general_intra_tests.rs",
     "crates/splot-decode/src/bitstream/tile_payload/general_intra_block_tests.rs",
+    "crates/splot-decode/src/bitstream/tile_payload/intra_joint_modes_tests.rs",
 ]
 fixtures = [
     "tests/conformance/vectors/valid/syn-mbvg-intra-128x64-q80.ivf",
@@ -14552,6 +14568,7 @@ tests = [
     "crates/splot-decode/src/bitstream/tile_payload/general_intra_block_tests.rs",
     "crates/splot-decode/src/bitstream/tile_payload/cdf/block_context_tests.rs",
     "crates/splot-decode/src/pipeline/general_intra_unit_tests.rs",
+    "crates/splot-decode/src/bitstream/tile_payload/intra_joint_modes_tests.rs",
 ]
 fixtures = [
     "tests/conformance/vectors/valid/syn-dirneigh-intra-128x64-q80.ivf",
@@ -14940,6 +14957,7 @@ tests = [
     "crates/splot-decode/src/pipeline/reconstruct_tests.rs",
     "crates/splot-decode/src/bitstream/tile_payload/cdf/block_context_tests.rs",
     "crates/splot-recon/src/intra_directional_angle_tests.rs",
+    "crates/splot-decode/src/residual/pipeline/tests.rs",
 ]
 fixtures = [
     "tests/conformance/vectors/valid/syn-d203-intra-128x64-q80.ivf",
@@ -15857,6 +15875,7 @@ tests = [
     "crates/splot-decode/src/prediction/inter/compound_tests.rs",
     "crates/splot-decode/src/prediction/inter/global_motion_tests.rs",
     "crates/splot-cli/tests/decode_cli.rs",
+    "crates/splot-decode/src/prediction/inter/block/compound_path.rs",
 ]
 fixtures = [
     "tests/conformance/vectors/valid/syn-3frame-compound-average-64x64.ivf",
@@ -15904,6 +15923,7 @@ tests = [
     "crates/splot-decode/src/prediction/inter/mc/refinemv.rs",
     "crates/splot-decode/src/prediction/inter/mc_tests.rs",
     "crates/splot-decode/src/prediction/inter/block/compound_path/tests.rs",
+    "crates/splot-decode/src/prediction/inter/block/compound_path.rs",
 ]
 fixtures = []
 diagnostics = ["decode/unsupported-feature"]
@@ -15948,6 +15968,7 @@ tests = [
     "crates/splot-recon/src/warp_prediction_tests.rs",
     "crates/splot-decode/src/prediction/inter/block/compound_path/tests.rs",
     "crates/splot-decode/src/prediction/inter/find_mv_stack/tests.rs",
+    "crates/splot-decode/src/prediction/inter/block/compound_path.rs",
 ]
 fixtures = [
     "tests/conformance/vectors/valid/syn-2frame-warp-sample-list1-48x48-q90.ivf",
@@ -16979,7 +17000,7 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
+tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs", "crates/splot-recon/src/coefficient_scan.rs"]
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs",
 ]
@@ -17846,7 +17867,7 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs", "crates/splot-decode/src/pipeline/general_intra_tests.rs"]
+tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs", "crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass/geometry.rs",
@@ -17888,7 +17909,7 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs", "crates/splot-decode/src/pipeline/general_intra_tests.rs"]
+tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs", "crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass/geometry.rs",
@@ -17929,7 +17950,7 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs", "crates/splot-decode/src/pipeline/general_intra_tests.rs"]
+tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs", "crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass/geometry.rs",
@@ -17969,7 +17990,7 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs", "crates/splot-decode/src/pipeline/general_intra_tests.rs"]
+tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs", "crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass/geometry.rs",
@@ -18010,7 +18031,7 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs", "crates/splot-decode/src/pipeline/general_intra_tests.rs"]
+tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs", "crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass/geometry.rs",
@@ -18175,6 +18196,7 @@ perf = "not-applicable"
 [feature.proof]
 tests = [
     "crates/splot-core/tests/tables_spot.rs",
+    "xtask/src/gen_tables/block_symbols.rs",
 ]
 fixtures = [
     "xtask/src/gen_tables.rs",
@@ -18218,6 +18240,7 @@ perf = "not-applicable"
 [feature.proof]
 tests = [
     "crates/splot-core/tests/tables_spot.rs",
+    "xtask/src/gen_tables/block_symbols.rs",
 ]
 fixtures = [
     "xtask/src/gen_tables.rs",
@@ -19075,6 +19098,7 @@ tests = [
     "crates/splot-recon/src/wienerns_flat.rs",
     "crates/splot-recon/src/cdef_filter.rs",
     "crates/splot-parallel/src/pool.rs",
+    "crates/splot-recon/src/wienerns_filter_tests.rs",
 ]
 fixtures = []
 diagnostics = []
@@ -19118,6 +19142,10 @@ tests = [
     "crates/splot-recon/src/wienerns_chroma_filter_tests.rs",
     "crates/splot-decode/src/pipeline/frame_progress_tests.rs",
     "crates/splot-recon/src/wienerns_flat.rs",
+    "crates/splot-decode/src/filters/wienerns_lr/tx_records_grid_tests.rs",
+    "crates/splot-decode/src/pipeline/frame_engine/intra_tests.rs",
+    "crates/splot-decode/src/filters/deblock_tests.rs",
+    "crates/splot-recon/src/wienerns_filter_tests.rs",
 ]
 fixtures = []
 diagnostics = []
@@ -19154,6 +19182,7 @@ perf = "partial"
 tests = [
     "crates/splot-recon/src/wienerns_flat.rs",
     "crates/splot-recon/src/pc_wiener.rs",
+    "crates/splot-recon/src/wienerns_filter_tests.rs",
 ]
 fixtures = []
 diagnostics = []
@@ -19199,6 +19228,9 @@ tests = [
     "crates/splot-decode/src/filters/wienerns_lr/tx_records_cdef_tests.rs",
     "crates/splot-decode/src/filters/wienerns_lr/tx_records/gdf_tests.rs",
     "crates/splot-decode/src/filters/wienerns_lr/tx_records/ccso_tests.rs",
+    "crates/splot-recon/src/workspace_tests.rs",
+    "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs",
+    "crates/splot-decode/src/filters/deblock_tests.rs",
 ]
 fixtures = ["tests/conformance/vectors/valid/syn-sb256-intra-129x16-q180.ivf"]
 diagnostics = []
@@ -19242,6 +19274,7 @@ tests = [
     "crates/splot-decode/src/prediction/inter/block/filter_records.rs",
     "crates/splot-encode/src/write/frame_filters_tests.rs",
     "crates/splot-cli/tests/decoder_oracle.rs",
+    "crates/splot-decode/src/prediction/inter/block/compound_path.rs",
 ]
 fixtures = [
     "tests/conformance/vectors/valid/syn-3frame-deblock-subpu-chroma-64x32-10bit-q90.ivf",
@@ -19487,6 +19520,7 @@ tests = [
     "crates/splot-decode/src/reference/buffer_tests.rs",
     "crates/splot-decode/src/prediction/inter/global_motion_tests.rs",
     "crates/splot-cli/tests/decoder_oracle.rs",
+    "crates/splot-decode/src/prediction/inter/tests.rs",
 ]
 fixtures = [
     "tests/conformance/vectors/valid/syn-2frame-global-translation-64x64-q80.ivf",
@@ -19886,7 +19920,7 @@ avm_diff = "done"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-encode/src/headers/stream_tests.rs", "crates/splot-encode/src/headers/extended_layer_tests.rs", "crates/splot-encode/src/headers/multistream.rs", "crates/splot-encode/src/intra_frame_extended_layer_atlas_tests.rs", "crates/splot-encode/src/mux_tests.rs", "crates/splot-cli/tests/encode_decode_roundtrip.rs"]
+tests = ["crates/splot-encode/src/headers/stream_tests.rs", "crates/splot-encode/src/headers/extended_layer_tests.rs", "crates/splot-encode/src/headers/multistream.rs", "crates/splot-encode/src/intra_frame_extended_layer_atlas_tests.rs", "crates/splot-encode/src/mux_tests.rs", "crates/splot-cli/tests/encode_decode_roundtrip.rs", "crates/splot-encode/src/headers/mod.rs"]
 fixtures = []
 diagnostics = []
 

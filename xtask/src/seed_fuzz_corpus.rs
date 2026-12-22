@@ -116,13 +116,13 @@ fn seed_prefixed(root: &Path, name: &str, bytes: &[u8], tag: &str, plan_name: &s
 }
 
 /// The first byte of a runtime seed: limits for one frame, or for four frames in the frame pipeline.
-/// An IVF file of several frames gets four, up to 128x128 samples so that an execution stays short.
+/// An IVF file gets four unless it counts one frame, up to 128x128 samples so that an execution stays short.
 fn runtime_flags(bytes: &[u8]) -> u8 {
     let field = |at: usize| match bytes.get(at..at + 2) {
         Some(field) if bytes.starts_with(b"DKIF") => u32::from(field[0]) | u32::from(field[1]) << 8,
-        _ => 0,
+        _ => 1,
     };
-    let several = field(24) > 1 && field(12) * field(14) <= 128 * 128;
+    let several = field(24) != 1 && field(12) * field(14) <= 128 * 128;
     if several { 0x2F } else { 0x00 }
 }
 
