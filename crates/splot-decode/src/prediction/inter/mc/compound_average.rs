@@ -15,7 +15,7 @@ use super::{
 use crate::Result;
 
 mc_fns! {
-    pub(super) fn predict_translational_direct[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, offset: ByteOffset, mc: &mut McScratch) -> Result<bool> => {
+    pub(super) fn predict_translational_direct[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, T>, block: &CompoundMcBlock<'_, T>, offset: ByteOffset, mc: &mut McScratch) -> Result<bool> => {
         let CompoundBlend::Average { implicit_mask, cwp_weight } = block.blend else { return Ok(false); };
         if block.sub8x8_chroma || block.warp_params.iter().any(Option::is_some) { return Ok(false); }
         let scaled = block.references.iter().any(|r| r.scaling(PlaneId::Y).is_scaled());
@@ -31,7 +31,7 @@ mc_fns! {
         predict_planes(backend, sink, block, (implicit_mask, cwp_weight), done, offset, mc)
     };
 
-    fn predict_unscaled[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, (implicit_mask, cwp_weight): (bool, i16), offset: ByteOffset) -> Result<Option<[bool; 2]>> => {
+    fn predict_unscaled[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, T>, block: &CompoundMcBlock<'_, T>, (implicit_mask, cwp_weight): (bool, i16), offset: ByteOffset) -> Result<Option<[bool; 2]>> => {
         let (info, refs) = (sink.info(), block.references);
         let frame = info.storage_luma_size();
         let puts = |plane: PlaneId, sub: (u32, u32)| -> Option<[UnscaledPut; 2]> {
@@ -56,7 +56,7 @@ mc_fns! {
         Ok(Some(subpel_compound_block_with(backend, sink, block.interp, cwp_weight, (views, luma), chroma)))
     };
 
-    fn predict_planes[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, (implicit_mask, cwp_weight): (bool, i16), done: [bool; 2], offset: ByteOffset, mc: &mut McScratch) -> Result<bool> => {
+    fn predict_planes[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, T>, block: &CompoundMcBlock<'_, T>, (implicit_mask, cwp_weight): (bool, i16), done: [bool; 2], offset: ByteOffset, mc: &mut McScratch) -> Result<bool> => {
         let (storage, bit_depth) = (sink.info().storage_luma_size(), sink.info().bit_depth());
         let (mut candidates, mut count, narrow) = ([None, None, None], 0, T::u16_slice(&[]).is_some() && bit_depth == splot_recon::BitDepth::Ten);
         for (plane, sx, sy) in mc_planes(sink.info().pixel_format()) {

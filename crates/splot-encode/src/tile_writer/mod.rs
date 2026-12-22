@@ -589,10 +589,10 @@ thread_local! {
 #[cfg(test)]
 thread_local! {
     /// Single-reference leaves of the final passes on this thread: TIP
-    /// `NEWMV`, BAWP `NEARMV`, BAWP without chroma weighting, and TIP
-    /// `NEWMV` with `use_amvd`.
-    pub(crate) static CODED_SINGLE: core::cell::Cell<[usize; 4]> =
-        const { core::cell::Cell::new([0; 4]) };
+    /// `NEWMV`, BAWP `NEARMV`, BAWP without chroma weighting, TIP `NEWMV`
+    /// with `use_amvd`, and TIP `NEARMV`.
+    pub(crate) static CODED_SINGLE: core::cell::Cell<[usize; 5]> =
+        const { core::cell::Cell::new([0; 5]) };
     /// Non-TIP single `NEWMV` leaves of the final passes on this thread with
     /// an explicit block precision (`flex_mvres`), a precision coarser than
     /// half-pel (`1`-pel, `4`-pel or `8`-pel), and `use_amvd`.
@@ -683,6 +683,7 @@ fn count_coded_type(prediction: InterPrediction, tile_edge: bool, references: us
         seen[1] += usize::from(single.bawp.is_some() && single.mode == InterMode::Near);
         seen[2] += usize::from(single.bawp.is_some_and(|bawp| !bawp.chroma));
         seen[3] += usize::from(single.ref_frame == references && single.amvd);
+        seen[4] += usize::from(single.ref_frame == references && single.mode == InterMode::Near);
         CODED_SINGLE.set(seen);
         if single.ref_frame < references && single.mode == InterMode::New {
             let mut mvd = CODED_MVD.get();

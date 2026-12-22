@@ -45,14 +45,13 @@ use super::{
 use crate::bitstream::tile_payload::{
     BlockSize, BlockSymbolTraceReadError, CoeffContextReset, DecodeBlockFrontier,
     DecodeTileWorkUnit, DecodedLeafPublication, FrameCdfSubset, FrameQuantizerSnapshot,
-    FrameSegmentIdMap, GeneralIntraLeafMode, GeneralIntraMultiblockCursor,
-    GeneralIntraMultiblockError, GeneralIntraTreeWalkError, LumaCoeffBlock, PlaneCoeffBlock,
-    TileBlockDecodedState, TileBlockDecodedStateError, TileCdfSelector, TileCdfSubset,
-    TileCoeffContextState, TileCoeffStateError, TilePartitionFrontierError,
-    TilePartitionTraversalError, TilePartitionTraversalUnsupported, TileSegmentIdState,
-    TileSegmentIdStateError, coeff_block_site, decode_general_intra_plane_coeffs,
-    get_plane_residual_size, is_cctx_geometry_allowed, neg_deinterleave, read_lossless_tx_size,
-    read_row, row_at,
+    FrameSegmentIdMap, GeneralIntraLeafMode, GeneralIntraPartitionTreeCursor,
+    GeneralIntraTreeWalkError, LumaCoeffBlock, PlaneCoeffBlock, TileBlockDecodedState,
+    TileBlockDecodedStateError, TileCdfSelector, TileCdfSubset, TileCoeffContextState,
+    TileCoeffStateError, TilePartitionFrontierError, TilePartitionTraversalError,
+    TilePartitionTraversalUnsupported, TileSegmentIdState, TileSegmentIdStateError,
+    coeff_block_site, decode_general_intra_plane_coeffs, get_plane_residual_size,
+    is_cctx_geometry_allowed, neg_deinterleave, read_lossless_tx_size, read_row, row_at,
 };
 use crate::filters::wienerns_lr::intrabc_records::{
     IntrabcBlockGeometry, IntrabcUseSkip, read_intrabc_use_and_skip, read_pending_intrabc_info,
@@ -766,15 +765,14 @@ inter_fns! {
             DecodeHeaderStateError::InvalidInterBlockModeState.into(),
         BlockSymbolTraceReadError::Symbol(error) => crate::pipeline::malformed_tile_payload(tile_offset, SPEC_MODE_INFO, error),
     };
-    fn map_inter_multiblock_error(error: GeneralIntraMultiblockError<crate::error::DecodeError>, tile_offset: ByteOffset) -> crate::error::DecodeError => match error {
-        GeneralIntraMultiblockError::Walk(GeneralIntraTreeWalkError::Leaf(error)) => error,
-        GeneralIntraMultiblockError::Setup(TilePartitionFrontierError::Traversal(error))
-        | GeneralIntraMultiblockError::Walk(GeneralIntraTreeWalkError::Traversal(error)) =>
-            map_inter_partition_traversal_error(error, tile_offset),
-        GeneralIntraMultiblockError::Setup(
-            TilePartitionFrontierError::MissingFact { .. } | TilePartitionFrontierError::MiSizeState(_) | TilePartitionFrontierError::UnexpectedFrontier { .. },
-        ) | GeneralIntraMultiblockError::Walk(GeneralIntraTreeWalkError::MiSize(_)) =>
+    fn map_inter_frontier_error(error: TilePartitionFrontierError, tile_offset: ByteOffset) -> crate::error::DecodeError => match error {
+        TilePartitionFrontierError::Traversal(error) => map_inter_partition_traversal_error(error, tile_offset),
+        TilePartitionFrontierError::MissingFact { .. } | TilePartitionFrontierError::UnexpectedFrontier { .. } =>
             DecodeHeaderStateError::InvalidInterPartitionState.into(),
+    };
+    fn map_inter_tree_walk_error(error: GeneralIntraTreeWalkError<crate::error::DecodeError>, tile_offset: ByteOffset) -> crate::error::DecodeError => match error {
+        GeneralIntraTreeWalkError::Leaf(error) => error,
+        GeneralIntraTreeWalkError::Traversal(error) => map_inter_partition_traversal_error(error, tile_offset),
     };
     fn map_inter_partition_traversal_error(error: TilePartitionTraversalError, tile_offset: ByteOffset) -> crate::error::DecodeError => match error {
         TilePartitionTraversalError::Allocation(_) => inter_allocation!("inter partition traversal state"),
@@ -788,7 +786,7 @@ inter_fns! {
         TilePartitionTraversalError::Symbol(splot_core::Error::InvalidSymbolCdf { .. })
         | TilePartitionTraversalError::LoopRestorationSymbol(splot_core::Error::InvalidSymbolCdf { .. })
         | TilePartitionTraversalError::BlockDecoded(_) | TilePartitionTraversalError::IntraFactsState(_)
-        | TilePartitionTraversalError::Size(_) | TilePartitionTraversalError::Allowed(_)
+        | TilePartitionTraversalError::MiSizeState(_) | TilePartitionTraversalError::Size(_) | TilePartitionTraversalError::Allowed(_)
         | TilePartitionTraversalError::Decision(_) | TilePartitionTraversalError::Cdf(_)
         | TilePartitionTraversalError::CoordinateUnderflow { .. } | TilePartitionTraversalError::CoordinateOverflow { .. }
         | TilePartitionTraversalError::CoordinateOffsetOverflow { .. } | TilePartitionTraversalError::InvalidLoopRestorationUnitSize { .. } | TilePartitionTraversalError::LoopRestorationRange(_)

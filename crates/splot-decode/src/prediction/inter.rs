@@ -275,7 +275,7 @@ impl<'a, T: ReconSample> HeldInterBlockReferences<'a, T> {
     inter_fns! {
         pub(in crate::prediction::inter) const fn reference0_samples(&self) -> reference::ReferenceSamples<'a, T> => self.references[0];
         pub(in crate::prediction::inter) fn predict_into(
-            &self, backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>,
+            &self, backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, T>,
             placed: PlacedInterRef<'_>, offset: ByteOffset, mc: &mut mc::McScratch,
         ) -> Result<()> => {
             if let Some(block) = self.compound_block(placed) { return mc::predict_compound_block(backend, sink, &block, offset, mc); }
@@ -662,9 +662,9 @@ inter_fns! {
         let (sa, sb) = (a.relative_dist(cur), b.relative_dist(cur));
         usize::from((sa < 0 && sb < 0) || (sa > 0 && sb > 0) || sa.abs() != sb.abs() || a.is_restricted() != b.is_restricted())
     };
-    pub fn add_inter_residual_u16(backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, u16>, residual: &InterResidual, residual_blocks: &[InterResidualBlock], residual_coeffs: &[i32], qindex: u32, luma_use_tcq: bool, use_ddt: bool, bit_depth: BitDepth) -> Result<()> => add_inter_residual_to_workspace(backend, sink, residual, residual_blocks, residual_coeffs, qindex, luma_use_tcq, use_ddt, bit_depth);
+    pub fn add_inter_residual_u16(backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, u16>, residual: &InterResidual, residual_blocks: &[InterResidualBlock], residual_coeffs: &[i32], qindex: u32, luma_use_tcq: bool, use_ddt: bool, bit_depth: BitDepth) -> Result<()> => add_inter_residual_to_workspace(backend, sink, residual, residual_blocks, residual_coeffs, qindex, luma_use_tcq, use_ddt, bit_depth);
     pub fn add_inter_residual_to_workspace[T: ReconSample](
-        backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>,
+        backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, T>,
         residual: &InterResidual, residual_blocks: &[InterResidualBlock], residual_coeffs: &[i32],
         qindex: u32, luma_use_tcq: bool, use_ddt: bool, bit_depth: BitDepth,
     ) -> Result<()> => {
@@ -678,7 +678,7 @@ inter_fns! {
         })
     };
     pub(in crate::prediction::inter) fn add_inter_residual_to_workspace_with[T: ReconSample](
-        backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>,
+        backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, T>,
         scratch: &mut ResidualScratch, quantizer: &mut QuantizerContext, residual: &InterResidual,
         residual_blocks: &[InterResidualBlock], residual_coeffs: &[i32],
         qindex: u32, luma_use_tcq: bool, use_ddt: bool, bit_depth: BitDepth,

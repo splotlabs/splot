@@ -318,7 +318,7 @@ pub(crate) fn skip_residual(plane: PlaneId, rect: Option<PlaneRect>) {
     }
 }
 pub(crate) fn surface_prediction<T: ReconSample>(
-    sink: &CurrentFrameSurface<'_, '_, T>,
+    sink: &CurrentFrameSurface<'_, T>,
     plane: PlaneId,
     rect: PlaneRect,
 ) {

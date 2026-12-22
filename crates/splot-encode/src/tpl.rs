@@ -111,14 +111,14 @@ pub(crate) struct TplOptions {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct DpbRefs {
+struct DpbRefs {
     slots: [Option<(u64, u8)>; 16],
     external_anchor: Option<u64>,
     open_loop_key: Option<u64>,
 }
 
 impl DpbRefs {
-    pub(crate) fn new(coded_before: Option<u64>) -> Self {
+    fn new(coded_before: Option<u64>) -> Self {
         Self {
             slots: [None; 16],
             external_anchor: coded_before,
@@ -126,7 +126,7 @@ impl DpbRefs {
         }
     }
 
-    pub(crate) fn next_refs(&mut self, frame: &GopFrame) -> [Option<u64>; 4] {
+    fn next_refs(&mut self, frame: &GopFrame) -> [Option<u64>; 4] {
         let display = frame.display_index;
         if frame.frame_type == FrameType::Key && !frame.open_loop {
             self.slots = [None; 16];
@@ -185,20 +185,6 @@ impl DpbRefs {
     }
 }
 
-type Source = (u64, (i32, i32));
-
-/// One frame's block choices.
-struct Node {
-    frame: GopFrame,
-    intra: Vec<u32>,
-    best: Vec<u32>,
-    source: Vec<[Option<Source>; 2]>,
-}
-
-/// Runs the model over `plan`, the coded frames of the window in coding
-/// order; `coded_before` is the last frame coded before the window. Returns
-/// one entry per frame of `plan`, in the same order, with block importances
-/// for the frames of `blocks_model`.
 #[cfg(test)]
 pub(crate) fn analyze(
     lookahead: &mut Lookahead,
@@ -215,6 +201,10 @@ pub(crate) fn analyze(
     )
 }
 
+/// Runs the model over `plan`, the coded frames of the window in coding
+/// order; `coded_before` is the last frame coded before the window. Returns
+/// one entry per frame of `plan`, in the same order, with block importances
+/// for the frames of `blocks_model`.
 pub(crate) fn analyze_with(
     lookahead: &mut Lookahead,
     plan: &[GopFrame],
@@ -222,13 +212,10 @@ pub(crate) fn analyze_with(
     blocks_model: Option<BlockModel>,
     options: TplOptions,
 ) -> Vec<TplFrame> {
-    let (cols, rows) = lookahead.grid();
-    let blocks = cols * rows;
-    let (covered, satd) = lookahead.full_units;
-    let floor = covered * u64::from(MIN_BLOCK_COMPLEXITY);
     let mut coded: Vec<u64> = coded_before.into_iter().collect();
     let mut dpb = DpbRefs::new(coded_before);
-    let mut nodes = Vec::with_capacity(plan.len());
+    let mut references = Vec::with_capacity(plan.len());
+    let mut pairs = Vec::with_capacity(plan.len() * 2);
     for frame in plan {
         let display = frame.display_index;
         let refs: [Option<u64>; 4] = if options.dpb_multi_ref {
@@ -244,99 +231,140 @@ pub(crate) fn analyze_with(
             }
             [past, future, None, None]
         };
-        let intra = lookahead
-            .intra(display)
-            .map_or_else(|| vec![0; blocks], <[u32]>::to_vec);
-        let mut best = intra.clone();
-        let mut source = vec![[None; 2]; blocks];
-        for reference in refs.into_iter().flatten() {
-            let Some(motion) = lookahead.motion(display, reference) else {
-                continue;
+        pairs.extend(refs.into_iter().flatten().map(|r| (display, r)));
+        references.push(refs);
+    }
+    lookahead.prefetch_pairs(&pairs);
+    let (frames, noise) = blocks_model.map_or((0, 0), |m| (m.frames, m.noise));
+    if frames > 0 && noise != 0 {
+        propagate(lookahead, plan, &references, options, frames, [0, noise])
+    } else {
+        propagate(lookahead, plan, &references, options, frames, [0])
+    }
+}
+
+/// Channel zero models the frame. Only a distinct block noise floor
+/// needs a second channel, which shares the choices and overlap geometry.
+/// An external reference still shares tied costs even though it has no
+/// receiving grid in this window.
+fn propagate<const N: usize>(
+    lookahead: &Lookahead,
+    plan: &[GopFrame],
+    references: &[[Option<u64>; 4]],
+    options: TplOptions,
+    frames: usize,
+    noise: [u32; N],
+) -> Vec<TplFrame> {
+    let (cols, rows) = lookahead.grid();
+    let blocks = cols * rows;
+    let (covered, satd) = lookahead.full_units;
+    let floor = covered * u64::from(MIN_BLOCK_COMPLEXITY);
+    let mut received = vec![vec![[0u64; N]; blocks]; plan.len()];
+    let mut complexity = vec![0u64; plan.len()];
+    let mut empty = Vec::new();
+    for (slot, frame) in plan.iter().enumerate().rev() {
+        let display = frame.display_index;
+        let Some(intra) = lookahead.intra(display) else {
+            empty.resize(blocks, 0);
+            complexity[slot] = blocks as u64 * floor;
+            continue;
+        };
+        let motion = references[slot].map(|r| {
+            let d = r?;
+            let mv = lookahead.motion_blocks_only(display, d)?;
+            let target = plan.iter().position(|f| f.display_index == d);
+            Some((target, mv))
+        });
+        for (index, &cost) in intra.iter().enumerate() {
+            let mut best = cost;
+            let mut sources = [None; 2];
+            for (target, motion) in motion.iter().flatten() {
+                let Some(block) = motion.get(index) else {
+                    continue;
+                };
+                let source = Some((*target, block.mv));
+                if block.cost < best {
+                    best = block.cost;
+                    sources = [source, None];
+                } else if block.cost == best && sources[0].is_some() {
+                    sources[1] = source;
+                }
+            }
+            let complexity_cost = if frame.frame_type == FrameType::Key {
+                cost
+            } else {
+                best
             };
-            for (index, block) in motion.iter().enumerate() {
-                let choice = Some((reference, block.mv));
-                if block.cost < best[index] {
-                    best[index] = block.cost;
-                    source[index] = [choice, None];
-                } else if block.cost == best[index] && source[index][0].is_some() {
-                    source[index][1] = choice;
+            complexity[slot] += (u64::from(complexity_cost) * satd).max(floor);
+            if sources[0].is_none() {
+                continue;
+            }
+            let split = u32::from(sources[1].is_some());
+            let amount = std::array::from_fn(|i| {
+                block_share(cost, best, received[slot][index][i], noise[i]) >> split
+            });
+            if amount == [0; N] {
+                continue;
+            }
+            let origin = ((index % cols) as i32, (index / cols) as i32);
+            for (target, mv) in sources.into_iter().flatten() {
+                if let Some(index) = target {
+                    spread(&mut received[index], (cols, rows), origin, mv, amount);
                 }
             }
         }
-        nodes.push(Node {
-            frame: *frame,
-            intra,
-            best,
-            source,
-        });
     }
-
-    let received = propagate(&nodes, (cols, rows), 0);
-    let block_received = blocks_model
-        .filter(|model| model.frames > 0)
-        .map(|model| propagate(&nodes, (cols, rows), model.noise));
     let mut mini_gop_max_layer = 0u8;
-    nodes
-        .iter()
+    plan.iter()
         .enumerate()
-        .map(|(node_idx, node)| {
-            if node.frame.layer == 0 {
-                let end = nodes[node_idx + 1..]
+        .map(|(node_idx, frame)| {
+            if frame.layer == 0 {
+                mini_gop_max_layer = plan[node_idx + 1..]
                     .iter()
-                    .position(|n| n.frame.layer == 0)
-                    .map_or(nodes.len(), |pos| node_idx + 1 + pos);
-                mini_gop_max_layer = nodes[node_idx..end]
-                    .iter()
-                    .map(|n| n.frame.layer)
+                    .take_while(|n| n.layer != 0)
+                    .map(|n| n.layer)
                     .max()
                     .unwrap_or(0);
             }
-            let intra: u64 = node.intra.iter().map(|&c| u64::from(c)).sum();
-            let floored = |costs: &[u32]| -> u64 {
-                costs
-                    .iter()
-                    .map(|&c| (u64::from(c) * satd).max(floor))
-                    .sum()
-            };
-            let gained: u64 = received[node_idx].iter().sum();
+            let costs = lookahead.intra(frame.display_index).unwrap_or(&empty);
+            let intra: u64 = costs.iter().map(|&c| u64::from(c)).sum();
+            let gained: u64 = received[node_idx].iter().map(|r| r[0]).sum();
             let importance_q8 = (((intra + gained) << 8) / intra.max(1)).max(1 << 8);
             let octaves_q8 =
                 u64::from(log2_q8(u32::try_from(importance_q8).unwrap_or(u32::MAX))) - (8 << 8);
             let decrease = ((octaves_q8 * QINDEX_PER_IMPORTANCE_OCTAVE + 128) >> 8) as i32;
-            let offset = if node.frame.frame_type == FrameType::Key {
+            let offset = if frame.frame_type == FrameType::Key {
                 key_qindex_offset_for_base(decrease, options.base_q8)
             } else if options.pyramid_qp {
                 pyramid_qindex_offset(
                     decrease,
                     mini_gop_max_layer,
-                    node.frame.frame_type,
-                    node.frame.layer,
-                    node.frame.refresh_frame_flags != 0,
+                    frame.frame_type,
+                    frame.layer,
+                    frame.refresh_frame_flags != 0,
                 )
             } else {
-                layer_qindex_offset(decrease, node.frame.layer)
+                layer_qindex_offset(decrease, frame.layer)
             };
             TplFrame {
-                display_index: node.frame.display_index,
-                complexity: floored(if node.frame.frame_type == FrameType::Key {
-                    &node.intra
-                } else {
-                    &node.best
-                }),
+                display_index: frame.display_index,
+                complexity: complexity[node_idx],
                 min_complexity: blocks as u64 * floor,
                 qindex_offset: offset as i16,
-                block_costs: block_received
-                    .as_ref()
-                    .filter(|_| blocks_model.is_some_and(|model| node_idx < model.frames))
-                    .and_then(|received| received.get(node_idx))
-                    .map_or_else(Vec::new, |received| {
-                        let floored = node.intra.iter().map(|&c| c.max(MIN_BLOCK_COMPLEXITY));
-                        if node.frame.layer == 0 {
-                            floored.zip(received.iter().copied()).collect()
-                        } else {
-                            floored.map(|c| (c, 0)).collect()
-                        }
-                    }),
+                block_costs: if node_idx < frames {
+                    costs
+                        .iter()
+                        .zip(&received[node_idx])
+                        .map(|(&c, r)| {
+                            (
+                                c.max(MIN_BLOCK_COMPLEXITY),
+                                if frame.layer == 0 { r[N - 1] } else { 0 },
+                            )
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                },
             }
         })
         .collect()
@@ -406,53 +434,11 @@ fn pyramid_qindex_offset(
     -(decrease * percent / 100).min(max_dec) + layer_offset
 }
 
-/// The amount each block of `nodes` receives from the later nodes that
-/// predict from it, walking them backwards, with `noise` added to every
-/// inter cost.
-fn propagate(nodes: &[Node], (cols, rows): (usize, usize), noise: u32) -> Vec<Vec<u64>> {
-    let blocks = cols * rows;
-    let mut received = vec![vec![0u64; blocks]; nodes.len()];
-    let mut amounts = vec![0; blocks];
-    for (slot, node) in nodes.iter().enumerate().rev() {
-        propagate_block_shares(
-            &node.intra,
-            &node.best,
-            &received[slot],
-            noise,
-            &mut amounts,
-        );
-        for (index, sources) in node.source.iter().enumerate() {
-            let count = sources.iter().flatten().count() as u64;
-            for &(reference, mv) in sources.iter().flatten() {
-                let Some(found) = nodes
-                    .iter()
-                    .position(|n| n.frame.display_index == reference)
-                else {
-                    continue;
-                };
-                let target = &mut received[found];
-                let (col, row) = ((index % cols) as i32, (index / cols) as i32);
-                spread(target, (cols, rows), (col, row), mv, amounts[index] / count);
-            }
-        }
-    }
-    received
-}
-
-/// `out[i] = (intra[i] + received[i]) * kept / max(intra[i], 1)` with
-/// `kept = intra[i] - min(intra[i], best[i] + noise)`. Sums and products wrap.
-fn propagate_block_shares(
-    intra: &[u32],
-    best: &[u32],
-    received: &[u64],
-    noise: u32,
-    out: &mut [u64],
-) {
-    for (((out, &intra), &best), &received) in out.iter_mut().zip(intra).zip(best).zip(received) {
-        let (intra, best) = (u64::from(intra), u64::from(best));
-        let kept = intra - intra.min(best + u64::from(noise));
-        *out = intra.wrapping_add(received).wrapping_mul(kept) / intra.max(1);
-    }
+/// The propagated share wraps before the division.
+fn block_share(intra: u32, best: u32, received: u64, noise: u32) -> u64 {
+    let intra = u64::from(intra);
+    let kept = intra.saturating_sub(u64::from(best) + u64::from(noise));
+    intra.wrapping_add(received).wrapping_mul(kept) / intra.max(1)
 }
 
 /// `log2((intra + received) / intra)` in Q8.
@@ -663,12 +649,12 @@ pub(crate) fn ssim_lambda_log2(
 
 /// Adds `amount` to the blocks of `target` under block `(col, row)` moved by
 /// `mv`, in proportion to the overlap.
-fn spread(
-    target: &mut [u64],
+fn spread<const N: usize>(
+    target: &mut [[u64; N]],
     (cols, rows): (usize, usize),
     (col, row): (i32, i32),
     mv: (i32, i32),
-    amount: u64,
+    amount: [u64; N],
 ) {
     let side = BLOCK as i32;
     let (x, y) = (col * side + mv.0, row * side + mv.1);
@@ -683,7 +669,12 @@ fn spread(
     ] {
         let (c, r) = (c0 + dc, r0 + dr);
         if area > 0 && (0..cols as i32).contains(&c) && (0..rows as i32).contains(&r) {
-            target[r as usize * cols + c as usize] += amount * area / (side * side);
+            for (dst, v) in target[r as usize * cols + c as usize]
+                .iter_mut()
+                .zip(amount)
+            {
+                *dst += v * area / (side * side);
+            }
         }
     }
 }
@@ -882,25 +873,16 @@ mod tests {
     }
 
     #[test]
-    fn propagate_block_shares_scales_cost_and_wraps() {
-        let mut out = [0; 4];
-        propagate_block_shares(
-            &[100, 100, 0, u32::MAX],
-            &[40, 100, 0, 0],
-            &[300, 9, 5, u64::MAX],
-            10,
-            &mut out,
-        );
-        let sum = u64::from(u32::MAX).wrapping_add(u64::MAX);
-        assert_eq!(
-            out,
-            [
-                (100 + 300) * 50 / 100,
-                0,
-                0,
-                sum.wrapping_mul(u64::from(u32::MAX) - 10) / u64::from(u32::MAX)
-            ]
-        );
+    fn block_share_scales_cost_and_wraps() {
+        assert_eq!(block_share(100, 40, 300, 10), (100 + 300) * 50 / 100);
+        assert_eq!(block_share(100, 100, 9, 10), 0);
+        assert_eq!(block_share(0, 0, 5, 10), 0);
+        let max = u64::from(u32::MAX);
+        let wrapped = max.wrapping_add(u64::MAX).wrapping_mul(max - 10);
+        assert_eq!(block_share(u32::MAX, 0, u64::MAX, 10), wrapped / max);
+        let mut received = [[0; 2]; 4];
+        spread(&mut received, (2, 2), (0, 0), (-1, 3), [64, 127]);
+        assert_eq!(received, [[35, 69], [0, 0], [21, 41], [0, 0]]);
     }
 
     #[test]
@@ -965,11 +947,8 @@ mod tests {
     fn analyze_with_dpb_and_pyramid_populates_all_frames_and_orders_layers() {
         let config = Config::new(64, 64);
         let mut lookahead = Lookahead::new(&config, config.preset.params(), None);
-        let frames: Vec<_> = (0..17)
-            .map(|index| frame(&config, index, 2 * index as usize, 0))
-            .collect();
-        for (index, f) in (0..).zip(&frames) {
-            lookahead.push(f, index);
+        for i in 0..17 {
+            lookahead.push(&frame(&config, i, 2 * i as usize, 0), i);
         }
         let mut planner =
             GopPlanner::new(NonZeroU32::new(100).unwrap(), 16).with_reference_layers(u8::MAX);
@@ -981,20 +960,27 @@ mod tests {
                 GopStep::ShowExisting { .. } => None,
             })
             .collect();
-        let res = analyze_with(
-            &mut lookahead,
-            &plan,
-            None,
-            Some(BlockModel {
+        let mut run = |noise| {
+            let model = BlockModel {
                 frames: plan.len(),
-                noise: 0,
-            }),
-            TplOptions {
+                noise,
+            };
+            let options = TplOptions {
                 dpb_multi_ref: true,
                 pyramid_qp: true,
-                ..TplOptions::default()
-            },
-        );
+                base_q8: None,
+            };
+            analyze_with(&mut lookahead, &plan, None, Some(model), options)
+        };
+        let res = run(0);
+        let mut no_transfer = res.clone();
+        for frame in &mut no_transfer {
+            for (_, received) in &mut frame.block_costs {
+                *received = 0;
+            }
+        }
+        assert_ne!(res, no_transfer);
+        assert_eq!(run(u32::MAX), no_transfer);
         assert_eq!(res.len(), plan.len());
         assert!(res.iter().all(|f| !f.block_costs.is_empty()));
         let base_16 = res.iter().find(|f| f.display_index == 16).unwrap();

@@ -44,15 +44,6 @@ pub struct CurrentFrameWorkspace<T: ReconSample> {
     v: Option<CurrentFramePlane<T>>,
 }
 
-#[derive(Debug)]
-pub(crate) struct CurrentFramePlaneRect<'a, T: ReconSample> {
-    plane: PlaneId,
-    storage_size: PlaneSize,
-    rect: PlaneRect,
-    stride: usize,
-    samples: &'a mut [T],
-}
-
 #[inline]
 fn slice_rect_rows<T: ReconSample>(
     s: &[T],
@@ -106,47 +97,23 @@ fn ensure_surface_rect(band: PlaneRect, rect: PlaneRect) -> Result<()> {
     }
 }
 
-/// Exclusive Y/U/V storage for one rectangular current-frame region.
+/// Checked reconstruction target backed by a frame workspace or one owned rectangle.
 #[derive(Debug)]
-pub struct CurrentFrameRect<'a, T: ReconSample> {
-    info: DecodedFrameInfo,
-    y: CurrentFramePlaneRect<'a, T>,
-    u: Option<CurrentFramePlaneRect<'a, T>>,
-    v: Option<CurrentFramePlaneRect<'a, T>>,
-}
-impl<'storage, T: ReconSample> CurrentFrameRect<'storage, T> {
-    crate::pub_getters! {
-        "Returns the decoded-frame metadata for this rectangle." const fn info(&self) -> DecodedFrameInfo => self.info;
-        "Returns the luma rectangle in global plane coordinates." const fn luma_rect(&self) -> PlaneRect => self.y.rect;
-    }
-    fn plane(&self, pl: PlaneId) -> Result<&CurrentFramePlaneRect<'storage, T>> {
-        select_plane(pl, &self.y, self.u.as_ref(), self.v.as_ref())
-    }
-    fn plane_mut(&mut self, pl: PlaneId) -> Result<&mut CurrentFramePlaneRect<'storage, T>> {
-        select_plane(pl, &mut self.y, self.u.as_mut(), self.v.as_mut())
-    }
-}
-
-/// Checked reconstruction target backed by a whole frame or one exclusive rectangle.
-#[derive(Debug)]
-pub enum CurrentFrameSurface<'surface, 'storage, T: ReconSample> {
-    /// Existing ordered reconstruction over the complete current frame.
+pub enum CurrentFrameSurface<'surface, T: ReconSample> {
+    /// Reconstruction over a whole frame workspace or a band of its rows.
     Frame(&'surface mut CurrentFrameWorkspace<T>),
-    /// Reconstruction over one exclusive rectangular frame region.
-    Rect(&'surface mut CurrentFrameRect<'storage, T>),
     /// Reconstruction over one caller-owned rectangular frame region.
     OwnedRect(&'surface mut OwnedFrameRect<T>),
 }
-impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
+impl<T: ReconSample> CurrentFrameSurface<'_, T> {
     crate::pub_getters! {
         "Returns the decoded-frame metadata for this target."
-        fn info(&self) -> DecodedFrameInfo => match self { Self::Frame(w) => w.info(), Self::Rect(r) => r.info(), Self::OwnedRect(r) => r.info() };
+        fn info(&self) -> DecodedFrameInfo => match self { Self::Frame(w) => w.info(), Self::OwnedRect(r) => r.info() };
         "Returns the complete frame-plane storage size."
-        fn plane_storage_size(&self, plane: PlaneId) -> Result<PlaneSize> => match self { Self::Frame(w) => Ok(w.plane(plane)?.storage_size()), Self::Rect(r) => Ok(r.plane(plane)?.storage_size), Self::OwnedRect(r) => r.plane_storage_size(plane) };
+        fn plane_storage_size(&self, plane: PlaneId) -> Result<PlaneSize> => match self { Self::Frame(w) => Ok(w.plane(plane)?.storage_size()), Self::OwnedRect(r) => r.plane_storage_size(plane) };
         "Iterates over a checked target-local rectangle using global coordinates."
         fn rect_rows(&self, plane: PlaneId, rect: PlaneRect) -> Result<PlaneRefRows<'_, T>> => match self {
             Self::Frame(w) => w.rect_rows(plane, rect),
-            Self::Rect(s) => { let pl = s.plane(plane)?; ensure_rect_in_storage(pl.plane, pl.storage_size, rect)?; ensure_surface_rect(pl.rect, rect)?; slice_rect_rows(pl.samples, pl.stride, pl.storage_size, (0, pl.rect.y()), rect) }
             Self::OwnedRect(s) => s.rect_rows(plane, rect),
         };
         "Writes row-strided samples into a checked target rectangle using caller-selected `backend`."
@@ -161,14 +128,9 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         "Writes one contiguous rectangular prediction block using caller-selected `backend`."
         fn write_rect_block_with(&mut self, be: SimdBackend, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize, s: &[T]) -> Result<()> => self.write_rect_with(be, pl, checked_sample_block_rect(x, y, sz, s.len())?, s, sz.width());
         "The `Self::rect_mut` targets of `rect` in both chroma planes, or `None` if either is `None`."
-        fn chroma_rects_mut(&mut self, rc: PlaneRect) -> Option<[(&mut [T], usize); 2]> => {
-            fn rect_span<'a, T: ReconSample>(t: &'a mut CurrentFramePlaneRect<'_, T>, rc: PlaneRect) -> Option<(&'a mut [T], usize)> {
-                ensure_surface_rect(t.rect, rc).ok()?;
-                contiguous_span(t.samples, t.stride, rc.x(), rc.y() - t.rect.y(), rc).ok()
-            }
-            let sf = match self { Self::Frame(ws) => return Some([ws.u.as_mut()?.rect_mut(rc)?, ws.v.as_mut()?.rect_mut(rc)?]), Self::OwnedRect(sf) => return sf.chroma_rects_mut(rc), Self::Rect(sf) => sf };
-            if clamp_rect_to_storage(PlaneId::U, sf.plane(PlaneId::U).ok()?.storage_size, rc).ok()? != rc { return None; }
-            Some([rect_span(sf.u.as_mut()?, rc)?, rect_span(sf.v.as_mut()?, rc)?])
+        fn chroma_rects_mut(&mut self, rc: PlaneRect) -> Option<[(&mut [T], usize); 2]> => match self {
+            Self::Frame(ws) => Some([ws.u.as_mut()?.rect_mut(rc)?, ws.v.as_mut()?.rect_mut(rc)?]),
+            Self::OwnedRect(sf) => sf.chroma_rects_mut(rc),
         };
         "Adds an adjusted-size signed residual block, duplicating 64-sample transform sides per AV2 § 7.15.4."
         fn add_adjusted_residual_rect_block_with(&mut self, be: SimdBackend, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize, res: &[i32]) -> Result<()> => {
@@ -207,11 +169,6 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
                 let t = ws.plane_mut(pl)?;
                 let (st, ly) = (t.stride_samples(), t.band_row(rc.y(), rc.height())?);
                 (&mut t.samples[..], st, rc.x(), ly)
-            }
-            Self::Rect(sf) => {
-                let t = sf.plane_mut(pl)?;
-                ensure_surface_rect(t.rect, rc)?;
-                (&mut t.samples[..], t.stride, rc.x(), rc.y() - t.rect.y())
             }
             Self::OwnedRect(sf) => {
                 let (reg, s) = sf.plane_region_mut(pl)?;

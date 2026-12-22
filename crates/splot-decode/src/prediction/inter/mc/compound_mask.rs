@@ -52,7 +52,7 @@ enum BlendOut<'a> {
 }
 
 mc_fns! {
-    pub(super) fn predict[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, offset: ByteOffset, mc: &mut McScratch) -> Result<bool> => {
+    pub(super) fn predict[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, T>, block: &CompoundMcBlock<'_, T>, offset: ByteOffset, mc: &mut McScratch) -> Result<bool> => {
         if block.warp_params.iter().any(Option::is_some) { return Ok(false); }
         predict_planes(backend, sink, block, offset, mc).map(|()| true)
     };
@@ -66,7 +66,7 @@ mc_fns! {
         Ok(())
     };
 
-    fn predict_planes[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, offset: ByteOffset, mc: &mut McScratch) -> Result<()> => {
+    fn predict_planes[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, T>, block: &CompoundMcBlock<'_, T>, offset: ByteOffset, mc: &mut McScratch) -> Result<()> => {
         let (info, bit_depth) = (sink.info(), sink.info().bit_depth());
         let narrow = (T::u8_slice(&[]).is_some() && bit_depth == BitDepth::Eight)
             || (T::u16_slice(&[]).is_some() && bit_depth == BitDepth::Ten);

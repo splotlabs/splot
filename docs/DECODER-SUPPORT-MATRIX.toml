@@ -350,7 +350,7 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/partition_traversal_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/cdf/tests.rs"]
 diagnostics = ["decode/resource-limit"]
-notes = "Historical support row for active Wiener NS LR source-bound facts. `GeneralIntraPartitionTreeOutput` carries active `WienerNsLrSourceBlock` entries with the selected LR-unit coordinates, current-plane block geometry, and tile-local source and stripe bounds. Inactive units are consumed without downstream records."
+notes = "Historical support row for active Wiener NS LR source-bound facts. `TileTraversalStorage` carries active `WienerNsLrSourceBlock` entries with the selected LR-unit coordinates, current-plane block geometry, and tile-local source and stripe bounds. Inactive units are consumed without downstream records."
 
 [[row]]
 id = "lr-source-read-frontier"

@@ -70,7 +70,7 @@ impl UnscaledPut {
 #[inline]
 pub fn subpel_put_block_with<T: ReconSample>(
     backend: SimdBackend,
-    surface: &mut crate::CurrentFrameSurface<'_, '_, T>,
+    surface: &mut crate::CurrentFrameSurface<'_, T>,
     interp: InterpolationFilter,
     (view, luma): (&PlaneSlice<'_, T>, UnscaledPut),
     chroma: Option<([&PlaneSlice<'_, T>; 2], UnscaledPut)>,
@@ -102,7 +102,7 @@ type Views<'a, 'b, T> = [&'a PlaneSlice<'b, T>; 2];
 #[inline]
 pub fn subpel_compound_block_with<T: ReconSample>(
     backend: SimdBackend,
-    surface: &mut crate::CurrentFrameSurface<'_, '_, T>,
+    surface: &mut crate::CurrentFrameSurface<'_, T>,
     interp: InterpolationFilter,
     cwp_weight: i16,
     (views, luma): (Views<'_, '_, T>, [UnscaledPut; 2]),
