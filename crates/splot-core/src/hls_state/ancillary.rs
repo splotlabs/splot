@@ -10,6 +10,7 @@ use crate::headers::metadata::{MetadataType, MetadataUnit};
 use crate::headers::quantizer_matrix::{NUM_CUSTOM_QMS, QuantizerMatrixLevel, QuantizerMatrixObu};
 use crate::headers::sequence::{MLayerPresenceMap, SequenceHeader, SequenceHeaderId};
 use crate::hls::{MAX_MFH_NUM, MfhId, MultiFrameHeader, MultiFrameHeaderRecord};
+use crate::obu::ObuHeader;
 use crate::types::{EmbeddedLayerId, ExtendedLayerId, TemporalLayerId};
 /// `muh_layer_idc == 1`: all embedded layers in scope (§ 6.16.3).
 pub const METADATA_LAYER_GLOBAL: u8 = 1;
@@ -17,6 +18,10 @@ pub const METADATA_LAYER_GLOBAL: u8 = 1;
 pub const METADATA_LAYER_CURRENT: u8 = 2;
 /// `muh_layer_idc == 3`: explicit layer bitmaps (§ 6.16.3).
 pub const METADATA_LAYER_VALUES: u8 = 3;
+/// Most `NO_PERSISTENCE` units that a [`MetadataScopeStore`] holds at one time.
+pub const MAX_FRAME_METADATA_UNITS: usize = 1024;
+/// Embedded layer mask for each extended layer below `GLOBAL_XLAYER_ID`.
+pub type MetadataLayers = [u8; 31];
 pub_enums! {
     /// Persistence scope of a metadata unit (`muh_persistence_idc`; AV2 § 6.16.3).
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,10 +30,7 @@ pub_enums! {
     #[derive(Clone, Debug)]
     pub enum MetadataAction {
         Cancel(MetadataType),
-        Store {
-            layer_idc: u8, persistence_idc: u8, source_mlayer: EmbeddedLayerId,
-            xlayer_map: Option<u32>, mlayer_maps: Vec<u8>, unit: MetadataUnit,
-        },
+        Store { persistence: MetadataPersistence, layers: MetadataLayers, unit: MetadataUnit },
     }
     /// Violation detected when observing an `OBU_QUANTIZATION_MATRIX` (§ 6.12).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,9 +54,8 @@ pub_structs! {
     /// One retained metadata item inside [`MetadataScopeStore`].
     #[derive(Clone, Debug)]
     pub struct ActiveMetadata {
-        pub unit: MetadataUnit, pub persistence: MetadataPersistence, pub persistence_idc: u8,
-        pub layer_idc: u8, pub source_mlayer: EmbeddedLayerId, pub xlayer_map: Option<u32>,
-        pub mlayer_maps: Vec<u8>, pub tu_index: u64,
+        pub unit: MetadataUnit, pub persistence: MetadataPersistence, pub layers: MetadataLayers,
+        pub tu_index: u64,
     }
     /// Per-xlayer content-interpretation state with § 6.14 constancy and § 7.3.8.11 inheritance.
     #[derive(Clone, Debug, Default)]
@@ -76,37 +77,39 @@ impl MetadataPersistence {
         }
     }
 }
-impl ActiveMetadata {
-    fn same_scope(&self, other: &Self) -> bool {
-        (self.layer_idc, self.source_mlayer, self.xlayer_map)
-            == (other.layer_idc, other.source_mlayer, other.xlayer_map)
-            && self.mlayer_maps == other.mlayer_maps
-    }
-    /// Returns `true` when this item applies to `mlayer` in a per-xlayer store.
-    pub fn applies_to_layer(&self, mlayer: EmbeddedLayerId) -> bool {
-        match self.layer_idc {
-            0 | METADATA_LAYER_GLOBAL => true,
-            METADATA_LAYER_CURRENT => self.source_mlayer == mlayer,
-            METADATA_LAYER_VALUES => self
-                .mlayer_maps
-                .first()
-                .is_some_and(|&m| m & (1u8 << mlayer.get()) != 0),
-            _ => false,
+/// More than [`MAX_FRAME_METADATA_UNITS`] metadata units apply only to the current frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MetadataLimitExceeded;
+/// Returns the layers that a unit from `source` applies to (`muh_layer_idc`, § 6.16.3).
+///
+/// Mode 0 leaves the layers to external means and counts as all layers. Reserved modes and layers
+/// that the maps leave out get an empty mask.
+pub fn metadata_layers(
+    source: &ObuHeader,
+    layer_idc: u8,
+    xlayer_map: Option<u32>,
+    mlayer_maps: &[u8],
+) -> MetadataLayers {
+    let mut maps = mlayer_maps.iter().copied();
+    core::array::from_fn(|x| {
+        let in_scope = if source.extended_layer_id.is_global() {
+            xlayer_map.is_none_or(|map| map & (1 << x) != 0)
+        } else {
+            usize::from(source.extended_layer_id.get()) == x
+        };
+        match layer_idc {
+            _ if !in_scope => 0,
+            0 | METADATA_LAYER_GLOBAL => u8::MAX,
+            METADATA_LAYER_CURRENT => 1 << source.embedded_layer_id.get(),
+            METADATA_LAYER_VALUES => maps.next().unwrap_or(0),
+            _ => 0,
         }
-    }
-    /// Converts this retained item back into a [`MetadataAction::Store`].
-    pub fn to_action(&self) -> MetadataAction {
-        MetadataAction::Store {
-            layer_idc: self.layer_idc,
-            persistence_idc: self.persistence_idc,
-            source_mlayer: self.source_mlayer,
-            xlayer_map: self.xlayer_map,
-            mlayer_maps: self.mlayer_maps.clone(),
-            unit: self.unit.clone(),
-        }
-    }
+    })
 }
 /// Shared metadata persistence store for global scope or one extended layer.
+///
+/// Each metadata type has at most one global unit and one persistent unit per layer. The units for
+/// the current frame are bounded by [`MAX_FRAME_METADATA_UNITS`].
 #[derive(Clone, Debug, Default)]
 pub struct MetadataScopeStore {
     items: Vec<ActiveMetadata>,
@@ -116,13 +119,21 @@ impl MetadataScopeStore {
     pub fn items(&self) -> &[ActiveMetadata] {
         &self.items
     }
-    /// Returns `true` when no items are retained.
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-    /// Number of retained metadata items.
-    pub fn len(&self) -> usize {
-        self.items.len()
+    /// Returns the retained units that apply to `xlayer`, as units of temporal unit `tu_index`.
+    #[must_use]
+    pub fn for_xlayer(&self, xlayer: ExtendedLayerId, tu_index: u64) -> Self {
+        let items = self.items.iter().filter_map(|item| {
+            let layers = only_xlayer(&item.layers, xlayer)?;
+            Some(ActiveMetadata {
+                unit: item.unit.clone(),
+                persistence: item.persistence,
+                layers,
+                tu_index,
+            })
+        });
+        Self {
+            items: items.collect(),
+        }
     }
     /// Drops `No`-persistence items at the start of a new temporal unit.
     pub fn expire_no_persistence(&mut self) {
@@ -133,132 +144,84 @@ impl MetadataScopeStore {
     pub fn prune_before_tu(&mut self, tu_index: u64) {
         self.items.retain(|i| i.tu_index == tu_index);
     }
-    /// Cancels all non-global items matching `metadata_type`.
-    pub fn cancel(&mut self, metadata_type: MetadataType) {
-        self.items.retain(|i| {
-            i.unit.metadata_type != metadata_type || i.persistence == MetadataPersistence::Global
-        });
-    }
-    /// Applies a global-scope [`MetadataAction`] at `tu_index`.
-    pub fn apply_global(&mut self, action: &MetadataAction, tu_index: u64) {
-        match action {
-            MetadataAction::Cancel(ty) => self.cancel(*ty),
-            MetadataAction::Store {
-                layer_idc,
-                persistence_idc,
-                source_mlayer,
-                xlayer_map,
-                mlayer_maps,
-                unit,
-            } => {
-                self.insert(ActiveMetadata {
-                    unit: unit.clone(),
-                    persistence: MetadataPersistence::from_idc(*persistence_idc),
-                    persistence_idc: *persistence_idc,
-                    layer_idc: *layer_idc,
-                    source_mlayer: *source_mlayer,
-                    xlayer_map: *xlayer_map,
-                    mlayer_maps: mlayer_maps.clone(),
-                    tu_index,
-                });
-            }
-        }
-    }
-    /// Applies `action` from `source_xlayer` into a per-xlayer store for `active_xlayer`.
-    pub fn apply_for_xlayer(
+    /// Applies `action`, limited to one extended layer when `xlayer` is set.
+    ///
+    /// A new persistent unit replaces the units of its type in the layers that it applies to
+    /// (§ 6.16.3). A unit with a reserved type, persistence or layer mode has no defined effect
+    /// and is ignored (§ 5.17.1).
+    ///
+    /// # Errors
+    /// Returns [`MetadataLimitExceeded`] when too many units apply only to the current frame.
+    pub fn apply(
         &mut self,
-        active_xlayer: ExtendedLayerId,
-        source_xlayer: ExtendedLayerId,
-        action: MetadataAction,
+        action: &MetadataAction,
+        xlayer: Option<ExtendedLayerId>,
         tu_index: u64,
-    ) {
-        match action {
-            MetadataAction::Cancel(ty)
-                if source_xlayer.is_global() || source_xlayer == active_xlayer =>
-            {
-                self.cancel(ty);
+    ) -> Result<(), MetadataLimitExceeded> {
+        use MetadataPersistence as P;
+        let (persistence, layers, unit) = match action {
+            MetadataAction::Cancel(ty) => {
+                self.items
+                    .retain(|i| i.unit.metadata_type != *ty || i.persistence == P::Global);
+                return Ok(());
             }
-            MetadataAction::Cancel(_) => {}
             MetadataAction::Store {
-                layer_idc,
-                persistence_idc,
-                source_mlayer,
-                xlayer_map,
-                mlayer_maps,
+                persistence,
+                layers,
                 unit,
-            } => {
-                let projected = if source_xlayer.is_global()
-                    && let Some(map) = xlayer_map
-                {
-                    let mask = 1u32 << u32::from(active_xlayer.get());
-                    if map & mask == 0 {
-                        return;
-                    }
-                    mlayer_maps
-                        .get((map & (mask - 1)).count_ones() as usize)
-                        .copied()
-                } else {
-                    mlayer_maps.first().copied()
-                };
-                self.insert_layer_entry(
-                    layer_idc,
-                    persistence_idc,
-                    source_mlayer,
-                    projected,
-                    unit,
-                    tu_index,
-                );
+            } => (*persistence, layers, unit),
+        };
+        let layers = match xlayer {
+            Some(x) => only_xlayer(layers, x),
+            None => Some(*layers).filter(|l| l.iter().any(|&m| m != 0)),
+        };
+        let ty = unit.metadata_type;
+        let Some(layers) = layers.filter(|_| !matches!(ty, MetadataType::Reserved(_))) else {
+            return Ok(());
+        };
+        match persistence {
+            P::Global => self
+                .items
+                .retain(|i| i.unit.metadata_type != ty || i.persistence != P::Global),
+            P::Basic | P::Enhanced => self.items.retain_mut(|i| {
+                if i.unit.metadata_type != ty || !matches!(i.persistence, P::Basic | P::Enhanced) {
+                    return true;
+                }
+                for (old, new) in i.layers.iter_mut().zip(layers) {
+                    *old &= !new;
+                }
+                i.layers.iter().any(|&m| m != 0)
+            }),
+            P::No => {
+                let frame_units = self.items.iter().filter(|i| i.persistence == P::No);
+                if frame_units.count() >= MAX_FRAME_METADATA_UNITS {
+                    return Err(MetadataLimitExceeded);
+                }
             }
+            P::Reserved => return Ok(()),
         }
-    }
-    /// Inserts an already-projected per-xlayer metadata entry.
-    pub fn insert_layer_entry(
-        &mut self,
-        layer_idc: u8,
-        persistence_idc: u8,
-        source_mlayer: EmbeddedLayerId,
-        mlayer_map: Option<u8>,
-        unit: MetadataUnit,
-        tu_index: u64,
-    ) {
-        self.insert(ActiveMetadata {
-            unit,
-            persistence: MetadataPersistence::from_idc(persistence_idc),
-            persistence_idc,
-            layer_idc,
-            source_mlayer,
-            xlayer_map: None,
-            mlayer_maps: mlayer_map.into_iter().collect(),
+        self.items.push(ActiveMetadata {
+            unit: unit.clone(),
+            persistence,
+            layers,
             tu_index,
         });
-    }
-    fn insert(&mut self, cand: ActiveMetadata) {
-        match cand.persistence {
-            MetadataPersistence::Global => self.items.retain(|e| {
-                e.unit.metadata_type != cand.unit.metadata_type
-                    || e.persistence != MetadataPersistence::Global
-            }),
-            MetadataPersistence::Basic | MetadataPersistence::Enhanced => self.items.retain(|e| {
-                e.unit.metadata_type != cand.unit.metadata_type
-                    || e.persistence == MetadataPersistence::Global
-                    || !e.same_scope(&cand)
-            }),
-            MetadataPersistence::No | MetadataPersistence::Reserved => {}
-        }
-        self.items.push(cand);
+        Ok(())
     }
     /// Collects all metadata units applicable to `mlayer` and expires applied `No`-persistence units.
     pub fn snapshot_and_expire(&mut self, mlayer: EmbeddedLayerId) -> Vec<MetadataUnit> {
-        let out = self
-            .items
-            .iter()
-            .filter(|u| u.applies_to_layer(mlayer))
-            .map(|u| u.unit.clone())
-            .collect();
+        let applies = |i: &ActiveMetadata| i.layers.iter().any(|m| m & (1 << mlayer.get()) != 0);
+        let applicable = self.items.iter().filter(|i| applies(i));
+        let out = applicable.map(|i| i.unit.clone()).collect();
         self.items
-            .retain(|u| u.persistence != MetadataPersistence::No || !u.applies_to_layer(mlayer));
+            .retain(|i| i.persistence != MetadataPersistence::No || !applies(i));
         out
     }
+}
+fn only_xlayer(layers: &MetadataLayers, xlayer: ExtendedLayerId) -> Option<MetadataLayers> {
+    let x = usize::from(xlayer.get());
+    let mask = layers.get(x).copied().filter(|&m| m != 0)?;
+    Some(core::array::from_fn(|i| if i == x { mask } else { 0 }))
 }
 impl ContentInterpretationState {
     /// Resets per-TU CI staging at a temporal delimiter.

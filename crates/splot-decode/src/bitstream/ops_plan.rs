@@ -151,7 +151,7 @@ impl OperatingPointTracker {
 ops_fns! {
     pub(crate) fn validate_ops_semantics(ops: &OperatingPointSet, offset: ByteOffset) -> Result<()> => {
         let mut first = None;
-        validate_ops_core(ops, false, |_| None, |v| { first.get_or_insert(v); });
+        validate_ops_core(ops, |_| None, |v| { first.get_or_insert(v); });
         let Some(violation) = first else { return Ok(()); };
         let (spec, msg) = match violation {
             OpsViolation::LocalReservedBits { xlayer_id, .. } => ("6.10.2", format!("local OPS {xlayer_id} has non-zero ops_reserved_2bits")),

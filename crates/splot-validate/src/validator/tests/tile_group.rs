@@ -247,3 +247,59 @@ fn tile_group_batch_2() {
     no_pfx(&r, &["frame-header/copy-bits-"]);
     chk_nopfx!(&["tile-payload/", "tile-group/"]; &s160, rtg1, bits_obu!(RTG_HEADER; zeros(2)));
 }
+
+#[test]
+fn tile_groups_of_inter_frames_are_checked() {
+    use splot_core::stream::{ParsedBitstream, parse_bitstream_partial};
+    use splot_core::types::ObuType;
+    macro_rules! vector {
+        ($name:literal) => {
+            &include_bytes!(concat!(
+                "../../../../../tests/conformance/vectors/valid/",
+                $name
+            ))[..]
+        };
+    }
+    for (data, defect) in [
+        (
+            vector!("syn-3frame-filmgrain-inter-64x64-10bit.ivf"),
+            "tile-payload/zero-size-tile",
+        ),
+        (
+            vector!("syn-bru-inter-128x64-q220.ivf"),
+            "tile-payload/zero-size-tile",
+        ),
+        (
+            vector!("syn-bru-multitile-256x128-q220.ivf"),
+            "tile-payload/size-field-truncated",
+        ),
+    ] {
+        let ParsedBitstream::Ivf(ivf) = parse_bitstream_partial(data) else {
+            panic!("IVF")
+        };
+        let obus: Vec<_> = ivf.frames.iter().flat_map(|f| &f.obus).collect();
+        let last = obus
+            .iter()
+            .rposition(|o| o.header.obu_type == ObuType::RegularTileGroup)
+            .unwrap();
+        let encode = |payload: &[u8], i: usize| {
+            let h = obus[i].header;
+            let (t, m) = (h.temporal_layer_id.get(), h.embedded_layer_id.get());
+            let header = layer_obu_header(h.obu_type.raw(), t, m, h.extended_layer_id.get());
+            annex_b_obu_with_header(&header, payload)
+        };
+        let prefix: Vec<u8> = (0..last).flat_map(|i| encode(obus[i].payload, i)).collect();
+        let first = obus[last].payload;
+        let cut = |len| validate(&obus![&prefix, encode(&first[..len], last)]);
+        assert!((1..first.len().min(64)).any(|len| has_error(&cut(len), defect)));
+
+        let mut copy: Vec<u8> = (0..first.len())
+            .map(|i| (first[i] >> 1) | (i.checked_sub(1).map_or(0, |p| first[p]) << 7))
+            .collect();
+        for mismatch in [false, true] {
+            copy[0] ^= u8::from(mismatch) << 5;
+            let r = validate(&obus![&prefix, encode(first, last), encode(&copy, last)]);
+            assert_eq!(has_error(&r, "frame-header/copy-bits-mismatch"), mismatch);
+        }
+    }
+}

@@ -29,19 +29,20 @@ pub_structs! {
     pub struct FrameHeaderTail {
         pub tx_mode: TxMode, pub reference_select: bool, pub skip_mode_present: bool,
         pub allow_bawp: bool, pub allow_warpmv_mode: bool, pub reduced_tx_set: u8,
-        pub use_global_motion: bool, pub film_grain: FilmGrainConfig,
+        pub use_global_motion: bool,
     }
-    /// Sequence/frame inputs consumed by the § 5.18.2 intra tail.
+    /// Sequence/frame inputs consumed by `film_grain_config()` (AV2 § 5.18.10.1).
     #[derive(Debug, Clone, Copy)]
     pub struct FrameTailInput {
-        pub coded_lossless: bool, pub film_grain_params_present: bool,
-        pub single_picture_header_flag: bool, pub immediate_output_frame: bool,
-        pub implicit_output_frame: bool,
+        pub film_grain_params_present: bool, pub single_picture_header_flag: bool,
+        pub immediate_output_frame: bool, pub implicit_output_frame: bool,
     }
 }
 noop_parsers! {
     /// Reads `read_tx_mode()` (AV2 § 5.18.8.1).
     read_tx_mode(coded_lossless: bool) -> TxMode => read_tx_mode_with_reader;
+    /// Parses the § 5.18.2 intra tail between `ccso_params()` and `film_grain_config()`.
+    parse_intra_tail(coded_lossless: bool) -> FrameHeaderTail => parse_intra_tail_with_reader;
 }
 pub(crate) fn read_tx_mode_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
@@ -106,29 +107,18 @@ pub(crate) fn parse_film_grain_config_with_reader<O: SyntaxObserver>(
         })
     })
 }
-/// Parses the full § 5.18.2 intra tail after `ccso_params()`.
-///
-/// # Errors
-/// Returns [`Error::UnexpectedEof`](crate::error::Error::UnexpectedEof) on truncation.
-pub fn parse_intra_tail(
-    reader: &mut BitReader<'_>,
-    input: &FrameTailInput,
-) -> Result<FrameHeaderTail> {
-    SyntaxReader::with_noop(reader, |sr| parse_intra_tail_with_reader(sr, *input))
-}
 pub(crate) fn parse_intra_tail_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
-    input: FrameTailInput,
+    coded_lossless: bool,
 ) -> Result<FrameHeaderTail> {
     Ok(FrameHeaderTail {
-        tx_mode: read_tx_mode_with_reader(sr, input.coded_lossless)?,
+        tx_mode: read_tx_mode_with_reader(sr, coded_lossless)?,
         reference_select: false,
         skip_mode_present: false,
         allow_bawp: false,
         allow_warpmv_mode: false,
         reduced_tx_set: sr.read_bits_u8("reduced_tx_set", 2)?,
         use_global_motion: false,
-        film_grain: parse_film_grain_config_with_reader(sr, input)?,
     })
 }
 #[cfg(test)]
@@ -138,7 +128,6 @@ mod tests {
     use crate::test_bits::{bits_bytes, reader_at_zero, tbits};
     fn base_input() -> FrameTailInput {
         FrameTailInput {
-            coded_lossless: false,
             film_grain_params_present: true,
             single_picture_header_flag: false,
             immediate_output_frame: true,
@@ -197,12 +186,12 @@ mod tests {
         );
     }
     #[test]
-    fn parse_intra_tail_full_lossy_with_grain() {
+    fn parse_intra_tail_lossy_and_lossless() {
         let d = bits_bytes(|b| {
-            tbits! { b; bit(1), f(2, 2), bit(1), f(7, 3), f(0xABCD, 16) }
+            tbits! { b; bit(1), f(2, 2) }
         });
         let mut r = reader_at_zero(&d);
-        let tail = parse_intra_tail(&mut r, &base_input()).unwrap();
+        let tail = parse_intra_tail(&mut r, false).unwrap();
         assert_eq!(
             tail,
             FrameHeaderTail {
@@ -213,17 +202,24 @@ mod tests {
                 allow_warpmv_mode: false,
                 reduced_tx_set: 2,
                 use_global_motion: false,
-                film_grain: FilmGrainConfig {
-                    apply_grain: true,
-                    fgm_id: Some(7),
-                    grain_seed: Some(0xABCD),
-                },
             }
         );
-        assert_eq!(r.consumed_bits(), 23);
+        assert_eq!(r.consumed_bits(), 3);
+        let mut r = reader_at_zero(&d);
+        let t = parse_intra_tail(&mut r, true).unwrap();
+        assert_eq!(
+            (t.tx_mode, t.reduced_tx_set, r.consumed_bits()),
+            (TxMode::Only4x4, 3, 2)
+        );
+        for coded_lossless in [false, true] {
+            assert!(matches!(
+                parse_intra_tail(&mut reader_at_zero(&[]), coded_lossless),
+                Err(Error::UnexpectedEof { .. })
+            ));
+        }
     }
     #[test]
-    fn film_grain_and_tail_edge_cases() {
+    fn film_grain_edge_cases() {
         for (input, data, exp_bits) in [
             (
                 FrameTailInput {
@@ -263,31 +259,6 @@ mod tests {
             parse_film_grain_config(&mut reader_at_zero(&trunc), &base_input()),
             Err(Error::UnexpectedEof { .. })
         ));
-        let lossless = FrameTailInput {
-            coded_lossless: true,
-            film_grain_params_present: false,
-            ..base_input()
-        };
-        let d = bits_bytes(|b| {
-            b.f(0, 2);
-        });
-        let mut r = reader_at_zero(&d);
-        let t = parse_intra_tail(&mut r, &lossless).unwrap();
-        assert_eq!(
-            (
-                t.tx_mode,
-                t.reduced_tx_set,
-                t.film_grain.apply_grain,
-                r.consumed_bits()
-            ),
-            (TxMode::Only4x4, 0, false, 2)
-        );
-        for inp in [base_input(), lossless] {
-            assert!(matches!(
-                parse_intra_tail(&mut reader_at_zero(&[]), &inp),
-                Err(Error::UnexpectedEof { .. })
-            ));
-        }
     }
 }
 #[cfg(test)]
@@ -303,9 +274,12 @@ mod proptests {
         ) {
             let (coded_lossless, film_grain_params_present, single_picture_header_flag, immediate_output_frame, implicit_output_frame) = flags;
             let input = FrameTailInput {
-                coded_lossless, film_grain_params_present, single_picture_header_flag, immediate_output_frame, implicit_output_frame,
+                film_grain_params_present, single_picture_header_flag, immediate_output_frame, implicit_output_frame,
             };
-            let _ = parse_intra_tail(&mut reader_at_zero(&data), &input);
+            let mut reader = reader_at_zero(&data);
+            if parse_intra_tail(&mut reader, coded_lossless).is_ok() {
+                let _ = parse_film_grain_config(&mut reader, &input);
+            }
         }
     }
 }

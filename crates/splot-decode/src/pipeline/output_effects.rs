@@ -25,8 +25,9 @@ use splot_core::headers::quantizer_matrix::{
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::hls::{MfhId, MultiFrameHeaderRecord, parse_multi_frame_header};
 use splot_core::hls_state::ancillary::{
-    ContentInterpretationState, FrameQmViolation, MetadataAction, MetadataScopeStore,
-    MfhResolveError, MfhSlotTable, QmObserveViolation, QmSlotTable,
+    ContentInterpretationState, FrameQmViolation, MetadataAction, MetadataLimitExceeded,
+    MetadataPersistence, MetadataScopeStore, MfhResolveError, MfhSlotTable, QmObserveViolation,
+    QmSlotTable, metadata_layers,
 };
 use splot_core::hls_state::lcr::{LcrViolation, annex_a_lcr_satisfied, validate_lcr_record};
 use splot_core::obu::finish_obu_payload;
@@ -108,6 +109,7 @@ impl OutputEffectState {
         pub(crate) fn begin_temporal_unit(&mut self) => {
             self.tu_index = self.tu_index.saturating_add(1);
             self.qm.clear_protected();
+            self.metadata.expire_no_persistence();
             self.ci.begin_temporal_unit();
         };
         pub(crate) fn observe_prefix_obu(&mut self, env: ObuEnvelope<'_>, seq: &SequenceHeader) -> Result<()> => {
@@ -236,11 +238,11 @@ impl OutputEffectState {
             Ok(())
         };
         fn observe_metadata(&mut self, env: ObuEnvelope<'_>, expected_suffix: bool) -> Result<()> => {
-            let xl = env.header.extended_layer_id;
-            parse_metadata_obu(env, expected_suffix, |act| self.apply_metadata_action(xl, act))
+            parse_metadata_obu(env, expected_suffix, |act| self.apply_metadata_action(&act))
         };
-        pub(crate) fn apply_metadata_action(&mut self, src_xl: ExtendedLayerId, act: MetadataAction) =>
-            self.metadata.apply_for_xlayer(self.active_xlayer, src_xl, act, self.tu_index);
+        pub(crate) fn apply_metadata_action(&mut self, act: &MetadataAction) -> core::result::Result<(), MetadataLimitExceeded> =>
+            self.metadata.apply(act, Some(self.active_xlayer), self.tu_index);
+        pub(super) fn replay_global_metadata(&mut self, global: &MetadataScopeStore) => { self.metadata = global.for_xlayer(self.active_xlayer, self.tu_index); };
         fn validate_frame_qm(&self, env: ObuEnvelope<'_>, core: &FrameHeaderCore, seq: &SequenceHeader) -> Result<()> => {
             let Some(setup) = core.setup_qm_params.filter(|s| s.using_qmatrix) else { return Ok(()) };
             let mut first = None;
@@ -303,17 +305,20 @@ def_fns! {
         finish(&mut reader, env, spec)?;
         Ok(parsed)
     };
-    pub(crate) fn parse_metadata_obu(env: ObuEnvelope<'_>, expected_suffix: bool, mut on_action: impl FnMut(MetadataAction)) -> Result<()> => {
+    pub(crate) fn parse_metadata_obu(env: ObuEnvelope<'_>, expected_suffix: bool, mut on_action: impl FnMut(MetadataAction) -> core::result::Result<(), MetadataLimitExceeded>) -> Result<()> => {
         let mut reader = BitReader::new(env.payload, env.payload_offset());
-        let source_mlayer = env.header.embedded_layer_id;
+        let mut on_action = |act| on_action(act).map_err(|MetadataLimitExceeded| unsupported_feature_at("metadata_frame_unit_limit", env.offset, "more metadata units apply to one frame than the decoder holds", "6.16.3"));
+        let store = |layer_idc, persistence_idc, xlayer_map, maps: &[u8], unit| MetadataAction::Store {
+            persistence: MetadataPersistence::from_idc(persistence_idc), layers: metadata_layers(&env.header, layer_idc, xlayer_map, maps), unit,
+        };
         match env.header.obu_type {
             ObuType::MetadataShort => {
                 let short = parse_metadata_short(&mut reader, env.payload.len()).map_err(|e| unparsable(env.offset, "5.17.2", e))?;
                 if short.metadata_is_suffix != expected_suffix { return Err(metadata_order_error(env, expected_suffix)); }
                 finish(&mut reader, env, "5.17.2")?;
-                if short.muh_cancel_flag { on_action(MetadataAction::Cancel(short.metadata_type)); }
+                if short.muh_cancel_flag { on_action(MetadataAction::Cancel(short.metadata_type))?; }
                 else if let Some(unit) = short.unit {
-                    on_action(MetadataAction::Store { layer_idc: short.muh_layer_idc, persistence_idc: short.muh_persistence_idc, source_mlayer, xlayer_map: None, mlayer_maps: Vec::new(), unit });
+                    on_action(store(short.muh_layer_idc, short.muh_persistence_idc, None, &[], unit))?;
                 }
             }
             ObuType::MetadataGroup => {
@@ -321,9 +326,9 @@ def_fns! {
                 if group.metadata_is_suffix != expected_suffix { return Err(metadata_order_error(env, expected_suffix)); }
                 finish(&mut reader, env, "5.17.3")?;
                 for gu in group.units {
-                    if gu.muh_cancel_flag { on_action(MetadataAction::Cancel(gu.metadata_type)); }
+                    if gu.muh_cancel_flag { on_action(MetadataAction::Cancel(gu.metadata_type))?; }
                     else if let (Some(layer_idc), Some(persistence_idc), Some(unit)) = (gu.muh_layer_idc, gu.muh_persistence_idc, gu.unit) {
-                        on_action(MetadataAction::Store { layer_idc, persistence_idc, source_mlayer, xlayer_map: gu.muh_xlayer_map, mlayer_maps: gu.muh_mlayer_maps, unit });
+                        on_action(store(layer_idc, persistence_idc, gu.muh_xlayer_map, &gu.muh_mlayer_maps, unit))?;
                     }
                 }
             }
@@ -345,8 +350,7 @@ mod tests {
     use super::*;
     use splot_core::headers::metadata::{MetadataHdrCll, MetadataPayload, MetadataType};
     use splot_core::hls_state::ancillary::{
-        METADATA_LAYER_CURRENT, METADATA_LAYER_GLOBAL, METADATA_LAYER_VALUES, MetadataPersistence,
-        QmSlotRecord,
+        METADATA_LAYER_CURRENT, METADATA_LAYER_GLOBAL, METADATA_LAYER_VALUES, QmSlotRecord,
     };
     use splot_core::obu::ObuHeader;
     use splot_core::stream::{ParsedBitstream, parse_bitstream_partial};
@@ -384,11 +388,12 @@ mod tests {
         (fe, seq, core)
     }
     fn store_md(s: &mut OutputEffectState, ml: u8, idc: u8, pers: u8, map: Option<u8>, cll: u16) {
-        s.metadata.insert_layer_entry(
-            idc, pers, EmbeddedLayerId::from_bits(ml), map,
-            MetadataUnit { metadata_type: MetadataType::HdrCll, payload_size: 4, payload: MetadataPayload::HdrCll(MetadataHdrCll { max_cll: cll, max_fall: 0 }) },
-            s.tu_index,
-        );
+        let mut header = brt_env(&[], 0).header;
+        header.embedded_layer_id = EmbeddedLayerId::from_bits(ml);
+        s.apply_metadata_action(&MetadataAction::Store {
+            persistence: MetadataPersistence::from_idc(pers), layers: metadata_layers(&header, idc, None, map.as_slice()),
+            unit: MetadataUnit { metadata_type: MetadataType::HdrCll, payload_size: 4, payload: MetadataPayload::HdrCll(MetadataHdrCll { max_cll: cll, max_fall: 0 }) },
+        }).unwrap();
     }
 
     #[test]
@@ -428,7 +433,7 @@ mod tests {
             dup.prepare_frame(env, &c, &seq, true, Some(7)),
             Err(DecodeError::MalformedSource { issue }) if issue.spec_section() == Some("7.3.4") && issue.offset() == Some(ByteOffset::new(20)) && issue.frame_index() == Some(7)
         ));
-        assert_eq!(dup.metadata.len(), 1);
+        assert_eq!(dup.metadata.items().len(), 1);
         let mut missing = base;
         missing.implicit_output_frame = None;
         assert!(matches!(OutputEffectState::new().prepare_frame(env, &missing, &seq, false, Some(8)), Err(DecodeError::HeaderState { source: DecodeHeaderStateError::MissingFrameOutputClassification })));
@@ -448,22 +453,22 @@ mod tests {
         };
         let mut s = OutputEffectState::new();
         for (idc, p, v) in [(METADATA_LAYER_GLOBAL, 0, 10), (METADATA_LAYER_CURRENT, 1, 20), (METADATA_LAYER_GLOBAL, 0, 30)] { store_md(&mut s, 0, idc, p, None, v); }
-        assert_eq!(s.metadata.len(), 2);
-        s.apply_metadata_action(ExtendedLayerId::BASE, MetadataAction::Cancel(MetadataType::HdrCll));
-        assert!(s.metadata.len() == 1 && s.metadata.items()[0].persistence == MetadataPersistence::Global);
+        assert_eq!(s.metadata.items().len(), 2);
+        s.apply_metadata_action(&MetadataAction::Cancel(MetadataType::HdrCll)).unwrap();
+        assert!(s.metadata.items().len() == 1 && s.metadata.items()[0].persistence == MetadataPersistence::Global);
 
         let mut s = OutputEffectState::new();
         for (ml, p, v) in [(0, 1, 10), (0, 1, 20), (0, 3, 30), (1, 3, 50)] { store_md(&mut s, ml, METADATA_LAYER_CURRENT, p, None, v); }
-        assert_eq!(s.metadata.len(), 2);
-        s.apply_metadata_action(ExtendedLayerId::BASE, MetadataAction::Cancel(MetadataType::HdrCll));
-        assert!(s.metadata.is_empty());
+        assert_eq!(s.metadata.items().len(), 2);
+        s.apply_metadata_action(&MetadataAction::Cancel(MetadataType::HdrCll)).unwrap();
+        assert!(s.metadata.items().is_empty());
 
         let mut s = OutputEffectState::new();
         for (ml, idc, p, map, v) in [
             (0, METADATA_LAYER_GLOBAL, 0, None, 10), (0, METADATA_LAYER_CURRENT, 1, None, 20),
             (1, METADATA_LAYER_CURRENT, 2, None, 30), (0, METADATA_LAYER_VALUES, 1, Some(0b01), 40), (1, METADATA_LAYER_VALUES, 2, Some(0b10), 50),
         ] { store_md(&mut s, ml, idc, p, map, v); }
-        assert_eq!(clls(&s.finish_frame(EmbeddedLayerId::BASE).metadata), [10, 20, 40]);
+        assert_eq!(clls(&s.finish_frame(EmbeddedLayerId::BASE).metadata), [10, 40]);
         assert_eq!(clls(&s.finish_frame(EmbeddedLayerId::from_bits(1)).metadata), [10, 30, 50]);
         assert_eq!(clls(&s.finish_frame(EmbeddedLayerId::from_bits(1)).metadata), [10]);
 
@@ -473,7 +478,52 @@ mod tests {
         s.begin_temporal_unit();
         store_md(&mut s, 0, METADATA_LAYER_CURRENT, 1, None, 20);
         s.prepare_frame(env, &core, &seq, true, None).unwrap();
-        assert_eq!(s.metadata.len(), 1);
+        assert_eq!(s.metadata.items().len(), 1);
+    }
+
+    #[test]
+    fn metadata_storage_is_bounded() {
+        let observe = |units: Vec<Vec<u8>>| {
+            let count = units.len() - 1;
+            let mut payload = vec![0, 0x80 | (count & 0x7f) as u8, (count >> 7) as u8];
+            payload.extend(units.concat());
+            payload.push(0x80);
+            let header = ObuHeader { obu_type: ObuType::MetadataGroup, ..brt_env(&[], 0).header };
+            let mut s = OutputEffectState::new();
+            let result = s.observe_metadata(ObuEnvelope { payload: &payload, header, ..brt_env(&[], 9) }, false);
+            (result, s.metadata.items().len(), s.finish_frame(EmbeddedLayerId::BASE).metadata.len())
+        };
+        let icc = MetadataType::IccProfile.value() as u8;
+        let unit = |ty: u8, layer_idc: u8, persistence: u8| vec![ty, 3 << 1, 0, layer_idc << 5 | persistence << 2, 0];
+        let masked = |mask: u8| vec![icc, 4 << 1, 0, METADATA_LAYER_VALUES << 5 | 1 << 2, 0, mask];
+        for (units, stored, shown) in [
+            ((11..=127).map(|ty| unit(ty, METADATA_LAYER_GLOBAL, 1)).collect(), 0, 0),
+            ((4..=7).map(|persistence| unit(icc, METADATA_LAYER_GLOBAL, persistence)).collect(), 0, 0),
+            ((4..=7).map(|layer_idc| unit(icc, layer_idc, 2)).collect(), 0, 0),
+            ((1..=u8::MAX).rev().map(masked).collect(), 8, 1),
+            (vec![unit(icc, METADATA_LAYER_GLOBAL, 2); 1024], 1024, 1024),
+        ] {
+            let (result, kept, applied) = observe(units);
+            assert!(result.is_ok() && (kept, applied) == (stored, shown), "{result:?} {kept} {applied}");
+        }
+        assert!(matches!(
+            observe(vec![unit(icc, METADATA_LAYER_GLOBAL, 2); 1025]),
+            (Err(DecodeError::UnsupportedFeature { unsupported }), 1024, _)
+                if unsupported.reason() == "metadata_frame_unit_limit" && unsupported.byte_offset() == Some(ByteOffset::new(9))
+        ));
+
+        let mut s = OutputEffectState::new();
+        store_md(&mut s, 7, METADATA_LAYER_CURRENT, 2, None, 10);
+        s.begin_temporal_unit();
+        assert!(s.metadata.items().is_empty());
+        let mut global = MetadataScopeStore::default();
+        for id in 1..=2000u32 {
+            let header = ObuHeader { extended_layer_id: splot_core::types::GLOBAL_XLAYER_ID, ..brt_env(&[], 0).header };
+            let layers = metadata_layers(&header, METADATA_LAYER_VALUES, Some(id), &[id as u8 | 1; 11]);
+            let unit = MetadataUnit { metadata_type: MetadataType::HdrCll, payload_size: 4, payload: MetadataPayload::HdrCll(MetadataHdrCll { max_cll: 1, max_fall: 0 }) };
+            global.apply(&MetadataAction::Store { persistence: MetadataPersistence::Basic, layers, unit }, None, 0).unwrap();
+        }
+        assert!(global.items().len() <= 11 * 8);
     }
 
     fn parse_seq_from(bytes: &[u8]) -> (Vec<splot_core::annexb::ObuEnvelope<'_>>, splot_core::headers::sequence::SequenceHeader) {

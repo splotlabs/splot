@@ -895,7 +895,7 @@ inter_fns! {
             && core.show_existing_frame == Some(true) && core.frame_to_show_map_idx.is_some()
             && core.order_hint.is_some() && core.refresh_frame_flags == Some(0)
             && core.immediate_output_frame == Some(true) && core.implicit_output_frame == Some(false)
-            && core.sef_film_grain.is_some() && core.sef_trailing_bits == Some(SefTrailingBits::Valid);
+            && core.film_grain.is_some() && core.sef_trailing_bits == Some(SefTrailingBits::Valid);
         if !complete { return Err(DecodeHeaderStateError::IncompleteShowExistingFrame.into()); }
         Ok(())
     };
@@ -1046,7 +1046,7 @@ inter_fns! {
         if core.obu_type == ObuType::BridgeFrame { return validate_bridge_frame_core(core); }
         if bru_inactive_frame(core) {
             if core.status != FrameHeaderParseStatus::InterHeaderComplete || core.order_hint.is_none()
-                || core.quantization_params.is_none() || core.bridge_film_grain.is_none()
+                || core.quantization_params.is_none() || core.film_grain.is_none()
                 || core.frame_size.is_none_or(|s| s.width == 0 || s.height == 0) || bru_ref_slot(core).is_none()
             {
                 return Err(DecodeHeaderStateError::IncompleteInterFrame.into());
@@ -1120,7 +1120,7 @@ inter_fns! {
         if core.order_hint.is_none() { return Err(DecodeHeaderStateError::MissingDisplayOrderHint.into()); }
         let s = core.frame_size.ok_or(DecodeHeaderStateError::MissingFrameSize)?;
         if s.width == 0 || s.height == 0 { return Err(DecodeHeaderStateError::ZeroFrameSize.into()); }
-        if core.tile_info.is_none() || core.quantization_params.is_none() || core.bridge_film_grain.is_none() {
+        if core.tile_info.is_none() || core.quantization_params.is_none() || core.film_grain.is_none() {
             return Err(DecodeHeaderStateError::IncompleteInterFrameTools.into());
         }
         let inter = core.inter.as_ref().ok_or(DecodeHeaderStateError::MissingInterControlRegion)?;

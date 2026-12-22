@@ -15,7 +15,7 @@ use crate::write::frame_quant::{
 };
 use crate::write::frame_restoration::{write_ccso_params, write_lr_params};
 use crate::write::frame_segmentation::write_segmentation_params;
-use crate::write::frame_tail::write_intra_tail;
+use crate::write::frame_tail::{write_film_grain_config, write_intra_tail};
 use crate::write::frame_tiling::write_tile_info;
 use crate::write::guard::{WriteError, WriteResult, ensure_fh as ensure, err_fh};
 use splot_core::headers::frame::info::all_frames_mask;
@@ -125,6 +125,7 @@ pub fn write_frame_header_core(
         let lr = require(core.lr_params.as_ref(), "lr_params")?;
         let ccso = require(core.ccso_params.as_ref(), "ccso_params")?;
         let tail = require(core.intra_tail.as_ref(), "intra_tail")?;
+        let film_grain = require(core.film_grain, "film_grain")?;
         let film_grain_params_present =
             require(seq.film_grain_params_present, "film_grain_params_present")?;
         for (ok, what) in [
@@ -133,7 +134,6 @@ pub fn write_frame_header_core(
                 "frame_to_show_map_idx",
             ),
             (core.inter.is_none(), "inter"),
-            (core.sef_film_grain.is_none(), "sef_film_grain"),
             (core.sef_trailing_bits.is_none(), "sef_trailing_bits"),
             (
                 !single_picture || immediate_output_frame,
@@ -326,11 +326,11 @@ pub fn write_frame_header_core(
             LrGeometry::new(seq.frame_sb_size(true), seq.general.chroma_format_idc),
         )?;
         write_ccso_params(w, ccso, coded_lossless, seq)?;
-        write_intra_tail(
+        write_intra_tail(w, tail, coded_lossless)?;
+        write_film_grain_config(
             w,
-            tail,
+            &film_grain,
             &FrameTailInput {
-                coded_lossless,
                 film_grain_params_present,
                 single_picture_header_flag: single_picture,
                 immediate_output_frame,

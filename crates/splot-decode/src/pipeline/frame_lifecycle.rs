@@ -11,7 +11,7 @@ use splot_core::headers::film_grain::{
     FilmGrainModel, FilmGrainSlotUpdate, MAX_FILM_GRAIN, parse_film_grain_updates,
 };
 use splot_core::headers::frame::{
-    FilmGrainConfig, FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus, FrameType,
+    FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus, FrameType,
     ReferenceHeaderState, parse_frame_header_core,
 };
 use splot_core::headers::sequence::{
@@ -56,7 +56,7 @@ pub_structs! {
     }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub(crate) struct PipelineFrameRate { pub(crate) numerator: u32, pub(crate) denominator: u32 }
-    struct FilmGrainSlot { model: Arc<FilmGrainModel>, embedded_layer_id: EmbeddedLayerId, temporal_layer_id: TemporalLayerId }
+    struct FilmGrainSlot { model: Arc<FilmGrainModel>, chroma_idc: u32, embedded_layer_id: EmbeddedLayerId, temporal_layer_id: TemporalLayerId }
     #[derive(Default)]
     pub(super) struct FilmGrainSlots {
         updates: Vec<FilmGrainSlotUpdate>, retired: Vec<Arc<FilmGrainModel>>,
@@ -139,15 +139,14 @@ impl FilmGrainSlots {
         pub(super) fn update_from_obu(&mut self, env: ObuEnvelope<'_>, seq: &SequenceHeader) -> Result<()> => {
             super::output_effects::OutputEffectState::check_layer_bounds(env, seq, "film grain OBU", true)?;
             let mut reader = BitReader::new(env.payload, env.payload_offset());
-            let updates = parse_film_grain_updates(&mut reader, &mut self.updates).map_err(|e| unparsable(env.offset, "5.14", e))?;
+            let (chroma_idc, updates) = parse_film_grain_updates(&mut reader, &mut self.updates).map_err(|e| unparsable(env.offset, "5.14", e))?;
             for upd in updates {
                 let slot = self.models[usize::from(upd.slot)].get_or_insert_with(|| FilmGrainSlot {
-                    model: self.retired.pop().unwrap_or_default(),
+                    model: self.retired.pop().unwrap_or_default(), chroma_idc,
                     embedded_layer_id: env.header.embedded_layer_id,
                     temporal_layer_id: env.header.temporal_layer_id,
                 });
-                slot.embedded_layer_id = env.header.embedded_layer_id;
-                slot.temporal_layer_id = env.header.temporal_layer_id;
+                (slot.chroma_idc, slot.embedded_layer_id, slot.temporal_layer_id) = (chroma_idc, env.header.embedded_layer_id, env.header.temporal_layer_id);
                 if *slot.model == upd.model { continue; }
                 if Arc::strong_count(&slot.model) > 1 && let Some(sp) = self.retired.iter_mut().find(|m| Arc::strong_count(m) == 1) {
                     core::mem::swap(sp, &mut slot.model);
@@ -158,16 +157,19 @@ impl FilmGrainSlots {
             Ok(())
         };
         pub(super) fn active_for_core(&self, env: ObuEnvelope<'_>, core: &FrameHeaderCore, seq: &SequenceHeader, off: ByteOffset) -> Result<Option<ActiveFilmGrain>> => {
-            let Some(cfg) = film_grain_config_for_core(core).filter(|c| c.apply_grain) else { return Ok(None) };
+            let Some(cfg) = core.film_grain.filter(|c| c.apply_grain) else { return Ok(None) };
             let (Some(fgm_id), Some(grain_seed)) = (cfg.fgm_id, cfg.grain_seed) else { return Err(invariant("a parsed film_grain_config() with apply_grain lacks fgm_id or grain_seed")); };
             let slot = self.models.get(usize::from(fgm_id)).and_then(Option::as_ref)
                 .ok_or_else(|| nonconforming("film_grain_model_unavailable", off, "apply_grain references an fgm_id whose model slot is unavailable", "6.17.10.1"))?;
+            let reject = |msg| Err(DecodeError::MalformedSource { issue: DecodeSourceIssue::frame_header_conformance(off, None, "6.17.10.1", msg) });
             if !seq.general.mlayer_dependency_map.depends_on(env.header.embedded_layer_id, slot.embedded_layer_id)
                 || !seq.general.tlayer_dependency_map.depends_on(env.header.embedded_layer_id, env.header.temporal_layer_id, slot.temporal_layer_id)
             {
-                return Err(DecodeError::MalformedSource {
-                    issue: DecodeSourceIssue::frame_header_conformance(off, None, "6.17.10.1", format!("film grain model fgm_id {fgm_id} violates active layer dependency maps")),
-                });
+                return reject(format!("film grain model fgm_id {fgm_id} violates active layer dependency maps"));
+            }
+            let chroma = u32::from(seq.general.chroma_format_idc.get());
+            if slot.chroma_idc != chroma {
+                return reject(format!("film grain model fgm_id {fgm_id} has fgm_chroma_idc {}, but chroma_format_idc is {chroma}", slot.chroma_idc));
             }
             Ok(Some(ActiveFilmGrain { model: slot.model.clone(), grain_seed }))
         };
@@ -210,9 +212,6 @@ def_fns! {
         };
     fn mismatched_slot_storage() -> DecodeError =>
         nonconforming("reference_bit_depth_mismatch", None, "a reference frame has another bit depth than the active sequence header", "7.3.6");
-    fn film_grain_config_for_core(core: &FrameHeaderCore) -> Option<FilmGrainConfig> => core.intra_tail.as_ref().map(|t| t.film_grain)
-        .or(core.sef_film_grain).or_else(|| core.inter.as_ref().and_then(|i| i.tip_film_grain))
-        .or(core.bridge_film_grain).or_else(|| core.inter_tail.as_ref().map(|t| t.film_grain));
     pub(crate) fn parse_sequence(env: ObuEnvelope<'_>) -> Result<SequenceHeader> => parse_sequence_reusing(env, None);
     pub(super) fn parse_sequence_reusing(env: ObuEnvelope<'_>, prev: Option<&SequenceHeader>) -> Result<SequenceHeader> => {
         let mut reader = BitReader::new(env.payload, env.payload_offset());
@@ -462,6 +461,14 @@ mod film_grain_layer_tests {
         drop(third);
         slots.update_from_obu(obu, &seq).unwrap();
         assert_eq!(Arc::as_ptr(&snap(&slots).model), addr);
+
+        let mut other = seq.clone();
+        other.general.chroma_format_idc = splot_core::headers::sequence::ChromaFormatIdc::Yuv444;
+        assert!(matches!(
+            slots.active_for_core(obu, &core, &other, obu.offset),
+            Err(DecodeError::MalformedSource { issue })
+                if issue.kind() == DecodeSourceIssueKind::FrameHeaderConformanceError && issue.spec_section() == Some("6.17.10.1") && issue.message().contains("fgm_chroma_idc 0")
+        ));
 
         let sparse_obu_bytes: &[u8] = include_bytes!("../../../../tests/conformance/vectors/valid/syn-tlayer4-sparse-dependencies.obu");
         let sparse_obu = parse_annex_b_obus(sparse_obu_bytes).unwrap().into_iter().find(|o| o.header.obu_type == ObuType::SequenceHeader).unwrap();

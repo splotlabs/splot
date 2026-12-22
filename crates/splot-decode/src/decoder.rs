@@ -250,7 +250,7 @@ impl Picture {
         "Content interpretation in effect for this picture (AV2 § 5.15)." #[must_use] const fn content_interpretation(&self) -> Option<&ContentInterpretation> => self.meta.content_interpretation.as_ref();
         "Borrows the decoded frame without a copy." #[must_use] fn decoded_frame(&self) -> Option<PictureFrame<'_>> => self.samples.as_ref().map(PipelineDecodedFrame::as_picture_frame);
         "Applicable global and local atlas associations in source order." #[must_use] fn atlas_associations(&self) -> &[crate::AtlasAssociation] => &self.meta.atlas;
-        "Metadata units attached to this picture (AV2 § 5.17)." #[must_use] fn metadata(&self) -> &[MetadataUnit] => self.meta.metadata.as_deref().unwrap_or_default();
+        "Metadata units that apply to this picture, in source order (AV2 § 6.16.3). A persistent unit replaces the older one of its type. Units with a reserved type, persistence or layer mode are absent." #[must_use] fn metadata(&self) -> &[MetadataUnit] => self.meta.metadata.as_deref().unwrap_or_default();
         "The visible samples of `plane`, or `None` for a chroma plane of a monochrome picture."
         #[must_use] fn plane(&self, plane: PlaneId) -> Option<PictureSamples<'_>> => Some(match self.samples.as_ref()? {
             PipelineDecodedFrame::Eight(fr) => PictureSamples::Eight(fr.plane(plane)?.as_plane_ref()),
