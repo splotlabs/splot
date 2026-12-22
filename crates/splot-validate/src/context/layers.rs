@@ -443,7 +443,6 @@ impl ValidatorContext {
         use OpsViolation as V;
         validate_ops_semantics(
             ops,
-            true,
             |id| self.ops.get(ops.xlayer_id, id).map(|r| r.1),
             |v| {
                 match_err! { v => rep, obu.offset;
