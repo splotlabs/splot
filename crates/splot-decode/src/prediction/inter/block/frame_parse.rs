@@ -19,6 +19,16 @@ pub(in crate::prediction::inter) struct PausedTile {
     symbols: splot_core::symbol::SymbolDecoderState,
 }
 
+/// The parser of a running tile. It moves to the heap only when the tile first pauses.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "most tiles never pause and need no allocation"
+)]
+enum RunningParser {
+    Fresh(tile::TileParser),
+    Resumed(Box<tile::TileParser>),
+}
+
 #[expect(clippy::large_enum_variant, reason = "callers take it apart at once")]
 pub(in crate::prediction::inter) enum TileParseStep {
     Paused(PausedTile),
@@ -97,7 +107,7 @@ impl InterFrameParser {
                 paused.resume(tile, tile_bytes)?
             } else {
                 let (cdef, gdf, ccso) = self.setup.filter_states.take().ok_or_else(tile::invalid_inter_tile_scheduling_state)?;
-                (Box::new(tile::TileParser::scheduled(tile, context, cdef, gdf, ccso, parse_progress.take_parse_state(), parse_progress, (0, 1))?), tile::tile_symbols(tile, tile_bytes)?)
+                (RunningParser::Fresh(tile::TileParser::scheduled(tile, context, cdef, gdf, ccso, parse_progress.take_parse_state(), parse_progress, (0, 1))?), tile::tile_symbols(tile, tile_bytes)?)
             };
             match step_scheduled_parser(parser, symbols, tile, context, parse_progress, chunk_units, continue_parsing)? {
                 TileParseStep::Paused(p) => { self.parser = Some(p); Ok(false) }
@@ -146,9 +156,9 @@ impl InterFrameParser {
 
 impl PausedTile {
     inter_fns! {
-        fn resume['p](self, tile: &DecodeTileWorkUnit, tile_bytes: &'p [u8]) -> Result<(Box<tile::TileParser>, SymbolDecoder<'p>)> => {
+        fn resume['p](self, tile: &DecodeTileWorkUnit, tile_bytes: &'p [u8]) -> Result<(RunningParser, SymbolDecoder<'p>)> => {
             let symbols = self.symbols.into_decoder(tile_bytes).map_err(|e| map_inter_partition_traversal_error(e.into(), tile.tile_byte_span().start))?;
-            Ok((self.parser, symbols))
+            Ok((RunningParser::Resumed(self.parser), symbols))
         };
     }
 }
@@ -163,7 +173,7 @@ impl OpenTile {
         ) -> Result<TileParseStep> => {
             let context = &self.params.parse_context(sequence, core, previous_segment_ids);
             let (parser, symbols) = match self.start {
-                TileStart::Fresh((cdef, gdf, ccso), parse) => (Box::new(tile::TileParser::scheduled(tile, context, cdef, gdf, ccso, parse, parse_progress, position)?), tile::tile_symbols(tile, tile_bytes)?),
+                TileStart::Fresh((cdef, gdf, ccso), parse) => (RunningParser::Fresh(tile::TileParser::scheduled(tile, context, cdef, gdf, ccso, parse, parse_progress, position)?), tile::tile_symbols(tile, tile_bytes)?),
                 TileStart::Resume(paused) => paused.resume(tile, tile_bytes)?,
             };
             step_scheduled_parser(parser, symbols, tile, context, parse_progress, chunk_units, continue_parsing)
@@ -218,16 +228,19 @@ impl InterFrameParse {
 
 inter_fns! {
     fn step_scheduled_parser(
-        mut parser: Box<tile::TileParser>, mut symbols: SymbolDecoder<'_>, tile: &mut DecodeTileWorkUnit,
+        mut running: RunningParser, mut symbols: SymbolDecoder<'_>, tile: &mut DecodeTileWorkUnit,
         context: &tile::TileParseContext<'_>, parse_progress: &tile::ParseProgress,
         chunk_units: core::num::NonZeroUsize, mut continue_parsing: impl FnMut() -> bool,
     ) -> Result<TileParseStep> => loop {
+        let parser = match &mut running { RunningParser::Fresh(p) => p, RunningParser::Resumed(p) => &mut **p };
         for _ in 0..chunk_units.get() {
             if parser.parse_scheduled_unit(&mut symbols, tile, context, parse_progress)? {
+                let parser = match running { RunningParser::Fresh(p) => p, RunningParser::Resumed(p) => *p };
                 return parser.finish_scheduled(parse_progress).map(TileParseStep::Finished);
             }
         }
         if !parser.is_exhausted() && !continue_parsing() {
+            let parser = match running { RunningParser::Fresh(p) => Box::new(p), RunningParser::Resumed(p) => p };
             return Ok(TileParseStep::Paused(PausedTile { parser, symbols: symbols.into_state() }));
         }
     };
