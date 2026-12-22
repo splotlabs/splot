@@ -48,6 +48,7 @@ impl Scope {
                     | Metric::Capacity
                     | Metric::SatdLimit
                     | Metric::Unsupported
+                    | Metric::CodingFailure
                     | Metric::ResidualExit
                     | Metric::SplitTrial
             ),
@@ -96,6 +97,7 @@ pub(crate) enum Metric {
     Capacity,
     SatdLimit,
     Unsupported,
+    CodingFailure,
     ResidualExit,
     SplitTrial,
     PaletteAllowed,
@@ -176,7 +178,10 @@ impl Counts {
         if n(Stage::Generated) < n(Stage::Shortlisted) + removed
             || n(Stage::Shortlisted) + self.get(Metric::SplitTrial)
                 != n(Stage::Tried) + self.get(Metric::ResidualExit)
-            || n(Stage::Tried) != n(Stage::Scored) + self.get(Metric::Unsupported)
+            || n(Stage::Tried)
+                != n(Stage::Scored)
+                    + self.get(Metric::Unsupported)
+                    + self.get(Metric::CodingFailure)
             || n(Stage::Selected) != self.get(Metric::Blocks)
         {
             return Err(io::Error::other("The staged search counts do not agree."));
@@ -252,6 +257,28 @@ impl Worker {
             }
         {
             self.local.borrow_mut().choices[stage as usize][index] += 1;
+        }
+    }
+
+    pub(crate) fn split_trial(
+        &self,
+        choice: LeafChoice,
+        result: &crate::tile_writer::Result<crate::rd::RdCost>,
+    ) {
+        use crate::encoder_syntax::EncoderSyntaxError;
+        use crate::tile_writer::TileWriterError;
+
+        self.add(Metric::SplitTrial, 1);
+        self.choice(Stage::Tried, choice);
+        match result {
+            Ok(_) => self.choice(Stage::Scored, choice),
+            Err(
+                TileWriterError::Unsupported(_)
+                | TileWriterError::Syntax(EncoderSyntaxError::Unsupported(_)),
+            ) => {
+                self.add(Metric::Unsupported, 1);
+            }
+            Err(_) => self.add(Metric::CodingFailure, 1),
         }
     }
 

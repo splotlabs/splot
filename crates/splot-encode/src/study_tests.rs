@@ -180,6 +180,65 @@ fn extended_partitions_charge_cached_evaluations_separately_from_fresh_trials() 
 }
 
 #[test]
+fn chroma_only_searches_count_as_fresh_leaves_without_motion() {
+    let mut cfg = config();
+    cfg.preset_overrides = [
+        ("fast_md", "0"),
+        ("sdp", "true"),
+        ("cctx", "false"),
+        ("sdp_chroma_search", "1"),
+    ]
+    .map(|(key, value)| (key.into(), value.into()))
+    .into();
+    let (packets, study, trace) = run(&cfg, Some(Scope::Observe), 1, true);
+    let trace = trace.unwrap();
+    let study = study.unwrap();
+    check_attempts(&study, &trace, &packets);
+    assert!(
+        trace
+            .events
+            .iter()
+            .any(|e| matches!(e, DecisionEvent::Committed(n)
+        if n.block.tree == crate::trace::BlockEvidenceTree::Chroma
+            && matches!(n.data, CommittedData::Block(_))))
+    );
+    let counts = &study.attempts[0].work.as_deref().unwrap().1;
+    let selected = counts.choices[Stage::Selected as usize].iter().sum::<u64>();
+    assert_eq!(counts.get(Metric::Blocks), selected);
+    assert_eq!(counts.get(Metric::MotionEligible), 0);
+}
+
+#[test]
+fn rejected_split_trials_distinguish_unsupported_choices_from_coding_errors() {
+    use crate::encoder_syntax::EncoderSyntaxError;
+    use crate::tile_writer::TileWriterError;
+
+    let (_, study, _) = run(&config(), Some(Scope::Candidate), 1, false);
+    let (setup, _) = *study.unwrap().attempts.remove(0).work.unwrap();
+    let frame = Arc::new(FrameWork {
+        scope: Scope::Candidate,
+        setup,
+        counts: Mutex::default(),
+    });
+    let worker = Worker::new(Some(frame.clone()));
+    for result in [
+        Ok(crate::rd::RdCost::default()),
+        Err(TileWriterError::Unsupported("tool")),
+        Err(EncoderSyntaxError::Unsupported("syntax").into()),
+        Err(TileWriterError::LevelOutOfRange(1 << 24)),
+    ] {
+        worker.split_trial(LeafChoice::DC, &result);
+    }
+    drop(worker);
+    let counts = frame.counts.lock().unwrap();
+    counts.staged(&mut Vec::new()).unwrap();
+    assert_eq!(counts.get(Metric::SplitTrial), 4);
+    assert_eq!(counts.get(Metric::Unsupported), 2);
+    assert_eq!(counts.get(Metric::CodingFailure), 1);
+    assert_eq!(counts.choices[Stage::Scored as usize][0], 1);
+}
+
+#[test]
 fn screen_searches_require_permission_and_discarded_leaves_do_not_count_as_written() {
     let mut cfg = config();
     for palette in [false, true] {

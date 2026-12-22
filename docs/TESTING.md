@@ -175,10 +175,9 @@ Match sources by generation and display index. A nonnegative `show_slot` identif
 Match attempts by generation, coding index and retry. A retry or TIP output replaces the normal tree.
 Charge each attempt, including hidden frames. Count only `Committed` as output blocks.
 
-The run fractions use fresh leaf searches plus cache hits, including searches in discarded partitions.
+The run fractions use all fresh leaf searches and cache hits, including chroma-only leaves and discarded partitions.
 They measure entry to staged inter, multiple choices, permitted palette, motion and fresh search.
-A multiple-choice list does not prove that a legal alternative exists.
-Use `CapacityBlocks` to identify lists that reached capacity with proposals left.
+Use `CapacityBlocks` to find full lists with proposals left. Check the legality of each alternative separately.
 Compare actual palette, copy and motion searches separately from eligibility.
 The setup time covers motion search construction and the block vector index.
 
@@ -187,10 +186,11 @@ For staged search (`fast_md = 1`), `Generated` counts proposals before class ran
 `Preselection` counts proposals removed by class ranking or an exact early match.
 `Shortlisted` counts retained choices. `Tried` counts only fresh RD trials, including extra transform splits.
 `Reused` counts successful cached evaluations. `ReuseUnsupported` counts rejected cached choices before a fresh search.
-`Scored` excludes unsupported attempts. An untried choice has no measured loss.
+`Scored` excludes unsupported trials and other split errors (`CodingFailure`). Untried choices have no measured loss.
 `Selected` counts search winners before partition selection. `Written` counts in-frame syntax before replacement.
 Other paths use different trial stages. Do not combine their counts with staged results.
-Absent event counters mean zero within a selected group. Unselected groups have no measurement.
+Missing search counters mean zero only within the selected group. Other search groups have no measurement.
+In `screen` and `motion` reports, `Written`, `Committed` and `Replaced` include every choice category.
 
 ## Isolated SIMD kernels
 

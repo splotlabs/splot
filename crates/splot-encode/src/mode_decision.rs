@@ -2215,6 +2215,8 @@ impl TrialCoder<'_, '_> {
         let leaf = self.syntax.leaf(node)?;
         let start = self.save(node, None)?;
         if leaf.is_chroma_part() {
+            #[cfg(feature = "search-observer")]
+            self.coder.work.block(self.syntax, &leaf, false, false);
             let choice = self.chroma_choice(&leaf, &start)?;
             return Ok((self.code_leaf(node, choice)?, choice));
         }

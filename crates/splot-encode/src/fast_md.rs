@@ -1896,19 +1896,10 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
                 self.restore(&saved)?;
                 let prev_cand = self.coder.candidate;
                 self.coder.candidate = true;
-                #[cfg(feature = "search-observer")]
-                {
-                    self.coder.work.add(Metric::SplitTrial, 1);
-                    self.coder.work.choice(Stage::Tried, split_cand);
-                }
                 let res = self.code_leaf(node, split_cand);
-                #[cfg(feature = "search-observer")]
-                if res.is_ok() {
-                    self.coder.work.choice(Stage::Scored, split_cand);
-                } else {
-                    self.coder.work.add(Metric::Unsupported, 1);
-                }
                 self.coder.candidate = prev_cand;
+                #[cfg(feature = "search-observer")]
+                self.coder.work.split_trial(split_cand, &res);
                 if let Ok(rd) = res
                     && rd.cost(self.lambda) < best_rd.cost(self.lambda)
                 {
