@@ -57,7 +57,6 @@ use crate::{MLayerSet, XLayerSet};
 mod ancillary;
 mod frames;
 mod history;
-pub(crate) mod layer_metadata;
 mod layers;
 mod reference_state;
 mod sequence;

@@ -606,7 +606,7 @@ impl HlsAvailabilityStore {
 }
 
 /// A parser that has the sequence headers of the options.
-pub(super) fn external_parser(opt: &Opt) -> Parser {
+fn external_parser(opt: &Opt) -> Parser {
     let mut parser = Parser::new();
     if let ExternalHlsMode::Objects(objs) = &opt.external_hls {
         for (&(x, _), h) in &objs.sequences {
