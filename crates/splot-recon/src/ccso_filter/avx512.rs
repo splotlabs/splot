@@ -52,7 +52,6 @@ fn clamp_luma_row_off(
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-#[expect(clippy::too_many_arguments)]
 pub(crate) fn ccso_unit_u16_v4(
     dst: &mut [u16],
     dst_geom: (usize, usize, usize),

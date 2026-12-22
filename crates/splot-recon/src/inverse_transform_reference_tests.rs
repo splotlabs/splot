@@ -7,7 +7,10 @@ use crate::{
 };
 const MAX_DIM: usize = 32;
 
-#[expect(clippy::many_single_char_names)]
+#[expect(
+    clippy::many_single_char_names,
+    reason = "the variables of AV2 § 7.15.2.2"
+)]
 #[must_use]
 pub(crate) fn inverse_walsh_hadamard(src: [i32; 4], shift: u8) -> [i32; 4] {
     let shift = u32::from(shift).min(i32::BITS - 1);

@@ -158,7 +158,7 @@ impl CdefState {
             if frontier.is_chroma_part() || matches!(self.value(frontier.r / CDEF_UNIT_MI, frontier.c / CDEF_UNIT_MI), Ok(Some(_))) { return Ok(()); }
             self.read_unit(work_unit, symbols, core, frontier, (n4w, n4h), skip_txfm, tile_offset)
         };
-        #[expect(clippy::too_many_arguments)] #[inline(never)]
+        #[inline(never)]
         fn read_unit(&mut self, work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>, core: &FrameHeaderCore, frontier: &DecodeBlockFrontier, (n4w, n4h): (usize, usize), skip_txfm: bool, tile_offset: ByteOffset) -> Result<()> => {
             let Some(cdef) = core.cdef_params.as_ref() else { return Err(selectable_state_error()); };
             if !cdef.cdef_frame_enable || (skip_txfm && cdef.cdef_on_skip_txfm_frame_enable == Some(false)) { return Ok(()); }

@@ -321,7 +321,7 @@ macro_rules! with_bawp_kernel {
 impl<T: ReconSample> CurrentFrameWorkspace<T> {
     crate::pub_getters! {
         "Blends intra prediction over in-storage inter prediction with the § 7.13.3.29 smooth mask."
-        #[allow(clippy::too_many_arguments)] fn blend_smooth_interintra_rect_with(&mut self, be: SimdBackend, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize, mode: InterIntraMode, intra: &[T]) -> Result<()> => {
+        fn blend_smooth_interintra_rect_with(&mut self, be: SimdBackend, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize, mode: InterIntraMode, intra: &[T]) -> Result<()> => {
             let kernels = self.kernels();
             let (rc, target) = self.interintra_target_rect(pl, x, y, sz, intra.len())?;
             let wts = II_SCALED_WEIGHTS.get(usize::from(6u8.saturating_sub(sz.log2_width().max(sz.log2_height())))).ok_or(ovf("interintra mask block size"))?;
@@ -329,7 +329,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
             target.blend_interintra_block((be, kernels), rc, sz.width(), intra, (&base[..], 0, col.then_some(&wts[..])), wts.iter().map(move |&wt| (&base[..], if col { wt } else { 0 })))
         };
         "Blends intra prediction over in-storage inter prediction with the § 7.13.3.27 wedge mask."
-        #[allow(clippy::too_many_arguments)] fn blend_wedge_interintra_rect_with(&mut self, be: SimdBackend, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize, lw: usize, lh: usize, idx: usize, sx: u32, sy: u32, intra: &[T]) -> Result<()> => {
+        fn blend_wedge_interintra_rect_with(&mut self, be: SimdBackend, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize, lw: usize, lh: usize, idx: usize, sx: u32, sy: u32, intra: &[T]) -> Result<()> => {
             let kernels = self.kernels();
             let (rc, target) = self.interintra_target_rect(pl, x, y, sz, intra.len())?;
             let (wid, hgt) = (sz.width(), sz.height());
@@ -612,7 +612,6 @@ fearless_simd::kernel!(
 #[cfg(target_arch = "x86_64")]
 fearless_simd::kernel!(
     #[inline]
-    #[allow(clippy::too_many_arguments)]
     fn bawp_u16_avx2(
         tok: Avx2,
         rows: &mut [u16],

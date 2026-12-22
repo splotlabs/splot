@@ -99,7 +99,6 @@ impl RowPairs<Avx2> for InLane {
         )
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn rows(
         self,
@@ -260,13 +259,11 @@ const COMB_BIAS: i32 = 65536 - COMB_OFFSET as i32;
 type Centers<S> = (u16x16<S>, u16x16<S>);
 type Sums = [[i32x8<Avx2>; 2]; 3];
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn samples<S: Simd>(simd: S, row: &[u16; 28], col: usize) -> u16x16<S> {
     u16x16::from_slice(simd, &row[col..col + 16])
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn tap_diffs<S: Simd, const TAP: usize, const ROW: usize>(
     simd: S,
@@ -291,7 +288,6 @@ fn tap_diffs<S: Simd, const TAP: usize, const ROW: usize>(
     )
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn clipped_sum<S: Simd>(
     simd: S,
@@ -312,14 +308,12 @@ fn clipped_sum<S: Simd>(
 
 /// Exchange the selected lanes. Three-input blends cost several times a logic operation
 /// on current cores, so the pair shares one masked difference.
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn swap<S: Simd>(a: u16x16<S>, b: u16x16<S>, select: u16x16<S>) -> (u16x16<S>, u16x16<S>) {
     let exchanged = (a ^ b) & select;
     (a ^ exchanged, b ^ exchanged)
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn linear_comb<S: Simd, const TAP: usize, const ROW: usize>(
     simd: S,
@@ -344,7 +338,6 @@ const T_ALL: u8 = 1;
 const T_MIXED: u8 = 2;
 
 type Masks<S> = [u16x16<S>; 2];
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn paired_combs<S: Simd, const K: usize, const T: usize, const ROW: usize, const SWAP: u8>(
     simd: S,
@@ -371,7 +364,6 @@ fn paired_combs<S: Simd, const K: usize, const T: usize, const ROW: usize, const
     ]
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn cycle_combs<
     S: Simd,
@@ -462,7 +454,6 @@ const fn tap_group(k: usize) -> usize {
     }
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn error_index(simd: Avx2, sums: Sums, params: &GdfSymParams) -> [u16; 16] {
     let scale = params.scale;
@@ -580,7 +571,6 @@ fn row_index<const ROW: usize, const TIER: u8, const TRANSPOSE: u8>(
     })
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn slot_rows_with(
     simd: Avx2,

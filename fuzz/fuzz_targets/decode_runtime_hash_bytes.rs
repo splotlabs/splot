@@ -17,7 +17,7 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(report) = ctx.decode_frame_report_bytes(bitstream, options, sha256::picture_digest)
         && bitstream == MINIMAL_FIXTURE
     {
-        assert_eq!((report.threads.get(), report.frames.len()), (1, 1));
+        assert_eq!((report.threads, report.frames.len()), (ctx.threads(), 1));
         let f = &report.frames[0];
         assert_eq!(
             (

@@ -35,10 +35,10 @@ jobs:
         with:
           components: rustfmt,clippy
 
-      - name: Install typos and cargo-machete
+      - name: Install typos, cargo-machete and cargo-deny
         uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
-          tool: typos,cargo-machete
+          tool: typos,cargo-machete,cargo-deny
 
       - name: Cache dupehound binary
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -109,7 +109,8 @@ jobs:
         run: echo 'profile.dev.package.splot-decode.opt-level = 0' >> "$HOME/.cargo/config.toml"
       # The tests of splot-recon build for minutes with optimization and run for seconds
       # without it. The sample decodes check the optimized kernels.
-      - name: Build the reconstruction kernels without optimization
+      - &unoptimized-kernels
+        name: Build the reconstruction kernels without optimization
         run: echo 'profile.dev.package.splot-recon.opt-level = 0' >> "$HOME/.cargo/config.toml"
       - run: cargo xtask ci --only tests --exclude-tests splot-decode --exclude-tests splot-encode --exclude-tests splot-cli
 
@@ -121,6 +122,17 @@ jobs:
       - *test-profile
       - *unoptimized-decoder
       - run: cargo test -p splot-decode --locked
+
+  # Only this job compiles and tests the NEON kernels. The other jobs use x86-64.
+  test-arm:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - *checkout
+      - uses: $/.github/actions/setup-rust
+      - *test-profile
+      - *unoptimized-decoder
+      - *unoptimized-kernels
+      - run: cargo test -p splot-recon -p splot-decode --locked
 
   block-evidence:
     runs-on: ubuntu-latest
@@ -386,13 +398,6 @@ jobs:
     steps:
       - *checkout
 
-      - name: cargo-deny (bans, licenses, sources)
-        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
-        with:
-          rust-version: "1.96.0"
-          command: check bans licenses sources
-          arguments: --all-features
-
       - name: cargo-deny (advisories)
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         continue-on-error: true
@@ -579,8 +584,7 @@ jobs:
         with:
           components: llvm-tools-preview
 
-      - &install-llvm-cov
-        name: Install cargo-llvm-cov
+      - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-llvm-cov
@@ -590,49 +594,6 @@ jobs:
         run: |
           cargo llvm-cov -p splot-validate -p splot-tables --all-features --locked --no-report
           cargo llvm-cov report --fail-under-lines 90 --ignore-filename-regex 'crates/splot-(core|parallel|recon|decode|encode|cli|capi)/|(^|/)xtask/|(^|/)fuzz/'
-
-  # Coverage reports of main, one for each group of test packages.
-  coverage-report:
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - group: decode
-            packages: --package splot-decode
-          - group: cli
-            packages: --package splot-cli
-          - group: other
-            packages: --workspace --exclude splot-decode --exclude splot-encode --exclude splot-cli
-    steps:
-      - *checkout
-      - uses: $/.github/actions/setup-rust
-        with:
-          components: llvm-tools-preview
-          variant: ${{ matrix.group }}
-
-      - *install-llvm-cov
-
-      - *test-profile
-      - *unoptimized-decoder
-      - name: Build the reconstruction kernels without optimization
-        if: matrix.group == 'other'
-        run: echo 'profile.dev.package.splot-recon.opt-level = 0' >> "$HOME/.cargo/config.toml"
-      - name: Measure coverage (summary + lcov)
-        env:
-          PACKAGES: ${{ matrix.packages }}
-        run: |
-          read -r -a packages <<< "$PACKAGES"
-          cargo llvm-cov "${packages[@]}" --all-features --locked --no-report
-          cargo llvm-cov report --summary-only
-          cargo llvm-cov report --lcov --output-path lcov.info
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: coverage-lcov-${{ matrix.group }}
-          path: lcov.info
-          if-no-files-found: warn
 
   capi-size:
     runs-on: ubuntu-latest

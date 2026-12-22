@@ -163,7 +163,7 @@ pub(crate) fn parse_lr_params_with_reader<O: SyntaxObserver>(
 ///
 /// # Errors
 /// Returns [`Error::UnexpectedEof`] if the payload ends mid-field.
-#[expect(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "the inputs of the AV2 syntax")]
 pub fn parse_lr_params_for_inter(
     reader: &mut BitReader<'_>,
     coded_lossless: bool,
@@ -191,7 +191,7 @@ pub fn parse_lr_params_for_inter(
         )
     })
 }
-#[expect(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "the inputs of the AV2 syntax")]
 pub(crate) fn parse_lr_params_for_inter_with_reader<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     coded_lossless: bool,

@@ -154,7 +154,6 @@ impl EightBitLuma {
         true
     }
 
-    #[expect(clippy::too_many_arguments)]
     pub(super) fn filter_cell_rows<O: ByteLaneOutput>(
         &self,
         backend: SimdBackend,
@@ -495,7 +494,6 @@ mod avx2 {
         }
     );
 
-    #[expect(clippy::too_many_arguments)]
     pub(super) fn filter_cell_rows<O: ByteLaneOutput>(
         t: Avx2,
         luma: &EightBitLuma,

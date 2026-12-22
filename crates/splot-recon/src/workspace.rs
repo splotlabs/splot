@@ -187,7 +187,7 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         "Adds a contiguous signed residual block directly to reconstructed samples using `backend`."
         fn add_residual_rect_block_with(&mut self, be: SimdBackend, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize, res: &[i32]) -> Result<()> => self.add_residual_rows(be, pl, checked_sample_block_rect(x, y, sz, res.len())?, res, (sz.width(), 0, 0));
         "Mutable residual block slice and stride after the same checks as `add_residual_rect_block_with`, or `None` on overhang."
-        #[allow(clippy::inline_always)] #[inline(always)] fn residual_rect_mut(&mut self, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize) -> Result<Option<(&mut [T], usize)>> => {
+        #[inline(always)] fn residual_rect_mut(&mut self, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize) -> Result<Option<(&mut [T], usize)>> => {
             let rc = block_rect(x, y, sz)?;
             if let Self::Frame(w) = self { return Ok(w.plane_mut(pl)?.rect_mut(rc)); }
             self.contiguous_rect(pl, rc)
@@ -203,7 +203,6 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         };
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn resolve_plane_target_mut(
         &mut self,
@@ -234,7 +233,7 @@ impl<T: ReconSample> CurrentFrameSurface<'_, '_, T> {
         };
         Ok((s, st, (lx, ly)))
     }
-    #[allow(clippy::type_complexity, clippy::inline_always)]
+    #[allow(clippy::type_complexity, reason = "callers take it apart at once")]
     #[inline(always)]
     fn resolve_clipped_target_mut(
         &mut self,
@@ -827,7 +826,6 @@ fn copy_into_rect<T, S>(
     Ok(())
 }
 
-#[allow(clippy::inline_always)]
 #[inline(always)]
 fn copy_disjoint_rect<T: ReconSample>(
     src: &[T],
@@ -886,7 +884,6 @@ fn copy_fixed_chunk<const N: usize, T: ReconSample>(dst: &mut [T], src: &[T], at
     // splot-copy-ok: a fixed chunk length folds into inline vector loads and stores.
     dst[at..at + N].copy_from_slice(&src[at..at + N]);
 }
-#[allow(clippy::too_many_arguments)]
 fn validate_write_source_with<T: ReconSample>(
     be: SimdBackend,
     kernels: KernelSelection,

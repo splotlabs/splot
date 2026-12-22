@@ -108,7 +108,6 @@ def_fns! {
     };
 }
 
-#[expect(clippy::too_many_arguments)]
 pub(crate) fn ccso_filter_strip<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     kernels: splot_recon::KernelSelection,
@@ -151,7 +150,6 @@ pub(crate) fn ccso_filter_strip<T: ReconSample>(
     Ok(())
 }
 
-#[expect(clippy::too_many_arguments)]
 #[inline(never)]
 fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
     backend: splot_core::simd::SimdBackend,
@@ -313,7 +311,6 @@ fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
 }
 
 def_fns! {
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn copy_lossless_runs[D: ReconSample](grid: &crate::filters::lossless::LosslessBlockGrid, plane_id: PlaneId, (sub_x, sub_y): (usize, usize), y: usize, (x_start, x_end): (usize, usize), plane_row: &mut [D], saved: &mut Vec<D>, at: &mut usize, restore: bool) -> Option<()> => {
         let mut col = x_start;
         while col < x_end {

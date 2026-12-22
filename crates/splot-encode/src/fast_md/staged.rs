@@ -329,7 +329,7 @@ fn luma_pred_satd(
     Ok(Some(satd))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "borrows the state in parts")]
 #[inline(never)]
 fn inter_shortlist(
     syntax: &mut IntraTileSyntax,

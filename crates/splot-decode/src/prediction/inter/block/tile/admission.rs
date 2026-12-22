@@ -548,7 +548,6 @@ inter_fns! {
             (start..end).step_by(batch).map(move |first| first..first.saturating_add(batch).min(end))
         })
     };
-    #[expect(clippy::too_many_arguments)]
     fn resolve_row_in_band(
         resolve: &mut ScheduledResolve, row: &mut ReconRow, geometry: &TileGeometry,
         (sequence, core, params): (&SequenceHeader, &FrameHeaderCore, &TileWalkParams), temporal_view: &TemporalMvView<'_>,
@@ -581,7 +580,6 @@ inter_fns! {
         motion_handle.begin_units(motion_field, units, units_per_row)?;
         Ok(core::mem::take(grids))
     };
-    #[expect(clippy::too_many_arguments)]
     fn prepare_scheduled_tile_meta(
         grids: &mut Vec<NeighbourMvGrid>, states: &mut Vec<TileResolveState>,
         params: &TileWalkParams, sequence: &SequenceHeader, core: &FrameHeaderCore,
@@ -606,7 +604,6 @@ inter_fns! {
         }
         Ok(PreparedTileMeta { geometry, unit_count, units_per_row, quantizer, resolve_grids, prepass_block_decoded, bounds, resolve_states })
     };
-    #[expect(clippy::too_many_arguments)]
     pub(in crate::prediction::inter::block) fn prepare_scheduled_tile[T: ReconSample](
         reusable: &mut ScheduledTileWorkspace<T>, workers: Arc<InterReconScratchPool<T>>,
         params: TileWalkParams, sequence: Arc<SequenceHeader>, core: Arc<FrameHeaderCore>,

@@ -3,7 +3,7 @@
 
 //! Snapshots of validate, inspect, encode, compose, mux and explain help (CONF-CLI-SNAPSHOT-COVERAGE).
 
-#![expect(clippy::expect_used)]
+#![expect(clippy::expect_used, reason = "fails the test")]
 
 use std::process::Command;
 

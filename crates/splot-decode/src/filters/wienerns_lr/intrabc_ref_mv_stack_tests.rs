@@ -38,7 +38,7 @@ fn probe_above_row_columns(geom: SpatialScanGeometry, tr_col: Option<usize>) -> 
 
 #[test]
 fn frontier_stacks_and_rmb_admission_match_spec() {
-    #[expect(clippy::type_complexity)]
+    #[expect(clippy::type_complexity, reason = "a table of test cases")]
     let cases: &[(&[MotionVector], usize, &[MotionVector], [MotionVector; 4])] = &[
         (&[mv(-512, 0)], 112, &[], [mv(-1024, 0), mv(0, -3072), mv(-512, 0), mv(0, -256)]),
         (&[mv(0, -256), mv(-512, 0)], 232, &[], [mv(0, -256), mv(-1024, 0), mv(0, -3072), mv(-512, 0)]),

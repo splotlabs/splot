@@ -3,7 +3,7 @@
 
 //! `splot explain` end-to-end tests (CLI-VALIDATE-EXPLAIN).
 
-#![expect(clippy::expect_used)]
+#![expect(clippy::expect_used, reason = "fails the test")]
 
 mod common;
 use common::splot;

@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use crate::util::{
     count_by, fail_if_nonempty, has_word, is_valid_feature_id, load_toml, local_abs_path,
-    looks_abs, md_count_table, md_escape, md_join_or, path_fragments, write_report,
+    looks_abs, md_count_table, md_escape, md_join_or, missing_paths, path_fragments, write_report,
 };
 
 const MATRIX_PATH: &str = "docs/DECODER-SUPPORT-MATRIX.toml";
@@ -37,7 +37,7 @@ pub(crate) struct SupportOptions {
 
 pub(crate) fn run_decoder_support(root: &Path, opts: &SupportOptions) -> Result<()> {
     let m: Matrix = load_toml(&root.join(MATRIX_PATH))?;
-    validate_matrix(&m)?;
+    validate_matrix(root, &m)?;
     let rendered = match opts.format {
         DecoderSupportFormat::Markdown => render_markdown(&m),
     };
@@ -50,7 +50,7 @@ pub(crate) fn run_decoder_support(root: &Path, opts: &SupportOptions) -> Result<
 
 pub(crate) fn run_check_decoder_support(root: &Path) -> Result<()> {
     let m: Matrix = load_toml(&root.join(MATRIX_PATH))?;
-    validate_matrix(&m)?;
+    validate_matrix(root, &m)?;
     eprintln!(
         "check-decoder-support: ok ({} row(s); {STATUS_DOC_PATH} is generated on demand)",
         m.row.len()
@@ -68,7 +68,10 @@ struct Matrix {
     row: Vec<Row>,
 }
 
+/// `self_contained_tests` and `decode_module` hold repository paths. The check fails when one does
+/// not exist. A `decode_module` that is not written yet is `planned`.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Row {
     id: Option<String>,
     name: Option<String>,
@@ -79,14 +82,12 @@ struct Row {
     tier: Option<String>,
     status: Option<String>,
     self_contained_tests: Option<Vec<String>>,
-    #[serde(default)]
-    fixtures: Vec<String>,
     diagnostics: Option<Vec<String>>,
     local_reference_evidence: Option<Vec<String>>,
     notes: Option<String>,
 }
 
-fn validate_matrix(m: &Matrix) -> Result<()> {
+fn validate_matrix(root: &Path, m: &Matrix) -> Result<()> {
     let mut probs = Vec::new();
     match m.version {
         Some(VERSION) => {}
@@ -157,51 +158,37 @@ fn validate_matrix(m: &Matrix) -> Result<()> {
             if !has_word(STATUSES, st) {
                 probs.push(format!("{lbl}: invalid status `{st}`"));
             }
-            if st == "supported"
-                && r.self_contained_tests.as_deref().unwrap_or(&[]).is_empty()
-                && r.fixtures.is_empty()
-            {
+            if st == "supported" && r.self_contained_tests.as_deref().unwrap_or(&[]).is_empty() {
                 probs.push(format!(
-                    "{lbl}: status `supported` requires a self-contained test or fixture"
+                    "{lbl}: status `supported` requires a self-contained test"
                 ));
             }
         }
-        for (f, opt, chk_ext) in [
-            ("spec_sections", r.spec_sections.as_deref(), false),
-            (
-                "self_contained_tests",
-                r.self_contained_tests.as_deref(),
-                true,
-            ),
-            ("fixtures", Some(r.fixtures.as_slice()), true),
-            ("diagnostics", r.diagnostics.as_deref(), false),
+        let tests = r.self_contained_tests.iter().flatten().map(String::as_str);
+        let modules = opt_str(r.decode_module.as_ref()).split("; ");
+        for path in missing_paths(root, tests.chain(modules.filter(|m| *m != "planned"))) {
+            probs.push(format!("{lbl}: path `{path}` does not exist"));
+        }
+        for (f, opt) in [
+            ("spec_sections", r.spec_sections.as_deref()),
+            ("self_contained_tests", r.self_contained_tests.as_deref()),
+            ("diagnostics", r.diagnostics.as_deref()),
             (
                 "local_reference_evidence",
                 r.local_reference_evidence.as_deref(),
-                false,
             ),
         ] {
             let Some(vals) = opt else {
                 probs.push(format!("{lbl}: missing `{f}`"));
                 continue;
             };
-            let fl = if f == "self_contained_tests" {
-                "tests"
-            } else {
-                f
-            };
             for (i, val) in vals.iter().enumerate() {
                 if val.trim().is_empty() {
-                    probs.push(format!("{lbl}: `{fl}` entry {} must not be empty", i + 1));
+                    probs.push(format!("{lbl}: `{f}` entry {} must not be empty", i + 1));
                 }
                 if let Some(p) = local_abs_path(val) {
                     probs.push(format!(
-                        "{lbl}: {fl} `{val}` contains local absolute path `{p}`"
-                    ));
-                }
-                if chk_ext && mentions_ext(val) {
-                    probs.push(format!(
-                        "{lbl}: {fl} `{val}` must not require an external decoder"
+                        "{lbl}: {f} `{val}` contains local absolute path `{p}`"
                     ));
                 }
             }
@@ -246,14 +233,6 @@ fn render_markdown(m: &Matrix) -> String {
     out.push_str("\n## Rows\n\n| ID | Name | Feature | Tier | Status | Spec Sections | Tests | Diagnostics | Local Evidence | Module |\n|---|---|---|---|---|---|---|---|---|---|\n");
     let cell = |v: &[String]| md_join_or(v, "<br>", "none", true);
     for r in &m.row {
-        let tests: Vec<String> = r
-            .self_contained_tests
-            .as_deref()
-            .unwrap_or(&[])
-            .iter()
-            .cloned()
-            .chain(r.fixtures.iter().map(|f| format!("fixture: {f}")))
-            .collect();
         let fid = opt_str(r.feature_id.as_ref());
         let feat = if fid.is_empty() {
             "none".into()
@@ -268,7 +247,7 @@ fn render_markdown(m: &Matrix) -> String {
             md_escape(opt_str(r.tier.as_ref())),
             opt_str(r.status.as_ref()),
             cell(r.spec_sections.as_deref().unwrap_or(&[])),
-            cell(&tests),
+            cell(r.self_contained_tests.as_deref().unwrap_or(&[])),
             cell(r.diagnostics.as_deref().unwrap_or(&[])),
             cell(r.local_reference_evidence.as_deref().unwrap_or(&[])),
             md_escape(opt_str(r.decode_module.as_ref()))
@@ -285,7 +264,6 @@ fn mentions_ext(v: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::TestDir;
 
     const SAMPLE: &str = "matrix_version = 1\nlast_reviewed = \"2026-06-13\"\n[[row]]\n\
 id = \"dec-b-row\"\nname = \"B row\"\nfeature_id = \"\"\nspec_sections = [\"7.1\"]\n\
@@ -294,29 +272,27 @@ tier = \"tier-0\"\nstatus = \"todo\"\nself_contained_tests = []\ndiagnostics = [
 local_reference_evidence = [\"AVM commit f6f0b9c89 raw hash metadata\"]\nnotes = \"planned\"\n[[row]]\n\
 id = \"dec-a-row\"\nname = \"A row\"\nfeature_id = \"DEC-A-ROW\"\nspec_sections = []\n\
 parser_source = \"crates/splot-core/src/obu.rs\"\ndecode_module = \"crates/splot-decode/src/context.rs\"\n\
-tier = \"tier-1\"\nstatus = \"supported\"\nself_contained_tests = [\"cargo test -p xtask decoder_support\"]\n\
-fixtures = [\"tests/conformance/vectors/valid/syn-key-intra-64x64.ivf\"]\ndiagnostics = []\n\
+tier = \"tier-1\"\nstatus = \"supported\"\nself_contained_tests = [\"tests/conformance/vectors/valid/syn-key-intra-64x64.ivf\"]\n\
+diagnostics = []\n\
 local_reference_evidence = []\nnotes = \"done\"\n";
 
     #[test]
     fn valid_and_invalid_matrices() -> Result<()> {
         let m: Matrix = toml::from_str(SAMPLE)?;
-        validate_matrix(&m)?;
+        let root = crate::workspace_root()?;
+        validate_matrix(&root, &m)?;
         let md = render_markdown(&m);
         for n in [
             "| `todo` | 1 |",
             "| `supported` | 1 |",
             "| `tier-0` | 1 |",
-            "fixture: tests/conformance/vectors/valid/syn-key-intra-64x64.ivf",
+            "| tests/conformance/vectors/valid/syn-key-intra-64x64.ivf",
             "| `dec-b-row` | B row | none |",
         ] {
             assert!(md.contains(n), "missing {n}");
         }
         assert!(md.find("`dec-b-row`").unwrap() < md.find("`dec-a-row`").unwrap());
-        let dir = TestDir::new("decoder-support-valid", &[(MATRIX_PATH, SAMPLE)]);
-        run_check_decoder_support(&dir)?;
-        let (t, f, ev, dm, lr) = (
-            "\"cargo test -p xtask decoder_support\"",
+        let (t, ev, dm, lr) = (
             "\"tests/conformance/vectors/valid/syn-key-intra-64x64.ivf\"",
             "\"AVM commit f6f0b9c89 raw hash metadata\"",
             "\"crates/splot-decode/src/context.rs\"",
@@ -327,8 +303,13 @@ local_reference_evidence = []\nnotes = \"done\"\n";
                 ("status = \"todo\"", "status = \"done\""),
                 ("parser_source = \"crates/splot-core/src/stream.rs\"", ""),
             ],
-            vec![(t, ""), (f, "")],
-            vec![(t, "\"ffmpeg -i fixture.ivf -f md5 -\"")],
+            vec![(t, "")],
+            vec![(t, "\"cargo test -p xtask decoder_support\"")],
+            vec![(t, "\"xtask/src/decoder_support.rs::tests\"")],
+            vec![(
+                dm,
+                "\"crates/splot-decode/src/context.rs; crates/splot-decode/src/gone.rs\"",
+            )],
             vec![(ev, "\"/Users/me/Devel/avm/build/avmdec --rawvideo\"")],
             vec![(ev, "\"AVM=/Users/me/Devel/avm/build/avmdec\"")],
             vec![(ev, "\"--decoder=/home/me/dav2d/build/dav2d\"")],
@@ -339,7 +320,7 @@ local_reference_evidence = []\nnotes = \"done\"\n";
                 .iter()
                 .fold(SAMPLE.to_owned(), |s, (a, b)| s.replace(a, b));
             assert!(
-                validate_matrix(&toml::from_str(&text)?)
+                validate_matrix(&root, &toml::from_str(&text)?)
                     .unwrap_err()
                     .to_string()
                     .contains("decoder support matrix problem")

@@ -167,7 +167,6 @@ pub fn ccso_filter_unit_observed_with<D: ReconSample, L: ReconSample>(
 /// Applies AV2 § 7.19 CCSO in place to rows `y_range.0..y_range.1`, columns `x_range.0..x_range.1`
 /// of `planes.dst`, reading deblocked luma rows clamped to `luma_y_clamp` and columns clamped to
 /// `tile_clamp`. Returns `false` if geometry or slice lengths are invalid.
-#[expect(clippy::too_many_arguments)]
 #[inline(never)]
 pub fn ccso_filter_unit_with<D: ReconSample, L: ReconSample>(
     backend: SimdBackend,
@@ -316,7 +315,6 @@ const TAP_MARGIN: usize = 8;
 const STAGED: usize = 4 * GROUP + 2 * TAP_MARGIN;
 
 /// Borrows a complete luma span or replicates the nearest sample at each tile edge.
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn ccso_taps<'a, L: ReconSample, const W: usize>(
     row: &'a [L],
@@ -346,7 +344,6 @@ fn ccso_taps<'a, L: ReconSample, const W: usize>(
     staged.get(shift..)?.first_chunk()
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn ccso_luma<S: Simd, V: SimdBase<S>, const SUB_X: usize>(
     simd: S,
@@ -359,7 +356,6 @@ fn ccso_luma<S: Simd, V: SimdBase<S>, const SUB_X: usize>(
     Some(low.unzip_low(V::from_slice(simd, row.get(V::LEN..2 * V::LEN)?)))
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn ccso_unit_lanes<
     S: Simd,

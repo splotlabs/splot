@@ -97,9 +97,6 @@ pub_structs! {
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub struct TileCdfSubset { rows: Box<TileCdfRows> }
     #[derive(Clone, Debug, Eq, PartialEq)]
-    #[cfg(test)]
-    pub(crate) struct SavedCdfSubset { rows: Box<TileCdfRows> }
-    #[derive(Clone, Debug, Eq, PartialEq)]
     pub struct TileCdfWorkUnitBoundary {
         update_mode: CdfUpdateMode, save_policy: TileCdfSavePolicy,
         frame_cdfs: Arc<FrameCdfSubset>, tile_cdfs: TileCdfSubset,
@@ -185,11 +182,6 @@ impl TileCdfSubset {
             self.rows.avg_from_tile(tile_num, rows, 2);
         }
     }
-}
-
-#[cfg(test)]
-impl SavedCdfSubset {
-    crate_getters! { #[must_use] pub(crate) fn from_frame(frame: &FrameCdfSubset) -> Self => Self { rows: frame.rows.clone() }; }
 }
 
 impl TileCdfWorkUnitBoundary {

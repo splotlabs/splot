@@ -23,7 +23,7 @@ enum SizeOvr {
     Explicit(u32, u32),
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "one for each header field")]
 fn inter(
     imm: bool,
     primary: Option<u32>,

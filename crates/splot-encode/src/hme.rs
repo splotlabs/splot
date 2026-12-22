@@ -177,15 +177,6 @@ impl Plane {
         let (x, y) = (clamp(x, self.stride), clamp(y, self.height + 2 * self.pad));
         self.samples[y * self.stride + x]
     }
-
-    /// The 8x8 block at `(x, y)` as `u16` rows of 8, for the distortion
-    /// kernels; `None` when it leaves the padded plane.
-    pub(crate) fn block8(&self, x: i32, y: i32) -> Option<[u16; 64]> {
-        let block = self.block(x, y, 8, 8)?;
-        Some(core::array::from_fn(|i| {
-            u16::from(block[i / 8 * self.stride + i % 8])
-        }))
-    }
 }
 
 /// The lowest SAD of the 8x8 block of `current` at `(x, y)` against
@@ -683,7 +674,7 @@ pub(crate) mod tests {
         assert_eq!(u16::from(half.sample(1, 2)), (mean + 2) / 4);
         assert_eq!(full.sample(-200, 3), full.sample(0, 3));
         assert_eq!(full.sample(127 + 9, 70), full.sample(127, 63));
-        assert!(full.block8(-128, -128).is_some() && full.block8(-129, 0).is_none());
+        assert!(full.block(-128, -128, 8, 8).is_some() && full.block(-129, 0, 8, 8).is_none());
     }
 
     /// A 10-bit frame drops its two low bits: with different low bits in
