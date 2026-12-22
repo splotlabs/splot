@@ -19,6 +19,7 @@ import struct
 import subprocess
 import tempfile
 import time
+import tomllib
 
 import auto_corpus as corpus
 import kernel_linux as linux
@@ -95,7 +96,7 @@ def schedule(case):
             yield pair, variant
 
 
-def measure(args, host, log, mode=None):
+def measure(args, host, log, mode=None, cwd=None):
     env = dict(os.environ, SPLOT_SIMD="auto", LC_ALL="C")
     env.pop("SPLOT_SEARCH_REPORT", None)
     if mode:
@@ -104,7 +105,7 @@ def measure(args, host, log, mode=None):
         args = ["taskset", "--cpu-list", ",".join(map(str, host["affinity"])), *args]
     with log.open("wb") as stream:
         start = time.monotonic_ns()
-        with subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL, stderr=stream) as child:
+        with subprocess.Popen(args, cwd=cwd, env=env, stdout=subprocess.DEVNULL, stderr=stream) as child:
             _, status, usage = os.wait4(child.pid, 0)
             elapsed = time.monotonic_ns() - start
             child.returncode = os.waitstatus_to_exitcode(status)
@@ -317,7 +318,7 @@ def profile(args, mode, work):
         env["SPLOT_SEARCH_REPORT"] = mode
     with log.open("wb") as stream:
         subprocess.run(["/usr/bin/leaks", "--fullStackHistory", f"--outputGraph={graph}", "--atExit", "--", *args],
-                       env=env, stdout=stream, stderr=stream, check=True)
+                       cwd=work, env=env, stdout=stream, stderr=stream, check=True)
     with subprocess.Popen(["/usr/bin/malloc_history", graph, "-highWaterMark", "-allBySize"],
                           stdout=subprocess.PIPE, text=True) as child:
         stats = profile_counts(child.stdout)
@@ -382,6 +383,9 @@ def provenance(args, manifest, binaries, host):
             raise ValueError(f"Supply the exact {key} commit SHA.")
         argv = ["cargo", "fast"]
         if key == "probe":
+            encoder = tomllib.loads(command("git", "show", f"{rev}:crates/splot-encode/Cargo.toml"))
+            if "search-observer" not in encoder.get("features", {}):
+                raise ValueError("Set --head to a commit that declares splot-encode/search-observer.")
             argv += ["--features", "splot-encode/search-observer", "--target-dir", "target/search-observer"]
         build[key] = dict(commit=rev, argv=argv, version=command(binaries[key], "--version"))
         for path in ("Cargo.lock", ".cargo/config.toml", "rust-toolchain.toml"):
@@ -395,6 +399,7 @@ def provenance(args, manifest, binaries, host):
                   missing="Profiles have no timing. Unmodified releases have no internal event, queue or retry counters.")
     return dict(measurements=clocks, protocol=manifest["version"], manifest_sha256=corpus.digest(corpus.MANIFEST),
                 driver_sha256=corpus.digest(Path(__file__)), split="train", case=args.case, build=build,
+                build_source="The caller supplies the binaries and revisions. The runner does not build the binaries.",
                 flags="native release, .cargo/config.toml", cargo=command("cargo", "-V"), host=host,
                 avm_revision=manifest["avm_revision"], avm=identity, vmaf=version,
                 sha256={k: corpus.digest(v) for k, v in binaries.items()}, limits=manifest["limits"],
@@ -407,6 +412,9 @@ def batch(args, manifest, binaries, host, work, samples, frames):
     count = manifest["frames"]
     stream = work / "run.ivf"
     log = work / "encode.log"
+    for binary in ("before", "after", "probe"):
+        (work / binary).symlink_to(binaries[binary])
+    (work / source.name).symlink_to(source.resolve())
     identity = {"input": args.input, "input_sha256": clip["sha256"], "title": clip["title"], "class": clip["class"],
                 "threads": args.threads, "crf": args.crf, "frames": count, "graph": "continuous",
                 "seed": None, "repeat": args.repeat}
@@ -421,15 +429,14 @@ def batch(args, manifest, binaries, host, work, samples, frames):
     for index, (pair, (name, binary, preset)) in enumerate(variants):
         mode = ("observe" if name == "observe" else "legacy") if binary == "probe" else None
         run_id = f"{args.case}-{args.input}-t{args.threads}-q{args.crf}-r{args.repeat}-{index}"
-        argv = ["encode", source.name, "--preset", str(preset), *settings, "-o", stream.name]
+        argv = [f"./{binary}", "encode", source.name, "--preset", str(preset), *settings, "-o", stream.name]
         record = dict(identity, run_id=run_id, pair=pair, order=index, variant=name, preset=preset, report=mode,
-                      argv=[binary, *argv], status="profile" if pair < 0 else "warm" if pair == 0 else "timed")
-        args_encode = [binaries[binary], "encode", source, *argv[2:-1], stream]
+                      argv=argv, status="profile" if pair < 0 else "warm" if pair == 0 else "timed")
         try:
             if pair < 0:
-                record.update(profile(args_encode, mode, work))
+                record.update(profile(argv, mode, work))
             else:
-                record.update(measure(args_encode, host, log, mode))
+                record.update(measure(argv, host, log, mode, cwd=work))
                 record["process_fps"] = count * 1e9 / record["process_ns"]
                 if mode:
                     timing, rows = events(log, count)

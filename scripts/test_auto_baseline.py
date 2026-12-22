@@ -3,7 +3,9 @@
 
 """Check the Auto baseline files and measurement rules (ENC-PERF-HARNESS)."""
 
+from argparse import Namespace
 import hashlib
+import io
 import json
 import math
 from pathlib import Path
@@ -20,6 +22,24 @@ class Records(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.path = Path(temp.name) / "record"
+
+    def test_failed_encoder_records_its_exact_arguments_without_private_paths(self):
+        media = self.path.parent / "private media"
+        media.mkdir()
+        (media / "call.y4m").touch()
+        tool = media / "encoder"
+        tool.write_text('#!/bin/sh\ntest -r "$2" && printf "%s\\n" "$0" "$@" >&2\nexit 1\n')
+        tool.chmod(0o700)
+        self.path.mkdir()
+        args = Namespace(case="observer", input="call", media=media, threads=1, crf=30, repeat=0, profile=False)
+        binaries = dict.fromkeys(("before", "after", "probe"), tool.resolve())
+        samples = io.StringIO()
+        with patch.object(baseline, "snapshot", return_value={}), self.assertRaises(RuntimeError):
+            baseline.batch(args, baseline.corpus.catalog(), binaries, {}, self.path, samples, io.StringIO())
+        sample = json.loads(samples.getvalue())
+        self.assertEqual(sample["status"], "failed")
+        self.assertEqual(sample["argv"], (self.path / "encode.log").read_text().splitlines())
+        self.assertNotIn(str(media), samples.getvalue())
 
     def test_payload_excludes_headers_and_rejects_truncation_or_an_extra_packet(self):
         data = b"DKIF\x00\x00\x20\x00AV02" + bytes(20) + struct.pack("<IQ", 3, 0) + b"abc"

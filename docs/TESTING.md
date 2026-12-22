@@ -141,7 +141,7 @@ Record failure, uncertainty or missing evidence in the issue with the raw report
 ### Native training measurements
 
 Run one input, thread count and CRF per directory. The runner accepts only the three training baselines.
-Use clean checkouts for the base and candidate commits. Use the same toolchain and repository build flags.
+Supply clean builds with the same toolchain and repository flags. The runner does not build the binaries.
 Set `BIN` to an absolute directory outside the build trees. Store each release before the next build.
 
 ```sh
@@ -155,7 +155,7 @@ cargo fast --features splot-encode/search-observer --target-dir target/search-ob
 cp target/search-observer/release/splot "$BIN/probe"
 ```
 
-Set `BASE` and `HEAD` to the full commit IDs. Both commits must be available to Git.
+Set `BASE` and `HEAD` to full commit IDs. Both candidate builds must use `HEAD` with the observer feature available.
 Set `MEDIA` to the prepared input directory. Use the pinned AVM build and libvmaf 3.2.0.
 
 ```sh
@@ -171,10 +171,10 @@ On Linux, report peak live bytes separately. RSS does not measure live allocatio
 
 The two anchors use the same unmodified release. Process time includes startup, report output and process exit.
 The probe also times encoder creation through drain. Its legacy mode supplies stock-policy latencies and retry counts.
-The runner checks packets, plans and repeated search counts by preset. It compares each distinct reconstruction with AVM.
+The runner links the binaries and input in a temporary directory. It uses the recorded relative arguments there.
+It checks packets, plans and search counts by preset. It compares each distinct reconstruction with AVM.
 A separate encode carries reconstruction hashes for fatal verification. Its metadata does not affect the timed bitrate.
-Inspect `summary.json` and the raw records. Check for other activity throughout the batch.
-Use `--repeat 1` and a new directory for the one permitted repeat. Keep both sets of records.
+Inspect `summary.json` and the raw records. Repeat an unstable batch once with `--repeat 1` in a new directory. Keep both sets.
 
 ### Results template
 
