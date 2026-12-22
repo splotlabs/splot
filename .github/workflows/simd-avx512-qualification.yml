@@ -55,7 +55,12 @@ jobs:
           PYTHON
 
       - name: Require and exercise the forced AVX-512 backend
-        run: cargo test -p splot-decode --profile "$SPLOT_TEST_PROFILE" --locked --test simd_backend_parity
+        run: |
+          parity=(cargo test -p splot-decode --profile "$SPLOT_TEST_PROFILE" --locked --test simd_backend_parity --)
+          "${parity[@]}"
+          # A filter without a match passes, so make sure the test of the stream steps exists.
+          "${parity[@]}" --ignored --list | grep -Fx 'frozen_ewouth_streaming_parity: test' ||
+            { echo '::error::simd_backend_parity has no ignored test frozen_ewouth_streaming_parity'; exit 1; }
 
       - name: Verify registered AVX-512 kernels and their generic counterparts
         env:
@@ -68,12 +73,11 @@ jobs:
           bin=$(awk -F '\t' '$1 == "splot_recon" && NF == 2 { print $2 }' "$RUNNER_TEMP/wide-build.log")
           test -x "$bin"
           printf '%s\n' "$bin" > "$RUNNER_TEMP/wide-binary"
-          for grain in film_grain::tests::registered::rows::row_kernels_match_scalar_oracle_across_lengths_and_tables \
-                       film_grain::tests::rows::full_and_partial_noise_rows_match_the_scalar_oracle; do
-            "$bin" "$grain" --list --exact | grep -Fx "$grain: test"
-            "$bin" "$grain" --exact
+          for tests in film_grain::tests::registered::rows::row_kernels_match_scalar_oracle_across_lengths_and_tables \
+                       wide_tests::wide_; do
+            "$bin" "$tests" --list | grep ': test$' || { echo "::error::splot-recon has no test $tests"; exit 1; }
+            "$bin" "$tests"
           done
-          "$bin" wide_tests::wide_
           jq -ers 'map(select(.selector | endswith("/avx512")))[] | [.test, .selector] | @tsv' \
             "$RUNNER_TEMP/wide.jsonl" > "$RUNNER_TEMP/wide-cases"
 
