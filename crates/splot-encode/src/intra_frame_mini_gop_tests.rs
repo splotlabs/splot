@@ -57,8 +57,8 @@ fn ramp_frame(config: &Config, index: u32) -> SourceFrame {
     SourceFrame::new(config, u64::from(index), planes).unwrap()
 }
 
-/// p6 leaf frames reuse intra choices too (`leaf_reuse` 2), and a p6
-/// mini-GOP of 8 still decodes to the encoder recon with the same bytes on
+/// p6 leaf frames reuse intra choices too (`leaf_reuse` 2) where the extended
+/// shapes reach a block again, and a p6 mini-GOP of 8 still decodes to the encoder recon with the same bytes on
 /// 1, 2 and 8 threads.
 #[test]
 fn p6_leaf_frames_reuse_intra_choices_and_decode_to_the_recon() {
@@ -74,7 +74,8 @@ fn p6_leaf_frames_reuse_intra_choices_and_decode_to_the_recon() {
             .at(leaf),
         2
     );
-    let stream = |threads| tf_stream_of(config.clone(), &[], (threads, 9), false, &ramp_frame);
+    let sets = [("ext_partitions", "2"), ("ext_three_way_margin", "255")];
+    let stream = |threads| tf_stream_of(config.clone(), &sets, (threads, 9), false, &ramp_frame);
     crate::mode_decision::REUSED_INTRA.set(0);
     let one = stream(1);
     assert!(crate::mode_decision::REUSED_INTRA.get() > 0);
