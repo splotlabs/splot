@@ -47,7 +47,7 @@ use crate::kernels::tcq::{TcqScratch, tcq};
 use crate::kernels::{ForwardTransform2d, Quantizer, kernels};
 use crate::level::removal_timing_obu;
 use crate::loop_filter::{CodedTile, FilteredFrame, FirstPass, FrameDecisions, finish_frame};
-use crate::mode_decision::two_pass_partition;
+use crate::mode_decision::refine_tree;
 use crate::motion_search::MotionSearch;
 pub(crate) use crate::padded_source::PaddedSource;
 use crate::palette::PaletteSearch;
@@ -1169,21 +1169,18 @@ impl IntraFrameCoder {
             coder.trace = trace.as_ref().and_then(|trace| {
                 trace.superblock(writer.tile(), root, (block_qindex, lambda, segment))
             });
-            let tree = writer
+            let mut tree = writer
                 .search_superblock(|syntax, root| {
-                    if fast_md_level > 0 {
-                        crate::fast_md::search_superblock(syntax, coder, lambda, &fast_inputs, root)
-                    } else {
-                        two_pass_partition(
-                            syntax,
-                            coder,
-                            (preset, lambda),
-                            (motion, open_loop_slice),
-                            (root, reference_intra.as_deref()),
-                        )
-                    }
+                    crate::fast_md::search_superblock(syntax, coder, lambda, &fast_inputs, root)
                 })
                 .map_err(coding("superblock search"))?;
+            if preset.leaf_refine.at(context) {
+                writer
+                    .search_superblock(|syntax, root| {
+                        refine_tree(syntax, coder, lambda, &fast_inputs, (root, &mut tree))
+                    })
+                    .map_err(coding("leaf refinement"))?;
+            }
             if let (Some(trace), Some(mut searched)) = (&trace, coder.trace.take()) {
                 searched.committed(writer.syntax(), root, &tree);
                 trace.collect(index, searched);
@@ -1670,7 +1667,7 @@ pub(crate) struct SourceResidualCoder<'a> {
     pub(crate) cancel: Option<&'a crate::cancel::CancelToken>,
     /// The decision trace of the superblock in search.
     pub(crate) trace: Option<crate::trace::SearchTrace>,
-    /// Per-superblock scratch buffers reused across [`two_pass_partition`] calls.
+    /// Per-superblock scratch buffers reused across the superblock searches.
     pub(crate) trial_scratch: crate::mode_decision::TrialScratch,
 }
 

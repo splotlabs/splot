@@ -451,8 +451,10 @@ fn search<S: PartitionSearch>(
         .and_then(|seen| seen.iter().find(|(seen, _)| *seen == node))
     {
         Some((_, Seen::Tree(tree))) if coder.replays(tree) => {
-            let tree = tree.clone();
-            let cost = recode(coder, node, &tree)?;
+            let mut tree = tree.clone();
+            let cost = recode(coder, node, &mut tree, &mut |coder, node, choice| {
+                coder.code_leaf(node, *choice)
+            })?;
             if let Some(shape) = tree.root_partition() {
                 coder.trace_partition(node, shape, Some(cost), PartitionOutcome::Replayed);
             }
@@ -813,18 +815,22 @@ fn cheap(cost: RdCost, (w, h): (u32, u32), lambda: Lambda, level: u8) -> bool {
 }
 
 /// Codes `tree` at `node` into the live state, partition symbols before the
-/// children as the bitstream orders them; returns its cost.
-fn recode<S: PartitionSearch>(
+/// children as the bitstream orders them, each leaf with `leaf`, which may
+/// change its choice; returns the cost.
+pub(crate) fn recode<S: PartitionSearch>(
     coder: &mut S,
     node: S::Node,
-    tree: &PartitionTree,
+    tree: &mut PartitionTree,
+    leaf: &mut impl FnMut(&mut S, S::Node, &mut LeafChoice) -> Result<RdCost, S::Error>,
 ) -> Result<RdCost, S::Error> {
     if !coder.in_frame(node) {
         return Ok(RdCost::default());
     }
-    let partition = match (tree, coder.sdp_roots(node)) {
+    let partition = match (&mut *tree, coder.sdp_roots(node)) {
         (PartitionTree::Sdp { luma, chroma }, Some((luma_root, chroma_root))) => {
-            return Ok(recode(coder, luma_root, luma)? + recode(coder, chroma_root, chroma)?);
+            return Ok(
+                recode(coder, luma_root, luma, leaf)? + recode(coder, chroma_root, chroma, leaf)?
+            );
         }
         (PartitionTree::Sdp { .. }, None) | (_, Some(_)) => {
             return Err(TileWriterError::Shape("SDP tree at a shared node or none").into());
@@ -849,18 +855,18 @@ fn recode<S: PartitionSearch>(
         PartitionTree::Split { kind, children } => {
             let mut cost = RdCost::default();
             for (child, tree) in coder.children(node, *kind)?.into_iter().zip(children) {
-                cost = cost + recode(coder, child, tree)?;
+                cost = cost + recode(coder, child, tree, leaf)?;
             }
             cost
         }
-        PartitionTree::Leaf(choice) => coder.code_leaf(node, *choice)?,
+        PartitionTree::Leaf(choice) => leaf(coder, node, choice)?,
         PartitionTree::Region { kind, luma, chroma } => {
             let (children, chroma_node) = coder.region_children(node, *kind)?;
             let mut cost = RdCost::default();
             for (child, tree) in children.into_iter().zip(luma) {
-                cost = cost + recode(coder, child, tree)?;
+                cost = cost + recode(coder, child, tree, leaf)?;
             }
-            cost + coder.code_leaf(chroma_node, *chroma)?
+            cost + leaf(coder, chroma_node, chroma)?
         }
         PartitionTree::Sdp { .. } => RdCost::default(),
     };

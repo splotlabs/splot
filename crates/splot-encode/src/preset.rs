@@ -468,6 +468,11 @@ pub struct PresetParams {
     pub intra_gate: Levels<u8>,
     /// Chroma searches DC, the luma mode and CFL with derived alphas only.
     pub chroma_fast: Levels<bool>,
+    /// The leaves of the chosen partition tree are searched again, with the
+    /// candidates of both leaf searches, and keep the choice with the lowest
+    /// cost at final quality. A frame coded in a single pass has no tree to
+    /// refine.
+    pub leaf_refine: Levels<bool>,
     /// The partition and mode search costs each candidate by the SATD of its
     /// prediction and its exact mode rate, with source samples as the
     /// neighbours of later blocks; only the chosen tree codes its residual.
@@ -1771,6 +1776,8 @@ preset_table! {
         intra_gate:            frames([[  255,   255,   255,     0,     0,     0,     0,     0,     0,     0,     0]; 4]),
         "Search only DC, the luma mode and CFL with derived alphas for chroma."
         chroma_fast:           frames([[false, false, false,  true,  true,  true,  true,  true,  true,  true,  true]; 4]),
+        "Search the leaves of the chosen partition tree again and keep the choice with the lowest cost at final quality."
+        leaf_refine:           frames([[false, false, false, false, false, false, false, false, false, false, false]; 4]),
         "Estimate the residual cost from the prediction during the search, and code the residual of the chosen tree only."
         estimate_residual:     frames([[false, false, false, false, false, false,  true,  true,  true,  true,  true]; 4]),
         "Maximum distance from an intra refresh for the reference-based intra search check."
