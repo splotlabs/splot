@@ -582,6 +582,7 @@ jobs:
 
   # Coverage reports of main, one for each group of test packages.
   coverage-report:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
