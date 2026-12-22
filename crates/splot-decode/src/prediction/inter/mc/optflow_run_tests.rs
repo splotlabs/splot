@@ -35,7 +35,7 @@ helpers! {
         let mut ws = workspace_for::<T>(info.bit_depth(), info.pixel_format(), WIDTH, HEIGHT);
         let mut units = RefinedUnits::with_cells(cells.to_vec(), cols, unit, merge);
         crate::test_support::with_auto_backend!(b => predict_refined_block(b, &mut CurrentFrameSurface::Frame(&mut ws), &block, &mut units, ByteOffset::new(0))).unwrap();
-        let frame = ws.freeze().unwrap();
+        let frame = ws.freeze(crate::test_support::test_backend()).unwrap();
         super::super::mc_planes(info.pixel_format()).into_iter().filter_map(|(p, ..)| frame.plane(p))
             .flat_map(|p| p.visible_rows().flat_map(|r| r.iter().map(|s| s.to_u16())).collect::<Vec<_>>()).collect()
     }

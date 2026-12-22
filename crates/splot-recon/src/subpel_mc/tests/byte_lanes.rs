@@ -25,32 +25,37 @@ fn pat_u8(len: usize, width: usize, kind: usize) -> Vec<u8> {
 }
 
 fn check_area_sad(planes: [&[u8]; 2], stride: usize, offset: usize, size: [usize; 2]) {
-    let [width, height] = size;
-    let mut sad = 0;
-    for row in (0..height).step_by(2) {
-        for i in row * stride..row * stride + width {
-            sad += u32::from(planes[0][i].abs_diff(planes[1][offset + i]));
-        }
-    }
+    use search_window::generic::area_sad_u16 as words;
     let areas = [(planes[0], stride), (&planes[1][offset..], stride)];
+    let diff = |i: usize| u32::from(planes[0][i].abs_diff(planes[1][i + offset]));
+    let row = |y| (y * stride..y * stride + size[0]).map(diff).sum::<u32>();
+    let sad: u32 = (0..size[1]).step_by(2).map(row).sum();
     let got = refinemv_area_sad_with(crate::test_backend(), areas, size);
     let portable = baseline_simd!(s => search_window::generic::area_sad(s, planes, [0, offset], [stride; 2], size));
     assert_eq!((got, portable), (Some(sad), sad), "{size:?}");
-    let [first, second] = planes.map(|plane| {
-        let wide = plane.iter().map(|&sample| 4 * u16::from(sample) + 3);
-        wide.collect::<Vec<_>>()
-    });
-    let wide = [&first[..], &second[offset..]];
-    let got = refinemv_area_sad_with(crate::test_backend(), wide.map(|area| (area, stride)), size);
-    let portable =
-        baseline_simd!(s => search_window::generic::area_sad_u16(s, wide, [stride; 2], size));
-    assert_eq!((got, portable), (Some(4 * sad), 4 * sad), "wide {size:?}");
+    for scale in [4u16, 257] {
+        let [a, b] =
+            areas.map(|(p, _)| p.iter().map(|&x| u16::from(x) * scale).collect::<Vec<_>>());
+        let wide = [&a[..], &b[..]];
+        let expected = Some(sad * u32::from(scale));
+        let portable = baseline_simd!(s => match size {
+            [12, h] => words::<_, 16>(s, wide, [stride; 2], h),
+            [_, h] => words::<_, 20>(s, wide, [stride; 2], h),
+        });
+        assert_eq!(portable, expected);
+        if scale == 4 {
+            let areas = wide.map(|s| (s, stride));
+            for be in crate::wide_kernels::test_support::host_backends() {
+                assert_eq!(refinemv_area_sad_with(be, areas, size), expected);
+            }
+        }
+    }
 }
 
 #[test]
 fn area_sad_matches_scalar_and_rejects_missing_samples() {
     const LEN: usize = 24 * 22;
-    let mut seed = 0x00a2_2429;
+    let (be, mut seed) = (crate::test_backend(), 0x00a2_2429);
     let mut random = || std::array::from_fn::<_, LEN, _>(|_| crate::lcg_next(&mut seed) as u8);
     let (a, b) = (random(), random());
     let edges = pat_u8(LEN, 24, 2);
@@ -59,17 +64,12 @@ fn area_sad_matches_scalar_and_rejects_missing_samples() {
         check_area_sad([&edges; 2], 24, 1, size);
         check_area_sad([&[0; LEN], &[255; LEN]], 24, 0, size);
         let end = (size[1] - 2) * 24 + size[0].max(16);
-        let sad = |end: usize| {
-            refinemv_area_sad_with(crate::test_backend(), [(&a[..end], 24), (&b, 24)], size)
-        };
+        let sad = |end| refinemv_area_sad_with(be, [(&a[..end], 24), (&b, 24)], size);
         assert!(sad(end).is_some() && sad(end - 1).is_none());
     }
     for size in [[16, 12], [12, 6], [20, 22]] {
         let areas = [(&a[..], 24), (&b[..], 24)];
-        assert_eq!(
-            refinemv_area_sad_with(crate::test_backend(), areas, size),
-            None
-        );
+        assert_eq!(refinemv_area_sad_with(be, areas, size), None);
     }
 }
 

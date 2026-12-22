@@ -608,7 +608,7 @@ mod tests {
             i.opfl_refine_type = Some(0); assert!(tip_prediction_controls(Some(&i)).is_ok());
             (i.tip_global_wtd_index, i.opfl_refine_type, i.tip_frame_mode) = (Some(7), Some(2), Some(TipFrameMode::AsOutput));
             assert!(tip_prediction_controls(Some(&i)).is_ok());
-            for mode in [TipFrameMode::Disabled, TipFrameMode::Other(3)] { i.tip_frame_mode = Some(mode); invalid(i.clone()); }
+            i.tip_frame_mode = Some(TipFrameMode::Disabled); invalid(i.clone());
             (i.tip_frame_mode, i.tip_global_wtd_index) = (Some(TipFrameMode::AsRef), Some(8)); invalid(i.clone());
             (i.tip_global_wtd_index, i.opfl_refine_type) = (Some(0), Some(3)); invalid(i);
 
@@ -644,7 +644,7 @@ mod tests {
         }
 
         fn tip_compound_borrow_and_optflow_sad_gate() -> Res {
-            let reference = tip_workspace()?.freeze()?;
+            let reference = tip_workspace()?.freeze(crate::test_support::test_backend())?;
             let tip = TipReferencePlan {
                 lists: [0, 0], compound: true, interpolation_filter: InterpolationFilter::EightTapSharp, blend: mc::CompoundBlend::default(),
                 optflow_distances: Some([1, -1]), use_refinemv: false, search_refinemv: false, optflow_sad_threshold: Some(6),

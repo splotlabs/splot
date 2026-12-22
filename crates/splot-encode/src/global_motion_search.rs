@@ -8,7 +8,7 @@
 //! (§ 7.13.3.18), which gives one point pair. RANSAC over the pairs keeps the
 //! `ROTZOOM` or `AFFINE` model (the two non-identity `GmType` values AV2
 //! codes) with the most pairs within [`INLIER_SAMPLES`], requiring at least
-//! [`crate::global_motion::MIN_INLIER_PERCENT`] of the pairs to fit, and least squares refits both
+//! [`MIN_INLIER_PERCENT`] of the pairs to fit, and least squares refits both
 //! types to its inliers. Each fit then descends on the coded `gm_params`
 //! lattice: one term at a time moves by a shrinking number of steps while the
 //! luma SAD of the decoder's block warp (§ 7.13.3.19) over a grid of 8x8
@@ -26,8 +26,9 @@ use splot_recon::{
 };
 
 use crate::global_motion::{
-    ALPHA_MAX, ALPHA_STEP, IDENTITY, MIN_CORNER_SAMPLES, MIN_PAIRS, MIN_TEXTURE, Model, PREC, Pair,
-    TRANS_MAX, TRANS_STEP, centroid, linear_motion, quantize, sampler, select_inliers,
+    ALPHA_MAX, ALPHA_STEP, IDENTITY, MIN_CORNER_SAMPLES, MIN_INLIER_PERCENT, MIN_PAIRS,
+    MIN_TEXTURE, Model, PREC, Pair, TRANS_MAX, TRANS_STEP, centroid, linear_motion, quantize,
+    sampler, select_inliers,
 };
 use crate::kernels::{BlockDims, kernels};
 use crate::lookahead::BlockMotion;
@@ -290,12 +291,16 @@ fn warp_sad(frames: &LumaPair<'_>, params: &[i32; 6]) -> Option<u64> {
 }
 
 /// The inliers of the `ROTZOOM` or `AFFINE` hypothesis that most pairs fit;
-/// `None` when fewer than [`MIN_PAIRS`] or [`crate::global_motion::MIN_INLIER_PERCENT`]% of `pairs`
+/// `None` when fewer than [`MIN_PAIRS`] or [`MIN_INLIER_PERCENT`]% of `pairs`
 /// agree.
 fn ransac(pairs: Vec<Pair>, seed: u64) -> Option<Vec<Pair>> {
     let mut next = sampler(seed);
+    let required = (pairs.len() * MIN_INLIER_PERCENT)
+        .div_ceil(100)
+        .max(MIN_PAIRS);
     select_inliers(
         pairs,
+        required,
         ITERATIONS,
         |pairs| {
             let picked =
@@ -304,7 +309,6 @@ fn ransac(pairs: Vec<Pair>, seed: u64) -> Option<Vec<Pair>> {
         },
         INLIER_SAMPLES,
     )
-    .filter(|inliers| inliers.len() >= MIN_PAIRS)
 }
 
 /// The largest frame-corner displacement, in luma samples, produced by the

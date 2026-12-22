@@ -109,7 +109,9 @@ pub use reference::observation::{
 };
 pub use runtime::DecodeRuntimeConfig;
 pub use splot_core::headers::frame::FrameType;
-pub use splot_core::simd::{CpuCapabilities, SelectedBackend, SimdPolicy, UnsupportedBackendError};
+pub use splot_core::simd::{
+    CpuCapabilities, SelectedBackend, SimdBackend, SimdPolicy, UnsupportedBackendError,
+};
 pub use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, TemporalLayerId};
 pub use splot_parallel::{FrameDelay, ThreadCount};
 pub use splot_recon::Y4mFrameRate;

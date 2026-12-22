@@ -833,6 +833,7 @@ fn inspect_frame_obu(
             frame_type,
             long_term_id: core.long_term_id.and_then(|id| u32::try_from(id).ok()),
             lr_frame_filter_class_counts,
+            ccso_planes: RefSlotFacts::saved_ccso_planes(core.ccso_params.as_ref()),
             mlayer_id: obu.header.embedded_layer_id.get(),
             tlayer_id: obu.header.temporal_layer_id.get(),
             num_total_refs,

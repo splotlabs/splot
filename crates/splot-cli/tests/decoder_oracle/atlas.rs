@@ -170,7 +170,8 @@ fn native_and_composite_output_match_independent_goldens() {
                             && canvas.pts() == time
                             && canvas.bit_depth() == depth
                     );
-                    canvas.write_raw(&mut output).expect("write");
+                    let be = rev[0].simd_backend();
+                    canvas.write_raw(be, &mut output).expect("write");
                 }
                 assert_eq!(
                     sha256_hex(&output),
@@ -218,7 +219,7 @@ fn separate_decoders_and_typed_composition_errors() {
         assert!(!Arc::ptr_eq(layout, global_layout(t)));
         comp.compose(layout, time, &[a, t])
             .expect("compose")
-            .write_raw(&mut out)
+            .write_raw(a.simd_backend(), &mut out)
             .expect("write");
     }
     assert_eq!(sha256_hex(&out), ALPHA_8_SHA256);

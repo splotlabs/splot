@@ -6,7 +6,7 @@ use super::*;
 use crate::headers::sequence::MLayerDependencyMap;
 use crate::test_bits::{Bits, bits_bytes, reader_at_zero, tbits};
 fn test_ref_state(slots: &[(usize, u32, u32, u32, u32)]) -> ReferenceHeaderState {
-    let mut state = ReferenceHeaderState::empty(NUM_REF_FRAMES);
+    let mut state = ReferenceHeaderState::empty(MAX_REF_FRAMES);
     for &(idx, w, h, oh, q) in slots {
         let mut f = RefSlotFacts::minimal(w, h, oh);
         f.base_q_idx = q;
@@ -354,7 +354,7 @@ fn inter_implicit_map_one_valid_slot_reaches_shared_tail() {
 }
 #[test]
 fn inter_implicit_map_no_valid_slot_reaches_shared_tail_with_zero_refs() {
-    let rs = ReferenceHeaderState::empty(NUM_REF_FRAMES);
+    let rs = ReferenceHeaderState::empty(MAX_REF_FRAMES);
     let (c, _) = run_inter(
         &implicit_seq(),
         &inter_ctx(),
@@ -433,10 +433,7 @@ fn inter_implicit_map_filtering_and_dependency_cases() {
     let mut rs = test_ref_state(&[(0, 4096, 2304, 8, 0), (3, 4096, 2304, 8, 0)]);
     rs.allowed_frames = Some(1 << 3);
     let m = derive_implicit_ref_map(&seq, &inter_ctx(), Some(&rs), false, None).unwrap();
-    assert_eq!(
-        (m.num_total_refs, m.ref_frame_idx.as_slice()),
-        (1, &[3u32][..])
-    );
+    assert_eq!((m.len(), m.as_slice()), (1, &[3u32][..]));
     let rs = test_ref_state(&[
         (0, 192, 192, 3, 140),
         (1, 192, 192, u32::MAX, 140),
@@ -453,10 +450,7 @@ fn inter_implicit_map_filtering_and_dependency_cases() {
         Some(FrameSize::new(192, 192)),
     )
     .unwrap();
-    assert_eq!(
-        (m.num_total_refs, m.ref_frame_idx.as_slice()),
-        (3, &[0u32, 1, 2][..])
-    );
+    assert_eq!((m.len(), m.as_slice()), (3, &[0u32, 1, 2][..]));
     let mut rs = test_ref_state(&[
         (1, 4096, 2304, 8, 0),
         (2, 4096, 2304, 8, 0),
@@ -468,10 +462,7 @@ fn inter_implicit_map_filtering_and_dependency_cases() {
         ..inter_ctx()
     };
     let m = derive_implicit_ref_map(&seq, &ctx, Some(&rs), false, None).unwrap();
-    assert_eq!(
-        (m.num_total_refs, m.ref_frame_idx.as_slice()),
-        (1, &[2u32][..])
-    );
+    assert_eq!((m.len(), m.as_slice()), (1, &[2u32][..]));
     let mut seq = inter_seq();
     seq.general.max_mlayer_id = EmbeddedLayerId::from_bits(2);
     seq.general.mlayer_dependency_map =
@@ -490,7 +481,7 @@ fn inter_implicit_map_filtering_and_dependency_cases() {
         ctx.obu_mlayer_id = EmbeddedLayerId::from_bits(ml);
         let m = derive_implicit_ref_map(&seq, &ctx, Some(&rs), false, Some(FrameSize::new(64, 64)))
             .unwrap();
-        assert_eq!(&m.ref_frame_idx[..exp.len()], exp);
+        assert_eq!(&m[..exp.len()], exp);
     }
 }
 #[test]
@@ -914,4 +905,90 @@ fn frame_header_core_inter_fixture_reaches_inter_header_complete() {
         ),
         (TxMode::Largest, false, false, false, false, 0, false, false)
     );
+}
+
+#[test]
+fn implicit_map_rank_order_and_eligibility() {
+    let seq = implicit_seq();
+    let mut ctx = inter_ctx();
+    ctx.order_hint = Some(100);
+    let mut rs = test_ref_state(&[
+        (0, 64, 64, 8, 40),
+        (1, 64, 64, 5, 40),
+        (3, 64, 64, 8, 40),
+        (4, 64, 64, RESTRICTED_ORDER_HINT, 40),
+    ]);
+    rs.counters[3] = rs.counters[0];
+    let refs = |state: &ReferenceHeaderState, check, size| {
+        derive_implicit_ref_map(&seq, &ctx, Some(state), check, size).unwrap()
+    };
+    let small = Some(FrameSize::new(64, 64));
+    let large = Some(FrameSize::new(1280, 720));
+    let single = test_ref_state(&[(0, 64, 64, 99, 70)]);
+    for check in [false, true] {
+        assert_eq!(refs(&single, check, small).as_slice(), [0]);
+        assert!(refs(&test_ref_state(&[]), check, small).is_empty());
+    }
+    let tie = test_ref_state(&[(0, 64, 64, 99, 40), (1, 64, 64, 101, 40)]);
+    assert_eq!(refs(&tie, false, None).as_slice(), [0, 1]);
+    assert_eq!(refs(&rs, false, None).as_slice(), [0, 1]);
+    assert_eq!(refs(&rs, true, small).as_slice(), [0, 1, 4]);
+    assert_eq!(refs(&rs, true, large).as_slice(), [4]);
+    rs.allowed_frames = Some(!1);
+    assert_eq!(refs(&rs, true, small).as_slice(), [1, 4]);
+    rs.allowed_frames = Some(1 << 3);
+    assert!(refs(&rs, false, None).is_empty());
+    let mut full = ReferenceHeaderState::empty(8);
+    for i in 0..8 {
+        let mut f = RefSlotFacts::minimal(64, 64, 90 - i * 3);
+        f.base_q_idx = 50 + i;
+        full.slots[i as usize] = RefSlotState::Valid(f);
+        full.counters[i as usize] = i;
+    }
+    let ranked = refs(&full, false, None);
+    assert_eq!(ranked.as_slice(), [0, 1, 2, 3, 4, 5, 6]);
+    let mut temporal = test_ref_state(&[
+        (0, 64, 64, 8, 40),
+        (1, 64, 64, 9, 40),
+        (2, 64, 64, RESTRICTED_ORDER_HINT, 40),
+    ]);
+    for (s, id) in temporal.slots[..3].iter_mut().zip([0, 2, 3]) {
+        s.facts_mut().unwrap().tlayer_id = id;
+    }
+    let mut seq = seq;
+    seq.general.tlayer_dependency_map = crate::headers::sequence::TLayerDependencyMap::default_for(
+        TemporalLayerId::from_bits(3),
+        EmbeddedLayerId::BASE,
+    );
+    ctx.obu_tlayer_id = TemporalLayerId::from_bits(1);
+    let m = derive_implicit_ref_map(&seq, &ctx, Some(&temporal), true, small).unwrap();
+    assert_eq!(m.as_slice(), [0]);
+}
+#[test]
+fn implicit_map_uses_default_size_only_when_known() {
+    let seq = implicit_seq();
+    let rs = test_ref_state(&[(1, 64, 64, 0, 40), (4, 64, 64, RESTRICTED_ORDER_HINT, 40)]);
+    for (size, expected, stop) in [
+        (None, 1, InterStop::UnmodeledDerivation),
+        (
+            Some(FrameSize::new(1280, 720)),
+            4,
+            InterStop::ReachedSharedTail,
+        ),
+    ] {
+        let ctx = InterFrameContext {
+            default_frame_size: size,
+            ..inter_ctx()
+        };
+        let (c, _) = run_inter(
+            &seq,
+            &ctx,
+            Some(&rs),
+            false,
+            |b| tbits! {b; raw("00"), f(0,8),raw("000010")},
+        );
+        assert_eq!(c.stop, Some(stop));
+        assert_eq!(c.num_total_refs, Some(1));
+        assert_eq!(c.ref_frame_idx.as_slice(), [expected]);
+    }
 }

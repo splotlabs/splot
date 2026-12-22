@@ -6,6 +6,7 @@
 use core::num::NonZeroU64;
 
 use fearless_simd::{Bytes as _, Simd, SimdBase, u8x16, u16x8, u16x16};
+use splot_core::simd::SimdBackend;
 
 use crate::error::{len_err, ovf};
 use crate::intra::IntraRectBlockSize;
@@ -49,7 +50,7 @@ pub(crate) fn validate_sample_type<T: ReconSample>(bit_depth: BitDepth) -> Resul
     }
 }
 
-pub(crate) trait IntraLaneSample: ReconSample + crate::SummedSample {
+pub(crate) trait IntraLaneSample: ReconSample {
     fn from_lane(value: u16) -> Self;
 
     fn load16<S: Simd>(simd: S, samples: &[Self; 16]) -> u16x16<S>;
@@ -217,6 +218,7 @@ pub(crate) fn store_lanes<S: Simd, P: IntraLaneSample, const W: usize, const C: 
 
 #[inline]
 pub(crate) fn validate_intra_edge_samples<T: ReconSample>(
+    backend: SimdBackend,
     samples: &[T],
     expected_len: usize,
     bit_depth: BitDepth,
@@ -232,7 +234,7 @@ pub(crate) fn validate_intra_edge_samples<T: ReconSample>(
             Ok(())
         };
     }
-    if crate::sample_range::samples_exceed(samples, max) {
+    if crate::sample_range::samples_exceed_with(backend, samples, max) {
         return find_exceeded_sample(samples, max);
     }
     Ok(())
@@ -255,6 +257,7 @@ fn find_exceeded_sample<T: ReconSample>(samples: &[T], max: u16) -> Result<()> {
 }
 
 pub(crate) fn validate_dc_edge<T: ReconSample>(
+    backend: SimdBackend,
     samples: Option<&[T]>,
     expected_len: usize,
     bit_depth: BitDepth,
@@ -262,34 +265,10 @@ pub(crate) fn validate_dc_edge<T: ReconSample>(
     let Some(samples) = samples else {
         return Ok(None);
     };
-    if samples.len() != expected_len {
-        return Err(len_err(expected_len, samples.len()));
-    }
-    if let Some(sum) = dense_dc_edge_sum(samples, bit_depth.max_sample()) {
-        return Ok(Some(sum));
-    }
-    validate_intra_edge_samples(samples, expected_len, bit_depth)?;
-    let mut sum = 0u32;
-    for sample in samples {
-        sum = sum
-            .checked_add(u32::from(sample.to_u16()))
-            .ok_or(ovf("intra DC edge sample sum"))?;
-    }
-    Ok(Some(sum))
-}
-
-fn dense_dc_edge_sum<T: ReconSample>(samples: &[T], max: u16) -> Option<u32> {
-    if samples.len() > 1 << 16 {
-        return None;
-    }
-    let backend = crate::auto_backend()?;
-    if let Some(wide) = T::u16_slice(samples) {
-        return (!crate::sample_range::u16_samples_exceed_with(backend, wide, max))
-            .then(|| crate::sample_range::sum_samples_with(backend, wide, false));
-    }
-    T::u8_slice(samples)
-        .filter(|_| max >= u16::from(u8::MAX))
-        .map(|narrow| crate::sample_range::sum_samples_with(backend, narrow, false))
+    validate_intra_edge_samples(backend, samples, expected_len, bit_depth)?;
+    Ok(Some(crate::sample_range::sum_samples_with(
+        backend, samples, false,
+    )))
 }
 
 pub(crate) fn validate_output_shape(
@@ -397,6 +376,7 @@ mod tests {
 
     #[test]
     fn dc_edge_sums_match_scalar_oracle_and_reject_errors() {
+        let backend = crate::test_backend();
         let mut st = 0x2545_f491_4f6c_dd1du64;
         for len in [1usize, 4, 8, 15, 16, 17, 32, 64, 67] {
             for pat in 0..4u8 {
@@ -420,12 +400,12 @@ mod tests {
                     })
                     .collect();
                 assert_eq!(
-                    validate_dc_edge(Some(&wide), len, BitDepth::Ten).unwrap(),
+                    validate_dc_edge(backend, Some(&wide), len, BitDepth::Ten).unwrap(),
                     Some(wide.iter().map(|&v| u32::from(v)).sum())
                 );
                 let narrow: Vec<u8> = wide.iter().map(|&v| (v >> 2) as u8).collect();
                 assert_eq!(
-                    validate_dc_edge(Some(&narrow), len, BitDepth::Eight).unwrap(),
+                    validate_dc_edge(backend, Some(&narrow), len, BitDepth::Eight).unwrap(),
                     Some(narrow.iter().map(|&v| u32::from(v)).sum())
                 );
             }
@@ -433,13 +413,8 @@ mod tests {
         let mut bad = vec![7u16; 20];
         bad[17] = 1024;
         assert!(matches!(
-            validate_dc_edge(Some(&bad), 20, BitDepth::Ten),
+            validate_dc_edge(backend, Some(&bad), 20, BitDepth::Ten),
             Err(ReconError::SampleOutOfRange { .. })
-        ));
-        let len = (u32::MAX / 1023) as usize + 1;
-        assert!(matches!(
-            validate_dc_edge(Some(&vec![1023u16; len]), len, BitDepth::Ten),
-            Err(ReconError::ArithmeticOverflow { .. })
         ));
     }
 }

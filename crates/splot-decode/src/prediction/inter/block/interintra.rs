@@ -89,12 +89,12 @@ inter_fns! {
             let samples = &mut scratch.samples[sample_start..];
             match mode {
                 InterIntraMode::Dc if enable_ibp && !(w == 4 && h == 4) => predict_intra_ibp_dc_rect_into_with(backend, bit_depth, size, dc_edges, samples, w)?,
-                InterIntraMode::Dc => samples.fill(predict_intra_dc_rect_value(bit_depth, size, dc_edges)?),
+                InterIntraMode::Dc => samples.fill(predict_intra_dc_rect_value(backend, bit_depth, size, dc_edges)?),
                 InterIntraMode::Vertical | InterIntraMode::Horizontal => {
                     let vertical = mode == InterIntraMode::Vertical;
                     let edge = interintra_cardinal_edge(vertical, dc_edges, if vertical { w } else { h }, bit_depth, &mut scratch.fallback_edge)?;
                     let (dir, prep) = if vertical { (IntraCardinalDirection::Vertical, IntraDirectionalAngleEdges::above(edge)) } else { (IntraCardinalDirection::Horizontal, IntraDirectionalAngleEdges::left(edge)) };
-                    predict_intra_cardinal_directional_rect_into(bit_depth, size, dir, prep, samples, w)?;
+                    predict_intra_cardinal_directional_rect_into(backend, bit_depth, size, dir, prep, samples, w)?;
                 }
                 InterIntraMode::Smooth => {
                     let sb_mask = block_decoded.sb_size4().saturating_sub(1);

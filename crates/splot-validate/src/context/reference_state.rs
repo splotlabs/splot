@@ -177,6 +177,33 @@ impl ValidatorContext {
             );
             emit_err!(rep, off, "frame-header/ras-ref-long-term-id-not-in-use", "6.17.2"; "OBU_RAS_FRAME ref_frame_idx selects reference slot {idx} whose modeled {desc} is not in the frame's ref_long_term_id list {:?} (§6.17.2: long_term_id_in_use(RefLongTermId[ref_frame_idx[i]]) must equal 1 — a RAS frame may reference only long-term frames it lists)", c.ref_long_term_ids);
         }
+        let reference = |i: usize| {
+            let slot = *inter.ref_frame_idx.get(i)?;
+            Some(self.ref_slot(x, slot as usize))
+        };
+        for (plane, p) in c.lr_params.iter().flat_map(|lr| &lr.planes).enumerate() {
+            let Some(i) = p.rst_ref_pic_idx else { continue };
+            let has_no_filters = |f: &RefSlotFacts| f.lr_filter_plane(plane).is_none();
+            check_err!(reference(i.into()).is_none_or(|s| s.facts().is_some_and(has_no_filters)) => rep, off, "frame-header/lr-ref-without-frame-filters", "6.17.7.7"; "temporal_pred_flag is 1 for plane {plane}, but rst_ref_pic_idx {i} selects no reference with RefFrameFiltersOn equal to 1");
+        }
+        let size_8x8 = |width: u32, height: u32| (width.div_ceil(8), height.div_ceil(8));
+        let size = c.frame_size.map(|s| size_8x8(s.width, s.height));
+        for (plane, p) in c.ccso_params.iter().flat_map(|c| &c.planes).enumerate() {
+            use RefSlotState::Valid;
+            let Some(i) = p.ccso_ref_idx else { continue };
+            let defect = match reference(i as usize) {
+                None => "it is not less than NumTotalRefs",
+                Some(Valid(f)) if !f.ccso_planes[plane] => "SavedCcsoPlanes is 0",
+                Some(Valid(f)) if f.order_hint == RESTRICTED_ORDER_HINT => {
+                    "RefOrderHint is RESTRICTED_OH"
+                }
+                Some(Valid(f)) if p.sb_reuse_ccso && size != Some(size_8x8(f.width, f.height)) => {
+                    "RefMiRows or RefMiCols differs"
+                }
+                _ => continue,
+            };
+            emit_err!(rep, off, "frame-header/ccso-ref-not-reusable", "6.17.7.8"; "ccso_ref_idx {i} for plane {plane} selects no reusable reference: {defect}");
+        }
         if inter
             .tip_frame_mode
             .is_some_and(|m| m != TipFrameMode::Disabled)

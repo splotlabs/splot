@@ -973,7 +973,7 @@ mod tests {
         pools.retire_idle();
         pools.drain(&rows);
         let eight_slot = PipelineFrameSlot::Eight(RefFrameSlot::<u8>::completed(SharedFrame::new(decoded_frame(8, 8))));
-        let ten_slot = PipelineFrameSlot::Ten(RefFrameSlot::<u16>::completed(SharedFrame::new(crate::test_support::yuv420_workspace_with(BitDepth::Ten, 8, 8, 0).freeze().expect("ten frame"))));
+        let ten_slot = PipelineFrameSlot::Ten(RefFrameSlot::<u16>::completed(SharedFrame::new(crate::test_support::yuv420_workspace_with(BitDepth::Ten, 8, 8, 0).freeze(crate::test_support::test_backend()).expect("ten frame"))));
         pools.recycle_frame_filter_records(&eight_slot, FrameFilterRecords::default());
         pools.recycle_frame_filter_records(&ten_slot, FrameFilterRecords::default());
         assert!(pools.eight.is_none() && pools.ten.is_none());

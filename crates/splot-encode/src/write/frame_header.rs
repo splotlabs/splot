@@ -19,9 +19,6 @@ pub fn write_frame_header_prefix(
 ) -> WriteResult<()> {
     writer.draft(|w| {
         let reject = |what: &'static str| Err(WriteError::NonCanonicalFrameHeader { what });
-        if !prefix.is_first {
-            return reject("is_first");
-        }
         if prefix.is_key_frame != derive_key_frame(prefix.obu_type) {
             return reject("is_key_frame");
         }

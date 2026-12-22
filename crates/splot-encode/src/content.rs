@@ -546,6 +546,9 @@ impl FrameHash {
         monochrome: bool,
         (xlayer, mlayer, tlayer): (ExtendedLayerId, EmbeddedLayerId, TemporalLayerId),
     ) -> Result<Vec<u8>> {
+        let backend = crate::simd_backend().ok_or(Error::Unsupported {
+            what: "SIMD backend",
+        })?;
         let planes = &planes[..if monochrome { 1 } else { 3 }];
         let mut frame = Md5::new();
         let mut plane_hashes = Vec::new();
@@ -555,7 +558,7 @@ impl FrameHash {
                 Self::Frame => &mut frame,
                 Self::PerPlane => &mut hasher,
             };
-            for_each_sample_byte_chunk(bit_depth, plane, |bytes| target.update(bytes));
+            for_each_sample_byte_chunk(backend, bit_depth, plane, |bytes| target.update(bytes));
             if self == Self::PerPlane {
                 plane_hashes.push(hasher.finalize().into());
             }

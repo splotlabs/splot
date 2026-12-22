@@ -261,9 +261,9 @@ pub enum PictureFrame<'a> {
 }
 impl PictureFrame<'_> {
     def_fns! {
-        /// Visits the visible raw sample bytes in plane order without copying the frame.
-        pub fn for_each_visible_byte_chunk(self, visit: impl FnMut(&[u8])) => {
-            match self { Self::Eight(fr) => fr.for_each_visible_byte_chunk(visit), Self::Ten(fr) => fr.for_each_visible_byte_chunk(visit) }
+        /// Visits the visible raw sample bytes in plane order using `backend`, without copying the frame.
+        pub fn for_each_visible_byte_chunk(self, backend: SimdBackend, visit: impl FnMut(&[u8])) => {
+            match self { Self::Eight(fr) => fr.for_each_visible_byte_chunk(backend, visit), Self::Ten(fr) => fr.for_each_visible_byte_chunk(backend, visit) }
         };
     }
 }
@@ -317,6 +317,7 @@ impl Picture {
         "Caller data of the temporal unit that coded or showed this picture." #[must_use] const fn props(&self) -> DataProps => self.meta.props;
         "Coded, display, and sequence header locations for this picture." #[must_use] const fn provenance(&self) -> PictureProvenance => self.meta.provenance;
         "Content interpretation in effect for this picture (AV2 § 5.15)." #[must_use] const fn content_interpretation(&self) -> Option<&ContentInterpretation> => self.meta.content_interpretation.as_ref();
+        "The SIMD backend of the decoder that made this picture, for the output functions that take one." #[must_use] const fn simd_backend(&self) -> SimdBackend => self.backend;
         "Borrows the decoded frame without a copy." #[must_use] fn decoded_frame(&self) -> Option<PictureFrame<'_>> => self.samples.as_ref().map(PipelineDecodedFrame::as_picture_frame);
         "Applicable global and local atlas associations in source order." #[must_use] fn atlas_associations(&self) -> &[crate::AtlasAssociation] => &self.meta.atlas;
         "Metadata units that apply to this picture, in source order (AV2 § 6.16.3). A persistent unit replaces the older one of its type. Units with a reserved type, persistence or layer mode are absent." #[must_use] fn metadata(&self) -> &[MetadataUnit] => self.meta.metadata.as_deref().unwrap_or_default();
@@ -419,7 +420,7 @@ impl Decoder {
         /// Returns the errors from [`Self::new`].
         #[cfg(feature = "block-evidence")]
         pub fn new_with_block_evidence(settings: DecoderSettings, request: BlockEvidenceRequest) -> Result<(Self, BlockEvidenceCapture)> => {
-            let ev = Arc::new(BlockEvidenceState::new(request));
+            let ev = Arc::new(BlockEvidenceState::new(request, splot_core::simd::resolve_backend(settings.simd_policy)?));
             let dec = Self::open(&settings, crate::ExternalAtlases::default(), None, Some(Arc::clone(&ev)))?;
             Ok((dec, BlockEvidenceCapture(ev)))
         };

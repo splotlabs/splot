@@ -341,7 +341,7 @@ fn decode_raw_film_grain_layers_and_operating_points() {
                 DecodeOptions::default().with_operating_point_selection(op),
                 |f| {
                     let mut raw = Vec::new();
-                    f.for_each_visible_byte_chunk(|c| raw.extend_from_slice(c));
+                    f.for_each_visible_byte_chunk(ctx1.simd_backend(), |c| raw.extend(c));
                     common::sha256_hex(&raw)
                 },
             )

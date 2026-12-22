@@ -60,8 +60,6 @@ pub_structs! {
         pub match_index: u8,
         /// `merged_param`: the coefficients are those of the prediction.
         pub merged: bool,
-        /// Always 0.
-        pub ref_bank: u8,
         /// `wiener_ns_length`: selects the coefficients that are signaled; `None` with `merged`.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub subset: Option<u8>,
@@ -134,7 +132,7 @@ pub(super) fn parse_frame_wiener_ns_filter<O: SyntaxObserver>(
         }
         let mut merged = crate::tile::InlineVec::<bool, MAX_WIENER_NS_CLASSES>::default();
         for c in 0..num_classes {
-            let flag = sr.in_loop_item("class", c, |sr| sr.read_flag("wiener_ns_merged"))?;
+            let flag = sr.in_loop_item("class", c, |sr| sr.read_flag("merged_param"))?;
             merged
                 .push(flag)
                 .ok_or(crate::error::Error::Unimplemented {
@@ -169,7 +167,7 @@ pub(super) fn parse_frame_wiener_ns_filter<O: SyntaxObserver>(
                         val = if tap_present(pi, usize::from(subset.unwrap_or(0)), j) {
                             let min = i32::from(WIENER_NS_TAPS_MIN[pi][j]);
                             let k = u32::from(WIENER_NS_TAPS_K[pi][j]);
-                            sr.read_subexp("wiener_ns_coeff", |r| {
+                            sr.read_subexp("FrameLrWienerNs", |r| {
                                 decode_signed_subexp_with_ref(
                                     r,
                                     min,
@@ -192,7 +190,6 @@ pub(super) fn parse_frame_wiener_ns_filter<O: SyntaxObserver>(
                 Ok(WienerNsFrameFilterClass {
                     match_index: match_indices[c] as u8,
                     merged: merged[c],
-                    ref_bank: 0,
                     subset,
                     wiener_ns_uv_sym: uv_sym,
                     coeffs,
@@ -397,13 +394,12 @@ fn read_match_indices<O: SyntaxObserver>(
     for c in 0..num_classes {
         let m = sr.in_loop_item("class", c, |sr| {
             let pred = predict_group(c, &out, counts);
-            let group = if only_group_available(counts, pred)
-                || sr.read_bit("wiener_ns_match_group_diff")? == 0
+            let group = if only_group_available(counts, pred) || sr.read_bit("use_alt_group")? == 0
             {
                 pred
             } else if let Some(z) = first_zero_group(counts, pred) {
                 3usize.saturating_sub(pred + z)
-            } else if sr.read_bit("wiener_ns_match_group_bit")? != 0 {
+            } else if sr.read_bit("group_bit")? != 0 {
                 [2usize, 2, 1][pred]
             } else {
                 [1usize, 0, 0][pred]
@@ -413,7 +409,7 @@ fn read_match_indices<O: SyntaxObserver>(
             if n == 1 {
                 Ok(base)
             } else {
-                let d = sr.read_subexp("wiener_ns_match_index", |r| {
+                let d = sr.read_subexp("matchIndices", |r| {
                     decode_signed_subexp_with_ref(
                         r,
                         base as i32,
@@ -604,7 +600,7 @@ mod tests {
         assert!(
             bank.classes
                 .iter()
-                .all(|c| c.merged && c.ref_bank == 0 && c.coeffs.as_ref() == [0; 16])
+                .all(|c| c.merged && c.coeffs.as_ref() == [0; 16])
         );
     }
     #[test]

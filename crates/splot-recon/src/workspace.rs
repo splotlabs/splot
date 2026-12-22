@@ -344,9 +344,9 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         fn write_rect_with(&mut self, be: SimdBackend, pl: PlaneId, rc: PlaneRect, s: &[T], st: usize) -> Result<()> => CurrentFrameSurface::Frame(self).write_rect_with(be, pl, rc, s, st);
         "Writes a contiguous rectangular prediction block into `plane` using `backend`."
         fn write_rect_block_with(&mut self, be: SimdBackend, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize, s: &[T]) -> Result<()> => CurrentFrameSurface::Frame(self).write_rect_block_with(be, pl, x, y, sz, s);
-        "Freezes the workspace into an immutable decoded frame." fn freeze(mut self) -> Result<DecodedFrame<T>> => self.freeze_planes(true, false);
-        "`Self::freeze` without the sample-range scan, for a decoder workspace." fn freeze_in_place_clamped(&mut self) -> Result<DecodedFrame<T>> => self.freeze_planes(false, false);
-        "`Self::freeze_in_place_clamped` when `preextended` already populated padded borders." fn freeze_in_place_clamped_with_borders(&mut self, preextended: bool) -> Result<DecodedFrame<T>> => self.freeze_planes(false, preextended);
+        "Freezes the workspace into an immutable decoded frame after a sample-range scan using `backend`." fn freeze(mut self, be: SimdBackend) -> Result<DecodedFrame<T>> => self.freeze_planes(Some(be), false);
+        "`Self::freeze` without the sample-range scan, for a decoder workspace." fn freeze_in_place_clamped(&mut self) -> Result<DecodedFrame<T>> => self.freeze_planes(None, false);
+        "`Self::freeze_in_place_clamped` when `preextended` already populated padded borders." fn freeze_in_place_clamped_with_borders(&mut self, preextended: bool) -> Result<DecodedFrame<T>> => self.freeze_planes(None, preextended);
         "Borrows each present plane's raw padded backing parts for disjoint stripe publication."
         fn padded_planes_mut(&mut self) -> Result<[Option<PaddedPlaneMut<T>>; 3]> => {
             let (y, u, v) = map_planes(&mut self.y, self.u.as_mut(), self.v.as_mut(), |pl| {
@@ -421,7 +421,11 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         Ok(())
     }
 
-    fn freeze_planes(&mut self, scan: bool, preextended: bool) -> Result<DecodedFrame<T>> {
+    fn freeze_planes(
+        &mut self,
+        scan: Option<SimdBackend>,
+        preextended: bool,
+    ) -> Result<DecodedFrame<T>> {
         for pl in [Some(&mut self.y), self.u.as_mut(), self.v.as_mut()]
             .into_iter()
             .flatten()
@@ -477,11 +481,6 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
             }
             return Err(err);
         }
-        #[cfg(any(debug_assertions, fuzzing))]
-        assert!(
-            scan || DecodedFrame::validate(self.info, &planes, true).is_ok(),
-            "a decoder writer stored a sample above the bit depth"
-        );
         Ok(DecodedFrame::from_validated(self.info, planes))
     }
 

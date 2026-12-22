@@ -5,7 +5,7 @@
 #![allow(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 
 use crate::error::ovf;
-use crate::{PlaneSize, ReconError, Result};
+use crate::{PlaneSize, ReconError, Result, SummedSample};
 
 /// AV2 decoded sample bit depth from § 6.4.1 Table 6.3.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -132,7 +132,7 @@ mod private {
 
 /// Sealed decoded sample storage type supported by `splot-recon`.
 pub trait ReconSample:
-    crate::plane_pool::PooledPlaneSamples + private::Sealed + Copy + Default + Send + Sync + 'static
+    crate::plane_pool::PooledPlaneSamples + SummedSample + private::Sealed + Send + Sync + 'static
 {
     /// Human-readable Rust type name used in diagnostics.
     const TYPE_NAME: &'static str;
