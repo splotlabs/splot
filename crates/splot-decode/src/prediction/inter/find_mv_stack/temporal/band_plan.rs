@@ -188,21 +188,17 @@ impl TemporalMvView<'_> {
             Some(project_mv(mv, dist, offset))
         };
 
-        pub(in super::super) fn derive_spatial_mv(&self, dst_ref: i8, cand_ref: i8, cand_mv: MotionVector, y8: usize, x8: usize) -> Option<MotionVector> => {
-            let (dst, cand) = (usize::try_from(dst_ref).ok()?, usize::try_from(cand_ref).ok()?);
-            if let (Some(dmv), Some(ct)) = (self.trajectory_cell(dst, y8, x8), self.trajectory_cell(cand, y8, x8)) {
-                return Some(derive_mv_from_trajectories(cand_mv, dmv, ct));
-            }
-            self.context.order_hint_mv_context().derive_spatial_mv(dst_ref, cand_ref, cand_mv)
+        /// The trajectories of the references `refs` through a block position; `None` when one has none.
+        pub(in super::super) fn trajectories[const N: usize](&self, refs: [i8; N], (y8, x8): (usize, usize)) -> Option<[MotionVector; N]> => {
+            let mut own = [MotionVector::ZERO; N];
+            for (mv, reference) in own.iter_mut().zip(refs) { *mv = self.trajectory_cell(usize::try_from(reference).ok()?, y8, x8)?; }
+            Some(own)
         };
 
-        pub(in super::super) fn derive_compound_spatial_mvs(&self, dst_refs: [i8; 2], cand_ref: i8, cand_mv: MotionVector, y8: usize, x8: usize) -> Option<[MotionVector; 2]> => {
-            let ct = self.trajectory_cell(usize::try_from(cand_ref).ok()?, y8, x8)?;
-            let mut out = [MotionVector::ZERO; 2];
-            for (i, dr) in dst_refs.into_iter().enumerate() {
-                out[i] = derive_mv_from_trajectories(cand_mv, self.trajectory_cell(usize::try_from(dr).ok()?, y8, x8)?, ct);
-            }
-            Some(out)
+        /// Moves the vector `mv` a neighbour codes to `ref_frame` onto each of the trajectories `own` of a block position.
+        pub(in super::super) fn follow_trajectories[const N: usize](&self, own: [MotionVector; N], ref_frame: i8, mv: MotionVector, at8: (usize, usize)) -> Option<[MotionVector; N]> => {
+            let [from] = self.trajectories([ref_frame], at8)?;
+            Some(own.map(|own| derive_mv_from_trajectories(mv, own, from)))
         };
 
         #[inline]

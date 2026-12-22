@@ -61,9 +61,9 @@ impl WarpParamBank {
             let new_row = self.current_sb.is_none_or(|(r, _)| r != sb.0);
             (self.current_sb, self.sb_hits) = (Some(sb), 0);
             if new_row { self.sizes.fill(0); }
-            seed_walk_from_row_above(grid, sb.0 * sb_size4, sb.1 * sb_size4, sb_size4, |cell| {
-                if cell.flags.is_warp() && let Some(params) = cell.motion.warp_params() {
-                    self.update(cell.flags.ref_frame0(), params);
+            seed_walk_from_row_above(grid, sb.0 * sb_size4, sb.1 * sb_size4, sb_size4, |leaf| {
+                if leaf.flags.is_warp() && let Some(params) = grid.splat(leaf, 0) {
+                    self.update(leaf.flags.ref_frame0(), params);
                 }
             });
         };

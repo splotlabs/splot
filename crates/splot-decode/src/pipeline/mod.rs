@@ -284,6 +284,7 @@ pub(crate) fn decode_key_frame(
     let mut pools = frame_tasks::RowPools::new(1, 1, &buffers);
     let mut ring = inflight::InflightRing::new(NonZeroUsize::MIN, buffers, 1);
     let mut frames = FrameStore::new(ring.capacity());
+    let core = frames.share_core(core)?;
     let decoded = crate::test_support::with_auto_backend!(backend => decode_key_frame_with_effects(
         None, backend, &mut pools, &mut ring, &mut frames, None, 0, bytes.into(), options,
         candidate, frame_envelope, core, sequence, frame_rate, display_grain, None,
@@ -405,12 +406,11 @@ def_fns! {
         rows: Option<&DecoderRowScheduler>, backend: splot_core::simd::SimdBackend, pools: &mut frame_tasks::RowPools,
         ring: &mut inflight::InflightRing, frames: &mut FrameStore, split: Option<(&UnitBytes, &mut Option<Arc<SequenceHeader>>)>,
         fidx: usize, bytes: SourceBytes<'_>, options: &DecodeOptions, cand: &DecodePlannedObu, env: ObuEnvelope<'_>,
-        core: FrameHeaderCore, seq: &SequenceHeader, frame_rate: PipelineFrameRate, display_grain: Option<ActiveFilmGrain>,
+        core: Arc<FrameHeaderCore>, seq: &SequenceHeader, frame_rate: PipelineFrameRate, display_grain: Option<ActiveFilmGrain>,
         user_qm: Option<FrameUserQmLevels>, output_effects: FrameOutputEffects, props: crate::DataProps,
         provenance: PictureProvenance, #[cfg(feature = "block-evidence")] observation: FrameObservation,
     ) -> Result<PipelineFrame> => {
         let _user_qm = FrameUserQmScope::install(user_qm);
-        let core = frames.share_core(core)?;
         #[cfg(feature = "block-evidence")]
         let split = allow_split(split, &observation);
         let (slot, core, products, motion) = if let (Some(rows), Some((unit, shared_seq))) = (rows, split)
@@ -871,12 +871,13 @@ impl RunCtx<'_, '_> {
             let effects = self.xlayers.finish_frame(env, true, env.header.embedded_layer_id)?;
             self.admit_core(xlayer, &core)?;
             let fidx = self.frames.len();
+            let core = self.frames.share_core(core)?;
             let frame = {
                 let layer = self.xlayers.active_mut(xlayer)?;
                 decode_key_frame_with_effects(
                     self.session.rows(), self.session.backend().backend(), self.pools, self.ring, self.frames,
                     Some((&input.bytes, &mut layer.shared_sequence)), fidx, input.bytes.view(), self.options, cand, env,
-                    core.clone(), &layer.sequence, frame_rate, grain, user_qm, effects, input.props,
+                    Arc::clone(&core), &layer.sequence, frame_rate, grain, user_qm, effects, input.props,
                     PictureProvenance::direct(display, seq_loc),
                     #[cfg(feature = "block-evidence")] select_evidence(self.session, display, seq_loc, env.header),
                 )?

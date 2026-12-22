@@ -354,9 +354,10 @@ test_fns! {
         let mk_traj = |v| { let mut f = TrajectoryMotionField::new(2, 2).unwrap(); f.set(0, 0, v); f };
         let mut ctx = tip_context(4, vec![Some(0), Some(9), Some(6)], 2, 2);
         ctx.trajectories = Some(TrajectoryState::from_fields(&[mk_traj(mv(-10, -192)), mk_traj(mv(12, 240)), mk_traj(mv(-8, 100))]));
-        assert_eq!(ctx.derive_spatial_mv(1, 0, mv(-12, -67), 0, 0), Some(mv(10, 365)));
-        assert_eq!(ctx.derive_compound_spatial_mvs([1, 2], 0, mv(-12, -67), 0, 0), Some([mv(10, 365), mv(-10, 225)]));
-        assert_eq!(tip_context(10, vec![Some(8), Some(6)], 2, 2).derive_spatial_mv(0, 1, mv(8, 12), 0, 0), Some(mv(4, 6)));
+        let own = ctx.view().trajectories([1, 2], (0, 0)).unwrap();
+        assert_eq!(ctx.view().follow_trajectories(own, 0, mv(-12, -67), (0, 0)), Some([mv(10, 365), mv(-10, 225)]));
+        let hinted = tip_context(10, vec![Some(8), Some(6)], 2, 2);
+        assert_eq!((hinted.view().trajectories([0], (0, 0)), hinted.order_hint_mv_context().derive_spatial_mv(0, 1, mv(8, 12))), (None, Some(mv(4, 6))));
 
         let st = ref_state(&[true; 3], &[3, u32::MAX, u32::MAX]);
         let (hints, restricted) = (reference_order_hints(&[0, 1, 2], &st), restricted_reference_mask(&[0, 1, 2], &st));
