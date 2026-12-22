@@ -156,13 +156,13 @@ impl FilterSetupCore {
             let Some(plane) = self.core.lr_params.as_ref().and_then(|lp| lp.planes.first()).filter(|p| active && matches!(p.restoration_type, FrameRestorationType::WienerNonsep | FrameRestorationType::PcWiener | FrameRestorationType::Switchable)) else { return Ok(()); };
             let qindex = self.core.quantization_params.as_ref().ok_or(crate::error::DecodeHeaderStateError::InvalidSelectableTransformRecords)?.base_q_idx;
             let fset = pc_wiener_filter_set_index(qindex);
-            let frame_coeffs = (plane.restoration_type != FrameRestorationType::PcWiener && plane.frame_filters_on).then(|| { let n = usize::from(plane.num_filter_classes.unwrap_or(1)); luma_lr_frame_coeffs(plane, n).map(|c| (c, n)) }).transpose()?;
+            let frame_coeffs = (plane.restoration_type != FrameRestorationType::PcWiener && plane.frame_filters_on).then(|| luma_lr_frame_coeffs(plane)).transpose()?;
             let (start_y, end_y) = y_range.ok_or_else(err)?;
             for block in blocks.iter().filter_map(|b| lr_block_in_rows(b, start_y, end_y)) {
                 let unit_coeffs;
                 let kind = match block.restoration_type {
                     LrUnitRestorationType::PcWiener => LumaLrKind::PcWiener { filter_set_index: fset },
-                    LrUnitRestorationType::WienerNonsep => if let Some((coeffs, num_classes)) = frame_coeffs.as_ref() { LumaLrKind::WienerNonsep { num_classes: *num_classes, filter_set_index: fset, coeffs } } else { unit_coeffs = [lr_unit_coeffs(grids.lr_unit_filters, &block)?]; LumaLrKind::WienerNonsep { num_classes: 1, filter_set_index: 0, coeffs: &unit_coeffs } },
+                    LrUnitRestorationType::WienerNonsep => if let Some(coeffs) = frame_coeffs.as_ref() { LumaLrKind::WienerNonsep { num_classes: coeffs.len(), filter_set_index: fset, coeffs } } else { unit_coeffs = [lr_unit_coeffs(grids.lr_unit_filters, &block)?]; LumaLrKind::WienerNonsep { num_classes: 1, filter_set_index: 0, coeffs: &unit_coeffs } },
                     LrUnitRestorationType::None => return Err(err()),
                 };
                 let clipped = clipped_lr_source_block(&block, self.luma_width, self.luma_height, self.luma_width, self.luma_height)?;
@@ -308,9 +308,9 @@ def_fns! {
         _ => super::lr_pipeline_state_error(),
     };
     fn lr_window_error(error: ReconError) -> crate::error::DecodeError => lr_err(error, None);
-    fn luma_lr_frame_coeffs(plane: &LrPlaneParams, num_classes: usize) -> Result<LrFrameCoeffs> => {
+    fn luma_lr_frame_coeffs(plane: &LrPlaneParams) -> Result<LrFrameCoeffs> => {
         let err = super::lr_pipeline_state_error;
-        let bank = plane.frame_filter_bank.as_ref().filter(|b| num_classes > 0 && b.classes.len() == num_classes).ok_or_else(err)?;
+        let bank = plane.frame_filter_bank.as_ref().filter(|b| plane.num_filter_classes.is_some_and(|n| n > 0 && b.classes.len() == usize::from(n))).ok_or_else(err)?;
         let mut coeffs = LrFrameCoeffs::default();
         for class in &bank.classes { coeffs.push(class.coeffs.as_ref().try_into().map_err(|_| err())?).ok_or_else(err)?; }
         Ok(coeffs)
