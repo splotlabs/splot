@@ -945,13 +945,8 @@ mod tests {
             .apply_bawp_rect_with(base, PlaneId::Y, rc64, 310, -2500)
             .unwrap();
         assert_eq!(
-            ws_v4.freeze().unwrap().plane(PlaneId::Y).unwrap().samples(),
-            ws_def
-                .freeze()
-                .unwrap()
-                .plane(PlaneId::Y)
-                .unwrap()
-                .samples(),
+            ws_v4.samples(PlaneId::Y).unwrap(),
+            ws_def.samples(PlaneId::Y).unwrap(),
         );
 
         let init10: Vec<u16> = (0..64 * 64)
@@ -995,18 +990,8 @@ mod tests {
             .apply_bawp_rect_with(base, PlaneId::Y, rc64, 290, -1800)
             .unwrap();
         assert_eq!(
-            w10_v4
-                .freeze()
-                .unwrap()
-                .plane(PlaneId::Y)
-                .unwrap()
-                .samples(),
-            w10_def
-                .freeze()
-                .unwrap()
-                .plane(PlaneId::Y)
-                .unwrap()
-                .samples(),
+            w10_v4.samples(PlaneId::Y).unwrap(),
+            w10_def.samples(PlaneId::Y).unwrap(),
         );
         let _ = v4;
         let _ = avx512_v4::bawp_u8;

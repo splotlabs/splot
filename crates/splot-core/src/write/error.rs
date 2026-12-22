@@ -9,6 +9,7 @@ error_enums! {
     /// An AV2 bitstream-writer descriptor could not encode the requested value.
     #[derive(Debug, Clone, PartialEq, Eq, Error)]
     #[non_exhaustive]
+    #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum WriteError {
         #[error("bit width {requested} exceeds the maximum of {max}")] BitWidthTooLarge { requested: u32, max: u32 },
         #[error("byte width {requested} exceeds the maximum of {max}")] ByteWidthTooLarge { requested: u32, max: u32 },

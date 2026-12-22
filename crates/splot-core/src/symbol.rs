@@ -907,7 +907,7 @@ impl<'a> SymbolDecoder<'a> {
         self.observe_entropy
     }
 
-    /// Replaces the caller's scope tag for subsequent captured reads.
+    /// Replaces the [`EntropySymbol::scope_tag`] of subsequent captured reads.
     #[cfg(feature = "entropy-observation")]
     pub fn replace_entropy_scope_tag(&self, tag: Option<[u32; 4]>) -> Option<[u32; 4]> {
         self.observer

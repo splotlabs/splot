@@ -107,7 +107,7 @@ mod tests {
             PlaneSize::new(1, 1).unwrap(),
             PlaneRect::new(0, 0, 1, 1).unwrap(),
         );
-        DecodedFrame::try_new(
+        crate::test_frame(
             DecodedFrameInfo::new(
                 OutputIndex::new(idx),
                 BitDepth::Eight,

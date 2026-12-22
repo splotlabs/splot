@@ -40,41 +40,67 @@ impl MfhId {
 pub_structs! {
     /// HLS availability record for a parsed multi-frame header OBU (AV2 § 5.7).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[expect(missing_docs, reason = "the other fields are syntax elements of § 5.7")]
     pub struct MultiFrameHeaderRecord {
-        pub mfh_id: MfhId, pub mfh_seq_header_id: SequenceHeaderId,
-        pub mfh_tlayer_id: TemporalLayerId, pub mfh_mlayer_id: EmbeddedLayerId,
-        pub mfh_frame_size: Option<MfhFrameSize>, pub mfh_seg_info_present_flag: bool,
-        pub mfh_ext_seg_flag: Option<bool>, pub mfh_allow_seg_info_change: Option<bool>,
-        pub mfh_segment_info: Option<SegmentInfo>, pub mfh_deblocking_filter_update: bool,
-        pub mfh_apply_deblocking_filter: [bool; 4], pub offset: ByteOffset,
+        /// `mfh_id_minus_1 + 1`.
+        pub mfh_id: MfhId,
+        pub mfh_seq_header_id: SequenceHeaderId,
+        /// `obu_tlayer_id` of the OBU.
+        pub mfh_tlayer_id: TemporalLayerId,
+        /// `obu_mlayer_id` of the OBU.
+        pub mfh_mlayer_id: EmbeddedLayerId,
+        /// Default frame size; `None` without `mfh_frame_size_present_flag`.
+        pub mfh_frame_size: Option<MfhFrameSize>,
+        pub mfh_seg_info_present_flag: bool, pub mfh_ext_seg_flag: Option<bool>,
+        pub mfh_allow_seg_info_change: Option<bool>,
+        /// `seg_info()`; `None` without `mfh_seg_info_present_flag`.
+        pub mfh_segment_info: Option<SegmentInfo>,
+        pub mfh_deblocking_filter_update: bool, pub mfh_apply_deblocking_filter: [bool; 4],
+        /// Position of the OBU in the stream.
+        pub offset: ByteOffset,
     }
     /// One per-substream entry of `multistream_decoder_operation_obu()` (AV2 § 5.6).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[expect(missing_docs, reason = "the fields are syntax elements of § 5.6")]
     pub struct SubStreamConfig {
         pub sub_xlayer_id: u8, pub sub_stream_max_profile: u8,
         pub sub_stream_max_level: u8, pub sub_stream_max_tier: u8,
     }
     /// Parsed `multistream_decoder_operation_obu()` (AV2 § 5.6).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[expect(missing_docs, reason = "the other fields are syntax elements of § 5.6")]
     pub struct MultistreamDecoderOperation {
         pub num_streams_minus_2: u8, pub multistream_profile_idc: ProfileIdc,
         pub multistream_level_idx: u8, pub multistream_tier: u8,
         pub multistream_even_allocation_flag: bool, pub multistream_large_picture_idc: Option<u8>,
-        pub sub_stream_count: u8, pub sub_streams: [SubStreamConfig; MAX_SUB_STREAMS],
+        /// `num_streams_minus_2 + 2`.
+        pub sub_stream_count: u8,
+        /// Entry for each stream; those from `sub_stream_count` up are not used.
+        pub sub_streams: [SubStreamConfig; MAX_SUB_STREAMS],
         pub multistream_doh_constraint_flag: bool,
     }
     /// `mfh_frame_size_present_flag` payload of `multi_frame_header_obu()` (AV2 § 5.7).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[expect(missing_docs, reason = "the other fields are syntax elements of § 5.7")]
     pub struct MfhFrameSize {
-        pub width_bits: u8, pub height_bits: u8, pub width_minus_1: u32, pub height_minus_1: u32,
+        /// `mfh_frame_width_bits_minus_1 + 1`.
+        pub width_bits: u8,
+        /// `mfh_frame_height_bits_minus_1 + 1`.
+        pub height_bits: u8,
+        pub width_minus_1: u32,
+        pub height_minus_1: u32,
     }
     /// Parsed `multi_frame_header_obu()` syntax (AV2 § 5.7).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[expect(missing_docs, reason = "the other fields are syntax elements of § 5.7")]
     pub struct MultiFrameHeader {
         pub mfh_seq_header_id: u32, pub mfh_id_minus_1: u32,
-        pub mfh_frame_size: Option<MfhFrameSize>, pub mfh_deblocking_filter_update: bool,
-        pub mfh_apply_deblocking_filter: [bool; 4], pub mfh_seg_info_present_flag: bool,
-        pub mfh_ext_seg_flag: Option<bool>, pub mfh_allow_seg_info_change: Option<bool>,
+        /// Default frame size; `None` without `mfh_frame_size_present_flag`.
+        pub mfh_frame_size: Option<MfhFrameSize>,
+        pub mfh_deblocking_filter_update: bool, pub mfh_apply_deblocking_filter: [bool; 4],
+        pub mfh_seg_info_present_flag: bool, pub mfh_ext_seg_flag: Option<bool>,
+        pub mfh_allow_seg_info_change: Option<bool>,
+        /// `seg_info()`; `None` without `mfh_seg_info_present_flag`.
         pub segment_info: Option<SegmentInfo>,
     }
 }

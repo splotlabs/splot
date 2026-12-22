@@ -12,13 +12,14 @@
 //! measures those deviations.
 
 use splot_core::headers::film_grain::{FilmGrainModel, FilmGrainScalingPoint};
+use splot_core::simd::SimdBackend;
 use splot_recon::{
-    BitDepth, DecodedFrame, DecodedFrameInfo, FramePlanes, OutputIndex, PixelFormat, Plane,
-    PlaneId, PlaneRect, PlaneSize, ReconSample, apply_film_grain,
+    BitDepth, DecodedFrame, DecodedFrameInfo, FramePlaneSamples, FramePlanes, OutputIndex,
+    PixelFormat, Plane, PlaneId, PlaneRect, PlaneSize, ReconSample, apply_film_grain_into_with,
 };
 
 use super::{BLOCK, PlaneNoise, plane_noise, plane_noise_direct};
-use crate::error::{Result, coding};
+use crate::error::{Error, Result, coding};
 
 /// The largest `ar_coeff_lag`.
 const MAX_LAG: usize = 3;
@@ -403,17 +404,36 @@ fn synthesize(
         .map_err(coding("film grain"))?;
     if bit_depth == BitDepth::Eight {
         let flat = flat_frame::<u8>(info)?;
-        Ok(packed(
-            &apply_film_grain(&flat, &flat_model, CALIBRATION_SEED)
-                .map_err(coding("film grain"))?,
-        ))
+        Ok(packed(&apply_film_grain(
+            &flat,
+            &flat_model,
+            CALIBRATION_SEED,
+        )?))
     } else {
         let flat = flat_frame::<u16>(info)?;
-        Ok(packed(
-            &apply_film_grain(&flat, &flat_model, CALIBRATION_SEED)
-                .map_err(coding("film grain"))?,
-        ))
+        Ok(packed(&apply_film_grain(
+            &flat,
+            &flat_model,
+            CALIBRATION_SEED,
+        )?))
     }
+}
+
+fn backend() -> Result<SimdBackend> {
+    crate::simd_backend().ok_or(Error::Unsupported {
+        what: "SIMD backend",
+    })
+}
+
+/// `frame` with the § 7.21.7 grain of `model` from `grain_seed`.
+pub(crate) fn apply_film_grain<T: ReconSample>(
+    frame: &DecodedFrame<T>,
+    model: &FilmGrainModel,
+    grain_seed: u16,
+) -> Result<DecodedFrame<T>> {
+    let spare = FramePlaneSamples::default();
+    apply_film_grain_into_with(backend()?, frame, model, grain_seed, spare)
+        .map_err(coding("film grain"))
 }
 
 /// The flat mid-grey frame of `info`.
@@ -437,7 +457,7 @@ fn flat_frame<T: ReconSample>(info: DecodedFrameInfo) -> Result<DecodedFrame<T>>
         None => (None, None),
     };
     let planes = FramePlanes::new(plane(luma).map_err(coding("film grain"))?, u, v);
-    DecodedFrame::try_new(info, planes).map_err(coding("film grain"))
+    DecodedFrame::try_new(backend()?, info, planes).map_err(coding("film grain"))
 }
 
 /// The visible samples of each plane of `frame`, packed like source planes.

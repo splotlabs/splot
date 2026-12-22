@@ -63,8 +63,8 @@ pub fn predict_intra_smooth_rect_into_with<T: ReconSample>(
     stride_samples: usize,
 ) -> Result<()> {
     validate_sample_type::<T>(bit_depth)?;
-    validate_intra_edge_samples(edges.left, size.height() + 1, bit_depth)?;
-    validate_intra_edge_samples(edges.above, size.width() + 1, bit_depth)?;
+    validate_intra_edge_samples(backend, edges.left, size.height() + 1, bit_depth)?;
+    validate_intra_edge_samples(backend, edges.above, size.width() + 1, bit_depth)?;
     validate_output_shape(
         size,
         output.len(),

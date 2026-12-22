@@ -8,10 +8,10 @@ use std::io::Write;
 use splot_core::ivf::IvfHeader;
 use splot_recon::{BitDepth, DecodedFrame, ReconSample, Y4mError, Y4mFrameRate, Y4mWriter};
 
-use crate::DecodeOptions;
 use crate::bitstream::byte_stream::UnitSource;
 use crate::error::{DecodeOutputError, DecodeOutputOperation, Result};
 use crate::pipeline::PipelineDecodedFrame;
+use crate::{DecodeOptions, SimdBackend};
 
 fn invalid_y4m(reason: &'static str) -> crate::DecodeError {
     DecodeOutputError::invalid_frame_set(DecodeOutputOperation::SerializeY4m, reason).into()
@@ -24,7 +24,7 @@ pub(crate) fn write_y4m_stream_to_writer(
 ) -> Result<()> {
     let (mut target, mut writer, mut sample_bit_depth, mut seen_xlayer) =
         (Some(output), None, None, None);
-    let rate_override = options.y4m_frame_rate_override();
+    let (backend, rate_override) = (session.backend(), options.y4m_frame_rate_override());
     crate::pipeline::emit_frames(
         source,
         options,
@@ -49,10 +49,10 @@ pub(crate) fn write_y4m_stream_to_writer(
             }
             match &frame {
                 PipelineDecodedFrame::Eight(f) => {
-                    write_y4m_frame(&mut writer, &mut target, f.get(), frame_rate)?;
+                    write_y4m_frame(backend, &mut writer, &mut target, f.get(), frame_rate)?;
                 }
                 PipelineDecodedFrame::Ten(f) => {
-                    write_y4m_frame(&mut writer, &mut target, f.get(), frame_rate)?;
+                    write_y4m_frame(backend, &mut writer, &mut target, f.get(), frame_rate)?;
                 }
             }
             frame.recycle_display(output, options, pool);
@@ -65,6 +65,7 @@ pub(crate) fn write_y4m_stream_to_writer(
     Ok(())
 }
 fn write_y4m_frame<'w, T: ReconSample>(
+    backend: SimdBackend,
     writer: &mut Option<Y4mWriter<&'w mut (dyn Write + Send)>>,
     output: &mut Option<&'w mut (dyn Write + Send)>,
     frame: &DecodedFrame<T>,
@@ -79,8 +80,8 @@ fn write_y4m_frame<'w, T: ReconSample>(
         let rate = frame_rate().map_err(map_y4m_writer_error)?;
         writer.insert(Y4mWriter::from_frame(output, frame, rate).map_err(map_y4m_writer_error)?)
     };
-    active.write_frame(frame).map_err(map_y4m_writer_error)?;
-    Ok(())
+    let written = active.write_frame(backend, frame);
+    Ok(written.map_err(map_y4m_writer_error)?)
 }
 fn map_y4m_writer_error(source: Y4mError) -> DecodeOutputError {
     match source {

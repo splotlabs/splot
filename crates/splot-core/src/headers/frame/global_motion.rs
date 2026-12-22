@@ -43,32 +43,65 @@ pub_enums! {
     /// Warp model kind selected for one reference by § 5.18.9.1.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[non_exhaustive]
-    pub enum GmType { Identity, RotZoom, Affine }
+    pub enum GmType {
+        /// The reference has no global motion.
+        Identity,
+        /// Rotation, zoom and translation.
+        RotZoom,
+        /// All six parameters are signaled.
+        Affine,
+    }
     /// Coverage stop reason for the § 5.18.9.1 inter global-motion parse.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[non_exhaustive]
-    pub enum GlobalMotionStop { RefNumTotalRefsUnmodeled, OrderHintsUnmodeled }
+    pub enum GlobalMotionStop {
+        /// The state of the reference that `our_ref` selects is not known.
+        RefNumTotalRefsUnmodeled,
+        /// The order hint of a reference is not known.
+        OrderHintsUnmodeled,
+    }
 }
 pub_structs! {
     /// Cross-frame § 7.23 state consumed by the inter `global_motion_params()` arm.
     #[derive(Debug, Clone, Copy)]
-    pub struct GlobalMotionReferenceState<'a> { pub order_hint: u32, pub state: &'a ReferenceHeaderState }
+    pub struct GlobalMotionReferenceState<'a> {
+        /// `OrderHint` of the current frame.
+        pub order_hint: u32,
+        /// Reference slots with their saved global motion.
+        pub state: &'a ReferenceHeaderState,
+    }
     /// Parsed § 5.18.9.1 inter global-motion state.
     #[derive(Debug, Clone, PartialEq, Eq)]
     #[non_exhaustive]
     pub struct GlobalMotionParams {
-        pub use_global_motion: bool, pub our_ref: Option<u32>,
-        pub stop: Option<GlobalMotionStop>, pub references: [GlobalMotionRef; REFS_PER_FRAME],
+        /// `use_global_motion`; without it, all models are the identity.
+        pub use_global_motion: bool,
+        /// Reference that supplies the prediction; `NumTotalRefs` selects the default parameters.
+        pub our_ref: Option<u32>,
+        /// Reason that the parse is not complete; `None` for a complete parse.
+        pub stop: Option<GlobalMotionStop>,
+        /// Model for each entry of `ref_frame_idx`; the others are the identity.
+        pub references: [GlobalMotionRef; REFS_PER_FRAME],
     }
     /// One reference's parsed warp model (AV2 § 5.18.9.1).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[non_exhaustive]
-    pub struct GlobalMotionRef { pub gm_type: GmType, pub gm_params: [i32; 6] }
+    pub struct GlobalMotionRef {
+        /// Kind of the model.
+        pub gm_type: GmType,
+        /// Two translations and a 2x2 matrix, with 16 fraction bits.
+        pub gm_params: [i32; 6],
+    }
     /// Inputs consumed by the § 5.18.9.1 inter global-motion parser.
     #[derive(Debug, Clone, Copy)]
+    #[expect(
+        missing_docs,
+        reason = "the other fields are syntax elements and variables that § 5.18.9.1 uses"
+    )]
     pub struct GlobalMotionInput<'a> {
         pub frame_is_intra: bool, pub frame_type: FrameType, pub enable_global_motion: bool,
         pub num_total_refs: u32, pub ref_frame_idx: &'a [u32],
+        /// `None` when it is not known; the parse can then stop early.
         pub reference_state: Option<GlobalMotionReferenceState<'a>>,
     }
 }

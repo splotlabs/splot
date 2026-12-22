@@ -54,10 +54,12 @@ pub fn predict_intra_dip_rect_into_with<T: ReconSample>(
     let rows = DIP_ROW_WEIGHTS[usize::from(dip_transpose)]
         .get(dip_mode)
         .ok_or(crate::error::param_err("UnsupportedIntraDipMode"))?;
-    let extended = |edge: &[T], len: usize| edge.len().clamp(len, len + (len >> 2));
-    validate_intra_edge_samples(edges.left, extended(edges.left, size.height()), bit_depth)?;
-    validate_intra_edge_samples(edges.above, extended(edges.above, size.width()), bit_depth)?;
-    validate_intra_edge_samples(core::slice::from_ref(&edges.top_left), 1, bit_depth)?;
+    let corner = core::slice::from_ref(&edges.top_left);
+    let lens = [size.height(), size.width(), 1];
+    for (edge, len) in [edges.left, edges.above, corner].into_iter().zip(lens) {
+        let extended = edge.len().clamp(len, len + (len >> 2));
+        validate_intra_edge_samples(backend, edge, extended, bit_depth)?;
+    }
     validate_output_shape(
         size,
         output.len(),

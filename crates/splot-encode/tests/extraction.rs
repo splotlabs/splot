@@ -74,7 +74,7 @@ fn an_independent_range_keeps_both_references_timing_and_native_samples() {
             picture
                 .decoded_frame()
                 .unwrap()
-                .for_each_visible_byte_chunk(|chunk| hash.update(chunk));
+                .for_each_visible_byte_chunk(picture.simd_backend(), |chunk| hash.update(chunk));
             assert_eq!(u128::from_be_bytes(hash.finalize().into()), digest);
         }
     }

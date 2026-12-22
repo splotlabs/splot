@@ -1781,7 +1781,8 @@ mod tests {
                 }
             }
         }
-        let backend = splot_core::simd::SimdBackend::auto().unwrap();
+        let backend =
+            splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).unwrap();
         let add = InverseTransformAdd::new(0, 4, 3, false).unwrap();
         let (w, h, st) = (add.w(), add.h(), add.w() + 5);
         let sec = SecondaryInverseTransform {

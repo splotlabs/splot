@@ -7,40 +7,136 @@ pub_enums! {
     /// Arithmetic coding operation that produced a value.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     #[non_exhaustive]
-    pub enum EntropyCoding { Cdf, Bypass, Unary }
+    pub enum EntropyCoding {
+        /// Symbol with an adaptive CDF.
+        Cdf,
+        /// Literal bits with equal probability.
+        Bypass,
+        /// Unary code of bypass bits.
+        Unary,
+    }
     /// Reason that a symbol observation stopped.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[non_exhaustive]
-    pub enum EntropyCaptureStop { Limit, Cancelled, AllocationFailed }
+    pub enum EntropyCaptureStop {
+        /// The capture contains the maximum number of events.
+        Limit,
+        /// The cancel callback returned `true`.
+        Cancelled,
+        /// Memory for more events was not available.
+        AllocationFailed,
+    }
 }
 pub_structs! {
     /// CDF row at an operation boundary.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     #[non_exhaustive]
-    pub struct EntropyCdf { pub cutoffs: [u16; 7], pub arity: u8, pub rate_index: u8, pub adaptation_count: u8, pub updates: bool }
+    pub struct EntropyCdf {
+        /// The first `arity - 1` stored CDF values; the other entries are 0.
+        pub cutoffs: [u16; 7],
+        /// Number of symbols, 2 to 8.
+        pub arity: u8,
+        /// Low bits of the state entry, which select the adaptation rate.
+        pub rate_index: u8,
+        /// Number of adaptations, from the high bits of the state entry.
+        pub adaptation_count: u8,
+        /// The read adapts the CDF.
+        pub updates: bool,
+    }
     /// Authoritative syntax read and its CDF selection context.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     #[non_exhaustive]
-    pub struct EntropySyntax { pub key: &'static str, pub context: &'static str, pub values: [u16; 3] }
+    pub struct EntropySyntax {
+        /// Name of the syntax element or its CDF table.
+        pub key: &'static str,
+        /// Names of the arguments in `values`.
+        pub context: &'static str,
+        /// Arguments that select the CDF.
+        pub values: [u16; 3],
+    }
     /// Logical AV2 § 8.2 registers at a read boundary. Buffered lookahead is excluded.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     #[non_exhaustive]
-    pub struct EntropyState { pub range: u16, pub value: u16, pub max_bits: i64, pub consumed_bits: u64 }
+    pub struct EntropyState {
+        /// `SymbolRange`: size of the current interval.
+        pub range: u16,
+        /// `SymbolValue`: position in that interval.
+        pub value: u16,
+        /// `SymbolMaxBits`: unread bits; negative after the end of the data.
+        pub max_bits: i64,
+        /// Bits of tile data used up to this point.
+        pub consumed_bits: u64,
+    }
     /// One captured range decoder operation within a selected scope.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     #[non_exhaustive]
     pub struct EntropySymbol {
-        pub ordinal: u64, pub syntax: Option<EntropySyntax>, pub(super) scope_tag: Option<[u32; 4]>,
-        pub value: u32, pub coding: EntropyCoding, pub bypass_bits: u8,
-        pub cdf: Option<EntropyCdf>, pub cdf_after: Option<EntropyCdf>,
-        pub before: EntropyState, pub after: EntropyState, pub normalization_bits: u8,
-        pub range: u16, pub interval: u16,
+        /// Position in the order of operations; a bypass read counts once for each bit.
+        pub ordinal: u64,
+        /// Syntax element, when the decoder named it before the read.
+        pub syntax: Option<EntropySyntax>,
+        pub(super) scope_tag: Option<[u32; 4]>,
+        /// Decoded value.
+        pub value: u32,
+        /// Operation that decoded the value.
+        pub coding: EntropyCoding,
+        /// Number of bypass bits; 0 for a CDF read.
+        pub bypass_bits: u8,
+        /// CDF before the read; `None` for bypass.
+        pub cdf: Option<EntropyCdf>,
+        /// CDF after the read; `None` for bypass.
+        pub cdf_after: Option<EntropyCdf>,
+        /// Registers before the read.
+        pub before: EntropyState,
+        /// Registers after the read.
+        pub after: EntropyState,
+        /// Bits shifted in after a CDF read.
+        pub normalization_bits: u8,
+        /// `SymbolRange` before a CDF read; 0 for bypass.
+        pub range: u16,
+        /// Part of `range` that belongs to the symbol; 0 for bypass.
+        pub interval: u16,
+    }
+    /// Totals of a group of reads.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    #[non_exhaustive]
+    pub struct EntropyCost {
+        /// Number of reads in the group.
+        pub reads: u32,
+        /// Reads that [`EntropySymbol::estimated_bits`] cannot price; `bits` leaves them out.
+        pub unpriced_reads: u32,
+        /// Bypass bits, which `bits` includes.
+        pub bypass_bits: u32,
+        /// Sum of [`EntropySymbol::estimated_bits`].
+        pub bits: f64,
+    }
+    /// Totals of all reads in one scope, split by the part of the block that owns them.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    #[non_exhaustive]
+    pub struct EntropyCosts {
+        /// Reads that belong to no transform.
+        pub block: EntropyCost,
+        /// The cross-component transform type, which U and V share.
+        pub shared_uv: EntropyCost,
+        /// Coefficient reads of the Y transforms.
+        pub y: EntropyCost,
+        /// Coefficient reads of the U transforms.
+        pub u: EntropyCost,
+        /// Coefficient reads of the V transforms.
+        pub v: EntropyCost,
     }
     /// Bounded entropy observations from one decoder scope.
     #[derive(Debug, Default)]
     #[non_exhaustive]
     pub struct EntropyCapture {
-        pub symbols: Vec<EntropySymbol>, pub stopped: Option<EntropyCaptureStop>, pub end_ordinal: u64,
+        /// Operations in decoding order.
+        pub symbols: Vec<EntropySymbol>,
+        /// Reason that later operations are missing; `None` when the capture is complete.
+        pub stopped: Option<EntropyCaptureStop>,
+        /// Position after the last operation, also when `symbols` does not contain it.
+        pub end_ordinal: u64,
+        /// Totals of all reads, also of those before the start ordinal or beyond the budget.
+        pub costs: EntropyCosts,
         next_syntax: Option<EntropySyntax>, scope_tag: Option<[u32; 4]>,
     }
 }
@@ -71,7 +167,7 @@ impl EntropySyntax {
     }
 }
 impl EntropySymbol {
-    /// Returns the caller-supplied scope tag for this read.
+    /// Returns the plane, x, y and transform size of the transform that owns this read, if any.
     pub const fn scope_tag(&self) -> Option<[u32; 4]> {
         self.scope_tag
     }
@@ -82,6 +178,23 @@ impl EntropySymbol {
         }
         (self.interval > 0 && self.interval <= self.range)
             .then(|| (f64::from(self.range) / f64::from(self.interval)).log2())
+    }
+}
+impl EntropyCosts {
+    fn add(&mut self, read: &EntropySymbol) {
+        let cost = match read.scope_tag {
+            Some([0, ..]) => &mut self.y,
+            Some([1, ..]) => &mut self.u,
+            Some([2, ..]) => &mut self.v,
+            _ if read.syntax.is_some_and(|s| s.key == "cctx_type") => &mut self.shared_uv,
+            _ => &mut self.block,
+        };
+        cost.reads += 1;
+        cost.bypass_bits += u32::from(read.bypass_bits);
+        match read.estimated_bits() {
+            Some(bits) => cost.bits += bits,
+            None => cost.unpriced_reads += 1,
+        }
     }
 }
 /// Record sink shared by an observing decoder and its temporary state copies.
@@ -139,6 +252,7 @@ impl EntropyObserver {
         event.syntax = capture.next_syntax.take();
         event.scope_tag = capture.scope_tag;
         capture.end_ordinal += u64::from(event.bypass_bits.max(1));
+        capture.costs.add(&event);
         if event.ordinal < self.start || capture.stopped.is_some() {
             return;
         }
