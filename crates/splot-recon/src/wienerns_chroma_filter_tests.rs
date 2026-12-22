@@ -89,8 +89,7 @@ fn kernel_timing_wiener_chroma() {
 fn time_chroma<T: LumaSimdSource + ChromaOutputSample + Eq + core::fmt::Debug>(depth: BitDepth) {
     use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint, selected_case};
     const R: usize = WIENER_NS_CHROMA_TAP_RADIUS;
-    let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let backend = resolved;
+    let (policy, backend) = crate::kernel_backend::policy_and_backend();
     let filter = [
         ("", 1, 1, 4, true),
         ("_422", 1, 0, 4, true),
@@ -184,7 +183,7 @@ fn time_chroma<T: LumaSimdSource + ChromaOutputSample + Eq + core::fmt::Debug>(d
             descriptor: &descriptor,
             input_fingerprint: hash,
             requested_policy: policy.as_str(),
-            resolved_backend: resolved.name(),
+            resolved_backend: backend.name(),
             implementation: &format!("wiener.ns.chroma.{work}"),
             source: KernelSource::Composite,
             production_dispatch: true,

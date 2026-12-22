@@ -384,8 +384,7 @@ test_fns! {
 
 helpers! {
     fn timing_blend_cases<T: ReconSample>(depth: BD) {
-        let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-        let backend = resolved;
+        let (policy, backend) = crate::kernel_backend::policy_and_backend();
         let sc = derive_plane_scaling(0, 0, 0, 0, 0, 0, 32, 32, 32, 32);
         for (w, shape) in [(3, "padded4"), (4, "lanes4"), (8, "lanes8"), (11, "overlap4")] {
             let src = |bias: i32| (0..w as i32).map(|i| ((i * 179 + bias) % 1200 - 35) * 16 + 3).collect::<Vec<_>>();
@@ -394,12 +393,12 @@ helpers! {
                 let first = PlaneScaling { start_x: org << 10, ..sc };
                 let blend = CompoundBlend::Average { implicit_mask: true, cwp_weight: wt };
                 let label = format!("compound/blend/{pat}/{depth:?}/{w}x1");
-                let route = format!("compound.blend.{pat}.{shape}.{}.{}", T::TYPE_NAME, backend.without_avx512().kind());
+                let route = format!("compound.blend.{pat}.{shape}.{}.{}", T::TYPE_NAME, backend.kind());
                 let desc = format!(r#"{{"version":1,"operation":"compound.blend","sample_type":"{}","bit_depth":{},"shape":[{w},1],"frame":[32,32],"first_x":{org},"second_x":0,"cwp_weight":{wt},"pixels_per_call":{w},"parity":true}}"#, T::TYPE_NAME, depth.bits());
                 let fp = fingerprint(left.iter().chain(&right).flat_map(|x| x.to_le_bytes()).chain(org.to_le_bytes()).chain(wt.to_le_bytes()));
                 let fixture = Fixture {
                     workload_id: &label, descriptor: &desc, input_fingerprint: fp, implementation: &route,
-                    source: KernelSource::Composite, requested_policy: policy.as_str(), resolved_backend: resolved.name(), production_dispatch: true,
+                    source: KernelSource::Composite, requested_policy: policy.as_str(), resolved_backend: backend.name(), production_dispatch: true,
                 };
                 let mut out = vec![T::try_from_u16(107).unwrap(); w + 2];
                 checked_case(

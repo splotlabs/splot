@@ -265,15 +265,12 @@ fn stripes<S: Simd>(simd: S, selection: Selection, depth: u8) {
             r#""shape":[65,1],"weights":[27,17],"output_offset":1,"guard":-32768,"mutable_state":"overwrite","pixels_per_call":65"#,
             input,
         );
-        let route = format!("film-grain.blend.{}", selection.1.without_avx512().kind());
+        let route = format!("film-grain.blend.{}", selection.1.kind());
         rows::guarded(
             true,
             &work,
             selection,
-            (
-                &route,
-                KernelSource::generic(selection.1.without_avx512().kind().as_str()),
-            ),
+            (&route, KernelSource::generic(selection.1.kind().as_str())),
             &want,
             i16::MIN,
             |dst| {

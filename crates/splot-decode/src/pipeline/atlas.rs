@@ -44,9 +44,9 @@ pub_structs! {
         /// Label of the segment that shows the picture; `None` when the stream assigns none.
         pub segment_id: Option<u8>,
         segment_index: Option<usize>,
-        /// `lcr_priority_order` (§ 6.8), where a lower value renders first; `None` without a record.
+        /// Rendering priority from the layer configuration record (§ 6.8), lowest first; `None` when no record gives the picture a segment.
         pub priority_order: Option<u8>,
-        /// `lcr_rendering_method` (§ 6.8), how the picture blends with earlier ones; `None` without a record.
+        /// Rendering method from the layer configuration record (§ 6.8), how the picture blends with earlier ones; `None` when no record gives the picture a segment.
         pub rendering_method: Option<u8>,
         /// Layout in effect for the picture; `None` when no OBU has supplied it.
         pub layout: Option<Arc<AtlasLayout>>,

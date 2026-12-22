@@ -1870,26 +1870,27 @@ mod tests {
                     let pred8: Vec<u8> = (0..h * stride)
                         .map(|i| ((i * 37 + 19) & 0xff) as u8)
                         .collect();
-                    if scale < 3500 {
-                        let (mut got8, mut want8) = (pred8.clone(), pred8.clone());
-                        assert!(shape.add_with(
-                            backend,
-                            &coeffs,
-                            (dq_opt, BitDepth::Eight),
-                            &mut got8,
-                            stride,
-                            &mut s_v4,
-                        ));
-                        assert!(shape.add_with(
-                            fallback,
-                            &coeffs,
-                            (dq_opt, BitDepth::Eight),
-                            &mut want8,
-                            stride,
-                            &mut s_ref,
-                        ));
-                        assert_eq!(got8, want8, "8-bit {w}x{h} ty={ty} ddt={ddt}");
-                    }
+                    let (mut got8, mut want8) = (pred8.clone(), pred8.clone());
+                    assert!(shape.add_with(
+                        backend,
+                        &coeffs,
+                        (dq_opt, BitDepth::Eight),
+                        &mut got8,
+                        stride,
+                        &mut s_v4,
+                    ));
+                    assert!(shape.add_with(
+                        fallback,
+                        &coeffs,
+                        (dq_opt, BitDepth::Eight),
+                        &mut want8,
+                        stride,
+                        &mut s_ref,
+                    ));
+                    assert_eq!(
+                        got8, want8,
+                        "8-bit {w}x{h} ty={ty} ddt={ddt} scale={scale} rows={rows_coded}"
+                    );
                     let pred10: Vec<u16> = (0..h * stride)
                         .map(|i| ((i * 53 + 7) % 1024) as u16)
                         .collect();

@@ -354,8 +354,7 @@ fn kernel_timing_tip_prepare() {
     use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
     use std::hint::black_box;
 
-    let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let backend = resolved;
+    let (policy, backend) = crate::kernel_backend::policy_and_backend();
     let references = TipReferencePair {
         past_ref: 0,
         future_ref: 1,
@@ -398,10 +397,7 @@ fn kernel_timing_tip_prepare() {
                             "tip/prepare-with-reset/step{step}/unit{unit}/holes={holes}{suffix}"
                         )
                     };
-                    let route = format!(
-                        "tip.prepare.step{step}.unit{unit}.{}",
-                        backend.without_avx512().kind()
-                    );
+                    let route = format!("tip.prepare.step{step}.unit{unit}.{}", backend.kind());
                     let descriptor = format!(
                         r#"{{"version":1,"operation":"tip.prepare","shape":[{width},{height}],"step":{step},"unit":{unit},"holes":{holes},"reset_only":{reset},"ref_offset":4,"samples_per_call":{},"parity":true}}"#,
                         width * height
@@ -417,7 +413,7 @@ fn kernel_timing_tip_prepare() {
                             KernelSource::Composite
                         },
                         requested_policy: policy.as_str(),
-                        resolved_backend: resolved.name(),
+                        resolved_backend: backend.name(),
                         production_dispatch: !reset,
                     };
                     let mut field = seed.clone();

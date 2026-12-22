@@ -139,7 +139,7 @@ fn rectangular_motion<T: ReconSample>(
         let imp = format!(
             "subpel.horizontal-bilinear-{scope}.{}.{}",
             T::TYPE_NAME,
-            resolved.without_avx512().kind()
+            resolved.kind()
         );
         let mut index = 0;
         run_or_measure(

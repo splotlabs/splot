@@ -65,11 +65,9 @@ mc_fns! {
         let scalings = [scaling0, scaling1];
         if compound_average_weights_are_uniform(implicit_mask, cwp_weight, w, h, scalings, scalings, (frame_w, frame_h)) {
             #[cfg(target_arch = "x86_64")]
-            if backend.avx512_v4().is_some() && w >= 32 {
-                let mask = 4 * i32::from(cwp_weight);
-                let shift = 6 + INTER_POST_ROUND;
-                let max_sample = i32::from(bit_depth.max_sample());
-                if splot_recon::compound_blend_v4::blend_compound_uniform_v4(backend, [pred0, pred1], (w, h), (mask, shift, max_sample), (output, stride)) { return Ok(()); }
+            {
+                let shape = (4 * i32::from(cwp_weight), 6 + INTER_POST_ROUND, i32::from(bit_depth.max_sample()));
+                if splot_recon::compound_blend_v4::blend_compound_uniform_v4(backend, [pred0, pred1], (w, h), shape, (output, stride)) { return Ok(()); }
             }
             for (out, (p0, p1)) in output.chunks_mut(stride.max(1)).zip(pred0.chunks_exact(w.max(1)).zip(pred1.chunks_exact(w.max(1)))) { weighted_row(backend, p0, p1, bit_depth, cwp_weight, &mut out[..w])?; }
             return Ok(());

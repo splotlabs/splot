@@ -242,15 +242,18 @@ impl<T: ReconSample> PlaneSamples<T> {
         origin: usize,
         len: usize,
     ) -> Option<(NonNull<T>, usize)> {
-        let slice = if self.owned.capacity() == 0 {
-            &mut self.rows[..]
-        } else {
-            self.owned.get_mut(lead..)?
-        };
-        let total = slice.len();
+        let borrowed = self.owned.capacity() == 0;
+        let total = self
+            .backing_len()
+            .checked_sub(if borrowed { 0 } else { lead })?;
         if origin.checked_add(len)? > total {
             return None;
         }
+        let slice = if borrowed {
+            &mut self.rows[..]
+        } else {
+            &mut self.owned[lead..]
+        };
         let base = NonNull::from(slice).cast::<T>();
         self.rows.samples = NonNull::new(base.as_ptr().wrapping_add(origin))?;
         self.rows.len = len;
