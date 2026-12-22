@@ -83,10 +83,25 @@ pub_structs! {
     /// Prefix-only parse of the AV2 frame header (AV2 § 5.18.1 / § 5.18.2).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct FrameHeaderPrefix {
-        pub obu_type: ObuType, pub is_first: bool, pub is_key_frame: bool,
-        pub is_bridge: bool, pub is_regular: bool, pub starts_cvs: Option<bool>,
-        pub cur_mfh_id: MfhId, pub seq_header_id_in_frame_header: Option<u32>,
+        /// Type of the OBU that contains the header.
+        pub obu_type: ObuType,
+        /// Always `true`: a copy of a frame header is not parsed again.
+        pub is_first: bool,
+        /// Closed-loop or open-loop key frame.
+        pub is_key_frame: bool,
+        /// The OBU is an `OBU_BRIDGE_FRAME`.
+        pub is_bridge: bool,
+        /// The OBU is not a leading one, and not a closed-loop key frame.
+        pub is_regular: bool,
+        /// Closed-loop key frame at the start of a temporal unit; `None` when the position is not known.
+        pub starts_cvs: Option<bool>,
+        /// Multi-frame header for the frame; 0 for none.
+        pub cur_mfh_id: MfhId,
+        /// Sequence header for the frame; `None` with a multi-frame header.
+        pub seq_header_id_in_frame_header: Option<u32>,
+        /// `None` with a multi-frame header, or when the ID is out of range.
         pub referenced_sequence_header_id: Option<SequenceHeaderId>,
+        /// Payload bits that the parser read.
         pub consumed_bits: u64,
     }
 }

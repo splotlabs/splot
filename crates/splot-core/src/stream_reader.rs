@@ -49,7 +49,16 @@ pub struct UnitPosition {
 pub_structs! {
     /// One whole temporal unit borrowed from the reader.
     #[derive(Debug)]
-    pub struct TemporalUnit<'a> { pub index: usize, pub pts: Option<u64>, pub offset: ByteOffset, pub bytes: &'a [u8] }
+    pub struct TemporalUnit<'a> {
+        /// Position in the stream, from 0; an IVF file counts frames.
+        pub index: usize,
+        /// Timestamp from the IVF frame header; `None` for Annex B input.
+        pub pts: Option<u64>,
+        /// Position of the first byte of `bytes` in the stream.
+        pub offset: ByteOffset,
+        /// Annex B data of the unit, with the length prefixes.
+        pub bytes: &'a [u8],
+    }
 }
 impl TemporalUnit<'_> {
     /// Where the unit starts for [`TemporalUnitReader::seek`].

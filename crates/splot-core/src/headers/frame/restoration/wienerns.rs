@@ -50,15 +50,25 @@ pub_structs! {
     /// Resolved frame-level `FrameLrWienerNs[plane]` bank.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
     pub struct WienerNsFrameFilterBank {
+        /// One filter for each class; chroma has one class.
         pub classes: crate::tile::InlineVec<WienerNsFrameFilterClass, MAX_WIENER_NS_CLASSES>,
     }
     /// One class from a resolved frame-level Wiener NS filter bank.
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
     pub struct WienerNsFrameFilterClass {
-        pub match_index: u8, pub merged: bool, pub ref_bank: u8,
+        /// Filter for the prediction: 0 for none, then earlier classes, reference filters and fixed filters.
+        pub match_index: u8,
+        /// `merged_param`: the coefficients are those of the prediction.
+        pub merged: bool,
+        /// Always 0.
+        pub ref_bank: u8,
+        /// `wiener_ns_length`: selects the coefficients that are signaled; `None` with `merged`.
         #[serde(skip_serializing_if = "Option::is_none")]
         pub subset: Option<u8>,
-        pub wiener_ns_uv_sym: bool, pub coeffs: WienerNsCoeffs,
+        /// Chroma coefficients from index 6 are equal in pairs.
+        pub wiener_ns_uv_sym: bool,
+        /// 16 luma or 18 chroma coefficients.
+        pub coeffs: WienerNsCoeffs,
     }
 }
 #[cfg(test)]

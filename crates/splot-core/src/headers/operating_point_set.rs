@@ -2,6 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 operating point set OBU syntax model (AV2 v1.0.0 § 5.10, § 5.11).
+#![expect(
+    missing_docs,
+    reason = "the names without a description are the `ops_*` syntax elements of §§ 5.10 and 5.11"
+)]
 
 use crate::error::Result;
 use crate::headers::sequence::ProfileIdc;
@@ -15,40 +19,68 @@ pub_enums! {
     #[derive(Debug, Clone, PartialEq, Eq)]
     #[non_exhaustive]
     pub enum OpsMlayerSource {
+        /// The set has no data for embedded layers.
         Absent,
+        /// The operating point contains the data.
         Explicit(OpsMlayerInfo),
-        Inherited { embedded_ops_id: u8, embedded_op_index: u8 },
+        /// The data is that of another operating point.
+        Inherited {
+            /// `ops_id` of the set that contains the other operating point.
+            embedded_ops_id: u8,
+            /// Index of the other operating point in that set.
+            embedded_op_index: u8,
+        },
     }
 }
 pub_structs! {
     /// Parsed `operating_point_set_obu()` syntax (AV2 § 5.10).
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct OperatingPointSet {
-        pub xlayer_id: ExtendedLayerId, pub reset_flag: bool, pub ops_id: u8, pub ops_cnt: u8,
-        pub priority: Option<u8>, pub intent: Option<u8>, pub intent_present: bool,
-        pub ptl_present: bool, pub color_info_present: bool, pub mlayer_info_idc: Option<u8>,
-        pub local_reserved_2bits: Option<u8>, pub payloads: Vec<OperatingPointPayload>,
+        /// `obu_xlayer_id` of the OBU; 31 for a global set.
+        pub xlayer_id: ExtendedLayerId,
+        pub reset_flag: bool, pub ops_id: u8, pub ops_cnt: u8, pub priority: Option<u8>,
+        pub intent: Option<u8>, pub intent_present: bool, pub ptl_present: bool,
+        pub color_info_present: bool,
+        /// `None` for a set of one extended layer.
+        pub mlayer_info_idc: Option<u8>,
+        /// `ops_reserved_2bits`; `None` for a global set.
+        pub local_reserved_2bits: Option<u8>,
+        /// One entry for each operating point.
+        pub payloads: Vec<OperatingPointPayload>,
     }
     /// Parsed `operating_point_payload()` syntax (AV2 § 5.11).
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct OperatingPointPayload {
-        pub index: u8, pub declared_size_bytes: u32, pub computed_size_bytes: u32,
+        /// Index of the operating point in the set.
+        pub index: u8,
+        /// `ops_data_size`.
+        pub declared_size_bytes: u32,
+        /// Bytes that the parsed syntax uses.
+        pub computed_size_bytes: u32,
         pub op_intent: Option<u8>, pub aggregate_info: Option<OpsAggregateInfo>,
         pub color_info: Option<OpsColorInfo>, pub decoder_model_info: Option<OpsDecoderModelInfo>,
-        pub initial_display_delay_minus_1: Option<u8>, pub xlayer_map: Option<u32>,
+        pub initial_display_delay_minus_1: Option<u8>,
+        /// `None` for a set of one extended layer.
+        pub xlayer_map: Option<u32>,
+        /// One entry for each extended layer of the operating point.
         pub xlayer_entries: Vec<OpsXlayerEntry>,
     }
     /// One included extended layer within an `operating_point_payload()` (§ 5.11).
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct OpsXlayerEntry {
-        pub xlayer_id: ExtendedLayerId, pub ptl_info: Option<OpsSeqProfileTierLevelInfo>,
+        /// Extended layer that the entry is for.
+        pub xlayer_id: ExtendedLayerId,
+        pub ptl_info: Option<OpsSeqProfileTierLevelInfo>,
+        /// Embedded and temporal layers.
         pub mlayer: OpsMlayerSource,
     }
     /// Parsed `ops_seq_profile_tier_level_info()` syntax (AV2 § 5.11.2).
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct OpsSeqProfileTierLevelInfo {
-        pub target_xlayer_id: ExtendedLayerId, pub seq_profile_idc: ProfileIdc,
-        pub level_idx: u8, pub tier_flag: bool, pub mlayer_count: u8, pub reserved_2bits: u8,
+        /// Extended layer that the entry is for.
+        pub target_xlayer_id: ExtendedLayerId,
+        pub seq_profile_idc: ProfileIdc, pub level_idx: u8, pub tier_flag: bool,
+        pub mlayer_count: u8, pub reserved_2bits: u8,
     }
     /// Parsed `ops_color_info()` syntax (AV2 § 5.11.4).
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,7 +91,11 @@ pub_structs! {
     }
     /// Parsed `ops_mlayer_info()` syntax (AV2 § 5.11.5).
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct OpsMlayerInfo { pub mlayer_map: u8, pub tlayer_maps: Vec<(u8, u8)> }
+    pub struct OpsMlayerInfo {
+        pub mlayer_map: u8,
+        /// `obu_mlayer_id` and its `ops_tlayer_map` for each bit set in `mlayer_map`.
+        pub tlayer_maps: Vec<(u8, u8)>,
+    }
 }
 impl OperatingPointSet {
     /// Returns `true` if carried by a global OBU.

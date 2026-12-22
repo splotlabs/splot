@@ -16,11 +16,21 @@ pub_structs! {
     /// Parsed `tile_info()` (AV2 § 5.18.7.2).
     #[derive(Debug, Clone, PartialEq, Eq)]
     #[non_exhaustive]
+    #[expect(
+        missing_docs,
+        reason = "the other fields are syntax elements and variables of § 5.18.7.2"
+    )]
     pub struct TileInfo {
-        pub reuse_tile_info: bool, pub tile_cols: u32, pub tile_rows: u32,
-        pub tile_cols_log2: u8, pub tile_rows_log2: u8,
-        pub mi_col_starts: TileStarts, pub mi_row_starts: TileStarts,
-        pub context_update_tile_id: u32, pub tile_size_bytes: Option<u32>,
+        pub reuse_tile_info: bool, pub tile_cols: u32, pub tile_rows: u32, pub tile_cols_log2: u8,
+        pub tile_rows_log2: u8,
+        /// `MiColStarts`: first column of each tile column, then `MiCols`.
+        pub mi_col_starts: TileStarts,
+        /// `MiRowStarts`: first row of each tile row, then `MiRows`.
+        pub mi_row_starts: TileStarts,
+        pub context_update_tile_id: u32,
+        /// `TileSizeBytes`; `None` when the frame has one tile or no tile data.
+        pub tile_size_bytes: Option<u32>,
+        /// Signaled layout; `None` with `reuse_tile_info`.
         pub tile_params: Option<TileParams>,
     }
 }
