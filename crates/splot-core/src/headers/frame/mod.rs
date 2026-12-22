@@ -85,8 +85,6 @@ pub_structs! {
     pub struct FrameHeaderPrefix {
         /// Type of the OBU that contains the header.
         pub obu_type: ObuType,
-        /// Always `true`: a copy of a frame header is not parsed again.
-        pub is_first: bool,
         /// Closed-loop or open-loop key frame.
         pub is_key_frame: bool,
         /// The OBU is an `OBU_BRIDGE_FRAME`.
@@ -151,7 +149,6 @@ pub(crate) fn parse_frame_header_prefix_with_reader<O: SyntaxObserver>(
     };
     Ok(FrameHeaderPrefix {
         obu_type,
-        is_first: true,
         is_key_frame: derive_key_frame(obu_type),
         is_bridge,
         is_regular: derive_is_regular(obu_type),
@@ -177,7 +174,6 @@ mod tests {
                 .unwrap();
         assert_eq!(
             (
-                p.is_first,
                 p.is_key_frame,
                 p.is_bridge,
                 p.starts_cvs,
@@ -186,7 +182,6 @@ mod tests {
                 p.referenced_sequence_header_id
             ),
             (
-                true,
                 true,
                 false,
                 Some(true),
