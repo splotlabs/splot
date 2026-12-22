@@ -306,6 +306,29 @@ pub(super) fn load8<S: Simd, T: ReconSample>(simd: S, row: &[T]) -> u16x8<S> {
         .0
 }
 
+/// DC, vertical and horizontal SADs for one 8×8 analysis block.
+#[inline]
+pub(crate) fn intra_sads8x8(
+    (source, stride): (&[u8], usize),
+    dc: u8,
+    above: [u8; 8],
+    left: [u8; 8],
+) -> [u32; 3] {
+    super::encode_simd!(simd => {
+        let mut sums = [u16x8::splat(simd, 0); 3];
+        let dc = u16x8::splat(simd, u16::from(dc));
+        let vertical = load8(simd, &above);
+        for (y, l) in left.into_iter().enumerate() {
+            let row = load8(simd, &source[y * stride..]);
+            let horizontal = u16x8::splat(simd, u16::from(l));
+            for (sum, pred) in sums.iter_mut().zip([dc, vertical, horizontal]) {
+                *sum += (row - pred).cast_signed().unsigned_abs();
+            }
+        }
+        sums.map(|v| u32::from(v.reduce_sum()))
+    })
+}
+
 /// SADs for complete 8×8 motion blocks at horizontal sample offsets.
 #[inline]
 pub(crate) fn sad8x8<T: ReconSample, const N: usize>(
@@ -530,18 +553,31 @@ mod tests {
 
     use super::*;
 
-    fn samples(len: usize) -> impl Strategy<Value = Vec<u8>> {
-        prop::collection::vec(any::<u8>(), len)
-    }
-
     proptest! {
+        #[test]
+        fn intra_sads_match_scalar(
+            stride in 8usize..=128,
+            pixels in prop::collection::vec(any::<u8>(), 7 * 128 + 8),
+            dc in any::<u8>(), above in any::<[u8; 8]>(), left in any::<[u8; 8]>(),
+        ) {
+            let src = &pixels[..7 * stride + 8];
+            let mut expected = [0u32; 3];
+            for i in 0..64 {
+                let s = src[i / 8 * stride + i % 8];
+                expected[0] += u32::from(s.abs_diff(dc));
+                expected[1] += u32::from(s.abs_diff(above[i % 8]));
+                expected[2] += u32::from(s.abs_diff(left[i / 8]));
+            }
+            prop_assert_eq!(intra_sads8x8((src, stride), dc, above, left), expected);
+        }
+
         /// Different source and reference samples and strides, grids up to
         /// 5x3 (covering 4-block V4 lanes), and a source or reference slice one
         /// sample short of the grid.
         #[test]
         fn sads_match_scalar(
             (cols, rows, src_stride, ref_stride) in (1usize..6, 1usize..4, 0usize..5, 0usize..9),
-            seed in samples(4096),
+            seed in prop::collection::vec(any::<u8>(), 4096),
             short in 0u8..3,
         ) {
             let src_stride = cols * 8 + src_stride;
@@ -628,6 +664,8 @@ mod tests {
     fn maximum_motion_sad_fits() {
         let sads = sad8x8((&[0u16; 64], 8), (&[1023; 80], 10), [0, 2]);
         assert_eq!(sads, [64 * 1023; 2]);
+        let intra = intra_sads8x8((&[255; 64], 8), 0, [0; 8], [0; 8]);
+        assert_eq!(intra, [64 * 255; 3]);
     }
 
     #[test]
