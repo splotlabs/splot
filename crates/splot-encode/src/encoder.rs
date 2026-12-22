@@ -1860,9 +1860,10 @@ const fn reference_layers(config: &Config, params: &PresetParams) -> u8 {
 
 /// Whether the waves of two mini-GOPs overlap, see [`MiniGop`]: under a limit of
 /// [`reference_layers`], unless the result of a wave changes the next wave. It
-/// does for a custom rate controller and for [`crate::warp::WarpGate`].
+/// does for a custom rate controller and for the [`crate::warp::WarpGate`] of
+/// `warp = 2`.
 fn overlaps(config: &Config, params: &PresetParams, custom_rate_control: bool) -> bool {
-    !custom_rate_control && params.warp == 0 && reference_layers(config, params) != u8::MAX
+    !custom_rate_control && params.warp < 2 && reference_layers(config, params) != u8::MAX
 }
 
 /// The frames the encoder queues before it plans: the preset's
