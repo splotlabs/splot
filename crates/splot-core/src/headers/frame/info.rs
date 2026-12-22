@@ -95,8 +95,7 @@ pub_structs! {
         pub gdf_params: Option<GdfParams>, pub cdef_params: Option<CdefParams>,
         pub lr_params: Option<LrParams>, pub ccso_params: Option<CcsoParams>,
         pub intra_tail: Option<FrameHeaderTail>, pub inter_tail: Option<InterTail>,
-        pub bridge_film_grain: Option<FilmGrainConfig>,
-        pub sef_film_grain: Option<FilmGrainConfig>,
+        pub film_grain: Option<FilmGrainConfig>,
         pub sef_trailing_bits: Option<SefTrailingBits>, pub inter: Option<InterControl>,
         pub reached_qm_reset: bool, pub consumed_bits: u64,
     }
@@ -208,10 +207,8 @@ fn stop_fhi(core: &mut FrameHeaderCore) -> Result<()> {
 pub(super) fn frame_tail_input(
     core: &FrameHeaderCore,
     seq: &SequenceHeader,
-    coded_lossless: bool,
 ) -> Option<FrameTailInput> {
     Some(FrameTailInput {
-        coded_lossless,
         film_grain_params_present: seq.film_grain_params_present?,
         single_picture_header_flag: seq.general.single_picture_header_flag,
         immediate_output_frame: core.immediate_output_frame.unwrap_or(false),
@@ -365,7 +362,7 @@ pub fn init_core_from_prefix(
         force_integer_mv, allow_intrabc, intrabc, restricted_prediction_switch, long_term_id,
         tile_info, quantization_params, segmentation_params, setup_qm_params, delta_q_params,
         lossless_info, deblocking_filter_params, gdf_params, cdef_params, lr_params, ccso_params,
-        intra_tail, inter_tail, bridge_film_grain, sef_film_grain, sef_trailing_bits, inter,
+        intra_tail, inter_tail, film_grain, sef_trailing_bits, inter,
     }
 }
 /// Parses `frame_header_info()` beyond the activation prefix (AV2 § 5.18.2).
@@ -657,10 +654,10 @@ impl CoreCtx<'_> {
                 Err(e) => return Err(e),
             };
         }
-        let Some(ti) = frame_tail_input(core, self.seq, false) else {
+        let Some(ti) = frame_tail_input(core, self.seq) else {
             return stop_fhi(core);
         };
-        c.tip_film_grain = Some(parse_film_grain_config_with_reader(sr, ti)?);
+        core.film_grain = Some(parse_film_grain_config_with_reader(sr, ti)?);
         core.status = FrameHeaderParseStatus::InterHeaderComplete;
         Ok(())
     }
@@ -710,10 +707,10 @@ impl CoreCtx<'_> {
             f.delta_q_u_ac,
             f.delta_q_v_ac,
         ));
-        let Some(ti) = frame_tail_input(core, self.seq, false) else {
+        let Some(ti) = frame_tail_input(core, self.seq) else {
             return stop_fhi(core);
         };
-        core.bridge_film_grain = Some(parse_film_grain_config_with_reader(sr, ti)?);
+        core.film_grain = Some(parse_film_grain_config_with_reader(sr, ti)?);
         core.status = FrameHeaderParseStatus::InterHeaderComplete;
         Ok(())
     }
@@ -868,12 +865,13 @@ impl CoreCtx<'_> {
             geom,
         )?);
         core.ccso_params = Some(parse_ccso_params_with_reader(sr, cl, self.seq)?);
-        let Some(input) = frame_tail_input(core, self.seq, cl) else {
+        let Some(input) = frame_tail_input(core, self.seq) else {
             return stop_fhi(core);
         };
-        match parse_intra_tail_grammar(sr, input) {
-            Ok(tail) => {
-                core.intra_tail = Some(tail);
+        let tail = parse_intra_tail_grammar(sr, cl);
+        match tail.and_then(|tail| Ok((tail, parse_film_grain_config_with_reader(sr, input)?))) {
+            Ok((tail, film_grain)) => {
+                (core.intra_tail, core.film_grain) = (Some(tail), Some(film_grain));
                 core.status = FrameHeaderParseStatus::IntraHeaderComplete;
                 Ok(())
             }

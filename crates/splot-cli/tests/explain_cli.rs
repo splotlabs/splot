@@ -38,10 +38,15 @@ fn explain_errors_and_list_outputs() {
         &String::from_utf8_lossy(&unk.stderr),
         &["unknown rule id", "did you mean", "obu-header/"],
     );
-    let miss = splot(&["explain"]);
-    assert!(
-        miss.status.code() == Some(2) && String::from_utf8_lossy(&miss.stderr).contains("--list")
-    );
+    for args in [&["explain"][..], &["explain", KNOWN_ID, "--list"]] {
+        let out = splot(args);
+        assert!(
+            out.status.code() == Some(2)
+                && out.stdout.is_empty()
+                && String::from_utf8_lossy(&out.stderr).contains("--list"),
+            "{args:?}"
+        );
+    }
     let list = splot(&["explain", "--list"]);
     assert_eq!(list.status.code(), Some(0));
     let txt = String::from_utf8(list.stdout).expect("utf-8");

@@ -17,6 +17,7 @@ use std::thread::JoinHandle;
 use parking_lot::Mutex;
 
 use crate::error::ParallelError;
+use crate::scoped::AbortOnUnwind;
 pub use crate::stage::{ParallelStage, Stage, StripeStage};
 use crate::wake::{IdleWake, Line, WaitOutcome, WaitSignal, WakeTarget, bind_waker};
 
@@ -488,8 +489,11 @@ where
 
 impl<W: FrameWork + Clone + 'static> WorkerLoop<W> {
     /// Binds this thread to its scheduler and runs claimed work via `execute` until shutdown.
+    ///
+    /// A panic in `execute` aborts the process: the row would never finish, so the driver would wait for ever.
     #[inline]
     pub fn run(self, mut execute: impl FnMut(&W, Claim, usize)) {
+        let _abort = AbortOnUnwind;
         bind_waker(&self.core);
         self.core.worker(self.index, &mut execute);
     }
@@ -757,6 +761,101 @@ mod tests {
         drop(hold);
         sched.wait(|| Arc::strong_count(&burst) == 1);
         assert_eq!(burst.ran.load(Ordering::Acquire), 4);
+    }
+
+    /// Queues row 1 while the only worker, woken for row 0, is between its scan and its park.
+    struct LateRow {
+        wake: RowWake,
+        driver: std::thread::ThreadId,
+        meet: Barrier,
+        claims: AtomicUsize,
+        ran: AtomicUsize,
+    }
+    impl FrameWork for LateRow {
+        fn claim(&self) -> Option<Claim> {
+            if std::thread::current().id() != self.driver {
+                self.meet.wait();
+                self.meet.wait();
+                return None;
+            }
+            let row = match self.claims.fetch_add(1, Ordering::AcqRel) {
+                0 => {
+                    self.wake.notify_many(1);
+                    self.meet.wait();
+                    1
+                }
+                1 => 0,
+                _ => return None,
+            };
+            Some(Claim { stage: 0, row })
+        }
+        fn run(&self, _: Claim, _: usize) {
+            self.ran.fetch_add(1, Ordering::AcqRel);
+        }
+        fn done(&self) -> bool {
+            self.ran.load(Ordering::Acquire) == 2
+        }
+    }
+
+    #[test]
+    fn row_queued_while_the_only_worker_parks_still_runs() {
+        let sched = RowScheduler::<Arc<LateRow>>::new(threads(1)).unwrap();
+        wait_parked(&sched, 1);
+        let frame = Arc::new(LateRow {
+            wake: sched.wake(),
+            driver: std::thread::current().id(),
+            meet: Barrier::new(2),
+            claims: AtomicUsize::new(0),
+            ran: AtomicUsize::new(0),
+        });
+        sched.push(Arc::clone(&frame));
+        frame.meet.wait();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !frame.done() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(frame.done(), "row 1 stayed queued beside a parked worker");
+    }
+
+    struct PanicRow(AtomicBool);
+    impl FrameWork for PanicRow {
+        fn claim(&self) -> Option<Claim> {
+            (!self.0.swap(true, Ordering::AcqRel)).then_some(Claim { stage: 0, row: 0 })
+        }
+        fn run(&self, _: Claim, _: usize) {
+            panic!("row job");
+        }
+        fn done(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn row_job_panic_aborts_instead_of_hanging_the_driver() {
+        const CHILD: &str = "SPLOT_ROW_PANIC_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let sched = RowScheduler::<Arc<PanicRow>>::new(threads(1)).unwrap();
+            sched.push(Arc::new(PanicRow(AtomicBool::new(false))));
+            sched.wait(|| false);
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "rows::tests::row_job_panic_aborts_instead_of_hanging_the_driver",
+            ])
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let exited = child.try_wait().unwrap();
+        let _ = child.kill();
+        let status = exited.expect("the driver still waits for the panicked row");
+        assert!(!matches!(status.code(), Some(0 | 101)), "{status}");
     }
 
     #[test]

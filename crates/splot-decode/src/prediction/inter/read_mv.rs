@@ -4,7 +4,7 @@
 use splot_core::span::ByteOffset;
 use splot_core::symbol::SymbolDecoder;
 
-use super::{MotionVector, SPEC_MV, unsupported_at};
+use super::{MotionVector, SPEC_MV};
 use crate::Result;
 use crate::bitstream::tile_payload::{MvCdfSelector, TileCdfSubset};
 
@@ -251,8 +251,8 @@ rmv! {
         cdfs.block_rows_mut().read_mv.read(symbols, sel).ok_or_else(|| mv_symbol_error(off))
     };
 
-    fn mv_symbol_error(off: ByteOffset) -> crate::error::DecodeError => unsupported_at("inter_mv_symbol_parse", off, "minimal inter decode could not parse a §5.20.7.20 read_mv symbol from the tile payload", SPEC_MV);
-    fn mv_overflow(off: ByteOffset) -> crate::error::DecodeError => unsupported_at("inter_mv_overflow", off, "minimal inter decode read_mv magnitude overflowed the supported motion-vector range", SPEC_MV);
+    fn mv_symbol_error(off: ByteOffset) -> crate::error::DecodeError => crate::pipeline::malformed_tile_payload(off, SPEC_MV, "the tile payload ends inside read_mv");
+    fn mv_overflow(off: ByteOffset) -> crate::error::DecodeError => crate::pipeline::malformed_tile_payload(off, SPEC_MV, "read_mv exceeds the motion vector range");
 }
 
 #[cfg(test)]

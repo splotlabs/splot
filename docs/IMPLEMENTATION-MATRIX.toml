@@ -3328,7 +3328,7 @@ tests = [
     "crates/splot-validate/src/validator/tests/rap_replay_foundation.rs",
 ]
 fixtures = ["tests/fixtures/frame-header-core.av2"]
-diagnostics = ["frame-header/qm-plane-count-mismatch", "frame-header/qm-level-unavailable", "frame-header/qm-mlayer-dependency-missing", "frame-header/qm-tlayer-dependency-missing"]
+diagnostics = ["frame-header/qm-plane-count-mismatch", "frame-header/qm-level-unavailable", "frame-header/qm-mlayer-dependency-missing", "frame-header/qm-tlayer-dependency-missing", "frame-header/qm-index-out-of-range"]
 
 [[feature]]
 id = "AV2-5.18.7-SEGMENTATION-TILING"
@@ -7332,7 +7332,7 @@ module = "crates/splot-encode/src/mode_decision.rs"
 change_id = "enc-leaf-reuse-guard"
 owner = "encoder"
 risk = "medium"
-notes = "Speed. The partition memo keys a node by its block and its partition-call context, so a block reached by two partition paths (HORZ then VERT, VERT then HORZ) was searched in full twice: 29-33% of the leaf evaluations at paris p3/p6 and niklas p6 (census of main 96f5c4659). TrialCoder keeps the choice of each searched block, keyed by position and block size and matched with LeafBlock::same_block (the same decode_block call: position, size, chroma reference, tree part, region). A later visit codes that choice with one final trial when the preset field leaf_reuse keeps it: 1 = inter choices (every row), 2 = every choice, 0 = search again. A choice the new context cannot code (a facade or writer Unsupported error) is rolled back and the block is searched. Reusing intra choices carries the loss (inter frames: paris/park_joy p6 f10 +0.39%/+1.21% with 2, -0.09%/+0.17% with 1; key frames with 2 cost +0.24%/+0.97% through the references), so no row reuses them. Measured 2026-11-20 vs main 58d6f1424 content (flat qp 85-190, keyint 30, f10): p6 paris -0.09% at 0.828x instructions, park_joy +0.17% at 0.826x, niklas +0.35% at 0.848x; paris p0 -0.17% at 0.829x, p3 +0.20% at 0.872x, p8 +0.04% at 0.859x, p10 +0.19% at 0.831x; paris f30 p6 +0.72% at 0.808x; CRF 16-40 p6 f10 paris -0.88% at 0.834x, park_joy +0.69% at 0.844x, niklas +0.19% at 0.864x. Re-ranking the kept choice against the new context's GLOBALMV/NEARMV candidates lost more (paris f30 +0.91% at 0.842x). Encoder recon equals splot decode and avmdec (park_joy 8- and 10-bit p6); streams are identical at 1/2/8 threads at p6/p8/p10."
+notes = "Speed. The partition memo keys a node by its block and its partition-call context, so a block reached by two partition paths (HORZ then VERT, VERT then HORZ) was searched in full twice: 29-33% of the leaf evaluations at paris p3/p6 and niklas p6 (census of main 96f5c4659). Since 2026-12-22 the memo matches these two paths, because a node stores the chroma reference that it uses; the reuse below covers the paths that the memo does not match, for example the extended shapes, and the fast coder of p3 to p9 does not read the field. TrialCoder keeps the choice of each searched block, keyed by position and block size and matched with LeafBlock::same_block (the same decode_block call: position, size, chroma reference, tree part, region). A later visit codes that choice with one final trial when the preset field leaf_reuse keeps it: 1 = inter choices (every row), 2 = every choice, 0 = search again. A choice the new context cannot code (a facade or writer Unsupported error) is rolled back and the block is searched. Reusing intra choices carries the loss (inter frames: paris/park_joy p6 f10 +0.39%/+1.21% with 2, -0.09%/+0.17% with 1; key frames with 2 cost +0.24%/+0.97% through the references), so no row reuses them. Measured 2026-11-20 vs main 58d6f1424 content (flat qp 85-190, keyint 30, f10): p6 paris -0.09% at 0.828x instructions, park_joy +0.17% at 0.826x, niklas +0.35% at 0.848x; paris p0 -0.17% at 0.829x, p3 +0.20% at 0.872x, p8 +0.04% at 0.859x, p10 +0.19% at 0.831x; paris f30 p6 +0.72% at 0.808x; CRF 16-40 p6 f10 paris -0.88% at 0.834x, park_joy +0.69% at 0.844x, niklas +0.19% at 0.864x. Re-ranking the kept choice against the new context's GLOBALMV/NEARMV candidates lost more (paris f30 +0.91% at 0.842x). Encoder recon equals splot decode and avmdec (park_joy 8- and 10-bit p6); streams are identical at 1/2/8 threads at p6/p8/p10."
 
 [feature.status]
 mapped = "done"
@@ -18779,7 +18779,7 @@ module = "crates/splot-cli/src/commands/decode.rs"
 change_id = "decode-hash-output-cli-contract"
 owner = "cli"
 risk = "medium"
-notes = "--output-format hash computes SHA-256 in the CLI before film grain synthesis. The null mode decodes requested frames with film grain and discards them. Neither mode requires an output file. The -o option alone selects Y4M. Raw and Y4M require a path. All modes use the supported decoder runtime."
+notes = "--output-format hash computes SHA-256 in the CLI before film grain synthesis. The null mode decodes requested frames with film grain and discards them. Neither mode accepts -o. The -o option alone selects Y4M. Raw and Y4M require a path. All modes use the supported decoder runtime."
 
 [feature.status]
 mapped = "done"

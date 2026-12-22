@@ -757,7 +757,7 @@ fn struct_layouts_wait_flush_errors_and_bad_args() {
         unsafe { splot_close(&raw mut dec) };
     }
 
-    let mut dec = ptr::null_mut();
+    let (mut dec, mut err_dec) = (ptr::null_mut(), open_with(|_| {}));
     unsafe {
         assert_eq!(splot_open(&raw mut dec, ptr::null()), SPLOT_EINVAL);
         for (fg, tm, r0, xm, res) in [
@@ -795,8 +795,21 @@ fn struct_layouts_wait_flush_errors_and_bad_args() {
         splot_picture_unref(ptr::null_mut());
         splot_close(ptr::null_mut());
         splot_close(&raw mut dec);
+        let (unaligned, props) = (err_dec.wrapping_byte_add(1), [SplotDataProps::default(); 2]);
+        for (decoder, props) in [
+            (unaligned, ptr::null()),
+            (err_dec, props.as_ptr().wrapping_byte_add(1)),
+        ] {
+            assert_eq!(
+                splot_send_data(decoder, ptr::null(), 0, props),
+                SPLOT_EINVAL
+            );
+        }
+        assert_eq!(splot_wait_picture(unaligned, &raw mut pic), SPLOT_EINVAL);
+        splot_drain(unaligned);
+        splot_flush(unaligned);
+        splot_close((&raw mut err_dec).wrapping_byte_add(1));
     }
-    let mut err_dec = open_with(|_| {});
     assert_eq!(send_null(err_dec, &[0x01, 0x08, 0x05, 0x10]), SPLOT_OK);
     unsafe { splot_drain(err_dec) };
     assert!(get_pic(err_dec).0 == SPLOT_EDECODE && get_pic(err_dec).0 == SPLOT_ESTATE);

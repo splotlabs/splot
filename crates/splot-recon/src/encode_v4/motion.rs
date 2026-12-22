@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Pure-L1 `x86-64-v4` AVX-512 encoder motion search & pyramid kernels (`zmul = 0`):
-//! half-pel `fast_bilinear`, `sad8x8_x4`, and `downscale_row`.
+//! Pure-L1 `x86-64-v4` AVX-512 encoder motion search kernels (`zmul = 0`):
+//! half-pel `fast_bilinear` and `sad8x8_x4`.
 
 use crate::KernelSelection;
 
@@ -121,25 +121,6 @@ pub fn sad8x8_x4_v4(
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = (kernels, src, src_stride, refs, ref_stride, cols, out);
-    false
-}
-
-/// Pure-L1 32-output-byte ZMM 2x2 downscale (`zmul = 0`, `len >= 256`).
-#[inline]
-pub fn downscale_row_v4(
-    kernels: KernelSelection,
-    top: &[u8],
-    bottom: &[u8],
-    out: &mut [u8],
-) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    if out.len().min(top.len() / 2).min(bottom.len() / 2) >= 256
-        && let Some(v4) = kernels.avx512_v4()
-    {
-        return crate::avx512_v4::encode_downscale_row(v4, top, bottom, out);
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = (kernels, top, bottom, out);
     false
 }
 
@@ -746,51 +727,6 @@ pub(crate) fn sad8x8_x4_v4_impl(
                 }
             }
         }
-    }
-    true
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-pub(crate) fn downscale_row_v4_impl(top: &[u8], bottom: &[u8], out: &mut [u8]) -> bool {
-    use core::arch::x86_64::*;
-    let len = out.len().min(top.len() / 2).min(bottom.len() / 2);
-    if len < 32 {
-        return false;
-    }
-    let (Some(top), Some(bottom), Some(out)) = (
-        top.get(..2 * len),
-        bottom.get(..2 * len),
-        out.get_mut(..len),
-    ) else {
-        return false;
-    };
-    let mask_lo = _mm512_set1_epi16(0x00ff);
-    let (tc, _) = top.as_chunks::<64>();
-    let (bc, _) = bottom.as_chunks::<64>();
-    let (oc, _) = out.as_chunks_mut::<32>();
-    let groups = tc.len().min(bc.len()).min(oc.len());
-    for i in 0..groups {
-        let tv = crate::avx512_v4::load_u8x64(&tc[i]);
-        let bv = crate::avx512_v4::load_u8x64(&bc[i]);
-        let tsum = _mm512_add_epi16(_mm512_and_si512(tv, mask_lo), _mm512_srli_epi16::<8>(tv));
-        let bsum = _mm512_add_epi16(_mm512_and_si512(bv, mask_lo), _mm512_srli_epi16::<8>(bv));
-        let avg = _mm512_srli_epi16::<2>(_mm512_add_epi16(tsum, bsum));
-        crate::avx512_v4::store_u8x32(&mut oc[i], _mm512_cvtepi16_epi8(avg));
-    }
-    if !len.is_multiple_of(32)
-        && let (Some(t), Some(b), Some(dst)) = (
-            top.last_chunk::<64>(),
-            bottom.last_chunk::<64>(),
-            out.last_chunk_mut::<32>(),
-        )
-    {
-        let tv = crate::avx512_v4::load_u8x64(t);
-        let bv = crate::avx512_v4::load_u8x64(b);
-        let tsum = _mm512_add_epi16(_mm512_and_si512(tv, mask_lo), _mm512_srli_epi16::<8>(tv));
-        let bsum = _mm512_add_epi16(_mm512_and_si512(bv, mask_lo), _mm512_srli_epi16::<8>(bv));
-        let avg = _mm512_srli_epi16::<2>(_mm512_add_epi16(tsum, bsum));
-        crate::avx512_v4::store_u8x32(dst, _mm512_cvtepi16_epi8(avg));
     }
     true
 }

@@ -8,15 +8,12 @@ use std::sync::Arc;
 
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::{BitDepthIdc, SequenceHeader};
-use splot_core::span::ByteOffset;
 use splot_core::types::{EmbeddedLayerId, ObuType};
 use splot_recon::{BitDepth, PlanePool};
 
 use super::frame_tasks::GrainTask;
-use super::{
-    DecodeSession, FrameStore, PipelineDecodedFrame, PipelineFrame, unsupported, unsupported_at,
-};
-use crate::error::Result;
+use super::{DecodeSession, FrameStore, PipelineDecodedFrame, PipelineFrame, invariant};
+use crate::error::{DecodeHeaderStateError, Result};
 use crate::output::film_grain::DisplayStorage;
 use crate::support::pipeline_limits::{checked_add, decoded_frame_storage_budget};
 use crate::{DecodeLimitName, DecodeOptions};
@@ -196,7 +193,7 @@ impl OutputScheduler {
 
 def_fns! {
     pub(super) fn missing_display_frame() -> crate::error::DecodeError =>
-        unsupported("displayed_frame_index_unavailable", None, "decode pipeline output ordering references a decoded frame that is unavailable");
+        invariant("the output order references a decoded frame that is unavailable");
     pub(super) fn charge_emitted_outputs(options: &DecodeOptions, frames: &FrameStore, emitted_count: usize, queue: &mut EmissionQueue<'_>, newly: &[usize]) -> Result<()> => {
         if !newly.is_empty() {
             let req = options.output_frame_limit().map_or(u64::MAX, std::num::NonZeroU64::get);
@@ -206,7 +203,6 @@ def_fns! {
                 if (first_new + off) as u64 >= req { break; }
                 queue.drain_settled(frames)?;
                 let frame = frames.get(fidx).ok_or_else(missing_display_frame)?;
-                if let Err(err) = frame.validate_output_effects() { queue.flush(frames)?; return Err(err); }
                 let grain = match (frame.output_grain(options), queue.session.rows()) {
                     (None, _) => None,
                     (Some(grain), Some(rows)) if options.limits().max_reference_store_bytes() == crate::DecodeLimitThreshold::Unlimited => {
@@ -240,8 +236,8 @@ def_fns! {
     };
     pub(super) fn ensure_retained_frame_byte_limits(limits: crate::DecodeLimits, retained: u64, frame: &PipelineFrame) -> Result<u64> =>
         ensure_retained_frame_byte_limits_for_bytes(limits, retained, retained_decoded_frame_bytes(frame)?);
-    pub(super) fn ensure_retained_frame_byte_limits_for_core(limits: crate::DecodeLimits, retained: u64, core: &FrameHeaderCore, seq: &SequenceHeader, off: ByteOffset) -> Result<()> => {
-        let sz = core.frame_size.ok_or_else(|| unsupported_at("missing_frame_size_for_retained_limit", off, "decode pipeline requires parsed frame dimensions before charging retained decoded-frame bytes"))?;
+    pub(super) fn ensure_retained_frame_byte_limits_for_core(limits: crate::DecodeLimits, retained: u64, core: &FrameHeaderCore, seq: &SequenceHeader) -> Result<()> => {
+        let sz = core.frame_size.ok_or(DecodeHeaderStateError::MissingFrameSize)?;
         let bd = match seq.general.bit_depth_idc { BitDepthIdc::Eight => BitDepth::Eight, BitDepthIdc::Ten => BitDepth::Ten };
         let bytes = decoded_frame_storage_budget(sz, seq.general.chroma_format_idc, bytes_per_sample(bd))?.decoded_bytes;
         ensure_retained_frame_byte_limits_for_bytes(limits, retained, bytes)?;
@@ -324,9 +320,6 @@ mod tests {
     use crate::pipeline::inflight::PipelineFrameSlot;
     use crate::pipeline::output_effects::FrameOutputEffects;
     use crate::prediction::inter::{MotionFieldHandle, MotionFieldLayout};
-    use splot_core::headers::metadata::{
-        MetadataHdrCll, MetadataPayload, MetadataType, MetadataUnit,
-    };
     use splot_recon::SharedFrame;
     use std::sync::Arc;
 
@@ -360,7 +353,7 @@ mod tests {
     }
 
     #[test]
-    fn emission_queue_grain_cancellation_and_refusal_ordering() {
+    fn emission_queue_grain_cancellation_and_error_ordering() {
         let frames = FrameStore::from(vec![Some(grain_frame())]);
         let par = session(2);
         let mut emitted = false;
@@ -395,17 +388,6 @@ mod tests {
         assert!(task.done());
         drop(writer);
         assert!(frames.get(0).unwrap().frame.is_sole_handle());
-
-        let mut refused = FrameOutputEffects::empty();
-        refused.metadata = vec![MetadataUnit { metadata_type: MetadataType::HdrMdcv, payload_size: 4, payload: MetadataPayload::HdrCll(MetadataHdrCll { max_cll: 0, max_fall: 0 }) }];
-        let frames = FrameStore::from(vec![Some(settled(8, FrameOutputEffects::empty())), Some(settled(16, refused))]);
-        let s1 = session(1);
-        let mut widths = Vec::new();
-        let mut emit = |f: &PipelineFrame, _, _: &mut DisplayStorage| { widths.push(f.frame.info().coded_luma_size().width()); Ok(()) };
-        let mut q = EmissionQueue::new(&s1, Arc::default(), OutputProgress::Buffered, &mut emit);
-        assert!(charge_emitted_outputs(&DecodeOptions::default(), &frames, 2, &mut q, &[0, 1]).is_err());
-        drop(q);
-        assert_eq!(widths, [8]);
     }
 
     #[test]

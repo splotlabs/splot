@@ -39,8 +39,8 @@ fn scalar_cdef<T: ReconSample>(
         let (sy0, sy1) = ((tr0 * MI_SIZE) >> sy, ((tr1 * MI_SIZE) >> sy).min(h));
         for c in (0..mc).step_by(STEP4) {
             let Some(idx) = lk.grid.strength_for_mi(r, c).unwrap() else { continue; };
-            let Some(pl) = lk.block_planes(r, c, true).unwrap() else { continue; };
-            if (plane == PlaneId::Y && !pl.luma) || (plane != PlaneId::Y && !pl.chroma) { continue; }
+            let lossless = |id| lk.lossless_grid.is_some_and(|g| (0..4).any(|i| g.plane_sample_lossless(id, (c + i % 2) * MI_SIZE, (r + i / 2) * MI_SIZE, 0, 0)));
+            if lk.skip_grid.is_some_and(|g| g.all_skipped_8x8(r, c).unwrap()) || lossless(PlaneId::Y) || (plane != PlaneId::Y && lossless(PlaneId::U)) { continue; }
             let (yd, var) = dirs[(r / STEP4) * bc + (c / STEP4)];
             let [yf, uvf] = cdef_strengths(lk.strengths[idx], lk.coeff_shift, (lk.sub_x, lk.sub_y)).filters(yd, var);
             let f = if plane == PlaneId::Y { yf } else { uvf };
@@ -111,7 +111,8 @@ fn run_case<T: ReconSample + PartialEq + core::fmt::Debug>(
         u8::from([r, (r + 1).min(mr - 1)].into_iter().all(|rr| [c, (c + 1).min(mc - 1)].into_iter().all(|cc| ((rr * mc + cc) / 2 + (rr * mc + cc) / mc).is_multiple_of(3))))
     })).collect()).unwrap());
     let ll_grid = lossless.then(|| {
-        LosslessBlockGrid::from_deblock_blocks(mr, mc, &[DeblockBlock { r: 0, c: 0, n4w: 2, n4h: 2, tx: 0, flags: DeblockBlock::flags(Some(false), true), qindex: 0, prediction: DeblockPredictionUnit::new(0, 0), sub_pu_size: None }], &[]).unwrap()
+        let block = |(r, c, n4)| DeblockBlock { r, c, n4w: n4, n4h: n4, tx: 0, flags: DeblockBlock::flags(Some(false), true), qindex: 0, prediction: DeblockPredictionUnit::new(0, 0), sub_pu_size: None };
+        LosslessBlockGrid::from_deblock_blocks(mr, mc, &[(0, 0, 2), (4, 8, 4), (9, 5, 1)].map(block), &[(4, 4, 4), (4, 10, 4)].map(block)).unwrap()
     });
     let (cs, mut units) = (u32::from(bd.bits()) - 8, [None; 8]);
     fill_cdef_units(&mut units, &strengths, cs, (sx, sy));

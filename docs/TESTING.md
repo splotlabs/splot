@@ -32,6 +32,128 @@ cargo xtask ci
 tool that it needs is missing. CI runs registered fuzz-target smoke jobs
 separately.
 
+## Auto experiment v1 (ENC-PERF-HARNESS)
+
+[The manifest](../tests/perf/auto-v1.toml) fixes the inputs and the comparison.
+**The limits are provisional. Keep final evaluation sealed until the owner approves them.**
+No other profile inherits these limits. This experiment supplies no public encoder option.
+
+### Inputs and controls
+
+Use Python 3.11 or later. Set `AVMDEC` to the decoder from the manifest revision.
+Build it with the flags in the CI job `build-avmdec`. Store media outside Git.
+Check the source terms before use. Publish only IDs, hashes and measurements.
+
+```sh
+cargo fast
+python3 scripts/auto_corpus.py target/auto --avmdec "$AVMDEC" --baseline
+target/release/splot encode target/auto/call.y4m --threads 1 --preset 6 --crf 30 --limit 65 -o target/auto/call.ivf
+python3 scripts/check-encoder-avm.py target/auto/ivf --avmdec "$AVMDEC"
+```
+
+Omit `--baseline` for all training inputs. Use `--split validation` only after freezing a candidate.
+Each hash includes the Y4M header and frames 0 through 64 in display order.
+Use the header rate, including for decoded [EwoutH samples](../tests/conformance/ewouth-av2.toml).
+The [Xiph collection](https://media.xiph.org/video/derf/) supplies native 4K prefixes.
+All inputs are planar 4:2:0. Only `420p10` uses 10-bit little-endian samples.
+
+Keep each `title` group together, including all sources of a composite.
+Each mixed group starts with eight camera, title or screen frames.
+Frames 8–39 show a desktop with a webcam inset. Frames 40–64 return to camera.
+Use one source frame per output frame. Only the generator doubles the desktop dimensions.
+Check recovery on the identical suffix with natural history and separately from the same saved state.
+Report the first correct decision after each transition, misses, false triggers and extra setup bytes.
+The `cuts` probe includes black, a fade, a flash, rapid cuts and thin subtitles.
+Test the isolated 8×8 logo on black 4K, pan, stationary-center zoom and foreground rotation separately.
+Use the manifest probe arguments instead of CRF defaults for buffer tests.
+Test reconfiguration at the specified frame. Keep probes outside the primary score.
+
+1. Start with P6 CRF, one sequence, one tile, no resize and default lookahead.
+   Keep the same latency class, user locks, rate control and input schedule.
+2. Run P5, P6, P7 and observe-only P6 on each baseline input.
+   Check stock against the exact parent of each change. Repeat affected runs after preset or code changes.
+3. Before fitting, record the static search space, trial budget, seeds and tie rule.
+   Train on `train` only. Select the lowest-rate eligible fixed policy on validation at matched time.
+   Freeze all policies, revisions and quotas before final evaluation. Never tune on final results.
+4. Compare stock, observe-only, unused capabilities, the best fixed control, each candidate, their combination and legal shuffles.
+   Keep action counts within eligibility, role and qindex strata. Report immovable strata and actual work.
+5. For attribution, compare ordered manifests of frame roles, reference identities, filtering, permissions, horizon, waves and overlap.
+   Reject a mismatch outside the declared intervention. Measure shared setup separately.
+   Also encode continuously with normal downstream decisions. Only the continuous runs determine promotion.
+
+### Native measurement
+
+Use physical Apple M2 Max hardware on macOS and a physical Core i7-12700H.
+Verify native arm64 and x86-64 release executables. Use 1 and 10 threads separately.
+Let macOS place workers. On Intel Linux, bind one thread to a P-core.
+For ten threads use one CPU per P-core and the four lowest numbered available E-cores.
+Record topology and affinity. Never pool hosts or thread counts.
+
+Use AC power and a fixed power mode. Exclude competing builds and encodes.
+For each input, CRF and thread count, warm each binary and policy with one complete run.
+Run four paired rounds. Reverse the order of the variants on alternate rounds.
+Include two executions of the identical anchor per round for A/A noise.
+Keep all samples. Report paired medians, both orders, median absolute A/A change and the 95% interval.
+Flag thermal throttling, competing work, or median absolute A/A time above 2%.
+Flag a shift above 2% between the first and last halves of anchor times.
+Repeat an unstable batch once under idle conditions. An unstable repeat cannot qualify.
+
+Time from encoder creation through the last packet after flush and drain.
+Include input conversion, analysis, setup, waits, retries and output. Exclude downloads, metric computation and validation.
+Measure the first packet from the start. Match submission and receipt by display index for frame latency.
+Use nearest-rank p50 and p99 per run. Report frames per second, queue peaks and retry counts.
+Measure peak live allocation and process RSS separately. Label profiled runs and exclude them from timing.
+Time a fixed release decoder separately through drain at the same thread count with raw output discarded.
+For each title, sum median full encode times across the common CRF grid.
+Require the candidate/control ratio within 0.98–1.02. Report unmatched curves without a placement claim.
+
+### Quality and decision
+
+Use payload bits divided by display duration. Compare decoded display samples with the source.
+Report Y, U and V PSNR from pooled squared error, mean MS-SSIM and mean VMAF where valid.
+Use libvmaf 3.2.0 `float_ms_ssim` and the SDR models `vmaf_v0.6.1` for HD and `vmaf_4k_v0.6.1` for UHD.
+Flag out-of-domain scores. Inspect text and the worst title of every class side by side at native size, blind to policy.
+
+Start at the manifest CRFs. For each metric, require four distinct points on each curve inside the common quality interval.
+Add integer CRF midpoints on both curves at each crossing. Round down.
+If overlap is insufficient, extend each end by six CRF units on both curves.
+Stop at unit spacing or CRF 1 and 63. Keep all original samples.
+Exclude missing, nonfinite or saturated points from that metric and report the reason.
+Do not extrapolate, substitute a finite lossless score or discard a missing title.
+An incomplete or nonmonotone primary curve blocks a positive decision.
+Use the cubic integral of log bitrate over shared quality as in `cargo xtask bd-rate`.
+Report each curve, overlap and BD-rate. Use Y-PSNR as primary. Report MS-SSIM in −10 log10(1−score) and VMAF separately.
+
+Average log rate ratios within each title and then equally across titles. Convert back to percent.
+Apply the same rule within each class. Report the worst individual result.
+Bootstrap paired title groups 10,000 times with replacement, seed 2654.
+Within each group resample whole paired rounds together. Use the 2.5 and 97.5 percentiles.
+Keep single-title results descriptive. Never treat frames, derivatives or threads as independent titles.
+
+The proposed ceilings against the best fixed control apply separately on each host and thread count.
+Allow at most +1% class and +3% title BD-rate. Limit first packet, p99, peak live bytes and RSS increases to 5% each.
+Limit decode time growth to 2%. Check resource limits on each input at each CRF using paired medians.
+Any visible text loss, conformance failure, nondeterminism or change to legacy packets blocks promotion.
+Require strict validation, pinned AVM reconstruction agreement, trace and schedule parity, and full `cargo xtask ci`.
+If the paired 95% interval against a legal shuffle includes zero, test the simpler fixed distribution.
+Require an upper 95% bound below zero against the best fixed control on both hosts at both thread counts.
+Record failure, uncertainty or missing evidence in the issue with the raw report. Keep only independently qualified changes.
+
+### Results template
+
+Publish these files for each host. Use one raw row per execution, including warm-ups and failed runs.
+Give the reason for every unavailable field. Include no source samples or private machine identifiers.
+
+| File | Required fields |
+| --- | --- |
+| `run.json` build | Protocol version and hash, split, source and binary SHAs, base and candidate commits, lock hash, compiler, flags, build commands |
+| `run.json` host | OS, CPU, cores, memory, process architecture, SIMD, power, affinity, thermal state, AVM and metric versions |
+| `samples.jsonl` identity | Run ID, input ID and hash, title, class, policy, seed, graph mode and digest, CRF, threads, repeat, pair, order, exact argument list |
+| `samples.jsonl` costs | Wall and CPU ns, frames, payload bits, first packet ns, p50/p99 ns, fps, retries, peak queue, live bytes, RSS bytes, decode ns |
+| `samples.jsonl` output | Scores, packet and reconstruction hashes, status |
+| `frames.jsonl` | Run ID, generation, display index, submission and packet ns, coding index, attempt, outcome, qindex, role, references, setup and search counts |
+| `decision.md` | Raw links, reproduction command, approval, A/A noise, intervals, time match, curves, class means, worst cases, visual findings, correctness results, keep or stop and reasons |
+
 ## Isolated SIMD kernels
 
 Use `list --implementation ID` to see every matching selector. Reproduce saved results with the same host, build flags, profile, and SIMD policy.

@@ -288,7 +288,7 @@ fn estimated_stream_frames(
 /// lookahead for zooming content, codes them in inter frames, and the stream
 /// decodes to the encoder recon, also at qps and presets whose
 /// `GLOBAL_GLOBALMV` leaves land in frames that later frames take temporal
-/// vectors from. The first stream keeps the bytes main coded (FNV-1a golden).
+/// vectors from. The first stream pins the encoded bytes (FNV-1a golden).
 #[test]
 fn the_encoder_estimates_and_codes_global_motion() {
     let cases = [(160, 96, 6, 120), (160, 96, 6, 90), (192, 112, 9, 90)];
@@ -302,9 +302,8 @@ fn the_encoder_estimates_and_codes_global_motion() {
     });
 }
 
-/// The FNV-1a hash of the first `global_motion = 1` stream, recorded with the
-/// Wiener-NS normal equations on the § 7.20.2 stripe sources.
-const LEVEL_1_GOLDEN: u64 = 6_551_408_151_227_556_917;
+/// FNV-1a of the first `global_motion = 1` stream with rounded lookahead averages.
+const LEVEL_1_GOLDEN: u64 = 4_554_697_857_572_089_704;
 
 pub(super) fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {

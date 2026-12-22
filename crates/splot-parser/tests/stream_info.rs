@@ -251,6 +251,18 @@ fn random_access_distinguishes_missing_external_and_unreadable_headers() {
 }
 
 #[test]
+fn an_out_of_range_multi_frame_header_id_is_not_a_missing_object() {
+    let mut unit = units("syn-2seq-crop-intra-64x64.obu")[1].clone();
+    let first = ObuType::ClosedLoopKey.raw() << 2;
+    for id in 255..511u32 {
+        let first_tile_group_and_uvlc = (1 << 31) | ((id + 1) << 14);
+        unit.push([&[5, first][..], &first_tile_group_and_uvlc.to_be_bytes()].concat());
+    }
+    let access = &observe(&mut Parser::new(), &unit).0[0];
+    assert_eq!((&access.missing[..], access.complete), (&[][..], false));
+}
+
+#[test]
 fn random_access_covers_the_records_and_all_frames_of_the_unit() {
     let unit = &units("syn-xlayer3-7-9-shared-global-parent.obu")[0];
     let is_global = |obu: &&Vec<u8>| {

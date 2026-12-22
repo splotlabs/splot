@@ -66,14 +66,15 @@ pub fn write_film_grain_config(
     })
 }
 
-/// Writes the § 5.18.2 intra tail, the inverse of [`splot_core::headers::frame::parse_intra_tail`].
+/// Writes the § 5.18.2 intra tail before `film_grain_config()`, the inverse of
+/// [`splot_core::headers::frame::parse_intra_tail`].
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
 pub fn write_intra_tail(
     writer: &mut BitWriter,
     tail: &FrameHeaderTail,
-    input: &FrameTailInput,
+    coded_lossless: bool,
 ) -> WriteResult<()> {
     writer.draft(|w| {
         reject_fh(
@@ -88,9 +89,8 @@ pub fn write_intra_tail(
             tail.reduced_tx_set >= REDUCED_TX_SET_MAX_PLUS_1,
             "reduced_tx_set",
         )?;
-        write_tx_mode(w, tail.tx_mode, input.coded_lossless)?;
-        w.write_bits_u8(tail.reduced_tx_set, 2)?;
-        write_film_grain_config(w, &tail.film_grain, input)
+        write_tx_mode(w, tail.tx_mode, coded_lossless)?;
+        w.write_bits_u8(tail.reduced_tx_set, 2)
     })
 }
 

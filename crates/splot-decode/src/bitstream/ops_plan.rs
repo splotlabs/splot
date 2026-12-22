@@ -151,22 +151,24 @@ impl OperatingPointTracker {
 ops_fns! {
     pub(crate) fn validate_ops_semantics(ops: &OperatingPointSet, offset: ByteOffset) -> Result<()> => {
         let mut first = None;
-        validate_ops_core(ops, false, |_| None, |v| { first.get_or_insert(v); });
-        let Some(violation) = first else { return Ok(()); };
-        let (spec, msg) = match violation {
-            OpsViolation::LocalReservedBits { xlayer_id, .. } => ("6.10.2", format!("local OPS {xlayer_id} has non-zero ops_reserved_2bits")),
-            OpsViolation::ReservedMlayerInfoIdc { ops_id } => ("6.10.2", format!("global OPS {ops_id} uses reserved ops_mlayer_info_idc 3")),
-            OpsViolation::PayloadSizeMismatch { ops_id, payload_index, declared, computed } => ("6.10.2", format!("OPS {ops_id} payload {payload_index} declared {declared} bytes but parsed {computed} bytes")),
-            OpsViolation::PtlReservedBits { ops_id, payload_index, xlayer_id, .. } => ("6.10.4", format!("OPS {ops_id} payload {payload_index} xlayer {xlayer_id} has non-zero ops_ptl_reserved_2bits")),
-            OpsViolation::InheritedOpIndexOutOfRange { ops_id, payload_index, ref_op_index, .. } => ("6.10.2", format!("OPS {ops_id} payload {payload_index} self-inheritance index {ref_op_index} is invalid")),
-        };
-        Err(DecodeError::MalformedSource { issue: DecodeSourceIssue::sequence_header_conformance(offset, spec, msg) })
+        validate_ops_core(ops, |_| None, |violation| {
+            let issue = match violation {
+                OpsViolation::LocalReservedBits { .. } | OpsViolation::PtlReservedBits { .. } => return,
+                OpsViolation::ReservedMlayerInfoIdc { ops_id } => ("6.10.2", format!("global OPS {ops_id} uses reserved ops_mlayer_info_idc 3")),
+                OpsViolation::PayloadSizeMismatch { ops_id, payload_index, declared, computed } => ("6.10.2", format!("OPS {ops_id} payload {payload_index} declared {declared} bytes but parsed {computed} bytes")),
+                OpsViolation::InheritedOpIndexOutOfRange { ops_id, payload_index, ref_op_index, .. } => ("6.10.2", format!("OPS {ops_id} payload {payload_index} self-inheritance index {ref_op_index} is invalid")),
+            };
+            first.get_or_insert(issue);
+        });
+        first.map_or(Ok(()), |(spec, msg)| Err(DecodeError::MalformedSource { issue: DecodeSourceIssue::sequence_header_conformance(offset, spec, msg) }))
     };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipeline::output_effects::parse_ops_obu;
+    use splot_core::headers::operating_point_set::OpsSeqProfileTierLevelInfo;
 
     macro_rules! eqs { ($($a:expr => $b:expr);* $(;)?) => { $(assert_eq!($a, $b);)* }; }
 
@@ -207,6 +209,22 @@ mod tests {
             glb.contains(GLOBAL_XLAYER_ID, m0, t0) => Some(false);
             glb.contains(x3, EmbeddedLayerId::from_bits(1), t0) => Some(false);
             glb.unavailable_reason() => None;
+        }
+
+        let mut reserved = [2, 4].map(|i| parse_ops_obu(obus[i]).unwrap());
+        reserved[1].local_reserved_2bits = Some(3);
+        reserved[0].payloads[0].xlayer_entries[0].ptl_info = Some(OpsSeqProfileTierLevelInfo {
+            target_xlayer_id: x3,
+            seq_profile_idc: splot_core::headers::sequence::ProfileIdc::from_bits(0),
+            level_idx: 0,
+            tier_flag: false,
+            mlayer_count: 1,
+            reserved_2bits: 3,
+        });
+        for ops in &reserved {
+            let mut found = 0;
+            validate_ops_core(ops, |_| None, |_| found += 1);
+            assert!(found > 0 && validate_ops_semantics(ops, obus[2].offset).is_ok());
         }
     }
 }

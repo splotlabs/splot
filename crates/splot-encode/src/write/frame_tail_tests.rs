@@ -8,7 +8,6 @@ use splot_core::headers::frame::{parse_film_grain_config, parse_intra_tail, read
 
 fn base_input() -> FrameTailInput {
     FrameTailInput {
-        coded_lossless: false,
         film_grain_params_present: true,
         single_picture_header_flag: false,
         immediate_output_frame: true,
@@ -211,12 +210,12 @@ fn film_grain_out_of_domain_fgm_id_is_rejected() {
     ));
     assert_eq!(writer.bit_len(), 0);
 }
-fn tail_round_trip(tail: &FrameHeaderTail, input: FrameTailInput) {
+fn tail_round_trip(tail: FrameHeaderTail, coded_lossless: bool) {
     let mut writer = BitWriter::new();
-    write_intra_tail(&mut writer, tail, &input).unwrap();
+    write_intra_tail(&mut writer, &tail, coded_lossless).unwrap();
     let bytes = writer.into_bytes();
-    let reparsed = parse_intra_tail(&mut reader_at_zero(&bytes), &input).unwrap();
-    assert_eq!(&reparsed, tail);
+    let reparsed = parse_intra_tail(&mut reader_at_zero(&bytes), coded_lossless).unwrap();
+    assert_eq!(reparsed, tail);
 }
 fn base_tail() -> FrameHeaderTail {
     FrameHeaderTail {
@@ -227,44 +226,19 @@ fn base_tail() -> FrameHeaderTail {
         allow_warpmv_mode: false,
         reduced_tx_set: 2,
         use_global_motion: false,
-        film_grain: FilmGrainConfig {
-            apply_grain: true,
-            fgm_id: Some(3),
-            grain_seed: Some(12345),
-        },
     }
 }
 #[test]
 fn intra_tail_non_lossless_round_trips() {
-    tail_round_trip(&base_tail(), base_input());
+    tail_round_trip(base_tail(), false);
 }
 #[test]
 fn intra_tail_lossless_round_trips() {
-    let input = FrameTailInput {
-        coded_lossless: true,
-        ..base_input()
-    };
     let tail = FrameHeaderTail {
         tx_mode: TxMode::Only4x4,
         ..base_tail()
     };
-    tail_round_trip(&tail, input);
-}
-#[test]
-fn intra_tail_grain_absent_round_trips() {
-    let input = FrameTailInput {
-        film_grain_params_present: false,
-        ..base_input()
-    };
-    let tail = FrameHeaderTail {
-        film_grain: FilmGrainConfig {
-            apply_grain: false,
-            fgm_id: None,
-            grain_seed: None,
-        },
-        ..base_tail()
-    };
-    tail_round_trip(&tail, input);
+    tail_round_trip(tail, true);
 }
 #[test]
 fn intra_tail_invalid_fields_are_rejected_before_any_bit() {
@@ -294,28 +268,9 @@ fn intra_tail_invalid_fields_are_rejected_before_any_bit() {
     for (tail, what) in cases {
         let mut writer = BitWriter::new();
         assert_eq!(
-            write_intra_tail(&mut writer, &tail, &base_input()),
+            write_intra_tail(&mut writer, &tail, false),
             Err(WriteError::NonCanonicalFrameHeader { what })
         );
         assert_eq!(writer.bit_len(), 0);
     }
-}
-#[test]
-fn intra_tail_bad_film_grain_rejects_before_any_bit() {
-    let tail = FrameHeaderTail {
-        film_grain: FilmGrainConfig {
-            apply_grain: true,
-            fgm_id: None,
-            grain_seed: Some(1),
-        },
-        ..base_tail()
-    };
-    let mut writer = BitWriter::new();
-    assert!(matches!(
-        write_intra_tail(&mut writer, &tail, &base_input()),
-        Err(WriteError::NonCanonicalFrameHeader {
-            what: "film_grain_fields"
-        })
-    ));
-    assert_eq!(writer.bit_len(), 0);
 }

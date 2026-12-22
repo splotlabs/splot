@@ -208,7 +208,7 @@ test_fns! {
         let mut buf = buf8();
         buf.update(0, &key_upd(0xFF), true);
         ref_err(buf.state::<u8>(&vec![None].into()), &RefE::MissingFrame { slot: 0 });
-        assert!(matches!(buf.state::<u16>(&vec![Some(pframe(64, 64))].into()), Err(E::UnsupportedFeature { unsupported: u }) if u.reason() == "unsupported_8bit_reference_for_10bit_decode"));
+        assert!(matches!(buf.state::<u16>(&vec![Some(pframe(64, 64))].into()), Err(E::MalformedSource { issue }) if issue.rule_id() == Some("reference_bit_depth_mismatch")));
         ref_err(buf.state::<u8>(&vec![Some(pframe(32, 64))].into()), &RefE::FrameSizeMismatch { slot: 0, frame_index: 0, expected_width: 64, expected_height: 64, actual_width: 32, actual_height: 64 });
 
         let mut buf = buf8();

@@ -181,7 +181,7 @@ status = "supported"
 self_contained_tests = ["crates/splot-cli/tests/decode_cli.rs", "crates/splot-cli/tests/decode_y4m_cli.rs"]
 diagnostics = ["decode/unsupported-feature", "decode/malformed-source", "decode/resource-limit"]
 local_reference_evidence = []
-notes = "Hash mode emits the repository-owned splot-dfh-sha256-v1 report; null mode decodes every requested output frame, film grain included, without hashing or serialization. Neither writes an -o path. With -o alone, output defaults to Y4M. Failures use structured diagnostics."
+notes = "Hash mode emits the repository-owned splot-dfh-sha256-v1 report; null mode decodes every requested output frame, film grain included, without hashing or serialization. Neither accepts -o. With -o alone, output defaults to Y4M. Failures use structured diagnostics."
 
 [[row]]
 id = "decode-limits-budget"

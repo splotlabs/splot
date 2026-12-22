@@ -121,6 +121,7 @@ items! {
     pub(crate) fn assert_unsup(err: &DecodeError, reason: &str) {
         assert!(matches!(err, DecodeError::UnsupportedFeature { unsupported: u } if u.reason() == reason), "{err:?}");
     }
+    pub(crate) fn assert_rule(err: DecodeError, rule: &str) { assert_eq!(malformed_issue(err).rule_id(), Some(rule)); }
     pub(crate) fn assert_mal_sec(err: DecodeError, sec: &str) { assert_eq!(malformed_issue(err).spec_section(), Some(sec)); }
     pub(crate) fn drain_err(dec: &mut Decoder) -> Option<DecodeError> {
         dec.drain();

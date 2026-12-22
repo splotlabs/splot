@@ -42,10 +42,35 @@ fn concat_obus(headers: &[u8]) -> Vec<u8> { headers.iter().flat_map(|&h| [0x01, 
 fn lt(obu_type: ObuType, long_term_id: u32, hidden: bool, frame_index: usize) -> InBandLongTermFrame {
     InBandLongTermFrame { obu_type, long_term_id, hidden, frame_index }
 }
-fn unsupported_reason<T>(res: Result<T>) -> Option<&'static str> {
-    match res { Err(DecodeError::UnsupportedFeature { unsupported }) => Some(unsupported.reason()), _ => None }
+fn refusal<T>(res: Result<T>) -> Option<(bool, &'static str)> {
+    match res {
+        Err(DecodeError::MalformedSource { issue }) => issue.rule_id().map(|rule| (true, rule)),
+        Err(DecodeError::UnsupportedFeature { unsupported }) => Some((false, unsupported.reason())),
+        _ => None,
+    }
 }
 fn ctx1() -> DecodeContext { DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(1usize))).unwrap() }
+
+#[test]
+fn errors_separate_broken_input_missing_features_and_decoder_state() {
+    use crate::bitstream::tile_payload::{FrameCandidateTileBoundaryError as Tile, FrameCandidateTileMalformed as Mal, FrameCandidateTileUnsupportedReason as Why};
+    let off = ByteOffset::new(9);
+    let section = |err| match err {
+        DecodeError::MalformedSource { issue } if issue.offset() == Some(off) => issue.spec_section(),
+        _ => None,
+    };
+    assert_eq!(section(unparsable(off, "5.9.1", splot_core::Error::UnexpectedEof { offset: off, needed: 1 })), Some("5.9.1"));
+    assert_eq!(section(runtime_support::decode_tile_boundary_error(Tile::Malformed(Mal::TileGroupStructureInvalid), off)), Some("5.19"));
+    for (err, reason) in [
+        (unparsable(off, "5.9.1", splot_core::Error::Unimplemented { feature: "x" }), "x"),
+        (runtime_support::decode_tile_boundary_error(Tile::Unsupported { reason: Why::BackwardReferenceUpdate }, off), "backward_reference_update"),
+    ] {
+        assert_eq!(refusal::<()>(Err(err)), Some((false, reason)));
+    }
+    for err in [Tile::MissingFact { fact: "x" }, Tile::Malformed(Mal::ObuSizeSmallerThanHeader { size: 0, header_size: 1 })] {
+        assert!(matches!(runtime_support::decode_tile_boundary_error(err, off), DecodeError::HeaderState { .. }));
+    }
+}
 
 #[test]
 fn output_adapters_and_bitstream_fixtures_enforce_pipeline_contracts() {
@@ -54,14 +79,8 @@ fn output_adapters_and_bitstream_fixtures_enforce_pipeline_contracts() {
     let off = ivf.frames.iter().flat_map(|f| &f.obus).find(|o| o.header.obu_type == ObuType::ContentInterpretation).unwrap().payload_offset().get() as usize;
     bytes[off] |= 0b01;
     let (ctx, opts) = (ctx1(), DecodeOptions::default());
-    for res in [
-        ctx.decode_frame_report_bytes(&bytes, opts, picture_digest).map(drop),
-        ctx.decode_raw_bytes(&bytes, opts, Vec::new()),
-        ctx.decode_y4m_bytes(&bytes, opts, Vec::new()),
-    ] {
-        let Err(DecodeError::UnsupportedFeature { unsupported }) = res else { panic!("expected refusal"); };
-        assert_eq!((unsupported.reason(), unsupported.byte_offset()), ("content_interpretation_reserved_bits", None));
-    }
+    let y4m = |bytes| { let mut out = Vec::new(); ctx.decode_y4m_bytes(bytes, opts, &mut out).map(|()| out) };
+    assert_eq!(y4m(&bytes).unwrap(), y4m(OUTPUT_CI).unwrap());
 
     assert_eq!(DecodeContext::plan_bytes(MULTI_TG, opts).unwrap().frame_candidate_count(), 1);
     let PipelineDecodedFrame::Eight(f) = decode_frame_from_plan(MULTI_TG, &opts).unwrap() else { panic!("expected 8-bit"); };
@@ -81,7 +100,7 @@ fn output_adapters_and_bitstream_fixtures_enforce_pipeline_contracts() {
     let mut bad_prefix = ivf.frames[0].frame.payload.to_vec();
     let meta_at = bad_prefix.len();
     bad_prefix.extend([5, 0x20, 0x22, 9, 0, 0x80]);
-    assert_eq!(unsupported_reason(ctx.decode_frame_report_bytes(&bad_prefix, opts, picture_digest)), Some("unexpected_leading_obu_after_key"));
+    assert_eq!(refusal(ctx.decode_frame_report_bytes(&bad_prefix, opts, picture_digest)), Some((true, "unexpected_leading_obu_after_key")));
     bad_prefix[meta_at + 2] |= 0x80;
     ctx.decode_frame_report_bytes(&bad_prefix, opts, picture_digest).unwrap();
 }
@@ -91,16 +110,16 @@ fn in_band_long_term_prelude_and_continuation_prefix_rules() {
     let ok = InBandLongTermPrelude { frames: vec![lt(ObuType::ClosedLoopKey, 3, true, 4), lt(ObuType::OpenLoopKey, 7, true, 6)] };
     assert!(ok.validate_required_with(&[3, 7], ByteOffset::new(20), |id, idx| (id, idx) == (3, 4) || (id, idx) == (7, 6)).is_ok());
     for (frames, req, avail, expected) in [
-        (vec![], &[3u32][..], true, "random_access_long_term_reference_missing"),
-        (vec![lt(ObuType::ClosedLoopKey, 3, false, 4)], &[3], true, "random_access_long_term_reference_visible"),
-        (vec![lt(ObuType::ClosedLoopKey, 3, true, 4)], &[3], false, "random_access_long_term_reference_slot_unavailable"),
-        (vec![lt(ObuType::OpenLoopKey, 7, true, 6), lt(ObuType::ClosedLoopKey, 3, true, 4)], &[3, 7], true, "random_access_long_term_reference_order"),
+        (vec![], &[3u32][..], true, (false, "random_access_long_term_reference_missing")),
+        (vec![lt(ObuType::ClosedLoopKey, 3, false, 4)], &[3], true, (true, "random_access_long_term_reference_visible")),
+        (vec![lt(ObuType::ClosedLoopKey, 3, true, 4)], &[3], false, (true, "random_access_long_term_reference_slot_unavailable")),
+        (vec![lt(ObuType::OpenLoopKey, 7, true, 6), lt(ObuType::ClosedLoopKey, 3, true, 4)], &[3, 7], true, (true, "random_access_long_term_reference_order")),
     ] {
-        assert_eq!(unsupported_reason(InBandLongTermPrelude { frames }.validate_required_with(req, ByteOffset::new(20), |_, _| avail)), Some(expected));
+        assert_eq!(refusal(InBandLongTermPrelude { frames }.validate_required_with(req, ByteOffset::new(20), |_, _| avail)), Some(expected));
     }
     let mut tu = InBandLongTermPrelude { frames: vec![lt(ObuType::ClosedLoopKey, 3, true, 4)] };
     tu.begin_frame(true);
-    assert_eq!(unsupported_reason(tu.validate_required_with(&[3], ByteOffset::new(20), |_, _| true)), Some("random_access_long_term_reference_missing"));
+    assert_eq!(refusal(tu.validate_required_with(&[3], ByteOffset::new(20), |_, _| true)), Some((false, "random_access_long_term_reference_missing")));
 
     let rec = |byte: u8, bits: u64| RecordedFrameHeaderBits::record(&mut BitReader::new(&[byte], ByteOffset::new(0)), bits).unwrap();
     let r4 = rec(0xa0, 4);

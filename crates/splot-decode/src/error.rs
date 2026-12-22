@@ -48,6 +48,7 @@ pub_enums! {
     #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
     #[non_exhaustive]
     pub enum DecodeHeaderStateError {
+        #[error("internal decoder state is inconsistent: {detail}")] InvalidPipelineState { detail: &'static str },
         #[error("general-intra mode state is inconsistent")] InvalidGeneralIntraModeState,
         #[error("general-intra MHCCP direction state is inconsistent")] InvalidGeneralIntraMhccpDirection,
         #[error("intra-only tile-group header state is inconsistent")] InvalidIntraOnlyTileGroupState,

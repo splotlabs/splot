@@ -19,10 +19,10 @@ use std::fmt::Write as _;
 use std::io;
 
 use common::{
-    Bw, append_picture_raw, assert_unsup, body_bit_len, context, copy_tail_and_pad, drain_err,
-    find_obu, malformed_issue, obu_hdr, patch_bits, push_obu as write_obu, report_chunked,
-    report_with, rewrite_obus, sha256_hex, stream_decode_with_settings as stream_decode,
-    stream_pictures, temporal_units,
+    Bw, append_picture_raw, assert_rule, assert_unsup, body_bit_len, context, copy_tail_and_pad,
+    drain_err, find_obu, malformed_issue, obu_hdr, patch_bits, push_obu as write_obu,
+    report_chunked, report_with, rewrite_obus, sha256_hex,
+    stream_decode_with_settings as stream_decode, stream_pictures, temporal_units,
 };
 use splot_core::annexb::{ObuEnvelope, parse_annex_b_obus};
 use splot_core::bitio::BitReader;
@@ -325,7 +325,7 @@ test_fns! {
         let mut bad = tus[2].clone();
         let last_h = parse_annex_b_obus(&bad).unwrap().last().unwrap().header;
         write_obu(&mut bad, ObuHeader { obu_type: O::MetadataShort, ..last_h }, &[0x22, 9, 0, 0x80]);
-        assert_unsup(&report_with(1, 1, &bad, &Opt::DEFAULT).unwrap_err(), "unexpected_leading_obu_after_key");
+        assert_rule(report_with(1, 1, &bad, &Opt::DEFAULT).unwrap_err(), "unexpected_leading_obu_after_key");
     }
 
     fn cmvs_end_transitions_reuse_hls_and_shadow_global_lcr() {
@@ -457,20 +457,20 @@ test_fns! {
         assert_eq!(malformed_issue(decode_default(&non_clk).unwrap_err()).spec_section(), Some("7.3.2"));
 
         let dup = make_msdo_obu(0, &[(3, 0, 0, 0), (7, 0, 0, 0)]);
-        for after in [false, true] {
+        for (after, rule) in [(false, "unexpected_msdo_order"), (true, "unexpected_leading_obu_after_key")] {
             let bad = rewrite_obus(&tus[0], |e, out| {
                 write_obu(out, e.header, e.payload);
                 if (!after && e.header.obu_type == O::Msdo) || (after && e.header.obu_type == O::ClosedLoopKey && e.header.extended_layer_id == xl(7)) {
                     out.extend_from_slice(&dup);
                 }
             });
-            assert!(matches!(decode_default(&bad).unwrap_err(), E::MalformedSource { .. } | E::UnsupportedFeature { .. }));
+            assert_rule(decode_default(&bad).unwrap_err(), rule);
         }
 
         let envs0 = parse_annex_b_obus(&tus[0]).unwrap();
         let mut reordered = Vec::new();
         for tgt in [GXL, xl(7), xl(3)] { for e in envs0.iter().filter(|e| e.header.extended_layer_id == tgt) { write_obu(&mut reordered, e.header, e.payload); } }
-        assert!(matches!(decode_default(&reordered).unwrap_err(), E::UnsupportedFeature { .. }));
+        assert_rule(decode_default(&reordered).unwrap_err(), "unexpected_xlayer_order");
 
         let bad_interop = rewrite_obus(MSDO_10BIT, |e, out| {
             if e.header.obu_type == O::LayerConfigurationRecord { write_obu(out, e.header, &patch_bits(e.payload, 68, 4, 1)); }
@@ -490,7 +490,7 @@ test_fns! {
                 else { write_obu(&mut bad, e.header, e.payload); }
             }
             let err = decode_default(&bad).unwrap_err();
-            if keep { assert_eq!(malformed_issue(err).spec_section(), Some("7.3.7")); } else { assert_unsup(&err, "missing_random_access_frame"); }
+            if keep { assert_eq!(malformed_issue(err).spec_section(), Some("7.3.7")); } else { assert_rule(err, "missing_random_access_frame"); }
         }
 
         let mut bad_ops = Vec::new();

@@ -54,7 +54,7 @@ fn ivf_annex_b_unit_reading_limits_and_scratch_trimming() {
     let (delim, pay) = ([1u8, 8], [1u8, 4]);
     let ab = [delim.as_slice(), &pay, &pay, &delim, &pay, &delim].concat();
     eqs! { units(&ab, &def).unwrap().0 => [(0, 3), (6, 2), (10, 1)]; }
-    ok! { matches!(units(&[], &def).unwrap_err(), DecodeError::UnsupportedFeature { .. }); units(&ivf(&[]), &def).unwrap().0.is_empty(); }
+    ok! { matches!(units(&[], &def).unwrap_err(), DecodeError::MalformedSource { .. }); units(&ivf(&[]), &def).unwrap().0.is_empty(); }
     let lim_b = lim_o(|l| l.with_max_input_bytes(max(2)));
     let ivf_in = ivf(&[(0, &[1, 8, 1, 4])]);
     for bytes in [ivf_in.as_slice(), &[1, 8, 5, 16][..]] {

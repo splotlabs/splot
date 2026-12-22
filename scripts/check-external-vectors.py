@@ -129,8 +129,8 @@ def verify_timing_info2(splot, source, threads, output):
     for width in threads:
         output.unlink(missing_ok=True)
         diagnostic = rejection_diagnostic(splot, source, width, output)
-        if (diagnostic.get("rule_id"), diagnostic.get("unsupported_reason"), diagnostic.get("byte_offset")) != (
-            "decode/unsupported-feature", "unexpected_leading_obu_after_key", 883
+        if (diagnostic.get("rule_id"), diagnostic.get("parser_rule_id"), diagnostic.get("byte_offset")) != (
+            "decode/malformed-source", "unexpected_leading_obu_after_key", 883
         ):
             raise SystemExit(f"{source.name}: unexpected metadata order diagnostic {diagnostic!r}.")
 
