@@ -303,8 +303,8 @@ fn the_encoder_estimates_and_codes_global_motion() {
 }
 
 /// The FNV-1a hash of the first `global_motion = 1` stream, recorded with the
-/// Wiener-NS normal equations on the § 7.20.2 stripe sources.
-const LEVEL_1_GOLDEN: u64 = 6_551_408_151_227_556_917;
+/// quadrants that both binary partition paths share.
+const LEVEL_1_GOLDEN: u64 = 6_642_243_425_891_687_832;
 
 pub(super) fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {

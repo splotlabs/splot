@@ -297,7 +297,7 @@ fn sb_reuses_ccso(core: &FrameHeaderCore) -> bool {
         .is_some_and(|params| params.planes.iter().any(|plane| plane.sb_reuse_ccso))
 }
 
-/// `ccso_reuse` 2 on a one-tile pan at qp 140 (`CcsoLumaSizeLog2` 8,
+/// `ccso_reuse` 2 on a one-tile pan at qp 142 (`CcsoLumaSizeLog2` 8,
 /// § 6.17.7.8): both inter frames pick `sb_reuse_ccso` by RD, so they load
 /// the saved `ccso_blk` flags of a reference and code none (§ 5.20.10.2), and
 /// the second loads flags the first reused. The stream decodes to the encoder
@@ -307,7 +307,7 @@ fn sb_reuses_ccso(core: &FrameHeaderCore) -> bool {
 fn ccso_block_reuse_frames_decode_to_the_encoder_recon_on_any_thread_count() {
     let stream = |threads, cols_log2, preset| {
         ccso_stream_tiles(
-            (threads, PixelFormat::Yuv420, 140),
+            (threads, PixelFormat::Yuv420, 142),
             cols_log2,
             preset,
             sb_reuses_ccso,

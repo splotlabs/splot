@@ -93,8 +93,8 @@ fn inter_ist_and_ddt_streams_decode_to_the_encoder_recon() {
 fn inter_ist_rd_streams_decode_to_the_encoder_recon_on_any_thread_count() {
     let (mut chosen, mut differs) = (0, false);
     for (width, height, bit_depth, qp) in [
-        (136, 72, BitDepth::Eight, 150),
-        (72, 40, BitDepth::Ten, 190),
+        (136, 72, BitDepth::Eight, 160),
+        (72, 40, BitDepth::Ten, 200),
     ] {
         let stream = |rd: bool, threads: usize| {
             let mut config = config(width, height, bit_depth, 6, 90);

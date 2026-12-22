@@ -1286,7 +1286,7 @@ impl IntraTileSyntax {
             .as_slice()
             .iter()
             .zip(calls.chroma_refs())
-            .map(|(&call, &chroma_ref)| PartitionNode(call, chroma_ref))
+            .map(|(&call, &inherited)| PartitionNode(call, call.chroma_ref(inherited)))
             .collect())
     }
 

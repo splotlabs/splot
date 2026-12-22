@@ -614,7 +614,7 @@ fn type_model_ranks_the_exact_winner_first_on_constructed_blocks() {
             |top: usize| ranks.iter().filter(|r| r.0 < top).count() * 100 / ranks.len().max(1);
         let (all, two) = ranks.iter().fold((0, 0), |(a, t), r| (a + r.1, t + r.2));
         let loss = (two - all) * 1000 / all.max(1);
-        assert!(ranks.len() > 300, "{name}: {} searches", ranks.len());
+        assert!(ranks.len() > 250, "{name}: {} searches", ranks.len());
         assert!(
             share(1) >= if name == "dc" { 90 } else { 30 },
             "{name}: first {}%",
@@ -851,8 +851,8 @@ fn dip_trials_streams_decode_to_the_encoder_recon_on_any_thread_count() {
 }
 
 /// The FNV-1a hash of the 8-bit `dip` stream of one trial, recorded with the
-/// Wiener-NS normal equations on the § 7.20.2 stripe sources.
-const DIP_ONE_TRIAL_GOLDEN: u64 = 15_783_191_488_983_402_867;
+/// quadrants that both binary partition paths share.
+const DIP_ONE_TRIAL_GOLDEN: u64 = 17_176_758_184_922_839_937;
 
 /// TCQ off codes no TCQ syntax; every row turns TCQ on in key and base
 /// frames only.

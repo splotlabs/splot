@@ -390,7 +390,8 @@ enum Seen {
     Bound(u128, Option<LeafChoice>),
 }
 
-/// What each searched node found, by node key and extended-shape mode.
+/// What each searched node found, by node key and extended-shape mode. A chroma
+/// tree has its own: its luma tree limits it, so no other visit reuses it.
 type Memo<N> = HashMap<(u64, bool), Vec<(N, Seen)>>;
 
 /// Reusable memo table for [`search_guided_with_memo`].
@@ -488,7 +489,7 @@ fn search<S: PartitionSearch>(
             chroma_root,
             preset,
             lambda,
-            (memo, levels),
+            (&mut Memo::new(), levels),
             (extended, rest, true),
         );
         coder.follow_luma(None)?;
