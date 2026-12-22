@@ -97,6 +97,12 @@ proptest! {
             (&a[..], &b[..], n, (0, 1)),
             (&a[..ka.index(a.len()+1)], &b[..kb.index(b.len()+1)], ko.index(n+1), (7, 7)),
         ] {
+            if sa >= 8 {
+                let d = BlockDims::SQUARE_8;
+                let sum = ScalarKernels.sad(a, sa, &[0; 64], 8, d);
+                let squares = ScalarKernels.sse(a, sa, &[0; 64], 8, d);
+                prop_assert_eq!(super::moments8x8(a, sa), (u64::from(sum), squares));
+            }
             prop_assert_eq!(SimdKernels.sad(a, sa, b, sb, dims), ScalarKernels.sad(a, sa, b, sb, dims));
             prop_assert_eq!(SimdKernels.sse(a, sa, b, sb, dims), ScalarKernels.sse(a, sa, b, sb, dims));
             prop_assert_eq!(SimdKernels.satd(a, sa, b, sb, dims), ScalarKernels.satd(a, sa, b, sb, dims));
@@ -204,9 +210,10 @@ fn row_sse_matches_scalar_at_every_tail_length() {
 #[test]
 fn accumulator_and_signed_difference_boundaries() {
     let a = vec![0; 65_536];
-    for v in [1023, 1024, 32767, 32768, 32769, u16::MAX] {
+    for v in [0, 1023, 1024, 32767, 32768, 32769, u16::MAX] {
         let b = vec![v; a.len()];
         let square = u64::from(v).pow(2);
+        assert_eq!(super::moments8x8(&b, 8), (u64::from(v) * 64, square * 64));
         for len in [16, 17, 32, 33, 32767, 32768, 32769, 65536] {
             assert_eq!(sse_row_simd(&a[..len], &b), square * len as u64);
         }
