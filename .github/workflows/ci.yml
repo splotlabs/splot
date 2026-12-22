@@ -116,8 +116,7 @@ jobs:
       - uses: $/.github/actions/setup-rust
       - *test-profile
       - *unoptimized-decoder
-      - run: cargo test -p splot-decode --all-targets --locked
-      - run: cargo test -p splot-decode --doc --locked
+      - run: cargo test -p splot-decode --locked
 
   block-evidence:
     runs-on: ubuntu-latest
@@ -172,8 +171,6 @@ jobs:
     steps:
       - *checkout
       - uses: $/.github/actions/setup-rust
-        with:
-          variant: test
 
       - *test-profile
       - name: Build encoder tests
@@ -654,15 +651,11 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - name: Keep the head binary as the next base
-        if: github.event_name == 'push'
-        run: mkdir -p ~/perf-bin && cp target/release/splot ~/perf-bin/splot
-
-      - name: Save the head binary
+      - name: Save the head binary as the next base
         if: github.event_name == 'push'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/perf-bin/splot
+          path: target/release/splot
           key: perf-splot-${{ github.sha }}
 
   # The first parent, from the cache of its own run or built beside the head.
@@ -684,21 +677,19 @@ jobs:
         id: base-binary
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/perf-bin/splot
+          path: target/release/splot
           key: perf-splot-${{ steps.perf-base.outputs.sha }}
 
       - if: steps.base-binary.outputs.cache-hit != 'true'
         uses: $/.github/actions/setup-rust
       - name: Build the base splot binary
         if: steps.base-binary.outputs.cache-hit != 'true'
-        run: |
-          cargo build --release -p splot-cli --locked
-          mkdir -p ~/perf-bin && cp target/release/splot ~/perf-bin/splot
+        run: cargo build --release -p splot-cli --locked
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: perf-base
-          path: ~/perf-bin/splot
+          path: target/release/splot
           if-no-files-found: error
           retention-days: 1
 
