@@ -391,7 +391,6 @@ pub fn average_intra_predictions_strided_with<T: ReconSample>(
     Ok(())
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(crate) fn for_each_strided_16<S: Simd, P: IntraLaneSample>(
     simd: S,

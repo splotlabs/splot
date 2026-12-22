@@ -13,7 +13,6 @@ use splot_core::simd::SimdBackend;
 
 #[cfg(test)]
 #[inline]
-#[expect(clippy::too_many_arguments)]
 pub(super) fn compound_at<P: block::Sample>(
     backend: SimdBackend,
     references: [&PlaneSlice<'_, P>; 2],
@@ -37,7 +36,6 @@ pub(super) fn compound_at<P: block::Sample>(
         )
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn fullpel_cell<S: Simd, const N: usize>(
     simd: S,
@@ -120,7 +118,6 @@ fn fullpel_cell<S: Simd, const N: usize>(
     }
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn fullpel_cell_u16<S: Simd, const N: usize>(
     simd: S,
@@ -376,7 +373,6 @@ fn covered_alone(starts: [[i32; 2]; 2], size: usize, frame: (usize, usize)) -> [
 }
 
 /// Gives both `predictors` of a cell the samples that only one reference covers, by its [`covered_alone`] bits.
-#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(super) fn cover<S: Simd, V, R: Copy, const G: usize>(
     simd: S,

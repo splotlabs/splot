@@ -83,7 +83,6 @@ inter_structs! {
 
 impl<'a, T: ReconSample> ReconShared<'a, T> {
     inter_fns! {
-        #[expect(clippy::too_many_arguments)]
         pub(super) fn new(
             tile_offset: ByteOffset, temporal_context: &'a TemporalMvContext,
             reference: &'a InterReferenceState<T>, (ref_frame_idx, ref_facts): (&'a [u32], &'a FrameRefFacts),
@@ -248,7 +247,6 @@ impl<T: ReconSample> InterReconScratch<T> {
                 surface => super::prediction::reconstruct_pure_inter_block(backend, surface, command.placed, lists, shared.reference, shared.tile_offset, &mut self.mc),
             }
         };
-        #[expect(clippy::too_many_arguments)]
         pub(super) fn reconstruct(
             &mut self, backend: splot_core::simd::SimdBackend, command: &InterReconCommand<'_>,
             sink: &mut CurrentFrameSurface<'_, '_, T>, block_decoded: &TileBlockDecodedState,
@@ -283,7 +281,6 @@ inter_fns! {
         });
         BlockMotion::Inter(BlockInterMotion { vectors: [Some(resolved.mv[0]), compound.then_some(resolved.mv[1])], warp: resolved.warp_params, refinement, blend })
     };
-    #[expect(clippy::too_many_arguments)]
     fn clipped_rect_is_inside_band(
         x: usize, y: usize, width: usize, height: usize, band_x: usize, band_y: usize,
         band_w: usize, band_h: usize, storage_w: usize, storage_h: usize,

@@ -643,7 +643,6 @@ fn dct16_v4(v: &[__m512i], mask: u32, rnd: __m512i) -> [__m512i; 16] {
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-#[expect(clippy::too_many_arguments)]
 fn put_col_rows_v4<const OUT: u8>(
     tile: &mut [i32; 512],
     residual: &mut [i32],
@@ -1166,7 +1165,6 @@ fn clip_round_i32_v4(v: __m512i, round: Round512, neg_b: __m512i, pos_b: __m512i
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-#[expect(clippy::too_many_arguments)]
 fn load_i32_row_chunk(
     coeffs: &[i32],
     base: usize,
@@ -1204,7 +1202,6 @@ fn load_i32_row_chunk(
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-#[expect(clippy::too_many_arguments)]
 fn dct32_row_pair_i32_v4(
     ra: [__m512i; 2],
     rb: [__m512i; 2],
@@ -1298,7 +1295,6 @@ fn dct32_row_pair_i32_v4(
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-#[expect(clippy::too_many_arguments)]
 fn dct16_row_pair_i32_v4(
     ra: __m512i,
     rb: __m512i,

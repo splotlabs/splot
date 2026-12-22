@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Incremental validation gives the results of the whole-stream entry points.
-#![expect(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "fails the test")]
 
 use splot_validate::splot_parser::splot_core::span::ByteOffset;
 use splot_validate::splot_parser::splot_core::stream_reader::{StreamUnit, TemporalUnitReader};

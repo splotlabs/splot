@@ -198,7 +198,6 @@ impl CompoundBlendToolConfig {
 inter_fns! {
     pub(super) fn read_reference_mode(cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, neighbour_ctx: &BlockNeighbourContext, facts: &FrameRefFacts) -> bool =>
         read_row(symbols, row_at(cdfs.block_rows_mut().comp_mode(), neighbour_ctx.comp_mode_ctx(facts.backward()))) != 0;
-    #[expect(clippy::too_many_arguments)]
     pub(super) fn decode_compound_inter_block(
         work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>, sink: &mut super::InterLeafSink<'_>,
         frontier: &DecodeBlockFrontier, block_ctx: &mut MvBlockContext, neighbour_ctx: &BlockNeighbourContext,

@@ -122,7 +122,6 @@ impl WarpModelSource {
 
 impl<'a> MvResolutionState<'a> {
     inter_fns! {
-        #[expect(clippy::too_many_arguments)]
         pub fn new(grid: &'a mut NeighbourMvGrid, ref_mv_bank: &'a mut Option<RefMvBank>, warp_param_bank: &'a mut WarpParamBank, core: &'a FrameHeaderCore, temporal: Option<&'a TemporalMvView<'a>>, order_hints: OrderHintMvContext<'a>, drl_reorder: DrlReorder, max_drl_bits_minus_1: u32, frame_precision: u8, tile_offset: ByteOffset, sb_h4: usize, mi_rows: usize, mi_cols: usize) -> Self =>
             Self { #[cfg(feature = "block-evidence")] evidence: None, grid, ref_mv_bank, warp_param_bank, ibc_local: None, core, temporal, order_hints, drl_reorder, max_drl_bits_minus_1, frame_precision, tile_offset, sb_h4, mi_rows, mi_cols };
         fn bank(&self) -> Option<(&RefMvBank, usize)> => self.ref_mv_bank.as_ref().map(|b| (b, self.max_drl_bits_minus_1 as usize + 2));

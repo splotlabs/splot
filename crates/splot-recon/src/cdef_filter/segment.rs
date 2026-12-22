@@ -497,7 +497,6 @@ trait QuadLanes<S: SimdToken>: Copy {
     fn narrow(self, simd: S, pairs: [i16x16<S>; 2]) -> i8x32<S>;
     fn pack(self, simd: S, pairs: [u16x16<S>; 2]) -> u8x32<S>;
     fn widen(self, simd: S, lanes: i8x32<S>) -> [i16x16<S>; 2];
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn round_single(self, simd: S, taps: i8x32<S>, scale: i16) -> i8x32<S> {
         self.narrow(simd, {
@@ -506,12 +505,10 @@ trait QuadLanes<S: SimdToken>: Copy {
         })
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn padded_rows(self, simd: S, a: u64x4<S>, b: u64x4<S>) -> i8x32<S> {
         simd.unzip_low_u64x4(a, b).bitcast()
     }
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn direction(self, simd: S, rows: [i16x8<S>; 8]) -> (usize, i32) {
         cdef_direction_rows(simd, rows)
@@ -526,26 +523,22 @@ impl<S: SimdToken> QuadLanes<S> for Ordered {
     const ROWS: [usize; 4] = [0, 1, 2, 3];
     const QUAD: bool = false;
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn narrow(self, simd: S, [low, high]: [i16x16<S>; 2]) -> i8x32<S> {
         simd.saturating_narrow_i16x16(low, high)
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn pack(self, simd: S, [low, high]: [u16x16<S>; 2]) -> u8x32<S> {
         simd.narrow_u16x16(low, high)
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn widen(self, simd: S, lanes: i8x32<S>) -> [i16x16<S>; 2] {
         let (low, high) = simd.widen_i8x32(lanes);
         [low, high]
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn clamp(self, _simd: S, diff: i8x32<S>, _magnitude: u8x32<S>, clip: u8x32<S>) -> i8x32<S> {
         let clip = clip.bitcast::<i8x32<S>>();
@@ -616,43 +609,36 @@ impl QuadLanes<Avx2> for InLane {
     const ROWS: [usize; 4] = [0, 2, 1, 3];
     const QUAD: bool = true;
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn narrow(self, simd: Avx2, [low, high]: [i16x16<Avx2>; 2]) -> i8x32<Avx2> {
         pack_quad(simd, low, high)
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn pack(self, simd: Avx2, [low, high]: [u16x16<Avx2>; 2]) -> u8x32<Avx2> {
         pack_unsigned_quad(simd, low, high)
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn widen(self, simd: Avx2, lanes: i8x32<Avx2>) -> [i16x16<Avx2>; 2] {
         unpack_quad(simd, lanes)
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn round_single(self, simd: Avx2, taps: i8x32<Avx2>, scale: i16) -> i8x32<Avx2> {
         round_single_avx2(simd, taps, scale)
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn padded_rows(self, simd: Avx2, a: u64x4<Avx2>, b: u64x4<Avx2>) -> i8x32<Avx2> {
         unpack_padded_rows(simd, a, b)
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn direction(self, simd: Avx2, rows: [i16x8<Avx2>; 8]) -> (usize, i32) {
         cdef_direction_avx2(simd, rows)
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn clamp(
         self,

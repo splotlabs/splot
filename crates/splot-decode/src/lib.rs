@@ -9,6 +9,11 @@
 //!
 //! Licensed under PolyForm Noncommercial 1.0.0; commercial use requires a separate written license from Bartosz Tomczyk.
 
+#![expect(
+    clippy::too_many_arguments,
+    reason = "a decode step borrows the headers, the symbol reader, the tile state and the output planes separately"
+)]
+
 /// Stable rule id for the current unsupported decode diagnostic.
 pub const UNSUPPORTED_FEATURE_RULE_ID: &str = "decode/unsupported-feature";
 

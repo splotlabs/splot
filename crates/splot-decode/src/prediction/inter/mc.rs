@@ -195,13 +195,11 @@ mc_fns! {
         predict_compound_into(backend, sink, block, offset, mc)
     };
 
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn motion_compensate_single_block_into[T: ReconSample](
         backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, reference: ReferenceSamples<'_, T>,
         rect: McBlockRect, mv: MotionVector, interp: InterpolationFilter, has_chroma: bool, offset: ByteOffset,
     ) -> Result<()> => with_mc_scratch(|mc| motion_compensate_single_block_with_scratch(backend, sink, reference, rect, mv, interp, has_chroma, offset, mc));
 
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn motion_compensate_single_block_with_scratch[T: ReconSample](
         backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, reference: ReferenceSamples<'_, T>,
         rect: McBlockRect, mv: MotionVector, interp: InterpolationFilter, has_chroma: bool, offset: ByteOffset, mc: &mut McScratch,
@@ -288,7 +286,6 @@ mc_fns! {
         })
     };
 
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn motion_compensate_single_warp_block_into[T: ReconSample](
         backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, reference: ReferenceSamples<'_, T>,
         rect: McBlockRect, (mv, warp_params): (MotionVector, [i32; 6]), interp: InterpolationFilter,
@@ -305,7 +302,6 @@ mc_fns! {
     };
 
     #[inline]
-    #[expect(clippy::too_many_arguments)]
     pub(super) fn predict_plane_with_samples[T: ReconSample](
         backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, reference: ReferenceSamples<'_, T>,
         plane: PlaneId, rect: McBlockRect, mv: MotionVector, interp: InterpolationFilter, (sx, sy): (u32, u32), offset: ByteOffset, samples: &mut SampleBuffers,
@@ -316,7 +312,6 @@ mc_fns! {
     };
 
     /// Resolves a single-reference subpel plane slice, target rectangle, and parameters.
-    #[expect(clippy::too_many_arguments)]
     #[inline]
     pub fn plane_prediction['a, T: ReconSample](
         info: DecodedFrameInfo, reference: ReferenceSamples<'a, T>, plane: PlaneId, rect: McBlockRect,
@@ -407,7 +402,6 @@ mc_fns! {
     };
 
     #[inline]
-    #[expect(clippy::too_many_arguments)]
     fn predict_compound_average_into[T: ReconSample](
         backend: SimdBackend, kernels: KernelSelection, [first, second]: [&PlaneSlice<'_, T>; 2], params: &[SubpelPredictParams; 2],
         cwp_weight: i16, pred0_scratch: Pred0Scratch<'_>, intermediate_scratch: Option<&mut [i16]>,
@@ -420,7 +414,6 @@ mc_fns! {
     };
 
     #[inline(never)]
-    #[expect(clippy::too_many_arguments)]
     fn predict_compound_average_slow[T: ReconSample](
         backend: SimdBackend, kernels: KernelSelection, [first, second]: [&PlaneSlice<'_, T>; 2], params: &[SubpelPredictParams; 2],
         cwp_weight: i16, pred0_scratch: Pred0Scratch<'_>, mut intermediate_scratch: Option<&mut [i16]>,
@@ -467,7 +460,6 @@ mc_fns! {
         Ok(TranslationalCompoundPlane { plane, params })
     };
 
-    #[expect(clippy::too_many_arguments)]
     fn compound_ref_intermediate[T: ReconSample](
         backend: SimdBackend, kernels: KernelSelection, info: DecodedFrameInfo, reference: ReferenceSamples<'_, T>,
         (plane, rect, target): (PlaneId, McBlockRect, PlaneRect),

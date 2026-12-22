@@ -262,7 +262,6 @@ impl<'a, T: ReconSample> IntraDirectionalAngleIdifEdges<'a, T> {
 }
 
 /// Writes a supported one-sided AV2 §7.13.2.8 directional prediction using `backend` and `kernels`.
-#[expect(clippy::too_many_arguments)]
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_directional_angle_rect_into_with<T: ReconSample>(
     backend: SimdBackend,
@@ -288,7 +287,6 @@ pub fn predict_intra_directional_angle_rect_into_with<T: ReconSample>(
 }
 
 /// Writes a supported middle AV2 §7.13.2.8 directional prediction using `backend` and `kernels`.
-#[expect(clippy::too_many_arguments)]
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_middle_directional_angle_rect_into_with<T: ReconSample>(
     backend: SimdBackend,
@@ -317,7 +315,6 @@ pub fn predict_intra_middle_directional_angle_rect_into_with<T: ReconSample>(
 }
 
 /// Writes a luma IDIF middle directional prediction with `MrlIndex` using `backend` and `kernels`.
-#[expect(clippy::too_many_arguments)]
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_middle_directional_angle_rect_idif_into_with<T: ReconSample>(
     backend: SimdBackend,
@@ -353,7 +350,6 @@ pub fn predict_intra_middle_directional_angle_rect_idif_into_with<T: ReconSample
 }
 
 /// Writes a supported luma IDIF one-sided directional prediction at `mrl_index` using `backend` and `kernels`.
-#[expect(clippy::too_many_arguments)]
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_directional_angle_rect_one_sided_idif_into_with<T: ReconSample>(
     backend: SimdBackend,
@@ -502,7 +498,6 @@ fn validate_middle_idif_mrl_inputs<T: ReconSample>(
     Ok([left, above])
 }
 
-#[expect(clippy::too_many_arguments)]
 fn write_prediction<T: ReconSample>(
     backend: SimdBackend,
     kernels: KernelSelection,
@@ -541,7 +536,6 @@ fn copy_diagonal<T: Copy>(size: IntraRectBlockSize, edge: &[T], output: &mut [T]
     }
 }
 
-#[expect(clippy::too_many_arguments)]
 fn dispatch_one_sided<T: ReconSample>(
     backend: SimdBackend,
     kernels: KernelSelection,
@@ -583,7 +577,6 @@ fn dispatch_one_sided<T: ReconSample>(
     Err(bad_depth::<T>(bit_depth))
 }
 
-#[expect(clippy::too_many_arguments)]
 fn write_one_sided_lines<P: lines::LineSample>(
     backend: SimdBackend,
     kernels: KernelSelection,
@@ -666,7 +659,6 @@ fn one_sided_max_base(size: IntraRectBlockSize, mrl_index: usize) -> Result<i32>
     i32::try_from(max_base).map_err(|_| ovf("one-sided directional angle maxBase range"))
 }
 
-#[expect(clippy::too_many_arguments)]
 fn write_one_sided_idif_prediction<T: ReconSample>(
     backend: SimdBackend,
     kernels: KernelSelection,
@@ -695,7 +687,6 @@ fn write_one_sided_idif_prediction<T: ReconSample>(
     )
 }
 
-#[expect(clippy::too_many_arguments)]
 fn dispatch_middle<T: ReconSample>(
     backend: SimdBackend,
     kernels: KernelSelection,
@@ -747,7 +738,6 @@ fn dispatch_middle<T: ReconSample>(
     Err(bad_depth::<T>(bit_depth))
 }
 
-#[expect(clippy::too_many_arguments)]
 fn write_middle_lines<P: lines::LineSample>(
     backend: SimdBackend,
     kernels: KernelSelection,

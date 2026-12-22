@@ -307,7 +307,7 @@ def_fns! {
         let until = ((c / SEGMENT_MI + 1) * SEGMENT_MI).min(from + SEGMENT_MI);
         (from > col_start && until > c).then_some((from, until))
     };
-    #[expect(clippy::too_many_arguments)] #[inline]
+    #[inline]
     fn cdef_segment[S: ReconSample](backend: SimdBackend, lookup: &CdefLookup<'_>, (params, strength_index): (CdefFrameParams, usize), (r, c): (usize, usize), run: core::ops::Range<usize>, (row_span, (col_start, col_end)): ((usize, usize), (usize, usize)), scratch: &mut CdefStripScratch, &(y_plane, u_plane, v_plane): &SrcStrips<'_, S>, (dst_y, dst_u, dst_v): DstStripRefs<'_, '_, S>) -> Result<bool, CdefError> => {
         let luma_used = params.y_pri != 0 || params.y_sec != 0 || params.uv_pri != 0;
         let chroma_used = (params.uv_pri != 0 || params.uv_sec != 0) && dst_u.is_some() && dst_v.is_some();
@@ -357,7 +357,7 @@ def_fns! {
         cdef_filter_segment_with(backend, &scratch.luma, unit, blocks, [false; 3], (luma_rows, chroma_rows.map(|p| (&scratch.pair, p))))
             .then_some(true).ok_or(CdefError::Workspace)
     };
-    #[cold] #[inline(never)] #[expect(clippy::too_many_arguments)]
+    #[cold] #[inline(never)]
     fn compute_cdef_block[S: ReconSample](backend: SimdBackend, lookup: &CdefLookup<'_>, bounds @ (r, c, (mi_row_start, mi_rows), (mi_col_start, mi_cols)): MiTileBounds, params: CdefFrameParams, planes: CdefSegmentBlock, pad: &mut [u16; CDEF_PADDED_AREA], &(luma_snap, u_snap, v_snap): &SrcStrips<'_, S>, (dst_y, dst_u, dst_v): DstStripRefs<'_, '_, S>) -> Result<(), CdefError> => {
         let ((x0, y0), (block_w, block_h)) = ((c << MI_SIZE_LOG2, r << MI_SIZE_LOG2), (8.min(luma_snap.width.saturating_sub(c << MI_SIZE_LOG2)), 8.min(luma_snap.frame_height.saturating_sub(r << MI_SIZE_LOG2))));
         if block_w == 0 || block_h == 0 { return Ok(()); }

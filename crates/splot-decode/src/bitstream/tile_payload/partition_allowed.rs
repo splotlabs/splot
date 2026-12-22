@@ -62,7 +62,6 @@ impl PartitionFeatureFlags {
 }
 impl PartitionAllowedInput {
     crate_getters! {
-        #[expect(clippy::too_many_arguments)]
         pub(crate) fn new(
             r: usize, c: usize, mi_rows: usize, mi_cols: usize, b_size: usize, tree_type: PartitionTreeType,
             subsampling_x: bool, subsampling_y: bool, features: PartitionFeatureFlags, frame_is_intra: bool,

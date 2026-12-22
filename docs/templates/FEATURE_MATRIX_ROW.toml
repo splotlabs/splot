@@ -33,6 +33,5 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = []
-commands = []
 fixtures = []
 diagnostics = []

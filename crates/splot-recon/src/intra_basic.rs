@@ -49,7 +49,6 @@ pub(crate) fn paeth_kernel(kernels: KernelSelection, size: IntraRectBlockSize) -
 }
 
 #[inline]
-#[expect(clippy::too_many_arguments)]
 fn run_paeth<O: IntraLaneSample>(
     backend: SimdBackend,
     kernels: KernelSelection,

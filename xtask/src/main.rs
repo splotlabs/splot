@@ -36,8 +36,8 @@ mod zero_copy;
 
 use util::{
     cargo_bin, collect_crate_manifest_info, collect_files, ensure_dir, fail_if_nonempty, has_word,
-    load_toml, read_bytes, read_text, rel_slash_path, run_git, run_status, sha256_hex,
-    target_profile_dir, tool_available, tool_ok, ws_args,
+    load_toml, read_bytes, read_text, rel_slash_path, require_tools, run_git, run_status,
+    sha256_hex, target_profile_dir, tool_ok, ws_args,
 };
 
 const SPDX_LINE: &str = "// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0";
@@ -54,6 +54,15 @@ const SPEC_MIRROR_ATTACHMENTS: &[(&str, &str, &str)] = &[(
     "attachments/all_tables.h",
     "c3837e1c3b333e9ed51885c642562b519e3c3ed2ab385557d296c30a29c04ca1",
 )];
+const TYPOS: (&str, &str) = (
+    "typos",
+    "`brew install typos-cli` or `cargo install typos-cli`",
+);
+const CARGO_MACHETE: (&str, &str) = ("cargo-machete", "`cargo install cargo-machete`");
+const CARGO_DENY: (&str, &str) = (
+    "cargo-deny",
+    "`brew install cargo-deny` or `cargo install cargo-deny`",
+);
 const CONVENTIONAL_TYPES: &str = "build chore ci docs feat fix perf refactor revert style test";
 const CONVENTIONAL_HINT: &str = "expected: <type>[optional scope][!]: <description>; allowed types: build chore ci docs feat fix perf refactor revert style test";
 const INTERNAL_DEP_RULES: &[(&str, &str)] = &[
@@ -214,11 +223,10 @@ fn main() -> Result<()> {
         Task::CheckConventionalTitle { title } => check_conventional_title(&title),
         Task::Coverage => run_coverage(),
         Task::Fuzz { time } => run_fuzz(time),
-        Task::Audit => run_if_present(
-            "cargo-deny",
-            "--all-features check advisories",
-            "`brew install cargo-deny` or `cargo install cargo-deny`",
-        ),
+        Task::Audit => {
+            require_tools(&[CARGO_DENY])?;
+            run_status(CARGO_DENY.0, &[], ["--all-features", "check", "advisories"])
+        }
         Task::CheckConventionalCommits { rev_range } => {
             check_conventional_commits(&root, rev_range.as_deref())
         }
@@ -296,6 +304,8 @@ fn run_block_evidence() -> Result<()> {
 }
 
 fn run_checks(fast: bool) -> Result<()> {
+    let tools = [dupehound::DUPEHOUND, TYPOS, CARGO_MACHETE, CARGO_DENY];
+    require_tools(if fast { &tools[..1] } else { &tools })?;
     for args in [
         "fmt --all -- --check",
         "clippy --workspace --all-targets --all-features --locked -- -D warnings",
@@ -309,24 +319,12 @@ fn run_checks(fast: bool) -> Result<()> {
             &[("RUSTDOCFLAGS", "-D warnings")],
             ["doc", "--workspace", "--no-deps", "--locked"],
         )?;
-        for (bin, args, hint) in [
-            (
-                "typos",
-                "",
-                "`brew install typos-cli` or `cargo install typos-cli`",
-            ),
-            (
-                "cargo-machete",
-                "--with-metadata",
-                "`cargo install cargo-machete`",
-            ),
-            (
-                "cargo-deny",
-                "--all-features check bans licenses sources",
-                "`brew install cargo-deny` or `cargo install cargo-deny`",
-            ),
+        for ((bin, _), args) in [
+            (TYPOS, ""),
+            (CARGO_MACHETE, "--with-metadata"),
+            (CARGO_DENY, "--all-features check bans licenses sources"),
         ] {
-            run_if_present(bin, args, hint)?;
+            run_status(bin, &[], args.split_whitespace())?;
         }
     }
     let root = workspace_root()?;
@@ -410,18 +408,10 @@ fn run_cargo(args: &[&str]) -> Result<()> {
 fn run_cargo_str(args: &str) -> Result<()> {
     run_cargo(&args.split_whitespace().collect::<Vec<_>>())
 }
-fn run_if_present(bin: &str, args: &str, hint: &str) -> Result<()> {
-    if tool_available(bin) {
-        return run_status(bin, &[], args.split_whitespace());
-    }
-    eprintln!("ci: `{bin}` not installed; skipping `{bin} {args}`.\n     install: {hint}");
-    Ok(())
-}
 
 fn run_coverage() -> Result<()> {
     if !tool_ok("cargo-llvm-cov", &["llvm-cov", "--version"]) {
-        eprintln!("coverage: `cargo-llvm-cov` not installed; skipping.");
-        return Ok(());
+        bail!("coverage: `cargo-llvm-cov` is not installed: `cargo install cargo-llvm-cov`");
     }
     run_cargo_str("llvm-cov --workspace --exclude splot-encode --all-features --locked --html")?;
     run_cargo(&[
@@ -435,11 +425,9 @@ fn run_coverage() -> Result<()> {
 }
 
 fn run_fuzz(time: Option<u64>) -> Result<()> {
-    if !tool_available("cargo-fuzz")
-        || !tool_ok("rustup", &["run", "nightly", "rustc", "--version"])
-    {
-        eprintln!("fuzz: requires a nightly toolchain and cargo-fuzz; skipping.");
-        return Ok(());
+    require_tools(&[("cargo-fuzz", "`cargo install cargo-fuzz`")])?;
+    if !tool_ok("rustup", &["run", "nightly", "rustc", "--version"]) {
+        bail!("fuzz: no nightly toolchain is installed: `rustup toolchain install nightly`");
     }
     let targets = fuzz_targets(&workspace_root()?)?;
     if targets.is_empty() {
@@ -857,6 +845,14 @@ mod tests {
                 && allowed_internal_deps("splot-recon") == Some("splot-core splot-tables")
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_missing_tool_fails_with_its_install_hint() {
+        let tools = [("cargo", ""), ("splot-no-such-tool", "install it")];
+        assert!(require_tools(&tools[..1]).is_ok());
+        let err = require_tools(&tools).unwrap_err().to_string();
+        assert!(err.ends_with("ran:\n     `splot-no-such-tool`: install it"));
     }
 
     #[test]

@@ -18,7 +18,6 @@ impl TileFilterRecords {
     inter_fns! {
         pub(super) fn is_empty(&self) -> bool => self.deblock_blocks.is_empty() && self.chroma_deblock_blocks.is_empty() && self.tx_skip_records.is_empty();
         pub(super) fn clear(&mut self) => { self.deblock_blocks.clear(); self.chroma_deblock_blocks.clear(); self.tx_skip_records.clear(); };
-        #[expect(clippy::too_many_arguments)]
         pub(super) fn record_inter_leaf(&mut self, frontier: &DecodeBlockFrontier, residual: Option<&InterResidual>, sub_pu_size: Option<DeblockSubPuSize>, qindex: u32, lossless: bool, chroma_format: ChromaFormatIdc, residual_blocks: &[InterResidualBlock]) -> Result<()> => {
             if !self.needs.any() { return Ok(()); }
             record_inter_deblock_leaf(frontier, residual, sub_pu_size, qindex, lossless, (&mut self.deblock_blocks, &mut self.chroma_deblock_blocks, &mut self.tx_skip_records), self.needs, chroma_format, residual_blocks)
@@ -43,7 +42,6 @@ impl TileFilterRecords {
 
 inter_fns! {
     /// Records an inter leaf's deblocking and transform-skip records directly.
-    #[expect(clippy::too_many_arguments)]
     pub fn record_inter_deblock_leaf(
         frontier: &DecodeBlockFrontier, residual: Option<&InterResidual>, sub_pu_size: Option<DeblockSubPuSize>,
         qindex: u32, lossless: bool,

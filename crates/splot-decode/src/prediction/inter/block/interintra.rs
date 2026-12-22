@@ -59,7 +59,6 @@ inter_fns! {
         Ok(fallback)
     };
 
-    #[expect(clippy::too_many_arguments)]
     pub(super) fn predict_interintra_planes[T: ReconSample](
         backend: SimdBackend, scratch: &mut InterIntraScratch<T>, workspace: &CurrentFrameWorkspace<T>,
         placed: PlacedInterGeometry, block_decoded: &TileBlockDecodedState, mode: InterIntraMode,

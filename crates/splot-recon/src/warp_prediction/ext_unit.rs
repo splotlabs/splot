@@ -80,7 +80,6 @@ mod neon_ext {
 }
 
 /// The first pass over nine rows, two rows per vector; `load` gives a row from its first and from its second column.
-#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(super) fn horizontal<S: Simd>(
     simd: S,
@@ -117,7 +116,6 @@ pub(super) fn horizontal<S: Simd>(
     rows
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(super) fn vertical<S: Simd>(
     simd: S,

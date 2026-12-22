@@ -43,7 +43,7 @@ helpers! {
         preds
     }
 
-    #[expect(clippy::many_single_char_names)]
+    #[expect(clippy::many_single_char_names, reason = "the names of the formula")]
     fn scalar_mask_blend(preds: &[Vec<i32>; 2], (w, h): (usize, usize), masks: &[i32], bd: BitDepth) -> Vec<u16> {
         let (stride, max, shift) = (w + 3, i32::from(bd.max_sample()), 10);
         let mut out = vec![0u16; (h - 1) * stride + w];

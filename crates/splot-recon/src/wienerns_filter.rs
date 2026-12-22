@@ -281,7 +281,6 @@ fn for_each_luma_segment(
     Ok(())
 }
 
-#[expect(clippy::too_many_arguments)]
 fn filter_padded_luma_rows_simd<'a, S, T: LumaSimdSource + 'a, O: LumaSimdOutput>(
     backend: SimdBackend,
     output: &mut [O],
@@ -379,7 +378,6 @@ fn filter_padded_luma_rows_simd<'a, S, T: LumaSimdSource + 'a, O: LumaSimdOutput
     Ok(())
 }
 
-#[expect(clippy::too_many_arguments)]
 fn filter_luma_cell_groups<T: LumaSimdSource, O: LumaSimdOutput>(
     backend: SimdBackend,
     output: &mut [O],

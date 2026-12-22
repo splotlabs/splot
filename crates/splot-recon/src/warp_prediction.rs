@@ -413,7 +413,6 @@ impl<'p> PreparedWarpPrediction<'p> {
     }
 }
 
-#[expect(clippy::inline_always, clippy::too_many_arguments)]
 #[inline(always)]
 fn two_tap_strip<S, T, V, const N: usize>(
     simd: S,
@@ -443,7 +442,6 @@ fn two_tap_strip<S, T, V, const N: usize>(
     }
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn store_clipped_row<S, T, V, const N: usize>(
     simd: S,
@@ -672,7 +670,6 @@ fn ext_warp_predict_block_raw(
     })
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn put_unit<E: Copy>(output: &mut [E], at: usize, stride: usize, rows: &[[E; 4]]) -> Result<()> {
     let actual = output.len();
@@ -939,7 +936,6 @@ pub fn warp_predict_block_into_with<T: ReconSample>(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 #[inline]
 fn warp_predict_section<S: Simd, T: ReconSample>(
     backend: SimdBackend,
@@ -1041,7 +1037,6 @@ fn warp_predict_section<S: Simd, T: ReconSample>(
 
 const TWO_TAP_FIRST: usize = 3;
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn two_tap_phase(phase: i32) -> Option<usize> {
     let rounded = phase + (1 << (WARPEDDIFF_PREC_BITS - 1));
@@ -1049,7 +1044,6 @@ fn two_tap_phase(phase: i32) -> Option<usize> {
         .then_some((rounded >> WARPEDMODEL_PREC_BITS) as usize)
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn two_tap_horizontal<S: Simd, V: SimdInt<S, Element = i16>>(
     load: impl Fn(usize) -> V,
@@ -1077,7 +1071,6 @@ fn two_tap_output<S: Simd>(
     Ok(())
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn two_tap_vertical<S: Simd, V: SimdInt<S, Element = i16>>(
     top: V,
@@ -1230,7 +1223,6 @@ pub(crate) struct ProjectedCenter {
     sy4: i32,
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn project_section_center(params: &WarpPredictBlockParams) -> Result<ProjectedCenter> {
     let shift_src = |coord: i32, sub: u8, ctx| {
@@ -1252,7 +1244,6 @@ fn project_section_center(params: &WarpPredictBlockParams) -> Result<ProjectedCe
     })
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn clamped_columns<S: Simd>(
     simd: S,
@@ -1274,7 +1265,6 @@ fn clamped_columns<S: Simd>(
     )
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn clamped_span<S: Simd, T: ReconSample>(
     simd: S,
@@ -1325,7 +1315,6 @@ fn build_intermediate<S: Simd>(
     });
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn horizontal_row<S: Simd>(simd: S, [lo, hi]: [i16x8<S>; 2], sx: i32, alpha: i32) -> i16x8<S> {
     let sum = if alpha == 0 {
@@ -1336,7 +1325,6 @@ fn horizontal_row<S: Simd>(simd: S, [lo, hi]: [i16x8<S>; 2], sx: i32, alpha: i32
     round_intermediate(sum)
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn sheared_sum<S: Simd>(simd: S, [lo, hi]: [i16x8<S>; 2], sx: i32, alpha: i32) -> i32x8<S> {
     #[cfg(not(target_arch = "x86_64"))]
@@ -1372,7 +1360,6 @@ fn sheared_sum<S: Simd>(simd: S, [lo, hi]: [i16x8<S>; 2], sx: i32, alpha: i32) -
     }
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn round_intermediate<S: Simd>(sum: i32x8<S>) -> i16x8<S> {
     let (low, high) = ((sum + (1i32 << (INTER_ROUND0 - 1))) >> INTER_ROUND0).split();
@@ -1383,7 +1370,6 @@ fn round_intermediate<S: Simd>(sum: i32x8<S>) -> i16x8<S> {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn column_dot_products<S: Simd>(simd: S, quads: [i32x8<S>; WARPED_BLOCK_SIZE / 2]) -> i32x8<S> {
     let pairs = [
@@ -1394,7 +1380,6 @@ fn column_dot_products<S: Simd>(simd: S, quads: [i32x8<S>; WARPED_BLOCK_SIZE / 2
 }
 
 #[cfg(target_arch = "x86_64")]
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn hadd_blocks<S: Simd>(simd: S, a: i32x8<S>, b: i32x8<S>) -> i32x8<S> {
     if let Some(avx2) = simd.level().as_avx2() {
@@ -1418,7 +1403,6 @@ fearless_simd::kernel! {
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-#[allow(clippy::inline_always)]
 #[inline(always)]
 fn transpose_warp_taps<S: Simd>(
     rows: [i16x8<S>; WARPED_BLOCK_SIZE],
@@ -1502,7 +1486,6 @@ type TapWeights<S> = [i16x16<S>; WARP_FILTER_TAPS / 2];
 #[cfg(not(target_arch = "x86_64"))]
 type TapWeights<S> = [i16x8<S>; WARP_FILTER_TAPS];
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn column_weights<S: Simd>(simd: S, columns: [i16x8<S>; WARPED_BLOCK_SIZE]) -> TapWeights<S> {
     #[cfg(target_arch = "x86_64")]
@@ -1514,7 +1497,6 @@ fn column_weights<S: Simd>(simd: S, columns: [i16x8<S>; WARPED_BLOCK_SIZE]) -> T
     }
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn uniform_weights<S: Simd>(simd: S, phase: i32) -> TapWeights<S> {
     #[cfg(target_arch = "x86_64")]
@@ -1523,7 +1505,6 @@ fn uniform_weights<S: Simd>(simd: S, phase: i32) -> TapWeights<S> {
     WARPED_TAPS[filter_index(phase)].map(|tap| i16x8::splat(simd, tap))
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn tap_sum<S: Simd>(rows: [i16x8<S>; WARP_FILTER_TAPS], weights: &TapWeights<S>) -> i32x8<S> {
     #[cfg(target_arch = "x86_64")]
@@ -1582,7 +1563,6 @@ mod neon_warp {
     }
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn rows_sum<S: Simd>(
     simd: S,
@@ -1622,7 +1602,6 @@ fn rows_sum<S: Simd>(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn paired_sum<S: Simd>(
     rows: [i16x8<S>; WARP_FILTER_TAPS],
@@ -1635,7 +1614,6 @@ fn paired_sum<S: Simd>(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn interleave_columns<S: Simd>(a: i16x8<S>, b: i16x8<S>) -> i16x16<S> {
     let (low, high) = a.interleave(b);
@@ -1643,7 +1621,6 @@ fn interleave_columns<S: Simd>(a: i16x8<S>, b: i16x8<S>) -> i16x16<S> {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn tap_pairs<S: Simd>(simd: S, taps: i16x8<S>) -> [i16x16<S>; WARP_FILTER_TAPS / 2] {
     let pairs = taps.bitcast::<i32x4<S>>().to_array();
@@ -1651,7 +1628,6 @@ fn tap_pairs<S: Simd>(simd: S, taps: i16x8<S>) -> [i16x16<S>; WARP_FILTER_TAPS /
 }
 
 #[cfg(target_arch = "x86_64")]
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn paired_column_taps<S: Simd>(
     simd: S,
@@ -1720,7 +1696,6 @@ fearless_simd::kernel! {
     }
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn warp_source_lanes<S: Simd, T: ReconSample>(simd: S, source: &[T], start: usize) -> i16x8<S> {
     let Some(source) = source.get(start..start.wrapping_add(8)) else {
@@ -1736,7 +1711,6 @@ fn warp_source_lanes<S: Simd, T: ReconSample>(simd: S, source: &[T], start: usiz
     i16x8::splat(simd, 0)
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn warp_span<S: Simd, T: ReconSample>(simd: S, source: &[T], first_col: usize) -> [i16x8<S>; 2] {
     let zero = i16x8::splat(simd, 0);
@@ -1754,7 +1728,6 @@ fn warp_span<S: Simd, T: ReconSample>(simd: S, source: &[T], first_col: usize) -
     [zero; 2]
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn sliding_windows<S: Simd>(lo: i16x8<S>, hi: i16x8<S>) -> [i16x8<S>; 8] {
     [
@@ -1791,7 +1764,6 @@ static WARPED_TAPS: [[i16; WARP_FILTER_TAPS]; 512] = {
     taps
 };
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn warp_taps<S: Simd>(simd: S, phase: i32) -> i16x8<S> {
     i16x8::load_array_ref(simd, &WARPED_TAPS[filter_index(phase)])

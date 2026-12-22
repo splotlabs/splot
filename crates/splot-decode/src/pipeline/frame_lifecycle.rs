@@ -79,7 +79,6 @@ impl PipelineFrameRate {
 
 impl PipelineFrame {
     def_fns! {
-        #[expect(clippy::too_many_arguments)]
         pub(super) fn from_products(
             frame: PipelineFrameSlot, products: inter::FrameProducts, motion_field: inter::MotionFieldHandle,
             ccso_header: Option<Arc<FrameHeaderCore>>, display_grain: Option<ActiveFilmGrain>,

@@ -439,7 +439,6 @@ fn row8_pairs(t: Avx2, x: __m256i, k: &[u32], round: Round) -> __m256i {
 
 #[inline]
 #[target_feature(enable = "avx2")]
-#[expect(clippy::too_many_arguments)]
 fn row_wide<const N: usize, const H: usize, const CHECK_SAT: bool>(
     t: Avx2,
     rows: Staged<'_, N>,

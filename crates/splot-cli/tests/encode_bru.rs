@@ -4,7 +4,7 @@
 //! End-to-end CLI round-trip for `--low-delay --bru`.
 
 #![cfg(not(coverage))]
-#![expect(clippy::expect_used)]
+#![expect(clippy::expect_used, reason = "fails the test")]
 
 mod common;
 use common::{Tmp, run_flags_ok, splot, splot_ok};

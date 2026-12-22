@@ -3,7 +3,7 @@
 
 //! Packet identity, key frame requests and the packet delay through the public API.
 
-#![expect(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "fails the test")]
 
 use std::num::NonZeroU32;
 

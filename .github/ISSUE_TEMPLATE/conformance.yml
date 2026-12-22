@@ -36,4 +36,4 @@ body:
     id: proof
     attributes:
       label: Matrix proof update
-      description: Which [feature.proof] entries (tests/commands/fixtures/diagnostics) this will add or change.
+      description: Which [feature.proof] entries (tests/fixtures/diagnostics) this will add or change.

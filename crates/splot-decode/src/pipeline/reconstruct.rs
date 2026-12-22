@@ -307,7 +307,6 @@ def_fns! {
         write(ws, residual, pred)
     };
 
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn reconstruct_smooth_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, scratch: &mut GeneralIntraReconScratch<T>, block: CoeffBlock<'_>, tg: BlockTarget, mode: IntraSmoothMode, (num4_above_right, num4_below_left): (usize, usize), av: IntraEdgeAvailability) -> Res => {
         let frame_req = IntraSmoothFrameRequest { size: tg.size, mode, above: av.above, left: av.left, above_right: num4_above_right > 0, below_left: num4_below_left > 0, bit_depth: tg.bit_depth };
         if ws.predict_intra_smooth_in_frame_with(be, tg.plane_id, tg.x, tg.y, frame_req)? { return add_residual_if_nonzero(be, ws, &mut scratch.residual, block, tg); }
@@ -356,7 +355,6 @@ def_fns! {
         Ok(out)
     };
 
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn reconstruct_luma_dip_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, scratch: &mut GeneralIntraReconScratch<T>, block: CoeffBlock<'_>, tg: BlockTarget, dip_mode: u8, dip_transpose: bool, far: (usize, usize), av: IntraEdgeAvailability) -> Res => {
         let (wid, hgt) = (tg.size.width(), tg.size.height());
         let (mut above_buf, mut left_buf) = ([T::default(); MAX_DIP_EDGE_SAMPLES], [T::default(); MAX_DIP_EDGE_SAMPLES]);
@@ -374,7 +372,6 @@ def_fns! {
         predict_intra_block(be, ws, scratch, block, tg, |out, stride| sr::predict_intra_dip_rect_into_with(be, tg.bit_depth, tg.size, usize::from(dip_mode), dip_transpose, IntraDipEdges::new(left, above, top_left), out, stride).map_err(Into::into))
     };
 
-    #[expect(clippy::too_many_arguments)]
     fn dip_reference_edges['a, T: ReconSample](ws: &CurrentFrameWorkspace<T>, (px, py): (usize, usize), (wid, hgt): (usize, usize), (num4_ar, num4_bl): (usize, usize), av: IntraEdgeAvailability, bd: BitDepth, above_buf: &'a mut [T; MAX_DIP_EDGE_SAMPLES], left_buf: &'a mut [T; MAX_DIP_EDGE_SAMPLES]) -> Res<(&'a [T], &'a [T], T)> => {
         let inv = invalid_directional_edge_state;
         let resolve = |flag: bool, coord: usize| if flag { coord.checked_sub(1).map(Some) } else { Some(None) };

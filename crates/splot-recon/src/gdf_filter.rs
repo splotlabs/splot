@@ -355,7 +355,6 @@ fn fill_tile<S: ReconSample>(
 struct TiledWindow<'a>(&'a [u16; TILE_SPAN]);
 
 impl TiledWindow<'_> {
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn row(&self, index: usize) -> &[u16; 28] {
         self.0
@@ -712,7 +711,6 @@ impl<S: Simd> RowPairs<S> for Rough {
         )
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn rows(
         self,
@@ -807,7 +805,6 @@ fn rough_half<S: Simd, const CLIP: bool, const COMB: bool, const OUTER: bool>(
     });
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn rough_index<S: Simd>(
     simd: S,
@@ -894,7 +891,6 @@ fn rough_rows<S: Simd>(
     });
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn residuals<S: Simd>(error: i16x16<S>, block: &GdfRunConfig) -> i16x16<S> {
     let scaled = error * block.pix_scale as i16;
@@ -906,7 +902,6 @@ fn residuals<S: Simd>(error: i16x16<S>, block: &GdfRunConfig) -> i16x16<S> {
     }
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn apply_residuals<S: Simd, O: GdfSample>(
     simd: S,
@@ -928,13 +923,11 @@ trait GdfSample: Copy + Default {
 }
 
 impl GdfSample for u16 {
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn load<S: Simd>(simd: S, samples: &[Self; 16]) -> u16x16<S> {
         u16x16::from_slice(simd, samples)
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn store<S: Simd>(_simd: S, lanes: i16x16<S>, samples: &mut [Self; 16]) {
         lanes.bitcast::<u16x16<S>>().store_slice(samples);
@@ -958,14 +951,12 @@ impl GdfSample for u16 {
 }
 
 impl GdfSample for u8 {
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn load<S: Simd>(simd: S, samples: &[Self; 16]) -> u16x16<S> {
         let (low, high) = simd.widen_u8x16(u8x16::from_slice(simd, samples));
         simd.combine_u16x8(low, high)
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn store<S: Simd>(simd: S, lanes: i16x16<S>, samples: &mut [Self; 16]) {
         let (low, high) = simd.split_u16x16(lanes.bitcast());
@@ -997,7 +988,6 @@ impl GdfSample for u8 {
     }
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn sym_rows_with<S: Simd>(
     simd: S,
@@ -1020,7 +1010,6 @@ fn sym_rows_with<S: Simd>(
 struct ErrorRows<'a>([&'a mut [i8; 16]; 2], &'a [i8; 1 << 16]);
 
 impl ErrorRows<'_> {
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn row<S: Simd>(&mut self, simd: S, row: usize, pos: &[u16; 16], _block: &GdfRunConfig) {
         if let Some(errors) = self.0.get_mut(row) {
@@ -1051,7 +1040,6 @@ impl ErrorRows<'_> {
         }
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn keep<S: Simd>(&mut self, simd: S) {
         for errors in &mut self.0 {
@@ -1111,7 +1099,6 @@ fn eval_window_rows<S: Simd, P: RowPairs<S>, O: GdfSample>(
     }
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn copy_shifted_with<S: Simd, T: GdfSample>(simd: S, src: &[T], dst: &mut [u16], shift: u32) {
     let len = src.len().min(dst.len());
@@ -1140,7 +1127,6 @@ fn copy_shifted_with<S: Simd, T: GdfSample>(simd: S, src: &[T], dst: &mut [u16],
     }
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn gradients<S: Simd>(simd: S, rows: [&[u16; 18]; 3]) -> [i16x16<S>; 4] {
     let load = |row: &[u16; 18], offset: usize| -> i16x16<S> {
@@ -1168,7 +1154,6 @@ fn tiled_gradient_sources(rows: &[[u16; TILE_STRIDE]; 4]) -> impl Iterator<Item 
     a.zip(b.zip(c.zip(d))).map(|(a, (b, (c, d)))| [a, b, c, d])
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn pair_gradients<S: Simd>(simd: S, chunks: [&[u16; 18]; 4]) -> [i16x16<S>; 4] {
     let [a, b, c, d] = chunks;
@@ -1177,7 +1162,6 @@ fn pair_gradients<S: Simd>(simd: S, chunks: [&[u16; 18]; 4]) -> [i16x16<S>; 4] {
     core::array::from_fn(|i| first[i] + second[i])
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn store_gradients<S: Simd>(grad: [i16x16<S>; 4], out: &mut GradChunk) {
     for (dir, out) in grad.into_iter().zip(&mut out.0) {
@@ -1231,7 +1215,6 @@ fn classify_tiled_gradient_row<S: Simd>(
     })
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn classify_chunk<S: Simd>(
     simd: S,
@@ -1306,7 +1289,6 @@ fn filter_run(
     ))
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn filter_run_with<S: Simd, P: RowPairs<S>>(
     simd: S,

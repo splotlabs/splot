@@ -3,7 +3,7 @@
 
 //! Steady-state allocation behaviour of a warmed decode.
 
-#![expect(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "fails the test")]
 
 use splot_core::stream_reader::{StreamUnit, TemporalUnitReader};
 use splot_decode::{

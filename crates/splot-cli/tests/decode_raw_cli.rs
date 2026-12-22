@@ -3,7 +3,7 @@
 
 //! End-to-end `splot decode` raw output tests.
 
-#![expect(clippy::expect_used)]
+#![expect(clippy::expect_used, reason = "fails the test")]
 
 mod common;
 use common::{Tmp, conformance_vector, decoded_fixture, empty_avmenc_ivf, run_flags};

@@ -70,6 +70,7 @@ panic = "deny"
 todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
+allow_attributes_without_reason = "warn"
 # Codec arithmetic uses deliberate integer casts.
 cast_possible_truncation = "allow"
 cast_possible_wrap = "allow"

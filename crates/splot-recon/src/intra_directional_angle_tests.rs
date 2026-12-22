@@ -57,14 +57,19 @@ fn one_sided_and_middle_bilinear_and_idif_match_oracle() {
         (4, 4),
         (5, 4),
         (6, 4),
+        (3, 5),
+        (4, 6),
+        (5, 5),
+        (6, 6),
     ];
-    for (ai, ang) in (3..90)
+    for (case, (ang, (lw, lh))) in (3..90)
         .chain(181..=267)
         .filter_map(|pa| IntraDirectionalAngle::try_from_p_angle(pa).ok())
+        .flat_map(|ang| shapes.map(|shape| (ang, shape)))
         .enumerate()
     {
-        let sz = rect(shapes[ai % 9].0, shapes[ai % 9].1);
-        let (bw, bh, st, kind) = (sz.width(), sz.height(), sz.width() + 3, ai % 4);
+        let sz = rect(lw, lh);
+        let (bw, bh, st, kind) = (sz.width(), sz.height(), sz.width() + 3, case % 4);
         for bd in [B8, B10] {
             let edge = fill_edge(bw + bh, bd.max_sample(), kind, &mut seed);
             let want = one_sided_oracle(bd, sz, ang, &edge, false, 0);
@@ -110,12 +115,13 @@ fn one_sided_and_middle_bilinear_and_idif_match_oracle() {
             }
         }
     }
-    for (ai, ang) in (91..180)
+    for (case, (ang, (lw, lh))) in (91..180)
         .filter_map(|pa| IntraMiddleDirectionalAngle::try_from_p_angle(pa).ok())
+        .flat_map(|ang| shapes.map(|shape| (ang, shape)))
         .enumerate()
     {
-        let sz = rect(shapes[ai % 8].0, shapes[ai % 8].1);
-        let (bw, bh, st, kind) = (sz.width(), sz.height(), sz.width() + 3, ai % 4);
+        let sz = rect(lw, lh);
+        let (bw, bh, st, kind) = (sz.width(), sz.height(), sz.width() + 3, case % 4);
         for bd in [B8, B10] {
             let max = bd.max_sample();
             let (lt, ab) = (

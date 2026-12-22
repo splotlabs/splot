@@ -70,7 +70,7 @@ fn check_lossless_dir_luma(fx: &[u8], len: usize, sz: (usize, usize), hash: &str
 }
 
 #[test]
-#[expect(clippy::type_complexity)]
+#[expect(clippy::type_complexity, reason = "a table of test cases")]
 fn ten_bit_intra_fixtures_decode_to_oracles() {
     let q80 = decode_ten(vb!("syn-flat-intra-64x64-10bit-q80.ivf"));
     assert_yuv420(&q80, BitDepth::Ten, 64, 64);
@@ -116,7 +116,7 @@ fn ten_bit_intra_fixtures_decode_to_oracles() {
 }
 
 #[test]
-#[expect(clippy::type_complexity)]
+#[expect(clippy::type_complexity, reason = "a table of test cases")]
 fn eight_bit_lossless_and_directional_oracles() {
     let stream = vb!("syn-2frame-inter-64x64.ivf");
     let size0 = u32::from_le_bytes(stream[32..36].try_into().unwrap()) as usize;

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-#![allow(dead_code)]
-#![expect(clippy::unwrap_used)]
+#![allow(dead_code, reason = "each test crate uses a part of these helpers")]
+#![expect(clippy::unwrap_used, reason = "fails the test")]
 
 mod sha256;
 

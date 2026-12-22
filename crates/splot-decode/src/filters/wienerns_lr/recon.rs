@@ -573,7 +573,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             stage_deblocked_rows(buf.get::<T>(), (want_start, want_end), dest, plane_id, fringes, ctx)?;
             Ok(StripMeta { width: dest.width(), stride: dest.stride(), frame_height: dest.frame_height(), origin_y: want_start, rows: want_end - want_start })
         };
-        #[expect(clippy::too_many_arguments)] #[inline(never)]
+        #[inline(never)]
         fn compute_overlap_bands(&self, backend: SimdBackend, (start, end): (usize, usize), [above, below]: [bool; 2], need_chroma: bool, target: &DirectStripeTarget<T>, fringes: &StripeFringes<T>, lookup: Option<&CdefLookup<'_>>, ccso: Option<(&CcsoUnitGrid, &CcsoFrameConfig)>, lossless_grid: Option<&LosslessBlockGrid>, scratch: &mut WorkerFilterScratch) -> Result<[[StripMeta; 2]; 3]> => {
             let mut spans = [[StripMeta::default(); 2]; 3];
             if !above && !below { return Ok(spans); }
@@ -612,7 +612,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             }
             Ok(spans)
         };
-        #[expect(clippy::too_many_arguments)] #[inline(never)]
+        #[inline(never)]
         fn run_stripe_cdef_ccso(&self, backend: SimdBackend, (start, end): (usize, usize), (cdef_id, cdef_y, cdef_uv, ccso_on): ([bool; 2], bool, bool, [bool; 3]), target: &mut DirectStripeTarget<T>, fringes: &StripeFringes<T>, lookup: Option<&CdefLookup<'_>>, ccso: Option<(&CcsoUnitGrid, &CcsoFrameConfig)>, lossless_grid: Option<&LosslessBlockGrid>, scratch: &mut WorkerFilterScratch) -> Result<()> => {
             #[cfg(not(feature = "block-evidence"))] let _ = cdef_id;
             let [stage_y, stage_u, stage_v] = [cdef_y || cdef_uv || ccso_on != [false; 3], cdef_uv, cdef_uv];
@@ -693,7 +693,6 @@ impl<T: ReconSample> OwnedFilterFinish<T> {
 def_fns! {
     fn setup_ref[T: ReconSample](shell: &OwnedFilterShell<T>) -> Result<&OwnedFilterSetup<T>> => shell.as_ref().as_ref().ok_or_else(lr_pipeline_state_error);
     fn strip_if[T: ReconSample](on: bool, target: Option<&mut DirectPlaneTarget<T>>) -> Option<PlaneStripMut<'_, T>> => on.then(|| target.map(target_strip_mut)).flatten();
-    #[expect(clippy::too_many_arguments)]
     fn prep_lr_plane['a, T: ReconSample](p: usize, plane_id: PlaneId, dest: &'a mut Option<DirectPlaneTarget<T>>, active: bool, (pc, pc_y0, pc_rows): (&'a [T], usize, usize), external_deblocked: Option<ExternalDeblocked<'a, T>>, fringes: &'a StripeFringes<T>, overlap: [Option<PlaneStrip<'a, T>>; 2]) -> Result<LrPreparedPlane<'a, T>> => {
         if p != 0 && !active { return Ok((None, None)); }
         let d = dest.as_mut().ok_or_else(lr_pipeline_state_error)?;
@@ -827,7 +826,6 @@ pub(super) fn has_bru_lr_audit_sink() -> bool {
 
 #[cfg(test)]
 def_fns! {
-    #[expect(clippy::too_many_arguments)]
     pub(super) fn record_bru_lr_audit(core: &FrameHeaderCore, disable_loopfilters_across_tiles: bool, mi_rows: usize, mi_cols: usize, bru_modes: Option<&crate::filters::bru::BruModeMap>, gdf_grid: Option<&crate::filters::gdf::GdfBlockGrid>, pre_bru_blocks: Vec<crate::bitstream::tile_payload::WienerNsLrSourceBlock>, post_bru_blocks: &[crate::bitstream::tile_payload::WienerNsLrSourceBlock]) -> () => {
         use splot_core::headers::frame::FrameRestorationType;
         let mut superblock_modes = Vec::new();

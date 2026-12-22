@@ -243,7 +243,6 @@ impl XLayerTable {
         fn missing_active_layer() -> DecodeError => invariant("a frame reached the decoder before its extended layer was active");
         pub(super) fn active(&self, xlayer: ExtendedLayerId) -> Result<&XLayerState> => self.get(xlayer).ok_or_else(Self::missing_active_layer);
         pub(super) fn active_mut(&mut self, xlayer: ExtendedLayerId) -> Result<&mut XLayerState> => self.get_mut(xlayer).ok_or_else(Self::missing_active_layer);
-        #[expect(clippy::too_many_arguments)]
         pub(super) fn init_layer(
             &mut self, xlayer_id: ExtendedLayerId, prefix: &[ObuEnvelope<'_>], sequence: SequenceHeader,
             seq_off: ByteOffset, sequence_location: crate::ObuLocation, num_refs: usize,

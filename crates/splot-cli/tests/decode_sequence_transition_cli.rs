@@ -3,7 +3,7 @@
 
 //! End-to-end sequence-transition decode tests.
 
-#![expect(clippy::expect_used)]
+#![expect(clippy::expect_used, reason = "fails the test")]
 
 mod common;
 use common::{Tmp, check_json_subset as chk, splot};

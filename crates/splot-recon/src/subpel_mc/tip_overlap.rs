@@ -64,7 +64,6 @@ pub fn refinemv_window_centre_with<'a, T: ReconSample>(
 
 pub(super) type Block12x12<'s, T> = (&'s [T], usize, &'s mut [u16], usize, &'s mut [[u16; 8]; 12]);
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(super) fn bilinear_12x12_block<S: Simd, T: ReconSample, const REUSE: bool>(
     simd: S,
@@ -128,7 +127,6 @@ fearless_simd::kernel! {
 }
 
 /// `Round2(top * (16 - v) + bottom * v, 8)` of two horizontal bilinear rows of `T` samples, in 16-bit lanes.
-#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(super) fn bilinear_blend_rows<S: Simd, T: ReconSample>(
     top: u16x8<S>,
@@ -147,7 +145,6 @@ pub(super) fn bilinear_blend_rows<S: Simd, T: ReconSample>(
     word_blend_rows(top, bottom, v)
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn word_blend_rows<S: Simd>(top: u16x8<S>, bottom: u16x8<S>, v: u16) -> u16x8<S> {
     let simd = top.simd;
@@ -180,7 +177,6 @@ fearless_simd::kernel!(
 );
 
 /// [`bilinear_blend_rows`] of sixteen ten-bit columns.
-#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(super) fn blend_word_rows<S: Simd>(top: u16x16<S>, bottom: u16x16<S>, v: u16) -> u16x16<S> {
     #[cfg(target_arch = "x86_64")]
@@ -217,7 +213,6 @@ fearless_simd::kernel! {
     }
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn sample_lanes<S: Simd, T: ReconSample>(simd: S, line: &[T], col: usize) -> u16x8<S> {
     if let Some(lanes) = T::u16_slice(line).and_then(|line| line.get(col..)?.first_chunk::<8>()) {
@@ -231,7 +226,6 @@ fn sample_lanes<S: Simd, T: ReconSample>(simd: S, line: &[T], col: usize) -> u16
     u16x8::splat(simd, 0)
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn bilinear_12x12_rows<S: Simd, T: ReconSample, const REUSE: bool>(
     (window, ref_stride, output, stride, columns): Block12x12<'_, T>,

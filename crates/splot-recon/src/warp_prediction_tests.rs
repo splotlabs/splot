@@ -54,14 +54,7 @@ fn warp_sections_clipped_blocks_and_models_match_oracle() {
 
 fn sections_match_oracle() {
     let (be, mut seed, rw, rh) = (crate::test_backend(), 0x1234_5678u32, 40usize, 36usize);
-    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
-    let mut selections = vec![KernelSelection::default()];
-    #[cfg(target_arch = "x86_64")]
-    if let Some(_v4) = crate::wide_kernels::test_support::native_avx512() {
-        let resolved = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Avx512)
-            .expect("avx512 host");
-        selections.push(KernelSelection::of(resolved));
-    }
+    let selections: Vec<_> = crate::wide_kernels::test_support::kernel_selections().collect();
     assert!(WARPED_FILTERS.len() == 449 && warped_filter_row(0).len() == WARP_FILTER_TAPS);
     assert!(
         WarpShear::new(IDENTITY_WARP_PARAMS).is_some()

@@ -141,7 +141,6 @@ inter_fns! {
         let (row, col) = candidate;
         if (row == -1 || col == -1) && grid.is_non_tip_at(block.mi_row as i32 + row, block.mi_col as i32 + col) { candidate } else { fallback }
     };
-    #[expect(clippy::too_many_arguments)]
     fn read_warp_newmv_tail(
         cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, sequence: &SequenceHeader, core: &FrameHeaderCore,
         neighbour_ctx: &BlockNeighbourContext, mv_config: MvReadConfig, new_mv_context: usize,
@@ -166,7 +165,6 @@ inter_fns! {
     /// AV2 § 5.20.7.13 block-scope guards for `is_mvd_sign_derive_allowed`.
     pub fn mvd_sign_derivation_block_scope_allowed(motion_mode: MotionMode, skip_mode: bool, compound_ref_mv_idx: Option<usize>) -> bool =>
         motion_mode == MotionMode::Simple && !skip_mode && compound_ref_mv_idx.is_none_or(|i| i == 0);
-    #[expect(clippy::too_many_arguments)]
     pub(super) fn read_warp_extend_syntax(
         cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, sequence: &SequenceHeader, core: &FrameHeaderCore,
         neighbour_ctx: &BlockNeighbourContext, mv_config: MvReadConfig, motion_mode: MotionMode,
@@ -178,7 +176,6 @@ inter_fns! {
             ref_mv_idx: tail.ref_mv_idx, ref_warp_idx: 0, mvd: Some(tail.mvd), precision: tail.precision,
         })
     };
-    #[expect(clippy::too_many_arguments)]
     pub(super) fn read_warp_newmv_delta_syntax(
         cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, sequence: &SequenceHeader, core: &FrameHeaderCore,
         neighbour_ctx: &BlockNeighbourContext, mv_config: MvReadConfig, b_size: usize,

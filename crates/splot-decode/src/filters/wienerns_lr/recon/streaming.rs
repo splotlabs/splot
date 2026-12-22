@@ -138,7 +138,6 @@ impl StreamingFilterState {
             }
             Ok(())
         };
-        #[expect(clippy::too_many_arguments)]
         pub(crate) fn publish_sb_row_states(&self, luma_deblock: &[DeblockBlock], chroma_deblock: &[DeblockBlock], tx_records: &[WienerNsLrTxSkipTransformRecord], (cdef_state, flushed_cdef): (&super::super::tx_records::CdefState, &mut usize), (gdf_state, flushed_gdf): (&super::super::tx_records::gdf::GdfState, &mut usize), (ccso_state, flushed_ccso): (&super::super::tx_records::ccso::CcsoState, &mut usize), parsed_mi_end: usize, lr_blocks: Vec<WienerNsLrSourceBlock>, lr_filters: Vec<WienerNsLrUnitFilter>) -> Result<()> => {
             let mut inner = self.inner.lock();
             if let Some(lossless) = inner.lossless_grid.as_mut() && (!luma_deblock.is_empty() || !chroma_deblock.is_empty()) {

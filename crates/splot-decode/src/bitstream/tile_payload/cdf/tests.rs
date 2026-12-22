@@ -13,6 +13,13 @@ use splot_core::tables::cdf as d;
 const Q_BASE: [u32; 4] = [0, 91, 141, 191];
 #[rustfmt::skip]
 const COPY: TileCdfSavePolicy = TileCdfSavePolicy { num_log2: 0, copy_cdf: true, avg_cdf: false };
+const fn avg(num_log2: u8) -> TileCdfSavePolicy {
+    TileCdfSavePolicy {
+        num_log2,
+        copy_cdf: false,
+        avg_cdf: true,
+    }
+}
 
 macro_rules! eqs { ($($a:expr => $b:expr);* $(;)?) => { $(assert_eq!($a, $b);)* }; }
 macro_rules! ok { ($($c:expr);* $(;)?) => { $(assert!($c);)* }; }
@@ -107,6 +114,14 @@ fn updated_tile(frame: &FrameCdfSubset, cc: u16) -> TileCdfSubset {
     (*b.cfl_mhccp(), b.coeff.v_txb_skip()[3], *b.cctx_type()) =
         (r3(26_000, 14, 24), r3(26_000, 14, 24), r20(26, 20));
     t
+}
+/// Folds `tiles` into a subset that starts with the rows of another frame.
+fn folded(frame: &FrameCdfSubset, tiles: &[(&TileCdfSubset, TileCdfSavePolicy)]) -> FrameCdfSubset {
+    let mut out = FrameCdfSubset {
+        rows: updated_tile(frame, 4).rows,
+    };
+    out.fold_frame_end(frame, (0..).zip(tiles).map(|(n, &(t, p))| (n, t, p)));
+    out
 }
 
 #[test]
@@ -237,9 +252,27 @@ fn encoder_row_at_finds_each_row_by_its_offset() {
 }
 
 #[test]
-fn saved_copy_and_average_are_exact_for_supported_subset() {
-    #[rustfmt::skip]
-    const AVG: TileCdfSavePolicy = TileCdfSavePolicy { num_log2: 2, copy_cdf: false, avg_cdf: true };
+fn frame_end_fold_copies_or_averages_the_tiles_of_the_policy() {
+    let frame = FrameCdfSubset::from_defaults();
+    let none = TileCdfSavePolicy {
+        copy_cdf: false,
+        ..COPY
+    };
+    let (mut t0, mut t1) = (def_tile(), def_tile());
+    t0.rows.do_split()[0][0] = r3(20_000, 7, 8);
+    t1.rows.do_split()[0][0] = r3(24_000, 7, 16);
+    for (p0, p1, want) in [
+        (avg(1), avg(1), r3(22_000, 7, 9)),
+        (COPY, none, r3(20_000, 7, 6)),
+        (none, COPY, r3(24_000, 7, 12)),
+        (none, none, DEFAULT_DO_SPLIT_CDF[0][0]),
+    ] {
+        let mut out = folded(&frame, &[(&t0, p0), (&t1, p1)]);
+        assert_eq!(out.rows.do_split()[0][0], want);
+    }
+}
+#[test]
+fn frame_end_average_is_exact_for_supported_subset() {
     let frame = FrameCdfSubset::from_defaults();
     let mut tile = updated_tile(&frame, 12);
     tile.rows.do_split()[0][0] = r3(20_000, 7, 4);
@@ -250,26 +283,22 @@ fn saved_copy_and_average_are_exact_for_supported_subset() {
     let tc = &mut tb.coeff;
     (tc.coeff_base()[2][3][1], tc.coeff_base_idtx()[2][3]) = (r20(9, 8), r20(9, 8));
     tc.idtx_sign()[2][3] = r3(20_000, 9, 8);
-    let mut sv = Some(SavedCdfSubset::from_frame(&frame));
-    SavedCdfSubset::apply_completed_tile(&mut sv, &frame, 0, &tile, COPY);
-    assert_eq!(sv.as_ref().unwrap().rows, tile.rows);
-    let mut sv = Some(SavedCdfSubset::from_frame(&frame));
-    SavedCdfSubset::apply_completed_tile(&mut sv, &frame, 0, &tile, AVG);
-    let r = &mut sv.as_mut().unwrap().rows;
-    let am = ravg::<9>(11, 3);
+    let mut out = folded(&frame, &[(&tile, avg(2))]);
+    let r = &mut out.rows;
+    let am = ravg::<9>(11, 2);
     eqs! {
-        r.do_split()[0][0] => r3(29_576, 7, 1); r.do_ext_partition()[0][4] => r3(30_076, 5, 2); r.do_square_split()[0][0] => r3(29_826, 6, 0);
-        r.rect_type()[1][63] => r3(30_576, 3, 4); r.do_uneven_4way_partition()[0][8] => r3(30_326, 4, 3); *r.intrabc_mode() => r3(30_951, 13, 5);
-        *r.intrabc_precision() => r3(31_076, 14, 6); r.mrl_index()[1] => ravg(23, 5); r.mrl_sec_index()[2] => r3(29_576, 21, 5);
+        r.do_split()[0][0] => r3(29_576, 7, 0); r.do_ext_partition()[0][4] => r3(30_076, 5, 1); r.do_square_split()[0][0] => r3(29_826, 6, 0);
+        r.rect_type()[1][63] => r3(30_576, 3, 3); r.do_uneven_4way_partition()[0][8] => r3(30_326, 4, 2); *r.intrabc_mode() => r3(30_951, 13, 3);
+        *r.intrabc_precision() => r3(31_076, 14, 4); r.mrl_index()[1] => ravg(23, 3); r.mrl_sec_index()[2] => r3(29_576, 21, 3);
     }
     let b = &mut r.block;
     eqs! {
-        *b.y_mode_set() => ravg(9, 2); b.y_mode_index()[0] => am; b.y_mode_offset()[0] => ravg(11, 3); *b.jmvd_scale_mode() => ravg(11, 3);
-        *b.jmvd_adaptive_scale_mode() => ravg(11, 3); b.use_optflow()[0] => r3(30_826, 31, 3); b.coeff.txb_skip()[0][0][0] => r3(30_826, 13, 5);
-        b.uv_mode_cfl_not_allowed()[0] => am; *b.cfl_index() => r3(30_951, 13, 5); *b.cfl_sign() => am; b.cfl_alpha()[4] => ramp(29_601, 250, 11, 3);
-        *b.cfl_mhccp() => r3(31_076, 14, 6); b.cfl_mh_dir()[2] => ravg(22, 2); b.coeff.v_txb_skip()[3] => r3(31_076, 14, 6);
-        b.coeff.coeff_base()[2][3][1] => ravg(9, 2); b.coeff.coeff_base_idtx()[2][3] => ravg(9, 2); b.coeff.idtx_sign()[2][3] => r3(29_576, 9, 2);
-        *b.cctx_type() => ravg(26, 5);
+        *b.y_mode_set() => ravg(9, 1); b.y_mode_index()[0] => am; b.y_mode_offset()[0] => ravg(11, 2); *b.jmvd_scale_mode() => ravg(11, 2);
+        *b.jmvd_adaptive_scale_mode() => ravg(11, 2); b.use_optflow()[0] => r3(30_826, 31, 2); b.coeff.txb_skip()[0][0][0] => r3(30_826, 13, 3);
+        b.uv_mode_cfl_not_allowed()[0] => am; *b.cfl_index() => r3(30_951, 13, 3); *b.cfl_sign() => am; b.cfl_alpha()[4] => ramp(29_601, 250, 11, 2);
+        *b.cfl_mhccp() => r3(31_076, 14, 4); b.cfl_mh_dir()[2] => ravg(22, 1); b.coeff.v_txb_skip()[3] => r3(31_076, 14, 4);
+        b.coeff.coeff_base()[2][3][1] => ravg(9, 1); b.coeff.coeff_base_idtx()[2][3] => ravg(9, 1); b.coeff.idtx_sign()[2][3] => r3(29_576, 9, 1);
+        *b.cctx_type() => ravg(26, 3);
     }
 }
 #[test]
@@ -277,9 +306,7 @@ fn disabled_cdf_update_keeps_saved_subset_at_initial_rows() {
     let (frame, mut tile) = (FrameCdfSubset::from_defaults(), def_tile());
     let mut s = sym(&[0x80, 0], CdfUpdateMode::Disabled);
     tile.read_partition_entry_symbol(ds(0, 0), &mut s).unwrap();
-    let mut sv = Some(SavedCdfSubset::from_frame(&frame));
-    SavedCdfSubset::apply_completed_tile(&mut sv, &frame, 0, &tile, COPY);
-    assert!(tile.rows == frame.rows && sv.unwrap().rows == frame.rows);
+    assert!(tile.rows == frame.rows && folded(&frame, &[(&tile, COPY)]) == frame);
 }
 #[test]
 fn frame_end_update_copies_saved_rows_and_scales_counts() {
@@ -295,9 +322,7 @@ fn frame_end_update_copies_saved_rows_and_scales_counts() {
     let tc = &mut tb.coeff;
     (tc.coeff_base()[2][3][1], tc.coeff_base_bob()[2][1]) = (r20(9, 20), r20(9, 20));
     (tc.coeff_br_idtx()[2][3], tc.idtx_sign()[2][3]) = (r20(9, 20), r3(20_000, 9, 20));
-    let mut sv = Some(SavedCdfSubset::from_frame(&frame));
-    SavedCdfSubset::apply_completed_tile(&mut sv, &frame, 0, &tile, COPY);
-    let mut out = FrameCdfSubset::frame_end_updated(&frame, sv);
+    let mut out = folded(&frame, &[(&tile, COPY)]);
     let r = &mut out.rows;
     eqs! {
         r.seg_id_ext_flag()[0] => [20_000, 24 << CDF_COUNT_SHIFT, 0]; r.segment_id()[2][7] => 24 << CDF_COUNT_SHIFT; r.segment_id_ext()[1][7] => 15 << CDF_COUNT_SHIFT;
@@ -324,11 +349,7 @@ fn work_unit_boundary_applies_saved_and_frame_updates_transactionally() {
     *bnd.tile_cdfs_mut().rows.block.y_mode_set() = r20(9, 20);
     let fc = bnd.frame_cdfs_shared();
     assert_eq!(fc.rows, exp_f.rows);
-    let mut sv = None;
-    SavedCdfSubset::apply_completed_tile(&mut sv, &fc, 0, bnd.tile_cdfs(), bnd.save_policy());
-    let sr = sv.as_mut().unwrap();
-    eqs! { sr.rows.do_split()[0][0] => r3(20_000, 7, 20); *sr.rows.block.y_mode_set() => r20(9, 20); fc.rows => exp_f.rows; }
-    let mut upd = FrameCdfSubset::frame_end_updated(&fc, sv);
+    let mut upd = folded(&fc, &[(bnd.tile_cdfs(), bnd.save_policy())]);
     eqs! { upd.rows.do_split()[0][0] => r3(20_000, 7, 15); *upd.rows.block.y_mode_set() => r20(9, 15); fc.rows => exp_f.rows; }
     let mut out = FrameCdfSubset::from_defaults();
     let op = std::ptr::from_ref(out.rows.as_ref());

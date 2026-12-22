@@ -115,7 +115,10 @@ impl BandLanes {
         })
     }
 
-    #[expect(clippy::inline_always)]
+    #[expect(
+        clippy::inline_always,
+        reason = "needs the target features of the caller"
+    )]
     #[inline(always)]
     fn index<S: Simd>(self, [y8, x8]: [Lanes<S>; 2]) -> Lanes<S> {
         let row = y8 - self.row_base;
@@ -198,7 +201,6 @@ impl LaneGeometry {
     }
 }
 
-#[expect(clippy::too_many_arguments)]
 pub(super) fn project_temporal_motion_field(
     backend: splot_core::simd::SimdBackend,
     lanes: &mut ChunkLanes,
@@ -394,7 +396,10 @@ fn write_cell(
     true
 }
 
-#[expect(clippy::inline_always)]
+#[expect(
+    clippy::inline_always,
+    reason = "needs the target features of the caller"
+)]
 #[inline(always)]
 fn chunk_lanes<S: Simd, const TRACKED: bool>(
     lanes: &mut ChunkLanes,
@@ -582,7 +587,10 @@ fn chunk_lanes<S: Simd, const TRACKED: bool>(
     Some(walk & (u64::MAX >> (CHUNK - count.max(1))))
 }
 
-#[expect(clippy::inline_always)]
+#[expect(
+    clippy::inline_always,
+    reason = "needs the target features of the caller"
+)]
 #[inline(always)]
 fn deinterleave_span<S: Simd>(simd: S, span: &[u8], step: usize) -> Option<[u8x16<S>; 3]> {
     #[cfg(target_arch = "aarch64")]
@@ -665,7 +673,10 @@ fn transpose<S: Simd>(low: [u8x16<S>; 2], high: [u8x16<S>; 2]) -> [u8x16<S>; 3] 
     [first.zip_low(second), first.zip_high(second), columns].map(Bytes::bitcast)
 }
 
-#[expect(clippy::inline_always)]
+#[expect(
+    clippy::inline_always,
+    reason = "needs the target features of the caller"
+)]
 #[inline(always)]
 fn widen_i8<S: Simd>(simd: S, bytes: u8x16<S>) -> Lanes<S> {
     let bytes = bytes.bitcast();
@@ -681,7 +692,10 @@ fn narrow_bytes<S: Simd>(simd: S, lanes: Lanes<S>) -> u8x16<S> {
     low.saturating_narrow(high).bitcast()
 }
 
-#[expect(clippy::inline_always)]
+#[expect(
+    clippy::inline_always,
+    reason = "needs the target features of the caller"
+)]
 #[inline(always)]
 fn decompress<S: Simd>(value: Lanes<S>) -> Lanes<S> {
     let magnitude = value.abs();
@@ -691,7 +705,10 @@ fn decompress<S: Simd>(value: Lanes<S>) -> Lanes<S> {
     (decompressed ^ sign) - sign
 }
 
-#[expect(clippy::inline_always)]
+#[expect(
+    clippy::inline_always,
+    reason = "needs the target features of the caller"
+)]
 #[inline(always)]
 fn project<S: Simd>(component: Lanes<S>, factor: Lanes<S>) -> Lanes<S> {
     let scaled = component * factor;
@@ -703,7 +720,10 @@ pub(super) fn project_component(component: i32, factor: i32) -> i32 {
     (scaled + (scaled >> 31) + (1 << 13)) >> 14
 }
 
-#[expect(clippy::inline_always)]
+#[expect(
+    clippy::inline_always,
+    reason = "needs the target features of the caller"
+)]
 #[inline(always)]
 fn packed<S: Simd>([row, col]: [Lanes<S>; 2]) -> Lanes<S> {
     (row & 0xffff) | (col << 16)

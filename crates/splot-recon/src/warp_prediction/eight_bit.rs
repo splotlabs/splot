@@ -111,7 +111,6 @@ impl<'a> Window<'a> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn section<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     kernels: crate::wide_kernels::KernelSelection,
@@ -270,7 +269,6 @@ fn sections(
     written
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn put_row<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     kernels: crate::wide_kernels::KernelSelection,

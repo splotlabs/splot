@@ -44,7 +44,7 @@ impl PlaneScaling {
         pub(crate) fn with_prescaled_mv(self, px: i32, py: i32, mr: i32, mc: i32, sx: u32, sy: u32) -> Self { self.with_mv_precision(px, py, mr, mc, sx, sy, true) }
         #[inline(always)]
         pub(crate) fn with_mv(self, px: i32, py: i32, mr: i32, mc: i32, sx: u32, sy: u32) -> Self { self.with_mv_precision(px, py, mr, mc, sx, sy, false) }
-        #[expect(clippy::too_many_arguments)] #[inline(always)]
+        #[inline(always)]
         fn with_mv_precision(self, px: i32, py: i32, mr: i32, mc: i32, sx: u32, sy: u32, pre: bool) -> Self {
             derive_plane_scaling_from_scale(px, py, mr, mc, sx, sy, self.scale_x, self.scale_y, self.last_x, self.last_y, pre)
         }
@@ -55,12 +55,12 @@ mvs_fn! {
     pub(crate) fn reference_is_scaled(rw: i32, rh: i32, fw: i32, fh: i32) -> bool {
         scale_dimension(rw, fw) != 1 << REF_SCALE_SHIFT || scale_dimension(rh, fh) != 1 << REF_SCALE_SHIFT
     }
-    #[expect(clippy::too_many_arguments)] #[inline]
+    #[inline]
     pub(crate) fn derive_plane_scaling(px: i32, py: i32, mr: i32, mc: i32, sx: u32, sy: u32, rw: i32, rh: i32, fw: i32, fh: i32) -> PlaneScaling {
         let pb = |d: i32, s: u32| (((d + (1 << s) - 1) >> s) - 1).max(0);
         derive_plane_scaling_from_scale(px, py, mr, mc, sx, sy, scale_dimension(rw, fw), scale_dimension(rh, fh), pb(rw, sx), pb(rh, sy), false)
     }
-    #[expect(clippy::too_many_arguments)] #[inline(always)]
+    #[inline(always)]
     fn derive_plane_scaling_from_scale(px: i32, py: i32, mr: i32, mc: i32, sx: u32, sy: u32, scx: i32, scy: i32, last_x: i32, last_y: i32, pre: bool) -> PlaneScaling {
         let unit = 1 << REF_SCALE_SHIFT;
         let mv_off = |c: i32, s: u32| if pre { round2_signed_i32(c, s) } else { (2 * c) >> s };

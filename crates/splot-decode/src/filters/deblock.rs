@@ -325,7 +325,6 @@ impl Drop for FrameDeblock {
 impl FrameDeblock {
     /// Builds a plan over copies of borrowed records, for tests that keep
     /// their records.
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn prepare(
         blocks: &[DeblockBlock],
         chroma_blocks: &[DeblockBlock],
@@ -424,7 +423,6 @@ def_fns! {
         let starts = if pass == 0 { &t.mi_col_starts } else { &t.mi_row_starts };
         starts.get(1..starts.len().saturating_sub(1)).filter(|s| !s.is_empty())
     });
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn deblock_tip_frame[T: ReconSample](
         backend: splot_core::simd::SimdBackend, workspace: &mut CurrentFrameWorkspace<T>,
         luma_unit_size: usize, quant: QuantizationParams, base_uv_ac_delta_q: i32,
