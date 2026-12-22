@@ -24,7 +24,7 @@ use super::quant::{
     parse_delta_q_params_with_reader, parse_lossless_info_with_reader,
     parse_quantization_params_with_reader, parse_setup_qm_params_with_reader,
 };
-use super::ref_state::{RefSlotFacts, ReferenceHeaderState};
+use super::ref_state::{RefSlotFacts, RefSlotState, ReferenceHeaderState};
 use super::restoration::{
     CcsoParams, LrGeometry, LrParams, parse_ccso_params_with_reader, parse_lr_params_with_reader,
 };
@@ -178,6 +178,18 @@ pub(super) struct FrameLayerIds {
     pub(super) mlayer: EmbeddedLayerId,
     pub(super) tlayer: TemporalLayerId,
 }
+impl FrameLayerIds {
+    pub(super) fn includes(self, seq: &SequenceHeader, f: &RefSlotFacts) -> bool {
+        seq.general
+            .mlayer_dependency_map
+            .depends_on(self.mlayer, EmbeddedLayerId::from_bits(f.mlayer_id))
+            && seq.general.tlayer_dependency_map.depends_on(
+                self.mlayer,
+                self.tlayer,
+                TemporalLayerId::from_bits(f.tlayer_id),
+            )
+    }
+}
 #[cfg(test)]
 impl FrameLayerIds {
     const BASE: Self = Self {
@@ -211,20 +223,15 @@ fn get_disp_order_hint(
     {
         return Some(lsb);
     }
-    let state = refs.filter(|s| !s.has_unknown_active_slots())?;
-    let (mut max_disp, g) = (0u32, &seq.general);
+    let state = refs?;
+    let mut max_disp = 0u32;
     for slot in &state.slots[..state.active_len()] {
-        let Some(f) = slot.facts() else { continue };
-        let m_ok = g
-            .mlayer_dependency_map
-            .depends_on(layers.mlayer, EmbeddedLayerId::from_bits(f.mlayer_id));
-        let t_ok = g.tlayer_dependency_map.depends_on(
-            layers.mlayer,
-            layers.tlayer,
-            TemporalLayerId::from_bits(f.tlayer_id),
-        );
-        if m_ok
-            && t_ok
+        let f = match slot {
+            RefSlotState::Unknown => return None,
+            RefSlotState::Invalid => continue,
+            RefSlotState::Valid(f) => f,
+        };
+        if layers.includes(seq, f)
             && (f.implicit_output_frame || f.immediate_output_frame)
             && f.order_hint != RESTRICTED_ORDER_HINT
         {

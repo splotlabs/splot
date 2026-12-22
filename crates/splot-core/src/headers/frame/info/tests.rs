@@ -4,10 +4,11 @@
 use super::*;
 use crate::error::Error;
 use crate::headers::frame::filtering::InterpolationFilter;
-use crate::headers::frame::inter::{InterStop, MvPrecision, NUM_REF_FRAMES};
+use crate::headers::frame::inter::{InterStop, MvPrecision};
 use crate::headers::frame::ref_state::{RefSlotFacts, RefSlotState, ReferenceHeaderState};
 use crate::headers::frame::restoration::FrameRestorationType;
 use crate::headers::frame::tail::TxMode;
+use crate::headers::sequence::MAX_REF_FRAMES;
 use crate::hls::MfhFrameSize;
 use crate::segment::{MAX_SEGMENTS, SEG_LVL_MAX, SegmentFeature, SegmentInfo};
 use crate::span::ByteOffset;
@@ -24,7 +25,7 @@ fn single_pic_seq() -> SequenceHeader {
     seq
 }
 fn ref_with_slot(slot: usize, w: u32, h: u32, oh: u32, q: u32) -> ReferenceHeaderState {
-    let mut rs = ReferenceHeaderState::empty(NUM_REF_FRAMES);
+    let mut rs = ReferenceHeaderState::empty(MAX_REF_FRAMES);
     let mut f = RefSlotFacts::minimal(w, h, oh);
     f.base_q_idx = q;
     rs.slots[slot] = RefSlotState::Valid(f);
@@ -1405,7 +1406,7 @@ fn one_valid_ref_64() -> ReferenceHeaderState {
 #[test]
 fn wrapped_display_order_hint_drives_implicit_reference_ranking() {
     let d = bits_bytes(minimal_inter_control_prefix);
-    let mut rs = ReferenceHeaderState::empty(NUM_REF_FRAMES);
+    let mut rs = ReferenceHeaderState::empty(MAX_REF_FRAMES);
     for (slot, hint) in [(0, 127), (1, 126)] {
         let mut f = RefSlotFacts::minimal(64, 64, hint);
         f.base_q_idx = 40;
@@ -1584,7 +1585,7 @@ fn frame_header_core_inter_missing_lr_reference_taps_is_a_coverage_stop() {
         .lr_frame_filter_class_counts = [1, 0, 0];
     rs.lr_frame_filter_taps = Some(std::sync::Arc::from(vec![
         crate::headers::frame::restoration::SlotFrameFilterTaps::default();
-        NUM_REF_FRAMES
+        MAX_REF_FRAMES
     ]));
     let (c, _) =
         parse_body_with_ref(&d, ObuType::RegularTileGroup, false, &seq, None, Some(&rs)).unwrap();
