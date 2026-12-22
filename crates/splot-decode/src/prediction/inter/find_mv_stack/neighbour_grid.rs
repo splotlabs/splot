@@ -226,40 +226,6 @@ pub(super) const ABSENT_NEIGHBOUR_FLAGS: NeighbourFlags = NeighbourFlags(u64::fr
     0,
 ]));
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct NeighbourMotion {
-    pub(super) mv: MotionVector,
-    pub(super) mv1: MotionVector,
-    pub(super) sub_mv: MotionVector,
-    pub(super) sub_mv1: MotionVector,
-    model: NeighbourMotionModel,
-    pub(super) cwp_weight: i16,
-    pub(super) base_r: u32,
-    pub(super) base_c: u32,
-    pub(super) bw4: u8,
-    pub(super) bh4: u8,
-}
-
-impl NeighbourMotion {
-    pub(super) const fn warp_params(self) -> Option<[i32; 6]> {
-        match self.model {
-            NeighbourMotionModel::Warp(params) => Some(params),
-            NeighbourMotionModel::None | NeighbourMotionModel::Global(_) => None,
-        }
-    }
-
-    pub(super) const fn is_global_mv(self, list: usize) -> bool {
-        matches!(self.model, NeighbourMotionModel::Global(lists) if list < 2 && lists & (1 << list) != 0)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum NeighbourMotionModel {
-    None,
-    Warp([i32; 6]),
-    Global(u8),
-}
-
 /// One published leaf: its flags, and its motion once § 7.12 resolves it.
 #[derive(Clone, Copy)]
 #[repr(C, align(32))]
@@ -355,14 +321,7 @@ impl LeafRecord {
 const _: () = {
     assert!(size_of::<LeafRecord>() == 32);
     assert!(align_of::<LeafRecord>() == 32);
-    assert!(size_of::<NeighbourMotion>() == 72);
 };
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct NeighbourCell {
-    pub(super) flags: NeighbourFlags,
-    pub(super) motion: NeighbourMotion,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BlockPrecisionRecord {
@@ -1340,41 +1299,6 @@ impl NeighbourMvGrid {
 
     #[expect(clippy::inline_always, reason = "runs for each neighbour probe")]
     #[inline(always)]
-    pub(super) fn get(&self, r: i32, c: i32) -> Option<NeighbourCell> {
-        let leaf = self.leaf_at_raw(r, c);
-        if !leaf.is_resolved() {
-            return None;
-        }
-        let global_lists = leaf.global_mv_lists();
-        let global = if global_lists == 0 {
-            NeighbourMotionModel::None
-        } else {
-            NeighbourMotionModel::Global(global_lists)
-        };
-        let (model, sub_mv, sub_mv1) = if leaf.model_bits() == 0 {
-            (global, leaf.mv, leaf.mv1)
-        } else {
-            self.warp_motion(leaf, global, r, c)
-        };
-        Some(NeighbourCell {
-            flags: leaf.flags,
-            motion: NeighbourMotion {
-                mv: leaf.mv,
-                mv1: leaf.mv1,
-                sub_mv,
-                sub_mv1,
-                model,
-                cwp_weight: leaf.cwp_weight(),
-                base_r: leaf.base_r as u32,
-                base_c: leaf.base_c as u32,
-                bw4: leaf.bw4(),
-                bh4: leaf.bh4(),
-            },
-        })
-    }
-
-    #[expect(clippy::inline_always, reason = "runs for each neighbour probe")]
-    #[inline(always)]
     pub(super) fn probe(&self, r: i32, c: i32) -> Option<&LeafRecord> {
         let leaf = self.leaf_at_raw(r, c);
         leaf.is_resolved().then_some(leaf)
@@ -1466,36 +1390,10 @@ impl NeighbourMvGrid {
         [self.sub_mv(leaf, 0, at), self.sub_mv(leaf, 1, at)]
     }
 
-    #[inline(never)]
-    fn warp_motion(
-        &self,
-        leaf: &LeafRecord,
-        global: NeighbourMotionModel,
-        r: i32,
-        c: i32,
-    ) -> (NeighbourMotionModel, MotionVector, MotionVector) {
-        let [splat0, splat1] = self.splat_models(leaf);
-        let at = |params| {
-            warp_sub_mv_at(
-                params,
-                leaf.base_r as usize,
-                leaf.base_c as usize,
-                r as usize,
-                c as usize,
-            )
-        };
-        (
-            splat0.map_or(global, NeighbourMotionModel::Warp),
-            splat0.map_or(leaf.mv, at),
-            splat1.map_or(leaf.mv1, at),
-        )
-    }
-
-    /// `motion.base_c` of `Self::get(r, c)` without building the cell.
+    /// The first column of the resolved leaf at a position.
     #[inline]
     pub fn base_c_at(&self, r: i32, c: i32) -> Option<u32> {
-        let leaf = self.leaf_at_raw(r, c);
-        leaf.is_resolved().then_some(leaf.base_c as u32)
+        self.probe(r, c).map(|leaf| u32::from(leaf.base_c))
     }
 
     pub fn intrabc_mv_at(&self, r: usize, c: usize) -> Option<MotionVector> {
@@ -1528,9 +1426,10 @@ impl NeighbourMvGrid {
 
     #[cfg(debug_assertions)]
     pub fn warp_model_at(&self, r: usize, c: usize) -> Option<[i32; 6]> {
-        self.get(i32::try_from(r).ok()?, i32::try_from(c).ok()?)?
-            .motion
-            .warp_params()
+        self.splat(
+            self.probe(i32::try_from(r).ok()?, i32::try_from(c).ok()?)?,
+            0,
+        )
     }
 
     pub(crate) fn is_non_tip_at(&self, r: i32, c: i32) -> bool {

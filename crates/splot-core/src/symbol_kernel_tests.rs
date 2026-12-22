@@ -329,7 +329,7 @@ fn reads_of<const N: usize, const L: usize>(requested: &str) {
                 false,
                 |d, r, _| (d.read_selected::<N>(r, update, early), 0),
             );
-            if N <= 6 && !matches!(path, ReadPath::Word) {
+            if N <= 4 && !matches!(path, ReadPath::Word) {
                 let word = ReadPath::Word;
                 input.case(
                     &lbl("word"),
@@ -341,7 +341,7 @@ fn reads_of<const N: usize, const L: usize>(requested: &str) {
                 );
             }
         }
-        if (3..=5).contains(&N) {
+        if (3..=4).contains(&N) {
             for (name, ctxs) in [("repeated", &repeated), ("changing", &changing)] {
                 input.case(
                     &format!("cdf/carried-32/{N}/{name}/update={update}"),

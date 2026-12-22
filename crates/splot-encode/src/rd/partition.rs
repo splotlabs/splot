@@ -1090,19 +1090,9 @@ pub(crate) fn first_pass_intra_levels(
         for x in (left..left + side).step_by(quarter) {
             for cy in 0..q_cells {
                 for cx in 0..q_cells {
-                    let mut sum = 0u64;
-                    let mut sum_sq = 0u64;
                     let base = (y + cy * 8) * luma_stride + x + cx * 8;
-                    for dy in 0..8 {
-                        let start = base + dy * luma_stride;
-                        let row = luma.get(start..start + 8)?;
-                        for &sample in row {
-                            let value = u64::from(sample);
-                            sum += value;
-                            sum_sq += value * value;
-                        }
-                    }
-                    sums[cy * q_cells + cx] = (sum, sum_sq);
+                    let block = luma.get(base..base + 7 * luma_stride + 8)?;
+                    sums[cy * q_cells + cx] = crate::kernels::moments8x8(block, luma_stride);
                 }
             }
             first_pass_intra_square(

@@ -70,7 +70,7 @@ proptest! {
 }
 fn proptest_seq(grain: bool, short_refresh: bool, monotonic: bool) -> SequenceHeader {
     let mut seq = SequenceHeader::minimal_intra(4096, 2304).unwrap();
-    let inter = seq.inter.as_mut().unwrap();
+    let inter = &mut seq.inter;
     inter.order_hint_bits = 4;
     inter.num_ref_frames = 8;
     inter.enable_short_refresh_frame_flags = short_refresh;

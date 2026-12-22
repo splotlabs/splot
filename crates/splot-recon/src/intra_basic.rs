@@ -14,7 +14,6 @@ use core::arch::x86_64::{
 use fearless_simd::{Bytes as _, Select as _, Simd, SimdBase, i16x16, u64x4};
 use splot_core::simd::SimdBackend;
 
-use crate::KernelSelection;
 use crate::intra_dc_math::{
     IntraLaneSample, validate_intra_edge_samples, validate_output_shape, validate_sample_type,
 };
@@ -40,18 +39,17 @@ impl<'a, T: ReconSample> IntraPaethEdges<'a, T> {
 }
 
 #[inline]
-pub(crate) fn paeth_kernel(kernels: KernelSelection, size: IntraRectBlockSize) -> KernelSelection {
+pub(crate) fn paeth_kernel(backend: SimdBackend, size: IntraRectBlockSize) -> SimdBackend {
     if size.width() >= 16 {
-        kernels
+        backend
     } else {
-        KernelSelection::default()
+        backend.without_avx512()
     }
 }
 
 #[inline]
 fn run_paeth<O: IntraLaneSample>(
     backend: SimdBackend,
-    kernels: KernelSelection,
     size: IntraRectBlockSize,
     left: &[O],
     above: &[O],
@@ -59,23 +57,20 @@ fn run_paeth<O: IntraLaneSample>(
     output: &mut [O],
     stride_samples: usize,
 ) {
-    let selection = paeth_kernel(kernels, size);
+    let backend = paeth_kernel(backend, size);
     #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = selection.avx512_v4() {
+    if let Some(v4) = backend.avx512_v4() {
         return O::run_paeth_v4(v4, size, (left, above, top_left), output, stride_samples);
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = selection;
     splot_core::with_simd!(backend, simd => {
         paeth_rows(simd, size, left, above, top_left, output, stride_samples);
     });
 }
 
-/// Writes rectangular AV2 §7.13.2.2 basic/PAETH prediction into caller storage using caller-selected `backend` and `kernels`.
+/// Writes rectangular AV2 §7.13.2.2 basic/PAETH prediction into caller storage using caller-selected `backend`.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_paeth_rect_into_with<T: ReconSample>(
     backend: SimdBackend,
-    kernels: KernelSelection,
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     edges: IntraPaethEdges<'_, T>,
@@ -89,16 +84,7 @@ pub fn predict_intra_paeth_rect_into_with<T: ReconSample>(
                 T::$slice(edges.above),
                 T::$slice_mut(&mut *output),
             ) {
-                run_paeth(
-                    backend,
-                    kernels,
-                    size,
-                    left,
-                    above,
-                    $tl,
-                    output,
-                    stride_samples,
-                );
+                run_paeth(backend, size, left, above, $tl, output, stride_samples);
                 return Ok(());
             }
         };
@@ -380,7 +366,6 @@ mod tests {
     ) -> Result<()> {
         predict_intra_paeth_rect_into_with(
             crate::test_backend(),
-            KernelSelection::default(),
             bd,
             sz,
             IntraPaethEdges::new(lt, ab, tl),

@@ -99,7 +99,7 @@ fn check_classify_and_filter<T: ReconSample + Eq + core::fmt::Debug>(depth: BitD
 #[ignore = "isolated kernel timing"]
 fn kernel_timing_pc_wiener() {
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let backend = resolved.backend();
+    let backend = resolved.without_avx512();
     let base = Fixture {
         workload_id: "",
         descriptor: "",
@@ -207,7 +207,7 @@ fn kernel_timing_pc_wiener_rows() {
     const GUARD: u8 = 0xa5;
     const WORK: &str = "recon/pc-wiener-rows/8bit/32x4";
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let backend = resolved.backend();
+    let backend = resolved.without_avx512();
     let input = pattern_plane::<u8>(PAD, H + 2 * R, BitDepth::Eight, 3, 0x517c_c1b7_2722_0a95);
     let rows: [&[u8]; H + 2 * R] = core::array::from_fn(|idx| &input[idx * PAD..(idx + 1) * PAD]);
     let cells = [1, 2, 3, 4, 5, 6, 7, 1];

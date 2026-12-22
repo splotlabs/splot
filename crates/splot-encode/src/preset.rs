@@ -2176,8 +2176,8 @@ preset_table! {
     }
 }
 
-/// [`PRESETS`] with the screen-content tools on and SDP off, for a sequence
-/// whose first frame looks like screen content. `none_breakout` off: it
+/// [`PRESETS`] with the screen-content tools on and extended SDP off, for a
+/// sequence whose first frame looks like screen content. `none_breakout` off: it
 /// ends blocks before their IntraBC leaves on screen content. `leaf_reuse`
 /// off on screen content.
 pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
@@ -2199,11 +2199,9 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             lossless_fsc: 2,
             lossless_palette: true,
             lossless_intrabc: true,
-            sdp: false,
             sdp_chroma_search: 0,
             extended_sdp: 0,
             min_block_log2: Levels::all(if fast { 3 } else { 2 }),
-            max_block_log2: if i >= 3 { 6 } else { rows[i].max_block_log2 },
             none_breakout: Levels::all(0),
             breakout_area: Levels::all(255),
             leaf_reuse: Levels::all(0),
@@ -2234,9 +2232,6 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             } else {
                 Levels::all(255)
             },
-            reference_layers: if fast { 0 } else { u8::MAX },
-            tf_frames: Levels::all(0),
-            tpl_pyramid: 0,
             ssim_aq: 0,
             mds0_budgets: Levels::all(if fast { [1, 1, 1] } else { [255; 3] }),
             light_leaf: Levels::all(255),

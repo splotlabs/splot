@@ -9,44 +9,64 @@ use splot_core::annexb::AnnexBObuCursor;
 
 use super::*;
 
+/// The payload fingerprint of a sequence header and the temporal unit of its latest copy.
+#[derive(Debug)]
+pub(super) struct SequenceFingerprint {
+    pub(super) fingerprint: u64,
+    pub(super) tu: u64,
+}
+
+/// The embedded layers of one extended layer in the current CVS.
+#[derive(Debug, Default, Clone, Copy)]
+struct CvsMlayers {
+    seen: MLayerSet,
+    first_tu: Option<u64>,
+    reported: bool,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct DistinctMlayerTracker {
-    per_x: [Option<(MLayerSet, Option<u64>, bool)>; 32],
+    per_x: [Option<CvsMlayers>; 32],
     per_x_tu: [MLayerSet; 32],
     tu_x: XLayerSet,
 }
 
 impl DistinctMlayerTracker {
-    pub(super) fn reset_cvs(&mut self, x: XId, tu: u64) {
+    pub(super) fn reset_cvs(&mut self, x: ExtendedLayerId, tu: u64) {
         let i = usize::from(x.get());
         let seen = self.per_x_tu[i];
-        let rep = self.per_x[i].is_some_and(|s| s.2 && s.1 == Some(tu));
-        self.per_x[i] = (!seen.is_empty()).then_some((seen, Some(tu), rep));
+        let reported = self.per_x[i].is_some_and(|s| s.reported && s.first_tu == Some(tu));
+        self.per_x[i] = (!seen.is_empty()).then_some(CvsMlayers {
+            seen,
+            first_tu: Some(tu),
+            reported,
+        });
     }
     pub(super) fn advance_tu(&mut self) {
         for x in core::mem::take(&mut self.tu_x).iter() {
             self.per_x_tu[usize::from(x.get())] = MLayerSet::default();
         }
     }
-    pub(super) fn observe(&mut self, x: XId, m: MId, tu: u64) -> Option<(usize, u64)> {
+    pub(super) fn observe(
+        &mut self,
+        x: ExtendedLayerId,
+        m: EmbeddedLayerId,
+        tu: u64,
+    ) -> Option<(usize, u64)> {
         let i = usize::from(x.get());
         self.tu_x.insert(x);
         self.per_x_tu[i].insert(m);
         let st = self.per_x[i].get_or_insert_default();
-        if st.2 {
+        if st.reported {
             return None;
         }
-        let ftu = *st.1.get_or_insert(tu);
-        st.0.insert(m).then_some((st.0.len(), ftu))
+        let ftu = *st.first_tu.get_or_insert(tu);
+        st.seen.insert(m).then_some((st.seen.len(), ftu))
     }
-    pub(super) fn current(&self, x: XId) -> Option<(usize, u64)> {
+    pub(super) fn current(&self, x: ExtendedLayerId) -> Option<(usize, u64)> {
         let s = self.per_x[usize::from(x.get())].as_ref()?;
-        (!s.2 && !s.0.is_empty()).then_some((s.0.len(), s.1?))
+        (!s.reported && !s.seen.is_empty()).then_some((s.seen.len(), s.first_tu?))
     }
-}
-
-pub(super) fn ext_declares_seq(opt: &Opt) -> bool {
-    matches!(&opt.external_hls, ExternalHlsMode::Provided(s) if s.declares_any_sequence_header())
 }
 
 pub(super) fn annex_a_fp(g: &SequenceHeaderGeneral) -> u64 {
@@ -63,9 +83,9 @@ pub(super) fn annex_a_fp(g: &SequenceHeaderGeneral) -> u64 {
 }
 
 pub(super) fn check_ops_level_tier_value_space(
-    obu: &Env<'_>,
+    obu: &ObuEnvelope<'_>,
     ops: &OperatingPointSet,
-    rep: &mut Rep,
+    rep: &mut ValidationReport,
 ) {
     let (off, id) = (obu.offset, ops.ops_id);
     for p in &ops.payloads {
@@ -81,7 +101,11 @@ pub(super) fn check_ops_level_tier_value_space(
     }
 }
 
-pub(super) fn check_seq_value_space(g: &SequenceHeaderGeneral, off: Off, rep: &mut Rep) {
+pub(super) fn check_seq_value_space(
+    g: &SequenceHeaderGeneral,
+    off: ByteOffset,
+    rep: &mut ValidationReport,
+) {
     let (p, l) = (g.seq_profile_idc.get(), g.seq_level_idx.get());
     if g.seq_profile_idc.is_reserved() {
         emit_err!(rep, off, "annex-a/profile-reserved", "A.2"; "seq_profile_idc {p} is reserved (5..=30); it conforms to no AV2 profile defined in this version of the specification");
@@ -100,14 +124,14 @@ pub(super) enum IopState {
 #[derive(Debug, Default, Clone)]
 pub(super) struct IopFacts {
     pub(super) distinct_x: XLayerSet,
-    pub(super) msdo: Option<(u32, Off)>,
+    pub(super) msdo: Option<(u32, ByteOffset)>,
     pub(super) msdo_prof: Option<u8>,
     pub(super) local_lcr: bool,
     pub(super) has_clk: bool,
     pub(super) iop: Option<IopState>,
     pub(super) max_emb: u32,
     pub(super) act_global_cnt: Option<u32>,
-    pub(super) anchor: Option<Off>,
+    pub(super) anchor: Option<ByteOffset>,
     pub(super) cvs_start_tu: Option<u64>,
 }
 
@@ -137,7 +161,10 @@ macro_rules! alloc_chk {
 }
 
 impl ValidatorContext {
-    pub(super) fn active_general_for(&self, x: XId) -> Option<(SeqId, SequenceHeaderGeneral)> {
+    pub(super) fn active_general_for(
+        &self,
+        x: ExtendedLayerId,
+    ) -> Option<(SequenceHeaderId, SequenceHeaderGeneral)> {
         let general = self.active_sequence(x)?.general;
         Some((general.seq_header_id, general))
     }
@@ -153,22 +180,27 @@ impl ValidatorContext {
     }
     pub(super) fn agreement_activation_for(
         &self,
-        x: XId,
-    ) -> Option<(SeqId, SequenceHeaderGeneral)> {
+        x: ExtendedLayerId,
+    ) -> Option<(SequenceHeaderId, SequenceHeaderGeneral)> {
         let res = self.active_general_for(x)?;
         (self.confirmed_x.contains(x) || self.parser.sequences(x).count() == 1).then_some(res)
     }
     pub(super) fn confirmed_activation_for(
         &self,
-        x: XId,
-    ) -> Option<(SeqId, SequenceHeaderGeneral)> {
+        x: ExtendedLayerId,
+    ) -> Option<(SequenceHeaderId, SequenceHeaderGeneral)> {
         self.confirmed_x
             .contains(x)
             .then(|| self.active_general_for(x))
             .flatten()
     }
 
-    pub(super) fn on_seq_activation(&mut self, x: XId, off: Off, opt: &Opt, rep: &mut Rep) {
+    pub(super) fn on_seq_activation(
+        &mut self,
+        x: ExtendedLayerId,
+        off: ByteOffset,
+        rep: &mut ValidationReport,
+    ) {
         if let Some((sid, g)) = self.confirmed_activation_for(x)
             && let Some(soff) = self.parser.sequence(x, sid).and_then(|s| s.offset)
             && self.once.insert((
@@ -181,21 +213,18 @@ impl ValidatorContext {
         {
             check_seq_value_space(&g, soff, rep);
         }
-        self.check_activated_lcr(x, opt, rep);
-        if ext_declares_seq(opt) {
-            return;
-        }
+        self.check_activated_lcr(x, rep);
         if let Some((id, g)) = self.agreement_activation_for(x) {
             for r in self
                 .ops
                 .records_for(x)
                 .chain(self.ops.records_for(GLOBAL_XLAYER_ID))
             {
-                for e in r.3.iter().filter(|e| e.xlayer_id == x) {
+                for e in r.entries.iter().filter(|e| e.xlayer_id == x) {
                     Self::check_ops_entry(
                         &mut self.dep_once,
-                        r.2.unwrap_or(off),
-                        r.0,
+                        r.offset.unwrap_or(off),
+                        r.ops_id,
                         e,
                         id,
                         &g,
@@ -204,17 +233,16 @@ impl ValidatorContext {
                 }
             }
         }
-        self.check_substream_max(x, opt, rep);
-        self.note_iop_activation(x, off, opt);
+        self.check_substream_max(x, rep);
+        self.note_iop_activation(x, off);
     }
 
     pub(super) fn observe_sequence_header(
         &mut self,
-        obu: &Env<'_>,
+        obu: &ObuEnvelope<'_>,
         seq: &SequenceHeader,
         replaced: Option<&StoredSequenceHeader>,
-        opt: &Opt,
-        rep: &mut Rep,
+        rep: &mut ValidationReport,
     ) {
         let (ng, sid, x, off) = (
             seq.general,
@@ -224,13 +252,14 @@ impl ValidatorContext {
         );
         self.rap
             .note_resend(RapHlsKey::Seq(x, u32::from(sid.get())), x);
-        self.check_seq_lcr_ref(obu, ng.seq_lcr_id.get(), opt, rep);
+        self.check_seq_lcr_ref(obu, ng.seq_lcr_id.get(), rep);
         self.note_seq_lcr_rap_ref(obu, ng.seq_lcr_id.get());
-        let (fp, tu) = (payload_fingerprint(obu.payload), self.cvs.tu_index);
-        if let Some((sfp, stu)) = self.seq_fps.insert((x, sid), (fp, tu))
-            && sfp != fp
+        let (fingerprint, tu) = (payload_fingerprint(obu.payload), self.cvs.tu_index);
+        let copy = SequenceFingerprint { fingerprint, tu };
+        if let Some(prev) = self.seq_fps.insert((x, sid), copy)
+            && prev.fingerprint != fingerprint
         {
-            defer_err!(self.cvs, x, stu, rep, off, "hls/repeated-sequence-header-not-identical", "7.3.6"; "activated sequence header seq_header_id {} for obu_xlayer_id {} is repeated with different payload bytes", sid.get(), x.get());
+            defer_err!(self.cvs, x, prev.tu, rep, off, "hls/repeated-sequence-header-not-identical", "7.3.6"; "activated sequence header seq_header_id {} for obu_xlayer_id {} is repeated with different payload bytes", sid.get(), x.get());
         }
         self.snapshot_lcr_assoc(x, sid, ng.seq_lcr_id.get());
         if replaced.map(|s| &s.header.general).is_some_and(|o| {
@@ -239,19 +268,21 @@ impl ValidatorContext {
                 || o.seq_lcr_id != ng.seq_lcr_id
         }) {
             let changed = seq_tag(x, sid);
-            self.dep_once.retain(|key| key.0 != changed);
+            self.dep_once.retain(|check| check.sequence != changed);
         }
         if self.parser.active_sequence_id(x) == Some(sid) {
-            self.on_seq_activation(x, off, opt, rep);
-            self.check_monotonic_order(x, off, opt, rep);
-            if !ext_declares_seq(opt) {
-                self.retro_distinct_m(x, off.saturating_add(1), rep);
-            }
+            self.on_seq_activation(x, off, rep);
+            self.check_monotonic_order(x, off, rep);
+            self.retro_distinct_m(x, off.saturating_add(1), rep);
         }
     }
 
-    pub(super) fn validate_active_sequence_limits(&self, obu: &Env<'_>, opt: &Opt, rep: &mut Rep) {
-        if !requires_active_sequence(obu) || ext_declares_seq(opt) {
+    pub(super) fn validate_active_sequence_limits(
+        &self,
+        obu: &ObuEnvelope<'_>,
+        rep: &mut ValidationReport,
+    ) {
+        if !requires_active_sequence(obu) {
             return;
         }
         let (x, off) = (obu.header.extended_layer_id, obu.offset);
@@ -270,10 +301,13 @@ impl ValidatorContext {
         check_bit!(obu.header.embedded_layer_id > max_m => rep, off.saturating_add(1), BitOffset::from_bits(0), "sequence-state/mlayer-exceeds-max", "6.2.2"; "obu_mlayer_id {} exceeds active sequence max_mlayer_id {}", obu.header.embedded_layer_id.get(), max_m.get());
     }
 
-    pub(super) fn count_distinct_mlayer(&mut self, obu: &Env<'_>, opt: &Opt, rep: &mut Rep) {
+    pub(super) fn count_distinct_mlayer(
+        &mut self,
+        obu: &ObuEnvelope<'_>,
+        rep: &mut ValidationReport,
+    ) {
         let x = obu.header.extended_layer_id;
         if !x.is_global()
-            && !ext_declares_seq(opt)
             && let Some((cnt, ftu)) =
                 self.dist_m
                     .observe(x, obu.header.embedded_layer_id, self.cvs.tu_index)
@@ -281,12 +315,24 @@ impl ValidatorContext {
             self.emit_distinct_m(x, cnt, ftu, obu.offset.saturating_add(1), rep);
         }
     }
-    pub(super) fn retro_distinct_m(&mut self, x: XId, off: Off, rep: &mut Rep) {
+    pub(super) fn retro_distinct_m(
+        &mut self,
+        x: ExtendedLayerId,
+        off: ByteOffset,
+        rep: &mut ValidationReport,
+    ) {
         if let Some((cnt, ftu)) = self.dist_m.current(x) {
             self.emit_distinct_m(x, cnt, ftu, off, rep);
         }
     }
-    fn emit_distinct_m(&mut self, x: XId, cnt: usize, ftu: u64, off: Off, rep: &mut Rep) {
+    fn emit_distinct_m(
+        &mut self,
+        x: ExtendedLayerId,
+        cnt: usize,
+        ftu: u64,
+        off: ByteOffset,
+        rep: &mut ValidationReport,
+    ) {
         let (sid, g) = opt_or!(self.active_general_for(x));
         let max = usize::from(g.seq_max_mlayer_count.get());
         if cnt <= max {
@@ -306,13 +352,10 @@ impl ValidatorContext {
         self.cvs.defer_or_emit(x, ftu, d, rep);
         self.dist_m.per_x[usize::from(x.get())]
             .get_or_insert_default()
-            .2 = true;
+            .reported = true;
     }
 
-    pub(super) fn note_iop_activation(&mut self, x: XId, off: Off, opt: &Opt) {
-        if opt.has_external_hls() {
-            return;
-        }
+    pub(super) fn note_iop_activation(&mut self, x: ExtendedLayerId, off: ByteOffset) {
         let (sid, g) = opt_or!(self.confirmed_activation_for(x));
         let anchor = self
             .parser
@@ -322,9 +365,9 @@ impl ValidatorContext {
         let gcnt = self
             .lcr_assoc
             .get(&(x, sid))
-            .filter(|a| a.0)
-            .and_then(|a| a.3.as_ref())
-            .map(|r| (r.0.xlayer_map & 0x7FFF_FFFF).count_ones());
+            .filter(|a| a.is_global)
+            .and_then(|a| a.global.as_ref())
+            .map(|r| (r.info.xlayer_map & 0x7FFF_FFFF).count_ones());
         let p = &mut self.iop.pending;
         (p.max_emb, p.anchor) = (
             p.max_emb.max(u32::from(g.seq_max_mlayer_count.get())),
@@ -338,7 +381,7 @@ impl ValidatorContext {
         }
     }
 
-    pub(super) fn commit_iop_pending(&mut self, tu: u64, eos: bool, opt: &Opt, rep: &mut Rep) {
+    pub(super) fn commit_iop_pending(&mut self, tu: u64, eos: bool, rep: &mut ValidationReport) {
         let flush = self.iop.pending.has_clk
             && self
                 .iop
@@ -346,10 +389,7 @@ impl ValidatorContext {
                 .as_ref()
                 .and_then(|w| w.cvs_start_tu)
                 .is_some_and(|s| s != tu);
-        if flush
-            && let Some(w) = self.iop.window.take()
-            && !opt.has_external_hls()
-        {
+        if flush && let Some(w) = self.iop.window.take() {
             Self::eval_iop(&w, rep);
         }
         let p = core::mem::take(&mut self.iop.pending);
@@ -372,15 +412,12 @@ impl ValidatorContext {
         if p.has_clk {
             w.cvs_start_tu.get_or_insert(tu);
         }
-        if eos
-            && let Some(w) = self.iop.window.take()
-            && !opt.has_external_hls()
-        {
+        if eos && let Some(w) = self.iop.window.take() {
             Self::eval_iop(&w, rep);
         }
     }
 
-    fn eval_iop(w: &IopFacts, rep: &mut Rep) {
+    fn eval_iop(w: &IopFacts, rep: &mut ValidationReport) {
         use InteroperabilityPoint as I;
         let iop = opt_or!(w.msdo_prof.map_or_else(
             || match w.iop {
@@ -396,7 +433,7 @@ impl ValidatorContext {
             .unwrap_or_else(|| (w.distinct_x.len() as u32).max(1));
         let (emb, off, glcr) = (
             w.max_emb.max(1),
-            w.anchor.unwrap_or(Off::new(0)),
+            w.anchor.unwrap_or(ByteOffset::new(0)),
             w.act_global_cnt.is_some(),
         );
         let (e, m) = (ext > 1, emb > 1);
@@ -428,12 +465,12 @@ impl ValidatorContext {
 
     pub(super) fn observe_mfh(
         &mut self,
-        obu: &Env<'_>,
+        obu: &ObuEnvelope<'_>,
         mfh: &MultiFrameHeader,
         reference: Option<SequenceReference>,
         tail_ok: bool,
-        opt: &Opt,
-        rep: &mut Rep,
+        opt: &ValidationOptions,
+        rep: &mut ValidationReport,
     ) {
         if !mfh.seq_header_id_in_range() {
             return;
@@ -452,7 +489,7 @@ impl ValidatorContext {
         }
     }
 
-    pub(super) fn observe_atlas(&mut self, obu: &Env<'_>, aid: u8) {
+    pub(super) fn observe_atlas(&mut self, obu: &ObuEnvelope<'_>, aid: u8) {
         let x = obu.header.extended_layer_id;
         if !x.is_global() {
             if aid < 8 {
@@ -462,7 +499,7 @@ impl ValidatorContext {
         }
     }
 
-    pub(crate) fn with_options(opt: &Opt) -> Self {
+    pub(crate) fn with_options(opt: &ValidationOptions) -> Self {
         let mut ctx = Self {
             parser: external_parser(opt),
             ..Self::default()
@@ -473,7 +510,12 @@ impl ValidatorContext {
                     ops.xlayer_id,
                     ops.ops_id,
                     false,
-                    Some((ops.ops_id, ops.ops_cnt, None, ops_explicit_entries(ops))),
+                    Some(OpsRecord {
+                        ops_id: ops.ops_id,
+                        ops_cnt: ops.ops_cnt,
+                        offset: None,
+                        entries: ops_explicit_entries(ops),
+                    }),
                 );
             }
         }
@@ -491,7 +533,7 @@ pub(super) struct FrameAllocations {
 }
 
 impl FrameAllocations {
-    pub(super) fn complete_tu(&mut self, is_rap: bool, rep: &mut Rep) {
+    pub(super) fn complete_tu(&mut self, is_rap: bool, rep: &mut ValidationReport) {
         if is_rap {
             self.multistream = self.saw_msdo;
         }
@@ -510,8 +552,8 @@ impl FrameAllocations {
         &mut self,
         frame: Option<&FrameHeaderCore>,
         seq: &SequenceHeader,
-        obu: &Env<'_>,
-        rep: &mut Rep,
+        obu: &ObuEnvelope<'_>,
+        rep: &mut ValidationReport,
     ) {
         let (size, level) = (
             frame.and_then(|f| f.frame_size),
@@ -580,24 +622,24 @@ impl FrameAllocations {
 pub(super) struct LayerHls {
     pub(super) qm: QuantizerMatrixState,
     pub(super) fg_updated: u8,
-    pub(super) fg_avail: [Option<FgmSlot>; MAX_FILM_GRAIN],
+    pub(super) fg_avail: [Option<FilmGrainSlot>; MAX_FILM_GRAIN],
 }
 
 #[derive(Debug, Default)]
 pub(super) struct HlsAvailabilityStore {
     pub(super) layers: [Option<Box<LayerHls>>; GLOBAL_XLAYER_ID.get() as usize + 1],
     pub(super) glcr_maps: [Option<u32>; 8],
-    pub(super) llcr_parents: BTreeMap<(XId, u8), u8>,
-    pub(super) glcr_details: BTreeMap<(u8, XId), LcrDetails>,
-    pub(super) llcr_details: BTreeMap<(XId, u8), LcrDetails>,
+    pub(super) llcr_parents: BTreeMap<(ExtendedLayerId, u8), u8>,
+    pub(super) glcr_details: BTreeMap<(u8, ExtendedLayerId), LcrDetails>,
+    pub(super) llcr_details: BTreeMap<(ExtendedLayerId, u8), LcrDetails>,
     pub(super) local_atlases: [u8; 32],
 }
 
 impl HlsAvailabilityStore {
-    pub(super) fn layer(&self, x: XId) -> Option<&LayerHls> {
+    pub(super) fn layer(&self, x: ExtendedLayerId) -> Option<&LayerHls> {
         self.layers[usize::from(x.get())].as_deref()
     }
-    pub(super) fn layer_mut(&mut self, x: XId) -> &mut LayerHls {
+    pub(super) fn layer_mut(&mut self, x: ExtendedLayerId) -> &mut LayerHls {
         self.layers[usize::from(x.get())].get_or_insert_default()
     }
     pub(super) fn glcr_map(&self, id: u8) -> Option<u32> {
@@ -606,7 +648,7 @@ impl HlsAvailabilityStore {
 }
 
 /// A parser that has the sequence headers of the options.
-pub(super) fn external_parser(opt: &Opt) -> Parser {
+fn external_parser(opt: &ValidationOptions) -> Parser {
     let mut parser = Parser::new();
     if let ExternalHlsMode::Objects(objs) = &opt.external_hls {
         for (&(x, _), h) in &objs.sequences {
@@ -617,10 +659,12 @@ pub(super) fn external_parser(opt: &Opt) -> Parser {
 }
 
 /// Reports a reference to a sequence header that is not in-band or in the supplied objects.
-pub(super) fn report_unavailable_sequence(obu: &Env<'_>, id: u32, opt: &Opt, rep: &mut Rep) {
-    if matches!(&opt.external_hls, ExternalHlsMode::Provided(set) if set.has_sequence_header(id)) {
-        return;
-    }
+pub(super) fn report_unavailable_sequence(
+    obu: &ObuEnvelope<'_>,
+    id: u32,
+    opt: &ValidationOptions,
+    rep: &mut ValidationReport,
+) {
     let dis = matches!(opt.external_hls, ExternalHlsMode::Disabled);
     let note = if dis {
         " (external HLS is disabled)"
@@ -642,10 +686,10 @@ pub(crate) fn parse_external_hls(bytes: &[u8]) -> Result<ExternalHlsObjects, Ext
     }
     let (mut sequences, mut operating_points) = (BTreeMap::new(), BTreeMap::new());
     let (mut cursor, ctx) = (
-        AnnexBObuCursor::new(bytes, Off::new(0)),
+        AnnexBObuCursor::new(bytes, ByteOffset::new(0)),
         ValidatorContext::default(),
     );
-    let check_rep = |r: Rep| {
+    let check_rep = |r: ValidationReport| {
         r.diagnostics
             .into_iter()
             .find(|d| d.severity == crate::Severity::Error)
@@ -667,7 +711,7 @@ pub(crate) fn parse_external_hls(bytes: &[u8]) -> Result<ExternalHlsObjects, Ext
         ) {
             return unsup("Supply only sequence headers and operating point sets.");
         }
-        let (mut rep, payload) = (Rep::new(), obu.parse_payload(None));
+        let (mut rep, payload) = (ValidationReport::new(), obu.parse_payload(None));
         run_obu_checks(&obu, &payload, &mut rep);
         let ObuPayload { syntax, tail } = payload?;
         tail.unwrap_or(Ok(()))?;

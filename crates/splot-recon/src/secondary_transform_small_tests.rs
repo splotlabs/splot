@@ -9,7 +9,7 @@ use std::hint::black_box;
 #[ignore = "isolated kernel timing"]
 fn kernel_timing_small_ist() {
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let backend = resolved.backend();
+    let backend = resolved.without_avx512();
     let isa = backend.kind().as_str();
     let bound = 1 << 17;
     for (name, scale) in [("packed", 1), ("wide", 67)] {

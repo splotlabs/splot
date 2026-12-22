@@ -10,7 +10,7 @@ use splot_core::headers::frame::{FrameHeaderCore, FrameSize, FrameType};
 use splot_core::headers::sequence::SequenceHeader;
 use splot_recon::{
     BitDepth, CurrentFrameWorkspace, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneSize,
-    QuantizerDeltas, ReconSample,
+    ReconSample,
 };
 
 use super::*;
@@ -102,7 +102,7 @@ impl FrameDecodeGeometry {
             if core.frame_is_intra != Some(frame_is_intra) { return Err(DecodeHeaderStateError::IncompleteInterFrame.into()); }
             let frame_size = core.frame_size.ok_or(DecodeHeaderStateError::MissingFrameSize)?;
             if frame_size.width == 0 || frame_size.height == 0 { return Err(DecodeHeaderStateError::ZeroFrameSize.into()); }
-            let partition = sequence.partition.ok_or(DecodeHeaderStateError::IncompleteInterFrameTools)?;
+            let partition = sequence.partition;
             let mi = |samples: u32| usize::try_from(samples).ok()
                 .and_then(|s| s.checked_add(7)).and_then(|s| (s >> 3).checked_mul(2))
                 .ok_or(DecodeHeaderStateError::InvalidInterTileConstructionState);
@@ -161,7 +161,7 @@ inter_fns! {
         let initial_cdfs = if let Some(storage) = initial_cdf_storage {
             resolve_initial_frame_cdfs_reusing(core, sequence, reference, candidate, offset, storage)?
         } else {
-            resolve_initial_frame_cdfs(core, sequence, reference, Some(candidate), offset)?
+            resolve_initial_frame_cdfs(core, sequence, reference, candidate.ivf_frame_index(), offset)?
         };
         let frame_size = geometry.frame_size();
         let (frame_width, frame_height) = (frame_size.width, frame_size.height);
@@ -182,7 +182,7 @@ inter_fns! {
         let tile_size = tile_plan.work_units().iter().map(DecodeTileWorkUnit::tile_size).fold(0, u64::max);
         ensure_runtime_limits(options.limits(), frame_width, frame_height, tile_size, bit_depth, sequence.general.chroma_format_idc)?;
         let quantization = core.quantization_params.as_ref().ok_or(DecodeHeaderStateError::IncompleteInterFrame)?;
-        let quantizer_deltas = required_inter_quantizer_deltas(sequence, quantization)?;
+        let quantizer_deltas = effective_quantizer_deltas(sequence, quantization);
         let setup = FilterSinkSetup {
             luma_width: frame_width as usize, luma_height: frame_height as usize, bit_depth,
             gdf_reference: (!intra_header).then(|| {
@@ -190,8 +190,8 @@ inter_fns! {
                     core.display_order_hint().unwrap_or(0), ref_frame_idx.as_slice(), &reference.header_state,
                 )
             }),
-            cfl_ds_filter_index: sequence.intra.as_ref().map_or(0, |i| i.cfl_ds_filter_index),
-            disable_loopfilters_across_tiles: sequence.filter.is_some_and(|f| f.disable_loopfilters_across_tiles),
+            cfl_ds_filter_index: sequence.intra.cfl_ds_filter_index,
+            disable_loopfilters_across_tiles: sequence.filter.disable_loopfilters_across_tiles,
             deblock_quant_deltas: crate::pipeline::deblock_quant_deltas(sequence, core),
         };
         Ok(InterWalkPrologue {
@@ -199,18 +199,14 @@ inter_fns! {
             facts: InterBlockFacts {
                 geometry, frame_interpolation_filter: interpolation_filter,
                 num_total_refs: num_total_refs as usize, reference_select: block_reference_select,
-                num_same_ref_compound: sequence.inter.as_ref().map_or(0, |s| s.num_same_ref_compound)
+                num_same_ref_compound: sequence.inter.num_same_ref_compound
                     .min(u8::try_from(num_total_refs).unwrap_or(u8::MAX)),
                 luma_use_tcq: core.lossless_info.as_ref().is_some_and(|l| l.allow_tcq),
-                residual_use_ddt: !intra_header && sequence.transform_quant_entropy.as_ref().is_some_and(|t| t.enable_inter_ddt),
+                residual_use_ddt: !intra_header && sequence.transform_quant_entropy.enable_inter_ddt,
             },
             ref_frame_idx, quantizer_deltas,
         })
     };
-    pub(super) fn required_inter_quantizer_deltas(
-        sequence: &SequenceHeader, quantization: &splot_core::headers::frame::QuantizationParams,
-    ) -> Result<QuantizerDeltas> =>
-        effective_quantizer_deltas(sequence, quantization).ok_or_else(|| DecodeHeaderStateError::MissingSequenceTransformQuantEntropy.into());
     /// Whether one frame's walk can run as an entropy pass now and a deferred reconstruction later.
     #[must_use]
     pub fn splittable_inter_frame(obu_type: ObuType, core: &FrameHeaderCore) -> bool => {
@@ -227,10 +223,10 @@ inter_fns! {
     };
     fn scheduled_recon_band[T: ReconSample](
         intrabc: Option<splot_core::headers::frame::IntrabcParams>, info: DecodedFrameInfo,
-        kernels: splot_recon::KernelSelection, spare: &mut Option<CurrentFrameWorkspace<T>>,
+        spare: &mut Option<CurrentFrameWorkspace<T>>,
     ) -> Result<Option<CurrentFrameWorkspace<T>>> => {
         if !block::global_intrabc_enabled(intrabc) { return Ok(None); }
-        Ok(Some(CurrentFrameWorkspace::new_band(info, kernels, info.storage_luma_size().height(), spare.take())?))
+        Ok(Some(CurrentFrameWorkspace::new_band(info, info.storage_luma_size().height(), spare.take())?))
     };
 }
 
@@ -307,7 +303,7 @@ impl<T: ReconSample> InterFrameStart<'_, T> {
         pub(crate) fn run(self, unit: UnitBytes, reusable: &mut block::ScheduledTileWorkspace<T>) -> Result<(InterWalkEarly<T>, PendingInterWalk)> => {
             let Self { records, candidate, core, sequence, options, reference, bit_depth, geometry, motion, parse_progress, quantizer, products } = self;
             let (meta, pending) = start_inter_frame_walk(records, candidate, Arc::clone(&core), Arc::clone(&sequence), options, &reference, bit_depth, geometry, motion.clone(), Arc::clone(&parse_progress), quantizer, products, unit, &mut reusable.payload, &mut reusable.initial_cdfs)?;
-            let workspace = match scheduled_recon_band(core.intrabc, geometry.info(), parse_progress.kernels(), &mut reusable.recon_band) {
+            let workspace = match scheduled_recon_band(core.intrabc, geometry.info(), &mut reusable.recon_band) {
                 Ok(ws) => ws,
                 Err(e) => { let PendingInterWalk { mut work_units, mut payload_scratch, .. } = pending; crate::bitstream::tile_payload::retire_work_units(&mut work_units, &mut payload_scratch); reusable.payload = payload_scratch; return Err(e); }
             };
@@ -331,7 +327,7 @@ impl PendingInterWalk {
         };
         pub(crate) fn finish(mut self) -> Result<DeferredInterWalk> => {
             let _quantizer_scopes = self.quantizer.install_frame();
-            let disable_across = self.sequence.filter.as_ref().is_some_and(|f| f.disable_loopfilters_across_tiles);
+            let disable_across = self.sequence.filter.disable_loopfilters_across_tiles;
             let parse = self.parser.finish(&mut self.work_units, self.records, Arc::clone(&self.core), disable_across, self.previous_segment_ids.as_ref(), &self.parse_progress, self.products)?;
             crate::bitstream::tile_payload::retire_work_units(&mut self.work_units, &mut self.payload_scratch);
             Ok(DeferredInterWalk { parse, parse_progress: self.parse_progress, payload_scratch: self.payload_scratch })
@@ -408,7 +404,7 @@ impl TileParseJobs {
                     if rest_inner.completed < self.count { return Ok(TileParseOutcome::TileDone); }
                     let TileWalkRest { parser, mut work_units, records, products, mut payload_scratch, .. } = rest.take().ok_or_else(invalid)?;
                     drop(rest);
-                    let disable_across = self.sequence.filter.as_ref().is_some_and(|f| f.disable_loopfilters_across_tiles);
+                    let disable_across = self.sequence.filter.disable_loopfilters_across_tiles;
                     let parse = parser
                         .finish(&mut work_units, records, Arc::clone(&self.core), disable_across, self.previous_segment_ids.as_ref(), &self.parse_progress, products)
                         .inspect_err(|_| self.parse_progress.jobs.lock().clear())?;
@@ -460,7 +456,7 @@ impl<T: ReconSample> InterWalkEarly<T> {
 mod tests {
     use super::*;
     use splot_core::headers::frame::IntrabcParams;
-    use splot_recon::{KernelSelection, PlaneRect};
+    use splot_recon::PlaneRect;
 
     #[test]
     fn non_global_intrabc_scheduled_inter_skips_band_workspace_allocation() {
@@ -482,32 +478,27 @@ mod tests {
             max_bvp_drl_bits_minus_1: None,
         };
         assert!(
-            scheduled_recon_band(None, info, KernelSelection::default(), &mut spare)
+            scheduled_recon_band(None, info, &mut spare)
                 .expect("none intrabc")
                 .is_none()
         );
         assert!(
-            scheduled_recon_band(
-                Some(local_only),
-                info,
-                KernelSelection::default(),
-                &mut spare
-            )
-            .expect("local intrabc")
-            .is_none()
+            scheduled_recon_band(Some(local_only), info, &mut spare)
+                .expect("local intrabc")
+                .is_none()
         );
 
         let global = IntrabcParams {
             allow_global_intrabc: Some(true),
             ..local_only
         };
-        let band = scheduled_recon_band(Some(global), info, KernelSelection::default(), &mut spare)
+        let band = scheduled_recon_band(Some(global), info, &mut spare)
             .expect("global intrabc")
             .expect("global intrabc allocates full band");
         assert_eq!(band.info(), info);
         spare = Some(band);
         assert!(
-            scheduled_recon_band(None, info, KernelSelection::default(), &mut spare)
+            scheduled_recon_band(None, info, &mut spare)
                 .expect("borrowed rows")
                 .is_none()
         );

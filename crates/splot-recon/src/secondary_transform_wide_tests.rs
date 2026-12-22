@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::wide_kernels::WideKernels;
-use crate::wide_kernels::test_support::native_avx512;
+use crate::wide_kernels::test_support::avx512_backend;
 use std::hint::black_box;
 
 /// The first `count` of 32 coefficients set from `seed`, inside `i16` or, for
@@ -47,7 +47,7 @@ fn narrow_sums<S: Simd>(
 /// bit depths, and block strides.
 #[test]
 fn wide_secondary_sums_match_the_8_lane_sums() {
-    let Some(v4) = native_avx512() else {
+    let Some((be, v4)) = avx512_backend().and_then(|be| Some((be, be.avx512_v4()?))) else {
         return;
     };
     let sums = WideKernels::of(v4).ist_8x8_sums;
@@ -64,8 +64,6 @@ fn wide_secondary_sums_match_the_8_lane_sums() {
             }
         }
     }
-    let resolved = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Avx512).unwrap();
-    let (be, ks) = (resolved.backend(), KernelSelection::of(resolved));
     for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
         let wide_input = bit_depth == BitDepth::Ten;
         for transpose in [false, true] {
@@ -89,7 +87,7 @@ fn wide_secondary_sums_match_the_8_lane_sums() {
                         );
                         let mut got = vec![0i32; w * 8];
                         let mut exp = vec![0i32; w * 8];
-                        transform_into_with(be, ks, &c, &params, w, &mut got, 0);
+                        transform_into_with(be, &c, &params, w, &mut got, 0);
                         reference::inverse(&params, &c, &mut exp);
                         assert_eq!(
                             got, exp,
@@ -118,7 +116,7 @@ fn wide_secondary_sums_match_the_8_lane_sums() {
                         );
                         let mut got = vec![0i32; w * h];
                         let mut exp = vec![0i32; w * h];
-                        transform_into_with(be, ks, &c, &params, w, &mut got, 0);
+                        transform_into_with(be, &c, &params, w, &mut got, 0);
                         reference::inverse(&params, &c[..IST_4X4_HEIGHT], &mut exp);
                         assert_eq!(
                             got, exp,
@@ -186,11 +184,9 @@ impl crate::wide_kernels::catalog::RegisteredFixture for crate::wide_kernels::Is
 #[test]
 #[ignore = "isolated kernel timing"]
 fn kernel_timing_wide_ist_full() {
-    let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let (be, ks) = (resolved.backend(), KernelSelection::of(resolved));
-    let wide_enabled = ks != KernelSelection::default();
+    let (policy, be) = crate::kernel_backend::policy_and_backend();
     let row = crate::wide_kernels::catalog::Row {
-        selection: (policy, resolved),
+        selection: (policy, be),
         field: "ist_full",
     };
     for (name, w, h, n, kernel, transpose, bd) in [
@@ -228,11 +224,11 @@ fn kernel_timing_wide_ist_full() {
             vec![0i32; w * h],
             |out| {
                 let (c, p) = args();
-                transform_into_with(be, KernelSelection::default(), c, p, w, out, 0);
+                transform_into_with(row.backend(), c, p, w, out, 0);
             },
-            wide_enabled.then_some(|out: &mut Vec<i32>| {
+            be.avx512_v4().is_some().then_some(|out: &mut Vec<i32>| {
                 let (c, p) = args();
-                transform_into_with(be, ks, c, p, w, out, 0);
+                transform_into_with(be, c, p, w, out, 0);
             }),
             |out, ()| assert_eq!(out, &expected, "{name}"),
         );

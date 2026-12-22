@@ -94,11 +94,11 @@ impl TipFramePlan {
             let references = temporal.tip_references().ok_or(DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
             let (past_offset, future_offset) = (references.past_offset, references.future_offset);
             let (inter, mode, weight, opfl_refine_type) = tip_prediction_controls(core.inter.as_ref())?;
-            let tools = sequence.inter.as_ref();
-            let blend = mc::CompoundBlend::average_with_implicit_mask(tools.is_some_and(|t| t.enable_imp_msk_bld)).average_with_cwp_weight(weight);
-            let (two_references, enable_tip_refinemv, output) = (tip_uses_two_references(weight), tools.is_some_and(|t| t.enable_tip_refinemv), mode == TipFrameMode::AsOutput);
+            let tools = &sequence.inter;
+            let blend = mc::CompoundBlend::average_with_implicit_mask(tools.enable_imp_msk_bld).average_with_cwp_weight(weight);
+            let (two_references, enable_tip_refinemv, output) = (tip_uses_two_references(weight), tools.enable_tip_refinemv, mode == TipFrameMode::AsOutput);
             let unscaled = tip_references_unscaled(core.frame_type, core.frame_size, ref_frame_idx, &reference.header_state, [references.past_ref, references.future_ref]);
-            let use_refinemv = tools.is_some_and(|t| tip_uses_refinemv(output, t.enable_refinemv, t.enable_tip_refinemv, weight));
+            let use_refinemv = tip_uses_refinemv(output, tools.enable_refinemv, tools.enable_tip_refinemv, weight);
             let search_refinemv = use_refinemv && unscaled && tip_refinemv_offsets_allowed(past_offset, future_offset);
             let interpolation_filter = if output { output_interpolation_filter(inter)? } else { ReconInterpolationFilter::EightTapSharp };
             let optflow_allowed = opfl_refine_type != 0 && enable_tip_refinemv
@@ -166,13 +166,12 @@ impl<T: ReconSample> TipOutputStages<T> {
             let (width, height) = (info.storage_luma_size().width(), info.storage_luma_size().height());
             let ((mi_rows, mi_cols), sb_h4, projection_step) = (geometry.mi_dimensions(), geometry.sb_h4(), tmvp_projection_step(core));
             let current_order_hint = core.display_order_hint().ok_or(DecodeHeaderStateError::MissingDisplayOrderHint)?;
-            if sequence.partition.is_none() { return Err(DecodeHeaderStateError::IncompleteInterFrameTools.into()); }
             let config = TemporalProjectionConfig {
                 frame_size: (info.coded_luma_size().width(), info.coded_luma_size().height()),
                 step: projection_step, unit_size8: tmvp_unit_size8(projection_step, sb_h4),
-                enable_tip: sequence.inter.as_ref().is_some_and(|t| t.enable_tip),
+                enable_tip: sequence.inter.enable_tip,
                 enable_trajectory: false, // only § 7.12.2 reads TrajMv/TrajValid, and a TIP_FRAME_AS_OUTPUT frame parses no blocks
-                reduced: sequence.inter.as_ref().is_some_and(|t| t.reduced_ref_frame_mvs_mode), bru_ref: None,
+                reduced: sequence.inter.reduced_ref_frame_mvs_mode, bru_ref: None,
             };
             let hints = super::super::find_mv_stack::reference_order_hints(ref_frame_idx, &reference.header_state);
             let tip_pair = super::super::find_mv_stack::tip_reference_pair_from_hints(current_order_hint, &hints);
@@ -272,18 +271,13 @@ impl<T: ReconSample> TipOutputStages<T> {
             let slot = self.output.bands.get(index).filter(|_| index < self.band_count()).ok_or(DecodeHeaderStateError::InvalidInterTipPredictionState)?;
             let rect = slot.rect;
             let mut band = slot.work.lock();
-            let mut lease = self.progress.direct_stripe(index).ok_or(DecodeHeaderStateError::InvalidInterTipPredictionState)?;
-            let mut target = lease.take_target().ok_or(DecodeHeaderStateError::InvalidInterTipPredictionState)?;
-            let mut planes = { use splot_recon::PlaneId::{U, V, Y}; [Y, U, V].map(|p| target.take(p)) };
-            let [y, u, v] = planes.each_mut().map(|p| p.as_mut().map(|p| { let s = p.stride(); (p.samples_mut(), s) }));
-            let mut surface = splot_recon::CurrentFrameRect::from_bands(self.info, self.progress.kernels(), rect, [y, u, v])?;
-            let mut sink = CurrentFrameSurface::Rect(&mut surface);
-            self.predict_band(backend, &mut band, rect, &mut sink, sequence, core, reference)?;
+            let lease = self.progress.direct_stripe(index).ok_or(DecodeHeaderStateError::InvalidInterTipPredictionState)?;
+            lease.with_band(|rows| self.predict_band(backend, &mut band, rect, &mut CurrentFrameSurface::Frame(rows), sequence, core, reference))?;
             self.fold(index, &band.records)
         };
         fn predict_band(
             &self, backend: splot_core::simd::SimdBackend, band: &mut TipOutputBand, rect: splot_recon::PlaneRect,
-            sink: &mut CurrentFrameSurface<'_, '_, T>, sequence: &SequenceHeader, core: &FrameHeaderCore, reference: &InterReferenceState<T>,
+            sink: &mut CurrentFrameSurface<'_, T>, sequence: &SequenceHeader, core: &FrameHeaderCore, reference: &InterReferenceState<T>,
         ) -> Result<()> => {
             let inter = core.inter.as_ref().ok_or(DecodeHeaderStateError::MissingInterControlRegion)?;
             band.records.clear();
@@ -400,11 +394,11 @@ inter_fns! {
         }
         Ok(())
     };
-    pub fn predict_block_u16(backend: splot_core::simd::SimdBackend, scratch: &mut TipReconstructScratch, sink: &mut CurrentFrameSurface<'_, '_, u16>, records: &mut Vec<TemporalMotionBlock>, predict: bool, placed: &PlacedInterBlock, frame: &TipFramePlan, temporal: &TemporalMvContext, references: [ReferenceSamples<'_, u16>; 2]) -> Result<()> => mc::with_mc_scratch(|mc| predict_block(backend, scratch, sink, Some(records), predict, (placed.geom(), placed.block.mv), frame, temporal, references, ByteOffset::new(0), mc));
+    pub fn predict_block_u16(backend: splot_core::simd::SimdBackend, scratch: &mut TipReconstructScratch, sink: &mut CurrentFrameSurface<'_, u16>, records: &mut Vec<TemporalMotionBlock>, predict: bool, placed: &PlacedInterBlock, frame: &TipFramePlan, temporal: &TemporalMvContext, references: [ReferenceSamples<'_, u16>; 2]) -> Result<()> => mc::with_mc_scratch(|mc| predict_block(backend, scratch, sink, Some(records), predict, (placed.geom(), placed.block.mv), frame, temporal, references, ByteOffset::new(0), mc));
     /// Derives one § 7.13.3.2 TIP block's units and, with `records`, every unit's § 7.22 temporal record; with `predict`, it also predicts the block into `sink`.
     pub(super) fn predict_block[T: ReconSample](
         backend: splot_core::simd::SimdBackend, scratch: &mut TipReconstructScratch,
-        sink: &mut CurrentFrameSurface<'_, '_, T>, mut records: Option<&mut Vec<TemporalMotionBlock>>,
+        sink: &mut CurrentFrameSurface<'_, T>, mut records: Option<&mut Vec<TemporalMotionBlock>>,
         predict: bool, (geom, mv): (PlacedInterGeometry, MotionVector), frame: &TipFramePlan, temporal: &TemporalMvContext,
         references: [ReferenceSamples<'_, T>; 2], tile_offset: ByteOffset, mc: &mut mc::McScratch,
     ) -> Result<()> => {
@@ -456,7 +450,7 @@ inter_fns! {
         let mut lease = crate::support::decode_buffers::DecodeBuffers::lend_temporal(decode_scratch.buffers.as_deref());
         let spares = (core::mem::take(&mut decode_scratch.tip_output), core::mem::replace(&mut lease.temporal, TemporalMvContext::empty()));
         let progress = Arc::new(crate::pipeline::frame_progress::FrameProgress::from_workspace(
-            CurrentFrameWorkspace::<T>::new_recycled_for_frame(geometry.info(), decode_scratch.kernels(), &mut recycled, core.refresh_frame_flags != Some(0))?,
+            CurrentFrameWorkspace::<T>::new_recycled_for_frame(geometry.info(), &mut recycled, core.refresh_frame_flags != Some(0))?,
             decode_scratch.buffers.as_ref(),
         )?);
         let stages = TipOutputStages::init(backend, Some(spares), Arc::clone(&progress), sequence, core, reference, geometry, offset, None)?;
@@ -481,14 +475,13 @@ inter_fns! {
         let bit_depth = workspace.info().bit_depth();
         if inter.apply_deblocking_filter_tip == Some(true) {
             let quant = core.quantization_params.ok_or(DecodeHeaderStateError::IncompleteTipOutput)?;
-            if sequence.transform_quant_entropy.is_none() { return Err(DecodeHeaderStateError::MissingSequenceTransformQuantEntropy.into()); }
             let interp = output_interpolation_filter(inter)?;
-            let enable_tip_refinemv = sequence.inter.as_ref().is_some_and(|t| t.enable_tip_refinemv);
+            let enable_tip_refinemv = sequence.inter.enable_tip_refinemv;
             crate::filters::deblock::deblock_tip_frame(
                 backend, workspace, output_prediction_unit_size(enable_tip_refinemv, interp),
                 quant, sequence.base_uv_ac_delta_q(),
                 core.tile_info.as_ref().map(|t| (t.mi_col_starts.as_ref(), t.mi_row_starts.as_ref())),
-                sequence.filter.is_some_and(|f| f.disable_loopfilters_across_tiles), bit_depth,
+                sequence.filter.disable_loopfilters_across_tiles, bit_depth,
             ).map_err(|_| DecodeHeaderStateError::IncompleteTipOutput)?;
         }
         Ok(())

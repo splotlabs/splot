@@ -116,7 +116,6 @@ fn lcr_rep_info_unconfirmed_activation_is_silent_then_fires_on_frame() {
 
 #[test]
 fn lcr_rep_info_redefinition_rechecks_affected_layer() {
-    use crate::options::{ExternalHlsMode, ExternalHlsSet, ValidationOptions};
     let s = seq_header_rep_obu(0, REP_16X8);
     chk!(cnt REP_RULE, 1; td(), local_lcr_obu_with_rep_info(0, 5, 16, 8, None, None), &s, local_lcr_obu_with_rep_info(0, 5, 1920, 8, None, None), &s, frame_obu_direct_seq_ref(CLK_HEADER, 0));
     let r = validate(&obus![
@@ -148,16 +147,6 @@ fn lcr_rep_info_redefinition_rechecks_affected_layer() {
         frame_obu_direct_seq_ref(CLK_HEADER, 0)
     ];
     check_err(&bad, REP_RULE);
-    for opts in [
-        ext_hls_empty(),
-        ValidationOptions {
-            external_hls: ExternalHlsMode::Provided(
-                ExternalHlsSet::new().with_operating_point_set(0, 3),
-            ),
-        },
-    ] {
-        assert_no_err(&validate_opts(&bad, &opts), REP_RULE);
-    }
     let ops_base = obus![
         td(),
         annex_b_obu(0x04, &sequence_header_payload(1, 1)),

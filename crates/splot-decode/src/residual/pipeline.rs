@@ -19,7 +19,7 @@ mod reconstruct_dispatch;
 use crate::bitstream::tile_payload::{
     GeneralIntraResidualError, LumaTransformTypeContext, PositionedLumaCoeffBlock,
 };
-pub use plan::{MAX_RESIDUAL_PLANES, ResidualPlanInput};
+pub use plan::ResidualPlanInput;
 pub(crate) use plane_execution::{
     LeafResidualFacts, ResidualParseError, ResidualPlaneArena, tx_size_log2,
 };
@@ -78,8 +78,6 @@ pub_enums! {
     pub enum ResidualPlanError {
         #[error("residual plan geometry is inconsistent with the AV2 block-size domain")]
         InvalidGeometry,
-        #[error("failed to allocate general-intra residual plan storage for the {plane:?} plane")]
-        Allocation { plane: PlaneId },
     }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum ResidualReconstructionPlan {

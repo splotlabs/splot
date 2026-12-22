@@ -33,13 +33,13 @@ proptest! {
         let mut seq = base_seq();
         seq.general.seq_tier = if tier_high { Tier::High } else { Tier::Main };
         seq.general.seq_level_idx = LevelIdx::from_bits(level);
-        let p = seq.partition.as_mut().unwrap();
+        let p = &mut seq.partition;
         p.use_128x128_superblock = sb == 1;
         p.use_256x256_superblock = sb == 2;
-        let tq = seq.transform_quant_entropy.as_mut().unwrap();
+        let tq = &mut seq.transform_quant_entropy;
         tq.enable_avg_cdf = enable_avg_cdf;
         tq.avg_cdf_type = avg_cdf_type;
-        seq.tile = Some(SequenceTileConfig {
+        seq.tile = SequenceTileConfig {
             seq_tile_info_present_flag: present,
             allow_tile_info_change: Some(allow_change),
             params: has_params.then_some(TileParams {
@@ -52,7 +52,7 @@ proptest! {
             }),
             seq_sb_col_starts: std::sync::Arc::from(seq_sb_col_starts),
             seq_sb_row_starts: std::sync::Arc::from(seq_sb_row_starts),
-        });
+        };
         let frame = FrameSize::new(frame_width, frame_height);
         let mut reader = BitReader::new(&data, ByteOffset::new(0));
         if let Ok(info) = parse_tile_info(&mut reader, &seq, frame, true, is_bridge, tip_frame_as_output) {

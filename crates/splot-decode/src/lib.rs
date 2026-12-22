@@ -3,7 +3,7 @@
 
 //! `splot-decode` - the AV2 decode driver.
 //!
-//! This crate coordinates parsed AV2 bitstream facts from `splot-core` with reconstruction and output state from `splot-recon`. It owns the structured `decode/unsupported-feature` diagnostic API, local resource-limit policy types, and a bounded raw byte stream planner. It also exposes a [`DecodeContext`]/[`DecodeRuntimeConfig`] pair that owns the decode threads. The stream planners consume either bounded raw bytes or already parsed `splot-core` stream facts; the runtime decodes planned streams to frame reports, raw samples or Y4M output, or discards decoded output. [`encoder_syntax`] exposes shared coding-block value types for block evidence and encoder decision traces. Enable the `block-evidence` Cargo feature to capture bounded block records.
+//! This crate coordinates parsed AV2 bitstream facts from `splot-core` with reconstruction and output state from `splot-recon`. It owns the structured `decode/unsupported-feature` diagnostic API, and local resource-limit policy types. It also exposes a [`DecodeContext`]/[`DecodeRuntimeConfig`] pair that owns the decode threads. The runtime reads raw bytes under these limits and decodes them to frame reports, raw samples or Y4M output, or discards decoded output. [`encoder_syntax`] exposes shared coding-block value types for block evidence and encoder decision traces. Enable the `block-evidence` Cargo feature to capture bounded block records.
 //!
 //! Feature tracking: `INFRA-DECODER-CRATE-SCAFFOLDING`, `DECODE-UNSUPPORTED-DIAGNOSTIC-API`, `DECODE-LIMITS-RUNTIME-API`, `DECODE-STREAM-STATE-PLANNER`, `DECODE-BYTE-STREAM-PLANNER`, `DECODE-MINIMAL-TIER-RUNTIME-SUCCESS`, `DECODE-GENERAL-INTRA-FRAME-FRONTIER`, `DECODE-MINIMAL-RAW-RUNTIME-OUTPUT`, `DECODE-Y4M-RUNTIME-OUTPUT`.
 //!
@@ -116,11 +116,11 @@ pub use splot_recon::Y4mFrameRate;
 pub use splot_recon::{
     BitDepth, PLANE_ALIGNMENT, PixelFormat, PlaneId, PlaneRect, PlaneRef, ReconSample,
 };
+pub(crate) use stream_plan::DecodePlannedObu;
 pub use stream_plan::{
-    DecodeIvfFrameContext, DecodeLayerSelection, DecodeObuSourceKind, DecodePlannedObu,
-    DecodePlannedObuRole, DecodeSourceIssue, DecodeSourceIssueKind, DecodeStreamPlan,
-    DecodeUnsupportedReason, DecodeUnsupportedStructure, EmbeddedLayerSelection,
-    ExtendedLayerSelection, OperatingPointSelection, OperatingPointTracker, TemporalLayerSelection,
+    DecodeSourceIssue, DecodeSourceIssueKind, DecodeUnsupportedReason, DecodeUnsupportedStructure,
+    EmbeddedLayerSelection, ExtendedLayerSelection, OperatingPointSelection, OperatingPointTracker,
+    TemporalLayerSelection,
 };
 
 mod limits;

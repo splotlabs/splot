@@ -9,10 +9,10 @@ use splot_fuzz::recon::{bit_depth, pixel_format, sample, samples};
 use splot_recon::*;
 
 fuzz_target!(|data: &[u8]| {
-    let Ok(resolved) = resolve_backend(SimdPolicy::Auto) else {
+    let Ok(backend) = resolve_backend(SimdPolicy::Auto) else {
         return;
     };
-    let (backend, mut input) = (resolved.backend(), FuzzInput::new(data));
+    let mut input = FuzzInput::new(data);
     let sel = input.byte();
     let bd = bit_depth(sel);
     if bd == BitDepth::Eight && sel & 2 == 0 {
@@ -87,15 +87,16 @@ fn run_case<T: ReconSample>(be: SimdBackend, input: &mut FuzzInput<'_>, bd: BitD
         match op {
             0 => {
                 let _ = predict_intra_dc_rect_value(bd, sz, dc);
-                let _ = predict_intra_dc_rect_into(bd, sz, dc, &mut out, s);
-                let _ = predict_intra_dc_subsampled_rect_value(bd, sz, dc);
-                let _ = predict_intra_dc_subsampled_rect_into(bd, sz, dc, &mut out, s);
+                let sum = |edge: Option<&[T]>| {
+                    edge.map(|e| e.iter().map(|v| u32::from(v.to_u16())).sum::<u32>())
+                };
+                let (left, above) = (sum(dc.left_samples()), sum(dc.above_samples()));
+                let _ = predict_intra_dc_value_from_edge_sums::<T>(bd, sz, left, above);
             }
             1 => {
                 if let Some(tl) = sample::<T>(input, bd) {
                     let _ = predict_intra_paeth_rect_into_with(
                         be,
-                        KernelSelection::default(),
                         bd,
                         sz,
                         IntraPaethEdges::new(ls, as_, tl),
@@ -175,15 +176,12 @@ fn predict_ws_dc<T: ReconSample>(
         IntraDcEdges::new(edges.left_samples(), edges.above_samples()),
         sz.width(),
     );
-    let _ = predict_intra_dc_rect_value(bd, sz, dc);
-    for res in [
-        predict_intra_dc_rect_into(bd, sz, dc, &mut out, w),
-        predict_intra_dc_subsampled_rect_into(bd, sz, dc, &mut out, w),
-        predict_intra_ibp_dc_rect_into_with(be, bd, sz, dc, &mut out, w),
-    ] {
-        if res.is_ok() {
-            let _ = ws.write_rect_block_with(be, p, x, y, sz, &out);
-        }
+    if let Ok(value) = predict_intra_dc_rect_value(bd, sz, dc) {
+        out.fill(value);
+        let _ = ws.write_rect_block_with(be, p, x, y, sz, &out);
+    }
+    if predict_intra_ibp_dc_rect_into_with(be, bd, sz, dc, &mut out, w).is_ok() {
+        let _ = ws.write_rect_block_with(be, p, x, y, sz, &out);
     }
 }
 

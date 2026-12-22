@@ -324,7 +324,7 @@ fn ccso_classes_match_the_decoder_output(tiled: bool) {
         .unwrap();
     let coded = coded.pop().unwrap();
     let (seq, _) = headers(&coded.temporal_unit);
-    assert_eq!(seq.filter.unwrap().disable_loopfilters_across_tiles, tiled);
+    assert_eq!(seq.filter.disable_loopfilters_across_tiles, tiled);
     let view = seq.clone();
     let (_, recon, start, ..) = coded.reference.unwrap();
     let cases = [

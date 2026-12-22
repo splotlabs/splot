@@ -129,19 +129,6 @@ fn annex_a_profiles_batch_1() {
             .any(|d| d.rule_id.starts_with("annex-a/"))
     );
     chk!(sec "annex-a/level-reserved", "A.4"; staged, &clk0);
-    assert_err_sec(
-        &validate_opts(&obus![td(), &l25, &clk0], &ext_hls_seq(5)),
-        "annex-a/level-reserved",
-        "A.4",
-    );
-    assert!(
-        !validate_opts(
-            &obus![td(), frame_obu_direct_seq_ref(CLK_HEADER, 5)],
-            &ext_hls_seq(5)
-        )
-        .errors()
-        .any(|d| d.rule_id.starts_with("annex-a/"))
-    );
     let bp = annex_a_seq_payload(AnnexASeq::base());
     let r = validate(&obus![
         td(),

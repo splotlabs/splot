@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
+use crate::pipeline::frame_progress::FrameProgress;
 use crate::prediction::inter::mv_scaling::derive_plane_scaling;
 use crate::prediction::inter::reference::ReferencePlanes;
 use BitDepth as BD;
@@ -39,7 +40,7 @@ helpers! {
     fn comp0<T: ReconSample>(rs: [&DecodedFrame<T>; 2], b: McBlockRect, bl: CompoundBlend) -> CompoundMcBlock<'_, T> {
         comp(rs, b, [Z; 2], IF::EightTap, bl)
     }
-    fn dispatch<T: ReconSample>(sink: &mut CurrentFrameSurface<'_, '_, T>, p: &CompoundMcBlock<'_, T>, single: bool) {
+    fn dispatch<T: ReconSample>(sink: &mut CurrentFrameSurface<'_, T>, p: &CompoundMcBlock<'_, T>, single: bool) {
         let (reference, mv, offset) = (p.references[0], p.mvs[0], ByteOffset::new(0));
         let mut mc = McScratch::default();
         crate::test_support::with_auto_backend!(b => match p.warp_params[0] {
@@ -73,7 +74,7 @@ helpers! {
         let c = vec![128; w.div_ceil(2) * h.div_ceil(2)];
         [frame_for(BD::Eight, PF::Yuv420, w, h, y0, c.clone(), c.clone()), frame_for(BD::Eight, PF::Yuv420, w, h, y1, c.clone(), c)]
     }
-    fn refined<T: ReconSample>(sink: &CurrentFrameSurface<'_, '_, T>, c: CompoundMcBlock<'_, T>) -> RefinedUnits {
+    fn refined<T: ReconSample>(sink: &CurrentFrameSurface<'_, T>, c: CompoundMcBlock<'_, T>) -> RefinedUnits {
         let mut u = RefinedUnits::default();
         crate::test_support::with_auto_backend!(b => refine_block_units(b, sink, &c, &mut u, ByteOffset::new(0))).expect("refined");
         u
@@ -110,17 +111,6 @@ helpers! {
             FramePlanes::new(mk(lsz, width, lrc, py), Some(mk(csz, cw, crc, pu)), Some(mk(csz, cw, crc, pv)))
         };
         DecodedFrame::try_new(info, planes).unwrap()
-    }
-    fn slice_band(plane: splot_recon::PlaneMut<'_, u8>, (top, bot): (usize, usize), sh: u8) -> (&mut [u8], usize) {
-        let st = plane.stride_samples();
-        (&mut plane.into_samples()[(top >> sh) * st..bot.div_ceil(1 << sh) * st], st)
-    }
-    fn band_surface(ws: &mut CurrentFrameWorkspace<u8>, luma: PlaneRect) -> splot_recon::CurrentFrameRect<'_, u8> {
-        let (info, rows) = (ws.info(), (luma.y(), luma.y() + luma.height()));
-        let sh = info.pixel_format().subsampling_y();
-        let [py, pu, pv] = ws.planes_mut().unwrap();
-        let ps = [Some(slice_band(py.unwrap(), rows, 0)), pu.map(|p| slice_band(p, rows, sh)), pv.map(|p| slice_band(p, rows, sh))];
-        splot_recon::CurrentFrameRect::from_bands(info, splot_recon::KernelSelection::default(), luma, ps).unwrap()
     }
     fn check_weighted_row<T: ReconSample>(bd: BD) {
         for width in [1usize, 3, 4, 6, 8, 17, 24] {
@@ -210,17 +200,16 @@ test_fns! {
         let (width, height) = (17, 15);
         for fmt in [PF::Yuv420, PF::Yuv422, PF::Yuv444] {
             let rf = pat_fmt(fmt, width, height, 23);
-            for (rect, motion, interp) in [(rc(0, 0, width, height), Z, IF::EightTap), (rc(0, 1, width, height - 1), mv(5, -3), IF::EightTapSharp)] {
+            for (rect, motion, interp) in [(rc(0, 0, width, height), Z, IF::EightTap), (rc(0, 2, width, height - 2), mv(5, -3), IF::EightTapSharp)] {
                 let blk = sgl(&rf, rect, motion, interp);
-                let (mut direct, mut staged) = (ws_fmt(fmt, width, height), ws_fmt(fmt, width, height));
-                let lr = PlaneRect::new(rect.luma_x, rect.luma_y, rect.luma_w, rect.luma_h).unwrap();
-                {
-                    let mut surf = band_surface(&mut staged, lr);
-                    for mut sink in [CurrentFrameSurface::Frame(&mut direct), CurrentFrameSurface::Rect(&mut surf)] {
-                        dispatch(&mut sink, &blk, true);
-                    }
-                }
-                eq_planes(&direct.freeze().unwrap(), &staged.freeze().unwrap());
+                let mut direct = ws_fmt(fmt, width, height);
+                dispatch(&mut CurrentFrameSurface::Frame(&mut direct), &blk, true);
+                let staged = std::sync::Arc::new(FrameProgress::from_workspace(ws_fmt(fmt, width, height), None).unwrap());
+                let rows = [(0, rect.luma_y), (rect.luma_y, height)];
+                let rows = if rect.luma_y == 0 { &rows[1..] } else { &rows[..] };
+                staged.begin(rows).unwrap();
+                staged.direct_stripe(rows.len() - 1).unwrap().with_band(|band| { dispatch(&mut CurrentFrameSurface::Frame(band), &blk, true); Ok(()) }).unwrap();
+                eq_planes(&direct.freeze().unwrap(), &std::sync::Arc::into_inner(staged).unwrap().freeze().unwrap());
             }
         }
     }
@@ -261,7 +250,7 @@ test_fns! {
         let sc = derive_plane_scaling(4, 4, 0, 0, 0, 0, 64, 64, 32, 32);
         let (mut got, mut exp) = (vec![0u16; 4], vec![0u16; 4]);
         crate::test_support::with_auto_backend!(b => {
-            blend_compound_average::<u16>(b, KernelSelection::default(), &p0, &p1, BD::Eight, 2, 2, CompoundBlend::average_with_implicit_mask(true), sc, sc, 32, 32, &mut got, 2).unwrap();
+            blend_compound_average::<u16>(b, &p0, &p1, BD::Eight, 2, 2, CompoundBlend::average_with_implicit_mask(true), sc, sc, 32, 32, &mut got, 2).unwrap();
             blend::weighted_row::<u16>(b, &p0, &p1, BD::Eight, CWP_EQUAL, &mut exp).unwrap();
         });
         assert_eq!(got, exp);
@@ -384,8 +373,7 @@ test_fns! {
 
 helpers! {
     fn timing_blend_cases<T: ReconSample>(depth: BD) {
-        let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-        let backend = resolved.backend();
+        let (policy, backend) = crate::kernel_backend::policy_and_backend();
         let sc = derive_plane_scaling(0, 0, 0, 0, 0, 0, 32, 32, 32, 32);
         for (w, shape) in [(3, "padded4"), (4, "lanes4"), (8, "lanes8"), (11, "overlap4")] {
             let src = |bias: i32| (0..w as i32).map(|i| ((i * 179 + bias) % 1200 - 35) * 16 + 3).collect::<Vec<_>>();
@@ -394,17 +382,17 @@ helpers! {
                 let first = PlaneScaling { start_x: org << 10, ..sc };
                 let blend = CompoundBlend::Average { implicit_mask: true, cwp_weight: wt };
                 let label = format!("compound/blend/{pat}/{depth:?}/{w}x1");
-                let route = format!("compound.blend.{pat}.{shape}.{}.{}", T::TYPE_NAME, backend.kind());
+                let route = format!("compound.blend.{pat}.{shape}.{}.{}", T::TYPE_NAME, backend.without_avx512().kind());
                 let desc = format!(r#"{{"version":1,"operation":"compound.blend","sample_type":"{}","bit_depth":{},"shape":[{w},1],"frame":[32,32],"first_x":{org},"second_x":0,"cwp_weight":{wt},"pixels_per_call":{w},"parity":true}}"#, T::TYPE_NAME, depth.bits());
                 let fp = fingerprint(left.iter().chain(&right).flat_map(|x| x.to_le_bytes()).chain(org.to_le_bytes()).chain(wt.to_le_bytes()));
                 let fixture = Fixture {
                     workload_id: &label, descriptor: &desc, input_fingerprint: fp, implementation: &route,
-                    source: KernelSource::Composite, requested_policy: policy.as_str(), resolved_backend: resolved.name(), production_dispatch: true,
+                    source: KernelSource::Composite, requested_policy: policy.as_str(), resolved_backend: backend.name(), production_dispatch: true,
                 };
                 let mut out = vec![T::try_from_u16(107).unwrap(); w + 2];
                 checked_case(
                     &label, &fixture, out.as_mut_slice(),
-                    |dst| blend_compound_average(backend, KernelSelection::of(resolved), black_box(&left), black_box(&right), depth, w, 1, blend, first, sc, 32, 32, &mut dst[1..=w], w).unwrap(),
+                    |dst| blend_compound_average(backend, black_box(&left), black_box(&right), depth, w, 1, blend, first, sc, 32, 32, &mut dst[1..=w], w).unwrap(),
                     |dst, ()| {
                         assert_eq!((dst[0].to_u16(), dst[w + 1].to_u16()), (107, 107));
                         for c in 0..w {

@@ -36,13 +36,13 @@ pub(crate) fn intra_seq(
 pub(crate) fn base_seq() -> SequenceHeader {
     intra_seq(128, 128, |seq| {
         seq.general.seq_level_idx = LevelIdx::from_bits(0);
-        seq.partition.as_mut().unwrap().use_128x128_superblock = false;
+        seq.partition.use_128x128_superblock = false;
     })
 }
 
 pub(crate) fn base_seq_4k() -> SequenceHeader {
     intra_seq(4096, 2304, |seq| {
-        let inter = seq.inter.as_mut().unwrap();
+        let inter = &mut seq.inter;
         inter.order_hint_bits = 4;
         inter.num_ref_frames = 8;
     })
@@ -58,7 +58,7 @@ prop_compose! {
     ) -> SequenceHeader {
         intra_seq(128, 128, |seq| {
             seq.general.seq_level_idx = LevelIdx::from_bits(0);
-            seq.partition.as_mut().unwrap().use_128x128_superblock = false;
+            seq.partition.use_128x128_superblock = false;
             seq.general.bit_depth_idc = if ten_bit {
                 BitDepthIdc::Ten
             } else {
@@ -69,7 +69,7 @@ prop_compose! {
             } else {
                 ChromaFormatIdc::Yuv420
             };
-            let tq = seq.transform_quant_entropy.as_mut().unwrap();
+            let tq = &mut seq.transform_quant_entropy;
             [
                 tq.separate_uv_delta_q,
                 tq.equal_ac_dc_q,

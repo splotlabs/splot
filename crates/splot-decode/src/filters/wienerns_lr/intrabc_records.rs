@@ -145,7 +145,7 @@ def_fns! {
         }
     };
     fn read_intrabc_morph_pred(cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, ctx: usize, sequence: &SequenceHeader, core: &FrameHeaderCore, tile_offset: ByteOffset) -> Result<bool> => {
-        if core.frame_is_intra != Some(true) || core.allow_screen_content_tools != Some(true) || !sequence.inter.as_ref().is_some_and(|i| i.enable_bawp) { return Ok(false); }
+        if core.frame_is_intra != Some(true) || core.allow_screen_content_tools != Some(true) || !sequence.inter.enable_bawp { return Ok(false); }
         Ok(cdfs.read_block_symbol(TileCdfSelector::MorphPred { ctx }, symbols).map_err(|e| symbol_read_error(&e, tile_offset, "5.20.5.4"))? != 0)
     };
     pub(crate) fn derive_intrabc_luma_prediction_geometry(core: &FrameHeaderCore, geometry: IntrabcBlockGeometry, chroma_mi: Option<(usize, usize)>, info: IntrabcInfo, tile_offset: ByteOffset) -> Result<IntrabcPredictionGeometry> => {
@@ -190,7 +190,7 @@ def_fns! {
     pub(crate) fn frame_allows_local_intrabc(core: &FrameHeaderCore) -> bool =>
         frame_allows_intrabc(core) && core.intrabc.and_then(|p| p.allow_local_intrabc) != Some(false);
     pub fn max_bvp_drl_bits_minus_1(sequence: &SequenceHeader, core: &FrameHeaderCore) -> Result<u32> => {
-        let seq_max = sequence.inter.as_ref().ok_or_else(selectable_state_error)?.seq_max_bvp_drl_bits_minus_1;
+        let seq_max = sequence.inter.seq_max_bvp_drl_bits_minus_1;
         let coded = core.intrabc.as_ref().and_then(|p| p.max_bvp_drl_bits_minus_1).or_else(|| core.inter.as_ref().and_then(|i| i.max_bvp_drl_bits_minus_1));
         Ok(coded.map_or(seq_max, |c| c + u32::from(c >= seq_max)))
     };

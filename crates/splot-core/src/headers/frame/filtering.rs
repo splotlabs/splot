@@ -317,9 +317,7 @@ pub(crate) fn parse_gdf_params_with_reader<O: SyntaxObserver>(
     seq: &SequenceHeader,
     geometry: GdfGeometry<'_>,
 ) -> Result<GdfParams> {
-    let filter = seq.filter.as_ref().ok_or(Error::Unimplemented {
-        feature: "AV2-5.4.10-SEQUENCE-FILTER-CONFIG",
-    })?;
+    let filter = &seq.filter;
     sr.in_struct("gdf_params", Some("5.18.7.9"), |sr| {
         if !read_filter_frame_enable(
             sr,
@@ -353,9 +351,7 @@ pub(crate) fn parse_cdef_params_with_reader<O: SyntaxObserver>(
     coded_lossless: bool,
     seq: &SequenceHeader,
 ) -> Result<CdefParams> {
-    let filter = seq.filter.as_ref().ok_or(Error::Unimplemented {
-        feature: "AV2-5.4.10-SEQUENCE-FILTER-CONFIG",
-    })?;
+    let filter = &seq.filter;
     let num_planes = seq.num_planes();
     sr.in_struct("cdef_params", Some("5.18.7.10"), |sr| {
         if !read_filter_frame_enable(
@@ -451,7 +447,7 @@ mod tests {
     use crate::test_support::{base_geometry, base_seq};
     fn base_filter() -> SequenceHeader {
         let mut seq = base_seq();
-        let f = seq.filter.as_mut().unwrap();
+        let f = &mut seq.filter;
         (f.enable_cdef, f.enable_gdf, f.cdef_on_skip_txfm) = (true, true, CdefOnSkipTxfm::Adaptive);
         seq
     }
@@ -650,7 +646,7 @@ mod tests {
             .gdf_frame_enable
         );
         let mut no_gdf = base_filter();
-        no_gdf.filter.as_mut().unwrap().enable_gdf = false;
+        no_gdf.filter.enable_gdf = false;
         assert!(
             !parse_gdf_params(&mut reader_at_zero(&[]), false, &no_gdf, base_geometry())
                 .unwrap()
@@ -709,7 +705,7 @@ mod tests {
                 .cdef_frame_enable
         );
         let mut no_cdef = base_filter();
-        no_cdef.filter.as_mut().unwrap().enable_cdef = false;
+        no_cdef.filter.enable_cdef = false;
         assert!(
             !parse_cdef_params(&mut reader_at_zero(&[]), false, &no_cdef)
                 .unwrap()
@@ -793,7 +789,7 @@ mod tests {
             (CdefOnSkipTxfm::Disabled, false),
         ] {
             let mut seq = base_filter();
-            seq.filter.as_mut().unwrap().cdef_on_skip_txfm = mode;
+            seq.filter.cdef_on_skip_txfm = mode;
             assert_eq!(
                 parse_cdef_params(&mut reader_at_zero(&skip_data), false, &seq)
                     .unwrap()
@@ -851,7 +847,7 @@ mod proptests {
             let mut seq = base_seq();
             seq.general.single_picture_header_flag = sp;
             seq.general.chroma_format_idc = if mono { ChromaFormatIdc::Monochrome } else { ChromaFormatIdc::Yuv420 };
-            let f = seq.filter.as_mut().unwrap();
+            let f = &mut seq.filter;
             (f.enable_cdef, f.enable_gdf, f.gdf_unit_matches_sb_size, f.disable_loopfilters_across_tiles, f.cdef_on_skip_txfm) =
                 (enable_gdf, enable_gdf, gdf_sb, dis_lf, skip_txfm);
             let geom = GdfGeometry { sb_size, mi_cols: dims.0, mi_rows: dims.1, tile_cols: dims.2, tile_rows: dims.3, mi_col_starts: &starts.0, mi_row_starts: &starts.1 };

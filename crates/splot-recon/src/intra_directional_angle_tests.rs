@@ -9,12 +9,9 @@ use IntraDirectionalAngleEdges as OneE;
 use IntraDirectionalAngleIdifEdges as OneIe;
 use IntraMiddleDirectionalAngleEdges as MidE;
 use IntraMiddleDirectionalAngleIdifEdges as MidIe;
-use IntraMiddleDirectionalAngleIdifMrlEdges as MidMe;
 use predict_intra_directional_angle_rect_into_with as one_p;
 use predict_intra_directional_angle_rect_one_sided_idif_into_with as one_idif;
-use predict_intra_directional_angle_rect_one_sided_idif_mrl_into_with as one_mrl;
 use predict_intra_middle_directional_angle_rect_idif_into_with as mid_idif;
-use predict_intra_middle_directional_angle_rect_idif_mrl_into_with as mid_mrl;
 use predict_intra_middle_directional_angle_rect_into_with as mid_p;
 
 fn rect(lw: u8, lh: u8) -> IntraRectBlockSize {
@@ -106,11 +103,7 @@ fn one_sided_and_middle_bilinear_and_idif_match_oracle() {
                 } else {
                     OneIe::left(&ie)
                 };
-                if mrl == 0 {
-                    one_idif(be, bd, sz, ang, ed, &mut out, st).unwrap();
-                } else {
-                    one_mrl(be, bd, sz, ang, ed, mrl, &mut out, st).unwrap();
-                }
+                one_idif(be, bd, sz, ang, ed, mrl, &mut out, st).unwrap();
                 check_rows(
                     &out,
                     &one_sided_oracle(bd, sz, ang, &ie, true, mrl),
@@ -157,11 +150,7 @@ fn one_sided_and_middle_bilinear_and_idif_match_oracle() {
                     fill_edge(bh + mrl + 4, max, (kind + mrl) % 4, &mut seed),
                     fill_edge(bw + mrl + 4, max, (kind + mrl + 1) % 4, &mut seed),
                 );
-                if mrl == 0 {
-                    mid_idif(be, bd, sz, ang, MidIe::both(&il, &ia), &mut out, st).unwrap();
-                } else {
-                    mid_mrl(be, bd, sz, ang, MidMe::both(&il, &ia), mrl, &mut out, st).unwrap();
-                }
+                mid_idif(be, bd, sz, ang, MidIe::both(&il, &ia), mrl, &mut out, st).unwrap();
                 check_rows(
                     &out,
                     &middle_oracle(bd, sz, ang, &il, &ia, true, mrl),
@@ -227,6 +216,7 @@ fn directional_validation_and_edge_filter_invariants() {
             s4,
             IntraDirectionalAngle::D203,
             OneIe::above(&[1; 12]),
+            0,
             &mut o8,
             4
         )
@@ -263,6 +253,7 @@ fn directional_validation_and_edge_filter_invariants() {
             s4,
             IntraMiddleDirectionalAngle::D135,
             MidIe::both(&[1u8; 4], &[1u8; 10]),
+            0,
             &mut o8,
             4
         )
@@ -302,15 +293,8 @@ fn directional_validation_and_edge_filter_invariants() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn directional_avx512_matches_avx2_across_block_shapes() {
-    let Some(_v4) = crate::wide_kernels::test_support::native_avx512() else {
-        return;
-    };
-    {
-        let be = crate::test_backend();
-        let resolved = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Avx512)
-            .expect("avx512 host");
-        let avx2 = KernelSelection::default();
-        let avx512 = KernelSelection::of(resolved);
+    if let Some(avx512) = crate::wide_kernels::test_support::avx512_backend() {
+        let avx2 = avx512.without_avx512();
         let mut seed = 0xCAFE_BABEu64;
         for (lw, lh) in [(4, 4), (5, 4), (4, 5), (5, 5), (6, 4), (4, 6), (6, 6)] {
             let sz = rect(lw, lh);
@@ -328,12 +312,12 @@ fn directional_avx512_matches_avx2_across_block_shapes() {
                     } else {
                         OneE::left(&edge16[..bw + bh])
                     };
-                    predict_intra_directional_angle_rect_into_with_kernels(
-                        be, avx512, bd, sz, ang, e_bil, &mut g16, st,
+                    predict_intra_directional_angle_rect_into_with(
+                        avx512, bd, sz, ang, e_bil, &mut g16, st,
                     )
                     .unwrap();
-                    predict_intra_directional_angle_rect_into_with_kernels(
-                        be, avx2, bd, sz, ang, e_bil, &mut w16, st,
+                    predict_intra_directional_angle_rect_into_with(
+                        avx2, bd, sz, ang, e_bil, &mut w16, st,
                     )
                     .unwrap();
                     assert_eq!(g16, w16, "one-sided bil u16 {bw}x{bh} pa={pa}");
@@ -342,12 +326,12 @@ fn directional_avx512_matches_avx2_across_block_shapes() {
                     } else {
                         OneIe::left(&edge16[..bw + bh + 4])
                     };
-                    predict_intra_directional_angle_rect_one_sided_idif_into_with_kernels(
-                        be, avx512, bd, sz, ang, e_idif, &mut g16, st,
+                    predict_intra_directional_angle_rect_one_sided_idif_into_with(
+                        avx512, bd, sz, ang, e_idif, 0, &mut g16, st,
                     )
                     .unwrap();
-                    predict_intra_directional_angle_rect_one_sided_idif_into_with_kernels(
-                        be, avx2, bd, sz, ang, e_idif, &mut w16, st,
+                    predict_intra_directional_angle_rect_one_sided_idif_into_with(
+                        avx2, bd, sz, ang, e_idif, 0, &mut w16, st,
                     )
                     .unwrap();
                     assert_eq!(g16, w16, "one-sided idif u16 {bw}x{bh} pa={pa}");
@@ -358,12 +342,12 @@ fn directional_avx512_matches_avx2_across_block_shapes() {
                         } else {
                             OneE::left(&edge8[..bw + bh])
                         };
-                        predict_intra_directional_angle_rect_into_with_kernels(
-                            be, avx512, bd, sz, ang, e_bil8, &mut g8, st,
+                        predict_intra_directional_angle_rect_into_with(
+                            avx512, bd, sz, ang, e_bil8, &mut g8, st,
                         )
                         .unwrap();
-                        predict_intra_directional_angle_rect_into_with_kernels(
-                            be, avx2, bd, sz, ang, e_bil8, &mut w8, st,
+                        predict_intra_directional_angle_rect_into_with(
+                            avx2, bd, sz, ang, e_bil8, &mut w8, st,
                         )
                         .unwrap();
                         assert_eq!(g8, w8, "one-sided bil u8 {bw}x{bh} pa={pa}");
@@ -372,12 +356,12 @@ fn directional_avx512_matches_avx2_across_block_shapes() {
                         } else {
                             OneIe::left(&edge8[..bw + bh + 4])
                         };
-                        predict_intra_directional_angle_rect_one_sided_idif_into_with_kernels(
-                            be, avx512, bd, sz, ang, e_idif8, &mut g8, st,
+                        predict_intra_directional_angle_rect_one_sided_idif_into_with(
+                            avx512, bd, sz, ang, e_idif8, 0, &mut g8, st,
                         )
                         .unwrap();
-                        predict_intra_directional_angle_rect_one_sided_idif_into_with_kernels(
-                            be, avx2, bd, sz, ang, e_idif8, &mut w8, st,
+                        predict_intra_directional_angle_rect_one_sided_idif_into_with(
+                            avx2, bd, sz, ang, e_idif8, 0, &mut w8, st,
                         )
                         .unwrap();
                         assert_eq!(g8, w8, "one-sided idif u8 {bw}x{bh} pa={pa}");
@@ -393,8 +377,7 @@ fn directional_avx512_matches_avx2_across_block_shapes() {
                     IntraMiddleDirectionalAngle::D157,
                 ] {
                     let (mut g16, mut w16) = (vec![0u16; st * bh], vec![0u16; st * bh]);
-                    predict_intra_middle_directional_angle_rect_into_with_kernels(
-                        be,
+                    predict_intra_middle_directional_angle_rect_into_with(
                         avx512,
                         bd,
                         sz,
@@ -404,8 +387,7 @@ fn directional_avx512_matches_avx2_across_block_shapes() {
                         st,
                     )
                     .unwrap();
-                    predict_intra_middle_directional_angle_rect_into_with_kernels(
-                        be,
+                    predict_intra_middle_directional_angle_rect_into_with(
                         avx2,
                         bd,
                         sz,
@@ -416,24 +398,24 @@ fn directional_avx512_matches_avx2_across_block_shapes() {
                     )
                     .unwrap();
                     assert_eq!(g16, w16, "middle bil u16 {bw}x{bh} {ang:?}");
-                    predict_intra_middle_directional_angle_rect_idif_into_with_kernels(
-                        be,
+                    predict_intra_middle_directional_angle_rect_idif_into_with(
                         avx512,
                         bd,
                         sz,
                         ang,
                         MidIe::both(&left16[..bh + 4], &above16[..bw + 4]),
+                        0,
                         &mut g16,
                         st,
                     )
                     .unwrap();
-                    predict_intra_middle_directional_angle_rect_idif_into_with_kernels(
-                        be,
+                    predict_intra_middle_directional_angle_rect_idif_into_with(
                         avx2,
                         bd,
                         sz,
                         ang,
                         MidIe::both(&left16[..bh + 4], &above16[..bw + 4]),
+                        0,
                         &mut w16,
                         st,
                     )
@@ -441,24 +423,24 @@ fn directional_avx512_matches_avx2_across_block_shapes() {
                     assert_eq!(g16, w16, "middle idif u16 {bw}x{bh} {ang:?}");
                     if bd == B8 {
                         let (mut g8, mut w8) = (vec![0u8; st * bh], vec![0u8; st * bh]);
-                        predict_intra_middle_directional_angle_rect_idif_into_with_kernels(
-                            be,
+                        predict_intra_middle_directional_angle_rect_idif_into_with(
                             avx512,
                             bd,
                             sz,
                             ang,
                             MidIe::both(&left8[..bh + 4], &above8[..bw + 4]),
+                            0,
                             &mut g8,
                             st,
                         )
                         .unwrap();
-                        predict_intra_middle_directional_angle_rect_idif_into_with_kernels(
-                            be,
+                        predict_intra_middle_directional_angle_rect_idif_into_with(
                             avx2,
                             bd,
                             sz,
                             ang,
                             MidIe::both(&left8[..bh + 4], &above8[..bw + 4]),
+                            0,
                             &mut w8,
                             st,
                         )

@@ -206,17 +206,22 @@ proptest! {
     }
 }
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn word_and_lane_read_n(
+fn scalar_and_lane_read_n(
     n: usize,
     token: LaneToken,
-    (w, wr): (&mut SymbolDecoder<'_>, &mut [u16]),
+    (s, sr): (&mut SymbolDecoder<'_>, &mut [u16]),
     (l, lr): (&mut SymbolDecoder<'_>, &mut [u16]),
     update: bool,
 ) -> (u32, u32) {
+    let scalar = if n <= 4 {
+        ReadPath::Word
+    } else {
+        ReadPath::EarlyExit
+    };
     macro_rules! pair {
         ($k:literal) => {
             (
-                w.read_selected::<$k>(wr, update, ReadPath::Word),
+                s.read_selected::<$k>(sr, update, scalar),
                 l.read_selected::<$k>(lr, update, ReadPath::Lanes(token)),
             )
         };
@@ -231,7 +236,7 @@ fn word_and_lane_read_n(
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 proptest! {
     #[test]
-    fn trusted_word_and_lane_paths_match_and_survive_hostile(
+    fn trusted_scalar_and_lane_paths_match_and_survive_hostile(
         n in 3usize..=6,
         gaps in proptest::collection::vec(prop_oneof![Just(0u32), 1u32..=20_000], MAX_SYMBOLS - 1),
         hostile in proptest::array::uniform9(any::<u16>()),
@@ -242,15 +247,15 @@ proptest! {
         let ((rate_index, count, update), mut row, mut acc) = (p, [0u16; MAX_SYMBOLS + 1], 0u32);
         for (e, &g) in row.iter_mut().take(n - 1).zip(&gaps) { acc = (acc + g).min(CDF_PROB_SCALE); *e = acc as u16; }
         row[n - 1] = rate_index | count << CDF_COUNT_SHIFT;
-        let ((mut wr, mut lr), (mut w, mut l)) = ((row, row), (SymbolDecoder::new(&data).unwrap(), SymbolDecoder::new(&data).unwrap()));
+        let ((mut sr, mut lr), (mut s, mut l)) = ((row, row), (SymbolDecoder::new(&data).unwrap(), SymbolDecoder::new(&data).unwrap()));
         for _ in 0..12 {
-            let (fw, fl) = word_and_lane_read_n(n, token, (&mut w, &mut wr[..=n]), (&mut l, &mut lr[..=n]), update);
-            prop_assert_eq!((fw, wr, w.checkpoint()), (fl, lr, l.checkpoint()));
+            let (fs, fl) = scalar_and_lane_read_n(n, token, (&mut s, &mut sr[..=n]), (&mut l, &mut lr[..=n]), update);
+            prop_assert_eq!((fs, sr, s.checkpoint()), (fl, lr, l.checkpoint()));
         }
-        let ((mut hwr, mut hlr), (mut hw, mut hl)) = ((hostile, hostile), (SymbolDecoder::new(&data).unwrap(), SymbolDecoder::new(&data).unwrap()));
+        let ((mut hsr, mut hlr), (mut hs, mut hl)) = ((hostile, hostile), (SymbolDecoder::new(&data).unwrap(), SymbolDecoder::new(&data).unwrap()));
         for _ in 0..8 {
-            let (fw, fl) = word_and_lane_read_n(n, token, (&mut hw, &mut hwr[..=n]), (&mut hl, &mut hlr[..=n]), update);
-            prop_assert!((fw as usize) < n && (fl as usize) < n);
+            let (fs, fl) = scalar_and_lane_read_n(n, token, (&mut hs, &mut hsr[..=n]), (&mut hl, &mut hlr[..=n]), update);
+            prop_assert!((fs as usize) < n && (fl as usize) < n);
         }
     }
 }

@@ -8,7 +8,7 @@ use splot_validate::splot_parser::splot_core::span::ByteOffset;
 use splot_validate::splot_parser::splot_core::stream_reader::{StreamUnit, TemporalUnitReader};
 use splot_validate::splot_parser::{Framing, TuFramer};
 use splot_validate::{
-    Diagnostic, DiagnosticCounts, ExternalHlsMode, ExternalHlsSet, SessionError,
+    Diagnostic, DiagnosticCounts, ExternalHlsMode, ExternalHlsObjects, SessionError,
     ValidationCoverage, ValidationLimits, ValidationOptions, ValidationSession, Validator,
 };
 use std::path::Path;
@@ -26,10 +26,12 @@ fn session() -> ValidationSession {
 }
 
 fn options() -> [ValidationOptions; 2] {
-    let external = ExternalHlsSet::new().with_sequence_header_id(0);
+    let vector =
+        include_bytes!("../../../tests/conformance/vectors/valid/syn-output-ci-2frame-64x64.ivf");
+    let external = ExternalHlsObjects::from_annex_b(&vector[46..70]).unwrap();
     [
         ExternalHlsMode::default(),
-        ExternalHlsMode::Provided(external),
+        ExternalHlsMode::Objects(external),
     ]
     .map(|external_hls| ValidationOptions { external_hls })
 }

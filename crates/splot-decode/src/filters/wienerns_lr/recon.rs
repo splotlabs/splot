@@ -604,7 +604,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                 if let Some((grid, config)) = ccso {
                     let (src_y, [oy, ou, ov]) = (ring_spans[0].strip::<T>(&mut scratch.ring[0]), &mut scratch.overlap);
                     ccso_filter_strip(
-                        backend, self.progress.kernels(), [s0.strip_mut::<T>(&mut oy[slot]), s1.strip_mut::<T>(&mut ou[slot]), s2.strip_mut::<T>(&mut ov[slot])],
+                        backend, [s0.strip_mut::<T>(&mut oy[slot]), s1.strip_mut::<T>(&mut ou[slot]), s2.strip_mut::<T>(&mut ov[slot])],
                         src_y, grid, config, lossless_grid, self.tile_starts(), self.filter_records.bru_modes.as_deref(), scratch.lossless_saved.get::<T>(),
                         #[cfg(feature = "block-evidence")] None,
                     ).map_err(|e| ccso_filter_error(&e))?;
@@ -635,7 +635,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             if let Some((grid, config)) = ccso && ccso_on != [false; 3] {
                 let [t_y, t_u, t_v] = target.planes_mut();
                 ccso_filter_strip(
-                    backend, self.progress.kernels(), [strip_if(ccso_on[0], t_y.as_mut()), strip_if(ccso_on[1], t_u.as_mut()), strip_if(ccso_on[2], t_v.as_mut())],
+                    backend, [strip_if(ccso_on[0], t_y.as_mut()), strip_if(ccso_on[1], t_u.as_mut()), strip_if(ccso_on[2], t_v.as_mut())],
                     full_ring[0].strip::<T>(&mut scratch.ring[0]), grid, config, lossless_grid, self.tile_starts(), self.filter_records.bru_modes.as_deref(), scratch.lossless_saved.get::<T>(),
                     #[cfg(feature = "block-evidence")] self.ccso_capture(lossless_grid),
                 ).map_err(|e| ccso_filter_error(&e))?;

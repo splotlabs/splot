@@ -56,10 +56,7 @@ fn region_stream(level: u8, chroma: PixelFormat, threads: usize) -> (Vec<u8>, Ve
         ..*crate::test_support::tool_row(config.preset.get())
     };
     let mut coder = IntraFrameCoder::with_preset(&config, &preset).unwrap();
-    assert_eq!(
-        coder.sequence.partition.unwrap().enable_extended_sdp,
-        level > 0
-    );
+    assert_eq!(coder.sequence.partition.enable_extended_sdp, level > 0);
     crate::tile_writer::CODED_REGIONS.set(0);
     let (mut units, mut recon) = (Vec::new(), Vec::new());
     for index in 0..3 {

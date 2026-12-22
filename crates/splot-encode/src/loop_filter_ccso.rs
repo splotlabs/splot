@@ -908,10 +908,7 @@ fn unit_row_stats(
 /// The `MiRowStarts` and `MiColStarts` of the frame when its filters stay
 /// inside their tile, `None` when they read the whole picture.
 fn tile_starts<'a>(input: &CcsoInput<'a>) -> (Option<&'a [u32]>, Option<&'a [u32]>) {
-    let across = input
-        .seq
-        .filter
-        .is_some_and(|filter| filter.disable_loopfilters_across_tiles);
+    let across = input.seq.filter.disable_loopfilters_across_tiles;
     match input.core.tile_info.as_ref().filter(|_| across) {
         Some(info) => (Some(&info.mi_row_starts[..]), Some(&info.mi_col_starts[..])),
         None => (None, None),

@@ -209,9 +209,9 @@ fn mvd_tools_placement() {
     }
 }
 
-/// Current p0 tool placement and the screen preset SDP reset.
+/// Current p0 tool placement and the screen preset extended SDP reset.
 #[test]
-fn p0_tool_placement_and_screen_sdp_reset() {
+fn p0_tool_placement_and_screen_extended_sdp_reset() {
     let p0 = &PRESETS[0];
     assert_eq!(
         (
@@ -272,7 +272,6 @@ fn p0_tool_placement_and_screen_sdp_reset() {
         ),
         (2, 4, 4, 64, true, true)
     );
-    assert!(!SCREEN_PRESETS[0].sdp);
     assert_eq!(SCREEN_PRESETS[0].sdp_chroma_search, 0);
     assert_eq!(SCREEN_PRESETS[0].extended_sdp, 0);
 }

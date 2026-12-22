@@ -8,7 +8,9 @@ mod common;
 
 use common::{obu_type, units};
 use splot_parser::splot_core::span::ByteOffset;
-use splot_parser::splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType};
+use splot_parser::splot_core::types::{
+    EmbeddedLayerId, ExtendedLayerId, GLOBAL_XLAYER_ID, ObuType,
+};
 use splot_parser::{
     AccessDependency as Needs, EffectiveContentInterpretation as Content, Obus, Parser,
     RandomAccess, RandomAccessKind as Kind, StreamInfo,
@@ -42,6 +44,16 @@ fn without(unit: &Unit, ty: ObuType) -> Unit {
     let kept: Unit = unit.iter().filter(|o| obu_type(o) != ty).cloned().collect();
     assert_ne!(&kept, unit, "{ty:?}");
     kept
+}
+
+/// The unit with a content interpretation before its first frame of type `frame`.
+fn with_content(unit: &Unit, frame: ObuType) -> Unit {
+    let source = &units("syn-output-ci-2frame-64x64.ivf")[0];
+    let find = |unit: &Unit, ty| unit.iter().position(|o| obu_type(o) == ty).unwrap();
+    let mut unit = unit.clone();
+    let content = source[find(source, ObuType::ContentInterpretation)].clone();
+    unit.insert(find(&unit, frame), content);
+    unit
 }
 
 fn info(parser: &Parser, mlayer: u8) -> StreamInfo {
@@ -102,29 +114,12 @@ fn embedded_layers_have_inherited_default_and_unknown_content() {
     assert_eq!(info(&parser, 2).color, None);
     assert_eq!(parser.stream_info(X0, m(3)), None);
 
-    let mut parser = Parser::new();
-    parser.expect_external_configuration();
-    observe(&mut parser, unit);
-    assert!(matches!(
-        parser.content_interpretation(X0, m(0)),
-        Content::Signaled { .. }
-    ));
-    assert_eq!(
-        parser.content_interpretation(X0, m(2)),
-        Content::Unavailable
-    );
-
     let inherits = units("syn-mlayer2-reproducible-8bit.obu");
-    let source = units("syn-output-ci-2frame-64x64.ivf");
-    let mut source = source[0].iter();
-    let content = source.find(|o| obu_type(o) == ObuType::ContentInterpretation);
-    let first_frame = inherits[0]
-        .iter()
-        .position(|o| obu_type(o) == ObuType::ClosedLoopKey);
-    let mut unit = inherits[0].clone();
-    unit.insert(first_frame.unwrap(), content.unwrap().clone());
     let mut parser = Parser::new();
-    observe(&mut parser, &unit);
+    observe(
+        &mut parser,
+        &with_content(&inherits[0], ObuType::ClosedLoopKey),
+    );
     assert!(matches!(
         parser.content_interpretation(X0, m(1)),
         Content::Signaled { inherited_from, .. } if inherited_from == [m(0)]
@@ -137,6 +132,37 @@ fn embedded_layers_have_inherited_default_and_unknown_content() {
 
     assert_eq!(observe(&mut parser, &inherits[0]).1, [0]);
     assert_eq!(info(&parser, 1).timing, None);
+}
+
+#[test]
+fn content_starts_at_the_end_of_its_unit_and_ends_at_an_open_loop_key() {
+    let signaled = |parser: &Parser| {
+        let content = parser.content_interpretation(X0, m(0));
+        matches!(content, Content::Signaled { .. })
+    };
+    let inter = units("syn-output-ci-2frame-64x64.ivf");
+    let mut parser = Parser::new();
+    for obu in parser.obus(&inter[0].concat(), ByteOffset::new(0)) {
+        obu.unwrap();
+    }
+    assert!(!signaled(&parser));
+    parser.end_temporal_unit();
+    observe(&mut parser, &inter[1]);
+    assert!(signaled(&parser));
+    assert_eq!(
+        parser.content_interpretation(GLOBAL_XLAYER_ID, m(0)),
+        Content::Unavailable
+    );
+
+    let open = units("syn-frame-olk-leading-64x64.ivf");
+    let mut parser = Parser::new();
+    observe(&mut parser, &with_content(&open[0], ObuType::ClosedLoopKey));
+    assert!(signaled(&parser));
+    observe(&mut parser, &open[1]);
+    assert!(matches!(
+        parser.content_interpretation(X0, m(0)),
+        Content::Unspecified { .. }
+    ));
 }
 
 #[test]
@@ -296,16 +322,12 @@ fn random_access_covers_the_records_and_all_frames_of_the_unit() {
 #[test]
 fn a_start_at_a_ras_frame_uses_the_content_interpretation_of_its_unit() {
     let ras = units("syn-frame-ras-64x64.ivf");
-    let source = units("syn-output-ci-2frame-64x64.ivf");
     let find = |unit: &Unit, ty| unit.iter().position(|o| obu_type(o) == ty);
-    let content = find(&source[0], ObuType::ContentInterpretation).unwrap();
     let header = find(&ras[0], ObuType::SequenceHeader).unwrap();
-    let mut unit = ras
+    let unit = ras
         .iter()
-        .find(|unit| find(unit, ObuType::RasFrame).is_some())
-        .unwrap()
-        .clone();
-    unit.insert(1, source[0][content].clone());
+        .find(|unit| find(unit, ObuType::RasFrame).is_some());
+    let mut unit = with_content(unit.unwrap(), ObuType::RasFrame);
     if find(&unit, ObuType::SequenceHeader).is_none() {
         unit.insert(1, ras[0][header].clone());
     }

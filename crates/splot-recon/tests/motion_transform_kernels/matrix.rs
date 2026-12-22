@@ -32,7 +32,7 @@ const MOTION_CASES: [MotionCase; 5] = [
 
 fn run_or_measure<S>(
     check_only: bool,
-    (policy, resolved): (SimdPolicy, ResolvedBackend),
+    (policy, resolved): (SimdPolicy, SimdBackend),
     (label, descriptor, input_fingerprint): (&str, &str, u64),
     (implementation, source, production_dispatch): (&str, KernelSource<'_>, bool),
     state: &mut S,
@@ -57,7 +57,7 @@ fn run_or_measure<S>(
 }
 
 fn rectangular_motion<T: ReconSample>(
-    (policy, resolved): (SimdPolicy, ResolvedBackend),
+    (policy, resolved): (SimdPolicy, SimdBackend),
     depth: BitDepth,
     check_only: bool,
 ) {
@@ -100,11 +100,9 @@ fn rectangular_motion<T: ReconSample>(
             last_y: src_h as i32 - 1,
             bit_depth: depth,
         };
-        let kernels = KernelSelection::of(resolved);
         let run = |view: &PlaneSlice<'_, T>, out: &mut [T]| {
-            let res = subpel_predict_block_strided_into_with_kernels(
-                resolved.backend(),
-                kernels,
+            let res = subpel_predict_block_strided_into_with(
+                resolved,
                 black_box(view),
                 black_box(&params),
                 black_box(&mut out[offset..]),
@@ -138,10 +136,15 @@ fn rectangular_motion<T: ReconSample>(
                 .chain(&outputs)
                 .flat_map(|b| b.iter().flat_map(|v| v.to_u16().to_le_bytes())),
         );
+        let ran = if w < 32 {
+            resolved.without_avx512()
+        } else {
+            resolved
+        };
         let imp = format!(
             "subpel.horizontal-bilinear-{scope}.{}.{}",
             T::TYPE_NAME,
-            resolved.backend().kind()
+            ran.kind()
         );
         let mut index = 0;
         run_or_measure(
@@ -184,18 +187,14 @@ fn rectangular_subpel() {
 }
 
 pub(super) fn transform_adds<T: ReconSample>(
-    (policy, resolved): (SimdPolicy, ResolvedBackend),
+    (policy, resolved): (SimdPolicy, SimdBackend),
     depth: BitDepth,
     w: usize,
     coefficients: &[i32],
     prediction: &[T],
     check_only: bool,
 ) {
-    let (backend, log, guard) = (
-        resolved.backend(),
-        w.ilog2(),
-        T::try_from_u16(GUARD).unwrap(),
-    );
+    let (backend, log, guard) = (resolved, w.ilog2(), T::try_from_u16(GUARD).unwrap());
     let (mut dst, mut scratch) = (vec![guard; prediction.len() + 1], [[0; 1024]; 2]);
     let flat = FlatDequant::new(192, 224, 4).unwrap();
     let (mut dc, mut low_energy) = (vec![0; w], vec![0; 2 * w]);
@@ -240,15 +239,13 @@ pub(super) fn transform_adds<T: ReconSample>(
         };
         let reset_in_call = copy_only || !quant.is_empty();
         dst[..prediction.len()].copy_from_slice(prediction);
-        let kernels = KernelSelection::of(resolved);
         let mut run = |dst: &mut [T]| {
             if reset_in_call {
                 dst[..prediction.len()].copy_from_slice(black_box(prediction));
             }
             let added = copy_only
-                || add.add_with_kernels(
+                || add.add_with(
                     backend,
-                    kernels,
                     black_box(quant),
                     (Some(flat), depth),
                     black_box(&mut *dst),

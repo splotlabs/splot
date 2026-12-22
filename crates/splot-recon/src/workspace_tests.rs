@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Compact table-driven tests for [`CurrentFrameWorkspace`], [`CurrentFrameRect`],
+//! Compact table-driven tests for [`CurrentFrameWorkspace`],
 //! [`OwnedFrameRect`], and [`CurrentFrameSurface`].
 
 use super::*;
@@ -113,26 +113,18 @@ fn clipped_residuals_surfaces_bands_and_packed_publish() {
     check_res::<u8>(BitDepth::Eight, 128);
     check_res::<u16>(BitDepth::Ten, 512);
 
-    let (be, ks, py) = (
-        crate::test_backend(),
-        crate::KernelSelection::default(),
-        PlaneId::Y,
-    );
+    let (be, py) = (crate::test_backend(), PlaneId::Y);
     let fi = info(BitDepth::Eight, PixelFormat::Yuv420, 16, 16);
     let orig = rc(0, 0, 4, 4);
-    let mut owned = OwnedFrameRect::<u8>::new(fi, ks, orig, 7).unwrap();
+    let mut owned = OwnedFrameRect::<u8>::new(fi, orig, 7).unwrap();
     for rect in [rc(20, 0, 4, 4), rc(0, 20, 4, 4)] {
-        let e1 = owned.reshape(fi, ks, rect);
-        let e2 = CurrentFrameRect::<u8>::from_bands(fi, ks, rect, [None, None, None]).map(drop);
-        for err in [e1, e2] {
-            assert!(matches!(
-                err,
-                Err(ReconError::WorkspaceRectOutOfBounds {
-                    plane: PlaneId::Y,
-                    ..
-                })
-            ));
-        }
+        assert!(matches!(
+            owned.reshape(fi, rect),
+            Err(ReconError::WorkspaceRectOutOfBounds {
+                plane: PlaneId::Y,
+                ..
+            })
+        ));
         assert_eq!(owned.luma_rect(), orig);
     }
 
@@ -145,7 +137,7 @@ fn clipped_residuals_surfaces_bands_and_packed_publish() {
         .unwrap();
     assert_eq!(ws.reconstructed_sample(py, 0, 0).unwrap(), 22);
 
-    let mut owned = OwnedFrameRect::<u8>::new(fi, ks, rc(0, 0, 8, 8), 7).unwrap();
+    let mut owned = OwnedFrameRect::<u8>::new(fi, rc(0, 0, 8, 8), 7).unwrap();
     let mut surf = CurrentFrameSurface::OwnedRect(&mut owned);
     surf.write_rect_with(be, py, orig, &[50; 16], 4).unwrap();
     surf.add_residual_rect_block_with(be, py, 0, 0, block(2, 2), &[10; 16])
@@ -154,31 +146,29 @@ fn clipped_residuals_surfaces_bands_and_packed_publish() {
         surf.rect_rows(py, rc(0, 0, 4, 1)).unwrap().next(),
         Some(&[60u8; 4][..])
     );
+    assert!(matches!(
+        surf.write_rect_with(be, py, rc(8, 8, 4, 4), &[1; 16], 4),
+        Err(ReconError::InvalidBounds { .. })
+    ));
     owned.publish_into(&mut ws).unwrap();
-    owned.reshape(fi, ks, rc(8, 8, 8, 8)).unwrap();
+    owned.reshape(fi, rc(8, 8, 8, 8)).unwrap();
     owned.fill(99);
     owned.publish_into(&mut ws).unwrap();
     assert_eq!(ws.reconstructed_sample(py, 0, 0).unwrap(), 60);
     assert_eq!(ws.reconstructed_sample(py, 8, 8).unwrap(), 99);
 
-    let (mut yb, mut ub, mut vb) = (vec![0u8; 128], vec![0u8; 32], vec![0u8; 32]);
-    let bands = [
-        Some((&mut yb[..], 16)),
-        Some((&mut ub[..], 8)),
-        Some((&mut vb[..], 8)),
-    ];
-    let mut rt = CurrentFrameRect::from_bands(fi, ks, rc(0, 8, 16, 8), bands).unwrap();
-    let mut surf = CurrentFrameSurface::Rect(&mut rt);
-    surf.write_rect_with(be, py, rc(0, 8, 4, 4), &[33; 16], 4)
+    let mut band = CurrentFrameWorkspace::<u8>::new_band(fi, 7, None).unwrap();
+    let mut surf = CurrentFrameSurface::Frame(&mut band);
+    surf.write_rect_with(be, py, rc(0, 4, 4, 4), &[33; 16], 4)
         .unwrap();
     assert!(matches!(
-        surf.write_rect_with(be, py, orig, &[1; 16], 4),
-        Err(ReconError::InvalidBounds { .. })
+        surf.write_rect_with(be, py, rc(0, 8, 4, 4), &[1; 16], 4),
+        Err(ReconError::WorkspaceRectOutOfBounds { .. })
     ));
-    assert_eq!(yb[0], 33);
+    assert_eq!(band.reconstructed_sample(py, 0, 4).unwrap(), 33);
 
     assert!(
-        CurrentFrameWorkspace::<u8>::new_band(fi, ks, 8, None)
+        CurrentFrameWorkspace::<u8>::new_band(fi, 8, None)
             .unwrap()
             .as_frame_ref()
             .is_err()
@@ -192,8 +182,7 @@ fn clipped_residuals_surfaces_bands_and_packed_publish() {
     );
     assert_eq!((crn.left_samples(), crn.above_samples()), (None, None));
     let mut rec = ws.freeze_in_place_clamped().unwrap().into_plane_samples();
-    let mut w2 =
-        CurrentFrameWorkspace::<u8>::new_recycled_for_frame(fi, ks, &mut rec, true).unwrap();
+    let mut w2 = CurrentFrameWorkspace::<u8>::new_recycled_for_frame(fi, &mut rec, true).unwrap();
     w2.fill_rect(py, rc(0, 0, 16, 16), 10).unwrap();
     w2.set_reconstructed_sample(py, 0, 0, 99).unwrap();
     let f2 = w2.freeze_in_place_clamped_with_borders(false).unwrap();
@@ -206,7 +195,7 @@ fn clipped_residuals_surfaces_bands_and_packed_publish() {
     for wid in [32, 64, 128, 256, 268] {
         let rect = rc(8, 4, wid, 8);
         let mut ws = CurrentFrameWorkspace::<u16>::new(fi288, 0).unwrap();
-        let mut owned = OwnedFrameRect::new(fi288, ks, rect, 9).unwrap();
+        let mut owned = OwnedFrameRect::new(fi288, rect, 9).unwrap();
         let samples: Vec<_> = (0..wid * 8).map(|i| (i % 1023 + 1) as u16).collect();
         let mut surf = CurrentFrameSurface::OwnedRect(&mut owned);
         surf.write_rect_with(be, py, rect, &samples, wid).unwrap();

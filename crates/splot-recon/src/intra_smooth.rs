@@ -11,7 +11,6 @@ use crate::intra_dc_math::{
 };
 #[cfg(test)]
 use crate::math::round2_i32;
-use crate::wide_kernels::KernelSelection;
 use crate::{
     BitDepth, CurrentFrameWorkspace, IntraRectBlockSize, PlaneId, ReconError, ReconSample, Result,
 };
@@ -52,34 +51,10 @@ impl<'a, T: ReconSample> IntraSmoothEdges<'a, T> {
     }
 }
 
-/// Writes rectangular AV2 §7.13.2.13 smooth prediction into caller storage using caller-selected `backend`.
+/// Writes rectangular AV2 §7.13.2.13 smooth prediction into caller storage using `backend`.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_smooth_rect_into_with<T: ReconSample>(
     backend: SimdBackend,
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    mode: IntraSmoothMode,
-    edges: IntraSmoothEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    predict_intra_smooth_rect_into_with_kernels(
-        backend,
-        KernelSelection::default(),
-        bit_depth,
-        size,
-        mode,
-        edges,
-        output,
-        stride_samples,
-    )
-}
-
-/// Writes rectangular AV2 §7.13.2.13 smooth prediction into caller storage using `backend` and `kernels`.
-#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn predict_intra_smooth_rect_into_with_kernels<T: ReconSample>(
-    backend: SimdBackend,
-    kernels: KernelSelection,
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     mode: IntraSmoothMode,
@@ -104,7 +79,6 @@ pub fn predict_intra_smooth_rect_into_with_kernels<T: ReconSample>(
     let corners = [above[size.width()], left[size.height()]];
     predict_edges(
         backend,
-        kernels,
         size,
         mode,
         &lanes,
@@ -229,7 +203,6 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         request: IntraSmoothFrameRequest,
     ) -> Result<bool> {
         validate_sample_type::<T>(request.bit_depth)?;
-        let kernels = self.kernels();
         let predicted = self.with_intra_block_frame(plane, x, y, request.size, |frame| {
             let (mut left, height) = ([T::default(); LANE_LEN], request.size.height());
             let left_len = if request.left {
@@ -251,7 +224,6 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
                 };
                 predict_edges(
                     backend,
-                    kernels,
                     request.size,
                     request.mode,
                     &left,
@@ -261,9 +233,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
                     stride,
                 );
             } else {
-                predict_smooth_fallback(
-                    backend, kernels, request, &mut left, left_len, output, stride,
-                );
+                predict_smooth_fallback(backend, request, &mut left, left_len, output, stride);
             }
             Ok::<_, ReconError>(())
         })?;
@@ -288,7 +258,6 @@ fn prepare_left<T: Copy>(
 #[inline(never)]
 fn predict_smooth_fallback<T: ReconSample>(
     backend: SimdBackend,
-    kernels: KernelSelection,
     request: IntraSmoothFrameRequest,
     left: &mut [T; LANE_LEN],
     left_len: usize,
@@ -307,7 +276,6 @@ fn predict_smooth_fallback<T: ReconSample>(
     let fill = [sample; MAX_SMOOTH_SIDE];
     predict_edges(
         backend,
-        kernels,
         request.size,
         request.mode,
         left,
@@ -321,7 +289,6 @@ fn predict_smooth_fallback<T: ReconSample>(
 #[inline(always)]
 fn predict_edges<T: ReconSample>(
     backend: SimdBackend,
-    kernels: KernelSelection,
     size: IntraRectBlockSize,
     mode: IntraSmoothMode,
     left: &[T; LANE_LEN],
@@ -348,7 +315,6 @@ fn predict_edges<T: ReconSample>(
     ) {
         predict_smooth_lanes(
             backend,
-            kernels,
             size,
             mode,
             left,
@@ -382,7 +348,6 @@ fn above_lanes<T: Copy>(above: &[T], width: usize, lanes: &mut [T; LANE_LEN]) {
 #[inline(never)]
 fn predict_smooth_lanes(
     backend: SimdBackend,
-    kernels: KernelSelection,
     size: IntraRectBlockSize,
     mode: IntraSmoothMode,
     left: &[u16],
@@ -396,7 +361,7 @@ fn predict_smooth_lanes(
     };
     #[cfg(target_arch = "x86_64")]
     if let Some(above_slice) = above.get(..size.width()) {
-        if let Some(v4) = kernels.avx512_v4()
+        if let Some(v4) = backend.avx512_v4()
             && size.width() >= 32
         {
             crate::avx512_v4::smooth_u16(
@@ -424,8 +389,6 @@ fn predict_smooth_lanes(
             return;
         }
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
     let mut top = [0; LANE_LEN];
     above_lanes(above, size.width(), &mut top);
     splot_core::with_simd!(backend, simd => {
@@ -1095,7 +1058,7 @@ mod tests {
             ),
             Err(ReconError::ArithmeticOverflow { .. })
         ));
-        let selections: Vec<_> = crate::wide_kernels::test_support::kernel_selections().collect();
+        let backends: Vec<_> = crate::wide_kernels::test_support::host_backends().collect();
         let mut st = 0x9e37_79b9_7f4a_7c15u64;
         for bd in [B8, B10] {
             let (max, span) = (bd.max_sample(), u64::from(bd.max_sample()) + 1);
@@ -1116,11 +1079,10 @@ mod tests {
                     let (lt, ab) = (mk(sz.height(), pat), mk(sz.width(), (pat + 1) % 4));
                     for mode in [SmM::Smooth, SmM::SmoothVertical, SmM::SmoothHorizontal] {
                         let stride = sz.width() + 3;
-                        for &kernels in &selections {
+                        for &be in &backends {
                             let mut act = vec![0u16; stride * sz.height()];
-                            predict_intra_smooth_rect_into_with_kernels(
+                            predict_intra_smooth_rect_into_with(
                                 be,
-                                kernels,
                                 bd,
                                 sz,
                                 mode,
@@ -1151,9 +1113,8 @@ mod tests {
                                     ab.iter().map(|&v| v as u8).collect(),
                                 );
                                 let mut nar = vec![0u8; act.len()];
-                                predict_intra_smooth_rect_into_with_kernels(
+                                predict_intra_smooth_rect_into_with(
                                     be,
-                                    kernels,
                                     bd,
                                     sz,
                                     mode,

@@ -27,7 +27,7 @@ fn kernel_timing_wiener_luma_packed_rows() {
     const GUARD: u8 = 0xa5;
     const LABEL: &str = "recon/wiener-ns-luma/8bit/32x4/packed-cells";
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let backend = resolved.backend();
+    let backend = resolved.without_avx512();
     let samples = pattern_plane::<u8>(PAD, H + 2 * R, BitDepth::Eight, 3, 0x9e37_79b9_7f4a_7c15);
     let rows: [&[u8]; H + 2 * R] = core::array::from_fn(|idx| &samples[idx * PAD..(idx + 1) * PAD]);
     let coeffs = [[1; WIENER_NS_LUMA_COEFFS], [-2; WIENER_NS_LUMA_COEFFS]];

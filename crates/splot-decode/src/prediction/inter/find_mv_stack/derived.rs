@@ -44,22 +44,23 @@ impl<T: Copy + Default + Eq> DerivedStack<T> {
 /// Derived candidates of a single-reference block.
 pub(super) fn derived_singles(
     scan: &SpatialScan<'_>,
-    order_hints: Option<OrderHintMvContext<'_>>,
+    order_hints: OrderHintMvContext<'_>,
 ) -> FixedStack<[MotionVector; 1], MAX_DR_STACK_SIZE> {
     let (block, temporal) = (scan.block, scan.temporal);
     let ref_frame0 = block.ref_frame0;
     if ref_frame0 == TIP_REF_FRAME {
         return tip_base_mvs(scan);
     }
-    let (mut derived, row8, col8) = (DerivedStack::new(), block.mi_row >> 1, block.mi_col >> 1);
+    let (mut derived, at8) = (DerivedStack::new(), (block.mi_row >> 1, block.mi_col >> 1));
+    let own = temporal.and_then(|t| t.trajectories([ref_frame0], at8));
     let derive =
         |derived: &mut DerivedStack<[MotionVector; 1]>, ref_frame: i8, mv: MotionVector| {
             if derived.entries.len() < MAX_DR_STACK_SIZE
-                && let Some(mv) = temporal
-                    .and_then(|t| t.derive_spatial_mv(ref_frame0, ref_frame, mv, row8, col8))
-                    .or_else(|| order_hints?.derive_spatial_mv(ref_frame0, ref_frame, mv))
+                && let Some(mvs) = own
+                    .and_then(|own| temporal?.follow_trajectories(own, ref_frame, mv, at8))
+                    .or_else(|| Some([order_hints.derive_spatial_mv(ref_frame0, ref_frame, mv)?]))
             {
-                derived.push([mv]);
+                derived.push(mvs);
             }
         };
     for (index, leaf, at) in scan.found() {
@@ -113,6 +114,11 @@ pub(super) fn derived_pairs(
         return derived.entries;
     };
     let targets = [block.ref_frame0, ref_frame1];
+    let at8 = (block.mi_row >> 1, block.mi_col >> 1);
+    let own = scan
+        .temporal
+        .filter(|_| targets[0] != targets[1])
+        .and_then(|t| Some((t, t.trajectories(targets, at8)?)));
     for (_, leaf, at) in scan.found() {
         if derived.entries.len() == MAX_DR_STACK_SIZE {
             break;
@@ -123,15 +129,11 @@ pub(super) fn derived_pairs(
             continue;
         }
         let sub_mvs = grid.sub_mvs(leaf, at);
-        if targets[0] != targets[1]
-            && let Some(temporal) = scan.temporal
-        {
+        if let Some((temporal, own)) = own {
             for (ref_frame, mv) in refs.into_iter().flatten().zip(sub_mvs) {
-                let (row8, col8) = (block.mi_row >> 1, block.mi_col >> 1);
                 if ref_frame >= 0
                     && ref_frame != TIP_REF_FRAME
-                    && let Some(mvs) =
-                        temporal.derive_compound_spatial_mvs(targets, ref_frame, mv, row8, col8)
+                    && let Some(mvs) = temporal.follow_trajectories(own, ref_frame, mv, at8)
                 {
                     derived.push(mvs);
                 }

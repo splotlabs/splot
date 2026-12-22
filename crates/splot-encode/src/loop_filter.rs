@@ -759,9 +759,7 @@ impl Search<'_> {
         &self,
         preset: &PresetParams,
     ) -> Result<(FrameFilterParams, FilterSyntax, Option<DecodedFrame<u16>>)> {
-        let filter = self.seq.filter.ok_or(Error::Unsupported {
-            what: "a sequence header without filter config",
-        })?;
+        let filter = self.seq.filter;
         let (mut params, mut deblocked_frame) = self.deblocking(preset)?;
         let mut syntax = FilterSyntax::default();
         let skip_post_cdef = self.fast_level >= 3 && (self.is_non_ref || self.fast_md >= 2);
@@ -875,10 +873,10 @@ impl Search<'_> {
         let ccso_active = params.ccso.iter().any(|p| p.ccso_planes);
         let mut lr_modified = false;
         if filter.enable_restoration && !skip_post_cdef {
-            let sb = self.seq.partition.map(|partition| partition.seq_sb_size());
+            let sb = self.seq.partition.seq_sb_size();
             let unit = match (sb, self.first_pass.frame_is_intra == Some(true)) {
-                (Some(SuperblockSize::Block256x256), false) => 256,
-                (Some(SuperblockSize::Block64x64) | None, _) => 64,
+                (SuperblockSize::Block256x256, false) => 256,
+                (SuperblockSize::Block64x64, _) => 64,
                 _ => 128,
             };
             let luma_probe = match (
@@ -1048,8 +1046,8 @@ impl Search<'_> {
             deblocking: [true, true, chroma, chroma],
             ..FrameFilterParams::default()
         };
-        let sub_pu = self.seq.inter.is_some_and(|i| i.enable_df_sub_pu)
-            && self.first_pass.frame_type == Some(FrameType::Inter);
+        let sub_pu =
+            self.seq.inter.enable_df_sub_pu && self.first_pass.frame_type == Some(FrameType::Inter);
         if self.fast_level >= 3 && self.fast_md >= 2 && self.is_non_ref {
             return Ok((FrameFilterParams::default(), None));
         }
@@ -1062,10 +1060,7 @@ impl Search<'_> {
                 None,
             ));
         }
-        let bits = self
-            .seq
-            .filter
-            .map_or(3, |f| u32::from(f.df_par_bits_minus_2) + 2);
+        let bits = u32::from(self.seq.filter.df_par_bits_minus_2) + 2;
         let levels = [0, 3, 5, usize::MAX][usize::from(preset.loop_filter_search).min(3)];
         let ladder: Vec<i32> = deblock_ladder(bits).take(levels).collect();
         let off = self.plane_sse_all(self.recon);
@@ -1647,9 +1642,7 @@ pub(crate) fn may_need_tile_replay(
     if qindex == 0 {
         return false;
     }
-    let Some(filter) = seq.filter else {
-        return false;
-    };
+    let filter = &seq.filter;
     let fast_level = preset.fast_filter_search.at(context);
     let fast_md = preset.fast_md.at(context);
     let skip_post_cdef = fast_level >= 3 && (context.frame == FrameKind::Leaf || fast_md >= 2);

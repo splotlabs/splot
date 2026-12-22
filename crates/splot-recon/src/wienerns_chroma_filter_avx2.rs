@@ -73,10 +73,10 @@ type Plane<'a, S> = &'a [&'a [S]];
 pub(super) type Window<'a, S> = [&'a [S; REACH]; 2 * R + 1];
 
 #[inline]
-fn rows<'a, S>(plane: &[&'a [S]], r: usize, width: usize) -> Option<[&'a [S]; 5]> {
+fn rows<'a, S>(plane: &[&'a [S]], r: usize, reach: usize) -> Option<[&'a [S]; 5]> {
     let mut rows = [&[][..]; 2 * R + 1];
     for (k, row) in rows.iter_mut().enumerate() {
-        *row = plane.get(r + k)?.get(..width + 2 * R)?;
+        *row = plane.get(r + k)?.get(..reach)?;
     }
     Some(rows)
 }
@@ -93,22 +93,24 @@ pub(super) fn filter_block<O: super::ChromaOutputSample, S: Sample>(
     (output, output_stride): (&mut [O], usize),
     (width, height): (usize, usize),
     (chroma, luma): (Plane<'_, S>, Plane<'_, u16>),
-    (pairs, reads_luma): (&PairVectors, bool),
+    pairs: &PairVectors,
     max_sample: u16,
 ) -> bool {
     splot_core::in_scope!(t, {
-        if width < 16 {
+        let reach = width + 2 * R;
+        let Some(last) = reach.checked_sub(REACH) else {
             return false;
-        }
+        };
+        let reads_luma = pairs.luma_pairs > 0;
         for r in 0..height {
             let start = r * output_stride;
             let (Some(target), Some(chroma_rows)) =
-                (output.get_mut(start..start + width), rows(chroma, r, width))
+                (output.get_mut(start..start + width), rows(chroma, r, reach))
             else {
                 return false;
             };
             let Some(luma_rows) = (if reads_luma {
-                rows(luma, r, width)
+                rows(luma, r, reach)
             } else {
                 Some([&[][..]; 5])
             }) else {
@@ -116,7 +118,7 @@ pub(super) fn filter_block<O: super::ChromaOutputSample, S: Sample>(
             };
             let mut c = 0;
             while c < width {
-                c = c.min(width - 16);
+                c = c.min(last);
                 let luma = if reads_luma {
                     group(&luma_rows, c)
                 } else {
@@ -129,7 +131,7 @@ pub(super) fn filter_block<O: super::ChromaOutputSample, S: Sample>(
                 ) else {
                     return false;
                 };
-                let values = S::filter16(t, &chroma, &luma, pairs, reads_luma, max_sample);
+                let values = S::filter16(t, &chroma, &luma, pairs, max_sample);
                 O::write_lanes16(t, slot, values);
                 c += 16;
             }
@@ -143,37 +145,44 @@ fn at<'a, S>(window: &Window<'a, S>, dy: isize, dx: isize) -> Option<&'a [S; 16]
     window[R.wrapping_add_signed(dy)][R.wrapping_add_signed(dx)..].first_chunk::<16>()
 }
 
+/// The tap weights by pair, with every center subtraction folded into `center`.
+/// Each chroma pair subtracts its center twice and each luma tap once.
 pub(super) struct PairVectors {
     weights: [__m256i; 9],
+    center: __m256i,
+    pub(super) luma_pairs: usize,
 }
 
 fearless_simd::kernel!(
     #[inline]
-    pub(super) fn pair_vectors(t: Avx2, coeffs: &[i16; WIENER_NS_CHROMA_COEFFS]) -> PairVectors {
+    pub(super) fn pair_vectors(
+        t: Avx2,
+        coeffs: &[i16; WIENER_NS_CHROMA_COEFFS],
+    ) -> Option<PairVectors> {
         let _ = t;
-        let words: [i32; 9] = core::array::from_fn(|pair| {
-            let [low, high] = match pair {
-                0..3 => [
-                    coeffs[WIENER_NS_CONFIG_UV_PAIRS[2 * pair].2],
-                    coeffs[WIENER_NS_CONFIG_UV_PAIRS[2 * pair + 1].2],
-                ],
-                _ => [
-                    coeffs[2 * (pair - 3) + WIENER_NS_CHROMA_COEFF_SLOTS],
-                    coeffs[2 * (pair - 3) + 1 + WIENER_NS_CHROMA_COEFF_SLOTS],
-                ],
-            };
-            i32::from(low as u16) | (i32::from(high) << 16)
-        });
-        PairVectors {
+        let (uv, y) = coeffs.split_at(WIENER_NS_CHROMA_COEFF_SLOTS);
+        let sum = |taps: &[i16]| taps.iter().copied().map(i32::from).sum::<i32>();
+        let uv_center = i16::try_from((1 << WIENER_NS_PREC_BITS) - 2 * sum(uv)).ok()?;
+        let y_center = i16::try_from(-sum(y)).ok()?;
+        let word = |low: i16, high: i16| i32::from(low as u16) | (i32::from(high) << 16);
+        let words: [i32; 9] =
+            core::array::from_fn(|pair| word(coeffs[2 * pair], coeffs[2 * pair + 1]));
+        Some(PairVectors {
             weights: words.map(|word| _mm256_set1_epi32(word)),
-        }
+            center: _mm256_set1_epi32(word(uv_center, y_center)),
+            luma_pairs: match y.iter().rposition(|&coeff| coeff != 0) {
+                None => 0,
+                Some(0..4) => 2,
+                Some(_) => 6,
+            },
+        })
     }
 );
 
 macro_rules! chroma_lanes {
-    ($chroma:expr, $luma:expr, $pairs:expr, $reads_luma:expr, $max_sample:expr) => {{
+    ($chroma:expr, $luma:expr, $pairs:expr, $max_sample:expr) => {{
         let (chroma, luma, pairs) = ($chroma, $luma, $pairs);
-        let mut sums = [_mm256_setzero_si256(); 2];
+        let mut sums = [_mm256_set1_epi32(1 << (WIENER_NS_PREC_BITS - 1)); 2];
         let mut add = |a: __m256i, b: __m256i, weights: __m256i| {
             sums[0] = _mm256_add_epi32(
                 sums[0],
@@ -184,31 +193,26 @@ macro_rules! chroma_lanes {
                 _mm256_madd_epi16(_mm256_unpackhi_epi16(a, b), weights),
             );
         };
-        let center = chroma(0, 0);
-        add(
-            center,
-            _mm256_set1_epi16(1),
-            _mm256_set1_epi32((1 << WIENER_NS_PREC_BITS) | (1 << (WIENER_NS_PREC_BITS - 1 + 16))),
-        );
-        let twice_center = _mm256_add_epi16(center, center);
-        let diff = |j: usize| {
+        add(chroma(0, 0), luma(0, 0), pairs.center);
+        let both = |j: usize| {
             let (dy, dx, _) = WIENER_NS_CONFIG_UV_PAIRS[j];
-            _mm256_sub_epi16(
-                _mm256_add_epi16(chroma(dy, dx), chroma(-dy, -dx)),
-                twice_center,
-            )
+            _mm256_add_epi16(chroma(dy, dx), chroma(-dy, -dx))
         };
         for (pair, &weights) in pairs.weights[..3].iter().enumerate() {
-            add(diff(2 * pair), diff(2 * pair + 1), weights);
+            add(both(2 * pair), both(2 * pair + 1), weights);
         }
-        if $reads_luma {
-            let luma_center = luma(0, 0);
-            let diff = |j: usize| {
-                let (dy, dx, _) = WIENER_NS_CONFIG_UV[j];
-                _mm256_sub_epi16(luma(dy, dx), luma_center)
-            };
-            for (pair, &weights) in pairs.weights[3..].iter().enumerate() {
-                add(diff(2 * pair), diff(2 * pair + 1), weights);
+        let tap = |j: usize| {
+            let (dy, dx, _) = WIENER_NS_CONFIG_UV[j];
+            luma(dy, dx)
+        };
+        if pairs.luma_pairs > 0 {
+            for pair in 0..2 {
+                add(tap(2 * pair), tap(2 * pair + 1), pairs.weights[3 + pair]);
+            }
+        }
+        if pairs.luma_pairs > 2 {
+            for pair in 2..6 {
+                add(tap(2 * pair), tap(2 * pair + 1), pairs.weights[3 + pair]);
             }
         }
         _mm256_min_epu16(
@@ -244,7 +248,6 @@ pub(super) trait Sample: Copy {
         chroma: &Window<'_, Self>,
         luma: &Window<'_, u16>,
         pairs: &PairVectors,
-        reads_luma: bool,
         max_sample: u16,
     ) -> [u16; 16];
     fn filter8x2(
@@ -252,7 +255,6 @@ pub(super) trait Sample: Copy {
         chroma: [&HalfWindow<'_, Self>; 2],
         luma: [&HalfWindow<'_, u16>; 2],
         pairs: &PairVectors,
-        reads_luma: bool,
         max_sample: u16,
     ) -> [u16; 16];
 }
@@ -288,7 +290,6 @@ macro_rules! sample_kernels {
                 chroma: &Window<'_, Self>,
                 luma: &Window<'_, u16>,
                 pairs: &PairVectors,
-                reads_luma: bool,
                 max_sample: u16,
             ) -> [u16; 16] {
                 fearless_simd::kernel!(
@@ -298,7 +299,6 @@ macro_rules! sample_kernels {
                         chroma: &Window<'_, $sample>,
                         luma: &Window<'_, u16>,
                         pairs: &PairVectors,
-                        reads_luma: bool,
                         max_sample: u16,
                     ) -> [u16; 16] {
                         let zero = _mm256_setzero_si256();
@@ -307,12 +307,12 @@ macro_rules! sample_kernels {
                         };
                         let luma =
                             |dy, dx| at(luma, dy, dx).map_or(zero, |lanes| u16::words16(t, lanes));
-                        let values = chroma_lanes!(chroma, luma, pairs, reads_luma, max_sample);
+                        let values = chroma_lanes!(chroma, luma, pairs, max_sample);
                         let values: u16x16<Avx2> = values.simd_into(t);
                         values.into()
                     }
                 );
-                kernel(t, chroma, luma, pairs, reads_luma, max_sample)
+                kernel(t, chroma, luma, pairs, max_sample)
             }
 
             #[inline(always)]
@@ -321,7 +321,6 @@ macro_rules! sample_kernels {
                 chroma: [&HalfWindow<'_, Self>; 2],
                 luma: [&HalfWindow<'_, u16>; 2],
                 pairs: &PairVectors,
-                reads_luma: bool,
                 max_sample: u16,
             ) -> [u16; 16] {
                 fearless_simd::kernel!(
@@ -331,7 +330,6 @@ macro_rules! sample_kernels {
                         chroma: [&HalfWindow<'_, $sample>; 2],
                         luma: [&HalfWindow<'_, u16>; 2],
                         pairs: &PairVectors,
-                        reads_luma: bool,
                         max_sample: u16,
                     ) -> [u16; 16] {
                         let chroma =
@@ -345,12 +343,12 @@ macro_rules! sample_kernels {
                                 (Some(low), Some(high)) => u16::words8x2(t, low, high),
                                 _ => _mm256_setzero_si256(),
                             };
-                        let values = chroma_lanes!(chroma, luma, pairs, reads_luma, max_sample);
+                        let values = chroma_lanes!(chroma, luma, pairs, max_sample);
                         let values: u16x16<Avx2> = values.simd_into(t);
                         values.into()
                     }
                 );
-                kernel(t, chroma, luma, pairs, reads_luma, max_sample)
+                kernel(t, chroma, luma, pairs, max_sample)
             }
         }
     };

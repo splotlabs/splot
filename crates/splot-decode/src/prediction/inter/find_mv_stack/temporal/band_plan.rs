@@ -49,7 +49,6 @@ fms_structs! {
     #[derive(Debug, Default)]
     pub(super) struct TemporalBandResult {
         pub(super) row_base8: usize, pub(super) field: Vec<ProjectedTemporalMotionCell>,
-        pub(super) spare_trajectories: Option<OwnedTrajectoryFields>,
     }
     pub(super) struct ScheduledTemporalProjection {
         pub(super) slot: usize, pub(super) source: TemporalProjectionSource,
@@ -61,19 +60,6 @@ pub(super) enum TrajectoryView<'a> {
     None,
     Whole(&'a TrajectoryState),
     Band(&'a OwnedTrajectoryFields),
-}
-
-pub(super) fn recycle_fields(
-    buffers: Option<&DecodeBuffers>,
-    spare: &mut Option<OwnedTrajectoryFields>,
-    mut fields: OwnedTrajectoryFields,
-) {
-    if let Some(b) = buffers {
-        b.give_trajectory_fields(fields);
-    } else {
-        fields.clear();
-        *spare = Some(fields);
-    }
 }
 
 impl BandedTemporalContext {
@@ -111,18 +97,16 @@ impl TemporalBandPlan {
             if rows.is_empty() { return Err(err().into()); }
             let (row_count, width8) = (rows.len(), self.layout.width8());
             let cells = width8.checked_mul(row_count).ok_or_else(err)?;
-            let mut storage = band.spare.lock().take().unwrap_or_default();
-            let mut field_cells = core::mem::take(&mut storage.field);
+            let mut field_cells = band.spare.lock().take().unwrap_or_default().field;
             field_cells.clear();
             field_cells.try_reserve_exact(cells).map_err(|_| crate::DecodeError::from(splot_recon::ReconError::WorkspaceAllocationFailed { plane: splot_recon::PlaneId::Y, context: "inter temporal motion band" }))?;
             field_cells.resize(cells, ProjectedTemporalMotionCell::default());
             let mut field = ProjectedTemporalMotionField { width8, height8: row_count, cells: field_cells };
             let buffers = context.buffers.as_deref();
             let mut scratch = self.config.enable_trajectory.then(|| buffers.map(DecodeBuffers::take_trajectory_scratch).unwrap_or_default());
-            let mut spare_traj = storage.spare_trajectories.take();
             let outcome = (|| -> crate::Result<Option<OwnedTrajectoryFields>> {
                 let mut trajectories = if let Some(s) = scratch.as_mut() {
-                    let pooled = spare_traj.take().or_else(|| buffers.and_then(DecodeBuffers::take_trajectory_fields));
+                    let pooled = buffers.and_then(DecodeBuffers::take_trajectory_fields);
                     Some(OwnedTrajectoryBand::new(width8, self.layout.height8(), rows.start, row_count, context.ref_order_hints.len(), self.config.step, self.config.unit_size8, pooled, s)?)
                 } else { None };
                 let inner = (|| -> crate::Result<()> {
@@ -138,30 +122,29 @@ impl TemporalBandPlan {
                         Ok(())
                     })?;
                     if self.tip_mode {
-                        if let Some(refs) = self.tip { prepare_tip_field(backend, DecodeBuffers::kernels_of(context.buffers.as_ref()), &mut field, refs, self.config.step, self.config.unit_size8, self.fill_tip_holes)?; }
+                        if let Some(refs) = self.tip { prepare_tip_field(backend, &mut field, refs, self.config.step, self.config.unit_size8, self.fill_tip_holes)?; }
                     } else { fill_temporal_sampling_gaps(&mut field, self.config.step, self.config.unit_size8); }
                     Ok(())
                 })();
                 let finished = trajectories.map(OwnedTrajectoryBand::finish);
                 if let Err(e) = inner {
-                    if let Some(f) = finished { recycle_fields(buffers, &mut spare_traj, f); }
+                    if let (Some(b), Some(f)) = (buffers, finished) { b.give_trajectory_fields(f); }
                     return Err(e);
                 }
                 Ok(finished)
             })();
             if let (Some(b), Some(s)) = (buffers, scratch) { b.give_trajectory_scratch(s); }
-            let mut result = TemporalBandResult { row_base8: rows.start, field: core::mem::take(&mut field.cells), spare_trajectories: spare_traj };
+            let result = TemporalBandResult { row_base8: rows.start, field: core::mem::take(&mut field.cells) };
             match outcome {
                 Ok(fin) => {
                     *band.trajectories.lock() = fin;
-                    if let Err(Some(mut res)) = band.published.set(Some(result)) {
-                        if let Some(f) = band.trajectories.lock().take() { recycle_fields(buffers, &mut res.spare_trajectories, f); }
+                    if let Err(Some(res)) = band.published.set(Some(result)) {
+                        if let (Some(b), Some(f)) = (buffers, band.trajectories.lock().take()) { b.give_trajectory_fields(f); }
                         *band.spare.lock() = Some(res);
                     }
                     Ok(())
                 }
                 Err(e) => {
-                    if let Some(f) = result.spare_trajectories.take() && let Some(b) = buffers { b.give_trajectory_fields(f); }
                     *band.spare.lock() = Some(result);
                     Err(e)
                 }
@@ -205,21 +188,17 @@ impl TemporalMvView<'_> {
             Some(project_mv(mv, dist, offset))
         };
 
-        pub(in super::super) fn derive_spatial_mv(&self, dst_ref: i8, cand_ref: i8, cand_mv: MotionVector, y8: usize, x8: usize) -> Option<MotionVector> => {
-            let (dst, cand) = (usize::try_from(dst_ref).ok()?, usize::try_from(cand_ref).ok()?);
-            if let (Some(dmv), Some(ct)) = (self.trajectory_cell(dst, y8, x8), self.trajectory_cell(cand, y8, x8)) {
-                return Some(derive_mv_from_trajectories(cand_mv, dmv, ct));
-            }
-            self.context.order_hint_mv_context().derive_spatial_mv(dst_ref, cand_ref, cand_mv)
+        /// The trajectories of the references `refs` through a block position; `None` when one has none.
+        pub(in super::super) fn trajectories[const N: usize](&self, refs: [i8; N], (y8, x8): (usize, usize)) -> Option<[MotionVector; N]> => {
+            let mut own = [MotionVector::ZERO; N];
+            for (mv, reference) in own.iter_mut().zip(refs) { *mv = self.trajectory_cell(usize::try_from(reference).ok()?, y8, x8)?; }
+            Some(own)
         };
 
-        pub(in super::super) fn derive_compound_spatial_mvs(&self, dst_refs: [i8; 2], cand_ref: i8, cand_mv: MotionVector, y8: usize, x8: usize) -> Option<[MotionVector; 2]> => {
-            let ct = self.trajectory_cell(usize::try_from(cand_ref).ok()?, y8, x8)?;
-            let mut out = [MotionVector::ZERO; 2];
-            for (i, dr) in dst_refs.into_iter().enumerate() {
-                out[i] = derive_mv_from_trajectories(cand_mv, self.trajectory_cell(usize::try_from(dr).ok()?, y8, x8)?, ct);
-            }
-            Some(out)
+        /// Moves the vector `mv` a neighbour codes to `ref_frame` onto each of the trajectories `own` of a block position.
+        pub(in super::super) fn follow_trajectories[const N: usize](&self, own: [MotionVector; N], ref_frame: i8, mv: MotionVector, at8: (usize, usize)) -> Option<[MotionVector; N]> => {
+            let [from] = self.trajectories([ref_frame], at8)?;
+            Some(own.map(|own| derive_mv_from_trajectories(mv, own, from)))
         };
 
         #[inline]
@@ -243,26 +222,8 @@ impl BandTrajectoriesGuard<'_> {
 
 impl Drop for BandTrajectoriesGuard<'_> {
     fn drop(&mut self) {
-        let Some(t) = self.trajectories.take() else {
-            return;
-        };
-        if let Some(shared) = &self.context.buffers {
-            shared.give_trajectory_fields(t);
-        } else if let Some(slot) = self
-            .context
-            .banded
-            .as_ref()
-            .and_then(|b| b.bands.get(self.band))
-        {
-            recycle_fields(
-                None,
-                &mut slot
-                    .spare
-                    .lock()
-                    .get_or_insert_with(Default::default)
-                    .spare_trajectories,
-                t,
-            );
+        if let (Some(fields), Some(buffers)) = (self.trajectories.take(), &self.context.buffers) {
+            buffers.give_trajectory_fields(fields);
         }
     }
 }

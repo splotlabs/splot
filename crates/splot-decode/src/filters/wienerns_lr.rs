@@ -119,10 +119,8 @@ def_fns! {
     };
     pub(crate) fn selectable_symbol_read_error(offset: ByteOffset, spec_section: &'static str) -> DecodeError =>
         crate::pipeline::malformed_tile_payload(offset, spec_section, "selectable transform-record syntax read failed");
-    pub(crate) fn frame_sb_size4(sequence: &SequenceHeader, frame_is_intra: bool) -> Result<usize> => {
-        let p = sequence.partition.as_ref().ok_or(crate::error::DecodeHeaderStateError::InvalidSelectableTransformRecords)?;
-        Ok(crate::tile::frame_superblock_h4(p.seq_sb_size(), frame_is_intra))
-    };
+    pub(crate) fn frame_sb_size4(sequence: &SequenceHeader, frame_is_intra: bool) -> usize =>
+        crate::tile::frame_superblock_h4(sequence.partition.seq_sb_size(), frame_is_intra);
 }
 
 #[cfg(test)]

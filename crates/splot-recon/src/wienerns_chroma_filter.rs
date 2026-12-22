@@ -224,7 +224,6 @@ fn band_rows<'a, T, S>(
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn wiener_ns_chroma_luma_window_with<'s, T: ReconSample>(
     backend: SimdBackend,
-    kernels: crate::KernelSelection,
     window: &WienerNsChromaLumaWindow,
     luma_rows: &[&[T]],
     scratch: &'s mut WienerNsChromaScratch,
@@ -244,13 +243,12 @@ pub fn wiener_ns_chroma_luma_window_with<'s, T: ReconSample>(
         window.bit_depth.max_sample(),
     )?;
     let rows = crate::loop_restoration::SampleRows::of(luma_rows).ok_or(len_err(shape.0, 0))?;
-    prepare_luma_ds(backend, kernels, window, (rows, shape.0), scratch)?;
+    prepare_luma_ds(backend, window, (rows, shape.0), scratch)?;
     Ok(&scratch.luma_ds)
 }
 
 fn prepare_luma_ds(
     backend: SimdBackend,
-    kernels: crate::KernelSelection,
     params: &WienerNsChromaLumaWindow,
     (rows, source_width): (crate::loop_restoration::SampleRows<'_>, usize),
     scratch: &mut WienerNsChromaScratch,
@@ -289,7 +287,6 @@ fn prepare_luma_ds(
     )?;
     downsample_luma_window(
         backend,
-        kernels,
         &mut scratch.luma_ds,
         ds_width,
         (rows, source_width),
@@ -331,7 +328,6 @@ fn validate_padded_samples<T: ReconSample>(
 
 fn downsample_luma_window(
     backend: SimdBackend,
-    kernels: crate::KernelSelection,
     output: &mut [u16],
     output_stride: usize,
     (source, source_width): (crate::loop_restoration::SampleRows<'_>, usize),
@@ -400,7 +396,7 @@ fn downsample_luma_window(
         })
     };
     #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = kernels.avx512_v4()
+    if let Some(v4) = backend.avx512_v4()
         && clipped.is_none()
         && mode != MODE_COPY
         && output_stride >= 16
@@ -416,8 +412,6 @@ fn downsample_luma_window(
     {
         return Ok(());
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
     macro_rules! run_modes {
         ($rows:expr) => {
             splot_core::with_simd!(backend, simd => match mode {
@@ -873,7 +867,9 @@ fn filter_chroma_avx2<O: ChromaOutputSample, T: LumaSimdSource, const NARROW: bo
     luma: &[&[u16]],
     max_sample: u16,
 ) -> bool {
-    let vectors = &avx2::pair_vectors(token, params.coeffs);
+    let Some(vectors) = &avx2::pair_vectors(token, params.coeffs) else {
+        return false;
+    };
     macro_rules! filter {
         ($chroma:ident) => {
             if NARROW {
@@ -884,7 +880,7 @@ fn filter_chroma_avx2<O: ChromaOutputSample, T: LumaSimdSource, const NARROW: bo
                     (output, params.output_stride),
                     (params.width, params.height),
                     ($chroma, luma),
-                    (vectors, params.reads_luma()),
+                    vectors,
                     max_sample,
                 )
             }
@@ -910,7 +906,7 @@ fn filter_chroma_narrow<O: ChromaOutputSample, S: avx2::Sample>(
     max_sample: u16,
 ) -> bool {
     splot_core::in_scope!(token, {
-        let reads_luma = params.reads_luma();
+        let reads_luma = vectors.luma_pairs > 0;
         let window = {
             #[inline(always)]
             |r: usize, c: usize| {
@@ -936,14 +932,7 @@ fn filter_chroma_narrow<O: ChromaOutputSample, S: avx2::Sample>(
                 let (Some(a), Some(b)) = (window(first, c), window(second, c)) else {
                     return false;
                 };
-                let values = S::filter8x2(
-                    token,
-                    [&a.0, &b.0],
-                    [&a.1, &b.1],
-                    vectors,
-                    reads_luma,
-                    max_sample,
-                );
+                let values = S::filter8x2(token, [&a.0, &b.0], [&a.1, &b.1], vectors, max_sample);
                 let (low, high) = values.split_at(8);
                 if let Some(slot) = output
                     .get_mut(first * params.output_stride + c..)

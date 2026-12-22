@@ -14,24 +14,6 @@ fn fl(ty: u8, x: u8, seq: u32) -> Vec<u8> {
 
 #[test]
 fn rap_replay_layers_batch_1() {
-    use crate::options::{ExternalHlsMode, ExternalHlsSet, ValidationOptions};
-    let mfh_d = obus![
-        td_and_seq(0),
-        multi_frame_header_obu(0),
-        td(),
-        frame_obu_mfh_ref(CLK_HEADER, 1)
-    ];
-    check_msg(&mfh_d, RAP_RULE, "multi-frame header");
-    let opts = ValidationOptions {
-        external_hls: ExternalHlsMode::Provided(
-            ExternalHlsSet::new().with_operating_point_set(31, 0),
-        ),
-    };
-    assert!(
-        !validate_opts(&mfh_d, &opts)
-            .errors()
-            .any(|d| d.rule_id == RAP_RULE && d.message.contains("multi-frame header"))
-    );
     let pre = obus![
         td(),
         global_ops_obu(false, 0, 2),

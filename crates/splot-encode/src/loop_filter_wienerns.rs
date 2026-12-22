@@ -245,9 +245,7 @@ impl Search<'_> {
         ),
         pc_classes: &mut Option<PcWienerClassMap>,
     ) -> Result<Choice> {
-        let filter = self.seq.filter.ok_or(Error::Unsupported {
-            what: "a sequence header without filter config",
-        })?;
+        let filter = self.seq.filter;
         let luma_off = &FrameFilterParams {
             lr_luma_unit_size: None,
             ..*pc
@@ -474,9 +472,7 @@ impl Search<'_> {
         ),
         base_luma_unit: u32,
     ) -> Result<Choice> {
-        let filter = self.seq.filter.ok_or(Error::Unsupported {
-            what: "a sequence header without filter config",
-        })?;
+        let filter = self.seq.filter;
         if preset.wiener_ns_chroma == 0
             || filter.lr_uv_wiener_nonsep_disabled
             || off.plane(PlaneId::U).is_none()
@@ -754,11 +750,7 @@ impl Search<'_> {
             source: self.source,
             sources,
             pool: self.pool,
-            cfl: self
-                .seq
-                .intra
-                .as_ref()
-                .map_or(0, |intra| intra.cfl_ds_filter_index),
+            cfl: self.seq.intra.cfl_ds_filter_index,
         }
     }
 
@@ -1332,14 +1324,8 @@ fn chroma_luma<'s>(
         mi_rows: cdef.info().storage_luma_size().height().div_ceil(4),
         cfl_ds_filter_index: input.cfl,
     };
-    let samples = wiener_ns_chroma_luma_window_with(
-        backend,
-        crate::kernel_selection(),
-        &window,
-        &luma_rows,
-        scratch,
-    )
-    .map_err(coding("restoration luma"))?;
+    let samples = wiener_ns_chroma_luma_window_with(backend, &window, &luma_rows, scratch)
+        .map_err(coding("restoration luma"))?;
     Ok(Window {
         samples,
         width: rect.width() + 2 * CHROMA_RADIUS,

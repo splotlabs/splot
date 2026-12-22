@@ -170,8 +170,8 @@ impl LayerState {
         }
     }
     /// Applies the configuration of a complete temporal unit. Returns whether it changed.
-    fn end_temporal_unit(&mut self, external: bool) -> bool {
-        self.content.end_temporal_unit(external);
+    fn end_temporal_unit(&mut self) -> bool {
+        self.content.end_temporal_unit();
         let Some((info, max_mlayer)) = self.configured.take() else {
             return false;
         };
@@ -217,7 +217,6 @@ pub struct Parser {
     /// Offset of the first OBU of the current temporal unit.
     unit_offset: Option<ByteOffset>,
     access: UnitAccess,
-    external: bool,
     /// See [`Parser::accept_invalid_payload_ends`].
     accepts_invalid_ends: bool,
 }
@@ -269,13 +268,6 @@ impl Parser {
     /// A sequence header OBU with the same ID replaces it.
     pub fn provide_sequence_header(&mut self, xlayer: ExtendedLayerId, header: SequenceHeader) {
         self.store_sequence(xlayer, header, None);
-    }
-
-    /// States that a container or application can have configuration that the parser does not
-    /// know. A layer without a content interpretation OBU then has an unavailable content
-    /// interpretation and not the default one. [`Self::reset`] also forgets this.
-    pub const fn expect_external_configuration(&mut self) {
-        self.external = true;
     }
 
     /// Uses sequence headers and multi-frame headers whose syntax is complete but whose trailing
@@ -420,10 +412,7 @@ impl Parser {
                 let seq = layer.as_ref().and_then(|l| l.sequence(l.active?));
                 hdr.finish(ExtendedLayerId::from_bits(x), seq.map(|s| &s.header));
             }
-            if layer
-                .as_mut()
-                .is_some_and(|l| l.end_temporal_unit(self.external))
-            {
+            if layer.as_mut().is_some_and(|l| l.end_temporal_unit()) {
                 facts.changed_layers.insert(ExtendedLayerId::from_bits(x));
             }
         }
@@ -671,9 +660,6 @@ impl Parser {
         let mut core = init_core_from_prefix(prefix, header.obu_type, first_picture_in_tu);
         let mut reader = BitReader::new(obu.payload, obu.payload_offset());
         let parsed = reader.skip_bits(prefix_bits).and_then(|()| {
-            if !sequence.is_core_ready() {
-                return Ok(());
-            }
             parse_core_body_observed(
                 &mut reader,
                 &mut core,

@@ -157,7 +157,7 @@ inter_fns! {
         Ok(MvReadConfig::inter(core.inter.as_ref().and_then(|i| i.mv_precision).ok_or(DecodeHeaderStateError::MissingInterMotionVectorPrecision)?.av2_code()));
     /// The frame-level AV2 § 5.20.7.13 `is_mvd_sign_derive_allowed` guards.
     pub fn frame_mvd_sign_derivation_allowed(sequence: &SequenceHeader, core: &FrameHeaderCore, frame_config: MvReadConfig) -> bool =>
-        sequence.inter.as_ref().is_some_and(|i| i.enable_mvd_sign_derive)
+        sequence.inter.enable_mvd_sign_derive
             && !effective_allow_screen_content_tools(core) && frame_config.precision() <= MV_PRECISION_QUARTER_PEL;
     /// AV2 § 5.20.7.13 `is_mvd_sign_derive_allowed` of a block whose frame passes `frame_mvd_sign_derivation_allowed` as `frame_allowed`.
     pub const fn inter_mvd_sign_derivation_allowed(frame_allowed: bool, single_mode: u8, use_amvd: bool, config: MvReadConfig) -> bool =>
@@ -234,7 +234,7 @@ inter_fns! {
     pub(super) fn wedge_index(angle: u8, dist: u8) -> Result<u8> =>
         WEDGE_ANGLE_DIST_TO_INDEX.get(usize::from(angle)).and_then(|r| r.get(usize::from(dist))).and_then(|&i| u8::try_from(i).ok()).ok_or_else(inter_wedge_state_error);
     fn read_warp_delta_syntax(cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, sequence: &SequenceHeader, b_size: usize, ref_warp_idx: usize, tile_offset: ByteOffset) -> Result<WarpDeltaSyntax> => {
-        let six_param = sequence.inter.as_ref().is_some_and(|i| i.enable_six_param_warp_delta) && ref_warp_idx == 1;
+        let six_param = sequence.inter.enable_six_param_warp_delta && ref_warp_idx == 1;
         if !six_param && ref_warp_idx != 0 { return Ok(WarpDeltaSyntax { deltas: None, six_param }); }
         let high = read_sym(cdfs, symbols, TileCdfSelector::WarpPrecision { block_size: b_size }, tile_offset)? != 0;
         let mut deltas = [0i32; 4];

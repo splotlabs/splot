@@ -37,13 +37,7 @@ pub(super) fn cells(
             KernelSource::generic(isa),
             (&exp, ()),
             |out| {
-                eight_bit::put(
-                    backend,
-                    crate::wide_kernels::KernelSelection::default(),
-                    black_box(first),
-                    out,
-                    st,
-                );
+                eight_bit::put(backend, black_box(first), out, st);
             },
         );
         return;
@@ -157,17 +151,11 @@ pub(super) fn cells(
             )
         },
     );
-    if let Some(v4) = crate::wide_kernels::test_support::native_avx512()
+    if let Some(v4) = crate::wide_kernels::test_support::avx512_backend()
+        .and_then(splot_core::simd::SimdBackend::avx512_v4)
         && bw == 8
     {
         let src512 = KernelSource::NativeSimd("avx512");
-        case.measure(
-            "byte-put",
-            ("avx512-cell", "subpel.byte-put.cell.avx512", false),
-            src512,
-            (&exp, true),
-            |out| crate::avx512_v4::subpel_u8_put(v4, black_box(first), out, st),
-        );
         case.measure(
             "compound-direct",
             ("avx512-cell", "subpel.compound.cell.avx512", false),

@@ -230,10 +230,6 @@ fn frame_header_core_cases_1() {
         "frame-header/sef-trailing-bits-invalid" =>
             [td_and_frame_core_seq(FrameCoreSeq::base()), bad_trail] => true;
     }
-    assert_no_err(
-        &validate_opts(&missing, &ext_hls_empty()),
-        "frame-header/film-grain-model-unavailable",
-    );
 }
 
 #[test]

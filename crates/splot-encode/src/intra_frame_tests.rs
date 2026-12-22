@@ -113,7 +113,6 @@ fn effective_rows_match_the_frame_coder() -> Result<()> {
         let resolved = config.resolve()?;
         let coder = IntraFrameCoder::new(&config.coded())?;
         assert_eq!(resolved.normal.params, coder.preset);
-        assert_eq!(resolved.screen.as_ref().map(|row| row.params), coder.screen);
         assert_eq!((resolved.coded_width, resolved.coded_height), (640, 360));
         assert_eq!(resolved.resolution, ResolutionClass::Sd);
 
@@ -369,7 +368,7 @@ fn parity_hiding_streams_decode_to_the_encoder_recon_on_any_thread_count() {
             let mut config = config.clone();
             config.threads = splot_parallel::ThreadCount::from(threads);
             let mut coder = IntraFrameCoder::with_preset(&config, params).unwrap();
-            let tq = coder.sequence.transform_quant_entropy.unwrap();
+            let tq = coder.sequence.transform_quant_entropy;
             assert!(tq.enable_parity_hiding);
             (0..4)
                 .map(|index| {
@@ -459,7 +458,7 @@ fn tcq_streams_decode_to_the_encoder_recon_on_any_thread_count() {
                 let mut config = config.clone();
                 config.threads = splot_parallel::ThreadCount::from(threads);
                 let mut coder = IntraFrameCoder::with_preset(&config, params).unwrap();
-                assert!(coder.sequence.transform_quant_entropy.unwrap().enable_tcq);
+                assert!(coder.sequence.transform_quant_entropy.enable_tcq);
                 (0..4)
                     .map(|index| {
                         let plan = crate::gop::plan(index, config.keyint);
@@ -866,8 +865,7 @@ fn tcq_frames_follow_the_preset() {
     let tq = IntraFrameCoder::with_preset(&config, off)
         .unwrap()
         .sequence
-        .transform_quant_entropy
-        .unwrap();
+        .transform_quant_entropy;
     assert!(!tq.enable_tcq && !tq.choose_tcq_per_frame);
     let base = Levels::by_frame([true, true, false, false]);
     assert!(PRESETS[..10].iter().all(|params| params.tcq == base));

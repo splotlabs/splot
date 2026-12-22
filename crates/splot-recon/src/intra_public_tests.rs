@@ -13,20 +13,20 @@ use crate::intra_smooth::{
     predict_intra_smooth_rect_into_with as smooth_into,
 };
 use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
-use splot_core::simd::{ResolvedBackend, SimdPolicy};
+use splot_core::simd::{SelectedBackend, SimdBackend, SimdPolicy};
 
 const GUARD: u16 = 165;
 
-fn table_source(be: SimdBackend, sel: KernelSelection) -> (&'static str, KernelSource<'static>) {
-    if sel == KernelSelection::default() {
-        ("fearless", KernelSource::generic(be.kind().as_str()))
-    } else {
-        ("wide-table", KernelSource::generic("avx512"))
-    }
+fn table_source(be: SimdBackend) -> (&'static str, KernelSource<'static>) {
+    let path = match be.kind() {
+        SelectedBackend::Avx512 => "wide-table",
+        _ => "fearless",
+    };
+    (path, KernelSource::generic(be.kind().as_str()))
 }
 
 fn case<T: ReconSample, R: PartialEq + core::fmt::Debug>(
-    (pol, res): (SimdPolicy, ResolvedBackend),
+    (pol, res): (SimdPolicy, SimdBackend),
     label: &str,
     desc: &str,
     (path, src): (&str, KernelSource<'_>),
@@ -84,13 +84,8 @@ fn samples(len: usize, depth: BitDepth) -> Vec<u16> {
         .collect()
 }
 
-fn run<T: ReconSample>(sel @ (_, res): (SimdPolicy, ResolvedBackend), depth: BitDepth) {
-    let (be, ks, bits, bytes) = (
-        res.backend(),
-        KernelSelection::of(res),
-        depth.bits(),
-        size_of::<T>(),
-    );
+fn run<T: ReconSample>(sel @ (_, be): (SimdPolicy, SimdBackend), depth: BitDepth) {
+    let (base, bits, bytes) = (be.without_avx512(), depth.bits(), size_of::<T>());
     let cast =
         |src: &[u16]| -> Vec<T> { src.iter().map(|&v| T::try_from_u16(v).unwrap()).collect() };
     for (bw, bh) in [(8usize, 8usize), (16, 16), (32, 16), (4, 4)] {
@@ -121,13 +116,12 @@ fn run<T: ReconSample>(sel @ (_, res): (SimdPolicy, ResolvedBackend), depth: Bit
                 sel,
                 &lbl,
                 &desc,
-                table_source(be, paeth_kernel(ks, size)),
+                table_source(paeth_kernel(be, size)),
                 input[..bw + bh].iter().copied().chain([corner.to_u16()]),
                 (&rf, ()),
                 |out| {
                     paeth_into(
                         be,
-                        ks,
                         depth,
                         size,
                         IntraPaethEdges::new(&lt, &ab, corner),
@@ -139,9 +133,9 @@ fn run<T: ReconSample>(sel @ (_, res): (SimdPolicy, ResolvedBackend), depth: Bit
             );
         }
         if matches!((bw, bh), (8, 8) | (16, 16)) {
-            let route = ("fearless", KernelSource::generic(be.kind().as_str()));
+            let route = ("fearless", KernelSource::generic(base.kind().as_str()));
             #[cfg(target_arch = "x86_64")]
-            let route = if smooth_avx2_token::<T>(be).is_some() {
+            let route = if smooth_avx2_token::<T>(base).is_some() {
                 ("byte", KernelSource::NativeSimd("avx2"))
             } else {
                 route
@@ -171,7 +165,9 @@ fn run<T: ReconSample>(sel @ (_, res): (SimdPolicy, ResolvedBackend), depth: Bit
                     route,
                     input[..=bh].iter().chain(&input[bh..=bh + bw]).copied(),
                     (&rf, ()),
-                    |out| smooth_into(be, depth, size, mode, edges, out, bw).unwrap(),
+                    |out| {
+                        smooth_into(base, depth, size, mode, edges, out, bw).unwrap();
+                    },
                 );
             }
         }
@@ -190,10 +186,10 @@ fn run<T: ReconSample>(sel @ (_, res): (SimdPolicy, ResolvedBackend), depth: Bit
                 sel,
                 &lbl,
                 &desc,
-                table_source(be, palette_kernel(ks, map.len())),
+                table_source(palette_kernel(be, map.len())),
                 colors.into_iter().chain(map.iter().map(|&v| u16::from(v))),
                 (&rf, *map.iter().max().unwrap()),
-                |out| predict_intra_palette_into_with(be, ks, &colors, &map, out).unwrap(),
+                |out| predict_intra_palette_into_with(be, &colors, &map, out).unwrap(),
             );
         }
     }
@@ -207,13 +203,13 @@ fn kernel_timing_public_intra() {
     run::<u16>(sel, BitDepth::Ten);
 }
 
-fn frame_smooth<T: ReconSample>((pol, res): (SimdPolicy, ResolvedBackend), depth: BitDepth) {
+fn frame_smooth<T: ReconSample>((pol, res): (SimdPolicy, SimdBackend), depth: BitDepth) {
     use crate::{
         CurrentFrameWorkspace, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneId, PlaneRect,
         PlaneSize,
     };
     let (be, size, plane, fw, fh, bits) = (
-        res.backend(),
+        res.without_avx512(),
         IntraRectBlockSize::new(3, 3).unwrap(),
         PlaneId::Y,
         16,
