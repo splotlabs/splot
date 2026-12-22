@@ -413,7 +413,8 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
                 let border = if pl.extend_borders { pl.border } else { 0 };
                 let (lead, coded_len) = (pl.lead(), pl.storage_size.height() * pl.stride);
                 let origin = pl.coded_origin - lead;
-                let (raw, len) = pl.samples.backing_mut_for_publication(lead, origin, coded_len);
+                let (raw, len) = pl.samples.backing_mut_for_publication(lead, origin, coded_len)
+                    .ok_or_else(|| bounds_err("workspace coded rows lie outside their backing"))?;
                 Ok((raw, len, origin, pl.stride, pl.storage_size, border))
             })?;
             Ok([Some(y), u, v])
