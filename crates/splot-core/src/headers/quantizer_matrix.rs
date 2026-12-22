@@ -13,7 +13,14 @@ const INITIAL_QM_QUANT: u8 = 32;
 pub_enums! {
     /// Fundamental quantizer-matrix transform shapes `Fundamental_Tx_Size[3]` (AV2 § 5.4.11).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum FundamentalQmTransform { Tx8x8, Tx8x4, Tx4x8 }
+    pub enum FundamentalQmTransform {
+        /// `TX_8X8`: 8 columns and 8 rows.
+        Tx8x8,
+        /// `TX_8X4`: 8 columns and 4 rows.
+        Tx8x4,
+        /// `TX_4X8`: 4 columns and 8 rows.
+        Tx4x8,
+    }
 }
 impl FundamentalQmTransform {
     /// The three fundamental transforms in `Fundamental_Tx_Size` order.
@@ -40,25 +47,46 @@ pub_structs! {
     #[derive(Debug, Clone, PartialEq, Eq)]
     #[non_exhaustive]
     pub struct QuantizerMatrixObu {
-        pub qm_bit_map: u16, pub chroma_info_present: bool, pub num_planes: u8,
+        /// Bit `1 << level` is set for each entry in `levels`; 0 resets all levels.
+        pub qm_bit_map: u16,
+        /// `qm_chroma_info_present_flag`.
+        pub chroma_info_present: bool,
+        /// Planes with a matrix: 3 with chroma, 1 without.
+        pub num_planes: u8,
+        /// New matrices in the order of their levels.
         pub levels: Vec<QuantizerMatrixLevel>,
     }
     /// One quantizer-matrix level selected by a set bit of `qm_bit_map` (AV2 § 5.13).
     #[derive(Debug, Clone, PartialEq, Eq)]
     #[non_exhaustive]
     pub struct QuantizerMatrixLevel {
-        pub level: u8, pub is_default: bool, pub matrices: Option<Vec<UserDefinedQmTransform>>,
+        /// Level that the matrices replace, 0 to 14.
+        pub level: u8,
+        /// `qm_is_default_flag`: the level goes back to the default matrices.
+        pub is_default: bool,
+        /// Matrices for each fundamental transform; `None` with `is_default`.
+        pub matrices: Option<Vec<UserDefinedQmTransform>>,
     }
     /// One fundamental-transform matrix set within a user-defined QM level (AV2 § 5.4.11).
     #[derive(Debug, Clone, PartialEq, Eq)]
     #[non_exhaustive]
     pub struct UserDefinedQmTransform {
-        pub transform: FundamentalQmTransform, pub planes: Vec<UserDefinedQmPlane>,
+        /// Transform shape of the matrices.
+        pub transform: FundamentalQmTransform,
+        /// Matrices for Y, U and V, or only for Y.
+        pub planes: Vec<UserDefinedQmPlane>,
     }
     /// Single user-defined quantizer matrix plane (AV2 § 5.4.11).
     #[derive(Debug, Clone, PartialEq, Eq)]
     #[non_exhaustive]
-    pub struct UserDefinedQmPlane { pub width: u8, pub height: u8, pub values: Vec<u8> }
+    pub struct UserDefinedQmPlane {
+        /// Columns, 4 or 8.
+        pub width: u8,
+        /// Rows, 4 or 8.
+        pub height: u8,
+        /// Weights row by row.
+        pub values: Vec<u8>,
+    }
 }
 impl QuantizerMatrixObu {
     /// Builds a `QuantizerMatrixObu`, deriving `num_planes` from `chroma_info_present` (§ 5.13).

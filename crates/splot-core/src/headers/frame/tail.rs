@@ -10,7 +10,14 @@ pub_enums! {
     /// Transform mode (`TxMode`, AV2 § 5.18.8.1).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[non_exhaustive]
-    pub enum TxMode { Only4x4, Largest, Select }
+    pub enum TxMode {
+        /// `ONLY_4X4`: only 4x4 transforms, for lossless frames.
+        Only4x4,
+        /// `TX_MODE_LARGEST`: the largest transform that fits in the block.
+        Largest,
+        /// `TX_MODE_SELECT`: each block signals its transform size.
+        Select,
+    }
 }
 enum_labels! {
     /// Returns a stable snake-case label for tools and JSON output.
@@ -19,6 +26,7 @@ enum_labels! {
 pub_structs! {
     /// Parsed `film_grain_config()` (AV2 § 5.18.10.1).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+    #[expect(missing_docs, reason = "the fields are syntax elements of § 5.18.10.1")]
     pub struct FilmGrainConfig {
         pub apply_grain: bool,
         #[serde(skip_serializing_if = "Option::is_none")] pub fgm_id: Option<u8>,
@@ -26,6 +34,7 @@ pub_structs! {
     }
     /// Parsed § 5.18.2 intra-tail structures.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[expect(missing_docs, reason = "the fields are syntax elements and variables of § 5.18.2")]
     pub struct FrameHeaderTail {
         pub tx_mode: TxMode, pub reference_select: bool, pub skip_mode_present: bool,
         pub allow_bawp: bool, pub allow_warpmv_mode: bool, pub reduced_tx_set: u8,
@@ -33,6 +42,7 @@ pub_structs! {
     }
     /// Sequence/frame inputs consumed by `film_grain_config()` (AV2 § 5.18.10.1).
     #[derive(Debug, Clone, Copy)]
+    #[expect(missing_docs, reason = "the fields are syntax elements of §§ 5.4.1 and 5.18.2")]
     pub struct FrameTailInput {
         pub film_grain_params_present: bool, pub single_picture_header_flag: bool,
         pub immediate_output_frame: bool, pub implicit_output_frame: bool,
