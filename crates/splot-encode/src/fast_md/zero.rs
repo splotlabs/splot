@@ -14,7 +14,7 @@ use crate::tile_writer::TileWriterError;
 
 const TX_SIZES: usize = splot_core::tables::conversion::TX_WIDTH_LOG2.len();
 
-/// Cached per-(qindex, segment, ddt, rounding) zero-skip thresholds (`fast_md >= 2`).
+/// Cached per-(qindex, rounding, segment, ddt) zero-skip thresholds (`fast_md >= 2`).
 #[derive(Default)]
 pub(crate) struct FastZeroCache {
     enabled: bool,
@@ -96,9 +96,7 @@ impl FastZeroCache {
     }
 
     pub(crate) const fn take_last_eob(&mut self) -> Option<usize> {
-        let eob = self.last_eob;
-        self.last_eob = None;
-        eob
+        self.last_eob.take()
     }
 
     pub(crate) const fn is_screen(&self) -> bool {
