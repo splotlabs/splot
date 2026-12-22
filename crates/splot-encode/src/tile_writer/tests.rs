@@ -263,8 +263,8 @@ impl RandomLevels {
     fn uncoded(&self, syntax: &mut IntraTileSyntax, tx: &TransformBlock) -> Result<usize> {
         Ok(syntax
             .allowed_luma_tx_types(tx)?
-            .into_iter()
-            .filter(|&t| !self.coverage.coded.contains_key(&(tx.tx_size, t as u8)))
+            .iter()
+            .filter(|&&t| !self.coverage.coded.contains_key(&(tx.tx_size, t as u8)))
             .count())
     }
 
@@ -1268,15 +1268,12 @@ fn reused_transform_type_storage_shrinks_to_the_inferred_set() {
         small = syntax.children(small, Partition::Horz).unwrap()[0];
         small = syntax.children(small, Partition::Vert).unwrap()[0];
     }
-    let mut storage = [TxType::Idtx; _];
     for node in [small, root] {
         let leaf = syntax.leaf(node).unwrap();
         let blocks = syntax.plan_leaf(&leaf, IntraModes::DC).unwrap();
-        let types = syntax
-            .allowed_luma_tx_types_into(&blocks[0], &mut storage)
-            .unwrap();
+        let types = syntax.allowed_luma_tx_types(&blocks[0]).unwrap();
         if node == root {
-            assert_eq!(types, &[TxType::DctDct]);
+            assert_eq!(types[..], [TxType::DctDct]);
         } else {
             assert!(types.len() > 1);
         }

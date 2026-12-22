@@ -107,6 +107,7 @@ pub use splot_decode::encoder_syntax::{
     WARP_DELTA_HIGH_MAX, WARP_DELTA_LOW_MAX, WarpModel, WarpModes,
 };
 pub use tcq::{TCQ_STATES, tcq_index, tcq_next_state, tcq_quantizer};
+pub(crate) use transform::only_type;
 pub use transform::{IST_SETS, Ist, TX_PARTITIONS};
 pub use user_qm::EncoderUserQm;
 pub use warp::WarpOptions;
