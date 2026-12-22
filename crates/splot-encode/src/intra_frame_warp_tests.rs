@@ -359,7 +359,8 @@ fn integer_mv_warp_streams_decode_to_the_encoder_recon() {
 
 /// The warp search of the superblock roots of a zooming inter frame
 /// returns at most `keep` models, cheapest first, each cheaper than the
-/// translational cost it must beat; a cost of zero admits none.
+/// translational cost it must beat, with the rate and the SATD the leaf codes
+/// it with; a cost of zero admits none.
 #[test]
 fn warp_search_keeps_the_cheapest_models_under_the_bar() {
     let config = config(128, 128, BitDepth::Eight, 6, 90);
@@ -423,6 +424,16 @@ fn warp_search_keeps_the_cheapest_models_under_the_bar() {
                     assert!(warps.len() <= keep);
                     assert!(warps.windows(2).all(|pair| pair[0].0 <= pair[1].0));
                     found += warps.len();
+                    for &(cost, warp) in &warps {
+                        let mut sink = crate::rd::coeff_rate::RateSink::adapting();
+                        syntax.price_inter_modes(&leaf, warp, &mut sink)?;
+                        syntax.price_interp_filter(&leaf, warp, &mut sink)?;
+                        let mut coded = motion.bits_cost(sink.bits);
+                        for (tx, samples) in syntax.luma_prediction(&leaf, warp)? {
+                            coded += padded.satd(&tx, &samples)?;
+                        }
+                        assert_eq!(cost, coded, "{warp:?}");
+                    }
                     if let Some(&(cost, _)) = warps.first() {
                         let under = crate::warp::search(
                             syntax,

@@ -56,7 +56,8 @@ pub(crate) fn search(
         rect: crate::mode_decision::leaf_rect(leaf)?,
         found,
         scored: Vec::new(),
-        bases: Vec::new(),
+        bases: [None; WARP_CANDIDATES + 1],
+        predictions: Vec::new(),
         predicted: Vec::new(),
     };
     let base = WarpModes {
@@ -112,6 +113,9 @@ pub(crate) fn search(
     Ok(out)
 }
 
+/// The vector and the model of a warp candidate, `None` for a translation.
+type ResolvedWarp = (MotionVector, Option<[i32; 6]>);
+
 /// The scored warp candidates of one leaf.
 struct Scorer<'a, 'b> {
     syntax: &'a mut IntraTileSyntax,
@@ -120,8 +124,11 @@ struct Scorer<'a, 'b> {
     rect: (usize, usize, usize, usize),
     found: MotionVector,
     scored: Vec<(u64, WarpModes)>,
-    /// The difference base of each base key, see [`base_key`].
-    bases: Vec<(WarpModes, MotionVector)>,
+    /// The difference base of each `WARPMV` candidate, then the one every
+    /// `WARP_NEWMV` model shares.
+    bases: [Option<MotionVector>; WARP_CANDIDATES + 1],
+    /// The luma SATD of each predicted [`ResolvedWarp`].
+    predictions: Vec<(ResolvedWarp, u64)>,
     /// The luma prediction buffer, reused across candidates.
     predicted: Vec<u16>,
 }
@@ -145,29 +152,39 @@ impl Scorer<'_, '_> {
         &mut self,
         modes: &mut WarpModes,
     ) -> core::result::Result<u64, EncoderSyntaxError> {
-        if let Some(target) = modes.mv {
-            let key = base_key(*modes);
-            let base = if let Some(&(_, base)) = self.bases.iter().find(|(seen, _)| *seen == key) {
+        let base = match modes.mv {
+            Some(target) => {
+                let candidate = modes.model == WarpModel::Candidate;
+                let key = if candidate {
+                    modes.warp_idx
+                } else {
+                    WARP_CANDIDATES
+                };
+                let base = match self.bases[key] {
+                    Some(base) => base,
+                    None => self.syntax.warp_base(self.leaf, *modes)?,
+                };
+                self.bases[key] = Some(base);
+                modes.mv = Some(snap_mv(target, base, self.syntax.warp_step(modes)));
                 base
-            } else {
-                let base = self.syntax.warp_base(self.leaf, *modes)?;
-                self.bases.push((key, base));
-                base
-            };
-            modes.mv = Some(snap_mv(target, base, self.syntax.warp_step(modes)));
-        }
-        let prediction = InterPrediction::Warp(*modes);
+            }
+            None => MotionVector::default(),
+        };
         let mut sink = RateSink::adapting();
+        let warp = self
+            .syntax
+            .warp_trial(self.leaf, (*modes, base), &mut sink)?;
+        let model = warp.model();
+        if let Some(&(_, satd)) = self.predictions.iter().find(|(seen, _)| *seen == model) {
+            return Ok(satd + self.motion.bits_cost(sink.bits));
+        }
         self.syntax
-            .price_inter_modes(self.leaf, prediction, &mut sink)?;
-        self.syntax
-            .price_interp_filter(self.leaf, prediction, &mut sink)?;
-        self.syntax
-            .warp_prediction(self.leaf, *modes, &mut self.predicted)?;
+            .warp_prediction(self.leaf, &warp, &mut self.predicted)?;
         let satd = self
             .motion
             .satd(self.rect, &self.predicted)
             .map_err(|_| EncoderSyntaxError::Unsupported("a warp leaf outside the source"))?;
+        self.predictions.push((model, satd));
         Ok(satd + self.motion.bits_cost(sink.bits))
     }
 
@@ -272,23 +289,6 @@ impl Scorer<'_, '_> {
             }
         }
         Ok(())
-    }
-}
-
-/// `modes` with only what its difference base depends on: the `WARPMV`
-/// candidate, or the `RefMvIdx` and precision every `WARP_NEWMV` model
-/// shares.
-fn base_key(modes: WarpModes) -> WarpModes {
-    let candidate = modes.model == WarpModel::Candidate;
-    WarpModes {
-        model: if candidate {
-            WarpModel::Candidate
-        } else {
-            WarpModel::Local
-        },
-        warp_idx: if candidate { modes.warp_idx } else { 0 },
-        mv: None,
-        ..modes
     }
 }
 

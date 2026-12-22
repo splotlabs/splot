@@ -261,8 +261,9 @@ impl EncoderInterTile {
         has_newmv: bool,
         (target, use_amvd): (BlockPrecisionRecord, bool),
     ) -> Result<()> {
+        let start = out.len();
         for pb in 0..PB_MV_PRECISION_SYMBOLS {
-            let mut coded = Vec::new();
+            out.truncate(start);
             let read = block_mv_precision_with(
                 use_per_block_mv_precision(&self.sequence, &self.core),
                 neighbour,
@@ -275,12 +276,11 @@ impl EncoderInterTile {
                         }
                         _ => pb,
                     };
-                    coded.push((selector, value));
+                    out.push((selector, value));
                     value
                 }),
             );
             if read.is_ok_and(|read| read == target) {
-                out.extend(coded);
                 return Ok(());
             }
         }
@@ -308,6 +308,28 @@ impl EncoderInterTile {
     /// Returns the decoder's diagnostic where `compound` sets a flag the
     /// block does not read.
     pub(crate) fn compound_refinement(
+        &self,
+        frontier: &DecodeBlockFrontier,
+        compound: EncoderCompoundMotion,
+    ) -> Result<CompoundRefinement> {
+        let choice = EncoderCompoundMotion {
+            ref_mv_idx: 0,
+            independent_idx: None,
+            mvd: [MotionVector::ZERO; 2],
+            ..compound
+        };
+        let key = (frontier.r, frontier.c, block_size4(frontier), choice);
+        if let Some((last, refinement)) = self.last_refinement.get()
+            && last == key
+        {
+            return Ok(refinement);
+        }
+        let refinement = self.derive_refinement(frontier, choice)?;
+        self.last_refinement.set(Some((key, refinement)));
+        Ok(refinement)
+    }
+
+    fn derive_refinement(
         &self,
         frontier: &DecodeBlockFrontier,
         compound: EncoderCompoundMotion,
@@ -603,14 +625,7 @@ impl EncoderInterTile {
         out.clear();
         let refs = self.num_total_refs();
         let max_drl = self.max_drl_bits_minus_1 as usize + 1;
-        let block = self.block(frontier, motion.refs());
-        let neighbour =
-            block_neighbour_ctx(&self.grid, &self.block(frontier, (SINGLE_REF_FRAME0, None)));
-        let tip_pair = match motion {
-            EncoderMotion::Compound(_) => self.tip_ref_pair(),
-            EncoderMotion::Single(_) | EncoderMotion::Warp(_) | EncoderMotion::Bru { .. } => None,
-        };
-        let mode_ctx = find_mode_ctx_with_tip(&self.grid, &block, tip_pair);
+        let (neighbour, mode_ctx) = self.mode_ctx(&self.block(frontier, motion.refs()));
         let new_mv = mode_ctx.new_mv_context;
         if let EncoderMotion::Compound(compound) = motion
             && compound.skip_mode
