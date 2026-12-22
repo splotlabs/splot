@@ -4,9 +4,9 @@
 use super::*;
 use crate::error::ReconError;
 use crate::wide_kernels::{KernelSelection, test_support::kernel_selections};
-use subpel_predict_block_compound_average_fast_validated_strided_into_with_kernels as fast_avg;
-use subpel_predict_block_compound_average_strided_into_with_kernels as avg_into;
-use subpel_predict_block_compound_intermediate_into_with_kernels as comp_into;
+use subpel_predict_block_compound_average_fast_validated_strided_into_with as fast_avg;
+use subpel_predict_block_compound_average_strided_into_with as avg_into;
+use subpel_predict_block_compound_intermediate_into_with as comp_into;
 use subpel_predict_block_strided_into_with_kernels as strided_into;
 
 mod byte_lanes;

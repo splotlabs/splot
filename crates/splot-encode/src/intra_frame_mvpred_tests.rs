@@ -51,7 +51,7 @@ fn mv_prediction_reaches_the_headers_and_the_decoder() {
     let mut streams = Vec::new();
     for (preset, tools) in [(on, true), (without_mv_prediction(on), false)] {
         let (units, expected, cores, coder) = super::carry::planned_stream(&config, preset);
-        let inter = coder.sequence.inter.unwrap();
+        let inter = coder.sequence.inter;
         assert_eq!(inter.enable_ref_frame_mvs, tools);
         assert_eq!(inter.enable_refmvbank, tools);
         assert_eq!(inter.drl_reorder != DrlReorder::Disabled, tools);
@@ -278,7 +278,7 @@ fn mvd_tools_reach_the_sequence_and_the_decoder() {
     let mut streams = Vec::new();
     for (preset, tools) in [(on, true), (off, false)] {
         let (units, expected, _, coder) = super::carry::planned_stream(&config, preset);
-        let inter = coder.sequence.inter.unwrap();
+        let inter = coder.sequence.inter;
         assert_eq!(inter.enable_adaptive_mvd, tools);
         assert_eq!(inter.enable_mvd_sign_derive, tools);
         assert_eq!(inter.enable_flex_mvres, tools);
@@ -433,8 +433,8 @@ fn sequence_flag_streams_decode_alike_on_any_thread_count() {
             super::carry::planned_stream_of(&config, coder, panning_frame, 150)
         };
         let (one, expected, _, coder) = stream(1);
-        let inter = coder.sequence.inter.unwrap();
-        let tq = coder.sequence.transform_quant_entropy.unwrap();
+        let inter = coder.sequence.inter;
+        let tq = coder.sequence.transform_quant_entropy;
         assert_eq!(
             inter.drl_reorder == DrlReorder::Always,
             preset.drl_reorder_always

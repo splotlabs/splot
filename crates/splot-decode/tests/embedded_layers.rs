@@ -20,9 +20,9 @@ use splot_core::obu::read_obu_header_from_slice;
 use splot_core::span::ByteOffset;
 use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType as O, TemporalLayerId};
 use splot_decode::{
-    DecodeContext, DecodeError as E, DecodeLimitThreshold as LimT, DecodeLimits,
-    DecodeOptions as Opt, Decoder, DecoderSettings as Set, EmbeddedLayerSelection as MSel,
-    FrameDelay, TemporalLayerSelection as TSel, ThreadCount,
+    DecodeError as E, DecodeLimitThreshold as LimT, DecodeLimits, DecodeOptions as Opt, Decoder,
+    DecoderSettings as Set, EmbeddedLayerSelection as MSel, FrameDelay,
+    TemporalLayerSelection as TSel, ThreadCount,
 };
 
 macro_rules! fx {
@@ -150,7 +150,6 @@ test_fns! {
     fn reject_invalid_selections_excess_ids_dependencies_profile_and_missing_lcr() {
         for inv in [MSel::Target(EmbeddedLayerId::from_bits(8)), MSel::OutputMask(0)] {
             let o = Opt::default().with_embedded_layer_selection(inv);
-            assert!(matches!(DecodeContext::plan_bytes(CROSS_8, o), Err(E::InvalidEmbeddedSelection { .. })));
             assert!(matches!(report_with(1, 1, CROSS_8, &o), Err(E::InvalidEmbeddedSelection { .. })));
             assert!(matches!(Decoder::new(Set::default().with_embedded_layer_selection(inv)), Err(E::InvalidEmbeddedSelection { .. })));
         }

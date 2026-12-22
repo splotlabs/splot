@@ -332,27 +332,14 @@ fn strip16_v4<const H: usize, const V: usize>(block: &Block<'_, u16>, sink: &mut
         if V == 0 {
             for r in 0..h {
                 let row = &src[r * stride + c..];
-                let x = if H > 0 {
-                    let Some(s) = row_sums16_v4::<H>(row, &h_weights) else {
-                        return false;
-                    };
-                    interleave16_v4(s)
-                } else {
-                    let Some(s) = row.first_chunk::<16>() else {
-                        return false;
-                    };
-                    _mm512_cvtepu16_epi32(load_u16x16(s))
+                let Some(s) = row_sums16_v4::<H>(row, &h_weights) else {
+                    return false;
                 };
+                let s = interleave16_v4(s);
                 let out = if want_values {
-                    if H > 0 {
-                        _mm512_srai_epi32::<7>(_mm512_add_epi32(x, put_bias))
-                    } else {
-                        x
-                    }
-                } else if H > 0 {
-                    round_v4::<3>(x)
+                    _mm512_srai_epi32::<7>(_mm512_add_epi32(s, put_bias))
                 } else {
-                    _mm512_slli_epi32::<4>(x)
+                    round_v4::<3>(s)
                 };
                 store_i32x16(&mut tmp[r], out);
             }
@@ -440,7 +427,6 @@ fn strip16_v4<const H: usize, const V: usize>(block: &Block<'_, u16>, sink: &mut
 macro_rules! dispatch_hv {
     ($h:expr, $v:expr, $call:ident, $args:tt) => {
         match ($h, $v) {
-            (0, 0) => $call::<0, 0> $args,
             (0, 1) => $call::<0, 1> $args,
             (0, 2) => $call::<0, 2> $args,
             (0, 3) => $call::<0, 3> $args,

@@ -147,12 +147,11 @@ impl FrameCdfSubset {
 
 impl TileCdfSubset {
     crate_getters! {
-        pub(crate) fn row_mut(&mut self, sel: TileCdfSelector) -> Result<&mut [u16], TileCdfError> => self.rows.row_mut(sel);
         pub(crate) fn reset_from_frame(&mut self, frame: &FrameCdfSubset) => self.rows.clone_from(&frame.rows);
         #[cfg(test)] pub(crate) fn with_row_mut<R>(&mut self, sel: TileCdfSelector, f: impl FnOnce(&mut [u16]) -> R) -> Result<R, TileCdfError> => Ok(f(self.rows.row_mut(sel)?));
     }
     pub_getters! {
-        "Mutable row slice for encoder use." fn encoder_row_mut(&mut self, sel: TileCdfSelector) -> Result<&mut [u16], TileCdfError> => self.rows.row_mut(sel);
+        "Mutable row slice." fn row_mut(&mut self, sel: TileCdfSelector) -> Result<&mut [u16], TileCdfError> => self.rows.row_mut(sel);
         "Copies every row of `other` in place." fn copy_from(&mut self, other: &Self) => self.rows.clone_from(&other.rows);
         "Address and `u16` length of the row table." fn rows_span(&self) -> (usize, usize) => (core::ptr::from_ref::<TileCdfRows>(&self.rows).addr(), size_of::<TileCdfRows>() / size_of::<u16>());
     }

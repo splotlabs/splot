@@ -187,8 +187,7 @@ fn disabled_restoration_tools_are_never_coded() {
         let filter = IntraFrameCoder::with_preset(&config, preset)
             .unwrap()
             .sequence
-            .filter
-            .unwrap();
+            .filter;
         assert_eq!(
             [
                 filter.lr_pc_wiener_disabled,

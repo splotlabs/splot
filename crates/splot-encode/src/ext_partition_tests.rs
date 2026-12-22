@@ -135,7 +135,7 @@ fn sequence_flags_follow_the_preset_level() {
             ..*EXT
         }));
         let coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
-        let partition = coder.sequence.partition.unwrap();
+        let partition = coder.sequence.partition;
         assert_eq!(
             (
                 partition.enable_ext_partitions,

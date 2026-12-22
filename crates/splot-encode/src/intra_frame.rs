@@ -647,13 +647,7 @@ pub(crate) fn check_frame_setup(config: &Config, preset: &PresetParams) -> Resul
 }
 
 pub(crate) fn sequence_view(params: &EncoderStreamParams) -> Result<SequenceHeader> {
-    let sequence = build_encoder_sequence_header(params).map_err(coding("sequence header"))?;
-    if !sequence.is_core_ready() {
-        return Err(Error::Unsupported {
-            what: "an incomplete sequence header",
-        });
-    }
-    Ok(sequence)
+    build_encoder_sequence_header(params).map_err(coding("sequence header"))
 }
 
 /// The sequence header of the stream and empty references.

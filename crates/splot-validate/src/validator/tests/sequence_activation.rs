@@ -43,11 +43,4 @@ fn sequence_activation_cases_1() {
         "hls/unavailable-multi-frame-header" =>
             [td_and_seq_header(0, 1, 1), malformed_tail_mfh_obu(1, 0), frame_obu_mfh_ref(CLK_HEADER, 2)] => true;
     }
-    assert_no_err(
-        &validate_opts(
-            &obus![td(), frame_obu_mfh_ref(CLK_HEADER, 2)],
-            &ext_hls_seq(0),
-        ),
-        "hls/unavailable-multi-frame-header",
-    );
 }

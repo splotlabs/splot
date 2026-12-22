@@ -249,7 +249,7 @@ test_fns! {
         let act = buf.header.lr_frame_filter_taps.as_ref().unwrap();
         assert_eq!((act.as_ptr(), act[0]), (spare, NO_LR_FRAME_FILTER_TAPS));
 
-        seq.filter.as_mut().unwrap().enable_ccso = true;
+        seq.filter.enable_ccso = true;
         let ccso_f = |seed: u8| {
             let mut hdr = base_hdr.clone();
             for pl in &mut hdr.ccso_params.as_mut().unwrap().planes { pl.ccso_scale_idx = Some(seed & 3); }

@@ -49,15 +49,7 @@ pub(crate) fn parse_tile_info_with_reader<O: SyntaxObserver>(
     is_bridge: bool,
     tip_frame_as_output: bool,
 ) -> Result<TileInfo> {
-    let (Some(partition), Some(tq), Some(tile)) = (
-        seq.partition.as_ref(),
-        seq.transform_quant_entropy.as_ref(),
-        seq.tile.as_ref(),
-    ) else {
-        return Err(Error::Unimplemented {
-            feature: "AV2-5.18.7-SEGMENTATION-TILING",
-        });
-    };
+    let (partition, tq, tile) = (&seq.partition, &seq.transform_quant_entropy, &seq.tile);
     sr.in_struct("tile_info", Some("5.18.7.2"), |sr| {
         let sb_size = partition.frame_sb_size(frame_is_intra);
         let (sb4x4, sb_shift) = (num_4x4_blocks_wide(sb_size), mi_width_log2(sb_size));
@@ -248,7 +240,7 @@ mod tests {
     }
     fn seq_tile(present: bool, allow_change: bool, params: Option<TileParams>) -> SequenceHeader {
         let mut seq = base_seq();
-        let t = seq.tile.as_mut().unwrap();
+        let t = &mut seq.tile;
         (
             t.seq_tile_info_present_flag,
             t.allow_tile_info_change,
@@ -354,7 +346,7 @@ mod tests {
             (false, 1, None, 0)
         );
         let mut seq_avg = base_seq();
-        let tq = seq_avg.transform_quant_entropy.as_mut().unwrap();
+        let tq = &mut seq_avg.transform_quant_entropy;
         (tq.enable_avg_cdf, tq.avg_cdf_type) = (true, 1);
         let (i5, u6) = run(
             &seq_avg,
@@ -397,7 +389,7 @@ mod tests {
                 ..uniform_2x2()
             }),
         );
-        let t = seq.tile.as_mut().unwrap();
+        let t = &mut seq.tile;
         (t.seq_sb_col_starts, t.seq_sb_row_starts) =
             (std::sync::Arc::from([0, 2]), std::sync::Arc::from([0, 2]));
         let (res, used) = run(
@@ -424,7 +416,7 @@ mod tests {
             run(&seq, &[], 256, 256, false, false).0,
             Err(Error::UnexpectedEof { .. })
         ));
-        seq.tile.as_mut().unwrap().allow_tile_info_change = Some(true);
+        seq.tile.allow_tile_info_change = Some(true);
         let i = run(
             &seq,
             &bits_bytes(|b| {
@@ -475,11 +467,11 @@ mod proptests {
             let mut seq = base_seq();
             seq.general.seq_tier = if tier_high { Tier::High } else { Tier::Main };
             seq.general.seq_level_idx = LevelIdx::from_bits(level);
-            let part = seq.partition.as_mut().unwrap();
+            let part = &mut seq.partition;
             (part.use_128x128_superblock, part.use_256x256_superblock) = (sb == 1, sb == 2);
-            let tq = seq.transform_quant_entropy.as_mut().unwrap();
+            let tq = &mut seq.transform_quant_entropy;
             (tq.enable_avg_cdf, tq.avg_cdf_type) = (enable_avg_cdf, avg_cdf_type);
-            seq.tile = Some(SequenceTileConfig {
+            seq.tile = SequenceTileConfig {
                 seq_tile_info_present_flag: present,
                 allow_tile_info_change: Some(allow_change),
                 params: has_params.then_some(TileParams {
@@ -488,7 +480,7 @@ mod proptests {
                 }),
                 seq_sb_col_starts: std::sync::Arc::from(seq_sb_col_starts),
                 seq_sb_row_starts: std::sync::Arc::from(seq_sb_row_starts),
-            });
+            };
             let _ = parse_tile_info(&mut reader_at_zero(&data), &seq, FrameSize::new(w, h), is_intra, is_bridge, tip);
         }
     }

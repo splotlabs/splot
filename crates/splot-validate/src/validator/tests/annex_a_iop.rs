@@ -46,18 +46,6 @@ fn annex_a_iop_batch_1() {
     );
     chk!(sec "annex-a/lcr-required-for-iop", "A.2"; td(), &glcr, annex_b_obu(0x04, &seq_header_payload_lcr_ref(0, 2, 0, false, true, 0, 1)), &f0, &f_m1);
     chk!(ok "annex-a/lcr-required-for-iop"; td(), &glcr, annex_b_obu(0x04, &seq_header_payload_lcr_ref(0, 2, 0, false, true, 1, 1)), &f0, &f_m1);
-    let two = obus![
-        td(),
-        seq_header_obu_ptl(0, 0, 0, 0, false, true),
-        &f0,
-        seq_header_obu_ptl(1, 1, 0, 0, false, true),
-        frame_obu_direct_seq_ref_layer(4, 0, 0, 1, 1)
-    ];
-    assert!(
-        !validate_opts(&two, &ext_hls_seq(0))
-            .errors()
-            .any(|d| d.rule_id.starts_with("annex-a/") && d.rule_id.ends_with("-for-iop"))
-    );
     let res = obus![
         td(),
         annex_b_obu(
@@ -91,7 +79,6 @@ fn annex_a_iop_batch_2() {
         &f0
     ];
     check_sec(&p0_m1, rule, "A.2");
-    assert_no_err(&validate_opts(&p0_m1, &ext_hls_seq(0)), rule);
     chk!(sec rule, "A.2"; td(), annex_b_obu(0x04, &seq_header_payload_lcr_ref(0, 1, 0, false, true, 0, 1)), &f0, seq_header_obu_ptl(1, 1, 1, 0, false, true), &f1);
     chk!(ok rule; td(), seq_header_obu_ptl(0, 0, 0, 0, false, true), &f0);
     chk!(ok rule; td(), annex_b_obu(0x04, &seq_header_payload_lcr_ref(0, 2, 0, false, true, 0, 1)), &f0, seq_header_obu_ptl(1, 1, 2, 0, false, true), &f1);

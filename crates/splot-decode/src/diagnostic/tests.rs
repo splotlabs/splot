@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use crate::bitstream::byte_stream::plan_byte_stream as plan;
+use crate::test_support::frame_candidates;
 use crate::{
     DecodeDiagnosticDetails as Det, DecodeDiagnosticReport, DecodeError as E,
     DecodeLimitName as Lim, DecodeLimitThreshold as LimT, DecodeLimits, DecodeOptions as Opt,
@@ -21,7 +21,7 @@ fn diag(err: &E, rule: &str, sec: Option<&str>) -> Det {
 #[test]
 fn resource_limit_report_has_measured_values() {
     let opts = Opt::new(DecodeLimits::unlimited().with_max_obus(LimT::Max(0)));
-    let err = plan(&[1, 8], &opts).unwrap_err();
+    let err = frame_candidates(&[1, 8], &opts).unwrap_err();
     let Det::ResourceLimit(d) = diag(&err, RESOURCE_LIMIT_RULE_ID, Some("5.2.1")) else {
         unreachable!()
     };
@@ -31,8 +31,8 @@ fn resource_limit_report_has_measured_values() {
 }
 
 #[test]
-fn unsupported_structure_report_uses_planner_metadata() {
-    let err = plan(&[2, 0xD0, 3], &Opt::DEFAULT).unwrap_err();
+fn unsupported_structure_report_uses_stream_metadata() {
+    let err = frame_candidates(&[2, 0xD0, 3], &Opt::DEFAULT).unwrap_err();
     let Det::UnsupportedStructure(d) = diag(&err, UNSUPPORTED_FEATURE_RULE_ID, Some("6.2.2"))
     else {
         unreachable!()
@@ -46,7 +46,7 @@ fn unsupported_structure_report_uses_planner_metadata() {
 
 #[test]
 fn malformed_lr_limit_and_output_error_reports_are_stable() {
-    let err = plan(&[5, 0x10], &Opt::DEFAULT).unwrap_err();
+    let err = frame_candidates(&[5, 0x10], &Opt::DEFAULT).unwrap_err();
     let Det::MalformedSource(d) = diag(&err, MALFORMED_SOURCE_RULE_ID, None) else {
         unreachable!()
     };

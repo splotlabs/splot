@@ -5,16 +5,15 @@
 
 use splot_core::simd::SimdBackend;
 use splot_core::span::ByteOffset;
+#[cfg(test)]
+use splot_recon::wedge_mask_into_with;
 use splot_recon::{
     BitDepth, CurrentFrameSurface, KernelSelection, PlaneId, PlaneRect, ReconError, ReconSample,
-    blend_diff_weighted_i16_with, blend_diff_weighted_u8_with_kernels,
-    blend_diff_weighted_wide_with_kernels, blend_mask_strided_i16_with, blend_mask_strided_u8_with,
-    blend_mask_strided_wide_with, blend_mask_u8_with_kernels, blend_mask_wide_with_kernels,
-    subpel_predict_block_compound_intermediate_into_with_kernels, wedge_mask_into_with_kernels,
-    wedge_mask_strided,
+    blend_diff_weighted_i16_with, blend_diff_weighted_u8_with, blend_diff_weighted_wide_with,
+    blend_mask_strided_i16_with, blend_mask_strided_u8_with, blend_mask_strided_wide_with,
+    blend_mask_u8_with, blend_mask_wide_with, subpel_predict_block_compound_intermediate_into_with,
+    wedge_mask_into_with_kernels, wedge_mask_strided,
 };
-#[cfg(test)]
-use splot_recon::{blend_diff_weighted_wide_with, wedge_mask_into_with};
 
 use super::super::mv_scaling::PlaneScaling;
 use super::{
@@ -64,7 +63,7 @@ mc_fns! {
         backend: SimdBackend, kernels: KernelSelection, tr: &super::TranslationalCompoundPlane<'_, T>, bufs: &mut [Vec<P>; 2], len: usize,
     ) -> splot_recon::Result<()> => {
         for (pred, (view, params)) in bufs.iter_mut().zip(tr.plane.views.into_iter().zip(&tr.params)) {
-            subpel_predict_block_compound_intermediate_into_with_kernels(backend, kernels, view, params, None, grown(pred, len), tr.plane.block_w)?;
+            subpel_predict_block_compound_intermediate_into_with(backend, kernels, view, params, None, grown(pred, len), tr.plane.block_w)?;
         }
         Ok(())
     };
@@ -123,10 +122,10 @@ mc_fns! {
             CompoundBlend::DiffWeighted { inverse } if layout.plane == PlaneId::Y => {
                 let cm = has_chroma.then(|| { let sub @ (cx, cy) = layout.chroma_sub; let cw = w >> cx; (grown(mask, cw * (h >> cy)), cw, sub) });
                 match (preds, output) {
-                    (Preds::Narrow(p), BlendOut::U8(o)) => blend_diff_weighted_u8_with_kernels(backend, kernels, o, stride, p, (w, h), inverse, cm),
+                    (Preds::Narrow(p), BlendOut::U8(o)) => blend_diff_weighted_u8_with(backend, kernels, o, stride, p, (w, h), inverse, cm),
                     (Preds::Narrow(p), BlendOut::U16(o)) => blend_diff_weighted_i16_with(backend, o, stride, p, (w, h), (inverse, bit_depth), cm),
-                    (Preds::Wide(p), BlendOut::U8(o)) => blend_diff_weighted_wide_with_kernels(backend, kernels, o, stride, p, (w, h), (inverse, bit_depth), cm),
-                    (Preds::Wide(p), BlendOut::U16(o)) => blend_diff_weighted_wide_with_kernels(backend, kernels, o, stride, p, (w, h), (inverse, bit_depth), cm),
+                    (Preds::Wide(p), BlendOut::U8(o)) => blend_diff_weighted_wide_with(backend, kernels, o, stride, p, (w, h), (inverse, bit_depth), cm),
+                    (Preds::Wide(p), BlendOut::U16(o)) => blend_diff_weighted_wide_with(backend, kernels, o, stride, p, (w, h), (inverse, bit_depth), cm),
                 }
                 return Ok(());
             }
@@ -141,11 +140,11 @@ mc_fns! {
             }
         };
         match (preds, output) {
-            (Preds::Narrow(p), BlendOut::U8(o)) if strided_mask.1 == w => blend_mask_u8_with_kernels(backend, kernels, o, stride, p, strided_mask.0, (w, h)),
+            (Preds::Narrow(p), BlendOut::U8(o)) if strided_mask.1 == w => blend_mask_u8_with(backend, kernels, o, stride, p, strided_mask.0, (w, h)),
             (Preds::Narrow(p), BlendOut::U8(o)) => blend_mask_strided_u8_with(backend, o, stride, p, strided_mask, (w, h)),
             (Preds::Narrow(p), BlendOut::U16(o)) => blend_mask_strided_i16_with(backend, o, stride, p, strided_mask, (w, h), bit_depth),
             (Preds::Wide(p), BlendOut::U8(o)) => blend_mask_strided_wide_with(backend, o, stride, p, strided_mask, (w, h), bit_depth),
-            (Preds::Wide(p), BlendOut::U16(o)) if strided_mask.1 == w => blend_mask_wide_with_kernels(backend, kernels, o, stride, p, strided_mask.0, (w, h), bit_depth),
+            (Preds::Wide(p), BlendOut::U16(o)) if strided_mask.1 == w => blend_mask_wide_with(backend, kernels, o, stride, p, strided_mask.0, (w, h), bit_depth),
             (Preds::Wide(p), BlendOut::U16(o)) => blend_mask_strided_wide_with(backend, o, stride, p, strided_mask, (w, h), bit_depth),
         }
         Ok(())

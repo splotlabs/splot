@@ -162,13 +162,6 @@ pub(super) fn cells(
     {
         let src512 = KernelSource::NativeSimd("avx512");
         case.measure(
-            "byte-put",
-            ("avx512-cell", "subpel.byte-put.cell.avx512", false),
-            src512,
-            (&exp, true),
-            |out| crate::avx512_v4::subpel_u8_put(v4, black_box(first), out, st),
-        );
-        case.measure(
             "compound-direct",
             ("avx512-cell", "subpel.compound.cell.avx512", false),
             src512,

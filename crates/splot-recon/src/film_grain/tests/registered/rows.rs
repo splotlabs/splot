@@ -4,7 +4,7 @@
 use super::*;
 use crate::film_grain::{
     ChromaMix, NoiseParams, ScaleLut, ScaleTable, add_noise_row, chroma_index_row,
-    scale::{add_luma_noise_row, add_wide_scale_noise_row, scale_index_row},
+    scale::{add_luma_noise_row, scale_index_row},
 };
 
 pub(super) fn guarded<T: Copy + Default + std::fmt::Debug + Eq + Into<i64>>(
@@ -160,7 +160,7 @@ pub(super) fn scaling<S: Simd, T: ReconSample + std::fmt::Debug + Eq + Into<i64>
         row_layout(luma.len()),
         T::try_from_u16(T::MAX_VALUE).unwrap(),
     );
-    for spec in ["flat", "bytes", "packed", "wide"] {
+    for spec in ["flat", "bytes", "packed"] {
         if (spec == "packed" && depth == 8) || (timing && len < 64 && spec != "bytes") {
             continue;
         }
@@ -169,18 +169,16 @@ pub(super) fn scaling<S: Simd, T: ReconSample + std::fmt::Debug + Eq + Into<i64>
             match spec {
                 "flat" => 99,
                 "bytes" => (17 * pos + 31) % 256,
-                "packed" => 80 + pos / 16,
-                _ => 300 + 2 * pos,
+                _ => 80 + pos / 16,
             }
         });
-        let lut = ScaleLut::new(&coarse, depth);
+        let lut = ScaleLut::new(&coarse, depth).unwrap();
         let table = match &lut.table {
             ScaleTable::Flat(_) => "flat",
             ScaleTable::Bytes { packed: None, .. } => "bytes",
             ScaleTable::Bytes {
                 packed: Some(_), ..
             } => "packed",
-            ScaleTable::Wide { .. } => "wide",
         };
         assert_eq!(table, spec);
         let scale: Vec<_> = index
@@ -202,31 +200,29 @@ pub(super) fn scaling<S: Simd, T: ReconSample + std::fmt::Debug + Eq + Into<i64>
                 case_input,
             )
         };
-        if table != "wide" {
-            let source = if matches!(lut.table, ScaleTable::Flat(_)) {
-                KernelSource::Scalar
-            } else {
-                KernelSource::generic(kind.as_str())
-            };
-            guarded(
-                timing,
-                &make("scale-index"),
-                selection,
-                (&format!("film-grain.scale-index.{table}.{kind}"), source),
-                &scale,
-                i16::MIN,
-                |dst| {
-                    scale_index_row(
-                        simd,
-                        crate::KernelSelection::of(selection.1),
-                        dst,
-                        black_box(&index),
-                        black_box(&lut),
-                    );
-                    Ok(())
-                },
-            );
-        }
+        let source = if matches!(lut.table, ScaleTable::Flat(_)) {
+            KernelSource::Scalar
+        } else {
+            KernelSource::generic(kind.as_str())
+        };
+        guarded(
+            timing,
+            &make("scale-index"),
+            selection,
+            (&format!("film-grain.scale-index.{table}.{kind}"), source),
+            &scale,
+            i16::MIN,
+            |dst| {
+                scale_index_row(
+                    simd,
+                    crate::KernelSelection::of(selection.1),
+                    dst,
+                    black_box(&index),
+                    black_box(&lut),
+                );
+                Ok(())
+            },
+        );
         for chroma in [false, true] {
             let work = make(if chroma { "apply-chroma" } else { "apply-luma" });
             let expected: Vec<T> = src
@@ -262,47 +258,27 @@ pub(super) fn scaling<S: Simd, T: ReconSample + std::fmt::Debug + Eq + Into<i64>
                     )
                 };
             }
-            match (chroma, &lut.table) {
-                (false, _) => apply_case!(format_args!("luma.{table}"), |dst| add_luma_noise_row(
+            let kernels = crate::KernelSelection::of(selection.1);
+            if chroma {
+                apply_case!("chroma.noise", |dst| add_noise_row(
                     simd,
-                    crate::KernelSelection::of(selection.1),
-                    dst,
-                    black_box(&src),
-                    black_box(&lut),
-                    black_box(&noise),
-                    params
-                )),
-                (
-                    true,
-                    ScaleTable::Wide {
-                        planes,
-                        coarse,
-                        tail,
-                    },
-                ) => {
-                    apply_case!("chroma.wide-table", |dst| add_wide_scale_noise_row(
-                        simd,
-                        crate::KernelSelection::of(selection.1),
-                        dst,
-                        black_box(&src),
-                        Some(black_box(&index)),
-                        black_box(&noise),
-                        planes,
-                        coarse,
-                        *tail,
-                        depth,
-                        params
-                    ));
-                }
-                (true, _) => apply_case!("chroma.noise", |dst| add_noise_row(
-                    simd,
-                    crate::KernelSelection::of(selection.1),
+                    kernels,
                     dst,
                     black_box(&src),
                     black_box(&scale),
                     black_box(&noise),
                     params
-                )),
+                ));
+            } else {
+                apply_case!(format_args!("luma.{table}"), |dst| add_luma_noise_row(
+                    simd,
+                    kernels,
+                    dst,
+                    black_box(&src),
+                    black_box(&lut),
+                    black_box(&noise),
+                    params
+                ));
             }
         }
     }

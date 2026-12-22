@@ -117,16 +117,11 @@ mod tests {
             WriteError::WriterNotByteAligned
         );
         assert_eq!(w.bit_len(), 1);
-        for mutate in [
-            (|h: &mut SequenceHeader| h.filter = None) as fn(&mut SequenceHeader),
-            |h| h.film_grain_params_present = None,
-        ] {
-            let mut bad = hdr.clone();
-            mutate(&mut bad);
-            let mut w = BitWriter::new();
-            assert!(write_sequence_header(&mut w, &bad).is_err());
-            assert_eq!(w.bit_len(), 0);
-        }
+        let mut bad = hdr.clone();
+        bad.film_grain_params_present = None;
+        let mut w = BitWriter::new();
+        assert!(write_sequence_header(&mut w, &bad).is_err());
+        assert_eq!(w.bit_len(), 0);
         let mut b = Bits::default();
         b.raw("1100");
         let input = tile_input(128, 8);

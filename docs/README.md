@@ -123,7 +123,6 @@ Machine-readable sources of truth:
 
 - `docs/IMPLEMENTATION-MATRIX.toml` (the canonical status ledger)
 - `docs/DECODER-SUPPORT-MATRIX.toml`
-- `docs/LOCAL-REFERENCE-EVIDENCE.toml`
 - `docs/audits/av2-conformance-ledger.json`
 - `tests/conformance/manifest.toml`
 - `tests/conformance/decoder-oracle.toml`

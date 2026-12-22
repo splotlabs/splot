@@ -88,7 +88,7 @@ fn shapes<O: WordOut>(t: Avx2, block: &Block<'_, u16>, out: &mut O, max: u16) {
             (Some(h), Some(v)) => bilinear::<_, true, 1>(t, block, (h, v), out, max),
             (Some(h), None) => bilinear::<_, true, 0>(t, block, (h, (0, 0)), out, max),
             (None, Some(v)) => bilinear::<_, false, 1>(t, block, ((0, 0), v), out, max),
-            (None, None) => copy(t, block, out, max),
+            (None, None) => {}
         }
         return;
     }
@@ -108,7 +108,7 @@ fn shapes<O: WordOut>(t: Avx2, block: &Block<'_, u16>, out: &mut O, max: u16) {
             v_taps.count,
             two_pass(t, block, (h_taps, v_taps), out, max)
         ),
-        (None, None) => copy(t, block, out, max),
+        (None, None) => {}
     }
 }
 
@@ -625,49 +625,6 @@ fn bilinear<O: WordOut, const H: bool, const V: usize>(
     let zero = _mm256_setzero_si256();
     let reach = if H { 17 } else { 16 };
     rows::strips::<u16, _, _, O, V>(block, out, (16, reach), zero, line, vertical, emit);
-}
-
-#[inline(never)]
-#[target_feature(enable = "avx2")]
-fn copy<O: WordOut>(t: Avx2, block: &Block<'_, u16>, out: &mut O, max: u16) {
-    let zero = _mm256_setzero_si256();
-    if block.w >= 16
-        && block.stride >= 16
-        && let Some(avg_wts) = narrow_weights(out)
-    {
-        let max256 = _mm256_set1_epi16(max as i16);
-        let bias = _mm256_set1_epi16(super::super::COMPOUND_BIAS_10BIT as i16);
-        let line = |row: &[u16]| Some(u16x16::load_array_ref(t, row.first_chunk::<16>()?).into());
-        let emit = |row: O::Row<'_>, v: __m256i| {
-            if O::PUT {
-                O::words16(t, row, _mm256_min_epu16(v, max256));
-                return;
-            }
-            let p1 = _mm256_sub_epi16(_mm256_slli_epi16::<4>(v), bias);
-            if O::AVERAGE {
-                let p0 = O::first16(t, &row);
-                O::words16(t, row, blend_pair16(p0, p1, avg_wts, max256));
-            } else {
-                O::sums16(t, row, p1);
-            }
-        };
-        rows::strips::<u16, _, _, O, 0>(block, out, (16, 16), zero, line, |_, _, next| next, emit);
-        return;
-    }
-    let clip = clip(out, max);
-    if block.w == 4 {
-        let emit = |a: O::Row<'_>, b: O::Row<'_>, x: __m256i| {
-            store::<O>(t, clip, (a, Some(b)), x, _mm256_slli_epi32::<4>(x));
-        };
-        let line = |a: &[u16], b: &[u16]| widen4(t, a, b);
-        rows::pairs::<u16, _, _, O, 0>(block, out, 8, zero, line, |_, next| next, emit);
-        return;
-    }
-    let emit = |r: O::Row<'_>, x: __m256i| {
-        store::<O>(t, clip, (r, None), x, _mm256_slli_epi32::<4>(x));
-    };
-    let line = |row: &[u16]| widen8(t, row);
-    rows::strips::<u16, _, _, O, 0>(block, out, (8, 8), zero, line, |_, _, next| next, emit);
 }
 
 #[inline(never)]

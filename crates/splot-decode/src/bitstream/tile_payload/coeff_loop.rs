@@ -17,7 +17,6 @@ use super::cdf::{EobPtSize, TileCdfSubset};
 use super::coeff_state::TileCoeffStateError;
 use super::general_intra_residual::GeneralIntraResidualError;
 
-pub mod base_level_pass;
 pub(crate) mod fsc_block;
 pub(crate) mod ordinary_pass;
 pub mod quant_state;
@@ -127,6 +126,10 @@ crate_getters! {
         const S: [EobPtSize; 7] = [EobPtSize::Pt16, EobPtSize::Pt32, EobPtSize::Pt64, EobPtSize::Pt128, EobPtSize::Pt256, EobPtSize::Pt512, EobPtSize::Pt1024];
         S[if ms < 6 { ms } else { 6 }]
     }
+    /// The `tx_class` index of the context tables (2D, horizontal, vertical).
+    pub const fn tx_class_index(tx_class: TransformClass) -> usize => match tx_class {
+        TransformClass::TwoD => 0, TransformClass::Horizontal => 1, TransformClass::Vertical => 2,
+    };
     pub fn eob_context(plane: usize, is_inter: bool) -> usize => if plane > 0 { 2 } else { usize::from(is_inter) };
 }
 

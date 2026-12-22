@@ -18,15 +18,11 @@ pub mod validator;
 mod celu;
 mod context;
 
-pub use context::layer_metadata::LayerMetadataTracker;
 pub use diagnostic::{Diagnostic, Severity, ValidationReport};
 pub use explain::DiagnosticInfo;
-pub use options::{
-    ExternalHlsError, ExternalHlsMode, ExternalHlsObjects, ExternalHlsSet, ValidationOptions,
-};
+pub use options::{ExternalHlsError, ExternalHlsMode, ExternalHlsObjects, ValidationOptions};
 pub use render::{RenderOptions, RenderedReport, ReportSummary, Truncation};
 pub use splot_parser;
-pub use splot_parser::EffectiveContentInterpretation;
 pub use validator::{
     DiagnosticCounts, SessionError, StreamValidateError, ValidationCompletion, ValidationCoverage,
     ValidationExecution, ValidationLimits, ValidationSession, Validator,

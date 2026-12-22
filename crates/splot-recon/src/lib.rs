@@ -150,7 +150,7 @@ mod reference;
 #[cfg(test)]
 mod restoration_test_pattern;
 mod sample_range;
-pub use sample_range::{CheckedRows, SummedSample, sum_samples_with, sum_samples_with_kernels};
+pub use sample_range::{CheckedRows, SummedSample, sum_samples_with};
 mod secondary_transform;
 mod subpel_mc;
 mod transform_params;
@@ -164,11 +164,9 @@ mod y4m;
 
 pub use atlas_blend::{AtlasAlphaRow, AtlasSample};
 pub use blend_mask::{
-    blend_diff_weighted_i16_with, blend_diff_weighted_u8_with, blend_diff_weighted_u8_with_kernels,
-    blend_diff_weighted_wide_with, blend_diff_weighted_wide_with_kernels,
+    blend_diff_weighted_i16_with, blend_diff_weighted_u8_with, blend_diff_weighted_wide_with,
     blend_mask_strided_i16_with, blend_mask_strided_u8_with, blend_mask_strided_wide_with,
-    blend_mask_u8_with, blend_mask_u8_with_kernels, blend_mask_wide_with,
-    blend_mask_wide_with_kernels,
+    blend_mask_u8_with, blend_mask_wide_with,
 };
 pub use ccso_filter::{
     CCSO_LUT_LEN, CCSO_OFFSET, CcsoLuma, CcsoProbe, CcsoRowConfig, CcsoSample, CcsoUnitPlanes,
@@ -220,40 +218,27 @@ pub use gdf_filter::{
 pub use geometry::{OutputIndex, PlaneRect, PlaneSize};
 pub use intra::{
     IntraDcEdges, IntraRectBlockSize, average_intra_predictions_strided_with,
-    average_intra_predictions_with, average_intra_predictions_with_kernels,
-    predict_intra_dc_rect_into, predict_intra_dc_rect_value, predict_intra_palette_into_with,
+    predict_intra_dc_rect_value, predict_intra_palette_into_with,
 };
 pub use intra_basic::{IntraPaethEdges, predict_intra_paeth_rect_into_with};
 pub use intra_dc_math::resolve_divisor;
-pub use intra_dc_subsampled::{
-    predict_intra_dc_subsampled_rect_into, predict_intra_dc_subsampled_rect_value,
-    predict_intra_dc_value_from_edge_sums,
-};
+pub use intra_dc_subsampled::predict_intra_dc_value_from_edge_sums;
 pub use intra_dip::{IntraDipEdges, predict_intra_dip_rect_into_with};
 pub use intra_directional::{IntraCardinalDirection, predict_intra_cardinal_directional_rect_into};
 pub use intra_directional_angle::{
     IntraDirectionalAngle, IntraDirectionalAngleEdges, IntraDirectionalAngleIdifEdges,
     IntraMiddleDirectionalAngle, IntraMiddleDirectionalAngleEdges,
-    IntraMiddleDirectionalAngleIdifEdges, IntraMiddleDirectionalAngleIdifMrlEdges,
-    filter_intra_edge_corner, predict_intra_directional_angle_rect_into_with,
-    predict_intra_directional_angle_rect_into_with_kernels,
+    IntraMiddleDirectionalAngleIdifEdges, filter_intra_edge_corner,
+    predict_intra_directional_angle_rect_into_with,
     predict_intra_directional_angle_rect_one_sided_idif_into_with,
-    predict_intra_directional_angle_rect_one_sided_idif_into_with_kernels,
-    predict_intra_directional_angle_rect_one_sided_idif_mrl_into_with,
-    predict_intra_directional_angle_rect_one_sided_idif_mrl_into_with_kernels,
     predict_intra_middle_directional_angle_rect_idif_into_with,
-    predict_intra_middle_directional_angle_rect_idif_into_with_kernels,
-    predict_intra_middle_directional_angle_rect_idif_mrl_into_with,
-    predict_intra_middle_directional_angle_rect_idif_mrl_into_with_kernels,
     predict_intra_middle_directional_angle_rect_into_with,
-    predict_intra_middle_directional_angle_rect_into_with_kernels,
 };
 pub use intra_edge_filter::apply_intra_edge_filter_with;
-pub use intra_ibp_angular::{apply_ibp_dr_blend_rect_strided_with, apply_ibp_dr_blend_rect_with};
+pub use intra_ibp_angular::apply_ibp_dr_blend_rect_strided_with;
 pub use intra_ibp_dc::predict_intra_ibp_dc_rect_into_with;
 pub use intra_smooth::{
-    IntraSmoothEdges, IntraSmoothFrameRequest, IntraSmoothMode,
-    predict_intra_smooth_rect_into_with, predict_intra_smooth_rect_into_with_kernels,
+    IntraSmoothEdges, IntraSmoothFrameRequest, IntraSmoothMode, predict_intra_smooth_rect_into_with,
 };
 pub use inverse_transform::{InverseTransform1dType, inverse_transform_1d};
 pub use inverse_transform_2d::{
@@ -270,8 +255,7 @@ pub use loop_restoration::{
     LoopRestorationSourceSample,
 };
 pub use optflow::{
-    OptflowScratch, OptflowSums, derive_optflow_mv_deltas_into_with,
-    derive_optflow_mv_deltas_into_with_kernels, optflow_unit_8x8_with,
+    OptflowScratch, OptflowSums, derive_optflow_mv_deltas_into_with, optflow_unit_8x8_with,
     optflow_unit_8x8_with_kernels, optflow_unit_delta, solve_optflow_units_with,
 };
 pub use pc_wiener::{
@@ -290,10 +274,7 @@ pub use reconstruct_block::{
 pub use reference::{
     ReferenceFrameEntries, ReferenceFrameEntry, ReferenceFrameStore, ReferenceSlot,
 };
-pub use sample_bytes::{
-    for_each_sample_byte_chunk, visible_byte_len, write_visible_plane,
-    write_visible_plane_with_kernels,
-};
+pub use sample_bytes::{for_each_sample_byte_chunk, visible_byte_len, write_visible_plane};
 pub use secondary_transform::{
     SecondaryInverseTransform, SecondaryQuant, SecondaryTransformLayout,
     secondary_inverse_transform_scan_with, secondary_inverse_transform_with,
@@ -305,16 +286,12 @@ pub use subpel_mc::{
     BilinearOverlapCarry, COMPOUND_BIAS_10BIT, CellPlacement, CompoundCells, CompoundPredictor,
     HorizontalFilter, InterpolationFilter, REFINEMV_NEIGHBORS, REFINEMV_SEARCH_AREA, SearchPlane,
     SubpelPredictParams, UnscaledPut, bilinear_area_with, cells_inside, refinemv_area_sad_with,
-    refinemv_area_sad_with_kernels, refinemv_search_windows_with,
-    refinemv_search_windows_with_kernels, refinemv_window_centre_with, subpel_compound_block_with,
-    subpel_compound_cells_with, subpel_compound_cells_with_kernels,
+    refinemv_search_windows_with, refinemv_search_windows_with_kernels,
+    refinemv_window_centre_with, subpel_compound_block_with, subpel_compound_cells_with,
     subpel_predict_bilinear_u8_with,
     subpel_predict_block_compound_average_fast_validated_strided_into_with,
-    subpel_predict_block_compound_average_fast_validated_strided_into_with_kernels,
     subpel_predict_block_compound_average_strided_into_with,
-    subpel_predict_block_compound_average_strided_into_with_kernels,
-    subpel_predict_block_compound_intermediate_into_with,
-    subpel_predict_block_compound_intermediate_into_with_kernels, subpel_predict_block_into_with,
+    subpel_predict_block_compound_intermediate_into_with, subpel_predict_block_into_with,
     subpel_predict_block_strided_into_with, subpel_predict_block_strided_into_with_kernels,
     subpel_put_block_with,
 };

@@ -23,7 +23,7 @@ def_fns! {
         let sz = core.frame_size.ok_or(DecodeHeaderStateError::MissingFrameSize)?;
         let geometry = FrameDecodeGeometry::new(&core, seq, bd, true)?;
         let quant = core.quantization_params.ok_or_else(|| invariant("a complete intra frame header has no quantizer"))?;
-        let qdeltas = effective_quantizer_deltas(seq, &quant).ok_or(DecodeHeaderStateError::MissingSequenceTransformQuantEntropy)?;
+        let qdeltas = effective_quantizer_deltas(seq, &quant);
         let plan = derive_tile_plan_with(cand, bytes, seq, &core, options, TileFactsKind::Intra, None, &mut scratch.payload)?;
         let tile_size = plan.work_units().iter().map(DecodeTileWorkUnit::tile_size).max().ok_or_else(|| invariant("an intra frame has no tile work unit"))?;
         ensure_runtime_limits(options.limits(), sz.width, sz.height, tile_size, bd, seq.general.chroma_format_idc)?;
@@ -40,8 +40,8 @@ def_fns! {
         let InterBlockDecodeOutput { workspace, frame_cdfs, filter_inputs, segment_ids } = decode_inter_blocks::<T>(be, scratch, plan, seq, &core, options, facts, &[], &reference, ws, products)?;
         let setup = FilterSinkSetup {
             luma_width: sz.width as usize, luma_height: sz.height as usize, bit_depth: bd, gdf_reference: None,
-            cfl_ds_filter_index: seq.intra.as_ref().map_or(0, |intra| intra.cfl_ds_filter_index),
-            disable_loopfilters_across_tiles: seq.filter.is_some_and(|flt| flt.disable_loopfilters_across_tiles),
+            cfl_ds_filter_index: seq.intra.cfl_ds_filter_index,
+            disable_loopfilters_across_tiles: seq.filter.disable_loopfilters_across_tiles,
             deblock_quant_deltas: deblock_quant_deltas(seq, &core),
         };
         Ok(setup.frame_walk(workspace, filter_inputs, core, frame_cdfs, segment_ids, false))

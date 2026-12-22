@@ -24,8 +24,8 @@ use splot_core::obu::{ObuHeader, ParsedObu, PayloadStatus, read_obu_header_from_
 use splot_core::span::ByteOffset;
 use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, GLOBAL_XLAYER_ID as GXL, ObuType as O};
 use splot_decode::{
-    DataProps, DecodeContext, DecodeError as E, DecodeLimitThreshold as LimT, DecodeLimits,
-    DecodeOptions as Opt, Decoder, DecoderSettings as Set, EmbeddedLayerSelection as MSel,
+    DataProps, DecodeError as E, DecodeLimitThreshold as LimT, DecodeLimits, DecodeOptions as Opt,
+    Decoder, DecoderSettings as Set, EmbeddedLayerSelection as MSel,
     ExtendedLayerSelection as XSel, FrameDelay, Picture, TemporalLayerSelection as TSel,
     ThreadCount,
 };
@@ -78,8 +78,6 @@ test_fns! {
             let h = read_obu_header_from_slice(b, ByteOffset::new(0)).unwrap();
             assert!((h.obu_type, h.has_header_extension, h.extended_layer_id) == (ty, ext, x) && (!ext || h.embedded_layer_id == EmbeddedLayerId::BASE));
         }
-        let plan = DecodeContext::plan_bytes(&[1, 8, 2, 0x84, 3, 2, 0x84, 7], Opt::DEFAULT).unwrap();
-        assert_eq!(plan.obus().map(|o| o.header().extended_layer_id).collect::<Vec<_>>(), [GXL, xl(3), xl(7)]);
 
         let fps = Y4mFrameRate::new(25, 1).unwrap();
         for sel in [XSel::All, XSel::OutputMask((1 << 3) | (1 << 7))] {
@@ -203,7 +201,7 @@ test_fns! {
         }
 
         for inv in [xtgt(31), XSel::OutputMask(0), XSel::OutputMask(1u32 << 31)] {
-            assert!(matches!(DecodeContext::plan_bytes(ISO, xopt(inv)), Err(E::InvalidExtendedSelection { .. })));
+            assert!(matches!(report_with(1, 1, ISO, &xopt(inv)), Err(E::InvalidExtendedSelection { .. })));
             assert!(matches!(Decoder::new(Set::default().with_extended_layer_selection(inv)), Err(E::InvalidExtendedSelection { .. })));
         }
 
@@ -228,7 +226,7 @@ test_fns! {
             } else { push_obu(&mut bad7, env.header, env.payload); }
         }
         for stream in [&miss, &mis] { assert!(matches!(report_with(1, 2, stream, &Opt::DEFAULT), Err(E::MalformedSource { .. }))); }
-        for stream in [&gseq, &btd] { assert!(matches!(DecodeContext::plan_bytes(stream, Opt::DEFAULT), Err(E::UnsupportedStructure { .. }))); }
+        for stream in [&gseq, &btd] { assert!(matches!(report_with(1, 2, stream, &Opt::DEFAULT), Err(E::UnsupportedStructure { .. }))); }
         assert!(sha256_hex(&raw_ctx(&bad7, &xopt(xtgt(3)))) == SHA_ISO_X3 && report_with(1, 2, &bad7, &Opt::DEFAULT).is_err());
 
         for (fx, delay, lim) in [(ISO, 2usize, DecodeLimits::default().with_max_output_frames(LimT::Max(4))), (TEN_BIT, 1, DecodeLimits::default().with_max_reference_store_bytes(LimT::Max(80_000)))] {

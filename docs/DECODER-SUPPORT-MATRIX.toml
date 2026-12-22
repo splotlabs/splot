@@ -12,8 +12,7 @@ tier = "foundation"
 status = "supported"
 self_contained_tests = ["xtask/src/decoder_support.rs"]
 diagnostics = []
-local_reference_evidence = []
-notes = "Defines decoder scope, unsupported-feature diagnostics, deterministic output hashes, local reference evidence, and runtime concurrency policy."
+notes = "Defines decoder scope, unsupported-feature diagnostics, deterministic output hashes, and runtime concurrency policy."
 
 [[row]]
 id = "decoder-support-matrix"
@@ -26,7 +25,6 @@ tier = "foundation"
 status = "supported"
 self_contained_tests = ["xtask/src/decoder_support.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Canonical decoder/reconstruction support status source; docs/DECODER-SUPPORT-STATUS.md can be rendered on demand."
 
 [[row]]
@@ -40,7 +38,6 @@ tier = "foundation"
 status = "supported"
 self_contained_tests = ["xtask/src/decoder_support.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "docs/CONFORMANCE.md defines completion criteria, output variants, diagnostics, publication safety, resource limits, and the local reference-evidence boundary. Runtime capabilities are tracked by their code rows; this contract is not a full AV2 conformance claim."
 
 [[row]]
@@ -54,7 +51,6 @@ tier = "foundation"
 status = "supported"
 self_contained_tests = ["xtask/src/decoder_support.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Defines raw_intermediate_output and post_film_grain_output identity, visible sample bytes, output order, hash JSON, raw/Y4M publication, and metadata-hash verification. splot-dfh-sha256-v1 hashes raw intermediate output. Runtime output features have separate support rows."
 
 [[row]]
@@ -68,7 +64,6 @@ tier = "foundation"
 status = "supported"
 self_contained_tests = ["xtask/src/decoder_support.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Generates docs/DECODER-SUPPORT-STATUS.md on demand and validates the matrix without invoking local reference tools."
 
 [[row]]
@@ -82,7 +77,6 @@ tier = "foundation"
 status = "supported"
 self_contained_tests = ["xtask/src/main.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "splot-recon owns scheduler-free reconstruction primitives and depends on splot-core and splot-tables. splot-decode composes core parsing, the parallel worker pool and reconstruction into the decoder. Runtime capabilities and output formats are tracked by their dedicated rows."
 
 [[row]]
@@ -96,7 +90,6 @@ tier = "foundation"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/context.rs", "crates/splot-cli/tests/decode_cli.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "DecodeRuntimeConfig carries ThreadCount and DecodeContext owns one WorkerPool. Decoder tasks execute inside that pool; splot-recon owns no scheduler or decode queues. The CLI exposes --threads auto|N. See docs/ARCHITECTURE.md for ownership and concurrency boundaries."
 
 [[row]]
@@ -110,7 +103,6 @@ tier = "foundation"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/format.rs", "crates/splot-recon/src/geometry.rs", "crates/splot-recon/src/plane.rs", "crates/splot-recon/src/frame.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Immutable decoded-frame and plane types validate bit depth, format, dimensions, crop alignment, stride, backing length, plane presence, sample storage and range with checked size accounting. Decoding, reference retention and output serialization use these types through their own APIs."
 
 [[row]]
@@ -124,7 +116,6 @@ tier = "foundation"
 status = "supported"
 self_contained_tests = ["fuzz/fuzz_targets/recon_frame_plane_types_bytes.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "recon_frame_plane_types_bytes exercises bounded valid and invalid geometry, crop, stride, plane, sample-range, visible-view and SharedFrame cases. It checks typed errors and no-panic behavior without external decoders or filesystem access."
 
 [[row]]
@@ -138,7 +129,6 @@ tier = "foundation"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/lib_tests.rs", "crates/splot-decode/src/diagnostic.rs"]
 diagnostics = ["decode/unsupported-feature", "decode/output-error"]
-local_reference_evidence = []
 notes = "Library-owned structured diagnostic API for planner-level unsupported structures, runtime unsupported features, resource limits, malformed sources, and output-error adaptation. The API returns stable fields for CLI text/JSON rendering without invoking AVM/dav2d."
 
 [[row]]
@@ -152,7 +142,6 @@ tier = "foundation"
 status = "supported"
 self_contained_tests = ["xtask/src/diagnostic_registry.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Canonical registry for emitted `splot decode` diagnostic rule IDs. The drift gate scans current decoder emission roots for `decode/*` IDs and does not invoke external decoders, AVM, or dav2d. AV2 §7.1 behavior stays on `cli-decode-entrypoint`; `decode/unsupported-feature` diagnostic ownership lives in `decode-unsupported-diagnostic-api`, and output publication failures are registered as `decode/output-error`."
 
 [[row]]
@@ -166,7 +155,6 @@ tier = "foundation"
 status = "partial"
 self_contained_tests = ["crates/splot-cli/tests/decode_y4m_cli.rs", "crates/splot-cli/tests/decode_raw_cli.rs", "crates/splot-cli/tests/decode_cli.rs"]
 diagnostics = ["decode/unsupported-feature", "decode/malformed-source", "decode/resource-limit", "decode/output-error"]
-local_reference_evidence = []
 notes = "The CLI bounds input reads, constructs DecodeContext, and renders library diagnostics. Hash, null, raw and Y4M modes use the shared decoder; regular-file output is published atomically after successful decode and serialization, while the supported Unix null device is written directly. Stream and tool coverage is tracked by the runtime rows."
 
 [[row]]
@@ -180,7 +168,6 @@ tier = "foundation"
 status = "supported"
 self_contained_tests = ["crates/splot-cli/tests/decode_cli.rs", "crates/splot-cli/tests/decode_y4m_cli.rs"]
 diagnostics = ["decode/unsupported-feature", "decode/malformed-source", "decode/resource-limit"]
-local_reference_evidence = []
 notes = "Hash mode emits the repository-owned splot-dfh-sha256-v1 report; null mode decodes every requested output frame, film grain included, without hashing or serialization. Neither accepts -o. With -o alone, output defaults to Y4M. Failures use structured diagnostics."
 
 [[row]]
@@ -194,7 +181,6 @@ tier = "foundation"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/diagnostic/tests.rs", "crates/splot-decode/src/output/raw_tests.rs"]
 diagnostics = ["decode/resource-limit"]
-local_reference_evidence = []
 notes = "DecodeLimits bounds input and OBU traversal, coded/output frames, dimensions, decoded and reference storage, tiles, partition steps, payload bytes and LR source reads. Explicit lower limits return decode/resource-limit. Raw and Y4M stream displayed frames without a cumulative output-byte limit; CLI regular-file publication follows successful decode, flush and sync."
 
 [[row]]
@@ -208,7 +194,6 @@ tier = "foundation"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/limits.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Caller-provided DecodeLimits has typed names, units and errors, inclusive checks, checked arithmetic, finite defaults and explicit zero/unlimited policies. These are resource policies, not AV2 conformance limits; byte planning and runtime consumers apply them at their allocation and traversal boundaries."
 
 [[row]]
@@ -222,7 +207,6 @@ tier = "foundation"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/frame.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "DecodedFrame separates cropped output from padded reference storage, records explicit stride and storage dimensions, and keeps shared output immutable. Hash/raw/Y4M serialization excludes padding. Runtime consumers charge storage through DecodeLimits; reference-frame-store tracks retention separately."
 
 [[row]]
@@ -236,7 +220,6 @@ tier = "foundation"
 status = "supported"
 self_contained_tests = ["crates/splot-cli/tests/decode_cli.rs"]
 diagnostics = []
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-key-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-intra-64x64-10bit"]
 notes = "The CLI computes splot-dfh-sha256-v1 over visible raw intermediate samples before film grain synthesis. It excludes stride, padding, output index and metadata. AV2 metadata MD5 verification is separate."
 
 [[row]]
@@ -250,7 +233,6 @@ tier = "foundation"
 status = "partial"
 self_contained_tests = []
 diagnostics = ["decode/unsupported-feature (planned for future tier-specific rejections)", "decode/resource-limit"]
-local_reference_evidence = []
 notes = "Historical contract for minimal-intra-8bit420-hash-v1: the initial single-layer Main 8-bit 4:2:0 intra fixture and IVF/raw Annex B output policy. The current shared runtime supports the additional capabilities in subsequent rows; these original fixture restrictions are not decoder-wide admission gates. This contract is not an Annex A conformance claim."
 
 [[row]]
@@ -264,7 +246,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/mod.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The shared runtime dispatches 8-bit and 10-bit samples through typed u8/u16 scratch, workspace, reference storage, filters and output. ten_bit_and_avm_bit_exact_inter_fixtures covers successful 10-bit key and inter output. This historical row does not claim complete coverage of every tool combination."
 
 [[row]]
@@ -278,7 +259,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/pipeline/frame_lifecycle.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = ["decode/malformed-source"]
-local_reference_evidence = []
 notes = "Profile admission follows Annex A.2 Table A.1 across the 5-bit profile domain; reserved profiles and illegal fixed-profile/chroma pairs are malformed, as is truncated syntax. The profile-31 monochrome fixture matches pinned AVM output. This row covers profile/chroma admission, not every signaled tool."
 
 [[row]]
@@ -292,7 +272,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Sequence CfL/MHCCP flags reach block parsing and reconstruction rather than causing a pre-tile rejection. Mode selection determines whether the tools execute; invalid derived origins return typed reconstruction-state errors. CfL and MHCCP evidence is tracked by their dedicated rows."
 
 [[row]]
@@ -306,7 +285,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-core/src/headers/frame/restoration.rs", "crates/splot-core/src/headers/frame/info/tests.rs", "crates/splot-decode/src/bitstream/tile_payload/tile_frontier_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/partition_traversal_tests.rs", "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "LrParams parses a coded Wiener NS bank or copies an available retained bank. Missing required reference taps preserve parsed facts and return the parser coverage stop; absent temporal banks remain absent until a consumer requires them. Frame banks and LR-unit records feed the generic final-filter path, with committed Wiener NS output fixtures."
 
 [[row]]
@@ -320,7 +298,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-core/src/headers/frame/restoration/wienerns.rs", "crates/splot-core/src/headers/frame/restoration.rs", "crates/splot-core/src/headers/frame/info/tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Frame-level Wiener NS banks retain parsed classes and taps. LR-unit selection and reconstruction now consume these banks through the live tile cursor and final-filter path; see lr-unit-syntax-frontier."
 
 [[row]]
@@ -334,7 +311,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/cdf/tests.rs", "crates/splot-decode/src/bitstream/tile_payload/partition_traversal_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/tile_frontier_tests.rs", "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = ["decode/unsupported-feature", "decode/resource-limit"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-2frame-lr-switchable-unit-wienerns-128x64-q100"]
 notes = "LR-unit selection supports fixed Wiener NS, PC-Wiener and luma RESTORE_SWITCHABLE with or without a frame bank. It consumes inactive units without records and retains active source/unit filters across shared, luma and chroma SDP ranges. Tests cover selector state, persistence and mixed filtering; the linked no-frame-bank fixture pins output. Chroma RESTORE_SWITCHABLE remains unsupported."
 
 [[row]]
@@ -348,7 +324,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/partition_traversal_tests.rs"]
 diagnostics = ["decode/unsupported-feature", "decode/resource-limit"]
-local_reference_evidence = []
 notes = "The LR cursor consumes inactive units without downstream records and retains active PC-Wiener/Wiener NS source records plus any required unit filters. Tests cover SDP ranges, switchable selection, bounds and filtered output; see lr-unit-syntax-frontier."
 
 [[row]]
@@ -362,7 +337,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/partition_traversal_tests.rs"]
 diagnostics = ["decode/unsupported-feature", "decode/resource-limit"]
-local_reference_evidence = []
 notes = "The live partition cursor retains active LR-unit type and coordinates in WienerNsLrSourceBlock; inactive units require no record. The former standalone selection list is superseded."
 
 [[row]]
@@ -376,7 +350,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/partition_traversal_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/cdf/tests.rs"]
 diagnostics = ["decode/resource-limit"]
-local_reference_evidence = []
 notes = "Historical support row for active Wiener NS LR source-bound facts. `GeneralIntraPartitionTreeOutput` carries active `WienerNsLrSourceBlock` entries with the selected LR-unit coordinates, current-plane block geometry, and tile-local source and stripe bounds. Inactive units are consumed without downstream records."
 
 [[row]]
@@ -390,7 +363,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs"]
 diagnostics = ["decode/unsupported-feature", "decode/resource-limit"]
-local_reference_evidence = []
 notes = "The generic final-filter path bounds source-window reuse, computes block output rectangles, and preserves equality between predeblocked and combined tails. This row retains the historical source-read milestone."
 
 [[row]]
@@ -404,7 +376,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/partition_traversal_tests.rs", "crates/splot-recon/src/pc_wiener/tests.rs"]
 diagnostics = ["decode/unsupported-feature", "decode/resource-limit"]
-local_reference_evidence = []
 notes = "The source-backed PC-Wiener classifier uses feature accumulation and tx-skip input clipped to block, stripe and tile bounds. Focused tests include 10-bit accumulation."
 
 [[row]]
@@ -418,7 +389,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/filters/wienerns_lr/tx_records_grid_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Current value-backed LrTxSkip retention. The decoder derives bounded luma grid cells from retained transform records with the AV2 §5.20.7.24 skip_flag || (eob == 0) rule and rejects incomplete, out-of-range, or conflicting records. Current tests cover value preservation, clamped edges, bounds rejection, and selectable-record handoff."
 
 [[row]]
@@ -432,7 +402,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs"]
 diagnostics = ["decode/unsupported-feature", "decode/resource-limit"]
-local_reference_evidence = []
 notes = "CurrentFrameWorkspace owns reconstructed storage; per-worker LR and source scratch are bounded and oversized buffers are not retained."
 
 [[row]]
@@ -446,7 +415,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/filters/wienerns_lr/recon/final_filters_tests.rs"]
 diagnostics = ["decode/unsupported-feature", "decode/resource-limit"]
-local_reference_evidence = []
 notes = "Direct workspace ownership and the generic final-filter path replace the historical allocation shell. Tests cover setup before record transfer and bit-exact multi-stripe 10-bit filtering."
 
 [[row]]
@@ -460,7 +428,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/filters/wienerns_lr/tx_records_grid_tests.rs"]
 diagnostics = ["decode/unsupported-feature", "decode/resource-limit"]
-local_reference_evidence = []
 notes = "Transform records populate the live value-backed tx-skip grid; the selectable-record test covers this handoff."
 
 [[row]]
@@ -474,7 +441,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/filters/wienerns_lr/tx_records_grid_tests.rs"]
 diagnostics = ["decode/unsupported-feature", "decode/resource-limit"]
-local_reference_evidence = []
 notes = "Residual decode appends transform skip/EOB facts and reconstruction derives the bounded tx-skip grid from those records."
 
 [[row]]
@@ -488,7 +454,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/filters/wienerns_lr/tx_records_grid_tests.rs", "crates/splot-decode/src/output/report_tests.rs", "crates/splot-decode/src/filters/wienerns_lr/intrabc_records_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/general_intra_block_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs", "crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = ["decode/unsupported-feature", "decode/resource-limit", "decode/malformed-source"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-2frame-reduced-txpart-inter-64x64-q160"]
 notes = "Tile parsing retains IntrABC/selectable-transform extents and skip/EOB facts for reconstruction and the bounded LR tx-skip grid. The inter transform-partition reader uses reduced_tx_part_set independently from reduced_tx_set; tests cover both CDF banks, flag independence, one-axis suppression and malformed narrow geometry. The linked reduced-partition fixture pins output; one-axis syntax is writer-test coverage, not an AVMenc fixture hit."
 
 [[row]]
@@ -502,7 +467,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/filters/wienerns_lr/tx_records_grid_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Tx-record grid tests cover narrow 8x32 and 4x32 luma records, empty-geometry rejection and completeness for clamped edge regions. These tests establish luma grid retention; chroma reconstruction has separate coverage."
 
 [[row]]
@@ -516,7 +480,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_block_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/cdf/tests.rs", "crates/splot-decode/src/prediction/chroma/cfl_tests.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "CfL mode and alpha syntax retain typed parameters through residual parsing into reference capture, alpha application and chroma output. Oracle fixtures cover 4:2:0, 4:2:2 and 4:4:4, including 10-bit 4:2:0. The two-bit filter index includes the index-3 alias of index 0; invalid internal values leave prediction scratch unchanged."
 
 [[row]]
@@ -530,7 +493,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/prediction/chroma/cfl_tests.rs", "crates/splot-cli/tests/conformance.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-cfl-non-420-intra-64x64"]
 notes = "CfL derives subsampling from PixelFormat for filtering, neighbour sampling, alpha derivation and MHCCP extents. Separate 4:2:2 and 4:4:4 fixtures match pinned/current AVM output; linked reference evidence records their hashes."
 
 [[row]]
@@ -544,7 +506,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/partition_traversal_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/partition_traversal/tree_walk.rs", "crates/splot-decode/src/prediction/inter/block_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/general_intra_block_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "SDP traversal retains CflAllowedInSdp and publishes collocated luma mode/angle facts before chroma construction. Disabled chroma leaves omit is_cfl; selected CfL/MHCCP uses the common reconstruction path. Missing collocation is an internal header-state error. Tests cover traversal order, publication, failure isolation and propagation."
 
 [[row]]
@@ -558,7 +519,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/filters/wienerns_lr/tx_records_cdef_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The shared block path reads admitted intra prelude symbols in order, retaining CDEF, delta-Q and transform-partition state for prediction, coefficients and filtering. Tool behavior is owned by its consuming implementation rather than a separate pre-tile frontier."
 
 [[row]]
@@ -572,7 +532,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/cdf/tests.rs", "crates/splot-decode/src/bitstream/tile_payload/general_intra_block_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Mode parsing derives MRL usage and contexts from retained neighbours, reads primary/secondary indices and carries them into prediction. Focused context/prediction tests and committed MRL fixtures cover active primary and secondary reference lines."
 
 [[row]]
@@ -586,7 +545,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs", "crates/splot-decode/src/bitstream/tile_payload/cdf/tests.rs", "crates/splot-decode/src/bitstream/tile_payload/cdf/block_read_tests.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "The shared residual path resolves transform type from sequence/block facts and CDFs, then reconstructs ordinary or FSC coefficients. DCT-only cases force DCT_DCT; non-DCT, CCTX and IST have their own paths. Typed derived-state errors remain distinct from symbol-read failures."
 
 [[row]]
@@ -600,7 +558,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/cdf/tests.rs", "crates/splot-decode/src/bitstream/tile_payload/cdf/block_read_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "The secondary-transform CDF lifecycle supports sec_tx_type zero and active IST values. Missing typed luma context fails before symbol consumption or CDF mutation. Focused tests cover the zero case; IST fixtures cover active reconstruction."
 
 [[row]]
@@ -614,7 +571,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Residual parsing retains secondary-transform metadata on LumaCoeffBlock; reconstruction selects and applies the IST kernel before residual addition. Transform skip records reuse those block facts. Focused tests and both committed IST fixtures cover the handoff."
 
 [[row]]
@@ -628,7 +584,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "CCTX parsing retains paired U/V coefficient blocks and the selected cross-chroma matrix. Reconstruction dequantizes, rotates, inverse-transforms and adds both residuals. Nonzero CCTX has focused syntax/kernel/reconstruction coverage; the committed 4:4:4 fixture exercises the large-block exclusion, not active CCTX."
 
 [[row]]
@@ -642,7 +597,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Resolved transform types drive scan order, coefficient contexts, inverse transforms and residual addition. TCQ/FSC state remains block-local; FSC derives IDTX and has committed 8-bit and 10-bit output fixtures. Tx-skip records reuse the decoded block facts."
 
 [[row]]
@@ -656,7 +610,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/pipeline/mod_tests.rs", "crates/splot-decode/src/output/report_tests.rs", "crates/splot-cli/tests/decode_cli.rs"]
 diagnostics = ["decode/unsupported-feature", "decode/resource-limit", "decode/malformed-source"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-empty-avmenc-64x64"]
 notes = "The shared frame engine walks supported superblocks and partition leaves with tile-local symbol/CDF and mode state, including SDP continuation. Decoded commands feed reconstruction and active LR records feed final filtering. Supported streams produce hash, raw and Y4M output; this row does not claim complete AV2 or Annex A conformance."
 
 [[row]]
@@ -670,7 +623,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/output/y4m_tests.rs", "crates/splot-cli/tests/decode_y4m_cli.rs", "crates/splot-cli/tests/decode_cli.rs"]
 diagnostics = ["decode/unsupported-feature", "decode/resource-limit", "decode/malformed-source", "decode/output-error"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-empty-avmenc-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-annex-b-y4m-frame-rate"]
 notes = "Y4M validates IVF timing and accepts a typed frame-rate override, required for raw Annex B. The override wins over container timing. The two-sequence Annex B fixture checks two FRAME records at F24000:1001 around the oracle raw bytes. Invalid timing fails transactionally; regular files are published atomically."
 
 [[row]]
@@ -684,7 +636,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/output/raw_tests.rs", "crates/splot-cli/tests/decode_raw_cli.rs"]
 diagnostics = ["decode/unsupported-feature", "decode/resource-limit", "decode/malformed-source", "decode/output-error"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-empty-avmenc-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-ivf-advisory-empty-record-64x64"]
 notes = "Raw output streams visible Y/U/V sample bytes without headers or container metadata through the shared runtime. Empty IVF produces no bytes; raw Annex B is accepted and IVF timing does not affect raw output. The CLI publishes regular files after decode, flush and sync, cleans partial files on error, and writes only the supported Unix null device directly."
 
 [[row]]
@@ -698,8 +649,7 @@ tier = "tier0-plan"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/tests/msdo_multistream/atlas.rs", "crates/splot-decode/src/bitstream/stream_plan.rs", "crates/splot-decode/src/bitstream/stream_plan/tests.rs", "crates/splot-decode/src/output/raw_tests.rs", "crates/splot-decode/tests/temporal_layers.rs", "crates/splot-decode/tests/embedded_layers.rs", "crates/splot-decode/tests/extended_layers.rs", "crates/splot-decode/tests/msdo_multistream.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-atlas-global-local-id-scope-8bit", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-atlas-global-local-id-scope-10bit", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-xlayer-independent-reset-10bit", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-xlayer-independent-reset-8bit", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-xlayer-independent-sparse-8bit", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-tlayer2-base-only-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-tlayer2-base-and-enhancement-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-tlayer2-dependent-8bit", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-tlayer2-dependent-10bit", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-tlayer4-sparse-dependencies", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-mlayer2-crossref-8bit", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-mlayer2-crossref-10bit", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-mlayer2-reproducible", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-mlayer2-mixedres-8bit", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-mlayer-tlayer-sparse-state", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-xlayer3-7-global-lcr-isolation", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-xlayer3-7-global-lcr-10bit", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-xlayer3-7-layered-mixed", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-msdo-two-streams-8bit", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-msdo-two-streams-10bit", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-msdo-four-streams-obu-order", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-msdo-ops-random-access"]
-notes = "The parsed-input and runtime planners preserve OBU order and offsets, enforce layer scope and traversal limits, and support ExtendedLayerSelection, TemporalLayerSelection, EmbeddedLayerSelection, and OperatingPointSelection (global explicit, cross-ops_id inherited, and Annex F per-layer local OPS refinement) with 3D transitive dependency closure over SequenceHeader TLayerDependencyMap and MLayerDependencyMap plus MSDO and global LCR lifecycle validation (§ 6.6/§ 6.8.2 agreement, § 7.3.2 CMVS resets, § 7.3.7 MSDO/CELU ordering and DOH constraints, § 7.3.8.2 non-RAP MSDO immutability, and § 7.4.6 pre-RAP skip across unaligned random access). Multiple independent extended layers (0..=30) route to isolated per-xlayer SequenceHeader, MFH, QM, film-grain, reference buffer, and output state while sharing the bounded worker pool, FrameStore, InflightRing, and aggregate output and reference budgets. Prerequisite-only layers decode without output emission, Picture and C API carry extended_layer_id and operating_point_* settings, flat raw and y4m CLI sinks reject multi-xlayer output emission, and unselected OBUs are filtered consistently across batch, streaming, CLI, and C-ABI paths. Pictures retain scoped atlas layouts and segment associations. Callers can supply an atlas before random access. The optional compositor consumes these associations for modes 3 and 4. In MSDO decoder mode, frame admission checks native and allocated dimensions, sample count, total tiles, tile columns, and reference-buffer capacity. Timing-dependent limits require Annex E observations."
+notes = "Stream traversal preserves OBU order and offsets, enforces layer scope and traversal limits, and supports ExtendedLayerSelection, TemporalLayerSelection, EmbeddedLayerSelection, and OperatingPointSelection (global explicit, cross-ops_id inherited, and Annex F per-layer local OPS refinement) with 3D transitive dependency closure over SequenceHeader TLayerDependencyMap and MLayerDependencyMap plus MSDO and global LCR lifecycle validation (§ 6.6/§ 6.8.2 agreement, § 7.3.2 CMVS resets, § 7.3.7 MSDO/CELU ordering and DOH constraints, § 7.3.8.2 non-RAP MSDO immutability, and § 7.4.6 pre-RAP skip across unaligned random access). Multiple independent extended layers (0..=30) route to isolated per-xlayer SequenceHeader, MFH, QM, film-grain, reference buffer, and output state while sharing the bounded worker pool, FrameStore, InflightRing, and aggregate output and reference budgets. Prerequisite-only layers decode without output emission, Picture and C API carry extended_layer_id and operating_point_* settings, flat raw and y4m CLI sinks reject multi-xlayer output emission, and unselected OBUs are filtered consistently across batch, streaming, CLI, and C-ABI paths. Pictures retain scoped atlas layouts and segment associations. Callers can supply an atlas before random access. The optional compositor consumes these associations for modes 3 and 4. In MSDO decoder mode, frame admission checks native and allocated dimensions, sample count, total tiles, tile columns, and reference-buffer capacity. Timing-dependent limits require Annex E observations."
 
 [[row]]
 id = "decode-atlas-composition"
@@ -712,7 +662,6 @@ tier = "foundation"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/decoder/composition/tests.rs", "crates/splot-decode/tests/atlas_composition_allocation.rs", "crates/splot-cli/tests/decoder_oracle/atlas.rs", "crates/splot-cli/tests/compose_cli.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "The presentation vectors compare native stream samples against AVM. Independent calculations supply the composite goldens for the declared Splot rendering policy across nearest-neighbor (default), bilinear, and Lanczos3 (radius 3), with pass-through support for all pic-scale ResamplingFunction filters (including Spline36). Modes 0–2 provide metadata only."
 
 [[row]]
@@ -726,22 +675,20 @@ tier = "tier0-plan"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/bitstream/stream_plan/tests.rs", "crates/splot-decode/src/pipeline/mod_tests.rs"]
 diagnostics = []
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-2frame-reserved-obu-64x64"]
 notes = "Reserved OBU types remain resource-counted and have no selection or frame-candidate effects. Runtime preparation removes them while preserving understood-OBU order; validation separately checks nonempty payloads. The linked fixture inserts reserved OBUs around two frame units and preserves reference-decoder output."
 
 [[row]]
 id = "decode-byte-stream-planner"
-name = "Byte-consuming decode stream planner"
+name = "Bounded decode input reader"
 feature_id = "DECODE-BYTE-STREAM-PLANNER"
 spec_sections = ["4.11.6", "Annex B.2", "Annex B.3", "5.2.1", "5.2.2", "6.2.1", "6.2.2", "7.1", "7.3"]
 parser_source = "crates/splot-decode/src/bitstream/byte_stream.rs; crates/splot-core/src/annexb.rs; crates/splot-core/src/ivf.rs"
-decode_module = "crates/splot-decode/src/bitstream/byte_stream.rs; crates/splot-decode/src/context.rs"
+decode_module = "crates/splot-decode/src/bitstream/byte_stream.rs; crates/splot-decode/src/bitstream/stream_plan.rs"
 tier = "tier0-plan"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/bitstream/byte_stream.rs", "crates/splot-decode/src/bitstream/stream_plan/tests.rs"]
 diagnostics = ["decode/unsupported-feature", "decode/malformed-source", "decode/resource-limit"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-ivf-advisory-empty-record-64x64"]
-notes = "plan_bytes identifies IVF/DKIF or raw Annex B, preserves source metadata and applies input/OBU/frame limits before retaining the next item. It produces the same plan as parsed-input planning and rejects malformed input transactionally. Tile decoding and output consume the plan separately."
+notes = "The reader identifies IVF/DKIF or raw Annex B, reads one temporal unit at a time and preserves source metadata. It applies the input, OBU, IVF-record and frame limits before it decodes the next item. Malformed input stops decoding at the unit that contains it."
 
 [[row]]
 id = "symbol-decoder"
@@ -754,7 +701,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-core/src/symbol.rs", "fuzz/fuzz_targets/symbol_decoder_bytes.rs", "crates/splot-core/tests/tables_spot.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Implements the AV2 §8.2 symbol primitive: bounded initialization, boolean/literal/CDF reads, renormalization, adaptation and terminal padding checks. CDF validation precedes indexing or mutation and permits equal adjacent cumulative entries. Unit/property/fuzz tests cover arities, adaptation endpoints, implicit zero padding and malformed rows. Syntax-specific selection and CDF lifecycle belong to the following rows."
 
 [[row]]
@@ -768,7 +714,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/tests.rs", "fuzz/fuzz_targets/tile_payload_decode_bytes.rs"]
 diagnostics = ["decode/unsupported-feature", "decode/resource-limit"]
-local_reference_evidence = []
 notes = "Tile planning validates framing and resource limits and derives tile coordinates, MI ranges, payload spans, source provenance and initial quantizer state. Each bounded tile payload initializes its own symbol/CDF state. Continuation handling is tracked by multiple-tile-groups; recursive syntax and reconstruction are tracked by their consuming rows."
 
 [[row]]
@@ -782,7 +727,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/pipeline/mod_tests.rs", "crates/splot-decode/src/bitstream/stream_plan/tests.rs", "crates/splot-cli/tests/conformance.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-2tile-2group-intra-128x64-q80"]
 notes = "Continuation OBUs validate any header copy and append contiguous tile ranges with their source spans. Frame-end CDF and wrap-up state wait for the final tile. The two-group fixture pins output; malformed, reordered, duplicated and noncontiguous continuations fail closed."
 
 [[row]]
@@ -796,7 +740,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["fuzz/fuzz_targets/tile_payload_decode_bytes.rs", "fuzz/decode_tile_payload_harness.rs"]
 diagnostics = ["decode/unsupported-feature", "decode/resource-limit"]
-local_reference_evidence = []
 notes = "tile_payload_decode_bytes feeds bounded arbitrary payloads and known-good seed mutations to the feature-gated tile harness with finite DecodeLimits. It checks boundary invariants and typed failures; this is robustness coverage, not proof of complete syntax or reconstruction support."
 
 [[row]]
@@ -810,7 +753,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/cdf/context.rs", "crates/splot-decode/src/bitstream/tile_payload/cdf/tests.rs", "crates/splot-decode/src/bitstream/tile_payload/cdf/coeff_context_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Typed CDF selectors expose generated partition, block and coefficient rows to the live symbol readers with validated context indices. Context derivation uses MI, transform, level/sign and above/left coefficient state. The same banks participate in tile copy/averaging and frame-end updates; tile-cdf-save-lifecycle-boundary tracks lifecycle coverage."
 
 [[row]]
@@ -824,7 +766,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_state_tests.rs", "crates/splot-decode/src/pipeline/general_intra_unit_tests.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "TransformCoeffBlockState owns local level, sign and quantized arrays; TileCoeffContextState supplies and commits above/left contexts for both coefficient branches. Allocation failures retain resource classification; invalid derived context state is a typed header invariant. Invalid update ranges and geometry leave state unchanged."
 
 [[row]]
@@ -838,7 +779,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Current live all-zero path in decode_general_intra_plane_coeffs: it derives the txb-skip selector from tile level/DC context lines, reads the symbol, and commits zero context output directly."
 
 [[row]]
@@ -852,7 +792,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The all-zero branch commits zero context directly; nonzero blocks use read_nonzero_coeff_block_start. This row retains the former block-state handoff milestone."
 
 [[row]]
@@ -866,7 +805,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Current live EOB arithmetic in nonzero_coeff_eob, with direct, refined, maximum, and rejected refinement cases covered by focused tests."
 
 [[row]]
@@ -880,7 +818,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Current live EOB syntax in read_nonzero_coeff_eob. Focused tests cover selected CDF and literal reads, disabled updates, pre-consumption selector rejection, truncation, and wrapped offsets."
 
 [[row]]
@@ -894,7 +831,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/fsc_block_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Current live EOB size/context derivation through read_nonzero_coeff_block_start from the TX_GEOMETRY entry, plane, inter, and q-context facts before either staged branch."
 
 [[row]]
@@ -908,7 +844,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/fsc_block_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Current live composition from transform facts to selected EOB syntax through read_nonzero_coeff_block_start; focused EOB and staged branch tests protect the surviving path."
 
 [[row]]
@@ -922,7 +857,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "read_nonzero_coeff_block_start supplies EOB and local state to the ordinary and FSC branches; the all-zero branch bypasses this handoff."
 
 [[row]]
@@ -936,7 +870,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/fsc_block_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Current live nonzero start in read_nonzero_coeff_block_start: checked local state and EOB feed both staged ordinary and FSC branches."
 
 [[row]]
@@ -950,7 +883,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The staged coefficient path walks the selected scan order. Focused scan and decoder-oracle tests cover its live use."
 
 [[row]]
@@ -964,7 +896,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/pipeline/frame_lifecycle.rs", "crates/splot-decode/src/output/report_tests.rs"]
 diagnostics = []
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-crop-intra-64x64-q80"]
 notes = "Sequence cropping determines the visible frame rectangle while reconstruction, filters, motion compensation and references retain coded storage. Frame geometry validates positive extent and chroma alignment; hash/raw/Y4M serialize only visible rows. The linked crop fixture pins raw output."
 
 [[row]]
@@ -978,7 +909,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-cli/tests/decode_cli.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-flat-intra-64x64-q80", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nonzero-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-luma-d45-chroma-follow-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-luma-d45-chroma-follow-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-luma-d67-chroma-follow-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-luma-d113-chroma-follow-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-luma-d113-chroma-follow-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-luma-d135-chroma-follow-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-luma-d157-chroma-follow-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-h-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-v-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-d45-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-d67-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-d135-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-d113-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-d157-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-d45-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-d45follow-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-d67-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-d67follow-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-h-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-v-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-vfollow-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-hfollow-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-paeth-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-d135-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-d135follow-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-d113-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-d157-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-d203-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-d203-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-smooth-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-paeth-intra-64x64"]
 notes = "Intra frames enter the shared decode_frame engine, which composes partition traversal, mode parsing, coefficients, prediction, reconstruction and final filtering. The listed fixtures cover nonzero residuals, lossless and SDP cases. Runtime capability boundaries are operation-specific; the historical size/quantizer admission whitelist is gone."
 
 [[row]]
@@ -992,7 +922,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_block_tests.rs", "crates/splot-cli/tests/decode_cli.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "General-intra mode parsing reads luma mode sets, indices, offsets and chroma mode syntax in order, using retained neighbour state for contexts and reorder. Directional, escape, CfL and other tool paths are covered by their dedicated rows; this row retains the original mode-info milestone."
 
 [[row]]
@@ -1006,7 +935,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_unit_tests.rs", "crates/splot-decode/src/residual/pipeline/palette.rs", "crates/splot-decode/src/output/raw_tests.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = ["decode/malformed-source"]
-local_reference_evidence = []
 notes = "Luma palette parsing derives color order, edge padding and reconstructed samples. The pinned two-color monochrome fixture checks output; unit tests cover the 2–8 alphabet, neighbour bounds, first-line copy constraints and fail-atomic CDF errors. Terminal tile truncation prevents output publication. This fixture does not cover every palette size, direction or partition shape."
 
 [[row]]
@@ -1020,7 +948,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/read_quant_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/quant_state_tests.rs", "crates/splot-decode/src/pipeline/general_intra_unit_tests.rs", "crates/splot-decode/src/output/raw_tests.rs", "crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = ["decode/malformed-source"]
-local_reference_evidence = []
 notes = "All-zero, ordinary and FSC coefficient paths share error classification. Reserved Pt512, overlong Golomb and out-of-range adjusted quantized values are malformed; allocation failures remain resource errors and invalid derived state remains internal. Terminal symbol checks detect live truncation. The extended-Golomb fixture and oracle corpus pin valid output."
 
 [[row]]
@@ -1034,7 +961,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_unit_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs", "crates/splot-decode/src/pipeline/reconstruct_tests.rs", "crates/splot-recon/src/workspace_rows.rs", "crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-cli/tests/decode_cli.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-flat-intra-64x64-q80", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-cos-intra-64x64-q180", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-flat-intra-64x64-minimal-skip"]
 notes = "General-intra reconstruction composes prediction, dequantization, inverse transforms and residual addition in CurrentFrameWorkspace. Non-allocation reconstruction failures are typed internal state errors; allocation failures retain resource classification. Mutation tests protect block output on validation failure, and failed frames settle before output publication; whole-command workspace rollback is not claimed."
 
 [[row]]
@@ -1048,7 +974,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-cli/tests/conformance.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-quad-intra-64x64-q80"]
 notes = "The partition cursor interleaves recursive split decisions and leaf decoding on shared tile entropy and neighbour state. Reconstruction reads previously published block edges from CurrentFrameWorkspace. The quadrant fixture distinguishes four decoded blocks; later rows cover additional modes, shapes and frame layouts."
 
 [[row]]
@@ -1062,7 +987,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-cli/tests/conformance.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-deep-intra-64x64-q120"]
 notes = "The deep-split fixture exercises two partition levels and DC prediction from decoded sibling blocks inside a superblock. Its asymmetric checkerboard and pinned output distinguish incorrect traversal or neighbour selection. BlockDecoded sentinel availability is tracked separately by general-intra-block-decoded."
 
 [[row]]
@@ -1076,7 +1000,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/block_decoded_state_tests.rs", "crates/splot-decode/src/tile/block_context_tests.rs", "crates/splot-cli/tests/conformance.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-shsplit-intra-64x64-q80", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-svsplit-intra-64x64-q140", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-chroma-corner-cap-256x256-q140"]
 notes = "TileBlockDecodedState tracks per-plane decoded regions and derives above-right/below-left availability for prediction. Chroma transform widths/heights above 32 independently cap the corresponding extensions. Split-smooth and large-chroma fixtures discriminate real sentinels from repeated-edge fallbacks; the uncapped query used by directional prediction remains separate."
 
 [[row]]
@@ -1090,7 +1013,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-cli/tests/conformance.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-vsmooth-intra-64x64-q120", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-hsmooth-intra-64x64-q120"]
 notes = "SMOOTH_V and SMOOTH_H prediction use the shared smooth kernel and add decoded residuals. Vertical- and horizontal-gradient fixtures cover no-neighbour fallback edges; neighbour and split-block coverage is tracked by subsequent rows."
 
 [[row]]
@@ -1104,7 +1026,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-cli/tests/conformance.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-smooth-intra-64x64-q124", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-smoothnondc-intra-64x64-q132"]
 notes = "Plain SMOOTH blends horizontal and vertical prediction through the shared smooth kernel. The 2-D surface fixture distinguishes it from SMOOTH_V/H, and the smooth-with-H-chroma fixture covers non-DC chroma. Geometry and neighbour handling use the common reconstruction path."
 
 [[row]]
@@ -1118,7 +1039,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-cli/tests/conformance.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-2sb-intra-128x64-q80"]
 notes = "The tile cursor walks superblocks in raster order with frame-spanning coefficient and reconstructed-neighbour state. The two-column fixture pins prediction across a superblock boundary. The original height-64 admission restriction is superseded by the shared geometry path."
 
 [[row]]
@@ -1132,7 +1052,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-cli/tests/conformance.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-2sbcol-intra-64x128-q80"]
 notes = "The vertically stacked superblock fixture checks second-row prediction from the reconstructed above row. The shared raster walk resets left contexts at each superblock row; two-dimensional layouts are covered by general-intra-grid."
 
 [[row]]
@@ -1146,7 +1065,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-recon/src/workspace_tests.rs", "crates/splot-cli/tests/conformance.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-grid-intra-128x128-q80"]
 notes = "The grid fixture checks chroma SMOOTH using a real decoded above-right sentinel across superblocks. Its bottom-left block distinguishes the sentinel from a repeated last edge sample. Current geometry uses the shared tile walk and smooth edge builder."
 
 [[row]]
@@ -1160,7 +1078,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/cdf/block_context_tests.rs", "crates/splot-cli/tests/conformance.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-hedge-intra-64x64-q80"]
 notes = "The hedge fixture covers D135 luma selected through the mode-offset escape and reconstructed over no-neighbour fallback edges. Directional planning now uses the generic rectangular path; later rows cover real edges and nonzero interpolation phases."
 
 [[row]]
@@ -1174,7 +1091,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-cli/tests/conformance.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-mbvg-intra-128x64-q80"]
 notes = "The mbvg fixture codes SMOOTH_V in both superblocks; the right block reads a non-flat reconstructed left edge. Joint-mode state supplies mode-index contexts. This is smooth interpolation coverage, not a cardinal or directional-angle fixture."
 
 [[row]]
@@ -1188,7 +1104,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-cli/tests/conformance.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-vgrid-intra-192x128-q120"]
 notes = "The vgrid fixture covers SMOOTH_V at a non-rightmost position below the first superblock row, reading the real reconstructed above row. The shared smooth edge builder handles position and sentinel availability."
 
 [[row]]
@@ -1202,7 +1117,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-cli/tests/conformance.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-shgrid-intra-128x128-q80"]
 notes = "The shgrid fixture covers SMOOTH_H below the first row with a decoded above-right superblock. Its sentinel is 200 rather than the edge-clamped 100, so the pinned output detects incorrect extension. Split-child coverage is tracked by general-intra-block-decoded."
 
 [[row]]
@@ -1216,7 +1130,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/general_intra_block_tests.rs", "crates/splot-cli/tests/conformance.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-dirneigh-intra-128x64-q80"]
 notes = "AV2 §5.20.5.3 directional-neighbour selection is total over bounded modeIdx and left/above IntraJointMode domains. The implementation preserves CDF/read order, duplicate suppression, plus-or-minus 1 through 4 expansion with wrap, and default-list completion. The conforming pinned syn-dirneigh-reorder-128x64-q196 fixture proves ctx 1, set 0, modeIdx 5 selects joint mode 8 where ctx 0 would select 22; splot matches the pinned AVM raw output at one and eight threads. Exhaustive mode-by-neighbour tests, typed CDF/internal taxonomy, writer-produced terminal truncation coverage, and no state publication guard the path."
 
 [[row]]
@@ -1230,7 +1143,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/cdf/block_context_tests.rs", "crates/splot-cli/tests/conformance.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-dfchroma-intra-64x64-q80", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-d135-chroma-nonfull-32x32-q7"]
 notes = "D135 and directional-follow D135 chroma use the shared middle-angle edge preparation and bilinear reconstruction across valid positions. The directional-pattern fixture checks inherited chroma mode; the non-full-block fixture checks explicit D135 with no neighbours. CfL, CCTX and MHCCP have separate syntax and coverage rows."
 
 [[row]]
@@ -1244,7 +1156,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-rdir-intra-128x64-q80"]
 notes = "D135 prediction reads real reconstructed edges and corner. At its zero interpolation phase the luma IDIF and chroma bilinear kernels both copy the selected edge sample. The rdir fixture checks a non-flat left edge; general-intra-directional-corner covers a real above-left corner."
 
 [[row]]
@@ -1258,7 +1169,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-decode/src/pipeline/reconstruct_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/cdf/block_context_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-vpred-intra-64x128-q160", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-vpred-top-left-intra-64x64-q96", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-hpred-top-left-intra-64x64-q96", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-hpred-intra-128x64-q180", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-cardinal-v-chroma-top-left-64x64-q64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-cardinal-h-chroma-top-left-64x64-q192", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-cardinal-h-chroma-tile-origin-128x64-q1"]
 notes = "The 13-value IntraYMode domain and exhaustive class make luma planning total for valid AV2 modes. Cardinal V_PRED and H_PRED preserve their §7.13.2.8 reconstruction, while the typed ModeIndex, IntraJointMode, and MrlSelection carriers prevent invalid raw values from entering planning. Existing cardinal fixtures and the pinned syn-dirneigh-reorder-128x64-q196 D45_PRED selection remain byte-exact with AVM; forged boundaries are typed internal errors."
 
 [[row]]
@@ -1272,7 +1182,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-recon/src/intra_directional_angle_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-d157-intra-128x64-q80", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-d157-chroma-nonfull-32x32-q1"]
 notes = "D157 luma uses the IDIF 4-tap kernel over extended edges; chroma uses bilinear prediction. The real-left-edge fixture exercises nonzero interpolation phases, and the explicit-chroma fixture covers a non-full block with no neighbours. Both D157 and D157Follow use the shared chroma handoff."
 
 [[row]]
@@ -1286,7 +1195,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-decode/src/pipeline/general_intra_unit_tests.rs", "crates/splot-decode/src/pipeline/reconstruct_tests.rs"]
 diagnostics = []
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-d135row-intra-128x128-q80"]
 notes = "Middle-angle prediction builds the real diagonal corner when both edges are available and synthesizes missing edges from the available neighbour or bit-depth fallback. The d135row fixture pins the interior corner. Invalid derived edge state returns a typed header-state error; representative failure tests verify no target-plane mutation."
 
 [[row]]
@@ -1300,7 +1208,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-decode/src/pipeline/general_intra_unit_tests.rs", "crates/splot-decode/src/pipeline/reconstruct_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/cdf/block_context_tests.rs", "crates/splot-recon/src/intra_directional_angle_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-d113-intra-128x128-q80", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-d113-chroma-top-left-64x64-q192"]
 notes = "D113 luma is planned by the generic rectangular directional path and uses IDIF over the above edge; D113-follow and explicit D113 chroma use the chroma predictor. Interior and no-neighbour chroma fixtures pin output, while planner tests cover geometry and angle classification."
 
 [[row]]
@@ -1314,7 +1221,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-decode/src/pipeline/reconstruct_tests.rs", "crates/splot-decode/src/pipeline/general_intra_unit_tests.rs", "crates/splot-recon/src/intra_directional_angle_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-d45-intra-192x128-q80", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-d45-follow-chroma-top-left-64x64-q182", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-d45-top-left-intra-64x64-q96", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-d45-right-edge-intra-128x128-q80"]
 notes = "D45 uses the generic zone-1 directional planner and reads the available above-right extension with bounds clamping. Fixtures cover a non-flat above-right edge, top-left fallback, right-edge clamping and directional-follow chroma; planner tests cover canonical directional modes."
 
 [[row]]
@@ -1328,7 +1234,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-decode/src/pipeline/general_intra_unit_tests.rs", "crates/splot-decode/src/pipeline/reconstruct_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/cdf/block_context_tests.rs", "crates/splot-recon/src/intra_directional_angle_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-d203-intra-128x64-q80", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-noedge-zone3-p186-intra-128x64-q120"]
 notes = "Zone-3 luma planning covers square/rectangular leaves, real and synthesized edges, angle deltas, IBP and MRL. Real-left, no-edge IBP and active-MRL fixtures match AVM. No-edge nonzero-MRL behavior has spec/unit coverage; it is not claimed as an AVMenc syntax hit."
 
 [[row]]
@@ -1342,7 +1247,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-decode/src/pipeline/general_intra_unit_tests.rs", "crates/splot-decode/src/pipeline/reconstruct_tests.rs", "crates/splot-cli/tests/conformance.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-hrect-intra-64x64-q120", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-rect-noedge-d157-intra-128x64-q116"]
 notes = "Rectangular luma uses the shared DC, PAETH, SMOOTH, cardinal and directional planners, including angle deltas, IBP, MRL and synthesized edges. The horizontal-rectangle and no-neighbour D157 fixtures pin output; chroma and other tool combinations have separate coverage."
 
 [[row]]
@@ -1356,7 +1260,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-decode/src/output/report_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-flat-intra-64x64-10bit-q80", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-cos-intra-64x64-10bit-q180", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-2sb-intra-128x64-10bit-q80", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-d45-follow-intra-64x64-10bit-q128", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-d45-mono-intra-64x64-10bit-q128"]
 notes = "One generic reconstruction/output graph serves 8-bit u8 and 10-bit u16 samples with shared mode, transform, chroma and filter checks. Listed fixtures cover residuals, smooth, splits, q255 and D45 luma/chroma output. This row does not claim complete AV2 coverage."
 
 [[row]]
@@ -1370,7 +1273,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-smchroma-intra-64x64-10bit-q160"]
 notes = "10-bit SMOOTH chroma uses the generic planner. Fixtures cover no-neighbour prediction and a multi-superblock frame reading a real left edge; linked evidence pins raw output."
 
 [[row]]
@@ -1384,7 +1286,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-2sb-deblock-intra-128x64-q100", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-2sb-deblock-intra-128x64-q98", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-2sb-deblockwide-intra-128x64-q100"]
 notes = "Deblocking traverses plane/pass/block edges using retained quantizer, transform and skip facts and the shared reconstruction primitives. It runs before later in-loop filters. The listed fixtures pin horizontal luma changes; broader filter/tool combinations and bit depths are covered by their own rows and tests."
 
 [[row]]
@@ -1398,7 +1299,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-2sb-cdef-intra-128x64-q130", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-2sb-cdef-intra-128x64-q120", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-2sb-cdefdeblock-intra-128x64-q100", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-2sb-cdefuv-intra-128x64-q170"]
 notes = "CDEF derives block direction, strength, damping and chroma direction from pre-CDEF samples after deblocking. The listed fixtures cover luma filtering, sample-changing chroma filtering and deblock-before-CDEF order. Per-block strengths and additional bit depths are tracked by their dedicated rows."
 
 [[row]]
@@ -1412,7 +1312,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/prediction/inter/tests/header_state.rs", "crates/splot-decode/src/bitstream/tile_payload/derived_tests.rs", "crates/splot-decode/src/output/raw_tests.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = ["decode/malformed-source"]
-local_reference_evidence = []
 notes = "Complete INTRA_ONLY tile-group headers enter the fused intra walker after status-first parsing. Contradictory complete state is internal, truncated modeled syntax is malformed, and parser coverage stops retain their Feature ID. The regular-carrier fixture pins output and reference refresh; Leading-carrier admission has unit coverage without an AVM output fixture."
 
 [[row]]
@@ -1426,7 +1325,6 @@ tier = "tier2-inter"
 status = "partial"
 self_contained_tests = ["crates/splot-cli/tests/decode_cli.rs", "crates/splot-decode/src/prediction/inter/tests.rs", "crates/splot-decode/src/prediction/inter/tests/segmentation.rs", "crates/splot-decode/src/bitstream/stream_plan/tests.rs", "crates/splot-decode/src/prediction/inter/find_mv_stack/tests.rs", "crates/splot-decode/src/prediction/inter/find_mv_stack/global_motion_tests.rs", "crates/splot-decode/src/prediction/inter/global_motion_tests.rs", "crates/splot-decode/src/output/report_tests.rs", "crates/splot-cli/tests/conformance.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-2frame-inter-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-splot-syn-3frame-seg-inherit-inter-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-splot-syn-2frame-seg-skip-inter-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-2frame-warp-sample-list1-48x48-q90", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-2frame-extendwarp-global-48x48-q185", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-frame-obu-family-set", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-tip-output-family-set", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-hidden-long-term-prelude", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-scaled-bridge-box", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-single-picture-bridge"]
 notes = "The shared runtime decodes key and following inter frames, retains reference planes, parses block modes and motion, and applies prediction and residuals. The original two-frame fixture pins zero-MV reference copying. Bridge, warp, compound, temporal-MV and filter support is tracked by later rows and the listed evidence; the original single-reference/skip-only restriction is obsolete."
 
 [[row]]
@@ -1440,7 +1338,6 @@ tier = "tier2-inter"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/prediction/inter/tests.rs", "crates/splot-cli/tests/conformance.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-2tile-inter-128x64-q80", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-2tile-zone1-edge-128x64-q192"]
 notes = "Inter decoding consumes every planned tile work unit while retaining tile-local entropy and neighbour state. The two-column key/inter fixture pins multi-tile output. This row retains partial status for the broader inter capability surface."
 
 [[row]]
@@ -1454,7 +1351,6 @@ tier = "tier2-inter"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/prediction/inter/mc_tests.rs", "crates/splot-decode/src/prediction/inter/bawp_tests.rs", "crates/splot-decode/src/prediction/inter/block_tests.rs", "crates/splot-decode/src/output/report_tests.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-2frame-inter-444-64x64-q128"]
 notes = "Inter prediction derives each plane subsampling from PixelFormat across single, compound, warp, BAWP, inter-intra and deferred reconstruction. The linked 4:4:4/4:2:2 evidence pins native planar output."
 
 [[row]]
@@ -1468,7 +1364,6 @@ tier = "tier2-inter"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/prediction/inter/tests.rs", "crates/splot-decode/src/prediction/inter/read_mv/tests.rs", "crates/splot-decode/src/prediction/inter/mv_scaling_tests.rs", "crates/splot-cli/tests/conformance.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-2frame-subpel-inter-64x64"]
 notes = "Single-reference NEWMV decoding reads motion-vector and interpolation-filter syntax and feeds the shared subpel predictor. The half-sample fixture pins nonzero fractional motion against both reference decoders. Other motion modes and residual handling are tracked separately."
 
 [[row]]
@@ -1482,7 +1377,6 @@ tier = "tier2-inter"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/prediction/inter/tests.rs", "crates/splot-cli/tests/decode_cli.rs", "crates/splot-cli/tests/conformance.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-2frame-inter-residual-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-2frame-flatstep-inter-y-dc-delta1-64x64-q80"]
 notes = "Inter residuals reuse coefficient parsing with inter contexts, then dequantize, inverse-transform and add to motion-compensated prediction. Frame and sequence quantizer deltas are combined per plane for all inter paths. The listed DCT and DeltaQYDc fixtures discriminate residual addition from reference copying; the original fixture has all-zero chroma residuals."
 
 [[row]]
@@ -1496,7 +1390,6 @@ tier = "tier2-inter"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/prediction/inter/find_mv_stack/tests.rs", "crates/splot-decode/src/prediction/inter/find_mv_stack/temporal/tests.rs", "crates/splot-decode/src/prediction/inter/tests.rs", "crates/splot-cli/tests/decode_cli.rs", "crates/splot-cli/tests/conformance.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-2frame-inter-mvstack-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-3frame-derived-smvp-96x64-q100"]
 notes = "Spatial MV search builds ordered, deduplicated candidates from decoded neighbour cells, then resolves NEARMV/NEWMV predictors and publishes reconstructed motion. The mvstack fixture checks neighbour-derived motion; derived-SMVP evidence checks spatial projection when temporal scans are disabled. Compound, warp, temporal and bank candidates have separate coverage."
 
 [[row]]
@@ -1510,7 +1403,6 @@ tier = "tier2-inter"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/prediction/inter/tests.rs", "crates/splot-cli/tests/decode_cli.rs", "crates/splot-cli/tests/conformance.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-2sb-inter-128x64-q80"]
 notes = "The two-superblock inter fixture checks motion prediction across a superblock boundary through the shared neighbour grid. Its second block reuses the first block motion rather than a zero fallback. General frame geometry is handled by the common tile walk."
 
 [[row]]
@@ -1524,7 +1416,6 @@ tier = "tier2-inter"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/prediction/inter/find_mv_stack/tests.rs", "crates/splot-cli/tests/conformance.rs", "crates/splot-cli/tests/decode_cli.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-grid-inter-128x128-q80"]
 notes = "The grid inter fixture checks motion prediction across superblock rows. Neighbour lookup excludes out-of-bounds and not-yet-decoded cells, preserving scan availability during raster traversal. Partial frame geometry and additional candidates have their own tests and support rows."
 
 [[row]]
@@ -1538,7 +1429,6 @@ tier = "tier2-inter"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/prediction/inter/tests.rs", "crates/splot-decode/src/prediction/inter/find_mv_stack/tests.rs", "crates/splot-cli/tests/decode_cli.rs", "crates/splot-cli/tests/conformance.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-2frame-inter-mvorder-64x64"]
 notes = "The mvorder fixture uses distinct neighbour motions: the interior block selects DRL slot 1 (above, column -32) rather than slot 0 (left, column 32). Swapping scan order changes the pinned output. Its 32x32 leaves do not exercise large-block extra candidates."
 
 [[row]]
@@ -1552,7 +1442,6 @@ tier = "tier2-inter"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/prediction/inter/single_ref/tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "read_single_ref walks the reference alphabet using TileSingleRefCdf context/ref rows and returns the first selected reference or the final fallback. Writer/reader tests cover every selection for 2–7 references with distinct decision contexts; the multireference fixture covers runtime use."
 
 [[row]]
@@ -1566,7 +1455,6 @@ tier = "tier2-inter"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/prediction/inter/tests.rs", "crates/splot-decode/src/prediction/inter/find_mv_stack/tests.rs", "crates/splot-decode/src/reference/buffer_tests.rs", "crates/splot-core/src/headers/frame/inter_tests.rs", "crates/splot-cli/tests/decode_cli.rs", "crates/splot-cli/tests/conformance.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-3frame-multiref-64x64"]
 notes = "The runtime ranks and retains decoded reference slots and resolves frame candidates by planned OBU offset. The three-frame multireference fixture selects the retained inter frame (luma 160) rather than the key (100); repacked frame units preserve all three outputs. CDF inheritance, temporal motion and order-hint handling use the current reference state and their dedicated support rows; the historical two-reference and unmodeled-state gates are gone."
 
 [[row]]
@@ -1580,7 +1468,6 @@ tier = "tier2-inter"
 status = "supported"
 self_contained_tests = ["crates/splot-core/src/headers/frame/inter_tests.rs", "crates/splot-decode/src/prediction/inter/tests/zero_reference.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "NumTotalRefs == 0 with an empty ref_frame_idx is admitted. Intra-coded blocks use the existing general-intra reconstruction path; an inter-coded block is rejected before reference syntax can fabricate slot zero. The positive test mutates the parsed reference state of an AVMenc-generated all-intra inter-frame seed and completes reconstruction. Stock AVMenc restricts --max-reference-frames to 1..=7, so an exact encoded zero-reference stream is unavailable and this row uses the focused unit-test fallback."
 
 [[row]]
@@ -1594,7 +1481,6 @@ tier = "tier2-inter"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/prediction/inter/compound.rs", "crates/splot-decode/src/prediction/inter/compound_tests.rs", "crates/splot-decode/src/prediction/inter/global_motion_tests.rs", "crates/splot-decode/src/prediction/inter/tests.rs", "crates/splot-decode/src/prediction/inter/mc/optflow/refined.rs", "crates/splot-decode/src/prediction/inter/mc/optflow.rs", "crates/splot-decode/src/prediction/inter/mc_tests.rs", "crates/splot-decode/src/prediction/inter/block/compound_path/tests.rs", "crates/splot-recon/src/optflow.rs", "crates/splot-recon/src/subpel_mc/tests.rs", "crates/splot-cli/tests/decode_cli.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-dav2d-syn-3frame-compound-average-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-2frame-same-ref-global-global-64x64-q80", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-8frame-opfl-refine-all-64x64-q120"]
 notes = "Compound prediction combines two resolved references through the shared blend path. The average fixture checks the rounded per-sample mean; the same-reference fixture checks GLOBAL_GLOBALMV syntax and identity motion. Optical-flow blocks store refined motion with the required subblock averaging. Masks, CWP, local warp and refine-MV have separate coverage rows."
 
 [[row]]
@@ -1608,7 +1494,6 @@ tier = "tier2-inter"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/prediction/inter/mc/refinemv.rs", "crates/splot-decode/src/prediction/inter/mc_tests.rs", "crates/splot-decode/src/prediction/inter/block/compound_path/tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Compound refine-MV searches bounded luma units with bilinear predictors and ordered opposing offsets, reuses refined motion for chroma, and composes optional optical-flow deltas. Both default and switchable use_refinemv syntax are implemented; focused tests cover selection and reconstruction. This row does not establish full-stream conformance for external vectors."
 
 [[row]]
@@ -1622,7 +1507,6 @@ tier = "tier2-inter"
 status = "partial"
 self_contained_tests = ["crates/splot-recon/src/warp_prediction_tests.rs", "crates/splot-decode/src/prediction/inter/block/compound_path/tests.rs", "crates/splot-decode/src/prediction/inter/find_mv_stack/tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-2frame-warp-sample-list1-48x48-q90"]
 notes = "Compound LOCALWARP gathers samples and derives a separate model for each reference list, then uses the shared warp and blend paths. A list without usable samples falls back to translational prediction. Unit tests and the linked warp-sample fixture cover model derivation, prediction and list handling; historical external-vector prefix failures are not current capability limits."
 
 [[row]]
@@ -1636,7 +1520,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/fsc_block_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The FSC coefficient path walks its selected scan order; focused and decoder-oracle tests cover its live use."
 
 [[row]]
@@ -1645,12 +1528,11 @@ name = "Coefficient base CDF rows"
 feature_id = "DECODE-COEFF-BASE-CDF-ROWS"
 spec_sections = ["8.3.2", "9.3"]
 parser_source = "crates/splot-core/src/tables/cdf.rs; docs/spec/av2/1.0.0/08-parsing-process.md; docs/spec/av2/1.0.0/09-additional-tables/09-03-default-cdf-tables.md"
-decode_module = "crates/splot-decode/src/bitstream/tile_payload/cdf/coeff_rows.rs; crates/splot-decode/src/bitstream/tile_payload/coeff_loop/base_level_pass.rs"
+decode_module = "crates/splot-decode/src/bitstream/tile_payload/cdf/coeff_rows.rs; crates/splot-decode/src/bitstream/tile_payload/coeff_loop/transform_block.rs"
 tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/cdf/tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Current live ordinary base/base-range CDF storage and selection. CDF tests cover defaults, bounds, copying, and update handoff; staged ordinary coverage proves live consumption."
 
 [[row]]
@@ -1659,12 +1541,11 @@ name = "Coefficient base Ph CDF row"
 feature_id = "DECODE-COEFF-BASE-PH-CDF-ROW"
 spec_sections = ["5.20.7.27", "8.2.5", "8.2.6", "8.3.2", "9.3"]
 parser_source = "crates/splot-core/src/symbol.rs; crates/splot-core/src/tables/cdf.rs; docs/spec/av2/1.0.0/05-syntax-structures.md; docs/spec/av2/1.0.0/08-parsing-process.md; docs/spec/av2/1.0.0/09-additional-tables/09-03-default-cdf-tables.md"
-decode_module = "crates/splot-decode/src/bitstream/tile_payload/cdf/coeff_rows.rs; crates/splot-decode/src/bitstream/tile_payload/coeff_loop/base_level_pass.rs"
+decode_module = "crates/splot-decode/src/bitstream/tile_payload/cdf/coeff_rows.rs; crates/splot-decode/src/bitstream/tile_payload/coeff_loop/transform_block.rs"
 tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/cdf/tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Current BasePh CDF storage and selector support. Focused CDF tests protect row mechanics; this row does not claim that every BasePh runtime condition is forced by a surviving focused test."
 
 [[row]]
@@ -1678,7 +1559,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/cdf/tests.rs", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/fsc_block_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Stores the BaseBob, BaseIdtx, BrIdtx, and IdtxSign CDF rows used by FSC coefficient decoding."
 
 [[row]]
@@ -1692,7 +1572,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/fsc_block_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The FSC first loop reads BaseBob, BaseIdtx, and conditional BrIdtx symbols while updating local Level state."
 
 [[row]]
@@ -1706,7 +1585,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/fsc_block_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "FSC sign decoding derives IdtxSign contexts from the evolving level and sign arrays; zero levels consume no sign symbol."
 
 [[row]]
@@ -1720,7 +1598,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/fsc_block_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The FSC second loop interleaves sign and magnitude reads, writes signed coefficients, and accumulates context summaries with parity hiding and TCQ disabled."
 
 [[row]]
@@ -1734,7 +1611,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/fsc_block_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "FSC decoding commits culLevel and dcCategory after successful coefficient reads; selector or commit failures preserve the coefficient context."
 
 [[row]]
@@ -1748,7 +1624,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/fsc_block_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The staged FSC branch validates luma geometry, runs the level and interleaved sign/quant loops, and commits the resulting coefficient context."
 
 [[row]]
@@ -1762,7 +1637,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/fsc_block_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The staged FSC branch derives its scan extent from the transform scan and combines it with the decoded nonzero-block start."
 
 [[row]]
@@ -1776,7 +1650,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/fsc_block_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The staged FSC branch obtains scan order from transform dimensions and class, with scan dimensions capped at 32."
 
 [[row]]
@@ -1790,7 +1663,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/fsc_block_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The staged FSC branch derives raw and adjusted dimensions and the CDF size context from generated transform-size tables."
 
 [[row]]
@@ -1804,7 +1676,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Nonzero coefficient decoding dispatches to the FSC or ordinary branch after reading EOB and transform metadata."
 
 [[row]]
@@ -1818,7 +1689,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "FSC is selected when enabled for a luma IDTX block with FSC mode or inter prediction."
 
 [[row]]
@@ -1832,7 +1702,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The FSC and ordinary branches share the decoded nonzero-block start, geometry, and coefficient quantizer context."
 
 [[row]]
@@ -1846,7 +1715,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/cdf/tests.rs", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/fsc_block_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "base_q_idx selects the default coefficient CDF bank at init (FrameCdfSubset::default_for_base_q or reset_to_defaults, § 6.17.2 init_coeff_cdfs); each bank holds the rows of that one q context, which EOB decoding and the selected coefficient branch read (banks_blending_selectors_save_policy_and_resets)."
 
 [[row]]
@@ -1860,7 +1728,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs", "crates/splot-decode/src/pipeline/general_intra_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Nonzero coefficient decoding reads segment lossless state and transform-tool flags from TileCoeffFrameFacts."
 
 [[row]]
@@ -1874,7 +1741,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Parity hiding and TCQ depend on frame permission, lossless state, plane, and transform type; the FSC branch disables TCQ."
 
 [[row]]
@@ -1883,12 +1749,11 @@ name = "Coefficient base symbol read"
 feature_id = "DECODE-COEFF-BASE-SYMBOL-READ"
 spec_sections = ["5.20.7.27", "8.2.5", "8.2.6", "8.3.2", "9.3"]
 parser_source = "crates/splot-core/src/symbol.rs; crates/splot-core/src/tables/cdf.rs; docs/spec/av2/1.0.0/05-syntax-structures.md; docs/spec/av2/1.0.0/08-parsing-process.md; docs/spec/av2/1.0.0/09-additional-tables/09-03-default-cdf-tables.md"
-decode_module = "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs; crates/splot-decode/src/bitstream/tile_payload/coeff_loop/base_level_pass.rs; crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass.rs"
+decode_module = "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs; crates/splot-decode/src/bitstream/tile_payload/coeff_loop/transform_block.rs; crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass.rs"
 tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Base-symbol decoding selects the coefficient CDF row and reads the base level used by the ordinary first pass."
 
 [[row]]
@@ -1897,12 +1762,11 @@ name = "Coefficient level state write"
 feature_id = "DECODE-COEFF-LEVEL-STATE-WRITE"
 spec_sections = ["5.20.7.27"]
 parser_source = "docs/spec/av2/1.0.0/05-syntax-structures.md"
-decode_module = "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs; crates/splot-decode/src/bitstream/tile_payload/coeff_loop/base_level_pass.rs; crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass.rs"
+decode_module = "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs; crates/splot-decode/src/bitstream/tile_payload/coeff_loop/transform_block.rs; crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass.rs"
 tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The ordinary first pass writes coefficient levels before the interleaved sign and quantization loop consumes them."
 
 [[row]]
@@ -1916,7 +1780,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/sign_symbol_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Ordinary sign decoding reads a selected DC-sign CDF or a literal sign bit, or consumes no symbol when the derived source requires none."
 
 [[row]]
@@ -1930,7 +1793,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/sign_symbol_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Ordinary sign-source derivation uses the coefficient level, hidden-parity state, transform class, and neighboring DC contexts."
 
 [[row]]
@@ -1944,7 +1806,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/max_level_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Maximum-level derivation uses coefficient position, plane, transform class, and hidden-parity state before magnitude decoding."
 
 [[row]]
@@ -1958,7 +1819,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Coefficient transform class is derived from the plane transform type for context, scan, and maximum-level calculations."
 
 [[row]]
@@ -1972,7 +1832,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/read_quant_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Stateful read_quant handles no-bit, finite, and Golomb magnitude paths while carrying the high-range level average and checking invalid limits and overflow."
 
 [[row]]
@@ -1986,7 +1845,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/quant_state_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The quant-state accumulator writes signed coefficients, applies hidden parity and TCQ state, and accumulates coefficient-context summaries with overflow checks."
 
 [[row]]
@@ -2000,7 +1858,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/max_level_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/read_quant_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The ordinary second loop interleaves sign and magnitude reads and coefficient writes after the base-level pass."
 
 [[row]]
@@ -2014,7 +1871,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/max_level_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/read_quant_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The ordinary second loop derives maxLevel for each scan entry and passes it to stateful magnitude decoding."
 
 [[row]]
@@ -2028,7 +1884,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The ordinary branch combines derived geometry and transform configuration with the base-level pass, interleaved sign/quant loop, and context commit."
 
 [[row]]
@@ -2042,7 +1897,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The ordinary first pass derives coefficient base contexts from the evolving block levels and transform configuration."
 
 [[row]]
@@ -2056,7 +1910,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The ordinary second loop derives each sign source from first-pass state and neighboring DC contexts before reading the sign."
 
 [[row]]
@@ -2070,7 +1923,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The ordinary branch commits coefficient context only after its coefficient passes succeed; context-update validation preserves state on failure."
 
 [[row]]
@@ -2084,7 +1936,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The ordinary branch borrows above/left DC contexts using tile-local coordinates and commits summaries over the block footprint."
 
 [[row]]
@@ -2098,7 +1949,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "decode_ordinary_transform_block resolves the transform configuration and geometry before running the ordinary coefficient passes."
 
 [[row]]
@@ -2112,7 +1962,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The ordinary branch derives transform class from the resolved plane transform type and passes it to coefficient context and scan derivation."
 
 [[row]]
@@ -2126,7 +1975,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The ordinary branch derives plane_type from whether the plane is luma or chroma and passes it to sign-context selection."
 
 [[row]]
@@ -2140,7 +1988,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The ordinary branch converts pixel origins and raw transform dimensions to the 4x4 footprint used for coefficient-context updates."
 
 [[row]]
@@ -2154,7 +2001,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The ordinary branch uses adjusted dimensions for coefficient contexts and raw dimensions for the context-update footprint."
 
 [[row]]
@@ -2168,7 +2014,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The ordinary branch obtains transform width, height, and width log2 through checked generated-table lookups."
 
 [[row]]
@@ -2182,7 +2027,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The ordinary branch maps Adjusted_Tx_Size before deriving the dimensions used by coefficient base contexts."
 
 [[row]]
@@ -2196,7 +2040,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The ordinary branch derives txSzCtx from Tx_Size_Sqr and Tx_Size_Sqr_Up."
 
 [[row]]
@@ -2210,7 +2053,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The ordinary branch obtains scan order from transform class and dimensions capped at 32 in each direction."
 
 [[row]]
@@ -2224,7 +2066,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs", "crates/splot-decode/src/pipeline/general_intra_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Intra chroma transform selection uses Mode_To_Txfm after directional-mode mapping and falls back to DCT_DCT when the result is outside the transform set."
 
 [[row]]
@@ -2238,7 +2079,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs", "crates/splot-decode/src/pipeline/general_intra_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Directional UV transform selection applies angle_delta_uv and wide-angle mapping using the transform dimensions, with checked angle arithmetic."
 
 [[row]]
@@ -2252,7 +2092,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs", "crates/splot-decode/src/pipeline/general_intra_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Luma transform selection accepts a checked luma TxTypes value supplied in the branch configuration."
 
 [[row]]
@@ -2266,7 +2105,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs", "crates/splot-decode/src/pipeline/general_intra_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Inter chroma transform selection checks the supplied transform type against the selected inter transform set and falls back to DCT_DCT when needed."
 
 [[row]]
@@ -2280,7 +2118,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs", "crates/splot-decode/src/pipeline/general_intra_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "Transform-set derivation uses transform geometry, inter/intra state, reduced_tx_set, and chroma DCT-only configuration."
 
 [[row]]
@@ -2294,7 +2131,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs", "crates/splot-decode/src/pipeline/general_intra_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nonzero-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-cardinal-y-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-luma-paeth-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-luma-d135-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-luma-d45-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-luma-d67-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-luma-d203-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-luma-d203-chroma-follow-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-luma-d45-chroma-follow-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-luma-d67-chroma-follow-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-luma-d113-chroma-follow-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-luma-d45-chroma-follow-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-luma-d67-chroma-follow-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-luma-d113-chroma-follow-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-luma-d135-chroma-follow-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-luma-d157-chroma-follow-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-luma-d135-chroma-follow-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-luma-d157-chroma-follow-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-luma-d203-chroma-follow-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-luma-d45-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-chroma-h-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-chroma-v-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-h-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-v-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-d45-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-d67-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-d135-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-d113-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-d157-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-d45-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-d45follow-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-d67-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-d67follow-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-h-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-v-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-vfollow-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-hfollow-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-paeth-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-d135-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-d135follow-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-d113-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-d157-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-d203-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-d203-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-smooth-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-sdp-nondc-chroma-paeth-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-chroma-d135-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-chroma-d157-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-chroma-d45-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-chroma-d67-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-chroma-smooth-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-chroma-smooth-v-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-chroma-d113-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-chroma-d203-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-chroma-paeth-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-chroma-d45-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-chroma-d67-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-chroma-d67follow-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-chroma-v-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-chroma-vfollow-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-chroma-h-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-chroma-paeth-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-chroma-hfollow-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-chroma-d135-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-chroma-d113-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-luma-d113-chroma-follow-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-luma-d135-chroma-follow-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-luma-d157-chroma-follow-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-luma-d203-chroma-follow-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-chroma-d157-leftedge-128x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-lossless-nondc-chroma-d203-leftedge-128x64"]
 notes = "The lossless ordinary branch resolves its plane transform type, disables parity hiding and TCQ, then reads coefficients and commits context."
 
 [[row]]
@@ -2308,7 +2144,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-core/tests/tables_spot.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The table generator resolves symbolic Adjusted_Tx_Size, Tx_Size_Sqr, and Tx_Size_Sqr_Up entries. Coefficient geometry and transform selection consume these generated tables."
 
 [[row]]
@@ -2322,7 +2157,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-core/tests/tables_spot.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The table generator resolves symbolic Mode_To_Txfm entries; intra chroma transform selection consumes the generated table."
 
 [[row]]
@@ -2331,12 +2165,11 @@ name = "Coefficient base derived level pass"
 feature_id = "DECODE-COEFF-BASE-DERIVED-LEVEL-PASS"
 spec_sections = ["3", "5.20.7.27", "8.2.5", "8.2.6", "8.3.2", "9.3"]
 parser_source = "crates/splot-core/src/symbol.rs; crates/splot-core/src/tables/cdf.rs; docs/spec/av2/1.0.0/03-symbols.md; docs/spec/av2/1.0.0/05-syntax-structures.md; docs/spec/av2/1.0.0/08-parsing-process.md; docs/spec/av2/1.0.0/09-additional-tables/09-03-default-cdf-tables.md"
-decode_module = "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs; crates/splot-decode/src/bitstream/tile_payload/coeff_loop/base_level_pass.rs; crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass.rs"
+decode_module = "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs; crates/splot-decode/src/bitstream/tile_payload/coeff_loop/transform_block.rs; crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass.rs"
 tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The derived base-level pass selects coefficient contexts from transform configuration and evolving local levels."
 
 [[row]]
@@ -2350,7 +2183,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/cdf/tests.rs", "crates/splot-decode/src/pipeline/general_intra_tests.rs"]
 diagnostics = ["decode/unsupported-feature", "decode/resource-limit"]
-local_reference_evidence = []
 notes = "Completed tiles update the saved CDF bank according to copy or averaging policy; frame-end update scales counts in the selected bank. Failed tiles do not publish their CDF state."
 
 [[row]]
@@ -2364,7 +2196,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/cdf/partition_read.rs", "crates/splot-decode/src/bitstream/tile_payload/cdf/tests.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "read_partition_entry_symbol validates the selector and reads the selected mutable CDF row through the caller-owned SymbolDecoder, preserving typed selector and symbol errors."
 
 [[row]]
@@ -2378,7 +2209,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/partition.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "read_partition_decision resolves allowed, implied, and coded partitions in branch order. Inactive BRU returns PARTITION_NONE after the single-allowed branch; the uneven-partition bit is read only when reached."
 
 [[row]]
@@ -2392,7 +2222,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-core/tests/tables_spot.rs", "crates/splot-decode/src/bitstream/tile_payload/partition_size.rs", "xtask/src/gen_tables.rs", "xtask/src/gen_tables/block_symbols.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Checked BlockSize and PartitionSubsize lookups expose generated partition-size tables and 4x4 geometry, preserving BLOCK_INVALID as an explicit result."
 
 [[row]]
@@ -2406,7 +2235,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/partition_allowed.rs", "crates/splot-decode/src/bitstream/tile_payload/partition_allowed/spec_table_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/partition_size_tests.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Allowed-partition derivation uses MI geometry, tree type, subsampling, feature flags, region, and known luma partitions, with checked coordinate arithmetic and explicit invalid residual sizes."
 
 [[row]]
@@ -2420,7 +2248,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/partition_traversal_tests.rs", "crates/splot-decode/src/prediction/inter/block_tests.rs", "crates/splot-decode/src/prediction/inter/block/tile_state_tests.rs", "crates/splot-decode/src/prediction/inter/block/tile/admission.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = []
-local_reference_evidence = ["lref-avm-syn-sb256-intra-129x16-q180"]
 notes = "The tile partition cursor walks superblocks and leaves with one SymbolDecoder, tile-bounded neighbor state, and a partition-step limit. It supports intra and extended SDP and carries restoration records into frame filtering. Effective intra roots are SB128 when the sequence uses SB256; inter roots retain SB256."
 
 [[row]]
@@ -2434,7 +2261,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/mi_size_state.rs", "crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-decode/src/output/report_tests.rs", "crates/splot-decode/src/output/raw_tests.rs", "crates/splot-decode/src/output/y4m_tests.rs"]
 diagnostics = ["decode/unsupported-feature", "decode/resource-limit"]
-local_reference_evidence = []
 notes = "TileMiSizeState owns padded luma/chroma MI-size grids initialized to BLOCK_256X256 and neighbor context lines initialized to zero. Allocation sizes and update coordinates are checked, full footprints are validated before mutation, and partition readers borrow context views."
 
 [[row]]
@@ -2448,7 +2274,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/context.rs"]
 diagnostics = ["decode/unsupported-feature", "decode/resource-limit"]
-local_reference_evidence = []
 notes = "DecodeContext plans tile payload work through its owned WorkerPool, preserving deterministic work-unit metadata and typed boundary errors across thread policies."
 
 [[row]]
@@ -2462,7 +2287,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/derived_tests.rs"]
 diagnostics = ["decode/unsupported-feature", "decode/resource-limit"]
-local_reference_evidence = []
 notes = "The input bridge validates source/container containment, parses tile-group structure and framing, checks group position and tile limits, and carries parsed grid, coefficient, and CDF facts into payload planning for intra or inter frame paths. use_bru == 1 frames read their bru_tile_active flags into the tile work units; bru_inactive frames take the § 7.2 copy path, while active use_bru == 1 frames support LR, GDF, and local IntraBC with normative § 5.20.4.1 IBC buffer tracking and SB64 BRU_INACTIVE resets. AVM vectors cover frame-wide GDF at both bit depths and 10-bit GDF with Wiener restoration. The decoder rejects invalid § 7.2 BRU regions."
 
 [[row]]
@@ -2476,7 +2300,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/intra.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Square DC APIs cover 4x4 through 64x64 blocks and delegate to rectangular DC prediction. They provide scalar-value, strided-output, and owned-block forms with edge, sample-range, output, and allocation validation."
 
 [[row]]
@@ -2490,7 +2313,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/intra.rs", "crates/splot-recon/src/workspace_tests.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Rectangular DC prediction validates 4 through 64 samples per dimension and prepared edge/output geometry. Non-power-of-two combined-edge denominators use resolve_divisor; workspace helpers leave edge-availability decisions to callers."
 
 [[row]]
@@ -2504,7 +2326,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/intra_basic.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "PAETH prediction validates prepared left, above, and top-left samples and output geometry, uses signed intermediates, and preserves the specified tie order. Workspace prediction requires all three neighbors; edge fallback preparation belongs to the caller."
 
 [[row]]
@@ -2518,7 +2339,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/workspace_tests.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Implements §7.13.2.11 subsampled DC prediction from prepared left/above edges into caller-owned strided output. Edges longer than 32 samples use every second sample; absent edges produce the bit-depth midpoint. Input geometry, storage, complete edge ranges, and output bounds are validated. Workspace helpers gather adjacent samples; broader edge availability and mode dispatch belong to the decoder."
 
 [[row]]
@@ -2532,7 +2352,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/intra_smooth.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Implements §7.13.2.13 SMOOTH_PRED, SMOOTH_V_PRED, and SMOOTH_H_PRED for rectangular blocks using prepared left/above edges and their end sentinels. Validates edge ranges, sample storage, and strided output before prediction. Workspace helpers require the corresponding in-storage edge samples; decoder edge preparation supplies fallback samples where required."
 
 [[row]]
@@ -2546,7 +2365,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/intra_directional.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Implements the §7.13.2.8 cardinal cases: V_PRED copies the prepared above row and H_PRED copies the prepared left column. Validates block geometry, edge presence and range, sample storage, and strided output. Workspace helpers use available adjacent edges; general directional interpolation and fallback edge preparation are separate operations."
 
 [[row]]
@@ -2560,7 +2378,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/intra_directional_angle_tests.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Implements §7.13.2.8 one-sided directional prediction for 0 < pAngle < 90 and 180 < pAngle < 270, using the §9.2 derivative table. Provides bilinear and luma IDIF variants over caller-prepared edges, including MRL-aware entry points. Validates angle, edge extent, sample range, and strided output; callers resolve mode angles and prepare available or synthesized edges."
 
 [[row]]
@@ -2574,7 +2391,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/intra_directional_angle_tests.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Implements §7.13.2.8 middle directional prediction for 90 < pAngle < 180, with bilinear and luma IDIF variants. Prepared left/above slices include the logical -1 sample; IDIF and MRL entry points require their corresponding extended ranges. Validates geometry, edge extents, sample ranges, and output before writing. Mode resolution and fallback edge preparation remain caller responsibilities."
 
 [[row]]
@@ -2588,7 +2404,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/intra_ibp_dc.rs", "crates/splot-recon/src/workspace_tests.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Implements §7.13.2.12 IBP DC over an existing DC prediction using prepared left/above edges and Ibp_Weights. Validates the prediction and inputs before mutation, applies the wide/tall overlap rules, and treats two absent edges as a validated no-op. Workspace helpers compose DC prediction and IBP from adjacent edges; dispatch and fallback preparation remain separate."
 
 [[row]]
@@ -2602,7 +2417,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/workspace_tests.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Provides mutable current-frame plane storage with checked geometry, fallible allocation, bounded reads/writes, prediction helpers, residual addition, and whole-frame or exclusive-rectangle reconstruction surfaces. Freezing validates immutable decoded-frame views for output and reference storage. Decoder runtime callers own syntax traversal, edge-availability decisions, and scheduling; reconstruction storage stays in splot-recon."
 
 [[row]]
@@ -2616,7 +2430,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/workspace_tests.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Copies a reconstructed same-plane rectangle into an equal-shaped target after validating both bounds. A bounded scratch snapshot preserves original source samples for overlapping copies; callers can reuse scratch storage. IntrABC block-vector derivation and availability checks belong to the decoder, outside this sample-copy primitive."
 
 [[row]]
@@ -2630,7 +2443,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/dequant.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Implements §7.14.2 quantizer lookup with Ac_Qlookup, shift extension, active-bit-depth MaxQ, and the qindex-zero/nonpositive-delta special case. quantizer_value clamps other lookup indices to 1..=MaxQ using wide intermediates. Inputs are caller-resolved; segment and per-plane quantizer composition are covered by dequant-quantizer-index-resolution."
 
 [[row]]
@@ -2644,7 +2456,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/dequant.rs", "crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = []
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-seqdeltaq-intra-128x64"]
 notes = "Resolves §7.14.2 segment quantizer indices and per-plane DC/AC quantizers from caller-supplied base/current indices, segment adjustments, and effective delta values. Runtime intra and inter paths install frame-plus-sequence quantizer deltas for residual reconstruction. Segment and per-block delta-Q state remain caller-resolved; fixture and oracle evidence is recorded in the structured proof fields."
 
 [[row]]
@@ -2658,7 +2469,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/inverse_transform.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Implements §7.15.2.1 kernel-based 1D inverse transforms for lengths 4, 8, 16, and 32 using generated §9.6 tables. Applies the size/type dispatch, FDDT reversal, rounding, and pass-dependent clipping. Unsupported lengths and buffer mismatches return typed errors. Identity and Walsh-Hadamard transforms use the separate matrix-free entry points."
 
 [[row]]
@@ -2672,7 +2482,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/inverse_transform.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Implements the §7.15.2.2 four-element inverse Walsh-Hadamard transform and §7.15.2.3 inverse identity transform. Identity scaling is caller-supplied; clipping follows the selected pass. Buffer-length mismatches return typed errors. The 2D transform orchestrator derives scale and combines these primitives with the kernel-based transforms."
 
 [[row]]
@@ -2686,7 +2495,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/reconstruct.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Adds signed residuals to validated prediction samples and applies §7.14.3/§4.8 Clip1 for the active bit depth. Saturating i32 addition handles extreme residuals. Storage compatibility, equal buffer lengths, and prediction sample ranges are checked before output mutation. Residual production is handled by the transform reconstruction path."
 
 [[row]]
@@ -2700,7 +2508,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/reconstruct_block.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Composes dequantization, optional secondary inverse transform, 2D inverse transform, and clipped residual addition over caller-resolved parameters. Quantized coefficients use adjusted transform dimensions; prediction and output use the original dimensions. Caller-owned scratch avoids allocation. Typed errors propagate from each stage before final output publication; coefficient entropy decoding and parameter derivation remain separate."
 
 [[row]]
@@ -2714,7 +2521,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-core/src/math.rs", "crates/splot-recon/src/secondary_transform.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Implements §7.15.3 secondary inverse transformation before the 2D inverse transform. Gathers coefficients in scan order, applies the selected generated IST kernel with signed rounding and clipping, and scatters with the requested transpose. Validates shape, coefficient count, kernel selection, and buffers before mutation. The caller derives transform syntax, kernel, and transpose parameters."
 
 [[row]]
@@ -2728,7 +2534,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-core/src/math.rs", "crates/splot-recon/src/deblock_filter_tests.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Implements §7.17.7.1 deblocking sample updates across a supplied edge, with asymmetric side widths, lossless-side suppression, threshold clamping, and bit-depth clipping. Reads the boundary samples before writing and validates widths and line bounds. Edge traversal, filter levels, and table-weight selection are supplied by the runtime deblocking path."
 
 [[row]]
@@ -2742,7 +2547,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/deblock_filter_tests.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Derives §7.17.3 positive and negative maximum filter widths from filter size, chroma/luma selection, and superblock-edge status. The superblock boundary caps the negative-side width. The caller derives filter size from adjacent transform geometry; edge traversal and strength selection are separate."
 
 [[row]]
@@ -2756,7 +2560,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/deblock_filter_tests.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Derives the §7.17.5 side-threshold table index and adaptive qThr/side thresholds from filter level and bit depth. The caller supplies the selected Side_Thresholds value. Quantizer lookup and wide arithmetic preserve the threshold calculation; runtime deblocking supplies filter levels and consumes the resulting thresholds."
 
 [[row]]
@@ -2770,7 +2573,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/deblock_filter_tests.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Implements §7.17.7.2 filter-width selection from two perpendicular edge lines, caller-resolved side widths, thresholds, and Q_First weights. Zero thresholds disable filtering; curvature tests determine the selected width. Validates the required sample windows and widths before reads. Independent reference tests cover asymmetric derivatives, threshold boundaries, and invalid geometry."
 
 [[row]]
@@ -2784,7 +2586,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/loop_restoration.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Selects §7.20.2 restoration source coordinates and CurrFrame/CdefFrame identity from caller-resolved bounds. Samples within the stripe use CdefFrame; samples outside use CurrFrame with the prescribed two-line limit. Validates ranges and subsampling before selection. Runtime restoration uses this selector; actual frame reads are provided by loop-restoration-source-read."
 
 [[row]]
@@ -2798,7 +2599,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/loop_restoration.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Combines the §7.20.2 selector with immutable FrameRef reads at absolute coded-storage coordinates. Validates frame metadata, plane geometry, subsampling, bounds, sample storage, and bit-depth range. The runtime restoration path uses bounded current/CDEF source windows; traversal and filter invocation remain outside this read helper."
 
 [[row]]
@@ -2812,7 +2612,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/wienerns_flat.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Implements §7.20.3 luma Wiener NS filtering with class-selected coefficients, prescribed tap differences, rounding, and clipping. Callback and padded variants validate geometry, class maps, sample ranges, and output bounds before publication. The runtime final-filter path uses padded variants for u8/u16 output; callers supply restoration source bounds and coefficient/class selection."
 
 [[row]]
@@ -2826,7 +2625,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/wienerns_chroma_filter_tests.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Implements §7.20.3 chroma Wiener NS filtering from chroma and downsampled luma taps, including subsampling and cfl_ds_filter_index selection. Callback and padded variants validate source ranges, geometry, and output bounds before publication. Runtime final filtering supplies current/CDEF windows and coefficient selection; tests cover chroma formats, downsampling choices, clipping, and invalid inputs."
 
 [[row]]
@@ -2840,7 +2638,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/pc_wiener/tests.rs", "crates/splot-tables/tests/tables_spot.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Implements §7.20.4 PC-Wiener classification from the feature window, normalized transform-skip state, base quantizer index, and generated class lookup. Bounds, samples, coordinates, and lookup inputs have typed validation. Runtime restoration combines classification with retained transform-skip records and Wiener filtering. Structured tests and local-reference evidence cover primitive behavior and decoded output."
 
 [[row]]
@@ -2854,7 +2651,6 @@ tier = "tier2-inter"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/subpel_mc/tests.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Implements §7.13.3.18 separable sub-pel prediction with small-block filter substitution, reference-border clipping, and validated block/output geometry. Supports generic reference storage, clipped single-reference output, unclipped compound intermediates, and weighted compound output through shared kernels. Callers resolve motion-vector scaling, interpolation mode, and reference bounds. Independent scalar reference tests cover phases, filters, clipping, strides, and compound paths."
 
 [[row]]
@@ -2868,7 +2664,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/inverse_transform_2d.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Combines kernel, Walsh-Hadamard, and identity 1D transforms into §7.15.4.1 row/column inverse transformation. Original log2 dimensions determine rectangular rescaling and identity scale; adjusted dimensions bound the working block to 32x32. Validates shape and buffer lengths. Outer processing handles lossless IDTX, DPCM accumulation, and expansion to original dimensions."
 
 [[row]]
@@ -2882,7 +2677,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/inverse_transform_2d_outer.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Implements §7.15.4 outer inverse transformation: the lossless IDTX shortcut or 2D core, optional horizontal/vertical DPCM accumulation, and adjusted-to-original sample expansion. Validates log2 dimensions and buffer lengths. Parameters can be resolved through InverseTransform2dOuter::resolve; secondary transformation and dequantization are composed by the reconstruction path."
 
 [[row]]
@@ -2896,7 +2690,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/dequant_process.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Implements §7.14.4 coefficient dequantization with sign restoration, masked-product rounding, denominator division, and bit-depth clipping. Block processing selects DC versus AC quantizers and validates adjusted transform shape and buffers. Quantizer weighting, shift, and entropy-derived coefficient state are supplied by callers; matrix weighting has a separate helper."
 
 [[row]]
@@ -2910,7 +2703,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/dequant_process.rs", "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs", "crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-decode/src/output/report_tests.rs"]
 diagnostics = []
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-qmseg-intra-64x64", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-output-effect-obus"]
 notes = "Provides bounds-checked §9.4 quantization-matrix lookup and §7.14.4 weighted quantizer calculation. Runtime residual reconstruction retains segment QM levels and selects in-band UserQm matrices when enabled for transforms no larger than 8x8. Built-in and user-matrix fixtures have recorded oracle proofs; table generation and evidence remain in their structured fields."
 
 [[row]]
@@ -2924,7 +2716,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/transform_params.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Resolves §7.15.4 row and column Transform_Shift values for a validated transform shape. The process-body constant is maintained with its spec citation; unsupported shapes return InvalidTransformShiftShape. InverseTransform2dOuter::resolve combines these shifts with transform-type derivation."
 
 [[row]]
@@ -2938,7 +2729,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/transform_params.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Derives §7.15.4 row/column 1D transform types from PlaneTxType, pass, size, and caller-resolved use_ddt. Applies the ADST/FDST to DDTX/FDDT substitution when enabled outside size 4, and represents IDT separately from kernel types. Invalid PlaneTxType values return a typed error."
 
 [[row]]
@@ -2952,7 +2742,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/inverse_transform_2d_outer.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "InverseTransform2dOuter::resolve derives shifts, per-pass types, and the lossless IDTX flag from one transform shape/type while retaining the original dimensions. Type selection uses adjusted pass sizes. Shape and type errors are rejected before returning parameters; the caller supplies bit depth, lossless state, use_ddt, and optional DPCM direction."
 
 [[row]]
@@ -2966,7 +2755,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/transform_params.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Maps caller-resolved DPCM enablement and prediction orientation to vertical accumulation for V_PRED, horizontal accumulation otherwise, or no accumulation when disabled. The result feeds the §7.15.4 outer transform. Tests cover all input combinations and cumulative-sum integration."
 
 [[row]]
@@ -2980,7 +2768,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/coefficient_scan.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Provides §5.20.7.30 coefficient scans for adjusted 4/8/16/32 transform dimensions: row-major for vertical class, column-major for horizontal class, and anti-diagonal for 2D class. Callers can borrow the cached scan or copy it into validated u16 output storage. tx_class derives the class from PlaneTxType."
 
 [[row]]
@@ -2994,7 +2781,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/coefficient_scan.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Maps PlaneTxType to the §8.3.2 transform class used for coefficient scanning. V_DCT/V_ADST/V_FLIPADST select vertical class; H_DCT/H_ADST/H_FLIPADST select horizontal class; all other values select 2D class. Transform-type syntax and coefficient decoding are handled by their respective decoder paths."
 
 [[row]]
@@ -3008,7 +2794,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["fuzz/fuzz_targets/recon_intra_prediction_bytes.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "The recon_intra_prediction_bytes fuzz target exercises bounded direct and workspace intra prediction: DC, subsampled DC, IBP, Paeth, smooth, cardinal and directional angles, edge extraction, and writes. Cases include valid predictions and invalid geometry, planes, samples, edges, strides, and output sizes. It checks library behavior without an external decoder or runtime-output oracle."
 
 [[row]]
@@ -3022,7 +2807,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = []
 diagnostics = ["decode/unsupported-feature (planned)"]
-local_reference_evidence = []
 notes = "Intra reconstruction combines runtime mode/edge planning, current-frame prediction, coefficient decoding, dequantization, transforms, and residual publication. Detailed capabilities and fixture evidence are tracked by the individual prediction, residual, and runtime rows, including directional IDIF/MRL and lossless paths. This umbrella remains partial and does not assert conformance for every AV2 intra combination."
 
 [[row]]
@@ -3036,7 +2820,6 @@ tier = "tier1-intra"
 status = "partial"
 self_contained_tests = ["crates/splot-recon/src/y4m.rs", "crates/splot-decode/src/output/y4m_tests.rs", "crates/splot-cli/tests/decode_y4m_cli.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "Y4mWriter serializes caller-supplied decoded frames using one stream header, frame headers, and cropped visible samples. Callers supply frame rate; frames must match the stream’s visible dimensions, chroma format, and bit depth. Runtime output is tracked by decode-y4m-runtime-output. This row covers serialization and retains its partial status without asserting full decoder conformance."
 
 [[row]]
@@ -3050,7 +2833,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["fuzz/fuzz_targets/recon_y4m_output_bytes.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "The recon_y4m_output_bytes fuzz target exercises bounded decoded frames through Y4mWriter, covering headers, visible payload, matching multiple frames, stream/frame mismatch, and writer failures. It checks typed serialization behavior in memory; external-decoder comparison and CLI publication are outside the target."
 
 [[row]]
@@ -3064,7 +2846,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["fuzz/fuzz_targets/recon_frame_hash_bytes.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "The recon_frame_hash_bytes target compares the visible byte count, chunks and raw writes with expected sample bytes across bit depths, formats, crops and padding. It checks writer errors and excludes output indices and padding."
 
 [[row]]
@@ -3078,7 +2859,6 @@ tier = "encoder-reuse"
 status = "supported"
 self_contained_tests = ["crates/splot-recon/src/reference.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "ReferenceFrameStore owns generic payloads in validated slots within the 16-slot ceiling. Provides checked access, replacement, removal, occupancy, ordered iteration, and refresh by caller-resolved masks without requiring Clone. Refresh validates capacity before invoking the producer, visits selected slots in order, and treats zero masks as no-ops. The decoder owns AV2 reference-state derivation."
 
 [[row]]
@@ -3092,22 +2872,7 @@ tier = "encoder-reuse"
 status = "supported"
 self_contained_tests = ["fuzz/fuzz_targets/recon_reference_frame_store_bytes.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "The recon_reference_frame_store_bytes fuzz target compares bounded slot/store operations against a simple model using a non-Clone payload. Covers capacity and mask errors, refresh order, replacement results, preservation of unselected slots, and no mutation or producer calls for invalid masks. It exercises storage semantics rather than full AV2 reference-state derivation."
-
-[[row]]
-id = "decode-fuzz-entrypoint"
-name = "Decode fuzz entry point"
-feature_id = "DECODE-BYTE-STREAM-PLANNER"
-spec_sections = ["4.11.6", "Annex B.2", "5.2.1", "7.1"]
-parser_source = "fuzz/fuzz_targets/decode_plan_bytes.rs"
-decode_module = "crates/splot-decode/src/context.rs"
-tier = "foundation"
-status = "supported"
-self_contained_tests = ["fuzz/fuzz_targets/decode_plan_bytes.rs"]
-diagnostics = []
-local_reference_evidence = []
-notes = "The decode_plan_bytes fuzz target feeds arbitrary bytes to DecodeContext::plan_bytes under finite input, OBU, frame-record, and frame-count limits. It checks that planning returns through typed results without panicking. Fuzz execution uses cargo-fuzz; the target requires no external decoder or decoded-output files."
 
 [[row]]
 id = "symbol-decoder-fuzz"
@@ -3120,7 +2885,6 @@ tier = "foundation"
 status = "supported"
 self_contained_tests = ["crates/splot-core/tests/tables_spot.rs", "fuzz/fuzz_targets/symbol_decoder_bytes.rs"]
 diagnostics = []
-local_reference_evidence = []
 notes = "The symbol_decoder_bytes fuzz target exercises public SymbolDecoder operations over bounded payloads and valid/invalid caller-supplied CDF rows. Covers booleans, literals, symbols, checkpoints, and finalization, checking successful-call invariants while accepting typed errors. CDF selection and tile framing remain outside this arithmetic-decoder target."
 
 [[row]]
@@ -3134,7 +2898,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["fuzz/fuzz_targets/decode_runtime_hash_bytes.rs"]
 diagnostics = ["decode/malformed-source", "decode/resource-limit", "decode/unsupported-feature"]
-local_reference_evidence = []
 notes = "The decode_runtime_hash_bytes target calls DecodeContext::decode_frame_report_bytes with bounded input and one worker. It checks geometry and a test-only SHA-256 digest for the unmodified minimal fixture."
 
 [[row]]
@@ -3148,7 +2911,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["fuzz/fuzz_targets/decode_runtime_y4m_bytes.rs"]
 diagnostics = ["decode/malformed-source", "decode/resource-limit", "decode/unsupported-feature", "decode/output-error"]
-local_reference_evidence = []
 notes = "The decode_runtime_y4m_bytes fuzz target combines bounded arbitrary input and minimal-fixture mutations with finite decode limits and bounded or failing in-memory writers. The unchanged fixture checks the minimal Y4M shape; writer errors are checked for the expected output operation. CLI file replacement and external-decoder comparison are outside this target."
 
 [[row]]
@@ -3162,7 +2924,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["fuzz/fuzz_targets/decode_runtime_raw_bytes.rs"]
 diagnostics = ["decode/malformed-source", "decode/resource-limit", "decode/unsupported-feature", "decode/output-error"]
-local_reference_evidence = []
 notes = "The decode_runtime_raw_bytes fuzz target combines bounded arbitrary input and minimal-fixture mutations with finite decode limits and bounded or failing in-memory writers. The unchanged fixture checks its raw sample output; writer errors are checked for WriteRawStream. CLI publication and external-decoder comparison are outside this target."
 
 [[row]]
@@ -3176,7 +2937,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/filters/wienerns_lr/tx_records/gdf_tests.rs", "crates/splot-decode/src/filters/gdf.rs", "crates/splot-decode/src/output/report_tests.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = ["decode/unsupported-feature", "decode/malformed-source"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-gdf-per-block-intra-128x128-q120"]
 notes = "Reads each aligned GDF unit’s use flag once before CDEF and records it in a validated grid shared by intra/inter decoding. Runtime selection follows restoration-stripe rows: disabled units copy pre-GDF samples and enabled units run the GDF kernel. Recorded fixtures cover mixed enabled units; multi-tile source handling is tracked separately."
 
 [[row]]
@@ -3190,7 +2950,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/filters/gdf.rs", "crates/splot-decode/src/output/report_tests.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = ["decode/malformed-source"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-4tile-gdf-intra-128x128-q120"]
 notes = "Restarts restoration-stripe numbering at each tile row and clamps selection to that tile’s row extent. GDF source windows obey disable_loopfilters_across_tiles: tile bounds when enabled, frame bounds otherwise. Immutable windows are prepared per tile-column segment and four-row band. Structured evidence records disabled and enabled cross-tile filtering cases."
 
 [[row]]
@@ -3204,7 +2963,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs", "crates/splot-decode/src/pipeline/general_intra_unit_tests.rs", "crates/splot-decode/src/output/report_tests.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = ["decode/malformed-source"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-txpart-d135-intra-64x64-q100", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-reduced-txpart-d135-intra-64x64-q160"]
 notes = "Preserves transform-partition syntax order, cardinality, middle flags, and pre-clipping geometry through sparse edge clipping, reconstruction, deblocking, and publication. Sequence reduced_tx_part_set selects partition syntax independently of the frame transform-type restriction. Entropy-valid partitions producing TX_INVALID are malformed. Tests cover reduced/full sets and one-axis suppression; recorded fixtures cover decoded output."
 
 [[row]]
@@ -3218,7 +2976,6 @@ tier = "tier2-inter"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/output/report_tests.rs", "crates/splot-decode/src/prediction/inter/mv_scaling_tests.rs", "crates/splot-decode/src/prediction/inter/mc_tests.rs", "crates/splot-decode/src/prediction/inter/block/tip.rs", "crates/splot-recon/src/warp_prediction_tests.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = ["decode/malformed-source"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-2frame-refscale-inter-64x64-51x51-q80"]
 notes = "Applies §7.13.3.17 non-identity reference scaling across ordinary, compound, refine-MV, optical-flow, and extended-warp prediction. Selected scaled references suppress tools whose rules require identity-sized references; TIP base refine-MV remains independently selected. Structured oracle evidence covers an inter frame referencing a differently sized retained key frame."
 
 [[row]]
@@ -3232,7 +2989,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/output/report_tests.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = ["decode/malformed-source"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-rect-noedge-d113follow-chroma-64x64-q7"]
 notes = "Plans rectangular chroma prediction for DC, smooth, Paeth, cardinal, and explicit/follow directional modes. Directional mode and raw angle delta survive until transform-unit geometry determines wide-angle mapping and reconstruction dispatch. Missing real edges use generic edge synthesis. Tests cover all resolved modes at frame/tile starts; structured evidence records the top-left directional-follow fixture."
 
 [[row]]
@@ -3246,7 +3002,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/residual/pipeline/tests.rs", "crates/splot-decode/src/output/report_tests.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = ["decode/malformed-source"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-rect-chroma-chunks-444-intra-128x64-q80"]
 notes = "Emits chunk-local luma/chroma residual plans for oversized 4:4:4, 4:2:2, and 4:2:0 blocks. Preserves chunk-group syntax order, doubled-chroma pairing, origin and tile availability, and original chroma residual size for V all_zero context selection. Tests cover all block sizes in lossless/non-lossless modes; recorded evidence includes oversized rectangular 4:4:4 output."
 
 [[row]]
@@ -3260,7 +3015,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/tests/sequence_transition.rs", "crates/splot-decode/src/pipeline/output_schedule.rs", "crates/splot-cli/tests/decode_sequence_transition_cli.rs"]
 diagnostics = ["decode/unsupported-feature", "decode/malformed-source", "decode/resource-limit", "decode/output-error"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-2seq-intra-64x64"]
 notes = "At repeated CLK sequence activation, flushes pending output in display order, recreates scheduler slots, replaces old references, resets the frame counter, and activates the referenced sequence for subsequent frames. Film-grain models retain their specified lifetime. Raw output supports per-frame format changes; Y4M requires compatibility with its single header and rejects incompatible transitions transactionally."
 
 [[row]]
@@ -3274,7 +3028,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/bitstream/stream_plan/tests.rs", "crates/splot-decode/src/output/report_tests.rs", "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual/tests.rs", "crates/splot-decode/src/pipeline/output_effects.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = ["decode/malformed-source", "decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-output-effect-obus", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-output-multi-brt-16x16"]
 notes = "Handles output-related OBU state: frame-header slot selection, buffer-removal timing, content-interpretation lifetime, metadata ordering/persistence/layer applicability, and quantizer-matrix reset/protection/user matrices. Output frame units admit multiple BRTs; non-output units reject the second before current-frame effects. User matrices feed dequantization for eligible transforms up to 8x8. Structured fixtures cover native output and state behavior."
 
 [[row]]
@@ -3288,7 +3041,6 @@ tier = "tier2-inter"
 status = "supported"
 self_contained_tests = ["crates/splot-core/src/headers/frame/global_motion.rs", "crates/splot-decode/src/reference/buffer_tests.rs", "crates/splot-decode/src/prediction/inter/global_motion_tests.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = ["decode/malformed-source", "decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-syn-2frame-global-motion-64x64-q80"]
 notes = "Parses and retains frame-global IDENTITY/ROTZOOM/AFFINE models, including saved-reference base-model prediction. GLOBALMV and GLOBAL_GLOBALMV derive block-centre vectors, contribute global stack candidates, and attach eligible non-identity models to warped reconstruction. Neighbour and temporal warp state are retained. Structured tests and oracle fixtures cover translation-only ROTZOOM, genuine ROTZOOM, and AFFINE."
 
 [[row]]
@@ -3302,7 +3054,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_unit_tests.rs", "crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-splot-syn-lossless-nondc-luma-paeth-intra-64x64-10bit", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-splot-syn-lossless-cardinal-y-v-intra-64x64-10bit"]
 notes = "Lossless non-DPCM luma uses the generic square/rectangular intra planners without a separate mode, bit-depth, or geometry allowlist. Recorded 10-bit Paeth and top-left cardinal fixtures exercise decoded output and edge synthesis. FSC prediction is tracked separately; this row does not broaden independently tracked syntax or residual capabilities."
 
 [[row]]
@@ -3316,7 +3067,6 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/residual/pipeline/tests.rs", "crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-splot-syn-lossless-nondc-chroma-v-intra-64x64-10bit", "docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-splot-syn-lossless-sdp-nondc-chroma-v-intra-64x64-10bit"]
 notes = "Lossless normal-block and SDP/chroma-part prediction use the generic resolved-mode planner. Directional mode and AngleDeltaUV are retained until actual transform geometry determines wide-angle mapping, including lossless 4x4 units. Structured oracle fixtures cover both normal and SDP/chroma-part 10-bit cardinal chroma output."
 
 [[row]]
@@ -3330,5 +3080,4 @@ tier = "tier1-intra"
 status = "supported"
 self_contained_tests = ["crates/splot-decode/src/pipeline/general_intra_tests.rs", "crates/splot-cli/tests/decoder_oracle.rs"]
 diagnostics = ["decode/unsupported-feature"]
-local_reference_evidence = ["docs/LOCAL-REFERENCE-EVIDENCE.toml::lref-avm-splot-syn-lossless-fsc-d135-intra-32x32-10bit"]
 notes = "Lossless active FSC uses generic intra prediction and FSC/IDTX coefficient reconstruction without a separate prediction-mode, bit-depth, geometry, or neighbour allowlist. The structured oracle fixture covers 10-bit 4:2:0 lossless 32x32 D135 prediction with active FSC and no DPCM."
