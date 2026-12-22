@@ -403,9 +403,9 @@ fn frame_header_core_view(core: &FrameHeaderCore) -> JsonObj {
         ?@"intra_tail": core.intra_tail.as_ref().map(|t| jobj! {
             @"tx_mode": t.tx_mode.label(), "reference_select": t.reference_select, "skip_mode_present": t.skip_mode_present,
             "allow_bawp": t.allow_bawp, "allow_warpmv_mode": t.allow_warpmv_mode, "reduced_tx_set": t.reduced_tx_set,
-            "use_global_motion": t.use_global_motion, @"film_grain": t.film_grain
+            "use_global_motion": t.use_global_motion
         }),
-        ?@"sef_film_grain": core.sef_film_grain,
+        ?@"film_grain": core.film_grain,
         ?@"sef_trailing_bits": core.sef_trailing_bits.map(SefTrailingBits::label),
         ?@"inter": core.inter.as_ref().map(|i| jobj! {
             ?@"stop": i.stop.map(InterStop::label), ?"signal_primary_ref_frame": i.signal_primary_ref_frame,

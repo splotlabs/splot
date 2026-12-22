@@ -168,15 +168,8 @@ fn header_dependencies(core: &FrameHeaderCore) -> Vec<AccessDependency> {
         .iter()
         .map(|&id| AccessDependency::LongTermFrame(id))
         .collect();
-    let grain = [
-        core.intra_tail.as_ref().map(|t| t.film_grain),
-        core.inter_tail.as_ref().map(|t| t.film_grain),
-        core.inter.as_ref().and_then(|i| i.tip_film_grain),
-        core.bridge_film_grain,
-        core.sef_film_grain,
-    ];
-    let grain = grain.into_iter().flatten().filter(|g| g.apply_grain);
-    used.extend(grain.filter_map(|g| g.fgm_id.map(AccessDependency::FilmGrainModel)));
+    let grain = core.film_grain.filter(|g| g.apply_grain);
+    used.extend(grain.and_then(|g| g.fgm_id.map(AccessDependency::FilmGrainModel)));
     used
 }
 

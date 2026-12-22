@@ -9,9 +9,9 @@ use splot_recon::{
 };
 
 use super::mv_scaling::PlaneScaling;
-use super::{SPEC_MC, unsupported_at};
 use crate::Result;
 use crate::pipeline::frame_progress::PublishedFrame;
+use crate::pipeline::{invariant, nonconforming};
 
 pub(crate) const ALL_ROWS: i32 = i32::MAX;
 const SCALE_SUBPEL_BITS: u32 = 10;
@@ -53,10 +53,10 @@ impl<'a, T: ReconSample> ReferencePlanes<'a, T> {
         #[inline]
         pub(crate) fn plane_view(&self, plane: PlaneId, last_row: i32, offset: ByteOffset) -> Result<&PlaneSlice<'a, T>> {
             let Some(view) = &self.views[plane.index()] else {
-                return Err(ref_err("inter_reference_missing_plane", offset, "minimal inter motion compensation requires the reference frame to carry every plane"));
+                return Err(nonconforming("reference_chroma_format_mismatch", offset, "a reference frame has another chroma format than the active sequence header", "7.3.6"));
             };
             if (last_row.max(0) as usize).saturating_add(1).min(view.height()) > view.readable_rows() {
-                return Err(ref_err("inter_reference_rows_unpublished", offset, "inter motion compensation requires every reference row it reads to have been published by the reference frame's filter phase"));
+                return Err(invariant("inter prediction read reference rows that are not published"));
             }
             Ok(view)
         }
@@ -116,7 +116,6 @@ ref_fn! {
     pub(crate) fn warp_plane_last_row(wp: [i32; 6], rect: (usize, usize, usize, usize), sx: u32, sy: u32, s: PlaneScaling) -> i32 {
         if s.is_scaled() { ALL_ROWS } else { warp_last_row(wp, rect, sx, sy, s.last_y) }
     }
-    fn ref_err(code: &'static str, offset: ByteOffset, msg: &'static str) -> crate::error::DecodeError { unsupported_at(code, offset, msg, SPEC_MC) }
 }
 
 #[cfg(test)]

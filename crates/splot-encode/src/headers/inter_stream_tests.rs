@@ -546,7 +546,7 @@ fn film_grain_headers_code_the_seed_and_the_model() {
         &FrameTiles::default(),
     )
     .unwrap();
-    let grain = core.intra_tail.unwrap().film_grain;
+    let grain = core.film_grain.unwrap();
     assert_eq!(
         (grain.apply_grain, grain.fgm_id, grain.grain_seed),
         (true, Some(0), Some(0xa5c3))
@@ -971,7 +971,7 @@ fn tip_output_header_parses_complete_and_needs_tip_output() {
     ] {
         let header =
             build_tip_output_frame_header(&grain_view, &slots.view(), &params, &[0, 1]).unwrap();
-        let grain = header.core.inter.unwrap().tip_film_grain.unwrap();
+        let grain = header.core.film_grain.unwrap();
         assert_eq!(
             (grain.apply_grain, grain.fgm_id, grain.grain_seed),
             expected

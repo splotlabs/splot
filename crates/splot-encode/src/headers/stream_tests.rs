@@ -2268,7 +2268,7 @@ fn film_grain_slots_and_fgm_ids_round_trip() {
             &FrameTiles::default(),
         )
         .unwrap();
-        let kg = key_core.intra_tail.unwrap().film_grain;
+        let kg = key_core.film_grain.unwrap();
         assert_eq!(
             (kg.apply_grain, kg.fgm_id, kg.grain_seed),
             (true, Some(slot), Some(seed))
@@ -2293,7 +2293,7 @@ fn film_grain_slots_and_fgm_ids_round_trip() {
             },
         )
         .unwrap();
-        let sg = sef_core.sef_film_grain.unwrap();
+        let sg = sef_core.film_grain.unwrap();
         assert_eq!(
             (sg.apply_grain, sg.fgm_id, sg.grain_seed),
             (true, Some(slot), Some(seed))
@@ -2347,13 +2347,13 @@ fn film_grain_slots_and_fgm_ids_round_trip() {
         ..InterFrameParams::default()
     };
     let inter = build_inter_frame_header(&view, &refs, &inter_params).unwrap();
-    let ig = inter.core.inter_tail.unwrap().film_grain;
+    let ig = inter.core.film_grain.unwrap();
     assert_eq!(
         (ig.apply_grain, ig.fgm_id, ig.grain_seed),
         (true, Some(7), Some(0x7777))
     );
     let intra_only = build_intra_only_frame_header(&view, &refs, &inter_params).unwrap();
-    let iog = intra_only.core.intra_tail.unwrap().film_grain;
+    let iog = intra_only.core.film_grain.unwrap();
     assert_eq!(
         (iog.apply_grain, iog.fgm_id, iog.grain_seed),
         (true, Some(7), Some(0x7777))

@@ -90,7 +90,7 @@ use crate::bitstream::tile_payload::{
     FrameQmScope, FrameUserQmLevels, FrameUserQmScope, GeneralIntraBlockModeError,
     GeneralIntraResidualError,
 };
-use crate::error::{DecodeError, Result};
+use crate::error::{DecodeError, DecodeHeaderStateError, Result};
 use crate::prediction::inter;
 use crate::reference::buffer as reference_buffer;
 use crate::support::pipeline_limits::checked_add;
@@ -137,8 +137,8 @@ pub(crate) use output_schedule::OutputProgress;
 use output_schedule::*;
 pub use runtime_support::malformed_tile_payload;
 pub(crate) use runtime_support::{
-    ensure_runtime_limits, unsupported, unsupported_at, unsupported_feature_at,
-    unsupported_with_spec,
+    ensure_runtime_limits, invariant, nonconforming, unparsable, unsupported, unsupported_at,
+    unsupported_feature_at, unsupported_with_spec,
 };
 use stream_schedule::*;
 #[cfg(test)]
@@ -304,12 +304,10 @@ def_fns! {
             wl.run(|work, claim, worker| splot_core::in_scope!(be, work.run_with_backend(be, claim, worker)));
         })?)))
     };
-    pub(super) fn empty_key_reference[T: splot_recon::ReconSample](off: ByteOffset) -> Result<inter::InterReferenceState<T>> =>
-        inter::InterReferenceState::empty().map_err(|_| unsupported_at("frame_engine_intra_reference_store", off, "intra frame decode requires a reference store"));
     fn share_sequence(cached: &mut Option<Arc<SequenceHeader>>, seq: &SequenceHeader) -> Arc<SequenceHeader> =>
         Arc::clone(cached.get_or_insert_with(|| Arc::new(seq.clone())));
-    fn require_num_ref_frames(seq: &SequenceHeader, off: Option<ByteOffset>, msg: &'static str) -> Result<usize> =>
-        seq.inter.as_ref().map(|iv| usize::from(iv.num_ref_frames)).ok_or_else(|| unsupported("missing_sequence_inter_config", off, msg));
+    fn require_num_ref_frames(seq: &SequenceHeader) -> Result<usize> =>
+        seq.inter.as_ref().map(|iv| usize::from(iv.num_ref_frames)).ok_or_else(|| invariant("a parsed sequence header has no inter config"));
     #[cfg(feature = "block-evidence")]
     fn select_evidence(session: &DecodeSession, display: ObuLocation, seq_loc: ObuLocation, hdr: splot_core::obu::ObuHeader) -> FrameObservation => FrameObservation {
         blocks: session.block_evidence.as_ref().and_then(|ev| ev.select(PictureProvenance::direct(display, seq_loc), hdr)),
@@ -426,7 +424,7 @@ def_fns! {
         {
             let _qm = FrameQmScope::install(frame_engine::intra::build_frame_qm_levels(&core));
             with_sample!(seq, T, push_split_inter::<T>(
-                pools, rows, ring, frames, options, seq, shared_seq, cand, unit, core, empty_key_reference(env.offset)?, fidx,
+                pools, rows, ring, frames, options, seq, shared_seq, cand, unit, core, inter::InterReferenceState::empty()?, fidx,
                 #[cfg(feature = "block-evidence")] observation,
             )?)
         } else {
@@ -456,9 +454,8 @@ def_fns! {
             if frame.frame.handle_count() > 1 && !shares && !frames.detach_held { continue; }
             let Some(frame) = frames.entries[slot_idx].frame.take() else { continue };
             if !shares {
-                frames.retained_bytes = frames.retained_bytes.checked_sub(frame.byte_len()? as u64).ok_or_else(|| {
-                    unsupported("retained_frame_byte_accounting_underflow", None, "decode pipeline live-frame byte accounting underflowed")
-                })?;
+                frames.retained_bytes = frames.retained_bytes.checked_sub(frame.byte_len()? as u64)
+                    .ok_or_else(|| invariant("the byte count of the retained frames underflowed"))?;
             }
             xlayers.forget(fidx);
             frames.entries[slot_idx].retired = Some(ring.keep_frame_planes(frame.frame));
@@ -490,11 +487,11 @@ impl RunCtx<'_, '_> {
         };
         fn reclaim(&mut self) -> Result<()> =>
             reclaim_unowned_frames(self.frames, self.xlayers, self.queue, self.ring);
-        fn admit_core(&mut self, xlayer: ExtendedLayerId, core: &FrameHeaderCore, off: ByteOffset) -> Result<()> => {
+        fn admit_core(&mut self, xlayer: ExtendedLayerId, core: &FrameHeaderCore) -> Result<()> => {
             let mut drained = false;
             loop {
-                let seq = &self.xlayers.active(xlayer, off)?.sequence;
-                match ensure_retained_frame_byte_limits_for_core(self.options.limits(), self.frames.retained_bytes, core, seq, off) {
+                let seq = &self.xlayers.active(xlayer)?.sequence;
+                match ensure_retained_frame_byte_limits_for_core(self.options.limits(), self.frames.retained_bytes, core, seq) {
                     Ok(()) => {
                         if self.ring.reserve(self.pools) { self.queue.drain_settled(self.frames)?; self.pools.retire_idle(); self.reclaim()?; }
                         return Ok(());
@@ -529,7 +526,7 @@ impl RunCtx<'_, '_> {
         ) -> Result<()> => {
             let next_bytes = ensure_retained_frame_byte_limits(self.options.limits(), self.frames.retained_bytes, &frame)?;
             let hdr = cand.header();
-            let update = frame_ref_update_from_core(core, cand.offset(), hdr.embedded_layer_id, hdr.temporal_layer_id)?;
+            let update = frame_ref_update_from_core(core, hdr.embedded_layer_id, hdr.temporal_layer_id)?;
             let prov = frame.provenance;
             self.frames.push(frame)?;
             self.session.observe_coded_frame(prov, cand, unit.view(), core, tip_qp);
@@ -537,7 +534,7 @@ impl RunCtx<'_, '_> {
             let (xlayer, hint) = (hdr.extended_layer_id, update.facts.order_hint);
             let (implicit, immediate, key_or_sw) = (core.implicit_output_frame == Some(true), core.immediate_output_frame == Some(true), is_key_or_switch(core));
             let (ordering, tu_limit) = {
-                let layer = self.xlayers.active_mut(xlayer, cand.offset())?;
+                let layer = self.xlayers.active_mut(xlayer)?;
                 let max_m = layer.sequence.general.max_mlayer_id;
                 let (ord, lim) = (output_ordering(hint, hdr.embedded_layer_id, max_m), output_ordering(hint, EmbeddedLayerId::BASE, max_m));
                 if !emit_ok { layer.scheduler.suppress(fidx); }
@@ -545,7 +542,7 @@ impl RunCtx<'_, '_> {
                 (ord, lim)
             };
             self.charge_batch()?;
-            let layer = self.xlayers.active_mut(xlayer, cand.offset())?;
+            let layer = self.xlayers.active_mut(xlayer)?;
             if capture_before && let Some(obs) = &self.session.observer { obs.capture_input(&layer.reference, self.frames); }
             layer.reference.update(fidx, &update, key_or_sw);
             layer.reference.note_frame(cand.obu_type(), first_in_tu, &update);
@@ -613,7 +610,7 @@ impl RunCtx<'_, '_> {
                             self.xlayers.note_pre_rap_local_lcr(prefix, xlayer);
                             continue;
                         }
-                        return Err(unsupported_at("missing_random_access_frame", env.offset, "decode runtime requires a closed-loop key, open-loop key, or RAS random-access frame"));
+                        return Err(nonconforming("missing_random_access_frame", env.offset, "decoding must start at a closed-loop key, open-loop key or RAS frame", "7.4.1"));
                     }
                 }
                 let display = ObuLocation { user_data: input.props.user_data, offset: ByteOffset::new(cand.offset().get() - input.bytes.view().base()) };
@@ -627,7 +624,7 @@ impl RunCtx<'_, '_> {
                     ObuType::ClosedLoopKey | ObuType::OpenLoopKey => {
                         self.decode_key(input, obus, all_obus, pos, prefix, &cand, env, checked_rap, ivf_idx, frame_rate, display, emit_ok)?
                     }
-                    _ => return Err(unsupported("non_frame_candidate_in_frame_loop", None, "internal invariant violation: non-frame-candidate obu reached the frame decode loop")),
+                    _ => return Err(invariant("an OBU without a frame reached the frame decode loop")),
                 };
                 if stop || self.limit_reached() { break; }
             }
@@ -640,36 +637,35 @@ impl RunCtx<'_, '_> {
             filter: &crate::bitstream::stream_plan::ActiveLayerFilter,
         ) -> Result<bool> => {
             let (xlayer, kind) = (env.header.extended_layer_id, env.header.obu_type);
-            let layer = self.xlayers.active_mut(xlayer, env.offset)?;
+            let layer = self.xlayers.active_mut(xlayer)?;
             XLayerTable::apply_non_global_prefix(prefix, xlayer, &layer.sequence, &mut layer.output_effect_state, &mut layer.film_grain_slots)?;
             let first_in_tu = layer.begin_coded_picture();
             layer.scheduler.prepare_for_frame(kind, first_in_tu, self.newly);
+            if self.charge_batch()? { return Ok(true); }
+            let layer = self.xlayers.active_mut(xlayer)?;
             layer.reference.prepare_for_frame(kind, first_in_tu);
             let oh_bits = layer.sequence.inter.as_ref().map_or(0, |iv| iv.order_hint_bits);
             let core = with_sample!(layer.sequence, T, {
                 let state = layer.reference.state::<T>(self.frames)?;
                 inter::parse_validated_inter_frame_core(env, &layer.sequence, &state, first_in_tu, |id| layer.output_effect_state.resolve_mfh_record(env, &layer.sequence, id), ivf_idx)?
             });
-            let slot = core.frame_to_show_map_idx.ok_or_else(|| unsupported_at("sef_missing_frame_to_show_map_idx", env.offset, "show-existing-frame output requires frame_to_show_map_idx"))?;
+            let slot = core.frame_to_show_map_idx.ok_or(DecodeHeaderStateError::IncompleteShowExistingFrame)?;
             let src_idx = layer.reference.frame_index_for_slot(slot)?;
-            let src = self.frames.get(src_idx).ok_or_else(|| unsupported_at("sef_reference_frame_unavailable", env.offset, "show-existing-frame output requires its retained decoded frame"))?;
+            let src = self.frames.get(src_idx).ok_or_else(missing_display_frame)?;
             let derive_oh = core.derive_sef_order_hint == Some(true);
             let out_m = show_existing_output_layer(derive_oh, env.header.embedded_layer_id, src.embedded_layer_id);
             let out_t = if derive_oh { src.temporal_layer_id } else { env.header.temporal_layer_id };
             let emit_ok = filter.is_layer_output_for(xlayer, out_m, out_t);
             self.xlayers.check_tu_doh(xlayer, oh_bits, core.display_order_hint(), true, env.offset)?;
-            let total = self.xlayers.total_emitted_count();
             if emit_ok { self.ensure_output_plus_one()?; }
-            charge_emitted_outputs(self.options, self.frames, total, self.queue, self.newly)?;
-            if output_frame_limit_reached(self.options, total) { return Ok(true); }
             let grain = {
-                let layer = self.xlayers.active_mut(xlayer, env.offset)?;
+                let layer = self.xlayers.active_mut(xlayer)?;
                 let _ = layer.output_effect_state.prepare_frame(env, &core, &layer.sequence, first_in_tu, ivf_idx)?;
                 layer.film_grain_slots.active_for_core(env, &core, &layer.sequence, env.offset)?
             };
             self.xlayers.observe_suffix_for_xlayer(frame_suffix(obus, pos), xlayer)?;
             let (sef_frame, ordering) = {
-                let layer = self.xlayers.active_mut(xlayer, env.offset)?;
+                let layer = self.xlayers.active_mut(xlayer)?;
                 if derive_oh { layer.reference.mark_sef_derive_output(slot, layer.scheduler.already_emitted(src_idx))?; }
                 layer.reference.note_show_existing();
                 let effects = self.xlayers.finish_frame(env, false, out_m)?;
@@ -681,7 +677,7 @@ impl RunCtx<'_, '_> {
                     embedded_layer_id: out_m, temporal_layer_id: out_t, props, provenance: PictureProvenance { display, ..src.provenance },
                     frame: src.frame.alias(),
                 };
-                let ord = core.display_order_hint().ok_or_else(|| unsupported_at("sef_missing_display_order_hint", env.offset, "show-existing-frame output requires a derived display order hint"))?;
+                let ord = core.display_order_hint().ok_or(DecodeHeaderStateError::MissingDisplayOrderHint)?;
                 (sef_frame, ord)
             };
             let next_bytes = ensure_retained_frame_byte_limits(self.options.limits(), self.frames.retained_bytes, &sef_frame)?;
@@ -689,7 +685,7 @@ impl RunCtx<'_, '_> {
             self.frames.push(sef_frame)?;
             self.frames.retained_bytes = next_bytes;
             {
-                let layer = self.xlayers.active_mut(xlayer, env.offset)?;
+                let layer = self.xlayers.active_mut(xlayer)?;
                 let max_m = layer.sequence.general.max_mlayer_id;
                 layer.scheduler.note_frame(kind, first_in_tu, output_ordering(ordering, EmbeddedLayerId::BASE, max_m), true, false);
                 if !emit_ok { layer.scheduler.suppress(fidx); }
@@ -712,21 +708,21 @@ impl RunCtx<'_, '_> {
                     .ok_or_else(|| unsupported_at("missing_sequence_header", env.offset, "decode runtime requires a sequence header before the first RAS frame of an extended layer"))?;
                 let seq = parse_sequence(senv)?;
                 validate_sequence(&seq, senv.offset)?;
-                let num_refs = require_num_ref_frames(&seq, None, "multi-frame decode requires the sequence inter config (NumRefFrames)")?;
+                let num_refs = require_num_ref_frames(&seq)?;
                 let seq_loc = ObuLocation { user_data: input.props.user_data, offset: ByteOffset::new(senv.offset.get() - input.bytes.view().base()) };
                 self.xlayers.init_layer(xlayer, prefix, seq, senv.offset, seq_loc, num_refs, false, self.grain)?;
                 self.frames.ensure_capacity_for_layers(self.xlayers.len(), self.ring.capacity());
             }
-            let layer = self.xlayers.active_mut(xlayer, env.offset)?;
+            let layer = self.xlayers.active_mut(xlayer)?;
             if !init_layer { XLayerTable::apply_non_global_prefix(prefix, xlayer, &layer.sequence, &mut layer.output_effect_state, &mut layer.film_grain_slots)?; }
             let first_in_tu = if init_layer { true } else { layer.begin_coded_picture() };
             let bd = layer.sequence.general.bit_depth_idc;
             layer.scheduler.prepare_for_frame(kind, first_in_tu, self.newly);
             if self.charge_batch()? { return Ok(true); }
-            self.xlayers.active_mut(xlayer, env.offset)?.reference.prepare_for_frame(kind, first_in_tu);
+            self.xlayers.active_mut(xlayer)?.reference.prepare_for_frame(kind, first_in_tu);
             let (fidx, rows, backend) = (self.frames.len(), self.session.rows(), self.session.backend().backend());
             let (slot, core, products, motion) = with_sample_bit_depth!(bd, T, {
-                let layer = self.xlayers.active_mut(xlayer, env.offset)?;
+                let layer = self.xlayers.active_mut(xlayer)?;
                 let mut state = layer.reference.state::<T>(self.frames)?;
                 let mut act = inter::parse_inter_frame_activation(env, &layer.sequence, &state, first_in_tu, ivf_idx)?;
                 if kind == ObuType::RasFrame && layer.decoding_initial_tu {
@@ -737,11 +733,11 @@ impl RunCtx<'_, '_> {
                     let slots = layer.reference.restrict_references_for_switch(env.header.embedded_layer_id, layer.sequence.general.mlayer_dependency_map.presence_map());
                     layer.scheduler.restrict_slots(&slots, self.newly);
                     if self.charge_batch()? { return Ok(true); }
-                    let layer = self.xlayers.active(xlayer, env.offset)?;
+                    let layer = self.xlayers.active(xlayer)?;
                     state = layer.reference.state::<T>(self.frames)?;
                     act = inter::parse_inter_frame_activation(env, &layer.sequence, &state, first_in_tu, ivf_idx)?;
                 }
-                let layer = self.xlayers.active_mut(xlayer, env.offset)?;
+                let layer = self.xlayers.active_mut(xlayer)?;
                 let oh_bits = layer.sequence.inter.as_ref().map_or(0, |iv| iv.order_hint_bits);
                 let core = inter::resolve_inter_frame_core(act, env, &layer.sequence, &state, first_in_tu, |id| layer.output_effect_state.resolve_mfh_record(env, &layer.sequence, id), ivf_idx)?;
                 state.header_state.saved_gm = None;
@@ -753,8 +749,8 @@ impl RunCtx<'_, '_> {
                 let is_out = frame_is_output(&core);
                 self.xlayers.check_tu_doh(xlayer, oh_bits, core.display_order_hint(), is_out, env.offset)?;
                 if emit_ok && is_out { self.ensure_output_plus_one()?; }
-                self.admit_core(xlayer, &core, env.offset)?;
-                let layer = self.xlayers.active_mut(xlayer, env.offset)?;
+                self.admit_core(xlayer, &core)?;
+                let layer = self.xlayers.active_mut(xlayer)?;
                 let split = rows.filter(|_| inter::splittable_inter_frame(kind, &core));
                 #[cfg(feature = "block-evidence")]
                 let observation = select_evidence(self.session, display, layer.sequence_location, env.header);
@@ -787,7 +783,7 @@ impl RunCtx<'_, '_> {
                 }
             });
             let (grain, seq_loc, tip_qp) = {
-                let layer = self.xlayers.active(xlayer, env.offset)?;
+                let layer = self.xlayers.active(xlayer)?;
                 let grain = layer.film_grain_slots.active_for_core(env, &core, &layer.sequence, env.offset)?;
                 let tip_qp = core.obu_type.is_tip_frame() && !layer.sequence.inter.as_ref().is_some_and(|iv| iv.enable_tip_explicit_qp);
                 (grain, layer.sequence_location, tip_qp)
@@ -822,9 +818,9 @@ impl RunCtx<'_, '_> {
             } else {
                 return Err(unsupported_at("missing_sequence_header", env.offset, "decode runtime requires a sequence header before the first frame of an extended layer"));
             };
-            let num_refs = require_num_ref_frames(&seq, Some(seq_off), "multi-frame decode requires the active sequence inter config (NumRefFrames)")?;
+            let num_refs = require_num_ref_frames(&seq)?;
             if !starts_new_seq && let Some(layer) = self.xlayers.get(xlayer) && num_refs != layer.reference.len() {
-                return Err(unsupported_at("olk_reference_buffer_size_change", env.offset, "open-loop-key sequence activation changed NumRefFrames inside the active coded video sequence"));
+                return Err(nonconforming("olk_reference_buffer_size_change", env.offset, "an open-loop key changed NumRefFrames inside the coded video sequence", "7.3.6"));
             }
             self.observe_global_and_cmvs(prefix, all_obus, checked_rap)?;
             if self.limit_reached() { return Ok(true); }
@@ -835,24 +831,24 @@ impl RunCtx<'_, '_> {
                 self.xlayers.init_layer(xlayer, prefix, seq.clone(), seq_off, seq_loc, num_refs, !starts_new_seq, self.grain)?;
                 self.frames.ensure_capacity_for_layers(self.xlayers.len(), self.ring.capacity());
             } else {
-                let layer = self.xlayers.active_mut(xlayer, env.offset)?;
+                let layer = self.xlayers.active_mut(xlayer)?;
                 XLayerTable::apply_non_global_prefix(prefix, xlayer, &seq, &mut layer.output_effect_state, &mut layer.film_grain_slots)?;
                 if starts_new_seq || seq_env.is_some() { self.xlayers.validate_xlayer_lcr(xlayer, &seq, seq_off, false)?; }
             }
             let first_in_tu = if init_layer { true } else {
-                let layer = self.xlayers.active_mut(xlayer, env.offset)?;
+                let layer = self.xlayers.active_mut(xlayer)?;
                 let first = layer.begin_coded_picture();
                 if !first && layer.decoding_initial_tu && !starts_new_seq { layer.discard_leading_frames = true; }
                 first
             };
             if !starts_new_seq && !init_layer {
-                let layer = self.xlayers.active_mut(xlayer, env.offset)?;
+                let layer = self.xlayers.active_mut(xlayer)?;
                 layer.scheduler.prepare_for_frame(kind, first_in_tu, self.newly);
                 layer.reference.prepare_for_frame(kind, first_in_tu);
                 if self.charge_batch()? { return Ok(true); }
             }
             let (core, user_qm, grain) = {
-                let layer = self.xlayers.active_mut(xlayer, env.offset)?;
+                let layer = self.xlayers.active_mut(xlayer)?;
                 let core = if starts_new_seq {
                     parse_key_core_with_effects(env, &seq, &layer.output_effect_state, true, None)?
                 } else {
@@ -872,7 +868,7 @@ impl RunCtx<'_, '_> {
             if let Some(obs) = &self.session.observer && let Some(layer) = self.xlayers.get(xlayer) { obs.capture_input(&layer.reference, self.frames); }
             if starts_new_seq && !init_layer {
                 let key_ref = reference_buffer::RuntimeReferenceBuffer::new(num_refs)?;
-                self.xlayers.active_mut(xlayer, env.offset)?.scheduler.start_new_sequence(num_refs, self.newly);
+                self.xlayers.active_mut(xlayer)?.scheduler.start_new_sequence(num_refs, self.newly);
                 let stop = self.charge_batch()?;
                 if let Some(layer) = self.xlayers.get_mut(xlayer) { layer.reference.restart(key_ref); }
                 self.reclaim()?;
@@ -884,10 +880,10 @@ impl RunCtx<'_, '_> {
             }
             self.xlayers.observe_suffix_for_xlayer(frame_suffix(obus, pos), xlayer)?;
             let effects = self.xlayers.finish_frame(env, true, env.header.embedded_layer_id)?;
-            self.admit_core(xlayer, &core, env.offset)?;
+            self.admit_core(xlayer, &core)?;
             let fidx = self.frames.len();
             let frame = {
-                let layer = self.xlayers.active_mut(xlayer, env.offset)?;
+                let layer = self.xlayers.active_mut(xlayer)?;
                 decode_key_frame_with_effects(
                     self.session.rows(), self.session.backend().backend(), self.pools, self.ring, self.frames,
                     Some((&input.bytes, &mut layer.shared_sequence)), fidx, input.bytes.view(), self.options, cand, env,

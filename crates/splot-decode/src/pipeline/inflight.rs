@@ -16,7 +16,7 @@ use splot_recon::{
 use super::frame_engine::finish::WalkStage;
 use super::frame_progress::{FrameProgress, PublishedFrame};
 use super::frame_tasks::RowPools;
-use super::{PipelineDecodedFrame, unsupported};
+use super::{PipelineDecodedFrame, invariant};
 use crate::error::{DecodeError, DecodeHeaderStateError, Result};
 use crate::filters::wienerns_lr::FrameFilterRecords;
 use crate::prediction::inter::reference::HeldFrameSamples;
@@ -304,13 +304,11 @@ impl InflightRing {
 impl<T: ReconSample + Send + 'static> PendingFinish<T> {
     def_fns! {
         pub(crate) fn progress_handle(&self) -> Arc<FrameProgress<T>> => self.writer.progress_handle();
-        pub(crate) fn freeze_written(self, pass: impl FnOnce(&mut CurrentFrameWorkspace<T>) -> Result<()>) -> Result<()> => {
-            let Self { writer, report } = self;
+        pub(crate) fn freeze_written(self, pass: impl FnOnce(&mut CurrentFrameWorkspace<T>) -> Result<()>) => {
+            let Self { writer, mut report } = self;
             let progress = writer.progress_handle();
-            progress.with_unpublished_workspace(pass)??;
-            progress.freeze_workspace(writer)?;
-            drop(report);
-            Ok(())
+            let out = progress.with_unpublished_workspace(pass).flatten().and_then(|()| progress.freeze_workspace(writer));
+            if let Err(err) = out { report.outcome.error = Some(Box::new(move |_| err)); }
         };
         pub(crate) fn run_owned_finish(self, flt: crate::filters::wienerns_lr::recon::OwnedFilterFinish<T>) -> crate::filters::wienerns_lr::recon::OwnedFilterShell<T> => {
             let Self { writer, mut report } = self;
@@ -368,8 +366,8 @@ def_fns! {
         ring.push(InflightEntry { frame_index: fidx, slot: erase(slot.share()), report: Arc::clone(&report) });
         Ok((erase(slot), PendingFinish { writer, report: FinishReportWriter { cell: report, outcome: FinishOutcome::default() } }))
     };
-    fn unsettled_slot() -> DecodeError => unsupported("decoded_frame_samples_unavailable", None, "internal invariant violation: a decoded frame handle was read before its samples landed");
-    fn failed_slot() -> DecodeError => unsupported("decoded_frame_filter_phase_failed", None, "internal invariant violation: a decoded frame handle was read after its filter phase failed");
+    fn unsettled_slot() -> DecodeError => invariant("a decoded frame handle was read before its samples landed");
+    fn failed_slot() -> DecodeError => invariant("a decoded frame handle was read after its filter phase failed");
 }
 
 #[cfg(test)]

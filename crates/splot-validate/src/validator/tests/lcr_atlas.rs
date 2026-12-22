@@ -152,6 +152,23 @@ pub(crate) fn global_ops_inherited_obu(ops_id: u32, emb_ops: u32, emb_op: u32) -
     b.bits.extend_from_slice(&body.bits);
     annex_b_obu_with_header(&layer_obu_header(18, 0, 0, 31), &finish_extensible(b))
 }
+/// Operating point 1 inherits extended layer 0 from the operating point `emb_op` of the same set.
+pub(crate) fn global_ops_two_points_obu(emb_op: u32) -> Vec<u8> {
+    let mut b = Bits::default();
+    tbits! { b; bit(0), f(0, 4), f(2, 3), zeros(14), f(2, 2) }
+    for inherits in [false, true] {
+        let mut body = Bits::default();
+        tbits! { body; zeros(2), f(1, 31) }
+        if inherits {
+            tbits! { body; zeros(5), f(emb_op, 3), align() }
+        } else {
+            tbits! { body; bit(1), zeros(8), align() }
+        }
+        b.f((body.bits.len() / 8) as u32, 8);
+        b.bits.extend_from_slice(&body.bits);
+    }
+    annex_b_obu_with_header(&layer_obu_header(18, 0, 0, 31), &finish_extensible(b))
+}
 pub(crate) fn local_ops_obu(
     x: u8,
     reset: bool,

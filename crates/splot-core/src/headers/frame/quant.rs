@@ -319,12 +319,24 @@ pub(crate) fn parse_lossless_info_with_reader<O: SyntaxObserver>(
                 *qm_levels = [15, 15, 15];
             } else {
                 let bits = ceil_log2(u32::from(qm.pic_qm_num_minus_1) + 1);
+                let pos = sr.pos();
                 let idx = if bits > 0 {
-                    sr.in_loop_item("segment", seg_id, |sr| sr.read_bits("qm_index", bits))?
+                    sr.in_loop_item("segment", seg_id, |sr| sr.read_bits_u8("qm_index", bits))?
                 } else {
                     0
                 };
-                let lvl = qm.levels.get(idx as usize).copied().unwrap_or_default();
+                let max = qm.pic_qm_num_minus_1;
+                if idx > max {
+                    return sr.fail_at(pos, Some("qm_index"), |offset, bit_offset| {
+                        Error::InvalidQmIndex {
+                            offset,
+                            bit_offset,
+                            qm_index: idx,
+                            pic_qm_num_minus_1: max,
+                        }
+                    });
+                }
+                let lvl = qm.levels.get(usize::from(idx)).copied().unwrap_or_default();
                 *qm_levels = [lvl.qm_y, lvl.qm_u, lvl.qm_v];
             }
         }
@@ -689,6 +701,22 @@ mod tests {
                 && !info.coded_lossless
                 && info.has_lossless_segment
         );
+        assert!(matches!(
+            parse_lossless_info(
+                &mut reader_at_zero(&bits_bytes(|b| b.f(3, 2))),
+                &base_seq(),
+                &QuantizationParams::inferred_tip(40, 0, 0),
+                &qm_multi,
+                &no_dq(),
+                &seg,
+                2,
+            ),
+            Err(Error::InvalidQmIndex {
+                qm_index: 3,
+                pic_qm_num_minus_1: 2,
+                ..
+            })
+        ));
         assert!(matches!(
             parse_lossless_info(
                 &mut reader_at_zero(&[]),

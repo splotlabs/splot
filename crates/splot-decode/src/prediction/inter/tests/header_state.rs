@@ -361,7 +361,7 @@ test_fns! {
             (|c| c.frame_size = Some(FrameSize::new(0, 64)), HdrErr::ZeroFrameSize),
             (|c| c.tile_info = None, HdrErr::IncompleteInterFrameTools),
             (|c| c.quantization_params = None, HdrErr::IncompleteInterFrameTools),
-            (|c| c.bridge_film_grain = None, HdrErr::IncompleteInterFrameTools),
+            (|c| c.film_grain = None, HdrErr::IncompleteInterFrameTools),
             (|c| c.inter = None, HdrErr::MissingInterControlRegion),
             (|c| c.bridge_frame_ref_idx = None, HdrErr::InvalidInterReferenceMap),
             (|c| c.inter.as_mut().unwrap().num_total_refs = Some(2), HdrErr::InvalidInterReferenceMap),

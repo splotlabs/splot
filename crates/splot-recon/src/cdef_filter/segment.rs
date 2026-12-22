@@ -1082,7 +1082,7 @@ impl CdefUnitFilters {
     }
 }
 
-/// Which planes § 7.18.1 filters in one block of a segment: `luma` unless the block is luma-lossless, `chroma` unless both chroma planes are lossless.
+/// Which planes § 7.18.1 filters in one block of a segment: none when its luma is lossless, only `luma` when its chroma is.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CdefSegmentBlock {
     /// Whether the luma block is filtered.

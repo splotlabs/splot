@@ -143,7 +143,7 @@ test_fns! {
         for row in 0..64 { for col in 0..sv.width() { assert_eq!(bv.row(row)[col], sv.row(row)[col], "({row}, {col})"); } }
 
         let err = banded.plane_view(PlaneId::Y, 64, OFFSET).expect_err("unpublished row refused");
-        assert!(format!("{err}").contains("published"), "unexpected diagnostic: {err}");
+        assert!(matches!(&err, DecodeError::HeaderState { source } if source.to_string().contains("not published")), "unexpected diagnostic: {err}");
         assert!(banded.plane_view(PlaneId::Y, ALL_ROWS, OFFSET).is_err());
 
         let mut output = CurrentFrameWorkspace::new(info(WIDTH, HEIGHT), 0u8).expect("workspace");
@@ -151,10 +151,7 @@ test_fns! {
         predict(&mut output, banded, 0, 16).expect("inside watermark");
 
         assert!(banded.settled_plane_view(PlaneId::Y).is_none());
-        for (plane, reason) in [(PlaneId::Y, "inter_reference_rows_unpublished"), (PlaneId::U, "inter_reference_missing_plane")] {
-            let Err(DecodeError::UnsupportedFeature { unsupported }) = banded.plane_view(plane, 64, OFFSET) else { panic!("expected {reason}"); };
-            assert_eq!(unsupported.reason(), reason);
-        }
+        assert!(matches!(banded.plane_view(PlaneId::U, 64, OFFSET), Err(DecodeError::MalformedSource { issue }) if issue.rule_id() == Some("reference_chroma_format_mismatch")));
 
         let (mut plain, mut forced) = (CurrentFrameWorkspace::new(info(WIDTH, HEIGHT), 0u8).expect("ws"), CurrentFrameWorkspace::new(info(WIDTH, HEIGHT), 0u8).expect("ws"));
         predict(&mut plain, ReferencePlanes::settled(&settled), 0, HEIGHT).expect("settled");

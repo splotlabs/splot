@@ -199,7 +199,7 @@ fn frame_header_core_reads_direct_sequence_reference() {
         (
             tail.tx_mode,
             tail.reduced_tx_set,
-            tail.film_grain.apply_grain,
+            c.film_grain.unwrap().apply_grain,
             n
         ),
         (TxMode::Largest, 0, false, 56)
@@ -297,7 +297,7 @@ fn frame_header_core_intra_tail_parses_lr_ccso_and_tail_to_completion() {
             tail.skip_mode_present,
             tail.allow_bawp,
             tail.use_global_motion,
-            tail.film_grain.apply_grain
+            c.film_grain.unwrap().apply_grain
         ),
         (TxMode::Select, 3, false, false, false, false, false)
     );
@@ -388,9 +388,9 @@ fn frame_header_core_intra_tail_with_grain_present_reads_id_and_seed() {
             c.status,
             t.tx_mode,
             t.reduced_tx_set,
-            t.film_grain.apply_grain,
-            t.film_grain.fgm_id,
-            t.film_grain.grain_seed
+            c.film_grain.unwrap().apply_grain,
+            c.film_grain.unwrap().fgm_id,
+            c.film_grain.unwrap().grain_seed
         ),
         (
             Some(true),
@@ -448,7 +448,7 @@ fn frame_header_core_sef_unknown_grain_flag_preserves_facts_then_stops() {
             c.derive_sef_order_hint,
             c.order_hint_lsb,
             c.refresh_frame_flags,
-            c.sef_film_grain,
+            c.film_grain,
             c.sef_trailing_bits
         ),
         (
@@ -472,7 +472,7 @@ fn frame_header_core_sef_with_grain_reads_apply_grain_then_completes() {
         Some(true),
         |b| tbits! { b; uvlc(0), uvlc(0), f(6, 3), raw("11"), f(2, 3), f(0x1357, 16), bit(1) },
     );
-    let fg = c.sef_film_grain.unwrap();
+    let fg = c.film_grain.unwrap();
     assert_eq!(
         (
             c.show_existing_frame,
@@ -505,7 +505,7 @@ fn frame_header_core_sef_eof_inside_film_grain_preserves_facts() {
             c.show_existing_frame,
             c.frame_to_show_map_idx,
             c.status,
-            c.sef_film_grain,
+            c.film_grain,
             c.sef_trailing_bits
         ),
         (
@@ -540,7 +540,7 @@ fn frame_header_core_sef_grain_seed_short_one_bit_eats_trailing_marker() {
         |b| tbits! { b; uvlc(0), uvlc(0), f(6, 3), raw("11"), f(2, 3), f(0, 15), bit(1) },
     );
     assert_eq!(
-        (c.status, c.sef_film_grain.unwrap().grain_seed),
+        (c.status, c.film_grain.unwrap().grain_seed),
         (FrameHeaderParseStatus::ShowExistingFrameComplete, Some(1))
     );
     assert!(matches!(
@@ -842,7 +842,7 @@ fn frame_header_core_intra_tail_parses_full_structure_cluster() {
         (
             tail.tx_mode,
             tail.reduced_tx_set,
-            tail.film_grain.apply_grain
+            c.film_grain.unwrap().apply_grain
         ),
         (TxMode::Select, 2, false)
     );
@@ -896,7 +896,7 @@ fn frame_header_core_intra_only_single_picture_and_eof_cases() {
             sp.status,
             t.tx_mode,
             t.reduced_tx_set,
-            t.film_grain.apply_grain
+            sp.film_grain.unwrap().apply_grain
         ),
         (
             Some(false),
@@ -1062,7 +1062,7 @@ fn frame_header_core_single_picture_bridge_reads_film_grain_tail() {
             i.stop,
             c.status,
             n,
-            c.bridge_film_grain
+            c.film_grain
         ),
         (
             true,
@@ -1096,7 +1096,7 @@ fn frame_header_core_bridge_and_sef_basic_cases() {
             i.bridge_frame_overwrite_flag,
             i.refresh_frame_flags,
             c.frame_size,
-            c.bridge_film_grain
+            c.film_grain
         ),
         (Some(false), Some(1 << 5), None, None)
     );
@@ -1202,7 +1202,7 @@ fn frame_header_core_bridge_and_sef_basic_cases() {
             c.frame_size,
             c.tile_info.is_some(),
             c.quantization_params,
-            c.bridge_film_grain
+            c.film_grain
         ),
         (
             FrameHeaderParseStatus::InterHeaderComplete,
@@ -1258,8 +1258,8 @@ fn frame_header_core_bridge_and_sef_basic_cases() {
     );
     assert_eq!(
         (
-            c.sef_film_grain.unwrap().apply_grain,
-            c.sef_film_grain.unwrap().fgm_id
+            c.film_grain.unwrap().apply_grain,
+            c.film_grain.unwrap().fgm_id
         ),
         (false, None)
     );
@@ -1281,7 +1281,7 @@ fn frame_header_core_bridge_and_sef_basic_cases() {
             c.order_hint,
             c.order_hint_lsb,
             c.status,
-            c.sef_film_grain.is_some(),
+            c.film_grain.is_some(),
             c.sef_trailing_bits
         ),
         (
@@ -1466,7 +1466,7 @@ fn frame_header_core_tip_output_cases() {
             i.stop,
             i.allow_df_sub_pu,
             i.apply_deblocking_filter_tip,
-            i.tip_film_grain.unwrap().apply_grain
+            c.film_grain.unwrap().apply_grain
         ),
         (
             Some(InterStop::TipAsOutputReturn),
@@ -1484,7 +1484,7 @@ fn frame_header_core_tip_output_cases() {
             && c.status.is_truncated_in_modeled_region()
     );
     assert_eq!(
-        (i.stop, i.allow_df_sub_pu, i.tip_film_grain, n),
+        (i.stop, i.allow_df_sub_pu, c.film_grain, n),
         (Some(InterStop::TipAsOutputReturn), None, None, 32)
     );
     let ic2 = seq.inter.as_mut().unwrap();
@@ -1500,7 +1500,7 @@ fn frame_header_core_tip_output_cases() {
             c.tile_info,
             i.allow_df_sub_pu,
             i.apply_deblocking_filter_tip,
-            i.tip_film_grain.unwrap().apply_grain,
+            c.film_grain.unwrap().apply_grain,
             n
         ),
         (
@@ -1556,9 +1556,9 @@ fn frame_header_core_inter_shared_tail_reads_inter_arms_with_asymmetric_values()
             t.allow_warpmv_mode,
             t.reduced_tx_set,
             t.global_motion.use_global_motion,
-            t.film_grain.apply_grain,
-            t.film_grain.fgm_id,
-            t.film_grain.grain_seed
+            c.film_grain.unwrap().apply_grain,
+            c.film_grain.unwrap().fgm_id,
+            c.film_grain.unwrap().grain_seed
         ),
         (false, 2, false, true, Some(5), Some(0x1234))
     );
