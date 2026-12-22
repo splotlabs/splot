@@ -148,9 +148,14 @@ impl PaletteSearch {
                 break;
             }
         }
+        kernels().nearest_colours(&self.block, &colors[..size], &mut self.map);
+        let mut counts = [0u64; PALETTE_COLORS];
+        for &index in &self.map {
+            counts[usize::from(index)] += 1;
+        }
         let mut kept = 0;
         for index in 0..size {
-            if kept == 0 || colors[index] != colors[kept - 1] {
+            if counts[index] > 0 && (kept == 0 || colors[index] != colors[kept - 1]) {
                 colors[kept] = colors[index];
                 kept += 1;
             }
@@ -225,5 +230,30 @@ mod tests {
             colors.iter().any(|&c| c > 200),
             "missing bright shade: {colors:?}"
         );
+    }
+
+    #[test]
+    fn palette_prunes_empty_clusters() {
+        let mut search = PaletteSearch {
+            runs: vec![
+                (4, 63),
+                (3, 59),
+                (2, 20),
+                (2, 38),
+                (2, 41),
+                (2, 60),
+                (1, 24),
+            ],
+            ..PaletteSearch::default()
+        };
+        for &(count, value) in &search.runs {
+            search
+                .block
+                .extend(core::iter::repeat_n(value, count as usize));
+        }
+        search.sorted.clone_from(&search.block);
+        search.sorted.sort_unstable();
+        let pal = search.palette(3).unwrap();
+        assert_eq!(pal.colors(), &[32, 61], "54 has no nearest sample");
     }
 }

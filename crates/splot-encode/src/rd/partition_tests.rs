@@ -30,6 +30,8 @@ struct Synthetic<F> {
     horz_only: Vec<Rect>,
     /// Omits `Partition::Split` (models AV2 nodes at or below 64x64).
     binary_only: bool,
+    /// Optional preferred NSQ split returned to `filter_fast_candidates`.
+    nsq: Option<Partition>,
 }
 
 impl<F: Fn(Rect) -> RdCost> Synthetic<F> {
@@ -45,6 +47,7 @@ impl<F: Fn(Rect) -> RdCost> Synthetic<F> {
             sdp: None,
             horz_only: Vec::new(),
             binary_only: false,
+            nsq: None,
         }
     }
 }
@@ -127,6 +130,10 @@ impl<F: Fn(Rect) -> RdCost> PartitionSearch for Synthetic<F> {
 
     fn block_log2(&self, (_, _, w, h): Rect) -> Result<(u32, u32), Self::Error> {
         Ok((w, h))
+    }
+
+    fn preferred_nsq(&self, _: Rect) -> Option<Partition> {
+        self.nsq
     }
 
     fn origin(&self, (x, y, ..): Rect) -> (usize, usize) {
@@ -1459,4 +1466,41 @@ fn select_first_pass_levels_activates_guidance_when_pd_window_is_off() {
             );
         }
     }
+}
+
+#[test]
+fn screen_fast_partition_retains_preferred_nsq_and_boundary_fallback() {
+    use crate::preset::SCREEN_PRESETS;
+    use crate::rd::partition::{search_guided, select_first_pass_levels};
+    let ctx = crate::preset::PresetContext::default();
+    let plane = vec![128u16; 64 * 64];
+    let lambda = Lambda::from_qindex(110, splot_recon::BitDepth::Eight).unwrap();
+    let p = &SCREEN_PRESETS[5];
+    let levels =
+        select_first_pass_levels(None, (&plane, 64), Some((0, 0, 64)), (lambda, 0), (p, ctx))
+            .unwrap();
+    let prefer_horz = sized(&[((6, 6), 500), ((6, 5), 10), ((5, 5), 100), ((5, 6), 200)]);
+    let mut coder = Synthetic::new(64, &prefer_horz);
+    coder.nsq = Some(Partition::Horz);
+    search_guided(&mut coder, (0, 0, 6, 6), p, unit_lambda(), Some(&levels)).unwrap();
+    assert!(
+        coder.evaluated.contains_key(&(0, 0, 6, 5)),
+        "screen fast_partition=2 should evaluate preferred_nsq HORZ children"
+    );
+    assert!(
+        !coder.evaluated.contains_key(&(0, 0, 5, 6)),
+        "screen fast_partition=2 should still prune non-preferred VERT children"
+    );
+
+    let mut boundary = Synthetic::new(64, &prefer_horz);
+    boundary.horz_only.push((0, 0, 6, 6));
+    let (tree, _) = search_guided(&mut boundary, (0, 0, 6, 6), p, unit_lambda(), Some(&levels))
+        .expect("single-candidate boundary node should remain codable");
+    assert!(matches!(
+        tree,
+        PartitionTree::Split {
+            kind: Partition::Horz,
+            ..
+        }
+    ));
 }

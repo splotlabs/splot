@@ -29,6 +29,8 @@ const MAX_CANDIDATES: usize = 32;
 /// The most earlier positions with the leaf's hash that are looked at; the
 /// closest ones are often within the IntraBC delay.
 const MAX_SCAN: usize = 1024;
+const MAX_CANDIDATES_COARSE: usize = 16;
+const MAX_SCAN_COARSE: usize = 256;
 const SUB_MAX_CANDIDATES: usize = 12;
 const SUB_MAX_SCAN: usize = 256;
 /// The refinement reach around the best hashed copy, in samples.
@@ -76,6 +78,10 @@ pub(crate) struct BvSearch {
     columns4: usize,
     rows4: usize,
     prev4: OnceLock<Vec<u32>>,
+    prev8_coarse: OnceLock<Vec<u32>>,
+    prev4_coarse: OnceLock<Vec<u32>>,
+    prev8_grad: OnceLock<Vec<u32>>,
+    prev4_grad: OnceLock<Vec<u32>>,
 }
 
 impl BvSearch {
@@ -122,7 +128,131 @@ impl BvSearch {
             columns4,
             rows4,
             prev4: OnceLock::new(),
+            prev8_coarse: OnceLock::new(),
+            prev4_coarse: OnceLock::new(),
+            prev8_grad: OnceLock::new(),
+            prev4_grad: OnceLock::new(),
         }
+    }
+
+    fn build_coarse_prev<const S: usize>(
+        &self,
+        luma: &[u16],
+        stride: usize,
+        shift: u32,
+    ) -> Vec<u32> {
+        let cols = (self.width + 1).saturating_sub(S);
+        let rows = (self.height + 1).saturating_sub(S);
+        let mut hashes = vec![0u32; cols * rows];
+        if !hashes.is_empty() {
+            let mut row_hashes = vec![0u32; cols * S];
+            let slot = |y: usize| {
+                let start = y % S * cols;
+                start..start + cols
+            };
+            for y in 0..self.height {
+                let out = &mut row_hashes[slot(y)];
+                if let Some(row) = luma.get(y * stride..y * stride + self.width) {
+                    for (x, dst) in out[..cols].iter_mut().enumerate() {
+                        let mut h = 0u32;
+                        for &v in &row[x..x + S] {
+                            h = h.wrapping_mul(0x9E37_79B1) ^ u32::from(v >> shift);
+                        }
+                        *dst = h;
+                    }
+                } else {
+                    out.fill(0);
+                }
+                if y + 1 >= S {
+                    let top = y + 1 - S;
+                    for x in 0..cols {
+                        let mut h = 0u32;
+                        for j in 0..S {
+                            h = h.wrapping_mul(0x85EB_CA77) ^ row_hashes[(top + j) % S * cols + x];
+                        }
+                        hashes[top * cols + x] = h;
+                    }
+                }
+            }
+        }
+        build_prev(&hashes)
+    }
+
+    fn ensure_prev8_coarse(&self, luma: &[u16], stride: usize, shift: u32) -> &[u32] {
+        self.prev8_coarse
+            .get_or_init(|| self.build_coarse_prev::<SIDE>(luma, stride, shift))
+    }
+
+    fn ensure_prev4_coarse(&self, luma: &[u16], stride: usize, shift: u32) -> &[u32] {
+        self.prev4_coarse
+            .get_or_init(|| self.build_coarse_prev::<SMALL_SIDE>(luma, stride, shift))
+    }
+
+    fn build_grad_prev<const S: usize>(&self, luma: &[u16], stride: usize, shift: u32) -> Vec<u32> {
+        let cols = (self.width + 1).saturating_sub(S);
+        let rows = (self.height + 1).saturating_sub(S);
+        let mut hashes = vec![0u32; cols * rows];
+        if !hashes.is_empty() {
+            let mut dx_rows = vec![0u32; cols * S];
+            let mut dy_rows = vec![0u32; cols * S];
+            let slot = |y: usize| {
+                let start = y % S * cols;
+                start..start + cols
+            };
+            for y in 0..self.height {
+                let cur = luma.get(y * stride..y * stride + self.width);
+                let prev = y
+                    .checked_sub(1)
+                    .and_then(|py| luma.get(py * stride..py * stride + self.width));
+                let dx_out = &mut dx_rows[slot(y)];
+                let dy_out = &mut dy_rows[slot(y)];
+                if let Some(row) = cur {
+                    let step = 1i32 << shift;
+                    for x in 0..cols {
+                        let mut hx = 0u32;
+                        for k in 1..S {
+                            let d = (i32::from(row[x + k]) - i32::from(row[x + k - 1])) / step;
+                            hx = hx.wrapping_mul(0x9E37_79B1) ^ (d as u32);
+                        }
+                        dx_out[x] = hx;
+                        let mut hy = 0u32;
+                        if let Some(prow) = prev {
+                            for k in 0..S {
+                                let d = (i32::from(row[x + k]) - i32::from(prow[x + k])) / step;
+                                hy = hy.wrapping_mul(0x9E37_79B1) ^ (d as u32);
+                            }
+                        }
+                        dy_out[x] = hy;
+                    }
+                } else {
+                    dx_out.fill(0);
+                    dy_out.fill(0);
+                }
+                if y + 1 >= S {
+                    let top = y + 1 - S;
+                    for x in 0..cols {
+                        let mut h = dx_rows[top % S * cols + x];
+                        for j in 1..S {
+                            let r = (top + j) % S * cols + x;
+                            h = h.wrapping_mul(0x85EB_CA77) ^ dx_rows[r];
+                            h = h.wrapping_mul(0xC2B2_AE35) ^ dy_rows[r];
+                        }
+                        hashes[top * cols + x] = h;
+                    }
+                }
+            }
+        }
+        build_prev(&hashes)
+    }
+
+    fn ensure_prev8_grad(&self, luma: &[u16], stride: usize, shift: u32) -> &[u32] {
+        self.prev8_grad
+            .get_or_init(|| self.build_grad_prev::<SIDE>(luma, stride, shift))
+    }
+
+    fn ensure_prev4_grad(&self, luma: &[u16], stride: usize, shift: u32) -> &[u32] {
+        self.prev4_grad
+            .get_or_init(|| self.build_grad_prev::<SMALL_SIDE>(luma, stride, shift))
     }
 
     fn ensure_prev4(&self, luma: &[u16], stride: usize) -> &[u32] {
@@ -264,13 +394,19 @@ impl BvSearch {
         valid: impl Fn([i32; 2]) -> bool,
         small: bool,
     ) -> Option<([i32; 2], u64)> {
-        self.search_with_score((luma, stride), (x, y, w, h), &valid, small, 0, |_, sse| {
-            u128::from(sse)
-        })
+        self.search_with_score(
+            (luma, stride),
+            (x, y, w, h),
+            &valid,
+            small,
+            (None, 0),
+            |_, sse| u128::from(sse),
+        )
     }
 
     /// Rate-distortion IntraBC hash search scoring candidates by SSE plus
     /// approximate BVD/DRL rate relative to `refs`.
+    #[cfg(test)]
     pub(crate) fn search_rd(
         &self,
         (luma, stride): (&[u16], usize),
@@ -279,6 +415,25 @@ impl BvSearch {
         small: bool,
         refs: &[MotionVector],
         lambda: Lambda,
+    ) -> Option<([i32; 2], u64)> {
+        self.search_rd_depth(
+            (luma, stride),
+            (x, y, w, h),
+            valid,
+            small,
+            refs,
+            (lambda, 4),
+        )
+    }
+
+    pub(crate) fn search_rd_depth(
+        &self,
+        (luma, stride): (&[u16], usize),
+        (x, y, w, h): (usize, usize, usize, usize),
+        valid: impl Fn([i32; 2]) -> bool,
+        small: bool,
+        refs: &[MotionVector],
+        (lambda, coarse_shift): (Lambda, u32),
     ) -> Option<([i32; 2], u64)> {
         let min_score = RdCost {
             distortion: 0,
@@ -290,7 +445,7 @@ impl BvSearch {
             (x, y, w, h),
             &valid,
             small,
-            min_score,
+            (Some(coarse_shift), min_score),
             |mv, sse| approx_bv_rd(mv, sse, refs, lambda),
         )
     }
@@ -301,7 +456,7 @@ impl BvSearch {
         (x, y, w, h): (usize, usize, usize, usize),
         valid: &impl Fn([i32; 2]) -> bool,
         small: bool,
-        min_score: u128,
+        (coarse_shift, min_score): (Option<u32>, u128),
         score: impl Fn([i32; 2], u64) -> u128,
     ) -> Option<([i32; 2], u64)> {
         let cost = |dy: i64, dx: i64| copy_cost((luma, stride), (x, y, w, h), valid, (dy, dx));
@@ -347,6 +502,56 @@ impl BvSearch {
                 )
             {
                 return best.map(|(mv, sse, _)| (mv, sse));
+            }
+            if let Some(shift) = coarse_shift
+                && best.is_none_or(|(_, sse, _)| sse > (w * h) as u64)
+                && w >= SMALL_SIDE
+                && h >= SMALL_SIDE
+            {
+                let prev4_q = self.ensure_prev4_coarse(luma, stride, shift);
+                for oy in (0..=h - SMALL_SIDE).step_by(SMALL_SIDE) {
+                    for ox in (0..=w - SMALL_SIDE).step_by(SMALL_SIDE) {
+                        let (ax, ay) = (x + ox, y + oy);
+                        if ax < self.columns4
+                            && ay < self.rows4
+                            && !self.is_uniform((luma, stride), (ax, ay), true)
+                            && Self::scan_chain_rd(
+                                prev4_q,
+                                self.columns4,
+                                (ax, ay),
+                                (MAX_SCAN_COARSE, MAX_CANDIDATES_COARSE, min_score),
+                                &cost,
+                                &score,
+                                &mut best,
+                            )
+                        {
+                            return best.map(|(mv, sse, _)| (mv, sse));
+                        }
+                    }
+                }
+                if best.is_none() {
+                    let prev4_g = self.ensure_prev4_grad(luma, stride, shift);
+                    for oy in (0..=h - SMALL_SIDE).step_by(SMALL_SIDE) {
+                        for ox in (0..=w - SMALL_SIDE).step_by(SMALL_SIDE) {
+                            let (ax, ay) = (x + ox, y + oy);
+                            if ax < self.columns4
+                                && ay < self.rows4
+                                && !self.is_uniform((luma, stride), (ax, ay), true)
+                                && Self::scan_chain_rd(
+                                    prev4_g,
+                                    self.columns4,
+                                    (ax, ay),
+                                    (MAX_SCAN_COARSE, MAX_CANDIDATES_COARSE, min_score),
+                                    &cost,
+                                    &score,
+                                    &mut best,
+                                )
+                            {
+                                return best.map(|(mv, sse, _)| (mv, sse));
+                            }
+                        }
+                    }
+                }
             }
             return Some(refine_rd(
                 best.map(|(mv, sse, _)| (mv, sse))?,
@@ -431,6 +636,37 @@ impl BvSearch {
                 )
             {
                 return best.map(|(mv, sse, _)| (mv, sse));
+            }
+        }
+        if let Some(shift) = coarse_shift
+            && best.is_none_or(|(_, sse, _)| sse > (w * h) as u64)
+            && !self.is_uniform((luma, stride), (x, y), false)
+        {
+            let prev8_q = self.ensure_prev8_coarse(luma, stride, shift);
+            if Self::scan_chain_rd(
+                prev8_q,
+                self.columns,
+                (x, y),
+                (MAX_SCAN_COARSE, MAX_CANDIDATES_COARSE, min_score),
+                &cost,
+                &score,
+                &mut best,
+            ) {
+                return best.map(|(mv, sse, _)| (mv, sse));
+            }
+            if best.is_none() {
+                let prev8_g = self.ensure_prev8_grad(luma, stride, shift);
+                if Self::scan_chain_rd(
+                    prev8_g,
+                    self.columns,
+                    (x, y),
+                    (MAX_SCAN_COARSE, MAX_CANDIDATES_COARSE, min_score),
+                    &cost,
+                    &score,
+                    &mut best,
+                ) {
+                    return best.map(|(mv, sse, _)| (mv, sse));
+                }
             }
         }
         Some(refine_rd(
@@ -757,7 +993,11 @@ fn approx_bv_rd(mv: [i32; 2], sse: u64, refs: &[MotionVector], lambda: Lambda) -
         })
         .min()
         .unwrap_or(8);
-    let res_bits = if sse < 8 { 0 } else { 12 };
+    let res_bits = if sse < 4 {
+        0
+    } else {
+        (sse.ilog2() * 2).min(48)
+    };
     RdCost {
         distortion: sse,
         rate: Bits::whole(min_bvd + 4 + res_bits),
@@ -774,21 +1014,45 @@ fn step_search_drl(
     seed_mv: Option<[i32; 2]>,
 ) -> Option<([i32; 2], u64)> {
     let (w, h) = (rect.2 as i64, rect.3 as i64);
-    let seeds = [
-        (0i64, -w),
-        (-h, 0),
-        (0, -w * 2),
-        (-h * 2, 0),
-        (0, -64),
-        (-64, 0),
-        (0, -128),
-        (-128, 0),
-        (0, -192),
-        (-192, 0),
-        (0, -256),
-        (-256, 0),
-        (-128, -128),
-    ];
+    let is_small = rect.2 < SIDE || rect.3 < SIDE;
+    let seeds: &[(i64, i64)] = if is_small {
+        &[
+            (0i64, -w),
+            (-h, 0),
+            (0, -w * 2),
+            (-h * 2, 0),
+            (0, -16),
+            (-16, 0),
+            (0, -32),
+            (-32, 0),
+            (0, -64),
+            (-64, 0),
+            (0, -128),
+            (-128, 0),
+        ]
+    } else {
+        &[
+            (0i64, -w),
+            (-h, 0),
+            (0, -w * 2),
+            (-h * 2, 0),
+            (0, -64),
+            (-64, 0),
+            (0, -128),
+            (-128, 0),
+            (0, -192),
+            (-192, 0),
+            (0, -256),
+            (-256, 0),
+            (0, -320),
+            (-320, 0),
+            (0, -384),
+            (-384, 0),
+            (0, -448),
+            (0, -512),
+            (-128, -128),
+        ]
+    };
     let mut best: Option<(u128, [i32; 2], u64)> = None;
     let mut eval = |(dy, dx): (i64, i64)| {
         if let Some((mv, sse)) = copy_cost((luma, stride), rect, valid, (dy, dx)) {
@@ -807,7 +1071,7 @@ fn step_search_drl(
             i64::from(r.col.div_euclid(8)),
         ));
     }
-    for &s in &seeds {
+    for &s in seeds {
         eval(s);
     }
     let (mut best_j, mut best_mv, mut best_sse) = best?;
@@ -815,7 +1079,12 @@ fn step_search_drl(
         return Some((best_mv, best_sse));
     }
     let dirs = [(-1i64, 0i64), (1, 0), (0, -1), (0, 1)];
-    for step in [16i64, 8, 4, 2, 1] {
+    let steps: &[i64] = if is_small {
+        &[8, 4, 2, 1]
+    } else {
+        &[32, 16, 8, 4, 2, 1]
+    };
+    for &step in steps {
         let (cy, cx) = (i64::from(best_mv[0] / 8), i64::from(best_mv[1] / 8));
         for &(dr, dc) in &dirs {
             let (ny, nx) = (cy + dr * step, cx + dc * step);
@@ -835,7 +1104,6 @@ fn step_search_drl(
     Some((best_mv, best_sse))
 }
 
-#[cold]
 #[inline(never)]
 fn intrabc_choices_drl(
     syntax: &mut IntraTileSyntax,
@@ -861,7 +1129,10 @@ fn intrabc_choices_drl(
     let mut hash_cand: Option<(MotionVector, usize)> = None;
     let mut hash_exact = false;
     let mut hash_seed = None;
-    if let Some(mut best) = search.search_rd((luma, stride), rect, valid, small, &refs, lambda) {
+    let shift = u32::from(coder.bit_depth.bits()).saturating_sub(4);
+    if let Some(mut best) =
+        search.search_rd_depth((luma, stride), rect, valid, small, &refs, (lambda, shift))
+    {
         hash_exact = best.1 == 0;
         hash_seed = Some(best.0);
         if subpel && best.1 != 0 {
@@ -913,8 +1184,7 @@ fn intrabc_choices_drl(
     let area_sse_ok = best_ref.is_some_and(|(j, ..)| j == 0);
     if !hash_exact
         && !area_sse_ok
-        && w >= SIDE
-        && h >= SIDE
+        && (small || (w >= SIDE && h >= SIDE))
         && search.any_non_uniform((luma, stride), rect)
         && let Some(mut best) =
             step_search_drl((luma, stride), rect, &valid, &refs, lambda, hash_seed)
@@ -1214,5 +1484,34 @@ mod tests {
         let lambda = Lambda::from_qindex(160, BitDepth::Eight).unwrap();
         let found = search.search_rd((&img, 96), (64, 0, 16, 8), |_| true, false, &refs, lambda);
         assert_eq!(found, Some(([0, -64 * 8], 0)));
+    }
+
+    #[test]
+    fn search_rd_grad_fallback_finds_dc_shifted_copy() {
+        let mut img = vec![24u16; 96 * 32];
+        for r in 0..16 {
+            for c in 0..16 {
+                let pat = if (r + c) % 3 == 0 {
+                    40
+                } else if r < 8 {
+                    110
+                } else {
+                    180
+                };
+                img[r * 96 + c] = pat;
+                img[r * 96 + 48 + c] = pat + 10;
+            }
+        }
+        let search = BvSearch::new(&img, 96, (96, 32));
+        let lambda = Lambda::from_qindex(140, BitDepth::Eight).unwrap();
+        let found = search.search_rd_depth(
+            (&img, 96),
+            (48, 0, 16, 16),
+            |mv| mv[1] <= -16 * 8,
+            false,
+            &[],
+            (lambda, 4),
+        );
+        assert_eq!(found, Some(([0, -48 * 8], 256 * 10 * 10)));
     }
 }
