@@ -363,9 +363,9 @@ impl LeafBlock {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TransformBlock {
     /// A planned block holds the type the decoder infers: `Mode_To_Txfm` for
-    /// chroma (§ 5.20.7.29), and `DCT_DCT` for luma, which may code another of
-    /// [`IntraTileSyntax::allowed_luma_tx_types`]. The coefficient syntax reads
-    /// the scan and the contexts of this type.
+    /// chroma (§ 5.20.7.29), and `DCT_DCT` for luma, which may code another
+    /// type. The coefficient syntax reads the scan and the contexts of this
+    /// type.
     pub tx_type: TxType,
     /// Plane index (`0` luma).
     pub plane: usize,
