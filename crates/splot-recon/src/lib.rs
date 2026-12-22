@@ -141,7 +141,7 @@ mod reference;
 #[cfg(test)]
 mod restoration_test_pattern;
 mod sample_range;
-pub use sample_range::{CheckedRows, SummedSample, sum_samples_with, sum_samples_with_kernels};
+pub use sample_range::{CheckedRows, SummedSample, sum_samples_with};
 mod secondary_transform;
 mod subpel_mc;
 mod transform_params;
@@ -281,10 +281,7 @@ pub use reconstruct_block::{
 pub use reference::{
     ReferenceFrameEntries, ReferenceFrameEntry, ReferenceFrameStore, ReferenceSlot,
 };
-pub use sample_bytes::{
-    for_each_sample_byte_chunk, visible_byte_len, write_visible_plane,
-    write_visible_plane_with_kernels,
-};
+pub use sample_bytes::{for_each_sample_byte_chunk, visible_byte_len, write_visible_plane};
 pub use secondary_transform::{
     SecondaryInverseTransform, SecondaryQuant, SecondaryTransformLayout,
     secondary_inverse_transform_scan_with, secondary_inverse_transform_with,

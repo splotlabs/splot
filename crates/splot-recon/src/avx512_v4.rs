@@ -216,10 +216,6 @@ v4_entries! {
     fn wienerns_downsample_u8(mode: u8, output: &mut [u16], output_stride: usize, source: &[&[u8]], scale_y: usize) -> bool => crate::wienerns_chroma_filter::avx512::downsample_window_u8_v4;
     fn ccso_unit_u16(dst: &mut [u16], dst_geom: (usize, usize, usize), luma: &[u16], luma_geom: (usize, usize, usize, usize), y_range: (usize, usize), col_span: (usize, usize), luma_y_clamp: (usize, usize), sub_y: usize, bo_only: bool, config: &CcsoRowConfig) -> bool => crate::ccso_filter::avx512::ccso_unit_u16_v4;
     fn sample_peak_u16(samples: &[u16], max: u16) -> bool => crate::sample_range::u16_peak_exceeds_v4;
-    fn sample_sum_u8(samples: &[u8], every_second: bool) -> u32 => crate::sample_range::sum_u8_v4;
-    fn sample_sum_u16(samples: &[u16], every_second: bool) -> u32 => crate::sample_range::sum_u16_v4;
-    fn sample_sum_i16(samples: &[i16], every_second: bool) -> u32 => crate::sample_range::sum_i16_v4;
-    fn sample_bytes_le16(words: &[u16], out: &mut [u8]) => crate::sample_bytes::le16_u16_to_bytes_v4;
     fn warp_section_u8(window: &WarpWindow<'_>, shear: [i32; 4], phases: [i32; 2], round1: u32) -> [[i32; 8]; 8] => crate::warp_prediction::avx512::section_u8_v4;
     fn warp_clipped_u8(reference: &PlaneSlice<'_, u8>, params: &WarpPredictBlockParams, projected: &ProjectedCenter, shear: [i32; 4], phases: [i32; 2], round1: u32) -> Option<[[i32; 8]; 8]> => crate::warp_prediction::avx512::clipped_u8_v4;
     fn warp_put_row_u8(reference: &PlaneSlice<'_, u8>, projection: &RowProjection, shear: [i32; 4], sections: usize, stride: usize, output: &mut [u8]) -> u64 => crate::warp_prediction::avx512::put_row_u8_v4;

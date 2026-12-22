@@ -186,18 +186,6 @@ pub trait SummedSample: Copy + Default {
     fn as_u8_slice(_samples: &[Self]) -> Option<&[u8]> {
         None
     }
-
-    #[doc(hidden)]
-    #[inline]
-    fn as_u16_slice(_samples: &[Self]) -> Option<&[u16]> {
-        None
-    }
-
-    #[doc(hidden)]
-    #[inline]
-    fn as_i16_slice(_samples: &[Self]) -> Option<&[i16]> {
-        None
-    }
 }
 
 impl SummedSample for u8 {
@@ -217,21 +205,11 @@ impl SummedSample for u16 {
     fn lanes<S: Simd>(simd: S, group: &[u16; 16]) -> u16x16<S> {
         u16x16::from_slice(simd, group)
     }
-
-    #[inline]
-    fn as_u16_slice(samples: &[Self]) -> Option<&[u16]> {
-        Some(samples)
-    }
 }
 impl SummedSample for i16 {
     #[inline]
     fn lanes<S: Simd>(simd: S, group: &[i16; 16]) -> u16x16<S> {
         fearless_simd::i16x16::from_slice(simd, group).bitcast()
-    }
-
-    #[inline]
-    fn as_i16_slice(samples: &[Self]) -> Option<&[i16]> {
-        Some(samples)
     }
 }
 
@@ -241,238 +219,7 @@ pub fn sum_samples_with<T: SummedSample>(
     samples: &[T],
     every_second: bool,
 ) -> u32 {
-    sum_samples_with_kernels(backend, KernelSelection::default(), samples, every_second)
-}
-
-/// The sum of `samples`, or of every second one when `every_second`, using `backend` and `kernels`.
-pub fn sum_samples_with_kernels<T: SummedSample>(
-    backend: SimdBackend,
-    kernels: KernelSelection,
-    samples: &[T],
-    every_second: bool,
-) -> u32 {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = kernels.avx512_v4() {
-        if let Some(bytes) = T::as_u8_slice(samples) {
-            if bytes.len() >= 768 {
-                return crate::avx512_v4::sample_sum_u8(v4, bytes, every_second);
-            }
-        } else if let Some(words) = T::as_u16_slice(samples) {
-            if words.len() >= 384 {
-                return crate::avx512_v4::sample_sum_u16(v4, words, every_second);
-            }
-        } else if let Some(signed) = T::as_i16_slice(samples)
-            && signed.len() >= 384
-        {
-            return crate::avx512_v4::sample_sum_i16(v4, signed, every_second);
-        }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
     splot_core::with_simd!(backend, simd => sum_lanes(simd, samples, every_second))
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn sum_u8_v4_mode<const EVERY_SECOND: bool>(samples: &[u8]) -> u32 {
-    use core::arch::x86_64::{
-        _mm_add_epi64, _mm_cvtsi128_si64, _mm_unpackhi_epi64, _mm256_add_epi64,
-        _mm256_castsi256_si128, _mm256_extracti128_si256, _mm512_add_epi64, _mm512_and_si512,
-        _mm512_castsi512_si256, _mm512_extracti64x4_epi64, _mm512_maskz_mov_epi8, _mm512_sad_epu8,
-        _mm512_set1_epi16, _mm512_setzero_si512,
-    };
-    let zero512 = _mm512_setzero_si512();
-    let mask512 = _mm512_set1_epi16(0x00FF);
-    let mut acc0 = zero512;
-    let mut acc1 = zero512;
-    let (chunks, rest) = samples.as_chunks::<64>();
-    let (pairs, single) = chunks.as_chunks::<2>();
-    for i in 0..pairs.len() {
-        let mut v0 = crate::avx512_v4::load_u8x64(&pairs[i][0]);
-        let mut v1 = crate::avx512_v4::load_u8x64(&pairs[i][1]);
-        if EVERY_SECOND {
-            v0 = _mm512_and_si512(v0, mask512);
-            v1 = _mm512_and_si512(v1, mask512);
-        }
-        acc0 = _mm512_add_epi64(acc0, _mm512_sad_epu8(v0, zero512));
-        acc1 = _mm512_add_epi64(acc1, _mm512_sad_epu8(v1, zero512));
-    }
-    if let Some(chunk) = single.first() {
-        let mut v = crate::avx512_v4::load_u8x64(chunk);
-        if EVERY_SECOND {
-            v = _mm512_and_si512(v, mask512);
-        }
-        acc0 = _mm512_add_epi64(acc0, _mm512_sad_epu8(v, zero512));
-    }
-    if !rest.is_empty()
-        && let Some(last) = samples.last_chunk::<64>()
-    {
-        let parity = if samples.len().is_multiple_of(2) {
-            0x5555_5555_5555_5555u64
-        } else {
-            0xAAAA_AAAA_AAAA_AAAAu64
-        };
-        let keep = (u64::MAX << (64 - rest.len())) & if EVERY_SECOND { parity } else { u64::MAX };
-        let v = _mm512_maskz_mov_epi8(keep, crate::avx512_v4::load_u8x64(last));
-        acc0 = _mm512_add_epi64(acc0, _mm512_sad_epu8(v, zero512));
-    }
-    let acc512 = _mm512_add_epi64(acc0, acc1);
-    let acc256 = _mm256_add_epi64(
-        _mm512_castsi512_si256(acc512),
-        _mm512_extracti64x4_epi64::<1>(acc512),
-    );
-    let acc128 = _mm_add_epi64(
-        _mm256_castsi256_si128(acc256),
-        _mm256_extracti128_si256::<1>(acc256),
-    );
-    let hi = _mm_unpackhi_epi64(acc128, acc128);
-    _mm_cvtsi128_si64(_mm_add_epi64(acc128, hi)) as u32
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-pub(crate) fn sum_u8_v4(samples: &[u8], every_second: bool) -> u32 {
-    if every_second {
-        sum_u8_v4_mode::<true>(samples)
-    } else {
-        sum_u8_v4_mode::<false>(samples)
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn reduce_sum_u32x16_v4(acc512: core::arch::x86_64::__m512i) -> u32 {
-    use core::arch::x86_64::{
-        _mm_add_epi32, _mm_cvtsi128_si32, _mm_shuffle_epi32, _mm256_add_epi32,
-        _mm256_castsi256_si128, _mm256_extracti128_si256, _mm512_castsi512_si256,
-        _mm512_extracti64x4_epi64,
-    };
-    let s256 = _mm256_add_epi32(
-        _mm512_castsi512_si256(acc512),
-        _mm512_extracti64x4_epi64::<1>(acc512),
-    );
-    let s128 = _mm_add_epi32(
-        _mm256_castsi256_si128(s256),
-        _mm256_extracti128_si256::<1>(s256),
-    );
-    let s64 = _mm_add_epi32(s128, _mm_shuffle_epi32::<0x4E>(s128));
-    let s32 = _mm_add_epi32(s64, _mm_shuffle_epi32::<0xB1>(s64));
-    _mm_cvtsi128_si32(s32) as u32
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn sum_u16_v4_mode<const EVERY_SECOND: bool>(samples: &[u16]) -> u32 {
-    use core::arch::x86_64::{
-        _mm512_add_epi32, _mm512_and_si512, _mm512_maskz_mov_epi16, _mm512_set1_epi32,
-        _mm512_setzero_si512, _mm512_srli_epi32,
-    };
-    let mask512 = _mm512_set1_epi32(0xFFFF);
-    let mut acc0 = _mm512_setzero_si512();
-    let mut acc1 = _mm512_setzero_si512();
-    let (chunks, rest) = samples.as_chunks::<32>();
-    let (pairs, single) = chunks.as_chunks::<2>();
-    for i in 0..pairs.len() {
-        let w0 = crate::avx512_v4::load_u16x32(&pairs[i][0]);
-        let w1 = crate::avx512_v4::load_u16x32(&pairs[i][1]);
-        let e0 = _mm512_and_si512(w0, mask512);
-        let e1 = _mm512_and_si512(w1, mask512);
-        if EVERY_SECOND {
-            acc0 = _mm512_add_epi32(acc0, e0);
-            acc1 = _mm512_add_epi32(acc1, e1);
-        } else {
-            acc0 = _mm512_add_epi32(acc0, _mm512_add_epi32(e0, _mm512_srli_epi32::<16>(w0)));
-            acc1 = _mm512_add_epi32(acc1, _mm512_add_epi32(e1, _mm512_srli_epi32::<16>(w1)));
-        }
-    }
-    if let Some(chunk) = single.first() {
-        let w = crate::avx512_v4::load_u16x32(chunk);
-        let e = _mm512_and_si512(w, mask512);
-        let term = if EVERY_SECOND {
-            e
-        } else {
-            _mm512_add_epi32(e, _mm512_srli_epi32::<16>(w))
-        };
-        acc0 = _mm512_add_epi32(acc0, term);
-    }
-    if !rest.is_empty()
-        && let Some(last) = samples.last_chunk::<32>()
-    {
-        let parity = if samples.len().is_multiple_of(2) {
-            0x5555_5555u32
-        } else {
-            0xAAAA_AAAAu32
-        };
-        let keep = (u32::MAX << (32 - rest.len())) & if EVERY_SECOND { parity } else { u32::MAX };
-        let w = _mm512_maskz_mov_epi16(keep, crate::avx512_v4::load_u16x32(last));
-        acc0 = _mm512_add_epi32(
-            acc0,
-            _mm512_add_epi32(_mm512_and_si512(w, mask512), _mm512_srli_epi32::<16>(w)),
-        );
-    }
-    reduce_sum_u32x16_v4(_mm512_add_epi32(acc0, acc1))
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-pub(crate) fn sum_u16_v4(samples: &[u16], every_second: bool) -> u32 {
-    if every_second {
-        sum_u16_v4_mode::<true>(samples)
-    } else {
-        sum_u16_v4_mode::<false>(samples)
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn sum_i16_v4_mode<const EVERY_SECOND: bool>(samples: &[i16]) -> u32 {
-    use core::arch::x86_64::{
-        _mm512_add_epi32, _mm512_and_si512, _mm512_maskz_mov_epi16, _mm512_set1_epi32,
-        _mm512_setzero_si512, _mm512_srli_epi32,
-    };
-    let mask512 = _mm512_set1_epi32(0xFFFF);
-    let mut acc = _mm512_setzero_si512();
-    let (chunks, rest) = samples.as_chunks::<32>();
-    for i in 0..chunks.len() {
-        let w = crate::avx512_v4::load_i16x32(&chunks[i]);
-        let e = _mm512_and_si512(w, mask512);
-        let term = if EVERY_SECOND {
-            e
-        } else {
-            _mm512_add_epi32(e, _mm512_srli_epi32::<16>(w))
-        };
-        acc = _mm512_add_epi32(acc, term);
-    }
-    if !rest.is_empty()
-        && let Some(last) = samples.last_chunk::<32>()
-    {
-        let parity = if samples.len().is_multiple_of(2) {
-            0x5555_5555u32
-        } else {
-            0xAAAA_AAAAu32
-        };
-        let keep = (u32::MAX << (32 - rest.len())) & if EVERY_SECOND { parity } else { u32::MAX };
-        let w = _mm512_maskz_mov_epi16(keep, crate::avx512_v4::load_i16x32(last));
-        acc = _mm512_add_epi32(
-            acc,
-            _mm512_add_epi32(_mm512_and_si512(w, mask512), _mm512_srli_epi32::<16>(w)),
-        );
-    }
-    reduce_sum_u32x16_v4(acc)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-pub(crate) fn sum_i16_v4(samples: &[i16], every_second: bool) -> u32 {
-    if every_second {
-        sum_i16_v4_mode::<true>(samples)
-    } else {
-        sum_i16_v4_mode::<false>(samples)
-    }
 }
 
 const EVEN_LANE_MASK: [u16; 16] = [
@@ -836,27 +583,27 @@ mod tests {
                     .collect(),
                 (0..len).map(|_| next_u16()).collect(),
             ];
-            for &kernels in &selections {
-                for wide in &cases {
-                    let narrow: Vec<u8> = wide.iter().map(|&v| (v >> 8) as u8).collect();
-                    let signed: Vec<i16> = wide.iter().map(|&v| (v >> 1) as i16).collect();
-                    for every_second in [false, true] {
-                        let step = 1 + usize::from(every_second);
-                        let sum = |it: Vec<u32>| it.into_iter().step_by(step).sum::<u32>();
-                        assert_eq!(
-                            sum_samples_with_kernels(backend, kernels, wide, every_second),
-                            sum(wide.iter().map(|&v| u32::from(v)).collect())
-                        );
-                        assert_eq!(
-                            sum_samples_with_kernels(backend, kernels, &narrow, every_second),
-                            sum(narrow.iter().map(|&v| u32::from(v)).collect())
-                        );
-                        assert_eq!(
-                            sum_samples_with_kernels(backend, kernels, &signed, every_second),
-                            sum(signed.iter().map(|&v| u32::from(v as u16)).collect())
-                        );
-                    }
+            for wide in &cases {
+                let narrow: Vec<u8> = wide.iter().map(|&v| (v >> 8) as u8).collect();
+                let signed: Vec<i16> = wide.iter().map(|&v| (v >> 1) as i16).collect();
+                for every_second in [false, true] {
+                    let step = 1 + usize::from(every_second);
+                    let sum = |it: Vec<u32>| it.into_iter().step_by(step).sum::<u32>();
+                    assert_eq!(
+                        sum_samples_with(backend, wide, every_second),
+                        sum(wide.iter().map(|&v| u32::from(v)).collect())
+                    );
+                    assert_eq!(
+                        sum_samples_with(backend, &narrow, every_second),
+                        sum(narrow.iter().map(|&v| u32::from(v)).collect())
+                    );
+                    assert_eq!(
+                        sum_samples_with(backend, &signed, every_second),
+                        sum(signed.iter().map(|&v| u32::from(v as u16)).collect())
+                    );
                 }
+            }
+            for &kernels in &selections {
                 if len <= 65 || len == 129 {
                     for hot in 0..len {
                         let mut samples: Vec<u16> = cases[4].iter().map(|&v| v % 1001).collect();

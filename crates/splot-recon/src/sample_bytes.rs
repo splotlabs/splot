@@ -7,7 +7,6 @@
 use std::io::{self, Write};
 
 use crate::error::ovf;
-use crate::wide_kernels::KernelSelection;
 use crate::{BitDepth, DecodedFrame, DecodedFrameInfo, Plane, ReconSample, Result};
 
 macro_rules! with_sample_simd {
@@ -78,16 +77,6 @@ pub fn write_visible_plane<T: ReconSample, W: Write + ?Sized>(
     plane: crate::PlaneRef<'_, T>,
     writer: &mut W,
 ) -> io::Result<()> {
-    write_visible_plane_with_kernels(KernelSelection::default(), bd, plane, writer)
-}
-
-/// Writes the visible plane in raw output order using `kernels`.
-pub fn write_visible_plane_with_kernels<T: ReconSample, W: Write + ?Sized>(
-    kernels: KernelSelection,
-    bd: BitDepth,
-    plane: crate::PlaneRef<'_, T>,
-    writer: &mut W,
-) -> io::Result<()> {
     let (bps, mut batch, mut filled) = (bytes_per_sample(bd), [0u8; 16 * 1024], 0);
     with_sample_simd!(simd => {
         for row in plane.visible_rows() {
@@ -101,64 +90,13 @@ pub fn write_visible_plane_with_kernels<T: ReconSample, W: Write + ?Sized>(
                 if bd == BitDepth::Eight && let Some(bytes) = T::u8_slice(samples) {
                     dst.copy_from_slice(bytes); // splot-copy-ok: batch 8-bit plane rows for output writer
                 } else {
-                    fill_sample_bytes_with_kernels(simd, kernels, bd, samples, dst);
+                    fill_sample_bytes_simd(simd, bd, samples, dst);
                 }
                 filled += len;
             }
         }
         writer.write_all(&batch[..filled])
     })
-}
-
-#[inline]
-fn fill_sample_bytes_with_kernels<S: fearless_simd::Simd, T: ReconSample>(
-    simd: S,
-    kernels: KernelSelection,
-    bd: BitDepth,
-    row: &[T],
-    out: &mut [u8],
-) {
-    #[cfg(target_arch = "x86_64")]
-    if bd == BitDepth::Ten
-        && row.len() >= 1536
-        && let Some(v4) = kernels.avx512_v4()
-        && let Some(words) = T::u16_slice(row)
-        && out.len() >= words.len() * 2
-    {
-        crate::avx512_v4::sample_bytes_le16(v4, words, out);
-        return;
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
-    fill_sample_bytes_simd(simd, bd, row, out);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-pub(crate) fn le16_u16_to_bytes_v4(words: &[u16], out: &mut [u8]) {
-    let count = words.len().min(out.len() / 2);
-    let (Some(words), Some(out)) = (words.get(..count), out.get_mut(..count * 2)) else {
-        return;
-    };
-    let (wchunks, wrest) = words.as_chunks::<32>();
-    let (ochunks, _) = out.as_chunks_mut::<64>();
-    let (wpairs, wsingle) = wchunks.as_chunks::<2>();
-    let (opairs, osingle) = ochunks.as_chunks_mut::<2>();
-    let n = wpairs.len().min(opairs.len());
-    for i in 0..n {
-        let v0 = crate::avx512_v4::load_u16x32(&wpairs[i][0]);
-        let v1 = crate::avx512_v4::load_u16x32(&wpairs[i][1]);
-        crate::avx512_v4::store_u8x64(&mut opairs[i][0], v0);
-        crate::avx512_v4::store_u8x64(&mut opairs[i][1], v1);
-    }
-    if let (Some(src), Some(dst)) = (wsingle.first(), osingle.first_mut()) {
-        crate::avx512_v4::store_u8x64(dst, crate::avx512_v4::load_u16x32(src));
-    }
-    if !wrest.is_empty()
-        && let (Some(src), Some(dst)) = (words.last_chunk::<32>(), out.last_chunk_mut::<64>())
-    {
-        crate::avx512_v4::store_u8x64(dst, crate::avx512_v4::load_u16x32(src));
-    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -589,14 +527,6 @@ mod tests {
 
     #[test]
     fn fill_sample_bytes_matches_scalar_oracle_across_lane_boundaries() {
-        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
-        let mut selections = vec![KernelSelection::default()];
-        #[cfg(target_arch = "x86_64")]
-        if let Some(_v4) = crate::wide_kernels::test_support::native_avx512() {
-            let resolved = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Avx512)
-                .expect("avx512 host");
-            selections.push(KernelSelection::of(resolved));
-        }
         let mut st = 0x517c_c1b7_2722_0a95u64;
         let mut next = |bound: u64| {
             st ^= st << 13;
@@ -622,16 +552,14 @@ mod tests {
                         B8 => words.iter().map(|&s| s as u8).collect(),
                         B10 => words.iter().flat_map(|s| s.to_le_bytes()).collect(),
                     };
-                    for &kernels in &selections {
-                        for backend in [crate::auto_backend(), None] {
-                            let mut got = vec![0xaa; words.len() * bytes_per_sample(depth)];
-                            if let Some(b) = backend {
-                                splot_core::with_simd!(b, simd => fill_sample_bytes_with_kernels(simd, kernels, depth, &words, &mut got));
-                            } else {
-                                fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => fill_sample_bytes_with_kernels(simd, kernels, depth, &words, &mut got));
-                            }
-                            assert_eq!(got, want, "{depth:?} len={len} kernels={kernels:?}");
+                    for backend in [crate::auto_backend(), None] {
+                        let mut got = vec![0xaa; words.len() * bytes_per_sample(depth)];
+                        if let Some(b) = backend {
+                            splot_core::with_simd!(b, simd => fill_sample_bytes_simd(simd, depth, &words, &mut got));
+                        } else {
+                            fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => fill_sample_bytes_simd(simd, depth, &words, &mut got));
                         }
+                        assert_eq!(got, want, "{depth:?} len={len}");
                     }
                     if depth == B8 {
                         let bytes: Vec<u8> = words.iter().map(|&v| v as u8).collect();
