@@ -873,7 +873,9 @@ fn filter_chroma_avx2<O: ChromaOutputSample, T: LumaSimdSource, const NARROW: bo
     luma: &[&[u16]],
     max_sample: u16,
 ) -> bool {
-    let vectors = &avx2::pair_vectors(token, params.coeffs);
+    let Some(vectors) = &avx2::pair_vectors(token, params.coeffs) else {
+        return false;
+    };
     macro_rules! filter {
         ($chroma:ident) => {
             if NARROW {
@@ -884,7 +886,7 @@ fn filter_chroma_avx2<O: ChromaOutputSample, T: LumaSimdSource, const NARROW: bo
                     (output, params.output_stride),
                     (params.width, params.height),
                     ($chroma, luma),
-                    (vectors, params.reads_luma()),
+                    vectors,
                     max_sample,
                 )
             }
@@ -910,7 +912,7 @@ fn filter_chroma_narrow<O: ChromaOutputSample, S: avx2::Sample>(
     max_sample: u16,
 ) -> bool {
     splot_core::in_scope!(token, {
-        let reads_luma = params.reads_luma();
+        let reads_luma = vectors.luma_pairs > 0;
         let window = {
             #[inline(always)]
             |r: usize, c: usize| {
@@ -936,14 +938,7 @@ fn filter_chroma_narrow<O: ChromaOutputSample, S: avx2::Sample>(
                 let (Some(a), Some(b)) = (window(first, c), window(second, c)) else {
                     return false;
                 };
-                let values = S::filter8x2(
-                    token,
-                    [&a.0, &b.0],
-                    [&a.1, &b.1],
-                    vectors,
-                    reads_luma,
-                    max_sample,
-                );
+                let values = S::filter8x2(token, [&a.0, &b.0], [&a.1, &b.1], vectors, max_sample);
                 let (low, high) = values.split_at(8);
                 if let Some(slot) = output
                     .get_mut(first * params.output_stride + c..)
