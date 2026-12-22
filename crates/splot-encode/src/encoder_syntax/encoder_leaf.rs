@@ -10,6 +10,7 @@
 //! reconstruction and filter records, so the facade never derives motion,
 //! prediction or residual geometry itself.
 
+use core::cell::Cell;
 use core::ops::Range;
 use std::sync::Arc;
 
@@ -52,8 +53,8 @@ use splot_decode::codec_shared::prediction::inter::find_mv_stack::{
     ModeContext, MotionMode, MvBlockContext, MvStack, NON_INTER_FLAG_SYNTAX, NeighbourFlagSyntax,
     NeighbourGridMode, NeighbourMvGrid, OrderHintMvContext, RefMvBank, TIP_REF_FRAME,
     TemporalMotionBlock, TemporalMvContext, WarpParamBank, ZERO_NEIGHBOUR_MOTION_VALUES,
-    block_neighbour_ctx, find_mode_ctx, find_mode_ctx_with_tip, ref_count_ctx,
-    reference_order_hints, restricted_reference_mask,
+    block_neighbour_ctx, find_mode_ctx_with_tip, ref_count_ctx, reference_order_hints,
+    restricted_reference_mask,
 };
 use splot_decode::codec_shared::prediction::inter::read_mv::MvReadConfig;
 use splot_decode::codec_shared::prediction::inter::{
@@ -276,9 +277,9 @@ mod compound;
 mod intrabc;
 mod warp;
 
-pub(crate) use compound::{EncoderCompoundMotion, MvdCoding};
+pub(crate) use compound::{CompoundRefinement, EncoderCompoundMotion, MvdCoding};
 pub use compound::{JMVD_AMVD_SCALE_MODES, JMVD_SCALE_MODES};
-pub(crate) use warp::{EncoderWarpMotion, EncoderWarpSource};
+pub(crate) use warp::{EncoderWarpMotion, EncoderWarpSource, PlacedWarp};
 
 /// The motion of one inter leaf.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -435,7 +436,14 @@ pub(crate) struct EncoderInterTile {
     /// Cached single-ref § 7.12 MV stacks for `(mi_row, mi_col, bw4, bh4, ref_frame, tip, temporal_first)`
     /// reused across `single_mvs` (e.g. ref 0 + ref 1) and `resolve_motion` until the grid mutates.
     last_single_stack: [Option<(SingleStackKey, MvStack)>; 2],
+    /// The contexts [`Self::mode_ctx`] derived last, until the grid mutates.
+    last_mode_ctx: Cell<Option<(MvBlockContext, (BlockNeighbourContext, ModeContext))>>,
+    /// The refinement of the last compound choice, its differences and DRL
+    /// indices dropped, until the grid mutates.
+    last_refinement: Cell<Option<(RefinementKey, CompoundRefinement)>>,
 }
+
+type RefinementKey = (usize, usize, (usize, usize), EncoderCompoundMotion);
 
 type SingleStackKey = (usize, usize, usize, usize, i8, bool, bool);
 
@@ -579,6 +587,8 @@ impl EncoderInterTile {
             is_intra_frame: false,
             last_resolved: None,
             last_single_stack: [None, None],
+            last_mode_ctx: Cell::new(None),
+            last_refinement: Cell::new(None),
         };
         tile.compound_pairs = tile.derive_compound_pairs();
         Ok(tile)
@@ -647,13 +657,32 @@ impl EncoderInterTile {
 
     /// Enters the superblock row holding `row`, before any leaf of it is coded.
     pub(crate) fn enter_superblock(&mut self, row: usize) {
-        self.clear_single_stack();
+        self.clear_leaf_caches();
         self.grid.enter_sb_row(row);
     }
 
     #[inline]
-    fn clear_single_stack(&mut self) {
+    fn clear_leaf_caches(&mut self) {
         self.last_single_stack = [None, None];
+        self.last_mode_ctx = Cell::new(None);
+        self.last_refinement = Cell::new(None);
+    }
+
+    /// The neighbour and mode contexts of `block`, derived once until the
+    /// grid mutates or `block` changes.
+    fn mode_ctx(&self, block: &MvBlockContext) -> (BlockNeighbourContext, ModeContext) {
+        if let Some((key, ctx)) = self.last_mode_ctx.get()
+            && key == *block
+        {
+            return ctx;
+        }
+        let tip_pair = block.ref_frame1.and(self.tip_ref_pair());
+        let ctx = (
+            block_neighbour_ctx(&self.grid, block),
+            find_mode_ctx_with_tip(&self.grid, block, tip_pair),
+        );
+        self.last_mode_ctx.set(Some((*block, ctx)));
+        ctx
     }
 
     #[inline]
@@ -680,7 +709,7 @@ impl EncoderInterTile {
         qindex: u32,
     ) -> core::result::Result<(), &'static str> {
         self.last_resolved = None;
-        self.clear_single_stack();
+        self.clear_leaf_caches();
         self.grid
             .reset_for_tile(
                 rows,
@@ -731,7 +760,7 @@ impl EncoderInterTile {
     /// Publishes an [`Self::edge`] of another tile state.
     pub(crate) fn import_edge(&mut self, edge: &GridEdge) {
         self.last_resolved = None;
-        self.clear_single_stack();
+        self.clear_leaf_caches();
         grid_import_edge(&mut self.grid, edge);
     }
 
@@ -750,7 +779,7 @@ impl EncoderInterTile {
     /// Puts a [`Self::checkpoint`] back.
     pub(crate) fn rollback(&mut self, checkpoint: &EncoderInterCheckpoint) {
         self.last_resolved = None;
-        self.clear_single_stack();
+        self.clear_leaf_caches();
         grid_rollback(&mut self.grid, &checkpoint.grid);
         self.warp_bank.clone_from(&checkpoint.warp_bank);
         self.ref_mv_bank.clone_from(&checkpoint.ref_mv_bank);
@@ -1051,7 +1080,7 @@ impl EncoderInterTile {
         workspace: &mut CurrentFrameWorkspace<u16>,
     ) -> Result<[MotionVector; 2]> {
         self.last_resolved = None;
-        self.clear_single_stack();
+        self.clear_leaf_caches();
         let (block, syntax, parsed) = self.inter_syntax(frontier, motion, skip)?;
         let leaf = self.grid.record_flags(
             block.mi_row,
@@ -1469,7 +1498,7 @@ impl EncoderInterTile {
         if frontier.is_chroma_part() {
             return;
         }
-        self.clear_single_stack();
+        self.clear_leaf_caches();
         let block = self.block(frontier, (SINGLE_REF_FRAME0, None));
         self.grid.record_flags(
             block.mi_row,

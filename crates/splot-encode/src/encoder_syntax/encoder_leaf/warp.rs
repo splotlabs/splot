@@ -94,7 +94,7 @@ impl EncoderInterTile {
             return None;
         }
         let block = self.block(frontier, (ref_frame, None));
-        let found = find_mode_ctx(&self.grid, &block).warp_sample_found;
+        let found = self.mode_ctx(&block).1.warp_sample_found;
         let modes = self
             .core
             .inter
@@ -155,7 +155,7 @@ impl EncoderInterTile {
             ref_mv_idx: warp.ref_mv_idx as u8,
             ref_warp_idx: warp.ref_warp_idx as u8,
             mvd: warp.mvd,
-            extend_delta: find_mode_ctx(&self.grid, block).extend_delta,
+            extend_delta: self.mode_ctx(block).1.extend_delta,
             derive_wrl: block.bw4 >= 2 && block.bh4 >= 2,
             use_temporal_first: self.temporal_first(warp.ref_frame),
         })
@@ -253,8 +253,19 @@ impl EncoderInterTile {
         frontier: &DecodeBlockFrontier,
         warp: EncoderWarpMotion,
     ) -> Result<Vec<(TileCdfSelector, u8)>> {
-        let block = self.block(frontier, (warp.ref_frame, None));
         let mut out = Vec::new();
+        self.warp_tail(frontier, warp, &mut out)?;
+        Ok(out)
+    }
+
+    /// Appends the [`Self::warp_tail_symbols`] to `out`.
+    pub(crate) fn warp_tail(
+        &self,
+        frontier: &DecodeBlockFrontier,
+        warp: EncoderWarpMotion,
+        out: &mut Vec<(TileCdfSelector, u8)>,
+    ) -> Result<()> {
+        let block = self.block(frontier, (warp.ref_frame, None));
         let (n4w, n4h) = (block.bw4, block.bh4);
         let reads_interintra = warp.source == EncoderWarpSource::Candidate
             && n4w >= 2
@@ -306,12 +317,12 @@ impl EncoderInterTile {
                 ));
                 if let Some(prediction) = warp.interintra {
                     let reads_wedge = super::WEDGE_USED_BY_BSIZE[b_size];
-                    super::blend::interintra_tail(&mut out, bsize_group, reads_wedge, prediction)?;
+                    super::blend::interintra_tail(out, bsize_group, reads_wedge, prediction)?;
                 }
             }
             _ => {}
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -324,36 +335,53 @@ const fn delta_limit(high_precision: bool) -> u8 {
     }
 }
 
+/// A warp block with its decoder-resolved vector and model.
+pub(crate) struct PlacedWarp(PlacedInterBlock);
+
+impl PlacedWarp {
+    /// The vector and the model, `None` for a translation: all that decides
+    /// the prediction of one leaf from one reference.
+    pub(crate) const fn model(&self) -> (MotionVector, Option<[i32; 6]>) {
+        (self.0.block.mv, self.0.block.warp_params[0])
+    }
+}
+
 impl EncoderInterTile {
-    /// Predicts the luma of `warp` at `frontier` into `workspace`, as the
-    /// decoder predicts its luma (§ 7.11.3, § 7.13.3.14).
-    pub(crate) fn predict_warp_luma(
+    /// Resolves `warp` at `frontier` as the decoder does (§ 7.13.3.14).
+    pub(crate) fn place_warp(
         &mut self,
-        backend: splot_core::simd::SimdBackend,
         frontier: &DecodeBlockFrontier,
         warp: EncoderWarpMotion,
-        workspace: &mut CurrentFrameWorkspace<u16>,
-    ) -> Result<()> {
+    ) -> Result<PlacedWarp> {
         let (block, syntax, mut parsed) =
             self.inter_syntax(frontier, EncoderMotion::Warp(warp), true)?;
         let mut resolved = self.resolve_motion(&block, &syntax)?;
         predict_by_translation_under_integer_mv(&syntax, &self.core, &mut resolved);
         resolved.apply(&mut parsed);
-        let placed = prediction::placed_inter_block_at(
+        Ok(PlacedWarp(prediction::placed_inter_block_at(
             frontier,
             (0, 0),
             (block.bw4, block.bh4),
             false,
             parsed,
-        );
+        )))
+    }
+
+    /// Predicts the luma of `warp` into `workspace`, as the decoder predicts
+    /// its luma (§ 7.11.3).
+    pub(crate) fn predict_warp_luma(
+        &self,
+        backend: splot_core::simd::SimdBackend,
+        PlacedWarp(placed): &PlacedWarp,
+        workspace: &mut CurrentFrameWorkspace<u16>,
+    ) -> Result<()> {
         prediction::reconstruct_pure_inter_block_u16(
             backend,
             &mut CurrentFrameSurface::Frame(workspace),
-            &placed,
+            placed,
             (&self.ref_frame_idx, &self.held_references(&placed.block)),
             &self.reference,
-        )?;
-        Ok(())
+        )
     }
 
     /// The warp bank and the warp model of each 4x4 unit of a warp frame,

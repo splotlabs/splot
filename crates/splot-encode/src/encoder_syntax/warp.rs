@@ -8,9 +8,14 @@
 
 use splot_recon::{PlaneId, PlaneRect};
 
-use super::encoder_leaf::{EncoderMotion, EncoderWarpMotion, EncoderWarpSource};
+use crate::symbol_encoder::SymbolSink;
+
+use super::encoder_leaf::{EncoderMotion, EncoderWarpMotion, EncoderWarpSource, PlacedWarp};
 use super::{EncoderSyntaxError, IntraTileSyntax, LeafBlock, Result, rule};
 pub use splot_decode::encoder_syntax::{MotionVector, WarpModel, WarpModes};
+
+const NO_WARP_MODES: EncoderSyntaxError =
+    EncoderSyntaxError::Unsupported("warp modes this block cannot code");
 
 /// The warp tools a leaf can code.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -49,9 +54,19 @@ impl IntraTileSyntax {
     /// # Errors
     /// Returns [`EncoderSyntaxError`] for modes `leaf` cannot code.
     pub fn warp_base(&mut self, leaf: &LeafBlock, modes: WarpModes) -> Result<MotionVector> {
+        let motion = self.warp_choice(leaf, modes)?;
+        self.warp_choice_base(leaf, motion)
+    }
+
+    /// [`Self::warp_base`] of the checked `motion`.
+    fn warp_choice_base(
+        &mut self,
+        leaf: &LeafBlock,
+        motion: EncoderWarpMotion,
+    ) -> Result<MotionVector> {
         let motion = EncoderMotion::Warp(EncoderWarpMotion {
             mvd: Some(MotionVector::default()),
-            ..self.warp_choice(leaf, modes)?
+            ..motion
         });
         let tile = &mut self.inter_state()?.tile;
         Ok(tile
@@ -71,20 +86,45 @@ impl IntraTileSyntax {
             .saturating_sub(precision.unwrap_or_else(|| self.mv_precision()))
     }
 
-    /// Writes into `out` the decoder's row-major luma prediction of `modes`
-    /// at `leaf`, for a warp search. The prediction overwrites the leaf's
-    /// luma samples and drops the planned leaf.
+    /// Prices into `symbols` the mode syntax, the difference and the warp tail
+    /// of `modes` at `leaf`, whose vector is `base`, its [`Self::warp_base`],
+    /// plus its difference, puts the CDFs back and resolves the block.
     ///
     /// # Errors
-    /// Returns [`EncoderSyntaxError`] for modes `leaf` cannot code or a leaf
-    /// that leaves the frame storage.
-    pub fn warp_prediction(
+    /// Returns [`EncoderSyntaxError`] for modes `leaf` cannot code.
+    pub(crate) fn warp_trial(
         &mut self,
         leaf: &LeafBlock,
-        modes: WarpModes,
+        (modes, base): (WarpModes, MotionVector),
+        symbols: &mut impl SymbolSink,
+    ) -> Result<PlacedWarp> {
+        let mut motion = self.unchecked_warp_choice(leaf, modes)?;
+        motion.mvd = modes.mv.map(|target| MotionVector {
+            row: target.row - base.row,
+            col: target.col - base.col,
+        });
+        let mark = self.journal.mark();
+        let priced = self.price_warp(leaf, motion, symbols);
+        self.journal.rollback(&mut self.cdfs, mark)?;
+        priced?;
+        self.inter_state()?
+            .tile
+            .place_warp(&leaf.frontier, motion)
+            .map_err(rule("warp motion"))
+    }
+
+    /// Writes into `out` the decoder's row-major luma prediction of `warp`, a
+    /// [`Self::warp_trial`] at `leaf`. It overwrites the leaf's luma samples
+    /// and drops the planned leaf.
+    ///
+    /// # Errors
+    /// Returns [`EncoderSyntaxError`] for a leaf that leaves the frame storage.
+    pub(crate) fn warp_prediction(
+        &mut self,
+        leaf: &LeafBlock,
+        warp: &PlacedWarp,
         out: &mut Vec<u16>,
     ) -> Result<()> {
-        let motion = self.warp_motion(leaf, modes)?;
         self.clear_inter_plan();
         let (width, height) = leaf.dimensions()?;
         let rect = PlaneRect::new(leaf.frontier.c * 4, leaf.frontier.r * 4, width, height)
@@ -101,17 +141,12 @@ impl IntraTileSyntax {
                 "a warp leaf outside the frame",
             ));
         }
-        let state = self.inter.as_mut().ok_or(EncoderSyntaxError::Unsupported(
+        let state = self.inter.as_ref().ok_or(EncoderSyntaxError::Unsupported(
             "inter syntax in an intra frame",
         ))?;
         state
             .tile
-            .predict_warp_luma(
-                self.backend,
-                &leaf.frontier,
-                motion,
-                &mut self.recon.workspace,
-            )
+            .predict_warp_luma(self.backend, warp, &mut self.recon.workspace)
             .map_err(rule("warp prediction"))?;
         out.clear();
         for row in self
@@ -125,6 +160,35 @@ impl IntraTileSyntax {
         Ok(())
     }
 
+    /// Sends every symbol `warp` codes at `leaf` to `symbols`.
+    fn price_warp(
+        &mut self,
+        leaf: &LeafBlock,
+        warp: EncoderWarpMotion,
+        symbols: &mut impl SymbolSink,
+    ) -> Result<()> {
+        if self.leaf_segment_forces_globalmv() {
+            return Err(NO_WARP_MODES);
+        }
+        let motion = EncoderMotion::Warp(warp);
+        let mut coded = core::mem::take(&mut self.mode_symbols);
+        let tile = &self.inter_ref()?.tile;
+        tile.mode_symbols(&leaf.frontier, motion, &mut coded)
+            .and_then(|()| tile.warp_tail(&leaf.frontier, warp, &mut coded))
+            .map_err(|_| NO_WARP_MODES)?;
+        let coding = tile.mvd_coding(motion).map_err(rule("warp difference"))?;
+        for &(selector, value) in &coded {
+            self.put(symbols, selector, usize::from(value))?;
+        }
+        self.mode_symbols = coded;
+        super::mv::write_mvds(
+            (&mut self.cdfs, &mut self.journal),
+            coding,
+            &motion.coded_mvds(),
+            symbols,
+        )
+    }
+
     /// The decoder's warp syntax of `modes` at `leaf`, its symbols checked.
     pub(super) fn warp_motion(
         &mut self,
@@ -133,7 +197,7 @@ impl IntraTileSyntax {
     ) -> Result<EncoderWarpMotion> {
         let mut motion = self.warp_choice(leaf, modes)?;
         if let Some(target) = modes.mv {
-            let base = self.warp_base(leaf, modes)?;
+            let base = self.warp_choice_base(leaf, motion)?;
             let step = self.warp_step(&modes);
             let mvd = MotionVector {
                 row: target.row - base.row,
@@ -151,7 +215,23 @@ impl IntraTileSyntax {
 
     /// The warp syntax of `modes` with a zero difference, checked against the
     /// decoder's reads.
-    fn warp_choice(&self, leaf: &LeafBlock, modes: WarpModes) -> Result<EncoderWarpMotion> {
+    fn warp_choice(&mut self, leaf: &LeafBlock, modes: WarpModes) -> Result<EncoderWarpMotion> {
+        let motion = self.unchecked_warp_choice(leaf, modes)?;
+        let mut coded = core::mem::take(&mut self.mode_symbols);
+        let tile = &self.inter_ref()?.tile;
+        let checked = tile
+            .mode_symbols(&leaf.frontier, EncoderMotion::Warp(motion), &mut coded)
+            .and_then(|()| tile.warp_tail(&leaf.frontier, motion, &mut coded));
+        self.mode_symbols = coded;
+        checked.map(|()| motion).map_err(|_| NO_WARP_MODES)
+    }
+
+    /// The warp syntax of `modes` with a zero difference.
+    fn unchecked_warp_choice(
+        &self,
+        leaf: &LeafBlock,
+        modes: WarpModes,
+    ) -> Result<EncoderWarpMotion> {
         if !self.inter_allowed(leaf) {
             return Err(EncoderSyntaxError::Unsupported("a warp block here"));
         }
@@ -168,7 +248,7 @@ impl IntraTileSyntax {
             },
         };
         let newmv = modes.model != WarpModel::Candidate;
-        let motion = EncoderWarpMotion {
+        Ok(EncoderWarpMotion {
             ref_frame: self.list_reference(modes.ref_frame)?,
             source,
             ref_mv_idx: modes.drl,
@@ -179,14 +259,7 @@ impl IntraTileSyntax {
                 .interintra
                 .map(super::inter::interintra_prediction)
                 .transpose()?,
-        };
-        let tile = &self.inter_ref()?.tile;
-        let checked = tile
-            .mode_symbols(&leaf.frontier, EncoderMotion::Warp(motion), &mut Vec::new())
-            .and_then(|()| tile.warp_tail_symbols(&leaf.frontier, motion));
-        checked
-            .map_err(|_| EncoderSyntaxError::Unsupported("warp modes this block cannot code"))?;
-        Ok(motion)
+        })
     }
 
     /// The decoder's list reference of index `ref_frame`.
