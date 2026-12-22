@@ -28,8 +28,9 @@ cargo xtask fuzz --time 30
 cargo xtask ci
 ```
 
-`cargo xtask fuzz` requires nightly and `cargo-fuzz`; it is run-if-present
-locally. CI runs registered fuzz-target smoke jobs separately.
+`cargo xtask fuzz` requires nightly and `cargo-fuzz`. A command fails when a
+tool that it needs is missing. CI runs registered fuzz-target smoke jobs
+separately.
 
 ## Isolated SIMD kernels
 
