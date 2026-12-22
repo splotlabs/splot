@@ -420,7 +420,7 @@ impl Decoder {
         /// Returns the errors from [`Self::new`].
         #[cfg(feature = "block-evidence")]
         pub fn new_with_block_evidence(settings: DecoderSettings, request: BlockEvidenceRequest) -> Result<(Self, BlockEvidenceCapture)> => {
-            let ev = Arc::new(BlockEvidenceState::new(request));
+            let ev = Arc::new(BlockEvidenceState::new(request, splot_core::simd::resolve_backend(settings.simd_policy)?));
             let dec = Self::open(&settings, crate::ExternalAtlases::default(), None, Some(Arc::clone(&ev)))?;
             Ok((dec, BlockEvidenceCapture(ev)))
         };

@@ -250,7 +250,9 @@ pub(crate) fn parse_obu_payload<'a, O: SyntaxObserver>(
             }));
         }
         t if t.is_frame_bearing() => {
-            let prefix = parse_frame_header_prefix_with_reader(&mut sr, t, first_picture_in_tu)?;
+            let prefix = sr.in_struct("frame_header_info", Some("5.18.2"), |sr| {
+                parse_frame_header_prefix_with_reader(sr, t, first_picture_in_tu)
+            })?;
             return Ok(ObuPayload::without_tail(PayloadStatus::PrefixParsed {
                 prefix: FramePayloadPrefix::FrameHeader(prefix),
                 blocked_on: BLOCKED_ON_ACTIVE_SEQUENCE_HEADER_STATE,

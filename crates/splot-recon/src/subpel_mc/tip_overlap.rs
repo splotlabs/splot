@@ -8,7 +8,7 @@ use fearless_simd::Avx2;
 use fearless_simd::Neon;
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 use fearless_simd::SimdFrom;
-use fearless_simd::{Bytes, Simd, i16x8, prelude::*, u8x16, u16x8, u16x16};
+use fearless_simd::{Bytes, Simd, prelude::*, u16x8, u16x16};
 
 /// Output columns 4..12 of the last block that [`refinemv_window_centre_with`] predicted, with the reference and geometry it read them at.
 pub struct BilinearOverlapCarry<'a, T: ReconSample> {
@@ -142,63 +142,25 @@ pub(super) fn bilinear_blend_rows<S: Simd, T: ReconSample>(
         let blended = neon_blend_rows(neon, top.to_array(), bottom.to_array(), v);
         return u16x8::load_array(top.simd, blended);
     }
-    word_blend_rows(top, bottom, v)
+    blend_words8(top, bottom, v)
 }
 
+/// The high words of `2 * delta * (v << 11)` give `floor(delta * v / 16)`.
 #[inline(always)]
-fn word_blend_rows<S: Simd>(top: u16x8<S>, bottom: u16x8<S>, v: u16) -> u16x8<S> {
-    let simd = top.simd;
-    #[cfg(target_arch = "x86_64")]
-    if let Some(avx2) = simd.level().as_avx2() {
-        return u16x8::load_array(
-            simd,
-            avx2_blend_rows8(avx2, top.to_array(), bottom.to_array(), v),
-        );
-    }
-    let weights = simd.zip_low_i16x8(
-        i16x8::splat(simd, 16 - v as i16),
-        i16x8::splat(simd, v as i16),
-    );
-    let (a, b) = simd.interleave_i16x8(top.bitcast(), bottom.bitcast());
-    let blend = |pair| (simd.pairwise_dot_product_i16x8(pair, weights) + 128) >> 8;
-    simd.saturating_narrow_i32x4(blend(a), blend(b)).bitcast()
+fn blend_words8<S: Simd>(top: u16x8<S>, bottom: u16x8<S>, v: u16) -> u16x8<S> {
+    let delta = bottom - top;
+    let (lo, hi) = (delta + delta).cast_signed().widening_mul((v << 11) as i16);
+    let scaled = lo
+        .bitcast::<u16x8<S>>()
+        .unzip_high(hi.bitcast::<u16x8<S>>());
+    (top + scaled + 8) >> 4
 }
 
-#[cfg(target_arch = "x86_64")]
-fearless_simd::kernel!(
-    #[inline]
-    fn avx2_blend_rows8(avx2: Avx2, top: [u16; 8], bottom: [u16; 8], v: u16) -> [u16; 8] {
-        use core::arch::x86_64::{_mm_mulhi_epi16, _mm_set1_epi16};
-        let [top, bottom] = [top, bottom].map(|row| u16x8::load_array(avx2, row));
-        let delta = bottom - top;
-        let scaled = _mm_mulhi_epi16((delta + delta).into(), _mm_set1_epi16((v << 11) as i16));
-        ((top + u16x8::simd_from(avx2, scaled) + 8) >> 4).to_array()
-    }
-);
-
-/// [`bilinear_blend_rows`] of sixteen ten-bit columns.
 #[inline(always)]
 pub(super) fn blend_word_rows<S: Simd>(top: u16x16<S>, bottom: u16x16<S>, v: u16) -> u16x16<S> {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(avx2) = top.simd.level().as_avx2() {
-        let blended = avx2_blend_rows(avx2, top.to_array(), bottom.to_array(), v);
-        return u16x16::load_array(top.simd, blended);
-    }
     let (top, bottom) = (top.split(), bottom.split());
     let low = bilinear_blend_rows::<S, u16>(top.0, bottom.0, v);
     low.combine(bilinear_blend_rows::<S, u16>(top.1, bottom.1, v))
-}
-
-#[cfg(target_arch = "x86_64")]
-fearless_simd::kernel! {
-    #[inline]
-    fn avx2_blend_rows(avx2: Avx2, top: [u16; 16], bottom: [u16; 16], v: u16) -> [u16; 16] {
-        use core::arch::x86_64::{_mm256_mulhi_epi16, _mm256_set1_epi16};
-        let [top, bottom] = [top, bottom].map(|row| u16x16::load_array(avx2, row));
-        let delta = bottom - top;
-        let scaled = _mm256_mulhi_epi16((delta + delta).into(), _mm256_set1_epi16((v << 11) as i16));
-        ((top + u16x16::simd_from(avx2, scaled) + 8) >> 4).to_array()
-    }
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -215,13 +177,12 @@ fearless_simd::kernel! {
 
 #[inline(always)]
 fn sample_lanes<S: Simd, T: ReconSample>(simd: S, line: &[T], col: usize) -> u16x8<S> {
-    if let Some(lanes) = T::u16_slice(line).and_then(|line| line.get(col..)?.first_chunk::<8>()) {
-        return u16x8::load_array_ref(simd, lanes);
+    use crate::intra_dc_math::IntraLaneSample;
+    if let Some(words) = T::u16_slice(line).and_then(|row| row.get(col..)?.first_chunk()) {
+        return u16::load8(simd, words);
     }
-    if let Some(bytes) = T::u8_slice(line).and_then(|line| line.get(col..)?.first_chunk::<8>()) {
-        let mut padded = [0u8; 16];
-        padded[..8].copy_from_slice(bytes); // splot-copy-ok: zero-extend eight byte samples into a 16-byte SIMD load
-        return u8x16::load_array(simd, padded).widen().0;
+    if let Some(bytes) = T::u8_slice(line).and_then(|row| row.get(col..)?.first_chunk()) {
+        return u8::load8(simd, bytes);
     }
     u16x8::splat(simd, 0)
 }
@@ -260,30 +221,24 @@ mod tests {
     #[test]
     fn blended_rows_and_12x12_overlap_match_oracle() {
         fn check_blend<S: Simd, T: ReconSample>(simd: S, max: u16) {
-            let mut st = 0x9e37_79b9_u32;
-            let mut rnd = || {
-                st ^= st << 13;
-                st ^= st >> 17;
-                st ^= st << 5;
-                (st % (u32::from(max) + 1)) as u16
-            };
+            let mut st = 0x9e37_79b9;
+            let mut rnd = || (crate::lcg_next(&mut st) % (u64::from(max) + 1)) as u16;
             let alt = core::array::from_fn(|i| max * u16::from(i % 2 == 0));
             let bots = [[0; 8], [max; 8], alt, core::array::from_fn(|_| rnd())];
             for vp in 0..16u16 {
                 for top in [0, 15, max / 2, max - 1, max] {
                     for bot in bots {
-                        let got = bilinear_blend_rows::<_, T>(
-                            u16x8::splat(simd, top),
-                            u16x8::load_array(simd, bot),
-                            vp,
-                        );
-                        let exp = bot.map(|bv| {
-                            ((u32::from(top) * u32::from(16 - vp)
-                                + u32::from(bv) * u32::from(vp)
-                                + 128)
-                                >> 8) as u16
-                        });
-                        assert_eq!(got.to_array(), exp);
+                        let (a, b) = (u16x8::splat(simd, top), u16x8::load_array(simd, bot));
+                        let expected = |v: u32| {
+                            bot.map(|bv| {
+                                ((u32::from(top) * (16 - v) + u32::from(bv) * v + 128) >> 8) as u16
+                            })
+                        };
+                        let row = expected(u32::from(vp));
+                        assert_eq!(bilinear_blend_rows::<_, T>(a, b, vp).to_array(), row);
+                        let (lo, hi) = blend_word_rows(a.combine(b), b.combine(a), vp).split();
+                        assert_eq!(lo.to_array(), row);
+                        assert_eq!(hi.to_array(), expected(16 - u32::from(vp)));
                     }
                 }
             }

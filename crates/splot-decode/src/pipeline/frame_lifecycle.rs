@@ -11,7 +11,7 @@ use splot_core::headers::film_grain::{
     FilmGrainModel, FilmGrainSlotUpdate, MAX_FILM_GRAIN, parse_film_grain_updates,
 };
 use splot_core::headers::frame::{
-    FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus, FrameType,
+    FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus, FrameType, RefSlotFacts,
     ReferenceHeaderState, parse_frame_header_core,
 };
 use splot_core::headers::sequence::{
@@ -291,14 +291,14 @@ def_fns! {
         }
         Ok(reference_buffer::FrameRefUpdate {
             refresh_frame_flags,
-            facts: splot_core::headers::frame::RefSlotFacts {
+            facts: RefSlotFacts {
                 order_hint, order_hint_lsb, width: sz.width, height: sz.height,
                 base_q_idx: quant.base_q_idx, delta_q_u_ac: quant.delta_q_u_ac, delta_q_v_ac: quant.delta_q_v_ac,
                 implicit_output_frame: core.implicit_output_frame == Some(true),
                 immediate_output_frame: core.immediate_output_frame == Some(true),
-                frame_type,
-                long_term_id: core.long_term_id.and_then(|id| u32::try_from(id).ok()),
-                lr_frame_filter_class_counts: lr_counts, mlayer_id: mlayer.get(), tlayer_id: tlayer.get(), num_total_refs,
+                frame_type, long_term_id: core.long_term_id.and_then(|id| u32::try_from(id).ok()),
+                lr_frame_filter_class_counts: lr_counts, ccso_planes: RefSlotFacts::saved_ccso_planes(core.ccso_params.as_ref()),
+                mlayer_id: mlayer.get(), tlayer_id: tlayer.get(), num_total_refs,
             },
             saved_gm: (saved_oh, saved_gm_params), lr_banks,
         })

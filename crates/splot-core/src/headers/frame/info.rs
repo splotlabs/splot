@@ -24,7 +24,7 @@ use super::quant::{
     parse_delta_q_params_with_reader, parse_lossless_info_with_reader,
     parse_quantization_params_with_reader, parse_setup_qm_params_with_reader,
 };
-use super::ref_state::{RefSlotFacts, ReferenceHeaderState};
+use super::ref_state::{RefSlotFacts, RefSlotState, ReferenceHeaderState};
 use super::restoration::{
     CcsoParams, LrGeometry, LrParams, parse_ccso_params_with_reader, parse_lr_params_with_reader,
 };
@@ -89,8 +89,6 @@ pub_structs! {
         pub obu_type: ObuType,
         /// How far the parser got.
         pub status: FrameHeaderParseStatus,
-        /// Always `true`: a copy of a frame header is not parsed again.
-        pub is_first: bool,
         /// Closed-loop or open-loop key frame.
         pub is_key_frame: bool,
         pub is_regular: bool,
@@ -180,6 +178,18 @@ pub(super) struct FrameLayerIds {
     pub(super) mlayer: EmbeddedLayerId,
     pub(super) tlayer: TemporalLayerId,
 }
+impl FrameLayerIds {
+    pub(super) fn includes(self, seq: &SequenceHeader, f: &RefSlotFacts) -> bool {
+        seq.general
+            .mlayer_dependency_map
+            .depends_on(self.mlayer, EmbeddedLayerId::from_bits(f.mlayer_id))
+            && seq.general.tlayer_dependency_map.depends_on(
+                self.mlayer,
+                self.tlayer,
+                TemporalLayerId::from_bits(f.tlayer_id),
+            )
+    }
+}
 #[cfg(test)]
 impl FrameLayerIds {
     const BASE: Self = Self {
@@ -213,20 +223,15 @@ fn get_disp_order_hint(
     {
         return Some(lsb);
     }
-    let state = refs.filter(|s| !s.has_unknown_active_slots())?;
-    let (mut max_disp, g) = (0u32, &seq.general);
+    let state = refs?;
+    let mut max_disp = 0u32;
     for slot in &state.slots[..state.active_len()] {
-        let Some(f) = slot.facts() else { continue };
-        let m_ok = g
-            .mlayer_dependency_map
-            .depends_on(layers.mlayer, EmbeddedLayerId::from_bits(f.mlayer_id));
-        let t_ok = g.tlayer_dependency_map.depends_on(
-            layers.mlayer,
-            layers.tlayer,
-            TemporalLayerId::from_bits(f.tlayer_id),
-        );
-        if m_ok
-            && t_ok
+        let f = match slot {
+            RefSlotState::Unknown => return None,
+            RefSlotState::Invalid => continue,
+            RefSlotState::Valid(f) => f,
+        };
+        if layers.includes(seq, f)
             && (f.implicit_output_frame || f.immediate_output_frame)
             && f.order_hint != RESTRICTED_ORDER_HINT
         {
@@ -262,11 +267,11 @@ pub(super) fn read_order_hint<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     core: &mut FrameHeaderCore,
     seq: &SequenceHeader,
-    bits: u8,
+    (name, bits): (&'static str, u8),
     refs: Option<&ReferenceHeaderState>,
     layers: FrameLayerIds,
 ) -> Result<()> {
-    let lsb = sr.read_bits("order_hint_lsb", u32::from(bits))?;
+    let lsb = sr.read_bits(name, u32::from(bits))?;
     core.order_hint_lsb = Some(lsb);
     core.order_hint = get_disp_order_hint(
         core.obu_type,
@@ -297,15 +302,28 @@ pub(super) fn read_short_or_full_refresh_flags<O: SyntaxObserver>(
 pub(super) fn read_explicit_frame_dims<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     seq: &SequenceHeader,
-    w_name: &'static str,
-    h_name: &'static str,
+    is_bridge: bool,
 ) -> Result<(u32, u32)> {
-    let wb = u32::from(seq.general.frame_width_bits.get());
-    let hb = u32::from(seq.general.frame_height_bits.get());
-    Ok((
-        sr.read_bits(w_name, wb)?.saturating_add(1),
-        sr.read_bits(h_name, hb)?.saturating_add(1),
-    ))
+    let (scope, section, w_name, h_name) = if is_bridge {
+        (
+            "frame_size_with_bridge",
+            "5.18.4.2",
+            "bridge_frame_width_minus_1",
+            "bridge_frame_height_minus_1",
+        )
+    } else {
+        (
+            "frame_size",
+            "5.18.4.1",
+            "frame_width_minus_1",
+            "frame_height_minus_1",
+        )
+    };
+    sr.in_struct(scope, Some(section), |sr| {
+        let w = sr.read_bits(w_name, seq.general.frame_width_bits.get().into())?;
+        let h = sr.read_bits(h_name, seq.general.frame_height_bits.get().into())?;
+        Ok((w.saturating_add(1), h.saturating_add(1)))
+    })
 }
 pub(super) fn parse_gdf_with_tile_info<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
@@ -386,7 +404,7 @@ pub fn init_core_from_prefix(
         ($($f:ident),* $(,)?) => {
             FrameHeaderCore {
                 obu_type, status: FrameHeaderParseStatus::ActivationFieldsOnly,
-                is_first: p.is_first, is_key_frame: p.is_key_frame, is_regular: p.is_regular,
+                is_key_frame: p.is_key_frame, is_regular: p.is_regular,
                 is_bridge: p.is_bridge,
                 starts_cvs: obu_type == ObuType::ClosedLoopKey && first_picture_in_tu,
                 cur_mfh_id: p.cur_mfh_id,
@@ -472,7 +490,9 @@ pub fn parse_core_body_observed<O: SyntaxObserver>(
         refs,
         layers,
     };
-    ctx.parse_body(&mut SyntaxReader::resume(reader, observer), core)
+    SyntaxReader::resume(reader, observer).in_struct("frame_header_info", Some("5.18.2"), |sr| {
+        ctx.parse_body(sr, core)
+    })
 }
 impl CoreCtx<'_> {
     fn default_dims(self, core: &FrameHeaderCore) -> Option<(u32, u32)> {
@@ -598,7 +618,7 @@ impl CoreCtx<'_> {
                 sr,
                 core,
                 self.seq,
-                inter.order_hint_bits,
+                ("order_hint", inter.order_hint_bits),
                 self.refs,
                 self.layers,
             )?;
@@ -793,12 +813,7 @@ impl CoreCtx<'_> {
                     inter.enable_short_refresh_frame_flags,
                 )?
             });
-            let (bw, bh) = read_explicit_frame_dims(
-                sr,
-                self.seq,
-                "bridge_frame_width_minus_1",
-                "bridge_frame_height_minus_1",
-            )?;
+            let (bw, bh) = read_explicit_frame_dims(sr, self.seq, true)?;
             let vf = usize::try_from(bridge_idx)
                 .ok()
                 .and_then(|i| self.refs.and_then(|s| s.valid_facts(i)));
@@ -847,7 +862,7 @@ impl CoreCtx<'_> {
             sr,
             core,
             self.seq,
-            inter.order_hint_bits,
+            ("order_hint", inter.order_hint_bits),
             self.refs,
             self.layers,
         )?;
