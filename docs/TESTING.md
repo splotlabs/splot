@@ -164,8 +164,7 @@ SPLOT_SEARCH_REPORT=observe target/release/splot encode target/auto/call.y4m --t
 ```
 
 Only this build reads `SPLOT_SEARCH_REPORT`. All settings use the existing encoder decisions.
-Use `legacy` for timestamps and plans, or `observe` for all counters.
-Use `candidate`, `screen`, `motion` or `budget` to isolate one group.
+Use `legacy` for timing and plans, or `observe` for all counters. Use `candidate`, `screen`, `motion` or `budget` for one group.
 These probes do not enable a tool or change a search limit. Block traces still need an explicit request.
 
 The report goes to standard error after drain. Reject a failed command or incomplete report.
@@ -186,7 +185,8 @@ The setup time covers motion search construction and the block vector index.
 Choice arrays use intra, palette, IntraBC, near, new, global, compound, skip and warp order.
 For staged search (`fast_md = 1`), `Generated` counts proposals before class ranking.
 `Preselection` counts proposals removed by class ranking or an exact early match.
-`Shortlisted` counts retained choices. `Tried` counts actual RD calls, including extra transform splits.
+`Shortlisted` counts retained choices. `Tried` counts only fresh RD trials, including extra transform splits.
+`Reused` counts successful cached evaluations. `ReuseUnsupported` counts rejected cached choices before a fresh search.
 `Scored` excludes unsupported attempts. An untried choice has no measured loss.
 `Selected` counts search winners before partition selection. `Written` counts in-frame syntax before replacement.
 Other paths use different trial stages. Do not combine their counts with staged results.

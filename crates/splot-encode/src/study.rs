@@ -28,7 +28,13 @@ impl Scope {
         match self {
             Scope::Observe => true,
             Scope::Legacy => false,
-            _ if matches!(metric, Metric::Blocks | Metric::Reused) => true,
+            _ if matches!(
+                metric,
+                Metric::Blocks | Metric::Reused | Metric::ReuseUnsupported
+            ) =>
+            {
+                true
+            }
             Scope::Candidate => matches!(
                 metric,
                 Metric::InterShortlist
@@ -78,6 +84,7 @@ impl Scope {
 pub(crate) enum Metric {
     Blocks,
     Reused,
+    ReuseUnsupported,
     InterShortlist,
     Multiple,
     CapacityBlocks,

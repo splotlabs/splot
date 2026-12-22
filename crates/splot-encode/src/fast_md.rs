@@ -1789,6 +1789,8 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
                         crate::encoder_syntax::EncoderSyntaxError::Unsupported(_),
                     ),
                 ) => {
+                    #[cfg(feature = "search-observer")]
+                    self.coder.work.add(Metric::ReuseUnsupported, 1);
                     self.restore(&start)?;
                 }
                 Err(error) => return Err(error),

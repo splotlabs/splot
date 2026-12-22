@@ -2014,6 +2014,8 @@ impl PartitionSearch for TrialCoder<'_, '_> {
                     TileWriterError::Unsupported(_)
                     | TileWriterError::Syntax(EncoderSyntaxError::Unsupported(_)),
                 ) => {
+                    #[cfg(feature = "search-observer")]
+                    self.coder.work.add(Metric::ReuseUnsupported, 1);
                     self.restore(&start)?;
                 }
                 Err(error) => return Err(error),

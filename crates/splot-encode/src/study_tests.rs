@@ -160,6 +160,26 @@ fn observation_preserves_packets_hashes_and_trace_on_different_schedules() {
 }
 
 #[test]
+fn extended_partitions_charge_cached_evaluations_separately_from_fresh_trials() {
+    let mut cfg = config();
+    cfg.width = 160;
+    cfg.height = 64;
+    cfg.preset_overrides = vec![
+        ("fast_partition".into(), "0".into()),
+        ("pd_window".into(), "255".into()),
+        ("ext_partitions".into(), "2".into()),
+        ("ext_three_way_margin".into(), "255".into()),
+    ];
+    let (packets, study, trace) = run(&cfg, Some(Scope::Observe), 3, true);
+    let study = study.unwrap();
+    check_attempts(&study, &trace.unwrap(), &packets);
+    assert!(study.attempts.iter().any(|a| {
+        let (setup, counts) = a.work.as_deref().unwrap();
+        setup.fast_md == 1 && counts.get(Metric::Reused) > 0
+    }));
+}
+
+#[test]
 fn screen_searches_require_permission_and_discarded_leaves_do_not_count_as_written() {
     let mut cfg = config();
     for palette in [false, true] {
