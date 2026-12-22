@@ -292,7 +292,7 @@ macro_rules! with_simd {
         }
     }};
 }
-/// Runs `$body` in the target-feature scope of `$simd`.
+/// Runs `$body` in the target-feature scope of `$simd`; a closure in it that stays out of line needs a scope of its own.
 #[macro_export]
 macro_rules! in_scope {
     ($simd:expr, $body:expr) => {{

@@ -743,10 +743,13 @@ fn cdef_filter_rows_8bit<
     let pri = CdefConstrain8::new(simd, filter.pri_str, filter.damping);
     let sec = CdefConstrain8::new(simd, filter.sec_str, filter.damping);
     let base_u8 = u8x16::splat(simd, base as u8);
-    let pair = |view: &[u16; SPAN], row: usize| -> Option<u8x16<S>> {
-        let lanes = cdef_row_pair::<S, STRIDE, SPAN>(simd, view, row)?;
-        let (low, high) = simd.split_u16x16(lanes);
-        Some(simd.narrow_u16x8(low, high) - base_u8)
+    let pair = {
+        #[inline(always)]
+        |view: &[u16; SPAN], row: usize| -> Option<u8x16<S>> {
+            let lanes = cdef_row_pair::<S, STRIDE, SPAN>(simd, view, row)?;
+            let (low, high) = simd.split_u16x16(lanes);
+            Some(simd.narrow_u16x8(low, high) - base_u8)
+        }
     };
     for_each_row_pair!([0, 2, 4, 6], ROWS, h, |row| {
         let center = pair(center_view, row)?;

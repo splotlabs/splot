@@ -72,16 +72,20 @@ fn select_left_simd<S: Simd, P: LineSample>(
 
 #[inline]
 fn small_lanes_u8_simd<S: Simd>(simd: S, lanes: &SmallLanes<u8>) -> [u8; 16] {
-    let tap = |t: usize| {
-        let (low, high) = simd.widen_u8x16(u8x16::from_slice(simd, &lanes.taps[t][..16]));
-        simd.combine_u16x8(low, high) * u16x16::from_slice(simd, &lanes.weights[t][..16])
-    };
-    let sum = tap(0) + tap(1) + tap(2) + tap(3) + (LINE_BIAS * 128 + 64);
-    let values = simd
-        .saturating_sub_u16x16(sum >> 7, u16x16::splat(simd, LINE_BIAS))
-        .min(255);
-    let (low, high) = simd.split_u16x16(values);
-    simd.relaxed_narrow_u16x8(low, high).into()
+    splot_core::in_scope!(simd, {
+        let tap = |t: usize| {
+            splot_core::in_scope!(simd, {
+                let (low, high) = simd.widen_u8x16(u8x16::from_slice(simd, &lanes.taps[t][..16]));
+                simd.combine_u16x8(low, high) * u16x16::from_slice(simd, &lanes.weights[t][..16])
+            })
+        };
+        let sum = tap(0) + tap(1) + tap(2) + tap(3) + (LINE_BIAS * 128 + 64);
+        let values = simd
+            .saturating_sub_u16x16(sum >> 7, u16x16::splat(simd, LINE_BIAS))
+            .min(255);
+        let (low, high) = simd.split_u16x16(values);
+        simd.relaxed_narrow_u16x8(low, high).into()
+    })
 }
 
 #[cfg(target_arch = "x86_64")]

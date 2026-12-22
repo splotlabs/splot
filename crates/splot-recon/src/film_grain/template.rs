@@ -206,27 +206,30 @@ impl<'a> ArPlane<'a> {
         (row, column): (usize, usize),
         luma: Option<(i32x8<S>, i32x8<S>)>,
     ) -> (i32x8<S>, i32x8<S>) {
-        let lag = filter.lag;
-        let mut even = i32x8::splat(simd, 0);
-        let mut odd = even;
-        for (above, pairs) in self.above[..lag].iter().enumerate() {
-            let line = (row - lag + above) * width + column - lag;
-            for (pair, weights) in pairs[..=lag].iter().enumerate() {
-                let weights = i16x16::load_array_ref(simd, weights);
-                let at = line + 2 * pair;
-                even += simd.pairwise_dot_product_i16x16(load(simd, self.grain, at), weights);
-                odd += simd.pairwise_dot_product_i16x16(load(simd, self.grain, at + 1), weights);
+        splot_core::in_scope!(simd, {
+            let lag = filter.lag;
+            let mut even = i32x8::splat(simd, 0);
+            let mut odd = even;
+            for (above, pairs) in self.above[..lag].iter().enumerate() {
+                let line = (row - lag + above) * width + column - lag;
+                for (pair, weights) in pairs[..=lag].iter().enumerate() {
+                    let weights = i16x16::load_array_ref(simd, weights);
+                    let at = line + 2 * pair;
+                    even += simd.pairwise_dot_product_i16x16(load(simd, self.grain, at), weights);
+                    odd +=
+                        simd.pairwise_dot_product_i16x16(load(simd, self.grain, at + 1), weights);
+                }
             }
-        }
-        let (low, high) = simd.widen_i16x16(load(simd, self.grain, row * width + column));
-        let rounding = 1 << (filter.shift - 1);
-        let mut low = (low << filter.shift) + simd.zip_low_i32x8(even, odd) + rounding;
-        let mut high = (high << filter.shift) + simd.zip_high_i32x8(even, odd) + rounding;
-        if let Some(luma) = luma {
-            low += luma.0 * self.luma;
-            high += luma.1 * self.luma;
-        }
-        (low, high)
+            let (low, high) = simd.widen_i16x16(load(simd, self.grain, row * width + column));
+            let rounding = 1 << (filter.shift - 1);
+            let mut low = (low << filter.shift) + simd.zip_low_i32x8(even, odd) + rounding;
+            let mut high = (high << filter.shift) + simd.zip_high_i32x8(even, odd) + rounding;
+            if let Some(luma) = luma {
+                low += luma.0 * self.luma;
+                high += luma.1 * self.luma;
+            }
+            (low, high)
+        })
     }
 }
 
@@ -266,67 +269,70 @@ impl ArFilter {
         width: usize,
         luma: Option<&LumaTap<'_>>,
     ) {
-        let columns = width - 2 * LUMA_GRAIN_BASE;
-        let steps = (0..columns - STEP).step_by(STEP).chain([columns - STEP]);
-        let lanes = |pair: [i32; 2]| i32x4::load_array(simd, [pair[0], pair[1], 0, 0]);
-        let weights = {
-            let other = second.as_ref().unwrap_or(first);
-            [0, 1, 2].map(|tap| lanes([first.left[tap], other.left[tap]]))
-        };
-        let (min, max) = self.range;
-        let mut predicted = [[0; 2]; MAX_COLUMNS];
-        let mut filtered = [[0; 2]; MAX_COLUMNS];
-        for row in LUMA_GRAIN_BASE..first.grain.len() / width {
-            let line = row * width;
-            let other = second.as_ref().unwrap_or(first);
-            for step in steps.clone() {
-                let at = (row, LUMA_GRAIN_BASE + step);
-                let luma = luma.map(|tap| tap.average(simd, at));
-                let a = first.predict(simd, self, width, at, luma);
-                let b = second
-                    .as_ref()
-                    .map_or(a, |second| second.predict(simd, self, width, at, luma));
-                let (slots, _) =
-                    predicted.as_flattened_mut()[2 * step..][..2 * STEP].as_chunks_mut::<8>();
-                simd.zip_low_i32x8(a.0, b.0).store_array(&mut slots[0]);
-                simd.zip_high_i32x8(a.0, b.0).store_array(&mut slots[1]);
-                simd.zip_low_i32x8(a.1, b.1).store_array(&mut slots[2]);
-                simd.zip_high_i32x8(a.1, b.1).store_array(&mut slots[3]);
-            }
+        splot_core::in_scope!(simd, {
+            let columns = width - 2 * LUMA_GRAIN_BASE;
+            let steps = (0..columns - STEP).step_by(STEP).chain([columns - STEP]);
+            let lanes = |pair: [i32; 2]| i32x4::load_array(simd, [pair[0], pair[1], 0, 0]);
+            let weights = {
+                let other = second.as_ref().unwrap_or(first);
+                [0, 1, 2].map(|tap| lanes([first.left[tap], other.left[tap]]))
+            };
+            let (min, max) = self.range;
+            let mut predicted = [[0; 2]; MAX_COLUMNS];
+            let mut filtered = [[0; 2]; MAX_COLUMNS];
+            for row in LUMA_GRAIN_BASE..first.grain.len() / width {
+                let line = row * width;
+                let other = second.as_ref().unwrap_or(first);
+                for step in steps.clone() {
+                    let at = (row, LUMA_GRAIN_BASE + step);
+                    let luma = luma.map(|tap| tap.average(simd, at));
+                    let a = first.predict(simd, self, width, at, luma);
+                    let b = second
+                        .as_ref()
+                        .map_or(a, |second| second.predict(simd, self, width, at, luma));
+                    let (slots, _) =
+                        predicted.as_flattened_mut()[2 * step..][..2 * STEP].as_chunks_mut::<8>();
+                    simd.zip_low_i32x8(a.0, b.0).store_array(&mut slots[0]);
+                    simd.zip_high_i32x8(a.0, b.0).store_array(&mut slots[1]);
+                    simd.zip_low_i32x8(a.1, b.1).store_array(&mut slots[2]);
+                    simd.zip_high_i32x8(a.1, b.1).store_array(&mut slots[3]);
+                }
 
-            let mut left = [2, 1, 0].map(|column| {
-                let at = line + column;
-                lanes([first.grain[at].into(), other.grain[at].into()])
-            });
-            for (predicted, filtered) in predicted[..columns].iter().zip(&mut filtered) {
-                let sum = lanes(*predicted)
-                    + left[2] * weights[2]
-                    + left[1] * weights[1]
-                    + left[0] * weights[0];
-                let sample = (sum >> self.shift).max(min).min(max);
-                let pair = sample.as_array();
-                *filtered = [pair[0], pair[1]];
-                left = [sample, left[0], left[1]];
-            }
+                let mut left = [2, 1, 0].map(|column| {
+                    let at = line + column;
+                    lanes([first.grain[at].into(), other.grain[at].into()])
+                });
+                for (predicted, filtered) in predicted[..columns].iter().zip(&mut filtered) {
+                    let sum = lanes(*predicted)
+                        + left[2] * weights[2]
+                        + left[1] * weights[1]
+                        + left[0] * weights[0];
+                    let sample = (sum >> self.shift).max(min).min(max);
+                    let pair = sample.as_array();
+                    *filtered = [pair[0], pair[1]];
+                    left = [sample, left[0], left[1]];
+                }
 
-            for step in steps.clone() {
-                let (lanes, _) = filtered.as_flattened()[2 * step..][..2 * STEP].as_chunks::<8>();
-                let pairs = |half: usize| {
-                    simd.narrow_i32x8(
-                        i32x8::load_array_ref(simd, &lanes[half]),
-                        i32x8::load_array_ref(simd, &lanes[half + 1]),
-                    )
-                };
-                let (low, high) = (pairs(0), pairs(2));
-                let at = line + LUMA_GRAIN_BASE + step;
-                simd.unzip_low_i16x16(low, high)
-                    .store_slice(&mut first.grain[at..at + STEP]);
-                if let Some(second) = &mut second {
-                    simd.unzip_high_i16x16(low, high)
-                        .store_slice(&mut second.grain[at..at + STEP]);
+                for step in steps.clone() {
+                    let (lanes, _) =
+                        filtered.as_flattened()[2 * step..][..2 * STEP].as_chunks::<8>();
+                    let pairs = |half: usize| {
+                        simd.narrow_i32x8(
+                            i32x8::load_array_ref(simd, &lanes[half]),
+                            i32x8::load_array_ref(simd, &lanes[half + 1]),
+                        )
+                    };
+                    let (low, high) = (pairs(0), pairs(2));
+                    let at = line + LUMA_GRAIN_BASE + step;
+                    simd.unzip_low_i16x16(low, high)
+                        .store_slice(&mut first.grain[at..at + STEP]);
+                    if let Some(second) = &mut second {
+                        simd.unzip_high_i16x16(low, high)
+                            .store_slice(&mut second.grain[at..at + STEP]);
+                    }
                 }
             }
-        }
+        });
     }
 }
 
