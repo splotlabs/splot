@@ -109,7 +109,7 @@ pub use candidates::{CandidateStack, MvStack};
 pub(crate) use candidates::{CompoundMvCandidate, CompoundMvStack};
 use candidates::{SpatialScan, find_candidates};
 use derived::{derived_pairs, derived_singles};
-use neighbour_grid::{ABSENT_NEIGHBOUR_FLAGS, NeighbourCell, NeighbourFlags};
+use neighbour_grid::{ABSENT_NEIGHBOUR_FLAGS, NeighbourFlags};
 pub use neighbour_grid::{
     BlockPrecisionRecord, GridPlanes, LeafRecord, NON_INTER_FLAG_SYNTAX, NeighbourFlagSyntax,
     NeighbourGridMode, NeighbourMotionValues, NeighbourMvGrid, ZERO_NEIGHBOUR_MOTION_VALUES,
@@ -563,28 +563,24 @@ pub(crate) fn extend_warp_neighbour_params(
     delta_col: i32,
     global_warp_params: [i32; 6],
 ) -> Option<[i32; 6]> {
-    let cell = grid.get(
+    let leaf = grid.probe(
         block.mi_row as i32 + delta_row,
         block.mi_col as i32 + delta_col,
     )?;
-    let list = if cell.flags.ref_frame0() == block.ref_frame0 {
+    let list = if leaf.flags.ref_frame0() == block.ref_frame0 {
         0
-    } else if cell.flags.ref_frame1() == Some(block.ref_frame0) {
+    } else if leaf.flags.ref_frame1() == Some(block.ref_frame0) {
         1
     } else {
         return None;
     };
-    if cell.flags.is_warp() {
-        return cell.motion.warp_params();
+    if leaf.flags.is_warp() {
+        return grid.splat(leaf, 0);
     }
-    if cell.motion.is_global_mv(list) {
+    if leaf.is_global_mv(list) {
         return Some(global_warp_params);
     }
-    let mv = if list == 0 {
-        cell.motion.mv
-    } else {
-        cell.motion.mv1
-    };
+    let mv = if list == 0 { leaf.mv } else { leaf.mv1 };
     let mut params = splot_recon::IDENTITY_WARP_PARAMS;
     params[0] = mv.col.checked_shl(WARPEDMODEL_PREC_BITS - 3)?;
     params[1] = mv.row.checked_shl(WARPEDMODEL_PREC_BITS - 3)?;
@@ -602,73 +598,61 @@ pub(crate) fn find_warp_samples(
     let (mi_row, mi_col) = (block.mi_row as i32, block.mi_col as i32);
     let (w4, h4) = (block.bw4 as i32, block.bh4 as i32);
     let (mi_rows, mi_cols) = (block.mi_rows as i32, block.mi_cols as i32);
-    let add_sample = |samples: &mut FixedStack<[i32; 4], LEAST_SQUARES_SAMPLES_MAX>, dr, dc| {
-        let Some(cell) = (samples.len() < LEAST_SQUARES_SAMPLES_MAX)
-            .then(|| grid.get(mi_row + dr, mi_col + dc))
-            .flatten()
-        else {
-            return;
-        };
+    let mut add_sample = |leaf: &LeafRecord| {
+        let flags = leaf.flags;
         let lists = [
-            (cell.flags.ref_frame0() == target_ref && cell.flags.is_inter())
-                .then_some(cell.motion.mv),
-            (cell.flags.ref_frame1() == Some(target_ref)).then_some(cell.motion.mv1),
+            (flags.ref_frame0() == target_ref && flags.is_inter()).then_some(leaf.mv),
+            (flags.ref_frame1() == Some(target_ref)).then_some(leaf.mv1),
         ];
+        let my = i32::from(leaf.base_r) * 4 + i32::from(leaf.bh4()) * 2 - 1;
+        let mx = i32::from(leaf.base_c) * 4 + i32::from(leaf.bw4()) * 2 - 1;
         for mv in lists.into_iter().flatten() {
-            let my = (cell.motion.base_r * 4 + u32::from(cell.motion.bh4) * 2) as i32 - 1;
-            let mx = (cell.motion.base_c * 4 + u32::from(cell.motion.bw4) * 2) as i32 - 1;
-            if !samples.try_push([my * 8, mx * 8, my * 8 + mv.row, mx * 8 + mv.col]) {
-                return;
-            }
+            samples.try_push([my * 8, mx * 8, my * 8 + mv.row, mx * 8 + mv.col]);
         }
     };
-    let above_stored = |dc: i32| -> bool {
+    let above = |dc: i32| grid.probe(mi_row - 1, mi_col + dc);
+    let above_stored = |dc: i32, leaf: &LeafRecord| {
         let col = mi_col + dc;
-        if mi_row < 1 || col < 0 || col >= mi_cols {
-            return false;
-        }
-        if (mi_row & (block.sb_h4 as i32 - 1)) != 0 || col % 2 == 0 {
-            return true;
-        }
-        grid.get(mi_row - 1, col).is_none_or(|c| c.motion.bw4 != 1) && col + 1 < mi_cols
+        (mi_row & (block.sb_h4 as i32 - 1)) != 0
+            || col % 2 == 0
+            || (leaf.bw4() != 1 && col + 1 < mi_cols)
     };
-    let (mut do_tl, mut do_tr) = (true, true);
+    let (mut do_tl, mut do_tr) = (true, false);
     if mi_row > 0 {
-        let mut i = grid
-            .get(mi_row - 1, mi_col)
-            .map_or(0, |c| c.motion.base_c as i32 - mi_col);
+        let mut leaf = above(0);
+        let mut i = leaf.map_or(0, |leaf| i32::from(leaf.base_c) - mi_col);
         do_tl &= i >= 0;
-        let limit = w4.min(mi_cols - mi_col);
-        while i < limit {
-            let step = grid
-                .get(mi_row - 1, mi_col + i)
-                .map_or(1, |c| (c.motion.bw4 as i32).max(1));
-            if above_stored(i) {
-                add_sample(&mut samples, -1, i);
+        loop {
+            if let Some(leaf) = leaf.filter(|leaf| above_stored(i, leaf)) {
+                add_sample(leaf);
             }
-            i += step;
+            i += leaf.map_or(1, |leaf| i32::from(leaf.bw4()).max(1));
+            if i >= w4.min(mi_cols - mi_col) {
+                break;
+            }
+            leaf = above(i);
         }
-        do_tr = i == w4 && i < mi_cols - mi_col;
+        do_tr = i == w4 && w4 <= 16 && w4 < mi_cols - mi_col;
     }
     if mi_col > 0 {
-        let mut i = grid
-            .get(mi_row, mi_col - 1)
-            .map_or(0, |c| c.motion.base_r as i32 - mi_row);
+        let mut leaf = grid.probe(mi_row, mi_col - 1);
+        let mut i = leaf.map_or(0, |leaf| i32::from(leaf.base_r) - mi_row);
         do_tl &= i >= 0;
-        let limit = h4.min(mi_rows - mi_row);
-        while i < limit {
-            let step = grid
-                .get(mi_row + i, mi_col - 1)
-                .map_or(1, |c| (c.motion.bh4 as i32).max(1));
-            add_sample(&mut samples, i, -1);
-            i += step;
+        loop {
+            if let Some(leaf) = leaf {
+                add_sample(leaf);
+            }
+            i += leaf.map_or(1, |leaf| i32::from(leaf.bh4()).max(1));
+            if i >= h4.min(mi_rows - mi_row) {
+                break;
+            }
+            leaf = grid.probe(mi_row + i, mi_col - 1);
         }
     }
-    if do_tl && above_stored(-1) {
-        add_sample(&mut samples, -1, -1);
-    }
-    if do_tr && w4 <= 16 && above_stored(w4) {
-        add_sample(&mut samples, -1, w4);
+    for (dc, enabled) in [(-1, do_tl), (w4, do_tr)] {
+        if enabled && let Some(leaf) = above(dc).filter(|leaf| above_stored(dc, leaf)) {
+            add_sample(leaf);
+        }
     }
     samples
 }
@@ -765,13 +749,13 @@ impl RefMvBank {
             self.sizes.fill(0);
         }
         if seed_from_above {
-            seed_walk_from_row_above(grid, sb.0 * sb_size4, sb.1 * sb_size4, sb_size4, |cell| {
+            seed_walk_from_row_above(grid, sb.0 * sb_size4, sb.1 * sb_size4, sb_size4, |leaf| {
                 self.update(
-                    cell.flags.ref_frame0(),
-                    cell.flags.ref_frame1(),
-                    cell.motion.mv,
-                    cell.flags.ref_frame1().map(|_| cell.motion.mv1),
-                    cell.motion.cwp_weight,
+                    leaf.flags.ref_frame0(),
+                    leaf.flags.ref_frame1(),
+                    leaf.mv,
+                    leaf.flags.ref_frame1().map(|_| leaf.mv1),
+                    leaf.cwp_weight(),
                 );
             });
         }
@@ -899,7 +883,7 @@ fn seed_walk_from_row_above(
     sb_row: usize,
     sb_col: usize,
     sb_size4: usize,
-    mut visit: impl FnMut(&NeighbourCell),
+    mut visit: impl FnMut(&LeafRecord),
 ) {
     if sb_row == 0 {
         return;
@@ -913,12 +897,12 @@ fn seed_walk_from_row_above(
     {
         let cand_col2 = (cand_col >> 1) << 1;
         let mut step = 1i32;
-        if let Some(cell) = grid.get(cand_row, cand_col2) {
-            if cell.flags.is_inter() {
+        if let Some(leaf) = grid.probe(cand_row, cand_col2) {
+            if leaf.flags.is_inter() {
                 row_hits += 1;
-                visit(&cell);
+                visit(leaf);
             }
-            step = (cell.motion.bw4 as i32).max(1);
+            step = i32::from(leaf.bw4()).max(1);
         }
         cand_col += step;
     }
