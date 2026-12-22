@@ -41,6 +41,33 @@ class Records(unittest.TestCase):
         self.assertEqual(sample["argv"], (self.path / "encode.log").read_text().splitlines())
         self.assertNotIn(str(media), samples.getvalue())
 
+    def test_interrupt_preserves_the_failed_sample_and_propagates(self):
+        args = Namespace(case="observer", input="call", media=self.path.parent, threads=1, crf=30,
+                         repeat=0, profile=False)
+        binaries = dict.fromkeys(("before", "after", "probe"), self.path.parent / "tool")
+        for pair in (0, 1, -1):
+            work = self.path / str(pair)
+            work.mkdir(parents=True)
+            samples = io.StringIO()
+            variant = baseline.commands(args.case)[0]
+            with (self.subTest(pair=pair), patch.object(baseline, "snapshot", return_value={}),
+                  patch.object(baseline, "schedule", return_value=[(pair, variant)]),
+                  patch.object(baseline, "profile" if pair < 0 else "measure", side_effect=KeyboardInterrupt),
+                  self.assertRaises(KeyboardInterrupt)):
+                baseline.batch(args, baseline.corpus.catalog(), binaries, {}, work, samples, io.StringIO())
+            sample = json.loads(samples.getvalue())
+            self.assertEqual((sample["status"], sample["failure"]), ("failed", "KeyboardInterrupt"))
+
+    def test_measure_samples_activity_and_excludes_the_child(self):
+        tools = "123 95.0 /bin/splot\n124 90.0 /bin/rustc\n125 2.0 /bin/splot"
+        with patch.object(baseline, "command", return_value=tools):
+            self.assertEqual(baseline.competing_jobs(123), 1)
+            self.assertEqual(baseline.competing_jobs(), 2)
+        with patch.object(baseline, "competing_jobs", return_value=1):
+            cost = baseline.measure(["sleep", "0.1"], {}, self.path, monitor=True)
+        self.assertEqual(cost["activity"][0]["concurrent"], 1)
+        self.assertLess(cost["activity"][0]["offset_ns"], cost["process_ns"])
+
     def test_payload_excludes_headers_and_rejects_truncation_or_an_extra_packet(self):
         data = b"DKIF\x00\x00\x20\x00AV02" + bytes(20) + struct.pack("<IQ", 3, 0) + b"abc"
         self.path.write_bytes(data)
@@ -153,7 +180,7 @@ class Protocol(unittest.TestCase):
         self.assertEqual(baseline.conditions([linux, hot]), ["thermal"])
 
     def test_control_noise_and_drift_do_not_rely_on_the_candidate(self):
-        def summary(anchors):
+        def summary(anchors, activity=None):
             snapshots = [dict(concurrent=0, thermal="Note: No thermal warning level has been recorded",
                               power_mode=2, power_source="AC Power")] * 2
             records = []
@@ -161,10 +188,14 @@ class Protocol(unittest.TestCase):
                 for key, t in [("a", left), ("b", right), ("legacy", 100), ("observe", 102)]:
                     records.append(dict(variant=key, pair=p, status="timed", process_ns=t,
                                         wall_ns=t, snapshots=snapshots))
+            if activity:
+                records[3][activity] = [dict(offset_ns=42, concurrent=1)]
             return baseline.comparison(records)
 
         equal = summary([(100, 100)] * 4)
         self.assertEqual(equal["flags"], [])
+        for field in ("activity", "decode_activity"):
+            self.assertEqual(summary([(100, 100)] * 4, field)["flags"], ["concurrent"])
         self.assertAlmostEqual(equal["observer_wall_delta_pct"]["median"], 2)
         self.assertEqual(summary([(100, 102)] * 4)["flags"], [])
         self.assertEqual(summary([(100, 110)] * 4)["flags"], ["A/A"])

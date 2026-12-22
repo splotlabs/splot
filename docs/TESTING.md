@@ -89,9 +89,9 @@ For ten threads use one CPU per P-core and the four lowest numbered available E-
 Record topology and affinity. Never pool hosts or thread counts.
 
 Use AC power and a fixed power mode. Exclude competing builds and encodes.
+The runner samples activity at run boundaries and every second during encoding and decoding. It can miss short jobs.
 For each input, CRF and thread count, warm each binary and policy with one complete run.
-Run four paired rounds. Reverse the order of the variants on alternate rounds.
-Include two executions of the identical anchor per round for A/A noise.
+Run four paired rounds. Reverse the order each round. Run the same anchor twice per round to measure A/A noise.
 Keep all samples. Report paired medians, both orders, median absolute A/A change and the 95% interval.
 Flag thermal throttling, competing work, or median absolute A/A time above 2%.
 Flag a shift above 2% between the first and last halves of anchor times.
@@ -172,8 +172,8 @@ On Linux, report peak live bytes separately. RSS does not measure live allocatio
 The two anchors use the same unmodified release. Process time includes startup, report output and process exit.
 The probe also times encoder creation through drain. Its legacy mode supplies stock-policy latencies and retry counts.
 The runner links the binaries and input in a temporary directory. It uses the recorded relative arguments there.
-It checks packets, plans and search counts by preset. It compares each distinct reconstruction with AVM.
-A separate encode carries reconstruction hashes for fatal verification. Its metadata does not affect the timed bitrate.
+It checks packets and plans for each preset. Only the P6 observe runs check repeated search counts.
+The runner compares each reconstruction with AVM. It adds hashes in a separate encode for fatal verification.
 Inspect `summary.json` and the raw records. Repeat an unstable batch once with `--repeat 1` in a new directory. Keep both sets.
 
 ### Results template

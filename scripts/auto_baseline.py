@@ -4,6 +4,7 @@
 """Run one native Auto training comparison (ENC-PERF-HARNESS)."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -18,6 +19,7 @@ import statistics
 import struct
 import subprocess
 import tempfile
+from threading import Event
 import time
 import tomllib
 
@@ -96,23 +98,43 @@ def schedule(case):
             yield pair, variant
 
 
-def measure(args, host, log, mode=None, cwd=None):
+def watch_jobs(pid, start, stop):
+    readings = []
+    while not stop.is_set():
+        offset = time.monotonic_ns() - start
+        readings.append(dict(offset_ns=offset, concurrent=competing_jobs(pid)))
+        stop.wait(1)
+    return readings
+
+
+def measure(args, host, log, mode=None, cwd=None, monitor=False):
     env = dict(os.environ, SPLOT_SIMD="auto", LC_ALL="C")
     env.pop("SPLOT_SEARCH_REPORT", None)
     if mode:
         env["SPLOT_SEARCH_REPORT"] = mode
     if "affinity" in host:
         args = ["taskset", "--cpu-list", ",".join(map(str, host["affinity"])), *args]
-    with log.open("wb") as stream:
+    with log.open("wb") as stream, ThreadPoolExecutor(max_workers=1) as pool:
+        stop = Event()
         start = time.monotonic_ns()
         with subprocess.Popen(args, cwd=cwd, env=env, stdout=subprocess.DEVNULL, stderr=stream) as child:
-            _, status, usage = os.wait4(child.pid, 0)
-            elapsed = time.monotonic_ns() - start
-            child.returncode = os.waitstatus_to_exitcode(status)
+            try:
+                readings = pool.submit(watch_jobs, child.pid, start, stop) if monitor else None
+                _, status, usage = os.wait4(child.pid, 0)
+                elapsed = time.monotonic_ns() - start
+                child.returncode = os.waitstatus_to_exitcode(status)
+            except BaseException:
+                child.kill()
+                raise
+            finally:
+                stop.set()
     if child.returncode:
         raise RuntimeError(f"{Path(args[0]).name} failed. Read {log}.")
     rss = usage.ru_maxrss * (1 if host.get("system") == "Darwin" else 1024)
-    return dict(process_ns=elapsed, peak_rss_bytes=rss, cpu_ns=round((usage.ru_utime + usage.ru_stime) * 1e9))
+    cost = dict(process_ns=elapsed, peak_rss_bytes=rss, cpu_ns=round((usage.ru_utime + usage.ru_stime) * 1e9))
+    if readings is not None:
+        cost["activity"] = readings.result()
+    return cost
 
 
 def ivf(path, frames):
@@ -252,12 +274,14 @@ def scores(clip, metrics):
     return result
 
 
-def competing_jobs():
+def competing_jobs(ignore_pid=None):
     jobs = {"avmenc", "avmdec", "rustc", "rustdoc", "clippy-driver", "cargo", "splot", "studio_engine",
             "clang", "ffmpeg", "vmaf", "xcodebuild"}
     count = 0
-    for line in command("ps", "-A", "-o", "pcpu=,comm=").splitlines():
-        cpu, path = line.split(None, 1)
+    for line in command("ps", "-A", "-o", "pid=,pcpu=,comm=").splitlines():
+        pid, cpu, path = line.split(None, 2)
+        if int(pid) == ignore_pid:
+            continue
         name = Path(path).name
         if (name in jobs or name.startswith(("splot-", "splot_"))) and float(cpu.replace(",", ".")) >= 10:
             count += 1
@@ -268,9 +292,9 @@ def snapshot(host):
     return dict(context(host), concurrent=competing_jobs())
 
 
-def conditions(snapshots):
+def conditions(snapshots, activity=()):
     problems = []
-    if any(s["concurrent"] for s in snapshots):
+    if any(s["concurrent"] for s in snapshots) or any(s["concurrent"] for s in activity):
         problems.append("concurrent")
     if "thermal" in snapshots[0]:
         if any(s["power_source"] != "AC Power" or s["power_mode"] is None
@@ -339,7 +363,8 @@ def comparison(rows):
     noise = med(abs(y - x) * 100 / x for x, y in anchor)
     first = med(anchor[0] + anchor[1])
     drift = (med(anchor[2] + anchor[3]) - first) * 100 / first
-    flags = conditions([rows[0]["snapshots"][0]] + [r["snapshots"][-1] for r in rows])
+    activity = (a for r in rows for field in ("activity", "decode_activity") for a in r.get(field, ()))
+    flags = conditions([rows[0]["snapshots"][0]] + [r["snapshots"][-1] for r in rows], activity)
     if noise > 2:
         flags.append("A/A")
     if abs(drift) > 2:
@@ -436,7 +461,7 @@ def batch(args, manifest, binaries, host, work, samples, frames):
             if pair < 0:
                 record.update(profile(argv, mode, work))
             else:
-                record.update(measure(argv, host, log, mode, cwd=work))
+                record.update(measure(argv, host, log, mode, cwd=work, monitor=True))
                 record["process_fps"] = count * 1e9 / record["process_ns"]
                 if mode:
                     timing, rows = events(log, count)
@@ -464,12 +489,13 @@ def batch(args, manifest, binaries, host, work, samples, frames):
             if pair >= 0:
                 decode = [binaries["before"], "decode", stream, "--output-format", "raw",
                           "--threads", str(args.threads), "-o", "-"]
-                record["decode_ns"] = measure(decode, host, work / "decode.log")["process_ns"]
+                cost = measure(decode, host, work / "decode.log", monitor=True)
+                record.update(decode_ns=cost["process_ns"], decode_activity=cost["activity"])
                 end_context = snapshot(host)
                 record["snapshots"] = [start_context, end_context]
                 start_context = end_context
             stream.unlink()
-        except Exception as error:
+        except BaseException as error:
             record.update(status="failed", failure=type(error).__name__)
             raise
         finally:
@@ -528,7 +554,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=root) as work, raw.open("w") as samples, (root / "frames.jsonl").open("w") as frames:
         try:
             records = batch(args, manifest, binaries, host, Path(work), samples, frames)
-        except Exception:
+        except BaseException:
             for log in Path(work).glob("*.log"):
                 shutil.copyfile(log, root / log.name)
             raise
