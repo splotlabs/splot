@@ -152,16 +152,24 @@ impl<T: Copy + Default> Plane<T> {
     pub(crate) fn row(&self, y: usize) -> &[T] {
         &self.samples[(y + self.pad) * self.stride + self.pad..][..self.width]
     }
+
+    pub(crate) fn halved(&self, pad: usize, reduce: impl Fn(&[T], &[T], &mut [T])) -> Self {
+        Self::build(
+            self.width.div_ceil(2),
+            self.height.div_ceil(2),
+            pad,
+            |y, out| {
+                reduce(
+                    self.row(2 * y),
+                    self.row((2 * y + 1).min(self.height - 1)),
+                    out,
+                );
+            },
+        )
+    }
 }
 
 impl Plane {
-    /// The plane of 2x2 means of `self`.
-    fn halved(&self) -> Self {
-        Self::build(self.width / 2, self.height / 2, self.pad / 2, |y, out| {
-            kernels().downscale_row(self.row(2 * y), self.row(2 * y + 1), out);
-        })
-    }
-
     /// The sample at `(x, y)`, clamped to the padded plane.
     pub(crate) fn sample(&self, x: i32, y: i32) -> u8 {
         let clamp =
@@ -240,11 +248,7 @@ pub(crate) struct Pyramid {
 impl Pyramid {
     /// The levels below `full`.
     pub(crate) fn new(full: &Plane) -> Self {
-        let half = full.halved();
-        let quarter = half.halved();
-        Self {
-            levels: [half, quarter],
-        }
+        Self::from_half(full.halved(PAD / 2, |a, b, out| kernels().downscale_row(a, b, out)))
     }
 
     /// Builds half and quarter levels directly from `frame`'s luma without
@@ -261,7 +265,11 @@ impl Pyramid {
             let r1 = &luma[(2 * y + 1).min(height - 1) * width..][..width];
             half_luma_row(r0, r1, shift, out);
         });
-        let quarter = half.halved();
+        Self::from_half(half)
+    }
+
+    fn from_half(half: Plane) -> Self {
+        let quarter = half.halved(PAD / 4, |a, b, out| kernels().downscale_row(a, b, out));
         Self {
             levels: [half, quarter],
         }

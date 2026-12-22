@@ -27,7 +27,7 @@ use crate::kernels::bilinear::{fast_bilinear_predict, fast_bilinear_sad, rounded
 
 use crate::hme::{FrameMotion, Plane};
 use crate::intra_frame::PaddedSource;
-use crate::kernels::motion::{Motion, rounded_half_row};
+use crate::kernels::motion::{Motion, rounded_half_row, sad8x8};
 use crate::kernels::{BlockDims, kernels};
 use crate::preset::{PresetContext, PresetParams};
 use crate::rd::{Bits, Lambda, log2_q8};
@@ -74,8 +74,8 @@ struct Pyramid {
 impl Pyramid {
     fn build(full: Arc<Plane<u16>>, build_coarse: bool) -> Self {
         let coarse = build_coarse.then(|| {
-            let half = half_level(&full, (EDGE >> 1) + 4);
-            let quarter = half_level(&half, (EDGE >> 2) + 4);
+            let half = full.halved((EDGE >> 1) + 4, rounded_half_row);
+            let quarter = half.halved((EDGE >> 2) + 4, rounded_half_row);
             [half, quarter]
         });
         Self {
@@ -109,19 +109,6 @@ impl Pyramid {
 /// pyramids.
 const fn builds_pyramid(fast_me: u8, range: i32) -> bool {
     fast_me == 0 || (fast_me == 1 && range > 16)
-}
-
-fn half_level(source: &Plane<u16>, pad: usize) -> Plane<u16> {
-    Plane::build(
-        source.width.div_ceil(2),
-        source.height.div_ceil(2),
-        pad,
-        |y, out| {
-            let top = source.row(2 * y);
-            let bottom = source.row((2 * y + 1).min(source.height - 1));
-            rounded_half_row(top, bottom, out);
-        },
-    )
 }
 
 /// The motion search state of one frame.
@@ -170,6 +157,21 @@ fn with_predictions<T>(f: impl FnOnce(&mut [Vec<u16>; 3]) -> T) -> T {
         Ok(mut buffers) => f(&mut buffers),
         Err(_) => f(&mut Default::default()),
     })
+}
+
+#[inline]
+fn fullpel_sad(
+    src: &[u16],
+    src_stride: usize,
+    pred: &[u16],
+    pred_stride: usize,
+    dims: BlockDims,
+) -> u32 {
+    if dims == BlockDims::SQUARE_8 {
+        sad8x8((src, src_stride), (pred, pred_stride), [0])[0]
+    } else {
+        kernels().sad(src, src_stride, pred, pred_stride, dims)
+    }
 }
 
 impl MotionSearch {
@@ -332,7 +334,7 @@ impl MotionSearch {
         let (sx, sy) = (left as i32, top as i32);
         let src = self.source.full.block(sx, sy, width, height)?;
         let pred = reference.block(sx, sy, width, height)?;
-        Some(u64::from(kernels().sad(
+        Some(u64::from(fullpel_sad(
             src,
             self.source.full.stride,
             pred,
@@ -444,7 +446,7 @@ impl MotionSearch {
             let mut best: Option<u32> = None;
             for &(dx, dy) in &positions[..len] {
                 if let Some(pred) = candidate.block(sx + dx, sy + dy, dims.width(), dims.height()) {
-                    let sad = kernels().sad(src, source.stride, pred, candidate.stride, dims);
+                    let sad = fullpel_sad(src, source.stride, pred, candidate.stride, dims);
                     best = Some(best.map_or(sad, |current| current.min(sad)));
                 }
             }
@@ -518,7 +520,7 @@ impl MotionSearch {
                     let eval_c = |(dx, dy): (i32, i32)| -> Option<u64> {
                         let s = src_l.block(sx, sy, dims.width(), dims.height())?;
                         let p = ref_l.block(sx + dx, sy + dy, dims.width(), dims.height())?;
-                        let sad = kernels().sad(s, src_l.stride, p, ref_l.stride, dims);
+                        let sad = fullpel_sad(s, src_l.stride, p, ref_l.stride, dims);
                         let mv = MotionVector {
                             row: (dy * FULL) << coarse,
                             col: (dx * FULL) << coarse,
@@ -588,7 +590,7 @@ impl MotionSearch {
             let (sx, sy) = ((left >> level) as i32, (top >> level) as i32);
             let source = self.source.level(level)?;
             let candidate = reference.level(level)?;
-            let sad = kernels().sad(
+            let sad = fullpel_sad(
                 source.block(sx, sy, dims.width(), dims.height())?,
                 source.stride,
                 candidate.block(sx + dx, sy + dy, dims.width(), dims.height())?,
@@ -639,7 +641,21 @@ impl MotionSearch {
                 return;
             };
             let row_sads = &mut sads[..(last - first + 1) as usize];
-            kernels().sad_row(src, source.stride, pred, candidate.stride, dims, row_sads);
+            if dims == BlockDims::SQUARE_8 {
+                let source = (src, source.stride);
+                let (groups, tail) = row_sads.as_chunks_mut::<3>();
+                for (i, group) in groups.iter_mut().enumerate() {
+                    *group = sad8x8(source, (&pred[3 * i..], candidate.stride), [0, 1, 2]);
+                }
+                let rest = (&pred[3 * groups.len()..], candidate.stride);
+                if let [a, b] = tail {
+                    [*a, *b] = sad8x8(source, rest, [0, 1]);
+                } else if let [a] = tail {
+                    [*a] = sad8x8(source, rest, [0]);
+                }
+            } else {
+                kernels().sad_row(src, source.stride, pred, candidate.stride, dims, row_sads);
+            }
             for (x, &sad) in (first..).zip(row_sads.iter()) {
                 let mv = MotionVector {
                     row: (y * FULL) << level,
@@ -774,14 +790,18 @@ impl MotionSearch {
             self.source.full.stride << decimate,
             reference.stride << decimate,
         );
-        let score_sad = |(dx, dy): (i32, i32)| -> Option<(u64, u32)> {
-            let pred_block = reference.block(sx + dx, sy + dy, width, height)?;
-            let sad = k.sad(src, src_stride, pred_block, ref_stride, dims);
+        let source = (src, src_stride);
+        let cost = |(dx, dy): (i32, i32), sad: u32| {
             let mv = MotionVector {
                 row: dy * FULL,
                 col: dx * FULL,
             };
-            Some(((u64::from(sad) << decimate) + self.rate(mv, pred), sad))
+            (u64::from(sad) << decimate) + self.rate(mv, pred)
+        };
+        let score_sad = |(dx, dy): (i32, i32)| -> Option<(u64, u32)> {
+            let p = reference.block(sx + dx, sy + dy, width, height)?;
+            let sad = fullpel_sad(src, src_stride, p, ref_stride, dims);
+            Some((cost((dx, dy), sad), sad))
         };
         let score = |pos: (i32, i32)| -> Option<u64> { score_sad(pos).map(|(cost, _)| cost) };
         let mut best = (u64::MAX, (0, 0));
@@ -913,51 +933,62 @@ impl MotionSearch {
         }
         let origin = best.1;
         let in_range = |(x, y): (i32, i32)| (x - origin.0).abs().max((y - origin.1).abs()) <= limit;
-        let mut diamond = |step: i32, max_steps: usize| -> (bool, [u64; 4]) {
+        let diamond = |best: &mut (u64, (i32, i32)), step: i32, max_steps: usize| -> [u64; 4] {
             let mut prev: Option<(i32, i32)> = None;
             let mut last_costs = [u64::MAX; 4];
-            let mut moved_vertical = false;
             for _ in 0..max_steps {
                 let center = best.1;
-                let mut next = best;
+                let mut next = *best;
                 last_costs = [u64::MAX; 4];
+                let pair = if dims == BlockDims::SQUARE_8 && step == 1 && prev.is_none() {
+                    reference
+                        .block(sx + center.0 - 1, sy + center.1, width + 2, height)
+                        .map(|p| sad8x8(source, (p, ref_stride), [0, 2]))
+                } else {
+                    None
+                };
                 for (i, &(dr, dc)) in CARDINAL.iter().enumerate() {
                     let pos = (center.0 + dc * step, center.1 + dr * step);
                     if prev == Some(pos) || !in_range(pos) {
                         continue;
                     }
-                    if let Some(cost) = score(pos) {
-                        last_costs[i] = cost;
-                        if cost < next.0 {
-                            next = (cost, pos);
+                    let value = match (dc, pair) {
+                        (-1, Some([left, _])) => cost(pos, left),
+                        (1, Some([_, right])) => cost(pos, right),
+                        _ => {
+                            let Some(value) = score(pos) else { continue };
+                            value
                         }
+                    };
+                    last_costs[i] = value;
+                    if value < next.0 {
+                        next = (value, pos);
                     }
                 }
                 if next.1 == center {
                     break;
                 }
-                moved_vertical = next.1.1 != center.1;
                 prev = Some(center);
-                best = next;
+                *best = next;
             }
-            (moved_vertical, last_costs)
+            last_costs
         };
         match self.fast_me {
             1 => {
                 let confident = open_loop
                     .is_some_and(|leaf| leaf.sad <= self.me_seeds.saturating_mul(leaf.samples));
                 if confident {
-                    diamond(1, 1);
+                    diamond(&mut best, 1, 1);
                 } else {
                     if limit >= 2 {
-                        diamond(2, (limit / 2).clamp(1, 8) as usize);
+                        diamond(&mut best, 2, (limit / 2).clamp(1, 8) as usize);
                     }
-                    diamond(1, 2);
+                    diamond(&mut best, 1, 2);
                 }
                 (best.1, false, best.0, false)
             }
             2 => {
-                diamond(1, 3);
+                diamond(&mut best, 1, 3);
                 (best.1, false, best.0, false)
             }
             _ => {
@@ -972,60 +1003,9 @@ impl MotionSearch {
                         return (best.1, false, best.0, false);
                     }
                 }
-                let center = best.1;
-                let mut next = best;
-                let mut last_costs = [u64::MAX; 4];
-                for (i, &(dr, dc)) in CARDINAL[..2].iter().enumerate() {
-                    let pos = (center.0 + dc, center.1 + dr);
-                    if in_range(pos)
-                        && let Some(cost) = score(pos)
-                    {
-                        last_costs[i] = cost;
-                        if cost < next.0 {
-                            next = (cost, pos);
-                        }
-                    }
-                }
-                let left = (center.0 - 1, center.1);
-                let right = (center.0 + 1, center.1);
-                if in_range(left)
-                    && in_range(right)
-                    && let Some(pred_row) =
-                        reference.block(sx + left.0, sy + left.1, width + 2, height)
-                {
-                    let mut sads = [0u32; 3];
-                    k.sad_row(src, src_stride, pred_row, ref_stride, dims, &mut sads);
-                    for (i, (pos, &sad)) in [(left, &sads[0]), (right, &sads[2])]
-                        .into_iter()
-                        .enumerate()
-                    {
-                        let mv = MotionVector {
-                            row: pos.1 * FULL,
-                            col: pos.0 * FULL,
-                        };
-                        let cost = (u64::from(sad) << decimate) + self.rate(mv, pred);
-                        last_costs[2 + i] = cost;
-                        if cost < next.0 {
-                            next = (cost, pos);
-                        }
-                    }
-                } else {
-                    for (i, &(dr, dc)) in CARDINAL[2..].iter().enumerate() {
-                        let pos = (center.0 + dc, center.1 + dr);
-                        if in_range(pos)
-                            && let Some(cost) = score(pos)
-                        {
-                            last_costs[2 + i] = cost;
-                            if cost < next.0 {
-                                next = (cost, pos);
-                            }
-                        }
-                    }
-                }
-                let moved_vertical = next.1 != center && next.1.1 != center.1;
-                best = next;
+                let last_costs = diamond(&mut best, 1, 1);
                 let vertical = if best.1 != origin {
-                    moved_vertical
+                    best.1.1 != origin.1
                 } else {
                     last_costs[0].min(last_costs[1]) < last_costs[2].min(last_costs[3])
                 };
@@ -1244,7 +1224,7 @@ impl MotionSearch {
             usize::from(!exact && self.fast_me >= 2 && height >= 16 && height.is_multiple_of(2));
         let dims = BlockDims::new(width, height >> decimate).ok()?;
         Some(
-            u64::from(kernels().sad(
+            u64::from(fullpel_sad(
                 src,
                 self.source.full.stride << decimate,
                 pred,
@@ -1285,7 +1265,7 @@ impl MotionSearch {
                 {
                     let dims =
                         BlockDims::new(width, height / step).map_err(TileWriterError::Kernel)?;
-                    let sad = u64::from(kernels().sad(
+                    let sad = u64::from(fullpel_sad(
                         src,
                         self.source.full.stride * step,
                         pred_blk,
@@ -2065,34 +2045,14 @@ mod tests {
             sad: 100,
             samples: 256,
         };
-        let (mv1_conf, _) = l1.fast_fullpel(
-            &l1.references[0].full,
-            block,
-            &[],
-            Some(&confident_open),
-            zero,
-        );
-        assert_eq!(
-            mv1_conf,
-            (1, 0),
-            "level 1 confident open-loop stops after 1 small-diamond step"
-        );
-        let unconfident_open = OpenLoopLeaf {
-            sad: l1.me_seeds * 256 + 1,
-            ..confident_open
-        };
-        let (mv1_unconf, _) = l1.fast_fullpel(
-            &l1.references[0].full,
-            block,
-            &[],
-            Some(&unconfident_open),
-            zero,
-        );
-        assert_eq!(
-            mv1_unconf,
-            (5, 0),
-            "level 1 unconfident open-loop runs step-2 and step-1 diamonds"
-        );
+        for (sad, expected) in [(100, (1, 0)), (l1.me_seeds * 256 + 1, (5, 0))] {
+            let open = OpenLoopLeaf {
+                sad,
+                ..confident_open
+            };
+            let (mv, _) = l1.fast_fullpel(&l1.references[0].full, block, &[], Some(&open), zero);
+            assert_eq!(mv, expected, "level 1 open-loop SAD {sad}");
+        }
 
         let l2 = make_search(2, 8, (5, 0));
         let (mv2_unseeded, _) = l2.fast_fullpel(&l2.references[0].full, block, &[], None, zero);
@@ -2100,34 +2060,32 @@ mod tests {
             mv2_unseeded.0.abs() + mv2_unseeded.1.abs() <= 3,
             "level 2 bounded to at most 3 small-diamond steps, got {mv2_unseeded:?}"
         );
-        let open = OpenLoopLeaf {
-            seeds: [
-                Some(MotionVector {
-                    row: 0,
-                    col: 4 * FULL,
-                }),
-                None,
-                None,
-                None,
-                None,
-                None,
-            ],
-            sad: 100,
-            samples: 256,
-        };
+        let mut open = confident_open;
+        open.seeds[0] = Some(MotionVector {
+            row: 0,
+            col: 4 * FULL,
+        });
         let (mv2_seeded, _) =
             l2.fast_fullpel(&l2.references[0].full, block, &[], Some(&open), zero);
         assert_eq!(mv2_seeded, (5, 0), "level 2 refines from open-loop seed");
 
-        let l3_h = make_search(3, 8, (3, 0));
-        let (mv3_h, vert_h) = l3_h.fast_fullpel(&l3_h.references[0].full, block, &[], None, zero);
-        assert!(mv3_h.0.abs() + mv3_h.1.abs() <= 1);
-        assert!(!vert_h, "horizontal shift selects horizontal gradient axis");
-
-        let l3_v = make_search(3, 8, (0, -3));
-        let (mv3_v, vert_v) = l3_v.fast_fullpel(&l3_v.references[0].full, block, &[], None, zero);
-        assert!(mv3_v.0.abs() + mv3_v.1.abs() <= 1);
-        assert!(vert_v, "vertical shift selects vertical gradient axis");
+        for (shift, vertical) in [((3, 0), false), ((0, -3), true)] {
+            let search = make_search(3, 8, shift);
+            let (mv, axis) =
+                search.fast_fullpel(&search.references[0].full, block, &[], None, zero);
+            assert!(mv.0.abs() + mv.1.abs() <= 1);
+            assert_eq!(axis, vertical, "level 3 shift {shift:?}");
+        }
+        for shift in [(-1, 0), (1, 0)] {
+            let search = make_search(3, 8, shift);
+            let reference = &search.references[0].full;
+            for block in [(20, 20, 8, 8), (20, 16, 8, 16)] {
+                assert_eq!(
+                    search.fast_fullpel(reference, block, &[], None, zero),
+                    (shift, false)
+                );
+            }
+        }
 
         let l3_tie = make_search(3, 8, (0, 0));
         let (mv3_tie, vert_tie) =
