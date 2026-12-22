@@ -13,21 +13,23 @@ use splot_core::headers::tile_group::{
     FrameHeaderCopyOutcome, RecordedFrameHeaderBits, parse_frame_header_copy,
 };
 
-use super::runtime_support::{decode_tile_boundary_error as boundary_err, unsupported_at};
+use super::runtime_support::{
+    decode_tile_boundary_error as boundary_err, invariant, nonconforming,
+};
 use crate::bitstream::byte_stream::SourceBytes;
 use crate::bitstream::tile_payload::{
     DecodeTilePayloadPlan, FrameCandidateCdfFacts, FrameCandidateTileBoundaryError,
     FrameCandidateTileBoundaryInput, FrameCandidateTileFacts, FrameCdfSubset, TileFactsKind,
     TileGroupPositionFacts, TilePayloadScratch, plan_derived_tile_payload_boundary_with_scratch,
 };
-use crate::error::Result;
+use crate::error::{DecodeHeaderStateError, Result};
 use crate::{DecodeOptions, DecodePlannedObu};
 
 def_fns! {
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn derive_tile_plan_with['p](cand: &DecodePlannedObu, bytes: SourceBytes<'p>, seq: &SequenceHeader, core: &FrameHeaderCore, options: &DecodeOptions, kind: TileFactsKind, initial_cdfs: Option<&Arc<FrameCdfSubset>>, scratch: &mut TilePayloadScratch) -> Result<DecodeTilePayloadPlan<'p>> => {
         let env = planned_envelope(bytes, cand)?;
-        let tq = seq.transform_quant_entropy.as_ref().ok_or_else(|| unsupported_at("missing_tq_entropy_config", env.offset, "decode runtime requires sequence transform/quant/entropy config"))?;
+        let tq = seq.transform_quant_entropy.as_ref().ok_or(DecodeHeaderStateError::MissingSequenceTransformQuantEntropy)?;
         let facts = FrameCandidateTileFacts::from_frame_core(core, tq, kind).map_err(|err| boundary_err(err, env.offset))?;
         let cdf = FrameCandidateCdfFacts::new(tq.enable_avg_cdf, tq.avg_cdf_type != 0);
         let mut groups = crate::bitstream::stream_plan::tile_group_continuations(bytes, cand).peekable();
@@ -51,23 +53,23 @@ def_fns! {
     fn planned_envelope['a](bytes: SourceBytes<'a>, planned: &DecodePlannedObu) -> Result<ObuEnvelope<'a>> => {
         let start = planned.offset().get();
         let payload = start.checked_add(u64::from(planned.header().header_size_bytes)).zip(start.checked_add(u64::from(planned.size()))).and_then(|(ps, end)| bytes.get(ps, end))
-            .ok_or_else(|| unsupported_at("source_range_out_of_bounds", planned.offset(), "planned tile-group payload is outside the decode input"))?;
+            .ok_or_else(|| invariant("a planned tile group is outside the decode input"))?;
         Ok(ObuEnvelope { offset: planned.offset(), size: planned.size(), header: planned.header(), payload })
     };
 
     fn record_frame_header(env: ObuEnvelope<'_>, core: &FrameHeaderCore, continuations: bool, header: &mut RecordedFrameHeaderBits) -> Result<()> => {
         let mut reader = BitReader::new(env.payload, env.payload_offset());
         if reader.read_bit().ok() != Some(1) {
-            return Err(unsupported_at("missing_first_tile_group", env.offset, "coded frame must begin with is_first_tile_group equal to 1"));
+            return Err(nonconforming("missing_first_tile_group", env.offset, "a coded frame must begin with is_first_tile_group equal to 1", "7.3.3"));
         }
-        let truncated = || unsupported_at("frame_header_copy_source_truncated", env.offset, "first tile-group frame header could not be recorded for continuation validation");
+        let truncated = || invariant("a parsed frame header is longer than its tile group");
         if reader.remaining_bits() < core.consumed_bits { return Err(truncated()); }
         if continuations { header.record_into(&mut reader, core.consumed_bits).map_err(|_| truncated())?; }
         Ok(())
     };
 
     pub(super) fn continuation_structure_start_bits(env: ObuEnvelope<'_>, recorded: &RecordedFrameHeaderBits) -> Result<u64> => {
-        let err = |reason, msg| unsupported_at(reason, env.offset, msg);
+        let err = |rule, msg| nonconforming(rule, env.offset, msg, "5.19");
         let mut reader = BitReader::new(env.payload, env.payload_offset());
         if reader.read_bit().ok() != Some(0) { return Err(err("unexpected_first_tile_group", "tile-group continuation must set is_first_tile_group to 0")); }
         if reader.read_bit().map_err(|_| err("tile_group_prefix_parse", "tile-group continuation ends before frame_header_present_flag"))? != 0 {

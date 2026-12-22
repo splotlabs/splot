@@ -16,6 +16,9 @@ fn ops_brt_cases_1() {
         "ops/payload-size-mismatch" => [td(), local_ops_obu(2, false, 0, 1, 0, false, 1)] => true;
         "ops/inherited-op-index-out-of-range" =>
             [td(), global_ops_inherited_obu(0, 0, 5)] => true,
+            [td(), global_ops_inherited_obu(0, 0, 0)] => true,
+            [td(), global_ops_two_points_obu(0)] => false,
+            [td(), global_ops_two_points_obu(1)] => true,
             [td(), global_ops_obu(false, 1, 1), global_ops_inherited_obu(0, 1, 5)] => true,
             [td(), global_ops_obu(false, 1, 3), global_ops_inherited_obu(0, 1, 2)] => false;
         "brt/ops-count-mismatch" => [td(), global_ops_obu(false, 0, 2), brt_dependent_obu(31, 0, 3)] => true;

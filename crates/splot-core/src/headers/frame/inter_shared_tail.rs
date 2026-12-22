@@ -21,7 +21,7 @@ use crate::headers::frame::restoration::{
     parse_lr_params_for_inter_with_reader,
 };
 use crate::headers::frame::tail::{
-    FilmGrainConfig, TxMode, parse_film_grain_config_with_reader, read_tx_mode_with_reader,
+    TxMode, parse_film_grain_config_with_reader, read_tx_mode_with_reader,
 };
 use crate::headers::sequence::SequenceHeader;
 use crate::hls::MultiFrameHeaderRecord;
@@ -35,7 +35,7 @@ pub_structs! {
     pub struct InterTail {
         pub tx_mode: TxMode, pub reference_select: bool, pub skip_mode_present: bool,
         pub allow_bawp: bool, pub allow_warpmv_mode: bool, pub reduced_tx_set: u8,
-        pub global_motion: GlobalMotionParams, pub film_grain: FilmGrainConfig,
+        pub global_motion: GlobalMotionParams,
     }
 }
 pub(crate) fn parse_inter_shared_tail<O: SyntaxObserver>(
@@ -241,10 +241,10 @@ fn parse_inter_tail_arms<O: SyntaxObserver>(
     if gm.stop.is_some() {
         return stop_unsupported(core, FRAME_HEADER_INFO_FEATURE);
     }
-    let Some(input) = frame_tail_input(core, seq, coded_lossless) else {
+    let Some(input) = frame_tail_input(core, seq) else {
         return stop_unsupported(core, FRAME_HEADER_INFO_FEATURE);
     };
-    let film_grain = parse_film_grain_config_with_reader(sr, input)?;
+    core.film_grain = Some(parse_film_grain_config_with_reader(sr, input)?);
     core.inter_tail = Some(InterTail {
         tx_mode,
         reference_select,
@@ -253,7 +253,6 @@ fn parse_inter_tail_arms<O: SyntaxObserver>(
         allow_warpmv_mode,
         reduced_tx_set,
         global_motion: gm,
-        film_grain,
     });
     core.status = FrameHeaderParseStatus::InterHeaderComplete;
     Ok(())

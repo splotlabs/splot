@@ -3,7 +3,7 @@
 
 //! Temporal-unit ordering, CVS boundaries, and RAP replay checks.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 
@@ -147,13 +147,77 @@ pub(super) fn metadata_is_suffix(obu: &Env<'_>) -> Option<bool> {
     obu.payload.first().map(|&b| (b & 0x80) != 0)
 }
 
+/// A finding that waits for the end of the temporal unit.
+#[derive(Debug)]
+struct Deferred {
+    layer: XId,
+    /// The finding applies only when the layer starts no CVS in the temporal unit.
+    cvs_scoped: bool,
+    finding: Diagnostic,
+    on_drop: Option<Diagnostic>,
+    omitted: usize,
+}
+
+impl Deferred {
+    fn settle(self, started: bool, rep: &mut Rep) {
+        let finding = if self.cvs_scoped == started {
+            self.on_drop
+        } else {
+            Some(self.finding)
+        };
+        if let Some(finding) = finding {
+            push_with_omitted(finding, self.omitted, rep);
+        }
+    }
+}
+
+fn push_with_omitted(mut finding: Diagnostic, omitted: usize, rep: &mut Rep) {
+    if omitted > 0 {
+        finding.message = format!(
+            "{} (and {omitted} more violations of this rule)",
+            finding.message
+        );
+    }
+    rep.push(finding);
+}
+
+/// The violations that one OBU causes with earlier ones. Each layer and rule has one finding, with
+/// the first violation and the number of the others.
+#[derive(Debug, Default)]
+pub(super) struct Conflicts(BTreeMap<(XId, bool, &'static str), (Diagnostic, usize)>);
+
+impl Conflicts {
+    pub(super) fn add(
+        &mut self,
+        layer: XId,
+        same_tu: bool,
+        rule: &'static str,
+        finding: impl FnOnce(&'static str) -> Diagnostic,
+    ) {
+        self.0
+            .entry((layer, same_tu, rule))
+            .and_modify(|(_, omitted)| *omitted += 1)
+            .or_insert_with(|| (finding(rule), 0));
+    }
+
+    pub(super) fn report(self, cvs: &mut CvsTracker, rep: &mut Rep) {
+        for ((layer, same_tu, _), (finding, omitted)) in self.0 {
+            if same_tu {
+                push_with_omitted(finding, omitted, rep);
+            } else {
+                cvs.defer(layer, true, finding, None, omitted);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct CvsTracker {
     pub(super) tu_index: u64,
     pub(super) started_tu: [Option<u64>; 32],
     gen_cnt: u64,
     gen_for: [u64; 32],
-    pub(super) pending: Vec<(XId, bool, Diagnostic, Option<Diagnostic>)>,
+    pending: Vec<Deferred>,
 }
 
 impl CvsTracker {
@@ -164,10 +228,8 @@ impl CvsTracker {
             self.gen_for[i] = self.gen_cnt;
         }
         self.started_tu[i] = Some(self.tu_index);
-        for (_, cvs_scoped, primary, on_drop) in self.pending.extract_if(.., |e| e.0 == x) {
-            if let Some(d) = if !cvs_scoped { Some(primary) } else { on_drop } {
-                rep.push(d);
-            }
+        for deferred in self.pending.extract_if(.., |e| e.layer == x) {
+            deferred.settle(true, rep);
         }
     }
     pub(super) fn gen_epoch(&self, x: XId) -> u64 {
@@ -191,8 +253,33 @@ impl CvsTracker {
         if rec_tu == self.tu_index {
             rep.push(d);
         } else {
-            self.pending.push((x, true, d, on_drop));
+            self.defer(x, true, d, on_drop, 0);
         }
+    }
+    /// Keeps a finding until the end of the temporal unit. After [`HISTORY_LIMIT`] ones, it only
+    /// counts the findings with the same layer and rule as a later one.
+    pub(super) fn defer(
+        &mut self,
+        layer: XId,
+        cvs_scoped: bool,
+        finding: Diagnostic,
+        on_drop: Option<Diagnostic>,
+        omitted: usize,
+    ) {
+        let known = self.pending.iter_mut().skip(HISTORY_LIMIT).find(|e| {
+            (e.layer, e.cvs_scoped) == (layer, cvs_scoped) && e.finding.rule_id == finding.rule_id
+        });
+        if let Some(known) = known {
+            known.omitted += omitted + 1;
+            return;
+        }
+        self.pending.push(Deferred {
+            layer,
+            cvs_scoped,
+            finding,
+            on_drop,
+            omitted,
+        });
     }
     pub(super) fn flush(&mut self, rep: &mut Rep) {
         if self.pending.is_empty() {
@@ -202,23 +289,19 @@ impl CvsTracker {
             self.tu_index,
             self.started_tu.contains(&Some(self.tu_index)),
         );
-        for (x, cvs_scoped, primary, on_drop) in core::mem::take(&mut self.pending) {
-            if !cvs_scoped {
-                continue;
-            }
-            let started = if x.is_global() {
+        for deferred in core::mem::take(&mut self.pending) {
+            let started = if deferred.layer.is_global() {
                 any
             } else {
-                self.started_tu[usize::from(x.get())] == Some(tu)
+                self.started_tu[usize::from(deferred.layer.get())] == Some(tu)
             };
-            if let Some(d) = if !started { Some(primary) } else { on_drop } {
-                rep.push(d);
-            }
+            deferred.settle(started, rep);
         }
     }
     pub(super) fn drop_rules(&mut self, x: XId, ids: &[&str]) {
-        self.pending
-            .retain(|e| !((e.0 == x || e.0.is_global()) && ids.contains(&e.2.rule_id.as_str())));
+        self.pending.retain(|e| {
+            !((e.layer == x || e.layer.is_global()) && ids.contains(&e.finding.rule_id.as_str()))
+        });
     }
 }
 

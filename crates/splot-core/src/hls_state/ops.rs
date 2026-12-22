@@ -46,9 +46,12 @@ pub fn ops_explicit_entries(ops: &OperatingPointSet) -> Vec<OpsExplicitEntry> {
     entries
 }
 /// Validates locally checkable § 6.10 OPS semantics.
+///
+/// § 6.10.2 limits an `ops_embedded_op_index` of the same set to less than `j`, the extended layer
+/// index. Its NOTE says that the rule ensures inheritance from a previously received operating
+/// point, which only the operating point index `i` gives. This function applies `i`, as AVM does.
 pub fn validate_ops_semantics(
     ops: &OperatingPointSet,
-    self_limit_is_xlayer: bool,
     mut prior_ops_cnt: impl FnMut(u8) -> Option<u8>,
     mut on_violation: impl FnMut(OpsViolation),
 ) {
@@ -87,12 +90,7 @@ pub fn validate_ops_semantics(
             } = entry.mlayer
             {
                 let bad = if embedded_ops_id == ops.ops_id {
-                    let limit = if self_limit_is_xlayer {
-                        entry.xlayer_id.get()
-                    } else {
-                        payload.index
-                    };
-                    embedded_op_index >= ops.ops_cnt || embedded_op_index >= limit
+                    embedded_op_index >= ops.ops_cnt || embedded_op_index >= payload.index
                 } else {
                     prior_ops_cnt(embedded_ops_id).is_some_and(|cnt| embedded_op_index >= cnt)
                 };

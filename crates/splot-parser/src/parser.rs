@@ -589,7 +589,7 @@ impl Parser {
         let mut used = Vec::new();
         if let Some(prefix) = facts
             .frame_header_prefix()
-            .filter(|p| !p.cur_mfh_id.is_zero())
+            .filter(|p| !p.cur_mfh_id.is_zero() && p.cur_mfh_id.in_range())
         {
             used.push(AccessDependency::MultiFrameHeader(prefix.cur_mfh_id.get()));
         }

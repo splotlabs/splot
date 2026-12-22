@@ -115,6 +115,50 @@ fn scan_type_cases_2() {
 }
 
 #[test]
+fn conflicts_with_many_observations_are_summarized() {
+    let low = CiTiming {
+        time_scale: 1000,
+        ..BASE_TIMING
+    };
+    let timecode = annex_b_obu_with_header(
+        &layer_obu_header(8, 0, 0, 31),
+        &timecode_flagged_payload(5, Some(0), Some(0), Some(0)),
+    );
+    let ci = |i: u32| content_interpretation_scan_obu(2 + i % 2, None);
+    let many = |n: u32| (0..n).flat_map(ci).collect::<Vec<_>>();
+    let (scan, scan_rule) = (
+        global_scan_type_obu(0x00, 0),
+        "metadata/scan-type-ci-scan-type-mismatch",
+    );
+    let rate_rule = "metadata/timecode-n-frames-exceeds-rate";
+    for (rule, observation, next_tu, cis, findings, last_omitted) in [
+        (scan_rule, &scan, false, many(4), 4, 1023),
+        (scan_rule, &scan, true, many(2000), 1025, 999_423),
+        (
+            rate_rule,
+            &timecode,
+            false,
+            content_interpretation_obu(0, 0, Some(low)),
+            1,
+            1023,
+        ),
+    ] {
+        let boundary = if next_tu { td() } else { Vec::new() };
+        let r = validate(&obus![
+            td(),
+            seq01(),
+            observation.repeat(1024),
+            boundary,
+            cis
+        ]);
+        assert_err_count(&r, rule, findings);
+        let last = r.errors().filter(|d| d.rule_id == rule).last().unwrap();
+        let summary = format!("(and {last_omitted} more violations of this rule)");
+        assert!(last.message.ends_with(&summary), "{}", last.message);
+    }
+}
+
+#[test]
 fn scan_type_batch_1() {
     let (s, ci2) = (seq01(), content_interpretation_scan_obu(2, None));
     chk!(ok "metadata/scan-type-ci-scan-type-mismatch"; td(), &s, annex_b_obu(0x10, &[]), &ci2, td(), open_loop_key_obu(), td(), global_scan_type_obu(0x00, 0));

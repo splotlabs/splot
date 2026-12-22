@@ -393,7 +393,7 @@ macro_rules! issue_ctors {
 
 impl DecodeSourceIssue {
     fn_items! {
-        const fn new(kind: DecodeSourceIssueKind, rule_id: Option<&'static str>, spec_section: Option<&'static str>, offset: Option<ByteOffset>, frame_index: Option<usize>, message: String) -> Self => Self { kind, rule_id, spec_section, offset, frame_index, message };
+        pub(crate) const fn new(kind: DecodeSourceIssueKind, rule_id: Option<&'static str>, spec_section: Option<&'static str>, offset: Option<ByteOffset>, frame_index: Option<usize>, message: String) -> Self => Self { kind, rule_id, spec_section, offset, frame_index, message };
     }
     issue_ctors! { sequence_header_parse => SequenceHeaderParseError; sequence_header_conformance => SequenceHeaderConformanceError; obu_payload_parse => ObuPayloadParseError; tile_payload => TilePayloadParseError; }
     issue_ctors! { framed frame_header_conformance => FrameHeaderConformanceError; frame_unit_conformance => FrameUnitConformanceError; }

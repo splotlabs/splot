@@ -86,7 +86,6 @@ test_fns! {
         ] {
             assert_eq!(chroma_parse_group_start(cx, cy, wc, hc, sx, sy, loss), exp);
         }
-        assert!(inter_luma_tx_records_are_selectable(true, false) && !inter_luma_tx_records_are_selectable(true, true) && !inter_luma_tx_records_are_selectable(false, false));
         for (fmt, exp) in [(ChromaFormatIdc::Yuv420, (1, 1)), (ChromaFormatIdc::Yuv422, (1, 0)), (ChromaFormatIdc::Yuv444, (0, 0)), (ChromaFormatIdc::Monochrome, (1, 1))] {
             assert_eq!(block_chroma_subsampling(fmt), exp);
         }
@@ -104,7 +103,7 @@ test_fns! {
         let size_group = usize::try_from(splot_core::tables::conversion::SIZE_GROUP[BLOCK_16X8]).unwrap();
         let payload = encode_symbol_sequence(&[(TileCdfSelector::LosslessTxSize { size_group, is_inter: 1 }, 1)]);
         let (mut wu, mut sym) = (make_test_work_unit(&payload, CdfUpdateMode::Disabled), sym_dec(&payload));
-        let (sequence, core, _) = super::super::super::tests::parse_inter_core_for_validation(FIXTURE).unwrap();
+        let (sequence, mut core, _) = super::super::super::tests::parse_inter_core_for_validation(FIXTURE).unwrap();
         macro_rules! reader {
             ($wu:ident, $sym:ident, $ctx:ident, $map:expr, $blocks:ident, $arena:ident, $frontier:ident, $mi:expr, $lossless:expr) => {
                 InterResidualReader {
@@ -146,5 +145,16 @@ test_fns! {
         }
         assert!(reader!(wu, sym, coeff_ctx, InterLumaTxTypeMap::default(), blocks, arena, frontier, (16, 16), false).read().is_err());
         assert!(blocks.is_empty() && arena == [7; 3]);
+
+        core.inter_tail.as_mut().unwrap().tx_mode = TxMode::Select;
+        let [lossless_segment_0, lossy_segment_0] = [true, false].map(|flag| {
+            core.lossless_info.as_mut().unwrap().lossless_array[0] = flag;
+            let (mut wu, mut sym) = (make_test_work_unit(&[0xff; 16], CdfUpdateMode::Disabled), sym_dec(&[0xff; 16]));
+            let mut coeff_ctx = TileCoeffContextState::new_for_tile_chroma(0..16, 0..16, ChromaFormatIdc::Yuv420).unwrap();
+            let (mut blocks, mut arena) = (Vec::new(), Vec::new());
+            reader!(wu, sym, coeff_ctx, InterLumaTxTypeMap::default(), blocks, arena, frontier, (16, 16), false).read().unwrap();
+            (sym.symbol_count(), blocks.len())
+        });
+        assert_eq!(lossless_segment_0, lossy_segment_0, "a lossy block codes its transform partition whatever segment 0 is");
     }
 }

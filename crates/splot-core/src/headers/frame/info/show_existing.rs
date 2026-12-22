@@ -68,12 +68,12 @@ pub(super) fn parse_show_existing_frame<O: SyntaxObserver>(
         core.immediate_output_frame,
         core.implicit_output_frame,
     ) = (Some(0), Some(true), Some(false));
-    let Some(input) = frame_tail_input(core, seq, false) else {
+    let Some(input) = frame_tail_input(core, seq) else {
         return stop_unsupported(core, FRAME_HEADER_INFO_FEATURE);
     };
     match parse_film_grain_config_with_reader(sr, input) {
         Ok(fg) => {
-            core.sef_film_grain = Some(fg);
+            core.film_grain = Some(fg);
             core.sef_trailing_bits = Some(classify_sef_trailing_bits(sr));
             core.status = FrameHeaderParseStatus::ShowExistingFrameComplete;
             Ok(())
