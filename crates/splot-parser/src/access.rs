@@ -81,8 +81,9 @@ pub(crate) type LayerObject = (ExtendedLayerId, AccessDependency);
 /// The evidence in the current temporal unit.
 #[derive(Debug, Default)]
 pub(crate) struct UnitAccess {
-    /// The objects in the unit, with the objects that each one names.
-    sent: BTreeMap<LayerObject, Vec<LayerObject>>,
+    /// Walk each pair in reverse. The atlas is a leaf, so following the parent
+    /// record can replace the pair without discarding a pending dependency.
+    sent: BTreeMap<LayerObject, [Option<LayerObject>; 2]>,
     layers: BTreeMap<ExtendedLayerId, LayerAccess>,
 }
 
@@ -95,7 +96,7 @@ struct LayerAccess {
 
 impl UnitAccess {
     pub(crate) fn note_sent(&mut self, x: ExtendedLayerId, object: AccessDependency) {
-        self.sent.insert((x, object), Vec::new());
+        self.sent.insert((x, object), [None; 2]);
     }
 
     pub(crate) fn note_record(&mut self, x: ExtendedLayerId, record: &LayerConfigurationRecord) {
@@ -111,9 +112,8 @@ impl UnitAccess {
             _ => return,
         };
         let parent = parent.map(|id| (GLOBAL_XLAYER_ID, Record(id)));
-        let uses = parent.into_iter();
-        let uses = uses.chain(atlas.map(|id| (x, AtlasSegment(id))));
-        self.sent.insert((x, Record(id)), uses.collect());
+        let atlas = atlas.map(|id| (x, AtlasSegment(id)));
+        self.sent.insert((x, Record(id)), [parent, atlas]);
     }
 
     /// Adds the first OBU of a frame and the objects that it uses.
@@ -121,22 +121,25 @@ impl UnitAccess {
         &mut self,
         x: ExtendedLayerId,
         kind: Option<RandomAccessKind>,
-        mut used: Vec<AccessDependency>,
+        used: [Option<AccessDependency>; 3],
         core: Option<&FrameHeaderCore>,
     ) {
         let layer = self.layers.entry(x).or_default();
         layer.kind = layer.kind.or(kind);
         layer.incomplete |= !core.is_some_and(is_complete);
-        used.extend(core.into_iter().flat_map(header_dependencies));
-        let mut open: Vec<_> = used.into_iter().map(|object| (x, object)).collect();
-        while let Some((x, object)) = open.pop() {
+        let direct = used.into_iter().flatten();
+        let mut pending = direct
+            .chain(core.into_iter().flat_map(header_dependencies))
+            .rev();
+        let mut links = [].iter().rev().flatten().copied();
+        while let Some((x, object)) = links.next().or_else(|| pending.next().map(|o| (x, o))) {
             let is_record = matches!(object, AccessDependency::LayerConfigurationRecord(_));
             let sent = self.sent.get(&(x, object));
             let global = || self.sent.get(&(GLOBAL_XLAYER_ID, object));
-            if let Some(uses) = sent.or_else(|| is_record.then(global)?) {
-                open.extend(uses);
-            } else if !layer.missing.contains(&object) {
-                layer.missing.push(object);
+            match sent.or_else(|| is_record.then(global)?) {
+                Some(uses) if is_record => links = uses.iter().rev().flatten().copied(),
+                None if !layer.missing.contains(&object) => layer.missing.push(object),
+                _ => {}
             }
         }
         if let Some(id) = core.and_then(|core| u32::try_from(core.long_term_id?).ok()) {
@@ -162,15 +165,14 @@ impl UnitAccess {
 }
 
 /// The objects that only the parsed frame header names.
-fn header_dependencies(core: &FrameHeaderCore) -> Vec<AccessDependency> {
-    let mut used: Vec<_> = core
-        .ref_long_term_ids
+fn header_dependencies(
+    core: &FrameHeaderCore,
+) -> impl DoubleEndedIterator<Item = AccessDependency> {
+    let grain = core.film_grain.filter(|g| g.apply_grain);
+    core.ref_long_term_ids
         .iter()
         .map(|&id| AccessDependency::LongTermFrame(id))
-        .collect();
-    let grain = core.film_grain.filter(|g| g.apply_grain);
-    used.extend(grain.and_then(|g| g.fgm_id.map(AccessDependency::FilmGrainModel)));
-    used
+        .chain(grain.and_then(|g| g.fgm_id.map(AccessDependency::FilmGrainModel)))
 }
 
 /// Whether the parser read the header up to its last reference to another object.

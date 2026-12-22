@@ -36,11 +36,41 @@ pub_structs! {
         pub before: EntropyState, pub after: EntropyState, pub normalization_bits: u8,
         pub range: u16, pub interval: u16,
     }
+    /// Totals of a group of reads.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    #[non_exhaustive]
+    pub struct EntropyCost {
+        /// Number of reads in the group.
+        pub reads: u32,
+        /// Reads that [`EntropySymbol::estimated_bits`] cannot price; `bits` leaves them out.
+        pub unpriced_reads: u32,
+        /// Bypass bits, which `bits` includes.
+        pub bypass_bits: u32,
+        /// Sum of [`EntropySymbol::estimated_bits`].
+        pub bits: f64,
+    }
+    /// Totals of all reads in one scope, split by the part of the block that owns them.
+    #[derive(Clone, Copy, Debug, Default, PartialEq)]
+    #[non_exhaustive]
+    pub struct EntropyCosts {
+        /// Reads that belong to no transform.
+        pub block: EntropyCost,
+        /// The cross-component transform type, which U and V share.
+        pub shared_uv: EntropyCost,
+        /// Coefficient reads of the Y transforms.
+        pub y: EntropyCost,
+        /// Coefficient reads of the U transforms.
+        pub u: EntropyCost,
+        /// Coefficient reads of the V transforms.
+        pub v: EntropyCost,
+    }
     /// Bounded entropy observations from one decoder scope.
     #[derive(Debug, Default)]
     #[non_exhaustive]
     pub struct EntropyCapture {
         pub symbols: Vec<EntropySymbol>, pub stopped: Option<EntropyCaptureStop>, pub end_ordinal: u64,
+        /// Totals of all reads, also of those before the start ordinal or beyond the budget.
+        pub costs: EntropyCosts,
         next_syntax: Option<EntropySyntax>, scope_tag: Option<[u32; 4]>,
     }
 }
@@ -71,7 +101,7 @@ impl EntropySyntax {
     }
 }
 impl EntropySymbol {
-    /// Returns the caller-supplied scope tag for this read.
+    /// Returns the plane, x, y and transform size of the transform that owns this read, if any.
     pub const fn scope_tag(&self) -> Option<[u32; 4]> {
         self.scope_tag
     }
@@ -82,6 +112,23 @@ impl EntropySymbol {
         }
         (self.interval > 0 && self.interval <= self.range)
             .then(|| (f64::from(self.range) / f64::from(self.interval)).log2())
+    }
+}
+impl EntropyCosts {
+    fn add(&mut self, read: &EntropySymbol) {
+        let cost = match read.scope_tag {
+            Some([0, ..]) => &mut self.y,
+            Some([1, ..]) => &mut self.u,
+            Some([2, ..]) => &mut self.v,
+            _ if read.syntax.is_some_and(|s| s.key == "cctx_type") => &mut self.shared_uv,
+            _ => &mut self.block,
+        };
+        cost.reads += 1;
+        cost.bypass_bits += u32::from(read.bypass_bits);
+        match read.estimated_bits() {
+            Some(bits) => cost.bits += bits,
+            None => cost.unpriced_reads += 1,
+        }
     }
 }
 /// Record sink shared by an observing decoder and its temporary state copies.
@@ -139,6 +186,7 @@ impl EntropyObserver {
         event.syntax = capture.next_syntax.take();
         event.scope_tag = capture.scope_tag;
         capture.end_ordinal += u64::from(event.bypass_bits.max(1));
+        capture.costs.add(&event);
         if event.ordinal < self.start || capture.stopped.is_some() {
             return;
         }

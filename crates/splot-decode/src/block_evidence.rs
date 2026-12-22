@@ -98,6 +98,8 @@ pub_enums! {
         Motion(BlockMotion),
         /// A transform unit of the coding block with the same id.
         Transform(BlockTransformEvidence),
+        /// Entropy totals of the coding block with the same id.
+        EntropyCosts(EntropyCosts),
     }
 }
 impl BlockEvidenceKind {
@@ -116,7 +118,7 @@ pub_structs! {
         max_events: usize, max_bytes: usize, frame_limit: NonZeroUsize, kind: BlockEvidenceKind,
         transform_details: Option<BlockTransformId>, transform_coefficients: bool,
         stage_samples: Option<StageSelection>, entropy: Option<BlockEntropyScope>,
-        entropy_start: u64, cancelled: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+        entropy_start: u64, entropy_costs: bool, cancelled: Option<Box<dyn Fn() -> bool + Send + Sync>>,
     }
     /// Identifies a captured coded frame within the decoder's input.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -194,15 +196,17 @@ impl BlockEvidenceRequest {
     def_fns! {
         /// Selects matching coded OBUs and an optional luma region within the given event/byte budgets.
         #[must_use] pub fn new(matches_coded: impl Fn(ObuLocation) -> bool + Send + Sync + 'static, region: Option<PlaneRect>, max_events: usize, max_bytes: usize) -> Self => {
-            Self { matches_coded: Box::new(matches_coded), region, max_events, max_bytes, frame_limit: NonZeroUsize::MIN, kind: K::PartitionsAndBlocks, transform_details: None, transform_coefficients: false, stage_samples: None, entropy: None, entropy_start: 0, cancelled: None }
+            Self { matches_coded: Box::new(matches_coded), region, max_events, max_bytes, frame_limit: NonZeroUsize::MIN, kind: K::PartitionsAndBlocks, transform_details: None, transform_coefficients: false, stage_samples: None, entropy: None, entropy_start: 0, entropy_costs: false, cancelled: None }
         };
         fn reset_mode(mut self, kind: BlockEvidenceKind) -> Self => {
-            self.kind = kind; self.transform_details = None; self.transform_coefficients = false; self.stage_samples = None; self.entropy = None; self
+            self.kind = kind; self.transform_details = None; self.transform_coefficients = false; self.stage_samples = None; self.entropy = None; self.entropy_costs = false; self
         };
         /// Selects at most `frames` matching coded frames in decode order.
         #[must_use] pub const fn with_frame_limit(mut self, frames: NonZeroUsize) -> Self => { self.frame_limit = frames; self };
         /// Collects entropy symbols from one exact block or transform scope.
         #[must_use] pub fn with_entropy(self, scope: BlockEntropyScope) -> Self => { let kind = self.kind; Self { entropy: Some(scope), region: None, ..self.reset_mode(kind) } };
+        /// Adds one [`BlockEvidenceData::EntropyCosts`] record for each coding block to the records of the kind.
+        #[must_use] pub fn with_entropy_costs(self) -> Self => { let kind = self.kind; Self { entropy_costs: true, ..self.reset_mode(kind) } };
         /// Starts [`Self::with_entropy`] capture at `ordinal` in each selected frame.
         #[must_use] pub const fn with_entropy_start(mut self, ordinal: u64) -> Self => { self.entropy_start = ordinal; self };
     }

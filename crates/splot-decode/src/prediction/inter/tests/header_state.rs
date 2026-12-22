@@ -437,6 +437,27 @@ test_fns! {
             assert_malformed(&err, "6.17.7.8", Some(2), None, Some(offset), Some(ccso_msg));
         }
 
+        let (_, core, offset) = two_frame_core();
+        let mut unfiltered = core.clone();
+        let mut lr = splot_core::headers::frame::LrPlaneParams::default();
+        (lr.frame_filters_on, lr.rst_ref_pic_idx) = (true, Some(0));
+        let mut planes = splot_core::tile::InlineVec::default();
+        planes.push(lr).unwrap();
+        unfiltered.lr_params = Some(splot_core::headers::frame::LrParams { uses_lr: true, planes, loop_restoration_size: [64; 3] });
+        malformed_fh(
+            &inter::validate_and_resolve_inter_frame_core(&mut unfiltered.clone(), &empty_ref(), offset, Some(1)).unwrap_err(), "6.17.7.7", Some(1), Some(offset),
+            "rst_ref_pic_idx 0 of plane 0 selects a reference without frame filters",
+        );
+        let mut untyped = core.clone();
+        untyped.frame_type = None;
+        for (core, detail) in [(core, None), (unfiltered, Some("the reference update has no frame filter bank")), (untyped, Some("the reference update has no FrameType"))] {
+            let update = crate::pipeline::frame_ref_update_from_core(&core, splot_core::types::EmbeddedLayerId::BASE, splot_core::types::TemporalLayerId::BASE);
+            match detail {
+                Some(detail) => assert_header_err(&update.err().unwrap(), &HdrErr::InvalidPipelineState { detail }),
+                None => assert!(update.is_ok()),
+            }
+        }
+
         let (_, mut ras_core, ras_off) = two_frame_core();
         let mut ras_no_inter = ras_core.clone();
         (ras_no_inter.obu_type, ras_no_inter.inter) = (ObuType::RasFrame, None);

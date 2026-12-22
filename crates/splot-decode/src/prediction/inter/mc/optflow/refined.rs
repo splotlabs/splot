@@ -81,7 +81,7 @@ impl RefinedUnits {
 }
 
 mc_fns! {
-    pub(crate) fn refine_block_units[T: ReconSample](backend: SimdBackend, sink: &CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, units: &mut RefinedUnits, offset: ByteOffset) -> Result<()> => {
+    pub(crate) fn refine_block_units[T: ReconSample](backend: SimdBackend, sink: &CurrentFrameSurface<'_, T>, block: &CompoundMcBlock<'_, T>, units: &mut RefinedUnits, offset: ByteOffset) -> Result<()> => {
         let ((w, h), cands, bd) = ((block.rect.luma_w, block.rect.luma_h), block.mvs, sink.info().bit_depth());
         let luma = LumaReference::pair(sink.info(), block, offset);
         if luma.iter().any(|l| l.scaling().is_scaled()) || w == 0 || h == 0 {
@@ -146,7 +146,7 @@ mc_fns! {
         Ok(())
     };
 
-    pub(crate) fn predict_refined_block[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>, units: &mut RefinedUnits, offset: ByteOffset) -> Result<()> => {
+    pub(crate) fn predict_refined_block[T: ReconSample](backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, T>, block: &CompoundMcBlock<'_, T>, units: &mut RefinedUnits, offset: ByteOffset) -> Result<()> => {
         let CompoundBlend::Average { implicit_mask, cwp_weight } = block.blend else {
             return Err(DecodeHeaderStateError::InvalidInterBlockModeState.into());
         };

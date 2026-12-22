@@ -194,37 +194,33 @@ fn random_access_names_the_process_and_the_missing_objects() {
     }
     assert_eq!(ras.len(), 4);
 
+    let atlas = "syn-atlas-mode-1.obu";
     let cases = [
         (
             "syn-2frame-mfh-inter-64x64-q160.ivf",
             ObuType::MultiFrameHeader,
+            Needs::MultiFrameHeader(1),
             false,
         ),
         (
-            "syn-atlas-mode-1.obu",
+            atlas,
             ObuType::LayerConfigurationRecord,
+            Needs::LayerConfigurationRecord(1),
             true,
         ),
-        ("syn-atlas-mode-1.obu", ObuType::AtlasSegment, true),
-        ("syn-filmgrain-intra-64x64.ivf", ObuType::FilmGrain, true),
+        (atlas, ObuType::AtlasSegment, Needs::AtlasSegment(5), true),
+        (
+            "syn-filmgrain-intra-64x64.ivf",
+            ObuType::FilmGrain,
+            Needs::FilmGrainModel(0),
+            true,
+        ),
     ];
-    for (name, ty, complete) in cases {
+    for (name, ty, expected, complete) in cases {
         let unit = &units(name)[0];
         let (mut parser, bare) = (Parser::new(), without(unit, ty));
         let first = &observe(&mut parser, &bare).0[0];
-        assert!(
-            matches!(
-                (ty, &first.missing[..]),
-                (ObuType::MultiFrameHeader, [Needs::MultiFrameHeader(_)])
-                    | (
-                        ObuType::LayerConfigurationRecord,
-                        [Needs::LayerConfigurationRecord(_)]
-                    )
-                    | (ObuType::AtlasSegment, [Needs::AtlasSegment(_)])
-                    | (ObuType::FilmGrain, [Needs::FilmGrainModel(_)])
-            ),
-            "{name}: {first:?}"
-        );
+        assert_eq!(first.missing, [expected], "{name}");
         assert_eq!(
             (first.complete, first.is_sufficient()),
             (complete, Some(false)),
@@ -312,11 +308,14 @@ fn random_access_covers_the_records_and_all_frames_of_the_unit() {
     let complete = &units("syn-2frame-mfh-inter-64x64-q160.ivf")[0];
     let mut twice = units("syn-2seq-compatible-intra-64x64.obu")[0].clone();
     assert_eq!(missing(&twice), [(0, vec![])]);
-    twice.push(complete.last().unwrap().clone());
-    assert!(matches!(
-        &missing(&twice)[..],
-        [(0, missing)] if matches!(missing[..], [Needs::MultiFrameHeader(_)])
-    ));
+    let frame = complete.last().unwrap();
+    twice.push(frame.clone());
+    let mfh = Needs::MultiFrameHeader(1);
+    assert_eq!(missing(&twice), [(0, vec![mfh])]);
+    let grain = &units("syn-filmgrain-intra-64x64.ivf")[0];
+    let mut mixed = without(grain, ObuType::FilmGrain);
+    mixed.extend([frame.clone(), frame.clone()]);
+    assert_eq!(missing(&mixed), [(0, vec![Needs::FilmGrainModel(0), mfh])]);
 }
 
 #[test]
