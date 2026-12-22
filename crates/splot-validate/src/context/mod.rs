@@ -89,42 +89,41 @@ macro_rules! defer_err {
 }
 pub(super) use {defer_err, opt_or};
 
-type Env<'a> = ObuEnvelope<'a>;
-type Opt = ValidationOptions;
-type Rep = ValidationReport;
-type XId = ExtendedLayerId;
-type MId = EmbeddedLayerId;
-type TId = TemporalLayerId;
-type SeqId = SequenceHeaderId;
-type Off = ByteOffset;
 type ReportedChecks = Reported<(&'static str, u64, u64, u64, u64)>;
 type ReportedDeps = Reported<(u64, &'static str, u64, u64, u64)>;
 type LayerFhCopies = [[Option<FhCopyRec>; 4]; 8];
-type TcInference = ([bool; 3], u64, XId, Option<HdrAssociation>);
-type TcObsEntry = (u16, Off, u64, XId, Option<HdrAssociation>, [u8; 32]);
-type GlcrRefEntry = (u64, Option<u8>, Option<Off>);
+type TcInference = ([bool; 3], u64, ExtendedLayerId, Option<HdrAssociation>);
+type TcObsEntry = (
+    u16,
+    ByteOffset,
+    u64,
+    ExtendedLayerId,
+    Option<HdrAssociation>,
+    [u8; 32],
+);
+type GlcrRefEntry = (u64, Option<u8>, Option<ByteOffset>);
 type OpsDelayEntry = (u64, (u64, u64, u64), u64);
 
 #[derive(Debug, Default)]
 pub(crate) struct ValidatorContext {
     pub(crate) parser: Parser,
-    seq_fps: BTreeMap<(XId, SeqId), (u64, u64)>,
-    cis: BTreeMap<(XId, MId), CiRec>,
+    seq_fps: BTreeMap<(ExtendedLayerId, SequenceHeaderId), (u64, u64)>,
+    cis: BTreeMap<(ExtendedLayerId, EmbeddedLayerId), CiRec>,
     hls: HlsAvailabilityStore,
     ops: OpsAvailabilityStore,
     hdr_base: VecDeque<HdrRec>,
     ci_rap_tu: [Option<u64>; 32],
     repaired_rap_tu: [Option<u64>; 32],
     scan_scopes: [VecDeque<ScanObs>; 32],
-    tc_inf: BTreeMap<(XId, MId), TcInference>,
+    tc_inf: BTreeMap<(ExtendedLayerId, EmbeddedLayerId), TcInference>,
     tc_obs: VecDeque<TcObsEntry>,
-    tc_pend: Vec<(XId, Option<HdrAssociation>, Diagnostic)>,
+    tc_pend: Vec<(ExtendedLayerId, Option<HdrAssociation>, Diagnostic)>,
     tu: TemporalUnitState,
     cvs: CvsTracker,
     once: ReportedChecks,
     dep_once: ReportedDeps,
     confirmed_x: XLayerSet,
-    lcr_assoc: BTreeMap<(XId, SeqId), LcrAssoc>,
+    lcr_assoc: BTreeMap<(ExtendedLayerId, SequenceHeaderId), LcrAssoc>,
     glcr_group_start: Option<u64>,
     active_glcr_ref: [Option<GlcrRefEntry>; 32],
     glcr_keys_in_tu: u32,
@@ -134,14 +133,14 @@ pub(crate) struct ValidatorContext {
     dist_m: DistinctMlayerTracker,
     confirmed_cvs: [Option<u64>; 32],
     confirmed_tu: [Option<u64>; 32],
-    confirmed_limits: [Option<(TId, MId)>; 32],
-    ops_delay: BTreeMap<(XId, u8, u8), OpsDelayEntry>,
-    seq_delay: [Option<(u64, u64, SeqId)>; 32],
-    msdo_max: Option<([Option<SubStreamCeiling>; 32], bool, Off)>,
+    confirmed_limits: [Option<(TemporalLayerId, EmbeddedLayerId)>; 32],
+    ops_delay: BTreeMap<(ExtendedLayerId, u8, u8), OpsDelayEntry>,
+    seq_delay: [Option<(u64, u64, SequenceHeaderId)>; 32],
+    msdo_max: Option<([Option<SubStreamCeiling>; 32], bool, ByteOffset)>,
     allocs: FrameAllocations,
-    msdo_snaps: VecDeque<(MultistreamDecoderOperation, Off, u64)>,
+    msdo_snaps: VecDeque<(MultistreamDecoderOperation, ByteOffset, u64)>,
     msdo_prev_fp: Option<u64>,
-    msdo_tu_fps: Vec<(u64, Off)>,
+    msdo_tu_fps: Vec<(u64, ByteOffset)>,
     msdo_tu_rap: bool,
     glcr_recs: [Option<GlobalLcrRec>; 8],
     iop: AnnexAIopTracker,
@@ -151,16 +150,16 @@ pub(crate) struct ValidatorContext {
     celu: CodedExtendedLayerTracker,
     emb_first_pic: [[Option<u64>; 8]; 32],
     ci_first_celu: [Option<(Option<u64>, MLayerSet, MLayerSet)>; 32],
-    ci_in_tu: [[Option<Off>; 8]; 32],
+    ci_in_tu: [[Option<ByteOffset>; 8]; 32],
     ci_in_tu_x: XLayerSet,
 }
 
 impl ValidatorContext {
     pub(crate) fn observe_obu<'a>(
         &mut self,
-        obu: &Env<'a>,
-        opt: &Opt,
-        rep: &mut Rep,
+        obu: &ObuEnvelope<'a>,
+        opt: &ValidationOptions,
+        rep: &mut ValidationReport,
     ) -> ObuFacts<'a> {
         use ParsedObu as S;
         let (x, ty) = (obu.header.extended_layer_id, obu.header.obu_type);
@@ -263,18 +262,22 @@ impl ValidatorContext {
         facts
     }
 
-    pub(crate) fn finish(&mut self, opt: &Opt, rep: &mut Rep) -> UnitFacts {
+    pub(crate) fn finish(
+        &mut self,
+        opt: &ValidationOptions,
+        rep: &mut ValidationReport,
+    ) -> UnitFacts {
         let unit = self.parser.end_temporal_unit();
         self.complete_tu(true, &unit.structure, opt, rep);
         unit
     }
-    pub(crate) fn active_sequence(&self, x: XId) -> Option<&SequenceHeader> {
+    pub(crate) fn active_sequence(&self, x: ExtendedLayerId) -> Option<&SequenceHeader> {
         self.parser.active_sequence(x).map(|s| &s.header)
     }
 }
 
 /// Reports the departures from the coded frame unit structure (AV2 § 7.3.3 – § 7.3.5).
-fn report_structure(facts: &[StructureFact], end_of_stream: bool, rep: &mut Rep) {
+fn report_structure(facts: &[StructureFact], end_of_stream: bool, rep: &mut ValidationReport) {
     use StructureKind as K;
     for &StructureFact { offset: off, kind } in facts {
         if kind == K::MissingCodedFrame && end_of_stream {

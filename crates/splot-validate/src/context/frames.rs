@@ -25,11 +25,11 @@ fn tile_group_facts(core: &FrameHeaderCore) -> Option<TileGroupFacts> {
 impl ValidatorContext {
     pub(super) fn observe_frame_bearing_obu(
         &mut self,
-        obu: &Env<'_>,
+        obu: &ObuEnvelope<'_>,
         facts: &ObuFacts<'_>,
         frame: &FrameFacts,
-        opt: &Opt,
-        rep: &mut Rep,
+        opt: &ValidationOptions,
+        rep: &mut ValidationReport,
     ) {
         let (x, ty, off) = (
             obu.header.extended_layer_id,
@@ -50,7 +50,7 @@ impl ValidatorContext {
             self.activate_glcr_ref(x, sid);
         }
         let xi = usize::from(x.get());
-        check_err!(self.confirmed_x.contains(x) && frame.previous_sequence.is_some_and(|p| p != sid) && self.confirmed_cvs[xi] == self.cvs.started_tu[xi] => rep, off, "hls/multiple-active-sequence-headers", "7.3.6"; "obu_xlayer_id {} activates sequence header {} while sequence header {} is still active for the same coded video sequence; only one sequence header may remain active until a CLK starts a new coded video sequence", x.get(), sid.get(), frame.previous_sequence.map_or(0, SeqId::get));
+        check_err!(self.confirmed_x.contains(x) && frame.previous_sequence.is_some_and(|p| p != sid) && self.confirmed_cvs[xi] == self.cvs.started_tu[xi] => rep, off, "hls/multiple-active-sequence-headers", "7.3.6"; "obu_xlayer_id {} activates sequence header {} while sequence header {} is still active for the same coded video sequence; only one sequence header may remain active until a CLK starts a new coded video sequence", x.get(), sid.get(), frame.previous_sequence.map_or(0, SequenceHeaderId::get));
         let (prev, newly) = (frame.previous_sequence, self.confirmed_x.insert(x));
         (self.confirmed_cvs[xi], self.confirmed_tu[xi]) =
             (self.cvs.started_tu[xi], Some(self.cvs.tu_index));
@@ -109,9 +109,9 @@ impl ValidatorContext {
 
     pub(super) fn observe_frame_header_copy(
         &mut self,
-        obu: &Env<'_>,
+        obu: &ObuEnvelope<'_>,
         frame: &FrameFacts,
-        rep: &mut Rep,
+        rep: &mut ValidationReport,
     ) {
         let b = opt_or!(frame.boundary);
         let x = obu.header.extended_layer_id;
@@ -163,11 +163,11 @@ impl ValidatorContext {
 
     fn check_sequence_reference(
         &self,
-        obu: &Env<'_>,
+        obu: &ObuEnvelope<'_>,
         prefix: &FrameHeaderPrefix,
         reference: SequenceReference,
-        opt: &Opt,
-        rep: &mut Rep,
+        opt: &ValidationOptions,
+        rep: &mut ValidationReport,
     ) {
         let (x, off) = (obu.header.extended_layer_id, obu.offset);
         match reference {
@@ -201,20 +201,20 @@ impl ValidatorContext {
 }
 
 fn frame_core_checks(
-    obu: &Env<'_>,
+    obu: &ObuEnvelope<'_>,
     parsed: Result<&FrameHeaderCore, &Error>,
     seq: &SequenceHeader,
     mfh: Option<&MultiFrameHeaderRecord>,
     allocs: &mut FrameAllocations,
     st: &LayerHls,
-    rep: &mut Rep,
+    rep: &mut ValidationReport,
 ) -> (Option<u8>, u16) {
     let (off, ty) = (obu.offset, obu.header.obu_type);
     check_err!(ty == ObuType::RasFrame && seq.inter.long_term_frame_id_bits == 0 => rep, off, "frame-header/ras-requires-long-term-frame-id-bits", "6.4.6"; "OBU_RAS_FRAME is present, but the active sequence header has long_term_frame_id_bits == 0");
     if matches!(ty, ObuType::Switch | ObuType::RasFrame) {
         let cur = obu.header.embedded_layer_id;
         for raw in 0..MAX_NUM_MLAYERS {
-            let m = MId::from_bits(raw as u8);
+            let m = EmbeddedLayerId::from_bits(raw as u8);
             check_err!(m != cur && seq.general.mlayer_dependency_map.depends_on(cur, m) => rep, off, "frame-header/switch-or-ras-mlayer-dependency-not-self-contained", "6.4.1"; "{} with obu_mlayer_id {} has MLayerDependencyMap[{}][{}] != 0 in the active sequence header, but a SWITCH / RAS frame must not depend on any other embedded layer", ty.spec_name(), cur.get(), cur.get(), m.get());
         }
     }
@@ -320,7 +320,7 @@ fn frame_core_checks(
     (fg_slot, qm_mask)
 }
 
-fn check_fh_copy(obu: &Env<'_>, rec: &FhCopyRec, rep: &mut Rep) {
+fn check_fh_copy(obu: &ObuEnvelope<'_>, rec: &FhCopyRec, rep: &mut ValidationReport) {
     let mut r = BitReader::new(obu.payload, obu.payload_offset());
     if r.read_bit().ok() != Some(0) {
         return;
@@ -362,7 +362,7 @@ fn check_fh_copy(obu: &Env<'_>, rec: &FhCopyRec, rep: &mut Rep) {
 
 fn record_first_fh(
     slot: &mut Option<FhCopyRec>,
-    obu: &Env<'_>,
+    obu: &ObuEnvelope<'_>,
     core: Option<&FrameHeaderCore>,
 ) -> bool {
     let c = opt_or!(core => false);

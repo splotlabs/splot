@@ -18,16 +18,16 @@ pub(super) enum TuPhase {
 #[derive(Debug, Default)]
 pub(super) struct TemporalUnitState {
     phase: TuPhase,
-    cur_x: Option<XId>,
+    cur_x: Option<ExtendedLayerId>,
     rep_missing: bool,
     saw_obu: bool,
-    delim_off: Option<Off>,
+    delim_off: Option<ByteOffset>,
     saw_suf: bool,
     frame_started: XLayerSet,
 }
 
 impl TemporalUnitState {
-    pub(super) fn observe_obu(&mut self, obu: &Env<'_>, rep: &mut Rep) {
+    pub(super) fn observe_obu(&mut self, obu: &ObuEnvelope<'_>, rep: &mut ValidationReport) {
         let (ty, x, off) = (
             obu.header.obu_type,
             obu.header.extended_layer_id,
@@ -81,19 +81,19 @@ impl TemporalUnitState {
         }
     }
 
-    pub(super) fn finish(&self, rep: &mut Rep) {
+    pub(super) fn finish(&self, rep: &mut ValidationReport) {
         if let (TuPhase::Global, Some(off)) = (self.phase, self.delim_off) {
             emit_err!(rep, off, "obu-order/temporal-unit-without-coded-layer", "7.3.1"; "a temporal unit must contain at least one coded output frame unit; this one ends without a coded extended layer unit (the stream may be truncated)");
         }
     }
 
-    fn missing_delim_once(&mut self, obu: &Env<'_>, rep: &mut Rep) {
+    fn missing_delim_once(&mut self, obu: &ObuEnvelope<'_>, rep: &mut ValidationReport) {
         if !core::mem::replace(&mut self.rep_missing, true) {
             emit_err!(rep, obu.offset, "obu-order/temporal-unit-missing-delimiter", "7.3.7"; "{} appears before a global OBU_TEMPORAL_DELIMITER starts the temporal unit", obu.header.obu_type.spec_name());
         }
     }
 
-    fn observe_global_prefix(&self, obu: &Env<'_>, rep: &mut Rep) {
+    fn observe_global_prefix(&self, obu: &ObuEnvelope<'_>, rep: &mut ValidationReport) {
         let name = obu.header.obu_type.spec_name();
         if self.saw_suf {
             emit_err!(rep, obu.offset, "obu-order/global-hls-after-metadata-suffix", "7.3.7"; "{name} with GLOBAL_XLAYER_ID appears after a global suffix metadata OBU (metadata_is_suffix == 1); the global HLS prefix region must precede the coded extended layer units and their suffix metadata");
@@ -102,7 +102,7 @@ impl TemporalUnitState {
         }
     }
 
-    fn observe_coded(&mut self, obu: &Env<'_>, rep: &mut Rep) {
+    fn observe_coded(&mut self, obu: &ObuEnvelope<'_>, rep: &mut ValidationReport) {
         let (x, ty, off) = (
             obu.header.extended_layer_id,
             obu.header.obu_type,
@@ -130,7 +130,7 @@ impl TemporalUnitState {
     }
 }
 
-pub(super) fn requires_active_sequence(obu: &Env<'_>) -> bool {
+pub(super) fn requires_active_sequence(obu: &ObuEnvelope<'_>) -> bool {
     !obu.header.extended_layer_id.is_global()
         && !matches!(
             obu.header.obu_type,
@@ -143,14 +143,14 @@ pub(super) fn requires_active_sequence(obu: &Env<'_>) -> bool {
                 | ObuType::AtlasSegment
         )
 }
-pub(super) fn metadata_is_suffix(obu: &Env<'_>) -> Option<bool> {
+pub(super) fn metadata_is_suffix(obu: &ObuEnvelope<'_>) -> Option<bool> {
     obu.payload.first().map(|&b| (b & 0x80) != 0)
 }
 
 /// A finding that waits for the end of the temporal unit.
 #[derive(Debug)]
 struct Deferred {
-    layer: XId,
+    layer: ExtendedLayerId,
     /// The finding applies only when the layer starts no CVS in the temporal unit.
     cvs_scoped: bool,
     finding: Diagnostic,
@@ -159,7 +159,7 @@ struct Deferred {
 }
 
 impl Deferred {
-    fn settle(self, started: bool, rep: &mut Rep) {
+    fn settle(self, started: bool, rep: &mut ValidationReport) {
         let finding = if self.cvs_scoped == started {
             self.on_drop
         } else {
@@ -171,7 +171,7 @@ impl Deferred {
     }
 }
 
-fn push_with_omitted(mut finding: Diagnostic, omitted: usize, rep: &mut Rep) {
+fn push_with_omitted(mut finding: Diagnostic, omitted: usize, rep: &mut ValidationReport) {
     if omitted > 0 {
         finding.message = format!(
             "{} (and {omitted} more violations of this rule)",
@@ -184,12 +184,12 @@ fn push_with_omitted(mut finding: Diagnostic, omitted: usize, rep: &mut Rep) {
 /// The violations that one OBU causes with earlier ones. Each layer and rule has one finding, with
 /// the first violation and the number of the others.
 #[derive(Debug, Default)]
-pub(super) struct Conflicts(BTreeMap<(XId, bool, &'static str), (Diagnostic, usize)>);
+pub(super) struct Conflicts(BTreeMap<(ExtendedLayerId, bool, &'static str), (Diagnostic, usize)>);
 
 impl Conflicts {
     pub(super) fn add(
         &mut self,
-        layer: XId,
+        layer: ExtendedLayerId,
         same_tu: bool,
         rule: &'static str,
         finding: impl FnOnce(&'static str) -> Diagnostic,
@@ -200,7 +200,7 @@ impl Conflicts {
             .or_insert_with(|| (finding(rule), 0));
     }
 
-    pub(super) fn report(self, cvs: &mut CvsTracker, rep: &mut Rep) {
+    pub(super) fn report(self, cvs: &mut CvsTracker, rep: &mut ValidationReport) {
         for ((layer, same_tu, _), (finding, omitted)) in self.0 {
             if same_tu {
                 push_with_omitted(finding, omitted, rep);
@@ -221,7 +221,7 @@ pub(super) struct CvsTracker {
 }
 
 impl CvsTracker {
-    pub(super) fn start_cvs(&mut self, x: XId, rep: &mut Rep) {
+    pub(super) fn start_cvs(&mut self, x: ExtendedLayerId, rep: &mut ValidationReport) {
         let i = usize::from(x.get());
         if self.started_tu[i] != Some(self.tu_index) {
             self.gen_cnt += 1;
@@ -232,23 +232,29 @@ impl CvsTracker {
             deferred.settle(true, rep);
         }
     }
-    pub(super) fn gen_epoch(&self, x: XId) -> u64 {
+    pub(super) fn gen_epoch(&self, x: ExtendedLayerId) -> u64 {
         if x.is_global() {
             self.gen_cnt
         } else {
             self.gen_for[usize::from(x.get())]
         }
     }
-    pub(super) fn defer_or_emit(&mut self, x: XId, rec_tu: u64, d: Diagnostic, rep: &mut Rep) {
+    pub(super) fn defer_or_emit(
+        &mut self,
+        x: ExtendedLayerId,
+        rec_tu: u64,
+        d: Diagnostic,
+        rep: &mut ValidationReport,
+    ) {
         self.defer_or_emit_rep(x, rec_tu, d, None, rep);
     }
     pub(super) fn defer_or_emit_rep(
         &mut self,
-        x: XId,
+        x: ExtendedLayerId,
         rec_tu: u64,
         d: Diagnostic,
         on_drop: Option<Diagnostic>,
-        rep: &mut Rep,
+        rep: &mut ValidationReport,
     ) {
         if rec_tu == self.tu_index {
             rep.push(d);
@@ -260,7 +266,7 @@ impl CvsTracker {
     /// counts the findings with the same layer and rule as a later one.
     pub(super) fn defer(
         &mut self,
-        layer: XId,
+        layer: ExtendedLayerId,
         cvs_scoped: bool,
         finding: Diagnostic,
         on_drop: Option<Diagnostic>,
@@ -281,7 +287,7 @@ impl CvsTracker {
             omitted,
         });
     }
-    pub(super) fn flush(&mut self, rep: &mut Rep) {
+    pub(super) fn flush(&mut self, rep: &mut ValidationReport) {
         if self.pending.is_empty() {
             return;
         }
@@ -298,7 +304,7 @@ impl CvsTracker {
             deferred.settle(started, rep);
         }
     }
-    pub(super) fn drop_rules(&mut self, x: XId, ids: &[&str]) {
+    pub(super) fn drop_rules(&mut self, x: ExtendedLayerId, ids: &[&str]) {
         self.pending.retain(|e| {
             !((e.layer == x || e.layer.is_global()) && ids.contains(&e.finding.rule_id.as_str()))
         });
@@ -310,8 +316,8 @@ impl ValidatorContext {
         &mut self,
         eos: bool,
         structure: &[StructureFact],
-        opt: &Opt,
-        rep: &mut Rep,
+        opt: &ValidationOptions,
+        rep: &mut ValidationReport,
     ) {
         let done = self.cvs.tu_index;
         if eos {
@@ -332,7 +338,7 @@ impl ValidatorContext {
         if eos {
             for x in 0u8..32 {
                 if !self.scan_scopes[usize::from(x)].is_empty() {
-                    self.flush_scan_scope(XId::from_bits(x), u64::MAX, rep);
+                    self.flush_scan_scope(ExtendedLayerId::from_bits(x), u64::MAX, rep);
                 }
             }
             self.tc_pend.clear();
@@ -352,10 +358,10 @@ impl ValidatorContext {
 
     pub(super) fn observe_cvs_boundary_events(
         &mut self,
-        obu: &Env<'_>,
+        obu: &ObuEnvelope<'_>,
         previous_unit: Option<&UnitFacts>,
-        opt: &Opt,
-        rep: &mut Rep,
+        opt: &ValidationOptions,
+        rep: &mut ValidationReport,
     ) {
         let (x, ty) = (obu.header.extended_layer_id, obu.header.obu_type);
         match ty {
@@ -380,7 +386,7 @@ impl ValidatorContext {
         }
     }
 
-    fn start_cvs_for_xlayer(&mut self, x: XId, rep: &mut Rep) {
+    fn start_cvs_for_xlayer(&mut self, x: ExtendedLayerId, rep: &mut ValidationReport) {
         self.cvs.start_cvs(x, rep);
         let tu = self.cvs.tu_index;
         let ci_st = self.ci_first_celu[usize::from(x.get())].get_or_insert_default();
@@ -410,9 +416,9 @@ impl ValidatorContext {
     pub(super) fn note_frame_rap_refs(
         &mut self,
         prefix: &FrameHeaderPrefix,
-        res: Option<SeqId>,
-        x: XId,
-        off: Off,
+        res: Option<SequenceHeaderId>,
+        x: ExtendedLayerId,
+        off: ByteOffset,
     ) {
         if !prefix.cur_mfh_id.is_zero()
             && prefix.cur_mfh_id.in_range()
@@ -431,7 +437,7 @@ impl ValidatorContext {
         }
     }
 
-    pub(super) fn note_seq_lcr_rap_ref(&mut self, obu: &Env<'_>, id: u8) {
+    pub(super) fn note_seq_lcr_rap_ref(&mut self, obu: &ObuEnvelope<'_>, id: u8) {
         if id == 0 {
             return;
         }
@@ -449,13 +455,13 @@ impl ValidatorContext {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum RapHlsKey {
-    Seq(XId, u32),
-    Mfh(XId, u32),
+    Seq(ExtendedLayerId, u32),
+    Mfh(ExtendedLayerId, u32),
     Ops(u8, u8),
     Lcr(u8, u8),
     Atlas(u8, u8),
-    Fg(XId, u8),
-    Qm(XId, u8),
+    Fg(ExtendedLayerId, u8),
+    Qm(ExtendedLayerId, u8),
 }
 
 /// The random access points for which the use of one HLS object needs no check.
@@ -493,7 +499,7 @@ type RapHistory = BTreeMap<u64, bool>;
 pub(super) struct RapReplayTracker {
     objects: BTreeMap<RapHlsKey, ReplayState>,
     resent: BTreeMap<RapHlsKey, XLayerSet>,
-    pending: Vec<(RapHlsKey, XId, XLayerSet, Off)>,
+    pending: Vec<(RapHlsKey, ExtendedLayerId, XLayerSet, ByteOffset)>,
     pub(super) cur_rap: XLayerSet,
     pub(super) cur_leading: XLayerSet,
     history: [RapHistory; 32],
@@ -509,10 +515,10 @@ macro_rules! rap_match {
 }
 
 impl RapReplayTracker {
-    pub(super) fn note_resend(&mut self, k: RapHlsKey, x: XId) {
+    pub(super) fn note_resend(&mut self, k: RapHlsKey, x: ExtendedLayerId) {
         self.resent.entry(k).or_default().insert(x);
     }
-    pub(super) fn note_ref(&mut self, k: RapHlsKey, x: XId, off: Off) {
+    pub(super) fn note_ref(&mut self, k: RapHlsKey, x: ExtendedLayerId, off: ByteOffset) {
         self.pending
             .push((k, x, self.resent.get(&k).copied().unwrap_or_default(), off));
     }
@@ -551,7 +557,12 @@ impl RapReplayTracker {
         }
     }
 
-    pub(super) fn complete_tu(&mut self, tu: u64, opt: &Opt, rep: &mut Rep) {
+    pub(super) fn complete_tu(
+        &mut self,
+        tu: u64,
+        opt: &ValidationOptions,
+        rep: &mut ValidationReport,
+    ) {
         use RapHlsKey as K;
         let lead = !self.cur_leading.is_empty();
         if !self.cur_rap.is_empty() {
@@ -612,9 +623,11 @@ fn rap_suppressed(key: RapHlsKey, ext: &ExternalHlsMode) -> bool {
         ExternalHlsMode::Disabled => false,
         ExternalHlsMode::Objects(o) => match key {
             RapHlsKey::Seq(x, id) => {
-                SeqId::try_new(id).is_some_and(|id| o.sequences.contains_key(&(x, id)))
+                SequenceHeaderId::try_new(id).is_some_and(|id| o.sequences.contains_key(&(x, id)))
             }
-            RapHlsKey::Ops(x, id) => o.operating_points.contains_key(&(XId::from_bits(x), id)),
+            RapHlsKey::Ops(x, id) => o
+                .operating_points
+                .contains_key(&(ExtendedLayerId::from_bits(x), id)),
             _ => false,
         },
     }
@@ -626,18 +639,18 @@ mod tests {
 
     /// Runs a long stream of random access points. Returns the number of findings.
     fn run(units: u64, resend: impl Fn(u64) -> bool, refer: impl Fn(u64) -> bool) -> usize {
-        let x = XId::from_bits(0);
+        let x = ExtendedLayerId::from_bits(0);
         let key = RapHlsKey::Seq(x, 0);
-        let (mut tracker, mut rep) = (RapReplayTracker::default(), Rep::default());
+        let (mut tracker, mut rep) = (RapReplayTracker::default(), ValidationReport::default());
         for tu in 0..units {
             tracker.cur_rap.insert(x);
             if resend(tu) {
                 tracker.note_resend(key, x);
             }
             if refer(tu) {
-                tracker.note_ref(key, x, Off::new(tu));
+                tracker.note_ref(key, x, ByteOffset::new(tu));
             }
-            tracker.complete_tu(tu, &Opt::default(), &mut rep);
+            tracker.complete_tu(tu, &ValidationOptions::default(), &mut rep);
             let state = &tracker.objects[&key];
             assert!(state.done.len() <= HISTORY_LIMIT);
             assert!(tracker.history_any.len() <= HISTORY_LIMIT);

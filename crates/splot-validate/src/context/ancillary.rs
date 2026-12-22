@@ -8,17 +8,17 @@ use splot_core::hls_state::ancillary::{FrameQmViolation, QmObserveViolation, QmS
 use super::*;
 
 pub(super) type QuantizerMatrixState = QmSlotTable<()>;
-pub(super) type FgmSlot = (u32, MId, TId);
-pub(super) type CiRec = (ContentInterpretation, Off, u64, bool, bool);
-pub(super) type HdrRec = (HdrAssociation, bool, MetadataPayload, Off, u64);
-pub(super) type ScanObs = (u8, Off, u64, [u8; 32]);
+pub(super) type FgmSlot = (u32, EmbeddedLayerId, TemporalLayerId);
+pub(super) type CiRec = (ContentInterpretation, ByteOffset, u64, bool, bool);
+pub(super) type HdrRec = (HdrAssociation, bool, MetadataPayload, ByteOffset, u64);
+pub(super) type ScanObs = (u8, ByteOffset, u64, [u8; 32]);
 
 pub(super) fn frame_qm_ref_checks(
     qm: &SetupQmParams,
     seq: &SequenceHeader,
     st: &QuantizerMatrixState,
-    obu: &Env<'_>,
-    rep: &mut Rep,
+    obu: &ObuEnvelope<'_>,
+    rep: &mut ValidationReport,
 ) -> u16 {
     use FrameQmViolation as V;
     let (fm, ft, off) = (
@@ -40,8 +40,8 @@ pub(super) fn frame_fg_ref_checks(
     fg: splot_core::headers::frame::FilmGrainConfig,
     avail: &[Option<FgmSlot>; MAX_FILM_GRAIN],
     seq: &SequenceHeader,
-    obu: &Env<'_>,
-    rep: &mut Rep,
+    obu: &ObuEnvelope<'_>,
+    rep: &mut ValidationReport,
 ) -> Option<u8> {
     if !fg.apply_grain {
         return None;
@@ -68,7 +68,7 @@ pub(super) fn frame_fg_ref_checks(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HdrAssociation {
     Universal,
-    XLayerWide(XId),
+    XLayerWide(ExtendedLayerId),
     Masks([u8; 32]),
 }
 
@@ -91,7 +91,7 @@ impl HdrAssociation {
             }
         }
     }
-    fn scope(&self) -> XId {
+    fn scope(&self) -> ExtendedLayerId {
         match self {
             Self::Universal => GLOBAL_XLAYER_ID,
             Self::XLayerWide(x) => *x,
@@ -100,7 +100,7 @@ impl HdrAssociation {
                 match (it.next(), it.next()) {
                     (Some((x, _)), None) => u8::try_from(x)
                         .ok()
-                        .map_or(GLOBAL_XLAYER_ID, XId::from_bits),
+                        .map_or(GLOBAL_XLAYER_ID, ExtendedLayerId::from_bits),
                     _ => GLOBAL_XLAYER_ID,
                 }
             }
@@ -124,14 +124,14 @@ impl HdrAssociation {
                 .unwrap_or_else(|| "all layers".to_owned()),
         }
     }
-    pub(super) fn touches_xlayer(&self, x: XId) -> bool {
+    pub(super) fn touches_xlayer(&self, x: ExtendedLayerId) -> bool {
         match self {
             Self::Universal => true,
             Self::XLayerWide(v) => *v == x,
             Self::Masks(m) => m[usize::from(x.get())] != 0,
         }
     }
-    fn includes_pair(&self, x: XId, m: MId) -> bool {
+    fn includes_pair(&self, x: ExtendedLayerId, m: EmbeddedLayerId) -> bool {
         match self {
             Self::Universal => true,
             Self::XLayerWide(v) => *v == x,
@@ -141,7 +141,7 @@ impl HdrAssociation {
 }
 
 fn derive_hdr_assoc(
-    obu: &Env<'_>,
+    obu: &ObuEnvelope<'_>,
     lid: u8,
     xmap: Option<u32>,
     mmaps: &[u8],
@@ -198,15 +198,21 @@ fn max_pic_per_sec(t: TimingInfo) -> u64 {
     };
     u64::from(t.time_scale).div_ceil(ticks)
 }
-fn targets_cvs(t: Option<&HdrAssociation>, scope: XId, x: XId) -> bool {
+fn targets_cvs(t: Option<&HdrAssociation>, scope: ExtendedLayerId, x: ExtendedLayerId) -> bool {
     t.map_or(scope.is_global() || scope == x, |a| a.touches_xlayer(x))
 }
 fn add_scan_ci(
     found: &mut Conflicts,
     (val, req): (u8, u8),
     (est, bad): (u8, bool),
-    (cx, cm, moff, coff, at): (XId, MId, Off, Off, Off),
-    (dx, same_tu): (XId, bool),
+    (cx, cm, moff, coff, at): (
+        ExtendedLayerId,
+        EmbeddedLayerId,
+        ByteOffset,
+        ByteOffset,
+        ByteOffset,
+    ),
+    (dx, same_tu): (ExtendedLayerId, bool),
 ) -> bool {
     let (m1, m2) = (est != 0 && est != req, matches!(val, 7 | 8) && bad);
     if m1 {
@@ -220,7 +226,7 @@ fn add_scan_ci(
 fn add_tc_n_frames(
     found: &mut Conflicts,
     (nf, max): (u16, u64),
-    (cx, cm, coff, moff): (XId, MId, Off, Off),
+    (cx, cm, coff, moff): (ExtendedLayerId, EmbeddedLayerId, ByteOffset, ByteOffset),
     same_tu: bool,
 ) {
     found.add(cx, same_tu, "metadata/timecode-n-frames-exceeds-rate", |id| diag_err!(moff, id, "6.16.7"; "n_frames {nf} (timecode metadata at byte {moff}) must be less than maxPicPerSecond {max} = ceil(time_scale / TicksPerPicture), which the content interpretation timing_info() for obu_xlayer_id {} / obu_mlayer_id {} (at byte {coff}) establishes with ci_timing_info_present_flag 1", cx.get(), cm.get()));
@@ -229,9 +235,9 @@ fn add_tc_n_frames(
 impl ValidatorContext {
     pub(super) fn apply_qm_reset(
         &mut self,
-        obu: &Env<'_>,
+        obu: &ObuEnvelope<'_>,
         first_pic: bool,
-        resolved: Option<SeqId>,
+        resolved: Option<SequenceHeaderId>,
         core: Option<&FrameHeaderCore>,
     ) {
         let x = obu.header.extended_layer_id;
@@ -260,7 +266,12 @@ impl ValidatorContext {
         }
     }
 
-    pub(super) fn observe_qm(&mut self, obu: &Env<'_>, qm: &QuantizerMatrixObu, rep: &mut Rep) {
+    pub(super) fn observe_qm(
+        &mut self,
+        obu: &ObuEnvelope<'_>,
+        qm: &QuantizerMatrixObu,
+        rep: &mut ValidationReport,
+    ) {
         let (x, off) = (obu.header.extended_layer_id, obu.offset);
         if let Some(st) = self.hls.layer(x) {
             match st.qm.check_observe(qm) {
@@ -297,7 +308,12 @@ impl ValidatorContext {
         }
     }
 
-    pub(super) fn observe_fg(&mut self, obu: &Env<'_>, fg: &FilmGrainObu, rep: &mut Rep) {
+    pub(super) fn observe_fg(
+        &mut self,
+        obu: &ObuEnvelope<'_>,
+        fg: &FilmGrainObu,
+        rep: &mut ValidationReport,
+    ) {
         let (x, off) = (obu.header.extended_layer_id, obu.offset);
         check_err!(fg.update_flags == 0 => rep, off, "film-grain/update-flags-zero", "6.13"; "fgm_update_flags must not be 0");
         check_err!(fg.chroma_idc > 3 => rep, off, "film-grain/chroma-idc-out-of-range", "6.13"; "fgm_chroma_idc {} must be <= 3", fg.chroma_idc);
@@ -340,7 +356,7 @@ impl ValidatorContext {
         }
     }
 
-    pub(super) fn observe_ci_rap(&mut self, x: XId) {
+    pub(super) fn observe_ci_rap(&mut self, x: ExtendedLayerId) {
         self.ci_rap_tu[usize::from(x.get())] = Some(self.cvs.tu_index);
         self.cvs.drop_rules(
             x,
@@ -352,7 +368,7 @@ impl ValidatorContext {
         );
     }
 
-    pub(super) fn repair_post_rap_ci(&mut self, x: XId, rep: &mut Rep) {
+    pub(super) fn repair_post_rap_ci(&mut self, x: ExtendedLayerId, rep: &mut ValidationReport) {
         let (xi, tu) = (usize::from(x.get()), self.cvs.tu_index);
         if self.repaired_rap_tu[xi] == Some(tu) {
             return;
@@ -375,7 +391,12 @@ impl ValidatorContext {
         }
     }
 
-    pub(super) fn observe_ci(&mut self, obu: &Env<'_>, ci: ContentInterpretation, rep: &mut Rep) {
+    pub(super) fn observe_ci(
+        &mut self,
+        obu: &ObuEnvelope<'_>,
+        ci: ContentInterpretation,
+        rep: &mut ValidationReport,
+    ) {
         let (x, m, tu, off) = (
             obu.header.extended_layer_id,
             obu.header.embedded_layer_id,
@@ -430,7 +451,7 @@ impl ValidatorContext {
         }
     }
 
-    pub(super) fn resolve_ci_first_celu(&mut self, tu: u64, rep: &mut Rep) {
+    pub(super) fn resolve_ci_first_celu(&mut self, tu: u64, rep: &mut ValidationReport) {
         if self.ci_in_tu_x.is_empty() {
             return;
         }
@@ -441,7 +462,7 @@ impl ValidatorContext {
                 let (Some(off), Ok(mu)) = (off, u8::try_from(m)) else {
                     continue;
                 };
-                let ml = MId::from_bits(mu);
+                let ml = EmbeddedLayerId::from_bits(mu);
                 let st = self.ci_first_celu[xi].get_or_insert_default();
                 let Some(ftu) = st.0 else { continue };
                 if tu == ftu {
@@ -455,12 +476,12 @@ impl ValidatorContext {
 
     pub(super) fn observe_meta_unit(
         &mut self,
-        obu: &Env<'_>,
+        obu: &ObuEnvelope<'_>,
         lid: u8,
         xm: Option<u32>,
         mm: &[u8],
         u: &MetadataUnit,
-        rep: &mut Rep,
+        rep: &mut ValidationReport,
     ) {
         match &u.payload {
             MetadataPayload::HdrCll(_) | MetadataPayload::HdrMdcv(_) => {
@@ -484,11 +505,11 @@ impl ValidatorContext {
 
     fn check_hdr_unit(
         &mut self,
-        obu: &Env<'_>,
+        obu: &ObuEnvelope<'_>,
         assoc: HdrAssociation,
         mdcv: bool,
         payload: &MetadataPayload,
-        rep: &mut Rep,
+        rep: &mut ValidationReport,
     ) {
         let (tu, off) = (self.cvs.tu_index, obu.offset);
         let (rep_rule, first_rule, sec, name) = if mdcv {
@@ -508,7 +529,7 @@ impl ValidatorContext {
         };
         if let HdrAssociation::Masks(masks) = assoc {
             let suf = metadata_is_suffix(obu) == Some(true);
-            let build = |late: &[(XId, MId)]| {
+            let build = |late: &[(ExtendedLayerId, EmbeddedLayerId)]| {
                 let list = late
                     .iter()
                     .map(|(x, m)| format!("obu_xlayer_id {} / obu_mlayer_id {}", x.get(), m.get()))
@@ -519,7 +540,7 @@ impl ValidatorContext {
             let mut eager = Vec::new();
             for (xi, &mask) in masks.iter().enumerate() {
                 let Ok(xu) = u8::try_from(xi) else { continue };
-                let xl = XId::from_bits(xu);
+                let xl = ExtendedLayerId::from_bits(xu);
                 let mut late = Vec::new();
                 for ml in MLayerSet::from_mask(mask).iter() {
                     if self
@@ -570,7 +591,12 @@ impl ValidatorContext {
         }
     }
 
-    fn check_scan_type(&mut self, obu: &Env<'_>, scan: MetadataScanType, rep: &mut Rep) {
+    fn check_scan_type(
+        &mut self,
+        obu: &ObuEnvelope<'_>,
+        scan: MetadataScanType,
+        rep: &mut ValidationReport,
+    ) {
         let val = scan.mps_pic_struct_type;
         let (req, gdesc) = opt_or!(pic_struct_group(val));
         let (sk, tu, off) = (obu.header.extended_layer_id, self.cvs.tu_index, obu.offset);
@@ -578,7 +604,7 @@ impl ValidatorContext {
             let (Some(base), Ok(xu)) = (obs.front(), u8::try_from(xi)) else {
                 continue;
             };
-            let key = XId::from_bits(xu);
+            let key = ExtendedLayerId::from_bits(xu);
             if (key == sk || key.is_global() || sk.is_global())
                 && let Some((breq, bdesc)) = pic_struct_group(base.0)
                 && breq != req
@@ -610,19 +636,19 @@ impl ValidatorContext {
 
     fn recheck_scan_after_ci(
         &mut self,
-        cx: XId,
-        cm: MId,
+        cx: ExtendedLayerId,
+        cm: EmbeddedLayerId,
         ci: &ContentInterpretation,
-        coff: Off,
+        coff: ByteOffset,
         repair: bool,
-        rep: &mut Rep,
+        rep: &mut ValidationReport,
     ) {
         let dec = scan_decisive(ci);
         if dec.0 == 0 && !dec.1 {
             return;
         }
         let ep = self.ci_rap_tu[usize::from(cx.get())].unwrap_or(0);
-        let keys: &[XId] = if cx.is_global() {
+        let keys: &[ExtendedLayerId] = if cx.is_global() {
             &[GLOBAL_XLAYER_ID]
         } else {
             &[cx, GLOBAL_XLAYER_ID]
@@ -647,7 +673,12 @@ impl ValidatorContext {
         found.report(&mut self.cvs, rep);
     }
 
-    pub(super) fn flush_scan_scope(&mut self, sk: XId, keep_from: u64, rep: &mut Rep) {
+    pub(super) fn flush_scan_scope(
+        &mut self,
+        sk: ExtendedLayerId,
+        keep_from: u64,
+        rep: &mut ValidationReport,
+    ) {
         let est = self
             .cis
             .iter()
@@ -661,10 +692,10 @@ impl ValidatorContext {
 
     fn check_timecode(
         &mut self,
-        obu: &Env<'_>,
+        obu: &ObuEnvelope<'_>,
         tc: &MetadataTimecode,
         tgt: Option<HdrAssociation>,
-        rep: &mut Rep,
+        rep: &mut ValidationReport,
     ) {
         let (sx, tu, off) = (obu.header.extended_layer_id, self.cvs.tu_index, obu.offset);
         let pres = [
@@ -714,12 +745,12 @@ impl ValidatorContext {
 
     fn recheck_tc_after_ci(
         &mut self,
-        cx: XId,
-        cm: MId,
+        cx: ExtendedLayerId,
+        cm: EmbeddedLayerId,
         ci: &ContentInterpretation,
-        coff: Off,
+        coff: ByteOffset,
         repair: bool,
-        rep: &mut Rep,
+        rep: &mut ValidationReport,
     ) {
         let ti = opt_or!(ci.timing_info);
         let (max, ep) = (
@@ -740,7 +771,12 @@ impl ValidatorContext {
         found.report(&mut self.cvs, rep);
     }
 
-    pub(super) fn prune_tc_and_emit_pending(&mut self, x: XId, keep_from: u64, rep: &mut Rep) {
+    pub(super) fn prune_tc_and_emit_pending(
+        &mut self,
+        x: ExtendedLayerId,
+        keep_from: u64,
+        rep: &mut ValidationReport,
+    ) {
         self.tc_obs
             .retain(|o| o.2 >= keep_from || !targets_cvs(o.4.as_ref(), o.3, x));
         self.tc_inf

@@ -20,15 +20,15 @@ pub(super) use splot_core::hls_state::ops::{
 };
 
 pub(super) type CmvsTracker = splot_core::hls_state::cmvs::CmvsTracker<Diagnostic>;
-pub(super) type GlobalLcrRec = (std::sync::Arc<LcrGlobalInfo>, Off, u64);
-pub(super) type OpsRec = (u8, u8, Option<Off>, Vec<OpsExplicitEntry>);
+pub(super) type GlobalLcrRec = (std::sync::Arc<LcrGlobalInfo>, ByteOffset, u64);
+pub(super) type OpsRec = (u8, u8, Option<ByteOffset>, Vec<OpsExplicitEntry>);
 pub(super) type OpsAvailabilityStore = OpsStore<OpsRec>;
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct LcrDetails {
-    pub(super) maps: Option<(LcrEmbeddedLayerInfo, Off)>,
-    pub(super) ptl: Option<(LcrSeqProfileTierLevelInfo, Off)>,
-    pub(super) rep_info: Option<(LcrRepInfo, Off)>,
+    pub(super) maps: Option<(LcrEmbeddedLayerInfo, ByteOffset)>,
+    pub(super) ptl: Option<(LcrSeqProfileTierLevelInfo, ByteOffset)>,
+    pub(super) rep_info: Option<(LcrRepInfo, ByteOffset)>,
 }
 
 #[derive(Debug)]
@@ -40,10 +40,10 @@ pub(super) struct LcrAssoc(
     pub(super) LcrDetails,
 );
 
-fn lcr_key(x: XId, seq: SeqId, global: bool, id: u8, tag: u8) -> u64 {
+fn lcr_key(x: ExtendedLayerId, seq: SequenceHeaderId, global: bool, id: u8, tag: u8) -> u64 {
     u64::from_le_bytes([x.get(), seq.get(), u8::from(global), id, tag, 0, 0, 0])
 }
-pub(super) fn seq_tag(x: XId, seq: SeqId) -> u64 {
+pub(super) fn seq_tag(x: ExtendedLayerId, seq: SequenceHeaderId) -> u64 {
     u64::from(x.get()) | (u64::from(seq.get()) << 8)
 }
 
@@ -74,9 +74,9 @@ macro_rules! rep_checks {
 impl ValidatorContext {
     pub(super) fn observe_lcr(
         &mut self,
-        obu: &Env<'_>,
+        obu: &ObuEnvelope<'_>,
         rec: &LayerConfigurationRecord,
-        rep: &mut Rep,
+        rep: &mut ValidationReport,
     ) {
         let (x, off) = (obu.header.extended_layer_id, obu.offset);
         match rec {
@@ -96,7 +96,7 @@ impl ValidatorContext {
                 for p in &info.seq_ptl_infos {
                     self.hls
                         .glcr_details
-                        .entry((gid, XId::from_bits(p.xlayer_id)))
+                        .entry((gid, ExtendedLayerId::from_bits(p.xlayer_id)))
                         .or_default()
                         .ptl = Some((*p, off));
                 }
@@ -104,7 +104,7 @@ impl ValidatorContext {
                     let e = self
                         .hls
                         .glcr_details
-                        .entry((gid, XId::from_bits(p.xlayer_id)))
+                        .entry((gid, ExtendedLayerId::from_bits(p.xlayer_id)))
                         .or_default();
                     if let Some(emb) = &p.xlayer_info.embedded_layer_info {
                         e.maps = Some((emb.clone(), off));
@@ -158,7 +158,12 @@ impl ValidatorContext {
         }
     }
 
-    pub(super) fn check_seq_lcr_ref(&self, obu: &Env<'_>, id: u8, rep: &mut Rep) {
+    pub(super) fn check_seq_lcr_ref(
+        &self,
+        obu: &ObuEnvelope<'_>,
+        id: u8,
+        rep: &mut ValidationReport,
+    ) {
         let x = obu.header.extended_layer_id;
         if id == 0 || self.hls.llcr_parents.contains_key(&(x, id)) {
             return;
@@ -173,7 +178,7 @@ impl ValidatorContext {
 
     fn activated_glcr_where(
         &self,
-        accept: impl Fn(XId, &GlobalLcrRec) -> bool,
+        accept: impl Fn(ExtendedLayerId, &GlobalLcrRec) -> bool,
     ) -> Option<(u8, &GlobalLcrRec)> {
         self.confirmed_x.iter().find_map(|x| {
             let (sid, _) = self.agreement_activation_for(x)?;
@@ -183,7 +188,7 @@ impl ValidatorContext {
         })
     }
 
-    pub(super) fn activate_glcr_ref(&mut self, x: XId, seq: SeqId) {
+    pub(super) fn activate_glcr_ref(&mut self, x: ExtendedLayerId, seq: SequenceHeaderId) {
         self.glcr_keys_in_tu |= 1 << x.get();
         let a = self.lcr_assoc.get(&(x, seq));
         self.active_glcr_ref[usize::from(x.get())] = Some((
@@ -193,7 +198,7 @@ impl ValidatorContext {
         ));
     }
 
-    pub(super) fn resolve_glcr_group_agreement(&mut self, tu: u64, rep: &mut Rep) {
+    pub(super) fn resolve_glcr_group_agreement(&mut self, tu: u64, rep: &mut ValidationReport) {
         let keys = core::mem::take(&mut self.glcr_keys_in_tu);
         let facts = opt_or!(self.cmvs.last_completed);
         let act_g = keys != 0
@@ -246,8 +251,8 @@ impl ValidatorContext {
         gid: u8,
         g: &GlobalLcrRec,
         msdo: &MultistreamDecoderOperation,
-        moff: Off,
-        rep: &mut Rep,
+        moff: ByteOffset,
+        rep: &mut ValidationReport,
     ) {
         use MsdoLcrViolation as V;
         macro_rules! agree_map {
@@ -278,7 +283,7 @@ impl ValidatorContext {
         });
     }
 
-    pub(super) fn snapshot_lcr_assoc(&mut self, x: XId, sid: SeqId, id: u8) {
+    pub(super) fn snapshot_lcr_assoc(&mut self, x: ExtendedLayerId, sid: SequenceHeaderId, id: u8) {
         let assoc = if id == 0 {
             None
         } else if let Some(&p) = self.hls.llcr_parents.get(&(x, id)) {
@@ -312,7 +317,7 @@ impl ValidatorContext {
         }
     }
 
-    pub(super) fn check_activated_lcr(&mut self, x: XId, rep: &mut Rep) {
+    pub(super) fn check_activated_lcr(&mut self, x: ExtendedLayerId, rep: &mut ValidationReport) {
         let (sid, g) = opt_or!(self.confirmed_activation_for(x));
         let assoc = opt_or!(self.lcr_assoc.get(&(x, sid)));
         let (is_g, lid, xv, sv) = (assoc.0, assoc.1, x.get(), sid.get());
@@ -382,7 +387,12 @@ impl ValidatorContext {
         }
     }
 
-    pub(super) fn observe_ops(&mut self, obu: &Env<'_>, ops: &OperatingPointSet, rep: &mut Rep) {
+    pub(super) fn observe_ops(
+        &mut self,
+        obu: &ObuEnvelope<'_>,
+        ops: &OperatingPointSet,
+        rep: &mut ValidationReport,
+    ) {
         self.check_ops_semantics(obu, ops, rep);
         check_ops_level_tier_value_space(obu, ops, rep);
         self.check_ops_delay_sums(obu, ops, rep);
@@ -409,9 +419,9 @@ impl ValidatorContext {
 
     pub(super) fn check_ops_semantics(
         &self,
-        obu: &Env<'_>,
+        obu: &ObuEnvelope<'_>,
         ops: &OperatingPointSet,
-        rep: &mut Rep,
+        rep: &mut ValidationReport,
     ) {
         use OpsViolation as V;
         validate_ops_semantics(
@@ -431,12 +441,12 @@ impl ValidatorContext {
 
     pub(super) fn check_ops_entry(
         deps: &mut ReportedDeps,
-        off: Off,
+        off: ByteOffset,
         ops_id: u8,
         e: &OpsExplicitEntry,
-        sid: SeqId,
+        sid: SequenceHeaderId,
         g: &SequenceHeaderGeneral,
-        rep: &mut Rep,
+        rep: &mut ValidationReport,
     ) {
         let (st, ok, pi, x, sv) = (
             seq_tag(e.xlayer_id, sid),
@@ -455,7 +465,12 @@ impl ValidatorContext {
         }
     }
 
-    fn check_ops_delay_sums(&mut self, obu: &Env<'_>, ops: &OperatingPointSet, rep: &mut Rep) {
+    fn check_ops_delay_sums(
+        &mut self,
+        obu: &ObuEnvelope<'_>,
+        ops: &OperatingPointSet,
+        rep: &mut ValidationReport,
+    ) {
         let scope = (
             self.cvs.gen_epoch(ops.xlayer_id),
             self.ops.effective_reset_generation(ops.xlayer_id) + u64::from(ops.reset_flag),
@@ -507,7 +522,12 @@ impl ValidatorContext {
         }
     }
 
-    pub(super) fn check_seq_delay_sum(&mut self, x: XId, off: Off, rep: &mut Rep) {
+    pub(super) fn check_seq_delay_sum(
+        &mut self,
+        x: ExtendedLayerId,
+        off: ByteOffset,
+        rep: &mut ValidationReport,
+    ) {
         let (sid, g) = opt_or!(self.agreement_activation_for(x));
         let xi = usize::from(x.get());
         let Some(info) = g.decoder_model_info else {
@@ -526,9 +546,9 @@ impl ValidatorContext {
 
     pub(super) fn observe_brt(
         &mut self,
-        obu: &Env<'_>,
+        obu: &ObuEnvelope<'_>,
         brt: &splot_core::headers::buffer_removal_timing::BufferRemovalTiming,
-        rep: &mut Rep,
+        rep: &mut ValidationReport,
     ) {
         let (id, cnt) = opt_or!(brt.ops_reference());
         let x = obu.header.extended_layer_id;
@@ -547,7 +567,7 @@ impl ValidatorContext {
         }
     }
 
-    pub(super) fn complete_msdo_tu(&mut self, rep: &mut Rep) {
+    pub(super) fn complete_msdo_tu(&mut self, rep: &mut ValidationReport) {
         self.allocs.complete_tu(self.msdo_tu_rap, rep);
         let rap = core::mem::take(&mut self.msdo_tu_rap);
         for (fp, off) in core::mem::take(&mut self.msdo_tu_fps) {
@@ -558,9 +578,9 @@ impl ValidatorContext {
 
     pub(super) fn observe_msdo(
         &mut self,
-        obu: &Env<'_>,
+        obu: &ObuEnvelope<'_>,
         msdo: Option<MultistreamDecoderOperation>,
-        rep: &mut Rep,
+        rep: &mut ValidationReport,
     ) {
         (self.allocs.saw_msdo, self.allocs.latest) = (true, msdo);
         let msdo = opt_or!(msdo);
@@ -587,7 +607,7 @@ impl ValidatorContext {
         }
     }
 
-    pub(super) fn check_substream_max(&mut self, x: XId, rep: &mut Rep) {
+    pub(super) fn check_substream_max(&mut self, x: ExtendedLayerId, rep: &mut ValidationReport) {
         let (cs, _, moff) = opt_or!(self.msdo_max.as_ref());
         let (c, moff) = (opt_or!(cs[usize::from(x.get())]), *moff);
         let (sid, g) = opt_or!(self.confirmed_activation_for(x));
@@ -627,7 +647,7 @@ impl ValidatorContext {
             })
     }
 
-    pub(super) fn resolve_deferred_cmvs_checks(&mut self, rep: &mut Rep) {
+    pub(super) fn resolve_deferred_cmvs_checks(&mut self, rep: &mut ValidationReport) {
         if self.cmvs.committed_inside()
             && let Some(moff) = self.msdo_max.as_ref().filter(|m| !m.1).map(|m| m.2)
         {
@@ -676,7 +696,12 @@ impl ValidatorContext {
         }
     }
 
-    pub(super) fn check_monotonic_order(&mut self, x: XId, off: Off, rep: &mut Rep) {
+    pub(super) fn check_monotonic_order(
+        &mut self,
+        x: ExtendedLayerId,
+        off: ByteOffset,
+        rep: &mut ValidationReport,
+    ) {
         let verdict = self.cmvs.monotonic_verdict();
         if matches!(verdict, MonotonicVerdict::Skip) {
             return;
@@ -684,7 +709,7 @@ impl ValidatorContext {
         let (_, g) = opt_or!(self.agreement_activation_for(x));
         let flag = g.monotonic_output_order_flag;
         let mut diffs = Vec::new();
-        for other in (0..32).map(XId::from_bits) {
+        for other in (0..32).map(ExtendedLayerId::from_bits) {
             if other != x
                 && let Some((_, og)) = self.agreement_activation_for(other)
                 && og.monotonic_output_order_flag != flag
@@ -704,10 +729,10 @@ impl ValidatorContext {
 
 fn ops_delay_diag(
     intra: bool,
-    (x, ops_id, op_idx): (XId, u8, u8),
+    (x, ops_id, op_idx): (ExtendedLayerId, u8, u8),
     prev: u64,
     sum: u64,
-    off: Off,
+    off: ByteOffset,
 ) -> Diagnostic {
     let (sev, id, detail) = if intra {
         (
