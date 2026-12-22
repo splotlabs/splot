@@ -11,7 +11,7 @@
 
 use fearless_simd::{
     Bytes as _, Simd, SimdBase, SimdCombine as _, SimdInt, SimdIntWiden as _, SimdMask as _,
-    SimdNarrow as _, SimdSplit as _, SimdWiden as _, u8x16, u16x16, u32x4, u64x2,
+    SimdNarrow as _, SimdSplit as _, SimdWiden as _, u8x16, u16x8, u16x16, u32x4, u64x2,
 };
 
 use super::{load_last_u8x32, store_last};
@@ -400,8 +400,7 @@ pub(super) fn keep_best_simd(sads: &[[u32; WAYS]], mv: [i16; 2], best: &mut [Mot
     });
 }
 
-/// `out[i]`: the mean, rounded down, of samples `2i` and `2i + 1` of `top` and of
-/// `bottom`, for the `i` all three slices hold.
+/// Rounded 2×2 means for the columns all three slices hold.
 #[cfg(test)]
 pub(super) fn downscale_row_scalar(top: &[u8], bottom: &[u8], out: &mut [u8]) {
     let len = out.len().min(top.len() / 2).min(bottom.len() / 2);
@@ -410,7 +409,7 @@ pub(super) fn downscale_row_scalar(top: &[u8], bottom: &[u8], out: &mut [u8]) {
             .iter()
             .map(|&s| u16::from(s))
             .sum();
-        *out = (sum >> 2) as u8;
+        *out = ((sum + 2) / 4) as u8;
     }
 }
 
@@ -435,45 +434,31 @@ pub(super) fn downscale_row_simd(top: &[u8], bottom: &[u8], out: &mut [u8]) {
             fn downscale_avx2(t: Avx2, top: &[u8], bottom: &[u8], out: &mut [u8]) {
                 let len = out.len();
                 let ones = _mm256_set1_epi8(1);
-                let mut i = 0;
-                while i + 16 <= len {
-                    let t0: __m256i = u8x32::from_slice(t, &top[2 * i..2 * i + 32]).into();
-                    let b0: __m256i = u8x32::from_slice(t, &bottom[2 * i..2 * i + 32]).into();
-                    let sum = _mm256_add_epi16(
-                        _mm256_maddubs_epi16(t0, ones),
-                        _mm256_maddubs_epi16(b0, ones),
-                    );
-                    let shifted = _mm256_srli_epi16::<2>(sum);
-                    let packed = _mm256_packus_epi16(shifted, shifted);
+                let mut group = |i: usize| {
+                    let pairs = |row: &[u8]| {
+                        let v = u8x32::from_slice(t, &row[2 * i..2 * i + 32]);
+                        _mm256_maddubs_epi16(v.into(), ones)
+                    };
+                    let sum = _mm256_add_epi16(pairs(top), pairs(bottom));
+                    let avg = _mm256_srli_epi16::<2>(_mm256_add_epi16(sum, _mm256_set1_epi16(2)));
+                    let packed = _mm256_packus_epi16(avg, avg);
                     let ordered = _mm256_permute4x64_epi64::<0xd8>(packed);
                     u8x16::simd_from(t, _mm256_castsi256_si128(ordered))
                         .store_slice(&mut out[i..i + 16]);
-                    i += 16;
+                };
+                for i in (0..=len - 16).step_by(16) {
+                    group(i);
                 }
                 if !len.is_multiple_of(16) {
-                    let at = len - 16;
-                    let t0: __m256i = u8x32::from_slice(t, &top[2 * at..2 * len]).into();
-                    let b0: __m256i = u8x32::from_slice(t, &bottom[2 * at..2 * len]).into();
-                    let sum = _mm256_add_epi16(
-                        _mm256_maddubs_epi16(t0, ones),
-                        _mm256_maddubs_epi16(b0, ones),
-                    );
-                    let shifted = _mm256_srli_epi16::<2>(sum);
-                    let packed = _mm256_packus_epi16(shifted, shifted);
-                    let ordered = _mm256_permute4x64_epi64::<0xd8>(packed);
-                    u8x16::simd_from(t, _mm256_castsi256_si128(ordered))
-                        .store_slice(&mut out[at..len]);
+                    group(len - 16);
                 }
             }
         );
         return downscale_avx2(t, top, bottom, out);
     }
     super::encode_simd!(simd => {
-        let mean = |a: u8x16<_>, b: u8x16<_>| {
-            (a.pairwise_widening_add() + b.pairwise_widening_add()) >> 2
-        };
         let means = |(top_lo, top_hi), (bot_lo, bot_hi)| {
-            mean(top_lo, bot_lo).narrow(mean(top_hi, bot_hi))
+            box_mean(top_lo, bot_lo).narrow(box_mean(top_hi, bot_hi))
         };
         let mut i = 0;
         while i + 16 <= len {
@@ -493,20 +478,55 @@ pub(super) fn downscale_row_simd(top: &[u8], bottom: &[u8], out: &mut [u8]) {
     });
 }
 
+#[inline]
+fn box_mean<S: Simd>(a: u8x16<S>, b: u8x16<S>) -> u16x8<S> {
+    (a.pairwise_widening_add() + b.pairwise_widening_add() + 2) >> 2
+}
+
+#[inline]
+fn load_extended<S: Simd>(simd: S, row: &[u16], x: usize) -> u16x16<S> {
+    let src = &row[x.min(row.len())..];
+    if src.len() >= 16 {
+        u16x16::from_slice(simd, &src[..16])
+    } else {
+        let mut buf = [row[row.len() - 1]; 16];
+        buf[..src.len()].copy_from_slice(src);
+        u16x16::load_array_ref(simd, &buf)
+    }
+}
+
+#[inline]
+fn luma16<S: Simd>(simd: S, row: &[u16], x: usize, shift: u32) -> u8x16<S> {
+    let (lo, hi) = (load_extended(simd, row, x) >> shift).split();
+    lo.narrow(hi)
+}
+
+pub(crate) fn luma_row(row: &[u16], shift: u32, out: &mut [u8]) {
+    debug_assert!(out.len().is_multiple_of(16));
+    super::encode_simd!(simd => {
+        for (i, dst) in out.chunks_exact_mut(16).enumerate() {
+            luma16(simd, row, 16 * i, shift).store_slice(dst);
+        }
+    });
+}
+
+pub(crate) fn half_luma_row(top: &[u16], bottom: &[u16], shift: u32, out: &mut [u8]) {
+    debug_assert!(out.len().is_multiple_of(16));
+    super::encode_simd!(simd => {
+        let mean = |x| box_mean(luma16(simd, top, x, shift), luma16(simd, bottom, x, shift));
+        for (i, dst) in out.chunks_exact_mut(16).enumerate() {
+            mean(32 * i).narrow(mean(32 * i + 16)).store_slice(dst);
+        }
+    });
+}
+
 /// Rounded 2×2 means for closed-loop motion search. Each input sample is at
 /// most 1023. Repeat the last column when the width is odd.
 pub(crate) fn rounded_half_row(top: &[u16], bottom: &[u16], out: &mut [u16]) {
     super::encode_simd!(simd => {
         for ((a, b), dst) in top.chunks(16).zip(bottom.chunks(16)).zip(out.chunks_mut(8)) {
             let pairs = |row: &[u16]| {
-                let lanes = if row.len() == 16 {
-                    u16x16::from_slice(simd, row)
-                } else {
-                    let mut buf = [row[row.len() - 1]; 16];
-                    buf[..row.len()].copy_from_slice(row);
-                    u16x16::load_array_ref(simd, &buf)
-                };
-                let (lo, hi) = lanes.split();
+                let (lo, hi) = load_extended(simd, row, 0).split();
                 let (even, odd) = lo.deinterleave(hi);
                 even + odd
             };
@@ -630,9 +650,9 @@ mod tests {
             best,
             [Motion { sad: 0, mv: [1, 5] }, Motion { sad: 0, mv: [9, 9] }]
         );
-        let mut half = [0; 2];
-        downscale_row_simd(&[0, 1, 255, 255], &[1, 1, 255, 254], &mut half);
-        assert_eq!(half, [0, 254]);
+        let mut half = [0; 3];
+        downscale_row_simd(&[0, 1, 0, 1, 255, 255], &[0, 0, 1, 0, 255, 254], &mut half);
+        assert_eq!(half, [0, 1, 255]);
     }
 
     #[test]

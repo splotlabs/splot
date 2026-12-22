@@ -4,7 +4,7 @@
 //! Open-loop hierarchical motion estimation on source frames.
 //!
 //! Each frame's luma, reduced to 8 bits, has a full-resolution level and two
-//! 2x2-mean levels (half and quarter per side, rounded down), each covering
+//! rounded 2x2-mean levels (half and quarter per side), each covering
 //! whole 64x64 superblocks and padded by replicated samples. The lookahead
 //! keeps the two small levels and builds the full level from the source
 //! frame for each search. The motion of a frame against another is searched
@@ -23,7 +23,7 @@ use splot_parallel::WorkerPool;
 
 use crate::frame::SourceFrame;
 use crate::kernels::kernels;
-use crate::kernels::motion::{Motion, WAYS};
+use crate::kernels::motion::{Motion, WAYS, half_luma_row, luma_row};
 use crate::preset::PresetParams;
 
 /// The side of a superblock, the unit of the search, in full samples.
@@ -218,16 +218,14 @@ pub(crate) fn full_level(frame: &SourceFrame) -> Plane {
     let size = frame.plane_sizes()[0];
     let (width, height) = (size.width(), size.height());
     let luma = &frame.planes()[0];
-    let shift = frame.bit_depth().bits() - 8;
+    let shift = u32::from(frame.bit_depth().bits() - 8);
     Plane::build(
         width.div_ceil(SB) * SB,
         height.div_ceil(SB) * SB,
         PAD,
         |y, out| {
             let row = &luma[y.min(height - 1) * width..][..width];
-            for (x, out) in out.iter_mut().enumerate() {
-                *out = (row[x.min(width - 1)] >> shift) as u8;
-            }
+            luma_row(row, shift, out);
         },
     )
 }
@@ -255,41 +253,13 @@ impl Pyramid {
         let size = frame.plane_sizes()[0];
         let (width, height) = (size.width(), size.height());
         let luma = &frame.planes()[0];
-        let shift = frame.bit_depth().bits() - 8;
+        let shift = u32::from(frame.bit_depth().bits() - 8);
         let full_w = width.div_ceil(SB) * SB;
         let full_h = height.div_ceil(SB) * SB;
         let half = Plane::build(full_w / 2, full_h / 2, PAD / 2, |y, out| {
             let r0 = &luma[(2 * y).min(height - 1) * width..][..width];
             let r1 = &luma[(2 * y + 1).min(height - 1) * width..][..width];
-            let pairs = (width / 2).min(out.len());
-            if shift == 0 {
-                for x in 0..pairs {
-                    let i = 2 * x;
-                    out[x] = ((r0[i] + r0[i + 1] + r1[i] + r1[i + 1] + 2) >> 2) as u8;
-                }
-            } else {
-                for x in 0..pairs {
-                    let i = 2 * x;
-                    let sum = ((r0[i] >> shift)
-                        + (r0[i + 1] >> shift)
-                        + (r1[i] >> shift)
-                        + (r1[i + 1] >> shift)
-                        + 2)
-                        >> 2;
-                    out[x] = sum as u8;
-                }
-            }
-            for x in pairs..out.len() {
-                let x0 = (2 * x).min(width - 1);
-                let x1 = (2 * x + 1).min(width - 1);
-                let sum = ((r0[x0] >> shift)
-                    + (r0[x1] >> shift)
-                    + (r1[x0] >> shift)
-                    + (r1[x1] >> shift)
-                    + 2)
-                    >> 2;
-                out[x] = sum as u8;
-            }
+            half_luma_row(r0, r1, shift, out);
         });
         let quarter = half.halved();
         Self {
@@ -702,7 +672,7 @@ pub(crate) mod tests {
         let mean = (0..4)
             .map(|i| u16::from(full.sample(2 + i % 2, 4 + i / 2)))
             .sum::<u16>();
-        assert_eq!(u16::from(half.sample(1, 2)), mean / 4);
+        assert_eq!(u16::from(half.sample(1, 2)), (mean + 2) / 4);
         assert_eq!(full.sample(-200, 3), full.sample(0, 3));
         assert_eq!(full.sample(127 + 9, 70), full.sample(127, 63));
         assert!(full.block8(-128, -128).is_some() && full.block8(-129, 0).is_none());
@@ -712,7 +682,7 @@ pub(crate) mod tests {
     /// every sample it gives the levels of the 8-bit frame.
     #[test]
     fn ten_bit_frames_shift_to_eight_bits() {
-        let eight = Config::new(72, 40);
+        let eight = Config::new(71, 39);
         let mut ten = eight.clone();
         ten.bit_depth = BitDepth::Ten;
         let source = frame(&eight, 0, 0, 0);
@@ -724,11 +694,15 @@ pub(crate) mod tests {
                 .map(|(i, &v)| (v << 2) | (i as u16 * 7 % 4))
                 .collect()
         });
-        let ten = levels(&SourceFrame::new(&ten, 0, planes).unwrap());
+        let high = SourceFrame::new(&ten, 0, planes).unwrap();
+        let ten = levels(&high);
         let eight = levels(&source);
+        let direct = [Pyramid::from_source(&source), Pyramid::from_source(&high)];
         assert_eq!(ten.0.samples, eight.0.samples);
         for level in 1..=2 {
-            assert_eq!(ten.1.level(level).samples, eight.1.level(level).samples);
+            for pyramid in [&ten.1, &direct[0], &direct[1]] {
+                assert_eq!(pyramid.level(level).samples, eight.1.level(level).samples);
+            }
         }
         assert!(
             eight.0.samples.iter().any(|&s| s > 63),

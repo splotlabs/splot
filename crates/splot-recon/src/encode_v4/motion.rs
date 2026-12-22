@@ -124,7 +124,7 @@ pub fn sad8x8_x4_v4(
     false
 }
 
-/// Pure-L1 32-output-byte ZMM 2x2 downscale (`zmul = 0`, `len >= 256`).
+/// Pure-L1 32-output-byte ZMM rounded 2x2 downscale (`zmul = 0`, `len >= 256`).
 #[inline]
 pub fn downscale_row_v4(
     kernels: KernelSelection,
@@ -758,39 +758,33 @@ pub(crate) fn downscale_row_v4_impl(top: &[u8], bottom: &[u8], out: &mut [u8]) -
     if len < 32 {
         return false;
     }
-    let (Some(top), Some(bottom), Some(out)) = (
-        top.get(..2 * len),
-        bottom.get(..2 * len),
-        out.get_mut(..len),
-    ) else {
-        return false;
+    let (top, bottom, out) = (&top[..2 * len], &bottom[..2 * len], &mut out[..len]);
+    let pairs = |src: &[u8; 64]| {
+        let v = crate::avx512_v4::load_u8x64(src);
+        _mm512_add_epi16(
+            _mm512_and_si512(v, _mm512_set1_epi16(255)),
+            _mm512_srli_epi16::<8>(v),
+        )
     };
-    let mask_lo = _mm512_set1_epi16(0x00ff);
-    let (tc, _) = top.as_chunks::<64>();
-    let (bc, _) = bottom.as_chunks::<64>();
-    let (oc, _) = out.as_chunks_mut::<32>();
-    let groups = tc.len().min(bc.len()).min(oc.len());
-    for i in 0..groups {
-        let tv = crate::avx512_v4::load_u8x64(&tc[i]);
-        let bv = crate::avx512_v4::load_u8x64(&bc[i]);
-        let tsum = _mm512_add_epi16(_mm512_and_si512(tv, mask_lo), _mm512_srli_epi16::<8>(tv));
-        let bsum = _mm512_add_epi16(_mm512_and_si512(bv, mask_lo), _mm512_srli_epi16::<8>(bv));
-        let avg = _mm512_srli_epi16::<2>(_mm512_add_epi16(tsum, bsum));
-        crate::avx512_v4::store_u8x32(&mut oc[i], _mm512_cvtepi16_epi8(avg));
+    let downscale = |t, b, dst: &mut [u8; 32]| {
+        let sum = _mm512_add_epi16(pairs(t), pairs(b));
+        let avg = _mm512_srli_epi16::<2>(_mm512_add_epi16(sum, _mm512_set1_epi16(2)));
+        crate::avx512_v4::store_u8x32(dst, _mm512_cvtepi16_epi8(avg));
+    };
+    for ((t, b), dst) in top
+        .as_chunks::<64>()
+        .0
+        .iter()
+        .zip(bottom.as_chunks::<64>().0)
+        .zip(out.as_chunks_mut::<32>().0)
+    {
+        downscale(t, b, dst);
     }
     if !len.is_multiple_of(32)
-        && let (Some(t), Some(b), Some(dst)) = (
-            top.last_chunk::<64>(),
-            bottom.last_chunk::<64>(),
-            out.last_chunk_mut::<32>(),
-        )
+        && let (Some(t), Some(b), Some(dst)) =
+            (top.last_chunk(), bottom.last_chunk(), out.last_chunk_mut())
     {
-        let tv = crate::avx512_v4::load_u8x64(t);
-        let bv = crate::avx512_v4::load_u8x64(b);
-        let tsum = _mm512_add_epi16(_mm512_and_si512(tv, mask_lo), _mm512_srli_epi16::<8>(tv));
-        let bsum = _mm512_add_epi16(_mm512_and_si512(bv, mask_lo), _mm512_srli_epi16::<8>(bv));
-        let avg = _mm512_srli_epi16::<2>(_mm512_add_epi16(tsum, bsum));
-        crate::avx512_v4::store_u8x32(dst, _mm512_cvtepi16_epi8(avg));
+        downscale(t, b, dst);
     }
     true
 }
