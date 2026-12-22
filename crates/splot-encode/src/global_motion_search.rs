@@ -264,24 +264,6 @@ fn block_sad(
 /// The luma SAD of the decoder's block warp with `params` over the cost grid;
 /// `None` for a model whose shear the decoder refuses.
 fn warp_sad(frames: &LumaPair<'_>, params: &[i32; 6]) -> Option<u64> {
-    if *params == IDENTITY {
-        let dims = BlockDims::new(8, 8).ok()?;
-        let mut sad = 0u64;
-        for y in (0..frames.height.saturating_sub(7)).step_by(COST_GRID) {
-            let row_off = y * frames.width;
-            for x in (0..frames.width.saturating_sub(7)).step_by(COST_GRID) {
-                let off = row_off + x;
-                sad += u64::from(kernels().sad(
-                    &frames.current[off..],
-                    frames.width,
-                    &frames.reference[off..],
-                    frames.width,
-                    dims,
-                ));
-            }
-        }
-        return Some(sad);
-    }
     WarpShear::new(*params)?;
     let backend = crate::simd_backend()?;
     let view = PlaneSlice::from_contiguous(frames.reference, frames.width, frames.height).ok()?;
