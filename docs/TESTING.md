@@ -153,6 +153,45 @@ Give the reason for every unavailable field. Include no source samples or privat
 | `frames.jsonl` | Run ID, generation, display index, submission and packet ns, coding index, attempt, outcome, qindex, role, references, setup and search counts |
 | `decision.md` | Raw links, reproduction command, approval, A/A noise, intervals, time match, curves, class means, worst cases, visual findings, correctness results, keep or stop and reasons |
 
+### Internal search report (ENC-CONTEXT-RECEIVE-PACKET)
+
+Build the measurement binary separately. Keep the unmodified release for cost and packet checks.
+
+```sh
+cargo test --locked -p splot-encode --features search-observer --lib study::tests
+cargo fast --features splot-encode/search-observer
+SPLOT_SEARCH_REPORT=observe target/release/splot encode target/auto/call.y4m --threads 1 --preset 6 --crf 30 --limit 65 -o target/auto/observed.ivf 2>target/auto/events.jsonl
+```
+
+Only this build reads `SPLOT_SEARCH_REPORT`. All settings use the existing encoder decisions.
+Use `legacy` for timestamps and plans, or `observe` for all counters.
+Use `candidate`, `screen`, `motion` or `budget` to isolate one group.
+These probes do not enable a tool or change a search limit. Block traces still need an explicit request.
+
+The report goes to standard error after drain. Reject a failed command or incomplete report.
+Each session accepts up to 4096 inputs and 4096 coding attempts.
+The run clock includes encoder creation, input, output and drain. It excludes report serialization.
+The peak queue counts submissions without a returned packet.
+Match sources by generation and display index. A nonnegative `show_slot` identifies show-existing output.
+Match attempts by generation, coding index and retry. A retry or TIP output replaces the normal tree.
+Charge each attempt, including hidden frames. Count only `Committed` as output blocks.
+
+The run fractions use fresh leaf searches plus cache hits, including searches in discarded partitions.
+They measure entry to staged inter, multiple choices, permitted palette, motion and fresh search.
+A multiple-choice list does not prove that a legal alternative exists.
+Use `CapacityBlocks` to identify lists that reached capacity with proposals left.
+Compare actual palette, copy and motion searches separately from eligibility.
+The setup time covers motion search construction and the block vector index.
+
+Choice arrays use intra, palette, IntraBC, near, new, global, compound, skip and warp order.
+For staged search (`fast_md = 1`), `Generated` counts proposals before class ranking.
+`Preselection` counts proposals removed by class ranking or an exact early match.
+`Shortlisted` counts retained choices. `Tried` counts actual RD calls, including extra transform splits.
+`Scored` excludes unsupported attempts. An untried choice has no measured loss.
+`Selected` counts search winners before partition selection. `Written` counts in-frame syntax before replacement.
+Other paths use different trial stages. Do not combine their counts with staged results.
+Absent event counters mean zero within a selected group. Unselected groups have no measurement.
+
 ## Isolated SIMD kernels
 
 Use `list --implementation ID` to see every matching selector. Reproduce saved results with the same host, build flags, profile, and SIMD policy.
