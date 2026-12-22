@@ -26,7 +26,7 @@ fn pending_entry(ring: &mut InflightRing, frame_index: usize) -> (FrameSlotWrite
 #[test]
 fn buffer_retirement_ownership_and_slot_lifecycle() {
     let (ring, info) = (InflightRing::new(nz(1), pool(), 1), decoded_frame(128, 128).info());
-    let frame = splot_recon::CurrentFrameWorkspace::<u8>::new(info, 0).unwrap().freeze().unwrap();
+    let frame = splot_recon::CurrentFrameWorkspace::<u8>::new(info, 0).unwrap().freeze(crate::test_support::test_backend()).unwrap();
     let ptr = frame.plane(splot_recon::PlaneId::Y).unwrap().samples().as_ptr();
     ring.keep_frame_planes(PipelineFrameSlot::completed(PipelineDecodedFrame::Eight(SharedFrame::new(frame))));
     assert_eq!(next_luma(&ring, info), ptr);

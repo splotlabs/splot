@@ -166,7 +166,7 @@ fn check_cell_classes(bit_depth: BitDepthIdc, cdef_and_ccso: bool) {
             )
             .unwrap();
     }
-    let frame = workspace.freeze().unwrap();
+    let frame = workspace.freeze(crate::test_simd_backend()).unwrap();
     let mut tx_skip = Vec::new();
     for row in 0..height / 4 {
         for col in 0..width / 4 {
@@ -333,7 +333,7 @@ fn apply_loop_restoration_rejects_mismatched_frame_geometry() {
         .unwrap();
         CurrentFrameWorkspace::new(info, 0)
             .unwrap()
-            .freeze()
+            .freeze(crate::test_simd_backend())
             .unwrap()
     };
     let full = make_frame(0, 128, 128, BitDepth::Eight);

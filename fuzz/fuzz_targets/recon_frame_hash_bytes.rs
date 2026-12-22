@@ -3,7 +3,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use splot_fuzz::recon::{FrameModel, bit_depth, pixel_format};
+use splot_fuzz::recon::{FrameModel, backend, bit_depth, pixel_format};
 use splot_fuzz::{FailAfterBytes, FuzzInput};
 use splot_recon::{BitDepth, OutputIndex, PixelFormat, ReconSample};
 
@@ -43,9 +43,9 @@ fn run_case<T: ReconSample>(flags: u8, input: &mut FuzzInput<'_>, bd: BitDepth, 
         Some(expected.len())
     );
     let (mut raw, mut raw2, mut chunks) = (Vec::new(), Vec::new(), Vec::new());
-    assert!(frame.write_raw(&mut raw).is_ok() && raw == expected);
-    assert!(frame.write_raw(&mut raw2).is_ok() && raw2 == raw);
-    frame.for_each_visible_byte_chunk(|c| chunks.extend_from_slice(c));
+    assert!(frame.write_raw(backend(), &mut raw).is_ok() && raw == expected);
+    assert!(frame.write_raw(backend(), &mut raw2).is_ok() && raw2 == raw);
+    frame.for_each_visible_byte_chunk(backend(), |c| chunks.extend_from_slice(c));
     assert_eq!(chunks, raw);
     let Some(padded) = m.build::<T>(1) else {
         return;
@@ -55,13 +55,13 @@ fn run_case<T: ReconSample>(flags: u8, input: &mut FuzzInput<'_>, bd: BitDepth, 
         OutputIndex::new(out_idx.wrapping_add(1))
     );
     let mut padded_raw = Vec::new();
-    assert!(padded.write_raw(&mut padded_raw).is_ok() && padded_raw == raw);
+    assert!(padded.write_raw(backend(), &mut padded_raw).is_ok() && padded_raw == raw);
     chunks.clear();
-    padded.for_each_visible_byte_chunk(|c| chunks.extend_from_slice(c));
+    padded.for_each_visible_byte_chunk(backend(), |c| chunks.extend_from_slice(c));
     assert_eq!(chunks, raw);
     if flags & 0x20 != 0 {
         let mut w = FailAfterBytes::new(fail_budget);
-        let res = frame.write_raw(&mut w);
+        let res = frame.write_raw(backend(), &mut w);
         assert!(if fail_budget < expected.len() {
             res.is_err()
         } else {

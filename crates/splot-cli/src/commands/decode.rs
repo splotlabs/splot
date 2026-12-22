@@ -351,7 +351,8 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
             .decode_discard_reader(input, options)
             .map_err(RunError::Decode),
         (DecodeOutputFormat::Hash, _) => {
-            match ctx.decode_frame_report_reader(input, options, hash::digest) {
+            let be = ctx.simd_backend();
+            match ctx.decode_frame_report_reader(input, options, |f| hash::digest(be, f)) {
                 Ok(report) => {
                     hash::render(&report, args.json)?;
                     return Ok(ExitCode::SUCCESS);

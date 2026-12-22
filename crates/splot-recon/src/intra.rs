@@ -83,16 +83,17 @@ impl<'a, T: ReconSample> IntraDcEdges<'a, T> {
     }
 }
 
-/// Computes the constant sample value for rectangular AV2 §7.13.2.10 DC prediction.
+/// Computes the constant sample value for rectangular AV2 §7.13.2.10 DC prediction using `backend`.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_dc_rect_value<T: ReconSample>(
+    backend: SimdBackend,
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     edges: IntraDcEdges<'_, T>,
 ) -> Result<T> {
     validate_sample_type::<T>(bit_depth)?;
-    let left_sum = validate_dc_edge(edges.left, size.height(), bit_depth)?;
-    let above_sum = validate_dc_edge(edges.above, size.width(), bit_depth)?;
+    let left_sum = validate_dc_edge(backend, edges.left, size.height(), bit_depth)?;
+    let above_sum = validate_dc_edge(backend, edges.above, size.width(), bit_depth)?;
 
     predict_intra_dc_rect_value_from_sums(bit_depth, size, left_sum, above_sum)
 }
@@ -516,13 +517,14 @@ mod tests {
                 .all(|(w, h)| IntraRectBlockSize::new(w, h).is_err())
         );
         assert_eq!(
-            dc_val(B8, rs(2, 3), DcE::left(&[1u8, 2, 3, 4, 5, 6, 7, 8])).unwrap(),
+            dc_val(be, B8, rs(2, 3), DcE::left(&[1u8, 2, 3, 4, 5, 6, 7, 8])).unwrap(),
             5
         );
-        assert_eq!(dc_val::<u8>(B8, rs(2, 2), DcE::none()).unwrap(), 128);
-        assert_eq!(dc_val::<u16>(B10, rs(2, 3), DcE::none()).unwrap(), 512);
+        assert_eq!(dc_val::<u8>(be, B8, rs(2, 2), DcE::none()).unwrap(), 128);
+        assert_eq!(dc_val::<u16>(be, B10, rs(2, 3), DcE::none()).unwrap(), 512);
         assert_eq!(
             dc_val(
+                be,
                 B8,
                 rs(2, 2),
                 DcE::both(&[10u8, 20, 30, 40], &[50, 60, 70, 80])
@@ -531,12 +533,12 @@ mod tests {
             45
         );
         assert_eq!(
-            dc_val(B10, rs(2, 3), DcE::above(&[100u16, 101, 102, 103])).unwrap(),
+            dc_val(be, B10, rs(2, 3), DcE::above(&[100u16, 101, 102, 103])).unwrap(),
             102
         );
-        assert!(dc_val(B8, rs(2, 2), DcE::left(&[1u8; 3])).is_err());
-        assert!(dc_val(B10, rs(2, 2), DcE::left(&[1u8; 4])).is_err());
-        assert!(dc_val(B8, rs(2, 2), DcE::left(&[256u16, 2, 3, 4])).is_err());
+        assert!(dc_val(be, B8, rs(2, 2), DcE::left(&[1u8; 3])).is_err());
+        assert!(dc_val(be, B10, rs(2, 2), DcE::left(&[1u8; 4])).is_err());
+        assert!(dc_val(be, B8, rs(2, 2), DcE::left(&[256u16, 2, 3, 4])).is_err());
         let shapes = [(2, 2), (2, 3), (3, 2), (3, 3), (4, 4), (5, 3), (6, 2)];
         for ((lw, lh), pad) in shapes.into_iter().flat_map(|s| [(s, 0), (s, 5)]) {
             let (sz, st) = (rs(lw, lh), (1usize << lw) + pad);

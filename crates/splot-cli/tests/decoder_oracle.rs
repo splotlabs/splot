@@ -82,7 +82,7 @@ fn decode_raw_with(
 }
 fn append_raw(pic: &splot_decode::Picture, out: &mut Vec<u8>) {
     if let Some(frame) = pic.decoded_frame() {
-        frame.for_each_visible_byte_chunk(|chunk| out.extend_from_slice(chunk));
+        frame.for_each_visible_byte_chunk(pic.simd_backend(), |chunk| out.extend_from_slice(chunk));
     }
 }
 fn decode_streaming(bytes: &[u8], threads: usize) -> splot_decode::Result<Vec<u8>> {

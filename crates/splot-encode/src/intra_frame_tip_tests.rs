@@ -6,12 +6,12 @@
 //! `random_inter_leaves_decode_to_the_writer_recon`.
 
 use super::*;
+use crate::grain::apply_film_grain;
 use crate::preset::PresetParams;
 use splot_core::headers::FilmGrainModel;
 use splot_core::headers::frame::{FrameHeaderCore, TipFrameMode};
 use splot_recon::{
     DecodedFrame, DecodedFrameInfo, FramePlanes, OutputIndex, Plane, PlaneRect, PlaneSize,
-    apply_film_grain,
 };
 
 /// Preset 6 with `tip`.
@@ -644,7 +644,7 @@ fn with_grain(bytes: &[u8], model: &FilmGrainModel, seed: u16) -> Vec<u8> {
         PlaneRect::new(0, 0, 72, 40).unwrap(),
     )
     .unwrap();
-    let frame = DecodedFrame::try_new(info, planes).unwrap();
+    let frame = DecodedFrame::try_new(crate::test_simd_backend(), info, planes).unwrap();
     let grained = visible_planes(&apply_film_grain(&frame, model, seed).unwrap()).unwrap();
     raw_bytes(grained.iter().map(Vec::as_slice), BitDepth::Eight)
 }
