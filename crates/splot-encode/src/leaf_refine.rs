@@ -20,7 +20,8 @@ struct BestLeaf {
 
 /// Searches each leaf of `tree`, the searched tree at `root`, again in its
 /// final partition and neighbour context, and keeps the choice that costs
-/// least in a final coding.
+/// least in a final coding. It uses the transform types that a full search of
+/// the tree found.
 pub(crate) fn refine_tree(
     syntax: &mut IntraTileSyntax,
     coder: &mut SourceResidualCoder<'_>,
@@ -31,7 +32,6 @@ pub(crate) fn refine_tree(
     if syntax.leaf_segment_forces_globalmv() {
         return Ok(());
     }
-    // The full search of the tree keeps the types that it found.
     if inputs.level > 0 {
         coder.types.get_or_insert_default().clear();
     }
