@@ -3,7 +3,7 @@
 
 //! `x86-64-v4` AVX-512 TIP hole-filling kernel (pure L1 ZMM, zero multiplies).
 
-use crate::KernelSelection;
+use splot_core::simd::SimdBackend;
 
 /// Grid dimension of one 16x16 TIP unit with a 1-cell border on every side.
 #[cfg(any(target_arch = "x86_64", test))]
@@ -13,13 +13,13 @@ const TIP_GRID: usize = 18;
 /// `x86-64-v4` is selected; returns `false` otherwise.
 #[inline]
 pub fn fill_tip_holes_v4(
-    kernels: KernelSelection,
+    backend: SimdBackend,
     planes: &mut [[i32; 324]; 3],
     rows: usize,
     cols: usize,
 ) -> bool {
     #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = kernels.avx512_v4()
+    if let Some(v4) = backend.avx512_v4()
         && rows > 0
         && rows <= 16
         && cols > 0
@@ -29,7 +29,7 @@ pub fn fill_tip_holes_v4(
         return true;
     }
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = (kernels, planes, rows, cols);
+    let _ = (backend, planes, rows, cols);
     false
 }
 
@@ -138,6 +138,7 @@ pub(crate) fn fill_tip_holes_v4_impl(planes: &mut [[i32; 324]; 3], rows: usize, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wide_kernels::test_support::host_backends;
 
     fn fill_scalar(planes: &mut [[i32; 324]; 3], rows: usize, cols: usize) {
         for row in 1..=rows {
@@ -169,20 +170,8 @@ mod tests {
 
     #[test]
     fn tip_v4_matches_scalar_across_shapes_and_masks() {
-        let Some(resolved) =
-            splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).ok()
-        else {
-            return;
-        };
-        let kernels = KernelSelection::of(resolved);
-        #[cfg(target_arch = "x86_64")]
-        if std::env::var_os("SPLOT_REQUIRE_AVX512").is_some() {
-            assert!(
-                kernels.avx512_v4().is_some(),
-                "SPLOT_REQUIRE_AVX512 set without Avx512V4"
-            );
-        }
-        let expect_v4 = kernels.has_avx512_v4();
+        let backend = host_backends().last().unwrap();
+        let expect_v4 = backend.kind() == splot_core::simd::SelectedBackend::Avx512;
         let mut seed = 0x1234_5678_9abc_def0u64;
         for &(rows, cols) in &[(1, 1), (4, 8), (8, 12), (16, 16), (16, 7), (9, 15)] {
             for _ in 0..32 {
@@ -199,7 +188,7 @@ mod tests {
                 }
                 let mut b = a;
                 fill_scalar(&mut a, rows, cols);
-                let ran = fill_tip_holes_v4(kernels, &mut b, rows, cols);
+                let ran = fill_tip_holes_v4(backend, &mut b, rows, cols);
                 assert_eq!(ran, expect_v4, "dispatch mismatch at {rows}x{cols}");
                 if ran {
                     assert_eq!(a, b, "mismatch at {rows}x{cols}");

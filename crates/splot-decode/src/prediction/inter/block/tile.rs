@@ -722,7 +722,6 @@ impl ParseProgress {
         };
         pub(super) fn is_failed(&self) -> bool => self.finished.current() == splot_parallel::WatermarkCell::FAILED;
         fn take_row_buffers(&self) -> ReconRow => self.buffers.as_ref().map(DecodeBuffers::checkout_unit_buffers).unwrap_or_default();
-        pub(crate) fn kernels(&self) -> splot_recon::KernelSelection => DecodeBuffers::kernels_of(self.buffers.as_ref());
         pub(super) fn return_row_buffers(&self, buffers: ReconRow) => {
             if let Some(shared) = &self.buffers { shared.give_unit_buffers(buffers); }
         };

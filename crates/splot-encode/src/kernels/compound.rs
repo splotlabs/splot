@@ -307,7 +307,7 @@ pub(crate) fn diff_mask_scalar(p0: &[u16], p1: &[u16], shift: u32, out: &mut [u8
 /// [`diff_mask_scalar`] over sixteen samples at a time.
 pub(crate) fn diff_mask_simd(p0: &[u16], p1: &[u16], shift: u32, out: &mut [u8]) {
     if splot_recon::encode_v4::misc::compound_diff_mask_v4(
-        crate::kernel_selection(),
+        crate::simd_backend(),
         p0,
         p1,
         shift,

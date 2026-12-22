@@ -73,10 +73,10 @@ type Plane<'a, S> = &'a [&'a [S]];
 pub(super) type Window<'a, S> = [&'a [S; REACH]; 2 * R + 1];
 
 #[inline]
-fn rows<'a, S>(plane: &[&'a [S]], r: usize, width: usize) -> Option<[&'a [S]; 5]> {
+fn rows<'a, S>(plane: &[&'a [S]], r: usize, reach: usize) -> Option<[&'a [S]; 5]> {
     let mut rows = [&[][..]; 2 * R + 1];
     for (k, row) in rows.iter_mut().enumerate() {
-        *row = plane.get(r + k)?.get(..width + 2 * R)?;
+        *row = plane.get(r + k)?.get(..reach)?;
     }
     Some(rows)
 }
@@ -97,19 +97,20 @@ pub(super) fn filter_block<O: super::ChromaOutputSample, S: Sample>(
     max_sample: u16,
 ) -> bool {
     splot_core::in_scope!(t, {
-        if width < 16 {
+        let reach = width + 2 * R;
+        let Some(last) = reach.checked_sub(REACH) else {
             return false;
-        }
+        };
         let reads_luma = pairs.luma_pairs > 0;
         for r in 0..height {
             let start = r * output_stride;
             let (Some(target), Some(chroma_rows)) =
-                (output.get_mut(start..start + width), rows(chroma, r, width))
+                (output.get_mut(start..start + width), rows(chroma, r, reach))
             else {
                 return false;
             };
             let Some(luma_rows) = (if reads_luma {
-                rows(luma, r, width)
+                rows(luma, r, reach)
             } else {
                 Some([&[][..]; 5])
             }) else {
@@ -117,7 +118,7 @@ pub(super) fn filter_block<O: super::ChromaOutputSample, S: Sample>(
             };
             let mut c = 0;
             while c < width {
-                c = c.min(width - 16);
+                c = c.min(last);
                 let luma = if reads_luma {
                     group(&luma_rows, c)
                 } else {

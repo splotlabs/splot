@@ -146,9 +146,7 @@ fn check_cell_classes(bit_depth: BitDepthIdc, cdef_and_ccso: bool) {
         .collect();
     workspace
         .write_rect_with(
-            splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
-                .unwrap()
-                .backend(),
+            splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).unwrap(),
             PlaneId::Y,
             PlaneRect::new(0, 0, width, height).unwrap(),
             &luma,
@@ -160,9 +158,7 @@ fn check_cell_classes(bit_depth: BitDepthIdc, cdef_and_ccso: bool) {
         let rect = PlaneRect::new(0, 0, width / 2, height / 2).unwrap();
         workspace
             .write_rect_with(
-                splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
-                    .unwrap()
-                    .backend(),
+                splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).unwrap(),
                 id,
                 rect,
                 &chroma,

@@ -224,7 +224,6 @@ fn band_rows<'a, T, S>(
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn wiener_ns_chroma_luma_window_with<'s, T: ReconSample>(
     backend: SimdBackend,
-    kernels: crate::KernelSelection,
     window: &WienerNsChromaLumaWindow,
     luma_rows: &[&[T]],
     scratch: &'s mut WienerNsChromaScratch,
@@ -244,13 +243,12 @@ pub fn wiener_ns_chroma_luma_window_with<'s, T: ReconSample>(
         window.bit_depth.max_sample(),
     )?;
     let rows = crate::loop_restoration::SampleRows::of(luma_rows).ok_or(len_err(shape.0, 0))?;
-    prepare_luma_ds(backend, kernels, window, (rows, shape.0), scratch)?;
+    prepare_luma_ds(backend, window, (rows, shape.0), scratch)?;
     Ok(&scratch.luma_ds)
 }
 
 fn prepare_luma_ds(
     backend: SimdBackend,
-    kernels: crate::KernelSelection,
     params: &WienerNsChromaLumaWindow,
     (rows, source_width): (crate::loop_restoration::SampleRows<'_>, usize),
     scratch: &mut WienerNsChromaScratch,
@@ -289,7 +287,6 @@ fn prepare_luma_ds(
     )?;
     downsample_luma_window(
         backend,
-        kernels,
         &mut scratch.luma_ds,
         ds_width,
         (rows, source_width),
@@ -331,7 +328,6 @@ fn validate_padded_samples<T: ReconSample>(
 
 fn downsample_luma_window(
     backend: SimdBackend,
-    kernels: crate::KernelSelection,
     output: &mut [u16],
     output_stride: usize,
     (source, source_width): (crate::loop_restoration::SampleRows<'_>, usize),
@@ -400,7 +396,7 @@ fn downsample_luma_window(
         })
     };
     #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = kernels.avx512_v4()
+    if let Some(v4) = backend.avx512_v4()
         && clipped.is_none()
         && mode != MODE_COPY
         && output_stride >= 16
@@ -416,8 +412,6 @@ fn downsample_luma_window(
     {
         return Ok(());
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
     macro_rules! run_modes {
         ($rows:expr) => {
             splot_core::with_simd!(backend, simd => match mode {

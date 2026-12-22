@@ -15,7 +15,7 @@ const ROWS: [[u16; 8]; 2] = [
 #[ignore = "isolated kernel timing"]
 fn kernel_timing_tip_word_blend() {
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let backend = resolved.backend();
+    let backend = resolved.without_avx512();
     let isa = backend.kind().as_str();
     let generic = if isa == "avx2" {
         format!("tip.word-blend.doubling-multiply-high.{isa}")

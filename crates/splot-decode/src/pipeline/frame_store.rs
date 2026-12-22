@@ -85,7 +85,7 @@ pub_structs! {
         pub(crate) observer: Option<Box<dyn DecodeObserver>>,
         #[cfg(feature = "block-evidence")] pub(crate) block_evidence: Option<Arc<crate::block_evidence::BlockEvidenceState>>,
         pub(crate) external_atlases: crate::ExternalAtlases, frame_delay: NonZeroUsize,
-        backend: splot_core::simd::ResolvedBackend, kernels: splot_recon::KernelSelection,
+        backend: splot_core::simd::SimdBackend,
         rows: Option<Arc<DecoderRowScheduler>>, retained: Mutex<Option<RetainedDecode>>, detach_held: bool,
     }
     pub(super) struct RetainedDecode {
@@ -128,24 +128,24 @@ impl DecodeSession {
     }
 
     def_fns! {
-        pub(crate) fn new(frame_delay: NonZeroUsize, rows: Option<Arc<DecoderRowScheduler>>, backend: splot_core::simd::ResolvedBackend) -> Self => Self {
+        pub(crate) fn new(frame_delay: NonZeroUsize, rows: Option<Arc<DecoderRowScheduler>>, backend: splot_core::simd::SimdBackend) -> Self => Self {
             frame_delay, external_atlases: crate::ExternalAtlases::default(), observer: None,
             #[cfg(feature = "block-evidence")] block_evidence: None,
-            backend, kernels: splot_recon::KernelSelection::of(backend), rows, retained: Mutex::new(None), detach_held: false,
+            backend, rows, retained: Mutex::new(None), detach_held: false,
         };
-        pub(crate) fn detaching_held(frame_delay: NonZeroUsize, rows: Option<Arc<DecoderRowScheduler>>, backend: splot_core::simd::ResolvedBackend) -> Self =>
+        pub(crate) fn detaching_held(frame_delay: NonZeroUsize, rows: Option<Arc<DecoderRowScheduler>>, backend: splot_core::simd::SimdBackend) -> Self =>
             Self { detach_held: true, ..Self::new(frame_delay, rows, backend) };
         pub(super) fn observe_coded_frame(&self, prov: PictureProvenance, cand: &DecodePlannedObu, bytes: SourceBytes<'_>, core: &FrameHeaderCore, tip_qp: bool) => {
             if let Some(obs) = &self.observer { obs.observe_coded_frame(prov, cand, bytes, core, tip_qp); }
         };
-        pub(crate) const fn backend(&self) -> splot_core::simd::ResolvedBackend => self.backend;
+        pub(crate) const fn backend(&self) -> splot_core::simd::SimdBackend => self.backend;
         pub(crate) fn rows(&self) -> Option<&DecoderRowScheduler> => self.rows.as_deref();
         pub(crate) const fn frame_delay(&self) -> NonZeroUsize => self.frame_delay;
         pub(super) fn take(&self) -> RetainedDecode => {
             if let Some(retained) = self.retained.lock().take() { return retained; }
             let width = self.rows().map_or(1, DecoderRowScheduler::threads);
             let depth = self.frame_delay.min(NonZeroUsize::new(width).unwrap_or(NonZeroUsize::MIN));
-            let mut retained = RetainedDecode::new(depth, width, self.kernels);
+            let mut retained = RetainedDecode::new(depth, width);
             retained.frames.detach_held = self.detach_held;
             retained
         };
@@ -155,8 +155,8 @@ impl DecodeSession {
 
 impl RetainedDecode {
     def_fns! {
-        fn new(depth: NonZeroUsize, width: usize, kernels: splot_recon::KernelSelection) -> Self => {
-            let buffers = DecodeBuffers::with_kernels(kernels);
+        fn new(depth: NonZeroUsize, width: usize) -> Self => {
+            let buffers = DecodeBuffers::new();
             Self {
                 pools: RowPools::new(depth.get(), width, &buffers), ring: InflightRing::new(depth, buffers, width),
                 frames: FrameStore::new(depth.get()), input_scratch: crate::bitstream::byte_stream::InputScratch::default(),
@@ -254,24 +254,6 @@ impl From<Vec<Option<PipelineFrame>>> for FrameStore {
             retained_bytes: 0,
             reserved: None,
             detach_held: false,
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use splot_core::simd::{SimdPolicy, resolve_backend};
-    #[test]
-    fn retained_decode_carries_the_session_kernel_selection() {
-        for policy in [SimdPolicy::Auto, SimdPolicy::Avx2, SimdPolicy::Avx512] {
-            let Ok(backend) = resolve_backend(policy) else {
-                continue;
-            };
-            let session = DecodeSession::new(NonZeroUsize::MIN, None, backend);
-            let retained = session.take();
-            let selected = splot_recon::KernelSelection::of(backend);
-            assert_eq!(retained.ring.kernels(), selected, "{policy:?}");
         }
     }
 }

@@ -156,7 +156,10 @@ fn time_edges<T: ReconSample>(depth: BitDepth) {
     use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
     const STRIDE: usize = 32;
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let (backend, isa) = (resolved.backend(), resolved.backend().kind().as_str());
+    let (backend, isa) = (
+        resolved.without_avx512(),
+        resolved.without_avx512().kind().as_str(),
+    );
     let block: [u16; STRIDE * STRIDE] = core::array::from_fn(|i| {
         let (col, row) = (i % STRIDE, i / STRIDE);
         ((64 + col / 8 + row / 8 + 4 * usize::from(col >= 8) + 4 * usize::from(row >= 8)) as u16)
@@ -264,7 +267,10 @@ fn time_deblock<const VERTICAL: bool>() {
     };
     let (across, along) = if VERTICAL { (1, stride) } else { (stride, 1) };
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let (backend, isa) = (resolved.backend(), resolved.backend().kind().as_str());
+    let (backend, isa) = (
+        resolved.without_avx512(),
+        resolved.without_avx512().kind().as_str(),
+    );
     for (depth, storage) in [(BitDepth::Eight, 8), (BitDepth::Ten, 16)] {
         for segments in [5, 9] {
             let (max, mut rng) = (i32::from(depth.max_sample()), Noise(0xc924_5241));

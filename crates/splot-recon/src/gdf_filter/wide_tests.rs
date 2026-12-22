@@ -269,7 +269,7 @@ fn measure_row<const RESET: bool>(
         return;
     }
     let (policy, resolved) = policy_and_backend();
-    with_bound_rows(resolved.backend(), target, |name, kind, kernel| {
+    with_bound_rows(resolved.without_avx512(), target, |name, kind, kernel| {
         let imp = if RESET { "copy-only" } else { name };
         let params = GdfSymParams::new(block);
         let initial = initial_output::<u16, ROW_OUTPUT>(block);
@@ -408,7 +408,7 @@ fn tile_case<T: GdfSample + ReconSample>(depth: BitDepth, width: usize, cold: bo
         }
         let mut gdf_out = GdfOut::of(black_box(out))?;
         filter_run(
-            resolved.backend(),
+            resolved.without_avx512(),
             black_box(src),
             (&block, &params),
             &mut gdf_out,
@@ -421,7 +421,7 @@ fn tile_case<T: GdfSample + ReconSample>(depth: BitDepth, width: usize, cold: bo
         if (reset_only && cold) || !selected_case(lbl) {
             continue;
         }
-        with_bound_rows(resolved.backend(), true, |rows, _, _| {
+        with_bound_rows(resolved.without_avx512(), true, |rows, _, _| {
             let name = format!("gdf.filter-run.{rows}");
             let imp = if reset_only { "copy-only" } else { &name };
             let state = format!(
