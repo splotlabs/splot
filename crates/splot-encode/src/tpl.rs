@@ -23,7 +23,7 @@ use crate::encoder_syntax::dct_recon_params;
 use splot_recon::{BitDepth, PlaneId};
 
 use crate::gop::GopFrame;
-use crate::kernels::{BlockDims, kernels};
+use crate::kernels::moments8x8;
 use crate::lookahead::{BLOCK, Lookahead};
 use crate::rate_control::FrameType;
 use crate::rd::log2_q8;
@@ -588,8 +588,11 @@ const MAX_SSIM_TWICE_VAR_Q4: u64 = 2 * 192 * 16;
 /// `log2(2 * min(variance, 192) + C2)` (8-bit variance, `C2 = 58.5`, in Q4).
 /// Each superblock aggregates its subblocks using a 1:2:1 blend of 0-based
 /// octiles 2, 3, and 4, centered around the frame mean and scaled by `strength`.
+/// A supplied `qindex` scales the variance boost and caps positive shifts at +36.
+/// Twice the Q4 variance is `(64 * squares - sum²) * 32 / 64²`. A monotone
+/// logarithm lets us select the three ranks before looking up their logs.
 #[inline(never)]
-fn ssim_moves(
+pub(crate) fn ssim_lambda_log2(
     luma: &[u16],
     (width, height): (usize, usize),
     bit_depth: BitDepth,
@@ -597,32 +600,11 @@ fn ssim_moves(
     strength: u8,
     qindex: Option<u16>,
 ) -> Vec<i32> {
-    const ZERO: [u16; SSIM_BLOCK * SSIM_BLOCK] = [0; SSIM_BLOCK * SSIM_BLOCK];
-    if strength == 0 {
-        return vec![0; sb_cols * sb_rows];
-    }
-    let Ok(dims) = BlockDims::new(SSIM_BLOCK, SSIM_BLOCK) else {
-        return vec![0; sb_cols * sb_rows];
-    };
     let (cols, rows) = (width / SSIM_BLOCK, height / SSIM_BLOCK);
-    let shift = 2 * (bit_depth.bits() - 8);
-    let n = (SSIM_BLOCK * SSIM_BLOCK) as u64;
-    let logs: Vec<i64> = (0..rows * cols)
-        .map(|index| {
-            let at = index / cols * SSIM_BLOCK * width + index % cols * SSIM_BLOCK;
-            let block = luma.get(at..).unwrap_or_default();
-            let sum = u64::from(kernels().sad(block, width, &ZERO, SSIM_BLOCK, dims));
-            let squares = kernels().sse(block, width, &ZERO, SSIM_BLOCK, dims);
-            let twice_var_q4 =
-                (((squares * n - sum * sum) * 32 / (n * n)) >> shift).min(MAX_SSIM_TWICE_VAR_Q4);
-            i64::from(log2_q8(
-                u32::try_from(twice_var_q4 + 936).unwrap_or(u32::MAX),
-            ))
-        })
-        .collect();
-    if logs.is_empty() {
+    if strength == 0 || cols == 0 || rows == 0 {
         return vec![0; sb_cols * sb_rows];
     }
+    let shift = 7 + 2 * (bit_depth.bits() - 8);
     let per_sb = (sb_luma / SSIM_BLOCK).max(1);
     let mut sb_vals = Vec::with_capacity(per_sb * per_sb);
     let (mut sum, mut count) = (0i64, 0i64);
@@ -632,18 +614,21 @@ fn ssim_moves(
             sb_vals.clear();
             for r in row..(row + per_sb).min(rows) {
                 for c in col..(col + per_sb).min(cols) {
-                    sb_vals.push(logs[r * cols + c]);
+                    let at = (r * width + c) * SSIM_BLOCK;
+                    let block = luma.get(at..).unwrap_or_default();
+                    let (sum, squares) = moments8x8(block, width);
+                    let variance = (64 * squares - sum * sum) >> shift;
+                    sb_vals.push(variance.min(MAX_SSIM_TWICE_VAR_Q4) as u16);
                 }
             }
-            if sb_vals.is_empty() {
+            let len = sb_vals.len();
+            if len == 0 {
                 return i64::MIN;
             }
-            sb_vals.sort_unstable();
-            let len = sb_vals.len();
-            let o2 = sb_vals[len / 4];
-            let o3 = sb_vals[len * 3 / 8];
-            let o4 = sb_vals[(len / 2).min(len - 1)];
-            let score = (o2 + 2 * o3 + o4) / 4;
+            sb_vals.select_nth_unstable(len / 2);
+            sb_vals[..=len / 2].sort_unstable();
+            let log = |i: usize| i64::from(log2_q8(u32::from(sb_vals[i]) + 936));
+            let score = (log(len / 4) + 2 * log(len * 3 / 8) + log(len / 2)) / 4;
             sum += score;
             count += 1;
             score
@@ -672,31 +657,6 @@ fn ssim_moves(
             }
         })
         .collect()
-}
-
-pub(crate) fn ssim_lambda_log2(
-    luma: &[u16],
-    dims: (usize, usize),
-    bit_depth: BitDepth,
-    sb_grid: (usize, usize, usize),
-    strength: u8,
-) -> Vec<i32> {
-    ssim_moves(luma, dims, bit_depth, sb_grid, strength, None)
-}
-
-/// Computes `qindex`-aware variance boost `lambda_log2` offsets per superblock.
-/// Smooth superblocks below the frame mean receive negative (quality-boosting)
-/// shifts; textured superblocks above the mean receive bounded positive shifts
-/// (`<= +36`).
-pub(crate) fn variance_boost_lambda_log2(
-    luma: &[u16],
-    dims: (usize, usize),
-    bit_depth: BitDepth,
-    sb_grid: (usize, usize, usize),
-    strength: u8,
-    qindex: u16,
-) -> Vec<i32> {
-    ssim_moves(luma, dims, bit_depth, sb_grid, strength, Some(qindex))
 }
 
 /// Adds `amount` to the blocks of `target` under block `(col, row)` moved by
@@ -753,22 +713,17 @@ mod tests {
                 }
             })
             .collect();
-        let moves = ssim_lambda_log2(&luma, (width, height), BitDepth::Eight, (2, 1, 32), 100);
+        let score = |plane: &[u16], depth, strength| {
+            ssim_lambda_log2(plane, (width, height), depth, (2, 1, 32), strength, None)
+        };
+        let moves = score(&luma, BitDepth::Eight, 100);
         assert!(moves[0] < 0 && moves[1] > 0, "{moves:?}");
         assert!((moves[0] + moves[1]).abs() <= 2, "{moves:?}");
         let ten: Vec<u16> = luma.iter().map(|&v| v * 4).collect();
-        assert_eq!(
-            ssim_lambda_log2(&ten, (width, height), BitDepth::Ten, (2, 1, 32), 100),
-            moves
-        );
-        assert_eq!(
-            ssim_lambda_log2(&luma, (width, height), BitDepth::Eight, (2, 1, 32), 0),
-            [0, 0]
-        );
-        assert_eq!(
-            quant_of(i32::MAX),
-            quant_of(MAX_TPL_QINDEX_DECREASE * 256 / 12)
-        );
+        assert_eq!(score(&ten, BitDepth::Ten, 100), moves);
+        assert_eq!(score(&luma, BitDepth::Eight, 0), [0, 0]);
+        let cap = MAX_TPL_QINDEX_DECREASE * 256 / 12;
+        assert_eq!(quant_of(i32::MAX), quant_of(cap));
     }
 
     fn model(shift: usize) -> Vec<TplFrame> {
@@ -1119,15 +1074,18 @@ mod tests {
     }
 
     #[test]
+    fn ssim_log_preserves_variance_order() {
+        let end = 936 + MAX_SSIM_TWICE_VAR_Q4 as u32;
+        assert!((936..=end).map(log2_q8).is_sorted());
+    }
+
+    #[test]
     fn ssim_lambda_handles_partial_edge_superblocks() {
         let (w, h) = (160, 90);
         let luma: Vec<u16> = (0..w * h)
-            .map(|i| {
-                let (x, y) = (i % w, i / w);
-                if (x / 4 + y / 4) % 2 == 0 { 160 } else { 96 }
-            })
+            .map(|i| [160, 96][(i % w / 4 + i / w / 4) % 2])
             .collect();
-        let moves = ssim_lambda_log2(&luma, (w, h), BitDepth::Eight, (2, 1, 128), 45);
+        let moves = ssim_lambda_log2(&luma, (w, h), BitDepth::Eight, (2, 1, 128), 45, None);
         assert_eq!(moves, vec![0, 0]);
     }
 
@@ -1195,27 +1153,19 @@ mod tests {
         let (w, h) = (64usize, 32usize);
         let luma: Vec<u16> = (0..w * h)
             .map(|i| {
-                let x = i % w;
-                let y = i / w;
-                if x < 32 {
-                    128
-                } else if (x + y).is_multiple_of(2) {
-                    240
-                } else {
-                    16
-                }
+                let (x, y) = (i % w, i / w);
+                if x < 32 { 128 } else { [240, 16][(x + y) % 2] }
             })
             .collect();
-        let low_q = variance_boost_lambda_log2(&luma, (w, h), BitDepth::Eight, (2, 1, 32), 40, 80);
-        let high_q =
-            variance_boost_lambda_log2(&luma, (w, h), BitDepth::Eight, (2, 1, 32), 40, 160);
+        let boost = |plane: &[u16], depth, q| {
+            ssim_lambda_log2(plane, (w, h), depth, (2, 1, 32), 40, Some(q))
+        };
+        let low_q = boost(&luma, BitDepth::Eight, 80);
+        let high_q = boost(&luma, BitDepth::Eight, 160);
         assert!(high_q[0] < low_q[0]);
         assert!(high_q[1] <= 36 && low_q[1] <= 36);
         let ten_bit: Vec<u16> = luma.iter().map(|&v| v << 2).collect();
-        assert_eq!(
-            variance_boost_lambda_log2(&ten_bit, (w, h), BitDepth::Ten, (2, 1, 32), 40, 160 + 48),
-            high_q
-        );
+        assert_eq!(boost(&ten_bit, BitDepth::Ten, 160 + 48), high_q);
     }
 
     #[test]

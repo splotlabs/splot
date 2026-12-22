@@ -71,6 +71,34 @@ pub(super) fn add_squares<S: Simd>(acc: &mut u64x4<S>, d: u32x8<S>) {
     *acc += (d * d).pairwise_widening_add();
 }
 
+/// Sum and sum of squares of eight rows. Missing or short rows contribute zero.
+/// With d = x − 2¹⁵, each pair of d² fits u32. Recover Σx² from
+/// Σd² + 2¹⁶ Σx − 64 × 2³⁰ after widening.
+#[inline]
+pub(crate) fn moments8x8(block: &[u16], stride: usize) -> (u64, u64) {
+    super::encode_simd!(simd => {
+        let full = block.len() >= 7 * stride + 8;
+        let load = |i: usize| {
+            let at = i * stride;
+            let row = if full {
+                &block[at..at + 8]
+            } else {
+                block.get(at..at + 8).unwrap_or(&[0; 8])
+            };
+            u16x8::from_slice(simd, row)
+        };
+        let mut sum = i32x8::splat(simd, 0);
+        let mut squares = u64x4::splat(simd, 0);
+        for y in (0..8).step_by(2) {
+            let v = (load(y).combine(load(y + 1)) - 32_768).cast_signed();
+            sum += v.pairwise_widening_add();
+            squares += v.pairwise_dot_product(v).cast_unsigned().pairwise_widening_add();
+        }
+        let sum = (sum.reduce_sum() + 64 * 32_768) as u64;
+        (sum, squares.reduce_sum() + (sum << 16) - (64 << 30))
+    })
+}
+
 /// [`sse_row_scalar`] in 16 lanes; a final group adds only its fresh lanes.
 pub(super) fn sse_row_simd(a: &[u16], b: &[u16]) -> u64 {
     super::encode_simd!(simd => sse_row_kernel(simd, a, b))
