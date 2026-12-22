@@ -459,13 +459,9 @@ fn decoder_model_refusals() {
         cols_log2: 2,
         rows_log2: 1,
     };
-    tiles.preset_overrides = [
-        ("intrabc", "false"),
-        ("screen_detect", "false"),
-        ("max_block_log2", "6"),
-    ]
-    .map(|(field, value)| (field.to_owned(), value.to_owned()))
-    .to_vec();
+    tiles.preset_overrides = [("intrabc", "false"), ("max_block_log2", "6")]
+        .map(|(field, value)| (field.to_owned(), value.to_owned()))
+        .to_vec();
     for (mut config, limit) in [
         (decode_rate, "LumaSampleCount * DecodeCount per DecCT"),
         (tiles, "NumTiles at FrameParsingTime"),

@@ -74,12 +74,12 @@ pub struct ResolvedConfig {
     pub coded_height: u32,
     /// The resolution class of the coded frame.
     pub resolution: ResolutionClass,
-    /// The preset row the encoder uses before it checks the first frame.
+    /// The preset row of a sequence with natural content.
     pub normal: ResolvedPreset,
-    /// The preset row the frame coder can select when it detects screen content.
+    /// The preset row of a sequence whose first frame is screen content.
     ///
-    /// This field is empty when screen detection is off. The first frame determines
-    /// whether the frame coder selects this row. Sequence setup, lookahead and GOP planning use the normal row.
+    /// This field is empty when screen detection is off. The first frame selects
+    /// one row for the full sequence.
     pub screen: Option<ResolvedPreset>,
 }
 
