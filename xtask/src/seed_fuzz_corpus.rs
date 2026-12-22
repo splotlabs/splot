@@ -108,11 +108,22 @@ fn seed_prefixed(root: &Path, name: &str, bytes: &[u8], tag: &str, plan_name: &s
         plan_name,
         &[&[0xFFu8][..], bytes].concat(),
     )?;
-    let (raw, rname) = ([&[0x00u8][..], bytes].concat(), format!("{tag}raw-{name}"));
+    let (raw, rname) = (&[runtime_flags(bytes)][..], format!("{tag}raw-{name}"));
     for target in RUNTIME_TARGETS {
-        write_seed(root, target, &rname, &raw)?;
+        write_seed(root, target, &rname, &[raw, bytes].concat())?;
     }
     Ok(())
+}
+
+/// The first byte of a runtime seed: limits for one frame, or for four frames in the frame pipeline.
+/// An IVF file of several frames gets four, up to 128x128 samples so that an execution stays short.
+fn runtime_flags(bytes: &[u8]) -> u8 {
+    let field = |at: usize| match bytes.get(at..at + 2) {
+        Some(field) if bytes.starts_with(b"DKIF") => u32::from(field[0]) | u32::from(field[1]) << 8,
+        _ => 0,
+    };
+    let several = field(24) > 1 && field(12) * field(14) <= 128 * 128;
+    if several { 0x2F } else { 0x00 }
 }
 
 fn ivf_wrap(data: &[u8]) -> Vec<u8> {
@@ -190,7 +201,8 @@ mod tests {
 
     fn make_ivf(frames: &[&[u8]]) -> Vec<u8> {
         let mut ivf = b"DKIF\x00\x00\x20\x00AV02".to_vec();
-        ivf.extend_from_slice(&[0u8; 20]);
+        ivf.extend_from_slice(&[0u8; 12]);
+        ivf.extend_from_slice(&(frames.len() as u64).to_le_bytes());
         for p in frames {
             ivf.extend_from_slice(&(p.len() as u32).to_le_bytes());
             ivf.extend_from_slice(&0u64.to_le_bytes());
@@ -220,6 +232,10 @@ mod tests {
         assert_eq!(ivf_dewrap(&[0u8; 31]), None);
         let dir = TestDir::new("xtask-seed-fuzz-corpus", &[]);
         let (fx, ivf) = ([0x10u8, 0x20, 0x30], make_ivf(&[&[0x77, 0x88, 0x99]]));
+        let two = make_ivf(&[&[0x77], &[0x88]]);
+        let large = [&two[..12], &[0, 1, 0, 1], &two[16..]].concat();
+        let flags = [&fx[..], &ivf, &two, &large].map(runtime_flags);
+        assert_eq!(flags, [0x00, 0x00, 0x2F, 0x00]);
         dir.write("tests/fixtures/sample.av2", fx);
         dir.write("tests/conformance/vectors/valid/v.ivf", &ivf);
         assert_eq!(
