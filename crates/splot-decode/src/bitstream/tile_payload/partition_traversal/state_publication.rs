@@ -73,13 +73,13 @@ pub fn publish_intra_leaf_state<E>(
         }
         mi_size_state
             .update_luma_block(call.r(), call.c(), sub_size, facts, leaf_mode.palette_y)
-            .map_err(GeneralIntraTreeWalkError::MiSize)?;
+            .map_err(TilePartitionTraversalError::from)?;
     }
     if frontier.has_chroma || tt == PartitionTreeType::ChromaPart {
         let cr = frontier.chroma_ref_geometry();
         mi_size_state
             .update_chroma_block(cr.row(), cr.col(), cr.size(), leaf_mode.uv)
-            .map_err(GeneralIntraTreeWalkError::MiSize)?;
+            .map_err(TilePartitionTraversalError::from)?;
     }
     Ok(())
 }

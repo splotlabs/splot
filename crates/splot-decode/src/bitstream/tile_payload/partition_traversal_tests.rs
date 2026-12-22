@@ -58,7 +58,11 @@ struct CapturedLeaf {
     n: u64,
     cp: SymbolDecoderCheckpoint,
 }
-type SbRun<'p> = (Vec<CapturedLeaf>, GeneralIntraPartitionTreeOutput<'p>);
+struct SbOutput<'p> {
+    symbols: SymbolDecoder<'p>,
+    storage: TileTraversalStorage,
+}
+type SbRun<'p> = (Vec<CapturedLeaf>, SbOutput<'p>);
 type SbRes<'p> = Result<SbRun<'p>, GeneralIntraTreeWalkError>;
 
 fn bs(i: usize) -> BlockSize {
@@ -174,12 +178,9 @@ fn run_first_sb<'p>(
     f: TilePartitionFrameFacts,
     lim: DecodeLimits,
 ) -> SbRes<'p> {
-    let (rr, cr) = (wu.mi_row_range(), wu.mi_col_range());
-    let rows = rr.start as usize..(rr.end as usize).min(f.mi_rows);
-    let cols = cr.start as usize..(cr.end as usize).min(f.mi_cols);
-    let mut mi = TileMiSizeState::new_for_tile(rows, cols, f.sb_size()).unwrap();
     let stor = TileTraversalStorage::default();
-    let mut cur = GeneralIntraPartitionTreeCursor::new_with_bytes(wu, pay, f, lim, stor)?;
+    let mut cur = GeneralIntraPartitionTreeCursor::new(wu, f, lim, stor)?;
+    let mut symbols = symbol_decoder_for_work_unit(wu, pay)?;
     let mut fs = Vec::new();
     let mut on_leaf = leaf_fn(|_, syms, fr, _| {
         let (n, cp) = (syms.symbol_count(), syms.checkpoint());
@@ -192,8 +193,9 @@ fn run_first_sb<'p>(
         };
         Ok((l, ()))
     });
-    cur.decode_next_superblock_with_publication(wu, &mut mi, &mut on_leaf, &mut |_, ()| {})?;
-    Ok((fs, cur.into_output()))
+    cur.decode_next_superblock(wu, &mut symbols, &mut on_leaf, &mut |_, ()| {})?;
+    let storage = cur.into_storage();
+    Ok((fs, SbOutput { symbols, storage }))
 }
 fn run_wu<'p>(p: &'p [u8], wu: &mut DecodeTileWorkUnit, f: TilePartitionFrameFacts) -> SbRes<'p> {
     run_first_sb(p, wu, f, DecodeLimits::DEFAULT)
@@ -209,8 +211,7 @@ fn assert_cursor_unsup(f: TilePartitionFrameFacts, exp: Unsup) {
     let wu = make_work_unit(&p, EN);
     let before = wu.cdf().tile_cdfs().clone();
     let stor = TileTraversalStorage::default();
-    let r =
-        GeneralIntraPartitionTreeCursor::new_with_bytes(&wu, &p, f, DecodeLimits::DEFAULT, stor);
+    let r = GeneralIntraPartitionTreeCursor::new(&wu, f, DecodeLimits::DEFAULT, stor);
     ok! { matches!(r.err().unwrap(), TilePartitionTraversalError::Unsupported(a) if a == exp); wu.cdf().tile_cdfs() == &before; }
 }
 fn root_call(b: usize) -> TilePartitionCall {
@@ -243,7 +244,7 @@ fn walk_edge_sb(ext: bool, p: &[u8]) -> SbRun<'_> {
     ) = (2, 8, false, ext);
     run_sb(p, DIS, f)
 }
-fn assert_walk_end(out: &mut GeneralIntraPartitionTreeOutput<'_>, n: usize) {
+fn assert_walk_end(out: &mut SbOutput<'_>, n: usize) {
     assert_eq!(out.symbols.symbol_count(), n as u64);
     let mut cdfs = FrameCdfSubset::from_defaults().tile_copy();
     let v = cdfs
@@ -683,7 +684,7 @@ fn cursor_extended_sdp_bru_lr_gates_and_limits() {
         let mut f_ok = frame(B32);
         (f_ok.enable_extended_sdp, f_ok.frame_is_intra) = (ext, intra);
         let stor = TileTraversalStorage::default();
-        ok! { GeneralIntraPartitionTreeCursor::new_with_bytes(&wu_ok, &p_dis, f_ok, DecodeLimits::DEFAULT, stor).is_ok(); }
+        ok! { GeneralIntraPartitionTreeCursor::new(&wu_ok, f_ok, DecodeLimits::DEFAULT, stor).is_ok(); }
     }
     let (p_lim, max) = ([0xFF, 0, 0x80], DecodeLimitThreshold::Max);
     let lim1 = DecodeLimits::unlimited().with_max_tile_partition_steps(max(1));

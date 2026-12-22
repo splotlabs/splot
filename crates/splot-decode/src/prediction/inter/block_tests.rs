@@ -7,17 +7,17 @@ use super::resolve::effective_intrabc_sb_h4;
 use super::warp::{extend_warp_base_position, mvd_sign_derivation_block_scope_allowed};
 use super::{
     DecodeBlockFrontier, FrameHeaderCore, TileSegmentIdState, frame_segment_id_map,
-    frame_superblock_h4, inter_skip_txfm_ctx, leaf_uses_general_intra, map_inter_multiblock_error,
+    frame_superblock_h4, inter_skip_txfm_ctx, leaf_uses_general_intra, map_inter_tree_walk_error,
     predict_interintra_planes, read_inter_intra_syntax_enabled, read_segment_id,
     scheduled_motion_field_inputs, segment_block_qindex, segment_feature_mask, segment_has,
     skip_segment_reference, symbol_read_error, validate_segment_id,
 };
 use crate::DecodeReferenceStateError as RE;
 use crate::bitstream::tile_payload::{
-    BlockSize, BlockSymbolTraceReadError, FrameCdfSubset, GeneralIntraMultiblockError,
-    GeneralIntraTreeWalkError, PartitionDecisionError, TileBlockDecodedState,
-    TileCdfSelector as Sel, TilePartitionTraversalError as PartErr,
-    TilePartitionTraversalUnsupported, try_write_symbol as write_symbol,
+    BlockSize, BlockSymbolTraceReadError, FrameCdfSubset, GeneralIntraTreeWalkError,
+    PartitionDecisionError, TileBlockDecodedState, TileCdfSelector as Sel,
+    TilePartitionTraversalError as PartErr, TilePartitionTraversalUnsupported,
+    try_write_symbol as write_symbol,
 };
 use crate::error::{DecodeError as DE, DecodeHeaderStateError as HE};
 use crate::filters::wienerns_lr::intrabc_records::IntrabcRefSelection;
@@ -114,7 +114,7 @@ test_fns! {
 
     fn partition_walk_failures_keep_typed_boundaries() {
         let offset = ByteOffset::new(45);
-        let map = |e| map_inter_multiblock_error(GeneralIntraMultiblockError::<DE>::Walk(GeneralIntraTreeWalkError::Traversal(e)), offset);
+        let map = |e| map_inter_tree_walk_error(GeneralIntraTreeWalkError::Traversal(e), offset);
         assert!(matches!(map(PartErr::Unsupported(TilePartitionTraversalUnsupported::ReadLoopRestoration)), DE::UnsupportedFeature { unsupported } if unsupported.reason() == "inter_partition_loop_restoration" && unsupported.byte_offset() == Some(offset) && unsupported.spec_section() == "5.20.10.4"));
         let sdp = map(PartErr::MissingSdpLumaModeState { r: 7, c: 11 });
         assert_hdr_err(&sdp, &HE::MissingSdpLumaModeState { mi_row: 7, mi_col: 11 });
