@@ -73,7 +73,7 @@ fn inter_ist_and_ddt_streams_decode_to_the_encoder_recon() {
             for (ist, ddt) in [(true, false), (false, false), (false, true)] {
                 let (units, expected, cores, coder) =
                     super::carry::planned_stream(&config, with_tools(ist, ddt));
-                let tq = coder.sequence.transform_quant_entropy.unwrap();
+                let tq = coder.sequence.transform_quant_entropy;
                 assert_eq!((tq.enable_inter_ist, tq.enable_inter_ddt), (ist, ddt));
                 assert!(cores.iter().any(|core| core.inter.is_some()));
                 let name = format!("{chroma:?} ist {ist} ddt {ddt}");

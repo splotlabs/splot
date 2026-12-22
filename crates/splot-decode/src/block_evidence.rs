@@ -3,6 +3,11 @@
 
 //! Bounded observations of the streaming decoder's partition and block walk.
 
+#![expect(
+    missing_docs,
+    reason = "most items carry the name of a decoder stage or of an AV2 syntax element; only the others have a description"
+)]
+
 mod entropy;
 mod filtering;
 mod operands;
@@ -55,19 +60,44 @@ pub_enums! {
     /// The structural records to collect.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[non_exhaustive]
-    pub enum BlockEvidenceKind { Partitions, Blocks, PartitionsAndBlocks, Transforms, Stages, All }
+    pub enum BlockEvidenceKind {
+        Partitions,
+        /// Coding blocks and their motion.
+        Blocks,
+        PartitionsAndBlocks,
+        /// Transform geometry.
+        Transforms,
+        /// Samples of the region from [`BlockEvidenceRequest::with_stage_samples`].
+        Stages,
+        /// Partitions, coding blocks, motion and transform geometry, but no stage samples.
+        All,
+    }
     /// The result of a capture request.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[non_exhaustive]
     pub enum BlockEvidenceStatus {
-        Complete, Truncated, Cancelled, FrameNotFound, Unavailable, DecodeFailed, AllocationFailed,
+        Complete,
+        /// The event or byte budget ended the capture.
+        Truncated,
+        /// The predicate of [`BlockEvidenceRequest::with_cancellation`] ended the capture.
+        Cancelled,
+        /// The session ended before a coded frame matched.
+        FrameNotFound,
+        /// The matching frame has no block walk, or it does not offer the selected capture.
+        Unavailable,
+        /// Decoding failed; the records can be incomplete.
+        DecodeFailed,
+        AllocationFailed,
     }
     /// The facts associated with a partition or coding block.
     #[derive(Clone, Copy, Debug, PartialEq)]
     #[non_exhaustive]
     pub enum BlockEvidenceData {
         Partition(BlockPartition), Block(BlockEvidenceFacts),
-        Motion(BlockMotion), Transform(BlockTransformEvidence),
+        /// Resolved motion of the coding block with the same id.
+        Motion(BlockMotion),
+        /// A transform unit of the coding block with the same id.
+        Transform(BlockTransformEvidence),
     }
 }
 impl BlockEvidenceKind {
@@ -99,24 +129,40 @@ pub_structs! {
     #[derive(Clone, Copy, Debug, PartialEq)]
     #[non_exhaustive]
     pub struct BlockEvidenceRecord {
-        pub id: BlockEvidenceId, pub parent: Option<BlockEvidenceId>,
-        pub visible: Option<PlaneRect>, pub data: BlockEvidenceData,
+        pub id: BlockEvidenceId,
+        /// Partition that contains the node; `None` at the root and for motion and transform records.
+        pub parent: Option<BlockEvidenceId>,
+        /// Part inside the visible picture, in luma samples; `None` when the node lies outside.
+        pub visible: Option<PlaneRect>,
+        pub data: BlockEvidenceData,
     }
     /// Facts from the coding block parser.
     #[derive(Clone, Copy, Debug, PartialEq)]
     #[non_exhaustive]
     pub struct BlockEvidenceFacts {
-        pub has_chroma: bool, pub segment_id: u8, pub qindex: u32,
+        pub has_chroma: bool, pub segment_id: u8,
+        /// Quantizer index of the block, before the adjustments for each plane.
+        pub qindex: u32,
         pub prediction: BlockPrediction,
     }
     /// A bounded batch of records. Order across tiles can vary.
     #[derive(Debug)]
     #[non_exhaustive]
     pub struct BlockEvidenceReport {
-        pub status: BlockEvidenceStatus, pub frame: Option<BlockEvidenceFrame>,
-        pub records: Vec<BlockEvidenceRecord>, pub coefficients: Option<BlockTransformCoefficients>,
-        pub stages: Vec<StageEvidence>, pub prediction: Option<PredictionEvidence>,
-        pub residual: Option<ResidualEvidence>, pub calculation: Option<SampleCalculation>,
+        pub status: BlockEvidenceStatus,
+        /// The selected frame; `None` when no frame matched.
+        pub frame: Option<BlockEvidenceFrame>,
+        pub records: Vec<BlockEvidenceRecord>,
+        /// Grids of [`BlockEvidenceRequest::with_transform_coefficients`].
+        pub coefficients: Option<BlockTransformCoefficients>,
+        pub stages: Vec<StageEvidence>,
+        /// Operands of [`BlockEvidenceRequest::with_prediction_sample`].
+        pub prediction: Option<PredictionEvidence>,
+        /// Operands of [`BlockEvidenceRequest::with_residual_sample`].
+        pub residual: Option<ResidualEvidence>,
+        /// Operands of a reconstruction or filter sample request.
+        pub calculation: Option<SampleCalculation>,
+        /// Symbols of [`BlockEvidenceRequest::with_entropy`].
         pub entropy: Option<BlockEntropyEvidence>,
     }
     #[derive(Default)]

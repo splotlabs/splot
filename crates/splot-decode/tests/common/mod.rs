@@ -139,7 +139,7 @@ items! {
         let obus = parse_annex_b_obus(stream).unwrap();
         let sp = obus.iter().find(|o| o.header.obu_type == ObuType::SequenceHeader).unwrap().payload;
         let seq = parse_sequence_header(&mut BitReader::new(sp, ByteOffset::new(0))).unwrap();
-        let ref_bits = ceil_log2(u32::from(seq.inter.as_ref().map_or(8, |i| i.num_ref_frames)));
+        let ref_bits = ceil_log2(u32::from(seq.inter.num_ref_frames));
         let mut prefix = Vec::new();
         for obu in obus[..=4].iter().chain(core::iter::once(&obus[0])) { push_obu(&mut prefix, obu.header, obu.payload); }
         let (mut acc, mut rej) = (0usize, 0usize);

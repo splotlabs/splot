@@ -3,12 +3,10 @@
 
 //! DC, palette and prediction-average intra primitives.
 
-use crate::KernelSelection;
 use crate::error::len_err;
 use crate::intra_dc_math::IntraLaneSample;
 use crate::intra_dc_math::{
-    fill_dc_rect_into, predict_intra_dc_rect_value_from_sums, validate_dc_edge,
-    validate_sample_type,
+    predict_intra_dc_rect_value_from_sums, validate_dc_edge, validate_sample_type,
 };
 use crate::{BitDepth, ReconError, ReconSample, Result};
 #[cfg(target_arch = "x86_64")]
@@ -99,59 +97,41 @@ pub fn predict_intra_dc_rect_value<T: ReconSample>(
     predict_intra_dc_rect_value_from_sums(bit_depth, size, left_sum, above_sum)
 }
 
-/// Writes rectangular AV2 §7.13.2.10 DC prediction into caller-owned storage.
-#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn predict_intra_dc_rect_into<T: ReconSample>(
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    edges: IntraDcEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    fill_dc_rect_into(size, output, stride_samples, || {
-        predict_intra_dc_rect_value(bit_depth, size, edges)
-    })
-}
-
 #[cfg(test)]
 #[inline]
-pub(crate) fn palette_kernel(kernels: KernelSelection, len: usize) -> KernelSelection {
-    palette_kernel_for::<u16>(kernels, len)
+pub(crate) fn palette_kernel(backend: SimdBackend, len: usize) -> SimdBackend {
+    palette_kernel_for::<u16>(backend, len)
 }
 
 #[inline]
-fn palette_kernel_for<P: PaletteSample>(kernels: KernelSelection, len: usize) -> KernelSelection {
+fn palette_kernel_for<P: PaletteSample>(backend: SimdBackend, len: usize) -> SimdBackend {
     if len >= P::AVX512_MIN_LEN && len.is_multiple_of(64) {
-        kernels
+        backend
     } else {
-        KernelSelection::default()
+        backend.without_avx512()
     }
 }
 
 #[inline]
 fn run_palette<P: PaletteSample>(
     backend: SimdBackend,
-    kernels: KernelSelection,
     low: [u8; 16],
     high: Option<[u8; 16]>,
     map: &[u8],
     output: &mut [P],
 ) -> u8 {
-    let selection = palette_kernel_for::<P>(kernels, map.len());
+    let backend = palette_kernel_for::<P>(backend, map.len());
     #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = selection.avx512_v4() {
+    if let Some(v4) = backend.avx512_v4() {
         return P::run_palette_v4(v4, low, high, map, output);
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = selection;
     splot_core::with_simd!(backend, simd => palette_lanes(simd, low, high, map, output))
 }
 
-/// Writes the § 7.11.4 palette prediction `output`i` = colors[map`i`]` using caller-selected `backend` and `kernels`, returning the largest color index.
+/// Writes the § 7.11.4 palette prediction `output`i` = colors[map`i`]` using caller-selected `backend`, returning the largest color index.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_palette_into_with<T: ReconSample>(
     backend: SimdBackend,
-    kernels: KernelSelection,
     colors: &[u16; 8],
     map: &[u8],
     output: &mut [T],
@@ -164,10 +144,10 @@ pub fn predict_intra_palette_into_with<T: ReconSample>(
     };
     let (low, high) = (byte(0), byte(8));
     if let Some(output) = T::u8_slice_mut(output) {
-        return Ok(run_palette(backend, kernels, low, None, map, output));
+        return Ok(run_palette(backend, low, None, map, output));
     }
     if let Some(output) = T::u16_slice_mut(output) {
-        return Ok(run_palette(backend, kernels, low, Some(high), map, output));
+        return Ok(run_palette(backend, low, Some(high), map, output));
     }
     Err(ReconError::SampleValueUnsupportedStorage {
         sample_type: T::TYPE_NAME,
@@ -397,9 +377,6 @@ pub fn average_intra_predictions_strided_with<T: ReconSample>(
     if secondary.len() != count {
         return Err(len_err(count, secondary.len()));
     }
-    if primary_stride == width {
-        return average_intra_predictions_with(backend, &mut primary[..count], secondary);
-    }
     let primary = &mut primary[..required];
     if let (Some(p), Some(s)) = (T::u8_slice_mut(primary), T::u8_slice(secondary)) {
         splot_core::with_simd!(backend, simd => for_each_strided_16(simd, width, p, primary_stride, s, |_, _, a, b| (a + b + 1) >> 1));
@@ -473,221 +450,6 @@ pub(crate) fn for_each_strided_16<S: Simd, P: IntraLaneSample>(
     }
 }
 
-/// Replaces `primary` with the rounded average `(primary + secondary + 1) >> 1` of two predictions of the same length, a multiple of 16, using `backend`.
-#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn average_intra_predictions_with<T: ReconSample>(
-    backend: SimdBackend,
-    primary: &mut [T],
-    secondary: &[T],
-) -> Result<()> {
-    average_intra_predictions_with_kernels(backend, KernelSelection::default(), primary, secondary)
-}
-
-/// Replaces `primary` with the rounded average `(primary + secondary + 1) >> 1` using `backend` and `kernels`.
-#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn average_intra_predictions_with_kernels<T: ReconSample>(
-    backend: SimdBackend,
-    kernels: KernelSelection,
-    primary: &mut [T],
-    secondary: &[T],
-) -> Result<()> {
-    if primary.len() != secondary.len() || !primary.len().is_multiple_of(16) {
-        return Err(len_err(primary.len(), secondary.len()));
-    }
-    if let (Some(primary), Some(secondary)) = (T::u8_slice_mut(primary), T::u8_slice(secondary)) {
-        #[cfg(target_arch = "x86_64")]
-        if let Some(v4) = kernels.avx512_v4()
-            && primary.len() >= 1024
-        {
-            crate::avx512_v4::average_u8(v4, primary, secondary);
-            return Ok(());
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = kernels;
-        #[cfg(target_arch = "x86_64")]
-        if let Some(token) = backend.avx2_token() {
-            average_u8_avx2(token, primary, secondary);
-            return Ok(());
-        }
-        splot_core::with_simd!(backend, simd => average_lanes(simd, primary, secondary));
-    } else if let (Some(primary), Some(secondary)) =
-        (T::u16_slice_mut(primary), T::u16_slice(secondary))
-    {
-        #[cfg(target_arch = "x86_64")]
-        if let Some(v4) = kernels.avx512_v4()
-            && primary.len() >= 512
-        {
-            crate::avx512_v4::average_u16(v4, primary, secondary);
-            return Ok(());
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = kernels;
-        #[cfg(target_arch = "x86_64")]
-        if let Some(token) = backend.avx2_token() {
-            average_u16_avx2(token, primary, secondary);
-            return Ok(());
-        }
-        splot_core::with_simd!(backend, simd => average_lanes(simd, primary, secondary));
-    }
-    Ok(())
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn average_v4<const IS_U8: bool>(p8: &mut [u8], s8: &[u8], p16: &mut [u16], s16: &[u16]) {
-    use core::arch::x86_64::{
-        _mm_avg_epu8, _mm256_avg_epu8, _mm256_avg_epu16, _mm512_avg_epu8, _mm512_avg_epu16,
-    };
-    let len = if IS_U8 {
-        p8.len().min(s8.len())
-    } else {
-        p16.len().min(s16.len())
-    };
-    let stride64 = if IS_U8 { 64 } else { 32 };
-    let stride32 = if IS_U8 { 32 } else { 16 };
-    let mut at = 0;
-    while at + stride64 <= len {
-        if IS_U8 {
-            let (Some(d), Some(s)) = (
-                p8[at..].first_chunk_mut::<64>(),
-                s8[at..].first_chunk::<64>(),
-            ) else {
-                break;
-            };
-            crate::avx512_v4::store_u8x64(
-                d,
-                _mm512_avg_epu8(
-                    crate::avx512_v4::load_u8x64(d),
-                    crate::avx512_v4::load_u8x64(s),
-                ),
-            );
-        } else {
-            let (Some(d), Some(s)) = (
-                p16[at..].first_chunk_mut::<32>(),
-                s16[at..].first_chunk::<32>(),
-            ) else {
-                break;
-            };
-            crate::avx512_v4::store_u16x32(
-                d,
-                _mm512_avg_epu16(
-                    crate::avx512_v4::load_u16x32(d),
-                    crate::avx512_v4::load_u16x32(s),
-                ),
-            );
-        }
-        at += stride64;
-    }
-    if at + stride32 <= len {
-        if IS_U8 {
-            if let (Some(d), Some(s)) = (
-                p8[at..].first_chunk_mut::<32>(),
-                s8[at..].first_chunk::<32>(),
-            ) {
-                crate::avx512_v4::store_u8x32(
-                    d,
-                    _mm256_avg_epu8(
-                        crate::avx512_v4::load_u8x32(d),
-                        crate::avx512_v4::load_u8x32(s),
-                    ),
-                );
-            }
-        } else if let (Some(d), Some(s)) = (
-            p16[at..].first_chunk_mut::<16>(),
-            s16[at..].first_chunk::<16>(),
-        ) {
-            crate::avx512_v4::store_u16x16(
-                d,
-                _mm256_avg_epu16(
-                    crate::avx512_v4::load_u16x16(d),
-                    crate::avx512_v4::load_u16x16(s),
-                ),
-            );
-        }
-        at += stride32;
-    }
-    if IS_U8
-        && at + 16 <= len
-        && let (Some(d), Some(s)) = (
-            p8[at..].first_chunk_mut::<16>(),
-            s8[at..].first_chunk::<16>(),
-        )
-    {
-        crate::avx512_v4::store_u8x16(
-            d,
-            _mm_avg_epu8(
-                crate::avx512_v4::load_u8x16(d),
-                crate::avx512_v4::load_u8x16(s),
-            ),
-        );
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-pub(crate) fn average_u8_v4(primary: &mut [u8], secondary: &[u8]) {
-    average_v4::<true>(primary, secondary, &mut [], &[]);
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-pub(crate) fn average_u16_v4(primary: &mut [u16], secondary: &[u16]) {
-    average_v4::<false>(&mut [], &[], primary, secondary);
-}
-
-#[cfg(target_arch = "x86_64")]
-fearless_simd::kernel!(
-    #[inline]
-    fn average_u8_avx2(token: Avx2, primary: &mut [u8], secondary: &[u8]) {
-        use core::arch::x86_64::{_mm_avg_epu8, _mm256_avg_epu8};
-        use fearless_simd::SimdFrom;
-        let (p32, pr) = primary.as_chunks_mut::<32>();
-        let (s32, sr) = secondary.as_chunks::<32>();
-        for i in 0..p32.len().min(s32.len()) {
-            let a = u8x32::from_slice(token, &p32[i]).into();
-            let b = u8x32::from_slice(token, &s32[i]).into();
-            u8x32::simd_from(token, _mm256_avg_epu8(a, b)).store_array(&mut p32[i]);
-        }
-        let (p16, _) = pr.as_chunks_mut::<16>();
-        let (s16, _) = sr.as_chunks::<16>();
-        if let (Some(dst), Some(src)) = (p16.first_mut(), s16.first()) {
-            let a = u8x16::from_slice(token, dst).into();
-            let b = u8x16::from_slice(token, src).into();
-            u8x16::simd_from(token, _mm_avg_epu8(a, b)).store_array(dst);
-        }
-    }
-);
-
-#[cfg(target_arch = "x86_64")]
-fearless_simd::kernel!(
-    #[inline]
-    fn average_u16_avx2(token: Avx2, primary: &mut [u16], secondary: &[u16]) {
-        use core::arch::x86_64::_mm256_avg_epu16;
-        use fearless_simd::SimdFrom;
-        let (p16, _) = primary.as_chunks_mut::<16>();
-        let (s16, _) = secondary.as_chunks::<16>();
-        for i in 0..p16.len().min(s16.len()) {
-            let a = u16x16::from_slice(token, &p16[i]).into();
-            let b = u16x16::from_slice(token, &s16[i]).into();
-            u16x16::simd_from(token, _mm256_avg_epu16(a, b)).store_array(&mut p16[i]);
-        }
-    }
-);
-
-#[inline]
-fn average_lanes<S: Simd, P: IntraLaneSample>(simd: S, primary: &mut [P], secondary: &[P]) {
-    for (a, b) in primary
-        .as_chunks_mut::<16>()
-        .0
-        .iter_mut()
-        .zip(secondary.as_chunks::<16>().0)
-    {
-        let sum = P::load16(simd, a) + P::load16(simd, b) + 1;
-        P::store16(simd, sum >> 1, a);
-    }
-}
-
 #[cfg(test)]
 #[cfg(target_arch = "x86_64")]
 #[path = "intra_wide_tests.rs"]
@@ -699,8 +461,6 @@ mod tests {
     use BitDepth::{Eight as B8, Ten as B10};
     use IntraDcEdges as DcE;
     use average_intra_predictions_strided_with as avg_strided;
-    use average_intra_predictions_with as avg_pred;
-    use predict_intra_dc_rect_into as dc_into;
     use predict_intra_dc_rect_value as dc_val;
     use predict_intra_palette_into_with as pal;
 
@@ -710,7 +470,7 @@ mod tests {
 
     #[test]
     fn block_sizes_and_dc_predictions_cover_shapes_edges_and_errors() {
-        let (be, sel) = (crate::test_backend(), KernelSelection::default());
+        let be = crate::test_backend();
         let colors = [3u16, 1000, 77, 512, 9, 1023, 0, 600];
         let ncolors = colors.map(|cv| cv >> 2);
         for len in [16usize, 64, 256, 512, 528, 1024, 1040, 1056, 1072] {
@@ -725,10 +485,10 @@ mod tests {
                     .collect();
                 let (mut w16, mut n8) = (vec![0u16; len], vec![0u8; len]);
                 assert_eq!(
-                    pal(be, sel, &colors, &map, &mut w16).unwrap(),
+                    pal(be, &colors, &map, &mut w16).unwrap(),
                     if pat == 0 { 0 } else { 5 }
                 );
-                pal(be, sel, &ncolors, &map, &mut n8).unwrap();
+                pal(be, &ncolors, &map, &mut n8).unwrap();
                 assert!(
                     w16.iter()
                         .zip(&map)
@@ -739,43 +499,9 @@ mod tests {
                         .zip(&map)
                         .all(|(&v, &i)| u16::from(v) == ncolors[usize::from(i)])
                 );
-                let oth: Vec<u16> = (0..len)
-                    .map(|i| match pat {
-                        0 => 0,
-                        1 => 1023,
-                        2 => 1023 * u16::from(i.is_multiple_of(2)),
-                        _ => (i * 31 % 1024) as u16,
-                    })
-                    .collect();
-                let o8: Vec<u8> = oth.iter().map(|&v| (v >> 2) as u8).collect();
-                let want: Vec<u16> = w16
-                    .iter()
-                    .zip(&oth)
-                    .map(|(&a, &b)| (a + b + 1) >> 1)
-                    .collect();
-                let want8: Vec<u8> = n8
-                    .iter()
-                    .zip(&o8)
-                    .map(|(&a, &b)| ((u16::from(a) + u16::from(b) + 1) >> 1) as u8)
-                    .collect();
-                #[cfg(target_arch = "x86_64")]
-                let (mut w16_512, mut n8_512) = (w16.clone(), n8.clone());
-                avg_pred(be, &mut w16, &oth).unwrap();
-                avg_pred(be, &mut n8, &o8).unwrap();
-                assert_eq!((&w16, &n8), (&want, &want8));
-                #[cfg(target_arch = "x86_64")]
-                if crate::wide_kernels::test_support::native_avx512().is_some() {
-                    let resolved =
-                        splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Avx512)
-                            .expect("avx512 host");
-                    let k512 = KernelSelection::of(resolved);
-                    average_intra_predictions_with_kernels(be, k512, &mut w16_512, &oth).unwrap();
-                    average_intra_predictions_with_kernels(be, k512, &mut n8_512, &o8).unwrap();
-                    assert_eq!((w16_512, n8_512), (want, want8));
-                }
             }
         }
-        assert!(pal(be, sel, &colors, &[0; 15], &mut [0u16; 15]).is_err());
+        assert!(pal(be, &colors, &[0; 15], &mut [0u16; 15]).is_err());
         assert_eq!(
             (
                 rs(2, 2).sample_count(),
@@ -789,16 +515,10 @@ mod tests {
                 .into_iter()
                 .all(|(w, h)| IntraRectBlockSize::new(w, h).is_err())
         );
-        let mut out = [99u8; 48];
-        dc_into(
-            B8,
-            rs(2, 3),
-            DcE::left(&[1, 2, 3, 4, 5, 6, 7, 8]),
-            &mut out,
-            6,
-        )
-        .unwrap();
-        assert!(out.chunks_exact(6).all(|r| r == [5, 5, 5, 5, 99, 99]));
+        assert_eq!(
+            dc_val(B8, rs(2, 3), DcE::left(&[1u8, 2, 3, 4, 5, 6, 7, 8])).unwrap(),
+            5
+        );
         assert_eq!(dc_val::<u8>(B8, rs(2, 2), DcE::none()).unwrap(), 128);
         assert_eq!(dc_val::<u16>(B10, rs(2, 3), DcE::none()).unwrap(), 512);
         assert_eq!(
@@ -817,12 +537,9 @@ mod tests {
         assert!(dc_val(B8, rs(2, 2), DcE::left(&[1u8; 3])).is_err());
         assert!(dc_val(B10, rs(2, 2), DcE::left(&[1u8; 4])).is_err());
         assert!(dc_val(B8, rs(2, 2), DcE::left(&[256u16, 2, 3, 4])).is_err());
-        let mut short = [0u8; 15];
-        assert!(dc_into(B8, rs(2, 2), DcE::left(&[1; 4]), &mut short, 3).is_err());
-        assert!(dc_into(B8, rs(2, 2), DcE::left(&[1; 4]), &mut short, 4).is_err());
-        assert!(dc_into(B8, rs(2, 2), DcE::left(&[1u8; 4]), &mut [], usize::MAX).is_err());
-        for (lw, lh) in [(2, 2), (2, 3), (3, 2), (3, 3), (4, 4), (5, 3), (6, 2)] {
-            let (sz, st) = (rs(lw, lh), (1usize << lw) + 5);
+        let shapes = [(2, 2), (2, 3), (3, 2), (3, 3), (4, 4), (5, 3), (6, 2)];
+        for ((lw, lh), pad) in shapes.into_iter().flat_map(|s| [(s, 0), (s, 5)]) {
+            let (sz, st) = (rs(lw, lh), (1usize << lw) + pad);
             let (w, h, n) = (sz.width(), sz.height(), sz.sample_count());
             for pat in 0..4u8 {
                 let mk = |sh: usize| -> Vec<u16> {
@@ -875,6 +592,7 @@ mod tests {
             }
         }
         assert!(avg_strided(be, rs(2, 2), &mut [0u8; 16], 3, &[0u8; 16]).is_err());
+        assert!(avg_strided(be, rs(2, 2), &mut [0u8; 16], usize::MAX, &[0u8; 16]).is_err());
         assert!(avg_strided(be, rs(2, 2), &mut [0u8; 20], 6, &[0u8; 16]).is_err());
         assert!(avg_strided(be, rs(2, 2), &mut [0u8; 24], 6, &[0u8; 15]).is_err());
     }

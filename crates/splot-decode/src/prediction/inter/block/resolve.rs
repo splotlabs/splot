@@ -313,7 +313,7 @@ inter_fns! {
     #[inline]
     pub fn single_mv_stack(block: &MvBlockContext, tip_ref: bool, use_temporal_first: bool, state: &MvResolutionState<'_>, need: usize) -> MvStack => {
         let global_mv = if tip_ref { MotionVector::ZERO } else { global_motion_mv(state.core, block.ref_frame0, block, state.frame_precision) };
-        find_mv_stack_upto(state.grid, block, global_mv, state.bank(), (state.drl_reorder, use_temporal_first), (state.temporal, Some(state.order_hints)), need)
+        find_mv_stack_upto(state.grid, block, global_mv, state.bank(), (state.drl_reorder, use_temporal_first), (state.temporal, state.order_hints), need)
     };
     /// The motion vector `single` codes over `stack`.
     #[inline]
@@ -339,7 +339,7 @@ inter_fns! {
             }
             source => {
                 let global_mv = global_motion_mv(state.core, block.ref_frame0, block, state.frame_precision);
-                let stack = find_mv_stack_upto(state.grid, block, global_mv, state.bank(), (state.drl_reorder, warp.use_temporal_first), (state.temporal, Some(state.order_hints)), usize::from(warp.ref_mv_idx));
+                let stack = find_mv_stack_upto(state.grid, block, global_mv, state.bank(), (state.drl_reorder, warp.use_temporal_first), (state.temporal, state.order_hints), usize::from(warp.ref_mv_idx));
                 let mv = add_mv_clamped(lowered_pred_mv(syntax.precision, stack.candidate(usize::from(warp.ref_mv_idx))), warp.mvd.unwrap_or(MotionVector::ZERO));
                 (mv, warp_newmv_model(source, warp, block, &stack, mv, state)?)
             }
@@ -369,7 +369,7 @@ inter_fns! {
             return Ok(ResolvedInterBlock { mv: c.mvs, warp_params: [None, None], blend: syntax.blend.average_with_cwp_weight(c.cwp_weight) });
         }
         let independent = |idx: [usize; 2]| find_independent_list_candidates(
-            state.grid, block, [block.ref_frame0, compound.ref_frame1], global_mvs, state.bank(), state.drl_reorder, compound.temporal_first, (state.temporal, Some(state.order_hints)), idx,
+            state.grid, block, [block.ref_frame0, compound.ref_frame1], global_mvs, state.bank(), state.drl_reorder, compound.temporal_first, (state.temporal, state.order_hints), idx,
         );
         let mv = if compound.is_global() { global_mvs } else { compound_mvs(syntax, compound, &paired, &independent) };
         let warp_params = if compound.local_warp {
@@ -385,7 +385,7 @@ inter_fns! {
         let mut single = *block;
         single.ref_frame0 = ref_frame;
         single.ref_frame1 = None;
-        find_mv_stack_upto(state.grid, &single, global_mv, state.bank(), (state.drl_reorder, use_temporal_first), (state.temporal, Some(state.order_hints)), need)
+        find_mv_stack_upto(state.grid, &single, global_mv, state.bank(), (state.drl_reorder, use_temporal_first), (state.temporal, state.order_hints), need)
     };
     /// The `NEAR_NEARMV` vectors `compound_motion` resolves for each of `syntaxes`, compound blocks at one position with one reference pair that differ in DRL indices, from one paired stack and one stack per list instead of one per block; `None` for any other block.
     pub fn near_near_mvs(block: &MvBlockContext, syntaxes: &[([usize; 2], InterBlockSyntax)], state: &MvResolutionState<'_>) -> Vec<([usize; 2], [MotionVector; 2])> => {

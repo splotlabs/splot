@@ -15,6 +15,11 @@ const RUNTIME_TARGETS: [&str; 3] = [
     "decode_runtime_raw_bytes",
     "decode_runtime_y4m_bytes",
 ];
+/// The options of `validate_bytes`: strict, and a snapshot of 24 bytes with a sequence header.
+const EXTERNAL_HLS: &[u8] = &[
+    0x03, 24, 0x17, 0x04, 0x80, 0x0A, 0x00, 0x15, 0x7F, 0xFC, 0x1E, 0x60, 0x00, 0x00, 0x0E, 0x6E,
+    0xE6, 0xA0, 0x9A, 0xBF, 0x1B, 0xBF, 0x52, 0x6E, 0x65, 0x69,
+];
 const STATIC_SEEDS: &[(&str, &str, &[u8])] = &[
     (
         "symbol_decoder_bytes",
@@ -77,13 +82,13 @@ fn seed_corpus(root: &Path, targets: &[String]) -> Result<(usize, usize)> {
         write_seed(root, target, "minimal-fixture-unmutated", &[0x80, 0x00])?;
     }
     for (name, bytes) in &fixtures {
-        seed_prefixed(root, name, bytes, "", &format!("fixture-{name}"))?;
+        seed_prefixed(root, name, bytes, "")?;
         write_seed(root, "parse_ivf", &format!("ivf-{name}"), &ivf_wrap(bytes))?;
     }
     for (name, bytes) in &conformance {
         let cname = format!("conf-{name}");
         write_seed(root, "parse_ivf", &cname, bytes)?;
-        seed_prefixed(root, name, bytes, "conf-", &cname)?;
+        seed_prefixed(root, name, bytes, "conf-")?;
         if let Some(obu) = ivf_dewrap(bytes) {
             let tag = format!("{cname}.obu");
             write_seed(root, "parse_obu", &tag, &obu)?;
@@ -93,8 +98,8 @@ fn seed_corpus(root: &Path, targets: &[String]) -> Result<(usize, usize)> {
     Ok((fixtures.len(), conformance.len()))
 }
 
-fn seed_prefixed(root: &Path, name: &str, bytes: &[u8], tag: &str, plan_name: &str) -> Result<()> {
-    for (mode, pfx) in [("strict", &[0x01u8][..]), ("hls", &[0x03, 0xFF])] {
+fn seed_prefixed(root: &Path, name: &str, bytes: &[u8], tag: &str) -> Result<()> {
+    for (mode, pfx) in [("strict", &[0x01u8][..]), ("hls", EXTERNAL_HLS)] {
         write_seed(
             root,
             "validate_bytes",
@@ -102,12 +107,6 @@ fn seed_prefixed(root: &Path, name: &str, bytes: &[u8], tag: &str, plan_name: &s
             &[pfx, bytes].concat(),
         )?;
     }
-    write_seed(
-        root,
-        "decode_plan_bytes",
-        plan_name,
-        &[&[0xFFu8][..], bytes].concat(),
-    )?;
     let (raw, rname) = (&[runtime_flags(bytes)][..], format!("{tag}raw-{name}"));
     for target in RUNTIME_TARGETS {
         write_seed(root, target, &rname, &[raw, bytes].concat())?;
@@ -258,11 +257,7 @@ mod tests {
         );
         chk(
             "validate_bytes/hls-sample.av2",
-            &[0x03, 0xFF, 0x10, 0x20, 0x30],
-        );
-        chk(
-            "decode_plan_bytes/fixture-sample.av2",
-            &[0xFF, 0x10, 0x20, 0x30],
+            &[EXTERNAL_HLS, &fx].concat(),
         );
         chk(
             "decode_runtime_hash_bytes/raw-sample.av2",
@@ -280,7 +275,7 @@ mod tests {
         chk(&format!("parse_ivf/conf-{c}"), &ivf);
         chk(
             &format!("validate_bytes/conf-hls-{c}"),
-            &[&[0x03u8, 0xFF][..], &ivf].concat(),
+            &[EXTERNAL_HLS, &ivf].concat(),
         );
         chk(&format!("parse_obu/conf-{c}.obu"), &[0x77, 0x88, 0x99]);
         chk(

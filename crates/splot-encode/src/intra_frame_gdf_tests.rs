@@ -46,7 +46,7 @@ fn gdf_stream(
         recon.extend(recon_bytes(&coded, config.bit_depth));
         units.push(coded.temporal_unit);
     }
-    let enabled = coder.sequence.filter.unwrap().enable_gdf;
+    let enabled = coder.sequence.filter.enable_gdf;
     (units, recon, flags, enabled)
 }
 

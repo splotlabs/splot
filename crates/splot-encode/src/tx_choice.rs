@@ -13,8 +13,7 @@ use crate::intra_frame::SourceResidualCoder;
 use splot_core::headers::frame::TxMode;
 use splot_core::tile::InlineVec;
 use splot_recon::{
-    BitDepth, KernelSelection, PlaneId,
-    reconstruct_transform_block_residual_with_secondary_and_backend,
+    BitDepth, PlaneId, reconstruct_transform_block_residual_with_secondary_and_backend,
 };
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -329,7 +328,6 @@ pub(crate) fn reconstruct(
     })?;
     reconstruct_transform_block_residual_with_secondary_and_backend(
         backend,
-        KernelSelection::default(),
         prediction,
         &syntax.decoder_quant(tx, levels)?,
         &params,

@@ -23,7 +23,7 @@ pub(crate) fn arbitrary_quant_seq() -> impl Strategy<Value = SequenceHeader> {
             let mut seq = base_seq();
             seq.general.bit_depth_idc = bit_depth_idc;
             seq.general.chroma_format_idc = chroma;
-            let tq = seq.transform_quant_entropy.as_mut().unwrap();
+            let tq = &mut seq.transform_quant_entropy;
             tq.separate_uv_delta_q = flags[0];
             tq.equal_ac_dc_q = flags[1];
             tq.y_dc_delta_q_enabled = flags[2];
@@ -41,7 +41,7 @@ pub(crate) fn arbitrary_quant_seq() -> impl Strategy<Value = SequenceHeader> {
 pub(crate) fn base_seq() -> SequenceHeader {
     let mut seq = SequenceHeader::minimal_intra(128, 128).unwrap();
     seq.general.seq_level_idx = LevelIdx::from_bits(0);
-    seq.partition.as_mut().unwrap().use_128x128_superblock = false;
+    seq.partition.use_128x128_superblock = false;
     seq
 }
 pub(crate) fn seg_params(enabled: bool) -> SegmentationParams {

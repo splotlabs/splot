@@ -18,6 +18,7 @@ pub_enums! {
     /// An error from the splot decode driver.
     #[derive(Debug, thiserror::Error)]
     #[non_exhaustive]
+    #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum DecodeError {
         #[error("cannot reserve frame queue storage: {source}")] QueueReservation { #[from] source: std::collections::TryReserveError },
         #[error("failed to start the decode threads: {source}")] Pool { #[from] source: splot_parallel::ParallelError },
@@ -40,6 +41,7 @@ pub_enums! {
     /// Why a [`crate::Decoder`] session refused a call.
     #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
     #[non_exhaustive]
+    #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum DecoderStateError {
         #[error("the decoder failed earlier; flush or close the decoder")] Failed,
         #[error("the decoder is draining and takes no more data")] Draining,
@@ -47,6 +49,7 @@ pub_enums! {
     /// Runtime parsed-header or derived decode-state consistency failure.
     #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
     #[non_exhaustive]
+    #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum DecodeHeaderStateError {
         #[error("internal decoder state is inconsistent: {detail}")] InvalidPipelineState { detail: &'static str },
         #[error("general-intra mode state is inconsistent")] InvalidGeneralIntraModeState,
@@ -78,7 +81,6 @@ pub_enums! {
         #[error("frame segmentation map dimensions must be nonzero, got {mi_rows}x{mi_cols}")] InvalidSegmentIdMapDimensions { mi_rows: usize, mi_cols: usize },
         #[error("frame segmentation map arithmetic overflow in {operation}: {left} * {right}")] SegmentIdMapSizeOverflow { operation: &'static str, left: usize, right: usize },
         #[error("inter-frame reference count and map are inconsistent")] InvalidInterReferenceMap,
-        #[error("sequence transform, quantizer, and entropy configuration is missing")] MissingSequenceTransformQuantEntropy,
         #[error("inter residual reconstruction state is inconsistent")] InvalidInterResidualReconstruction,
         #[error("inter coefficient entropy state is inconsistent")] InvalidInterResidualCoefficientEntropyState,
         #[error("inter coefficient state is inconsistent")] InvalidInterResidualCoefficientState,
@@ -101,6 +103,7 @@ pub_enums! {
     /// Runtime reference-frame state consistency failure.
     #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
     #[non_exhaustive]
+    #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum DecodeReferenceStateError {
         #[error("reference-list index {index} is outside the active {list_len}-entry reference map")] ReferenceListIndexOutOfRange { index: i8, list_len: usize },
         #[error("reference slot {slot} is outside the active {slot_count}-slot buffer")] SlotOutOfRange { slot: usize, slot_count: usize },
@@ -119,15 +122,17 @@ pub_enums! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[non_exhaustive]
     pub enum DecodeOutputOperation {
-        SerializeY4m, WriteY4mStream, WriteRawStream, ResolveY4mOutputPath, ResolveRawOutputPath,
-        CreateY4mTempFile, CreateRawTempFile, WriteY4mTempFile, WriteRawTempFile,
-        FlushY4mTempFile, FlushRawTempFile, SyncY4mTempFile, SyncRawTempFile,
-        RenameY4mOutput, RenameRawOutput, SyncY4mOutputDirectory, SyncRawOutputDirectory,
-        CleanupY4mTempFile, CleanupRawTempFile,
+        /// Conversion of decoded frames to Y4M headers and samples.
+        SerializeY4m,
+        /// Write of Y4M bytes to the caller's writer.
+        WriteY4mStream,
+        /// Write of raw sample bytes to the caller's writer.
+        WriteRawStream,
     }
     /// Output serialization or caller-writer failure from a decode API.
     #[derive(Debug, thiserror::Error)]
     #[non_exhaustive]
+    #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum DecodeOutputError {
         #[error("{operation} failed: {source}")] Y4m { operation: DecodeOutputOperation, #[source] source: splot_recon::Y4mError },
         #[error("{operation} failed: {reason}")] InvalidFrameSet { operation: DecodeOutputOperation, reason: &'static str },
@@ -172,15 +177,7 @@ impl fmt::Display for DecodeUnsupportedFeature {
 }
 crate::impl_reason_labels!(pub DecodeOutputOperation {
     SerializeY4m => "serialize_y4m", WriteY4mStream => "write_y4m_stream",
-    WriteRawStream => "write_raw_stream", ResolveY4mOutputPath => "resolve_y4m_output_path",
-    ResolveRawOutputPath => "resolve_raw_output_path", CreateY4mTempFile => "create_y4m_temp_file",
-    CreateRawTempFile => "create_raw_temp_file", WriteY4mTempFile => "write_y4m_temp_file",
-    WriteRawTempFile => "write_raw_temp_file", FlushY4mTempFile => "flush_y4m_temp_file",
-    FlushRawTempFile => "flush_raw_temp_file", SyncY4mTempFile => "sync_y4m_temp_file",
-    SyncRawTempFile => "sync_raw_temp_file", RenameY4mOutput => "rename_y4m_output",
-    RenameRawOutput => "rename_raw_output", SyncY4mOutputDirectory => "sync_y4m_output_directory",
-    SyncRawOutputDirectory => "sync_raw_output_directory", CleanupY4mTempFile => "cleanup_y4m_temp_file",
-    CleanupRawTempFile => "cleanup_raw_temp_file",
+    WriteRawStream => "write_raw_stream",
 });
 impl fmt::Display for DecodeOutputOperation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

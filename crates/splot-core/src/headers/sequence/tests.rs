@@ -564,11 +564,7 @@ fn sequence_child_configs_and_composite_cases() {
     );
     let full = still_bytes("00");
     let hdr = parse_sequence_header(&mut reader_at_zero(&full)).unwrap();
-    let (part, ic, sc) = (
-        hdr.partition.unwrap(),
-        hdr.inter.unwrap(),
-        hdr.screen_content.unwrap(),
-    );
+    let (part, ic, sc) = (&hdr.partition, &hdr.inter, &hdr.screen_content);
     assert_eq!(
         (
             hdr.is_fully_parsed(),
@@ -589,7 +585,7 @@ fn sequence_child_configs_and_composite_cases() {
         ),
         (DrlReorder::Disabled, 2, 0, 2, 2)
     );
-    assert!(hdr.tile.unwrap().allow_tile_info_change.is_none());
+    assert!(hdr.tile.allow_tile_info_change.is_none());
     for len in 0..full.len() {
         let _ = parse_sequence_header(&mut reader_at_zero(&full[..len]));
     }
@@ -605,13 +601,13 @@ fn sequence_child_configs_and_composite_cases() {
         (
             h_seg.is_fully_parsed(),
             h_seg.film_grain_params_present,
-            h_seg.segment.unwrap().segment_info.unwrap().num_segments
+            h_seg.segment.segment_info.unwrap().num_segments
         ),
         (true, Some(false), 8)
     );
     let tile_data = still_bytes("1010");
     let mut first = parse_sequence_header(&mut reader_at_zero(&tile_data)).unwrap();
-    let t = first.tile.as_ref().unwrap();
+    let t = &first.tile;
     let p = t.params.unwrap();
     assert_eq!(
         (
@@ -637,10 +633,10 @@ fn sequence_child_configs_and_composite_cases() {
             Some(false)
         )
     );
-    first.tile.as_mut().unwrap().seq_sb_row_starts = std::sync::Arc::from([0, 1]);
+    first.tile.seq_sb_row_starts = std::sync::Arc::from([0, 1]);
     let second =
         parse_sequence_header_reusing(&mut reader_at_zero(&tile_data), Some(&first)).unwrap();
-    let (a, b) = (first.tile.unwrap(), second.tile.unwrap());
+    let (a, b) = (&first.tile, &second.tile);
     assert!(std::sync::Arc::ptr_eq(
         &a.seq_sb_col_starts,
         &b.seq_sb_col_starts
@@ -660,11 +656,10 @@ fn sequence_child_configs_and_composite_cases() {
     assert_eq!(
         (
             bounded.unimplemented_at,
-            bounded.filter.is_some(),
-            bounded.tile.unwrap().params,
+            bounded.tile.params,
             bounded.film_grain_params_present
         ),
-        (Some("AV2-5.4.2-SEQUENCE-TILE-CONFIG"), true, None, None)
+        (Some("AV2-5.4.2-SEQUENCE-TILE-CONFIG"), None, None)
     );
 }
 #[test]

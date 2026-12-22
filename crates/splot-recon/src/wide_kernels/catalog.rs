@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use super::{KernelSelection, WideKernels};
+use super::WideKernels;
 use crate::kernel_timing::{Fixture, KernelSource, checked_case};
-use splot_core::simd::{ResolvedBackend, SimdPolicy};
+use splot_core::simd::{SimdBackend, SimdPolicy};
 
-pub(super) type Selection = (SimdPolicy, ResolvedBackend);
+pub(super) type Selection = (SimdPolicy, SimdBackend);
 
 pub(crate) trait RegisteredFixture: Sized {
     fn cases(row: &Row, entry: Option<Self>);
@@ -17,8 +17,8 @@ pub(crate) struct Row {
 }
 
 impl Row {
-    pub(crate) fn backend(&self) -> splot_core::simd::SimdBackend {
-        self.selection.1.backend()
+    pub(crate) fn backend(&self) -> SimdBackend {
+        self.selection.1.without_avx512()
     }
 
     pub(crate) fn compare<S: Clone, R>(
@@ -69,5 +69,5 @@ impl Row {
 #[ignore = "isolated kernel timing"]
 fn kernel_timing_registered_wide() {
     let (policy, backend) = crate::kernel_backend::policy_and_backend();
-    WideKernels::cases((policy, backend), KernelSelection::of(backend).wide());
+    WideKernels::cases((policy, backend), backend.avx512_v4().map(WideKernels::of));
 }

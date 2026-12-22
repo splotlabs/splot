@@ -3,7 +3,7 @@
 
 //! AV2 §7.13.2.9 Intra Bilateral Prediction (IBP) angular blend.
 
-use crate::error::ovf;
+use crate::error::{ovf, param_err};
 use crate::intra::{IntraRectBlockSize, for_each_strided_16};
 use crate::intra_dc_math::{
     DIV_LUT_BITS, IntraLaneSample, resolve_divisor_32, round2_u32, validate_output_shape,
@@ -21,41 +21,14 @@ const IBP_WEIGHT_SIZE_LOG2: u32 = 4;
 const IBP_WEIGHT_SIZE: usize = 1 << IBP_WEIGHT_SIZE_LOG2;
 const IBP_WEIGHT_MIN_ANGLE: u16 = 39;
 
-// AV2 §7.13.2.9 `angle_to_mode_index[90]`; slot 15 is disabled.
-#[rustfmt::skip]
-const ANGLE_TO_MODE_INDEX: [u8; 90] = [
-    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
-    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
-    15, 0,  0,  15, 0,  0,  14, 0,  0,  13, 0,  0,  12, 0,  0,  11, 0,  0,
-    10, 0,  0,  0,  9,  0,  0,  8,  0,  0,  7,  0,  0,  6,  0,  0,  5,  0,
-    0,  4,  0,  0,  3,  0,  0,  0,  0,  2,  0,  0,  1,  0,  0,  0,  0,  0,
-];
-
-// AV2 §7.13.2.9 `is_ibp_enabled[16]`.
-const IS_IBP_ENABLED: [bool; 16] = [
-    false, true, false, false, true, false, true, false, true, false, false, true, false, true,
-    false, true,
-];
-
-#[cfg(test)]
-fn ibp_blend_fires(p_angle: u16) -> bool {
-    enabled_weight_angle(p_angle).is_some()
-}
-
-fn enabled_weight_angle(p_angle: u16) -> Option<u16> {
-    let weight_angle = if p_angle > 0 && p_angle < ZONE_1_MAX {
-        p_angle
+fn weight_angle(p_angle: u16) -> Result<u16> {
+    if p_angle > 0 && p_angle < ZONE_1_MAX {
+        Ok(p_angle)
     } else if p_angle > ZONE_3_MIN && p_angle < ZONE_3_INDEX_BASE {
-        ZONE_3_INDEX_BASE - p_angle
+        Ok(ZONE_3_INDEX_BASE - p_angle)
     } else {
-        return None;
-    };
-    let mode_index = *ANGLE_TO_MODE_INDEX.get(usize::from(weight_angle))?;
-    IS_IBP_ENABLED
-        .get(usize::from(mode_index))
-        .copied()
-        .unwrap_or(false)
-        .then_some(weight_angle)
+        Err(param_err("IBP angular blend angle"))
+    }
 }
 
 type IbpWeights = [[u16; IBP_WEIGHT_SIZE]; IBP_WEIGHT_SIZE];
@@ -111,19 +84,7 @@ fn ibp_weights(p_angle: u16) -> Result<IbpWeights> {
     Ok(weights)
 }
 
-/// Blends opposite-zone directional predictions in place using caller-selected `backend`.
-#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn apply_ibp_dr_blend_rect_with<T: ReconSample>(
-    backend: SimdBackend,
-    size: IntraRectBlockSize,
-    p_angle: u16,
-    primary: &mut [T],
-    second: &[T],
-) -> Result<()> {
-    apply_ibp_dr_blend_rect_strided_with(backend, size, p_angle, primary, size.width(), second)
-}
-
-/// Blends opposite-zone directional predictions in place with strided `primary` using `backend`.
+/// Blends opposite-zone directional predictions in place with strided `primary` using `backend`. The caller checks the § 7.13.2.7 `useIBP` condition.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn apply_ibp_dr_blend_rect_strided_with<T: ReconSample>(
     backend: SimdBackend,
@@ -133,9 +94,7 @@ pub fn apply_ibp_dr_blend_rect_strided_with<T: ReconSample>(
     primary_stride: usize,
     second: &[T],
 ) -> Result<()> {
-    let Some(weight_angle) = enabled_weight_angle(p_angle) else {
-        return Ok(());
-    };
+    let weight_angle = weight_angle(p_angle)?;
     let required = validate_output_shape(
         size,
         primary.len(),
@@ -169,7 +128,8 @@ pub(crate) fn apply_ibp_dr_blend_rect<T: ReconSample>(
     primary: &mut [T],
     second: &[T],
 ) -> Result<()> {
-    apply_ibp_dr_blend_rect_with(crate::test_backend(), size, p_angle, primary, second)
+    let backend = crate::test_backend();
+    apply_ibp_dr_blend_rect_strided_with(backend, size, p_angle, primary, size.width(), second)
 }
 
 #[inline]

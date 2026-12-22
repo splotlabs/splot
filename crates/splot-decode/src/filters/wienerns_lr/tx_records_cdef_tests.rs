@@ -29,7 +29,7 @@ fn cdef_index0_context_uses_zero_strength_neighbours_in_same_superblock() {
     assert_eq!(state.cdef_index0_ctx_at(32, 16, 0, 0).unwrap(), 0);
 
     let (mut sequence, _) = crate::test_support::minimal_intra_sequence_and_core();
-    let partition = sequence.partition.as_mut().unwrap();
+    let partition = &mut sequence.partition;
     (partition.use_256x256_superblock, partition.use_128x128_superblock) = (true, false);
     for (frame_is_intra, expected) in [(true, 0), (false, 1)] {
         let mut s = CdefState::new_reusing(64, 64, &sequence, frame_is_intra, Vec::new()).unwrap();

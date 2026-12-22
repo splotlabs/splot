@@ -61,30 +61,6 @@ fn decoder_model_batch_1() {
         [td(), seq_id(0), &c0, td(), seq_id(1), &c1] => (0, 0);
         [td(), seq_dm(0, 0, 0), seq_dm(1, 5, 7)] => (0, 0);
     }
-    let d1 = obus![
-        td(),
-        seq_dm(0, 0, 0),
-        ops_d(0, false, 0, 10, 20),
-        ops_d(0, false, 0, 25, 15),
-        &c0,
-        td(),
-        seq_dm(1, 5, 7),
-        &c1
-    ];
-    check_dm_rep(&validate_opts(&d1, &ext_hls_seqs(&[0, 1])), 0, 0);
-    let opts = ValidationOptions {
-        external_hls: crate::options::ExternalHlsMode::Provided(
-            crate::options::ExternalHlsSet::new().with_operating_point_set(31, 0),
-        ),
-    };
-    check_dm_rep(
-        &validate_opts(
-            &obus![td(), seq_dm(0, 0, 0), &c0, td(), seq_dm(1, 5, 7), &c1],
-            &opts,
-        ),
-        0,
-        0,
-    );
 }
 
 #[test]

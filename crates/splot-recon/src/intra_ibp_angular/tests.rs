@@ -11,28 +11,23 @@ fn ibp_angular_blend_matches_avm_reference_and_scalar_oracle() {
     let blend = |pv: u16, sv: u16, wv: u16| {
         ((u64::from(pv) * u64::from(wv) + u64::from(sv) * u64::from(128 - wv) + 64) >> 7) as u16
     };
-    assert!(
-        [39u16, 45, 67, 84, 186, 203, 231]
-            .into_iter()
-            .all(ibp_blend_fires)
-    );
-    assert!(
-        [0u16, 88, 90, 135, 180, 270]
-            .into_iter()
-            .all(|pa| !ibp_blend_fires(pa))
-    );
-    let (mut p45, mut p203, mut noop) = (vec![200u16; 1024], vec![80u16; 256], vec![123u16; 256]);
+    for ang in [0u16, 90, 135, 180, 270, u16::MAX] {
+        assert!(matches!(
+            dr_blend(rect(4, 4), ang, &mut [123u16; 256], &[45u16; 256]),
+            Err(crate::ReconError::InvalidParameter { .. })
+        ));
+    }
+    let (mut p45, mut p203) = (vec![200u16; 1024], vec![80u16; 256]);
     dr_blend(rect(5, 5), 45, &mut p45, &vec![50u16; 1024]).unwrap();
     dr_blend(rect(4, 4), 203, &mut p203, &vec![240u16; 256]).unwrap();
-    dr_blend(rect(4, 4), 88, &mut noop, &vec![45u16; 256]).unwrap();
     assert_eq!((p45[0], p45[101], p203[35]), (125, 140, 134));
-    assert!(noop.iter().all(|&v| v == 123));
     assert!(dr_blend(rect(4, 4), 45, &mut vec![0u16; 255], &vec![0u16; 256]).is_err());
     let be = crate::test_backend();
     assert!(dr_strided(be, rect(2, 2), 45, &mut [0u8; 16], 3, &[0u8; 16]).is_err());
     assert!(dr_strided(be, rect(2, 2), 45, &mut [0u8; 20], 6, &[0u8; 16]).is_err());
-    for ang in (0..ZONE_3_INDEX_BASE).filter(|&pa| ibp_blend_fires(pa)) {
-        let [wts, tr] = ibp_weight_table(enabled_weight_angle(ang).unwrap()).unwrap();
+    let angles = [6u16, 17, 23, 29, 39, 45, 51, 61, 67, 73, 84];
+    for ang in angles.into_iter().flat_map(|a| [a, ZONE_3_INDEX_BASE - a]) {
+        let [wts, tr] = ibp_weight_table(weight_angle(ang).unwrap()).unwrap();
         assert!((0..IBP_WEIGHT_SIZE).all(|ri| {
             (0..IBP_WEIGHT_SIZE).all(|ci| wts[ri][ci] <= 128 && wts[ri][ci] == tr[ci][ri])
         }));

@@ -9,7 +9,7 @@ use super::{BawpKernel, ReconSample, apply_bawp_simd};
 use crate::BitDepth;
 use crate::kernel_backend::policy_and_backend;
 use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
-use splot_core::simd::{ResolvedBackend, SimdPolicy};
+use splot_core::simd::{SimdBackend, SimdPolicy};
 
 fn check<T: ReconSample>(
     label: &str,
@@ -39,8 +39,8 @@ fn check<T: ReconSample>(
     );
 }
 
-fn workloads<T: ReconSample>((policy, resolved): (SimdPolicy, ResolvedBackend), depth: BitDepth) {
-    let backend = resolved.backend();
+fn workloads<T: ReconSample>((policy, resolved): (SimdPolicy, SimdBackend), depth: BitDepth) {
+    let backend = resolved.without_avx512();
     let max = i32::from(depth.max_sample());
     let (alpha, beta) = (200, 12_800);
     let guard = T::try_from_u16(165).unwrap();

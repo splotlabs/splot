@@ -9,7 +9,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::super::CompoundOrderHint;
-use super::{MotionVector, NeighbourCell, NeighbourMvGrid, TIP_REF_FRAME, WarpSubMvWalk};
+use super::{LeafRecord, MotionVector, NeighbourMvGrid, TIP_REF_FRAME, WarpSubMvWalk};
 use crate::support::decode_buffers::{DecodeBuffers, TemporalCellPool};
 use band::BandCells;
 pub use band::TemporalMotionBand;
@@ -625,15 +625,8 @@ impl TemporalMvContext {
             banded.layout = target_layout;
             banded.bands.resize_with(banded.bands.len().max(target_layout.band_count()), TemporalBandSlot::default);
             for band in &mut banded.bands {
-                if let Some(Some(mut res)) = band.published.take() {
-                    if res.spare_trajectories.is_none() {
-                        res.spare_trajectories = band.spare.get_mut().as_mut().and_then(|s| s.spare_trajectories.take());
-                    }
-                    *band.spare.get_mut() = Some(res);
-                }
-                if let Some(fields) = band.trajectories.get_mut().take() {
-                    band_plan::recycle_fields(self.buffers.as_deref(), &mut band.spare.get_mut().get_or_insert_with(Default::default).spare_trajectories, fields);
-                }
+                if let Some(Some(res)) = band.published.take() { *band.spare.get_mut() = Some(res); }
+                if let (Some(fields), Some(buffers)) = (band.trajectories.get_mut().take(), &self.buffers) { buffers.give_trajectory_fields(fields); }
             }
             Some(TemporalBandPlan { projections: prepared, config, layout: target_layout, tip, tip_mode, fill_tip_holes })
         };
@@ -643,8 +636,7 @@ impl TemporalMvContext {
             self.field.cell(y8, x8)
         };
         pub(crate) fn prepare_tip(&mut self, backend: splot_core::simd::SimdBackend, refs: TipReferencePair, step: usize, unit: usize, fill_holes: bool) -> crate::Result<()> => {
-            let kernels = crate::support::decode_buffers::DecodeBuffers::kernels_of(self.buffers.as_ref());
-            prepare_tip_field(backend, kernels, &mut self.field, refs, step.clamp(1, 2), unit, fill_holes)?;
+            prepare_tip_field(backend, &mut self.field, refs, step.clamp(1, 2), unit, fill_holes)?;
             self.tip = Some(tip_projection(refs));
             Ok(())
         };
@@ -663,12 +655,11 @@ impl TemporalMvContext {
                 Some(proj.map(|[row, col]| MotionVector { row: (row + base_mv.row).clamp(-MV_LIMIT, MV_LIMIT), col: (col + base_mv.col).clamp(-MV_LIMIT, MV_LIMIT) }))
             })
         };
-        pub(super) fn tip_spatial_mvs(&self, grid: &NeighbourMvGrid, (row, col): (i32, i32), cell: &NeighbourCell) -> Option<[MotionVector; 2]> => {
-            if cell.flags.ref_frame0() != TIP_REF_FRAME || cell.flags.ref_frame1().is_some() { return None; }
-            let ((row, col), shift) = ((usize::try_from(row).ok()?, usize::try_from(col).ok()?), 1 + usize::from(cell.flags.tip_size_16x16()));
-            let (br, bc) = (usize::try_from(cell.motion.base_r).ok()?, usize::try_from(cell.motion.base_c).ok()?);
-            let (row, col) = (br + ((row.checked_sub(br)? >> shift) << shift), bc + ((col.checked_sub(bc)? >> shift) << shift));
-            self.tip_candidate(row >> 1, col >> 1, grid.get(row as i32, col as i32)?.motion.sub_mv)
+        /// Both motion vectors the TIP `leaf` predicts with in the unit that holds `at`.
+        pub(super) fn tip_spatial_mvs(&self, grid: &NeighbourMvGrid, at: (i32, i32), leaf: &LeafRecord) -> Option<[MotionVector; 2]> => {
+            let shift = 1 + u32::from(leaf.flags.tip_size_16x16());
+            let [row, col] = [(at.0, leaf.base_r), (at.1, leaf.base_c)].map(|(at, base)| i32::from(base) + (((at - i32::from(base)) >> shift) << shift));
+            self.tip_candidate(row as usize >> 1, col as usize >> 1, grid.sub_mv(leaf, 0, (row, col)))
         };
         pub(super) fn derive_tip_base_mv(&self, references: [i8; 2], mvs: [MotionVector; 2]) -> Option<MotionVector> => {
             let tip = self.tip_references()?;
@@ -787,32 +778,6 @@ impl TemporalMvContext {
         x8: usize,
     ) -> Option<MotionVector> {
         self.view().motion_field_mv(ref_frame, y8, x8)
-    }
-
-    #[cfg(test)]
-    pub(super) fn derive_spatial_mv(
-        &self,
-        dst_ref: i8,
-        candidate_ref: i8,
-        candidate_mv: MotionVector,
-        y8: usize,
-        x8: usize,
-    ) -> Option<MotionVector> {
-        self.view()
-            .derive_spatial_mv(dst_ref, candidate_ref, candidate_mv, y8, x8)
-    }
-
-    #[cfg(test)]
-    pub(super) fn derive_compound_spatial_mvs(
-        &self,
-        dst_refs: [i8; 2],
-        candidate_ref: i8,
-        candidate_mv: MotionVector,
-        y8: usize,
-        x8: usize,
-    ) -> Option<[MotionVector; 2]> {
-        self.view()
-            .derive_compound_spatial_mvs(dst_refs, candidate_ref, candidate_mv, y8, x8)
     }
 }
 

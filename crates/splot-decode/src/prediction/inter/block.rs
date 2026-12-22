@@ -45,14 +45,13 @@ use super::{
 use crate::bitstream::tile_payload::{
     BlockSize, BlockSymbolTraceReadError, CoeffContextReset, DecodeBlockFrontier,
     DecodeTileWorkUnit, DecodedLeafPublication, FrameCdfSubset, FrameQuantizerSnapshot,
-    FrameSegmentIdMap, GeneralIntraLeafMode, GeneralIntraMultiblockCursor,
-    GeneralIntraMultiblockError, GeneralIntraTreeWalkError, LumaCoeffBlock, PlaneCoeffBlock,
-    TileBlockDecodedState, TileBlockDecodedStateError, TileCdfSelector, TileCdfSubset,
-    TileCoeffContextState, TileCoeffStateError, TilePartitionFrontierError,
-    TilePartitionTraversalError, TilePartitionTraversalUnsupported, TileSegmentIdState,
-    TileSegmentIdStateError, coeff_block_site, decode_general_intra_plane_coeffs,
-    get_plane_residual_size, is_cctx_geometry_allowed, neg_deinterleave, read_lossless_tx_size,
-    read_row, row_at,
+    FrameSegmentIdMap, GeneralIntraLeafMode, GeneralIntraPartitionTreeCursor,
+    GeneralIntraTreeWalkError, LumaCoeffBlock, PlaneCoeffBlock, TileBlockDecodedState,
+    TileBlockDecodedStateError, TileCdfSelector, TileCdfSubset, TileCoeffContextState,
+    TileCoeffStateError, TilePartitionFrontierError, TilePartitionTraversalError,
+    TilePartitionTraversalUnsupported, TileSegmentIdState, TileSegmentIdStateError,
+    coeff_block_site, decode_general_intra_plane_coeffs, get_plane_residual_size,
+    is_cctx_geometry_allowed, neg_deinterleave, read_lossless_tx_size, read_row, row_at,
 };
 use crate::filters::wienerns_lr::intrabc_records::{
     IntrabcBlockGeometry, IntrabcUseSkip, read_intrabc_use_and_skip, read_pending_intrabc_info,
@@ -205,8 +204,6 @@ impl<T: ReconSample> InterDecodeScratch<T> {
         pub(crate) fn buffers(&self) -> Option<&Arc<crate::support::decode_buffers::DecodeBuffers>> => self.buffers.as_ref();
         pub(crate) fn pooled_planes(&self) -> splot_recon::FramePlaneSamples<T> =>
             splot_recon::FramePlaneSamples::default().with_pool(self.buffers.as_ref().map(|b| b.planes()));
-        pub(crate) fn kernels(&self) -> splot_recon::KernelSelection =>
-            crate::support::decode_buffers::DecodeBuffers::kernels_of(self.buffers.as_ref());
         pub(crate) fn set_decode_buffers(&mut self, buffers: &Arc<crate::support::decode_buffers::DecodeBuffers>) =>
             self.buffers = Some(Arc::clone(buffers));
         pub(crate) fn recycle_frame_filter_records(&mut self, records: crate::filters::wienerns_lr::FrameFilterRecords) =>
@@ -292,7 +289,7 @@ inter_fns! {
         let motion_layout = motion_field.layout();
         let cdef_state = CdefState::new_reusing(mi_rows, mi_cols, sequence, frame_is_intra, core::mem::take(&mut records.cdef_grid_values))?;
         let gdf_state = GdfState::new_reusing(mi_rows, mi_cols, sequence, core, &mut records.gdf_grid_values)?;
-        let ccso_active = sequence.filter.as_ref().is_some_and(|f| f.enable_ccso)
+        let ccso_active = sequence.filter.enable_ccso
             && core.ccso_params.as_ref().and_then(|c| c.ccso_frame_flag).unwrap_or(false);
         let ccso_state = CcsoState::new(mi_rows, mi_cols, sequence, core, first_tile_offset, products.take_ccso_blocks(ccso_active)?)?;
         let mv_config = if frame_is_intra { None } else { Some(inter_mv_read_config(core)?) };
@@ -303,7 +300,7 @@ inter_fns! {
             limits: options.limits(), mi_rows, mi_cols, sb_h4, max_drl_bits_minus_1,
             frame_interpolation_filter,
             num_total_refs, reference_select, num_same_ref_compound, luma_use_tcq, residual_use_ddt, bit_depth,
-            enable_adaptive_mvd: sequence.inter.as_ref().is_some_and(|i| i.enable_adaptive_mvd),
+            enable_adaptive_mvd: sequence.inter.enable_adaptive_mvd,
             allow_bawp: core.inter_tail.as_ref().is_some_and(|t| t.allow_bawp),
             allow_warpmv_mode: core.inter_tail.as_ref().is_some_and(|t| t.allow_warpmv_mode),
             allow_intrabc: crate::filters::wienerns_lr::intrabc_records::frame_allows_intrabc(core),
@@ -397,13 +394,13 @@ inter_fns! {
     };
     /// The § 7.9 projection settings of frame `core` of `sequence` with `geometry`.
     pub fn temporal_projection_config(sequence: &SequenceHeader, core: &FrameHeaderCore, geometry: super::FrameDecodeGeometry) -> TemporalProjectionConfig => {
-        let (step, tools, size) = (tip::tmvp_projection_step(core), sequence.inter.as_ref(), geometry.info().coded_luma_size());
+        let (step, tools, size) = (tip::tmvp_projection_step(core), &sequence.inter, geometry.info().coded_luma_size());
         TemporalProjectionConfig {
             frame_size: (size.width(), size.height()), step,
             unit_size8: tip::tmvp_unit_size8(step, geometry.sb_h4()),
-            enable_tip: tools.is_some_and(|t| t.enable_tip),
-            enable_trajectory: tools.is_some_and(|t| t.enable_mv_traj),
-            reduced: tools.is_some_and(|t| t.reduced_ref_frame_mvs_mode),
+            enable_tip: tools.enable_tip,
+            enable_trajectory: tools.enable_mv_traj,
+            reduced: tools.reduced_ref_frame_mvs_mode,
             bru_ref: core.inter.as_ref().filter(|i| i.use_bru == Some(true)).and_then(|i| usize::try_from(i.bru_ref?).ok()),
         }
     };
@@ -431,7 +428,7 @@ inter_fns! {
         let (pred, ctx) = segment_id_state.predictor_and_ctx(r, c, avail_u, avail_l);
         if skip_flag && !core.lossless_info.as_ref().is_some_and(|l| l.has_lossless_segment) { return Ok(pred); }
         let cdfs = work_unit.cdf_mut().tile_cdfs_mut();
-        let ext = if sequence.segment.as_ref().is_some_and(|s| s.enable_ext_seg) { cdfs.read_block_symbol_trace(TileCdfSelector::SegIdExtFlag { ctx }, symbols).map_err(|e| symbol_read_error(e, tile_offset))?.get() != 0 } else { false };
+        let ext = if sequence.segment.enable_ext_seg { cdfs.read_block_symbol_trace(TileCdfSelector::SegIdExtFlag { ctx }, symbols).map_err(|e| symbol_read_error(e, tile_offset))?.get() != 0 } else { false };
         let raw = cdfs.read_block_symbol_trace(TileCdfSelector::SegmentId { ctx, ext }, symbols).map_err(|e| symbol_read_error(e, tile_offset))?.get();
         let seg_id = neg_deinterleave(i32::from(raw) + if ext { 8 } else { 0 }, i32::from(pred), i32::from(seg.last_active_seg_id) + 1);
         validate_segment_id(seg_id, seg.last_active_seg_id, tile_offset)
@@ -485,12 +482,11 @@ inter_fns! {
         (r > tile_mi_row_start, c > tile_mi_col_start);
     fn segment_block_qindex(sequence: &SequenceHeader, core: &FrameHeaderCore, segment_id: usize, current_qindex: u32) -> u32 => {
         let Some(seg) = core.segmentation_params.as_ref().filter(|s| s.segmentation_enabled) else { return current_qindex; };
-        if sequence.transform_quant_entropy.is_none() { return current_qindex; }
         get_qindex(sequence, current_qindex, seg, segment_id)
     };
     /// AV2 § 6.4 `drl_reorder` mode this sequence signals.
     pub fn sequence_drl_reorder(sequence: &SequenceHeader) -> DrlReorder =>
-        sequence.inter.as_ref().map_or(DrlReorder::Disabled, |i| i.drl_reorder);
+        sequence.inter.drl_reorder;
     /// Whether AV2 § 6.8 `use_ref_frame_mvs` admits temporal § 7.12 candidates.
     pub fn frame_uses_temporal_mvs(core: &FrameHeaderCore) -> bool =>
         core.inter.as_ref().and_then(|i| i.use_ref_frame_mvs) == Some(true);
@@ -693,7 +689,7 @@ inter_fns! {
         let interp = if tip_ref { ReconInterpolationFilter::EightTapSharp } else {
             resolve_interp_filter(cdfs, symbols, params.frame_interpolation_filter, single_inter_needs_interp_filter(n4w, n4h, single_mode), neighbour_ctx.interp_filter_ctx(ref_frame0, false))?
         };
-        let tip_uses_16x16_units = tip_ref && tip::reference_uses_16x16_units(n4w, n4h, sequence.inter.as_ref().is_some_and(|t| t.enable_tip_refinemv));
+        let tip_uses_16x16_units = tip_ref && tip::reference_uses_16x16_units(n4w, n4h, sequence.inter.enable_tip_refinemv);
         finish_inter_leaf(
             work_unit, symbols, sink, frontier,
             InterBlockSyntax {
@@ -751,7 +747,7 @@ inter_fns! {
     const fn leaf_uses_general_intra(frame_is_intra: bool, is_luma_part: bool, is_chroma_part: bool) -> bool =>
         frame_is_intra || is_luma_part || is_chroma_part;
     fn sequence_enables_ibp(sequence: &SequenceHeader) -> bool =>
-        sequence.intra.as_ref().is_some_and(|i| i.enable_ibp);
+        sequence.intra.enable_ibp;
     fn read_inter_intra_syntax_enabled(
         cdfs: &mut TileCdfSubset, symbols: &mut SymbolDecoder<'_>, frame_enables_interintra: bool,
         b_size: BlockSize, n4w: usize, n4h: usize, tile_offset: ByteOffset,
@@ -769,15 +765,14 @@ inter_fns! {
             DecodeHeaderStateError::InvalidInterBlockModeState.into(),
         BlockSymbolTraceReadError::Symbol(error) => crate::pipeline::malformed_tile_payload(tile_offset, SPEC_MODE_INFO, error),
     };
-    fn map_inter_multiblock_error(error: GeneralIntraMultiblockError<crate::error::DecodeError>, tile_offset: ByteOffset) -> crate::error::DecodeError => match error {
-        GeneralIntraMultiblockError::Walk(GeneralIntraTreeWalkError::Leaf(error)) => error,
-        GeneralIntraMultiblockError::Setup(TilePartitionFrontierError::Traversal(error))
-        | GeneralIntraMultiblockError::Walk(GeneralIntraTreeWalkError::Traversal(error)) =>
-            map_inter_partition_traversal_error(error, tile_offset),
-        GeneralIntraMultiblockError::Setup(
-            TilePartitionFrontierError::MissingFact { .. } | TilePartitionFrontierError::MiSizeState(_) | TilePartitionFrontierError::UnexpectedFrontier { .. },
-        ) | GeneralIntraMultiblockError::Walk(GeneralIntraTreeWalkError::MiSize(_)) =>
+    fn map_inter_frontier_error(error: TilePartitionFrontierError, tile_offset: ByteOffset) -> crate::error::DecodeError => match error {
+        TilePartitionFrontierError::Traversal(error) => map_inter_partition_traversal_error(error, tile_offset),
+        TilePartitionFrontierError::MissingFact { .. } | TilePartitionFrontierError::UnexpectedFrontier { .. } =>
             DecodeHeaderStateError::InvalidInterPartitionState.into(),
+    };
+    fn map_inter_tree_walk_error(error: GeneralIntraTreeWalkError<crate::error::DecodeError>, tile_offset: ByteOffset) -> crate::error::DecodeError => match error {
+        GeneralIntraTreeWalkError::Leaf(error) => error,
+        GeneralIntraTreeWalkError::Traversal(error) => map_inter_partition_traversal_error(error, tile_offset),
     };
     fn map_inter_partition_traversal_error(error: TilePartitionTraversalError, tile_offset: ByteOffset) -> crate::error::DecodeError => match error {
         TilePartitionTraversalError::Allocation(_) => inter_allocation!("inter partition traversal state"),
@@ -791,7 +786,7 @@ inter_fns! {
         TilePartitionTraversalError::Symbol(splot_core::Error::InvalidSymbolCdf { .. })
         | TilePartitionTraversalError::LoopRestorationSymbol(splot_core::Error::InvalidSymbolCdf { .. })
         | TilePartitionTraversalError::BlockDecoded(_) | TilePartitionTraversalError::IntraFactsState(_)
-        | TilePartitionTraversalError::Size(_) | TilePartitionTraversalError::Allowed(_)
+        | TilePartitionTraversalError::MiSizeState(_) | TilePartitionTraversalError::Size(_) | TilePartitionTraversalError::Allowed(_)
         | TilePartitionTraversalError::Decision(_) | TilePartitionTraversalError::Cdf(_)
         | TilePartitionTraversalError::CoordinateUnderflow { .. } | TilePartitionTraversalError::CoordinateOverflow { .. }
         | TilePartitionTraversalError::CoordinateOffsetOverflow { .. } | TilePartitionTraversalError::InvalidLoopRestorationUnitSize { .. } | TilePartitionTraversalError::LoopRestorationRange(_)

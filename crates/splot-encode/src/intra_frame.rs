@@ -55,7 +55,6 @@ use crate::preset::{CoeffLevel, FrameKind, PresetContext, PresetParams, Resoluti
 use crate::rate_control::FrameType;
 use crate::rd::coeff_rate::{CdfCoeffRates, RateSink, RowCaches, block_rate};
 use crate::rd::{Bits, Lambda, RdCost};
-use crate::screen::is_screen_content;
 use crate::tile_writer::coeffs::eob;
 use crate::tile_writer::{
     KeyFrameTileWriter, ResidualCoder, SuperblockDecision, TileWriterError, TransformDecision,
@@ -79,9 +78,6 @@ pub(crate) struct IntraFrameCoder {
     pub(crate) bit_depth: BitDepth,
     pub(crate) chroma: PixelFormat,
     preset: PresetParams,
-    /// The preset row a screen-content sequence switches to; `None` keeps
-    /// [`Self::preset`].
-    screen: Option<PresetParams>,
     /// What the next frame in coding order codes against.
     pub(crate) state: CodedState,
     /// The global atlas and local LCR/OPS OBUs placed before every key-frame
@@ -147,8 +143,8 @@ pub(crate) use crate::gop::frame_tiles;
 impl IntraFrameCoder {
     #[cfg(test)]
     pub(crate) fn new(config: &Config) -> Result<Self> {
-        let [normal, screen] = config.validated_presets(|_, _| {})?;
-        Self::from_presets(config, &normal, normal.screen_detect.then_some(&screen), 0)
+        let [normal, _] = config.validated_presets(|_, _| {})?;
+        Self::with_preset(config, &normal)
     }
 
     /// The stream of `config` and `preset`. A single picture codes no
@@ -300,21 +296,18 @@ impl IntraFrameCoder {
         Ok(params)
     }
 
-    /// A coder of `config` with the search limits of `preset`; only the
-    /// preset's own row switches to its screen-content row.
+    /// A coder of `config` with the search limits of `preset`.
     #[cfg(test)]
     fn with_preset(config: &Config, preset: &PresetParams) -> Result<Self> {
-        let screen = (preset.screen_detect && core::ptr::eq(preset, config.preset.params()))
-            .then(|| config.preset.screen_params());
-        Self::from_presets(config, preset, screen, 0)
+        Self::from_preset(config, preset, worker_pool(config)?, 0)
     }
 
     #[cold]
     #[inline(never)]
-    pub(crate) fn from_presets(
+    pub(crate) fn from_preset(
         config: &Config,
         preset: &PresetParams,
-        screen: Option<&PresetParams>,
+        pool: Option<WorkerPool>,
         seq_header_id: u8,
     ) -> Result<Self> {
         let params = Self::stream_params(config, preset, seq_header_id)?;
@@ -345,13 +338,9 @@ impl IntraFrameCoder {
             bit_depth: config.bit_depth,
             chroma: config.chroma,
             preset: *preset,
-            screen: screen.copied(),
             tile_groups: config.tile_groups.get(),
             tiles,
-            pool: (config.threads.resolve().get() > 1)
-                .then(|| WorkerPool::new(config.threads))
-                .transpose()
-                .map_err(coding("worker pool"))?,
+            pool,
             #[cfg(test)]
             global_motion: [None; splot_core::headers::frame::REFS_PER_FRAME],
             importance: tpl::BlockImportance::default(),
@@ -374,6 +363,12 @@ impl IntraFrameCoder {
 }
 
 impl FrameCoder for IntraFrameCoder {
+    fn set_sequence_start(&mut self, next_frame: u64, display_index: u64) {
+        self.decoded_frames = next_frame;
+        self.random_access = next_frame;
+        self.presentation = crate::content::PresentationClock::at(display_index);
+    }
+
     /// The DAG has the frames in reverse order, so that with few threads the
     /// frames that others wait for start first.
     fn encode_wave(&self, wave: &[(&SourceFrame, GopFrame, u16)]) -> Result<Vec<CodedFrame>> {
@@ -584,10 +579,6 @@ impl FrameCoder for IntraFrameCoder {
     #[cold]
     fn start_sequence(&mut self, first: grain::GrainInput<'_>) -> Result<()> {
         let mut tools = self.params.tools;
-        if let Some(screen) = self.screen.filter(|_| is_screen_content(first.frame)) {
-            self.preset = screen;
-            crate::screen::apply_screen_tools(&screen, &mut tools);
-        }
         if self.preset.cfl_filter {
             tools.cfl_ds_filter = cfl_ds_filter(first.frame);
         }
@@ -631,6 +622,14 @@ impl FrameCoder for IntraFrameCoder {
     }
 }
 
+/// The workers of an encoder of `config`; `None` with one thread.
+pub(crate) fn worker_pool(config: &Config) -> Result<Option<WorkerPool>> {
+    (config.threads.resolve().get() > 1)
+        .then(|| WorkerPool::new(config.threads))
+        .transpose()
+        .map_err(coding("worker pool"))
+}
+
 /// Checks the frame setup without starting a worker pool.
 pub(crate) fn check_frame_setup(config: &Config, preset: &PresetParams) -> Result<()> {
     let params = IntraFrameCoder::stream_params(config, preset, 0)?;
@@ -648,13 +647,7 @@ pub(crate) fn check_frame_setup(config: &Config, preset: &PresetParams) -> Resul
 }
 
 pub(crate) fn sequence_view(params: &EncoderStreamParams) -> Result<SequenceHeader> {
-    let sequence = build_encoder_sequence_header(params).map_err(coding("sequence header"))?;
-    if !sequence.is_core_ready() {
-        return Err(Error::Unsupported {
-            what: "an incomplete sequence header",
-        });
-    }
-    Ok(sequence)
+    build_encoder_sequence_header(params).map_err(coding("sequence header"))
 }
 
 /// The sequence header of the stream and empty references.
@@ -665,12 +658,6 @@ fn sequence_state(params: &EncoderStreamParams) -> Result<(SequenceHeader, Encod
 }
 
 impl IntraFrameCoder {
-    pub(crate) fn set_sequence_start(&mut self, next_frame: u64, display_index: u64) {
-        self.decoded_frames = next_frame;
-        self.random_access = next_frame;
-        self.presentation = crate::content::PresentationClock::at(display_index);
-    }
-
     /// Rebuilds the sequence with `tools`; call it before the first frame.
     #[cold]
     #[inline(never)]
@@ -723,13 +710,13 @@ impl IntraFrameCoder {
         );
         if self.preset.ssim_aq > 0 {
             let size = src.plane_sizes()[0];
-            let boost = tpl::variance_boost_lambda_log2(
+            let boost = tpl::ssim_lambda_log2(
                 &src.planes()[0],
                 (size.width(), size.height()),
                 self.bit_depth,
                 grid,
                 self.preset.ssim_aq,
-                qindex,
+                Some(qindex),
             );
             for (sb_quant, lambda_log2) in quant.iter_mut().zip(boost) {
                 *sb_quant = tpl::quant_of(i32::from(sb_quant.1) + lambda_log2);

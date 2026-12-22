@@ -127,7 +127,6 @@ fixtures = [
     "tests/conformance/vectors/valid/syn-lossless-nondc-luma-paeth-intra-64x64-10bit.ivf",
     "tests/conformance/vectors/valid/syn-lossless-cardinal-y-v-intra-64x64-10bit.ivf",
     "tests/conformance/decoder-oracle.toml",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = ["decode/unsupported-feature"]
 
@@ -173,7 +172,6 @@ fixtures = [
     "tests/conformance/vectors/valid/syn-lossless-nondc-chroma-v-intra-64x64-10bit.ivf",
     "tests/conformance/vectors/valid/syn-lossless-sdp-nondc-chroma-v-intra-64x64-10bit.ivf",
     "tests/conformance/decoder-oracle.toml",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = ["decode/unsupported-feature"]
 
@@ -218,7 +216,6 @@ tests = [
 fixtures = [
     "tests/conformance/vectors/valid/syn-lossless-fsc-d135-intra-32x32-10bit.ivf",
     "tests/conformance/decoder-oracle.toml",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = ["decode/unsupported-feature"]
 
@@ -319,7 +316,6 @@ tests = [
 fixtures = [
     "tests/conformance/vectors/valid/syn-txpart-d135-intra-64x64-q100.ivf",
     "tests/conformance/vectors/valid/syn-reduced-txpart-d135-intra-64x64-q160.ivf",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = ["decode/malformed-source"]
 
@@ -404,7 +400,6 @@ fixtures = [
     "crates/splot-cli/tests/decode_sequence_transition_cli.rs",
     "tests/conformance/vectors/valid/syn-2seq-compatible-intra-64x64.obu",
     "tests/conformance/vectors/valid/syn-2seq-crop-intra-64x64.obu",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = ["decode/unsupported-feature", "decode/malformed-source", "decode/resource-limit", "decode/output-error"]
 
@@ -448,7 +443,6 @@ tests = [
 ]
 fixtures = [
     "tests/conformance/vectors/valid/syn-rect-noedge-d113follow-chroma-64x64-q7.ivf",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = []
 
@@ -492,7 +486,6 @@ tests = [
 fixtures = [
     "tests/conformance/vectors/valid/syn-rect-chroma-chunks-444-intra-128x64-q80.ivf",
     "tests/conformance/vectors/valid/syn-4frame-sb256-offframe-chunk-inter-264x136-q100.ivf",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = ["decode/malformed-source"]
 
@@ -539,7 +532,6 @@ tests = [
 ]
 fixtures = [
     "tests/conformance/vectors/valid/syn-2frame-inter-444-64x64-q128.ivf",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = []
 
@@ -1106,7 +1098,6 @@ tests = [
 ]
 fixtures = [
     "tests/conformance/vectors/valid/syn-2frame-reserved-obu-64x64.ivf",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = ["obu-reserved/all-zero-payload", "obu-header/reserved-obu-type"]
 
@@ -5880,7 +5871,7 @@ module = "crates/splot-encode/src/screen.rs"
 change_id = "enc-screen-detect"
 owner = "encoder"
 risk = "low"
-notes = "PresetParams::screen_detect (on in every row): the first frame in display order is screen content when at least 6/64 of its 8x8 luma blocks that are not flat (range above 8 in 8-bit steps) have 8 or fewer distinct values; measured 19/64 on screendata and 35/64 on desktop_credits, at most 1.5/64 on park_joy (8/10/12-bit, 4:2:0/4:2:2/4:4:4), paris, niklas, rush_hour and the encode-perf clips. A detected sequence codes with the SCREEN_PRESETS row of its preset (FSC, ENC-FSC; palette, ENC-PALETTE; IntraBC with local, inter, small and DRL 2, ENC-INTRABC; integer MV, ENC-INTEGER-MV; and lossless DPCM, inter-tx 2, FSC 2, palette and IntraBC, ENC-LOSSLESS). start_sequence propagates screen.intrabc_drl into seq_max_bvp_drl_bits_minus_1. Natural clips are byte-identical."
+notes = "PresetParams::screen_detect (on in every row): the first frame in display order is screen content when at least 6/64 of its 8x8 luma blocks that are not flat (range above 8 in 8-bit steps) have 8 or fewer distinct values; measured 19/64 on screendata and 35/64 on desktop_credits, at most 1.5/64 on park_joy (8/10/12-bit, 4:2:0/4:2:2/4:4:4), paris, niklas, rush_hour and the encode-perf clips. A detected sequence codes with the SCREEN_PRESETS row of its preset (FSC, ENC-FSC; palette, ENC-PALETTE; IntraBC with local, inter, small and DRL 2, ENC-INTRABC; integer MV, ENC-INTEGER-MV; and lossless DPCM, inter-tx 2, FSC 2, palette and IntraBC, ENC-LOSSLESS). The first frame of each sequence selects one row for the sequence tools (with seq_max_bvp_drl_bits_minus_1 from intrabc_drl), the GOP planner, the lookahead, the temporal filter, the rate control offsets and the frame coder. Natural clips are byte-identical."
 
 [feature.status]
 mapped = "done"
@@ -6437,7 +6428,7 @@ module = "crates/splot-encode/src/rd/partition.rs"
 change_id = "enc-extended-sdp"
 owner = "encoder"
 risk = "medium"
-notes = "PresetParams::sdp (on in every row) sets enable_sdp. Facade: the encoder_syntax facade gives the LUMA_PART and CHROMA_PART roots of each 64x64 SHARED_PART node of an intra frame (sdp_roots); partition_options, write_partition and children run the decoder's SdpPartitionState (ChromaFollowsLuma, LumaPartitions, CflAllowedInSdp); a CHROMA_PART leaf codes its chroma mode over the collocated luma mode and its chroma residual alone, and the facade refuses luma-only syntax there. The tile writer codes PartitionTree::Sdp with the read_lr units of each tree at a 64x64 superblock. Search: an SDP node searches its luma tree on luma alone, then a chroma tree whose nodes try NONE and the luma partition of the same node only, so chroma merges luma leaves and never splits deeper (a chroma tree that follows luma exactly measured +0.9..+1.5% Y); PresetParams::sdp_chroma_search 1 (1 at p0, 0 in p1..p10 and SCREEN_PRESETS) lets each chroma node try every partition the facade allows. PresetParams::extended_sdp (1 at p0, 0 in p1..p10 and SCREEN_PRESETS) sets enable_extended_sdp: an eligible inter-frame node (§ 5.20.3.1: not the superblock, 8..64 per side, HORZ, VERT, HORZ_3 or VERT_3) codes region_type, and the search tries an INTRA_REGION (an intra LUMA_PART tree and one CHROMA_PART block) where the shared tree chose intra leaves only (1) or at every such node (2); the facade writes region_type with the decoder's eligibility test, context and chroma call. Against main 96caf9438 (2026-10-26), intra Y/YUV(6:1:1) at CPU ratio: p0 paris -0.42/-0.66 0.87x, park_joy -0.42/-0.29 0.85x; p6 paris -0.68/-0.38 0.75x, park_joy -0.48/+0.02 0.76x, niklas -1.30/-2.17 0.76x; p10 paris -0.36/+0.21 0.66x, park_joy -0.50/+0.26 0.69x, niklas -1.44/-1.13 0.62x; inter p6 paris -0.47/+0.11 0.98x, park_joy -0.46/+0.10 1.01x, niklas -0.53/-0.63 0.99x. RD trials over every chroma candidate instead of the intra_modes shortlist stay out, below the ladder (2026-10-26: paris p10 intra -0.58/-0.40 at 0.82x, park_joy p10 -0.76/+0.05 at 0.85x). SCREEN_PRESETS turn SDP off: desktop_credits p6 Y +0.34% intra, +2.30% inter (screendata -0.24%, -0.91%)."
+notes = "PresetParams::sdp (on in every row) sets enable_sdp. Facade: the encoder_syntax facade gives the LUMA_PART and CHROMA_PART roots of each 64x64 SHARED_PART node of an intra frame (sdp_roots); partition_options, write_partition and children run the decoder's SdpPartitionState (ChromaFollowsLuma, LumaPartitions, CflAllowedInSdp); a CHROMA_PART leaf codes its chroma mode over the collocated luma mode and its chroma residual alone, and the facade refuses luma-only syntax there. The tile writer codes PartitionTree::Sdp with the read_lr units of each tree at a 64x64 superblock. Search: an SDP node searches its luma tree on luma alone, then a chroma tree whose nodes try NONE and the luma partition of the same node only, so chroma merges luma leaves and never splits deeper (a chroma tree that follows luma exactly measured +0.9..+1.5% Y); PresetParams::sdp_chroma_search 1 (1 at p0, 0 in p1..p10 and SCREEN_PRESETS) lets each chroma node try every partition the facade allows. PresetParams::extended_sdp (1 at p0, 0 in p1..p10 and SCREEN_PRESETS) sets enable_extended_sdp: an eligible inter-frame node (§ 5.20.3.1: not the superblock, 8..64 per side, HORZ, VERT, HORZ_3 or VERT_3) codes region_type, and the search tries an INTRA_REGION (an intra LUMA_PART tree and one CHROMA_PART block) where the shared tree chose intra leaves only (1) or at every such node (2); the facade writes region_type with the decoder's eligibility test, context and chroma call. Against main 96caf9438 (2026-10-26), intra Y/YUV(6:1:1) at CPU ratio: p0 paris -0.42/-0.66 0.87x, park_joy -0.42/-0.29 0.85x; p6 paris -0.68/-0.38 0.75x, park_joy -0.48/+0.02 0.76x, niklas -1.30/-2.17 0.76x; p10 paris -0.36/+0.21 0.66x, park_joy -0.50/+0.26 0.69x, niklas -1.44/-1.13 0.62x; inter p6 paris -0.47/+0.11 0.98x, park_joy -0.46/+0.10 1.01x, niklas -0.53/-0.63 0.99x. RD trials over every chroma candidate instead of the intra_modes shortlist stay out, below the ladder (2026-10-26: paris p10 intra -0.58/-0.40 at 0.82x, park_joy p10 -0.76/+0.05 at 0.85x). SCREEN_PRESETS keep SDP on. Before 2026-12-22 the rows said off, but the sequence read the natural row. SDP on against off, p6 Y: desktop_credits +0.34% intra, +2.30% inter (screendata -0.24%, -0.91%)."
 
 [feature.status]
 mapped = "done"
@@ -6468,7 +6459,7 @@ module = "crates/splot-encode/src/intra_frame.rs"
 change_id = "enc-sb256"
 owner = "encoder"
 risk = "medium"
-notes = "PresetParams::max_block_log2 8 (presets 0-2) codes use_256x256_superblock in frames at least sb256_min_height (720) tall: inter frames search 256x256 superblocks and leaves, intra frames keep 128x128 (6.4.3). The loop-filter search sizes luma restoration units by the frame superblock; the encoder_syntax facade codes no transform block of a 64x64 chunk that starts outside the frame (5.20.7.23), which only a 256x256 leaf has. Against main 9ec81da32 (2026-10-26): niklas 720p f6 p2 Y -0.19% YUV -0.21% at 1.054x CPU (placed); p6 Y -0.24% YUV -0.19% at 1.102x (data, not placed)."
+notes = "PresetParams::max_block_log2 8 (presets 0-2) codes use_256x256_superblock in frames at least sb256_min_height (720) tall: inter frames search 256x256 superblocks and leaves, intra frames keep 128x128 (6.4.3). The loop-filter search sizes luma restoration units by the frame superblock; the encoder_syntax facade codes no transform block of a 64x64 chunk that starts outside the frame (5.20.7.23), which only a 256x256 leaf has. SCREEN_PRESETS take the value of the natural row (2026-12-22, 7 against 6 in 128x128 superblocks, 30 frames, Y on screendata / desktop_credits: p5 -0.50/-0.52% at 1.05x/1.10x instructions, p4 -0.77/-0.34% at 1.07x/1.11x, p3 -0.69/-0.21% at 1.08x/1.10x). Against main 9ec81da32 (2026-10-26): niklas 720p f6 p2 Y -0.19% YUV -0.21% at 1.054x CPU (placed); p6 Y -0.24% YUV -0.19% at 1.102x (data, not placed)."
 
 [feature.status]
 mapped = "done"
@@ -10908,7 +10899,6 @@ fixtures = [
     "tests/conformance/vectors/valid/syn-flat-intra-64x64-minimal.ivf",
     "tests/conformance/vectors/valid/syn-empty-avmenc-64x64.ivf",
     "tests/conformance/manifest.toml",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = ["decode/unsupported-feature", "decode/resource-limit", "decode/malformed-source"]
 
@@ -11213,7 +11203,6 @@ tests = [
 ]
 fixtures = [
     "tests/conformance/vectors/valid/syn-2frame-lr-switchable-unit-wienerns-128x64-q100.ivf",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
     "crates/splot-decode/src/bitstream/tile_payload/cdf.rs",
     "crates/splot-decode/src/bitstream/tile_payload/partition_traversal.rs",
     "crates/splot-decode/src/pipeline/mod.rs",
@@ -11741,7 +11730,6 @@ fixtures = [
     "tests/conformance/vectors/invalid/syn-intrabc-chroma-offset-local-edge-512x128.ivf",
     "tests/conformance/vectors/valid/syn-intrabc-sdp-luma-local-edge-512x128.ivf",
     "tests/conformance/vectors/valid/syn-2frame-reduced-txpart-inter-64x64-q160.ivf",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
     "crates/splot-cli/tests/decode_cli.rs",
     "crates/splot-decode/src/filters/wienerns_lr/tx_records.rs",
     "crates/splot-decode/src/filters/wienerns_lr/recon.rs",
@@ -12313,7 +12301,6 @@ fixtures = [
     "tests/conformance/vectors/valid/syn-2seq-compatible-intra-64x64.obu",
     "tests/conformance/vectors/valid/syn-empty-avmenc-64x64.ivf",
     "tests/conformance/manifest.toml",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = ["decode/unsupported-feature", "decode/resource-limit", "decode/malformed-source", "decode/output-error"]
 
@@ -12367,7 +12354,6 @@ fixtures = [
     "tests/conformance/vectors/valid/syn-empty-avmenc-64x64.ivf",
     "tests/conformance/vectors/valid/syn-ivf-advisory-empty-record-64x64.ivf",
     "tests/conformance/manifest.toml",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = ["decode/unsupported-feature", "decode/resource-limit", "decode/malformed-source", "decode/output-error"]
 
@@ -12966,7 +12952,7 @@ diagnostics = []
 
 [[feature]]
 id = "DECODE-STREAM-STATE-PLANNER"
-name = "Parsed decode stream planner"
+name = "Decode stream traversal and layer selection"
 category = "infrastructure"
 kind = "infrastructure"
 spec_sections = ["5.2.1", "5.4.1", "6.2.2", "6.4.1", "7.1", "7.3", "7.4", "Annex F.3.2", "Annex F.3.3"]
@@ -12986,7 +12972,7 @@ module = "crates/splot-decode/src/bitstream/stream_plan.rs"
 change_id = "decode-stream-state-planner"
 owner = "decoder"
 risk = "medium"
-notes = "The planner retains source offsets and resolves operating points and layer dependencies. The decoder stores each extended layer separately. Each picture retains the atlas layout and segment associations that applied at decode time."
+notes = "Stream traversal retains source offsets and resolves operating points and layer dependencies. The decoder stores each extended layer separately. Each picture retains the atlas layout and segment associations that applied at decode time."
 
 [feature.status]
 mapped = "done"
@@ -13024,7 +13010,7 @@ diagnostics = ["decode/unsupported-feature"]
 
 [[feature]]
 id = "DECODE-BYTE-STREAM-PLANNER"
-name = "Byte-consuming decode stream planner"
+name = "Bounded decode input reader"
 category = "infrastructure"
 kind = "infrastructure"
 spec_sections = ["4.11.6", "Annex B.2", "Annex B.3", "5.2.1", "5.2.2", "5.3", "6.2.1", "6.2.2", "7.1", "7.3"]
@@ -13045,7 +13031,7 @@ module = "crates/splot-decode/src/bitstream/byte_stream.rs"
 change_id = "decode-byte-stream-planner"
 owner = "decoder"
 risk = "medium"
-notes = "The byte planner bounds input, OBU, IVF-record, and selected-frame counts while traversing Annex B or IVF. Complete empty records count toward limits; IVF dimensions/counts are advisory. Non-AV02 codecs are unsupported input, truncation is malformed, and reserved OBUs are counted before runtime no-op removal. Planning and downstream decode remain separate APIs."
+notes = "The reader bounds input, OBU, IVF-record, and selected-frame counts while traversing Annex B or IVF. Complete empty records count toward limits; IVF dimensions/counts are advisory. Non-AV02 codecs are unsupported input, truncation is malformed, and reserved OBUs are counted before runtime no-op removal."
 
 [feature.status]
 mapped = "done"
@@ -13070,11 +13056,9 @@ fixtures = [
     "crates/splot-core/src/annexb.rs",
     "crates/splot-core/src/ivf.rs",
     "crates/splot-decode/src/bitstream/byte_stream.rs",
-    "crates/splot-decode/src/context.rs",
     "crates/splot-decode/src/bitstream/stream_plan/tests.rs",
     "tests/conformance/vectors/valid/syn-2frame-reserved-obu-64x64.ivf",
     "tests/conformance/vectors/valid/syn-ivf-advisory-empty-record-64x64.ivf",
-    "fuzz/fuzz_targets/decode_plan_bytes.rs",
 ]
 diagnostics = ["decode/unsupported-feature", "decode/malformed-source", "decode/resource-limit"]
 
@@ -13759,7 +13743,6 @@ tests = [
 ]
 fixtures = [
     "tests/conformance/vectors/valid/syn-crop-intra-64x64-q80.ivf",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = []
 
@@ -16827,7 +16810,7 @@ sources = [
     "docs/spec/av2/1.0.0/05-syntax-structures.md#s-5-20-7-27",
 ]
 crate = "splot-decode"
-module = "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/base_level_pass.rs"
+module = "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/transform_block.rs"
 change_id = "coeff-level-state-write"
 owner = "decoder"
 risk = "medium"
@@ -16849,7 +16832,7 @@ perf = "not-applicable"
 tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs",
-    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/base_level_pass.rs",
+    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/transform_block.rs",
 ]
 diagnostics = ["decode/unsupported-feature"]
 
@@ -17185,7 +17168,7 @@ sources = [
     "docs/spec/av2/1.0.0/09-additional-tables/09-03-default-cdf-tables.md#s-9-3",
 ]
 crate = "splot-decode"
-module = "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/base_level_pass.rs"
+module = "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/transform_block.rs"
 change_id = "coeff-base-derived-level-pass"
 owner = "decoder"
 risk = "medium"
@@ -17207,7 +17190,7 @@ perf = "not-applicable"
 tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass_tests.rs"]
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs",
-    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/base_level_pass.rs",
+    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/transform_block.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/quant_state.rs",
     "crates/splot-decode/src/bitstream/tile_payload/cdf/coeff_context.rs",
     "crates/splot-decode/src/bitstream/tile_payload/cdf/coeff_rows.rs",
@@ -17253,7 +17236,7 @@ fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/cdf.rs",
     "crates/splot-decode/src/bitstream/tile_payload/cdf/coeff_rows.rs",
     "crates/splot-decode/src/bitstream/tile_payload/cdf/tests.rs",
-    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/base_level_pass.rs",
+    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/transform_block.rs",
 ]
 diagnostics = ["decode/unsupported-feature"]
 
@@ -17292,7 +17275,7 @@ tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pas
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass.rs",
-    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/base_level_pass.rs",
+    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/transform_block.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/quant_state.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/read_quant.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/sign_symbol.rs",
@@ -17337,7 +17320,7 @@ tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pas
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass.rs",
     "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs",
-    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/base_level_pass.rs",
+    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/transform_block.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/quant_state.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/read_quant.rs",
@@ -17381,7 +17364,7 @@ tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pas
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass.rs",
     "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs",
-    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/base_level_pass.rs",
+    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/transform_block.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/quant_state.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/read_quant.rs",
@@ -17424,7 +17407,7 @@ tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pas
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass.rs",
     "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs",
-    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/base_level_pass.rs",
+    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/transform_block.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/quant_state.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_state.rs",
@@ -17467,7 +17450,7 @@ tests = ["crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pas
 fixtures = [
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/ordinary_pass.rs",
     "crates/splot-decode/src/bitstream/tile_payload/general_intra_residual.rs",
-    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/base_level_pass.rs",
+    "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/transform_block.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/quant_state.rs",
     "crates/splot-decode/src/bitstream/tile_payload/coeff_loop/sign_symbol.rs",
@@ -18670,7 +18653,7 @@ module = "xtask/src/decoder_support.rs"
 change_id = "decoder-roadmap-matrix-boundary"
 owner = "automation"
 risk = "medium"
-notes = "cargo xtask decoder-support renders decoder support status; check-decoder-support validates the matrix and its local-reference evidence links as part of cargo xtask ci. These commands do not invoke reference decoders."
+notes = "cargo xtask decoder-support renders decoder support status; check-decoder-support validates the matrix as part of cargo xtask ci. These commands do not invoke reference decoders."
 
 [feature.status]
 mapped = "done"
@@ -19322,7 +19305,6 @@ tests = [
 ]
 fixtures = [
     "tests/conformance/vectors/valid/syn-gdf-per-block-intra-128x128-q120.ivf",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = ["decode/unsupported-feature"]
 
@@ -19365,7 +19347,6 @@ tests = [
 ]
 fixtures = [
     "tests/conformance/vectors/valid/syn-4tile-gdf-intra-128x128-q120.ivf",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = []
 
@@ -19414,7 +19395,6 @@ tests = [
 ]
 fixtures = [
     "tests/conformance/vectors/valid/syn-2frame-refscale-inter-64x64-51x51-q80.ivf",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = ["decode/malformed-source"]
 
@@ -19476,7 +19456,6 @@ fixtures = [
     "tests/conformance/vectors/valid/syn-output-metadata-group-64x64.ivf",
     "tests/conformance/vectors/valid/syn-output-metadata-short-prefix-suffix-64x64.ivf",
     "tests/conformance/vectors/valid/syn-output-user-qm-64x64.ivf",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = ["decode/malformed-source", "decode/unsupported-feature"]
 
@@ -19526,7 +19505,6 @@ fixtures = [
     "tests/conformance/vectors/valid/syn-2frame-global-translation-64x64-q80.ivf",
     "tests/conformance/vectors/valid/syn-2frame-global-rotzoom-64x64-q80.ivf",
     "tests/conformance/vectors/valid/syn-2frame-global-affine-64x64-q80.ivf",
-    "docs/LOCAL-REFERENCE-EVIDENCE.toml",
 ]
 diagnostics = ["decode/malformed-source", "decode/unsupported-feature"]
 

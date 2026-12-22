@@ -53,8 +53,8 @@ fn warp_sections_clipped_blocks_and_models_match_oracle() {
 }
 
 fn sections_match_oracle() {
-    let (be, mut seed, rw, rh) = (crate::test_backend(), 0x1234_5678u32, 40usize, 36usize);
-    let selections: Vec<_> = crate::wide_kernels::test_support::kernel_selections().collect();
+    let (mut seed, rw, rh) = (0x1234_5678u32, 40usize, 36usize);
+    let backends: Vec<_> = crate::wide_kernels::test_support::host_backends().collect();
     assert!(WARPED_FILTERS.len() == 449 && warped_filter_row(0).len() == WARP_FILTER_TAPS);
     assert!(
         WarpShear::new(IDENTITY_WARP_PARAMS).is_some()
@@ -83,7 +83,7 @@ fn sections_match_oracle() {
             for (mi, &model) in models.iter().enumerate() {
                 let sh = setup_shear(model).unwrap();
                 let shear = [sh.alpha, sh.beta, sh.gamma, sh.delta];
-                for &kernels in &selections {
+                for &be in &backends {
                     for (bx, by) in [(0, 0), (8, 8), (32, 28)] {
                         let mut prm = wp(bx, by, rw as i32, rh as i32, bd);
                         prm.warp_params = model;
@@ -94,9 +94,7 @@ fn sections_match_oracle() {
                             INTER_ROUND1_NON_COMPOUND
                         };
                         let want = oracle::section_with_shear(&v16, &prm, r1, shear);
-                        let prep = PreparedWarpPrediction::new(&prm)
-                            .unwrap()
-                            .with_kernels(kernels);
+                        let prep = PreparedWarpPrediction::new(&prm).unwrap();
                         let mut got = [0; 64];
                         prep.predict_block_into_with(be, &v16, bx, by, cmp, &mut got)
                             .unwrap();
@@ -116,9 +114,7 @@ fn sections_match_oracle() {
                     }
                     let mut prm = wp(4, 4, rw as i32, rh as i32, bd);
                     prm.warp_params = model;
-                    let prep = PreparedWarpPrediction::new(&prm)
-                        .unwrap()
-                        .with_kernels(kernels);
+                    let prep = PreparedWarpPrediction::new(&prm).unwrap();
                     for (bw, bh) in [(8usize, 8usize), (16, 16), (24, 12), (12, 10)] {
                         let (st, mut out) = (bw + 3, vec![0u16; (bw + 3) * bh]);
                         prep.predict_clipped_into_with(be, &v16, [4, 4, bw, bh], &mut out, st)

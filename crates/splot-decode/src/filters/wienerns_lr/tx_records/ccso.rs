@@ -49,7 +49,7 @@ impl CcsoState {
         };
         pub fn new(mi_rows: usize, mi_cols: usize, sequence: &SequenceHeader, core: &FrameHeaderCore, tile_offset: ByteOffset, blocks: [Vec<u8>; CCSO_PLANES]) -> Result<Self> => {
             let ccso = core.ccso_params.as_ref();
-            if !sequence.filter.as_ref().is_some_and(|f| f.enable_ccso) || !ccso.and_then(|c| c.ccso_frame_flag).unwrap_or(false) {
+            if !sequence.filter.enable_ccso || !ccso.and_then(|c| c.ccso_frame_flag).unwrap_or(false) {
                 return Ok(Self::inactive_with(blocks));
             }
             let shift = ccso_mi_width_log2(sequence, core)?;
@@ -167,9 +167,9 @@ impl CcsoState {
 
 def_fns! {
     pub fn ccso_mi_width_log2(sequence: &SequenceHeader, core: &FrameHeaderCore) -> Result<u32> => {
-        let sb_log2 = super::frame_sb_size4(sequence, core.frame_is_intra.ok_or_else(selectable_state_error)?)?.trailing_zeros();
+        let sb_log2 = super::frame_sb_size4(sequence, core.frame_is_intra.ok_or_else(selectable_state_error)?).trailing_zeros();
         let tile = core.tile_info.as_ref().ok_or_else(selectable_state_error)?;
-        if sequence.filter.as_ref().is_some_and(|f| f.ccso_unit_matches_sb_size) { return Ok(sb_log2); }
+        if sequence.filter.ccso_unit_matches_sb_size { return Ok(sb_log2); }
         if tile.tile_cols <= 1 && tile.tile_rows <= 1 { return Ok(8 - MI_SIZE_LOG2); }
         let alignment = tile.mi_col_starts.iter().take(tile.tile_cols as usize).chain(tile.mi_row_starts.iter().take(tile.tile_rows as usize)).fold(0u32, |acc, &s| acc | s);
         Ok(alignment.trailing_zeros().clamp(4, 6) + 2 - MI_SIZE_LOG2)

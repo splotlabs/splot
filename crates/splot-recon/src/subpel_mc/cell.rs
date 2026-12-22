@@ -7,7 +7,6 @@ use super::block::{self, Window};
 use super::{CellPlacement, InterpolationFilter};
 use crate::PlaneSlice;
 use crate::format::ReconSample;
-use crate::wide_kernels::KernelSelection;
 use fearless_simd::{Simd, prelude::*, u8x16, u16x8, u16x16, u32x4, u64x2};
 use splot_core::simd::SimdBackend;
 
@@ -26,7 +25,6 @@ pub(super) fn compound_at<P: block::Sample>(
     (size == 4 || size == 8)
         && block::compound(
             backend,
-            KernelSelection::default(),
             references,
             placements.map(|(start, _)| Window::new(interp, size, size, start)),
             placements.map(|(_, bounds)| bounds),
@@ -400,29 +398,6 @@ where
 #[inline]
 pub fn subpel_compound_cells_with<T: ReconSample, O: ReconSample>(
     backend: SimdBackend,
-    planes: [Option<CellPlane<'_, '_, T, O>>; 2],
-    interp: InterpolationFilter,
-    size_frame: (usize, Option<(usize, usize)>),
-    cells: &mut CompoundCells,
-    weight_depth: (i16, crate::format::BitDepth),
-) -> Written {
-    subpel_compound_cells_with_kernels(
-        backend,
-        KernelSelection::default(),
-        planes,
-        interp,
-        size_frame,
-        cells,
-        weight_depth,
-    )
-}
-
-/// Runs a `CompoundCells` program of `size`-square cells into each plane using `backend` and `kernels`.
-#[doc(hidden)]
-#[inline]
-pub fn subpel_compound_cells_with_kernels<T: ReconSample, O: ReconSample>(
-    backend: SimdBackend,
-    kernels: KernelSelection,
     mut planes: [Option<CellPlane<'_, '_, T, O>>; 2],
     interp: InterpolationFilter,
     (size, frame): (usize, Option<(usize, usize)>),
@@ -442,7 +417,7 @@ pub fn subpel_compound_cells_with_kernels<T: ReconSample, O: ReconSample>(
                 (*stride >= size).then_some((views, O::$as_out(output)?, *stride))
             });
             by_geometry(planes, |planes| {
-                program($kernel, backend, kernels, planes, &shape, cells, clip)
+                program($kernel, backend, planes, &shape, cells, clip)
             })
         }};
     }
@@ -480,37 +455,26 @@ fn by_geometry<P: block::Sample>(
 fn program<P: block::Sample>(
     kernel: impl Fn(
         SimdBackend,
-        KernelSelection,
         &mut [Option<Plane<'_, '_, P>>; 2],
         &Shape,
         &[Cell],
         (i32, u16),
     ) -> Written,
     backend: SimdBackend,
-    kernels: KernelSelection,
     mut planes: [Option<Plane<'_, '_, P>>; 2],
     shape: &Shape,
     cells: &CompoundCells,
     clip: (i32, u16),
 ) -> Written {
-    let written = kernel(backend, kernels, &mut planes, shape, &cells.0, clip);
+    let written = kernel(backend, &mut planes, shape, &cells.0, clip);
     if cells.all_in(&written[0]) {
         return written;
     }
-    cell_by_cell(
-        backend,
-        kernels,
-        &mut planes,
-        *shape,
-        &cells.0,
-        clip,
-        written,
-    )
+    cell_by_cell(backend, &mut planes, *shape, &cells.0, clip, written)
 }
 
 fn cell_by_cell<P: block::Sample>(
     backend: SimdBackend,
-    kernels: KernelSelection,
     planes: &mut [Option<Plane<'_, '_, P>>; 2],
     (filter, size, frame): Shape,
     cells: &[Cell],
@@ -538,9 +502,7 @@ fn cell_by_cell<P: block::Sample>(
             else {
                 continue;
             };
-            if block::compound(
-                backend, kernels, *views, windows, bounds, clip, output, stride,
-            ) {
+            if block::compound(backend, *views, windows, bounds, clip, output, stride) {
                 written[index / 64 % 4] |= 1 << (index % 64);
             }
         }

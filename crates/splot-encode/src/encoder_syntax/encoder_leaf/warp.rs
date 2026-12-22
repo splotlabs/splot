@@ -106,11 +106,7 @@ impl EncoderInterTile {
             newmv,
             local: newmv && found && modes[splot_core::headers::frame::LOCALWARP],
             extend: newmv && found && modes[splot_core::headers::frame::EXTENDWARP],
-            six_param: self
-                .sequence
-                .inter
-                .as_ref()
-                .is_some_and(|inter| inter.enable_six_param_warp_delta),
+            six_param: self.sequence.inter.enable_six_param_warp_delta,
         })
     }
 
@@ -125,12 +121,8 @@ impl EncoderInterTile {
                 high_precision,
                 values,
             } => {
-                let six_param = self
-                    .sequence
-                    .inter
-                    .as_ref()
-                    .is_some_and(|inter| inter.enable_six_param_warp_delta)
-                    && warp.ref_warp_idx == 1;
+                let six_param =
+                    self.sequence.inter.enable_six_param_warp_delta && warp.ref_warp_idx == 1;
                 let coded = six_param || warp.ref_warp_idx == 0;
                 let mut deltas = [0; 4];
                 for (delta, &value) in deltas.iter_mut().zip(&values) {

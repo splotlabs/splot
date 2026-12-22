@@ -217,10 +217,7 @@ impl EncoderInterTile {
 
     /// Whether the sequence enables adaptive MVD.
     pub(crate) fn enable_adaptive_mvd(&self) -> bool {
-        self.sequence
-            .inter
-            .as_ref()
-            .is_some_and(|inter| inter.enable_adaptive_mvd)
+        self.sequence.inter.enable_adaptive_mvd
     }
 
     /// The explicit block precisions a `NEWMV` at `frontier` can code,
@@ -295,11 +292,7 @@ impl EncoderInterTile {
             .inter
             .as_ref()
             .is_some_and(|inter| inter.opfl_refine_type.is_some_and(|refine| refine != 0))
-            || self
-                .sequence
-                .inter
-                .as_ref()
-                .is_some_and(|inter| inter.enable_refinemv)
+            || self.sequence.inter.enable_refinemv
     }
 
     /// The refinement the decoder derives for `compound` at `frontier`.
@@ -361,11 +354,7 @@ impl EncoderInterTile {
             .as_ref()
             .and_then(|inter| inter.opfl_refine_type)
             .ok_or(DecodeHeaderStateError::IncompleteInterFrameTools)?;
-        let enable_refinemv = self
-            .sequence
-            .inter
-            .as_ref()
-            .is_some_and(|inter| inter.enable_refinemv);
+        let enable_refinemv = self.sequence.inter.enable_refinemv;
         let mut block = CompoundBlockSyntax {
             y_mode: compound.y_mode,
             use_optflow: false,

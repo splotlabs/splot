@@ -30,14 +30,13 @@ use splot_decode::codec_shared::tile_payload::cdf::coeff_context::{
 use splot_decode::codec_shared::tile_payload::cdf::{
     CoeffBaseRow, CoeffCdfSelector, FrameCdfSubset, TileCdfSelector, TileCdfSubset,
 };
-use splot_decode::codec_shared::tile_payload::coeff_loop::base_level_pass::tx_class_index;
 use splot_decode::codec_shared::tile_payload::coeff_loop::sign_symbol::{
     CoeffSignReadSource, CoeffSignSourceDeriveConfig, derive_coeff_sign_source,
 };
 pub(crate) use splot_decode::codec_shared::tile_payload::coeff_loop::visible_max_level;
 use splot_decode::codec_shared::tile_payload::coeff_loop::{
     CoeffMaxLevelConfig, CoeffScanEntry, TX_GEOMETRY, coeff_is_low_frequency,
-    derive_coeff_max_level, eob_context,
+    derive_coeff_max_level, eob_context, tx_class_index,
 };
 use splot_decode::codec_shared::tile_payload::coeff_state::{
     CoeffContextUpdate, LEVEL_GRID_LEN, LEVEL_GRID_PAD, LEVEL_STRIDE, LevelGrid,
@@ -273,7 +272,7 @@ impl<S: SymbolSink> PartitionSymbols for PartitionWriter<'_, S> {
         };
         let (base, _) = cdfs.rows_span();
         let row = cdfs
-            .encoder_row_mut(selector)
+            .row_mut(selector)
             .map_err(PartitionDecisionError::from)?;
         self.journal.log(base, row);
         self.sink
@@ -1857,7 +1856,7 @@ impl IntraTileSyntax {
 
     #[inline]
     fn tile_row(&mut self, selector: TileCdfSelector) -> Result<&mut [u16]> {
-        self.logged_row("CDF row", |cdfs| cdfs.encoder_row_mut(selector))
+        self.logged_row("CDF row", |cdfs| cdfs.row_mut(selector))
     }
 }
 

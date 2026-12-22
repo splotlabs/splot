@@ -35,23 +35,28 @@ fn blocks() -> impl Strategy<Value = (BlockDims, usize, Vec<u16>, usize, Vec<u16
 
 proptest! {
     #[test]
-    fn lookahead_satd_matches_scalar(sa in 8usize..128, sb in 8usize..128, seed in any::<u32>()) {
+    fn lookahead_costs_match_scalar(
+        sa in 8usize..=128, sb in 8usize..=128, seed in any::<u32>(),
+        (above, left) in any::<([u8; 8], [u8; 8])>(),
+    ) {
         let (a, b) = (test_samples(7 * sa + 8, 8, seed), test_samples(7 * sb + 8, 8, !seed));
         let bytes = |v: &[u16]| v.iter().map(|&x| x as u8).collect::<Vec<_>>();
-        let satd = super::satd8x8((&bytes(&a), sa), (&bytes(&b), sb));
-        prop_assert_eq!(satd, ScalarKernels.satd(&a, sa, &b, sb, BlockDims::SQUARE_8));
-    }
+        let src = bytes(&a);
+        let satd = super::satd8x8((&src, sa), (&bytes(&b), sb));
+        let dims = BlockDims::SQUARE_8;
+        prop_assert_eq!(satd, ScalarKernels.satd(&a, sa, &b, sb, dims));
 
-    #[test]
-    fn simd_matches_scalar((dims, sa, a, sb, b) in blocks()) {
-        prop_assert_eq!(SimdKernels.sad(&a, sa, &b, sb, dims), ScalarKernels.sad(&a, sa, &b, sb, dims));
-        prop_assert_eq!(SimdKernels.sse(&a, sa, &b, sb, dims), ScalarKernels.sse(&a, sa, &b, sb, dims));
-        prop_assert_eq!(SimdKernels.satd(&a, sa, &b, sb, dims), ScalarKernels.satd(&a, sa, &b, sb, dims));
-        let len = dims.width() * dims.height();
-        let (mut simd, mut scalar) = (vec![0; len], vec![1; len]);
-        SimdKernels.residual(&a, sa, &b, sb, dims, &mut simd);
-        ScalarKernels.residual(&a, sa, &b, sb, dims, &mut scalar);
-        prop_assert_eq!(simd, scalar);
+        let sum = above.iter().chain(&left).map(|&x| u16::from(x)).sum::<u16>();
+        let dc = (sum + 8) / 16;
+        let sad = super::intra_costs8x8((&src, sa), above, left, true);
+        let satd = super::intra_costs8x8((&src, sa), above, left, false);
+        for mode in 0..3 {
+            let pred: [u16; 64] = core::array::from_fn(|i| {
+                [dc, u16::from(above[i % 8]), u16::from(left[i / 8])][mode]
+            });
+            prop_assert_eq!(sad[mode], ScalarKernels.sad(&a, sa, &pred, 8, dims));
+            prop_assert_eq!(u64::from(satd[mode]), ScalarKernels.satd(&a, sa, &pred, 8, dims));
+        }
     }
 
     /// SADs at consecutive horizontal candidates, with slices that hold
@@ -83,20 +88,29 @@ proptest! {
 
     /// Short sample slices and a short `out` drop the same rows on both paths.
     #[test]
-    fn simd_matches_scalar_on_short_slices(
+    fn simd_matches_scalar_on_full_and_short_slices(
         (dims, sa, a, sb, b) in blocks(),
-        (keep_a, keep_b, keep_out) in any::<(prop::sample::Index, prop::sample::Index, prop::sample::Index)>(),
+        (ka, kb, ko) in any::<(prop::sample::Index, prop::sample::Index, prop::sample::Index)>(),
     ) {
-        let a = &a[..keep_a.index(a.len() + 1)];
-        let b = &b[..keep_b.index(b.len() + 1)];
-        prop_assert_eq!(SimdKernels.sad(a, sa, b, sb, dims), ScalarKernels.sad(a, sa, b, sb, dims));
-        prop_assert_eq!(SimdKernels.sse(a, sa, b, sb, dims), ScalarKernels.sse(a, sa, b, sb, dims));
-        prop_assert_eq!(SimdKernels.satd(a, sa, b, sb, dims), ScalarKernels.satd(a, sa, b, sb, dims));
-        let len = keep_out.index(dims.width() * dims.height() + 1);
-        let (mut simd, mut scalar) = (vec![7; len], vec![7; len]);
-        SimdKernels.residual(a, sa, b, sb, dims, &mut simd);
-        ScalarKernels.residual(a, sa, b, sb, dims, &mut scalar);
-        prop_assert_eq!(simd, scalar);
+        let n = dims.width() * dims.height();
+        for (a, b, len, init) in [
+            (&a[..], &b[..], n, (0, 1)),
+            (&a[..ka.index(a.len()+1)], &b[..kb.index(b.len()+1)], ko.index(n+1), (7, 7)),
+        ] {
+            if sa >= 8 {
+                let d = BlockDims::SQUARE_8;
+                let sum = ScalarKernels.sad(a, sa, &[0; 64], 8, d);
+                let squares = ScalarKernels.sse(a, sa, &[0; 64], 8, d);
+                prop_assert_eq!(super::moments8x8(a, sa), (u64::from(sum), squares));
+            }
+            prop_assert_eq!(SimdKernels.sad(a, sa, b, sb, dims), ScalarKernels.sad(a, sa, b, sb, dims));
+            prop_assert_eq!(SimdKernels.sse(a, sa, b, sb, dims), ScalarKernels.sse(a, sa, b, sb, dims));
+            prop_assert_eq!(SimdKernels.satd(a, sa, b, sb, dims), ScalarKernels.satd(a, sa, b, sb, dims));
+            let (mut simd, mut scalar) = (vec![init.0; len], vec![init.1; len]);
+            SimdKernels.residual(a, sa, b, sb, dims, &mut simd);
+            ScalarKernels.residual(a, sa, b, sb, dims, &mut scalar);
+            prop_assert_eq!(simd, scalar);
+        }
     }
 }
 
@@ -144,6 +158,10 @@ fn residual_matches_scalar_across_widths_and_extremes() {
 
 #[test]
 fn constant_difference_values() {
+    for fast in [false, true] {
+        let intra = super::intra_costs8x8((&[255; 64], 8), [0; 8], [0; 8], fast);
+        assert_eq!(intra, [64 * 255; 3]);
+    }
     for (w, h) in [(4, 4), (8, 8), (16, 4), (128, 128), (256, 256)] {
         let dims = BlockDims::new(w, h).unwrap();
         let a = vec![300u16; w * h];
@@ -164,10 +182,8 @@ fn constant_difference_values() {
 #[test]
 fn satd_of_one_hadamard_basis_is_one_coefficient() {
     let dims = BlockDims::new(4, 4).unwrap();
-    let a: Vec<u16> = (0..16)
-        .map(|i| if (i % 4) % 2 == 0 { 110 } else { 90 })
-        .collect();
-    let b = vec![100u16; 16];
+    let a = [110, 90].repeat(8);
+    let b = [100u16; 16];
     assert_eq!(ScalarKernels.satd(&a, 4, &b, 4, dims), 160);
     assert_eq!(SimdKernels.satd(&a, 4, &b, 4, dims), 160);
 }
@@ -184,16 +200,25 @@ fn row_sse_matches_scalar_at_every_tail_length() {
     for bits in [8, 10, 16] {
         for len in tail_lengths(16) {
             let (a, b) = (test_samples(len, bits, 1), test_samples(len + 3, bits, 2));
-            assert_eq!(
-                sse_row_simd(&a, &b),
-                sse_row_scalar(&a, &b),
-                "{bits}-bit, {len}"
-            );
-            assert_eq!(
-                sse_row_simd(&b, &a),
-                sse_row_scalar(&b, &a),
-                "{bits}-bit, {len}"
-            );
+            for (a, b) in [(&a, &b), (&b, &a)] {
+                assert_eq!(sse_row_simd(a, b), sse_row_scalar(a, b), "{bits}b/{len}");
+            }
         }
+    }
+}
+
+#[test]
+fn accumulator_and_signed_difference_boundaries() {
+    let a = vec![0; 65_536];
+    for v in [0, 1023, 1024, 32767, 32768, 32769, u16::MAX] {
+        let b = vec![v; a.len()];
+        let square = u64::from(v).pow(2);
+        assert_eq!(super::moments8x8(&b, 8), (u64::from(v) * 64, square * 64));
+        for len in [16, 17, 32, 33, 32767, 32768, 32769, 65536] {
+            assert_eq!(sse_row_simd(&a[..len], &b), square * len as u64);
+        }
+        let dims = BlockDims::new(256, 256).unwrap();
+        assert_eq!(SimdKernels.sse(&a, 256, &b, 256, dims), square << 16);
+        assert_eq!(SimdKernels.sad(&a, 256, &b, 256, dims), u32::from(v) << 16);
     }
 }

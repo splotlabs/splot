@@ -406,7 +406,7 @@ mod edge_timing_tests {
     use super::*;
     macro_rules! t_items { ($($i:item)*) => { $($i)* }; }
     t_items! {
-    pub(super) fn measure_decisions<S: Simd, const CHROMA: bool, const PASS: usize>(simd: S, selected: (splot_core::simd::SimdPolicy, splot_core::simd::ResolvedBackend), count: usize) {
+    pub(super) fn measure_decisions<S: Simd, const CHROMA: bool, const PASS: usize>(simd: S, selected: (splot_core::simd::SimdPolicy, splot_core::simd::SimdBackend), count: usize) {
         use crate::kernel_timing::{KernelSource, fingerprint};
         use std::hint::black_box;
         let (plane, pass) = (if CHROMA { "chroma" } else { "luma" }, if PASS == 0 { "vertical" } else { "horizontal" });
@@ -422,10 +422,10 @@ mod edge_timing_tests {
         let strength_values = [21u16, 7, 17, 5];
         let (strengths, resolved) = (strength_values.map(|v| u16x16::splat(simd, v)), selected.1);
         let descriptor = format!(r#"{{"version":1,"operation":"deblock.decide","plane":"{plane}","pass":"{pass}","shape":[16],"valid_lanes":{count},"units":"edge cells","pattern":"linear-97","samples_per_call":{count},"parity":true}}"#);
-        let id = format!("deblock.decide.{plane}.{pass}.{}", resolved.backend().kind());
+        let id = format!("deblock.decide.{plane}.{pass}.{}", resolved.without_avx512().kind());
         let fp = fingerprint(curr_info.iter().chain(&lanes(25)).chain(&prev_info).chain(&lanes(33)).chain(&control).chain(&strength_values).flat_map(|x| x.to_le_bytes()).chain((count as u16).to_le_bytes()));
         crate::test_support::check_kernel(
-            &label, &descriptor, fp, (&id, KernelSource::generic(resolved.backend().kind().as_str()), false), &mut (),
+            &label, &descriptor, fp, (&id, KernelSource::generic(resolved.without_avx512().kind().as_str()), false), &mut (),
             |()| decide_lanes::<_, CHROMA, PASS>(simd, black_box((curr, prev)), black_box(strengths), black_box(controls), black_box(valid)),
             |(), (result, uncovered)| {
                 let mut expected = [[0; GROUP]; 4];
@@ -451,7 +451,7 @@ mod edge_timing_tests {
 #[ignore = "isolated kernel timing in release mode"]
 fn kernel_timing_edge_decisions() {
     let selected = crate::kernel_backend::policy_and_backend();
-    splot_core::with_simd!(selected.1.backend(), simd => {
+    splot_core::with_simd!(selected.1, simd => {
         for count in [16, 9] {
             edge_timing_tests::measure_decisions::<_, false, 0>(simd, selected, count);
             edge_timing_tests::measure_decisions::<_, false, 1>(simd, selected, count);

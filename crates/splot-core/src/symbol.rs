@@ -293,7 +293,7 @@ fn adapt_row_lanes(
     if lanes.len() >= 8 {
         adapted.store_slice(&mut lanes[..8]);
     } else {
-        store_row_word::<4>(lanes, adapted.bitcast::<u64x2<LaneToken>>().as_array()[0]);
+        store_row_word(lanes, adapted.bitcast::<u64x2<LaneToken>>().as_array()[0]);
     }
 }
 
@@ -524,9 +524,9 @@ fn adapt_lanes<const N: usize>(
         if N > 6 {
             return used.store_slice(&mut cdf[..8]);
         }
-        return store_row_word::<4>(cdf, used.bitcast::<u64x2<LaneToken>>().as_array()[0]);
+        return store_row_word(cdf, used.bitcast::<u64x2<LaneToken>>().as_array()[0]);
     }
-    store_row_word::<4>(cdf, adapted.bitcast::<u64x2<LaneToken>>().as_array()[0]);
+    store_row_word(cdf, adapted.bitcast::<u64x2<LaneToken>>().as_array()[0]);
     if N == 6 {
         cdf[4] = adapted.as_array()[4];
     }
@@ -556,9 +556,9 @@ const fn keep_lanes<const N: usize>() -> [u64; 256] {
     keep
 }
 
-/// Row-word lanes strictly below `symbol`, at most four, so `x86_64` masks in one load.
+/// Row-word lanes strictly below `symbol`, so `x86_64` masks in one load.
 #[cfg(target_arch = "x86_64")]
-const LOWER_LANES: [u64; 8] = [0, 0xffff, 0xffff_ffff, 0xffff_ffff_ffff, !0, !0, !0, !0];
+const LOWER_LANES: [u64; 4] = [0, 0xffff, 0xffff_ffff, 0xffff_ffff_ffff];
 
 #[derive(Clone, Copy)]
 enum ReadPath {
@@ -585,26 +585,17 @@ impl ReadPath {
     }
 }
 
-/// The entries of an `N`-ary row that its word holds, entry `i` in lane `i`: the whole row up to four entries.
-const fn word_entries<const N: usize>() -> usize {
-    if N < 4 { N + 1 } else { 4 }
-}
-
 /// The lanes of a row word that hold probabilities.
 const fn probability_lanes<const N: usize>() -> u64 {
-    if N > 4 {
-        u64::MAX
-    } else {
-        (1 << (16 * (N - 1))) - 1
-    }
+    (1 << (16 * (N - 1))) - 1
 }
 
-/// The [`word_entries`] of a row in one word.
+/// The first four entries of a row in one word, entry `i` in lane `i`.
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
-fn row_word<const N: usize>(cdf: &[u16]) -> u64 {
+fn row_word(cdf: &[u16]) -> u64 {
     cdf.iter()
-        .take(word_entries::<N>())
+        .take(4)
         .enumerate()
         .fold(0, |word, (i, &entry)| word | u64::from(entry) << (16 * i))
 }
@@ -612,8 +603,8 @@ fn row_word<const N: usize>(cdf: &[u16]) -> u64 {
 /// Writes a row word back to the row.
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
-fn store_row_word<const N: usize>(cdf: &mut [u16], word: u64) {
-    for (i, entry) in cdf.iter_mut().take(word_entries::<N>()).enumerate() {
+fn store_row_word(cdf: &mut [u16], word: u64) {
+    for (i, entry) in cdf.iter_mut().take(4).enumerate() {
         *entry = (word >> (16 * i)) as u16;
     }
 }
@@ -1163,7 +1154,7 @@ impl<'a> SymbolDecoder<'a> {
             .unwrap_or(0)
     }
 
-    /// [`Self::read_trusted`] of a row of three to five symbols, from its first entries as `carried`, the word the previous read of the same row returned, or from memory when `None`.
+    /// [`Self::read_trusted`] of a row of three or four symbols, from its first entries as `carried`, the word the previous read of the same row returned, or from memory when `None`.
     #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
     #[inline(always)]
     pub fn read_trusted_carried<const L: usize>(
@@ -1175,7 +1166,6 @@ impl<'a> SymbolDecoder<'a> {
         match L {
             4 => self.read_carried::<3>(cdf, carried, update),
             5 => self.read_carried::<4>(cdf, carried, update),
-            6 => self.read_carried::<5>(cdf, carried, update),
             _ => (self.read_trusted_len(cdf, update).unwrap_or(0), 0),
         }
     }
@@ -1191,11 +1181,11 @@ impl<'a> SymbolDecoder<'a> {
         if cdf.len() <= N {
             return (0, 0);
         }
-        debug_assert!(carried.is_none_or(|word| word == row_word::<N>(cdf)));
+        debug_assert!(carried.is_none_or(|word| word == row_word(cdf)));
         self.ensure_buffered(15);
         let read = |decoder: &mut Self, row: &mut [u16]| match carried {
             Some(word) => decoder.read_trusted_word::<N>(row, word, update),
-            None => decoder.read_trusted_word::<N>(row, row_word::<N>(row), update),
+            None => decoder.read_trusted_word::<N>(row, row_word(row), update),
         };
         #[cfg(feature = "entropy-observation")]
         if self.observe_entropy {
@@ -1347,11 +1337,11 @@ impl<'a> SymbolDecoder<'a> {
         }
         self.ensure_buffered(15);
         match path {
-            ReadPath::Word => {
-                return self
-                    .read_trusted_word::<N>(cdf, row_word::<N>(cdf), update)
-                    .0;
-            }
+            ReadPath::Word => match N {
+                3 => return self.read_trusted_word::<3>(cdf, row_word(cdf), update).0,
+                4 => return self.read_trusted_word::<4>(cdf, row_word(cdf), update).0,
+                _ => {}
+            },
             #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
             ReadPath::Lanes(token) => {
                 return self.read_trusted_lanes::<N>(token, cdf, self.symbol_value(), update);
@@ -1369,7 +1359,7 @@ impl<'a> SymbolDecoder<'a> {
         symbol as u32
     }
 
-    /// [`Self::read_trusted_arity`] for rows of three to six symbols, all in general registers (the fifth probability of a six-symbol row on its own): the boundaries are independent products of the range, two to a multiply because a boundary of a valid row stays below 32 bits, so the symbol and its interval are selects instead of a vector round trip, and the § 8.2.6 step adapts the row as one word.
+    /// [`Self::read_trusted_arity`] for rows of three and four symbols, all in general registers: the boundaries are independent products of the range, two to a multiply because a boundary of a valid row stays below 32 bits, so the symbol and its interval are selects instead of a vector round trip, and the § 8.2.6 step adapts the row as one word.
     #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
     #[inline(always)]
     fn read_trusted_word<const N: usize>(
@@ -1378,12 +1368,13 @@ impl<'a> SymbolDecoder<'a> {
         word: u64,
         update: bool,
     ) -> (u32, u64) {
+        const { assert!(N == 3 || N == 4, "a row word holds at most four entries") };
         let gap = (u64::from(CDF_PROB_SCALE) * LANES).wrapping_sub(word);
         let r12 = (self.range_hi >> 24) << 12;
-        let mut boundaries = [0u32; 6];
+        let mut boundaries = [0u32; 4];
         for first in 0..2 {
             let pair = |low: u32, high: u32| {
-                let high = if first + 2 < (N - 1).min(4) { high } else { 0 };
+                let high = if first + 2 < N - 1 { high } else { 0 };
                 u64::from(low) | u64::from(high) << 32
             };
             let pp = (gap >> (16 * first + 3)) & pair(0x1ff0, 0x1ff0)
@@ -1391,12 +1382,6 @@ impl<'a> SymbolDecoder<'a> {
             let products = pp.wrapping_mul(u64::from(r12)) & pair(0xfff8_0000, 0xfff8_0000);
             boundaries[first] = products as u32;
             boundaries[first + 2] = (products >> 32) as u32;
-        }
-        let fifth = if N == 6 { u32::from(cdf[4]) } else { 0 };
-        let fifth_gap = CDF_PROB_SCALE.wrapping_sub(fifth);
-        if N == 6 {
-            let pp = ((fifth_gap >> (EC_PROB_SHIFT - 4)) & 0x1ff0) | PROB_INC_U32[N - 2][4];
-            boundaries[4] = r12.wrapping_mul(pp) & 0xfff8_0000;
         }
         let value = (self.dif >> 32) as u32;
         let (mut cur, mut prev, mut symbol) = (boundaries[0], self.range_hi, 0);
@@ -1420,30 +1405,15 @@ impl<'a> SymbolDecoder<'a> {
                 gap.wrapping_shr(rate) & keep,
             );
             #[cfg(target_arch = "x86_64")]
-            let not_below = !LOWER_LANES[symbol as usize & 7];
+            let not_below = !LOWER_LANES[symbol as usize & 3];
             #[cfg(not(target_arch = "x86_64"))]
-            let not_below =
-                [u64::MAX.wrapping_shl(16 * symbol), 0][(N > 4 && symbol >= 4) as usize];
+            let not_below = u64::MAX.wrapping_shl(16 * symbol);
             let adapted = word
                 .wrapping_add(grow & not_below)
                 .wrapping_sub(shrink & !not_below);
-            if N <= 4 {
-                let step = u64::from(counted(0, rate)) << (16 * (N - 1));
-                let adapted = adapted.wrapping_add(step);
-                store_row_word::<N>(cdf, adapted);
-                return (symbol, adapted);
-            }
-            store_row_word::<N>(cdf, adapted);
-            if N == 6 {
-                let shrinks = symbol > 4;
-                let step = (if shrinks { fifth } else { fifth_gap }).wrapping_shr(rate);
-                cdf[4] = if shrinks {
-                    fifth - step
-                } else {
-                    fifth.wrapping_add(step)
-                } as u16;
-            }
-            cdf[N - 1] = counted(state, rate);
+            let step = u64::from(counted(0, rate)) << (16 * (N - 1));
+            let adapted = adapted.wrapping_add(step);
+            store_row_word(cdf, adapted);
             return (symbol, adapted);
         }
         (symbol, word)
@@ -1652,7 +1622,6 @@ fn offset_for_bit(base: ByteOffset, bit_position: u64) -> (ByteOffset, BitOffset
 }
 
 #[derive(Debug, Clone, Copy)]
-#[cfg_attr(not(any(test, feature = "bitstream-writer")), allow(dead_code))]
 #[doc(hidden)]
 pub struct CdfShape {
     pub n: usize,

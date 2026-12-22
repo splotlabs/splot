@@ -61,7 +61,7 @@ pub(crate) mod tcq;
 pub(crate) mod temporal_filter;
 pub(crate) mod wiener;
 
-pub(crate) use distortion::satd8x8;
+pub(crate) use distortion::{intra_costs8x8, moments8x8, satd8x8};
 use fearless_simd::{
     Bytes as _, Simd, SimdBase as _, SimdCombine as _, SimdFrom as _, SimdWiden as _,
 };
@@ -600,7 +600,7 @@ impl KernelError {
 }
 
 /// A block size accepted by the distortion kernels: width and height are each
-/// a power of two in `4..=128`.
+/// a power of two in `4..=256`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct BlockDims {
     width: usize,

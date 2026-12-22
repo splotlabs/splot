@@ -47,11 +47,8 @@ fn layer_dependency_deferred_cases_1() {
 
     let staged = obus![td(), &bad, &s_lcr];
     assert_no_errs(&validate(&staged), LCR_DEPS);
-    assert_no_errs(&validate_opts(&staged, &ext_hls_seq(9)), LCR_DEPS);
     let confirmed = obus![staged, &clk0];
     check_err(&confirmed, "lcr/mlayer-dependency-missing");
-    assert_no_errs(&validate_opts(&confirmed, &ext_hls_empty()), LCR_DEPS);
-    assert_no_errs(&validate_opts(&confirmed, &ext_hls_seq(9)), LCR_DEPS);
     chk!(cnt "lcr/mlayer-dependency-missing", 1; td(), &s_lcr, &bad, &s_lcr, &clk0);
 
     let mut ptl = obus![

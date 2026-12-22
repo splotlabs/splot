@@ -33,14 +33,14 @@ helpers! {
         splot_recon::CurrentFrameSurface::OwnedRect(s).rect_rows(PlaneId::Y, rect).unwrap().next().unwrap().as_ptr()
     }
     fn check_shared_surfaces(info: splot_recon::DecodedFrameInfo, spares_r: &[splot_recon::PlaneRect], rects: &[splot_recon::PlaneRect]) -> splot_recon::Result<()> {
-        let (kernels, spares, mut storage) = (splot_recon::KernelSelection::default(), InterReconScratchPool::new(1), Vec::new());
+        let (spares, mut storage) = (InterReconScratchPool::new(1), Vec::new());
         for &r in spares_r {
-            let mut s = splot_recon::OwnedFrameRect::new(info, kernels, r, 0)?;
+            let mut s = splot_recon::OwnedFrameRect::new(info, r, 0)?;
             storage.push(surface_storage(&mut s));
             spares.give_surface(s);
         }
         for &r in rects {
-            let mut s = spares.take_surface(info, kernels, r)?;
+            let mut s = spares.take_surface(info, r)?;
             assert_eq!(s.luma_rect(), r);
             let addr = surface_storage(&mut s);
             let idx = storage.iter().position(|&p| p == addr).expect("reused surface");
@@ -122,16 +122,16 @@ test_fns! {
         let stale = [splot_recon::PlaneRect::new(0, 16, 128, 16)?, splot_recon::PlaneRect::new(128, 16, 128, 16)?];
         check_shared_surfaces(info32, &stale, &r16)?;
         let eq_r = [splot_recon::PlaneRect::new(0, 0, 128, 32)?, splot_recon::PlaneRect::new(128, 0, 128, 32)?];
-        let (pool, kernels) = (InterReconScratchPool::<u8>::new(1), splot_recon::KernelSelection::default());
-        let mut s0 = pool.take_surface(info32, kernels, eq_r[0])?;
+        let pool = InterReconScratchPool::<u8>::new(1);
+        let mut s0 = pool.take_surface(info32, eq_r[0])?;
         let ptr = surface_storage(&mut s0);
         pool.give_surface(s0);
         assert_eq!(pool.free_len(), 1);
-        let mut s1 = pool.take_surface(info32, kernels, eq_r[1])?;
+        let mut s1 = pool.take_surface(info32, eq_r[1])?;
         assert_eq!((s1.luma_rect(), surface_storage(&mut s1), pool.free_len()), (eq_r[1], ptr, 0));
 
         let (mut seq, core) = crate::test_support::minimal_intra_sequence_and_core();
-        seq.inter.as_mut().unwrap().enable_refmvbank = true;
+        seq.inter.enable_refmvbank = true;
         let mut res = TileResolveState::default();
         res.reset_for_tile(&seq, &core, 0..16, 0..16, 16);
         let bank = res.ref_mv_bank.as_mut().unwrap();
@@ -150,10 +150,10 @@ test_fns! {
         res.reset_for_tile(&seq, &core, 16..32, 0..16, 16);
         assert!(!lookup(&res).candidates().any(|mv| mv == ref0_mv) && res.ref_mv_bank.as_ref().unwrap().intrabc_candidates().is_empty());
         assert_eq!(res.warp_param_bank.find_candidate(&grid, &pb, splot_recon::IDENTITY_WARP_PARAMS, 0), splot_recon::IDENTITY_WARP_PARAMS);
-        seq.inter.as_mut().unwrap().enable_refmvbank = false;
+        seq.inter.enable_refmvbank = false;
         res.reset_for_tile(&seq, &core, 0..16, 0..16, 16);
         assert!(res.ref_mv_bank.is_none());
-        seq.inter.as_mut().unwrap().enable_refmvbank = true;
+        seq.inter.enable_refmvbank = true;
         res.reset_for_tile(&seq, &core, 0..16, 0..16, 16);
         assert!(res.ref_mv_bank.as_ref().unwrap().intrabc_candidates().is_empty());
         Ok(())

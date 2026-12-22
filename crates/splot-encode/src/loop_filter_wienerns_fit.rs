@@ -29,7 +29,7 @@ impl Search<'_> {
         stats: &WienerStats,
         plane: usize,
     ) -> Result<Option<(i128, WienerNsFrameFilterBank)>> {
-        let view = self.restoration_view()?;
+        let view = &self.seq.filter;
         let Some((_, class)) = self.best_class(stats, plane, view)? else {
             return Ok(None);
         };
@@ -51,7 +51,7 @@ impl Search<'_> {
         stats: &[WienerStats],
         counts: &[u8],
     ) -> Result<Option<(i128, WienerNsFrameFilterBank)>> {
-        let view = self.restoration_view()?;
+        let view = &self.seq.filter;
         let set = pc_wiener_filter_set_index(self.qindex);
         let mut best: Option<(i128, WienerNsFrameFilterBank)> = None;
         for &count in counts {
@@ -90,12 +90,6 @@ impl Search<'_> {
             }
         }
         Ok(best)
-    }
-
-    fn restoration_view(&self) -> Result<&SequenceFilterConfig> {
-        self.seq.filter.as_ref().ok_or(Error::Unsupported {
-            what: "a sequence without a filter config",
-        })
     }
 
     /// The class of `plane` over every coefficient shape that minimizes the

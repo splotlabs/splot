@@ -9,8 +9,7 @@ use std::io::Read;
 use splot_core::simd::SelectedBackend;
 
 use crate::DecodeOptions;
-use crate::bitstream::byte_stream::{ReaderUnits, UnitSource, plan_byte_stream};
-use crate::bitstream::stream_plan::DecodeStreamPlan;
+use crate::bitstream::byte_stream::{ReaderUnits, UnitSource};
 use crate::error::Result;
 use crate::runtime::DecodeRuntimeConfig;
 use crate::{DecodeFrameReport, PictureFrame};
@@ -69,7 +68,6 @@ impl DecodeContext {
         "The resolved, non-zero requested frame-pipelining policy." #[must_use] fn frame_delay(&self) -> NonZeroUsize => self.session.frame_delay();
         "The runtime (non-bitstream) configuration." #[must_use] fn runtime(&self) -> &DecodeRuntimeConfig => &self.runtime;
         "The resolved, non-zero thread count." #[must_use] fn threads(&self) -> NonZeroUsize => self.threads;
-        "Builds a deterministic plan over raw AV2 Annex B or IVF bytes.\n\n# Errors\nReturns [`crate::DecodeError`] on malformed, unsupported, limit, or pool errors." fn plan_bytes(bytes: &[u8], options: DecodeOptions) -> Result<DecodeStreamPlan> => plan_byte_stream(bytes, &options);
     }
     /// [`Self::decode_frame_report_reader`] over in-memory bytes.
     ///

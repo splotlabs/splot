@@ -6,18 +6,18 @@
 use super::*;
 
 pub(super) fn tile_group_structure_checks(
-    obu: &Env<'_>,
+    obu: &ObuEnvelope<'_>,
     reader: &mut BitReader<'_>,
-    (layout, tsb, use_bru): TileGroupFacts,
+    tiles: TileGroupFacts,
     is_first: bool,
-    rep: &mut Rep,
+    rep: &mut ValidationReport,
 ) {
     use TileFramingDefect as D;
-    let (off, num_tiles) = (obu.offset, layout.num_tiles);
+    let (off, num_tiles) = (obu.offset, tiles.layout.num_tiles);
     let mut actives = Vec::new();
-    let actives = use_bru.then_some(&mut actives);
+    let actives = tiles.use_bru.then_some(&mut actives);
     let size = obu.payload.len() as u64;
-    let Ok(st) = parse_tile_group_structure_with_bru(reader, layout, size, actives) else {
+    let Ok(st) = parse_tile_group_structure_with_bru(reader, tiles.layout, size, actives) else {
         emit_err!(rep, off, "tile-group/byte-alignment-zero-bit", "6.2.4"; "the §5.19 tile_group_obu() byte_alignment() padding contains a non-zero zero_bit (§6.2.4 requires every alignment bit to be 0)");
         return;
     };
@@ -33,7 +33,7 @@ pub(super) fn tile_group_structure_checks(
         return;
     }
     let (hb, ps) = opt_or!(st.header_bytes.zip(st.payload_size));
-    let tsb = match tsb {
+    let tsb = match tiles.tile_size_bytes {
         Some(v) if (1..=4).contains(&v) => v,
         None if tg_end == tg_start => 1,
         _ => return,
@@ -47,7 +47,7 @@ pub(super) fn tile_group_structure_checks(
             .get(start_off..end_off.min(obu.payload.len()))
             .and_then(|reg| check_tile_group_framing(reg, tg_start, tg_end, tsb, false))
     );
-    let anchor = Off::new(
+    let anchor = ByteOffset::new(
         obu.payload_offset()
             .get()
             .saturating_add(hb)
@@ -61,14 +61,22 @@ pub(super) fn tile_group_structure_checks(
     }
 }
 
-pub(super) fn frame_tile_info_checks(t: &TileInfo, obu: &Env<'_>, rep: &mut Rep) {
+pub(super) fn frame_tile_info_checks(
+    t: &TileInfo,
+    obu: &ObuEnvelope<'_>,
+    rep: &mut ValidationReport,
+) {
     let off = obu.offset;
     check_err!(t.tile_cols > MAX_TILE_COLS => rep, off, "frame-header/tile-cols-out-of-range", "6.17.7.2"; "tile_info() derives TileCols {}, which must be less than or equal to MAX_TILE_COLS ({MAX_TILE_COLS})", t.tile_cols);
     check_err!(t.tile_rows > MAX_TILE_ROWS => rep, off, "frame-header/tile-rows-out-of-range", "6.17.7.2"; "tile_info() derives TileRows {}, which must be less than or equal to MAX_TILE_ROWS ({MAX_TILE_ROWS})", t.tile_rows);
     check_err!(u64::from(t.context_update_tile_id) >= u64::from(t.tile_cols) * u64::from(t.tile_rows) => rep, off, "frame-header/context-update-tile-id-out-of-range", "6.17.7.2"; "context_update_tile_id {} must be less than TileCols * TileRows ({} * {})", t.context_update_tile_id, t.tile_cols, t.tile_rows);
 }
 
-pub(super) fn frame_ccso_params_checks(ccso: &CcsoParams, obu: &Env<'_>, rep: &mut Rep) {
+pub(super) fn frame_ccso_params_checks(
+    ccso: &CcsoParams,
+    obu: &ObuEnvelope<'_>,
+    rep: &mut ValidationReport,
+) {
     let off = obu.offset;
     for (plane, p) in ccso.planes.iter().enumerate() {
         check_err!(p.ccso_ext_filter == Some(7) => rep, off, "frame-header/ccso-ext-filter-reserved", "6.17.7.8"; "ccso_ext_filter for plane {plane} is 7, which is the reserved value §6.17.7.8 forbids");
@@ -79,7 +87,7 @@ pub(super) fn frame_ccso_params_checks(ccso: &CcsoParams, obu: &Env<'_>, rep: &m
 }
 
 impl ValidatorContext {
-    pub(super) fn celu_role_for(obu: &Env<'_>) -> CeluRole {
+    pub(super) fn celu_role_for(obu: &ObuEnvelope<'_>) -> CeluRole {
         match obu.header.obu_type {
             ObuType::LayerConfigurationRecord => CeluRole::LayerConfigurationRecord,
             ObuType::OperatingPointSet => CeluRole::OperatingPointSet,
@@ -96,7 +104,7 @@ impl ValidatorContext {
         }
     }
 
-    pub(super) fn frame_celu_facts(&self, obu: &Env<'_>, frame: &FrameFacts) -> CeluFrame {
+    pub(super) fn frame_celu_facts(&self, obu: &ObuEnvelope<'_>, frame: &FrameFacts) -> CeluFrame {
         let core = frame.core();
         CeluFrame {
             boundary: frame.boundary.unwrap_or(FrameBoundary::OpensNewUnit),
@@ -104,12 +112,11 @@ impl ValidatorContext {
             order_hint: core.and_then(|c| c.order_hint_lsb),
             order_hint_bits: core
                 .and_then(|_| self.active_sequence(obu.header.extended_layer_id))
-                .and_then(|s| s.inter.as_ref())
-                .map(|i| u32::from(i.order_hint_bits)),
+                .map(|s| u32::from(s.inter.order_hint_bits)),
         }
     }
 
-    fn ref_slot(&self, x: XId, i: usize) -> RefSlotState {
+    fn ref_slot(&self, x: ExtendedLayerId, i: usize) -> RefSlotState {
         self.parser
             .references(x)
             .map_or(RefSlotState::Unknown, |l| l.slot(i))
@@ -117,9 +124,9 @@ impl ValidatorContext {
 
     pub(super) fn ref_state_checks(
         &self,
-        obu: &Env<'_>,
+        obu: &ObuEnvelope<'_>,
         core: Option<&FrameHeaderCore>,
-        rep: &mut Rep,
+        rep: &mut ValidationReport,
     ) {
         let c = opt_or!(core);
         let (x, off) = (obu.header.extended_layer_id, obu.offset);

@@ -5,9 +5,21 @@
 
 use super::*;
 
-pub(super) type FhCopyRec = (bool, RecordedFrameHeaderBits, TileGroupFacts);
-/// The tile layout, `TileSizeBytes` and `use_bru` of a frame.
-pub(super) type TileGroupFacts = (TileGroupLayout, Option<u32>, bool);
+/// The frame header in the first tile group of a frame unit.
+#[derive(Debug)]
+pub(super) struct FirstFrameHeader {
+    /// The record belongs to the open frame unit.
+    is_current: bool,
+    bits: RecordedFrameHeaderBits,
+    tiles: TileGroupFacts,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TileGroupFacts {
+    pub(super) layout: TileGroupLayout,
+    pub(super) tile_size_bytes: Option<u32>,
+    pub(super) use_bru: bool,
+}
 
 /// The facts for the tile groups of a frame with a complete header. A frame with `bru_inactive`
 /// has only trailing bits after its header.
@@ -19,17 +31,21 @@ fn tile_group_facts(core: &FrameHeaderCore) -> Option<TileGroupFacts> {
         return None;
     }
     let tiles = core.tile_info.as_ref()?;
-    Some((tiles.into(), tiles.tile_size_bytes, use_bru == Some(true)))
+    Some(TileGroupFacts {
+        layout: tiles.into(),
+        tile_size_bytes: tiles.tile_size_bytes,
+        use_bru: use_bru == Some(true),
+    })
 }
 
 impl ValidatorContext {
     pub(super) fn observe_frame_bearing_obu(
         &mut self,
-        obu: &Env<'_>,
+        obu: &ObuEnvelope<'_>,
         facts: &ObuFacts<'_>,
         frame: &FrameFacts,
-        opt: &Opt,
-        rep: &mut Rep,
+        opt: &ValidationOptions,
+        rep: &mut ValidationReport,
     ) {
         let (x, ty, off) = (
             obu.header.extended_layer_id,
@@ -50,7 +66,7 @@ impl ValidatorContext {
             self.activate_glcr_ref(x, sid);
         }
         let xi = usize::from(x.get());
-        check_err!(!ext_declares_seq(opt) && self.confirmed_x.contains(x) && frame.previous_sequence.is_some_and(|p| p != sid) && self.confirmed_cvs[xi] == self.cvs.started_tu[xi] => rep, off, "hls/multiple-active-sequence-headers", "7.3.6"; "obu_xlayer_id {} activates sequence header {} while sequence header {} is still active for the same coded video sequence; only one sequence header may remain active until a CLK starts a new coded video sequence", x.get(), sid.get(), frame.previous_sequence.map_or(0, SeqId::get));
+        check_err!(self.confirmed_x.contains(x) && frame.previous_sequence.is_some_and(|p| p != sid) && self.confirmed_cvs[xi] == self.cvs.started_tu[xi] => rep, off, "hls/multiple-active-sequence-headers", "7.3.6"; "obu_xlayer_id {} activates sequence header {} while sequence header {} is still active for the same coded video sequence; only one sequence header may remain active until a CLK starts a new coded video sequence", x.get(), sid.get(), frame.previous_sequence.map_or(0, SequenceHeaderId::get));
         let (prev, newly) = (frame.previous_sequence, self.confirmed_x.insert(x));
         (self.confirmed_cvs[xi], self.confirmed_tu[xi]) =
             (self.cvs.started_tu[xi], Some(self.cvs.tu_index));
@@ -59,9 +75,10 @@ impl ValidatorContext {
                 && let ExternalHlsMode::Objects(objs) = &opt.external_hls
                 && let Some(ext) = objs.sequences.get(&(x, sid))
             {
-                self.seq_fps
-                    .entry((x, sid))
-                    .or_insert((ext.fingerprint, self.cvs.tu_index));
+                self.seq_fps.entry((x, sid)).or_insert(SequenceFingerprint {
+                    fingerprint: ext.fingerprint,
+                    tu: self.cvs.tu_index,
+                });
             }
             self.confirmed_limits[xi] = Some((
                 act.header.general.max_tlayer_id,
@@ -70,15 +87,15 @@ impl ValidatorContext {
         }
         let is_clk = ty == ObuType::ClosedLoopKey;
         if prev != Some(sid) || newly {
-            self.on_seq_activation(x, off, opt, rep);
+            self.on_seq_activation(x, off, rep);
         } else if is_clk {
-            self.note_iop_activation(x, off, opt);
+            self.note_iop_activation(x, off);
         }
-        if (prev != Some(sid) || newly || is_clk) && !ext_declares_seq(opt) {
+        if prev != Some(sid) || newly || is_clk {
             self.retro_distinct_m(x, off.saturating_add(1), rep);
         }
-        self.check_monotonic_order(x, off, opt, rep);
-        self.check_seq_delay_sum(x, off, opt, rep);
+        self.check_monotonic_order(x, off, rep);
+        self.check_seq_delay_sum(x, off, rep);
         self.apply_qm_reset(obu, first_pic, Some(sid), frame.core());
         let (Some(parsed), Some(seq)) = (&frame.header, self.parser.sequence(x, sid)) else {
             return;
@@ -95,7 +112,6 @@ impl ValidatorContext {
             mfh,
             &mut self.allocs,
             self.hls.layer_mut(x),
-            opt,
             rep,
         );
         if let Some(slot) = fg_slot {
@@ -110,9 +126,9 @@ impl ValidatorContext {
 
     pub(super) fn observe_frame_header_copy(
         &mut self,
-        obu: &Env<'_>,
+        obu: &ObuEnvelope<'_>,
         frame: &FrameFacts,
-        rep: &mut Rep,
+        rep: &mut ValidationReport,
     ) {
         let b = opt_or!(frame.boundary);
         let x = obu.header.extended_layer_id;
@@ -128,7 +144,7 @@ impl ValidatorContext {
                     .as_deref_mut()
                     .and_then(|l| l[m][t].as_mut())
                 {
-                    s.0 = false;
+                    s.is_current = false;
                 }
                 if b == FrameBoundary::OpensNewUnit
                     && is_tg
@@ -146,7 +162,7 @@ impl ValidatorContext {
                     && let Some(rec) = self.fh_copy[xi]
                         .as_deref()
                         .and_then(|l| l[m][t].as_ref())
-                        .filter(|r| r.0)
+                        .filter(|r| r.is_current)
                 {
                     check_fh_copy(obu, rec, rep);
                 }
@@ -157,18 +173,20 @@ impl ValidatorContext {
     pub(super) fn clear_fh_copy_records(&mut self) {
         for x in core::mem::take(&mut self.fh_copy_x).iter() {
             if let Some(l) = self.fh_copy[usize::from(x.get())].as_deref_mut() {
-                l.iter_mut().flatten().flatten().for_each(|s| s.0 = false);
+                for s in l.iter_mut().flatten().flatten() {
+                    s.is_current = false;
+                }
             }
         }
     }
 
     fn check_sequence_reference(
         &self,
-        obu: &Env<'_>,
+        obu: &ObuEnvelope<'_>,
         prefix: &FrameHeaderPrefix,
         reference: SequenceReference,
-        opt: &Opt,
-        rep: &mut Rep,
+        opt: &ValidationOptions,
+        rep: &mut ValidationReport,
     ) {
         let (x, off) = (obu.header.extended_layer_id, obu.offset);
         match reference {
@@ -195,29 +213,27 @@ impl ValidatorContext {
                 emit_err!(rep, off, "frame-header/cur-mfh-id-out-of-range", "6.17"; "cur_mfh_id {} must be less than MAX_MFH_NUM ({MAX_MFH_NUM})", cur.get());
             }
             SequenceReference::MultiFrameHeaderUnavailable(cur) => {
-                check_err!(!opt.has_external_hls() => rep, off, "hls/unavailable-multi-frame-header", "7.3.8.7"; "frame header references cur_mfh_id {}, but no multi-frame header with that id is available in-band (external HLS is disabled)", cur.get());
+                emit_err!(rep, off, "hls/unavailable-multi-frame-header", "7.3.8.7"; "frame header references cur_mfh_id {}, but no multi-frame header with that id is available in-band (external HLS is disabled)", cur.get());
             }
         }
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "borrows the state in parts")]
 fn frame_core_checks(
-    obu: &Env<'_>,
+    obu: &ObuEnvelope<'_>,
     parsed: Result<&FrameHeaderCore, &Error>,
     seq: &SequenceHeader,
     mfh: Option<&MultiFrameHeaderRecord>,
     allocs: &mut FrameAllocations,
     st: &LayerHls,
-    opt: &Opt,
-    rep: &mut Rep,
+    rep: &mut ValidationReport,
 ) -> (Option<u8>, u16) {
     let (off, ty) = (obu.offset, obu.header.obu_type);
-    check_err!(ty == ObuType::RasFrame && seq.inter.as_ref().is_some_and(|i| i.long_term_frame_id_bits == 0) => rep, off, "frame-header/ras-requires-long-term-frame-id-bits", "6.4.6"; "OBU_RAS_FRAME is present, but the active sequence header has long_term_frame_id_bits == 0");
+    check_err!(ty == ObuType::RasFrame && seq.inter.long_term_frame_id_bits == 0 => rep, off, "frame-header/ras-requires-long-term-frame-id-bits", "6.4.6"; "OBU_RAS_FRAME is present, but the active sequence header has long_term_frame_id_bits == 0");
     if matches!(ty, ObuType::Switch | ObuType::RasFrame) {
         let cur = obu.header.embedded_layer_id;
         for raw in 0..MAX_NUM_MLAYERS {
-            let m = MId::from_bits(raw as u8);
+            let m = EmbeddedLayerId::from_bits(raw as u8);
             check_err!(m != cur && seq.general.mlayer_dependency_map.depends_on(cur, m) => rep, off, "frame-header/switch-or-ras-mlayer-dependency-not-self-contained", "6.4.1"; "{} with obu_mlayer_id {} has MLayerDependencyMap[{}][{}] != 0 in the active sequence header, but a SWITCH / RAS frame must not depend on any other embedded layer", ty.spec_name(), cur.get(), cur.get(), m.get());
         }
     }
@@ -262,15 +278,14 @@ fn frame_core_checks(
     {
         emit_err!(rep, off, "frame-header/sef-trailing-bits-invalid", "6.2.3"; "the show-existing-frame OBU payload's §5.2.3 trailing_bits() is malformed: {msg}");
     }
-    if let (Some(idx), Some(si)) = (c.bridge_frame_ref_idx, seq.inter.as_ref()) {
-        check_err!(idx >= u32::from(si.num_ref_frames) => rep, off, "frame-header/bridge-ref-index-out-of-range", "6.17.2"; "bridge_frame_ref_idx {idx} must be less than NumRefFrames {}", si.num_ref_frames);
+    let num_ref_frames = seq.inter.num_ref_frames;
+    if let Some(idx) = c.bridge_frame_ref_idx {
+        check_err!(idx >= u32::from(num_ref_frames) => rep, off, "frame-header/bridge-ref-index-out-of-range", "6.17.2"; "bridge_frame_ref_idx {idx} must be less than NumRefFrames {num_ref_frames}");
     }
     if let Some(inter) = c.inter.as_ref() {
         if let Some(ntr) = inter.num_total_refs {
-            if let Some(si) = seq.inter.as_ref() {
-                let act = 7u32.min(u32::from(si.num_ref_frames));
-                check_err!(ntr > act => rep, off, "frame-header/num-total-refs-out-of-range", "6.17.2"; "num_total_refs {ntr} must be <= ActiveNumRefFrames {act} = Min(7, NumRefFrames {})", si.num_ref_frames);
-            }
+            let act = 7u32.min(u32::from(num_ref_frames));
+            check_err!(ntr > act => rep, off, "frame-header/num-total-refs-out-of-range", "6.17.2"; "num_total_refs {ntr} must be <= ActiveNumRefFrames {act} = Min(7, NumRefFrames {num_ref_frames})");
             if inter.signal_primary_ref_frame == Some(true)
                 && let Some(prf) = inter.primary_ref_frame
             {
@@ -307,17 +322,16 @@ fn frame_core_checks(
     let qm_mask = c
         .setup_qm_params
         .as_ref()
-        .map_or(0, |qm| frame_qm_ref_checks(qm, seq, &st.qm, opt, obu, rep));
+        .map_or(0, |qm| frame_qm_ref_checks(qm, seq, &st.qm, obu, rep));
     if let Some(ccso) = c.ccso_params.as_ref() {
         frame_ccso_params_checks(ccso, obu, rep);
     }
     let fg_slot = c
         .film_grain
-        .and_then(|fg| frame_fg_ref_checks(fg, &st.fg_avail, seq, opt, obu, rep));
-    if let (Some(nref), Some(rf)) = (
-        seq.inter.as_ref().map(|i| u32::from(i.num_ref_frames)),
-        c.refresh_frame_flags,
-    ) && let Some(all_p1) = 1u32.checked_shl(nref)
+        .and_then(|fg| frame_fg_ref_checks(fg, &st.fg_avail, seq, obu, rep));
+    let nref = u32::from(num_ref_frames);
+    if let Some(rf) = c.refresh_frame_flags
+        && let Some(all_p1) = 1u32.checked_shl(nref)
     {
         check_err!(rf >= all_p1 => rep, off, "frame-header/frame-to-refresh-out-of-range", "6.17.2"; "refresh_frame_flags {rf:#x} sets a reference slot at or beyond NumRefFrames {nref} (frame_to_refresh must be less than NumRefFrames)");
         check_err!(c.frame_type == Some(FrameType::IntraOnly) && nref > 1 && rf == all_p1 - 1 => rep, off, "frame-header/intra-only-refresh-all-slots", "6.17.2"; "an INTRA_ONLY_FRAME with NumRefFrames {nref} must not set refresh_frame_flags to all slots");
@@ -325,21 +339,21 @@ fn frame_core_checks(
     (fg_slot, qm_mask)
 }
 
-fn check_fh_copy(obu: &Env<'_>, rec: &FhCopyRec, rep: &mut Rep) {
+fn check_fh_copy(obu: &ObuEnvelope<'_>, rec: &FirstFrameHeader, rep: &mut ValidationReport) {
     let mut r = BitReader::new(obu.payload, obu.payload_offset());
     if r.read_bit().ok() != Some(0) {
         return;
     }
     if opt_or!(r.read_bit().ok()) == 0 {
-        tile_group_structure_checks(obu, &mut r, rec.2, false, rep);
+        tile_group_structure_checks(obu, &mut r, rec.tiles, false, rep);
         return;
     }
     let (sb, sbit, nb) = (
         r.byte_offset(),
         u64::from(r.bit_offset().get()),
-        rec.1.num_frame_header_bits(),
+        rec.bits.num_frame_header_bits(),
     );
-    let out = parse_frame_header_copy(&mut r, &rec.1);
+    let out = parse_frame_header_copy(&mut r, &rec.bits);
     match out {
         FrameHeaderCopyOutcome::Mismatch { mismatch_bit: mb } => {
             let abs = sbit.saturating_add(mb);
@@ -360,34 +374,34 @@ fn check_fh_copy(obu: &Env<'_>, rec: &FhCopyRec, rep: &mut Rep) {
     ) {
         let mut sr = BitReader::new(obu.payload, obu.payload_offset());
         if sr.skip_bits(2u64.saturating_add(nb)).is_ok() {
-            tile_group_structure_checks(obu, &mut sr, rec.2, false, rep);
+            tile_group_structure_checks(obu, &mut sr, rec.tiles, false, rep);
         }
     }
 }
 
 fn record_first_fh(
-    slot: &mut Option<FhCopyRec>,
-    obu: &Env<'_>,
+    slot: &mut Option<FirstFrameHeader>,
+    obu: &ObuEnvelope<'_>,
     core: Option<&FrameHeaderCore>,
 ) -> bool {
     let c = opt_or!(core => false);
-    let facts = opt_or!(tile_group_facts(c) => false);
+    let tiles = opt_or!(tile_group_facts(c) => false);
     let mut r = BitReader::new(obu.payload, obu.payload_offset());
     if r.read_bit().ok() != Some(1) {
         return false;
     }
     if let Some(ex) = slot.as_mut() {
-        ex.0 = ex.1.record_into(&mut r, c.consumed_bits).is_ok();
-        if !ex.0 {
+        ex.is_current = ex.bits.record_into(&mut r, c.consumed_bits).is_ok();
+        if !ex.is_current {
             return false;
         }
-        ex.2 = facts;
+        ex.tiles = tiles;
     } else {
-        *slot = Some((
-            true,
-            opt_or!(RecordedFrameHeaderBits::record(&mut r, c.consumed_bits).ok() => false),
-            facts,
-        ));
+        *slot = Some(FirstFrameHeader {
+            is_current: true,
+            bits: opt_or!(RecordedFrameHeaderBits::record(&mut r, c.consumed_bits).ok() => false),
+            tiles,
+        });
     }
     true
 }

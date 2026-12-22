@@ -223,7 +223,7 @@ impl<T: ReconSample> InterReconScratch<T> {
         /// Without a decoded-block map the prepass needs only the motion records.
         pub(super) fn predict(
             &mut self, backend: splot_core::simd::SimdBackend, command: &InterReconCommand<'_>,
-            sink: &mut CurrentFrameSurface<'_, '_, T>, block_decoded: Option<&TileBlockDecodedState>,
+            sink: &mut CurrentFrameSurface<'_, T>, block_decoded: Option<&TileBlockDecodedState>,
             records: Option<&mut Vec<TemporalMotionBlock>>, shared: &ReconShared<'_, T>,
         ) -> Result<()> => {
             if command.is_tip() {
@@ -249,7 +249,7 @@ impl<T: ReconSample> InterReconScratch<T> {
         };
         pub(super) fn reconstruct(
             &mut self, backend: splot_core::simd::SimdBackend, command: &InterReconCommand<'_>,
-            sink: &mut CurrentFrameSurface<'_, '_, T>, block_decoded: &TileBlockDecodedState,
+            sink: &mut CurrentFrameSurface<'_, T>, block_decoded: &TileBlockDecodedState,
             records: Option<&mut Vec<TemporalMotionBlock>>, residual_blocks: &[InterResidualBlock],
             residual_coeffs: &[i32], shared: &ReconShared<'_, T>,
         ) -> Result<()> => {

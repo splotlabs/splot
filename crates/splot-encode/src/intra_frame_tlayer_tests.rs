@@ -616,7 +616,7 @@ fn wide_order_hint_keyint_above_255_decodes_with_temporal_layers_and_ras() {
             .unwrap();
         let mut r = splot_core::bitio::BitReader::new(seq_obu.payload, seq_obu.payload_offset());
         let seq = splot_core::headers::sequence::parse_sequence_header(&mut r).unwrap();
-        assert_eq!(seq.inter.unwrap().order_hint_bits, 9, "{name}");
+        assert_eq!(seq.inter.order_hint_bits, 9, "{name}");
         assert_same_samples(&decode(&units), &expected, name);
         if max_tlayer > 0 {
             let tlayers = output_tlayers(&packets);

@@ -4,28 +4,11 @@
 //! Scalar subsampled DC intra prediction primitive.
 
 use crate::error::ovf;
-use crate::intra::{IntraDcEdges, IntraRectBlockSize};
+use crate::intra::IntraRectBlockSize;
 use crate::intra_dc_math::{
-    DcEdgeSum, approx_divide, clip1, dc_midpoint, fill_dc_rect_into,
-    predict_intra_dc_rect_value_from_sums, validate_dc_edge_sampled_sum, validate_sample_type,
+    approx_divide, clip1, dc_midpoint, predict_intra_dc_rect_value_from_sums, validate_sample_type,
 };
 use crate::{BitDepth, ReconSample, Result};
-
-/// Computes the constant sample value for AV2 §7.13.2.11 subsampled DC prediction.
-#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn predict_intra_dc_subsampled_rect_value<T: ReconSample>(
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    edges: IntraDcEdges<'_, T>,
-) -> Result<T> {
-    validate_sample_type::<T>(bit_depth)?;
-    let (h, w) = (size.height(), size.width());
-    let left =
-        validate_dc_edge_sampled_sum(edges.left_samples(), h, subsampled_step(h), bit_depth)?;
-    let above =
-        validate_dc_edge_sampled_sum(edges.above_samples(), w, subsampled_step(w), bit_depth)?;
-    predict_intra_dc_subsampled_rect_value_from_sums(bit_depth, left, above)
-}
 
 /// Computes the AV2 §7.13.2.10/§7.13.2.11 DC value from pre-summed available edges.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
@@ -38,37 +21,16 @@ pub fn predict_intra_dc_value_from_edge_sums<T: ReconSample>(
     if size.width() <= 32 && size.height() <= 32 {
         return predict_intra_dc_rect_value_from_sums(bit_depth, size, left, above);
     }
-    let edge = |sum: Option<u32>, len: usize| {
-        sum.map(|sum| DcEdgeSum {
-            sum,
-            count: (len / subsampled_step(len)) as u32,
-        })
-    };
-    predict_intra_dc_subsampled_rect_value_from_sums(
-        bit_depth,
-        edge(left, size.height()),
-        edge(above, size.width()),
-    )
-}
-
-pub(crate) fn predict_intra_dc_subsampled_rect_value_from_sums<T: ReconSample>(
-    bit_depth: BitDepth,
-    left: Option<DcEdgeSum>,
-    above: Option<DcEdgeSum>,
-) -> Result<T> {
     validate_sample_type::<T>(bit_depth)?;
-    let (sum, count) = [left, above].into_iter().flatten().try_fold(
-        (0u32, 0u32),
-        |(sum, count), edge| -> Result<_> {
-            Ok((
-                sum.checked_add(edge.sum)
-                    .ok_or(ovf("subsampled intra DC sample sum"))?,
-                count
-                    .checked_add(edge.count)
-                    .ok_or(ovf("subsampled intra DC sample count"))?,
-            ))
-        },
-    )?;
+    let (mut sum, mut count) = (0u32, 0u32);
+    for (edge, len) in [(left, size.height()), (above, size.width())] {
+        if let Some(edge) = edge {
+            sum = sum
+                .checked_add(edge)
+                .ok_or(ovf("subsampled intra DC sample sum"))?;
+            count += if len > 32 { len / 2 } else { len } as u32;
+        }
+    }
     let predicted = if count == 0 {
         dc_midpoint(bit_depth)
     } else {
@@ -77,79 +39,42 @@ pub(crate) fn predict_intra_dc_subsampled_rect_value_from_sums<T: ReconSample>(
     T::try_from_u16(predicted)
 }
 
-/// Writes AV2 §7.13.2.11 subsampled DC prediction into caller-owned storage.
-#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn predict_intra_dc_subsampled_rect_into<T: ReconSample>(
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    edges: IntraDcEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    fill_dc_rect_into(size, output, stride_samples, || {
-        predict_intra_dc_subsampled_rect_value(bit_depth, size, edges)
-    })
-}
-
-pub(crate) const fn subsampled_step(dimension: usize) -> usize {
-    if dimension > 32 { 2 } else { 1 }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ReconError;
     use BitDepth::{Eight as B8, Ten as B10};
-    use IntraDcEdges as E;
-    use predict_intra_dc_subsampled_rect_into as into;
-    use predict_intra_dc_subsampled_rect_value as val;
-
-    fn rs(lw: u8, lh: u8) -> IntraRectBlockSize {
-        IntraRectBlockSize::new(lw, lh).unwrap()
-    }
 
     #[test]
-    fn subsampled_dc_values_stride_and_validation() {
-        assert_eq!(val::<u8>(B8, rs(2, 3), E::none()).unwrap(), 128);
-        assert_eq!(val::<u16>(B10, rs(2, 3), E::none()).unwrap(), 512);
-        let (mut lt, mut ab) = ([200u8; 64], [200u8; 64]);
-        for i in (0..64).step_by(2) {
-            (lt[i], ab[i]) = (10, 30);
+    fn dc_values_from_edge_sums_match_golden_cases_and_reject_errors() {
+        let value = |bd, (lw, lh), left, above| {
+            let size = IntraRectBlockSize::new(lw, lh).unwrap();
+            predict_intra_dc_value_from_edge_sums::<u16>(bd, size, left, above)
+        };
+        for (bd, size, left, above, want) in [
+            (B8, (2, 3), None, None, 128),
+            (B10, (6, 6), None, None, 512),
+            (B8, (2, 3), Some(7), Some(0), 1),
+            (B8, (6, 6), Some(32 * 10), Some(32 * 30), 20),
+            (B8, (6, 5), Some(32 * 50), Some(32 * 100), 75),
+            (B8, (6, 2), Some(4 * 20), Some(32 * 200), 180),
+            (B10, (2, 2), Some(4 * 1023), None, 1023),
+            (B10, (6, 6), None, Some(32 * 1023), 1023),
+        ] {
+            assert_eq!(value(bd, size, left, above).unwrap(), want, "{size:?}");
         }
-        assert_eq!(val(B8, rs(6, 6), E::both(&lt, &ab)).unwrap(), 20);
-        assert_eq!(
-            val(B8, rs(2, 3), E::both(&[1u8, 1, 1, 1, 1, 1, 1, 0], &[0; 4])).unwrap(),
-            1
-        );
-        assert_eq!(val(B10, rs(2, 2), E::left(&[1023u16; 4])).unwrap(), 1023);
-        let mut bad = [10u16; 64];
-        bad[1] = 300;
         assert!(matches!(
-            val(B8, rs(2, 6), E::left(&bad)),
-            Err(ReconError::SampleOutOfRange { .. })
+            value(B10, (6, 6), Some(u32::MAX), Some(1)),
+            Err(ReconError::ArithmeticOverflow { .. })
         ));
         assert!(matches!(
-            val(B10, rs(2, 2), E::left(&[1u8; 4])),
+            predict_intra_dc_value_from_edge_sums::<u8>(
+                B10,
+                IntraRectBlockSize::new(6, 6).unwrap(),
+                None,
+                None
+            ),
             Err(ReconError::SampleTypeUnsupportedBitDepth { .. })
-        ));
-        assert!(matches!(
-            val(B8, rs(2, 2), E::left(&[1u8, 2, 3])),
-            Err(ReconError::BufferLengthMismatch { .. })
-        ));
-        assert!(matches!(
-            val(B8, rs(2, 2), E::above(&[1u16, 2, 256, 4])),
-            Err(ReconError::SampleOutOfRange { .. })
-        ));
-        let mut out = [99u8; 24];
-        into(B8, rs(2, 2), E::left(&[10u8; 4]), &mut out, 6).unwrap();
-        assert!(out.chunks_exact(6).all(|r| r == [10, 10, 10, 10, 99, 99]));
-        assert!(matches!(
-            into(B8, rs(2, 2), E::left(&[1u8; 4]), &mut out[..15], 3),
-            Err(ReconError::StrideTooSmall { .. })
-        ));
-        assert!(matches!(
-            into(B8, rs(2, 2), E::left(&[1u8; 4]), &mut out[..15], 4),
-            Err(ReconError::BufferLengthMismatch { .. })
         ));
     }
 }

@@ -3,7 +3,6 @@
 
 use splot_core::headers::film_grain::{FilmGrainModel, FilmGrainScalingPoint};
 use splot_core::obu::{ParsedObu, PayloadStatus};
-use splot_core::simd::{SimdPolicy, resolve_backend};
 use splot_core::stream::{ParsedBitstream, parse_bitstream_partial};
 use splot_core::types::ObuType;
 
@@ -14,8 +13,8 @@ use super::{
     scale_lut, scaling_points_for_plane, stripe_count, stripe_row_slice,
 };
 use crate::{
-    BitDepth, DecodedFrame, DecodedFrameInfo, FramePlaneSamples, FramePlanes, KernelSelection,
-    OutputIndex, PixelFormat, Plane, PlaneRect, PlaneSize, ReconSample,
+    BitDepth, DecodedFrame, DecodedFrameInfo, FramePlaneSamples, FramePlanes, OutputIndex,
+    PixelFormat, Plane, PlaneRect, PlaneSize, ReconSample,
 };
 
 mod registered;
@@ -406,14 +405,8 @@ fn film_grain_matches_oracle_across_formats_depths_and_tables() {
         model.chroma_scaling_from_luma = case.is_multiple_of(3);
         model.clip_to_restricted_range = case.is_multiple_of(5);
         if case % 4 == 3 {
-            for (idx, pt) in model
-                .point_y
-                .iter_mut()
-                .chain(&mut model.point_cb)
-                .chain(&mut model.point_cr)
-                .enumerate()
-            {
-                pt.scaling = 256 + (rng.next() % 512) + (idx as u32 * 37);
+            for pt in &mut model.point_y {
+                pt.scaling = rng.next() % 256;
             }
         }
         let seed = rng.next() as u16;
@@ -464,7 +457,6 @@ fn film_grain_matches_oracle_across_formats_depths_and_tables() {
     let ptr = first.y().samples().as_ptr();
     let second = apply_film_grain_into_with(
         crate::test_backend(),
-        crate::KernelSelection::default(),
         &frame,
         &base,
         42,
@@ -478,20 +470,43 @@ fn film_grain_matches_oracle_across_formats_depths_and_tables() {
 }
 
 #[test]
+fn film_grain_rejects_scaling_above_eight_bits() {
+    let samples: Vec<u16> = (0..16 * 16 * 3).map(|idx| idx % 256).collect();
+    let frame = frame_at_depth::<u8>(16, 16, PixelFormat::Yuv444, BitDepth::Eight, &samples);
+    for (scaling, accepted) in [(255, true), (256, false), (u32::MAX, false)] {
+        for plane in 0..3 {
+            let mut model = film_grain_model();
+            model.chroma_scaling_from_luma = false;
+            let points = [&mut model.point_y, &mut model.point_cb, &mut model.point_cr];
+            points.into_iter().nth(plane).unwrap()[0].scaling = scaling;
+            let result = apply_film_grain(&frame, &model, 7);
+            if accepted {
+                assert_eq!(
+                    output_samples(&result.unwrap()),
+                    reference_output(&frame, &model, 7)
+                );
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(crate::ReconError::InvalidParameter { .. })
+                ));
+            }
+        }
+    }
+}
+
+#[test]
 fn film_grain_large_stripe_matches_oracle() {
     fn check<T: ReconSample>(
-        backend: splot_core::simd::SimdBackend,
-        selections: [KernelSelection; 2],
         frame: &DecodedFrame<T>,
         model: &FilmGrainModel,
         seed: u16,
         want: &[u16],
         ctx: &str,
     ) {
-        for kernels in selections {
+        for backend in crate::wide_kernels::test_support::host_backends() {
             let got = apply_film_grain_into_with(
                 backend,
-                kernels,
                 frame,
                 model,
                 seed,
@@ -501,21 +516,16 @@ fn film_grain_large_stripe_matches_oracle() {
             assert_eq!(output_samples(&got), want, "{ctx}");
         }
     }
-    let resolved = resolve_backend(SimdPolicy::Auto).unwrap();
-    let (backend, selections) = (
-        resolved.backend(),
-        [KernelSelection::default(), KernelSelection::of(resolved)],
-    );
     let (mut rng, base) = (TestRng(0x5a17_9c31_d4e2_6b0f), film_grain_model());
     let pt = FilmGrainScalingPoint::new;
     let cases = [
         (PixelFormat::Yuv420, 513, 65, false, 0u8, 0u8),
         (PixelFormat::Yuv420, 513, 65, true, 1, 1),
         (PixelFormat::Yuv444, 128, 65, false, 2, 2),
-        (PixelFormat::Yuv444, 129, 65, true, 3, 3),
+        (PixelFormat::Yuv444, 129, 65, true, 0, 3),
         (PixelFormat::Yuv420, 513, 65, false, 0, 3),
         (PixelFormat::Yuv444, 129, 65, false, 1, 3),
-        (PixelFormat::Yuv420, 513, 65, false, 3, 2),
+        (PixelFormat::Yuv420, 513, 65, false, 1, 2),
         (PixelFormat::Yuv420, 513, 65, true, 2, 3),
     ];
     for (idx, &(fmt, width, height, from_luma, table_kind, pattern)) in cases.iter().enumerate() {
@@ -526,8 +536,7 @@ fn film_grain_large_stripe_matches_oracle() {
         let pts = match table_kind {
             0 => vec![pt(0, 0), pt(128, 255), pt(255, 12)],
             1 => vec![pt(0, 40), pt(255, 55)],
-            2 => vec![pt(0, 96), pt(255, 96)],
-            _ => vec![pt(0, 260), pt(128, 520), pt(255, 340)],
+            _ => vec![pt(0, 96), pt(255, 96)],
         };
         let n = pts.len() as u8;
         (model.num_y_points, model.num_cb_points, model.num_cr_points) = (n, n, n);
@@ -552,8 +561,6 @@ fn film_grain_large_stripe_matches_oracle() {
             let wide = frame_at_depth::<u16>(width, height, fmt, depth, &samples);
             let want = reference_output(&wide, &model, seed);
             check(
-                backend,
-                selections,
                 &wide,
                 &model,
                 seed,
@@ -562,15 +569,7 @@ fn film_grain_large_stripe_matches_oracle() {
             );
             if depth == BitDepth::Eight {
                 let narrow = frame_at_depth::<u8>(width, height, fmt, depth, &samples);
-                check(
-                    backend,
-                    selections,
-                    &narrow,
-                    &model,
-                    seed,
-                    &want,
-                    &format!("large {idx} u8"),
-                );
+                check(&narrow, &model, seed, &want, &format!("large {idx} u8"));
             }
         }
     }

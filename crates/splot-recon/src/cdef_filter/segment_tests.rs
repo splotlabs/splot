@@ -105,7 +105,7 @@ fn gather_segment_u8_quad_and_rejections_match_oracle() {
     let v_plane: Vec<u16> = (0..240)
         .map(|idx| 300 + ((idx % 24) * (idx % 24)) as u16)
         .collect();
-    assert!(pair.gather_with(backend, &u_plane, &v_plane, 24, 24, (3, 3)));
+    assert!(pair.gather_with(backend, [&u_plane, &v_plane], 24, 24, (3, 3)));
     for blk in 0..CDEF_SEGMENT_BLOCKS {
         let span = |plane: &[u16]| {
             let [lo, hi] = window_bounds(
@@ -124,11 +124,11 @@ fn gather_segment_u8_quad_and_rejections_match_oracle() {
     ] {
         assert!(!luma.gather_with(backend, &samples[..len], lw, stride, orig));
         assert_eq!(luma.range(3), Some([0, u16::MAX]));
-        assert!(!pair.gather_with(backend, &samples, &samples[..len], 24, stride, orig));
+        assert!(!pair.gather_with(backend, [&samples, &samples[..len]], 24, stride, orig));
         assert_eq!(pair.range(3), Some(u16::MAX));
     }
     assert!(!luma.gather_with(backend, &samples, width, width - 1, (4, 3)));
-    assert!(!pair.gather_with(backend, &samples, &samples, 24, 23, (3, 3)));
+    assert!(!pair.gather_with(backend, [&samples, &samples], 24, 23, (3, 3)));
     assert!(luma.block(4).is_none() && pair.block(usize::MAX).is_none());
     let unit = CdefUnitFilters::new(&CdefStrengths {
         y_pri: 4,
@@ -240,7 +240,7 @@ fn gather_segment_u8_quad_and_rejections_match_oracle() {
                 let want = reference_segment([&ly, &lu, &lv], &st, blocks);
                 let (mut oy, mut ou, mut ov) = ([7u16; 320], [7u16; 80], [7u16; 80]);
                 assert!(luma.gather_with(backend, &ly, width, stride, (4, 3)));
-                assert!(pair.gather_with(backend, &lu, &lv, 22, 24, (3, 3)));
+                assert!(pair.gather_with(backend, [&lu, &lv], 22, 24, (3, 3)));
                 assert!(cdef_filter_segment_with(
                     backend,
                     &luma,
@@ -253,7 +253,7 @@ fn gather_segment_u8_quad_and_rejections_match_oracle() {
                 if shift == 0 {
                     let (mut oy8, mut ou8, mut ov8) = ([7u8; 320], [7u8; 80], [7u8; 80]);
                     assert!(luma.gather_bytes_with(backend, &l8, width, stride, (4, 3)));
-                    assert!(pair.gather_bytes_with(backend, &u8_s, &v8_s, 22, 24, (3, 3)));
+                    assert!(pair.gather_bytes_with(backend, [&u8_s, &v8_s], 22, 24, (3, 3)));
                     assert!(cdef_filter_segment_with(
                         backend,
                         &luma,
@@ -301,6 +301,75 @@ fn gather_segment_u8_quad_and_rejections_match_oracle() {
     }
 }
 
+fn filters<T: crate::ReconSample>(
+    segment: &CdefLumaSegment,
+    pair: &CdefPairSegment,
+    unit: &CdefUnitFilters,
+) -> bool {
+    let mut out = ([T::default(); 320], [T::default(); 80], [T::default(); 80]);
+    cdef_filter_segment_with(
+        crate::test_backend(),
+        segment,
+        unit,
+        [CdefSegmentBlock {
+            luma: true,
+            chroma: true,
+        }; CDEF_SEGMENT_BLOCKS],
+        [true; 3],
+        (
+            (&mut out.0, 40),
+            Some((pair, [(&mut out.1, 20), (&mut out.2, 20)])),
+        ),
+    )
+}
+
+#[test]
+fn segment_filter_requires_its_sample_size_and_holds_every_signalled_strength() {
+    let backend = crate::test_backend();
+    let unit = |(y_pri, y_sec), (uv_pri, uv_sec), damping| {
+        CdefUnitFilters::new(&CdefStrengths {
+            y_pri,
+            y_sec,
+            uv_pri,
+            uv_sec,
+            damping,
+            coeff_shift: 0,
+            uv_dir: CDEF_UV_DIR[1][1],
+        })
+    };
+    for damping in 3..=6 {
+        for luma in (0..16).flat_map(|pri| [0, 1, 2, 4].map(|sec| (pri, sec))) {
+            let unit = unit(luma, luma, damping);
+            assert!(unit.luma.iter().chain([&unit.chroma]).all(|p| p.wide8));
+        }
+    }
+
+    let words = noise(48 * 14, 0x2468_ace1, |val| (val >> 24) as u16);
+    let bytes: Vec<u8> = words.iter().map(|&val| val as u8).collect();
+    for size in 0..3 {
+        let (mut luma, mut pair) = (CdefLumaSegment::default(), CdefPairSegment::default());
+        assert!(match size {
+            1 =>
+                luma.gather_bytes_with(backend, &bytes, 44, 48, (4, 3))
+                    && pair.gather_bytes_with(backend, [&bytes, &bytes], 22, 24, (3, 3)),
+            2 =>
+                luma.gather_with(backend, &words, 44, 48, (4, 3))
+                    && pair.gather_with(backend, [&words, &words], 22, 24, (3, 3)),
+            _ =>
+                !luma.gather_with(backend, &[], 44, 48, (4, 3))
+                    && !pair.gather_with(backend, [&[], &[]], 22, 24, (3, 3)),
+        });
+        for (y_sec, uv_sec, held) in [(2, 0, true), (0, 1, true), (20, 0, false), (0, 20, false)] {
+            let unit = unit((0, y_sec), (0, uv_sec), 4);
+            let (unread_luma, unread_pair) = Default::default();
+            let luma = if y_sec == 0 { &unread_luma } else { &luma };
+            let pair = if uv_sec == 0 { &unread_pair } else { &pair };
+            assert_eq!(filters::<u8>(luma, pair, &unit), size == 1 && held);
+            assert_eq!(filters::<u16>(luma, pair, &unit), size == 2);
+        }
+    }
+}
+
 #[test]
 #[ignore = "isolated kernel timing"]
 fn kernel_timing_cdef_pair() {
@@ -312,7 +381,7 @@ fn time_cdef_pair<T: crate::ReconSample>(depth: u8) {
     use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
     const STRIDE: usize = 7;
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let (backend, shift) = (resolved.backend(), u32::from(depth - 8));
+    let (backend, shift) = (resolved.without_avx512(), u32::from(depth - 8));
     let isa = backend.kind().as_str();
     let [u_p, v_p] = [31, 71].map(|seed| noise(64, seed, |val| (val >> (32 - depth)) as u16));
     let pad: [u16; CDEF_PADDED_AREA] = core::array::from_fn(|idx| {
@@ -392,7 +461,6 @@ macro_rules! time_segment_routes {
 fn kernel_timing_cdef_segment() {
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
     time_cdef_segment::<u8, true>(policy, resolved, 8, 255);
-    time_cdef_segment::<u8, false>(policy, resolved, 8, 255);
     for spread in [127, 255, 1023] {
         time_cdef_segment::<u16, false>(policy, resolved, 10, spread);
     }
@@ -400,12 +468,12 @@ fn kernel_timing_cdef_segment() {
 
 fn time_cdef_segment<T: crate::ReconSample, const PACKED: bool>(
     policy: splot_core::simd::SimdPolicy,
-    resolved: splot_core::simd::ResolvedBackend,
+    resolved: splot_core::simd::SimdBackend,
     depth: u8,
     spread: u16,
 ) {
     use crate::kernel_timing::{Fixture, fingerprint};
-    let backend = resolved.backend();
+    let backend = resolved.without_avx512();
     let base = ((1u16 << depth) - 1 - spread) / 2;
     let words = [0x1234, 0x5678, 0x9abc].map(|seed| {
         noise(48 * 14, seed, |val| {
@@ -419,19 +487,19 @@ fn time_cdef_segment<T: crate::ReconSample, const PACKED: bool>(
             .collect::<Vec<_>>()
     });
     let (mut segment, mut pair) = (CdefLumaSegment::default(), CdefPairSegment::default());
+    let word = |plane| T::u16_slice(plane).unwrap();
     if PACKED {
         assert!(segment.gather_bytes_with(backend, T::u8_slice(&yp).unwrap(), 44, 48, (4, 3)));
         assert!(pair.gather_bytes_with(
             backend,
-            T::u8_slice(&up).unwrap(),
-            T::u8_slice(&vp).unwrap(),
+            [T::u8_slice(&up).unwrap(), T::u8_slice(&vp).unwrap()],
             22,
             24,
             (3, 3)
         ));
     } else {
-        assert!(segment.gather_with(backend, &yp, 44, 48, (4, 3)));
-        assert!(pair.gather_with(backend, &up, &vp, 22, 24, (3, 3)));
+        assert!(segment.gather_with(backend, word(&yp), 44, 48, (4, 3)));
+        assert!(pair.gather_with(backend, [word(&up), word(&vp)], 22, 24, (3, 3)));
     }
     let st = CdefStrengths {
         y_pri: 6,
@@ -443,7 +511,6 @@ fn time_cdef_segment<T: crate::ReconSample, const PACKED: bool>(
         uv_dir: CDEF_UV_DIR[1][1],
     };
     let unit = CdefUnitFilters::new(&st);
-    assert!(!PACKED || unit.luma_bytes_suffice() && unit.chroma_bytes_suffice());
     let packing = if PACKED { "packed" } else { "padded" };
     let hash = fingerprint(words.iter().flatten().flat_map(|&val| val.to_le_bytes()));
     time_cdef_gather::<T, PACKED>(policy, resolved, [&yp, &up, &vp], depth, spread, hash);
@@ -514,7 +581,7 @@ fn time_cdef_segment<T: crate::ReconSample, const PACKED: bool>(
                     },
                     &mut out,
                     |(yo, uo, vo)| {
-                        segment_with::<_, _, _, PACKED>(
+                        segment_with(
                             $simd,
                             $quads,
                             &segment,
@@ -543,14 +610,17 @@ fn time_cdef_segment<T: crate::ReconSample, const PACKED: bool>(
 
 fn time_cdef_gather<T: crate::ReconSample, const PACKED: bool>(
     policy: splot_core::simd::SimdPolicy,
-    resolved: splot_core::simd::ResolvedBackend,
+    resolved: splot_core::simd::SimdBackend,
     [yp, up, vp]: [&[T]; 3],
     depth: u8,
     spread: u16,
     hash: u64,
 ) {
     use crate::kernel_timing::Fixture;
-    let (backend, packing) = (resolved.backend(), if PACKED { "packed" } else { "padded" });
+    let (backend, packing) = (
+        resolved.without_avx512(),
+        if PACKED { "packed" } else { "padded" },
+    );
     let ey: [u16; LUMA_SEGMENT_AREA] = core::array::from_fn(|idx| {
         if idx < 36 * 12 {
             yp[(idx / 36 + 1) * 48 + 2 + idx % 36].to_u16()
@@ -620,7 +690,7 @@ fn time_cdef_gather<T: crate::ReconSample, const PACKED: bool>(
                 if PACKED {
                     gather_luma_bytes_with($simd, $bounds, T::u8_slice(yp).unwrap(), 44, 48, &mut out.bytes, (4, 3))
                 } else {
-                    gather_luma_with($simd, $bounds, yp, 44, 48, (&mut out.pad, &mut out.bytes), (4, 3))
+                    gather_luma_with($simd, $bounds, T::u16_slice(yp).unwrap(), 44, 48, &mut out.pad, (4, 3))
                 }
             }, |out, bounds| {
                 assert_eq!(bounds, Some(by));
@@ -633,11 +703,14 @@ fn time_cdef_gather<T: crate::ReconSample, const PACKED: bool>(
                     }
                 } else {
                     assert_eq!(out.pad, ey);
-                    assert!(depth != 8 || out.bytes[..432].iter().zip(ey).all(|(&got, want)| got ^ 0x80 == want as u8));
                 }
             });
             measure!("pair", &mut CdefPairSegment::default(), |out| {
-                gather_pair_with::<_, _, T, PACKED>($simd, $bounds, up, vp, 22, 24, (&mut out.pad, &mut out.bytes), (3, 3))
+                if PACKED {
+                    gather_pair_bytes_with($simd, $bounds, [up, vp].map(|plane| T::u8_slice(plane).unwrap()), 22, 24, &mut out.bytes, (3, 3))
+                } else {
+                    gather_pair_with($simd, $bounds, [up, vp].map(|plane| T::u16_slice(plane).unwrap()), 22, 24, &mut out.pad, (3, 3))
+                }
             }, |out, bounds| {
                 assert_eq!(bounds, Some(buv));
                 if PACKED {
@@ -646,7 +719,6 @@ fn time_cdef_gather<T: crate::ReconSample, const PACKED: bool>(
                     }
                 } else {
                     assert_eq!(out.pad, euv);
-                    assert!(depth != 8 || out.bytes[..320].iter().zip(euv).all(|(&got, want)| got ^ 0x80 == want as u8));
                 }
             });
         }};

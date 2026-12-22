@@ -13,7 +13,7 @@ mc_structs! {
 mc_fns! {
     #[inline(never)]
     pub(super) fn predict_fullpel_runs[T: ReconSample](
-        backend: SimdBackend, kernels: splot_recon::KernelSelection, prediction: &CompoundSubpelPlane<'_, T>, cells: &[MotionCell],
+        backend: SimdBackend, prediction: &CompoundSubpelPlane<'_, T>, cells: &[MotionCell],
         refine: (&[[MotionVector; 2]], usize, usize), row_index: usize,
         [row, subblock_w, height]: [usize; 3], (sub_x, sub_y): (u32, u32),
         (bit_depth, interp, subblock_area): (splot_recon::BitDepth, InterpolationFilter, Option<(usize, usize)>),
@@ -42,8 +42,8 @@ mc_fns! {
             {
                 let run_cells = ((1 << run) - 1) << start;
                 let run_plane = |[first, second]: [&PlaneSlice<'_, T>; 2], out: &mut [T], stride: usize| {
-                    splot_recon::subpel_predict_block_compound_average_fast_validated_strided_into_with_kernels(
-                        backend, kernels, first, &params[0], second, &params[1], cwp_weight, out, stride,
+                    splot_recon::subpel_predict_block_compound_average_fast_validated_strided_into_with(
+                        backend, first, &params[0], second, &params[1], cwp_weight, out, stride,
                     )
                 };
                 if run_plane(prediction.views, &mut output[col..], output_stride)? { merged[0] |= run_cells; }

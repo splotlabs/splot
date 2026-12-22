@@ -159,13 +159,16 @@ fn pairs(
     out
 }
 
-/// A rotation-zoom `[a, c, tx, ty]`: `u = a x + c y + tx`, `v = -c x + a y + ty`.
-type Model = [f64; 4];
+/// An affine `[m2, m3, m4, m5, tx, ty]`: `u = m2 x + m3 y + tx`,
+/// `v = m4 x + m5 y + ty`.
+pub(super) type Model = [f64; 6];
+
+/// `Default_Warp_Params`.
+pub(super) const IDENTITY: [i32; 6] = [0, 0, 1 << 16, 0, 0, 1 << 16];
 
 /// The `gm_params` that RANSAC over `pairs` of a `(width, height)` frame
 /// finds, if any; `seed` makes the sampling deterministic.
 fn fit(pairs: Vec<Pair>, (width, height): (f64, f64), seed: u64) -> Option<[i32; 6]> {
-    let total = pairs.len();
     let mut next = sampler(seed);
     let inliers = select_inliers(
         pairs,
@@ -174,67 +177,61 @@ fn fit(pairs: Vec<Pair>, (width, height): (f64, f64), seed: u64) -> Option<[i32;
             let (i, j) = (next(pairs.len()), next(pairs.len()));
             let [x, y, u, v] = pairs[i];
             [
-                Some([1.0, 0.0, u - x, v - y]),
+                Some([1.0, 0.0, 0.0, 1.0, u - x, v - y]),
                 two_point(pairs[i], pairs[j]),
             ]
         },
-        fits,
+        INLIER_SAMPLES,
     )?;
-    if inliers.len() * 100 < total * MIN_INLIER_PERCENT {
-        return None;
-    }
     let model = least_squares(&inliers)?;
-    let [a, c, ..] = model;
-    let corner = ((a - 1.0).abs() * width + c.abs() * height)
-        .max((a - 1.0).abs() * height + c.abs() * width)
-        / 2.0;
-    if corner < MIN_CORNER_SAMPLES {
+    if linear_motion(model, width, height) < MIN_CORNER_SAMPLES {
         return None;
     }
-    quantize(model)
+    quantize(model).filter(|params| *params != IDENTITY)
 }
 
-/// Keeps the pairs accepted by the first highest-scoring hypothesis.
-pub(super) fn select_inliers<M: PartialEq>(
+pub(super) fn linear_motion([a, b, c, d, ..]: Model, w: f64, h: f64) -> f64 {
+    ((a - 1.0).abs() * w + b.abs() * h).max(c.abs() * w + (d - 1.0).abs() * h) / 2.0
+}
+
+/// Keeps the first highest-scoring hypothesis if it covers the required share.
+/// Counting misses in small groups bounds the extra work after a loss becomes certain.
+pub(super) fn select_inliers(
     mut pairs: Vec<Pair>,
     iterations: usize,
-    mut sample: impl FnMut(&[Pair]) -> [Option<M>; 2],
-    fits: impl Fn(&M, &Pair) -> bool,
+    mut sample: impl FnMut(&[Pair]) -> [Option<Model>; 2],
+    radius: f64,
 ) -> Option<Vec<Pair>> {
     if pairs.len() < MIN_PAIRS {
         return None;
     }
+    let fits = |&[a, b, c, d, tx, ty]: &Model, &[x, y, u, v]: &Pair| {
+        let eu = a * x + b * y + tx - u;
+        let ev = c * x + d * y + ty - v;
+        eu * eu + ev * ev <= radius * radius
+    };
     let mut best = None;
-    let mut most = 0;
-    for _ in 0..iterations {
-        for model in sample(&pairs).into_iter().flatten() {
-            if best.as_ref() == Some(&model) {
-                continue;
+    let required = (pairs.len() * MIN_INLIER_PERCENT).div_ceil(100);
+    let mut fewest_misses = pairs.len() - required + 1;
+    let (groups, tail) = pairs.as_chunks::<8>();
+    'hypothesis: for model in (0..iterations).flat_map(|_| sample(&pairs)).flatten() {
+        if best.as_ref() == Some(&model) {
+            continue;
+        }
+        let mut misses = 0;
+        for chunk in groups {
+            misses += chunk.iter().filter(|pair| !fits(&model, pair)).count();
+            if misses >= fewest_misses {
+                continue 'hypothesis;
             }
-            let max_misses = pairs.len() - most - 1;
-            let mut misses = 0;
-            let mut count = 0;
-            for pair in &pairs {
-                if fits(&model, pair) {
-                    count += 1;
-                } else {
-                    misses += 1;
-                    if misses > max_misses {
-                        count = 0;
-                        break;
-                    }
-                }
-            }
-            if count == 0 {
-                continue;
-            }
-            if count == pairs.len() {
-                return Some(pairs);
-            }
-            if count > most {
-                most = count;
-                best = Some(model);
-            }
+        }
+        misses += tail.iter().filter(|pair| !fits(&model, pair)).count();
+        if misses == 0 {
+            return Some(pairs);
+        }
+        if misses < fewest_misses {
+            fewest_misses = misses;
+            best = Some(model);
         }
     }
     let model = best?;
@@ -263,19 +260,20 @@ fn two_point([x1, y1, u1, v1]: Pair, [x2, y2, u2, v2]: Pair) -> Option<Model> {
     }
     let a = (du * dx + dv * dy) / norm;
     let c = (du * dy - dv * dx) / norm;
-    Some([a, c, u1 - a * x1 - c * y1, v1 + c * x1 - a * y1])
+    Some([a, c, -c, a, u1 - a * x1 - c * y1, v1 + c * x1 - a * y1])
 }
 
-fn fits([a, c, tx, ty]: &Model, &[x, y, u, v]: &Pair) -> bool {
-    let (eu, ev) = (a * x + c * y + tx - u, -c * x + a * y + ty - v);
-    eu * eu + ev * ev <= INLIER_SAMPLES * INLIER_SAMPLES
+#[inline]
+pub(super) fn centroid(pairs: &[Pair]) -> Pair {
+    pairs
+        .iter()
+        .fold([-0.0; 4], |sum, p| std::array::from_fn(|i| sum[i] + p[i]))
+        .map(|s| s / pairs.len() as f64)
 }
 
 /// The least-squares rotation-zoom of `pairs`.
 fn least_squares(pairs: &[Pair]) -> Option<Model> {
-    let n = pairs.len() as f64;
-    let mean = |k: usize| pairs.iter().map(|pair| pair[k]).sum::<f64>() / n;
-    let (mx, my, mu, mv) = (mean(0), mean(1), mean(2), mean(3));
+    let [mx, my, mu, mv] = centroid(pairs);
     let (mut num_a, mut num_c, mut den) = (0.0, 0.0, 0.0);
     for &[x, y, u, v] in pairs {
         let (x, y, u, v) = (x - mx, y - my, u - mu, v - mv);
@@ -287,24 +285,23 @@ fn least_squares(pairs: &[Pair]) -> Option<Model> {
         return None;
     }
     let (a, c) = (num_a / den, num_c / den);
-    Some([a, c, mu - a * mx - c * my, mv + c * mx - a * my])
+    Some([a, c, -c, a, mu - a * mx - c * my, mv + c * mx - a * my])
 }
 
-/// `model` on the coded `ROTZOOM` lattice; `None` for the identity or a
-/// model past the coded ranges.
-fn quantize([a, c, tx, ty]: Model) -> Option<[i32; 6]> {
+/// A fitted model on the coded lattice, if its terms fit the coded ranges.
+pub(super) fn quantize([m2, m3, m4, m5, tx, ty]: Model) -> Option<[i32; 6]> {
     let steps = |value: f64, step: i32, max: i32| {
         let steps = (value * PREC / f64::from(step)).round();
         (steps.abs() <= f64::from(max)).then_some(steps as i32 * step)
     };
-    let scale = (1 << 16) + steps(a - 1.0, ALPHA_STEP, ALPHA_MAX)?;
-    let turn = steps(c, ALPHA_STEP, ALPHA_MAX)?;
-    let (p0, p1) = (
+    Some([
         steps(tx, TRANS_STEP, TRANS_MAX)?,
         steps(ty, TRANS_STEP, TRANS_MAX)?,
-    );
-    let params = [p0, p1, scale, turn, -turn, scale];
-    (params != [0, 0, 1 << 16, 0, 0, 1 << 16]).then_some(params)
+        (1 << 16) + steps(m2 - 1.0, ALPHA_STEP, ALPHA_MAX)?,
+        steps(m3, ALPHA_STEP, ALPHA_MAX)?,
+        steps(m4, ALPHA_STEP, ALPHA_MAX)?,
+        (1 << 16) + steps(m5 - 1.0, ALPHA_STEP, ALPHA_MAX)?,
+    ])
 }
 
 #[cfg(test)]
@@ -313,21 +310,19 @@ mod tests {
 
     #[test]
     fn equally_supported_models_keep_the_first_inlier_set_in_input_order() {
-        let pairs: Vec<Pair> = (0..32)
-            .map(|i| {
-                let x = f64::from((i * 13 % 32) * 16);
-                let shift = if i % 2 == 0 { 4.0 } else { -4.0 };
-                [x, 0.0, x + shift, 0.0]
-            })
-            .collect();
-        let expected: Vec<_> = pairs.iter().copied().filter(|p| p[2] > p[0]).collect();
-        let selected = select_inliers(
-            pairs,
-            1,
-            |_| [Some([1.0, 0.0, 4.0, 0.0]), Some([1.0, 0.0, -4.0, 0.0])],
-            fits,
-        );
-        assert_eq!(selected, Some(expected));
+        let models = [4.0, -4.0].map(|shift| Some([1.0, 0.0, 0.0, 1.0, shift, 0.0]));
+        for n in 16..=32 {
+            let pairs: Vec<Pair> = (0..n)
+                .map(|i| {
+                    let x = f64::from((i * 13 % 32) * 16);
+                    let shift = if i % 2 == 0 { 4.0 } else { -4.0 };
+                    [x, 0.0, x + shift, INLIER_SAMPLES]
+                })
+                .collect();
+            let expected = pairs.iter().copied().step_by(2).collect::<Vec<_>>();
+            let selected = select_inliers(pairs, 1, |_| models, INLIER_SAMPLES);
+            assert_eq!(selected, Some(expected));
+        }
     }
 
     /// Pairs moved by a known zoom, rotation and shift, with a third of them

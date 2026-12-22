@@ -16,7 +16,7 @@ fn test_ref_state(slots: &[(usize, u32, u32, u32, u32)]) -> ReferenceHeaderState
 }
 fn inter_seq() -> SequenceHeader {
     let mut seq = SequenceHeader::minimal_intra(4096, 2304).unwrap();
-    let ic = seq.inter.as_mut().unwrap();
+    let ic = &mut seq.inter;
     (
         ic.num_ref_frames,
         ic.explicit_ref_frame_map,
@@ -26,7 +26,7 @@ fn inter_seq() -> SequenceHeader {
 }
 fn implicit_seq() -> SequenceHeader {
     let mut seq = inter_seq();
-    seq.inter.as_mut().unwrap().explicit_ref_frame_map = false;
+    seq.inter.explicit_ref_frame_map = false;
     seq
 }
 fn inter_ctx() -> InterFrameContext {
@@ -60,7 +60,7 @@ fn frame_max_drl_bits_round_trips_the_reference_quniform_code_for_all_defaults()
     for seq_m1 in 0u32..=4 {
         for frame_m1 in 0u32..=4 {
             let mut seq = inter_seq();
-            let ic = seq.inter.as_mut().unwrap();
+            let ic = &mut seq.inter;
             (ic.allow_frame_max_drl_bits, ic.seq_max_drl_bits_minus_1) = (true, seq_m1);
             let mut exp_bits = 0u64;
             let (c, n) = run_inter(&seq, &inter_ctx(), None, false, |b| {
@@ -101,7 +101,7 @@ fn inter_mv_precision_paths_preserve_following_bit_alignment() {
     ] {
         let mut seq = inter_seq();
         if force_imv {
-            let scc = seq.screen_content.as_mut().unwrap();
+            let scc = &mut seq.screen_content;
             (scc.seq_force_screen_content_tools, scc.seq_force_integer_mv) = (1, 1);
         }
         let mut exp_bits = 0u64;
@@ -204,7 +204,7 @@ fn reached_shared_tail_consumes_disable_cdf_update() {
 #[test]
 fn inter_control_short_refresh_opfl_and_ref_idx_bounds_cases() {
     let mut seq = inter_seq();
-    seq.inter.as_mut().unwrap().enable_short_refresh_frame_flags = true;
+    seq.inter.enable_short_refresh_frame_flags = true;
     let ctx = InterFrameContext {
         obu_type: ObuType::BridgeFrame,
         is_bridge: true,
@@ -231,7 +231,7 @@ fn inter_control_short_refresh_opfl_and_ref_idx_bounds_cases() {
     );
     for (sw, exp) in [(1u8, REFINE_SWITCHABLE), (0, REFINE_NONE)] {
         let mut seq = inter_seq();
-        seq.inter.as_mut().unwrap().enable_opfl_refine = REFINE_AUTO;
+        seq.inter.enable_opfl_refine = REFINE_AUTO;
         let (c, _) = run_inter(&seq, &inter_ctx(), None, false, |b| {
             tbits! { b; raw("00"), f(0, 8), bit(1), f(1, 3), f(0, 3), bit(0), bit(sw) }
             if sw == 0 {
@@ -260,7 +260,7 @@ fn inter_control_short_refresh_opfl_and_ref_idx_bounds_cases() {
     }
     for (idx, exp_inv) in [(7u32, true), (5, false)] {
         let mut seq = inter_seq();
-        seq.inter.as_mut().unwrap().num_ref_frames = 6;
+        seq.inter.num_ref_frames = 6;
         let (c, _) = run_inter(
             &seq,
             &inter_ctx(),
@@ -496,7 +496,7 @@ fn inter_implicit_map_filtering_and_dependency_cases() {
 #[test]
 fn inter_ref_idx_out_of_buffer_range_is_flagged() {
     let mut seq = inter_seq();
-    seq.inter.as_mut().unwrap().num_ref_frames = 20;
+    seq.inter.num_ref_frames = 20;
     let (c, _) = run_inter(
         &seq,
         &inter_ctx(),
@@ -561,7 +561,7 @@ fn frame_size_with_refs_copies_valid_ref_dims() {
 #[test]
 fn bru_triple_reads_and_inactive_returns() {
     let mut seq = inter_seq();
-    seq.inter.as_mut().unwrap().enable_bru = true;
+    seq.inter.enable_bru = true;
     let (c, _) = run_inter(
         &seq,
         &inter_ctx(),
@@ -590,7 +590,7 @@ fn bru_triple_reads_and_inactive_returns() {
 fn tip_control_and_ref_count_cases() {
     for tip_out in [false, true] {
         let mut seq = inter_seq();
-        let ic = seq.inter.as_mut().unwrap();
+        let ic = &mut seq.inter;
         (ic.enable_tip, ic.enable_tip_output) = (true, tip_out);
         let ctx = InterFrameContext {
             obu_type: if tip_out {
@@ -638,7 +638,7 @@ fn tip_control_and_ref_count_cases() {
         ..inter_ctx()
     };
     let mut seq = inter_seq();
-    let ic = seq.inter.as_mut().unwrap();
+    let ic = &mut seq.inter;
     (
         ic.enable_tip,
         ic.enable_tip_output,
@@ -673,7 +673,7 @@ fn tip_control_and_ref_count_cases() {
         )
     );
     let mut seq = inter_seq();
-    let ic = seq.inter.as_mut().unwrap();
+    let ic = &mut seq.inter;
     (ic.enable_tip, ic.enable_tip_output) = (true, true);
     let rs = test_ref_state(&[(0, 4096, 2304, 1, 0), (1, 4096, 2304, 2, 0)]);
     let (c, n) = run_inter(
@@ -713,7 +713,7 @@ fn tip_control_and_ref_count_cases() {
         ),
         Err(crate::error::Error::UnexpectedEof { .. })
     ));
-    seq.inter.as_mut().unwrap().enable_tip_output = false;
+    seq.inter.enable_tip_output = false;
     let (c, n) = run_inter(
         &seq,
         &tip_ctx,
@@ -732,7 +732,7 @@ fn tip_control_and_ref_count_cases() {
     );
     for eq_w in [false, true] {
         let mut seq = inter_seq();
-        let ic = seq.inter.as_mut().unwrap();
+        let ic = &mut seq.inter;
         (
             ic.enable_tip,
             ic.enable_tip_hole_fill,

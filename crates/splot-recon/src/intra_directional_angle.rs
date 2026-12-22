@@ -9,7 +9,6 @@ use crate::error::{bad_depth, ovf, param_err};
 use crate::intra_dc_math::{
     validate_intra_edge_samples, validate_output_shape, validate_sample_type,
 };
-use crate::wide_kernels::KernelSelection;
 use crate::{BitDepth, IntraRectBlockSize, ReconSample, Result};
 
 pub use crate::intra_edge_filter::filter_intra_edge_corner;
@@ -215,18 +214,14 @@ impl<'a, T: ReconSample> IntraMiddleDirectionalAngleEdges<'a, T> {
 }
 
 /// Caller-provided prepared edge samples for the luma IDIF middle AV2 §7.13.2.8 prediction (`enableIdif == 1`).
-pub type IntraMiddleDirectionalAngleIdifEdges<'a, T> =
-    IntraMiddleDirectionalAngleIdifMrlEdges<'a, T>;
-
-/// Caller-provided prepared edge samples for luma IDIF middle prediction with AV2 §5.20.5.5 `MrlIndex > 0`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct IntraMiddleDirectionalAngleIdifMrlEdges<'a, T: ReconSample> {
+pub struct IntraMiddleDirectionalAngleIdifEdges<'a, T: ReconSample> {
     left_idif: Option<&'a [T]>,
     above_idif: Option<&'a [T]>,
 }
 
-impl<'a, T: ReconSample> IntraMiddleDirectionalAngleIdifMrlEdges<'a, T> {
-    /// Creates an MRL middle-edge set from optional left and above edges.
+impl<'a, T: ReconSample> IntraMiddleDirectionalAngleIdifEdges<'a, T> {
+    /// Creates a middle-edge set from optional left and above edges.
     pub const fn new(left_idif: Option<&'a [T]>, above_idif: Option<&'a [T]>) -> Self {
         Self {
             left_idif,
@@ -234,7 +229,7 @@ impl<'a, T: ReconSample> IntraMiddleDirectionalAngleIdifMrlEdges<'a, T> {
         }
     }
 
-    /// Creates an MRL edge set with both left and above edges available.
+    /// Creates an edge set with both left and above edges available.
     pub const fn both(left_idif: &'a [T], above_idif: &'a [T]) -> Self {
         Self::new(Some(left_idif), Some(above_idif))
     }
@@ -265,7 +260,7 @@ impl<'a, T: ReconSample> IntraDirectionalAngleIdifEdges<'a, T> {
     }
 }
 
-/// Writes a supported one-sided AV2 §7.13.2.8 directional prediction into caller storage using caller-selected `backend`.
+/// Writes a supported one-sided AV2 §7.13.2.8 directional prediction using `backend`.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_directional_angle_rect_into_with<T: ReconSample>(
     backend: SimdBackend,
@@ -276,34 +271,9 @@ pub fn predict_intra_directional_angle_rect_into_with<T: ReconSample>(
     output: &mut [T],
     stride_samples: usize,
 ) -> Result<()> {
-    predict_intra_directional_angle_rect_into_with_kernels(
-        backend,
-        KernelSelection::default(),
-        bit_depth,
-        size,
-        angle,
-        edges,
-        output,
-        stride_samples,
-    )
-}
-
-/// Writes a supported one-sided AV2 §7.13.2.8 directional prediction using `backend` and `kernels`.
-#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn predict_intra_directional_angle_rect_into_with_kernels<T: ReconSample>(
-    backend: SimdBackend,
-    kernels: KernelSelection,
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    angle: IntraDirectionalAngle,
-    edges: IntraDirectionalAngleEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
     let edge = validate_inputs(bit_depth, size, angle, edges, output.len(), stride_samples)?;
     write_prediction(
         backend,
-        kernels,
         bit_depth,
         size,
         angle,
@@ -313,34 +283,10 @@ pub fn predict_intra_directional_angle_rect_into_with_kernels<T: ReconSample>(
     )
 }
 
-/// Writes a supported middle AV2 §7.13.2.8 directional prediction into caller storage using caller-selected `backend`.
+/// Writes a supported middle AV2 §7.13.2.8 directional prediction using `backend`.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_middle_directional_angle_rect_into_with<T: ReconSample>(
     backend: SimdBackend,
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    angle: IntraMiddleDirectionalAngle,
-    edges: IntraMiddleDirectionalAngleEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    predict_intra_middle_directional_angle_rect_into_with_kernels(
-        backend,
-        KernelSelection::default(),
-        bit_depth,
-        size,
-        angle,
-        edges,
-        output,
-        stride_samples,
-    )
-}
-
-/// Writes a supported middle AV2 §7.13.2.8 directional prediction using `backend` and `kernels`.
-#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn predict_intra_middle_directional_angle_rect_into_with_kernels<T: ReconSample>(
-    backend: SimdBackend,
-    kernels: KernelSelection,
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     angle: IntraMiddleDirectionalAngle,
@@ -352,7 +298,6 @@ pub fn predict_intra_middle_directional_angle_rect_into_with_kernels<T: ReconSam
         validate_middle_inputs(bit_depth, size, edges, output.len(), stride_samples)?;
     dispatch_middle(
         backend,
-        kernels,
         bit_depth,
         size,
         angle,
@@ -364,7 +309,7 @@ pub fn predict_intra_middle_directional_angle_rect_into_with_kernels<T: ReconSam
     )
 }
 
-/// Writes a supported luma IDIF middle AV2 §7.13.2.8 directional prediction (`enableIdif == 1`) into caller storage using caller-selected `backend`.
+/// Writes a luma IDIF middle directional prediction with `MrlIndex` using `backend`.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_middle_directional_angle_rect_idif_into_with<T: ReconSample>(
     backend: SimdBackend,
@@ -372,81 +317,6 @@ pub fn predict_intra_middle_directional_angle_rect_idif_into_with<T: ReconSample
     size: IntraRectBlockSize,
     angle: IntraMiddleDirectionalAngle,
     edges: IntraMiddleDirectionalAngleIdifEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    predict_intra_middle_directional_angle_rect_idif_mrl_into_with_kernels(
-        backend,
-        KernelSelection::default(),
-        bit_depth,
-        size,
-        angle,
-        edges,
-        0,
-        output,
-        stride_samples,
-    )
-}
-
-/// Writes a luma IDIF middle directional prediction using `backend` and `kernels`.
-#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn predict_intra_middle_directional_angle_rect_idif_into_with_kernels<T: ReconSample>(
-    backend: SimdBackend,
-    kernels: KernelSelection,
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    angle: IntraMiddleDirectionalAngle,
-    edges: IntraMiddleDirectionalAngleIdifEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    predict_intra_middle_directional_angle_rect_idif_mrl_into_with_kernels(
-        backend,
-        kernels,
-        bit_depth,
-        size,
-        angle,
-        edges,
-        0,
-        output,
-        stride_samples,
-    )
-}
-
-/// Writes a luma IDIF middle directional prediction with AV2 §5.20.5.5 `MrlIndex` using caller-selected `backend`.
-#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn predict_intra_middle_directional_angle_rect_idif_mrl_into_with<T: ReconSample>(
-    backend: SimdBackend,
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    angle: IntraMiddleDirectionalAngle,
-    edges: IntraMiddleDirectionalAngleIdifMrlEdges<'_, T>,
-    mrl_index: usize,
-    output: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    predict_intra_middle_directional_angle_rect_idif_mrl_into_with_kernels(
-        backend,
-        KernelSelection::default(),
-        bit_depth,
-        size,
-        angle,
-        edges,
-        mrl_index,
-        output,
-        stride_samples,
-    )
-}
-
-/// Writes a luma IDIF middle directional prediction with `MrlIndex` using `backend` and `kernels`.
-#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn predict_intra_middle_directional_angle_rect_idif_mrl_into_with_kernels<T: ReconSample>(
-    backend: SimdBackend,
-    kernels: KernelSelection,
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    angle: IntraMiddleDirectionalAngle,
-    edges: IntraMiddleDirectionalAngleIdifMrlEdges<'_, T>,
     mrl_index: usize,
     output: &mut [T],
     stride_samples: usize,
@@ -461,7 +331,6 @@ pub fn predict_intra_middle_directional_angle_rect_idif_mrl_into_with_kernels<T:
     )?;
     dispatch_middle(
         backend,
-        kernels,
         bit_depth,
         size,
         angle,
@@ -473,85 +342,10 @@ pub fn predict_intra_middle_directional_angle_rect_idif_mrl_into_with_kernels<T:
     )
 }
 
-/// Writes a supported luma IDIF one-sided AV2 §7.13.2.8 directional prediction into caller storage using caller-selected `backend`.
+/// Writes a supported luma IDIF one-sided directional prediction at `mrl_index` using `backend`.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_directional_angle_rect_one_sided_idif_into_with<T: ReconSample>(
     backend: SimdBackend,
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    angle: IntraDirectionalAngle,
-    edges: IntraDirectionalAngleIdifEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    predict_intra_directional_angle_rect_one_sided_idif_mrl_into_with_kernels(
-        backend,
-        KernelSelection::default(),
-        bit_depth,
-        size,
-        angle,
-        edges,
-        0,
-        output,
-        stride_samples,
-    )
-}
-
-/// Writes a supported luma IDIF one-sided directional prediction using `backend` and `kernels`.
-#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn predict_intra_directional_angle_rect_one_sided_idif_into_with_kernels<T: ReconSample>(
-    backend: SimdBackend,
-    kernels: KernelSelection,
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    angle: IntraDirectionalAngle,
-    edges: IntraDirectionalAngleIdifEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    predict_intra_directional_angle_rect_one_sided_idif_mrl_into_with_kernels(
-        backend,
-        kernels,
-        bit_depth,
-        size,
-        angle,
-        edges,
-        0,
-        output,
-        stride_samples,
-    )
-}
-
-/// Writes a supported luma IDIF one-sided directional prediction at a §5.20.5.5 `mrl_index` using caller-selected `backend`.
-#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn predict_intra_directional_angle_rect_one_sided_idif_mrl_into_with<T: ReconSample>(
-    backend: SimdBackend,
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    angle: IntraDirectionalAngle,
-    edges: IntraDirectionalAngleIdifEdges<'_, T>,
-    mrl_index: usize,
-    output: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    predict_intra_directional_angle_rect_one_sided_idif_mrl_into_with_kernels(
-        backend,
-        KernelSelection::default(),
-        bit_depth,
-        size,
-        angle,
-        edges,
-        mrl_index,
-        output,
-        stride_samples,
-    )
-}
-
-/// Writes a supported luma IDIF one-sided directional prediction at `mrl_index` using `backend` and `kernels`.
-#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn predict_intra_directional_angle_rect_one_sided_idif_mrl_into_with_kernels<T: ReconSample>(
-    backend: SimdBackend,
-    kernels: KernelSelection,
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     angle: IntraDirectionalAngle,
@@ -571,7 +365,6 @@ pub fn predict_intra_directional_angle_rect_one_sided_idif_mrl_into_with_kernels
     )?;
     write_one_sided_idif_prediction(
         backend,
-        kernels,
         bit_depth,
         size,
         angle,
@@ -660,7 +453,7 @@ fn validate_middle_inputs<T: ReconSample>(
 fn validate_middle_idif_mrl_inputs<T: ReconSample>(
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
-    edges: IntraMiddleDirectionalAngleIdifMrlEdges<'_, T>,
+    edges: IntraMiddleDirectionalAngleIdifEdges<'_, T>,
     mrl_index: usize,
     output_len: usize,
     stride_samples: usize,
@@ -698,7 +491,6 @@ fn validate_middle_idif_mrl_inputs<T: ReconSample>(
 
 fn write_prediction<T: ReconSample>(
     backend: SimdBackend,
-    kernels: KernelSelection,
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     angle: IntraDirectionalAngle,
@@ -712,7 +504,6 @@ fn write_prediction<T: ReconSample>(
     }
     dispatch_one_sided(
         backend,
-        kernels,
         bit_depth,
         size,
         angle,
@@ -736,7 +527,6 @@ fn copy_diagonal<T: Copy>(size: IntraRectBlockSize, edge: &[T], output: &mut [T]
 
 fn dispatch_one_sided<T: ReconSample>(
     backend: SimdBackend,
-    kernels: KernelSelection,
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     angle: IntraDirectionalAngle,
@@ -749,7 +539,6 @@ fn dispatch_one_sided<T: ReconSample>(
     if let (Some(edge), Some(output)) = (T::u8_slice(edge), T::u8_slice_mut(output)) {
         return write_one_sided_lines(
             backend,
-            kernels,
             bit_depth,
             size,
             angle,
@@ -762,7 +551,6 @@ fn dispatch_one_sided<T: ReconSample>(
     if let (Some(edge), Some(output)) = (T::u16_slice(edge), T::u16_slice_mut(output)) {
         return write_one_sided_lines(
             backend,
-            kernels,
             bit_depth,
             size,
             angle,
@@ -777,7 +565,6 @@ fn dispatch_one_sided<T: ReconSample>(
 
 fn write_one_sided_lines<P: lines::LineSample>(
     backend: SimdBackend,
-    kernels: KernelSelection,
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     angle: IntraDirectionalAngle,
@@ -790,7 +577,6 @@ fn write_one_sided_lines<P: lines::LineSample>(
     let padded = lines::PaddedEdge::new(edge, front, bit_depth.max_sample())?;
     lines::write_one_sided(
         backend,
-        kernels,
         size,
         angle.branch(),
         filter,
@@ -859,7 +645,6 @@ fn one_sided_max_base(size: IntraRectBlockSize, mrl_index: usize) -> Result<i32>
 
 fn write_one_sided_idif_prediction<T: ReconSample>(
     backend: SimdBackend,
-    kernels: KernelSelection,
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     angle: IntraDirectionalAngle,
@@ -873,7 +658,6 @@ fn write_one_sided_idif_prediction<T: ReconSample>(
     }
     dispatch_one_sided(
         backend,
-        kernels,
         bit_depth,
         size,
         angle,
@@ -887,7 +671,6 @@ fn write_one_sided_idif_prediction<T: ReconSample>(
 
 fn dispatch_middle<T: ReconSample>(
     backend: SimdBackend,
-    kernels: KernelSelection,
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     angle: IntraMiddleDirectionalAngle,
@@ -904,7 +687,6 @@ fn dispatch_middle<T: ReconSample>(
     ) {
         return write_middle_lines(
             backend,
-            kernels,
             bit_depth,
             size,
             angle,
@@ -922,7 +704,6 @@ fn dispatch_middle<T: ReconSample>(
     ) {
         return write_middle_lines(
             backend,
-            kernels,
             bit_depth,
             size,
             angle,
@@ -938,7 +719,6 @@ fn dispatch_middle<T: ReconSample>(
 
 fn write_middle_lines<P: lines::LineSample>(
     backend: SimdBackend,
-    kernels: KernelSelection,
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     angle: IntraMiddleDirectionalAngle,
@@ -972,7 +752,6 @@ fn write_middle_lines<P: lines::LineSample>(
     );
     lines::write_middle(
         backend,
-        kernels,
         size,
         angle,
         filter,

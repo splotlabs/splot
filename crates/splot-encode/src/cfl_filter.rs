@@ -186,7 +186,7 @@ mod tests {
             .find(|obu| obu.header.obu_type == ObuType::SequenceHeader)
             .unwrap();
         let seq = parse_sequence_header(&mut BitReader::new(obu.payload, ByteOffset::new(0)));
-        assert_eq!(seq.unwrap().intra.unwrap().cfl_ds_filter_index, 2);
+        assert_eq!(seq.unwrap().intra.cfl_ds_filter_index, 2);
     }
 
     #[test]

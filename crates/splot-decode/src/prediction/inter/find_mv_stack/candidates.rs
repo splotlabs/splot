@@ -112,9 +112,8 @@ impl<'g> SpatialScan<'g> {
 
     /// Both motion vectors the TIP leaf under probe `index` predicts with.
     pub(super) fn tip_mvs(&self, index: usize) -> Option<[MotionVector; 2]> {
-        let (row, col) = self.target(index);
-        let cell = self.grid.get(row, col)?;
-        self.temporal?.tip_spatial_mvs(self.grid, (row, col), &cell)
+        self.temporal?
+            .tip_spatial_mvs(self.grid, self.target(index), self.leaves[index])
     }
 
     /// The leaves found, each with its probe and its position, in scan order.

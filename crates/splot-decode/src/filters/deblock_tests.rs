@@ -111,10 +111,10 @@ fn lossless_and_disabled_flags_preserve_samples_while_enabled_filters() {
 fn tile_boundary_flag_and_strength_cache_behave_as_specified() {
     let mut seq = SequenceHeader::minimal_intra(128, 128).unwrap();
     (seq.general.seq_tier, seq.general.seq_level_idx) = (Tier::Main, LevelIdx::from_bits(0));
-    seq.partition.as_mut().unwrap().use_128x128_superblock = false;
-    let tq = seq.transform_quant_entropy.as_mut().unwrap();
+    seq.partition.use_128x128_superblock = false;
+    let tq = &mut seq.transform_quant_entropy;
     (tq.enable_avg_cdf, tq.avg_cdf_type) = (true, 1);
-    let tile = seq.tile.as_mut().unwrap();
+    let tile = &mut seq.tile;
     (tile.seq_tile_info_present_flag, tile.allow_tile_info_change) = (true, Some(false));
     tile.params = Some(TileParams { tile_cols: 2, tile_rows: 2, tile_cols_log2: 1, tile_rows_log2: 1, sb_cols: 2, sb_rows: 2, uniform_spacing: true, covers_cols: true, covers_rows: true });
     let mut reader = BitReader::new(&[0_u8], ByteOffset::new(0));

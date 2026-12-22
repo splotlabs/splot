@@ -25,9 +25,24 @@ pub_enums! {
     /// Caller-selected operating point within an `OBU_OPERATING_POINT_SET` (§ 6.10).
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub enum OperatingPointSelection {
+        /// No operating point; the layer selections apply.
         #[default] None,
-        Global { ops_id: u8, op_index: u8 },
-        Local { xlayer_id: ExtendedLayerId, ops_id: u8, op_index: u8 },
+        /// An operating point of a global set, which can span several extended layers.
+        Global {
+            /// Id of the set, 0 to 15.
+            ops_id: u8,
+            /// Index of the operating point in the set, 0 to 6 and below `ops_cnt`.
+            op_index: u8,
+        },
+        /// An operating point of a set that belongs to one extended layer.
+        Local {
+            /// Extended layer that carries the set, 0 to 30.
+            xlayer_id: ExtendedLayerId,
+            /// Id of the set, 0 to 15.
+            ops_id: u8,
+            /// Index of the operating point in the set, 0 to 6 and below `ops_cnt`.
+            op_index: u8,
+        },
     }
 }
 

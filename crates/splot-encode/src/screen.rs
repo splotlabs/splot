@@ -724,17 +724,6 @@ pub(crate) fn is_screen_content(frame: &SourceFrame) -> bool {
     textured > 0 && drawn * 64 >= textured * SCREEN_SHARE_64
 }
 
-/// Applies the screen-content preset fields that affect sequence header tools.
-pub(crate) const fn apply_screen_tools(
-    screen: &crate::preset::PresetParams,
-    tools: &mut crate::headers::EncoderToolFlags,
-) {
-    tools.fsc = screen.fsc;
-    tools.screen_content = screen.palette || screen.integer_mv;
-    tools.max_bvp_drl_bits_minus_1 = screen.intrabc_drl as u32;
-    tools.extended_sdp = !tools.single_picture && screen.sdp && screen.extended_sdp > 0;
-}
-
 #[cfg(test)]
 mod tests {
     use splot_core::annexb::parse_annex_b_obus_partial;
@@ -829,28 +818,28 @@ mod tests {
             if (x * 7 + y * 3) % 11 < 3 { 80 } else { 920 }
         });
         let seq = encoded_sequence(text.clone(), lossy, &[]);
-        assert!(seq.transform_quant_entropy.as_ref().unwrap().enable_fsc);
-        assert_eq!(seq.inter.as_ref().unwrap().seq_max_bvp_drl_bits_minus_1, 2);
+        assert!(seq.transform_quant_entropy.enable_fsc);
+        assert_eq!(seq.inter.seq_max_bvp_drl_bits_minus_1, 2);
         let seq = encoded_sequence(text.clone(), lossy, &[("fsc", "0"), ("intrabc_drl", "0")]);
-        assert!(!seq.transform_quant_entropy.as_ref().unwrap().enable_fsc);
-        assert_eq!(seq.inter.as_ref().unwrap().seq_max_bvp_drl_bits_minus_1, 0);
+        assert!(!seq.transform_quant_entropy.enable_fsc);
+        assert_eq!(seq.inter.seq_max_bvp_drl_bits_minus_1, 0);
         let seq = encoded_sequence(text.clone(), lossy, &[("screen_detect", "0")]);
-        assert!(!seq.transform_quant_entropy.as_ref().unwrap().enable_fsc);
-        assert_eq!(seq.inter.as_ref().unwrap().seq_max_bvp_drl_bits_minus_1, 0);
+        assert!(!seq.transform_quant_entropy.enable_fsc);
+        assert_eq!(seq.inter.seq_max_bvp_drl_bits_minus_1, 0);
         let seq = encoded_sequence(text, lossless, &[]);
-        assert!(seq.transform_quant_entropy.as_ref().unwrap().enable_fsc);
-        assert_eq!(seq.inter.as_ref().unwrap().seq_max_bvp_drl_bits_minus_1, 2);
+        assert!(seq.transform_quant_entropy.enable_fsc);
+        assert_eq!(seq.inter.seq_max_bvp_drl_bits_minus_1, 2);
         let noise = frame(BitDepth::Eight, |x, y| {
             ((x * 37 + y * 91 + x * y * 13) % 97) as u16 + 60
         });
         let seq = encoded_sequence(noise.clone(), lossy, &[]);
-        assert!(!seq.transform_quant_entropy.as_ref().unwrap().enable_fsc);
-        assert_eq!(seq.inter.as_ref().unwrap().seq_max_bvp_drl_bits_minus_1, 0);
+        assert!(!seq.transform_quant_entropy.enable_fsc);
+        assert_eq!(seq.inter.seq_max_bvp_drl_bits_minus_1, 0);
         let seq = encoded_sequence(noise.clone(), lossless, &[]);
-        assert!(!seq.transform_quant_entropy.as_ref().unwrap().enable_fsc);
-        assert_eq!(seq.inter.as_ref().unwrap().seq_max_bvp_drl_bits_minus_1, 0);
+        assert!(!seq.transform_quant_entropy.enable_fsc);
+        assert_eq!(seq.inter.seq_max_bvp_drl_bits_minus_1, 0);
         let seq = encoded_sequence(noise, lossy, &[("fsc", "1")]);
-        assert!(seq.transform_quant_entropy.as_ref().unwrap().enable_fsc);
+        assert!(seq.transform_quant_entropy.enable_fsc);
     }
 
     /// At p0, auto-detected screen content clears `enable_extended_sdp` in the
@@ -862,12 +851,12 @@ mod tests {
             if (x * 7 + y * 3) % 11 < 3 { 20 } else { 230 }
         });
         let seq = encoded_sequence_at(text, 0, lossy, &[]);
-        assert!(!seq.partition.unwrap().enable_extended_sdp);
+        assert!(!seq.partition.enable_extended_sdp);
         let noise = frame(BitDepth::Eight, |x, y| {
             ((x * 37 + y * 91 + x * y * 13) % 97) as u16 + 60
         });
         let seq = encoded_sequence_at(noise, 0, lossy, &[]);
-        assert!(seq.partition.unwrap().enable_extended_sdp);
+        assert!(seq.partition.enable_extended_sdp);
     }
 
     #[test]

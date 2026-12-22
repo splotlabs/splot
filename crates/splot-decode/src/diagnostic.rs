@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Library-owned diagnostic adaptation for decode planner results.
+//! Library-owned diagnostic adaptation for decode results.
 
 use crate::{
     DecodeDiagnostic, DecodeError as E, DecodeLimitName, DecodeSeverity,
@@ -21,34 +21,64 @@ pub_structs! {
     #[derive(Clone, Debug, Eq, PartialEq)]
     #[non_exhaustive]
     pub struct DecodeDiagnosticReport {
-        pub diagnostic: DecodeDiagnostic, pub details: DecodeDiagnosticDetails,
+        /// Rule id, severity, spec section and message, common to all reports.
+        pub diagnostic: DecodeDiagnostic,
+        /// Fields that depend on the rule id.
+        pub details: DecodeDiagnosticDetails,
     }
     /// Details for `decode/malformed-source`.
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub struct DecodeMalformedSourceDetails {
-        pub source_issue_kind: &'static str, pub parser_rule_id: Option<&'static str>,
-        pub byte_offset: Option<u64>, pub frame_index: Option<usize>, pub parser_message: String,
+        /// Label from [`DecodeSourceIssueKind::as_str`](crate::DecodeSourceIssueKind::as_str).
+        pub source_issue_kind: &'static str,
+        /// More specific rule id of the failed check; `None` when the check has none.
+        pub parser_rule_id: Option<&'static str>,
+        /// Byte offset of the issue in the source; `None` when it is unknown.
+        pub byte_offset: Option<u64>,
+        /// Zero-based index of the IVF frame record; `None` when the issue does not belong to one.
+        pub frame_index: Option<usize>,
+        /// Message of the failed check.
+        pub parser_message: String,
     }
     /// Details for `decode/resource-limit`.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct DecodeResourceLimitDetails {
-        pub limit_name: &'static str, pub limit: Option<u64>, pub actual: Option<u64>,
-        pub unit: &'static str, pub byte_offset: Option<u64>, pub bit_offset: Option<u64>,
+        /// Label from [`DecodeLimitName::as_str`].
+        pub limit_name: &'static str,
+        /// Configured maximum; `None` when the value overflowed or the host cannot allocate it.
+        pub limit: Option<u64>,
+        /// Value that the check rejected; `None` when its calculation overflowed.
+        pub actual: Option<u64>,
+        /// Unit label of `limit` and `actual`: `bytes`, `count` or `luma_samples`.
+        pub unit: &'static str,
     }
-    /// Details for planner-level `decode/unsupported-feature`.
+    /// Details for structure-level `decode/unsupported-feature`.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct DecodeUnsupportedStructureDetails {
-        pub unsupported_reason: &'static str, pub obu_type: &'static str, pub byte_offset: u64,
+        /// Label from [`DecodeUnsupportedReason::as_str`](crate::DecodeUnsupportedReason::as_str).
+        pub unsupported_reason: &'static str,
+        /// AV2 name of the OBU type.
+        pub obu_type: &'static str,
+        /// Byte offset of the OBU header in the source.
+        pub byte_offset: u64,
     }
     /// Details for runtime-tier `decode/unsupported-feature`.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct DecodeUnsupportedFeatureDetails {
-        pub unsupported_reason: &'static str, pub byte_offset: Option<u64>,
+        /// Label from [`DecodeUnsupportedFeature::reason`](crate::DecodeUnsupportedFeature::reason).
+        pub unsupported_reason: &'static str,
+        /// Byte offset of the OBU that needs the feature; `None` when it is unknown.
+        pub byte_offset: Option<u64>,
     }
     /// Details for `decode/output-error`.
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub struct DecodeOutputErrorDetails {
-        pub operation: &'static str, pub source_kind: &'static str, pub source_message: String,
+        /// Label from [`DecodeOutputOperation::as_str`](crate::DecodeOutputOperation::as_str), or the caller's own label.
+        pub operation: &'static str,
+        /// Category of the underlying error; the decoder uses `y4m`, `frame_set` and `io`.
+        pub source_kind: &'static str,
+        /// Message of the underlying error.
+        pub source_message: String,
     }
 }
 pub_enums! {
@@ -56,10 +86,15 @@ pub_enums! {
     #[derive(Clone, Debug, Eq, PartialEq)]
     #[non_exhaustive]
     pub enum DecodeDiagnosticDetails {
+        /// The rule is [`MALFORMED_SOURCE_RULE_ID`].
         MalformedSource(DecodeMalformedSourceDetails),
+        /// The rule is [`RESOURCE_LIMIT_RULE_ID`].
         ResourceLimit(DecodeResourceLimitDetails),
+        /// The rule is [`UNSUPPORTED_FEATURE_RULE_ID`], found in the OBU structure of the stream.
         UnsupportedStructure(DecodeUnsupportedStructureDetails),
+        /// The rule is [`UNSUPPORTED_FEATURE_RULE_ID`], found while decoding a frame.
         UnsupportedFeature(DecodeUnsupportedFeatureDetails),
+        /// The rule is [`OUTPUT_ERROR_RULE_ID`].
         OutputError(DecodeOutputErrorDetails),
     }
 }
@@ -90,7 +125,6 @@ impl DecodeDiagnosticReport {
                         D::ResourceLimit(DecodeResourceLimitDetails {
                             limit_name: name.as_str(), limit: check.and_then(|c| c.threshold().max_value()),
                             actual: source.actual(), unit: check.map_or_else(|| name.unit().as_str(), |c| c.unit().as_str()),
-                            byte_offset: None, bit_offset: None,
                         }),
                     )
                 }
@@ -106,18 +140,23 @@ impl DecodeDiagnosticReport {
                         unsupported_reason: u.reason(), byte_offset: u.byte_offset().map(splot_core::span::ByteOffset::get),
                     }),
                 ),
-                E::Output { source } => (
-                    OUTPUT_ERROR_RULE_ID, None, "decode output could not be serialized or written.",
-                    D::OutputError(DecodeOutputErrorDetails {
-                        operation: source.operation().as_str(), source_kind: source.source_kind(), source_message: source.source_message(),
-                    }),
-                ),
+                E::Output { source } => return Some(Self::output_error(DecodeOutputErrorDetails {
+                    operation: source.operation().as_str(), source_kind: source.source_kind(), source_message: source.source_message(),
+                })),
                 E::Pool { .. } | E::QueueReservation { .. } | E::HeaderState { .. } | E::Reconstruction { .. }
                 | E::ReferenceState { .. } | E::Input { .. } | E::State { .. } | E::UnsupportedBackend { .. }
                 | E::InvalidTemporalSelection { .. } | E::InvalidEmbeddedSelection { .. }
                 | E::InvalidExtendedSelection { .. } | E::InvalidOperatingPointSelection { .. } => return None,
             };
             Some(Self { diagnostic: DecodeDiagnostic { rule_id, severity: DecodeSeverity::Error, spec_section, message }, details })
+        }
+        /// Reports a failed output operation of the decoder or of its caller, for example the creation of the output file.
+        #[must_use]
+        pub fn output_error(details: DecodeOutputErrorDetails) -> Self => {
+            Self {
+                diagnostic: DecodeDiagnostic { rule_id: OUTPUT_ERROR_RULE_ID, severity: DecodeSeverity::Error, spec_section: None, message: "decode output could not be serialized or written." },
+                details: D::OutputError(details),
+            }
         }
     }
 }

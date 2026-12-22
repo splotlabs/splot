@@ -19,11 +19,10 @@ macro_rules! error_enums {
             $(#[$meta])*
             $vis enum $name {
                 $(
-                    #[doc = concat!("`", stringify!($var), "`.")]
                     $(#[$vmeta])*
                     $var
                     $( ( $( $(#[$tmeta])* $tup ),* ) )?
-                    $( { $( #[doc = concat!("`", stringify!($f), "`.")] $(#[$fmeta])* $f: $fty ),* } )?,
+                    $( { $( $(#[$fmeta])* $f: $fty ),* } )?,
                 )*
             }
         )*
@@ -161,13 +160,14 @@ pub use partition_allowed::PartitionTreeType;
 pub use partition_allowed::get_plane_residual_size;
 pub use partition_size::BlockSize;
 pub(crate) use partition_traversal::LeafDecoder;
+pub(crate) use partition_traversal::symbol_decoder_for_work_unit;
 #[cfg(test)]
 pub(crate) use partition_traversal::tests::{
     make_work_unit as make_test_work_unit, make_work_unit_at as make_test_work_unit_at,
 };
 pub use partition_traversal::{
     BRU_ACTIVE, BRU_INACTIVE, ChromaRefGeometry, DecodeBlockFrontier, DecodeBlockPart,
-    DecodedLeafPublication, GeneralIntraLeafMode, GeneralIntraPartitionTreeOutput,
+    DecodedLeafPublication, GeneralIntraLeafMode, GeneralIntraPartitionTreeCursor,
     GeneralIntraTreeWalkError, LeafNeighbours, LrUnitRestorationType, TilePartitionCall,
     TilePartitionTraversalError, TilePartitionTraversalUnsupported, TileTraversalStorage,
     WienerNsLrSourceBlock, WienerNsLrUnitFilter, visit_bridge_partition_leaves,
@@ -176,10 +176,7 @@ pub use partition_traversal::{
 pub(crate) use test_support::{
     encode_symbol_sequence, symbol_decoder, try_write_symbol, write_symbol,
 };
-pub use tile_frontier::{
-    GeneralIntraMultiblockCursor, GeneralIntraMultiblockError, TilePartitionFrontierError,
-    bridge_partition_frame_facts,
-};
+pub use tile_frontier::{TilePartitionFrontierError, bridge_partition_frame_facts};
 
 type Res<T> = Result<T, TilePayloadBoundaryError>;
 use {TilePayloadBoundaryError as E, TilePayloadMalformed as M, TilePayloadUnsupportedReason as U};

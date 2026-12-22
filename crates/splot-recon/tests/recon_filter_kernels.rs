@@ -12,7 +12,7 @@ mod kernel_timing;
 use std::hint::black_box;
 
 use kernel_timing::{Fixture, KernelSource, checked_case, fingerprint, selected_case};
-use splot_core::simd::ResolvedBackend;
+use splot_core::simd::SimdBackend;
 use splot_recon::*;
 
 fn samples<T: ReconSample>(len: usize, depth: BitDepth) -> Vec<T> {
@@ -26,7 +26,7 @@ fn samples<T: ReconSample>(len: usize, depth: BitDepth) -> Vec<T> {
 }
 
 fn mk_fixture<'a>(
-    (policy, host): (splot_core::simd::SimdPolicy, ResolvedBackend),
+    (policy, host): (splot_core::simd::SimdPolicy, SimdBackend),
     workload_id: &'a str,
     descriptor: &'a str,
     input_fingerprint: u64,
@@ -46,10 +46,10 @@ fn mk_fixture<'a>(
 }
 
 fn run_case<T: ReconSample + SummedSample>(
-    sel @ (_, host): (splot_core::simd::SimdPolicy, ResolvedBackend),
+    sel @ (_, host): (splot_core::simd::SimdPolicy, SimdBackend),
     depth: BitDepth,
 ) {
-    let (backend, bits, max) = (host.backend(), depth.bits(), depth.max_sample());
+    let (backend, bits, max) = (host.without_avx512(), depth.bits(), depth.max_sample());
     let kind = backend.kind().as_str();
     let input = samples::<T>(256, depth);
     let label = format!("recon/sum/{bits}bit/16x16");

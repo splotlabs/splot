@@ -73,7 +73,7 @@ impl TipUnits {
 
 mc_fns! {
     pub(crate) fn refine_tip_units[T: ReconSample](
-        backend: SimdBackend, sink: &CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>,
+        backend: SimdBackend, sink: &CurrentFrameSurface<'_, T>, block: &CompoundMcBlock<'_, T>,
         candidates: &[[MotionVector; 2]], units: &mut TipUnits, (columns, unit_size): (usize, usize), offset: ByteOffset,
     ) -> Result<()> => {
         if candidates.is_empty() || columns == 0 { return Err(ReconError::ZeroDimension { field: "TIP compound motion grid" }.into()); }
@@ -87,7 +87,7 @@ mc_fns! {
             *fullpel_runs = candidates.iter().copied().any(fullpel_candidates) && fullpel_run_pairs(cells, columns);
             return Ok(());
         };
-        let luma = LumaReference::pair(sink.info(), sink.kernels(), block, offset);
+        let luma = LumaReference::pair(sink.info(), block, offset);
         let mut carries: [BilinearOverlapCarry<'_, T>; 2] = Default::default();
         let (mut sums, mut live, mut has_fullpel) = (OptflowSums::default(), 0u32, false);
         for (row, row_cands) in candidates.chunks(columns).enumerate() {
@@ -120,11 +120,11 @@ mc_fns! {
 
     #[inline(never)]
     fn search_tip_units[T: ReconSample](
-        backend: SimdBackend, sink: &CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>,
+        backend: SimdBackend, sink: &CurrentFrameSurface<'_, T>, block: &CompoundMcBlock<'_, T>,
         candidates: &[[MotionVector; 2]], (cells, search): (&mut Vec<MotionCell>, &mut super::super::refinemv::TipSearchScratch),
         (columns, unit_size): (usize, usize), offset: ByteOffset,
     ) -> Result<()> => {
-        let luma = LumaReference::pair(sink.info(), sink.kernels(), block, offset);
+        let luma = LumaReference::pair(sink.info(), block, offset);
         for (row, row_cands) in candidates.chunks(columns).enumerate() {
             for (col, &mvs) in row_cands.iter().enumerate() {
                 let at = [block.rect.luma_x + col * unit_size, block.rect.luma_y + row * unit_size].map(|v| v as i32);
@@ -136,7 +136,7 @@ mc_fns! {
     };
 
     pub(crate) fn predict_tip_units[T: ReconSample](
-        backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>,
+        backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, T>, block: &CompoundMcBlock<'_, T>,
         candidates: &mut Vec<[MotionVector; 2]>, units: &mut TipUnits, (columns, unit_size): (usize, usize), offset: ByteOffset,
     ) -> Result<()> => {
         let CompoundBlend::Average { implicit_mask, cwp_weight } = block.blend else {

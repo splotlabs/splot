@@ -130,10 +130,6 @@ fn msdo_substream_cases_2() {
         seq_header_obu_ptl(1, 0, 0, 4, false, true),
         seq_header_obu_ptl(1, 1, 0, 8, false, true)
     ]));
-    no_sub(validate_opts(
-        &substream_ptl_stream(true, (0, 4, false), (0, 8, false), (0, 21, 0), (0, 4, 0)),
-        &ext_hls_seqs(&[0, 1]),
-    ));
 }
 
 #[test]

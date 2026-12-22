@@ -100,6 +100,19 @@ pub fn refinemv_search_windows_with<T: ReconSample, P: ReconSample>(
         P::u8_slice_mut(&mut first[..]),
         P::u8_slice_mut(&mut second[..]),
     ) {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(v4) = backend.avx512_v4() {
+            let mut wins = [a, b];
+            return search_windows_u8_v4(
+                backend,
+                v4,
+                &planes,
+                &starts,
+                size,
+                allow_center,
+                &mut wins,
+            );
+        }
         search_window::bilinear_window_u8(backend, planes[0], starts[0], size, a)?;
         search_window::bilinear_window_u8(backend, planes[1], starts[1], size, b)?;
         return Some(search_bytes(backend, [a, b], geometry, allow_center));
@@ -118,45 +131,6 @@ pub fn refinemv_search_windows_with<T: ReconSample, P: ReconSample>(
     predict_words(backend, planes[1], starts[1], size, bit_depth, second)?;
     let words = [P::u16_slice(&first[..])?, P::u16_slice(&second[..])?];
     Some(search_words(backend, words, geometry, centre, shift))
-}
-
-/// [`refinemv_search_windows_with`] using caller-selected `kernels`.
-#[doc(hidden)]
-#[must_use]
-#[inline]
-pub fn refinemv_search_windows_with_kernels<T: ReconSample, P: ReconSample>(
-    backend: SimdBackend,
-    kernels: crate::KernelSelection,
-    planes: [&SearchPlane<'_, T>; 2],
-    starts: [[i32; 2]; 2],
-    size: [usize; 2],
-    allow_center: bool,
-    bit_depth: BitDepth,
-    [first, second]: [&mut [P; REFINEMV_SEARCH_AREA]; 2],
-) -> Option<(i32, i32)> {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = kernels.avx512_v4()
-        && matches!(size, [16 | 24, 16 | 24])
-        && bit_depth == BitDepth::Eight
-        && let (Some(a), Some(b)) = (
-            P::u8_slice_mut(&mut first[..]),
-            P::u8_slice_mut(&mut second[..]),
-        )
-    {
-        let mut wins = [a, b];
-        return search_windows_u8_v4(backend, v4, &planes, &starts, size, allow_center, &mut wins);
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
-    refinemv_search_windows_with(
-        backend,
-        planes,
-        starts,
-        size,
-        allow_center,
-        bit_depth,
-        [first, second],
-    )
 }
 
 #[inline(never)]

@@ -58,7 +58,7 @@ fn cfl_filters_decode_to_the_encoder_recon() {
                     index,
                     panning_frame,
                 );
-                assert_eq!(seq.intra.unwrap().cfl_ds_filter_index, index);
+                assert_eq!(seq.intra.cfl_ds_filter_index, index);
                 let name = format!("{chroma:?} {bit_depth:?} filter {index}");
                 assert_same_samples(&decode(&units.concat()), &recon, &name);
             }
@@ -149,7 +149,7 @@ fn assert_avm_decodes(preset: &'static PresetParams, name: &str) {
 #[test]
 fn mrl_frames_decode_to_the_encoder_recon_on_any_thread_count() {
     assert_tool_streams(mrl_preset(), preset_with(|p| p.mrl_trials = 0), |seq| {
-        seq.intra.unwrap().enable_mrls
+        seq.intra.enable_mrls
     });
 }
 
@@ -183,7 +183,7 @@ fn avm_decodes_mrl_frames_like_splot() {
 #[test]
 fn ist_frames_decode_to_the_encoder_recon_on_any_thread_count() {
     assert_tool_streams(ist_preset(), preset_with(|p| p.ist_sets = 0), |seq| {
-        seq.transform_quant_entropy.unwrap().enable_intra_ist
+        seq.transform_quant_entropy.enable_intra_ist
     });
 }
 
@@ -202,8 +202,7 @@ fn cctx_frames_decode_to_the_encoder_recon_on_any_thread_count() {
     );
     assert_same_samples(&decode(&units.concat()), &recon, "cctx");
     assert_tool_streams(preset_with(|p| p.cctx = true), preset_with(|_| {}), |seq| {
-        seq.transform_quant_entropy.unwrap().enable_cctx
-            || seq.general.chroma_format_idc.is_monochrome()
+        seq.transform_quant_entropy.enable_cctx || seq.general.chroma_format_idc.is_monochrome()
     });
 }
 
@@ -213,7 +212,7 @@ fn mhccp_frames_decode_to_the_encoder_recon_on_any_thread_count() {
     assert_tool_streams(
         preset_with(|p| p.mhccp = true),
         preset_with(|_| {}),
-        |seq| seq.intra.unwrap().enable_mhccp,
+        |seq| seq.intra.enable_mhccp,
     );
 }
 
@@ -224,17 +223,17 @@ fn tool_streams_decode_to_the_encoder_recon_on_any_thread_count() {
     let cases: &[Case] = &[
         (
             |p, on| p.fsc = on,
-            |seq| seq.transform_quant_entropy.unwrap().enable_fsc,
+            |seq| seq.transform_quant_entropy.enable_fsc,
         ),
         (
             |p, on| p.palette = on,
-            |seq| seq.screen_content.unwrap().seq_force_screen_content_tools == 2,
+            |seq| seq.screen_content.seq_force_screen_content_tools == 2,
         ),
         (
             |p, on| p.integer_mv = on,
-            |seq| seq.screen_content.unwrap().seq_force_screen_content_tools == 2,
+            |seq| seq.screen_content.seq_force_screen_content_tools == 2,
         ),
-        (|p, on| p.dip = on, |seq| seq.intra.unwrap().enable_dip),
+        (|p, on| p.dip = on, |seq| seq.intra.enable_dip),
     ];
     for &(toggle, seq_flag) in cases {
         assert_tool_streams(
@@ -291,7 +290,7 @@ fn idtx_intra_frames_decode_to_the_encoder_recon_on_any_thread_count() {
         preset_with(|p| p.idtx_intra = true),
         preset_with(|_| {}),
         |seq| {
-            let tq = seq.transform_quant_entropy.unwrap();
+            let tq = seq.transform_quant_entropy;
             tq.enable_idtx_intra && !tq.enable_fsc
         },
     );
@@ -841,15 +840,7 @@ fn intrabc_drl_streams_code_far_reference_vectors() {
     let far = |choice: &LeafChoice| choice.intrabc.is_some_and(|modes| modes.drl >= 2);
     let config = config(256, 128, BitDepth::Eight, 9, 90);
     let coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
-    assert_eq!(
-        coder
-            .sequence
-            .inter
-            .as_ref()
-            .unwrap()
-            .seq_max_bvp_drl_bits_minus_1,
-        2
-    );
+    assert_eq!(coder.sequence.inter.seq_max_bvp_drl_bits_minus_1, 2);
     let key = crate::gop::plan(0, config.keyint);
     let trees = search_frame(&coder, &key, &tiled_text(&config, 0), BitDepth::Eight);
     assert!(trees.iter().map(|tree| leaves(tree, far)).sum::<usize>() > 0);
@@ -1767,9 +1758,9 @@ fn fast_decode_stream(
 fn fast_decode_streams_decode_to_the_encoder_recon_on_any_thread_count() {
     use splot_core::headers::frame::FrameRestorationType;
     let (units, recon, seq, cores) = fast_decode_stream(true, 1);
-    let partition = seq.partition.unwrap();
+    let partition = seq.partition;
     assert!(!partition.use_256x256_superblock && !partition.use_128x128_superblock);
-    assert!(!seq.filter.unwrap().enable_gdf);
+    assert!(!seq.filter.enable_gdf);
     let cdef = |core: &FrameHeaderCore| core.cdef_params.as_ref().and_then(|c| c.cdef_strengths);
     let restoration = |core: &FrameHeaderCore| {
         core.lr_params.as_ref().map_or(Vec::new(), |lr| {

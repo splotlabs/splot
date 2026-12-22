@@ -198,7 +198,6 @@ pub(super) fn cdef_filter_rows_u8_quad<
 pub(super) fn cdef_filter_rows_wide8<
     S: SimdToken,
     Q: QuadLanes<S>,
-    const STRIDE: usize,
     const CENTER: usize,
     const ROWS: usize,
     const SPAN8: usize,
@@ -213,13 +212,14 @@ pub(super) fn cdef_filter_rows_wide8<
     (out, out_stride): (&mut [u8], usize),
 ) -> Option<()> {
     splot_core::in_scope!(simd, {
+        const STRIDE: usize = LUMA_BYTE_STRIDE;
         const {
             assert!(u8::MAX as usize + SPAN8 <= AREA8 && 2 * STRIDE + CENTER + SPAN8 <= AREA8);
         }
         let filter = &plan.filter;
         let starts = &starts[filter.dir & 7];
         let center_bytes = bytes.get(2 * STRIDE + CENTER..)?.first_chunk()?;
-        let packed_pair = STRIDE == LUMA_BYTE_STRIDE && ROWS == 4;
+        let packed_pair = ROWS == 4;
         if !packed_pair && !(8..=(1 << 24)).contains(&out_stride) {
             return None;
         }
@@ -238,26 +238,14 @@ pub(super) fn cdef_filter_rows_wide8<
             let byte_quad = {
                 #[inline(always)]
                 |view: &[u8; SPAN8]| -> Option<i8x32<S>> {
-                    if STRIDE == LUMA_BYTE_STRIDE {
-                        let pair = {
-                            #[inline(always)]
-                            |row: usize| {
-                                let at = row * STRIDE;
-                                Some(u8x32::from_slice(simd, view.get(at..at + 32)?).bitcast())
-                            }
-                        };
-                        return Some(quads.padded_rows(simd, pair(first)?, pair(first + 2)?));
-                    }
-                    let row = {
+                    let pair = {
                         #[inline(always)]
-                        |index: usize| -> Option<u64x2<S>> {
-                            let at = (first + Q::ROWS[index]) * STRIDE;
-                            Some(u8x16::from_slice(simd, view.get(at..at + 16)?).bitcast())
+                        |row: usize| {
+                            let at = row * STRIDE;
+                            Some(u8x32::from_slice(simd, view.get(at..at + 32)?).bitcast())
                         }
                     };
-                    let low = simd.zip_low_u64x2(row(0)?, row(1)?);
-                    let high = simd.zip_low_u64x2(row(2)?, row(3)?);
-                    Some(simd.combine_u64x2(low, high).bitcast())
+                    Some(quads.padded_rows(simd, pair(first)?, pair(first + 2)?))
                 }
             };
             let tap_quad = {

@@ -143,6 +143,7 @@ pub(crate) fn plan_frame(
         bit_depth,
         grid,
         100,
+        None,
     );
     let floor = 1 - qindex as i16;
     if preset.segmentation == 1 {

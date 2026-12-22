@@ -94,7 +94,8 @@ type ChromaMask<'a> = Option<(&'a mut [u8], usize, (u32, u32))>;
 
 type Chunk<'a, P, O> = ((&'a [P; LANES], &'a [P; LANES]), &'a mut [O; LANES]);
 
-/// Blends two eight-bit compound predictors with a caller mask (§ 7.13.3.30).
+/// Blends two eight-bit compound predictors with a caller mask (§ 7.13.3.30) using `backend`.
+#[doc(hidden)]
 #[inline]
 pub fn blend_mask_u8_with(
     backend: SimdBackend,
@@ -102,35 +103,10 @@ pub fn blend_mask_u8_with(
     output_stride: usize,
     preds: [&[i16]; 2],
     mask: &[u8],
-    size: (usize, usize),
-) {
-    blend_mask_u8_with_kernels(
-        backend,
-        crate::KernelSelection::default(),
-        output,
-        output_stride,
-        preds,
-        mask,
-        size,
-    );
-}
-
-/// Blends two eight-bit compound predictors with a caller mask (§ 7.13.3.30) using `kernels`.
-#[doc(hidden)]
-#[inline]
-pub fn blend_mask_u8_with_kernels(
-    backend: SimdBackend,
-    kernels: crate::KernelSelection,
-    output: &mut [u8],
-    output_stride: usize,
-    preds: [&[i16]; 2],
-    mask: &[u8],
     (w, h): (usize, usize),
 ) {
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
     #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = kernels.avx512_v4()
+    if let Some(v4) = backend.avx512_v4()
         && w >= 32
         && crate::avx512_v4::blend_mask_u8(v4, output, output_stride, preds, mask, (w, h))
     {
@@ -174,35 +150,11 @@ pub fn blend_mask_strided_i16_with<O: ReconSample>(
     });
 }
 
-/// Derives the § 7.13.3.28 difference-weight mask of two eight-bit compound predictors and blends the luma block with it (§ 7.13.3.30), in one pass.
+/// Derives the § 7.13.3.28 difference-weight mask and blends the luma block (§ 7.13.3.30) using `backend`.
+#[doc(hidden)]
 #[inline]
 pub fn blend_diff_weighted_u8_with(
     backend: SimdBackend,
-    output: &mut [u8],
-    output_stride: usize,
-    preds: [&[i16]; 2],
-    size: (usize, usize),
-    inverse: bool,
-    chroma_mask: Option<(&mut [u8], usize, (u32, u32))>,
-) {
-    blend_diff_weighted_u8_with_kernels(
-        backend,
-        crate::KernelSelection::default(),
-        output,
-        output_stride,
-        preds,
-        size,
-        inverse,
-        chroma_mask,
-    );
-}
-
-/// Derives the § 7.13.3.28 difference-weight mask and blends the luma block (§ 7.13.3.30) using `kernels`.
-#[doc(hidden)]
-#[inline]
-pub fn blend_diff_weighted_u8_with_kernels(
-    backend: SimdBackend,
-    kernels: crate::KernelSelection,
     output: &mut [u8],
     output_stride: usize,
     preds: [&[i16]; 2],
@@ -211,9 +163,9 @@ pub fn blend_diff_weighted_u8_with_kernels(
     mut chroma_mask: Option<(&mut [u8], usize, (u32, u32))>,
 ) {
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = (kernels, &mut chroma_mask);
+    let _ = &mut chroma_mask;
     #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = kernels.avx512_v4()
+    if let Some(v4) = backend.avx512_v4()
         && w >= 32
         && w.is_multiple_of(32)
         && crate::avx512_v4::blend_diff_weighted_u8(
@@ -275,6 +227,7 @@ pub fn blend_diff_weighted_i16_with<O: ReconSample>(
 }
 
 /// `blend_mask_u8_with` of `i32` compound predictors at either bit depth, into `u8` or `u16` samples.
+#[doc(hidden)]
 pub fn blend_mask_wide_with<O: ReconSample>(
     backend: SimdBackend,
     output: &mut [O],
@@ -284,34 +237,8 @@ pub fn blend_mask_wide_with<O: ReconSample>(
     size: (usize, usize),
     bit_depth: BitDepth,
 ) {
-    blend_mask_wide_with_kernels(
-        backend,
-        crate::KernelSelection::default(),
-        output,
-        output_stride,
-        preds,
-        mask,
-        size,
-        bit_depth,
-    );
-}
-
-/// `blend_mask_wide_with` using caller-selected `kernels`.
-#[doc(hidden)]
-pub fn blend_mask_wide_with_kernels<O: ReconSample>(
-    backend: SimdBackend,
-    kernels: crate::KernelSelection,
-    output: &mut [O],
-    output_stride: usize,
-    preds: [&[i32]; 2],
-    mask: &[u8],
-    size: (usize, usize),
-    bit_depth: BitDepth,
-) {
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
     #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = kernels.avx512_v4()
+    if let Some(v4) = backend.avx512_v4()
         && size.0 >= 16
         && let Some(out) = O::u16_slice_mut(&mut *output)
         && crate::avx512_v4::blend_mask_wide_u16(
@@ -356,32 +283,9 @@ pub fn blend_mask_strided_wide_with<O: ReconSample>(
 }
 
 /// `blend_diff_weighted_u8_with` of `i32` compound predictors at either bit depth, into `u8` or `u16` samples.
+#[doc(hidden)]
 pub fn blend_diff_weighted_wide_with<O: ReconSample>(
     backend: SimdBackend,
-    output: &mut [O],
-    output_stride: usize,
-    preds: [&[i32]; 2],
-    size: (usize, usize),
-    inv_depth: (bool, BitDepth),
-    chroma_mask: Option<(&mut [u8], usize, (u32, u32))>,
-) {
-    blend_diff_weighted_wide_with_kernels(
-        backend,
-        crate::KernelSelection::default(),
-        output,
-        output_stride,
-        preds,
-        size,
-        inv_depth,
-        chroma_mask,
-    );
-}
-
-/// `blend_diff_weighted_wide_with` using caller-selected `kernels`.
-#[doc(hidden)]
-pub fn blend_diff_weighted_wide_with_kernels<O: ReconSample>(
-    backend: SimdBackend,
-    kernels: crate::KernelSelection,
     output: &mut [O],
     output_stride: usize,
     preds: [&[i32]; 2],
@@ -390,12 +294,12 @@ pub fn blend_diff_weighted_wide_with_kernels<O: ReconSample>(
     mut chroma_mask: Option<(&mut [u8], usize, (u32, u32))>,
 ) {
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = (kernels, &mut chroma_mask);
+    let _ = &mut chroma_mask;
     let max = i32::from(bit_depth.max_sample());
     let diff_round = u32::from(bit_depth.bits() - 8) + 4;
     let weights = (1 << (diff_round - 1), diff_round + 4);
     #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = kernels.avx512_v4()
+    if let Some(v4) = backend.avx512_v4()
         && size.0 >= 16
         && size.0.is_multiple_of(16)
         && let Some(out) = O::u16_slice_mut(&mut *output)
@@ -796,19 +700,16 @@ fn row<'a, P, O>(
 }
 
 #[inline]
-pub(crate) fn subsample_mask_with_kernels(
+pub(crate) fn subsample_mask_with(
     backend: SimdBackend,
-    kernels: crate::KernelSelection,
     luma: &[u8],
     stride: usize,
     mask: &mut [u8],
     w: usize,
     sub_y: u32,
 ) {
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
     #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = kernels.avx512_v4()
+    if let Some(v4) = backend.avx512_v4()
         && w >= 32
         && w.is_multiple_of(32)
         && crate::avx512_v4::subsample_mask(v4, luma, stride, mask, w, sub_y)
@@ -1077,10 +978,7 @@ mod tests {
             blend_diff_weighted_wide_with(b, dst, st, ws, sz, (true, BitDepth::Eight), opt);
         }
         #[cfg(target_arch = "x86_64")]
-        if let Some(_v4) = crate::wide_kernels::test_support::native_avx512()
-            && let Ok(res) = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Avx512)
-        {
-            let k = crate::KernelSelection::of(res);
+        if let Some(wide) = crate::wide_kernels::test_support::avx512_backend() {
             for (bw, bh) in [(32usize, 4usize), (64, 4), (48, 2)] {
                 let w0 = pat_samples(bw * bh, -5132, 9212, 3, bw);
                 let w1 = pat_samples(bw * bh, -5132, 9212, 2, bh + 1);
@@ -1092,13 +990,12 @@ mod tests {
                     vec![0x5au8; bh * (bw + 5)],
                     vec![0x5au8; bh * (bw + 5)],
                 );
-                blend_mask_u8_with_kernels(b, k, &mut o_v4, st, [&p0, &p1], &mask, (bw, bh));
+                blend_mask_u8_with(wide, &mut o_v4, st, [&p0, &p1], &mask, (bw, bh));
                 blend_mask_u8_with(b, &mut o_ref, st, [&p0, &p1], &mask, (bw, bh));
                 assert_eq!(o_v4, o_ref);
                 let (mut u_v4, mut u_ref) = (vec![0u16; bh * st], vec![0u16; bh * st]);
-                blend_mask_wide_with_kernels(
-                    b,
-                    k,
+                blend_mask_wide_with(
+                    wide,
                     &mut u_v4,
                     st,
                     [&w0, &w1],
@@ -1123,9 +1020,8 @@ mod tests {
                                 vec![0u8; (bw >> sx) * (bh >> sy)],
                                 vec![0u8; (bw >> sx) * (bh >> sy)],
                             );
-                            blend_diff_weighted_u8_with_kernels(
-                                b,
-                                k,
+                            blend_diff_weighted_u8_with(
+                                wide,
                                 &mut o_v4,
                                 st,
                                 [&p0, &p1],
@@ -1143,9 +1039,8 @@ mod tests {
                                 Some((&mut c_ref, bw >> sx, sub)),
                             );
                             assert_eq!((&o_v4, &c_v4), (&o_ref, &c_ref));
-                            blend_diff_weighted_wide_with_kernels(
-                                b,
-                                k,
+                            blend_diff_weighted_wide_with(
+                                wide,
                                 &mut u_v4,
                                 st,
                                 [&w0, &w1],
@@ -1170,16 +1065,8 @@ mod tests {
             let luma: Vec<u8> = (0..128 * 8).map(|i| ((i * 19) % 65) as u8).collect();
             for sub_y in [0u32, 1] {
                 let (mut m_v4, mut m_ref) = (vec![0u8; 64 * 4], vec![0u8; 64 * 4]);
-                subsample_mask_with_kernels(b, k, &luma, 128, &mut m_v4, 64, sub_y);
-                subsample_mask_with_kernels(
-                    b,
-                    crate::KernelSelection::default(),
-                    &luma,
-                    128,
-                    &mut m_ref,
-                    64,
-                    sub_y,
-                );
+                subsample_mask_with(wide, &luma, 128, &mut m_v4, 64, sub_y);
+                subsample_mask_with(b, &luma, 128, &mut m_ref, 64, sub_y);
                 assert_eq!(m_v4, m_ref);
             }
         }

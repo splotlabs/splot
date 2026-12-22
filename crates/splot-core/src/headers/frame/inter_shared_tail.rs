@@ -47,9 +47,7 @@ pub(crate) fn parse_inter_shared_tail<O: SyntaxObserver>(
     mfh: Option<&MultiFrameHeaderRecord>,
     reference_state: Option<&ReferenceHeaderState>,
 ) -> Result<()> {
-    let (Some(filter), Some(inter)) = (seq.filter.as_ref(), seq.inter.as_ref()) else {
-        return stop_unsupported(core, FRAME_HEADER_INFO_FEATURE);
-    };
+    let (filter, inter) = (&seq.filter, &seq.inter);
     let derived_primary = derived_primary_is_none(control, reference_state, frame_type);
     let Some(coded_lossless) = parse_shared_quant_stage(sr, core, seq, mfh, false, |sr, seg| {
         crate::headers::frame::segmentation::parse_inter_segmentation_params_with_reader(
@@ -202,9 +200,7 @@ fn parse_inter_tail_arms<O: SyntaxObserver>(
     coded_lossless: bool,
     reference_state: Option<&ReferenceHeaderState>,
 ) -> Result<()> {
-    let Some(inter) = seq.inter.as_ref() else {
-        return stop_unsupported(core, FRAME_HEADER_INFO_FEATURE);
-    };
+    let inter = &seq.inter;
     let tx_mode = read_tx_mode_with_reader(sr, coded_lossless)?;
     let reference_select = sr.read_flag("reference_select")?;
     let skip_mode_present = sr.read_flag_or(

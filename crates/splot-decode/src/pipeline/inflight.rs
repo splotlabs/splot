@@ -84,7 +84,6 @@ impl<T: ReconSample> RefFrameSlot<T> {
         Self::pending_recycled(
             CurrentFrameWorkspace::new_recycled_for_frame(
                 info,
-                splot_recon::KernelSelection::default(),
                 &mut splot_recon::FramePlaneSamples::default(),
                 true,
             )?,
@@ -255,11 +254,6 @@ impl_spare_planes!(u8, Eight);
 impl_spare_planes!(u16, Ten);
 
 impl InflightRing {
-    #[cfg(test)]
-    pub(crate) fn kernels(&self) -> splot_recon::KernelSelection {
-        self.buffers.kernels()
-    }
-
     def_fns! {
         pub(crate) fn new(depth: NonZeroUsize, buffers: Arc<DecodeBuffers>, threads: usize) -> Self => Self {
             buffers, capacity: depth.get(), entries: VecDeque::with_capacity(depth.get()),
@@ -355,7 +349,7 @@ def_fns! {
         let ws = match ws {
             Some(ws) => ws,
             None => CurrentFrameWorkspace::new_recycled_for_frame(
-                info, buffers.kernels(), &mut splot_recon::FramePlaneSamples::default().with_pool(Some(buffers.planes())), padded,
+                info, &mut splot_recon::FramePlaneSamples::default().with_pool(Some(buffers.planes())), padded,
             )?,
         };
         let (slot, writer) = match frames.take_retired()?.and_then(T::take_slot) {
