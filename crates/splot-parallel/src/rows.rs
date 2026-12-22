@@ -759,6 +759,60 @@ mod tests {
         assert_eq!(burst.ran.load(Ordering::Acquire), 4);
     }
 
+    /// Queues row 1 while the only worker, woken for row 0, is between its scan and its park.
+    struct LateRow {
+        wake: RowWake,
+        driver: std::thread::ThreadId,
+        meet: Barrier,
+        claims: AtomicUsize,
+        ran: AtomicUsize,
+    }
+    impl FrameWork for LateRow {
+        fn claim(&self) -> Option<Claim> {
+            if std::thread::current().id() != self.driver {
+                self.meet.wait();
+                self.meet.wait();
+                return None;
+            }
+            let row = match self.claims.fetch_add(1, Ordering::AcqRel) {
+                0 => {
+                    self.wake.notify_many(1);
+                    self.meet.wait();
+                    1
+                }
+                1 => 0,
+                _ => return None,
+            };
+            Some(Claim { stage: 0, row })
+        }
+        fn run(&self, _: Claim, _: usize) {
+            self.ran.fetch_add(1, Ordering::AcqRel);
+        }
+        fn done(&self) -> bool {
+            self.ran.load(Ordering::Acquire) == 2
+        }
+    }
+
+    #[test]
+    fn row_queued_while_the_only_worker_parks_still_runs() {
+        let sched = RowScheduler::<Arc<LateRow>>::new(threads(1)).unwrap();
+        wait_parked(&sched, 1);
+        let frame = Arc::new(LateRow {
+            wake: sched.wake(),
+            driver: std::thread::current().id(),
+            meet: Barrier::new(2),
+            claims: AtomicUsize::new(0),
+            ran: AtomicUsize::new(0),
+        });
+        sched.push(Arc::clone(&frame));
+        frame.meet.wait();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !frame.done() && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(frame.done(), "row 1 stayed queued beside a parked worker");
+    }
+
     #[test]
     fn wavefront_retires_propagates_failure_and_isolates_schedulers() {
         let (sched, log, mut frames) = (
