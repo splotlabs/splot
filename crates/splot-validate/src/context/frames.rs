@@ -5,7 +5,22 @@
 
 use super::*;
 
-pub(super) type FhCopyRec = (bool, RecordedFrameHeaderBits, TileGroupLayout, Option<u32>);
+pub(super) type FhCopyRec = (bool, RecordedFrameHeaderBits, TileGroupFacts);
+/// The tile layout, `TileSizeBytes` and `use_bru` of a frame.
+pub(super) type TileGroupFacts = (TileGroupLayout, Option<u32>, bool);
+
+/// The facts for the tile groups of a frame with a complete header. A frame with `bru_inactive`
+/// has only trailing bits after its header.
+fn tile_group_facts(core: &FrameHeaderCore) -> Option<TileGroupFacts> {
+    use FrameHeaderParseStatus::{InterHeaderComplete, IntraHeaderComplete};
+    let bru = core.inter.as_ref().map(|i| (i.use_bru, i.bru_inactive));
+    let (use_bru, inactive) = bru.unwrap_or_default();
+    if !matches!(core.status, IntraHeaderComplete | InterHeaderComplete) || inactive == Some(true) {
+        return None;
+    }
+    let tiles = core.tile_info.as_ref()?;
+    Some((tiles.into(), tiles.tile_size_bytes, use_bru == Some(true)))
+}
 
 impl ValidatorContext {
     pub(super) fn observe_frame_bearing_obu(
@@ -231,7 +246,14 @@ fn frame_core_checks(
             );
             return (None, 0);
         }
-        Err(_) => return (None, 0),
+        Err(Error::Unimplemented { .. } | Error::UnexpectedEof { .. }) => return (None, 0),
+        Err(e) => {
+            rep.push(
+                syntax_error_diagnostic(e)
+                    .unwrap_or_else(|| payload_parse_error_diagnostic(e, "5.18.2")),
+            );
+            return (None, 0);
+        }
     };
     check_err!(c.status.is_truncated_in_modeled_region() => rep, off, "frame-header/truncated-frame-header", "6.2.1"; "the OBU payload ends inside the frame header before mandatory frame_header_info() syntax (§5.18.2) could be read (parse stopped: {}); the §6.2.1 OBU payload must contain every mandatory frame-header syntax element", c.status.label());
     if let Some(msg) = c
@@ -274,19 +296,11 @@ fn frame_core_checks(
     if let Some(ti) = c.tile_info.as_ref() {
         frame_tile_info_checks(ti, obu, rep);
         if ty.is_tile_group()
-            && c.status == FrameHeaderParseStatus::IntraHeaderComplete
-            && c.frame_is_intra == Some(true)
+            && let Some(facts) = tile_group_facts(c)
         {
             let mut r = BitReader::new(obu.payload, obu.payload_offset());
             if r.skip_bits(1 + c.consumed_bits).is_ok() {
-                tile_group_structure_checks(
-                    obu,
-                    &mut r,
-                    TileGroupLayout::from(ti),
-                    ti.tile_size_bytes,
-                    true,
-                    rep,
-                );
+                tile_group_structure_checks(obu, &mut r, facts, true, rep);
             }
         }
     }
@@ -298,10 +312,8 @@ fn frame_core_checks(
         frame_ccso_params_checks(ccso, obu, rep);
     }
     let fg_slot = c
-        .sef_film_grain
-        .as_ref()
-        .or_else(|| c.intra_tail.as_ref().map(|t| &t.film_grain))
-        .and_then(|fg| frame_fg_ref_checks(*fg, &st.fg_avail, seq, opt, obu, rep));
+        .film_grain
+        .and_then(|fg| frame_fg_ref_checks(fg, &st.fg_avail, seq, opt, obu, rep));
     if let (Some(nref), Some(rf)) = (
         seq.inter.as_ref().map(|i| u32::from(i.num_ref_frames)),
         c.refresh_frame_flags,
@@ -319,7 +331,7 @@ fn check_fh_copy(obu: &Env<'_>, rec: &FhCopyRec, rep: &mut Rep) {
         return;
     }
     if opt_or!(r.read_bit().ok()) == 0 {
-        tile_group_structure_checks(obu, &mut r, rec.2, rec.3, false, rep);
+        tile_group_structure_checks(obu, &mut r, rec.2, false, rep);
         return;
     }
     let (sb, sbit, nb) = (
@@ -348,7 +360,7 @@ fn check_fh_copy(obu: &Env<'_>, rec: &FhCopyRec, rep: &mut Rep) {
     ) {
         let mut sr = BitReader::new(obu.payload, obu.payload_offset());
         if sr.skip_bits(2u64.saturating_add(nb)).is_ok() {
-            tile_group_structure_checks(obu, &mut sr, rec.2, rec.3, false, rep);
+            tile_group_structure_checks(obu, &mut sr, rec.2, false, rep);
         }
     }
 }
@@ -358,26 +370,23 @@ fn record_first_fh(
     obu: &Env<'_>,
     core: Option<&FrameHeaderCore>,
 ) -> bool {
-    let c =
-        opt_or!(core.filter(|c| c.status == FrameHeaderParseStatus::IntraHeaderComplete) => false);
-    let ti = opt_or!(c.tile_info.as_ref() => false);
+    let c = opt_or!(core => false);
+    let facts = opt_or!(tile_group_facts(c) => false);
     let mut r = BitReader::new(obu.payload, obu.payload_offset());
     if r.read_bit().ok() != Some(1) {
         return false;
     }
-    let (layout, tsb) = (TileGroupLayout::from(ti), ti.tile_size_bytes);
     if let Some(ex) = slot.as_mut() {
         ex.0 = ex.1.record_into(&mut r, c.consumed_bits).is_ok();
         if !ex.0 {
             return false;
         }
-        (ex.2, ex.3) = (layout, tsb);
+        ex.2 = facts;
     } else {
         *slot = Some((
             true,
             opt_or!(RecordedFrameHeaderBits::record(&mut r, c.consumed_bits).ok() => false),
-            layout,
-            tsb,
+            facts,
         ));
     }
     true

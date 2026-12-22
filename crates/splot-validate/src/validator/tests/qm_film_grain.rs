@@ -164,3 +164,39 @@ fn film_grain_and_qm_references_require_a_definition_in_their_layer()
     }
     Ok(())
 }
+
+#[test]
+fn film_grain_references_are_checked_in_inter_frames() {
+    use splot_core::stream::{ParsedBitstream, parse_bitstream_partial};
+    use splot_core::types::ObuType;
+    for (data, grain_frames) in [
+        (
+            &include_bytes!(
+                "../../../../../tests/conformance/vectors/valid/syn-3frame-filmgrain-inter-64x64-10bit.ivf"
+            )[..],
+            3,
+        ),
+        (
+            include_bytes!(
+                "../../../../../tests/conformance/vectors/valid/syn-bru-inactive-filmgrain-8bit.ivf"
+            ),
+            8,
+        ),
+    ] {
+        let ParsedBitstream::Ivf(ivf) = parse_bitstream_partial(data) else {
+            panic!("IVF")
+        };
+        let mut without_models = data.to_vec();
+        for obu in ivf.frames.iter().flat_map(|f| &f.obus) {
+            if obu.header.obu_type == ObuType::FilmGrain {
+                let header = &mut without_models[obu.offset.get() as usize];
+                *header = (*header & 0x83) | (ObuType::Padding.raw() << 2);
+            }
+        }
+        let report = validate(&without_models);
+        let missing = report
+            .errors()
+            .filter(|d| d.rule_id == "frame-header/film-grain-model-unavailable");
+        assert_eq!(missing.count(), grain_frames);
+    }
+}

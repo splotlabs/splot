@@ -88,7 +88,6 @@ pub_structs! {
         pub tip_global_mv: Option<TipGlobalMv>,
         pub tip_interpolation_filter: Option<InterpolationFilter>,
         pub allow_df_sub_pu: Option<bool>, pub apply_deblocking_filter_tip: Option<bool>,
-        pub tip_film_grain: Option<super::tail::FilmGrainConfig>,
         pub opfl_refine_type: Option<u32>, pub max_drl_bits_minus_1: Option<u32>,
         pub mv_precision: Option<MvPrecision>, pub force_integer_mv: Option<bool>,
         pub interpolation_filter: Option<InterpolationFilter>,

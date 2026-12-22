@@ -163,10 +163,16 @@ impl Drop for CloseGuard<'_> {
     }
 }
 
-struct AbortOnUnwind;
+/// Aborts the process when a panic unwinds through its scope.
+///
+/// Hold it where unwinding would leave another thread waiting for ever or reading lent memory.
+#[derive(Debug)]
+pub struct AbortOnUnwind;
 
 impl Drop for AbortOnUnwind {
     fn drop(&mut self) {
-        std::process::abort();
+        if std::thread::panicking() {
+            std::process::abort();
+        }
     }
 }

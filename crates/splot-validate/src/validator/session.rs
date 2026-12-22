@@ -43,6 +43,8 @@ pub enum SessionError {
 ///
 /// A rule that compares an OBU with earlier ones uses at most the last 1024 applicable events,
 /// for example random access points. A later violation against an older event has no finding.
+/// One OBU can violate a rule with many earlier events. Its finding for the layer and the rule has
+/// the first violation and the number of the others.
 ///
 /// [`Validator::validate_reader_with_evidence`]: crate::Validator::validate_reader_with_evidence
 pub struct ValidationSession {

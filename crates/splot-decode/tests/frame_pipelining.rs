@@ -12,6 +12,10 @@ use parking_lot::{Condvar, Mutex};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use common::{push_obu, temporal_units};
+use splot_core::annexb::parse_annex_b_obus;
+use splot_core::obu::ObuHeader;
+use splot_core::types::ObuType;
 use splot_decode::{
     DecodeContext, DecodeDiagnosticReport, DecodeError as E, DecodeLimitName,
     DecodeLimitThreshold as LimT, DecodeLimits, DecodeOptions as Opt, DecodeRuntimeConfig,
@@ -74,6 +78,18 @@ helpers! {
 }
 
 test_fns! {
+    fn a_broken_show_existing_frame_follows_the_pictures_already_due() {
+        let units: Vec<_> = temporal_units(TIP).into_iter().filter(|u| !u.is_empty()).collect();
+        let (mut bytes, obus) = (units[0].clone(), parse_annex_b_obus(&units[1]).unwrap());
+        for obu in &obus[..7] { push_obu(&mut bytes, obu.header, obu.payload); }
+        push_obu(&mut bytes, obus[0].header, &[]);
+        push_obu(&mut bytes, ObuHeader { obu_type: ObuType::RegularSef, ..obus[6].header }, &[]);
+        let mut out = Vec::new();
+        let err = d1().decode_raw_bytes(&bytes, Opt::DEFAULT, &mut out).unwrap_err();
+        assert!(matches!(err, E::MalformedSource { .. }), "{err}");
+        assert_eq!(out.len(), 3 * 64 * 64 * 3 / 2);
+    }
+
     fn raw_hash_y4m_and_delay_resolution_match_depth_one() {
         let (s, o) = (d1(), Opt::DEFAULT);
         let digests = |c: &DecodeContext, b: &[u8]| -> Vec<String> { c.decode_frame_report_bytes(b, o, common::picture_digest).unwrap().frames.into_iter().map(|f| f.value).collect() };

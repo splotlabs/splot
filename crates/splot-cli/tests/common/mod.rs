@@ -8,7 +8,7 @@ use std::process::Output;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
-pub(crate) const PLANABLE_CLOSED_LOOP_KEY: &[u8] = &[0x01, 0x10];
+pub(crate) const PLANABLE_CLOSED_LOOP_KEY: &[u8] = &[0x01, 0x08, 0x01, 0x10];
 
 pub(crate) fn read_dir_names(path: &Path) -> Vec<String> {
     let mut entries: Vec<_> = std::fs::read_dir(path)

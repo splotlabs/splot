@@ -529,7 +529,7 @@ int splot_open(struct SplotDecoder **out,
 // Returns:
 // - `SPLOT_OK`: the whole unit was accepted and copied (or `size == 0`).
 // - `SPLOT_EAGAIN`: the input queue is full; no bytes were accepted.
-// - `SPLOT_EINVAL`: `decoder` is null/unaligned, or `size > 0` with null `data` or `size > PTRDIFF_MAX`.
+// - `SPLOT_EINVAL`: `decoder` is null/unaligned, `props` is unaligned, or `size > 0` with null `data` or `size > PTRDIFF_MAX`.
 // - `SPLOT_EDECODE`: an asynchronous decode failure ended the session (reported once; later calls return `SPLOT_ESTATE` until `splot_flush`), or the unit exceeds the input byte limit (rejected synchronously without enqueuing; `splot_flush` resets the byte counter).
 // - `SPLOT_ESTATE`: the decoder is draining (after `splot_drain`) or an earlier `SPLOT_EDECODE` was already reported; call `splot_flush` to start a new session.
 //
@@ -542,7 +542,7 @@ int splot_send_data(struct SplotDecoder *decoder,
 
 // Marks end of input so held units finish decoding and `splot_get_picture` / `splot_wait_picture` return all remaining pictures followed by `SPLOT_EOF`.
 //
-// Calling `splot_drain` repeatedly is idempotent and does not clear a failed session. After `splot_drain`, `splot_send_data` returns `SPLOT_ESTATE` (or an unreported `SPLOT_EDECODE` once) until `splot_flush`.
+// A null or unaligned `decoder` has no effect. Calling `splot_drain` repeatedly is idempotent and does not clear a failed session. After `splot_drain`, `splot_send_data` returns `SPLOT_ESTATE` (or an unreported `SPLOT_EDECODE` once) until `splot_flush`.
 //
 // # Safety
 // `decoder` is null or points to an open decoder (serialized with all other calls on the same handle).
@@ -550,7 +550,7 @@ void splot_drain(struct SplotDecoder *decoder);
 
 // Discards all queued input and unread output pictures and starts a new session on the same worker threads and sample storage, for seeking or to recover after `SPLOT_EDECODE`.
 //
-// May wait for frames currently in decode to finish (in-flight frame tasks are not interrupted mid-frame). Clears draining and failed states, clears any diagnostic retained for `splot_decoder_error`, resets input byte limits, and restores any initial external atlas layouts supplied to `splot_open_with_atlases`. Decoding resumes at a temporal unit starting a random-access point (a sequence header with a closed-loop key, open-loop key, or RAS frame). Pictures already returned stay valid until released with `splot_picture_unref`.
+// A null or unaligned `decoder` has no effect. May wait for frames currently in decode to finish (in-flight frame tasks are not interrupted mid-frame). Clears draining and failed states, clears any diagnostic retained for `splot_decoder_error`, resets input byte limits, and restores any initial external atlas layouts supplied to `splot_open_with_atlases`. Decoding resumes at a temporal unit starting a random-access point (a sequence header with a closed-loop key, open-loop key, or RAS frame). Pictures already returned stay valid until released with `splot_picture_unref`.
 //
 // # Safety
 // `decoder` is null or points to an open decoder (serialized with all other calls on the same handle).
@@ -637,7 +637,7 @@ void splot_picture_unref(struct SplotPicture *picture);
 
 // Stops worker threads, frees the decoder, and sets `*decoder` to `NULL`.
 //
-// May wait for worker shutdown. Safe on null `decoder` or `*decoder == NULL`. Pictures already returned stay valid until released with `splot_picture_unref`.
+// May wait for worker shutdown. Safe on null or unaligned `decoder` or `*decoder == NULL`. Pictures already returned stay valid until released with `splot_picture_unref`.
 //
 // # Safety
 // `decoder` is null or points to a null handle or an open decoder handle (not accessed concurrently by any other thread).

@@ -40,6 +40,27 @@ pub(crate) fn switch_frame_rps_truncated_inside_ref_frame_idx(nref: u32) -> Vec<
 }
 
 #[test]
+fn a_qm_index_past_the_coded_sets_is_an_error() {
+    let frame = |qm_index| {
+        let mut fb = Bits::default();
+        clk_frame_until_tile_info(&mut fb, 16, 16, (8, 8));
+        tbits! { fb; bit(1), f(100, 9), bit(1), zeros(8 * 3), bit(1), f(2, 2) }
+        for _ in 0..3 {
+            tbits! { fb; f(15, 4), bit(1) }
+        }
+        fb.bit(0);
+        for _ in 0..8 {
+            fb.f(qm_index, 2);
+        }
+        annex_b_obu(CLK_HEADER, &fb.into_bytes())
+    };
+    let base = td_and_frame_core_seq(FrameCoreSeq::base());
+    let rule = "frame-header/qm-index-out-of-range";
+    chk!(sec rule, "6.17.2"; &base, frame(3));
+    chk!(noerrs &[rule]; &base, frame(2));
+}
+
+#[test]
 fn frame_tile_qm_cases_1() {
     let mut fb = Bits::default();
     clk_frame_until_tile_info(&mut fb, 4160, 16, (13, 8));

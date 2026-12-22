@@ -251,8 +251,8 @@ impl EncoderReferences {
             self.buffer.invalidate_all();
         }
         self.buffer.prepare_for_frame(core.obu_type, true);
-        let update = frame_ref_update_from_core(core, ByteOffset::new(0), mlayer, tlayer)
-            .map_err(rule("reference update"))?;
+        let update =
+            frame_ref_update_from_core(core, mlayer, tlayer).map_err(rule("reference update"))?;
         let index = (0..=self.frames.len())
             .find(|&index| !self.buffer.retains(index))
             .unwrap_or(self.frames.len());

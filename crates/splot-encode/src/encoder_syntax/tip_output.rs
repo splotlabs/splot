@@ -65,7 +65,6 @@ impl EncoderReferences {
         self.buffer.prepare_for_frame(core.obu_type, true);
         let update = frame_ref_update_from_core(
             core,
-            ByteOffset::new(0),
             EmbeddedLayerId::from_bits(0),
             splot_core::types::TemporalLayerId::BASE,
         )

@@ -449,7 +449,7 @@ fn inspect_json_exposes_frame_header_core() {
     );
     chk(
         c,
-        r#"{"payload_kind":"frame_header_core","status":"intra_header_complete","frame_type":"key","frame_is_intra":true,"show_existing_frame":false,"frame_size":{"width":16,"height":16},"tile_layout":{"reuse_tile_info":false,"tile_cols":1,"tile_rows":1,"tile_cols_log2":0,"tile_rows_log2":0,"context_update_tile_id":0},"quantization":{"base_q_idx":100,"delta_q_y_dc":0,"diff_uv_delta":false},"segmentation":{"segmentation_enabled":false,"enabled_features":[]},"qm_params":{"using_qmatrix":false,"levels":[]},"delta_q":{"delta_q_present":false,"delta_q_res":0},"lossless":{"coded_lossless":false,"has_lossless_segment":false,"allow_tcq":false,"allow_parity_hiding":false},"deblocking":{"apply_deblocking_filter":[false,false,false,false]},"gdf":{"gdf_frame_enable":false},"cdef":{"cdef_frame_enable":false},"lr":{"uses_lr":false,"loop_restoration_size":[64,32,32]},"intra_tail":{"tx_mode":"tx_mode_largest","reference_select":false,"skip_mode_present":false,"allow_bawp":false,"use_global_motion":false,"film_grain":{"apply_grain":false}}}"#,
+        r#"{"payload_kind":"frame_header_core","status":"intra_header_complete","frame_type":"key","frame_is_intra":true,"show_existing_frame":false,"frame_size":{"width":16,"height":16},"tile_layout":{"reuse_tile_info":false,"tile_cols":1,"tile_rows":1,"tile_cols_log2":0,"tile_rows_log2":0,"context_update_tile_id":0},"quantization":{"base_q_idx":100,"delta_q_y_dc":0,"diff_uv_delta":false},"segmentation":{"segmentation_enabled":false,"enabled_features":[]},"qm_params":{"using_qmatrix":false,"levels":[]},"delta_q":{"delta_q_present":false,"delta_q_res":0},"lossless":{"coded_lossless":false,"has_lossless_segment":false,"allow_tcq":false,"allow_parity_hiding":false},"deblocking":{"apply_deblocking_filter":[false,false,false,false]},"gdf":{"gdf_frame_enable":false},"cdef":{"cdef_frame_enable":false},"lr":{"uses_lr":false,"loop_restoration_size":[64,32,32]},"intra_tail":{"tx_mode":"tx_mode_largest","reference_select":false,"skip_mode_present":false,"allow_bawp":false,"use_global_motion":false},"film_grain":{"apply_grain":false}}"#,
     );
     chk(
         s,
@@ -485,7 +485,7 @@ fn inspect_json_exposes_mfh_backed_frame_header_core() {
     );
     chk(
         c,
-        r#"{"payload_kind":"frame_header_core","status":"intra_header_complete","cur_mfh_id":1,"frame_type":"key","frame_is_intra":true,"frame_size":{"width":16,"height":16},"tile_layout":{"tile_cols":1,"tile_rows":1},"quantization":{"base_q_idx":100},"segmentation":{"segmentation_enabled":false},"deblocking":{"apply_deblocking_filter":[false,false,false,false]},"gdf":{"gdf_frame_enable":false},"cdef":{"cdef_frame_enable":false},"lr":{"uses_lr":false},"intra_tail":{"tx_mode":"tx_mode_largest","reduced_tx_set":2,"film_grain":{"apply_grain":false}}}"#,
+        r#"{"payload_kind":"frame_header_core","status":"intra_header_complete","cur_mfh_id":1,"frame_type":"key","frame_is_intra":true,"frame_size":{"width":16,"height":16},"tile_layout":{"tile_cols":1,"tile_rows":1},"quantization":{"base_q_idx":100},"segmentation":{"segmentation_enabled":false},"deblocking":{"apply_deblocking_filter":[false,false,false,false]},"gdf":{"gdf_frame_enable":false},"cdef":{"cdef_frame_enable":false},"lr":{"uses_lr":false},"intra_tail":{"tx_mode":"tx_mode_largest","reduced_tx_set":2},"film_grain":{"apply_grain":false}}"#,
     );
 }
 
