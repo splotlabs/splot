@@ -47,6 +47,11 @@ jobs:
           [dependencies]
           splot-core = { path = "$GITHUB_WORKSPACE/crates/splot-core" }
           splot-decode = { path = "$GITHUB_WORKSPACE/crates/splot-decode" }
+
+          # Landing pads and local LTO double the build time.
+          [profile.release]
+          lto = "off"
+          panic = "abort"
           MANIFEST
           # Keep the pinned toolchain outside the checkout without its x86-64-v3 flags.
           toolchain=$(rustup show active-toolchain | cut -d' ' -f1)

@@ -191,5 +191,8 @@ test = false
 doc = false
 bench = false
 
+# Instrumented builds take twice as long with local LTO and level 3.
 [profile.release]
 debug = 1
+lto = "off"
+opt-level = 2
