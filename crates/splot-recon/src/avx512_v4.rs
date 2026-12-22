@@ -11,9 +11,8 @@
 use core::arch::x86_64::{
     __m128i, __m256i, __m512i, _mm_loadu_si128, _mm_setzero_si128, _mm_storeu_si128,
     _mm256_and_si256, _mm256_loadu_si256, _mm256_set1_epi32, _mm256_setzero_si256,
-    _mm256_storeu_si256, _mm512_castsi128_si512, _mm512_i32gather_epi32, _mm512_i32gather_epi64,
-    _mm512_inserti32x4, _mm512_loadu_si512, _mm512_min_epu32, _mm512_set1_epi32,
-    _mm512_setzero_si512, _mm512_storeu_si512,
+    _mm256_storeu_si256, _mm512_castsi128_si512, _mm512_i32gather_epi64, _mm512_inserti32x4,
+    _mm512_loadu_si512, _mm512_setzero_si512, _mm512_storeu_si512,
 };
 
 use splot_core::simd::Avx512V4;
@@ -24,7 +23,7 @@ use crate::PlaneSlice;
 use crate::ccso_filter::CcsoRowConfig;
 use crate::dequant_process::DequantBlockParams;
 use crate::film_grain::avx512::StripeV4Params;
-use crate::film_grain::{ChromaMix, NoiseParams, SCALING_LUT_LEN, ScaleLut};
+use crate::film_grain::{ChromaMix, NoiseParams, ScaleLut};
 use crate::intra_directional_angle::lines::{LineFilter, PADDED_LEN as DIR_PADDED_LEN};
 use crate::intra_smooth::{IntraSmoothMode, LANE_LEN as SMOOTH_LANE_LEN};
 use crate::inverse_transform_2d_8bit::{FlatDequant, InverseTransformAdd};
@@ -146,13 +145,6 @@ pub(crate) fn pack_i128x4(r0: __m128i, r1: __m128i, r2: __m128i, r3: __m128i) ->
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-pub(crate) fn gather_i32x16(table: &[i32; SCALING_LUT_LEN], idx: __m512i) -> __m512i {
-    let clamped = _mm512_min_epu32(idx, _mm512_set1_epi32((SCALING_LUT_LEN - 1) as i32));
-    unsafe { _mm512_i32gather_epi32::<4>(clamped, table.as_ptr().cast()) } // SAFETY: unsigned min clamps every lane within table bounds.
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 pub(crate) fn gather_u64x8<const N: usize>(table: &[[u8; 8]; N], rows: __m256i) -> __m512i {
     const { assert!(N.is_power_of_two() && N <= 1 << 30) };
     let masked = _mm256_and_si256(rows, _mm256_set1_epi32(N as i32 - 1));
@@ -201,8 +193,8 @@ v4_entries! {
     fn add_constant_u8_rows(samples: &mut [u8], geom: (usize, usize, usize, usize), residual: i32) -> bool => crate::blend_recon_avx512::add_constant_u8_rows_v4;
     fn refinemv_search_bytes(windows: [&[u8]; 2], geometry: [usize; 2], allow_center: bool) -> (i32, i32) => crate::subpel_mc::search_avx512::search_bytes_v4;
     fn refinemv_window_u8(source: &[u8], at: [usize; 2], size: [usize; 2], phases: [u8; 2], output: &mut [u8]) -> bool => crate::subpel_mc::search_avx512::window_u8_v4;
-    fn film_grain_stripe_u8(src_samples: &[u8], src_stride: usize, luma_samples: &[u8], luma_stride: usize, dst_samples: &mut [u8], dst_stride: usize, fresh_stripe: &[i16], old_stripe: &[i16], stripe_width: usize, noise_scratch: &mut [i16], index_scratch: &mut [i16], lut: &ScaleLut, cfg: StripeV4Params) => crate::film_grain::avx512::apply_stripe_u8_v4;
-    fn film_grain_stripe_u16(src_samples: &[u16], src_stride: usize, luma_samples: &[u16], luma_stride: usize, dst_samples: &mut [u16], dst_stride: usize, fresh_stripe: &[i16], old_stripe: &[i16], stripe_width: usize, noise_scratch: &mut [i16], index_scratch: &mut [i16], lut: &ScaleLut, cfg: StripeV4Params) => crate::film_grain::avx512::apply_stripe_u16_v4;
+    fn film_grain_stripe_u8(src_samples: &[u8], src_stride: usize, luma_samples: &[u8], luma_stride: usize, dst_samples: &mut [u8], dst_stride: usize, fresh_stripe: &[i16], old_stripe: &[i16], stripe_width: usize, noise_scratch: &mut [i16], lut: &ScaleLut, cfg: StripeV4Params) => crate::film_grain::avx512::apply_stripe_u8_v4;
+    fn film_grain_stripe_u16(src_samples: &[u16], src_stride: usize, luma_samples: &[u16], luma_stride: usize, dst_samples: &mut [u16], dst_stride: usize, fresh_stripe: &[i16], old_stripe: &[i16], stripe_width: usize, noise_scratch: &mut [i16], lut: &ScaleLut, cfg: StripeV4Params) => crate::film_grain::avx512::apply_stripe_u16_v4;
     fn film_grain_blend_row(output: &mut [i16], old: &[i16], new: &[i16], weights: [i16; 2], range: (i32, i32)) => crate::film_grain::avx512::blend_noise_row_v4;
     fn film_grain_chroma_index_u8(index: &mut [i16], chroma: &[u8], luma: &[u8], sub_x: usize, mix: Option<ChromaMix>, max_index: i32) => crate::film_grain::avx512::chroma_index_row_v4_u8;
     fn film_grain_chroma_index_u16(index: &mut [i16], chroma: &[u16], luma: &[u16], sub_x: usize, mix: Option<ChromaMix>, max_index: i32) => crate::film_grain::avx512::chroma_index_row_v4_u16;
@@ -211,8 +203,6 @@ v4_entries! {
     fn film_grain_add_noise_u16(dst: &mut [u16], src: &[u16], scale: &[i16], noise: &[i16], params: NoiseParams) => crate::film_grain::avx512::add_noise_row_v4_u16;
     fn film_grain_add_luma_u8(dst: &mut [u8], src: &[u8], lut: &ScaleLut, noise: &[i16], params: NoiseParams) => crate::film_grain::avx512::add_luma_noise_row_v4_u8;
     fn film_grain_add_luma_u16(dst: &mut [u16], src: &[u16], lut: &ScaleLut, noise: &[i16], params: NoiseParams) => crate::film_grain::avx512::add_luma_noise_row_v4_u16;
-    fn film_grain_add_wide_u8(dst: &mut [u8], src: &[u8], index: Option<&[i16]>, noise: &[i16], coarse: &[i32; SCALING_LUT_LEN], bit_depth: u8, params: NoiseParams) => crate::film_grain::avx512::add_wide_scale_noise_row_v4_u8;
-    fn film_grain_add_wide_u16(dst: &mut [u16], src: &[u16], index: Option<&[i16]>, noise: &[i16], coarse: &[i32; SCALING_LUT_LEN], bit_depth: u8, params: NoiseParams) => crate::film_grain::avx512::add_wide_scale_noise_row_v4_u16;
     fn wienerns_downsample_u8(mode: u8, output: &mut [u16], output_stride: usize, source: &[&[u8]], scale_y: usize) -> bool => crate::wienerns_chroma_filter::avx512::downsample_window_u8_v4;
     fn ccso_unit_u16(dst: &mut [u16], dst_geom: (usize, usize, usize), luma: &[u16], luma_geom: (usize, usize, usize, usize), y_range: (usize, usize), col_span: (usize, usize), luma_y_clamp: (usize, usize), sub_y: usize, bo_only: bool, config: &CcsoRowConfig) -> bool => crate::ccso_filter::avx512::ccso_unit_u16_v4;
     fn sample_peak_u16(samples: &[u16], max: u16) -> bool => crate::sample_range::u16_peak_exceeds_v4;

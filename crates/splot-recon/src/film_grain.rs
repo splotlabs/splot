@@ -7,7 +7,7 @@ use fearless_simd::{Simd, i16x8, i16x16, i16x32, i32x8, prelude::*, u8x16, u8x32
 
 use splot_core::headers::film_grain::{FilmGrainModel, FilmGrainScalingPoint};
 
-use crate::error::{len_err, ovf};
+use crate::error::{len_err, ovf, param_err};
 use crate::{
     DecodedFrame, DecodedFrameInfo, FramePlaneSamples, FramePlanes, Plane, PlaneId, PlaneRect,
     PlaneSize, ReconError, ReconSample, Result,
@@ -17,7 +17,7 @@ use crate::{
 pub(crate) mod avx512;
 mod scale;
 mod template;
-use scale::{add_luma_noise_row, add_wide_scale_noise_row, scale_index_row};
+use scale::{add_luma_noise_row, scale_index_row};
 use template::{GrainTemplates, generate_grain};
 
 const LUMA_GRAIN_WIDTH: usize = 82;
@@ -261,11 +261,10 @@ fn synthesize<S: Simd, T: ReconSample>(
         )
     });
     let (min_value, max_luma, max_chroma) = output_ranges(grain, bit_depth);
-    let noise: [Option<PlaneNoise>; 3] = core::array::from_fn(|p| {
-        (p < num_planes)
-            .then(|| plane_noise(model, p, bit_depth, max_luma, max_chroma))
-            .flatten()
-    });
+    let mut noise: [Option<PlaneNoise>; 3] = [const { None }; 3];
+    for (p, slot) in noise[..num_planes].iter_mut().enumerate() {
+        *slot = plane_noise(model, p, bit_depth, max_luma, max_chroma)?;
+    }
     for (p, output) in outputs[..num_planes].iter_mut().enumerate() {
         if noise[p].is_none() {
             let w = geometry.widths[p];
@@ -382,7 +381,6 @@ fn synthesize<S: Simd, T: ReconSample>(
                                 old_stripe,
                                 stripe_width,
                                 &mut scratch.noise,
-                                &mut scratch.index,
                                 &plane_noise.lut,
                                 cfg,
                             );
@@ -404,7 +402,6 @@ fn synthesize<S: Simd, T: ReconSample>(
                                 old_stripe,
                                 stripe_width,
                                 &mut scratch.noise,
-                                &mut scratch.index,
                                 &plane_noise.lut,
                                 cfg,
                             );
@@ -476,38 +473,9 @@ fn synthesize<S: Simd, T: ReconSample>(
                         plane_noise.mix,
                         bit_depth,
                     )?;
-                    match &lut.table {
-                        ScaleTable::Flat(_) | ScaleTable::Bytes { .. } => {
-                            let scale = &mut scratch.scale[..plane_width];
-                            scale_index_row(simd, row_kernels, scale, index, lut);
-                            add_noise_row(
-                                simd,
-                                row_kernels,
-                                output,
-                                src,
-                                scale,
-                                noise_row,
-                                params,
-                            )?;
-                        }
-                        ScaleTable::Wide {
-                            planes,
-                            coarse,
-                            tail,
-                        } => add_wide_scale_noise_row(
-                            simd,
-                            row_kernels,
-                            output,
-                            src,
-                            Some(index),
-                            noise_row,
-                            planes,
-                            coarse,
-                            *tail,
-                            lut.bit_depth,
-                            params,
-                        )?,
-                    }
+                    let scale = &mut scratch.scale[..plane_width];
+                    scale_index_row(simd, row_kernels, scale, index, lut);
+                    add_noise_row(simd, row_kernels, output, src, scale, noise_row, params)?;
                 }
             }
         }
@@ -526,14 +494,14 @@ fn plane_noise(
     bit_depth: u8,
     max_luma: i32,
     max_chroma: i32,
-) -> Option<PlaneNoise> {
+) -> Result<Option<PlaneNoise>> {
     let active = match plane {
         0 => model.num_y_points > 0,
         1 => model.num_cb_points > 0 || model.chroma_scaling_from_luma,
         _ => model.num_cr_points > 0 || model.chroma_scaling_from_luma,
     };
     if !active {
-        return None;
+        return Ok(None);
     }
     let points = scaling_points_for_plane(model, plane);
     let mix = (plane > 0 && !model.chroma_scaling_from_luma).then(|| {
@@ -548,11 +516,11 @@ fn plane_noise(
             offset: (i32::from(offset.unwrap_or(256)) - 256) << (bit_depth - 8),
         }
     });
-    Some(PlaneNoise {
-        lut: ScaleLut::from_points(points, bit_depth),
+    Ok(Some(PlaneNoise {
+        lut: ScaleLut::from_points(points, bit_depth)?,
         max: if plane == 0 { max_luma } else { max_chroma },
         mix,
-    })
+    }))
 }
 
 #[derive(Clone, Copy)]
@@ -570,11 +538,6 @@ pub(super) enum ScaleTable {
         table: [u8; 256],
         packed: Option<PackedScaleLut>,
     },
-    Wide {
-        planes: Box<[[u8; 256]; 4]>,
-        coarse: Box<[i32; SCALING_LUT_LEN]>,
-        tail: i32,
-    },
 }
 
 pub(crate) struct ScaleLut {
@@ -583,32 +546,18 @@ pub(crate) struct ScaleLut {
 }
 
 impl ScaleLut {
-    fn from_points(points: &[FilmGrainScalingPoint], bit_depth: u8) -> Self {
+    fn from_points(points: &[FilmGrainScalingPoint], bit_depth: u8) -> Result<Self> {
         let mut coarse = [0; SCALING_LUT_LEN];
         init_scaling_lut(points, &mut coarse);
         Self::new(&coarse, bit_depth)
     }
 
-    fn new(coarse: &[i32; SCALING_LUT_LEN], bit_depth: u8) -> Self {
+    fn new(coarse: &[i32; SCALING_LUT_LEN], bit_depth: u8) -> Result<Self> {
         let mut bytes = [0u8; 256];
-        let fits = bit_depth <= 10
-            && coarse[256] == coarse[255]
-            && coarse[..256].iter().zip(&mut bytes).all(|(&value, slot)| {
-                u8::try_from(value).is_ok_and(|byte| {
-                    *slot = byte;
-                    true
-                })
-            });
-        let table = if !fits {
-            let planes = Box::new(core::array::from_fn(|byte| {
-                core::array::from_fn(|i| coarse[i].to_ne_bytes()[byte])
-            }));
-            ScaleTable::Wide {
-                planes,
-                coarse: Box::new(*coarse),
-                tail: coarse[256],
-            }
-        } else if bytes.iter().all(|&b| b == bytes[0]) {
+        for (slot, &value) in bytes.iter_mut().zip(coarse) {
+            *slot = u8::try_from(value).map_err(|_| param_err("film grain scaling function"))?;
+        }
+        let table = if bytes.iter().all(|&b| b == bytes[0]) {
             ScaleTable::Flat(bytes[0])
         } else {
             let packed = (bit_depth > 8)
@@ -639,7 +588,7 @@ impl ScaleLut {
                 packed,
             }
         };
-        Self { table, bit_depth }
+        Ok(Self { table, bit_depth })
     }
 }
 

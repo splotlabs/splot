@@ -6,11 +6,10 @@
 use core::arch::x86_64::*;
 
 use crate::avx512_v4::{
-    gather_i32x16, load_i16x16, load_i16x32, load_u8x16, load_u8x32, load_u8x64, load_u16x16,
-    load_u16x32, store_i16x32, store_u8x16, store_u8x32, store_u16x16, store_u16x32,
+    load_i16x32, load_u8x32, load_u8x64, load_u16x32, store_i16x32, store_u8x32, store_u16x32,
 };
 
-use super::{ChromaMix, NoiseParams, SCALING_LUT_LEN, ScaleLut, ScaleTable};
+use super::{ChromaMix, NoiseParams, ScaleLut, ScaleTable};
 
 /// Parameters for applying one film-grain stripe to a plane on `x86-64-v4`.
 #[derive(Clone, Copy)]
@@ -190,33 +189,9 @@ fn store32_u8(dst: &mut [u8; 32], val: __m512i) {
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn load16_u8_i32(src: &[u8; 16]) -> __m512i {
-    _mm512_cvtepu8_epi32(load_u8x16(src))
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn store16_u8_i32(dst: &mut [u8; 16], val: __m512i) {
-    store_u8x16(dst, _mm512_cvtepi32_epi8(val));
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn luma_avg_u8_64(pairs: &[u8; 64]) -> __m512i {
     let sums = _mm512_maddubs_epi16(load_u8x64(pairs), _mm512_set1_epi8(1));
     _mm512_srli_epi16::<1>(_mm512_add_epi16(sums, _mm512_set1_epi16(1)))
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn load16_u16_i32(src: &[u16; 16]) -> __m512i {
-    _mm512_cvtepu16_epi32(load_u16x16(src))
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn store16_u16_i32(dst: &mut [u16; 16], val: __m512i) {
-    store_u16x16(dst, _mm512_cvtepi32_epi16(val));
 }
 
 #[inline]
@@ -241,58 +216,6 @@ fn luma_avg_u16_64(pairs: &[u16; 64]) -> __m512i {
     _mm512_inserti64x4::<1>(
         _mm512_castsi256_si512(_mm512_cvtepi32_epi16(s0)),
         _mm512_cvtepi32_epi16(s1),
-    )
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn apply_wide16_v4(
-    orig: __m512i,
-    idx_i32: __m512i,
-    grain: __m512i,
-    coarse: &[i32; SCALING_LUT_LEN],
-    bit_depth: u8,
-    params: NoiseParams,
-) -> __m512i {
-    let shift = i32::from(bit_depth - 8);
-    let zero = _mm512_setzero_si512();
-    let max_x = _mm512_set1_epi32(255);
-    let x = if shift == 0 {
-        _mm512_min_epi32(_mm512_max_epi32(idx_i32, zero), max_x)
-    } else {
-        let shift_xmm = _mm_cvtsi32_si128(shift);
-        _mm512_min_epi32(
-            _mm512_max_epi32(_mm512_sra_epi32(idx_i32, shift_xmm), zero),
-            max_x,
-        )
-    };
-    let start = gather_i32x16(coarse, x);
-    let scale = if shift == 0 {
-        start
-    } else {
-        let shift_xmm = _mm_cvtsi32_si128(shift);
-        let hi = gather_i32x16(coarse, _mm512_add_epi32(x, _mm512_set1_epi32(1)));
-        let rem = _mm512_sub_epi32(idx_i32, _mm512_sll_epi32(x, shift_xmm));
-        let round = _mm512_set1_epi32(1_i32 << (shift - 1));
-        let diff = _mm512_sub_epi32(hi, start);
-        let interp = _mm512_sra_epi32(
-            _mm512_add_epi32(_mm512_mullo_epi32(diff, rem), round),
-            shift_xmm,
-        );
-        _mm512_add_epi32(start, interp)
-    };
-    let prod = _mm512_mullo_epi32(scale, grain);
-    let delta = if params.shift == 0 {
-        prod
-    } else {
-        let p_shift = i32::from(params.shift);
-        let p_round = _mm512_set1_epi32(1_i32 << (p_shift - 1));
-        _mm512_sra_epi32(_mm512_add_epi32(prod, p_round), _mm_cvtsi32_si128(p_shift))
-    };
-    let sum = _mm512_add_epi32(orig, delta);
-    _mm512_min_epi32(
-        _mm512_max_epi32(sum, _mm512_set1_epi32(params.min)),
-        _mm512_set1_epi32(params.max),
     )
 }
 
@@ -368,13 +291,10 @@ macro_rules! impl_grain_sample_v4 {
         $force_extra0:expr,
         $load32:ident,
         $store32:ident,
-        $load16_i32:ident,
-        $store16_i32:ident,
         $luma_avg64:ident,
         $chroma_idx:ident,
         $add_noise:ident,
         $add_luma:ident,
-        $add_wide:ident,
         $apply_stripe:ident,
         $luma_bytes_inner:ident,
         $luma_flat_inner:ident,
@@ -684,52 +604,6 @@ macro_rules! impl_grain_sample_v4 {
         }
 
         #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-        pub(crate) fn $add_wide(
-            dst: &mut [$ty],
-            src: &[$ty],
-            index: Option<&[i16]>,
-            noise: &[i16],
-            coarse: &[i32; SCALING_LUT_LEN],
-            bit_depth: u8,
-            params: NoiseParams,
-        ) {
-            let mut len = dst.len().min(src.len()).min(noise.len());
-            if let Some(index) = index {
-                len = len.min(index.len());
-            }
-            if len < 16 {
-                return;
-            }
-            let mut col = 0usize;
-            while col < len {
-                let c = col.min(len - 16);
-                if let (Some(s), Some(ns), Some(out)) = (
-                    src.get(c..).and_then(<[$ty]>::first_chunk::<16>),
-                    noise.get(c..).and_then(<[i16]>::first_chunk::<16>),
-                    dst.get_mut(c..).and_then(<[$ty]>::first_chunk_mut::<16>),
-                ) {
-                    let orig = $load16_i32(s);
-                    let idx_i32 = match index {
-                        Some(index) => {
-                            if let Some(ix) = index.get(c..).and_then(<[i16]>::first_chunk::<16>) {
-                                _mm512_cvtepi16_epi32(load_i16x16(ix))
-                            } else {
-                                break;
-                            }
-                        }
-                        None => orig,
-                    };
-                    let grain = _mm512_cvtepi16_epi32(load_i16x16(ns));
-                    $store16_i32(
-                        out,
-                        apply_wide16_v4(orig, idx_i32, grain, coarse, bit_depth, params),
-                    );
-                }
-                col += 16;
-            }
-        }
-
-        #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
         pub(crate) fn $add_luma(
             dst: &mut [$ty],
             src: &[$ty],
@@ -743,9 +617,6 @@ macro_rules! impl_grain_sample_v4 {
                     let extra = if $force_extra0 { 0 } else { params.extra_bits };
                     let lut_v = build_lut_u16_v4(table, extra);
                     $luma_bytes_inner(dst, src, noise, &lut_v, params);
-                }
-                ScaleTable::Wide { coarse, .. } => {
-                    $add_wide(dst, src, None, noise, coarse, lut.bit_depth, params);
                 }
             }
         }
@@ -763,7 +634,6 @@ macro_rules! impl_grain_sample_v4 {
             old_stripe: &[i16],
             stripe_width: usize,
             noise_scratch: &mut [i16],
-            index_scratch: &mut [i16],
             lut: &ScaleLut,
             cfg: StripeV4Params,
         ) {
@@ -779,7 +649,7 @@ macro_rules! impl_grain_sample_v4 {
             };
             let lut_v = match &lut.table {
                 ScaleTable::Bytes { table, .. } => Some(build_lut_u16_v4(table, extra)),
-                _ => None,
+                ScaleTable::Flat(_) => None,
             };
             let mut stripe_row = 0usize;
             while stripe_row < cfg.rows {
@@ -826,17 +696,6 @@ macro_rules! impl_grain_sample_v4 {
                                 $luma_bytes_inner(dst, src, noise_row, lv, cfg.noise_params);
                             }
                         }
-                        ScaleTable::Wide { coarse, .. } => {
-                            $add_wide(
-                                dst,
-                                src,
-                                None,
-                                noise_row,
-                                coarse,
-                                lut.bit_depth,
-                                cfg.noise_params,
-                            );
-                        }
                     }
                 } else {
                     let luma_off = (row << cfg.sub_y) * luma_stride;
@@ -860,19 +719,6 @@ macro_rules! impl_grain_sample_v4 {
                                 );
                             }
                         }
-                        ScaleTable::Wide { coarse, .. } => {
-                            let index = &mut index_scratch[..w];
-                            $chroma_idx(index, src, luma, cfg.sub_x, cfg.mix, max_index);
-                            $add_wide(
-                                dst,
-                                src,
-                                Some(index),
-                                noise_row,
-                                coarse,
-                                lut.bit_depth,
-                                cfg.noise_params,
-                            );
-                        }
                     }
                 }
                 stripe_row += 1;
@@ -886,13 +732,10 @@ impl_grain_sample_v4!(
     true,
     load32_u8,
     store32_u8,
-    load16_u8_i32,
-    store16_u8_i32,
     luma_avg_u8_64,
     chroma_index_row_v4_u8,
     add_noise_row_v4_u8,
     add_luma_noise_row_v4_u8,
-    add_wide_scale_noise_row_v4_u8,
     apply_stripe_u8_v4,
     add_luma_row_bytes_u8_inner,
     add_luma_row_flat_u8_inner,
@@ -904,13 +747,10 @@ impl_grain_sample_v4!(
     false,
     load_u16x32,
     store_u16x32,
-    load16_u16_i32,
-    store16_u16_i32,
     luma_avg_u16_64,
     chroma_index_row_v4_u16,
     add_noise_row_v4_u16,
     add_luma_noise_row_v4_u16,
-    add_wide_scale_noise_row_v4_u16,
     apply_stripe_u16_v4,
     add_luma_row_bytes_u16_inner,
     add_luma_row_flat_u16_inner,
