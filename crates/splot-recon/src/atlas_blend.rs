@@ -449,8 +449,8 @@ mod tests {
         }
         for policy in [SimdPolicy::Auto, SimdPolicy::Sse2, SimdPolicy::Avx2] {
             if let Ok(backend) = resolve_backend(policy) {
-                check_nearest::<u8>(backend.backend(), 255);
-                check_nearest::<u16>(backend.backend(), 1023);
+                check_nearest::<u8>(backend, 255);
+                check_nearest::<u16>(backend, 1023);
             }
         }
     }

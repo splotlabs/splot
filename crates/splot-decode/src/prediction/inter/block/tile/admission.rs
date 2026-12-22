@@ -58,7 +58,7 @@ inter_structs! {
     struct TileRecon[T: ReconSample] {
         batches: Vec<ReconBatch<T>>, unit_count: usize, units_per_row: usize, batches_per_row: usize, batch_count: usize,
         frontier_rows: usize, geometry: Arc<TileGeometry>, commit: Mutex<TileCommit<T>>,
-        info: splot_recon::DecodedFrameInfo, kernels: splot_recon::KernelSelection,
+        info: splot_recon::DecodedFrameInfo,
         bounds: splot_recon::PlaneRect, workers: Arc<InterReconScratchPool<T>>,
         prepass_block_decoded: TileBlockDecodedState, motion: MotionFieldHandle,
         params: TileWalkParams, quantizer: FrameQuantizerSnapshot, temporal: Arc<TemporalMvContext>,
@@ -117,7 +117,7 @@ impl<T: ReconSample> InterReconScratchPool<T> {
     }
 
     inter_fns! {
-        pub(super) fn take_surface(&self, info: splot_recon::DecodedFrameInfo, kernels: splot_recon::KernelSelection, rect: splot_recon::PlaneRect) -> splot_recon::Result<splot_recon::OwnedFrameRect<T>> => {
+        pub(super) fn take_surface(&self, info: splot_recon::DecodedFrameInfo, rect: splot_recon::PlaneRect) -> splot_recon::Result<splot_recon::OwnedFrameRect<T>> => {
             let spare = {
                 let mut free = self.surfaces.lock();
                 let reusable = free.iter().position(|s| {
@@ -126,9 +126,9 @@ impl<T: ReconSample> InterReconScratchPool<T> {
                 });
                 match reusable { Some(i) => Some(free.swap_remove(i)), None => free.pop() }
             };
-            let Some(mut surface) = spare else { return splot_recon::OwnedFrameRect::new(info, kernels, rect, T::default()); };
-            if surface.info() != info || surface.kernels() != kernels || surface.luma_rect() != rect {
-                surface.reshape(info, kernels, rect)?;
+            let Some(mut surface) = spare else { return splot_recon::OwnedFrameRect::new(info, rect, T::default()); };
+            if surface.info() != info || surface.luma_rect() != rect {
+                surface.reshape(info, rect)?;
             }
             poison_reused_surface(&mut surface);
             Ok(surface)
@@ -187,7 +187,7 @@ impl<T: ReconSample> TileRecon<T> {
                             row.temporal = start..ready.temporal.len();
                         } else {
                             let rect = superblock_luma_rect(self.bounds, sb.origin, self.params.sb_h4)?;
-                            let mut own = self.workers.take_surface(self.info, self.kernels, rect).ok();
+                            let mut own = self.workers.take_surface(self.info, rect).ok();
                             if let Some(rect) = own.as_mut() {
                                 let start = ready.temporal.len();
                                 row.surface_written = precompute_recon_row(backend, &mut row.row, &mut CurrentFrameSurface::OwnedRect(rect), tile.tile_offset, (scratch, &mut ready.temporal), &self.prepass_block_decoded, (&self.temporal, &context));
@@ -612,7 +612,7 @@ inter_fns! {
         filter_count: usize, motion_field: TemporalMotionField, motion_handle: MotionFieldHandle,
         temporal_plan: TemporalBandPlan, parse_progress: Arc<super::ParseProgress>,
     ) -> Result<ScheduledTileRecon<T>> => {
-        let (info, kernels) = (progress.info(), progress.kernels());
+        let info = progress.info();
         let PreparedTileMeta { geometry, unit_count, units_per_row, quantizer, resolve_grids, prepass_block_decoded, bounds, resolve_states } =
             prepare_scheduled_tile_meta(&mut reusable.grids, &mut reusable.resolve_states, &params, &sequence, &core, info, motion_field, &motion_handle, &parse_progress)?;
         let mut batches = core::mem::take(&mut reusable.batches);
@@ -641,7 +641,7 @@ inter_fns! {
                     ordered: reusable.ordered.take().unwrap_or_default(), workspace, lent,
                     block_decoded: TileBlockDecodedState::default(), block_decoded_tile: None, decoded_any: false,
                 }),
-                info, kernels, bounds, workers, prepass_block_decoded, motion: motion_handle, params,
+                info, bounds, workers, prepass_block_decoded, motion: motion_handle, params,
                 quantizer, temporal, reference, ref_frame_idx, sequence, core,
                 initial_cdfs: reusable.initial_cdfs.take(),
             },
@@ -825,7 +825,7 @@ mod tests {
             let empty_ref = super::InterReferenceState::<u8>::empty()?;
             let ref_facts = super::super::FrameRefFacts::new(&core, &empty_ref, &[], 0);
             let temporal = super::TemporalMvContext::empty();
-            let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)?.backend();
+            let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)?;
             let (mut scratch, mut block_decoded, mut exp_ord, mut dec_any) = (super::deferred_recon::InterReconScratch::<u8>::default(), super::TileBlockDecodedState::default(), 0, true);
             let shared = super::deferred_recon::ReconShared::new(splot_core::span::ByteOffset::new(0), &temporal, &empty_ref, (&[], &ref_facts), &sequence, &core, false, false, splot_recon::BitDepth::Eight);
             assert!(super::pixel_commit::replay_recon_row(backend, &[], &mut super::ReconRow::default(), &mut Vec::new(), &mut exp_ord, &mut dec_any, true, &mut scratch, None, &mut block_decoded, &shared).is_ok() && exp_ord == 1);
@@ -862,7 +862,7 @@ mod tests {
                 recon: super::TileRecon {
                     batches: vec![batch], unit_count: 1, units_per_row: 1, batches_per_row: 1, batch_count: 1, frontier_rows: 1, geometry: geom,
                     commit: Mutex::new(TileCommit { next: 0, sealed_rows: 0, closed_rows: 0, ordered: Box::default(), workspace: Some(lent), lent: true, block_decoded: super::TileBlockDecodedState::default(), block_decoded_tile: None, decoded_any: false }),
-                    info, kernels: splot_recon::KernelSelection::default(), bounds: splot_recon::PlaneRect::new(0, 0, 64, 64)?,
+                    info, bounds: splot_recon::PlaneRect::new(0, 0, 64, 64)?,
                     workers: Arc::new(super::InterReconScratchPool::new(1)), prepass_block_decoded: super::TileBlockDecodedState::default(),
                     motion: super::MotionFieldHandle::pending_with_layout(MotionFieldLayout::new(16, 16, 16).ok_or("layout")?),
                     params, quantizer: super::FrameQuantizerSnapshot::capture(),
@@ -877,7 +877,7 @@ mod tests {
                 temporal_plan: tc.plan, parse_progress: Arc::new(super::super::ParseProgress::default()), payload: Mutex::new(None),
             };
             assert!(weak.strong_count() > 1);
-            let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)?.backend();
+            let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)?;
             let err = recon.commit(backend, 0).unwrap_err();
             assert!(matches!(err, crate::DecodeError::HeaderState { source: crate::DecodeHeaderStateError::InvalidInterTileTraversalState }));
             let mut ws = super::ScheduledTileWorkspace::default();

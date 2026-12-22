@@ -17,11 +17,11 @@ type TipPlanes = [[i32; TIP_GRID * TIP_GRID]; 3];
 pub(super) const TIP_AVERAGE_WEIGHTS: [i32; 6] = [0, 65_536, 32_768, 21_845, 16_384, 13_107];
 
 fms_fns! {
-    pub(super) fn prepare_tip_field(backend: splot_core::simd::SimdBackend, kernels: splot_recon::KernelSelection, field: &mut ProjectedTemporalMotionField, references: TipReferencePair, step: usize, unit: usize, holes: bool) -> crate::Result<()> => {
+    pub(super) fn prepare_tip_field(backend: splot_core::simd::SimdBackend, field: &mut ProjectedTemporalMotionField, references: TipReferencePair, step: usize, unit: usize, holes: bool) -> crate::Result<()> => {
         splot_core::with_simd!(backend, simd => match step {
-            1 if unit <= 8 => prepare_tip_units::<_, 1, 1>(simd, kernels, field, references, unit, holes),
-            1 => prepare_tip_units::<_, 2, 1>(simd, kernels, field, references, unit, holes),
-            2 => prepare_tip_units::<_, 1, 2>(simd, kernels, field, references, unit, holes),
+            1 if unit <= 8 => prepare_tip_units::<_, 1, 1>(simd, backend, field, references, unit, holes),
+            1 => prepare_tip_units::<_, 2, 1>(simd, backend, field, references, unit, holes),
+            2 => prepare_tip_units::<_, 1, 2>(simd, backend, field, references, unit, holes),
             _ => Err(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState.into()),
         })?;
         fill_temporal_sampling_gaps(field, step, unit);
@@ -29,7 +29,7 @@ fms_fns! {
     };
 
     #[inline(never)]
-    fn prepare_tip_units[S: Simd, const C: usize, const STEP: usize](simd: S, kernels: splot_recon::KernelSelection, field: &mut ProjectedTemporalMotionField, references: TipReferencePair, unit: usize, fill_holes: bool) -> crate::Result<()> => splot_core::in_scope!(simd, {
+    fn prepare_tip_units[S: Simd, const C: usize, const STEP: usize](simd: S, backend: splot_core::simd::SimdBackend, field: &mut ProjectedTemporalMotionField, references: TipReferencePair, unit: usize, fill_holes: bool) -> crate::Result<()> => splot_core::in_scope!(simd, {
         let (width8, height8) = (field.width8, field.height8);
         if unit == 0 || !unit.is_multiple_of(STEP) || unit > 8 * C * STEP || 8 * C > MAX_TIP_UNIT8 || width8.checked_mul(height8) != Some(field.cells.len()) {
             return Err(crate::DecodeHeaderStateError::InvalidInterTemporalMotionState.into());
@@ -86,7 +86,7 @@ fms_fns! {
                     }
                     continue;
                 }
-                if fill_holes && valid_count != (rows * cols) as i32 && !splot_recon::tip_v4::fill_tip_holes_v4(kernels, &mut planes, rows, cols) { fill_tip_holes(simd, &mut planes, rows, cols); }
+                if fill_holes && valid_count != (rows * cols) as i32 && !splot_recon::tip_v4::fill_tip_holes_v4(backend, &mut planes, rows, cols) { fill_tip_holes(simd, &mut planes, rows, cols); }
                 for y in 0..urows {
                     let start = (by + y) * width8 + bx;
                     let cells = &mut field.cells[start..start + ucols];
@@ -267,7 +267,7 @@ mod tests {
                 cells: packed,
             };
             let prepared = crate::baseline_simd!(simd => prepare_tip_units::<_, 1, 1>(
-                simd, splot_recon::KernelSelection::default(), &mut field, references, 8, false,
+                simd, crate::test_support::test_backend(), &mut field, references, 8, false,
             ));
             assert!(prepared.is_ok(), "case {case}: {prepared:?}");
             for (i, (&got, &(valid, mv, offset))) in field.cells.iter().zip(&cells).enumerate() {
@@ -303,7 +303,7 @@ fn kernel_timing_tip_holes() {
         }
     }
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let backend = resolved.backend();
+    let backend = resolved.without_avx512();
     let id = format!("tip.fill-holes.{}", backend.kind());
     for reset in [false, true] {
         let label = if reset {
@@ -354,8 +354,7 @@ fn kernel_timing_tip_prepare() {
     use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
     use std::hint::black_box;
 
-    let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let backend = resolved.backend();
+    let (policy, backend) = crate::kernel_backend::policy_and_backend();
     let references = TipReferencePair {
         past_ref: 0,
         future_ref: 1,
@@ -398,7 +397,12 @@ fn kernel_timing_tip_prepare() {
                             "tip/prepare-with-reset/step{step}/unit{unit}/holes={holes}{suffix}"
                         )
                     };
-                    let route = format!("tip.prepare.step{step}.unit{unit}.{}", backend.kind());
+                    let ran = if holes {
+                        backend
+                    } else {
+                        backend.without_avx512()
+                    };
+                    let route = format!("tip.prepare.step{step}.unit{unit}.{}", ran.kind());
                     let descriptor = format!(
                         r#"{{"version":1,"operation":"tip.prepare","shape":[{width},{height}],"step":{step},"unit":{unit},"holes":{holes},"reset_only":{reset},"ref_offset":4,"samples_per_call":{},"parity":true}}"#,
                         width * height
@@ -414,7 +418,7 @@ fn kernel_timing_tip_prepare() {
                             KernelSource::Composite
                         },
                         requested_policy: policy.as_str(),
-                        resolved_backend: resolved.name(),
+                        resolved_backend: backend.name(),
                         production_dispatch: !reset,
                     };
                     let mut field = seed.clone();
@@ -426,16 +430,8 @@ fn kernel_timing_tip_prepare() {
                         |f| {
                             f.cells.copy_from_slice(black_box(&seed.cells));
                             if !reset {
-                                prepare_tip_field(
-                                    backend,
-                                    splot_recon::KernelSelection::of(resolved),
-                                    f,
-                                    references,
-                                    step,
-                                    unit,
-                                    holes,
-                                )
-                                .unwrap();
+                                prepare_tip_field(backend, f, references, step, unit, holes)
+                                    .unwrap();
                             }
                         },
                         |got, ()| {

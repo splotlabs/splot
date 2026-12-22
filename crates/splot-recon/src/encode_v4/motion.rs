@@ -4,7 +4,7 @@
 //! Pure-L1 `x86-64-v4` AVX-512 encoder motion search kernels (`zmul = 0`):
 //! half-pel `fast_bilinear` and `sad8x8_x4`.
 
-use crate::KernelSelection;
+use splot_core::simd::SimdBackend;
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
@@ -16,7 +16,7 @@ const fn is_halfpel((xf, yf): (u32, u32)) -> bool {
 /// Samples must satisfy `sample <= 16383` (all AV2 8/10-bit inputs `<= 1023`).
 #[inline]
 pub fn fast_bilinear_predict_v4(
-    kernels: KernelSelection,
+    backend: Option<SimdBackend>,
     pred: &[u16],
     pred_stride: usize,
     dst: &mut [u16],
@@ -28,7 +28,7 @@ pub fn fast_bilinear_predict_v4(
     if is_halfpel(frac)
         && ((width >= 32 && width.is_multiple_of(32)) || (width == 16 && height >= 4))
         && height > 0
-        && let Some(v4) = kernels.avx512_v4()
+        && let Some(v4) = backend.and_then(SimdBackend::avx512_v4)
     {
         return crate::avx512_v4::encode_fast_bilinear_predict(
             v4,
@@ -40,7 +40,7 @@ pub fn fast_bilinear_predict_v4(
         );
     }
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = (kernels, pred, pred_stride, dst, width, height, frac);
+    let _ = (backend, pred, pred_stride, dst, width, height, frac);
     false
 }
 
@@ -48,7 +48,7 @@ pub fn fast_bilinear_predict_v4(
 /// Samples must satisfy `sample <= 16383` (all AV2 8/10-bit inputs `<= 1023`).
 #[inline]
 pub fn fast_bilinear_sad_v4(
-    kernels: KernelSelection,
+    backend: Option<SimdBackend>,
     src: (&[u16], usize),
     pred: (&[u16], usize),
     dims: (usize, usize),
@@ -64,7 +64,7 @@ pub fn fast_bilinear_sad_v4(
         && width >= 32
         && width.is_multiple_of(32)
         && height > 0
-        && let Some(v4) = kernels.avx512_v4()
+        && let Some(v4) = backend.and_then(SimdBackend::avx512_v4)
     {
         return crate::avx512_v4::encode_fast_bilinear_sad(
             v4,
@@ -79,7 +79,7 @@ pub fn fast_bilinear_sad_v4(
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = (
-        kernels,
+        backend,
         src,
         src_stride,
         pred,
@@ -95,7 +95,7 @@ pub fn fast_bilinear_sad_v4(
 /// 4-block / 2-block ZMM `vpsadbw` HME 8x8 x 4-offset SAD (`zmul = 0`, `cols >= 4`).
 #[inline]
 pub fn sad8x8_x4_v4(
-    kernels: KernelSelection,
+    backend: Option<SimdBackend>,
     src: &[u8],
     src_stride: usize,
     refs: &[u8],
@@ -107,7 +107,7 @@ pub fn sad8x8_x4_v4(
     if cols >= 4
         && !out.is_empty()
         && out.len().is_multiple_of(cols)
-        && let Some(v4) = kernels.avx512_v4()
+        && let Some(v4) = backend.and_then(SimdBackend::avx512_v4)
     {
         return crate::avx512_v4::encode_sad8x8_x4(
             v4,
@@ -120,7 +120,7 @@ pub fn sad8x8_x4_v4(
         );
     }
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = (kernels, src, src_stride, refs, ref_stride, cols, out);
+    let _ = (backend, src, src_stride, refs, ref_stride, cols, out);
     false
 }
 

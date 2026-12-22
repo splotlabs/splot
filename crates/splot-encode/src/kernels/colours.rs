@@ -200,7 +200,7 @@ fn nearest_kernel<S: Simd>(simd: S, samples: &[u16], colors: &[u16], out: &mut [
     match mids {
         Some(PaletteMidpoints::Pair(mid)) => {
             if !splot_recon::encode_v4::misc::colours_nearest_sorted_v4(
-                crate::kernel_selection(),
+                crate::simd_backend(),
                 samples,
                 &[mid],
                 out,
@@ -210,7 +210,7 @@ fn nearest_kernel<S: Simd>(simd: S, samples: &[u16], colors: &[u16], out: &mut [
         }
         Some(PaletteMidpoints::Sorted { mids, count }) => {
             if !splot_recon::encode_v4::misc::colours_nearest_sorted_v4(
-                crate::kernel_selection(),
+                crate::simd_backend(),
                 samples,
                 &mids[..count],
                 out,

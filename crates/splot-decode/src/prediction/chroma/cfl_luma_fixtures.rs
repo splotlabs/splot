@@ -3,14 +3,14 @@
 
 use super::{CFL_FILTERS_420, Luma420Block, Luma420Kernel, Luma420Rows, luma_token_for};
 use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
-use splot_core::simd::{ResolvedBackend, SimdPolicy};
+use splot_core::simd::{SimdBackend, SimdPolicy};
 
 const STRIDE: usize = 96;
 const ORIGIN: (usize, usize) = (16, 16);
 const GUARD: i16 = -12345;
 
-fn run<const F: usize>((policy, resolved): (SimdPolicy, ResolvedBackend), luma: &[u8]) {
-    let backend = resolved.backend();
+fn run<const F: usize>((policy, resolved): (SimdPolicy, SimdBackend), luma: &[u8]) {
+    let backend = resolved.without_avx512();
     let Some(token) = luma_token_for(backend) else {
         return;
     };

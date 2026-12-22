@@ -68,7 +68,7 @@ pub(crate) fn fast_bilinear_predict(
     frac: (u32, u32),
 ) {
     if splot_recon::encode_v4::motion::fast_bilinear_predict_v4(
-        crate::kernel_selection(),
+        crate::simd_backend(),
         pred,
         pred_stride,
         dst,
@@ -391,7 +391,7 @@ pub(crate) fn fast_bilinear_sad(
     row_step: usize,
 ) -> u64 {
     if let Some(sum) = splot_recon::encode_v4::motion::fast_bilinear_sad_v4(
-        crate::kernel_selection(),
+        crate::simd_backend(),
         (src, src_stride),
         (pred, pred_stride),
         dims,

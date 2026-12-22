@@ -6,7 +6,7 @@
 
 use splot_core::simd::SimdBackend;
 
-use crate::dequant_process::{DequantBlockParams, dequantize_block_with_kernels};
+use crate::dequant_process::{DequantBlockParams, dequantize_block_with};
 use crate::inverse_transform_2d_outer::{InverseTransform2dOuter, inverse_transform_2d_outer_with};
 use crate::reconstruct::reconstruct_add_residual_with;
 use crate::secondary_transform::{
@@ -28,7 +28,6 @@ pub fn reconstruct_transform_block_residual_with<T: ReconSample>(
 ) -> Result<()> {
     reconstruct_transform_block_residual_with_secondary_and_backend(
         backend,
-        crate::KernelSelection::default(),
         prediction,
         quant,
         dequant_params,
@@ -40,10 +39,9 @@ pub fn reconstruct_transform_block_residual_with<T: ReconSample>(
     )
 }
 
-/// Reconstructs one transform block with an optional AV2 § 7.15.3 secondary inverse transform using `backend` and the wider kernels of `kernels`.
+/// Reconstructs one transform block with an optional AV2 § 7.15.3 secondary inverse transform using `backend`.
 pub fn reconstruct_transform_block_residual_with_secondary_and_backend<T: ReconSample>(
     backend: SimdBackend,
-    kernels: crate::KernelSelection,
     prediction: &[T],
     quant: &[i32],
     dequant_params: &DequantBlockParams,
@@ -55,7 +53,6 @@ pub fn reconstruct_transform_block_residual_with_secondary_and_backend<T: ReconS
 ) -> Result<()> {
     let coded = dequantize_with_secondary_and_backend(
         backend,
-        kernels,
         dequant_params,
         quant,
         secondary,
@@ -76,18 +73,17 @@ pub fn reconstruct_transform_block_residual_with_secondary_and_backend<T: ReconS
     )
 }
 
-/// Runs AV2 § 7.14.4 dequantization of `quant` into `dequant`, then the optional § 7.15.3 secondary inverse transform, using `backend` and `kernels`.
+/// Runs AV2 § 7.14.4 dequantization of `quant` into `dequant`, then the optional § 7.15.3 secondary inverse transform, using `backend`.
 #[inline]
 pub fn dequantize_with_secondary_and_backend(
     backend: SimdBackend,
-    kernels: crate::KernelSelection,
     params: &DequantBlockParams,
     quant: &[i32],
     secondary: Option<&SecondaryInverseTransform>,
     dequant: &mut [i32],
 ) -> Result<usize> {
     let Some(secondary) = secondary else {
-        return dequantize_block_with_kernels(backend, kernels, params, quant, dequant);
+        return dequantize_block_with(backend, params, quant, dequant);
     };
     if params.qm.is_none()
         && (params.tx_width, params.tx_height) == (secondary.w, secondary.h)
@@ -96,15 +92,14 @@ pub fn dequantize_with_secondary_and_backend(
         let quantizers = (params.dc_quant, params.ac_quant, params.dq_denom);
         return secondary_inverse_transform_quant_with(
             backend,
-            kernels,
             SecondaryQuant::Raster(quant),
             quantizers,
             secondary,
             SecondaryOutput::Full(dequant),
         );
     }
-    let coded = dequantize_block_with_kernels(backend, kernels, params, quant, dequant)?;
-    secondary_inverse_transform_prefix_with(backend, kernels, dequant, coded, secondary)
+    let coded = dequantize_block_with(backend, params, quant, dequant)?;
+    secondary_inverse_transform_prefix_with(backend, dequant, coded, secondary)
 }
 
 #[cfg(test)]
@@ -127,8 +122,8 @@ mod tests {
 
     #[test]
     fn reconstruct_zero_dc_prefix_secondary_and_backend_parity() {
-        let resv = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).unwrap();
-        let (be, ks) = (resv.backend(), crate::KernelSelection::of(resv));
+        let be = splot_core::simd::SimdBackend::auto().unwrap();
+        let base = be.without_avx512();
         for (log2, na, no) in [(2u32, 16usize, 16usize), (6, 1024, 4096)] {
             let tx = InverseTransform2dOuter::resolve(
                 0,
@@ -256,23 +251,13 @@ mod tests {
                     *val = (seed >> 20) as i32 % 300 - 150;
                 }
                 let (mut fast, mut slow) = (vec![7; bw * bh], vec![0; bw * bh]);
-                let len = dequantize_with_secondary_and_backend(
-                    be,
-                    ks,
-                    &par,
-                    &quant,
-                    Some(&sec),
-                    &mut fast,
-                )
-                .unwrap();
+                let len =
+                    dequantize_with_secondary_and_backend(be, &par, &quant, Some(&sec), &mut fast)
+                        .unwrap();
                 let coded =
                     crate::dequant_process::dequantize_block(&par, &quant, &mut slow).unwrap();
                 let slen = crate::secondary_transform::secondary_inverse_transform_prefix_with(
-                    be,
-                    crate::KernelSelection::default(),
-                    &mut slow,
-                    coded,
-                    &sec,
+                    base, &mut slow, coded, &sec,
                 )
                 .unwrap();
                 assert_eq!(fast[..len], slow[..len]);
@@ -287,11 +272,10 @@ mod tests {
             .map(|idx| if idx < 16 { ((idx * 23) % 61) - 30 } else { 0 })
             .collect();
         let sec = mk_sec(8, 8, 16, false, BitDepth::Eight);
-        let run = |sel| {
+        let run = |be| {
             let (mut dq, mut res, mut out) = (vec![0; 64], vec![0; 64], vec![0u8; 64]);
             reconstruct_transform_block_residual_with_secondary_and_backend(
                 be,
-                sel,
                 &pred,
                 &quant,
                 &par,
@@ -304,7 +288,7 @@ mod tests {
             .unwrap();
             out
         };
-        assert_eq!(run(ks), run(crate::KernelSelection::default()));
+        assert_eq!(run(be), run(base));
         let qp = DequantBlockParams {
             qm: Some(crate::QmDequant {
                 seg_level: 1,
@@ -314,17 +298,14 @@ mod tests {
             }),
             ..par
         };
-        let run_dq = |sel, p: &DequantBlockParams, q: &[i32], s| {
+        let run_dq = |be, p: &DequantBlockParams, q: &[i32], s| {
             let mut dq = vec![i32::MIN; p.tx_width * p.tx_height];
-            let len = dequantize_with_secondary_and_backend(be, sel, p, q, s, &mut dq).unwrap();
+            let len = dequantize_with_secondary_and_backend(be, p, q, s, &mut dq).unwrap();
             assert!(dq[len..].iter().all(|&v| v == i32::MIN));
             (len, Vec::from(&dq[..len])) // splot-copy-ok: test comparison slice
         };
         for (p, s) in [(&par, None), (&qp, None), (&qp, Some(&sec))] {
-            assert_eq!(
-                run_dq(ks, p, &quant, s),
-                run_dq(crate::KernelSelection::default(), p, &quant, s)
-            );
+            assert_eq!(run_dq(be, p, &quant, s), run_dq(base, p, &quant, s));
         }
         let p32 = dq_params(32, 4, 140, BitDepth::Ten);
         let q32 = DequantBlockParams { qm: qp.qm, ..p32 };
@@ -332,8 +313,8 @@ mod tests {
         for p in [&p32, &q32] {
             for qlen in [33usize, 47, 48, 49] {
                 assert_eq!(
-                    run_dq(ks, p, &quant32[..qlen], None),
-                    run_dq(crate::KernelSelection::default(), p, &quant32[..qlen], None)
+                    run_dq(be, p, &quant32[..qlen], None),
+                    run_dq(base, p, &quant32[..qlen], None)
                 );
             }
         }

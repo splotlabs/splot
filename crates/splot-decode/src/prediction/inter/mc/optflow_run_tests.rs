@@ -70,7 +70,7 @@ helpers! {
             let mut unit = block;
             (unit.rect, unit.mvs, unit.has_chroma) = (urect(i), mvs[i], false);
             let at = [unit.rect.luma_x, unit.rect.luma_y].map(|v| v as i32);
-            let luma = LumaReference::pair(sink.info(), splot_recon::KernelSelection::default(), &unit, offset);
+            let luma = LumaReference::pair(sink.info(), &unit, offset);
             crate::test_support::with_auto_backend!(b => {
                 let mut sums = OptflowSums::default();
                 let found = super::super::refinemv::tip_refinemv_optflow_motion_cell(b, &unit, (at, mvs[i]), &mut super::super::TipSearchScratch::default(), &luma, &mut Default::default(), (&mut sums, 0)).unwrap();
@@ -136,7 +136,7 @@ test_fns! {
                     let block = comp_block(&refs, McBlockRect::from_luma_rect(x, y, unit, unit), cands, InterpolationFilter::EightTap, CompoundBlend::default());
                     let (at, size) = ([x as i32, y as i32], [unit; 2]);
                     let area = (at, [unit + 8; 2]);
-                    let luma = LumaReference::pair(info, splot_recon::KernelSelection::default(), &block, ByteOffset::new(0));
+                    let luma = LumaReference::pair(info, &block, ByteOffset::new(0));
                     let ends = fullpel_areas(&luma, at, size, cands, CENTRE_MARGIN)
                         .map(|areas| crate::test_support::with_auto_backend!(b => centre_ends_search(b, areas, size, BitDepth::Eight)));
                     let mut windows = [[0u8; 24 * 24]; 2];

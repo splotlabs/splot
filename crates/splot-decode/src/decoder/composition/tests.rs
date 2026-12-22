@@ -173,7 +173,7 @@ helpers! {
 
 test_fns! {
     fn placement_alpha_background_and_validation() {
-        let be = resolve_backend(SimdPolicy::Auto).unwrap().backend();
+        let be = resolve_backend(SimdPolicy::Auto).unwrap();
         let g444 = geom([4, 2], [4, 2], BitDepth::Eight, PixelFormat::Yuv444);
         let mut work = Storage::default();
         let (a, b) = ([10u8, 20, 30, 40], [100u8, 110, 120, 130]);
@@ -282,7 +282,7 @@ test_fns! {
     }
 
     fn filtered_clipping_chroma_shifts_and_cross_depth_alpha_match_full_segment_policy() {
-        let be = resolve_backend(SimdPolicy::Auto).unwrap().backend();
+        let be = resolve_backend(SimdPolicy::Auto).unwrap();
         let src: Vec<u16> = (0..63).map(|i| ((i * 53 + 17) % 1024) as u16).collect();
         let (full, bg, cg) = (seg(0, 6, 4, 15, 11), geom([24, 18], [24, 18], BitDepth::Ten, PixelFormat::Yuv444), geom([14, 10], [14, 10], BitDepth::Ten, PixelFormat::Yuv444));
         let (g420, g422) = (geom([14, 10], [7, 5], BitDepth::Ten, PixelFormat::Yuv420), geom([16, 6], [8, 6], BitDepth::Ten, PixelFormat::Yuv422));

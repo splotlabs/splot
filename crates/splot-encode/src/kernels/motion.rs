@@ -93,7 +93,7 @@ pub(super) fn sad8x8_x4_simd(
         return;
     }
     if splot_recon::encode_v4::motion::sad8x8_x4_v4(
-        crate::kernel_selection(),
+        crate::simd_backend(),
         src,
         src_stride,
         refs,

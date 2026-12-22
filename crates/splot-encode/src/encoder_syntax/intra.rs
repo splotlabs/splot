@@ -1517,11 +1517,10 @@ impl FastIntraEdges {
             )
             .map_err(rule("fast intra horizontal"))?,
             IntraMode::Paeth => predict_intra_paeth_rect_into_with(
-                self.backend,
                 if w * h >= 1024 {
-                    crate::kernel_selection()
+                    self.backend
                 } else {
-                    splot_recon::KernelSelection::default()
+                    self.backend.without_avx512()
                 },
                 self.bit_depth,
                 self.size,
@@ -1538,7 +1537,6 @@ impl FastIntraEdges {
                 };
                 predict_intra_smooth_rect_into_with(
                     self.backend,
-                    splot_recon::KernelSelection::default(),
                     self.bit_depth,
                     self.size,
                     mode,
@@ -1561,7 +1559,6 @@ impl FastIntraEdges {
                 };
                 predict_intra_directional_angle_rect_into_with(
                     self.backend,
-                    splot_recon::KernelSelection::default(),
                     self.bit_depth,
                     self.size,
                     angle,
@@ -1579,7 +1576,6 @@ impl FastIntraEdges {
                 };
                 predict_intra_middle_directional_angle_rect_into_with(
                     self.backend,
-                    splot_recon::KernelSelection::default(),
                     self.bit_depth,
                     self.size,
                     angle,

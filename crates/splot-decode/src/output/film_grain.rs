@@ -25,20 +25,19 @@ impl PipelineDecodedFrame {
     pub(crate) fn apply_grain(
         &self,
         backend: SimdBackend,
-        kernels: splot_recon::KernelSelection,
         grain: Option<&ActiveFilmGrain>,
         pool: &Arc<PlanePool>,
         spare: Option<Self>,
     ) -> Result<Self> {
         Ok(match (self, spare) {
             (Self::Eight(f), Some(Self::Eight(o))) => {
-                Self::Eight(display(backend, kernels, f, grain, pool, Some(o))?)
+                Self::Eight(display(backend, f, grain, pool, Some(o))?)
             }
             (Self::Ten(f), Some(Self::Ten(o))) => {
-                Self::Ten(display(backend, kernels, f, grain, pool, Some(o))?)
+                Self::Ten(display(backend, f, grain, pool, Some(o))?)
             }
-            (Self::Eight(f), _) => Self::Eight(display(backend, kernels, f, grain, pool, None)?),
-            (Self::Ten(f), _) => Self::Ten(display(backend, kernels, f, grain, pool, None)?),
+            (Self::Eight(f), _) => Self::Eight(display(backend, f, grain, pool, None)?),
+            (Self::Ten(f), _) => Self::Ten(display(backend, f, grain, pool, None)?),
         })
     }
     pub(super) fn recycle_display(
@@ -60,7 +59,6 @@ impl PipelineDecodedFrame {
 }
 fn display<T: ReconSample>(
     backend: SimdBackend,
-    kernels: splot_recon::KernelSelection,
     frame: &SharedFrame<T>,
     grain: Option<&ActiveFilmGrain>,
     pool: &Arc<PlanePool>,
@@ -75,7 +73,6 @@ fn display<T: ReconSample>(
         .unwrap_or_default();
     let grained = splot_recon::apply_film_grain_into_with(
         backend,
-        kernels,
         frame.get(),
         &grain.model,
         grain.grain_seed,

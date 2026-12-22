@@ -19,11 +19,10 @@ macro_rules! error_enums {
             $(#[$meta])*
             $vis enum $name {
                 $(
-                    #[doc = concat!("`", stringify!($var), "`.")]
                     $(#[$vmeta])*
                     $var
                     $( ( $( $(#[$tmeta])* $tup ),* ) )?
-                    $( { $( #[doc = concat!("`", stringify!($f), "`.")] $(#[$fmeta])* $f: $fty ),* } )?,
+                    $( { $( $(#[$fmeta])* $f: $fty ),* } )?,
                 )*
             }
         )*

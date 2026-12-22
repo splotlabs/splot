@@ -46,10 +46,10 @@ macro_rules! pub_getters {
 }
 pub(crate) use pub_getters;
 
-/// Resolves the active host SIMD backend for callers that do not pass one explicitly.
+/// Resolves the active host SIMD backend for callers that do not pass one explicitly, without AVX-512: the session they run in may have excluded it.
 #[inline]
 pub(crate) fn auto_backend() -> Option<splot_core::simd::SimdBackend> {
-    splot_core::simd::SimdBackend::auto()
+    splot_core::simd::SimdBackend::auto().map(splot_core::simd::SimdBackend::without_avx512)
 }
 
 #[cfg(test)]
@@ -156,6 +156,7 @@ mod subpel_mc;
 mod transform_params;
 mod views;
 mod warp_prediction;
+#[cfg(test)]
 mod wide_kernels;
 mod wienerns_chroma_filter;
 mod wienerns_filter;
@@ -202,8 +203,7 @@ pub use dequant::{
 };
 pub use dequant_process::{
     CCTX_MTX, DequantBlockParams, QmDequant, QmFrameLevels, QmUserPlane, dequant_coefficient,
-    dequantize_block_with, dequantize_block_with_kernels, dequantize_cctx_pair_with,
-    dequantize_cctx_pair_with_kernels, qm_weighted_quantizer,
+    dequantize_block_with, dequantize_cctx_pair_with, qm_weighted_quantizer,
 };
 pub use error::{ErrorRect, ErrorSize, ReconError, Result};
 pub use film_grain::{apply_film_grain, apply_film_grain_into_with};
@@ -247,8 +247,7 @@ pub use inverse_transform_2d::{
 pub use inverse_transform_2d_8bit::{FlatDequant, InverseTransformAdd, InverseTransformAddScratch};
 pub use inverse_transform_2d_outer::{
     DpcmDirection, InverseTransform2dOuter, inverse_transform_2d_outer_adjusted_with,
-    inverse_transform_2d_outer_adjusted_with_kernels, inverse_transform_2d_outer_with,
-    inverse_transform_2d_outer_with_scratch_and_backend,
+    inverse_transform_2d_outer_with, inverse_transform_2d_outer_with_scratch_and_backend,
 };
 pub use loop_restoration::{
     LoopRestorationPlaneBounds, LoopRestorationSource, LoopRestorationSourceBounds,
@@ -256,7 +255,7 @@ pub use loop_restoration::{
 };
 pub use optflow::{
     OptflowScratch, OptflowSums, derive_optflow_mv_deltas_into_with, optflow_unit_8x8_with,
-    optflow_unit_8x8_with_kernels, optflow_unit_delta, solve_optflow_units_with,
+    optflow_unit_delta, solve_optflow_units_with,
 };
 pub use pc_wiener::{
     PC_WIENER_CLASSIFY_READ_RADIUS, PC_WIENER_FILTER_TAP_RADIUS, PC_WIENER_FULL_CLASSES,
@@ -286,14 +285,12 @@ pub use subpel_mc::{
     BilinearOverlapCarry, COMPOUND_BIAS_10BIT, CellPlacement, CompoundCells, CompoundPredictor,
     HorizontalFilter, InterpolationFilter, REFINEMV_NEIGHBORS, REFINEMV_SEARCH_AREA, SearchPlane,
     SubpelPredictParams, UnscaledPut, bilinear_area_with, cells_inside, refinemv_area_sad_with,
-    refinemv_search_windows_with, refinemv_search_windows_with_kernels,
-    refinemv_window_centre_with, subpel_compound_block_with, subpel_compound_cells_with,
-    subpel_predict_bilinear_u8_with,
+    refinemv_search_windows_with, refinemv_window_centre_with, subpel_compound_block_with,
+    subpel_compound_cells_with, subpel_predict_bilinear_u8_with,
     subpel_predict_block_compound_average_fast_validated_strided_into_with,
     subpel_predict_block_compound_average_strided_into_with,
     subpel_predict_block_compound_intermediate_into_with, subpel_predict_block_into_with,
-    subpel_predict_block_strided_into_with, subpel_predict_block_strided_into_with_kernels,
-    subpel_put_block_with,
+    subpel_predict_block_strided_into_with, subpel_put_block_with,
 };
 pub use transform_params::{
     TransformPass, dpcm_direction, get_transform_1d_type, transform_shift, tx_size_index,
@@ -303,7 +300,6 @@ pub use warp_prediction::{
     ExtWarpOutput, IDENTITY_WARP_PARAMS, PreparedWarpPrediction, WARPED_BLOCK_SIZE,
     WarpPredictBlockParams, WarpShear, ext_warp_predict_block_with, warp_predict_block_into_with,
 };
-pub use wide_kernels::KernelSelection;
 pub use wienerns_chroma_filter::{
     WIENER_NS_CHROMA_COEFFS, WIENER_NS_CHROMA_TAP_RADIUS, WIENER_NS_CONFIG_UV,
     WienerNsChromaFilter, WienerNsChromaLumaWindow, WienerNsChromaScratch,
@@ -317,8 +313,7 @@ pub use wienerns_filter::{
 pub use workspace::{
     CurrentFrameIntraEdges, CurrentFramePlane, CurrentFrameRect, CurrentFrameSurface,
     CurrentFrameWorkspace, InterIntraMode, IntraBlockFrame, OwnedFrameRect, PaddedPlaneMut,
-    wedge_mask_into_with, wedge_mask_into_with_kernels, wedge_mask_rows, wedge_mask_strided,
-    wedge_mask_unit,
+    wedge_mask_into_with, wedge_mask_rows, wedge_mask_strided, wedge_mask_unit,
 };
 pub use y4m::{
     Y4mChromaTag, Y4mError, Y4mFrameFormat, Y4mFrameHeader, Y4mFrameRate, Y4mResult,
