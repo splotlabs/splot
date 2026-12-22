@@ -49,7 +49,7 @@
 //! An absent value means that the stream did not show it, and not that it has the default.
 //! Examples are [`StreamInfo::color`], a frame header without its sequence header, and
 //! [`RandomAccess::is_sufficient`]. Configuration from outside the stream comes in through
-//! [`Parser::provide_sequence_header`] and [`Parser::expect_external_configuration`].
+//! [`Parser::provide_sequence_header`].
 //!
 //! # Limits
 //!
