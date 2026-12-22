@@ -805,14 +805,7 @@ mod tests {
     #[test]
     fn sums_and_peaks_match_scalar_oracle_across_lengths_and_extremes() {
         let backend = crate::test_backend();
-        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
-        let mut selections = vec![KernelSelection::default()];
-        #[cfg(target_arch = "x86_64")]
-        if let Some(_v4) = crate::wide_kernels::test_support::native_avx512() {
-            let resolved = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Avx512)
-                .expect("avx512 host");
-            selections.push(KernelSelection::of(resolved));
-        }
+        let selections: Vec<_> = crate::wide_kernels::test_support::kernel_selections().collect();
         let mut state = 0x9E37_79B9_7F4A_7C15u64;
         let mut next_u16 = || {
             state ^= state << 13;

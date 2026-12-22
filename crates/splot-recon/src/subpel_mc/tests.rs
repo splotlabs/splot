@@ -3,10 +3,11 @@
 
 use super::*;
 use crate::error::ReconError;
-use subpel_predict_block_compound_average_fast_validated_strided_into_with as fast_avg;
-use subpel_predict_block_compound_average_strided_into_with as avg_into;
-use subpel_predict_block_compound_intermediate_into_with as comp_into;
-use subpel_predict_block_strided_into_with as strided_into;
+use crate::wide_kernels::{KernelSelection, test_support::kernel_selections};
+use subpel_predict_block_compound_average_fast_validated_strided_into_with_kernels as fast_avg;
+use subpel_predict_block_compound_average_strided_into_with_kernels as avg_into;
+use subpel_predict_block_compound_intermediate_into_with_kernels as comp_into;
+use subpel_predict_block_strided_into_with_kernels as strided_into;
 
 mod byte_lanes;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -78,22 +79,24 @@ pub(super) fn full_pel_params(
 }
 
 fn pred_block<T: ReconSample>(
+    kernels: KernelSelection,
     view: &PlaneSlice<'_, T>,
     prm: &SubpelPredictParams,
 ) -> Result<Vec<u16>> {
     validate_subpel_params(prm)?;
     let mut out = vec![0; prm.w * prm.h];
-    subpel_predict_block_into_with(crate::test_backend(), view, prm, &mut out)?;
+    strided_into(crate::test_backend(), kernels, view, prm, &mut out, prm.w)?;
     Ok(out)
 }
 
 fn pred_comp<T: ReconSample>(
+    kernels: KernelSelection,
     view: &PlaneSlice<'_, T>,
     prm: &SubpelPredictParams,
 ) -> Result<Vec<i32>> {
     validate_subpel_params(prm)?;
-    let mut out = vec![0; prm.w * prm.h];
-    comp_into(crate::test_backend(), view, prm, None, &mut out, prm.w)?;
+    let (be, mut out) = (crate::test_backend(), vec![0; prm.w * prm.h]);
+    comp_into(be, kernels, view, prm, None, &mut out, prm.w)?;
     Ok(out)
 }
 
@@ -103,6 +106,10 @@ fn lcg(state: &mut u64) -> u32 {
 
 #[test]
 fn subpel_tables_single_ref_and_scaled_match_scalar_oracle() {
+    kernel_selections().for_each(check_tables_single_ref_and_scaled);
+}
+
+fn check_tables_single_ref_and_scaled(kernels: KernelSelection) {
     let half = [
         [0, 2, -14, 76, 76, -14, 2, 0],
         [0, -2, 14, 52, 52, 14, -2, 0],
@@ -170,20 +177,20 @@ fn subpel_tables_single_ref_and_scaled_match_scalar_oracle() {
             };
             if bd == BitDepth::Eight {
                 assert_eq!(
-                    pred_block(&v8, &prm).unwrap(),
+                    pred_block(kernels, &v8, &prm).unwrap(),
                     reference_subpel(&w8, 32, 32, &prm)
                 );
                 assert_eq!(
-                    pred_comp(&v8, &prm).unwrap(),
+                    pred_comp(kernels, &v8, &prm).unwrap(),
                     reference_subpel_compound(&w8, 32, 32, &prm)
                 );
             } else {
                 assert_eq!(
-                    pred_block(&v16, &prm).unwrap(),
+                    pred_block(kernels, &v16, &prm).unwrap(),
                     reference_subpel(&s16, 32, 32, &prm)
                 );
                 assert_eq!(
-                    pred_comp(&v16, &prm).unwrap(),
+                    pred_comp(kernels, &v16, &prm).unwrap(),
                     reference_subpel_compound(&s16, 32, 32, &prm)
                 );
             }
@@ -196,7 +203,7 @@ fn subpel_tables_single_ref_and_scaled_match_scalar_oracle() {
                 (prm.start_x, prm.bit_depth) = (start_x, BitDepth::Eight);
                 let view = PlaneSlice::from_contiguous(&s8, pw, 1024 / pw).unwrap();
                 let mut put = vec![0u8; (w + 1) * h];
-                strided_into(crate::test_backend(), &view, &prm, &mut put, w + 1).unwrap();
+                strided_into(crate::test_backend(), kernels, &view, &prm, &mut put, w + 1).unwrap();
                 let want = reference_subpel(&w8, pw, 1024 / pw, &prm);
                 for (row, want) in put.chunks(w + 1).zip(want.chunks(w)) {
                     assert!(
@@ -207,12 +214,12 @@ fn subpel_tables_single_ref_and_scaled_match_scalar_oracle() {
                 prm.bit_depth = BitDepth::Ten;
                 let view = PlaneSlice::from_contiguous(&s16, pw, 1024 / pw).unwrap();
                 let want = reference_subpel(&s16, pw, 1024 / pw, &prm);
-                assert_eq!(pred_block(&view, &prm).unwrap(), want);
+                assert_eq!(pred_block(kernels, &view, &prm).unwrap(), want);
                 let want = reference_subpel_compound(&s16, pw, 1024 / pw, &prm);
                 assert_eq!(
-                    pred_comp(&view, &prm).unwrap(),
+                    pred_comp(kernels, &view, &prm).unwrap(),
                     want,
-                    "PROBE {w}x{h} pw{pw}"
+                    "{w}x{h} pw{pw}"
                 );
             }
         }
@@ -226,7 +233,7 @@ fn subpel_tables_single_ref_and_scaled_match_scalar_oracle() {
                 ..base
             };
             let preds = reference_subpel_compound(&w8, 32, 32, &prm);
-            assert_eq!(pred_comp(&v8, &prm).unwrap(), preds);
+            assert_eq!(pred_comp(kernels, &v8, &prm).unwrap(), preds);
             negative |= preds.iter().any(|&pred| pred < 0);
         }
     }
@@ -235,6 +242,10 @@ fn subpel_tables_single_ref_and_scaled_match_scalar_oracle() {
 
 #[test]
 fn strided_published_vertical_only_and_u8_paths_match_oracle() {
+    kernel_selections().for_each(check_strided_published_and_u8_paths);
+}
+
+fn check_strided_published_and_u8_paths(kernels: KernelSelection) {
     let be = crate::test_backend();
     let flat_s: Vec<u16> = (0..192).map(|i| (i * 73 % 1024) as u16).collect();
     let strided: Vec<u16> = (0..276)
@@ -254,18 +265,24 @@ fn strided_published_vertical_only_and_u8_paths_match_oracle() {
     };
     assert_eq!(
         pred_block(
+            kernels,
             &PlaneSlice::from_strided(&strided, 23, 16, 12).unwrap(),
             &sp
         )
         .unwrap(),
-        pred_block(&PlaneSlice::from_contiguous(&flat_s, 16, 12).unwrap(), &sp).unwrap()
+        pred_block(
+            kernels,
+            &PlaneSlice::from_contiguous(&flat_s, 16, 12).unwrap(),
+            &sp
+        )
+        .unwrap()
     );
     let pv = PlaneSlice::from_published_strided(&[1u16, 2, 3, 4, 5, 6], 3, 3, 4, 2).unwrap();
     assert_eq!(pv.row(3), &[4, 5, 6][..]);
     let p12: Vec<u16> = (0..32).map(|i| if i < 16 { 1 } else { 2 }).collect();
     let p12v = PlaneSlice::from_published_strided(&p12, 16, 16, 16, 2).unwrap();
     let p12p = full_pel_params(InterpolationFilter::Bilinear, 8, 4, 0, 8, 16, 16);
-    assert_eq!(pred_block(&p12v, &p12p).unwrap(), vec![2; 32]);
+    assert_eq!(pred_block(kernels, &p12v, &p12p).unwrap(), vec![2; 32]);
     let u8s: Vec<u8> = (0usize..5760)
         .map(|i| {
             if (i / 80 * 5 + i % 80 * 3).is_multiple_of(7) {
@@ -307,9 +324,9 @@ fn strided_published_vertical_only_and_u8_paths_match_oracle() {
             vec![0x5au8; st * bh + 3],
             vec![0i32; bw * bh],
         );
-        strided_into(be, &uview, &prm, &mut exp, st).unwrap();
-        strided_into(be, &uview, &prm, &mut act, st).unwrap();
-        comp_into(be, &uview, &prm, None, &mut comp, bw).unwrap();
+        strided_into(be, kernels, &uview, &prm, &mut exp, st).unwrap();
+        strided_into(be, kernels, &uview, &prm, &mut act, st).unwrap();
+        comp_into(be, kernels, &uview, &prm, None, &mut comp, bw).unwrap();
         assert_eq!(comp, reference_subpel_compound(&wide, 80, 72, &prm));
         for row in 0..bh {
             let er = &exp[row * st..row * st + bw];
@@ -333,6 +350,10 @@ fn strided_published_vertical_only_and_u8_paths_match_oracle() {
 
 #[test]
 fn compound_and_validation_match_oracle() {
+    kernel_selections().for_each(check_compound_and_validation);
+}
+
+fn check_compound_and_validation(kernels: KernelSelection) {
     let be = crate::test_backend();
     let s16: Vec<u16> = (0..1152)
         .map(|i| ((i * 73 + (i / 48) * 29) % 1024) as u16)
@@ -352,12 +373,12 @@ fn compound_and_validation_match_oracle() {
             ..p4
         },
     ] {
-        assert!(pred_block(&v16, &bad).is_err());
+        assert!(pred_block(kernels, &v16, &bad).is_err());
     }
-    assert!(strided_into(be, &v8, &p4, &mut [0u8; 32], 3).is_err());
-    assert!(strided_into(be, &v8, &p4, &mut [0u8; 15], 4).is_err());
+    assert!(strided_into(be, kernels, &v8, &p4, &mut [0u8; 32], 3).is_err());
+    assert!(strided_into(be, kernels, &v8, &p4, &mut [0u8; 15], 4).is_err());
     assert!(subpel_predict_block_into_with(be, &v16, &p4, &mut [0u16; 15]).is_err());
-    assert!(comp_into(be, &v16, &p4, None, &mut [0i32; 64], 3).is_err());
+    assert!(comp_into(be, kernels, &v16, &p4, None, &mut [0i32; 64], 3).is_err());
     assert!(
         PlaneSlice::from_contiguous(&s16[..15], 4, 4).is_err()
             && PlaneSlice::from_contiguous(&s16[..0], 0, 4).is_err()
@@ -383,7 +404,7 @@ fn compound_and_validation_match_oracle() {
             bw + 5,
         );
         let pred0_n: Vec<i16> = pred0.iter().map(|&pv| pv as i16).collect();
-        let pred0_10_n: Vec<i16> = pred0
+        let pred10_n: Vec<i16> = pred0
             .iter()
             .map(|&pv| (pv - COMPOUND_BIAS_10BIT) as i16)
             .collect();
@@ -404,7 +425,7 @@ fn compound_and_validation_match_oracle() {
             };
             let pred1 = reference_subpel_compound(&s16, 48, 24, &prm);
             let mut c10_n = vec![0i16; bw * bh];
-            comp_into(be, &v16, &prm, None, &mut c10_n, bw).unwrap();
+            comp_into(be, kernels, &v16, &prm, None, &mut c10_n, bw).unwrap();
             assert!(
                 c10_n
                     .iter()
@@ -415,34 +436,34 @@ fn compound_and_validation_match_oracle() {
                 bit_depth: BitDepth::Eight,
                 ..prm
             };
-            assert!(comp_into(be, &v16, &p8_bad, None, &mut c10_n, bw).is_err());
+            assert!(comp_into(be, kernels, &v16, &p8_bad, None, &mut c10_n, bw).is_err());
             let p8 = SubpelPredictParams {
                 bit_depth: BitDepth::Eight,
                 ..prm
             };
-            let pred1_8 = pred_comp(&v8, &p8).unwrap();
+            let pred1_8 = pred_comp(kernels, &v8, &p8).unwrap();
             for wt in [0i16, 8, 12, 16] {
                 let want =
                     blend_compound_average_weighted(&pred0, &pred1, BitDepth::Ten, wt).unwrap();
                 let want8 =
                     blend_compound_average_weighted(&pred0, &pred1_8, BitDepth::Eight, wt).unwrap();
-                let (mut o16, mut o16_n, mut o8a, mut o8n) = (
+                let (mut o16, mut o16n, mut o8a, mut o8n) = (
                     vec![u16::MAX; st * bh + 2],
                     vec![u16::MAX; st * bh + 2],
                     vec![u8::MAX; st * bh],
                     vec![u8::MAX; st * bh],
                 );
-                avg_into(be, &v16, &prm, &pred0, wt, None, &mut o16, st).unwrap();
-                avg_into(be, &v16, &prm, &pred0_10_n, wt, None, &mut o16_n, st).unwrap();
-                avg_into(be, &v8, &p8, &pred0, wt, None, &mut o8a, st).unwrap();
-                avg_into(be, &v8, &p8, &pred0_n, wt, None, &mut o8n, st).unwrap();
+                avg_into(be, kernels, &v16, &prm, &pred0, wt, None, &mut o16, st).unwrap();
+                avg_into(be, kernels, &v16, &prm, &pred10_n, wt, None, &mut o16n, st).unwrap();
+                avg_into(be, kernels, &v8, &p8, &pred0, wt, None, &mut o8a, st).unwrap();
+                avg_into(be, kernels, &v8, &p8, &pred0_n, wt, None, &mut o8n, st).unwrap();
                 for row in 0..bh {
                     assert_eq!(
                         &o16[row * st..row * st + bw],
                         &want[row * bw..(row + 1) * bw]
                     );
                     assert_eq!(
-                        &o16_n[row * st..row * st + bw],
+                        &o16n[row * st..row * st + bw],
                         &o16[row * st..row * st + bw]
                     );
                     assert!(
@@ -485,21 +506,21 @@ fn compound_and_validation_match_oracle() {
     );
     let (mut o16, mut o8) = (vec![1023u16; 152], vec![255u8; 152]);
     let w16 = blend_compound_average_weighted(
-        &pred_comp(&v16, &p0).unwrap(),
-        &pred_comp(&v16, &p1).unwrap(),
+        &pred_comp(kernels, &v16, &p0).unwrap(),
+        &pred_comp(kernels, &v16, &p1).unwrap(),
         BitDepth::Ten,
         12,
     )
     .unwrap();
     let w8 = blend_compound_average_weighted(
-        &pred_comp(&v8, &p0b).unwrap(),
-        &pred_comp(&v8, &p1b).unwrap(),
+        &pred_comp(kernels, &v8, &p0b).unwrap(),
+        &pred_comp(kernels, &v8, &p1b).unwrap(),
         BitDepth::Eight,
         12,
     )
     .unwrap();
-    assert!(fast_avg(be, &v16, &p0, &v16, &p1, 12, &mut o16, 19).unwrap());
-    assert!(fast_avg(be, &v8, &p0b, &v8, &p1b, 12, &mut o8, 19).unwrap());
+    assert!(fast_avg(be, kernels, &v16, &p0, &v16, &p1, 12, &mut o16, 19).unwrap());
+    assert!(fast_avg(be, kernels, &v8, &p0b, &v8, &p1b, 12, &mut o8, 19).unwrap());
     for row in 0..8 {
         assert_eq!(&o16[row * 19..row * 19 + 16], &w16[row * 16..row * 16 + 16]);
         assert!(
@@ -511,7 +532,7 @@ fn compound_and_validation_match_oracle() {
     }
     let bad = SubpelPredictParams { step_x: 1100, ..p0 };
     assert_eq!(
-        fast_avg(be, &v16, &p0, &v16, &bad, 8, &mut o16, 19),
+        fast_avg(be, kernels, &v16, &p0, &v16, &bad, 8, &mut o16, 19),
         Ok(false)
     );
 }
