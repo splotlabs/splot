@@ -398,27 +398,20 @@ pub fn write_sequence_header(writer: &mut BitWriter, header: &SequenceHeader) ->
         if let Some(feature) = header.unimplemented_at {
             return Err(WriteError::UnwritableSequenceHeader { feature });
         }
-        if let Some(feature) = header
-            .tile
-            .as_ref()
-            .and_then(SequenceTileConfig::unimplemented_at)
-        {
+        if let Some(feature) = header.tile.unimplemented_at() {
             return Err(WriteError::UnwritableSequenceHeader { feature });
         }
         let general = &header.general;
         let monochrome = general.chroma_format_idc.is_monochrome();
         let single_picture = general.single_picture_header_flag;
-        let partition = unwrap_config(header.partition.as_ref(), "partition")?;
-        let segment = unwrap_config(header.segment.as_ref(), "segment")?;
-        let intra = unwrap_config(header.intra.as_ref(), "intra")?;
-        let inter = unwrap_config(header.inter.as_ref(), "inter")?;
-        let scc = unwrap_config(header.screen_content.as_ref(), "screen_content")?;
-        let tqe = unwrap_config(
-            header.transform_quant_entropy.as_ref(),
-            "transform_quant_entropy",
-        )?;
-        let filter = unwrap_config(header.filter.as_ref(), "filter")?;
-        let tile = unwrap_config(header.tile.as_ref(), "tile")?;
+        let partition = &header.partition;
+        let segment = &header.segment;
+        let intra = &header.intra;
+        let inter = &header.inter;
+        let scc = &header.screen_content;
+        let tqe = &header.transform_quant_entropy;
+        let filter = &header.filter;
+        let tile = &header.tile;
         let film_grain =
             header
                 .film_grain_params_present
@@ -449,10 +442,6 @@ pub fn write_sequence_header(writer: &mut BitWriter, header: &SequenceHeader) ->
         )?;
         w.write_flag(film_grain)
     })
-}
-
-fn unwrap_config<'a, T>(config: Option<&'a T>, what: &'static str) -> WriteResult<&'a T> {
-    config.ok_or(WriteError::NonCanonicalSequenceValue { what })
 }
 
 #[cfg(test)]

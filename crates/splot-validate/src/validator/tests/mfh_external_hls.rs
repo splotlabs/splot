@@ -47,27 +47,19 @@ fn mfh_external_hls_cases_1() {
     let r5 = validate(&s05);
     assert_err(&r5, mfh_miss);
     assert_warn(&r5, "hls/external-hls-disabled");
-    let r = validate_opts(&s05, &ext_hls_seq(5));
-    assert_no_err(&r, mfh_miss);
-    assert_no_warn(&r, "hls/external-hls-disabled");
-    let r = validate_opts(&s05, &ext_hls_seq(99));
-    assert_err(&r, mfh_miss);
-    assert_no_warn(&r, "hls/external-hls-disabled");
+    for (id, missing) in [(5, false), (4, true)] {
+        let r = validate_opts(&s05, &external_hls::ext_opts(&seq_obu(id)));
+        assert_eq!(has_error(&r, mfh_miss), missing, "{r}");
+        assert_no_warn(&r, "hls/external-hls-disabled");
+    }
     let bare = obus![td(), multi_frame_header_obu(5)];
     check_err(&bare, no_seq);
-    assert_no_errs(&validate_opts(&bare, &ext_hls_seq(5)), &[no_seq, mfh_miss]);
-    assert_err(&validate_opts(&bare, &ext_hls_empty()), no_seq);
-    assert_err(&validate_opts(&bare, &ext_hls_seq(16)), no_seq);
     let mbad = obus![
         td(),
         annex_b_obu(0x04, &sequence_header_payload_with_id(0, 0, 0)),
         annex_b_obu_with_header(&layer_obu_header(6, 0, 1, 0), &[])
     ];
     check_err(&mbad, "sequence-state/mlayer-exceeds-max");
-    assert_no_err(
-        &validate_opts(&mbad, &ext_hls_seq(0)),
-        "sequence-state/mlayer-exceeds-max",
-    );
     let mut bad_seq = sequence_header_payload_with_id(7, 0, 0);
     bad_seq.push(0xFF);
     let base = obus![td(), annex_b_obu(0x04, &sequence_header_payload(0, 0))];

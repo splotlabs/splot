@@ -56,7 +56,6 @@ macro_rules! chk {
     (warn $id:expr; $($p:expr),+ $(,)?) => { assert_warn(&validate(&obus![$($p),+]), $id) };
     (nowarn $id:expr; $($p:expr),+ $(,)?) => { assert_no_warn(&validate(&obus![$($p),+]), $id) };
     (noerrs $ids:expr; $($p:expr),+ $(,)?) => { assert_no_errs(&validate(&obus![$($p),+]), $ids) };
-    (opt $o:expr, ok $id:expr; $($p:expr),+ $(,)?) => { assert_no_err(&validate_opts(&obus![$($p),+], &$o), $id) };
     (opt $o:expr, noerrs $ids:expr; $($p:expr),+ $(,)?) => { assert_no_errs(&validate_opts(&obus![$($p),+], &$o), $ids) };
     (both $e:expr, $n:expr; $($p:expr),+ $(,)?) => {{ let r = validate(&obus![$($p),+]); assert_err(&r, $e); assert_no_err(&r, $n); }};
     (both_sec $e:expr, $s:expr, $n:expr; $($p:expr),+ $(,)?) => {{ let r = validate(&obus![$($p),+]); assert_err_sec(&r, $e, $s); assert_no_err(&r, $n); }};

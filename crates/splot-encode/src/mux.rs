@@ -721,9 +721,7 @@ fn inspect_frame_obu(
         .sequence(seq_id)
         .ok_or_else(|| mux_err(xlayer_u8, "frame references unavailable sequence header"))?;
 
-    let num_refs = seq.inter.as_ref().map_or(8usize, |inter| {
-        usize::from(inter.num_ref_frames).min(REF_SLOTS)
-    });
+    let num_refs = usize::from(seq.inter.num_ref_frames).min(REF_SLOTS);
     if obu_type == ObuType::ClosedLoopKey && first_picture_in_tu {
         ref_order.clk_reset(num_refs);
     } else {
@@ -731,21 +729,19 @@ fn inspect_frame_obu(
     }
     ref_order.prepare_for_frame(obu_type, first_picture_in_tu);
     let mut core = init_core_from_prefix(&prefix, obu_type, first_picture_in_tu);
-    if seq.is_core_ready() {
-        parse_core_body_in_layers(
-            &mut reader,
-            &mut core,
-            seq,
-            mfh_record,
-            Some(ref_order),
-            obu.header.embedded_layer_id,
-            obu.header.temporal_layer_id,
-        )
-        .map_err(|err| Error::MuxInputInvalid {
-            xlayer: xlayer_u8,
-            what: format!("invalid frame header: {err}"),
-        })?;
-    }
+    parse_core_body_in_layers(
+        &mut reader,
+        &mut core,
+        seq,
+        mfh_record,
+        Some(ref_order),
+        obu.header.embedded_layer_id,
+        obu.header.temporal_layer_id,
+    )
+    .map_err(|err| Error::MuxInputInvalid {
+        xlayer: xlayer_u8,
+        what: format!("invalid frame header: {err}"),
+    })?;
     if core.status.is_truncated_in_modeled_region() {
         return Err(mux_err(xlayer_u8, "truncated frame header"));
     }
@@ -764,7 +760,7 @@ fn inspect_frame_obu(
     let frame_h = core
         .frame_size
         .map_or(seq.general.max_frame_height.get(), |s| s.height);
-    let oh_bits = seq.inter.as_ref().map_or(0, |inter| inter.order_hint_bits);
+    let oh_bits = seq.inter.order_hint_bits;
     let dependencies = seq.general.mlayer_dependency_map;
     if let Some(tile_info) = core.tile_info.as_ref() {
         state.observed_max_tile_cols = state.observed_max_tile_cols.max(tile_info.tile_cols);

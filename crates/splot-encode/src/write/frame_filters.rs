@@ -114,12 +114,7 @@ pub fn write_gdf_params(
     geometry: GdfGeometry<'_>,
 ) -> WriteResult<()> {
     writer.draft(|w| {
-        let filter = seq
-            .filter
-            .as_ref()
-            .ok_or(WriteError::UnwritableSequenceHeader {
-                feature: "AV2-5.4.10-SEQUENCE-FILTER-CONFIG",
-            })?;
+        let filter = &seq.filter;
         if coded_lossless || !filter.enable_gdf {
             return reject_fh(
                 params.gdf_frame_enable
@@ -174,12 +169,7 @@ pub fn write_cdef_params(
     seq: &SequenceHeader,
 ) -> WriteResult<()> {
     writer.draft(|w| {
-        let filter = seq
-            .filter
-            .as_ref()
-            .ok_or(WriteError::UnwritableSequenceHeader {
-                feature: "AV2-5.4.10-SEQUENCE-FILTER-CONFIG",
-            })?;
+        let filter = &seq.filter;
         let num_planes = seq.num_planes();
         if coded_lossless || !filter.enable_cdef {
             return reject_fh(

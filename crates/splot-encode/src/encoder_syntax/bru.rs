@@ -212,21 +212,12 @@ impl EncoderReferences {
             resolve_initial_frame_cdfs(core, &self.sequence, &self.state, None, ByteOffset::new(0))
                 .map_err(rule("BRU inactive CDFs"))?;
         let stores_motion = core.refresh_frame_flags.is_some_and(|flags| flags != 0)
-            && self
-                .sequence
-                .inter
-                .as_ref()
-                .is_some_and(|inter| inter.enable_ref_frame_mvs);
+            && self.sequence.inter.enable_ref_frame_mvs;
         let motion = if stores_motion {
             let inter = core.inter.as_ref().ok_or(EncoderSyntaxError::Unsupported(
                 "bru_inactive without inter header",
             ))?;
-            let partition = self
-                .sequence
-                .partition
-                .ok_or(EncoderSyntaxError::Unsupported(
-                    "missing sequence partition",
-                ))?;
+            let partition = self.sequence.partition;
             let frame_is_intra = core
                 .frame_is_intra
                 .ok_or(EncoderSyntaxError::Unsupported("missing frame_is_intra"))?;

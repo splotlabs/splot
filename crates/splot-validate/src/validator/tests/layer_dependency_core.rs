@@ -131,7 +131,6 @@ fn layer_dependency_core_cases_1() {
     chk!(noerrs &[ops_m, ops_t]; td_and_seq_header(0, 1, 1), local_ops_mlayer_obu(0, 0, 0b11, &[0b11, 0b11]));
     chk!(noerrs &[ops_m, ops_t]; td(), local_ops_mlayer_obu(0, 0, 0b10, &[0b1]));
     chk!(cnt ops_m, 1; td(), local_ops_mlayer_obu(0, 0, 0b10, &[0b1]), annex_b_obu(0x04, &sequence_header_payload(1, 1)));
-    chk!(opt ext_hls_seq(5), ok ops_m; td_and_seq_header(0, 1, 1), local_ops_mlayer_obu(0, 0, 0b10, &[0b1]));
     let r = validate(&obus![
         td_and_seq_header(0, 1, 1),
         global_ops_explicit_obu(1, 0, 0b10, &[0b1]),
@@ -160,7 +159,6 @@ fn layer_dependency_core_batch_1() {
     check_sec(&over, rule, "6.8.9");
     chk!(ok rule; td(), local_lcr_obu_with_expected_dims(0, 5, 0b1, &[0b1], &[(16, 8)]), seq_lcr(), clk());
     chk!(ok rule; td(), local_lcr_obu_with_expected_dims(0, 5, 0b1, &[0b1], &[(17, 8)]), seq_lcr());
-    assert_no_err(&validate_opts(&over, &ext_hls_empty()), rule);
     let (t, lcr) = (td(), local_lcr_obu_with_embedded(0, 5, 0b10, &[0b1]));
     let seq_start = (t.len() + lcr.len()) as u64;
     let r = validate(&obus![t, lcr, seq_lcr(), clk()]);
@@ -196,7 +194,6 @@ fn layer_dependency_core_cases_2() {
         multi_frame_header_obu_with_layers(5, 0, 1),
         frame_obu_mfh_ref(CLK_HEADER, 1)
     ];
-    assert_no_errs(&validate_opts(&unavail, &ext_hls_seq(5)), mfh);
     let r2 = validate(&unavail);
     assert_err(&r2, "hls/unavailable-sequence-header");
     assert_no_errs(&r2, mfh);
@@ -234,7 +231,6 @@ fn layer_dependency_core_cases_3() {
     let r1 = validate(&obus![fg_seq(0, 0), sef_with_applied_grain(0)]);
     assert_err(&r1, "frame-header/film-grain-model-unavailable");
     assert_no_errs(&r1, fg_rules);
-    chk!(opt ext_hls_empty(), noerrs fg_rules; fg_seq(0, 1), fg_at_layer(1, 2, 0, 1), sef_with_applied_grain(0));
     chk!(err fg_rules[2]; fg_seq(0, 0), film_grain_obu_bytes(1, 2), super::rap_replay_foundation::clk_intra_frame_applying_grain(0));
     chk!(both "film-grain/chroma-idc-out-of-range", fg_rules[2]; fg_seq(0, 0), film_grain_obu_bytes(1, 4), sef_with_applied_grain(0));
 }

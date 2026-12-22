@@ -39,8 +39,6 @@ const FSC_BSIZE_GROUPS: [usize; 29] = [
     0, 1, 1, 2, 3, 3, 4, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6, 3, 3, 4, 4, 6, 6, 4, 4, 6, 6,
 ];
 pub const CFL_EXPLICIT: u8 = 0;
-/// `cfl_index` value `CFL_DERIVED_ALPHA` (§ 6.19.7.25 Table 6.26).
-pub const CFL_DERIVED_ALPHA: u8 = 1;
 const CFL_MULTI: u8 = 2;
 const CFL_SIGN_ZERO: u8 = 0;
 const BLOCK_4X4: usize = 0;
@@ -120,7 +118,6 @@ impl GeneralIntraChromaToolConfig {
         #[must_use] pub(crate) const fn with_enable_mrls(self, v: bool) -> Self => Self { enable_mrls: v, ..self };
         #[must_use] pub(crate) const fn with_enable_dip(self, v: bool) -> Self => Self { enable_dip: v, ..self };
         #[must_use] pub(crate) const fn with_allow_screen_content_tools(self, v: bool) -> Self => Self { allow_screen_content_tools: v, ..self };
-        #[must_use] pub(crate) const fn disabled() -> Self => Self::new(false, false);
     }
     pub_getters! { "Sets lossless flag." #[must_use] const fn with_lossless(self, lossless: bool) -> Self => Self { lossless, ..self }; }
 }

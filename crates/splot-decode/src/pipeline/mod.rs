@@ -81,11 +81,10 @@ use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType};
 #[cfg(test)]
 use splot_recon::DecodedFrame;
 
-use crate::DecodeIvfFrameContext as IvfFrameContext;
 use crate::bitstream::byte_stream::{
     SourceBytes, SourceUnit, UnitBytes, UnitSource, recycle, runtime_obus, store_obu, unit_obus,
 };
-use crate::bitstream::stream_plan::CandidateScan;
+use crate::bitstream::stream_plan::{CandidateScan, DecodeIvfFrameContext as IvfFrameContext};
 use crate::bitstream::tile_payload::{
     FrameQmScope, FrameUserQmLevels, FrameUserQmScope, GeneralIntraBlockModeError,
     GeneralIntraResidualError,
@@ -306,8 +305,6 @@ def_fns! {
     };
     fn share_sequence(cached: &mut Option<Arc<SequenceHeader>>, seq: &SequenceHeader) -> Arc<SequenceHeader> =>
         Arc::clone(cached.get_or_insert_with(|| Arc::new(seq.clone())));
-    fn require_num_ref_frames(seq: &SequenceHeader) -> Result<usize> =>
-        seq.inter.as_ref().map(|iv| usize::from(iv.num_ref_frames)).ok_or_else(|| invariant("a parsed sequence header has no inter config"));
     #[cfg(feature = "block-evidence")]
     fn select_evidence(session: &DecodeSession, display: ObuLocation, seq_loc: ObuLocation, hdr: splot_core::obu::ObuHeader) -> FrameObservation => FrameObservation {
         blocks: session.block_evidence.as_ref().and_then(|ev| ev.select(PictureProvenance::direct(display, seq_loc), hdr)),
@@ -638,7 +635,7 @@ impl RunCtx<'_, '_> {
             if self.charge_batch()? { return Ok(true); }
             let layer = self.xlayers.active_mut(xlayer)?;
             layer.reference.prepare_for_frame(kind, first_in_tu);
-            let oh_bits = layer.sequence.inter.as_ref().map_or(0, |iv| iv.order_hint_bits);
+            let oh_bits = layer.sequence.inter.order_hint_bits;
             let core = with_sample!(layer.sequence, T, {
                 let state = layer.reference.state::<T>(self.frames)?;
                 inter::parse_validated_inter_frame_core(env, &layer.sequence, &state, first_in_tu, |id| layer.output_effect_state.resolve_mfh_record(env, &layer.sequence, id), ivf_idx)?
@@ -701,7 +698,7 @@ impl RunCtx<'_, '_> {
                     .ok_or_else(|| unsupported_at("missing_sequence_header", env.offset, "decode runtime requires a sequence header before the first RAS frame of an extended layer"))?;
                 let seq = parse_sequence(senv)?;
                 validate_sequence(&seq, senv.offset)?;
-                let num_refs = require_num_ref_frames(&seq)?;
+                let num_refs = usize::from(seq.inter.num_ref_frames);
                 let seq_loc = ObuLocation { user_data: input.props.user_data, offset: ByteOffset::new(senv.offset.get() - input.bytes.view().base()) };
                 self.xlayers.init_layer(xlayer, prefix, seq, senv.offset, seq_loc, num_refs, false, self.grain)?;
                 self.frames.ensure_capacity_for_layers(self.xlayers.len(), self.ring.capacity());
@@ -731,7 +728,7 @@ impl RunCtx<'_, '_> {
                     act = inter::parse_inter_frame_activation(env, &layer.sequence, &state, first_in_tu, ivf_idx)?;
                 }
                 let layer = self.xlayers.active_mut(xlayer)?;
-                let oh_bits = layer.sequence.inter.as_ref().map_or(0, |iv| iv.order_hint_bits);
+                let oh_bits = layer.sequence.inter.order_hint_bits;
                 let core = inter::resolve_inter_frame_core(act, env, &layer.sequence, &state, first_in_tu, |id| layer.output_effect_state.resolve_mfh_record(env, &layer.sequence, id), ivf_idx)?;
                 state.header_state.saved_gm = None;
                 state.header_state.lr_frame_filter_taps = None;
@@ -778,7 +775,7 @@ impl RunCtx<'_, '_> {
             let (grain, seq_loc, tip_qp) = {
                 let layer = self.xlayers.active(xlayer)?;
                 let grain = layer.film_grain_slots.active_for_core(env, &core, &layer.sequence, env.offset)?;
-                let tip_qp = core.obu_type.is_tip_frame() && !layer.sequence.inter.as_ref().is_some_and(|iv| iv.enable_tip_explicit_qp);
+                let tip_qp = core.obu_type.is_tip_frame() && !layer.sequence.inter.enable_tip_explicit_qp;
                 (grain, layer.sequence_location, tip_qp)
             };
             self.xlayers.observe_suffix_for_xlayer(frame_suffix(obus, pos), xlayer)?;
@@ -810,7 +807,7 @@ impl RunCtx<'_, '_> {
             } else {
                 return Err(unsupported_at("missing_sequence_header", env.offset, "decode runtime requires a sequence header before the first frame of an extended layer"));
             };
-            let num_refs = require_num_ref_frames(&seq)?;
+            let num_refs = usize::from(seq.inter.num_ref_frames);
             if !starts_new_seq && let Some(layer) = self.xlayers.get(xlayer) && num_refs != layer.reference.len() {
                 return Err(nonconforming("olk_reference_buffer_size_change", env.offset, "an open-loop key changed NumRefFrames inside the coded video sequence", "7.3.6"));
             }
@@ -856,7 +853,7 @@ impl RunCtx<'_, '_> {
                 (core, user_qm, grain)
             };
             self.xlayers.check_msdo_frame_limits(xlayer, Some(&seq), &core, env.offset)?;
-            self.xlayers.check_tu_doh(xlayer, seq.inter.as_ref().map_or(0, |iv| iv.order_hint_bits), core.display_order_hint(), frame_is_output(&core), env.offset)?;
+            self.xlayers.check_tu_doh(xlayer, seq.inter.order_hint_bits, core.display_order_hint(), frame_is_output(&core), env.offset)?;
             if let Some(obs) = &self.session.observer && let Some(layer) = self.xlayers.get(xlayer) { obs.capture_input(&layer.reference, self.frames); }
             if starts_new_seq && !init_layer {
                 let key_ref = reference_buffer::RuntimeReferenceBuffer::new(num_refs)?;

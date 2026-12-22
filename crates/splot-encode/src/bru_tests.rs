@@ -270,7 +270,7 @@ fn inspect_bru_stream(units: &[Vec<u8>]) -> (bool, Vec<ParsedBruFrame>) {
             ObuType::SequenceHeader => {
                 let mut r = BitReader::new(obu.payload, ByteOffset::new(0));
                 let seq = parse_sequence_header(&mut r).unwrap();
-                enable_bru = seq.inter.as_ref().is_some_and(|i| i.enable_bru);
+                enable_bru = seq.inter.enable_bru;
                 refs = ReferenceHeaderState::empty(16);
                 seq_hdr = Some(seq);
             }

@@ -233,7 +233,7 @@ fn encoder_row_at_finds_each_row_by_its_offset() {
     let mut spans: Vec<_> = selectors
         .iter()
         .map(|&sel| {
-            let row = tile.encoder_row_mut(sel).unwrap();
+            let row = tile.row_mut(sel).unwrap();
             (row.as_ptr().addr(), row.len())
         })
         .collect();

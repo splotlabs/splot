@@ -145,7 +145,6 @@ const LEVEL_8: SeqPtl = SeqPtl {
 
 #[test]
 fn lcr_ptl_batch_1() {
-    use crate::options::{ExternalHlsMode, ExternalHlsSet, ValidationOptions};
     let (clk0, s8) = (
         frame_obu_direct_seq_ref(CLK_HEADER, 0),
         seq_header_ptl_payload(LEVEL_8),
@@ -163,16 +162,6 @@ fn lcr_ptl_batch_1() {
         matches!(offs.as_slice(), [Some(o)] if o.get() < seq_start),
         "{r}"
     );
-    for opts in [
-        ext_hls_empty(),
-        ValidationOptions {
-            external_hls: ExternalHlsMode::Provided(
-                ExternalHlsSet::new().with_operating_point_set(0, 3),
-            ),
-        },
-    ] {
-        assert_no_err(&validate_opts(&bad, &opts), "lcr/ptl-level-exceeds-max");
-    }
     chk_cases! {
         "lcr/ptl-profile-exceeds-max" => [td(), local_lcr_obu_with_ptl(0, 5, 1, 31, 0, 7), seq_header_ptl_payload(SeqPtl { profile: 3, level: 0, ..LEVEL_8 }), &clk0] => true;
         "lcr/ptl-tier-exceeds-max" => [td(), local_lcr_obu_with_ptl(0, 5, 0, 31, 0, 7), seq_header_ptl_payload(SeqPtl { level: 5, tier: 1, ..LEVEL_8 }), &clk0] => true;

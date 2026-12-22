@@ -135,7 +135,6 @@ test_fns! {
         for off in (MULTIREF.len() - 24)..MULTIREF.len() {
             let mut b = MULTIREF.to_vec();
             b[off] ^= 0xff;
-            if DecodeContext::plan_bytes(&b, o).is_err() { continue; }
             let Err(exp) = raw(&s, &b, &o) else { continue; };
             checked += 1;
             for d in [2usize, 4] { assert_eq!(format!("{:?}", raw(&ctx(4, fd(d)), &b, &o).unwrap_err()), format!("{exp:?}")); }
@@ -152,7 +151,7 @@ test_fns! {
         for off in (EIGHT.len() / 4..EIGHT.len() * 3 / 4).step_by(EIGHT.len() / 40) {
             let mut b = EIGHT.to_vec();
             b[off] ^= 0x94;
-            if DecodeContext::plan_bytes(&b, o).is_err() || raw(&s, &b, &o).is_ok() { continue; }
+            if raw(&s, &b, &o).is_ok() { continue; }
             rel += 1;
             for t in [2usize, 3] { raw_timeout(t, fd(2), b.clone()).unwrap_err(); }
         }

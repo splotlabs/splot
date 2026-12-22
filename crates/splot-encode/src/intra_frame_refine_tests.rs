@@ -39,7 +39,7 @@ fn refined_streams_decode_to_the_encoder_recon() {
         let mut config = config(72, 40, bit_depth, 6, 200);
         config.chroma = chroma;
         let (units, expected, cores, coder) = refined_stream(&config);
-        let inter = coder.sequence.inter.unwrap();
+        let inter = coder.sequence.inter;
         assert!(inter.enable_refinemv && inter.enable_opfl_refine == 3);
         let switchable = cores
             .iter()
@@ -315,7 +315,7 @@ fn opfl_refine_choose_emits_mixed_frame_types_and_matches_recon() {
         let coder = IntraFrameCoder::with_preset(&config, with_refine_choose(opfl, 2)).unwrap();
         let (units, expected, cores, coder) =
             super::carry::planned_stream_frames(&config, coder, zoom_then_static_frame, 160, 9);
-        let inter = coder.sequence.inter.unwrap();
+        let inter = coder.sequence.inter;
         assert_eq!(inter.enable_opfl_refine, 3, "{chroma:?}");
         let types: Vec<u32> = cores
             .iter()

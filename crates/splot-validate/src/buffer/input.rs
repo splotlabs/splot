@@ -50,14 +50,7 @@ impl Pending {
         }
         let initial = match general.seq_initial_display_delay_minus_1 {
             Some(delay) => delay,
-            None => {
-                sequence
-                    .inter
-                    .as_ref()
-                    .ok_or(ModelError::MissingPresentation)?
-                    .num_ref_frames
-                    + 1
-            }
+            None => sequence.inter.num_ref_frames + 1,
         };
         let luma_samples = if core.frame_is_intra.ok_or(ModelError::Malformed)? {
             if core

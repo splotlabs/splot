@@ -10,7 +10,7 @@ mod tests {
     use std::num::NonZeroUsize;
     use std::sync::Arc;
 
-    use crate::bitstream::byte_stream::{UnitBytes, plan_byte_stream};
+    use crate::bitstream::byte_stream::UnitBytes;
     use crate::bitstream::tile_payload::FrameQuantizerSnapshot;
     use crate::filters::wienerns_lr::FrameFilterRecords;
     use crate::prediction::inter::{
@@ -77,8 +77,8 @@ mod tests {
             assert_eq!((&a.deblock_blocks, &a.chroma_deblock_blocks, &a.tx_skip_records), (&b.deblock_blocks, &b.chroma_deblock_blocks, &b.tx_skip_records));
         }
 
-        fn key_candidate(bytes: &[u8], options: &DecodeOptions) -> Result<crate::bitstream::stream_plan::DecodePlannedObu, Box<dyn std::error::Error>> {
-            plan_byte_stream(bytes, options)?.frame_candidates_all().find(|o| o.obu_type() == ObuType::ClosedLoopKey).cloned().ok_or_else(|| "missing key candidate".into())
+        fn key_candidate(bytes: &[u8], options: &DecodeOptions) -> Result<crate::DecodePlannedObu, Box<dyn std::error::Error>> {
+            crate::test_support::frame_candidates(bytes, options)?.into_iter().find(|o| o.obu_type() == ObuType::ClosedLoopKey).ok_or_else(|| "missing key candidate".into())
         }
     }
 
@@ -219,7 +219,7 @@ mod tests {
             let (progress_cont, jobs_cont) = start_jobs(&buffers_cont, unit.clone(), ParseProgress::default())?;
             assert_eq!(jobs_cont.initial_chunk_units(0), Some(4));
             let mut sb128_seq = (*sequence).clone();
-            if let Some(p) = &mut sb128_seq.partition { p.use_128x128_superblock = true; }
+            sb128_seq.partition.use_128x128_superblock = true;
             let sb128_geom = FrameDecodeGeometry::new(&core, &sb128_seq, BitDepth::Eight, true)?;
             assert_eq!(sb128_geom.sb_h4(), 32);
             assert_eq!(crate::prediction::inter::frame_walk::tile_chunk_units(0..64, sb128_geom.mi_dimensions().1, sb128_geom.sb_h4()).get(), 2);

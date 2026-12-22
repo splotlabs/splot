@@ -68,9 +68,9 @@ fn arbitrary_seq() -> impl Strategy<Value = SequenceHeader> {
                 ][flt_in.3 as usize];
                 g.seq_tier = if tile_in.4.2 { Tier::High } else { Tier::Main };
                 g.seq_level_idx = LevelIdx::from_bits(tile_in.4.3);
-                let sc = seq.screen_content.as_mut().unwrap();
+                let sc = &mut seq.screen_content;
                 (sc.seq_force_screen_content_tools, sc.seq_force_integer_mv) = (scc.0, scc.1);
-                let ic = seq.inter.as_mut().unwrap();
+                let ic = &mut seq.inter;
                 (
                     ic.num_ref_frames,
                     ic.order_hint_bits,
@@ -107,7 +107,7 @@ fn arbitrary_seq() -> impl Strategy<Value = SequenceHeader> {
                     enabled: true,
                     data: seg_in.4,
                 };
-                seq.segment = Some(SequenceSegmentConfig {
+                seq.segment = SequenceSegmentConfig {
                     seq_seg_info_present_flag: seg_in.0[0],
                     seq_allow_seg_info_change: Some(seg_in.0[1]),
                     enable_ext_seg: seg_in.0[2],
@@ -116,13 +116,13 @@ fn arbitrary_seq() -> impl Strategy<Value = SequenceHeader> {
                         num_segments: seg_in.1.min(MAX_SEGMENTS as u8),
                         features,
                     }),
-                });
-                let p = seq.partition.as_mut().unwrap();
+                };
+                let p = &mut seq.partition;
                 (p.use_128x128_superblock, p.use_256x256_superblock) =
                     (tile_in.3 == 1, tile_in.3 == 2);
-                let tq = seq.transform_quant_entropy.as_mut().unwrap();
+                let tq = &mut seq.transform_quant_entropy;
                 (tq.enable_avg_cdf, tq.avg_cdf_type) = (tile_in.4.0, tile_in.4.1);
-                seq.tile = Some(SequenceTileConfig {
+                seq.tile = SequenceTileConfig {
                     seq_tile_info_present_flag: tile_in.0[0],
                     allow_tile_info_change: Some(tile_in.0[1]),
                     params: tile_in.0[2].then_some(TileParams {
@@ -138,8 +138,8 @@ fn arbitrary_seq() -> impl Strategy<Value = SequenceHeader> {
                     }),
                     seq_sb_col_starts: std::sync::Arc::from(Vec::new()),
                     seq_sb_row_starts: std::sync::Arc::from(Vec::new()),
-                });
-                let f = seq.filter.as_mut().unwrap();
+                };
+                let f = &mut seq.filter;
                 (
                     f.enable_cdef,
                     f.enable_gdf,

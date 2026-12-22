@@ -226,7 +226,7 @@ impl TileLocalIbcSlot {
     def_fns! {
         pub(crate) fn reset_for_tile(&mut self, sequence: &splot_core::headers::sequence::SequenceHeader, core: &FrameHeaderCore, tile_rows: Range<usize>, tile_cols: Range<usize>, sb_h4: usize) => {
             self.phase = if frame_allows_local_intrabc(core) {
-                LocalIbcPhase::Pending(tile_rows, tile_cols, sb_h4, sequence.partition.is_some_and(|p| p.enable_sdp) && core.frame_is_intra == Some(true))
+                LocalIbcPhase::Pending(tile_rows, tile_cols, sb_h4, sequence.partition.enable_sdp && core.frame_is_intra == Some(true))
             } else { LocalIbcPhase::Disabled };
         };
         pub(crate) fn ensure_active(&mut self) -> Result<Option<&mut TileLocalIbcState>> => match &mut self.phase {

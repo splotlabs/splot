@@ -205,11 +205,9 @@ fn push_syntax(obj: &mut JsonObj, parsed: &ParsedObu) {
                 "max_tlayer_id": g.max_tlayer_id.get(), "max_mlayer_id": g.max_mlayer_id.get(),
                 "fully_parsed": seq.is_fully_parsed(), ?"unimplemented_at": seq.unimplemented_at,
                 @"children": jobj! {
-                    "partition": seq.partition.is_some(), "segment": seq.segment.is_some(),
-                    "intra": seq.intra.is_some(), "inter": seq.inter.is_some(),
-                    "screen_content": seq.screen_content.is_some(),
-                    "transform_quant_entropy": seq.transform_quant_entropy.is_some(),
-                    "filter": seq.filter.is_some(), "tile": seq.tile.is_some(),
+                    "partition": true, "segment": true, "intra": true, "inter": true,
+                    "screen_content": true, "transform_quant_entropy": true,
+                    "filter": true, "tile": true,
                     "film_grain_params_present": seq.film_grain_params_present.is_some()
                 }
             });

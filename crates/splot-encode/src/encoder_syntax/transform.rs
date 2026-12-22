@@ -697,7 +697,7 @@ impl IntraTileSyntax {
 
     /// The number of symbols a CDF row codes.
     fn arity(&mut self, selector: TileCdfSelector) -> Result<usize> {
-        let row = self.cdfs.encoder_row_mut(selector);
+        let row = self.cdfs.row_mut(selector);
         Ok(row.map_err(rule("CDF row"))?.len().saturating_sub(1))
     }
 }

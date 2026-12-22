@@ -349,9 +349,9 @@ test_fns! {
     fn extended_segmentation_decode_deinterleave_bounds_and_features() {
         const FIXTURE: &[u8] = include_bytes!("../../../../../tests/conformance/vectors/valid/syn-2frame-global-rotzoom-64x64-q80.ivf");
         let (mut sequence, mut core, _) = super::super::tests::parse_inter_core_for_validation(FIXTURE).unwrap();
-        sequence.segment = Some(splot_core::headers::sequence::SequenceSegmentConfig {
+        sequence.segment = splot_core::headers::sequence::SequenceSegmentConfig {
             enable_ext_seg: true, max_segments: 16, seq_seg_info_present_flag: false, seq_allow_seg_info_change: None, segment_info: None,
-        });
+        };
         let seg = core.segmentation_params.as_mut().unwrap();
         (seg.segmentation_enabled, seg.segmentation_update_map, seg.segmentation_temporal_update, seg.last_active_seg_id) = (true, true, false, 15);
         for (segment, data) in [(8, -30), (15, 20)] { seg.features[segment][SEG_LVL_ALT_Q] = splot_core::segment::SegmentFeature { enabled: true, data }; }

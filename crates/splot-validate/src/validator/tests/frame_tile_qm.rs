@@ -129,7 +129,6 @@ fn frame_tile_qm_cases_1() {
     }
     chk!(sec "frame-header/qm-level-unavailable", "7.3.8.9"; &base, &clk0);
     chk!(sec "frame-header/qm-level-unavailable", "7.3.8.9"; &base, &qm0, td(), &clk0);
-    chk!(opt ext_hls_empty(), ok "frame-header/qm-level-unavailable"; &base, &clk0);
 }
 
 #[test]
@@ -179,7 +178,6 @@ fn frame_tile_qm_batch_3() {
         &intra
     ];
     check_sec(&m1, deps[0], "6.17.6.2");
-    assert_no_errs(&validate_opts(&m1, &ext_hls_empty()), deps);
     chk!(both_sec deps[1], "6.17.6.2", deps[0]; td_and_frame_core_seq(FrameCoreSeq { max_tlayer_id: 1, ..FrameCoreSeq::base() }), qm_default_level_obu_chroma_at_layer(0, 1, 0), &intra);
     chk!(noerrs deps; td_and_frame_core_seq(FrameCoreSeq { max_mlayer_id: 1, max_tlayer_id: 1, ..FrameCoreSeq::base() }), qm_default_level_obu_chroma_at_layer(0, 0, 0), &intra);
     chk!(err "hls/unavailable-sequence-header"; td_and_seq_header(0, 1, 1), frame_obu_direct_seq_ref(CLK_HEADER, 5));

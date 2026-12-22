@@ -225,7 +225,7 @@ fn ext_segmentation_exercises_skip_globalmv_temporal_ext_and_per_segment_qm() {
         let (units, recon, seq, cores, stats) =
             ext_segment_stream(case, quant_matrices, strength, 1);
 
-        let seq_seg = seq.segment.unwrap();
+        let seq_seg = seq.segment;
         assert!(seq_seg.enable_ext_seg, "{name}: enable_ext_seg must be set");
         assert_eq!(seq_seg.max_segments, 16, "{name}: max_segments");
 

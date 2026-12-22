@@ -6,56 +6,11 @@
 use std::collections::BTreeMap;
 
 use splot_core::headers::operating_point_set::OperatingPointSet;
-use splot_core::headers::sequence::{MAX_SEQ_NUM, SequenceHeader, SequenceHeaderId};
+use splot_core::headers::sequence::{SequenceHeader, SequenceHeaderId};
 use splot_core::span::ByteOffset;
 use splot_core::types::ExtendedLayerId;
 
 use crate::Diagnostic;
-
-/// Caller-declared external HLS objects (AV2 § 7.3.8).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ExternalHlsSet {
-    sequence_header_ids: u16,
-    operating_point_sets: [u16; 32],
-}
-
-impl ExternalHlsSet {
-    /// Creates an empty external-HLS set.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-    /// Declares that a sequence header with `seq_header_id` is available externally (AV2 § 7.3.8.6).
-    #[must_use]
-    pub fn with_sequence_header_id(mut self, seq_header_id: u32) -> Self {
-        if seq_header_id < MAX_SEQ_NUM {
-            self.sequence_header_ids |= 1u16 << seq_header_id;
-        }
-        self
-    }
-    #[must_use]
-    pub(crate) fn has_sequence_header(&self, seq_header_id: u32) -> bool {
-        seq_header_id < MAX_SEQ_NUM && (self.sequence_header_ids & (1u16 << seq_header_id)) != 0
-    }
-    #[must_use]
-    pub(crate) fn declares_any_sequence_header(&self) -> bool {
-        self.sequence_header_ids != 0
-    }
-    /// Declares that an operating point set with `ops_id` for `obu_xlayer_id` is available externally (AV2 § 7.3.8.5).
-    #[must_use]
-    pub fn with_operating_point_set(mut self, obu_xlayer_id: u8, ops_id: u8) -> Self {
-        if obu_xlayer_id <= 31 && ops_id <= 15 {
-            self.operating_point_sets[usize::from(obu_xlayer_id)] |= 1u16 << ops_id;
-        }
-        self
-    }
-    #[must_use]
-    pub(crate) fn has_operating_point_set(&self, obu_xlayer_id: u8, ops_id: u8) -> bool {
-        obu_xlayer_id <= 31
-            && ops_id <= 15
-            && (self.operating_point_sets[usize::from(obu_xlayer_id)] & (1u16 << ops_id)) != 0
-    }
-}
 
 /// A validated snapshot of external sequence header and operating point set OBUs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,8 +80,6 @@ pub enum ExternalHlsMode {
     /// No external HLS: only objects included in the bitstream are available.
     #[default]
     Disabled,
-    /// External HLS exists alongside in-band ones.
-    Provided(ExternalHlsSet),
     /// The complete initial external HLS snapshot supplies content for activation and reference checks.
     Objects(ExternalHlsObjects),
 }
@@ -136,41 +89,4 @@ pub enum ExternalHlsMode {
 pub struct ValidationOptions {
     /// Caller-provided external HLS availability (AV2 § 7.3.8).
     pub external_hls: ExternalHlsMode,
-}
-
-impl ValidationOptions {
-    #[must_use]
-    pub(crate) const fn has_external_hls(&self) -> bool {
-        matches!(self.external_hls, ExternalHlsMode::Provided(_))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn external_hls_set_and_default_options() {
-        assert_eq!(
-            ValidationOptions::default().external_hls,
-            ExternalHlsMode::Disabled
-        );
-        let set = ExternalHlsSet::new()
-            .with_sequence_header_id(3)
-            .with_sequence_header_id(7);
-        assert!(
-            set.has_sequence_header(3) && set.has_sequence_header(7) && !set.has_sequence_header(5)
-        );
-        let oob = ExternalHlsSet::new().with_sequence_header_id(MAX_SEQ_NUM);
-        assert!(!oob.has_sequence_header(MAX_SEQ_NUM) && !oob.declares_any_sequence_header());
-        let ops = ExternalHlsSet::new()
-            .with_operating_point_set(31, 5)
-            .with_operating_point_set(2, 0);
-        assert!(ops.has_operating_point_set(31, 5) && ops.has_operating_point_set(2, 0));
-        assert!(!ops.has_operating_point_set(31, 4) && !ops.has_operating_point_set(3, 5));
-        assert!(
-            !ExternalHlsSet::new()
-                .with_operating_point_set(32, 16)
-                .has_operating_point_set(32, 16)
-        );
-    }
 }
