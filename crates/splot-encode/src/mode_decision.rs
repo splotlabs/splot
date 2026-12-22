@@ -363,6 +363,10 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
             }
             self.estimate = false;
             ranked.sort_unstable();
+            #[cfg(feature = "search-observer")]
+            self.coder
+                .work
+                .add(Metric::EstimatePruned, ranked.len() - 2);
             ranked.truncate(2);
             ranked.sort_unstable_by_key(|&(_, index)| index);
             ranked
@@ -421,6 +425,8 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         ranked.sort_unstable();
         #[cfg(test)]
         MDS1_PRUNED.set(MDS1_PRUNED.get() + ranked.len() - keep);
+        #[cfg(feature = "search-observer")]
+        self.coder.work.add(Metric::Mds1Pruned, ranked.len() - keep);
         ranked.truncate(keep);
         if let Some(trace) = &mut self.coder.trace {
             let kept = ranked.iter().map(|&(_, index)| index);
@@ -460,7 +466,17 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         self.coder.candidate = candidate;
         self.coder.trial = true;
         #[cfg(feature = "search-observer")]
-        self.coder.work.choice(Stage::Tried, choice);
+        {
+            self.coder.work.choice(Stage::Tried, choice);
+            let kind = if self.estimate {
+                Metric::EstimateTrial
+            } else if candidate {
+                Metric::DeadzoneTrial
+            } else {
+                Metric::FullTrial
+            };
+            self.coder.work.add(kind, 1);
+        }
         let cost = self.trial(leaf, choice, planes.clone());
         #[cfg(feature = "search-observer")]
         if cost.is_ok() {
@@ -536,6 +552,10 @@ impl TrialCoder<'_, '_> {
             if bru_ref == Some(ref_frame)
                 || (hme_mask != u16::MAX && ref_frame < 16 && (hme_mask >> ref_frame) & 1 == 0)
             {
+                #[cfg(feature = "search-observer")]
+                if bru_ref != Some(ref_frame) {
+                    self.coder.work.add(Metric::RefMask, 1);
+                }
                 searched.push(None);
                 continue;
             }
@@ -560,6 +580,8 @@ impl TrialCoder<'_, '_> {
                 continue;
             };
             if ref_frame < 16 && (searches >> ref_frame) & 1 == 0 {
+                #[cfg(feature = "search-observer")]
+                self.coder.work.add(Metric::RefMask, 1);
                 searched.push(None);
                 continue;
             }
@@ -575,6 +597,8 @@ impl TrialCoder<'_, '_> {
             let found = if use_mv_cache
                 && let Some(cached) = self.modes.get_mv(ref_frame, leaf, pred, seed0)
             {
+                #[cfg(feature = "search-observer")]
+                self.coder.work.add(Metric::MotionCached, 1);
                 cached
             } else {
                 #[cfg(feature = "search-observer")]
@@ -690,6 +714,8 @@ impl TrialCoder<'_, '_> {
         }
         let warp_base = warp_base.filter(|_| self.preset.warp > 0);
         if let (Some(motion), Some((cost, ref_frame, found))) = (self.motion, warp_base) {
+            #[cfg(feature = "search-observer")]
+            self.coder.work.add(Metric::WarpSearch, 1);
             let warps = crate::warp::search(
                 self.syntax,
                 motion,
@@ -697,6 +723,10 @@ impl TrialCoder<'_, '_> {
                 (ref_frame, found, cost),
                 usize::from(self.preset.warp),
             )?;
+            #[cfg(feature = "search-observer")]
+            if !warps.is_empty() {
+                self.coder.work.add(Metric::WarpReturned, 1);
+            }
             let candidate = warps.iter().find_map(|&(_, warp)| match warp {
                 InterPrediction::Warp(modes) if modes.model == WarpModel::Candidate => Some(modes),
                 _ => None,
@@ -1594,6 +1624,13 @@ impl TrialCoder<'_, '_> {
             scored.push(cost.map(|cost| (candidate_class(prediction), cost)));
         }
         let keep = limits.survivors(&scored);
+        #[cfg(feature = "search-observer")]
+        if self.coder.work.active() {
+            self.coder.work.add(
+                Metric::Mds0Pruned,
+                keep.iter().filter(|&&keep| !keep).count(),
+            );
+        }
         #[cfg(test)]
         if !staged_open {
             MDS0_PRUNED.set(MDS0_PRUNED.get() + keep.iter().filter(|&&keep| !keep).count());
@@ -2196,12 +2233,16 @@ impl TrialCoder<'_, '_> {
             return Ok(None);
         }
         let choice = LeafChoice::inter(prediction);
+        #[cfg(feature = "search-observer")]
+        self.coder.work.add(Metric::SkipTrial, 1);
         let cost = self.code_leaf(node, choice)?;
         if !self.coded
             && (u128::from(cost.distortion) << 22) <= u128::from(level) * lambda_q16 * samples
         {
             #[cfg(test)]
             SKIP_EARLY_BREAKOUTS.set(SKIP_EARLY_BREAKOUTS.get() + 1);
+            #[cfg(feature = "search-observer")]
+            self.coder.work.add(Metric::SkipExit, 1);
             return Ok(Some((cost, choice)));
         }
         self.syntax.set_scalar_trial(false);

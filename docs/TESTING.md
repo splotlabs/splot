@@ -188,7 +188,10 @@ For staged search (`fast_md = 1`), `Generated` counts proposals before class ran
 `Reused` counts successful cached evaluations. `ReuseUnsupported` counts rejected cached choices before a fresh search.
 `Scored` excludes unsupported trials and other split errors (`CodingFailure`). Untried choices have no measured loss.
 `Selected` counts search winners before partition selection. `Written` counts in-frame syntax before replacement.
-Other paths use different trial stages. Do not combine their counts with staged results.
+For `fast_md = 0`, `Tried` counts estimates, deadzone trials and full RD trials separately from early skip tests.
+Check `EstimateTrial`, `DeadzoneTrial`, `FullTrial`, `SkipTrial` and `SkipExit`. Keep each search path separate.
+`PaletteSearch` counts color scans. `IbcSearch` counts block vector searches. Both include attempts that return no candidate.
+`WarpReturned` counts searches that supply at least one proposal. `MotionCached` excludes fresh motion searches.
 Missing search counters mean zero only within the selected group. Other search groups have no measurement.
 In `screen` and `motion` reports, `Written`, `Committed` and `Replaced` include every choice category.
 

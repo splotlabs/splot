@@ -295,6 +295,8 @@ impl TrialCoder<'_, '_> {
             return Ok(None);
         }
         let pal_sizes = if self.preset.palette && self.syntax.palette_allowed(leaf) {
+            #[cfg(feature = "search-observer")]
+            self.coder.work.add(Metric::PaletteSearch, 1);
             let distinct = self.coder.palette.count_for_depth(
                 self.coder.source,
                 leaf,

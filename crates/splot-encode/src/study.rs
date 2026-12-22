@@ -51,6 +51,14 @@ impl Scope {
                     | Metric::CodingFailure
                     | Metric::ResidualExit
                     | Metric::SplitTrial
+                    | Metric::Mds0Pruned
+                    | Metric::Mds1Pruned
+                    | Metric::EstimatePruned
+                    | Metric::EstimateTrial
+                    | Metric::DeadzoneTrial
+                    | Metric::FullTrial
+                    | Metric::SkipTrial
+                    | Metric::SkipExit
             ),
             Scope::Screen => matches!(
                 metric,
@@ -65,6 +73,7 @@ impl Scope {
                     | Metric::RefMask
                     | Metric::SadGate
                     | Metric::MotionSearch
+                    | Metric::MotionCached
                     | Metric::WarpSearch
                     | Metric::WarpReturned
             ),
@@ -100,6 +109,14 @@ pub(crate) enum Metric {
     CodingFailure,
     ResidualExit,
     SplitTrial,
+    Mds0Pruned,
+    Mds1Pruned,
+    EstimatePruned,
+    EstimateTrial,
+    DeadzoneTrial,
+    FullTrial,
+    SkipTrial,
+    SkipExit,
     PaletteAllowed,
     ScreenEligible,
     PaletteSearch,
@@ -108,6 +125,7 @@ pub(crate) enum Metric {
     RefMask,
     SadGate,
     MotionSearch,
+    MotionCached,
     WarpSearch,
     WarpReturned,
     PartitionTrial,

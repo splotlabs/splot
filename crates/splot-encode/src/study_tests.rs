@@ -241,17 +241,43 @@ fn rejected_split_trials_distinguish_unsupported_choices_from_coding_errors() {
 #[test]
 fn screen_searches_require_permission_and_discarded_leaves_do_not_count_as_written() {
     let mut cfg = config();
-    for palette in [false, true] {
-        cfg.preset_overrides = vec![("palette".into(), palette.to_string())];
+    for (level, enabled, drl) in [(1, false, 0), (1, true, 0), (0, true, 0), (0, true, 2)] {
+        cfg.preset_overrides = vec![
+            ("fast_md".into(), level.to_string()),
+            ("palette".into(), enabled.to_string()),
+            ("intrabc".into(), enabled.to_string()),
+            ("intrabc_drl".into(), drl.to_string()),
+            ("warp".into(), "1".into()),
+        ];
         let (_, study, _) = run(&cfg, Some(Scope::Observe), 3, false);
         let study = study.unwrap();
         let mut eligible = 0;
         let mut searched = 0;
+        let mut copies = 0;
+        let mut warps = 0;
         let mut selected = 0;
         let mut written = 0;
         for attempt in &study.attempts {
             let (setup, counts) = attempt.work.as_deref().unwrap();
+            assert_eq!(setup.fast_md, level);
+            if level == 0 {
+                let attempts = counts.choices[Stage::Tried as usize].iter().sum::<u64>();
+                let kinds = [
+                    Metric::EstimateTrial,
+                    Metric::DeadzoneTrial,
+                    Metric::FullTrial,
+                ];
+                assert_eq!(attempts, kinds.map(|m| counts.get(m)).iter().sum::<u64>());
+                assert!(counts.get(Metric::SkipExit) <= counts.get(Metric::SkipTrial));
+            }
             let trials = counts.get(Metric::PaletteSearch);
+            let ibc = counts.get(Metric::IbcSearch);
+            if ibc > 0 {
+                assert!(setup.bv_index && setup.ibc);
+            }
+            copies += ibc;
+            assert!(counts.get(Metric::WarpReturned) <= counts.get(Metric::WarpSearch));
+            warps += counts.get(Metric::WarpSearch);
             if trials > 0 {
                 assert!(setup.screen && setup.palette);
             }
@@ -260,7 +286,9 @@ fn screen_searches_require_permission_and_discarded_leaves_do_not_count_as_writt
             selected += counts.choices[Stage::Selected as usize].iter().sum::<u64>();
             written += counts.choices[Stage::Written as usize].iter().sum::<u64>();
         }
-        assert_eq!(searched > 0, palette);
+        assert_eq!(searched > 0, enabled, "palette, level {level}");
+        assert_eq!(copies > 0, enabled, "IntraBC, level {level}, DRL {drl}");
+        assert!(warps > 0, "warp, level {level}");
         assert!(eligible >= searched);
         assert!(selected > written && written > 0);
     }
