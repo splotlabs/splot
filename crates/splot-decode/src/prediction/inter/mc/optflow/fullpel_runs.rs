@@ -11,7 +11,6 @@ mc_structs! {
 }
 
 mc_fns! {
-    #[expect(clippy::too_many_arguments)]
     #[inline(never)]
     pub(super) fn predict_fullpel_runs[T: ReconSample](
         backend: SimdBackend, kernels: splot_recon::KernelSelection, prediction: &CompoundSubpelPlane<'_, T>, cells: &[MotionCell],

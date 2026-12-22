@@ -105,7 +105,7 @@ impl<T: ReconSample> Plane<T> {
     }
     crate::pub_getters! {
         "Creates a plane from owned sample storage."
-        #[allow(clippy::needless_pass_by_value)] fn from_vec(st: PlaneSize, stride: usize, vis: PlaneRect, samples: Vec<T>) -> Result<Self> => Self::from_buf(st, stride, vis, crate::plane_buf::plane_buf_from(&samples));
+        #[allow(clippy::needless_pass_by_value, reason = "callers give up the samples")] fn from_vec(st: PlaneSize, stride: usize, vis: PlaneRect, samples: Vec<T>) -> Result<Self> => Self::from_buf(st, stride, vis, crate::plane_buf::plane_buf_from(&samples));
         "`Self::from_vec` over aligned plane storage, without a copy."
         fn from_buf(st: PlaneSize, stride: usize, vis: PlaneRect, samples: PlaneBuf<T>) -> Result<Self> => { Self::check_padded_buf(st, stride, vis, 0, 0, samples.len())?; Ok(Self::from_padded_checked_buf(st, stride, vis, 0, 0, samples)) };
         "Returns the full storage dimensions in samples." const fn storage_size(&self) -> PlaneSize => self.storage_size;

@@ -30,7 +30,7 @@ gen_structs! {
     }
 }
 
-#[expect(clippy::large_enum_variant)]
+#[expect(clippy::large_enum_variant, reason = "one for each frame, moved once")]
 pub(crate) enum WalkStage<T: ReconSample> {
     Pending(WalkedFrame<T>),
     Complete(DecodedFrame<T>),

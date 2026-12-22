@@ -3,7 +3,7 @@
 
 //! Temporal enhancement layer (`D-2`) decode, dependency selection, streaming,
 
-#![expect(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "fails the test")]
 
 mod common;
 

@@ -86,7 +86,6 @@ fn add_residual_slice<T: ReconSample>(
     }
 }
 
-#[expect(clippy::too_many_arguments)]
 pub(crate) fn add_residual_rows_in_place_with<T: ReconSample>(
     backend: SimdBackend,
     samples: &mut [T],
@@ -227,7 +226,6 @@ fn add_residual_u16_tail<S: Simd>(
     });
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn add_residual_u8_lanes<S: Simd>(
     simd: S,

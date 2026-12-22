@@ -631,7 +631,7 @@ impl NeighbourMvGrid {
         Ok(())
     }
 
-    #[expect(clippy::inline_always)]
+    #[expect(clippy::inline_always, reason = "runs for each neighbour probe")]
     #[inline(always)]
     pub(super) fn immediate_flags(
         &self,
@@ -937,7 +937,6 @@ impl NeighbourMvGrid {
     }
 
     #[cfg(test)]
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn record_block(
         &mut self,
         r: usize,
@@ -975,7 +974,6 @@ impl NeighbourMvGrid {
     }
 
     #[cfg(test)]
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn record_warp_block(
         &mut self,
         r: usize,
@@ -1014,7 +1012,6 @@ impl NeighbourMvGrid {
     }
 
     #[cfg(test)]
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn record_tip_block(
         &mut self,
         r: usize,
@@ -1050,7 +1047,6 @@ impl NeighbourMvGrid {
     }
 
     #[cfg(test)]
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn record_compound_block(
         &mut self,
         r: usize,
@@ -1284,7 +1280,7 @@ impl NeighbourMvGrid {
         Some(start..end)
     }
 
-    #[expect(clippy::inline_always)]
+    #[expect(clippy::inline_always, reason = "runs for each neighbour probe")]
     #[inline(always)]
     fn cell_slot(&self, r: usize, c: usize) -> u32 {
         let pr = r.wrapping_sub(self.origin_row).wrapping_add(self.row_bias);
@@ -1304,7 +1300,7 @@ impl NeighbourMvGrid {
         NO_LEAF
     }
 
-    #[expect(clippy::inline_always)]
+    #[expect(clippy::inline_always, reason = "runs for each neighbour probe")]
     #[inline(always)]
     fn leaf_at_raw(&self, r: i32, c: i32) -> &LeafRecord {
         let slot = self.cell_slot(r as isize as usize, c as isize as usize);
@@ -1321,7 +1317,7 @@ impl NeighbourMvGrid {
             && c < self.origin_col.saturating_add(self.mi_cols)
     }
 
-    #[expect(clippy::inline_always)]
+    #[expect(clippy::inline_always, reason = "runs for each neighbour probe")]
     #[inline(always)]
     pub(super) fn flags_at_each<const N: usize>(
         &self,
@@ -1342,7 +1338,7 @@ impl NeighbourMvGrid {
         flags.is_present().then_some(flags)
     }
 
-    #[expect(clippy::inline_always)]
+    #[expect(clippy::inline_always, reason = "runs for each neighbour probe")]
     #[inline(always)]
     pub(super) fn get(&self, r: i32, c: i32) -> Option<NeighbourCell> {
         let leaf = self.leaf_at_raw(r, c);
@@ -1377,7 +1373,7 @@ impl NeighbourMvGrid {
         })
     }
 
-    #[expect(clippy::inline_always)]
+    #[expect(clippy::inline_always, reason = "runs for each neighbour probe")]
     #[inline(always)]
     pub(super) fn probe(&self, r: i32, c: i32) -> Option<&LeafRecord> {
         let leaf = self.leaf_at_raw(r, c);
@@ -1447,7 +1443,7 @@ impl NeighbourMvGrid {
     }
 
     /// The list motion vector of `leaf` at the probed position `at`, warped when the list has a splat model.
-    #[expect(clippy::inline_always)]
+    #[expect(clippy::inline_always, reason = "runs for each neighbour probe")]
     #[inline(always)]
     pub(super) fn sub_mv(&self, leaf: &LeafRecord, list: usize, at: (i32, i32)) -> MotionVector {
         if leaf.model_bits() & (LeafRecord::SPLAT0 << list) == 0 {

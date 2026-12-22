@@ -77,7 +77,7 @@ impl GeneralIntraResidualPlan {
         })
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "borrows the state in parts")]
     pub(super) fn reconstruct_unit(
         &self,
         backend: SimdBackend,
@@ -120,7 +120,7 @@ impl GeneralIntraResidualPlan {
         )
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "borrows the state in parts")]
     pub(super) fn reconstruct_cctx_pair(
         &self,
         backend: SimdBackend,

@@ -108,8 +108,8 @@ crates. Generated status markdown is never committed; render it on demand.
 - `unsafe_code = "forbid"` workspace-wide except reviewed modules in
   `splot-decode`, `splot-parallel`, `splot-recon`, and `splot-capi` (`deny` +
   module `allow`).
-- Waive lints with `#[expect(lint, reason = "...")]` on the smallest item and
-  delete stale expectations. Use `#[allow]` only for target/cfg-gated code,
+- Waive lints with `#[expect(lint, reason = "...")]` on the smallest item, or on
+  the crate when most of its modules need it. Delete stale expectations. Use `#[allow]` only for target/cfg-gated code,
   macros, generated files, and `unsafe_code` boundaries. Test items under
   `#[test]` / `#[cfg(test)]` need no panic-lint waiver; `crates/*/tests/` and
   `cfg(all(test, ...))` helpers still do.

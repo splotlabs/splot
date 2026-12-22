@@ -3,7 +3,7 @@
 
 //! Public decoder checks with expectations from [AVM].
 
-#![expect(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "fails the test")]
 
 mod common;
 

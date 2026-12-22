@@ -206,7 +206,7 @@ pub fn find_mode_ctx_with_tip(
     }
 }
 
-#[expect(clippy::inline_always)]
+#[expect(clippy::inline_always, reason = "runs for each inter block")]
 #[inline(always)]
 #[expect(clippy::needless_bitwise_bool, reason = "branch-free hot path")]
 pub(crate) fn new_mv_ctx_from_neighbours(
@@ -236,7 +236,7 @@ pub(crate) fn new_mv_ctx_from_neighbours(
     nearest_match + 2 * usize::from(newmv)
 }
 
-#[expect(clippy::inline_always)]
+#[expect(clippy::inline_always, reason = "runs for each inter block")]
 #[inline(always)]
 pub(crate) fn warp_ctx_from_neighbours(
     grid: &NeighbourMvGrid,
@@ -480,7 +480,7 @@ pub const fn ref_count_ctx(counts: u32, num_total_refs: usize, ref_idx: usize) -
     (this >= next) as usize + (this > next) as usize
 }
 
-#[expect(clippy::inline_always)]
+#[expect(clippy::inline_always, reason = "runs for each inter block")]
 #[inline(always)]
 pub fn block_neighbour_ctx(
     grid: &NeighbourMvGrid,
@@ -810,7 +810,6 @@ impl RefMvBank {
         }
     }
 
-    #[expect(clippy::too_many_arguments)]
     #[inline]
     pub fn update_for_block(
         &mut self,
@@ -980,7 +979,6 @@ pub(crate) fn find_mv_stack_upto(
 }
 
 /// Resolves single-reference candidate vectors for both lists of an independent-DRL compound block from one spatial scan.
-#[expect(clippy::too_many_arguments)]
 pub(crate) fn find_independent_list_candidates(
     grid: &NeighbourMvGrid,
     block: &MvBlockContext,

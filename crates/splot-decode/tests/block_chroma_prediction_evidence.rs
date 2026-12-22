@@ -3,7 +3,7 @@
 
 //! Chroma prediction evidence from independently encoded fixtures.
 
-#![expect(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "fails the test")]
 
 mod common;
 

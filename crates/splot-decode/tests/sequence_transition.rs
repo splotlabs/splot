@@ -3,7 +3,7 @@
 
 //! Closed-loop-key sequence activation integration tests.
 
-#![expect(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "fails the test")]
 
 mod common;
 

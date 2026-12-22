@@ -30,7 +30,7 @@ macro_rules! br_fn {
 
 br_fn! {
     /// Reconstructs an `OBU_BRIDGE_FRAME` or `bru_inactive = 1` frame from its sole reference.
-    #[cold] #[inline(never)] #[expect(clippy::too_many_arguments)]
+    #[cold] #[inline(never)]
     pub fn reconstruct[T: ReconSample](
         backend: splot_core::simd::SimdBackend, held: &HeldFrameSamples<'_, T>, partition: SequencePartitionConfig,
         frame_is_intra: bool, frame_size: FrameSize, visible: PlaneRect, output_index: u64, offset: ByteOffset,

@@ -39,7 +39,6 @@ impl<'a, T: ReconSample> IntraDipEdges<'a, T> {
 }
 
 /// Writes rectangular DIP intra prediction into caller storage using `backend`.
-#[expect(clippy::too_many_arguments)]
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_dip_rect_into_with<T: ReconSample>(
     backend: SimdBackend,
@@ -178,7 +177,7 @@ static DIP_ROW_WEIGHTS: [[[[[i16; 16]; DIP_FEATURE_PAIRS]; DIP_GRID_SIDE]; DIP_M
 
 const DIP_FEATURE_PAIRS: usize = DIP_FEATURE_COUNT.div_ceil(2);
 
-#[expect(clippy::large_stack_arrays)]
+#[expect(clippy::large_stack_arrays, reason = "evaluated at compile time")]
 const fn dip_row_weights() -> [[[[[i16; 16]; DIP_FEATURE_PAIRS]; DIP_GRID_SIDE]; DIP_MODE_COUNT]; 2]
 {
     let mut table = [[[[[0i16; 16]; DIP_FEATURE_PAIRS]; DIP_GRID_SIDE]; DIP_MODE_COUNT]; 2];

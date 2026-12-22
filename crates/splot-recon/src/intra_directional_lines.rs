@@ -115,7 +115,6 @@ fn filter_u8_avx2(token: fearless_simd::Avx2, window: &[u8], taps: [i8; 4], out:
 }
 
 pub(super) trait LineSample: IntraLaneSample + Default {
-    #[allow(clippy::too_many_arguments)]
     fn filter<S: Simd>(
         simd: S,
         #[cfg(target_arch = "x86_64")] avx2: Option<fearless_simd::Avx2>,
@@ -127,7 +126,6 @@ pub(super) trait LineSample: IntraLaneSample + Default {
         out: &mut [Self],
     );
 
-    #[allow(clippy::too_many_arguments)]
     fn try_block_lines(
         #[cfg(target_arch = "x86_64")] avx2: Option<fearless_simd::Avx2>,
         kernels: KernelSelection,
@@ -170,7 +168,6 @@ impl LineSample for u8 {
         small_lanes_u8_simd(simd, lanes)
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn filter<S: Simd>(
         simd: S,
@@ -307,7 +304,6 @@ impl LineSample for u16 {
         small_lanes_u16(simd, lanes, filter, max)
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn filter<S: Simd>(
         simd: S,
@@ -409,8 +405,6 @@ impl<P: LineSample> PaddedEdge<P> {
         })
     }
 
-    #[cfg_attr(target_arch = "x86_64", expect(clippy::too_many_arguments))]
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn line<S: Simd>(
         &self,
@@ -452,7 +446,6 @@ impl<P: LineSample> PaddedEdge<P> {
 
 const LINE_BIAS: u16 = 48;
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn line_lanes<S: Simd>(simd: S, window: &[u8], taps: [i8; 4], out: &mut [u8]) {
     let taps = taps.map(|tap| i16::from(tap) as u16);
@@ -481,7 +474,6 @@ fn line_lanes<S: Simd>(simd: S, window: &[u8], taps: [i8; 4], out: &mut [u8]) {
     );
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn store_chunks<P: Copy, const N: usize>(out: &mut [P], mut lanes: impl FnMut(usize) -> [P; N]) {
     let len = out.len();
@@ -537,7 +529,6 @@ fn store_short<P: Copy, const N: usize>(out: &mut [P], lanes: &[P; N]) {
     }
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn line_lanes_u16<S: Simd>(simd: S, window: &[u16], taps: [i8; 4], max: u16, out: &mut [u16]) {
     splot_core::in_scope!(simd, {
@@ -669,7 +660,6 @@ fn bilinear_weights_u16(taps: [i8; 4]) -> [u16; 2] {
     [taps[1], taps[2]].map(|tap| tap as u8 as u16 >> 2)
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn bilinear_lanes_u16<S: Simd>(simd: S, window: &[u16], [near, far]: [u16; 2], out: &mut [u16]) {
     splot_core::in_scope!(simd, {
@@ -820,7 +810,6 @@ fearless_simd::kernel!(
 #[cfg(target_arch = "x86_64")]
 fearless_simd::kernel!(
     #[inline]
-    #[allow(clippy::too_many_arguments)]
     fn block_lines_u8_16_avx2(
         token: Avx2,
         edge_samples: &[u8; PADDED_LEN],
@@ -1134,7 +1123,6 @@ pub(super) fn is_small_middle(size: IntraRectBlockSize) -> bool {
     size.width() * size.height() <= 64
 }
 
-#[expect(clippy::too_many_arguments)]
 pub(super) fn write_middle_small<P: LineSample>(
     backend: SimdBackend,
     size: IntraRectBlockSize,
@@ -1336,7 +1324,6 @@ fn middle_small<P: LineSample, const W: usize, const H: usize>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 #[inline]
 fn block_lines<S: Simd, P: LineSample, const L: usize>(
     simd: S,
@@ -1391,7 +1378,6 @@ fn block_lines<S: Simd, P: LineSample, const L: usize>(
     Ok(())
 }
 
-#[expect(clippy::too_many_arguments)]
 pub(super) fn write_one_sided<P: LineSample>(
     backend: SimdBackend,
     kernels: KernelSelection,
@@ -1595,7 +1581,6 @@ fn middle_line(idx: i32, front: i32) -> Result<(usize, u16)> {
     Ok((first, directional_shift(idx)))
 }
 
-#[expect(clippy::too_many_arguments)]
 pub(super) fn write_middle<P: LineSample>(
     backend: SimdBackend,
     kernels: KernelSelection,

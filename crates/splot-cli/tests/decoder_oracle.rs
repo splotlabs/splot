@@ -3,7 +3,7 @@
 
 //! Committed decoder-output oracle runner (CONF-AVM-DECODE-ORACLE).
 
-#![expect(clippy::expect_used, clippy::panic)]
+#![expect(clippy::expect_used, clippy::panic, reason = "fails the test")]
 
 #[path = "decoder_oracle/atlas.rs"]
 mod atlas;

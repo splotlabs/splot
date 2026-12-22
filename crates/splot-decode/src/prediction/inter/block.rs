@@ -262,7 +262,6 @@ inter_fns! {
         let (sub_x, sub_y) = chroma.subsampling();
         (u32::from(sub_x), u32::from(sub_y))
     };
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn derive_inter_block_setup(
         work_units: &[DecodeTileWorkUnit], sequence: &SequenceHeader, core: &FrameHeaderCore,
         options: &DecodeOptions, facts: InterBlockFacts, ref_frame_idx: &[u32],
@@ -340,7 +339,6 @@ inter_fns! {
         }
         products.cdf_output()
     };
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn decode_inter_blocks[T: ReconSample](backend: splot_core::simd::SimdBackend, scratch: &mut InterDecodeScratch<T>, mut tile_plan: crate::bitstream::tile_payload::DecodeTilePayloadPlan<'_>, sequence: &SequenceHeader, core: &FrameHeaderCore, options: &DecodeOptions, facts: InterBlockFacts, ref_frame_idx: &[u32], reference: &InterReferenceState<T>, workspace: CurrentFrameWorkspace<T>, products: &mut super::FrameProductWriters) -> Result<InterBlockDecodeOutput<T>> => {
         let mut records = scratch.take_frame_filter_records();
         let setup = derive_inter_block_setup(tile_plan.work_units(), sequence, core, options, facts, ref_frame_idx, reference, false, scratch.buffers.as_ref().map(|b| Arc::clone(b.temporal_cells())), products, &mut records)?;
@@ -426,7 +424,6 @@ inter_fns! {
         if core.inter.as_ref()?.tip_frame_mode == Some(TipFrameMode::Disabled) { return None; }
         super::find_mv_stack::tip_reference_pair_from_hints(core.display_order_hint().unwrap_or(0), ref_order_hints)
     };
-    #[expect(clippy::too_many_arguments)]
     fn read_segment_id(work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>, segment_id_state: &TileSegmentIdState, sequence: &SequenceHeader, core: &FrameHeaderCore, frontier: &DecodeBlockFrontier, skip_flag: bool, tile_offset: ByteOffset) -> Result<u8> => {
         let Some(seg) = core.segmentation_params.as_ref().filter(|s| s.segmentation_enabled) else { return Ok(0); };
         let (r, c) = (frontier.r, frontier.c);
@@ -439,7 +436,6 @@ inter_fns! {
         let seg_id = neg_deinterleave(i32::from(raw) + if ext { 8 } else { 0 }, i32::from(pred), i32::from(seg.last_active_seg_id) + 1);
         validate_segment_id(seg_id, seg.last_active_seg_id, tile_offset)
     };
-    #[expect(clippy::too_many_arguments)]
     #[inline(always)]
     fn read_inter_segment_id(work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>, segment_id_state: &mut TileSegmentIdState, previous_segment_ids: Option<&FrameSegmentIdMap>, sequence: &SequenceHeader, core: &FrameHeaderCore, frontier: &DecodeBlockFrontier, n4w: usize, n4h: usize, skip_flag: bool, tile_offset: ByteOffset) -> Result<u8> => {
         let Some(seg) = core.segmentation_params.as_ref().filter(|s| s.segmentation_enabled) else { return Ok(0); };
@@ -447,7 +443,6 @@ inter_fns! {
         segment_id_state.record_block(frontier.r, frontier.c, n4w, n4h, id);
         Ok(id)
     };
-    #[expect(clippy::too_many_arguments)]
     #[inline(never)]
     fn read_enabled_segment_id(work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>, segment_id_state: &mut TileSegmentIdState, previous_segment_ids: Option<&FrameSegmentIdMap>, sequence: &SequenceHeader, core: &FrameHeaderCore, seg: &splot_core::headers::frame::SegmentationParams, frontier: &DecodeBlockFrontier, n4w: usize, n4h: usize, skip_flag: bool, tile_offset: ByteOffset) -> Result<u8> => {
         let pred_seg = || previous_segment_ids.map_or(0, |m| m.block_min(frontier.r, frontier.c, n4w, n4h));
@@ -710,7 +705,6 @@ inter_fns! {
             (n4w, n4h), (skip, segment_id, block_qindex),
         )
     };
-    #[expect(clippy::too_many_arguments)]
     fn finish_inter_leaf(
         work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>, sink: &mut InterLeafSink<'_>,
         frontier: &DecodeBlockFrontier, syntax: InterBlockSyntax, block: deferred_recon::ParsedInterBlock,

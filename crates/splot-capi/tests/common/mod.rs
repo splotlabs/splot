@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-#![allow(dead_code)]
+#![allow(dead_code, reason = "each test crate uses a part of these helpers")]
 
 use core::ptr;
 

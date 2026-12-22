@@ -173,7 +173,6 @@ pub(crate) fn apply_ibp_dr_blend_rect<T: ReconSample>(
 }
 
 #[inline]
-#[expect(clippy::too_many_arguments)]
 fn blend_rows<S: Simd, O: IntraLaneSample>(
     simd: S,
     weights: &IbpWeights,

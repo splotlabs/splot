@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! SAD, SSE, and Hadamard SATD over strided `u16` blocks.
+//! SAD, SSE, and Hadamard SATD over strided sample blocks.
 //!
 //! The SIMD forms run one row at a time in 16 `u16` lanes, or 8 zero-padded
 //! lanes for 4- and 8-wide rows. Every sum is exact integer arithmetic
@@ -16,6 +16,9 @@ use fearless_simd::{
     SimdWiden as _, i16x8, i32x4, i32x8, u16x8, u16x16, u32x8, u64x2, u64x4,
 };
 
+use splot_recon::ReconSample;
+
+use super::motion::load8;
 use super::{BlockDims, fresh_lanes, load_last_u16x16, load_u16_as_i32, pack_low_u16_8};
 
 /// The first `dims.height()` rows of a strided block, each `dims.width()` wide.
@@ -1292,38 +1295,46 @@ fn satd_kernel<S: Simd>(
             pred.get(y * pred_stride + x..).unwrap_or_default(),
             pred_stride,
         );
-        total += if tile == 8 {
-            if let (Some(a), Some(b)) = (
-                a.0.get(..7 * src_stride + 8),
-                b.0.get(..7 * pred_stride + 8),
-            ) {
-                let mut bits = u16x8::splat(simd, 0);
-                let mut v: [i16x8<S>; 8] = core::array::from_fn(|i| {
-                    let va = u16x8::from_slice(simd, &a[i * src_stride..i * src_stride + 8]);
-                    let vb = u16x8::from_slice(simd, &b[i * pred_stride..i * pred_stride + 8]);
-                    bits |= va | vb;
-                    va.bitcast::<i16x8<S>>() - vb.bitcast::<i16x8<S>>()
-                });
-                if (bits & u16x8::splat(simd, !0x03FFu16)).reduce_max() == 0 {
-                    hadamard_columns(&mut v);
-                    total += row_hadamard_magnitudes_8_i16(simd, v);
-                    continue;
-                }
-                let cols = column_hadamard_8(simd, (a, src_stride), (b, pred_stride));
-                row_hadamard_magnitudes(simd, cols)
-            } else {
-                let cols = column_hadamard_8(simd, a, b);
-                row_hadamard_magnitudes(simd, cols)
-            }
-        } else {
+        total += if tile == 4 {
             row_hadamard_magnitudes(simd, column_hadamard_4(simd, a, b))
+        } else if let (Some(src), Some(pred)) = (
+            a.0.get(..7 * src_stride + 8),
+            b.0.get(..7 * pred_stride + 8),
+        ) {
+            satd8x8_kernel(simd, (src, src_stride), (pred, pred_stride))
+        } else {
+            row_hadamard_magnitudes(simd, column_hadamard_8(simd, a, b))
         };
     }
     total
 }
 
 #[inline]
-fn row_hadamard_magnitudes_8_i16<S: Simd>(simd: S, rows: [i16x8<S>; 8]) -> u64 {
+pub(crate) fn satd8x8((src, sa): (&[u8], usize), (pred, sb): (&[u8], usize)) -> u64 {
+    let a = (&src[..7 * sa + 8], sa);
+    let b = (&pred[..7 * sb + 8], sb);
+    super::encode_simd!(simd => satd8x8_kernel(simd, a, b))
+}
+
+#[inline]
+fn satd8x8_kernel<S: Simd, T: ReconSample>(
+    simd: S,
+    (src, sa): (&[T], usize),
+    (pred, sb): (&[T], usize),
+) -> u64 {
+    let mut bits = u16x8::splat(simd, 0);
+    let mut rows: [i16x8<S>; 8] = core::array::from_fn(|i| {
+        let a = load8(simd, &src[i * sa..]);
+        let b = load8(simd, &pred[i * sb..]);
+        bits |= a | b;
+        (a - b).cast_signed()
+    });
+    if let (Some(a), Some(b)) = (T::u16_slice(src), T::u16_slice(pred))
+        && (bits & u16x8::splat(simd, !0x03FFu16)).reduce_max() != 0
+    {
+        return row_hadamard_magnitudes(simd, column_hadamard_8(simd, (a, sa), (b, sb)));
+    }
+    hadamard_columns(&mut rows);
     let mut acc = u32x8::splat(simd, 0);
     for &[mut lo, mut hi] in rows.as_chunks::<2>().0 {
         for _ in 1..3 {

@@ -28,8 +28,8 @@ cargo xtask fuzz --time 30
 cargo xtask ci
 ```
 
-`cargo xtask fuzz` requires nightly and `cargo-fuzz`; it is run-if-present
-locally. CI runs registered fuzz-target smoke jobs separately.
+`cargo xtask fuzz` requires nightly and `cargo-fuzz`; a missing tool fails the
+command. CI runs registered fuzz-target smoke jobs separately.
 
 ## Auto experiment v1 (ENC-PERF-HARNESS)
 
@@ -364,13 +364,13 @@ adds include the prediction copy. The zero case measures the add call alone.
 When a feature stage becomes `done`, record proof in
 `docs/IMPLEMENTATION-MATRIX.toml`:
 
-- test modules or integration tests;
-- reproducible commands;
+- paths of the files with the tests;
 - fixtures or vector paths;
 - diagnostic rule ids, when relevant.
 
 `cargo xtask check-feature-status` rejects code stages marked `done` without
-proof.
+proof and paths that do not exist. `cargo xtask check-decoder-support` does the
+same for `docs/DECODER-SUPPORT-MATRIX.toml`.
 
 ## Parser Rule
 

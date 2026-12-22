@@ -27,7 +27,6 @@ impl RowPairs<Neon> for NativeRough {
         )
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn rows(
         self,

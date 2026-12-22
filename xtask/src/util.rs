@@ -114,8 +114,27 @@ pub(crate) fn tool_ok(bin: &str, args: &[&str]) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-pub(crate) fn tool_available(bin: &str) -> bool {
-    tool_ok(bin, &["--version"])
+/// Fails when a tool of `(program, install hint)` is missing, so a check that cannot run never passes.
+pub(crate) fn require_tools(tools: &[(&str, &str)]) -> Result<()> {
+    let missing: Vec<_> = tools
+        .iter()
+        .filter(|(bin, _)| !tool_ok(bin, &["--version"]))
+        .map(|(bin, hint)| format!("\n     `{bin}`: {hint}"))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    bail!("not installed, so no check ran:{}", missing.concat())
+}
+
+/// The entries of `paths` that name nothing in the repository.
+pub(crate) fn missing_paths<'a>(
+    root: &Path,
+    paths: impl IntoIterator<Item = &'a str>,
+) -> impl Iterator<Item = &'a str> {
+    paths
+        .into_iter()
+        .filter(move |p| p.is_empty() || !root.join(p).exists())
 }
 
 pub(crate) fn ws_args(flags: &str, tail: &[&OsStr]) -> Vec<OsString> {

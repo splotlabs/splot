@@ -130,7 +130,7 @@ pub fn write_tile_group_payload(
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
-#[expect(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "the inputs of the AV2 syntax")]
 pub fn write_tile_group_obu(
     writer: &mut BitWriter,
     core: &FrameHeaderCore,
@@ -173,7 +173,7 @@ pub fn write_tile_group_obu(
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
-#[expect(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "the inputs of the AV2 syntax")]
 pub fn write_tile_group_continuation_obu(
     writer: &mut BitWriter,
     recorded: Option<&RecordedFrameHeaderBits>,

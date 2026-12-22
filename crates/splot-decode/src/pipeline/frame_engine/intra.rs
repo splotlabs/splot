@@ -19,7 +19,6 @@ use crate::prediction::inter::{
 use crate::{DecodeHeaderStateError, DecodeOptions, DecodePlannedObu, Result};
 
 def_fns! {
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn walk_intra_frame[T: ReconSample](be: splot_core::simd::SimdBackend, scratch: &mut InterDecodeScratch<T>, cand: &DecodePlannedObu, bytes: crate::bitstream::byte_stream::SourceBytes<'_>, core: std::sync::Arc<FrameHeaderCore>, seq: &SequenceHeader, options: &DecodeOptions, bd: BitDepth, products: &mut FrameProductWriters) -> Result<FrameWalk<T>> => {
         let sz = core.frame_size.ok_or(DecodeHeaderStateError::MissingFrameSize)?;
         let geometry = FrameDecodeGeometry::new(&core, seq, bd, true)?;

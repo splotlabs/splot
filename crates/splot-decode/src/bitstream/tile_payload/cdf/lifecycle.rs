@@ -3,18 +3,9 @@
 
 //! Supported-subset AV2 Tile/Saved/Frame CDF lifecycle boundary.
 
-#[cfg(test)]
-use super::SavedCdfSubset;
 use super::{FrameCdfSubset, TileCdfSavePolicy, TileCdfSubset, TileCdfWorkUnitBoundary};
 
 impl FrameCdfSubset {
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn frame_end_updated(frame: &Self, saved: Option<SavedCdfSubset>) -> Self {
-        let mut rows = saved.map_or_else(|| frame.rows.clone(), |s| s.rows);
-        rows.scale_counts_for_frame_end_update();
-        Self { rows }
-    }
     crate_getters! {
         pub(crate) fn reset_output_from(&mut self, frame: &Self) => self.rows.clone_from(&frame.rows);
         pub(crate) fn transfer_saved_tile(&mut self, tile: &mut TileCdfWorkUnitBoundary) -> bool {
@@ -53,26 +44,5 @@ impl FrameCdfSubset {
             self.rows.clone_from(&frame.rows);
         }
         self.scale_saved_counts();
-    }
-}
-
-#[cfg(test)]
-impl SavedCdfSubset {
-    pub(crate) fn apply_completed_tile(
-        slot: &mut Option<SavedCdfSubset>,
-        frame: &FrameCdfSubset,
-        tile_num: u32,
-        tile: &TileCdfSubset,
-        policy: TileCdfSavePolicy,
-    ) {
-        if policy.copy_cdf {
-            *slot = Some(SavedCdfSubset {
-                rows: tile.rows.clone(),
-            });
-        } else if policy.avg_cdf {
-            slot.get_or_insert_with(|| SavedCdfSubset::from_frame(frame))
-                .rows
-                .avg_from_tile(tile_num, &tile.rows, policy.num_log2);
-        }
     }
 }

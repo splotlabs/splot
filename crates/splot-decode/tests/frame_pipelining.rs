@@ -3,7 +3,7 @@
 
 //! Frame-pipeline equivalence tests.
 
-#![expect(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "fails the test")]
 
 mod common;
 

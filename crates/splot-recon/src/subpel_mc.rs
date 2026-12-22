@@ -8,7 +8,10 @@ use crate::format::{BitDepth, ReconSample};
 use crate::views::PlaneSlice;
 use splot_core::simd::SimdBackend;
 
-#[cfg_attr(not(target_arch = "aarch64"), allow(unused_macros))]
+#[cfg_attr(
+    not(target_arch = "aarch64"),
+    allow(unused_macros, reason = "only the NEON kernels use it")
+)]
 macro_rules! unroll {
     ($row:ident < $rows:expr, [$($n:literal)*] => $body:block) => {
         $(
@@ -393,7 +396,6 @@ fn validate_compound_average<P>(
 
 /// Produces and blends the second compound predictor into caller-owned strided `O` output using caller-selected `backend`.
 #[inline]
-#[expect(clippy::too_many_arguments)]
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn subpel_predict_block_compound_average_strided_into_with<
     T: ReconSample,
@@ -425,7 +427,6 @@ pub fn subpel_predict_block_compound_average_strided_into_with<
 /// Produces and blends the second compound predictor into caller-owned strided `O` output using `backend` and `kernels`.
 #[doc(hidden)]
 #[inline]
-#[expect(clippy::too_many_arguments)]
 pub fn subpel_predict_block_compound_average_strided_into_with_kernels<
     T: ReconSample,
     P: CompoundPredictor,
@@ -492,7 +493,6 @@ pub fn subpel_predict_block_compound_average_strided_into_with_kernels<
 /// Fast compound dispatch for unscaled blocks using `backend`.
 #[doc(hidden)]
 #[inline]
-#[expect(clippy::too_many_arguments)]
 pub fn subpel_predict_block_compound_average_fast_validated_strided_into_with<
     T: ReconSample,
     O: ReconSample,
@@ -522,7 +522,6 @@ pub fn subpel_predict_block_compound_average_fast_validated_strided_into_with<
 /// Fast compound dispatch for unscaled blocks using `backend` and `kernels`.
 #[doc(hidden)]
 #[inline]
-#[expect(clippy::too_many_arguments)]
 pub fn subpel_predict_block_compound_average_fast_validated_strided_into_with_kernels<
     T: ReconSample,
     O: ReconSample,
@@ -558,9 +557,7 @@ pub fn subpel_predict_block_compound_average_fast_validated_strided_into_with_ke
     ))
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
-#[expect(clippy::too_many_arguments)]
 fn compound_windows<T: ReconSample, O: ReconSample>(
     backend: SimdBackend,
     kernels: crate::wide_kernels::KernelSelection,
@@ -620,7 +617,6 @@ fn compound_windows<T: ReconSample, O: ReconSample>(
 
 #[cold]
 #[inline(never)]
-#[expect(clippy::too_many_arguments)]
 fn compound_windows_emulated<T: ReconSample, O: ReconSample>(
     backend: SimdBackend,
     kernels: crate::wide_kernels::KernelSelection,
@@ -686,7 +682,6 @@ pub(super) fn with_compound_pred0<R>(len: usize, f: impl FnOnce(&mut [i32]) -> R
     COMPOUND_PRED0.with(|slot| with_scratch_slot(slot, len, f))
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn fast_admitted(params0: &SubpelPredictParams, params1: &SubpelPredictParams) -> bool {
     let unscaled = |params: &SubpelPredictParams| {
@@ -709,7 +704,6 @@ fn fast_admitted(params0: &SubpelPredictParams, params1: &SubpelPredictParams) -
         && unscaled(params1)
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn plane_bounded<T: ReconSample>(
     reference: &PlaneSlice<'_, T>,
@@ -736,7 +730,6 @@ fn with_subpel_intermediate<R>(len: usize, f: impl FnOnce(&mut [i16]) -> R) -> R
     SUBPEL_INTERMEDIATE.with(|slot| with_scratch_slot(slot, len, f))
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn validate_subpel_params(params: &SubpelPredictParams) -> Result<usize> {
     let SubpelPredictParams {
