@@ -964,36 +964,42 @@ pub(super) mod generic {
         output: &mut [u16],
         stride: usize,
     ) {
-        let weights = (
-            u8x16::splat(simd, 16 - h_phase),
-            u8x16::splat(simd, h_phase),
-        );
-        for column in (0..w).step_by(8) {
-            let horizontal = |row: usize| {
-                let at = origin + column + row * source_stride;
-                if let Some(source) = T::u8_slice(source) {
-                    let bytes = load(simd, source, at);
-                    return bytes.widening_mul(weights.0).0
-                        + bytes.slide::<1>(bytes).widening_mul(weights.1).0;
-                }
-                let words = T::u16_slice(source).and_then(|s| s.get(at..at + 9));
-                let lanes = |tap: usize| {
-                    words
-                        .and_then(|w| w.get(tap..)?.first_chunk())
-                        .map_or(u16x8::splat(simd, 0), |l| u16x8::load_array_ref(simd, l))
+        splot_core::in_scope!(simd, {
+            let weights = (
+                u8x16::splat(simd, 16 - h_phase),
+                u8x16::splat(simd, h_phase),
+            );
+            for column in (0..w).step_by(8) {
+                let horizontal = |row: usize| {
+                    splot_core::in_scope!(simd, {
+                        let at = origin + column + row * source_stride;
+                        if let Some(source) = T::u8_slice(source) {
+                            let bytes = load(simd, source, at);
+                            return bytes.widening_mul(weights.0).0
+                                + bytes.slide::<1>(bytes).widening_mul(weights.1).0;
+                        }
+                        let words = T::u16_slice(source).and_then(|s| s.get(at..at + 9));
+                        let lanes = |tap: usize| {
+                            words
+                                .and_then(|w| w.get(tap..)?.first_chunk())
+                                .map_or(u16x8::splat(simd, 0), |l| u16x8::load_array_ref(simd, l))
+                        };
+                        lanes(0) * (16 - u16::from(h_phase)) + lanes(1) * u16::from(h_phase)
+                    })
                 };
-                lanes(0) * (16 - u16::from(h_phase)) + lanes(1) * u16::from(h_phase)
-            };
-            let mut top = horizontal(0);
-            for row in 0..h {
-                let bottom = horizontal(row + 1);
-                let at = row * stride + column;
-                if let Some(slot) = output.get_mut(at..).and_then(<[u16]>::first_chunk_mut::<8>) {
-                    bilinear_blend_rows::<S, T>(top, bottom, u16::from(v_phase)).store_array(slot);
+                let mut top = horizontal(0);
+                for row in 0..h {
+                    let bottom = horizontal(row + 1);
+                    let at = row * stride + column;
+                    if let Some(slot) = output.get_mut(at..).and_then(<[u16]>::first_chunk_mut::<8>)
+                    {
+                        bilinear_blend_rows::<S, T>(top, bottom, u16::from(v_phase))
+                            .store_array(slot);
+                    }
+                    top = bottom;
                 }
-                top = bottom;
             }
-        }
+        });
     }
 
     #[inline(never)]

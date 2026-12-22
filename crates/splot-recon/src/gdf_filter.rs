@@ -1266,20 +1266,23 @@ fn classify_chunk<S: Simd>(
     next: [i16x16<S>; 4],
     tables: &[[i16; 16]; 4],
 ) -> i32x8<S> {
-    let columns = |d: usize| sums[d] + simd.slide_i16x16::<2>(sums[d], next[d]);
+    let columns =
+        |d: usize| splot_core::in_scope!(simd, sums[d] + simd.slide_i16x16::<2>(sums[d], next[d]));
     let pair = |d: usize, class_bit: i16| {
-        let (a, b) = (columns(d), columns(d + 1));
-        let strengths = simd.unzip_low_i16x16(a, b) + simd.unzip_high_i16x16(a, b);
-        let (a, b) = simd.split_i16x16(strengths);
-        let index = a
-            .simd_le(b)
-            .select(i16x8::splat(simd, class_bit), i16x8::splat(simd, 0));
-        let packed = simd.combine_i16x8(a.zip_low(b), a.zip_high(b)) >> 4;
-        let clipped = packed.min(i16x16::from_slice(simd, &tables[d]));
-        (
-            index,
-            simd.pairwise_dot_product_i16x16(clipped, i16x16::from_slice(simd, &tables[d + 1])),
-        )
+        splot_core::in_scope!(simd, {
+            let (a, b) = (columns(d), columns(d + 1));
+            let strengths = simd.unzip_low_i16x16(a, b) + simd.unzip_high_i16x16(a, b);
+            let (a, b) = simd.split_i16x16(strengths);
+            let index = a
+                .simd_le(b)
+                .select(i16x8::splat(simd, class_bit), i16x8::splat(simd, 0));
+            let packed = simd.combine_i16x8(a.zip_low(b), a.zip_high(b)) >> 4;
+            let clipped = packed.min(i16x16::from_slice(simd, &tables[d]));
+            (
+                index,
+                simd.pairwise_dot_product_i16x16(clipped, i16x16::from_slice(simd, &tables[d + 1])),
+            )
+        })
     };
     let (first, bias0) = pair(0, 1);
     let (second, bias1) = pair(2, 2);

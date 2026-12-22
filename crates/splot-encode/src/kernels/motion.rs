@@ -161,7 +161,7 @@ pub(super) fn sad8x8_x4_simd(
         return grid(t, (src, src_stride), (refs, ref_stride), cols, out);
     }
     #[cfg(target_arch = "aarch64")]
-    if let Some(t) = Level::new().as_neon() {
+    if let Some(t) = crate::simd_backend().and_then(splot_core::simd::SimdBackend::neon_token) {
         use core::arch::aarch64::*;
         fearless_simd::kernel!(
             fn neon_grid(

@@ -83,14 +83,7 @@ fn check<T: ReconSample, P: ReconSample + Into<u16>>(
         win
     });
     let (shift, pair) = (u32::from(bd.bits() - 8), [&exp[0][..], &exp[1][..]]);
-    let mut selections = vec![crate::wide_kernels::KernelSelection::default()];
-    #[cfg(target_arch = "x86_64")]
-    if let Some(_v4) = crate::wide_kernels::test_support::native_avx512()
-        && let Ok(res) = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Avx512)
-    {
-        selections.push(crate::wide_kernels::KernelSelection::of(res));
-    }
-    for kernels in selections {
+    for kernels in crate::wide_kernels::test_support::kernel_selections() {
         for allow in [false, true] {
             let (off, hit) = scalar_search(pair, sz, allow, shift);
             let ctr = allow && P::u16_slice(&[]).is_some() && hit;

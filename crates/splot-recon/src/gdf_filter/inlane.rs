@@ -179,6 +179,19 @@ fn accumulate(
     add_pairs!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14);
 }
 
+#[inline]
+fn add<const SLOT: usize>(
+    simd: Avx2,
+    sums: &mut Sums,
+    (linear, a, b): (bool, i16x16<Avx2>, i16x16<Avx2>),
+    params: &GdfSymParams,
+) {
+    splot_core::in_scope!(simd, {
+        let pair = unpack_pairs(simd, a, b);
+        accumulate(simd, sums, (SLOT, pair, !linear), params);
+    });
+}
+
 kernel!(
     #[inline(always)]
     fn unpack_pairs(t: Avx2, a: i16x16<Avx2>, b: i16x16<Avx2>) -> [i16x16<Avx2>; 2] {
@@ -508,10 +521,6 @@ fn row_index<const ROW: usize, const TIER: u8, const TRANSPOSE: u8>(
             [i32x8::splat(simd, bias[1]); 2],
             *gradient,
         ];
-        let mut add = |linear: bool, slot: usize, a: i16x16<Avx2>, b: i16x16<Avx2>| {
-            let pair = unpack_pairs(simd, a, b);
-            accumulate(simd, &mut sums, (slot, pair, !linear), params);
-        };
         unit!(0, |linear| {
             let [tap4, tap6, tap7, tap11] = if linear {
                 let comb = {
@@ -539,33 +548,33 @@ fn row_index<const ROW: usize, const TIER: u8, const TRANSPOSE: u8>(
                     simd, window, centers, *masks, params,
                 )
             };
-            add(linear, 5, tap4, tap6);
-            add(linear, 6, tap7, tap11);
+            add::<5>(simd, &mut sums, (linear, tap4, tap6), params);
+            add::<6>(simd, &mut sums, (linear, tap7, tap11), params);
         });
         unit!(1, |linear| {
             let [tap0, tap12] = pair!(linear, 0, 12, transposed, TRANSPOSE);
             let [tap1, tap13] = pair!(linear, 1, 13, transposed, TRANSPOSE);
-            add(linear, 0, tap0, tap1);
-            add(linear, 1, tap12, tap13);
+            add::<0>(simd, &mut sums, (linear, tap0, tap1), params);
+            add::<1>(simd, &mut sums, (linear, tap12, tap13), params);
         });
         unit!(2, |linear| {
             let [tap2, tap14] = pair!(linear, 2, 14, transposed, TRANSPOSE);
             let [tap3, tap15] = pair!(linear, 3, 15, transposed, TRANSPOSE);
-            add(linear, 2, tap2, tap3);
-            add(linear, 3, tap14, tap15);
-            add(linear, 4, tap3, tap15);
+            add::<2>(simd, &mut sums, (linear, tap2, tap3), params);
+            add::<3>(simd, &mut sums, (linear, tap14, tap15), params);
+            add::<4>(simd, &mut sums, (linear, tap3, tap15), params);
         });
         unit!(3, |linear| {
             let [tap8, tap10] = pair!(linear, 8, 10, mirrored, T_MIXED);
-            add(linear, 7, tap8, tap10);
+            add::<7>(simd, &mut sums, (linear, tap8, tap10), params);
         });
         unit!(4, |linear| {
             let [tap9, tap17] = pair!(linear, 9, 17, transposed, TRANSPOSE);
-            add(linear, 8, tap9, tap17);
+            add::<8>(simd, &mut sums, (linear, tap9, tap17), params);
         });
         unit!(5, |linear| {
             let [tap5, tap16] = pair!(linear, 5, 16, transposed, TRANSPOSE);
-            add(linear, 9, tap5, tap16);
+            add::<9>(simd, &mut sums, (linear, tap5, tap16), params);
         });
         error_index(simd, sums, params)
     })

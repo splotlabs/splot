@@ -213,7 +213,7 @@ pub fn blend_diff_weighted_u8_with_kernels(
     mut chroma_mask: Option<(&mut [u8], usize, (u32, u32))>,
 ) {
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
+    let _ = (kernels, &mut chroma_mask);
     #[cfg(target_arch = "x86_64")]
     if let Some(v4) = kernels.avx512_v4()
         && w >= 32
@@ -394,7 +394,7 @@ pub fn blend_diff_weighted_wide_with_kernels<O: ReconSample>(
     mut chroma_mask: Option<(&mut [u8], usize, (u32, u32))>,
 ) {
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = kernels;
+    let _ = (kernels, &mut chroma_mask);
     let max = i32::from(bit_depth.max_sample());
     let diff_round = u32::from(bit_depth.bits() - 8) + 4;
     let weights = (1 << (diff_round - 1), diff_round + 4);
